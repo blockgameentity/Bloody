@@ -1,0 +1,1610 @@
+/// Unit tests for `blood profile --sample` / `--lines`, `--sampler`, `--folded`, and `--samply`
+/// (`compiler/drive/profile_sample.blood`): parsers, symbolizer seam, aggregation, flag
+/// validation, safety helpers, folded-stack writing, and legacy JSON decode compatibility.
+namespace blood.drive;
+
+fn psampt_target(mode: str) -> ProfileTarget {
+    ProfileTarget {
+        entry: "app.main", def_hash: "1111aaaa", head: "2222bbbb", cpu: "test-cpu",
+        triple: "x86_64-unknown-linux-gnu", emit_hash: "3333cccc", cc_digest: "clang-23",
+        std_store: "default", std_store_ok: true, build_mode: mode.clone(), objects_scanned: 1u64,
+        objdump: Option.None, checksum: Option.None,
+    }
+}
+
+fn psampt_str_with_byte(prefix: str, b: u8, suffix: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(prefix)
+    buf.push_byte(b)
+    buf.push_str(suffix)
+    (try (buf).to_str()).ok() ?? ""
+}
+
+test "profile sample: Apple sample parser tracks self vs inclusive, recursion, demangling, UTF-8, and M1 hint" {
+    let raw = "Analysis of sampling bench (pid 4242) every 2 milliseconds\n"
+    raw.push("Load Address:    0x104000000\n")
+    raw.push("----\n\n")
+    raw.push("Call graph:\n")
+    raw.push("    10 Thread_9001: Main Thread\n")
+    raw.push("    + 10 start  (in dyld) + 0  [0x180000010]\n")
+    raw.push("    + ! 10 _blood$$app.main$$abcdef0123456789abcdef0123456789  (in bench) + 12  [0x104001010]  src/über.blood:42\n")
+    raw.push("    + !   7 _blood$$app.rec$$11111111111111111111111111111111  (in bench) + 4  [0x104001100]\n")
+    raw.push("    + !   : 4 _blood$$app.rec$$11111111111111111111111111111111  (in bench) + 8  [0x104001104]\n")
+    raw.push("    + !   :   2 ___blood_buf_cow_t_Buf_u8_0123456789abcdef0123456789abcdef  (in bench) + 0  [0x104001200]\n")
+    raw.push("    + !   :   1 ___blood_drop_t_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  (in bench) + 0  [0x104001220]\n")
+    raw.push("    + !   1 café;work  (in bench) + 0  [0x104001300]\n")
+    raw.push("    + !   not_a_number bogus line\n")
+    raw.push("    + !   0 zero_count_ignored  (in bench) + 0  [0x104001400]\n")
+    raw.push("\nTotal number in stack:\n")
+    raw.push("    999 ignored_after_end\n")
+
+    let parsed = prof_sample_parse_apple(raw)
+    assert parsed.load_addr == 0x104000000u64
+    assert parsed.freq_hz == 500u64
+    assert parsed.total_samples == 10u64
+    assert parsed.multi_frame_samples == 10u64
+
+    let labels = Map.new<str, (str, str)>()
+    labels.insert("abcdef0123456789abcdef0123456789", ("app.main", "src/main.blood"))
+    labels.insert("11111111111111111111111111111111", ("app.rec<i64>", "src/rec.blood"))
+    let (_, no_fold) = prof_sample_aggregate(parsed.clone(), "sample", "sample", "none", Map.new<u64, Vec<ProfSymLoc>>(), labels.clone(), "bench", "", true, 15u64, Option.None)
+    assert no_fold == ""
+    let (sp, folded) = prof_sample_aggregate(parsed, "sample", "sample", "none", Map.new<u64, Vec<ProfSymLoc>>(), labels, "bench", "", true, 15u64, Option.Some("out.folded"))
+    assert sp.total_samples == 10u64
+    assert sp.mapped_samples == 10u64
+    assert sp.backend == Option.Some("sample")
+    // Thread_9001 must not appear in hot_fns or folded stacks.
+    assert !folded.contains("Thread_9001")
+    // Semicolon inside frame name is sanitized to colon in folded output.
+    assert folded.contains("start;app.main;café:work 1\n")
+    // app.rec<i64>: outer self = 7 - 4 = 3, inner self = 4 - 2 - 1 = 1 -> self = 4, incl = 7 (NOT 11!).
+    let saw_rec = false
+    let saw_main = false
+    let saw_cow = false
+    let saw_drop = false
+    for hf in sp.hot_fns {
+        assert hf.fn_name != "Thread_9001: Main Thread"
+        if hf.fn_name == "app.rec<i64>" {
+            saw_rec = true
+            assert hf.samples == 4u64 && hf.incl_samples == 7u64
+            assert hf.file == "src/rec.blood"
+        } else if hf.fn_name == "app.main" {
+            saw_main = true
+            assert hf.samples == 2u64 && hf.incl_samples == 10u64
+            assert hf.file == "src/über.blood" && hf.line == 42u32
+        } else if hf.fn_name == "buf_cow<Buf_u8>" {
+            saw_cow = true
+            assert hf.samples == 2u64
+        } else if hf.fn_name == "drop<t_01234567>" {
+            saw_drop = true
+            assert hf.samples == 1u64
+        }
+    }
+    assert saw_rec && saw_main && saw_cow && saw_drop
+    // Hot lines recorded for app.main at src/über.blood:42 (2 self samples).
+    assert sp.hot_lines.len() == 1u64
+    assert sp.hot_lines[0u64].file == "src/über.blood" && sp.hot_lines[0u64].line == 42u32 && sp.hot_lines[0u64].samples == 2u64
+
+    // Empty and malformed inputs yield 0 samples without NaN.
+    let empty_p = prof_sample_parse_apple("")
+    assert empty_p.total_samples == 0u64 && empty_p.stacks.len() == 0u64
+    let (empty_sp, empty_fold) = prof_sample_aggregate(empty_p, "sample", "sample", "none", Map.new<u64, Vec<ProfSymLoc>>(), Map.new<str, (str, str)>(), "bench", "", false, 10u64, Option.None)
+    assert empty_sp.total_samples == 0u64 && empty_fold == "" && empty_sp.hot_fns.len() == 0u64
+
+    // M1 auto-hint for <50ms 0-sample runs.
+    let h_short = prof_sample_zero_hint("sample", 12.5)
+    assert h_short == Option.Some("0 samples captured (run finished in <50ms); re-run with a longer workload or --sampler=xctrace")
+    assert prof_sample_zero_hint("sample", 49.9) is Option.Some
+    assert prof_sample_zero_hint("sample", 50.0) is Option.None
+    assert prof_sample_zero_hint("xctrace", 5.0) is Option.None
+    assert prof_sample_zero_hint("perf", 5.0) is Option.None
+}
+
+test "profile sample: xctrace 54 requires a normal, allowed exit of the launched process" {
+    let end = "<end-reason>Target app exited</end-reason>"
+    let target = r#"<process name="checker" type="launched" return-exit-status="2" termination-reason="exit(2)"/>"#
+    let toc = "<trace-toc><run><process type='attached'/>$target$end</run></trace-toc>"
+    assert psamp_xctrace_target_allowed(toc, [0, 2])
+    assert !psamp_xctrace_target_allowed(toc, [54])
+    assert !psamp_xctrace_target_allowed("$target<end-reason>Error encountered</end-reason>", [2])
+    assert !psamp_xctrace_target_allowed("$end<process type='attached' termination-reason='exit(2)'/>", [2])
+    assert !psamp_xctrace_target_allowed("$end<process type='launched' return-exit-status='9' termination-reason='SIGKILL'/>", [9, 137])
+    assert !psamp_xctrace_target_allowed("$end<process type='launched' termination-reason='exit(258)'/>", [2])
+    if std.os.target_os() > 1 { return }
+    provide { std.os.Libc, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("prof-xctrace-toc")?
+        defer { std.os.remove_all(dir) ?? () }
+        let tool = "$dir/xctrace"
+        psampt_write_exec(tool, "#!/bin/sh\n[ \"$*\" = 'export --input profile.trace --toc' ] || exit 1\ncat <<'EOF'\n$toc\nEOF\n")?
+        assert psamp_xctrace_record_allowed(tool, "profile.trace", .Code { code: 54 }, [2])
+        assert !psamp_xctrace_record_allowed(tool, "profile.trace", .Code { code: 54 }, [])
+        assert !psamp_xctrace_record_allowed(tool, "profile.trace", .Code { code: 2 }, [2])
+    }
+}
+
+test "profile sample: perf separates target diagnostics from incomplete recordings" {
+    let done = "cannot open input: permission denied\n[ perf record: Captured and wrote 0.007 MB perf.data ]\n"
+    let status = std.sys.Exit.Code { code: 2 }
+    assert psamp_perf_record_failure(status, done, true, [2]) is .None
+    assert psamp_perf_record_failure(status, done, true, []) is .Some((false, _))
+    assert psamp_perf_record_failure(status, done, false, [2]) is .Some((true, _))
+    assert psamp_perf_record_failure(status, "permission denied", true, [2]) is .Some((true, _))
+    assert psamp_perf_record_failure(.Signal { number: 9 }, done, true, [9]) is .Some((false, _))
+}
+
+test "profile sample: xctrace export XML resolves id/ref deduplication and XML entities" {
+    let xml = "<?xml version=\"1.0\"?>\n"
+    xml.push("<!-- comment with <fake/> tag -->\n")
+    xml.push("<trace-query-result><node><table schema=\"time-profile\">\n")
+    xml.push("  <row>\n")
+    xml.push("    <weight id=\"w1\" fmt=\"2.00 ms\">2000000</weight>\n")
+    xml.push("    <backtrace id=\"bt1\">\n")
+    xml.push("      <frame id=\"f1\" name=\"_blood$$app.inner&lt;i64&gt;$$01\" addr=\"0x100004010\">\n")
+    xml.push("        <binary id=\"b1\" name=\"bench\" load-addr=\"0x100000000\"/>\n")
+    xml.push("        <source path=\"src/a.blood\" line=\"19\"/>\n")
+    xml.push("      </frame>\n")
+    xml.push("      <frame id=\"f2\" name=\"app.outer &amp;lt;tag&amp;gt;\" addr=\"0x100004000\"><binary ref=\"b1\"/></frame>\n")
+    xml.push("    </backtrace>\n")
+    xml.push("  </row>\n")
+    xml.push("  <row>\n")
+    xml.push("    <weight ref=\"w1\"/>\n")
+    xml.push("    <backtrace ref=\"bt1\"/>\n")
+    xml.push("  </row>\n")
+    xml.push("  <row>\n")
+    xml.push("    <weight id=\"w2\" fmt=\"1.00 ms\">1000000</weight>\n")
+    xml.push("    <backtrace id=\"bt2\">\n")
+    xml.push("      <frame ref=\"f2\"/>\n")
+    xml.push("    </backtrace>\n")
+    xml.push("  </row>\n")
+    xml.push("</table></node></trace-query-result>\n")
+
+    let parsed = prof_sample_parse_xctrace_xml(xml)
+    assert parsed.total_samples == 5u64
+    assert parsed.load_addr == 0x100000000u64
+    assert parsed.binary_loads.get_cloned("bench") == Option.Some(0x100000000u64)
+    assert parsed.stacks.len() == 3u64
+    // Leaf-first XML reversed into root-to-leaf order.
+    assert parsed.stacks[0u64].frames[0u64].raw_sym == "app.outer &lt;tag&gt;"
+    assert parsed.stacks[0u64].frames[1u64].raw_sym == "_blood$$app.inner<i64>$$01"
+    assert parsed.stacks[0u64].frames[1u64].file == "src/a.blood" && parsed.stacks[0u64].frames[1u64].line == 19u32
+    assert parsed.stacks[1u64].count == 2u64
+    assert parsed.stacks[2u64].frames.len() == 1u64 && parsed.stacks[2u64].count == 1u64
+    // Ref'd binary inherited onto f2.
+    assert parsed.stacks[0u64].frames[0u64].module == "bench"
+}
+
+test "profile sample: perf script and libprof.so parsers plus deterministic folded output" {
+    let perf = "# header comment\n"
+    perf.push("bench 123 1.000: 100000 cycles:u:\n")
+    perf.push("\t    401120 blood$$app.hot$$aaaa+0x14 (/tmp/bench) src/hot.blood:27:9 (discriminator 2)\n")
+    perf.push("\t    401000 main+0x4 (/tmp/bench)\n")
+    perf.push("\t    src/main.blood:5\n")
+    perf.push("\n")
+    perf.push("\t    7f000100 [unknown] ([unknown])\n")
+    perf.push("\t    401000 main+0x4 (/tmp/bench) src/main.blood:5 (inlined)\n")
+    perf.push("\n")
+    perf.push("bench 123 1.002: 100000 cycles:u:\n")
+    perf.push("\t    401120 blood$$app.hot$$aaaa+0x14 (/tmp/bench) src/hot.blood:27:9\n")
+    perf.push("\t    401000 main+0x4 (/tmp/bench) src/main.blood:5\n")
+
+    let parsed = prof_sample_parse_perf_script(perf)
+    assert parsed.total_samples == 3u64
+    assert parsed.multi_frame_samples == 3u64
+    assert parsed.freq_hz == 999u64
+    let (sp, folded) = prof_sample_aggregate(parsed, "cycles:u", "perf", "none", Map.new<u64, Vec<ProfSymLoc>>(), Map.new<str, (str, str)>(), "bench", "", true, 10u64, Option.Some("out.folded"))
+    assert sp.folded == Option.Some("out.folded")
+    assert sp.mapped_samples == 2u64
+    assert sp.hot_fns[0u64].fn_name == "app.hot" && sp.hot_fns[0u64].samples == 2u64 && sp.hot_fns[0u64].top_caller == Option.Some("main")
+    assert sp.hot_lines[0u64].file == "src/hot.blood" && sp.hot_lines[0u64].line == 27u32 && sp.hot_lines[0u64].col == 9u32
+    // Deterministic lexicographic order of folded lines.
+    assert folded == "main;[unknown] 1\nmain;app.hot 2\n"
+
+    // `tools/prof/prof_auto.c` (`libprof.so`) exact output format.
+    let lp = "PROF_TOTAL samples=105 captured=100 dropped=5 interval_us=200 top=20\n"
+    lp.push("prof_auto: PROF_OBJ=foo matched no loaded object; using dladdr\n")
+    lp.push(" 60.00%        60  blood$$app.spin$$bbbb\n")
+    lp.push(" 25.00%        25  libc.so.6!memcpy\n")
+    lp.push(" 15.00%        15  [unknown]\n")
+    let lp_p = prof_sample_parse_libprof(lp)
+    assert lp_p.total_samples == 100u64 && lp_p.lost == 5u64 && lp_p.freq_hz == 5000u64 && lp_p.multi_frame_samples == 0u64
+    let (lp_sp, lp_fold) = prof_sample_aggregate(lp_p, "sigprof", "libprof.so", "none", Map.new<u64, Vec<ProfSymLoc>>(), Map.new<str, (str, str)>(), "bench", "", false, 2u64, Option.Some("lp.folded"))
+    assert lp_sp.hot_fns.len() == 2u64
+    assert lp_sp.hot_fns[0u64].fn_name == "app.spin" && lp_sp.hot_fns[0u64].samples == 60u64 && lp_sp.hot_fns[0u64].self_pct == 60.0
+    assert lp_sp.hot_fns[0u64].incl_samples == 60u64 && lp_sp.hot_fns[0u64].top_caller is Option.None
+    assert lp_sp.hot_fns[1u64].fn_name == "libc.so.6!memcpy"
+    assert lp_sp.mapped_samples == 85u64
+    assert lp_fold == "[unknown] 15\napp.spin 60\nlibc.so.6!memcpy 25\n"
+}
+
+test "profile sample: atos, llvm-symbolizer GNU, and addr2line parsers plus inline unfolding" {
+    // `atos -i -d` with empty in-image slots (`\nDELIM\n`) and `0x...` slots preserves alignment.
+    let d = PROFILE_SAMPLE_ATOS_DELIM
+    let atos_out = "\n$d\n"
+    atos_out.push("inner (in bench) (src/in.blood:11:3)\n")
+    atos_out.push("outer (in bench) (src/out.blood:22)\n$d\n")
+    atos_out.push("0x100002000\n$d\n")
+    atos_out.push("\n$d\n")
+    atos_out.push("main (in bench) + 0\n$d\n")
+    let addrs: Vec<u64> = [0x100000000u64, 0x100001000u64, 0x100002000u64, 0x100002004u64, 0x100003000u64]
+    let Option.Some(am) = prof_sample_parse_atos(atos_out, addrs) else { assert false; return }
+    assert am.get_cloned(0x100000000u64) is Option.None
+    assert am.get_cloned(0x100002000u64) is Option.None
+    assert am.get_cloned(0x100002004u64) is Option.None
+    let Option.Some(f0) = am.get_cloned(0x100001000u64) else { assert false; return }
+    assert f0.len() == 2u64 && f0[0u64].fn_name == "inner" && f0[0u64].file == "src/in.blood" && f0[0u64].line == 11u32 && f0[0u64].col == 3u32
+    assert f0[1u64].fn_name == "outer" && f0[1u64].line == 22u32
+    let Option.Some(f2) = am.get_cloned(0x100003000u64) else { assert false; return }
+    assert f2.len() == 1u64 && f2[0u64].fn_name == "main" && f2[0u64].file == ""
+
+    // `atos -i -d` flat 1-frame-per-address output and valid all-empty slot.
+    let atos_flat = "a (in b) + 4 (x.blood:1)\n$d\nb (in b) (y.blood:2)\n$d\n"
+    let Option.Some(amf) = prof_sample_parse_atos(atos_flat, [0x10u64, 0x20u64]) else { assert false; return }
+    assert (amf.get_cloned(0x10u64) ?? [])[0u64].file == "x.blood"
+    assert (amf.get_cloned(0x20u64) ?? [])[0u64].file == "y.blood"
+    let Option.Some(am_empty) = prof_sample_parse_atos("\n$d\n", [0x10u64]) else { assert false; return }
+    assert am_empty.len() == 0u64
+
+    // Mismatched group counts, missing delimiters, and unterminated trailing lines return None.
+    assert prof_sample_parse_atos("a (in b) (x.blood:1)\n$d\n", [0x10u64, 0x20u64]) is Option.None
+    assert prof_sample_parse_atos("a (in b) (x.blood:1)\n$d\nb (in b) (y.blood:2)\n$d\n", [0x10u64]) is Option.None
+    assert prof_sample_parse_atos("a (in b) (x.blood:1)\n$d\nb (in b) (y.blood:2)\n", [0x10u64]) is Option.None
+    assert prof_sample_parse_atos("a (in b) (x.blood:1)\n\nb (in b) (y.blood:2)\n\n", [0x10u64, 0x20u64]) is Option.None
+    assert prof_sample_parse_atos("", [0x10u64]) is Option.None
+
+    // `llvm-symbolizer -a --inlining=true --output-style=GNU` / `addr2line -a -f -i -C`.
+    let gnu_a = "0x0000000000401000\n"
+    gnu_a.push("blood$$app.leaf$$cc\n")
+    gnu_a.push("src/leaf.blood:7:4 (discriminator 1)\n")
+    gnu_a.push("blood$$app.caller$$dd\n")
+    gnu_a.push("src/caller.blood:30\n")
+    gnu_a.push("0x0000000000402000\n")
+    gnu_a.push("??\n")
+    gnu_a.push("??:0\n")
+    let gm = prof_sample_parse_gnu_sym(gnu_a, [0x401000u64, 0x402000u64])
+    assert gm.get_cloned(0x402000u64) is Option.None
+    let Option.Some(g0) = gm.get_cloned(0x401000u64) else { assert false; return }
+    assert g0.len() == 2u64 && g0[0u64].fn_name == "blood$$app.leaf$$cc" && g0[0u64].line == 7u32 && g0[0u64].col == 4u32
+
+    // Positional GNU output without `-a`.
+    let gnu_pos = "foo\na.blood:3\nbar\nb.blood:9\n\nbaz\nc.blood:12\n"
+    let gmp = prof_sample_parse_gnu_sym(gnu_pos, [0x100u64, 0x200u64])
+    assert (gmp.get_cloned(0x100u64) ?? []).len() == 2u64
+    assert (gmp.get_cloned(0x200u64) ?? [])[0u64].fn_name == "baz"
+    // Positional flat-pair GNU output with trailing newline.
+    let gnu_flat = "f1\np1.blood:1\nf2\np2.blood:2\n"
+    let gmf = prof_sample_parse_gnu_sym(gnu_flat, [0x300u64, 0x400u64])
+    assert (gmf.get_cloned(0x300u64) ?? [])[0u64].fn_name == "f1"
+    assert (gmf.get_cloned(0x400u64) ?? [])[0u64].fn_name == "f2"
+
+    // Aggregation unfolds inlined leaf frames and sets `inlined_into`.
+    let p = ProfSampleParsed {
+        stacks: [ProfSampleStack { frames: [ProfSampleFrame { raw_sym: "blood$$app.caller$$dd", module: "bench", addr: 0x401000u64 }], count: 4u64 }],
+        total_samples: 4u64,
+        freq_hz: 999u64,
+    }
+    let (sp, fold) = prof_sample_aggregate(p, "cycles:u", "perf", "llvm-symbolizer", gm, Map.new<str, (str, str)>(), "bench", "", true, 10u64, Option.Some("in.folded"))
+    assert sp.symbolizer == "llvm-symbolizer"
+    assert sp.hot_lines.len() == 1u64
+    assert sp.hot_lines[0u64].fn_name == "app.leaf"
+    assert sp.hot_lines[0u64].inlined_into == Option.Some("app.caller")
+    assert fold == "app.caller;app.leaf 4\n"
+}
+
+test "profile: rejects --against combined with --threads" {
+    let linux = "x86_64-unknown-linux-gnu"
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: .Run, vs_cmd: .Some("./rival") }, 0u8, linux) is .None
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: .Run, threads: [4u64] }, 0u8, linux) is .None
+    let bad = prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: .Run, vs_cmd: .Some("./rival"), threads: [4u64] }, 0u8, linux)
+    assert bad is .Some((flag, why)) && flag == "--against" && why.contains("--threads")
+    let r1 = try parse_args(["profile", "app.main", "--against", "./rival.sh", "--threads", "4", "--runs", "6", "--warmup", "0"], "st", .Tty)
+    assert r1 is .Err { error: .BadOperand { arg, want, .. } } && arg == "--against" && want.contains("--threads")
+    let r2 = try parse_args(["profile", "--bin", "./app", "--against", "./rival.sh", "--threads", "1,2"], "st", .Tty)
+    assert r2 is .Err { error: .BadOperand { arg, want, .. } } && arg == "--against" && want.contains("--threads")
+}
+
+test "profile sample: flag validation, cross-OS rules, --samply exclusions, and safety helpers" {
+    let linux = "x86_64-unknown-linux-gnu"
+    let mac = "aarch64-apple-darwin"
+
+    // Valid combos.
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample {} }, 0u8, linux) is Option.None
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { lines: true, sampler: Option.Some("auto"), folded: Option.Some("out.folded") } }, 0u8, linux) is Option.None
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { sampler: Option.Some("perf") } }, 0u8, linux) is Option.None
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { sampler: Option.Some("sigprof") } }, 0u8, linux) is Option.None
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { sampler: Option.Some("sample") } }, 1u8, mac) is Option.None
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { sampler: Option.Some("xctrace") } }, 1u8, mac) is Option.None
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample {}, target: linux.clone() }, 0u8, linux) is Option.None
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Samply }, 0u8, linux) is Option.None
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Samply, release_only: true, save: Option.Some("p.json.gz") }, 1u8, mac) is Option.None
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Static, alloc: true }, 0u8, linux) is Option.None
+
+    // --sampler invalid / cross-OS (standalone --sampler without --sample is rejected at parse time and unrepresentable in ProfileMode).
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { sampler: Option.Some("bogus") } }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { sampler: Option.Some("") } }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { sampler: Option.Some("xctrace") } }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { sampler: Option.Some("sample") } }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { sampler: Option.Some("perf") } }, 1u8, mac) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { sampler: Option.Some("sigprof") } }, 1u8, mac) is Option.Some
+
+    // --folded invalid / NUL & control chars.
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { folded: Option.Some("") } }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { folded: Option.Some("   ") } }, 0u8, linux) is Option.Some
+    let with_nul = psampt_str_with_byte("a", 0u8, "b")
+    assert with_nul.len() == 3u64
+    let with_ctrl = psampt_str_with_byte("a", 10u8, "b")
+    let with_del = psampt_str_with_byte("a", 127u8, "b")
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { folded: Option.Some(with_nul) } }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { folded: Option.Some(with_ctrl) } }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { folded: Option.Some(with_del) } }, 0u8, linux) is Option.Some
+
+    // --sample / --lines cross-target (cross-mode combos are unrepresentable in ProfileMode; checked via parse_args below).
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample {}, target: mac.clone() }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { lines: true }, target: mac.clone() }, 0u8, linux) is Option.Some
+
+    // --samply field exclusions & cross-target, plus --static/--asm/--prove exclusions.
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Samply, vs_cmd: Option.Some("./old") }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Samply, compare: Option.Some("base") }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Samply, threads: [1u64, 2u64] }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Samply, sums: Option.Some("s.tsv") }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Samply, target: mac.clone() }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Static, runs: 10u64 }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Asm {}, filter: "f", bytes: 64u64 }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Prove {}, limit: 5u64, limit_explicit: true }, 0u8, linux) is Option.None
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Prove {}, limit: 0u64, limit_explicit: true }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Prove {}, filter: "f" }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Prove {}, alloc: true }, 0u8, linux) is Option.Some
+
+    // CLI parse checks (--lines implies --sample; cross-mode and modifier-without-owner combos rejected).
+    let inv = parse_args(["profile", "--lines", "--sampler", "auto", "--folded", "f.txt", "app.main"], "st", blood.diag.RenderFormat.Tty)?
+    let Command.Profile { req } = inv.cmd else { assert false; return }
+    assert req.mode is ProfileMode.Sample { lines: true, sampler: Option.Some("auto"), folded: Option.Some("f.txt"), .. }
+    let cross_bad: Vec<Vec<str>> = [
+        ["profile", "--sampler", "auto", "app.main"],
+        ["profile", "--folded", "f.txt", "app.main"],
+        ["profile", "--sample", "--static", "app.main"],
+        ["profile", "--sample", "--asm", "--fn", "f", "app.main"],
+        ["profile", "--sample", "--mca", "app.main"],
+        ["profile", "--lines", "--prove", "app.main"],
+        ["profile", "--samply", "--static", "app.main"],
+        ["profile", "--samply", "--asm", "--fn", "f", "app.main"],
+        ["profile", "--samply", "--mca", "app.main"],
+        ["profile", "--samply", "--prove", "app.main"],
+        ["profile", "--samply", "--sample", "app.main"],
+        ["profile", "--samply", "--lines", "app.main"],
+        ["profile", "--samply", "--runs", "6", "app.main"],
+        ["profile", "--sample", "--profdata", "p.profdata", "app.main"],
+        ["profile", "--lines", "--profdata", "p.profdata", "app.main"],
+        ["profile", "--samply", "--profdata", "p.profdata", "app.main"],
+        ["profile", "--sampler", "auto", "--profdata", "p.profdata", "app.main"],
+        ["profile", "--folded", "f.txt", "--profdata", "p.profdata", "app.main"],
+    ]
+    for i in 0..cross_bad.len() {
+        assert try { let _ = parse_args(cross_bad[i].clone(), "st", blood.diag.RenderFormat.Tty)?; false } catch { e => e is CliError.BadOperand { .. } }
+    }
+
+    // --samply argv builder (non-TTY adds --save-only; TTY omits unless --save; leading `-` prefixed).
+    let (a_tty, s_tty) = prof_samply_args("-bin", ["--flag"], true, Option.None)
+    assert s_tty is Option.None && a_tty == ["record", "--", "./-bin", "--flag"]
+    let (a_notty, s_notty) = prof_samply_args("/tmp/bin", [], false, Option.Some("/work/blood-profile.json.gz"))
+    assert s_notty == Option.Some("/work/blood-profile.json.gz")
+    assert a_notty == ["record", "--save-only", "-o", "/work/blood-profile.json.gz", "--", "/tmp/bin"]
+    assert prof_samply_resolve_save(false, Option.None, "/work") == Option.Some("/work/blood-profile.json.gz")
+    assert prof_samply_resolve_save(true, Option.None, "/work") is Option.None
+    assert prof_samply_resolve_save(true, Option.Some("my.json.gz"), "/work") == Option.Some("my.json.gz")
+
+    // Strict numeric parsers & saturation & EFBIG & leading-`-` path safety.
+    assert prof_sample_parse_u64("42") == Option.Some(42u64)
+    assert prof_sample_parse_u64("+42") is Option.None
+    assert prof_sample_parse_u64("-1") is Option.None
+    assert prof_sample_parse_u64("") is Option.None
+    assert prof_sample_parse_u64("99999999999999999999999") is Option.None
+    assert prof_sample_parse_hex_u64("0x1aF") == Option.Some(0x1afu64)
+    assert prof_sample_parse_hex_u64("+0x1") is Option.None
+    assert prof_sample_parse_hex_u64("0x") is Option.None
+    assert prof_sample_parse_hex_u64("10000000000000000") is Option.None
+    assert profile_sat_add_u64(std.u64.MAX, 5u64) == std.u64.MAX
+    assert psamp_pct(5u64, 0u64) == 0.0
+    assert prof_sample_safe_path("-weird.data") == "./-weird.data"
+    assert prof_sample_safe_path("café.data") == "café.data"
+
+    let efbig_err = std.sys.io_of(std.os.EFBIG, "perf")
+    let efbig_msg = prof_sample_fmt_io_error("perf", efbig_err)
+    assert efbig_msg.contains("128 MiB") && !efbig_msg.contains("failed to run")
+    let enoent_msg = prof_sample_fmt_io_error("perf", std.sys.io(std.sys.IoKind.NotFound, "perf"))
+    assert enoent_msg.contains("failed to run")
+}
+
+test "profile sample: JSON backward compatibility, samply render, and folded-stack file writing" {
+    let sp = ProfileSamples {
+        event: "cycles:u", freq_hz: 999u64, total_samples: 10u64, mapped_samples: 10u64, lost: 0u64,
+        symbolizer: "llvm-symbolizer", hot_fns: [], hot_lines: [],
+        backend: Option.Some("perf"), folded: Option.Some("out.folded"),
+    }
+    let sp_json = std.json.encode<ProfileSamples>(sp.clone())
+    assert std.json.decode<ProfileSamples>(sp_json.clone())? == sp
+    let sp_legacy = std.text.replace(std.text.replace(sp_json, ",\"backend\":\"perf\"", ""), ",\"folded\":\"out.folded\"", "")
+    let sp_dec = std.json.decode<ProfileSamples>(sp_legacy)?
+    assert sp_dec.backend is Option.None && sp_dec.folded is Option.None
+
+    let rep = ProfileReport {
+        schema: PROFILE_SCHEMA_V1, ok: true, exit_code: 0u8, target: psampt_target("samply"),
+        summary: Option.None, hot: [], findings: [], saved: Option.Some("/work/p.json.gz"),
+        compare: Option.None, samply_path: Option.Some("/work/p.json.gz"),
+    }
+    let txt = render_profile(rep.clone(), blood.diag.RenderFormat.Tty)
+    assert txt.text.contains("samply: saved profile to /work/p.json.gz")
+    let rj = std.text.trim(render_profile(rep.clone(), blood.diag.RenderFormat.Json).text)
+    assert std.json.decode<ProfileReport>(rj.clone())? == rep
+    let rj_legacy = std.text.replace(rj, ",\"samply_path\":\"/work/p.json.gz\"", "")
+    assert (std.json.decode<ProfileReport>(rj_legacy)?).samply_path is Option.None
+
+    // Folded-stack write creates parent dir and writes regular file atomically.
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = blood.drive_core.scratch_work_dir("prof-sample-fold")?
+        defer { let _ = try { std.os.remove_all(dir.clone())?; true } catch { std.os.Errno { .. } => false } }
+        let out_p = "$dir/sub/stacks.folded"
+        assert psamp_write_folded(out_p.clone(), "a;b 3\n") is Option.None
+        let Option.Some(got) = prof_read_file_bounded(out_p, 1024u64) else { assert false; return }
+        assert (got).to_str()? == "a;b 3\n"
+        // Refuse non-regular directory target.
+        let sub_dir = "$dir/as-dir"
+        std.os.mkdir_all(sub_dir.clone())?
+        assert psamp_write_folded(sub_dir, "a 1\n") is Option.Some
+    }
+
+    // Direct exec_profile_v2 call enforces sampling flag validation (not only CLI parse).
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = blood.drive_core.scratch_work_dir("prof-sample-exec")?
+        defer { let _ = try { std.os.remove_all(dir.clone())?; true } catch { std.os.Errno { .. } => false } }
+        let lib = QueryStd {}
+        let prof = blood.drive_core.RunProfile.off()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1u64, b: 2u64, c: 3u64, d: 4u64 }, "")?
+        let bad_sampler = CliInvocation { db: "$dir/db", branch: "main", format: blood.diag.RenderFormat.Json, cmd: Command.Profile { req: ProfileRequest { entry: "app.main", mode: ProfileMode.Sample { sampler: Option.Some("bogus") } } } }
+        let r1 = exec_profile_v2(bad_sampler, dir.clone(), mut lib, id.clone(), mut prof)?
+        assert r1.code == 1u8 && r1.text.contains("invalid_request") && r1.text.contains("--sampler")
+        let bad_folded = CliInvocation { db: "$dir/db", branch: "main", format: blood.diag.RenderFormat.Json, cmd: Command.Profile { req: ProfileRequest { entry: "app.main", mode: ProfileMode.Sample { folded: Option.Some("") } } } }
+        let r2 = exec_profile_v2(bad_folded, dir.clone(), mut lib, id.clone(), mut prof)?
+        assert r2.code == 1u8 && r2.text.contains("invalid_request") && r2.text.contains("--folded")
+        let bad_samply = CliInvocation { db: "$dir/db", branch: "main", format: blood.diag.RenderFormat.Json, cmd: Command.Profile { req: ProfileRequest { entry: "app.main", mode: ProfileMode.Samply, runs: 10u64 } } }
+        let r3 = exec_profile_v2(bad_samply, dir.clone(), mut lib, id.clone(), mut prof)?
+        assert r3.code == 1u8 && r3.text.contains("invalid_request") && r3.text.contains("--samply")
+        let bad_static = CliInvocation { db: "$dir/db", branch: "main", format: blood.diag.RenderFormat.Json, cmd: Command.Profile { req: ProfileRequest { entry: "app.main", mode: ProfileMode.Static, bytes: 64u64 } } }
+        let r4 = exec_profile_v2(bad_static, dir.clone(), mut lib, id.clone(), mut prof)?
+        assert r4.code == 1u8 && r4.text.contains("invalid_request") && r4.text.contains("--static")
+        let bad_prove = CliInvocation { db: "$dir/db", branch: "main", format: blood.diag.RenderFormat.Json, cmd: Command.Profile { req: ProfileRequest { entry: "app.main", mode: ProfileMode.Prove {}, filter: "hot" } } }
+        let r5 = exec_profile_v2(bad_prove, dir, mut lib, id, mut prof)?
+        assert r5.code == 1u8 && r5.text.contains("invalid_request") && r5.text.contains("--prove")
+    }
+}
+
+test "profile sample: xctrace 27.3 tagged-backtrace and nested source path id/ref" {
+    let xml = "<?xml version=\"1.0\"?>\n"
+    xml.push("<trace-query-result><node><table schema=\"time-profile\">\n")
+    xml.push("  <row>\n")
+    xml.push("    <weight id=\"w1\" fmt=\"1.00 ms\">1000000</weight>\n")
+    xml.push("    <tagged-backtrace id=\"tb1\">\n")
+    xml.push("      <frame id=\"f1\" name=\"hot_leaf\" addr=\"0x100002010\">\n")
+    xml.push("        <binary id=\"b1\" name=\"t\" load-addr=\"0x100000000\"/>\n")
+    xml.push("        <source line=\"4\"><path id=\"37\">/abs/path/t&amp;1.c</path></source>\n")
+    xml.push("      </frame>\n")
+    xml.push("      <frame id=\"f2\" name=\"hot_parent\" addr=\"0x100002000\">\n")
+    xml.push("        <binary ref=\"b1\"/>\n")
+    xml.push("        <source line=\"9\"><path ref=\"37\"/></source>\n")
+    xml.push("      </frame>\n")
+    xml.push("    </tagged-backtrace>\n")
+    xml.push("  </row>\n")
+    xml.push("  <row>\n")
+    xml.push("    <weight ref=\"w1\"/>\n")
+    xml.push("    <tagged-backtrace ref=\"tb1\"/>\n")
+    xml.push("  </row>\n")
+    xml.push("</table></node></trace-query-result>\n")
+    let parsed = prof_sample_parse_xctrace_xml(xml)
+    assert parsed.total_samples == 2u64
+    assert parsed.stacks.len() == 2u64
+    let f_parent = parsed.stacks[0u64].frames[0u64]
+    let f_leaf = parsed.stacks[0u64].frames[1u64]
+    assert f_parent.raw_sym == "hot_parent" && f_parent.file == "/abs/path/t&1.c" && f_parent.line == 9u32
+    assert f_leaf.raw_sym == "hot_leaf" && f_leaf.file == "/abs/path/t&1.c" && f_leaf.line == 4u32
+    assert parsed.stacks[1u64].frames.len() == 2u64 && parsed.stacks[1u64].frames[1u64].file == "/abs/path/t&1.c"
+}
+
+test "profile sample: Apple sample multi-PC hot frames and sub-50ms died-fast stderr matching" {
+    let raw = "Analysis of sampling t (pid 99) every 1 millisecond\n"
+    raw.push("Load Address:    0x100788000\n")
+    raw.push("Call graph:\n")
+    raw.push("    128 Thread_1: Main Thread\n")
+    raw.push("    + 128 hot  (in t) + 28,44,60  [0x100788514,0x100788524,0x100788534]  t.c:9\n")
+    raw.push("Total number in stack:\n")
+    let parsed = prof_sample_parse_apple(raw)
+    assert parsed.total_samples == 128u64 && parsed.stacks.len() == 1u64
+    let fr = parsed.stacks[0u64].frames[0u64]
+    assert fr.raw_sym == "hot" && fr.module == "t" && fr.addr == 0x100788514u64
+    assert fr.file == "t.c" && fr.line == 9u32
+
+    // Also parse tail file:line when rem starts with '+' without bracketed PCs.
+    let raw2 = "Call graph:\n"
+    raw2.push("    10 hot2  (in t) + 28,44  t2.c:17\n")
+    raw2.push("Total number in stack:\n")
+    let p2 = prof_sample_parse_apple(raw2)
+    assert p2.stacks.len() == 1u64
+    assert p2.stacks[0u64].frames[0u64].file == "t2.c" && p2.stacks[0u64].frames[0u64].line == 17u32
+
+    // Exact macOS /usr/bin/sample stderr when a short child exits before attach.
+    let died_msg = "sample[1234]: sample cannot examine process 5678 (with name like '5678') because it no longer appears to be running."
+    assert prof_sample_apple_died_fast(died_msg, 12.0, false)
+    assert prof_sample_apple_died_fast("SAMPLE: NO LONGER APPEARS TO BE RUNNING", 5.0, false)
+    assert prof_sample_apple_died_fast("sample[1]: process not found", 5.0, false)
+    assert !prof_sample_apple_died_fast(died_msg, 60.0, false)
+    assert !prof_sample_apple_died_fast(died_msg, 60.0, true)
+    // Unreaped zombie stderr is accepted only when waitpid(WNOHANG) confirmed early exit under 50ms.
+    let zombie_msg = "sample[1]: sample cannot examine process 2 (fast) for unknown reasons, even though it appears to exist; try running with 'sudo'."
+    assert !prof_sample_apple_died_fast(zombie_msg, 5.0, false)
+    assert prof_sample_apple_died_fast(zombie_msg, 5.0, true)
+    assert !prof_sample_apple_died_fast(zombie_msg, 50.0, true)
+    assert !prof_sample_apple_died_fast(zombie_msg, 60.0, true)
+    assert !prof_sample_apple_died_fast(zombie_msg, std.f64.NAN, true)
+    // Empty stderr and generic/non-denial attach errors must not be masked as early-exit.
+    assert !prof_sample_apple_died_fast("", 10.0, false)
+    assert !prof_sample_apple_died_fast("", 10.0, true)
+    assert !prof_sample_apple_died_fast("Unable to examine process 2: (os/kern) failure", 5.0, true)
+    assert !prof_sample_apple_died_fast("sample[1]: /bad/file not found", 5.0, true)
+    // Permission / SIP / privilege denials must stay errors even when child exited early or message says "appears to exist".
+    assert !prof_sample_apple_died_fast("sample[1]: cannot examine process 2: Operation not permitted", 5.0, true)
+    assert !prof_sample_apple_died_fast("sample[1]: Permission denied (System Integrity Protection)", 5.0, true)
+    assert !prof_sample_apple_died_fast("Unable to attach: task_for_pid denied", 5.0, true)
+    assert !prof_sample_apple_died_fast("sample[1]: appropriate privileges required even though it appears to exist", 5.0, true)
+}
+
+test "profile sample: PIE load base, module matching, sym_key collision, --fn filter, and safety" {
+    // Leading '-' and '@' path escaping (independent of profile_asm).
+    assert prof_sample_safe_path("-foo") == "./-foo"
+    assert prof_sample_safe_path("@rsp") == "./@rsp"
+    assert prof_sample_safe_path("normal") == "normal"
+
+    // Preload path and argv/env NUL validation.
+    assert prof_sample_preload_path_valid("/opt/prof/libprof.so")
+    assert !prof_sample_preload_path_valid("")
+    assert !prof_sample_preload_path_valid("/a:/b/libprof.so")
+    assert !prof_sample_preload_path_valid("/a b/libprof.so")
+    assert !prof_sample_preload_path_valid(psampt_str_with_byte("/a", 0u8, "b"))
+    assert !prof_sample_preload_path_valid(psampt_str_with_byte("/a", 127u8, "b"))
+    assert prof_sample_argv_env_clean(["bin", "arg"], ["PATH=/bin"])
+    assert !prof_sample_argv_env_clean([psampt_str_with_byte("b", 0u8, "c")], ["PATH=/bin"])
+    assert !prof_sample_argv_env_clean(["bin"], [psampt_str_with_byte("K=", 0u8, "V")])
+    assert !prof_sample_argv_env_clean(["bin"], ["NOEQUALS"])
+
+    // ELF PIE (ET_DYN=3) vs ET_EXEC (2) header detection and address adjustment.
+    let pie_hdr: Vec<u8> = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8, 2u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 0u8]
+    let exec_hdr: Vec<u8> = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8, 2u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8]
+    let be_hdr: Vec<u8> = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8, 2u8, 2u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 0u8]
+    assert prof_sample_elf_is_pie_bytes(pie_hdr.view_of())
+    assert !prof_sample_elf_is_pie_bytes(exec_hdr.view_of())
+    assert !prof_sample_elf_is_pie_bytes(be_hdr.view_of())
+    assert prof_sample_adjust_pie_addr(0x555555555120u64, 0x555555554000u64, true) == Option.Some(0x1120u64)
+    assert prof_sample_adjust_pie_addr(0x401120u64, 0x555555554000u64, true) is Option.None
+    assert prof_sample_adjust_pie_addr(0x401120u64, 0x555555554000u64, false) == Option.Some(0x401120u64)
+
+    // PERF_RECORD_MMAP2 parsing (including space-padded line) computes addr - pgoff.
+    let perf = "bench 10 1.0: PERF_RECORD_MMAP2 10/10: [0x555555555000(0x2000) @ 0x1000 00:1a 1 0]: r-xp /tmp/bench\n"
+    perf.push("  bench 10 1.0: PERF_RECORD_MMAP2 10/10: [0x7f0000001000(0x1000) @ 0x1000 00:1a 2 0]: r-xp /lib/libc.so.6\n")
+    perf.push("\t    555555555120 [unknown] (/tmp/bench)\n")
+    let pp = prof_sample_parse_perf_script(perf)
+    assert pp.binary_loads.get_cloned("bench") == Option.Some(0x555555554000u64)
+    assert pp.binary_loads.get_cloned("libc.so.6") == Option.Some(0x7f0000000000u64)
+
+    // psamp_module_matches_bin rejects empty and foreign modules; sym_map is not consulted for them.
+    assert !psamp_module_matches_bin("", "bench")
+    assert !psamp_module_matches_bin("libc.so.6", "bench")
+    assert psamp_module_matches_bin("/tmp/bench", "bench")
+    let sm = Map.new<u64, Vec<ProfSymLoc>>()
+    sm.insert(0x401000u64, [ProfSymLoc { fn_name: "wrong_target_fn", file: "wrong.blood", line: 1u32 }])
+    let p_mod = ProfSampleParsed {
+        stacks: [
+            ProfSampleStack { frames: [ProfSampleFrame { raw_sym: "[unknown]", module: "", addr: 0x401000u64 }], count: 2u64 },
+            ProfSampleStack { frames: [ProfSampleFrame { raw_sym: "[unknown]", module: "libc.so.6", addr: 0x401000u64 }], count: 3u64 },
+        ],
+        total_samples: 5u64, freq_hz: 999u64,
+    }
+    let (sp_mod, _) = prof_sample_aggregate(p_mod, "cycles:u", "perf", "llvm-symbolizer", sm, Map.new<str, (str, str)>(), "bench", "", true, 10u64, Option.None)
+    assert sp_mod.hot_fns.len() == 1u64 && sp_mod.hot_fns[0u64].fn_name == "[unknown]"
+    assert sp_mod.hot_lines.len() == 0u64
+
+    // Distinct symbols sharing a display name stay separate via raw sym_key; --fn filters after total_samples.
+    let s1 = "blood$$app.work$$11111111111111111111111111111111"
+    let s2 = "blood$$app.work$$22222222222222222222222222222222"
+    let labels = Map.new<str, (str, str)>()
+    labels.insert("11111111111111111111111111111111", ("app.work", "a.blood"))
+    labels.insert("22222222222222222222222222222222", ("app.work", "b.blood"))
+    let p_col = ProfSampleParsed {
+        stacks: [
+            ProfSampleStack { frames: [ProfSampleFrame { raw_sym: s1, module: "bench" }, ProfSampleFrame { raw_sym: s2, module: "bench" }], count: 4u64 },
+            ProfSampleStack { frames: [ProfSampleFrame { raw_sym: "other", module: "bench" }], count: 6u64 },
+        ],
+        total_samples: 10u64, freq_hz: 999u64,
+    }
+    let (sp_all, _) = prof_sample_aggregate(p_col.clone(), "cycles:u", "perf", "none", Map.new<u64, Vec<ProfSymLoc>>(), labels.clone(), "bench", "", false, 10u64, Option.None)
+    assert sp_all.hot_fns.len() == 3u64
+    let (sp_filt, _) = prof_sample_aggregate(p_col, "cycles:u", "perf", "none", Map.new<u64, Vec<ProfSymLoc>>(), labels, "bench", "22222222", false, 10u64, Option.None)
+    assert sp_filt.total_samples == 10u64 && sp_filt.hot_fns.len() == 1u64
+    assert sp_filt.hot_fns[0u64].samples == 4u64 && sp_filt.hot_fns[0u64].incl_samples == 4u64 && sp_filt.hot_fns[0u64].self_pct == 40.0
+
+    // psamp_pct clamps to [0, 100].
+    assert psamp_pct(150u64, 100u64) == 100.0
+
+    // Flag exclusions added in P1 #8.
+    let linux = "x86_64-unknown-linux-gnu"
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample {}, filter: "-bad" }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample {}, filter: psampt_str_with_byte("a", 0u8, "b") }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample {}, vs_cmd: Option.Some("./r") }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample {}, compare: Option.Some("b") }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { lines: true }, save: Option.Some("b") }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample {}, save: Option.Some("b") }, 0u8, linux) is Option.None
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Samply, alloc: true }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Samply, runs: 10u64 }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Samply, bytes: 1024u64 }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Samply, filter: "hot" }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Samply, limit_explicit: true, limit: 15u64 }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Samply, limit: 5u64 }, 0u8, linux) is Option.Some
+    // Only --samply bypasses the timed runs.
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Samply, warmup: 0u64 }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Samply, allow_exit: [0u8, 1u8] }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Samply, no_checksum: true }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample {}, warmup: 0 }, 0, linux) is .None
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { lines: true }, allow_exit: [2] }, 0, linux) is .None
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample {}, no_checksum: true }, 0, linux) is .None
+    // Non-Profdata modes are rejected by profdata_incompatible_reason; cross-mode combos are unrepresentable.
+    assert profdata_incompatible_reason(ProfileRequest { entry: "e", mode: ProfileMode.Samply }) is Option.Some
+    assert profdata_incompatible_reason(ProfileRequest { entry: "e", mode: ProfileMode.Sample {} }) is Option.Some
+
+    // Failed --samply render prints failure without "samply: recorded" or "FINDINGS: 0".
+    let fail_rep = ProfileReport {
+        schema: PROFILE_SCHEMA_V1, ok: false, exit_code: 1u8,
+        failure: Option.Some(ProfileFailure { verdict: "samply_failed", reason: "boom" }),
+        target: psampt_target("samply"), summary: Option.None, hot: [], findings: [],
+        saved: Option.None, compare: Option.None,
+    }
+    let ft = render_profile(fail_rep, blood.diag.RenderFormat.Tty)
+    assert ft.code == 1u8 && ft.text.contains("samply_failed: boom") && ft.text.contains("samply: failed")
+    assert !ft.text.contains("samply: recorded") && !ft.text.contains("FINDINGS:")
+}
+
+test "profile sample: lossy UTF-8 decode and bounded regular-file read errors" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = blood.drive_core.scratch_work_dir("prof-sample-io")?
+        defer { let _ = try { std.os.remove_all(dir.clone())?; true } catch { std.os.Errno { .. } => false } }
+        let p = "$dir/raw.txt"
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("ok-")
+        raw.push_byte(0xFFu8)
+        raw.push_str("-end")
+        std.fs_ops.write_atomic(p.clone(), raw.view_of())?
+        let dec = psamp_read_output_lossy("sample", p.clone(), 1024u64)
+        let Result.Ok(text) = dec else { assert false; return }
+        assert text.starts_with("ok-") && text.ends_with("-end") && text.len() > 7u64
+        // Exceeding max_bytes returns a capture-limit error rather than "no readable output file".
+        let big = psamp_read_output_lossy("sample", p.clone(), 2u64)
+        let Result.Err(bmsg) = big else { assert false; return }
+        assert bmsg.contains("capture limit")
+        // Non-regular directory path rejected.
+        let d = "$dir/sub"
+        std.os.mkdir_all(d.clone())?
+        let dr = psamp_read_output_lossy("sample", d, 1024u64)
+        let Result.Err(dmsg) = dr else { assert false; return }
+        assert dmsg.contains("not a regular file")
+    }
+}
+
+fn psampt_elf64_hdr(e_type: u16, phoff: u64, phent: u16, phnum: u16) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    for x in [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8, 2u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] { b.push_byte(x) }
+    b.push_u16_le(e_type)
+    b.push_u16_le(62u16)
+    b.push_u32_le(1u32)
+    b.push_u64_le(0u64)
+    b.push_u64_le(phoff)
+    b.push_u64_le(0u64)
+    b.push_u32_le(0u32)
+    b.push_u16_le(64u16)
+    b.push_u16_le(phent)
+    b.push_u16_le(phnum)
+    b.push_u16_le(64u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b
+}
+
+fn psampt_push_phdr(mut b: std.bytes.Bytes, p_type: u32, p_flags: u32, p_offset: u64, p_vaddr: u64, p_filesz: u64, p_memsz: u64) {
+    b.push_u32_le(p_type)
+    b.push_u32_le(p_flags)
+    b.push_u64_le(p_offset)
+    b.push_u64_le(p_vaddr)
+    b.push_u64_le(p_vaddr)
+    b.push_u64_le(p_filesz)
+    b.push_u64_le(p_memsz)
+    b.push_u64_le(0x1000u64)
+}
+
+test "profile sample: ELF64 PIE load bias subtracts p_vaddr - p_offset of matching PF_X PT_LOAD" {
+    // mold / ld.lld --rosegment layout: R segment at 0, R E segment at p_offset != p_vaddr.
+    let ehdr = psampt_elf64_hdr(3u16, 64u64, 56u16, 2u16)
+    let phdrs = std.bytes.Bytes.with_capacity(112u64)
+    psampt_push_phdr(mut phdrs, 1u32, 4u32, 0x0u64, 0x0u64, 0x4c8a00u64, 0x4c8a00u64)
+    psampt_push_phdr(mut phdrs, 1u32, 5u32, 0x4c8b00u64, 0x4c9b00u64, 0x10000u64, 0x10000u64)
+
+    // Mapped with load_bias = 0x555555554000: addr = bias + 0x4c9000, pgoff = 0x4c8000 -> mapped_base = bias + 0x1000.
+    let bias = prof_sample_elf_pie_load_bias(ehdr.view_of(), phdrs.view_of(), 0x555555555000u64, 0x4c8000u64, 0x11000u64)
+    assert bias == Option.Some(0x555555554000u64)
+    assert prof_sample_adjust_pie_addr(0x555555554000u64 + 0x4c9c20u64, 0x555555554000u64, true) == Option.Some(0x4c9c20u64)
+
+    // Page-0 R E segment (lld --rosegment: p_offset = 0x5e0, p_vaddr = 0x15e0, pgoff = 0, map_len = 0x1000).
+    let ph_lld = std.bytes.Bytes.with_capacity(112u64)
+    psampt_push_phdr(mut ph_lld, 1u32, 4u32, 0x0u64, 0x0u64, 0x5d8u64, 0x5d8u64)
+    psampt_push_phdr(mut ph_lld, 1u32, 5u32, 0x5e0u64, 0x15e0u64, 0x220u64, 0x220u64)
+    assert prof_sample_elf_pie_load_bias(ehdr.view_of(), ph_lld.view_of(), 0x555555555000u64, 0x0u64, 0x1000u64) == Option.Some(0x555555554000u64)
+
+    // Two PF_X PT_LOAD segments: select the one matching (pgoff, map_len).
+    let ph_two = std.bytes.Bytes.with_capacity(112u64)
+    psampt_push_phdr(mut ph_two, 1u32, 5u32, 0x1000u64, 0x2000u64, 0x1000u64, 0x1000u64)
+    psampt_push_phdr(mut ph_two, 1u32, 5u32, 0x2000u64, 0x4000u64, 0x1000u64, 0x1000u64)
+    assert prof_sample_elf_pie_load_bias(ehdr.view_of(), ph_two.view_of(), 0x555555556000u64, 0x2000u64, 0x1000u64) == Option.Some(0x555555554000u64)
+
+    // p_vaddr == p_offset leaves mapped_base unchanged; ET_EXEC returns None; underflow clamps to 0.
+    let ph_eq = std.bytes.Bytes.with_capacity(56u64)
+    psampt_push_phdr(mut ph_eq, 1u32, 5u32, 0x1000u64, 0x1000u64, 0x1000u64, 0x1000u64)
+    let ehdr1 = psampt_elf64_hdr(3u16, 64u64, 56u16, 1u16)
+    assert prof_sample_elf_pie_load_bias(ehdr1.view_of(), ph_eq.view_of(), 0x555555554000u64, 0x1000u64, 0x1000u64) == Option.Some(0x555555554000u64)
+    let exec_hdr = psampt_elf64_hdr(2u16, 64u64, 56u16, 1u16)
+    assert prof_sample_elf_pie_load_bias(exec_hdr.view_of(), ph_eq.view_of(), 0x400000u64, 0x0u64, 0x1000u64) is Option.None
+    assert prof_sample_elf_pie_load_bias(ehdr.view_of(), phdrs.view_of(), 0x500u64, 0x4c8000u64, 0x11000u64) == Option.Some(0u64)
+
+    // p_offset > p_vaddr adds the positive offset difference; truncated phdrs fall back to mapped_base.
+    let ph_neg = std.bytes.Bytes.with_capacity(56u64)
+    psampt_push_phdr(mut ph_neg, 1u32, 5u32, 0x2000u64, 0x1000u64, 0x1000u64, 0x1000u64)
+    assert prof_sample_elf_pie_load_bias(ehdr1.view_of(), ph_neg.view_of(), 0x555555553000u64, 0x2000u64, 0x1000u64) == Option.Some(0x555555554000u64)
+    let empty_ph = std.bytes.Bytes.new()
+    assert prof_sample_elf_pie_load_bias(ehdr1.view_of(), empty_ph.view_of(), 0x555555555000u64, 0x0u64, 0x1000u64) == Option.Some(0x555555555000u64)
+
+    // PERF_RECORD_MMAP2 captures (pgoff, map_len) alongside mapped_base.
+    let perf = "bench 10 1.0: PERF_RECORD_MMAP2 10/10: [0x555555a1d000(0x11000) @ 0x4c8000 00:1a 1 0]: r-xp /tmp/bench\n"
+    let pp = prof_sample_parse_perf_script(perf)
+    assert pp.binary_loads.get_cloned("bench") == Option.Some(0x555555555000u64)
+    assert pp.binary_mmap_ranges.get_cloned("bench") == Option.Some((0x4c8000u64, 0x11000u64))
+
+    // File helper reads ELF64 program headers at a non-default e_phoff (128).
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = blood.drive_core.scratch_work_dir("prof-sample-elf")?
+        defer { let _ = try { std.os.remove_all(dir.clone())?; true } catch { std.os.Errno { .. } => false } }
+        let elf_path = "$dir/pie"
+        let img = psampt_elf64_hdr(3u16, 128u64, 56u16, 2u16)
+        for _ in 0u64..64u64 { img.push_byte(0u8) }
+        for bi in 0u64..phdrs.len() { img.push_byte(phdrs.view_of()[bi]) }
+        std.fs_ops.write_atomic(elf_path.clone(), img.view_of())?
+        assert psamp_file_elf_pie_load_addr(elf_path, 0x555555555000u64, 0x4c8000u64, 0x11000u64) == 0x555555554000u64
+        assert psamp_file_elf_pie_load_addr("$dir/missing", 0x555555555000u64, 0x0u64, 0x1000u64) == 0u64
+        assert psamp_file_elf_pie_load_addr("", 0x555555555000u64, 0x0u64, 0x1000u64) == 0u64
+    }
+}
+
+test "profile sample: sampling failures suppress --save and cannot corrupt baseline JSONL history" {
+    let run_fail = ProfileFailure { verdict: "FAILED_RUN", reason: "exit 1" }
+    let samp_fail = ProfileFailure { verdict: "profiler_unavailable", reason: "perf not found" }
+
+    let (f_ok, e_ok, s_ok) = prof_profile_finalize_outcome(Option.None, Option.None, 0u8)
+    assert f_ok is Option.None && e_ok == 0u8 && s_ok
+    let (f_slow, e_slow, s_slow) = prof_profile_finalize_outcome(Option.None, Option.None, 2u8)
+    assert f_slow is Option.None && e_slow == 2u8 && s_slow
+    let (f_rf, e_rf, s_rf) = prof_profile_finalize_outcome(Option.Some(run_fail.clone()), Option.None, 0u8)
+    assert f_rf == Option.Some(run_fail.clone()) && e_rf == 3u8 && s_rf
+    let (f_sf, e_sf, s_sf) = prof_profile_finalize_outcome(Option.None, Option.Some(samp_fail.clone()), 0u8)
+    assert f_sf == Option.Some(samp_fail.clone()) && e_sf == 1u8 && !s_sf
+    let (f_both, e_both, s_both) = prof_profile_finalize_outcome(Option.Some(run_fail.clone()), Option.Some(samp_fail), 0u8)
+    assert f_both == Option.Some(run_fail) && e_both == 3u8 && !s_both
+
+    let good = ProfileReceipt {
+        schema: PROFILE_RECEIPT_SCHEMA_V2, tag: "base", build_mode: "release", args: [], unit: "ns",
+        run_results: prof_test_runs(5u64, Option.Some(42u64)), rival_run_results: [],
+        threads: Option.None, failure: Option.None, entry: "app.main", def_hash: "abcd1234",
+        head: "11223344", cpu: "zen4-kvm", triple: "x86_64-unknown-linux-gnu", emit_hash: "feedface",
+        checksum: Option.Some(42u64), runs: 5u64, bytes: 0u64, wall_ns: 1000u64,
+        rss_bytes: Option.None, size_bytes: 0u64, text_bytes: 0u64, insns: Option.None,
+        cycles: Option.None, ipc: Option.None, branch_misses: Option.None, l1d_misses: Option.None,
+        dtlb_misses: Option.None, llc_misses: Option.None, fe_stall_pct: Option.None,
+        be_stall_pct: Option.None, stlf: Option.None, heap_allocs: Option.None,
+        heap_bytes: Option.None, buffer_copies: Option.None,
+    }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = blood.drive_core.scratch_work_dir("prof-sample-jsonl")?
+        defer { let _ = try { std.os.remove_all(dir.clone())?; true } catch { std.os.Errno { .. } => false } }
+        let path = "$dir/base.jsonl"
+        profile_save_receipt_jsonl(path.clone(), good.clone())?
+        let b1 = ProfileReceipt { failure: Option.Some(ProfileFailure { verdict: "profiler_unavailable", reason: "boom" }), ..good.clone() }
+        let b2 = ProfileReceipt { failure: Option.Some(ProfileFailure { verdict: "sample_failed", reason: "boom" }), ..good.clone() }
+        let b3 = ProfileReceipt { failure: Option.Some(ProfileFailure { verdict: "save_failed", reason: "boom" }), ..good.clone() }
+        assert try { profile_save_receipt_jsonl(path.clone(), b1)?; false } catch { std.os.Errno { code } => code == std.os.EINVAL }
+        assert try { profile_save_receipt_jsonl(path.clone(), b2)?; false } catch { std.os.Errno { code } => code == std.os.EINVAL }
+        assert try { profile_save_receipt_jsonl(path.clone(), b3)?; false } catch { std.os.Errno { code } => code == std.os.EINVAL }
+        let Option.Some(raw) = prof_read_file_bounded(path, 65_536u64) else { assert false; return }
+        let text = (raw).to_str()?
+        let Result.Ok(decoded) = profile_decode_receipt_jsonl(text, prof_test_key()) else { assert false; return }
+        assert decoded == good
+        let fail_path = "$dir/failed.jsonl"
+        let failed_rec = ProfileReceipt {
+            failure: Option.Some(ProfileFailure { verdict: "FAILED_RUN", reason: "exit 1" }),
+            ..good
+        }
+        profile_save_receipt_jsonl(fail_path, failed_rec)?
+    }
+}
+
+fn psampt_write_exec(path: str, body: str) needs { std.os.Libc } fails { std.os.Errno } {
+    blood.drive_core.write_rsp(path, body)?
+    if std.os.target_os() != 2u8 {
+        let fd = std.os.open(path, std.os.O_RDONLY, 0)?
+        defer { std.os.close_quiet(move fd) }
+        std.os.fchmod(fd.borrow().raw_fd(), 493u32)?
+    }
+}
+
+test "profile sample: --lines re-symbolizes pre-populated file:line frames, expands non-leaf inlines, and skips xctrace" {
+    // `llvm-symbolizer -a --inlining=true --output-style=LLVM` emits columns and blank-line separators.
+    let llvm_out = "0x401000\ninner\n/abs/t.c:2:70\nouter\n/abs/t.c:5:12\n\n"
+    llvm_out.push("0x40101f\nmid\n/abs/t.c:4:10\nouter\n/abs/t.c:5:5\n\n")
+    llvm_out.push("0x402000\nleaf\n/abs/leaf.c:10:14\n\n")
+    llvm_out.push("0x403000\n??\n??:0:0\n\n")
+    llvm_out.push("0x404000\n_end\n??:0:0\n\n")
+    let sm = prof_sample_parse_gnu_sym(llvm_out, [0x401000u64, 0x40101fu64, 0x402000u64, 0x403000u64, 0x404000u64])
+    assert sm.get_cloned(0x403000u64) is Option.None
+
+    // `atos -fullPath -i -d` returns full paths inside parens.
+    let d = PROFILE_SAMPLE_ATOS_DELIM
+    let atos_full = "inner (in bench) (/abs/t.c:2)\nouter (in bench) (/abs/t.c:5)\n$d\n"
+    let Option.Some(am) = prof_sample_parse_atos(atos_full, [0x401000u64]) else { assert false; return }
+    assert (am.get_cloned(0x401000u64) ?? [])[0u64].file == "/abs/t.c"
+
+    // Pre-populated bare `file:line` leaf frame on `perf` and `sample` is still symbolized and unfolded.
+    let p_leaf = ProfSampleParsed {
+        stacks: [ProfSampleStack {
+            frames: [ProfSampleFrame { raw_sym: "outer", module: "bench", addr: 0x401000u64, file: "t.c", line: 2u32 }],
+            count: 3u64,
+        }],
+        total_samples: 3u64,
+        freq_hz: 999u64,
+    }
+    assert psamp_collect_target_addrs(p_leaf.clone(), "bench", "perf", true) == [0x401000u64]
+    assert psamp_collect_target_addrs(p_leaf.clone(), "bench", "sample", true) == [0x401000u64]
+    assert psamp_collect_target_addrs(p_leaf.clone(), "bench", "perf", false) == []
+    assert psamp_collect_target_addrs(p_leaf.clone(), "bench", "xctrace", true) == []
+
+    let (sp_leaf, fold_leaf) = prof_sample_aggregate(p_leaf.clone(), "cycles:u", "perf", "llvm-symbolizer", sm.clone(), Map.new<str, (str, str)>(), "bench", "", true, 10u64, Option.Some("l.folded"))
+    assert fold_leaf == "outer;inner 3\n"
+    assert sp_leaf.hot_lines.len() == 1u64
+    let hl = sp_leaf.hot_lines[0u64]
+    assert hl.fn_name == "inner" && hl.file == "/abs/t.c" && hl.line == 2u32 && hl.col == 70u32 && hl.inlined_into == Option.Some("outer")
+
+    // `sample` also unfolds pre-populated `t.c:5` frames via `atos`.
+    let (sp_mac, fold_mac) = prof_sample_aggregate(p_leaf.clone(), "sample", "sample", "atos", am, Map.new<str, (str, str)>(), "bench", "", true, 10u64, Option.Some("m.folded"))
+    assert fold_mac == "outer;inner 3\n"
+    assert sp_mac.hot_lines[0u64].fn_name == "inner" && sp_mac.hot_lines[0u64].file == "/abs/t.c"
+
+    // `xctrace` already expands inlines; pre-populated `file:line` frames must not be re-expanded.
+    let (sp_xc, fold_xc) = prof_sample_aggregate(p_leaf, "time-profile", "xctrace", "atos", sm.clone(), Map.new<str, (str, str)>(), "bench", "", true, 10u64, Option.Some("x.folded"))
+    assert fold_xc == "outer 3\n"
+    assert sp_xc.hot_lines[0u64].fn_name == "outer" && sp_xc.hot_lines[0u64].file == "t.c"
+    // `xctrace` frame lacking `file`/`line` is still collected.
+    let p_xc_miss = ProfSampleParsed {
+        stacks: [ProfSampleStack { frames: [ProfSampleFrame { raw_sym: "outer", module: "bench", addr: 0x401000u64 }], count: 1u64 }],
+        total_samples: 1u64,
+    }
+    assert psamp_collect_target_addrs(p_xc_miss, "bench", "xctrace", true) == [0x401000u64]
+
+    // Non-leaf return addresses subtract 1 on `perf`/`sample` (when > 1) and expand inlines into `incl_samples` and `--folded`.
+    let p_call = ProfSampleParsed {
+        stacks: [ProfSampleStack {
+            frames: [
+                ProfSampleFrame { raw_sym: "outer", module: "bench", addr: 0x401020u64, file: "t.c", line: 6u32 },
+                ProfSampleFrame { raw_sym: "leaf", module: "bench", addr: 0x402000u64, file: "leaf.c", line: 10u32 },
+            ],
+            count: 4u64,
+        }],
+        total_samples: 4u64,
+        freq_hz: 999u64,
+    }
+    assert psamp_collect_target_addrs(p_call.clone(), "bench", "perf", true) == [0x40101fu64, 0x402000u64]
+    let (sp_call, fold_call) = prof_sample_aggregate(p_call, "cycles:u", "perf", "llvm-symbolizer", sm.clone(), Map.new<str, (str, str)>(), "bench", "", true, 10u64, Option.Some("c.folded"))
+    assert fold_call == "outer;mid;leaf 4\n"
+    let saw_outer = false
+    let saw_mid = false
+    let saw_leaf = false
+    for hf in sp_call.hot_fns {
+        if hf.fn_name == "outer" { saw_outer = true; assert hf.incl_samples == 4u64 && hf.samples == 0u64 }
+        else if hf.fn_name == "mid" { saw_mid = true; assert hf.incl_samples == 4u64 && hf.samples == 0u64 }
+        else if hf.fn_name == "leaf" { saw_leaf = true; assert hf.incl_samples == 4u64 && hf.samples == 4u64 && hf.top_caller == Option.Some("mid") }
+    }
+    assert saw_outer && saw_mid && saw_leaf
+    // Single-frame symbolizer hit upgrades bare `leaf.c:10:0` to `/abs/leaf.c:10:14`.
+    assert sp_call.hot_lines[0u64].file == "/abs/leaf.c" && sp_call.hot_lines[0u64].line == 10u32 && sp_call.hot_lines[0u64].col == 14u32
+
+    // Non-leaf `addr == 1` must not underflow to 0; missing/loc-less symbolizer entry preserves `fr`.
+    assert psamp_frame_sym_addr(1u64, false, "perf") == 1u64
+    let p_keep = ProfSampleParsed {
+        stacks: [ProfSampleStack {
+            frames: [ProfSampleFrame { raw_sym: "known_fn", module: "bench", addr: 0x404000u64, file: "keep.c", line: 9u32 }],
+            count: 2u64,
+        }],
+        total_samples: 2u64,
+    }
+    let (sp_keep, _) = prof_sample_aggregate(p_keep, "cycles:u", "perf", "llvm-symbolizer", sm, Map.new<str, (str, str)>(), "bench", "", true, 10u64, Option.None)
+    assert sp_keep.hot_fns[0u64].fn_name == "known_fn"
+    assert sp_keep.hot_lines[0u64].file == "keep.c" && sp_keep.hot_lines[0u64].line == 9u32
+}
+
+test "profile sample: non-blocking zombie reap and macOS fast-exit sample handling" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert !psamp_try_reap_nonblock(0i32)
+        assert !psamp_try_reap_nonblock(-1i32)
+        if std.os.target_os() >= 2u8 { return }
+
+        // Spawn a fast-exiting child, wait for it to become an unreaped zombie, and reap once via WNOHANG.
+        let pid = std.sys.SpawnPid { value: 0i32 }
+        let envp = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+        let rc: i32 = provide { std.sys.ProcSys } {
+            try { std.sys.ProcSys.spawn_attrs(mut pid, "/bin/sh", Option.None, Option.None, ["/bin/sh", "-c", "exit 0"], envp.clone())? } catch { std.os.Errno { code } => code }
+        }
+        assert rc == 0i32 && pid.value > 0i32
+        let reaped = false
+        defer { if !reaped { psamp_kill_and_reap(pid.value, false) } }
+        let tries = 0u64
+        while !reaped && tries < 200u64 {
+            if psamp_try_reap_nonblock(pid.value) {
+                reaped = true
+            } else {
+                let _ = provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(10_000i32) }
+                tries += 1u64
+            }
+        }
+        assert reaped
+        assert !psamp_try_reap_nonblock(pid.value)
+
+        // A still-running child returns false from WNOHANG without blocking.
+        let live = std.sys.SpawnPid { value: 0i32 }
+        let lrc: i32 = provide { std.sys.ProcSys } {
+            try { std.sys.ProcSys.spawn_attrs(mut live, "/bin/sh", Option.None, Option.None, ["/bin/sh", "-c", "sleep 2"], envp)? } catch { std.os.Errno { code } => code }
+        }
+        assert lrc == 0i32 && live.value > 0i32
+        let live_reaped = false
+        defer { if !live_reaped { psamp_kill_and_reap(live.value, false) } }
+        assert !psamp_try_reap_nonblock(live.value)
+        psamp_kill_and_reap(live.value, false)
+        live_reaped = true
+
+        // On macOS, sampling a warmed fast-exiting child must succeed instead of failing on zombie stderr.
+        if std.os.target_os() == 1u8 && blood.drive_core.host_tool_is_executable("/usr/bin/sample", blood.drive_core.PathStyle.Posix) {
+            let dir = blood.drive_core.scratch_work_dir("prof-sample-zombie")?
+            defer { let _ = try { std.os.remove_all(dir.clone())?; true } catch { std.os.Errno { .. } => false } }
+            let src = "$dir/fast.c"
+            let bin = "$dir/fast"
+            let env_log = "$dir/env.log"
+            let c_src = "#include <stdio.h>\n#include <stdlib.h>\nint main(int argc, char **argv) {\n  if (argc > 1) {\n    FILE *f = fopen(argv[1], \"w\");\n    if (f) {\n      const char *b = getenv(\"BLOOD_THREADS\");\n      const char *r = getenv(\"RAYON_NUM_THREADS\");\n      fprintf(f, \"%s:%s\", b ? b : \"<unset>\", r ? r : \"<unset>\");\n      fclose(f);\n    }\n  }\n  return 0;\n}\n"
+            blood.drive_core.write_rsp(src, c_src)?
+            let cc = blood.drive_core.cc_program()
+            let built = try std.sys.Process.run_status(std.sys.argv_command([cc, "-O2", src, "-o", bin.clone()]))
+            assert built is Result.Ok(bs) && blood.drive_core.exit_code(bs.status) == 0
+            let _ = try std.sys.Process.run_status(std.sys.argv_command([bin.clone()]))
+            let _ = try std.sys.Process.run_status(std.sys.argv_command([bin.clone()]))
+            let (_, want_t) = psampt_distinct_threads()
+            let notes: Vec<str> = []
+            let sreq = ProfileRequest { entry: "e", args: [env_log.clone()], threads: [want_t] }
+            match psamp_run_macos_sample(bin, sreq, dir, 1.0, mut notes) {
+                Result.Ok(p) => {
+                    let has_hint = notes.len() > 0u64 && notes[notes.len() - 1u64].contains("<50ms")
+                    assert p.total_samples > 0u64 || has_hint
+                    assert (std.sys.Fs.read_text(env_log) ?? "") == "$want_t:$want_t"
+                }
+                Result.Err(f) => {
+                    let low = std.text.ascii_lower_str(f.reason)
+                    assert !low.contains("appears to exist") && !low.contains("unknown reasons")
+                }
+            }
+        }
+    }
+}
+
+test "profile sample: Linux perf kernel-mismatch wrapper falls back to newest linux-tools perf" {
+    assert psamp_is_perf_kernel_mismatch("/bin/perf", true, "perf record exited with status 2: WARNING: perf not found for kernel 6.12.115")
+    assert psamp_is_perf_kernel_mismatch("/usr/bin/perf", true, "Perf Not Found For Kernel 6.12")
+    assert !psamp_is_perf_kernel_mismatch("/usr/lib/linux-tools-6.8.0/perf", true, "WARNING: perf not found for kernel 6.12.115")
+    assert !psamp_is_perf_kernel_mismatch("/bin/perf", false, "WARNING: perf not found for kernel 6.12.115")
+    assert !psamp_is_perf_kernel_mismatch("/bin/perf", true, "perf record exited with status 1: permission denied")
+
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("prof-sample-perf-fb")?
+        defer { let _ = try { std.os.remove_all(dir.clone())?; true } catch { std.os.Errno { .. } => false } }
+        let bin_dir = "$dir/bin"
+        let lib_dir = "$dir/usr-lib"
+        let old_dir = "$lib_dir/linux-tools-6.5.0-10"
+        let new_dir = "$lib_dir/linux-tools-6.8.0-151"
+        let work_dir = "$dir/work"
+        std.os.mkdir_all(bin_dir.clone())?
+        std.os.mkdir_all(old_dir.clone())?
+        std.os.mkdir_all(new_dir.clone())?
+        std.os.mkdir_all(work_dir.clone())?
+
+        let wrapper = "$bin_dir/perf"
+        psampt_write_exec(wrapper.clone(), "#!/bin/sh\necho 'WARNING: perf not found for kernel 6.12.115' >&2\nexit 2\n")?
+        let denied = "$bin_dir/perf-denied"
+        psampt_write_exec(denied.clone(), "#!/bin/sh\necho 'permission denied' >&2\nexit 1\n")?
+        psampt_write_exec("$old_dir/perf", "#!/bin/sh\necho 'old perf should not be chosen' >&2\nexit 9\n")?
+        let new_perf = "$new_dir/perf"
+        let fake_real = "#!/bin/sh\nsub=\"$$1\"\nshift\nif [ \"$$sub\" = 'record' ]; then\n  prev=''\n  for a in \"$$@\"; do\n    if [ \"$$prev\" = '-o' ]; then printf 'PERFILE2' > \"$$a\"; echo 'cannot open input' >&2; echo '[ perf record: Captured and wrote 0.007 MB perf.data ]' >&2; exit 2; fi\n    prev=\"$$a\"\n  done\n  exit 1\nfi\nif [ \"$$sub\" = 'script' ]; then\n  printf 'bench 1 1.0: 1 cycles:u:\\n\\t401000 fallback_leaf (/tmp/bench)\\n\\t400f00 main (/tmp/bench)\\n'\n  exit 0\nfi\nexit 1\n"
+        psampt_write_exec(new_perf.clone(), fake_real)?
+
+        assert psamp_find_linux_tools_perf(lib_dir.clone()) == Option.Some(new_perf)
+        if std.os.target_os() == 0u8 {
+            match psamp_run_linux_perf_with_fallback(wrapper, lib_dir.clone(), "/bin/true", ProfileRequest { entry: "e", allow_exit: [2] }, work_dir.clone()) {
+                Result.Ok(p) => {
+                    assert p.total_samples == 1u64
+                    assert p.stacks.len() == 1u64 && p.stacks[0u64].frames[1u64].raw_sym == "fallback_leaf"
+                }
+                Result.Err(_) => assert false
+            }
+            let work2 = "$dir/work2"
+            std.os.mkdir_all(work2.clone())?
+            match psamp_run_linux_perf_with_fallback(denied, lib_dir, "/bin/true", ProfileRequest { entry: "e" }, work2) {
+                Result.Ok { .. } => assert false
+                Result.Err((unavail, msg)) => {
+                    assert unavail && msg.contains("permission denied")
+                }
+            }
+        }
+    }
+}
+
+test "profile sample: perf script passes --no-inline and avoids duplicating pre-expanded inlines" {
+    assert psamp_perf_script_args("/tmp/perf.data") == ["script", "-i", "/tmp/perf.data", "--show-mmap-events", "--no-inline", "-F", "ip,sym,dso,srcline"]
+
+    // Pre-expanded `perf script` (e.g. saved `dwarf,8192` output) emits DSO-less same-PC `(inlined)` rows.
+    let pre = "bench 1 1.0: 100 cycles:u:\n"
+    pre.push("\t    40114a deep\n")
+    pre.push("\t    t.c:2 (inlined)\n")
+    pre.push("\t    40114a inner\n")
+    pre.push("\t    t.c:4 (inlined)\n")
+    pre.push("\t    40114a leaf (/tmp/bench)\n")
+    pre.push("\t    t.c:7\n")
+    pre.push("\t    4011b5 mid\n")
+    pre.push("\t    t.c:9 (inlined)\n")
+    pre.push("\t    4011b5 outer (/tmp/bench)\n")
+    pre.push("\t    t.c:10\n")
+    let parsed = prof_sample_parse_perf_script(pre)
+    // Concrete leaf PC `0x40114a` stays exact (no -1); caller return PC `0x4011b5` subtracts 1.
+    assert psamp_collect_target_addrs(parsed.clone(), "bench", "perf", true) == [0x4011b4u64, 0x40114au64]
+
+    let sm = Map.new<u64, Vec<ProfSymLoc>>()
+    sm.insert(0x4011b4u64, [
+        ProfSymLoc { fn_name: "mid", file: "/abs/t.c", line: 9u32, col: 3u32 },
+        ProfSymLoc { fn_name: "outer", file: "/abs/t.c", line: 10u32, col: 1u32 },
+    ])
+    sm.insert(0x40114au64, [
+        ProfSymLoc { fn_name: "deep", file: "/abs/t.c", line: 2u32, col: 8u32 },
+        ProfSymLoc { fn_name: "inner", file: "/abs/t.c", line: 4u32, col: 5u32 },
+        ProfSymLoc { fn_name: "leaf", file: "/abs/t.c", line: 7u32, col: 2u32 },
+    ])
+    let (sp, fold) = prof_sample_aggregate(parsed.clone(), "cycles:u", "perf", "llvm-symbolizer", sm.clone(), Map.new<str, (str, str)>(), "bench", "", true, 10u64, Option.Some("pre.folded"))
+    assert fold == "outer;mid;leaf;inner;deep 1\n"
+    let saw_deep = false
+    for hf in sp.hot_fns {
+        if hf.fn_name == "deep" { saw_deep = true; assert hf.top_caller == Option.Some("inner") }
+    }
+    assert saw_deep
+    assert sp.hot_lines.len() == 1u64
+    let hl = sp.hot_lines[0u64]
+    assert hl.fn_name == "deep" && hl.file == "/abs/t.c" && hl.line == 2u32 && hl.col == 8u32 && hl.inlined_into == Option.Some("inner")
+
+    // Without symbolizer expansion (empty map or single-frame hit), preserve pre-expanded frames intact.
+    let (sp_none, fold_none) = prof_sample_aggregate(parsed.clone(), "cycles:u", "perf", "none", Map.new<u64, Vec<ProfSymLoc>>(), Map.new<str, (str, str)>(), "bench", "", true, 10u64, Option.Some("none.folded"))
+    assert fold_none == "outer;mid;leaf;inner;deep 1\n"
+    assert sp_none.hot_fns[0u64].top_caller == Option.Some("inner")
+    let sm_one = Map.new<u64, Vec<ProfSymLoc>>()
+    sm_one.insert(0x40114au64, [ProfSymLoc { fn_name: "deep", file: "/abs/t.c", line: 2u32, col: 8u32 }])
+    let (_, fold_one) = prof_sample_aggregate(parsed, "cycles:u", "perf", "llvm-symbolizer", sm_one, Map.new<str, (str, str)>(), "bench", "", true, 10u64, Option.Some("one.folded"))
+    assert fold_one == "outer;mid;leaf;inner;deep 1\n"
+
+    // Same-line `(inlined)` suffix on a DSO-less frame is also tagged and not duplicated.
+    let inline_same = "bench 1 1.0: 100 cycles:u:\n\t    40114a deep (inlined)\n\t    40114a leaf (/tmp/bench) t.c:7\n"
+    let p_same = prof_sample_parse_perf_script(inline_same)
+    assert p_same.stacks[0u64].frames[1u64].inlined
+    let (_, fold_same) = prof_sample_aggregate(p_same, "cycles:u", "perf", "llvm-symbolizer", sm, Map.new<str, (str, str)>(), "bench", "", true, 10u64, Option.Some("same.folded"))
+    assert fold_same == "leaf;inner;deep 1\n"
+
+    if std.os.target_os() == 0u8 {
+        provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+            let dir = blood.drive_core.scratch_work_dir("prof-sample-no-inline")?
+            defer { let _ = try { std.os.remove_all(dir.clone())?; true } catch { std.os.Errno { .. } => false } }
+            let work_dir = "$dir/work"
+            std.os.mkdir_all(work_dir.clone())?
+            let fake_perf = "$dir/perf"
+            let body = "#!/bin/sh\nsub=\"$$1\"\nshift\nif [ \"$$sub\" = 'record' ]; then\n  prev=''\n  mode=''\n  out=''\n  for a in \"$$@\"; do\n    if [ \"$$prev\" = '--call-graph' ]; then mode=\"$$a\"; fi\n    if [ \"$$prev\" = '-o' ]; then out=\"$$a\"; fi\n    prev=\"$$a\"\n  done\n  printf '%s' \"$$mode\" > \"$$out\"\n  exit 0\nfi\nif [ \"$$sub\" = 'script' ]; then\n  seen=0\n  prev=''\n  inp=''\n  for a in \"$$@\"; do\n    if [ \"$$a\" = '--no-inline' ]; then seen=1; fi\n    if [ \"$$prev\" = '-i' ]; then inp=\"$$a\"; fi\n    prev=\"$$a\"\n  done\n  if [ \"$$seen\" -ne 1 ]; then echo 'missing --no-inline' >&2; exit 3; fi\n  mode=$$(cat \"$$inp\")\n  if [ \"$$mode\" = 'fp' ]; then\n    printf 'bench 1 1.0: 1 cycles:u:\\n\\t40114a leaf (/tmp/bench)\\n'\n  else\n    printf 'bench 1 1.0: 1 cycles:u:\\n\\t40114a leaf (/tmp/bench)\\n\\t401100 main (/tmp/bench)\\n'\n  fi\n  exit 0\nfi\nexit 1\n"
+            psampt_write_exec(fake_perf.clone(), body)?
+            match psamp_run_linux_perf(fake_perf, "/bin/true", ProfileRequest { entry: "e" }, work_dir, "perf") {
+                Result.Ok(p) => {
+                    assert p.total_samples == 1u64
+                    assert p.multi_frame_samples == 1u64
+                    assert p.stacks[0u64].frames.len() == 2u64
+                }
+                Result.Err(_) => assert false
+            }
+        }
+    }
+}
+
+test "profile sample: caller histogram, --callers filtering, rendering, JSON shape, and CLI validation" {
+    let retain_sym = "__blood_retain_t_Sig_0123456789abcdef0123456789abcdef"
+    let parsed = ProfSampleParsed {
+        stacks: [
+            // Multiple callers: app.beta (20) and app.alpha (20) tie -> alpha before beta; app.hot (60) first.
+            ProfSampleStack { frames: [ProfSampleFrame { raw_sym: "app.hot", file: "src/hot.blood", line: 42u32 }, ProfSampleFrame { raw_sym: retain_sym.clone(), file: "rt/rc.blood", line: 12u32 }], count: 40u64 },
+            ProfSampleStack { frames: [ProfSampleFrame { raw_sym: "app.hot", file: "src/hot.blood", line: 99u32 }, ProfSampleFrame { raw_sym: retain_sym.clone(), file: "rt/rc.blood", line: 12u32 }], count: 20u64 },
+            ProfSampleStack { frames: [ProfSampleFrame { raw_sym: "app.beta", file: "src/b.blood", line: 0u32 }, ProfSampleFrame { raw_sym: retain_sym.clone() }], count: 10u64 },
+            ProfSampleStack { frames: [ProfSampleFrame { raw_sym: "app.beta", file: "src/b.blood", line: 7u32 }, ProfSampleFrame { raw_sym: retain_sym.clone() }], count: 10u64 },
+            ProfSampleStack { frames: [ProfSampleFrame { raw_sym: "app.alpha", file: "src/a.blood", line: 3u32 }, ProfSampleFrame { raw_sym: retain_sym.clone() }], count: 20u64 },
+            // Unrelated function
+            ProfSampleStack { frames: [ProfSampleFrame { raw_sym: "app.other", file: "src/o.blood", line: 1u32 }], count: 100u64 },
+        ],
+        total_samples: 200u64,
+        freq_hz: 999u64,
+    }
+    let no_syms = Map.new<u64, Vec<ProfSymLoc>>()
+    let no_labels = Map.new<str, (str, str)>()
+
+    // 1. Default aggregation preserves full sorted caller histogram & exact pct sum (100.0).
+    let (sp_all, _) = prof_sample_aggregate(parsed.clone(), "cycles:u", "perf", "llvm-symbolizer", no_syms.clone(), no_labels.clone(), "bench", "", true, 15u64, Option.None)
+    assert sp_all.callers_filter is Option.None
+    let saw_ret = false
+    for hf in sp_all.hot_fns {
+        if hf.fn_name.contains("retain") && hf.fn_name.contains("Sig") {
+            saw_ret = true
+            assert hf.samples == 100u64 && hf.top_caller == Option.Some("app.hot")
+            assert hf.callers.len() == 3u64
+            assert hf.callers[0u64].fn_name == "app.hot" && hf.callers[0u64].count == 60u64 && hf.callers[0u64].pct == 60.0 && hf.callers[0u64].loc == "src/hot.blood:42"
+            assert hf.callers[1u64].fn_name == "app.alpha" && hf.callers[1u64].count == 20u64 && hf.callers[1u64].pct == 20.0 && hf.callers[1u64].loc == "src/a.blood:3"
+            // app.beta upgrades file-only location to file:line on later sample.
+            assert hf.callers[2u64].fn_name == "app.beta" && hf.callers[2u64].count == 20u64 && hf.callers[2u64].pct == 20.0 && hf.callers[2u64].loc == "src/b.blood:7"
+            assert hf.callers[0u64].pct + hf.callers[1u64].pct + hf.callers[2u64].pct == 100.0
+        }
+    }
+    assert saw_ret
+
+    // Default text output keeps HOT FUNCTIONS and appends 1-line `next:` hint pointing to top fn.
+    let def_rep = ProfileReport {
+        schema: PROFILE_SCHEMA_V1, ok: true, exit_code: 0u8, target: psampt_target("release"),
+        summary: Option.None, hot: [], findings: [], saved: Option.None, compare: Option.None,
+        samples: Option.Some(sp_all),
+    }
+    let def_txt = render_profile(def_rep, blood.diag.RenderFormat.Tty).text
+    assert def_txt.contains("HOT FUNCTIONS")
+    assert def_txt.contains("next: blood profile app.main --callers app.other")
+    // Verify shell quoting when top_fn contains angle brackets.
+    let (sp_q, _) = prof_sample_aggregate(ProfSampleParsed { stacks: [ProfSampleStack { frames: [ProfSampleFrame { raw_sym: retain_sym.clone() }], count: 10u64 }], total_samples: 10u64, freq_hz: 999u64 }, "cycles:u", "perf", "none", no_syms.clone(), no_labels.clone(), "bench", "", false, 5u64, Option.None)
+    let q_txt = render_profile(ProfileReport { schema: PROFILE_SCHEMA_V1, ok: true, exit_code: 0u8, target: psampt_target("release"), summary: Option.None, hot: [], findings: [], saved: Option.None, compare: Option.None, samples: Option.Some(sp_q) }, blood.diag.RenderFormat.Tty).text
+    assert q_txt.contains("next: blood profile app.main --callers 'retain<")
+    // SIGPROF backend is self-time only; never suggest --callers (which would fail).
+    let (sp_sig, _) = prof_sample_aggregate(ProfSampleParsed { stacks: [ProfSampleStack { frames: [ProfSampleFrame { raw_sym: "app.hot" }], count: 10u64 }], total_samples: 10u64, freq_hz: 10000u64 }, "sigprof", "libprof.so", "none", no_syms.clone(), no_labels.clone(), "bench", "", false, 5u64, Option.None)
+    let sig_txt = render_profile(ProfileReport { schema: PROFILE_SCHEMA_V1, ok: true, exit_code: 0u8, target: psampt_target("release"), summary: Option.None, hot: [], findings: [], saved: Option.None, compare: Option.None, samples: Option.Some(sp_sig) }, blood.diag.RenderFormat.Tty).text
+    assert !sig_txt.contains("next: blood profile")
+
+    // 2. Substring filter matches retain_t_Sig (exact & raw_sym substring) and renders CALLERS table + additive JSON.
+    let (sp_sub, _) = prof_sample_aggregate(parsed.clone(), "cycles:u", "perf", "llvm-symbolizer", no_syms.clone(), no_labels.clone(), "bench", "retain_t_Sig", true, 15u64, Option.None)
+    assert sp_sub.hot_fns.len() == 1u64 && sp_sub.total_samples == 200u64
+    sp_sub.callers_filter = Option.Some("retain_t_Sig")
+    let sub_rep = ProfileReport {
+        schema: PROFILE_SCHEMA_V1, ok: true, exit_code: 0u8, target: psampt_target("release"),
+        summary: Option.None, hot: [], findings: [], saved: Option.None, compare: Option.None,
+        samples: Option.Some(sp_sub.clone()),
+    }
+    let sub_txt = render_profile(sub_rep.clone(), blood.diag.RenderFormat.Compact).text
+    assert sub_txt.contains("CALLERS of ") && !sub_txt.contains("HOT FUNCTIONS")
+    assert sub_txt.contains("60.0%") && sub_txt.contains("app.hot (src/hot.blood:42)")
+    assert sub_txt.contains("app.alpha (src/a.blood:3)") && sub_txt.contains("app.beta (src/b.blood:7)")
+    assert !sub_txt.contains("next: blood profile")
+    let sub_json = render_profile(sub_rep, blood.diag.RenderFormat.Json).text.trim()
+    assert sub_json.contains("\"callers_filter\":\"retain_t_Sig\"") && sub_json.contains("\"callers\":[") && sub_json.contains("\"fn_name\":\"app.hot\"") && sub_json.contains("\"loc\":\"src/hot.blood:42\"") && sub_json.contains("\"count\":60") && sub_json.contains("\"pct\":60")
+    let sp_dec = std.json.decode<ProfileSamples>(std.json.encode<ProfileSamples>(sp_sub.clone()))?
+    assert sp_dec == sp_sub
+    let legacy_fn = std.json.decode<ProfileSampledFn>("{\"fn_name\":\"app.f\",\"file\":\"a.blood\",\"line\":1,\"samples\":5,\"incl_samples\":5,\"self_pct\":50.0,\"incl_pct\":50.0}")?
+    assert legacy_fn.callers.len() == 0u64 && legacy_fn.top_caller is Option.None
+
+    // 3. Zero-match --callers filter emits clean unambiguous message without crashing.
+    let (sp_miss, _) = prof_sample_aggregate(parsed.clone(), "cycles:u", "perf", "llvm-symbolizer", no_syms.clone(), no_labels.clone(), "bench", "no_such_symbol_xyz", true, 15u64, Option.None)
+    assert sp_miss.hot_fns.len() == 0u64
+    sp_miss.callers_filter = Option.Some("no_such_symbol_xyz")
+    let miss_rep = ProfileReport {
+        schema: PROFILE_SCHEMA_V1, ok: true, exit_code: 0u8, target: psampt_target("release"),
+        summary: Option.None, hot: [], findings: [], saved: Option.None, compare: Option.None,
+        samples: Option.Some(sp_miss),
+    }
+    let miss_txt = render_profile(miss_rep, blood.diag.RenderFormat.Tty).text
+    assert miss_txt.contains("CALLERS: no sampled functions matching 'no_such_symbol_xyz'")
+
+    // 4. Exact match on root-only function with no callers recorded.
+    let (sp_exact, _) = prof_sample_aggregate(parsed, "cycles:u", "perf", "llvm-symbolizer", no_syms, no_labels, "bench", "app.other", true, 15u64, Option.None)
+    assert sp_exact.hot_fns.len() == 1u64 && sp_exact.hot_fns[0u64].callers.len() == 0u64 && sp_exact.hot_fns[0u64].top_caller is Option.None
+    sp_exact.callers_filter = Option.Some("app.other")
+    let ex_rep = ProfileReport {
+        schema: PROFILE_SCHEMA_V1, ok: true, exit_code: 0u8, target: psampt_target("release"),
+        summary: Option.None, hot: [], findings: [], saved: Option.None, compare: Option.None,
+        samples: Option.Some(sp_exact),
+    }
+    assert render_profile(ex_rep, blood.diag.RenderFormat.Tty).text.contains("(no callers recorded)")
+
+    // 5. CLI parsing & validation of --callers (valid implies sample + lines; missing/empty/incompatible rejected).
+    let inv_ok = parse_args(["profile", "app.main", "--callers", "retain_t_Sig", "--json"], "st", blood.diag.RenderFormat.Tty)?
+    let Command.Profile { req: rok } = inv_ok.cmd else { assert false; return }
+    assert rok.mode is ProfileMode.Sample { lines: true, callers: Option.Some("retain_t_Sig"), .. } && rok.filter == "retain_t_Sig"
+    assert verb_help("profile").contains("--callers SUBSTR") && verb_help("profile").contains("--callers=")
+    assert (try parse_args(["profile", "app.main", "--callers"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.MissingValue { flag: "--callers" } }
+    assert (try parse_args(["profile", "app.main", "--callers", "--json"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.MissingValue { flag: "--callers" } }
+    assert (try parse_args(["profile", "app.main", "--callers", ""], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+    assert (try parse_args(["profile", "app.main", "--callers", "   "], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+    assert (try parse_args(["profile", "app.main", "--callers=-bad"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+    assert (try parse_args(["profile", "app.main", "--callers", "hot", "--static"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+    assert (try parse_args(["profile", "app.main", "--callers", "hot", "--prove"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+    assert (try parse_args(["profile", "app.main", "--callers", "hot", "--asm"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+    assert (try parse_args(["profile", "app.main", "--callers", "hot", "--profdata", "p.profdata"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+    assert (try parse_args(["profile", "app.main", "--callers", "hot", "--samply"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+    assert (try parse_args(["profile", "app.main", "--callers", "hot", "--save", "base"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+    assert (try parse_args(["profile", "app.main", "--callers", "hot", "--fn", "other"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+    let linux = "x86_64-unknown-linux-gnu"
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { callers: Option.Some("hot"), sampler: Option.Some("sigprof") } }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { callers: Option.Some("hot"), sampler: Option.Some("perf") } }, 0u8, linux) is Option.None
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { callers: Option.Some("hot") }, save: Option.Some("b") }, 0u8, linux) is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "e", mode: ProfileMode.Sample { callers: Option.Some("") } }, 0u8, linux) is Option.Some
+    // #4092 P1: automatic SIGPROF fallback is disabled when --callers is requested.
+    assert psamp_allow_sigprof_fallback("auto", false)
+    assert !psamp_allow_sigprof_fallback("auto", true)
+    assert !psamp_allow_sigprof_fallback("perf", false)
+    assert !psamp_allow_sigprof_fallback("perf", true)
+    assert !psamp_allow_sigprof_fallback("sigprof", false)
+}
+
+test "profile sample: psamp_libprof_candidates searches PROF_DIR, exe_dir, then workspace target/prof" {
+    let all = psamp_libprof_candidates("/opt/prof", Option.Some("/usr/local/bin/blood"), "/repo")
+    assert all == ["/opt/prof/libprof.so", "/usr/local/bin/libprof.so", "/repo/target/prof/libprof.so"]
+
+    let no_env = psamp_libprof_candidates("", Option.Some("/usr/local/bin/blood"), "/repo")
+    assert no_env == ["/usr/local/bin/libprof.so", "/repo/target/prof/libprof.so"]
+
+    // Paths containing spaces or ':' are skipped because LD_PRELOAD splits on them.
+    let bad = psamp_libprof_candidates("/bad path", Option.Some("/a:b/blood"), "/good")
+    assert bad == ["/good/target/prof/libprof.so"]
+}
+
+test "profile sample: libprof exit status honors allow_exit and rejects signals" {
+    assert psamp_libprof_exit_failure(.Code { code: 0 }, "", []) is .None
+    assert psamp_libprof_exit_failure(.Code { code: 2 }, "boom\n", []) == Option.Some(ProfileFailure { verdict: "sample_failed", reason: "profile target exited with status 2: boom" })
+    assert psamp_libprof_exit_failure(.Code { code: 2 }, "boom\n", [2]) is .None
+    assert psamp_libprof_exit_failure(.Code { code: 2 }, "", [0, 2]) is .None
+    assert psamp_libprof_exit_failure(.Code { code: 0 }, "", [2]) == Option.Some(ProfileFailure { verdict: "sample_failed", reason: "profile target exited with status 0" })
+    assert psamp_libprof_exit_failure(.Signal { number: 9 }, "killed", [9]) == Option.Some(ProfileFailure { verdict: "sample_failed", reason: "profile target terminated by signal 9: killed" })
+    assert psamp_libprof_exit_failure(.Signal { number: 11 }, "", []) == Option.Some(ProfileFailure { verdict: "sample_failed", reason: "profile target terminated by signal 11" })
+    assert psamp_libprof_exit_failure(.Unknown, "", [0]) == Option.Some(ProfileFailure { verdict: "sample_failed", reason: "profile target exited abnormally" })
+
+    if std.os.target_os() == 0u8 {
+        provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+            let dir = blood.drive_core.scratch_work_dir("prof-sample-libprof-exit")?
+            defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+            let work_dir = "$dir/work"
+            std.os.mkdir_all(work_dir)?
+            let fake_lp = "$dir/libprof.so"
+            blood.drive_core.write_rsp(fake_lp, "")?
+            let target = "$dir/target"
+            let script = "#!/bin/sh\nmode=\"$$1\"\ncode=\"$$2\"\nif [ \"$$mode\" = 'write' ]; then\n  printf 'PROF_TOTAL samples=10 captured=10 dropped=0 interval_us=200 top=20\\n100.00%%        10  libc.so.6!memcpy\\n' > \"$$PROF_OUT\"\nfi\nif [ \"$$mode\" = 'sig' ]; then\n  kill -9 $$$$\nfi\nexit \"$$code\"\n"
+            psampt_write_exec(target, script)?
+
+            match psamp_run_linux_libprof(fake_lp, target, ProfileRequest { entry: "e", args: ["write", "0"] }, work_dir) {
+                Result.Ok(p) => assert p.total_samples == 10u64
+                Result.Err(_) => assert false
+            }
+            match psamp_run_linux_libprof(fake_lp, target, ProfileRequest { entry: "e", args: ["write", "2"] }, work_dir) {
+                Result.Ok { .. } => assert false
+                Result.Err(f) => assert f.verdict == "sample_failed" && f.reason.starts_with("profile target exited with status 2")
+            }
+            match psamp_run_linux_libprof(fake_lp, target, ProfileRequest { entry: "e", args: ["write", "2"], allow_exit: [2] }, work_dir) {
+                Result.Ok(p) => assert p.total_samples == 10u64
+                Result.Err(_) => assert false
+            }
+            match psamp_run_linux_libprof(fake_lp, target, ProfileRequest { entry: "e", args: ["write", "0"], allow_exit: [2] }, work_dir) {
+                Result.Ok { .. } => assert false
+                Result.Err(f) => assert f.verdict == "sample_failed" && f.reason.starts_with("profile target exited with status 0")
+            }
+            let work_sig = "$dir/work-sig"
+            std.os.mkdir_all(work_sig)?
+            match psamp_run_linux_libprof(fake_lp, target, ProfileRequest { entry: "e", args: ["sig", "0"], allow_exit: [9] }, work_sig) {
+                Result.Ok { .. } => assert false
+                Result.Err(f) => assert f.verdict == "sample_failed" && f.reason.starts_with("profile target terminated by signal 9")
+            }
+        }
+    }
+}
+
+test "profile sample: --bin callers hint keeps --bin, quotes paths, and skips unresolved symbols" {
+    let no_syms: Map<u64, Vec<ProfSymLoc>> = Map.new()
+    let no_labels: Map<str, (str, str)> = Map.new()
+    let (sp_ok, _) = prof_sample_aggregate(
+        ProfSampleParsed { stacks: [ProfSampleStack { frames: [ProfSampleFrame { raw_sym: "demo_demo.main" }], count: 10u64 }], total_samples: 10u64, freq_hz: 999u64 },
+        "cycles:u", "perf", "none", no_syms, no_labels, "probe", "", false, 5u64, .None,
+    )
+    for (bin_path, want_arg) in [
+        ("./probe", "./probe"),
+        ("./my probe", "'./my probe'"),
+        ("./it's probe", "'./it'\\''s probe'"),
+    ] {
+        let tgt = ProfileTarget { entry: bin_path.clone(), ..psampt_target("bin") }
+        let rep = ProfileReport {
+            schema: PROFILE_SCHEMA_V1, ok: true, exit_code: 0u8, target: tgt,
+            summary: .None, hot: [], findings: [], saved: .None, compare: .None,
+            samples: .Some(sp_ok.clone()),
+        }
+        let txt = render_profile(rep, blood.diag.RenderFormat.Tty).text
+        assert txt.contains("next: blood profile --bin $want_arg --callers demo_demo.main")
+    }
+    for raw in ["???", "??", "[unknown]", "0x100001234"] {
+        let (sp_unres, _) = prof_sample_aggregate(
+            ProfSampleParsed { stacks: [ProfSampleStack { frames: [ProfSampleFrame { raw_sym: raw.clone() }], count: 10u64 }], total_samples: 10u64, freq_hz: 999u64 },
+            "cycles:u", "perf", "none", no_syms, no_labels, "plain", "", false, 5u64, .None,
+        )
+        let tgt = ProfileTarget { entry: "./plain", ..psampt_target("bin") }
+        let rep = ProfileReport {
+            schema: PROFILE_SCHEMA_V1, ok: true, exit_code: 0u8, target: tgt,
+            summary: .None, hot: [], findings: [], saved: .None, compare: .None,
+            samples: .Some(sp_unres),
+        }
+        let txt = render_profile(rep, blood.diag.RenderFormat.Tty).text
+        assert txt.contains("HOT FUNCTIONS")
+        assert !txt.contains("next: blood profile")
+    }
+}
+
+priv fn psampt_distinct_threads() -> (str, u64) {
+    let (bt, rt) = provide { std.sys.SystemEnv } {
+        (std.sys.Env.var("BLOOD_THREADS") ?? "<unset>", std.sys.Env.var("RAYON_NUM_THREADS") ?? "<unset>")
+    }
+    let want: u64 = if bt != "7" && rt != "7" { 7 } else if bt != "11" && rt != "11" { 11 } else { 13 }
+    ("$bt:$rt", want)
+}
+
+test "profile sample: --threads picks base count, builds target env, and parses sample modes" {
+    let base_cases: Vec<(Vec<u64>, Option<u64>)> = [([], .None), ([4], .Some(4)), ([1, 4], .Some(1)), ([4, 1], .Some(1)), ([2, 4], .Some(2))]
+    for (counts, want) in base_cases { assert profile_base_threads(counts) == want }
+
+    let base_env: Vec<str> = [
+        "KEEP=1", "BLOOD_THREADS=9", "RAYON_NUM_THREADS=7", "BLOOD_THREADS_EXTRA=ok",
+        "BLOOD_PROFILE_STATS_FD=3", "BLOOD_PROFILE_ALLOC_SITES=1", "BLOOD_PROFILE_HEAP_LIVE=1", "BLOOD_PROFILE_STATS_PPID=42",
+    ]
+    let env_cases: Vec<(Vec<u64>, Vec<str>)> = [
+        ([], ["KEEP=1", "BLOOD_THREADS=9", "RAYON_NUM_THREADS=7", "BLOOD_THREADS_EXTRA=ok"]),
+        ([4], ["KEEP=1", "BLOOD_THREADS_EXTRA=ok", "BLOOD_THREADS=4", "RAYON_NUM_THREADS=4"]),
+        ([4, 1], ["KEEP=1", "BLOOD_THREADS_EXTRA=ok", "BLOOD_THREADS=1", "RAYON_NUM_THREADS=1"]),
+        ([2, 4], ["KEEP=1", "BLOOD_THREADS_EXTRA=ok", "BLOOD_THREADS=2", "RAYON_NUM_THREADS=2"]),
+    ]
+    for (counts, want) in env_cases { assert psamp_target_env_from(base_env, counts) == want }
+    assert psamp_target_env_from(["KEEP=1"], [4]) == ["KEEP=1", "BLOOD_THREADS=4", "RAYON_NUM_THREADS=4"]
+    assert psamp_target_env_override([]) is .None
+    assert psamp_target_env_override([4]) is .Some(_)
+
+    let cli_modes: Vec<(Vec<str>, bool, Option<str>)> = [
+        (["--sample"], false, .None), (["--lines"], true, .None), (["--callers", "hot"], true, .Some("hot")),
+    ]
+    let cli_cases: Vec<(str, Option<Vec<u64>>)> = [("4", .Some([4])), ("4,4", .Some([4])), ("4,1", .Some([4, 1])), ("0", .None)]
+    for (mode_flags, want_lines, want_callers) in cli_modes {
+        for (raw, want) in cli_cases {
+            let argv: Vec<str> = ["profile", "--threads", raw.clone()]
+            for f in mode_flags { argv.push(f.clone()) }
+            argv.push("app.main")
+            match want {
+                .Some(exp) => {
+                    let .Profile { req } = parse_args(argv, "st", .Tty)?.cmd else { assert false; return }
+                    let .Sample { lines, callers, .. } = req.mode else { assert false; return }
+                    assert req.threads == exp
+                    assert lines == want_lines
+                    assert callers == want_callers
+                }
+                .None => assert (try parse_args(argv, "st", .Tty)) is .Err(_)
+            }
+        }
+    }
+}
+
+test "profile sample: Linux backends forward base --threads and preserve inherited thread env when omitted" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("prof-sample-threads")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        let (work, ws, log, fake_perf, target) = ("$dir/work", "$dir/ws", "$dir/env.log", "$dir/perf", "$dir/target")
+        let qlog = std.os.shell_quote(log)
+        let fake_lp = "$ws/target/prof/libprof.so"
+        let can_preload = prof_sample_preload_path_valid(fake_lp)
+        std.os.mkdir_all(work)?
+        std.os.mkdir_all("$ws/target/prof")?
+        blood.drive_core.write_rsp(fake_lp, "")?
+
+        let (inh, want_t) = psampt_distinct_threads()
+        let other_t: u64 = want_t + 1
+        let single = "$want_t:$want_t"
+        psampt_write_exec(fake_perf, "#!/bin/sh\nsub=\"$$1\"; shift\nif [ \"$$sub\" = 'record' ]; then\n  out=''; prev=''\n  for a in \"$$@\"; do [ \"$$prev\" = '-o' ] && out=\"$$a\"; prev=\"$$a\"; done\n  printf '%s:%s' \"$${BLOOD_THREADS-<unset>}\" \"$${RAYON_NUM_THREADS-<unset>}\" > $qlog\n  printf 'PERFILE2' > \"$$out\"\n  exit 0\nfi\nprintf 'b 1 1.0: 1 cycles:u:\\n\\t401000 leaf (/tmp/b)\\n\\t400f00 main (/tmp/b)\\n'\n")?
+        psampt_write_exec(target, "#!/bin/sh\nprintf '%s:%s' \"$${BLOOD_THREADS-<unset>}\" \"$${RAYON_NUM_THREADS-<unset>}\" > $qlog\nprintf 'PROF_TOTAL samples=1 captured=1 dropped=0 interval_us=200 top=20\\n100.00%% 1 libc.so.6!memcpy\\n' > \"$$PROF_OUT\"\n")?
+
+        let cases: Vec<(Vec<u64>, str)> = [([], inh), ([want_t], single.clone()), ([want_t, 1], "1:1"), ([want_t, other_t], single.clone())]
+        for (counts, want) in cases {
+            let req = ProfileRequest { entry: "e", mode: .Sample {}, threads: counts.clone() }
+            blood.drive_core.write_rsp(log, "")?
+            assert psamp_run_linux_perf(fake_perf, "/bin/true", req, work, "p") is .Ok(_)
+            assert (std.sys.Fs.read_text(log) ?? "") == want
+            blood.drive_core.write_rsp(log, "")?
+            assert prof_run_linux_perf_user_ladder(fake_perf, "$dir/none", "/bin/true", req, work, "2") is .Ok(_)
+            assert (std.sys.Fs.read_text(log) ?? "") == want
+            if can_preload {
+                blood.drive_core.write_rsp(log, "")?
+                assert psamp_run_linux_libprof(fake_lp, target, req, work) is .Ok(_)
+                assert (std.sys.Fs.read_text(log) ?? "") == want
+            }
+        }
+
+        if can_preload && psamp_find_libprof(ws) == .Some(fake_lp) {
+            let want_note = "CPU sampling ran at base thread count t=$want_t; pass a single --threads N to sample another"
+            let note_cases: Vec<(Vec<u64>, bool)> = [([want_t], false), ([want_t, other_t], true)]
+            for (counts, expect_note) in note_cases {
+                blood.drive_core.write_rsp(log, "")?
+                let req = ProfileRequest { entry: "e", mode: .Sample { sampler: .Some("sigprof") }, threads: counts.clone() }
+                let sum_opt: Option<ProfileSummary> = .None
+                let duel_opt: Option<ProfileDuel> = .None
+                let thr_opt: Option<ProfileThreadSweep> = .None
+                let (_, s_opt, s_fail, s_notes) = profile_collect_rss_and_samples(req, target, [], .None, work, "", [], true, ws, Map.new<str, (str, str)>(), .Workspace, true, mut sum_opt, mut duel_opt, mut thr_opt)
+                assert s_fail is .None
+                assert s_opt is .Some(_)
+                assert (std.sys.Fs.read_text(log) ?? "") == single
+                assert s_notes.contains(want_note) == expect_note
+            }
+        }
+
+        let sizes = ProfBinSizes { binary_bytes: 0, text_bytes: 0, stripped_bytes: 0 }
+        let (sweep, _, base_ck) = prof_run_threads("/bin/sh", ["-c", "printf 'ck=%s\\n' \"$${BLOOD_THREADS-0}\""], [want_t, 1], 1, 0, 0, sizes, "e", work, false)?
+        assert sweep.base_threads == 1
+        assert base_ck == .Some(1)
+        assert (try prof_run_threads("/bin/true", [], [], 1, 0, 0, sizes, "e", work, false)) is .Err(.Os { code }) && code == std.os.EINVAL
+    }
+}
+
+test "profile sample: macOS sample excludes idle PoolTasks rescue-thread parks and keeps real waits" {
+    let (no_syms, no_labels): (Map<u64, Vec<ProfSymLoc>>, Map<str, (str, str)>) = (Map.new(), Map.new())
+    let (w, wt, u) = ("os_sync_wait_on_address", "os_sync_wait_on_address_with_timeout", "__ulock_wait2")
+    let (ip, rl, rm) = ("std.rt.pool_rescue_idle_park", "std.rt.pool_rescue_loop", "std.rt.pool_rescue_minimal_loop")
+    let raw = std.text.join([
+        "Analysis of sampling r (pid 77) every 1 millisecond", "Load Address:    0x100000000", "Call graph:",
+        "    100 Thread_1",
+        "    + 100 blood$$app.main$$aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  (in r) + 4  [0x100001000]  main.blood:6",
+        "    +   10 blood$$std.rt.pool_wait_with$$bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  (in r) + 4  [0x100001100]",
+        "    +     10 $w  (in libsystem_platform.dylib) + 8  [0x184000010]",
+        "    +       10 $u  (in libsystem_kernel.dylib) + 8  [0x184100010]",
+        "    100 Thread_2",
+        "    + 100 _pthread_start  (in libsystem_pthread.dylib) + 8  [0x184200010]",
+        "    +   100 blood$$$rl$$dddddddddddddddddddddddddddddddd  (in r) + 8  [0x100002100]  sync.blood:4210",
+        "    +     98 blood$$$ip$$cccccccccccccccccccccccccccccccc  (in r) + 8  [0x100002180]",
+        "    +     : 60 blood$$std.rt.park_u32_timeout_since$$eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee  (in r) + 8  [0x100002200]",
+        "    +     : | 60 $wt  (in libsystem_platform.dylib) + 8  [0x184000020]",
+        "    +     : |   60 $u  (in libsystem_kernel.dylib) + 8  [0x184100010]",
+        "    +     : 38 $w  (in libsystem_platform.dylib) + 8  [0x184000010]",
+        "    +     :   38 $u  (in libsystem_kernel.dylib) + 8  [0x184100010]",
+        "    +     1 blood$$std.rt.pool_rescue_pass$$ffffffffffffffffffffffffffffffff  (in r) + 4  [0x100002300]",
+        "    98 Thread_3",
+        "      98 _pthread_start  (in libsystem_pthread.dylib) + 8  [0x184200010]",
+        "        98 blood$$app.work$$11111111111111111111111111111111  (in r) + 4  [0x100003000]",
+    ], "\n")
+    let parsed = prof_sample_parse_apple(raw)
+    assert parsed.total_samples == 298
+    let (sp, folded, excluded) = aggregate_samples(parsed, "sample", "sample", "none", no_syms, no_labels, "r", "", true, 15, .Some("r.f"))
+    assert excluded == 98
+    assert sp.total_samples == 200
+    assert sp.mapped_samples == 200
+    assert !folded.contains(ip)
+    assert !folded.contains(wt)
+    assert folded.contains("$rl;std.rt.pool_rescue_pass 1\n")
+    assert folded.contains("$rl 1\n")
+    assert folded.contains("std.rt.pool_wait_with;$w;$u 10\n")
+    let seen: u64 = 0
+    for hf in sp.hot_fns {
+        if hf.fn_name == u { seen += 1; assert hf.samples == 10; assert hf.self_pct == 5.0; assert hf.top_caller == .Some(w.clone()); assert hf.callers.len() == 1 }
+        else if hf.fn_name == rl { seen += 1; assert hf.samples == 1; assert hf.incl_samples == 2 }
+        else if hf.fn_name == "_pthread_start" { seen += 1; assert hf.incl_samples == 100; assert hf.incl_pct == 50.0 }
+    }
+    assert seen == 3
+    assert sp.hot_lines.len() == 2
+    assert sp.hot_lines[0].fn_name == "app.main"
+    assert sp.hot_lines[0].self_pct == 45.0
+    let note = idle_pool_rescue_note(excluded)
+    assert note == .Some("excluded 98 idle PoolTasks rescue-thread samples")
+    assert idle_pool_rescue_note(1) == .Some("excluded 1 idle PoolTasks rescue-thread sample")
+    assert idle_pool_rescue_note(0) is .None
+    let base_rep = ProfileReport { schema: PROFILE_SCHEMA_V1, ok: true, exit_code: 0, target: psampt_target("bin"), summary: .None, hot: [], findings: [], saved: .None, compare: .None, samples: .Some(sp), note }
+    let txt = render_profile(base_rep, .Tty).text
+    assert txt.contains("note: excluded 98 idle PoolTasks rescue-thread samples")
+    assert txt.contains("HOT FUNCTIONS (sample @ 1000Hz, 200/200 mapped)")
+    let (sp_filt, _) = prof_sample_aggregate(parsed, "sample", "sample", "none", no_syms, no_labels, "r", wt, false, 15, .None)
+    let filt_txt = render_profile(ProfileReport { samples: .Some(sp_filt), ..base_rep.clone() }, .Tty).text
+    assert filt_txt.contains("samples: no matching sampled functions (200/200 mapped)")
+
+    let cases: Vec<(str, bool)> = [
+        ("$ip;$w;$u", true),
+        ("$rl;$ip;std.rt.park_u32;$w;$u", true),
+        ("$rm;$ip;std.rt.park_u32_timeout;std.rt.park_u32_timeout_since;std.rt.native_wait_once;$wt;$u", true),
+        ("qfnthunk_01;$ip;std.rt.park_u32_timeout_since;$wt;$u", true),
+        ("$rm;std.rt.pool_rescue_backoff_sleep;std.rt.park_u32_timeout_since;$wt;$u", false),
+        ("$rm;std.rt.park_u32_timeout_since;$wt;$u", false),
+        ("std.rt.pool_rescue_main;std.rt.park_u32_timeout_since;$wt;$u", false),
+        ("$rl;std.rt.pool_rescue_pass;std.rt.mutex_lock_at;$w;$u", false),
+        ("$ip;$wt;__error", false), ("$ip;os_unfair_lock_lock;$u", false),
+        ("$ip;std.rt.park_u32_timeout_since;nanosleep;__semwait_signal", false),
+        ("std.rt.pool_park_idle_on;std.rt.pool_park_inner_on;$w;$u", false),
+        ("std.tasks.pool_scope_exit;std.rt.pool_wait_with;std.rt.pool_park_inner_on;$w;$u", false),
+        ("app.main;std.rt.park_u32_timeout_since;$wt;$u", false),
+        ("app.pool_rescue_idle_park;$w;$u", false), ("$u", false),
+    ]
+    for (spec, expect_drop) in cases {
+        let frames: Vec<ProfSampleFrame> = [ProfSampleFrame { raw_sym: s.clone() } for s in spec.split(";")]
+        let p = ProfSampleParsed { stacks: [ProfSampleStack { frames, count: 4 }], total_samples: 4, freq_hz: 1000 }
+        let (got, gf) = prof_sample_aggregate(p, "sample", "sample", "none", no_syms, no_labels, "r", "", false, 5, .Some("c.f"))
+        let want: u64 = if expect_drop { 0 } else { 4 }
+        assert got.total_samples == want
+        assert got.mapped_samples == want
+        assert (got.hot_fns.len() == 0) == expect_drop
+        assert (gf == "") == expect_drop
+    }
+
+    // On-CPU backends keep rescue parks; all-excluded renders neutrally; symbolizer inlines apply with or without --lines.
+    let idle_frames: Vec<ProfSampleFrame> = [ProfSampleFrame { raw_sym: ip.clone() }, ProfSampleFrame { raw_sym: w.clone() }, ProfSampleFrame { raw_sym: u.clone() }]
+    let idle_p = ProfSampleParsed { stacks: [ProfSampleStack { frames: idle_frames.clone(), count: 3 }], total_samples: 3, freq_hz: 1000 }
+    for backend in ["xctrace", "perf", "libprof.so"] {
+        let (got, _, ex) = aggregate_samples(idle_p, backend, backend, "none", no_syms, no_labels, "r", "", false, 5, .None)
+        assert ex == 0
+        assert got.total_samples == 3
+        assert got.mapped_samples == 3
+    }
+    let (sp_zero, _) = prof_sample_aggregate(idle_p, "sample", "sample", "none", no_syms, no_labels, "r", "", false, 5, .None)
+    let zero_txt = render_profile(ProfileReport { samples: .Some(sp_zero.clone()), ..base_rep.clone() }, .Tty).text
+    assert zero_txt.contains("samples: 0 sample samples\n")
+    let perf_zero = ProfileSamples { event: "cycles:u", backend: .Some("perf"), ..sp_zero.clone() }
+    let perf_txt = render_profile(ProfileReport { samples: .Some(perf_zero.clone()), ..base_rep.clone() }, .Tty).text
+    assert perf_txt.contains("samples: 0 cycles:u samples (workload too short)\n")
+    sp_zero.callers_filter = .Some(u.clone())
+    let zero_c_txt = render_profile(ProfileReport { samples: .Some(sp_zero), ..base_rep.clone() }, .Tty).text
+    assert zero_c_txt.contains("CALLERS: 0 sample samples\n")
+    perf_zero.callers_filter = .Some(u.clone())
+    let perf_c_txt = render_profile(ProfileReport { samples: .Some(perf_zero), ..base_rep }, .Tty).text
+    assert perf_c_txt.contains("CALLERS: 0 cycles:u samples (workload too short)\n")
+    let sm: Map<u64, Vec<ProfSymLoc>> = Map.new()
+    sm.insert(0x1000, [ProfSymLoc { fn_name: "std.rt.park_u32" }, ProfSymLoc { fn_name: "blood$$$ip$$cccccccccccccccccccccccccccccccc" }])
+    let sym_p = ProfSampleParsed {
+        stacks: [
+            ProfSampleStack { frames: [ProfSampleFrame { raw_sym: "???", addr: 0x1001, module: "r" }, ProfSampleFrame { raw_sym: w.clone() }, ProfSampleFrame { raw_sym: u.clone() }], count: 7 },
+            ProfSampleStack { frames: [ProfSampleFrame { raw_sym: "app.wait" }, ProfSampleFrame { raw_sym: w.clone() }, ProfSampleFrame { raw_sym: u.clone() }], count: 2 },
+        ],
+        total_samples: 12, freq_hz: 1000,
+    }
+    for wl in [true, false] {
+        let (sym_sp, sym_fold, sym_ex) = aggregate_samples(sym_p, "sample", "sample", "atos", sm, no_labels, "r", "", wl, 5, .Some("s.f"))
+        assert sym_ex == 7
+        assert sym_sp.total_samples == 5
+        assert sym_sp.mapped_samples == 2
+        assert sym_fold == "app.wait;$w;$u 2\n"
+    }
+    // Saturated synthetic totals keep total_samples >= kept and report the directly tracked excluded count.
+    let sat_cases: Vec<(u64, u64)> = [(std.u64.MAX - 5, 10), (10, std.u64.MAX), (std.u64.MAX, std.u64.MAX)]
+    for (work_n, idle_n) in sat_cases {
+        let sat_p = ProfSampleParsed { stacks: [ProfSampleStack { frames: [ProfSampleFrame { raw_sym: "app.work" }], count: work_n }, ProfSampleStack { frames: idle_frames.clone(), count: idle_n }], total_samples: std.u64.MAX, freq_hz: 1000 }
+        let (sat_sp, _, sat_ex) = aggregate_samples(sat_p, "sample", "sample", "none", no_syms, no_labels, "r", "", false, 5, .None)
+        assert sat_sp.total_samples == work_n
+        assert sat_sp.mapped_samples == work_n
+        assert sat_ex == idle_n
+        assert idle_pool_rescue_note(sat_ex) == .Some("excluded $idle_n idle PoolTasks rescue-thread samples")
+    }
+}

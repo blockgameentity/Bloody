@@ -1,0 +1,442 @@
+/// The pool lends a runnable token when jobs wait while holders sleep in a call the runtime was not told
+/// about ([[pool_lent_due]]): the job that ends the wait still runs, and the loan goes back after it.
+namespace std.rt;
+
+priv shareable extern service LentPipe {
+    @target(os: "linux", os: "macos")
+    fn pipe(mut fds: std.sys.PipePair) -> i32 fails { std.os.Errno } = "pipe";
+}
+
+/// One `accept` the runtime knows nothing about. Whether it got a connection.
+priv fn lent_accept(listener: i32) -> bool needs { std.os.Libc } {
+    let fd = std.os.from_raw(listener)
+    let got = try std.os.unix_accept(fd)
+    let _ = std.os.into_raw(move fd)
+    match move got {
+        .Ok(conn) => { std.os.close_quiet(move conn); true }
+        .Err(_) => false,
+    }
+}
+
+priv fn lent_connect(path: str, n: u64) -> bool needs { std.os.Libc } {
+    for _ in 0..n {
+        match (try std.os.unix_connect(path)) {
+            .Ok(conn) => std.os.close_quiet(move conn),
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// One byte from a pipe with a plain `read`. Whether it came.
+priv fn lent_read(raw: i32) -> bool needs { std.os.Libc } {
+    let fd = std.os.from_raw(raw)
+    let buf: [u8; 1] = [0; 1]
+    let got = try std.os.Fd.read(fd, mut buf)
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Ok(n) => n == 1,
+        .Err(_) => false,
+    }
+}
+
+priv fn lent_write(raw: i32, n: u64) -> bool needs { std.os.Libc } {
+    for _ in 0..n {
+        loop {
+            match (try std.os.Libc.write(raw, b"x")) {
+                .Ok(_) => break,
+                .Err(e) => { if e.code != std.os.EINTR { return false } },
+            }
+        }
+    }
+    true
+}
+
+/// Hands `f` the two ends of a pipe.
+priv fn lent_with_pipe(f: |i32, i32| -> ()) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target_os() >= 2 { fail std.os.Errno { code: std.os.ENOSYS } }
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    provide { LentPipe } { let _ = LentPipe.pipe(mut ends)? }
+    let rx: std.os.Fd = std.os.from_raw(ends.read)
+    defer std.os.close_quiet(move rx)
+    let tx: std.os.Fd = std.os.from_raw(ends.write)
+    defer std.os.close_quiet(move tx)
+    f(ends.read, ends.write)
+}
+
+/// Whether `width()` tasks and the owner all come back from a wait on `rx` once the send queued
+/// behind them has run: raw accepts and one connecting task for a socket at `path`, raw reads and
+/// one writing task on `tx` for a pipe (no `path`).
+priv fn lent_stall_ends(path: str, rx: i32, tx: i32) -> bool needs { std.os.Libc, std.tasks.Tasks } {
+    let n = std.tasks.Tasks.width()
+    scope {
+        let waiters: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+        for _ in 0..n {
+            let t = fork { if path == "" { lent_read(rx) } else { lent_accept(rx) } }
+            waiters.push_linear(move t)
+        }
+        let sender = fork { if path == "" { lent_write(tx, n + 1) } else { lent_connect(path, n + 1) } }
+        let ok = if path == "" { lent_read(rx) } else { lent_accept(rx) }
+        for t in move waiters { ok = t.join_ok() && ok }
+        sender.join_ok() && ok
+    }
+}
+
+/// Runs 400 short jobs, the last of which writes the bytes that end `width()` raw reads queued ahead
+/// of them. How long that took, or nothing when a read or the write failed.
+priv fn lent_short_jobs_ns(rx: i32, tx: i32) -> Option<u64> needs { std.os.Libc, std.tasks.Tasks } {
+    let n = std.tasks.Tasks.width()
+    let done = std.sync.Atomic.new(0u64)
+    let ok = true
+    let start = std.perf.now_ns()
+    scope {
+        let waiters: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+        for _ in 0..n {
+            let t = fork { lent_read(rx) }
+            waiters.push_linear(move t)
+        }
+        for _ in 0u64..400u64 {
+            let t = fork { if done.fetch_add(1, .AcqRel) == 399 { lent_write(tx, n) } else { true } }
+            waiters.push_linear(move t)
+        }
+        for t in move waiters { ok = t.join_ok() && ok }
+    }
+    if ok { .Some(std.perf.now_ns().saturating_sub(start)) } else { .None }
+}
+
+/// Whether the host allows the threads these tests need: one per token, two for the jobs behind them,
+/// and the rescue thread.
+priv fn lent_threads_ok() -> bool needs { std.tasks.Tasks } {
+    std.tasks.Tasks.carrier_limit() >= std.tasks.Tasks.width() + 2 && pool_rescue_budget_ok(pool_at(0))
+}
+
+/// Whether the pool has every lent token back within five seconds.
+priv fn lent_all_back() -> bool {
+    let f = std.sync.WaitFlag.new()
+    defer f.close()
+    for _ in 0u64..500u64 {
+        if std.rt.atomic_load_at<u64>(pool_at(POOL_LENT_OFF), .SeqCst) == 0 { return true }
+        let _ = f.wait_timeout(10_000_000)
+    }
+    false
+}
+
+@timeout(ms: 30000)
+test "a queued connect runs while every slot and the owner wait in a raw unix_accept" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if !lent_threads_ok() { return }
+        let root: str = std.os.temp_dir("/tmp", "lent_accept")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path: str = std.path.join(root, "sock")
+        let n = std.tasks.Tasks.width()
+        let listener: std.os.Fd = std.os.unix_listen(path, (n + 1).to_i32())?
+        defer std.os.close_quiet(move listener)
+        let raw = listener.borrow().raw_fd()
+        assert lent_stall_ends(path, raw, -1)
+        assert std.tasks.Tasks.width() == n && lent_all_back()
+    }
+}
+
+@timeout(ms: 30000)
+test "a queued write runs while every slot and the owner wait in a raw pipe read" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if !lent_threads_ok() { return }
+        lent_with_pipe(|rx, tx| { assert lent_stall_ends("", rx, tx) && lent_all_back() })?
+    }
+}
+
+@timeout(ms: 30000)
+test "a loan stays out for one job after another while every slot waits in a raw pipe read" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if !lent_threads_ok() { return }
+        lent_with_pipe(|rx, tx| {
+            let took = lent_short_jobs_ns(rx, tx) ?? { assert false; 0 }
+            // One loan comes within a second. A new one per job would take over a minute.
+            assert took < 10_000_000_000 && lent_all_back()
+        })?
+    }
+}
+
+/// Whether `check` holds in a forked copy of this process, where it may set up a pool of its own.
+priv fn lent_in_child(check: || -> bool) -> bool fails { std.os.Errno } {
+    provide { A17WaitUnwindChild } {
+        let pid = A17WaitUnwindChild.fork()
+        if pid < 0 { return false }
+        if pid == 0 {
+            let _ = A17WaitUnwindChild.alarm(15)
+            A17WaitUnwindChild.exit_now(if check() { 0 } else { 1 })
+        }
+        let st = std.sys.SpawnStatus { value: -1 }
+        loop {
+            let got: std.os.Attempt<i32> = try {
+                .Done(A17WaitUnwindChild.waitpid(pid, mut st, 0)?)
+            } catch {
+                std.os.Errno { code } => std.os.interrupted<i32>(code),
+            }
+            if std.os.settle(got)? is .Some(_) { break }
+        }
+        st.value == 0
+    }
+}
+
+/// A pool with one token of several asks for the rescue thread, which may widen it, when it is asked for
+/// its width.
+priv fn lent_narrowed_child() -> bool {
+    if sync02_fresh_pool(2) != 2 { return true }
+    let page = pool_at(0)
+    if !pool_rescue_budget_ok(page) { return true }
+    pool_st(page + POOL_TARGET_OFF, 1)
+    let (lock, owner) = (page + POOL_SPAWN_LOCK_OFF, page + POOL_SPAWN_OWNER_OFF)
+    if !std.rt.mutex_try_lock_at(lock, owner) { return false }
+    let left_alone = pool_width() == 1 && pool_ld(page + POOL_RESCUE_STATE_OFF) == 0
+    std.rt.mutex_unlock_at(lock, owner)
+    left_alone && pool_width() == 1 && pool_ld(page + POOL_RESCUE_STATE_OFF) != 0
+}
+
+test "no rescue thread starts beside the start of the first carrier" {
+    if std.os.target_os() >= 2 { return }
+    assert lent_in_child(lent_narrowed_child)?
+}
+
+/// A pool of four carriers that may have six threads. This thread and four others are taken, so one is left.
+priv fn lent_last_thread_child() -> bool {
+    if sync02_fresh_pool(2) != 2 { return true }
+    let page = pool_at(0)
+    pool_st(page + POOL_BASE_CAP_OFF, 4)
+    pool_st(page + POOL_WIDTH_OFF, 4)
+    pool_st(page + BLK_BUDGET_OFF, 6)
+    pool_st(page + BLK_BUDGET_USED_OFF, 4)
+    pool_ensure_first_worker_on(page)
+        && pool_ld(page + BLK_BUDGET_USED_OFF) == 5 && pool_ld(page + POOL_RESCUE_STATE_OFF) != 0
+}
+
+test "the last thread the budget allows goes to a carrier, and the rescue thread needs none" {
+    if std.os.target_os() >= 2 { return }
+    assert lent_in_child(lent_last_thread_child)?
+}
+
+test "a lent token raises what the pool may hold, never its width, and is shed once it ends" {
+    assert POOL_LENT_OFF == POOL_P_MASK_OFF + 8 && POOL_LENT_OFF + 8 <= POOL_SEARCHING_OFF
+    let page: u64 = r5_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    pool_st(page + POOL_WIDTH_OFF, 8)
+    pool_st(page + POOL_BASE_TARGET_OFF, 2)
+    pool_st(page + POOL_TARGET_OFF, 2)
+    assert pool_p_take(page, 0) && pool_p_take(page, 1) && !pool_p_take(page, 2)
+    assert !pool_need_wake_after_seqcst(page) && pool_p_free(page) == 0
+
+    pool_st(page + POOL_LENT_OFF, 1)
+    assert pool_target_on(page) == 2 && pool_need_wake_after_seqcst(page) && pool_p_free(page) == 1
+    assert pool_p_take(page, 2) && !pool_p_take(page, 3) && !pool_p_over(page)
+    // The controller keeps its own word: it narrows and widens under a loan without touching it.
+    assert !pool_apply_ctl_target_with(page, 1, 0, false) && pool_p_limit_on(page) == 2 && pool_p_over(page)
+    assert pool_apply_ctl_target_with(page, 2, 0, false) && pool_p_limit_on(page) == 3 && !pool_p_over(page)
+
+    pool_st(page + POOL_LENT_OFF, 0)
+    assert pool_p_over(page) && pool_p_give(page, 2) && !pool_p_over(page) && !pool_p_take(page, 2)
+}
+
+/// A thread that sleeps in a raw `read`. The first byte lets it compute for [[POOL_AWAKE_CPU_NS]] and
+/// sleep again, the second one ends it. `refused` says the host had no thread to spare for it.
+priv struct Sleeper { clock: std.sync.Atomic<u64>, refused: std.sync.Atomic<bool>, owner: u64, rx: i32, tx: i32 }
+
+/// Whether `done` comes true within ten seconds, while this thread spins.
+priv fn lent_spins_until(done: || -> bool) -> bool {
+    let start = std.perf.now_ns()
+    loop {
+        if done() { break true }
+        if std.perf.now_ns().saturating_sub(start) > 10_000_000_000 { break false }
+    }
+}
+
+priv fn Sleeper.run(s: Sleeper) needs { std.os.Libc } {
+    // Without a thread to spare the fork runs this itself, and nobody would end the sleep.
+    if pool_tid() == s.owner {
+        s.refused.store(true, .Release)
+        return
+    }
+    let clock = thread_cpu_clock()
+    s.clock.store(clock, .Release)
+    if lent_read(s.rx) {
+        let (used, _) = thread_look(clock)
+        let _ = lent_spins_until(|| -> bool { thread_look(clock).0 >= used + POOL_AWAKE_CPU_NS })
+    }
+    let _ = lent_read(s.rx)
+    thread_clock_drop(clock)
+}
+
+/// Waits until the sleeper runs, has used `cpu` more than `since` and sleeps. Answers what it has used.
+priv fn Sleeper.settled(s: Sleeper, since: u64, cpu: u64) -> u64 {
+    let start = std.perf.now_ns()
+    loop (used: u64 = 0) {
+        assert std.perf.now_ns().saturating_sub(start) < 10_000_000_000
+        pr2937_sleep_ms(5)
+        let clock = s.clock.load(.Acquire)
+        let (now, ready) = thread_look(clock)
+        if now == used && now != 0 && now.saturating_sub(since) >= cpu && !ready && !linux_thread_ready(clock) { break now }
+        continue(now)
+    }
+}
+
+/// Lets the sleeper compute, and waits until it sleeps again.
+priv fn Sleeper.compute(s: Sleeper) needs { std.os.Libc } {
+    let slept = s.settled(0, 0)
+    assert lent_write(s.tx, 1)
+    let _ = s.settled(slept, POOL_AWAKE_CPU_NS)
+}
+
+/// Hands `f` a sleeper that sleeps, on a host with a thread to spare for it.
+priv fn lent_with_sleeper(f: |Sleeper| -> ()) needs { std.os.Libc } fails { std.os.Errno } {
+    lent_with_pipe(|rx, tx| {
+        let s = Sleeper {
+            clock: std.sync.Atomic.new(0u64), refused: std.sync.Atomic.new(false), owner: pool_tid(), rx, tx,
+        }
+        provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+            scope {
+                let thread = fork { s.run() }
+                if !s.refused.load(.Acquire) {
+                    defer { let _ = lent_write(tx, 2) }
+                    let _ = s.settled(0, 0)
+                    f(s)
+                }
+                thread.join_ok()
+            }
+        }
+    })?
+}
+
+/// Whether the host shows which threads are running or wait for a CPU, as the calling one is.
+priv fn lent_host_shows_threads() -> bool needs { std.os.Libc } {
+    std.os.target_os() == 1 || std.sys.telemetry_read_small("/proc/thread-self/stat").contains(") R ")
+}
+
+@timeout(ms: 30000)
+test "one thread can tell how much CPU another one used and whether it wants more" {
+    if std.os.target_os() >= 2 { return }
+    assert thread_look(0) == (0, false)
+    let mine = thread_cpu_clock()
+    defer thread_clock_drop(mine)
+    let (used, ready) = thread_look(mine)
+    provide { std.os.Libc } {
+        // The thread that asks is running.
+        assert used != 0 && (ready || linux_thread_ready(mine)) == lent_host_shows_threads()
+        lent_with_sleeper(|s| s.compute())?
+    }
+}
+
+/// Lets slot `slot` of `page` hold a token for the thread with CPU clock `clock`, which stays the caller's.
+priv fn lent_hold(page: u64, slot: u64, clock: u64) {
+    pool_st(pool_slot_stats_addr(page, slot) + ST_CPU_CLOCK, clock)
+    assert pool_p_take(page, slot)
+}
+
+@timeout(ms: 30000)
+test "a thread new in a slot is looked at by its own clock" {
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    let page: u64 = r5_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    pool_st(page + POOL_WIDTH_OFF, POOL_SLOTS)
+    let mine = thread_cpu_clock()
+    defer thread_clock_drop(mine)
+    provide { std.os.Libc } {
+        lent_with_sleeper(|s| {
+            lent_hold(page, 0, mine)
+            assert pool_sample_holders(page) == (0, 0) && pool_p_give(page, 0)
+
+            // This thread makes way for the sleeper. What this one used says nothing about that one.
+            lent_hold(page, 0, s.clock.load(.Acquire))
+            assert pool_sample_holders(page) == (0, 0)
+            assert pool_sample_holders(page) == (1, 1)
+        })?
+    }
+}
+
+@timeout(ms: 30000)
+test "a sample tells holders that sleep from those that compute or move on, past 64 slots too" {
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    let page: u64 = r5_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    defer pool_chunk_unmap(pool_chunk_at(page, 1))
+    assert pool_chunk_ensure_locked(page, 65)
+    pool_st(page + POOL_WIDTH_OFF, 128)
+    let mine = thread_cpu_clock()
+    defer thread_clock_drop(mine)
+    provide { std.os.Libc } {
+        lent_with_sleeper(|s| {
+            let clock = s.clock.load(.Acquire)
+            for slot in [0u64, 1, 65] { lent_hold(page, slot, clock) }
+            // Nothing is known before the first sample.
+            assert pool_sample_holders(page) == (0, 0)
+            assert pool_sample_holders(page) == (3, 3)
+
+            // Slot 1 ends a job, and slot 65 is back from a block.
+            pool_stat_completed_inc(page, 1)
+            assert pool_p_give(page, 65) && pool_p_take(page, 65)
+            assert pool_sample_holders(page) == (1, 1)
+            assert pool_sample_holders(page) == (3, 3)
+
+            // The thread sleeps now, but it computed since the last sample.
+            s.compute()
+            assert pool_sample_holders(page) == (3, 0)
+            assert pool_sample_holders(page) == (3, 3)
+
+            // This thread uses little CPU between two samples, but it is running.
+            assert pool_p_give(page, 1)
+            lent_hold(page, 1, mine)
+            let _ = pool_sample_holders(page)
+            assert pool_sample_holders(page) == (3, if lent_host_shows_threads() { 2 } else { 3 })
+            assert pool_p_give(page, 1) && pool_sample_holders(page) == (2, 2)
+        })?
+    }
+}
+
+/// What a pool of `target` tokens with `lent` more on loan should lend next, when `asleep` holders
+/// sleep like `s`, `awake` ones run like this thread and `moving` ones end jobs.
+priv fn lent_next(s: Sleeper, target: u64, lent: u64, asleep: u64, awake: u64, moving: u64, starved: bool) -> u64 {
+    let page: u64 = r5_zero_buf(POOL_PAGE_BYTES)
+    defer rt_free(page)
+    pool_st(page + POOL_WIDTH_OFF, POOL_SLOTS)
+    let mine = thread_cpu_clock()
+    defer thread_clock_drop(mine)
+    let all = asleep + awake + moving
+    for slot in 0..all { lent_hold(page, slot, if slot < asleep { s.clock.load(.Acquire) } else { mine }) }
+    let _ = pool_sample_holders(page)
+    for slot in asleep + awake..all { pool_stat_completed_inc(page, slot) }
+    pool_lent_due(page, target, lent, starved)
+}
+
+@timeout(ms: 30000)
+test "the pool lends one token more than it has stalled holders, and only for ones that sleep" {
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    provide { std.os.Libc } {
+        lent_with_sleeper(|s| {
+            assert lent_next(s, 4, 0, 4, 0, 0, true) == 1
+            // The lent token works through the queue while the four stay stalled: it stays out.
+            assert lent_next(s, 4, 1, 4, 0, 1, true) == 1
+            // Its job stalls as well.
+            assert lent_next(s, 4, 1, 5, 0, 0, true) == 2
+            // One of the four came back, then all of them did.
+            assert lent_next(s, 4, 2, 4, 0, 2, true) == 1
+            assert lent_next(s, 4, 1, 3, 0, 2, true) == 0
+            // Threads back from blocks hold more than the target allows, and all of them stall.
+            assert lent_next(s, 4, 0, 6, 0, 0, true) == 3
+
+            // Without jobs that wait for a token there is no new loan, and the old one stays.
+            assert lent_next(s, 4, 0, 4, 0, 0, false) == 0
+            assert lent_next(s, 4, 1, 5, 0, 0, false) == 1
+            assert lent_next(s, 4, 1, 3, 0, 2, false) == 0
+
+            // Jobs that compute get no loan, and one that sleeps among them gets one.
+            if lent_host_shows_threads() {
+                assert lent_next(s, 4, 0, 0, 4, 0, true) == 0
+                assert lent_next(s, 4, 0, 1, 3, 0, true) == 1
+                assert lent_next(s, 4, 1, 1, 4, 0, true) == 1
+                // The one that slept computes now.
+                assert lent_next(s, 4, 1, 0, 4, 1, true) == 0
+            }
+        })?
+    }
+}

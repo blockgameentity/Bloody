@@ -1,0 +1,1383 @@
+/// Dot resolution in one place: the receiver's head (through `view`), the four candidate tiers
+/// in strict precedence, and tier 1's reserved `.copy()`. Within one tier more than one match is
+/// `Ambiguous`, never a guess; every receiver dot call flows through `Obligation.DotChoice` and
+/// a receiver whose head is still an inference variable waits until the fixpoint binds it.
+namespace blood.check;
+
+/// Candidate precedence for `recv.member(..)`, first tier with a match wins: a reserved intrinsic
+/// (`.copy()`), the exact companion `fn Owner.member` (also on `Self`), a trait-namespace helper
+/// (`fn Trait.helper<I: Trait>`, b910), then a trait method with an impl for the head.
+@derive(Eq, Copy)
+pub enum DotTier { Intrinsic, Companion, TraitHelper, TraitMethod }
+
+pub fn DotTier.rank(t: DotTier) -> u64 {
+    match t { DotTier.Intrinsic => 0, DotTier.Companion => 1, DotTier.TraitHelper => 2, DotTier.TraitMethod => 3 }
+}
+
+@derive(Eq, Copy)
+pub enum PrimHead { Text, Bool, Slice, Bytes, Array, Buf, Simd, Scalar { ty: blood.TyId } }
+
+@derive(Eq, Copy)
+pub enum HeadKey { Nominal { row: u32 }, SelfTy, Param { index: u32 }, Prim { head: PrimHead } }
+
+@derive(Copy)
+pub enum HeadState { Known { head: HeadKey }, Pending, Headless }
+
+/// `ret` is the candidate's own return type, filled only where a same-tier tie may need it.
+pub struct DotEntry { member: str, tier: DotTier, owner: HeadKey, target: u32, ret: Option<blood.TyId>, no_result_narrow: bool = false }
+
+pub enum DotPick { Chosen { entry: DotEntry }, Ambiguous { targets: Vec<u32> }, Missing }
+
+/// The head of `recv` through every outer `view` (`KEYS[i].name()` reads `Key`, not `view Key`).
+/// A nominal head is its signature row; one naming the subject itself (no slots) is `SelfTy`.
+pub fn dot_head(mut inf: InferTable, types: blood.Types, sigs: blood.Sigs, recv: blood.TyId) -> HeadState {
+    let cur = dot_strip_view(mut inf, types, recv)
+    let k = blood.Ordinal.index(cur)
+    // A malformed table can hand back a row outside the arena; the head is unknown, not a trap.
+    if k >= types.nodes.len() { return HeadState.Headless }
+    match types.nodes[k] {
+        blood.TyNode.Infer { .. } => HeadState.Pending
+        blood.TyNode.Named { slot, .. } => if slot.slots.len() == 0 {
+            HeadState.Known { head: HeadKey.SelfTy }
+        } else {
+            match blood.row_at(sigs, slot) {
+                .Some(value) => HeadState.Known { head: HeadKey.Nominal { row: value } }
+                .None => HeadState.Headless
+            }
+        }
+        blood.TyNode.Param { index } => HeadState.Known { head: HeadKey.Param { index } }
+        blood.TyNode.Str => HeadState.Known { head: HeadKey.Prim { head: PrimHead.Text } }
+        blood.TyNode.Bool => HeadState.Known { head: HeadKey.Prim { head: PrimHead.Bool } }
+        blood.TyNode.Slice { elem } => {
+            let elem_ty = InferTable.resolve(mut inf, types, elem)
+            let e = blood.Ordinal.index(elem_ty)
+            if e >= types.nodes.len() { HeadState.Headless }
+            else if types.nodes[e] is blood.TyNode.Infer {
+                HeadState.Pending
+            } else {
+                let head = if dot_is_u8(types.nodes[e]) { PrimHead.Bytes } else { PrimHead.Slice }
+                HeadState.Known { head: HeadKey.Prim { head } }
+            }
+        }
+        blood.TyNode.Array { .. } => HeadState.Known { head: HeadKey.Prim { head: PrimHead.Array } }
+        blood.TyNode.Buf { .. } => HeadState.Known { head: HeadKey.Prim { head: PrimHead.Buf } }
+        blood.TyNode.Simd { lane } => {
+            let i = blood.Ordinal.index(InferTable.resolve(mut inf, types, lane))
+            if i >= types.nodes.len() { HeadState.Headless }
+            else if types.nodes[i] is blood.TyNode.Infer { HeadState.Pending }
+            else { HeadState.Known { head: HeadKey.Prim { head: PrimHead.Simd } } }
+        }
+        blood.TyNode.Int { .. } | blood.TyNode.Float { .. } => HeadState.Known { head: HeadKey.Prim { head: PrimHead.Scalar { ty: cur } } }
+        _ => HeadState.Headless
+    }
+}
+
+/// The first tier with a candidate for `(member, head)`: one is chosen, more are ambiguous.
+pub fn dot_pick(dots: Vec<DotEntry>, member: str, head: HeadKey) -> DotPick {
+    let best_tier: u64 = 4
+    let first: Option<u64> = .None
+    let targets: Vec<u32> = []
+    for i in 0..dots.len() {
+        let e = dots[i]
+        if e.owner != head || e.member != member { continue }
+        let tier = DotTier.rank(e.tier)
+        if tier > best_tier { continue }
+        if tier < best_tier {
+            best_tier = tier
+            first = .Some(i)
+            targets.clear()
+        } else if targets.len() != 0 {
+            targets.push(e.target)
+        } else if first is .Some(prev) {
+            targets.push(dots[prev].target)
+            targets.push(e.target)
+        }
+    }
+    if targets.len() != 0 { return DotPick.Ambiguous { targets } }
+    if first is .Some(i) { return DotPick.Chosen { entry: dots[i].clone() } }
+    DotPick.Missing
+}
+
+/// Tier 1, the reserved `.copy()` and `.clone()` (blood.builtin_copy_member), and the sealed
+/// `.to_owned()` of a view (blood.builtin_self_member).
+/// Recognize the host's Self.copy marker before interpreting SelfRef as recursion. A text
+/// draft instead names the member in Open.DotCall and points at resolve's zero-hash slot.
+/// Neither a free function nor a service operation on a real slot is this builtin.
+pub fn copy_marker(env: Env, r: Request, callee: std.meta.Def, has_member: bool, member: str) -> bool fails { blood.Unsupported } {
+    if has_member {
+        blood.builtin_self_member(member) && callee.id < env.d.refs.len() && env.d.refs[callee.id] is blood.DefRef.SelfRef
+    } else if open_dot_is_builtin_copy(env.open, r.expr.id.to_u32()) {
+        let at = site(r.expr)
+        if member != "" || callee.id >= env.d.refs.len() { fail missing(at, blood.Construct.Malformed) }
+        if env.d.refs[callee.id] is blood.DefRef.Open { true } else { fail missing(at, blood.Construct.Malformed) }
+    } else { false }
+}
+
+/// The word a builtin copy call spells: its sealed member, or the draft's open dot.
+pub fn copy_word(env: Env, r: Request, has_member: bool, member: str) -> str {
+    if has_member { member.clone() } else { open_dot(env.open, r.expr.id.to_u32()) ?? "copy" }
+}
+
+/// What `Strict` says of `.copy()`: each of its three uses has its own spelling.
+priv const COPY_RETIRED: str = "`.copy()` is retired: write `.clone()` to duplicate the value, `.to_owned()` to own what a view looks at, or nothing where the value copies"
+
+/// A read-only receiver path. Only a source index's checked buf_get is a projection: a real
+/// call spelled buf_get still produces a fresh value. Keep each already-checked index id.
+pub struct CopyPlace { local: u32, path: Vec<VStep> }
+
+pub fn copy_place(d: blood.Def, s: State, n: u32) -> Option<CopyPlace> {
+    if n.to_u64() >= s.vals.len() { return .None }
+    match s.vals[n.to_u64()].shape {
+        VShape.Use { place, access: blood.Binder.View, copy: false } => match s.vals[place.to_u64()].shape {
+            VShape.Place { local, path } => .Some(CopyPlace { local, path: path.clone() })
+            _ => .None
+        }
+        VShape.Project { base, path } => match copy_place(d, s, base) {
+            .Some(value) => { value.path.append_copy(path); .Some(value) }
+            .None => .None
+        }
+        VShape.Get { buffer, at } if s.vals[n.to_u64()].origin.to_u64() < d.exprs.len() && d.exprs[s.vals[n.to_u64()].origin.to_u64()] is std.meta.ExprNode.Index => match closed_ty(s, n) {
+            .Some(elem_ty) => match copy_place(d, s, buffer) {
+                .Some(value) => {
+                    value.path.push(VStep.Index { at, ty: elem_ty })
+                    .Some(value)
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+/// A slice of an unchanged `view` parameter's whole place borrows that parameter's bytes, so a
+/// copy of it must retain the backing instead. A binder or a field slice stays an ordinary copy:
+/// the owner there is the local or the field, not the caller's text. The slice is the op that
+/// wrote `n`'s temp: its id when it is such a slice.
+pub fn copy_param_slice(s: State, n: u32) -> Option<blood.cfg.OpId> {
+    let VShape.Temp { temp } = s.vals[n.to_u64()].shape else { return .None }
+    let ops = s.b.g.ops.rows.len()
+    if ops == 0 { return .None }
+    let id: blood.cfg.OpId = blood.Ordinal.of(ops - 1)
+    let blood.cfg.Op.Intrinsic { dst, row, args } = s.b.g.op_view(id) else { return .None }
+    if dst != temp || blood.Name.name(row) != "str_slice" || args.len() != 3 { return .None }
+    let place: Option<blood.cfg.PlaceId> = match args[0] {
+        blood.cfg.Arg.Site { site } => .Some(s.b.uses[blood.Ordinal.index(site)].place)
+        blood.cfg.Arg.Temp { temp: base } => match v_read_place(s, base) { .Some((p, _)) => .Some(p), .None => .None }
+    }
+    let .Some(p) = place else { return .None }
+    let pl = s.b.g.place_view(p)
+    let blood.cfg.Root.Local { local } = pl.root else { return .None }
+    let l = blood.Ordinal.index(local)
+    if pl.steps.len() == 0 && l < s.param_count.to_u64() && local_row(s, l.to_u32()).binder is blood.Binder.View { .Some(id) } else { .None }
+}
+
+/// Reject an invalid builtin `.clone` / `.copy` call shape (type-qualified, explicit type
+/// arguments, extra arguments, or non-read receiver) with a user-facing `Code.DotCall`.
+priv fn copy_call_shape_error(env: Env, at: blood.Site, word: str, type_args: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>) -> Option<blood.Rejected> fails { blood.Unsupported } {
+    let bad_shape = type_args.len() != 0 || args.len() != 1 || !(args[0].convention is std.meta.Convention.Read)
+    let on_type = args.len() != 0 && args[0].value.id < env.d.exprs.len() && type_receiver(env, args[0].value, word, at)? is .Some
+    if !bad_shape && !on_type { return .None }
+    if word == "copy" {
+        return .Some(reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text: COPY_RETIRED }]))
+    }
+    if word != "clone" {
+        return .Some(reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text: word.clone() }]))
+    }
+    let text = if on_type {
+        "`.clone()` is a builtin method on a value, not a type-qualified call: write `x.clone()`"
+    } else if type_args.len() != 0 {
+        "`.clone()` takes no type arguments: write `x.clone()`"
+    } else if args.len() != 1 {
+        "`.clone()` takes no arguments: write `x.clone()`"
+    } else {
+        "`.clone()` reads its receiver: write `x.clone()`"
+    }
+    .Some(reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text }]))
+}
+
+/// Check the receiver once, with the caller's type hint; under `?` a call written as the receiver
+/// is covered as an argument is (`g().clone()?`, cover_operand), and nothing else is. Mark an
+/// existing place read rather than reading a temporary copy of it. A value (including another
+/// explicit copy) is bound once before being copied. Access decides copyability and cost.
+/// This read records the source spelling, not a call to a definition. Spec: copy_spec.
+/// `word` picks the result. `.clone()` is the receiver's own type, and a view or a slice is its
+/// own duplicate. `.copy()` (retiring; refused under `Strict`) and a view's sealed `.to_owned()`
+/// own what a view looks at (`dot_view_elem`).
+pub fn copy_call(env: Env, mut s: State, r: Request, word: str, type_args: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(r.expr)
+    if copy_call_shape_error(env, at, word, type_args, args)? is .Some(err) { fail err }
+    if word == "copy" { fail reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text: COPY_RETIRED }]) }
+    if has_open_dot(env.open, r.expr.id.to_u32()) { seal_patch(mut s, SealPatch.DotCopy { expr: r.expr.id.to_u32(), member: word.clone() }) }
+    let rr = cover_operand(env, r, args[0].value, r.ctx.elab)?
+    let n = expr(env, mut s, rr)?
+    raise_covered(env, mut s, rr, n)?
+    let t = known_ty(mut s, n, site(args[0].value))?
+    if word == "clone" {
+        // The same borrow, read again: nothing is copied out.
+        if s.b.g.types.nodes[blood.Ordinal.index(t)] is blood.TyNode.View | blood.TyNode.Slice { return n }
+        return dup_emit(env, mut s, r, n, t, t, args[0].value)?
+    }
+    let out_t = dot_view_elem(s.b.g.types, t, at)?
+    if word == "to_owned" && out_t.eq(t) { fail reject(at, blood.Code.DotCall, dot_call_args_ro(s, "to_owned", .Some(t))) }
+    dup_emit(env, mut s, r, n, t, out_t, args[0].value)?
+}
+
+/// What a view looks at: `id` under its one outer `view`, or `id` itself when it is no view.
+/// A builtin copy reads through exactly this layer, the one `Deref` its read steps
+/// (`v_deref_to`), so a view of a view owns the inner view: never a value read with a deref
+/// missing, which access would judge by the view's type and not the value's.
+priv fn dot_view_elem(types: blood.Types, id: blood.TyId, at: blood.Site) -> blood.TyId fails { blood.Unsupported } {
+    if blood.Ordinal.index(id) >= types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
+    match types.nodes[blood.Ordinal.index(id)] {
+        blood.TyNode.View { elem } => below(id, elem, at)?
+        _ => id
+    }
+}
+
+/// The owned type `.to_owned()` makes of a receiver that is a view, beside the view's own type:
+/// what it looks at (`dot_view_elem`). `None` when the receiver is no view, or views a slice:
+/// slices use `.to_vec()` (`std.slice.to_vec`) instead of `.to_owned()`.
+pub fn to_owned_view(s: State, recv: Option<blood.TyId>, at: blood.Site) -> Option<(blood.TyId, blood.TyId)> fails { blood.Unsupported } {
+    let .Some(t) = recv else { return .None }
+    if !(s.b.g.types.nodes[blood.Ordinal.index(t)] is blood.TyNode.View) { return .None }
+    let out = dot_view_elem(s.b.g.types, t, at)?
+    if s.b.g.types.nodes[blood.Ordinal.index(out)] is blood.TyNode.Slice { .None } else { .Some((t, out)) }
+}
+
+/// `.to_owned()` on the checked view `n` of type `t`: the owned value it looks at (`view str` to
+/// `str`, `view T` to a clone of the `T`, a view of a view to the inner view). Sealed as the
+/// SelfRef member `to_owned`, which `copy_call` reads back.
+pub fn to_owned_call(env: Env, mut s: State, r: Request, n: u32, t: blood.TyId, out_t: blood.TyId, type_args: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    if type_args.len() != 0 || args.len() != 1 || !(args[0].convention is std.meta.Convention.Read) {
+        fail reject(site(r.expr), blood.Code.DotCall, [blood.DiagArg.Word { text: "to_owned" }])
+    }
+    seal_patch(mut s, SealPatch.DotCopy { expr: r.expr.id.to_u32(), member: "to_owned" })
+    dup_emit(env, mut s, r, n, t, out_t, args[0].value)?
+}
+
+/// Value `n` of type `t` duplicated as `out_t` (`t` itself, or what the view `t` looks at): text
+/// behind a view is copied out, a slice of a `view` parameter's own bytes retains its backing, a place
+/// is read as a copy where it stands, and any other value is bound once and copied from there.
+priv fn dup_emit(env: Env, mut s: State, r: Request, n: u32, t: blood.TyId, out_t: blood.TyId, recv: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(r.expr)
+    if !out_t.eq(t) && s.b.g.types.nodes[blood.Ordinal.index(out_t)] is blood.TyNode.Str {
+        v_intrinsic_vals(env, mut s, "str_from_utf8_unchecked", [n], [], out_t, r.expr)?
+    } else if copy_param_slice(s, n) is .Some(op) {
+        let oi = blood.Ordinal.index(op)
+        if oi >= s.b.g.ops.rows.len() || !(s.b.g.ops.rows[oi] is blood.cfg.Op.Intrinsic) { fail missing(at, blood.Construct.Malformed) }
+        let row = blood.intrinsics.id_of("str_slice_copy") ?? fail missing(at, blood.Construct.Malformed)
+        let orows = blood.Column.take_rows(mut s.b.g.ops)
+        let prev = std.mem.replace<blood.cfg.Op>(mut orows[oi], blood.cfg.Op.Enter { arena: blood.Ordinal.of(0) })
+        orows[oi] = match move prev {
+            blood.cfg.Op.Intrinsic { dst, args: range, type_args: targs, .. } => blood.cfg.Op.Intrinsic { dst, row, args: range, type_args: targs }
+            other => other
+        }
+        s.b.g.ops = blood.Column.from_rows(move orows)
+        s.b.epoch += 1
+        n
+    } else { match s.vals[n.to_u64()].shape {
+        VShape.Use { place, access: blood.Binder.View, copy: false } => {
+            s.vals[n.to_u64()].shape = VShape.Use { place, access: blood.Binder.View, copy: true }
+            s.vals[n.to_u64()].ty = out_t
+            s.vals[n.to_u64()].origin = r.expr.id.to_u32()
+            n
+        }
+        _ => match copy_place(env.d, s, n) {
+            .Some(value) => {
+                let place = v_new(mut s, VShape.Place { local: value.local, path: value.path }, t, recv)
+                v_new(mut s, VShape.Use { place, access: blood.Binder.View, copy: true }, out_t, r.expr)
+            }
+            .None => {
+                let local = new_view_local(mut s, t)
+                if !v_bind(env, mut s, local, n)? { return v_dead(mut s, out_t, r.expr) }
+                let place = v_new(mut s, VShape.Place { local, path: [] }, t, r.expr)
+                v_new(mut s, VShape.Use { place, access: blood.Binder.View, copy: true }, out_t, r.expr)
+            }
+        }
+    } }
+}
+
+priv fn fill_dot_sig_row(env: Env, hash: blood.Hash) -> Option<u64> {
+    match (try env.sigs.defs.index_of(hash)).ok() { .Some(i) if i < env.sigs.sig_count() => .Some(i), _ => .None }
+}
+/// `CheckSigIndex.rows`: each definition hash's first row, as `index_of` would find it.
+priv fn dot_ensure_rows(env: Env, mut s: State) {
+    if s.index.rows is Option.Some { return }
+    let n = std.num.min(env.sigs.defs.len(), env.sigs.sig_count())
+    let m = Map.with_capacity<blood.Hash, u32>(n)
+    let i = n; while i > 0 { i -= 1; m.insert(env.sigs.defs[i], i.to_u32()) }
+    s.index.rows = Option.Some(m)
+}
+priv fn dot_sig_row_ro(env: Env, s: State, hash: blood.Hash) -> Option<u64> {
+    match s.index.rows { .Some(m) => match m.get_cloned(hash) { .Some(i) => .Some(i.to_u64()), .None => .None }, .None => fill_dot_sig_row(env, hash) }
+}
+priv fn dot_sig_row(env: Env, mut s: State, hash: blood.Hash) -> Option<u64> { dot_ensure_rows(env, mut s); dot_sig_row_ro(env, s, hash) }
+
+priv fn dot_refined_scalar(sigs: blood.Sigs, sig: blood.Sig, row: Option<u32>, kind: std.meta.Scalar) -> bool {
+    sig.node is blood.SigNode.Refined { base, .. }
+        && sig_refined_base(sigs, sig.types, base, row) is .Some(value)
+        && value.eq(sig_type_scalar(kind))
+}
+
+priv fn dot_is_param_fn(sig: blood.Sig) -> bool {
+    let blood.SigNode.Fn { params, .. } = sig.node else { return false }
+    if params.len() == 0 { return false }
+    let cur = params[0].ty
+    for _ in 0..sig.types.nodes.len() {
+        let i = blood.Ordinal.index(cur)
+        if i >= sig.types.nodes.len() { return false }
+        match sig.types.nodes[i] {
+            blood.TyNode.View { elem } => {
+                if blood.Ordinal.index(elem) >= i { return false }
+                cur = elem
+            }
+            blood.TyNode.Param => return true
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn dot_trait_fn(env: Env, mut s: State, d: blood.DotCandidate) -> bool {
+    d.owner is blood.DotOwner.Nominal { hash } && dot_sig_row(env, mut s, hash) is .Some(oi) && { let sig = env.sigs.sig_view(oi); sig.node is blood.SigNode.Trait }
+        && dot_sig_row(env, mut s, d.target) is .Some(ti) && dot_is_param_fn(env.sigs.sig_view(ti))
+}
+
+priv fn dot_strip_wire_view(types: blood.Types, id: blood.TyId, at: blood.Site) -> blood.TyId fails { blood.Unsupported } {
+    let cur = id
+    loop {
+        if blood.Ordinal.index(cur) >= types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
+        match types.nodes[blood.Ordinal.index(cur)] {
+            blood.TyNode.View { elem } => { cur = below(cur, elem, at)?; continue }
+            _ => break cur
+        }
+    }
+}
+
+pub fn fill_dot_owner(env: Env, owner: blood.DotOwner, types: blood.Types, prefix: blood.SlotPath, id: blood.TyId, at: blood.Site) -> bool fails { blood.Unsupported } {
+    let inner = dot_strip_wire_view(types, id, at)?
+    match (owner, types.nodes[blood.Ordinal.index(inner)]) {
+        (blood.DotOwner.Nominal { hash }, blood.TyNode.Param) => fill_dot_sig_row(env, hash) is .Some(oi) && { let sig = env.sigs.sig_view(oi); sig.node is blood.SigNode.Trait }
+        (blood.DotOwner.Nominal { hash }, blood.TyNode.Named { slot, .. }) => {
+            let p = rebase(env, prefix, slot, at)?
+            if p.slots.len() == 0 { return dot_is_subject(env, hash) }
+            let row = row_of(env, p, at)?
+            if row >= env.sigs.defs.len() { fail missing(at, blood.Construct.Malformed) }
+            env.sigs.defs[row].eq(hash)
+        }
+        (blood.DotOwner.Builtin { head }, t) => match head {
+            blood.DotBuiltin.Bool => t is blood.TyNode.Bool
+            blood.DotBuiltin.Text => t is blood.TyNode.Str
+            blood.DotBuiltin.Buf => t is blood.TyNode.Buf
+            blood.DotBuiltin.Slice => t is blood.TyNode.Slice
+            blood.DotBuiltin.Bytes => dot_is_bytes_slice(types, inner, at)?
+            blood.DotBuiltin.Scalar { kind } => match t {
+                blood.TyNode.Named { slot, .. } => { let p = rebase(env, prefix, slot, at)?; if p.slots.len() == 0 { dot_refined_scalar(env.sigs, env.own, Option.None, kind) } else { let r = row_of(env, p, at)?; dot_refined_scalar(env.sigs, env.sigs.sig_view(r), Option.Some(r.to_u32()), kind) } }
+                _ => t.eq(sig_type_scalar(kind))
+            }
+            blood.DotBuiltin.Simd { lane, width } => match t {
+                blood.TyNode.Simd { lane: elem, width: w } => w == width && types.nodes[blood.Ordinal.index(below(inner, elem, at)?)].eq(sig_type_lane(lane))
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// The chosen candidate's env slot index, without cloning its signature.
+priv fn dot_target_slot(env: Env, row: u64, at: blood.Site) -> u16 fails { blood.Unsupported } {
+    let .Some(k) = blood.Sigs.slot_of(env.sigs, row, env.sigs.slot.len()) else { fail missing(at, blood.Construct.Malformed) }
+    if !blood.slot_rows_ok(k + 1) { fail missing(at, blood.Construct.Malformed) }
+    k.to_u16()
+}
+/// The chosen candidate's env slot: one row lookup for its def, then the first slot the env
+/// projects that row to, so a candidate the env does not hold costs no walk over its slots.
+priv fn fill_dot_target(env: Env, row: u64, at: blood.Site) -> Target fails { blood.Unsupported } {
+    let slot = dot_target_slot(env, row, at)?
+    Target { callee: blood.Callee.Slot { slot }, path: blood.SlotPath { slots: [slot] }, sig: env.sigs.sig_view(row).to_owned() }
+}
+pub fn fill_dot_binding(env: Env, hash: blood.Hash, at: blood.Site) -> Target fails { blood.Unsupported } {
+    let .Some(row) = fill_dot_sig_row(env, hash) else { fail missing(at, blood.Construct.Malformed) }
+    fill_dot_target(env, row, at)?
+}
+priv fn dot_binding_ro(env: Env, s: State, hash: blood.Hash, at: blood.Site) -> Target fails { blood.Unsupported } {
+    let .Some(row) = dot_sig_row_ro(env, s, hash) else { fail missing(at, blood.Construct.Malformed) }
+    fill_dot_target(env, row, at)?
+}
+priv fn dot_owner_ro(env: Env, s: State, owner: blood.DotOwner, types: blood.Types, prefix: blood.SlotPath, id: blood.TyId, at: blood.Site) -> bool fails { blood.Unsupported } {
+    let inner = dot_strip_wire_view(types, id, at)?
+    if owner is blood.DotOwner.Nominal { hash } && types.nodes[blood.Ordinal.index(inner)] is blood.TyNode.Param {
+        return dot_sig_row_ro(env, s, hash) is .Some(oi) && { let sig = env.sigs.sig_view(oi); sig.node is blood.SigNode.Trait }
+    }
+    fill_dot_owner(env, owner, types, prefix, inner, at)?
+}
+
+/// Whether `hash` is this def's own subject type (`Self`) or where its stem bound it.
+priv fn dot_is_subject(env: Env, hash: blood.Hash) -> bool {
+    match env.subject { .Some(subj) => subj.eq(hash), .None => env.d.stem.eq(hash) }
+}
+
+priv fn dot_is_u8(node: blood.TyNode) -> bool {
+    dot_check_scalar_eq(node, sig_type_scalar(std.meta.Scalar.U8))
+}
+
+priv fn dot_is_bytes_slice(types: blood.Types, id: blood.TyId, at: blood.Site) -> bool fails { blood.Unsupported } {
+    let inner = dot_strip_wire_view(types, id, at)?
+    match types.nodes[blood.Ordinal.index(inner)] {
+        blood.TyNode.Slice { elem } => dot_is_u8(types.nodes[blood.Ordinal.index(below(inner, elem, at)?)])
+        _ => false
+    }
+}
+
+priv fn dot_bytes_recv(env: Env, mut s: State, hash: blood.Hash, at: blood.Site) -> bool fails { blood.Unsupported } {
+    let .Some(ti) = dot_sig_row(env, mut s, hash) else { return false }
+    let sig = env.sigs.sig_view(ti)
+    match sig.node {
+        blood.SigNode.Fn { params, .. } => params.len() > 0 && dot_is_bytes_slice(sig.types, params[0].ty, at)?
+        _ => false
+    }
+}
+
+priv fn dot_check_scalar_eq(node: blood.TyNode, want: blood.TyNode) -> bool {
+    match node {
+        blood.TyNode.Int { signed, bits } => match want { blood.TyNode.Int { signed: ws, bits: wb } => signed == ws && bits == wb, _ => false }
+        blood.TyNode.Float { bits } => match want { blood.TyNode.Float { bits: wb } => bits == wb, _ => false }
+        blood.TyNode.Bool => want is blood.TyNode.Bool
+        _ => false
+    }
+}
+
+/// `t` through bound variables and every outer `view`.
+/// A well-formed table never revisits a row on this walk (a `view`'s element sits below it, and an
+/// unbound variable resolves to itself), so one hop per row bounds it: past the arena's own length
+/// the table is malformed or cyclic and the walk stops on the last row it reached rather than
+/// trapping out of bounds or spinning, which leaves the head `Headless` (no candidate, no guess).
+priv fn dot_strip_view(mut inf: InferTable, types: blood.Types, t: blood.TyId) -> blood.TyId {
+    let rows = types.nodes.len()
+    let hops = rows
+    let cur = InferTable.resolve(mut inf, types, t)
+    loop {
+        let i = blood.Ordinal.index(cur)
+        if i >= rows || hops == 0u64 { break cur }
+        hops = hops - 1u64
+        match types.nodes[i] {
+            blood.TyNode.View { elem } => { cur = InferTable.resolve(mut inf, types, elem); continue }
+            _ => break cur
+        }
+    }
+}
+
+priv fn dot_owner_matches_head(env: Env, mut s: State, owner: blood.DotOwner, recv_cty: blood.TyId, head: HeadKey) -> bool {
+    match head {
+        HeadKey.Nominal { row } => match owner {
+            blood.DotOwner.Nominal { hash } => row.to_u64() < env.sigs.defs.len() && env.sigs.defs[row.to_u64()].eq(hash)
+            blood.DotOwner.Builtin { head: blood.DotBuiltin.Scalar { kind } } => row.to_u64() < env.sigs.sig_count() && dot_refined_scalar(env.sigs, env.sigs.sig_view(row.to_u64()), Option.Some(row), kind)
+            _ => false
+        }
+        HeadKey.SelfTy => match owner {
+            blood.DotOwner.Nominal { hash } => dot_is_subject(env, hash)
+            _ => false
+        }
+        HeadKey.Param { .. } => match owner {
+            blood.DotOwner.Nominal { hash } => dot_sig_row(env, mut s, hash) is .Some(oi) && { let sig = env.sigs.sig_view(oi); sig.node is blood.SigNode.Trait }
+            _ => false
+        }
+        HeadKey.Prim { head: ph } => match owner {
+            blood.DotOwner.Builtin { head: bh } => match bh {
+                blood.DotBuiltin.Bool => ph is PrimHead.Bool
+                blood.DotBuiltin.Text => ph is PrimHead.Text
+                blood.DotBuiltin.Buf => ph is PrimHead.Buf
+                // A fixed array reaches a slice companion too: the call's own argument coercion
+                // borrows `[T; N]` as the `[T]` the companion reads (`b"hi".len()`).
+                blood.DotBuiltin.Slice => ph is PrimHead.Slice || ph is PrimHead.Bytes || ph is PrimHead.Array
+                blood.DotBuiltin.Bytes => ph is PrimHead.Bytes
+                blood.DotBuiltin.Scalar { kind } => match ph {
+                    PrimHead.Scalar { ty } => blood.Ordinal.index(ty) < s.b.g.types.nodes.len() && dot_check_scalar_eq(s.b.g.types.nodes[blood.Ordinal.index(ty)], sig_type_scalar(kind))
+                    _ => false
+                }
+                blood.DotBuiltin.Simd { lane, width } => if ph is PrimHead.Simd {
+                    let stripped = dot_strip_view(mut s.elab.inf, s.b.g.types, recv_cty)
+                    let k = blood.Ordinal.index(stripped)
+                    // A malformed table can hand back a row outside the arena: no match, never a trap.
+                    k < s.b.g.types.nodes.len() && (match s.b.g.types.nodes[k] {
+                        blood.TyNode.Simd { lane: elem, width: w } => {
+                            let i = blood.Ordinal.index(InferTable.resolve(mut s.elab.inf, s.b.g.types, elem))
+                            w == width && i < s.b.g.types.nodes.len() && dot_check_scalar_eq(s.b.g.types.nodes[i], sig_type_lane(lane))
+                        }
+                        _ => false
+                    })
+                } else { false }
+            }
+            _ => false
+        }
+    }
+}
+
+/// Provenance used to guard tier precedence and return-type narrowing on non-inherent dot calls.
+/// Candidates from distinct origins stay ambiguous rather than picking one by tier or result type;
+/// derive-generated companions (and rows missing package metadata) carry a unique origin.
+@derive(Eq, Copy)
+priv enum DotOrigin {
+    Pkg { id: blood.PackageId }
+    Distinct { target: u32 }
+}
+
+priv fn dot_entry_origin(env: Env, mut s: State, d: blood.DotCandidate, target: u32) -> DotOrigin {
+    if d.derived { return DotOrigin.Distinct { target } }
+    if env.row_pkgs.len() == 0 { return DotOrigin.Pkg { id: blood.PackageId.of_root("") } }
+    match dot_sig_row(env, mut s, d.target) {
+        .Some(row) if row < env.row_pkgs.len() => DotOrigin.Pkg { id: env.row_pkgs[row] }
+        _ => DotOrigin.Distinct { target }
+    }
+}
+
+/// True when `d` is a hand-written companion owned by the receiver type's own package
+/// (trusted `std` for builtin owners). Type-parameter trait helpers never qualify.
+priv fn dot_is_own_hand_companion(env: Env, mut s: State, d: blood.DotCandidate, head: HeadKey) -> bool {
+    if d.derived || head is HeadKey.Param { return false }
+    let .Some(fn_row) = dot_sig_row(env, mut s, d.target) else { return false }
+    match d.owner {
+        blood.DotOwner.Builtin { .. } => {
+            env.row_trusts.len() == 0 || (fn_row < env.row_trusts.len() && env.row_trusts[fn_row] is blood.PackageTrust.Std)
+        }
+        blood.DotOwner.Nominal { hash: owner_hash } => {
+            if env.row_pkgs.len() == 0 { return true }
+            if fn_row >= env.row_pkgs.len() { return false }
+            let owner_pkg: Option<blood.PackageId> = match head {
+                HeadKey.Nominal { row: orow } if orow.to_u64() < env.row_pkgs.len() => .Some(env.row_pkgs[orow.to_u64()])
+                HeadKey.SelfTy => match dot_sig_row(env, mut s, owner_hash) {
+                    .Some(orow) if orow < env.row_pkgs.len() => .Some(env.row_pkgs[orow])
+                    _ => env.own_pkg
+                }
+                _ => .None
+            }
+            owner_pkg is .Some(op) && op == env.row_pkgs[fn_row]
+        }
+    }
+}
+
+priv fn dot_param_has_trait(env: Env, index: u32, trait_path: blood.SlotPath, need_marker: Option<blood.MarkerTrait>, at: blood.Site) -> bool fails { blood.Unsupported } {
+    if index.to_u64() >= env.own.generics.len() { return false }
+    let g = env.own.generics[index.to_u64()]
+    if !blood.sig_is_data(env.own.node) && ((need_marker is .Some(blood.MarkerTrait.Discard) && !g.linear) || need_marker is .Some(blood.MarkerTrait.Portable | blood.MarkerTrait.Shareable)) {
+        return true
+    }
+    for b in g.bounds {
+        if same_path(env, b.target, trait_path, at)? { return true }
+        if need_marker is .Some(need) && b.target.slots.len() != 0 {
+            let brow = row_of(env, b.target, at)?
+            if brow < env.sigs.sig_count() {
+                if env.sigs.sig_view(brow).node is blood.SigNode.Trait { origin, .. } {
+                    if blood.marker_trait_origin(origin) is .Some(have) && have.implies(need) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Conservative head check when the receiver still carries an open inference variable (`recv_wire` is `None`),
+/// skipping any impl row whose definition hash appears in `skip_impls` (same-derive siblings).
+priv fn dot_has_hash(list: [blood.Hash], want: blood.Hash) -> bool {
+    for h in list { if h.eq(want) { break true } } else { false }
+}
+
+priv fn dot_trait_has_impl_for_head(env: Env, s: State, trait_row: u64, head: HeadKey, skip_impls: [blood.Hash], at: blood.Site) -> bool fails { blood.Unsupported } {
+    for i in env.d.slots.len()..env.sigs.slot.len() {
+        if i > std.u16.MAX.to_u64() { break }
+        let r = env.sigs.slot[i].to_u64()
+        if r >= env.sigs.sig_count() { continue }
+        if skip_impls.len() != 0 && r < env.sigs.defs.len() && dot_has_hash(skip_impls, env.sigs.defs[r]) { continue }
+        let isig = env.sigs.sig_view(r)
+        let blood.SigNode.Impl { target, self_ty, .. } = isig.node else { continue }
+        let prefix = blood.SlotPath { slots: [i.to_u16()] }
+        let tpath = rebase(env, prefix, target, at)?
+        if !(blood.row_at(env.sigs, tpath) is .Some(tr) && tr.to_u64() == trait_row) { continue }
+        let inner = dot_strip_wire_view(isig.types, self_ty, at)?
+        let node = isig.types.nodes[blood.Ordinal.index(inner)]
+        match node {
+            blood.TyNode.Param { .. } | blood.TyNode.Infer { .. } => return true
+            blood.TyNode.Named { slot, .. } => match head {
+                HeadKey.Nominal { row: hr } => {
+                    let sp = rebase(env, prefix, slot, at)?
+                    if sp.slots.len() == 0 {
+                        if hr.to_u64() < env.sigs.defs.len() && dot_is_subject(env, env.sigs.defs[hr.to_u64()]) { return true }
+                    } else if blood.row_at(env.sigs, sp) is .Some(sr) && sr.to_u64() == hr.to_u64() { return true }
+                }
+                HeadKey.SelfTy => {
+                    let sp = rebase(env, prefix, slot, at)?
+                    if sp.slots.len() == 0 {
+                        return true
+                    } else if blood.row_at(env.sigs, sp) is .Some(sr) && sr.to_u64() < env.sigs.defs.len() && dot_is_subject(env, env.sigs.defs[sr.to_u64()]) {
+                        return true
+                    }
+                }
+                _ => ()
+            }
+            blood.TyNode.Str => if head is HeadKey.Prim { head: PrimHead.Text } { return true }
+            blood.TyNode.Bool => if head is HeadKey.Prim { head: PrimHead.Bool } { return true }
+            blood.TyNode.Slice { .. } => if head is HeadKey.Prim { head: PrimHead.Slice | PrimHead.Bytes | PrimHead.Array } { return true }
+            blood.TyNode.Array { .. } => if head is HeadKey.Prim { head: PrimHead.Array } { return true }
+            blood.TyNode.Buf { .. } => if head is HeadKey.Prim { head: PrimHead.Buf } { return true }
+            blood.TyNode.Simd { .. } => if head is HeadKey.Prim { head: PrimHead.Simd } { return true }
+            blood.TyNode.Int { .. } | blood.TyNode.Float { .. } => if head is HeadKey.Prim { head: PrimHead.Scalar { ty } } {
+                let ti = blood.Ordinal.index(ty)
+                if ti < s.b.g.types.nodes.len() && dot_check_scalar_eq(s.b.g.types.nodes[ti], node) { return true }
+            }
+            blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Tuple { .. } | blood.TyNode.Fn { .. } | blood.TyNode.Closure { .. } | blood.TyNode.Variant { .. } | blood.TyNode.View { .. } | blood.TyNode.Mut { .. } => ()
+        }
+    }
+    false
+}
+
+/// Whether a concrete receiver satisfies a structural marker trait; unresolved receivers fail closed.
+priv fn dot_marker_matches_recv(env: Env, mut s: State, marker: blood.MarkerTrait, recv_wire: Option<blood.TyId>, at: blood.Site) -> bool fails { blood.Unsupported } {
+    let .Some(recv) = recv_wire else { return true }
+    match marker {
+        blood.MarkerTrait.Copy => call_type_ok(env, mut s, recv, CallTypeRule.Bits, at)?
+        blood.MarkerTrait.Clone => call_type_ok(env, mut s, recv, CallTypeRule.Cloneable, at)?
+        blood.MarkerTrait.Discard => call_type_ok(env, mut s, recv, CallTypeRule.Discardable, at)?
+        blood.MarkerTrait.Storable => call_type_ok(env, mut s, recv, CallTypeRule.NoReferences, at)?
+        blood.MarkerTrait.Portable => check_type_crossing(env, s.b.g.types, recv, blood.own.CrossingQ.Portable, at)?
+        blood.MarkerTrait.Shareable => check_type_crossing(env, s.b.g.types, recv, blood.own.CrossingQ.Shareable, at)?
+    }
+}
+
+/// Peel outer `view` layers from a first parameter type together with any matching `view` layer on
+/// `recv_wire`, matching `match_sig_type` for the parameter binder: `Binder.View` (`Rel.Read`)
+/// allows an unmatched formal `view` over a bare value, while `Binder.Move`/`Binder.Mut`
+/// (`Rel.Write`) returns `.None` on a concrete bare mismatch.
+priv fn dot_strip_param_recv_views(
+    sig_types: blood.Types, param_ty: blood.TyId, param_binder: blood.Binder,
+    body_types: blood.Types, recv_wire: Option<blood.TyId>, at: blood.Site,
+) -> Option<(blood.TyId, Option<blood.TyId>)> fails { blood.Unsupported } {
+    let read_mode = param_binder is blood.Binder.View
+    let p = param_ty
+    let r = recv_wire
+    loop {
+        let pi = blood.Ordinal.index(p)
+        if pi >= sig_types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
+        let blood.TyNode.View { elem: pe } = sig_types.nodes[pi] else { break .Some((p, r)) }
+        p = below(p, pe, at)?
+        if r is .Some(rv) {
+            let ri = blood.Ordinal.index(rv)
+            if ri < body_types.nodes.len() {
+                match body_types.nodes[ri] {
+                    blood.TyNode.View { elem: re } => r = .Some(below(rv, re, at)?)
+                    blood.TyNode.Never | blood.TyNode.Infer => r = .None
+                    _ => if !read_mode { break .None }
+                }
+            } else {
+                r = .None
+            }
+        }
+    }
+}
+
+priv fn dot_recv_is_view(s: State, recv_wire: Option<blood.TyId>) -> bool {
+    recv_wire is .Some(rv) && blood.Ordinal.index(rv) < s.b.g.types.nodes.len()
+        && s.b.g.types.nodes[blood.Ordinal.index(rv)] is blood.TyNode.View
+}
+
+/// Whether the receiver satisfies the trait at `trait_path`. Fails closed (`true`) on
+/// ambiguous/bare-param impls, unresolved inference heads with a matching impl, and open marker checks.
+priv fn dot_trait_path_matches_recv(
+    env: Env, mut s: State, trait_path: blood.SlotPath, recv_wire: Option<blood.TyId>, head: HeadKey, at: blood.Site,
+) -> bool fails { blood.Unsupported } {
+    dot_trait_matches_outside(env, mut s, trait_path, recv_wire, head, [], at)?
+}
+
+/// Check whether `want_args` on a helper bound match `have_args` (updating `hbinds` only on match).
+priv fn dot_match_bound_args(
+    env: Env, types: blood.Types, sig_types: blood.Types, prefix: blood.SlotPath,
+    want_args: [blood.TyId], have_args: [blood.TyId], hbinds: Vec<Option<blood.TyId>>, at: blood.Site,
+) -> Option<Vec<Option<blood.TyId>>> fails { blood.Unsupported } {
+    if want_args.len() != have_args.len() { return .None }
+    let mctx = MatchContext { self_mode: MatchSelf.Closed, rel: Rel.Exact, at }
+    let st = MatchState { binds: hbinds.clone(), self_ty: Option.None }
+    for k in 0..want_args.len() {
+        if !match_sig_type(env, types, sig_types, prefix, mctx, want_args[k], have_args[k], mut st)? {
+            return .None
+        }
+    }
+    .Some(st.binds)
+}
+
+/// Speculatively check a helper's receiver bounds (markers and generic trait arguments) without
+/// committing `s.impl_lookups`, evidence, or temporary body types.
+priv fn dot_helper_bounds_ok(
+    env: Env, mut s: State, sig: blood.Sig, prefix: blood.SlotPath, recv_param: u32,
+    param_recv: Option<blood.TyId>, head: HeadKey, at: blood.Site,
+) -> bool fails { blood.Unsupported } {
+    let bounds = sig.generics[recv_param.to_u64()].bounds
+    let r_opt: Option<blood.TyId> = match param_recv {
+        .Some(rv) => .Some(rv)
+        .None => match head {
+            HeadKey.Param { index } => .Some(ty(mut s, blood.TyNode.Param { index }, at)?)
+            _ => .None
+        }
+    }
+    let hbinds: Vec<Option<blood.TyId>> = Vec.filled(sig.generics.len(), Option<blood.TyId>.None)
+    hbinds[recv_param.to_u64()] = r_opt
+    for b in bounds {
+        let bpath = rebase(env, prefix, b.target, at)?
+        if !dot_trait_path_matches_recv(env, mut s, bpath, param_recv, head, at)? { return false }
+        if b.args.len() == 0 { continue }
+        let .Some(rty) = r_opt else { continue }
+        if head is HeadKey.Param { index: p_idx } && !dot_recv_is_view(s, param_recv) {
+            if p_idx.to_u64() >= env.own.generics.len() { return false }
+            let matched: u64 = 0
+            let next_binds: Option<Vec<Option<blood.TyId>>> = .None
+            for gb in env.own.generics[p_idx.to_u64()].bounds {
+                if !same_path(env, gb.target, bpath, at)? || gb.args.len() != b.args.len() { continue }
+                let have: Vec<blood.TyId> = [import_ty(env, mut s, env.own.types, blood.SlotPath { slots: [] }, a, at)? for a in gb.args]
+                if dot_match_bound_args(env, s.b.g.types, sig.types, prefix, b.args.view_of(), have.view_of(), hbinds, at)? is .Some(nb) {
+                    matched += 1
+                    if matched == 1 { next_binds = .Some(nb) } else { next_binds = .None }
+                }
+            }
+            if matched == 0 { return false }
+            if next_binds is .Some(nb) { hbinds = nb }
+        } else {
+            let want = bound_want_args(env, mut s, sig, prefix, b.args.view_of(), hbinds, at)?
+            let found: BoundArgs = try {
+                bound_args(env, mut s, bpath, rty, want, at, 0)?
+            } catch {
+                blood.Unsupported { feature: blood.Feature.Construct { what: blood.Construct.AmbiguousImpl }, .. }
+                | blood.Unsupported { feature: blood.Feature.Construct { what: blood.Construct.BareParamImpl }, .. }
+                | blood.Unsupported { feature: blood.Feature.Construct { what: blood.Construct.UnboundImplParam }, .. }
+                | blood.Unsupported { feature: blood.Feature.Construct { what: blood.Construct.ImplDepth }, .. } => continue
+                err => fail err
+            }
+            let have = match found {
+                .Found(value) => value
+                .Open => continue
+                .Missing | .Mismatch => return false
+            }
+            let .Some(nb) = dot_match_bound_args(
+                env, s.b.g.types, sig.types, prefix, b.args.view_of(), have.view_of(), hbinds, at,
+            )? else { return false }
+            hbinds = nb
+        }
+    }
+    true
+}
+
+/// Whether a trait-namespace helper `fn Trait.h<T: ...>(x: T, ...)` applies to the receiver.
+/// Checks every trait bound (including structural markers and instantiated trait arguments) on the
+/// receiver type parameter (unbounded helpers match every type).
+priv fn dot_trait_helper_matches_recv(
+    env: Env, mut s: State, helper_hash: blood.Hash, recv_wire: Option<blood.TyId>, head: HeadKey, at: blood.Site,
+) -> bool fails { blood.Unsupported } {
+    let .Some(row) = dot_sig_row(env, mut s, helper_hash) else { return true }
+    if row >= env.sigs.sig_count() { return true }
+    let slot = dot_target_slot(env, row, at)?
+    let sig = env.sigs.sig_view(row)
+    let blood.SigNode.Fn { params, .. } = sig.node else { return false }
+    if params.len() == 0 { return false }
+    let .Some((inner, param_recv)) = dot_strip_param_recv_views(sig.types, params[0].ty, params[0].binder, s.b.g.types, recv_wire, at)? else { return false }
+    let blood.TyNode.Param { index } = sig.types.nodes[blood.Ordinal.index(inner)] else { return true }
+    if index.to_u64() >= sig.generics.len() { return true }
+    let gp = sig.generics[index.to_u64()]
+    if !gp.linear {
+        let discard_ok = match param_recv {
+            .Some(rv) => call_type_ok(env, mut s, rv, CallTypeRule.Discardable, at)?
+            .None => match head {
+                HeadKey.Param { index: pi } => pi.to_u64() >= env.own.generics.len() || call_param_discardable(env, pi, at)?
+                _ => true
+            }
+        }
+        if !discard_ok { return false }
+    }
+    if gp.bounds.len() == 0 { return true }
+    let prefix = blood.SlotPath { slots: [slot] }
+    let cut = ty_cut(s)
+    let saved_lookups = s.impl_lookups.len()
+    let saved_ev = s.b.g.evidence.len()
+    let ok = try {
+        dot_helper_bounds_ok(env, mut s, sig, prefix, index, param_recv, head, at)?
+    } catch {
+        err => {
+            s.b.g.evidence.truncate(saved_ev)
+            s.impl_lookups.truncate(saved_lookups)
+            ty_cut_back(mut s, cut)
+            fail err
+        }
+    }
+    s.b.g.evidence.truncate(saved_ev)
+    s.impl_lookups.truncate(saved_lookups)
+    ty_cut_back(mut s, cut)
+    ok
+}
+
+/// Whether `trait_path` matches the receiver via an impl outside `skip_impls` (or via a generic bound,
+/// marker trait, or ambiguous/bare-param impl).
+priv fn dot_trait_matches_outside(
+    env: Env, mut s: State, trait_path: blood.SlotPath, recv_wire: Option<blood.TyId>, head: HeadKey,
+    skip_impls: [blood.Hash], at: blood.Site,
+) -> bool fails { blood.Unsupported } {
+    if trait_path.slots.len() == 0 { return true }
+    let row = row_of(env, trait_path, at)?
+    if row >= env.sigs.sig_count() { return true }
+    let tsig = env.sigs.sig_view(row)
+    let .Trait { origin, .. } = tsig.node else { return false }
+    let marker = blood.marker_trait_origin(origin)
+    let recv_is_view = dot_recv_is_view(s, recv_wire)
+    if marker is .Some(m) {
+        if head is HeadKey.Param { index } && !recv_is_view {
+            return dot_param_has_trait(env, index, trait_path, marker, at)?
+        }
+        return dot_marker_matches_recv(env, mut s, m, recv_wire, at)?
+    }
+    if head is .Param { index } {
+        let view_ok = !recv_is_view
+            || (recv_wire is .Some(rv) && view_param_bound_base(s.b.g.types, rv, tsig) is .Some(_))
+        if view_ok {
+            return dot_param_has_trait(env, index, trait_path, marker, at)?
+        }
+    }
+    match recv_wire {
+        .Some(recv) => {
+            let cut = ty_cut(s)
+            let saved_lookups = s.impl_lookups.len()
+            let saved_ev = s.b.g.evidence.len()
+            let ok = try {
+                match impl_match(env, mut s, trait_path, recv, at)? {
+                    .None => false
+                    .Some(cand) => {
+                        let skipped = if skip_impls.len() == 0 {
+                            false
+                        } else {
+                            let ih: Option<blood.Hash> = if cand.slot.slots.len() == 0 {
+                                env.subject
+                            } else if blood.row_at(env.sigs, cand.slot) is .Some(ir) && ir.to_u64() < env.sigs.defs.len() {
+                                .Some(env.sigs.defs[ir.to_u64()])
+                            } else { .None }
+                            ih is .Some(h) && dot_has_hash(skip_impls, h)
+                        }
+                        if skipped {
+                            false
+                        } else {
+                            let isig = nominal_sig_view(env, cand.slot, at)?
+                            if isig.generics.len() == 0 {
+                                true
+                            } else {
+                                match select_impl_depth(env, mut s, trait_path, recv, [], at, 0)? {
+                                    .Found(matched) => try {
+                                        let sub = args_subst(matched.args)
+                                        let _ = bound_evidence_depth(
+                                            env, mut s, isig, matched.slot, sub, .None, at, 0,
+                                        )?
+                                        true
+                                    } catch {
+                                        blood.Rejected => false
+                                        err => fail err
+                                    }
+                                    .Open => true
+                                    .Missing | .Mismatch => false
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch {
+                blood.Unsupported { feature: blood.Feature.Construct { what: blood.Construct.AmbiguousImpl }, .. }
+                | blood.Unsupported { feature: blood.Feature.Construct { what: blood.Construct.BareParamImpl }, .. }
+                | blood.Unsupported { feature: blood.Feature.Construct { what: blood.Construct.UnboundImplParam }, .. }
+                | blood.Unsupported { feature: blood.Feature.Construct { what: blood.Construct.ImplDepth }, .. } => true
+                err => {
+                    s.b.g.evidence.truncate(saved_ev)
+                    s.impl_lookups.truncate(saved_lookups)
+                    ty_cut_back(mut s, cut)
+                    fail err
+                }
+            }
+            s.b.g.evidence.truncate(saved_ev)
+            s.impl_lookups.truncate(saved_lookups)
+            ty_cut_back(mut s, cut)
+            ok
+        }
+        .None => dot_trait_has_impl_for_head(env, s, row, head, skip_impls, at)?
+    }
+}
+
+/// Refuse a direct call or reference to a derive-generated companion `Type.op` when `Type`
+/// also implements a trait in scope declaring `op`, matching dot-call ambiguity rules.
+pub fn dot_check_derived_static(env: Env, mut s: State, path: blood.SlotPath, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    if env.open.dots.len() == 0 { return }
+    let target_hash: blood.Hash = if path.slots.len() == 0 {
+        env.subject ?? return
+    } else {
+        let row = row_of(env, path, at)?
+        if row >= env.sigs.defs.len() { return }
+        env.sigs.defs[row]
+    }
+    for d in env.open.dots {
+        if !d.derived || !d.target.eq(target_hash) { continue }
+        let blood.DotOwner.Nominal { hash: owner_hash } = d.owner else { continue }
+        let .Some(owner_row) = dot_sig_row(env, mut s, owner_hash) else { continue }
+        if owner_row >= env.sigs.sig_count() { continue }
+        let owner_sig = env.sigs.sig_view(owner_row)
+        if !(owner_sig.node is blood.SigNode.Struct | blood.SigNode.Enum | blood.SigNode.Refined) { continue }
+        let slots = trait_member_slots(env.sigs, mut s.index, d.member)
+        if slots.len() == 0 { continue }
+        let head = if dot_is_subject(env, owner_hash) { HeadKey.SelfTy } else { HeadKey.Nominal { row: owner_row.to_u32() } }
+        let cut = ty_cut(s)
+        let conflict = try {
+            let recv_wire: Option<blood.TyId> = if owner_sig.generics.len() == 0 {
+                let owner_path = if head is HeadKey.SelfTy {
+                    blood.SlotPath { slots: [] }
+                } else {
+                    blood.SlotPath { slots: [dot_target_slot(env, owner_row, at)?] }
+                }
+                .Some(ty(mut s, blood.TyNode.Named { slot: owner_path, args: [] }, at)?)
+            } else { .None }
+            for slot in slots {
+                if dot_trait_matches_outside(env, mut s, blood.SlotPath { slots: [slot] }, recv_wire, head, d.sibling_impls.view_of(), at)? {
+                    break true
+                }
+            } else { false }
+        } catch {
+            err => {
+                ty_cut_back(mut s, cut)
+                fail err
+            }
+        }
+        ty_cut_back(mut s, cut)
+        if conflict {
+            fail reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text: "ambiguous generated member ${d.member}: the type also implements a trait declaring ${d.member}" }])
+        }
+    }
+}
+
+/// Filter non-inherent candidates to those applicable to the receiver and forbid tier precedence or
+/// return-type narrowing across distinct origins (different packages or derived companions).
+priv fn dot_resolve_non_inherent(
+    env: Env, mut s: State, dots: Vec<blood.DotCandidate>, mut entries: Vec<DotEntry>,
+    recv_wire: Option<blood.TyId>, head: HeadKey, at: blood.Site,
+) fails { blood.Unsupported } {
+    let app: Vec<bool> = Vec.with_capacity<bool>(entries.len())
+    let app_count: u64 = 0
+    let derived_with_sibs: Vec<u32> = []
+    for e in entries {
+        if e.tier is DotTier.Companion && !(head is HeadKey.Param) {
+            let d = dots[e.target.to_u64()]
+            if d.derived && d.sibling_impls.len() != 0 { derived_with_sibs.push(e.target) }
+        }
+    }
+    let first_origin: Option<DotOrigin> = .None
+    let multi_origin = false
+    for e in entries {
+        let d = dots[e.target.to_u64()]
+        let orig = dot_entry_origin(env, mut s, d, e.target)
+        let ok: bool = match e.tier {
+            DotTier.TraitMethod => {
+                let .Some(row) = dot_sig_row(env, mut s, d.target) else { fail missing(at, blood.Construct.Malformed) }
+                let slot = dot_target_slot(env, row, at)?
+                let tpath = blood.SlotPath { slots: [slot] }
+                let op_recv_opt: Option<Option<blood.TyId>> = if row < env.sigs.sig_count() {
+                    let tsig = env.sigs.sig_view(row)
+                    if tsig.node is blood.SigNode.Trait { ops, .. } {
+                        let found_param: Option<(blood.TyId, blood.Binder)> = for op in ops {
+                            if op.name == d.member && op.params.len() != 0 {
+                                break Option.Some((op.params[0].ty, op.params[0].binder))
+                            }
+                        } else { Option.None }
+                        match found_param {
+                            .Some((pty, pbinder)) => match dot_strip_param_recv_views(tsig.types, pty, pbinder, s.b.g.types, recv_wire, at)? {
+                                .Some((_, rv)) => .Some(rv)
+                                .None => .None
+                            }
+                            .None => .Some(recv_wire)
+                        }
+                    } else { .Some(recv_wire) }
+                } else { .Some(recv_wire) }
+                match op_recv_opt {
+                    .None => false
+                    .Some(op_recv) => {
+                        let matched = dot_trait_path_matches_recv(env, mut s, tpath, op_recv, head, at)?
+                        if matched && derived_with_sibs.len() != 0 {
+                            for dt in derived_with_sibs {
+                                if !dot_trait_matches_outside(env, mut s, tpath, op_recv, head, dots[dt.to_u64()].sibling_impls.view_of(), at)? {
+                                    orig = DotOrigin.Distinct { target: dt }
+                                    break
+                                }
+                            }
+                        }
+                        matched
+                    }
+                }
+            }
+            DotTier.TraitHelper => dot_trait_helper_matches_recv(env, mut s, d.target, recv_wire, head, at)?
+            DotTier.Companion if head is HeadKey.Param => dot_trait_helper_matches_recv(env, mut s, d.target, recv_wire, head, at)?
+            _ => true
+        }
+        app.push(ok)
+        if ok {
+            app_count += 1
+            match first_origin {
+                .Some(fo) => if fo != orig { multi_origin = true }
+                .None => first_origin = .Some(orig)
+            }
+        }
+    }
+    if app_count == 0 { return }
+    let kept: Vec<DotEntry> = Vec.with_capacity<DotEntry>(app_count)
+    for k in 0..entries.len() {
+        if !app[k] { continue }
+        let e = entries[k].clone()
+        if multi_origin && app_count >= 2 {
+            e.tier = DotTier.Companion
+            e.no_result_narrow = true
+        }
+        kept.push(move e)
+    }
+    entries = move kept
+}
+
+/// Forbid `dot_by_result` from choosing between `DotTier.Companion` candidates of distinct
+/// origins (for instance `std.slice.to_vec` returning `Vec<u8>` coerced to `[u8]` versus a
+/// dependency's `std.bytes.to_vec` returning `[u8]` directly).
+priv fn dot_forbid_cross_origin_companion_narrow(
+    env: Env, mut s: State, dots: Vec<blood.DotCandidate>, mut entries: Vec<DotEntry>,
+) {
+    let first_orig: Option<DotOrigin> = .None
+    let multi = false
+    for e in entries {
+        if !(e.tier is DotTier.Companion) { continue }
+        let orig = dot_entry_origin(env, mut s, dots[e.target.to_u64()], e.target)
+        match first_orig {
+            .Some(fo) => if fo != orig { multi = true; break }
+            .None => first_orig = .Some(orig)
+        }
+    }
+    if multi {
+        for k in 0..entries.len() {
+            if entries[k].tier is DotTier.Companion { entries[k].no_result_narrow = true }
+        }
+    }
+}
+
+/// Build the `DotEntry` fact table for `Obligation.DotChoice` over `(member, head)`.
+/// Every `entry.target` is the exact index into `dots`.
+pub fn dot_build_entries(
+    env: Env,
+    mut s: State,
+    member: str,
+    dots: Vec<blood.DotCandidate>,
+    recv_cty: blood.TyId,
+    recv_wire: Option<blood.TyId>,
+    head: HeadKey,
+    leading: bool,
+    at: blood.Site,
+) -> Vec<DotEntry> fails { blood.Rejected, blood.Unsupported } {
+    let entries: Vec<DotEntry> = []
+    let has_own_bytes = false
+    let hand_bytes_pkgs: Vec<blood.PackageId> = []
+    for i in 0..dots.len() {
+        if dots[i].member != member { continue }
+        let d = dots[i]
+        let tier: Option<DotTier> = if blood.resolve.dot_is_trait_fallback(d) {
+            if leading { Option<DotTier>.None }
+            else { .Some(DotTier.TraitMethod) }
+        } else if !(leading && head is HeadKey.Param) && dot_owner_matches_head(env, mut s, d.owner, recv_cty, head) {
+            let is_bytes = d.owner is blood.DotOwner.Builtin { head: blood.DotBuiltin.Bytes }
+            if is_bytes && !leading && !dot_bytes_recv(env, mut s, d.target, at)? {
+                Option<DotTier>.None
+            } else {
+                if is_bytes && !d.derived {
+                    if dot_is_own_hand_companion(env, mut s, d, head) {
+                        has_own_bytes = true
+                    } else if dot_entry_origin(env, mut s, d, i.to_u32()) is DotOrigin.Pkg { id } {
+                        if !hand_bytes_pkgs.contains(id) { hand_bytes_pkgs.push(id) }
+                    }
+                }
+                .Some(DotTier.Companion)
+            }
+        } else if !leading && dot_trait_fn(env, mut s, d) {
+            .Some(DotTier.TraitHelper)
+        } else {
+            Option<DotTier>.None
+        }
+        if tier is .Some(k) {
+            let dup = for e in entries { if e.tier == k && dots[e.target.to_u64()].target.eq(d.target) { break true } } else { false }
+            if !dup {
+                entries.push(DotEntry { member: d.member.clone(), tier: k, owner: head, target: i.to_u32(), ret: Option.None, no_result_narrow: d.derived })
+            }
+        }
+    }
+    if has_own_bytes {
+        entries.retain(|e| !(e.tier is DotTier.Companion && dots[e.target.to_u64()].owner is blood.DotOwner.Builtin { head: blood.DotBuiltin.Slice }))
+    } else if hand_bytes_pkgs.len() != 0 {
+        let kept: Vec<DotEntry> = Vec.with_capacity(entries.len())
+        for e in move entries {
+            let cd = dots[e.target.to_u64()]
+            let same_bytes_pkg = match dot_entry_origin(env, mut s, cd, e.target) {
+                DotOrigin.Pkg { id } => hand_bytes_pkgs.contains(id)
+                _ => false
+            }
+            let drop_slice = e.tier is DotTier.Companion
+                && cd.owner is blood.DotOwner.Builtin { head: blood.DotBuiltin.Slice }
+                && !cd.derived
+                && !dot_is_own_hand_companion(env, mut s, cd, head)
+                && same_bytes_pkg
+            if !drop_slice { kept.push(move e) }
+        }
+        entries = move kept
+    }
+    if entries.len() >= 2 {
+        let has_own_hand_companion = !leading && (for e in entries {
+            if e.tier is DotTier.Companion && dot_is_own_hand_companion(env, mut s, dots[e.target.to_u64()], head) {
+                break true
+            }
+        } else { false })
+        if !leading && !has_own_hand_companion {
+            dot_resolve_non_inherent(env, mut s, dots, mut entries, recv_wire, head, at)?
+        } else {
+            dot_forbid_cross_origin_companion_narrow(env, mut s, dots, mut entries)
+        }
+    }
+    if entries.len() > 0 { dot_ensure_rows(env, mut s) }
+    entries
+}
+
+/// One candidate's return type, generics minted fresh so a trial unification can bind them.
+pub fn dot_entry_ret(env: Env, mut s: State, d: blood.DotCandidate, recv: blood.TyId, at: blood.Site) -> Option<blood.TyId> fails { blood.Unsupported } {
+    let .Some(row) = dot_sig_row(env, mut s, d.target) else { fail missing(at, blood.Construct.Malformed) }
+    let slot = dot_target_slot(env, row, at)?
+    let sig = env.sigs.sig_view(row)
+    let ret: Option<blood.TyId> = match sig.node {
+        blood.SigNode.Fn { ret, .. } => .Some(ret)
+        blood.SigNode.Trait { ops, .. } => for op in ops { if op.name == d.member { break Option.Some(op.ret) } } else { Option.None }
+        _ => .None
+    }
+    let .Some(root) = ret else { return .None }
+    let ng = sig.generics.len()
+    let cut = ty_cut(s)
+    let vars = s.elab.inf.slots.len()
+    let args: Vec<blood.TyId> = if ng == 0 { [] } else { Vec.with_capacity(ng) }
+    try {
+        for _ in 0..ng {
+            let (_, ty) = elab_fresh(mut s, ExpectOrigin.Slot { site: at }, InferKind.General)?
+            args.push(ty)
+        }
+        let path = blood.SlotPath { slots: [slot] }
+        Option.Some(import_inst(env, mut s, sig.types, path, root, Subst.Concrete { args, self_ty: Option.Some(recv) }, at)?)
+    } catch { blood.Unsupported { .. } => {
+        s.elab.inf.slots.truncate(vars)
+        s.elab.inf.ranks.truncate(vars)
+        s.elab.inf.origins.truncate(vars)
+        s.elab.inf.tys.truncate(vars)
+        ty_cut_back(mut s, cut)
+        Option<blood.TyId>.None
+    } }
+}
+
+/// Extract `(recv_cty, recv_wire)` for receiver expression `receiver`.
+pub fn dot_recv_info(env: Env, mut s: State, receiver: u32, at: blood.Site) -> (blood.TyId, Option<blood.TyId>) fails { blood.Unsupported } {
+    if receiver.to_u64() >= s.vals.len() { fail missing(at, blood.Construct.Malformed) }
+    let t = node_ty(mut s, receiver)?
+    (t, if ty_open(mut s, t) { Option<blood.TyId>.None } else { Option.Some(t) })
+}
+
+/// Build `Code.DotCall` diagnostic arguments: keep the member name at index 0 (so `hint_word` and
+/// `DOT_CALL_HINTS` lookup stay unchanged) and append the detached receiver type when it is closed
+/// and in bounds.
+priv fn dot_call_args_ro(s: State, move member: str, recv: Option<blood.TyId>) -> Vec<blood.DiagArg> {
+    let args: Vec<blood.DiagArg> = [blood.DiagArg.Word { text: move member }]
+    if recv is .Some(t) && blood.Ordinal.index(t) < s.b.g.types.nodes.len() && !ty_open_in(s, t) {
+        args.push(blood.DiagArg.Ty { ty: blood.detach_ty(s.b.g.types, t) })
+    }
+    args
+}
+
+/// Like `dot_call_args_ro`, resolving an inference-bound receiver type through `elab_try_zonk`
+/// when `recv_wire` is absent, while omitting unresolved holes.
+priv fn dot_call_args(mut s: State, move member: str, recv: blood.TyId, recv_wire: Option<blood.TyId>) -> Vec<blood.DiagArg> {
+    let closed: Option<blood.TyId> = match recv_wire {
+        .Some(t) => .Some(t)
+        .None => if ty_open(mut s, recv) {
+            try { elab_try_zonk(mut s, recv)? } catch { blood.Unsupported { .. } => .None }
+        } else { .Some(recv) }
+    }
+    dot_call_args_ro(s, move member, closed)
+}
+
+@derive(Copy)
+pub enum DotResolveKind { Method { receiver: u32 }, Leading }
+
+/// Validate a chosen `DotCandidate` for both eager `resolve_dot` and deferred `elab_finish_dot`.
+/// A fallback may name a generic trait: a concrete receiver pins its arguments from that receiver's
+/// impl (`it.next()` on a `std.Range`).
+pub fn validate_dot_candidate(env: Env, s: State, kind: DotResolveKind, member: str, selected: blood.DotCandidate, at: blood.Site) -> Target fails { blood.Rejected, blood.Unsupported } {
+    let t = dot_binding_ro(env, s, selected.target, at)?
+    match kind {
+        DotResolveKind.Leading => {
+            if !(t.sig.node is blood.SigNode.Fn) { fail reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text: member.clone() }]) }
+            t
+        }
+        DotResolveKind.Method { receiver } => {
+            if blood.resolve.dot_is_trait_fallback(selected) {
+                if !(t.sig.node is blood.SigNode.Trait) { fail missing(at, blood.Construct.Malformed) }
+                call_sealed_op(env, t.sig, t.path, member, at)?
+            } else {
+                let blood.SigNode.Fn { params, .. } = t.sig.node else { fail reject(at, blood.Code.DotCall, dot_call_args_ro(s, member.clone(), closed_ty(s, receiver))) }
+                if params.len() == 0 || !dot_owner_ro(env, s, selected.owner, t.sig.types, t.path, params[0].ty, at)? {
+                    fail reject(at, blood.Code.DotCall, dot_call_args_ro(s, member.clone(), closed_ty(s, receiver)))
+                }
+            }
+            let is_place = receiver.to_u64() < s.vals.len() && s.vals[receiver.to_u64()].shape is VShape.Place
+            if dot_receiver_is_mut(t.sig.node, member) && !is_place && copy_place(env.d, s, receiver) is .None {
+                fail reject(at, blood.Code.InvalidInoutArgument, [])
+            }
+            t
+        }
+    }
+}
+
+/// A same-tier tie the entries alone cannot settle: fill each candidate's own return type and step
+/// the same obligation once more against the caller's expected result, so `dot_by_result` narrows
+/// a concrete receiver exactly as it narrows a deferred one. `Mode.Check` already carries its
+/// expectation (the ask holds it), so a tie narrows either way.
+priv fn dot_retry_by_result(env: Env, mut s: State, ob: ObligationId, move entries: Vec<DotEntry>, dots: Vec<blood.DotCandidate>, recv_cty: blood.TyId, want: Mode, at: blood.Site) -> Option<u32> fails { blood.Unsupported } {
+    let .Some(result) = Mode.expected(want) else { return Option<u32>.None }
+    for entry in mut entries {
+        let target = entry.target.to_u64()
+        entry.ret = if target < dots.len() { dot_entry_ret(env, mut s, dots[target], recv_cty, at)? } else { Option<blood.TyId>.None }
+    }
+    let i = blood.Ordinal.index(ob)
+    if !(s.elab.obs.items[i] is Obligation.DotChoice) { return Option<u32>.None }
+    let prev = std.mem.replace<Obligation>(mut s.elab.obs.items[i], Obligation.Coerce { actual: blood.TY_ZERO, want: blood.TY_ZERO, rel: Rel.Read, origin: ExpectOrigin.Slot { site: at } })
+    s.elab.obs.items[i] = match move prev {
+        Obligation.DotChoice { ask } => Obligation.DotChoice { ask: DotAsk { recv: ask.recv, member: ask.member, result: Option.Some(result), at: ask.at } }
+        other => other
+    }
+    match Obligations.step_one(mut s.elab.obs, ob, mut s.elab.inf, s.b.g.types, env.sigs, DotLookup.Complete { dots: move entries }) {
+        ObStatus.Chose { target } => .Some(target)
+        _ => .None
+    }
+}
+
+/// One dot-resolution entry point for both receiver method calls and leading-dot companions.
+/// `want` is the caller's expectation, so an ambiguous tie is narrowed by its result type on a
+/// concrete receiver too, never only on a deferred one.
+pub fn resolve_dot(env: Env, mut s: State, kind: DotResolveKind, member: str, dots: Vec<blood.DotCandidate>, recv_cty: blood.TyId, recv_wire: Option<blood.TyId>, head: HeadKey, want: Mode, at: blood.Site) -> Target fails { blood.Rejected, blood.Unsupported } {
+    let leading = kind is DotResolveKind.Leading
+    if head is HeadKey.Nominal { row } && row.to_u64() < env.sigs.sig_count() {
+        let sig = env.sigs.sig_view(row.to_u64())
+        if sig.node is blood.SigNode.Service {
+            if leading { fail reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text: "a service owns no companion: call its operation on the service" }]) }
+            fail gap(at, blood.Feature.Service)
+        }
+    }
+    let entries = dot_build_entries(env, mut s, member, dots, recv_cty, recv_wire, head, leading, at)?
+    let ob = Obligations.push(mut s.elab.obs, Obligation.DotChoice { ask: DotAsk { recv: recv_cty, member: member.clone(), result: Mode.expected(want), at } })
+    let lookup = DotLookup.Complete { dots: move entries }
+    let chosen: u32 = match Obligations.step_one(mut s.elab.obs, ob, mut s.elab.inf, s.b.g.types, env.sigs, lookup) {
+        ObStatus.Chose { target } => target
+        ObStatus.Ambiguous { .. } => {
+            let DotLookup.Complete { dots: moved_entries } = move lookup else { fail reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text: "ambiguous dot call .$member" }]) }
+            match dot_retry_by_result(env, mut s, ob, move moved_entries, dots, recv_cty, want, at)? {
+                .Some(value) => value
+                .None => fail reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text: "ambiguous dot call .$member" }])
+            }
+        }
+        ObStatus.Failed | ObStatus.Pending | ObStatus.Solved => {
+            if leading {
+                if leading_enum_miss(env, mut s, recv_cty, member, at)? is Option.Some(miss) { fail miss }
+                fail reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text: member.clone() }])
+            }
+            fail reject(at, blood.Code.DotCall, dot_call_args(mut s, member.clone(), recv_cty, recv_wire))
+        }
+    }
+    validate_dot_candidate(env, s, kind, member, dots[chosen.to_u64()], at)?
+}
+
+/// When `std.Result` (at signature row `res_row`) has a unique pure companion
+/// `.ok<T, E>(Result<T, E>) -> std.Option<T>` in `env.open.dots`, return the rebased slot path of
+/// `std.Option`. Used so `(try f()).ok()` lowers straight into `Option<T>` for multi-failure calls.
+pub fn dot_result_ok_option(env: Env, mut s: State, res_row: u64, at: blood.Site) -> Option<blood.SlotPath> fails { blood.Unsupported } {
+    if res_row >= env.sigs.defs.len() || res_row >= env.sigs.sig_count() { return .None }
+    let res_hash = env.sigs.defs[res_row]
+    let chosen: Option<blood.Hash> = .None
+    let count: u64 = 0
+    for i in 0..env.open.dots.len() {
+        if env.open.dots[i].member != "ok" { continue }
+        let d = env.open.dots[i]
+        if d.derived || blood.resolve.dot_is_trait_fallback(d) { continue }
+        let blood.DotOwner.Nominal { hash } = d.owner else { continue }
+        if !hash.eq(res_hash) { continue }
+        let dup = match chosen { .Some(prev) => prev.eq(d.target), .None => false }
+        if !dup {
+            chosen = Option.Some(d.target)
+            count += 1
+            if count > 1 { return .None }
+        }
+    }
+    let .Some(fn_hash) = chosen else { return .None }
+    let .Some(fn_row) = dot_sig_row(env, mut s, fn_hash) else { return .None }
+    let .Some(slot_k) = blood.Sigs.slot_of(env.sigs, fn_row, env.sigs.slot.len()) else { return .None }
+    if !blood.slot_rows_ok(slot_k + 1) { fail missing(at, blood.Construct.Malformed) }
+    let fn_sig = env.sigs.sig_view(fn_row)
+    if fn_sig.generics.len() != 2 || fn_sig.generics[0].bounds.len() != 0 || fn_sig.generics[1].bounds.len() != 0 { return .None }
+    let blood.SigNode.Fn { params, ret, needs, fails: fn_fails, has_requires, forwards_fails, .. } = fn_sig.node else { return .None }
+    if params.len() != 1 || params[0].binder is blood.Binder.Mut || needs.len() != 0 || fn_fails.len() != 0 || has_requires || forwards_fails { return .None }
+    let recv_ty = dot_strip_wire_view(fn_sig.types, params[0].ty, at)?
+    let blood.TyNode.Named { slot: recv_slot, args: recv_args } = fn_sig.types.nodes[blood.Ordinal.index(recv_ty)] else { return .None }
+    if recv_args.len() != 2 { return .None }
+    let blood.TyNode.Param { index: p0 } = fn_sig.types.nodes[blood.Ordinal.index(below(recv_ty, recv_args[0], at)?)] else { return .None }
+    let blood.TyNode.Param { index: p1 } = fn_sig.types.nodes[blood.Ordinal.index(below(recv_ty, recv_args[1], at)?)] else { return .None }
+    if p0 != 0u32 || p1 != 1u32 { return .None }
+    let fn_path = blood.SlotPath { slots: [slot_k.to_u16()] }
+    let recv_path = rebase(env, fn_path, recv_slot, at)?
+    if recv_path.slots.len() == 0 || row_of(env, recv_path, at)? != res_row { return .None }
+    let ri = blood.Ordinal.index(ret)
+    if ri >= fn_sig.types.nodes.len() { return .None }
+    let blood.TyNode.Named { slot: opt_slot, args: opt_args } = fn_sig.types.nodes[ri] else { return .None }
+    if opt_args.len() != 1 { return .None }
+    let blood.TyNode.Param { index: r0 } = fn_sig.types.nodes[blood.Ordinal.index(below(ret, opt_args[0], at)?)] else { return .None }
+    if r0 != 0u32 { return .None }
+    let opt_path = rebase(env, fn_path, opt_slot, at)?
+    if opt_path.slots.len() == 0 { return .None }
+    let opt_row = row_of(env, opt_path, at)?
+    let opt_sig = env.sigs.sig_view(opt_row)
+    if opt_sig.generics.len() != 1 { return .None }
+    let blood.SigNode.Enum { origin, .. } = opt_sig.node else { return .None }
+    if origin.a != blood.STD_OPTION_ORIGIN.a || origin.b != blood.STD_OPTION_ORIGIN.b { return .None }
+    .Some(opt_path)
+}
+
+/// Whether a dot-resolved target's receiver parameter (`params[0]`) is taken `mut`, covering
+/// both direct `SigNode.Fn` targets and `SigNode.Trait` fallback ops (including defaults).
+priv fn dot_receiver_is_mut(node: blood.SigNode, member: str) -> bool {
+    match node {
+        blood.SigNode.Fn { params, .. } => params.len() != 0 && params[0].binder is blood.Binder.Mut
+        blood.SigNode.Trait { ops, .. } => for op in ops {
+            if op.name == member { break op.params.len() != 0 && op.params[0].binder is blood.Binder.Mut }
+        } else { false }
+        _ => false
+    }
+}
+
+/// Rewrites an indexed or projected dot-call receiver (such as `v[i]`, `b.xs[i]`, `v[i].field`, or
+/// `v[i][j]`) to an addressable `VShape.Place` when `t` takes its receiver `mut` — for both
+/// `SigNode.Fn` and `SigNode.Trait` fallback ops — so `v_operands` borrows the element in place
+/// rather than materializing and mutating a temporary copy.
+pub fn fill_dot_place(env: Env, mut s: State, t: Target, member: str, receiver: u32, e: std.meta.Expr) -> u32 {
+    let lends = dot_receiver_is_mut(t.sig.node, member)
+    let direct = match s.vals[receiver.to_u64()].shape {
+        VShape.Use { place, access: blood.Binder.View, copy: false } => s.vals[place.to_u64()].shape is VShape.Place
+        VShape.Place => true
+        _ => false
+    }
+    if !lends || direct { receiver } else {
+        match copy_place(env.d, s, receiver) {
+            .Some(value) => {
+                let place = v_like(mut s, VShape.Place { local: value.local, path: value.path }, receiver, e)
+                v_like(mut s, VShape.Use { place, access: blood.Binder.View, copy: false }, receiver, e)
+            }
+            .None => receiver
+        }
+    }
+}

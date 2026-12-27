@@ -1,0 +1,661 @@
+/// Phase-2 rasterizer scratch buffer, saturating geometry/clip helpers, and span flattening.
+/// Internal to `pkg/tui`; warm frames perform zero heap allocations.
+namespace tui.engine
+
+priv struct ScrolledSpanSpec {
+    priv x: i64,
+    priv y: i64,
+    priv max_cols: u64,
+    priv base_off: u64,
+    priv from: u64,
+    priv to: u64,
+    priv skip_cols: u64,
+    priv base_fg: u32,
+    priv base_bg: u32,
+    priv base_attr: u16,
+    priv limit_s: u64,
+    priv sorted_disjoint: bool,
+    priv cursor_in: u64,
+}
+
+@inline(always)
+priv fn add_ok(a: i64, b: i64) -> bool {
+    if b >= 0 { a <= std.i64.MAX - b } else { a >= std.i64.MIN - b }
+}
+
+@inline(always)
+priv fn sat_add(a: i64, b: i64) -> i64 {
+    if b >= 0 {
+        if a > std.i64.MAX - b { std.i64.MAX } else { a + b }
+    } else {
+        if a < std.i64.MIN - b { std.i64.MIN } else { a + b }
+    }
+}
+
+/// Magnitude `|a|` for a negative `i64`, avoiding overflow on `std.i64.MIN`.
+@inline(always)
+priv fn neg_mag(a: i64) -> u64 {
+    if a == std.i64.MIN { 0x8000_0000_0000_0000u64 } else { (-a).to_u64() }
+}
+
+/// Saturating `a + b` for a signed origin and unsigned extent without overflowing `i64`.
+@inline(always)
+priv fn sat_add_u64(a: i64, b: u64) -> i64 {
+    let max_i = 0x7fff_ffff_ffff_ffffu64
+    if a >= 0 {
+        let au = a.to_u64()
+        if b >= max_i - au { std.i64.MAX } else { (au + b).to_i64() }
+    } else {
+        let neg = neg_mag(a)
+        if b >= neg {
+            let d = b - neg
+            if d >= max_i { std.i64.MAX } else { d.to_i64() }
+        } else if b == 0 {
+            a
+        } else {
+            -((neg - b).to_i64())
+        }
+    }
+}
+
+/// Whether `[ix, ix + w) x [iy, iy + h)` intersects `clip` and `[0, min(cols, 65535)) x [0, min(rows, 65535))`.
+/// For `w, h <= 65535`, returning `true` implies both `ix` and `iy` lie in `[-65534, 65534]`.
+@inline(always)
+priv fn has_visible_area(ix: i64, iy: i64, w: u64, h: u64, clip: ui.tokens.Area, cols: u64, rows: u64) -> bool {
+    if w == 0 || h == 0 || clip.is_empty() {
+        return false
+    }
+    let ci = if cols > 65535 { 65535i64 } else { cols.to_i64() }
+    let ri = if rows > 65535 { 65535i64 } else { rows.to_i64() }
+    let x0 = std.num.max<i64>(ix, clip.x.to_i64())
+    let y0 = std.num.max<i64>(iy, clip.y.to_i64())
+    let x1_max = std.num.min<i64>(clip.right().to_i64(), ci)
+    let y1_max = std.num.min<i64>(clip.bottom().to_i64(), ri)
+    let x1 = std.num.min<i64>(sat_add_u64(ix, w), x1_max)
+    let y1 = std.num.min<i64>(sat_add_u64(iy, h), y1_max)
+    x1 > x0 && y1 > y0
+}
+
+priv fn shifted_clip(ix: i64, iy: i64, iw_u: u64, ih_u: u64, vis: ui.tokens.Area) -> ui.tokens.Area {
+    let iw = iw_u.to_i64()
+    let ih = ih_u.to_i64()
+    let x0 = std.num.max<i64>(ix, vis.x.to_i64())
+    let y0 = std.num.max<i64>(iy, vis.y.to_i64())
+    let x1 = std.num.min<i64>(sat_add(ix, iw), vis.right().to_i64())
+    let y1 = std.num.min<i64>(sat_add(iy, ih), vis.bottom().to_i64())
+    if x1 <= x0 || y1 <= y0 {
+        ui.tokens.Area.zero()
+    } else {
+        ui.tokens.Area.new(x0.to_u16(), y0.to_u16(), (x1 - x0).to_u16(), (y1 - y0).to_u16())
+    }
+}
+
+priv fn clipped_area(ix: i64, iy: i64, w: u64, h: u64, cols: u64, rows: u64) -> ui.tokens.Area {
+    let ci = if cols > 65535 { 65535i64 } else { cols.to_i64() }
+    let ri = if rows > 65535 { 65535i64 } else { rows.to_i64() }
+    let x0 = std.num.max<i64>(ix, 0)
+    let y0 = std.num.max<i64>(iy, 0)
+    let x1 = std.num.min<i64>(sat_add(ix, w.to_i64()), ci)
+    let y1 = std.num.min<i64>(sat_add(iy, h.to_i64()), ri)
+    if x1 <= x0 || y1 <= y0 {
+        ui.tokens.Area.zero()
+    } else {
+        ui.tokens.Area.new(x0.to_u16(), y0.to_u16(), (x1 - x0).to_u16(), (y1 - y0).to_u16())
+    }
+}
+
+/// Advances `from` inside `s[from..to]` until at least `skip_cols` columns are consumed, stepping
+/// by drawable pieces via `terminal.next_cluster_piece` under `Wcwidth` / `NoZwj` and whole grapheme
+/// clusters otherwise. Returns `(next_byte, skipped_cols, last_nonzero_piece_start)`.
+priv fn paint_skip_cols(s: str, from: u64, to: u64, skip_cols: u64, method: ui.tokens.WidthMethod) -> (u64, u64, u64) {
+    let split = method is .Wcwidth | .NoZwj
+    let i = from
+    let prev_i = from
+    let skipped = 0u64
+    while i < to && skipped < skip_cols {
+        let cl = s.cluster_in(i, to)
+        if cl.end <= i { break }
+        if !split {
+            let cw = ui.tokens.cluster_width_with(s, i, cl.end, method)
+            if cw > 0 { prev_i = i }
+            skipped += cw
+            i = cl.end
+        } else {
+            let p = i
+            while p < cl.end && skipped < skip_cols {
+                let (ps, _pe, cw, next_p) = terminal.next_cluster_piece(s, p, cl.end, method)
+                if next_p <= p { break }
+                if cw > 0 { prev_i = ps }
+                skipped += cw
+                p = next_p
+            }
+            if p < cl.end {
+                let (ps, _pe, cw, next_p) = terminal.next_cluster_piece(s, p, cl.end, method)
+                p = if cw == 0 { next_p } else { ps }
+            }
+            if p <= i { break }
+            i = p
+        }
+    }
+    (i, skipped, prev_i)
+}
+
+/// Draws `s[from..to]` at signed `(sx, sy)` in at most `max_cols` cells and returns the signed
+/// end column. A negative `sx` skips clusters (or `Wcwidth`/`NoZwj` pieces) until column zero.
+pub fn put_range(
+    mut g: terminal.Grid,
+    sx: i64,
+    sy: i64,
+    max_cols: u64,
+    s: str,
+    from: u64,
+    to: u64,
+    ts: terminal.Style,
+) -> i64 {
+    if to <= from || max_cols == 0 || sy < 0 {
+        return sx
+    }
+    let row = sy.to_u64()
+    if sx >= 0 {
+        let e = terminal.put_str_range(mut g, sx.to_u64(), row, max_cols, s, from, to, ts)
+        return e.to_i64()
+    }
+    let need = neg_mag(sx)
+    let (i, consumed_u, _prev_i) = paint_skip_cols(s, from, to, need, g.width_method)
+    if consumed_u > need && max_cols > need {
+        let lim = if consumed_u < max_cols { consumed_u } else { max_cols }
+        for p in 0..(lim - need) {
+            terminal.put_char(mut g, p, row, std.text.Char(32), ts)
+        }
+    }
+    if consumed_u >= max_cols {
+        return sat_add_u64(sx, max_cols)
+    }
+    if i >= to {
+        return sat_add_u64(sx, consumed_u)
+    }
+    let rem = max_cols - consumed_u
+    let col = if consumed_u > need { consumed_u - need } else { 0u64 }
+    let e2 = terminal.put_str_range(mut g, col, row, rem, s, i, to, ts)
+    e2.to_i64()
+}
+
+/// Draws `s[from..to]` at `(x, y)` after skipping `skip_cols` cells horizontally.
+priv fn put_scrolled(
+    mut g: terminal.Grid,
+    x: i64,
+    y: i64,
+    max_cols: u64,
+    s: str,
+    from: u64,
+    to: u64,
+    skip_cols: u64,
+    ts: terminal.Style,
+) {
+    if y < 0 || max_cols == 0 {
+        ()
+    } else {
+        let (i, skipped, _prev_i) = paint_skip_cols(s, from, to, skip_cols, g.width_method)
+        let lead = if skipped > skip_cols { skipped - skip_cols } else { 0u64 }
+        let pad = if lead > max_cols { max_cols } else { lead }
+        for p in 0..pad {
+            let px = x + p.to_i64()
+            if px >= 0 {
+                terminal.put_char(mut g, px.to_u64(), y.to_u64(), std.text.Char(32), ts)
+            }
+        }
+        if pad < max_cols {
+            let _ = put_range(mut g, x + pad.to_i64(), y, max_cols - pad, s, i, to, ts)
+        }
+    }
+}
+
+priv fn spans_sorted_disjoint(d: Decl, span_off: u64, limit: u64) -> bool {
+    let prev_end = 0u64
+    let k = span_off
+    while k < limit {
+        let sp = d.spans[k]
+        let a = sp.off.to_u64()
+        let b = a + sp.len.to_u64()
+        if k > span_off && a < prev_end { return false }
+        prev_end = b
+        k += 1
+    }
+    true
+}
+
+/// Reusable scratch workspace for `O(M log M)` sweep-line flattening of overlapping or unsorted
+/// `Input` rich spans. Buffers allocate lazily on first use and keep their capacity across calls,
+/// so warm frames perform zero heap allocations when reused via `paint_with_scratch` (or inside
+/// `View` during `finish_build`).
+pub struct PaintScratch {
+    priv run_start: Vec<u64> = [],
+    priv run_end: Vec<u64> = [],
+    priv run_fg: Vec<u32> = [],
+    priv run_bg: Vec<u32> = [],
+    priv run_attr: Vec<u16> = [],
+    priv sp_fg: Vec<u32> = [],
+    priv sp_bg: Vec<u32> = [],
+    priv sp_attr: Vec<u16> = [],
+    priv active: Vec<u8> = [],
+    priv ev_pos: Vec<u64> = [],
+    priv ev_tag: Vec<u64> = [],
+    priv fg_heap: Vec<u64> = [],
+    priv bg_heap: Vec<u64> = [],
+}
+
+/// Creates an empty reusable `PaintScratch` (zero heap allocations until first overlapping sweep).
+pub fn PaintScratch.new() -> PaintScratch {
+    PaintScratch {}
+}
+
+/// Clears all buffered runs and sweep-line scratch without dropping allocated capacity.
+pub fn PaintScratch.clear(mut s: PaintScratch) {
+    s.run_start.clear()
+    s.run_end.clear()
+    s.run_fg.clear()
+    s.run_bg.clear()
+    s.run_attr.clear()
+    s.sp_fg.clear()
+    s.sp_bg.clear()
+    s.sp_attr.clear()
+    s.active.clear()
+    s.ev_pos.clear()
+    s.ev_tag.clear()
+    s.fg_heap.clear()
+    s.bg_heap.clear()
+}
+
+@inline
+priv fn ev_gt(ap: u64, at: u64, bp: u64, bt: u64) -> bool {
+    ap > bp || (ap == bp && at > bt)
+}
+
+priv fn ev_sift_down(mut pos: Vec<u64>, mut tag: Vec<u64>, start: u64, end: u64) {
+    let root = start
+    let rp = pos[root]
+    let rt = tag[root]
+    loop {
+        let child = root * 2 + 1
+        if child >= end { break }
+        let best = child
+        let bp = pos[child]
+        let bt = tag[child]
+        let right = child + 1
+        if right < end {
+            let np = pos[right]
+            let nt = tag[right]
+            if ev_gt(np, nt, bp, bt) {
+                best = right
+                bp = np
+                bt = nt
+            }
+        }
+        if !ev_gt(bp, bt, rp, rt) { break }
+        pos[root] = bp
+        tag[root] = bt
+        root = best
+    }
+    pos[root] = rp
+    tag[root] = rt
+}
+
+/// Strictly in-place, zero-allocation heapsort on parallel `(pos, tag)` sweep-line events.
+/// Deterministic because every event carries a unique `tag = (id << 1) | is_start`.
+priv fn sort_span_events(mut pos: Vec<u64>, mut tag: Vec<u64>) {
+    let n = pos.len()
+    if n <= 1 { return }
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        ev_sift_down(mut pos, mut tag, start, n)
+    }
+    let end = n
+    while end > 1 {
+        end -= 1
+        let tp = pos[0u64]
+        pos[0u64] = pos[end]
+        pos[end] = tp
+        let tt = tag[0u64]
+        tag[0u64] = tag[end]
+        tag[end] = tt
+        ev_sift_down(mut pos, mut tag, 0u64, end)
+    }
+}
+
+priv fn heap_push(mut h: Vec<u64>, len: u64, val: u64) -> u64 {
+    if len < h.len() {
+        h[len] = val
+    } else {
+        h.push(val)
+    }
+    let i = len
+    while i > 0 {
+        let p = (i - 1) / 2
+        if h[p] >= h[i] { break }
+        let t = h[p]
+        h[p] = h[i]
+        h[i] = t
+        i = p
+    }
+    len + 1
+}
+
+priv fn heap_pop(mut h: Vec<u64>, len: u64) -> u64 {
+    let new_len = len - 1
+    if new_len == 0 { return 0u64 }
+    h[0u64] = h[new_len]
+    let i = 0u64
+    loop {
+        let l = i * 2 + 1
+        if l >= new_len { break }
+        let r = l + 1
+        let best = if r < new_len && h[r] > h[l] { r } else { l }
+        if h[i] >= h[best] { break }
+        let t = h[i]
+        h[i] = h[best]
+        h[best] = t
+        i = best
+    }
+    new_len
+}
+
+/// Flattens overlapping/unsorted `spans[span_off..limit_s]` (with parallel `attrs`) over `[lo, hi)`
+/// into sorted disjoint style runs inside `sc` in `O(M log M)` time, preserving declaration-order
+/// precedence (later non-zero `fg`/`bg` wins; `attrs` bits are OR'd across active spans). Clears
+/// `sc` first and reuses all retained buffer capacities (zero heap allocations once warm).
+pub fn flatten_spans_into_scratch(
+    spans: Vec<RichSpan>,
+    attrs: Vec<u16>,
+    span_off: u64,
+    limit_s: u64,
+    lo: u64,
+    hi: u64,
+    base_fg: u32,
+    base_bg: u32,
+    base_attr: u16,
+    mut sc: PaintScratch,
+) {
+    sc.clear()
+    let total = spans.len()
+    let limit = if limit_s <= total { limit_s } else { total }
+    if lo >= hi || span_off >= limit { return }
+    let attr_len = attrs.len()
+    for k in span_off..limit {
+        let sp = spans[k]
+        let a_raw = sp.off.to_u64()
+        let b_raw = a_raw + sp.len.to_u64()
+        if b_raw <= a_raw || b_raw <= lo || a_raw >= hi { continue }
+        let a = if a_raw < lo { lo } else { a_raw }
+        let b = if b_raw > hi { hi } else { b_raw }
+        let id = sc.sp_fg.len()
+        sc.sp_fg.push(sp.fg)
+        sc.sp_bg.push(sp.bg)
+        sc.sp_attr.push(if k < attr_len { attrs[k] } else { 0 })
+        sc.active.push(0)
+        sc.ev_pos.push(a)
+        sc.ev_tag.push((id << 1) | 1)
+        sc.ev_pos.push(b)
+        sc.ev_tag.push(id << 1)
+    }
+    let ev_n = sc.ev_pos.len()
+    if ev_n == 0 { return }
+    sort_span_events(mut sc.ev_pos, mut sc.ev_tag)
+    let fg_len = 0u64
+    let bg_len = 0u64
+    let attr_counts = [0u32; 16]
+    let active_attr = 0u16
+    let ev_i = 0u64
+    while ev_i < ev_n {
+        let cur_pos = sc.ev_pos[ev_i]
+        while ev_i < ev_n && sc.ev_pos[ev_i] == cur_pos {
+            let tag = sc.ev_tag[ev_i]
+            let id = tag >> 1
+            let is_start = (tag & 1) != 0
+            let sa = sc.sp_attr[id]
+            if is_start {
+                sc.active[id] = 1
+                if sc.sp_fg[id] != 0 { fg_len = heap_push(mut sc.fg_heap, fg_len, id) }
+                if sc.sp_bg[id] != 0 { bg_len = heap_push(mut sc.bg_heap, bg_len, id) }
+            } else {
+                sc.active[id] = 0
+            }
+            if sa != 0 {
+                let rem_a = sa
+                let b_idx = 0u64
+                let bit = 1u16
+                while rem_a != 0 {
+                    if (rem_a & 1) != 0 {
+                        if is_start {
+                            if attr_counts[b_idx] == 0 { active_attr = active_attr | bit }
+                            attr_counts[b_idx] = attr_counts[b_idx] + 1
+                        } else {
+                            attr_counts[b_idx] = attr_counts[b_idx] - 1
+                            if attr_counts[b_idx] == 0 { active_attr = active_attr ^ bit }
+                        }
+                    }
+                    rem_a = rem_a >> 1
+                    if b_idx < 15 { bit = bit << 1 }
+                    b_idx += 1
+                }
+            }
+            ev_i += 1
+        }
+        if ev_i < ev_n {
+            while fg_len > 0 && sc.active[sc.fg_heap[0u64]] == 0 {
+                fg_len = heap_pop(mut sc.fg_heap, fg_len)
+            }
+            while bg_len > 0 && sc.active[sc.bg_heap[0u64]] == 0 {
+                bg_len = heap_pop(mut sc.bg_heap, bg_len)
+            }
+            let fg = if fg_len > 0 { sc.sp_fg[sc.fg_heap[0u64]] } else { base_fg }
+            let bg = if bg_len > 0 { sc.sp_bg[sc.bg_heap[0u64]] } else { base_bg }
+            let attr = base_attr | active_attr
+            if fg != base_fg || bg != base_bg || attr != base_attr {
+                let next_pos = sc.ev_pos[ev_i]
+                let rn = sc.run_start.len()
+                if rn > 0
+                    && sc.run_end[rn - 1] == cur_pos
+                    && sc.run_fg[rn - 1] == fg
+                    && sc.run_bg[rn - 1] == bg
+                    && sc.run_attr[rn - 1] == attr {
+                    sc.run_end[rn - 1] = next_pos
+                } else {
+                    sc.run_start.push(cur_pos)
+                    sc.run_end.push(next_pos)
+                    sc.run_fg.push(fg)
+                    sc.run_bg.push(bg)
+                    sc.run_attr.push(attr)
+                }
+            }
+        }
+    }
+}
+
+/// Flattens overlapping or unsorted staged `Input` spans over `[lo, hi)` (with `hi <= u32.MAX`)
+/// using `sc` and appends the resulting sorted, disjoint non-empty style runs (`fg != 0 || bg != 0
+/// || attr != 0`) into `out_spans` and `out_attrs`. Returns the count appended (0 when empty or if
+/// appending would overflow `u32`). Zero heap allocations once `sc` and outputs reach capacity.
+pub fn flatten_spans_append(
+    spans: Vec<RichSpan>,
+    attrs: Vec<u16>,
+    lo: u64,
+    hi: u64,
+    mut sc: PaintScratch,
+    mut out_spans: Vec<RichSpan>,
+    mut out_attrs: Vec<u16>,
+) -> u64 {
+    flatten_spans_into_scratch(spans, attrs, 0, spans.len(), lo, hi, 0, 0, 0, mut sc)
+    let rn = sc.run_start.len()
+    let sp_len = out_spans.len()
+    if rn == 0 || sp_len >= 4294967295 || rn > 4294967295 - sp_len {
+        return 0u64
+    }
+    for k in 0..rn {
+        let a = sc.run_start[k]
+        let b = sc.run_end[k]
+        out_spans.push(RichSpan {
+            off: a.to_u32(),
+            len: (b - a).to_u32(),
+            fg: sc.run_fg[k],
+            bg: sc.run_bg[k],
+        })
+        out_attrs.push(sc.run_attr[k])
+    }
+    rn
+}
+
+/// Resolves `(fg, bg, attr, next_rel, next_cursor)` for relative byte offset `rel` within either
+/// `d.spans[..limit_s]` (when `sorted_disjoint`) or `sc`'s flattened sweep-line runs.
+priv fn span_at(
+    d: Decl,
+    sc: PaintScratch,
+    sorted_disjoint: bool,
+    limit_s: u64,
+    rel: u64,
+    rel_end: u64,
+    base_fg: u32,
+    base_bg: u32,
+    base_attr: u16,
+    cursor_in: u64,
+) -> (u32, u32, u16, u64, u64) {
+    let cursor_s = cursor_in
+    if sorted_disjoint {
+        while cursor_s < limit_s && d.spans[cursor_s].off.to_u64() + d.spans[cursor_s].len.to_u64() <= rel {
+            cursor_s += 1
+        }
+        if cursor_s >= limit_s {
+            (base_fg, base_bg, base_attr, rel_end, cursor_s)
+        } else {
+            let sp = d.spans[cursor_s]
+            let a = sp.off.to_u64()
+            let b = a + sp.len.to_u64()
+            if rel < a {
+                (base_fg, base_bg, base_attr, if a < rel_end { a } else { rel_end }, cursor_s)
+            } else {
+                let fg = if sp.fg != 0 { sp.fg } else { base_fg }
+                let bg = if sp.bg != 0 { sp.bg } else { base_bg }
+                let attr = if cursor_s < d.span_attr.len() { base_attr | d.span_attr[cursor_s] } else { base_attr }
+                (fg, bg, attr, if b < rel_end { b } else { rel_end }, cursor_s)
+            }
+        }
+    } else {
+        let run_n = sc.run_start.len()
+        while cursor_s < run_n && sc.run_end[cursor_s] <= rel {
+            cursor_s += 1
+        }
+        if cursor_s >= run_n {
+            (base_fg, base_bg, base_attr, rel_end, cursor_s)
+        } else {
+            let r_start = sc.run_start[cursor_s]
+            let r_end = sc.run_end[cursor_s]
+            if rel < r_start {
+                (base_fg, base_bg, base_attr, if r_start < rel_end { r_start } else { rel_end }, cursor_s)
+            } else {
+                (sc.run_fg[cursor_s], sc.run_bg[cursor_s], sc.run_attr[cursor_s], if r_end < rel_end { r_end } else { rel_end }, cursor_s)
+            }
+        }
+    }
+}
+
+/// Draws `d.text[from..to]` with horizontal scrolling and inline `RichSpan` overlays, returning
+/// the advanced cursor over `d.spans` (when `sorted_disjoint` holds, zero-alloc) or `sc`'s
+/// flattened sweep-line runs (when spans overlap or are unsorted).
+priv fn put_scrolled_spans(
+    mut g: terminal.Grid,
+    d: Decl,
+    sc: PaintScratch,
+    spec: ScrolledSpanSpec,
+) -> u64 {
+    if spec.y < 0 || spec.max_cols == 0 || spec.to <= spec.from {
+        return spec.cursor_in
+    }
+    let (i, skipped, prev_i) = paint_skip_cols(d.text, spec.from, spec.to, spec.skip_cols, g.width_method)
+    let lead = if skipped > spec.skip_cols { skipped - spec.skip_cols } else { 0u64 }
+    let pad = if lead > spec.max_cols { spec.max_cols } else { lead }
+    let rel_end = spec.to - spec.base_off
+    let cursor_s = spec.cursor_in
+    if pad > 0 {
+        let (pfg, pbg, pattr, _prel, c_pad) = span_at(
+            d, sc, spec.sorted_disjoint, spec.limit_s, prev_i - spec.base_off, rel_end, spec.base_fg, spec.base_bg, spec.base_attr, cursor_s,
+        )
+        cursor_s = c_pad
+        let pad_ts = raw_to_term_style(pfg, pbg, pattr)
+        for p in 0..pad {
+            let px = spec.x + p.to_i64()
+            if px >= 0 {
+                terminal.put_char(mut g, px.to_u64(), spec.y.to_u64(), std.text.Char(32), pad_ts)
+            }
+        }
+    }
+    let wm = g.width_method
+    let cur_x = spec.x + pad.to_i64()
+    let rem_cols = spec.max_cols - pad
+    let cl_end = 0u64
+    while i < spec.to && rem_cols > 0 {
+        let (p_start, p_end, p_w, p_next, p_cl) = next_draw_piece(d.text, i, spec.to, cl_end, wm)
+        cl_end = p_cl
+        if p_end <= p_start { break }
+        let (sfg, sbg, sattr, next_rel, c_next) = span_at(
+            d, sc, spec.sorted_disjoint, spec.limit_s, p_start - spec.base_off, rel_end, spec.base_fg, spec.base_bg, spec.base_attr, cursor_s,
+        )
+        cursor_s = c_next
+        let want_end = if next_rel < rel_end { spec.base_off + next_rel } else { spec.to }
+        let run_end = p_end
+        let run_w = p_w
+        let scan = p_next
+        while scan < spec.to && run_end < want_end {
+            let (ns, ne, nw, nn, ncl) = next_draw_piece(d.text, scan, spec.to, cl_end, wm)
+            cl_end = ncl
+            if ne <= ns {
+                scan = spec.to
+                break
+            }
+            if ns >= want_end {
+                scan = ns
+                break
+            }
+            run_end = ne
+            run_w += nw
+            scan = nn
+        }
+        let ts = raw_to_term_style(sfg, sbg, sattr)
+        let end_x = put_range(mut g, cur_x, spec.y, rem_cols, d.text, p_start, run_end, ts)
+        let used = if end_x > cur_x { (end_x - cur_x).to_u64() } else { 0u64 }
+        if used < run_w || used >= rem_cols { break }
+        rem_cols -= used
+        cur_x = end_x
+        i = scan
+    }
+    cursor_s
+}
+
+/// Yields the next non-empty drawable piece `(p_start, p_end, p_width, next_p, cl_end)` in
+/// `s[from..to]` via `terminal.next_cluster_piece`, skipping empty ZWJ/separator gaps so `Wcwidth` and
+/// `NoZwj` style boundaries match horizontal scrolling while `Unicode`/`UnicodeWide` keep clusters intact.
+priv fn next_draw_piece(
+    s: str,
+    from: u64,
+    to: u64,
+    cl_end_in: u64,
+    wm: ui.tokens.WidthMethod,
+) -> (u64, u64, u64, u64, u64) {
+    let p = from
+    let cl_end = cl_end_in
+    while p < to {
+        if p >= cl_end {
+            let cl = s.cluster_in(p, to)
+            if cl.end <= p { return (to, to, 0u64, to, to) }
+            cl_end = cl.end
+        }
+        let (ps, pe, pw, np) = terminal.next_cluster_piece(s, p, cl_end, wm)
+        if np <= p {
+            p = cl_end
+        } else if pe > ps {
+            return (ps, pe, pw, np, cl_end)
+        } else {
+            p = np
+        }
+    }
+    (to, to, 0u64, to, to)
+}

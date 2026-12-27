@@ -1,0 +1,1090 @@
+namespace bsqlite;
+
+priv fn admission_counts(p: Pager) -> (u64, u64, u64, u64) fails { Error } {
+    let .Closed(lease, snap) = p.proof else { fail .Corrupt }
+    if lease != p.lease.id || snap != p.snap.id || !(p.phase is .Snapshot) { fail .Corrupt }
+    let (claims, blocks) = proof_totals(p)
+    let leaves = 0u64
+    for i in 0..p.pool.frames.len() {
+        if p.pool.frames[i] is .Some(f) {
+            let page = page_view(p, ticket_for(std.arena.Ordinal.of(i), f))?
+            let kind = page[page_header_off(f.tag.page.raw)]
+            if kind == PAGE_LEAF_TABLE || kind == PAGE_LEAF_INDEX { leaves += 1 }
+        }
+    }
+    let windows = (p.pool.frames.len() * p.pool.geometry.size + WINDOW_BYTES - 1) / WINDOW_BYTES
+    (windows, leaves, blocks, claims)
+}
+
+// Stock SQLite 3.55.0, S=512, two index-format roots:
+// CREATE TABLE c(pk INTEGER PRIMARY KEY,k INT) WITHOUT ROWID;
+// CREATE INDEX ck ON c(k);
+// Only the nonzero ranges of the 3-page fixtures are embedded. Both
+// inputs pass stock integrity_check. The real case started at 1.5; its
+// two binary64 fields were changed to 1.0 without changing serial code 7.
+@derive(Copy)
+priv enum ClusterCase { Integers, SerialSeven }
+
+priv fn cluster_seed(kind: ClusterCase) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(1536)
+    b.copy_from_slice(0, b"SQLite format 3\x00\x02\x00\x01\x01\x00@  \x00\x00\x00\x03\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x00.\x9d\x98\x0d\x00\x00\x00\x02\x01\x8d\x00\x01\xb5\x01\x8d", 0, 112)
+    b.copy_from_slice(397, b"&\x02\x06\x17\x11\x0f\x01;indexckc\x03CREATE INDEX ck ON c(k)I\x01\x07\x17\x0f\x0f\x01\x81\x01tablecc\x02CREATE TABLE c(pk INTEGER PRIMARY KEY,k INT) WITHOUT ROWID", 0, 115)
+    match kind {
+        .Integers => {
+            // (1,10), (2,NULL), (3,16394). Both integers collide in bucket 10.
+            b.copy_from_slice(512, b"\x0a\x00\x00\x00\x03\x01\xef\x00\x01\xfb\x01\xf6\x01\xef", 0, 14)
+            b.copy_from_slice(1007, b"\x06\x03\x01\x02\x03@\x0a\x04\x03\x01\x00\x02\x04\x03\x09\x01\x0a", 0, 17)
+            b.copy_from_slice(1024, b"\x0a\x00\x00\x00\x03\x01\xef\x00\x01\xf6\x01\xfb\x01\xef", 0, 14)
+            b.copy_from_slice(1519, b"\x06\x03\x02\x01@\x0a\x03\x04\x03\x00\x01\x02\x04\x03\x01\x09\x0a", 0, 17)
+        }
+        .SerialSeven => {
+            // (1,10), (2,1.0 REAL), (3,20).
+            b.copy_from_slice(512, b"\x0a\x00\x00\x00\x03\x01\xe8\x00\x01\xfb\x01\xee\x01\xe8", 0, 14)
+            b.copy_from_slice(1000, b"\x05\x03\x01\x01\x03\x14\x0c\x03\x01\x07\x02?\xf0\x00\x00\x00\x00\x00\x00\x04\x03\x09\x01\x0a", 0, 24)
+            b.copy_from_slice(1024, b"\x0a\x00\x00\x00\x03\x01\xe8\x00\x01\xee\x01\xfb\x01\xe8", 0, 14)
+            b.copy_from_slice(1512, b"\x05\x03\x01\x01\x14\x03\x0c\x03\x07\x01?\xf0\x00\x00\x00\x00\x00\x00\x02\x04\x03\x01\x09\x0a", 0, 24)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "admit traverses the schema, table and secondary overflow tails without warming the leaves" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/basic", test_bytes(FIXTURE_BASIC))?
+        let p = test_pager("/basic", 4)?
+        defer Pager.close(move p)
+        let evidence = empty_evidence()
+        let cat = admit_writer(mut p, mut evidence)?
+        assert cat.epoch == p.schema_epoch && cat.schema.tables.len() == 3
+        assert cat.trees.len() == 5 && cat.tables.len() == 3
+        assert cat.trees[0].kind is .Schema && cat.trees[0].root == pg(1)
+        let (slabs, leaves, blocks, claims) = admission_counts(p)?
+        assert slabs <= 1 && leaves == 0 && blocks == 1 && claims == 13
+        assert p.requests >= 13 && p.bytes_read >= 13 * 512
+        assert p.io.proof_run is .None && p.work.meta_file is .None
+        assert p.work.bits.chunks.len() == 0 && p.work.bits.blocks.len() == 0
+        let disk = std.sys.Fs.read("/basic")?
+        assert disk.view_of().eq(FIXTURE_BASIC)
+    }
+}
+
+test "admit rejects a repeated incoming overflow edge and a nonzero last link even off the target tree" {
+    provide { std.sys.MemFs } {
+        // Page 8 belongs to the index, page 4 to the primary. Redirecting
+        // 8 -> 4 splices in a same-length tail, so length checks alone pass.
+        for n in [8u64, 11] {
+            let bytes = test_bytes(FIXTURE_BASIC)
+            bytes[(n - 1) * 512 + 3] = 4
+            std.sys.Fs.write("/bad", bytes)?
+            let p = test_pager("/bad", 4)?
+            defer Pager.close(move p)
+            let facts = empty_evidence()
+            assert try { let _ = admit_writer(mut p, mut facts)?; false } catch { e => e is .Corrupt }
+            assert !(p.proof is .Closed)
+            let disk = std.sys.Fs.read("/bad")?
+            assert disk.view_of().eq(bytes.view_of())
+        }
+    }
+}
+
+test "admit treats freelist entries as ownership edges and refuses an unclaimed or repeated page" {
+    provide { std.sys.MemFs } {
+        let b = std.bytes.Bytes.from_vec(numbered_pages(3)?)
+        b.put_u32_le(32, 0x02000000)
+        b.put_u32_le(36, 0x02000000)
+        b.put_u32_le(512, 0)
+        b.put_u32_le(516, 0x01000000)
+        b.put_u32_le(520, 0x03000000)
+        std.sys.Fs.write("/free", test_bytes(b.view_of()))?
+        let p = test_pager("/free", 4)?
+        let facts = empty_evidence()
+        let _ = admit_writer(mut p, mut facts)?
+        let counts = admission_counts(p)?
+        assert counts.3 == 3
+        Pager.close(move p)
+        for leaf in [2u32, 0] {
+            b.put_u32_le(520, leaf.swap_bytes())
+            if leaf == 0 {
+                b.put_u32_le(36, 0x01000000)
+                b.put_u32_le(516, 0)
+            }
+            std.sys.Fs.write("/free", test_bytes(b.view_of()))?
+            let q = test_pager("/free", 4)?
+            defer Pager.close(move q)
+            let fresh = empty_evidence()
+            assert try { let _ = admit_writer(mut q, mut fresh)?; false } catch { e => e is .Corrupt }
+            assert !(q.proof is .Closed)
+        }
+    }
+}
+
+test "admit compiles clustered and secondary slots, counts integer collisions, and disqualifies integral REAL" {
+    provide { std.sys.MemFs } {
+        for kind in [ClusterCase.Integers, ClusterCase.SerialSeven] {
+            std.sys.Fs.write("/cluster", cluster_seed(kind))?
+            let p = test_pager("/cluster", 4)?
+            defer Pager.close(move p)
+            let facts = empty_evidence()
+            let cat = admit_writer(mut p, mut facts)?
+            assert cat.tables.len() == 1 && cat.trees.len() == 3
+            assert cat.schema.tables[0].without_rowid && cat.tables[0].secondaries.len() == 1
+            let main = cat.tables[0].primary.raw
+            let second = cat.tables[0].secondaries[0].raw
+            assert cat.trees[main].kind is .Clustered && cat.trees[main].root == pg(2)
+            assert cat.trees[second].kind is .Secondary && cat.trees[second].root == pg(3)
+            assert cat.trees[second].slots.len() == 2
+            assert cat.trees[second].slots[1] == .Column(ColumnId { raw: 0 })
+            let owner = TableId { raw: 0 }
+            let k = ColumnId { raw: 1 }
+            if kind is .Integers {
+                assert class_bound(facts, owner, k, 10) == .Some(2)
+                assert class_bound(facts, owner, k, 99) == .Some(0)
+            } else {
+                assert class_bound(facts, owner, k, 1) is .None
+                assert class_bound(facts, owner, k, 10) is .None
+            }
+        }
+    }
+}
+
+// Nine-page stock-checked tree (512 B). Rowids 1,2 | 4. Both the table
+// and the index store the 600-byte q key, each with its own overflow page.
+// The index order is leaf 'a', promoted 'qq...', leaf 'z'.
+priv fn branch_seed(fence: u8) -> Vec<u8> fails { Error } {
+    let b = std.bytes.Bytes.from_vec(numbered_pages(9)?)
+    for i in 1..9 { b.put_u32_le(i * 512, 0) }
+    b.copy_from_slice(100, b"\x0d\x00\x00\x00\x02\x01\x9b\x00\x01\xc3\x01\x9b", 0, 12)
+    b.copy_from_slice(411, b"&\x02\x06\x17\x11\x0f\x01;indexixt\x03CREATE INDEX ix on t(k);\x01\x06\x17\x0f\x0f\x01gtablett\x02CREATE TABLE t(id INTEGER PRIMARY KEY,k TEXT)", 0, 101)
+    b.copy_from_slice(512, b"\x05\x00\x00\x00\x01\x01\xfb\x00\x00\x00\x00\x05\x01\xfb", 0, 14)
+    b.set(1022, 4)
+    b.set(1023, fence)
+    b.copy_from_slice(1024, b"\x02\x00\x00\x00\x01\x01\x95\x00\x00\x00\x00\x07\x01\x95", 0, 14)
+    b.copy_from_slice(1429, b"\x00\x00\x00\x06\x84\x5d\x04\x89\x3d\x01", 0, 10)
+    for i in 1439..1532 { b.set(i, 'q') }
+    b.set(1535, 8)
+    b.copy_from_slice(1536, b"\x0d\x00\x00\x00\x02\x01\x93\x00\x01\xfa\x01\x93", 0, 12)
+    b.copy_from_slice(1939, b"\x84\x5c\x02\x04\x00\x89\x3d", 0, 7)
+    for i in 1946..2038 { b.set(i, 'q') }
+    b.set(2041, 9)
+    b.copy_from_slice(2042, b"\x04\x01\x03\x00\x0fa", 0, 6)
+    b.copy_from_slice(2048, b"\x0d\x00\x00\x00\x01\x01\xfa\x00\x01\xfa", 0, 10)
+    b.copy_from_slice(2554, b"\x04\x04\x03\x00\x0fz", 0, 6)
+    b.copy_from_slice(2560, b"\x0a\x00\x00\x00\x01\x01\xfb\x00\x01\xfb", 0, 10)
+    b.copy_from_slice(3067, b"\x04\x03\x0f\x09a", 0, 5)
+    b.copy_from_slice(3072, b"\x0a\x00\x00\x00\x01\x01\xfa\x00\x01\xfa", 0, 10)
+    b.copy_from_slice(3578, b"\x05\x03\x0f\x01z\x04", 0, 6)
+    for i in 3588..4095 { b.set(i, 'q') }
+    b.set(4095, 2)
+    for i in 4100..4608 { b.set(i, 'q') }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn branch_admission(data: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.write("/branches", data)? } catch { e => fail Error.Io }
+    let p = test_pager("/branches", 4)?
+    defer Pager.close(move p)
+    let facts = empty_evidence()
+    let cat = admit_writer(mut p, mut facts)?
+    let (slabs, leaves, blocks, count) = admission_counts(p)?
+    assert cat.trees.len() == 3 && count == 9 && blocks == 1 && slabs <= 1 && leaves == 0
+}
+
+test "admit branch ordering visits the promoted overflow record between its children" {
+    provide { std.sys.MemFs } {
+        branch_admission(branch_seed(2)?)?
+        for at in [3071u64, 3582, 3587, 4099, 1535] {
+            let b = branch_seed(2)?
+            // A left or right key across the divider, two nonzero tails, shared overflow.
+            b[at] = if at == 3071 { 'r' } else if at == 3582 { 'p' } else { 9 }
+            assert try { branch_admission(b)?; false } catch { e => e is .Corrupt }
+        }
+    }
+}
+
+test "admit branch ordering accepts an inclusive loose table fence but never a crossed fence" {
+    provide { std.sys.MemFs } {
+        branch_admission(branch_seed(3)?)?
+        for bad in [1u8, 4] {
+            let b = branch_seed(bad)?
+            assert try { branch_admission(b)?; false } catch { e => e is .Corrupt }
+        }
+    }
+}
+
+/// WITHOUT ROWID clustered tree with (1,NULL), promoted (2,10), (3,16394).
+/// There must be two hits in low-bit bucket 10, not just the leaf's one.
+priv fn clustered_branches() -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(5 * 512)
+    let seed = cluster_seed(.Integers)
+    b.copy_from_slice(0, seed.view_of(), 0, 512)
+    b.set(31, 5)
+    b.copy_from_slice(512, b"\x02\x00\x00\x00\x01\x01\xf6\x00\x00\x00\x00\x05\x01\xf6", 0, 14)
+    b.copy_from_slice(1014, b"\x00\x00\x00\x04\x05\x03\x01\x01\x02\x0a", 0, 10)
+    b.copy_from_slice(1024, b"\x0a\x00\x00\x00\x03\x01\xef\x00\x01\xfc\x01\xf6\x01\xef", 0, 14)
+    b.copy_from_slice(1519, b"\x06\x03\x02\x01\x40\x0a\x03\x05\x03\x01\x01\x0a\x02\x03\x03\x00\x09", 0, 17)
+    b.copy_from_slice(1536, b"\x0a\x00\x00\x00\x01\x01\xfc\x00\x01\xfc", 0, 10)
+    b.copy_from_slice(2044, b"\x03\x03\x09\x00", 0, 4)
+    b.copy_from_slice(2048, b"\x0a\x00\x00\x00\x01\x01\xf9\x00\x01\xf9", 0, 10)
+    b.copy_from_slice(2553, b"\x06\x03\x01\x02\x03\x40\x0a", 0, 7)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "admit counts promoted clustered keys once, retains committed counts and rejects a NULL primary key" {
+    provide { std.sys.MemFs } {
+        let data = clustered_branches()
+        std.sys.Fs.write("/clustered", data)?
+        let p = test_pager("/clustered", 4)?
+        defer Pager.close(move p)
+        let facts = empty_evidence()
+        let cat = admit_writer(mut p, mut facts)?
+        let t = TableId { raw: 0 }
+        let key = ColumnId { raw: 0 }
+        let k = ColumnId { raw: 1 }
+        assert cat.trees[1].kind == .Clustered(t)
+        assert facts.current is .Same && facts.committed.len() == 2 && facts.coverage[0] is .Unknown
+        assert class_bound(facts, t, key, 2) == .Some(1) && class_bound(facts, t, k, 10) == .Some(2)
+        facts.current = .Unavailable
+        assert class_bound(facts, t, k, 10) is .None
+        for off in [2046u64, 1535] {
+            data[off] = 0
+            std.sys.Fs.write("/missing-key", data)?
+            let q = test_pager("/missing-key", 4)?
+            defer Pager.close(move q)
+            for _ in 0..2 {
+                assert try { let _ = admit_writer(mut q, mut facts)?; false } catch { e => e is .Corrupt }
+                assert facts.committed.len() == 0 && q.proof is .Needed && q.io.proof_run is .None
+                assert q.work.bits.chunks.len() == 0 && q.work.bits.blocks.len() == 0
+            }
+            data[off] = 9
+        }
+    }
+}
+
+/// SQLite 3.55: two rows precede ADD COLUMN k INTEGER DEFAULT 7.
+priv fn default_rows() -> Vec<u8> fails { Error } {
+    let b = std.bytes.Bytes.from_vec(numbered_pages(3)?)
+    b.copy_from_slice(100, b"\x0d\x00\x00\x00\x02\x01\x82\x00\x01\xaa\x01\x82", 0, 12)
+    b.copy_from_slice(386, b"&\x02\x06\x17\x11\x0f\x01;indexixt\x03CREATE INDEX ix on t(k)T\x01\x07\x17\x0f\x0f\x01\x81\x17tablett\x02CREATE TABLE t(id INTEGER PRIMARY KEY, big TEXT, k INTEGER DEFAULT 7)", 0, 126)
+    b.copy_from_slice(512, b"\x0d\x00\x00\x00\x04\x01\xe4\x00\x01\xfa\x01\xf4\x01\xed\x01\xe4", 0, 16)
+    b.copy_from_slice(996, b"\x07\x04\x04\x00\x0f\x02d@\x07\x05\x03\x04\x00\x0f\x00c\x04\x02\x03\x00\x0fb\x04\x01\x03\x00\x0fa", 0, 28)
+    b.copy_from_slice(1024, b"\x0a\x00\x00\x00\x04\x01\xe9\x00\x01\xfb\x01\xf6\x01\xf0\x01\xe9", 0, 16)
+    b.copy_from_slice(1513, b"\x06\x03\x02\x01@\x07\x04\x05\x03\x01\x01\x07\x02\x04\x03\x01\x09\x07\x04\x03\x00\x01\x03", 0, 23)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// SQLite 3.55: a late rowid index and two different WITHOUT ROWID locators.
+priv fn collated_keys() -> Vec<u8> fails { Error } {
+    let b = std.bytes.Bytes.from_vec(numbered_pages(6)?)
+    b.copy_from_slice(100, b"\x0d\x01\xbb\x00\x05\x00\xbe\x00\x01\xc3\x01\x1f\x01\x98\x00\xe6\x00\xbe", 0, 18)
+    b.copy_from_slice(190, b"&\x05\x06\x17\x11\x0f\x01;indexaia\x06CREATE INDEX ai on a(k)7\x04\x06\x17\x11\x0f\x01]indexcic\x05CREATE INDEX ci on c(t COLLATE BINARY,x)w\x02\x07\x17\x0f\x0f\x01\x81]tablecc\x03CREATE TABLE c(pk INTEGER, t TEXT, x INT, primary key(t COLLATE NOCASE DESC,pk),unique(x)) WITHOUT ROWID!\x03\x06\x175\x0f\x01\x00indexsqlite_autoindex_c_2c\x04\x00\x00\x00\x08\x00\x00\x00\x00;\x01\x06\x17\x0f\x0f\x01gtableaa\x02CREATE TABLE a(id INTEGER PRIMARY KEY, k INT)", 0, 322)
+    b.copy_from_slice(512, b"\x0d\x00\x00\x00\x02\x01\xf6\x00\x01\xfb\x01\xf6", 0, 12)
+    b.copy_from_slice(1014, b"\x03\x08\x03\x00\x09\x03\x07\x03\x00\x08", 0, 10)
+    b.copy_from_slice(1024, b"\x0a\x00\x00\x00\x03\x01\xea\x00\x01\xf2\x01\xf9\x01\xea", 0, 14)
+    b.copy_from_slice(1514, b"\x07\x04\x0f\x01\x01a\x04\x0b\x06\x04\x0f\x01\x00B\x03\x06\x04\x0f\x01\x00a\x02", 0, 22)
+    b.copy_from_slice(1536, b"\x0a\x00\x00\x00\x03\x01\xea\x00\x01\xf9\x01\xf2\x01\xea", 0, 14)
+    b.copy_from_slice(2026, b"\x07\x04\x01\x0f\x01\x0ba\x04\x06\x04\x00\x0f\x01B\x03\x06\x04\x00\x0f\x01a\x02", 0, 22)
+    b.copy_from_slice(2048, b"\x0a\x00\x00\x00\x03\x01\xe4\x00\x01\xee\x01\xf7\x01\xe4", 0, 14)
+    b.copy_from_slice(2532, b"\x09\x05\x0f\x01\x0f\x01a\x0ba\x04\x08\x05\x0f\x00\x0f\x01BB\x03\x08\x05\x0f\x00\x0f\x01aa\x02", 0, 28)
+    b.copy_from_slice(2560, b"\x0a\x00\x00\x00\x02\x01\xf6\x00\x01\xfb\x01\xf6", 0, 12)
+    b.copy_from_slice(3062, b"\x04\x03\x09\x01\x08\x04\x03\x08\x01\x07", 0, 10)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "admit short records resolve default 7 but do not count an explicit NULL or the rowid placeholder" {
+    provide { std.sys.MemFs } {
+        let data = default_rows()?
+        std.sys.Fs.write("/short", data)?
+        let p = test_pager("/short", 4)?
+        defer Pager.close(move p)
+        let facts = empty_evidence()
+        let _ = admit_writer(mut p, mut facts)?
+        let t = TableId { raw: 0 }
+        let k = ColumnId { raw: 2 }
+        assert class_bound(facts, t, k, 7) == .Some(3)
+        assert class_bound(facts, t, k, 3) == .Some(0)
+        assert class_bound(facts, t, ColumnId { raw: 0 }, 1) is .None
+
+        // Two equal-length short records. Only the trailing serial changes
+        // in the second: a cached header must not hide its impossible width.
+        data[1016] = 6
+        std.sys.Fs.write("/bad-width", data)?
+        let q = test_pager("/bad-width", 4)?
+        defer Pager.close(move q)
+        assert try { let _ = admit_writer(mut q, mut facts)?; false } catch { e => e is .Corrupt }
+    }
+}
+
+test "admit matches read projection for interleaved indexes and distinct collations on a descending PK" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/ordered", collated_keys()?)?
+        let p = test_pager("/ordered", 4)?
+        defer Pager.close(move p)
+        let facts = empty_evidence()
+        let w = admit_writer(mut p, mut facts)?
+        let r = read_catalog(mut p, .Committed)?
+        assert w.trees.len() == 6 && r.trees.len() == w.trees.len()
+        for i in 0..w.trees.len() {
+            let a = w.trees[i]
+            let b = r.trees[i]
+            assert a.id == b.id && a.kind == b.kind && a.root == b.root
+            assert a.slots.len() == b.slots.len() && a.order.len() == b.order.len() && a.unique == b.unique
+            for j in 0..a.order.len() {
+                assert a.slots[j] == b.slots[j] && a.order[j].field == b.order[j].field
+                assert a.order[j].direction == b.order[j].direction && a.order[j].coll == b.order[j].coll
+            }
+            if a.kind is .Secondary(id) {
+                let x = w.schema.indexes[id.raw]
+                let y = r.schema.indexes[id.raw]
+                assert a.root.raw == x.root && x.root == y.root && x.unique == y.unique
+                assert x.layout.arity == y.layout.arity && x.layout.keys.len() == y.layout.keys.len()
+            }
+        }
+        let implicit = w.trees[w.tables[1].secondaries[0].raw]
+        let explicit = w.trees[w.tables[1].secondaries[1].raw]
+        assert implicit.unique == .Terms(1) && implicit.order.len() == 3
+        assert implicit.order[1].coll is .NoCase && implicit.order[1].direction is .Asc
+        assert explicit.order.len() == 4 && explicit.slots[0] == explicit.slots[2]
+        assert explicit.order[0].coll is .Binary && explicit.order[2].coll is .NoCase
+        assert explicit.order[2].direction is .Desc
+    }
+}
+
+test "admit captures a split INTEGER and a split serial header without retaining the BLOB" {
+    provide { std.sys.MemFs } {
+        for which in 0..2 {
+            let b = std.bytes.Bytes.from_vec(numbered_pages(3)?)
+            let n = if which == 0 { 2u32 } else { 40u32 }
+            let x = if which == 0 { 0x1122334455667788i64 } else { 49i64 }
+            if which == 0 {
+                // The first four bytes of k are local; the last four
+                // start at offset 4 of the overflow page.
+                b.copy_from_slice(100, b"\x0d\x00\x00\x00\x01\x01\xb1\x00\x01\xb1", 0, 10)
+                b.copy_from_slice(433, b"M\x01\x07\x17\x0f\x0f\x01\x81\x09tablexx\x02CREATE TABLE x(id INTEGER PRIMARY KEY,b BLOB,k INTEGER,z BLOB)\x0d\x00\x00\x00\x01\x01\xcf\x00\x01\xcf", 0, 89)
+                b.copy_from_slice(975, b"\x84&\x01\x06\x00L\x06\x87|", 0, 9)
+                b.copy_from_slice(1016, b"\x11\x223D\x00\x00\x00\x03\x00\x00\x00\x00Ufw\x88", 0, 16)
+            } else {
+                // The last serial is itself on overflow. Its INTEGER
+                // follows all 502 bytes of the unprojected first value.
+                b.copy_from_slice(100, b"\x0d\x00\x00\x00\x01\x01C\x00\x01C", 0, 10)
+                b.copy_from_slice(323, b"\x81:\x01\x07\x17\x0f\x0f\x01\x82ctablett\x02CREATE TABLE t(v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13,v14,v15,v16,v17,v18,v19,v20,v21,v22,v23,v24,v25,v26,v27,v28,v29,v30,v31,v32,v33,v34,v35,v36,v37,v38,v39,k INT)\x0d\x00\x00\x00\x01\x01\xd2\x00\x01\xd2", 0, 199)
+                b.copy_from_slice(978, b"\x84\x22\x01+\x87x", 0, 6)
+                b.copy_from_slice(1023, b"\x03\x00\x00\x00\x00\x00\x00\x00\x01", 0, 9)
+                b.copy_from_slice(1534, b"1", 0, 1)
+            }
+            std.sys.Fs.write("/pieces", std.bytes.Bytes.into_vec(move b))?
+            let p = test_pager("/pieces", 4)?
+            defer Pager.close(move p)
+            let facts = empty_evidence()
+            let _ = admit_writer(mut p, mut facts)?
+            let col = ColumnId { raw: n }
+            assert class_bound(facts, TableId { raw: 0 }, col, x) == .Some(1)
+            assert class_bound(facts, TableId { raw: 0 }, col, 0) == .Some(0)
+            assert admission_counts(p)?.3 == 3
+        }
+    }
+}
+
+// Stock SQLite 3.55.0, S=512, integrity_check ok. One table per value rule:
+// p(id INTEGER PRIMARY KEY, x REAL NOT NULL)            (1, 1.5)
+// w(pk REAL PRIMARY KEY, k INT) WITHOUT ROWID, wk(k)    (1.5, 10)
+// o(id INTEGER PRIMARY KEY, b BLOB, x REAL NOT NULL)    (1, zeroblob(1024), 1.5)
+// q(id INTEGER PRIMARY KEY, b BLOB, x REAL NOT NULL, tail BLOB)
+//                                                       (1, zeroblob(28), 1.5, zeroblob(504))
+// STRICT si(x INT) (1,2) (2,4609434218613702656); sr(x REAL NOT NULL, y REAL)
+// (1,1.5,NULL) (2,42.0,2.5) (3,3.5,2.5); st(x TEXT) 'a'; sb(x BLOB) x'61';
+// sa(x ANY) 1, 1.5, 'abc', x'00', NULL, 42.0. Every STRICT table has id
+// INTEGER PRIMARY KEY. sr stores 42.0 as integer serial 1; sa keeps serial 7.
+// o.x lies wholly on its overflow page; q.x starts in the local prefix.
+priv fn values_seed() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(8192)
+    b.copy_from_slice(0, b"SQLite format 3\x00\x02\x00\x01\x01\x00\x40  \x00\x00\x00\x13\x00\x00\x00\x10", 0, 32)
+    b.copy_from_slice(43, b"\x0a\x00\x00\x00\x04", 0, 5)
+    b.copy_from_slice(59, b"\x01", 0, 1)
+    b.copy_from_slice(95, b"\x13\x00.\x9d\x98\x05\x00\x00\x00\x01\x01\xfb\x00\x00\x00\x00\x0a\x01\xfb\x00\xf9\x00\x9e\x00\x96", 0, 25)
+    b.copy_from_slice(150, b"\x06\x06\x06\x00\x00\x00\x00\x00Y\x05\x07\x17\x0f\x0f\x01\x81\x21tableqq\x06CREATE TABLE q(id INTEGER PRIMARY KEY, b BLOB, x REAL NOT NULL, tail BLOB)N\x04\x07\x17\x0f\x0f\x01\x81\x0btableoo\x05CREATE TABLE o(id INTEGER PRIMARY KEY, b BLOB, x REAL NOT NULL)\x26\x03\x06\x17\x11\x0f\x01;indexwkw\x04CREATE INDEX wk ON w(k)F\x02\x06\x17\x0f\x0f\x01\x7dtableww\x03CREATE TABLE w(pk REAL PRIMARY KEY, k INT) WITHOUT ROWIDE\x01\x06\x17\x0f\x0f\x01\x7btablepp\x02CREATE TABLE p(id INTEGER PRIMARY KEY, x REAL NOT \x00\x00\x00\x08\x04\x0d\x00\x00\x00\x01\x01\xf3\x00\x01\xf3", 0, 372)
+    b.copy_from_slice(1011, b"\x0b\x01\x03\x00\x07\x3f\xf8\x00\x00\x00\x00\x00\x00\x0a\x00\x00\x00\x01\x01\xf3\x00\x01\xf3", 0, 23)
+    b.copy_from_slice(1523, b"\x0c\x03\x07\x01\x3f\xf8\x00\x00\x00\x00\x00\x00\x0a\x0a\x00\x00\x00\x01\x01\xf3\x00\x01\xf3", 0, 23)
+    b.copy_from_slice(2035, b"\x0c\x03\x01\x07\x0a\x3f\xf8\x00\x00\x00\x00\x00\x00\x0d\x00\x00\x00\x01\x01\xd2\x00\x01\xd2", 0, 23)
+    b.copy_from_slice(2514, b"\x88\x0d\x01\x05\x00\x90\x0c\x07", 0, 8)
+    b.copy_from_slice(2559, b"\x0e\x0d\x00\x00\x00\x01\x01\xd2\x00\x01\xd2", 0, 11)
+    b.copy_from_slice(3026, b"\x84\x22\x01\x06\x00D\x07\x87\x7c", 0, 9)
+    b.copy_from_slice(3063, b"\x3f\xf8\x00\x00\x00\x00\x00\x00\x10\x0d\x00\x00\x00\x02\x01\xed\x00\x01\xfa\x01\xed", 0, 21)
+    b.copy_from_slice(3565, b"\x0b\x02\x03\x00\x06\x3f\xf8\x00\x00\x00\x00\x00\x00\x04\x01\x03\x00\x01\x02\x0d\x00\x00\x00\x04\x00\xf9\x00\x01\xb9\x01q\x01I\x00\xf9\x00\x9e\x00W\x00O", 0, 41)
+    b.copy_from_slice(3634, b"\x06\x06\x06\x00\x00\x00\x00\x00Y\x05\x07\x17\x0f\x0f\x01\x81\x21tableqq\x06CREA\x06\x07\x06\x00\x00\x00\x00\x00E\x06\x06\x17\x11\x11\x01wtablesisi\x07CREATE TABLE si(id INTEGER PRIMARY KEY, x INT) STRICTY\x05\x07\x17\x0f\x0f\x01\x81\x21tableqq\x06CREATE TABLE q(id INTEGER PRIMARY KEY, b BLOB, x REAL NOT NULL, tail BLOB)N\x04\x07\x17\x0f\x0f\x01\x81\x0btableoo\x05CREATE TABLE o(id INTEGER PRIMARY KEY, b BLOB, x REAL NOT NULL)\x26\x03\x06\x17\x11\x0f\x01;indexwkw\x04CREATE INDEX wk ON w(k)F\x02\x06\x17\x0f\x0f\x01\x7dtableww\x03CREATE TABLE w(pk REAL PRIMARY KEY, k INT) WITHOUT ROWIDE\x01\x06\x17\x0f\x0f\x01\x7btablepp\x02CREATE TABLE p(id INTEGER PRIMARY KEY, x REAL NOT NULL)\x0d\x00\x00\x00\x03\x01\xcd\x00\x01\xf2\x01\xe3\x01\xcd", 0, 476)
+    b.copy_from_slice(4557, b"\x14\x03\x04\x00\x07\x07\x40\x0c\x00\x00\x00\x00\x00\x00\x40\x04\x00\x00\x00\x00\x00\x00\x0d\x02\x04\x00\x01\x07\x2a\x40\x04\x00\x00\x00\x00\x00\x00\x0c\x01\x04\x00\x07\x00\x3f\xf8\x00\x00\x00\x00\x00\x00\x0d\x00\x00\x00\x06\x00\x2d\x00\x01\xa5\x01\x5e\x01\x04\x00\xbc\x00t\x00\x2d", 0, 71)
+    b.copy_from_slice(4653, b"E\x0a\x06\x17\x11\x11\x01wtablesasa\x0dCREATE TABLE sa(id INTEGER PRIMARY KEY, x ANY) STRICTF\x09\x06\x17\x11\x11\x01ytablesbsb\x0cCREATE TABLE sb(id INTEGER PRIMARY KEY, x BLOB) STRICTF\x08\x06\x17\x11\x11\x01ytablestst\x0bCREATE TABLE st(id INTEGER PRIMARY KEY, x TEXT) STRICTX\x07\x07\x17\x11\x11\x01\x81\x1btablesrsr\x09CREATE TABLE sr(id INTEGER PRIMARY KEY, x REAL NOT NULL, y REAL) STRICTE\x06\x06\x17\x11\x11\x01wtablesisi\x07CREATE TABLE si(id INTEGER PRIMARY KEY, x INT) STRICTY\x05\x07\x17\x0f\x0f\x01\x81\x21tableqq\x06CREATE TABLE q(id INTEGER PRIMARY KEY, b BLOB, x REAL NOT NULL, tail BLOB)\x0d\x00\x00\x00\x01\x01\xfa\x00\x01\xfa", 0, 477)
+    b.copy_from_slice(5626, b"\x04\x01\x03\x00\x0fa\x0d\x00\x00\x00\x01\x01\xfa\x00\x01\xfa", 0, 16)
+    b.copy_from_slice(6138, b"\x04\x01\x03\x00\x0ea\x0d\x00\x00\x00\x06\x01\xce\x00\x01\xfb\x01\xee\x01\xe6\x01\xe0\x01\xdb\x01\xce", 0, 26)
+    b.copy_from_slice(6606, b"\x0b\x06\x03\x00\x07\x40E\x00\x00\x00\x00\x00\x00\x03\x05\x03\x00\x00\x04\x04\x03\x00\x0e\x00\x06\x03\x03\x00\x13abc\x0b\x02\x03\x00\x07\x3f\xf8\x00\x00\x00\x00\x00\x00\x03\x01\x03\x00\x09\x00\x00\x00\x0f", 0, 54)
+    b.copy_from_slice(7654, b"\x3f\xf8", 0, 2)
+    b
+}
+
+/// Admit the seed with one patch: true for a certificate, false for Corrupt.
+priv fn values_admit(at: u64, patch: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    let b = values_seed()
+    b.copy_from_slice(at, patch, 0, patch.len)
+    try { std.sys.Fs.write("/values", std.bytes.Bytes.into_vec(move b))? } catch { e => fail Error.Io }
+    let p = test_pager("/values", 4)?
+    defer Pager.close(move p)
+    let facts = empty_evidence()
+    try { let _ = admit_writer(mut p, mut facts)?; true } catch {
+        e => {
+            assert e is .Corrupt && p.proof is .Needed
+            false
+        }
+    }
+}
+
+test "admit reads a required NaN REAL as NULL in a leaf, a WITHOUT ROWID locator and an overflow tail" {
+    provide { std.sys.MemFs } {
+        assert values_admit(0, b"")?
+        // 1.5 becomes NaN 0x7ff8... with serial 7 unchanged; 2.5 stays a number.
+        assert !values_admit(1016, b"\x7f")?
+        assert values_admit(1016, b"\x40\x04")?
+        assert !values_admit(2040, b"\x7f")?
+        assert !values_admit(7654, b"\x7f")?
+        assert values_admit(7654, b"\x40\x04")?
+        assert !values_admit(3063, b"\x7f")?
+    }
+}
+
+test "admit holds STRICT columns to their storage class and lets a nullable REAL read NaN as NULL" {
+    provide { std.sys.MemFs } {
+        // INT: text 'a' (serial 15), then the 8-byte integer relabelled REAL 1.5.
+        assert !values_admit(3582, b"\x0fa")?
+        assert !values_admit(3569, b"\x07")?
+        assert !values_admit(4600, b"\x7f")?
+        assert values_admit(4571, b"\x7f\xf8")?
+        // TEXT holding integer 97, BLOB holding text 'a'.
+        assert !values_admit(5630, b"\x01")?
+        assert !values_admit(6142, b"\x0f")?
+    }
+}
+
+// Stock SQLite 3.55.0, S=512, integrity_check ok:
+// t(id INTEGER PRIMARY KEY, k INT, d INT, e INT); ik(k); UNIQUE iu(d); ie(e DESC).
+// k = e: -1, 127, 128, -32769, 2^40, -2^63, 2^63-1, 0, 1, -129, 8388608,
+// -2147483649, every integer serial; d = -k except 5 for -2^63.
+priv fn ints_seed() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(2560)
+    b.copy_from_slice(0, b"SQLite format 3\x00\x02\x00\x01\x01\x00\x40  \x00\x00\x00\x05\x00\x00\x00\x05", 0, 32)
+    b.copy_from_slice(43, b"\x04\x00\x00\x00\x04", 0, 5)
+    b.copy_from_slice(59, b"\x01", 0, 1)
+    b.copy_from_slice(95, b"\x05\x00.\x9d\x98\x0d\x00\x00\x00\x04\x010\x00\x01\xb4\x01\x8c\x01\x5d\x010", 0, 21)
+    b.copy_from_slice(304, b"\x2b\x04\x06\x17\x11\x0f\x01Eindexiet\x05CREATE INDEX ie ON t(e DESC)\x2d\x03\x06\x17\x11\x0f\x01Iindexiut\x04CREATE UNIQUE INDEX iu ON t(d)\x26\x02\x06\x17\x11\x0f\x01;indexikt\x03CREATE INDEX ik ON t(k)J\x01\x07\x17\x0f\x0f\x01\x81\x03tablett\x02CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, d INT, e INT)\x0d\x00\x00\x00\x0c\x01:\x00\x01\xf7\x01\xed\x01\xe1\x01\xd1\x01\xb8\x01\xa0\x01\x81\x01z\x01r\x01e\x01S\x01:", 0, 240)
+    b.copy_from_slice(826, b"\x17\x0c\x05\x00\x05\x05\x05\xff\xff\x7f\xff\xff\xff\x00\x00\x80\x00\x00\x01\xff\xff\x7f\xff\xff\xff\x10\x0b\x05\x00\x04\x03\x04\x00\x80\x00\x00\x80\x00\x00\x00\x80\x00\x00\x0b\x0a\x05\x00\x02\x02\x02\xff\x7f\x00\x81\xff\x7f\x06\x09\x05\x00\x09\x01\x09\xff\x05\x08\x05\x00\x08\x08\x08\x1d\x07\x05\x00\x06\x06\x06\x7f\xff\xff\xff\xff\xff\xff\xff\x80\x00\x00\x00\x00\x00\x00\x01\x7f\xff\xff\xff\xff\xff\xff\xff\x16\x06\x05\x00\x06\x01\x06\x80\x00\x00\x00\x00\x00\x00\x00\x05\x80\x00\x00\x00\x00\x00\x00\x00\x17\x05\x05\x00\x05\x05\x05\x01\x00\x00\x00\x00\x00\xff\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x0e\x04\x05\x00\x03\x03\x03\xff\x7f\xff\x00\x80\x01\xff\x7f\xff\x0a\x03\x05\x00\x02\x01\x02\x00\x80\x80\x00\x80\x08\x02\x05\x00\x01\x01\x01\x7f\x81\x7f\x07\x01\x05\x00\x01\x09\x01\xff\xff\x0a\x00\x00\x00\x0c\x01\x9c\x00\x01\xce\x01\x9c\x01\xe6\x01\xb0\x01\xfb\x01\xbc\x01\xb7\x01\xf5\x01\xee\x01\xa7\x01\xdb\x01\xc1", 0, 230)
+    b.copy_from_slice(1436, b"\x0a\x03\x05\x01\xff\xff\x7f\xff\xff\xff\x0c\x08\x03\x04\x01\x00\x80\x00\x00\x0b\x06\x03\x02\x01\xff\x7f\x0a\x04\x03\x09\x01\x09\x04\x03\x08\x01\x08\x0c\x03\x06\x01\x7f\xff\xff\xff\xff\xff\xff\xff\x07\x0c\x03\x06\x01\x80\x00\x00\x00\x00\x00\x00\x00\x06\x0a\x03\x05\x01\x01\x00\x00\x00\x00\x00\x05\x07\x03\x03\x01\xff\x7f\xff\x04\x06\x03\x02\x01\x00\x80\x03\x05\x03\x01\x01\x7f\x02\x04\x03\x01\x09\xff\x0a\x00\x00\x00\x0c\x01\xa5\x00\x01\xca\x01\xdd\x01\xb0\x01\xf0\x01\xf6\x01\xbf\x01\xc5\x01\xfc\x01\xd7\x01\xb8\x01\xe8\x01\xa5", 0, 132)
+    b.copy_from_slice(1957, b"\x0a\x03\x05\x01\x00\x00\x80\x00\x00\x01\x0c\x07\x03\x03\x01\x80\x00\x00\x0b\x06\x03\x02\x01\x00\x81\x0a\x05\x03\x01\x01\xff\x09\x04\x03\x08\x01\x08\x0c\x03\x06\x01\x80\x00\x00\x00\x00\x00\x00\x01\x07\x05\x03\x01\x01\x05\x06\x0a\x03\x05\x01\xff\x00\x00\x00\x00\x00\x05\x07\x03\x03\x01\x00\x80\x01\x04\x05\x03\x01\x01\x80\x03\x05\x03\x01\x01\x81\x02\x03\x03\x09\x09\x0a\x00\x00\x00\x0c\x01\x9c\x00\x01\xc1\x01\xdb\x01\xa7\x01\xee\x01\xf5\x01\xb7\x01\xbc\x01\xfb\x01\xb0\x01\xe6\x01\x9c\x01\xce", 0, 123)
+    b.copy_from_slice(2460, b"\x0a\x03\x05\x01\xff\xff\x7f\xff\xff\xff\x0c\x08\x03\x04\x01\x00\x80\x00\x00\x0b\x06\x03\x02\x01\xff\x7f\x0a\x04\x03\x09\x01\x09\x04\x03\x08\x01\x08\x0c\x03\x06\x01\x7f\xff\xff\xff\xff\xff\xff\xff\x07\x0c\x03\x06\x01\x80\x00\x00\x00\x00\x00\x00\x00\x06\x0a\x03\x05\x01\x01\x00\x00\x00\x00\x00\x05\x07\x03\x03\x01\xff\x7f\xff\x04\x06\x03\x02\x01\x00\x80\x03\x05\x03\x01\x01\x7f\x02\x04\x03\x01\x09\xff", 0, 100)
+    b
+}
+
+priv fn ints_admit(at: u64, patch: [u8]) -> Option<Evidence> needs { std.sys.Fs } fails { Error } {
+    let b = ints_seed()
+    b.copy_from_slice(at, patch, 0, patch.len)
+    try { std.sys.Fs.write("/ints", std.bytes.Bytes.into_vec(move b))? } catch { e => fail Error.Io }
+    let p = test_pager("/ints", 4)?
+    defer Pager.close(move p)
+    let facts = empty_evidence()
+    let ok = try { let _ = admit_writer(mut p, mut facts)?; true } catch {
+        e => {
+            assert e is .Corrupt && p.proof is .Needed
+            false
+        }
+    }
+    if ok { .Some(move facts) } else { .None }
+}
+
+test "admit decodes every integer width and sign on the small-record path and keeps its order proofs" {
+    provide { std.sys.MemFs } {
+        let .Some(facts) = ints_admit(0, b"")? else { assert false; return }
+        let t = TableId { raw: 0 }
+        let k = ColumnId { raw: 1 }
+        let d = ColumnId { raw: 2 }
+        // Buckets are the low 14 bits: a one-byte -1 or -128 needs its sign.
+        assert class_bound(facts, t, k, -1) == .Some(4) && class_bound(facts, t, k, 0) == .Some(4)
+        assert class_bound(facts, t, k, 128) == .Some(1) && class_bound(facts, t, k, -129) == .Some(1)
+        assert class_bound(facts, t, d, -128) == .Some(1) && class_bound(facts, t, d, -1) == .Some(1)
+        assert class_bound(facts, t, d, 1) == .Some(4) && class_bound(facts, t, d, 0) == .Some(3)
+        // Two swapped cell pointers in ik, in DESC ie and in the table, then
+        // a UNIQUE d made equal to its neighbour.
+        assert ints_admit(1039, b"\xfb\x01\xb0")? is .None
+        assert ints_admit(2063, b"\xf5\x01\xee")? is .None
+        assert ints_admit(527, b"\xb8\x01\xd1")? is .None
+        assert ints_admit(1987, b"\x81")? is .None
+    }
+}
+
+test "packed table runs recheck each key and serial, count distinct values and stop at a shape change" {
+    provide { std.sys.MemFs } {
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY,k INT,v TEXT); INSERT INTO t VALUES(20000,300,'aaaaaa'),(20002,301,'bbbbbb'),(20003,300,'cccccc'),(20004,302,'dddddd'),(20005,-5,'eeeee')"
+        assert write_test_script(sql)? == ""
+        assert write_test_script("SELECT count(*),sum(k) FROM t")? == "5\t1198\n"
+        let p = test_pager("/db", 4)?
+        let facts = empty_evidence()
+        let _ = admit_writer(mut p, mut facts)?
+        assert class_bound(facts, TableId { raw: 0 }, ColumnId { raw: 1 }, 300) == .Some(2)
+        assert class_bound(facts, TableId { raw: 0 }, ColumnId { raw: 1 }, 302) == .Some(1)
+        let size = page_size(p)
+        Pager.close(move p)
+
+        // BEGIN IMMEDIATE opens a writer session so script admission runs;
+        // deferred BEGIN stays read-only and skips full-file admission.
+        assert write_test_script("BEGIN IMMEDIATE;ROLLBACK")? == ""
+        let db = std.sys.Fs.read("/db")?
+        let at = size + be16(db.view_of(), size + 12)?.to_u64()
+        let old = db[at + 3]
+        db[at + 3] = old - 1
+        std.sys.Fs.write("/db", db)?
+        assert (try write_test_script("SELECT sum(k) FROM t")) is .Err
+        assert (try write_test_script("BEGIN IMMEDIATE;ROLLBACK")) is .Err(.Corrupt)
+        db[at + 3] = old
+        db[at + 6] = 6
+        std.sys.Fs.write("/db", db)?
+        assert (try write_test_script("BEGIN IMMEDIATE;ROLLBACK")) is .Err(.Corrupt)
+    }
+}
+
+test "record_classes and preserve_classes reject reader catalogs and mismatched rules" {
+    provide { std.sys.MemFs } {
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY,k INT NOT NULL,v TEXT); CREATE TABLE s(id INT PRIMARY KEY,n INT) STRICT; INSERT INTO t VALUES(1,10,'a'); INSERT INTO s VALUES(2,20)"
+        assert write_test_script(sql)? == ""
+        let p = test_pager("/db", 4)?
+        defer Pager.close(move p)
+        let facts = empty_evidence()
+        let w = admit_writer(mut p, mut facts)?
+        let r = read_catalog(mut p, .Committed)?
+        let out: Vec<Classes> = []
+        assert (try record_classes(mut p, r, TableId { raw: 0 }, mut out)) is .Err(.Usage)
+        assert (try record_classes(mut p, r, TableId { raw: 1 }, mut out)) is .Err(.Usage)
+        assert (try record_classes(mut p, w, TableId { raw: 9 }, mut out)) is .Err(.Usage)
+        let bad_req = w.clone()
+        bad_req.tables[0].required.clear()
+        assert (try record_classes(mut p, bad_req, TableId { raw: 0 }, mut out)) is .Err(.Usage)
+        assert (try preserve_classes(mut p, w, bad_req, mut facts)) is .Err(.Usage)
+        let bad_len = w.clone()
+        bad_len.tables.clear()
+        assert (try record_classes(mut p, bad_len, TableId { raw: 0 }, mut out)) is .Err(.Usage)
+        assert (try preserve_classes(mut p, bad_len, w, mut facts)) is .Err(.Usage)
+        assert (try preserve_classes(mut p, w, r, mut facts)) is .Err(.Usage)
+        assert (try preserve_classes(mut p, r, w, mut facts)) is .Err(.Usage)
+        assert (try preserve_classes(mut p, r, r, mut facts)) is .Err(.Usage)
+        let unavail = Evidence { coverage: [], committed: [], current: .Unavailable }
+        assert (try preserve_classes(mut p, w, r, mut unavail)) is .Err(.Usage)
+        assert out.len() == 0
+        record_classes(mut p, w, TableId { raw: 0 }, mut out)?
+        record_classes(mut p, w, TableId { raw: 1 }, mut out)?
+        assert out.len() > 0
+        assert (preserve_classes(mut p, w, w, mut facts)?) is .Active
+        assert (preserve_classes(mut p, w, w, mut unavail)?) is .Unavailable
+    }
+}
+
+priv fn cached_multi_proof(page: [u8], body: u64, size: u64, o0: u64, o1: u64) -> RecordProof {
+    let r = record_proof()
+    let shape = short_shape(page, body, size)
+    let slot = short_shape_slot(shape)
+    r.short_keys[slot] = shape
+    r.short_offs[slot] = (o0 | (o1 << 8)).to_u16()
+    r
+}
+
+test "packed table runs cache alternating shapes across two integer plans and rowid widths" {
+    provide { std.sys.MemFs } {
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); INSERT INTO t VALUES(1,0,1,70000),(2,10,300,70000),(127,-5,-129,70000),(128,70000,-70000,70000),(129,NULL,1000000000,70000),(16383,0,1,70000),(16384,10,300,70000),(16385,70000,-70000,70000),(20000,NULL,1000000000,70000),(20001,-5,-129,70000)"
+        assert write_test_script(sql)? == ""
+        let p = test_pager("/db", 4)?
+        let facts = empty_evidence()
+        let _ = admit_writer(mut p, mut facts)?
+        let t = TableId { raw: 0 }
+        let a = ColumnId { raw: 1 }
+        let b = ColumnId { raw: 2 }
+        assert class_bound(facts, t, a, 0) == .Some(2)
+        assert class_bound(facts, t, a, 10) == .Some(2)
+        assert class_bound(facts, t, a, -5) == .Some(2)
+        assert class_bound(facts, t, a, 70000) == .Some(2)
+        assert class_bound(facts, t, b, 1) == .Some(2)
+        assert class_bound(facts, t, b, 300) == .Some(2)
+        assert class_bound(facts, t, b, -129) == .Some(2)
+        assert class_bound(facts, t, b, -70000) == .Some(2)
+        assert class_bound(facts, t, b, 1000000000) == .Some(2)
+        let size = page_size(p)
+        Pager.close(move p)
+
+        assert write_test_script("BEGIN IMMEDIATE;ROLLBACK")? == ""
+        let db = std.sys.Fs.read("/db")?
+        let at = size + be16(db.view_of(), size + 8 + 2 * 9)?.to_u64()
+        let old_rowid = db[at + 3]
+        let old_serial = db[at + 6]
+        let old_len = db[at]
+        db[at + 3] = old_rowid - 1
+        std.sys.Fs.write("/db", db)?
+        assert (try write_test_script("BEGIN IMMEDIATE;ROLLBACK")) is .Err(.Corrupt)
+        db[at + 3] = old_rowid
+        db[at + 6] = 6
+        std.sys.Fs.write("/db", db)?
+        assert (try write_test_script("BEGIN IMMEDIATE;ROLLBACK")) is .Err(.Corrupt)
+        db[at + 6] = old_serial
+        db[at] = old_len + 1
+        std.sys.Fs.write("/db", db)?
+        assert (try write_test_script("BEGIN IMMEDIATE;ROLLBACK")) is .Err(.Corrupt)
+        db[at] = old_len
+        std.sys.Fs.write("/db", db)?
+        assert write_test_script("BEGIN IMMEDIATE;ROLLBACK")? == ""
+    }
+}
+
+test "packed table runs bail atomically before double-counting plan 0 on plan 1 transition" {
+    provide { std.sys.MemFs } {
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); INSERT INTO t VALUES(1,10,20,1),(2,10,300,2),(3,300,20,3),(4,300,7,4),(5,20,300,5),(6,20,7,6),(100,4242,'txt',1),(101,4243,1.5,2),(102,4242,7,3)"
+        assert write_test_script(sql)? == ""
+        let p = test_pager("/db", 4)?
+        let facts = empty_evidence()
+        let _ = admit_writer(mut p, mut facts)?
+        let t = TableId { raw: 0 }
+        let a = ColumnId { raw: 1 }
+        let b = ColumnId { raw: 2 }
+        assert class_bound(facts, t, a, 4242) == .Some(2)
+        assert class_bound(facts, t, a, 4243) == .Some(1)
+        assert class_bound(facts, t, b, 20) is .None
+        assert class_bound(facts, t, b, 300) is .None
+        Pager.close(move p)
+    }
+    provide { std.sys.MemFs } {
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); INSERT INTO t VALUES(1,10,20,1),(2,10,300,2),(3,300,20,3),(4,4242,'txt',4),(5,4243,7,5)"
+        assert write_test_script(sql)? == ""
+        let p = test_pager("/db", 4)?
+        let facts = empty_evidence()
+        let _ = admit_writer(mut p, mut facts)?
+        let t = TableId { raw: 0 }
+        let a = ColumnId { raw: 1 }
+        let b = ColumnId { raw: 2 }
+        assert class_bound(facts, t, a, 4242) == .Some(1)
+        assert class_bound(facts, t, a, 4243) == .Some(1)
+        assert class_bound(facts, t, a, 300) == .Some(1)
+        assert class_bound(facts, t, b, 20) is .None
+        Pager.close(move p)
+    }
+    provide { std.sys.MemFs } {
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); INSERT INTO t VALUES(1,10,20,1),(2,10,300,2),(3,300,20,3),(4,4244,'txt',4)"
+        assert write_test_script(sql)? == ""
+        let p = test_pager("/db", 4)?
+        let facts = empty_evidence()
+        let _ = admit_writer(mut p, mut facts)?
+        let t = TableId { raw: 0 }
+        let a = ColumnId { raw: 1 }
+        let b = ColumnId { raw: 2 }
+        assert class_bound(facts, t, a, 4244) == .Some(1)
+        assert class_bound(facts, t, b, 20) is .None
+        Pager.close(move p)
+    }
+    provide { std.sys.MemFs } {
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); INSERT INTO t VALUES(1,10,20,1),(2,10,300,2),(3,300,20,3),(4,4242,'txt',4),(5,4244,'txt',5),(6,4244,7,6)"
+        assert write_test_script(sql)? == ""
+        let p = test_pager("/db", 4)?
+        let facts = empty_evidence()
+        let _ = admit_writer(mut p, mut facts)?
+        let t = TableId { raw: 0 }
+        let a = ColumnId { raw: 1 }
+        let b = ColumnId { raw: 2 }
+        assert class_bound(facts, t, a, 4242) == .Some(1)
+        assert class_bound(facts, t, a, 4244) == .Some(2)
+        assert class_bound(facts, t, b, 20) is .None
+        Pager.close(move p)
+    }
+
+    // Row 1 has a cached two-plan integer shape (a=4245, b=77), but b's
+    // bucket is saturated: stop before committing a=4245.
+    let b1 = std.bytes.Bytes.zeroed(64)
+    b1.put_u16_be(2, 21u16)
+    b1.set(21, 9u8)
+    b1.set(22, 2u8)
+    b1.set(23, 5u8)
+    b1.set(24, 0u8)
+    b1.set(25, 2u8)
+    b1.set(26, 1u8)
+    b1.set(27, 1u8)
+    b1.set(28, 0x10u8)
+    b1.set(29, 0x95u8)
+    b1.set(30, 77u8)
+    b1.set(31, 1u8)
+    let page1 = b1.view_of()
+    let r1 = cached_multi_proof(page1, 23, 9, 5, 7)
+    let c0a = Vec.filled(CLASS_BUCKETS, 0u16)
+    let c1a = Vec.filled(CLASS_BUCKETS, 0u16)
+    let run1_ok = packed_rows_multi(page1, 8, 64, 0, 2, 1, 32, 32, 1i64,
+        true, 1, mut c0a.view_of_mut(), true, 2, mut c1a.view_of_mut(), r1)
+    assert run1_ok.idx == 2 && run1_ok.end == 21 && run1_ok.rem == 21 && run1_ok.last == 2
+    assert c0a[4245] == 1u16 && c1a[77] == 1u16
+    c0a[4245] = 0u16
+    c1a[77] = std.u16.MAX
+    let run1 = packed_rows_multi(page1, 8, 64, 0, 2, 1, 32, 32, 1i64,
+        true, 1, mut c0a.view_of_mut(), true, 2, mut c1a.view_of_mut(), r1)
+    assert run1.idx == 1 && run1.end == 32 && run1.rem == 32 && run1.last == 1
+    assert c0a[4245] == 0u16 && c1a[77] == std.u16.MAX
+    let empty_c1: [u16; 0] = []
+    let run1_lazy = packed_rows_multi(page1, 8, 64, 0, 2, 1, 32, 32, 1,
+        true, 1, mut c0a.view_of_mut(), true, 2, mut empty_c1, r1)
+    assert run1_lazy.idx == 1
+    assert c0a[4245] == 0
+
+    // Row 1 has a cached shape whose b serial is 13 (empty TEXT): stop
+    // before committing a=55 while plan 0 is still active.
+    let b2 = std.bytes.Bytes.zeroed(64)
+    b2.put_u16_be(2, 22u16)
+    b2.set(22, 8u8)
+    b2.set(23, 2u8)
+    b2.set(24, 5u8)
+    b2.set(25, 0u8)
+    b2.set(26, 1u8)
+    b2.set(27, 13u8)
+    b2.set(28, 2u8)
+    b2.set(29, 55u8)
+    b2.set(30, 0x01u8)
+    b2.set(31, 0x2cu8)
+    let page2 = b2.view_of()
+    let r2 = cached_multi_proof(page2, 24, 8, 5, 6)
+    let c0b = Vec.filled(CLASS_BUCKETS, 0u16)
+    let c1b = Vec.filled(CLASS_BUCKETS, 0u16)
+    let run2 = packed_rows_multi(page2, 8, 64, 0, 2, 1, 32, 32, 1i64,
+        true, 1, mut c0b.view_of_mut(), true, 2, mut c1b.view_of_mut(), r2)
+    assert run2.idx == 1 && c0b[55] == 0u16
+
+    // Row 1 has a cached shape (t0=1, t1=4) whose b value would start in
+    // the last seven bytes of the page slice: stop before committing a=9.
+    let b3 = std.bytes.Bytes.zeroed(36)
+    b3.put_u16_be(2, 19u16)
+    b3.set(19, 11u8)
+    b3.set(20, 2u8)
+    b3.set(21, 5u8)
+    b3.set(22, 0u8)
+    b3.set(23, 1u8)
+    b3.set(24, 4u8)
+    b3.set(25, 1u8)
+    b3.set(26, 9u8)
+    b3.set(27, 0u8)
+    b3.set(28, 0u8)
+    b3.set(29, 1u8)
+    b3.set(30, 0xf4u8)
+    b3.set(31, 1u8)
+    let page3 = b3.view_of()
+    let r3 = cached_multi_proof(page3, 21, 11, 5, 6)
+    let c0c = Vec.filled(CLASS_BUCKETS, 0u16)
+    let c1c = Vec.filled(CLASS_BUCKETS, 0u16)
+    let run3_ok = packed_rows_multi(page3, 8, 36, 0, 2, 1, 32, 32, 1i64,
+        true, 1, mut c0c.view_of_mut(), true, 2, mut c1c.view_of_mut(), r3)
+    assert run3_ok.idx == 2 && c0c[9] == 1u16 && c1c[500] == 1u16
+    c0c[9] = 0u16
+    c1c[500] = 0u16
+    let run3 = packed_rows_multi(page3, 8, 34, 0, 2, 1, 32, 32, 1i64,
+        true, 1, mut c0c.view_of_mut(), true, 2, mut c1c.view_of_mut(), r3)
+    assert run3.idx == 1 && c0c[9] == 0u16
+}
+
+test "packed table runs accept zero tracked integer plans with alternating text shapes" {
+    provide { std.sys.MemFs } {
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT, y TEXT); INSERT INTO t VALUES(1,'aaaa','bbbbb'),(2,'ddddd','cccc'),(3,'eeee','fffff'),(4,'bbbbb','aaaa'),(5,'cccc','ddddd'),(6,'fffff','eeee')"
+        assert write_test_script(sql)? == ""
+        let p = test_pager("/db", 4)?
+        let facts = empty_evidence()
+        let _ = admit_writer(mut p, mut facts)?
+        Pager.close(move p)
+        assert write_test_script("SELECT count(*) FROM t")? == "6\n"
+    }
+}
+
+test "packed table runs isolate NOT NULL corruption on alternating zero-width integer serial" {
+    provide { std.sys.MemFs } {
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT NOT NULL, v INT); INSERT INTO t VALUES(1,10,1,70000),(2,300,0,70000),(3,10,1,70000),(4,300,0,70000),(5,10,1,70000)"
+        assert write_test_script(sql)? == ""
+        let p = test_pager("/db", 4)?
+        let facts = empty_evidence()
+        let _ = admit_writer(mut p, mut facts)?
+        let size = page_size(p)
+        Pager.close(move p)
+        assert write_test_script("SELECT count(*) FROM t")? == "5\n"
+        let db = std.sys.Fs.read("/db")?
+        let at = size + be16(db.view_of(), size + 8 + 2 * 4)?.to_u64()
+        assert db[at + 5] == 9u8
+        db[at + 5] = 0u8
+        std.sys.Fs.write("/db", db)?
+        assert (try write_test_script("BEGIN IMMEDIATE;ROLLBACK")) is .Err(.Corrupt)
+        db[at + 5] = 9u8
+        std.sys.Fs.write("/db", db)?
+        assert write_test_script("BEGIN IMMEDIATE;ROLLBACK")? == ""
+    }
+}
+
+test "packed table runs restore cached plan offsets when short shape changes after a packed run" {
+    provide { std.sys.MemFs } {
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); INSERT INTO t VALUES(1,10,111,70000),(2,300,222,70000),(3,12,113,70000),(2097152,11,112,70000)"
+        assert write_test_script(sql)? == ""
+        let p = test_pager("/db", 4)?
+        let facts = empty_evidence()
+        let _ = admit_writer(mut p, mut facts)?
+        let t = TableId { raw: 0 }
+        let a = ColumnId { raw: 1 }
+        let b = ColumnId { raw: 2 }
+        assert class_bound(facts, t, a, 10) == .Some(1)
+        assert class_bound(facts, t, a, 300) == .Some(1)
+        assert class_bound(facts, t, a, 12) == .Some(1)
+        assert class_bound(facts, t, a, 11) == .Some(1)
+        assert class_bound(facts, t, b, 111) == .Some(1)
+        assert class_bound(facts, t, b, 222) == .Some(1)
+        assert class_bound(facts, t, b, 113) == .Some(1)
+        assert class_bound(facts, t, b, 112) == .Some(1)
+        Pager.close(move p)
+    }
+}
+
+test "writer_catalog and preserve_classes match indexed paths above ADMIT_INDEX_MIN" {
+    provide { std.sys.MemFs } {
+        let script = std.bytes.Bytes.with_capacity(4096u64)
+        for i: u64 in 0u64..20u64 {
+            script.push_str("CREATE TABLE T_${i}(id INTEGER PRIMARY KEY, u INT UNIQUE, k INT); CREATE INDEX Ix_${i} ON t_${i}(k);")
+        }
+        assert write_test_script(std.bytes.to_str(script.view_of())?)? == ""
+        let p = test_pager("/db", 4)?
+        defer Pager.close(move p)
+        let facts = empty_evidence()
+        let w = admit_writer(mut p, mut facts)?
+        assert w.schema.tables.len() == 20u64
+        assert w.schema.indexes.len() == 40u64
+        let out: Vec<Classes> = []
+        for ti: u64 in 0u64..20u64 { record_classes(mut p, w, TableId { raw: ti.to_u32() }, mut out)? }
+        let ev = Evidence { coverage: [], committed: out, current: .Same }
+        let kept = preserve_classes(mut p, w, w, mut ev)?
+        assert kept is .Active
+    }
+}
+
+test "signed ClassDelta records add/sub, cancels at capacity, guards bounds, and applies per-class and via preserve_classes" {
+    assert CLASS_BUCKETS == 16_384u64
+    assert CLASS_DELTA_SLOT_MASK.to_u64() == CLASS_BUCKETS - 1u64
+    assert (CLASS_DELTA_SLOT_MASK & CLASS_DELTA_SUB) == 0u32
+
+    let b0 = Vec.filled(CLASS_BUCKETS, 0u16)
+    b0[10] = 2u16
+    b0[16_383] = 65535u16
+    let b1 = Vec.filled(CLASS_BUCKETS, 0u16)
+    b1[20] = 1u16
+    let committed: Vec<Classes> = [
+        Classes { table: TableId { raw: 0 }, column: ColumnId { raw: 1 }, state: .Ready(move b0) },
+        Classes { table: TableId { raw: 0 }, column: ColumnId { raw: 2 }, state: .Ready(move b1) },
+    ]
+    let d = ClassDelta {}
+
+    // Underflow on 0 and saturation on 65535 are rejected for .Delta (caller materializes & retires).
+    assert !class_delta_record(mut d, committed[0].state, 0u64, 5u64, .Sub)
+    assert !class_delta_record(mut d, committed[0].state, 0u64, 16_383u64, .Add)
+    assert d.len == 0u8
+
+    // Record 4 signed entries (filling CLASS_DELTA_CAP == 4): three decrements and one increment.
+    assert class_delta_record(mut d, committed[0].state, 0u64, 10u64, .Sub)
+    assert class_delta_record(mut d, committed[0].state, 0u64, 16_383u64, .Sub)
+    assert class_delta_record(mut d, committed[1].state, 1u64, 20u64, .Sub)
+    assert class_delta_record(mut d, committed[1].state, 1u64, 30u64, .Add)
+    assert d.len == 4u8
+
+    // A 5th distinct entry overflows capacity, while cancelling an existing entry succeeds at cap!
+    assert !class_delta_record(mut d, committed[0].state, 0u64, 7u64, .Add)
+    assert class_delta_record(mut d, committed[0].state, 0u64, 16_383u64, .Add)
+    assert d.len == 3u8
+    assert class_delta_net(d, 0u64, 16_383u64) == 0i64
+    assert class_delta_net(d, 0u64, 10u64) == -1i64
+    assert class_delta_net(d, 1u64, 20u64) == -1i64
+    assert class_delta_net(d, 1u64, 30u64) == 1i64
+
+    // apply_class_delta_one applies only entries targeting the requested class index.
+    let one0 = copy_class_state(committed[0].state)
+    let one1 = copy_class_state(committed[1].state)
+    apply_class_delta_one(mut one0, 0u64, d)
+    apply_class_delta_one(mut one1, 1u64, d)
+    assert match one0 { .Ready(c) => c[10] == 1u16 && c[16_383] == 65535u16 && c[30] == 0u16, _ => false }
+    assert match one1 { .Ready(c) => c[10] == 0u16 && c[20] == 0u16 && c[30] == 1u16, _ => false }
+
+    // class_bound reflects signed .Delta accurately without mutating committed.
+    let ev = Evidence { coverage: [], committed: move committed, current: .Delta(d) }
+    assert class_bound(ev, TableId { raw: 0 }, ColumnId { raw: 1 }, 10i64) == .Some(1u64)
+    assert class_bound(ev, TableId { raw: 0 }, ColumnId { raw: 1 }, -1i64) == .Some(65535u64)
+    assert class_bound(ev, TableId { raw: 0 }, ColumnId { raw: 2 }, 20i64) == .Some(0u64)
+    assert class_bound(ev, TableId { raw: 0 }, ColumnId { raw: 2 }, 30i64) == .Some(1u64)
+
+    // Applying signed deltas updates committed in place and matches materialized counts.
+    let mat = materialize_class_deltas(ev.committed.view_of(), d)
+    let (base_v, mat_v) = (ev.committed.view_of(), mat.view_of())
+    assert work_ready_bound(base_v, mat_v, TableId { raw: 0 }, ColumnId { raw: 1 }, 10) == .Some(1)
+    assert work_ready_bound(base_v, mat_v, TableId { raw: 0 }, ColumnId { raw: 2 }, 20) == .Some(0)
+    assert work_ready_bound(base_v, mat_v, TableId { raw: 0 }, ColumnId { raw: 2 }, 30) == .Some(1)
+    apply_class_deltas(mut ev.committed, d)
+    ev.current = .Same
+    assert ready_bound(ev.committed.view_of(), TableId { raw: 0 }, ColumnId { raw: 1 }, 10i64) == .Some(1u64)
+    assert ready_bound(ev.committed.view_of(), TableId { raw: 0 }, ColumnId { raw: 1 }, -1i64) == .Some(65535u64)
+    assert ready_bound(ev.committed.view_of(), TableId { raw: 0 }, ColumnId { raw: 2 }, 20i64) == .Some(0u64)
+    assert ready_bound(ev.committed.view_of(), TableId { raw: 0 }, ColumnId { raw: 2 }, 30i64) == .Some(1u64)
+
+    // preserve_classes applies signed .Delta directly when carrying histograms across DDL.
+    provide { std.sys.MemFs } {
+        assert write_test_script("CREATE TABLE p(id INTEGER PRIMARY KEY, a INT, b INT); INSERT INTO p VALUES(1, 10, 20), (2, 10, 20)")? == ""
+        let p = test_pager("/db", 4)?
+        defer Pager.close(move p)
+        let pf = empty_evidence()
+        let w = admit_writer(mut p, mut pf)?
+        let pd = ClassDelta {}
+        assert class_delta_record(mut pd, pf.committed[0].state, 0u64, 10u64, .Sub)
+        assert class_delta_record(mut pd, pf.committed[1].state, 1u64, 20u64, .Sub)
+        assert class_delta_record(mut pd, pf.committed[1].state, 1u64, 30u64, .Add)
+        pf.current = .Delta(pd)
+        let kept = preserve_classes(mut p, w, w, mut pf)?
+        pf.current = move kept
+        assert pf.current is .Active
+        assert class_bound(pf, TableId { raw: 0 }, ColumnId { raw: 1 }, 10i64) == .Some(1u64)
+        assert class_bound(pf, TableId { raw: 0 }, ColumnId { raw: 2 }, 20i64) == .Some(1u64)
+        assert class_bound(pf, TableId { raw: 0 }, ColumnId { raw: 2 }, 30i64) == .Some(1u64)
+    }
+
+    // Non-.Ready and wrong-length .Ready states are rejected by class_delta_record.
+    let col_state = ClassCounts.Collecting(Vec.filled(CLASS_BUCKETS, 0u16))
+    let short_state = ClassCounts.Ready([])
+    let d2 = ClassDelta {}
+    assert !class_delta_record(mut d2, col_state, 0u64, 0u64, .Add)
+    assert !class_delta_record(mut d2, short_state, 0u64, 0u64, .Add)
+    assert !class_delta_record(mut d2, .Unavailable, 0u64, 0u64, .Add)
+}
+
+test "copy-on-write class histograms keep siblings inherited across DDL and overflow" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/cow.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("BEGIN")?
+        for i in 0..40 {
+            let _ = db.exec("CREATE TABLE t_${i}(id INTEGER PRIMARY KEY, a INT, b INT)")?
+            if i >= 2 { let _ = db.exec("INSERT INTO t_${i} VALUES(1, 1, 2)")? }
+        }
+        let (b_idx, c_idx) = (std.perf.heap_bytes(), std.perf.buffer_copies())
+        let _ = db.exec("CREATE INDEX ix_0 ON t_0(a)")?
+        // 40 tables = 80 histograms (2.5 MiB each for primary_sink + copy); stays far below.
+        assert std.perf.heap_bytes() - b_idx < 1_000_000
+        assert std.perf.buffer_copies() - c_idx < 200
+        let _ = db.exec("CREATE TABLE t_40(id INTEGER PRIMARY KEY, a INT, b INT); COMMIT")?
+        assert db.session.facts.committed.len() == 82
+        let (t0, t1, ca, cb) = (
+            TableId { raw: 0 }, TableId { raw: 1 }, ColumnId { raw: 1 }, ColumnId { raw: 2 },
+        )
+        let _ = db.exec("INSERT INTO t_1 VALUES(1, 55, 66); BEGIN")?
+        let _ = db.exec("INSERT INTO t_0 VALUES(1, 10, 20), (2, 11, 21)")?
+        assert db.session.facts.current is .Delta
+        // 5th/6th delta (row 3) forks only t_0's two slots; t_1 stays .Inherited even after NULL.
+        let (b_ov, c_ov) = (std.perf.heap_bytes(), std.perf.buffer_copies())
+        let _ = db.exec("INSERT INTO t_0 VALUES(3, 12, 22)")?
+        assert std.perf.heap_bytes() - b_ov < 256_000
+        assert std.perf.buffer_copies() - c_ov <= 4
+        let c_null = std.perf.buffer_copies()
+        let _ = db.exec("INSERT INTO t_1 VALUES(2, NULL, NULL)")?
+        assert std.perf.buffer_copies() == c_null
+        assert db.session.facts.current is .Active(ws) &&
+            ws[0].state is .Owned && ws[2].state is .Inherited
+        let _ = db.exec("CREATE TABLE t_mid(id INTEGER PRIMARY KEY, a INT); ROLLBACK")?
+        assert db.session.facts.current is .Same
+        assert db.session.facts.committed.len() == 82
+        assert class_bound(db.session.facts, t0, ca, 12) == .Some(0)
+        assert class_bound(db.session.facts, t1, ca, 55) == .Some(1)
+        // Mixed DML + DDL + savepoint release + TEXT retirement + commit (moves .Inherited).
+        let _ = db.exec("BEGIN; INSERT INTO t_0 VALUES(1, 10, NULL), (2, 11, 21), (3, 12, 22)")?
+        let _ = db.exec("SAVEPOINT s1; CREATE TABLE t_41(id INTEGER PRIMARY KEY, a INT)")?
+        let _ = db.exec("INSERT INTO t_0 VALUES(4, 'txt', 23); RELEASE s1; COMMIT")?
+        assert class_bound(db.session.facts, t0, ca, 10) is .None
+        assert class_bound(db.session.facts, t0, cb, 23) == .Some(1)
+        assert class_bound(db.session.facts, t1, ca, 55) == .Some(1)
+        // Reordered/dropped and duplicate-name preservation keep counts without aliasing.
+        let p = test_pager("/cow.db", 8)?
+        defer Pager.close(move p)
+        let pf = empty_evidence()
+        let w = admit_writer(mut p, mut pf)?
+        let rev = w.clone()
+        rev.schema.tables = [w.schema.tables[1].clone(), w.schema.tables[0].clone()]
+        rev.tables = [w.tables[1].clone(), w.tables[0].clone()]
+        let dup = rev.clone()
+        dup.schema.tables = [rev.schema.tables[0].clone(), rev.schema.tables[0].clone()]
+        dup.tables = [rev.tables[0].clone(), rev.tables[0].clone()]
+        let kept_rev = preserve_classes(mut p, w, rev, mut pf)?
+        pf.current = move kept_rev
+        commit_class_work(mut pf)
+        assert pf.committed.len() == 4
+        assert class_bound(pf, t0, ca, 55) == .Some(1)
+        assert class_bound(pf, t1, cb, 23) == .Some(1)
+        let kept_dup = preserve_classes(mut p, rev, dup, mut pf)?
+        pf.current = move kept_dup
+        commit_class_work(mut pf)
+        assert class_bound(pf, t0, ca, 55) == .Some(1)
+        assert class_bound(pf, t1, ca, 55) == .Some(1)
+        for ddl in ["SAVEPOINT sp; INSERT INTO t_1 VALUES(2, 7, 8); ROLLBACK TO sp",
+                    "DROP TABLE t_41", "ALTER TABLE t_41 ADD COLUMN c INT"] {
+            let _ = db.exec("BEGIN; ${ddl}")?
+            assert db.session.facts.current is .Unavailable
+            let _ = db.exec("ROLLBACK")?
+            assert db.session.facts.current is .Same
+        }
+    }
+}
+
+test "empty and all-NULL integer columns stay ClassCounts.Zero until first integer" {
+    assert std.mem.size_of<ClassCounts>() == 32
+    let d = ClassDelta {}
+    assert !class_delta_record(mut d, .Zero, 0, 7, .Sub)
+    assert class_delta_record(mut d, .Zero, 0, 7, .Add)
+    assert class_delta_record(mut d, .Zero, 0, 7, .Sub)
+    assert d.len == 0
+    let dec: ClassCounts = .Zero
+    class_counts_dec(mut dec, 0)
+    assert dec is .Unavailable
+    provide { std.sys.MemFs } {
+        {
+            let setup = Database.open_writer("/zero.db", "")?
+            defer Database.close(move setup)
+            let _ = setup.exec("BEGIN")?
+            for i in 0..40 {
+                let _ = setup.exec("CREATE TABLE e_${i}(id INTEGER PRIMARY KEY, a INT, b INT)")?
+            }
+            let _ = setup.exec("INSERT INTO e_1 VALUES(1,NULL,NULL),(2,NULL,NULL),(3,NULL,NULL)")?
+            let _ = setup.exec("INSERT INTO e_2 VALUES(1,10,NULL),(2,10,NULL),(3,11,99),(4,10,99)")?
+            let _ = setup.exec("COMMIT")?
+        }
+
+        let before = std.perf.heap_bytes()
+        let db = Database.open_writer("/zero.db", "")?
+        defer Database.close(move db)
+        // 78 unallocated 32 KiB histograms save ~2.5 MiB on open (only e_2's 2 allocate).
+        assert std.perf.heap_bytes() - before < 2_000_000
+        let (t0, t1, t2) = (TableId { raw: 0 }, TableId { raw: 1 }, TableId { raw: 2 })
+        let (ca, cb) = (ColumnId { raw: 1 }, ColumnId { raw: 2 })
+        for i in 0..4 { assert db.session.facts.committed[i].state is .Zero }
+        for i in 4..6 { assert db.session.facts.committed[i].state is .Ready }
+        assert class_bound(db.session.facts, t0, ca, 42) == .Some(0)
+        assert class_bound(db.session.facts, t1, cb, 0) == .Some(0)
+        assert class_bound(db.session.facts, t2, ca, 10) == .Some(3)
+        assert class_bound(db.session.facts, t2, ca, 11) == .Some(1)
+        assert class_bound(db.session.facts, t2, cb, 99) == .Some(2)
+
+        // NULL commit, cancelled delta, and rolled-back insert keep e_0.a as .Zero.
+        let _ = db.exec("INSERT INTO e_0 VALUES(1, NULL, NULL)")?
+        assert db.session.facts.committed[0].state is .Zero
+        let _ = db.exec("BEGIN; INSERT INTO e_0 VALUES(2, 42, NULL)")?
+        assert db.session.facts.current is .Delta
+        assert class_bound(db.session.facts, t0, ca, 42) == .Some(1)
+        let _ = db.exec("DELETE FROM e_0 WHERE id = 2; COMMIT")?
+        assert db.session.facts.committed[0].state is .Zero
+        let _ = db.exec("BEGIN; INSERT INTO e_0 VALUES(2, 42, NULL); ROLLBACK")?
+        assert db.session.facts.committed[0].state is .Zero
+
+        // Committing an integer promotes only that column; TEXT retires directly.
+        let _ = db.exec("INSERT INTO e_0 VALUES(2, 42, NULL)")?
+        assert db.session.facts.committed[0].state is .Ready
+        assert db.session.facts.committed[1].state is .Zero
+        assert class_bound(db.session.facts, t0, ca, 42) == .Some(1)
+        let _ = db.exec("INSERT INTO e_0 VALUES(3, NULL, 'txt')")?
+        assert db.session.facts.committed[1].state is .Unavailable
+        assert class_bound(db.session.facts, t0, cb, 0) is .None
+    }
+}

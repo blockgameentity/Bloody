@@ -1,0 +1,1692 @@
+/// Live loopback TCP tests for `http.tls.Live` over `std.sys.Net.Live`,
+/// `std.sys.Poll.Live`, `std.sys.Clock.Live`, and `std.sys.Random.Live`.
+namespace http.tls
+
+priv const LIVE_LOOPBACK_V4: u32 = 0x7f00_0001u32
+priv const LIVE_TIMEOUT_MS: u64 = 5_000u64
+priv const LIVE_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+@derive(Copy, Eq)
+priv enum LiveServerAlpn {
+    Both,
+    None,
+}
+
+@derive(Copy, Eq)
+priv enum LiveServerMode {
+    FullRoundTrip,
+    SendAndClose,
+    AlpnNoneClose,
+    ExpectHandshakeFail,
+}
+
+priv enum LiveHsResult {
+    Open { stream: tls.io.Stream },
+    TlsRejected { msg: str },
+    InfraFailed { msg: str },
+    TimedOut,
+}
+
+priv fn live_make_pattern(len: u64, salt: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(len)
+    for i in 0..len {
+        out.push(((i * 31u64 + salt * 13u64 + 17u64) % 251u64).to_u8())
+    }
+    out
+}
+
+priv fn live_fmt_io(prefix: str, err: std.sys.IoError) -> str {
+    let out: str = prefix.clone()
+    out.push(": ")
+    err.show(mut out)
+    out
+}
+
+priv fn live_fmt_tls(prefix: str, err: tls.Error) -> str {
+    let out: str = prefix.clone()
+    out.push(": ")
+    err.show(mut out)
+    out
+}
+
+priv fn live_fmt_client(prefix: str, err: http.ClientError) -> str {
+    let out: str = prefix.clone()
+    out.push(": ")
+    err.show(mut out)
+    out
+}
+
+priv fn live_is_retryable_io(err: std.sys.IoError) -> bool {
+    match err.kind {
+        std.sys.IoKind.WouldBlock => true,
+        std.sys.IoKind.Other { code } => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn live_make_server_cfg(alpn: LiveServerAlpn) -> tls.TlsServer fails { tls.ServerConfigError } {
+    let protos: Vec<str> = match alpn {
+        LiveServerAlpn.Both => ["h2", "http/1.1"],
+        LiveServerAlpn.None => [],
+    }
+    test_make_server(protos)?
+}
+
+priv fn live_accept_before(listener: std.os.Fd, deadline_ns: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poll: std.sys.Poller = std.sys.Poll.open()?
+    defer close_poll(mut poll)
+    std.sys.Poll.register_fd(
+        mut poll,
+        listener.borrow(),
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(.Readable),
+    )?
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let got: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            err => if live_is_retryable_io(err) { .None } else { fail err },
+        }
+        match move got {
+            .Some(fd) => break fd,
+            .None => (),
+        }
+        if !(poll_wait_deadline(listener.borrow(), mut poll, mut events, std.sys.Interest.of(.Readable), deadline_ns)? is DeadlineWait.Ready) {
+            fail std.sys.io(std.sys.IoKind.TimedOut, "live accept timed out")
+        }
+    }
+}
+
+/// Opens a connected loopback TCP pair on an ephemeral port (`127.0.0.1:0`) and closes the
+/// listener immediately so only `(client_fd, server_fd)` remain open.
+priv fn live_close_raw_fd(raw: i32) needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    std.sys.Net.close(move fd) ?? ()
+}
+
+priv fn live_tcp_pair(deadline_ns: u64) -> (std.os.Fd, std.os.Fd)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LIVE_LOOPBACK_V4), 0u16), std.sys.ListenOptions { backlog: 4i32 })?
+    defer std.sys.Net.close(move listener) ?? ()
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline_ns {
+        fail std.sys.io(std.sys.IoKind.TimedOut, "live connect timed out")
+    }
+    let left: u64 = deadline_ns - now
+    let connect_timeout: std.os.Timespec = std.os.Timespec {
+        sec: (left / 1_000_000_000u64).to_i64(),
+        nsec: (left % 1_000_000_000u64).to_i64(),
+    }
+    let client_fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LIVE_LOOPBACK_V4), port), .Some(connect_timeout))?
+    let server_fd: std.os.Fd = try {
+        live_accept_before(listener, deadline_ns)?
+    } catch {
+        err => {
+            std.sys.Net.close(move client_fd) ?? ()
+            fail err
+        },
+    }
+    (client_fd, server_fd)
+}
+
+priv fn live_server_handshake(
+    srv: tls.TlsServer,
+    move fd: std.os.Fd,
+    seed_byte: u8,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline_ns: u64,
+) -> LiveHsResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let hs: tls.io.Handshake = tls.io.Handshake.server_manual(srv, move fd, [seed_byte; 32])
+    let reg_err: Option<std.sys.IoError> = try {
+        std.sys.Poll.register_fd(
+            mut poll,
+            hs.borrow_fd(),
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(.Readable).with(.Writable),
+        )?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if reg_err is .Some(err) {
+        hs.close()
+        return LiveHsResult.InfraFailed { msg: live_fmt_io("server hs register", err) }
+    }
+    loop (cur: tls.io.Handshake = hs) {
+        match (try cur.advance()) {
+            .Ok(tls.io.Drive.Open { stream }) => break LiveHsResult.Open { stream },
+            .Ok(tls.io.Drive.Waiting { hs: next }) => {
+                let want: std.sys.Interest = if next.wants_write() { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+                let ready: bool = try {
+                    poll_wait_deadline(next.borrow_fd(), mut poll, mut events, want, deadline_ns)? is DeadlineWait.Ready
+                } catch {
+                    err => {
+                        next.close()
+                        break LiveHsResult.InfraFailed { msg: live_fmt_io("server hs poll", err) }
+                    },
+                }
+                if !ready {
+                    next.close()
+                    break LiveHsResult.TimedOut
+                }
+                continue(next)
+            },
+            .Err(err) => match err {
+                tls.Error.Alert { .. } | tls.Error.Cert { .. } | tls.Error.Protocol { .. } =>
+                    break LiveHsResult.TlsRejected { msg: live_fmt_tls("server hs advance", err) },
+                tls.Error.Truncated { .. } | tls.Error.Io { .. } =>
+                    break LiveHsResult.InfraFailed { msg: live_fmt_tls("server hs advance", err) },
+            },
+        }
+    }
+}
+
+priv fn live_server_flush(
+    move initial: tls.io.Stream,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline_ns: u64,
+) -> (tls.io.Stream, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop (cur: tls.io.Stream = initial) {
+        if !cur.wants_write() {
+            break (cur, "")
+        }
+        match cur.flush() {
+            tls.io.Flush.Done => break (cur, ""),
+            tls.io.Flush.Failed { error } => break (cur, live_fmt_tls("server flush", error)),
+            tls.io.Flush.Pending => {
+                let ready: bool = try {
+                    poll_wait_deadline(cur.borrow_fd(), mut poll, mut events, std.sys.Interest.of(.Writable), deadline_ns)? is DeadlineWait.Ready
+                } catch {
+                    err => break (cur, live_fmt_io("server flush poll", err)),
+                }
+                if !ready {
+                    break (cur, "server flush timed out")
+                }
+                continue(cur)
+            },
+        }
+    }
+}
+
+priv fn live_server_write_all(
+    move initial: tls.io.Stream,
+    data: [u8],
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline_ns: u64,
+) -> (tls.io.Stream, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop (cur: tls.io.Stream = initial, off: u64 = 0u64) {
+        if off >= data.len() {
+            break live_server_flush(move cur, mut poll, mut events, deadline_ns)
+        }
+        let rem: u64 = data.len() - off
+        let take: u64 = std.num.min<u64>(WRITE_CHUNK_MAX, rem)
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.write(data[off..off + take])
+        match flow {
+            tls.io.Flow.Moved { n } => {
+                if n == 0u64 {
+                    break (next, "server write returned 0 bytes")
+                }
+                continue(next, off + n)
+            },
+            tls.io.Flow.Blocked => {
+                let ready: bool = try {
+                    poll_wait_deadline(next.borrow_fd(), mut poll, mut events, std.sys.Interest.of(.Writable), deadline_ns)? is DeadlineWait.Ready
+                } catch {
+                    err => break (next, live_fmt_io("server write poll", err)),
+                }
+                if !ready {
+                    break (next, "server write timed out")
+                }
+                continue(next, off)
+            },
+            tls.io.Flow.Ended => break (next, "server write ended unexpectedly"),
+            tls.io.Flow.Failed { error } => break (next, live_fmt_tls("server write", error)),
+        }
+    }
+}
+
+priv fn live_server_read_exact(
+    move initial: tls.io.Stream,
+    want_len: u64,
+    mut dst: std.bytes.Bytes,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline_ns: u64,
+) -> (tls.io.Stream, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop (cur: tls.io.Stream = initial) {
+        if dst.len() >= want_len {
+            break (cur, "")
+        }
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut dst)
+        match flow {
+            tls.io.Flow.Moved { n } => {
+                if n == 0u64 {
+                    break (next, "server read returned 0 bytes")
+                }
+                continue(next)
+            },
+            tls.io.Flow.Blocked => {
+                let want: std.sys.Interest = if next.wants_write() { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+                let ready: bool = try {
+                    poll_wait_deadline(next.borrow_fd(), mut poll, mut events, want, deadline_ns)? is DeadlineWait.Ready
+                } catch {
+                    err => break (next, live_fmt_io("server read poll", err)),
+                }
+                if !ready {
+                    break (next, "server read timed out")
+                }
+                continue(next)
+            },
+            tls.io.Flow.Ended => break (next, "server read hit unexpected EOF"),
+            tls.io.Flow.Failed { error } => break (next, live_fmt_tls("server read", error)),
+        }
+    }
+}
+
+priv fn live_server_expect_eof(
+    move initial: tls.io.Stream,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline_ns: u64,
+) -> (tls.io.Stream, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let extra: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop (cur: tls.io.Stream = initial) {
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut extra)
+        match flow {
+            tls.io.Flow.Ended => {
+                if extra.len() != 0u64 {
+                    break (next, "server read extra bytes before EOF")
+                }
+                if !next.peer_closed() {
+                    break (next, "server EOF missing peer close_notify")
+                }
+                break (next, "")
+            },
+            tls.io.Flow.Blocked => {
+                let want: std.sys.Interest = if next.wants_write() { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+                let ready: bool = try {
+                    poll_wait_deadline(next.borrow_fd(), mut poll, mut events, want, deadline_ns)? is DeadlineWait.Ready
+                } catch {
+                    err => break (next, live_fmt_io("server eof poll", err)),
+                }
+                if !ready {
+                    break (next, "server eof timed out")
+                }
+                continue(next)
+            },
+            tls.io.Flow.Moved { .. } => break (next, "server received unexpected bytes instead of EOF"),
+            tls.io.Flow.Failed { error } => break (next, live_fmt_tls("server eof read", error)),
+        }
+    }
+}
+
+priv fn live_server_shutdown_graceful(
+    move stream: tls.io.Stream,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline_ns: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop (sd: tls.io.Shutdown = stream.shutdown_write()) {
+        match move sd {
+            tls.io.Shutdown.Done => break "",
+            tls.io.Shutdown.Failed { error } => break live_fmt_tls("server shutdown", error),
+            tls.io.Shutdown.Pending { closing } => {
+                let ready: bool = try {
+                    poll_wait_deadline(closing.borrow(), mut poll, mut events, std.sys.Interest.of(.Writable), deadline_ns)? is DeadlineWait.Ready
+                } catch {
+                    err => {
+                        closing.close()
+                        break live_fmt_io("server shutdown poll", err)
+                    },
+                }
+                if !ready {
+                    closing.close()
+                    break "server shutdown timed out"
+                }
+                continue(closing.finish())
+            },
+        }
+    }
+}
+
+priv fn live_run_server_full(
+    move initial: tls.io.Stream,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline_ns: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if initial.alpn() != .Some("h2") {
+        initial.close()
+        return "server expected negotiated ALPN h2"
+    }
+    let up_exact: Vec<u8> = live_make_pattern(16_384u64, 1u64)
+    let up_plus1: Vec<u8> = live_make_pattern(16_385u64, 2u64)
+    let up_large: Vec<u8> = live_make_pattern(40_000u64, 3u64)
+    let total_up: u64 = 16_384u64 + 16_385u64 + 40_000u64
+    let got: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_up)
+    let (stream, read_err): (tls.io.Stream, str) =
+        live_server_read_exact(move initial, total_up, mut got, mut poll, mut events, deadline_ns)
+    if read_err.len() > 0u64 {
+        stream.close()
+        return read_err
+    }
+    if got.len() != total_up {
+        stream.close()
+        return "server received wrong upstream byte count"
+    }
+    if !std.bytes.eq(got.view_range(0u64, 16_384u64), up_exact.view_of()) {
+        stream.close()
+        return "server upstream 16384 payload mismatch"
+    }
+    if !std.bytes.eq(got.view_range(16_384u64, 32_769u64), up_plus1.view_of()) {
+        stream.close()
+        return "server upstream 16385 payload mismatch"
+    }
+    if !std.bytes.eq(got.view_range(32_769u64, total_up), up_large.view_of()) {
+        stream.close()
+        return "server upstream 40000 payload mismatch"
+    }
+
+    // Send a 100-byte single record first, then 40,000 bytes spanning 3 TLS records.
+    let down_small: Vec<u8> = live_make_pattern(100u64, 4u64)
+    let (stream, w1_err): (tls.io.Stream, str) =
+        live_server_write_all(move stream, down_small.view_of(), mut poll, mut events, deadline_ns)
+    if w1_err.len() > 0u64 {
+        stream.close()
+        return w1_err
+    }
+    let down_large: Vec<u8> = live_make_pattern(40_000u64, 5u64)
+    let (stream, w2_err): (tls.io.Stream, str) =
+        live_server_write_all(move stream, down_large.view_of(), mut poll, mut events, deadline_ns)
+    if w2_err.len() > 0u64 {
+        stream.close()
+        return w2_err
+    }
+
+    // Wait for client-initiated graceful close_notify.
+    let (stream, eof_err): (tls.io.Stream, str) =
+        live_server_expect_eof(move stream, mut poll, mut events, deadline_ns)
+    // Best-effort cleanup after `peer_closed() == true`: `http.Tls.close` already closes the
+    // client socket immediately after sending `close_notify`, so the reciprocal write may race
+    // with EPIPE/ECONNRESET without indicating a TLS failure.
+    let _ = stream.shutdown_write().close()
+    eof_err
+}
+
+priv fn live_run_server(raw_fd: i32, alpn: LiveServerAlpn, mode: LiveServerMode, seed_byte: u8) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd: std.os.Fd = std.os.from_raw(raw_fd)
+    let deadline_ns: u64 = http.read_deadline(std.sys.Clock.now(), LIVE_TIMEOUT_MS)
+    let srv: tls.TlsServer = match (try live_make_server_cfg(alpn)) {
+        .Ok(s) => s,
+        .Err(_) => {
+            std.sys.Net.close(move fd) ?? ()
+            return "server config failed"
+        },
+    }
+    defer srv.close()
+    let poll: std.sys.Poller = match (try std.sys.Poll.open()) {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Net.close(move fd) ?? ()
+            return live_fmt_io("server poll open", err)
+        },
+    }
+    defer close_poll(mut poll)
+    let events: Vec<std.sys.PollEvent> = []
+    let stream: tls.io.Stream = match live_server_handshake(srv, move fd, seed_byte, mut poll, mut events, deadline_ns) {
+        LiveHsResult.Open { stream } => stream,
+        LiveHsResult.TlsRejected { msg } => {
+            if mode == LiveServerMode.ExpectHandshakeFail {
+                return ""
+            }
+            return msg
+        },
+        LiveHsResult.InfraFailed { msg } => return msg,
+        LiveHsResult.TimedOut => return "server handshake timed out",
+    }
+    let (stream, flush_err): (tls.io.Stream, str) =
+        live_server_flush(move stream, mut poll, mut events, deadline_ns)
+    if flush_err.len() > 0u64 {
+        stream.close()
+        return flush_err
+    }
+    match mode {
+        LiveServerMode.FullRoundTrip => live_run_server_full(move stream, mut poll, mut events, deadline_ns),
+        LiveServerMode.SendAndClose => {
+            if stream.alpn() != .Some("http/1.1") {
+                stream.close()
+                return "server expected negotiated ALPN http/1.1"
+            }
+            let (stream, w_err): (tls.io.Stream, str) =
+                live_server_write_all(move stream, b"server-bye", mut poll, mut events, deadline_ns)
+            if w_err.len() > 0u64 {
+                stream.close()
+                return w_err
+            }
+            live_server_shutdown_graceful(move stream, mut poll, mut events, deadline_ns)
+        },
+        LiveServerMode.AlpnNoneClose => {
+            if stream.alpn() != .None {
+                stream.close()
+                return "server expected negotiated ALPN None"
+            }
+            live_server_shutdown_graceful(move stream, mut poll, mut events, deadline_ns)
+        },
+        LiveServerMode.ExpectHandshakeFail => {
+            stream.close()
+            "expected server handshake failure, got Open"
+        },
+    }
+}
+
+priv fn live_join(move task: std.tasks.Task<str, std.tasks.NoError>) -> str needs { std.tasks.Tasks } {
+    match std.tasks.Task.join<str, std.tasks.NoError>(move task) {
+        .Ok(msg) => msg,
+        .Err(_) => "server task panicked or failed",
+    }
+}
+
+priv fn live_client_write_expect_chunks(
+    client: http.TlsStream,
+    data: [u8],
+) -> str needs { http.Tls } {
+    loop (off: u64 = 0u64) {
+        if off >= data.len() {
+            break ""
+        }
+        let rem: u64 = data.len() - off
+        let want: u64 = std.num.min<u64>(WRITE_CHUNK_MAX, rem)
+        let wrote: u64 = match (try http.Tls.write_some_within(client, data[off..data.len()], .Some(LIVE_TIMEOUT_NS))) {
+            .Ok(.Some(n)) => n,
+            .Ok(.None) => break "client write_some_within timed out",
+            .Err(err) => break live_fmt_client("client write_some_within", err),
+        }
+        if wrote != want {
+            break "client write_some_within returned $wrote instead of capped $want"
+        }
+        continue(off + wrote)
+    }
+}
+
+priv fn live_client_read_exact_scheduled(
+    client: http.TlsStream,
+    want_len: u64,
+    schedule: [u64],
+    mut dst: Vec<u8>,
+) -> str needs { http.Tls } {
+    loop (step: u64 = 0u64) {
+        if dst.len() >= want_len {
+            break ""
+        }
+        let rem: u64 = want_len - dst.len()
+        let req: u64 = std.num.min<u64>(rem, schedule[step % schedule.len()])
+        match (try http.Tls.read_within(client, req, .Some(LIVE_TIMEOUT_NS))) {
+            .Ok(.Some(chunk)) => {
+                if chunk.len() == 0u64 {
+                    break "client read hit unexpected EOF"
+                }
+                if chunk.len() > req {
+                    break "client read exceeded max_bytes"
+                }
+                dst.push_bytes(chunk.view_of())
+                continue(step + 1u64)
+            },
+            .Ok(.None) => break "client read timed out",
+            .Err(err) => break live_fmt_client("client read", err),
+        }
+    }
+}
+
+priv shareable service LiveRealPoll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError };
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError };
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError };
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError };
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError };
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError };
+}
+
+priv layer LiveRealPollSys: LiveRealPoll needs { std.sys.Poll } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.Poll.open()? }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.modify(mut p, fd, token, interest)?
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        std.sys.Poll.deregister(mut p, fd)?
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        std.sys.Poll.close(mut p)?
+    }
+}
+
+priv shareable service LivePollCount {
+    fn inc_open();
+    fn inc_close();
+    fn inc_wait();
+    fn opens() -> u64;
+    fn closes() -> u64;
+    fn waits() -> u64;
+    fn set_cancel_at(at: u64);
+    fn cancel_at() -> u64;
+}
+
+priv fn live_atomic_inc(ct: std.sync.Shared<std.sync.Atomic<u64>>) {
+    let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(ct, |a: std.sync.Atomic<u64>| -> u64 {
+        a.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    })
+}
+
+priv fn live_atomic_load(ct: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(ct, |a: std.sync.Atomic<u64>| -> u64 {
+        a.load(std.sync.Ordering.Acquire)
+    })
+}
+
+priv fn live_atomic_store(ct: std.sync.Shared<std.sync.Atomic<u64>>, val: u64) {
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ct, |a: std.sync.Atomic<u64>| {
+        a.store(val, std.sync.Ordering.Release)
+    })
+}
+
+priv layer LivePollCountMem: LivePollCount {
+    let opens_ct: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let closes_ct: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let waits_ct: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let cancel_ct: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+
+    fn inc_open() { live_atomic_inc(opens_ct) }
+    fn inc_close() { live_atomic_inc(closes_ct) }
+    fn inc_wait() { live_atomic_inc(waits_ct) }
+    fn opens() -> u64 { live_atomic_load(opens_ct) }
+    fn closes() -> u64 { live_atomic_load(closes_ct) }
+    fn waits() -> u64 { live_atomic_load(waits_ct) }
+    fn set_cancel_at(at: u64) { live_atomic_store(cancel_ct, at) }
+    fn cancel_at() -> u64 { live_atomic_load(cancel_ct) }
+}
+
+priv layer LiveCountingPoll: std.sys.Poll needs { LiveRealPoll, LivePollCount } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        let p: std.sys.Poller = LiveRealPoll.open()?
+        LivePollCount.inc_open()
+        p
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        LiveRealPoll.register(mut p, fd, token, interest)?
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        LiveRealPoll.modify(mut p, fd, token, interest)?
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        LiveRealPoll.deregister(mut p, fd)?
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        LivePollCount.inc_wait()
+        LiveRealPoll.wait(mut p, mut out, timeout_ns)?
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        LivePollCount.inc_close()
+        LiveRealPoll.close(mut p)?
+    }
+}
+
+priv fn live_run_client_full(client: http.TlsStream, alpn: http.TlsAlpn) -> str needs { http.Tls } {
+    if alpn != http.TlsAlpn.H2 {
+        return "client expected opened ALPN H2"
+    }
+    let want_info: http.TlsPeerInfo = http.TlsPeerInfo {
+        server_name: "example.test",
+        alpn: http.TlsAlpn.H2,
+    }
+    let info_ok: bool = (try http.Tls.peer_info(client)) is .Ok(info) && info == want_info
+    if !info_ok {
+        return "client peer_info mismatch after connect"
+    }
+
+    // Empty-slice writes/flushes on an idle stream return 0 without stalling.
+    let up_exact: Vec<u8> = live_make_pattern(16_384u64, 1u64)
+    let empty: [u8] = up_exact.view_of()[0u64..0u64]
+    let e1_ok: bool = (try http.Tls.write_some_within(client, empty, .Some(LIVE_TIMEOUT_NS))) is .Ok(.Some(0u64))
+    let e2_ok: bool = (try http.Tls.write_some(client, empty)) is .Ok(0u64)
+    if !e1_ok || !e2_ok {
+        return "idle empty write did not return 0"
+    }
+
+    // 16 KiB write cap across exact 16,384, 16,385, and 40,000 boundaries.
+    if WRITE_CHUNK_MAX != 16_384u64 {
+        return "unexpected WRITE_CHUNK_MAX"
+    }
+    let w1_err: str = live_client_write_expect_chunks(client, up_exact.view_of())
+    if w1_err.len() > 0u64 {
+        return w1_err
+    }
+    let mid_ok: bool = (try http.Tls.write_some_within(client, empty, .Some(LIVE_TIMEOUT_NS))) is .Ok(.Some(0u64))
+    if !mid_ok {
+        return "mid-stream empty flush did not return 0"
+    }
+    let up_plus1: Vec<u8> = live_make_pattern(16_385u64, 2u64)
+    let w2_err: str = live_client_write_expect_chunks(client, up_plus1.view_of())
+    if w2_err.len() > 0u64 {
+        return w2_err
+    }
+    let up_large: Vec<u8> = live_make_pattern(40_000u64, 3u64)
+    let w3_err: str = live_client_write_expect_chunks(client, up_large.view_of())
+    if w3_err.len() > 0u64 {
+        return w3_err
+    }
+    let end_ok: bool = (try http.Tls.write_some_within(client, empty, .Some(LIVE_TIMEOUT_NS))) is .Ok(.Some(0u64))
+    if !end_ok {
+        return "trailing empty flush did not return 0"
+    }
+
+    // Zero-byte read returns empty immediately without consuming data.
+    let z_ok: bool = match (try http.Tls.read_within(client, 0u64, .Some(0u64))) {
+        .Ok(.Some(buf)) => buf.len() == 0u64,
+        _ => false,
+    }
+    if !z_ok {
+        return "zero-byte read did not return Some([])"
+    }
+
+    // Small reads (1 byte, 7 bytes) splitting a single 100-byte TLS record.
+    let down_small: Vec<u8> = live_make_pattern(100u64, 4u64)
+    let got_small: Vec<u8> = Vec.with_capacity_u8(100u64)
+    match (try http.Tls.read_within(client, 1u64, .Some(LIVE_TIMEOUT_NS))) {
+        .Ok(.Some(b1)) => {
+            if b1.len() != 1u64 {
+                return "first 1-byte read returned wrong length"
+            }
+            got_small.push_bytes(b1.view_of())
+        },
+        _ => return "first 1-byte read failed",
+    }
+    match (try http.Tls.read_within(client, 7u64, .Some(LIVE_TIMEOUT_NS))) {
+        .Ok(.Some(b7)) => {
+            if b7.len() != 7u64 {
+                return "buffered 7-byte tail read returned wrong length"
+            }
+            got_small.push_bytes(b7.view_of())
+        },
+        _ => return "buffered 7-byte tail read failed",
+    }
+    let small_sched: [u64; 2] = [1u64, 7u64]
+    let rs_err: str = live_client_read_exact_scheduled(client, 100u64, small_sched, mut got_small)
+    if rs_err.len() > 0u64 {
+        return rs_err
+    }
+    if !std.bytes.eq(got_small.view_of(), down_small.view_of()) {
+        return "downstream 100-byte payload mismatch"
+    }
+
+    // Multi-record reads crossing 16,384-byte TLS record boundaries.
+    let down_large: Vec<u8> = live_make_pattern(40_000u64, 5u64)
+    let got_large: Vec<u8> = Vec.with_capacity_u8(40_000u64)
+    let large_sched: [u64; 8] = [16_380u64, 7u64, 1u64, 7u64, 16_370u64, 11u64, 1u64, 20_000u64]
+    let rl_err: str = live_client_read_exact_scheduled(client, 40_000u64, large_sched, mut got_large)
+    if rl_err.len() > 0u64 {
+        return rl_err
+    }
+    if !std.bytes.eq(got_large.view_of(), down_large.view_of()) {
+        return "downstream 40000-byte payload mismatch"
+    }
+
+    // peer_info stays consistent before graceful client-initiated close_notify.
+    let info2_ok: bool = (try http.Tls.peer_info(client)) is .Ok(info2) && info2 == want_info
+    if !info2_ok {
+        return "client peer_info mismatch before close"
+    }
+    ""
+}
+
+test "native tls live loopback handshake peer_info buffered reads write cap empty flush and client close_notify" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.TlsRoots.Test,
+    } {
+        std.sys.TlsRoots.Test.set_der([test_root_der()])
+        let deadline_ns: u64 = http.read_deadline(std.sys.Clock.now(), LIVE_TIMEOUT_MS)
+        let (client_fd, server_fd): (std.os.Fd, std.os.Fd) = live_tcp_pair(deadline_ns)?
+        let client_raw: i32 = std.os.into_raw(move client_fd)
+        let client_owned: bool = true
+        defer { if client_owned { live_close_raw_fd(client_raw) } }
+        let server_raw: i32 = std.os.into_raw(move server_fd)
+        let server_owned: bool = true
+        defer { if server_owned { live_close_raw_fd(server_raw) } }
+        let (cli_err, srv_err): (str, str) = scope {
+            let srv_task: std.tasks.Task<str, std.tasks.NoError> = fork {
+                live_run_server(server_raw, LiveServerAlpn.Both, LiveServerMode.FullRoundTrip, 11u8)
+            }
+            server_owned = false
+            let cerr: str = provide { http.tls.Live } {
+                let cfg: http.TlsConnectConfig = http.TlsConnectConfig {
+                    server_name: "example.test",
+                    alpn_h2: true,
+                    timeout_ms: LIVE_TIMEOUT_MS,
+                }
+                match (try http.Tls.connect(client_raw.to_u64(), cfg)) {
+                    .Err(err) => {
+                        client_owned = false
+                        live_close_raw_fd(client_raw)
+                        live_fmt_client("client connect", err)
+                    },
+                    .Ok(http.TlsOpened { stream: client, alpn }) => {
+                        client_owned = false
+                        defer http.Tls.close(move client)
+                        live_run_client_full(client, alpn)
+                    },
+                }
+            }
+            let serr: str = live_join(move srv_task)
+            (cerr, serr)
+        }
+        assert cli_err == ""
+        assert srv_err == ""
+    }
+}
+
+priv fn live_client_drive_start_handshake(client: http.TlsStream, deadline_ns: u64) -> Result<http.TlsAlpn, str>
+    needs { http.Tls, std.sys.Clock } {
+    loop {
+        if std.sys.Clock.now() >= deadline_ns {
+            break .Err("handshake_within overall timed out")
+        }
+        match (try http.Tls.handshake_within(client, .Some(50_000_000u64))) {
+            .Ok(.Some(alpn)) => break .Ok(alpn),
+            .Ok(.None) => continue,
+            .Err(err) => break .Err(live_fmt_client("handshake_within", err)),
+        }
+    }
+}
+
+test "native tls live loopback server close_notify alpn variants and connect_start" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.TlsRoots.Test,
+    } {
+        std.sys.TlsRoots.Test.set_der([test_root_der()])
+
+        // 1. Negotiate http/1.1, read server payload, and observe clean EOF across repeated reads.
+        let dl1: u64 = http.read_deadline(std.sys.Clock.now(), LIVE_TIMEOUT_MS)
+        let (c1, s1): (std.os.Fd, std.os.Fd) = live_tcp_pair(dl1)?
+        let c1_raw: i32 = std.os.into_raw(move c1)
+        let c1_owned: bool = true
+        defer { if c1_owned { live_close_raw_fd(c1_raw) } }
+        let s1_raw: i32 = std.os.into_raw(move s1)
+        let s1_owned: bool = true
+        defer { if s1_owned { live_close_raw_fd(s1_raw) } }
+        let (ce1, se1): (str, str) = scope {
+            let srv_task: std.tasks.Task<str, std.tasks.NoError> = fork {
+                live_run_server(s1_raw, LiveServerAlpn.Both, LiveServerMode.SendAndClose, 21u8)
+            }
+            s1_owned = false
+            let cerr: str = provide { http.tls.Live } {
+                let cfg: http.TlsConnectConfig = http.TlsConnectConfig {
+                    server_name: "example.test",
+                    alpn_h2: false,
+                    timeout_ms: LIVE_TIMEOUT_MS,
+                }
+                match (try http.Tls.connect(c1_raw.to_u64(), cfg)) {
+                    .Err(err) => {
+                        c1_owned = false
+                        live_close_raw_fd(c1_raw)
+                        live_fmt_client("connect http/1.1", err)
+                    },
+                    .Ok(http.TlsOpened { stream: client, alpn }) => {
+                        c1_owned = false
+                        defer http.Tls.close(move client)
+                        let want: http.TlsPeerInfo = http.TlsPeerInfo {
+                            server_name: "example.test",
+                            alpn: http.TlsAlpn.Http11,
+                        }
+                        let ok_alpn: bool = alpn == http.TlsAlpn.Http11
+                        let ok_info: bool = (try http.Tls.peer_info(client)) is .Ok(info) && info == want
+                        let got: Vec<u8> = Vec.with_capacity_u8(10u64)
+                        let sched: [u64; 1] = [64u64]
+                        let r_err: str = live_client_read_exact_scheduled(client, 10u64, sched, mut got)
+                        let eof1: bool = match (try http.Tls.read_within(client, 64u64, .Some(LIVE_TIMEOUT_NS))) {
+                            .Ok(.Some(buf)) => buf.len() == 0u64,
+                            _ => false,
+                        }
+                        let eof2: bool = if eof1 {
+                            match (try http.Tls.read_within(client, 64u64, .Some(LIVE_TIMEOUT_NS))) {
+                                .Ok(.Some(buf)) => buf.len() == 0u64,
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                        if !ok_alpn || !ok_info {
+                            "http/1.1 peer_info mismatch"
+                        } else if r_err.len() > 0u64 {
+                            r_err
+                        } else if !std.bytes.eq(got.view_of(), b"server-bye") {
+                            "server-bye payload mismatch"
+                        } else if !eof1 {
+                            "first read after server close_notify was not clean EOF"
+                        } else if !eof2 {
+                            "second read after server close_notify was not clean EOF"
+                        } else {
+                            ""
+                        }
+                    },
+                }
+            }
+            (cerr, live_join(move srv_task))
+        }
+        assert ce1 == ""
+        assert se1 == ""
+
+        // 2. connect_start + handshake_within rejects early peer_info, negotiates ALPN None, and reads clean EOF.
+        let dl2: u64 = http.read_deadline(std.sys.Clock.now(), LIVE_TIMEOUT_MS)
+        let (c2, s2): (std.os.Fd, std.os.Fd) = live_tcp_pair(dl2)?
+        let c2_raw: i32 = std.os.into_raw(move c2)
+        let c2_owned: bool = true
+        defer { if c2_owned { live_close_raw_fd(c2_raw) } }
+        let s2_raw: i32 = std.os.into_raw(move s2)
+        let s2_owned: bool = true
+        defer { if s2_owned { live_close_raw_fd(s2_raw) } }
+        let (ce2, se2): (str, str) = scope {
+            let srv_task: std.tasks.Task<str, std.tasks.NoError> = fork {
+                live_run_server(s2_raw, LiveServerAlpn.None, LiveServerMode.AlpnNoneClose, 22u8)
+            }
+            s2_owned = false
+            let cerr: str = provide { http.tls.Live } {
+                let cfg: http.TlsConnectConfig = http.TlsConnectConfig {
+                    server_name: "example.test",
+                    alpn_h2: true,
+                    timeout_ms: LIVE_TIMEOUT_MS,
+                }
+                match (try http.Tls.connect_start(c2_raw.to_u64(), cfg)) {
+                    .Err(err) => {
+                        c2_owned = false
+                        live_close_raw_fd(c2_raw)
+                        live_fmt_client("connect_start", err)
+                    },
+                    .Ok(client) => {
+                        c2_owned = false
+                        defer http.Tls.close(move client)
+                        let early_rej: bool = try {
+                            let _ = http.Tls.peer_info(client)?
+                            false
+                        } catch {
+                            err => err_is_tls(err, http.TlsErrorKind.Protocol, ""),
+                        }
+                        if !early_rej {
+                            "early peer_info was not rejected with Protocol"
+                        } else {
+                            match live_client_drive_start_handshake(client, dl2) {
+                                .Err(msg) => msg,
+                                .Ok(alpn) => {
+                                    let want: http.TlsPeerInfo = http.TlsPeerInfo {
+                                        server_name: "example.test",
+                                        alpn: http.TlsAlpn.None,
+                                    }
+                                    let ok_info: bool =
+                                        (try http.Tls.peer_info(client)) is .Ok(info) && info == want
+                                    let eof_ok: bool =
+                                        match (try http.Tls.read_within(client, 16u64, .Some(LIVE_TIMEOUT_NS))) {
+                                            .Ok(.Some(buf)) => buf.len() == 0u64,
+                                            _ => false,
+                                        }
+                                    if alpn != http.TlsAlpn.None || !ok_info {
+                                        "ALPN None peer_info mismatch"
+                                    } else if !eof_ok {
+                                        "ALPN None stream did not return clean EOF"
+                                    } else {
+                                        ""
+                                    }
+                                },
+                            }
+                        }
+                    },
+                }
+            }
+            (cerr, live_join(move srv_task))
+        }
+        assert ce2 == ""
+        assert se2 == ""
+    }
+}
+
+priv fn live_check_connect_rejected(
+    server_name: str,
+    want_kind: http.TlsErrorKind,
+    seed_byte: u8,
+) -> (str, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, std.tasks.Tasks } {
+    let dl: u64 = http.read_deadline(std.sys.Clock.now(), LIVE_TIMEOUT_MS)
+    let (client_fd, server_fd): (std.os.Fd, std.os.Fd) = try {
+        live_tcp_pair(dl)?
+    } catch {
+        err => return (live_fmt_io("tcp pair", err), ""),
+    }
+    let client_raw: i32 = std.os.into_raw(move client_fd)
+    let client_owned: bool = true
+    defer { if client_owned { live_close_raw_fd(client_raw) } }
+    let server_raw: i32 = std.os.into_raw(move server_fd)
+    let server_owned: bool = true
+    defer { if server_owned { live_close_raw_fd(server_raw) } }
+    scope {
+        let srv_task: std.tasks.Task<str, std.tasks.NoError> = fork {
+            live_run_server(server_raw, LiveServerAlpn.Both, LiveServerMode.ExpectHandshakeFail, seed_byte)
+        }
+        server_owned = false
+        let cfg: http.TlsConnectConfig = http.TlsConnectConfig {
+            server_name: server_name.clone(),
+            alpn_h2: false,
+            timeout_ms: LIVE_TIMEOUT_MS,
+        }
+        let cerr: str = match (try http.Tls.connect(client_raw.to_u64(), cfg)) {
+            .Ok(http.TlsOpened { stream, alpn: _ }) => {
+                client_owned = false
+                http.Tls.close(move stream)
+                "expected connect failure, got Ok"
+            },
+            .Err(err) => {
+                client_owned = false
+                let reclaimed: std.os.Fd = std.os.from_raw(client_raw)
+                let still_open: bool = (try std.sys.Net.local_port(reclaimed)) is .Ok(_)
+                let close_ok: bool = (try std.sys.Net.close(move reclaimed)) is .Ok(_)
+                if !err_is_tls(err, want_kind, server_name) {
+                    live_fmt_client("unexpected connect error", err)
+                } else if !still_open {
+                    "connect closed caller fd on failure"
+                } else if !close_ok {
+                    "closing retained caller fd failed"
+                } else {
+                    ""
+                }
+            },
+        }
+        (cerr, live_join(move srv_task))
+    }
+}
+
+test "native tls live loopback rejects untrusted cert and wrong hostname without leaking fds" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        provide { LiveRealPollSys, LivePollCountMem } {
+            provide { LiveCountingPoll } {
+                // 1. Untrusted certificate root fails with UnknownCa and preserves caller fd.
+                let (u_ce, u_se): (str, str) = provide { std.sys.TlsRoots.Empty, http.tls.Live } {
+                    live_check_connect_rejected("example.test", http.TlsErrorKind.UnknownCa, 31u8)
+                }
+                assert u_ce == ""
+                assert u_se == ""
+
+                // 2. Wrong hostname fails with HostnameMismatch and preserves caller fd.
+                provide { std.sys.TlsRoots.Test, http.tls.Live } {
+                    std.sys.TlsRoots.Test.set_der([test_root_der()])
+                    let (h_ce, h_se): (str, str) =
+                        live_check_connect_rejected("wrong.test", http.TlsErrorKind.HostnameMismatch, 32u8)
+                    assert h_ce == ""
+                    assert h_se == ""
+
+                    // 3. connect_start + handshake_within also rejects wrong hostname and closes cleanly.
+                    let dl: u64 = http.read_deadline(std.sys.Clock.now(), LIVE_TIMEOUT_MS)
+                    let (c_fd, s_fd): (std.os.Fd, std.os.Fd) = live_tcp_pair(dl)?
+                    let c_raw: i32 = std.os.into_raw(move c_fd)
+                    let c_owned: bool = true
+                    defer { if c_owned { live_close_raw_fd(c_raw) } }
+                    let s_raw: i32 = std.os.into_raw(move s_fd)
+                    let s_owned: bool = true
+                    defer { if s_owned { live_close_raw_fd(s_raw) } }
+                    let (s_ce, s_se): (str, str) = scope {
+                        let srv_task: std.tasks.Task<str, std.tasks.NoError> = fork {
+                            live_run_server(s_raw, LiveServerAlpn.Both, LiveServerMode.ExpectHandshakeFail, 33u8)
+                        }
+                        s_owned = false
+                        let cerr: str = provide { http.tls.Live } {
+                            let cfg: http.TlsConnectConfig = http.TlsConnectConfig {
+                                server_name: "wrong.test",
+                                alpn_h2: false,
+                                timeout_ms: LIVE_TIMEOUT_MS,
+                            }
+                            match (try http.Tls.connect_start(c_raw.to_u64(), cfg)) {
+                                .Err(err) => {
+                                    c_owned = false
+                                    live_close_raw_fd(c_raw)
+                                    live_fmt_client("connect_start wrong host", err)
+                                },
+                                .Ok(client) => {
+                                    c_owned = false
+                                    defer http.Tls.close(move client)
+                                    let hs_err_ok: bool = loop {
+                                        if std.sys.Clock.now() >= dl {
+                                            break false
+                                        }
+                                        match (try http.Tls.handshake_within(client, .Some(50_000_000u64))) {
+                                            .Ok(.Some(_)) => break false,
+                                            .Ok(.None) => continue,
+                                            .Err(err) =>
+                                                break err_is_tls(err, http.TlsErrorKind.HostnameMismatch, "wrong.test"),
+                                        }
+                                    }
+                                    let dead_info: bool = try {
+                                        let _ = http.Tls.peer_info(client)?
+                                        false
+                                    } catch {
+                                        err => err_is_tls(err, http.TlsErrorKind.Closed, ""),
+                                    }
+                                    if !hs_err_ok {
+                                        "handshake_within did not fail with HostnameMismatch"
+                                    } else if !dead_info {
+                                        "peer_info after failed handshake was not Closed"
+                                    } else {
+                                        ""
+                                    }
+                                },
+                            }
+                        }
+                        (cerr, live_join(move srv_task))
+                    }
+                    assert s_ce == ""
+                    assert s_se == ""
+                }
+            }
+            assert LivePollCount.opens() > 0u64
+            assert LivePollCount.opens() == LivePollCount.closes()
+        }
+    }
+}
+
+priv fn live_wait_for_poll_then_cancel(
+    tok: std.tasks.CancelToken,
+    target_waits: u64,
+) needs { LivePollCount, std.sys.Clock, std.tasks.Tasks } {
+    let entered: bool = loop (spins: u64 = 0u64) {
+        if LivePollCount.waits() >= target_waits { break true }
+        if spins >= 2_000u64 { break false }
+        if tok.wait_timeout(1_000_000u64) { break false }
+        continue(spins + 1u64)
+    }
+    if entered {
+        let _ = tok.wait_timeout(2_000_000u64)
+        LivePollCount.set_cancel_at(std.sys.Clock.now())
+        tok.cancel()
+    }
+}
+
+priv fn live_wait_raw_eof(raw_fd: i32, deadline_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd: std.os.Fd = std.os.from_raw(raw_fd)
+    defer std.sys.Net.close(move fd) ?? ()
+    let _ = std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let poll: std.sys.Poller = match (try std.sys.Poll.open()) {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    defer close_poll(mut poll)
+    if (try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))) is .Err(_) {
+        return false
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        match (try std.sys.Net.recv_upto(fd, mut buf, 4_096u64)) {
+            .Ok(0u64) => break true,
+            .Ok(_) => continue,
+            .Err(err) => {
+                if !live_is_retryable_io(err) {
+                    break err.kind is std.sys.IoKind.UnexpectedEof | std.sys.IoKind.BrokenPipe
+                }
+                match (try poll_wait_deadline(fd.borrow(), mut poll, mut events, std.sys.Interest.of(.Readable), deadline_ns)) {
+                    .Ok(DeadlineWait.Ready) => continue,
+                    .Ok(_) | .Err(_) => break false,
+                }
+            },
+        }
+    }
+}
+
+priv fn live_server_hold_until_flag(
+    raw_fd: i32,
+    hs_done: std.sync.WaitFlag,
+    done: std.sync.WaitFlag,
+    seed_byte: u8,
+) -> str from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd: std.os.Fd = std.os.from_raw(raw_fd)
+    let deadline_ns: u64 = http.read_deadline(std.sys.Clock.now(), LIVE_TIMEOUT_MS)
+    let srv: tls.TlsServer = match (try live_make_server_cfg(LiveServerAlpn.None)) {
+        .Ok(s) => s,
+        .Err(_) => {
+            std.sys.Net.close(move fd) ?? ()
+            hs_done.notify_all()
+            return "server config failed"
+        },
+    }
+    defer srv.close()
+    let poll: std.sys.Poller = match (try std.sys.Poll.open()) {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Net.close(move fd) ?? ()
+            hs_done.notify_all()
+            return live_fmt_io("server poll open", err)
+        },
+    }
+    defer close_poll(mut poll)
+    let events: Vec<std.sys.PollEvent> = []
+    let stream: tls.io.Stream = match live_server_handshake(srv, move fd, seed_byte, mut poll, mut events, deadline_ns) {
+        LiveHsResult.Open { stream } => stream,
+        LiveHsResult.TlsRejected { msg } | LiveHsResult.InfraFailed { msg } => {
+            hs_done.notify_all()
+            return msg
+        },
+        LiveHsResult.TimedOut => {
+            hs_done.notify_all()
+            return "server handshake timed out"
+        },
+    }
+    let (stream, flush_err): (tls.io.Stream, str) = live_server_flush(move stream, mut poll, mut events, deadline_ns)
+    if flush_err.len() > 0u64 {
+        stream.close()
+        hs_done.notify_all()
+        return flush_err
+    }
+    hs_done.notify_all()
+    let _ = done.wait_timeout(LIVE_TIMEOUT_NS)
+    stream.close()
+    ""
+}
+
+priv fn live_woke_promptly(woke_at: u64, budget_ns: u64) -> bool needs { LivePollCount } {
+    let cat: u64 = LivePollCount.cancel_at()
+    cat > 0u64 && (woke_at <= cat || woke_at - cat < budget_ns)
+}
+
+test "native tls live loopback cancels stalled handshake read and write without leaking fds" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        provide { LiveRealPollSys, LivePollCountMem } {
+            provide { LiveCountingPoll, std.sys.TlsRoots.Test, http.tls.Live } {
+                std.sys.TlsRoots.Test.set_der([test_root_der()])
+                let long_ns: u64 = 60_000_000_000u64
+                let wake_budget_ns: u64 = 500_000_000u64
+                let cfg: http.TlsConnectConfig = http.TlsConnectConfig {
+                    server_name: "example.test",
+                    alpn_h2: false,
+                    timeout_ms: 60_000u64,
+                }
+
+                // 0. Pre-cancelled connect_start and connect fail Cancelled before opening a poller
+                //    or touching the caller's socket descriptor.
+                let dl0: u64 = http.read_deadline(std.sys.Clock.now(), LIVE_TIMEOUT_MS)
+                let (c0, s0): (std.os.Fd, std.os.Fd) = live_tcp_pair(dl0)?
+                defer std.sys.Net.close(move s0) ?? ()
+                let c0_raw: i32 = std.os.into_raw(move c0)
+                let opens_before_pre: u64 = LivePollCount.opens()
+                let (pre_cs_ok, pre_c_ok): (bool, bool) = scope {
+                    let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                    tok.cancel()
+                    let cs: bool = match (try http.Tls.connect_start(c0_raw.to_u64(), cfg)) {
+                        .Ok(s) => {
+                            http.Tls.close(move s)
+                            false
+                        },
+                        .Err(err) => err_is_cancelled(err, "example.test"),
+                    }
+                    let c: bool = match (try http.Tls.connect(c0_raw.to_u64(), cfg)) {
+                        .Ok(http.TlsOpened { stream, alpn: _ }) => {
+                            http.Tls.close(move stream)
+                            false
+                        },
+                        .Err(err) => err_is_cancelled(err, "example.test"),
+                    }
+                    (cs, c)
+                }
+                let reclaimed0: std.os.Fd = std.os.from_raw(c0_raw)
+                assert (try std.sys.Net.local_port(reclaimed0)) is .Ok(_)
+                assert (try std.sys.Net.close(move reclaimed0)) is .Ok(_)
+                assert pre_cs_ok && pre_c_ok && LivePollCount.opens() == opens_before_pre
+
+                // 1. Stalled handshake_within fails Cancelled promptly on scope cancel and closes client fd on close.
+                let dl1: u64 = http.read_deadline(std.sys.Clock.now(), LIVE_TIMEOUT_MS)
+                let (c1, s1): (std.os.Fd, std.os.Fd) = live_tcp_pair(dl1)?
+                let c1_raw: i32 = std.os.into_raw(move c1)
+                let s1_raw: i32 = std.os.into_raw(move s1)
+                let hs_client: http.TlsStream = match (try http.Tls.connect_start(c1_raw.to_u64(), cfg)) {
+                    .Ok(s) => s,
+                    .Err(err) => {
+                        live_close_raw_fd(c1_raw)
+                        live_close_raw_fd(s1_raw)
+                        fail err
+                    },
+                }
+                LivePollCount.set_cancel_at(0u64)
+                let target1: u64 = LivePollCount.waits() + 1u64
+                let (hs_ok, hs_watched, hs_woke): (bool, bool, u64) = scope {
+                    let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                    let watched: bool = std.tasks.scope_watches(tok)
+                    let canceler: std.tasks.Task<(), std.tasks.NoError> = fork {
+                        live_wait_for_poll_then_cancel(tok, target1)
+                    }
+                    let ok: bool = match (try http.Tls.handshake_within(hs_client, .Some(long_ns))) {
+                        .Err(err) => err_is_cancelled(err, "example.test"),
+                        .Ok(_) => false,
+                    }
+                    let woke: u64 = std.sys.Clock.now()
+                    tok.cancel()
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move canceler)
+                    (ok, watched, woke)
+                }
+                http.Tls.close(move hs_client)
+                let peer_eof: bool = live_wait_raw_eof(s1_raw, http.read_deadline(std.sys.Clock.now(), LIVE_TIMEOUT_MS))
+                assert hs_ok && hs_watched && live_woke_promptly(hs_woke, wake_budget_ns) && peer_eof
+
+                // 2. Stalled http.Tls.connect fails Cancelled promptly on scope cancel and retains caller fd.
+                let dl2: u64 = http.read_deadline(std.sys.Clock.now(), LIVE_TIMEOUT_MS)
+                let (c2, s2): (std.os.Fd, std.os.Fd) = live_tcp_pair(dl2)?
+                defer std.sys.Net.close(move s2) ?? ()
+                let c2_raw: i32 = std.os.into_raw(move c2)
+                LivePollCount.set_cancel_at(0u64)
+                let target2: u64 = LivePollCount.waits() + 1u64
+                let (conn_ok, conn_woke): (bool, u64) = scope {
+                    let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                    let canceler: std.tasks.Task<(), std.tasks.NoError> = fork {
+                        live_wait_for_poll_then_cancel(tok, target2)
+                    }
+                    let ok: bool = match (try http.Tls.connect(c2_raw.to_u64(), cfg)) {
+                        .Ok(http.TlsOpened { stream, alpn: _ }) => {
+                            http.Tls.close(move stream)
+                            false
+                        },
+                        .Err(err) => err_is_cancelled(err, "example.test"),
+                    }
+                    let woke: u64 = std.sys.Clock.now()
+                    tok.cancel()
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move canceler)
+                    (ok, woke)
+                }
+                let reclaimed: std.os.Fd = std.os.from_raw(c2_raw)
+                assert (try std.sys.Net.local_port(reclaimed)) is .Ok(_)
+                assert (try std.sys.Net.close(move reclaimed)) is .Ok(_)
+                assert conn_ok && live_woke_promptly(conn_woke, wake_budget_ns)
+
+                // 3. Stalled read_within and write_some_within (unbounded timeout) fail Cancelled promptly.
+                let dl3: u64 = http.read_deadline(std.sys.Clock.now(), LIVE_TIMEOUT_MS)
+                let (c3, s3): (std.os.Fd, std.os.Fd) = live_tcp_pair(dl3)?
+                let c3_raw: i32 = std.os.into_raw(move c3)
+                let s3_raw: i32 = std.os.into_raw(move s3)
+                let hs_done: std.sync.WaitFlag = std.sync.WaitFlag.new()
+                defer hs_done.close()
+                let done: std.sync.WaitFlag = std.sync.WaitFlag.new()
+                defer done.close()
+                let (cli_err, srv_err): (str, str) = scope {
+                    let srv_task: std.tasks.Task<str, std.tasks.NoError> = fork {
+                        live_server_hold_until_flag(s3_raw, hs_done, done, 41u8)
+                    }
+                    let cerr: str = match (try http.Tls.connect(c3_raw.to_u64(), cfg)) {
+                        .Err(err) => {
+                            live_close_raw_fd(c3_raw)
+                            live_fmt_client("connect", err)
+                        },
+                        .Ok(http.TlsOpened { stream: client, alpn: _ }) => {
+                            let hs_ready: bool = hs_done.wait_timeout(LIVE_TIMEOUT_NS)
+                            LivePollCount.set_cancel_at(0u64)
+                            let target_r: u64 = LivePollCount.waits() + 1u64
+                            let (rd_ok, rd_woke): (bool, u64) = scope {
+                                let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                                let canceler: std.tasks.Task<(), std.tasks.NoError> = fork {
+                                    live_wait_for_poll_then_cancel(tok, target_r)
+                                }
+                                let ok: bool = match (try http.Tls.read_within(client, 64u64, .None)) {
+                                    .Err(err) => err_is_cancelled(err, "example.test"),
+                                    .Ok(_) => false,
+                                }
+                                let woke: u64 = std.sys.Clock.now()
+                                tok.cancel()
+                                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move canceler)
+                                (ok, woke)
+                            }
+                            let rd_prompt: bool = live_woke_promptly(rd_woke, wake_budget_ns)
+                            let info_ok: bool = (try http.Tls.peer_info(client)) is .Ok(_)
+                            let chunk: Vec<u8> = live_make_pattern(WRITE_CHUNK_MAX, 7u64)
+                            let filled: bool = loop (iters: u64 = 0u64) {
+                                if iters >= 4_096u64 { break false }
+                                match (try http.Tls.write_some_within(client, chunk.view_of(), .Some(0u64))) {
+                                    .Ok(.None) => break true,
+                                    .Ok(.Some(_)) => continue(iters + 1u64),
+                                    .Err(_) => break false,
+                                }
+                            }
+                            LivePollCount.set_cancel_at(0u64)
+                            let target_w: u64 = LivePollCount.waits() + 1u64
+                            let (wr_ok, wr_woke): (bool, u64) = scope {
+                                let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                                let canceler: std.tasks.Task<(), std.tasks.NoError> = fork {
+                                    live_wait_for_poll_then_cancel(tok, target_w)
+                                }
+                                let ok: bool = match (try http.Tls.write_some_within(client, chunk.view_of(), .None)) {
+                                    .Err(err) => err_is_cancelled(err, "example.test"),
+                                    .Ok(_) => false,
+                                }
+                                let woke: u64 = std.sys.Clock.now()
+                                tok.cancel()
+                                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move canceler)
+                                (ok, woke)
+                            }
+                            let wr_prompt: bool = live_woke_promptly(wr_woke, wake_budget_ns)
+                            let close_t0: u64 = std.sys.Clock.now()
+                            http.Tls.close(move client)
+                            if !hs_ready {
+                                "server handshake did not finish"
+                            } else if !(rd_ok && rd_prompt) {
+                                "read_within did not abort promptly on scope cancel"
+                            } else if !info_ok {
+                                "peer_info failed after cancelled read_within"
+                            } else if !filled {
+                                "failed to saturate loopback send buffer"
+                            } else if !(wr_ok && wr_prompt) {
+                                "write_some_within did not abort promptly on scope cancel"
+                            } else if std.sys.Clock.now() - close_t0 >= wake_budget_ns {
+                                "close blocked after saturated write"
+                            } else {
+                                ""
+                            }
+                        },
+                    }
+                    done.notify_all()
+                    (cerr, live_join(move srv_task))
+                }
+                assert cli_err == ""
+                assert srv_err == ""
+            }
+            assert LivePollCount.opens() >= 4u64
+            assert LivePollCount.opens() == LivePollCount.closes()
+        }
+    }
+}
+
+priv layer LiveExampleLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host == "example.test" {
+            ["127.0.0.1"]
+        } else {
+            fail http.FetchError.NoAddress { host: host.clone() }
+        }
+    }
+}
+
+priv fn live_req_is_cancelled(err: http.ClientError, want_url: str) -> bool {
+    match err {
+        http.ClientError.Request { url, kind: http.RequestError.Cancelled, .. } => url == want_url,
+        _ => false,
+    }
+}
+
+priv fn live_accept_and_wait_eof(
+    listener_raw: i32,
+    deadline_ns: u64,
+) -> str from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let listener: std.os.Fd = std.os.from_raw(listener_raw)
+    let accepted: std.os.Fd = try {
+        live_accept_before(listener, deadline_ns)?
+    } catch {
+        err => {
+            std.sys.Net.close(move listener) ?? ()
+            return live_fmt_io("accept", err)
+        },
+    }
+    std.sys.Net.close(move listener) ?? ()
+    let ok: bool = live_wait_raw_eof(std.os.into_raw(move accepted), deadline_ns)
+    if ok { "" } else { "peer did not observe EOF after cancelled handshake" }
+}
+
+priv fn live_run_http_open_client(
+    port: u16,
+    timeout: http.ClientTimeout,
+    unrelated: Option<std.tasks.CancelToken>,
+    wake_budget_ns: u64,
+    max_waits: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, LivePollCount, http.HostLookup, http.Tls } {
+    let url: str = "https://example.test:${port}/"
+    let req: http.ClientRequest = http.ClientRequest.get(url).with_timeout(timeout)
+    let scfg: http.StreamConfig = http.StreamConfig { allow_private_ips: true }
+    LivePollCount.set_cancel_at(0u64)
+    let waits_before: u64 = LivePollCount.waits()
+    let target: u64 = waits_before + 1u64
+    let (ok, woke): (bool, u64) = scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let canceler: std.tasks.Task<(), std.tasks.NoError> = fork {
+            live_wait_for_poll_then_cancel(tok, target)
+        }
+        let got: Result<http.HttpStream, http.ClientError> = match unrelated {
+            .None => try http.HttpStream.open(req, scfg),
+            .Some(utok) => try http.HttpStream.open_with_cancel(req, scfg, utok),
+        }
+        let res_ok: bool = match move got {
+            .Ok(s) => {
+                http.HttpStream.close(move s)
+                false
+            },
+            .Err(err) => live_req_is_cancelled(err, url),
+        }
+        let w: u64 = std.sys.Clock.now()
+        tok.cancel()
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move canceler)
+        (res_ok, w)
+    }
+    let waits_used: u64 = LivePollCount.waits() - waits_before
+    if !ok {
+        "HttpStream.open did not fail with RequestError.Cancelled"
+    } else if !live_woke_promptly(woke, wake_budget_ns) {
+        "HttpStream.open did not wake promptly on scope cancel"
+    } else if waits_used > max_waits {
+        "HttpStream.open spun on poll waits after scope cancel: ${waits_used}"
+    } else {
+        ""
+    }
+}
+
+priv fn live_run_http_open_tls_client(
+    c_raw: i32,
+    hs_done: std.sync.WaitFlag,
+    timeout: http.ClientTimeout,
+    unrelated: Option<std.tasks.CancelToken>,
+    saturate_write: bool,
+    wake_budget_ns: u64,
+    max_waits: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, LivePollCount, http.Tls } {
+    let url: str = "https://example.test/"
+    let tcfg: http.TlsConnectConfig = http.TlsConnectConfig {
+        server_name: "example.test",
+        alpn_h2: false,
+        timeout_ms: LIVE_TIMEOUT_MS,
+    }
+    match (try http.Tls.connect(c_raw.to_u64(), tcfg)) {
+        .Err(err) => {
+            live_close_raw_fd(c_raw)
+            live_fmt_client("connect", err)
+        },
+        .Ok(http.TlsOpened { stream: client, alpn: _ }) => {
+            let hs_ready: bool = hs_done.wait_timeout(LIVE_TIMEOUT_NS)
+            let filled: bool = if !saturate_write {
+                true
+            } else {
+                let chunk: Vec<u8> = live_make_pattern(WRITE_CHUNK_MAX, 11u64)
+                loop (iters: u64 = 0u64) {
+                    if iters >= 4_096u64 { break false }
+                    match (try http.Tls.write_some_within(client, chunk.view_of(), .Some(0u64))) {
+                        .Ok(.None) => break true,
+                        .Ok(.Some(_)) => continue(iters + 1u64),
+                        .Err(_) => break false,
+                    }
+                }
+            }
+            if !hs_ready || !filled {
+                http.Tls.close(move client)
+                if !hs_ready { "server handshake did not finish" } else { "failed to saturate send buffer" }
+            } else {
+                let req: http.ClientRequest = http.ClientRequest.get(url).with_timeout(timeout)
+                let scfg: http.StreamConfig = http.StreamConfig { allow_private_ips: true }
+                LivePollCount.set_cancel_at(0u64)
+                let waits_before: u64 = LivePollCount.waits()
+                let target: u64 = waits_before + 1u64
+                let (ok, woke): (bool, u64) = scope {
+                    let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                    let canceler: std.tasks.Task<(), std.tasks.NoError> = fork {
+                        live_wait_for_poll_then_cancel(tok, target)
+                    }
+                    let got: Result<http.HttpStream, http.ClientError> = match unrelated {
+                        .None => try http.HttpStream.open_tls(move client, req, scfg),
+                        .Some(utok) => try http.HttpStream.open_tls_with_cancel(move client, req, scfg, utok),
+                    }
+                    let res_ok: bool = match move got {
+                        .Ok(hs) => {
+                            http.HttpStream.close(move hs)
+                            false
+                        },
+                        .Err(err) => live_req_is_cancelled(err, url),
+                    }
+                    let w: u64 = std.sys.Clock.now()
+                    tok.cancel()
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move canceler)
+                    (res_ok, w)
+                }
+                let waits_used: u64 = LivePollCount.waits() - waits_before
+                if !ok {
+                    "HttpStream.open_tls did not fail with RequestError.Cancelled"
+                } else if !live_woke_promptly(woke, wake_budget_ns) {
+                    "HttpStream.open_tls did not wake promptly on scope cancel"
+                } else if waits_used > max_waits {
+                    "HttpStream.open_tls spun on poll waits after scope cancel: ${waits_used}"
+                } else {
+                    ""
+                }
+            }
+        },
+    }
+}
+
+test "native tls live http stream cancels promptly without busy spin" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        LiveExampleLookup,
+    } {
+        provide { LivePollCountMem, std.sys.TlsRoots.Test } {
+            std.sys.TlsRoots.Test.set_der([test_root_der()])
+            let zero_to: http.ClientTimeout = http.ClientTimeout {
+                connect_ms: 0u64,
+                headers_ms: 0u64,
+                total_ms: 0u64,
+                idle_ms: 0u64,
+            }
+            let long_to: http.ClientTimeout = http.ClientTimeout {
+                connect_ms: 60_000u64,
+                headers_ms: 60_000u64,
+                total_ms: 60_000u64,
+                idle_ms: 60_000u64,
+            }
+            let wake_budget_ns: u64 = 500_000_000u64
+            let max_waits: u64 = 10u64
+
+            // 1-2. Stalled TLS handshake via HttpStream.open (no token, 0 timeouts) and
+            //      HttpStream.open_with_cancel (unrelated live token, 0 timeouts).
+            for case_idx in 0u64..2u64 {
+                let use_unrelated: bool = case_idx == 1u64
+                let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LIVE_LOOPBACK_V4), 0u16), std.sys.ListenOptions { backlog: 4i32 })?
+                let port: u16 = try {
+                    std.sys.Net.local_port(listener)?
+                } catch {
+                    err => {
+                        std.sys.Net.close(move listener) ?? ()
+                        fail err
+                    },
+                }
+                let listener_raw: i32 = std.os.into_raw(move listener)
+                let deadline_ns: u64 = http.read_deadline(std.sys.Clock.now(), LIVE_TIMEOUT_MS)
+                let (cli_err, srv_err): (str, str) = scope {
+                    let live_tok: std.tasks.CancelToken = std.tasks.scope_token()
+                    let unrelated: Option<std.tasks.CancelToken> = if use_unrelated { .Some(live_tok) } else { .None }
+                    let srv_task: std.tasks.Task<str, std.tasks.NoError> = fork {
+                        live_accept_and_wait_eof(listener_raw, deadline_ns)
+                    }
+                    let cerr: str = provide { LiveRealPollSys } {
+                        provide { LiveCountingPoll, http.tls.Live } {
+                            live_run_http_open_client(port, zero_to, unrelated, wake_budget_ns, max_waits)
+                        }
+                    }
+                    assert !live_tok.is_cancelled()
+                    (cerr, live_join(move srv_task))
+                }
+                assert cli_err == ""
+                assert srv_err == ""
+            }
+
+            // 3-6. Stalled header read (no token / unrelated live token) and stalled request
+            //      write (no token / unrelated live token) via HttpStream.open_tls*.
+            for case_idx in 0u64..4u64 {
+                let use_unrelated: bool = case_idx == 1u64 || case_idx == 3u64
+                let saturate_write: bool = case_idx >= 2u64
+                let timeout: http.ClientTimeout = if case_idx == 1u64 { long_to } else { zero_to }
+                let seed_byte: u8 = (51u64 + case_idx).to_u8()
+                let dl: u64 = http.read_deadline(std.sys.Clock.now(), LIVE_TIMEOUT_MS)
+                let (c, s): (std.os.Fd, std.os.Fd) = live_tcp_pair(dl)?
+                let c_raw: i32 = std.os.into_raw(move c)
+                let s_raw: i32 = std.os.into_raw(move s)
+                let hs_done: std.sync.WaitFlag = std.sync.WaitFlag.new()
+                defer hs_done.close()
+                let done: std.sync.WaitFlag = std.sync.WaitFlag.new()
+                defer done.close()
+                let (cli_err, srv_err): (str, str) = scope {
+                    let live_tok: std.tasks.CancelToken = std.tasks.scope_token()
+                    let unrelated: Option<std.tasks.CancelToken> = if use_unrelated { .Some(live_tok) } else { .None }
+                    let srv_task: std.tasks.Task<str, std.tasks.NoError> = fork {
+                        live_server_hold_until_flag(s_raw, hs_done, done, seed_byte)
+                    }
+                    let cerr: str = provide { LiveRealPollSys } {
+                        provide { LiveCountingPoll, http.tls.Live } {
+                            live_run_http_open_tls_client(
+                                c_raw, hs_done, timeout, unrelated, saturate_write, wake_budget_ns, max_waits,
+                            )
+                        }
+                    }
+                    assert !live_tok.is_cancelled()
+                    done.notify_all()
+                    (cerr, live_join(move srv_task))
+                }
+                assert cli_err == ""
+                assert srv_err == ""
+            }
+
+            assert LivePollCount.opens() >= 6u64
+            assert LivePollCount.opens() == LivePollCount.closes()
+        }
+    }
+}

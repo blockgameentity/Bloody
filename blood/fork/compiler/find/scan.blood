@@ -1,0 +1,634 @@
+/// Definition scanning, path/body views, prefiltering, and synthetic inclusive-slice checks
+/// for `find` queries.
+namespace blood.find;
+
+pub fn scan_keeps_path(path: str, paths: Vec<str>) -> bool {
+    if paths.len() == 0 { return true }
+    let keep_any: bool = false
+    let plain: bool = false
+    for q in paths {
+        let t: view str = if q.ends_with("/") { q[0u64..q.len - 1] } else { q[0u64..q.len] }
+        if t.starts_with("!") {
+            let sub: view str = t[1u64..t.len]
+            if sub != "" && (path == sub || path.starts_with("$sub/")) { return false }
+        } else {
+            plain = true
+            if t == "" || t == "." || path == t || path.starts_with("$t/") { keep_any = true }
+        }
+    }
+    if plain { keep_any } else { true }
+}
+
+/// Borrowed zero-copy view of a captured item's text without the synthetic `namespace ...;`
+/// prefix, matching `item_body`'s bounds and UTF-8 char-boundary guards.
+priv fn item_body_view(source: str, prefix: u32) -> view str {
+    let at = prefix.to_u64()
+    if at == 0u64 { return source }
+    if at >= source.len || !std.text.is_char_boundary(source, at) { return "" }
+    source[at..source.len]
+}
+
+/// A captured item's text without the synthetic `namespace ...;` prefix the binder prepends.
+/// Item expression spans are relative to the text after that prefix. Returns `""` when `prefix`
+/// reaches or passes the end of `source`, or does not lie on a UTF-8 char boundary.
+pub fn item_body(source: str, prefix: u32) -> str {
+    let at = prefix.to_u64()
+    if at == 0u64 { return source.clone() }
+    if at >= source.len || !std.text.is_char_boundary(source, at) { return "" }
+    source[at..source.len].clone()
+}
+
+fn has_repeated_hole(p: Pattern) -> bool {
+    let seen: Vec<str> = []
+    for n in p.nodes {
+        let name: str = match n {
+            Pat.Hole { name, .. } => name.clone()
+            Pat.Rest { name } => name.clone()
+            _ => continue
+        }
+        if seen.contains(name) { return true }
+        seen.push(name)
+    }
+    false
+}
+
+fn push_unique_target(mut prefer: Vec<RefTarget>, t: RefTarget) {
+    if !prefer.contains(t) { prefer.push(t) }
+}
+
+fn pattern_prefer(p: Pattern) -> Vec<RefTarget> {
+    let prefer: Vec<RefTarget> = []
+    for n in p.nodes {
+        if n is Pat.Call { targets, .. } {
+            for t in targets { push_unique_target(mut prefer, t) }
+        }
+        if n is Pat.Ref { targets } {
+            for t in targets { push_unique_target(mut prefer, t) }
+        }
+    }
+    prefer
+}
+
+priv struct ScanCache {
+    priv prefer_ready: bool
+    priv prefer: Vec<RefTarget>
+}
+
+priv fn ensure_printed(scope: Scope, p: Pattern, d: FindDef, s: Subject, mut cache: ScanCache, mut printed_ready: bool, mut printed: blood.Printed) -> bool {
+    if printed_ready { return true }
+    if !cache.prefer_ready {
+        cache.prefer = pattern_prefer(p)
+        cache.prefer_ready = true
+    }
+    let pr_opt: Option<blood.Printed> = try {
+        Option<blood.Printed>.Some(print_subject(scope, d.display, d.leaf, s, cache.prefer, d.locals, d.type_params)?)
+    } catch {
+        blood.Unsupported { .. } => Option<blood.Printed>.None
+    }
+    match pr_opt {
+        .Some(pr) => {
+            printed = pr
+            printed_ready = true
+            true
+        }
+        .None => false
+    }
+}
+
+/// Whether `targets` names `id` by lineage.
+priv fn targets_contain_id(targets: Vec<RefTarget>, id: blood_core.DefId) -> bool {
+    for t in targets {
+        if t.id == id { return true }
+    }
+    false
+}
+
+/// Whether `refs` contains at least one `DefRef.SelfRef`.
+priv fn refs_have_self(refs: Vec<blood.DefRef>) -> bool {
+    for r in refs {
+        if r is blood.DefRef.SelfRef { return true }
+    }
+    false
+}
+
+/// Whether `refs` contains at least one `DefRef.Open`.
+priv fn refs_have_open(refs: Vec<blood.DefRef>) -> bool {
+    for r in refs {
+        if r is blood.DefRef.Open { return true }
+    }
+    false
+}
+
+/// Whether `fd` can resolve any `DefRef` (via `SelfRef` or `External`) to a target in `targets`.
+priv fn def_has_target_id(fd: FindDef, targets: Vec<RefTarget>) -> bool {
+    if targets.len() == 0u64 { return false }
+    if targets_contain_id(targets, fd.id) && refs_have_self(fd.def.refs) { return true }
+    for sid in fd.slots {
+        if targets_contain_id(targets, sid) { return true }
+    }
+    false
+}
+
+/// Whether an argument count `got` satisfies `fixed` required items and optional `Pat.Rest`.
+priv fn arity_fits(got: u64, fixed: u64, has_rest: bool) -> bool {
+    if has_rest { got >= fixed } else { got == fixed }
+}
+
+/// Fixed item count and whether `Pat.Rest` appears in `want`, or `None` when any child id lies
+/// outside `p.nodes`.
+priv fn pat_args_arity(p: Pattern, want: Vec<PatArg>) -> Option<(u64, bool)> {
+    let has_rest = false
+    for a in want {
+        let idx = a.pat.raw.to_u64()
+        if idx >= p.nodes.len() { return Option<(u64, bool)>.None }
+        if !has_rest && p.nodes[idx] is Pat.Rest { has_rest = true }
+    }
+    let fixed = if has_rest { want.len() - 1u64 } else { want.len() }
+    Option<(u64, bool)>.Some((fixed, has_rest))
+}
+
+/// Whether `fd.open` records an in-bounds `Open.DotCall` for `member`.
+priv fn def_has_open_member(fd: FindDef, member: str) -> bool {
+    let n = fd.def.exprs.len()
+    for o in fd.open {
+        if o is blood.Open.DotCall { expr, member: m } && m == member && expr.to_u64() < n {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `fd.open` names an unnormalized open `Call` expression for non-empty `member` that
+/// matches `recv_dot` and `(fixed, has_rest)`.
+priv fn def_has_open_call_site(fd: FindDef, member: str, recv_dot: bool, fixed: u64, has_rest: bool) -> bool {
+    let n_exprs = fd.def.exprs.len()
+    let n_refs = fd.def.refs.len()
+    for o in fd.open {
+        let blood.Open.DotCall { expr, member: m } = o else { continue }
+        if m != member { continue }
+        let idx = expr.to_u64()
+        if idx >= n_exprs { continue }
+        if fd.def.exprs[idx] is std.meta.ExprNode.Call { callee, has_member, args: got, .. }
+            && callee.id < n_refs
+            && fd.def.refs[callee.id] is blood.DefRef.Open
+            && !(recv_dot && has_member)
+            && arity_fits(got.len(), fixed, has_rest) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `fd` can supply a `DotCandidate` for `member` matching `targets`, accounting for both
+/// per-site `dot_sites` and unrouted `pinned_dots` sourced from `fd.dots`.
+priv fn def_has_dot_target(fd: FindDef, targets: Vec<RefTarget>, member: str) -> bool {
+    if fd.dot_sites.len() > 0u64 {
+        let n = fd.def.exprs.len()
+        let has_active_site = false
+        for site in fd.dot_sites {
+            if site.builtin_intercepted || site.expr.to_u64() >= n { continue }
+            has_active_site = true
+            for c in site.dots {
+                if c.member == member && has_dot(targets, c.target) { return true }
+            }
+        }
+        if !has_active_site { return false }
+    }
+    for c in fd.dots {
+        if c.member == member && has_dot(targets, c.target) { return true }
+    }
+    false
+}
+
+/// Whether `fd` can produce a `Call` matching `(targets, member, recv_dot, fixed, has_rest)`,
+/// including unsealed static-owner `Owner.op(..)` calls normalized in `subject_from_scope`.
+priv fn def_has_call_candidate(fd: FindDef, targets: Vec<RefTarget>, member: str, recv_dot: bool, fixed: u64, has_rest: bool) -> bool {
+    if targets.len() == 0u64 { return false }
+    let self_id = Option<blood_core.DefId>.Some(fd.id)
+    let open_mem: Option<bool> = Option<bool>.None
+    if def_has_target_id(fd, targets) {
+        let n_refs = fd.def.refs.len()
+        for e in 0..fd.def.exprs.len() {
+            let std.meta.ExprNode.Call { callee, has_member, member: call_member, args: got, .. } = fd.def.exprs[e] else { continue }
+            if callee.id >= n_refs { continue }
+            if fd.def.refs[callee.id] is blood.DefRef.Open {
+                if member == "" || got.len() == 0u64 || !arity_fits(got.len() - 1u64, fixed, has_rest) { continue }
+                let .Some(owner_ref) = blood.check.dot_owner_call_ref(fd.def.exprs[e], fd.def.exprs) else { continue }
+                if owner_ref.id >= n_refs { continue }
+                if fd.def.refs[owner_ref.id] is blood.DefRef.SelfRef && blood.builtin_self_member(member) { continue }
+                if !has(targets, ref_id(fd.def, fd.slots, self_id, owner_ref)) { continue }
+                let found_open = match open_mem {
+                    .Some(v) => v
+                    .None => {
+                        let v = def_has_open_member(fd, member)
+                        open_mem = Option<bool>.Some(v)
+                        v
+                    }
+                }
+                if found_open { return true }
+            } else {
+                if !has(targets, ref_id(fd.def, fd.slots, self_id, callee)) { continue }
+                if has_member && (call_member != member || (fd.def.refs[callee.id] is blood.DefRef.SelfRef && blood.builtin_self_member(call_member))) { continue }
+                if arity_fits(got.len(), fixed, has_rest) { return true }
+            }
+        }
+    }
+    if member == "" {
+        return refs_have_open(fd.def.refs)
+    }
+    if open_mem is .Some(has_open) && !has_open { return false }
+    if fd.open.len() == 0u64 { return false }
+    def_has_open_call_site(fd, member, recv_dot, fixed, has_rest) && def_has_dot_target(fd, targets, member)
+}
+
+/// Whether `fd` can contain a builtin copy/clone call matched by `copy_operand`, including an
+/// unsealed static-owner `Self` call normalized from 2 arguments to 1 argument.
+priv fn def_has_copy_call(fd: FindDef) -> bool {
+    let n_exprs = fd.def.exprs.len()
+    let n_refs = fd.def.refs.len()
+    for o in fd.open {
+        let blood.Open.DotCall { expr, member } = o else { continue }
+        if !blood.builtin_copy_member(member) { continue }
+        let idx = expr.to_u64()
+        if idx >= n_exprs { continue }
+        if fd.def.exprs[idx] is std.meta.ExprNode.Call { callee, has_member, args, .. }
+            && !has_member
+            && callee.id < n_refs
+            && fd.def.refs[callee.id] is blood.DefRef.Open
+            && (args.len() == 1u64 || args.len() == 2u64) {
+            return true
+        }
+    }
+    if !refs_have_self(fd.def.refs) { return false }
+    for ex in fd.def.exprs {
+        if ex is std.meta.ExprNode.Call { callee, has_member, member, args, .. }
+            && has_member
+            && args.len() == 1u64
+            && callee.id < n_refs
+            && fd.def.refs[callee.id] is blood.DefRef.SelfRef
+            && blood.builtin_copy_member(member) {
+            return true
+        }
+    }
+    false
+}
+
+/// Conservative zero-allocation kind check between a stored literal and `Pat.Lit.text`.
+priv fn lit_may_match(lit: std.meta.Literal, text: str) -> bool {
+    if text.len == 0u64 { return false }
+    let b0 = text.byte(0u64)
+    match lit {
+        std.meta.Literal.Unit => text == "()"
+        std.meta.Literal.Bool { value } => if value { text == "true" } else { text == "false" }
+        std.meta.Literal.Str { .. } => text.len >= 2u64 && b0 == '"'
+        .Char(code) => code >= 128 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff) && text.len() >= 8 && b0 == '\''
+        _ => b0 != '"' && text != "()" && text != "true" && text != "false"
+    }
+}
+
+/// Whether every required (non-first-`Rest`) pattern argument in `want` can match some expression
+/// in `fd`.
+priv fn pat_args_may_match(p: Pattern, want: Vec<PatArg>, fd: FindDef, depth: u64, mut budget: u64) -> bool {
+    let seen_rest = false
+    for a in want {
+        let idx = a.pat.raw.to_u64()
+        if idx >= p.nodes.len() { return false }
+        if !seen_rest && p.nodes[idx] is Pat.Rest {
+            seen_rest = true
+            continue
+        }
+        if !pat_node_may_match(p, a.pat, fd, depth, mut budget) { return false }
+    }
+    true
+}
+
+/// Conservative zero-clone check that `match_expr(p, id, ..)` can succeed on at least one
+/// expression of `fd` (assuming `fd.def.exprs.len() > 0`).
+priv fn pat_node_may_match(p: Pattern, id: PatId, fd: FindDef, depth: u64, mut budget: u64) -> bool {
+    if depth > MAX_PATTERN_DEPTH { return true }
+    let idx = id.raw.to_u64()
+    if idx >= p.nodes.len() { return false }
+    if !(p.nodes[idx] is Pat.Hole) && !(p.nodes[idx] is Pat.Rest) {
+        if budget == 0u64 { return true }
+        budget -= 1u64
+    }
+    match p.nodes[idx] {
+        Pat.Hole { .. } => true
+        Pat.Rest { .. } | Pat.Run { .. } => false
+        Pat.Lit { text } => {
+            for ex in fd.def.exprs {
+                if ex is std.meta.ExprNode.Lit { lit } && lit_may_match(lit, text) { break true }
+            } else { false }
+        }
+        Pat.Ref { targets } => {
+            if !def_has_target_id(fd, targets) { return false }
+            let self_id = Option<blood_core.DefId>.Some(fd.id)
+            for ex in fd.def.exprs {
+                if ex is std.meta.ExprNode.Def { target, type_args }
+                    && type_args.len() == 0u64
+                    && has(targets, ref_id(fd.def, fd.slots, self_id, target)) {
+                    break true
+                }
+            } else { false }
+        }
+        .Call { targets, member, args, recv_dot, .. } => {
+            let .Some((fixed, has_rest)) = pat_args_arity(p, args) else { return false }
+            def_has_call_candidate(fd, targets, member, recv_dot, fixed, has_rest) && pat_args_may_match(p, args, fd, depth + 1u64, mut budget)
+        }
+        Pat.Field { base, name } => {
+            if !pat_node_may_match(p, base, fd, depth + 1u64, mut budget) { return false }
+            for ex in fd.def.exprs {
+                if ex is std.meta.ExprNode.Field { field, .. } && field == name { break true }
+            } else { false }
+        }
+        Pat.Assign { place, value } => {
+            if !pat_node_may_match(p, place, fd, depth + 1u64, mut budget) { return false }
+            if !pat_node_may_match(p, value, fd, depth + 1u64, mut budget) { return false }
+            for ex in fd.def.exprs {
+                if ex is std.meta.ExprNode.Assign { break true }
+            } else { false }
+        }
+        Pat.Propagate { operand } => {
+            if !pat_node_may_match(p, operand, fd, depth + 1u64, mut budget) { return false }
+            for ex in fd.def.exprs {
+                if ex is std.meta.ExprNode.Propagate { break true }
+            } else { false }
+        }
+        Pat.Copy { operand } => {
+            pat_node_may_match(p, operand, fd, depth + 1u64, mut budget) && def_has_copy_call(fd)
+        }
+        Pat.Region { body } => {
+            if !pat_node_may_match(p, body, fd, depth + 1u64, mut budget) { return false }
+            let n_exprs = fd.def.exprs.len()
+            for ex in fd.def.exprs {
+                if ex is std.meta.ExprNode.Region { body: b }
+                    && b.id < n_exprs
+                    && !(fd.def.exprs[b.id] is std.meta.ExprNode.ProvideItems) {
+                    break true
+                }
+            } else { false }
+        }
+        Pat.Tuple { items } => {
+            let .Some((fixed, has_rest)) = pat_args_arity(p, items) else { return false }
+            if !pat_args_may_match(p, items, fd, depth + 1u64, mut budget) { return false }
+            for ex in fd.def.exprs {
+                if ex is std.meta.ExprNode.Tuple { items: got } && arity_fits(got.len(), fixed, has_rest) { break true }
+            } else { false }
+        }
+    }
+}
+
+/// Conservative zero-clone pre-filter guarding `subject_from_scope` in `scan_with`.
+/// Returns `false` only when `hits_mode(p, subject_from_scope(scope, fd), mode)` is provably
+/// empty for both `ScanMode.Query` and `ScanMode.Rewrite`.
+priv fn def_may_match(p: Pattern, fd: FindDef) -> bool {
+    if fd.def.exprs.len() == 0u64 { return false }
+    let root = p.root.raw.to_u64()
+    if root >= p.nodes.len() { return false }
+    let budget = p.nodes.len()
+    match p.nodes[root] {
+        Pat.Run { stmts } => {
+            if stmts.len() == 0u64 { return false }
+            for st in stmts {
+                if !pat_node_may_match(p, st, fd, 1u64, mut budget) { return false }
+            }
+            let need = stmts.len()
+            for ex in fd.def.exprs {
+                if ex is std.meta.ExprNode.Block { stmts: got, has_tail, .. } {
+                    let count = if has_tail { got.len() + 1u64 } else { got.len() }
+                    if count >= need { break true }
+                }
+            } else { false }
+        }
+        _ => pat_node_may_match(p, p.root, fd, 0u64, mut budget)
+    }
+}
+
+/// One matched definition row: the row index is carried so duplicate `DefId` entries keep their
+/// own AST, spans and source in `plan`.
+priv struct ScanRow { priv found: Found, priv row: u64 }
+
+/// The matches of `p` in every definition under `paths`, restricted to rows `only` when it names
+/// them, plus how many definitions were read and how many could not be decoded.
+pub fn scan_with(scope: Scope, p: Pattern, paths: Vec<str>, only: Option<Vec<u64>>, mode: ScanMode, need_vals: bool) -> (Vec<Found>, u32, u32) {
+    let (rows, read, skipped) = scan_with_rows(scope, p, paths, only, mode, need_vals)
+    let out: Vec<Found> = []
+    for sr in move rows { out.push(sr.found) }
+    (out, read, skipped)
+}
+
+/// Whether `idx` is a literal node whose source span is not a standalone literal (or is a
+/// zero-width synthetic unit), so a rewrite hit or statement run must not anchor on it.
+priv fn is_synthetic_literal_endpoint(
+    exprs: Vec<std.meta.ExprNode>,
+    spans: Vec<blood.ingest.ExprSpan>,
+    body: view str,
+    idx: u64,
+    mut lit_cache: Map<(u64, u64, u8), bool>,
+) -> bool {
+    if idx >= exprs.len() { return false }
+    let .Lit { lit } = exprs[idx] else { return false }
+    match span_of(spans, idx, idx) {
+        .Some((llo, lhi)) => !is_standalone_literal_cached(body, lit, llo, lhi, mut lit_cache)
+        .None => idx < spans.len() && spans[idx].len == 0 && lit is .Unit
+    }
+}
+
+priv fn scan_with_rows(scope: Scope, p: Pattern, paths: Vec<str>, only: Option<Vec<u64>>, mode: ScanMode, need_vals: bool) -> (Vec<ScanRow>, u32, u32) {
+    let has_repeated = has_repeated_hole(p)
+    let eager_print = (mode is .Query) || has_repeated
+    let build_vals = need_vals || has_repeated
+    let cache = ScanCache { prefer_ready: false, prefer: [] }
+    let out: Vec<ScanRow> = []
+    let read: u32 = 0
+    let skipped: u32 = 0
+    let rows: Vec<u64> = match only {
+        .Some(value) => {
+            let dedup: Vec<u64> = []
+            let seen: Set<u64> = Set.new<u64>()
+            for r in value {
+                if r < scope.defs.len() && seen.insert(r) {
+                    dedup.push(r)
+                }
+            }
+            dedup
+        }
+        .None => [i for i in 0..scope.defs.len()]
+    }
+    for row in rows {
+        if !scan_keeps_path(scope.defs[row].path, paths) { continue }
+        read = read + 1u32
+        if !def_may_match(p, scope.defs[row]) { continue }
+        let s = subject_from_scope(scope, scope.defs[row])
+        let found: Vec<Hit> = hits_mode(p, s, mode)
+        if found.len() == 0 { continue }
+        let d = scope.defs[row]
+        let check_quote = mode is .Rewrite && def_has_quote(d.def)
+        let check_lit_span = mode is .Rewrite && d.spans.len() > 0u64
+        let body: view str = if build_vals || check_lit_span || check_quote { item_body_view(d.source, d.prefix) } else { "" }
+        if check_quote {
+            found = filter_quote_hits(d, body, move found)
+            if found.len() == 0 { continue }
+        }
+        let printed = blood.Printed { text: "", spans: [] }
+        let printed_ready = false
+        if eager_print && !ensure_printed(scope, p, d, s, mut cache, mut printed_ready, mut printed) {
+            skipped = skipped + 1u32
+            continue
+        }
+        let kept: Vec<Hit> = []
+        let vals: Vec<Vec<CaptureVal>> = []
+        let lit_cache: Map<(u64, u64, u8), bool> = Map.new()
+        let synth_inc_ready = false
+        let synth_inc: Set<u64> = Set.new<u64>()
+        let unsupported = false
+        for h in move found {
+            if check_lit_span {
+                let bad_first = is_synthetic_literal_endpoint(
+                    d.def.exprs, d.spans, body, h.first, mut lit_cache,
+                )
+                let bad_last = h.last != h.first && is_synthetic_literal_endpoint(
+                    d.def.exprs, d.spans, body, h.last, mut lit_cache,
+                )
+                if bad_first || bad_last { continue }
+                if h.first == h.last && h.first < d.def.exprs.len()
+                    && d.def.exprs[h.first] is .Call { args, type_args, has_member: false, .. }
+                    && args.len() == 1 && type_args.len() == 0
+                {
+                    if !synth_inc_ready {
+                        synth_inc = collect_synthetic_inclusive_nodes(d.def.exprs, d.spans, body)
+                        synth_inc_ready = true
+                    }
+                    if synth_inc.contains(h.first) { continue }
+                }
+            }
+            let caps: Vec<CaptureVal> = []
+            if build_vals {
+                for c in h.caps {
+                    let code: str = if c.exprs.len() == 0 {
+                        ""
+                    } else if source_code(body, d.spans, c.exprs) is .Some(src) {
+                        src
+                    } else {
+                        if !ensure_printed(scope, p, d, s, mut cache, mut printed_ready, mut printed) {
+                            unsupported = true
+                            break
+                        }
+                        code_of(printed, c.exprs)
+                    }
+                    caps.push(CaptureVal { name: c.name.clone(), code })
+                }
+                if unsupported { break }
+            }
+            if !holes_agree(scope, p, s, h.caps, printed, caps) { continue }
+            kept.push(move h)
+            vals.push(caps)
+        }
+        if unsupported {
+            skipped = skipped + 1u32
+            continue
+        }
+        if kept.len() > 0 { out.push(ScanRow { found: Found { id: d.id, symbol: d.display.clone(), path: d.path.clone(), source: d.source.clone(), spans: d.spans.clone(), prefix: d.prefix, printed, hits: kept, vals }, row }) }
+    }
+    (out, read, skipped)
+}
+
+priv fn def_has_quote(d: blood.Def) -> bool {
+    for ex in d.exprs {
+        if is_quote_expr(ex) { return true }
+    }
+    false
+}
+
+/// Drop rewrite hits inside, equal to, or straddling any `quote` expression, keeping outer hits
+/// whose span strictly contains the quote (including a shared edge such as `quote { .. }.m()`).
+/// `OuterSlot.in_quote` covers strict quote-subtree descendants, single-node quote roots are
+/// dropped directly, and quote source spans cover
+/// `quote_lower`-hoisted generator steps (such as type-splice `Let.value`s); when any
+/// `ExprNode.Quote` lacks a span, or a hit lacks a span in a definition with a spanned quote, fail
+/// closed because hoisted-step provenance cannot be proved from `Def` alone.
+priv fn filter_quote_hits(d: FindDef, body: str, move found: Vec<Hit>) -> Vec<Hit> {
+    let quote_spans: Vec<(u64, u64)> = []
+    for i in 0..d.def.exprs.len() {
+        if is_quote_expr(d.def.exprs[i]) {
+            match span_of(d.spans, i, i) {
+                .Some(qsp) => quote_spans.push(qsp)
+                .None => if d.def.exprs[i] is .Quote { return [] }
+            }
+        }
+    }
+    let slots = build_outer_ctx(d.def, d.spans, d.open.view_of(), body)
+    let out: Vec<Hit> = []
+    for h in move found {
+        let is_quote_root = h.first == h.last && h.first < d.def.exprs.len() && is_quote_expr(d.def.exprs[h.first])
+        if is_quote_root
+            || (h.first < slots.len() && slots[h.first].in_quote)
+            || (h.last < slots.len() && slots[h.last].in_quote)
+        {
+            continue
+        }
+        let in_span = if quote_spans.len() > 0 {
+            match span_of(d.spans, h.first, h.last) {
+                .Some((hlo, hhi)) => for (qlo, qhi) in quote_spans {
+                    let encloses = hlo <= qlo && qhi <= hhi && (hlo < qlo || qhi < hhi)
+                    if hlo < qhi && qlo < hhi && !encloses { break true }
+                } else { false }
+                .None => true
+            }
+        } else {
+            false
+        }
+        if !in_span { out.push(move h) }
+    }
+    out
+}
+
+/// Indices of synthetic 1-arg `std.iter.inclusive_bound` wrapper calls inserted by
+/// `inclusive_for_bound` for `..=` slice bounds. The wrapper shares the written bound's span; when
+/// the written bound is a grouping block (`s[0..={ 1 }]`), `resolve/expr.blood` unwraps the block
+/// to its tail expression, so the argument spans only `1` inside `psp` (`{ 1 }`). Accept a strictly
+/// contained argument only when the slice header truly ends in `..=` (`trailing_range_kind`),
+/// keeping real half-open call bounds (`s[0..f(1)]`) intact.
+priv fn collect_synthetic_inclusive_nodes(
+    exprs: Vec<std.meta.ExprNode>,
+    spans: Vec<blood.ingest.ExprSpan>,
+    body: view str,
+) -> Set<u64> {
+    let out: Set<u64> = Set.new<u64>()
+    for i in 0..exprs.len() {
+        if exprs[i] is std.meta.ExprNode.ByteSlice { base, start, end } {
+            let p = end.id
+            if p >= exprs.len() || p >= spans.len() { continue }
+            if exprs[p] is std.meta.ExprNode.Call { args, type_args, has_member: false, .. } {
+                if args.len() != 1u64 || type_args.len() != 0u64 { continue }
+                let arg = args[0u64].value.id
+                if arg >= spans.len() { continue }
+                let psp = spans[p]
+                let asp = spans[arg]
+                if psp.len == 0u32 || asp.len == 0u32 { continue }
+                let same = psp.rel_lo == asp.rel_lo && psp.len == asp.len
+                let contained_inclusive = if !same
+                    && asp.rel_lo >= psp.rel_lo
+                    && asp.rel_lo.to_u64() + asp.len.to_u64() <= psp.rel_lo.to_u64() + psp.len.to_u64()
+                    && i < spans.len()
+                    && spans[i].len > 0u32
+                {
+                    let slice_lo = spans[i].rel_lo.to_u64()
+                    let end_lo = psp.rel_lo.to_u64()
+                    let gap_lo = match span_of(spans, start.id, start.id) {
+                        .Some((_, s_hi)) if s_hi >= slice_lo && s_hi <= end_lo => s_hi
+                        _ => match span_of(spans, base.id, base.id) {
+                            .Some((_, b_hi)) if b_hi >= slice_lo && b_hi <= end_lo => b_hi
+                            _ => slice_lo
+                        }
+                    }
+                    trailing_range_kind(body, gap_lo, end_lo) is .Some(blood.RangeKind.Inclusive)
+                } else {
+                    false
+                }
+                if same || contained_inclusive { let _ = out.insert(p) }
+            }
+        }
+    }
+    out
+}

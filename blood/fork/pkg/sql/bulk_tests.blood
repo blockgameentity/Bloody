@@ -1,0 +1,1232 @@
+/// Unit tests for `sql.column`, `sql.each`, `sql.load_many`, and `sql.insert_many`.
+namespace sql.tests;
+
+priv enum BCall {
+    Dialect,
+    Query { s: str, params: Vec<sql.Val> },
+    Exec { s: str, params: Vec<sql.Val> },
+    Begin { mode: sql.TxMode },
+    Commit { tx_id: u64 },
+    Rollback { tx_id: u64 },
+    TxQuery { tx_id: u64, s: str, params: Vec<sql.Val> },
+    TxExec { tx_id: u64, s: str, params: Vec<sql.Val> },
+    Returning { s: str, params: Vec<sql.Val> },
+    TxReturning { tx_id: u64, s: str, params: Vec<sql.Val> },
+}
+
+priv struct BRecState {
+    priv dialect: sql.Dialect,
+    priv calls: Vec<BCall>,
+    priv stmt_ids: Vec<u64>,
+    priv rows_q: Vec<Result<sql.Rows, sql.Error>>,
+    priv rows_at: u64,
+    priv exec_q: Vec<Result<i64, sql.Error>>,
+    priv exec_at: u64,
+    priv commit_err: Option<sql.Error>,
+    priv rollback_err: Option<sql.Error>,
+    priv next_tx: u64,
+}
+
+priv service BRecCtl {
+    fn push_rows(r: sql.Rows)
+    fn push_query_err(e: sql.Error)
+    fn push_exec(n: i64)
+    fn push_exec_err(e: sql.Error)
+    fn set_commit_err(e: sql.Error)
+    fn set_rollback_err(e: sql.Error)
+    fn calls() -> Vec<BCall>
+    fn stmt_ids() -> Vec<u64>
+}
+
+priv fn new_b_rec_state(dialect: sql.Dialect) -> std.sync.Mutex<BRecState> {
+    std.sync.Mutex.new<BRecState>(BRecState {
+        dialect,
+        calls: Vec.new<BCall>(),
+        stmt_ids: Vec.new<u64>(),
+        rows_q: Vec.new<Result<sql.Rows, sql.Error>>(),
+        rows_at: 0u64,
+        exec_q: Vec.new<Result<i64, sql.Error>>(),
+        exec_at: 0u64,
+        commit_err: Option<sql.Error>.None,
+        rollback_err: Option<sql.Error>.None,
+        next_tx: 41u64,
+    })
+}
+
+priv fn b_next_rows(mut st: BRecState) -> sql.Rows fails { sql.Error } {
+    if st.rows_at < st.rows_q.len() {
+        let idx: u64 = st.rows_at
+        st.rows_at += 1u64
+        match st.rows_q[idx] {
+            Result.Ok { value } => value.clone(),
+            Result.Err { error } => fail error,
+        }
+    } else {
+        sql.Rows { columns: Vec.new<str>(), items: Vec.new<sql.Record>() }
+    }
+}
+
+priv fn b_next_exec(mut st: BRecState) -> i64 fails { sql.Error } {
+    if st.exec_at < st.exec_q.len() {
+        let idx: u64 = st.exec_at
+        st.exec_at += 1u64
+        match st.exec_q[idx] {
+            Result.Ok { value } => value,
+            Result.Err { error } => fail error,
+        }
+    } else {
+        0i64
+    }
+}
+
+priv layer BRecDb(dialect: sql.Dialect): sql.Db, BRecCtl {
+    let state: std.sync.Mutex<BRecState> = new_b_rec_state(dialect)
+
+    fn dialect() -> sql.Dialect {
+        state.with(|mut st: BRecState| -> sql.Dialect {
+            st.calls.push(BCall.Dialect)
+            st.dialect
+        })
+    }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        state.with(|mut st: BRecState| -> sql.BatchOut {
+            st.stmt_ids.push(stmt_id)
+            match kind {
+                sql.BatchKind.Exec => {
+                    match tx {
+                        sql.TxScope.Auto => st.calls.push(BCall.Exec { s: s.clone(), params: clone_vals(params) }),
+                        sql.TxScope.In(tx_id) => st.calls.push(BCall.TxExec { tx_id, s: s.clone(), params: clone_vals(params) }),
+                    }
+                    let changes: i64 = b_next_exec(mut st)?
+                    sql.BatchOut.Exec { changes }
+                },
+                sql.BatchKind.Query => {
+                    match tx {
+                        sql.TxScope.Auto => st.calls.push(BCall.Query { s: s.clone(), params: clone_vals(params) }),
+                        sql.TxScope.In(tx_id) => st.calls.push(BCall.TxQuery { tx_id, s: s.clone(), params: clone_vals(params) }),
+                    }
+                    let rows: sql.Rows = b_next_rows(mut st)?
+                    sql.BatchOut.Rows { rows }
+                },
+                sql.BatchKind.Returning => {
+                    match tx {
+                        sql.TxScope.Auto => st.calls.push(BCall.Returning { s: s.clone(), params: clone_vals(params) }),
+                        sql.TxScope.In(tx_id) => st.calls.push(BCall.TxReturning { tx_id, s: s.clone(), params: clone_vals(params) }),
+                    }
+                    let rows: sql.Rows = b_next_rows(mut st)?
+                    sql.BatchOut.Rows { rows }
+                },
+            }
+        })
+    }
+
+    fn exec_script(_s: str) fails { sql.Error } {}
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        state.with(|mut st: BRecState| -> u64 {
+            let id: u64 = st.next_tx
+            st.next_tx += 1u64
+            st.calls.push(BCall.Begin { mode })
+            id
+        })
+    }
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        state.with(|mut st: BRecState| -> () {
+            st.calls.push(BCall.Commit { tx_id })
+            if st.commit_err is Option.Some(e) {
+                st.commit_err = Option<sql.Error>.None
+                fail e
+            }
+        })
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        state.with(|mut st: BRecState| -> () {
+            st.calls.push(BCall.Rollback { tx_id })
+            if st.rollback_err is Option.Some(e) {
+                st.rollback_err = Option<sql.Error>.None
+                fail e
+            }
+        })
+    }
+
+    fn push_rows(r: sql.Rows) {
+        state.with(|mut st: BRecState| -> () { st.rows_q.push(Result.Ok { value: r.clone() }) })
+    }
+
+    fn push_query_err(e: sql.Error) {
+        state.with(|mut st: BRecState| -> () { st.rows_q.push(Result.Err { error: e }) })
+    }
+
+    fn push_exec(n: i64) {
+        state.with(|mut st: BRecState| -> () { st.exec_q.push(Result.Ok { value: n }) })
+    }
+
+    fn push_exec_err(e: sql.Error) {
+        state.with(|mut st: BRecState| -> () { st.exec_q.push(Result.Err { error: e }) })
+    }
+
+    fn set_commit_err(e: sql.Error) {
+        state.with(|mut st: BRecState| -> () { st.commit_err = Option.Some(e) })
+    }
+
+    fn set_rollback_err(e: sql.Error) {
+        state.with(|mut st: BRecState| -> () { st.rollback_err = Option.Some(e) })
+    }
+
+    fn calls() -> Vec<BCall> {
+        state.with(|mut st: BRecState| -> Vec<BCall> { st.calls.clone() })
+    }
+
+    fn stmt_ids() -> Vec<u64> {
+        state.with(|mut st: BRecState| -> Vec<u64> { st.stmt_ids.clone() })
+    }
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct BItem {
+    priv id: i64,
+    priv parent_id: i64,
+    priv label: str,
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct BTag {
+    priv slug: str,
+    priv note: str,
+}
+
+@derive(Copy, Eq, Show)
+priv struct BEmptyRow {}
+
+impl sql.Row for BEmptyRow {
+    fn columns() -> Vec<str> { Vec.new<str>() }
+    fn from_indexed(_r: sql.Record, _map: [u32]) -> BEmptyRow fails { sql.Error } { BEmptyRow {} }
+}
+
+@derive(Copy, Eq, Show)
+priv struct BBadColRow {}
+
+impl sql.Row for BBadColRow {
+    fn columns() -> Vec<str> { ["bad col"] }
+    fn from_indexed(_r: sql.Record, _map: [u32]) -> BBadColRow fails { sql.Error } { BBadColRow {} }
+}
+
+@derive(Copy, Eq, Show)
+priv struct BWideRow {}
+
+impl sql.Row for BWideRow {
+    fn columns() -> Vec<str> {
+        let cols: Vec<str> = Vec.with_capacity<str>(10_000u64)
+        for _ in 0u64..10_000u64 { cols.push("a") }
+        cols
+    }
+    fn from_indexed(_r: sql.Record, _map: [u32]) -> BWideRow fails { sql.Error } { BWideRow {} }
+}
+
+priv fn b_seq_ids(n: u64) -> Vec<i64> {
+    let ids: Vec<i64> = Vec.with_capacity<i64>(n)
+    for i in 1u64..(n + 1u64) { ids.push(i.to_i64()) }
+    ids
+}
+
+priv fn b_query_param_lens(calls: [BCall]) -> Vec<u64> {
+    let lens: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..calls.len() {
+        match calls[i] {
+            BCall.Query { params, .. } => lens.push(params.len()),
+            _ => (),
+        }
+    }
+    lens
+}
+
+priv struct BDraft {
+    priv name: str,
+    priv prio: i64,
+}
+
+priv fn b_insert_in_tx(rows: [BDraft]) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.insert_many_chunked("items", ["name", "prio"], rows, 2u64, |it, mut out| {
+        out.push(sql.text(it.name))
+        out.push(sql.int(it.prio))
+    })?
+}
+
+@derive(Copy, Eq, Show)
+priv enum BAppErr {
+    Abort,
+}
+
+priv fn b_rows(cols: [str], recs: [Vec<sql.Val>]) -> sql.Rows {
+    let cs: Vec<str> = Vec.with_capacity<str>(cols.len())
+    for i in 0u64..cols.len() { cs.push(cols[i].clone()) }
+    let items: Vec<sql.Record> = Vec.with_capacity<sql.Record>(recs.len())
+    for i in 0u64..recs.len() { items.push(sql.Record { vals: recs[i].clone() }) }
+    sql.Rows { columns: cs, items }
+}
+
+priv fn b_query_sel(s: str) -> sql.Query {
+    let b = sql.begin(0u64, s.len())
+    b.lit(s)
+    b.finish()
+}
+
+priv fn b_query_err() -> sql.Query {
+    let b = sql.begin(0u64, 0u64)
+    b.record_error(sql.Error.Constraint)
+    b.finish()
+}
+
+priv fn blk_want_stmt_id(s: str) -> u64 {
+    let h: u64 = std.hash.wyhash(s, 0xd3a7_ef8d_af91_032fu64)
+    if h == 0u64 { 1u64 } else { h }
+}
+
+test "sql.column decodes 0 and 3 rows, handles empty column metadata, short-circuits errors, and checks width" {
+    // 0 rows
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        BRecCtl.push_rows(b_rows(["id"], []))
+        let got: Vec<i64> = sql.column<i64>(b_query_sel("SELECT id FROM t"))?
+        assert got.len() == 0u64
+        assert BRecCtl.calls().len() == 2u64
+    }
+
+    // 3 rows on Postgres with bound param and nullable Option<i64>
+    provide { BRecDb(sql.Dialect.Postgres) } {
+        BRecCtl.push_rows(b_rows(["id"], [[sql.int(10i64)], [sql.int(20i64)], [sql.int(30i64)]]))
+        let qb = sql.begin(1u64, 24u64)
+        qb.lit("SELECT id FROM t WHERE k=")
+        qb.val(7i64)
+        let q = qb.finish()
+        let got: Vec<i64> = sql.column<i64>(q)?
+        assert got == [10i64, 20i64, 30i64]
+        let calls = BRecCtl.calls()
+        assert match calls[1u64] {
+            BCall.Query { s, params } => s == r"SELECT id FROM t WHERE k=$1" && params == [sql.int(7i64)],
+            _ => false,
+        }
+
+        // Empty column metadata is accepted when each row has 1 cell (matching Query.scalar).
+        BRecCtl.push_rows(b_rows([], [[sql.int(1i64)], [sql.null()]]))
+        let opt_got: Vec<Option<i64>> = sql.column<Option<i64>>(b_query_sel("SELECT n FROM t"))?
+        assert opt_got == [Option.Some(1i64), Option<i64>.None]
+    }
+
+    // Deferred query error skips Db completely (0 calls, not even Dialect).
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        let err = (try sql.column<i64>(b_query_err())).err()
+        assert err == Option.Some(sql.Error.Constraint)
+        assert BRecCtl.calls().len() == 0u64
+    }
+
+    // Width and decode checks: 2-column row, 2-column header with 1 cell, 0-cell row, second row too wide, wrong type.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        BRecCtl.push_rows(b_rows(["a", "b"], [[sql.int(1i64), sql.int(2i64)]]))
+        assert (try sql.column<i64>(b_query_sel("SELECT a, b FROM t"))).err() == Option.Some(sql.Error.Decode)
+
+        BRecCtl.push_rows(b_rows(["a", "b"], [[sql.int(1i64)]]))
+        assert (try sql.column<i64>(b_query_sel("SELECT a, b FROM t"))).err() == Option.Some(sql.Error.Decode)
+
+        BRecCtl.push_rows(b_rows(["a"], [[]]))
+        assert (try sql.column<i64>(b_query_sel("SELECT a FROM t"))).err() == Option.Some(sql.Error.Decode)
+
+        BRecCtl.push_rows(b_rows(["a"], [[sql.int(1i64)], [sql.int(2i64), sql.int(3i64)]]))
+        assert (try sql.column<i64>(b_query_sel("SELECT a FROM t"))).err() == Option.Some(sql.Error.Decode)
+
+        BRecCtl.push_rows(b_rows(["a"], [[sql.int(1i64)], [sql.text("nope")]]))
+        assert (try sql.column<i64>(b_query_sel("SELECT a FROM t"))).err() == Option.Some(sql.Error.Decode)
+    }
+}
+
+test "sql.each iterates in order, stops immediately on Step.Stop, short-circuits errors, and handles 0 rows" {
+    assert sql.Step.Continue == sql.Step.Continue
+    assert sql.Step.Continue != sql.Step.Stop
+
+    // 0 rows
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        BRecCtl.push_rows(b_rows([], []))
+        let seen: u64 = 0u64
+        sql.each<BItem>(b_query_sel("SELECT * FROM items"), |move _row: BItem| -> sql.Step {
+            seen += 1u64
+            sql.Step.Continue
+        })?
+        assert seen == 0u64
+    }
+
+    // Full iteration with reordered columns
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        BRecCtl.push_rows(b_rows(
+            ["label", "id", "parent_id"],
+            [
+                [sql.text("a"), sql.int(1i64), sql.int(10i64)],
+                [sql.text("b"), sql.int(2i64), sql.int(10i64)],
+                [sql.text("c"), sql.int(3i64), sql.int(20i64)],
+            ],
+        ))
+        let out: Vec<BItem> = Vec.new<BItem>()
+        sql.each<BItem>(b_query_sel("SELECT * FROM items"), |move row: BItem| -> sql.Step {
+            out.push(move row)
+            sql.Step.Continue
+        })?
+        assert out == [
+            BItem { id: 1i64, parent_id: 10i64, label: "a" },
+            BItem { id: 2i64, parent_id: 10i64, label: "b" },
+            BItem { id: 3i64, parent_id: 20i64, label: "c" },
+        ]
+    }
+
+    // Early Step.Stop stops immediately and does not decode malformed trailing rows.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        BRecCtl.push_rows(b_rows(
+            ["id", "parent_id", "label"],
+            [
+                [sql.int(1i64), sql.int(10i64), sql.text("first")],
+                [sql.int(2i64), sql.int(10i64), sql.text("stop")],
+                [sql.text("malformed"), sql.int(10i64), sql.text("never")],
+            ],
+        ))
+        let count: u64 = 0u64
+        sql.each<BItem>(b_query_sel("SELECT * FROM items"), |move row: BItem| -> sql.Step {
+            count += 1u64
+            if row.id == 2i64 { sql.Step.Stop } else { sql.Step.Continue }
+        })?
+        assert count == 2u64
+    }
+
+    // Callback error propagates and stops iteration immediately.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        BRecCtl.push_rows(b_rows(
+            ["id", "parent_id", "label"],
+            [
+                [sql.int(1i64), sql.int(10i64), sql.text("a")],
+                [sql.int(2i64), sql.int(10i64), sql.text("b")],
+            ],
+        ))
+        let count: u64 = 0u64
+        let aborted: bool = try {
+            sql.each<BItem>(b_query_sel("SELECT * FROM items"), |move _row: BItem| -> sql.Step {
+                count += 1u64
+                fail BAppErr.Abort
+            })?
+            false
+        } catch {
+            BAppErr.Abort => true,
+            _ => ?,
+        }
+        assert aborted && count == 1u64
+    }
+
+    // Deferred query error skips Db completely (0 calls).
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        let called: bool = false
+        let err = (try {
+            sql.each<BItem>(b_query_err(), |move _row: BItem| -> sql.Step {
+                called = true
+                sql.Step.Continue
+            })?
+        }).err()
+        assert err == Option.Some(sql.Error.Constraint)
+        assert !called && BRecCtl.calls().len() == 0u64
+    }
+}
+
+test "sql.load_many validates fail-closed, skips Db when empty, deduplicates, groups in order, and chunks" {
+    // Empty ids -> 0 Db calls
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        let empty: Vec<i64> = []
+        let got = sql.load_many<BItem, i64>("items", "parent_id", empty, |r: BItem| -> i64 { r.parent_id })?
+        assert got.len() == 0u64
+        assert BRecCtl.calls().len() == 0u64
+    }
+
+    // Invalid table, fk_col, Row.columns(), and max_binds == 0 rejected even when ids is empty (0 Db calls).
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        let empty: Vec<i64> = []
+        assert (try sql.load_many<BItem, i64>("items; DROP TABLE x", "parent_id", empty, |r: BItem| -> i64 { r.parent_id })).err() == Option.Some(sql.Error.Usage)
+        assert (try sql.load_many<BItem, i64>("", "parent_id", empty, |r: BItem| -> i64 { r.parent_id })).err() == Option.Some(sql.Error.Usage)
+        assert (try sql.load_many<BItem, i64>("items", "bad col", empty, |r: BItem| -> i64 { r.parent_id })).err() == Option.Some(sql.Error.Usage)
+        assert (try sql.load_many<BItem, i64>("items", "1bad", empty, |r: BItem| -> i64 { r.parent_id })).err() == Option.Some(sql.Error.Usage)
+        assert (try sql.load_many<BEmptyRow, i64>("items", "parent_id", empty, |_r: BEmptyRow| -> i64 { 0i64 })).err() == Option.Some(sql.Error.Usage)
+        assert (try sql.load_many<BEmptyRow, i64>("items", "parent_id", [1i64], |_r: BEmptyRow| -> i64 { 0i64 })).err() == Option.Some(sql.Error.Usage)
+        assert (try sql.load_many_chunked<BEmptyRow, i64>("items", "parent_id", [1i64], 4u64, |_r: BEmptyRow| -> i64 { 0i64 })).err() == Option.Some(sql.Error.Usage)
+        assert (try sql.load_many<BBadColRow, i64>("items", "parent_id", empty, |_r: BBadColRow| -> i64 { 0i64 })).err() == Option.Some(sql.Error.Usage)
+        assert (try sql.load_many_chunked<BItem, i64>("items", "parent_id", empty, 0u64, |r: BItem| -> i64 { r.parent_id })).err() == Option.Some(sql.Error.Usage)
+        assert (try sql.load_many<BItem, u64>("items", "parent_id", [1u64, std.u64.MAX], |_r: BItem| -> u64 { 0u64 })).err() == Option.Some(sql.Error.Usage)
+        assert BRecCtl.calls().len() == 0u64
+    }
+
+    // Deduplication, exact SQL, grouping order, and missing key omission.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        BRecCtl.push_rows(b_rows(
+            ["id", "parent_id", "label"],
+            [
+                [sql.int(1i64), sql.int(10i64), sql.text("p10-first")],
+                [sql.int(2i64), sql.int(30i64), sql.text("p30-only")],
+                [sql.int(3i64), sql.int(10i64), sql.text("p10-second")],
+            ],
+        ))
+        let grouped = sql.load_many<BItem, i64>(
+            "items",
+            "parent_id",
+            [10i64, 20i64, 10i64, 30i64, 20i64],
+            |r: BItem| -> i64 { r.parent_id },
+        )?
+        assert grouped.len() == 2u64
+        assert !grouped.contains(20i64)
+        assert grouped.get_cloned(10i64) == Option.Some([
+            BItem { id: 1i64, parent_id: 10i64, label: "p10-first" },
+            BItem { id: 3i64, parent_id: 10i64, label: "p10-second" },
+        ])
+        assert grouped.get_cloned(30i64) == Option.Some([
+            BItem { id: 2i64, parent_id: 30i64, label: "p30-only" },
+        ])
+        let calls = BRecCtl.calls()
+        assert calls.len() == 2u64
+        assert match calls[1u64] {
+            BCall.Query { s, params } => {
+                s == r#"SELECT "id", "parent_id", "label" FROM "items" WHERE "parent_id" IN (?, ?, ?)"#
+                    && params == [sql.int(10i64), sql.int(20i64), sql.int(30i64)]
+            },
+            _ => false,
+        }
+    }
+
+    // String keys + Postgres dialect + multi-chunk merging.
+    provide { BRecDb(sql.Dialect.Postgres) } {
+        BRecCtl.push_rows(b_rows(["slug", "note"], [[sql.text("a"), sql.text("1")]]))
+        BRecCtl.push_rows(b_rows(["slug", "note"], [[sql.text("c"), sql.text("2")]]))
+        let grouped = sql.load_many_chunked<BTag, str>(
+            "tags",
+            "slug",
+            ["a", "b", "a", "c"],
+            2u64,
+            |t: BTag| -> str { t.slug.clone() },
+        )?
+        assert grouped.len() == 2u64
+        assert !grouped.contains_str("b")
+        assert grouped.get_cloned("a") == Option.Some([BTag { slug: "a", note: "1" }])
+        assert grouped.get_cloned("c") == Option.Some([BTag { slug: "c", note: "2" }])
+        let calls = BRecCtl.calls()
+        assert calls.len() == 3u64
+        assert match calls[1u64] {
+            BCall.Query { s, params } => {
+                s == r#"SELECT "slug", "note" FROM "tags" WHERE "slug" IN ($1, $2)"#
+                    && params == [sql.text("a"), sql.text("b")]
+            },
+            _ => false,
+        }
+        assert match calls[2u64] {
+            BCall.Query { s, params } => {
+                s == r#"SELECT "slug", "note" FROM "tags" WHERE "slug" IN ($1)"#
+                    && params == [sql.text("c")]
+            },
+            _ => false,
+        }
+    }
+
+    // Chunk query error propagates cleanly.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        BRecCtl.push_rows(b_rows(["id", "parent_id", "label"], [[sql.int(1i64), sql.int(1i64), sql.text("x")]]))
+        BRecCtl.push_query_err(sql.Error.Busy)
+        let err = (try sql.load_many_chunked<BItem, i64>(
+            "items",
+            "parent_id",
+            [1i64, 2i64, 3i64],
+            2u64,
+            |r: BItem| -> i64 { r.parent_id },
+        )).err()
+        assert err == Option.Some(sql.Error.Busy)
+        assert BRecCtl.calls().len() == 3u64
+    }
+
+    // key_of custom error propagates cleanly.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        BRecCtl.push_rows(b_rows(["id", "parent_id", "label"], [[sql.int(1i64), sql.int(1i64), sql.text("x")]]))
+        let aborted: bool = try {
+            let _ = sql.load_many<BItem, i64>("items", "parent_id", [1i64], |_r: BItem| -> i64 {
+                fail BAppErr.Abort
+            })?
+            false
+        } catch {
+            BAppErr.Abort => true,
+            _ => ?,
+        }
+        assert aborted
+    }
+}
+
+test "sql.insert_many validates inputs, formats SQLite and Postgres tuples, and chunks atomically" {
+    let empty_rows: Vec<BDraft> = []
+    let empty_cols: Vec<str> = []
+
+    // Empty rows -> 0 changes, 0 Db calls; bad identifiers / empty cols / bad max_binds rejected even when empty.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        assert sql.insert_many<BDraft>("items", ["name", "prio"], empty_rows, |_it: BDraft, mut _out: Vec<sql.Val>| {})? == 0i64
+        assert (try sql.insert_many<BDraft>("bad table", ["name"], empty_rows, |_it: BDraft, mut _out: Vec<sql.Val>| {})).err() == Option.Some(sql.Error.Usage)
+        assert (try sql.insert_many<BDraft>("", ["name"], empty_rows, |_it: BDraft, mut _out: Vec<sql.Val>| {})).err() == Option.Some(sql.Error.Usage)
+        assert (try sql.insert_many<BDraft>("items", empty_cols, empty_rows, |_it: BDraft, mut _out: Vec<sql.Val>| {})).err() == Option.Some(sql.Error.Usage)
+        assert (try sql.insert_many<BDraft>("items", ["name", "bad-col"], empty_rows, |_it: BDraft, mut _out: Vec<sql.Val>| {})).err() == Option.Some(sql.Error.Usage)
+        assert (try sql.insert_many_chunked<BDraft>("items", ["name"], empty_rows, 0u64, |_it: BDraft, mut _out: Vec<sql.Val>| {})).err() == Option.Some(sql.Error.Usage)
+        assert (try sql.insert_many_chunked<BDraft>("items", ["name", "prio"], empty_rows, 1u64, |_it: BDraft, mut _out: Vec<sql.Val>| {})).err() == Option.Some(sql.Error.Usage)
+        assert BRecCtl.calls().len() == 0u64
+    }
+
+    let two: Vec<BDraft> = [
+        BDraft { name: "a", prio: 1i64 },
+        BDraft { name: "b", prio: 2i64 },
+    ]
+
+    // Wrong row width (too few and too many) -> sql.Error.Usage without executing.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        let too_few = (try sql.insert_many<BDraft>("items", ["name", "prio"], two, |it: BDraft, mut out: Vec<sql.Val>| {
+            out.push(sql.text(it.name))
+        })).err()
+        assert too_few == Option.Some(sql.Error.Usage)
+
+        let too_many = (try sql.insert_many<BDraft>("items", ["name", "prio"], two, |it: BDraft, mut out: Vec<sql.Val>| {
+            out.push(sql.text(it.name))
+            out.push(sql.int(it.prio))
+            out.push(sql.null())
+        })).err()
+        assert too_many == Option.Some(sql.Error.Usage)
+        // Only Dialect calls, zero Exec/Begin/Rollback calls.
+        let calls = BRecCtl.calls()
+        assert calls.len() == 2u64
+        assert calls[0u64] is BCall.Dialect
+        assert calls[1u64] is BCall.Dialect
+    }
+
+    // Single chunk on SQLite: exact (?, ?), (?, ?) via single Db.exec (no transaction wrapper).
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        BRecCtl.push_exec(2i64)
+        let n = sql.insert_many<BDraft>("items", ["name", "prio"], two, |it: BDraft, mut out: Vec<sql.Val>| {
+            out.push(sql.text(it.name))
+            out.push(sql.int(it.prio))
+        })?
+        assert n == 2i64
+        let calls = BRecCtl.calls()
+        assert calls.len() == 2u64
+        assert match calls[1u64] {
+            BCall.Exec { s, params } => {
+                s == r#"INSERT INTO "items" ("name", "prio") VALUES (?, ?), (?, ?)"#
+                    && params == [sql.text("a"), sql.int(1i64), sql.text("b"), sql.int(2i64)]
+            },
+            _ => false,
+        }
+    }
+
+    // Single chunk on Postgres: exact ($1, $2), ($3, $4).
+    provide { BRecDb(sql.Dialect.Postgres) } {
+        BRecCtl.push_exec(2i64)
+        let n = sql.insert_many<BDraft>("items", ["name", "prio"], two, |it: BDraft, mut out: Vec<sql.Val>| {
+            out.push(sql.text(it.name))
+            out.push(sql.int(it.prio))
+        })?
+        assert n == 2i64
+        let calls = BRecCtl.calls()
+        assert calls.len() == 2u64
+        assert match calls[1u64] {
+            BCall.Exec { s, params } => {
+                s == r#"INSERT INTO "items" ("name", "prio") VALUES ($1, $2), ($3, $4)"#
+                    && params == [sql.text("a"), sql.int(1i64), sql.text("b"), sql.int(2i64)]
+            },
+            _ => false,
+        }
+    }
+
+    let five: Vec<BDraft> = [
+        BDraft { name: "r1", prio: 1i64 },
+        BDraft { name: "r2", prio: 2i64 },
+        BDraft { name: "r3", prio: 3i64 },
+        BDraft { name: "r4", prio: 4i64 },
+        BDraft { name: "r5", prio: 5i64 },
+    ]
+
+    // Multi-chunk commit (max_binds = 5, 2 cols -> 2 rows/chunk -> chunks 2, 2, 1) wrapped in TxMode.Immediate.
+    provide { BRecDb(sql.Dialect.Postgres) } {
+        BRecCtl.push_exec(2i64)
+        BRecCtl.push_exec(2i64)
+        BRecCtl.push_exec(1i64)
+        let n = sql.insert_many_chunked<BDraft>("items", ["name", "prio"], five, 5u64, |it: BDraft, mut out: Vec<sql.Val>| {
+            out.push(sql.text(it.name))
+            out.push(sql.int(it.prio))
+        })?
+        assert n == 5i64
+        let calls = BRecCtl.calls()
+        assert calls.len() == 6u64
+        assert calls[1u64] is BCall.Begin { mode: sql.TxMode.Immediate }
+        assert match calls[2u64] {
+            BCall.TxExec { tx_id, s, params } => {
+                tx_id == 41u64
+                    && s == r#"INSERT INTO "items" ("name", "prio") VALUES ($1, $2), ($3, $4)"#
+                    && params.len() == 4u64
+            },
+            _ => false,
+        }
+        assert match calls[3u64] {
+            BCall.TxExec { tx_id, s, params } => {
+                tx_id == 41u64
+                    && s == r#"INSERT INTO "items" ("name", "prio") VALUES ($1, $2), ($3, $4)"#
+                    && params.len() == 4u64
+            },
+            _ => false,
+        }
+        assert match calls[4u64] {
+            BCall.TxExec { tx_id, s, params } => {
+                tx_id == 41u64
+                    && s == r#"INSERT INTO "items" ("name", "prio") VALUES ($1, $2)"#
+                    && params == [sql.text("r5"), sql.int(5i64)]
+            },
+            _ => false,
+        }
+        assert calls[5u64] is BCall.Commit { tx_id: 41u64 }
+    }
+
+    // Multi-chunk DB failure on chunk 2 rolls back and preserves primary error even if rollback fails.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        BRecCtl.push_exec(2i64)
+        BRecCtl.push_exec_err(sql.Error.UniqueViolation)
+        BRecCtl.set_rollback_err(sql.Error.Connection)
+        let err = (try sql.insert_many_chunked<BDraft>("items", ["name", "prio"], five, 4u64, |it: BDraft, mut out: Vec<sql.Val>| {
+            out.push(sql.text(it.name))
+            out.push(sql.int(it.prio))
+        })).err()
+        assert err == Option.Some(sql.Error.UniqueViolation)
+        let calls = BRecCtl.calls()
+        assert calls.len() == 5u64
+        assert calls[1u64] is BCall.Begin { mode: sql.TxMode.Immediate }
+        assert calls[4u64] is BCall.Rollback { tx_id: 41u64 }
+    }
+
+    // Multi-chunk encode width mismatch on chunk 2 rolls back.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        BRecCtl.push_exec(2i64)
+        let err = (try sql.insert_many_chunked<BDraft>("items", ["name", "prio"], five, 4u64, |it: BDraft, mut out: Vec<sql.Val>| {
+            out.push(sql.text(it.name))
+            if it.prio != 3i64 { out.push(sql.int(it.prio)) }
+        })).err()
+        assert err == Option.Some(sql.Error.Usage)
+        let calls = BRecCtl.calls()
+        assert calls.len() == 4u64
+        assert calls[3u64] is BCall.Rollback { tx_id: 41u64 }
+    }
+
+    // Multi-chunk commit failure triggers rollback and preserves commit error.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        BRecCtl.push_exec(1i64)
+        BRecCtl.push_exec(1i64)
+        BRecCtl.set_commit_err(sql.Error.Busy)
+        let err = (try sql.insert_many_chunked<BDraft>("items", ["name", "prio"], two, 2u64, |it: BDraft, mut out: Vec<sql.Val>| {
+            out.push(sql.text(it.name))
+            out.push(sql.int(it.prio))
+        })).err()
+        assert err == Option.Some(sql.Error.Busy)
+        let calls = BRecCtl.calls()
+        assert calls.len() == 6u64
+        assert calls[4u64] is BCall.Commit { tx_id: 41u64 }
+        assert calls[5u64] is BCall.Rollback { tx_id: 41u64 }
+    }
+
+    // Multi-chunk custom error from encode rolls back and preserves custom error.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        BRecCtl.push_exec(1i64)
+        let aborted: bool = try {
+            let _ = sql.insert_many_chunked<BDraft>("items", ["name", "prio"], two, 2u64, |it: BDraft, mut out: Vec<sql.Val>| {
+                if it.prio == 2i64 { fail BAppErr.Abort }
+                out.push(sql.text(it.name))
+                out.push(sql.int(it.prio))
+            })?
+            false
+        } catch {
+            BAppErr.Abort => true,
+            _ => ?,
+        }
+        assert aborted
+        let calls = BRecCtl.calls()
+        assert calls.len() == 4u64
+        assert calls[3u64] is BCall.Rollback { tx_id: 41u64 }
+    }
+
+    // Multi-chunk insert inside provide { sql.InTx(tid) } creates and releases a nested savepoint.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        BRecCtl.push_exec(0i64) // SAVEPOINT sp_1
+        BRecCtl.push_exec(1i64) // chunk 1
+        BRecCtl.push_exec(1i64) // chunk 2
+        BRecCtl.push_exec(0i64) // RELEASE SAVEPOINT sp_1
+        let n = sql.tx(|mut t: sql.Tx| -> i64 {
+            let tid: u64 = t.id()
+            provide { sql.InTx(tid) } {
+                b_insert_in_tx(two)?
+            }
+        })?
+        assert n == 2i64
+        let calls = BRecCtl.calls()
+        let saw_sp: bool = false
+        let saw_rel: bool = false
+        for i in 0u64..calls.len() {
+            match calls[i] {
+                BCall.TxExec { s, .. } => {
+                    if s == "SAVEPOINT sp_1" { saw_sp = true }
+                    if s == "RELEASE SAVEPOINT sp_1" { saw_rel = true }
+                },
+                _ => (),
+            }
+        }
+        assert saw_sp && saw_rel
+    }
+
+    // Fallible ToVal.to_val inside encode propagates sql.Error.Usage without executing.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        let big: Vec<u64> = [1u64, std.u64.MAX]
+        let err = (try sql.insert_many("items", ["v"], big, |v, mut out| {
+            out.push(sql.ToVal.to_val(v)?)
+        })).err()
+        assert err == Option.Some(sql.Error.Usage)
+        assert BRecCtl.calls().len() == 1u64
+    }
+
+    // cols.len() exceeding SQLite's max_bind_params fails Usage before invoking encode
+    // (valid-width encoder ensures width rejection cannot satisfy the assertion).
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        let wide_len: u64 = sql.Dialect.Sqlite.caps().max_bind_params + 1u64
+        let wide: Vec<str> = Vec.with_capacity<str>(wide_len)
+        for _ in 0u64..wide_len { wide.push("a") }
+        let one: Vec<i64> = [1i64]
+        let encode_calls: u64 = 0u64
+        assert (try sql.insert_many("items", wide.view_of(), one, |_v, mut out| {
+            encode_calls += 1u64
+            for _ in 0u64..wide_len { out.push(sql.int(0i64)) }
+        })).err() == Option.Some(sql.Error.Usage)
+        assert (try sql.insert_many_chunked("items", wide.view_of(), one, 100_000u64, |_v, mut out| {
+            encode_calls += 1u64
+            for _ in 0u64..wide_len { out.push(sql.int(0i64)) }
+        })).err() == Option.Some(sql.Error.Usage)
+        assert encode_calls == 0u64
+        let calls = BRecCtl.calls()
+        assert calls.len() == 2u64 && calls[0u64] is BCall.Dialect && calls[1u64] is BCall.Dialect
+    }
+
+    // InTx savepoint rolls back when a chunk fails inside an enclosing transaction.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        BRecCtl.push_exec(0i64) // SAVEPOINT sp_1
+        BRecCtl.push_exec(1i64) // chunk 1
+        BRecCtl.push_exec_err(sql.Error.Constraint) // chunk 2
+        BRecCtl.push_exec(0i64) // ROLLBACK TO SAVEPOINT sp_1
+        BRecCtl.push_exec(0i64) // RELEASE SAVEPOINT sp_1
+        let err = (try sql.tx(|mut t: sql.Tx| -> i64 {
+            let tid: u64 = t.id()
+            provide { sql.InTx(tid) } {
+                b_insert_in_tx(two)?
+            }
+        })).err()
+        assert err == Option.Some(sql.Error.Constraint)
+        let calls = BRecCtl.calls()
+        let saw_rb_sp: bool = false
+        for i in 0u64..calls.len() {
+            match calls[i] {
+                BCall.TxExec { s, .. } => {
+                    if s == "ROLLBACK TO SAVEPOINT sp_1" { saw_rb_sp = true }
+                },
+                _ => (),
+            }
+        }
+        assert saw_rb_sp
+    }
+}
+test "sql.load_many honors exact max_binds boundaries and SQLite token-budget chunking" {
+    // Exact max_binds (3) -> 1 query; exact 2 * max_binds (6) -> 2 queries of 3.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        let _ = sql.load_many_chunked<BItem, i64>("items", "parent_id", b_seq_ids(3u64).view_of(), 3u64, |r: BItem| -> i64 { r.parent_id })?
+        let calls = BRecCtl.calls()
+        assert b_query_param_lens(calls.view_of()) == [3u64]
+    }
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        let _ = sql.load_many_chunked<BItem, i64>("items", "parent_id", b_seq_ids(6u64).view_of(), 3u64, |r: BItem| -> i64 { r.parent_id })?
+        let calls = BRecCtl.calls()
+        assert b_query_param_lens(calls.view_of()) == [3u64, 3u64]
+    }
+    provide { BRecDb(sql.Dialect.Postgres) } {
+        let _ = sql.load_many_chunked<BItem, i64>("items", "parent_id", b_seq_ids(6u64).view_of(), 3u64, |r: BItem| -> i64 { r.parent_id })?
+        let calls = BRecCtl.calls()
+        assert b_query_param_lens(calls.view_of()) == [3u64, 3u64]
+        assert match calls[1u64] {
+            BCall.Query { s, .. } => s == r#"SELECT "id", "parent_id", "label" FROM "items" WHERE "parent_id" IN ($1, $2, $3)"#,
+            _ => false,
+        }
+        assert match calls[2u64] {
+            BCall.Query { s, .. } => s == r#"SELECT "id", "parent_id", "label" FROM "items" WHERE "parent_id" IN ($1, $2, $3)"#,
+            _ => false,
+        }
+    }
+
+    // SQLite default cap for 3-column BItem: 14,000 -> 1 chunk, 14,001 -> 2 chunks (14,000 + 1).
+    let ids_exact = b_seq_ids(14_000u64)
+    let ids_over = b_seq_ids(14_001u64)
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        let _ = sql.load_many<BItem, i64>("items", "parent_id", ids_exact.view_of(), |r: BItem| -> i64 { r.parent_id })?
+        let calls = BRecCtl.calls()
+        assert b_query_param_lens(calls.view_of()) == [14_000u64]
+    }
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        let _ = sql.load_many<BItem, i64>("items", "parent_id", ids_over.view_of(), |r: BItem| -> i64 { r.parent_id })?
+        let calls = BRecCtl.calls()
+        assert b_query_param_lens(calls.view_of()) == [14_000u64, 1u64]
+    }
+    // load_many_chunked on SQLite clamps caller max_binds above 14,000 down to 14,000.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        let _ = sql.load_many_chunked<BItem, i64>("items", "parent_id", ids_over.view_of(), 30_000u64, |r: BItem| -> i64 { r.parent_id })?
+        let calls = BRecCtl.calls()
+        assert b_query_param_lens(calls.view_of()) == [14_000u64, 1u64]
+    }
+    // Wide SQLite projection (10,000 cols): (32,000 - 20,008) / 2 = 5,996 IDs per chunk.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        let _ = sql.load_many<BWideRow, i64>("items", "parent_id", b_seq_ids(6_000u64).view_of(), |_r: BWideRow| -> i64 { 0i64 })?
+        let calls = BRecCtl.calls()
+        assert b_query_param_lens(calls.view_of()) == [5_996u64, 4u64]
+    }
+}
+
+test "sql.load_many and sql.insert_many format MySQL backticks and DuckDB dollar placeholders" {
+    let two: Vec<BDraft> = [
+        BDraft { name: "a", prio: 1i64 },
+        BDraft { name: "b", prio: 2i64 },
+    ]
+
+    // MySQL: backtick-quoted identifiers and ? placeholders.
+    provide { BRecDb(sql.Dialect.Mysql) } {
+        let _ = sql.load_many<BItem, i64>("items", "parent_id", [10i64, 20i64], |r: BItem| -> i64 { r.parent_id })?
+        let _ = sql.load_many_chunked<BItem, i64>("items", "parent_id", [10i64, 20i64, 30i64], 2u64, |r: BItem| -> i64 { r.parent_id })?
+        BRecCtl.push_exec(2i64)
+        assert sql.insert_many<BDraft>("items", ["name", "prio"], two, |it: BDraft, mut out: Vec<sql.Val>| {
+            out.push(sql.text(it.name))
+            out.push(sql.int(it.prio))
+        })? == 2i64
+        BRecCtl.push_exec(1i64)
+        BRecCtl.push_exec(1i64)
+        assert sql.insert_many_chunked<BDraft>("items", ["name", "prio"], two, 2u64, |it: BDraft, mut out: Vec<sql.Val>| {
+            out.push(sql.text(it.name))
+            out.push(sql.int(it.prio))
+        })? == 2i64
+        let calls = BRecCtl.calls()
+        assert match calls[1u64] {
+            BCall.Query { s, params } => {
+                s == "SELECT `id`, `parent_id`, `label` FROM `items` WHERE `parent_id` IN (?, ?)"
+                    && params == [sql.int(10i64), sql.int(20i64)]
+            },
+            _ => false,
+        }
+        assert match calls[3u64] {
+            BCall.Query { s, params } => {
+                s == "SELECT `id`, `parent_id`, `label` FROM `items` WHERE `parent_id` IN (?, ?)"
+                    && params == [sql.int(10i64), sql.int(20i64)]
+            },
+            _ => false,
+        }
+        assert match calls[4u64] {
+            BCall.Query { s, params } => {
+                s == "SELECT `id`, `parent_id`, `label` FROM `items` WHERE `parent_id` IN (?)"
+                    && params == [sql.int(30i64)]
+            },
+            _ => false,
+        }
+        assert match calls[6u64] {
+            BCall.Exec { s, params } => {
+                s == "INSERT INTO `items` (`name`, `prio`) VALUES (?, ?), (?, ?)"
+                    && params == [sql.text("a"), sql.int(1i64), sql.text("b"), sql.int(2i64)]
+            },
+            _ => false,
+        }
+        assert match calls[9u64] {
+            BCall.TxExec { s, .. } => s == "INSERT INTO `items` (`name`, `prio`) VALUES (?, ?)",
+            _ => false,
+        }
+        assert match calls[10u64] {
+            BCall.TxExec { s, .. } => s == "INSERT INTO `items` (`name`, `prio`) VALUES (?, ?)",
+            _ => false,
+        }
+    }
+
+    // DuckDB: double-quoted identifiers and $1, $2, ... placeholders.
+    provide { BRecDb(sql.Dialect.Duckdb) } {
+        let _ = sql.load_many<BItem, i64>("items", "parent_id", [10i64, 20i64], |r: BItem| -> i64 { r.parent_id })?
+        BRecCtl.push_exec(2i64)
+        assert sql.insert_many<BDraft>("items", ["name", "prio"], two, |it: BDraft, mut out: Vec<sql.Val>| {
+            out.push(sql.text(it.name))
+            out.push(sql.int(it.prio))
+        })? == 2i64
+        BRecCtl.push_exec(1i64)
+        BRecCtl.push_exec(1i64)
+        assert sql.insert_many_chunked<BDraft>("items", ["name", "prio"], two, 2u64, |it: BDraft, mut out: Vec<sql.Val>| {
+            out.push(sql.text(it.name))
+            out.push(sql.int(it.prio))
+        })? == 2i64
+        let calls = BRecCtl.calls()
+        assert match calls[1u64] {
+            BCall.Query { s, params } => {
+                s == r#"SELECT "id", "parent_id", "label" FROM "items" WHERE "parent_id" IN ($1, $2)"#
+                    && params == [sql.int(10i64), sql.int(20i64)]
+            },
+            _ => false,
+        }
+        assert match calls[3u64] {
+            BCall.Exec { s, params } => {
+                s == r#"INSERT INTO "items" ("name", "prio") VALUES ($1, $2), ($3, $4)"#
+                    && params == [sql.text("a"), sql.int(1i64), sql.text("b"), sql.int(2i64)]
+            },
+            _ => false,
+        }
+        assert match calls[6u64] {
+            BCall.TxExec { s, .. } => s == r#"INSERT INTO "items" ("name", "prio") VALUES ($1, $2)"#,
+            _ => false,
+        }
+        assert match calls[7u64] {
+            BCall.TxExec { s, .. } => s == r#"INSERT INTO "items" ("name", "prio") VALUES ($1, $2)"#,
+            _ => false,
+        }
+    }
+}
+
+test "sql.column and sql.each forward effective stmt_id for static, Always, Never, and dynamic queries" {
+    // Static-shape Query auto-hashes to its deterministic wyhash stmt_id.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        BRecCtl.push_rows(b_rows(["id"], [[sql.int(1i64)]]))
+        let got: Vec<i64> = sql.column<i64>(b_query_sel("SELECT id FROM t"))?
+        assert got == [1i64]
+        let ids = BRecCtl.stmt_ids()
+        assert ids.len() == 1u64
+        assert ids[0u64] == blk_want_stmt_id("SELECT id FROM t")
+    }
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        BRecCtl.push_rows(b_rows(["id", "parent_id", "label"], []))
+        sql.each<BItem>(b_query_sel("SELECT * FROM items"), |move _row: BItem| -> sql.Step {
+            sql.Step.Continue
+        })?
+        let ids = BRecCtl.stmt_ids()
+        assert ids.len() == 1u64
+        assert ids[0u64] == blk_want_stmt_id("SELECT * FROM items")
+    }
+
+    // PrepareMode.Never forces stmt_id == 0 even for static-shape queries.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        BRecCtl.push_rows(b_rows(["id"], [[sql.int(1i64)]]))
+        let _ = sql.column<i64>(b_query_sel("SELECT id FROM t").with_prepare(sql.PrepareMode.Never))?
+        let ids = BRecCtl.stmt_ids()
+        assert ids.len() == 1u64
+        assert ids[0u64] == 0u64
+    }
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        BRecCtl.push_rows(b_rows([], []))
+        sql.each<BItem>(b_query_sel("SELECT * FROM items").with_prepare(sql.PrepareMode.Never), |move _row: BItem| -> sql.Step {
+            sql.Step.Continue
+        })?
+        let ids = BRecCtl.stmt_ids()
+        assert ids.len() == 1u64
+        assert ids[0u64] == 0u64
+    }
+
+    // Dynamic-shape Query (push_ident) stays uncached under PrepareMode.Auto with stmt_id == 0.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        let b = sql.begin(0u64, 0u64)
+        b.lit("SELECT id FROM ")
+        b.push_ident("t")
+        let q = b.finish()
+        BRecCtl.push_rows(b_rows(["id"], [[sql.int(1i64)]]))
+        let _ = sql.column<i64>(q)?
+        let ids = BRecCtl.stmt_ids()
+        assert ids.len() == 1u64
+        assert ids[0u64] == 0u64
+    }
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        let b = sql.begin(0u64, 0u64)
+        b.lit("SELECT * FROM ")
+        b.push_ident("items")
+        let q = b.finish()
+        BRecCtl.push_rows(b_rows([], []))
+        sql.each<BItem>(q, |move _row: BItem| -> sql.Step {
+            sql.Step.Continue
+        })?
+        let ids = BRecCtl.stmt_ids()
+        assert ids.len() == 1u64
+        assert ids[0u64] == 0u64
+    }
+
+    // PrepareMode.Always caches even dynamic-shape queries.
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        let b = sql.begin(0u64, 0u64)
+        b.lit("SELECT id FROM ")
+        b.push_ident("t")
+        let q = b.finish().with_prepare(sql.PrepareMode.Always)
+        BRecCtl.push_rows(b_rows(["id"], [[sql.int(1i64)]]))
+        let _ = sql.column<i64>(q)?
+        let ids = BRecCtl.stmt_ids()
+        assert ids.len() == 1u64
+        assert ids[0u64] == blk_want_stmt_id("SELECT id FROM \"t\"")
+    }
+    provide { BRecDb(sql.Dialect.Sqlite) } {
+        let b = sql.begin(0u64, 0u64)
+        b.lit("SELECT * FROM ")
+        b.push_ident("items")
+        let q = b.finish().with_prepare(sql.PrepareMode.Always)
+        BRecCtl.push_rows(b_rows([], []))
+        sql.each<BItem>(q, |move _row: BItem| -> sql.Step {
+            sql.Step.Continue
+        })?
+        let ids = BRecCtl.stmt_ids()
+        assert ids.len() == 1u64
+        assert ids[0u64] == blk_want_stmt_id("SELECT * FROM \"items\"")
+    }
+}
+
+priv fn b_sip_key_a() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8,
+        0x09u8, 0x0au8, 0x0bu8, 0x0cu8, 0x0du8, 0x0eu8, 0x0fu8, 0x10u8,
+    ])
+}
+
+priv fn b_sip_key_b() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x10u8, 0x32u8, 0x54u8, 0x76u8, 0x98u8, 0xbau8, 0xdcu8, 0xfeu8,
+        0xefu8, 0xcdu8, 0xabu8, 0x89u8, 0x67u8, 0x45u8, 0x23u8, 0x01u8,
+    ])
+}
+
+test "sql.load_many_with_key and load_many_chunked_with_key work across distinct SipKeys" {
+    let keys: [std.crypto.SipKey; 2] = [b_sip_key_a(), b_sip_key_b()]
+    for ki in 0u64..2u64 {
+        let key: std.crypto.SipKey = keys[ki]
+
+        // Empty ids -> empty SecureMap with 0 Db calls; invalid args and max_binds == 0 fail closed.
+        provide { BRecDb(sql.Dialect.Sqlite) } {
+            let empty: Vec<i64> = []
+            let got: std.SecureMap<i64, Vec<BItem>> = sql.load_many_with_key<BItem, i64>(
+                "items",
+                "parent_id",
+                empty,
+                key,
+                |r: BItem| -> i64 { r.parent_id },
+            )?
+            assert got.is_empty() && got.len() == 0u64
+            let got_chunked: std.SecureMap<i64, Vec<BItem>> = sql.load_many_chunked_with_key<BItem, i64>(
+                "items",
+                "parent_id",
+                empty,
+                2u64,
+                key,
+                |r: BItem| -> i64 { r.parent_id },
+            )?
+            assert got_chunked.is_empty() && got_chunked.len() == 0u64
+            assert (try sql.load_many_chunked_with_key<BItem, i64>(
+                "items",
+                "parent_id",
+                empty,
+                0u64,
+                key,
+                |r: BItem| -> i64 { r.parent_id },
+            )).err() == Option.Some(sql.Error.Usage)
+            assert (try sql.load_many_chunked_with_key<BItem, i64>(
+                "items",
+                "parent_id",
+                [1i64],
+                0u64,
+                key,
+                |r: BItem| -> i64 { r.parent_id },
+            )).err() == Option.Some(sql.Error.Usage)
+            assert (try sql.load_many_with_key<BItem, i64>(
+                "items; DROP TABLE x",
+                "parent_id",
+                empty,
+                key,
+                |r: BItem| -> i64 { r.parent_id },
+            )).err() == Option.Some(sql.Error.Usage)
+            assert BRecCtl.calls().len() == 0u64
+        }
+
+        // Duplicate ids deduplicated in first-seen order; multiple rows per key stay ordered.
+        provide { BRecDb(sql.Dialect.Sqlite) } {
+            BRecCtl.push_rows(b_rows(
+                ["id", "parent_id", "label"],
+                [
+                    [sql.int(1i64), sql.int(10i64), sql.text("p10-first")],
+                    [sql.int(2i64), sql.int(30i64), sql.text("p30-only")],
+                    [sql.int(3i64), sql.int(10i64), sql.text("p10-second")],
+                    [sql.int(4i64), sql.int(10i64), sql.text("p10-third")],
+                ],
+            ))
+            let grouped: std.SecureMap<i64, Vec<BItem>> = sql.load_many_with_key<BItem, i64>(
+                "items",
+                "parent_id",
+                [10i64, 20i64, 10i64, 30i64, 20i64],
+                key,
+                |r: BItem| -> i64 { r.parent_id },
+            )?
+            assert grouped.len() == 2u64
+            assert !grouped.contains(20i64)
+            assert grouped.get_cloned(10i64) == Option.Some([
+                BItem { id: 1i64, parent_id: 10i64, label: "p10-first" },
+                BItem { id: 3i64, parent_id: 10i64, label: "p10-second" },
+                BItem { id: 4i64, parent_id: 10i64, label: "p10-third" },
+            ])
+            assert grouped.get_cloned(30i64) == Option.Some([
+                BItem { id: 2i64, parent_id: 30i64, label: "p30-only" },
+            ])
+            let calls = BRecCtl.calls()
+            assert calls.len() == 2u64
+            assert match calls[1u64] {
+                BCall.Query { s, params } => {
+                    s == r#"SELECT "id", "parent_id", "label" FROM "items" WHERE "parent_id" IN (?, ?, ?)"#
+                        && params == [sql.int(10i64), sql.int(20i64), sql.int(30i64)]
+                },
+                _ => false,
+            }
+        }
+
+        // Chunking with max_binds = 2 on owned str keys preserves dedup and cross-chunk grouping order.
+        provide { BRecDb(sql.Dialect.Postgres) } {
+            BRecCtl.push_rows(b_rows(["slug", "note"], [[sql.text("a"), sql.text("1")]]))
+            BRecCtl.push_rows(b_rows(
+                ["slug", "note"],
+                [
+                    [sql.text("c"), sql.text("2")],
+                    [sql.text("a"), sql.text("3")],
+                ],
+            ))
+            let grouped: std.SecureMap<str, Vec<BTag>> = sql.load_many_chunked_with_key<BTag, str>(
+                "tags",
+                "slug",
+                ["a", "b", "a", "c", "b"],
+                2u64,
+                key,
+                |t: BTag| -> str { t.slug.clone() },
+            )?
+            assert grouped.len() == 2u64
+            assert !grouped.contains_str("b")
+            assert grouped.get_cloned("a") == Option.Some([
+                BTag { slug: "a", note: "1" },
+                BTag { slug: "a", note: "3" },
+            ])
+            assert grouped.get_cloned("c") == Option.Some([
+                BTag { slug: "c", note: "2" },
+            ])
+            let calls = BRecCtl.calls()
+            assert calls.len() == 3u64
+            assert match calls[1u64] {
+                BCall.Query { s, params } => {
+                    s == r#"SELECT "slug", "note" FROM "tags" WHERE "slug" IN ($1, $2)"#
+                        && params == [sql.text("a"), sql.text("b")]
+                },
+                _ => false,
+            }
+            assert match calls[2u64] {
+                BCall.Query { s, params } => {
+                    s == r#"SELECT "slug", "note" FROM "tags" WHERE "slug" IN ($1)"#
+                        && params == [sql.text("c")]
+                },
+                _ => false,
+            }
+        }
+    }
+}

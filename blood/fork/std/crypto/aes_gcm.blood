@@ -1,0 +1,1652 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// AES-128-GCM and AES-256-GCM authenticated encryption (NIST SP 800-38D, RFC 5116 §5.1/§5.2)
+/// with 96-bit nonces and 128-bit authentication tags.
+///
+/// Zero hidden heap allocations (outputs append into the caller's `std.bytes.Bytes`). On targets
+/// with AES instructions (AES-NI, ARMv8 AES) `try_crypto_aes_ctr_xor` encrypts counter blocks
+/// straight into `out`, and with carry-less multiply (PCLMULQDQ, PMULL) `try_crypto_ghash_blocks`
+/// computes GHASH; each falls back on its own to the pure-Blood path below when the target lacks
+/// it (and always in the BIR VM).
+///
+/// The pure-Blood path is bit-sliced AES-128/256 (`aes.blood`, Boyar-Peralta S-box circuit with
+/// no S-box memory lookups or T-tables, including in the key schedule). GHASH runs directly in
+/// SP 800-38D §6.3 big-endian bit order (`x^128 = 1 + x + x^2 + x^7`) using constant-time
+/// in-register SIMD nibble-LUT `swizzle` (`vpshufb` / `tbl`) with 1/4/8-way aggregation and no
+/// secret-indexed memory lookups (note: on targets lacking constant-time hardware byte-shuffle
+/// instructions, LLVM lowering of `swizzle` may vary by backend). Tag verification delegates to
+/// [[ct_eq]] before any plaintext is appended.
+///
+/// Explicit stack byte buffers holding round keys, expanded bit-planes, GHASH nibble tables and
+/// accumulators, keystream batches and partial blocks, `E_K(J0)`, reduction scratch, and expected
+/// tags are wiped with
+/// `std.mem.volatile_zero` on every exit path (including error paths via `defer`). Clearing SSA
+/// `simd<u8, 16>` values, CPU registers, LLVM backend spill slots, and unoptimized
+/// (`--dev` / `-O0`) copy temporaries is best-effort.
+///
+/// Tests: `aes_gcm_tests.blood`, `pkg/tls/aes_tests.blood`, `pkg/tls/aes_gcm_tests.blood`.
+namespace std.crypto;
+
+/// Maximum NIST SP 800-38D §5.2.1.1 plaintext/ciphertext length: `2^36 - 32` bytes
+/// (`2^32 - 2` 16-byte blocks; counter 1 is reserved for `J0`, counters `2..=2^32 - 1` encrypt).
+pub const AES_GCM_MAX_LEN: u64 = (1u64 << 36) - 32
+
+/// Maximum NIST SP 800-38D §5.2.1.1 AAD byte length: `2^61 - 1` bytes (`2^64 - 8` bits, so
+/// `aad.len << 3` never overflows `u64`).
+pub const AES_GCM_MAX_AAD: u64 = std.u64.MAX >> 3
+
+priv const GCM_NIB_B0: [u8; 16] = [
+    0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70,
+    0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0,
+]
+
+priv const GCM_SH1_32: [u8; 32] = [
+    0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+    0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+]
+
+priv const GCM_TOP1_32: [u8; 32] = [
+    15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+]
+
+priv const GCM_ZERO80: [u8; 80] = [0u8; 80]
+
+/// Byte length of the precomputed hardware GHASH table: raw SP 800-38D big-endian `H` in `0..16`
+/// followed by 16 Gueron-Kounavis reflected powers `H^1..H^16` in `16..272`.
+priv const GCM_GHASH_TABLE_LEN: u64 = 272u64
+
+/// Typed container for `AesGcmKey`'s GHASH subkey `H` (`bytes[0..16]`) and optional precomputed
+/// hardware powers `H^1..H^16` (`bytes[16..272]`, each two little-endian `u64` lanes matching
+/// `try_crypto_ghash_blocks`'s 272-byte layout). Intentionally non-`Copy`; zeroed by
+/// [[AesGcmKey.wipe]].
+priv struct GhashTable {
+    priv bytes: [u8; 272]
+}
+
+/// Constant-time 4-byte-parallel AES SubWord using the Boyar-Peralta depth-16 circuit
+/// (IACR 2011/332) over 8 `simd<u32, 4>` bit-planes (bits 0, 8, 16, 24 of lane 0; SSE2/AVX2
+/// 3-address `vpxor`/`vpand` with zero branches, lookups, or `swizzle`).
+@overflow(wrap)
+priv fn gcm_subword(x: u32) -> u32 {
+    let xv = std.simd.u32x4.splat(x)
+    let m = std.simd.u32x4.splat(0x0101_0101u32)
+    let x0 = (xv >> std.simd.u32x4.splat(7)) & m; let x1 = (xv >> std.simd.u32x4.splat(6)) & m
+    let x2 = (xv >> std.simd.u32x4.splat(5)) & m; let x3 = (xv >> std.simd.u32x4.splat(4)) & m
+    let x4 = (xv >> std.simd.u32x4.splat(3)) & m; let x5 = (xv >> std.simd.u32x4.splat(2)) & m
+    let x6 = (xv >> std.simd.u32x4.splat(1)) & m; let x7 = xv & m
+    let y14 = x3 ^ x5; let y13 = x0 ^ x6; let y9 = x0 ^ x3; let y8 = x0 ^ x5
+    let t0 = x1 ^ x2; let y1 = t0 ^ x7; let y4 = y1 ^ x3; let y12 = y13 ^ y14
+    let y2 = y1 ^ x0; let y5 = y1 ^ x6; let y3 = y5 ^ y8; let t1 = x4 ^ y12
+    let y15 = t1 ^ x5; let y20 = t1 ^ x1; let y6 = y15 ^ x7; let y10 = y15 ^ t0
+    let y11 = y20 ^ y9; let y7 = x7 ^ y11; let y17 = y10 ^ y11; let y19 = y10 ^ y8
+    let y16 = t0 ^ y11; let y21 = y13 ^ y16; let y18 = x0 ^ y16
+    let t2 = y12 & y15; let t3 = y3 & y6; let t4 = t3 ^ t2; let t5 = y4 & x7
+    let t6 = t5 ^ t2; let t7 = y13 & y16; let t8 = y5 & y1; let t9 = t8 ^ t7
+    let t10 = y2 & y7; let t11 = t10 ^ t7; let t12 = y9 & y11; let t13 = y14 & y17
+    let t14 = t13 ^ t12; let t15 = y8 & y10; let t16 = t15 ^ t12; let t17 = t4 ^ t14
+    let t18 = t6 ^ t16; let t19 = t9 ^ t14; let t20 = t11 ^ t16; let t21 = t17 ^ y20
+    let t22 = t18 ^ y19; let t23 = t19 ^ y21; let t24 = t20 ^ y18; let t25 = t21 ^ t22
+    let t26 = t21 & t23; let t27 = t24 ^ t26; let t28 = t25 & t27; let t29 = t28 ^ t22
+    let t30 = t23 ^ t24; let t31 = t22 ^ t26; let t32 = t31 & t30; let t33 = t32 ^ t24
+    let t34 = t23 ^ t33; let t35 = t27 ^ t33; let t36 = t24 & t35; let t37 = t36 ^ t34
+    let t38 = t27 ^ t36; let t39 = t29 & t38; let t40 = t25 ^ t39; let t41 = t40 ^ t37
+    let t42 = t29 ^ t33; let t43 = t29 ^ t40; let t44 = t33 ^ t37; let t45 = t42 ^ t41
+    let z0 = t44 & y15; let z1 = t37 & y6; let z2 = t33 & x7; let z3 = t43 & y16
+    let z4 = t40 & y1; let z5 = t29 & y7; let z6 = t42 & y11; let z7 = t45 & y17
+    let z8 = t41 & y10; let z9 = t44 & y12; let z10 = t37 & y3; let z11 = t33 & y4
+    let z12 = t43 & y13; let z13 = t40 & y5; let z14 = t29 & y2; let z15 = t42 & y9
+    let z16 = t45 & y14; let z17 = t41 & y8
+    let t46 = z15 ^ z16; let t47 = z10 ^ z11; let t48 = z5 ^ z13; let t49 = z9 ^ z10
+    let t50 = z2 ^ z12; let t51 = z2 ^ z5; let t52 = z7 ^ z8; let t53 = z0 ^ z3
+    let t54 = z6 ^ z7; let t55 = z16 ^ z17; let t56 = z12 ^ t48; let t57 = t50 ^ t53
+    let t58 = z4 ^ t46; let t59 = z3 ^ t54; let t60 = t46 ^ t57; let t61 = z14 ^ t57
+    let t62 = t52 ^ t58; let t63 = t49 ^ t58; let t64 = z4 ^ t59; let t65 = t61 ^ t62
+    let t66 = z1 ^ t63; let t67 = t64 ^ t65
+    let s4 = t53 ^ t66
+    let r = (t48 ^ t60) | ((t56 ^ t62) << std.simd.u32x4.splat(1))
+        | ((t47 ^ t65) << std.simd.u32x4.splat(2)) | ((t51 ^ t66) << std.simd.u32x4.splat(3))
+        | (s4 << std.simd.u32x4.splat(4)) | ((t55 ^ t67) << std.simd.u32x4.splat(5))
+        | ((t64 ^ s4) << std.simd.u32x4.splat(6)) | ((t59 ^ t63) << std.simd.u32x4.splat(7))
+    std.simd.u32x4.lane(r, 0) ^ 0x6363_6363u32
+}
+
+/// Register-resident FIPS 197 §5.2 key expansion for AES-128 and AES-256 via [[gcm_subword]].
+/// Caller supplies zeroed `rk`; returns round count (`10` or `14`).
+priv fn gcm_expand_rk(key: [u8], mut rk: [u8; 240]) -> u64 requires key.len == 16 || key.len == 32 {
+    let w0 = std.bytes.load_u32_le(key, 0); let w1 = std.bytes.load_u32_le(key, 4)
+    let w2 = std.bytes.load_u32_le(key, 8); let w3 = std.bytes.load_u32_le(key, 12)
+    std.bytes.store_u32_le_slice(mut rk, 0, w0); std.bytes.store_u32_le_slice(mut rk, 4, w1)
+    std.bytes.store_u32_le_slice(mut rk, 8, w2); std.bytes.store_u32_le_slice(mut rk, 12, w3)
+    let rc: u32 = 1u32
+    if key.len == 16 {
+        for r in 1u64..11u64 {
+            let off: u64 = r << 4
+            w0 = w0 ^ gcm_subword(w3.rotate_right(8)) ^ rc
+            w1 = w1 ^ w0; w2 = w2 ^ w1; w3 = w3 ^ w2
+            std.bytes.store_u32_le_slice(mut rk, off, w0); std.bytes.store_u32_le_slice(mut rk, off + 4, w1)
+            std.bytes.store_u32_le_slice(mut rk, off + 8, w2); std.bytes.store_u32_le_slice(mut rk, off + 12, w3)
+            rc = ((rc << 1) ^ (0x1bu32 & 0u32.wrapping_sub(rc >> 7))) & 0xffu32
+        }
+        return 10u64
+    }
+    let w4 = std.bytes.load_u32_le(key, 16); let w5 = std.bytes.load_u32_le(key, 20)
+    let w6 = std.bytes.load_u32_le(key, 24); let w7 = std.bytes.load_u32_le(key, 28)
+    std.bytes.store_u32_le_slice(mut rk, 16, w4); std.bytes.store_u32_le_slice(mut rk, 20, w5)
+    std.bytes.store_u32_le_slice(mut rk, 24, w6); std.bytes.store_u32_le_slice(mut rk, 28, w7)
+    for r in 1u64..8u64 {
+        let off: u64 = r << 5
+        w0 = w0 ^ gcm_subword(w7.rotate_right(8)) ^ rc
+        w1 = w1 ^ w0; w2 = w2 ^ w1; w3 = w3 ^ w2
+        std.bytes.store_u32_le_slice(mut rk, off, w0); std.bytes.store_u32_le_slice(mut rk, off + 4, w1)
+        std.bytes.store_u32_le_slice(mut rk, off + 8, w2); std.bytes.store_u32_le_slice(mut rk, off + 12, w3)
+        if r < 7u64 {
+            w4 = w4 ^ gcm_subword(w3); w5 = w5 ^ w4; w6 = w6 ^ w5; w7 = w7 ^ w6
+            std.bytes.store_u32_le_slice(mut rk, off + 16, w4); std.bytes.store_u32_le_slice(mut rk, off + 20, w5)
+            std.bytes.store_u32_le_slice(mut rk, off + 24, w6); std.bytes.store_u32_le_slice(mut rk, off + 28, w7)
+            rc = rc << 1
+        }
+    }
+    14u64
+}
+
+/// Out-of-line software `H = E_K(0^128)` fallback so [[gcm_precompute_key]] keeps a tiny HW frame.
+priv fn gcm_precompute_h_sw(rk: [u8; 240], rounds: u64, mut ghash_h: [u8]) requires (rounds == 10 || rounds == 14) && ghash_h.len >= 16 {
+    let keys: [u8; 3840] = [0; 3840]; let batch: [u8; 256] = [0; 256]
+    aes_rk_to_planes(rk, rounds, mut keys); aes_encrypt(keys, rounds, mut batch)
+    let _ = std.slice.copy_bytes(mut ghash_h[0..16], batch[0..16])
+    std.mem.volatile_zero(mut batch); std.mem.volatile_zero(mut keys)
+}
+
+/// Expands `key` into zeroed `rk` and writes `H = E_K(0^128)` into `ghash_h[0..16]` in hardware
+/// when present.
+priv fn gcm_precompute_key(key: [u8], mut rk: [u8; 240], mut ghash_h: [u8]) -> u8 requires (key.len == 16 || key.len == 32) && ghash_h.len >= 16 {
+    let rounds = gcm_expand_rk(key, mut rk)
+    if !gcm_hw_ctr(mut ghash_h[0..16], rk[0..16 * (rounds + 1)], GCM_ZERO80[0..16], GCM_ZERO80[0..16]) {
+        gcm_precompute_h_sw(rk, rounds, mut ghash_h)
+    }
+    rounds.to_u8()
+}
+
+/// Encodes one SP 800-38D big-endian `GF(2^128)` element `blk[0..16]` into the Gueron-Kounavis
+/// reflected Montgomery form `mulX_GHASH(bswap16(blk))` (two little-endian `u64` lanes) at
+/// `tbl[off..off + 16]`, guarding the reduction mask with [[ct_mask_u64]] against secret-bit
+/// branches or conditional moves.
+@inline
+priv fn gcm_store_reflected_h(blk: [u8], mut tbl: [u8], off: u64)
+    requires blk.len >= 16 && off <= tbl.len && tbl.len - off >= 16 {
+    let hi: u64 = std.bytes.load_u64_be(blk, 0)
+    let lo: u64 = std.bytes.load_u64_be(blk, 8)
+    let mask: u64 = ct_mask_u64(hi >> 63)
+    let out_lo: u64 = (lo << 1) ^ (mask & 1u64)
+    let out_hi: u64 = ((hi << 1) | (lo >> 63)) ^ (mask & 0xc200_0000_0000_0000u64)
+    std.bytes.store_u64_le_slice(mut tbl, off, out_lo)
+    std.bytes.store_u64_le_slice(mut tbl, off + 8, out_hi)
+}
+
+/// Populates `tbl[16..272]` with reflected powers `H^1..H^16` from raw SP 800-38D `H` in
+/// `tbl[0..16]` when hardware carry-less multiply is available, returning `true`. Returns `false`
+/// with `tbl[16..272]` left zeroed when hardware GHASH is absent (including Wasm32, non-PCLMUL
+/// CPUs, the BIR VM, and comptime). Caller passes `tbl[16..272]` already zeroed.
+priv fn gcm_precompute_ghash_table(mut tbl: [u8; 272]) -> bool {
+    let h0: [u8; 16] = [0; 16]
+    defer std.mem.volatile_zero(mut h0)
+    let cur: [u8; 16] = [0; 16]
+    defer std.mem.volatile_zero(mut cur)
+    let _ = std.slice.copy_bytes(mut h0, tbl[0..16])
+    let _ = std.slice.copy_bytes(mut cur, h0)
+    if !gcm_hw_ghash(mut cur, h0, GCM_ZERO80[0..16]) {
+        return false
+    }
+    gcm_store_reflected_h(h0, mut tbl, 16)
+    gcm_store_reflected_h(cur, mut tbl, 32)
+    for k in 3u64..17u64 {
+        if !gcm_hw_ghash(mut cur, h0, GCM_ZERO80[0..16]) {
+            std.mem.volatile_zero_slice(mut tbl[16..272])
+            return false
+        }
+        gcm_store_reflected_h(cur, mut tbl, k << 4)
+    }
+    true
+}
+
+/// Active slice length of [[GhashTable.bytes]] passed to hardware GHASH (`272` when precomputed
+/// powers are populated, `16` for raw `H` only, such as a key initialized without hardware GHASH).
+@inline(always)
+priv fn gcm_ghash_len(ready: u8) -> u64 {
+    if ready != 0u8 { GCM_GHASH_TABLE_LEN } else { 16u64 }
+}
+
+@inline
+priv fn gcm_zero_prefix(mut b: [u8], n: u64) requires n <= b.len {
+    std.mem.volatile_zero_slice(mut b[0..n])
+}
+
+/// Best-effort clear of a 16-byte SIMD vector holding a GHASH power `H^k` or accumulator.
+/// `std.mem.volatile_zero` operates on `[u8]` only; in LLVM SSA, reassigning a `simd<u8, 16>`
+/// produces a new vector value and cannot guarantee overwriting prior register copies or stack
+/// spills until a compiler-level `volatile_zero` covers `simd<T, N>` slots.
+@inline
+priv fn gcm_wipe_vec16(mut v: simd<u8, 16>) {
+    v = std.simd.u8x16.splat(0u8.black_box())
+    let acc: u8 = 0u8
+    for i in 0..16 { acc = acc | std.simd.u8x16.lane(v, i) }
+    let _kept = acc.black_box()
+}
+
+/// Constant-time 16-byte product table for 4-bit GCM nibble `nib`: entry `n` is `n * nib`
+/// (degree <= 6, bit 7 = x^0 .. bit 1 = x^6, bit 0 = 0). Uses pure SIMD bit-masks matching
+/// `aes_rk_to_planes`, with no secret-indexed lookups or per-bit `black_box` barriers.
+@inline
+@overflow(wrap)
+priv fn gcm_nib_tbl(
+    nib: u8,
+    b0: simd<u8, 16>,
+    b1: simd<u8, 16>,
+    b2: simd<u8, 16>,
+    b3: simd<u8, 16>,
+) -> simd<u8, 16> {
+    let zero = std.simd.u8x16.splat(0u8)
+    let one = std.simd.u8x16.splat(1u8)
+    let nv = std.simd.u8x16.splat(nib)
+    let m3 = std.simd.u8x16.wrapping_sub(zero, (nv >> std.simd.u8x16.splat(3u8)) & one)
+    let m2 = std.simd.u8x16.wrapping_sub(zero, (nv >> std.simd.u8x16.splat(2u8)) & one)
+    let m1 = std.simd.u8x16.wrapping_sub(zero, (nv >> one) & one)
+    let m0 = std.simd.u8x16.wrapping_sub(zero, nv & one)
+    (m3 & b0) ^ (m2 & b1) ^ (m1 & b2) ^ (m0 & b3)
+}
+
+/// Writes the 16 `(t_hi, t_lo)` nibble tables for one 128-bit GHASH power `h`.
+/// For standalone `tbl1` (512 B): `base = 0, stride = 32` (`t_lo` at `+16`).
+/// For paired `tbl4`/`tbl8` (1024 B/pair): `stride = 64` (`t_lo` at `+32`),
+/// lane 0 at `pair * 1024` and lane 1 at `pair * 1024 + 16`.
+@inline
+@overflow(wrap)
+priv fn gcm_tbl_lane(h: simd<u8, 16>, mut tbl: [u8], base: u64, stride: u64)
+    requires (stride == 32 || stride == 64) && base <= tbl.len && 15 * stride + (stride >> 1) + 16 <= tbl.len - base {
+    let b0 = std.simd.u8x16.from_array(GCM_NIB_B0)
+    let b1 = b0 >> std.simd.u8x16.splat(1u8)
+    let b2 = b0 >> std.simd.u8x16.splat(2u8)
+    let b3 = b0 >> std.simd.u8x16.splat(3u8)
+    let hb: [u8; 16] = std.simd.u8x16.to_array(h)
+    let lo_off: u64 = stride >> 1
+    for b in 0..16 {
+        let byte: u8 = hb[b]
+        let off: u64 = base + b * stride
+        std.simd.u8x16.store(gcm_nib_tbl(byte >> 4, b0, b1, b2, b3), mut tbl, off)
+        std.simd.u8x16.store(gcm_nib_tbl(byte & 0x0f, b0, b1, b2, b3), mut tbl, off + lo_off)
+    }
+    std.mem.volatile_zero(mut hb)
+}
+
+/// Combines the unshifted even nibble product `E` and `x^4`-shifted cross product `M`, then
+/// reduces the upper 128 bits modulo `x^128 + x^7 + x^2 + x + 1` in GCM big-endian bit order.
+/// Callers supply reusable scratch arrays `b` and `out` and wipe them once outside the loop.
+@inline
+@overflow(wrap)
+priv fn gcm_reduce256(
+    ev_lo: simd<u8, 16>,
+    ev_hi: simd<u8, 16>,
+    md_lo: simd<u8, 16>,
+    md_hi: simd<u8, 16>,
+    mut b: [u8; 64],
+    mut out: [u8; 16],
+) -> simd<u8, 16> {
+    std.simd.u8x16.store(ev_lo, mut b, 0)
+    std.simd.u8x16.store(ev_hi, mut b, 16)
+    std.simd.u8x16.store(md_lo, mut b, 32)
+    std.simd.u8x16.store(md_hi, mut b, 48)
+    let e0 = std.bytes.load_u64_be(b, 0)
+    let e1 = std.bytes.load_u64_be(b, 8)
+    let e2 = std.bytes.load_u64_be(b, 16)
+    let e3 = std.bytes.load_u64_be(b, 24)
+    let m0 = std.bytes.load_u64_be(b, 32)
+    let m1 = std.bytes.load_u64_be(b, 40)
+    let m2 = std.bytes.load_u64_be(b, 48)
+    let m3 = std.bytes.load_u64_be(b, 56)
+    let p0 = e0 ^ (m0 >> 4)
+    let p1 = e1 ^ (m0 << 60) ^ (m1 >> 4)
+    let r0 = e2 ^ (m1 << 60) ^ (m2 >> 4)
+    let r1 = e3 ^ (m2 << 60) ^ (m3 >> 4)
+    let a0 = r0 ^ (r0 >> 1) ^ (r0 >> 2) ^ (r0 >> 7)
+    let b0 = (r0 << 63) ^ (r0 << 62) ^ (r0 << 57)
+    let a1 = r1 ^ (r1 >> 1) ^ (r1 >> 2) ^ (r1 >> 7)
+    let b1 = (r1 << 63) ^ (r1 << 62) ^ (r1 << 57)
+    let c0 = b1 ^ (b1 >> 1) ^ (b1 >> 2) ^ (b1 >> 7)
+    std.bytes.store_u64_be_slice(mut out, 0, p0 ^ a0 ^ c0)
+    std.bytes.store_u64_be_slice(mut out, 8, p1 ^ b0 ^ a1)
+    std.simd.u8x16.from_array(out)
+}
+
+/// Single-block GHASH multiply `x * H` using caller-owned reduction scratch buffers.
+@inline
+@overflow(wrap)
+priv fn gcm_mul1_scratch(
+    x: simd<u8, 16>,
+    tbl: [u8],
+    base: u64,
+    stride: u64,
+    mut red_b: [u8; 64],
+    mut red_out: [u8; 16],
+) -> simd<u8, 16>
+    requires (stride == 32 || stride == 64) && base <= tbl.len && 15 * stride + (stride >> 1) + 16 <= tbl.len - base {
+    let zero = std.simd.u8x16.splat(0u8)
+    let x_lo = x & std.simd.u8x16.splat(0x0fu8)
+    let x_hi = x >> std.simd.u8x16.splat(4u8)
+    let x_sum = x_lo ^ x_hi
+    let lo_off: u64 = stride >> 1
+    let ev_lo = zero
+    let ev_hi = zero
+    let md_lo = zero
+    let md_hi = zero
+    for step in 0..16 {
+        let off: u64 = base + (15 - step) * stride
+        let th = std.simd.u8x16.load(tbl, off)
+        let tl = std.simd.u8x16.load(tbl, off + lo_off)
+        let pl = std.simd.u8x16.swizzle(tl, x_lo)
+        let ph = std.simd.u8x16.swizzle(th, x_hi)
+        ev_lo = ev_lo ^ pl
+        ev_hi = std.simd.u8x16.alignr(ev_lo, ev_hi, 15u32)
+        ev_lo = std.simd.u8x16.alignr(zero, ev_lo, 15u32) ^ ph
+        md_hi = std.simd.u8x16.alignr(md_lo, md_hi, 15u32)
+        md_lo = std.simd.u8x16.alignr(zero, md_lo, 15u32) ^ pl ^ ph ^ std.simd.u8x16.swizzle(tl ^ th, x_sum)
+    }
+    gcm_reduce256(ev_lo, ev_hi, md_lo, md_hi, mut red_b, mut red_out)
+}
+
+/// Single-block GHASH multiply `x * H` against a 16-byte-lane nibble table.
+@inline
+@overflow(wrap)
+priv fn gcm_mul1(x: simd<u8, 16>, tbl: [u8], base: u64, stride: u64) -> simd<u8, 16>
+    requires (stride == 32 || stride == 64) && base <= tbl.len && 15 * stride + (stride >> 1) + 16 <= tbl.len - base {
+    let red_b: [u8; 64] = [0; 64]
+    let red_out: [u8; 16] = [0; 16]
+    let res = gcm_mul1_scratch(x, tbl, base, stride, mut red_b, mut red_out)
+    std.mem.volatile_zero(mut red_b)
+    std.mem.volatile_zero(mut red_out)
+    res
+}
+
+@inline
+@overflow(wrap)
+priv fn gcm_accum_pair(
+    tbl: [u8],
+    off: u64,
+    a_lo: simd<u8, 32>,
+    a_hi: simd<u8, 32>,
+    mut ev_lo: simd<u8, 32>,
+    mut hi_acc: simd<u8, 32>,
+    mut md_lo: simd<u8, 32>,
+) requires off <= tbl.len && 64 <= tbl.len - off {
+    let th = std.simd.u8x32.load(tbl, off)
+    let tl = std.simd.u8x32.load(tbl, off + 32)
+    ev_lo = ev_lo ^ std.simd.u8x32.swizzle(tl, a_lo)
+    hi_acc = hi_acc ^ std.simd.u8x32.swizzle(th, a_hi)
+    md_lo = md_lo ^ std.simd.u8x32.swizzle(tl, a_hi) ^ std.simd.u8x32.swizzle(th, a_lo)
+}
+
+@inline
+priv fn gcm_fold_lanes(v: simd<u8, 32>, mut b: [u8; 32]) -> simd<u8, 16> {
+    std.simd.u8x32.store(v, mut b, 0)
+    std.simd.u8x16.load(b, 0) ^ std.simd.u8x16.load(b, 16)
+}
+
+/// Caller supplies zero-initialized `tmp` (only `tmp[0..16]` is written; `tmp[16..32]` stays 0).
+@inline
+@overflow(wrap)
+priv fn gcm_xor_y32(bytes: [u8], at: u64, y: simd<u8, 16>, mut tmp: [u8; 32]) -> simd<u8, 32> requires at <= bytes.len && bytes.len - at >= 32 {
+    std.simd.u8x16.store(y, mut tmp, 0)
+    std.simd.u8x32.load(bytes, at) ^ std.simd.u8x32.load(tmp, 0)
+}
+
+/// Aggregated 4-block (`wide == false`, uses `a2, a3` against `H^4..H^1`) or 8-block
+/// (`wide == true`, uses `a0..a3` against `H^8..H^1`) GHASH. Forced inline so `wide` folds away
+/// via `gcm_mul4` and `gcm_mul8` at the two constant call sites in `gcm_feed_tbl`.
+@inline(always)
+@overflow(wrap)
+priv fn gcm_mul_pairs(
+    a0: simd<u8, 32>, a1: simd<u8, 32>, a2: simd<u8, 32>, a3: simd<u8, 32>,
+    wide: bool, tbl: [u8],
+    mut fold: [u8; 32], mut red_b: [u8; 64], mut red_out: [u8; 16],
+) -> simd<u8, 16> requires (!wide && tbl.len >= 2048) || (wide && tbl.len >= 4096) {
+    let zero = std.simd.u8x32.splat(0u8)
+    let m0f = std.simd.u8x32.splat(0x0fu8)
+    let sh4 = std.simd.u8x32.splat(4u8)
+    let sh1 = std.simd.u8x32.from_array(GCM_SH1_32)
+    let top1 = std.simd.u8x32.from_array(GCM_TOP1_32)
+    let a0_lo = a0 & m0f; let a0_hi = a0 >> sh4
+    let a1_lo = a1 & m0f; let a1_hi = a1 >> sh4
+    let a2_lo = a2 & m0f; let a2_hi = a2 >> sh4
+    let a3_lo = a3 & m0f; let a3_hi = a3 >> sh4
+    let ev_lo = zero; let ev_hi = zero; let md_lo = zero; let md_hi = zero
+    for step in 0..16 {
+        let off: u64 = (15 - step) * 64
+        md_hi = std.simd.u8x32.swizzle(md_hi, sh1) ^ std.simd.u8x32.swizzle(md_lo, top1)
+        md_lo = std.simd.u8x32.swizzle(md_lo, sh1)
+        let hi_acc = zero
+        if wide {
+            gcm_accum_pair(tbl, 3072 + off, a0_lo, a0_hi, mut ev_lo, mut hi_acc, mut md_lo)
+            gcm_accum_pair(tbl, 2048 + off, a1_lo, a1_hi, mut ev_lo, mut hi_acc, mut md_lo)
+        }
+        gcm_accum_pair(tbl, 1024 + off, a2_lo, a2_hi, mut ev_lo, mut hi_acc, mut md_lo)
+        gcm_accum_pair(tbl, off, a3_lo, a3_hi, mut ev_lo, mut hi_acc, mut md_lo)
+        ev_hi = std.simd.u8x32.swizzle(ev_hi, sh1) ^ std.simd.u8x32.swizzle(ev_lo, top1)
+        ev_lo = std.simd.u8x32.swizzle(ev_lo, sh1) ^ hi_acc
+    }
+    gcm_reduce256(
+        gcm_fold_lanes(ev_lo, mut fold), gcm_fold_lanes(ev_hi, mut fold),
+        gcm_fold_lanes(md_lo, mut fold), gcm_fold_lanes(md_hi, mut fold),
+        mut red_b, mut red_out,
+    )
+}
+
+/// 4-block aggregated GHASH helper (called by `gcm_feed_tbl` and direct unit tests in `aes_gcm_tests.blood`).
+@inline(always)
+@overflow(wrap)
+priv fn gcm_mul4(a0: simd<u8, 32>, a1: simd<u8, 32>, tbl: [u8], mut fold: [u8; 32], mut red_b: [u8; 64], mut red_out: [u8; 16]) -> simd<u8, 16> requires tbl.len >= 2048 {
+    let z = std.simd.u8x32.splat(0u8)
+    gcm_mul_pairs(z, z, a0, a1, false, tbl, mut fold, mut red_b, mut red_out)
+}
+
+/// 8-block aggregated GHASH helper (called by `gcm_feed_tbl` and direct unit tests in `aes_gcm_tests.blood`).
+@inline(always)
+@overflow(wrap)
+priv fn gcm_mul8(a0: simd<u8, 32>, a1: simd<u8, 32>, a2: simd<u8, 32>, a3: simd<u8, 32>, tbl: [u8], mut fold: [u8; 32], mut red_b: [u8; 64], mut red_out: [u8; 16]) -> simd<u8, 16> requires tbl.len >= 4096 {
+    gcm_mul_pairs(a0, a1, a2, a3, true, tbl, mut fold, mut red_b, mut red_out)
+}
+
+/// Builds constant-time GHASH nibble tables for `powers` (`1` = 512 B, `4` = 2048 B, `8` = 4096 B).
+/// Paired tables store `(H^(2p+2), H^(2p+1))` at `p * 1024`, so `H^1` lives in pair 0 lane 1 (`+16`).
+priv fn gcm_tbl_from_h(ghash_h: [u8], mut tbl: [u8], powers: u64)
+    requires ghash_h.len >= 16 && ((powers == 1 && tbl.len >= 512) || (powers == 4 && tbl.len >= 2048) || (powers == 8 && tbl.len >= 4096)) {
+    let h1 = std.simd.u8x16.load(ghash_h, 0)
+    if powers == 1 {
+        gcm_tbl_lane(h1, mut tbl, 0, 32)
+    } else {
+        let red_b: [u8; 64] = [0; 64]
+        let red_out: [u8; 16] = [0; 16]
+        gcm_tbl_lane(h1, mut tbl, 16, 64)
+        let h = gcm_mul1_scratch(h1, tbl, 16, 64, mut red_b, mut red_out)
+        gcm_tbl_lane(h, mut tbl, 0, 64)
+        let pairs: u64 = powers >> 1
+        for p in 1..pairs {
+            h = gcm_mul1_scratch(h, tbl, 16, 64, mut red_b, mut red_out)
+            gcm_tbl_lane(h, mut tbl, p * 1024 + 16, 64)
+            h = gcm_mul1_scratch(h, tbl, 16, 64, mut red_b, mut red_out)
+            gcm_tbl_lane(h, mut tbl, p * 1024, 64)
+        }
+        std.mem.volatile_zero(mut red_b)
+        std.mem.volatile_zero(mut red_out)
+        gcm_wipe_vec16(mut h)
+    }
+    gcm_wipe_vec16(mut h1)
+}
+
+/// Absorb 128-byte (when `powers == 8`) and 64-byte (when `powers >= 4`) chunks, then remaining
+/// 16-byte blocks and a zero-padded partial block (SP 800-38D §6.4).
+@overflow(wrap)
+priv fn gcm_feed_tbl(
+    acc: simd<u8, 16>,
+    tbl: [u8],
+    powers: u64,
+    bytes: [u8],
+    mut xor_tmp: [u8; 32],
+    mut fold: [u8; 32],
+    mut red_b: [u8; 64],
+    mut red_out: [u8; 16],
+) -> simd<u8, 16>
+    requires (powers == 1 && tbl.len >= 512) || (powers == 4 && tbl.len >= 2048) || (powers == 8 && tbl.len >= 4096) {
+    let y = acc
+    let at: u64 = 0
+    if powers == 8 {
+        while bytes.len - at >= 128 {
+            let a0 = gcm_xor_y32(bytes, at, y, mut xor_tmp)
+            let a1 = std.simd.u8x32.load(bytes, at + 32)
+            let a2 = std.simd.u8x32.load(bytes, at + 64)
+            let a3 = std.simd.u8x32.load(bytes, at + 96)
+            y = gcm_mul8(a0, a1, a2, a3, tbl, mut fold, mut red_b, mut red_out)
+            at += 128
+        }
+    }
+    if powers >= 4 {
+        while bytes.len - at >= 64 {
+            let a0 = gcm_xor_y32(bytes, at, y, mut xor_tmp)
+            let a1 = std.simd.u8x32.load(bytes, at + 32)
+            y = gcm_mul4(a0, a1, tbl, mut fold, mut red_b, mut red_out)
+            at += 64
+        }
+    }
+    let h1_base: u64 = if powers == 1 { 0 } else { 16 }
+    let h1_stride: u64 = if powers == 1 { 32 } else { 64 }
+    while bytes.len - at >= 16 {
+        y = gcm_mul1_scratch(y ^ std.simd.u8x16.load(bytes, at), tbl, h1_base, h1_stride, mut red_b, mut red_out)
+        at += 16
+    }
+    if at < bytes.len {
+        y = gcm_mul1_scratch(y ^ std.simd.u8x16.load_tail(bytes, at, 0), tbl, h1_base, h1_stride, mut red_b, mut red_out)
+    }
+    y
+}
+
+priv fn gcm_auth_tbl(tbl: [u8], powers: u64, j0: [u8; 16], aad: [u8], cipher: [u8], mut tag: [u8; 16])
+    requires (powers == 1 && tbl.len >= 512) || (powers == 4 && tbl.len >= 2048) || (powers == 8 && tbl.len >= 4096) {
+    let red_b: [u8; 64] = [0; 64]
+    let red_out: [u8; 16] = [0; 16]
+    let fold: [u8; 32] = [0; 32]
+    let xor_tmp: [u8; 32] = [0; 32]
+    let y = gcm_feed_tbl(std.simd.u8x16.splat(0u8), tbl, powers, aad, mut xor_tmp, mut fold, mut red_b, mut red_out)
+    y = gcm_feed_tbl(y, tbl, powers, cipher, mut xor_tmp, mut fold, mut red_b, mut red_out)
+    let lens: [u8; 16] = [0; 16]
+    std.bytes.store_u64_be_slice(mut lens, 0, aad.len << 3)
+    std.bytes.store_u64_be_slice(mut lens, 8, cipher.len << 3)
+    let h1_base: u64 = if powers == 1 { 0 } else { 16 }
+    let h1_stride: u64 = if powers == 1 { 32 } else { 64 }
+    y = gcm_mul1_scratch(y ^ std.simd.u8x16.from_array(lens), tbl, h1_base, h1_stride, mut red_b, mut red_out)
+    std.simd.u8x16.store(y ^ std.simd.u8x16.from_array(j0), mut tag, 0)
+    std.mem.volatile_zero(mut red_b)
+    std.mem.volatile_zero(mut red_out)
+    std.mem.volatile_zero(mut fold)
+    std.mem.volatile_zero(mut xor_tmp)
+    gcm_wipe_vec16(mut y)
+}
+
+/// Software GHASH fallback using constant-time SIMD nibble tables sized to the longer input.
+priv fn gcm_auth_sw(ghash_h: [u8], j0: [u8; 16], aad: [u8], cipher: [u8], mut tag: [u8; 16]) requires ghash_h.len >= 16 {
+    let span = std.num.max<u64>(aad.len, cipher.len)
+    if span < 64 {
+        let tbl: [u8; 512] = [0; 512]
+        gcm_tbl_from_h(ghash_h, mut tbl, 1)
+        gcm_auth_tbl(tbl, 1, j0, aad, cipher, mut tag)
+        std.mem.volatile_zero(mut tbl)
+    } else if span < 4096 {
+        let tbl: [u8; 2048] = [0; 2048]
+        gcm_tbl_from_h(ghash_h, mut tbl, 4)
+        gcm_auth_tbl(tbl, 4, j0, aad, cipher, mut tag)
+        std.mem.volatile_zero(mut tbl)
+    } else {
+        let tbl: [u8; 4096] = [0; 4096]
+        gcm_tbl_from_h(ghash_h, mut tbl, 8)
+        gcm_auth_tbl(tbl, 8, j0, aad, cipher, mut tag)
+        std.mem.volatile_zero(mut tbl)
+    }
+}
+
+/// Copies up to 16 bytes of `aad` into the start of zeroed `blk` and returns the aligned block offset (`0` or `16`).
+@inline(always)
+priv fn gcm_pack_aad16(mut blk: [u8], aad: [u8]) -> u64 requires aad.len <= 16 && blk.len >= 16 {
+    if aad.len == 0 { return 0 }
+    if aad.len == 16 {
+        std.simd.u8x16.store(std.simd.u8x16.load(aad, 0), mut blk, 0)
+    } else {
+        let _ = std.slice.copy_bytes(mut blk[0..16], aad)
+    }
+    16
+}
+
+/// Runs one hardware GHASH over `blk[0..off + 16]` after writing the bit-length block at `off`; writes `y ^ j0` into `tag` on success, leaves `tag` unchanged on failure, and wipes `y` in both cases.
+@inline(always)
+priv fn gcm_auth_hw_finish_packed(ghash_h: [u8], j0: [u8], aad_len: u64, cipher_len: u64, mut blk: [u8], off: u64, mut tag: [u8; 16]) -> bool
+    requires ghash_h.len >= 16 && j0.len == 16 && off + 16 <= blk.len {
+    std.bytes.store_u64_be_slice(mut blk, off, aad_len << 3)
+    std.bytes.store_u64_be_slice(mut blk, off + 8, cipher_len << 3)
+    let y: [u8; 16] = [0; 16]
+    let ok: bool = gcm_hw_ghash(mut y, ghash_h, blk[0..off + 16])
+    if ok {
+        std.simd.u8x16.store(std.simd.u8x16.load(y, 0) ^ std.simd.u8x16.load(j0, 0), mut tag, 0)
+    }
+    std.mem.volatile_zero(mut y)
+    ok
+}
+
+/// Fused single-call hardware GHASH for `aad` (`<= 16` B) and `cipher` (`16..=48` B), kept out of line so callers' frames stay small.
+priv fn gcm_auth_hw_48(ghash_h: [u8], j0: [u8], aad: [u8], cipher: [u8], mut tag: [u8; 16]) -> bool
+    requires ghash_h.len >= 16 && j0.len == 16 && aad.len <= 16 && cipher.len >= 16 && cipher.len <= 48 {
+    let blk: [u8; 80] = [0; 80]
+    let off: u64 = gcm_pack_aad16(mut blk, aad)
+    std.simd.u8x16.store(std.simd.u8x16.load(cipher, 0), mut blk, off)
+    if cipher.len >= 32 {
+        std.simd.u8x16.store(std.simd.u8x16.load(cipher, 16), mut blk, off + 16)
+        if cipher.len == 48 {
+            std.simd.u8x16.store(std.simd.u8x16.load(cipher, 32), mut blk, off + 32)
+        } else if cipher.len > 32 {
+            let _ = std.slice.copy_bytes(mut blk[off + 32..off + 48], cipher[32..cipher.len])
+        }
+    } else if cipher.len > 16 {
+        let _ = std.slice.copy_bytes(mut blk[off + 16..off + 32], cipher[16..cipher.len])
+    }
+    off = off + ((cipher.len + 15u64) & ~15u64)
+    let ok: bool = gcm_auth_hw_finish_packed(ghash_h, j0, aad.len, cipher.len, mut blk, off, mut tag)
+    std.mem.volatile_zero(mut blk)
+    ok
+}
+
+/// Fused single-call hardware GHASH for `aad` (`1..=16` B) and `cipher` (`49..=128` B),
+/// collapsing the separate AAD, ciphertext, and tail/length GHASH calls into one.
+priv fn gcm_auth_hw_160(ghash_h: [u8], j0: [u8], aad: [u8], cipher: [u8], mut tag: [u8; 16]) -> bool
+    requires ghash_h.len >= 16 && j0.len == 16 && aad.len <= 16 && cipher.len > 48 && cipher.len <= 128 {
+    let blk: [u8; 160] = [0; 160]
+    let off: u64 = gcm_pack_aad16(mut blk, aad)
+    let at: u64 = 0
+    while cipher.len - at >= 16 {
+        std.simd.u8x16.store(std.simd.u8x16.load(cipher, at), mut blk, off + at)
+        at += 16
+    }
+    if at < cipher.len { let _ = std.slice.copy_bytes(mut blk[off + at..off + at + 16], cipher[at..cipher.len]) }
+    let ok: bool = gcm_auth_hw_finish_packed(ghash_h, j0, aad.len, cipher.len, mut blk, off + ((cipher.len + 15u64) & ~15u64), mut tag)
+    std.mem.volatile_zero(mut blk)
+    ok
+}
+
+/// Software GHASH fallback accepting a 16-byte `j0` slice; copies into a local array and wipes it.
+priv fn gcm_auth_sw_slice(ghash_h: [u8], j0: [u8], aad: [u8], cipher: [u8], mut tag: [u8; 16]) requires ghash_h.len >= 16 && j0.len == 16 {
+    let j0_arr: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load(j0, 0))
+    gcm_auth_sw(ghash_h, j0_arr, aad, cipher, mut tag)
+    std.mem.volatile_zero(mut j0_arr)
+}
+
+/// Writes the SP 800-38D tag `GHASH_H(aad, cipher) ^ E_K(J0)` into `tag`: hardware GHASH through
+/// [[gcm_auth_hw]] when present, else nibble tables sized to the longer input.
+priv fn gcm_auth_from_h(ghash_h: [u8], j0: [u8; 16], aad: [u8], cipher: [u8], mut tag: [u8; 16]) requires ghash_h.len >= 16 {
+    if !gcm_auth_hw(ghash_h, j0, aad, cipher, mut tag) {
+        gcm_auth_sw(ghash_h, j0, aad, cipher, mut tag)
+    }
+}
+
+priv fn gcm_aes_ctr_raw(mut dst: [u8], rk: [u8], iv_ctr: [u8], src: [u8]) -> bool = @intrinsic("try_crypto_aes_ctr_xor");
+priv fn gcm_ghash_raw(mut tag: [u8], h: [u8], blocks: [u8]) -> bool = @intrinsic("try_crypto_ghash_blocks");
+priv fn gcm_grow_u8(mut b: buf<u8>, used: u64, new_cap: u64) = @intrinsic("buf_grow_u8");
+
+/// Hardware AES-CTR: XORs `src` with the keystream `E_K(ctr), E_K(inc32(ctr)), ...` into
+/// `dst[0..src.len]` for any `src.len` (a partial last block included) and answers `true`.
+/// `rk` is the compact FIPS 197 byte-order schedule from `aes_expand_rk` cut to
+/// `16 * (rounds + 1)` bytes (176, 208, or 240); `ctr` is the 16-byte counter block, read only, whose
+/// big-endian `u32` at `12..16` steps mod 2^32 per block (SP 800-38D `inc32`). Answers `false`
+/// without writing `dst` when the target has no AES instructions (and always in the BIR VM).
+/// Traps unless `rk.len` is 176, 208, or 240, `ctr.len >= 16` and `dst.len >= src.len`. Wrapped so
+/// callers can pass stack arrays through array-to-slice coercion.
+@inline
+priv fn gcm_hw_ctr(mut dst: [u8], rk: [u8], ctr: [u8], src: [u8]) -> bool {
+    gcm_aes_ctr_raw(mut dst, rk, ctr, src)
+}
+
+/// Hardware GHASH: folds the `blocks.len / 16` complete 16-byte blocks of `blocks` into the
+/// SP 800-38D big-endian accumulator `y` under subkey `h` (`y = (y ^ X_i) * H`) and answers
+/// `true`, ignoring trailing bytes. When `h.len == 272` (`h[0..16]` raw `H`, `h[16..272]`
+/// reflected `H^1..H^16`), the LLVM lowering loads the precomputed powers directly; any other
+/// `h.len >= 16` reads raw `h[0..16]`. Answers `false` without writing `y` when the target has no
+/// carry-less multiply (and always in the BIR VM). Traps unless `y` and `h` hold at least 16 bytes.
+@inline
+priv fn gcm_hw_ghash(mut y: [u8], h: [u8], blocks: [u8]) -> bool {
+    gcm_ghash_raw(mut y, h, blocks)
+}
+
+/// Writes `n_lo || n_hi || BE32(counter)` into `ctr` without a slice copy call.
+@inline(always)
+priv fn gcm_ctr_words(n_lo: u64, n_hi: u32, counter: u32, mut ctr: [u8; 16]) {
+    std.bytes.store_u64_le_slice(mut ctr, 0, n_lo)
+    std.bytes.store_u32_le_slice(mut ctr, 8, n_hi)
+    std.bytes.store_u32_be_slice(mut ctr, 12, counter)
+}
+
+/// Writes the 96-bit-nonce counter block `nonce || BE32(counter)` (SP 800-38D §7.1) into `ctr`.
+@inline
+priv fn gcm_ctr_block(nonce: [u8; 12], counter: u32, mut ctr: [u8; 16]) {
+    gcm_ctr_words(std.bytes.load_u64_le(nonce, 0), std.bytes.load_u32_le(nonce, 8), counter, mut ctr)
+}
+
+/// Hardware AES-CTR for a contiguous span starting at `base_counter` (already written into `ctr`).
+/// For partial tails of `4..=15` bytes, generates one 16-byte keystream block from [[GCM_ZERO80]]
+/// and XORs directly with overlapping word ops (avoiding `t_in` copy/wipe and byte-by-byte spill).
+@inline(always)
+priv fn gcm_hw_ctr_single(rkv: [u8], mut ctr: [u8; 16], base_counter: u32, src: [u8], mut dst: [u8]) -> bool
+    requires dst.len >= src.len {
+    let rem: u64 = src.len & 15u64
+    if rem < 4 { return gcm_hw_ctr(mut dst, rkv, ctr, src) }
+    let full: u64 = src.len - rem
+    if full > 0 && !gcm_hw_ctr(mut dst[0..full], rkv, ctr, src[0..full]) { return false }
+    std.bytes.store_u32_be_slice(mut ctr, 12, base_counter.wrapping_add((full >> 4).to_u32()))
+    let ks: [u8; 16] = [0; 16]
+    let ok = gcm_hw_ctr(mut ks, rkv, ctr, GCM_ZERO80[0..16])
+    if ok {
+        let s = src[full..src.len]
+        if rem >= 8 {
+            let a = std.bytes.load_u64_le(s, 0) ^ std.bytes.load_u64_le(ks, 0)
+            let b = std.bytes.load_u64_le(s, rem - 8) ^ std.bytes.load_u64_le(ks, rem - 8)
+            std.bytes.store_u64_le_slice(mut dst, full, a); std.bytes.store_u64_le_slice(mut dst, full + rem - 8, b)
+        } else {
+            let a = std.bytes.load_u32_le(s, 0) ^ std.bytes.load_u32_le(ks, 0)
+            let b = std.bytes.load_u32_le(s, rem - 4) ^ std.bytes.load_u32_le(ks, rem - 4)
+            std.bytes.store_u32_le_slice(mut dst, full, a); std.bytes.store_u32_le_slice(mut dst, full + rem - 4, b)
+        }
+    }
+    std.mem.volatile_zero(mut ks)
+    ok
+}
+
+/// XORs the GCTR keystream for message bytes `pos..pos + src.len` (counter `2 + pos / 16`, the
+/// blocks after `J0`) with `src` into `dst[0..src.len]` in hardware. A span that starts mid-block
+/// takes its leading bytes from a one-block keystream that is wiped before return.
+priv fn gcm_hw_ctr_span(rk: [u8], nonce: [u8; 12], pos: u64, src: [u8], mut dst: [u8]) -> bool {
+    if src.len == 0 { return true }
+    let ctr: [u8; 16] = [0; 16]
+    let at: u64 = 0
+    let skip: u64 = pos & 15
+    if skip != 0 {
+        gcm_ctr_block(nonce, 2u32 + (pos >> 4).to_u32(), mut ctr)
+        let ks: [u8; 16] = [0; 16]
+        let zero: [u8; 16] = [0; 16]
+        let ok = gcm_hw_ctr(mut ks, rk, ctr, zero)
+        at = std.num.min<u64>(16 - skip, src.len)
+        if ok {
+            for i in 0..at { dst[i] = src[i] ^ ks[skip + i] }
+        }
+        std.mem.volatile_zero(mut ks)
+        if !ok { return false }
+    }
+    if at == src.len { return true }
+    let c: u32 = 2u32 + ((pos + at) >> 4).to_u32()
+    gcm_ctr_block(nonce, c, mut ctr)
+    gcm_hw_ctr_single(rk, mut ctr, c, src[at..src.len], mut dst[at..src.len])
+}
+
+/// Writes the SP 800-38D tag `GHASH_H(aad, cipher) ^ E_K(J0)` into `tag` with hardware GHASH.
+/// When `aad.len <= 16`, packs `aad || cipher || lens` into a single GHASH call (`48`-byte inline
+/// buffer for `cipher.len < 16`, out-of-line `80`-byte buffer via [[gcm_auth_hw_48]] for
+/// `16..=48`); otherwise fuses `cipher_tail || lens` into one 2-block call and avoids out-of-line
+/// `memcpy@plt` and `memset@plt`. Wipes accumulator and staging scratch before return.
+@inline(always)
+priv fn gcm_auth_hw(ghash_h: [u8], j0: [u8], aad: [u8], cipher: [u8], mut tag: [u8; 16]) -> bool requires ghash_h.len >= 16 && j0.len == 16 {
+    if aad.len <= 16 {
+        if cipher.len < 16 {
+            let blk: [u8; 48] = [0; 48]
+            let off: u64 = gcm_pack_aad16(mut blk, aad)
+            if cipher.len > 0 {
+                let _ = std.slice.copy_bytes(mut blk[off..off + 16], cipher)
+                off = off + 16
+            }
+            let ok: bool = gcm_auth_hw_finish_packed(ghash_h, j0, aad.len, cipher.len, mut blk, off, mut tag)
+            std.mem.volatile_zero(mut blk)
+            return ok
+        }
+        if cipher.len <= 48 { return gcm_auth_hw_48(ghash_h, j0, aad, cipher, mut tag) }
+        if cipher.len <= 128 && aad.len > 0 { return gcm_auth_hw_160(ghash_h, j0, aad, cipher, mut tag) }
+    }
+    let y: [u8; 16] = [0; 16]
+    let fin: [u8; 32] = [0; 32]
+    let ok: bool = true
+    if aad.len > 0 {
+        let arem: u64 = aad.len & 15
+        if aad.len >= 16 { ok = gcm_hw_ghash(mut y, ghash_h, aad) }
+        if ok && arem != 0 {
+            let _ = std.slice.copy_bytes(mut fin[0..16], aad[aad.len - arem..aad.len])
+            ok = gcm_hw_ghash(mut y, ghash_h, fin[0..16])
+            std.simd.u8x16.store(std.simd.u8x16.splat(0u8), mut fin, 0)
+        }
+    }
+    if ok && cipher.len >= 16 { ok = gcm_hw_ghash(mut y, ghash_h, cipher) }
+    if ok {
+        let crem: u64 = cipher.len & 15
+        let loff: u64 = if crem != 0 {
+            let _ = std.slice.copy_bytes(mut fin[0..16], cipher[cipher.len - crem..cipher.len])
+            16
+        } else {
+            0
+        }
+        std.bytes.store_u64_be_slice(mut fin, loff, aad.len << 3)
+        std.bytes.store_u64_be_slice(mut fin, loff + 8, cipher.len << 3)
+        ok = gcm_hw_ghash(mut y, ghash_h, fin[0..loff + 16])
+    }
+    if ok {
+        std.simd.u8x16.store(std.simd.u8x16.load(y, 0) ^ std.simd.u8x16.load(j0, 0), mut tag, 0)
+    }
+    std.mem.volatile_zero(mut y)
+    std.mem.volatile_zero(mut fin)
+    ok
+}
+
+/// Whether the spans or the AAD pass the SP 800-38D limits ([[AES_GCM_MAX_LEN]], [[AES_GCM_MAX_AAD]]).
+@inline
+priv fn gcm_spans_too_long(aad: [u8], s0: [u8], s1: [u8], s2: [u8]) -> bool {
+    !aead_spans_fit(s0.len, s1.len, s2.len, AES_GCM_MAX_LEN) || aad.len > AES_GCM_MAX_AAD
+}
+
+/// Fused short multi-span hardware AES-GCM seal (`total_len <= 240`): stages `0^128 || s0 || s1 || s2`
+/// (padded to 16-byte blocks) and runs one `gcm_hw_ctr` starting at counter `1` so `ct[0..16]` yields
+/// `E_K(J0)` and `ct[16..16 + total_len]` yields ciphertext. Wipes plaintext, `E_K(J0)`, and unused
+/// tail keystream before return.
+priv fn gcm_hw_seal_short(
+    rkv: [u8],
+    ghash_h: [u8],
+    n_lo: u64,
+    n_hi: u32,
+    aad: [u8],
+    s0: [u8],
+    s1: [u8],
+    s2: [u8],
+    total_len: u64,
+    mut dst: [u8],
+) -> bool requires ghash_h.len >= 16 && total_len <= 240 && s0.len + s1.len + s2.len == total_len && dst.len == total_len + AEAD_TAG_LEN {
+    let pt: [u8; 256] = [0; 256]
+    let ct: [u8; 256] = [0; 256]
+    let p1: u64 = 16 + s0.len
+    let p2: u64 = p1 + s1.len
+    let n: u64 = 16 + total_len
+    let n_pad: u64 = (n + 15) & ~15u64
+    if s0.len > 0 { let _ = std.slice.copy_bytes(mut pt[16..p1], s0) }
+    if s1.len > 0 { let _ = std.slice.copy_bytes(mut pt[p1..p2], s1) }
+    if s2.len > 0 { let _ = std.slice.copy_bytes(mut pt[p2..n], s2) }
+    let ctr: [u8; 16] = [0; 16]
+    gcm_ctr_words(n_lo, n_hi, 1u32, mut ctr)
+    let ok = gcm_hw_ctr(mut ct[0..n_pad], rkv, ctr, pt[0..n_pad])
+    std.mem.volatile_zero(mut pt)
+    if !ok { std.mem.volatile_zero(mut ct); return false }
+    let j0: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load(ct, 0))
+    if total_len > 0 { let _ = std.slice.copy_bytes(mut dst[0..total_len], ct[16..n]) }
+    let tag: [u8; 16] = [0; 16]
+    gcm_auth_from_h(ghash_h, j0, aad, ct[16..n], mut tag)
+    std.simd.u8x16.store(std.simd.u8x16.load(tag, 0), mut dst, total_len)
+    std.mem.volatile_zero(mut j0)
+    std.mem.volatile_zero(mut ct)
+    true
+}
+
+/// Hardware single-span seal straight into `dst[0..plain.len + 16]` (ciphertext then tag).
+/// For `1..=64` bytes, computes `E_K(J0)` and 3–4 keystream blocks in one 64- or 80-byte CTR call
+/// from [[GCM_ZERO80]] and XORs directly into `dst`.
+@inline(always)
+priv fn gcm_hw_seal_body(
+    rkv: [u8],
+    ghash_h: [u8],
+    n_lo: u64,
+    n_hi: u32,
+    aad: [u8],
+    plain: [u8],
+    mut dst: [u8],
+) -> bool requires ghash_h.len >= 16 && dst.len == plain.len + AEAD_TAG_LEN {
+    let ctr: [u8; 16] = [0; 16]
+    gcm_ctr_words(n_lo, n_hi, 1u32, mut ctr)
+    if plain.len > 0 && plain.len <= 64 {
+        let ks: [u8; 80] = [0; 80]
+        let klen: u64 = if plain.len <= 48 { 64u64 } else { 80u64 }
+        if !gcm_hw_ctr(mut ks[0..klen], rkv, ctr, GCM_ZERO80[0..klen]) { std.mem.volatile_zero(mut ks); return false }
+        let n: u64 = plain.len
+        let at: u64 = 0
+        while n - at >= 16 { std.simd.u8x16.store(std.simd.u8x16.load(plain, at) ^ std.simd.u8x16.load(ks, 16 + at), mut dst, at); at += 16 }
+        let rem: u64 = n - at
+        if rem >= 8 { let a = std.bytes.load_u64_le(plain, at) ^ std.bytes.load_u64_le(ks, 16 + at); let b = std.bytes.load_u64_le(plain, n - 8) ^ std.bytes.load_u64_le(ks, 16 + n - 8); std.bytes.store_u64_le_slice(mut dst, at, a); std.bytes.store_u64_le_slice(mut dst, n - 8, b) }
+        else if rem >= 4 { let a = std.bytes.load_u32_le(plain, at) ^ std.bytes.load_u32_le(ks, 16 + at); let b = std.bytes.load_u32_le(plain, n - 4) ^ std.bytes.load_u32_le(ks, 16 + n - 4); std.bytes.store_u32_le_slice(mut dst, at, a); std.bytes.store_u32_le_slice(mut dst, n - 4, b) }
+        else if rem >= 2 { std.bytes.store_u16_le_slice(mut dst, at, std.bytes.load_u16_le(plain, at) ^ std.bytes.load_u16_le(ks, 16 + at)); dst[n - 1] = plain[n - 1] ^ ks[16 + n - 1] }
+        else if rem == 1 { dst[at] = plain[at] ^ ks[16 + at] }
+        let tag: [u8; 16] = [0; 16]
+        if !gcm_auth_hw(ghash_h, ks[0..16], aad, dst[0..n], mut tag) { gcm_auth_sw_slice(ghash_h, ks[0..16], aad, dst[0..n], mut tag) }
+        std.simd.u8x16.store(std.simd.u8x16.load(tag, 0), mut dst, n)
+        std.mem.volatile_zero(mut ks)
+        return true
+    }
+    let j0: [u8; 16] = [0; 16]
+    if !gcm_hw_ctr(mut j0, rkv, ctr, GCM_ZERO80[0..16]) { return false }
+    if plain.len > 0 {
+        std.bytes.store_u32_be_slice(mut ctr, 12, 2u32)
+        if !gcm_hw_ctr_single(rkv, mut ctr, 2u32, plain, mut dst[0..plain.len]) {
+            std.mem.volatile_zero(mut j0)
+            std.mem.volatile_zero(mut dst)
+            return false
+        }
+    }
+    let tag: [u8; 16] = [0; 16]
+    if !gcm_auth_hw(ghash_h, j0, aad, dst[0..plain.len], mut tag) {
+        gcm_auth_sw(ghash_h, j0, aad, dst[0..plain.len], mut tag)
+    }
+    std.simd.u8x16.store(std.simd.u8x16.load(tag, 0), mut dst, plain.len)
+    std.mem.volatile_zero(mut j0)
+    true
+}
+
+/// Seals a single span in hardware straight into `out` without zero-filling spare capacity
+/// (preserving over-provisioned `out.cap()` via `saved_cap` + `buf_grow_u8` + `truncate`).
+@inline
+priv fn gcm_seal_single_hw(
+    rk: [u8; 240],
+    rounds: u64,
+    ghash_h: [u8],
+    n_lo: u64,
+    n_hi: u32,
+    aad: [u8],
+    plain: [u8],
+    mut out: std.bytes.Bytes,
+) -> bool requires (rounds == 10 || rounds == 14) && ghash_h.len >= 16 {
+    let rkv: [u8] = rk[0..16 * (rounds + 1)]
+    let mark: u64 = out.len()
+    let add: u64 = plain.len + AEAD_TAG_LEN
+    out.reserve(add)
+    let saved_cap: u64 = out.cap()
+    let need: u64 = mark + add
+    let raw: buf<u8> = std.bytes.Bytes.into_buf(std.mem.replace<std.bytes.Bytes>(mut out, std.bytes.Bytes.new()))
+    gcm_grow_u8(mut raw, mark, saved_cap)
+    let ok: bool = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut raw, mark, need)
+        gcm_hw_seal_body(rkv, ghash_h, n_lo, n_hi, aad, plain, mut dst)
+    }
+    out = std.bytes.Bytes.from_vec(Vec<u8> { items: move raw })
+    out.truncate(if ok { need } else { mark })
+    ok
+}
+
+/// Hardware seal of `plain || suffix` (`suffix.len == 1`) straight into `dst[0..plain.len + 17]`
+/// without a 256-byte staging buffer or a duplicate tail AES-CTR block when `plain.len & 15 != 0`.
+/// Keeps `gcm_hw_seal_body` untouched so single-span callers see zero branch overhead.
+priv fn gcm_hw_seal_suffix(
+    rkv: [u8],
+    ghash_h: [u8],
+    n_lo: u64,
+    n_hi: u32,
+    aad: [u8],
+    plain: [u8],
+    suffix: [u8],
+    mut dst: [u8],
+) -> bool requires ghash_h.len >= 16 && suffix.len == 1 && plain.len < AES_GCM_MAX_LEN && dst.len == plain.len + 1u64 + AEAD_TAG_LEN {
+    let n: u64 = plain.len + 1u64
+    let ctr: [u8; 16] = [0; 16]
+    gcm_ctr_words(n_lo, n_hi, 1u32, mut ctr)
+    if n <= 48 {
+        let ks: [u8; 64] = [0; 64]
+        if !gcm_hw_ctr(mut ks, rkv, ctr, GCM_ZERO80[0..64]) { std.mem.volatile_zero(mut ks); return false }
+        let plen: u64 = plain.len
+        let at: u64 = 0
+        while plen - at >= 16 { std.simd.u8x16.store(std.simd.u8x16.load(plain, at) ^ std.simd.u8x16.load(ks, 16 + at), mut dst, at); at += 16 }
+        let rem: u64 = plen - at
+        if rem >= 8 { let a = std.bytes.load_u64_le(plain, at) ^ std.bytes.load_u64_le(ks, 16 + at); let b = std.bytes.load_u64_le(plain, plen - 8) ^ std.bytes.load_u64_le(ks, 16 + plen - 8); std.bytes.store_u64_le_slice(mut dst, at, a); std.bytes.store_u64_le_slice(mut dst, plen - 8, b) }
+        else if rem >= 4 { let a = std.bytes.load_u32_le(plain, at) ^ std.bytes.load_u32_le(ks, 16 + at); let b = std.bytes.load_u32_le(plain, plen - 4) ^ std.bytes.load_u32_le(ks, 16 + plen - 4); std.bytes.store_u32_le_slice(mut dst, at, a); std.bytes.store_u32_le_slice(mut dst, plen - 4, b) }
+        else if rem >= 2 { std.bytes.store_u16_le_slice(mut dst, at, std.bytes.load_u16_le(plain, at) ^ std.bytes.load_u16_le(ks, 16 + at)); dst[plen - 1] = plain[plen - 1] ^ ks[16 + plen - 1] }
+        else if rem == 1 { dst[at] = plain[at] ^ ks[16 + at] }
+        dst[plen] = suffix[0] ^ ks[16 + plen]
+        let tag: [u8; 16] = [0; 16]
+        if !gcm_auth_hw(ghash_h, ks[0..16], aad, dst[0..n], mut tag) { gcm_auth_sw_slice(ghash_h, ks[0..16], aad, dst[0..n], mut tag) }
+        std.simd.u8x16.store(std.simd.u8x16.load(tag, 0), mut dst, n)
+        std.mem.volatile_zero(mut ks)
+        return true
+    }
+    let j0: [u8; 16] = [0; 16]
+    if !gcm_hw_ctr(mut j0, rkv, ctr, GCM_ZERO80[0..16]) { return false }
+    let rem: u64 = plain.len & 15u64
+    let full: u64 = plain.len - rem
+    std.bytes.store_u32_be_slice(mut ctr, 12, 2u32)
+    let ok: bool = if full > 0 { gcm_hw_ctr(mut dst[0..full], rkv, ctr, plain[0..full]) } else { true }
+    if ok {
+        if full > 0 { std.bytes.store_u32_be_slice(mut ctr, 12, 2u32.wrapping_add((full >> 4).to_u32())) }
+        let ks: [u8; 16] = [0; 16]
+        ok = gcm_hw_ctr(mut ks, rkv, ctr, GCM_ZERO80[0..16])
+        if ok {
+            if rem >= 8 { let a = std.bytes.load_u64_le(plain, full) ^ std.bytes.load_u64_le(ks, 0); let b = std.bytes.load_u64_le(plain, plain.len - 8) ^ std.bytes.load_u64_le(ks, rem - 8); std.bytes.store_u64_le_slice(mut dst, full, a); std.bytes.store_u64_le_slice(mut dst, plain.len - 8, b) }
+            else if rem >= 4 { let a = std.bytes.load_u32_le(plain, full) ^ std.bytes.load_u32_le(ks, 0); let b = std.bytes.load_u32_le(plain, plain.len - 4) ^ std.bytes.load_u32_le(ks, rem - 4); std.bytes.store_u32_le_slice(mut dst, full, a); std.bytes.store_u32_le_slice(mut dst, plain.len - 4, b) }
+            else if rem >= 2 { std.bytes.store_u16_le_slice(mut dst, full, std.bytes.load_u16_le(plain, full) ^ std.bytes.load_u16_le(ks, 0)); dst[plain.len - 1] = plain[plain.len - 1] ^ ks[rem - 1] }
+            else if rem == 1 { dst[full] = plain[full] ^ ks[0] }
+            dst[plain.len] = suffix[0] ^ ks[rem]
+        }
+        std.mem.volatile_zero(mut ks)
+    }
+    if ok {
+        let tag: [u8; 16] = [0; 16]
+        if !gcm_auth_hw(ghash_h, j0, aad, dst[0..n], mut tag) {
+            gcm_auth_sw(ghash_h, j0, aad, dst[0..n], mut tag)
+        }
+        std.simd.u8x16.store(std.simd.u8x16.load(tag, 0), mut dst, n)
+    } else {
+        std.mem.volatile_zero(mut dst)
+    }
+    std.mem.volatile_zero(mut j0)
+    ok
+}
+
+/// Seals spans with hardware AES-CTR straight into `out` (no keystream batch or resize zero-fill,
+/// preserving `out.cap()`), then writes the tag. Callers must enforce `!gcm_spans_too_long` first.
+/// Answers `false` when the target has no AES instructions, so the caller runs the bit-sliced path.
+priv fn gcm_seal_spans_hw(
+    rk: [u8; 240],
+    rounds: u64,
+    ghash_h: [u8],
+    nonce: [u8; 12],
+    aad: [u8],
+    s0: [u8],
+    s1: [u8],
+    s2: [u8],
+    mut out: std.bytes.Bytes,
+) -> bool requires (rounds == 10 || rounds == 14) && ghash_h.len >= 16 {
+    let n_lo: u64 = std.bytes.load_u64_le(nonce, 0)
+    let n_hi: u32 = std.bytes.load_u32_le(nonce, 8)
+    if s1.len == 0 && s2.len == 0 {
+        return gcm_seal_single_hw(rk, rounds, ghash_h, n_lo, n_hi, aad, s0, mut out)
+    }
+    let rkv: [u8] = rk[0..16 * (rounds + 1)]
+    let at1: u64 = s0.len
+    let at2: u64 = at1 + s1.len
+    let total_len: u64 = at2 + s2.len
+    let mark: u64 = out.len()
+    let add: u64 = total_len + AEAD_TAG_LEN
+    out.reserve(add)
+    let saved_cap: u64 = out.cap()
+    let need: u64 = mark + add
+    let raw: buf<u8> = std.bytes.Bytes.into_buf(std.mem.replace<std.bytes.Bytes>(mut out, std.bytes.Bytes.new()))
+    gcm_grow_u8(mut raw, mark, saved_cap)
+    let ok: bool = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut raw, mark, need)
+        if s1.len == 0 && s2.len == 1 {
+            gcm_hw_seal_suffix(rkv, ghash_h, n_lo, n_hi, aad, s0, s2, mut dst)
+        } else if total_len <= 240 {
+            gcm_hw_seal_short(rkv, ghash_h, n_lo, n_hi, aad, s0, s1, s2, total_len, mut dst)
+        } else {
+            let ctr: [u8; 16] = [0; 16]
+            gcm_ctr_words(n_lo, n_hi, 1u32, mut ctr)
+            let j0: [u8; 16] = [0; 16]
+            let zero: [u8; 16] = [0; 16]
+            let got: bool = gcm_hw_ctr(mut j0, rkv, ctr, zero)
+            if got { got = gcm_hw_ctr_span(rkv, nonce, 0, s0, mut dst[0..at1]) }
+            if got { got = gcm_hw_ctr_span(rkv, nonce, at1, s1, mut dst[at1..at2]) }
+            if got { got = gcm_hw_ctr_span(rkv, nonce, at2, s2, mut dst[at2..total_len]) }
+            if got {
+                let tag: [u8; 16] = [0; 16]
+                gcm_auth_from_h(ghash_h, j0, aad, dst[0..total_len], mut tag)
+                std.simd.u8x16.store(std.simd.u8x16.load(tag, 0), mut dst, total_len)
+            } else {
+                std.mem.volatile_zero(mut dst)
+            }
+            std.mem.volatile_zero(mut j0)
+            got
+        }
+    }
+    out = std.bytes.Bytes.from_vec(Vec<u8> { items: move raw })
+    out.truncate(if ok { need } else { mark })
+    ok
+}
+
+/// Opens with hardware AES-CTR: derives `E_K(J0)`, verifies `want` against the computed tag in
+/// constant time before touching `out`, then decrypts `cipher` straight into `out` without
+/// zero-filling spare capacity (preserving `out.cap()`). Answers `false` with `out` untouched when
+/// the target has no AES instructions; fails [[AeadError.BadTag]] on mismatch with `out` untouched.
+priv fn gcm_open_hw(
+    rk: [u8; 240],
+    rounds: u64,
+    ghash_h: [u8],
+    n_lo: u64,
+    n_hi: u32,
+    aad: [u8],
+    cipher: [u8],
+    want: [u8],
+    mut out: std.bytes.Bytes,
+) -> bool fails { AeadError } requires (rounds == 10 || rounds == 14) && ghash_h.len >= 16 && want.len == AEAD_TAG_LEN {
+    let rkv: [u8] = rk[0..16 * (rounds + 1)]
+    let ctr: [u8; 16] = [0; 16]
+    gcm_ctr_words(n_lo, n_hi, 1u32, mut ctr)
+    let tag: [u8; 16] = [0; 16]
+    if cipher.len > 0 && cipher.len <= 64 {
+        let ks: [u8; 80] = [0; 80]
+        let klen: u64 = if cipher.len <= 48 { 64u64 } else { 80u64 }
+        if !gcm_hw_ctr(mut ks[0..klen], rkv, ctr, GCM_ZERO80[0..klen]) { std.mem.volatile_zero(mut ks); return false }
+        if !gcm_auth_hw(ghash_h, ks[0..16], aad, cipher, mut tag) {
+            gcm_auth_sw_slice(ghash_h, ks[0..16], aad, cipher, mut tag)
+        }
+        let valid = ct_eq16(tag, want)
+        std.mem.volatile_zero(mut tag)
+        if !valid {
+            std.mem.volatile_zero(mut ks)
+            fail AeadError.BadTag
+        }
+        let n: u64 = cipher.len
+        let mark: u64 = out.len()
+        out.reserve(n)
+        let saved_cap: u64 = out.cap()
+        let need: u64 = mark + n
+        let raw: buf<u8> = std.bytes.Bytes.into_buf(std.mem.replace<std.bytes.Bytes>(mut out, std.bytes.Bytes.new()))
+        gcm_grow_u8(mut raw, mark, saved_cap)
+        {
+            let dst: [u8] = std.buf.slice_u8_mut(mut raw, mark, need)
+            let at: u64 = 0
+            while n - at >= 16 { std.simd.u8x16.store(std.simd.u8x16.load(cipher, at) ^ std.simd.u8x16.load(ks, 16 + at), mut dst, at); at += 16 }
+            let rem: u64 = n - at
+            if rem >= 8 { let a = std.bytes.load_u64_le(cipher, at) ^ std.bytes.load_u64_le(ks, 16 + at); let b = std.bytes.load_u64_le(cipher, n - 8) ^ std.bytes.load_u64_le(ks, 16 + n - 8); std.bytes.store_u64_le_slice(mut dst, at, a); std.bytes.store_u64_le_slice(mut dst, n - 8, b) }
+            else if rem >= 4 { let a = std.bytes.load_u32_le(cipher, at) ^ std.bytes.load_u32_le(ks, 16 + at); let b = std.bytes.load_u32_le(cipher, n - 4) ^ std.bytes.load_u32_le(ks, 16 + n - 4); std.bytes.store_u32_le_slice(mut dst, at, a); std.bytes.store_u32_le_slice(mut dst, n - 4, b) }
+            else if rem >= 2 { std.bytes.store_u16_le_slice(mut dst, at, std.bytes.load_u16_le(cipher, at) ^ std.bytes.load_u16_le(ks, 16 + at)); dst[n - 1] = cipher[n - 1] ^ ks[16 + n - 1] }
+            else if rem == 1 { dst[at] = cipher[at] ^ ks[16 + at] }
+        }
+        std.mem.volatile_zero(mut ks)
+        out = std.bytes.Bytes.from_vec(Vec<u8> { items: move raw })
+        out.truncate(need)
+        return true
+    }
+    let j0: [u8; 16] = [0; 16]
+    if !gcm_hw_ctr(mut j0, rkv, ctr, GCM_ZERO80[0..16]) { return false }
+    if !gcm_auth_hw(ghash_h, j0, aad, cipher, mut tag) {
+        gcm_auth_sw(ghash_h, j0, aad, cipher, mut tag)
+    }
+    std.mem.volatile_zero(mut j0)
+    let valid = ct_eq16(tag, want)
+    std.mem.volatile_zero(mut tag)
+    if !valid { fail AeadError.BadTag }
+    if cipher.len == 0 { return true }
+    let mark: u64 = out.len()
+    out.reserve(cipher.len)
+    let saved_cap: u64 = out.cap()
+    let need: u64 = mark + cipher.len
+    let raw: buf<u8> = std.bytes.Bytes.into_buf(std.mem.replace<std.bytes.Bytes>(mut out, std.bytes.Bytes.new()))
+    gcm_grow_u8(mut raw, mark, saved_cap)
+    std.bytes.store_u32_be_slice(mut ctr, 12, 2u32)
+    let ok: bool = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut raw, mark, need)
+        let opened = gcm_hw_ctr_single(rkv, mut ctr, 2u32, cipher, mut dst)
+        if !opened { std.mem.volatile_zero(mut dst) }
+        opened
+    }
+    out = std.bytes.Bytes.from_vec(Vec<u8> { items: move raw })
+    out.truncate(if ok { need } else { mark })
+    ok
+}
+
+/// With `H = E_K(0)` precomputed on key installation, the first batch starts at `first = 1`,
+/// yielding `E_K(J0)` in block 0 and 15 counter blocks (`2..=16`); subsequent batches are 16
+/// counter blocks each. Uses `wrapping_add` so unused trailing lanes in the final 16-block batch
+/// near [[AES_GCM_MAX_LEN]] never trap on `u32` overflow; callers bound plaintext length so
+/// wrapped counter slots are never consumed and `batch` is volatile-zeroed after use.
+priv fn gcm_batch_ctr(keys: [u8; 3840], rounds: u64, nonce: [u8; 12], first: u32, mut batch: [u8; 256]) {
+    let lo = std.bytes.load_u64_le(nonce, 0)
+    let hi = std.bytes.load_u32_le(nonce, 8)
+    for i in 0..16 {
+        let at: u64 = 16 * i
+        std.bytes.store_u64_le_slice(mut batch, at, lo)
+        std.bytes.store_u32_le_slice(mut batch, at + 8, hi)
+        std.bytes.store_u32_be_slice(mut batch, at + 12, first.wrapping_add(i.to_u32()))
+    }
+    aes_encrypt(keys, rounds, mut batch)
+}
+
+priv fn gcm_xor_span(
+    keys: [u8; 3840],
+    rounds: u64,
+    nonce: [u8; 12],
+    mut batch: [u8; 256],
+    base: u64,
+    pos: u64,
+    src: [u8],
+    mut dst: std.bytes.SpareWriter,
+) -> (u64, u64) {
+    let b = base
+    let p = pos
+    let at: u64 = 0
+    while at < src.len {
+        if b == 256 {
+            gcm_batch_ctr(keys, rounds, nonce, 2 + (p / 16).to_u32(), mut batch)
+            b = 0
+        }
+        let n = std.num.min<u64>(256 - b, src.len - at)
+        dst.push_xor(src[at..at + n], batch[b..b + n])
+        at += n
+        b += n
+        p += n
+    }
+    (b, p)
+}
+
+/// Software AES-CTR XOR for a slice destination: XORs `src` with the batched keystream
+/// `E_K(ctr), E_K(inc32(ctr)), ...` into `dst[0..src.len]` for any `src.len`. `batch` holds
+/// the 16-block batch ending at `base` consumed bytes for message offset `pos`; returns
+/// `(base, pos)` advanced by `src.len`. Reuses [[gcm_batch_ctr]]; the caller wipes `batch`.
+priv fn gcm_ctr_xor_slice(
+    keys: [u8; 3840],
+    rounds: u64,
+    nonce: [u8; 12],
+    mut batch: [u8; 256],
+    base: u64,
+    pos: u64,
+    src: [u8],
+    mut dst: [u8],
+) -> (u64, u64) requires (rounds == 10 || rounds == 14) && dst.len >= src.len {
+    let b = base
+    let p = pos
+    let at: u64 = 0
+    while at < src.len {
+        if b == 256 {
+            gcm_batch_ctr(keys, rounds, nonce, 2 + (p >> 4).to_u32(), mut batch)
+            b = 0
+        }
+        let n = std.num.min<u64>(256 - b, src.len - at)
+        cc_xor_exact(src[at..at + n], batch[b..b + n], mut dst[at..at + n])
+        at += n
+        b += n
+        p += n
+    }
+    (b, p)
+}
+
+priv fn gcm_seal_spans_hoisted(
+    planes: [u8; 3840],
+    rounds: u64,
+    tbl: [u8],
+    powers: u64,
+    nonce: [u8; 12],
+    aad: [u8],
+    s0: [u8],
+    s1: [u8],
+    s2: [u8],
+    mut out: std.bytes.Bytes,
+) fails { AeadError }
+    requires (rounds == 10 || rounds == 14) && ((powers == 1 && tbl.len >= 512) || (powers == 4 && tbl.len >= 2048) || (powers == 8 && tbl.len >= 4096)) {
+    if gcm_spans_too_long(aad, s0, s1, s2) { fail AeadError.InputTooLong }
+    let total_len: u64 = s0.len + s1.len + s2.len
+    let batch: [u8; 256] = [0; 256]
+    gcm_batch_ctr(planes, rounds, nonce, 1, mut batch)
+    let j0: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut j0, batch[0..16])
+    let mark: u64 = out.len()
+    out.reserve(total_len + AEAD_TAG_LEN)
+    if total_len > 0 {
+        let _ = out.write_spare(total_len, |mut dst: std.bytes.SpareWriter| -> () {
+            let (b0, p0) = gcm_xor_span(planes, rounds, nonce, mut batch, 16, 0, s0, mut dst)
+            let (b1, p1) = gcm_xor_span(planes, rounds, nonce, mut batch, b0, p0, s1, mut dst)
+            let (_b2, _p2) = gcm_xor_span(planes, rounds, nonce, mut batch, b1, p1, s2, mut dst)
+        })
+    }
+    std.mem.volatile_zero(mut batch)
+    let tag: [u8; 16] = [0; 16]
+    gcm_auth_tbl(tbl, powers, j0, aad, out.view_of()[mark..mark + total_len], mut tag)
+    std.mem.volatile_zero(mut j0)
+    out.push_bytes(tag)
+}
+
+priv fn gcm_seal_spans_sw(
+    rk: [u8; 240],
+    rounds: u64,
+    ghash_h: [u8],
+    nonce: [u8; 12],
+    aad: [u8],
+    s0: [u8],
+    s1: [u8],
+    s2: [u8],
+    mut out: std.bytes.Bytes,
+) fails { AeadError } requires (rounds == 10 || rounds == 14) && ghash_h.len >= 16 {
+    let planes: [u8; 3840] = [0; 3840]
+    defer gcm_zero_prefix(mut planes, 256 * (rounds + 1))
+    aes_rk_to_planes(rk, rounds, mut planes)
+    let span = std.num.max<u64>(aad.len, s0.len + s1.len + s2.len)
+    if span < 64 {
+        let tbl: [u8; 512] = [0; 512]
+        defer std.mem.volatile_zero(mut tbl)
+        gcm_tbl_from_h(ghash_h, mut tbl, 1)
+        gcm_seal_spans_hoisted(planes, rounds, tbl, 1, nonce, aad, s0, s1, s2, mut out)?
+    } else if span < 4096 {
+        let tbl: [u8; 2048] = [0; 2048]
+        defer std.mem.volatile_zero(mut tbl)
+        gcm_tbl_from_h(ghash_h, mut tbl, 4)
+        gcm_seal_spans_hoisted(planes, rounds, tbl, 4, nonce, aad, s0, s1, s2, mut out)?
+    } else {
+        let tbl: [u8; 4096] = [0; 4096]
+        defer std.mem.volatile_zero(mut tbl)
+        gcm_tbl_from_h(ghash_h, mut tbl, 8)
+        gcm_seal_spans_hoisted(planes, rounds, tbl, 8, nonce, aad, s0, s1, s2, mut out)?
+    }
+}
+
+priv fn gcm_seal_spans_precomputed(
+    rk: [u8; 240],
+    rounds: u64,
+    ghash_h: [u8],
+    nonce: [u8; 12],
+    aad: [u8],
+    s0: [u8],
+    s1: [u8],
+    s2: [u8],
+    mut out: std.bytes.Bytes,
+) fails { AeadError } requires (rounds == 10 || rounds == 14) && ghash_h.len >= 16 {
+    if gcm_spans_too_long(aad, s0, s1, s2) { fail AeadError.InputTooLong }
+    if gcm_seal_spans_hw(rk, rounds, ghash_h, nonce, aad, s0, s1, s2, mut out) { return }
+    gcm_seal_spans_sw(rk, rounds, ghash_h, nonce, aad, s0, s1, s2, mut out)?
+}
+
+priv fn gcm_open_precomputed(
+    rk: [u8; 240],
+    rounds: u64,
+    ghash_h: [u8],
+    n_lo: u64,
+    n_hi: u32,
+    aad: [u8],
+    sealed: [u8],
+    mut out: std.bytes.Bytes,
+) fails { AeadError } requires ghash_h.len >= 16 {
+    if aad.len > AES_GCM_MAX_AAD { fail AeadError.InputTooLong }
+    if sealed.len < AEAD_TAG_LEN { fail AeadError.BadTag }
+    let n: u64 = sealed.len - AEAD_TAG_LEN
+    if n > AES_GCM_MAX_LEN { fail AeadError.InputTooLong }
+    if rounds != 10 && rounds != 14 { fail AeadError.BadTag }
+    let opened = gcm_open_hw(rk, rounds, ghash_h, n_lo, n_hi, aad, sealed[0..n], sealed[n..sealed.len], mut out)?
+    if opened { return }
+    let nonce: [u8; 12] = [0; 12]
+    std.bytes.store_u64_le_slice(mut nonce, 0, n_lo)
+    std.bytes.store_u32_le_slice(mut nonce, 8, n_hi)
+    let planes_len: u64 = 256 * (rounds + 1)
+    let planes: [u8; 3840] = [0; 3840]
+    defer gcm_zero_prefix(mut planes, planes_len)
+    let batch: [u8; 256] = [0; 256]
+    defer std.mem.volatile_zero(mut batch)
+    let j0: [u8; 16] = [0; 16]
+    defer std.mem.volatile_zero(mut j0)
+    aes_rk_to_planes(rk, rounds, mut planes)
+    gcm_batch_ctr(planes, rounds, nonce, 1, mut batch)
+    let _ = std.slice.copy_bytes(mut j0, batch[0..16])
+    let tag: [u8; 16] = [0; 16]
+    gcm_auth_from_h(ghash_h, j0, aad, sealed[0..n], mut tag)
+    let valid = ct_eq16(tag, sealed[n..sealed.len])
+    std.mem.volatile_zero(mut tag)
+    if !valid { fail AeadError.BadTag }
+    if n > 0 {
+        let _ = out.write_spare(n, |mut dst: std.bytes.SpareWriter| -> () {
+            let (_b, _p) = gcm_xor_span(planes, rounds, nonce, mut batch, 16, 0, sealed[0..n], mut dst)
+        })
+    }
+}
+
+/// Precomputed AES-128-GCM or AES-256-GCM key schedule (compact FIPS 197 round keys, GHASH subkey
+/// `H = E_K(0^128)`, and—when hardware carry-less multiply is present—precomputed reflected powers
+/// `H^1..H^16`), zero heap allocations.
+///
+/// Intentionally non-`Copy` so expanded round keys and GHASH powers are never copied implicitly.
+/// Call [[AesGcmKey.wipe]] when finished, or wrap in a linear wipe guard / [[Secret]] (via its
+/// [[Wipe]] impl). Opening with a wiped key fails closed with [[AeadError.BadTag]]; sealing or
+/// hoisting from a wiped key traps.
+pub struct AesGcmKey {
+    priv rk: [u8; 240]
+    priv ghash: GhashTable
+    priv rounds: u8
+    priv ghash_ready: u8
+}
+
+@inline
+priv fn AesGcmKey.blank() -> AesGcmKey {
+    AesGcmKey { rk: [0u8; 240], ghash: GhashTable { bytes: [0u8; 272] }, rounds: 0u8, ghash_ready: 0u8 }
+}
+
+/// Expands a 16-byte (AES-128) or 32-byte (AES-256) `key` into a new [[AesGcmKey]].
+/// Fails [[AeadError.InvalidKeyLength]] for any other length.
+pub fn AesGcmKey.new(key: [u8]) -> AesGcmKey fails { AeadError } {
+    if key.len != AES128_KEY_LEN && key.len != AES256_KEY_LEN { fail AeadError.InvalidKeyLength }
+    let k = AesGcmKey.blank()
+    k.rounds = gcm_precompute_key(key, mut k.rk, mut k.ghash.bytes)
+    k.ghash_ready = if gcm_precompute_ghash_table(mut k.ghash.bytes) { 1u8 } else { 0u8 }
+    k
+}
+
+/// Wipes `k`'s previous round keys and GHASH table in place, then expands `key` (16 or 32 bytes)
+/// directly into `k` with zero heap allocation and no return copy. Fails
+/// [[AeadError.InvalidKeyLength]] (leaving `k` wiped) for any other key length.
+pub fn AesGcmKey.init_in_place(mut k: AesGcmKey, key: [u8]) fails { AeadError } {
+    k.wipe()
+    if key.len != AES128_KEY_LEN && key.len != AES256_KEY_LEN { fail AeadError.InvalidKeyLength }
+    k.rounds = gcm_precompute_key(key, mut k.rk, mut k.ghash.bytes)
+    k.ghash_ready = if gcm_precompute_ghash_table(mut k.ghash.bytes) { 1u8 } else { 0u8 }
+}
+
+/// Overwrites `k`'s round keys, GHASH subkey, and cached GHASH powers in place via
+/// `std.mem.volatile_zero` and marks `k` as wiped.
+@inline
+pub fn AesGcmKey.wipe(mut k: AesGcmKey) {
+    std.mem.volatile_zero(mut k.rk)
+    std.mem.volatile_zero(mut k.ghash.bytes)
+    k.rounds = 0u8
+    k.ghash_ready = 0u8
+}
+
+/// Whether `k` is wiped: `rounds`, `ghash_ready`, and every byte of the round keys and GHASH table
+/// are zero, so clearing `rounds` alone never reads as wiped while key material remains.
+@inline
+pub fn AesGcmKey.is_wiped(k: AesGcmKey) -> bool {
+    let acc: u8 = k.rounds | k.ghash_ready
+    for i in 0..240 { acc = acc | k.rk[i] }
+    for i in 0..GCM_GHASH_TABLE_LEN { acc = acc | k.ghash.bytes[i] }
+    acc == 0u8
+}
+
+/// Number of AES rounds (`10` for AES-128, `14` for AES-256, or `0` when wiped).
+@inline
+pub fn AesGcmKey.rounds(k: AesGcmKey) -> u8 { k.rounds }
+
+/// Active prefix length in bytes of [[AesGcmHoisted]]'s 3840-byte bit-plane buffer filled by
+/// [[AesGcmKey.prepare_hoisted]] (`2816` for AES-128, `3840` for AES-256, or `0` when wiped).
+@inline
+pub fn AesGcmKey.planes_len(k: AesGcmKey) -> u64 {
+    if k.rounds == 0u8 { 0u64 } else { 256u64 * (k.rounds.to_u64() + 1u64) }
+}
+
+/// Whether this target executes AES-CTR for `k` in hardware (so callers such as TLS may call
+/// [[AesGcmKey.seal_spans]] directly without allocating or zeroing hoisted software bit-plane and
+/// GHASH tables). Dispatch is invariant for a given process and target.
+pub fn AesGcmKey.has_hw(k: AesGcmKey) -> bool requires k.rounds == 10u8 || k.rounds == 14u8 {
+    let rounds: u64 = k.rounds.to_u64()
+    let zero16: [u8; 16] = [0; 16]
+    let empty: [u8; 1] = [0]
+    gcm_hw_ctr(mut empty, k.rk[0..16 * (rounds + 1)], zero16, b"")
+}
+
+/// One key's AES-GCM sealing state hoisted out of a multi-message loop: a copy of an
+/// [[AesGcmKey]]'s compact round keys, GHASH subkey, and any cached hardware GHASH powers,
+/// their 16-block bit-planes, and GHASH nibble tables for one `powers` (`1`, `4`, or `8`), bound together so a seal never pairs
+/// tables with another key or aggregation width. Zero heap allocations; intentionally non-`Copy`
+/// (about 8 KiB), so keep one in place, fill it with [[AesGcmKey.prepare_hoisted]], and wipe it
+/// with [[AesGcmHoisted.zeroize]]. Sealing from a zeroized state traps.
+pub struct AesGcmHoisted {
+    priv key: AesGcmKey
+    priv planes: [u8; 3840]
+    priv tbl: [u8; 4096]
+    priv powers: u64
+}
+
+/// A zeroized [[AesGcmHoisted]] ready for [[AesGcmKey.prepare_hoisted]].
+pub fn AesGcmHoisted.new() -> AesGcmHoisted {
+    AesGcmHoisted { key: AesGcmKey.blank(), planes: [0u8; 3840], tbl: [0u8; 4096], powers: 0 }
+}
+
+/// Volatile-zeroes `h`'s active bit-plane and GHASH table prefixes and its key copy in place.
+pub fn AesGcmHoisted.zeroize(mut h: AesGcmHoisted) {
+    let planes_len = h.key.planes_len()
+    let tbl_len: u64 = 512 * h.powers
+    gcm_zero_prefix(mut h.planes, planes_len)
+    gcm_zero_prefix(mut h.tbl, tbl_len)
+    h.key.wipe()
+    h.powers = 0
+}
+
+/// Zeroizes `h`, then fills it in place from `k`: a copy of `k`'s compact round keys, GHASH
+/// subkey, and any cached hardware GHASH powers, and (when [[AesGcmKey.has_hw]] is false) their 16-block bit-planes and GHASH nibble
+/// tables for `powers` (`1`, `4`, or `8`), once before sealing multiple messages with
+/// [[AesGcmHoisted.seal_spans]]. On targets where [[AesGcmKey.has_hw]] is true, leaves `planes`
+/// and `tbl` zeroed because [[AesGcmHoisted.seal_spans]] takes the hardware path directly.
+pub fn AesGcmKey.prepare_hoisted(k: AesGcmKey, mut h: AesGcmHoisted, powers: u64)
+    requires (k.rounds == 10u8 || k.rounds == 14u8) && (powers == 1 || powers == 4 || powers == 8) {
+    gcm_hoist_fill(k, mut h, powers)
+}
+
+/// Namespace-level so it may write both [[AesGcmHoisted]]'s and its nested [[AesGcmKey]]'s fields.
+priv fn gcm_hoist_fill(k: AesGcmKey, mut h: AesGcmHoisted, powers: u64)
+    requires (k.rounds == 10u8 || k.rounds == 14u8) && (powers == 1 || powers == 4 || powers == 8) {
+    h.zeroize()
+    let _ = std.slice.copy_bytes(mut h.key.rk, k.rk)
+    let _ = std.slice.copy_bytes(mut h.key.ghash.bytes, k.ghash.bytes)
+    h.key.rounds = k.rounds
+    h.key.ghash_ready = k.ghash_ready
+    h.powers = powers
+    // Hardware AES-CTR in `seal_spans` ignores `planes` and `tbl`; skip building them.
+    if k.has_hw() { return }
+    aes_rk_to_planes(k.rk, k.rounds.to_u64(), mut h.planes)
+    gcm_tbl_from_h(k.ghash.bytes, mut h.tbl, powers)
+}
+
+/// Seals three logical plaintext spans `(s0, s1, s2)` under the key `h` was prepared from; on
+/// targets with AES instructions it seals from `h`'s compact round keys in hardware and leaves its
+/// bit-planes and GHASH tables unread. Appends ciphertext followed by the 16-byte tag. Fails
+/// [[AeadError.InputTooLong]] if plaintext exceeds [[AES_GCM_MAX_LEN]] or AAD exceeds
+/// [[AES_GCM_MAX_AAD]], leaving `out` untouched.
+pub fn AesGcmHoisted.seal_spans(
+    h: AesGcmHoisted,
+    nonce: [u8; 12],
+    aad: [u8],
+    s0: [u8],
+    s1: [u8],
+    s2: [u8],
+    mut out: std.bytes.Bytes,
+) fails { AeadError }
+    requires (h.key.rounds == 10u8 || h.key.rounds == 14u8) && (h.powers == 1 || h.powers == 4 || h.powers == 8) {
+    if gcm_spans_too_long(aad, s0, s1, s2) { fail AeadError.InputTooLong }
+    let rounds = h.key.rounds.to_u64()
+    if gcm_seal_spans_hw(h.key.rk, rounds, h.key.ghash.bytes[0..gcm_ghash_len(h.key.ghash_ready)], nonce, aad, s0, s1, s2, mut out) { return }
+    gcm_seal_spans_hoisted(h.planes, rounds, h.tbl, h.powers, nonce, aad, s0, s1, s2, mut out)?
+}
+
+/// Seals three logical plaintext spans `(s0, s1, s2)` under `k` without staging a contiguous
+/// plaintext copy. Appends ciphertext followed by the 16-byte tag. Fails
+/// [[AeadError.InputTooLong]] if plaintext exceeds [[AES_GCM_MAX_LEN]] or AAD exceeds
+/// [[AES_GCM_MAX_AAD]], leaving `out` untouched.
+pub fn AesGcmKey.seal_spans(
+    k: AesGcmKey,
+    nonce: [u8; 12],
+    aad: [u8],
+    s0: [u8],
+    s1: [u8],
+    s2: [u8],
+    mut out: std.bytes.Bytes,
+) fails { AeadError } requires k.rounds == 10u8 || k.rounds == 14u8 {
+    gcm_seal_spans_precomputed(k.rk, k.rounds.to_u64(), k.ghash.bytes[0..gcm_ghash_len(k.ghash_ready)], nonce, aad, s0, s1, s2, mut out)?
+}
+
+/// Seals `plain` under `k`, appending ciphertext followed by the 16-byte tag.
+/// Fails [[AeadError.InvalidNonceLength]] when `nonce.len != 12` or [[AeadError.InputTooLong]]
+/// when `plain.len > AES_GCM_MAX_LEN` or `aad.len > AES_GCM_MAX_AAD`, leaving `out` untouched.
+/// Never use a nonce twice with the same key: one repeat breaks the encryption.
+@inline
+pub fn AesGcmKey.seal(
+    k: AesGcmKey,
+    nonce: [u8],
+    aad: [u8],
+    plain: [u8],
+    mut out: std.bytes.Bytes,
+) fails { AeadError } requires k.rounds == 10u8 || k.rounds == 14u8 {
+    if nonce.len != AEAD_NONCE_LEN { fail AeadError.InvalidNonceLength }
+    if aad.len > AES_GCM_MAX_AAD || plain.len > AES_GCM_MAX_LEN { fail AeadError.InputTooLong }
+    let n_lo: u64 = std.bytes.load_u64_le(nonce, 0)
+    let n_hi: u32 = std.bytes.load_u32_le(nonce, 8)
+    let rounds: u64 = k.rounds.to_u64()
+    if gcm_seal_single_hw(k.rk, rounds, k.ghash.bytes[0..gcm_ghash_len(k.ghash_ready)], n_lo, n_hi, aad, plain, mut out) { return }
+    let n12 = aead_nonce_from_slice(nonce)?
+    gcm_seal_spans_sw(k.rk, rounds, k.ghash.bytes[0..16], n12, aad, plain, "", "", mut out)?
+}
+
+/// Seals `plain` under `k` into the caller-provided buffer `out` with zero heap allocation:
+/// writes the ciphertext into `out[0..plain.len]` and the 16-byte tag into
+/// `out[plain.len..plain.len + 16]`. Fails [[AeadError.InputTooLong]] when `plain.len` exceeds
+/// [[AES_GCM_MAX_LEN]] or `aad.len` exceeds [[AES_GCM_MAX_AAD]], leaving `out` untouched.
+/// Uses hardware AES-CTR when present, otherwise the bit-sliced AES-CTR and GHASH paths.
+pub fn AesGcmKey.seal_into(
+    k: AesGcmKey,
+    nonce: [u8; 12],
+    aad: [u8],
+    plain: [u8],
+    mut out: [u8],
+) fails { AeadError }
+    requires (k.rounds == 10u8 || k.rounds == 14u8) && out.len >= 16 && out.len - 16 == plain.len {
+    if aad.len > AES_GCM_MAX_AAD || plain.len > AES_GCM_MAX_LEN { fail AeadError.InputTooLong }
+    let rounds = k.rounds.to_u64()
+    let rkv: [u8] = k.rk[0..16 * (rounds + 1)]
+    let n_lo: u64 = std.bytes.load_u64_le(nonce, 0)
+    let n_hi: u32 = std.bytes.load_u32_le(nonce, 8)
+    let gh: [u8] = k.ghash.bytes[0..gcm_ghash_len(k.ghash_ready)]
+    if gcm_hw_seal_body(rkv, gh, n_lo, n_hi, aad, plain, mut out) { return }
+    gcm_seal_into_sw(k.rk, rounds, gh, nonce, aad, plain, mut out)
+}
+
+priv fn gcm_seal_into_sw(rk: [u8; 240], rounds: u64, ghash_h: [u8], nonce: [u8; 12], aad: [u8], plain: [u8], mut out: [u8])
+    requires (rounds == 10 || rounds == 14) && ghash_h.len >= 16 && out.len == plain.len + AEAD_TAG_LEN {
+    let j0: [u8; 16] = [0; 16]; let tag: [u8; 16] = [0; 16]
+    let planes: [u8; 3840] = [0; 3840]; let batch: [u8; 256] = [0; 256]
+    aes_rk_to_planes(rk, rounds, mut planes); gcm_batch_ctr(planes, rounds, nonce, 1, mut batch)
+    let _ = std.slice.copy_bytes(mut j0, batch[0..16])
+    if plain.len > 0 { let (_b, _p) = gcm_ctr_xor_slice(planes, rounds, nonce, mut batch, 16, 0, plain, mut out[0..plain.len]) }
+    gcm_auth_from_h(ghash_h, j0, aad, out[0..plain.len], mut tag)
+    for i in 0..16 { out[plain.len + i] = tag[i] }
+    std.mem.volatile_zero(mut j0); std.mem.volatile_zero(mut tag)
+    std.mem.volatile_zero(mut batch); gcm_zero_prefix(mut planes, 256 * (rounds + 1))
+}
+
+/// Opens `sealed` (ciphertext then 16-byte tag) under `k`, appending plaintext to `out`.
+/// Verifies the tag in constant time before writing any plaintext. Fails
+/// [[AeadError.InvalidNonceLength]] when `nonce.len != 12`, [[AeadError.InputTooLong]] past
+/// NIST SP 800-38D limits, or [[AeadError.BadTag]] on mismatch, truncation, or a wiped key,
+/// leaving `out` untouched.
+@inline
+pub fn AesGcmKey.open(
+    k: AesGcmKey,
+    nonce: [u8],
+    aad: [u8],
+    sealed: [u8],
+    mut out: std.bytes.Bytes,
+) fails { AeadError } {
+    if nonce.len != AEAD_NONCE_LEN { fail AeadError.InvalidNonceLength }
+    gcm_open_precomputed(k.rk, k.rounds.to_u64(), k.ghash.bytes[0..gcm_ghash_len(k.ghash_ready)], std.bytes.load_u64_le(nonce, 0), std.bytes.load_u32_le(nonce, 8), aad, sealed, mut out)?
+}
+
+impl Wipe for AesGcmKey {
+    @inline fn wipe_in_place(mut x: Self) { x.wipe() }
+    @inline fn wipe_blank() -> Self { AesGcmKey.blank() }
+    @inline fn wipe_transfer(mut src: Self, mut dst: Self) {
+        dst.wipe()
+        let _ = std.slice.copy_bytes(mut dst.rk, src.rk)
+        let _ = std.slice.copy_bytes(mut dst.ghash.bytes, src.ghash.bytes)
+        dst.rounds = src.rounds
+        dst.ghash_ready = src.ghash_ready
+        src.wipe()
+    }
+}
+
+/// One-shot AES-GCM (NIST SP 800-38D) seal: appends the ciphertext, as long as `plain`, then the
+/// 16-byte tag. `key` must be 16 or 32 bytes and `nonce` 12 bytes. Fails
+/// [[AeadError.InvalidKeyLength]], [[AeadError.InvalidNonceLength]], or [[AeadError.InputTooLong]]
+/// with `out` untouched. For repeated operations under one key, prefer [[AesGcmKey]]. Never use a
+/// nonce twice with the same key: one repeat breaks the encryption.
+pub fn aes_gcm_seal(
+    key: [u8],
+    nonce: [u8],
+    aad: [u8],
+    plain: [u8],
+    mut out: std.bytes.Bytes,
+) fails { AeadError } {
+    if key.len != AES128_KEY_LEN && key.len != AES256_KEY_LEN { fail AeadError.InvalidKeyLength }
+    let n12 = aead_nonce_from_slice(nonce)?
+    if aad.len > AES_GCM_MAX_AAD || plain.len > AES_GCM_MAX_LEN { fail AeadError.InputTooLong }
+    let rk: [u8; 240] = [0; 240]
+    defer std.mem.volatile_zero(mut rk)
+    let ghash_h: [u8; 16] = [0; 16]
+    defer std.mem.volatile_zero(mut ghash_h)
+    let rounds = gcm_precompute_key(key, mut rk, mut ghash_h).to_u64()
+    if !gcm_seal_single_hw(rk, rounds, ghash_h, std.bytes.load_u64_le(n12, 0), std.bytes.load_u32_le(n12, 8), aad, plain, mut out) {
+        gcm_seal_spans_sw(rk, rounds, ghash_h, n12, aad, plain, "", "", mut out)?
+    }
+}
+
+/// One-shot AES-GCM (NIST SP 800-38D) open: `sealed` is ciphertext then 16-byte tag. Verifies the
+/// tag in constant time before appending any plaintext. Fails [[AeadError.InvalidKeyLength]],
+/// [[AeadError.InvalidNonceLength]], [[AeadError.InputTooLong]], or [[AeadError.BadTag]] with
+/// `out` untouched. For repeated operations under one key, prefer [[AesGcmKey]].
+pub fn aes_gcm_open(
+    key: [u8],
+    nonce: [u8],
+    aad: [u8],
+    sealed: [u8],
+    mut out: std.bytes.Bytes,
+) fails { AeadError } {
+    if key.len != AES128_KEY_LEN && key.len != AES256_KEY_LEN { fail AeadError.InvalidKeyLength }
+    let n12 = aead_nonce_from_slice(nonce)?
+    if aad.len > AES_GCM_MAX_AAD { fail AeadError.InputTooLong }
+    if sealed.len < AEAD_TAG_LEN { fail AeadError.BadTag }
+    if sealed.len - AEAD_TAG_LEN > AES_GCM_MAX_LEN { fail AeadError.InputTooLong }
+    let rk: [u8; 240] = [0; 240]
+    defer std.mem.volatile_zero(mut rk)
+    let ghash_h: [u8; 16] = [0; 16]
+    defer std.mem.volatile_zero(mut ghash_h)
+    let rounds = gcm_precompute_key(key, mut rk, mut ghash_h).to_u64()
+    gcm_open_precomputed(rk, rounds, ghash_h, std.bytes.load_u64_le(n12, 0), std.bytes.load_u32_le(n12, 8), aad, sealed, mut out)?
+}

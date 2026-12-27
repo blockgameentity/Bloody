@@ -1,0 +1,199 @@
+/// Cache-line-blocked 4-bit Count-Min Sketch with periodic halving for Window-TinyLFU
+/// admission filtering (Einziger, Friedman, and Manes).
+///
+/// Each key hashes to a single 32-byte (4 x `u64`) block inside one 64-byte CPU cache line,
+/// selecting four 4-bit saturating counters (one per `u64` word, max value 15). After every
+/// `sample_size` counter increments, all counters halve in place via `(w >> 1) & 0x7777...`
+/// so stale historical popularity decays exponentially and never permanently pollutes the cache.
+namespace cache
+
+priv const SKETCH_MIN_WORDS: u64 = 64u64
+priv const SKETCH_MAX_WORDS: u64 = 1_048_576u64
+priv const SKETCH_RESET_MASK: u64 = 0x7777_7777_7777_7777u64
+priv const SKETCH_MIX2_XOR: u64 = 0x9e37_79b9_7f4a_7c15u64
+
+/// 4-row, 4-bit Count-Min Sketch packed 16 counters per `u64` word in 4-word (32-byte) blocks.
+priv struct TinyLfuSketch {
+    priv table: buf<u64>,
+    /// `(table.len() >> 2) - 1`, or `0` when unallocated.
+    priv block_mask: u64,
+    /// Number of increments since the last halving reset.
+    priv size: u64,
+    /// Increment budget before halving all counters (`10 * target_cap`, capped at `10 * SKETCH_MAX_WORDS`).
+    priv sample_size: u64,
+    /// Current target entry capacity this sketch was sized for.
+    priv target_cap: u64,
+}
+
+/// Returns the power-of-two `u64` word count for `target_cap` entries, clamped to
+/// `[SKETCH_MIN_WORDS, SKETCH_MAX_WORDS]`.
+@inline
+@overflow(wrap)
+priv fn sketch_words_for(target_cap: u64) -> u64 {
+    let want: u64 = if target_cap < SKETCH_MIN_WORDS {
+        SKETCH_MIN_WORDS
+    } else if target_cap > SKETCH_MAX_WORDS {
+        SKETCH_MAX_WORDS
+    } else {
+        target_cap
+    }
+    let words: u64 = SKETCH_MIN_WORDS
+    while words < want && words < SKETCH_MAX_WORDS {
+        words = words << 1
+    }
+    words
+}
+
+/// Creates an empty (unallocated) sketch; used by `Policy.Lru` caches at zero memory cost.
+@inline
+priv fn sketch_empty() -> TinyLfuSketch {
+    TinyLfuSketch {
+        table: std.buf.new<u64>(),
+        block_mask: 0u64,
+        size: 0u64,
+        sample_size: 0u64,
+        target_cap: 0u64,
+    }
+}
+
+/// Clamps `target_cap` to `[16, SKETCH_MAX_WORDS]` so `sample_size` stays proportional to the
+/// bounded 4-bit counter table rather than growing unboundedly when `target_cap` exceeds
+/// `SKETCH_MAX_WORDS`.
+@inline
+priv fn sketch_effective_cap(target_cap: u64) -> u64 {
+    if target_cap < 16u64 {
+        16u64
+    } else if target_cap > SKETCH_MAX_WORDS {
+        SKETCH_MAX_WORDS
+    } else {
+        target_cap
+    }
+}
+
+/// Allocates a sketch sized for `target_cap` live entries.
+priv fn sketch_new(target_cap: u64) -> TinyLfuSketch {
+    let s: TinyLfuSketch = sketch_empty()
+    sketch_resize(mut s, target_cap)
+    s
+}
+
+/// Zeroes all counters while keeping the backing buffer allocated.
+priv fn sketch_clear(mut s: TinyLfuSketch) {
+    if s.table.len() > 0u64 {
+        s.table.fill(0u64)
+    }
+    s.size = 0u64
+}
+
+/// Halves every 4-bit counter in `s.table` in place and halves `s.size`.
+@cold
+@overflow(wrap)
+priv fn sketch_reset(mut s: TinyLfuSketch) {
+    let n: u64 = s.table.len()
+    let slice: [u64] = std.buf.slice_mut<u64>(mut s.table, 0u64, n)
+    for i in 0u64..n {
+        slice[i] = (slice[i] >> 1) & SKETCH_RESET_MASK
+    }
+    s.size = s.size >> 1
+}
+
+/// Records one observation of `mixed_hash` in all 4 rows (saturating at 15), triggering a
+/// periodic halving reset once `s.size` reaches `s.sample_size`.
+@inline
+@overflow(wrap)
+priv fn sketch_increment(mut s: TinyLfuSketch, mixed_hash: u64) {
+    let n: u64 = s.table.len()
+    if n < 4u64 {
+        return
+    }
+    let h1: u64 = mix_hash(mixed_hash)
+    let h2: u64 = mix_hash(h1 ^ SKETCH_MIX2_XOR)
+    let base: u64 = (h1 & s.block_mask) << 2
+    let sh0: u64 = ((h1 >> 20) & 15u64) << 2
+    let sh1: u64 = ((h1 >> 24) & 15u64) << 2
+    let sh2: u64 = ((h2 >> 20) & 15u64) << 2
+    let sh3: u64 = ((h2 >> 24) & 15u64) << 2
+
+    let tbl: [u64] = std.buf.slice_mut<u64>(mut s.table, 0u64, n)
+    let w0: u64 = tbl[base]
+    let w1: u64 = tbl[base + 1u64]
+    let w2: u64 = tbl[base + 2u64]
+    let w3: u64 = tbl[base + 3u64]
+
+    let inc0: u64 = if ((w0 >> sh0) & 15u64) < 15u64 { 1u64 << sh0 } else { 0u64 }
+    let inc1: u64 = if ((w1 >> sh1) & 15u64) < 15u64 { 1u64 << sh1 } else { 0u64 }
+    let inc2: u64 = if ((w2 >> sh2) & 15u64) < 15u64 { 1u64 << sh2 } else { 0u64 }
+    let inc3: u64 = if ((w3 >> sh3) & 15u64) < 15u64 { 1u64 << sh3 } else { 0u64 }
+
+    if (inc0 | inc1 | inc2 | inc3) != 0u64 {
+        tbl[base] = w0 + inc0
+        tbl[base + 1u64] = w1 + inc1
+        tbl[base + 2u64] = w2 + inc2
+        tbl[base + 3u64] = w3 + inc3
+        s.size = s.size + 1u64
+        if s.size >= s.sample_size {
+            sketch_reset(mut s)
+        }
+    }
+}
+
+/// Returns the Count-Min frequency estimate (`0..=15`) for `mixed_hash`.
+@inline
+@overflow(wrap)
+priv fn sketch_estimate(s: TinyLfuSketch, mixed_hash: u64) -> u8 {
+    let n: u64 = s.table.len()
+    if n < 4u64 {
+        return 0u8
+    }
+    let h1: u64 = mix_hash(mixed_hash)
+    let h2: u64 = mix_hash(h1 ^ SKETCH_MIX2_XOR)
+    let base: u64 = (h1 & s.block_mask) << 2
+    let sh0: u64 = ((h1 >> 20) & 15u64) << 2
+    let sh1: u64 = ((h1 >> 24) & 15u64) << 2
+    let sh2: u64 = ((h2 >> 20) & 15u64) << 2
+    let sh3: u64 = ((h2 >> 24) & 15u64) << 2
+
+    let c0: u64 = (s.table.get(base) >> sh0) & 15u64
+    let c1: u64 = (s.table.get(base + 1u64) >> sh1) & 15u64
+    let c2: u64 = (s.table.get(base + 2u64) >> sh2) & 15u64
+    let c3: u64 = (s.table.get(base + 3u64) >> sh3) & 15u64
+
+    let m01: u64 = if c0 < c1 { c0 } else { c1 }
+    let m23: u64 = if c2 < c3 { c2 } else { c3 }
+    (if m01 < m23 { m01 } else { m23 }).to_u8()
+}
+
+/// Grows the sketch's target sample size when a weight-only cache grows past the initial
+/// sketch capacity (preserving amortized accuracy without allocating from `max_weight` bytes).
+@cold
+priv fn sketch_maybe_grow(mut s: TinyLfuSketch, live_entries: u64) {
+    if live_entries <= s.target_cap || s.target_cap >= SKETCH_MAX_WORDS {
+        return
+    }
+    let next_cap: u64 = s.target_cap << 1
+    while next_cap < live_entries && next_cap < SKETCH_MAX_WORDS {
+        next_cap = next_cap << 1
+    }
+    sketch_resize(mut s, next_cap)
+}
+
+/// Resizes `s` to match `target_cap` (shared by `sketch_new`, `sketch_maybe_grow`, and
+/// `Cache.resize` so growing expands accuracy and shrinking releases oversized backing words and
+/// scales down `sample_size`). When the rounded power-of-two word count is unchanged, counters
+/// stay in place and halve while `s.size` is at or above the new `sample_size`.
+@cold
+priv fn sketch_resize(mut s: TinyLfuSketch, target_cap: u64) {
+    let eff: u64 = sketch_effective_cap(target_cap)
+    let next_words: u64 = sketch_words_for(eff)
+    s.target_cap = eff
+    s.sample_size = eff * 10u64
+    if next_words == s.table.len() {
+        while s.size >= s.sample_size {
+            sketch_reset(mut s)
+        }
+        return
+    }
+    s.table = std.buf.filled<u64>(next_words, 0u64)
+    s.block_mask = (next_words >> 2) - 1u64
+    s.size = 0u64
+}

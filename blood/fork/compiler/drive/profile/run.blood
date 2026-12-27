@@ -1,0 +1,920 @@
+/// Standalone binary profiling and `exec_profile_v2` entry point.
+namespace blood.drive;
+
+priv fn prof_bin_is_abs(p: str) -> bool {
+    if p == "" { return false }
+    if std.os.target_os() == 2u8 {
+        blood.drive_core.path_is_drive_abs(p) || blood.drive_core.path_is_unc(p)
+    } else {
+        p.starts_with("/")
+    }
+}
+
+priv fn prof_bin_has_dotdot(p: str) -> bool {
+    for part in p.split("/") {
+        for seg in part.split("\\") {
+            if seg == ".." { return true }
+        }
+    }
+    false
+}
+
+priv fn prof_bin_same_stat(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.kind is std.sys.FileKind.File && b.kind is std.sys.FileKind.File
+        && match (a.file_id(), b.file_id()) {
+            (Option.Some(fa), Option.Some(fb)) => fa == fb
+            _ => false
+        }
+        && b.len == a.len
+        && b.modified.ns == a.modified.ns
+}
+
+/// Returns metadata for `path` after following symbolic links.
+priv fn prof_bin_stat_follow(
+    path: str,
+) -> Result<std.sys.Stat, std.sys.IoError> needs { std.sys.Fs } {
+    try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+}
+
+priv fn prof_bin_path_aliases(bin: str, bin_st: std.sys.Stat, cwd: str, out_raw: str) -> bool needs { std.sys.Fs } {
+    let out = if !prof_bin_is_abs(out_raw) && cwd != "" {
+        blood.drive_core.path_join_sep(cwd, out_raw)
+    } else {
+        out_raw.clone()
+    }
+    if out_raw == bin || out == bin { return true }
+    // Check the writer's exact `out_raw` spelling first so joining `cwd` cannot push a valid
+    // relative path over `PATH_MAX` and make `stat` fail spuriously.
+    if prof_bin_stat_follow(out_raw) is .Ok(os) {
+        return prof_bin_same_stat(bin_st, os)
+    }
+    if out != out_raw {
+        if prof_bin_stat_follow(out) is .Ok(os) {
+            return prof_bin_same_stat(bin_st, os)
+        }
+    }
+    // If `out` does not exist yet AND its parent cannot be resolved while `out` contains `..`,
+    // reject conservatively: `ensure_parent` could create a missing directory and let `..` walk
+    // back across an existing symlink onto `bin`.
+    if prof_bin_has_dotdot(out_raw) || prof_bin_has_dotdot(out) {
+        let p_raw = blood.drive_core.path_parent_dir(out_raw)
+        let p_abs = blood.drive_core.path_parent_dir(out)
+        let raw_ok = p_raw != "" && prof_bin_stat_follow(p_raw) is .Ok
+        let abs_ok = p_abs != "" && prof_bin_stat_follow(p_abs) is .Ok
+        if !raw_ok && !abs_ok { return true }
+    }
+    false
+}
+
+/// How symbolized DWARF source paths should handle `std/...` frames for this profile run.
+priv fn prof_sym_path_mode(lib: QueryStd, sites: ImportSites, root: str) -> ProfSymPathMode needs { std.os.Libc } {
+    if checkout_text_mounted(sites, lib) {
+        .SealedStd { project_root: blood.emit.build_comp_dir(root) }
+    } else {
+        .Workspace
+    }
+}
+
+/// Collects unit sources for a profile build via `qv2_collect_unit_sources`: workspace units use
+/// `build_comp_dir(root)` when `want_lines` is set, while sealed `std-store` units drop the user
+/// project prefix via [[blood.emit.sealed_std_source_request]].
+priv fn prof_k2_collect_sources(
+    sites: ImportSites,
+    units: [blood.query.DevRow],
+    want_lines: bool,
+    root: str,
+    target_triple: str,
+) -> Map<blood.link.UnitId, compiler.UnitSource> needs { std.os.Libc } {
+    let user_req: blood.emit.SourceRequest = if want_lines {
+        .Lines { dir: blood.emit.build_comp_dir(root) }
+    } else {
+        .Traps
+    }
+    let std_req = blood.emit.sealed_std_source_request(user_req, target_triple)
+    let sources = Map.with_capacity<blood.link.UnitId, compiler.UnitSource>(units.len())
+    qv2_collect_unit_sources(units, sites, user_req, std_req, .All, mut sources)
+    sources
+}
+
+/// One alloc-stats sweep over a timed summary. Returns `(updated_summary, parsed_stats, sym_warn, missing_stats)`.
+priv fn profile_collect_alloc_stats(sm: ProfileSummary, alloc_bin: str, args: Vec<str>, rdir: str, alloc_env: Vec<str>, cc_path: str, glue_labels: Map<str, ProfGlueLabel>, sym_mode: ProfSymPathMode, used_separate_alloc_bin: bool, alloc: bool, heap_live: bool, allow_exit: Vec<u8>) -> (Option<ProfileSummary>, Option<ProfParsedStats>, Option<str>, bool) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let alloc_sym_warn: Option<str> = Option.None
+    let alloc_missing_stats = false
+    let parsed_stats_opt: Option<ProfParsedStats> = Option<ProfParsedStats>.None
+    let next_sum: Option<ProfileSummary> = match prof_run_alloc_stats(alloc_bin, args, rdir, alloc_env, alloc, heap_live, allow_exit, glue_labels) {
+        .Some(ps) => {
+            if alloc {
+                if !ps.incomplete {
+                    alloc_sym_warn = profile_symbolize_alloc_callers(alloc_bin, cc_path, glue_labels, sym_mode, mut ps)
+                } else {
+                    // Collapse rows split by raw caller PCs when the snapshot is incomplete.
+                    profile_apply_symbolized_callers(Map.new<u64, Vec<ProfSymLoc>>(), glue_labels, mut ps)
+                }
+            }
+            // Never merge PMU counters emitted by the separate Profile-locate alloc binary into the timed summary.
+            if used_separate_alloc_bin || heap_live { ps.pmu_insns = Option.None; ps.pmu_cycles = Option.None }
+            let upd = profile_apply_alloc_stats(sm, ps)
+            parsed_stats_opt = Option.Some(ps)
+            Option.Some(upd)
+        }
+        .None => {
+            if (alloc || heap_live) && std.os.target_os() < 2u8 { alloc_missing_stats = true }
+            Option.None
+        }
+    }
+    (next_sum, parsed_stats_opt, alloc_sym_warn, alloc_missing_stats)
+}
+
+/// Refreshes Linux RSS and captures CPU samples. Returns `(rss_probe_unavail, samples_opt, sample_failure, sample_notes)`.
+priv fn profile_collect_rss_and_samples(req: ProfileRequest, bin: str, args: Vec<str>, rival_argv: Option<Vec<str>>, rdir: str, cc_path: str, allow_exit: Vec<u8>, sum_from_threads: bool, sample_root: str, sample_labels: Map<str, (str, str)>, sym_mode: ProfSymPathMode, want_sample: bool, mut summary_opt: Option<ProfileSummary>, mut duel_opt: Option<ProfileDuel>, mut thr_opt: Option<ProfileThreadSweep>) -> (bool, Option<ProfileSamples>, Option<ProfileFailure>, Vec<str>) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let rss_probe_unavail = false
+    if std.os.target() is .Linux && (summary_opt is Option.Some || duel_opt is Option.Some || thr_opt is Option.Some) {
+        let rss_target = ProfRssTarget { bin: bin.clone(), args: args.clone(), rival_argv: rival_argv.clone(), rdir: rdir.clone(), cc_path: cc_path.clone(), allow_exit: allow_exit.clone(), sum_from_threads }
+        rss_probe_unavail = prof_refresh_linux_rss(rss_target, mut summary_opt, mut duel_opt, mut thr_opt)
+    }
+    let samples_opt: Option<ProfileSamples> = Option<ProfileSamples>.None
+    let sample_failure: Option<ProfileFailure> = Option<ProfileFailure>.None
+    let sample_notes: Vec<str> = []
+    if want_sample {
+        let hint_ms = match summary_opt { .Some(sm) => sm.wall_ms, .None => 0.0 }
+        let sout0 = prof_collect_samples(req, bin, sample_root, cc_path, sample_labels, hint_ms, sym_mode)
+        let sout = prof_retry_linux_perf_user(req, bin, cc_path, sample_labels, sym_mode, move sout0)
+        samples_opt = sout.samples
+        sample_failure = sout.failure
+        sample_notes = sout.notes
+        if samples_opt is .Some(_) && req.threads.len() > 1 {
+            if profile_base_threads(req.threads) is .Some(bt) {
+                sample_notes.push("CPU sampling ran at base thread count t=$bt; pass a single --threads N to sample another")
+            }
+        }
+    }
+    (rss_probe_unavail, samples_opt, sample_failure, sample_notes)
+}
+
+priv struct ProfOutcome { priv failure: Option<ProfileFailure>, priv exit_code: u8, priv allow_save: bool, priv saved: Option<str>, priv compare: Option<ProfileCompare> }
+
+/// Evaluates run failures, finalizes the exit code, and compares/saves the receipt.
+priv fn profile_finalize_and_save_receipt(req: ProfileRequest, pt: ProfileTarget, summary_opt: Option<ProfileSummary>, ck_opt: Option<u64>, duel_opt: Option<ProfileDuel>, thr_opt: Option<ProfileThreadSweep>, sums_opt: Option<Map<str, u64>>, baseline: Option<ProfileReceipt>, sample_failure: Option<ProfileFailure>, exit_code: u8, sample_lines: bool, want_sample: bool, fmt: blood.diag.RenderFormat, receipt_root: str = "", receipt_entry: str = "") -> Result<ProfOutcome, blood.diag.Rendered> needs { std.os.Libc } {
+    let failure: Option<ProfileFailure> = .None
+    if summary_opt is .Some(sum) { failure = prof_run_failure_with(sum.run_results, ck_opt, "Blood", req.allow_exit, req.no_checksum) }
+    if duel_opt is .Some(dl) && failure is .None && (dl.verdict == "FAILED_RUN" || dl.verdict == "CHECKSUM_MISMATCH") {
+        failure = .Some(ProfileFailure { verdict: dl.verdict.clone(), reason: dl.reason.clone() })
+    }
+    if thr_opt is .Some(sweep) && failure is .None {
+        for row in sweep.rows {
+            failure = prof_run_failure_with(row.run_results, ck_opt, "threads=${row.threads}", req.allow_exit, req.no_checksum)
+            if failure is .Some { break }
+        }
+    }
+    // `--sums` holds the checksum each entry must print: a run that differs fails.
+    if !req.no_checksum && sums_opt is .Some(sums) && summary_opt is Option.Some {
+        if failure is .None && blood.runner.bench_lookup_key<u64>(sums, req.entry) is .Some(want) && ck_opt != Option.Some(want) {
+            failure = .Some(ProfileFailure { verdict: "CHECKSUM_MISMATCH", reason: "checksum differs from --sums" })
+        }
+    }
+    let run_failure = move failure
+    let (report_failure, next_exit, allow_save) = prof_profile_finalize_outcome(run_failure, sample_failure, exit_code)
+    let duel_ck_mismatch = duel_opt is .Some(dl) && dl.verdict == "CHECKSUM_MISMATCH"
+    let run_ck_mismatch = run_failure is .Some(rf) && rf.verdict == "CHECKSUM_MISMATCH"
+    failure = prof_with_checksum_hint(report_failure, duel_ck_mismatch, run_ck_mismatch && prof_can_suggest_no_checksum(req))
+    let out_exit = next_exit
+    let saved_opt: Option<str> = Option<str>.None
+    let cmp_opt: Option<ProfileCompare> = Option<ProfileCompare>.None
+    if summary_opt is .Some(sum) && (req.save is .Some || req.compare is .Some) && !(sample_lines && req.save is .Some) && !(want_sample && req.compare is .Some) {
+        let rec = profile_make_receipt(pt, sum, req, run_failure, duel_opt, thr_opt)
+        if receipt_entry != "" { rec.entry = receipt_entry.clone() }
+        if req.compare is .Some(tag) && baseline is .Some(base) {
+            let judged = profile_judge_compare_with(tag, base, rec, req.no_checksum)
+            cmp_opt = Option.Some(judged.0)
+            if judged.1 > out_exit { out_exit = judged.1 }
+        }
+        if req.save is .Some(tag) && allow_save {
+            let path = profile_resolve_receipt_in(receipt_root, tag)
+            let wrote = try { profile_save_receipt_jsonl(path, rec)?; Option<i32>.None } catch { std.os.Errno { code } => Option<i32>.Some(code) }
+            if wrote is .Some(ec) { return Result.Err(prof_k2_error("save_failed", "cannot write ${path} (errno $ec)", fmt)) }
+            saved_opt = Option.Some(path)
+        }
+    }
+    Result.Ok(ProfOutcome { failure, exit_code: out_exit, allow_save, saved: saved_opt, compare: cmp_opt })
+}
+
+priv struct ProfNoteInputs {
+    priv pre_notes: Vec<str>, priv alloc_win_note: Option<str>, priv alloc_missing_note: Option<str>, priv heap_live: bool,
+    priv stats_inc: bool, priv parsed_stats_present: bool, priv heap_live_report_missing: bool, priv alloc_sym_warn: Option<str>,
+    priv pre_rss_notes: Vec<str>, priv rss_probe_unavail: bool, priv sample_notes: Vec<str>, priv summary_present: bool,
+    priv save_requested: bool, priv allow_save: bool,
+}
+
+/// Assembles report note lines in canonical order.
+priv fn profile_build_report_note(inp: ProfNoteInputs) -> Option<str> {
+    let ProfNoteInputs {
+        pre_notes, alloc_win_note, alloc_missing_note, heap_live, stats_inc,
+        parsed_stats_present, heap_live_report_missing, alloc_sym_warn,
+        pre_rss_notes, rss_probe_unavail, sample_notes, summary_present,
+        save_requested, allow_save,
+    } = inp
+    let notes: Vec<str> = []
+    for pn in pre_notes { notes.push(pn.clone()) }
+    if alloc_win_note is Option.Some(wn) { notes.push(wn.clone()) }
+    if alloc_missing_note is Option.Some(mn) {
+        notes.push(mn.clone())
+    } else if heap_live && std.os.target_os() < 2u8 && !stats_inc && parsed_stats_present && heap_live_report_missing {
+        notes.push("binary did not emit live-heap rows (rebuild with a runtime supporting BLOOD_PROFILE_HEAP_LIVE=1)")
+    }
+    if alloc_sym_warn is Option.Some(sw) && sw != "" { notes.push("alloc caller symbolization warning: $sw") }
+    if stats_inc { notes.push("runtime alloc stats are incomplete (concurrent exit, lock contention, or OOM; excluded from baseline/compare)") }
+    for bn in pre_rss_notes { notes.push(bn.clone()) }
+    if rss_probe_unavail { notes.push("Linux child RSS probe unavailable (install GNU time); rss may reflect parent harness peak") }
+    for sn in sample_notes { notes.push(sn.clone()) }
+    if summary_present && save_requested && !allow_save { notes.push("baseline receipt not saved because sampling failed") }
+    if notes.len() > 0u64 { Option.Some(std.text.join(notes, "\n")) } else { Option<str>.None }
+}
+
+/// Canonical receipt entry key for `--bin`: resolves `bin`'s parent directory via
+/// [[std.os.physical_path]] (expanding symlinks, folding `.`/`..`, and recovering stored case on
+/// macOS and Windows), falling back to [[checkout_resolve]] on error (such as a search-only `0111`
+/// parent directory on macOS), and keeps the final leaf filename unresolved so distinct symlinked
+/// binaries stay distinct. Returns `bin` verbatim when its parent cannot be resolved so `..` is
+/// never folded lexically. Never strips the project root, so bare-tag and explicit-path
+/// `--save`/`--compare` share one key regardless of CWD.
+priv fn prof_bin_receipt_entry(bin: str) -> str needs { std.os.Libc } {
+    let flavor = std.path.host_flavor()
+    let .Ok(parent) = (try std.path.parent_in(flavor, bin)) else { return bin.clone() }
+    let .Ok(leaf) = (try std.path.file_name_in(flavor, bin)) else { return bin.clone() }
+    let phys_parent = match (try std.os.physical_path(parent)) {
+        .Ok(p) => p
+        .Err(_) => checkout_resolve(parent) ?? return bin.clone()
+    }
+    std.path.normalize_in(flavor, std.path.join_in(flavor, phys_parent, leaf))
+}
+
+/// Standalone `blood profile --bin PATH`: profiles an already-built executable (e.g. built with
+/// `--release --lto=full --pgo=use`) without opening a `.blood` store or rebuilding. Supports
+/// timed runs, `--against`, `--threads`, `--alloc` (via `BLOOD_PROFILE_STATS_FD` + caller-frame
+/// symbolization), `--sample`/`--lines`/`--callers`/`--folded`, `--samply`, `--save`, `--compare`,
+/// and `--sums`.
+pub fn profile_bin_standalone(req: ProfileRequest, emit_hash: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if prof_sample_validate_req(req) is .Some((_, why)) {
+        return prof_k2_error("invalid_request", why, fmt)
+    }
+    if profile_validate_bin_req(req) is .Some((_, why)) {
+        return prof_k2_error("invalid_request", why, fmt)
+    }
+    if profile_validate_heap_live_req(req) is .Some((_, why)) {
+        return prof_k2_error("invalid_request", why, fmt)
+    }
+    let .Some(bin_raw) = req.bin.clone() else {
+        return prof_k2_error("invalid_request", "missing --bin path", fmt)
+    }
+    let entry_lbl = if req.entry != "" { req.entry.clone() } else { bin_raw.clone() }
+    let eff_req = ProfileRequest { entry: entry_lbl.clone(), ..req.clone() }
+    let rival_argv: Option<Vec<str>> = match eff_req.vs_cmd {
+        .Some(vraw) => match profile_split_argv(vraw) {
+            .Ok(value) => Option.Some(value)
+            .Err(error) => return prof_k2_error("invalid_request", error, fmt)
+        }
+        .None => Option.None
+    }
+    let is_samply = eff_req.mode is ProfileMode.Samply
+    let (want_sample, sample_lines): (bool, bool) = match eff_req.mode {
+        ProfileMode.Sample { lines, callers, .. } => (true, lines || callers is Option.Some)
+        _ => (false, false)
+    }
+    let cwd = (try { provide { std.sys.FsSys } { std.sys.cwd()? } }).ok() ?? ""
+    let bin = if !prof_bin_is_abs(bin_raw) && cwd != "" {
+        cli_join_rel_in(std.path.host_flavor(), cwd, bin_raw)
+    } else {
+        bin_raw.clone()
+    }
+    let st = match prof_bin_stat_follow(bin) {
+        .Ok(s) => s
+        .Err(_) => return prof_k2_error("not_found", "cannot access --bin '$bin_raw'", fmt)
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        return prof_k2_error("invalid_request", "--bin '$bin_raw' is not a regular file", fmt)
+    }
+    // Refuse output paths that alias the input executable before spawning any child.
+    if eff_req.mode is ProfileMode.Sample { folded: Option.Some(fp), .. } {
+        if prof_bin_path_aliases(bin, st, cwd, fp) {
+            return prof_k2_error("invalid_request", "--folded cannot overwrite the input --bin executable", fmt)
+        }
+    }
+    let save_bare = eff_req.save is .Some(t) && profile_resolve_receipt_path(t) != t
+    let cmp_bare = eff_req.compare is .Some(t) && profile_resolve_receipt_path(t) != t
+    let receipt_root: Option<str> = if !is_samply && (save_bare || cmp_bare) {
+        let disk = blood.drive_core.system_disk()
+        let probe_dir = if cwd != "" { cwd.clone() } else { "." }
+        query_v2_cwd_root_from(mut disk, probe_dir)
+    } else {
+        .None
+    }
+    let receipt_base = match receipt_root { .Some(r) => r.clone(), .None => "" }
+    let receipt_entry = if !is_samply && (eff_req.save is .Some || eff_req.compare is .Some) {
+        prof_bin_receipt_entry(bin)
+    } else {
+        ""
+    }
+    if is_samply {
+        let is_json = fmt is blood.diag.RenderFormat.Json
+        let is_tty = !is_json && provide { std.sys.SystemStdio } { std.sys.Stdio.is_tty(1i32) }
+        if prof_samply_resolve_save(is_tty, eff_req.save, cwd) is Option.Some(sp) {
+            if prof_bin_path_aliases(bin, st, cwd, sp) {
+                return prof_k2_error("invalid_request", "--save cannot overwrite the input --bin executable", fmt)
+            }
+        }
+    } else if eff_req.save is Option.Some(tag) {
+        let rpath = if save_bare {
+            let .Some(proot) = receipt_root else {
+                return prof_k2_error("invalid_request", "bare --save tag '$tag' requires a Blood project directory (package.blood or workspace.blood); pass an explicit path (e.g. --save ./${tag}.jsonl)", fmt)
+            }
+            profile_resolve_receipt_in(proot, tag)
+        } else {
+            tag.clone()
+        }
+        if prof_bin_path_aliases(bin, st, cwd, rpath) {
+            return prof_k2_error("invalid_request", "--save cannot overwrite the input --bin executable", fmt)
+        }
+    }
+    let samply_tool: Option<str> = if is_samply {
+        match blood.drive_core.find_host_tool("samply", blood.drive_core.ToolKind.Plain) {
+            .Some(p) => Option.Some(p)
+            .None => return prof_k2_error("profiler_unavailable", prof_sample_missing_samply_msg(std.os.target_os()), fmt)
+        }
+    } else { Option<str>.None }
+    if prof_preflight_linux_sampler(eff_req, cwd, fmt) is .Some(err) {
+        return err
+    }
+    let target_triple = blood.drive_core.host_target_triple()
+    let cpu_name = prof_detect_cpu()
+    let mode_lbl = if is_samply { "samply" } else { "bin" }
+    let (sizes, def_hash): (ProfBinSizes, str) = match prof_read_file(bin) {
+        .Some(bb) => {
+            let h = std.hash.Blake3.new()
+            h.update(bb.view_of())
+            (profile_binary_sizes(bb.view_of()), prof_short_hex(blood.hash_from_bytes(h.finish())))
+        }
+        .None => (ProfBinSizes { binary_bytes: st.len, text_bytes: 0u64, stripped_bytes: 0u64 }, "")
+    }
+    let baseline: Option<ProfileReceipt> = match (try prof_pin_baseline(eff_req, target_triple, cpu_name, mode_lbl, receipt_base, receipt_entry)) {
+        .Ok(value) => value
+        .Err(err) => return prof_pin_error_rendered(err, fmt)
+    }
+    let sums_opt: Option<Map<str, u64>> = if eff_req.sums is .Some(spath) {
+        match prof_k2_load_sums(spath, fmt) {
+            .Ok(s) => Option.Some(s)
+            .Err(error) => return error
+        }
+    } else { Option<Map<str, u64>>.None }
+    if samply_tool is .Some(sbin) {
+        let report_target = ProfReportTarget {
+            triple: target_triple.clone(),
+            cpu: cpu_name.clone(),
+            def_hash: def_hash.clone(),
+            head: "",
+            emit_hash: emit_hash.clone(),
+            cc_ver: "",
+        }
+        return prof_run_samply(eff_req, sbin, bin, report_target, 0u64, fmt)
+    }
+    let rdir = match (try { blood.drive_core.scratch_work_dir("blood-profile-bin-run")? }) {
+        .Ok(d) => d
+        .Err(blood.drive_core.IoFailed { path, code }) => return prof_k2_error("run_failed", "cannot create scratch dir '$path' (errno $code)", fmt)
+    }
+    defer { let _ = try { std.os.remove_all(rdir)?; true } catch { std.os.Errno { .. } => false } }
+    let cc_path = blood.drive_core.cc_program()
+    let summary_opt: Option<ProfileSummary> = Option<ProfileSummary>.None
+    let ck_opt: Option<u64> = Option<u64>.None
+    let duel_opt: Option<ProfileDuel> = Option<ProfileDuel>.None
+    let thr_opt: Option<ProfileThreadSweep> = Option<ProfileThreadSweep>.None
+    let exit_code = 0u8
+    let allow_nck_hint = eff_req.sums is Option.None
+    if eff_req.vs_cmd is .Some(vraw) && rival_argv is .Some(rargv) {
+        let d_ran = try { Result<(ProfileSummary, Option<u64>, ProfileDuel, u8), ProfRunError>.Ok(prof_run_duel(bin, eff_req.args, vraw, rargv, eff_req.entry, eff_req.runs, eff_req.warmup, eff_req.bytes, sizes, rdir, eff_req.allow_exit, eff_req.no_checksum)?) } catch {
+            error => Result<(ProfileSummary, Option<u64>, ProfileDuel, u8), ProfRunError>.Err(error)
+        }
+        match d_ran {
+            .Ok(res) => { summary_opt = Option.Some(res.0); ck_opt = res.1; duel_opt = Option.Some(res.2); if res.3 > exit_code { exit_code = res.3 } }
+            .Err(error) => return prof_run_error_rendered(ProfRunPhase.Duel, error, allow_nck_hint, fmt)
+        }
+    } else if eff_req.threads.len() == 0 {
+        let ran = try { Result<(ProfileSummary, Option<u64>), ProfRunError>.Ok(prof_run_suite(bin, eff_req.args, eff_req.entry, eff_req.runs, eff_req.warmup, eff_req.bytes, sizes, rdir, eff_req.allow_exit, eff_req.no_checksum)?) } catch {
+            error => Result<(ProfileSummary, Option<u64>), ProfRunError>.Err(error)
+        }
+        match ran {
+            .Ok(pair) => { summary_opt = Option.Some(pair.0); ck_opt = pair.1 }
+            .Err(error) => return prof_run_error_rendered(ProfRunPhase.Run, error, allow_nck_hint, fmt)
+        }
+    }
+    let sum_from_threads = false
+    if eff_req.threads.len() > 0 {
+        let t_ran = try { Result<(ProfileThreadSweep, Option<ProfileSummary>, Option<u64>), ProfRunError>.Ok(prof_run_threads(bin, eff_req.args, eff_req.threads, eff_req.runs, eff_req.warmup, eff_req.bytes, sizes, eff_req.entry, rdir, eff_req.no_checksum)?) } catch {
+            error => Result<(ProfileThreadSweep, Option<ProfileSummary>, Option<u64>), ProfRunError>.Err(error)
+        }
+        match t_ran {
+            .Ok(tres) => {
+                thr_opt = Option.Some(tres.0)
+                if summary_opt is .None { summary_opt = tres.1; ck_opt = tres.2; sum_from_threads = true }
+            }
+            .Err(error) => return prof_run_error_rendered(ProfRunPhase.ThreadSweep, error, allow_nck_hint, fmt)
+        }
+    }
+    let parsed_stats_opt: Option<ProfParsedStats> = Option<ProfParsedStats>.None
+    let alloc_win_note = false
+    let alloc_sym_warn: Option<str> = Option.None
+    let alloc_missing_stats = false
+    let empty_glue = Map.new<str, ProfGlueLabel>()
+    let next_sum: Option<ProfileSummary> = match summary_opt {
+        .Some(sm) => {
+            if std.os.target_os() == 2u8 && (eff_req.alloc || eff_req.heap_live) { alloc_win_note = true }
+            let alloc_env: Vec<str> = if std.os.target_os() < 2u8 && sum_from_threads {
+                let bt = match thr_opt { .Some(ts) => ts.base_threads, .None => eff_req.threads[0] }
+                profile_with_thread_env(provide { std.sys.ProcSys } { std.sys.inherited_env() }, bt)
+            } else { [] }
+            let (next_s, parsed, warn, miss) = profile_collect_alloc_stats(sm, bin, eff_req.args, rdir, alloc_env, cc_path, empty_glue, .Workspace, false, eff_req.alloc, eff_req.heap_live, eff_req.allow_exit)
+            alloc_sym_warn = warn
+            alloc_missing_stats = miss
+            parsed_stats_opt = parsed
+            next_s
+        }
+        .None => Option.None,
+    }
+    if next_sum is Option.Some { summary_opt = next_sum }
+    let (rss_probe_unavail, samples_opt, sample_failure, sample_notes) = profile_collect_rss_and_samples(eff_req, bin, eff_req.args, rival_argv, rdir, cc_path, eff_req.allow_exit, sum_from_threads, cwd, Map.new<str, (str, str)>(), .Workspace, want_sample, mut summary_opt, mut duel_opt, mut thr_opt)
+    let alloc_opt = prof_build_alloc_report(eff_req, [], parsed_stats_opt, summary_opt)
+    let heap_live_opt = prof_build_heap_live_report(eff_req, parsed_stats_opt)
+    let pt = ProfileTarget {
+        entry: entry_lbl, def_hash, head: "", cpu: cpu_name, triple: target_triple,
+        emit_hash: emit_hash.clone(), cc_digest: "", std_store: "none", std_store_ok: true,
+        build_mode: mode_lbl, objects_scanned: 0u64, objdump: Option.None, checksum: ck_opt,
+    }
+    let fout = match profile_finalize_and_save_receipt(eff_req, pt, summary_opt, ck_opt, duel_opt, thr_opt, sums_opt, baseline, sample_failure, exit_code, sample_lines, want_sample, fmt, receipt_base, receipt_entry) {
+        .Ok(value) => value,
+        .Err(error) => return error,
+    }
+    let ProfOutcome { failure, exit_code: out_exit, allow_save, saved: saved_opt, compare: cmp_opt } = fout
+    exit_code = out_exit
+    let stats_inc: bool = match parsed_stats_opt { .Some(ps) => ps.incomplete, .None => false }
+    let note_opt = profile_build_report_note(ProfNoteInputs {
+        pre_notes: [],
+        alloc_win_note: if alloc_win_note { Option.Some("runtime alloc/heap-live stats via BLOOD_PROFILE_STATS_FD are POSIX-only (Linux/macOS)") } else { Option<str>.None },
+        alloc_missing_note: if alloc_missing_stats { Option.Some("binary did not emit BLOOD_PROFILE_STATS_FD stats (not a Blood binary, exited abnormally, or missing runtime exit hook)") } else { Option<str>.None },
+        heap_live: eff_req.heap_live,
+        stats_inc,
+        parsed_stats_present: parsed_stats_opt is Option.Some,
+        heap_live_report_missing: heap_live_opt is Option.None,
+        alloc_sym_warn,
+        pre_rss_notes: [],
+        rss_probe_unavail,
+        sample_notes,
+        summary_present: summary_opt is Option.Some,
+        save_requested: eff_req.save is Option.Some,
+        allow_save,
+    })
+    let rep = ProfileReport {
+        schema: PROFILE_SCHEMA_V1, ok: exit_code == 0u8, exit_code, failure,
+        target: pt, summary: summary_opt, hot: [], findings: [],
+        saved: saved_opt, compare: cmp_opt, samples: samples_opt, duel: duel_opt,
+        mca: Option<ProfileMca>.None, alloc: alloc_opt, heap_live: heap_live_opt, threads: thr_opt,
+        note: note_opt, static_census: Option<ProfileStaticCensus>.None,
+    }
+    render_profile(rep, fmt)
+}
+
+/// Resolve the C compiler for an Android profile build once, refusing only Android targets with
+/// neither `BLOOD_CC` nor an installed Android NDK `clang`. Non-Android targets return `None` so
+/// the caller falls back to `cc_program_for`.
+priv fn profile_resolve_android_cc(target: blood.drive_core.Target, blood_cc: str, ndk_clang: Option<str>) -> Result<Option<str>, str> {
+    if !target.is_android() {
+        return .Ok(Option<str>.None)
+    }
+    if blood_cc != "" {
+        return .Ok(Option.Some(blood_cc.clone()))
+    }
+    if ndk_clang is Option.Some(p) {
+        return .Ok(Option.Some(p.clone()))
+    }
+    .Err(blood.drive_core.android_ndk_missing_message())
+}
+
+fn exec_profile_v2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.os.Errno, blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.drive_core.Corrupt } {
+    let fmt = inv.format
+    let .Profile { req } = inv.cmd.clone() else {
+        return blood.diag.Rendered { text: "error: not a profile request\n", code: 2u8 }
+    }
+    if req.bin is Option.Some {
+        return profile_bin_standalone(req, prof_short_hex(identity.image), fmt)
+    }
+    if profile_validate_cdylib_req(req) is .Some((_, why)) {
+        return prof_k2_error("invalid_request", why, fmt)
+    }
+    if profile_validate_heap_live_req(req) is .Some((_, why)) {
+        return prof_k2_error("invalid_request", why, fmt)
+    }
+    if req.mode is ProfileMode.Profdata { .. } {
+        return profile_profdata_exec(inv, root, mut lib, identity, req, mut prof)?
+    }
+    if prof_sample_validate_req(req) is .Some((_, why)) {
+        return prof_k2_error("invalid_request", why, fmt)
+    }
+    let rival_argv: Option<Vec<str>> = match req.vs_cmd {
+        .Some(vraw) => match profile_split_argv(vraw) {
+            .Ok(value) => Option.Some(value)
+            .Err(error) => return prof_k2_error("invalid_request", error, fmt)
+        }
+        .None => Option.None
+    }
+    if req.mode is ProfileMode.Prove { .. } {
+        return profile_prove_k2(inv, root, mut lib, identity, req, mut prof)?
+    }
+    let is_asm = req.mode is ProfileMode.Asm { .. }
+    let is_samply = req.mode is ProfileMode.Samply
+    let (want_sample, sample_lines): (bool, bool) = match req.mode {
+        ProfileMode.Sample { lines, callers, .. } => (true, lines || callers is Option.Some)
+        _ => (false, false)
+    }
+    let samply_tool: Option<str> = if is_samply {
+        match blood.drive_core.find_host_tool("samply", blood.drive_core.ToolKind.Plain) {
+            .Some(p) => Option.Some(p)
+            .None => return prof_k2_error("profiler_unavailable", prof_sample_missing_samply_msg(std.os.target_os()), fmt)
+        }
+    } else { Option<str>.None }
+    // Preflight Linux CPU sampler availability before spending a build + timed runs.
+    if prof_preflight_linux_sampler(req, root, fmt) is .Some(err) {
+        return err
+    }
+    let mode: ProfileBuildMode = match req.mode {
+        ProfileMode.Static | ProfileMode.Asm { .. } => ProfileBuildMode.Static
+        ProfileMode.Samply => ProfileBuildMode.Release
+        _ => if req.release_only { ProfileBuildMode.Release } else { ProfileBuildMode.Hybrid }
+    }
+    let mode_lbl = if is_asm { "asm" } else if is_samply { "samply" } else { match mode { ProfileBuildMode.Static => "static", ProfileBuildMode.Release => "release", ProfileBuildMode.Hybrid => "hybrid" } }
+    // The entry is resolved against the declarations before the check: nothing is `not_found`
+    // and one dotted name in two packages is `ambiguous_target`, never two roots.
+    if req.target != "" {
+        let resolved_target = resolve_cli_target(req.target)
+        if blood.drive_core.apple_target_refusal(resolved_target) is .Some(why) {
+            return prof_k2_error("build_failed", why, fmt)
+        }
+        if (try blood.drive_core.Target.parse_or_host(resolved_target)) is .Err(blood.drive_core.TargetInvalid.Unrecognized { text }) {
+            return prof_k2_error("build_failed", blood.drive_core.unrecognized_target_message(text), fmt)
+        }
+    }
+    let qroots: Qv2Roots = if req.cdylib {
+        Qv2Roots.Cdylib { target: req.entry.clone() }
+    } else {
+        Qv2Roots.Entry { name: req.entry.clone(), verb: "profile" }
+    }
+    let read = match qv2_b2b_prepare_at(inv, root, mut lib, identity, inv.cmd, qroots, Option<Qv2Injection>.None, [], mut prof)? {
+        .Ok(value) => value
+        .Err(error) => return error
+    }
+    defer read.cs.close()
+    if !read.cs.is_clean() { return qv2_b2b_verdict(mut read, fmt, "profile") }
+    if read.roots.len() != 1 { return prof_k2_error("not_found", "no definition named `${req.entry}`", fmt) }
+    let root2 = read.roots[0].clone()
+    let req = if root2.name != "" { ProfileRequest { entry: root2.name.clone(), ..req } } else { req }
+    let prog_res: Result<blood.query.ClosedBundle, blood.query.QueryFault> = try read.cs.closed(root2.product)
+    let prog = match prog_res {
+        .Ok(value) => value
+        .Err(error) => return prof_k2_error("build_failed", "cannot close ${req.entry}: ${qv2_query_fault_text(error)}", fmt)
+    }
+    let target_triple = read.target.clone()
+    let host_triple = blood.drive_core.host_target_triple()
+    if !(mode is ProfileBuildMode.Static) && target_triple != host_triple {
+        return prof_k2_error("unsupported_target", "cannot execute target '$target_triple' on host '$host_triple' (pass --static to inspect a cross-target binary)", fmt)
+    }
+    let parsed_target = match (try blood.drive_core.Target.parse_or_host(target_triple)).ok() {
+        .Some(pt) => pt
+        .None => return prof_k2_error("build_failed", blood.drive_core.unrecognized_target_message(target_triple), fmt)
+    }
+    let android_cc: Option<str> = if parsed_target.is_android() {
+        let blood_cc = blood.drive_core.env_text("BLOOD_CC")
+        let ndk = if blood_cc == "" { blood.drive_core.android_ndk_clang() } else { Option<str>.None }
+        match profile_resolve_android_cc(parsed_target, blood_cc, ndk) {
+            .Ok(value) => value
+            .Err(why) => return prof_k2_error("build_failed", why, fmt)
+        }
+    } else {
+        Option<str>.None
+    }
+    let cpu_name = prof_detect_cpu()
+    let def_hash = prof_k2_def_hash(read, root2.product)
+    let head = prof_k2_head(read)
+    let link_res: Result<blood.query.LinkInputs, blood.query.QueryFault> = try read.cs.selected_link(root2.product)
+    let link = match link_res {
+        .Ok(value) => value
+        .Err(error) => return prof_k2_error("build_failed", "cannot read the selected link: ${qv2_query_fault_text(error)}", fmt)
+    }
+    let unit_names = prof_k2_unit_names(link)
+    // Pin the comparison baseline and `--sums` table before anything is built or run, as V1 does:
+    // a missing, non-UTF-8 or malformed judge input refuses without spending a build.
+    let baseline: Option<ProfileReceipt> = match (try prof_pin_baseline(req, target_triple, cpu_name, mode_lbl, root, req.entry)) {
+        .Ok(value) => value
+        .Err(err) => return prof_pin_error_rendered(err, fmt)
+    }
+    let sums_opt: Option<Map<str, u64>> = if !(mode is ProfileBuildMode.Static) && req.sums is .Some(spath) {
+        match prof_k2_load_sums(spath, fmt) {
+            .Ok(s) => Option.Some(s)
+            .Err(error) => return error
+        }
+    } else { Option<Map<str, u64>>.None }
+    let want_sample_lines = (sample_lines || is_samply) && blood.emit.build_line_tables_target(target_triple)
+    // Keep timed/scanned builds at LocateMode.Off so --alloc never perturbs --save/--compare or
+    // the k2-objects cache; build a separate LocateMode.Profile binary solely for the untimed
+    // --alloc pass when unwind tables (.eh_frame) + inline DWARF aren't already present.
+    let want_alloc_bin = req.alloc && !want_sample_lines && !(mode is ProfileBuildMode.Static) && std.os.target_os() < 2u8 && blood.emit.build_line_tables_target(target_triple)
+    let want_lines = (is_asm || sample_lines || is_samply) && blood.emit.build_line_tables_target(target_triple)
+    let sym_mode = prof_sym_path_mode(lib, read.sites, read.root)
+    let run_locate: compiler.LocateMode = if want_sample_lines { compiler.LocateMode.Profile } else { compiler.LocateMode.Off }
+    let emit_locate: compiler.LocateMode = if is_asm && want_lines { compiler.LocateMode.Lines } else if !(mode is ProfileBuildMode.Hybrid) { run_locate } else { compiler.LocateMode.Off }
+    let sources = prof_k2_collect_sources(read.sites, link.units.view_of(), want_lines, read.root, target_triple)
+    if mode is ProfileBuildMode.Static {
+        prof_k2_static_abi(mut prog)
+        if req.cdylib {
+            prog = qv2_target_program(move prog, blood.drive_core.LinkKind.CDylib)
+        }
+    }
+    // Names, files and BIR facts for every unit, keyed by symbol hex: what turns a scanned
+    // `__blood_fn_<hex>` back into the definition and file a finding names.
+    let labels = match (try prof_k2_labels(read.sites, read.entries.view_of(), prog, unit_names)) {
+        .Ok(value) => value
+        .Err(gap) => return prof_k2_error("build_failed", "cannot label ${req.entry}: ${blood.drive_core.render_why_human(blood.drive.Why.Unsupported { gap })}", fmt)
+    }
+    let disk = blood.drive_core.system_disk()
+    let scratch = blood.drive_core.scratch_work_dir("blood-profile")?
+    defer { let _ = try { std.os.remove_all(scratch)?; true } catch { std.os.Errno { .. } => false } }
+    let cc_path = match android_cc {
+        Option.Some(p) => p
+        Option.None => blood.drive_core.cc_program_for(parsed_target)
+    }
+    // A release build answers from, and warms, the same `k2-objects` receipts `blood build` uses,
+    // except under `--frozen` or cold-oracle runs where objects stay in disposable scratch.
+    // The remarks build is private scratch: remarks bypass every receipt.
+    let scratch_objs = qv2_artifacts_cache(inv.read_only_store, read.request.mode) is ArtifactsCache.Scratch
+    let release_dir = if scratch_objs { "$scratch/k2-objects" } else { "${read.db}/k2-objects" }
+    let prof_dir = "$scratch/prof-objs"
+    let want_rmk = !(mode is ProfileBuildMode.Release) && !is_asm && !is_samply
+    let prog_rel: Option<blood.query.ClosedBundle> = if mode is ProfileBuildMode.Hybrid { Option.Some(prog.clone()) } else { Option<blood.query.ClosedBundle>.None }
+    let prog_alloc: Option<blood.query.ClosedBundle> = if want_alloc_bin { Option.Some(prog.clone()) } else { Option<blood.query.ClosedBundle>.None }
+    let scan_dir = if want_rmk { "$scratch/objs" } else if want_sample_lines { prof_dir.clone() } else { release_dir.clone() }
+    if prof_k2_make_dir_all(scan_dir, fmt) is .Some(err) { return err }
+    let scan = match prof_k2_emit(move prog, cc_path, scan_dir, identity.emitter, sources, want_rmk, emit_locate, labels.nominal_labels, req.entry, fmt) {
+        .Ok(value) => value
+        .Err(error) => return error
+    }
+    if is_asm {
+        let report_target = ProfReportTarget {
+            triple: target_triple.clone(),
+            cpu: cpu_name.clone(),
+            def_hash: def_hash.clone(),
+            head: head.clone(),
+            emit_hash: prof_short_hex(identity.image),
+            cc_ver: scan.cc.version.clone(),
+        }
+        return prof_run_asm_report(req, scan.result.objects, labels.labels, report_target, cc_path, scratch, want_lines, sym_mode, fmt)
+    }
+    if is_samply {
+        let .Some(sbin) = samply_tool else {
+            return prof_k2_error("profiler_unavailable", prof_sample_missing_samply_msg(std.os.target_os()), fmt)
+        }
+        let sdir = blood.drive_core.scratch_work_dir("blood-profile-samply")?
+        defer { let _ = try { std.os.remove_all(sdir)?; true } catch { std.os.Errno { .. } => false } }
+        let bin = if parsed_target.is_windows() { "$sdir/bin.exe" } else { "$sdir/bin" }
+        let plan = blood.drive_core.LinkPlan { objects: scan.result.objects.clone(), out_path: bin.clone(), purpose: blood.drive_core.EmitPurpose.Release, target: parsed_target, keep_syms: true }
+        if prof_k2_link(plan, root2.native, scan_dir, cc_path, scan.cc, mut disk, req.entry, fmt) is .Some(err) {
+            return err
+        }
+        let report_target = ProfReportTarget {
+            triple: target_triple.clone(),
+            cpu: cpu_name.clone(),
+            def_hash: def_hash.clone(),
+            head: head.clone(),
+            emit_hash: prof_short_hex(identity.image),
+            cc_ver: scan.cc.version.clone(),
+        }
+        return prof_run_samply(req, sbin, bin, report_target, 0u64, fmt)
+    }
+    let bucket_of = Map.new<str, blood.emit.ShardBucket>(); let memo_of = Map.new<str, blood.Hash>(); let mirrored = Map.new<blood.emit.ShardBucket, Set<blood.Hash>>()
+    for row in scan.fn_rows { if labels.hex_by_id.lookup(row.unit_id) is .Some(hx) { bucket_of.insert(hx.clone(), row.bucket); memo_of.insert(hx, row.memo) } }
+    if scan.result.leaves is .Some(rec) {
+        for sh in rec.shards {
+            let st = Set.new<blood.Hash>()
+            for m in sh.picks { let _ = st.insert(m) }
+            for o in sh.owned { let _ = st.insert(o.memo) }
+            mirrored.insert(sh.bucket, st)
+        }
+    }
+    let rt_hexes: Vec<str> = []
+    for (_, ruid) in scan.rt_by_name { if labels.hex_by_id.lookup(ruid) is .Some(rh) { rt_hexes.push(rh) } }
+    let acc = prof_k2_static_acc()
+    let scanned = 0u64
+    let bitcode_objs = 0u64
+    for obj_path in scan.result.objects {
+        // A remarks build publishes one record beside every object. A missing or unreadable one
+        // means the analysis would silently read "no spills, no missed vectorization": refuse.
+        let spill_fns: Set<str> = if want_rmk {
+            let .Some(yb) = prof_read_file("${obj_path}.opt.yaml") else {
+                return prof_k2_error("remarks_missing", "optimization record ${obj_path}.opt.yaml is missing; the remarks build did not publish it", fmt)
+            }
+            match (try (yb).to_str()) {
+                .Ok(yt) => { let (mf, sf) = profile_scan_opt_yaml_with(yt, labels.labels, labels.glue_labels); for f in mf { acc.all.push(f.clone()) }; sf }
+                .Err(_) => return prof_k2_error("remarks_malformed", "optimization record ${obj_path}.opt.yaml is not UTF-8", fmt)
+            }
+        } else { Set.new<str>() }
+        let .Some(ob) = prof_read_file(obj_path) else { continue }
+        if prof_is_llvm_bitcode(ob.view_of()) { bitcode_objs += 1u64; continue }
+        scanned += 1u64
+        prof_k2_scan_object_bytes(ob.view_of(), labels, bucket_of, memo_of, mirrored, rt_hexes, spill_fns, req.filter, req.alloc, mut acc)
+    }
+    let static_tinfo = prof_static_target_info(target_triple)
+    let disasm_tool = prof_find_disasm_tool(cc_path, static_tinfo)
+    let objdump_tool: Option<str> = match disasm_tool {
+        .Some(dt) => Option.Some(dt.path.clone())
+        .None => Option<str>.None
+    }
+    let disasm = prof_run_disasm(disasm_tool, scan.result.objects.view_of(), static_tinfo)
+    prof_k2_merge_objdump(disasm.static_fns, labels.labels, labels.glue_labels, req.filter, mut acc)
+    let all = move acc.all
+    let hot_list = move acc.hot_list
+    let hot_keys = move acc.hot_keys
+    let alloc_sites = move acc.alloc_sites
+    let census_opt: Option<ProfileStaticCensus> = if mode is ProfileBuildMode.Static {
+        Option.Some(profile_build_static_census(hot_list.view_of(), hot_keys.view_of(), disasm, labels.labels, req.filter, req.limit, scanned, static_tinfo, objdump_tool))
+    } else {
+        Option<ProfileStaticCensus>.None
+    }
+    let kept: Vec<ProfileFinding> = [f.clone() for f in all if f.kind is ProfileKind.StdStoreDrift || (req.filter == "" && !prof_is_rt_stub(f.fn_name)) || (req.filter != "" && f.fn_name.contains(req.filter))]
+    let ord = blood.sort_order<ProfOrder>([ProfOrder { kind_rank: prof_kind_info(f.kind).0, inv_count: std.u64.MAX - f.count, name: f.fn_name.clone(), cause: f.cause.clone() } for f in kept])
+    let cap = prof_cap_limit(ord.len(), req.limit)
+    let hord = blood.sort_order<ProfHotOrder>([ProfHotOrder { inv_traps: std.u64.MAX - h.traps, inv_size: std.u64.MAX - h.size_bytes, name: h.fn_name.clone() } for h in hot_list])
+    let hcap = prof_cap_limit(hord.len(), req.limit)
+    let summary_opt: Option<ProfileSummary> = Option<ProfileSummary>.None
+    let ck_opt: Option<u64> = Option<u64>.None
+    let duel_opt: Option<ProfileDuel> = Option<ProfileDuel>.None
+    let thr_opt: Option<ProfileThreadSweep> = Option<ProfileThreadSweep>.None
+    let samples_opt: Option<ProfileSamples> = Option<ProfileSamples>.None
+    let sample_failure: Option<ProfileFailure> = Option<ProfileFailure>.None
+    let sample_notes: Vec<str> = []
+    let exit_code = 0u8
+    let cc_ver = scan.cc.version.clone()
+    let parsed_stats_opt: Option<ProfParsedStats> = Option<ProfParsedStats>.None
+    let alloc_win_note = false
+    let alloc_missing_stats = false
+    let alloc_sym_warn: Option<str> = Option.None
+    let rss_probe_unavail = false
+    if !(mode is ProfileBuildMode.Static) {
+        // Hybrid runs the release build, not the remarks one; release mode scanned it already.
+        let (rel_objs, rel_cc, rel_dir) = match prog_rel {
+            .Some(prel) => {
+                let rel_out_dir = if want_sample_lines { prof_dir.clone() } else { release_dir.clone() }
+                if prof_k2_make_dir_all(rel_out_dir, fmt) is .Some(err) { return err }
+                let built = match prof_k2_emit(move prel, cc_path, rel_out_dir, identity.emitter, sources, false, run_locate, labels.nominal_labels, req.entry, fmt) {
+                    .Ok(value) => value
+                    .Err(error) => return error
+                }
+                (built.result.objects, built.cc, rel_out_dir)
+            }
+            .None => (scan.result.objects.clone(), scan.cc.clone(), scan_dir)
+        }
+        cc_ver = rel_cc.version.clone()
+        let rdir = blood.drive_core.scratch_work_dir("blood-profile-run")?
+        defer { let _ = try { std.os.remove_all(rdir)?; true } catch { std.os.Errno { .. } => false } }
+        let bin = if parsed_target.is_windows() { "$rdir/bin.exe" } else { "$rdir/bin" }
+        let plan = blood.drive_core.LinkPlan { objects: rel_objs, out_path: bin.clone(), purpose: blood.drive_core.EmitPurpose.Release, target: parsed_target, keep_syms: true }
+        if prof_k2_link(plan, root2.native, rel_dir, cc_path, rel_cc, mut disk, req.entry, fmt) is .Some(err) {
+            return err
+        }
+        let sizes = match prof_read_file(bin) { .Some(bb) => profile_binary_sizes(bb.view_of()), .None => ProfBinSizes { binary_bytes: 0, text_bytes: 0, stripped_bytes: 0 } }
+        let allow_nck_hint = req.sums is Option.None
+        if req.vs_cmd is .Some(vraw) && rival_argv is .Some(rargv) {
+            let d_ran = try { Result<(ProfileSummary, Option<u64>, ProfileDuel, u8), ProfRunError>.Ok(prof_run_duel(bin, req.args, vraw, rargv, req.entry, req.runs, req.warmup, req.bytes, sizes, rdir, req.allow_exit, req.no_checksum)?) } catch {
+                error => Result<(ProfileSummary, Option<u64>, ProfileDuel, u8), ProfRunError>.Err(error)
+            }
+            match d_ran {
+                .Ok(res) => { summary_opt = Option.Some(res.0); ck_opt = res.1; duel_opt = Option.Some(res.2); if res.3 > exit_code { exit_code = res.3 } }
+                .Err(error) => return prof_run_error_rendered(ProfRunPhase.Duel, error, allow_nck_hint, fmt)
+            }
+        } else if req.threads.len() == 0 {
+            let ran = try { Result<(ProfileSummary, Option<u64>), ProfRunError>.Ok(prof_run_suite(bin, req.args, req.entry, req.runs, req.warmup, req.bytes, sizes, rdir, req.allow_exit, req.no_checksum)?) } catch {
+                error => Result<(ProfileSummary, Option<u64>), ProfRunError>.Err(error)
+            }
+            match ran {
+                .Ok(pair) => { summary_opt = Option.Some(pair.0); ck_opt = pair.1 }
+                .Err(error) => return prof_run_error_rendered(ProfRunPhase.Run, error, allow_nck_hint, fmt)
+            }
+        }
+        let sum_from_threads = false
+        if req.threads.len() > 0 {
+            let t_ran = try { Result<(ProfileThreadSweep, Option<ProfileSummary>, Option<u64>), ProfRunError>.Ok(prof_run_threads(bin, req.args, req.threads, req.runs, req.warmup, req.bytes, sizes, req.entry, rdir, req.no_checksum)?) } catch {
+                error => Result<(ProfileThreadSweep, Option<ProfileSummary>, Option<u64>), ProfRunError>.Err(error)
+            }
+            match t_ran {
+                .Ok(tres) => {
+                    thr_opt = Option.Some(tres.0)
+                    if summary_opt is .None { summary_opt = tres.1; ck_opt = tres.2; sum_from_threads = true }
+                }
+                .Err(error) => return prof_run_error_rendered(ProfRunPhase.ThreadSweep, error, allow_nck_hint, fmt)
+            }
+        }
+        let next_sum: Option<ProfileSummary> = match summary_opt {
+            .Some(sm) => {
+                if std.os.target_os() == 2u8 && (req.alloc || req.heap_live) { alloc_win_note = true }
+                let alloc_env: Vec<str> = if std.os.target_os() < 2u8 && sum_from_threads {
+                    let bt = match thr_opt { .Some(ts) => ts.base_threads, .None => req.threads[0] }
+                    profile_with_thread_env(provide { std.sys.ProcSys } { std.sys.inherited_env() }, bt)
+                } else { [] }
+                let alloc_bin: str = match prog_alloc {
+                    .Some(pa) => {
+                        let a_dir = "$scratch/alloc-objs"
+                        if prof_k2_make_dir_all(a_dir, fmt) is .Some(err) { return err }
+                        let a_sources = prof_k2_collect_sources(read.sites, link.units.view_of(), true, read.root, target_triple)
+                        let a_built = match prof_k2_emit(move pa, cc_path, a_dir, identity.emitter, a_sources, false, compiler.LocateMode.Profile, labels.nominal_labels, req.entry, fmt) {
+                            .Ok(value) => value
+                            .Err(error) => return error
+                        }
+                        let ab = "$rdir/bin-alloc"
+                        let a_plan = blood.drive_core.LinkPlan { objects: a_built.result.objects, out_path: ab.clone(), purpose: blood.drive_core.EmitPurpose.Release, target: parsed_target, keep_syms: true }
+                        if prof_k2_link(a_plan, root2.native, a_dir, cc_path, a_built.cc, mut disk, req.entry, fmt) is .Some(err) {
+                            return err
+                        }
+                        ab
+                    }
+                    .None => bin.clone(),
+                }
+                let used_separate_alloc_bin = alloc_bin != bin
+                let (next_s, parsed, warn, miss) = profile_collect_alloc_stats(sm, alloc_bin, req.args, rdir, alloc_env, cc_path, labels.glue_labels, sym_mode, used_separate_alloc_bin, req.alloc, req.heap_live, req.allow_exit)
+                alloc_sym_warn = warn
+                alloc_missing_stats = miss
+                parsed_stats_opt = parsed
+                next_s
+            }
+            .None => Option.None,
+        }
+        if next_sum is Option.Some { summary_opt = next_sum }
+        let (rss_unavail, cap_samples, cap_failure, cap_notes) = profile_collect_rss_and_samples(req, bin, req.args, rival_argv, rdir, cc_path, req.allow_exit, sum_from_threads, read.root, labels.labels, sym_mode, want_sample, mut summary_opt, mut duel_opt, mut thr_opt)
+        rss_probe_unavail = rss_unavail
+        samples_opt = cap_samples
+        sample_failure = cap_failure
+        sample_notes = cap_notes
+    }
+    let alloc_opt = prof_build_alloc_report(req, alloc_sites, parsed_stats_opt, summary_opt)
+    let heap_live_opt = prof_build_heap_live_report(req, parsed_stats_opt)
+    // Match resolve_std_store_with: unset -> "default"; blank/whitespace/0/off/none -> "disabled".
+    let std_store_lbl = match provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_STD_STORE") } {
+        Option.Some(raw) => {
+            let t = raw.trim()
+            if t == "" || blood.drive_core.env_value_disabled(t) { "disabled" } else { t }
+        }
+        Option.None => "default",
+    }
+    let pt = ProfileTarget {
+        entry: req.entry.clone(), def_hash, head, cpu: cpu_name, triple: target_triple,
+        emit_hash: prof_short_hex(identity.image), cc_digest: cc_ver,
+        std_store: std_store_lbl, std_store_ok: true, build_mode: mode_lbl, objects_scanned: scanned,
+        objdump: objdump_tool, checksum: ck_opt
+    }
+    let fout = match profile_finalize_and_save_receipt(req, pt, summary_opt, ck_opt, duel_opt, thr_opt, sums_opt, baseline, sample_failure, exit_code, sample_lines, want_sample, fmt, root) {
+        .Ok(value) => value,
+        .Err(error) => return error,
+    }
+    let ProfOutcome { failure, exit_code: out_exit, allow_save, saved: saved_opt, compare: cmp_opt } = fout
+    exit_code = out_exit
+    let stats_inc: bool = match parsed_stats_opt { .Some(ps) => ps.incomplete, .None => false }
+    let pre_notes: Vec<str> = if std.os.target_os() == 0u8 && (mode is ProfileBuildMode.Hybrid) && !want_sample && summary_opt is Option.Some {
+        ["CPU sampling is off by default; pass --sample to capture CPU samples"]
+    } else { [] }
+    let pre_rss_notes: Vec<str> = if bitcode_objs > 0u64 {
+        let total_objs = scanned + bitcode_objs
+        ["${bitcode_objs}/${total_objs} compiled object(s) are LLVM bitcode (LTO); static object findings are skipped (re-run with BLOOD_LTO=off for static scan)"]
+    } else { [] }
+    let note_opt = profile_build_report_note(ProfNoteInputs {
+        pre_notes,
+        alloc_win_note: if alloc_win_note {
+            if req.alloc {
+                Option.Some("runtime alloc/heap-live stats via BLOOD_PROFILE_STATS_FD are POSIX-only (Linux/macOS); showing static alloc relocs on Windows")
+            } else {
+                Option.Some("runtime heap-live stats via BLOOD_PROFILE_STATS_FD are POSIX-only (Linux/macOS)")
+            }
+        } else { Option<str>.None },
+        alloc_missing_note: if alloc_missing_stats { Option.Some("binary did not emit BLOOD_PROFILE_STATS_FD stats (exited abnormally or missing/malformed stats output)") } else { Option<str>.None },
+        heap_live: req.heap_live,
+        stats_inc,
+        parsed_stats_present: parsed_stats_opt is Option.Some,
+        heap_live_report_missing: heap_live_opt is Option.None,
+        alloc_sym_warn,
+        pre_rss_notes,
+        rss_probe_unavail,
+        sample_notes,
+        summary_present: summary_opt is Option.Some,
+        save_requested: req.save is Option.Some,
+        allow_save,
+    })
+    let rep = ProfileReport {
+        schema: PROFILE_SCHEMA_V1, ok: exit_code == 0u8, exit_code, failure,
+        target: pt, summary: summary_opt, hot: [hot_list[hord[i]].clone() for i in 0..hcap],
+        findings: [kept[ord[i]].clone() for i in 0..cap], saved: saved_opt, compare: cmp_opt,
+        samples: samples_opt, duel: duel_opt, mca: Option<ProfileMca>.None,
+        alloc: alloc_opt, heap_live: heap_live_opt, threads: thr_opt, note: note_opt, static_census: census_opt
+    }
+    render_profile(rep, fmt)
+}

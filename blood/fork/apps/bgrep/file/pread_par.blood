@@ -1,0 +1,1031 @@
+/// Parallel in-memory window scanning (`stream_window_par`) and disjoint `Bytes.read_at` (`pread`)
+/// scanning (`par_pread_file`) for single large files (`>= 2 MiB`), built on `std.tasks.run_workers`.
+namespace bgrep
+
+priv const PREAD_PEEK: u64 = 4096
+priv const RENDER_SUB_CHUNK: u64 = 16_384
+/// Maximum capacity retained for a single recycled stripe buffer so one giant line cannot pin RAM.
+priv const PREAD_MAX_RECYCLE_CAP: u64 = 2_097_152
+/// Maximum aggregate capacity retained across one wave buffer pool.
+priv const PREAD_MAX_POOL_BYTES: u64 = 16_777_216
+
+/// Bounded LIFO pool of cleared `Bytes` buffers reused across `par_pread_file` waves.
+struct PreadBufPool { priv bufs: Vec<std.bytes.Bytes>, priv total_cap: u64 = 0u64 }
+
+fn PreadBufPool.new() -> PreadBufPool { PreadBufPool { bufs: [] } }
+fn PreadBufPool.len(p: PreadBufPool) -> u64 { p.bufs.len() }
+fn PreadBufPool.clear(mut p: PreadBufPool) { p.bufs = []; p.total_cap = 0u64 }
+
+fn PreadBufPool.take(mut p: PreadBufPool) -> std.bytes.Bytes {
+    match (try p.bufs.pop()) {
+        .Ok(b) => { let c: u64 = b.cap(); p.total_cap = if p.total_cap >= c { p.total_cap - c } else { 0u64 }; move b },
+        .Err(_) => std.bytes.Bytes.new(),
+    }
+}
+
+fn PreadBufPool.give(mut p: PreadBufPool, move b: std.bytes.Bytes) {
+    let c: u64 = b.cap()
+    if c == 0u64 || c > PREAD_MAX_RECYCLE_CAP || c > PREAD_MAX_POOL_BYTES - p.total_cap { return }
+    b.clear(); p.total_cap += c; p.bufs.push(move b)
+}
+
+@inline
+priv fn keep_recycled_buf(move b: std.bytes.Bytes) -> std.bytes.Bytes {
+    if b.cap() > PREAD_MAX_RECYCLE_CAP { std.bytes.Bytes.new() } else { move b }
+}
+
+@inline
+priv fn split_out_buf(move out: std.bytes.Bytes) -> (std.bytes.Bytes, std.bytes.Bytes) {
+    if out.len() == 0u64 { (std.bytes.Bytes.new(), keep_recycled_buf(move out)) } else { (move out, std.bytes.Bytes.new()) }
+}
+
+priv struct WaveBufPools { priv ins: PreadBufPool, priv outs: PreadBufPool }
+
+@derive(Copy)
+pub struct SliceRange { start: u64, end: u64 }
+
+/// Splits `window` into up to `workers` line-aligned non-empty sub-ranges.
+pub fn split_line_slices(window: [u8], workers: u64) -> Vec<SliceRange> {
+    if window.len == 0 { return [] }
+    let w: u64 = if workers <= 1 { 1 } else if workers > PAR_MAX_WORKERS { PAR_MAX_WORKERS } else { workers }
+    if w == 1 { return [SliceRange { start: 0, end: window.len }] }
+    let out: Vec<SliceRange> = Vec.with_capacity(w)
+    let cur: u64 = 0
+    for k in 1..w {
+        if cur >= window.len { break }
+        let target: u64 = (window.len * k) / w
+        let seek_from: u64 = if target > cur { target } else { cur }
+        let nl: u64 = std.bytes.find_byte(window, seek_from, window.len, NL)
+        let end: u64 = if nl < window.len { nl + 1 } else { window.len }
+        if end > cur { out.push(SliceRange { start: cur, end }); cur = end }
+    }
+    if cur < window.len { out.push(SliceRange { start: cur, end: window.len }) }
+    out
+}
+
+/// Whether a sub-2 MiB buffered medium file is CPU-heavy enough to fan out across workers.
+pub fn engine_wants_par(opts: Options, e: Engine) -> bool {
+    if opts.multiline { return false }
+    if opts.invert || opts.json { return true }
+    match e {
+        .Literal { needle, fold, fold_needle } => {
+            fold && !std.bytes.is_ascii(needle.view_of()) && match fold_needle {
+                .Some(fn_) => !fn_.has_anchor,
+                .None => true,
+            }
+        },
+        .Literals { plan, has_empty, .. } => {
+            has_empty
+                || (plan.fold && !all_needles_ascii(plan.needles))
+                || (!plan.each && (plan.small_pair is .None) && (plan.teddy is .None) && (plan.set_range is .None) && (plan.pair_set is .None))
+        },
+        .Regex { matcher, ascii_matcher, hints, .. } => {
+            if hints.len() != 1 { return true }
+            let hlen: u64 = hints[0].len()
+            !((matcher.has_flat_dfa() && hlen >= 3) || (!opts.only_matching && (ascii_matcher is .None) && hlen >= 4))
+        },
+        .Pcre { .. } => true,
+    }
+}
+
+@derive(Copy)
+priv struct SliceScanCfg { priv need_lines: bool, priv keep_scan: bool, priv spans: bool, priv limit_one: bool }
+
+pub struct SliceOut {
+    errno_code: i32 = 0,
+    matched_lines: u64,
+    matches: u64,
+    nl_count: u64,
+    first_full_end: u64,
+    nul_at: u64,
+    scan: Scan,
+}
+
+priv fn scan_one_slice(data: [u8], opts: Options, engine: Engine, cfg: SliceScanCfg) -> SliceOut {
+    if !opts.text {
+        let nul: u64 = find_nul_range(data, 0, data.len)
+        if nul < data.len {
+            return SliceOut { matched_lines: 0, matches: 0, nl_count: 0, first_full_end: 0, nul_at: nul, scan: Scan { lines: [], binary: true } }
+        }
+    }
+    let limit: Option<u64> = if cfg.limit_one { .Some(1) } else { .None }
+    if !cfg.keep_scan && !cfg.spans && !cfg.need_lines && !cfg.limit_one {
+        return try {
+            SliceOut { matched_lines: count_block(data, opts, engine, limit)?, matches: 0, nl_count: 0, first_full_end: 0, nul_at: 0, scan: Scan { lines: [], binary: false } }
+        } catch {
+            std.os.Errno { code } => SliceOut { errno_code: code, matched_lines: 0, matches: 0, nl_count: 0, first_full_end: 0, nul_at: 0, scan: Scan { lines: [], binary: false } },
+        }
+    }
+    let found_res: Result<Scan, i32> = try { .Ok(scan_block(data, opts, engine, limit, cfg.spans)?) } catch { std.os.Errno { code } => .Err(code) }
+    let found: Scan = match move found_res {
+        .Ok(f) => move f,
+        .Err(code) => return SliceOut { errno_code: code, matched_lines: 0, matches: 0, nl_count: 0, first_full_end: 0, nul_at: 0, scan: Scan { lines: [], binary: false } },
+    }
+    let ml: u64 = found.lines.len()
+    let mc: u64 = if cfg.spans { submatch_total_for(found, suppress_zero_span_floor(opts)) } else { 0 }
+    let ffe: u64 = if ml > 0 { found.lines[0].full_end } else { 0 }
+    let nlc: u64 = if cfg.need_lines { count_byte_avx2(data, NL) } else { 0 }
+    let kept: Scan = if cfg.keep_scan { found } else { Scan { lines: [], binary: false } }
+    SliceOut { matched_lines: ml, matches: mc, nl_count: nlc, first_full_end: ffe, nul_at: 0, scan: kept }
+}
+
+priv fn ensure_file_header(mut st: StreamState, mut sink: std.bytes.Bytes, path: [u8], opts: Options, color: bool, gap: HeadingGap) -> bool {
+    if st.started { return false }
+    if opts.json {
+        let jb: u64 = sink.len()
+        let jpath_1: std.bytes.Bytes = json_path(path, opts)
+        json_begin(mut sink, jpath_1.view_of())
+        st.bytes_printed += sink.len() - jb
+        st.started = true
+        false
+    } else if use_heading(opts) {
+        let jb: u64 = if opts.stats { sink.len() } else { 0 }
+        let shown: std.bytes.Bytes = shown_path_bytes(path, opts.path_separator)
+        push_heading(mut sink, shown.view_of(), fmt_for(opts, color), opts.with_filename, gap)
+        if opts.stats { st.bytes_printed += stats_visible_len(sink.view_of()[jb..sink.len()], color) }
+        st.started = true
+        true
+    } else {
+        false
+    }
+}
+
+priv fn emit_buf_to_sink(mut sink: std.bytes.Bytes, data: [u8], sink_mode: SinkMode) needs { std.os.Libc } fails { std.os.Errno } {
+    if data.len == 0 { return }
+    if sink_mode is .Flush { write_bytes(mut sink, data)? } else { sink.push_bytes(data) }
+}
+
+/// Scans a whole-line `window` across `workers` threads, updating `st` (including pre-NUL matches).
+pub fn stream_window_par(
+    path: [u8], opts: Options, e: Engine, workers: u64, mut st: StreamState,
+    mut sink: std.bytes.Bytes, gap: HeadingGap, color: bool, shape: Shape, window: [u8],
+) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } fails { std.os.Errno } {
+    let ranges: Vec<SliceRange> = split_line_slices(window, workers)
+    if ranges.len() == 0 { return [] }
+    let limit_one: bool = quits_on_first_match(opts)
+    let render_lines: bool = !(shape is .Quiet) && ((opts.mode is .Lines) || opts.json)
+    let spans: bool = needs_spans(opts, color)
+    let need_lines: bool = render_lines && (opts.line_number || opts.json)
+    let cfg: SliceScanCfg = SliceScanCfg { need_lines, keep_scan: render_lines, spans, limit_one }
+    let r_view: [SliceRange] = ranges.view_of()
+    let outs: Vec<SliceOut> = std.tasks.run_workers<SliceOut>(ranges.len(), |idx: u64| -> SliceOut {
+        let r: SliceRange = r_view[idx]
+        scan_one_slice(window[r.start..r.end], opts, e, cfg)
+    })
+    for k in 0..outs.len() {
+        if outs[k].errno_code != 0 { fail std.os.Errno { code: outs[k].errno_code } }
+    }
+
+    let bin_k: u64 = outs.len()
+    for k in 0..outs.len() { if outs[k].scan.binary { bin_k = k; break } }
+    if bin_k < outs.len() {
+        st.binary_offset = .Some(st.base + ranges[bin_k].start + outs[bin_k].nul_at)
+        st.done = true
+        let pre_hits: u64 = 0
+        for k in 0..bin_k { pre_hits += outs[k].matched_lines }
+        if st.matched_lines + pre_hits > 0 {
+            if render_lines && pre_hits > 0 { let _ = ensure_file_header(mut st, mut sink, path, opts, color, gap) }
+            let cur_line: u64 = st.line_no
+            for k in 0..bin_k {
+                if render_lines && outs[k].matched_lines > 0 {
+                    let r: SliceRange = ranges[k]
+                    let jb: u64 = if opts.json || opts.stats { sink.len() } else { 0 }
+                    render_scan_block(mut sink, path, window[r.start..r.end], outs[k].scan, cur_line, st.base + r.start, opts, e, color)
+                    if opts.json || opts.stats { st.bytes_printed += stats_visible_len(sink.view_of()[jb..sink.len()], color && !opts.json) }
+                }
+                st.matched_lines += outs[k].matched_lines
+                st.matches += outs[k].matches
+                cur_line += outs[k].nl_count
+            }
+            st.base += ranges[bin_k].start
+            st.line_no = cur_line
+        }
+        return []
+    }
+
+    if limit_one {
+        for k in 0..outs.len() {
+            if outs[k].matched_lines > 0 {
+                st.matched_lines += 1; st.matches += outs[k].matches; st.remaining = .Some(0)
+                if !is_count_only(opts) { st.stopped = .Some(st.base + ranges[k].start + outs[k].first_full_end) }
+                st.base += window.len; st.done = true
+                return []
+            }
+        }
+        st.base += window.len
+        return []
+    }
+
+    let total_hits: u64 = 0
+    let total_matches: u64 = 0
+    let first_lines: Vec<u64> = Vec.with_capacity(outs.len())
+    let bases: Vec<u64> = Vec.with_capacity(outs.len())
+    let cur_line: u64 = st.line_no
+    for k in 0..outs.len() {
+        first_lines.push(cur_line)
+        bases.push(st.base + ranges[k].start)
+        total_hits += outs[k].matched_lines
+        total_matches += outs[k].matches
+        cur_line += outs[k].nl_count
+    }
+
+    let parts: Vec<std.bytes.Bytes> = []
+    if render_lines && total_hits > 0 {
+        let _ = ensure_file_header(mut st, mut sink, path, opts, color, gap)
+        if total_hits >= PAR_RENDER_MIN_LINES && ranges.len() > 1 {
+            let o_view: [SliceOut] = outs.view_of()
+            let fl_view: [u64] = first_lines.view_of()
+            let b_view: [u64] = bases.view_of()
+            parts = std.tasks.run_workers<std.bytes.Bytes>(ranges.len(), |idx: u64| -> std.bytes.Bytes {
+                let part: std.bytes.Bytes = std.bytes.Bytes.new()
+                if o_view[idx].matched_lines > 0 {
+                    let r: SliceRange = r_view[idx]
+                    render_scan_block(mut part, path, window[r.start..r.end], o_view[idx].scan, fl_view[idx], b_view[idx], opts, e, color)
+                }
+                part
+            })
+        } else {
+            for k in 0..outs.len() {
+                if outs[k].matched_lines == 0 { continue }
+                let r: SliceRange = ranges[k]
+                let jb: u64 = if opts.json || opts.stats { sink.len() } else { 0 }
+                render_scan_block(mut sink, path, window[r.start..r.end], outs[k].scan, first_lines[k], bases[k], opts, e, color)
+                if opts.json || opts.stats { st.bytes_printed += stats_visible_len(sink.view_of()[jb..sink.len()], color && !opts.json) }
+            }
+        }
+    }
+    st.matched_lines += total_hits; st.matches += total_matches; st.base += window.len; st.line_no = cur_line
+    parts
+}
+
+// ---------------------------------------------------------------------------
+// Parallel `Bytes.read_at` (`pread`) over disjoint 256 KiB windows (`>= 2 MiB`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct PreadJob {
+    priv raw_fd: i32,
+    priv file_size: u64,
+    priv nom_start: u64,
+    priv nom_end: u64,
+    priv is_first_in_wave: bool,
+    priv skip_nul: bool,
+    priv direct_human_no_ln: bool,
+    priv render_in_worker: bool,
+    priv is_context: bool,
+    priv count_only: bool,
+    priv need_lines: bool,
+    priv keep_scan: bool,
+    priv spans: bool,
+    priv limit_one: bool,
+    priv color: bool,
+}
+
+priv struct PreadRes {
+    priv errno_code: i32 = 0,
+    priv saw_nul: bool = false,
+    priv real_start: u64,
+    priv real_end: u64,
+    priv nl_count: u64 = 0,
+    priv matched_lines: u64 = 0,
+    priv matches: u64 = 0,
+    priv first_full_end: u64 = 0,
+    /// Absolute file offset right after the last matched line in this window, or `0` when none
+    /// matched, `count_only` skipped line offsets, or scanning is deferred to `emit_pread_prefix`.
+    priv last_match_end: u64,
+    priv direct_out: std.bytes.Bytes,
+    priv buf: std.bytes.Bytes,
+    priv local_start: u64 = 0,
+    priv local_end: u64 = 0,
+    priv scan: Scan,
+}
+
+priv fn pread_empty(real_start: u64, real_end: u64, errno_code: i32, saw_nul: bool) -> PreadRes {
+    PreadRes {
+        errno_code, saw_nul, real_start, real_end, last_match_end: 0,
+        direct_out: std.bytes.Bytes.new(), buf: std.bytes.Bytes.new(),
+        scan: Scan { lines: [], binary: saw_nul },
+    }
+}
+
+@inline
+priv fn advance_last_match_end(mut st: StreamState, end: u64) {
+    if end > st.last_match_end { st.last_match_end = end }
+}
+
+priv struct RenderedPart { priv errno_code: i32 = 0, priv out: std.bytes.Bytes, priv matched_lines: u64, priv matches: u64, priv first_full_end: u64, priv last_match_end: u64 }
+
+/// Shared 16 KiB line-aligned scan+render loop so `Scan` stays L1-hot on dense `--json`/`-o`/`--color`.
+priv fn render_subchunks(
+    sl: [u8], first_line: u64, track_lines: bool, real_start: u64,
+    path: [u8], opts: Options, engine: Engine, color: bool, limit: Option<u64>, spans: bool,
+    move out_in: std.bytes.Bytes,
+) -> RenderedPart {
+    let out: std.bytes.Bytes = move out_in
+    out.clear()
+    let ml_sum: u64 = 0
+    let mc_sum: u64 = 0
+    let ffe: u64 = 0
+    let lfe: u64 = 0
+    let cur_ln: u64 = first_line
+    let pos: u64 = 0
+    while pos < sl.len {
+        let sub_end: u64 = if sl.len - pos <= RENDER_SUB_CHUNK {
+            sl.len
+        } else {
+            let nl: u64 = std.bytes.find_byte(sl, pos + RENDER_SUB_CHUNK, sl.len, NL)
+            if nl < sl.len { nl + 1 } else { sl.len }
+        }
+        let sub: [u8] = sl[pos..sub_end]
+        let found_res: Result<Scan, i32> = try { .Ok(scan_block(sub, opts, engine, limit, spans)?) } catch { std.os.Errno { code } => .Err(code) }
+        let found: Scan = match move found_res {
+            .Ok(f) => move f,
+            .Err(code) => return RenderedPart { errno_code: code, out: std.bytes.Bytes.new(), matched_lines: 0, matches: 0, first_full_end: 0, last_match_end: 0 },
+        }
+        let fl: u64 = found.lines.len()
+        if fl > 0 {
+            if ml_sum == 0 {
+                ffe = pos + found.lines[0].full_end
+                if opts.json && fl >= 16 {
+                    let mult: u64 = if sub.len > 0 { (sl.len + sub.len - 1) / sub.len } else { 1 }
+                    let est: u64 = mult * fl * (path.len + 200)
+                    let cap: u64 = if est > 262_144 { 262_144 } else { est }
+                    out.reserve(cap)
+                }
+            }
+            lfe = pos + found.lines[fl - 1].full_end
+            ml_sum += fl
+            if spans { mc_sum += submatch_total_for(found, suppress_zero_span_floor(opts)) }
+            render_scan_block(mut out, path, sub, found, cur_ln, real_start + pos, opts, engine, color)
+        }
+        if track_lines && sub_end < sl.len { cur_ln += count_byte_avx2(sub, NL) }
+        pos = sub_end
+    }
+    let last_match_end: u64 = if ml_sum > 0 { real_start + lfe } else { 0 }
+    RenderedPart { out, matched_lines: ml_sum, matches: mc_sum, first_full_end: ffe, last_match_end }
+}
+
+priv fn run_one_pread_job(job: PreadJob, path: [u8], opts: Options, engine: Engine, move reuse_buf: std.bytes.Bytes, move reuse_out: std.bytes.Bytes) -> (PreadRes, std.bytes.Bytes, std.bytes.Bytes) needs { std.os.Libc } {
+    let nom_len: u64 = job.nom_end - job.nom_start
+    let rem_total: u64 = job.file_size - job.nom_start
+    let ask_first: u64 = if job.nom_end >= job.file_size { nom_len } else if rem_total < nom_len + PREAD_PEEK { rem_total } else { nom_len + PREAD_PEEK }
+    let buf: std.bytes.Bytes = move reuse_buf
+    let rout: std.bytes.Bytes = move reuse_out
+    buf.clear()
+    if buf.cap() < ask_first { buf.reserve(ask_first) }
+    let rerr: i32 = try { let _ = buf.read_at(job.raw_fd, job.nom_start, ask_first)?; 0 } catch { std.os.Errno { code } => code }
+    if rerr != 0 { return (pread_empty(job.nom_start, job.nom_start, rerr, false), keep_recycled_buf(move buf), rout) }
+
+    let local_start: u64 = if job.is_first_in_wave {
+        0
+    } else {
+        let v0: [u8] = buf.view_of()
+        let nl0: u64 = std.bytes.find_byte(v0, 0, v0.len, NL)
+        if nl0 >= v0.len {
+            let has_nul: bool = !job.skip_nul && find_nul_range(v0, 0, v0.len) < v0.len
+            return (pread_empty(job.nom_end, job.nom_end, 0, has_nul), keep_recycled_buf(move buf), rout)
+        }
+        nl0 + 1
+    }
+
+    let local_end: u64 = buf.len()
+    if job.nom_end < job.file_size && nom_len < buf.len() {
+        let nl1: u64 = std.bytes.find_byte(buf.view_of(), nom_len, buf.len(), NL)
+        if nl1 < buf.len() {
+            local_end = nl1 + 1
+        } else {
+            loop {
+                let cur_abs: u64 = job.nom_start + buf.len()
+                if cur_abs >= job.file_size { local_end = buf.len(); break }
+                let step: u64 = if job.file_size - cur_abs < READ_BLOCK { job.file_size - cur_abs } else { READ_BLOCK }
+                let prev_len: u64 = buf.len()
+                let ext: i32 = try { if buf.read_at(job.raw_fd, cur_abs, step)? == 0 { -1 } else { 0 } } catch { std.os.Errno { code } => code }
+                if ext > 0 { return (pread_empty(job.nom_start, job.nom_start, ext, false), keep_recycled_buf(move buf), rout) }
+                if ext < 0 { local_end = buf.len(); break }
+                let nlx: u64 = std.bytes.find_byte(buf.view_of(), prev_len, buf.len(), NL)
+                if nlx < buf.len() { local_end = nlx + 1; break }
+            }
+        }
+    }
+
+    let real_start: u64 = job.nom_start + local_start
+    let real_end: u64 = job.nom_start + local_end
+    if local_start >= local_end { return (pread_empty(real_start, real_start, 0, false), keep_recycled_buf(move buf), rout) }
+    let full_view: [u8] = buf.view_of()
+    if !job.skip_nul && find_nul_range(full_view, if job.is_first_in_wave { 0 } else { local_start }, local_end) < local_end {
+        return (pread_empty(real_start, real_end, 0, true), keep_recycled_buf(move buf), rout)
+    }
+
+    let slice: [u8] = full_view[local_start..local_end]
+    let limit: Option<u64> = if job.limit_one { .Some(1) } else { .None }
+    if job.count_only && !job.need_lines {
+        return match (try count_block(slice, opts, engine, limit)) {
+            .Ok(ml) => {
+                let r: PreadRes = pread_empty(real_start, real_end, 0, false)
+                r.matched_lines = ml
+                (r, keep_recycled_buf(move buf), rout)
+            },
+            .Err(std.os.Errno { code }) => (pread_empty(real_start, real_end, code, false), keep_recycled_buf(move buf), rout),
+        }
+    }
+    if job.direct_human_no_ln {
+        rout.clear()
+        return match (try scan_human_block(slice, path, 1, opts, engine, .None, move rout)) {
+            .Ok((hh, rendered)) => {
+                let (dout, kout) = split_out_buf(move rendered)
+                let last_match_end: u64 = if hh.matched_lines > 0 { real_start + hh.last_full_end } else { 0 }
+                (PreadRes { real_start, real_end, matched_lines: hh.matched_lines, first_full_end: hh.last_full_end, last_match_end, direct_out: move dout, buf: std.bytes.Bytes.new(), scan: Scan { lines: [], binary: false } }, keep_recycled_buf(move buf), move kout)
+            },
+            .Err(std.os.Errno { code }) => (pread_empty(real_start, real_end, code, false), keep_recycled_buf(move buf), std.bytes.Bytes.new()),
+        }
+    }
+    if job.render_in_worker {
+        let rp: RenderedPart = render_subchunks(slice, 1, false, real_start, path, opts, engine, job.color, limit, job.spans, move rout)
+        if rp.errno_code != 0 { return (pread_empty(real_start, real_end, rp.errno_code, false), keep_recycled_buf(move buf), keep_recycled_buf(move rp.out)) }
+        let (dout, kout) = split_out_buf(move rp.out)
+        return (PreadRes { real_start, real_end, matched_lines: rp.matched_lines, matches: rp.matches, first_full_end: rp.first_full_end, last_match_end: rp.last_match_end, direct_out: move dout, buf: std.bytes.Bytes.new(), scan: Scan { lines: [], binary: false } }, keep_recycled_buf(move buf), move kout)
+    }
+    if job.keep_scan && !job.is_context && !job.limit_one {
+        let nl_count: u64 = if job.need_lines { count_byte_avx2(slice, NL) } else { 0 }
+        let has_one: bool = match (try count_block(slice, opts, engine, .Some(1))) {
+            .Ok(c) => c > 0,
+            .Err(std.os.Errno { code }) => return (pread_empty(real_start, real_end, code, false), keep_recycled_buf(move buf), rout),
+        }
+        if has_one {
+            return (PreadRes { real_start, real_end, nl_count, matched_lines: 1, last_match_end: 0, direct_out: std.bytes.Bytes.new(), buf, local_start, local_end, scan: Scan { lines: [], binary: false } }, std.bytes.Bytes.new(), rout)
+        }
+        let r: PreadRes = pread_empty(real_start, real_end, 0, false)
+        r.nl_count = nl_count
+        return (r, keep_recycled_buf(move buf), rout)
+    }
+
+    let found_res: Result<Scan, i32> = try { .Ok(scan_block(slice, opts, engine, limit, job.spans)?) } catch { std.os.Errno { code } => .Err(code) }
+    let found: Scan = match move found_res {
+        .Ok(f) => move f,
+        .Err(code) => return (pread_empty(real_start, real_end, code, false), keep_recycled_buf(move buf), rout),
+    }
+    let matched_lines: u64 = found.lines.len()
+    let matches: u64 = if job.spans { submatch_total_for(found, suppress_zero_span_floor(opts)) } else { 0 }
+    let first_full_end: u64 = if matched_lines > 0 { found.lines[0].full_end } else { 0 }
+    let last_match_end: u64 = if matched_lines > 0 { real_start + found.lines[matched_lines - 1].full_end } else { 0 }
+    let nl_count: u64 = if job.need_lines { count_byte_avx2(slice, NL) } else { 0 }
+    if job.is_context && matched_lines == 0 {
+        if opts.before == 0 {
+            let r: PreadRes = pread_empty(real_start, real_end, 0, false); r.nl_count = nl_count; return (r, keep_recycled_buf(move buf), rout)
+        }
+        let (fl, tpos) = tail_lines_start(slice, opts.before)
+        if fl == opts.before && (job.need_lines || tpos > 0) && slice.len - tpos <= RENDER_SUB_CHUNK {
+            let tbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slice.len - tpos)
+            tbuf.push_bytes(slice[tpos..slice.len])
+            return (PreadRes { real_start, real_end, nl_count, first_full_end: tpos, last_match_end: 0, direct_out: tbuf, buf: std.bytes.Bytes.new(), scan: Scan { lines: [], binary: false } }, keep_recycled_buf(move buf), rout)
+        }
+        return (PreadRes { real_start, real_end, nl_count, last_match_end: 0, direct_out: std.bytes.Bytes.new(), buf, local_start, local_end, scan: Scan { lines: [], binary: false } }, std.bytes.Bytes.new(), rout)
+    }
+    if job.keep_scan && matched_lines > 0 {
+        (PreadRes { real_start, real_end, nl_count, matched_lines, matches, first_full_end, last_match_end, direct_out: std.bytes.Bytes.new(), buf, local_start, local_end, scan: found }, std.bytes.Bytes.new(), rout)
+    } else {
+        let r: PreadRes = pread_empty(real_start, real_end, 0, false)
+        r.nl_count = nl_count; r.matched_lines = matched_lines; r.matches = matches; r.first_full_end = first_full_end
+        r.last_match_end = last_match_end
+        (r, keep_recycled_buf(move buf), rout)
+    }
+}
+
+priv fn take_wave_pair(pool_m: std.sync.Mutex<WaveBufPools>, want_in: bool, want_out: bool) -> (std.bytes.Bytes, std.bytes.Bytes) {
+    if !want_in && !want_out { return (std.bytes.Bytes.new(), std.bytes.Bytes.new()) }
+    pool_m.with(|mut p: WaveBufPools| -> (std.bytes.Bytes, std.bytes.Bytes) {
+        (if want_in { p.ins.take() } else { std.bytes.Bytes.new() }, if want_out { p.outs.take() } else { std.bytes.Bytes.new() })
+    })
+}
+
+priv fn run_pread_worker(
+    jobs: [PreadJob], path: [u8], opts: Options, engine: Engine,
+    next_idx: std.sync.Atomic<u64>, slots: std.sync.Mutex<Vec<Option<PreadRes>>>,
+    pool_m: std.sync.Mutex<WaveBufPools>, has_in: bool, need_out: bool, need_in_refill: bool,
+) -> (std.bytes.Bytes, std.bytes.Bytes) needs { std.os.Libc } {
+    let (reuse_in, reuse_out) = take_wave_pair(pool_m, has_in, need_out)
+    let ins_avail: bool = need_in_refill; let outs_avail: bool = need_out
+    loop {
+        let idx: u64 = next_idx.fetch_add(1, std.sync.Ordering.AcqRel)
+        if idx >= jobs.len { break }
+        let wi: bool = ins_avail && reuse_in.cap() == 0u64
+        let wo: bool = outs_avail && reuse_out.cap() == 0u64
+        if wi || wo {
+            let (ni, no) = take_wave_pair(pool_m, wi, wo)
+            if wi { if ni.cap() == 0u64 { ins_avail = false } else { reuse_in = move ni } }
+            if wo { if no.cap() == 0u64 { outs_avail = false } else { reuse_out = move no } }
+        }
+        let (res, rb_in, rb_out) = run_one_pread_job(jobs[idx], path, opts, engine, move reuse_in, move reuse_out)
+        reuse_in = move rb_in; reuse_out = move rb_out
+        let held: Option<PreadRes> = .Some(move res)
+        slots.with(|mut s: Vec<Option<PreadRes>>| { s[idx] = std.mem.replace<Option<PreadRes>>(mut held, .None) })
+    }
+    (reuse_in, reuse_out)
+}
+
+priv fn run_render_worker(
+    results: [PreadRes], count: u64, fl_v: [u64], path: [u8], opts: Options, e: Engine,
+    color: bool, shape: Shape, next_idx: std.sync.Atomic<u64>,
+    slots: std.sync.Mutex<Vec<Option<RenderedPart>>>, out_m: std.sync.Mutex<PreadBufPool>,
+    has_out: bool,
+) {
+    let outs_avail: bool = has_out
+    loop {
+        let idx: u64 = next_idx.fetch_add(1, std.sync.Ordering.AcqRel)
+        if idx >= count { break }
+        if results[idx].matched_lines == 0 { continue }
+        let reuse_out: std.bytes.Bytes = if outs_avail {
+            let b: std.bytes.Bytes = out_m.with(|mut p: PreadBufPool| -> std.bytes.Bytes { p.take() })
+            if b.cap() == 0u64 { outs_avail = false }
+            move b
+        } else { std.bytes.Bytes.new() }
+        let sl: [u8] = results[idx].buf.view_of()[results[idx].local_start..results[idx].local_end]
+        let held: Option<RenderedPart> = .Some(render_one_pread_buf(sl, fl_v[idx], results[idx].real_start, path, opts, e, color, shape, move reuse_out))
+        slots.with(|mut s: Vec<Option<RenderedPart>>| { s[idx] = std.mem.replace<Option<RenderedPart>>(mut held, .None) })
+    }
+}
+
+priv fn run_pread_wave(
+    jobs: [PreadJob], workers: u64, path: [u8], opts: Options, engine: Engine,
+    mut in_pool: PreadBufPool, mut out_pool: PreadBufPool,
+) -> Vec<PreadRes> needs { std.os.Libc, std.tasks.Tasks } {
+    let n: u64 = jobs.len
+    if n == 0 { return [] }
+    let need_out: bool = jobs[0].direct_human_no_ln || jobs[0].render_in_worker
+    let need_in_refill: bool = jobs[0].keep_scan
+    let w: u64 = if workers <= 1 || n == 1 { 1 } else if workers < n { workers } else { n }
+    if w == 1 {
+        let out: Vec<PreadRes> = Vec.with_capacity(n)
+        let reuse_in: std.bytes.Bytes = in_pool.take()
+        let reuse_out: std.bytes.Bytes = if need_out { out_pool.take() } else { std.bytes.Bytes.new() }
+        for k in 0..n {
+            if need_in_refill && reuse_in.cap() == 0u64 { reuse_in = in_pool.take() }
+            if need_out && reuse_out.cap() == 0u64 { reuse_out = out_pool.take() }
+            let (r, rb_in, rb_out) = run_one_pread_job(jobs[k], path, opts, engine, move reuse_in, move reuse_out)
+            out.push(move r); reuse_in = move rb_in; reuse_out = move rb_out
+        }
+        in_pool.give(move reuse_in)
+        out_pool.give(move reuse_out)
+        return out
+    }
+    let has_in: bool = in_pool.len() > 0u64; let has_out: bool = need_out && out_pool.len() > 0u64
+    let pool_m: std.sync.Mutex<WaveBufPools> = std.sync.Mutex.new(WaveBufPools { ins: std.mem.replace<PreadBufPool>(mut in_pool, PreadBufPool.new()), outs: std.mem.replace<PreadBufPool>(mut out_pool, PreadBufPool.new()) })
+    if n <= w {
+        let pairs: Vec<(PreadRes, std.bytes.Bytes, std.bytes.Bytes)> = std.tasks.run_workers<(PreadRes, std.bytes.Bytes, std.bytes.Bytes)>(n, |idx: u64| -> (PreadRes, std.bytes.Bytes, std.bytes.Bytes) {
+            let (ri, ro) = take_wave_pair(pool_m, has_in, has_out)
+            run_one_pread_job(jobs[idx], path, opts, engine, move ri, move ro)
+        })
+        let back: WaveBufPools = std.sync.Mutex.into_inner<WaveBufPools>(move pool_m)
+        in_pool = move back.ins; out_pool = move back.outs
+        let out: Vec<PreadRes> = Vec.with_capacity(n)
+        for pair in move pairs {
+            let (r, rb_in, rb_out) = move pair
+            out.push(move r); in_pool.give(move rb_in); out_pool.give(move rb_out)
+        }
+        return out
+    }
+    let init: Vec<Option<PreadRes>> = Vec.with_capacity(n)
+    for _k in 0..n { init.push(.None) }
+    let next_idx: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let slots: std.sync.Mutex<Vec<Option<PreadRes>>> = std.sync.Mutex.new(move init)
+    let leftover: Vec<(std.bytes.Bytes, std.bytes.Bytes)> = std.tasks.run_workers<(std.bytes.Bytes, std.bytes.Bytes)>(w, |_wi: u64| -> (std.bytes.Bytes, std.bytes.Bytes) {
+        run_pread_worker(jobs, path, opts, engine, next_idx, slots, pool_m, has_in, has_out, has_in && need_in_refill)
+    })
+    let _ = std.sync.Atomic.into_inner<u64>(move next_idx)
+    let back: WaveBufPools = std.sync.Mutex.into_inner<WaveBufPools>(move pool_m)
+    in_pool = move back.ins; out_pool = move back.outs
+    for pair in move leftover { let (rb_in, rb_out) = move pair; in_pool.give(move rb_in); out_pool.give(move rb_out) }
+    let out: Vec<PreadRes> = Vec.with_capacity(n)
+    for item in move std.sync.Mutex.into_inner<Vec<Option<PreadRes>>>(move slots) {
+        if item is .Some(v) { out.push(move v) }
+    }
+    out
+}
+
+priv fn recycle_pread_results(move results: Vec<PreadRes>, keep_direct_out: bool, mut in_pool: PreadBufPool, mut out_pool: PreadBufPool) {
+    for r in move results {
+        in_pool.give(move r.buf)
+        if keep_direct_out { out_pool.give(move r.direct_out) }
+    }
+}
+
+priv fn render_one_pread_buf(sl: [u8], first_line: u64, real_start: u64, path: [u8], opts: Options, engine: Engine, color: bool, shape: Shape, move reuse_out: std.bytes.Bytes) -> RenderedPart {
+    let ro: std.bytes.Bytes = move reuse_out
+    ro.clear()
+    if is_direct_human(opts, color, shape) {
+        return match (try scan_human_block(sl, path, first_line, opts, engine, .None, move ro)) {
+            .Ok((hh, out)) => RenderedPart {
+                out, matched_lines: hh.matched_lines, matches: 0, first_full_end: 0,
+                last_match_end: if hh.matched_lines > 0 { real_start + hh.last_full_end } else { 0 },
+            },
+            .Err(std.os.Errno { code }) => RenderedPart { errno_code: code, out: std.bytes.Bytes.new(), matched_lines: 0, matches: 0, first_full_end: 0, last_match_end: 0 },
+        }
+    }
+    render_subchunks(sl, first_line, true, real_start, path, opts, engine, color, .None, needs_spans(opts, color), move ro)
+}
+
+priv fn emit_pread_context_prefix(
+    results: [PreadRes], count: u64, raw_fd: i32, opts: Options, e: Engine, paint: Paint,
+    mut st: StreamState, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode,
+) -> (u64, u64, u64) needs { std.os.Libc } fails { std.os.Errno, NotFound } {
+    let exact_ln: bool = opts.line_number || opts.json
+    let hits_sum: u64 = 0; let matches_sum: u64 = 0; let cur_line: u64 = st.line_no
+    for k in 0..count {
+        let len: u64 = results[k].real_end - results[k].real_start
+        if len == 0 { continue }
+        hits_sum += results[k].matched_lines; matches_sum += results[k].matches
+        advance_last_match_end(mut st, results[k].last_match_end)
+        if results[k].matched_lines == 0 && results[k].buf.len() == 0 && ctx_is_idle(ctx, cur_line) {
+            if opts.before == 0 {
+                cur_line = if exact_ln { cur_line + results[k].nl_count } else { sat_add(cur_line, 2) }
+            } else {
+                let tail: [u8] = results[k].direct_out.view_of()
+                let tf: u64 = if exact_ln {
+                    let nlc: u64 = results[k].nl_count
+                    let tl: u64 = if tail.len > 0 && tail[tail.len - 1] == NL { nlc } else { nlc + 1 }
+                    let r: u64 = cur_line + (tl - opts.before)
+                    cur_line += nlc; r
+                } else {
+                    let r: u64 = sat_add(cur_line, 1); cur_line = sat_add(r, opts.before); r
+                }
+                replace_context_tail(mut ctx, tail, tf, results[k].real_start + results[k].first_full_end)
+            }
+            continue
+        }
+        let jb: u64 = if opts.json || opts.stats { sink.len() } else { 0 }
+        if results[k].buf.len() > 0 {
+            let sl: [u8] = results[k].buf.view_of()[results[k].local_start..results[k].local_end]
+            feed_lines(mut ctx, mut sink, paint, e, sl, results[k].scan, cur_line, results[k].real_start, 0)?
+            cur_line += if exact_ln { results[k].nl_count } else { count_byte_avx2(sl, NL) }
+        } else {
+            carry.clear()
+            let _ = carry.read_at(raw_fd, results[k].real_start, len)?
+            let sl: [u8] = carry.view_of()
+            feed_lines(mut ctx, mut sink, paint, e, sl, Scan { lines: [], binary: false }, cur_line, results[k].real_start, 0)?
+            cur_line += if exact_ln { results[k].nl_count } else { count_byte_avx2(sl, NL) }
+            carry.clear()
+        }
+        if opts.json || opts.stats { st.bytes_printed += stats_visible_len(sink.view_of()[jb..sink.len()], paint.fmt.color && !opts.json) }
+        if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+    }
+    (hits_sum, matches_sum, cur_line)
+}
+
+priv fn emit_pread_prefix(
+    results: [PreadRes], count: u64, max_w: u64, path: [u8], opts: Options, e: Engine,
+    color: bool, shape: Shape, render_lines: bool, pre_rendered: bool,
+    mut st: StreamState, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode,
+    mut out_pool: PreadBufPool, mut first_lines: Vec<u64>,
+) -> (u64, u64, u64) needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    let wave_hits: u64 = 0; let wave_matches: u64 = 0; let hit_wins: u64 = 0
+    let cur_line: u64 = st.line_no
+    first_lines.clear()
+    for k in 0..count {
+        first_lines.push(cur_line)
+        if results[k].matched_lines > 0 { hit_wins += 1 }
+        if !render_lines || pre_rendered { advance_last_match_end(mut st, results[k].last_match_end) }
+        wave_hits += results[k].matched_lines; wave_matches += results[k].matches; cur_line += results[k].nl_count
+    }
+    if render_lines && hit_wins > 0 {
+        if ensure_file_header(mut st, mut sink, path, opts, color, heading_gap(ctx.printed_any)) { ctx.printed_any = true }
+        if pre_rendered {
+            for k in 0..count {
+                let d: [u8] = results[k].direct_out.view_of()
+                if opts.json || opts.stats { st.bytes_printed += stats_visible_len(d, color && !opts.json) }
+                emit_buf_to_sink(mut sink, d, sink_mode)?
+            }
+        } else if hit_wins >= 2 && max_w > 1 && !(!(sink_mode is SinkMode.Buffer) && (opts.json || opts.vimgrep)) {
+            wave_hits = 0; wave_matches = 0
+            let rw: u64 = if hit_wins < max_w { hit_wins } else { max_w }
+            let fl_v: [u64] = first_lines.view_of()
+            let has_out: bool = out_pool.len() > 0u64
+            let out_m: std.sync.Mutex<PreadBufPool> = std.sync.Mutex.new(std.mem.replace<PreadBufPool>(mut out_pool, PreadBufPool.new()))
+            let parts: Vec<RenderedPart> = if count <= 14 {
+                std.tasks.run_workers<RenderedPart>(count, |idx: u64| -> RenderedPart {
+                    if results[idx].matched_lines == 0 { return RenderedPart { out: std.bytes.Bytes.new(), matched_lines: 0, matches: 0, first_full_end: 0, last_match_end: 0 } }
+                    let reuse_out: std.bytes.Bytes = if has_out {
+                        out_m.with(|mut p: PreadBufPool| -> std.bytes.Bytes { p.take() })
+                    } else { std.bytes.Bytes.new() }
+                    let sl: [u8] = results[idx].buf.view_of()[results[idx].local_start..results[idx].local_end]
+                    render_one_pread_buf(sl, fl_v[idx], results[idx].real_start, path, opts, e, color, shape, move reuse_out)
+                })
+            } else {
+                let seq_p: Vec<RenderedPart> = Vec.with_capacity(count)
+                let p_init: Vec<Option<RenderedPart>> = Vec.with_capacity(count)
+                for _i in 0..count { p_init.push(.None) }
+                let r_next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+                let r_slots: std.sync.Mutex<Vec<Option<RenderedPart>>> = std.sync.Mutex.new(move p_init)
+                std.tasks.parallel_for(rw, |_wi: u64| -> () {
+                    run_render_worker(results, count, fl_v, path, opts, e, color, shape, r_next, r_slots, out_m, has_out)
+                })
+                let _ = std.sync.Atomic.into_inner<u64>(move r_next)
+                for item in move std.sync.Mutex.into_inner<Vec<Option<RenderedPart>>>(move r_slots) {
+                    if item is .Some(v) { seq_p.push(move v) }
+                }
+                seq_p
+            }
+            out_pool = std.sync.Mutex.into_inner<PreadBufPool>(move out_m)
+            for rp in move parts {
+                if rp.errno_code != 0 { fail std.os.Errno { code: rp.errno_code } }
+                wave_hits += rp.matched_lines; wave_matches += rp.matches
+                advance_last_match_end(mut st, rp.last_match_end)
+                if opts.json || opts.stats { st.bytes_printed += stats_visible_len(rp.out.view_of(), color && !opts.json) }
+                emit_buf_to_sink(mut sink, rp.out.view_of(), sink_mode)?
+                out_pool.give(move rp.out)
+            }
+        } else {
+            wave_hits = 0; wave_matches = 0
+            let spans: bool = needs_spans(opts, color)
+            let reuse_out: std.bytes.Bytes = out_pool.take()
+            for k in 0..count {
+                if results[k].matched_lines == 0 { continue }
+                let sl: [u8] = results[k].buf.view_of()[results[k].local_start..results[k].local_end]
+                if !(sink_mode is SinkMode.Buffer) && (opts.json || opts.vimgrep) {
+                    let found: Scan = scan_block(sl, opts, e, .None, spans)?
+                    let fl: u64 = found.lines.len()
+                    if fl > 0 {
+                        wave_hits += fl
+                        advance_last_match_end(mut st, results[k].real_start + found.lines[fl - 1].full_end)
+                        if spans { wave_matches += submatch_total_for(found, suppress_zero_span_floor(opts)) }
+                        let emitted: u64 = render_scan_block_live(mut sink, path, sl, found, first_lines[k], results[k].real_start, opts, e, color, sink_mode)?
+                        if opts.json || opts.stats { st.bytes_printed += emitted }
+                    }
+                    continue
+                }
+                let rp: RenderedPart = render_one_pread_buf(sl, first_lines[k], results[k].real_start, path, opts, e, color, shape, move reuse_out)
+                if rp.errno_code != 0 { fail std.os.Errno { code: rp.errno_code } }
+                wave_hits += rp.matched_lines; wave_matches += rp.matches
+                advance_last_match_end(mut st, rp.last_match_end)
+                if opts.json || opts.stats { st.bytes_printed += stats_visible_len(rp.out.view_of(), color && !opts.json) }
+                emit_buf_to_sink(mut sink, rp.out.view_of(), sink_mode)?
+                reuse_out = keep_recycled_buf(move rp.out)
+            }
+            out_pool.give(move reuse_out)
+        }
+    }
+    (wave_hits, wave_matches, cur_line)
+}
+
+priv fn check_limit_one_hit(results: [PreadRes], count: u64, count_only: bool, end_off: u64, mut st: StreamState) -> bool {
+    for k in 0..count {
+        if results[k].matched_lines > 0 {
+            st.matched_lines += 1; st.matches += results[k].matches; st.remaining = .Some(0)
+            if !count_only { st.stopped = .Some(results[k].real_start + results[k].first_full_end) }
+            st.base = end_off; st.done = true
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the up to `len` bytes of `raw_fd` from `off` (short of `size`) hold a NUL, read into `buf`.
+priv fn has_nul_at(raw_fd: i32, off: u64, len: u64, size: u64, mut buf: std.bytes.Bytes) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    if off >= size { return false }
+    let n: u64 = if size - off < len { size - off } else { len }
+    buf.clear()
+    if buf.cap() < n { buf.reserve(n) }
+    let _got: u64 = buf.read_at(raw_fd, off, n)?
+    let hit: bool = find_nul_range(buf.view_of(), 0, buf.len()) < buf.len()
+    buf.clear()
+    hit
+}
+
+priv const COUNT_RANGE_FALLBACK: i32 = -1i32
+
+priv fn run_count_range(raw_fd: i32, start: u64, end: u64, opts: Options, engine: Engine) -> (u64, i32) needs { std.os.Libc } {
+    if start >= end { return (0u64, 0i32) }
+    let cap: u64 = if end - start < PAR_WINDOW { end - start } else { PAR_WINDOW }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    let pos: u64 = start
+    let total: u64 = 0u64
+    while pos < end {
+        let want: u64 = if end - pos < cap { end - pos } else { cap }
+        buf.clear()
+        let got: u64 = try { buf.read_at(raw_fd, pos, want)? } catch { std.os.Errno { code } => return (0u64, code) }
+        if got == 0u64 { return (0u64, COUNT_RANGE_FALLBACK) }
+        let v: [u8] = buf.view_of()
+        let use_len: u64 = if pos + got < end { last_line_end(v, 0u64) } else { got }
+        if use_len == 0u64 { return (0u64, COUNT_RANGE_FALLBACK) }
+        let n_res: Result<u64, i32> = try { .Ok(count_block(v[0u64..use_len], opts, engine, .None)?) } catch { std.os.Errno { code } => .Err(code) }
+        match n_res {
+            .Ok(c) => total += c,
+            .Err(code) => return (0u64, code),
+        }
+        pos += use_len
+    }
+    (total, 0i32)
+}
+
+/// Merges parallel range outcomes so real errors (e.g. `ERR_PCRE_MATCH_LIMIT`, I/O errors) take
+/// precedence over `COUNT_RANGE_FALLBACK`, while keeping the earliest real error in range order.
+priv fn merge_count_err(cur: i32, next: i32) -> i32 {
+    if next == 0i32 { return cur }
+    if cur == 0i32 || cur == COUNT_RANGE_FALLBACK { return next }
+    cur
+}
+
+/// Lock-free parallel line counter for unbounded count-only regular-file scans without eager NUL
+/// checks. Splits `0..size` into `w` disjoint line-aligned ranges via `PREAD_PEEK` and falls back
+/// (`None`) if any boundary line exceeds `PREAD_PEEK` or any interior line exceeds `PAR_WINDOW`.
+/// Negative error codes other than `COUNT_RANGE_FALLBACK` (e.g. `ERR_PCRE_MATCH_LIMIT`) propagate.
+priv fn try_par_pread_count_fast(raw_fd: i32, size: u64, workers: u64, opts: Options, engine: Engine) -> Option<u64> needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    if workers <= 1u64 || size < PAR_HUGE_MIN { return .None }
+    let w: u64 = if workers > PAR_MAX_WORKERS { PAR_MAX_WORKERS } else { workers }
+    let ranges: Vec<SliceRange> = Vec.with_capacity(w)
+    let peek: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PREAD_PEEK)
+    let cur: u64 = 0u64
+    let step: u64 = size / w
+    for k in 1u64..w {
+        let target: u64 = k * step
+        if target <= cur || target >= size { continue }
+        let ask: u64 = if size - target < PREAD_PEEK { size - target } else { PREAD_PEEK }
+        peek.clear()
+        let got: u64 = try { peek.read_at(raw_fd, target, ask)? } catch { std.os.Errno { .. } => return .None }
+        let nl: u64 = std.bytes.find_byte(peek.view_of(), 0u64, got, NL)
+        if nl >= got { return .None }
+        let cut: u64 = target + nl + 1u64
+        ranges.push(SliceRange { start: cur, end: cut })
+        cur = cut
+    }
+    if cur < size { ranges.push(SliceRange { start: cur, end: size }) }
+    if ranges.len() == 0u64 { return .Some(0u64) }
+    let r_view: [SliceRange] = ranges.view_of()
+    let pairs: Vec<(u64, i32)> = std.tasks.run_workers<(u64, i32)>(ranges.len(), |wi: u64| -> (u64, i32) {
+        let r: SliceRange = r_view[wi]
+        run_count_range(raw_fd, r.start, r.end, opts, engine)
+    })
+    let total: u64 = 0u64
+    let err: i32 = 0i32
+    for pair in pairs {
+        total += pair.0
+        err = merge_count_err(err, pair.1)
+    }
+    if err == COUNT_RANGE_FALLBACK { return .None }
+    if err != 0i32 { fail std.os.Errno { code: err } }
+    .Some(total)
+}
+
+/// Parallel worker `Bytes.read_at` (`pread`) over disjoint 256 KiB line-aligned windows for single
+/// large files `>= PAR_HUGE_MIN` (`2 MiB`), resuming serial 64 KiB streaming on any NUL byte.
+pub fn par_pread_file(
+    path: [u8], opts: Options, e: Engine, workers: u64, origin: PathOrigin,
+    mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx,
+    paint: Paint, shape: Shape, fd: std.os.Fd, raw_fd: i32, size: u64, sink_mode: SinkMode,
+) -> FileHit needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno, NotFound } {
+    carry.clear()
+    let color: bool = paint.fmt.color
+    let limit_one: bool = quits_on_first_match(opts)
+    let count_only: bool = is_count_only(opts)
+    let is_context: bool = shape is .Context
+    let render_lines: bool = !(shape is .Quiet) && ((opts.mode is .Lines) || opts.json)
+    let direct_human_no_ln: bool = !is_context && render_lines && is_direct_human(opts, color, shape) && !opts.line_number
+    let spans: bool = needs_spans(opts, color)
+    let live_stream: bool = !(sink_mode is SinkMode.Buffer) && (opts.json || opts.vimgrep)
+    let need_lines: bool = render_lines && (opts.line_number || opts.json)
+    let render_in_worker: bool = !is_context && render_lines && !direct_human_no_ln && !need_lines && !live_stream
+    let pre_rendered: bool = direct_human_no_ln || render_in_worker
+    let keep_scan: bool = is_context || (render_lines && !pre_rendered)
+    let adaptive_non_linux: bool = !std.os.linux() && opts.threads == 0 && !single_file_is_heavy(opts, e)
+    // A named file ripgrep reads through its 64 KiB buffer prints a wave only once the next 64 KiB
+    // is NUL-free, so a later NUL's buffer never starts inside printed text ([[finish_late_nul]]).
+    let hold: u64 = late_nul_hold(opts, origin, shape)
+
+    let st: StreamState = StreamState {
+        base: 0, line_no: 1, remaining: file_limit(opts), matched_lines: 0, matches: 0,
+        started: false, stopped: .None, stop_line: 0, done: false, binary_offset: .None,
+        bytes_printed: 0, start_ns: if opts.json || opts.stats { std.perf.now_ns() } else { 0 },
+    }
+    let cur_w: u64 = if workers > PAR_MAX_WORKERS { PAR_MAX_WORKERS } else { workers }
+    let win_size: u64 = if is_context { PAR_WINDOW } else if opts.json { 32_768 } else if render_lines && spans { 65_536 } else if render_lines && !pre_rendered { 131_072 } else { PAR_WINDOW }
+    let wins_per_w: u64 = if is_context { 4 } else if render_lines { 1 } else { 32 }
+    let wave_off: u64 = 0
+
+    let skip_nul: bool = opts.text || !(huge_nul_skip(opts, origin, e) is NulSkip.Scan)
+    if count_only && !need_lines && !is_context && !limit_one && skip_nul && !opts.invert && !opts.json && !opts.stats && hold == 0u64 {
+        if try_par_pread_count_fast(raw_fd, size, cur_w, opts, e)? is .Some(ml) {
+            st.matched_lines = ml
+            st.base = size
+            return finish_stream_ok(path, opts, e, st, size, mut sink, mut ctx, paint, shape, sink_mode)?
+        }
+    }
+    let in_pool: PreadBufPool = PreadBufPool.new()
+    let out_pool: PreadBufPool = PreadBufPool.new()
+    let jobs: Vec<PreadJob> = []
+    let first_lines: Vec<u64> = []
+    while wave_off < size && !st.done {
+        let wave_cap: u64 = cur_w * wins_per_w * win_size
+        let rem: u64 = size - wave_off
+        let wave_span: u64 = if rem < wave_cap { rem } else { wave_cap }
+        let n_by_win: u64 = (wave_span + win_size - 1) / win_size
+        let n_jobs: u64 = if n_by_win < cur_w {
+            let ms: u64 = if win_size < PAR_WINDOW { win_size } else { PAR_WINDOW }
+            let bm: u64 = (wave_span + ms - 1) / ms
+            if bm == 0 { 1 } else if bm < cur_w { bm } else { cur_w }
+        } else { n_by_win }
+
+        jobs.clear()
+        for k in 0..n_jobs {
+            let ns: u64 = wave_off + (wave_span * k) / n_jobs
+            let ne: u64 = if k + 1 == n_jobs { wave_off + wave_span } else { wave_off + (wave_span * (k + 1)) / n_jobs }
+            jobs.push(PreadJob { raw_fd, file_size: size, nom_start: ns, nom_end: ne, is_first_in_wave: k == 0, skip_nul, direct_human_no_ln, render_in_worker, is_context, count_only, need_lines, keep_scan, spans, limit_one, color })
+        }
+
+        let wt0: u64 = if adaptive_non_linux && cur_w > 1 { std.perf.now_ns() } else { 0 }
+        let results: Vec<PreadRes> = run_pread_wave(jobs.view_of(), cur_w, path, opts, e, mut in_pool, mut out_pool)
+        let first_nul_k: u64 = results.len()
+        for k in 0..results.len() {
+            if results[k].errno_code != 0 { fail std.os.Errno { code: results[k].errno_code } }
+            if results[k].saw_nul { first_nul_k = k; break }
+        }
+        let next_off: u64 = wave_off + wave_span
+        for k in 0..results.len() { if results[k].real_end > next_off { next_off = results[k].real_end } }
+        // Even with `hold == 0`, an unaligned `next_off` enters the next `READ_BLOCK`; peek its
+        // remainder so a NUL in that same 64 KiB block is seen before committing (matching `-j1`).
+        let rem_next: u64 = next_off % READ_BLOCK
+        let peek_len: u64 = if hold > 0 { hold } else if !skip_nul && rem_next != 0 { READ_BLOCK - rem_next } else { 0 }
+        let nul_ahead: bool = peek_len > 0 && first_nul_k == results.len() && has_nul_at(raw_fd, next_off, peek_len, size, mut carry)?
+
+        if first_nul_k < results.len() || nul_ahead {
+            // A held-back file resumes at the wave's start: the serial stream holds back too.
+            let commit_n: u64 = 0
+            let resume_off: u64 = wave_off
+            if first_nul_k >= 2 && hold == 0 {
+                // A skipped non-first window (line spanning the whole window) reports
+                // `real_end == nom_end`, which can precede an earlier window's `real_end`.
+                let clean_end: u64 = wave_off
+                for k in 0..first_nul_k {
+                    if results[k].real_end > clean_end { clean_end = results[k].real_end }
+                }
+                let floor_64k: u64 = (clean_end / READ_BLOCK) * READ_BLOCK
+                let prefix_end: u64 = wave_off
+                for k in 0..(first_nul_k - 1) {
+                    if results[k].real_end > prefix_end { prefix_end = results[k].real_end }
+                    if prefix_end > floor_64k { break }
+                    commit_n = k + 1
+                    resume_off = prefix_end
+                }
+            }
+            if commit_n > 0 {
+                if limit_one && check_limit_one_hit(results.view_of(), commit_n, count_only, resume_off, mut st) {
+                    return finish_stream_ok(path, opts, e, st, size, mut sink, mut ctx, paint, shape, sink_mode)?
+                }
+                if !limit_one {
+                    let (ch, cm, cl) = if is_context {
+                        emit_pread_context_prefix(results.view_of(), commit_n, raw_fd, opts, e, paint, mut st, mut carry, mut sink, mut ctx, sink_mode)?
+                    } else {
+                        emit_pread_prefix(results.view_of(), commit_n, cur_w, path, opts, e, color, shape, render_lines, pre_rendered, mut st, mut sink, mut ctx, sink_mode, mut out_pool, mut first_lines)?
+                    }
+                    st.matched_lines += ch; st.matches += cm; st.line_no = cl
+                }
+            }
+            let _ = fd.lseek(resume_off.to_i64(), std.os.SEEK_SET)?
+            st.base = resume_off; carry.clear()
+            let rem_blk: u64 = resume_off % READ_BLOCK
+            if rem_blk != 0 {
+                let align_len: u64 = READ_BLOCK - rem_blk
+                let got_a: u64 = read_append(fd, mut carry, align_len, align_len)?
+                if !opts.text && find_nul_range(carry.view_of(), 0, got_a) < got_a {
+                    carry.clear()
+                    let _ = fd.lseek(resume_off.to_i64(), std.os.SEEK_SET)?
+                }
+            }
+            in_pool.clear()
+            out_pool.clear()
+            return huge_search_serial_from(path, opts, e, st, mut carry, mut sink, mut ctx, paint, shape, fd, size, origin, READ_BLOCK, sink_mode)?
+        }
+
+        if limit_one {
+            let _ = check_limit_one_hit(results.view_of(), results.len(), count_only, next_off, mut st)
+            recycle_pread_results(move results, pre_rendered, mut in_pool, mut out_pool)
+            wave_off = next_off; st.base = wave_off
+            continue
+        }
+        let (wave_hits, wave_matches, cur_line) = if is_context {
+            emit_pread_context_prefix(results.view_of(), results.len(), raw_fd, opts, e, paint, mut st, mut carry, mut sink, mut ctx, sink_mode)?
+        } else {
+            emit_pread_prefix(results.view_of(), results.len(), cur_w, path, opts, e, color, shape, render_lines, pre_rendered, mut st, mut sink, mut ctx, sink_mode, mut out_pool, mut first_lines)?
+        }
+        recycle_pread_results(move results, pre_rendered, mut in_pool, mut out_pool)
+        st.matched_lines += wave_hits; st.matches += wave_matches; st.line_no = cur_line
+        wave_off = next_off; st.base = wave_off
+
+        if wt0 != 0 && wave_hits < 128 && wave_span >= 524_288 {
+            let dt_ns: u64 = std.perf.now_ns() - wt0
+            // Portable preemption guard on non-Linux hosts: > 12 ms/MiB on a sparse fast wave signals heavy load.
+            if dt_ns > (wave_span / 1024) * 12_000 { cur_w = 1 }
+        }
+        if render_lines {
+            if wave_hits < 128 {
+                if win_size < PAR_WINDOW {
+                    win_size = if win_size * 2 > PAR_WINDOW { PAR_WINDOW } else { win_size * 2 }
+                } else if wins_per_w < 4 {
+                    wins_per_w *= 2
+                }
+            } else if wave_hits >= 512 {
+                wins_per_w = 1
+                win_size = if opts.json { 32_768 } else if spans && wave_matches >= 4096 { 65_536 } else { 131_072 }
+            }
+        }
+    }
+    finish_stream_ok(path, opts, e, st, size, mut sink, mut ctx, paint, shape, sink_mode)?
+}

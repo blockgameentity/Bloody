@@ -1,0 +1,788 @@
+/// Directory reconcile queue, probing, protection, and batch flush logic.
+namespace watch
+
+priv fn LinuxWatch.reconcile_live_slot(lw: LinuxWatch, item: PendingReconcile) -> bool {
+    lw.dirs.is_live(item.dir)
+        && slab_gen(lw.dirs, item.dir) == item.gen
+        && (lw.dirs.record(item.dir).flags & DIR_RECONCILE) != 0u16
+}
+
+priv fn queue_reconcile(mut lw: LinuxWatch, slab_root: u32, pub_root: u32, dir: u32) {
+    if !slab_mark_reconcile(mut lw.dirs, dir) { return }
+    lw.reconcile.push(PendingReconcile { slab_root, pub_root, dir, gen: slab_gen(lw.dirs, dir) })
+}
+
+/// Whether `id` or any live ancestor below `slab_root` matches `pub_root`'s ignore rules.
+/// Walks up when `id` sits deeper than `MAX_PATH_DEPTH` so an ignored ancestor near the root
+/// is still caught.
+priv fn LinuxWatch.path_is_ignored(
+    mut lw: LinuxWatch,
+    core: Core,
+    pub_root: u32,
+    slab_root: u32,
+    id: u32,
+) -> bool {
+    let cur: u32 = id
+    let steps: u64 = 0u64
+    let limit: u64 = lw.dirs.recs.len()
+    while steps < limit && cur != slab_root && lw.dirs.is_live(cur) {
+        if lw.dirs.write_rel(cur, slab_root, mut lw.rel) {
+            return core.is_ignored_ancestors(pub_root, lw.rel.view_of(), true)
+        }
+        let parent: u32 = lw.dirs.record(cur).parent
+        if parent == NO_DIR { return false }
+        if parent != slab_root && lw.dirs.write_rel(parent, slab_root, mut lw.rel) {
+            join_rel(mut lw.tmp, lw.rel.view_of(), lw.dirs.name(cur))
+            return core.is_ignored_ancestors(pub_root, lw.tmp.view_of(), true)
+        }
+        cur = parent
+        steps += 1u64
+    }
+    false
+}
+
+priv fn LinuxWatch.reconcile_item_valid(lw: LinuxWatch, core: Core, item: PendingReconcile) -> bool {
+    let moved: u32 = item.dir
+    let slab_root: u32 = item.slab_root
+    let pub_root: u32 = item.pub_root
+    if moved == slab_root || !lw.dirs.is_live(moved) || slab_gen(lw.dirs, moved) != item.gen { return false }
+    if !lw.dirs.is_live(slab_root) { return false }
+    let live_pub: u32 = match pub_id_of_slab(lw, slab_root) {
+        .Some(pid) => pid,
+        .None => return false,
+    }
+    live_pub == pub_root && core_has_ignore_rules(core, pub_root) && slab_is_descendant_any(lw.dirs, moved, slab_root)
+}
+
+@derive(Copy)
+priv enum WdProbe {
+    Same,
+    Displaced,
+    Ambiguous,
+}
+
+/// Checks whether `id`'s watch descriptor still refers to the directory currently at `id`'s slab
+/// path, separating proven displacement from an inconclusive verification (`Ambiguous`).
+priv fn probe_wd_state(mut lw: LinuxWatch, id: u32) -> WdProbe needs { std.sys.Fs } {
+    if !lw.dirs.is_live(id) { return WdProbe.Displaced }
+    let wd: i32 = lw.dirs.record(id).wd
+    if wd < 0i32 { return WdProbe.Same }
+    if !lw.dirs.write_path(id, mut lw.full) { return WdProbe.Same }
+    if !check_ifd_live(mut lw) { return WdProbe.Ambiguous }
+    let res: std.sys.LinuxWatchAdd = add_watch_checked(lw, lw.full.view_of())
+    probe_wd_state_apply(mut lw, wd, res)
+}
+
+priv fn probe_wd_state_apply(mut lw: LinuxWatch, wd: i32, res: std.sys.LinuxWatchAdd) -> WdProbe needs { std.sys.Fs } {
+    match res.kind {
+        std.sys.LinuxWatchAddKind.Existing => {
+            if res.wd == wd { return WdProbe.Same }
+            if res.wd >= 0i32 && (lw.dirs.dir_of_wd(res.wd) is .None) {
+                remove_watch(mut lw, res.wd)
+            }
+            WdProbe.Displaced
+        },
+        std.sys.LinuxWatchAddKind.Created => {
+            if res.wd >= 0i32 { remove_watch(mut lw, res.wd) }
+            WdProbe.Displaced
+        },
+        std.sys.LinuxWatchAddKind.ExistingUnpinned | std.sys.LinuxWatchAddKind.Ambiguous | std.sys.LinuxWatchAddKind.PinFailed | std.sys.LinuxWatchAddKind.Failed => WdProbe.Ambiguous,
+        std.sys.LinuxWatchAddKind.Displaced => WdProbe.Displaced,
+    }
+}
+
+/// Whether `id`'s watch descriptor still refers to the directory currently at `id`'s slab path.
+/// Returning false means `id` (or an ancestor) moved, was replaced, or could not be re-verified
+/// after discovery, so queued rename or `IN_IGNORED` events must replay before dropping its watch.
+priv fn wd_still_at_path(mut lw: LinuxWatch, id: u32) -> bool needs { std.sys.Fs } {
+    match probe_wd_state(mut lw, id) {
+        WdProbe.Same => true,
+        WdProbe.Displaced => false,
+        WdProbe.Ambiguous => {
+            lw.need_overflow = true
+            false
+        },
+    }
+}
+
+priv fn LinuxWatch.probe_wd_matches(mut lw: LinuxWatch, path: [u8], expected: i32) -> bool needs { std.sys.Fs } {
+    if expected < 0i32 { return true }
+    if !check_ifd_live(mut lw) {
+        lw.need_overflow = true
+        return false
+    }
+    let res: std.sys.LinuxWatchAdd = add_watch_checked(lw, path)
+    match res.kind {
+        std.sys.LinuxWatchAddKind.Existing => {
+            if res.wd == expected { return true }
+            if res.wd >= 0i32 && (lw.dirs.dir_of_wd(res.wd) is .None) {
+                remove_watch(mut lw, res.wd)
+            }
+            false
+        },
+        std.sys.LinuxWatchAddKind.Created => {
+            if res.wd >= 0i32 { remove_watch(mut lw, res.wd) }
+            false
+        },
+        std.sys.LinuxWatchAddKind.ExistingUnpinned | std.sys.LinuxWatchAddKind.Ambiguous | std.sys.LinuxWatchAddKind.PinFailed | std.sys.LinuxWatchAddKind.Failed => {
+            lw.need_overflow = true
+            false
+        },
+        std.sys.LinuxWatchAddKind.Displaced => false,
+    }
+}
+
+priv fn find_or_add_tracked_wd(
+    s: DirSlab,
+    slab_root: u32,
+    wd: i32,
+    has_moving: bool,
+    mut nodes: Vec<TrackedNode>,
+    mut names: std.bytes.Bytes,
+) -> i32 {
+    if wd < 0i32 { return -1i32 }
+    let j: u64 = 0u64
+    while j < nodes.len() {
+        if nodes[j].wd == wd { return j.to_i32() }
+        j += 1u64
+    }
+    let sid: u32 = match slab_find_wd_in_root(s, slab_root, wd, NO_DIR, has_moving) {
+        .Some(d) => d,
+        .None => return -1i32,
+    }
+    let chain: [u32; 256] = [0u32; 256]
+    let (depth, complete): (u64, bool) = ancestor_chain(s, sid, mut chain)
+    if !complete || depth == 0u64 || chain[depth - 1u64] != slab_root { return -1i32 }
+    let cur_parent: i32 = -1i32
+    let k: u64 = depth
+    while k > 0u64 {
+        k -= 1u64
+        let aid: u32 = chain[k]
+        let awd: i32 = s.record(aid).wd
+        if awd < 0i32 { return -1i32 }
+        let found: i32 = -1i32
+        let fi: u64 = 0u64
+        while fi < nodes.len() {
+            if nodes[fi].wd == awd {
+                found = fi.to_i32()
+                break
+            }
+            fi += 1u64
+        }
+        if found >= 0i32 {
+            cur_parent = found
+        } else {
+            if nodes.len() >= 128u64 { return -1i32 }
+            let nm: [u8] = s.name(aid)
+            let noff: u32 = names.len().to_u32()
+            names.push_bytes(nm)
+            let idx: i32 = nodes.len().to_i32()
+            nodes.push(TrackedNode {
+                wd: awd,
+                parent_idx: cur_parent,
+                name_off: noff,
+                name_len: nm.len.to_u32(),
+                moving_cookie: 0u32,
+                moved_out: false,
+            })
+            cur_parent = idx
+        }
+    }
+    cur_parent
+}
+
+/// Resolves `dir`'s post-rename disk path into `out` by replaying confirmed paired directory moves
+/// on `dir` and its ancestors inside `buf[start_off..]`. Answers false when an ancestor cannot be
+/// resolved or moved outside `slab_root`.
+priv fn LinuxWatch.resolve_dir_path_in_buf(
+    lw: LinuxWatch,
+    slab_root: u32,
+    dir: u32,
+    buf: [u8],
+    start_off: u64,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    out.clear()
+    let chain: [u32; 256] = [0u32; 256]
+    let (depth, complete): (u64, bool) = ancestor_chain(lw.dirs, dir, mut chain)
+    if !complete || depth <= 1u64 || chain[depth - 1u64] != slab_root || depth > 128u64 { return false }
+    let nodes: Vec<TrackedNode> = Vec.with_capacity(depth)
+    let names: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let k: u64 = depth
+    let cur_parent: i32 = -1i32
+    while k > 0u64 {
+        k -= 1u64
+        let aid: u32 = chain[k]
+        let awd: i32 = lw.dirs.record(aid).wd
+        if awd < 0i32 { return false }
+        let nm: [u8] = lw.dirs.name(aid)
+        let noff: u32 = names.len().to_u32()
+        names.push_bytes(nm)
+        let idx: i32 = nodes.len().to_i32()
+        nodes.push(TrackedNode {
+            wd: awd,
+            parent_idx: cur_parent,
+            name_off: noff,
+            name_len: nm.len.to_u32(),
+            moving_cookie: 0u32,
+            moved_out: false,
+        })
+        cur_parent = idx
+    }
+    let dir_idx: i32 = cur_parent
+    let has_moving: bool = lw.renamed.len() > 0u64
+    let total: u64 = buf.len
+    let off: u64 = start_off
+    while off + INOTIFY_HDR <= total {
+        let ev: InotifyEvent = parse_event(buf, off)
+        if (ev.mask & IN_Q_OVERFLOW) != 0u32 { return false }
+        if (ev.mask & IN_ISDIR) != 0u32 && ev.cookie != 0u32 && ev.name_len > 0u32 {
+            let nm: [u8] = buf[ev.name_off.to_u64()..ev.name_off.to_u64() + ev.name_len.to_u64()]
+            if (ev.mask & IN_MOVED_FROM) != 0u32 {
+                let ni: u64 = 1u64
+                while ni < nodes.len() {
+                    let nd: TrackedNode = nodes[ni]
+                    if nd.moving_cookie == 0u32 && !nd.moved_out && nd.parent_idx >= 0i32 {
+                        let pwd: i32 = nodes[nd.parent_idx.to_u64()].wd
+                        let cur_nm: [u8] = names.view_range(nd.name_off.to_u64(), nd.name_off.to_u64() + nd.name_len.to_u64())
+                        if pwd == ev.wd && std.bytes.eq(cur_nm, nm) {
+                            let ev_next: u64 = if ev.total == 0u32 { total } else { off + ev.total.to_u64() }
+                            if ev_next > total { return false }
+                            match peek_move_self(buf, ev_next, ev.wd, ev.cookie, nd.wd, -1i32) {
+                                MoveSelfCheck.Yes => {
+                                    nodes[ni] = TrackedNode {
+                                        wd: nd.wd,
+                                        parent_idx: nd.parent_idx,
+                                        name_off: nd.name_off,
+                                        name_len: nd.name_len,
+                                        moving_cookie: ev.cookie,
+                                        moved_out: true,
+                                    }
+                                    break
+                                },
+                                MoveSelfCheck.Overflow => return false,
+                                MoveSelfCheck.No | MoveSelfCheck.Unknown => (),
+                            }
+                        }
+                    }
+                    ni += 1u64
+                }
+            } else if (ev.mask & IN_MOVED_TO) != 0u32 {
+                let ni: u64 = 1u64
+                while ni < nodes.len() {
+                    let nd: TrackedNode = nodes[ni]
+                    if nd.moving_cookie == ev.cookie {
+                        let pidx: i32 = find_or_add_tracked_wd(lw.dirs, slab_root, ev.wd, has_moving, mut nodes, mut names)
+                        if pidx < 0i32 || pidx.to_u64() == ni { return false }
+                        let noff: u32 = names.len().to_u32()
+                        names.push_bytes(nm)
+                        nodes[ni] = TrackedNode {
+                            wd: nd.wd,
+                            parent_idx: pidx,
+                            name_off: noff,
+                            name_len: nm.len.to_u32(),
+                            moving_cookie: 0u32,
+                            moved_out: false,
+                        }
+                        break
+                    }
+                    ni += 1u64
+                }
+            }
+        }
+        if ev.total == 0u32 || off + ev.total.to_u64() > total { break }
+        off += ev.total.to_u64()
+    }
+    let rev: Vec<u64> = Vec.with_capacity(nodes.len())
+    let cur: i32 = dir_idx
+    let steps: u64 = 0u64
+    while cur >= 0i32 && steps <= nodes.len() {
+        let cu: u64 = cur.to_u64()
+        let nd: TrackedNode = nodes[cu]
+        if nd.moved_out { return false }
+        rev.push(cu)
+        cur = nd.parent_idx
+        steps += 1u64
+    }
+    if cur != -1i32 || rev.len() == 0u64 { return false }
+    let ri: u64 = rev.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        let nd: TrackedNode = nodes[rev[ri]]
+        let seg: [u8] = names.view_range(nd.name_off.to_u64(), nd.name_off.to_u64() + nd.name_len.to_u64())
+        if out.len() == 0u64 {
+            out.push_bytes(seg)
+        } else {
+            push_child(mut out, seg)
+        }
+    }
+    true
+}
+
+/// Checks whether `cid` still occupies `(dir, name)` on disk. When `dir` itself is no longer at
+/// its slab path (e.g. a queued `rename(d, e)` later in the same batch), follows queued ancestor
+/// renames in `buf[next_off..]` before probing; returns `Unknown` when `dir`'s current location
+/// cannot be confirmed so the caller recovers via overflow instead of guessing.
+priv fn cid_still_at_slot(
+    mut lw: LinuxWatch,
+    slab_root: u32,
+    dir: u32,
+    name: [u8],
+    cid: u32,
+    buf: [u8],
+    next_off: u64,
+) -> SlotCheck needs { std.sys.Fs } {
+    if wd_still_at_path(mut lw, cid) { return SlotCheck.Same }
+    if wd_still_at_path(mut lw, dir) { return SlotCheck.Moved }
+    if !lw.dirs.is_live(dir) || !lw.dirs.is_live(cid) { return SlotCheck.Moved }
+    let dir_wd: i32 = lw.dirs.record(dir).wd
+    let cid_wd: i32 = lw.dirs.record(cid).wd
+    let resolved: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    if !lw.resolve_dir_path_in_buf(slab_root, dir, buf, next_off, mut resolved) {
+        return SlotCheck.Unknown
+    }
+    if !lw.probe_wd_matches(resolved.view_of(), dir_wd) { return SlotCheck.Unknown }
+    push_child(mut resolved, name)
+    if lw.probe_wd_matches(resolved.view_of(), cid_wd) {
+        SlotCheck.Same
+    } else {
+        SlotCheck.Moved
+    }
+}
+
+/// Detaches ignored records in `dir`'s subtree (including `dir` itself when `include_self` is true),
+/// skipping any record protected because it (or a descendant) was observed at a non-ignored path or
+/// no longer occupies its ignored slab path on disk. Answers true if at least one record was spared.
+priv fn LinuxWatch.prune_ignored_subtree(
+    mut lw: LinuxWatch,
+    core: Core,
+    pub_root: u32,
+    slab_root: u32,
+    dir: u32,
+    include_self: bool,
+    mut protected: Vec<DirRef>,
+) -> bool needs { std.sys.Fs } {
+    if !core_has_ignore_rules(core, pub_root) { return false }
+    let sub: Vec<u32> = Vec.with_capacity(8u64)
+    slab_collect_subtree(lw.dirs, dir, include_self, mut sub)
+    let candidates: Vec<u32> = Vec.with_capacity(sub.len())
+    let i: u64 = sub.len()
+    while i > 0u64 {
+        i -= 1u64
+        let cid: u32 = sub[i]
+        if include_self || lw.path_is_ignored(core, pub_root, slab_root, cid) {
+            candidates.push(cid)
+        }
+    }
+    if candidates.len() == 0u64 { return false }
+    let ci: u64 = 0u64
+    while ci < candidates.len() {
+        let cid: u32 = candidates[ci]
+        ci += 1u64
+        if !is_protected_dir(lw.dirs, cid, protected) {
+            if !wd_still_at_path(mut lw, cid) {
+                let _ = push_protected(mut protected, cid, slab_gen(lw.dirs, cid))
+            }
+        }
+    }
+    let has_protected: bool = protected.len() > 0u64
+    let spared: bool = false
+    let doomed: Vec<u32> = Vec.with_capacity(candidates.len())
+    let di: u64 = 0u64
+    while di < candidates.len() {
+        let cid: u32 = candidates[di]
+        di += 1u64
+        if has_protected && is_protected_dir(lw.dirs, cid, protected) {
+            spared = true
+        } else {
+            doomed.push(cid)
+        }
+    }
+    detach_all(mut lw, mut doomed, 0u32)
+    spared
+}
+
+priv fn LinuxWatch.mark_protected_one(
+    mut lw: LinuxWatch,
+    core: Core,
+    pub_root: u32,
+    slab_root: u32,
+    has_ignores: bool,
+    cid: u32,
+) {
+    if has_ignores && cid != slab_root && !slab_has_flag(lw.dirs, cid, DIR_RECONCILE) && lw.path_is_ignored(core, pub_root, slab_root, cid) {
+        queue_reconcile(mut lw, slab_root, pub_root, cid)
+    }
+    lw.dirs.mark_seen(cid)
+}
+
+priv fn mark_protected_seen(
+    mut lw: LinuxWatch,
+    core: Core,
+    pub_root: u32,
+    slab_root: u32,
+    has_ignores: bool,
+    protected: Vec<DirRef>,
+) {
+    let limit: u64 = lw.dirs.recs.len()
+    let sub: Vec<u32> = Vec.with_capacity(0u64)
+    let i: u64 = 0u64
+    while i < protected.len() {
+        let p: DirRef = protected[i]
+        i += 1u64
+        if !lw.dirs.is_live(p.id) || slab_gen(lw.dirs, p.id) != p.gen { continue }
+        let cur: u32 = p.id
+        let steps: u64 = 0u64
+        while steps < limit && lw.dirs.is_live(cur) {
+            lw.mark_protected_one(core, pub_root, slab_root, has_ignores, cur)
+            let parent: u32 = lw.dirs.record(cur).parent
+            if parent == NO_DIR || parent == cur { break }
+            cur = parent
+            steps += 1u64
+        }
+        if slab_has_child(lw.dirs, p.id) {
+            sub.clear()
+            slab_collect_subtree(lw.dirs, p.id, false, mut sub)
+            let si: u64 = 0u64
+            while si < sub.len() {
+                let cid: u32 = sub[si]
+                si += 1u64
+                lw.mark_protected_one(core, pub_root, slab_root, has_ignores, cid)
+            }
+        }
+    }
+}
+
+priv fn drop_pending_renames(mut lw: LinuxWatch, record_pruned: bool) needs { std.sys.Fs } {
+    while lw.renamed.len() > 0u64 {
+        let held: Renamed = lw.renamed.pop() ?? Renamed { cookie: 0u32, slab_root: NO_DIR, dir: NO_DIR, gen: 0u32, state: RenameState.Moving, overflowed: false }
+        if renamed_live_slot(lw, held) {
+            let rec_pub: u32 = if record_pruned { pub_id_of_slab(lw, held.slab_root) ?? 0u32 } else { 0u32 }
+            drop_subtree_in(mut lw, held.dir, rec_pub)
+        }
+    }
+    lw.parked_evs.clear()
+    lw.parked_names.clear()
+}
+
+priv fn notify_deferred_grow(mut lw: LinuxWatch, mut core: Core, skip_root: u32, only_unwatched: bool) {
+    if lw.roots.len() == 0u64 || lw.deferred_new.len() == 0u64 { return }
+    let i: u64 = 0u64
+    while i < lw.deferred_new.len() {
+        let item: DeferredNew = lw.deferred_new[i]
+        i += 1u64
+        if (item.kind is DeferredKind.Grow) && item.slab_root != skip_root && lw.dirs.is_live(item.dir) && slab_gen(lw.dirs, item.dir) == item.gen {
+            if !only_unwatched || (root_blind(lw, item.slab_root) is RootBlind.Unwatched) {
+                push_root_blind_overflow(mut lw, mut core, item.slab_root)
+            }
+        }
+    }
+}
+
+priv fn merge_deferred_kind(cur: DeferredKind, next: DeferredKind) -> DeferredKind {
+    if (cur is DeferredKind.SyncPrune) || (next is DeferredKind.SyncPrune) {
+        DeferredKind.SyncPrune
+    } else if (cur is DeferredKind.SyncPruneNotify) || (next is DeferredKind.SyncPruneNotify) {
+        DeferredKind.SyncPruneNotify
+    } else {
+        DeferredKind.Grow
+    }
+}
+
+priv fn queue_deferred_kind(
+    mut lw: LinuxWatch,
+    slab_root: u32,
+    pub_root: u32,
+    dir: u32,
+    kind: DeferredKind,
+) {
+    if !lw.dirs.is_live(dir) { return }
+    let gen: u32 = slab_gen(lw.dirs, dir)
+    let i: u64 = 0u64
+    while i < lw.deferred_new.len() {
+        let cur: DeferredNew = lw.deferred_new[i]
+        if cur.dir == dir && cur.gen == gen {
+            lw.deferred_new[i] = DeferredNew {
+                slab_root: cur.slab_root,
+                pub_root: cur.pub_root,
+                dir: cur.dir,
+                gen: cur.gen,
+                kind: merge_deferred_kind(cur.kind, kind),
+            }
+            return
+        }
+        i += 1u64
+    }
+    lw.deferred_new.push(DeferredNew { slab_root, pub_root, dir, gen, kind })
+}
+
+priv fn queue_deferred_new(mut lw: LinuxWatch, slab_root: u32, pub_root: u32, dir: u32) {
+    queue_deferred_kind(mut lw, slab_root, pub_root, dir, DeferredKind.Grow)
+}
+
+priv fn flush_deferred_new(mut lw: LinuxWatch, mut core: Core, root_policy: ForeignRootPolicy) -> u64 needs { std.sys.Fs } {
+    if lw.deferred_new.len() == 0u64 { return 0u64 }
+    let pending: Vec<DeferredNew> = std.mem.take(mut lw.deferred_new)
+    let protected: Vec<DirRef> = Vec.with_capacity(0u64)
+    let added: u64 = 0u64
+    // Run `SyncPrune` items before `Grow` so pruned stale descendants release their `wd`s before
+    // deferred discovery runs on other parents in the same batch.
+    let pass: u8 = 0u8
+    while pass < 2u8 {
+        let want_prune: bool = pass == 0u8
+        pass += 1u8
+        let i: u64 = 0u64
+        while i < pending.len() {
+            let item: DeferredNew = pending[i]
+            i += 1u64
+            let is_prune: bool = match item.kind {
+                DeferredKind.Grow => false,
+                DeferredKind.SyncPrune | DeferredKind.SyncPruneNotify => true,
+            }
+            if is_prune != want_prune { continue }
+            if !lw.dirs.is_live(item.dir) || slab_gen(lw.dirs, item.dir) != item.gen { continue }
+            if !lw.dirs.is_live(item.slab_root) { continue }
+            let live_pub: u32 = match pub_id_of_slab(lw, item.slab_root) {
+                .Some(pid) => pid,
+                .None => continue,
+            }
+            if live_pub != item.pub_root || !slab_is_descendant_any(lw.dirs, item.dir, item.slab_root) { continue }
+            if is_prune {
+                if !wd_still_at_path(mut lw, item.dir) {
+                    queue_deferred_kind(mut lw, item.slab_root, item.pub_root, item.dir, DeferredKind.SyncPruneNotify)
+                    continue
+                }
+                if lw.has_sync_pending { slab_clear_sync_pending(mut lw.dirs, item.dir) }
+                if item.dir != item.slab_root && core_has_ignore_rules(core, item.pub_root) {
+                    if lw.path_is_ignored(core, item.pub_root, item.slab_root, item.dir) {
+                        lw.drop_subtree(item.dir)
+                        continue
+                    }
+                }
+                if item.kind is DeferredKind.SyncPruneNotify {
+                    core.push_overflow(item.pub_root)
+                }
+                slab_clear_seen_any(mut lw.dirs, item.dir)
+                let depth: u64 = lw.dirs.depth(item.dir)
+                if depth > 0u64 && depth < MAX_PATH_DEPTH {
+                    let _ = grow_tree(
+                        mut lw,
+                        mut core, item.pub_root, item.slab_root, item.dir,
+                        depth - 1u64, WalkMode.Overflow, mut protected,
+                    )
+                }
+                prune_unseen(mut lw, item.dir, 0u32)
+                continue
+            }
+            if item.dir != item.slab_root && core_has_ignore_rules(core, item.pub_root) {
+                if lw.path_is_ignored(core, item.pub_root, item.slab_root, item.dir) { continue }
+            }
+            let depth: u64 = lw.dirs.depth(item.dir)
+            if depth == 0u64 || depth >= MAX_PATH_DEPTH { continue }
+            lw.deferred_root_policy = root_policy
+            let item_added: u64 = grow_tree(
+                mut lw,
+                mut core, item.pub_root, item.slab_root, item.dir,
+                depth - 1u64, WalkMode.Reconcile, mut protected,
+            )
+            lw.deferred_root_policy = ForeignRootPolicy.SamePath
+            if item_added > 0u64 && lw.dirs.is_live(item.slab_root) && pub_id_of_slab(lw, item.slab_root) == .Some(item.pub_root) {
+                mark_root_blind(mut lw, item.slab_root, true)
+            }
+            added += item_added
+        }
+    }
+    if lw.has_sync_pending {
+        let still_pending: bool = false
+        let di: u64 = 0u64
+        while di < lw.deferred_new.len() {
+            match lw.deferred_new[di].kind {
+                DeferredKind.SyncPrune | DeferredKind.SyncPruneNotify => {
+                    still_pending = true
+                    break
+                },
+                DeferredKind.Grow => (),
+            }
+            di += 1u64
+        }
+        if !still_pending { clear_sync_pending(mut lw) }
+    }
+    added
+}
+
+priv fn clear_reconcile(mut lw: LinuxWatch) {
+    while lw.reconcile.len() > 0u64 {
+        let item: PendingReconcile = lw.reconcile.pop() ?? PendingReconcile { slab_root: NO_DIR, pub_root: 0u32, dir: NO_DIR, gen: 0u32 }
+        if lw.reconcile_live_slot(item) { slab_clear_reconcile(mut lw.dirs, item.dir) }
+    }
+}
+
+priv fn LinuxWatch.flush_reconcile(mut lw: LinuxWatch, mut core: Core) needs { std.sys.Fs } {
+    if lw.reconcile.len() == 0u64 { return }
+    let pending: Vec<PendingReconcile> = std.mem.take(mut lw.reconcile)
+    let keep: Vec<PendingReconcile> = Vec.with_capacity(pending.len())
+    let i: u64 = 0u64
+    while i < pending.len() {
+        let item: PendingReconcile = pending[i]
+        i += 1u64
+        if lw.reconcile_live_slot(item) && !slab_has_reconcile_ancestor(lw.dirs, item.dir) {
+            keep.push(item)
+        }
+    }
+    let ci: u64 = 0u64
+    while ci < pending.len() {
+        let item: PendingReconcile = pending[ci]
+        ci += 1u64
+        if lw.reconcile_live_slot(item) { slab_clear_reconcile(mut lw.dirs, item.dir) }
+    }
+    pending.clear()
+    lw.reconcile = move pending
+    if keep.len() == 0u64 { return }
+    // Discover every surviving non-ignored subtree before pruning so an ignored-by-old-path watch
+    // descriptor that already moved to a visible path stays alive until its queued move replays.
+    let protected: Vec<DirRef> = Vec.with_capacity(0u64)
+    let saw_deferred: Vec<bool> = Vec.filled(keep.len(), false)
+    let ki: u64 = 0u64
+    while ki < keep.len() {
+        let item: PendingReconcile = keep[ki]
+        if lw.reconcile_item_valid(core, item) && !lw.path_is_ignored(core, item.pub_root, item.slab_root, item.dir) && wd_still_at_path(mut lw, item.dir) {
+            let parent: u32 = lw.dirs.record(item.dir).parent
+            if parent != NO_DIR {
+                let start_depth: u64 = lw.dirs.depth(parent)
+                if start_depth < MAX_PATH_DEPTH {
+                    let before: u64 = protected.len()
+                    let added: u64 = grow_tree(
+                        mut lw,
+                        mut core, item.pub_root, item.slab_root, item.dir,
+                        start_depth, WalkMode.Reconcile, mut protected,
+                    )
+                    if added > 0u64 { mark_root_blind(mut lw, item.slab_root, true) }
+                    if protected.len() > before { saw_deferred[ki] = true }
+                }
+            }
+        }
+        ki += 1u64
+    }
+    let any_spared: bool = false
+    let pi: u64 = 0u64
+    while pi < keep.len() {
+        let item: PendingReconcile = keep[pi]
+        pi += 1u64
+        if !lw.reconcile_item_valid(core, item) { continue }
+        let item_ignored: bool = lw.path_is_ignored(core, item.pub_root, item.slab_root, item.dir)
+        if lw.prune_ignored_subtree(core, item.pub_root, item.slab_root, item.dir, item_ignored, mut protected) {
+            queue_reconcile(mut lw, item.slab_root, item.pub_root, item.dir)
+            any_spared = true
+        }
+    }
+    if any_spared {
+        let ri: u64 = 0u64
+        while ri < keep.len() {
+            if saw_deferred[ri] {
+                let item: PendingReconcile = keep[ri]
+                if lw.reconcile_item_valid(core, item) {
+                    queue_reconcile(mut lw, item.slab_root, item.pub_root, item.dir)
+                }
+            }
+            ri += 1u64
+        }
+    }
+}
+
+priv fn after_batch(mut lw: LinuxWatch, mut core: Core) needs { std.sys.Fs, std.sys.Clock } {
+    if lw.need_overflow {
+        lw.overflow(mut core)
+        return
+    }
+    let had_ambig: bool = lw.ambig_buf.len() > 0u64
+    if had_ambig {
+        let pending: std.bytes.Bytes = std.mem.take(mut lw.ambig_buf)
+        let (_, hit_ov): (u64, bool) = ingest_slice(mut lw, mut core, pending.view_of(), false, false)
+        if hit_ov { return }
+    }
+    // If an unclaimed `Parked` exchange partner is dropped at a batch boundary, mark the slot's
+    // current occupant with `DIR_OVERFLOW_SYNCED` and report overflow for its root so the next
+    // batch's second `IN_MOVED_FROM` verifies ownership instead of stealing the newly landed dir.
+    let carry_sync: Vec<DirRef> = Vec.with_capacity(0u64)
+    let parked_roots: Vec<u32> = Vec.with_capacity(0u64)
+    if lw.renamed.len() > 0u64 {
+        let ri: u64 = 0u64
+        while ri < lw.renamed.len() {
+            let held: Renamed = lw.renamed[ri]
+            ri += 1u64
+            if (held.state is RenameState.Parked) && renamed_live_slot(lw, held) {
+                let hr: DirRec = lw.dirs.record(held.dir)
+                if hr.parent != NO_DIR && lw.dirs.is_live(hr.parent) {
+                    let occ_opt: Option<u32> = if lw.has_reconcile_fresh {
+                        slab_find_child_oldest(lw.dirs, hr.parent, lw.dirs.name(held.dir))
+                    } else {
+                        lw.dirs.find_child(hr.parent, lw.dirs.name(held.dir))
+                    }
+                    if occ_opt is .Some(occ) {
+                        let _ = push_protected(mut carry_sync, occ, slab_gen(lw.dirs, occ))
+                    }
+                }
+                let seen_root: bool = false
+                let pi: u64 = 0u64
+                while pi < parked_roots.len() {
+                    if parked_roots[pi] == held.slab_root {
+                        seen_root = true
+                        break
+                    }
+                    pi += 1u64
+                }
+                if !seen_root { parked_roots.push(held.slab_root) }
+            }
+        }
+    }
+    let wds_before: u64 = lw.dirs.wds.len()
+    drop_pending_renames(mut lw, false)
+    if lw.dirs.wds.len() < wds_before && lw.deferred_new.len() > 0u64 { notify_deferred_grow(mut lw, mut core, NO_DIR, false) }
+    let pi: u64 = 0u64
+    while pi < parked_roots.len() {
+        push_root_blind_overflow(mut lw, mut core, parked_roots[pi])
+        pi += 1u64
+    }
+    let prev_landed: Vec<Landed> = if lw.reconcile.len() > 0u64 && lw.landed.len() > 0u64 {
+        std.mem.take(mut lw.landed)
+    } else {
+        lw.landed.clear()
+        Vec.with_capacity(0u64)
+    }
+    clear_overflow_synced(mut lw)
+    let ci: u64 = 0u64
+    while ci < carry_sync.len() {
+        let cr: DirRef = carry_sync[ci]
+        ci += 1u64
+        if lw.dirs.is_live(cr.id) && slab_gen(lw.dirs, cr.id) == cr.gen {
+            slab_mark_overflow_synced(mut lw.dirs, cr.id)
+            lw.has_overflow_synced = true
+        }
+    }
+    clear_from_reconcile(mut lw)
+    clear_inner_untracked(mut lw)
+    clear_pruned_wds(mut lw)
+    if had_ambig { reset_blind_overflowed(mut lw) } else { clear_blind_roots(mut lw) }
+    let _ = flush_deferred_new(mut lw, mut core, ForeignRootPolicy.Allow)
+    if lw.need_overflow {
+        lw.overflow(mut core)
+        return
+    }
+    lw.flush_reconcile(mut core)
+    if lw.need_overflow {
+        lw.overflow(mut core)
+        return
+    }
+    reset_blind_overflowed(mut lw)
+    if lw.reconcile.len() > 0u64 && prev_landed.len() > 0u64 {
+        let li: u64 = 0u64
+        while li < prev_landed.len() {
+            let l: Landed = prev_landed[li]
+            li += 1u64
+            if lw.dirs.is_live(l.dir) && slab_gen(lw.dirs, l.dir) == l.gen && (lw.dirs.record(l.dir).flags & DIR_RECONCILE) != 0u16 {
+                slab_mark_overflow_synced(mut lw.dirs, l.dir)
+                lw.has_overflow_synced = true
+            }
+        }
+    }
+}

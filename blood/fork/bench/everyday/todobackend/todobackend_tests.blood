@@ -1,0 +1,1252 @@
+/// Offline unit tests for `bench/everyday/todobackend` over `sql.sqlite.Memory` and HTTP/1.1 wire bytes.
+namespace bench.everyday.todobackend
+
+fn parse_wire_request(method: str, target: str, extra_headers: str, body: str) -> Option<http.Request> {
+    let raw: str = std.text.with_capacity(body.len() + 256)
+    raw.push("$method $target HTTP/1.1\r\nHost: localhost:3000\r\n")
+    raw.push(extra_headers)
+    if body.len() > 0 {
+        raw.push("Content-Length: ${body.len()}\r\n")
+    }
+    raw.push("\r\n")
+    raw.push(body)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    rx.push_str(raw)
+    let scan: u64 = 0
+    let parsed: http.Parsed = http.next_request(rx.view_of(), mut scan, 65_536)
+    match parsed {
+        .Whole { req } => .Some(http.Request.from_wire(req, move rx)),
+        .More | .Refused { .. } => .None,
+    }
+}
+
+fn send_raw(rts: http.Router, method: str, target: str, extra_headers: str, body: str) -> str
+    needs { http.App }
+{
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    let date: [u8; 0] = b""
+    match parse_wire_request(method, target, extra_headers, body) {
+        .Some(app_req) => {
+            let req_mut: http.Request = app_req
+            let _ = http.response_service(rts, mut req_mut, date, mut tx)
+        }
+        .None => (),
+    }
+    std.bytes.to_str(tx.view_of()) ?? ""
+}
+
+fn body_of(resp: str) -> str fails { std.NotFound } {
+    std.text.split_once(resp, "\r\n\r\n")?.after
+}
+
+fn dispatch_app(rts: http.Router, method: str, target: str, extra_headers: str, body: str) -> http.Response
+    needs { http.App, std.r#test.Asserts }
+{
+    match parse_wire_request(method, target, extra_headers, body) {
+        .Some(app_req) => {
+            let req_mut: http.Request = app_req
+            http.dispatch(rts, mut req_mut)
+        }
+        .None => {
+            assert false
+            http.Response.no_content()
+        }
+    }
+}
+
+fn extract_inline_script(body: str) -> str needs { std.r#test.Asserts } fails { std.NotFound } {
+    let after_open: str = std.text.split_once(body, "<script>")?.after
+    let parts = std.text.split_once(after_open, "</script>")?
+    let script: str = parts.before.clone()
+    assert !parts.after.contains("<script")
+    assert script.len() > 0
+    script
+}
+
+test "answers CORS preflight and attaches CORS headers on REST replies and errors" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let rts: http.Router = http.Router.compile(routes().view_of())?
+        init_db()?
+        provide { TodoService(move "http://localhost:3000") } {
+            let pre: str = send_raw(rts, "OPTIONS", "/todos", "Origin: https://todobackend.com\r\n", "")
+            assert pre.starts_with("HTTP/1.1 204 No Content\r\n")
+            assert pre.contains("Access-Control-Allow-Origin: *\r\n")
+            assert pre.contains("Access-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\n")
+            assert pre.contains("Access-Control-Allow-Headers: Content-Type\r\n")
+
+            let pre_id: str = send_raw(rts, "OPTIONS", "/todos/1", "Origin: https://todobackend.com\r\n", "")
+            assert pre_id.starts_with("HTTP/1.1 204 No Content\r\n")
+
+            // Direct App.handle path with no Origin header: OPTIONS reaches the route and returns
+            // Response.no_content() (204, empty content type, Body.Empty) instead of the `cors_preflight` short-circuit (`TodoService.handle` still attaches wildcard CORS headers via `apply_cors`).
+            let direct: http.Response = dispatch_app(rts, "OPTIONS", "/todos", "", "")
+            assert direct.status == 204u16
+            assert direct.content_type == ""
+            assert direct.body is http.Body.Empty
+
+            let miss: str = send_raw(rts, "GET", "/todos/99", "Origin: https://todobackend.com\r\n", "")
+            assert miss.starts_with("HTTP/1.1 404 Not Found\r\n")
+            assert miss.contains("Access-Control-Allow-Origin: *\r\n")
+            assert miss.contains(r#""not_found""#)
+        }
+    }
+}
+
+test "supports full Todo-Backend CRUD with partial PATCH and validation" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let rts: http.Router = http.Router.compile(routes().view_of())?
+        init_db()?
+        provide { TodoService(move "http://localhost:3000") } {
+            let empty: str = send_raw(rts, "GET", "/todos", "", "")
+            assert empty.starts_with("HTTP/1.1 200 OK\r\n")
+            assert body_of(empty)? == "[]"
+
+            let bad_empty: str = send_raw(rts, "POST", "/todos", "Content-Type: application/json\r\n", r#"{"title":"   "}"#)
+            assert bad_empty.starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+            let bad_json: str = send_raw(rts, "POST", "/todos", "Content-Type: application/json\r\n", "{broken")
+            assert bad_json.starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+            let overflow_id: str = send_raw(rts, "GET", "/todos/9223372036854775808", "", "")
+            assert overflow_id.starts_with("HTTP/1.1 400 Bad Request\r\n")
+            let max_id: str = send_raw(rts, "GET", "/todos/9223372036854775807", "", "")
+            assert max_id.starts_with("HTTP/1.1 404 Not Found\r\n")
+
+            let created: str = send_raw(rts, "POST", "/todos", "Content-Type: application/json\r\n", r#"{"title":"Ship release"}"#)
+            assert created.starts_with("HTTP/1.1 201 Created\r\n")
+            let t1: Todo = std.json.decode<Todo>(body_of(created)?)?
+            assert t1.id == 1 && t1.title == "Ship release" && !t1.completed && t1.order == 0
+            assert t1.url == "http://localhost:3000/todos/1"
+
+            let patched1: str = send_raw(rts, "PATCH", "/todos/1", "Content-Type: application/json\r\n", r#"{"completed":true}"#)
+            assert patched1.starts_with("HTTP/1.1 200 OK\r\n")
+            let t2: Todo = std.json.decode<Todo>(body_of(patched1)?)?
+            assert t2.title == "Ship release" && t2.completed && t2.order == 0
+
+            let patched2: str = send_raw(rts, "PATCH", "/todos/1", "Content-Type: application/json\r\n", r#"{"order":10}"#)
+            let t3: Todo = std.json.decode<Todo>(body_of(patched2)?)?
+            assert t3.title == "Ship release" && t3.completed && t3.order == 10
+
+            let null_patch: str = send_raw(rts, "PATCH", "/todos/1", "Content-Type: application/json\r\n", r#"{"title":null}"#)
+            assert null_patch.starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+            let fetched: str = send_raw(rts, "GET", "/todos/1", "", "")
+            let t4: Todo = std.json.decode<Todo>(body_of(fetched)?)?
+            assert t4 == t3
+
+            let _ = send_raw(rts, "POST", "/todos", "Content-Type: application/json\r\n", r#"{"title":"Second","order":2}"#)
+            let del1: str = send_raw(rts, "DELETE", "/todos/1", "", "")
+            assert del1.starts_with("HTTP/1.1 204 No Content\r\n")
+            let del_miss: str = send_raw(rts, "DELETE", "/todos/1", "", "")
+            assert del_miss.starts_with("HTTP/1.1 404 Not Found\r\n")
+
+            let del_all: str = send_raw(rts, "DELETE", "/todos", "", "")
+            assert del_all.starts_with("HTTP/1.1 200 OK\r\n")
+            assert body_of(send_raw(rts, "GET", "/todos", "", ""))? == "[]"
+        }
+    }
+}
+
+test "renders escaped HTMX fragments with filters, toggle, delete, and OOB stats" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let rts: http.Router = http.Router.compile(routes().view_of())?
+        init_db()?
+        provide { TodoService(move "http://localhost:3000") } {
+            let empty_form: str = send_raw(rts, "POST", "/htmx/todos", "Content-Type: application/x-www-form-urlencoded\r\n", "title=%20%20")
+            assert empty_form.starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+            let add1: str = send_raw(rts, "POST", "/htmx/todos", "Content-Type: application/x-www-form-urlencoded\r\n", "title=%3Cscript%3Exss%3C%2Fscript%3E")
+            assert add1.starts_with("HTTP/1.1 200 OK\r\n")
+            assert add1.contains("text/html")
+            assert add1.contains("&lt;script&gt;xss&lt;/script&gt;")
+            assert !add1.contains("<script>")
+            assert add1.contains("1 left</span>")
+
+            let _ = send_raw(rts, "POST", "/htmx/todos", "Content-Type: application/x-www-form-urlencoded\r\n", "title=Write+tests")
+            let toggled: str = send_raw(rts, "PATCH", "/htmx/todos/1/toggle", "", "")
+            assert toggled.contains(" checked")
+            assert toggled.contains(r#"hx-swap-oob="outerHTML">1 left</span>"#)
+
+            let active: str = send_raw(rts, "GET", "/htmx/todos?filter=active", "", "")
+            assert active.contains("Write tests") && !active.contains("xss")
+            let done: str = send_raw(rts, "GET", "/htmx/todos?filter=completed", "", "")
+            assert done.contains("xss") && !done.contains("Write tests")
+
+            let removed: str = send_raw(rts, "DELETE", "/htmx/todos/2", "", "")
+            assert removed.starts_with("HTTP/1.1 200 OK\r\n")
+            assert removed.contains("0 left</span>")
+        }
+    }
+}
+
+test "handles pipelined HTTP/1.1 requests through received_service" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let rts: http.Router = http.Router.compile(routes().view_of())?
+        init_db()?
+        provide { TodoService(move "http://localhost:3000") } {
+            let conn: http.Conn = http.Conn.open(http.Config {}, 0)
+            conn.rx.push_str("POST /todos HTTP/1.1\r\nHost: x\r\nContent-Length: 17\r\n\r\n{\"title\":\"First\"}GET /todos HTTP/1.1\r\nHost: x\r\n\r\n")
+            let now: http.Now = http.Now { ms: 1, date: http.date_header(std.time.Timestamp { ns: 0 }) }
+            http.received_service(mut conn, rts, http.Config {}, now)
+            let out: str = std.bytes.to_str(conn.tx.view_of()) ?? ""
+            assert out.contains("HTTP/1.1 201 Created\r\n")
+            assert out.contains("HTTP/1.1 200 OK\r\n")
+            assert out.contains(r#""title":"First""#)
+        }
+    }
+}
+
+test "App.handle returns 204 for DELETE /todos/{id} and 404 when already deleted" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let rts: http.Router = http.Router.compile(routes().view_of())?
+        init_db()?
+        provide { TodoService(move "http://localhost:3000") } {
+            let _ = send_raw(rts, "POST", "/todos", "Content-Type: application/json\r\n", r#"{"title":"Delete me"}"#)
+            let deleted: http.Response = dispatch_app(rts, "DELETE", "/todos/1", "", "")
+            assert deleted.status == 204u16
+            assert deleted.content_type == ""
+            assert deleted.body is http.Body.Empty
+            let missing: http.Response = dispatch_app(rts, "DELETE", "/todos/1", "", "")
+            assert missing.status == 404u16
+            assert missing.content_type == "application/json"
+            let missing_hit: bool = match missing.body {
+                http.Body.Text(s) => s.contains("not_found"),
+                http.Body.Bytes(b) => {
+                    let text: str = std.bytes.to_str(b.view_of()) ?? ""
+                    text.contains("not_found")
+                }
+                http.Body.Empty | http.Body.SizedEmpty(_) => false,
+            }
+            assert missing_hit
+            let absent: http.Response = dispatch_app(rts, "DELETE", "/todos/99", "", "")
+            assert absent.status == 404u16
+            assert absent.content_type == "application/json"
+        }
+    }
+}
+
+test "serves offline TodoMVC HTML shell at GET /" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let rts: http.Router = http.Router.compile(routes().view_of())?
+        init_db()?
+        provide { TodoService(move "http://localhost:3000") } {
+            let resp: str = send_raw(rts, "GET", "/", "", "")
+            assert resp.starts_with("HTTP/1.1 200 OK\r\n")
+            assert resp.contains("Content-Type: text/html; charset=utf-8\r\n")
+            let body: str = body_of(resp)?
+            assert body.starts_with("<!doctype html>")
+            assert body.contains("/todos")
+            assert body.contains("textContent")
+            assert body.contains("loadTodos")
+            assert body.contains("loadState")
+            assert body.contains("clearing")
+            assert body.contains("Retry")
+            assert body.contains("err.status === 404")
+            assert !body.contains("let loaded = false")
+            assert !body.contains("innerHTML")
+            assert !body.contains("http://")
+            assert !body.contains("https://")
+            assert body.contains(r#"<input id="new-todo" type="text" placeholder="What needs to be done?" autocomplete="off" aria-label="New todo" disabled>"#)
+            assert body.contains(r#"<button id="add-btn" class="add-btn" type="submit" disabled>Add</button>"#)
+            assert body.contains(r#"<button id="clear-all" class="clear-btn" type="button" hidden disabled>Clear all</button>"#)
+            let script: str = extract_inline_script(body)?
+            assert script.contains("commitMutation")
+            assert script.contains("stateSeq")
+            assert script.contains("loadSeq")
+            assert script.contains("loadKeepError")
+            assert script.contains("AbortController")
+            assert script.contains("syncControls")
+            assert script.contains("pendingIds")
+            assert script.contains("staleIds")
+            assert script.contains("isRowLocked")
+            assert script.contains("abortActiveLoad")
+            assert script.contains("setRowDisabled")
+            assert !script.contains("if (loadController) {\n          resync")
+            assert !script.contains("adding = true;\n        render();")
+            assert !script.contains("clearing = true;\n        render();")
+            assert !script.contains("adding = false;\n          render();")
+            assert !script.contains("clearing = false;\n          render();")
+        }
+    }
+}
+
+priv const JS_HARNESS: str = r####"
+"use strict";
+const fs = require("fs");
+const src = fs.readFileSync(process.argv[2], "utf8");
+
+function assert(cond, msg) {
+  if (!cond) throw new Error(msg);
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise: promise, resolve: resolve, reject: reject };
+}
+
+async function flush() {
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+}
+
+function jsonRes(status, data) {
+  return {
+    ok: status >= 200 && status < 300,
+    status: status,
+    text() {
+      if (data === undefined || data === null) return Promise.resolve("");
+      if (typeof data === "string") return Promise.resolve(data);
+      return Promise.resolve(JSON.stringify(data));
+    },
+    json() {
+      return Promise.resolve(data);
+    }
+  };
+}
+
+function createDom() {
+  let listRenderCount = 0;
+
+  function setConnected(node, val) {
+    node.isConnected = val;
+    for (const c of node.children) setConnected(c, val);
+  }
+
+  function detachChildren(el) {
+    for (const c of el.children) {
+      c.parent = null;
+      setConnected(c, false);
+    }
+    el.children = [];
+  }
+
+  function appendNode(parent, node) {
+    if (!node) return;
+    if (node.isFragment) {
+      const kids = node.children.slice();
+      node.children = [];
+      for (const k of kids) {
+        k.parent = parent;
+        parent.children.push(k);
+        setConnected(k, parent.isConnected);
+      }
+      return;
+    }
+    if (node.parent) {
+      const idx = node.parent.children.indexOf(node);
+      if (idx >= 0) node.parent.children.splice(idx, 1);
+    }
+    node.parent = parent;
+    parent.children.push(node);
+    setConnected(node, parent.isConnected);
+  }
+
+  function makeElement(tag) {
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      id: "",
+      children: [],
+      parent: null,
+      isConnected: false,
+      isFragment: false,
+      hidden: false,
+      disabled: false,
+      checked: false,
+      value: "",
+      textContent: "",
+      attributes: {},
+      dataset: {},
+      listeners: {}
+    };
+    const classes = new Set();
+    Object.defineProperty(el, "className", {
+      get() { return Array.from(classes).join(" "); },
+      set(v) {
+        classes.clear();
+        String(v).split(/\s+/).forEach((t) => { if (t) classes.add(t); });
+      }
+    });
+    el.classList = {
+      add(...names) { for (const n of names) classes.add(n); },
+      remove(...names) { for (const n of names) classes.delete(n); },
+      toggle(name, force) {
+        if (force === undefined) {
+          if (classes.has(name)) { classes.delete(name); return false; }
+          classes.add(name);
+          return true;
+        }
+        if (force) classes.add(name); else classes.delete(name);
+        return !!force;
+      },
+      contains(name) { return classes.has(name); }
+    };
+    el.setAttribute = function(name, val) { el.attributes[name] = String(val); };
+    el.getAttribute = function(name) {
+      return Object.prototype.hasOwnProperty.call(el.attributes, name) ? el.attributes[name] : null;
+    };
+    el.addEventListener = function(type, fn) {
+      if (!el.listeners[type]) el.listeners[type] = [];
+      el.listeners[type].push(fn);
+    };
+    el.dispatch = async function(type, evt) {
+      const e = evt || {};
+      if (typeof e.preventDefault !== "function") e.preventDefault = function() {};
+      const fns = (el.listeners[type] || []).slice();
+      const out = [];
+      for (const fn of fns) out.push(fn(e));
+      await Promise.all(out);
+    };
+    el.append = function(...nodes) {
+      for (const n of nodes) appendNode(el, n);
+    };
+    el.replaceChildren = function(...nodes) {
+      if (el.id === "todo-list") listRenderCount += 1;
+      detachChildren(el);
+      for (const n of nodes) appendNode(el, n);
+    };
+    el.replaceWith = function(node) {
+      if (!el.parent) return;
+      const parent = el.parent;
+      const idx = parent.children.indexOf(el);
+      if (idx < 0) return;
+      setConnected(el, false);
+      el.parent = null;
+      if (node.parent) {
+        const oldIdx = node.parent.children.indexOf(node);
+        if (oldIdx >= 0) node.parent.children.splice(oldIdx, 1);
+      }
+      node.parent = parent;
+      parent.children[idx] = node;
+      setConnected(node, parent.isConnected);
+    };
+    el.focus = function() {
+      if (doc.activeElement !== el) {
+        const prev = doc.activeElement;
+        doc.activeElement = el;
+        if (prev) prev.dispatch("blur", {});
+      }
+    };
+    el.select = function() { el.selected = true; };
+    return el;
+  }
+
+  const byId = {};
+  function addRoot(tag, id) {
+    const el = makeElement(tag);
+    el.id = id;
+    el.isConnected = true;
+    byId[id] = el;
+    return el;
+  }
+
+  const form = addRoot("form", "new-form");
+  const input = addRoot("input", "new-todo");
+  input.disabled = true;
+  const addBtn = addRoot("button", "add-btn");
+  addBtn.disabled = true;
+  const list = addRoot("ul", "todo-list");
+  const empty = addRoot("p", "empty");
+  empty.hidden = true;
+  const count = addRoot("span", "count");
+  count.textContent = "0 items left";
+  const clearBtn = addRoot("button", "clear-all");
+  clearBtn.disabled = true;
+  clearBtn.hidden = true;
+  const errorBox = addRoot("div", "error");
+  errorBox.hidden = true;
+  const errorText = addRoot("span", "error-text");
+  const errorClose = addRoot("button", "error-close");
+
+  const filters = [];
+  for (const name of ["all", "active", "completed"]) {
+    const b = makeElement("button");
+    b.isConnected = true;
+    b.className = name === "all" ? "filter-btn active" : "filter-btn";
+    b.dataset.filter = name;
+    b.setAttribute("aria-selected", name === "all" ? "true" : "false");
+    filters.push(b);
+  }
+
+  const doc = {
+    activeElement: null,
+    createElement(tag) { return makeElement(tag); },
+    createDocumentFragment() {
+      const f = makeElement("#fragment");
+      f.isFragment = true;
+      return f;
+    },
+    getElementById(id) { return byId[id] || null; },
+    querySelectorAll(sel) {
+      if (sel === ".filter-btn") return filters.slice();
+      return [];
+    }
+  };
+
+  return {
+    document: doc,
+    renderCount() { return listRenderCount; }
+  };
+}
+
+function boot(appSrc, useAbort) {
+  const dom = createDom();
+  const requests = [];
+  function fetchMock(path, init) {
+    const d = deferred();
+    const req = {
+      path: path,
+      init: init || {},
+      respond(status, data) { d.resolve(jsonRes(status, data)); },
+      reject(err) { d.reject(err); }
+    };
+    requests.push(req);
+    return d.promise;
+  }
+  let Controller = undefined;
+  if (useAbort) {
+    Controller = function AbortController() {
+      this.signal = { aborted: false, onabort: null, controller: this };
+      this.abortCount = 0;
+    };
+    Controller.prototype.abort = function() {
+      this.signal.aborted = true;
+      this.abortCount += 1;
+      if (typeof this.signal.onabort === "function") this.signal.onabort();
+    };
+  }
+  const run = new Function("document", "fetch", "AbortController", appSrc);
+  run(dom.document, fetchMock, Controller);
+  return { document: dom.document, requests: requests, renderCount: dom.renderCount };
+}
+
+function rowByTitle(doc, title) {
+  const list = doc.getElementById("todo-list");
+  for (const li of list.children) {
+    for (const child of li.children) {
+      if (child.classList.contains("title") && child.textContent === title) return li;
+    }
+  }
+  return null;
+}
+
+const todo1 = { id: 1, title: "a", completed: false, order: 0, url: "http://localhost:3000/todos/1" };
+const todo2 = { id: 2, title: "b", completed: false, order: 1, url: "http://localhost:3000/todos/2" };
+const todo3 = { id: 3, title: "c", completed: false, order: 0, url: "http://localhost:3000/todos/3" };
+
+async function testInitialLoad() {
+  const env = boot(src, true);
+  const d = env.document;
+  const form = d.getElementById("new-form");
+  const input = d.getElementById("new-todo");
+  const addBtn = d.getElementById("add-btn");
+  const clearBtn = d.getElementById("clear-all");
+  const errorBox = d.getElementById("error");
+  const empty = d.getElementById("empty");
+
+  assert(input.disabled === true, "input starts disabled");
+  assert(addBtn.disabled === true, "add starts disabled");
+  assert(clearBtn.disabled === true, "clear starts disabled");
+  assert(clearBtn.hidden === true, "clear starts hidden");
+  assert(env.requests.length === 1, "initial GET started");
+  assert(env.requests[0].path === "/todos" && env.requests[0].init.method === "GET", "initial GET /todos");
+
+  input.value = "blocked";
+  await form.dispatch("submit", {});
+  await flush();
+  assert(env.requests.length === 1, "submit while loading sends no POST");
+
+  env.requests[0].respond(500, { message: "boom" });
+  await flush();
+  assert(errorBox.hidden === false, "load failure shows error");
+  assert(input.disabled === true && addBtn.disabled === true && clearBtn.disabled === true, "controls stay disabled after failure");
+  const retry = empty.children.find((c) => c.tagName === "BUTTON" && c.textContent === "Retry");
+  assert(retry !== undefined, "Retry button rendered");
+
+  const retryP = retry.dispatch("click", {});
+  await flush();
+  assert(env.requests.length === 2, "retry starts GET");
+  assert(env.requests[1].path === "/todos" && env.requests[1].init.method === "GET", "retry GET /todos");
+  env.requests[1].respond(200, [todo1, todo2]);
+  await flush();
+  await retryP;
+  assert(input.disabled === false && addBtn.disabled === false && clearBtn.disabled === false, "controls enabled after ready");
+  assert(clearBtn.hidden === false, "clear shown with todos");
+  assert(errorBox.hidden === true, "error cleared on retry");
+  assert(d.getElementById("todo-list").children.length === 2, "2 rows after retry");
+  assert(d.getElementById("count").textContent === "2 items left", "count shows 2 items left");
+}
+
+async function testMutationToggles() {
+  const env = boot(src, true);
+  const d = env.document;
+  const list = d.getElementById("todo-list");
+  const form = d.getElementById("new-form");
+  const input = d.getElementById("new-todo");
+  const addBtn = d.getElementById("add-btn");
+  const clearBtn = d.getElementById("clear-all");
+  const errorBox = d.getElementById("error");
+  const count = d.getElementById("count");
+
+  env.requests[0].respond(200, [todo1, todo2]);
+  await flush();
+  assert(list.children.length === 2, "ready renders 2 rows");
+  assert(count.textContent === "2 items left", "ready count");
+
+  const li1 = rowByTitle(d, "a");
+  assert(li1 === list.children[0], "row #1 first");
+  const cb1 = li1.children[0];
+  assert(cb1.classList.contains("toggle"), "row #1 checkbox");
+
+  let rc = env.renderCount();
+  cb1.checked = true;
+  const toggleP = cb1.dispatch("change", {});
+  await flush();
+  assert(cb1.disabled === true && cb1.checked === true, "toggle pending locks checkbox");
+  let req = env.requests[env.requests.length - 1];
+  assert(req.path === "/todos/1" && req.init.method === "PATCH", "toggle PATCH pending");
+  const patch1 = req;
+
+  rc = env.renderCount();
+  input.value = "c";
+  const addFailP = form.dispatch("submit", {});
+  await flush();
+  assert(addBtn.disabled === true, "add disables add button");
+  assert(env.renderCount() === rc, "add toggle does not render");
+  assert(list.children[0] === li1, "add toggle keeps row node");
+  assert(cb1.isConnected === true && cb1.disabled === true && cb1.checked === true, "add toggle keeps checkbox");
+  let postReq = env.requests[env.requests.length - 1];
+  assert(postReq.path === "/todos" && postReq.init.method === "POST", "add POST started");
+  assert(JSON.parse(postReq.init.body).title === "c", "add POST body");
+
+  postReq.respond(500, { message: "post failed" });
+  await flush();
+  await addFailP;
+  assert(addBtn.disabled === false, "failed add re-enables button");
+  assert(d.activeElement === input, "failed add focuses input when no editor is focused");
+  assert(env.renderCount() === rc, "failed add does not render");
+  assert(cb1.isConnected === true && cb1.disabled === true && cb1.checked === true, "failed add preserves checkbox");
+  assert(errorBox.hidden === false, "failed add shows error");
+
+  rc = env.renderCount();
+  const clearFailP = clearBtn.dispatch("click", {});
+  await flush();
+  assert(clearBtn.disabled === true, "clear disables clear button");
+  assert(env.renderCount() === rc, "clear toggle does not render");
+  assert(cb1.isConnected === true && cb1.disabled === true, "clear toggle keeps checkbox");
+  let delAllReq = env.requests[env.requests.length - 1];
+  assert(delAllReq.path === "/todos" && delAllReq.init.method === "DELETE", "clear DELETE started");
+
+  delAllReq.respond(500, { message: "clear failed" });
+  await flush();
+  await clearFailP;
+  assert(clearBtn.disabled === false, "failed clear re-enables button");
+  assert(env.renderCount() === rc, "failed clear does not render");
+  assert(cb1.isConnected === true && cb1.disabled === true, "failed clear preserves checkbox");
+
+  const lockedReqCount = env.requests.length;
+  cb1.checked = true;
+  await cb1.dispatch("change", {});
+  await flush();
+  assert(cb1.checked === false, "locked checkbox snaps back to todo.completed");
+  assert(env.requests.length === lockedReqCount, "locked checkbox sends no second PATCH");
+
+  rc = env.renderCount();
+  input.value = "c";
+  const addOkP = form.dispatch("submit", {});
+  await flush();
+  let post3 = env.requests[env.requests.length - 1];
+  assert(post3.path === "/todos" && post3.init.method === "POST", "second POST started");
+  post3.respond(201, todo3);
+  await flush();
+  await addOkP;
+  assert(env.renderCount() === rc + 1, "add commit renders exactly once");
+  assert(cb1.isConnected === false, "old checkbox detached after add render");
+  assert(addBtn.disabled === false, "add button released");
+  const newRow1 = rowByTitle(d, "a");
+  assert(newRow1 !== null && newRow1 !== li1, "row #1 rebuilt");
+  assert(newRow1.children[0].disabled === true, "new row #1 checkbox locked");
+  assert(newRow1.children[2].disabled === true, "new row #1 delete locked");
+  assert(list.children.length === 3, "three rows after add");
+
+  patch1.respond(500, { message: "patch failed" });
+  await flush();
+  await toggleP;
+  assert(errorBox.hidden === false, "failed patch shows error");
+  const reRow1 = rowByTitle(d, "a");
+  assert(reRow1 !== null, "row #1 exists after failed patch");
+  assert(reRow1.children[0].disabled === false && reRow1.children[0].checked === false, "row #1 checkbox re-enabled");
+
+  const row2 = rowByTitle(d, "b");
+  assert(row2 !== null, "row #2 exists");
+  const label2 = row2.children[1];
+  assert(label2.classList.contains("title"), "row #2 label");
+  await label2.dispatch("dblclick", {});
+  const editor = row2.children[1];
+  assert(editor.classList.contains("edit") && editor.value === "b", "inline editor started");
+  assert(label2.isConnected === false && editor.isConnected === true, "editor replaced label");
+  assert(d.activeElement === editor, "inline editor is focused");
+  editor.value = "b2";
+
+  rc = env.renderCount();
+  input.value = "d";
+  const addDFailP = form.dispatch("submit", {});
+  await flush();
+  let postD = env.requests[env.requests.length - 1];
+  assert(postD.path === "/todos" && postD.init.method === "POST" && JSON.parse(postD.init.body).title === "d", "add d started");
+  const reqCountAfterPostD = env.requests.length;
+  postD.respond(500, { message: "add d failed" });
+  await flush();
+  await addDFailP;
+  assert(row2.children[1] === editor, "inline editor stays in row");
+  assert(editor.isConnected === true && editor.value === "b2", "inline editor keeps value");
+  assert(d.activeElement === editor, "failed add keeps inline editor focused");
+  assert(env.requests.length === reqCountAfterPostD, "failed add while editing sends no PATCH");
+  assert(env.renderCount() === rc, "failed add keeps inline editor without render");
+
+  rc = env.renderCount();
+  await editor.dispatch("keydown", { key: "Enter" });
+  await flush();
+  let patch2Req = env.requests[env.requests.length - 1];
+  assert(patch2Req.path === "/todos/2" && patch2Req.init.method === "PATCH", "edit PATCH started");
+  assert(JSON.parse(patch2Req.init.body).title === "b2", "edit PATCH body");
+  patch2Req.respond(200, { id: 2, title: "b2", completed: false, order: 1, url: "http://localhost:3000/todos/2" });
+  await flush();
+  assert(env.renderCount() === rc + 1, "edit commit renders exactly once");
+  const editedRow2 = rowByTitle(d, "b2");
+  assert(editedRow2 !== null, "row #2 shows new title");
+  assert(editedRow2.children[1].classList.contains("title") && editedRow2.children[1].textContent === "b2", "row #2 label updated");
+
+  const row1ForDelete = rowByTitle(d, "a");
+  assert(row1ForDelete !== null, "row #1 exists for delete rollback");
+  const del1Btn = row1ForDelete.children[2];
+  const del1FailP = del1Btn.dispatch("click", {});
+  await flush();
+  const del1Req = env.requests[env.requests.length - 1];
+  assert(del1Req.path === "/todos/1" && del1Req.init.method === "DELETE", "delete #1 started for rollback");
+  assert(del1Btn.disabled === true, "delete #1 button disabled while pending");
+  input.value = "e";
+  const addEP = form.dispatch("submit", {});
+  await flush();
+  const postE2 = env.requests[env.requests.length - 1];
+  assert(postE2.path === "/todos" && postE2.init.method === "POST", "concurrent POST started during delete");
+  postE2.respond(201, { id: 4, title: "e", completed: false, order: 0, url: "http://localhost:3000/todos/4" });
+  await flush();
+  await addEP;
+  assert(del1Btn.isConnected === false, "delete button detached by concurrent render");
+  const row1Rebuilt = rowByTitle(d, "a");
+  assert(row1Rebuilt !== null, "row #1 rebuilt during pending delete");
+  assert(row1Rebuilt.children[2].disabled === true, "rebuilt delete button locked while delete pending");
+  del1Req.respond(500, { message: "delete failed" });
+  await flush();
+  await del1FailP;
+  const row1AfterFail = rowByTitle(d, "a");
+  assert(row1AfterFail !== null, "row #1 remains after delete failure");
+  assert(row1AfterFail.children[2].disabled === false, "rebuilt delete button re-enabled after non-404 failure");
+
+  rc = env.renderCount();
+  const clearOkP = clearBtn.dispatch("click", {});
+  await flush();
+  let delAll2 = env.requests[env.requests.length - 1];
+  assert(delAll2.path === "/todos" && delAll2.init.method === "DELETE", "second clear DELETE started");
+  delAll2.respond(200, []);
+  await flush();
+  await clearOkP;
+  assert(env.renderCount() === rc + 1, "clear commit renders exactly once");
+  assert(list.children.length === 0, "clear empties list");
+  assert(clearBtn.hidden === true, "clear button hidden when empty");
+}
+
+async function test404Resync(useAbort) {
+  const env = boot(src, useAbort);
+  const d = env.document;
+  const form = d.getElementById("new-form");
+  const input = d.getElementById("new-todo");
+  const errorBox = d.getElementById("error");
+
+  env.requests[0].respond(200, [todo1, todo2]);
+  await flush();
+
+  let row1 = rowByTitle(d, "a");
+  assert(row1 !== null, "initial row #1");
+  const del1 = row1.children[2];
+  const del1P = del1.dispatch("click", {});
+  await flush();
+  let del1Req = env.requests[env.requests.length - 1];
+  assert(del1Req.path === "/todos/1" && del1Req.init.method === "DELETE", "delete #1 started");
+  del1Req.respond(404, { message: "missing", code: "not_found" });
+  await flush();
+  assert(errorBox.hidden === false, "404 shows error");
+  let get2 = env.requests[env.requests.length - 1];
+  assert(get2.path === "/todos" && get2.init.method === "GET", "404 starts get2");
+  assert(rowByTitle(d, "a").children[2].disabled === true, "row #1 delete stays disabled during reload");
+
+  const cb2ForErr = rowByTitle(d, "b").children[0];
+  cb2ForErr.checked = true;
+  const toggle2P = cb2ForErr.dispatch("change", {});
+  await flush();
+  const patch2ForErr = env.requests[env.requests.length - 1];
+  assert(patch2ForErr.path === "/todos/2" && patch2ForErr.init.method === "PATCH", "toggle #2 PATCH started");
+
+  input.value = "c";
+  const addCP = form.dispatch("submit", {});
+  await flush();
+  let postC = env.requests[env.requests.length - 1];
+  assert(postC.path === "/todos" && postC.init.method === "POST" && JSON.parse(postC.init.body).title === "c", "add c started");
+  patch2ForErr.respond(500, { message: "toggle failed" });
+  await flush();
+  await toggle2P;
+  postC.respond(201, todo3);
+  await flush();
+  await addCP;
+  if (useAbort) {
+    assert(get2.init.signal !== undefined && get2.init.signal.aborted === true, "get2 aborted when AbortController exists");
+  }
+  let get3 = env.requests[env.requests.length - 1];
+  assert(get3 !== get2, "get3 is a distinct request");
+  assert(get3.path === "/todos" && get3.init.method === "GET", "add commit starts get3 immediately");
+  assert(errorBox.hidden === false, "resync keeps error banner visible while get3 pending");
+  const row1Locked = rowByTitle(d, "a");
+  assert(row1Locked !== null, "row #1 rebuilt while get3 pending");
+  assert(row1Locked.children[0].disabled === true && row1Locked.children[2].disabled === true, "stale row #1 stays disabled after render");
+
+  get2.respond(200, [todo1, todo2]);
+  await flush();
+  await del1P;
+  assert(d.getElementById("todo-list").children.length === 3, "stale get2 ignored keeps 3 rows");
+  assert(rowByTitle(d, "c") !== null, "stale get2 keeps row #3");
+
+  get3.respond(200, [todo2, todo3]);
+  await flush();
+  assert(d.getElementById("todo-list").children.length === 2, "get3 applied two rows");
+  assert(rowByTitle(d, "a") === null, "get3 removes row #1");
+  assert(rowByTitle(d, "b") !== null && rowByTitle(d, "c") !== null, "get3 keeps #2 and #3");
+
+  if (!useAbort) {
+    let row2 = rowByTitle(d, "b");
+    assert(row2 !== null, "row #2 present for overlapping test");
+    const del2 = row2.children[2];
+    const del2P = del2.dispatch("click", {});
+    await flush();
+    let del2Req = env.requests[env.requests.length - 1];
+    assert(del2Req.path === "/todos/2" && del2Req.init.method === "DELETE", "delete #2 started");
+    del2Req.respond(404, { message: "missing2" });
+    await flush();
+    let getA = env.requests[env.requests.length - 1];
+    assert(getA !== get3 && getA.path === "/todos" && getA.init.method === "GET", "404 #2 starts getA");
+
+    let row3 = rowByTitle(d, "c");
+    assert(row3 !== null, "row #3 present for overlapping test");
+    const del3 = row3.children[2];
+    const del3P = del3.dispatch("click", {});
+    await flush();
+    let del3Req = env.requests[env.requests.length - 1];
+    assert(del3Req.path === "/todos/3" && del3Req.init.method === "DELETE", "delete #3 started");
+    del3Req.respond(404, { message: "missing3" });
+    await flush();
+    let getB = env.requests[env.requests.length - 1];
+    assert(getB !== getA && getB.path === "/todos" && getB.init.method === "GET", "404 #3 starts getB");
+
+    getA.respond(200, [todo2, todo3]);
+    await flush();
+    await del2P;
+
+    input.value = "e";
+    const addEP = form.dispatch("submit", {});
+    await flush();
+    let postE = env.requests[env.requests.length - 1];
+    assert(postE.path === "/todos" && postE.init.method === "POST" && JSON.parse(postE.init.body).title === "e", "add e started");
+    postE.respond(201, { id: 4, title: "e", completed: false, order: 0, url: "http://localhost:3000/todos/4" });
+    await flush();
+    await addEP;
+    let getC = env.requests[env.requests.length - 1];
+    assert(getC !== getA && getC !== getB, "getC is new request");
+    assert(getC.path === "/todos" && getC.init.method === "GET", "add commit starts getC after getA resolved early");
+    getB.respond(200, [todo2, todo3]);
+    await flush();
+    await del3P;
+    getC.respond(200, [todo2, todo3, { id: 4, title: "e", completed: false, order: 0, url: "http://localhost:3000/todos/4" }]);
+    await flush();
+  }
+}
+
+async function test404ReloadFailure() {
+  const env = boot(src, true);
+  const d = env.document;
+  const form = d.getElementById("new-form");
+  const input = d.getElementById("new-todo");
+
+  env.requests[0].respond(200, [todo1, todo2]);
+  await flush();
+
+  const row1 = rowByTitle(d, "a");
+  assert(row1 !== null, "initial row #1 for reload failure");
+  const del1P = row1.children[2].dispatch("click", {});
+  await flush();
+  const del1Req = env.requests[env.requests.length - 1];
+  assert(del1Req.path === "/todos/1" && del1Req.init.method === "DELETE", "delete #1 started for reload failure");
+  del1Req.respond(404, { message: "missing" });
+  await flush();
+  const get2 = env.requests[env.requests.length - 1];
+  assert(get2.path === "/todos" && get2.init.method === "GET", "404 starts get2 for reload failure");
+  assert(rowByTitle(d, "a").children[2].disabled === true, "row #1 locked while get2 pending");
+
+  input.value = "c";
+  const addCP = form.dispatch("submit", {});
+  await flush();
+  const postC = env.requests[env.requests.length - 1];
+  assert(postC.path === "/todos" && postC.init.method === "POST", "add c started for reload failure");
+  postC.respond(201, todo3);
+  await flush();
+  await addCP;
+  const get3 = env.requests[env.requests.length - 1];
+  assert(get3 !== get2 && get3.path === "/todos" && get3.init.method === "GET", "add commit starts get3 for reload failure");
+
+  // (a) A superseded get2 failing while get3 is pending must not clear staleIds.
+  get2.reject(new Error("stale reload failed"));
+  await flush();
+  await del1P;
+  const row1During = rowByTitle(d, "a");
+  assert(row1During !== null, "row #1 present while get3 pending");
+  assert(row1During.children[0].disabled === true && row1During.children[2].disabled === true, "superseded reload failure keeps row #1 locked");
+
+  // (b) The active get3 failing clears staleIds and re-enables row #1 so the user can retry.
+  get3.reject(new Error("active reload failed"));
+  await flush();
+  const row1After = rowByTitle(d, "a");
+  assert(row1After !== null, "row #1 present after active reload failure");
+  assert(row1After.children[0].disabled === false && row1After.children[2].disabled === false, "active reload failure clears staleIds and unlocks row #1");
+}
+
+async function testActiveAbortErrorUnlocks() {
+  const env = boot(src, true);
+  const d = env.document;
+  const empty = d.getElementById("empty");
+  const errorBox = d.getElementById("error");
+  const form = d.getElementById("new-form");
+  const input = d.getElementById("new-todo");
+
+  // (a) An AbortError on the active initial load surfaces Retry instead of hanging.
+  const initial = env.requests[0];
+  assert(initial.path === "/todos" && initial.init.method === "GET", "initial GET for abort error");
+  assert(initial.init.signal !== undefined && initial.init.signal.aborted === false, "initial load has active signal");
+  const ab1 = new Error("aborted");
+  ab1.name = "AbortError";
+  initial.reject(ab1);
+  await flush();
+  const retry = empty.children.find((c) => c.tagName === "BUTTON" && c.textContent === "Retry");
+  assert(retry !== undefined, "active AbortError renders Retry");
+  assert(errorBox.hidden === false, "active AbortError shows error");
+
+  const retryP = retry.dispatch("click", {});
+  await flush();
+  const get1 = env.requests[env.requests.length - 1];
+  assert(get1.path === "/todos" && get1.init.method === "GET", "retry starts GET after abort error");
+  get1.respond(200, [todo1, todo2]);
+  await flush();
+  await retryP;
+
+  // (b) An AbortError on the active reload after a 404 clears staleIds and unlocks row #1.
+  let row1 = rowByTitle(d, "a");
+  assert(row1 !== null, "row #1 after retry");
+  let del1 = row1.children[2];
+  const del1P = del1.dispatch("click", {});
+  await flush();
+  const delReq = env.requests[env.requests.length - 1];
+  assert(delReq.path === "/todos/1" && delReq.init.method === "DELETE", "delete #1 starts");
+  delReq.respond(404, { message: "missing", code: "not_found" });
+  await flush();
+  const get2 = env.requests[env.requests.length - 1];
+  assert(get2.path === "/todos" && get2.init.method === "GET", "404 starts get2");
+  assert(get2.init.signal !== undefined && get2.init.signal.aborted === false, "get2 active before abort error");
+  const ab2 = new Error("aborted");
+  ab2.name = "AbortError";
+  get2.reject(ab2);
+  await flush();
+  await del1P;
+  row1 = rowByTitle(d, "a");
+  assert(row1 !== null, "row #1 present after active AbortError");
+  assert(row1.children[0].disabled === false && row1.children[2].disabled === false, "active AbortError unlocks row #1 checkbox and delete");
+
+  input.value = "c";
+  const addCP = form.dispatch("submit", {});
+  await flush();
+  const postC = env.requests[env.requests.length - 1];
+  assert(postC.path === "/todos" && postC.init.method === "POST" && JSON.parse(postC.init.body).title === "c", "add c starts after unlock");
+  postC.respond(201, todo3);
+  await flush();
+  await addCP;
+  row1 = rowByTitle(d, "a");
+  assert(row1 !== null, "row #1 present after add");
+  assert(row1.children[0].disabled === false && row1.children[2].disabled === false, "add keeps row #1 unlocked");
+
+  // (c) A superseded AbortError does not clear staleIds while the newer reload is pending.
+  row1 = rowByTitle(d, "a");
+  del1 = row1.children[2];
+  const del2P = del1.dispatch("click", {});
+  await flush();
+  const del2Req = env.requests[env.requests.length - 1];
+  assert(del2Req.path === "/todos/1" && del2Req.init.method === "DELETE", "delete #1 starts for superseded abort");
+  del2Req.respond(404, { message: "missing", code: "not_found" });
+  await flush();
+  const get3 = env.requests[env.requests.length - 1];
+  assert(get3.path === "/todos" && get3.init.method === "GET", "404 starts get3");
+  input.value = "c";
+  const addC2P = form.dispatch("submit", {});
+  await flush();
+  const postC2 = env.requests[env.requests.length - 1];
+  assert(postC2.path === "/todos" && postC2.init.method === "POST" && JSON.parse(postC2.init.body).title === "c", "add c starts after get3");
+  postC2.respond(201, todo3);
+  await flush();
+  await addC2P;
+  const get4 = env.requests[env.requests.length - 1];
+  assert(get4 !== get3 && get4.path === "/todos" && get4.init.method === "GET", "add commit starts get4");
+  assert(get3.init.signal !== undefined && get3.init.signal.aborted === true, "get3 aborted by add commit");
+  const ab3 = new Error("aborted");
+  ab3.name = "AbortError";
+  get3.reject(ab3);
+  await flush();
+  await del2P;
+  row1 = rowByTitle(d, "a");
+  assert(row1 !== null, "row #1 present while get4 pending");
+  assert(row1.children[0].disabled === true && row1.children[2].disabled === true, "superseded AbortError keeps row #1 locked");
+  get4.respond(200, [todo1, todo2, todo3]);
+  await flush();
+  row1 = rowByTitle(d, "a");
+  assert(row1 !== null && row1.children[0].disabled === false && row1.children[2].disabled === false, "get4 settling unlocks row #1");
+}
+
+async function testReentrantAbortClearsBeforeCallback() {
+  const env = boot(src, true);
+  const d = env.document;
+  const empty = d.getElementById("empty");
+
+  env.requests[0].reject(new Error("boom"));
+  await flush();
+  const retryBtn = empty.children.find((c) => c.tagName === "BUTTON" && c.textContent === "Retry");
+  assert(retryBtn !== undefined, "Retry button rendered after initial rejection");
+
+  const retry2P = retryBtn.dispatch("click", {});
+  await flush();
+  const get2 = env.requests[env.requests.length - 1];
+  assert(get2.path === "/todos" && get2.init.method === "GET", "get2 started by Retry");
+  let reentered = false;
+  let reentrantP = null;
+  get2.init.signal.onabort = () => {
+    reentered = true;
+    reentrantP = retryBtn.dispatch("click", {});
+  };
+  const abortP = retryBtn.dispatch("click", {});
+  await flush();
+  assert(reentered === true, "onabort callback ran");
+  assert(get2.init.signal.controller.abortCount === 1, "re-entrant abort called abort only once");
+  assert(env.requests.length === 3, "re-entrant Retry starts exactly one new request");
+  const get3 = env.requests[env.requests.length - 1];
+  assert(get3 !== get2 && get3.path === "/todos" && get3.init.method === "GET", "get3 is the re-entrant request");
+  get2.respond(200, [todo2]);
+  await flush();
+  await retry2P;
+  await abortP;
+  get3.respond(200, [todo1]);
+  await flush();
+  if (reentrantP) await reentrantP;
+  assert(d.getElementById("todo-list").children.length === 1, "get3 renders one row");
+
+  // A throwing abort() must not leave loadController stuck.
+  const env2 = boot(src, true);
+  const d2 = env2.document;
+  const empty2 = d2.getElementById("empty");
+  env2.requests[0].reject(new Error("boom"));
+  await flush();
+  const retryBtn2 = empty2.children.find((c) => c.tagName === "BUTTON" && c.textContent === "Retry");
+  assert(retryBtn2 !== undefined, "second boot Retry button rendered");
+  const retryBP = retryBtn2.dispatch("click", {});
+  await flush();
+  const getB = env2.requests[env2.requests.length - 1];
+  assert(getB.path === "/todos" && getB.init.method === "GET", "getB started");
+  getB.init.signal.onabort = () => { throw new Error("abort boom"); };
+  let caught = null;
+  try {
+    await retryBtn2.dispatch("click", {});
+  } catch (e) {
+    caught = e;
+  }
+  assert(caught !== null && caught.message === "abort boom", "throwing abort surfaces to dispatch caller");
+  assert(getB.init.signal.controller.abortCount === 1, "getB aborted once despite throw");
+  const retryCP = retryBtn2.dispatch("click", {});
+  await flush();
+  assert(getB.init.signal.controller.abortCount === 1, "getB abortCount stays 1 after next Retry");
+  const getC = env2.requests[env2.requests.length - 1];
+  assert(getC !== getB && getC.path === "/todos" && getC.init.method === "GET", "fresh GET started after throwing abort");
+  getC.respond(200, [todo1]);
+  await flush();
+  await retryCP;
+  getB.respond(200, [todo2]);
+  await flush();
+  await retryBP;
+  assert(d2.getElementById("todo-list").children.length === 1, "fresh GET loads one row");
+}
+
+async function testRowControlsDisabledTogether() {
+  const env = boot(src, true);
+  const d = env.document;
+
+  env.requests[0].respond(200, [todo1, todo2]);
+  await flush();
+
+  // (a) toggleTodo pending disables checkbox and delete together, and restores both on 500.
+  let row1 = rowByTitle(d, "a");
+  assert(row1 !== null, "row #1 for toggle test");
+  let cb1 = row1.children[0];
+  let del1 = row1.children[2];
+  let rc = env.renderCount();
+  cb1.checked = true;
+  const toggle1P = cb1.dispatch("change", {});
+  await flush();
+  assert(env.renderCount() === rc, "toggle pending does not render");
+  assert(cb1.disabled === true && del1.disabled === true, "toggle pending disables row controls together");
+  let req = env.requests[env.requests.length - 1];
+  assert(req.path === "/todos/1" && req.init.method === "PATCH", "toggle PATCH started");
+  req.respond(500, { message: "toggle failed" });
+  await flush();
+  await toggle1P;
+  assert(env.renderCount() === rc, "failed toggle does not render");
+  assert(cb1.checked === false && cb1.disabled === false && del1.disabled === false, "failed toggle restores checkbox and delete");
+
+  // (b) toggleTodo 404 reverts checkbox and keeps both controls locked while reload GET pending.
+  cb1.checked = true;
+  const toggle404P = cb1.dispatch("change", {});
+  await flush();
+  req = env.requests[env.requests.length - 1];
+  assert(req.path === "/todos/1" && req.init.method === "PATCH", "toggle 404 PATCH started");
+  req.respond(404, { message: "missing" });
+  await flush();
+  const reloadToggle = env.requests[env.requests.length - 1];
+  assert(reloadToggle.path === "/todos" && reloadToggle.init.method === "GET", "toggle 404 starts reload GET");
+  assert(cb1.checked === false, "toggle 404 reverts optimistic check");
+  assert(cb1.disabled === true && del1.disabled === true, "toggle 404 keeps checkbox and delete locked during reload");
+  reloadToggle.respond(200, [todo1, todo2]);
+  await flush();
+  await toggle404P;
+
+  // (c) deleteTodo pending disables checkbox and delete together, and restores both on 500.
+  row1 = rowByTitle(d, "a");
+  assert(row1 !== null, "row #1 for delete test");
+  cb1 = row1.children[0];
+  del1 = row1.children[2];
+  rc = env.renderCount();
+  const del1P = del1.dispatch("click", {});
+  await flush();
+  assert(env.renderCount() === rc, "delete pending does not render");
+  assert(cb1.disabled === true && del1.disabled === true, "delete pending disables row controls together");
+  req = env.requests[env.requests.length - 1];
+  assert(req.path === "/todos/1" && req.init.method === "DELETE", "delete started");
+  req.respond(500, { message: "delete failed" });
+  await flush();
+  await del1P;
+  assert(env.renderCount() === rc, "failed delete does not render");
+  assert(cb1.disabled === false && del1.disabled === false, "failed delete restores checkbox and delete");
+
+  // (d) startEdit save disables all row controls and keeps them locked during 404 reload.
+  const row2 = rowByTitle(d, "b");
+  assert(row2 !== null, "row #2 for edit test");
+  const label2 = row2.children[1];
+  await label2.dispatch("dblclick", {});
+  const editor = row2.children[1];
+  assert(editor.classList.contains("edit") && editor.value === "b", "inline editor started for row #2");
+  editor.value = "b2";
+  rc = env.renderCount();
+  await editor.dispatch("keydown", { key: "Enter" });
+  await flush();
+  assert(env.renderCount() === rc, "edit pending does not render");
+  assert(row2.children[0].disabled === true && row2.children[1].disabled === true && row2.children[2].disabled === true, "edit pending disables all row controls together");
+  req = env.requests[env.requests.length - 1];
+  assert(req.path === "/todos/2" && req.init.method === "PATCH" && JSON.parse(req.init.body).title === "b2", "edit PATCH started");
+  req.respond(404, { message: "missing" });
+  await flush();
+  const reloadEdit = env.requests[env.requests.length - 1];
+  assert(reloadEdit.path === "/todos" && reloadEdit.init.method === "GET", "edit 404 starts reload GET");
+  assert(row2.children[0].disabled === true && row2.children[1].disabled === true && row2.children[2].disabled === true, "edit 404 keeps all row controls locked during reload");
+  reloadEdit.respond(200, [todo1]);
+  await flush();
+}
+
+async function main() {
+  await testInitialLoad();
+  await testMutationToggles();
+  await test404Resync(false);
+  await test404Resync(true);
+  await test404ReloadFailure();
+  await testActiveAbortErrorUnlocks();
+  await testReentrantAbortClearsBeforeCallback();
+  await testRowControlsDisabledTogether();
+}
+
+process.on("unhandledRejection", (err) => {
+  console.error(err && err.stack ? err.stack : String(err));
+  process.exit(1);
+});
+
+let completed = false;
+process.on("beforeExit", () => {
+  if (!completed) {
+    console.error("JS harness exited before main() completed (unsettled promise)");
+    process.exitCode = 1;
+  }
+});
+
+main().then(() => {
+  completed = true;
+  process.stdout.write("todobackend-js-ok\n");
+}).catch((err) => {
+  completed = true;
+  console.error(err && err.stack ? err.stack : String(err));
+  process.exitCode = 1;
+});
+"####
+
+test "inline TodoMVC JS state machine handles load gating, row locks, and 404 resync" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("todobackend_js")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let harness_path: str = std.r#test.TempDir.join(td, "harness.cjs")?
+        let app_path: str = std.r#test.TempDir.join(td, "app.js")?
+        provide { sql.sqlite.Memory } {
+            let rts: http.Router = http.Router.compile(routes().view_of())?
+            init_db()?
+            provide { TodoService(move "http://localhost:3000") } {
+                let script: str = extract_inline_script(body_of(send_raw(rts, "GET", "/", "", ""))?)?
+                std.sys.write_text(app_path, script)?
+                std.sys.write_text(harness_path, JS_HARNESS)?
+                let ran: bool = false
+                for bin: str in ["node", "bun"] {
+                    let cmd: std.sys.Command = std.sys.command(bin)
+                    std.sys.arg(mut cmd, harness_path)
+                    std.sys.arg(mut cmd, app_path)
+                    let tried: Option<std.sys.Output> = try {
+                        Option.Some(std.sys.Process.run_status(cmd)?)
+                    } catch {
+                        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => Option.None,
+                        e => fail e,
+                    }
+                    match move tried {
+                        Option.Some(out) => {
+                            assert out.status is std.sys.Exit.Code { code: 0 }
+                            assert out.stdout == "todobackend-js-ok\n"
+                            ran = true
+                            break
+                        }
+                        Option.None => (),
+                    }
+                }
+                if !ran {
+                    let req_js: str = std.sys.Env.var("BLOOD_REQUIRE_JS") ?? ""
+                    assert req_js == "" || req_js == "0"
+                }
+            }
+        }
+    }
+}

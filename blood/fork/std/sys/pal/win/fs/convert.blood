@@ -1,0 +1,518 @@
+/// Pure Win32/NT-to-Blood converters (`NTSTATUS`, `FILETIME`, mode bits, `CStat`,
+/// `FILE_ID_BOTH_DIR_INFO` packing, and reparse-target decoding) for `std/sys/pal/win/fs.blood`.
+namespace std;
+
+// ============================================================================
+// Pure Win32 / NT -> Blood converters (cross-platform unit-testable)
+// ============================================================================
+
+/// Translates an `NTSTATUS` failure code from `NtCreateFile` into the matching `std.os.E*` errno.
+pub fn std.sys.win_ntstatus_to_errno(status: u32) -> i32 {
+    if (status & 0x8000_0000u32) == 0u32 {
+        0
+    } else if status == 0xC000_0034u32 || status == 0xC000_003Au32 || status == 0xC000_000Fu32 {
+        // STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_NO_SUCH_FILE
+        std.os.ENOENT
+    } else if status == 0xC000_0035u32 {
+        // STATUS_OBJECT_NAME_COLLISION
+        std.os.EEXIST
+    } else if status == 0xC000_0022 || status == 0xC000_0043 || status == 0xC000_0054
+        || status == 0xC000_0055 || status == 0xC000_0056 || status == 0xC000_0121
+    {
+        // STATUS_ACCESS_DENIED, STATUS_SHARING_VIOLATION, STATUS_FILE_LOCK_CONFLICT,
+        // STATUS_LOCK_NOT_GRANTED, STATUS_DELETE_PENDING, STATUS_CANNOT_DELETE
+        std.os.EACCES
+    } else if status == 0xC000_0008u32 {
+        // STATUS_INVALID_HANDLE
+        std.os.EBADF
+    } else if status == 0xC000_0103u32 {
+        // STATUS_NOT_A_DIRECTORY
+        std.os.ENOTDIR
+    } else if status == 0xC000_00BAu32 {
+        // STATUS_FILE_IS_A_DIRECTORY
+        std.os.EISDIR
+    } else if status == 0xC000_0101u32 {
+        // STATUS_DIRECTORY_NOT_EMPTY
+        std.os.ENOTEMPTY
+    } else if status == 0xC000_000Du32 || status == 0xC000_0033u32 || status == 0xC000_003Bu32 {
+        // STATUS_INVALID_PARAMETER, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_PATH_SYNTAX_BAD
+        std.os.EINVAL
+    } else if status == 0xC000_0106u32 {
+        // STATUS_NAME_TOO_LONG
+        std.os.ENAMETOOLONG
+    } else if status == 0xC000_0280u32 || status == 0x8000_002Du32 {
+        // STATUS_REPARSE_POINT_NOT_RESOLVED, STATUS_STOPPED_ON_SYMLINK
+        std.os.ELOOP
+    } else if status == 0xC000_0017u32 || status == 0xC000_009Au32 {
+        // STATUS_NO_MEMORY, STATUS_INSUFFICIENT_RESOURCES
+        std.os.ENOMEM
+    } else if status == 0xC000_007Fu32 || status == 0xC000_0802u32 {
+        // STATUS_DISK_FULL, STATUS_DISK_QUOTA_EXCEEDED
+        std.os.ENOSPC
+    } else if status == 0xC000_00D4 {
+        // STATUS_NOT_SAME_DEVICE
+        std.os.EXDEV
+    } else if status == 0xC000_011F {
+        // STATUS_TOO_MANY_OPENED_FILES
+        std.os.EMFILE
+    } else if status == 0xC000_00BBu32 {
+        // STATUS_NOT_SUPPORTED
+        std.os.ENOTSUP
+    } else {
+        std.os.EIO
+    }
+}
+
+/// Converts a Win32 `FILETIME` (`lo`, `hi`, 100 ns intervals since 1601-01-01 UTC) to a Unix
+/// `(tv_sec, tv_nsec)` pair (`0 <= tv_nsec < 1_000_000_000`).
+pub fn std.sys.win_filetime_to_timespec(lo: u32, hi: u32) -> (i64, i64) {
+    let ticks: u64 = (hi.to_u64() << 32u64) | lo.to_u64()
+    if ticks == 0u64 {
+        return (0i64, 0i64)
+    }
+    if ticks >= WIN_EPOCH_TICKS {
+        let diff: u64 = ticks - WIN_EPOCH_TICKS
+        let sec: i64 = (diff / 10_000_000u64).to_i64()
+        let nsec: i64 = ((diff % 10_000_000u64) * 100u64).to_i64();
+        (sec, nsec)
+    } else {
+        let diff: u64 = WIN_EPOCH_TICKS - ticks
+        let whole: u64 = diff / 10_000_000u64
+        let rem: u64 = diff % 10_000_000u64
+        if rem == 0u64 {
+            (-(whole.to_i64()), 0i64)
+        } else {
+            (-((whole + 1u64).to_i64()), ((10_000_000u64 - rem) * 100u64).to_i64())
+        }
+    }
+}
+
+/// Converts a Unix timestamp in signed nanoseconds (matching [[std.time.Timestamp]], 1677..2262)
+/// to a Win32 `FILETIME` tick count (100 ns intervals since 1601-01-01 UTC), flooring negative
+/// sub-100-ns remainders to match [[std.sys.win_filetime_to_timespec]]. Every `i64` nanosecond
+/// value lies strictly after 1601-01-01 and fits in a positive `i64`.
+pub fn std.sys.win_timestamp_to_filetime_ticks(ns: i64) -> i64 {
+    let q: i64 = ns / 100i64
+    let r: i64 = ns % 100i64
+    let rel: i64 = if r < 0i64 { q - 1i64 } else { q }
+    WIN_EPOCH_TICKS.to_i64() + rel
+}
+
+/// Whether `(attrs, reparse_tag)` denotes a Windows name-surrogate reparse point (symlinks,
+/// directory mount-point junctions, WSL symlinks, etc.) via the standard name-surrogate bit
+/// `0x2000_0000`. Excludes `IO_REPARSE_TAG_APPEXECLINK` (`0x8000_001B`) and cloud placeholders.
+pub fn std.sys.win_is_symlink_or_junction(attrs: u32, reparse_tag: u32) -> bool {
+    (attrs & WIN_ATTR_REPARSE_POINT) != 0u32 && (reparse_tag & std.sys.WIN_REPARSE_NAME_SURROGATE_BIT) != 0u32
+}
+
+/// Maps Win32 `dwFileAttributes` and optional `reparse_tag` into POSIX `st_mode`:
+/// - Name-surrogate reparse point -> `0xA000` (`S_IFLNK`)
+/// - `IO_REPARSE_TAG_APPEXECLINK` -> `0x8000` (`S_IFREG`, handled safely without crashing)
+/// - `FILE_ATTRIBUTE_DIRECTORY` -> `0x4000` (`S_IFDIR`)
+/// - Regular -> `0x8000` (`S_IFREG`)
+/// - `FILE_ATTRIBUTE_READONLY` clears `0o222` (`146`) write permission bits.
+pub fn std.sys.win_attrs_to_mode(attrs: u32, reparse_tag: u32) -> u16 {
+    let ftype: u16 = if std.sys.win_is_symlink_or_junction(attrs, reparse_tag) {
+        0xA000u16
+    } else if (attrs & WIN_ATTR_REPARSE_POINT) != 0u32 && reparse_tag == std.sys.WIN_REPARSE_TAG_APPEXECLINK {
+        0x8000u16
+    } else if (attrs & WIN_ATTR_DIRECTORY) != 0u32 {
+        0x4000u16
+    } else {
+        0x8000u16
+    }
+    let base_perm: u16 = if ftype == 0xA000u16 {
+        511u16
+    } else if ftype == 0x4000u16 {
+        493u16
+    } else {
+        420u16
+    }
+    let perm: u16 = if (attrs & WIN_ATTR_READONLY) != 0u32 {
+        base_perm & ~146u16
+    } else {
+        base_perm
+    }
+    ftype | perm
+}
+
+/// Resolves effective allocated bytes for `st_blocks`: preserves true NTFS `AllocationSize`
+/// (including `0` for sparse holes, fully compressed 0-cluster files, and dehydrated cloud
+/// placeholders) and substitutes `size` only for uncompressed, non-sparse, hydrated resident
+/// files where NTFS reports `AllocationSize == 0`.
+pub fn std.sys.win_resolve_alloc_bytes(size: u64, alloc_bytes: u64, attrs: u32, reparse_tag: u32) -> u64 {
+    if alloc_bytes == 0u64
+        && size > 0u64
+        && (attrs & WIN_ATTR_NO_INLINE_ALLOC_MASK) == 0u32
+        && (reparse_tag & 0xF000_0000u32) != 0x9000_0000u32
+    {
+        size
+    } else {
+        alloc_bytes
+    }
+}
+
+// Windows packs CStat itself. Words 15..17 hold the link count, volume serial
+// and high file-ID half without narrowing them to Darwin's field widths.
+priv const WIN_STAT_NLINK: u64 = 15
+const WIN_STAT_VOLUME: u64 = 16
+const WIN_STAT_ID_HIGH: u64 = 17
+
+pub fn std.sys.win_stat_number(st: std.sys.CStat) -> std.sys.FileId {
+    std.sys.FileId {
+        dev: st.words[WIN_STAT_VOLUME].to_u64(),
+        low: st.words[std.sys.stat_layout().ino_at].to_u64(),
+        high: st.words[WIN_STAT_ID_HIGH].to_u64(),
+    }
+}
+
+/// Populates `st` (`CStat`) at the target's `StatLayout` offsets from Win32 metadata fields.
+/// Computes `st_blocks` as ceiling 512-byte blocks from `alloc_bytes`.
+pub fn std.sys.win_pack_cstat(
+    mut st: std.sys.CStat,
+    identity: Option<std.sys.FileId>,
+    mode: u16,
+    nlink: u64,
+    size: u64,
+    alloc_bytes: u64,
+    atime_sec: i64,
+    atime_nsec: i64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+) {
+    let n: std.sys.StatLayout = std.sys.stat_layout()
+    for i in 0u64..18u64 {
+        st.words[i] = 0i64
+    }
+    let clamped_nlink: u64 = if nlink > n.nlink_mask { n.nlink_mask } else { nlink }
+    st.words[n.mode_at] = (mode.to_u64() << n.mode_shift.to_u64()).to_i64()
+    st.words[n.nlink_at] = st.words[n.nlink_at] | (clamped_nlink << n.nlink_shift).to_i64()
+    if identity is .Some(id) {
+        st.words[WIN_STAT_VOLUME] = id.dev.to_i64()
+        st.words[n.ino_at] = id.low.to_i64()
+        st.words[WIN_STAT_ID_HIGH] = id.high.to_i64()
+    }
+    st.words[n.size_at] = size.to_i64()
+    let blocks: u64 = if alloc_bytes == 0u64 { 0u64 } else { ((alloc_bytes - 1u64) >> 9u64) + 1u64 }
+    st.words[n.blocks_at] = blocks.to_i64()
+    st.words[n.atime_at] = atime_sec
+    st.words[n.atime_at + 1u64] = atime_nsec
+    st.words[n.mtime_at] = mtime_sec
+    st.words[n.mtime_at + 1u64] = mtime_nsec
+    st.words[n.ctime_at] = ctime_sec
+    st.words[n.ctime_at + 1u64] = ctime_nsec
+}
+
+/// Shared Win32 metadata-to-`CStat` mapping for `win_fill_cstat_from_{info,attrs,find}`.
+priv fn win_fill_cstat_fields(
+    mut st: std.sys.CStat,
+    identity: Option<std.sys.FileId>,
+    attrs: u32,
+    reparse_tag: u32,
+    size_hi: u32,
+    size_lo: u32,
+    alloc_bytes: u64,
+    nlink: u64,
+    access_lo: u32,
+    access_hi: u32,
+    write_lo: u32,
+    write_hi: u32,
+    ctime_lo: u32,
+    ctime_hi: u32,
+) {
+    let mode: u16 = std.sys.win_attrs_to_mode(attrs, reparse_tag)
+    let size: u64 = if (attrs & WIN_ATTR_DIRECTORY) != 0u32 {
+        0u64
+    } else {
+        (size_hi.to_u64() << 32u64) | size_lo.to_u64()
+    }
+    let eff_alloc: u64 = std.sys.win_resolve_alloc_bytes(size, alloc_bytes, attrs, reparse_tag)
+    let (asec, ansec): (i64, i64) = std.sys.win_filetime_to_timespec(access_lo, access_hi)
+    let (msec, mnsec): (i64, i64) = std.sys.win_filetime_to_timespec(write_lo, write_hi)
+    let (csec, cnsec): (i64, i64) = std.sys.win_filetime_to_timespec(ctime_lo, ctime_hi)
+    std.sys.win_pack_cstat(mut st, identity, mode, nlink, size, eff_alloc, asec, ansec, msec, mnsec, csec, cnsec)
+}
+
+/// Fills `st` from `BY_HANDLE_FILE_INFORMATION` + verified `reparse_tag` + NTFS `alloc_bytes` +
+/// optional NTFS/ReFS `FILE_BASIC_INFO.ChangeTime` (`change_time`).
+///
+/// When `change_time` is `.Some(ct)` (`ct > 0`, 100 ns intervals since 1601-01-01 UTC), `ctime`
+/// reflects `FILE_BASIC_INFO.ChangeTime` — advancing on every data write, rename, attribute
+/// update, and `SetFileTime` mtime restoration (POSIX `st_ctime` semantics). When `.None` (e.g.
+/// FAT32/exFAT where `ChangeTime` is `0` or unsupported), falls back to `ftCreationTime`.
+pub fn std.sys.win_fill_cstat_from_info(
+    mut st: std.sys.CStat,
+    info: std.sys.WinByHandleFileInfo,
+    identity: Option<std.sys.FileId>,
+    reparse_tag: u32,
+    alloc_bytes: u64,
+    change_time: Option<i64>,
+) {
+    let (clo, chi): (u32, u32) = if change_time is .Some(ct) && ct > 0i64 {
+        let ct_u: u64 = ct.to_u64();
+        ((ct_u & 0xFFFF_FFFFu64).to_u32(), (ct_u >> 32u64).to_u32())
+    } else {
+        (info.creation_lo, info.creation_hi)
+    }
+    win_fill_cstat_fields(
+        mut st, identity, info.attrs, reparse_tag,
+        info.size_hi, info.size_lo, alloc_bytes, info.nlink.to_u64(),
+        info.access_lo, info.access_hi, info.write_lo, info.write_hi, clo, chi,
+    )
+}
+
+/// Fills `st` from `WIN32_FILE_ATTRIBUTE_DATA` + verified `reparse_tag` (handle-denied root
+/// fallback where `identity` is `.None` and Win32 exposes only `ftCreationTime`, no `ChangeTime`).
+pub fn std.sys.win_fill_cstat_from_attrs(mut st: std.sys.CStat, data: std.sys.WinFileAttrData, reparse_tag: u32) {
+    win_fill_cstat_fields(
+        mut st, .None, data.attrs, reparse_tag,
+        data.size_hi, data.size_lo, 0, 0,
+        data.access_lo, data.access_hi, data.write_lo, data.write_hi, data.creation_lo, data.creation_hi,
+    )
+}
+
+/// Fills `st` from `WIN32_FIND_DATAW` + verified `reparse_tag` (handle-denied locked-path
+/// fallback where `identity` is `.None` and Win32 exposes only `ftCreationTime`, no `ChangeTime`).
+pub fn std.sys.win_fill_cstat_from_find(mut st: std.sys.CStat, data: std.sys.WinFindDataW, reparse_tag: u32) {
+    win_fill_cstat_fields(
+        mut st, .None, data.attrs, reparse_tag,
+        data.size_hi, data.size_lo, 0, 0,
+        data.access_lo, data.access_hi, data.write_lo, data.write_hi, data.creation_lo, data.creation_hi,
+    )
+}
+
+@derive(Copy)
+priv enum Utf16Pack {
+    Written { len: u64 },
+    NoSpace,
+    Malformed,
+}
+
+/// Result of one incremental step of `win_pack_dir_info_step` over a native
+/// `FILE_ID_BOTH_DIR_INFO` batch buffer.
+@derive(Copy)
+pub struct std.sys.WinDirPackStep {
+    written: u64,
+    next_off: u64,
+    no_space: bool,
+}
+
+/// Decodes `unit_count` little-endian UTF-16 code units from `src[src_off..]` directly into
+/// `dst[dst_off..]` as UTF-8 bytes up to the first `0u16` NUL (or `unit_count`). Distinguishes
+/// output-buffer exhaustion (`NoSpace`) from unpaired surrogates (`Malformed`) with zero heap
+/// allocations.
+priv fn win_decode_utf16le_into_slice(
+    src: [u8],
+    src_off: u64,
+    unit_count: u64,
+    mut dst: [u8],
+    dst_off: u64,
+    max_len: u64,
+) -> Utf16Pack {
+    loop (k: u64 = 0u64, w: u64 = 0u64) {
+        if k >= unit_count { break Utf16Pack.Written { len: w } }
+        let p: u64 = src_off + (k << 1u64)
+        let u: u16 = src[p].to_u16() | (src[p + 1u64].to_u16() << 8u16)
+        if u == 0u16 {
+            break Utf16Pack.Written { len: w }
+        } else if u < 0x80u16 {
+            if w >= max_len { break Utf16Pack.NoSpace }
+            dst[dst_off + w] = u.to_u8()
+            continue(k + 1u64, w + 1u64)
+        } else if u < 0x800u16 {
+            if w + 2u64 > max_len { break Utf16Pack.NoSpace }
+            dst[dst_off + w] = (0xC0u16 | (u >> 6u16)).to_u8()
+            dst[dst_off + w + 1u64] = (0x80u16 | (u & 0x3Fu16)).to_u8()
+            continue(k + 1u64, w + 2u64)
+        } else if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if k + 1u64 >= unit_count { break Utf16Pack.Malformed }
+            let p2: u64 = src_off + ((k + 1u64) << 1u64)
+            let lo: u16 = src[p2].to_u16() | (src[p2 + 1u64].to_u16() << 8u16)
+            if lo < 0xDC00u16 || lo > 0xDFFFu16 { break Utf16Pack.Malformed }
+            if w + 4u64 > max_len { break Utf16Pack.NoSpace }
+            let cp: u32 = 0x10000u32 + ((u.to_u32() - 0xD800u32) << 10u32) + (lo.to_u32() - 0xDC00u32)
+            dst[dst_off + w] = (0xF0u32 | (cp >> 18u32)).to_u8()
+            dst[dst_off + w + 1u64] = (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8()
+            dst[dst_off + w + 2u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+            dst[dst_off + w + 3u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+            continue(k + 2u64, w + 4u64)
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            break Utf16Pack.Malformed
+        } else {
+            if w + 3u64 > max_len { break Utf16Pack.NoSpace }
+            dst[dst_off + w] = (0xE0u16 | (u >> 12u16)).to_u8()
+            dst[dst_off + w + 1u64] = (0x80u16 | ((u >> 6u16) & 0x3Fu16)).to_u8()
+            dst[dst_off + w + 2u64] = (0x80u16 | (u & 0x3Fu16)).to_u8()
+            continue(k + 1u64, w + 3u64)
+        }
+    }
+}
+
+/// Incrementally repacks kernel `FILE_ID_BOTH_DIR_INFO` entries from `src[src_off..limit]` into
+/// `dst` using the target's `DirentLayout` with zero heap allocations:
+/// - Stores `FILE_ATTRIBUTE_HIDDEN` (`0x2`) as `1u8`/`0u8` in the unused reserved header byte
+///   `dst[out_at + 8]` without altering `dtype` (`layout.type_at`).
+/// - Skips and advances past `Malformed` entries (odd `name_bytes`, lone surrogates, empty names).
+/// - Halts **without** advancing `next_off` on `NoSpace` so callers never drop entries when `dst`
+///   is smaller than a kernel batch.
+pub fn std.sys.win_pack_dir_info_step(
+    src: [u8],
+    src_off: u64,
+    filled: u64,
+    mut dst: [u8],
+) -> std.sys.WinDirPackStep {
+    let layout: std.sys.DirentLayout = std.sys.dirent_layout()
+    let limit: u64 = if filled <= src.len { filled } else { src.len }
+    let off: u64 = if src_off <= limit { src_off } else { limit }
+    let out_at: u64 = 0u64
+    loop {
+        if off + WIN_FIBDI_OFF_NAME > limit {
+            break std.sys.WinDirPackStep { written: out_at, next_off: limit, no_space: false }
+        }
+        let next_off_rel: u64 = std.bytes.load_u32_le(src, off + WIN_FIBDI_OFF_NEXT).to_u64()
+        let attrs: u32 = std.bytes.load_u32_le(src, off + WIN_FIBDI_OFF_ATTRS)
+        let name_bytes: u64 = std.bytes.load_u32_le(src, off + WIN_FIBDI_OFF_NAME_LEN).to_u64()
+        let advance_off: u64 = if next_off_rel == 0u64 || next_off_rel > limit - off {
+            limit
+        } else {
+            off + next_off_rel
+        }
+        if name_bytes < 2u64 || (name_bytes & 1u64) != 0u64 || off + WIN_FIBDI_OFF_NAME + name_bytes > limit {
+            off = advance_off
+            if off >= limit {
+                break std.sys.WinDirPackStep { written: out_at, next_off: limit, no_space: false }
+            }
+            continue
+        }
+        let max_rec_space: u64 = (dst.len - out_at) & ~7u64
+        if max_rec_space <= layout.name_at + 1u64 {
+            break std.sys.WinDirPackStep { written: out_at, next_off: off, no_space: true }
+        }
+        let unit_count: u64 = name_bytes >> 1u64
+        let avail_name: u64 = max_rec_space - layout.name_at - 1u64
+        let max_name: u64 = if avail_name < 65000u64 { avail_name } else { 65000u64 }
+        match win_decode_utf16le_into_slice(src, off + WIN_FIBDI_OFF_NAME, unit_count, mut dst, out_at + layout.name_at, max_name) {
+            Utf16Pack.Written { len: name_len } => {
+                if name_len > 0u64 {
+                    let raw_rec: u64 = layout.name_at + name_len + 1u64
+                    let reclen: u64 = (raw_rec + 7u64) & ~7u64
+                    for z in 0u64..layout.name_at {
+                        dst[out_at + z] = 0u8
+                    }
+                    for z in (layout.name_at + name_len)..reclen {
+                        dst[out_at + z] = 0u8
+                    }
+                    // Directory records supply names and attributes only. Their 64-bit
+                    // FileId is not a file identity; leave d_ino unavailable.
+                    dst[out_at + 8u64] = if (attrs & WIN_ATTR_HIDDEN) != 0u32 { 1u8 } else { 0u8 }
+                    dst[out_at + layout.rec_at] = (reclen & 255u64).to_u8()
+                    dst[out_at + layout.rec_at + 1u64] = ((reclen >> 8u64) & 255u64).to_u8()
+                    if layout.namlen_at is .Some(nl_at) {
+                        dst[out_at + nl_at] = (name_len & 255u64).to_u8()
+                        dst[out_at + nl_at + 1u64] = ((name_len >> 8u64) & 255u64).to_u8()
+                    }
+                    let ea_or_tag: u32 = std.bytes.load_u32_le(src, off + WIN_FIBDI_OFF_EA_SIZE)
+                    let dtype: u8 = if std.sys.win_is_symlink_or_junction(attrs, ea_or_tag) {
+                        10u8
+                    } else if (attrs & WIN_ATTR_REPARSE_POINT) != 0u32 && ea_or_tag == std.sys.WIN_REPARSE_TAG_APPEXECLINK {
+                        8u8
+                    } else if (attrs & WIN_ATTR_REPARSE_POINT) != 0u32 {
+                        0u8
+                    } else if (attrs & WIN_ATTR_DIRECTORY) != 0u32 {
+                        4u8
+                    } else {
+                        8u8
+                    }
+                    dst[out_at + layout.type_at] = dtype
+                    out_at += reclen
+                }
+                off = advance_off
+                if off >= limit {
+                    break std.sys.WinDirPackStep { written: out_at, next_off: limit, no_space: false }
+                }
+            },
+            Utf16Pack.Malformed => {
+                off = advance_off
+                if off >= limit {
+                    break std.sys.WinDirPackStep { written: out_at, next_off: limit, no_space: false }
+                }
+            },
+            Utf16Pack.NoSpace => {
+                break std.sys.WinDirPackStep { written: out_at, next_off: off, no_space: true }
+            },
+        }
+    }
+}
+
+/// Repacks a kernel `FILE_ID_BOTH_DIR_INFO` buffer `src[0..filled]` into `dst` using the target's
+/// `DirentLayout` with zero heap allocations. Delegates to `win_pack_dir_info_step` at offset `0`.
+pub fn std.sys.win_pack_dir_info(src: [u8], filled: u64, mut dst: [u8]) -> u64 {
+    std.sys.win_pack_dir_info_step(src, 0u64, filled, mut dst).written
+}
+
+/// Normalizes a leading `prefix` (NT `\??\` or Win32 verbatim `\\?\`) on `raw`: drive-absolute
+/// `<prefix>X:\...` becomes `X:\...`, `<prefix>UNC\...` (ASCII case-insensitive, with a non-empty,
+/// non-separator-leading remainder) becomes `\\...`, and all other `<prefix>...` paths (such as
+/// `<prefix>Volume{guid}\...` or `<prefix>C:`) become Win32 verbatim `\\?\...` instead of relative
+/// paths. Returns `raw` unchanged when it does not start with `prefix`.
+priv fn win_normalize_verbatim_prefix(move raw: str, prefix: str) -> str {
+    let start = prefix.len()
+    let len = raw.len()
+    if !raw.starts_with(prefix) { return raw }
+    let tail_len = len - start
+    if tail_len >= 3
+        && win_u16_is_ascii_alpha(raw.byte(start).to_u16())
+        && raw.byte(start + 1) == ':'
+        && raw.byte(start + 2) == '\\'
+    {
+        raw[start..len].clone()
+    } else if tail_len > 4
+        && win_u16_eq_ascii_upper(raw.byte(start).to_u16(), 85)
+        && win_u16_eq_ascii_upper(raw.byte(start + 1).to_u16(), 78)
+        && win_u16_eq_ascii_upper(raw.byte(start + 2).to_u16(), 67)
+        && raw.byte(start + 3) == '\\'
+        && raw.byte(start + 4) != '\\'
+        && raw.byte(start + 4) != '/'
+    {
+        std.text.concat("\\\\", raw[start + 4..len])
+    } else {
+        std.text.concat("\\\\?\\", raw[start..len])
+    }
+}
+
+/// Decodes a Win32 `REPARSE_DATA_BUFFER` from `FSCTL_GET_REPARSE_POINT` into its UTF-8 link
+/// target for `IO_REPARSE_TAG_SYMLINK` and `IO_REPARSE_TAG_MOUNT_POINT`. Normalizes the NT
+/// object prefix `\??\`: drive-absolute `\??\X:\...` becomes `X:\...`, `\??\UNC\...` (with a
+/// non-empty, non-separator-leading tail) becomes `\\...`, and all other `\??\...` targets (such
+/// as `\??\Volume{guid}\...` or `\??\C:`) become Win32 verbatim `\\?\...` paths instead of
+/// relative ones. Returns `None` for non-symlink reparse points (such as
+/// `IO_REPARSE_TAG_APPEXECLINK`) or malformed buffers.
+pub fn std.sys.win_decode_reparse_target(buf: [u8], len: u64) -> Option<str> {
+    let n: u64 = if len <= buf.len { len } else { buf.len }
+    if n < 16u64 { return .None }
+    let tag: u32 = std.bytes.load_u32_le(buf, 0u64)
+    let path_base: u64 = if tag == std.sys.WIN_REPARSE_TAG_SYMLINK {
+        20u64
+    } else if tag == std.sys.WIN_REPARSE_TAG_MOUNT_POINT {
+        16u64
+    } else {
+        return .None
+    }
+    if n < path_base { return .None }
+    let sub_off: u64 = buf[8].to_u64() | (buf[9].to_u64() << 8u64)
+    let sub_len: u64 = buf[10].to_u64() | (buf[11].to_u64() << 8u64)
+    let prt_off: u64 = buf[12].to_u64() | (buf[13].to_u64() << 8u64)
+    let prt_len: u64 = buf[14].to_u64() | (buf[15].to_u64() << 8u64)
+    let (use_off, use_len): (u64, u64) = if prt_len > 0u64 { (prt_off, prt_len) } else { (sub_off, sub_len) }
+    if ((use_off | use_len) & 1u64) != 0u64 || use_off > n - path_base || use_len > n - path_base - use_off { return .None }
+    let unit_count: u64 = use_len >> 1u64
+    let units: Vec<u16> = Vec.with_capacity<u16>(unit_count)
+    for i in 0u64..unit_count {
+        let p: u64 = path_base + use_off + (i * 2u64)
+        units.push(buf[p].to_u16() | (buf[p + 1u64].to_u16() << 8u16))
+    }
+    let raw: str = try { std.sys.utf16_to_utf8(units)? } catch { std.sys.Utf16Invalid { .. } => return .None }
+    .Some(win_normalize_verbatim_prefix(move raw, "\\??\\"))
+}

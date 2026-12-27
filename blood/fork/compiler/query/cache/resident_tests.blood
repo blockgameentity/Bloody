@@ -1,0 +1,988 @@
+/// Tests for `ResidentState`: in-process `Session` + `Cache` reuse across edits,
+/// replay-evidence parity against fresh cold checks (including separate-file trait impl changes
+/// and deletions), strict `view().fence() == owner()` rejection without `checkout` rollback,
+/// `.ReadOnly` `inspect_resident`, external writer invalidation (combined and decoupled), pack
+/// tampering and stray `base.ref` detection under unchanged `HEAD`, `install_log` `verify_ordinals`
+/// guard, single-slot-per-`cache_dir` isolation and opposite-kind eviction, cap override, FIFO
+/// eviction, `release_for_emit`, `Session.dir()` store-switch isolation, and host-FS idle unmap.
+namespace blood.query;
+
+priv fn res_find_def_id(mut cs: QuerySession, writer: u64, label: str, limit: u64) -> blood_core.DefId needs { std.sys.Fs } fails { NotFound } {
+    for lo in 1..limit {
+        let id = blood_core.DefId { hi: writer, lo }
+        if cs.binding(id) is .Some(name) && name.label == label { return id }
+    }
+    fail NotFound {}
+}
+
+priv fn res_init_store(store_dir: str, cache_dir: str, writer: u64, branch: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, blood.store_v2.DiskFault } {
+    std.sys.Fs.make_dir_all(cache_dir)?
+    let cuts = blood.store_v2.Cuts {}
+    blood.store_v2.initialize(store_dir, writer, branch, mut cuts)?
+}
+
+priv fn res_stage_files(mut owner: blood.store_v2.Session, files: [(str, str)]) needs { std.sys.Fs } fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault } {
+    let ops: Vec<blood.ingest.DeltaOp> = []
+    for (path, body) in files {
+        let unit = blood.ingest.SourceUnit { path: path.clone(), batch: "app", text: "namespace app;\n$body\n" }
+        ops.push(.Upsert { unit })
+    }
+    let delta = blood.ingest.IngestDelta { ops }
+    let registry: Vec<blood.drive.V2Decl> = []
+    let sites = blood.drive.ImportSites {}
+    let edits = blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, Map.new<blood.PackageId, str>(), mut registry, mut sites)?
+    let _ = ingest_k2(mut owner, move edits)?
+}
+
+priv fn res_cold_evidence_at(store_dir: str, cold_cache: str, base_req: QueryRequest) -> (ReplayObservation, Vec<QueryIssue>) needs { std.sys.Fs, std.sys.Process } fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cold_cache)?
+    let owner = blood.store_v2.recover_tip(store_dir)?
+    let q = QueryRequest { cache_dir: cold_cache.clone(), mode: .Cold, ..base_req.clone() }
+    let cs = QuerySession.check(move owner, q)?
+    let (obs, _, _) = cs.replay_evidence()?
+    let issues = cs.result.issues.clone()
+    cs.close()
+    (obs, issues)
+}
+
+priv fn res_pack_corrupt_tail(path: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() == 0u64 { fail NotFound {} }
+    let last = bytes.len() - 1u64
+    bytes[last] = bytes[last] ^ 0xffu8
+    std.sys.Fs.write(path, bytes)?
+}
+
+test "resident state: 20-edit loop, trait impls, strict fence rejection, and external write match cold" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            res_init_store("/store", "/cache", 7, "app")?
+            let state = ResidentState.new()
+            defer ResidentState.close(mut state)
+            let q = cutoff_request()
+
+            let main_v1 = "trait Score { fn score(x: Self) -> u64 }\nstruct Boxed { v: u64 }\nfn leaf(x: u64) -> u64 { x + 1 }\nfn use_score(b: Boxed) -> u64 { Score.score(b) + leaf(b.v) }"
+            let impl_v1 = "impl Score for Boxed { fn score(x: Self) -> u64 { x.v * 2 } }"
+
+            // 1. Cold check + 2. no-op repeat hit.
+            let files: Vec<(str, str)> = [("main.blood", main_v1), ("impl.blood", impl_v1.clone())]
+            let o0 = resident_state_open_session(mut state, "/store")?
+            assert o0.dir() == "/store"
+            res_stage_files(mut o0, files.view_of())?
+            let cs0 = QuerySession.check_resident(mut state, move o0, q)?
+            assert cs0.is_clean()
+            let (obs0, _, _) = cs0.replay_evidence()?
+            let (cold_obs0, cold_iss0) = res_cold_evidence_at("/store", "/cold-cache-0", q)?
+            assert obs0 == cold_obs0 && ro_issues_match(cs0.result.issues.view_of(), cold_iss0.view_of())
+            QuerySession.into_resident(move cs0, mut state)
+            assert ResidentState.stats(state).session_misses == 1u64
+            assert ResidentState.stats(state).cache_misses == 1u64
+            assert ResidentState.stats(state).cache_retained == 1u64
+            assert resident_state_has_session(state) && resident_state_has_cache(state, "/cache", .BranchGreen)
+
+            let o1 = resident_state_open_session(mut state, "/store")?
+            let cs1 = QuerySession.check_resident(mut state, move o1, q)?
+            assert cs1.is_clean() && cs1.result.stats.rebuilds == 0u64 && cs1.result.stats.producers == 0u64 && cs1.result.stats.seal_hit
+            QuerySession.into_resident(move cs1, mut state)
+            assert ResidentState.stats(state).session_hits == 1u64
+            assert ResidentState.stats(state).cache_hits == 1u64
+
+            // 3..14: 12 clean body/comment/helper/impl edits (all reuse session + cache and match cold).
+            let step: u64 = 2u64
+            for i in 0u64..12u64 {
+                let extra = if i % 3u64 == 0u64 { "// comment $i\n" } else { "" }
+                let m = "${extra}trait Score { fn score(x: Self) -> u64 }\nstruct Boxed { v: u64 }\nfn leaf(x: u64) -> u64 { x + ${i + 2u64} }\nfn use_score(b: Boxed) -> u64 { Score.score(b) + leaf(b.v) }"
+                let im = if i % 2u64 == 0u64 {
+                    "impl Score for Boxed { fn score(x: Self) -> u64 { x.v * ${i + 3u64} } }"
+                } else {
+                    "impl Score for Boxed { fn score(x: Self) -> u64 { x.v * 2 } }"
+                }
+                let cur: Vec<(str, str)> = [("main.blood", m), ("impl.blood", im)]
+                let owner = resident_state_open_session(mut state, "/store")?
+                res_stage_files(mut owner, cur.view_of())?
+                let cs = QuerySession.check_resident(mut state, move owner, q)?
+                assert cs.is_clean() && cs.result.stats.rebuilds == 0u64
+                let (warm_obs, _, _) = cs.replay_evidence()?
+                let (cold_obs, cold_issues) = res_cold_evidence_at("/store", "/cold-cache-$step", q)?
+                assert warm_obs == cold_obs
+                assert ro_issues_match(cs.result.issues.view_of(), cold_issues.view_of())
+                QuerySession.into_resident(move cs, mut state)
+                step += 1u64
+            }
+            assert ResidentState.stats(state).session_hits == 13u64
+            assert ResidentState.stats(state).cache_hits == 13u64
+
+            // 15. Refused WhenClean edit: remove separate-file trait impl -> must fail like cold,
+            // leave K2 HEAD untouched, reject the diverged Session (no checkout rollback), and
+            // discard the dirty Cache.
+            let accepted_before = blood.store_v2.recover_tip("/store")?.owner()
+            let hits_before = ResidentState.stats(state).cache_hits
+            let disc_before = ResidentState.stats(state).cache_discarded
+            let sm_ref = ResidentState.stats(state).session_misses
+            let last_m = "trait Score { fn score(x: Self) -> u64 }\nstruct Boxed { v: u64 }\nfn leaf(x: u64) -> u64 { x + 13 }\nfn use_score(b: Boxed) -> u64 { Score.score(b) + leaf(b.v) }"
+            let o_bad = resident_state_open_session(mut state, "/store")?
+            res_stage_files(mut o_bad, [("main.blood", last_m.clone())])?
+            let bad_snap = o_bad.current().id()
+            assert bad_snap != accepted_before.head
+            let cs_bad = QuerySession.check_resident(mut state, move o_bad, q)?
+            let o_cold_bad = blood.store_v2.recover_tip("/store")?
+            res_stage_files(mut o_cold_bad, [("main.blood", last_m)])?
+            let cs_cold_bad = QuerySession.inspect(move o_cold_bad, QueryRequest { cache_dir: "/cold-bad", mode: .Cold, ..cutoff_request() })?
+            assert !cs_cold_bad.is_clean() && !cs_bad.is_clean()
+            assert ro_issues_match(cs_bad.result.issues.view_of(), cs_cold_bad.result.issues.view_of())
+            cs_cold_bad.close()
+            assert blood.store_v2.recover_tip("/store")?.owner() == accepted_before
+            QuerySession.into_resident(move cs_bad, mut state)
+            assert ResidentState.stats(state).cache_hits == hits_before + 1u64
+            assert ResidentState.stats(state).cache_discarded == disc_before + 1u64
+            assert !resident_state_has_session(state) && !resident_state_has_cache(state, "/cache", .BranchGreen)
+            step += 1u64
+
+            // Unedited `.BranchGreen` `.Roots` check after rejection recovers a clean session at
+            // `accepted_before` (no bogus K2 generation or silent downgrade to `.ReadOnly`).
+            std.sys.Fs.make_dir_all("/roots-cache")?
+            let cache_digest_ref = ro_dir_digest("/cache")?
+            let o_roots = resident_state_open_session(mut state, "/store")?
+            assert ResidentState.stats(state).session_misses == sm_ref + 1u64
+            assert o_roots.view().fence() == accepted_before
+            let use_cs = QuerySession.inspect(blood.store_v2.recover_tip("/store")?, q)?
+            let use_id = res_find_def_id(mut use_cs, 7, "use_score", 32)?
+            use_cs.close()
+            let roots_q = QueryRequest { cache_dir: "/roots-cache", scope: .Roots([member_product(use_id, .Check)]), index: .BranchGreen, ..cutoff_request() }
+            let cs_roots = QuerySession.check_resident(mut state, move o_roots, roots_q)?
+            assert cs_roots.is_clean() && cs_roots.result.owner == accepted_before && !cs_roots.reader.cache.read_only
+            assert ro_dir_digest("/cache")? == cache_digest_ref
+            QuerySession.into_resident(move cs_roots, mut state)
+            assert resident_state_has_session(state)
+
+            // 16. Next valid edit reuses the clean Session, re-warms Cache, and never leaks
+            // `bad_snap` into durable K2 history.
+            let o_rec = resident_state_open_session(mut state, "/store")?
+            assert o_rec.view().fence() == accepted_before
+            let m_rec = "trait Score { fn score(x: Self) -> u64 }\nstruct Boxed { v: u64 }\nfn leaf(x: u64) -> u64 { x + 100 }\nfn use_score(b: Boxed) -> u64 { Score.score(b) + leaf(b.v) }"
+            res_stage_files(mut o_rec, [("main.blood", m_rec.clone()), ("impl.blood", impl_v1.clone())])?
+            let cs_rec = QuerySession.check_resident(mut state, move o_rec, q)?
+            assert cs_rec.is_clean()
+            QuerySession.into_resident(move cs_rec, mut state)
+            assert resident_state_has_cache(state, "/cache", .BranchGreen)
+            let hist_chk = blood.store_v2.recover_tip("/store")?
+            hist_chk.admit_history()?
+            assert hist_chk.view().version(bad_snap) is .None
+            step += 1u64
+
+            // 17. Read-only inspect at accepted head hits cache, matches `QuerySession.inspect`
+            // (`cache_dir == ""`), and leaves `/cache` untouched.
+            let dir_before = ro_dir_digest("/cache")?
+            let ro_hits = ResidentState.stats(state).cache_hits
+            let o_ro = resident_state_open_session(mut state, "/store")?
+            let cs_ro = QuerySession.inspect_resident(mut state, move o_ro, q)?
+            assert cs_ro.is_clean() && cs_ro.result.stats.producers == 0u64 && cs_ro.cache_dir == ""
+            QuerySession.into_resident(move cs_ro, mut state)
+            assert ResidentState.stats(state).cache_hits == ro_hits + 1u64
+            assert resident_state_has_session(state) && resident_state_has_cache(state, "/cache", .BranchGreen)
+            assert ro_dir_digest("/cache")? == dir_before
+
+            // Read-only inspect with a staged error leaves accepted head and `/cache` untouched and
+            // rejects the diverged Session rather than calling `checkout`. A subsequent no-edit
+            // `check_resident` must stay at `acc_ro` with zero producers, a seal hit, and untouched `/cache`.
+            let acc_ro = blood.store_v2.recover_tip("/store")?.owner()
+            let o_ro_bad = resident_state_open_session(mut state, "/store")?
+            res_stage_files(mut o_ro_bad, [("main.blood", m_rec), ("impl.blood", "impl Score for Boxed { fn score(x: Self) -> u64 { true } }")])?
+            let cs_ro_bad = QuerySession.inspect_resident(mut state, move o_ro_bad, q)?
+            assert !cs_ro_bad.is_clean()
+            assert blood.store_v2.recover_tip("/store")?.owner() == acc_ro
+            assert ro_dir_digest("/cache")? == dir_before
+            QuerySession.into_resident(move cs_ro_bad, mut state)
+            assert !resident_state_has_session(state)
+            let o_ro_chk = resident_state_open_session(mut state, "/store")?
+            assert o_ro_chk.view().fence() == acc_ro
+            let cs_rewarm = QuerySession.check_resident(mut state, move o_ro_chk, q)?
+            assert cs_rewarm.is_clean()
+            assert cs_rewarm.result.owner == acc_ro
+            assert blood.store_v2.recover_tip("/store")?.owner() == acc_ro
+            assert cs_rewarm.result.stats.producers == 0u64 && cs_rewarm.result.stats.seal_hit
+            assert ro_dir_digest("/cache")? == dir_before
+            QuerySession.into_resident(move cs_rewarm, mut state)
+            assert resident_state_has_session(state) && resident_state_has_cache(state, "/cache", .BranchGreen)
+            step += 1u64
+
+            // 18. External writer updates store + cache behind ResidentState's back.
+            let ext = blood.store_v2.recover_tip("/store")?
+            let m_ext = "trait Score { fn score(x: Self) -> u64 }\nstruct Boxed { v: u64 }\nfn leaf(x: u64) -> u64 { x + 777 }\nfn use_score(b: Boxed) -> u64 { Score.score(b) + leaf(b.v) }"
+            res_stage_files(mut ext, [("main.blood", m_ext), ("impl.blood", impl_v1.clone())])?
+            let ext_cs = QuerySession.check(move ext, q)?
+            assert ext_cs.is_clean()
+            let ext_owner = ext_cs.result.owner
+            ext_cs.close()
+
+            // 19. ResidentState detects stale anchor, clears stale caches, and falls back cleanly.
+            let sm_before = ResidentState.stats(state).session_misses
+            let cm_before = ResidentState.stats(state).cache_misses
+            let o_after = resident_state_open_session(mut state, "/store")?
+            assert o_after.owner() == ext_owner
+            assert ResidentState.stats(state).session_misses == sm_before + 1u64
+            assert resident_state_cached_count(state) == 0u64
+            let cs_after = QuerySession.check_resident(mut state, move o_after, q)?
+            assert cs_after.is_clean() && cs_after.result.owner == ext_owner
+            assert ResidentState.stats(state).cache_misses == cm_before + 1u64
+            QuerySession.into_resident(move cs_after, mut state)
+            assert resident_state_has_cache(state, "/cache", .BranchGreen)
+            step += 1u64
+
+            // 20. Post-external-write edit hits again on the freshly retained state.
+            let sh_after = ResidentState.stats(state).session_hits
+            let ch_after = ResidentState.stats(state).cache_hits
+            let o_fin = resident_state_open_session(mut state, "/store")?
+            let m_fin = "trait Score { fn score(x: Self) -> u64 }\nstruct Boxed { v: u64 }\nfn leaf(x: u64) -> u64 { x + 888 }\nfn use_score(b: Boxed) -> u64 { Score.score(b) + leaf(b.v) }"
+            res_stage_files(mut o_fin, [("main.blood", m_fin), ("impl.blood", impl_v1)])?
+            let cs_fin = QuerySession.check_resident(mut state, move o_fin, q)?
+            assert cs_fin.is_clean() && cs_fin.result.stats.rebuilds == 0u64
+            QuerySession.into_resident(move cs_fin, mut state)
+            assert ResidentState.stats(state).session_hits == sh_after + 1u64
+            assert ResidentState.stats(state).cache_hits == ch_after + 1u64
+            let _ = step
+        }
+    }
+}
+
+test "resident state: slots, opposite-kind eviction, cap, release, store-switch, FIFO, and close" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            res_init_store("/img-store", "/img-cache", IMAGE_WRITER, IMAGE_BRANCH)?
+            std.sys.Fs.make_dir_all("/img-sel-cache")?
+            res_init_store("/other-store", "/other-cache", 7, "app")?
+            let state = ResidentState.new()
+            defer ResidentState.close(mut state)
+            let src = "fn a() -> u64 { 1 }\nfn b() -> u64 { a() + 2 }"
+
+            let o0 = resident_state_open_session(mut state, "/img-store")?
+            res_stage_files(mut o0, [("main.blood", src)])?
+            let bg_q = QueryRequest { cache_dir: "/img-cache", index: .BranchGreen, ..cutoff_request() }
+            let cs0 = QuerySession.check_resident(mut state, move o0, bg_q)?
+            assert cs0.is_clean()
+            let b_id = res_find_def_id(mut cs0, IMAGE_WRITER, "b", 16)?
+            QuerySession.into_resident(move cs0, mut state)
+            assert resident_state_cached_count(state) == 1u64
+            assert resident_state_has_cache(state, "/img-cache", .BranchGreen)
+            assert !resident_state_has_cache(state, "/img-cache", .Selection)
+
+            // Separate cache_dir allows `.Selection` to coexist with `.BranchGreen`.
+            let sel_q = QueryRequest {
+                cache_dir: "/img-sel-cache",
+                index: .Selection,
+                scope: .Roots([member_product(b_id, .Check)]),
+                ..cutoff_request()
+            }
+            let o1 = resident_state_open_session(mut state, "/img-store")?
+            let cs1 = QuerySession.check_resident(mut state, move o1, sel_q)?
+            assert cs1.is_clean()
+            QuerySession.into_resident(move cs1, mut state)
+            assert resident_state_cached_count(state) == 2u64
+            assert resident_state_has_cache(state, "/img-cache", .BranchGreen)
+            assert resident_state_has_cache(state, "/img-sel-cache", .Selection)
+
+            // At the same K2 generation, both separate slots hit independently.
+            let o1b = resident_state_open_session(mut state, "/img-store")?
+            let cs1b = QuerySession.check_resident(mut state, move o1b, bg_q)?
+            assert cs1b.is_clean() && cs1b.result.stats.rebuilds == 0u64 && cs1b.result.stats.producers == 0u64
+            QuerySession.into_resident(move cs1b, mut state)
+            let o1s = resident_state_open_session(mut state, "/img-store")?
+            let cs1s = QuerySession.check_resident(mut state, move o1s, sel_q)?
+            assert cs1s.is_clean() && cs1s.result.stats.rebuilds == 0u64 && cs1s.result.stats.producers == 0u64
+            QuerySession.into_resident(move cs1s, mut state)
+            assert ResidentState.stats(state).cache_hits == 2u64
+
+            // Incremental edit hits `.BranchGreen` and updates `/img-store` to gen 2; `.Selection`
+            // (still pinned at gen 1) refreshes cleanly to match cold, then hits on repeat at gen 2.
+            let src2 = "fn a() -> u64 { 10 }\nfn b() -> u64 { a() + 20 }"
+            let o2 = resident_state_open_session(mut state, "/img-store")?
+            res_stage_files(mut o2, [("main.blood", src2)])?
+            let cs2 = QuerySession.check_resident(mut state, move o2, bg_q)?
+            assert cs2.is_clean() && cs2.result.stats.rebuilds == 0u64
+            let (bg_obs, _, _) = cs2.replay_evidence()?
+            let (bg_cold, _) = res_cold_evidence_at("/img-store", "/cold-img-bg", bg_q)?
+            assert bg_obs == bg_cold
+            QuerySession.into_resident(move cs2, mut state)
+            assert ResidentState.stats(state).cache_hits == 3u64
+
+            let o3 = resident_state_open_session(mut state, "/img-store")?
+            let cs3 = QuerySession.check_resident(mut state, move o3, sel_q)?
+            assert cs3.is_clean()
+            let (sel_obs, _, _) = cs3.replay_evidence()?
+            let (sel_cold, _) = res_cold_evidence_at("/img-store", "/cold-img-sel", sel_q)?
+            assert sel_obs == sel_cold
+            QuerySession.into_resident(move cs3, mut state)
+
+            let o3r = resident_state_open_session(mut state, "/img-store")?
+            let cs3r = QuerySession.check_resident(mut state, move o3r, sel_q)?
+            assert cs3r.is_clean() && cs3r.result.stats.rebuilds == 0u64 && cs3r.result.stats.producers == 0u64
+            QuerySession.into_resident(move cs3r, mut state)
+            assert ResidentState.stats(state).cache_hits == 4u64
+
+            // Neither a `.Cold` check nor a `.ReadOnly` inspect of the opposite `IndexKind` evicts
+            // the live retained entry for `/img-cache`.
+            let ev_pre_ro = ResidentState.stats(state).cache_evicted
+            let opp_ro_q = QueryRequest { cache_dir: "/img-cache", index: .Selection, scope: .Roots([member_product(b_id, .Check)]), ..cutoff_request() }
+            let o_opp_ro = resident_state_open_session(mut state, "/img-store")?
+            let cs_opp_ro = QuerySession.inspect_resident(mut state, move o_opp_ro, opp_ro_q)?
+            assert cs_opp_ro.is_clean() && resident_state_has_cache(state, "/img-cache", .BranchGreen)
+            assert ResidentState.stats(state).cache_evicted == ev_pre_ro
+            let (opp_owner, opp_cache) = pinned_query_into_resident(move cs_opp_ro.reader)
+            assert opp_cache is .None && opp_owner is .Some(_)
+            close_resident_opt(move opp_cache)
+            if move opp_owner is .Some(o) { assert ResidentState.put_session(mut state, move o) }
+            // Staged workspace `inspect_resident` cannot replay and leaves the retained entry in place.
+            let o_stg_ws = resident_state_open_session(mut state, "/img-store")?
+            res_stage_files(mut o_stg_ws, [("main.blood", "fn a() -> u64 { 99 }\nfn b() -> u64 { a() + 20 }")])?
+            let cs_stg_ws = QuerySession.inspect_resident(mut state, move o_stg_ws, bg_q)?
+            assert cs_stg_ws.is_clean() && resident_state_has_cache(state, "/img-cache", .BranchGreen)
+            assert ResidentState.stats(state).cache_evicted == ev_pre_ro
+            QuerySession.into_resident(move cs_stg_ws, mut state)
+            assert resident_state_has_cache(state, "/img-cache", .BranchGreen)
+            let cold_only_q = QueryRequest { cache_dir: "/img-cache", mode: .Cold, ..cutoff_request() }
+            let o_cold_only = resident_state_open_session(mut state, "/img-store")?
+            let cs_cold_only = QuerySession.check_resident(mut state, move o_cold_only, cold_only_q)?
+            assert cs_cold_only.is_clean() && resident_state_has_cache(state, "/img-cache", .BranchGreen)
+            assert ResidentState.stats(state).cache_evicted == ev_pre_ro
+            QuerySession.into_resident(move cs_cold_only, mut state)
+            assert resident_state_has_cache(state, "/img-cache", .BranchGreen)
+
+            // Taking `.Selection` on the SAME `cache_dir` as `.BranchGreen` evicts `.BranchGreen`
+            // because both kinds share `Main`/`Spare` pack paths on disk.
+            let ev_before = ResidentState.stats(state).cache_evicted
+            let same_sel_q = QueryRequest {
+                cache_dir: "/img-cache",
+                index: .Selection,
+                scope: .Roots([member_product(b_id, .Check)]),
+                ..cutoff_request()
+            }
+            let o_same = resident_state_open_session(mut state, "/img-store")?
+            let cs_same = QuerySession.check_resident(mut state, move o_same, same_sel_q)?
+            assert cs_same.is_clean()
+            assert ResidentState.stats(state).cache_evicted == ev_before + 1u64
+            QuerySession.into_resident(move cs_same, mut state)
+            assert resident_state_cached_count(state) == 2u64
+            assert resident_state_has_cache(state, "/img-cache", .Selection)
+            assert !resident_state_has_cache(state, "/img-cache", .BranchGreen)
+            assert resident_state_has_cache(state, "/img-sel-cache", .Selection)
+
+            // Non-writing `check_resident` (`(.ReadOnly, false)`: staged `.BranchGreen` `.Roots`
+            // without `borrow_dir`) does not evict an opposite-kind `.Selection` entry.
+            let ev_after_same = ResidentState.stats(state).cache_evicted
+            let ro_bg_q = QueryRequest { cache_dir: "/img-cache", index: .BranchGreen, scope: .Roots([member_product(b_id, .Check)]), ..cutoff_request() }
+            let o_ro_bg = resident_state_open_session(mut state, "/img-store")?
+            res_stage_files(mut o_ro_bg, [("main.blood", "fn a() -> u64 { 77 }\nfn b() -> u64 { a() + 20 }")])?
+            let cs_ro_bg = QuerySession.check_resident(mut state, move o_ro_bg, ro_bg_q)?
+            assert cs_ro_bg.is_clean() && resident_state_has_cache(state, "/img-cache", .Selection)
+            assert ResidentState.stats(state).cache_evicted == ev_after_same
+            QuerySession.into_resident(move cs_ro_bg, mut state)
+            assert resident_state_has_cache(state, "/img-cache", .Selection)
+
+            // Cap override trims excess LRU entries down to the `cache_evict` floor (<= cap bytes
+            // or at most one oversized entry) and subsequent hit still matches cold.
+            let pre_cap_entries: u64 = 0u64
+            let pre_cap_bytes: u64 = 0u64
+            let pre_cap_opt = resident_state_take_cache(mut state, "/img-sel-cache", .Selection)
+            assert pre_cap_opt is .Some(_)
+            if move pre_cap_opt is .Some(entry) {
+                pre_cap_entries = entry.cache.blocks.len() + entry.cache.objects.len()
+                pre_cap_bytes = entry.cache.blocks_bytes + entry.cache.objects_bytes
+                assert resident_state_put_cache(mut state, move entry)
+            }
+            assert pre_cap_entries >= 2u64 && pre_cap_bytes > 16u64
+            ResidentState.set_cache_cap_bytes(mut state, 16u64)
+            assert resident_state_cached_count(state) == 2u64
+            let peek_cap = resident_state_take_cache(mut state, "/img-sel-cache", .Selection)
+            assert peek_cap is .Some(_)
+            if move peek_cap is .Some(entry) {
+                let post_entries = entry.cache.blocks.len() + entry.cache.objects.len()
+                assert entry.cache.cache_cap_bytes == 16u64
+                assert post_entries < pre_cap_entries
+                assert entry.cache.blocks_bytes + entry.cache.objects_bytes <= 16u64 || post_entries <= 1u64
+                assert resident_state_put_cache(mut state, move entry)
+            }
+            let cap_hits = ResidentState.stats(state).cache_hits
+            let o_cap = resident_state_open_session(mut state, "/img-store")?
+            let cs_cap = QuerySession.check_resident(mut state, move o_cap, sel_q)?
+            assert cs_cap.is_clean() && ResidentState.stats(state).cache_hits == cap_hits + 1u64
+            let (cap_obs, _, _) = cs_cap.replay_evidence()?
+            assert cap_obs == sel_cold
+            QuerySession.into_resident(move cs_cap, mut state)
+
+            // `release_caches` clears caches while keeping `Session`.
+            resident_state_release_caches(mut state)
+            assert resident_state_cached_count(state) == 0u64 && resident_state_has_session(state)
+
+            // `release_for_emit` before `into_resident` retains neither and leaves stats unchanged.
+            let o4 = resident_state_open_session(mut state, "/img-store")?
+            let cs4 = QuerySession.check_resident(mut state, move o4, bg_q)?
+            assert cs4.is_clean()
+            QuerySession.into_resident(move cs4, mut state)
+            assert resident_state_cached_count(state) == 1u64
+            let o5 = resident_state_open_session(mut state, "/img-store")?
+            let cs5 = QuerySession.check_resident(mut state, move o5, bg_q)?
+            assert cs5.is_clean()
+            let stats_before_rel = ResidentState.stats(state)
+            cs5.release_for_emit()
+            QuerySession.into_resident(move cs5, mut state)
+            assert ResidentState.stats(state) == stats_before_rel
+            assert !resident_state_has_session(state) && resident_state_cached_count(state) == 0u64
+
+            // `take_session("")` misses without altering retained session or cache.
+            let o6 = resident_state_open_session(mut state, "/img-store")?
+            let cs6 = QuerySession.check_resident(mut state, move o6, bg_q)?
+            assert cs6.is_clean()
+            QuerySession.into_resident(move cs6, mut state)
+            assert ResidentState.take_session(mut state, "") is .None
+            assert resident_state_has_session(state) && resident_state_cached_count(state) == 1u64
+
+            // Rejecting a diverged same-store session preserves `store_dir` while caches remain,
+            // so a subsequent store switch still clears those caches.
+            let o_div = resident_state_open_session(mut state, "/img-store")?
+            res_stage_files(mut o_div, [("main.blood", "fn a() -> u64 { true }")])?
+            assert !ResidentState.put_session(mut state, move o_div)
+            assert !resident_state_has_session(state) && resident_state_cached_count(state) == 1u64
+            let other = resident_state_open_session(mut state, "/other-store")?
+            assert resident_state_cached_count(state) == 0u64
+
+            // `put_session` keys by `Session.dir()`, so `/other-store` cannot be taken as `/img-store`.
+            assert ResidentState.put_session(mut state, move other)
+            assert ResidentState.take_session(mut state, "/img-store") is .None
+            assert !resident_state_has_session(state)
+
+            // `MAX_RESIDENT_CACHES` FIFO eviction caps retained caches and records `cache_evicted`.
+            let fifo_state = ResidentState.new()
+            defer ResidentState.close(mut fifo_state)
+            for k in 0u64..18u64 {
+                let cdir = "/fifo-cache-$k"
+                std.sys.Fs.make_dir_all(cdir)?
+                let fk = QueryRequest { cache_dir: cdir, index: .BranchGreen, ..cutoff_request() }
+                let ok_sess = resident_state_open_session(mut fifo_state, "/img-store")?
+                let fk_cs = QuerySession.check_resident(mut fifo_state, move ok_sess, fk)?
+                assert fk_cs.is_clean()
+                QuerySession.into_resident(move fk_cs, mut fifo_state)
+            }
+            assert resident_state_cached_count(fifo_state) == MAX_RESIDENT_CACHES
+            assert ResidentState.stats(fifo_state).cache_evicted == 2u64
+
+            ResidentState.close(mut state)
+            assert !resident_state_has_session(state) && resident_state_cached_count(state) == 0u64
+        }
+    }
+}
+
+test "resident state: decoupled writes, pack tampering, stray base.ref, and append intern verify" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            res_init_store("/t-store", "/t-cache", 7, "app")?
+            std.sys.Fs.make_dir_all("/t-ext-cache")?
+            let state = ResidentState.new()
+            defer ResidentState.close(mut state)
+            let q = QueryRequest { cache_dir: "/t-cache", ..cutoff_request() }
+
+            let o0 = resident_state_open_session(mut state, "/t-store")?
+            res_stage_files(mut o0, [("main.blood", "fn f() -> u64 { 1 }")])?
+            let cs0 = QuerySession.check_resident(mut state, move o0, q)?
+            assert cs0.is_clean()
+            QuerySession.into_resident(move cs0, mut state)
+            assert resident_state_has_session(state) && resident_state_has_cache(state, "/t-cache", .BranchGreen)
+
+            // 1. Corrupt trailing byte of `memo.pack` with `HEAD` unchanged -> `verify_packs` rejects reuse.
+            let cm1 = ResidentState.stats(state).cache_misses
+            res_pack_corrupt_tail("/t-cache/memo.pack")?
+            let o1 = resident_state_open_session(mut state, "/t-store")?
+            let cs1 = QuerySession.check_resident(mut state, move o1, q)?
+            assert cs1.is_clean() && ResidentState.stats(state).cache_misses == cm1 + 1u64
+            QuerySession.into_resident(move cs1, mut state)
+            assert resident_state_has_cache(state, "/t-cache", .BranchGreen)
+
+            // 2. Delete active `intern.pack` with `HEAD` unchanged -> `verify_packs` rejects reuse.
+            let active_dir = resident_state_take_cache(mut state, "/t-cache", .BranchGreen)
+            let pdir = ""
+            if move active_dir is .Some(entry) {
+                pdir = entry.cache.pack_dir.clone()
+                assert resident_state_put_cache(mut state, move entry)
+            }
+            assert pdir.len() != 0u64
+            std.sys.Fs.remove("$pdir/intern.pack")?
+            let cm2 = ResidentState.stats(state).cache_misses
+            let o2 = resident_state_open_session(mut state, "/t-store")?
+            let cs2 = QuerySession.check_resident(mut state, move o2, q)?
+            assert cs2.is_clean() && ResidentState.stats(state).cache_misses == cm2 + 1u64
+            QuerySession.into_resident(move cs2, mut state)
+
+            // 3. Drop a stray `base.ref` when `borrowed is .None` with `HEAD` unchanged -> rejected.
+            let active_dir3 = resident_state_take_cache(mut state, "/t-cache", .BranchGreen)
+            let pdir3 = ""
+            if move active_dir3 is .Some(entry) {
+                pdir3 = entry.cache.pack_dir.clone()
+                assert resident_state_put_cache(mut state, move entry)
+            }
+            std.sys.Fs.write("$pdir3/base.ref", std.bytes.of_str("/nonexistent"))?
+            let cm3 = ResidentState.stats(state).cache_misses
+            let o3 = resident_state_open_session(mut state, "/t-store")?
+            let cs3 = QuerySession.check_resident(mut state, move o3, q)?
+            assert cs3.is_clean() && ResidentState.stats(state).cache_misses == cm3 + 1u64
+            QuerySession.into_resident(move cs3, mut state)
+
+            // 4. External writer updates ONLY cache `HEAD` (corrupting it) while K2 `HEAD` is unchanged.
+            let sh4 = ResidentState.stats(state).session_hits
+            let cm4 = ResidentState.stats(state).cache_misses
+            std.sys.Fs.write("/t-cache/HEAD", std.bytes.of_str("corrupt"))?
+            let o4 = resident_state_open_session(mut state, "/t-store")?
+            assert ResidentState.stats(state).session_hits == sh4 + 1u64
+            let cs4 = QuerySession.check_resident(mut state, move o4, q)?
+            assert cs4.is_clean() && ResidentState.stats(state).cache_misses == cm4 + 1u64
+            QuerySession.into_resident(move cs4, mut state)
+
+            // 5. `install_log` verifies `intern.pack` before appending to `memo.*` when `pending` is `.None`.
+            let pin5 = log_pin()?
+            let q5 = QueryRequest { cache_dir: "/t-append-cache", ..cutoff_request() }
+            std.sys.Fs.make_dir_all("/t-append-cache")?
+            let prod5 = member_product(blood_core.DefId { hi: 7, lo: 1 }, .Check)
+            let probe5 = blood_core.Probe { product: prod5, domain: q5.domains.check }
+            let out5 = blood_core.Output { facet: .Diagnostics, answer: .Ready([1u8]) }
+            let c5 = engine_fresh(pin5, q5)
+            let t5 = c5.ordinals.task(prod5)?
+            let f5 = stage_blob(mut c5, prod5, out5, blood_core.projection(out5), .None)?
+            replace_memo(mut c5, t5, .Some(Memo { probe: probe5, reads: [], peers: [], outputs: [f5] }))?
+            let w5 = Wave { domains: q5.domains, parameters: Map.new(), publication: .WhenClean }
+            w5.computed.insert(prod5, [out5])
+            engine_install(mut c5, q5, pin5.fence, mut w5)
+            assert c5.stats.install_fault is .None && c5.ordinals.from_ord.len() == 0u64
+            let head_before = std.sys.Fs.read("/t-append-cache/HEAD")?
+            let app_dir = c5.pack_dir.clone()
+            // Stage an updated memo with 0 new ordinals, then delete `intern.pack` right before
+            // `engine_install` so `install_log`'s `verify_ordinals` guard must reject the append.
+            let out5b = blood_core.Output { facet: .Diagnostics, answer: .Ready([2u8]) }
+            let f5b = stage_blob(mut c5, prod5, out5b, blood_core.projection(out5b), .None)?
+            replace_memo_of(mut c5, t5, prod5, .Some(Memo { probe: probe5, reads: [], peers: [], outputs: [f5b] }))?
+            let w5b = Wave { domains: q5.domains, parameters: Map.new(), publication: .WhenClean }
+            w5b.computed.insert(prod5, [out5b])
+            std.sys.Fs.remove("$app_dir/intern.pack")?
+            engine_install(mut c5, q5, pin5.fence, mut w5b)
+            assert c5.stats.install_fault is .Some(_)
+            assert std.sys.Fs.read("/t-append-cache/HEAD")? == head_before
+            assert !(std.sys.Fs.exists("$app_dir/memo.a")?)
+            c5.close()
+
+            // 6. External writer updates ONLY K2 `HEAD` (writing cache elsewhere) -> `take_session`
+            // drops the stale session AND clears retained caches, including before a store switch.
+            let ext = blood.store_v2.recover_tip("/t-store")?
+            res_stage_files(mut ext, [("main.blood", "fn f() -> u64 { 2 }")])?
+            let ext_cs = QuerySession.check(move ext, QueryRequest { cache_dir: "/t-ext-cache", ..cutoff_request() })?
+            assert ext_cs.is_clean()
+            ext_cs.close()
+            assert ResidentState.take_session(mut state, "/t-store") is .None
+            assert resident_state_cached_count(state) == 0u64
+
+            // 7. External `Session.compact` bumps `anchor.format` and retires old objects/journal
+            // while keeping the logical `fence` unchanged. `anchor_current_on_disk` must reject
+            // the stale retained session so `open_session` recovers cleanly and `prepare` succeeds.
+            let c_state = ResidentState.new()
+            defer ResidentState.close(mut c_state)
+            res_init_store("/c-store", "/c-cache", 7, "app")?
+            let cq = QueryRequest { cache_dir: "/c-cache", ..cutoff_request() }
+            let oc0 = resident_state_open_session(mut c_state, "/c-store")?
+            res_stage_files(mut oc0, [("main.blood", "fn c() -> u64 { 1 }")])?
+            let csc0 = QuerySession.check_resident(mut c_state, move oc0, cq)?
+            assert csc0.is_clean()
+            let owner_before_compact = csc0.result.owner
+            QuerySession.into_resident(move csc0, mut c_state)
+            assert resident_state_has_session(c_state) && resident_state_has_cache(c_state, "/c-cache", .BranchGreen)
+            let ext_c = blood.store_v2.recover_tip("/c-store")?
+            let cuts_c = blood.store_v2.Cuts {}
+            ext_c.compact(mut cuts_c)?
+            assert ext_c.owner() == owner_before_compact
+            let sm_c = ResidentState.stats(c_state).session_misses
+            let oc1 = resident_state_open_session(mut c_state, "/c-store")?
+            assert ResidentState.stats(c_state).session_misses == sm_c + 1u64
+            assert resident_state_cached_count(c_state) == 0u64
+            assert oc1.owner() == owner_before_compact
+            res_stage_files(mut oc1, [("main.blood", "fn c() -> u64 { 2 }")])?
+            let csc1 = QuerySession.check_resident(mut c_state, move oc1, cq)?
+            assert csc1.is_clean()
+            QuerySession.into_resident(move csc1, mut c_state)
+        }
+    }
+}
+
+test "resident state: host-FS idle cache closes OS pack mappings and lazily remaps on reuse" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Process.Test } {
+        let tmp = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
+        let root = std.os.temp_dir(if tmp.len() != 0u64 { tmp } else { "/tmp" }, "b2_resident_map")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+
+        let sdir = std.path.join(root, "store")
+        let cdir = std.path.join(root, "cache")
+        let cold_dir = std.path.join(root, "cold")
+        res_init_store(sdir, cdir, 7, "app")?
+        let state = ResidentState.new()
+        defer ResidentState.close(mut state)
+        let q = QueryRequest { cache_dir: cdir.clone(), ..cutoff_request() }
+
+        let o0 = resident_state_open_session(mut state, sdir)?
+        res_stage_files(mut o0, [("main.blood", "fn a() -> u64 { 1 }\nfn b() -> u64 { a() + 2 }")])?
+        let cs0 = QuerySession.check_resident(mut state, move o0, q)?
+        assert cs0.is_clean()
+        let _ = cs0.replay_evidence()?
+        assert pack_map_is_open(cs0.reader.cache.maps.base)
+            || pack_map_is_open(cs0.reader.cache.maps.tail)
+            || pack_map_is_open(cs0.reader.cache.ordinals.base_map)
+            || pack_map_is_open(cs0.reader.cache.ordinals.tail_map)
+        QuerySession.into_resident(move cs0, mut state)
+
+        let entry_opt = resident_state_take_cache(mut state, cdir, .BranchGreen)
+        assert entry_opt is .Some(_)
+        if move entry_opt is .Some(entry) {
+            assert entry.cache.maps.base.backing is .Closed
+            assert entry.cache.maps.tail.backing is .Closed
+            assert entry.cache.ordinals.base_map.backing is .Closed
+            assert entry.cache.ordinals.tail_map.backing is .Closed
+            assert resident_state_put_cache(mut state, move entry)
+        }
+
+        let o1 = resident_state_open_session(mut state, sdir)?
+        res_stage_files(mut o1, [("main.blood", "fn a() -> u64 { 42 }\nfn b() -> u64 { a() + 2 }")])?
+        let cs1 = QuerySession.check_resident(mut state, move o1, q)?
+        assert cs1.is_clean() && cs1.result.stats.rebuilds == 0u64 && ResidentState.stats(state).cache_hits == 1u64
+        let (obs1, _, _) = cs1.replay_evidence()?
+        let (cold_obs, _) = res_cold_evidence_at(sdir, cold_dir, q)?
+        assert obs1 == cold_obs
+        QuerySession.into_resident(move cs1, mut state)
+    }
+}
+
+priv fn resident_state_has_session(state: ResidentState) -> bool {
+    state.session is .Some(_)
+}
+
+priv fn resident_state_cached_count(state: ResidentState) -> u64 {
+    state.caches.len()
+}
+
+/// Reuses the retained `Session` for `store_dir` when still current on disk, otherwise opens a
+/// fresh session via `blood.store_v2.recover_tip`.
+priv fn resident_state_open_session(mut state: ResidentState, store_dir: str) -> blood.store_v2.Session needs { std.sys.Fs } fails { blood.store_v2.DiskFault, std.sys.IoError } {
+    if ResidentState.take_session(mut state, store_dir) is .Some(owner) {
+        return owner
+    }
+    blood.store_v2.recover_tip(store_dir)?
+}
+
+test "WhenClean observe misses do not intern unseen ordinals or evict resident state" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            res_init_store("/wc-store", "/wc-cache", 7, "app")?
+            let state = ResidentState.new()
+            defer ResidentState.close(mut state)
+            let q = QueryRequest { cache_dir: "/wc-cache", ..cutoff_request() }
+            let o0 = resident_state_open_session(mut state, "/wc-store")?
+            res_stage_files(mut o0, [("main.blood", "fn a() -> u64 { 1 }\nfn b() -> u64 { a() + 2 }")])?
+            let cs = QuerySession.check_resident(mut state, move o0, q)?
+            assert cs.is_clean() && cs.reader.wave.publication is .WhenClean && !cs.reader.cache.read_only
+            let unseen = member_product(blood_core.DefId { hi: 7, lo: 9001 }, .Contract)
+            let from_before = cs.reader.cache.ordinals.from_ord.len()
+            let rows_before = cs.reader.cache.rows.len()
+            assert cs.output(unseen, .Signature)? is .None
+            assert cs.output_digest(unseen, .Signature)? is .None
+            assert cs.accepted_dependencies(unseen)? is .None
+            assert observed_facets(mut cs.reader, unseen, false)?.len() == 0u64
+            assert (try observed_facets(mut cs.reader, unseen, true)) is .Err(.MissingMemo)
+            assert cs.reader.cache.ordinals.from_ord.len() == from_before
+            assert cs.reader.cache.rows.len() == rows_before
+            assert cs.reader.cache.ordinals.find(task_subject(unseen.subject, unseen.specialization))? == 0u32
+            QuerySession.into_resident(move cs, mut state)
+            assert resident_state_has_session(state)
+            assert resident_state_has_cache(state, "/wc-cache", .BranchGreen)
+            assert ResidentState.stats(state).cache_retained == 1u64
+            assert ResidentState.stats(state).cache_discarded == 0u64
+        }
+    }
+}
+
+test "resident cache: zero-new-ordinal first append rebinds intern tail path and stays retained" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            // 1. Direct `engine_install`: cold `.Base` -> zero-new-ordinal first `.Append`
+            //    (`tail: .None -> .Some(.Main)`) -> subsequent `.Append` with a new ordinal.
+            let pin = log_pin()?
+            let q = QueryRequest { cache_dir: "/za-cache", ..cutoff_request() }
+            std.sys.Fs.make_dir_all("/za-cache")?
+            let prod1 = member_product(blood_core.DefId { hi: 7, lo: 1 }, .Check)
+            let probe1 = blood_core.Probe { product: prod1, domain: q.domains.check }
+            // Incompressible base payload keeps both small appends under the 50% tail budget.
+            let out1 = blood_core.Output {
+                facet: .Diagnostics,
+                answer: .Ready(std.rand.stream_bytes(7, 4_096)),
+            }
+            let c = engine_fresh(pin, q)
+            defer c.close()
+            let t1 = c.ordinals.task(prod1)?
+            let f1 = stage_blob(mut c, prod1, out1, blood_core.projection(out1), .None)?
+            replace_memo(mut c, t1, .Some(Memo {
+                probe: probe1, reads: [], peers: [], outputs: [f1],
+            }))?
+            let w1 = Wave { domains: q.domains, parameters: Map.new(), publication: .WhenClean }
+            w1.computed.insert(prod1, [out1])
+            engine_install(mut c, q, pin.fence, mut w1)
+            assert c.stats.install_fault is .None && c.ordinals.from_ord.len() == 0
+            let dir = c.pack_dir.clone()
+            let base_intern = pack_path(dir, "intern", .None)
+            let tail_intern = pack_path(dir, "intern", .Some(.Main))
+            assert (c.image ?? fail NotFound {}).tail is .None
+            assert c.ordinals.base_path == base_intern && c.ordinals.path == base_intern
+            assert retained_seal_of(c, "/za-cache", pin.fence) is .Some
+            let ord_before = c.stats.work.staged_ordinal_bytes
+            let len_before = c.ordinals.prefix
+            let digest_before = c.ordinals.digest
+
+            let out1b = blood_core.Output { facet: .Diagnostics, answer: .Ready([2]) }
+            let f1b = stage_blob(mut c, prod1, out1b, blood_core.projection(out1b), .None)?
+            replace_memo_of(mut c, t1, prod1, .Some(Memo {
+                probe: probe1, reads: [], peers: [], outputs: [f1b],
+            }))?
+            assert c.ordinals.from_ord.len() == 0 && install_kind(c)? is .Append
+            let w2 = Wave { domains: q.domains, parameters: Map.new(), publication: .WhenClean }
+            w2.computed.insert(prod1, [out1b])
+            engine_install(mut c, q, pin.fence, mut w2)
+            assert c.stats.install_fault is .None
+            assert (c.image ?? fail NotFound {}).tail == .Some(.Main)
+            assert c.ordinals.base_path == base_intern && c.ordinals.path == tail_intern
+            assert c.ordinals.size == 0
+            assert c.ordinals.prefix == len_before && c.ordinals.digest == digest_before
+            assert c.stats.work.staged_ordinal_bytes == ord_before
+            assert !(std.sys.Fs.exists(tail_intern)?)
+            assert retained_seal_of(c, "/za-cache", pin.fence) is .Some
+
+            // A later `.Append` that interns a new ordinal creates `intern.a` cleanly from size 0.
+            let prod2 = member_product(blood_core.DefId { hi: 7, lo: 2 }, .Check)
+            let probe2 = blood_core.Probe { product: prod2, domain: q.domains.check }
+            let out2 = blood_core.Output { facet: .Diagnostics, answer: .Ready([3]) }
+            let t2 = c.ordinals.task(prod2)?
+            let f2 = stage_blob(mut c, prod2, out2, blood_core.projection(out2), .None)?
+            replace_memo(mut c, t2, .Some(Memo {
+                probe: probe2, reads: [], peers: [], outputs: [f2],
+            }))?
+            assert install_kind(c)? is .Append
+            let w3 = Wave { domains: q.domains, parameters: Map.new(), publication: .WhenClean }
+            w3.computed.insert(prod2, [out2])
+            engine_install(mut c, q, pin.fence, mut w3)
+            assert c.stats.install_fault is .None
+            assert c.ordinals.path == tail_intern && c.ordinals.size > 0
+            assert c.stats.work.staged_ordinal_bytes > ord_before
+            assert std.sys.Fs.exists(tail_intern)?
+            let seal3 = retained_seal_of(c, "/za-cache", pin.fence) ?? fail NotFound {}
+            let (_, reopened) = QueryIndex.open_packs(seal3, "/za-cache")?
+            defer reopened.close()
+            assert reopened.prefix == c.ordinals.prefix && reopened.digest == c.ordinals.digest
+
+            // 2. Empty 0-ordinal `.Base` still fails `seal_shape_ok` with `.Invariant`, not
+            //    `.Damaged` from calling `open_ordinals` with length 0.
+            let q_empty = QueryRequest { cache_dir: "/za-empty", ..cutoff_request() }
+            std.sys.Fs.make_dir_all("/za-empty")?
+            let ce = engine_fresh(pin, q_empty)
+            defer ce.close()
+            let we = Wave {
+                domains: q_empty.domains, parameters: Map.new(), publication: .WhenClean,
+            }
+            engine_install(mut ce, q_empty, pin.fence, mut we)
+            assert ce.stats.install_fault is .Some(.Invariant)
+
+            // 3. End-to-end `ResidentState`: editing an unreferenced sibling on a `.Selection`
+            //    cursor performs a first `.Append` with zero new ordinals,
+            //    keeps the cache retained with zero discards, and hits on the next query.
+            res_init_store("/za-store", "/za-bg", IMAGE_WRITER, IMAGE_BRANCH)?
+            std.sys.Fs.make_dir_all("/za-sel")?
+            let state = ResidentState.new()
+            defer ResidentState.close(mut state)
+            let bg_q = QueryRequest {
+                cache_dir: "/za-bg", index: .BranchGreen, ..cutoff_request()
+            }
+            let o0 = resident_state_open_session(mut state, "/za-store")?
+            res_stage_files(
+                mut o0, [("main.blood", "fn a() -> u64 { 1 }\nfn unused() -> u64 { 1 }")],
+            )?
+            let cs0 = QuerySession.check_resident(mut state, move o0, bg_q)?
+            assert cs0.is_clean()
+            let a_id = res_find_def_id(mut cs0, IMAGE_WRITER, "a", 16)?
+            QuerySession.into_resident(move cs0, mut state)
+
+            let sel_q = QueryRequest {
+                cache_dir: "/za-sel",
+                index: .Selection,
+                scope: .Roots([member_product(a_id, .Check)]),
+                ..cutoff_request()
+            }
+            let o1 = resident_state_open_session(mut state, "/za-store")?
+            let cs1 = QuerySession.check_resident(mut state, move o1, sel_q)?
+            assert cs1.is_clean() && (cs1.reader.cache.image ?? fail NotFound {}).tail is .None
+            QuerySession.into_resident(move cs1, mut state)
+
+            let o2 = resident_state_open_session(mut state, "/za-store")?
+            res_stage_files(
+                mut o2, [("main.blood", "fn a() -> u64 { 1 }\nfn unused() -> u64 { 2 }")],
+            )?
+            let cs2 = QuerySession.check_resident(mut state, move o2, sel_q)?
+            assert cs2.is_clean() && cs2.result.stats.rebuilds == 0
+            assert cs2.result.stats.producers == 0
+            assert cs2.result.stats.work.staged_ordinal_bytes == 0
+            let sel_img = cs2.reader.cache.image ?? fail NotFound {}
+            assert sel_img.tail == .Some(.Main)
+            assert cs2.reader.cache.ordinals.path == pack_path(
+                cs2.reader.cache.pack_dir, "intern", .Some(.Main),
+            )
+            QuerySession.into_resident(move cs2, mut state)
+            assert resident_state_has_cache(state, "/za-sel", .Selection)
+            assert ResidentState.stats(state).cache_discarded == 0
+
+            let hits_before = ResidentState.stats(state).cache_hits
+            let o3 = resident_state_open_session(mut state, "/za-store")?
+            let cs3 = QuerySession.check_resident(mut state, move o3, sel_q)?
+            assert cs3.is_clean() && cs3.result.stats.producers == 0
+            QuerySession.into_resident(move cs3, mut state)
+            assert ResidentState.stats(state).cache_hits == hits_before + 1
+            assert ResidentState.stats(state).cache_discarded == 0
+        }
+    }
+}
+
+test "replace_memo_of keeps row memos and packed leaf bytes in ascending phase order" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let pin = log_pin()?
+        let q = QueryRequest { cache_dir: "/memo-order-cache", ..cutoff_request() }
+        let def = blood_core.DefId { hi: 9, lo: 1 }
+        let p_contract = member_product(def, .Contract)
+        let p_access = member_product(def, .Access)
+        let p_check = member_product(def, .Check)
+        let pr_contract = blood_core.Probe { product: p_contract, domain: q.domains.contract }
+        let pr_access = blood_core.Probe { product: p_access, domain: q.domains.access }
+        let pr_check = blood_core.Probe { product: p_check, domain: q.domains.check }
+        let alt_domain = blood_core.DomainDigest {
+            policy: blood_core.input_digest(b"memo-order-alt-domain"),
+            ..q.domains.contract
+        }
+        let pr_contract_alt = blood_core.Probe { product: p_contract, domain: alt_domain }
+        assert pr_contract_alt != pr_contract
+
+        let cold = engine_fresh(pin, q)
+        defer cold.close()
+        let tc = cold.ordinals.task(p_contract)?
+        let ta = cold.ordinals.task(p_access)?
+        let tk = cold.ordinals.task(p_check)?
+        replace_memo_of(mut cold, tc, p_contract, .Some(Memo {
+            rank: 1, probe: pr_contract, reads: [], peers: [], outputs: [],
+        }))?
+        replace_memo_of(mut cold, ta, p_access, .Some(Memo {
+            rank: 2, probe: pr_access, reads: [], peers: [], outputs: [],
+        }))?
+        replace_memo_of(mut cold, tk, p_check, .Some(Memo {
+            rank: 3, probe: pr_check, reads: [], peers: [], outputs: [],
+        }))?
+        assert cold.rows.len() == 1
+        let row_zero: Vec<u64> = [0]
+        let want_bytes = pack_rows_at(cold.rows.view_of(), row_zero.view_of())
+
+        // Insert out of phase order (Check, Contract, Access) and verify canonical order.
+        let warm = engine_fresh(pin, q)
+        defer warm.close()
+        let wk = warm.ordinals.task(p_check)?
+        let wc = warm.ordinals.task(p_contract)?
+        let wa = warm.ordinals.task(p_access)?
+        assert wc == tc && wa == ta && wk == tk
+        replace_memo_of(mut warm, wk, p_check, .Some(Memo {
+            rank: 3, probe: pr_check, reads: [], peers: [], outputs: [],
+        }))?
+        replace_memo_of(mut warm, wc, p_contract, .Some(Memo {
+            rank: 1, probe: pr_contract, reads: [], peers: [], outputs: [],
+        }))?
+        replace_memo_of(mut warm, wa, p_access, .Some(Memo {
+            rank: 2, probe: pr_access, reads: [], peers: [], outputs: [],
+        }))?
+        assert warm.rows.len() == 1 && warm.rows[0].memos.len() == 3
+        assert warm.rows[0].memos[0].probe.product.phase is .Contract
+        assert warm.rows[0].memos[1].probe.product.phase is .Access
+        assert warm.rows[0].memos[2].probe.product.phase is .Check
+        assert pack_rows_at(warm.rows.view_of(), row_zero.view_of()) == want_bytes
+
+        // Replace the leading phase (including a domain change), then restore it.
+        replace_memo_of(mut warm, wc, p_contract, .Some(Memo {
+            rank: 1, probe: pr_contract_alt, reads: [], peers: [], outputs: [],
+        }))?
+        assert warm.rows[0].memos.len() == 3
+        assert warm.rows[0].memos[0].probe == pr_contract_alt
+        assert warm.rows[0].memos[1].probe.product.phase is .Access
+        assert warm.rows[0].memos[2].probe.product.phase is .Check
+        assert pack_rows_at(warm.rows.view_of(), row_zero.view_of()) != want_bytes
+
+        replace_memo(mut warm, wc, .Some(Memo {
+            rank: 1, probe: pr_contract, reads: [], peers: [], outputs: [],
+        }))?
+        assert pack_rows_at(warm.rows.view_of(), row_zero.view_of()) == want_bytes
+
+        // Delete the middle phase and re-insert it; order and packed bytes stay identical.
+        replace_memo_of(mut warm, wa, p_access, .None)?
+        assert warm.rows[0].memos.len() == 2
+        assert warm.rows[0].memos[0].probe.product.phase is .Contract
+        assert warm.rows[0].memos[1].probe.product.phase is .Check
+        replace_memo_of(mut warm, wa, p_access, .Some(Memo {
+            rank: 2, probe: pr_access, reads: [], peers: [], outputs: [],
+        }))?
+        let restored = pack_rows_at(warm.rows.view_of(), row_zero.view_of())
+        assert restored == want_bytes
+
+        let decoded = unpack_rows(restored.view_of(), 4096)?
+        assert decoded.len() == 1 && decoded[0].memos.len() == 3
+        assert decoded[0].memos[0].probe.product.phase is .Contract
+        assert decoded[0].memos[1].probe.product.phase is .Access
+        assert decoded[0].memos[2].probe.product.phase is .Check
+    }
+}
+
+test "resident state: take_session matches std_backing_dir and closes on mismatch" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            res_init_store("/store", "/cache", 7, "app")?
+            let state = ResidentState.new()
+            defer ResidentState.close(mut state)
+
+            // Empty string normalizes to `.None` on both `recover_tip` and `take_session`.
+            let bk_blank = blood.store_v2.StdBacking.new(.Some(""))
+            let bk_empty = blood.store_v2.StdBacking.empty()
+            let bk1 = blood.store_v2.StdBacking.new(.Some("/sys1"))
+            let bk2 = blood.store_v2.StdBacking.new(.Some("/sys2"))
+            let s0 = blood.store_v2.recover_tip("/store", bk_blank)?
+            assert ResidentState.put_session(mut state, move s0)
+            let .Some(s0_hit) = ResidentState.take_session(mut state, "/store", bk_empty) else {
+                assert false; return
+            }
+            assert s0_hit.std_backing_dir() is .None
+            assert ResidentState.put_session(mut state, move s0_hit)
+            assert ResidentState.take_session(mut state, "/store", bk_blank) is .Some(_)
+
+            // Matching `std_backing_dir` hits; mismatched `std_backing_dir` misses and closes
+            // before probing `HEAD` on disk.
+            let s1 = blood.store_v2.recover_tip("/store", bk1)?
+            assert ResidentState.put_session(mut state, move s1)
+            let .Some(s1_hit) = ResidentState.take_session(mut state, "/store", bk1)
+                else { assert false; return }
+            assert s1_hit.std_backing_dir() == .Some("/sys1")
+            assert ResidentState.put_session(mut state, move s1_hit)
+            let hits_before = state.stats.session_hits
+            let misses_before = state.stats.session_misses
+            assert ResidentState.take_session(mut state, "/store", bk2) is .None
+            assert state.store_dir == "" && state.session is .None && state.caches.len() == 0u64
+            assert state.stats.session_hits == hits_before
+            assert state.stats.session_misses == misses_before + 1u64
+
+            // `BackingVerify.Audit` closes and misses even when `dir` matches so callers reopen
+            // through `recover_tip` and run the locked audit.
+            let s1_a = blood.store_v2.recover_tip("/store", bk1)?
+            assert ResidentState.put_session(mut state, move s1_a)
+            let bk1_audit = blood.store_v2.StdBacking.new(.Some("/sys1"), .Audit)
+            assert ResidentState.take_session(mut state, "/store", bk1_audit) is .None
+            assert state.store_dir == "" && state.session is .None && state.caches.len() == 0u64
+            assert state.stats.session_misses == misses_before + 2u64
+        }
+    }
+}

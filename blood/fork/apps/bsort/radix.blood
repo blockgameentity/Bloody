@@ -1,0 +1,315 @@
+/// The same primary key for indexing, run sorting and the merge tournament. Different
+/// words *prove* the order. Equal words prove exact equality only when `rdx_key_exact`
+/// holds (`no_nul` with low byte 0 for byte keys, numeric bit-0 inexact flag 0, or
+/// month keys); otherwise equal words are tie-broken or refined against the original
+/// bytes, secondary keys and GNU's last resort.
+namespace bsort
+
+priv const RDX_PAR_MIN: u64 = 32_768
+/// Minimum input bytes per parallel radix lane; two lanes are required to fork.
+priv const RDX_PAR_LANE_BYTES: u64 = RDX_PAR_MIN * 4
+priv const RDX_LEAF: u64 = 32
+/// Slightly larger leaf threshold for pure `u64`-key insertion sort inside `rdx_msd` /
+/// `rdx_level`, avoiding an extra 1 KiB histogram pass on 33..48-element numeric buckets
+/// while keeping `RDX_LEAF = 32` for slice-comparator refinement.
+priv const RDX_KEY_LEAF: u64 = 24u64
+priv const RDX_KEY_RADIX16: u64 = 64u64
+priv const RDX_KEY_RADIX64: u64 = 256u64
+priv const RDX_KEY_RADIX2048: u64 = 4096u64
+priv const RDX_KEY_WIDE: u64 = 12_288u64
+priv const RDX_WIDE_BITS: u64 = 15u64
+priv const RDX_POW10_4: [u64; 5] = [10_000u64, 1_000u64, 100u64, 10u64, 1u64]
+priv const RDX_HUM_MID: u64 = 0x0400_0000_0000_0000u64
+priv const RDX_SIGN: u64 = 0x8000_0000_0000_0000
+
+@inline
+priv fn rdx_blank() -> LineRec {
+    LineRec { key: 0, off: 0, len: 0 }
+}
+
+@inline
+priv fn rdx_min(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// A resolved radix key. The whole-line case skips even the field scanner, and a
+/// `-t, -k2,2` field needs just two delimiter searches.
+/// `no_nul` is true only after every indexed record is proved free of `0x00` bytes
+/// (always true in `-z` mode), making zero-padded byte prefixes injective whenever
+/// the low byte of the un-reversed word is `0x00`.
+@derive(Copy)
+priv struct Primary {
+    priv index: u64,
+    priv spec: KeySpec,
+    priv whole: bool,
+    priv sep: Option<u8>,
+    priv sep_field: bool,
+    priv plain: bool,
+    priv no_nul: bool = false,
+    priv all_le8: bool = false,
+    priv tie_month: bool = false,
+    priv seed: u64,
+}
+
+priv fn rdx_primary(opts: Options) -> Primary {
+    rdx_plan(opts, 0)
+}
+
+priv fn rdx_plan(opts: Options, index: u64) -> Primary {
+    let whole = opts.keys.len() == 0
+    let spec = if whole {
+        KeySpec { start_field: 1, start_char: 0, end_field: 0, end_char: 0, flags: opts.global }
+    } else { opts.keys[index] }
+    Primary {
+        index: index,
+        spec: spec,
+        whole: whole,
+        sep: opts.sep,
+        sep_field: key_simple_sep_field(spec, opts.sep),
+        plain: whole && types_is_plain_byte(spec.flags),
+        no_nul: false,
+        seed: opts.random_seed,
+    }
+}
+
+/// A validated input needs no radix sort. Keep that proof explicit so emission
+/// can stream directly or walk records in reverse without building an index.
+priv enum SortedRun {
+    Input,
+    Reversed { workers: u64 },
+    Indexed { stripes: Vec<Stripe> },
+}
+
+/// Probes four sample rows to jump past a shared 16- or 24-byte prefix in one pass,
+/// verifying intermediate 8-byte words against `rows[0]` while extracting the word at `target`.
+/// Returns `(skip, 0, 0)` on any mismatch or boundary limit (leaving `min_k == max_k` for fallback).
+@overflow(wrap)
+priv fn rdx_repack_plain_jump(data: [u8], mut rows: [LineRec], skip: u64, rev_mask: u64) -> (u64, u64, u64) {
+    let n: u64 = rows.len()
+    let dn: u64 = data.len()
+    if n < 4096u64 || skip != 8u64 || dn < 32u64 { return (skip, 0u64, 0u64) }
+    let r0: LineRec = rows[0u64]
+    let o0: u64 = r0.off.to_u64()
+    let l0: u64 = r0.len.to_u64()
+    let safe16: u64 = dn - 16u64
+    if l0 < 16u64 || o0 > safe16 { return (skip, 0u64, 0u64) }
+    let ref1: u64 = std.bytes.load_u64_le(data, o0 + 8u64)
+    let idxs: [u64; 3] = [n >> 2u64, n >> 1u64, n - 1u64]
+    for s in 0u64..3u64 {
+        let rs: LineRec = rows[idxs[s]]
+        let os: u64 = rs.off.to_u64()
+        if rs.len.to_u64() < 16u64 || os > safe16 || std.bytes.load_u64_le(data, os + 8u64) != ref1 {
+            return (skip, 0u64, 0u64)
+        }
+    }
+    let safe24: u64 = dn - 24u64
+    let safe32: u64 = dn - 32u64
+    let target: u64 = 16u64
+    let ref2: u64 = 0u64
+    if l0 >= 24u64 && o0 <= safe24 {
+        ref2 = std.bytes.load_u64_le(data, o0 + 16u64)
+        let ok2: bool = for s in 0u64..3u64 {
+            let rs: LineRec = rows[idxs[s]]
+            let os: u64 = rs.off.to_u64()
+            if rs.len.to_u64() < 24u64 || os > safe24 || std.bytes.load_u64_le(data, os + 16u64) != ref2 {
+                break false
+            }
+        } else { true }
+        if ok2 { target = 24u64 }
+    }
+    let min_k: u64 = std.u64.MAX
+    let max_k: u64 = 0u64
+    let safe_next: u64 = if target == 24u64 { safe32 } else { safe24 }
+    let need_full: u64 = target + 8u64
+    for i in 0u64..n {
+        let r: LineRec = rows[i]
+        let off: u64 = r.off.to_u64()
+        let len: u64 = r.len.to_u64()
+        if len < target || off > safe16 || std.bytes.load_u64_le(data, off + 8u64) != ref1 {
+            return (skip, 0u64, 0u64)
+        }
+        if target == 24u64 && (off > safe24 || std.bytes.load_u64_le(data, off + 16u64) != ref2) {
+            return (skip, 0u64, 0u64)
+        }
+        let raw: u64 = if off <= safe_next {
+            if len >= need_full { std.bytes.load_u64_be(data, off + target) }
+            else if len > target { std.bytes.load_u64_be(data, off + target) & (std.u64.MAX << ((need_full - len) * 8u64)) }
+            else { 0u64 }
+        } else { rdx_repack_plain_one(data, off, len, target) }
+        let k: u64 = raw ^ rev_mask
+        rows[i].key = k
+        if k < min_k { min_k = k }
+        if k > max_k { max_k = k }
+    }
+    (need_full, min_k, max_k)
+}
+
+/// Returns `true` iff every record in `rows` has `len <= 8` (rejects immediately when `rows[0..16]` contains a longer record).
+@overflow(wrap)
+priv fn rdx_all_le8(rows: [LineRec]) -> bool {
+    let n: u64 = rows.len()
+    let probe: u64 = if n < 16u64 { n } else { 16u64 }
+    for i in 0u64..probe {
+        if rows[i].len > 8u32 { return false }
+    }
+    for i in probe..n {
+        if rows[i].len > 8u32 { return false }
+    }
+    true
+}
+
+priv fn rdx_single(data: [u8], plan: Primary, opts: Options, move single: Stripe) -> SortedRun {
+    let eff = plan
+    eff.no_nul = !single.has_nul
+    let intact_le8: bool = eff.plain && eff.no_nul && single.rows.len() >= 256u64 && rdx_all_le8(single.rows.view_of())
+    eff.all_le8 = intact_le8
+    single.all_le8 = false
+    let n: u64 = single.rows.len()
+    single.ends = [0u64, n]
+    if n >= 2u64 {
+        let unstable: bool = !opts.stable && (!opts.unique || eff.plain)
+        let skip: u64 = 8u64
+        let min_k: u64 = single.min
+        let max_k: u64 = single.max
+        if unstable && eff.plain && !intact_le8 && min_k == max_k && !rdx_key_exact(min_k, eff) && n >= 4096u64 {
+            let rev_mask: u64 = if eff.spec.flags.reverse { std.u64.MAX } else { 0u64 }
+            let (jumped, jmin, jmax) = rdx_repack_plain_jump(data, mut single.rows.view_of_mut(), skip, rev_mask)
+            if jumped > skip { skip = jumped; min_k = jmin; max_k = jmax }
+            while skip < 64u64 && min_k == max_k && !rdx_key_exact(min_k, eff) {
+                let st: RepackStats = rdx_repack_plain_word(data, mut single.rows.view_of_mut(), skip, rev_mask)
+                min_k = st.min_k
+                max_k = st.max_k
+                skip += 8u64
+            }
+        }
+        if unstable && min_k < max_k && n >= 4096u64 && n < std.u32.MAX.to_u64() {
+            let ends: [u64; 257] = [0u64; 257]
+            let shift: u64 = rdx_shift(min_k, max_k)
+            if rdx_inplace_part_u32(mut single.rows.view_of_mut(), mut ends, min_k, shift) {
+                rdx_buckets(data, eff, opts, skip, ends, mut single.rows)
+                single.ends = [0u64, single.rows.len()]
+                single.all_le8 = intact_le8 && skip == 8u64
+                return .Indexed { stripes: [move single] }
+            }
+        }
+        let scratch = Vec.filled(n, rdx_blank())
+        let filter_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        {
+            let rows = single.rows.slice_mut(0, n)
+            let tmp = scratch.slice_mut(0, n)
+            if min_k <= max_k {
+                rdx_msd_minmax(mut rows, mut tmp, min_k, max_k)
+            } else {
+                rdx_msd(mut rows, mut tmp, false)
+            }
+            if !opts.unique && !(intact_le8 && skip == 8u64) {
+                rdx_ties(data, mut rows, mut tmp, eff, opts, skip, mut filter_buf)
+            }
+        }
+        if opts.unique {
+            let kept: u64 = rdx_unique(data, mut single.rows.view_of_mut(), mut scratch.view_of_mut(), eff, opts, skip, mut filter_buf)
+            single.rows.truncate(kept)
+            single.ends = [0u64, kept]
+        }
+    }
+    single.all_le8 = intact_le8
+    .Indexed { stripes: [move single] }
+}
+
+/// Returns `true` when `rdx_sort_bounded` may replace exact pre-counting with
+/// `rdx_estimate_lines`: only under the default buffer budget (`opts.buffer_size == 0`)
+/// when `data_len` itself fits both `max_rows` and `work_cap / 33`, so worst-case
+/// row count cannot exceed `max_rows` and index allocation stays inside the active run window.
+@inline
+priv fn rdx_can_skip_count(data_len: u64, opts: Options, max_rows: u64, work_cap: u64) -> bool {
+    opts.buffer_size == 0u64 && data_len <= max_rows && data_len <= work_cap / 33u64
+}
+
+/// Sorts `data` unless indexing would exceed `max_rows`, returning `None` before
+/// allocating the index. Exact pre-counting is skipped only when `rdx_can_skip_count`
+/// holds. Plain byte runs already in target or opposite order skip indexing and radix
+/// sorting completely.
+priv fn rdx_sort_bounded(data: [u8], opts: Options, workers: u64, max_rows: u64, work_cap: u64 = EXT_PAR_SPILL_MIN) -> Option<SortedRun> needs { std.tasks.Tasks } {
+    if data.len == 0 { return .Some(.Input) }
+    let plan = rdx_primary(opts)
+    if plan.whole && plan.spec.flags.mode is .Month && !opts.stable && !opts.unique {
+        plan.tie_month = true
+    }
+    let delim = types_delim(opts)
+    let w = rdx_min(workers, data.len() / RDX_PAR_LANE_BYTES)
+    let first = if w > 1 { rdx_find_byte_par(data, delim, w) } else { std.bytes.find_byte(data, 0, data.len, delim) }
+    if first >= data.len - 1 {
+        return if opts.buffer_size != 0 && 1 > max_rows { .None } else { .Some(.Input) }
+    }
+    let rev = opts.global.reverse
+    let skip_count: bool = rdx_can_skip_count(data.len, opts, max_rows, work_cap)
+    if w <= 1 {
+        if plan.plain {
+            let one: [u64; 2] = [0u64, data.len]
+            let (ord, n_ord) = rdx_check_plain_all(data, one, delim, first, rev, opts.unique)
+            if ord { return if opts.buffer_size != 0 && n_ord > max_rows { .None } else { .Some(.Input) } }
+            let (inv, n_inv) = rdx_check_plain_all(data, one, delim, first, !rev, opts.unique)
+            if inv { return if opts.buffer_size != 0 && n_inv > max_rows { .None } else { .Some(.Reversed { workers: 1 }) } }
+        }
+        let n: u64 = if skip_count {
+            rdx_estimate_lines(data, delim)
+        } else {
+            let exact: u64 = rdx_count(data, delim)
+            if exact > max_rows { return .None }
+            exact
+        }
+        let single = rdx_index_counted(data, 0, data.len, delim, plan, n)
+        return .Some(rdx_single(data, plan, opts, move single))
+    }
+    let cuts = rdx_split(data, delim, w, first)
+    if plan.plain {
+        let (ord, n_ord) = rdx_check_plain_all(data, cuts.view_of(), delim, first, rev, opts.unique)
+        if ord { return if opts.buffer_size != 0 && n_ord > max_rows { .None } else { .Some(.Input) } }
+        let (inv, n_inv) = rdx_check_plain_all(data, cuts.view_of(), delim, first, !rev, opts.unique)
+        if inv { return if opts.buffer_size != 0 && n_inv > max_rows { .None } else { .Some(.Reversed { workers: w }) } }
+    }
+    let parts: Vec<Stripe> = rdx_empty_stripes(w)
+    if !skip_count {
+        let counts: Vec<u64> = Vec.filled(w, 0)
+        std.tasks.par_for_chunks_mut<u64>(mut counts.view_of_mut(), 1, |i: u64, mut slot: [u64]| -> () {
+            slot[0] = rdx_count(data[cuts[i]..cuts[i + 1]], delim)
+        })
+        let total: u64 = 0
+        for i in 0..w { total += counts[i] }
+        if total > max_rows { return .None }
+        std.tasks.par_for_chunks_mut<Stripe>(mut parts.view_of_mut(), 1, |i: u64, mut tile: [Stripe]| -> () {
+            tile[0] = rdx_index_counted(data, cuts[i], cuts[i + 1], delim, plan, counts[i])
+        })
+    } else {
+        std.tasks.par_for_chunks_mut<Stripe>(mut parts.view_of_mut(), 1, |i: u64, mut tile: [Stripe]| -> () {
+            tile[0] = rdx_index_counted(data, cuts[i], cuts[i + 1], delim, plan, rdx_estimate_lines(data[cuts[i]..cuts[i + 1]], delim))
+        })
+    }
+    let all_no_nul: bool = for i in 0..w {
+        if parts[i].has_nul {
+            break false
+        }
+    } else { true }
+    plan.no_nul = all_no_nul
+    if plan.plain && all_no_nul {
+        let ok: bool = for i in 0..w { if !rdx_all_le8(parts[i].rows.view_of()) { break false } } else { true }
+        plan.all_le8 = ok
+    }
+    let skip = rdx_common(data, plan, mut parts.view_of_mut())
+    if skip != 8u64 { plan.all_le8 = false }
+    let par_unstable: bool = !opts.stable && (!opts.unique || plan.plain)
+    let stripes = rdx_transpose_balance(rdx_transpose(move parts, par_unstable), w)
+    let keep_le8: bool = plan.all_le8
+    std.tasks.par_for_chunks_mut<Stripe>(mut stripes.view_of_mut(), 1, |_i: u64, mut tile: [Stripe]| -> () {
+        rdx_finish(data, plan, opts, skip, mut tile[0])
+        tile[0].all_le8 = keep_le8
+    })
+    .Some(.Indexed { stripes: move stripes })
+}
+
+priv fn rdx_sort(data: [u8], opts: Options, workers: u64, work_cap: u64 = EXT_PAR_SPILL_MIN) -> SortedRun needs { std.tasks.Tasks } {
+    match rdx_sort_bounded(data, opts, workers, std.u64.MAX, work_cap) {
+        .Some(run) => run,
+        .None => .Indexed { stripes: [] },
+    }
+}

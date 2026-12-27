@@ -1,0 +1,696 @@
+/// 16-voice (configurable `1..=32`) polyphonic virtual-analog synthesizer ([[AnalogPolySynth]],
+/// [[AnalogPolyVoice]]) with zero heap allocations on all per-sample, per-block, and note control
+/// hot paths:
+/// - Dual anti-aliased PolyBLEP oscillators (reusing [[OscShape]], [[PolyBlepOsc]], and
+///   [[poly_blep]] from `dsp/osc.blood`) with `1..=8` unison detuned stacks and stereo spread.
+/// - Optional `-1` or `-2` octave sub-oscillator plus white/pink noise generator.
+/// - Deterministic seeded per-voice analog component drift (static cutoff/pitch/pan tolerances plus
+///   slow 3-pole 1/f-like pitch and cutoff wander).
+/// - Stereo CS-80 style resonant [[CytomicSvf]] HPF into 2x oversampled 4-pole nonlinear
+///   [[Ladder2x]] LPF (keyboard tracking, velocity-to-cutoff, drive, zipper-free control ramps).
+/// - Dual exponential ADSR envelopes (amplitude and assignable filter/pitch) and 2 per-voice LFOs
+///   (free or key-synced: sine, triangle, sample-and-hold) routed to pitch, PWM, and cutoff.
+/// - Pre-allocated pool with quietest-releasing / oldest-voice stealing and click-free 3 ms
+///   exponential crossfade tail on voice steal (zero-alloc [[Ladder2x.new_at_sr]] reset).
+///
+/// Preset constructors (`moog_lead_or_bass`, `cs80_brass_pad`, `juno_strings`, `horror_drone`) and
+/// [[AnalogPatch]] live in `dsp/analog_presets.blood`.
+namespace audio
+
+/// Default voice count for [[AnalogPolySynth.new]].
+pub const ANALOG_DEFAULT_VOICES: u64 = 16
+/// Maximum voice count accepted by [[AnalogPolySynth.with_config]].
+pub const ANALOG_MAX_VOICES: u64 = 32
+priv const ANALOG_CTL_QUANTUM: u32 = 32u32
+priv const ANALOG_UNISON_MAX: u64 = 8
+
+/// One stereo voice of [[AnalogPolySynth]]. Omits `Copy` because it embeds two [[Ladder2x]]
+/// filters; construct pools with [[new_analog_pool]] and borrow via `mut` or view.
+pub struct AnalogPolyVoice {
+    active: bool
+    gate: bool
+    note_seq: u64
+    note_midi: f32
+    priv match_midi: f32
+    vel: f32
+    cur_oct: f32
+    target_oct: f32
+    glide_c: f32
+    osc1: [PolyBlepOsc; 8]
+    osc2: [PolyBlepOsc; 8]
+    sub: PolyBlepOsc
+    pink: PinkNoise
+    rng: u64
+    drift_s0: f32
+    drift_s1: f32
+    drift_s2: f32
+    pitch_tol_cents: f32
+    cutoff_tol_oct: f32
+    pan_base: f32
+    amp_env: AdsrEnv
+    mod_env: AdsrEnv
+    lfo1: AnalogLfo
+    lfo2: AnalogLfo
+    hpf_l: CytomicSvf
+    hpf_r: CytomicSvf
+    hpf_on: bool
+    lpf_l: Ladder2x
+    lpf_r: Ladder2x
+    ctl_rem: u32
+    last_l: f32
+    last_r: f32
+    steal_l: f32
+    steal_r: f32
+    steal_decay: f32
+}
+
+/// Creates one idle [[AnalogPolyVoice]] seeded deterministically from `seed` for `sr_hz`.
+pub fn AnalogPolyVoice.new(sr_hz: f32, seed: u64) -> AnalogPolyVoice {
+    let sr = sanitize_sample_rate(sr_hz)
+    let rng = seed
+    let o1: [PolyBlepOsc; 8] = [PolyBlepOsc {}; 8]
+    let o2: [PolyBlepOsc; 8] = [PolyBlepOsc {}; 8]
+    for i in 0..ANALOG_UNISON_MAX {
+        o1[i] = PolyBlepOsc.new(rng_u01(mut rng))
+        o2[i] = PolyBlepOsc.new(rng_u01(mut rng))
+    }
+    let sub_p = rng_u01(mut rng)
+    let p_tol = rng_bipolar(mut rng) * 1.6
+    let c_tol = rng_bipolar(mut rng) * 0.045
+    let pan_b = rng_bipolar(mut rng)
+    let l1_p = rng_u01(mut rng)
+    let l2_p = rng_u01(mut rng)
+    let l1_h = rng_bipolar(mut rng)
+    let l2_h = rng_bipolar(mut rng)
+    AnalogPolyVoice {
+        active: false
+        gate: false
+        note_seq: 0
+        note_midi: 60.0
+        match_midi: 60.0
+        vel: 0.0
+        cur_oct: std.f32.log2(261.6256)
+        target_oct: std.f32.log2(261.6256)
+        glide_c: 1.0
+        osc1: o1
+        osc2: o2
+        sub: PolyBlepOsc.new(sub_p)
+        pink: PinkNoise {}
+        rng
+        drift_s0: 0.0
+        drift_s1: 0.0
+        drift_s2: 0.0
+        pitch_tol_cents: p_tol
+        cutoff_tol_oct: c_tol
+        pan_base: pan_b
+        amp_env: AdsrEnv {}
+        mod_env: AdsrEnv {}
+        lfo1: AnalogLfo { phase: l1_p, hold: l1_h }
+        lfo2: AnalogLfo { phase: l2_p, hold: l2_h }
+        hpf_l: CytomicSvf.new_at_sr(20.0, 0.707, sr)
+        hpf_r: CytomicSvf.new_at_sr(20.0, 0.707, sr)
+        hpf_on: false
+        lpf_l: Ladder2x.new_at_sr(1200.0, 0.25, 1.35, sr)
+        lpf_r: Ladder2x.new_at_sr(1200.0, 0.25, 1.35, sr)
+        ctl_rem: 0u32
+        last_l: 0.0
+        last_r: 0.0
+        steal_l: 0.0
+        steal_r: 0.0
+        steal_decay: fast_exp(-1.0 / (0.003 * sr))
+    }
+}
+
+/// Allocates a fixed pool of `count` pre-allocated [[AnalogPolyVoice]] slots via a push loop
+/// (matching [[new_pluck_pool]] for non-`Copy` voices).
+pub fn new_analog_pool(count: u64, sr_hz: f32, seed: u64) -> Vec<AnalogPolyVoice> {
+    let sr = sanitize_sample_rate(sr_hz)
+    let out: Vec<AnalogPolyVoice> = Vec.with_capacity(count)
+    for i in 0..count {
+        let v_seed = hash_event_seed(seed, 0xA4A1u32, i.to_u32())
+        out.push(AnalogPolyVoice.new(sr, v_seed))
+    }
+    out
+}
+
+/// Advances the 3-pole slow analog drift generator at control rate and returns `(pitch_cents, cutoff_oct)`.
+priv fn ap_step_drift(mut v: AnalogPolyVoice, drift_amt: f32, drift_cents: f32) -> (f32, f32) {
+    let d = finite_clamp_f32(drift_amt, 0.0, 1.0, 0.35)
+    let dc = finite_clamp_f32(drift_cents, 0.0, 25.0, 5.5)
+    let n0 = rng_bipolar(mut v.rng)
+    let n1 = rng_bipolar(mut v.rng)
+    let n2 = rng_bipolar(mut v.rng)
+    // Three incommensurate 1-pole rates updated every 32 samples (~1.5 kHz at 48 kHz).
+    v.drift_s0 = denorm_guard(v.drift_s0 + 0.00035 * (n0 - v.drift_s0))
+    v.drift_s1 = denorm_guard(v.drift_s1 + 0.00140 * (n1 - v.drift_s1))
+    v.drift_s2 = denorm_guard(v.drift_s2 + 0.00520 * (n2 - v.drift_s2))
+    let walk = clamp_f32((v.drift_s0 * 28.0 + v.drift_s1 * 14.0 + v.drift_s2 * 6.5), -1.2, 1.2)
+    let p_cents = (v.pitch_tol_cents + walk * dc) * d
+    let c_oct = (v.cutoff_tol_oct + v.drift_s0 * 1.4) * d
+    (p_cents, c_oct)
+}
+
+priv fn ap_compute_cutoffs(
+    v: AnalogPolyVoice,
+    p: AnalogPatch,
+    mod_val: f32,
+    lfo_cut_oct: f32,
+    mod_wheel: f32,
+    drift_oct: f32,
+    sr: f32,
+) -> (f32, f32, f32, f32, bool) {
+    let base_lpf = finite_clamp_f32(p.lpf_cutoff_hz, 20.0, 18000.0, 1200.0)
+    let kt = finite_clamp_f32(p.lpf_keytrack, 0.0, 1.0, 0.45)
+    let key_oct = (v.note_midi - 60.0) * (1.0 / 12.0) * kt
+    let vel_oct = v.vel * finite_clamp_f32(p.lpf_vel_oct, 0.0, 6.0, 1.0)
+    let env_oct = mod_val * finite_clamp_f32(p.lpf_env_oct, -6.0, 8.0, 2.0)
+    let mw_oct = mod_wheel * finite_clamp_f32(p.mod_wheel_cutoff_oct, -4.0, 4.0, 0.6)
+    let max_fc = clamp_f32(sr * 0.42, 40.0, 19000.0)
+    let lpf_fc = clamp_f32(base_lpf * fast_exp2(key_oct + vel_oct + env_oct + lfo_cut_oct + mw_oct + drift_oct), 18.0, max_fc)
+    let lpf_res = finite_clamp_f32(p.lpf_res, 0.0, 1.0, 0.25)
+    let lpf_drv = finite_clamp_f32(p.lpf_drive, 0.5, 4.0, 1.35)
+
+    let base_hpf = finite_clamp_f32(p.hpf_cutoff_hz, 0.0, 16000.0, 0.0)
+    let hpf_on = base_hpf > 20.0
+    let hpf_env = mod_val * finite_clamp_f32(p.hpf_env_oct, -6.0, 6.0, 0.0)
+    let hpf_fc = if hpf_on { clamp_f32(base_hpf * fast_exp2(hpf_env + drift_oct * 0.5), 18.0, max_fc * 0.85) } else { 20.0 }
+    (lpf_fc, lpf_res, lpf_drv, hpf_fc, hpf_on)
+}
+
+fn AnalogPolyVoice.trigger(
+    mut v: AnalogPolyVoice,
+    p: AnalogPatch,
+    freq_hz: f32,
+    vel: f32,
+    seq: u64,
+    start_oct: f32,
+    use_glide: bool,
+    mod_wheel: f32,
+    sr: f32,
+) {
+    // Preserve any finite decaying de-click tail; if active, add the current output into it
+    // before resetting the Ladder2x filters.
+    let tail_l = finite_f32_or_zero(v.steal_l)
+    let tail_r = finite_f32_or_zero(v.steal_r)
+    if v.active {
+        v.steal_l = clamp_f32(tail_l + finite_f32_or_zero(v.last_l), -2.0, 2.0)
+        v.steal_r = clamp_f32(tail_r + finite_f32_or_zero(v.last_r), -2.0, 2.0)
+    } else {
+        v.steal_l = clamp_f32(tail_l, -2.0, 2.0)
+        v.steal_r = clamp_f32(tail_r, -2.0, 2.0)
+    }
+    v.last_l = 0.0
+    v.last_r = 0.0
+    v.active = true
+    v.gate = true
+    v.note_seq = seq
+    v.note_midi = ap_hz_to_midi(freq_hz)
+    v.match_midi = ap_match_midi(freq_hz)
+    v.vel = clamp_f32(vel, 0.0, 1.25)
+
+    let tgt_oct = std.f32.log2(freq_hz)
+    let gm = finite_clamp_f32(p.glide_ms, 0.0, 8000.0, 0.0)
+    if use_glide && gm > 0.5 {
+        v.cur_oct = start_oct
+        v.glide_c = tau_ms_coeff(gm / LN_100_F32, sr)
+    } else {
+        v.cur_oct = tgt_oct
+        v.glide_c = 1.0
+    }
+    v.target_oct = tgt_oct
+
+    // Randomize initial phases subtly when analog drift is active so stacked voices do not stack-peak.
+    let drift = finite_clamp_f32(p.drift, 0.0, 1.0, 0.35)
+    let rng = v.rng
+    let uni = clamp_u64_unison(p.unison)
+    for i in 0..uni {
+        let ph1 = if drift > 0.02 || uni > 1 { rng_u01(mut rng) } else { 0.0 }
+        let ph2 = if drift > 0.02 || uni > 1 { rng_u01(mut rng) } else { 0.37 }
+        v.osc1[i] = PolyBlepOsc.new(ph1)
+        v.osc2[i] = PolyBlepOsc.new(ph2)
+    }
+    v.sub = PolyBlepOsc.new(if drift > 0.02 { rng_u01(mut rng) * 0.25 } else { 0.0 })
+    v.lfo1.on_note(p.lfo1_sync, p.lfo1_delay_ms, sr, mut rng)
+    v.lfo2.on_note(p.lfo2_sync, 0.0, sr, mut rng)
+    v.rng = rng
+
+    v.amp_env.set_rates(p.amp_attack_ms, p.amp_decay_ms, p.amp_sustain, p.amp_release_ms, sr)
+    v.mod_env.set_rates(p.mod_attack_ms, p.mod_decay_ms, p.mod_sustain, p.mod_release_ms, sr)
+    v.amp_env.gate_on(true)
+    v.mod_env.gate_on(true)
+
+    let (lpf_fc, lpf_res, lpf_drv, hpf_fc, hpf_on) = ap_compute_cutoffs(v, p, 0.0, 0.0, mod_wheel, v.cutoff_tol_oct * drift, sr)
+    let spread_r = 1.0 + 0.014 * drift
+    let hpf_q = 0.707 + 7.5 * finite_clamp_f32(p.hpf_res, 0.0, 0.95, 0.0) * finite_clamp_f32(p.hpf_res, 0.0, 0.95, 0.0)
+    v.hpf_on = hpf_on
+    v.hpf_l = CytomicSvf.new_at_sr(hpf_fc, hpf_q, sr)
+    v.hpf_r = CytomicSvf.new_at_sr(hpf_fc * spread_r, hpf_q, sr)
+    v.lpf_l = Ladder2x.new_at_sr(lpf_fc, lpf_res, lpf_drv, sr)
+    v.lpf_r = Ladder2x.new_at_sr(lpf_fc * spread_r, lpf_res, lpf_drv, sr)
+    v.ctl_rem = ANALOG_CTL_QUANTUM
+}
+
+@inline
+priv fn clamp_u64_unison(u: u8) -> u64 {
+    if u <= 1u8 { 1 } else if u >= 8u8 { 8 } else { u.to_u64() }
+}
+
+fn AnalogPolyVoice.step(mut v: AnalogPolyVoice, p: AnalogPatch, mod_wheel: f32, bend_st: f32, sr: f32) -> (f32, f32) {
+    let has_steal = v.steal_l.abs() + v.steal_r.abs() > 1.0e-6
+    if !v.active && !has_steal {
+        v.steal_l = 0.0
+        v.steal_r = 0.0
+        return (0.0, 0.0)
+    }
+
+    let sl: f32 = 0.0
+    let sr_tail: f32 = 0.0
+    if has_steal {
+        sl = v.steal_l
+        sr_tail = v.steal_r
+        v.steal_l = denorm_guard(v.steal_l * v.steal_decay)
+        v.steal_r = denorm_guard(v.steal_r * v.steal_decay)
+    } else {
+        v.steal_l = 0.0
+        v.steal_r = 0.0
+    }
+    if !v.active {
+        return (sl, sr_tail)
+    }
+
+    let amp = v.amp_env.step()
+    let m_env = v.mod_env.step()
+    if v.amp_env.stage == AdsrStage.Idle {
+        v.active = false
+        v.gate = false
+        v.last_l = 0.0
+        v.last_r = 0.0
+        return (sl, sr_tail)
+    }
+
+    let rng = v.rng
+    let l1 = v.lfo1.step(p.lfo1_shape, p.lfo1_rate_hz, sr, mut rng)
+    let l2 = v.lfo2.step(p.lfo2_shape, p.lfo2_rate_hz, sr, mut rng)
+    v.rng = rng
+
+    let mw_vib = mod_wheel * finite_clamp_f32(p.mod_wheel_pitch_cents, 0.0, 200.0, 24.0)
+    let lfo_cents = l1 * (finite_clamp_f32(p.lfo1_pitch_cents, -200.0, 200.0, 0.0) + mw_vib)
+        + l2 * finite_clamp_f32(p.lfo2_pitch_cents, -200.0, 200.0, 0.0)
+    let lfo_pwm = l1 * finite_clamp_f32(p.lfo1_pwm, -0.45, 0.45, 0.0) + l2 * finite_clamp_f32(p.lfo2_pwm, -0.45, 0.45, 0.0)
+    let lfo_cut = l1 * finite_clamp_f32(p.lfo1_cutoff_oct, -4.0, 4.0, 0.0) + l2 * finite_clamp_f32(p.lfo2_cutoff_oct, -4.0, 4.0, 0.0)
+
+    let drift = finite_clamp_f32(p.drift, 0.0, 1.0, 0.35)
+    let drift_cents = finite_clamp_f32(p.drift_cents, 0.0, 25.0, 5.5)
+    if v.ctl_rem == 0u32 {
+        v.ctl_rem = ANALOG_CTL_QUANTUM
+        let (_, d_oct) = ap_step_drift(mut v, drift, drift_cents)
+        let (lpf_fc, lpf_res, lpf_drv, hpf_fc, hpf_on) = ap_compute_cutoffs(v, p, m_env, lfo_cut, mod_wheel, d_oct, sr)
+        let spread_r = 1.0 + 0.014 * drift
+        let was_hpf_on = v.hpf_on
+        v.hpf_on = hpf_on
+        if hpf_on {
+            let hr = finite_clamp_f32(p.hpf_res, 0.0, 0.95, 0.0)
+            let hpf_q = 0.707 + 7.5 * hr * hr
+            if !was_hpf_on {
+                v.hpf_l = CytomicSvf.new_at_sr(hpf_fc, hpf_q, sr)
+                v.hpf_r = CytomicSvf.new_at_sr(hpf_fc * spread_r, hpf_q, sr)
+            } else {
+                v.hpf_l.set_params_at_sr(hpf_fc, hpf_q, sr)
+                v.hpf_r.set_params_at_sr(hpf_fc * spread_r, hpf_q, sr)
+            }
+        }
+        v.lpf_l.set_params_smooth_at_sr(lpf_fc, lpf_res, lpf_drv, ANALOG_CTL_QUANTUM, sr)
+        v.lpf_r.set_params_smooth_at_sr(lpf_fc * spread_r, lpf_res, lpf_drv, ANALOG_CTL_QUANTUM, sr)
+        v.lpf_l.flush_denorm()
+        v.lpf_r.flush_denorm()
+        v.hpf_l.flush_denorm()
+        v.hpf_r.flush_denorm()
+    }
+    v.ctl_rem -= 1u32
+
+    let walk = clamp_f32((v.drift_s0 * 28.0 + v.drift_s1 * 14.0 + v.drift_s2 * 6.5), -1.2, 1.2)
+    let p_drift_cents = (v.pitch_tol_cents + walk * drift_cents) * drift
+    v.cur_oct = v.cur_oct + v.glide_c * (v.target_oct - v.cur_oct)
+    let pitch_st = bend_st + m_env * finite_clamp_f32(p.mod_pitch_st, -24.0, 24.0, 0.0) + (lfo_cents + p_drift_cents) * 0.01
+    let base_dt = fast_exp2(v.cur_oct + pitch_st * (1.0 / 12.0)) / sr
+
+    let o1_mul = fast_exp2((finite_clamp_f32(p.osc1_semi, -36.0, 36.0, 0.0) + finite_clamp_f32(p.osc1_detune, -100.0, 100.0, 0.0) * 0.01) * (1.0 / 12.0))
+    let o2_mul = fast_exp2((finite_clamp_f32(p.osc2_semi, -36.0, 36.0, 0.0) + finite_clamp_f32(p.osc2_detune, -100.0, 100.0, 0.0) * 0.01) * (1.0 / 12.0))
+    let o1_lvl = finite_clamp_f32(p.osc1_level, 0.0, 1.5, 0.65)
+    let o2_lvl = finite_clamp_f32(p.osc2_level, 0.0, 1.5, 0.50)
+    let pw1 = clamp_f32(finite_clamp_f32(p.osc1_pw, 0.05, 0.95, 0.5) + lfo_pwm, 0.05, 0.95)
+    let pw2 = clamp_f32(finite_clamp_f32(p.osc2_pw, 0.05, 0.95, 0.5) - lfo_pwm * 0.75, 0.05, 0.95)
+
+    let uni = clamp_u64_unison(p.unison)
+    let sum_l: f32 = 0.0
+    let sum_r: f32 = 0.0
+    if uni == 1 {
+        let s1 = if o1_lvl > 1.0e-4 { ap_osc_step_dt(mut v.osc1[0], p.osc1_shape, base_dt * o1_mul, pw1) * o1_lvl } else { 0.0 }
+        let s2 = if o2_lvl > 1.0e-4 { ap_osc_step_dt(mut v.osc2[0], p.osc2_shape, base_dt * o2_mul, pw2) * o2_lvl } else { 0.0 }
+        sum_l = s1 + s2
+        sum_r = sum_l
+    } else {
+        let u_det = finite_clamp_f32(p.unison_detune, 0.0, 80.0, 10.0) * (1.0 / 1200.0) * 0.6931472
+        let u_sp = finite_clamp_f32(p.unison_spread, 0.0, 1.0, 0.65)
+        let inv_span = 2.0 / (uni - 1).to_f32()
+        let norm = 1.0 / std.f32.sqrt(uni.to_f32())
+        for i in 0..uni {
+            let pos = i.to_f32() * inv_span - 1.0
+            let curve = pos * (0.45 + 0.55 * pos.abs())
+            let ratio = 1.0 + curve * u_det
+            let s1 = if o1_lvl > 1.0e-4 { ap_osc_step_dt(mut v.osc1[i], p.osc1_shape, base_dt * o1_mul * ratio, pw1) * o1_lvl } else { 0.0 }
+            let s2 = if o2_lvl > 1.0e-4 { ap_osc_step_dt(mut v.osc2[i], p.osc2_shape, base_dt * o2_mul * ratio, pw2) * o2_lvl } else { 0.0 }
+            let s = (s1 + s2) * norm
+            let pan_i = pos * u_sp
+            let wl = 0.5 - 0.5 * pan_i
+            let wr = 0.5 + 0.5 * pan_i
+            sum_l += s * (wl * SQRT2_F32)
+            sum_r += s * (wr * SQRT2_F32)
+        }
+    }
+
+    let sub_lvl = finite_clamp_f32(p.sub_level, 0.0, 1.5, 0.0)
+    if p.sub_oct > 0u8 && sub_lvl > 1.0e-4 {
+        let sub_mul: f32 = if p.sub_oct == 1u8 { 0.5 } else { 0.25 }
+        let sub_s = ap_osc_step_dt(mut v.sub, p.sub_shape, base_dt * sub_mul, 0.5) * sub_lvl
+        sum_l += sub_s
+        sum_r += sub_s
+    }
+
+    let n_lvl = finite_clamp_f32(p.noise_level, 0.0, 1.0, 0.0)
+    if n_lvl > 1.0e-4 {
+        let n_rng = v.rng
+        let w = rng_bipolar(mut n_rng)
+        v.rng = n_rng
+        let pk_mix = finite_clamp_f32(p.noise_pink, 0.0, 1.0, 0.6)
+        let n = (w * (1.0 - pk_mix) + v.pink.step(w) * pk_mix) * n_lvl
+        sum_l += n
+        sum_r += n
+    }
+
+    if v.hpf_on {
+        sum_l = v.hpf_l.step(SvfMode.HighPass, sum_l)
+        sum_r = v.hpf_r.step(SvfMode.HighPass, sum_r)
+    }
+    let fl = v.lpf_l.step(sum_l)
+    let fr = v.lpf_r.step(sum_r)
+
+    let vs = finite_clamp_f32(p.vel_amp, 0.0, 1.0, 0.7)
+    let v_gain = (1.0 - vs) + vs * v.vel
+    let gain = amp * v_gain * finite_clamp_f32(p.gain, 0.0, 2.0, 0.36)
+    let (pl, pr) = equal_power_pan(v.pan_base * finite_clamp_f32(p.pan_spread, 0.0, 1.0, 0.3))
+    let ol = fl * gain * pl
+    let or_s = fr * gain * pr
+    v.last_l = ol
+    v.last_r = or_s
+    (ol + sl, or_s + sr_tail)
+}
+
+/// Pre-allocated polyphonic virtual-analog synthesizer (default 16 voices, up to 32).
+pub struct AnalogPolySynth {
+    patch: AnalogPatch
+    voices: Vec<AnalogPolyVoice>
+    max_voices: u64
+    sr: f32
+    seed: u64
+    seq: u64
+    mod_wheel: f32
+    pitch_bend_st: f32
+    last_note_oct: f32
+    has_last_note: bool
+}
+
+/// Creates a 16-voice 48 kHz [[AnalogPolySynth]] loaded with `patch` and seeded deterministically.
+pub fn AnalogPolySynth.new(patch: AnalogPatch, seed: u64) -> AnalogPolySynth {
+    AnalogPolySynth.with_config(patch, ANALOG_DEFAULT_VOICES, SR_F32, seed)
+}
+
+/// Creates an [[AnalogPolySynth]] with `max_voices` (clamped to `1..=32`; `0` selects `16`),
+/// `sr_hz` (non-positive or non-finite falls back to `SR_F32`), and deterministic `seed`.
+pub fn AnalogPolySynth.with_config(patch: AnalogPatch, max_voices: u64, sr_hz: f32, seed: u64) -> AnalogPolySynth {
+    let n = if max_voices == 0 {
+        ANALOG_DEFAULT_VOICES
+    } else if max_voices > ANALOG_MAX_VOICES {
+        ANALOG_MAX_VOICES
+    } else {
+        max_voices
+    }
+    let sr = sanitize_sample_rate(sr_hz)
+    AnalogPolySynth {
+        patch: patch.clone()
+        voices: new_analog_pool(n, sr, seed)
+        max_voices: n
+        sr
+        seed
+        seq: 0
+        mod_wheel: 0.0
+        pitch_bend_st: 0.0
+        last_note_oct: std.f32.log2(261.6256)
+        has_last_note: false
+    }
+}
+
+/// Replaces the active patch (borrows `patch`; zero heap allocations) and updates active envelope
+/// rates smoothly for subsequent samples.
+pub fn AnalogPolySynth.set_patch(mut s: AnalogPolySynth, patch: AnalogPatch) {
+    s.patch = patch.clone()
+    let sr = s.sr
+    for i in 0..s.max_voices {
+        if s.voices[i].active {
+            s.voices[i].amp_env.set_rates(s.patch.amp_attack_ms, s.patch.amp_decay_ms, s.patch.amp_sustain, s.patch.amp_release_ms, sr)
+            s.voices[i].mod_env.set_rates(s.patch.mod_attack_ms, s.patch.mod_decay_ms, s.patch.mod_sustain, s.patch.mod_release_ms, sr)
+            s.voices[i].ctl_rem = 0u32
+        }
+    }
+}
+
+/// Updates the sample rate in Hz (non-positive or non-finite falls back to `SR_F32`).
+pub fn AnalogPolySynth.set_sample_rate(mut s: AnalogPolySynth, sr_hz: f32) {
+    let old_sr = s.sr
+    let sr = sanitize_sample_rate(sr_hz)
+    s.sr = sr
+    let sd = fast_exp(-1.0 / (0.003 * sr))
+    let gm = finite_clamp_f32(s.patch.glide_ms, 0.0, 8000.0, 0.0)
+    let glide_c = if gm > 0.5 { tau_ms_coeff(gm / LN_100_F32, sr) } else { 1.0 }
+    let dm1 = finite_clamp_f32(s.patch.lfo1_delay_ms, 0.0, 4000.0, 0.0)
+    let lfo1_inc = if dm1 > 0.5 { 1.0 / (dm1 * 0.001 * sr) } else { 0.0 }
+    let sr_ratio = if old_sr > 0.0 && std.f32.is_finite(old_sr) { old_sr / sr } else { 1.0 }
+    for i in 0..s.max_voices {
+        s.voices[i].steal_decay = sd
+        if s.voices[i].active {
+            s.voices[i].amp_env.set_rates(s.patch.amp_attack_ms, s.patch.amp_decay_ms, s.patch.amp_sustain, s.patch.amp_release_ms, sr)
+            s.voices[i].mod_env.set_rates(s.patch.mod_attack_ms, s.patch.mod_decay_ms, s.patch.mod_sustain, s.patch.mod_release_ms, sr)
+            if s.voices[i].glide_c < 1.0 {
+                s.voices[i].glide_c = glide_c
+            }
+            if s.voices[i].lfo1.delay_inc > 0.0 {
+                s.voices[i].lfo1.delay_inc = lfo1_inc
+                if lfo1_inc == 0.0 { s.voices[i].lfo1.delay_env = 1.0 }
+            }
+            if s.voices[i].lfo2.delay_inc > 0.0 {
+                s.voices[i].lfo2.delay_inc = s.voices[i].lfo2.delay_inc * sr_ratio
+            }
+            s.voices[i].ctl_rem = 0u32
+        }
+    }
+}
+
+/// Picks a voice slot: first zero-tail inactive, else quietest fading inactive,
+/// else quietest releasing, else oldest active.
+priv fn pick_analog_voice(voices: [AnalogPolyVoice]) -> u64 {
+    let n = voices.len
+    if n == 0 { return 0 }
+    let has_tail = false
+    let best_tail: u64 = 0
+    let quietest_tail: f32 = 1.0e9
+    let has_rel = false
+    let best_rel: u64 = 0
+    let quietest: f32 = 1.0e9
+    let oldest_idx: u64 = 0
+    let oldest_seq: u64 = std.u64.MAX
+    for i in 0..n {
+        if !voices[i].active {
+            let tail = finite_f32_or_zero(voices[i].steal_l).abs() + finite_f32_or_zero(voices[i].steal_r).abs()
+            if tail == 0.0 { return i }
+            if !has_tail || tail < quietest_tail {
+                has_tail = true
+                quietest_tail = tail
+                best_tail = i
+            }
+        } else {
+            if !voices[i].gate {
+                if !has_rel || voices[i].amp_env.value < quietest {
+                    has_rel = true
+                    quietest = voices[i].amp_env.value
+                    best_rel = i
+                }
+            }
+            if voices[i].note_seq < oldest_seq {
+                oldest_seq = voices[i].note_seq
+                oldest_idx = i
+            }
+        }
+    }
+    if has_tail { best_tail } else if has_rel { best_rel } else { oldest_idx }
+}
+
+/// Triggers a note at `freq_hz` Hz with linear velocity `vel` (`[0.0, 1.25]`). Non-finite or
+/// non-positive `freq_hz` / `vel` values are ignored.
+pub fn AnalogPolySynth.note_on(mut s: AnalogPolySynth, freq_hz: f32, vel: f32) {
+    if !std.f32.is_finite(freq_hz) || !(freq_hz > 0.0) { return }
+    if !std.f32.is_finite(vel) || !(vel > 0.0) { return }
+    let hz = clamp_f32(freq_hz, 8.0, s.sr * 0.45)
+    let idx = pick_analog_voice(s.voices.view_of())
+    s.seq += 1
+    let seq = s.seq
+    let start_oct = s.last_note_oct
+    let use_glide = s.has_last_note
+    s.voices[idx].trigger(s.patch, hz, vel, seq, start_oct, use_glide, s.mod_wheel, s.sr)
+    s.voices[idx].match_midi = ap_match_midi(freq_hz)
+    s.last_note_oct = std.f32.log2(hz)
+    s.has_last_note = true
+}
+
+/// Triggers a note at fractional MIDI note number `midi` (`69.0 = A4 = 440 Hz`).
+pub fn AnalogPolySynth.note_on_midi(mut s: AnalogPolySynth, midi: f32, vel: f32) {
+    if !std.f32.is_finite(midi) { return }
+    s.note_on(midi_to_hz(clamp_f32(midi, -12.0, 140.0)), vel)
+}
+
+/// Converts `freq_hz` to a rate-independent MIDI identity for note-off matching, keeping only the
+/// `8.0` Hz floor so sample-rate changes and frequencies above 48 kHz stay distinct and finite.
+@inline
+priv fn ap_match_midi(freq_hz: f32) -> f32 {
+    69.0 + 12.0 * std.f32.log2(clamp_f32(freq_hz, 8.0, std.f32.MAX) * (1.0 / 440.0))
+}
+
+priv fn AnalogPolySynth.release_near_midi(mut s: AnalogPolySynth, target: f32) {
+    for i in 0..s.max_voices {
+        if s.voices[i].active && s.voices[i].gate && (s.voices[i].match_midi - target).abs() <= 0.15 {
+            s.voices[i].gate = false
+            s.voices[i].amp_env.gate_off()
+            s.voices[i].mod_env.gate_off()
+        }
+    }
+}
+
+/// Releases all gated voices whose trigger-time pitch is within `0.15` semitones of `freq_hz`,
+/// matched rate-independently (above the `8.0` Hz floor) across sample-rate changes while keeping
+/// `note_midi` clamped for filter keytracking.
+pub fn AnalogPolySynth.note_off(mut s: AnalogPolySynth, freq_hz: f32) {
+    if !std.f32.is_finite(freq_hz) || !(freq_hz > 0.0) { return }
+    let target_midi = ap_match_midi(freq_hz)
+    s.release_near_midi(target_midi)
+}
+
+/// Releases all gated voices matching fractional MIDI note `midi` (within `0.15` semitones),
+/// clamping `midi` to `[-12.0, 140.0]` like [[AnalogPolySynth.note_on_midi]] and matching
+/// rate-independently against trigger-time pitch while keeping `note_midi` clamped for keytracking.
+pub fn AnalogPolySynth.note_off_midi(mut s: AnalogPolySynth, midi: f32) {
+    if !std.f32.is_finite(midi) { return }
+    let target = ap_match_midi(midi_to_hz(clamp_f32(midi, -12.0, 140.0)))
+    s.release_near_midi(target)
+}
+
+/// Releases every currently gated voice so it decays cleanly along its release envelope.
+pub fn AnalogPolySynth.all_notes_off(mut s: AnalogPolySynth) {
+    for i in 0..s.max_voices {
+        if s.voices[i].active && s.voices[i].gate {
+            s.voices[i].gate = false
+            s.voices[i].amp_env.gate_off()
+            s.voices[i].mod_env.gate_off()
+        }
+    }
+}
+
+/// Immediately silences all voices and restores deterministic per-voice state from `seed`.
+pub fn AnalogPolySynth.reset(mut s: AnalogPolySynth) {
+    for i in 0..s.max_voices {
+        let v_seed = hash_event_seed(s.seed, 0xA4A1u32, i.to_u32())
+        s.voices[i] = AnalogPolyVoice.new(s.sr, v_seed)
+    }
+    s.seq = 0
+    s.has_last_note = false
+}
+
+/// Number of voices currently sounding (gated or releasing).
+pub fn AnalogPolySynth.active_voices(s: AnalogPolySynth) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.max_voices {
+        if s.voices[i].active { n += 1 }
+    }
+    n
+}
+
+/// Sets the modulation wheel amount (`[0.0, 1.0]`). Non-finite values default to `0.0`.
+pub fn AnalogPolySynth.set_mod_wheel(mut s: AnalogPolySynth, amount: f32) {
+    s.mod_wheel = finite_clamp_f32(amount, 0.0, 1.0, 0.0)
+}
+
+/// Sets pitch bend in semitones (`[-24.0, 24.0]`). Non-finite values default to `0.0`.
+pub fn AnalogPolySynth.set_pitch_bend(mut s: AnalogPolySynth, semitones: f32) {
+    s.pitch_bend_st = finite_clamp_f32(semitones, -24.0, 24.0, 0.0)
+}
+
+/// Steps all active voices by one sample and returns their stereo sum `(left, right)`.
+pub fn AnalogPolySynth.step_stereo(mut s: AnalogPolySynth) -> (f32, f32) {
+    let sum_l: f32 = 0.0
+    let sum_r: f32 = 0.0
+    let mw = s.mod_wheel
+    let pb = s.pitch_bend_st
+    let sr = s.sr
+    for i in 0..s.max_voices {
+        if s.voices[i].active || s.voices[i].steal_l != 0.0 || s.voices[i].steal_r != 0.0 {
+            let (vl, vr) = s.voices[i].step(s.patch, mw, pb, sr)
+            sum_l += vl
+            sum_r += vr
+        }
+    }
+    (sum_l, sum_r)
+}
+
+/// Renders `frames` stereo frames (clamped to `out_lr.len / 2`) and adds them into the interleaved
+/// stereo slice `out_lr` (`[L0, R0, L1, R1, ...]`) with zero heap allocations.
+pub fn AnalogPolySynth.render_stereo_add(mut s: AnalogPolySynth, mut out_lr: [f32], frames: u64) {
+    let cap = out_lr.len / 2
+    let n = if frames < cap { frames } else { cap }
+    if n == 0u64 { return }
+    let mv = s.max_voices
+    let live: [u64; 32] = [0u64; 32]
+    let n_live: u64 = 0u64
+    let scan_n = if mv <= ANALOG_MAX_VOICES { mv } else { ANALOG_MAX_VOICES }
+    for vi in 0..scan_n {
+        if s.voices[vi].active || s.voices[vi].steal_l != 0.0 || s.voices[vi].steal_r != 0.0 {
+            live[n_live] = vi
+            n_live += 1u64
+        }
+    }
+    if mv <= ANALOG_MAX_VOICES {
+        if n_live == 0u64 { return }
+        let mw = s.mod_wheel
+        let pb = s.pitch_bend_st
+        let sr = s.sr
+        for i in 0..n {
+            let sum_l: f32 = 0.0
+            let sum_r: f32 = 0.0
+            for li in 0..n_live {
+                let vi = live[li]
+                if s.voices[vi].active || s.voices[vi].steal_l != 0.0 || s.voices[vi].steal_r != 0.0 {
+                    let (vl, vr) = s.voices[vi].step(s.patch, mw, pb, sr)
+                    sum_l += vl
+                    sum_r += vr
+                }
+            }
+            let idx = i * 2
+            out_lr[idx] = out_lr[idx] + sum_l
+            out_lr[idx + 1] = out_lr[idx + 1] + sum_r
+        }
+        return
+    }
+    for i in 0..n {
+        let (vl, vr) = s.step_stereo()
+        let idx = i * 2
+        out_lr[idx] = out_lr[idx] + vl
+        out_lr[idx + 1] = out_lr[idx + 1] + vr
+    }
+}

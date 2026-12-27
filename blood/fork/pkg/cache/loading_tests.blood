@@ -1,0 +1,2467 @@
+/// Unit, concurrency, SWR, cancellation, eviction, slot-conservation, service-effect,
+/// non-Clone value, zero-allocation budget, and seeded property tests for `cache.Loading<K, V, E>`.
+namespace cache
+
+// Shared types, services, and constants
+@derive(Copy)
+priv struct LoadError { priv code: u64 }
+
+@derive(Copy)
+priv enum LoadReply { Value(u64), Failed(u64) }
+
+@derive(Eq, Show, Copy)
+priv enum Outcome { Value(u64), Failed(u64), Cancelled }
+
+@derive(Copy)
+priv enum GateState { Closed, Open }
+
+@derive(Copy)
+priv enum WaitMetric { Refreshers, Coalesced, LoadsOk, LoadsErr }
+
+@derive(Copy)
+priv enum CloseMode { Open, CloseTwice }
+
+/// Non-`Clone`, `Portable + Shareable`, `Discard` payload (contains `Atomic<u64>`).
+priv struct NonClonePayload { priv id: std.sync.Atomic<u64> }
+
+priv struct GatePair { priv started: std.sync.WaitFlag, priv release: std.sync.WaitFlag }
+
+@derive(Copy)
+priv enum RefresherRig.Mode { Succeed, Fail }
+
+priv struct RefresherRig {
+    priv clock: std.sync.Atomic<u64>,
+    priv next_val: std.sync.Atomic<u64>,
+    priv fail_flag: std.sync.Atomic<u64>,
+    priv load_count: std.sync.Atomic<u64>,
+    priv started: std.sync.WaitFlag,
+    priv gate: std.sync.WaitFlag,
+}
+
+priv struct WeightedRefresherRig {
+    priv clock_ns: u64,
+    priv next_val: u64,
+    priv next_weight: u64,
+    priv done: std.sync.WaitFlag,
+}
+
+@derive(Copy)
+priv struct CancelledOps { priv misses: u64, priv invalidated: bool, priv closed: bool, priv lookup: Outcome }
+
+@derive(Copy)
+priv struct InPlaceErrorCheck {
+    priv is_lru_tail: bool,
+    priv seq_changed: bool,
+    priv live_pending: u64,
+    priv deadline: Option<u64>,
+}
+
+@derive(Copy)
+priv struct IndexKeyInfo { priv slot: u32, priv arena_slot: u32, priv seg: u8, priv weight: u64 }
+
+@derive(Eq, Ord, Copy)
+priv enum ExtendedTime { Finite(u64), Inf }
+
+/// Last successful load `(value, loaded_at)` and last failure `(code, failed_at)` for one key.
+@derive(Copy)
+priv struct RefLoadSlot {
+    priv ok: Option<(u64, u64)> = .None,
+    priv err: Option<(u64, u64)> = .None,
+}
+
+@derive(Copy)
+priv struct RefStats {
+    priv hits_fresh: u64 = 0,
+    priv hits_stale: u64 = 0,
+    priv hits_negative: u64 = 0,
+    priv misses: u64 = 0,
+    priv loads_ok: u64 = 0,
+    priv loads_err: u64 = 0,
+}
+
+priv service Loader { fn fetch(key: u64) -> u64 fails { LoadError } }
+
+priv layer Loader.Mul10: Loader {
+    fn fetch(key: u64) -> u64 fails { LoadError } {
+        if key == 999 { fail LoadError { code: 404 } }
+        key * 10
+    }
+}
+
+priv const FLAG_TIMEOUT_NS: u64 = 5_000_000_000
+priv const POLL_TRIES: u64 = 500
+priv const POLL_METRIC_NS: u64 = 5_000_000
+priv const POLL_ATOMIC_NS: u64 = 10_000_000
+
+priv const INVALID_CONFIG_CASES: [(str, u64, u64); 3] = [
+    ("both bounds zero", 0, 0),
+    ("max_entries above MAX_ENTRIES", MAX_ENTRIES + 1, 0),
+    ("max_entries at u64.MAX with weight", std.u64.MAX, 16),
+]
+
+priv const NOOP_REFRESHER_CASES: [(str, u64, Option<u64>, CloseMode); 3] = [
+    ("refresh_queue zero", 50, .Some(0), .Open),
+    ("stale_ns zero", 0, .None, .Open),
+    ("closed twice", 50, .None, .CloseTwice),
+]
+
+priv const TTL_BASIC_STEPS: [(str, str, u64, u64, u64); 3] = [
+    ("initial miss", "a", 10, 42, 42),
+    ("last fresh tick", "a", 109, 99, 42),
+    ("exact expiry reloads", "a", 110, 99, 99),
+]
+
+priv const TTL_ZERO_STEPS: [(str, str, u64, u64, u64); 3] = [
+    ("first uncached load", "z", 5, 1, 1),
+    ("same-tick reload", "z", 5, 2, 2),
+    ("u64.MAX reload", "z", std.u64.MAX, 3, 3),
+]
+
+priv const TTL_MAX_STEPS: [(str, str, u64, u64, u64); 4] = [
+    ("insert at zero", "k0", 0, 10, 10),
+    ("fresh at MAX - 1", "k0", std.u64.MAX - 1, 20, 10),
+    ("insert at ten overflows to never-expire", "k1", 10, 30, 30),
+    ("still fresh at MAX", "k1", std.u64.MAX, 40, 30),
+]
+
+priv const TTL_EDGE_STEPS: [(str, str, u64, u64, u64); 2] = [
+    ("insert at MAX", "m", std.u64.MAX, 55, 55),
+    ("still fresh at MAX", "m", std.u64.MAX, 66, 55),
+]
+
+priv const EDGE_U64: [u64; 10] = [
+    0, 1, 2, 10, MAX_ENTRIES, MAX_ENTRIES + 1,
+    std.u64.MAX / 2, std.u64.MAX - 2, std.u64.MAX - 1, std.u64.MAX,
+]
+priv const CONFIG_ENTRY_EDGES: [u64; 8] = [0, 1, 2, 16, MAX_ENTRIES - 1, MAX_ENTRIES, MAX_ENTRIES + 1, std.u64.MAX]
+priv const CONFIG_WEIGHT_EDGES: [u64; 5] = [0, 1, 4, 100, std.u64.MAX]
+priv const CONFIG_QUEUE_EDGES: [u64; 4] = [0, 1, 4, 16]
+priv const SEED_SPANS: [u64; 6] = [0, 1, 4, 10, 20, 35]
+priv const POLICIES: [Policy; 2] = [.Lru, .TinyLfu]
+
+// Zero-allocation budget wrappers
+@budget(max_heap_allocs: 0)
+priv fn budget_deadline_add(base: u64, span: u64) -> Option<u64> { loading_deadline_add(base, span) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_deadline_add_opt(base: Option<u64>, span: u64) -> Option<u64> { loading_deadline_add_opt(base, span) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_deadline_passed(now_ns: u64, deadline: Option<u64>) -> bool { loading_deadline_passed(now_ns, deadline) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_deadline_after(a: Option<u64>, b: Option<u64>) -> bool { loading_deadline_after(a, b) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_custom_ttl(now_ns: u64, deadline: Option<u64>) -> (bool, u64) { loading_custom_ttl(now_ns, deadline) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_next_nonzero(mut counter: u64) -> u64 { loading_next_nonzero(mut counter) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_key_m32(key: u64) -> u64 { loading_key_m32(key) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_pending_sift_up(mut heap: Vec<PendingNegative<u64>>, start: u64) { loading_pending_sift_up(mut heap, start) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_pending_sift_down(mut heap: Vec<PendingNegative<u64>>, start: u64) { loading_pending_sift_down(mut heap, start) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_pending_pop(mut heap: Vec<PendingNegative<u64>>) -> Option<PendingNegative<u64>> { loading_pending_pop(mut heap) }
+
+// Resource and synchronization helpers
+priv fn new_gate_pair() -> GatePair {
+    GatePair { started: std.sync.WaitFlag.new(), release: std.sync.WaitFlag.new() }
+}
+
+priv fn close_gate_pair(move g: GatePair) {
+    let GatePair { started, release } = move g
+    std.sync.WaitFlag.close(move started)
+    std.sync.WaitFlag.close(move release)
+}
+
+priv fn new_refresher_rig(clock_ns: u64, first_val: u64, mode: RefresherRig.Mode = .Succeed, gate_state: GateState = .Closed) -> RefresherRig {
+    let gate = std.sync.WaitFlag.new()
+    if gate_state is .Open { gate.notify_all() }
+    let rig = RefresherRig {
+        clock: std.sync.Atomic.new(clock_ns),
+        next_val: std.sync.Atomic.new(first_val),
+        fail_flag: std.sync.Atomic.new(0),
+        load_count: std.sync.Atomic.new(0),
+        started: std.sync.WaitFlag.new(),
+        gate: move gate,
+    }
+    rig.set_mode(mode)
+    move rig
+}
+
+priv fn RefresherRig.set_mode(rig: RefresherRig, mode: RefresherRig.Mode) {
+    rig.fail_flag.store(if mode is .Fail { 1 } else { 0 }, .Release)
+}
+
+priv fn RefresherRig.mode(rig: RefresherRig) -> RefresherRig.Mode {
+    if rig.fail_flag.load(.Acquire) != 0 { .Fail } else { .Succeed }
+}
+
+priv fn close_refresher_rig(move rig: RefresherRig) {
+    let RefresherRig { started, gate, .. } = move rig
+    std.sync.WaitFlag.close(move started)
+    std.sync.WaitFlag.close(move gate)
+}
+
+priv fn new_weighted_rig(clock_ns: u64, next_val: u64, next_weight: u64) -> WeightedRefresherRig {
+    WeightedRefresherRig { clock_ns, next_val, next_weight, done: std.sync.WaitFlag.new() }
+}
+
+priv fn close_weighted_rig(move rig: WeightedRefresherRig) {
+    let WeightedRefresherRig { done, .. } = move rig
+    std.sync.WaitFlag.close(move done)
+}
+
+priv fn sleep_briefly_ms(ms: u64) {
+    let gate = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move gate)
+    let _ = gate.wait_timeout(ms * 1_000_000)
+}
+
+priv fn assert_loading_portable_shareable<T: ?Discard + std.Portable + std.Shareable>() {}
+
+priv fn assert_wait_flag(f: std.sync.WaitFlag) { assert f.wait_timeout(FLAG_TIMEOUT_NS) }
+
+priv fn assert_spin_wait_u64(a: std.sync.Atomic<u64>, target: u64) {
+    let gate = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move gate)
+    let tries: u64 = 0
+    while a.load(.Acquire) < target && tries < POLL_TRIES {
+        let _ = gate.wait_timeout(POLL_ATOMIC_NS)
+        tries += 1
+    }
+    assert a.load(.Acquire) >= target
+}
+
+priv fn read_metric<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(c: Loading<K, V, E>, metric: WaitMetric) -> u64 {
+    match metric {
+        .Refreshers => loading_refresher_count(c),
+        .Coalesced => c.stats().coalesced,
+        .LoadsOk => c.stats().loads_ok,
+        .LoadsErr => c.stats().loads_err,
+    }
+}
+
+priv fn assert_wait_metric<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(c: Loading<K, V, E>, metric: WaitMetric, want: u64) {
+    let gate = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move gate)
+    let tries: u64 = 0
+    while read_metric(c, metric) < want && tries < POLL_TRIES {
+        let _ = gate.wait_timeout(POLL_METRIC_NS)
+        tries += 1
+    }
+    assert read_metric(c, metric) >= want
+}
+
+priv fn assert_slots_balanced<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(c: Loading<K, V, E>) {
+    let (idx_len, active_e, fl_len, active_f) = loading_slot_counts(c)
+    assert idx_len == active_e
+    assert fl_len == active_f
+}
+
+priv fn assert_slot_counts<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(c: Loading<K, V, E>, want_entries: u64) {
+    let (idx_len, active_e, fl_len, active_f) = loading_slot_counts(c)
+    assert idx_len == want_entries
+    assert active_e == want_entries
+    assert fl_len == 0
+    assert active_f == 0
+}
+
+priv fn assert_invalid_config(cfg: Loading.Config, row: u64, label: str) needs { std.r#test.Asserts } {
+    match move (try Loading.new<str, u64, LoadError>(cfg)) {
+        .Err(.InvalidConfig) => (),
+        .Ok(c) => {
+            c.release()
+            std.r#test.fail_msg("row ${row} (${label}): expected InvalidConfig")
+        },
+    }
+}
+
+priv fn assert_lookup_steps(c: Loading<str, u64, LoadError>, steps: [(str, str, u64, u64, u64)], calls: std.sync.Atomic<u64>) needs { std.r#test.Asserts } {
+    let row: u64 = 0
+    for (label, key, now_ns, fallback, want) in steps {
+        let got = fetch_u64(c, key, now_ns, .Value(fallback), calls)
+        if got != .Value(want) {
+            std.r#test.fail_msg("row ${row} (${label}): got ${std.text.show(got)}, want Value(${want})")
+        }
+        row += 1
+    }
+}
+
+priv fn assert_pending_eq(got: Option<PendingNegative<u64>>, want_ts: u64, want_slot: u32) needs { std.r#test.Asserts } {
+    match got {
+        .Some(node) => {
+            assert node.stale_until == want_ts
+            assert node.slot == want_slot
+        },
+        .None => std.r#test.fail_msg("expected pending node ts=${want_ts} slot=${want_slot}"),
+    }
+}
+
+priv fn assert_index_evictions(c: Loading<str, u64, LoadError>, want_rej: u64, want_cap: u64, want_exp: u64) {
+    let st = index_stats(c)
+    assert st.rejected_admission == want_rej
+    assert st.evicted_capacity == want_cap
+    assert st.evicted_expired == want_exp
+}
+
+// Lookup, worker, and service helpers
+priv fn read_shared_u64_ref(sv: std.sync.Shared<u64>) -> u64 { std.sync.Shared.with(sv) { x => x } }
+
+priv fn read_shared_u64(move sv: std.sync.Shared<u64>) -> u64 {
+    let v = read_shared_u64_ref(sv)
+    std.sync.Shared.release(move sv)
+    v
+}
+
+priv fn to_result(reply: LoadReply) -> std.Result<u64, LoadError> {
+    match reply { .Value(v) => .Ok(v), .Failed(code) => .Err(LoadError { code }) }
+}
+
+priv fn into_outcome(move res: std.Result<std.sync.Shared<u64>, LoadError>) -> Outcome {
+    match move res { .Ok(sv) => .Value(read_shared_u64(move sv)), .Err(LoadError { code }) => .Failed(code) }
+}
+
+priv fn fetch_u64<K: Eq + Hash + Clone + std.Portable>(c: Loading<K, u64, LoadError>, key: K, now_ns: u64, reply: LoadReply, calls: std.sync.Atomic<u64>) -> Outcome {
+    try {
+        into_outcome(move c.get(key, now_ns) { k =>
+            assert k == key
+            let _ = calls.fetch_add(1, .AcqRel)
+            to_result(reply)
+        }?)
+    } catch { std.tasks.Cancelled {} => .Cancelled }
+}
+
+priv fn fetch_gated(c: Loading<str, u64, LoadError>, key: str, now_ns: u64, reply: LoadReply, calls: std.sync.Atomic<u64>, gates: GatePair) -> Outcome {
+    try {
+        into_outcome(move c.get(key, now_ns) { _k =>
+            let _ = calls.fetch_add(1, .AcqRel)
+            gates.started.notify_all()
+            assert_wait_flag(gates.release)
+            to_result(reply)
+        }?)
+    } catch { std.tasks.Cancelled {} => .Cancelled }
+}
+
+priv fn fetch_weighted<K: Eq + Hash + Clone + std.Portable>(
+    c: Loading<K, u64, LoadError>, key: K, now_ns: u64, val: u64, weight: u64,
+) -> Outcome {
+    try {
+        into_outcome(move c.get_weighted(key, now_ns) { k =>
+            assert k == key
+            .Ok((val, weight))
+        }?)
+    } catch { std.tasks.Cancelled {} => .Cancelled }
+}
+
+// Separate from fetch_weighted because Atomic is affine and Option<view Atomic<u64>> hits invalid_bir (rule 44) in v0.0.21.
+priv fn fetch_weighted_counted<K: Eq + Hash + Clone + std.Portable>(
+    c: Loading<K, u64, LoadError>, key: K, now_ns: u64, val: u64, weight: u64, calls: std.sync.Atomic<u64>,
+) -> Outcome {
+    try {
+        into_outcome(move c.get_weighted(key, now_ns) { k =>
+            assert k == key
+            let _ = calls.fetch_add(1, .AcqRel)
+            .Ok((val, weight))
+        }?)
+    } catch { std.tasks.Cancelled {} => .Cancelled }
+}
+
+priv fn expect_held_u64(
+    c: Loading<str, u64, LoadError>, key: str, now_ns: u64, val: u64, calls: std.sync.Atomic<u64>, weight: Option<u64> = .None,
+) -> std.sync.Shared<u64> needs { std.r#test.Asserts } fails { NotFound } {
+    let held_opt: Option<std.sync.Shared<u64>> = try {
+        let res = match weight {
+            .None => c.get(key, now_ns) { _k =>
+                let _ = calls.fetch_add(1, .AcqRel)
+                .Ok(val)
+            }?,
+            .Some(w) => c.get_weighted(key, now_ns) { _k =>
+                let _ = calls.fetch_add(1, .AcqRel)
+                .Ok((val, w))
+            }?,
+        }
+        match move res { .Ok(sv) => .Some(move sv), .Err(_) => .None }
+    } catch { std.tasks.Cancelled {} => .None }
+    let .Some(held) = move held_opt else {
+        std.r#test.fail_msg("expected held Shared<u64> for key ${key} at ${now_ns}")
+        fail NotFound {}
+    }
+    move held
+}
+
+priv fn run_precancelled_get(c: Loading<str, u64, LoadError>, key: str, now_ns: u64, fallback: u64, calls: std.sync.Atomic<u64>) -> Outcome needs { std.tasks.Tasks } {
+    scope {
+        let tok = std.tasks.scope_token()
+        tok.cancel()
+        let t = fork { fetch_u64(c, key, now_ns, .Value(fallback), calls) }
+        std.tasks.Task.join_ok(move t)
+    }
+}
+
+priv fn waiter_worker(c: Loading<str, u64, LoadError>, key: str, now_ns: u64, calls: std.sync.Atomic<u64>, arrived: std.sync.Atomic<u64>) -> Outcome {
+    let _ = arrived.fetch_add(1, .AcqRel)
+    fetch_u64(c, key, now_ns, .Value(777), calls)
+}
+
+priv fn cancel_waiter_worker(c: Loading<str, u64, LoadError>, key: str, now_ns: u64, calls: std.sync.Atomic<u64>, entered: std.sync.WaitFlag) -> Outcome {
+    entered.notify_all()
+    fetch_u64(c, key, now_ns, .Value(888), calls)
+}
+
+priv fn distinct_key_worker(c: Loading<str, u64, LoadError>, key: str, val: u64, my_started: std.sync.WaitFlag, other_started: std.sync.WaitFlag) -> Outcome {
+    try {
+        into_outcome(move c.get(key, 10) { _k =>
+            my_started.notify_all()
+            assert_wait_flag(other_started)
+            .Ok(val)
+        }?)
+    } catch { std.tasks.Cancelled {} => .Cancelled }
+}
+
+priv fn refresher_worker(c: Loading<str, u64, LoadError>, rig: RefresherRig) -> bool {
+    c.run_refresher({ => rig.clock.load(.Acquire) }, { _k =>
+        let _ = rig.load_count.fetch_add(1, .AcqRel)
+        rig.started.notify_all()
+        assert_wait_flag(rig.gate)
+        if rig.mode() is .Fail {
+            .Err(LoadError { code: 503 })
+        } else {
+            .Ok(rig.next_val.fetch_add(1, .AcqRel))
+        }
+    })
+    true
+}
+
+priv fn refresher_weighted_worker(c: Loading<str, u64, LoadError>, rig: WeightedRefresherRig) -> bool {
+    c.run_refresher_weighted({ => rig.clock_ns }, { _k =>
+        rig.done.notify_all()
+        .Ok((rig.next_val, rig.next_weight))
+    })
+    true
+}
+
+priv fn refresher_service_worker(c: Loading<u64, u64, LoadError>, done: std.sync.WaitFlag) -> bool needs { Loader } {
+    c.run_refresher({ => 50 }, { k =>
+        let r = try Loader.fetch(k)
+        done.notify_all()
+        move r
+    })
+    true
+}
+
+priv fn load_via_service(c: Loading<u64, u64, LoadError>, key: u64, now_ns: u64) -> u64 needs { Loader } fails { LoadError, std.tasks.Cancelled } {
+    let r = c.get(key, now_ns) { k => try Loader.fetch(k) }?
+    match move r { .Ok(sv) => read_shared_u64(move sv), .Err(e) => fail e }
+}
+
+priv fn load_weighted_via_service(c: Loading<u64, u64, LoadError>, key: u64, now_ns: u64) -> u64 needs { Loader } fails { LoadError, std.tasks.Cancelled } {
+    let r = c.get_weighted(key, now_ns) { k =>
+        try { .Ok((Loader.fetch(k)?, 2)) } catch { LoadError { code } => .Err(LoadError { code }) }
+    }?
+    match move r { .Ok(sv) => read_shared_u64(move sv), .Err(e) => fail e }
+}
+
+priv fn hold_lock_briefly(c: Loading<str, u64, LoadError>, gates: GatePair) -> bool {
+    let st = loading_lock(c)
+    gates.started.notify_all()
+    assert_wait_flag(gates.release)
+    loading_unlock(c, move st)
+    true
+}
+
+priv fn hold_sem_briefly(sem: std.sync.Shared<std.sync.Semaphore>, gates: GatePair) -> bool {
+    loading_sem_acquire(sem)
+    gates.started.notify_all()
+    assert_wait_flag(gates.release)
+    loading_sem_release(sem)
+    true
+}
+
+priv fn cancelled_ops_worker(
+    c_stats: Loading<str, u64, LoadError>, c_inv: Loading<str, u64, LoadError>, c_close: Loading<str, u64, LoadError>,
+    calls: std.sync.Atomic<u64>, arrived: std.sync.Atomic<u64>,
+) -> CancelledOps needs { std.tasks.Tasks } {
+    scope {
+        let tok = std.tasks.scope_token()
+        tok.cancel()
+        let t1 = fork {
+            let _ = arrived.fetch_add(1, .AcqRel)
+            c_stats.stats().misses
+        }
+        let t2 = fork {
+            let _ = arrived.fetch_add(1, .AcqRel)
+            c_inv.invalidate("k")
+            true
+        }
+        let t3 = fork {
+            let _ = arrived.fetch_add(1, .AcqRel)
+            c_close.close()
+            true
+        }
+        let t4 = fork {
+            let _ = arrived.fetch_add(1, .AcqRel)
+            fetch_u64(c_stats, "k", 1, .Value(99), calls)
+        }
+        CancelledOps {
+            misses: std.tasks.Task.join_ok(move t1),
+            invalidated: std.tasks.Task.join_ok(move t2),
+            closed: std.tasks.Task.join_ok(move t3),
+            lookup: std.tasks.Task.join_ok(move t4),
+        }
+    }
+}
+
+// White-box index inspection and shared scenario helpers
+priv fn index_win_budget<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(c: Loading<K, V, E>) -> (u64, u64) {
+    let st = loading_lock(c)
+    let out = (st.index.seg_weight[0], st.index.win_max_weight)
+    loading_unlock(c, move st)
+    out
+}
+
+priv fn index_sketch_estimate<K: Eq + Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(c: Loading<K, V, E>, key: K) -> u8 {
+    let st = loading_lock(c)
+    let est = sketch_estimate(st.index.sketch, loading_key_m32(key))
+    loading_unlock(c, move st)
+    est
+}
+
+priv fn index_key_info<K: Eq + Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(c: Loading<K, V, E>, key: K) -> Option<IndexKeyInfo> {
+    let st = loading_lock(c)
+    let slot = cache_probe(st.index, key, loading_key_m32(key))
+    let out: Option<IndexKeyInfo> = if slot == NO_SLOT {
+        .None
+    } else {
+        let si = slot.to_u64()
+        let entry = st.index.slots.get(si)
+        .Some(IndexKeyInfo { slot, arena_slot: entry.val, seg: entry.seg, weight: entry_weight(st.index, si) })
+    }
+    loading_unlock(c, move st)
+    out
+}
+
+priv fn index_key_seg<K: Eq + Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(c: Loading<K, V, E>, key: K) -> Option<u8> {
+    match index_key_info(c, key) { .Some(info) => .Some(info.seg), .None => .None }
+}
+
+priv fn expect_key_info<K: Eq + Hash + Show + std.Portable>(c: Loading<K, u64, LoadError>, key: K) -> IndexKeyInfo needs { std.r#test.Asserts } fails { NotFound } {
+    let .Some(info) = index_key_info(c, key) else {
+        std.r#test.fail_msg("expected key ${key} in Loading index")
+        fail NotFound {}
+    }
+    info
+}
+
+priv fn index_stats<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(c: Loading<K, V, E>) -> Stats {
+    let st = loading_lock(c)
+    let out = st.index.stats()
+    loading_unlock(c, move st)
+    out
+}
+
+priv fn index_seg_weight<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(c: Loading<K, V, E>, seg: u8) -> u64 {
+    let st = loading_lock(c)
+    let out = st.index.seg_weight[seg.to_u64()]
+    loading_unlock(c, move st)
+    out
+}
+
+priv fn count_live_pending<K, V: std.Portable + std.Shareable, E: std.Portable>(st: LoadingState<K, V, E>) -> u64 {
+    let live: u64 = 0
+    for p in st.pending_negatives {
+        if loading_pending_is_live(st, p.slot, p.seq, p.stale_until) { live += 1 }
+    }
+    live
+}
+
+priv fn index_entries_len<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(c: Loading<K, V, E>) -> u64 {
+    let st = loading_lock(c)
+    let n = st.entries.len()
+    loading_unlock(c, move st)
+    n
+}
+
+priv fn index_live_pending<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(c: Loading<K, V, E>) -> u64 {
+    let st = loading_lock(c)
+    let live = count_live_pending(st)
+    loading_unlock(c, move st)
+    live
+}
+
+priv fn value_seq<V: std.Portable + std.Shareable, E: std.Portable>(entries: Vec<Option<LoadingEntry<V, E>>>, slot: u32) -> Option<u64> {
+    if slot == NO_SLOT { return .None }
+    let si = slot.to_u64()
+    if si < entries.len() && entries[si] is .Some(.Value { seq, .. }) { .Some(seq) } else { .None }
+}
+
+priv fn assert_record_error_in_place(c: Loading<str, u64, LoadError>, key: str, now_ns: u64, retry_ns: u64, err_code: u64) -> InPlaceErrorCheck {
+    let st = loading_lock(c)
+    let (upd0, len0, free0) = (st.index.updates, st.entries.len(), st.free_entries.len())
+    let idx0 = cache_probe(st.index, key, loading_key_m32(key))
+    let slot0 = if idx0 == NO_SLOT { NO_SLOT } else { st.index.slots.get(idx0.to_u64()).val }
+    let seq0 = value_seq(st.entries, slot0)
+    let trash = Vec.with_capacity<std.sync.Shared<u64>>(0)
+    let retained = loading_record_err(mut st, key, now_ns, retry_ns, 100, LoadError { code: err_code }, mut trash)
+    let idx1 = cache_probe(st.index, key, loading_key_m32(key))
+    let slot1 = if idx1 == NO_SLOT { NO_SLOT } else { st.index.slots.get(idx1.to_u64()).val }
+    let seq1 = value_seq(st.entries, slot1)
+    let seq_changed = seq0 is .Some(s0) && seq1 is .Some(s1) && s1 != s0
+    let live_pending = count_live_pending(st)
+    let (upd1, len1, free1) = (st.index.updates, st.entries.len(), st.free_entries.len())
+    let trash_empty = trash.is_empty()
+    let is_lru_tail = idx1 != NO_SLOT && st.index.seg_tail[0] == idx1
+    let deadline: Option<u64> = if idx1 != NO_SLOT && st.index.has_custom_ttl && st.index.heap_pos.get(idx1.to_u64()) != NO_SLOT {
+        .Some(st.index.custom_expiry.get(idx1.to_u64()))
+    } else {
+        .None
+    }
+    loading_unlock(c, move st)
+    loading_release_vals(move trash)
+    assert retained
+    assert idx0 != NO_SLOT
+    assert idx1 == idx0
+    assert slot1 == slot0
+    assert upd1 == upd0
+    assert len1 == len0
+    assert free1 == free0
+    assert trash_empty
+    InPlaceErrorCheck { is_lru_tail, seq_changed, live_pending, deadline }
+}
+
+priv fn new_tinylfu_u64_max() -> Loading<str, u64, LoadError> fails { Error } {
+    Loading.new(Loading.Config { max_entries: 200, max_weight: std.u64.MAX, policy: .TinyLfu, ttl_ns: 10, stale_ns: 20, retry_ns: 50 })?
+}
+
+priv fn assert_populate_tinylfu_u64_max(c: Loading<str, u64, LoadError>, calls: std.sync.Atomic<u64>, err_code: u64) {
+    assert fetch_weighted(c, "vic", 0, 1, std.u64.MAX) == .Value(1)
+    assert fetch_weighted(c, "cand", 1, 2, 0) == .Value(2)
+    assert fetch_weighted(c, "target", 2, 3, 0) == .Value(3)
+    // Refresh cand (fresh 12..22, stale 22..42) and vic (fresh 20..30, stale 30..50); fail target (stale_until 32, backoff 63).
+    assert fetch_weighted(c, "cand", 12, 2, 0) == .Value(2)
+    assert fetch_u64(c, "target", 13, .Failed(err_code), calls) == .Value(3)
+    assert fetch_weighted(c, "vic", 20, 1, std.u64.MAX) == .Value(1)
+}
+
+priv fn assert_bounded_slots(c: Loading<u64, u64, LoadError>, cap: u64) {
+    let (idx_len, active_e, fl_len, active_f) = loading_slot_counts(c)
+    assert idx_len <= cap
+    assert active_e <= cap
+    assert idx_len == active_e
+    assert fl_len == 0
+    assert active_f == 0
+}
+
+priv fn assert_weight_only_zero_bounded(c: Loading<u64, u64, LoadError>) needs { std.r#test.Asserts } fails { NotFound } {
+    for i in 0..20 {
+        assert fetch_weighted(c, i, 0, i * 10, 0) == .Value(i * 10)
+        if i == 0 {
+            assert expect_key_info(c, 0)?.weight == 1
+        } else if index_key_info(c, i) is .Some(info) {
+            assert info.weight == 1
+        }
+        assert_bounded_slots(c, 4)
+    }
+    // Distinct expired keys must also be purged or evicted rather than accumulating.
+    for i in 20..40 {
+        assert fetch_weighted(c, i, (i - 19) * 200, i, 0) == .Value(i)
+        if index_key_info(c, i) is .Some(info) { assert info.weight == 1 }
+        assert_bounded_slots(c, 4)
+    }
+}
+
+priv fn assert_stale_flush_before_eviction(c: Loading<str, u64, LoadError>, a_hold: std.sync.Shared<u64>, calls: std.sync.Atomic<u64>) {
+    assert read_shared_u64_ref(a_hold) == 100
+    assert std.sync.Shared.strong_count(a_hold) == 2
+    assert fetch_u64(c, "A", 25, .Failed(503), calls) == .Value(100)
+    assert calls.load(.Acquire) == 2
+    assert std.sync.Shared.strong_count(a_hold) == 2
+    // Insert competing weight-3 key B at t = 35 without reading A first: A drops Shared and shrinks to 1.
+    assert fetch_weighted_counted(c, "B", 35, 200, 3, calls) == .Value(200)
+    assert calls.load(.Acquire) == 3
+    assert std.sync.Shared.strong_count(a_hold) == 1
+    assert_slot_counts(c, 2)
+    assert loading_pending_len(c) == 0
+    assert fetch_u64(c, "A", 40, .Value(999), calls) == .Failed(503)
+    assert calls.load(.Acquire) == 3
+    let st_a = c.stats()
+    assert st_a.hits_negative == 1
+    assert fetch_u64(c, "B", 40, .Value(999), calls) == .Value(200)
+    assert calls.load(.Acquire) == 3
+    assert c.stats().hits_fresh == st_a.hits_fresh + 1
+    assert fetch_u64(c, "A", 70, .Value(300), calls) == .Value(300)
+    assert calls.load(.Acquire) == 4
+    assert_slots_balanced(c)
+}
+
+// Seeded-model helpers (independent oracles)
+priv fn pick_edge_u64(mut t: std.Tape) -> u64 {
+    let choice = t.pick(4)
+    match choice {
+        0 | 1 | 2 => EDGE_U64[t.pick(EDGE_U64.len())],
+        _ => t.uint_span(0, std.u64.MAX),
+    }
+}
+
+priv fn pick_small_bounds(mut t: std.Tape) -> (u64, u64) {
+    match t.pick(3) {
+        0 => (0, 1 + t.pick(12)),
+        1 => (1 + t.pick(8), 0),
+        _ => {
+            let me = 1 + t.pick(8)
+            let mw = 1 + t.pick(12)
+            (me, mw)
+        },
+    }
+}
+
+priv fn ExtendedTime.from_option(d: Option<u64>) -> ExtendedTime {
+    match d { .None => .Inf, .Some(v) => .Finite(v) }
+}
+
+/// Two-limb 32-bit carry addition into `u64 union { +inf }`, independent of `MAX - base`.
+priv fn ExtendedTime.add(a: ExtendedTime, span: u64) -> ExtendedTime {
+    match a {
+        .Inf => .Inf,
+        .Finite(lo) => {
+            let mask = std.u32.MAX.to_u64()
+            let sum_lo = (lo & mask) + (span & mask)
+            let sum_hi = (lo >> 32) + (span >> 32) + (sum_lo >> 32)
+            if sum_hi > mask { .Inf } else { .Finite((sum_hi << 32) | (sum_lo & mask)) }
+        },
+    }
+}
+
+priv fn new_pending(stale_until: u64, id: u64) -> PendingNegative<u64> {
+    PendingNegative { stale_until, slot: id.to_u32(), seq: id + 1, key: id * 7 + 3 }
+}
+
+priv fn assert_heap_ordered(heap: Vec<PendingNegative<u64>>) {
+    for i in 1..heap.len() { assert heap[(i - 1) >> 1].stale_until <= heap[i].stale_until }
+}
+
+priv fn assert_pop_matches_bag(
+    mut heap: Vec<PendingNegative<u64>>, mut bag: Vec<(u64, u32)>, label: str,
+) needs { std.r#test.Asserts } fails { NotFound } {
+    let got = loading_pending_pop(mut heap)
+    if bag.is_empty() {
+        assert got is .None
+        return
+    }
+    let min_ts = bag[0].0
+    for (ts, _) in bag {
+        if ts < min_ts { min_ts = ts }
+    }
+    let .Some(node) = got else {
+        std.r#test.fail_msg("${label}: heap emptied before reference multiset")
+        fail NotFound {}
+    }
+    assert node.stale_until == min_ts
+    let id = node.slot.to_u64()
+    assert node.seq == id + 1
+    assert node.key == id * 7 + 3
+    let found: Option<u64> = .None
+    for i in 0..bag.len() {
+        if bag[i].0 == node.stale_until && bag[i].1 == node.slot {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = found else {
+        std.r#test.fail_msg("${label}: popped (ts=${node.stale_until}, slot=${node.slot}) missing from reference multiset")
+        fail NotFound {}
+    }
+    let _ = bag.swap_remove(pos)?
+}
+
+priv fn assert_drain_heap(mut heap: Vec<PendingNegative<u64>>, mut bag: Vec<(u64, u32)>, label: str) needs { std.r#test.Asserts } fails { NotFound } {
+    while !bag.is_empty() { assert_pop_matches_bag(mut heap, mut bag, label)? }
+}
+
+priv fn RefStats.to_stats(r: RefStats) -> Loading.Stats {
+    Loading.Stats {
+        hits_fresh: r.hits_fresh, hits_stale: r.hits_stale, hits_negative: r.hits_negative,
+        misses: r.misses, coalesced: 0, loads_ok: r.loads_ok, loads_err: r.loads_err,
+        refreshes_queued: 0, refreshes_dropped: 0,
+    }
+}
+
+/// Elapsed-time sequential model (monotonic `now_ns`): compares elapsed time since the last
+/// successful load and last failure against the configured TTL, stale, and retry windows.
+priv fn ref_loading_get(mut slots: Vec<RefLoadSlot>, mut stats: RefStats, cfg: Loading.Config, key: u64, now_ns: u64, reply: LoadReply) -> Outcome {
+    let cur = slots[key]
+    let active_err: Option<u64> = match cur.err {
+        .Some((code, failed_at)) => if now_ns - failed_at < cfg.retry_ns { .Some(code) } else { .None },
+        .None => .None,
+    }
+    if cur.ok is .Some((val, loaded_at)) {
+        let age = now_ns - loaded_at
+        if age < cfg.ttl_ns {
+            stats.hits_fresh += 1
+            return .Value(val)
+        }
+        if age < cfg.ttl_ns + cfg.stale_ns {
+            stats.hits_stale += 1
+            if active_err is .Some(_) { return .Value(val) }
+            return match reply {
+                .Value(v) => {
+                    stats.loads_ok += 1
+                    slots[key] = RefLoadSlot { ok: .Some((v, now_ns)) }
+                    .Value(v)
+                },
+                .Failed(code) => {
+                    stats.loads_err += 1
+                    slots[key] = RefLoadSlot { ok: cur.ok, err: .Some((code, now_ns)) }
+                    .Value(val)
+                },
+            }
+        }
+    }
+    if active_err is .Some(code) {
+        stats.hits_negative += 1
+        return .Failed(code)
+    }
+    stats.misses += 1
+    match reply {
+        .Value(v) => {
+            stats.loads_ok += 1
+            slots[key] = RefLoadSlot { ok: .Some((v, now_ns)) }
+            .Value(v)
+        },
+        .Failed(code) => {
+            stats.loads_err += 1
+            slots[key] = RefLoadSlot { err: .Some((code, now_ns)) }
+            .Failed(code)
+        },
+    }
+}
+
+// Zero-allocation budget test
+test "Loading deadline, sequence, hash, and pending-heap helpers do not allocate" {
+    assert budget_deadline_add(10, 25) == .Some(35)
+    assert budget_deadline_add(std.u64.MAX - 5, 5) == .Some(std.u64.MAX)
+    assert budget_deadline_add(std.u64.MAX - 5, 6) is .None
+    assert budget_deadline_add_opt(.None, 10) is .None
+    assert budget_deadline_add_opt(.Some(40), 15) == .Some(55)
+    assert budget_deadline_add_opt(.Some(std.u64.MAX), 1) is .None
+    assert !budget_deadline_passed(std.u64.MAX, .None)
+    assert !budget_deadline_passed(99, .Some(100))
+    assert budget_deadline_passed(100, .Some(100))
+    assert !budget_deadline_after(.None, .None)
+    assert budget_deadline_after(.None, .Some(std.u64.MAX))
+    assert !budget_deadline_after(.Some(std.u64.MAX), .None)
+    assert budget_deadline_after(.Some(11), .Some(10))
+    assert !budget_deadline_after(.Some(10), .Some(10))
+
+    let (use_none, ttl_none) = budget_custom_ttl(50, .None)
+    assert !use_none
+    assert ttl_none == 0
+    let (use_some, ttl_some) = budget_custom_ttl(50, .Some(125))
+    assert use_some
+    assert ttl_some == 75
+
+    let seq: u64 = 1
+    assert budget_next_nonzero(mut seq) == 1
+    assert seq == 2
+    let wrap_seq = std.u64.MAX - 1
+    assert budget_next_nonzero(mut wrap_seq) == std.u64.MAX - 1
+    assert budget_next_nonzero(mut wrap_seq) == std.u64.MAX
+    assert wrap_seq == 1
+
+    assert budget_key_m32(0) == 0
+    assert budget_key_m32(1) == 0xd134_2543
+    assert budget_key_m32(2) == 0xa268_4a87
+
+    let up_heap: Vec<PendingNegative<u64>> = [new_pending(30, 1), new_pending(40, 2), new_pending(10, 3)]
+    budget_pending_sift_up(mut up_heap, 2)
+    assert up_heap[0].stale_until == 10
+    assert up_heap[0].slot == 3
+    assert up_heap[2].stale_until == 30
+
+    let down_heap: Vec<PendingNegative<u64>> = [new_pending(40, 1), new_pending(15, 2), new_pending(25, 3)]
+    budget_pending_sift_down(mut down_heap, 0)
+    assert down_heap[0].stale_until == 15
+    assert_pending_eq(budget_pending_pop(mut down_heap), 15, 2)
+    assert_pending_eq(budget_pending_pop(mut down_heap), 25, 3)
+    assert_pending_eq(budget_pending_pop(mut down_heap), 40, 1)
+    assert budget_pending_pop(mut down_heap) is .None
+}
+
+// Config, traits, TTL, and expiry
+test "Loading validates config, defaults, Portable and Shareable, and immediate refresher exits" {
+    // Independent pin of the documented 2^31 - 1 entry limit and Loading.Config defaults.
+    assert MAX_ENTRIES == 0x7fff_ffff
+    let defaults = Loading.Config { ttl_ns: 10 }
+    assert defaults.max_entries == 0
+    assert defaults.max_weight == 0
+    assert defaults.policy == .Lru
+    assert defaults.stale_ns == 0
+    assert defaults.retry_ns == 0
+    assert defaults.refresh_queue == 256
+    assert_invalid_config(defaults, 0, "ttl-only defaults")
+
+    assert_loading_portable_shareable<Loading<str, u64, LoadError>>()
+    assert_loading_portable_shareable<Loading<u64, NonClonePayload, LoadError>>()
+
+    let row: u64 = 0
+    for (label, max_entries, max_weight) in INVALID_CONFIG_CASES {
+        assert_invalid_config(Loading.Config { max_entries, max_weight, ttl_ns: 10 }, row, label)
+        row += 1
+    }
+    let c_max = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: MAX_ENTRIES, ttl_ns: 10 })?
+    c_max.release()
+
+    let noop_row: u64 = 0
+    for (label, stale_ns, queue_opt, close_mode) in NOOP_REFRESHER_CASES {
+        let cfg = match queue_opt {
+            .Some(q) => Loading.Config { max_entries: 4, ttl_ns: 10, stale_ns, refresh_queue: q },
+            .None => Loading.Config { max_entries: 4, ttl_ns: 10, stale_ns },
+        }
+        let c = Loading.new<str, u64, LoadError>(cfg)?
+        defer c.release()
+        if close_mode is .CloseTwice {
+            c.close()
+            c.close()
+        }
+        c.run_refresher({ => 0 }, { _k => .Ok(1) })
+        if loading_refresher_count(c) != 0 {
+            std.r#test.fail_msg("row ${noop_row} (${label}): refresher remained registered")
+        }
+        noop_row += 1
+    }
+}
+
+test "Loading handles fresh hits, misses, TTL expiry, zero TTL, and u64.MAX deadlines" {
+    let calls = std.sync.Atomic.new<u64>(0)
+
+    let c = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 8, ttl_ns: 100 })?
+    defer c.release()
+    assert_lookup_steps(c, TTL_BASIC_STEPS, calls)
+    let st = c.stats()
+    assert st.misses == 2
+    assert st.hits_fresh == 1
+    assert st.loads_ok == 2
+    assert calls.load(.Acquire) == 2
+    assert_slots_balanced(c)
+
+    let c0 = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 4, ttl_ns: 0, stale_ns: 0 })?
+    defer c0.release()
+    assert_lookup_steps(c0, TTL_ZERO_STEPS, calls)
+    assert_slot_counts(c0, 0)
+
+    let cmax = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 8, ttl_ns: std.u64.MAX, stale_ns: std.u64.MAX })?
+    defer cmax.release()
+    assert_lookup_steps(cmax, TTL_MAX_STEPS, calls)
+    assert_slots_balanced(cmax)
+
+    let cedge = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 4, ttl_ns: 10 })?
+    defer cedge.release()
+    assert_lookup_steps(cedge, TTL_EDGE_STEPS, calls)
+    assert_slots_balanced(cedge)
+}
+
+test "Loading with zero TTL and positive stale window serves stale and refreshes inline" {
+    let c = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 4, ttl_ns: 0, stale_ns: 50 })?
+    defer c.release()
+    let calls = std.sync.Atomic.new<u64>(0)
+    assert fetch_u64(c, "k", 50, .Value(1), calls) == .Value(1)
+    // Immediately stale even under a backwards clock (40 < 50): inline refresh updates to 2.
+    assert fetch_u64(c, "k", 40, .Value(2), calls) == .Value(2)
+    assert c.stats().hits_stale == 1
+    // With retry_ns == 0, a failed stale refresh at t = 60 does not suppress a retry at backwards t = 45.
+    assert fetch_u64(c, "k", 60, .Failed(503), calls) == .Value(2)
+    assert fetch_u64(c, "k", 45, .Value(3), calls) == .Value(3)
+    assert calls.load(.Acquire) == 4
+    assert_slots_balanced(c)
+}
+
+// Single-flight, concurrency, cancellation, and invalidation
+test "Loading coalesces 16 concurrent callers on the same key into one load" {
+    let c = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 8, ttl_ns: 1000 })?
+    defer c.release()
+    let calls = std.sync.Atomic.new<u64>(0)
+    let arrived = std.sync.Atomic.new<u64>(0)
+    let gates = new_gate_pair()
+    defer close_gate_pair(move gates)
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let leader = fork { fetch_gated(c, "hot", 1, .Value(1234), calls, gates) }
+            assert_wait_flag(gates.started)
+            let waiters = Vec.with_capacity<std.tasks.Task<Outcome, std.tasks.NoError>>(15)
+            for _ in 0..15 { waiters.push(fork { waiter_worker(c, "hot", 1, calls, arrived) }) }
+            assert_spin_wait_u64(arrived, 15)
+            assert_wait_metric(c, .Coalesced, 15)
+            gates.release.notify_all()
+            assert std.tasks.Task.join_ok(move leader) == .Value(1234)
+            for wt in move waiters { assert std.tasks.Task.join_ok(move wt) == .Value(1234) }
+        }
+    }
+    let st = c.stats()
+    assert calls.load(.Acquire) == 1
+    assert st.misses == 1
+    assert st.coalesced == 15
+    assert st.loads_ok == 1
+    assert_slots_balanced(c)
+}
+
+test "Loading runs distinct keys concurrently without holding the state lock across load" {
+    let c = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 8, ttl_ns: 1000 })?
+    defer c.release()
+    let s1 = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move s1)
+    let s2 = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move s2)
+
+    let (r1, r2) = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t1 = fork { distinct_key_worker(c, "k1", 11, s1, s2) }
+            let t2 = fork { distinct_key_worker(c, "k2", 22, s2, s1) }
+            (std.tasks.Task.join_ok(move t1), std.tasks.Task.join_ok(move t2))
+        }
+    }
+    assert r1 == .Value(11)
+    assert r2 == .Value(22)
+    assert_slots_balanced(c)
+}
+
+test "Loading propagates leader errors and caches negative failures for retry_ns" {
+    let c = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 8, ttl_ns: 1000, retry_ns: 50 })?
+    defer c.release()
+    let calls = std.sync.Atomic.new<u64>(0)
+    let gates = new_gate_pair()
+    defer close_gate_pair(move gates)
+
+    let (ec1, ec2) = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t1 = fork { fetch_gated(c, "bad", 100, .Failed(77), calls, gates) }
+            assert_wait_flag(gates.started)
+            let t2 = fork { fetch_u64(c, "bad", 100, .Value(777), calls) }
+            assert_wait_metric(c, .Coalesced, 1)
+            gates.release.notify_all()
+            (std.tasks.Task.join_ok(move t1), std.tasks.Task.join_ok(move t2))
+        }
+    }
+    assert ec1 == .Failed(77)
+    assert ec2 == .Failed(77)
+    assert calls.load(.Acquire) == 1
+    assert fetch_u64(c, "bad", 149, .Value(555), calls) == .Failed(77)
+    assert calls.load(.Acquire) == 1
+    assert c.stats().hits_negative == 1
+    assert fetch_u64(c, "bad", 150, .Value(555), calls) == .Value(555)
+    assert calls.load(.Acquire) == 2
+    assert_slots_balanced(c)
+
+    let c0 = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 4, ttl_ns: 100, retry_ns: 0 })?
+    defer c0.release()
+    let calls0 = std.sync.Atomic.new<u64>(0)
+    assert fetch_u64(c0, "x", 10, .Failed(12), calls0) == .Failed(12)
+    assert fetch_u64(c0, "x", 10, .Value(34), calls0) == .Value(34)
+    assert calls0.load(.Acquire) == 2
+    assert c0.stats().hits_negative == 0
+    assert_slots_balanced(c0)
+}
+
+test "Loading waiter cancellation and pre-cancelled lookups leave leader, cache, and stats intact" {
+    let c = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 8, ttl_ns: 1000, retry_ns: 500 })?
+    defer c.release()
+    let calls = std.sync.Atomic.new<u64>(0)
+    let gates = new_gate_pair()
+    defer close_gate_pair(move gates)
+    let entered = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move entered)
+
+    let swr = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 4, ttl_ns: 10, stale_ns: 100, refresh_queue: 4 })?
+    defer swr.release()
+    let swr_calls = std.sync.Atomic.new<u64>(0)
+    assert fetch_u64(swr, "s", 0, .Value(1), swr_calls) == .Value(1)
+    let before_swr = swr.stats()
+    let rig = new_refresher_rig(20, 2, .Succeed, .Open)
+    defer close_refresher_rig(move rig)
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (waiter_res, leader_res, precancel_res) = scope {
+            let leader = fork { fetch_gated(c, "slow", 10, .Value(321), calls, gates) }
+            assert_wait_flag(gates.started)
+            let w_res = scope {
+                let tok = std.tasks.scope_token()
+                let w = fork { cancel_waiter_worker(c, "slow", 10, calls, entered) }
+                assert_wait_flag(entered)
+                assert_wait_metric(c, .Coalesced, 1)
+                tok.cancel()
+                std.tasks.Task.join_ok(move w)
+            }
+            let pre_res = run_precancelled_get(c, "never", 10, 111, calls)
+            gates.release.notify_all()
+            (w_res, std.tasks.Task.join_ok(move leader), pre_res)
+        }
+        assert waiter_res == .Cancelled
+        assert leader_res == .Value(321)
+        assert precancel_res == .Cancelled
+        assert calls.load(.Acquire) == 1
+        assert fetch_u64(c, "slow", 11, .Value(0), calls) == .Value(321)
+        assert c.stats().hits_negative == 0
+        assert fetch_u64(c, "never", 11, .Value(222), calls) == .Value(222)
+
+        let before_fresh = c.stats()
+        assert run_precancelled_get(c, "slow", 12, 333, calls) == .Cancelled
+        assert c.stats() == before_fresh
+
+        let pre_stale = scope {
+            let worker = fork { refresher_worker(swr, rig) }
+            assert_wait_metric(swr, .Refreshers, 1)
+            let res = run_precancelled_get(swr, "s", 20, 9, swr_calls)
+            swr.close()
+            assert std.tasks.Task.join_ok(move worker)
+            res
+        }
+        assert pre_stale == .Cancelled
+    }
+    assert swr.stats() == before_swr
+    assert swr_calls.load(.Acquire) == 1
+    assert rig.load_count.load(.Acquire) == 0
+    assert_slots_balanced(swr)
+    assert_slots_balanced(c)
+}
+
+test "Loading invalidate removes fresh entries and blocks in-flight stale writeback" {
+    let c = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 8, ttl_ns: 1000 })?
+    defer c.release()
+    let calls = std.sync.Atomic.new<u64>(0)
+
+    let held = expect_held_u64(c, "x", 0, 7, calls)?
+    c.invalidate("x")
+    assert read_shared_u64_ref(held) == 7
+    std.sync.Shared.release(move held)
+    assert fetch_u64(c, "x", 1, .Value(8), calls) == .Value(8)
+    c.invalidate("x")
+
+    let gates = new_gate_pair()
+    defer close_gate_pair(move gates)
+    let slow_res = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let slow = fork { fetch_gated(c, "race", 10, .Value(100), calls, gates) }
+            assert_wait_flag(gates.started)
+            c.invalidate("race")
+            assert fetch_u64(c, "race", 11, .Value(200), calls) == .Value(200)
+            gates.release.notify_all()
+            std.tasks.Task.join_ok(move slow)
+        }
+    }
+    assert slow_res == .Value(100)
+    assert fetch_u64(c, "race", 12, .Value(300), calls) == .Value(200)
+    assert calls.load(.Acquire) == 4
+    assert_slots_balanced(c)
+}
+
+test "Loading state lock and LoadingCall semaphore tolerate contention inside cancelled scopes" {
+    let c = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 8, ttl_ns: 100, stale_ns: 100 })?
+    defer c.release()
+    let calls = std.sync.Atomic.new<u64>(0)
+    assert fetch_u64(c, "k", 0, .Value(10), calls) == .Value(10)
+    let c_hold = c.share()
+    defer c_hold.release()
+    let c_stats = c.share()
+    defer c_stats.release()
+    let c_inv = c.share()
+    defer c_inv.release()
+    let c_close = c.share()
+    defer c_close.release()
+    let lock_gates = new_gate_pair()
+    defer close_gate_pair(move lock_gates)
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let holder = fork { hold_lock_briefly(c_hold, lock_gates) }
+            assert_wait_flag(lock_gates.started)
+            let ops_arrived = std.sync.Atomic.new<u64>(0)
+            let cancelled_ops = fork { cancelled_ops_worker(c_stats, c_inv, c_close, calls, ops_arrived) }
+            // Semaphore exposes no waiter count; wait until all 4 cancelled workers start, then pause briefly to enter it.
+            assert_spin_wait_u64(ops_arrived, 4)
+            sleep_briefly_ms(20)
+            lock_gates.release.notify_all()
+            assert std.tasks.Task.join_ok(move holder)
+            let ops = std.tasks.Task.join_ok(move cancelled_ops)
+            assert ops.misses == 1
+            assert ops.invalidated
+            assert ops.closed
+            assert ops.lookup == .Cancelled
+            assert calls.load(.Acquire) == 1
+        }
+
+        let call = loading_new_call<u64, LoadError>()
+        defer loading_release_call(move call)
+        let sv = std.sync.Shared.new<u64>(42)
+        loading_publish_ok(call, sv)
+        std.sync.Shared.release(move sv)
+        let sem_ref = std.sync.Shared.share(call.sem)
+        defer std.sync.Shared.release(move sem_ref)
+        let sem_gates = new_gate_pair()
+        defer close_gate_pair(move sem_gates)
+        let call_res = scope {
+            let holder = fork { hold_sem_briefly(sem_ref, sem_gates) }
+            assert_wait_flag(sem_gates.started)
+            let waiter_ready = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move waiter_ready)
+            let releaser = fork {
+                // Semaphore exposes no waiter count; wait for the cancelled waiter to reach loading_wait_call first.
+                assert_wait_flag(waiter_ready)
+                sleep_briefly_ms(20)
+                sem_gates.release.notify_all()
+                true
+            }
+            let got = scope {
+                let tok = std.tasks.scope_token()
+                tok.cancel()
+                let wait_call = loading_share_call(call)
+                waiter_ready.notify_all()
+                try { into_outcome(move loading_wait_call(move wait_call)?) } catch { std.tasks.Cancelled {} => .Cancelled }
+            }
+            assert std.tasks.Task.join_ok(move holder)
+            assert std.tasks.Task.join_ok(move releaser)
+            got
+        }
+        assert call_res == .Value(42)
+    }
+    assert_slot_counts(c, 0)
+}
+
+// Stale-while-revalidate and background refreshers
+test "Loading run_refresher deduplicates, drops when full, backs off on failure, and exits on close" {
+    let c = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 16, ttl_ns: 100, stale_ns: 200, retry_ns: 40, refresh_queue: 1 })?
+    defer c.release()
+    let calls = std.sync.Atomic.new<u64>(0)
+    let rig = new_refresher_rig(110, 100)
+    defer close_refresher_rig(move rig)
+    assert fetch_u64(c, "a", 0, .Value(1), calls) == .Value(1)
+    assert fetch_u64(c, "b", 0, .Value(2), calls) == .Value(2)
+    assert fetch_u64(c, "c", 0, .Value(3), calls) == .Value(3)
+
+    let c_ref = c.share()
+    defer c_ref.release()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let ref_task = fork { refresher_worker(c_ref, rig) }
+            assert_wait_metric(c, .Refreshers, 1)
+            assert fetch_u64(c, "a", 110, .Value(999), calls) == .Value(1)
+            assert fetch_u64(c, "a", 111, .Value(999), calls) == .Value(1)
+            assert c.stats().refreshes_queued == 1
+            assert c.stats().hits_stale == 2
+
+            assert_wait_flag(rig.started)
+            assert fetch_u64(c, "b", 112, .Value(999), calls) == .Value(2)
+            assert fetch_u64(c, "c", 112, .Value(999), calls) == .Value(3)
+            assert c.stats().refreshes_dropped == 1
+
+            rig.gate.notify_all()
+            assert_spin_wait_u64(rig.load_count, 2)
+            assert_wait_metric(c, .LoadsOk, 5)
+            assert fetch_u64(c, "a", 115, .Value(999), calls) == .Value(100)
+            assert fetch_u64(c, "b", 115, .Value(999), calls) == .Value(101)
+
+            // Fail refresh of "c" at t = 120: stale 3 is kept until 300, backoff until 160.
+            rig.set_mode(.Fail)
+            rig.clock.store(120, .Release)
+            let q_before = c.stats().refreshes_queued
+            assert fetch_u64(c, "c", 120, .Value(999), calls) == .Value(3)
+            assert c.stats().refreshes_queued == q_before + 1
+            assert_wait_metric(c, .LoadsErr, 1)
+            assert fetch_u64(c, "c", 159, .Value(999), calls) == .Value(3)
+            assert c.stats().refreshes_queued == q_before + 1
+
+            rig.set_mode(.Succeed)
+            rig.clock.store(160, .Release)
+            assert fetch_u64(c, "c", 160, .Value(999), calls) == .Value(3)
+            assert c.stats().refreshes_queued == q_before + 2
+            assert_wait_metric(c, .LoadsOk, 6)
+            assert fetch_u64(c, "c", 161, .Value(999), calls) == .Value(102)
+            assert calls.load(.Acquire) == 3
+            assert rig.load_count.load(.Acquire) == 4
+            c.close()
+            assert std.tasks.Task.join_ok(move ref_task)
+        }
+    }
+    assert_slots_balanced(c)
+}
+
+test "Loading expired caller takes over a queued refresh and refresher skips the stale item" {
+    let c = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 8, ttl_ns: 10, stale_ns: 50, refresh_queue: 4 })?
+    defer c.release()
+    let calls = std.sync.Atomic.new<u64>(0)
+    let rig = new_refresher_rig(20, 500)
+    defer close_refresher_rig(move rig)
+    assert fetch_u64(c, "blocker", 0, .Value(1), calls) == .Value(1)
+    assert fetch_u64(c, "target", 0, .Value(2), calls) == .Value(2)
+
+    let c_ref = c.share()
+    defer c_ref.release()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let rt = fork { refresher_worker(c_ref, rig) }
+            assert_wait_metric(c, .Refreshers, 1)
+            assert fetch_u64(c, "blocker", 20, .Value(99), calls) == .Value(1)
+            assert_wait_flag(rig.started)
+            assert fetch_u64(c, "target", 20, .Value(99), calls) == .Value(2)
+            assert fetch_u64(c, "target", 100, .Value(777), calls) == .Value(777)
+            rig.gate.notify_all()
+            assert_wait_metric(c, .LoadsOk, 4)
+            c.close()
+            assert std.tasks.Task.join_ok(move rt)
+        }
+    }
+    assert rig.load_count.load(.Acquire) == 1
+    assert fetch_u64(c, "target", 105, .Value(999), calls) == .Value(777)
+    assert calls.load(.Acquire) == 3
+    assert_slots_balanced(c)
+}
+
+test "Loading without a refresher refreshes inline while concurrent stale callers receive stale values" {
+    let c = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 8, ttl_ns: 10, stale_ns: 100, retry_ns: 30 })?
+    defer c.release()
+    let calls = std.sync.Atomic.new<u64>(0)
+    assert fetch_u64(c, "k", 0, .Value(10), calls) == .Value(10)
+    let g1 = new_gate_pair()
+    defer close_gate_pair(move g1)
+    let g2 = new_gate_pair()
+    defer close_gate_pair(move g2)
+    let g3 = new_gate_pair()
+    defer close_gate_pair(move g3)
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (leader_r, concurrent_r, expired_r) = scope {
+            let t1 = fork { fetch_gated(c, "k", 20, .Value(20), calls, g1) }
+            assert_wait_flag(g1.started)
+            let cr = fetch_u64(c, "k", 25, .Value(999), calls)
+            let t2 = fork { fetch_u64(c, "k", 200, .Value(777), calls) }
+            assert_wait_metric(c, .Coalesced, 1)
+            g1.release.notify_all()
+            (std.tasks.Task.join_ok(move t1), cr, std.tasks.Task.join_ok(move t2))
+        }
+        assert leader_r == .Value(20)
+        assert concurrent_r == .Value(10)
+        assert expired_r == .Value(20)
+
+        let (inline_fail_r, stale_peer_r) = scope {
+            let t1 = fork { fetch_gated(c, "k", 40, .Failed(500), calls, g2) }
+            assert_wait_flag(g2.started)
+            let pr = fetch_u64(c, "k", 45, .Value(999), calls)
+            g2.release.notify_all()
+            (std.tasks.Task.join_ok(move t1), pr)
+        }
+        assert inline_fail_r == .Value(20)
+        assert stale_peer_r == .Value(20)
+        assert c.stats().loads_err == 1
+        let calls_before = calls.load(.Acquire)
+        assert fetch_u64(c, "k", 69, .Value(30), calls) == .Value(20)
+        assert calls.load(.Acquire) == calls_before
+        assert fetch_u64(c, "k", 70, .Value(30), calls) == .Value(30)
+        assert calls.load(.Acquire) == calls_before + 1
+
+        // Concurrent expired caller (t = 500 >= 180) evicts stale entry; failed refresh returns error to both.
+        let (exp_leader_r, exp_waiter_r) = scope {
+            let t1 = fork { fetch_gated(c, "k", 90, .Failed(502), calls, g3) }
+            assert_wait_flag(g3.started)
+            let t2 = fork { fetch_u64(c, "k", 500, .Value(777), calls) }
+            assert_wait_metric(c, .Coalesced, 2)
+            g3.release.notify_all()
+            (std.tasks.Task.join_ok(move t1), std.tasks.Task.join_ok(move t2))
+        }
+        assert exp_leader_r == .Failed(502)
+        assert exp_waiter_r == .Failed(502)
+    }
+    assert_slots_balanced(c)
+}
+
+test "Loading run_refresher_weighted updates value and weight and evicts displaced entries" {
+    let c = Loading.new<str, u64, LoadError>(Loading.Config { max_weight: 10, ttl_ns: 10, stale_ns: 100 })?
+    defer c.release()
+    let calls = std.sync.Atomic.new<u64>(0)
+    let rig = new_weighted_rig(20, 77, 6)
+    defer close_weighted_rig(move rig)
+    assert fetch_weighted(c, "a", 0, 1, 5) == .Value(1)
+    assert fetch_weighted(c, "b", 0, 2, 5) == .Value(2)
+
+    let c_ref = c.share()
+    defer c_ref.release()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let rt = fork { refresher_weighted_worker(c_ref, rig) }
+            assert_wait_metric(c, .Refreshers, 1)
+            assert fetch_u64(c, "a", 20, .Value(999), calls) == .Value(1)
+            assert_wait_flag(rig.done)
+            assert_wait_metric(c, .LoadsOk, 3)
+            // Refreshing "a" to weight 6 evicted "b" (weight 5; 6 + 5 = 11 > 10).
+            assert fetch_u64(c, "a", 21, .Value(999), calls) == .Value(77)
+            assert_slot_counts(c, 1)
+            assert calls.load(.Acquire) == 0
+            c.close()
+            assert std.tasks.Task.join_ok(move rt)
+        }
+    }
+    assert_slots_balanced(c)
+}
+
+test "Loading close drops queued refreshes and switches stale hits to inline refresh" {
+    let c = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 8, ttl_ns: 10, stale_ns: 100, refresh_queue: 4 })?
+    defer c.release()
+    let calls = std.sync.Atomic.new<u64>(0)
+    let rig = new_refresher_rig(20, 500)
+    defer close_refresher_rig(move rig)
+    assert fetch_u64(c, "blocker", 0, .Value(1), calls) == .Value(1)
+    assert fetch_u64(c, "queued", 0, .Value(2), calls) == .Value(2)
+
+    let c_ref = c.share()
+    defer c_ref.release()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let rt = fork { refresher_worker(c_ref, rig) }
+            assert_wait_metric(c, .Refreshers, 1)
+            assert fetch_u64(c, "blocker", 20, .Value(99), calls) == .Value(1)
+            assert_wait_flag(rig.started)
+            assert fetch_u64(c, "queued", 20, .Value(99), calls) == .Value(2)
+            c.close()
+            assert fetch_u64(c, "queued", 25, .Value(888), calls) == .Value(888)
+            rig.gate.notify_all()
+            assert std.tasks.Task.join_ok(move rt)
+        }
+    }
+    assert rig.load_count.load(.Acquire) == 1
+    assert fetch_u64(c, "queued", 26, .Value(999), calls) == .Value(888)
+    assert calls.load(.Acquire) == 3
+    assert_slots_balanced(c)
+}
+
+test "Loading preserves negative backoff past stale_until for inline and background failed refreshes" {
+    // Inline refresh: stale_until = 30, failed refresh at t = 20 with retry_ns = 50 -> retry at 70.
+    let c = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 8, ttl_ns: 10, stale_ns: 20, retry_ns: 50 })?
+    defer c.release()
+    let calls = std.sync.Atomic.new<u64>(0)
+    let held = expect_held_u64(c, "k", 0, 100, calls)?
+    defer std.sync.Shared.release(move held)
+    assert read_shared_u64_ref(held) == 100
+    assert std.sync.Shared.strong_count(held) == 2
+    assert fetch_u64(c, "k", 20, .Failed(503), calls) == .Value(100)
+    assert calls.load(.Acquire) == 2
+    assert std.sync.Shared.strong_count(held) == 2
+    // Before stale_until (t = 29): serves stale without calling load.
+    assert fetch_u64(c, "k", 29, .Value(999), calls) == .Value(100)
+    assert calls.load(.Acquire) == 2
+    assert c.stats().hits_stale == 2
+    assert c.stats().hits_negative == 0
+    assert std.sync.Shared.strong_count(held) == 2
+    // At stale_until (t = 30 < 70): returns cached 503, skips load, and drops expired Shared<V>.
+    assert fetch_u64(c, "k", 30, .Value(999), calls) == .Failed(503)
+    assert calls.load(.Acquire) == 2
+    assert c.stats().hits_negative == 1
+    assert std.sync.Shared.strong_count(held) == 1
+    assert fetch_u64(c, "k", 69, .Value(999), calls) == .Failed(503)
+    assert calls.load(.Acquire) == 2
+    assert c.stats().hits_negative == 2
+    // At t = 70: backoff expired, reloads cleanly.
+    assert fetch_u64(c, "k", 70, .Value(200), calls) == .Value(200)
+    assert calls.load(.Acquire) == 3
+    assert_slots_balanced(c)
+
+    // Weight shrinks from 4 to 1 once stale Value transitions to Failure.
+    let cw = Loading.new<str, u64, LoadError>(Loading.Config { max_weight: 4, ttl_ns: 10, stale_ns: 20, retry_ns: 50 })?
+    defer cw.release()
+    let wcalls = std.sync.Atomic.new<u64>(0)
+    assert fetch_weighted(cw, "k", 0, 1, 4) == .Value(1)
+    assert fetch_u64(cw, "k", 20, .Failed(504), wcalls) == .Value(1)
+    assert fetch_u64(cw, "k", 35, .Value(999), wcalls) == .Failed(504)
+    assert fetch_weighted(cw, "other", 35, 2, 3) == .Value(2)
+    assert_slot_counts(cw, 2)
+    assert fetch_u64(cw, "k", 36, .Value(999), wcalls) == .Failed(504)
+    assert wcalls.load(.Acquire) == 1
+
+    // Retry deadline inside stale window still retries before stale_until.
+    let cs = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 8, ttl_ns: 10, stale_ns: 100, retry_ns: 20 })?
+    defer cs.release()
+    let scalls = std.sync.Atomic.new<u64>(0)
+    assert fetch_u64(cs, "k", 0, .Value(10), scalls) == .Value(10)
+    assert fetch_u64(cs, "k", 20, .Failed(500), scalls) == .Value(10)
+    assert fetch_u64(cs, "k", 39, .Value(20), scalls) == .Value(10)
+    assert scalls.load(.Acquire) == 2
+    assert fetch_u64(cs, "k", 40, .Value(20), scalls) == .Value(20)
+    assert scalls.load(.Acquire) == 3
+    assert_slots_balanced(cs)
+
+    // Background refresher: stale_until = 30, fails at store_now_ns = 25 -> retry at 75.
+    let cb = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 8, ttl_ns: 10, stale_ns: 20, retry_ns: 50, refresh_queue: 4 })?
+    defer cb.release()
+    let bcalls = std.sync.Atomic.new<u64>(0)
+    let bheld = expect_held_u64(cb, "k", 0, 10, bcalls)?
+    defer std.sync.Shared.release(move bheld)
+    assert std.sync.Shared.strong_count(bheld) == 2
+    let rig = new_refresher_rig(25, 50, .Fail, .Open)
+    defer close_refresher_rig(move rig)
+    let cb_ref = cb.share()
+    defer cb_ref.release()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let rt = fork { refresher_worker(cb_ref, rig) }
+            assert_wait_metric(cb, .Refreshers, 1)
+            assert fetch_u64(cb, "k", 20, .Value(999), bcalls) == .Value(10)
+            assert_wait_metric(cb, .LoadsErr, 1)
+            assert rig.load_count.load(.Acquire) == 1
+            assert fetch_u64(cb, "k", 29, .Value(999), bcalls) == .Value(10)
+            assert cb.stats().refreshes_queued == 1
+            assert std.sync.Shared.strong_count(bheld) == 2
+            assert fetch_u64(cb, "k", 30, .Value(999), bcalls) == .Failed(503)
+            assert cb.stats().hits_negative == 1
+            assert std.sync.Shared.strong_count(bheld) == 1
+            assert fetch_u64(cb, "k", 74, .Value(999), bcalls) == .Failed(503)
+            assert cb.stats().hits_negative == 2
+            assert bcalls.load(.Acquire) == 1
+            assert rig.load_count.load(.Acquire) == 1
+            assert fetch_u64(cb, "k", 75, .Value(20), bcalls) == .Value(20)
+            assert bcalls.load(.Acquire) == 2
+            cb.close()
+            assert std.tasks.Task.join_ok(move rt)
+        }
+    }
+    assert_slots_balanced(cb)
+}
+
+test "Loading run_refresher exits on scope cancellation without closing and drains queued flights" {
+    let c = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 8, ttl_ns: 10, stale_ns: 100, refresh_queue: 4 })?
+    defer c.release()
+    let calls = std.sync.Atomic.new<u64>(0)
+    let rig = new_refresher_rig(20, 100)
+    defer close_refresher_rig(move rig)
+    assert fetch_u64(c, "blocker", 0, .Value(1), calls) == .Value(1)
+    assert fetch_u64(c, "queued", 0, .Value(2), calls) == .Value(2)
+
+    let c_ref = c.share()
+    defer c_ref.release()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let tok = std.tasks.scope_token()
+            tok.cancel()
+            let t = fork { refresher_worker(c_ref, rig) }
+            assert std.tasks.Task.join_ok(move t)
+        }
+        assert loading_refresher_count(c) == 0
+        scope {
+            let tok = std.tasks.scope_token()
+            let t = fork { refresher_worker(c_ref, rig) }
+            assert_wait_metric(c, .Refreshers, 1)
+            tok.cancel()
+            assert std.tasks.Task.join_ok(move t)
+        }
+        assert loading_refresher_count(c) == 0
+        scope {
+            let tok = std.tasks.scope_token()
+            let t = fork { refresher_worker(c_ref, rig) }
+            assert_wait_metric(c, .Refreshers, 1)
+            assert fetch_u64(c, "blocker", 20, .Value(99), calls) == .Value(1)
+            assert_wait_flag(rig.started)
+            assert fetch_u64(c, "queued", 20, .Value(99), calls) == .Value(2)
+            tok.cancel()
+            rig.gate.notify_all()
+            assert std.tasks.Task.join_ok(move t)
+        }
+    }
+    assert loading_refresher_count(c) == 0
+    assert rig.load_count.load(.Acquire) == 1
+    let (_, _, fl_len, active_f) = loading_slot_counts(c)
+    assert fl_len == 0
+    assert active_f == 0
+    assert fetch_u64(c, "queued", 25, .Value(777), calls) == .Value(777)
+    assert fetch_u64(c, "queued", 26, .Value(999), calls) == .Value(777)
+    assert calls.load(.Acquire) == 3
+    assert_slots_balanced(c)
+}
+
+// Ambient service effects and non-Clone values
+test "Loading supports ambient service needs inside load and non-Clone values" {
+    let cs = Loading.new<u64, u64, LoadError>(Loading.Config { max_entries: 8, ttl_ns: 100, stale_ns: 100 })?
+    defer cs.release()
+    let calls = std.sync.Atomic.new<u64>(0)
+    let done = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move done)
+    let cs_ref = cs.share()
+    defer cs_ref.release()
+
+    provide { Loader.Mul10, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ok_v: Outcome = try { .Value(load_via_service(cs, 7, 0)?) } catch { LoadError { code } => .Failed(code), std.tasks.Cancelled {} => .Cancelled }
+        let ok_vw: Outcome = try { .Value(load_weighted_via_service(cs, 8, 0)?) } catch { LoadError { code } => .Failed(code), std.tasks.Cancelled {} => .Cancelled }
+        let err_r: Outcome = try { .Value(load_via_service(cs, 999, 0)?) } catch { LoadError { code } => .Failed(code), std.tasks.Cancelled {} => .Cancelled }
+        assert ok_v == .Value(70)
+        assert ok_vw == .Value(80)
+        assert err_r == .Failed(404)
+        scope {
+            let rt = fork { refresher_service_worker(cs_ref, done) }
+            assert_wait_metric(cs, .Refreshers, 1)
+            assert fetch_u64(cs, 7, 150, .Value(0), calls) == .Value(70)
+            assert calls.load(.Acquire) == 0
+            assert_wait_flag(done)
+            assert_wait_metric(cs, .LoadsOk, 3)
+            cs.close()
+            assert std.tasks.Task.join_ok(move rt)
+        }
+    }
+    assert_slots_balanced(cs)
+
+    let cnc = Loading.new<str, NonClonePayload, LoadError>(Loading.Config { max_entries: 4, ttl_ns: 100 })?
+    defer cnc.release()
+    let r1 = cnc.get("nc", 0) { _k => .Ok(NonClonePayload { id: std.sync.Atomic.new(42) }) }?
+    match move r1 {
+        .Ok(sv) => {
+            let id1 = std.sync.Shared.with(sv) { p => p.id.fetch_add(1, .AcqRel) }
+            std.sync.Shared.release(move sv)
+            assert id1 == 42
+        },
+        .Err(_) => std.r#test.fail_msg("expected initial non-Clone payload"),
+    }
+    let r2 = cnc.get("nc", 50) { _k => .Ok(NonClonePayload { id: std.sync.Atomic.new(999) }) }?
+    match move r2 {
+        .Ok(sv2) => {
+            let id2 = std.sync.Shared.with(sv2) { p => p.id.load(.Acquire) }
+            std.sync.Shared.release(move sv2)
+            assert id2 == 43
+        },
+        .Err(_) => std.r#test.fail_msg("expected cached non-Clone payload"),
+    }
+    assert_slots_balanced(cnc)
+}
+
+// Eviction, weights, and slot conservation
+test "Loading enforces LRU and TinyLFU eviction, weighted bounds, oversized rejection, and slot conservation" {
+    // Direct cache_put_evicting conservation check: before + 1 == after + evicted.len().
+    let raw = must_cache<u64, u32>(Config { max_entries: 4, max_weight: 10, policy: .TinyLfu })
+    let ev: Vec<u32> = []
+    for i in 0..120 {
+        let before = raw.len()
+        ev.clear()
+        cache_put_evicting(mut raw, i % 9, i.to_u32(), i % 15, (i % 3) != 0, (i % 5) * 2, i, mut ev)
+        assert before + 1 == raw.len() + ev.len()
+    }
+
+    let clru = Loading.new<u64, Vec<u8>, LoadError>(Loading.Config { max_entries: 3, ttl_ns: std.u64.MAX, policy: .Lru })?
+    defer clru.release()
+    for i in 0..100 {
+        let r = clru.get(i, 10) { k => .Ok([(k & 0xff).to_u8(), 1, 2, 3]) }?
+        match move r {
+            .Ok(sv) => {
+                let n = std.sync.Shared.with(sv) { b => b.len() }
+                std.sync.Shared.release(move sv)
+                assert n == 4
+            },
+            .Err(_) => std.r#test.fail_msg("unexpected error loading byte payload ${i}"),
+        }
+    }
+    assert_slot_counts(clru, 3)
+
+    let cw = Loading.new<u64, u64, LoadError>(Loading.Config { max_weight: 10, ttl_ns: 1000, policy: .Lru })?
+    defer cw.release()
+    for i in 1..=3 { assert fetch_weighted(cw, i, 0, i * 10, 4) == .Value(i * 10) }
+    assert_slot_counts(cw, 2)
+    // Oversized item (weight 20 > 10) for existing key 2 returns the value, removes prior key 2, and retains nothing.
+    assert fetch_weighted(cw, 2, 2000, 999, 20) == .Value(999)
+    assert fetch_weighted(cw, 99, 2000, 888, 50) == .Value(888)
+    assert index_key_info(cw, 2) is .None
+    assert index_key_info(cw, 99) is .None
+    assert_slots_balanced(cw)
+
+    let ct = Loading.new<u64, u64, LoadError>(Loading.Config { max_entries: 16, max_weight: 64, ttl_ns: 500, stale_ns: 200, retry_ns: 50, policy: .TinyLfu })?
+    defer ct.release()
+    for _ in 0..10 {
+        for k in 0..12 { assert fetch_weighted(ct, k, 10, k + 1, 4) == .Value(k + 1) }
+    }
+    for k in 100..400 {
+        let w = k % 70
+        let got = into_outcome(move ct.get_weighted(k, 20) { key =>
+            if (key % 13) == 0 { .Err(LoadError { code: key }) } else { .Ok((key, w)) }
+        }?)
+        if (k % 13) == 0 { assert got == .Failed(k) } else { assert got == .Value(k) }
+    }
+    assert_slots_balanced(ct)
+    for k in 500..530 { assert fetch_weighted(ct, k, 1000, k, 4) == .Value(k) }
+    assert_slots_balanced(ct)
+
+    let cbigw = Loading.new<u64, u64, LoadError>(Loading.Config { max_weight: std.u64.MAX, ttl_ns: 100, policy: .TinyLfu })?
+    defer cbigw.release()
+    let half = (std.u64.MAX / 2) + 10
+    assert fetch_weighted(cbigw, 1, 0, 1, half) == .Value(1)
+    assert fetch_weighted(cbigw, 2, 0, 2, half) == .Value(2)
+    assert_slots_balanced(cbigw)
+}
+
+test "Loading weight-only mode clamps zero-weight loads and refreshes to weight 1" {
+    let calls = std.sync.Atomic.new<u64>(0)
+    for policy in POLICIES {
+        let c = Loading.new<u64, u64, LoadError>(Loading.Config { max_entries: 0, max_weight: 4, policy, ttl_ns: 100 })?
+        defer c.release()
+        assert_weight_only_zero_bounded(c)?
+    }
+
+    let both = Loading.new<u64, u64, LoadError>(Loading.Config { max_entries: 5, max_weight: 2, policy: .Lru, ttl_ns: 100 })?
+    defer both.release()
+    // With max_entries > 0, weight 0 stays 0 and max_entries bounds retained count.
+    for i in 0..12 { assert fetch_weighted(both, i, 0, i, 0) == .Value(i) }
+    assert_slot_counts(both, 5)
+    assert expect_key_info(both, 11)?.weight == 0
+
+    // run_refresher_weighted returning weight 0 is also clamped to 1 in weight-only mode.
+    let cr = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 0, max_weight: 2, ttl_ns: 10, stale_ns: 100 })?
+    defer cr.release()
+    let rig = new_weighted_rig(20, 11, 0)
+    defer close_weighted_rig(move rig)
+    assert fetch_u64(cr, "a", 0, .Value(1), calls) == .Value(1)
+    assert fetch_u64(cr, "b", 0, .Value(2), calls) == .Value(2)
+    let cr_ref = cr.share()
+    defer cr_ref.release()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let rt = fork { refresher_weighted_worker(cr_ref, rig) }
+            assert_wait_metric(cr, .Refreshers, 1)
+            assert fetch_u64(cr, "a", 20, .Value(99), calls) == .Value(1)
+            assert_wait_flag(rig.done)
+            assert_wait_metric(cr, .LoadsOk, 3)
+            for k in ["a", "b"] {
+                match index_key_info(cr, k) {
+                    .Some(info) => assert info.weight == 1,
+                    .None => std.r#test.fail_msg("expected key ${k} in Loading index"),
+                }
+            }
+            // Adding a 3rd zero-weight key must evict because "a" (0 -> 1) + "b" (1) already fill max_weight 2.
+            assert fetch_weighted(cr, "c", 21, 3, 0) == .Value(3)
+            assert_slot_counts(cr, 2)
+            assert calls.load(.Acquire) == 2
+            cr.close()
+            assert std.tasks.Task.join_ok(move rt)
+        }
+    }
+    assert_slots_balanced(cr)
+}
+
+// Stale-to-negative flush, compaction, in-place TTL, and u64.MAX TinyLFU growth
+test "Loading flushes due stale-to-negative transitions before eviction for LRU and TinyLFU" {
+    for policy in POLICIES {
+        let c = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 0, max_weight: 4, policy, ttl_ns: 10, stale_ns: 20, retry_ns: 45 })?
+        defer c.release()
+        let calls = std.sync.Atomic.new<u64>(0)
+        let hold = expect_held_u64(c, "A", 0, 100, calls, .Some(4))?
+        defer std.sync.Shared.release(move hold)
+        assert_stale_flush_before_eviction(c, hold, calls)
+    }
+
+    // Due weight-4 shrink runs before due weight-0 growth so 0 -> 1 does not evict B early.
+    let cz = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 4, max_weight: 4, policy: .Lru, ttl_ns: 10, stale_ns: 20, retry_ns: 45 })?
+    defer cz.release()
+    let zcalls = std.sync.Atomic.new<u64>(0)
+    assert fetch_weighted(cz, "A", 0, 1, 0) == .Value(1)
+    assert fetch_weighted(cz, "B", 2, 2, 4) == .Value(2)
+    assert fetch_u64(cz, "A", 25, .Failed(501), zcalls) == .Value(1)
+    assert fetch_u64(cz, "B", 25, .Failed(502), zcalls) == .Value(2)
+    assert zcalls.load(.Acquire) == 2
+    assert fetch_weighted_counted(cz, "C", 35, 3, 2, zcalls) == .Value(3)
+    assert_slot_counts(cz, 3)
+    assert fetch_u64(cz, "A", 40, .Value(999), zcalls) == .Failed(501)
+    assert fetch_u64(cz, "B", 40, .Value(999), zcalls) == .Failed(502)
+    assert zcalls.load(.Acquire) == 3
+}
+
+test "Loading compacts the pending stale-to-negative heap and purges past-backoff entries" {
+    let cc = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 4, ttl_ns: 10, stale_ns: 20, retry_ns: 45 })?
+    defer cc.release()
+    let ccalls = std.sync.Atomic.new<u64>(0)
+    for _ in 0..100 {
+        assert fetch_u64(cc, "k", 0, .Value(10), ccalls) == .Value(10)
+        assert fetch_u64(cc, "k", 25, .Failed(503), ccalls) == .Value(10)
+        // loading_pending_push compacts at 2 * entries.len() + 16 before pushing.
+        assert loading_pending_len(cc) <= index_entries_len(cc) * 2 + 16
+        cc.invalidate("k")
+    }
+    assert loading_pending_len(cc) <= 24
+    assert ccalls.load(.Acquire) == 200
+    assert_slot_counts(cc, 0)
+
+    let wcfg = Loading.Config { max_entries: 0, max_weight: 4, ttl_ns: 10, stale_ns: 20, retry_ns: 45 }
+    let cl = Loading.new<str, u64, LoadError>(wcfg)?
+    defer cl.release()
+    let lcalls = std.sync.Atomic.new<u64>(0)
+    assert fetch_weighted(cl, "live", 0, 1, 3) == .Value(1)
+    assert fetch_u64(cl, "live", 25, .Failed(505), lcalls) == .Value(1)
+    for _ in 0..60 {
+        assert fetch_u64(cl, "churn", 0, .Value(2), lcalls) == .Value(2)
+        assert fetch_u64(cl, "churn", 25, .Failed(506), lcalls) == .Value(2)
+        cl.invalidate("churn")
+    }
+    assert loading_pending_len(cl) <= 32
+    assert fetch_weighted(cl, "big", 35, 3, 3) == .Value(3)
+    assert_slot_counts(cl, 2)
+    assert fetch_u64(cl, "live", 40, .Value(999), lcalls) == .Failed(505)
+    assert fetch_u64(cl, "big", 40, .Value(999), lcalls) == .Value(3)
+    assert lcalls.load(.Acquire) == 121
+
+    let cp = Loading.new<str, u64, LoadError>(wcfg)?
+    defer cp.release()
+    let pcalls = std.sync.Atomic.new<u64>(0)
+    let pa_hold = expect_held_u64(cp, "A", 0, 11, pcalls, .Some(4))?
+    defer std.sync.Shared.release(move pa_hold)
+    assert std.sync.Shared.strong_count(pa_hold) == 2
+    assert fetch_u64(cp, "A", 25, .Failed(507), pcalls) == .Value(11)
+    assert pcalls.load(.Acquire) == 2
+    assert fetch_weighted_counted(cp, "B", 75, 22, 4, pcalls) == .Value(22)
+    assert std.sync.Shared.strong_count(pa_hold) == 1
+    assert_slot_counts(cp, 1)
+    assert loading_pending_len(cp) == 0
+    assert fetch_u64(cp, "B", 76, .Value(999), pcalls) == .Value(22)
+    assert pcalls.load(.Acquire) == 3
+    assert cp.stats().hits_negative == 0
+    assert fetch_u64(cp, "A", 76, .Value(33), pcalls) == .Value(33)
+    assert pcalls.load(.Acquire) == 4
+    assert_slots_balanced(cp)
+}
+
+test "Loading eager flush preserves LRU order and does not resurrect evicted zero-weight entries" {
+    // Case 1: Entries-only LRU; eager flush of A at t = 31 must not promote A ahead of B.
+    let ce = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 2, max_weight: 0, policy: .Lru, ttl_ns: 10, stale_ns: 20, retry_ns: 50 })?
+    defer ce.release()
+    let ecalls = std.sync.Atomic.new<u64>(0)
+    assert fetch_u64(ce, "A", 0, .Value(1), ecalls) == .Value(1)
+    assert fetch_u64(ce, "A", 11, .Failed(501), ecalls) == .Value(1)
+    assert fetch_u64(ce, "B", 25, .Value(2), ecalls) == .Value(2)
+    assert fetch_u64(ce, "C", 31, .Value(3), ecalls) == .Value(3)
+    assert ecalls.load(.Acquire) == 4
+    assert_slot_counts(ce, 2)
+    assert fetch_u64(ce, "B", 32, .Value(999), ecalls) == .Value(2)
+    assert fetch_u64(ce, "C", 32, .Value(999), ecalls) == .Value(3)
+    assert ecalls.load(.Acquire) == 4
+    assert ce.stats().hits_negative == 0
+    assert fetch_u64(ce, "A", 32, .Value(99), ecalls) == .Value(99)
+    assert ecalls.load(.Acquire) == 5
+    assert_slots_balanced(ce)
+
+    // Case 2: Weighted + max_entries LRU; shrinking A (4 -> 1) in place must not promote A ahead of B.
+    let cw = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 2, max_weight: 10, policy: .Lru, ttl_ns: 10, stale_ns: 20, retry_ns: 50 })?
+    defer cw.release()
+    let wcalls = std.sync.Atomic.new<u64>(0)
+    assert fetch_weighted(cw, "A", 0, 1, 4) == .Value(1)
+    assert fetch_u64(cw, "A", 11, .Failed(501), wcalls) == .Value(1)
+    assert fetch_weighted(cw, "B", 25, 2, 4) == .Value(2)
+    assert fetch_weighted(cw, "C", 31, 3, 4) == .Value(3)
+    assert fetch_u64(cw, "B", 32, .Value(999), wcalls) == .Value(2)
+    assert fetch_u64(cw, "C", 32, .Value(999), wcalls) == .Value(3)
+    assert wcalls.load(.Acquire) == 1
+    assert cw.stats().hits_negative == 0
+    assert_slots_balanced(cw)
+
+    // Case 3: Multiple zero-weight deferred growths (LRU: B, A, X, Y); evicted B is not resurrected.
+    let zcfg = Loading.Config { max_entries: 5, max_weight: 2, policy: .Lru, ttl_ns: 10, stale_ns: 20, retry_ns: 50 }
+    let cz = Loading.new<str, u64, LoadError>(zcfg)?
+    defer cz.release()
+    let zcalls = std.sync.Atomic.new<u64>(0)
+    assert fetch_weighted(cz, "A", 0, 1, 0) == .Value(1)
+    assert fetch_weighted(cz, "B", 1, 2, 0) == .Value(2)
+    assert fetch_u64(cz, "B", 12, .Failed(502), zcalls) == .Value(2)
+    assert fetch_u64(cz, "A", 13, .Failed(501), zcalls) == .Value(1)
+    assert fetch_weighted(cz, "X", 25, 10, 1) == .Value(10)
+    assert fetch_weighted(cz, "Y", 26, 20, 1) == .Value(20)
+    assert fetch_weighted(cz, "C", 32, 30, 0) == .Value(30)
+    assert_slot_counts(cz, 3)
+    assert fetch_u64(cz, "X", 33, .Value(999), zcalls) == .Value(10)
+    assert fetch_u64(cz, "Y", 33, .Value(999), zcalls) == .Value(20)
+    assert fetch_u64(cz, "C", 33, .Value(999), zcalls) == .Value(30)
+    assert zcalls.load(.Acquire) == 2
+    assert cz.stats().hits_negative == 0
+    assert fetch_weighted_counted(cz, "B", 33, 200, 0, zcalls) == .Value(200)
+    assert zcalls.load(.Acquire) == 3
+    assert cz.stats().hits_negative == 0
+    assert_slots_balanced(cz)
+
+    // Case 4: A is not the tail (LRU: X, A, B, Y; X expires at 32); A evicts X, B evicts A.
+    let cz2 = Loading.new<str, u64, LoadError>(zcfg)?
+    defer cz2.release()
+    let z2calls = std.sync.Atomic.new<u64>(0)
+    assert fetch_weighted(cz2, "A", 0, 1, 0) == .Value(1)
+    assert fetch_weighted(cz2, "B", 1, 2, 0) == .Value(2)
+    assert fetch_weighted(cz2, "X", 2, 10, 1) == .Value(10)
+    assert fetch_u64(cz2, "A", 12, .Failed(501), z2calls) == .Value(1)
+    assert fetch_u64(cz2, "B", 13, .Failed(502), z2calls) == .Value(2)
+    assert fetch_weighted(cz2, "Y", 25, 20, 1) == .Value(20)
+    assert fetch_weighted(cz2, "C", 31, 30, 0) == .Value(30)
+    assert_slot_counts(cz2, 3)
+    assert fetch_u64(cz2, "B", 31, .Value(999), z2calls) == .Failed(502)
+    assert fetch_u64(cz2, "Y", 31, .Value(999), z2calls) == .Value(20)
+    assert fetch_u64(cz2, "C", 31, .Value(999), z2calls) == .Value(30)
+    assert z2calls.load(.Acquire) == 2
+    assert cz2.stats().hits_negative == 1
+    assert_slots_balanced(cz2)
+}
+
+test "Loading handles u64.MAX LRU growth, lazy TinyLFU non-resurrection, window budget, and sketch parity" {
+    // 1. u64.MAX LRU: zero-weight A at LRU tail is evicted instead of newer max-weight B.
+    let cm = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 3, max_weight: std.u64.MAX, policy: .Lru, ttl_ns: 10, stale_ns: 20, retry_ns: 50 })?
+    defer cm.release()
+    let mcalls = std.sync.Atomic.new<u64>(0)
+    assert fetch_weighted(cm, "A", 0, 1, 0) == .Value(1)
+    assert fetch_u64(cm, "A", 12, .Failed(501), mcalls) == .Value(1)
+    assert fetch_weighted(cm, "B", 25, 2, std.u64.MAX) == .Value(2)
+    assert fetch_weighted(cm, "C", 31, 3, 0) == .Value(3)
+    assert_slot_counts(cm, 2)
+    assert fetch_u64(cm, "B", 32, .Value(999), mcalls) == .Value(2)
+    assert fetch_u64(cm, "C", 32, .Value(999), mcalls) == .Value(3)
+    assert mcalls.load(.Acquire) == 1
+    assert cm.stats().hits_negative == 0
+    assert fetch_weighted_counted(cm, "A", 32, 99, 0, mcalls) == .Value(99)
+    assert mcalls.load(.Acquire) == 2
+    assert cm.stats().hits_negative == 0
+    assert_slots_balanced(cm)
+
+    // 2. Lazy zero-weight conversion under TinyLFU: X returns cached error but is not resurrected.
+    let ct = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 16, max_weight: 100, policy: .TinyLfu, ttl_ns: 10, stale_ns: 20, retry_ns: 50 })?
+    defer ct.release()
+    let tcalls = std.sync.Atomic.new<u64>(0)
+    assert fetch_weighted(ct, "A", 0, 1, 0) == .Value(1)
+    assert fetch_weighted(ct, "B", 10, 2, 100) == .Value(2)
+    for _ in 0..6 { assert fetch_u64(ct, "B", 11, .Value(999), tcalls) == .Value(2) }
+    // Insert X at t = 13 (stays in Window, weight 0, stale_until = 43) and fail at t = 24 (backoff = 74).
+    assert fetch_weighted(ct, "X", 13, 3, 0) == .Value(3)
+    assert fetch_u64(ct, "X", 24, .Failed(502), tcalls) == .Value(3)
+    // Refresh B at t = 25 so B stays live through t = 55 in Probation (weight 100 > prot_max_weight).
+    assert fetch_weighted(ct, "B", 25, 22, 100) == .Value(22)
+    // Fail A at t = 26 (promotes A to Protected, leaving B sole Probation entry; stale_until = 30, backoff = 76).
+    assert fetch_u64(ct, "A", 26, .Failed(501), tcalls) == .Value(1)
+    assert index_key_seg(ct, "A") == .Some(SEG_PROTECTED)
+    assert index_key_seg(ct, "B") == .Some(SEG_PROBATION)
+    assert index_key_seg(ct, "X") == .Some(SEG_WINDOW)
+    assert index_sketch_estimate(ct, "B") > index_sketch_estimate(ct, "X") + 1
+    // Triggering read of X at t = 44 returns 502, but X was evicted during A's growth and stays absent.
+    assert fetch_u64(ct, "X", 44, .Value(999), tcalls) == .Failed(502)
+    assert ct.stats().hits_negative == 1
+    assert index_key_seg(ct, "X") is .None
+    assert index_key_seg(ct, "A") is .Some(_)
+    assert_slot_counts(ct, 1)
+    assert fetch_u64(ct, "X", 45, .Value(333), tcalls) == .Value(333)
+    assert tcalls.load(.Acquire) == 3
+    assert ct.stats().hits_negative == 1
+    assert_slots_balanced(ct)
+
+    // 3. TinyLFU Window normalization when expiry purge alone resolves global over-capacity.
+    let cb = Loading.new<str, u64, LoadError>(Loading.Config { max_entries: 200, max_weight: 200, policy: .TinyLfu, ttl_ns: 10, stale_ns: 20, retry_ns: 10 })?
+    defer cb.release()
+    let bcalls = std.sync.Atomic.new<u64>(0)
+    assert fetch_weighted(cb, "B", 0, 1, 198) == .Value(1)
+    assert fetch_weighted(cb, "A", 1, 2, 0) == .Value(2)
+    assert fetch_weighted(cb, "C", 20, 3, 2) == .Value(3)
+    assert index_key_seg(cb, "A") == .Some(SEG_WINDOW)
+    assert index_key_seg(cb, "C") == .Some(SEG_WINDOW)
+    assert fetch_u64(cb, "A", 29, .Failed(501), bcalls) == .Value(2)
+    // At t = 31: B is expired (30), A is due (31) and grows 0 -> 1; C's retry (41) <= stale (50)
+    // so loading_record_err does not issue an index put of C after flushing.
+    assert fetch_u64(cb, "C", 31, .Failed(502), bcalls) == .Value(3)
+    assert bcalls.load(.Acquire) == 2
+    let (win_w, win_max) = index_win_budget(cb)
+    assert win_w <= win_max
+    assert_slots_balanced(cb)
+
+    // 4. TinyLFU sketch parity: eager-then-read vs lazy-on-read produce identical sketch counts.
+    let pcfg = Loading.Config { max_entries: 16, policy: .TinyLfu, ttl_ns: 10, stale_ns: 20, retry_ns: 50 }
+    let c_eager = Loading.new<str, u64, LoadError>(pcfg)?
+    defer c_eager.release()
+    let c_lazy = Loading.new<str, u64, LoadError>(pcfg)?
+    defer c_lazy.release()
+    let pcalls = std.sync.Atomic.new<u64>(0)
+    assert fetch_u64(c_eager, "A", 0, .Value(1), pcalls) == .Value(1)
+    assert fetch_u64(c_eager, "A", 12, .Failed(501), pcalls) == .Value(1)
+    assert fetch_u64(c_lazy, "A", 0, .Value(1), pcalls) == .Value(1)
+    assert fetch_u64(c_lazy, "A", 12, .Failed(501), pcalls) == .Value(1)
+    assert fetch_u64(c_eager, "B", 35, .Value(2), pcalls) == .Value(2)
+    assert fetch_u64(c_eager, "A", 36, .Value(999), pcalls) == .Failed(501)
+    assert fetch_u64(c_lazy, "A", 35, .Value(999), pcalls) == .Failed(501)
+    assert pcalls.load(.Acquire) == 5
+    assert index_sketch_estimate(c_eager, "A") == index_sketch_estimate(c_lazy, "A")
+    assert_slots_balanced(c_eager)
+    assert_slots_balanced(c_lazy)
+}
+
+test "Loading failed stale refresh extending backoff updates TTL in place on LRU" {
+    let calls = std.sync.Atomic.new<u64>(0)
+    let cfg = Loading.Config { max_entries: 2, policy: .Lru, ttl_ns: 10, stale_ns: 20, retry_ns: 50 }
+
+    let cl = Loading.new<str, u64, LoadError>(cfg)?
+    defer cl.release()
+    assert fetch_u64(cl, "a", 0, .Value(1), calls) == .Value(1)
+    assert fetch_u64(cl, "b", 5, .Value(2), calls) == .Value(2)
+    let chk_lru = assert_record_error_in_place(cl, "a", 20, 50, 7)
+    assert chk_lru.is_lru_tail
+    assert chk_lru.deadline == .Some(70)
+    assert loading_pending_len(cl) == 1
+    // Because "a" stayed at the LRU tail, inserting "c" evicts "a" rather than "b".
+    assert fetch_u64(cl, "c", 25, .Value(3), calls) == .Value(3)
+    assert index_key_seg(cl, "a") is .None
+    assert index_key_seg(cl, "b") is .Some(_)
+    assert_slots_balanced(cl)
+
+    // Without eviction, the stale value stays until stale_until (30), then serves the cached
+    // negative error until next_refresh_ns (70), and reloads at 70.
+    let cl_neg = Loading.new<str, u64, LoadError>(cfg)?
+    defer cl_neg.release()
+    assert fetch_u64(cl_neg, "a", 0, .Value(1), calls) == .Value(1)
+    let chk_neg = assert_record_error_in_place(cl_neg, "a", 20, 50, 9)
+    assert chk_neg.is_lru_tail
+    assert chk_neg.deadline == .Some(70)
+    let c0 = calls.load(.Acquire)
+    assert fetch_u64(cl_neg, "a", 25, .Failed(99), calls) == .Value(1)
+    assert fetch_u64(cl_neg, "a", 35, .Failed(99), calls) == .Failed(9)
+    assert calls.load(.Acquire) == c0
+    assert fetch_u64(cl_neg, "a", 70, .Value(42), calls) == .Value(42)
+    assert calls.load(.Acquire) == c0 + 1
+    assert_slots_balanced(cl_neg)
+}
+
+test "Loading failed stale refresh extending backoff preserves TinyLFU segment and sketch" {
+    let calls = std.sync.Atomic.new<u64>(0)
+    let ext_cfg = Loading.Config { max_entries: 16, policy: .TinyLfu, ttl_ns: 10, stale_ns: 20, retry_ns: 50 }
+    let ct = Loading.new<str, u64, LoadError>(ext_cfg)?
+    defer ct.release()
+    assert fetch_u64(ct, "a", 0, .Value(1), calls) == .Value(1)
+    assert fetch_u64(ct, "b", 1, .Value(2), calls) == .Value(2)
+    assert index_key_seg(ct, "a") == .Some(SEG_PROBATION)
+    let est0 = index_sketch_estimate(ct, "a")
+
+    let chk_ext = assert_record_error_in_place(ct, "a", 20, 50, 11)
+    assert chk_ext.seq_changed
+    assert chk_ext.live_pending == 1
+    assert chk_ext.deadline == .Some(70)
+    assert loading_pending_len(ct) == 1
+    assert index_key_seg(ct, "a") == .Some(SEG_PROBATION)
+    assert index_sketch_estimate(ct, "a") == est0
+
+    // Overflowing retry_ns clears the custom-expiry heap node without promoting or bumping sketch,
+    // and advances seq so only the replacement pending negative node (12) remains live.
+    let chk_ovf = assert_record_error_in_place(ct, "a", 21, std.u64.MAX, 12)
+    assert chk_ovf.seq_changed
+    assert chk_ovf.live_pending == 1
+    assert chk_ovf.deadline is .None
+    assert loading_pending_len(ct) == 2
+    assert index_key_seg(ct, "a") == .Some(SEG_PROBATION)
+    assert index_sketch_estimate(ct, "a") == est0
+    assert fetch_u64(ct, "c", 35, .Value(3), calls) == .Value(3)
+    assert loading_pending_len(ct) == 0
+    assert fetch_u64(ct, "a", 35, .Failed(99), calls) == .Failed(12)
+    assert fetch_u64(ct, "a", std.u64.MAX - 1, .Failed(99), calls) == .Failed(12)
+    assert_slots_balanced(ct)
+
+    // Inline failed stale refresh must not double-count in TinyLFU when retry_ns outlives stale_until.
+    let c_ext = Loading.new<str, u64, LoadError>(ext_cfg)?
+    defer c_ext.release()
+    let c_short = Loading.new<str, u64, LoadError>(Loading.Config { retry_ns: 5, ..ext_cfg })?
+    defer c_short.release()
+    assert fetch_u64(c_ext, "a", 0, .Value(1), calls) == .Value(1)
+    assert fetch_u64(c_short, "a", 0, .Value(1), calls) == .Value(1)
+    assert fetch_u64(c_ext, "a", 12, .Failed(77), calls) == .Value(1)
+    assert fetch_u64(c_short, "a", 12, .Failed(77), calls) == .Value(1)
+    assert calls.load(.Acquire) == 7
+    assert index_sketch_estimate(c_ext, "a") == index_sketch_estimate(c_short, "a")
+    assert index_stats(c_ext).updates == 0
+    assert index_stats(c_short).updates == 0
+    assert_slots_balanced(c_ext)
+    assert_slots_balanced(c_short)
+}
+
+test "Loading u64.MAX TinyLFU growth promotes a hot window candidate and relocates the target" {
+    let calls = std.sync.Atomic.new<u64>(0)
+    let c = new_tinylfu_u64_max()?
+    defer c.release()
+    assert_populate_tinylfu_u64_max(c, calls, 511)
+    // Boost cand above vic inside SEG_WINDOW, then touch target (in backoff) so cand sits at seg_tail[0].
+    for _ in 0..5 { assert fetch_u64(c, "cand", 21, .Value(999), calls) == .Value(2) }
+    assert fetch_u64(c, "target", 21, .Value(999), calls) == .Value(3)
+
+    let vic0 = expect_key_info(c, "vic")?
+    let cand0 = expect_key_info(c, "cand")?
+    let tgt0 = expect_key_info(c, "target")?
+    assert vic0.slot == 0
+    assert vic0.seg == SEG_PROBATION
+    assert cand0.slot == 1
+    assert cand0.seg == SEG_WINDOW
+    assert tgt0.slot == 2
+    assert tgt0.seg == SEG_WINDOW
+    assert index_sketch_estimate(c, "cand") > index_sketch_estimate(c, "vic")
+
+    // Eager flush at t = 33: cand promotes to SEG_PROBATION, vic is evicted, target relocates 2 -> 0 and grows to weight 1.
+    assert fetch_weighted(c, "trigger", 33, 9, 0) == .Value(9)
+    assert index_key_info(c, "vic") is .None
+    let cand1 = expect_key_info(c, "cand")?
+    let tgt1 = expect_key_info(c, "target")?
+    assert cand1.seg == SEG_PROBATION
+    assert tgt1.slot == 0
+    assert tgt1.seg == SEG_WINDOW
+    assert tgt1.weight == 1
+    assert_index_evictions(c, 0, 1, 0)
+    assert index_stats(c).weight == 1
+    assert index_seg_weight(c, SEG_WINDOW) == 1
+    assert index_seg_weight(c, SEG_PROBATION) == 0
+    assert fetch_u64(c, "target", 34, .Value(999), calls) == .Failed(511)
+    assert calls.load(.Acquire) == 1
+    assert_slots_balanced(c)
+}
+
+test "Loading u64.MAX TinyLFU growth rejects cold window entries and drops the target" {
+    let calls = std.sync.Atomic.new<u64>(0)
+    let c = new_tinylfu_u64_max()?
+    defer c.release()
+    assert_populate_tinylfu_u64_max(c, calls, 512)
+    for _ in 0..5 { assert fetch_u64(c, "vic", 21, .Value(999), calls) == .Value(1) }
+    assert index_sketch_estimate(c, "cand") <= index_sketch_estimate(c, "vic")
+    assert index_sketch_estimate(c, "target") <= index_sketch_estimate(c, "vic")
+
+    assert fetch_weighted(c, "trigger", 33, 9, 0) == .Value(9)
+    assert index_key_info(c, "cand") is .None
+    assert index_key_info(c, "target") is .None
+    assert expect_key_info(c, "vic")?.weight == std.u64.MAX
+    assert_index_evictions(c, 2, 2, 0)
+    assert index_stats(c).weight == std.u64.MAX
+    assert index_seg_weight(c, SEG_PROBATION) == std.u64.MAX
+    assert calls.load(.Acquire) == 1
+    assert_slots_balanced(c)
+}
+
+test "Loading u64.MAX TinyLFU growth expiry purge avoids eviction for live and expired targets" {
+    let calls = std.sync.Atomic.new<u64>(0)
+
+    let c1 = new_tinylfu_u64_max()?
+    defer c1.release()
+    assert fetch_weighted(c1, "exp", 0, 1, std.u64.MAX) == .Value(1)
+    assert fetch_weighted(c1, "target", 2, 3, 0) == .Value(3)
+    assert fetch_u64(c1, "target", 13, .Failed(513), calls) == .Value(3)
+    let t1_pre = expect_key_info(c1, "target")?
+    assert t1_pre.slot == 1
+    assert t1_pre.weight == 0
+    assert fetch_weighted(c1, "trigger", 33, 9, 0) == .Value(9)
+    assert index_key_info(c1, "exp") is .None
+    let t1 = expect_key_info(c1, "target")?
+    assert t1.slot == 0
+    assert t1.weight == 1
+    assert_index_evictions(c1, 0, 0, 1)
+    assert fetch_u64(c1, "target", 34, .Value(999), calls) == .Failed(513)
+    assert calls.load(.Acquire) == 1
+    assert_slots_balanced(c1)
+
+    // Expiry purge removes target itself (weight 0, expires at t = 30) before loading_evict_for_u64_max_grow runs.
+    let c2 = new_tinylfu_u64_max()?
+    defer c2.release()
+    assert fetch_weighted(c2, "target", 0, 3, 0) == .Value(3)
+    assert fetch_weighted(c2, "vic", 20, 1, std.u64.MAX) == .Value(1)
+    let t2 = expect_key_info(c2, "target")?
+    assert t2.weight == 0
+    assert index_stats(c2).weight == std.u64.MAX
+    let trash = Vec.with_capacity<std.sync.Shared<u64>>(0)
+    let state = loading_lock(c2)
+    loading_reweight_entry_to_one(mut state, "target", t2.arena_slot, 35, mut trash)
+    loading_unlock(c2, move state)
+    loading_release_vals(move trash)
+    assert index_key_info(c2, "target") is .None
+    assert expect_key_info(c2, "vic")?.weight == std.u64.MAX
+    assert_index_evictions(c2, 0, 0, 1)
+    assert_slots_balanced(c2)
+}
+
+// Seeded property tests
+test "seeded deadline arithmetic matches extended-u64 infinity model" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _ in 0..80 {
+        let base = pick_edge_u64(mut t)
+        let span1 = pick_edge_u64(mut t)
+        let span2 = pick_edge_u64(mut t)
+        let now_ns = pick_edge_u64(mut t)
+        let other_raw = pick_edge_u64(mut t)
+        let d3: Option<u64> = if t.pick(5) == 0 { .None } else { .Some(other_raw) }
+
+        let d1 = loading_deadline_add(base, span1)
+        let e1 = ExtendedTime.add(.Finite(base), span1)
+        assert ExtendedTime.from_option(d1) == e1
+        let d2 = loading_deadline_add_opt(d1, span2)
+        assert ExtendedTime.from_option(d2) == e1.add(span2)
+        let want_passed = match e1 { .Finite(lo) => now_ns >= lo, .Inf => false }
+        assert loading_deadline_passed(now_ns, d1) == want_passed
+
+        let e3 = ExtendedTime.from_option(d3)
+        assert !loading_deadline_after(d1, d1)
+        assert loading_deadline_after(d1, d3) == (e1 > e3)
+        assert loading_deadline_after(d3, d1) == (e3 > e1)
+        if loading_deadline_after(d2, d1) && loading_deadline_after(d1, d3) { assert loading_deadline_after(d2, d3) }
+        if loading_deadline_after(d3, d2) && loading_deadline_after(d2, d1) { assert loading_deadline_after(d3, d1) }
+        if loading_deadline_after(d2, d1) && loading_deadline_passed(now_ns, d2) { assert loading_deadline_passed(now_ns, d1) }
+
+        if d1 is .None {
+            let (use_ttl, ttl) = loading_custom_ttl(now_ns, d1)
+            assert !use_ttl
+            assert ttl == 0
+        } else if d1 is .Some(end_ns) && end_ns >= now_ns {
+            let (use_ttl, ttl) = loading_custom_ttl(now_ns, d1)
+            assert use_ttl
+            assert now_ns + ttl == end_ns
+        }
+    }
+}
+
+test "seeded pending negative min-heap matches reference multiset" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let heap: Vec<PendingNegative<u64>> = []
+    let bag: Vec<(u64, u32)> = []
+    let next_id: u64 = 0
+    for _ in 0..80 {
+        let choice = t.pick(5)
+        match choice {
+            0 | 1 | 2 => {
+                let use_edge = t.pick(4) == 0
+                let ts = if use_edge { pick_edge_u64(mut t) } else { t.pick(12) }
+                let idx = heap.len()
+                heap.push(new_pending(ts, next_id))
+                loading_pending_sift_up(mut heap, idx)
+                bag.push((ts, next_id.to_u32()))
+                next_id += 1
+                assert_heap_ordered(heap)
+            },
+            _ => {
+                assert_pop_matches_bag(mut heap, mut bag, "interleaved")?
+                assert_heap_ordered(heap)
+            },
+        }
+    }
+    assert_drain_heap(mut heap, mut bag, "interleaved")?
+    assert loading_pending_pop(mut heap) is .None
+
+    let n = t.pick(32)
+    for _ in 0..n {
+        let ts = t.pick(16)
+        heap.push(new_pending(ts, next_id))
+        bag.push((ts, next_id.to_u32()))
+        next_id += 1
+    }
+    let i = heap.len() >> 1
+    while i > 0 {
+        i -= 1
+        loading_pending_sift_down(mut heap, i)
+    }
+    assert_heap_ordered(heap)
+    assert_drain_heap(mut heap, mut bag, "heapify")?
+    assert heap.is_empty()
+}
+
+test "seeded Loading.new config validation matches independent bound predicate" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let zero_ref = RefStats {}
+    for _ in 0..60 {
+        let entry_choice = t.pick(4)
+        let max_entries = match entry_choice {
+            0 | 1 | 2 => CONFIG_ENTRY_EDGES[t.pick(CONFIG_ENTRY_EDGES.len())],
+            _ => t.uint_span(0, 256),
+        }
+        let max_weight = CONFIG_WEIGHT_EDGES[t.pick(CONFIG_WEIGHT_EDGES.len())]
+        let policy = POLICIES[t.pick(POLICIES.len())]
+        let ttl_ns = SEED_SPANS[t.pick(SEED_SPANS.len())]
+        let stale_ns = SEED_SPANS[t.pick(SEED_SPANS.len())]
+        let retry_ns = SEED_SPANS[t.pick(SEED_SPANS.len())]
+        let refresh_queue = CONFIG_QUEUE_EDGES[t.pick(CONFIG_QUEUE_EDGES.len())]
+        let want_valid = (max_entries > 0 || max_weight > 0) && max_entries <= MAX_ENTRIES
+        let base_cfg = Config { max_entries, max_weight, policy }
+        assert (try base_cfg.validate()).is_ok() == want_valid
+        // Skip huge valid TinyLFU allocations (8 MB sketch each); LRU and all invalid configs are cheap.
+        if want_valid && policy is .TinyLfu && max_entries > 256 { continue }
+        let cfg = Loading.Config { max_entries, max_weight, policy, ttl_ns, stale_ns, retry_ns, refresh_queue }
+        match move (try Loading.new<u64, u64, LoadError>(cfg)) {
+            .Err(.InvalidConfig) => assert !want_valid,
+            .Ok(c) => {
+                assert want_valid
+                assert c.stats() == zero_ref.to_stats()
+                if stale_ns == 0 || refresh_queue == 0 {
+                    c.run_refresher({ => 0 }, { _k => .Ok(1) })
+                    assert loading_refresher_count(c) == 0
+                }
+                c.close()
+                c.close()
+                c.release()
+            },
+        }
+    }
+}
+
+test "seeded sequential Loading TTL, SWR, backoff, and invalidate match reference model" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let calls = std.sync.Atomic.new<u64>(0)
+    let slots = Vec.filled(4, RefLoadSlot {})
+
+    for _ in 0..6 {
+        let ttl_ns = SEED_SPANS[t.pick(SEED_SPANS.len())]
+        let stale_ns = SEED_SPANS[t.pick(SEED_SPANS.len())]
+        let retry_ns = SEED_SPANS[t.pick(SEED_SPANS.len())]
+        let refresh_queue: u64 = if t.bool() { 4 } else { 0 }
+        let cfg = Loading.Config { max_entries: 64, policy: .Lru, ttl_ns, stale_ns, retry_ns, refresh_queue }
+        let c = Loading.new<u64, u64, LoadError>(cfg)?
+        defer c.release()
+        for k in 0..slots.len() { slots[k] = RefLoadSlot {} }
+        calls.store(0, .Release)
+        let rstats = RefStats {}
+        let now_ns: u64 = 0
+        let next_val: u64 = 1
+
+        for _ in 0..40 {
+            now_ns += t.pick(12)
+            let key = t.pick(slots.len())
+            let choice = t.pick(10)
+            match choice {
+                0 | 1 | 2 | 3 | 4 => {
+                    let reply = LoadReply.Value(next_val)
+                    next_val += 1
+                    assert fetch_u64(c, key, now_ns, reply, calls) == ref_loading_get(mut slots, mut rstats, cfg, key, now_ns, reply)
+                },
+                5 | 6 | 7 => {
+                    let reply = LoadReply.Failed(100 + next_val)
+                    next_val += 1
+                    assert fetch_u64(c, key, now_ns, reply, calls) == ref_loading_get(mut slots, mut rstats, cfg, key, now_ns, reply)
+                },
+                8 => {
+                    c.invalidate(key)
+                    slots[key] = RefLoadSlot {}
+                },
+                _ => c.close(),
+            }
+            assert c.stats() == rstats.to_stats()
+            assert calls.load(.Acquire) == rstats.loads_ok + rstats.loads_err
+            assert_slots_balanced(c)
+        }
+    }
+}
+
+test "seeded weighted Loading conserves slots, bounds, and stats partition" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let calls = std.sync.Atomic.new<u64>(0)
+
+    for _ in 0..6 {
+        let (max_entries, max_weight) = pick_small_bounds(mut t)
+        let policy = POLICIES[t.pick(POLICIES.len())]
+        let ttl_ns = SEED_SPANS[t.pick(SEED_SPANS.len())]
+        let stale_ns = SEED_SPANS[t.pick(SEED_SPANS.len())]
+        let retry_ns = SEED_SPANS[t.pick(SEED_SPANS.len())]
+        let c = Loading.new<u64, u64, LoadError>(Loading.Config { max_entries, max_weight, policy, ttl_ns, stale_ns, retry_ns })?
+        defer c.release()
+        let entry_cap = if max_entries > 0 { max_entries } else { max_weight }
+        calls.store(0, .Release)
+        let now_ns: u64 = 0
+        let total_gets: u64 = 0
+        let want_ok: u64 = 0
+        let want_err: u64 = 0
+        let next_val: u64 = 1
+
+        for _ in 0..40 {
+            now_ns += t.pick(10)
+            let key = t.pick(8)
+            let choice = t.pick(10)
+            match choice {
+                0 | 1 | 2 | 3 | 4 => {
+                    let w = t.pick(if max_weight > 0 { max_weight + 4 } else { 4 })
+                    let val = next_val
+                    next_val += 1
+                    let before_calls = calls.load(.Acquire)
+                    let got = fetch_weighted_counted(c, key, now_ns, val, w, calls)
+                    assert got != .Cancelled
+                    total_gets += 1
+                    let delta = calls.load(.Acquire) - before_calls
+                    assert delta <= 1
+                    if delta == 1 {
+                        want_ok += 1
+                        assert got == .Value(val)
+                        if max_weight > 0 && w > max_weight {
+                            assert index_key_info(c, key) is .None
+                        } else if w == 0 && index_key_info(c, key) is .Some(info) {
+                            // Count-only caches report weight 1 per entry; weight-only caches clamp 0 to 1.
+                            let want_w: u64 = if max_entries > 0 && max_weight > 0 { 0 } else { 1 }
+                            assert info.weight == want_w
+                        }
+                    }
+                },
+                5 | 6 | 7 => {
+                    let code = 200 + next_val
+                    next_val += 1
+                    let before_calls = calls.load(.Acquire)
+                    assert fetch_u64(c, key, now_ns, .Failed(code), calls) != .Cancelled
+                    total_gets += 1
+                    let delta = calls.load(.Acquire) - before_calls
+                    assert delta <= 1
+                    if delta == 1 { want_err += 1 }
+                },
+                8 => c.invalidate(key),
+                _ => c.close(),
+            }
+            assert_bounded_slots(c, entry_cap)
+            if max_weight > 0 { assert index_stats(c).weight <= max_weight }
+            let (_, active_e, _, _) = loading_slot_counts(c)
+            assert index_live_pending(c) <= active_e
+            let st = c.stats()
+            assert st.hits_fresh + st.hits_stale + st.hits_negative + st.misses + st.coalesced == total_gets
+            assert st.coalesced == 0
+            assert st.loads_ok == want_ok
+            assert st.loads_err == want_err
+            assert calls.load(.Acquire) == want_ok + want_err
+        }
+    }
+}
+
+test "seeded cache_put_evicting conserves slots and never duplicates evicted ids" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let ev: Vec<u32> = []
+    let live: Vec<bool> = []
+    for _ in 0..6 {
+        let (max_entries, max_weight) = if t.pick(4) == 3 {
+            (1 + t.pick(6), std.u64.MAX)
+        } else {
+            pick_small_bounds(mut t)
+        }
+        let policy = POLICIES[t.pick(POLICIES.len())]
+        let raw = must_cache<u64, u32>(Config { max_entries, max_weight, policy })
+        live.clear()
+        let live_count: u64 = 0
+        let now_ns: u64 = 0
+        for step in 0..50 {
+            now_ns += t.pick(6)
+            let key = t.pick(10)
+            let weight = if max_weight == std.u64.MAX {
+                let wc = t.pick(4)
+                match wc { 0 => 0, 1 => 1, 2 => (std.u64.MAX / 2) + t.pick(8), _ => std.u64.MAX }
+            } else if max_weight > 0 {
+                t.pick(max_weight + 4)
+            } else {
+                t.pick(3)
+            }
+            let use_ttl = t.pick(3) != 0
+            let ttl = if use_ttl { t.pick(12) } else { 0 }
+            let before = raw.len()
+            ev.clear()
+            live.push(true)
+            live_count += 1
+            cache_put_evicting(mut raw, key, step.to_u32(), weight, use_ttl, ttl, now_ns, mut ev)
+            assert before + 1 == raw.len() + ev.len()
+            for eid in ev {
+                let ei = eid.to_u64()
+                assert ei < live.len()
+                assert live[ei]
+                live[ei] = false
+                live_count -= 1
+            }
+            assert raw.len() == live_count
+            let seen = Vec.filled(live.len(), false)
+            for si in 0..raw.slots.len() {
+                let sid = raw.slots.get(si).val.to_u64()
+                assert sid < live.len()
+                assert live[sid]
+                assert !seen[sid]
+                seen[sid] = true
+            }
+            if max_entries > 0 { assert raw.len() <= max_entries }
+            if max_weight > 0 { assert raw.weight() <= max_weight }
+        }
+    }
+}

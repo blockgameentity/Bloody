@@ -1,0 +1,725 @@
+/// Provisioning is the sole production boundary that runs external tools.
+/// A ready provider is an immutable directory, not a compiler or link task.
+namespace blood.dev_arm64;
+
+pub const DEV_DYLIB: str = "libblood_rt_dev.dylib"
+/// Subdirectory beneath the arm64 provider cache holding compiled helper `.o` modules.
+pub const PROVIDER_OBJECTS_LEAF: str = "objects"
+/// Sibling lock-file suffix guarding provisioning of one `<64hex>` arm64 provider directory.
+pub const PROVIDER_LOCK_SUFFIX: str = ".lock"
+
+/// The Darwin provider's own identity: its object recipe and receipt domain. The source it
+/// consumes is the target-neutral `blood.dev.RuntimeSource`.
+priv const DEV_ABI: str = "blood.dev.arm64.program.v4"
+
+struct RuntimePlan {
+    hash: str
+    clang: str
+    modules: Vec<str>
+    flags: Vec<str>
+    priv compile_key: Vec<u8>
+    veneers: Vec<u8>
+    exports: Vec<str>
+    link_args: Vec<str>
+}
+
+@derive(Eq, bind.Pack)
+struct ProviderReceipt {
+    hash: str
+    digest: str
+    exports: Vec<str>
+}
+
+priv fn provision_flags() -> Vec<str> {
+    ["-arch", "arm64", "-dynamiclib", "-O2", "-ffp-contract=off", "-Werror=frame-larger-than",
+        "-fno-omit-frame-pointer", "-mmacosx-version-min=15.0",
+        "-Wl,-install_name,$RUNTIME_PATH", "-Wl,-compatibility_version,1.0.0", "-Wl,-current_version,1.0.0"]
+}
+
+/// Name the packed temporary for the duration of the read.
+priv fn hash_input<T: bind.Pack>(mut key: std.hash.Blake3, value: T) {
+    let bytes = encode_packet(value)
+    key.update(bytes.view_of())
+}
+
+priv fn runtime_plan(
+    move src: blood.dev.RuntimeSource,
+    clang: str,
+    compile_key: Vec<u8>,
+    link_key: Vec<u8>,
+) -> RuntimePlan fails { blood.dev.BackendFault } {
+    if compile_key.len() == 0 { fail invalid("empty runtime compile toolchain identity") }
+    if link_key.len() == 0 { fail invalid("empty runtime link toolchain identity") }
+    if blood.drive_core.link_first_bad_rpath_flag(src.link_args, .MachO) is .Some(bad) {
+        fail invalid("refused unsafe provider rpath: $bad")
+    }
+    if blood.drive_core.link_first_bad_lib_arg(src.link_args) is .Some(bad) {
+        fail invalid("refused unsafe provider link argument: $bad")
+    }
+    let target = try { compiler.rt_input_target(src.rt)? } catch { compiler.BodyGap { reason } => fail invalid(reason) }
+    let rt = try { compiler.dev_program_rt_ir(src.rt)? } catch { compiler.BodyGap { reason } => fail invalid(reason) }
+    let b = blood.dev.runtime_support(.Program, target)?
+    startup_bridges(mut b, src.bridges)?
+    let veneers = veneer_object(mut b, src.edges)?
+    if veneers.len() > 0 { linked_entry(mut b)? }
+    let flags: Vec<str> = [
+        "-arch", "arm64", "-O2", "-ffp-contract=off", "-fno-omit-frame-pointer",
+        "-mmacosx-version-min=15.0", "-Wno-override-module", "-Werror=frame-larger-than",
+    ]
+    if src.rt.target_attrs.cpu != "" { flags.push("-mcpu=${src.rt.target_attrs.cpu}") }
+    let exports = compiler.sorted_text(b.exports.items_view())
+    let modules = src.helpers
+    modules.push(rt)
+    modules.push(b.ir)
+    let key = std.hash.Blake3.derive_key(DEV_ABI)
+    hash_input(mut key, src.rt)
+    hash_input(mut key, provision_flags())
+    hash_input(mut key, clang)
+    hash_input(mut key, compile_key)
+    hash_input(mut key, link_key)
+    hash_input(mut key, src.dependencies)
+    hash_input(mut key, src.link_args)
+    hash_input(mut key, exports)
+    hash_input(mut key, flags)
+    hash_input(mut key, veneers)
+    for text in modules { hash_input(mut key, text) }
+    RuntimePlan {
+        hash: std.enc.hex_32(key.finish()),
+        clang: clang.clone(),
+        modules,
+        exports,
+        flags,
+        compile_key: compile_key.clone(),
+        veneers,
+        link_args: src.link_args,
+    }
+}
+
+priv fn arm64_clang_cmd(clang: str, args: Vec<str>, env: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(clang)
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    cmd
+}
+
+priv fn provision_tool(path: str, move args: Vec<str>) -> str needs { std.os.Libc, std.sys.Process } fails { blood.dev.BackendFault } {
+    let cmd = arm64_clang_cmd(path, args, blood.emit.native_cc_env())
+    let result = std.sys.Process.run_status(cmd) ?? fail io_fault("cannot start $path during runtime provisioning")
+    if result.status != .Code(0) || blood.drive_core.stderr_has_stack_frame_overflow(result.stderr) {
+        let tag = if result.status == .Code(0) { "stack frame size exceeds limit" } else { "${result.status}" }
+        fail io_fault("$path $tag: ${result.stderr}")
+    }
+    result.stdout
+}
+
+priv fn runtime_digest(path: str) -> str needs { std.sys.Fs } fails { blood.dev.BackendFault } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, JIT_SIZE) ?? fail io_fault("read $path")
+    std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+}
+
+priv fn is_private_dir_mode_uid(mode: u32, uid: u32, want_uid: u32) -> bool {
+    mode == blood.dev.PRIVATE_DIR_MODE && uid == want_uid
+}
+
+/// Whether `mode`/`uid` is a same-UID directory with owner `rwx`, no special bits (`0o7000`),
+/// and at most extra group/other read/exec bits (`0o055`), never group/other write bits (`0o022`),
+/// as created by legacy `make_dir_all`.
+priv fn is_tightenable_dir_mode_uid(mode: u32, uid: u32, want_uid: u32) -> bool {
+    (mode & 0xffff_ffc0u32) == blood.dev.PRIVATE_DIR_MODE && (mode & 0x12u32) == 0u32 && uid == want_uid
+}
+
+priv fn checked_provider_uid() -> u32 fails { blood.dev.BackendFault } {
+    try { blood.dev.checked_worker_uid()? } catch { blood.dev.Fallback { reason } => fail io_fault(reason) }
+}
+
+priv fn verify_private_dir_fd(dir: std.os.DirFd) needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    try { blood.dev.verify_private_dir_fd(dir)? } catch { blood.dev.Fallback { reason } => fail io_fault(reason) }
+}
+
+/// Verify `dir` is a `0700` directory owned by the current effective UID, tightening a legacy
+/// same-UID directory (only extra group/other read/exec bits, no special bits) to `0700` via
+/// `fchmod` on the already-opened descriptor and re-verifying via `fstat`.
+priv fn verify_or_tighten_private_dir_fd(dir: std.os.DirFd) needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    let st = dir.borrow().fstat() ?? fail io_fault("stat provider directory failed")
+    let mode = std.sys.stat_mode(st).to_u32()
+    let uid = std.sys.stat_uid(st)
+    let want_uid = checked_provider_uid()?
+    if is_private_dir_mode_uid(mode, uid, want_uid) { return }
+    if !is_tightenable_dir_mode_uid(mode, uid, want_uid) {
+        fail io_fault("expected private 0700 provider directory")
+    }
+    std.os.fchmod(dir.raw_fd(), blood.dev.PRIVATE_DIR_CREATE_MODE) ?? fail io_fault("expected private 0700 provider directory")
+    verify_private_dir_fd(dir)?
+}
+
+/// Open `path` without creating it or following a trailing symlink and verify it is a `0700`
+/// directory owned by the current effective UID.
+priv fn open_private_dir(path: str) -> std.os.DirFd needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    try { blood.dev.open_private_dir(path)? } catch { blood.dev.Fallback { reason } => fail io_fault(reason) }
+}
+
+/// Open subdirectory `name` anchored at `parent` without following symlinks and verify `0700` + UID.
+priv fn open_private_dir_at(parent: std.os.DirFd, name: str) -> std.os.DirFd needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    if std.os.target_os() > 1u8 { fail io_fault("POSIX provider cache required") }
+    let dir: std.os.DirFd = parent.open_dir_at_nofollow(name) ?? fail io_fault("open private 0700 provider directory")
+    errdefer std.os.DirFd.close_quiet(move dir)
+    verify_private_dir_fd(dir)?
+    dir
+}
+
+/// Verified canonical parent directory descriptor and its validated `fstat`.
+priv struct VerifiedParentDir {
+    priv dir: std.os.DirFd
+    priv stat: std.sys.CStat
+}
+
+/// Walk the canonical absolute directory `parent` from `/` one `O_NOFOLLOW` segment at a time,
+/// rejecting relative, root, trailing-slash, NUL, empty, `.` and `..` paths. Every directory
+/// strictly above `parent` must satisfy `blood.host.is_safe_cache_ancestor`, and `parent`
+/// itself must be an exact `0700` directory owned by `want_uid`. Returns the open parent
+/// descriptor and its `fstat`.
+priv fn open_canonical_parent_verified(parent: str, want_uid: u32) -> VerifiedParentDir needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    if std.os.target_os() > 1u8 { fail io_fault("POSIX provider cache required") }
+    if !parent.starts_with("/") || parent == "/" || parent.ends_with("/") || parent.contains("\0") {
+        fail io_fault("invalid provider parent $parent")
+    }
+    let cur: std.os.DirFd = std.os.DirFd.open_dir_nofollow("/") ?? fail io_fault("open / failed")
+    let root_st_opt: Option<std.sys.CStat> = (try cur.borrow().fstat()).ok()
+    let root_st: std.sys.CStat = match root_st_opt {
+        Option.Some(value) => value,
+        Option.None => {
+            std.os.DirFd.close_quiet(move cur)
+            fail io_fault("stat ancestor failed")
+        },
+    }
+    if !blood.host.is_safe_cache_ancestor(root_st, want_uid) {
+        std.os.DirFd.close_quiet(move cur)
+        fail io_fault("insecure provider ancestor /")
+    }
+    let last_stat: std.sys.CStat = root_st
+    let at: u64 = 1u64
+    while at <= parent.len {
+        let sep: u64 = at
+        while sep < parent.len && parent.byte(sep) != '/' { sep += 1u64 }
+        let seg: str = parent[at..sep].clone()
+        if seg == "" || seg == "." || seg == ".." {
+            std.os.DirFd.close_quiet(move cur)
+            fail io_fault("invalid provider parent $parent")
+        }
+        let next: std.os.DirFd = cur.open_dir_at_nofollow(seg) ?? {
+            std.os.DirFd.close_quiet(move cur)
+            fail io_fault("open ancestor $seg failed")
+        }
+        let st_opt: Option<std.sys.CStat> = (try next.borrow().fstat()).ok()
+        let st: std.sys.CStat = match st_opt {
+            Option.Some(value) => value,
+            Option.None => {
+                std.os.DirFd.close_quiet(move next)
+                std.os.DirFd.close_quiet(move cur)
+                fail io_fault("stat ancestor failed")
+            },
+        }
+        let is_final: bool = sep == parent.len
+        if is_final {
+            if !is_private_dir_mode_uid(std.sys.stat_mode(st).to_u32(), std.sys.stat_uid(st), want_uid) {
+                std.os.DirFd.close_quiet(move next)
+                std.os.DirFd.close_quiet(move cur)
+                fail io_fault("expected private 0700 provider parent")
+            }
+        } else if !blood.host.is_safe_cache_ancestor(st, want_uid) {
+            std.os.DirFd.close_quiet(move next)
+            std.os.DirFd.close_quiet(move cur)
+            fail io_fault("insecure provider ancestor $seg")
+        }
+        std.os.DirFd.close_quiet(move cur)
+        cur = move next
+        last_stat = st
+        if is_final { break }
+        at = sep + 1u64
+    }
+    VerifiedParentDir { dir: move cur, stat: last_stat }
+}
+
+/// Open subdirectory `name` anchored at `parent` without following symlinks, tightening a legacy
+/// same-UID directory with extra group/other read/exec bits to `0700` via `fchmod` on the open descriptor.
+priv fn open_or_tighten_private_dir_at(parent: std.os.DirFd, name: str) -> std.os.DirFd needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    if std.os.target_os() > 1u8 { fail io_fault("POSIX provider cache required") }
+    let dir: std.os.DirFd = parent.open_dir_at_nofollow(name) ?? fail io_fault("open private 0700 provider directory")
+    errdefer std.os.DirFd.close_quiet(move dir)
+    verify_or_tighten_private_dir_fd(dir)?
+    dir
+}
+
+/// Ensure `cache` exists as a real `0700` directory (not a symlink) owned by the current UID,
+/// creating any missing parent directories first, tightening an existing legacy same-UID
+/// directory to `0700` via `fchmod` on its open descriptor, and return its resolved path.
+priv fn cache_root(cache: str) -> str needs { std.os.Libc, std.sys.Fs } fails { blood.dev.BackendFault } {
+    if std.os.target_os() > 1u8 { fail io_fault("POSIX provider cache required") }
+    // Strip trailing slashes so `open_dir_nofollow` never follows a symlink leaf.
+    let leaf = blood.dev.strip_trailing_slashes(cache)
+    let parent: str = std.path.parent(leaf) ?? ""
+    if parent.len > 0u64 {
+        std.sys.Fs.make_dir_all(parent) ?? fail io_fault("create provider cache $cache")
+    }
+    try { std.os.mkdir(leaf, blood.dev.PRIVATE_DIR_CREATE_MODE)? } catch {
+        std.os.Errno { code } => if code != std.os.EEXIST { fail io_fault("create provider cache $cache") }
+    }
+    let dir: std.os.DirFd = std.os.DirFd.open_dir_nofollow(leaf) ?? fail io_fault("open private 0700 provider directory")
+    defer std.os.DirFd.close_quiet(move dir)
+    verify_or_tighten_private_dir_fd(dir)?
+    std.sys.Fs.resolve(leaf) ?? fail io_fault("resolve provider cache")
+}
+
+priv fn open_regular_at(dir: std.os.DirFd, name: str) -> std.os.Fd needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    try { blood.dev.open_regular_at(dir, name, true)? } catch { blood.dev.Fallback { reason } => fail io_fault(reason) }
+}
+
+/// Clear group/other write bits and special bits on a freshly compiled staging file without
+/// following symlinks or widening restrictive bits: the result is `raw_mode & mode`, preserving
+/// a stricter umask.
+priv fn tighten_staged_regular(path: str, mode: u32) needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    try { blood.dev.tighten_staged_regular(path, mode)? } catch { blood.dev.Fallback { reason } => fail io_fault(reason) }
+}
+
+priv fn read_regular_at_bounded(dir: std.os.DirFd, name: str, max_bytes: u64) -> Vec<u8> needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    let fd: std.os.Fd = open_regular_at(dir, name)?
+    defer std.os.close_quiet(move fd)
+    let st = fd.fstat() ?? fail io_fault("stat $name")
+    let size_i = std.sys.stat_size(st)
+    if size_i < 0 || size_i.to_u64() > max_bytes { fail io_fault("read packet $name") }
+    let size = size_i.to_u64()
+    let out = std.bytes.Bytes.with_capacity(size)
+    let chunk_cap = if size < 65536u64 { size + 1u64 } else { 65536u64 }
+    let buf = std.bytes.Bytes.zeroed(chunk_cap)
+    let raw = fd.borrow().raw_fd()
+    loop {
+        let chunk = buf.slice_mut(0u64, chunk_cap)
+        let n = std.sys.read_raw(raw, mut chunk) ?? fail io_fault("read $name")
+        if n == 0u64 { break }
+        if n > size - out.len() { fail io_fault("file grew: $name") }
+        out.push_bytes(buf.view_range(0u64, n))
+    }
+    if out.len() != size { fail io_fault("short read: $name") }
+    out.into_vec()
+}
+
+priv fn read_packet_at<T: bind.Pack>(dir: std.os.DirFd, name: str) -> T needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    let raw = read_regular_at_bounded(dir, name, blood.dev.MAX_PACKET_BYTES)?
+    decode_packet<T>(raw.view_of())?
+}
+
+priv fn digest_fd_bounded(fd: std.os.Fd, name: str, max_bytes: u64) -> str needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    try { blood.dev.hash_fd_bounded(fd, name, .None, max_bytes)?.hex() } catch { blood.dev.Fallback { reason } => fail io_fault(reason) }
+}
+
+priv fn digest_fd(fd: std.os.Fd, name: str) -> str needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    digest_fd_bounded(fd, name, JIT_SIZE)?
+}
+
+/// Bound the exclusive provider cache lock wait to 120 s (matching `dev_x64` provider locks)
+/// so contention can never hang provisioning while still covering cold clang builds.
+/// Open single-leaf `name` beneath verified `root_dir` via `blood.host.StageDir` (requiring a
+/// regular file owned by the current effective UID with no `0o022` write bits) and acquire an
+/// exclusive advisory lock waiting up to `timeout_ms`.
+priv fn open_runtime_lock_bounded(
+    root_dir: std.os.DirFd,
+    name: str,
+    timeout_ms: u64,
+) -> blood.host.Lock needs { std.os.Libc, std.sys.Fs } fails { blood.dev.BackendFault } {
+    let dup = root_dir.open_dir_at_nofollow(".") ?? fail io_fault("open runtime lock")
+    let stage = try { blood.host.StageDir.from_pinned(move dup, "runtime")? } catch {
+        blood.host.FsError { .. } => fail io_fault("open runtime lock"),
+    }
+    defer blood.host.StageDir.close(move stage)
+    let opts = blood.host.Lock.Options { ownership: .Private, mode: 0o600 }
+    let timeout = Option.Some(std.time.nanos(timeout_ms.saturating_mul(1_000_000u64)))
+    try { stage.lock(name, opts, timeout)? } catch {
+        blood.host.FsError { kind, .. } => match kind {
+            .InvalidLeaf => fail io_fault("invalid runtime lock name"),
+            .TimedOut => fail io_fault("lock provider cache: timed out"),
+            .InsecurePermissions | .NotRegular | .HardLinked =>
+                fail io_fault("not a private runtime lock file"),
+            .Io(_) => fail io_fault("lock provider cache"),
+            _ => fail io_fault("open runtime lock"),
+        },
+    }
+}
+
+/// Open `name` under verified `root_dir` as a private regular file and acquire an exclusive
+/// advisory lock bounded by `blood.dev.PROVIDER_LOCK_WAIT_MS` (`open_runtime_lock_bounded`).
+priv fn open_runtime_lock(
+    root_dir: std.os.DirFd,
+    name: str,
+) -> blood.host.Lock needs { std.os.Libc, std.sys.Fs } fails { blood.dev.BackendFault } {
+    open_runtime_lock_bounded(root_dir, name, blood.dev.PROVIDER_LOCK_WAIT_MS)?
+}
+
+priv fn ready_provider_at(root_dir: std.os.DirFd, hash: str, exports: Vec<str>) -> bool needs { std.os.Libc } {
+    let dir: std.os.DirFd = open_private_dir_at(root_dir, hash) ?? return false
+    defer std.os.DirFd.close_quiet(move dir)
+    let saved: ProviderReceipt = read_packet_at(dir, "receipt") ?? return false
+    if saved.hash != hash || saved.exports != exports { return false }
+    let lib_fd: std.os.Fd = open_regular_at(dir, DEV_DYLIB) ?? return false
+    defer std.os.close_quiet(move lib_fd)
+    let digest = digest_fd(lib_fd, DEV_DYLIB) ?? return false
+    saved.digest == digest
+}
+
+priv fn darwin_export_names(names: Vec<str>) -> Vec<str> fails { blood.dev.BackendFault } {
+    let stripped: Vec<str> = []
+    for name in names {
+        if !name.starts_with("_") { fail invalid("malformed Darwin export $name") }
+        stripped.push(name[1..name.len].clone())
+    }
+    compiler.sorted_text(stripped)
+}
+
+priv fn verify_provider(bytes: [u8], exports: Vec<str>) fails { blood.dev.BackendFault } {
+    if !(binfmt.mach_magic(bytes) is .Thin64) { fail invalid("malformed development provider Mach-O") }
+    let file = binfmt.parse_macho64(bytes) ?? fail invalid("malformed development provider Mach-O")
+    if file.header.cputype != binfmt.CPU_TYPE_ARM64 || file.header.filetype != binfmt.MH_DYLIB {
+        fail invalid("unexpected development provider Mach-O header")
+    }
+    for d in file.dylibs {
+        if d.cmd == binfmt.LC_REEXPORT_DYLIB {
+            fail invalid("development provider may not re-export another dylib")
+        }
+    }
+    let syms = binfmt.defined_external_symbols(bytes, file) ?? fail invalid("malformed development provider symbol table")
+    let trie_syms = binfmt.dyld_exported_symbols(bytes, file) ?? fail invalid("malformed development provider export trie")
+    if darwin_export_names(syms)? != exports || darwin_export_names(trie_syms)? != exports {
+        fail invalid("wrong development provider export set")
+    }
+    if binfmt.install_name(file) != .Some(RUNTIME_PATH) { fail invalid("wrong development provider install name") }
+    let sig = try { binfmt.verify_adhoc(bytes)? } catch { e => fail invalid("invalid development provider signature: $e") }
+    if sig.dataoff > bytes.len || sig.datasize != bytes.len - sig.dataoff {
+        fail invalid("trailing bytes after development provider signature")
+    }
+}
+
+priv struct PinnedProviderDylib {
+    priv parent_dir: std.os.DirFd
+    priv dir: std.os.DirFd
+    priv lib_fd: std.os.Fd
+    priv canonical_root: str
+    priv parent_stat: std.sys.CStat
+    priv dir_stat: std.sys.CStat
+    priv lib_stat: std.sys.CStat
+}
+
+priv fn close_pinned_provider(move pinned: PinnedProviderDylib) needs { std.os.Libc } {
+    let PinnedProviderDylib { parent_dir, dir, lib_fd, .. } = move pinned
+    std.os.close_quiet(move lib_fd)
+    std.os.DirFd.close_quiet(move dir)
+    std.os.DirFd.close_quiet(move parent_dir)
+}
+
+/// Whether `a` and `b` describe one file by full `std.sys.FileId` equality; two unknown
+/// identities never match.
+priv fn provider_same_file(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    let x = std.sys.stat_meta(a).file_id() ?? return false
+    let y = std.sys.stat_meta(b).file_id() ?? return false
+    x == y
+}
+
+/// Whether `a` and `b` describe the same immutable file: `FileId`, `stat_mode`, `stat_uid`,
+/// `stat_size`, and exact `stat_mtime` / `stat_ctime` seconds and nanoseconds.
+priv fn provider_same_file_meta(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    if !provider_same_file(a, b) { return false }
+    if std.sys.stat_mode(a) != std.sys.stat_mode(b) || std.sys.stat_uid(a) != std.sys.stat_uid(b) { return false }
+    if std.sys.stat_size(a) != std.sys.stat_size(b) { return false }
+    let am = std.sys.stat_mtime(a)
+    let bm = std.sys.stat_mtime(b)
+    if am.sec != bm.sec || am.nsec != bm.nsec { return false }
+    let ac = std.sys.stat_ctime(a)
+    let bc = std.sys.stat_ctime(b)
+    ac.sec == bc.sec && ac.nsec == bc.nsec
+}
+
+/// Whether `a` and `b` describe the same parent directory by `FileId`, `stat_mode` and
+/// `stat_uid`. Parent `mtime`/`ctime` are excluded because provisioning a sibling provider
+/// under the same parent legitimately updates them.
+priv fn provider_same_parent_meta(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    provider_same_file(a, b)
+        && std.sys.stat_mode(a) == std.sys.stat_mode(b)
+        && std.sys.stat_uid(a) == std.sys.stat_uid(b)
+}
+
+/// Whether the canonical provider path still names the pinned parent `0700` directory, `0700`
+/// provider directory and private regular dylib after `dlopen`: re-walks canonical ancestors
+/// from `/` without following symlinks, checks parent `FileId`/mode/UID, and compares exact
+/// directory and dylib metadata (size, mtime, ctime, mode, UID, FileId).
+priv fn provider_still_pinned(pinned: PinnedProviderDylib) -> bool needs { std.os.Libc } {
+    let want_uid = checked_provider_uid() ?? return false
+    let parent = blood.dev.strip_trailing_slashes(std.path.parent(pinned.canonical_root) ?? "")
+    if parent.len == 0u64 { return false }
+    let expected = std.path.file_name_in(.Posix, pinned.canonical_root) ?? return false
+    if expected == "" || expected == "." || expected == ".." { return false }
+    let parent_now = match (try open_canonical_parent_verified(parent, want_uid)) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    let VerifiedParentDir { dir: parent_now_dir, stat: parent_now_stat } = move parent_now
+    defer std.os.DirFd.close_quiet(move parent_now_dir)
+    if !provider_same_parent_meta(parent_now_stat, pinned.parent_stat) { return false }
+    let dir_now: std.os.DirFd = parent_now_dir.open_dir_at_nofollow(expected) ?? return false
+    defer std.os.DirFd.close_quiet(move dir_now)
+    let dir_now_stat = dir_now.borrow().fstat() ?? return false
+    if !is_private_dir_mode_uid(std.sys.stat_mode(dir_now_stat).to_u32(), std.sys.stat_uid(dir_now_stat), want_uid)
+        || !provider_same_file_meta(dir_now_stat, pinned.dir_stat) {
+        return false
+    }
+    let lib_now: std.os.Fd = open_regular_at(dir_now, DEV_DYLIB) ?? return false
+    defer std.os.close_quiet(move lib_now)
+    let lib_now_stat = lib_now.fstat() ?? return false
+    if !blood.dev.is_private_regular_mode_uid(std.sys.stat_mode(lib_now_stat), std.sys.stat_uid(lib_now_stat), want_uid)
+        || !provider_same_file_meta(lib_now_stat, pinned.lib_stat) {
+        return false
+    }
+    true
+}
+
+/// Pin a provider directory for `dlopen`: `root` is opened without following a final symlink,
+/// canonicalized and matched by exact file metadata to the `0700` directory opened through its
+/// verified canonical parent, every ancestor above `parent` passes
+/// `blood.host.is_safe_cache_ancestor`, `parent` itself is an exact `0700` directory owned
+/// by the current effective UID, `receipt` names the canonical basename with a 64-byte digest
+/// matching lowercase hex `std.enc.hex_32(blake3)`, and `DEV_DYLIB` is a regular
+/// non-group/world-writable file opened with `O_NOFOLLOW | O_NONBLOCK` whose pre/post-hash
+/// metadata is unchanged and whose bounded digest matches `receipt`. The parent, directory and
+/// dylib fds stay open across the path-based `dlopen` (macOS has no `fdlopen`), and
+/// `provider_still_pinned` re-walks and re-checks all metadata.
+priv fn pin_provider_dir_for_dlopen(root: str) -> PinnedProviderDylib needs { std.os.Libc, std.sys.Fs } fails { blood.dev.BackendFault } {
+    if std.os.target_os() > 1u8 { fail io_fault("POSIX provider cache required") }
+    let want_uid = checked_provider_uid() ?? fail io_fault("read effective UID failed")
+    let leaf = blood.dev.strip_trailing_slashes(root)
+    let dir: std.os.DirFd = open_private_dir(leaf)?
+    errdefer std.os.DirFd.close_quiet(move dir)
+    let dir_stat = dir.borrow().fstat() ?? fail io_fault("stat provider directory failed")
+    let canonical_root = std.sys.Fs.resolve(leaf) ?? fail io_fault("resolve provider directory")
+    let parent = blood.dev.strip_trailing_slashes(std.path.parent(canonical_root) ?? "")
+    if parent.len == 0u64 { fail io_fault("provider directory parent") }
+    let expected = std.path.file_name_in(.Posix, canonical_root) ?? fail io_fault("provider directory name")
+    if expected == "" || expected == "." || expected == ".." { fail io_fault("provider directory name") }
+    let parent_opened = open_canonical_parent_verified(parent, want_uid)?
+    let VerifiedParentDir { dir: parent_dir, stat: parent_stat } = move parent_opened
+    errdefer std.os.DirFd.close_quiet(move parent_dir)
+    let canon_dir: std.os.DirFd = parent_dir.open_dir_at_nofollow(expected) ?? fail io_fault("open provider directory")
+    defer std.os.DirFd.close_quiet(move canon_dir)
+    let canon_stat = canon_dir.borrow().fstat() ?? fail io_fault("stat provider directory failed")
+    if !is_private_dir_mode_uid(std.sys.stat_mode(canon_stat).to_u32(), std.sys.stat_uid(canon_stat), want_uid)
+        || !provider_same_file_meta(dir_stat, canon_stat) {
+        fail io_fault("provider directory changed")
+    }
+    let saved: ProviderReceipt = read_packet_at(dir, "receipt")?
+    if saved.digest.len != 64u64 || saved.hash == "" || saved.hash != expected {
+        fail io_fault("provider receipt hash mismatch")
+    }
+    let lib_fd: std.os.Fd = open_regular_at(dir, DEV_DYLIB)?
+    errdefer std.os.close_quiet(move lib_fd)
+    let lib_stat = lib_fd.fstat() ?? fail io_fault("stat $DEV_DYLIB")
+    let digest = digest_fd(lib_fd, DEV_DYLIB)?
+    let lib_stat_post = lib_fd.fstat() ?? fail io_fault("stat $DEV_DYLIB")
+    if !provider_same_file_meta(lib_stat, lib_stat_post) { fail io_fault("provider dylib changed while hashing") }
+    if digest != saved.digest { fail io_fault("provider digest mismatch") }
+    PinnedProviderDylib { parent_dir: move parent_dir, dir: move dir, lib_fd: move lib_fd, canonical_root, parent_stat, dir_stat, lib_stat }
+}
+
+/// Store optimized std, runtime and companion objects separately. Replacing
+/// one companion must not recompile the whole std cone. The semantic input
+/// here is the exact rendered module, not the enclosing program's revision.
+priv fn module_key(plan: RuntimePlan, ir: str) -> str {
+    let key = std.hash.Blake3.derive_key("blood.dev.arm64.provider.object.v4")
+    hash_input(mut key, plan.compile_key)
+    hash_input(mut key, plan.clang)
+    hash_input(mut key, plan.flags)
+    key.update(std.bytes.of_str(ir))
+    std.enc.hex_32(key.finish())
+}
+
+priv fn ready_module_at(objs_dir: std.os.DirFd, name: str) -> bool needs { std.os.Libc } {
+    let want: str = read_packet_at(objs_dir, "$name.digest") ?? return false
+    let fd: std.os.Fd = open_regular_at(objs_dir, name) ?? return false
+    defer std.os.close_quiet(move fd)
+    let have = digest_fd(fd, name) ?? return false
+    want == have
+}
+
+/// Only provisioning runs tools. Bound both concurrent children and staged
+/// IR bytes. A single large unit is compiled alone; a cache hit stages none.
+priv fn provider_modules(
+    plan: RuntimePlan,
+    cache: str,
+    objs_dir: std.os.DirFd,
+    dir: str,
+    workers: u64,
+    toolchain_pin: Option<blood.emit.DevToolchainPin>,
+) -> Vec<str> needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.dev.BackendFault } {
+    let paths: Vec<str> = []
+    let i: u64 = 0
+    let width = if workers == 0 { 1 } else { smaller(workers, 16) }
+    let cc_env = blood.emit.native_cc_env()
+    while i < plan.modules.len() {
+        let jobs: Vec<std.sys.Command> = []
+        let slots: Vec<u64> = []
+        let bytes: u64 = 0
+        while i < plan.modules.len() && jobs.len() < width {
+            let name = "${module_key(plan, plan.modules[i])}.o"
+            let obj = "$cache/$PROVIDER_OBJECTS_LEAF/$name"
+            if !ready_module_at(objs_dir, name) {
+                if jobs.len() > 0 && bytes + plan.modules[i].len > 24 * 1024 * 1024 { break }
+                bytes += plan.modules[i].len
+                let input = "$dir/m$i.ll"
+                let raw = std.bytes.of_str(plan.modules[i])
+                std.sys.Fs.write_atomic(input, raw.view_of()) ?? fail io_fault("write provider module")
+                let cmd = arm64_clang_cmd(plan.clang, [], cc_env)
+                for flag in plan.flags { cmd.args.push(flag.clone()) }
+                cmd.args.push("-c"); cmd.args.push(input); cmd.args.push("-o"); cmd.args.push("$dir/m$i.o")
+                jobs.push(cmd)
+                slots.push(i)
+            }
+            paths.push(obj)
+            i += 1
+        }
+        if jobs.len() == 0 { continue }
+        let outs = std.sys.run_batch(jobs, width) ?? fail io_fault("start provider module compiler")
+        if outs.len() != slots.len() { fail io_fault("incomplete provider modules") }
+        for k in 0..slots.len() {
+            if outs[k].status != .Code(0) || blood.drive_core.stderr_has_stack_frame_overflow(outs[k].stderr) {
+                let tag = if outs[k].status == .Code(0) { "stack frame size exceeds limit" } else { "${outs[k].status}" }
+                fail io_fault("${plan.clang} $tag: ${outs[k].stderr}")
+            }
+        }
+        if toolchain_pin is .Some(pin) && !pin.compile_holds() {
+            fail io_fault("provider compile toolchain changed during module compile")
+        }
+        for k in 0..slots.len() {
+            let at = slots[k]
+            let temp = "$dir/m$at.o"
+            tighten_staged_regular(temp, 420u32)?
+            std.sys.Fs.remove("$dir/m$at.ll") ?? fail io_fault("retire provider module")
+            let digest = runtime_digest(temp)?
+            // Different provider hashes can share modules. A missing or
+            // mismatched digest always misses, even across concurrent links.
+            publish(temp, paths[at])?
+            write_packet("${paths[at]}.digest", digest)?
+        }
+    }
+    paths
+}
+
+priv fn write_provider(
+    plan: RuntimePlan,
+    cache: str,
+    root_dir: std.os.DirFd,
+    dir: str,
+    workers: u64,
+    toolchain_pin: Option<blood.emit.DevToolchainPin>,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.dev.BackendFault } {
+    let args = provision_flags()
+    let list: str = ""
+    for sym in plan.exports { list.push("_$sym\n") }
+    let allow = "$dir/exports"
+    let raw = std.bytes.of_str(list)
+    std.sys.Fs.write_atomic(allow, raw.view_of()) ?? fail io_fault("write runtime export list")
+    args.push("-Xlinker"); args.push("-exported_symbols_list"); args.push("-Xlinker"); args.push(allow.clone())
+    let objs_name = std.bytes.of_str(PROVIDER_OBJECTS_LEAF)
+    try { root_dir.mkdir_at_bytes(objs_name.view_of(), blood.dev.PRIVATE_DIR_CREATE_MODE)? } catch {
+        std.os.Errno { code } => if code != std.os.EEXIST { fail io_fault("create provider object cache") }
+    }
+    let objs_dir: std.os.DirFd = open_or_tighten_private_dir_at(root_dir, PROVIDER_OBJECTS_LEAF)?
+    defer std.os.DirFd.close_quiet(move objs_dir)
+    for path in provider_modules(plan, cache, objs_dir, dir, workers, toolchain_pin)? {
+        args.push(path.clone())
+    }
+    let edge = "$dir/edges.o"
+    if plan.veneers.len() > 0 {
+        std.sys.Fs.write_atomic(edge, plan.veneers.view_of()) ?? fail io_fault("write provider veneers")
+        args.push(edge.clone())
+    }
+    for arg in plan.link_args { args.push(arg.clone()) }
+    let lib = "$dir/$DEV_DYLIB"
+    args.push("-o"); args.push(lib.clone())
+    let _ = provision_tool(plan.clang, move args)?
+    if toolchain_pin is .Some(pin) && !pin.holds() {
+        fail io_fault("provider toolchain changed during provider link")
+    }
+    tighten_staged_regular(lib, 493u32)?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(lib, JIT_SIZE) ?? fail io_fault("read $lib")
+    verify_provider(bytes.view_of(), plan.exports)?
+    if plan.veneers.len() > 0 { std.sys.Fs.remove(edge) ?? fail io_fault("retire provider veneers") }
+    std.sys.Fs.remove(allow) ?? fail io_fault("remove runtime export list")
+    let digest = std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+    let receipt = ProviderReceipt { hash: plan.hash.clone(), digest, exports: plan.exports.clone() }
+    write_packet("$dir/receipt", receipt)?
+}
+
+/// Writers for one hash serialize. Recheck under lock; stage on the same
+/// volume so neither the dylib nor a partial export list can be observed.
+priv fn provision_runtime(
+    cache: str,
+    plan: RuntimePlan,
+    workers: u64,
+    native_pin: Option<blood.emit.DevNativePin> = .None,
+    toolchain_pin: Option<blood.emit.DevToolchainPin> = .None,
+) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.dev.BackendFault } {
+    let root = cache_root(cache)?
+    let root_dir: std.os.DirFd = open_private_dir(root)?
+    defer std.os.DirFd.close_quiet(move root_dir)
+    let dir = "$root/${plan.hash}"
+    if ready_provider_at(root_dir, plan.hash, plan.exports) { return dir }
+    let lock = open_runtime_lock(root_dir, "${plan.hash}$PROVIDER_LOCK_SUFFIX")?
+    let stage = sibling(dir)
+    let staged = false
+    let result: Result<bool, blood.dev.BackendFault> = try {
+        let locked_root: std.os.DirFd = open_private_dir(root)?
+        defer std.os.DirFd.close_quiet(move locked_root)
+        if !ready_provider_at(locked_root, plan.hash, plan.exports) {
+            if toolchain_pin is .Some(pin) && !pin.holds() {
+                fail io_fault("provider toolchain changed before provider build")
+            }
+            std.sys.Fs.create_dir_mode(stage, 448) ?? fail io_fault("create provider staging directory")
+            staged = true
+            write_provider(plan, root, locked_root, stage, workers, toolchain_pin)?
+            if native_pin is .Some(pin) && !blood.emit.dev_native_pin_holds(pin) {
+                fail io_fault("native link inputs changed during provider link")
+            }
+            if std.sys.Fs.exists(dir) ?? false {
+                let old = sibling(dir)
+                std.sys.Fs.rename(dir, old) ?? fail io_fault("retire stale provider")
+                std.sys.Fs.remove_tree(old) ?? fail io_fault("remove stale provider")
+            }
+            std.sys.Fs.rename(stage, dir) ?? fail io_fault("publish provider directory")
+            staged = false
+        }
+        .Ok(true)
+    } catch { e => .Err(e) }
+    blood.host.Lock.release(move lock)
+    if result is .Err(e) {
+        if staged { std.sys.Fs.remove_tree(stage) ?? () }
+        fail e
+    }
+    dir
+}
+
+/// The linker binds stubs to this exact sealed export set. A later
+/// native body can call another member without changing the provider.
+pub struct Provisioned { dir: str, exports: Vec<str> }
+
+pub fn provision(
+    cache: str,
+    move src: blood.dev.RuntimeSource,
+    clang: str,
+    toolchain: blood.emit.DevToolchainPin,
+    workers: u64,
+    native_pin: Option<blood.emit.DevNativePin> = .None,
+) -> Provisioned needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    if !toolchain.matches_clang(clang) {
+        fail invalid("provider toolchain pin does not match driver: $clang")
+    }
+    let plan = runtime_plan(move src, clang, toolchain.compile_key(), toolchain.link_key())?
+    let dir = provide { std.sys.Host } {
+        provision_runtime(cache, plan, workers, native_pin, .Some(toolchain.clone()))?
+    }
+    Provisioned { dir, exports: move plan.exports }
+}

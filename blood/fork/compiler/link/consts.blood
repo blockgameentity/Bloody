@@ -1,0 +1,307 @@
+namespace blood.link;
+
+/// The v3 wire requires a solved initializer frame. For a baked value the seed reads
+/// the frame but never visits its body: the root supplies the whole initializer. Keep
+/// a trap entry rather than zero blocks so verify_bodies still verifies the frame.
+priv fn const_frame(def: u32, ty: u32) -> compiler.BirFunction {
+    let block = compiler.BirBlock { id: 0, label: "baked", insts: [], loop_origin: Option.None,
+        term: compiler.BirTerminator.Trap { kind: compiler.BirTrapKind.AssertionFailed, origin: Option.None } }
+    let counted = compiler.FnOwnership { regs: [], slots: [], blocks: [compiler.BlockOwnership { dead_on_entry: [], entry: [], insts: [] }] }
+    compiler.BirFunction { def, return_type: ty, counted: Option.Some(counted),
+        params: [], slots: [], blocks: [block], reg_types: [], always_inline: false, budget: Option.None,
+        overflow: Option.None, uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [] }
+}
+
+/// Instances in the value pool must close to the same identities as the declaration, not
+/// merely to the same generic definition. Looking up ids never gives a stray ref a layout.
+/// Each ref's module hash id, `.None` for one no value may name (`Here`, or an instance the
+/// module never placed).
+priv fn const_refs(c: blood.Baked, row: u64, all: blood.Sigs, hash_ids: Map<blood.Hash, u32>) -> Vec<Option<u32>> fails { blood.Unsupported } {
+    let refs: Vec<Option<u32>> = []
+    if c.refs.len() != 0 {
+        let slots = slots_at(all, row)?
+        for r in c.refs {
+            refs.push(match r {
+                blood.UnitRef.Here => .None
+                blood.UnitRef.Slot { slot, type_args, evidence } => {
+                    if evidence.len() != 0 { fail link_stop(LinkStop.ConstRefMismatch) }
+                    let dest = nominal_target(row, slot, all)?
+                    let sig = all.sig_view(dest)
+                    if !(sig.node is blood.SigNode.Struct || sig.node is blood.SigNode.Enum) { fail link_stop(LinkStop.ConstRefMismatch) }
+                    let key = nominal_closed_key(dest, type_args, slots, all)?
+                    hash_ids.lookup(inst_hash_canonical(key))
+                }
+                blood.UnitRef.QuoteDef | blood.UnitRef.Member | blood.UnitRef.ResultOf | blood.UnitRef.Impl
+                | blood.UnitRef.ImplOp | blood.UnitRef.Closure | blood.UnitRef.CallbackResult => fail link_stop(LinkStop.ConstRefMismatch)
+            })
+        }
+    }
+    refs
+}
+
+/// Canonical packed node bytes key each relocated node; first child use fixes module ids.
+pub struct ConstPool {
+    nodes: Vec<compiler.BirConstNode> = []
+    index: Map<Vec<u8>, u32> = Map.new<Vec<u8>, u32>()
+}
+
+/// The dedup key is this writer's own bytes: value ids are bounded by the pool's node count, and
+/// a struct or enum node's def is a module hash id with no hash table in a pool key, so that
+/// column passes `U32_LIMIT`; the module wire's own write checks it against `m.refs`.
+priv fn const_intern(mut pool: ConstPool, move n: compiler.BirConstNode) -> u32 fails { blood.Unsupported } {
+    if !compiler.bir_const_node_ok(n, pool.nodes.len(), U32_LIMIT) { fail link_stop(LinkStop.ConstEncode) }
+    if pool.nodes.len() == 0 && pool.index.len() == 0 {
+        pool.nodes.push(n)
+        return 0
+    }
+    if pool.index.len() == 0 {
+        for i in 0..pool.nodes.len() {
+            pool.index.insert(blood.codec.pack(pool.nodes[i]), i.to_u32())
+        }
+    }
+    let key = blood.codec.pack(n)
+    pool.index.get(key) ?? {
+        let id = pool.nodes.len().to_u32()
+        pool.index.insert(key, id)
+        pool.nodes.push(n)
+        id
+    }
+}
+
+/// Relocate in layout order; memoize the pair, not just the local node: an empty Array
+/// can be valid at more than one type, but sharing never waives the next type check.
+pub struct ConstInput { nodes: Vec<compiler.BirConstNode>, refs: Vec<Option<u32>> }
+
+/// Whether a value's local ref `r` names module hash id `def`.
+priv fn const_ref_is(refs: Vec<Option<u32>>, r: u32, def: u32) -> bool {
+    r.to_u64() < refs.len() && refs[r.to_u64()] is .Some(v) && v == def
+}
+
+/// Check the local pool before reading any edges, including nodes outside the root's
+/// closure. The emitter receives reachable whole values only, never a trace summary.
+pub fn const_input_indexed(c: blood.Baked, row: u64, all: blood.Sigs, hash_ids: Map<blood.Hash, u32>) -> ConstInput fails { blood.Unsupported } {
+    if c.root.to_u64() >= c.nodes.len() { fail link_stop(LinkStop.ConstPool) }
+    let refs = const_refs(c, row, all, hash_ids)?
+    for i in 0..c.nodes.len() {
+        match c.nodes[i] {
+            compiler.BirConstNode.Struct { def, fields } | compiler.BirConstNode.Enum { def, fields } => {
+                if def.to_u64() >= refs.len() { fail link_stop(LinkStop.BadIndex) }
+                if refs[def.to_u64()] is .None { fail link_stop(LinkStop.ConstRefMismatch) }
+                for f in fields { if f.value.to_u64() >= i { fail link_stop(LinkStop.ConstPool) } }
+            }
+            compiler.BirConstNode.Array { items } | compiler.BirConstNode.Tuple { items } => for k in items { if k.to_u64() >= i { fail link_stop(LinkStop.ConstPool) } }
+            compiler.BirConstNode.Bool | compiler.BirConstNode.Scalar | compiler.BirConstNode.Str | compiler.BirConstNode.Unit => ()
+            compiler.BirConstNode.SliceSummary | compiler.BirConstNode.BufSummary
+            | compiler.BirConstNode.FnSummary | compiler.BirConstNode.VariantSummary => fail link_stop(LinkStop.ConstUnsupported)
+        }
+    }
+    ConstInput { nodes: c.nodes.clone(), refs }
+}
+
+priv fn const_fields(input: ConstInput, fields: Vec<compiler.BirConstField>, layout: Vec<compiler.BirField>, m: compiler.BirModule, mut memo: Map<u64, ConstMemoEntry>, mut pool: ConstPool, depth: u32) -> (Vec<compiler.BirConstField>, u32) fails { blood.Unsupported } {
+    if fields.len() != layout.len() || !compiler.same_field_names(fields, layout) { fail link_stop(LinkStop.ConstFields) }
+    let out: Vec<compiler.BirConstField> = []
+    let span: u32 = 0u32
+    for i in 0..fields.len() {
+        let child = const_value_at(input, fields[i].value, layout[i].ty, m, mut memo, mut pool, depth + 1)?
+        out.push(compiler.BirConstField { name: fields[i].name.clone(), value: child.id })
+        let cs = child.span + 1u32
+        if cs > span { span = cs }
+    }
+    (out, span)
+}
+
+/// Memoized result of [[const_value_at]]: the interned `ConstPool` node id and the node's
+/// subtree height span (`0` for leaves, `Simd` scalar lanes, and empty aggregates;
+/// `max(child.span + 1)` for non-empty children), so a DAG reuse at `depth` is accepted only
+/// when `span < MAX_TYPE_DEPTH - depth`.
+@derive(Copy)
+pub struct ConstMemoEntry {
+    pub id: u32,
+    pub span: u32,
+}
+
+/// A node and its expected type are independent witnesses. In particular, the enum name
+/// selects a variant *within* the resolved enum; it never supplies the enum identity.
+pub fn const_value(input: ConstInput, id: u32, ty: u32, m: compiler.BirModule, mut memo: Map<u64, ConstMemoEntry>, mut pool: ConstPool) -> u32 fails { blood.Unsupported } {
+    const_value_at(input, id, ty, m, mut memo, mut pool, 0u32)?.id
+}
+
+priv fn const_value_at(input: ConstInput, id: u32, ty: u32, m: compiler.BirModule, mut memo: Map<u64, ConstMemoEntry>, mut pool: ConstPool, depth: u32) -> ConstMemoEntry fails { blood.Unsupported } {
+    if depth >= MAX_TYPE_DEPTH || id.to_u64() >= input.nodes.len() || ty.to_u64() >= m.types.len() { fail link_stop(LinkStop.ConstPool) }
+    let key = id.to_u64() << 32 | ty.to_u64()
+    if memo.lookup(key) is Option.Some(hit) {
+        if hit.span >= MAX_TYPE_DEPTH - depth { fail link_stop(LinkStop.ConstPool) }
+        return hit
+    }
+    let n = input.nodes[id.to_u64()]
+    let (node, span): (compiler.BirConstNode, u32) = match (n, m.types[ty.to_u64()]) {
+        (compiler.BirConstNode.Unit, compiler.BirTypeNode.Unit) | (compiler.BirConstNode.Bool, compiler.BirTypeNode.Bool) | (compiler.BirConstNode.Str, compiler.BirTypeNode.Str) => (n.clone(), 0u32)
+        (compiler.BirConstNode.Str { value: s }, compiler.BirTypeNode.Scalar { scalar: t }) => {
+            if !compiler.scalar_is(t, compiler.BirScalar.U64) { fail link_stop(LinkStop.ConstUnsupported) }
+            for i in 0..s.len { if s.byte(i) == 0u8 { fail link_stop(LinkStop.ConstUnsupported) } }
+            (n.clone(), 0u32)
+        }
+        (compiler.BirConstNode.Scalar { scalar: s, bits }, compiler.BirTypeNode.Scalar { scalar: t }) => {
+            if !compiler.scalar_is(s, t) || bits > std.u64.MAX >> (64 - compiler.bit_width(t)) { fail link_stop(LinkStop.ConstScalarOverflow) }
+            (n.clone(), 0u32)
+        }
+        (compiler.BirConstNode.Array { items }, compiler.BirTypeNode.Array { elem })
+        | (compiler.BirConstNode.Array { items }, compiler.BirTypeNode.Buf { elem })
+        | (compiler.BirConstNode.Array { items }, compiler.BirTypeNode.Slice { elem }) => {
+            if m.types[ty.to_u64()] is compiler.BirTypeNode.Array { len } && len.to_u64() != items.len() { fail link_stop(LinkStop.ConstArrayLen) }
+            let out: Vec<u32> = []
+            let span: u32 = 0u32
+            for k in items {
+                let child = const_value_at(input, k, elem, m, mut memo, mut pool, depth + 1)?
+                out.push(child.id)
+                let cs = child.span + 1u32
+                if cs > span { span = cs }
+            }
+            (compiler.BirConstNode.Array { items: out }, span)
+        }
+        (compiler.BirConstNode.Array { items }, compiler.BirTypeNode.Simd { lane, width }) => {
+            if items.len() != width.to_u64() { fail link_stop(LinkStop.ConstArrayLen) }
+            let out: Vec<u32> = []
+            for k in items {
+                if k.to_u64() >= input.nodes.len() { fail link_stop(LinkStop.ConstPool) }
+                match input.nodes[k.to_u64()] {
+                    compiler.BirConstNode.Scalar { scalar: s, bits } => {
+                        if !compiler.scalar_is(s, lane) || bits > std.u64.MAX >> (64 - compiler.bit_width(lane)) { fail link_stop(LinkStop.ConstScalarOverflow) }
+                        out.push(const_intern(mut pool, move compiler.BirConstNode.Scalar { scalar: s, bits })?)
+                    }
+                    compiler.BirConstNode.Unit | compiler.BirConstNode.Bool | compiler.BirConstNode.Struct
+                    | compiler.BirConstNode.Enum | compiler.BirConstNode.Tuple
+                    | compiler.BirConstNode.Array | compiler.BirConstNode.SliceSummary
+                    | compiler.BirConstNode.BufSummary | compiler.BirConstNode.FnSummary
+                    | compiler.BirConstNode.Str | compiler.BirConstNode.VariantSummary => fail link_stop(LinkStop.ConstUnsupported)
+                }
+            }
+            (compiler.BirConstNode.Array { items: out }, 0u32)
+        }
+        (compiler.BirConstNode.Tuple { items }, compiler.BirTypeNode.Tuple { items: tys }) => {
+            if items.len() != tys.len() { fail link_stop(LinkStop.ConstTupleLen) }
+            let out: Vec<u32> = []
+            let span: u32 = 0u32
+            for i in 0..items.len() {
+                let child = const_value_at(input, items[i], tys[i], m, mut memo, mut pool, depth + 1)?
+                out.push(child.id)
+                let cs = child.span + 1u32
+                if cs > span { span = cs }
+            }
+            (compiler.BirConstNode.Tuple { items: out }, span)
+        }
+        (compiler.BirConstNode.Struct { def: r, fields }, compiler.BirTypeNode.Struct { def }) => {
+            if !const_ref_is(input.refs, r, def) { fail link_stop(LinkStop.ConstRefMismatch) }
+            let at = compiler.struct_at(m, def) ?? fail link_stop(LinkStop.ConstMissingTable)
+            let s = m.structs[at.to_u64()]
+            if s.repr is compiler.BirRepr.Union || s.interior_mut { fail link_stop(LinkStop.ConstUnsupported) }
+            let (fs, span) = const_fields(input, fields, s.fields, m, mut memo, mut pool, depth)?
+            (compiler.BirConstNode.Struct { def, fields: fs }, span)
+        }
+        (compiler.BirConstNode.Enum { def: r, variant, fields }, compiler.BirTypeNode.Enum { def }) => {
+            if !const_ref_is(input.refs, r, def) { fail link_stop(LinkStop.ConstRefMismatch) }
+            let at = compiler.enum_at(m, def) ?? fail link_stop(LinkStop.ConstMissingTable)
+            let e = m.enums[at.to_u64()]
+            let vi = compiler.variant_index(e, variant)
+            if vi >= e.variants.len() { fail link_stop(LinkStop.ConstBadVariant) }
+            let (fs, span) = const_fields(input, fields, e.variants[vi].fields, m, mut memo, mut pool, depth)?
+            (compiler.BirConstNode.Enum { def, variant: variant.clone(), fields: fs }, span)
+        }
+        _ => fail link_stop(LinkStop.ConstUnsupported)
+    }
+    let entry = ConstMemoEntry { id: const_intern(mut pool, move node)?, span }
+    if depth > 0 { memo.insert(key, entry) }
+    entry
+}
+
+/// A baked constant checked and interned, waiting for the value tables: `source` is its index in
+/// the link's constants, `row` its definition's row in `all`, `def` its module hash id and `ty`
+/// its module type id.
+@derive(Copy)
+pub struct ConstPending { source: u64, row: u64, def: u32, ty: u32 }
+
+/// Seed layout discovery with the declaration, not the values: even an empty buf of
+/// generic structs needs its closed element layout. The producer cannot invent a layout.
+/// A constant the link set does not carry refuses here: skipping it drops its value table and
+/// every nominal layout root it seeds, which resurfaces far away as `link_uncovered` plus an
+/// unrelated unknown-definition gap, never as the constant that is missing.
+priv fn const_sig_row(def: blood.Hash, all: blood.Sigs, rows: Map<blood.Hash, u32>) -> (u64, blood.TyId) fails { blood.Unsupported } {
+    let row = (rows.get(def) ?? fail link_stop(LinkStop.ConstMissingDef)).to_u64()
+    if row >= all.sig_count() { fail link_stop(LinkStop.ConstBadSig) }
+    let sig = all.sig_view(row)
+    if sig.generics.len() != 0 { fail link_stop(LinkStop.ConstBadSig) }
+    match sig.node {
+        blood.SigNode.Const { ty, .. } => (row, ty)
+        blood.SigNode.Fn | blood.SigNode.Struct | blood.SigNode.Enum | blood.SigNode.Test
+        | blood.SigNode.Service | blood.SigNode.Layer | blood.SigNode.Trait | blood.SigNode.Impl
+        | blood.SigNode.Refined | blood.SigNode.Bundle => fail link_stop(LinkStop.ConstBadSig)
+    }
+}
+
+priv fn const_pending(consts: Vec<blood.Baked>, all: blood.Sigs, rows: Map<blood.Hash, u32>, mut keys: Vec<CanonInstKey>, mut m: compiler.BirModule, mut hashes: HashTable) -> Vec<ConstPending> fails { blood.Unsupported } {
+    let pending: Vec<ConstPending> = []
+    let seen = Set.new<u32>()
+    for i in 0..consts.len() {
+        let c = consts[i]
+        let (row, sig_ty) = const_sig_row(c.def, all, rows)?
+        let def = intern_hash(mut hashes, c.def)
+        if !seen.insert(def) { fail link_stop(LinkStop.DuplicateDef) }
+        nominal_field_keys(c.ty.types, c.ty.root, row, all, mut keys, 0)?
+        let ty = module_type(c.ty.types, c.ty.root, row, all, mut m, mut hashes)?
+        let sig = all.sig_view(row)
+        if ty != module_type(sig.types, sig_ty, row, all, mut m, mut hashes)? { fail link_stop(LinkStop.ConstTypeMismatch) }
+        pending.push(ConstPending { source: i, row, def, ty })
+    }
+    pending
+}
+
+/// A constant the VM computes in this module: its initializer is the linked unit `thunk`, a
+/// zero-argument function returning the constant's type, called on first load. `name` is its
+/// wire name, written verbatim into `m.names` and naming its row's symbol, so a caller selects
+/// the constant by that exact name, never by its content hash.
+pub struct ConstInit { def: blood.Hash, thunk: blood.Hash, name: str }
+
+/// Each init's module hash id and type id, seeding its nominal layouts from the declaration.
+priv fn const_init_pending(inits: Vec<ConstInit>, all: blood.Sigs, rows: Map<blood.Hash, u32>, mut keys: Vec<CanonInstKey>, mut m: compiler.BirModule, mut hashes: HashTable) -> Vec<(u32, u32)> fails { blood.Unsupported } {
+    let out: Vec<(u32, u32)> = []
+    for c in inits {
+        let (row, ty) = const_sig_row(c.def, all, rows)?
+        let sig = all.sig_view(row)
+        nominal_field_keys(sig.types, ty, row, all, mut keys, 0)?
+        out.push((intern_hash(mut hashes, c.def), module_type(sig.types, ty, row, all, mut m, mut hashes)?))
+    }
+    out
+}
+
+/// Materialize value tables and expand generic nominals into `all` in place without copying `all`.
+/// `extra_nominals` supplies additional nominal instance keys not carried on `units`.
+pub fn complete_value_tables_mut(units: Vec<LinkUnit>, consts: Vec<blood.Baked>, inits: Vec<ConstInit>, mut all: blood.Sigs, mut rows: Map<blood.Hash, u32>, linear: LinearPolicy, mut m: compiler.BirModule, mut hashes: HashTable, extra_nominals: Vec<CanonInstKey> = []) fails { blood.Unsupported } {
+    let keys: Vec<CanonInstKey> = Vec.with_capacity(extra_nominals.len())
+    for u in units { keys.append_cloned(u.nominals) }
+    keys.append_cloned(extra_nominals)
+    let pending = const_pending(consts, all, rows, mut keys, mut m, mut hashes)?
+    let init_ids = const_init_pending(inits, all, rows, mut keys, mut m, mut hashes)?
+    complete_results(units, mut m, mut hashes)?
+    complete_callback_results(units, mut m, mut hashes)?
+    complete_nominals_with(mut all, mut rows, keys, linear, mut m, mut hashes)?
+    let pool = ConstPool {}
+    for p in pending {
+        let c = consts[p.source]
+        let input = const_input_indexed(c, p.row, all, hashes.index)?
+        let memo = Map.new<u64, ConstMemoEntry>()
+        let root = const_value(input, c.root, p.ty, m, mut memo, mut pool)?
+        m.consts.push(compiler.BirConstDef { def: p.def, ty: p.ty, init_fn: const_frame(p.def, p.ty), value: Option.Some(root),
+            baked: Option.Some(compiler.BirConstValue.Value { value: root }), blob: Option.None })
+        m.const_order.push(p.def)
+    }
+    for i in 0..inits.len() {
+        let (def, ty) = init_ids[i]
+        if m.consts.any(|c: compiler.BirConstDef| -> bool { c.def == def }) { fail link_stop(LinkStop.DuplicateDef) }
+        let thunk = hashes.index.get(inits[i].thunk) ?? fail link_stop(LinkStop.ConstMissingThunk)
+        let init_fn = for e in m.functions { if e.def == thunk { break e.function.clone() } } else { fail link_stop(LinkStop.ConstMissingThunk) }
+        m.consts.push(compiler.BirConstDef { def, ty, init_fn, value: Option.None, baked: Option.None, blob: Option.None })
+        m.const_order.push(def)
+    }
+    m.baked = pool.nodes
+}

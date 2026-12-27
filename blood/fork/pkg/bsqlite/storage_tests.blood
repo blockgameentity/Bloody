@@ -1,0 +1,279 @@
+namespace bsqlite;
+
+// ---- real files: header, schema, rows, overflow, and a live WAL overlay ----
+
+priv fn fixture(b: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_bytes(b)
+    v
+}
+
+priv fn cell_text(rows: Vec<Vec<OwnedVal>>, r: u64, c: u64) -> str {
+    match rows[r][c] {
+        .Text(s) => std.text.from_utf8_slice(s) ?? "<malformed>"
+        .Null => "<null>"
+        _ => "<not-text>"
+    }
+}
+
+priv fn cell_int(rows: Vec<Vec<OwnedVal>>, r: u64, c: u64) -> i64 {
+    match rows[r][c] {
+        .Int(n) => n
+        _ => -1
+    }
+}
+
+priv fn cell_is_null(rows: Vec<Vec<OwnedVal>>, r: u64, c: u64) -> bool {
+    rows[r][c] is .Null
+}
+
+test "opens a real 512-byte-page database" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/t.db", fixture(FIXTURE_BASIC))?
+        let p: Pager = Pager.open("/t.db")?
+        let h: DbHeader = header(p)
+        assert h.page_size == 512
+        assert h.page_count == 13
+        assert page_count(p) == 13
+    }
+}
+
+test "parses the schema of a real database" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/t.db", fixture(FIXTURE_BASIC))?
+        let p: Pager = Pager.open("/t.db")?
+        let s: Schema = load_schema(mut p)?
+        assert s.tables.len() == 3
+        let ti: u64 = match s.table_index("t") { .Some(v) => v, .None => 99 }
+        assert ti == 0
+        assert s.tables[ti].cols.len() == 4
+        assert s.tables[ti].rowid_alias is .Some
+        assert s.tables[ti].cols[0].integer_pk
+        assert s.tables[ti].cols[1].affinity is .Text
+        assert s.tables[ti].cols[2].affinity is .Real
+        assert s.tables[ti].cols[3].affinity is .Blob
+        assert s.indexes.len() == 1
+        assert s.indexes[0].layout.keys.len() == 1
+        assert s.indexes[0].layout.keys[0].column == 1
+    }
+}
+
+test "reads every row including an overflowed text" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/t.db", fixture(FIXTURE_BASIC))?
+        let p: Pager = Pager.open("/t.db")?
+        let s: Schema = load_schema(mut p)?
+        let ti: u64 = match s.table_index("t") { .Some(v) => v, .None => 99 }
+        let rows: Vec<Vec<OwnedVal>> = []
+        collect_rows(mut p, s.tables[ti].root, mut rows)?
+        assert rows.len() == 8
+        // scanned in rowid order: MIN, -3, 1, 2, 7, 8, 9, MAX.
+        // The INTEGER PRIMARY KEY column is stored as NULL; the value lives in the rowid.
+        assert cell_is_null(rows, 0, 0)
+        assert cell_text(rows, 0, 1) == "min"
+        assert cell_text(rows, 1, 1) == "béta"
+        assert cell_text(rows, 2, 1) == "alpha"
+        assert cell_is_null(rows, 3, 1)
+        assert cell_is_null(rows, 3, 2)
+        assert cell_text(rows, 4, 1).len == 2000
+        assert cell_text(rows, 7, 1) == "max"
+    }
+}
+
+priv fn run_sql(db: str, sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    let p: Pager = Pager.open(db)?
+    let s: Schema = load_schema(mut p)?
+    let q: Query = parse_select(sql)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let _res: Outcome = execute(mut p, mut q, s, mut out)?
+    Pager.close(move p)
+    out.to_str() ?? "<bad>"
+}
+
+test "group by projects the group column and its count" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/g.db", fixture(FIXTURE_BASIC))?
+        let got: str = run_sql("/g.db", "SELECT b, count(*) FROM t GROUP BY b ORDER BY b")?
+        assert got.contains("alpha\t2\n")
+    }
+}
+
+test "distinct collapses repeated values" {
+    let qq: Query = parse_select("SELECT DISTINCT b FROM t ORDER BY b")?
+    assert qq.distinct
+    assert qq.cols.len() == 1
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/d.db", fixture(FIXTURE_BASIC))?
+        let got: str = run_sql("/d.db", "SELECT DISTINCT b FROM t ORDER BY b")?
+        assert got.contains("\nalpha\n")
+        assert !got.contains("alpha\nalpha")
+    }
+}
+
+test "an aggregate over an empty table still returns one row" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/e.db", fixture(FIXTURE_BASIC))?
+        let got: str = run_sql("/e.db", "SELECT count(*) FROM empty")?
+        assert got == "0\n"
+    }
+}
+
+test "a live uncheckpointed wal is layered over the main file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/w.db", fixture(FIXTURE_WAL_DB))?
+        std.sys.Fs.write("/w.db-wal", fixture(FIXTURE_WAL))?
+        let p: Pager = Pager.open("/w.db")?
+        assert wal_pages(p) > 0
+        assert page_count(p) == 2
+        let s: Schema = load_schema(mut p)?
+        let ti: u64 = match s.table_index("w") { .Some(v) => v, .None => 99 }
+        let rows: Vec<Vec<OwnedVal>> = []
+        collect_rows(mut p, s.tables[ti].root, mut rows)?
+        assert rows.len() == 4
+        assert cell_text(rows, 0, 1) == "updated"
+        assert cell_text(rows, 2, 1) == "inwal"
+        assert cell_text(rows, 3, 1) == "second"
+    }
+}
+
+test "a torn wal tail is ignored past the last commit frame" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/w.db", fixture(FIXTURE_WAL_DB))?
+        let torn: Vec<u8> = fixture(FIXTURE_WAL)
+        let n: u64 = torn.len()
+        let i: u64 = 0
+        while i < 200 && i < n {
+            let at: u64 = n - 1 - i
+            let b: u8 = torn[at]
+            torn[at] = b ^ 0xff
+            i += 1
+        }
+        std.sys.Fs.write("/w.db-wal", torn)?
+        let p: Pager = Pager.open("/w.db")?
+        // a mangled tail must not corrupt the committed prefix
+        assert page_count(p) == 2
+    }
+}
+
+test "a wal with only a valid header maps no frames" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/w.db", fixture(FIXTURE_WAL_DB))?
+        let w: Vec<u8> = fixture(FIXTURE_WAL)
+        let head: Vec<u8> = []
+        let i: u64 = 0
+        while i < WAL_HEADER_LEN { head.push(w[i]); i += 1 }
+        std.sys.Fs.write("/w.db-wal", head)?
+        let p: Pager = Pager.open("/w.db")?
+        assert wal_pages(p) == 0
+    }
+}
+
+test "walks the index b-tree for an equality key" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/ix.db", fixture(FIXTURE_BASIC))?
+        let p: Pager = Pager.open("/ix.db")?
+        let s: Schema = load_schema(mut p)?
+        let ix: DbIndex = s.indexes[0]
+        assert ix.layout.keys.len() == 1
+        let edge: Edge = Edge { value: Val.LitText { off: 0, len: 5 }, inclusive: true }
+        let span: Bounds = Bounds { lo: .Some(edge), hi: .Some(edge), equal: true }
+        let plan: IndexPlan = IndexPlan {
+            root: ix.root, arity: ix.layout.arity,
+            access: .Bounded(ix.layout.keys[0], Affinity.Text, span),
+        }
+        let lits: Vec<u8> = std.bytes.of_str("alpha")
+        let rowids: Vec<i64> = []
+        index_rowids(mut p, plan, lits.view_of(), INDEX_PROBE_CAP, mut rowids)?
+        assert rowids.len() == 2
+        assert rowids[0] == 1
+        assert rowids[1] == 9
+        Pager.close(move p)
+    }
+}
+
+test "an equality on an indexed column takes the index probe" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/iq.db", fixture(FIXTURE_BASIC))?
+        let p: Pager = Pager.open("/iq.db")?
+        let s: Schema = load_schema(mut p)?
+        let q: Query = parse_select("SELECT a, b FROM t WHERE b = 'alpha' ORDER BY a")?
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+        let res: Outcome = execute(mut p, mut q, s, mut out)?
+        let got: str = out.to_str() ?? ""
+        assert got == "1\talpha\n9\talpha\n"
+        match res.plan {
+            .IndexEq => ()
+            _ => fail Error.Usage
+        }
+        Pager.close(move p)
+    }
+}
+
+test "an index probe for an absent key yields no rows" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/in.db", fixture(FIXTURE_BASIC))?
+        let p: Pager = Pager.open("/in.db")?
+        let s: Schema = load_schema(mut p)?
+        let q: Query = parse_select("SELECT a FROM t WHERE b = 'nosuch'")?
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+        let _res: Outcome = execute(mut p, mut q, s, mut out)?
+        let got: str = out.to_str() ?? "<bad>"
+        assert got == ""
+        Pager.close(move p)
+    }
+}
+
+test "take_chain rejects stale revision, own page, root page, and invalid overflow heads" {
+    provide { std.sys.MemFs } {
+        let image = tt_image(512, 0, [PAGE_LEAF_TABLE, PAGE_LEAF_TABLE], 0)?
+        let p = tt_open("", "tc.db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        begin(mut p, .Explicit)?
+        let spec = tt_table(2)
+        let stale_rev = p.mutation
+        let extra = allocate_page(mut p, .Overflow(spec.id))?
+        let ovf = detached_page(extra)
+        attach_page(mut p, move extra, pg(3), 0)?
+        assert p.mutation != stale_rev
+
+        let good_pos = Place { page: pg(3), slot: CellId { raw: 0 }, side: .At, height: 0, revision: p.mutation }
+        let stale_pos = Place { page: pg(3), slot: CellId { raw: 0 }, side: .At, height: 0, revision: stale_rev }
+        let good_data = Payload { page: pg(3), off: 200, total: 1000, local: 100, first: .Some(ovf) }
+
+        assert take_chain_is_corrupt(mut p, spec, stale_pos, good_data)
+        assert take_chain_is_corrupt(mut p, spec, good_pos, Payload { page: pg(3), off: 200, total: 1000, local: 100, first: .Some(pg(3)) })
+        assert take_chain_is_corrupt(mut p, spec, good_pos, Payload { page: pg(3), off: 200, total: 1000, local: 100, first: .Some(pg(2)) })
+        assert take_chain_is_corrupt(mut p, spec, good_pos, Payload { page: pg(3), off: 200, total: 1000, local: 100, first: .Some(pg(1)) })
+        assert take_chain_is_corrupt(mut p, spec, good_pos, Payload { page: pg(3), off: 200, total: 1000, local: 100, first: .Some(PageId { raw: 999 }) })
+
+        // Valid overflow head succeeds and inline payload still returns .None.
+        let none_data = Payload { page: pg(3), off: 200, total: 100, local: 100, first: .None }
+        let got_none = match take_chain(mut p, spec, good_pos, none_data)? {
+            .None => true,
+            .Some(ch) => { finish_chain(mut p, move ch, pg(3), 200)?; false }
+        }
+        assert got_none
+        let got_some = match take_chain(mut p, spec, good_pos, good_data)? {
+            .None => false,
+            .Some(ch) => {
+                let ok = chain_first(ch) == ovf && chain_bytes(ch) == 900
+                finish_chain(mut p, move ch, pg(3), 200)?
+                ok
+            }
+        }
+        assert got_some
+        abort(mut p)?
+    }
+}
+
+priv fn take_chain_is_corrupt(mut p: Pager, spec: TreeSpec, pos: Place, data: Payload) -> bool {
+    match (try take_chain(mut p, spec, pos, data)) {
+        .Err(.Corrupt) => true,
+        .Err(_) => false,
+        .Ok(.None) => false,
+        .Ok(.Some(ch)) => {
+            if (try finish_chain(mut p, move ch, pos.page, data.off)) is .Err(_) {}
+            false
+        }
+    }
+}

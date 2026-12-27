@@ -1,0 +1,285 @@
+/// bench/wasm/blood/bench.blood — the Blood half of the `wasm32-unknown-unknown` duel.
+///
+/// Every export has the shape `(ptr, len, seed, iters) -> u64` (a `[u8]` slice crosses the wasm C
+/// ABI as its pointer and length). One call runs the kernel `iters` times over the same bytes and
+/// folds a per-call checksum with the iteration index, so no optimizer can hoist the work out of
+/// the loop and every sample is a checksum the harness verifies.
+///
+/// Fold (identical in `rust/src/lib.rs`, spelled out in `README.md`):
+///   P    = 0x100000001b3          (FNV-1a 64 prime)
+///   FNV0 = 0xcbf29ce484222325     (FNV-1a 64 offset basis)
+///   mix(h, v)          = (h ^ v) * P
+///   fold_str(h, s)     = every byte: h = (h ^ s[i]) * P
+///   fold_digest(d)     = h = FNV0, then every digest byte: h = (h ^ d[i]) * mix(P, i)
+///   outer              = h = 0; for i in 0..iters: h = h * P ^ (call_checksum ^ seed ^ i)
+namespace bench.wasm;
+
+pub const P: u64 = 0x100000001b3
+pub const FNV0: u64 = 0xcbf29ce484222325
+/// One rejection answer for every kernel: it cannot collide with a real digest low in the fold.
+pub const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+@inline
+pub fn mix(h: u64, v: u64) -> u64 { (h ^ v) * P }
+
+@overflow(wrap)
+pub fn fold_str(h0: u64, s: str) -> u64 {
+    let h: u64 = h0
+    for i: u64 in 0..s.len { h = (h ^ std.text.byte(s, i).to_u64()) * P }
+    h
+}
+
+/// The 32-byte digest of a hash kernel, folded into one `u64` (the stride moves per byte, so a
+/// swapped digest byte pair anywhere changes the answer).
+@overflow(wrap)
+pub fn fold_digest(d: [u8; 32]) -> u64 {
+    let h: u64 = FNV0
+    for i: u64 in 0..32 { h = (h ^ d[i].to_u64()) * mix(P, i) }
+    h
+}
+
+/// The one loop every export shares: `iters` calls of `one` over `data`, folded with `seed`.
+@overflow(wrap)
+pub fn drive(data: [u8], seed: u32, iters: u32, one: |[u8], u64| -> u64) -> u64 {
+    let h: u64 = 0
+    let i: u64 = 0
+    while i < iters.to_u64() {
+        h = h * P ^ (one(data, seed.to_u64() ^ i) ^ seed.to_u64() ^ i)
+        i += 1
+    }
+    h
+}
+
+// ── 1. csv_parse: full RFC 4180 span parse through `csv.fold_all` ──────────────────────────────
+
+@derive(Eq, Show, Copy)
+pub struct SpanFold { rows: u64, fields: u64, hash: u64, bad: u64 }
+
+impl csv.FieldSink for SpanFold {
+    @inline
+    fn unescape(_s: SpanFold) -> bool { false }
+    @inline
+    fn on_field(mut s: SpanFold, field: [u8], _o: csv.Options, span: csv.FieldSpan) {
+        let len: u64 = span.end - span.start
+        let q: u64 = match span.quoting {
+            .Plain => 0u64,
+            .Quoted => 1u64,
+            .Escaped => 2u64,
+        }
+        s.hash = mix(mix(s.hash, len), q)
+        s.fields += 1
+        if field.len != len { s.bad += 1 }
+    }
+    @inline
+    fn on_row(mut s: SpanFold, row: csv.Row) {
+        s.rows += 1
+        s.hash = mix(s.hash, row.fields)
+        if row.fields != 5 { s.bad += 1 }
+    }
+}
+
+@overflow(wrap)
+pub fn one_csv_parse(data: [u8], _seed: u64) -> u64 {
+    let start = SpanFold { rows: 0, fields: 0, hash: FNV0, bad: 0 }
+    let fold: Option<(csv.ScanStats, SpanFold)> = try {
+        Option.Some { value: csv.fold_all(data, csv.Options.rfc4180(), start)? }
+    } catch {
+        csv.Error.UnclosedQuote { .. } => Option.None,
+        csv.Error.BareQuote { .. } => Option.None,
+        csv.Error.TrailingAfterQuote { .. } => Option.None,
+        csv.Error.FieldTooLarge { .. } => Option.None,
+        csv.Error.TooManyFields { .. } => Option.None,
+    }
+    match fold {
+        .Some { value: pair } => {
+            let (st, fin) = pair
+            mix(mix(mix(fin.hash, st.rows), st.fields), fin.bad)
+        }
+        .None => REJECTED,
+    }
+}
+
+// ── 2. csv_count: SIMD row/field counting ──────────────────────────────────────────────────────
+
+@overflow(wrap)
+pub fn one_csv_count(data: [u8], _seed: u64) -> u64 {
+    // One validated pass answers both: `scan_all` counts rows and fields with the same SIMD
+    // mask walk, so the counter never walks the buffer twice.
+    let counted: Option<csv.ScanStats> = try {
+        Option.Some { value: csv.scan_all(data, csv.Options.rfc4180(), mut csv.NoopSink {})? }
+    } catch {
+        csv.Error.UnclosedQuote { .. } => Option.None,
+        csv.Error.BareQuote { .. } => Option.None,
+        csv.Error.TrailingAfterQuote { .. } => Option.None,
+        csv.Error.FieldTooLarge { .. } => Option.None,
+        csv.Error.TooManyFields { .. } => Option.None,
+    }
+    match counted {
+        .Some { value: st } => mix(st.rows * 1_000_003 + st.fields, st.rows),
+        .None => REJECTED,
+    }
+}
+
+// ── 3. regex_teddy: 16-literal Teddy search, leftmost-longest, non-overlapping ─────────────────
+//
+// Asymmetric row: this is a `v128` Teddy prefilter, while the Rust twin runs the scalar
+// `aho-corasick` automaton (no wasm SIMD prefilter). It is an ecosystem comparison, reported apart
+// from the other workloads by `run.mjs` and excluded from win counts.
+
+pub const NEEDLES: [str; 16] = [
+    "GET /api/v1/users",
+    "POST /api/v1/orders",
+    "401 Unauthorized",
+    "500 Internal Server Error",
+    "timeout after",
+    "connection reset",
+    "cache miss",
+    "TLS handshake",
+    "rate limit",
+    "permission denied",
+    "not found",
+    "invalid token",
+    "cold start",
+    "queue depth",
+    "heap grow",
+    "checksum mismatch",
+]
+
+@overflow(wrap)
+pub fn one_regex_teddy(data: [u8], _seed: u64) -> u64 {
+    let t = match regex.Teddy.from_strs(NEEDLES, false) {
+        .Some { value } => value,
+        .None => return REJECTED,
+    }
+    let h: u64 = FNV0
+    let count: u64 = 0
+    let at: u64 = 0
+    loop {
+        match t.find_longest_at(data, at) {
+            .Some { value: m } => {
+                h = mix(mix(mix(h, m.lo), m.hi - m.lo), m.pattern)
+                count += 1
+                at = if m.hi > at { m.hi } else { at + 1 }
+            }
+            .None => break,
+        }
+    }
+    mix(mix(h, count), data.len)
+}
+
+// ── 4. json_ndjson: one RFC 8259 value a line through `std.json` ──────────────────────────────
+
+@derive(std.Json)
+pub struct Rec { id: u64, ts: u64, level: str, msg: str, lat: u64 }
+
+pub fn level_code(s: str) -> u64 {
+    if s == "info" { 1u64 } else if s == "warn" { 2u64 } else if s == "error" { 3u64 } else if s == "debug" { 4u64 } else { 5u64 }
+}
+
+@overflow(wrap)
+pub fn json_fold(h0: u64, rec: Rec) -> u64 {
+    mix(fold_str(mix(h0, rec.id), rec.msg), mix(rec.ts, rec.lat))
+}
+
+/// Decode one framed value, or `.None` when `std.json` rejects it.
+pub fn json_record(doc: [u8]) -> Option<Rec> {
+    try { Option.Some { value: std.json.decode_bytes<Rec>(doc)? } } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+@overflow(wrap)
+pub fn one_json_ndjson(data: [u8], _seed: u64) -> u64 {
+    let f = std.json.Framer.new()
+    let h: u64 = FNV0
+    let records: u64 = 0
+    let sum_id: u64 = 0
+    let sum_lat: u64 = 0
+    let levels: u64 = 0
+    let pos: u64 = 0
+    let stuck: u64 = 0
+    while pos < data.len {
+        match f.feed_eof(data[pos..data.len], true) {
+            .Value { span, consumed } => {
+                let doc: [u8] = f.value(data[pos..data.len], span)
+                let rec = match json_record(doc) {
+                    .Some { value } => value,
+                    .None => return REJECTED,
+                }
+                h = json_fold(h, rec)
+                records += 1
+                sum_id += rec.id
+                sum_lat += rec.lat
+                levels += level_code(rec.level)
+                if consumed == 0 {
+                    stuck += 1
+                    if stuck > 4 { return REJECTED }
+                } else {
+                    stuck = 0
+                }
+                pos += consumed
+            }
+            .Eof => break,
+            .NeedMore => break,
+            .Invalid { .. } => return REJECTED,
+        }
+    }
+    match f.finish() {
+        .Value { span, .. } => {
+            let doc: [u8] = f.value(data[data.len..data.len], span)
+            let rec = match json_record(doc) {
+                .Some { value } => value,
+                .None => return REJECTED,
+            }
+            h = json_fold(h, rec)
+            records += 1
+            sum_id += rec.id
+            sum_lat += rec.lat
+            levels += level_code(rec.level)
+        }
+        _ => (),
+    }
+    mix(mix(mix(mix(h, records), sum_id), sum_lat), levels)
+}
+
+// ── 5 & 6. blake3 / sha256 over the same 4 MiB ────────────────────────────────────────────────
+
+pub fn one_blake3(data: [u8], _seed: u64) -> u64 { fold_digest(std.hash.blake3(data)) }
+pub fn one_sha256(data: [u8], _seed: u64) -> u64 { fold_digest(std.crypto.sha256(data)) }
+
+// ── Exports (wasm C ABI: `[u8]` crosses as pointer + length, then seed, then iters) ────────────
+
+@export("b_bench_csv_parse")
+pub fn b_bench_csv_parse(data: [u8], seed: u32, iters: u32) -> u64 { drive(data, seed, iters, one_csv_parse) }
+
+@export("b_bench_csv_count")
+pub fn b_bench_csv_count(data: [u8], seed: u32, iters: u32) -> u64 { drive(data, seed, iters, one_csv_count) }
+
+@export("b_bench_regex_teddy")
+pub fn b_bench_regex_teddy(data: [u8], seed: u32, iters: u32) -> u64 { drive(data, seed, iters, one_regex_teddy) }
+
+@export("b_bench_json_ndjson")
+pub fn b_bench_json_ndjson(data: [u8], seed: u32, iters: u32) -> u64 { drive(data, seed, iters, one_json_ndjson) }
+
+@export("b_bench_blake3")
+pub fn b_bench_blake3(data: [u8], seed: u32, iters: u32) -> u64 { drive(data, seed, iters, one_blake3) }
+
+@export("b_bench_sha256")
+pub fn b_bench_sha256(data: [u8], seed: u32, iters: u32) -> u64 { drive(data, seed, iters, one_sha256) }
+
+/// Keep-alive anchor for the `@export` set (a cdylib rooted at a function closes only over what
+/// that function calls): every kernel runs once on a one-byte buffer, then the tag returns.
+@export("b_bench_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x424c_4431 {
+        let one: [u8; 1] = [0u8]
+        let _ = b_bench_csv_parse(one, 0u32, 1u32)
+        let _ = b_bench_csv_count(one, 0u32, 1u32)
+        let _ = b_bench_regex_teddy(one, 0u32, 1u32)
+        let _ = b_bench_json_ndjson(one, 0u32, 1u32)
+        let _ = b_bench_blake3(one, 0u32, 1u32)
+        let _ = b_bench_sha256(one, 0u32, 1u32)
+    }
+    0x424c_4431
+}

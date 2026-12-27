@@ -1,0 +1,904 @@
+/// Unsorted parallel directory walk (`--sort=none`) with zero-lock per-worker LIFO stacks,
+/// work-stealable mini-batches (`PAR_BATCH_FILES = 64`, `PAR_ZIP_BATCH_FILES = 2`), immediate subdirectory fan-out before inline file search,
+/// pre-seeded multi-root support, and bounded 64 KiB per-worker output/scratch buffers.
+namespace bgrep
+
+/// Settings shared by every worker of one unsorted work-stealing pool.
+@derive(Copy)
+priv struct UnsortedWalk {
+    priv excludes: [walk.Glob],
+    priv frag_bytes: [u8],
+    priv opts: view Options,
+    priv engine: view Engine,
+}
+
+/// The pool's shape: worker count, flush size, and what the sink expects.
+@derive(Copy)
+priv struct UnsortedPoolCfg {
+    priv workers: u64,
+    priv flush_cap: u64,
+    priv color: bool,
+    priv sink_mode: SinkMode,
+}
+
+/// The shared handles of the unsorted pool: work channel, live/idle counters, stop and output.
+priv struct UnsortedPool {
+    priv ch: std.sync.Channel<UnsortedWork>,
+    priv live: std.sync.Atomic<u64>,
+    priv idle: std.sync.Atomic<u32>,
+    priv stop: std.sync.Atomic<u32>,
+    priv out: std.sync.Mutex<UnsortedOut>,
+}
+
+/// How one worker searches and flushes each listed file.
+@derive(Copy)
+priv struct UnsortedFiles {
+    priv opts: view Options,
+    priv engine: view Engine,
+    priv frag_bytes: [u8],
+    priv fcfg: WalkFileCfg,
+    priv flush_cap: u64,
+    priv sink_mode: SinkMode,
+}
+
+/// One file span inside a listing: its name slice in the listing's names buffer.
+@derive(Copy)
+priv struct UnsortedSpan {
+    priv off: u64,
+    priv len: u64,
+}
+
+/// The span range of one listing a worker searches right now.
+@derive(Copy)
+priv struct UnsortedRange {
+    priv start: u64,
+    priv end: u64,
+}
+
+/// The root a seed listing belongs to.
+@derive(Copy)
+priv struct UnsortedSeedRoot {
+    priv id: u32,
+    priv dir: view std.os.DirFd,
+    priv cstr: view std.bytes.Bytes,
+    priv dig: view walk.DirIgnore,
+    priv ig: view walk.RootIgnore,
+}
+
+/// One unlisted root to open, list and walk.
+priv struct UnsortedWalkRoot {
+    priv shown_prefix: std.bytes.Bytes,
+    priv ig: walk.RootIgnore,
+    priv in_repo: bool,
+    priv errors: [str],
+}
+
+/// A listed root ready to seed an unsorted pool.
+priv struct UnsortedListedRoot {
+    priv dir: view std.os.DirFd,
+    priv cstr: view std.bytes.Bytes,
+    priv shown_prefix: std.bytes.Bytes,
+    priv ig: walk.RootIgnore,
+    priv dig: walk.DirIgnore,
+    priv errors: [str],
+    priv names: std.bytes.Bytes,
+    priv spans: [walk.RawDirItem],
+}
+
+priv struct UnsortedDirJob {
+    priv root_id: u32,
+    priv depth: u32,
+    priv rel_off: u32,
+    priv follow_self: bool,
+    priv snap_ok: bool = true,
+    priv dig_sig: u64 = 0u64,
+    priv path_cstr: std.bytes.Bytes,
+    /// Refcounted ignore snapshot (`dig_bank`, `0` = no inherited rules).
+    priv dig_id: u64,
+    priv ancestors: Vec<DevIno>,
+}
+
+priv struct UnsortedFileBatch {
+    priv root_id: u32,
+    priv dir_cstr: std.bytes.Bytes,
+    priv rel_off: u32,
+    priv follow_self: bool = false,
+    priv names: std.bytes.Bytes,
+    priv spans: Vec<walk.RawDirItem>,
+}
+
+priv enum UnsortedWork {
+    Dir(UnsortedDirJob),
+    Files(UnsortedFileBatch),
+}
+
+priv struct UnsortedRoot {
+    priv shown_prefix: std.bytes.Bytes,
+    priv glob_prefix: std.bytes.Bytes,
+    priv root_ig: walk.RootIgnore,
+    priv fast_no_ig: bool,
+}
+
+priv struct UnsortedOut {
+    priv captured: std.bytes.Bytes,
+    priv printed_any: bool,
+    priv epipe: bool,
+    priv write_errno: i32,
+}
+
+priv struct UnsortedWorkerRes { priv log: FragmentLog, priv totals: Totals, priv matched: bool, priv had_error: bool }
+
+priv struct UnsortedBuf {
+    priv log: FragmentLog = FragmentLog {},
+    priv scratch: std.bytes.Bytes,
+    priv shown: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv out: std.bytes.Bytes,
+    priv errs: Vec<str>,
+    priv ctx: Ctx,
+    priv totals: Totals,
+    priv matched: bool = false,
+    priv had_error: bool = false,
+    priv starts_sep: bool = false,
+    priv first_seen: bool = false,
+    priv flushes: u64 = 0,
+}
+
+@inline
+priv fn can_use_fast_no_ig(opts: Options, root_ig: walk.RootIgnore, excludes: [walk.Glob]) -> bool {
+    !opts.follow
+        && opts.no_ignore
+        && !root_ig.custom.has_any_rules()
+        && (opts.hidden || raw_list_drops_hidden(opts, excludes.len > 0))
+        && excludes.len == 0
+        && opts.globs.len() == 0
+        && (opts.max_filesize is .None)
+}
+
+@inline
+pub fn shrink_scratch_if_large(mut scratch: std.bytes.Bytes) {
+    if scratch.cap() > WALKED_WHOLE_MAX {
+        scratch = std.bytes.Bytes.with_capacity(READ_BLOCK)
+    }
+}
+
+@inline
+pub fn shrink_dir_buf_if_large(mut b: std.bytes.Bytes) {
+    if b.cap() > WALKED_WHOLE_MAX {
+        b = std.bytes.Bytes.new()
+    }
+}
+
+priv fn make_child_dir_job(
+    root_id: u32, depth: u32, parent_cstr: std.bytes.Bytes, parent_rel_off: u32,
+    leaf: [u8], dig_id: u64, snap_ok: bool, dig_sig: u64, move ancestors: Vec<DevIno>,
+) -> UnsortedDirJob {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let plen: u64 = if parent_cstr.len() > 0 { parent_cstr.len() - 1 } else { 0 }
+    let need_sep: bool = needs_path_sep_in(flavor, parent_cstr.view_of()[0..plen])
+    let cap: u64 = plen + (if need_sep { 1 } else { 0 }) + leaf.len + 1
+    let pc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    if plen > 0 { pc.push_bytes(parent_cstr.view_of()[0..plen]) }
+    if need_sep { pc.push_byte(path_sep_for(flavor)) }
+    let child_leaf_off: u32 = pc.len().to_u32()
+    pc.push_bytes(leaf)
+    pc.push_byte(0u8)
+    let child_rel_off: u32 = if depth == 0u32 { child_leaf_off } else { parent_rel_off }
+    UnsortedDirJob {
+        root_id, depth: depth + 1u32, rel_off: child_rel_off, follow_self: false,
+        snap_ok, dig_sig, path_cstr: pc, dig_id, ancestors,
+    }
+}
+
+priv fn flush_unsorted(
+    pool: UnsortedPool, opts: Options, sink_mode: SinkMode, mut ub: UnsortedBuf,
+) needs { std.os.Libc, std.sys.Stdio } {
+    if ub.out.len() == 0 && ub.errs.len() == 0 { return }
+    let set_printed: bool = ub.ctx.printed_any || ((opts.mode is .Files) && ub.matched)
+    let starts_sep: bool = ub.starts_sep
+    let werr: i32 = pool.out.with(|mut uo: UnsortedOut| -> i32 {
+        for msg in ub.errs { std.sys.Stdio.eprintln(msg) }
+        if uo.epipe || uo.write_errno != 0 {
+            if uo.epipe { std.os.EPIPE } else { uo.write_errno }
+        } else {
+            let ec: i32 = 0
+            if !opts.quiet && ub.out.len() > 0 {
+                let need_sep: bool = uo.printed_any && starts_sep && (use_heading(opts) || ((file_shape(opts) is .Context) && !opts.json))
+                if sink_mode is .Buffer {
+                    if need_sep { let _ = push_group_sep_if_needed(mut uo.captured, opts) }
+                    uo.captured.push_bytes(ub.out.view_of())
+                } else {
+                    ec = try {
+                        if need_sep {
+                            // Same gap the buffered path writes: NUL under `--null-data`, else `\n`.
+                            let sep_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+                            let _ = push_group_sep_if_needed(mut sep_buf, opts)
+                            if sep_buf.len() > 0 { std.os.write_raw_all(1, sep_buf.view_of())? }
+                        }
+                        std.os.write_raw_all(1, ub.out.view_of())?
+                        0
+                    } catch { std.os.Errno { code } => code }
+                    if ec != 0 {
+                        if ec == std.os.EPIPE { uo.epipe = true } else { uo.write_errno = ec }
+                    }
+                }
+            }
+            if ec == 0 && set_printed { uo.printed_any = true }
+            ec
+        }
+    })
+    ub.out.clear()
+    if ub.out.cap() > FLUSH_COALESCE_BYTES { ub.out = std.bytes.Bytes.new() }
+    ub.errs.clear()
+    ub.starts_sep = false; ub.first_seen = false; ub.ctx.printed_any = false; ub.flushes += 1
+    if werr != 0 { pool.stop.store(1u32, std.sync.Ordering.Release); pool.ch.close() }
+}
+
+priv fn handle_unsorted_file(
+    dir: std.os.DirFd, buf: std.bytes.Bytes, at: UnsortedSpan, expect_reg: bool,
+    shown_prefix: [u8], parent_rel: [u8], need_path: bool,
+    files: UnsortedFiles, pool: UnsortedPool, mut ub: UnsortedBuf,
+) -> bool needs { std.os.Libc, std.sys.Stdio } {
+    if files.opts.mode is .Files {
+        if !files.opts.quiet { push_path(mut ub.out, ub.shown.view_of(), files.opts, files.fcfg.color) }
+        ub.matched = true
+        if files.opts.stop_on_match() { pool.stop.store(1u32, std.sync.Ordering.Release); pool.ch.close(); return true }
+    } else {
+        let lb: u64 = ub.out.len(); let pb: bool = ub.ctx.printed_any
+        let fcfg: WalkFileCfg = WalkFileCfg { expect_reg, ..files.fcfg }
+        match search_walked_direct_reuse(dir, buf, at.off, at.len, mut ub.shown, files.opts, files.engine, fcfg, files.frag_bytes, mut ub.scratch, mut ub.out, mut ub.ctx, mut ub.log) {
+            .Err(code) => {
+                ub.had_error = true
+                if !files.opts.no_messages {
+                    if need_path {
+                        ub.errs.push(fmt_errno_msg(ub.shown.view_of(), code))
+                    } else {
+                        let ep: std.bytes.Bytes = format_shown_leaf(shown_prefix, parent_rel, buf.view_of()[at.off..at.off + at.len], true)
+                        ub.errs.push(fmt_errno_msg(ep.view_of(), code))
+                    }
+                }
+            },
+            .Ok(hit) => {
+                if record_hit(mut ub.totals, hit) {
+                    ub.matched = true
+                    if files.opts.stop_on_match() { pool.stop.store(1u32, std.sync.Ordering.Release); pool.ch.close(); return true }
+                }
+                if !ub.first_seen && ub.out.len() > lb { ub.first_seen = true; if !pb && ub.ctx.printed_any { ub.starts_sep = true } }
+            },
+        }
+        shrink_scratch_if_large(mut ub.scratch)
+    }
+    let thresh: u64 = if files.sink_mode is .LineFlush { 1 } else { progressive_flush_threshold(ub.flushes, files.flush_cap, files.sink_mode) }
+    if ub.out.len() >= thresh { flush_unsorted(pool, files.opts, files.sink_mode, mut ub) }
+    false
+}
+
+/// Ignore snapshot held by a queued work item (`0` for file batches, which own none).
+priv fn unsorted_work_dig(move it: UnsortedWork) -> u64 {
+    match move it {
+        .Dir(j) => j.dig_id,
+        .Files(_) => 0u64,
+    }
+}
+
+/// Queues one work item, releasing its ignore snapshot if the channel is already closed so an
+/// early stop never strands a refcount.
+priv fn send_unsorted_work(
+    dig_mx: std.sync.Mutex<walk.DigBank>, work_ch: std.sync.Channel<UnsortedWork>, move it: UnsortedWork,
+) -> bool {
+    match work_ch.send(move it) {
+        .Ok(_) => true,
+        .Err(e) => {
+            let back: UnsortedWork = match e {
+                std.sync.SendError.Closed { item } => item,
+                std.sync.SendError.Full { item } => item,
+            }
+            walk.release_dig(dig_mx, unsorted_work_dig(move back))
+            false
+        },
+    }
+}
+
+/// Drops every queued snapshot on a worker's private stack before an early exit.
+priv fn release_unsorted_stack(dig_mx: std.sync.Mutex<walk.DigBank>, mut local_stack: Vec<UnsortedWork>) {
+    while local_stack.len() > 0 {
+        let it: UnsortedWork = try { local_stack.pop()? } catch { NotFound {} => break }
+        walk.release_dig(dig_mx, unsorted_work_dig(move it))
+    }
+}
+
+priv fn publish_unsorted_children(
+    dig_mx: std.sync.Mutex<walk.DigBank>, pool: UnsortedPool, workers: u64,
+    mut local_stack: Vec<UnsortedWork>, mut items: Vec<UnsortedWork>, force_global: bool,
+) {
+    let k: u64 = items.len()
+    if k == 0 { return }
+    let _ = pool.live.fetch_add(k, std.sync.Ordering.AcqRel)
+    let send_global: bool = workers > 1 && (force_global || pool.idle.load(std.sync.Ordering.Acquire) > 0u32 || pool.live.load(std.sync.Ordering.Relaxed) <= workers * 4)
+    if send_global {
+        while items.len() > 0 {
+            let it: UnsortedWork = try { items.pop()? } catch { NotFound {} => break }
+            if !send_unsorted_work(dig_mx, pool.ch, move it) {
+                let _ = pool.live.fetch_sub(1, std.sync.Ordering.AcqRel)
+            }
+        }
+    } else {
+        while items.len() > 0 {
+            let it: UnsortedWork = try { items.pop()? } catch { NotFound {} => break }
+            local_stack.push(move it)
+        }
+    }
+}
+
+priv fn donate_unsorted_half(
+    dig_mx: std.sync.Mutex<walk.DigBank>, pool: UnsortedPool, workers: u64, mut local_stack: Vec<UnsortedWork>,
+) {
+    let n: u64 = local_stack.len()
+    if workers <= 1 || n == 0 || pool.idle.load(std.sync.Ordering.Acquire) == 0u32 { return }
+    let give: u64 = (n + 1) / 2
+    for _i in 0..give {
+        let it: UnsortedWork = try { local_stack.pop()? } catch { NotFound {} => break }
+        if !send_unsorted_work(dig_mx, pool.ch, move it) {
+            let _ = pool.live.fetch_sub(1, std.sync.Ordering.AcqRel)
+        }
+    }
+}
+
+priv fn finish_unsorted_item(pool: UnsortedPool) {
+    if pool.live.fetch_sub(1, std.sync.Ordering.AcqRel) == 1 {
+        pool.ch.close()
+    }
+}
+
+priv fn run_unsorted_file_spans(
+    dir: std.os.DirFd, names: std.bytes.Bytes, spans: [walk.RawDirItem], rng: UnsortedRange,
+    shown_prefix: [u8], parent_rel: [u8], need_path: bool, files: UnsortedFiles, pool: UnsortedPool, mut ub: UnsortedBuf,
+) needs { std.os.Libc, std.sys.Stdio } {
+    let base_len: u64 = 0
+    if need_path {
+        format_shown_dir_into(mut ub.shown, shown_prefix, parent_rel)
+        base_len = ub.shown.len()
+    } else {
+        ub.shown.clear()
+    }
+    let has_max_sz: bool = files.opts.max_filesize is .Some
+    for i in rng.start..rng.end {
+        if pool.stop.load(std.sync.Ordering.Relaxed) != 0u32 { break }
+        let sp: walk.RawDirItem = spans[i]
+        let at: UnsortedSpan = UnsortedSpan { off: sp.off.to_u64(), len: sp.len.to_u64() }
+        if has_max_sz && file_exceeds_max_size(dir, names, at.off, at.len, files.opts) { continue }
+        if need_path {
+            ub.shown.truncate(base_len)
+            ub.shown.push_bytes(names.view_of()[at.off..at.off + at.len])
+        }
+        let expect_reg: bool = sp.kind is std.sys.FileKind.File
+        if handle_unsorted_file(dir, names, at, expect_reg, shown_prefix, parent_rel, need_path, files, pool, mut ub) { break }
+    }
+}
+
+priv fn split_unsorted_batches(
+    root_id: u32, dir_cstr: std.bytes.Bytes, rel_off: u32, follow_self: bool, names: std.bytes.Bytes,
+    files: [walk.RawDirItem], start_i: u64, batch_files: u64, mut out_items: Vec<UnsortedWork>,
+) {
+    let dc_view: [u8] = dir_cstr.view_of()
+    let i: u64 = start_i
+    while i < files.len {
+        let end_i: u64 = i + batch_files
+        if end_i > files.len { end_i = files.len }
+        let count: u64 = end_i - i
+        let b_names: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count * 24)
+        let b_spans: Vec<walk.RawDirItem> = Vec.with_capacity(count)
+        for k in i..end_i {
+            let sp: walk.RawDirItem = files[k]
+            let off: u64 = sp.off.to_u64(); let len: u64 = sp.len.to_u64()
+            let noff: u32 = b_names.len().to_u32()
+            b_names.push_bytes(names.view_of()[off..off + len])
+            b_names.push_byte(0u8)
+            b_spans.push(walk.RawDirItem { off: noff, len: sp.len, kind: sp.kind, hidden: sp.hidden, ino: sp.ino })
+        }
+        let dc_copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dc_view.len)
+        dc_copy.push_bytes(dc_view)
+        out_items.push(UnsortedWork.Files(UnsortedFileBatch {
+            root_id, dir_cstr: move dc_copy, rel_off, follow_self, names: move b_names, spans: move b_spans,
+        }))
+        i = end_i
+    }
+}
+
+/// Records an `-L` dangling-symlink error for a kept entry (matching `seq_walk` and `rg 16.0.0`).
+/// Returns `Some(msg)` when `!opts.no_messages`.
+priv fn broken_symlink_err_msg(
+    opts: Options, dir: std.os.DirFd, shown_prefix: [u8], rel_bytes: [u8],
+    names: std.bytes.Bytes, off: u64, len: u64, mut had_error: bool,
+) -> Option<str> needs { std.os.Libc } {
+    let leaf: [u8] = names.view_of()[off..off + len]
+    had_error = true
+    if opts.no_messages { return Option.None }
+    let ep: std.bytes.Bytes = format_shown_leaf(shown_prefix, rel_bytes, leaf, true)
+    Option.Some(fmt_errno_msg(ep.view_of(), broken_symlink_errno(dir, names, off, len)))
+}
+
+priv fn run_unsorted_worker(
+    dig_mx: std.sync.Mutex<walk.DigBank>, roots: [UnsortedRoot], wcfg: UnsortedWalk, pc: UnsortedPoolCfg,
+    pool: UnsortedPool,
+) -> UnsortedWorkerRes needs { std.os.Libc, std.sys.Stdio, walk.DarwinBulkSys } {
+    let shape: Shape = file_shape(wcfg.opts)
+    let fcfg: WalkFileCfg = WalkFileCfg { color: pc.color, shape, early_64k: is_early_stream(wcfg.opts, shape), sink_mode: .Buffer, allow_mmap: wcfg.opts.walk_mmap }
+    let files: UnsortedFiles = UnsortedFiles { opts: wcfg.opts, engine: wcfg.engine, frag_bytes: wcfg.frag_bytes, fcfg, flush_cap: pc.flush_cap, sink_mode: pc.sink_mode }
+    let lcfg: ListCfg = ListCfg { has_excludes: wcfg.excludes.len > 0, sort_entries: false }
+    let need_path: bool = !(wcfg.opts.quiet && !wcfg.opts.json) || (wcfg.opts.mode is .Files)
+    let dent_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let names: std.bytes.Bytes = std.bytes.Bytes.new()
+    let spans: Vec<walk.RawDirItem> = []
+    let kept_files: Vec<walk.RawDirItem> = []
+    let subs: Vec<walk.RawDirItem> = []
+    let child_work: Vec<UnsortedWork> = []
+    let local_stack: Vec<UnsortedWork> = []
+    let ig_scratch: walk.EntryScratch = walk.EntryScratch.new()
+    let glob_scratch: walk.EntryScratch = walk.EntryScratch.new()
+    let ub: UnsortedBuf = UnsortedBuf {
+        scratch: std.bytes.Bytes.with_capacity(READ_BLOCK),
+        shown: std.bytes.Bytes.with_capacity(256),
+        out: std.bytes.Bytes.new(),
+        errs: [], ctx: Ctx.new(wcfg.opts.before, wcfg.opts.after), totals: Totals {},
+    }
+
+    loop {
+        if pool.stop.load(std.sync.Ordering.Relaxed) != 0u32 {
+            release_unsorted_stack(dig_mx, mut local_stack)
+            pool.ch.close()
+            break
+        }
+        donate_unsorted_half(dig_mx, pool, pc.workers, mut local_stack)
+        let item: UnsortedWork = if local_stack.len() > 0 {
+            try { local_stack.pop()? } catch { NotFound {} => break }
+        } else {
+            if pc.workers > 1 { let _ = pool.idle.fetch_add(1u32, std.sync.Ordering.AcqRel) }
+            let recv_opt: Option<UnsortedWork> = try { .Some(pool.ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+            if pc.workers > 1 { let _ = pool.idle.fetch_sub(1u32, std.sync.Ordering.AcqRel) }
+            if recv_opt is .None { release_unsorted_stack(dig_mx, mut local_stack) }
+            match move recv_opt {
+                .Some(it) => move it,
+                .None => break,
+            }
+        }
+        if pool.stop.load(std.sync.Ordering.Relaxed) != 0u32 {
+            walk.release_dig(dig_mx, unsorted_work_dig(move item))
+            release_unsorted_stack(dig_mx, mut local_stack)
+            finish_unsorted_item(pool)
+            pool.ch.close()
+            break
+        }
+
+        match move item {
+            .Files(fb) => {
+                let rmeta: UnsortedRoot = roots[fb.root_id.to_u64()]
+                let flen: u64 = if fb.dir_cstr.len() > 0 { fb.dir_cstr.len() - 1 } else { 0 }
+                let ro: u64 = fb.rel_off.to_u64()
+                let parent_rel: std.bytes.Bytes = if flen > ro { path_bytes(fb.dir_cstr.view_of()[ro..flen]) } else { std.bytes.Bytes.new() }
+                let opened: Result<std.os.DirFd, i32> = try { .Ok(open_dir_cstr(fb.dir_cstr, fb.follow_self || wcfg.opts.follow)?) } catch { std.os.Errno { code } => .Err(code) }
+                match move opened {
+                    .Err(code) => {
+                        ub.had_error = true
+                        if !wcfg.opts.no_messages && fb.spans.len() > 0 {
+                            let sp0: walk.RawDirItem = fb.spans[0]
+                            let sh0: std.bytes.Bytes = format_shown_leaf(rmeta.shown_prefix.view_of(), parent_rel.view_of(), fb.names.view_of()[sp0.off.to_u64()..(sp0.off + sp0.len).to_u64()], true)
+                            ub.errs.push(fmt_errno_msg(sh0.view_of(), code))
+                        }
+                    },
+                    .Ok(dir) => {
+                        defer std.os.DirFd.close_quiet(move dir)
+                        files.fcfg.trust_short = fb.spans.len() > 0 && !(wcfg.opts.mode is .Files) && lean_trusts_short_eof(dir, wcfg.opts.follow)
+                        run_unsorted_file_spans(
+                            dir, fb.names, fb.spans.view_of(), UnsortedRange { start: 0, end: fb.spans.len() },
+                            rmeta.shown_prefix.view_of(), parent_rel.view_of(), need_path,
+                            files, pool, mut ub,
+                        )
+                    },
+                }
+                finish_unsorted_item(pool)
+            },
+            .Dir(job) => {
+                let rmeta: UnsortedRoot = roots[job.root_id.to_u64()]
+                let flen: u64 = if job.path_cstr.len() > 0 { job.path_cstr.len() - 1 } else { 0 }
+                let open_res: Result<std.os.DirFd, i32> = try { .Ok(open_dir_cstr(job.path_cstr, job.follow_self || wcfg.opts.follow)?) } catch { std.os.Errno { code } => .Err(code) }
+                let dir: std.os.DirFd = match move open_res {
+                    .Err(code) => {
+                        ub.had_error = true
+                        if !wcfg.opts.no_messages { ub.errs.push(fmt_errno_msg(std.text.from_utf8_lossy(job.path_cstr.view_of()[0..flen]), code)) }
+                        walk.release_dig(dig_mx, job.dig_id)
+                        finish_unsorted_item(pool)
+                        continue
+                    },
+                    .Ok(d) => move d,
+                }
+                defer std.os.DirFd.close_quiet(move dir)
+                let cur_anc: Vec<DevIno> = move job.ancestors
+                if wcfg.opts.follow {
+                    if dir_dev_ino(dir) is .Some(cid) {
+                        if job.depth > 0u32 && ancestors_contain(cur_anc.view_of(), cid) {
+                            ub.had_error = true
+                            if !wcfg.opts.no_messages { ub.errs.push(fmt_loop_msg(std.text.from_utf8_lossy(job.path_cstr.view_of()[0..flen]))) }
+                            walk.release_dig(dig_mx, job.dig_id)
+                            finish_unsorted_item(pool)
+                            continue
+                        }
+                        cur_anc.push(cid)
+                    }
+                }
+                let ro: u64 = job.rel_off.to_u64()
+                kept_files.clear(); subs.clear(); child_work.clear()
+                let snap_hit: bool = false
+                if job.snap_ok && job.depth > 0u32 {
+                    if wcfg.opts.fragments is .Some(c) {
+                        snap_hit = probe_dir_snap(c, wcfg.frag_bytes, dir, job.dig_sig, mut names, mut subs, mut kept_files)
+                    }
+                }
+                let child_snap_ok: bool = job.snap_ok
+                let child_dig_sig: u64 = job.dig_sig
+                let sub_dig: u64 = 0u64
+                if snap_hit {
+                    // DirSnap hit: ignore state is unchanged, so pass `job.dig_id` straight through
+                    // without cloning `DirIgnore` or allocating a new `DigBank` slot.
+                    if subs.len() == 0 {
+                        walk.release_dig(dig_mx, job.dig_id)
+                    } else if subs.len() == 1 {
+                        sub_dig = job.dig_id
+                    } else {
+                        walk.retain_dig(dig_mx, job.dig_id, subs.len() - 1)
+                        sub_dig = job.dig_id
+                    }
+                } else {
+                    let dots_res: Result<walk.DirMeta, i32> = try { .Ok(bgrep_list_dir_raw(dir, wcfg.opts, lcfg, mut dent_buf, mut names, mut spans)?) } catch { std.os.Errno { code } => .Err(code) }
+                    let dots: walk.DirMeta = match dots_res {
+                        .Err(code) => {
+                            ub.had_error = true
+                            if !wcfg.opts.no_messages { ub.errs.push(fmt_errno_msg(std.text.from_utf8_lossy(job.path_cstr.view_of()[0..flen]), code)) }
+                            walk.release_dig(dig_mx, job.dig_id)
+                            finish_unsorted_item(pool)
+                            continue
+                        },
+                        .Ok(d) => d,
+                    }
+                    let dig: walk.DirIgnore = walk.resolve_dig(dig_mx, job.dig_id)
+                    let dir_is_clean: bool = !(dots.local_git is .Some) && !dots.has_gitignore && !dots.has_ignore && !dots.has_rgignore && !dots.has_fdignore
+                    if !wcfg.opts.no_ignore && job.depth > 0u32 {
+                        let werrs: Vec<str> = []
+                        let _ = dig.extend_in_dir_options(dir, job.path_cstr.view_of()[0..flen], job.path_cstr.view_of()[ro..flen], dots, gitignore_policy(wcfg.opts), ignore_opts(wcfg.opts), mut werrs)
+                        resolve_walk_errors(mut werrs)
+                        for bad in werrs { ub.had_error = true; if !wcfg.opts.no_messages { ub.errs.push(fmt_walk_err(bad)) } }
+                    }
+                    let descend: bool = can_descend_depth(wcfg.opts, job.depth.to_u64())
+                    let rel_bytes: [u8] = if flen > ro { job.path_cstr.view_of()[ro..flen] } else { job.path_cstr.view_of()[0..0] }
+                    if rmeta.fast_no_ig {
+                        for sp in spans {
+                            if sp.kind is std.sys.FileKind.Dir {
+                                if descend && !one_fs_crosses(wcfg.opts, dir, names, sp.off.to_u64(), sp.len.to_u64()) { subs.push(sp) }
+                            } else if sp.kind is std.sys.FileKind.File { kept_files.push(sp) }
+                        }
+                    } else {
+                        let glob_parent: std.bytes.Bytes = make_glob_parent_bytes(rmeta.glob_prefix.view_of(), rel_bytes)
+                        for sp in spans {
+                            let off: u64 = sp.off.to_u64(); let len: u64 = sp.len.to_u64()
+                            let is_dir: bool = sp.kind is std.sys.FileKind.Dir
+                            let is_broken_sym: bool = wcfg.opts.follow && (sp.kind is std.sys.FileKind.Symlink)
+                            let keep: bool = keep_dir_entry(wcfg.opts, wcfg.excludes, rmeta.root_ig, dig, glob_parent.view_of(), rel_bytes, names.view_of()[off..off + len], sp, mut ig_scratch, mut glob_scratch)
+                            if !keep { continue }
+                            if is_broken_sym {
+                                if broken_symlink_err_msg(wcfg.opts, dir, rmeta.shown_prefix.view_of(), rel_bytes, names, off, len, mut ub.had_error) is .Some(msg) {
+                                    ub.errs.push(move msg)
+                                }
+                                continue
+                            }
+                            if is_dir {
+                                if descend && !one_fs_crosses(wcfg.opts, dir, names, off, len) { subs.push(sp) }
+                            } else { kept_files.push(sp) }
+                        }
+                    }
+                    if kept_files.len() > 1 && kept_files[0].ino != 0u64 {
+                        kept_files.sort_by(|a: walk.RawDirItem, b: walk.RawDirItem| -> std.Ordering {
+                            if a.ino < b.ino { .Less } else if a.ino > b.ino { .Greater } else { .Equal }
+                        })
+                    }
+                    if job.snap_ok && job.depth > 0u32 {
+                        if dir_is_clean {
+                            if wcfg.opts.fragments is .Some(c) {
+                                record_dir_snap(c, mut ub.log, dir, job.dig_sig, names, subs.view_of(), kept_files.view_of())
+                            }
+                        } else if wcfg.opts.fragments is .Some(c) {
+                            let (ok_sub, next_sig) = mix_dir_local_ignores_sig(c, job.dig_sig, job.path_cstr.view_of()[0..flen], dots)
+                            child_snap_ok = ok_sub
+                            child_dig_sig = next_sig
+                        } else {
+                            child_snap_ok = false
+                        }
+                    }
+                    if subs.len() > 0 {
+                        sub_dig = walk.publish_dig(dig_mx, move dig, subs.len())
+                    } else {
+                        let _ = move dig
+                    }
+                }
+                for si in 0..subs.len() {
+                    let sp: walk.RawDirItem = subs[si]
+                    let off: u64 = sp.off.to_u64(); let len: u64 = sp.len.to_u64()
+                    let canc: Vec<DevIno> = clone_dev_inos(cur_anc.view_of())
+                    child_work.push(UnsortedWork.Dir(make_child_dir_job(
+                        job.root_id, job.depth, job.path_cstr, job.rel_off, names.view_of()[off..off + len], sub_dig, child_snap_ok, child_dig_sig, move canc,
+                    )))
+                }
+                // One batch's search decides how many workers a directory's files reach, so
+                // `-z` splits at [[PAR_ZIP_BATCH_FILES]]: a flat tree of archives must not ride
+                // the single worker that happened to list it.
+                let batch_files: u64 = walk_batch_files(wcfg.opts, PAR_BATCH_FILES)
+                let flat_big: bool = job.depth == 0u32 && subs.len() == 0u64 && pc.workers > 1u64
+                    && kept_files.len() > 1u64 && kept_files.len() <= batch_files
+                    && flat_dir_wants_par(dir, names, kept_files.view_of(), wcfg.opts)
+                let do_split: bool = flat_big || (kept_files.len() > batch_files
+                    && (kept_files.len() >= batch_files * 2 || pool.idle.load(std.sync.Ordering.Relaxed) > 0u32))
+                let inline_end: u64 = if flat_big { 1u64 } else if do_split { batch_files } else { kept_files.len() }
+                if flat_big {
+                    kept_files = sort_spans_desc_by_size(dir, names, kept_files.view_of(), wcfg.opts)
+                    let batch_rel_off: u32 = flen.to_u32()
+                    let ki: u64 = kept_files.len()
+                    // Push ascending so publish_unsorted_children's LIFO pop enqueues largest files first.
+                    while ki > 1u64 {
+                        ki -= 1u64
+                        split_unsorted_batches(job.root_id, job.path_cstr, batch_rel_off, true, names, kept_files.view_of()[ki..ki + 1u64], 0u64, 1u64, mut child_work)
+                    }
+                } else if do_split {
+                    let batch_rel_off: u32 = if job.depth == 0u32 { flen.to_u32() } else { job.rel_off }
+                    split_unsorted_batches(job.root_id, job.path_cstr, batch_rel_off, job.depth == 0u32, names, kept_files.view_of(), inline_end, batch_files, mut child_work)
+                }
+                let force_global: bool = job.depth <= 1u32 || do_split
+                publish_unsorted_children(dig_mx, pool, pc.workers, mut local_stack, mut child_work, force_global)
+
+                if inline_end > 0 && pool.stop.load(std.sync.Ordering.Relaxed) == 0u32 {
+                    let pr_view: [u8] = if flen > ro { job.path_cstr.view_of()[ro..flen] } else { job.path_cstr.view_of()[0..0] }
+                    files.fcfg.trust_short = !(wcfg.opts.mode is .Files) && lean_trusts_short_eof(dir, wcfg.opts.follow)
+                    run_unsorted_file_spans(
+                        dir, names, kept_files.view_of(), UnsortedRange { start: 0, end: inline_end },
+                        rmeta.shown_prefix.view_of(), pr_view, need_path,
+                        files, pool, mut ub,
+                    )
+                }
+                shrink_dir_buf_if_large(mut dent_buf)
+                shrink_dir_buf_if_large(mut names)
+                finish_unsorted_item(pool)
+            },
+        }
+    }
+    flush_unsorted(pool, wcfg.opts, pc.sink_mode, mut ub)
+    UnsortedWorkerRes { log: move ub.log, totals: ub.totals, matched: ub.matched, had_error: ub.had_error }
+}
+
+priv fn seed_listed_root(
+    dig_mx: std.sync.Mutex<walk.DigBank>, sroot: UnsortedSeedRoot, root: UnsortedRoot,
+    names: std.bytes.Bytes, spans: [walk.RawDirItem], wcfg: UnsortedWalk, workers: u64,
+    mut seeds: Vec<UnsortedWork>, mut had_error: bool,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    let flen: u64 = if sroot.cstr.len() > 0 { sroot.cstr.len() - 1 } else { 0 }
+    let root_anc: Vec<DevIno> = if wcfg.opts.follow {
+        follow_root_ancestors(sroot.dir, sroot.cstr.view_of()[0..flen])
+    } else { [] }
+    let dig: walk.DirIgnore = sroot.dig.clone_state()
+    let descend: bool = can_descend_depth(wcfg.opts, 0)
+    let ig_scratch: walk.EntryScratch = walk.EntryScratch.new()
+    let glob_scratch: walk.EntryScratch = walk.EntryScratch.new()
+    let kept_files: Vec<walk.RawDirItem> = []
+    let subs: Vec<walk.RawDirItem> = []
+    let glob_parent: std.bytes.Bytes = make_glob_parent_bytes(root.glob_prefix.view_of(), b"")
+    let empty_rel: [u8] = sroot.cstr.view_of()[0..0]
+    for sp in spans {
+        let off: u64 = sp.off.to_u64(); let len: u64 = sp.len.to_u64()
+        let is_dir: bool = sp.kind is std.sys.FileKind.Dir
+        let is_broken_sym: bool = wcfg.opts.follow && (sp.kind is std.sys.FileKind.Symlink)
+        let keep: bool = keep_dir_entry(wcfg.opts, wcfg.excludes, sroot.ig, dig, glob_parent.view_of(), empty_rel, names.view_of()[off..off + len], sp, mut ig_scratch, mut glob_scratch)
+        if !keep { continue }
+        if is_broken_sym {
+            if broken_symlink_err_msg(wcfg.opts, sroot.dir, root.shown_prefix.view_of(), b"", names, off, len, mut had_error) is .Some(msg) {
+                std.sys.Stdio.eprintln(msg)
+            }
+            continue
+        }
+        if is_dir {
+            if descend && !one_fs_crosses(wcfg.opts, sroot.dir, names, off, len) { subs.push(sp) }
+        } else { kept_files.push(sp) }
+    }
+    let seed_dig: u64 = if subs.len() > 0 {
+        walk.publish_dig(dig_mx, sroot.dig.clone_state(), subs.len())
+    } else {
+        0u64
+    }
+    for sp in subs {
+        let off: u64 = sp.off.to_u64(); let len: u64 = sp.len.to_u64()
+        let root_sig: u64 = match wcfg.opts.fragments { .Some(c) => c.dir_filter_sig, .None => 0u64 }
+        seeds.push(UnsortedWork.Dir(make_child_dir_job(
+            sroot.id, 0u32, sroot.cstr, flen.to_u32(), names.view_of()[off..off + len],
+            seed_dig, true, root_sig, clone_dev_inos(root_anc.view_of()),
+        )))
+    }
+    if kept_files.len() > 0 {
+        let batch_files: u64 = walk_batch_files(wcfg.opts, PAR_BATCH_FILES)
+        if subs.len() == 0u64 && workers > 1u64 && kept_files.len() > 1u64 && kept_files.len() <= batch_files
+            && flat_dir_wants_par(sroot.dir, names, kept_files.view_of(), wcfg.opts) {
+            let ordered: Vec<walk.RawDirItem> = sort_spans_desc_by_size(sroot.dir, names, kept_files.view_of(), wcfg.opts)
+            let ki: u64 = ordered.len()
+            // Push ascending so run_unsorted_pool's LIFO pop enqueues largest files first.
+            while ki > 0u64 {
+                ki -= 1u64
+                split_unsorted_batches(sroot.id, sroot.cstr, flen.to_u32(), true, names, ordered.view_of()[ki..ki + 1u64], 0u64, 1u64, mut seeds)
+            }
+        } else {
+            split_unsorted_batches(sroot.id, sroot.cstr, flen.to_u32(), true, names, kept_files.view_of(), 0, batch_files, mut seeds)
+        }
+    }
+}
+
+priv fn run_unsorted_pool(
+    dig_mx: std.sync.Mutex<walk.DigBank>, roots: [UnsortedRoot], mut seeds: Vec<UnsortedWork>,
+    init_had_error: bool, wcfg: UnsortedWalk, pc: UnsortedPoolCfg,
+    mut totals: Totals, mut sink: std.bytes.Bytes, mut ctx: Ctx,
+) -> ParDirOutcome needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks, walk.DarwinBulkSys } fails { std.os.Errno } {
+    if seeds.len() == 0 {
+        return ParDirOutcome { matched: false, had_error: init_had_error, peak_buffered_bytes: 0 }
+    }
+    let has_dir_seed: bool = for s in seeds { if s is .Dir(_) { break true } } else { false }
+    let eff_w: u64 = if pc.workers <= 1 { 1 } else if !has_dir_seed && seeds.len() < pc.workers { seeds.len() } else { pc.workers }
+    let work_ch: std.sync.Channel<UnsortedWork> = std.sync.Channel.unbounded<UnsortedWork>()
+    let seed_n: u64 = seeds.len()
+    while seeds.len() > 0 {
+        let it: UnsortedWork = try { seeds.pop()? } catch { NotFound {} => break }
+        let _ = work_ch.send(move it)
+    }
+    let live: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(seed_n)
+    let idle: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+    let stop: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+    let out_mx: std.sync.Mutex<UnsortedOut> = std.sync.Mutex.new(UnsortedOut {
+        captured: std.bytes.Bytes.new(), printed_any: ctx.printed_any, epipe: false, write_errno: 0,
+    })
+    let cap: u64 = if pc.flush_cap < OUT_CHUNK { pc.flush_cap } else { OUT_CHUNK }
+    let wpc: UnsortedPoolCfg = UnsortedPoolCfg { workers: eff_w, flush_cap: cap, color: pc.color, sink_mode: pc.sink_mode }
+    let pool: UnsortedPool = UnsortedPool { ch: move work_ch, live: move live, idle: move idle, stop: move stop, out: move out_mx }
+    let w_outs: Vec<UnsortedWorkerRes> = std.tasks.run_workers<UnsortedWorkerRes>(eff_w, |_wi: u64| -> UnsortedWorkerRes {
+        run_unsorted_worker(dig_mx, roots, wcfg, wpc, pool)
+    })
+    let UnsortedPool { ch: work_ch, live, idle, stop, out: out_mx } = move pool
+    let rest: Vec<UnsortedWork> = std.sync.Channel.into_vec<UnsortedWork>(move work_ch)
+    while rest.len() > 0 {
+        let it: UnsortedWork = try { rest.pop()? } catch { NotFound {} => break }
+        walk.release_dig(dig_mx, unsorted_work_dig(move it))
+    }
+    let _ = std.sync.Atomic.into_inner<u64>(move live)
+    let _ = std.sync.Atomic.into_inner<u32>(move idle)
+    let _ = std.sync.Atomic.into_inner<u32>(move stop)
+    let uo: UnsortedOut = std.sync.Mutex.into_inner<UnsortedOut>(move out_mx)
+    if uo.write_errno != 0 { fail std.os.Errno { code: uo.write_errno } }
+    if uo.epipe { fail std.os.Errno { code: std.os.EPIPE } }
+    if (pc.sink_mode is .Buffer) && uo.captured.len() > 0 { sink.push_bytes(uo.captured.view_of()) }
+    ctx.printed_any = uo.printed_any
+    let matched: bool = false
+    let had_error: bool = init_had_error
+    if wcfg.opts.fragments is .Some(c) {
+        let dirty = for r in w_outs { if r.log.dirty { break true } } else { false }
+        if dirty {
+            let log = FragmentLog { dirty: true }
+            for r in w_outs {
+                log.rows.push_bytes(r.log.rows.view_of())
+                log.dir_rows.push_bytes(r.log.dir_rows.view_of())
+            }
+            save_fragments(c, wcfg.frag_bytes, log)
+        }
+    }
+    for r in w_outs { totals.add(r.totals); if r.matched { matched = true }; if r.had_error { had_error = true } }
+    ParDirOutcome { matched, had_error, peak_buffered_bytes: 0 }
+}
+
+pub fn par_walk_unsorted_listed(
+    dig_mx: std.sync.Mutex<walk.DigBank>, move lr: UnsortedListedRoot, wcfg: UnsortedWalk,
+    pc: UnsortedPoolCfg, mut totals: Totals, mut sink: std.bytes.Bytes, mut ctx: Ctx,
+) -> ParDirOutcome needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, walk.DarwinBulkSys } fails { std.os.Errno } {
+    let UnsortedListedRoot { dir, cstr, shown_prefix, ig, dig, errors, names, spans } = move lr
+    let had_error: bool = false
+    for bad in errors { had_error = true; if !wcfg.opts.no_messages { std.sys.Stdio.eprintln(fmt_walk_err(bad)) } }
+    let glob_prefix: std.bytes.Bytes = glob_prefix_bytes_for(shown_prefix.view_of())
+    let fast_no_ig: bool = can_use_fast_no_ig(wcfg.opts, ig, wcfg.excludes)
+    let seeds: Vec<UnsortedWork> = []
+    let root: UnsortedRoot = UnsortedRoot { shown_prefix, glob_prefix, root_ig: ig, fast_no_ig }
+    seed_listed_root(dig_mx, UnsortedSeedRoot { id: 0u32, dir, cstr, dig, ig: root.root_ig }, root, names, spans, wcfg, pc.workers, mut seeds, mut had_error)
+    let roots: Vec<UnsortedRoot> = [root]
+    run_unsorted_pool(dig_mx, roots.view_of(), mut seeds, had_error, wcfg, pc, mut totals, mut sink, mut ctx)?
+}
+
+pub fn par_walk_unsorted(
+    dig_mx: std.sync.Mutex<walk.DigBank>, root_path: [u8], move wr: UnsortedWalkRoot,
+    wcfg: UnsortedWalk, pc: UnsortedPoolCfg, mut totals: Totals, mut sink: std.bytes.Bytes, mut ctx: Ctx,
+) -> ParDirOutcome needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, walk.DarwinBulkSys } fails { std.os.Errno } {
+    let UnsortedWalkRoot { shown_prefix, ig, in_repo, errors } = move wr
+    let had_error: bool = false
+    for bad in errors { had_error = true; if !wcfg.opts.no_messages { std.sys.Stdio.eprintln(fmt_walk_err(bad)) } }
+    let glob_prefix: std.bytes.Bytes = glob_prefix_bytes_for(shown_prefix.view_of())
+    let fast_no_ig: bool = can_use_fast_no_ig(wcfg.opts, ig, wcfg.excludes)
+    let root_cstr: std.bytes.Bytes = make_cstr_bytes(root_path)
+    let flen: u64 = root_path.len
+    let root_dig_id: u64 = walk.publish_dig(dig_mx, walk.DirIgnore.root(in_repo), 1u64)
+    let root_anc: Vec<DevIno> = if wcfg.opts.follow { follow_ancestor_ids(root_path) } else { [] }
+    let root_sig: u64 = match wcfg.opts.fragments { .Some(c) => c.dir_filter_sig, .None => 0u64 }
+    let seeds: Vec<UnsortedWork> = [UnsortedWork.Dir(UnsortedDirJob {
+        root_id: 0u32, depth: 0u32, rel_off: flen.to_u32(), follow_self: true,
+        snap_ok: true, dig_sig: root_sig,
+        path_cstr: root_cstr, dig_id: root_dig_id, ancestors: root_anc,
+    })]
+    let roots: Vec<UnsortedRoot> = [UnsortedRoot { shown_prefix, glob_prefix, root_ig: ig, fast_no_ig }]
+    run_unsorted_pool(dig_mx, roots.view_of(), mut seeds, had_error, wcfg, pc, mut totals, mut sink, mut ctx)?
+}
+
+/// Runs multiple directory roots (e.g. `bgrep --sort none PAT compiler/ std/ pkg/ apps/`) in ONE
+/// unified parallel work-stealing pool instead of serializing a fork/join barrier per root.
+pub fn par_search_dirs_unsorted(
+    root_paths: [std.bytes.Bytes], prefix_mode: RootPrefix, opts: Options, engine: Engine,
+    color: bool, workers: u64, sink_mode: SinkMode,
+    mut totals: Totals, mut sink: std.bytes.Bytes, mut ctx: Ctx,
+) -> ParDirOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } fails { std.os.Errno } {
+    if opts.max_depth is .Some(md) && md == 0 {
+        return ParDirOutcome { matched: false, had_error: false, peak_buffered_bytes: 0 }
+    }
+    let plan: walk.FdPlan = walk.compute_fd_plan(if workers <= 1 { 1 } else { workers })
+    if !(sink_mode is .Buffer) && sink.len() > 0 { flush(mut sink)? }
+    let dig_mx: std.sync.Mutex<walk.DigBank> = std.sync.Mutex.new(walk.DigBank.new())
+    let r_list: Vec<str> = Vec.with_capacity(root_paths.len)
+    for rp in root_paths { r_list.push(path_lossy(rp.view_of())) }
+    let wo: walk.Options = walk_opts(r_list, opts, gitignore_policy(opts))
+    let excludes: [walk.Glob] = wo.excludes.view_of()
+    let walk_cfg: UnsortedWalk = UnsortedWalk { excludes, frag_bytes: b"", opts, engine }
+    let pc: UnsortedPoolCfg = UnsortedPoolCfg { workers: plan.workers, flush_cap: OUT_CHUNK, color, sink_mode }
+    let lcfg: ListCfg = ListCfg { has_excludes: excludes.len > 0, sort_entries: false }
+    let roots: Vec<UnsortedRoot> = Vec.with_capacity(root_paths.len)
+    let seeds: Vec<UnsortedWork> = []
+    let had_error: bool = false
+    let dent_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let names: std.bytes.Bytes = std.bytes.Bytes.new()
+    let spans: Vec<walk.RawDirItem> = []
+    let cwd: str = current_cwd() ?? ""
+    for ri in 0..root_paths.len {
+        let root_path: std.bytes.Bytes = root_paths[ri].clone()
+        let shown_prefix: std.bytes.Bytes = make_shown_prefix_bytes(root_path.view_of(), prefix_mode)
+        let glob_prefix: std.bytes.Bytes = glob_prefix_bytes_with_cwd(shown_prefix.view_of(), std.bytes.of_str(cwd))
+        let root_cstr: std.bytes.Bytes = make_cstr_bytes(root_path.view_of())
+        let rdir_res: Result<std.os.DirFd, i32> = try { .Ok(open_dir_cstr(root_cstr, true)?) } catch { std.os.Errno { code } => .Err(code) }
+        let root_dir: std.os.DirFd = match move rdir_res {
+            .Err(code) => {
+                had_error = true
+                if !opts.no_messages { std.sys.Stdio.eprintln(fmt_errno_msg(root_path.view_of(), code)) }
+                continue
+            },
+            .Ok(d) => move d,
+        }
+        defer std.os.DirFd.close_quiet(move root_dir)
+        let rdots_res: Result<walk.DirMeta, i32> = try { .Ok(bgrep_list_dir_raw(root_dir, opts, lcfg, mut dent_buf, mut names, mut spans)?) } catch { std.os.Errno { code } => .Err(code) }
+        let dots: walk.DirMeta = match move rdots_res {
+            .Err(code) => {
+                had_error = true
+                if !opts.no_messages { std.sys.Stdio.eprintln(fmt_errno_msg(root_path.view_of(), code)) }
+                continue
+            },
+            .Ok(d) => d,
+        }
+        let root_errors: Vec<str> = []
+        let root_ig: walk.RootIgnore = build_root_ignore_scoped(root_path.view_of(), root_dir, dots, wo.global_ignore, opts, mut root_errors)
+        load_custom_ignore_files(mut root_ig, opts, glob_prefix_with_cwd(path_lossy(shown_prefix.view_of()), cwd))
+        let in_repo: bool = ignore_in_repo(opts, root_ig.in_repo)
+        let dig_errors: Vec<str> = []
+        let root_dig: walk.DirIgnore = root_dir_ignore(root_dir, root_path.view_of(), dots, opts, in_repo, mut dig_errors)
+        for de in dig_errors { root_errors.push(de.clone()) }
+        resolve_walk_errors(mut root_errors)
+        for bad in root_errors { had_error = true; if !opts.no_messages { std.sys.Stdio.eprintln(fmt_walk_err(bad)) } }
+        let fast_no_ig: bool = can_use_fast_no_ig(opts, root_ig, excludes)
+        let rid: u32 = roots.len().to_u32()
+        let rroot: UnsortedRoot = UnsortedRoot { shown_prefix, glob_prefix, root_ig, fast_no_ig }
+        seed_listed_root(dig_mx, UnsortedSeedRoot { id: rid, dir: root_dir, cstr: root_cstr, dig: root_dig, ig: rroot.root_ig }, rroot, names, spans.view_of(), walk_cfg, pc.workers, mut seeds, mut had_error)
+        roots.push(move rroot)
+    }
+    let res_u: Result<ParDirOutcome, std.os.Errno> = try { .Ok(run_unsorted_pool(dig_mx, roots.view_of(), mut seeds, had_error, walk_cfg, pc, mut totals, mut sink, mut ctx)?) } catch { std.os.Errno { code } => .Err(std.os.Errno { code }) }
+    let _bank: walk.DigBank = std.sync.Mutex.into_inner<walk.DigBank>(move dig_mx)
+    match move res_u { .Ok(o) => o, .Err(std.os.Errno { code }) => fail std.os.Errno { code } }
+}

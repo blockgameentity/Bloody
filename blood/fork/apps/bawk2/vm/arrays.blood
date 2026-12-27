@@ -1,0 +1,410 @@
+/// Lazy `ENVIRON` and array-resolution helpers for the AWK VM.
+namespace bawk2;
+
+// ============================================================================
+// Lazy `ENVIRON` & Array Resolution
+// ============================================================================
+
+priv fn vm_ensure_environ_loaded(mut vm: Vm) needs { std.sys.Env } {
+    if vm.environ_loaded { return }
+    vm.environ_loaded = true
+    if vm.safe_mode { return }
+    for entry in std.sys.Env.vars_bytes() {
+        let k: [u8] = entry.key.view_of()
+        if !vm.environ_arr.contains(k, vm.sip_key) && !vm.environ_deleted.contains(k, vm.sip_key) {
+            let v_res: Option<Val> = try {
+                .Some(materialize_bytes(mut vm.str_pool, entry.value.view_of(), true)?)
+            } catch {
+                RuntimeError { .. } => .None,
+            }
+            if v_res is .Some(v) {
+                vm.environ_arr.set(mut vm.str_pool, k, v, vm.sip_key)
+            }
+        }
+    }
+}
+
+/// Resolves `(arr_kind, slot)` in `slot_base` to a canonical `VarRoot`, allocating an `OwnedArr`
+/// when a local `Uninit` or `UnresolvedArg` is committed as an array.
+priv fn vm_resolve_arr_root(mut vm: Vm, ak: u8, slot: u32, slot_base: u64) -> VarRoot fails { RuntimeError } {
+    if ak == VM_ARR_GLOBAL { return VarRoot.Global { id: slot } }
+    if ak == VM_ARR_ARGV { return VarRoot.BuiltinArgv }
+    if ak == VM_ARR_ENVIRON { return VarRoot.BuiltinEnviron }
+    let abs: u64 = slot_base + slot.to_u64()
+    match vm.local_slots[abs] {
+        .OwnedArr { .. } => VarRoot.Local { abs: abs.to_u32() },
+        .AliasArr { root } => root,
+        .Scalar => fail RuntimeError { msg: "attempt to use scalar in an array context" },
+        .Uninit => {
+            let id: u32 = vm.array_pool.alloc()
+            vm.local_slots[abs] = LocalSlot.OwnedArr { id }
+            drop_slot(mut vm.str_pool, mut vm.local_vals[abs])
+            VarRoot.Local { abs: abs.to_u32() }
+        },
+        .UnresolvedArg { root } => {
+            let cur_root: VarRoot = root
+            loop {
+                match cur_root {
+                    .Local { abs: rabs_u32 } => {
+                        let rabs: u64 = rabs_u32.to_u64()
+                        match vm.local_slots[rabs] {
+                            .Uninit => {
+                                let id: u32 = vm.array_pool.alloc()
+                                vm.local_slots[rabs] = LocalSlot.OwnedArr { id }
+                                drop_slot(mut vm.str_pool, mut vm.local_vals[rabs])
+                                vm.local_slots[abs] = LocalSlot.AliasArr { root: cur_root }
+                                drop_slot(mut vm.str_pool, mut vm.local_vals[abs])
+                                return cur_root
+                            },
+                            .OwnedArr { .. } => {
+                                vm.local_slots[abs] = LocalSlot.AliasArr { root: cur_root }
+                                drop_slot(mut vm.str_pool, mut vm.local_vals[abs])
+                                return cur_root
+                            },
+                            .AliasArr { root: r2 } => {
+                                vm.local_slots[abs] = LocalSlot.AliasArr { root: r2 }
+                                drop_slot(mut vm.str_pool, mut vm.local_vals[abs])
+                                return r2
+                            },
+                            .UnresolvedArg { root: r2 } => {
+                                cur_root = r2
+                            },
+                            .Scalar => fail RuntimeError { msg: "attempt to use scalar in an array context" },
+                        }
+                    },
+                    .BuiltinArgv | .BuiltinEnviron => {
+                        vm.local_slots[abs] = LocalSlot.AliasArr { root: cur_root }
+                        drop_slot(mut vm.str_pool, mut vm.local_vals[abs])
+                        return cur_root
+                    },
+                    .Global { .. } => {
+                        fail RuntimeError { msg: "attempt to use scalar in an array context" }
+                    },
+                }
+            }
+        },
+    }
+}
+
+/// Returns whether `root` (from an `UnresolvedArg`) currently resolves to a committed array,
+/// mirroring `vm_resolve_arr_root` without mutating slots or allocating.
+priv fn vm_local_root_is_arr(vm: Vm, root: VarRoot) -> bool {
+    let cur_root: VarRoot = root
+    loop {
+        match cur_root {
+            .Local { abs } => match vm.local_slots[abs.to_u64()] {
+                .OwnedArr { .. } | .AliasArr { .. } => return true,
+                .UnresolvedArg { root: r2 } => { cur_root = r2 },
+                .Scalar | .Uninit => return false,
+            },
+            .BuiltinArgv | .BuiltinEnviron => return true,
+            .Global { .. } => return false,
+        }
+    }
+}
+
+@inline
+priv fn vm_require_local_scalar(mut vm: Vm, slot_base: u64, tgt_slot: u32) -> u64 fails { RuntimeError } {
+    let abs: u64 = slot_base + tgt_slot.to_u64()
+    if vm_local_slot_is_arr(vm, vm.local_slots[abs]) {
+        fail RuntimeError { msg: "attempt to use array in a scalar context" }
+    }
+    vm.local_slots[abs] = LocalSlot.Scalar
+    abs
+}
+
+priv fn vm_local_slot_is_arr(vm: Vm, slot: LocalSlot) -> bool {
+    match slot {
+        .Scalar | .Uninit => false,
+        .OwnedArr { .. } | .AliasArr { .. } => true,
+        .UnresolvedArg { root } => vm_local_root_is_arr(vm, root),
+    }
+}
+
+/// Maps a committed `VarRoot` to `(tag, pool_idx)`: `0=globals_arr`, `1=array_pool`, `2=argv`, `3=environ`.
+priv fn vm_root_to_storage(vm: Vm, root: VarRoot) -> (u8, u64) fails { RuntimeError } {
+    match root {
+        .Global { id } => (0u8, id.to_u64()),
+        .BuiltinArgv => (2u8, 0),
+        .BuiltinEnviron => (3u8, 0),
+        .Local { abs } => match vm.local_slots[abs.to_u64()] {
+            .OwnedArr { id } => (1u8, id.to_u64()),
+            _ => fail RuntimeError { msg: "internal error: unresolved local array root" },
+        },
+    }
+}
+
+// Integer stack formatting is shared from `fmt_i64_stack` in `value.blood`.
+
+@derive(Copy)
+priv enum ArrKeyOp { Ensure, Contains, Unlink }
+
+@derive(Copy)
+priv enum ArrKeyRes {
+    Idx { v: u64 },
+    Found { v: bool },
+    Removed { v: Option<Val> },
+}
+
+@inline(always)
+priv fn vm_arr_apply_key(
+    mut arr: AwkArray,
+    op: ArrKeyOp,
+    key: [u8],
+    pre_h: u64,
+    sip: std.crypto.SipKey,
+) -> (ArrKeyRes, u64) {
+    let can_cache: bool = pre_h == 0u64 && !arr.split_keys
+    match op {
+        .Ensure => {
+            let eidx: u64 = arr.ensure_entry_h(key, pre_h, sip)
+            let ch: u64 = if can_cache && arr.has_last && arr.last_hash != 0u64 { arr.last_hash } else { 0u64 }
+            (ArrKeyRes.Idx { v: eidx }, ch)
+        },
+        .Contains => {
+            let hit: bool = arr.contains_h(key, pre_h, sip)
+            let ch: u64 = if hit && can_cache && arr.has_last && arr.last_hash != 0u64 { arr.last_hash } else { 0u64 }
+            (ArrKeyRes.Found { v: hit }, ch)
+        },
+        .Unlink => (ArrKeyRes.Removed { v: arr.unlink_key_h(key, pre_h, sip) }, 0u64),
+    }
+}
+
+priv fn vm_arr_key_op(mut vm: Vm, tag: u8, id: u64, op: ArrKeyOp, kv: Val) -> ArrKeyRes {
+    let (live_count, split_keys): (u64, bool) = if tag == 0u8 {
+        (vm.globals_arr[id].live_count, vm.globals_arr[id].split_keys)
+    } else if tag == 1u8 {
+        (vm.array_pool.arrays[id].live_count, vm.array_pool.arrays[id].split_keys)
+    } else {
+        (vm.argv_arr.live_count, vm.argv_arr.split_keys)
+    }
+    if live_count == 0u64 {
+        match op {
+            .Contains => return ArrKeyRes.Found { v: false },
+            .Unlink => return ArrKeyRes.Removed { v: .None },
+            .Ensure => (),
+        }
+    }
+    let ibuf: [u8; 24] = [0u8; 24]
+    let pre_h: u64 = 0u64
+    let cache_fk: u32 = 0u32
+    let key: [u8] = if kv.is_rec_span() {
+        let fk: u32 = kv.id
+        if fk == 0u32 {
+            if vm.rec.rec0_val is .Some(rv) {
+                vm.scratch_a.clear()
+                write_val_str_into(rv, vm.str_pool, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of(), mut vm.scratch_a, vm.convfmt.view_of(), vm.enc)
+                vm.scratch_a.view_of()
+            } else {
+                vm_ensure_rec0_ready(mut vm)
+                vm_rec0_slice(vm.rec, vm.reader.buf.view_of())
+            }
+        } else {
+            vm.rec.ensure_field(fk, vm.reader.buf.view_of(), mut vm.re_cache, vm.enc)
+            let fidx: u64 = (fk - 1u32).to_u64()
+            if fidx >= vm.rec.fields.len() {
+                ""
+            } else {
+                let fr: FieldRef = vm.rec.fields[fidx]
+                if fr.is_modified() {
+                    vm.scratch_a.clear()
+                    write_val_str_into(vm.rec.mod_fields[fr.mod_idx().to_u64()], vm.str_pool, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of(), mut vm.scratch_a, vm.convfmt.view_of(), vm.enc)
+                    vm.scratch_a.view_of()
+                } else {
+                    if !(op is .Unlink) {
+                        cache_fk = fk
+                        if vm.rec.last_hash_val != 0u64 && vm.rec.last_hash_fk == fk { pre_h = vm.rec.last_hash_val }
+                    }
+                    let lo: u64 = fr.lo
+                    let hi: u64 = fr.hi()
+                    let r0: [u8] = vm_rec0_slice(vm.rec, vm.reader.buf.view_of())
+                    if lo < hi && hi <= r0.len { r0[lo..hi] } else { "" }
+                }
+            }
+        }
+    } else if kv.has_str_id() {
+        let sid: StrId = kv.str_id()
+        if sid.is_const() {
+            const_str_slice(vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of(), sid)
+        } else {
+            if !split_keys { pre_h = vm.str_pool.hash_dyn(sid, vm.sip_key, vm.sip_tag) }
+            vm.str_pool.dyn_slice(sid)
+        }
+    } else if kv.is_int() {
+        let st: u64 = fmt_i64_stack(kv.as_i64(), mut ibuf)
+        ibuf[st..24]
+    } else if kv.is_uninit() {
+        ""
+    } else {
+        vm.scratch_a.clear()
+        write_val_str_into(kv, vm.str_pool, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of(), mut vm.scratch_a, vm.convfmt.view_of(), vm.enc)
+        vm.scratch_a.view_of()
+    }
+    let (res, ch): (ArrKeyRes, u64) = if tag == 0u8 {
+        vm_arr_apply_key(mut vm.globals_arr[id], op, key, pre_h, vm.sip_key)
+    } else if tag == 1u8 {
+        vm_arr_apply_key(mut vm.array_pool.arrays[id], op, key, pre_h, vm.sip_key)
+    } else {
+        vm_arr_apply_key(mut vm.argv_arr, op, key, pre_h, vm.sip_key)
+    }
+    if cache_fk != 0u32 && ch != 0u64 {
+        vm.rec.last_hash_fk = cache_fk
+        vm.rec.last_hash_val = ch
+    }
+    res
+}
+
+@inline
+priv fn vm_arr_key_ensure(mut vm: Vm, tag: u8, id: u64, kv: Val) -> u64 {
+    match vm_arr_key_op(mut vm, tag, id, ArrKeyOp.Ensure, kv) { .Idx { v } => v, _ => 0u64 }
+}
+
+@inline
+priv fn vm_arr_key_contains(mut vm: Vm, tag: u8, id: u64, kv: Val) -> bool {
+    match vm_arr_key_op(mut vm, tag, id, ArrKeyOp.Contains, kv) { .Found { v } => v, _ => false }
+}
+
+@inline
+priv fn vm_arr_key_unlink(mut vm: Vm, tag: u8, id: u64, kv: Val) -> Option<Val> {
+    match vm_arr_key_op(mut vm, tag, id, ArrKeyOp.Unlink, kv) { .Removed { v } => v, _ => .None }
+}
+priv fn vm_arr_get_vivify(mut vm: Vm, tag: u8, id: u64, key: [u8]) -> Val needs { std.sys.Env } {
+    if tag == 3u8 {
+        vm_ensure_environ_loaded(mut vm)
+        vm.environ_deleted.delete_key(mut vm.str_pool, key, vm.sip_key)
+        let v: Val = vm.environ_arr.get_or_vivify(key, vm.sip_key)
+        return copy_slot(mut vm.str_pool, v)
+    }
+    let v: Val = if tag == 0u8 { vm.globals_arr[id].get_or_vivify(key, vm.sip_key) }
+        else if tag == 1u8 { vm.array_pool.arrays[id].get_or_vivify(key, vm.sip_key) }
+        else { vm.argv_arr.get_or_vivify(key, vm.sip_key) }
+    copy_slot(mut vm.str_pool, v)
+}
+
+priv fn vm_arr_set(mut vm: Vm, tag: u8, id: u64, key: [u8], owned_val: Val) {
+    if tag == 3u8 {
+        vm.environ_deleted.delete_key(mut vm.str_pool, key, vm.sip_key)
+        vm.environ_arr.set(mut vm.str_pool, key, owned_val, vm.sip_key)
+        return
+    }
+    if tag == 0u8 { vm.globals_arr[id].set(mut vm.str_pool, key, owned_val, vm.sip_key) }
+    else if tag == 1u8 { vm.array_pool.arrays[id].set(mut vm.str_pool, key, owned_val, vm.sip_key) }
+    else { vm.argv_arr.set(mut vm.str_pool, key, owned_val, vm.sip_key) }
+}
+
+priv fn vm_arr_add(mut vm: Vm, tag: u8, id: u64, key: [u8], delta: f64) needs { std.sys.Env } {
+    if tag == 3u8 {
+        vm_ensure_environ_loaded(mut vm)
+        vm.environ_deleted.delete_key(mut vm.str_pool, key, vm.sip_key)
+        let _ = vm.environ_arr.add_num(mut vm.str_pool, key, delta, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of(), vm.sip_key)
+        return
+    }
+    if tag == 0u8 {
+        let _ = vm.globals_arr[id].add_num(mut vm.str_pool, key, delta, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of(), vm.sip_key)
+    } else if tag == 1u8 {
+        let _ = vm.array_pool.arrays[id].add_num(mut vm.str_pool, key, delta, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of(), vm.sip_key)
+    } else {
+        let _ = vm.argv_arr.add_num(mut vm.str_pool, key, delta, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of(), vm.sip_key)
+    }
+}
+
+priv fn vm_arr_contains(mut vm: Vm, tag: u8, id: u64, key: [u8]) -> bool needs { std.sys.Env } {
+    if tag == 3u8 {
+        vm_ensure_environ_loaded(mut vm)
+        return vm.environ_arr.contains(key, vm.sip_key)
+    }
+    if tag == 0u8 { vm.globals_arr[id].contains(key, vm.sip_key) }
+    else if tag == 1u8 { vm.array_pool.arrays[id].contains(key, vm.sip_key) }
+    else { vm.argv_arr.contains(key, vm.sip_key) }
+}
+
+priv fn vm_arr_delete(mut vm: Vm, tag: u8, id: u64, key: [u8]) {
+    if tag == 3u8 {
+        vm.environ_deleted.set(mut vm.str_pool, key, Val.int(1), vm.sip_key)
+        vm.environ_arr.delete_key(mut vm.str_pool, key, vm.sip_key)
+        return
+    }
+    if tag == 0u8 { vm.globals_arr[id].delete_key(mut vm.str_pool, key, vm.sip_key) }
+    else if tag == 1u8 { vm.array_pool.arrays[id].delete_key(mut vm.str_pool, key, vm.sip_key) }
+    else { vm.argv_arr.delete_key(mut vm.str_pool, key, vm.sip_key) }
+}
+
+priv fn vm_arr_clear(mut vm: Vm, tag: u8, id: u64) {
+    if tag == 3u8 {
+        vm.environ_loaded = true
+        vm.environ_deleted.clear(mut vm.str_pool)
+        vm.environ_arr.clear(mut vm.str_pool)
+        return
+    }
+    if tag == 0u8 { vm.globals_arr[id].clear(mut vm.str_pool) }
+    else if tag == 1u8 { vm.array_pool.arrays[id].clear(mut vm.str_pool) }
+    else { vm.argv_arr.clear(mut vm.str_pool) }
+}
+
+priv fn vm_arr_len(mut vm: Vm, tag: u8, id: u64) -> u64 needs { std.sys.Env } {
+    if tag == 3u8 {
+        vm_ensure_environ_loaded(mut vm)
+        return vm.environ_arr.len()
+    }
+    if tag == 0u8 { vm.globals_arr[id].len() }
+    else if tag == 1u8 { vm.array_pool.arrays[id].len() }
+    else { vm.argv_arr.len() }
+}
+
+priv fn vm_iter_end_one(mut vm: Vm, it: ForInIter) {
+    let st_opt: Option<(u8, u64)> = try { .Some(vm_root_to_storage(vm, it.arr)?) } catch { RuntimeError { .. } => .None }
+    if st_opt is .Some((tag, id)) {
+        if tag == 0u8 { vm.globals_arr[id].iter_end(mut vm.str_pool) }
+        else if tag == 1u8 { vm.array_pool.arrays[id].iter_end(mut vm.str_pool) }
+        else if tag == 2u8 { vm.argv_arr.iter_end(mut vm.str_pool) }
+        else { vm.environ_arr.iter_end(mut vm.str_pool) }
+    }
+}
+
+priv fn vm_unwind_iters_to(mut vm: Vm, target_len: u64) {
+    while vm.iters.len() > target_len {
+        let last: u64 = vm.iters.len() - 1
+        let it: ForInIter = vm.iters[last]
+        vm.iters.truncate(last)
+        vm_iter_end_one(mut vm, it)
+    }
+}
+
+priv fn vm_release_locals_to(mut vm: Vm, target_len: u64) {
+    let i: u64 = vm.local_slots.len()
+    while i > target_len {
+        i -= 1
+        if vm.local_slots[i] is .OwnedArr { id } {
+            vm.array_pool.release(id, mut vm.str_pool)
+        }
+        drop_slot(mut vm.str_pool, mut vm.local_vals[i])
+    }
+    vm.local_slots.truncate(target_len)
+    vm.local_vals.truncate(target_len)
+}
+
+priv fn vm_release_vregs_to(mut vm: Vm, target_len: u64) {
+    let i: u64 = vm.v_regs.len()
+    while i > target_len {
+        i -= 1
+        vm_drop_vreg(mut vm, i)
+    }
+    vm.v_regs.truncate(target_len)
+}
+
+priv fn vm_unwind_all(mut vm: Vm) {
+    vm_unwind_iters_to(mut vm, 0)
+    vm_release_locals_to(mut vm, 0)
+    vm_release_vregs_to(mut vm, vm.prog.main_n_v.to_u64())
+    vm.i_regs.truncate(vm.prog.main_n_i.to_u64())
+    vm.f_regs.truncate(vm.prog.main_n_f.to_u64())
+    vm.frames.clear()
+}
+
+priv fn vm_clear_top_vregs(mut vm: Vm) {
+    for i in 0..vm.v_regs.len() {
+        vm_drop_vreg(mut vm, i)
+    }
+    vm.live_rec_spans = 0
+    vm.rec_span_mask = 0u64
+}

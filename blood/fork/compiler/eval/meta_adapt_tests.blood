@@ -1,0 +1,1635 @@
+/// Tests for name-keyed `Reflect` adaptation (`schema_adapt_for_entry`, `plan_adapt_for_entry`,
+/// `ma_prepare_hosts`, strict type checking, DAG memoization, and work budgets).
+namespace blood.eval;
+
+/// Whether `plan` requires a heap walk (including fallible return plans that unwrap `Ok`/`Err_1`);
+/// shared with `vm_prepare_tests` in `namespace blood.eval`.
+priv fn ma_plan_drifted(plan: MaPlan) -> bool {
+    plan.needs_walk[plan.root.to_u64()]
+}
+
+/// Test-local wrapper for the host -> guest half (`.0`) of `entry_plans_for_module`, which
+/// compiles and validates both entry plans through the fused scan.
+priv fn schema_plan_for_entry(m: compiler.BirModule, entry: u32) -> Option<MaPlan> fails { Gap } {
+    entry_plans_for_module(m, entry)?.0
+}
+
+/// Test-local wrapper for the guest -> host half (`.1`) of `entry_plans_for_module`, which
+/// compiles and validates both entry plans through the fused scan.
+priv fn return_plan_for_entry(m: compiler.BirModule, entry: u32) -> Option<MaPlan> fails { Gap } {
+    entry_plans_for_module(m, entry)?.1
+}
+
+priv fn schema_adapt_for_entry(mut heap: Heap, m: compiler.BirModule, entry: u32, move arg: Val) -> (Val, bool) fails { Gap } {
+    let Option.Some { value: plan } = schema_plan_for_entry(m, entry)? else { return (arg, false) }
+    ma_apply_plan(mut heap, plan, move arg)?
+}
+
+/// Adapt a guest-returned `std.meta.DerivePlan` `Val` when `m`'s entry return is stamped
+/// `compiler.STD_META_PLAN_NAME`. Returns `(val, false)` when unstamped or identical.
+priv fn plan_adapt_for_entry(mut heap: Heap, m: compiler.BirModule, entry: u32, move val: Val) -> (Val, bool) fails { Gap } {
+    let Option.Some { value: plan } = return_plan_for_entry(m, entry)? else { return (val, false) }
+    ma_apply_plan(mut heap, plan, move val)?
+}
+
+priv fn mat_wrap_fn_step(mut h: Heap, fn_tag: u32, ev: Val, move step: Val) -> Val {
+    let sb = heap_put_move(mut h, Cell.Buf { items: [step] })
+    let sv = heap_put_move(mut h, Cell.Record { fields: [sb] })
+    let sel = heap_put_move(mut h, Cell.Enum { variant: 0u32, fields: [] })
+    let src = heap_put_move(mut h, Cell.Record { fields: [sel, Val.Bits { bits: 0u64 }, sv] })
+    let srb = heap_put_move(mut h, Cell.Buf { items: [src] })
+    let srv = heap_put_move(mut h, Cell.Record { fields: [srb] })
+    let esc = heap_put_move(mut h, Cell.Enum { variant: 0u32, fields: [] })
+    let row = heap_put_move(mut h, Cell.Record { fields: [esc, srv] })
+    let rb = heap_put_move(mut h, Cell.Buf { items: [row] })
+    let rv = heap_put_move(mut h, Cell.Record { fields: [rb] })
+    let fc = heap_put_move(mut h, Cell.Record { fields: [rv] })
+    let ret_ty = heap_put_move(mut h, Cell.Record { fields: [Val.Bits { bits: 0u64 }] })
+    let fnty = heap_put_move(mut h, Cell.Record { fields: [fc, ev.clone(), ret_ty] })
+    let tyn = heap_put_move(mut h, Cell.Enum { variant: fn_tag, fields: [fnty] })
+    let tb = heap_put_move(mut h, Cell.Buf { items: [tyn] })
+    heap_put_move(mut h, Cell.Record { fields: [tb] })
+}
+priv fn mat_scalar_from_tag(t: u8) -> compiler.BirScalar {
+    match t {
+        0u8 => .U8, 1u8 => .U16, 2u8 => .U32, 3u8 => .U64,
+        4u8 => .I8, 5u8 => .I16, 6u8 => .I32, 7u8 => .I64,
+        8u8 => .F32, 9u8 => .F64, _ => .F16,
+    }
+}
+
+/// Builds a 100%-authentic guest `BirModule` mirroring `cat` (every struct, enum, Vec, Option,
+/// and scalar width) stamped with `STD_META_SCHEMA_NAME` and `STD_META_PLAN_NAME`.
+priv fn mat_bir_from_catalog(cat: MaCatalog) -> (compiler.BirModule, Map<str, u64>, Map<str, u64>, u32, u32) {
+    let types: Vec<compiler.BirTypeNode> = []
+    let structs: Vec<compiler.BirStructDef> = []
+    let enums: Vec<compiler.BirEnumDef> = []
+    let s_by_name: Map<str, u64> = Map.new<str, u64>()
+    let e_by_name: Map<str, u64> = Map.new<str, u64>()
+    let next_def: u32 = 10u32
+
+    let s_defs: Vec<u32> = Vec.with_capacity<u32>(cat.structs.len())
+    for i in 0u64..cat.structs.len() {
+        s_defs.push(next_def)
+        let _ = s_by_name.insert(cat.structs[i].name.clone(), i)
+        structs.push(compiler.BirStructDef { def: next_def, fields: [], field_ranges: [] })
+        next_def = next_def + 1u32
+    }
+    let e_defs: Vec<u32> = Vec.with_capacity<u32>(cat.enums.len())
+    for i in 0u64..cat.enums.len() {
+        e_defs.push(next_def)
+        let _ = e_by_name.insert(cat.enums[i].name.clone(), i)
+        enums.push(compiler.BirEnumDef { def: next_def, variants: [], group: [] })
+        next_def = next_def + 1u32
+    }
+
+    // Reserve slots 0..cat.types.len() for the lowered catalog types.
+    for _i in 0u64..cat.types.len() { types.push(.Unit) }
+    for i in 0u64..cat.types.len() {
+        types[i] = match cat.types[i] {
+            MaTy.Unit => .Unit,
+            MaTy.Bool => .Bool,
+            MaTy.Scalar { kind } => .Scalar { scalar: mat_scalar_from_tag(kind) },
+            MaTy.Str => .Str,
+            MaTy.Vec { elem } => {
+                let buf_ty = types.len().to_u32()
+                types.push(.Buf { elem })
+                let vd = next_def
+                next_def = next_def + 1u32
+                structs.push(compiler.BirStructDef {
+                    def: vd,
+                    fields: [compiler.BirField { name: "items", ty: buf_ty }],
+                    field_ranges: [],
+                })
+                .Struct { def: vd }
+            },
+            MaTy.Option { elem } => {
+                let od = next_def
+                next_def = next_def + 1u32
+                enums.push(compiler.BirEnumDef {
+                    def: od,
+                    variants: [
+                        compiler.BirVariantDef { name: "None", fields: [], field_ranges: [] },
+                        compiler.BirVariantDef { name: "Some", fields: [compiler.BirField { name: "value", ty: elem }], field_ranges: [] },
+                    ],
+                    group: [],
+                })
+                .Enum { def: od }
+            },
+            MaTy.Struct { id } => .Struct { def: s_defs[id.to_u64()] },
+            MaTy.Enum { id } => .Enum { def: e_defs[id.to_u64()] },
+        }
+    }
+    for i in 0u64..cat.structs.len() {
+        let fs: Vec<compiler.BirField> = []
+        for f in cat.structs[i].fields { fs.push(compiler.BirField { name: f.name.clone(), ty: f.ty }) }
+        structs[i].fields = fs
+    }
+    for i in 0u64..cat.enums.len() {
+        let vs: Vec<compiler.BirVariantDef> = []
+        for v in cat.enums[i].variants {
+            let fs: Vec<compiler.BirField> = []
+            for f in v.fields { fs.push(compiler.BirField { name: f.name.clone(), ty: f.ty }) }
+            vs.push(compiler.BirVariantDef { name: v.name.clone(), fields: fs, field_ranges: [] })
+        }
+        enums[i].variants = vs
+    }
+    let bool_ty = types.len().to_u32(); types.push(.Bool)
+    let str_ty = types.len().to_u32(); types.push(.Str)
+    let ops: Vec<compiler.BirOp> = [compiler.BirOp.Const { dst: 0u32, value: compiler.BirLiteral.Unit }]
+    let slots: Vec<compiler.BirSlot> = [interp_slot(0u32, cat.schema_ty)]
+    let params: Vec<compiler.BirParam> = [compiler.BirParam { name: "s", slot: 0u32, ty: cat.schema_ty, convention: compiler.ParamConvention.Read }]
+    let f = interp_function(0u32, [interp_block(0u32, ops, interp_ret(0u32))], [cat.plan_ty], slots, params)
+    f.function.return_type = cat.plan_ty
+    let m = interp_module([f])
+    m.types = types
+    m.structs = structs
+    m.enums = enums
+    let schema_def = match m.types[cat.schema_ty.to_u64()] { .Struct { def } => def, _ => 0u32 }
+    let plan_def = match m.types[cat.plan_ty.to_u64()] { .Enum { def } => def, _ => 0u32 }
+    m.names = [
+        compiler.BirName { def: schema_def, name: compiler.STD_META_SCHEMA_NAME },
+        compiler.BirName { def: plan_def, name: compiler.STD_META_PLAN_NAME },
+    ]
+    (m, s_by_name, e_by_name, bool_ty, str_ty)
+}
+
+test "meta_adapt: authentic catalog layout is identity, unstamped module passes through untouched" {
+    let cat = ma_catalog()
+    assert cat.structs.len() >= 20u64 && cat.enums.len() >= 20u64
+    let (m, s_by, _, _, _) = mat_bir_from_catalog(cat)
+    let seal = fd_point_seal()
+    let h = heap_new()
+    let sv = schema_val(seal.schema, mut h)?
+    let sv_id = heap_id(sv)?.raw
+    let (same, adapted) = schema_adapt_for_entry(mut h, m.clone(), 0u32, sv.clone())?
+    assert !adapted && heap_id(same)?.raw == sv_id
+
+    let pv = plan_val(std.meta.DerivePlan.Refuse { field: "a", reason: "b" }, mut h)?
+    let pv_id = heap_id(pv)?.raw
+    let (psame, padapted) = plan_adapt_for_entry(mut h, m.clone(), 0u32, pv.clone())?
+    assert !padapted && heap_id(psame)?.raw == pv_id
+
+    // Unstamped module (like standalone d.Sch stubs) is never adapted even if fields differ.
+    let m_unstamped = m
+    m_unstamped.names = []
+    let sr = s_by.get_cloned("std.meta.Schema") ?? 0u64
+    m_unstamped.structs[sr].fields.push(compiler.BirField { name: "defv", ty: 0u32 })
+    let (u_out, u_ad) = schema_adapt_for_entry(mut h, m_unstamped, 0u32, sv)?
+    assert !u_ad && heap_id(u_out)?.raw == sv_id
+}
+
+test "meta_adapt: host->guest reorders, trims, fills empty defaults, preserves stamps, and fails closed on strict type mismatch" {
+    let cat = ma_catalog()
+    let (base_m, s_by, e_by, bool_ty, str_ty) = mat_bir_from_catalog(cat)
+    let seal = fd_point_seal()
+    seal.schema.defs[0].doc = "point docs"
+    seal.schema.defs[0].shape = std.meta.DefShape.Enum {
+        linear: false,
+        variants: [std.meta.Variant { name: "Only", fields: [], attrs: [], doc: "var doc", positional: true, private: true }],
+    }
+    let h = heap_new()
+    let sv = schema_val(seal.schema, mut h)?
+    heap_stamp_schema_meta(mut h, sv, seal.schema.defs.len())?
+
+    // Add `extra_flag: bool` and `note: str` to Variant, swap Variant.doc and Variant.name,
+    // reverse DefShape variants, and trim Schema.def_attrs (preserving existing `positional` and `private`).
+    let m = base_m.clone()
+    let vr = s_by.get_cloned("std.meta.Variant") ?? 0u64
+    let v_name = m.structs[vr].fields[0].clone()
+    let v_doc = m.structs[vr].fields[3].clone()
+    m.structs[vr].fields[0] = v_doc
+    m.structs[vr].fields[3] = v_name
+    m.structs[vr].fields.push(compiler.BirField { name: "extra_flag", ty: bool_ty })
+    m.structs[vr].fields.push(compiler.BirField { name: "note", ty: str_ty })
+    let dr = e_by.get_cloned("std.meta.DefShape") ?? 0u64
+    let rev_vs: Vec<compiler.BirVariantDef> = []
+    let vn = m.enums[dr].variants.len()
+    for i in 0u64..vn { rev_vs.push(m.enums[dr].variants[vn - 1u64 - i].clone()) }
+    m.enums[dr].variants = rev_vs
+    let sr = s_by.get_cloned("std.meta.Schema") ?? 0u64
+    let _ = m.structs[sr].fields.pop()?
+
+    let (out, adapted) = schema_adapt_for_entry(mut h, m, 0u32, sv.clone())?
+    assert adapted
+    let sfs = heap_record_fields(h, out, 7u64)?
+    let d0 = heap_buf_at(h, heap_field(h, sfs[2], 1u64, 0u64)?, 0u64)?
+    let d0_fs = heap_record_fields(h, d0, 7u64)?
+    let (tag, efs) = heap_enum_parts(h, d0_fs[2])?
+    assert tag.to_u64() == vn - 2u64
+    let v0 = heap_buf_at(h, heap_field(h, efs[1], 1u64, 0u64)?, 0u64)?
+    let v0_fs = heap_record_fields(h, v0, 8u64)?
+    assert match v0_fs[0] { Val.Str { s, meta, .. } => s == "var doc" && meta == 1u32, _ => false }
+    assert match v0_fs[3] { Val.Str { s, .. } => s == "Only", _ => false }
+    assert v0_fs[4] is Val.Bool { b: true }
+    assert v0_fs[5] is Val.Bool { b: true }
+    assert v0_fs[6] is Val.Bool { b: false }
+    assert match v0_fs[7] { Val.Str { s, .. } => s == "", _ => false }
+
+    // Strict scalar width/signedness mismatch (Def.id: u64 -> i64) fails closed.
+    let m_i64 = base_m.clone()
+    let i64_ty = m_i64.types.len().to_u32(); m_i64.types.push(.Scalar { scalar: .I64 })
+    let def_r = s_by.get_cloned("std.meta.Def") ?? 0u64
+    m_i64.structs[def_r].fields[0].ty = i64_ty
+    assert (try { let _ = schema_adapt_for_entry(mut h, m_i64, 0u32, sv.clone())?; "" } catch { Gap { what } => what }).contains("scalar type mismatch")
+
+    // Aggregate vs scalar placeholder fails closed on stamped modules.
+    let m_ph = base_m.clone()
+    let u64_ty = m_ph.types.len().to_u32(); m_ph.types.push(.Scalar { scalar: .U64 })
+    m_ph.structs[sr].fields[0].ty = u64_ty
+    assert (try { let _ = schema_adapt_for_entry(mut h, m_ph, 0u32, sv.clone())?; "" } catch { Gap { what } => what }).contains("expected struct")
+
+    // Missing active variant (`Enum`) fails closed.
+    let m_miss = base_m.clone()
+    let kept_vs: Vec<compiler.BirVariantDef> = []
+    for v in m_miss.enums[dr].variants { if v.name != "Enum" { kept_vs.push(v.clone()) } }
+    m_miss.enums[dr].variants = kept_vs
+    assert (try { let _ = schema_adapt_for_entry(mut h, m_miss, 0u32, sv.clone())?; "" } catch { Gap { what } => what }).contains("missing variant `Enum`")
+
+    // Duplicate BirStructDef def id fails closed.
+    let m_dup = base_m
+    let first_s = m_dup.structs[0].clone()
+    m_dup.structs.push(first_s)
+    assert (try { let _ = schema_adapt_for_entry(mut h, m_dup, 0u32, sv)?; "" } catch { Gap { what } => what }).contains("duplicate BirStructDef")
+}
+
+test "meta_adapt: guest->host remaps DerivePlan, rejects missing required fields, fills Option/Vec/Bool defaults, and memoizes shared DAGs" {
+    let cat = ma_catalog()
+    let (base_m, _, e_by, _, str_ty) = mat_bir_from_catalog(cat)
+    let h = heap_new()
+
+    // Reorder Refuse fields and swap Refuse to tag 0; add extra unused `Future` variant.
+    let m = base_m.clone()
+    let pr = e_by.get_cloned("std.meta.DerivePlan") ?? 0u64
+    let emit_v = m.enums[pr].variants[0].clone()
+    let ref_v = m.enums[pr].variants[1].clone()
+    let u64_ty = m.types.len().to_u32(); m.types.push(.Scalar { scalar: .U64 })
+    m.enums[pr].variants[0] = compiler.BirVariantDef {
+        name: "Refuse",
+        fields: [ref_v.fields[1].clone(), compiler.BirField { name: "extra", ty: u64_ty }, ref_v.fields[0].clone()],
+        field_ranges: [],
+    }
+    m.enums[pr].variants[1] = emit_v
+    m.enums[pr].variants.push(compiler.BirVariantDef { name: "Future", fields: [], field_ranges: [] })
+
+    let g_ref = heap_put_move(mut h, Cell.Enum {
+        variant: 0u32,
+        fields: [Val.Str { s: "nope" }, Val.Bits { bits: 7u64 }, Val.Str { s: "k" }],
+    })
+    let (hp, adapted) = plan_adapt_for_entry(mut h, m.clone(), 0u32, g_ref)?
+    assert adapted
+    assert match plan_of(hp, h)? {
+        std.meta.DerivePlan.Refuse { field, reason } => field == "k" && reason == "nope",
+        _ => false,
+    }
+
+    // Active unknown guest variant fails closed.
+    let fut_tag = (m.enums[pr].variants.len() - 1u64).to_u32()
+    let g_fut = heap_put_move(mut h, Cell.Enum { variant: fut_tag, fields: [] })
+    assert (try { let _ = plan_adapt_for_entry(mut h, m.clone(), 0u32, g_fut)?; "" } catch { Gap { what } => what }).contains("missing variant `Future`")
+
+    // Missing required `str` field `reason` fails closed.
+    let m_req = base_m.clone()
+    m_req.enums[pr].variants[1].fields = [compiler.BirField { name: "field", ty: str_ty }]
+    let g_short = heap_put_move(mut h, Cell.Enum { variant: 1u32, fields: [Val.Str { s: "k" }] })
+    assert (try { let _ = plan_adapt_for_entry(mut h, m_req, 0u32, g_short)?; "" } catch { Gap { what } => what }).contains("missing required field `reason`")
+
+    // Missing defaulted `Item.Struct` fields fill with false / [].
+    let m_it = base_m.clone()
+    let ir = e_by.get_cloned("std.meta.Item") ?? 0u64
+    let st_idx = for i in 0u64..m_it.enums[ir].variants.len() {
+        if m_it.enums[ir].variants[i].name == "Struct" { break i }
+    } else { 0u64 }
+    let items_idx = for i in 0u64..m_it.enums[pr].variants.len() {
+        if m_it.enums[pr].variants[i].name == "Items" { break i }
+    } else { 0u64 }
+    m_it.enums[ir].variants[st_idx].fields = [
+        m_it.enums[ir].variants[st_idx].fields[0].clone(),
+        m_it.enums[ir].variants[st_idx].fields[3].clone(),
+    ]
+    let eb = heap_put_move(mut h, Cell.Buf { items: [] })
+    let ev = heap_put_move(mut h, Cell.Record { fields: [eb] })
+    let gi = heap_put_move(mut h, Cell.Enum { variant: st_idx.to_u32(), fields: [Val.Str { s: "S" }, ev.clone()] })
+    let gib = heap_put_move(mut h, Cell.Buf { items: [gi.clone()] })
+    let giv = heap_put_move(mut h, Cell.Record { fields: [gib] })
+    let gp = heap_put_move(mut h, Cell.Enum { variant: items_idx.to_u32(), fields: [ev.clone(), ev.clone(), ev.clone(), giv] })
+    let (hpi, _) = plan_adapt_for_entry(mut h, m_it.clone(), 0u32, gp)?
+    assert match plan_of(hpi, h)? {
+        std.meta.DerivePlan.Items { items, .. } => items.len() == 1u64 && match items[0] {
+            std.meta.Item.Struct { name, linear, inherit_copy, attrs, forward_attrs, .. } =>
+                name == "S" && !linear && !inherit_copy && attrs.len() == 0u64 && forward_attrs.len() == 0u64,
+            _ => false,
+        },
+        _ => false,
+    }
+
+    // Shared DAG memoization: 40-deep FromStep.Repeat diamond (2^40 paths) finishes immediately.
+    let fsr = e_by.get_cloned("std.meta.FromStep") ?? 0u64
+    let m_dag = base_m.clone()
+    let rep_idx = for i in 0u64..m_dag.enums[fsr].variants.len() {
+        if m_dag.enums[fsr].variants[i].name == "Repeat" { break i }
+    } else { 0u64 }
+    let elem_idx = for i in 0u64..m_dag.enums[fsr].variants.len() {
+        if m_dag.enums[fsr].variants[i].name == "Element" { break i }
+    } else { 0u64 }
+    let tmp_v = m_dag.enums[fsr].variants[rep_idx].clone()
+    m_dag.enums[fsr].variants[rep_idx] = m_dag.enums[fsr].variants[elem_idx].clone()
+    m_dag.enums[fsr].variants[elem_idx] = tmp_v
+    // Build swapped leaf (now at rep_idx) and 40 levels of Repeat (now at elem_idx).
+    let cur = heap_put_move(mut h, Cell.Enum { variant: rep_idx.to_u32(), fields: [] })
+    for _lvl in 0u64..40u64 {
+        let pair_b = heap_put_move(mut h, Cell.Buf { items: [cur.clone(), cur.clone()] })
+        let pair_v = heap_put_move(mut h, Cell.Record { fields: [pair_b] })
+        cur = heap_put_move(mut h, Cell.Enum { variant: elem_idx.to_u32(), fields: [pair_v] })
+    }
+    let Option.Some { value: dag_plan } = return_plan_for_entry(m_dag, 0u32)? else { assert false; return }
+    let fs_nid = for i in 0u64..dag_plan.nodes.len() {
+        if dag_plan.nodes[i] is MaNode.Enum { owner, .. } && owner == "std.meta.FromStep" { break i.to_u32() }
+    } else { assert false; 0u32 }
+    let w = MaWalk {}
+    let dag_err = try { let _ = ma_apply(mut h, dag_plan.clone(), fs_nid, move cur, mut w, 0u64)?; "" } catch { Gap { what } => what }
+    assert dag_err.contains("expanded value exceeds") && w.work < 500u64
+
+    // Ascending shared chain in a single Repeat Vec: each n_i is visited at low recursion depth,
+    // yet cached subtree height climbs past 512 and must fail closed.
+    let chain_cur = heap_put_move(mut h, Cell.Enum { variant: rep_idx.to_u32(), fields: [] })
+    let chain_items: Vec<Val> = [chain_cur.clone()]
+    for _lvl in 0u64..280u64 {
+        let sb = heap_put_move(mut h, Cell.Buf { items: [chain_cur.clone()] })
+        let sv = heap_put_move(mut h, Cell.Record { fields: [sb] })
+        chain_cur = heap_put_move(mut h, Cell.Enum { variant: elem_idx.to_u32(), fields: [sv] })
+        chain_items.push(chain_cur.clone())
+    }
+    let cb = heap_put_move(mut h, Cell.Buf { items: chain_items })
+    let cv = heap_put_move(mut h, Cell.Record { fields: [cb] })
+    let chain_root = heap_put_move(mut h, Cell.Enum { variant: elem_idx.to_u32(), fields: [cv] })
+    let w_ch = MaWalk {}
+    let ch_err = try { let _ = ma_apply(mut h, dag_plan.clone(), fs_nid, move chain_root, mut w_ch, 0u64)?; "" } catch { Gap { what } => what }
+    assert ch_err.contains("value nesting exceeds 512")
+
+    // Small 6-level diamond succeeds with exact expanded count (3 * 2^6 - 2 = 190).
+    let sm = heap_put_move(mut h, Cell.Enum { variant: rep_idx.to_u32(), fields: [] })
+    for _lvl in 0u64..6u64 {
+        let pb = heap_put_move(mut h, Cell.Buf { items: [sm.clone(), sm.clone()] })
+        let pv = heap_put_move(mut h, Cell.Record { fields: [pb] })
+        sm = heap_put_move(mut h, Cell.Enum { variant: elem_idx.to_u32(), fields: [pv] })
+    }
+    let w_sm = MaWalk {}
+    let (sm_out, sm_ch, sm_cost) = ma_apply(mut h, dag_plan, fs_nid, move sm, mut w_sm, 0u64)?
+    assert sm_ch && sm_cost.height == 13u64 && sm_cost.expanded == 190u64 && heap_enum_tag(h, sm_out)? == rep_idx.to_u32()
+
+    // Full return path (plan_adapt_for_entry -> plan_of) on shared Item cells inside DerivePlan.Items,
+    // plus a versioned VM buffer created with heap_buf_push (HeapEntry.Diff/Prefix).
+    let clk = EvalClock { steps: 0, max: 10000, left: 10000, target_os: Option<u8>.None, reach: Reach {}, alloc_cap: 1000, bytes_max: 65536 }
+    let fr_dummy = eval_frame_with([], [], 0, 0)
+    let shared_b0 = heap_put_move(mut h, Cell.Buf { items: [gi.clone()] })
+    let shared_b1 = heap_buf_push(mut h, shared_b0.clone(), gi.clone(), mut clk, fr_dummy)?
+    let shared_b2 = heap_buf_push(mut h, shared_b1, gi, mut clk, fr_dummy)?
+    let shared_v = heap_put_move(mut h, Cell.Record { fields: [shared_b2] })
+    let gp_shared = heap_put_move(mut h, Cell.Enum { variant: items_idx.to_u32(), fields: [ev.clone(), ev.clone(), ev.clone(), shared_v] })
+    let (hp_sh, sh_ad) = plan_adapt_for_entry(mut h, m_it.clone(), 0u32, gp_shared)?
+    assert sh_ad
+    assert match plan_of(hp_sh, h)? {
+        std.meta.DerivePlan.Items { items, .. } => items.len() == 3u64,
+        _ => false,
+    }
+    // Older Prefix version also adapts cleanly with logical length 1.
+    let old_v = heap_put_move(mut h, Cell.Record { fields: [shared_b0] })
+    let gp_old = heap_put_move(mut h, Cell.Enum { variant: items_idx.to_u32(), fields: [ev.clone(), ev.clone(), ev.clone(), old_v] })
+    let (hp_old, _) = plan_adapt_for_entry(mut h, m_it.clone(), 0u32, gp_old)?
+    assert match plan_of(hp_old, h)? {
+        std.meta.DerivePlan.Items { items, .. } => items.len() == 1u64,
+        _ => false,
+    }
+
+    // In-place replacement via heap_buf_set turns the prior cell into HeapEntry.Diff; verify both
+    // the HeapEntry.Diff kind and adaptation of the old (Diff) cell.
+    let gi_a = heap_put_move(mut h, Cell.Enum { variant: st_idx.to_u32(), fields: [Val.Str { s: "A" }, ev.clone()] })
+    let gi_b = heap_put_move(mut h, Cell.Enum { variant: st_idx.to_u32(), fields: [Val.Str { s: "B" }, ev.clone()] })
+    let diff_b0 = heap_put_move(mut h, Cell.Buf { items: [gi_a] })
+    let diff_b1 = heap_buf_set(mut h, diff_b0.clone(), 0u64, gi_b, WriteMode.Native, mut clk, fr_dummy)?
+    assert h.cells[heap_id(diff_b0)?.raw.to_u64()] is HeapEntry.Diff { .. }
+    let diff_old_v = heap_put_move(mut h, Cell.Record { fields: [diff_b0] })
+    let gp_diff_old = heap_put_move(mut h, Cell.Enum { variant: items_idx.to_u32(), fields: [ev.clone(), ev.clone(), ev.clone(), diff_old_v] })
+    let (hp_do, _) = plan_adapt_for_entry(mut h, m_it.clone(), 0u32, gp_diff_old)?
+    assert match plan_of(hp_do, h)? {
+        std.meta.DerivePlan.Items { items, .. } => items.len() == 1u64 && items[0] is std.meta.Item.Struct { name, .. } && name == "A",
+        _ => false,
+    }
+    let diff_new_v = heap_put_move(mut h, Cell.Record { fields: [diff_b1] })
+    let gp_diff_new = heap_put_move(mut h, Cell.Enum { variant: items_idx.to_u32(), fields: [ev.clone(), ev.clone(), ev.clone(), diff_new_v] })
+    let (hp_dn, _) = plan_adapt_for_entry(mut h, m_it, 0u32, gp_diff_new)?
+    assert match plan_of(hp_dn, h)? {
+        std.meta.DerivePlan.Items { items, .. } => items.len() == 1u64 && items[0] is std.meta.Item.Struct { name, .. } && name == "B",
+        _ => false,
+    }
+
+    // Mixed-drift & zero-drift regression: swap ONLY DerivePlan.Emit and Refuse while keeping
+    // FromStep/TyNode completely undrifted; embed a FromStep diamond inside Emit.types[0] = TyNode.Fn.
+    let m_mix = base_m.clone()
+    let me0 = m_mix.enums[pr].variants[0].clone()
+    m_mix.enums[pr].variants[0] = m_mix.enums[pr].variants[1].clone()
+    m_mix.enums[pr].variants[1] = me0
+    let Option.Some { value: mix_plan } = return_plan_for_entry(m_mix.clone(), 0u32)? else { assert false; return }
+    let mix_fs_nid = for i in 0u64..mix_plan.nodes.len() {
+        if mix_plan.nodes[i] is MaNode.Enum { owner, .. } && owner == "std.meta.FromStep" { break i }
+    } else { assert false; 0u64 }
+    assert !mix_plan.needs_walk[mix_fs_nid]
+    let tyn_r = e_by.get_cloned("std.meta.TyNode") ?? 0u64
+    let fn_tag = for i in 0u64..base_m.enums[tyn_r].variants.len() {
+        if base_m.enums[tyn_r].variants[i].name == "Fn" { break i.to_u32() }
+    } else { assert false; 0u32 }
+    // Build a 40-level FromStep diamond in host (undrifted) tags (elem_idx = Element, rep_idx = Repeat).
+    let d40 = heap_put_move(mut h, Cell.Enum { variant: elem_idx.to_u32(), fields: [] })
+    for _lvl in 0u64..40u64 {
+        let pb = heap_put_move(mut h, Cell.Buf { items: [d40.clone(), d40.clone()] })
+        let pv = heap_put_move(mut h, Cell.Record { fields: [pb] })
+        d40 = heap_put_move(mut h, Cell.Enum { variant: rep_idx.to_u32(), fields: [pv] })
+    }
+    let tys40 = mat_wrap_fn_step(mut h, fn_tag, ev.clone(), move d40)
+    // Mixed-drift (Emit is now tag 1 in m_mix): must reject!
+    let g_emit40 = heap_put_move(mut h, Cell.Enum { variant: 1u32, fields: [tys40.clone(), ev.clone(), ev.clone(), ev.clone()] })
+    let mix_err = try { let _ = plan_adapt_for_entry(mut h, m_mix.clone(), 0u32, g_emit40)?; "" } catch { Gap { what } => what }
+    assert mix_err.contains("expanded value exceeds")
+    // Zero-drift (identical layout, Emit is tag 0 in base_m): must also reject!
+    let h_emit40 = heap_put_move(mut h, Cell.Enum { variant: 0u32, fields: [tys40, ev.clone(), ev.clone(), ev.clone()] })
+    let zero_err = try { let _ = plan_adapt_for_entry(mut h, base_m, 0u32, h_emit40)?; "" } catch { Gap { what } => what }
+    assert zero_err.contains("expanded value exceeds")
+    // Small 6-level mixed-drift diamond passes plan_adapt_for_entry -> plan_of end-to-end.
+    let d6 = heap_put_move(mut h, Cell.Enum { variant: elem_idx.to_u32(), fields: [] })
+    for _lvl in 0u64..6u64 {
+        let pb = heap_put_move(mut h, Cell.Buf { items: [d6.clone(), d6.clone()] })
+        let pv = heap_put_move(mut h, Cell.Record { fields: [pb] })
+        d6 = heap_put_move(mut h, Cell.Enum { variant: rep_idx.to_u32(), fields: [pv] })
+    }
+    let tys6 = mat_wrap_fn_step(mut h, fn_tag, ev.clone(), move d6)
+    let g_emit6 = heap_put_move(mut h, Cell.Enum { variant: 1u32, fields: [tys6, ev.clone(), ev.clone(), ev] })
+    let (hp_m6, m6_ad) = plan_adapt_for_entry(mut h, m_mix, 0u32, g_emit6)?
+    assert m6_ad && match plan_of(hp_m6, h)? {
+        std.meta.DerivePlan.Emit { types, .. } => types.len() == 1u64 && types[0] is std.meta.TyNode.Fn { .. },
+        _ => false,
+    }
+}
+
+test "meta_adapt: ma_prepare_hosts clears compiled ops and fails closed on stubbed ops touching drifted Schema or DerivePlan types" {
+    let cat = ma_catalog()
+    let (base_m, s_by, e_by, bool_ty, _) = mat_bir_from_catalog(cat)
+
+    // Field.extra_flag added: compatible with stubbed `Fields`, incompatible with stubbed `TakesPart`.
+    let m_field = base_m.clone()
+    let fr = s_by.get_cloned("std.meta.Field") ?? 0u64
+    m_field.structs[fr].fields.push(compiler.BirField { name: "extra_flag", ty: bool_ty })
+    let sp = schema_plan_for_entry(m_field.clone(), 0u32)?
+    let hosts_fields = MetaHostTable { ops: [.Some(MetaHostOp.Fields)] }
+    let ok_h = ma_prepare_hosts(m_field.clone(), [.None], hosts_fields, sp.clone(), .None)?
+    assert ok_h.ops[0] is Option.Some { value: MetaHostOp.Fields }
+
+    let hosts_tp = MetaHostTable { ops: [.Some(MetaHostOp.TakesPart)] }
+    let err_tp = try { let _ = ma_prepare_hosts(m_field.clone(), [.None], hosts_tp.clone(), sp.clone(), .None)?; "" } catch { Gap { what } => what }
+    assert err_tp.contains("stubbed host op") && err_tp.contains("std.meta.Field")
+
+    // When callee has a real compiled (non-stub) body, it is cleared instead of failing.
+    let cleared = ma_prepare_hosts(m_field, [.Some(0u32)], hosts_tp, sp, .None)?
+    assert cleared.ops[0] is Option.None
+
+    // Schema drift rejects stubbed `Builder` (it reads `Schema.types` by index), while Field-only drift allows it.
+    let m_sch = base_m.clone()
+    let sr = s_by.get_cloned("std.meta.Schema") ?? 0u64
+    let _ = m_sch.structs[sr].fields.pop()?
+    let sp_sch = schema_plan_for_entry(m_sch.clone(), 0u32)?
+    let hosts_bld = MetaHostTable { ops: [.Some(MetaHostOp.Builder)] }
+    let err_bld = try { let _ = ma_prepare_hosts(m_sch, [.None], hosts_bld.clone(), sp_sch, .None)?; "" } catch { Gap { what } => what }
+    assert err_bld.contains("std.meta.Schema")
+    let m_f2 = base_m.clone()
+    m_f2.structs[fr].fields.push(compiler.BirField { name: "extra_flag", ty: bool_ty })
+    let (_, _, f2_bld_fi) = mat_add_builder(mut m_f2, cat, e_by.clone())
+    let sp_f2 = schema_plan_for_entry(m_f2.clone(), 0u32)?
+    let ok_bld = ma_prepare_hosts(m_f2, [.Some(f2_bld_fi)], hosts_bld, sp_f2, .None)?
+    assert ok_bld.ops[0] is Option.Some { value: MetaHostOp.Builder }
+
+    // Plan-only drift (DerivePlan.Emit swapped with Refuse while Schema is unchanged) rejects stubbed `Emit`.
+    let m_plan = base_m
+    let pr = e_by.get_cloned("std.meta.DerivePlan") ?? 0u64
+    let e0 = m_plan.enums[pr].variants[0].clone()
+    m_plan.enums[pr].variants[0] = m_plan.enums[pr].variants[1].clone()
+    m_plan.enums[pr].variants[1] = e0
+    let sp_clean = schema_plan_for_entry(m_plan.clone(), 0u32)?
+    let rp_drift = return_plan_for_entry(m_plan.clone(), 0u32)?
+    let hosts_emit = MetaHostTable { ops: [.Some(MetaHostOp.Emit)] }
+    let err_emit = try { let _ = ma_prepare_hosts(m_plan, [.None], hosts_emit, sp_clean, rp_drift)?; "" } catch { Gap { what } => what }
+    assert err_emit.contains("std.meta.DerivePlan")
+}
+
+priv fn mat_walk_new() -> MaWalk {
+    MaWalk {}
+}
+priv fn mat_repeat_of(mut h: Heap, rep_tag: u32, move buf_v: Val) -> Val {
+    let rec = heap_put_move(mut h, Cell.Record { fields: [buf_v] })
+    heap_put_move(mut h, Cell.Enum { variant: rep_tag, fields: [rec] })
+}
+priv fn mat_check(h: Heap, plan: MaPlan, nid: u32, v: Val, want_h: u64, want_e: u64) -> u64 fails { Gap } {
+    let w = mat_walk_new()
+    let c = ma_check_guest(h, plan, nid, v, mut w, 0u64)?
+    assert c.height == want_h && c.expanded == want_e
+    w.work
+}
+priv fn mat_check_err(h: Heap, plan: MaPlan, nid: u32, v: Val, depth: u64, work0: u64) -> (str, u64) {
+    let w = mat_walk_new(); w.work = work0
+    let msg = try { let _ = ma_check_guest(h, plan, nid, v, mut w, depth)?; "" } catch { Gap { what } => what }
+    (msg, w.work)
+}
+
+test "meta_adapt: dense/sparse def index, fused entry scan, and fast-path duplicate/context error parity" {
+    let cat = ma_catalog()
+    let (base_m, s_by, e_by, _, _) = mat_bir_from_catalog(cat)
+
+    // Dense index for compact defs, sparse fallback for distant or u32.MAX defs (preserving duplicate checks).
+    let (ds, de) = ma_build_maps(base_m)?
+    assert ds is MaDefIndex.Dense { .. } && de is MaDefIndex.Dense { .. }
+    let m_sp = base_m.clone()
+    let far_def = std.u32.MAX
+    m_sp.structs.push(compiler.BirStructDef { def: far_def, fields: [], field_ranges: [] })
+    m_sp.enums.push(compiler.BirEnumDef { def: 100_000u32, variants: [], group: [] })
+    let (ss, se) = ma_build_maps(m_sp)?
+    assert ss is MaDefIndex.Sparse { .. } && se is MaDefIndex.Sparse { .. }
+    assert ma_def_index_get(ss, far_def) is Option.Some { .. }
+    assert ma_def_index_get(se, 100_000u32) is Option.Some { .. }
+    assert ma_def_index_get(se, 99_999u32) is Option.None
+    m_sp.structs.push(compiler.BirStructDef { def: far_def, fields: [], field_ranges: [] })
+    assert (try { let _ = ma_build_maps(m_sp)?; "" } catch { Gap { what } => what }) == "reflection: duplicate BirStructDef for def ${far_def}"
+    let m_dup_e = base_m.clone()
+    let dup_e_def = m_dup_e.enums[0].def
+    m_dup_e.enums.push(m_dup_e.enums[0].clone())
+    assert (try { let _ = ma_build_maps(m_dup_e)?; "" } catch { Gap { what } => what }) == "reflection: duplicate BirEnumDef for def ${dup_e_def}"
+
+    // Fused entry_plans_for_module scan: reversed names, schema-only, plan-only, unstamped, OOB entry.
+    let m_rev = base_m.clone(); m_rev.names = [base_m.names[1].clone(), base_m.names[0].clone()]
+    let (sp_both, rp_both) = entry_plans_for_module(m_rev, 0u32)?
+    assert sp_both is Option.Some { value: sp } && !ma_plan_drifted(sp) && rp_both is Option.Some { value: rp } && !ma_plan_drifted(rp)
+    let m_so = base_m.clone(); m_so.names = [base_m.names[0].clone()]
+    let (sp_so, rp_so) = entry_plans_for_module(m_so, 0u32)?; assert sp_so is Option.Some { .. } && rp_so is Option.None
+    let m_po = base_m.clone(); m_po.names = [base_m.names[1].clone()]
+    let (sp_po, rp_po) = entry_plans_for_module(m_po, 0u32)?; assert sp_po is Option.None && rp_po is Option.Some { .. }
+    let m_none = base_m.clone(); m_none.names = []
+    let (sp_n, rp_n) = entry_plans_for_module(m_none, 0u32)?; assert sp_n is Option.None && rp_n is Option.None
+    let (sp_oob, rp_oob) = entry_plans_for_module(base_m, 99u32)?; assert sp_oob is Option.None && rp_oob is Option.None
+
+    // Deferred context label formatting stays exact on aligned fast-path type mismatches.
+    let m_ctx_s = base_m.clone(); let i64_ty = m_ctx_s.types.len().to_u32(); m_ctx_s.types.push(.Scalar { scalar: .I64 })
+    m_ctx_s.structs[s_by.get_cloned("std.meta.Def") ?? 0u64].fields[0].ty = i64_ty
+    assert (try { let _ = schema_plan_for_entry(m_ctx_s, 0u32)?; "" } catch { Gap { what } => what }) == "reflection: scalar type mismatch at `std.meta.Def.id`"
+    let m_ctx_v = base_m.clone(); let i64_v = m_ctx_v.types.len().to_u32(); m_ctx_v.types.push(.Scalar { scalar: .I64 })
+    let ds_r = e_by.get_cloned("std.meta.DefShape") ?? 0u64
+    let st_v = for i in 0u64..m_ctx_v.enums[ds_r].variants.len() { if m_ctx_v.enums[ds_r].variants[i].name == "Struct" { break i } } else { 0u64 }
+    let lin_f = for i in 0u64..m_ctx_v.enums[ds_r].variants[st_v].fields.len() { if m_ctx_v.enums[ds_r].variants[st_v].fields[i].name == "linear" { break i } } else { 0u64 }
+    m_ctx_v.enums[ds_r].variants[st_v].fields[lin_f].ty = i64_v
+    assert (try { let _ = schema_plan_for_entry(m_ctx_v, 0u32)?; "" } catch { Gap { what } => what }) == "reflection: type mismatch at `std.meta.DefShape.Struct.linear` (expected bool)"
+
+    // Same-length duplicate field (struct and enum variant), duplicate variant, and reordered fields.
+    let sr = s_by.get_cloned("std.meta.Schema") ?? 0u64; let pr = e_by.get_cloned("std.meta.DerivePlan") ?? 0u64
+    let ref_v = for i in 0u64..base_m.enums[pr].variants.len() { if base_m.enums[pr].variants[i].name == "Refuse" { break i } } else { 0u64 }
+    let m_df = base_m.clone(); m_df.structs[sr].fields[1].name = m_df.structs[sr].fields[0].name.clone()
+    assert (try { let _ = schema_plan_for_entry(m_df, 0u32)?; "" } catch { Gap { what } => what }) == "reflection: duplicate field `${base_m.structs[sr].fields[0].name}` on `std.meta.Schema`"
+    let m_dvf = base_m.clone(); m_dvf.enums[pr].variants[ref_v].fields[1].name = m_dvf.enums[pr].variants[ref_v].fields[0].name.clone()
+    assert (try { let _ = return_plan_for_entry(m_dvf, 0u32)?; "" } catch { Gap { what } => what }) == "reflection: duplicate field `${base_m.enums[pr].variants[ref_v].fields[0].name}` on `std.meta.DerivePlan.Refuse`"
+    let m_dv = base_m.clone(); m_dv.enums[pr].variants[1].name = m_dv.enums[pr].variants[0].name.clone()
+    assert (try { let _ = return_plan_for_entry(m_dv, 0u32)?; "" } catch { Gap { what } => what }) == "reflection: duplicate variant `${base_m.enums[pr].variants[0].name}` on `std.meta.DerivePlan`"
+    let m_swap = base_m; let rf0 = m_swap.enums[pr].variants[ref_v].fields[0].clone()
+    m_swap.enums[pr].variants[ref_v].fields[0] = m_swap.enums[pr].variants[ref_v].fields[1].clone()
+    m_swap.enums[pr].variants[ref_v].fields[1] = rf0
+    let Option.Some { value: rp_swap } = return_plan_for_entry(m_swap, 0u32)? else { assert false; return }
+    assert ma_plan_drifted(rp_swap)
+}
+
+test "meta_adapt: ma_check_guest handles Plain, Prefix, View, Diff, and shared DAGs and rejects non-u8 Bytes without allocating" {
+    let (base_m, _, e_by, _, _) = mat_bir_from_catalog(ma_catalog())
+    let Option.Some { value: plan } = return_plan_for_entry(base_m, 0u32)? else { assert false; return }
+    let fsr = e_by.get_cloned("std.meta.FromStep") ?? 0u64
+    let elem_tag = for i in 0u64..base_m.enums[fsr].variants.len() { if base_m.enums[fsr].variants[i].name == "Element" { break i.to_u32() } } else { assert false; 0u32 }
+    let rep_tag = for i in 0u64..base_m.enums[fsr].variants.len() { if base_m.enums[fsr].variants[i].name == "Repeat" { break i.to_u32() } } else { assert false; 0u32 }
+    let fs_nid = for i in 0u64..plan.nodes.len() { if plan.nodes[i] is MaNode.Enum { owner, .. } && owner == "std.meta.FromStep" { break i.to_u32() } } else { assert false; 0u32 }
+
+    let h = heap_new()
+    let clk = EvalClock { steps: 0, max: 10000, left: 10000, target_os: Option<u8>.None, reach: Reach {}, alloc_cap: 1000, bytes_max: 65536 }
+    let fr = eval_frame_with([], [], 0, 0)
+    let elem = heap_put_move(mut h, Cell.Enum { variant: elem_tag, fields: [] })
+    let bad = Val.Bits { bits: 0u64 }
+
+    let pb_raw = heap_entry(mut h, HeapEntry.Plain { cell: Cell.Buf { items: [elem.clone(), elem.clone()] } }); let plain_buf = mat_repeat_of(mut h, rep_tag, move pb_raw)
+    let py_raw = heap_entry(mut h, HeapEntry.Plain { cell: Cell.Bytes { bytes: [1u8, 2u8] } }); let plain_bytes = mat_repeat_of(mut h, rep_tag, move py_raw)
+    let bb0 = heap_put_move(mut h, Cell.Bytes { bytes: [1u8, 2u8, 3u8] }); let bb1 = heap_buf_truncate(mut h, bb0, 2u64, mut clk, fr)?
+    assert h.cells[heap_id(bb0)?.raw.to_u64()] is HeapEntry.Diff { .. }
+    let diff_bytes = mat_repeat_of(mut h, rep_tag, move bb0); let cur_bytes = mat_repeat_of(mut h, rep_tag, move bb1)
+    let p0 = heap_put_move(mut h, Cell.Buf { items: [elem.clone()] }); let p1 = heap_buf_push(mut h, p0, elem, mut clk, fr)?; let p1_id = heap_id(p1)?
+    let pref_old = mat_repeat_of(mut h, rep_tag, move p0); let pref_cur = mat_repeat_of(mut h, rep_tag, move p1)
+    let sb0 = heap_put_move(mut h, Cell.Buf { items: [elem.clone()] }); let sb1 = heap_buf_set(mut h, sb0, 0u64, bad, WriteMode.Native, mut clk, fr)?; let sb0_id = heap_id(sb0)?
+    let diff_ok = mat_repeat_of(mut h, rep_tag, move sb0); let diff_bad = mat_repeat_of(mut h, rep_tag, move sb1)
+    let tb0 = heap_put_move(mut h, Cell.Buf { items: [elem.clone(), elem.clone()] }); let tb1 = heap_buf_truncate(mut h, tb0, 1u64, mut clk, fr)?
+    let trunc_old = mat_repeat_of(mut h, rep_tag, move tb0); let trunc_new = mat_repeat_of(mut h, rep_tag, move tb1)
+
+    let mid_src = heap_put_move(mut h, Cell.Buf { items: [Val.Bits { bits: 0u64 }, elem.clone(), Val.Bits { bits: 0u64 }] })
+    let vp_raw = heap_view(mut h, mid_src, 1u64, 1u64)?; let view_pref = mat_repeat_of(mut h, rep_tag, move vp_raw)
+    let vd_raw = heap_view(mut h, Val.Cell { id: sb0_id }, 0u64, 1u64)?; let view_diff = mat_repeat_of(mut h, rep_tag, move vd_raw)
+    let rec_src = heap_put_move(mut h, Cell.Record { fields: [Val.Bits { bits: 0u64 }, elem.clone()] })
+    let vr_raw = heap_view(mut h, rec_src, 1u64, 1u64)?; let view_rec = mat_repeat_of(mut h, rep_tag, move vr_raw)
+    let vo_raw = heap_entry(mut h, HeapEntry.View { base: p1_id, start: 0u64, len: 5u64 }); let view_oob = mat_repeat_of(mut h, rep_tag, move vo_raw)
+    let d_trunc_base = heap_entry(mut h, HeapEntry.Diff { next: p1_id, index: std.u64.MAX, old: Val.Unit, len: 1u64 })
+    let vm_raw = heap_entry(mut h, HeapEntry.View { base: heap_id(d_trunc_base)?, start: 0u64, len: 2u64 }); let view_mismatch = mat_repeat_of(mut h, rep_tag, move vm_raw)
+
+    let d6 = elem.clone()
+    for _i in 0u64..6u64 { let pb = heap_put_move(mut h, Cell.Buf { items: [d6.clone(), d6.clone()] }); d6 = mat_repeat_of(mut h, rep_tag, move pb) }
+    let d40 = elem
+    for _i in 0u64..40u64 { let pb = heap_put_move(mut h, Cell.Buf { items: [d40.clone(), d40.clone()] }); d40 = mat_repeat_of(mut h, rep_tag, move pb) }
+
+    let cells_before = h.cells.len()
+    assert mat_check(h, plan, fs_nid, plain_buf, 3u64, 4u64)? == 6u64
+    assert mat_check(h, plan, fs_nid, pref_old, 3u64, 3u64)? == 5u64
+    let (e_pb, _) = mat_check_err(h, plan, fs_nid, plain_bytes, 0u64, 0u64); assert e_pb == "reflection: expected heap cell"
+    let (e_db, _) = mat_check_err(h, plan, fs_nid, diff_bytes, 0u64, 0u64); assert e_db == "reflection: expected heap cell"
+    let (e_cb, _) = mat_check_err(h, plan, fs_nid, cur_bytes, 0u64, 0u64); assert e_cb == "reflection: expected heap cell"
+    let _ = mat_check(h, plan, fs_nid, pref_cur, 3u64, 4u64)?
+    let _ = mat_check(h, plan, fs_nid, diff_ok, 3u64, 4u64)?; let _ = mat_check(h, plan, fs_nid, trunc_old, 3u64, 5u64)?
+    let _ = mat_check(h, plan, fs_nid, trunc_new, 3u64, 3u64)?; let _ = mat_check(h, plan, fs_nid, view_pref, 3u64, 3u64)?
+    let _ = mat_check(h, plan, fs_nid, view_diff, 3u64, 3u64)?; let _ = mat_check(h, plan, fs_nid, view_rec, 3u64, 3u64)?
+    let _ = mat_check(h, plan, fs_nid, d6, 13u64, 190u64)?
+    let (e_bad, _) = mat_check_err(h, plan, fs_nid, diff_bad, 0u64, 0u64); assert e_bad == "expected heap cell"
+    let (e_oob, _) = mat_check_err(h, plan, fs_nid, view_oob, 0u64, 0u64); assert e_oob == "buffer view outside its bank"
+    let (e_mm, _) = mat_check_err(h, plan, fs_nid, view_mismatch, 0u64, 0u64); assert e_mm == "reflection: Vec buffer length mismatch (2 != 1)"
+    let (e40, w40) = mat_check_err(h, plan, fs_nid, d40, 0u64, 0u64); assert e40.contains("expanded value exceeds") && w40 < 500u64
+    let (ed, wd) = mat_check_err(h, plan, fs_nid, Val.Bits { bits: 0u64 }, MA_MAX_DEPTH + 1u64, 0u64); assert ed.contains("value nesting exceeds") && wd == 0u64
+    let (ew, _) = mat_check_err(h, plan, fs_nid, Val.Bits { bits: 0u64 }, 0u64, MA_MAX_WORK); assert ew.contains("adaptation exceeded")
+    assert h.cells.len() == cells_before
+}
+
+priv fn mat_next_def(m: compiler.BirModule) -> u32 {
+    let hi: u32 = 1u32
+    for s in m.structs { if s.def + 1u32 > hi { hi = s.def + 1u32 } }
+    for e in m.enums { if e.def + 1u32 > hi { hi = e.def + 1u32 } }
+    for f in m.functions { if f.def + 1u32 > hi { hi = f.def + 1u32 } }
+    hi
+}
+
+priv fn mat_push_vec_ty(mut m: compiler.BirModule, elem_ty: u32) -> u32 {
+    let buf_ty = m.types.len().to_u32(); m.types.push(.Buf { elem: elem_ty })
+    let vd = mat_next_def(m)
+    m.structs.push(compiler.BirStructDef { def: vd, fields: [compiler.BirField { name: "items", ty: buf_ty }], field_ranges: [] })
+    let vt = m.types.len().to_u32(); m.types.push(.Struct { def: vd })
+    vt
+}
+
+priv fn mat_add_builder(mut m: compiler.BirModule, cat: MaCatalog, e_by: Map<str, u64>) -> (u32, u64, u32) {
+    let ty_e = m.enums[e_by.get_cloned("std.meta.TyNode") ?? 0u64].def
+    let pat_e = m.enums[e_by.get_cloned("std.meta.PatNode") ?? 0u64].def
+    let expr_e = m.enums[e_by.get_cloned("std.meta.ExprNode") ?? 0u64].def
+    let ty_t = m.types.len().to_u32(); m.types.push(.Enum { def: ty_e })
+    let pat_t = m.types.len().to_u32(); m.types.push(.Enum { def: pat_e })
+    let expr_t = m.types.len().to_u32(); m.types.push(.Enum { def: expr_e })
+    let v_ty = mat_push_vec_ty(mut m, ty_t)
+    let v_pat = mat_push_vec_ty(mut m, pat_t)
+    let v_expr = mat_push_vec_ty(mut m, expr_t)
+    let bd = mat_next_def(m)
+    let b_row = m.structs.len()
+    m.structs.push(compiler.BirStructDef {
+        def: bd,
+        fields: [
+            compiler.BirField { name: "types", ty: v_ty },
+            compiler.BirField { name: "pats", ty: v_pat },
+            compiler.BirField { name: "exprs", ty: v_expr },
+        ],
+        field_ranges: [],
+    })
+    let b_ty = m.types.len().to_u32(); m.types.push(.Struct { def: bd })
+    let fdef = mat_next_def(m)
+    let fi = m.functions.len().to_u32()
+    let stub = meta_host_stub_function(fdef, [compiler.BirParam { name: "s", slot: 0u32, ty: cat.schema_ty, convention: compiler.ParamConvention.Read }], [interp_slot(0u32, cat.schema_ty)], b_ty)
+    m.functions.push(compiler.BirFunctionEntry { def: fdef, function: stub })
+    (b_ty, b_row, fi)
+}
+
+priv fn mat_add_refused_result(mut m: compiler.BirModule, ok_ty: u32, str_ty: u32) -> (u64, u64, u32) {
+    let rd = mat_next_def(m)
+    let r_row = m.structs.len()
+    m.structs.push(compiler.BirStructDef {
+        def: rd,
+        fields: [
+            compiler.BirField { name: "field", ty: str_ty },
+            compiler.BirField { name: "reason", ty: str_ty },
+        ],
+        field_ranges: [],
+    })
+    let r_ty = m.types.len().to_u32(); m.types.push(.Struct { def: rd })
+    let ed = mat_next_def(m)
+    let e_row = m.enums.len()
+    m.enums.push(compiler.BirEnumDef {
+        def: ed,
+        variants: compiler.result_enum_variants(ok_ty, [r_ty]),
+        group: [],
+    })
+    let res_ty = m.types.len().to_u32(); m.types.push(.Enum { def: ed })
+    let fdef = mat_next_def(m)
+    let fi = m.functions.len().to_u32()
+    let stub = meta_host_stub_function(fdef, [], [], res_ty)
+    m.functions.push(compiler.BirFunctionEntry { def: fdef, function: stub })
+    (r_row, e_row, fi)
+}
+
+priv fn mat_catalog_named_type(cat: MaCatalog, type_name: str) -> u32 {
+    for i in 0u64..cat.types.len() {
+        if cat.types[i] is MaTy.Struct { id } && cat.structs[id.to_u64()].name == type_name {
+            break i.to_u32()
+        }
+        if cat.types[i] is MaTy.Enum { id } && cat.enums[id.to_u64()].name == type_name {
+            break i.to_u32()
+        }
+    } else { assert false; 0u32 }
+}
+
+priv fn mat_catalog_vec_of(cat: MaCatalog, elem_name: str) -> u32 {
+    for i in 0u64..cat.types.len() {
+        let is_vec = match cat.types[i] {
+            MaTy.Vec { elem } => cat.types[elem.to_u64()] is MaTy.Struct { id } && cat.structs[id.to_u64()].name == elem_name,
+            _ => false,
+        }
+        if is_vec { break i.to_u32() }
+    } else { assert false; 0u32 }
+}
+
+priv fn mat_real_fn(mut m: compiler.BirModule, params: Vec<compiler.BirParam>, ret_ty: u32) -> u32 {
+    let fdef = mat_next_def(m)
+    let fi = m.functions.len().to_u32()
+    let ops: Vec<compiler.BirOp> = [compiler.BirOp.Const { dst: 0u32, value: compiler.BirLiteral.Unit }]
+    let slots: Vec<compiler.BirSlot> = [interp_slot(0u32, ret_ty)]
+    let fe = interp_function(fdef, [interp_block(0u32, ops, interp_ret(0u32))], [ret_ty], slots, params)
+    fe.function.return_type = ret_ty
+    m.functions.push(fe)
+    fi
+}
+
+priv fn mat_prep_err(m: compiler.BirModule, callees: Vec<Option<u32>>, hosts: MetaHostTable, sp: Option<MaPlan>, rp: Option<MaPlan>) -> str {
+    try { let _ = ma_prepare_hosts(m, callees, hosts, sp, rp)?; "" } catch { Gap { what } => what }
+}
+
+test "meta_adapt: ma_prepare_hosts validates Builder, Refused, and UnitRef.ResultOf layouts" {
+    let cat = ma_catalog()
+    let (base_m, _, e_by, bool_ty, str_ty) = mat_bir_from_catalog(cat.clone())
+    let m = base_m.clone()
+    let (b_ty, b_row, b_fi) = mat_add_builder(mut m, cat.clone(), e_by.clone())
+    let (r_row, re_row, tp_fi) = mat_add_refused_result(mut m, bool_ty, str_ty)
+    let mut_b_ty = m.types.len().to_u32(); m.types.push(.Mut { elem: b_ty })
+    let push_def = mat_next_def(m)
+    let push_fi = m.functions.len().to_u32()
+    m.functions.push(compiler.BirFunctionEntry {
+        def: push_def,
+        function: meta_host_stub_function(push_def, [compiler.BirParam { name: "b", slot: 0u32, ty: mut_b_ty, convention: compiler.ParamConvention.Inout }], [interp_slot(0u32, mut_b_ty)], bool_ty),
+    })
+    let emit_def = mat_next_def(m)
+    let emit_fi = m.functions.len().to_u32()
+    m.functions.push(compiler.BirFunctionEntry {
+        def: emit_def,
+        function: meta_host_stub_function(emit_def, [compiler.BirParam { name: "b", slot: 0u32, ty: b_ty, convention: compiler.ParamConvention.Move }], [interp_slot(0u32, b_ty)], cat.plan_ty),
+    })
+    let (sp, rp) = entry_plans_for_module(m.clone(), 0u32)?
+    let hosts_all = MetaHostTable { ops: [.Some(MetaHostOp.Builder), .Some(MetaHostOp.PushTy), .Some(MetaHostOp.Emit), .Some(MetaHostOp.TakesPart), .Some(MetaHostOp.Fields)] }
+    let callees_all: Vec<Option<u32>> = [.Some(b_fi), .Some(push_fi), .Some(emit_fi), .Some(tp_fi), .None]
+    let ok_all = ma_prepare_hosts(m.clone(), callees_all, hosts_all, sp.clone(), rp.clone())?
+    assert ok_all.ops.len() == 5u64 && ok_all.ops[0] is .Some(MetaHostOp.Builder) && ok_all.ops[1] is .Some(MetaHostOp.PushTy) && ok_all.ops[2] is .Some(MetaHostOp.Emit) && ok_all.ops[3] is .Some(MetaHostOp.TakesPart) && ok_all.ops[4] is .Some(MetaHostOp.Fields)
+
+    // Missing signature on stubbed Builder or fallible op fails closed on a stamped module.
+    assert mat_prep_err(m.clone(), [.None], MetaHostTable { ops: [.Some(MetaHostOp.Builder)] }, sp.clone(), rp.clone()).contains("missing a signature to verify `std.meta.Builder`")
+    assert mat_prep_err(m.clone(), [.None], MetaHostTable { ops: [.Some(MetaHostOp.TakesPart)] }, sp.clone(), rp.clone()).contains("missing a signature to verify `std.meta.Refused`")
+
+    // Reordered Builder fields (pats, types, exprs): stubbed Builder/PushTy/Emit fail; real-bodied Builder is cleared while unrelated Fields stays.
+    let m_bre = m.clone()
+    let f0 = m_bre.structs[b_row].fields[0].clone()
+    m_bre.structs[b_row].fields[0] = m_bre.structs[b_row].fields[1].clone()
+    m_bre.structs[b_row].fields[1] = f0
+    assert mat_prep_err(m_bre.clone(), [.Some(b_fi)], MetaHostTable { ops: [.Some(MetaHostOp.Builder)] }, sp.clone(), rp.clone()).contains("std.meta.Builder")
+    assert mat_prep_err(m_bre.clone(), [.Some(push_fi)], MetaHostTable { ops: [.Some(MetaHostOp.PushTy)] }, sp.clone(), rp.clone()).contains("std.meta.Builder")
+    assert mat_prep_err(m_bre.clone(), [.Some(emit_fi)], MetaHostTable { ops: [.Some(MetaHostOp.Emit)] }, sp.clone(), rp.clone()).contains("std.meta.Builder")
+    let real_b = mat_real_fn(mut m_bre, [compiler.BirParam { name: "s", slot: 0u32, ty: cat.schema_ty, convention: compiler.ParamConvention.Read }], b_ty)
+    let cleared_b = ma_prepare_hosts(m_bre.clone(), [.Some(real_b), .None], MetaHostTable { ops: [.Some(MetaHostOp.Builder), .Some(MetaHostOp.Fields)] }, sp.clone(), rp.clone())?
+    assert cleared_b.ops[0] is Option.None && cleared_b.ops[1] is Option.Some { value: MetaHostOp.Fields }
+    // Unstamped modules pass through untouched.
+    let unstamped = ma_prepare_hosts(m_bre, [.Some(b_fi)], MetaHostTable { ops: [.Some(MetaHostOp.Builder)] }, .None, .None)?
+    assert unstamped.ops[0] is Option.Some { value: MetaHostOp.Builder }
+
+    // Swapped Builder element type (types: Vec<ExprNode>, keeping names) and schema-only pats: Vec<ExprNode> both fail closed.
+    let m_belem = m.clone()
+    let expr_ty = m_belem.structs[b_row].fields[2].ty
+    m_belem.structs[b_row].fields[0].ty = expr_ty
+    assert mat_prep_err(m_belem, [.Some(b_fi)], MetaHostTable { ops: [.Some(MetaHostOp.Builder)] }, sp.clone(), rp.clone()).contains("std.meta.Builder")
+    let m_sp_only = m.clone()
+    m_sp_only.structs[b_row].fields[1].ty = m_sp_only.structs[b_row].fields[2].ty
+    assert mat_prep_err(m_sp_only, [.Some(b_fi)], MetaHostTable { ops: [.Some(MetaHostOp.Builder)] }, sp.clone(), .None).contains("std.meta.Builder")
+
+    // Non-default Builder repr, align, linear, extra field, and empty BuilderParam0 params all fail closed.
+    let m_brepr = m.clone(); m_brepr.structs[b_row].repr = compiler.BirRepr.C { nopad: false }
+    assert mat_prep_err(m_brepr, [.Some(b_fi)], MetaHostTable { ops: [.Some(MetaHostOp.Builder)] }, sp.clone(), rp.clone()).contains("std.meta.Builder")
+    let m_balign = m.clone(); m_balign.structs[b_row].align = 16u32
+    assert mat_prep_err(m_balign, [.Some(b_fi)], MetaHostTable { ops: [.Some(MetaHostOp.Builder)] }, sp.clone(), rp.clone()).contains("std.meta.Builder")
+    let m_blin = m.clone(); m_blin.structs[b_row].linear = true
+    assert mat_prep_err(m_blin, [.Some(b_fi)], MetaHostTable { ops: [.Some(MetaHostOp.Builder)] }, sp.clone(), rp.clone()).contains("std.meta.Builder")
+    let m_bext = m.clone(); m_bext.structs[b_row].fields.push(compiler.BirField { name: "extra", ty: bool_ty })
+    assert mat_prep_err(m_bext, [.Some(b_fi)], MetaHostTable { ops: [.Some(MetaHostOp.Builder)] }, sp.clone(), rp.clone()).contains("std.meta.Builder")
+    let m_bempty = m.clone()
+    let ep_def = mat_next_def(m_bempty); let ep_fi = m_bempty.functions.len().to_u32()
+    m_bempty.functions.push(compiler.BirFunctionEntry { def: ep_def, function: meta_host_stub_function(ep_def, [], [], bool_ty) })
+    assert mat_prep_err(m_bempty, [.Some(ep_fi)], MetaHostTable { ops: [.Some(MetaHostOp.PushTy)] }, sp.clone(), rp.clone()).contains("std.meta.Builder")
+
+    // Reordered Refused fields, non-str Refused field, and swapped/copy UnitRef.ResultOf variants fail closed; real-bodied op clears.
+    let m_rre = m.clone()
+    let rf0 = m_rre.structs[r_row].fields[0].clone()
+    m_rre.structs[r_row].fields[0] = m_rre.structs[r_row].fields[1].clone()
+    m_rre.structs[r_row].fields[1] = rf0
+    assert mat_prep_err(m_rre.clone(), [.Some(tp_fi)], MetaHostTable { ops: [.Some(MetaHostOp.TakesPart)] }, sp.clone(), rp.clone()).contains("std.meta.Refused")
+    let real_tp = mat_real_fn(mut m_rre, [], m_rre.functions[tp_fi.to_u64()].function.return_type)
+    let cleared_tp = ma_prepare_hosts(m_rre, [.Some(real_tp)], MetaHostTable { ops: [.Some(MetaHostOp.TakesPart)] }, sp.clone(), rp.clone())?
+    assert cleared_tp.ops[0] is Option.None
+
+    let m_rty = m.clone(); m_rty.structs[r_row].fields[0].ty = bool_ty
+    assert mat_prep_err(m_rty, [.Some(tp_fi)], MetaHostTable { ops: [.Some(MetaHostOp.TakesPart)] }, sp.clone(), rp.clone()).contains("std.meta.Refused")
+
+    let m_res = m.clone()
+    let v0 = m_res.enums[re_row].variants[0].clone()
+    m_res.enums[re_row].variants[0] = m_res.enums[re_row].variants[1].clone()
+    m_res.enums[re_row].variants[1] = v0
+    assert mat_prep_err(m_res, [.Some(tp_fi)], MetaHostTable { ops: [.Some(MetaHostOp.TakesPart)] }, sp.clone(), rp.clone()).contains("UnitRef.ResultOf")
+
+    let m_rcopy = m.clone(); m_rcopy.enums[re_row].copy = true
+    assert mat_prep_err(m_rcopy, [.Some(tp_fi)], MetaHostTable { ops: [.Some(MetaHostOp.TakesPart)] }, sp.clone(), rp.clone()).contains("UnitRef.ResultOf")
+
+    // Schema-only valid Builder passes the catalog fallback; nested drift (swapped BinOp.Eq/Ne)
+    // reachable only through ExprNode fails closed conservatively on stubbed EqLocalUint/Builder.
+    let ok_sp = ma_prepare_hosts(m.clone(), [.Some(b_fi)], MetaHostTable { ops: [.Some(MetaHostOp.Builder)] }, sp.clone(), .None)?
+    assert ok_sp.ops[0] is Option.Some { value: MetaHostOp.Builder }
+    let m_bin = m.clone()
+    let bin_row = e_by.get_cloned("std.meta.BinOp") ?? 0u64
+    let eq_i = for i in 0u64..m_bin.enums[bin_row].variants.len() { if m_bin.enums[bin_row].variants[i].name == "Eq" { break i } } else { 0u64 }
+    let ne_i = for i in 0u64..m_bin.enums[bin_row].variants.len() { if m_bin.enums[bin_row].variants[i].name == "Ne" { break i } } else { 1u64 }
+    assert eq_i != ne_i
+    let bv = m_bin.enums[bin_row].variants[eq_i].clone()
+    m_bin.enums[bin_row].variants[eq_i] = m_bin.enums[bin_row].variants[ne_i].clone()
+    m_bin.enums[bin_row].variants[ne_i] = bv
+    assert mat_prep_err(m_bin, [.Some(b_fi), .Some(push_fi)], MetaHostTable { ops: [.Some(MetaHostOp.Builder), .Some(MetaHostOp.EqLocalUint)] }, sp.clone(), .None).contains("std.meta.Builder")
+
+    // Vec.items nonzero align, Builder.copy, Refused.copy, and ResultOf empty field_ranges / OOB Ok.value fail closed.
+    let m_valign = m.clone()
+    if m_valign.types[m_valign.structs[b_row].fields[0].ty.to_u64()] is compiler.BirTypeNode.Struct { def: vd } {
+        for i in 0u64..m_valign.structs.len() {
+            if m_valign.structs[i].def == vd { m_valign.structs[i].fields[0].align = 8u32 }
+        }
+    }
+    assert mat_prep_err(m_valign, [.Some(b_fi)], MetaHostTable { ops: [.Some(MetaHostOp.Builder)] }, sp.clone(), rp.clone()).contains("std.meta.Builder")
+
+    let m_bcopy = m.clone(); m_bcopy.structs[b_row].copy = true
+    assert mat_prep_err(m_bcopy, [.Some(b_fi)], MetaHostTable { ops: [.Some(MetaHostOp.Builder)] }, sp.clone(), rp.clone()).contains("std.meta.Builder")
+
+    let m_bimut = m.clone(); m_bimut.structs[b_row].interior_mut = true
+    assert mat_prep_err(m_bimut.clone(), [.Some(b_fi)], MetaHostTable { ops: [.Some(MetaHostOp.Builder)] }, sp.clone(), rp.clone()).contains("std.meta.Builder")
+    let real_b_imut = mat_real_fn(mut m_bimut, [compiler.BirParam { name: "s", slot: 0u32, ty: cat.schema_ty, convention: compiler.ParamConvention.Read }], b_ty)
+    let cleared_b_imut = ma_prepare_hosts(m_bimut, [.Some(real_b_imut), .None], MetaHostTable { ops: [.Some(MetaHostOp.Builder), .Some(MetaHostOp.Fields)] }, sp.clone(), rp.clone())?
+    assert cleared_b_imut.ops[0] is Option.None && cleared_b_imut.ops[1] is Option.Some { value: MetaHostOp.Fields }
+
+    let m_vimut0 = m.clone()
+    if m_vimut0.types[m_vimut0.structs[b_row].fields[0].ty.to_u64()] is compiler.BirTypeNode.Struct { def: vd } {
+        for i in 0u64..m_vimut0.structs.len() {
+            if m_vimut0.structs[i].def == vd { m_vimut0.structs[i].interior_mut = true }
+        }
+    }
+    assert mat_prep_err(m_vimut0.clone(), [.Some(b_fi)], MetaHostTable { ops: [.Some(MetaHostOp.Builder)] }, sp.clone(), rp.clone()).contains("std.meta.Builder")
+    let real_b_vimut0 = mat_real_fn(mut m_vimut0, [compiler.BirParam { name: "s", slot: 0u32, ty: cat.schema_ty, convention: compiler.ParamConvention.Read }], b_ty)
+    let cleared_b_vimut0 = ma_prepare_hosts(m_vimut0, [.Some(real_b_vimut0), .None], MetaHostTable { ops: [.Some(MetaHostOp.Builder), .Some(MetaHostOp.Fields)] }, sp.clone(), rp.clone())?
+    assert cleared_b_vimut0.ops[0] is Option.None && cleared_b_vimut0.ops[1] is Option.Some { value: MetaHostOp.Fields }
+
+    let m_vimut1 = m.clone()
+    if m_vimut1.types[m_vimut1.structs[b_row].fields[1].ty.to_u64()] is compiler.BirTypeNode.Struct { def: vd } {
+        for i in 0u64..m_vimut1.structs.len() {
+            if m_vimut1.structs[i].def == vd { m_vimut1.structs[i].interior_mut = true }
+        }
+    }
+    assert mat_prep_err(m_vimut1, [.Some(b_fi)], MetaHostTable { ops: [.Some(MetaHostOp.Builder)] }, sp.clone(), rp.clone()).contains("std.meta.Builder")
+
+    let m_refcopy = m.clone(); m_refcopy.structs[r_row].copy = true
+    assert mat_prep_err(m_refcopy, [.Some(tp_fi)], MetaHostTable { ops: [.Some(MetaHostOp.TakesPart)] }, sp.clone(), rp.clone()).contains("std.meta.Refused")
+
+    let m_refimut = m.clone(); m_refimut.structs[r_row].interior_mut = true
+    assert mat_prep_err(m_refimut, [.Some(tp_fi)], MetaHostTable { ops: [.Some(MetaHostOp.TakesPart)] }, sp.clone(), rp.clone()).contains("std.meta.Refused")
+
+    let m_rrange = m.clone(); m_rrange.enums[re_row].variants[0].field_ranges = []
+    assert mat_prep_err(m_rrange, [.Some(tp_fi)], MetaHostTable { ops: [.Some(MetaHostOp.TakesPart)] }, sp.clone(), rp.clone()).contains("UnitRef.ResultOf")
+
+    let m_roob = m.clone(); m_roob.enums[re_row].variants[0].fields[0].ty = std.u32.MAX
+    assert mat_prep_err(m_roob, [.Some(tp_fi)], MetaHostTable { ops: [.Some(MetaHostOp.TakesPart)] }, sp.clone(), rp).contains("UnitRef.ResultOf")
+
+    // Cross-plan disagreement on std.meta.TyNode def fails closed.
+    let m_dup = m
+    let ty_row = e_by.get_cloned("std.meta.TyNode") ?? 0u64
+    let ty_def_2 = mat_next_def(m_dup)
+    let ty_clone = m_dup.enums[ty_row].clone()
+    ty_clone.def = ty_def_2
+    m_dup.enums.push(ty_clone)
+    let ty_old_def = m_dup.enums[ty_row].def
+    for i in 0u64..m_dup.structs.len() {
+        for j in 0u64..m_dup.structs[i].fields.len() {
+            let ft = m_dup.structs[i].fields[j].ty
+            if m_dup.types[ft.to_u64()] is compiler.BirTypeNode.Struct { def: vd } {
+                for k in 0u64..m_dup.structs.len() {
+                    if m_dup.structs[k].def == vd && m_dup.structs[k].fields.len() == 1u64 {
+                        let bt = m_dup.structs[k].fields[0].ty
+                        if m_dup.types[bt.to_u64()] is compiler.BirTypeNode.Buf { elem }
+                            && m_dup.types[elem.to_u64()] is compiler.BirTypeNode.Enum { def: ed }
+                            && ed == ty_old_def
+                        {
+                            let new_et = m_dup.types.len().to_u32()
+                            m_dup.types.push(.Enum { def: ty_def_2 })
+                            m_dup.types[bt.to_u64()] = .Buf { elem: new_et }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (_, rp_alt) = entry_plans_for_module(m_dup.clone(), 0u32)?
+    assert mat_prep_err(m_dup, [.Some(b_fi)], MetaHostTable { ops: [.Some(MetaHostOp.Builder)] }, sp, rp_alt).contains("std.meta.Builder")
+}
+
+test "meta_adapt: ResultRefused validates each host op's Ok payload type independently" {
+    let cat = ma_catalog()
+    let (base_m, s_by, _, bool_ty, str_ty) = mat_bir_from_catalog(cat.clone())
+    let def_ty = mat_catalog_named_type(cat.clone(), "std.meta.Def")
+    let vec_fnsig_ty = mat_catalog_vec_of(cat.clone(), "std.meta.FnSig")
+
+    // TakesPart (Bool) cannot approve CheckTargetNonLinear (Unit) sharing the same result enum def.
+    let m_shared = base_m.clone()
+    let (_, _, shared_fi) = mat_add_refused_result(mut m_shared, bool_ty, str_ty)
+    let (sp_shared, rp_shared) = entry_plans_for_module(m_shared.clone(), 0u32)?
+    let err_shared = mat_prep_err(
+        m_shared.clone(),
+        [.Some(shared_fi), .Some(shared_fi)],
+        MetaHostTable { ops: [.Some(MetaHostOp.TakesPart), .Some(MetaHostOp.CheckTargetNonLinear)] },
+        sp_shared.clone(),
+        rp_shared.clone(),
+    )
+    assert err_shared.contains("UnitRef.ResultOf") && err_shared.contains("check_target_non_linear") && !err_shared.contains("takes_part")
+    assert mat_prep_err(
+        m_shared.clone(),
+        [.Some(shared_fi)],
+        MetaHostTable { ops: [.Some(MetaHostOp.TakesPart)] },
+        sp_shared.clone(),
+        rp_shared.clone(),
+    ) == ""
+    // A real-bodied drifted callee falls back to its guest body without failing the valid stub.
+    let m_shared_real = m_shared.clone()
+    let real_ct_fi = mat_real_fn(mut m_shared_real, [], m_shared_real.functions[shared_fi.to_u64()].function.return_type)
+    let kept_shared = ma_prepare_hosts(
+        m_shared_real,
+        [.Some(shared_fi), .Some(real_ct_fi)],
+        MetaHostTable { ops: [.Some(MetaHostOp.TakesPart), .Some(MetaHostOp.CheckTargetNonLinear)] },
+        sp_shared.clone(),
+        rp_shared.clone(),
+    )?
+    assert kept_shared.ops[0] is Option.Some { value: MetaHostOp.TakesPart } && kept_shared.ops[1] is Option.None
+
+    // DeclaredUse requires Result<std.meta.Def, Refused>, not Result<bool, Refused>.
+    let m_du_bad = base_m.clone()
+    let (_, _, du_bad_fi) = mat_add_refused_result(mut m_du_bad, bool_ty, str_ty)
+    let (sp_du_bad, rp_du_bad) = entry_plans_for_module(m_du_bad.clone(), 0u32)?
+    assert mat_prep_err(
+        m_du_bad.clone(),
+        [.Some(du_bad_fi)],
+        MetaHostTable { ops: [.Some(MetaHostOp.DeclaredUse)] },
+        sp_du_bad.clone(),
+        rp_du_bad.clone(),
+    ).contains("UnitRef.ResultOf")
+    let m_du_ok = base_m.clone()
+    let (_, _, du_ok_fi) = mat_add_refused_result(mut m_du_ok, def_ty, str_ty)
+    let (sp_du_ok, rp_du_ok) = entry_plans_for_module(m_du_ok.clone(), 0u32)?
+    let ok_du = ma_prepare_hosts(m_du_ok, [.Some(du_ok_fi)], MetaHostTable { ops: [.Some(MetaHostOp.DeclaredUse)] }, sp_du_ok, rp_du_ok)?
+    assert ok_du.ops[0] is Option.Some { value: MetaHostOp.DeclaredUse }
+
+    // Same-layout wrong handle: std.meta.Ty has the identical { id } layout as std.meta.Def, but
+    // the stamped schema pins std.meta.Def to a distinct guest def, so Result<Ty, Refused> fails.
+    let ty_ty = mat_catalog_named_type(cat.clone(), "std.meta.Ty")
+    let m_du_ty = base_m.clone()
+    let (_, _, du_ty_fi) = mat_add_refused_result(mut m_du_ty, ty_ty, str_ty)
+    let (sp_du_ty, rp_du_ty) = entry_plans_for_module(m_du_ty.clone(), 0u32)?
+    assert mat_prep_err(
+        m_du_ty,
+        [.Some(du_ty_fi)],
+        MetaHostTable { ops: [.Some(MetaHostOp.DeclaredUse)] },
+        sp_du_ty,
+        rp_du_ty,
+    ).contains("UnitRef.ResultOf")
+
+    // TraitFns requires Result<Vec<std.meta.FnSig>, Refused>, not Result<bool, Refused>.
+    let m_tf_bad = base_m.clone()
+    let (_, _, tf_bad_fi) = mat_add_refused_result(mut m_tf_bad, bool_ty, str_ty)
+    let (sp_tf_bad, rp_tf_bad) = entry_plans_for_module(m_tf_bad.clone(), 0u32)?
+    assert mat_prep_err(
+        m_tf_bad.clone(),
+        [.Some(tf_bad_fi)],
+        MetaHostTable { ops: [.Some(MetaHostOp.TraitFns)] },
+        sp_tf_bad.clone(),
+        rp_tf_bad.clone(),
+    ).contains("UnitRef.ResultOf")
+    let m_tf_ok = base_m.clone()
+    let (_, _, tf_ok_fi) = mat_add_refused_result(mut m_tf_ok, vec_fnsig_ty, str_ty)
+    let (sp_tf_ok, rp_tf_ok) = entry_plans_for_module(m_tf_ok.clone(), 0u32)?
+    let ok_tf = ma_prepare_hosts(m_tf_ok, [.Some(tf_ok_fi)], MetaHostTable { ops: [.Some(MetaHostOp.TraitFns)] }, sp_tf_ok, rp_tf_ok)?
+    assert ok_tf.ops[0] is Option.Some { value: MetaHostOp.TraitFns }
+
+    // Split FnSig def: Schema's stamped FnSig def differs from a catalog-shaped FnSig2 def in the
+    // stub's Result<Vec<FnSig2>, Refused>, so TraitFns fails closed even though FnSig2 matches the
+    // host catalog layout. The stamped schema's own drifted FnSig def is still accepted.
+    let fnsig_r = s_by.get_cloned("std.meta.FnSig") ?? 0u64
+    let m_split = base_m.clone()
+    let fnsig2_fields: Vec<compiler.BirField> = []
+    for f in m_split.structs[fnsig_r].fields { fnsig2_fields.push(f.clone()) }
+    let fnsig2_def = mat_next_def(m_split)
+    m_split.structs.push(compiler.BirStructDef { def: fnsig2_def, fields: fnsig2_fields, field_ranges: [] })
+    let fnsig2_ty = m_split.types.len().to_u32()
+    m_split.types.push(.Struct { def: fnsig2_def })
+    let vec_fnsig2_ty = mat_push_vec_ty(mut m_split, fnsig2_ty)
+    let f0_split = m_split.structs[fnsig_r].fields[0].clone()
+    m_split.structs[fnsig_r].fields[0] = m_split.structs[fnsig_r].fields[1].clone()
+    m_split.structs[fnsig_r].fields[1] = f0_split
+    let (_, _, fnsig2_fi) = mat_add_refused_result(mut m_split, vec_fnsig2_ty, str_ty)
+    let (sp_split, rp_split) = entry_plans_for_module(m_split.clone(), 0u32)?
+    assert sp_split is Option.Some { .. }
+    assert mat_prep_err(
+        m_split.clone(),
+        [.Some(fnsig2_fi)],
+        MetaHostTable { ops: [.Some(MetaHostOp.TraitFns)] },
+        sp_split.clone(),
+        rp_split.clone(),
+    ).contains("UnitRef.ResultOf")
+    let m_own = base_m.clone()
+    let f0_own = m_own.structs[fnsig_r].fields[0].clone()
+    m_own.structs[fnsig_r].fields[0] = m_own.structs[fnsig_r].fields[1].clone()
+    m_own.structs[fnsig_r].fields[1] = f0_own
+    let (_, _, own_fi) = mat_add_refused_result(mut m_own, vec_fnsig_ty, str_ty)
+    let (sp_own, rp_own) = entry_plans_for_module(m_own.clone(), 0u32)?
+    let ok_own = ma_prepare_hosts(m_own, [.Some(own_fi)], MetaHostTable { ops: [.Some(MetaHostOp.TraitFns)] }, sp_own, rp_own)?
+    assert ok_own.ops[0] is Option.Some { value: MetaHostOp.TraitFns }
+
+    // CheckTargetNonLinear requires Result<(), Refused>.
+    let m_ct = base_m.clone()
+    let unit_ty = m_ct.types.len().to_u32(); m_ct.types.push(.Unit)
+    let (_, _, ct_fi) = mat_add_refused_result(mut m_ct, unit_ty, str_ty)
+    let (sp_ct, rp_ct) = entry_plans_for_module(m_ct.clone(), 0u32)?
+    let ok_ct = ma_prepare_hosts(m_ct, [.Some(ct_fi)], MetaHostTable { ops: [.Some(MetaHostOp.CheckTargetNonLinear)] }, sp_ct, rp_ct)?
+    assert ok_ct.ops[0] is Option.Some { value: MetaHostOp.CheckTargetNonLinear }
+}
+
+test "meta_adapt: cyclic or out-of-bounds entry View fails closed on stamped modules" {
+    let cat = ma_catalog()
+    let (base_m, _, _, _, _) = mat_bir_from_catalog(cat)
+
+    let m_cyc = base_m.clone()
+    let cyc_ty = m_cyc.types.len().to_u32()
+    m_cyc.types.push(.View { elem: cyc_ty })
+    m_cyc.functions[0].function.params[0].ty = cyc_ty
+    let want_s = "reflection: cyclic or out-of-bounds reference on entry `std.meta.Schema` type"
+    assert (try { let _ = schema_plan_for_entry(m_cyc.clone(), 0u32)?; "" } catch { Gap { what } => what }) == want_s
+    assert (try { let _ = entry_plans_for_module(m_cyc.clone(), 0u32)?; "" } catch { Gap { what } => what }) == want_s
+
+    let m_oob = base_m.clone()
+    m_oob.functions[0].function.params[0].ty = std.u32.MAX
+    assert (try { let _ = schema_plan_for_entry(m_oob.clone(), 0u32)?; "" } catch { Gap { what } => what }) == want_s
+
+    let m_ret = base_m.clone()
+    m_ret.functions[0].function.return_type = std.u32.MAX
+    let want_p = "reflection: cyclic or out-of-bounds reference on entry `std.meta.DerivePlan` type"
+    assert (try { let _ = return_plan_for_entry(m_ret.clone(), 0u32)?; "" } catch { Gap { what } => what }) == want_p
+    assert (try { let _ = entry_plans_for_module(m_ret.clone(), 0u32)?; "" } catch { Gap { what } => what }) == want_p
+
+    // Unstamped modules still pass through as None instead of failing closed.
+    let m_cyc_un = m_cyc
+    m_cyc_un.names = []
+    let s_cyc_un = schema_plan_for_entry(m_cyc_un, 0u32)?
+    assert s_cyc_un is Option.None
+    let m_oob_un = m_oob
+    m_oob_un.names = []
+    let s_oob_un = schema_plan_for_entry(m_oob_un, 0u32)?
+    assert s_oob_un is Option.None
+    let m_ret_un = m_ret
+    m_ret_un.names = []
+    let p_ret_un = return_plan_for_entry(m_ret_un, 0u32)?
+    assert p_ret_un is Option.None
+}
+
+test "meta_adapt: ma_apply_plan returns changed false for an unchanged variant under a drifted plan" {
+    for direction in [AdaptDirection.HostToGuest, .GuestToHost] {
+        let h = heap_new()
+        let v = heap_put_move(mut h, Cell.Enum { variant: 0u32, fields: [Val.Bits { bits: 7u64 }] })
+        let v_id = heap_id(v)?.raw
+        let arms: Vec<MaEnumArm> = [
+            MaEnumArm.Map {
+                dst_tag: 0u32,
+                row: MaRowPlan { src_len: 1u64, slots: [MaSlot.Copy { src: 0u32, node: 1u32 }], same_order: true },
+            },
+            MaEnumArm.Map {
+                dst_tag: 1u32,
+                row: MaRowPlan { src_len: 1u64, slots: [MaSlot.Fill { fill: MaFill.Unit }], same_order: false },
+            },
+        ]
+        let nodes: Vec<MaNode> = []
+        nodes.push(MaNode.Enum { owner: "GuardEnum", arms })
+        nodes.push(MaNode.Identity)
+        let needs = ma_compute_needs_walk(nodes)
+        let plan = MaPlan {
+            nodes: nodes,
+            needs_walk: needs,
+            drifted: Set.new<str>(),
+            root: 0u32,
+            direction,
+            ty_node_def: MaSeenDef.Unseen,
+            pat_node_def: MaSeenDef.Unseen,
+            expr_node_def: MaSeenDef.Unseen,
+            def_def: MaSeenDef.Unseen,
+            fn_sig_def: MaSeenDef.Unseen,
+        }
+        assert plan.needs_walk[plan.root.to_u64()]
+        let (same, changed) = ma_apply_plan(mut h, plan, move v)?
+        assert !changed && heap_id(same)?.raw == v_id
+    }
+}
+
+priv fn mat_add_fallible_return(mut m: compiler.BirModule, cat: MaCatalog, entry: u32) -> u32 {
+    let res_def = mat_next_def(m)
+    let variants = compiler.result_enum_variants(cat.plan_ty, [cat.refused_ty])
+    m.enums.push(compiler.BirEnumDef { def: res_def, variants: variants.clone(), group: [] })
+    let res_ty = m.types.len().to_u32()
+    m.types.push(.Enum { def: res_def })
+    let f = m.functions[entry.to_u64()].function.clone()
+    f.return_type = res_ty
+    f.fails = Option.Some(compiler.BirEnumDef { def: res_def, variants, group: [] })
+    m.functions[entry.to_u64()].function = move f
+    let refused_def = match m.types[cat.refused_ty.to_u64()] {
+        .Struct { def } => def,
+        _ => 0u32,
+    }
+    if refused_def != 0u32 { m.names.push(compiler.BirName { def: refused_def, name: compiler.STD_META_REFUSED_NAME }) }
+    res_def
+}
+
+test "meta_adapt: fallible deriver entry unwraps Ok DerivePlan and converts Err Refused" {
+    let cat = ma_catalog()
+    let (base_m, _, _, _, _) = mat_bir_from_catalog(cat.clone())
+    let mut_m = base_m.clone()
+    let _ = mat_add_fallible_return(mut mut_m, cat.clone(), 0u32)
+    let (sp, rp) = entry_plans_for_module(mut_m.clone(), 0u32)?
+    assert sp is Option.Some { .. }
+    let Option.Some { value: rp_v } = rp else { assert false; return }
+    assert ma_plan_drifted(rp_v)
+    assert rp_v.direction is .GuestToHost
+    let h = heap_new()
+    let inner = plan_val(std.meta.DerivePlan.Emit { types: [], pats: [], exprs: [], fns: [] }, mut h)?
+    let ok_w = heap_put_move(mut h, Cell.Enum { variant: 0u32, fields: [inner] })
+    let (out, changed) = ma_apply_plan(mut h, rp_v, ok_w)?
+    assert changed
+    assert plan_of(out, h)? is std.meta.DerivePlan.Emit { .. }
+
+    let Option.Some { value: direct } = return_plan_for_entry(mut_m.clone(), 0u32)? else { assert false; return }
+    assert ma_plan_drifted(direct)
+    assert direct.direction is .GuestToHost
+    let inner2 = plan_val(std.meta.DerivePlan.Emit { types: [], pats: [], exprs: [], fns: [] }, mut h)?
+    let ok_w2 = heap_put_move(mut h, Cell.Enum { variant: 0u32, fields: [inner2] })
+    let (out2, changed2) = ma_apply_plan(mut h, direct, ok_w2)?
+    assert changed2
+    assert plan_of(out2, h)? is std.meta.DerivePlan.Emit { .. }
+
+    // Drifted Refused layout (reason, field order) still maps Err_1 to host DerivePlan.Refuse.
+    let rdef = match base_m.types[cat.refused_ty.to_u64()] {
+        .Struct { def } => def,
+        _ => 0u32,
+    }
+    let drifted = base_m.clone()
+    let rrow = for i in 0u64..drifted.structs.len() {
+        if drifted.structs[i].def == rdef { break i }
+    } else { assert false; 0u64 }
+    let f0 = drifted.structs[rrow].fields[0].clone()
+    drifted.structs[rrow].fields[0] = drifted.structs[rrow].fields[1].clone()
+    drifted.structs[rrow].fields[1] = f0
+    let _ = mat_add_fallible_return(mut drifted, cat.clone(), 0u32)
+    let Option.Some { value: drp } = return_plan_for_entry(drifted.clone(), 0u32)? else { assert false; return }
+    assert ma_plan_drifted(drp)
+    let gref = heap_put_move(mut h, Cell.Record { fields: [Val.Str { s: "why" }, Val.Str { s: "where" }] })
+    let err_w = heap_put_move(mut h, Cell.Enum { variant: 1u32, fields: [gref] })
+    let (eout, ech) = ma_apply_plan(mut h, drp, err_w)?
+    assert ech
+    assert match plan_of(eout, h)? {
+        std.meta.DerivePlan.Refuse { field, reason } => field == "where" && reason == "why",
+        _ => false,
+    }
+
+    // schema_plan None (unstamped param or zero params) must not short-circuit a fallible ret_plan.
+    let m_nosch = mut_m.clone()
+    let kept: Vec<compiler.BirName> = []
+    for row in m_nosch.names { if row.name != compiler.STD_META_SCHEMA_NAME { kept.push(row.clone()) } }
+    m_nosch.names = kept
+    let (sp_none, rp_none) = entry_plans_for_module(m_nosch.clone(), 0u32)?
+    assert sp_none is Option.None && rp_none is Option.Some { .. }
+    let Option.Some { value: rp_none_v } = return_plan_for_entry(m_nosch.clone(), 0u32)? else { assert false; return }
+    assert ma_plan_drifted(rp_none_v)
+    let m_zero = m_nosch.clone()
+    m_zero.functions[0].function.params = []
+    let (sp_z, rp_z) = entry_plans_for_module(m_zero, 0u32)?
+    assert sp_z is Option.None && rp_z is Option.Some { .. }
+}
+
+test "meta_adapt: fallible deriver Err_1 Refused clones strings once and honors the clone budget" {
+    let cat = ma_catalog()
+    let (base_m, _, _, _, _) = mat_bir_from_catalog(cat.clone())
+    let s1 = std.text.repeat("a", 64u64)
+    let s2 = std.text.repeat("b", 64u64)
+    let mut_m = base_m.clone()
+    let _ = mat_add_fallible_return(mut mut_m, cat.clone(), 0u32)
+    let Option.Some { value: rp } = return_plan_for_entry(mut_m.clone(), 0u32)? else { assert false; return }
+    assert ma_plan_drifted(rp)
+    assert rp.direction is .GuestToHost
+
+    // Undrifted (field, reason): both 64-byte strings are charged once.
+    let h = heap_new()
+    let gref = heap_put_move(mut h, Cell.Record { fields: [Val.Str { s: s1.clone() }, Val.Str { s: s2.clone() }] })
+    let err_v = heap_put_move(mut h, Cell.Enum { variant: 1u32, fields: [gref] })
+    let w = MaWalk {}
+    let (eout, ech, _) = ma_apply(mut h, rp.clone(), rp.root, move err_v, mut w, 0u64)?
+    assert ech && w.cloned_str_bytes == 128u64
+    assert match plan_of(eout, h)? {
+        std.meta.DerivePlan.Refuse { field, reason } => field == s1 && reason == s2,
+        _ => false,
+    }
+
+    // Drifted (reason, field): reordering still charges each string once, never twice.
+    let rdef = match base_m.types[cat.refused_ty.to_u64()] {
+        .Struct { def } => def,
+        _ => 0u32,
+    }
+    let drifted = base_m.clone()
+    let rrow = for i in 0u64..drifted.structs.len() {
+        if drifted.structs[i].def == rdef { break i }
+    } else { assert false; 0u64 }
+    let f0 = drifted.structs[rrow].fields[0].clone()
+    drifted.structs[rrow].fields[0] = drifted.structs[rrow].fields[1].clone()
+    drifted.structs[rrow].fields[1] = f0
+    let _ = mat_add_fallible_return(mut drifted, cat.clone(), 0u32)
+    let Option.Some { value: drp } = return_plan_for_entry(drifted, 0u32)? else { assert false; return }
+    assert ma_plan_drifted(drp)
+    assert drp.direction is .GuestToHost
+    let hd = heap_new()
+    let gd = heap_put_move(mut hd, Cell.Record { fields: [Val.Str { s: s1.clone() }, Val.Str { s: s2.clone() }] })
+    let ed = heap_put_move(mut hd, Cell.Enum { variant: 1u32, fields: [gd] })
+    let wd = MaWalk {}
+    let (dout, dch, _) = ma_apply(mut hd, drp.clone(), drp.root, move ed, mut wd, 0u64)?
+    assert dch && wd.cloned_str_bytes == 128u64
+    assert match plan_of(dout, hd)? {
+        std.meta.DerivePlan.Refuse { field, reason } => field == s2 && reason == s1,
+        _ => false,
+    }
+
+    // ma_apply_plan runs precheck before apply: precheck validates the Refused record by
+    // borrowing fields, leaving ma_apply as the sole clone of the non-inline strings.
+    let hp = heap_new()
+    let gp = heap_put_move(mut hp, Cell.Record { fields: [Val.Str { s: s1.clone() }, Val.Str { s: s2.clone() }] })
+    let ep = heap_put_move(mut hp, Cell.Enum { variant: 1u32, fields: [gp] })
+    let (pout, pch) = ma_apply_plan(mut hp, rp.clone(), move ep)?
+    assert pch && match plan_of(pout, hp)? {
+        std.meta.DerivePlan.Refuse { field, reason } => field == s1 && reason == s2,
+        _ => false,
+    }
+
+    // Tight clone budget: remaining 64 bytes cannot cover both 64-byte fields.
+    let ht = heap_new()
+    let gt = heap_put_move(mut ht, Cell.Record { fields: [Val.Str { s: s1.clone() }, Val.Str { s: s2.clone() }] })
+    let et = heap_put_move(mut ht, Cell.Enum { variant: 1u32, fields: [gt] })
+    let w_tight = MaWalk {}
+    w_tight.cloned_str_bytes = VM_MAX_BYTES - 64u64
+    let tight_err = try {
+        let _ = ma_apply(mut ht, rp, rp.root, move et, mut w_tight, 0u64)?
+        ""
+    } catch { Gap { what } => what }
+    assert tight_err.contains("string bytes exceed")
+}
+
+test "meta_adapt: fallible deriver rejects non-canonical fails shapes and bad result tags" {
+    let cat = ma_catalog()
+    let (base_m, _, _, _, str_ty) = mat_bir_from_catalog(cat.clone())
+    let mut_m = base_m.clone()
+    let res_def = mat_add_fallible_return(mut mut_m, cat.clone(), 0u32)
+    let want = "deriver may only fail with std.meta.Refused"
+
+    // Unstamped Refused.
+    let m_unstamped = mut_m.clone()
+    let kept: Vec<compiler.BirName> = []
+    for row in m_unstamped.names { if row.name != compiler.STD_META_REFUSED_NAME { kept.push(row.clone()) } }
+    m_unstamped.names = kept
+    assert (try { let _ = return_plan_for_entry(m_unstamped.clone(), 0u32)?; "" } catch { Gap { what } => what }) == want
+    assert (try { let _ = entry_plans_for_module(m_unstamped, 0u32)?; "" } catch { Gap { what } => what }) == want
+
+    // Wrong error struct (not the stamped std.meta.Refused def).
+    let m_wrong = mut_m.clone()
+    let wrong_def = mat_next_def(m_wrong)
+    m_wrong.structs.push(compiler.BirStructDef {
+        def: wrong_def,
+        fields: [
+            compiler.BirField { name: "field", ty: str_ty },
+            compiler.BirField { name: "reason", ty: str_ty },
+        ],
+        field_ranges: [],
+    })
+    let wrong_ty = m_wrong.types.len().to_u32()
+    m_wrong.types.push(.Struct { def: wrong_def })
+    let wvs = compiler.result_enum_variants(cat.plan_ty, [wrong_ty])
+    let erow = for i in 0u64..m_wrong.enums.len() {
+        if m_wrong.enums[i].def == res_def { break i }
+    } else { assert false; 0u64 }
+    m_wrong.enums[erow].variants = wvs.clone()
+    let fw = m_wrong.functions[0].function.clone()
+    fw.fails = Option.Some(compiler.BirEnumDef { def: res_def, variants: wvs, group: [] })
+    m_wrong.functions[0].function = move fw
+    assert (try { let _ = return_plan_for_entry(m_wrong, 0u32)?; "" } catch { Gap { what } => what }) == want
+
+    // Three-variant fails enum.
+    let m_three = mut_m.clone()
+    let vs3 = compiler.result_enum_variants(cat.plan_ty, [cat.refused_ty, cat.refused_ty])
+    let e3 = for i in 0u64..m_three.enums.len() {
+        if m_three.enums[i].def == res_def { break i }
+    } else { assert false; 0u64 }
+    m_three.enums[e3].variants = vs3.clone()
+    let f3 = m_three.functions[0].function.clone()
+    f3.fails = Option.Some(compiler.BirEnumDef { def: res_def, variants: vs3, group: [] })
+    m_three.functions[0].function = move f3
+    assert (try { let _ = return_plan_for_entry(m_three, 0u32)?; "" } catch { Gap { what } => what }) == want
+
+    // f.return_type not the fails enum.
+    let m_ret = mut_m.clone()
+    m_ret.functions[0].function.return_type = cat.plan_ty
+    assert (try { let _ = return_plan_for_entry(m_ret, 0u32)?; "" } catch { Gap { what } => what }) == want
+
+    // m.enums missing the fails enum def.
+    let m_noe = mut_m.clone()
+    let kept_e: Vec<compiler.BirEnumDef> = []
+    for e in m_noe.enums { if e.def != res_def { kept_e.push(e.clone()) } }
+    m_noe.enums = kept_e
+    assert (try { let _ = return_plan_for_entry(m_noe, 0u32)?; "" } catch { Gap { what } => what }) == want
+
+    // m.enums entry mismatched with f.fails (variant field name wrong).
+    let m_badshape = mut_m.clone()
+    let ebs = for i in 0u64..m_badshape.enums.len() {
+        if m_badshape.enums[i].def == res_def { break i }
+    } else { assert false; 0u64 }
+    m_badshape.enums[ebs].variants[0].fields[0].name = "wrong"
+    assert (try { let _ = return_plan_for_entry(m_badshape, 0u32)?; "" } catch { Gap { what } => what }) == want
+
+    // Empty field_ranges (allowed by the old lax check) is rejected on Ok, Err_1, and f.fails.
+    let m_fr_ok = mut_m.clone()
+    let efr_ok = for i in 0u64..m_fr_ok.enums.len() {
+        if m_fr_ok.enums[i].def == res_def { break i }
+    } else { assert false; 0u64 }
+    m_fr_ok.enums[efr_ok].variants[0].field_ranges = []
+    assert (try { let _ = return_plan_for_entry(m_fr_ok, 0u32)?; "" } catch { Gap { what } => what }) == want
+
+    let m_fr_err = mut_m.clone()
+    let efr_err = for i in 0u64..m_fr_err.enums.len() {
+        if m_fr_err.enums[i].def == res_def { break i }
+    } else { assert false; 0u64 }
+    m_fr_err.enums[efr_err].variants[1].field_ranges = []
+    assert (try { let _ = return_plan_for_entry(m_fr_err, 0u32)?; "" } catch { Gap { what } => what }) == want
+
+    let m_fr_fails = mut_m.clone()
+    let efr_f = for i in 0u64..m_fr_fails.enums.len() {
+        if m_fr_fails.enums[i].def == res_def { break i }
+    } else { assert false; 0u64 }
+    let fr_fails_vs = m_fr_fails.enums[efr_f].variants.clone()
+    fr_fails_vs[0].field_ranges = []
+    let f_ffr = m_fr_fails.functions[0].function.clone()
+    f_ffr.fails = Option.Some(compiler.BirEnumDef { def: res_def, variants: fr_fails_vs, group: [] })
+    m_fr_fails.functions[0].function = move f_ffr
+    assert (try { let _ = return_plan_for_entry(m_fr_fails, 0u32)?; "" } catch { Gap { what } => what }) == want
+
+    // Both f.fails and m.enums empty field_ranges on Ok and Err_1.
+    let m_bad_fr_both = mut_m.clone()
+    let efr_both = for i in 0u64..m_bad_fr_both.enums.len() {
+        if m_bad_fr_both.enums[i].def == res_def { break i }
+    } else { assert false; 0u64 }
+    m_bad_fr_both.enums[efr_both].variants[0].field_ranges = []
+    m_bad_fr_both.enums[efr_both].variants[1].field_ranges = []
+    let fr_both_vs = m_bad_fr_both.enums[efr_both].variants.clone()
+    let f_both = m_bad_fr_both.functions[0].function.clone()
+    f_both.fails = Option.Some(compiler.BirEnumDef { def: res_def, variants: fr_both_vs, group: [] })
+    m_bad_fr_both.functions[0].function = move f_both
+    assert (try { let _ = return_plan_for_entry(m_bad_fr_both, 0u32)?; "" } catch { Gap { what } => what }) == want
+
+    let rdef = match base_m.types[cat.refused_ty.to_u64()] {
+        .Struct { def } => def,
+        _ => 0u32,
+    }
+    let pdef = match base_m.types[cat.plan_ty.to_u64()] {
+        .Enum { def } => def,
+        _ => 0u32,
+    }
+
+    // Conflicting m.names row for the Refused def, before and after its valid stamp.
+    let m_conf_before = mut_m.clone()
+    let before_names: Vec<compiler.BirName> = [compiler.BirName { def: rdef, name: "app.OtherRefused" }]
+    for row in m_conf_before.names { before_names.push(row.clone()) }
+    m_conf_before.names = before_names
+    assert (try { let _ = return_plan_for_entry(m_conf_before, 0u32)?; "" } catch { Gap { what } => what }) == want
+    let m_conf_after = mut_m.clone()
+    m_conf_after.names.push(compiler.BirName { def: rdef, name: "app.OtherRefused" })
+    assert (try { let _ = return_plan_for_entry(m_conf_after, 0u32)?; "" } catch { Gap { what } => what }) == want
+
+    // A distinct def also carrying STD_META_REFUSED_NAME is rejected.
+    let m_distinct = mut_m.clone()
+    let other_def = mat_next_def(m_distinct)
+    m_distinct.names.push(compiler.BirName { def: other_def, name: compiler.STD_META_REFUSED_NAME })
+    assert (try { let _ = return_plan_for_entry(m_distinct, 0u32)?; "" } catch { Gap { what } => what }) == want
+
+    // interior_mut: true on Refused is rejected.
+    let m_imut = mut_m.clone()
+    let imut_row = for i in 0u64..m_imut.structs.len() {
+        if m_imut.structs[i].def == rdef { break i }
+    } else { assert false; 0u64 }
+    m_imut.structs[imut_row].interior_mut = true
+    assert (try { let _ = return_plan_for_entry(m_imut, 0u32)?; "" } catch { Gap { what } => what }) == want
+
+    // fen.def == pdef (fails enum shares the DerivePlan def).
+    let m_self = mut_m.clone()
+    let res_row = for i in 0u64..m_self.enums.len() {
+        if m_self.enums[i].def == res_def { break i }
+    } else { assert false; 0u64 }
+    let plan_row = for i in 0u64..m_self.enums.len() {
+        if m_self.enums[i].def == pdef { break i }
+    } else { assert false; 0u64 }
+    let res_variants = m_self.enums[res_row].variants.clone()
+    m_self.enums[res_row].def = pdef
+    m_self.enums[plan_row].def = res_def
+    let ret_ty = m_self.functions[0].function.return_type
+    m_self.types[ret_ty.to_u64()] = compiler.BirTypeNode.Enum { def: pdef }
+    let fself = m_self.functions[0].function.clone()
+    fself.fails = Option.Some(compiler.BirEnumDef { def: pdef, variants: res_variants, group: [] })
+    m_self.functions[0].function = move fself
+    assert (try { let _ = return_plan_for_entry(m_self, 0u32)?; "" } catch { Gap { what } => what }) == want
+
+    // pdef == rdef (Refused struct shares the DerivePlan def).
+    let m_same_def = mut_m.clone()
+    let same_row = for i in 0u64..m_same_def.structs.len() {
+        if m_same_def.structs[i].def == rdef { break i }
+    } else { assert false; 0u64 }
+    m_same_def.structs[same_row].def = pdef
+    m_same_def.types[cat.refused_ty.to_u64()] = compiler.BirTypeNode.Struct { def: pdef }
+    assert (try { let _ = return_plan_for_entry(m_same_def, 0u32)?; "" } catch { Gap { what } => what }) == want
+
+    // Wrong result tag and arity rejected by ma_apply_plan.
+    let Option.Some { value: rp } = return_plan_for_entry(mut_m.clone(), 0u32)? else { assert false; return }
+    let h_tag = heap_new()
+    let v_tag = heap_put_move(mut h_tag, Cell.Enum { variant: 2u32, fields: [Val.Unit] })
+    assert (try { let _ = ma_apply_plan(mut h_tag, rp.clone(), v_tag)?; "" } catch { Gap { what } => what }) == "reflection: unexpected tag 2 on fallible derive result"
+    let h_a0 = heap_new()
+    let v_a0 = heap_put_move(mut h_a0, Cell.Enum { variant: 0u32, fields: [] })
+    assert (try { let _ = ma_apply_plan(mut h_a0, rp.clone(), v_a0)?; "" } catch { Gap { what } => what }) == "reflection: expected 1 field on fallible derive result, got 0"
+    let h_a2 = heap_new()
+    let v_a2 = heap_put_move(mut h_a2, Cell.Enum { variant: 1u32, fields: [Val.Unit, Val.Unit] })
+    assert (try { let _ = ma_apply_plan(mut h_a2, rp, v_a2)?; "" } catch { Gap { what } => what }) == "reflection: expected 1 field on fallible derive result, got 2"
+}
+
+test "meta_adapt: 3-field guest ImplFn fills always_inline false and guards EmitOne" {
+    let cat = ma_catalog()
+    let (base_m, s_by, e_by, _, _) = mat_bir_from_catalog(cat.clone())
+    let impl_r = s_by.get_cloned("std.meta.ImplFn") ?? 0u64
+    let m = base_m.clone()
+    assert m.structs[impl_r].fields.len() == 4u64
+    let popped = m.structs[impl_r].fields.pop()?
+    assert popped.name == "always_inline" && m.structs[impl_r].fields.len() == 3u64
+
+    let (sp, ret_plan) = entry_plans_for_module(m.clone(), 0u32)?
+    let Option.Some { value: rp } = ret_plan else { assert false; return }
+    assert ma_plan_drifted(rp) && rp.drifted.contains("std.meta.ImplFn")
+
+    let pr = e_by.get_cloned("std.meta.DerivePlan") ?? 0u64
+    let emit_i = for i in 0u64..m.enums[pr].variants.len() {
+        if m.enums[pr].variants[i].name == "Emit" { break i }
+    } else { assert false; 0u64 }
+    let h = heap_new()
+    let types_buf = heap_put_move(mut h, Cell.Buf { items: [] })
+    let types_v = heap_put_move(mut h, Cell.Record { fields: [types_buf] })
+    let pats_buf = heap_put_move(mut h, Cell.Buf { items: [] })
+    let pats_v = heap_put_move(mut h, Cell.Record { fields: [pats_buf] })
+    let exprs_buf = heap_put_move(mut h, Cell.Buf { items: [] })
+    let exprs_v = heap_put_move(mut h, Cell.Record { fields: [exprs_buf] })
+    let body_v = heap_put_move(mut h, Cell.Record { fields: [Val.Bits { bits: 7u64 }] })
+    let overflow_v = heap_put_move(mut h, Cell.Enum { variant: 0u32, fields: [] })
+    let impl_v = heap_put_move(mut h, Cell.Record { fields: [Val.Str { s: "reify" }, overflow_v, body_v] })
+    let fns_buf = heap_put_move(mut h, Cell.Buf { items: [impl_v] })
+    let fns_v = heap_put_move(mut h, Cell.Record { fields: [fns_buf] })
+    let g_emit = heap_put_move(mut h, Cell.Enum { variant: emit_i.to_u32(), fields: [types_v, pats_v, exprs_v, fns_v] })
+    let (out, changed) = ma_apply_plan(mut h, rp.clone(), move g_emit)?
+    assert changed
+    let (out_tag, out_enum_fs) = heap_enum_parts(h, out)?
+    assert out_tag == emit_i.to_u32() && out_enum_fs.len() == 4u64
+    let out_impl = heap_buf_at(h, heap_field(h, out_enum_fs[3], 1u64, 0u64)?, 0u64)?
+    let out_fs = heap_record_fields(h, out_impl, 4u64)?
+    assert out_fs.len() == 4u64
+    assert match out_fs[0] { Val.Str { s, .. } => s == "reify", _ => false }
+    let (ov_tag, ov_fs) = heap_enum_parts(h, out_fs[1])?
+    assert ov_tag == 0u32 && ov_fs.len() == 0u64
+    let body_fs = heap_record_fields(h, out_fs[2], 1u64)?
+    assert match body_fs[0] { Val.Bits { bits } => bits == 7u64, _ => false }
+    assert out_fs[3] is Val.Bool { b: false }
+
+    let hosts_emit = MetaHostTable { ops: [.Some(MetaHostOp.EmitOne)] }
+    let err = try { let _ = ma_prepare_hosts(m.clone(), [.None], hosts_emit.clone(), sp.clone(), Option.Some { value: rp.clone() })?; "" } catch { Gap { what } => what }
+    assert err.contains("std.meta.ImplFn")
+
+    let m_hosts = m.clone()
+    let (b_ty, _, _) = mat_add_builder(mut m_hosts, cat.clone(), e_by.clone())
+    let real_emit = mat_real_fn(mut m_hosts, [compiler.BirParam {
+        name: "b",
+        slot: 0u32,
+        ty: b_ty,
+        convention: compiler.ParamConvention.Move,
+    }], cat.plan_ty)
+    let cleared = ma_prepare_hosts(m_hosts, [.Some(real_emit)], hosts_emit, sp, Option.Some { value: rp })?
+    assert cleared.ops[0] is Option.None
+}
+
+test "meta_adapt: trailing enum variants mark drift while identity arms still need no walk" {
+    let cat = ma_catalog()
+    let (m, _, e_by, _, _) = mat_bir_from_catalog(cat)
+    let (s_map, e_map) = ma_build_maps(m.clone())?
+    let tyn_row = e_by.get_cloned("std.meta.TyNode") ?? 0u64
+    let tyn_def = m.enums[tyn_row].def
+    let tyn_ty = for i in 0u64..m.types.len() {
+        let is_target = match m.types[i] {
+            compiler.BirTypeNode.Enum { def } => def == tyn_def,
+            _ => false,
+        }
+        if is_target { break i.to_u32() }
+    } else { assert false; 0u32 }
+
+    let cat_opt: Option<MaCatalog> = Option<MaCatalog>.None
+    assert ma_named_matches_catalog(m.clone(), s_map.clone(), e_map.clone(), mut cat_opt, tyn_ty, "std.meta.TyNode")
+
+    let m_extra = m.clone()
+    m_extra.enums[tyn_row].variants.push(compiler.BirVariantDef { name: "Future", fields: [], field_ranges: [] })
+    assert !ma_named_matches_catalog(m_extra, s_map, e_map, mut cat_opt, tyn_ty, "std.meta.TyNode")
+
+    let pr_row = e_by.get_cloned("std.meta.DerivePlan") ?? 0u64
+    let m_short = m
+    let _ = m_short.enums[pr_row].variants.pop()?
+    let Option.Some { value: rp } = return_plan_for_entry(m_short, 0u32)? else { assert false; return }
+    assert rp.drifted.contains("std.meta.DerivePlan")
+    assert !ma_plan_drifted(rp)
+}
+
+test "meta_adapt: ma_is_host_stub treats a 0-block function as a bodyless stub and ma_prepare_hosts fails closed on it" {
+    let cat = ma_catalog()
+    let (base_m, s_by, _, bool_ty, _) = mat_bir_from_catalog(cat)
+    let fr = s_by.get_cloned("std.meta.Field") ?? 0u64
+    let m_field = base_m
+    m_field.structs[fr].fields.push(compiler.BirField { name: "extra_flag", ty: bool_ty })
+    let sp = schema_plan_for_entry(m_field.clone(), 0u32)?
+
+    let stub_fn = meta_host_stub_function(0u32, [], [], 0u32)
+    assert ma_is_host_stub(stub_fn)
+    let bodyless = stub_fn
+    bodyless.blocks = []
+    assert ma_is_host_stub(bodyless)
+
+    let m_bodyless = m_field.clone()
+    let fdef = mat_next_def(m_bodyless)
+    let fi = m_bodyless.functions.len().to_u32()
+    m_bodyless.functions.push(compiler.BirFunctionEntry { def: fdef, function: bodyless })
+
+    let hosts_tp = MetaHostTable { ops: [.Some(MetaHostOp.TakesPart)] }
+    let err = mat_prep_err(m_bodyless, [.Some(fi)], hosts_tp, sp, .None)
+    assert err.contains("stubbed host op") && err.contains("std.meta.Field")
+
+    let real_fi = mat_real_fn(mut m_field, [], 0u32)
+    assert !ma_is_host_stub(m_field.functions[real_fi.to_u64()].function)
+}
+
+test "meta_adapt: ma_peel_ref peels up to EVAL_MAX_VIEW_PEEL wrappers and reports deeper chains" {
+    let (base_m, _, _, _, _) = mat_bir_from_catalog(ma_catalog())
+    let m = base_m
+    let orig = m.functions[0].function.params[0].ty
+    let cur = orig
+    let base = m.types.len().to_u32()
+    for i in 0..65u64 {
+        let next = m.types.len().to_u32()
+        m.types.push(if i % 2u64 == 0u64 { .View(cur) } else { .Mut(cur) })
+        cur = next
+    }
+    assert ma_peel_ref(m, base + 7u32) == .Some(orig)
+    assert ma_peel_ref(m, base + 63u32) == .Some(orig)
+    assert ma_peel_ref(m, base + 64u32) is .None
+    m.functions[0].function.params[0].ty = base + 63u32
+    let _ = schema_plan_for_entry(m, 0)?
+    m.functions[0].function.params[0].ty = base + 64u32
+    let err = try {
+        let _ = schema_plan_for_entry(m, 0)?
+        ""
+    } catch { Gap { what } => what }
+    assert err == "reflection: reference nesting exceeds 64 on entry `std.meta.Schema` type"
+}

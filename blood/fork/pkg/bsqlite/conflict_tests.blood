@@ -1,0 +1,283 @@
+namespace bsqlite
+
+test "outer INSERT policy reaches the trigger and retains the correct prefix on reset" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(i INTEGER PRIMARY KEY); CREATE TABLE log(i INTEGER UNIQUE);
+            CREATE TRIGGER side AFTER INSERT ON t BEGIN INSERT OR IGNORE INTO log VALUES(NEW.i); END")?
+        for action in ["FAIL", "ROLLBACK", "ABORT"] {
+            let st = db.prepare("INSERT OR $action INTO t VALUES(1),(?1),(3) RETURNING i")?
+            let run = try {
+                st.bind(1, .Int(2))?
+                let _ = db.exec("INSERT INTO log VALUES(2); BEGIN; INSERT INTO t VALUES(9); SAVEPOINT inner1")?
+                assert (try st.step(mut db)) is .Err(.Constraint)
+                assert (try st.step(mut db)) is .Err(.Constraint)
+                assert (try st.reset(mut db)) is .Err(.Constraint)
+                st.reset(mut db)?
+                if action == "ROLLBACK" {
+                    assert (try db.exec("COMMIT")) is .Err(.Transaction)
+                    assert connection_int(mut db, "SELECT count(*) FROM t")? == 0
+                    assert connection_int(mut db, "SELECT sum(i) FROM log")? == 2
+                } else {
+                    let _ = db.exec("RELEASE inner1; COMMIT")?
+                    let total: i64 = if action == "FAIL" { 12 } else { 9 }
+                    assert connection_int(mut db, "SELECT sum(i) FROM t")? == total
+                    let logged: i64 = if action == "FAIL" { 12 } else { 11 }
+                    assert connection_int(mut db, "SELECT sum(i) FROM log")? == logged
+                }
+                let _ = db.exec("DELETE FROM t; DELETE FROM log")?
+                assert st.step(mut db)? == .Row && test_integer(st, 0)? == 1
+                st.reset(mut db)?
+                assert connection_int(mut db, "SELECT sum(i) FROM t")? == 6
+                let _ = db.exec("DELETE FROM t; DELETE FROM log")?
+            }
+            checked_finish(move st, mut db)?
+            if run is .Err(e) { fail e }
+        }
+    }
+}
+
+test "FAIL and ROLLBACK on UPDATE distinguish ordinary conflicts from mandatory aborts" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON; CREATE TABLE p(i INTEGER PRIMARY KEY); INSERT INTO p VALUES(1),(2),(3);
+            CREATE TABLE t(i INTEGER PRIMARY KEY,x INT NOT NULL UNIQUE CHECK(x>0),k INT REFERENCES p) STRICT;
+            INSERT INTO t VALUES(1,10,1),(2,20,2),(3,30,3)")?
+        for policy in ["FAIL", "ROLLBACK"] {
+            let _ = db.exec("BEGIN; UPDATE t SET x=31 WHERE i=3")?
+            assert (try statement_run(mut db, "UPDATE OR $policy t SET i='text' WHERE i=2")) is .Err(.Mismatch)
+            assert connection_int(mut db, "SELECT sum(x) FROM t")? == 61
+            for bad in ["x='text'", "k=4"] {
+                assert (try statement_run(mut db, "UPDATE OR $policy t SET $bad WHERE i=2")) is .Err(.Constraint)
+                assert connection_int(mut db, "SELECT sum(x) FROM t")? == 61
+            }
+            assert (try statement_run(mut db, "UPDATE OR $policy t SET x=7 WHERE i<3 RETURNING x")) is .Err(.Constraint)
+            if policy == "FAIL" {
+                assert connection_int(mut db, "SELECT sum(x) FROM t")? == 58
+                let _ = db.exec("ROLLBACK")?
+            } else { assert (try db.exec("COMMIT")) is .Err(.Transaction) }
+            assert connection_int(mut db, "SELECT sum(x) FROM t")? == 60
+        }
+    }
+}
+
+test "DO NOTHING bypasses FAIL but DO UPDATE keeps mandatory ABORT" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(i INTEGER PRIMARY KEY,x INT UNIQUE NOT NULL); INSERT INTO t VALUES(1,1)")?
+        let _ = db.exec("INSERT OR FAIL INTO t VALUES(1,42),(2,2) ON CONFLICT(i) DO NOTHING")?
+        let _ = db.exec("INSERT OR ROLLBACK INTO t VALUES(1,42) ON CONFLICT(i) DO UPDATE SET x=excluded.x WHERE 0")?
+        assert (try db.exec("INSERT OR FAIL INTO t VALUES(3,3),(1,2) ON CONFLICT(i) DO UPDATE SET x=excluded.x")) is .Err(.Constraint)
+        assert connection_int(mut db, "SELECT sum(x) FROM t")? == 3
+        assert (try db.exec("INSERT OR FAIL INTO t VALUES(3,3),(1,NULL) ON CONFLICT DO NOTHING")) is .Err(.Constraint)
+        assert connection_int(mut db, "SELECT sum(x) FROM t")? == 6
+    }
+}
+
+test "a malformed VALUES tail cannot publish or roll back earlier work before syntax checking" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(i INTEGER PRIMARY KEY); BEGIN")?
+        for clause in ["OR FAIL", "OR ROLLBACK", ""] {
+            let _ = db.exec("INSERT $clause INTO t VALUES(9)")?
+            for tail in ["(3,4)", "(3+)", "(abs())", "(3),", "(unknown)"] {
+                assert (try db.exec("INSERT $clause INTO t VALUES(1),(2),(9),$tail")) is .Err
+                assert connection_int(mut db, "SELECT sum(i) FROM t")? == 9
+            }
+            let _ = db.exec("DELETE FROM t")?
+            if clause == "OR ROLLBACK" {
+                let _ = db.exec("CREATE TRIGGER x BEFORE INSERT ON t WHEN NEW.i=2
+                    BEGIN SELECT RAISE(FAIL,'bad'); END")?
+            }
+        }
+        let _ = db.exec("COMMIT")?
+    }
+}
+
+test "UPDATE OR REPLACE follows the original locators, not the old row images" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(i INTEGER PRIMARY KEY, u INT UNIQUE, n INT NOT NULL DEFAULT 7 CHECK(n>0));
+            INSERT INTO t VALUES(1,10,1),(2,20,2),(3,30,3),(4,40,4)")?
+        let st = db.prepare("UPDATE OR REPLACE t SET i=i+1,n=?1 RETURNING i,u,n")?
+        let run = try {
+            st.bind(1, .Int(-1))?
+            assert (try st.step(mut db)) is .Err(.Constraint)
+            assert (try st.reset(mut db)) is .Err(.Constraint)
+            st.clear_bindings()?
+            let _ = db.exec("SAVEPOINT s")?
+            for i in 2..6 {
+                assert st.step(mut db)? == .Row && test_integer(st, 0)? == i.to_i64()
+                assert test_integer(st, 1)? == 10 && test_integer(st, 2)? == 7
+            }
+            assert st.step(mut db)? == .Done
+            st.reset(mut db)?
+            assert connection_int(mut db, "SELECT sum(i) FROM t")? == 5
+            let _ = db.exec("ROLLBACK TO s; RELEASE s; UPDATE OR REPLACE t SET u=u+10")?
+            assert connection_int(mut db, "SELECT sum(i) FROM t")? == 4
+            assert connection_int(mut db, "SELECT sum(u) FROM t")? == 60
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+    }
+}
+
+test "UPDATE OR REPLACE deletes every distinct victim, including nested actions" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;
+            CREATE TABLE t(i INTEGER PRIMARY KEY,u TEXT COLLATE NOCASE UNIQUE,k INT UNIQUE);
+            CREATE TABLE c(r INT REFERENCES t ON DELETE CASCADE ON UPDATE CASCADE);
+            CREATE TABLE d(i); CREATE TABLE x(u);
+            INSERT INTO t VALUES(1,'a',1),(2,'b',2),(3,'c',3),(4,'d',4);
+            INSERT INTO c VALUES(1),(2),(3),(4);
+            CREATE TRIGGER audit AFTER DELETE ON t BEGIN INSERT INTO d VALUES(OLD.i); END;
+            CREATE TRIGGER fire AFTER INSERT ON x BEGIN
+              UPDATE OR REPLACE t SET i=2,u=NEW.u,k=4 WHERE i=1;
+            END")?
+        let _ = db.exec("INSERT OR IGNORE INTO x VALUES('C')")?
+        assert connection_int(mut db, "SELECT count(*) FROM t")? == 4
+        let _ = db.exec("INSERT INTO x VALUES('C')")?
+        assert connection_int(mut db, "SELECT count(*) FROM t")? == 1
+        assert connection_int(mut db, "SELECT i FROM t WHERE u='c' AND k=4")? == 2
+        assert connection_int(mut db, "SELECT sum(r) FROM c")? == 2
+        assert connection_int(mut db, "SELECT sum(i) FROM d")? == 9
+    }
+}
+
+test "a REPLACE victim can cascade through its own table, roll back and reuse the statement" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;
+            CREATE TABLE t(i INTEGER PRIMARY KEY,u INT UNIQUE,p INT REFERENCES t ON DELETE CASCADE);
+            INSERT INTO t VALUES(1,10,NULL),(2,20,NULL),(3,30,2),(4,40,3);
+            CREATE TRIGGER u AFTER UPDATE OF p ON t BEGIN SELECT RAISE(ABORT,'unexpected'); END")?
+        let st = db.prepare("UPDATE OR REPLACE t SET u=?1 WHERE i=1 RETURNING i,u")?
+        let run = try {
+            let _ = db.exec("SAVEPOINT s")?
+            st.bind(1, .Int(20))?
+            assert st.step(mut db)? == .Row
+            assert test_integer(st, 0)? == 1 && test_integer(st, 1)? == 20
+            assert st.step(mut db)? == .Done
+            st.reset(mut db)?
+            assert connection_int(mut db, "SELECT sum(i) FROM t")? == 1
+            let _ = db.exec("ROLLBACK TO s; RELEASE s")?
+            assert connection_int(mut db, "SELECT sum(i) FROM t")? == 10
+            st.bind(1, .Int(99))?
+            assert st.step(mut db)? == .Row && test_integer(st, 1)? == 99
+            assert st.step(mut db)? == .Done
+            st.reset(mut db)?
+            assert connection_int(mut db, "SELECT sum(u) FROM t")? == 189
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+    }
+}
+
+test "a self cascade can remove the proposed UPDATE row before RETURNING" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON; CREATE TABLE t(i INTEGER PRIMARY KEY,u UNIQUE,p REFERENCES t ON DELETE CASCADE);
+            INSERT INTO t VALUES(2,20,NULL),(1,10,2),(3,30,2),(4,40,NULL)")?
+        let st = db.prepare("UPDATE OR REPLACE t SET u=20 WHERE i=1 RETURNING i")?
+        let run = try {
+            assert st.step(mut db)? == .Done
+            assert connection_int(mut db, "SELECT sum(i) FROM t")? == 4
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+    }
+}
+
+test "a recursive DELETE program reserves the UPDATE position even before WHEN" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;
+            CREATE TABLE t(i INTEGER PRIMARY KEY,u UNIQUE,p INT DEFAULT 4 REFERENCES t ON DELETE SET DEFAULT);
+            INSERT INTO t VALUES(1,10,NULL),(2,20,NULL),(3,30,2),(4,40,NULL);
+            CREATE TRIGGER d AFTER DELETE ON t WHEN OLD.i=9 BEGIN DELETE FROM t WHERE i=4; END")?
+        assert (try db.exec("UPDATE OR REPLACE t SET u=20 WHERE i=1")) is .Err(.Constraint)
+        assert connection_int(mut db, "SELECT sum(i) FROM t")? == 10
+        assert connection_int(mut db, "SELECT p FROM t WHERE i=3")? == 2
+        let _ = db.exec("PRAGMA recursive_triggers=OFF; UPDATE OR REPLACE t SET u=20 WHERE i=1")?
+        assert connection_int(mut db, "SELECT p FROM t WHERE i=3")? == 4
+        assert connection_int(mut db, "SELECT sum(i) FROM t")? == 8
+    }
+}
+
+test "REPLACE never chases a new conflict on an already arbitrated key" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA recursive_triggers=ON; CREATE TABLE t(i INTEGER PRIMARY KEY,u UNIQUE);
+            INSERT INTO t VALUES(1,1),(2,2),(3,3);
+            CREATE TRIGGER d AFTER DELETE ON t WHEN OLD.i=2 BEGIN INSERT INTO t VALUES(5,2); END")?
+        assert (try db.exec("INSERT OR REPLACE INTO t VALUES(1,2)")) is .Err(.Constraint)
+        assert (try db.exec("UPDATE OR REPLACE t SET u=2 WHERE i=1")) is .Err(.Constraint)
+        let _ = db.exec("DROP TRIGGER d; CREATE TRIGGER d AFTER DELETE ON t BEGIN DELETE FROM t WHERE i=3; END")?
+        assert (try db.exec("UPDATE OR REPLACE t SET u=2 WHERE i=1")) is .Err(.Constraint)
+        assert connection_int(mut db, "SELECT sum(i) FROM t")? == 6
+        let _ = db.exec("PRAGMA recursive_triggers=OFF; UPDATE OR REPLACE t SET u=2 WHERE i=1")?
+        assert connection_int(mut db, "SELECT sum(i) FROM t")? == 4
+    }
+}
+
+test "UPDATE OR REPLACE cannot consume a missing or misdirected victim" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        for missing in [false, true] {
+            let tmp = std.r#test.TempDir.with_prefix("update-victim")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.r#test.TempDir.path(tmp)
+            assert mt_run(dir, "CREATE TABLE t(id INTEGER PRIMARY KEY,k INT UNIQUE); INSERT INTO t VALUES(1,10),(2,20),(3,30)")? == ""
+            if missing { mt_break(dir, 10, 1, .None)? } else { mt_break(dir, 10, 1, .Some((10, 2)))? }
+            assert mt_fails(dir, "UPDATE OR REPLACE t SET id=2,k=10 WHERE id=3 RETURNING id")? is .Corrupt
+            assert ss_t_out(dir)? == 0
+            assert mt_run(dir, "SELECT id,k FROM t ORDER BY id")? == "1\t10\n2\t20\n3\t30\n"
+        }
+    }
+}
+
+test "NOT NULL decisions precede ordinary STRICT checks regardless of column order" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        for cols in ["a INT,b INT NOT NULL", "b INT NOT NULL,a INT"] {
+            let _ = db.exec("CREATE TABLE t($cols) STRICT; INSERT INTO t(a,b) VALUES(1,1)")?
+            let _ = db.exec("INSERT OR IGNORE INTO t(a,b) VALUES(2,2),('bad',NULL)")?
+            assert statement_run(mut db, "UPDATE OR IGNORE t SET a='bad',b=NULL RETURNING a")? == .Done
+            assert connection_int(mut db, "SELECT sum(a) FROM t")? == 3
+            let _ = db.exec("BEGIN")?
+            assert (try db.exec("INSERT OR FAIL INTO t(a,b) VALUES(3,3),('bad',NULL)")) is .Err(.Constraint)
+            assert connection_int(mut db, "SELECT sum(a) FROM t")? == 6
+            assert (try db.exec("UPDATE OR ROLLBACK t SET a='bad',b=NULL")) is .Err(.Constraint)
+            assert (try db.exec("COMMIT")) is .Err(.Transaction)
+            assert connection_int(mut db, "SELECT sum(a) FROM t")? == 3
+            assert (try db.exec("INSERT OR IGNORE INTO t(a,b) VALUES('bad',1)")) is .Err(.Constraint)
+            let _ = db.exec("DROP TABLE t")?
+        }
+    }
+}
+
+test "a matching BEFORE program needs a typed NEW row even if its WHEN never fires" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(b INT NOT NULL,a INT,c INT) STRICT; INSERT INTO t VALUES(1,2,3);
+            CREATE TRIGGER ins BEFORE INSERT ON t BEGIN SELECT RAISE(IGNORE); END;
+            CREATE TRIGGER upd BEFORE UPDATE OF c ON t WHEN 0 BEGIN SELECT NEW.c; END")?
+        let _ = db.exec("BEGIN; UPDATE OR IGNORE t SET a='bad',b=NULL")?
+        assert (try db.exec("INSERT INTO t VALUES(1,'bad',3)")) is .Err(.Constraint)
+        assert (try db.exec("UPDATE OR ROLLBACK t SET b=NULL,c='bad'")) is .Err(.Constraint)
+        let _ = db.exec("COMMIT")?
+        assert connection_int(mut db, "SELECT sum(c) FROM t")? == 3
+    }
+}

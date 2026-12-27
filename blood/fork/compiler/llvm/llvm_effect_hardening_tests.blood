@@ -1,0 +1,543 @@
+/// Regression tests for LLVM effect-summary hardening in `compiler/llvm/body/effects.blood`:
+/// `OwnershipOp` agreement, retaining `Copy` rejection, `Take` bounds/monotonicity, one-pass
+/// call-boundary validation (writable `ParamAbi`, thin-view second-hop peels, pointer-carrying
+/// `ByValue` shapes, and bounds-checked slice queries), and derived `Eq` on `BirPlace`.
+namespace compiler
+
+/// Whether a synthetic test register is marked borrowed in `FnOwnership`.
+@derive(Copy)
+priv enum RegBorrowMode { Owned, Borrowed }
+
+/// Shared fixture builder for effect-summary hardening tests.
+priv struct EffectFixture {}
+
+/// Builds a counted unit-returning function whose slot borrow flags follow `ParamBorrow` /
+/// `ParamInout`. An empty `reg_borrows` marks every register owned.
+priv fn EffectFixture.build_fn(
+    def: u32, params: Vec<BirParam>, slots: Vec<BirSlot>, reg_types: Vec<u32>,
+    reg_borrows: Vec<RegBorrowMode>, insts: Vec<BirInst>,
+) -> BirFunction {
+    let slot_flags: Vec<RcFlags> = Vec.new()
+    for s in slots {
+        let is_ref = s.kind is .ParamBorrow | .ParamInout
+        slot_flags.push(RcFlags { borrowed: is_ref, needs_zero: false })
+    }
+    let reg_flags: Vec<RcFlags> = Vec.new()
+    for i in 0..reg_types.len() {
+        let borrowed = i < reg_borrows.len() && reg_borrows[i] is .Borrowed
+        reg_flags.push(RcFlags { borrowed, needs_zero: false })
+    }
+    let own = FnOwnership { slots: slot_flags, regs: reg_flags, blocks: [] }
+    let blk = quiet_block(0, insts, .Return { value: 0, origin: .None })
+    BirFunction {
+        counted: .Some(own),
+        def, always_inline: false, budget: .None, overflow: .None,
+        params: params.clone(), return_type: 0, slots: slots.clone(),
+        reg_types: reg_types.clone(), blocks: [blk],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+    }
+}
+
+/// Module type table:
+/// 0=Unit, 1=u64, 2=str, 3=[u64; 4], 4=CellStruct(@interior_mut {v:u64}),
+/// 5=MissingStruct(def 99), 6=[u64], 7=view u64, 8=mut [u64], 9=view (view u64),
+/// 10=Mut(999), 11=buf<u64>, 12=view [u64].
+priv fn EffectFixture.module_with(funcs: Vec<BirFunctionEntry>) -> BirModule {
+    let m = empty_module()
+    m.refs = [tcallee(0x7200), tcallee(0x7201), tcallee(0x7202), tcallee(0x7203)]
+    m.types = [
+        .Unit,
+        ty_scalar(.U64),
+        .Str,
+        .Array { elem: 1, len: 4 },
+        .Struct { def: 4 },
+        .Struct { def: 99 },
+        .Slice { elem: 1 },
+        .View { elem: 1 },
+        .Mut { elem: 6 },
+        .View { elem: 7 },
+        .Mut { elem: 999 },
+        .Buf { elem: 1 },
+        .View { elem: 6 },
+    ]
+    m.structs = [
+        BirStructDef {
+            def: 4,
+            fields: [BirField { name: "v", ty: 1 }],
+            field_ranges: [.None],
+            interior_mut: true,
+        },
+    ]
+    m.names = [BirName { def: 0, name: "effect.probe" }]
+    m.functions = funcs.clone()
+    m
+}
+
+priv fn EffectFixture.summary(m: BirModule) -> FnEffect {
+    let f = m.functions[0].function
+    let own = f.counted.clone() ?? FnOwnership { regs: [], slots: [], blocks: [] }
+    let memo = emit_memo(m)
+    let abi = for_function(m, mut memo.abi, f)
+    fn_effect_summary(m, mut memo, f, abi, own, .Checked, .Off)
+}
+
+priv fn EffectFixture.inst_memory(
+    params: Vec<BirParam>, slots: Vec<BirSlot>, reg_types: Vec<u32>,
+    reg_borrows: Vec<RegBorrowMode>, insts: Vec<BirInst>,
+) -> FnMemory {
+    let f = EffectFixture.build_fn(0, params, slots, reg_types, reg_borrows, insts)
+    let m = EffectFixture.module_with([BirFunctionEntry { def: 0, function: f }])
+    EffectFixture.summary(m).memory
+}
+
+priv fn EffectFixture.unit(dst: u32) -> BirInst {
+    quiet_inst(.Const { dst, value: .Unit })
+}
+
+priv fn EffectFixture.u64_val(dst: u32, bits: u64) -> BirInst {
+    quiet_inst(.Const { dst, value: .Scalar { scalar: .U64, bits } })
+}
+
+priv fn EffectFixture.with_own(op: BirOp, ownership: Option<OwnershipOp>) -> BirInst {
+    BirInst {
+        origin: .None, op: op.clone(), ownership: ownership.clone(), body_start: 0, body_len: 0,
+    }
+}
+
+test "derived Eq distinguishes Bounds, BirProj, and BirPlace values" {
+    let b1 = Bounds.IndexMax { max: 1 }
+    let b2 = Bounds.IndexMax { max: 2 }
+    assert b1 == Bounds.IndexMax { max: 1 }
+    assert b1 != b2
+    assert Bounds.Proved != Bounds.Checked
+    let p1 = BirPlace { root: 0, projections: [.Index { index: 1, elem_ty: 1, bounds: b1 }] }
+    let p2 = BirPlace { root: 0, projections: [.Index { index: 1, elem_ty: 1, bounds: b2 }] }
+    let p3 = BirPlace { root: 1, projections: [] }
+    assert p1 == p1
+    assert p1 != p2
+    assert p1 != p3
+    assert BirProj.Deref { elem_ty: 1, mutable: false } != .Deref { elem_ty: 1, mutable: true }
+}
+
+test "effect summary checks OwnershipOp agreement and rejects retaining Copy" {
+    let p0 = BirPlace { root: 0, projections: [] }
+    let p1 = BirPlace { root: 1, projections: [] }
+    let str_params: Vec<BirParam> = [BirParam { name: "s", slot: 0, ty: 2, convention: .Read }]
+    let str_slots: Vec<BirSlot> = [BirSlot { id: 0, name: "s", ty: 2, kind: .ParamBorrow }]
+    let str_borrows: Vec<RegBorrowMode> = [.Owned, .Borrowed]
+
+    // `Copy` into a borrowed `str` register still triggers `glue_retain` -> `Impure`.
+    let copy_str = EffectFixture.with_own(
+        .LoadPlace { dst: 1, place: p0.clone() },
+        .Some(.Copy { dst: 1, access: .Root { at: p0.clone() } }),
+    )
+    let read_str = EffectFixture.with_own(
+        .LoadPlace { dst: 1, place: p0.clone() },
+        .Some(.Read { dst: 1, access: .Root { at: p0.clone() }, loan: 0 }),
+    )
+    assert EffectFixture.inst_memory(
+        str_params, str_slots, [0, 2], str_borrows, [EffectFixture.unit(0), copy_str],
+    ) is .Impure
+    assert EffectFixture.inst_memory(
+        str_params, str_slots, [0, 2], str_borrows, [EffectFixture.unit(0), read_str],
+    ) is .ArgRead
+
+    // Plain `u64` `Copy` stays `ArgRead`, while mismatched `Read`/`Copy`/`Take` stay `Impure`.
+    let loc_slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "a", ty: 1, kind: .Local },
+        BirSlot { id: 1, name: "b", ty: 1, kind: .Local },
+    ]
+    let ok_copy = EffectFixture.with_own(
+        .LoadPlace { dst: 1, place: p0.clone() },
+        .Some(.Copy { dst: 1, access: .Root { at: p0.clone() } }),
+    )
+    let bad_read_root = EffectFixture.with_own(
+        .LoadPlace { dst: 1, place: p0.clone() },
+        .Some(.Read { dst: 1, access: .Root { at: p1.clone() }, loan: 0 }),
+    )
+    let bad_copy_dst = EffectFixture.with_own(
+        .LoadPlace { dst: 1, place: p0.clone() },
+        .Some(.Copy { dst: 0, access: .Root { at: p0.clone() } }),
+    )
+    let bad_take_root = EffectFixture.with_own(
+        .LoadPlace { dst: 1, place: p0.clone() },
+        .Some(.Take { dst: 1, access: .Root { at: p1.clone() } }),
+    )
+    assert EffectFixture.inst_memory([], loc_slots, [0, 1], [], [EffectFixture.unit(0), ok_copy])
+        is .ArgRead
+    assert EffectFixture.inst_memory(
+        [], loc_slots, [0, 1], [], [EffectFixture.unit(0), bad_read_root],
+    ) is .Impure
+    assert EffectFixture.inst_memory(
+        [], loc_slots, [0, 1], [], [EffectFixture.unit(0), bad_copy_dst],
+    ) is .Impure
+    assert EffectFixture.inst_memory(
+        [], loc_slots, [0, 1], [], [EffectFixture.unit(0), bad_take_root],
+    ) is .Impure
+
+    // Local `StorePlace` requires matching `Fill`/`Replace` and plain resolved types on both sides.
+    let ok_fill = EffectFixture.with_own(
+        .StorePlace { place: p0.clone(), src: 1 },
+        .Some(.Fill { access: .Root { at: p0.clone() }, src: .Consume { reg: 1 } }),
+    )
+    let bad_fill_slot = EffectFixture.with_own(
+        .StorePlace { place: p0.clone(), src: 1 },
+        .Some(.Fill { access: .Root { at: p1.clone() }, src: .Consume { reg: 1 } }),
+    )
+    let bad_fill_reg = EffectFixture.with_own(
+        .StorePlace { place: p0.clone(), src: 1 },
+        .Some(.Fill { access: .Root { at: p0.clone() }, src: .Consume { reg: 0 } }),
+    )
+    let bad_store_drop = EffectFixture.with_own(
+        .StorePlace { place: p0.clone(), src: 1 },
+        .Some(.Drop { access: .Root { at: p0.clone() }, flag: .None, reuse: .None }),
+    )
+    assert EffectFixture.inst_memory(
+        [], loc_slots, [0, 1], [], [EffectFixture.unit(0), EffectFixture.u64_val(1, 7), ok_fill],
+    ) is .ArgRead
+    for bad in [bad_fill_slot, bad_fill_reg, bad_store_drop] {
+        let insts: Vec<BirInst> = [
+            EffectFixture.unit(0), EffectFixture.u64_val(1, 7), bad.clone(),
+        ]
+        assert EffectFixture.inst_memory([], loc_slots, [0, 1], [], insts) is .Impure
+    }
+
+    let unk_slots: Vec<BirSlot> = [BirSlot { id: 0, name: "u", ty: 5, kind: .Local }]
+    assert EffectFixture.inst_memory(
+        [], unk_slots, [0, 1], [],
+        [EffectFixture.unit(0), quiet_inst(.StorePlace { place: p0.clone(), src: 1 })],
+    ) is .Impure
+    assert EffectFixture.inst_memory(
+        [], loc_slots, [0, 5], [],
+        [EffectFixture.unit(0), quiet_inst(.StorePlace { place: p0.clone(), src: 1 })],
+    ) is .Impure
+
+    // `Option.Some` ownership row on `Const` or `Call` stays `Impure`.
+    let bad_const = EffectFixture.with_own(
+        .Const { dst: 1, value: .Unit },
+        .Some(.End { loan: 0 }),
+    )
+    assert EffectFixture.inst_memory(
+        [], loc_slots, [0, 0], [], [EffectFixture.unit(0), bad_const],
+    ) is .Impure
+    let callee_none = EffectFixture.build_fn(1, [], [], [0], [], [EffectFixture.unit(0)])
+    let bad_call = EffectFixture.with_own(
+        .Call { dst: 0, callee: 1, args: [] },
+        .Some(.End { loan: 0 }),
+    )
+    let caller_bad_call = EffectFixture.build_fn(0, [], [], [0], [], [bad_call])
+    let m_call = EffectFixture.module_with([
+        BirFunctionEntry { def: 0, function: caller_bad_call },
+        BirFunctionEntry { def: 1, function: callee_none },
+    ])
+    assert EffectFixture.summary(m_call).memory is .Impure
+
+    // `.Reads` short-circuit parity: `StrLen` followed by `LoadPlace` stays `Reads`.
+    let s_read = quiet_inst(.LoadPlace { dst: 1, place: p0.clone() })
+    let s_len = quiet_inst(.StrLen { dst: 2, src: 1 })
+    assert EffectFixture.inst_memory(
+        str_params, str_slots, [0, 2, 1],
+        [RegBorrowMode.Owned, RegBorrowMode.Borrowed, RegBorrowMode.Owned],
+        [EffectFixture.unit(0), s_len, s_read],
+    ) is .Reads
+}
+
+test "LoadPlace Take enforces ownership.slots bounds and is monotonic on non-zeroing moves" {
+    let p0 = BirPlace { root: 0, projections: [] }
+    let take_own = Option<OwnershipOp>.Some(.Take { dst: 1, access: .Root { at: p0.clone() } })
+    let load_op = BirOp.LoadPlace { dst: 1, place: p0.clone() }
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+
+    // Unborrowed `ParamBorrow` and `ParamInout` with `needs_zero: true` stay `Impure`.
+    for kind in [BirSlotKind.ParamBorrow, BirSlotKind.ParamInout] {
+        let conv = if kind is .ParamBorrow { ParamConvention.Read } else { ParamConvention.Inout }
+        let f = EffectFixture.build_fn(
+            0, [BirParam { name: "x", slot: 0, ty: 1, convention: conv }],
+            [BirSlot { id: 0, name: "x", ty: 1, kind }], [0, 1], [], [EffectFixture.unit(0)],
+        )
+        let own = FnOwnership {
+            slots: [RcFlags { borrowed: false, needs_zero: true }],
+            regs: Vec.filled(2, no_rc),
+            blocks: [],
+        }
+        let m = EffectFixture.module_with([BirFunctionEntry { def: 0, function: f.clone() }])
+        let memo = emit_memo(m)
+        let abi = for_function(m, mut memo.abi, f)
+        let seen: Vec<u32> = Vec.new()
+        assert op_memory_class(
+            m, mut memo, f, abi, own, .Checked, .Off, load_op, take_own, mut seen,
+        ) is .Impure
+    }
+
+    // `AggregateByMovePtr`: `needs_zero: true` is `Impure`, `needs_zero: false` stays `Reads`.
+    let mv_f = EffectFixture.build_fn(
+        0, [BirParam { name: "a", slot: 0, ty: 3, convention: .Move }],
+        [BirSlot { id: 0, name: "a", ty: 3, kind: .ParamValue }], [0, 3], [],
+        [EffectFixture.unit(0)],
+    )
+    let mv_m = EffectFixture.module_with([BirFunctionEntry { def: 0, function: mv_f.clone() }])
+    let mv_memo = emit_memo(mv_m)
+    let mv_abi = for_function(mv_m, mut mv_memo.abi, mv_f)
+    assert mv_abi.params[0] is .AggregateByMovePtr
+    let own_zero = FnOwnership {
+        slots: [RcFlags { borrowed: false, needs_zero: true }],
+        regs: Vec.filled(2, no_rc),
+        blocks: [],
+    }
+    let own_plain = FnOwnership {
+        slots: [RcFlags { borrowed: false, needs_zero: false }],
+        regs: Vec.filled(2, no_rc),
+        blocks: [],
+    }
+    let own_short = FnOwnership { slots: [], regs: Vec.filled(2, no_rc), blocks: [] }
+    let seen0: Vec<u32> = Vec.new()
+    assert op_memory_class(
+        mv_m, mut mv_memo, mv_f, mv_abi, own_zero, .Checked, .Off, load_op, take_own, mut seen0,
+    ) is .Impure
+    let seen1: Vec<u32> = Vec.new()
+    assert op_memory_class(
+        mv_m, mut mv_memo, mv_f, mv_abi, own_plain, .Checked, .Off, load_op, take_own, mut seen1,
+    ) is .Reads
+    let seen2: Vec<u32> = Vec.new()
+    assert op_memory_class(
+        mv_m, mut mv_memo, mv_f, mv_abi, own_short, .Checked, .Off, load_op, take_own, mut seen2,
+    ) is .Impure
+}
+
+test "one-pass call proof blocks writable ParamAbi, second-hop peels, and OOB types" {
+    let p0 = BirPlace { root: 0, projections: [] }
+
+    // `writable_slice_elem` returns `.None` on OOB indices; `is_slice_or_invalid_ty` fails closed.
+    let probe_m = EffectFixture.module_with([])
+    assert writable_slice_elem(probe_m, 999) is .None
+    assert writable_slice_elem(probe_m, 10) is .None
+    assert writable_slice_elem(probe_m, 6) == .Some(1)
+    assert writable_slice_elem(probe_m, 8) == .Some(1)
+    assert is_slice_or_invalid_ty(probe_m, 999)
+    assert is_slice_or_invalid_ty(probe_m, 10)
+    assert is_slice_or_invalid_ty(probe_m, 6)
+    assert !is_slice_or_invalid_ty(probe_m, 1)
+
+    // `param_abi_is_writable` and `by_value_param_safe_for_argmem` direct contracts.
+    assert !param_abi_is_writable(.Scalar { value: .Bool })
+    assert !param_abi_is_writable(.Coerced)
+    assert !param_abi_is_writable(.RefPtr { align: 8, access: .Read })
+    assert !param_abi_is_writable(.UnpackedSlice { elem_align: 8, access: .Read })
+    assert param_abi_is_writable(.RefPtr { align: 8, access: .ExclusiveMut })
+    assert param_abi_is_writable(.RefPtr { align: 8, access: .SharedInteriorMut })
+    assert param_abi_is_writable(.UnpackedSlice { elem_align: 8, access: .ReadInteriorMut })
+    assert param_abi_is_writable(.AggregateByMovePtr { size: 32, align: 8, alias: .NoAlias })
+    assert param_abi_is_writable(.AggregateByMovePtr { size: 32, align: 8, alias: .Shared })
+
+    assert by_value_param_safe_for_argmem(.Scalar { value: .Bool })
+    assert by_value_param_safe_for_argmem(.Scalar { value: .Scalar { scalar: .U64 } })
+    assert by_value_param_safe_for_argmem(.Scalar { value: .Words { lanes: [.Int] } })
+    assert by_value_param_safe_for_argmem(.Coerced)
+    assert by_value_param_safe_for_argmem(.RefPtr { align: 8, access: .Read })
+    for unsafe_pa in [
+        ParamAbi.Scalar { value: .Pointer },
+        ParamAbi.Scalar { value: .Slice },
+        ParamAbi.Scalar { value: .Function },
+        ParamAbi.Scalar { value: .Handle },
+        ParamAbi.Scalar { value: .Str32 },
+        ParamAbi.RefPtr { align: 8, access: .SharedInteriorMut },
+        ParamAbi.RefPtr { align: 8, access: .ExclusiveMut },
+        ParamAbi.UnpackedSlice { elem_align: 8, access: .Read },
+        ParamAbi.AggregateByMovePtr { size: 32, align: 8, alias: .NoAlias },
+    ] {
+        assert !by_value_param_safe_for_argmem(unsafe_pa)
+    }
+
+    // `ByValue` `Read` and `ByPlace` `Read` against a `FnMemory.None` stub with writable `ParamAbi`
+    // (or missing param entry) stay `Impure`, exercising the guard directly.
+    let noop_mut = EffectFixture.build_fn(
+        1, [BirParam { name: "x", slot: 0, ty: 1, convention: .Inout }],
+        [BirSlot { id: 0, name: "x", ty: 1, kind: .ParamInout }], [0], [], [EffectFixture.unit(0)],
+    )
+    let noop_cell = EffectFixture.build_fn(
+        2, [BirParam { name: "c", slot: 0, ty: 4, convention: .Read }],
+        [BirSlot { id: 0, name: "c", ty: 4, kind: .ParamBorrow }], [0], [], [EffectFixture.unit(0)],
+    )
+    let noop_empty = EffectFixture.build_fn(3, [], [], [0], [], [EffectFixture.unit(0)])
+    let noop_move = EffectFixture.build_fn(
+        1, [BirParam { name: "a", slot: 0, ty: 3, convention: .Move }],
+        [BirSlot { id: 0, name: "a", ty: 3, kind: .ParamValue }], [0], [], [EffectFixture.unit(0)],
+    )
+    let buf_elem = BirPlace {
+        root: 0,
+        projections: [.Index { index: 0, elem_ty: 1, bounds: .Proved }],
+    }
+    let noop_read = EffectFixture.build_fn(
+        1, [BirParam { name: "x", slot: 0, ty: 1, convention: .Read }],
+        [BirSlot { id: 0, name: "x", ty: 1, kind: .ParamBorrow }], [0], [], [EffectFixture.unit(0)],
+    )
+    let ok_place_caller = EffectFixture.build_fn(
+        0, [BirParam { name: "b", slot: 0, ty: 11, convention: .Read }],
+        [BirSlot { id: 0, name: "b", ty: 11, kind: .ParamBorrow }], [0], [], [
+            quiet_inst(.Call {
+                dst: 0, callee: 1, args: [.ByPlace { place: buf_elem.clone(), convention: .Read }],
+            }),
+        ],
+    )
+    let m_ok_place = EffectFixture.module_with([
+        BirFunctionEntry { def: 0, function: ok_place_caller },
+        BirFunctionEntry { def: 1, function: noop_read },
+    ])
+    m_ok_place.functions[1].function.counted = .None
+    m_ok_place.callee_effects.insert(1, FnEffect { memory: .None, willreturn: true })
+    assert EffectFixture.summary(m_ok_place).memory is .Reads
+    for stub in [noop_mut, noop_cell, noop_empty, noop_move] {
+        let sdef = stub.def
+        let c_val = EffectFixture.build_fn(
+            0, [], [], [0, 1], [], [
+                EffectFixture.unit(0),
+                EffectFixture.u64_val(1, 0),
+                quiet_inst(.Call {
+                    dst: 0, callee: sdef, args: [.ByValue { reg: 1, convention: .Read }],
+                }),
+            ],
+        )
+        let c_place = EffectFixture.build_fn(
+            0, [BirParam { name: "b", slot: 0, ty: 11, convention: .Read }],
+            [BirSlot { id: 0, name: "b", ty: 11, kind: .ParamBorrow }], [0], [], [
+                quiet_inst(.Call {
+                    dst: 0, callee: sdef,
+                    args: [.ByPlace { place: buf_elem.clone(), convention: .Read }],
+                }),
+            ],
+        )
+        for caller in [c_val, c_place] {
+            let m = EffectFixture.module_with([
+                BirFunctionEntry { def: 0, function: caller.clone() },
+                BirFunctionEntry { def: sdef, function: stub.clone() },
+            ])
+            m.functions[1].function.counted = .None
+            m.callee_effects.insert(sdef, FnEffect { memory: .None, willreturn: true })
+            assert EffectFixture.summary(m).memory is .Impure
+        }
+    }
+
+    // `ByValue` `Read` with out-of-range `callee.params[0].ty` fails closed to `Impure`.
+    let oob_stub = EffectFixture.build_fn(
+        1, [BirParam { name: "x", slot: 0, ty: 1, convention: .Read }],
+        [BirSlot { id: 0, name: "x", ty: 1, kind: .ParamValue }], [0], [], [EffectFixture.unit(0)],
+    )
+    let oob_caller = EffectFixture.build_fn(
+        0, [], [], [0, 1], [], [
+            EffectFixture.unit(0),
+            EffectFixture.u64_val(1, 0),
+            quiet_inst(.Call { dst: 0, callee: 1, args: [.ByValue { reg: 1, convention: .Read }] }),
+        ],
+    )
+    let m_oob = EffectFixture.module_with([
+        BirFunctionEntry { def: 0, function: oob_caller },
+        BirFunctionEntry { def: 1, function: oob_stub },
+    ])
+    let memo_oob = emit_memo(m_oob)
+    let _ = callee_abi(m_oob, mut memo_oob.abi, 1, m_oob.functions[1].function)
+    m_oob.functions[1].function.params[0].ty = 999
+    let seen_oob: Vec<u32> = Vec.new()
+    assert call_memory_class(
+        m_oob, mut memo_oob, m_oob.functions[0].function, .Checked, .Off, 1,
+        [.ByValue { reg: 1, convention: .Read }], mut seen_oob,
+    ) is .Impure
+
+    // Uncached `Move` callee with OOB `params[0].ty` fails closed without trapping in `callee_abi`.
+    let oob_mv = EffectFixture.build_fn(
+        1, [BirParam { name: "x", slot: 0, ty: 999, convention: .Move }],
+        [BirSlot { id: 0, name: "x", ty: 999, kind: .ParamValue }], [0], [],
+        [EffectFixture.unit(0)],
+    )
+    let oob_mv_caller = EffectFixture.build_fn(
+        0, [], [], [0, 1], [], [
+            EffectFixture.unit(0),
+            EffectFixture.u64_val(1, 0),
+            quiet_inst(.Call { dst: 0, callee: 1, args: [.ByValue { reg: 1, convention: .Read }] }),
+        ],
+    )
+    let m_oob_mv = EffectFixture.module_with([
+        BirFunctionEntry { def: 0, function: oob_mv_caller },
+        BirFunctionEntry { def: 1, function: oob_mv },
+    ])
+    assert EffectFixture.summary(m_oob_mv).memory is .Impure
+    let oob_ret = EffectFixture.build_fn(1, [], [], [0], [], [EffectFixture.unit(0)])
+    oob_ret.return_type = 999
+    let oob_ret_caller = EffectFixture.build_fn(
+        0, [], [], [0], [], [quiet_inst(.Call { dst: 0, callee: 1, args: [] })],
+    )
+    let m_oob_ret = EffectFixture.module_with([
+        BirFunctionEntry { def: 0, function: oob_ret_caller },
+        BirFunctionEntry { def: 1, function: oob_ret },
+    ])
+    assert EffectFixture.summary(m_oob_ret).memory is .Impure
+
+    // `ByValue` `Read` of `[u64]` to a `mut [u64]` callee stays `Impure`.
+    let sl_caller = EffectFixture.build_fn(
+        0, [], [], [0, 6], [], [
+            quiet_inst(.Call { dst: 0, callee: 1, args: [.ByValue { reg: 1, convention: .Read }] }),
+        ],
+    )
+    let sl_stub = EffectFixture.build_fn(
+        1, [BirParam { name: "s", slot: 0, ty: 8, convention: .Read }],
+        [BirSlot { id: 0, name: "s", ty: 8, kind: .ParamBorrow }], [0], [], [EffectFixture.unit(0)],
+    )
+    let m_sl = EffectFixture.module_with([
+        BirFunctionEntry { def: 0, function: sl_caller },
+        BirFunctionEntry { def: 1, function: sl_stub },
+    ])
+    m_sl.functions[1].function.counted = .None
+    m_sl.callee_effects.insert(1, FnEffect { memory: .None, willreturn: true })
+    assert EffectFixture.summary(m_sl).memory is .Impure
+
+    // Second-hop thin-view peel (`view (view u64)` -> `view u64`): `ArgRead` callee demotes to
+    // `Reads`, while `None` callee stays `ArgRead` (symmetric between `fn_memory_class` and
+    // `call_memory_class`).
+    let vv_caller = EffectFixture.build_fn(
+        0, [BirParam { name: "vv", slot: 0, ty: 9, convention: .Read }],
+        [BirSlot { id: 0, name: "vv", ty: 9, kind: .ParamBorrow }], [0, 9], [], [
+            quiet_inst(.LoadPlace { dst: 1, place: p0.clone() }),
+            quiet_inst(.Call { dst: 0, callee: 1, args: [.ByValue { reg: 1, convention: .Read }] }),
+        ],
+    )
+    let v_callee = EffectFixture.build_fn(
+        1, [BirParam { name: "v", slot: 0, ty: 7, convention: .Read }],
+        [BirSlot { id: 0, name: "v", ty: 7, kind: .ParamBorrow }], [0], [], [EffectFixture.unit(0)],
+    )
+    for callee_mem in [FnMemory.ArgRead, FnMemory.None] {
+        let m_vv = EffectFixture.module_with([
+            BirFunctionEntry { def: 0, function: vv_caller.clone() },
+            BirFunctionEntry { def: 1, function: v_callee.clone() },
+        ])
+        m_vv.functions[1].function.counted = .None
+        m_vv.callee_effects.insert(1, FnEffect { memory: callee_mem, willreturn: true })
+        let want = if callee_mem is .ArgRead { FnMemory.Reads } else { FnMemory.ArgRead }
+        assert EffectFixture.summary(m_vv).memory == want
+        let memo_vv = emit_memo(m_vv)
+        let seen_vv: Vec<u32> = Vec.new()
+        assert call_memory_class(
+            m_vv, mut memo_vv, vv_caller, .Checked, .Off, 1,
+            [.ByValue { reg: 1, convention: .Read }], mut seen_vv,
+        ) == want
+    }
+
+    // Passing `view [u64]` (`UnpackedSlice`) `ByValue` to an `ArgRead` callee demotes to `Reads`.
+    let vs_caller = EffectFixture.build_fn(
+        0, [BirParam { name: "xs", slot: 0, ty: 12, convention: .Read }],
+        [BirSlot { id: 0, name: "xs", ty: 12, kind: .ParamBorrow }], [0, 12], [], [
+            quiet_inst(.LoadPlace { dst: 1, place: p0 }),
+            quiet_inst(.Call { dst: 0, callee: 1, args: [.ByValue { reg: 1, convention: .Read }] }),
+        ],
+    )
+    let vs_callee = EffectFixture.build_fn(
+        1, [BirParam { name: "xs", slot: 0, ty: 12, convention: .Read }],
+        [BirSlot { id: 0, name: "xs", ty: 12, kind: .ParamBorrow }], [0], [],
+        [EffectFixture.unit(0)],
+    )
+    let m_vs = EffectFixture.module_with([
+        BirFunctionEntry { def: 0, function: vs_caller },
+        BirFunctionEntry { def: 1, function: vs_callee },
+    ])
+    m_vs.functions[1].function.counted = .None
+    m_vs.callee_effects.insert(1, FnEffect { memory: .ArgRead, willreturn: true })
+    assert EffectFixture.summary(m_vs).memory is .Reads
+}

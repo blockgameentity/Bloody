@@ -1,0 +1,1034 @@
+/// `wait_any`: block until the first of several [[WaitSource]]s one [[IoSlot]] minted is ready, a
+/// deadline passes, or the calling task scope is cancelled. It is the low-level primitive that
+/// `with_timeout`, `recv_timeout`, `race` and a typed `select` build on.
+///
+/// Waiter protocol. The slot's heap `claim` word is the waiter state: `0` is idle, and the first
+/// source to compare-and-set it `0 -> tag` wins, so exactly one source wins a round. The tag is
+/// [[WAIT_TAG_RECHECK]], [[WAIT_TAG_CANCEL]] or a source's [[wait_tag]]. Bit 0 is the cancel bit a scope adds
+/// through a futex wait node armed on the same word (`std.rt.cancel_wait_futex_node`). A send or
+/// close on a watched channel claims through the [[ChanWait]] receive-waiter hooks, and an
+/// [[InboxSignal]] claims through the inbox's own link, both claim-before-wake with a pin on the
+/// slot's shared `firing` word. With no descriptor in the list, the waiter parks on `claim` itself,
+/// so a claim that lands after the last readiness check changes the word the park compares and the
+/// wake is never lost. With descriptors the claim wakes the poller and the next scan chooses
+/// among all ready sources. Every terminal state unlinks every registration
+/// and waits for `firing == 0` before the round returns, so no firer can touch the slot's nodes,
+/// item slots or words once `wait_any` has returned.
+///
+/// All waiter state lives in the slot's heap blocks, never in a stack frame (apart from the cancel
+/// wait node, which `std.tasks`' trap unwind unlinks), so a trap that skips the teardown leaks
+/// those blocks instead of leaving a channel or inbox pointing into a dead frame. Inside an
+/// `@export` frame a round also links a [[MutexUnwindNode]] whose wake word is `claim` (its lock
+/// words are the slot's own private pair): the trap-unwind walk bumps `claim` off `0`, so a send
+/// or signal after the trap finds the waiter claimed and keeps its item or signal instead of
+/// handing it to the abandoned registration. An item a send had already moved into a channel
+/// source before the trap is leaked with the slot, like any other value the trapped frame owned.
+namespace std.sync;
+
+/// What a [[WaitSource]] watches.
+@derive(std.Eq, std.Show, Copy) pub enum WaitKind { Io, Timer, Inbox, Chan }
+
+/// A `Copy` handle to one source registered in an [[IoSlot]]: `kind:2 | slot:30 | gen:32`, with
+/// `gen` never `0`, so the all-zero handle ([[WaitSource.none]]) is never a live source. Removing
+/// a source bumps its row's generation, so a handle kept past [[IoSlot.remove]] never names the
+/// slot's next occupant: [[wait_any]] skips it and [[IoSlot.remove]] refuses it. A handle means
+/// something only to the slot that minted it (each slot seeds its generations differently, and a
+/// [[ChanSource]] is checked against its receiver before an item moves).
+@derive(std.Eq, Copy) pub struct WaitSource { priv raw: u64 }
+
+/// `WaitSource` kind bits and `IoRow.kind` codes.
+priv const WAIT_KIND_IO: u8 = 0u8;
+priv const WAIT_KIND_TIMER: u8 = 1u8;
+priv const WAIT_KIND_INBOX: u8 = 2u8;
+priv const WAIT_KIND_CHAN: u8 = 3u8;
+/// Rows one slot can hold: the 30-bit slot field.
+priv const WAIT_SLOT_LIMIT: u64 = 0x4000_0000u64;
+/// The longest source list one wait takes: every index still has a tag below `2^31`.
+priv const WAIT_SOURCES_MAX: u64 = 0x3FFF_FFF0u64;
+
+/// The `claim` word's tags. A source at index `i` claims `(i + WAIT_TAG_FIRST) << 1`.
+/// A deadline or mixed wake ends the round without selecting a source.
+priv const WAIT_TAG_RECHECK: u32 = 2
+priv const WAIT_TAG_CANCEL: u32 = 4u32;
+priv const WAIT_TAG_FIRST: u64 = 3u64;
+/// `IoSlot.core`: `claim: u32` at `+0`, `firing: u32` at `+4`, and the private lock pair a round's
+/// trap-unwind node names (`state: u32` at `+8`, `owner: u64` at `+16`; never locked, only
+/// poisoned by an unwind of a leaked slot).
+priv const WAIT_CORE_BYTES: u64 = 24u64;
+priv const WAIT_CORE_FIRING: u64 = 4u64;
+priv const WAIT_CORE_ULOCK: u64 = 8u64;
+priv const WAIT_CORE_UOWNER: u64 = 16u64;
+/// Backoff for unrelated ready descriptors and fallback for queues without a wake channel.
+priv const WAIT_IO_SLICE_NS: u64 = 1_000_000u64;
+/// The longest virtual-time nap under VM fibers before a timed waiter re-checks its claim (an
+/// untimed one parks on it).
+priv const WAIT_FIBER_SLICE_NS: u64 = 1_000_000u64;
+/// Recheck cancellation or a mixed claim even if its kernel wake failed.
+priv const WAIT_RECHECK_NS: u64 = 1_000_000_000
+
+/// Mixed claims only wake the next scan. During backoff they wake the claim word (cell 0).
+@derive(Copy) priv enum WaitMode { Direct, Mixed(u64) }
+
+/// How a wait round ended.
+@derive(Copy) priv enum WaitOutcome { Won { i: u32 }, NoWinner, Cancelled }
+
+/// Bound mode for [[wait_parked]] and [[wait_block]].
+@derive(Copy)
+priv enum WaitParkLimit {
+    /// Direct wait on `dl` and `scan.due`; an expiring timer claims its own source tag.
+    Direct,
+    /// Mixed-poll relative backoff of at most `max_ns`, folding every clock sample and completed
+    /// slice into `outer` (when `until` is set) and claiming `WAIT_TAG_RECHECK` so the caller's
+    /// next scan arbitrates all ready sources in list order.
+    Backoff { max_ns: u64, outer: WaitBudget },
+}
+
+/// Outer deadline budget carried by `l`, or a zero placeholder for `WaitParkLimit.Direct`.
+@inline
+priv fn WaitParkLimit.outer(l: WaitParkLimit) -> WaitBudget {
+    match l {
+        .Direct => wait_budget_start(0, 0),
+        .Backoff { outer, .. } => outer,
+    }
+}
+
+/// Result of [[wait_parked]]: decoded outcome, updated outer deadline budget (for
+/// `WaitParkLimit.Backoff`), and any completed native `park_point` slice not yet folded into
+/// `outer` (when a source claimed right after `park_point` returned with `claim == 0`).
+@derive(Copy)
+priv struct WaitPark {
+    priv outcome: WaitOutcome,
+    priv outer: WaitBudget,
+    priv pending_ns: u64,
+}
+
+/// Result of [[wait_mixed_poll]]: non-wake descriptor events, host-timeout nanoseconds served, and
+/// the pre-poll clock sample `observed_now` (`0` when untimed, unread, or unavailable).
+@derive(Copy)
+priv struct MixedPoll {
+    priv events: u64,
+    priv served_ns: u64,
+    priv observed_now: u64,
+}
+
+/// The handle that names no source.
+pub fn WaitSource.none() -> WaitSource { WaitSource { raw: 0u64 } }
+/// Whether `src` was minted by an [[IoSlot]] (it may since have been removed; the slot decides).
+pub fn WaitSource.is_valid(src: WaitSource) -> bool { src.raw != 0u64 }
+/// What `src` watches. The handle that names no source reads as `Io`; check [[WaitSource.is_valid]].
+pub fn WaitSource.kind(src: WaitSource) -> WaitKind {
+    let k = wait_source_kind(src);
+    if k == WAIT_KIND_IO { WaitKind.Io } else if k == WAIT_KIND_TIMER { WaitKind.Timer } else if k == WAIT_KIND_INBOX { WaitKind.Inbox } else { WaitKind.Chan }
+}
+
+priv fn wait_source_make(kind: u8, slot: u64, gen: u32) -> WaitSource {
+    WaitSource { raw: (gen.to_u64() << 32u64) | (slot << 2u64) | kind.to_u64() }
+}
+@inline priv fn wait_source_slot(src: WaitSource) -> u64 { (src.raw >> 2u64) & (WAIT_SLOT_LIMIT - 1u64) }
+@inline priv fn wait_source_gen(src: WaitSource) -> u32 { (src.raw >> 32u64).to_u32() }
+@inline priv fn wait_source_kind(src: WaitSource) -> u8 { (src.raw & 3u64).to_u8() }
+
+/// The clock [[wait_any]] deadlines and [[IoSlot.timer]] deadlines are read on: nanoseconds from an
+/// arbitrary fixed point (`std.rt.monotonic_ns`; the virtual clock `std.tasks.fiber_now` under VM
+/// fibers, where `std.u64.MAX` is a non-expiring sentinel and `std.u64.MAX - 1` is the largest
+/// finite deadline).
+pub fn wait_clock_ns() -> u64 { if chan_fibers_on() { std.tasks.fiber_now() } else { std.rt.monotonic_ns() } }
+
+@inline priv fn wait_tag(i: u64) -> u32 { ((i + WAIT_TAG_FIRST) << 1u64).to_u32() }
+
+/// Wins the waiter for `tag` (`claim: 0 -> tag`); fails once any source or the cancel bit got there first.
+@inline
+priv fn wait_claim(claim_a: u64, tag: u32) -> bool {
+    let (_, won) = std.rt.atomic_cas_at<u32>(claim_a, 0u32, tag, Ordering.SeqCst, Ordering.Acquire);
+    won
+}
+
+/// Waits until one of `sources` is ready, `deadline_ns` (on [[wait_clock_ns]]) passes, or the
+/// calling thread's task scope is cancelled, and answers the ready source's index in `sources`
+/// (`None` at the deadline).
+///
+/// - Ready before any wait: an already-due timer, an already-signalled inbox, a channel holding a
+///   handed-off item, with an item queued or closed, a descriptor readiness an earlier wait or poll
+///   saw and did not report, a source [[IoSlot.turn]] has queued but not yet emitted, or an elapsed
+///   deadline answer at once with no system call. The lowest index wins. A scope already cancelled
+///   fails [[std.tasks.Cancelled]] before anything else, and so does one cancelled before the wait
+///   takes a readiness or returns (a signal sent after the cancel stays pending; an item a send
+///   handed off stays held in its channel source).
+/// - Deadline against timers: a timer counts only if it falls due no later than the deadline, so
+///   a later timer never beats an earlier deadline however late the waiter is scheduled.
+/// - Readiness is level-triggered except where it is consumed: a won inbox signal is consumed
+///   (signals before the next wait coalesce into one); a due timer stays ready until it is moved
+///   ([[IoSlot.set_timer]]) or removed; a channel stays ready while it holds an item or is closed,
+///   and its item is taken with [[IoSlot.chan_recv]] (another receiver may take a queued item
+///   first, so `chan_recv` can answer `Empty`).
+/// - Handles a slot no longer holds (removed) are skipped; a handle minted by another slot is a
+///   caller error (memory-safe, but it may name an unrelated row here). An empty list (or one with
+///   no live source) answers `None` at once without a deadline, and with one sleeps until the
+///   deadline or cancellation.
+/// - Cancellation is observed for native task scopes (`std.rt.cancel_scope_state`). A list with a
+///   descriptor relies on the [[std.sys.Poll]] provider ending its wait on cancel (`Poll.Live`
+///   does); with any other provider the waiter re-checks the scope at least once a second. VM fibers
+///   (`Tasks.Deterministic`) never cancel a wait; under them an untimed wait without a descriptor
+///   parks on its claim word, and a timed one re-checks it every 1 ms of virtual time (so, like
+///   `Channel.recv_timeout` there, it sees a claim only once virtual time advances). A
+///   `std.u64.MAX` deadline or timer never expires on that clock (`std.u64.MAX - 1` is the largest
+///   finite deadline): without a descriptor and with no earlier finite deadline or timer, the wait
+///   parks on its claim word (including when no source is live and `deadline_ns` is
+///   `Some(std.u64.MAX)`, unlike `None`, which returns at once); with a descriptor, it keeps polling
+///   non-blockingly and naps up to `std.u64.MAX - 1`, yielding once there. On WASM, which cannot
+///   block, a wait with nothing ready answers `None` at once.
+/// - With no descriptor in the list the waiter parks on its claim word, so every inbox signal,
+///   channel send or close and native cancel wakes it at once. A list with a descriptor waits in
+///   the slot's [[std.sys.Poller]] instead. Inboxes and channels wake the system queue through
+///   its [[std.sys.Waker]] channel. A non-system queue or one that cannot open a wake channel
+///   falls back to checking those sources every [[WAIT_IO_SLICE_NS]] (1 ms). A provider
+///   wrapping a system queue must return from `wait` on its wake events. A mixed wait
+///   rechecks at least once a second in case signalling the kernel channel fails.
+///   Readiness the queue reports for a descriptor outside the list is latched for later; while
+///   only such descriptors are ready the waiter naps a slice between polls instead of spinning.
+/// - A slot bound to a pool worker (`std.rt.io_slot_bind`) has its `parked` bit set around every
+///   block.
+/// - Timers and deadlines run on [[wait_clock_ns]], not on a readiness queue's own clock: a
+///   simulated queue that keeps separate time (`std.sim.SimPoll`) does not drive timed waits. On
+///   native targets, if [[wait_clock_ns]] fails (`0`), stalls, or steps backward, completed host
+///   parks, genuine host-backed poll timeouts, and bounded stalled-clock backoff naps also advance
+///   the earliest timer and `deadline_ns` so the outer wait still makes progress.
+pub fn wait_any(mut s: IoSlot, sources: [WaitSource], deadline_ns: Option<u64>) -> Option<u32> needs { std.sys.Poll } fails { std.sys.IoError, std.tasks.Cancelled } {
+    shared_check_live(sources.len() <= WAIT_SOURCES_MAX);
+    if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { fail std.tasks.Cancelled {} }
+    // Read the clock at most once (eagerly when a deadline is set, lazily on the first live
+    // unqueued timer otherwise) so a timer due by the deadline never loses to it, and compute the
+    // census and earliest timer in the same pass.
+    let has_now = deadline_ns is .Some;
+    let now = if has_now { wait_clock_ns() } else { 0u64 };
+    let scan = wait_scan_now(mut s, sources, deadline_ns, has_now, now);
+    if scan.ready is .Some(i) {
+        if i == WAIT_READY_CANCELLED { fail std.tasks.Cancelled {} }
+        return .Some(i)
+    }
+    if deadline_ns is .Some(dl) && now >= dl {
+        if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { fail std.tasks.Cancelled {} }
+        return .None
+    }
+    if scan.live == 0u64 && deadline_ns is .None {
+        if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { fail std.tasks.Cancelled {} }
+        return .None
+    }
+    // Inside an `@export` frame: a trap that skips the teardown bumps `claim` off `0` (see the
+    // file comment), so nothing reaches the abandoned registrations afterwards.
+    let unode = mutex_unwind_node_waking(s.core + WAIT_CORE_ULOCK, s.core + WAIT_CORE_UOWNER, s.core, 0)
+    let utok = if unode.depth != 0 { std.rt.mutex_unwind_enter(mutex_unwind_node_addr(unode)) } else { MUTEX_UNWIND_SKIP }
+    defer std.rt.mutex_unwind_leave(utok)
+    let out = if scan.io {
+        wait_polling(mut s, sources, deadline_ns, scan)?
+    } else {
+        wait_parked(mut s, sources, deadline_ns, .Direct, scan).outcome
+    };
+    match out {
+        .Won { i } => .Some(i),
+        .NoWinner => .None,
+        .Cancelled => fail std.tasks.Cancelled {},
+    }
+}
+
+/// Result of [[wait_scan_now]]: either a ready/cancelled index, or the full-list census and
+/// earliest live timer deadline collected in the same pass.
+@derive(Copy)
+priv struct WaitScan {
+    ready: Option<u32>,
+    live: u64,
+    io: bool,
+    futexy: bool,
+    due_i: u64,
+    due: Option<u64>,
+    has_now: bool,
+    now: u64,
+}
+
+/// [[wait_scan_now]]'s answer when the scope was cancelled before it took a readiness.
+priv const WAIT_READY_CANCELLED: u32 = 0xFFFF_FFFFu32;
+
+/// Single-pass probe of `sources`: finds the lowest ready index (consuming the inbox signal,
+/// latched descriptor readiness, or `turn` backlog entry it reports), or when none is ready
+/// returns the live count, descriptor/futex presence, and earliest live timer deadline (lowest
+/// index on ties). A timer counts once due and only if due no later than `cutoff`. When `has_now0`
+/// is `false`, [[wait_clock_ns]] is called lazily on the first live non-queued timer and reused for
+/// the rest of the scan. Probing and taking check cancellation before and after, rolling back any
+/// taken readiness and answering [[WAIT_READY_CANCELLED]] if cancelled.
+priv fn wait_scan_now(mut s: IoSlot, sources: [WaitSource], cutoff: Option<u64>, has_now0: bool, now0: u64) -> WaitScan {
+    let n = sources.len();
+    let has_now = has_now0;
+    let now = now0;
+    let live: u64 = 0u64;
+    let io: bool = false;
+    let futexy: bool = false;
+    let due_i: u64 = 0u64;
+    let due: Option<u64> = .None;
+    for i in 0u64..n {
+        if io_slot_find(s, sources[i]) is .Some(slot) {
+            let r = s.rows[slot];
+            live = live + 1u64;
+            if r.kind == WAIT_KIND_IO {
+                io = true;
+            } else if r.kind == WAIT_KIND_INBOX || r.kind == WAIT_KIND_CHAN {
+                futexy = true;
+            } else {
+                let earlier = match due { .None => true, .Some(b) => r.due < b };
+                if earlier { due_i = i; due = .Some(r.due) }
+            }
+            let late = if r.kind == WAIT_KIND_TIMER && cutoff is .Some(c) { r.due > c } else { false };
+            let ready = if r.queued {
+                // `turn` already took this readiness into its backlog (a queued timer due after the
+                // deadline stays queued for `turn`).
+                !late
+            } else if r.kind == WAIT_KIND_IO {
+                r.hit
+            } else if r.kind == WAIT_KIND_TIMER {
+                if late {
+                    false
+                } else {
+                    if !has_now { now = wait_clock_ns(); has_now = true }
+                    r.due <= now
+                }
+            } else if r.kind == WAIT_KIND_INBOX {
+                std.rt.atomic_load_at<u32>(r.cell + INBOX_PENDING, Ordering.Acquire) != 0u32
+            } else {
+                chan_arm_ready(r.cell)
+            };
+            if ready {
+                if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
+                    return WaitScan { ready: .Some(WAIT_READY_CANCELLED), live, io, futexy, due_i, due, has_now, now }
+                }
+                let saved_head = s.head;
+                let taken = if r.queued {
+                    // Reported here instead, so the backlog entry is skipped.
+                    let q = r;
+                    q.queued = false;
+                    q.hit = false;
+                    s.rows[slot] = q;
+                    io_slot_settle(mut s);
+                    true
+                } else if r.kind == WAIT_KIND_IO {
+                    let q = r;
+                    q.hit = false;
+                    s.rows[slot] = q;
+                    true
+                } else if r.kind == WAIT_KIND_INBOX {
+                    inbox_take(r.cell)
+                } else { true };
+                // A cancel landing while any readiness was taken still wins: undo the local take
+                // (or return the inbox signal to pending) before answering `WAIT_READY_CANCELLED`.
+                if taken && std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
+                    wait_restore_taken(mut s, slot, r, saved_head, sources[i]);
+                    return WaitScan { ready: .Some(WAIT_READY_CANCELLED), live, io, futexy, due_i, due, has_now, now }
+                }
+                if taken { return WaitScan { ready: .Some(i.to_u32()), live, io, futexy, due_i, due, has_now, now } }
+            }
+        }
+    }
+    WaitScan { ready: .None, live, io, futexy, due_i, due, has_now, now }
+}
+
+/// Undoes a readiness taken by [[wait_ready_now]] when cancellation wins after the take, keeping
+/// backlog FIFO order and any bound slot's ready bit intact.
+priv fn wait_restore_taken(mut s: IoSlot, slot: u64, prev: IoRow, saved_head: u64, src: WaitSource) {
+    if prev.queued {
+        s.rows[slot] = prev;
+        s.head = saved_head;
+        io_slot_settle(mut s);
+    } else if prev.kind == WAIT_KIND_IO {
+        s.rows[slot] = prev;
+    } else if prev.kind == WAIT_KIND_INBOX {
+        wait_give_back(s, src);
+    }
+}
+
+/// The earlier of two optional timestamps or durations (`None` is unbounded).
+priv fn wait_min_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match a {
+        .None => b,
+        .Some(x) => match b {
+            .None => .Some(x),
+            .Some(y) => .Some(if x < y { x } else { y }),
+        },
+    }
+}
+
+priv fn wait_reset(claim_a: u64) {
+    shared_check_live(std.rt.atomic_load_at<u32>(claim_a + WAIT_CORE_FIRING, .Acquire) == 0)
+    std.rt.atomic_store_at<u32>(claim_a, 0, .SeqCst)
+}
+
+/// Remaining and single-wait bounds produced by [[wait_deadline_peek]] and [[wait_deadline_step]].
+@derive(Copy)
+priv struct WaitDeadlineStep {
+    priv budget: WaitBudget,
+    /// Total remaining nanoseconds; `0` means the deadline or budget is exhausted.
+    priv rem_ns: u64,
+    /// Longest single wait to issue before re-reading the clock. Clamped to [[WAIT_IO_SLICE_NS]]
+    /// while `budget` lacks a monotonic baseline so a transient `0` read cannot turn an absolute
+    /// deadline into an uptime-length park before the clock recovers.
+    priv step_ns: u64,
+    /// Bounded backoff nap owed after repeated zero-sleep returns on a stalled clock.
+    priv nap_ns: u64,
+}
+
+/// Uncharged [[WaitDeadlineStep]] for `budget`, leaving `stalled_retries` untouched before any wait
+/// has returned.
+@overflow(trap)
+priv fn wait_deadline_peek(budget: WaitBudget) -> WaitDeadlineStep {
+    let rem_ns = wait_budget_rem(budget)
+    if rem_ns == 0 {
+        return WaitDeadlineStep { budget, rem_ns: 0, step_ns: 0, nap_ns: 0 }
+    }
+    let step_ns = if wait_budget_has_baseline(budget) {
+        rem_ns
+    } else {
+        std.num.min(rem_ns, WAIT_IO_SLICE_NS)
+    }
+    WaitDeadlineStep { budget, rem_ns, step_ns, nap_ns: wait_stalled_nap_ns(budget) }
+}
+
+/// Folds an observed monotonic timestamp `now` into an absolute-deadline `budget` (keeping
+/// `last_now + rem == until` once a baseline is set) without incrementing `stalled_retries` on a
+/// stalled or backward reading. Expires immediately when `now >= until`. When a non-zero `now`
+/// shows strictly less time left than `budget` or recovers a missing baseline, re-seeds at
+/// `(new_rem, until - new_rem)` so the already-credited floor `until - rem` is preserved and a
+/// later catch-up reading is never double-charged.
+@overflow(trap)
+priv fn wait_deadline_observe(budget: WaitBudget, until: u64, now: u64) -> WaitBudget {
+    if now >= until {
+        return wait_budget_start(0, now)
+    }
+    let rem = wait_budget_rem(budget)
+    if now == 0 || rem == 0 {
+        return budget
+    }
+    let by_clock = until - now
+    if by_clock < rem || !wait_budget_has_baseline(budget) {
+        let new_rem = std.num.min(rem, by_clock)
+        wait_budget_start(new_rem, until - new_rem)
+    } else {
+        budget
+    }
+}
+
+/// Advances a native `wait_any` absolute-deadline budget targeting `until` with clock reading `now`
+/// and `slept_ns` served by the previous step.
+@overflow(trap)
+priv fn wait_deadline_step(
+    budget: WaitBudget,
+    until: u64,
+    now: u64,
+    slept_ns: u64,
+) -> WaitDeadlineStep {
+    let charged = wait_budget_charge(budget, now, slept_ns)
+    wait_deadline_peek(wait_deadline_observe(charged, until, now))
+}
+
+/// Caps a relative backoff budget `rel` by the caller's `outer` absolute-deadline budget whenever
+/// `outer` has strictly less time remaining, keeping `outer`'s credited floor when it takes over.
+@inline
+priv fn wait_budget_cap(rel: WaitBudget, outer: WaitBudget) -> WaitBudget {
+    if wait_budget_rem(outer) < wait_budget_rem(rel) { outer } else { rel }
+}
+
+/// Advances a mixed-backoff round's relative `budget` and, when `until` is set, folds the same
+/// `(now, slept_ns)` step into the caller's `outer` absolute-deadline budget in chronological order
+/// so a recovered post-park reading short of `until` is preserved without double-charging
+/// `slept_ns`. The returned step is capped by the updated `outer` budget, ending at `0` once
+/// `outer` drains even when `outer`'s credited floor is ahead of `now`. While `outer` has at least
+/// as much time left as the relative `budget`, a missing relative baseline stays sleep-only because
+/// `until - rem` includes the relative cap rather than a credited absolute floor.
+@overflow(trap)
+priv fn wait_backoff_step(
+    budget: WaitBudget,
+    outer: WaitBudget,
+    until: Option<u64>,
+    now: u64,
+    slept_ns: u64,
+) -> (WaitDeadlineStep, WaitBudget) {
+    let charged = wait_budget_charge(budget, now, slept_ns)
+    let .Some(u) = until else {
+        let rem = wait_budget_rem(charged)
+        let step = WaitDeadlineStep { budget: charged, rem_ns: rem, step_ns: rem, nap_ns: 0 }
+        return (step, outer)
+    }
+    let next_outer = wait_deadline_step(outer, u, now, slept_ns).budget
+    (wait_deadline_peek(wait_budget_cap(charged, next_outer)), next_outer)
+}
+
+/// Seeds [[wait_block]]'s native budget from optional absolute `until` and optional relative
+/// `max_ns`, so a bounded backoff never turns a transient `0` reading into an uptime-length wait.
+@overflow(trap)
+priv fn wait_block_budget(until: Option<u64>, max_ns: Option<u64>, start: u64) -> WaitBudget {
+    let by_until: Option<u64> = if until is .Some(u) {
+        .Some(if u > start { u - start } else { 0 })
+    } else {
+        .None
+    }
+    wait_budget_start(wait_min_opt(by_until, max_ns) ?? 0, start)
+}
+
+/// Nanoseconds a completed [[io_slot_poll]] is credited on a stalled monotonic clock. Only a
+/// backend-reported `TimedOut(served_ns)` earns credit (already capped to each kernel call's
+/// single-wait ceiling by `std.sys.Poll.Live`).
+@inline
+priv fn wait_poll_served_ns(end: SlotPollEnd) -> u64 {
+    match end {
+        .TimedOut(served_ns) => served_ns,
+        .Ready | .Woken | .Interrupted | .Cancelled | .Simulated => 0,
+    }
+}
+
+/// Registration checks readiness under each source lock. A later claim leaves the poller signalled
+/// even if it races the last check before entering the kernel. Returns [[MixedPoll]] so the caller
+/// keeps the pre-poll clock sample (including observed expiry) even if a later clock read fails,
+/// and credits `served_ns` only when `Poll.Live` reported a kernel timeout with no claim.
+priv fn wait_mixed_poll(
+    mut s: IoSlot,
+    sources: [WaitSource],
+    poll_cell: u64,
+    until: Option<u64>,
+    step_span: Option<u64>,
+    cap: Option<u64>,
+) -> MixedPoll needs { std.sys.Poll } fails { std.sys.IoError } {
+    let claim_a = s.core
+    wait_reset(claim_a)
+    let end = wait_register(mut s, sources, .Mixed(poll_cell))
+    defer {
+        // Seal the round even on a poll error. The next scan arbitrates all ready
+        // sources in list order; signals stay pending and hand-offs stay in their arms.
+        let _ = wait_claim(claim_a, WAIT_TAG_RECHECK)
+        if end > 0 { wait_teardown(mut s, sources, end, claim_a + WAIT_CORE_FIRING) }
+        wait_poll_release(poll_cell)
+    }
+    if std.rt.atomic_load_at<u32>(claim_a, .Acquire) != 0
+        || std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
+        return MixedPoll { events: 0, served_ns: 0, observed_now: 0 }
+    }
+    let observed_now = if until is .Some { wait_clock_ns() } else { 0 }
+    let live_span: Option<u64> = if until is .Some(u) {
+        .Some(if u > observed_now { u - observed_now } else { 0 })
+    } else {
+        .None
+    }
+    let bound = wait_min_opt(wait_min_opt(step_span, live_span), cap)
+    let poll = io_slot_poll(mut s, bound)?
+    let poll_end: SlotPollEnd = if poll.end is .TimedOut
+        && std.rt.atomic_load_at<u32>(claim_a, .Acquire) != 0 {
+        .Woken
+    } else {
+        poll.end
+    }
+    MixedPoll { events: poll.events, served_ns: wait_poll_served_ns(poll_end), observed_now }
+}
+
+/// Drop the pin only after the last access to the slot's claim or retained wake cell.
+priv fn wait_fire(claim_a: u64, firing_a: u64, poll_cell: u64) {
+    if poll_cell != 0 {
+        wait_poll_wake(poll_cell)
+    } else {
+        std.rt.wake_all_u32(claim_a)
+    }
+    let _ = std.rt.atomic_fetch_sub_at<u32>(firing_a, 1, .Release)
+}
+
+/// A list with a descriptor: probe every source, then wait in the slot's readiness queue until
+/// the earliest timer or deadline, latch what it reports, and repeat. A full batch of events
+/// for descriptors outside the list is followed at once by more non-waiting polls (enough
+/// to cover every registration twice) before the deadline is judged. A poll that then reported
+/// only such descriptors makes the next round nap one slice and poll without waiting, so a
+/// level-ready descriptor nobody waits on cannot spin. Readiness arriving during the nap is
+/// still seen before the deadline is judged. Under VM fibers every poll is non-blocking and
+/// the nap advances virtual time. On WASM, which cannot block, it polls once without waiting.
+priv fn wait_polling(mut s: IoSlot, sources: [WaitSource], dl: Option<u64>, scan: WaitScan) -> WaitOutcome needs { std.sys.Poll } fails { std.sys.IoError } {
+    let wasm = std.os.target_os() == 3u8;
+    let fibers = chan_fibers_on();
+    let mixed = scan.futexy && !wasm && !fibers
+    let until = wait_min_opt(scan.due, dl)
+    let need_clock = until is .Some
+    let native_timed = need_clock && !fibers && !wasm
+    let init_now = if !need_clock {
+        0
+    } else if scan.has_now {
+        scan.now
+    } else {
+        wait_clock_ns()
+    }
+    let init_budget = if native_timed && until is .Some(u) {
+        wait_budget_start(u.saturating_sub(init_now), init_now)
+    } else {
+        wait_budget_start(0, 0)
+    }
+    loop (polled = false, idle = false, time_budget = init_budget, slept: u64 = 0) {
+        // Cancellation first, so a signal sent after the cancel stays pending for a later wait. The
+        // state read here also picks the kernel wait's cap below.
+        let st = std.rt.cancel_scope_state()
+        if st == std.rt.CANCEL_SCOPE_CANCELLED { break .Cancelled }
+        let raw_now = if !need_clock { 0 } else if polled { wait_clock_ns() } else { init_now }
+        let next_budget = time_budget
+        let now = raw_now
+        let step_opt: Option<u64> = .None
+        let nap: u64 = 0
+        if until is .Some(u) {
+            if native_timed {
+                let ds = if polled {
+                    wait_deadline_step(time_budget, u, raw_now, slept)
+                } else {
+                    wait_deadline_peek(time_budget)
+                }
+                next_budget = ds.budget
+                // Advance the effective timestamp with charged sleep so a stalled clock still fires
+                // the earliest timer and expires `dl` once its budget drains (timers win ties).
+                let floor_now = u - ds.rem_ns
+                now = if raw_now >= floor_now { raw_now } else { floor_now }
+                step_opt = .Some(ds.step_ns)
+                nap = ds.nap_ns
+            } else {
+                step_opt = .Some(u.saturating_sub(raw_now))
+            }
+        }
+        if polled && wait_scan_now(mut s, sources, dl, need_clock, now).ready is .Some(i) {
+            if i == WAIT_READY_CANCELLED { break .Cancelled }
+            break .Won { i }
+        }
+        let expired = match dl { .Some(d) => now >= d, .None => false }
+        if expired || (wasm && polled) {
+            // A cancel that landed since the check above still beats the deadline.
+            if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { break .Cancelled }
+            break .NoWinner
+        }
+        let cap: Option<u64> = if mixed || st == std.rt.CANCEL_SCOPE_LIVE {
+            .Some(WAIT_RECHECK_NS)
+        } else {
+            .None
+        }
+        let poll_cell = if nap == 0 && mixed && !idle && s.poller.is_system() {
+            wait_poll_cell(mut s.poller)
+        } else {
+            0
+        }
+        if nap == 0 && !idle && poll_cell == 0 { mixed = false }
+        let span: Option<u64> = if wasm { .Some(0) } else { step_opt }
+        let slice = if span is .Some(rem) && rem < WAIT_IO_SLICE_NS {
+            rem
+        } else {
+            WAIT_IO_SLICE_NS
+        }
+        let (first, served) = if nap != 0 {
+            // Reuse `wait_nap` (`park_point` on the idle `claim` word) to stay behind the VM-fiber
+            // and capability boundary, then poll once so readiness arriving during the nap is seen.
+            io_slot_set_parked(s, true)
+            wait_nap(s.core, nap)
+            io_slot_set_parked(s, false)
+            (io_slot_poll(mut s, .Some(0))?.events, nap)
+        } else if idle && mixed {
+            // An unrelated level-ready fd would end another blocking poll immediately. Park on the
+            // claim for the relative backoff `slice`, then let the scan choose in list order.
+            let limit = WaitParkLimit.Backoff { max_ns: slice, outer: next_budget }
+            let parked = wait_parked(mut s, sources, until, limit, scan)
+            if parked.outcome is .Cancelled { break .Cancelled }
+            next_budget = parked.outer
+            (io_slot_poll(mut s, .Some(0))?.events, parked.pending_ns)
+        } else if poll_cell != 0 {
+            let mp = wait_mixed_poll(mut s, sources, poll_cell, until, span, cap)?
+            if mp.observed_now != 0 && until is .Some(u) {
+                next_budget = wait_deadline_observe(next_budget, u, mp.observed_now)
+            }
+            (mp.events, mp.served_ns)
+        } else {
+            let napped = if idle {
+                io_slot_set_parked(s, true)
+                wait_nap(s.core, slice)
+                io_slot_set_parked(s, false)
+                slice
+            } else {
+                0
+            }
+            let bound: Option<u64> = if idle || fibers {
+                .Some(0)
+            } else if scan.futexy {
+                .Some(slice)
+            } else {
+                wait_min_opt(span, cap)
+            }
+            let poll = io_slot_poll(mut s, bound)?
+            (poll.events, std.rt.add_sat_u64(napped, wait_poll_served_ns(poll.end)))
+        }
+        // A full batch of other descriptors may hide one of ours behind it. One slot of a kernel
+        // batch may have gone to the queue's own internal wake, which a poll does not report.
+        // Query the active `Poll` provider (512 on Linux `Poll.Live`, 64 default elsewhere),
+        // clamping to at least 1 so a buggy custom provider cannot divide by zero.
+        let batch = std.num.max<u64>(std.sys.Poll.batch_capacity(), 1u64);
+        let budget = 2u64 * s.io_n / batch + 1u64;
+        let (others, mine) = loop (got: u64 = first, k: u64 = 0u64) {
+            let mine = wait_any_hit(s, sources);
+            if mine || got + 1u64 < batch || k >= budget { break (got, mine) }
+            let more = io_slot_poll(mut s, .Some(0))?.events
+            continue(more, k + 1u64)
+        };
+        continue(true, !mine && (others > 0 || fibers), next_budget, served)
+    }
+}
+
+/// Whether a descriptor in `sources` has a latched readiness.
+priv fn wait_any_hit(s: IoSlot, sources: [WaitSource]) -> bool {
+    let n = sources.len();
+    loop (i: u64 = 0u64) {
+        if i == n { break false }
+        if io_slot_find(s, sources[i]) is .Some(slot) {
+            if s.rows[slot].hit { break true }
+        }
+        continue(i + 1u64)
+    }
+}
+
+/// Sleeps about `ns` on the slot's own `claim` word, which nothing wakes outside a parked round
+/// (virtual time under VM fibers, clamped below `std.u64.MAX` and yielding once at `std.u64.MAX - 1`).
+priv fn wait_nap(claim_a: u64, ns: u64) {
+    if ns == 0u64 { return }
+    if chan_fibers_on() {
+        let max_finite = std.u64.MAX - 1
+        let now = std.tasks.fiber_now()
+        if now >= max_finite { std.tasks.fiber_yield() }
+        else { std.tasks.fiber_sleep(std.num.min(ns, max_finite - now)) }
+        return
+    }
+    let cur = std.rt.atomic_load_at<u32>(claim_a, Ordering.Acquire);
+    std.rt.park_point(claim_a, cur, .Some(ns));
+}
+
+/// Park on the claim word for a direct wait or a mixed wait's bounded relative backoff.
+priv fn wait_parked(
+    mut s: IoSlot,
+    sources: [WaitSource],
+    dl: Option<u64>,
+    limit: WaitParkLimit,
+    scan: WaitScan,
+) -> WaitPark {
+    let claim_a = s.core;
+    let firing_a = s.core + WAIT_CORE_FIRING;
+    wait_reset(claim_a)
+    // The cancel node sets `claim`'s cancel bit and wakes it. This `defer` unregisters it (waiting
+    // out any fire still waking it) after the teardown below, before the round returns.
+    let node = std.rt.cancel_wait_futex_node(claim_a);
+    defer std.rt.cancel_wait_unregister(node);
+    let st = std.rt.cancel_scope_state();
+    if st == std.rt.CANCEL_SCOPE_CANCELLED || (st == std.rt.CANCEL_SCOPE_LIVE && !std.rt.cancel_poll_arm(node)) {
+        let _ = wait_claim(claim_a, WAIT_TAG_CANCEL);
+        return WaitPark { outcome: .Cancelled, outer: limit.outer(), pending_ns: 0 }
+    }
+    let mode: WaitMode = if scan.io { .Mixed(0) } else { .Direct }
+    let armed_end: u64 = if scan.futexy { wait_register(mut s, sources, mode) } else { 0 }
+    let (outer, pending_ns) = wait_block(s, claim_a, dl, limit, scan)
+    // Only linked inbox/channel rows increment `firing_a`; the cancel node unregisters via `defer`.
+    if armed_end > 0u64 { wait_teardown(mut s, sources, armed_end, firing_a) }
+    let outcome: WaitOutcome = match wait_decode(std.rt.atomic_load_at<u32>(claim_a, .Acquire)) {
+        .Won { i } => {
+            // A cancel that overlapped the win or the timeout (say two cancels of the scope, the
+            // later returning before the earlier bumps `claim`) still wins, as on the polling path: the inbox
+            // signal goes back to pending, and a handed-off item stays held in its source.
+            if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
+                wait_give_back(s, sources[i.to_u64()]);
+                .Cancelled
+            } else { .Won { i } }
+        }
+        .NoWinner => if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { .Cancelled } else { .NoWinner },
+        .Cancelled => .Cancelled,
+    }
+    WaitPark { outcome, outer, pending_ns }
+}
+
+/// Returns a won inbox signal to pending (after teardown, under the inbox lock); other sources
+/// keep what they won, or took nothing.
+priv fn wait_give_back(s: IoSlot, src: WaitSource) {
+    if io_slot_find_kind(s, src, WAIT_KIND_INBOX) is .Some(slot) {
+        let c = s.rows[slot].cell;
+        std.rt.mutex_lock_at(c + INBOX_LOCK, c + INBOX_OWNER);
+        if std.rt.atomic_load_at<u32>(c + INBOX_CLOSED, Ordering.Relaxed) == 0u32 {
+            std.rt.atomic_store_at<u32>(c + INBOX_PENDING, 1u32, Ordering.SeqCst);
+        }
+        std.rt.mutex_unlock_at(c + INBOX_LOCK, c + INBOX_OWNER);
+    }
+}
+
+/// Links each inbox and channel in `sources` to the waiter (each row once, however often the list
+/// names it), stopping once `claim_a` is observed non-zero. A registration that finds its source
+/// ready claims the waiter itself. Returns the exclusive upper index of armed entries (`0` if none).
+priv fn wait_register(mut s: IoSlot, sources: [WaitSource], mode: WaitMode) -> u64 {
+    let claim_a = s.core
+    let poll_cell: u64 = match mode { .Direct => 0, .Mixed(cell) => cell }
+    let armed_end: u64 = 0u64;
+    for i in 0u64..sources.len() {
+        if std.rt.atomic_load_at<u32>(claim_a, Ordering.Acquire) != 0u32 { break }
+        if io_slot_find(s, sources[i]) is .Some(slot) {
+            let r = s.rows[slot];
+            if !r.armed && (r.kind == WAIT_KIND_INBOX || r.kind == WAIT_KIND_CHAN) {
+                let q = r;
+                q.armed = true;
+                s.rows[slot] = q;
+                armed_end = i + 1u64;
+                let tag = if mode is .Direct { wait_tag(i) } else { WAIT_TAG_RECHECK }
+                if r.kind == WAIT_KIND_INBOX {
+                    inbox_link(r.cell, claim_a, poll_cell, tag)
+                } else {
+                    chan_arm_link(r.cell, claim_a, poll_cell, tag)
+                }
+            }
+        }
+    }
+    armed_end
+}
+
+/// Parks on `claim` until a source, the cancel node, the earliest timer, `dl`, or a relative
+/// `WaitParkLimit.Backoff` bound claims it. Returns `(outer, pending_ns)`: the updated outer
+/// deadline budget (with `start` and every post-park `(now, slept)` folded chronologically when
+/// `limit` is `.Backoff` and `until` is set) and any completed `park_point` slice not yet folded
+/// because a source claimed `claim` before the next clock read.
+priv fn wait_block(
+    s: IoSlot,
+    claim_a: u64,
+    dl: Option<u64>,
+    limit: WaitParkLimit,
+    scan: WaitScan,
+) -> (WaitBudget, u64) {
+    let outer0 = limit.outer()
+    if std.rt.atomic_load_at<u32>(claim_a, .Acquire) != 0 { return (outer0, 0) }
+    let max_ns: Option<u64> = match limit {
+        .Direct => .None,
+        .Backoff { max_ns, .. } => .Some(max_ns),
+    }
+    let fibers = chan_fibers_on()
+    let wasm = std.os.target_os() == 3
+    let until = wait_min_opt(scan.due, dl)
+    // A mixed backoff (`max_ns` set) always claims `WAIT_TAG_RECHECK` so the caller's next scan
+    // arbitrates all ready sources (including descriptors) in list order.
+    let due_wins = max_ns is .None && match scan.due {
+        .Some(t) => match dl { .Some(d) => t <= d, .None => true },
+        .None => false,
+    }
+    let native_timed = !fibers && !wasm && (until is .Some || max_ns is .Some)
+    // Direct waits reuse `scan.now` so a transient `0` here cannot drop a valid baseline; a
+    // relative backoff reads a fresh start because `scan.now` predates earlier polling rounds.
+    let reuse_scan_now = native_timed && max_ns is .None && scan.has_now
+    let start = if !native_timed {
+        0
+    } else if reuse_scan_now {
+        scan.now
+    } else {
+        wait_clock_ns()
+    }
+    let outer = if native_timed && max_ns is .Some && until is .Some(u) {
+        wait_deadline_observe(outer0, u, start)
+    } else {
+        outer0
+    }
+    let budget = if !native_timed {
+        wait_budget_start(0, 0)
+    } else {
+        let rel = wait_block_budget(until, max_ns, start)
+        if max_ns is .Some && until is .Some { wait_budget_cap(rel, outer) } else { rel }
+    }
+    let waited = false
+    let slept: u64 = 0
+    loop {
+        if std.rt.atomic_load_at<u32>(claim_a, .Acquire) != 0 { break }
+        let span: Option<u64> = if native_timed {
+            let now = if !waited && !reuse_scan_now { start } else { wait_clock_ns() }
+            let ds = if max_ns is .Some {
+                if waited {
+                    let (next_ds, next_outer) = wait_backoff_step(budget, outer, until, now, slept)
+                    outer = next_outer
+                    slept = 0
+                    next_ds
+                } else if until is .Some {
+                    wait_deadline_peek(budget)
+                } else {
+                    let rem = wait_budget_rem(budget)
+                    WaitDeadlineStep { budget, rem_ns: rem, step_ns: rem, nap_ns: 0 }
+                }
+            } else {
+                let u = until ?? 0
+                if waited {
+                    let next_ds = wait_deadline_step(budget, u, now, slept)
+                    slept = 0
+                    next_ds
+                } else {
+                    wait_deadline_peek(wait_deadline_observe(budget, u, now))
+                }
+            }
+            budget = ds.budget
+            if ds.rem_ns == 0 {
+                let tag = if due_wins { wait_tag(scan.due_i) } else { WAIT_TAG_RECHECK }
+                let _ = wait_claim(claim_a, tag)
+                continue
+            }
+            .Some(ds.step_ns)
+        } else if until is .Some(u) {
+            let now = wait_clock_ns()
+            if u <= now {
+                let tag = if due_wins { wait_tag(scan.due_i) } else { WAIT_TAG_RECHECK }
+                let _ = wait_claim(claim_a, tag)
+                continue
+            }
+            let base: Option<u64> = if fibers && u == std.u64.MAX { .None } else { .Some(u - now) }
+            wait_min_opt(base, max_ns)
+        } else {
+            max_ns
+        }
+        if wasm {
+            let _ = wait_claim(claim_a, WAIT_TAG_RECHECK)
+            continue
+        }
+        io_slot_set_parked(s, true)
+        if fibers {
+            match span {
+                // Every claim wakes `claim`, which readies a fiber parked on it.
+                .None => std.rt.park_u32(claim_a, 0u32),
+                // The VM has no timed park: a timed wait re-checks its claim each slice of virtual time,
+                // so it needs virtual time to advance (as `Channel.recv_timeout` does under fibers).
+                .Some(rem) => std.tasks.fiber_sleep(if rem < WAIT_FIBER_SLICE_NS { rem } else { WAIT_FIBER_SLICE_NS }),
+            }
+        } else {
+            std.rt.park_point(claim_a, 0, span)
+            // `claim` moves monotonically `0 -> non-zero`, so returning with `0` means `park_point`
+            // finished `step` or observed a clock advance (which `WaitBudget` charges instead),
+            // modulo a catch-up jump after a prior stall.
+            slept = if span is .Some(step)
+                && std.rt.atomic_load_at<u32>(claim_a, .Acquire) == 0 {
+                step
+            } else {
+                0
+            }
+            waited = true
+        }
+        io_slot_set_parked(s, false)
+    }
+    (outer, slept)
+}
+
+/// Ends a round once `claim` is non-zero (no source can win any more): unlinks every registration
+/// in `sources[0..end]`, waits until no firer holds a pin, then resets the channel nodes for the
+/// next round. A node a firer claimed is only read under its lock before the drain and rewritten
+/// after it, so a firer still reading it (its wake word, pin and close-chain link) never races a
+/// write. A channel whose claim moved an item into its slot is marked as holding it.
+priv fn wait_teardown(mut s: IoSlot, sources: [WaitSource], end: u64, firing_a: u64) {
+    for i in 0u64..end {
+        if io_slot_find(s, sources[i]) is .Some(slot) {
+            let r = s.rows[slot];
+            if r.armed {
+                if r.kind == WAIT_KIND_INBOX {
+                    inbox_unlink(r.cell)
+                } else if chan_arm_unlink(r.cell) == CHAN_WAIT_ITEM {
+                    std.rt.atomic_store_at<u32>(r.cell + ARM_HELD, 1u32, Ordering.Release)
+                }
+            }
+        }
+    }
+    chan_wait_drain(firing_a);
+    for i in 0u64..end {
+        if io_slot_find(s, sources[i]) is .Some(slot) {
+            let r = s.rows[slot];
+            if r.armed {
+                if r.kind == WAIT_KIND_CHAN { chan_arm_reset(r.cell) }
+                let q = r;
+                q.armed = false;
+                s.rows[slot] = q;
+            }
+        }
+    }
+}
+
+priv fn wait_decode(claim: u32) -> WaitOutcome {
+    let w = (claim >> 1u32).to_u64();
+    if w >= WAIT_TAG_FIRST { .Won { i: (w - WAIT_TAG_FIRST).to_u32() } }
+    else if w == (WAIT_TAG_RECHECK >> 1).to_u64() { .NoWinner }
+    else { .Cancelled }
+}
+
+// ---- Channel arms: the ChanWait hooks without the item type ----
+//
+// `wait_any` holds no `T`, so it drives a channel through the layout every `ChanQueue<T>` shares:
+// a queue is two `buf<T>` headers (`{ ptr, len, cap }` whatever `T` is) and scalars, and
+// [[IoSlot.chan]] checks that `ChanQueue<T>` and `ChanQueue<u8>` agree in size and alignment
+// before it mints an arm. These ops only lock, read lengths and the `closed` flag, and link or
+// unlink the arm's node; they never move an item. A sender, which knows `T`, moves a handed-off
+// item into the arm's slot, and only [[IoSlot.chan_recv]] / [[IoSlot.remove_chan]] (generic again)
+// take it out. The arm's [[ChanAddrs]] were computed for the real `T`.
+
+/// Arm layout (heap, owned by its slot row): the [[ChanWait]] node at `+0`, `held: u32` (the slot
+/// holds a handed-off item) at `+56`, the allocation alignment at `+60`, the channel's
+/// [[ChanAddrs]] at `+64`, the item slot from [[ARM_SLOT]] rounded up to `T`'s alignment.
+priv const ARM_HELD: u64 = 56u64;
+priv const ARM_ALIGN: u64 = 60u64;
+priv const ARM_ADDRS: u64 = 64u64;
+priv const ARM_SLOT: u64 = 128u64;
+
+@inline priv fn arm_addrs(arm: u64) -> ChanAddrs { std.rt.cell_load_at<ChanAddrs>(arm + ARM_ADDRS) }
+
+/// Whether the arm's channel would let a receive finish now: it holds a handed-off item, or its
+/// queue has an item or is closed.
+priv fn chan_arm_ready(arm: u64) -> bool {
+    if std.rt.atomic_load_at<u32>(arm + ARM_HELD, Ordering.Acquire) != 0u32 { return true }
+    chan_with_lock<u8, bool>(arm_addrs(arm), |move q: ChanQueue<u8>| -> (ChanQueue<u8>, bool) {
+        let ready = q.closed || queue_len<u8>(q) > 0u64;
+        (q, ready)
+    })
+}
+
+/// Registers the arm on its channel for one round: a fresh node (claim word `claim_a`,
+/// optional poll wake cell, `tag`), then, under the channel lock, a claim if an item is queued or the
+/// channel closed (the item stays queued), else a link at the waiter tail unless the waiter is
+/// already claimed. An arm that holds an item is never linked (a second hand-off would overwrite
+/// it); it claims at once.
+priv fn chan_arm_link(arm: u64, claim_a: u64, poll_cell: u64, tag: u32) {
+    if std.rt.atomic_load_at<u32>(arm + ARM_HELD, Ordering.Acquire) != 0u32 {
+        let _ = wait_claim(claim_a, tag);
+        return
+    }
+    let slot_a = chan_wait_load(arm).slot_a;
+    std.rt.cell_store_at<ChanWait>(arm, chan_wait_node(claim_a, claim_a + WAIT_CORE_FIRING, slot_a, poll_cell, tag))
+    chan_with_lock<u8, ()>(arm_addrs(arm), |move q: ChanQueue<u8>| -> (ChanQueue<u8>, ()) {
+        let n = chan_wait_load(arm);
+        shared_check_live(n.linked == CHAN_WAIT_IDLE && n.next == 0u64 && n.prev == 0u64);
+        if q.closed || queue_len<u8>(q) > 0u64 {
+            let _ = chan_wait_claim(n);
+        } else if std.rt.atomic_load_at<u32>(n.claim_a, Ordering.Acquire) == 0u32 {
+            n.prev = q.waiter_tail;
+            if q.waiter_tail == 0u64 { q.waiter_head = arm } else {
+                let t = chan_wait_load(q.waiter_tail);
+                t.next = arm;
+                std.rt.cell_store_at<ChanWait>(q.waiter_tail, t);
+            }
+            q.waiter_tail = arm;
+            n.linked = CHAN_WAIT_LINKED;
+            std.rt.cell_store_at<ChanWait>(arm, n);
+        }
+        (q, ())
+    })
+}
+
+/// Unlinks the arm's node if it is still linked and answers the state it ended in
+/// (`CHAN_WAIT_ITEM` when a send moved an item into the slot). A claimed node is left untouched
+/// until [[chan_arm_reset]], after the drain.
+priv fn chan_arm_unlink(arm: u64) -> u32 {
+    chan_with_lock<u8, u32>(arm_addrs(arm), |move q: ChanQueue<u8>| -> (ChanQueue<u8>, u32) {
+        let n = chan_wait_load(arm);
+        if n.linked == CHAN_WAIT_LINKED {
+            let m = chan_wait_unlink_locked<u8>(mut q, n);
+            m.linked = CHAN_WAIT_IDLE;
+            std.rt.cell_store_at<ChanWait>(arm, m);
+            (q, CHAN_WAIT_IDLE)
+        } else { (q, n.linked) }
+    })
+}
+
+/// Leaves a drained arm's node idle and unlinked, ready for the next round.
+priv fn chan_arm_reset(arm: u64) {
+    let n = chan_wait_load(arm);
+    n.next = 0u64;
+    n.prev = 0u64;
+    n.linked = CHAN_WAIT_IDLE;
+    std.rt.cell_store_at<ChanWait>(arm, n);
+}

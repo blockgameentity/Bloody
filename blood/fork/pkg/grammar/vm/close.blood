@@ -1,0 +1,652 @@
+/// Trigger gate, bitmask tail/EOF finalization, and close-candidate evaluators.
+namespace grammar;
+
+@inline
+priv fn set_node_tokens(v: VocabIndex, m: Matcher, u: u64, mut out: [u32]) {
+    let tid_i32: i32 = v.node_tok[u];
+    if tid_i32 >= 0i32 {
+        let tid: u32 = tid_i32.to_u32();
+        if !m.has_override_stops || m.override_is_stop[tid.to_u64()] == 0u8 {
+            let w: u64 = (tid >> 5u32).to_u64();
+            out[w] = out[w] | (1u32 << (tid & 31u32));
+        };
+        let dlen: u64 = v.node_dup_len[u].to_u64();
+        if dlen > 0u64 {
+            let doff: u64 = v.node_dup_off[u].to_u64();
+            let k: u64 = 0u64;
+            while k < dlen {
+                let dt: u32 = v.dup_toks[doff + k];
+                if !m.has_override_stops || m.override_is_stop[dt.to_u64()] == 0u8 {
+                    let dw: u64 = (dt >> 5u32).to_u64();
+                    out[dw] = out[dw] | (1u32 << (dt & 31u32));
+                };
+                k += 1u64;
+            };
+        };
+    };
+}
+
+@inline
+priv fn finalize_mask_tail_eof(v: VocabIndex, m: Matcher, allow_eof: bool, mut out: [u32]) {
+    let mw: u64 = v.mask_words.to_u64();
+    if m.has_override_stops {
+        let olen: u64 = m.override_stop_ids.len();
+        let i: u64 = 0u64;
+        while i < olen {
+            let sid: u32 = m.override_stop_ids[i];
+            let w: u64 = (sid >> 5u32).to_u64();
+            let bit: u32 = 1u32 << (sid & 31u32);
+            if allow_eof {
+                out[w] = out[w] | bit;
+            } else {
+                out[w] = out[w] & (bit ^ 0xffff_ffffu32);
+            };
+            i += 1u64;
+        };
+    } else if allow_eof {
+        let slen: u64 = v.stop_ids.len();
+        let i: u64 = 0u64;
+        while i < slen {
+            let sid: u32 = v.stop_ids[i];
+            let w: u64 = (sid >> 5u32).to_u64();
+            out[w] = out[w] | (1u32 << (sid & 31u32));
+            i += 1u64;
+        };
+    };
+    if v.pad_ones_mask != 0u32 && mw > 0u64 {
+        out[mw - 1u64] = out[mw - 1u64] | v.pad_ones_mask;
+    };
+}
+
+/// Thinking-mode trigger-gate encoding (`MachineState.trig: u16`):
+///   - `0` (`TRIG_OFF`): trigger completed (or not configured); constrained grammar active.
+///   - `1 + p` (`TRIG_FREE_BASE + p`, `p < trigger_ids.len()`): unconstrained free generation
+///     tracking KMP prefix progress `p` (`constrained() == False` -> all-true mask).
+///   - `256 + p` (`TRIG_FORCED_BASE + p`, `p < trigger_ids.len()`): `bound_token_id` has fired,
+///     forcing the remaining trigger tokens `trigger_ids[p..]` one by one.
+priv const TRIG_OFF: u16 = 0u16;
+priv const TRIG_FREE_BASE: u16 = 1u16;
+priv const TRIG_FORCED_BASE: u16 = 256u16;
+
+/// Which trigger token a bound-forced state demands, or `-1` during unconstrained KMP wait.
+@inline
+priv fn trig_forced_token(m: Matcher, trig: u16) -> i32 {
+    if trig < TRIG_FORCED_BASE { return -1i32 };
+    let j: u64 = (trig - TRIG_FORCED_BASE).to_u64();
+    if j >= m.trigger_ids.len() { return -1i32 };
+    m.trigger_ids[j]
+}
+
+/// Advance the KMP / bound trigger gate by `token_id`. Returns `-1` on rejection (only
+/// possible after `bound_token_id` armed the forced regime), `0` (`TRIG_OFF`) when the full
+/// `trigger_ids` sequence completes, or the next non-zero `trig` word.
+@inline
+priv fn trig_step_token(m: Matcher, trig: u16, token_id: i32) -> i32 {
+    if trig == TRIG_OFF || !m.has_trigger || m.trigger_ids.len() == 0u64 {
+        return -1i32
+    };
+    let tlen: u64 = m.trigger_ids.len();
+    if trig >= TRIG_FORCED_BASE {
+        let p: u64 = (trig - TRIG_FORCED_BASE).to_u64();
+        if p >= tlen || token_id != m.trigger_ids[p] { return -1i32 };
+        let next_p: u64 = p + 1u64;
+        if next_p >= tlen { return TRIG_OFF.to_i32() };
+        return (TRIG_FORCED_BASE.to_u64() + next_p).to_i32()
+    };
+    let p: u64 = (trig - TRIG_FREE_BASE).to_u64();
+    if p >= tlen { return -1i32 };
+    while p > 0u64 && token_id != m.trigger_ids[p] {
+        p = m.trigger_kmp_fail[p - 1u64].to_u64();
+    };
+    if token_id == m.trigger_ids[p] {
+        p += 1u64;
+    };
+    if p >= tlen { return TRIG_OFF.to_i32() };
+    if m.bound_token_id >= 0i32 && token_id == m.bound_token_id {
+        return (TRIG_FORCED_BASE.to_u64() + p).to_i32()
+    };
+    (TRIG_FREE_BASE.to_u64() + p).to_i32()
+}
+
+/// The trigger-gate bitmask. An unconstrained KMP wait (`trig < TRIG_FORCED_BASE`) returns an
+/// all-true mask (every vocabulary token, stop and special bits included). A bound-forced state
+/// allows ONLY `trigger_ids[p]`. Padding above the vocabulary horizon stays zeroed.
+priv fn fill_trigger_mask(v: VocabIndex, m: Matcher, trig: u16, mut out: [u32]) {
+    let mw: u64 = v.mask_words.to_u64();
+    let ft: i32 = trig_forced_token(m, trig);
+    if ft < 0i32 {
+        splat_words_fast(0xffff_ffffu32, mut out, mw);
+    } else {
+        splat_words_fast(0u32, mut out, mw);
+        let tt: u32 = ft.to_u32();
+        if tt < v.n_tokens {
+            let w: u64 = (tt >> 5u32).to_u64();
+            out[w] = out[w] | (1u32 << (tt & 31u32));
+        };
+    };
+    mask_tail_bits(v, mut out);
+}
+
+/// "Done" rows for speculative stepping: every bit set, and each row's final word cleared above the vocabulary
+/// horizon (`from_w..to_w` spans whole rows). `0` extra allocation.
+priv fn splat_done_rows(v: VocabIndex, mut out: [u32], from_w: u64, to_w: u64) {
+    if to_w <= from_w { return };
+    splat_words_fast(0xffff_ffffu32, mut out[from_w..to_w], to_w - from_w);
+    let mw: u64 = v.mask_words.to_u64();
+    if mw == 0u64 { return };
+    let row: u64 = from_w;
+    while row + mw <= to_w {
+        mask_tail_bits(v, mut out[row..(row + mw)]);
+        row += mw;
+    };
+}
+
+@inline
+priv fn close_set_tok_bit(mut out: [u32], tok_id: u32) {
+    let w: u64 = (tok_id >> 5u32).to_u64();
+    out[w] = out[w] | (1u32 << (tok_id & 31u32));
+}
+
+@inline
+priv fn close_step_suffix_ok(
+    g: CompiledGrammar, mut ar: VmArena, is_det: bool,
+    after_st: MachineState, after_set: [MachineState], dat_v: [u8], lo: u64, hi: u64,
+) -> bool {
+    let fm: u64 = ar.frames.len();
+    let r: bool = if is_det {
+        step_bytes_det_ok(g, mut ar, after_st, dat_v, lo, hi)
+    } else {
+        step_bytes_multi_ok(g, mut ar, after_set, dat_v, lo, hi)
+    };
+    truncate_frames(mut ar, fm);
+    r
+}
+
+priv fn eval_close_cands_fast(
+    g: CompiledGrammar, mut ar: VmArena, after_st: MachineState,
+    dat_v: [u8], cands: [CloseCand], cstart: u64, cend: u64, mut out: [u32],
+) {
+    let is_det: bool = !g.has_forks;
+    let after_set: Vec<MachineState> = [];
+    if !is_det {
+        ar.dedup_len = DEDUP_INACTIVE;
+        expand_eps_into(g, mut ar, after_st, mut after_set);
+        if ar.limit_hit || after_set.len() == 0u64 { return };
+    };
+    let tested: [u64; 4] = [0u64; 4];
+    let passed: [u64; 4] = [0u64; 4];
+    let tmp_fb: Vec<MachineState> = [];
+    for ci in cstart..cend {
+        if ar.limit_hit { return };
+        let cand: CloseCand = cands[ci];
+        if cand.suffix_len == 0u16 {
+            close_set_tok_bit(mut out, cand.tok_id);
+            continue
+        };
+        let fb: u8 = cand.first_b;
+        let bi: u64 = (fb >> 6u8).to_u64();
+        let bbit: u64 = 1u64 << (fb & 63u8).to_u64();
+        if (tested[bi] & bbit) == 0u64 {
+            tested[bi] = tested[bi] | bbit;
+            let fm: u64 = ar.frames.len();
+            let hit: bool = if is_det {
+                step_byte_det(g, mut ar, after_st, fb) is .Some(_)
+            } else {
+                tmp_fb.clear();
+                ar.dedup_len = DEDUP_INACTIVE;
+                for ai in 0..after_set.len() {
+                    step_byte_multi(g, mut ar, after_set[ai], fb, mut tmp_fb);
+                    if ar.limit_hit { break };
+                };
+                tmp_fb.len() > 0u64
+            };
+            truncate_frames(mut ar, fm);
+            if ar.limit_hit { return };
+            if hit { passed[bi] = passed[bi] | bbit; };
+        };
+        if (passed[bi] & bbit) != 0u64 {
+            let so: u64 = cand.suffix_off.to_u64();
+            let ok: bool = cand.suffix_len == 1u16
+                || close_step_suffix_ok(g, mut ar, is_det, after_st, after_set.view_of(), dat_v, so, so + cand.suffix_len.to_u64());
+            if ar.limit_hit { return };
+            if ok { close_set_tok_bit(mut out, cand.tok_id); };
+        };
+    };
+}
+
+/// Evaluate Dynamic-Horizon long close candidates (`pre_chars > SHORT_LEN_CAP`) when `max_r > 128`.
+priv fn eval_long_close_cands(
+    g: CompiledGrammar,
+    mut ar: VmArena,
+    after_st: MachineState,
+    dat_v: [u8],
+    lcands: [LongCloseCand],
+    min_r: u32,
+    max_r: u32,
+    mut out: [u32],
+) {
+    let after_set: Vec<MachineState> = [];
+    if g.has_forks {
+        ar.dedup_len = DEDUP_INACTIVE;
+        expand_eps_into(g, mut ar, after_st, mut after_set);
+        if ar.limit_hit || after_set.len() == 0u64 { return };
+    };
+    for i in 0..lcands.len {
+        if ar.limit_hit { return };
+        let lc: LongCloseCand = lcands[i];
+        if lc.pre_chars >= min_r && lc.pre_chars <= max_r {
+            let ok: bool = if lc.suffix_len == 0u16 {
+                true
+            } else {
+                let so: u64 = lc.suffix_off.to_u64();
+                close_step_suffix_ok(g, mut ar, !g.has_forks, after_st, after_set.view_of(), dat_v, so, so + lc.suffix_len.to_u64())
+            };
+            if ar.limit_hit { return };
+            if ok { close_set_tok_bit(mut out, lc.tok_id); };
+        };
+    };
+}
+
+@inline
+priv fn dfa_prefix_allows_close(g: CompiledGrammar, du: u64, nt: u64, dat_v: [u8], p_start: u64, p_end: u64) -> bool {
+    let cur: u64 = 0u64;
+    let bi: u64 = p_start;
+    while bi < p_end {
+        let nxt: u16 = g.dfas[du].trans[cur * 256u64 + dat_v[bi].to_u64()];
+        if nxt == DFA_DEAD { return false };
+        let nu: u64 = nxt.to_u64();
+        if nu >= nt { return true };
+        cur = nu;
+        bi += 1u64;
+    };
+    (g.dfas[du].accept[cur] & 1u8) != 0u8
+}
+
+/// Clear every exact-close token (`key + '"'`) belonging to the finite excluded-key trie `0..nt`.
+priv fn clear_excluded_exact_close_keys(v: VocabIndex, g: CompiledGrammar, du: u64, nt: u64, mut out: [u32]) {
+    let path: Vec<u8> = [];
+    let st_node: Vec<u64> = [0u64];
+    let st_byte: Vec<u64> = [0u64];
+    while st_node.len() > 0u64 {
+        let top: u64 = st_node.len() - 1u64;
+        let u: u64 = st_node[top];
+        let b: u64 = st_byte[top];
+        if b == 0u64 && (g.dfas[du].accept[u] & 1u8) == 0u8 {
+            path.push('"');
+            let ni: i32 = vocab_trie_find_prefix(v, path.view_of(), 0u64, path.len());
+            let _ = path.try_pop()
+            if ni >= 0i32 {
+                let nu: u64 = ni.to_u64();
+                let tid_i32: i32 = v.node_tok[nu];
+                if tid_i32 >= 0i32 {
+                    let tid: u32 = tid_i32.to_u32();
+                    let w: u64 = (tid >> 5u32).to_u64();
+                    out[w] = out[w] & ((1u32 << (tid & 31u32)) ^ 0xffff_ffffu32);
+                };
+                let dlen: u64 = v.node_dup_len[nu].to_u64();
+                let doff: u64 = v.node_dup_off[nu].to_u64();
+                for k in 0..dlen {
+                    let dt: u32 = v.dup_toks[doff + k];
+                    let dw: u64 = (dt >> 5u32).to_u64();
+                    out[dw] = out[dw] & ((1u32 << (dt & 31u32)) ^ 0xffff_ffffu32);
+                };
+            };
+        };
+        let found: bool = false;
+        let nb: u64 = b;
+        let base: u64 = u * 256u64;
+        while nb < 256u64 {
+            let child: u16 = g.dfas[du].trans[base + nb];
+            if child != DFA_DEAD && child.to_u64() < nt && child.to_u64() != u {
+                st_byte[top] = nb + 1u64;
+                path.push(nb.to_u8());
+                st_node.push(child.to_u64());
+                st_byte.push(0u64);
+                found = true;
+                break
+            };
+            nb += 1u64;
+        };
+        if !found {
+            let _ = st_node.try_pop()
+            let _ = st_byte.try_pop()
+            let _ = path.try_pop()
+        };
+    };
+}
+
+/// Evaluate the `suffix_len > 0` close candidates grouped by `first_b`. When `filter_nt > 0`, also
+/// verify that the token's prefix before `'"'` closes in an accepting state of `g.dfas[filter_du]`.
+/// Sound superset bitmap of first bytes `st` can accept in deterministic mode.
+@inline
+priv fn fb_candidate_mask(g: CompiledGrammar, st: MachineState) -> [u64; 4] {
+    let pc: u64 = st.pc.to_u64();
+    let sub: u64 = st.sub.to_u64();
+    let mask: [u64; 4] = [0u64; 4];
+    let hops: u32 = 0u32;
+    while hops < 4u32 && pc < g.insts.len() {
+        hops += 1u32;
+        match g.insts[pc] {
+            .Jump { target } => { pc = target.to_u64(); sub = 0u64; }
+            .Ws { next } => {
+                // ' ' (32), '\t' (9), '\n' (10), '\r' (13) all live in word 0.
+                mask[0] = mask[0] | (1u64 << 32u64) | (1u64 << 9u64) | (1u64 << 10u64) | (1u64 << 13u64);
+                pc = next.to_u64();
+                sub = 0u64;
+            }
+            .Eof => { return mask }
+            .Lit { off, len, .. } => {
+                let idx: u64 = off.to_u64() + sub;
+                if sub < len.to_u64() && idx < g.lits.len() {
+                    let b: u64 = g.lits[idx].to_u64();
+                    mask[b >> 6u64] = mask[b >> 6u64] | (1u64 << (b & 63u64));
+                    return mask
+                };
+                return [0xffff_ffff_ffff_ffffu64; 4]
+            }
+            .ObjAfter { trie_root, allow_close, .. } => {
+                if trie_root >= 0i32 { mask[0] = mask[0] | (1u64 << 44u64); }; // ','
+                if allow_close { mask[1] = mask[1] | (1u64 << (125u64 - 64u64)); }; // '}'
+                return mask
+            }
+            .DynObjAfter { .. } => {
+                mask[0] = mask[0] | (1u64 << 44u64); // ','
+                mask[1] = mask[1] | (1u64 << (125u64 - 64u64)); // '}'
+                return mask
+            }
+            .ArrayAfter { .. } => {
+                mask[0] = mask[0] | (1u64 << 44u64); // ','
+                mask[1] = mask[1] | (1u64 << (93u64 - 64u64)); // ']'
+                return mask
+            }
+            _ => { return [0xffff_ffff_ffff_ffffu64; 4] }
+        };
+    };
+    [0xffff_ffff_ffff_ffffu64; 4]
+}
+
+priv struct CloseFbSpec {
+    priv v_offs: [u32],
+    priv fmark: u64,
+    priv after_st: MachineState,
+    priv dat_v: [u8],
+    priv fb_off: [u32],
+    priv cands: [CloseCand],
+    priv min_chars: u32,
+    priv hi_chars: u32,
+    priv filter_du: u64,
+    priv filter_nt: u64,
+    priv is_bounded: bool,
+    priv collect: bool,
+}
+
+@inline(always)
+priv fn eval_close_by_fb_core(
+    g: CompiledGrammar,
+    mut ar: VmArena,
+    mut m: Matcher,
+    spec: CloseFbSpec,
+    mut out: [u32],
+    mut hits: Vec<u32>,
+) {
+    if spec.fb_off.len < 257u64 || ar.limit_hit { return };
+    let is_det: bool = !g.has_forks;
+    let cached: bool = is_det && m.fb_valid && m.fb_bounded == spec.is_bounded && states_exact_eq(ar.frames.view_of(), m.fb_st, spec.after_st);
+    let passed: [u64; 4] = m.fb_passed;
+    let after_set: Vec<MachineState> = [];
+    let tmp_fb: Vec<MachineState> = [];
+    let after_mark: u64 = ar.frames.len();
+    if !is_det {
+        ar.dedup_len = DEDUP_INACTIVE;
+        expand_eps_into(g, mut ar, spec.after_st, mut after_set);
+        if ar.limit_hit || after_set.len() == 0u64 {
+            truncate_frames(mut ar, after_mark);
+            return
+        };
+        passed = [0xffff_ffff_ffff_ffffu64; 4];
+    } else if !cached {
+        passed = [0u64; 4];
+        let cmask: [u64; 4] = fb_candidate_mask(g, spec.after_st);
+        for wi in 0u64..4u64 {
+            let bits: u64 = cmask[wi];
+            while bits != 0u64 {
+                let tz: u64 = bits.trailing_zeros();
+                bits = bits & (bits - 1u64);
+                let fb_u: u64 = (wi << 6u64) + tz;
+                let s_fb: u64 = spec.fb_off[fb_u].to_u64();
+                let e_fb: u64 = spec.fb_off[fb_u + 1u64].to_u64();
+                if s_fb < e_fb && (!spec.collect || e_fb <= spec.cands.len()) {
+                    let fm: u64 = ar.frames.len();
+                    let hit: bool = step_byte_det(g, mut ar, spec.after_st, fb_u.to_u8()) is .Some(_);
+                    truncate_frames(mut ar, fm);
+                    if ar.limit_hit { return };
+                    if hit { passed[wi] = passed[wi] | (1u64 << tz) };
+                };
+            };
+        };
+        if m.spec_depth == 0u32 && spec.after_st.stack_id.to_u64() < spec.fmark {
+            m.fb_st = spec.after_st;
+            m.fb_valid = true;
+            m.fb_bounded = spec.is_bounded;
+            m.fb_passed = passed;
+        };
+    };
+
+    for wi2 in 0u64..4u64 {
+        if ar.limit_hit { break };
+        let bits: u64 = passed[wi2];
+        while bits != 0u64 && !ar.limit_hit {
+            let tz: u64 = bits.trailing_zeros();
+            bits = bits & (bits - 1u64);
+            let fb_u: u64 = (wi2 << 6u64) + tz;
+            let s_fb: u64 = spec.fb_off[fb_u].to_u64();
+            let e_fb: u64 = spec.fb_off[fb_u + 1u64].to_u64();
+            if s_fb < e_fb && (!spec.collect || e_fb <= spec.cands.len()) {
+                let fb_mark: u64 = ar.frames.len();
+                let det_ns: MachineState = spec.after_st;
+                let run: bool = if is_det {
+                    if step_byte_det(g, mut ar, spec.after_st, fb_u.to_u8()) is .Some(ns) { det_ns = ns; true } else { false }
+                } else {
+                    tmp_fb.clear();
+                    ar.dedup_len = DEDUP_INACTIVE;
+                    for ai in 0..after_set.len() {
+                        step_byte_multi(g, mut ar, after_set[ai], fb_u.to_u8(), mut tmp_fb);
+                        if ar.limit_hit { break };
+                    };
+                    !ar.limit_hit && tmp_fb.len() > 0u64
+                };
+                if run {
+                    let after_fb: [MachineState] = if is_det { [] } else { tmp_fb.view_of() };
+                    for ci in s_fb..e_fb {
+                        if ar.limit_hit { break };
+                        let cand: CloseCand = spec.cands[ci];
+                        if cand.pre_chars >= spec.min_chars && cand.pre_chars <= spec.hi_chars {
+                            let pfx_ok: bool = if spec.collect || spec.filter_nt == 0u64 {
+                                true
+                            } else {
+                                let ps: u64 = spec.v_offs[cand.tok_id.to_u64()].to_u64();
+                                let pe: u64 = cand.suffix_off.to_u64() - 1u64;
+                                dfa_prefix_allows_close(g, spec.filter_du, spec.filter_nt, spec.dat_v, ps, pe)
+                            };
+                            if pfx_ok {
+                                let ok: bool = if (if spec.collect { cand.suffix_len <= 1u16 } else { cand.suffix_len == 1u16 }) {
+                                    true
+                                } else {
+                                    let so: u64 = cand.suffix_off.to_u64();
+                                    let sl: u64 = cand.suffix_len.to_u64();
+                                    if spec.collect && (so > spec.dat_v.len() || sl > spec.dat_v.len() - so) {
+                                        false
+                                    } else {
+                                        close_step_suffix_ok(g, mut ar, is_det, det_ns, after_fb, spec.dat_v, so + 1u64, so + sl)
+                                    }
+                                };
+                                if ok && !ar.limit_hit {
+                                    if spec.collect {
+                                        hits.push(cand.tok_id);
+                                    } else {
+                                        close_set_tok_bit(mut out, cand.tok_id);
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+                truncate_frames(mut ar, fb_mark);
+            };
+        };
+    };
+    truncate_frames(mut ar, after_mark);
+}
+
+priv fn eval_close_by_fb_ex(
+    v_offs: [u32], g: CompiledGrammar, mut ar: VmArena, fmark: u64, after_st: MachineState,
+    dat_v: [u8], fb_off: [u32], cands: [CloseCand], min_chars: u32, hi_chars: u32,
+    filter_du: u64, filter_nt: u64, is_bounded: bool, mut m: Matcher, mut out: [u32],
+) {
+    let spec = CloseFbSpec { v_offs, fmark, after_st, dat_v, fb_off, cands, min_chars, hi_chars, filter_du, filter_nt, is_bounded, collect: false };
+    let empty_hits: Vec<u32> = [];
+    eval_close_by_fb_core(g, mut ar, mut m, spec, mut out, mut empty_hits);
+}
+
+/// Deterministic close-candidate evaluator that records accepted token IDs into `hits` without
+/// mutating any caller output bitmask (so `BG_ERR_LIMIT` leaves caller buffers untouched).
+priv fn eval_close_by_fb_collect(
+    g: CompiledGrammar, mut ar: VmArena, fmark: u64, after_st: MachineState,
+    dat_v: [u8], fb_off: [u32], cands: [CloseCand], min_chars: u32, hi_chars: u32,
+    is_bounded: bool, mut m: Matcher, mut hits: Vec<u32>,
+) {
+    hits.clear();
+    if g.has_forks { return };
+    let spec = CloseFbSpec { v_offs: [], fmark, after_st, dat_v, fb_off, cands, min_chars, hi_chars, filter_du: 0u64, filter_nt: 0u64, is_bounded, collect: true };
+    let empty_vec: Vec<u32> = [];
+    let empty_out: [u32] = empty_vec.slice_mut(0u64, 0u64);
+    eval_close_by_fb_core(g, mut ar, mut m, spec, mut empty_out, mut hits);
+}
+/// Direct single-copy Fast Path 1 for deterministic `Inst.Str` at `STR_CLEAN`.
+/// Runs all potentially limit-hitting checks before writing `out`, returning `1` if handled,
+/// `0` to fall back to the staged `out_scratch` path, or `ERR_LIMIT` with `out` untouched.
+priv fn fill_str_fast_direct(
+    v: VocabIndex,
+    g: CompiledGrammar,
+    mut m: Matcher,
+    st: MachineState,
+    mut out: [u32],
+) -> i32 {
+    let mw: u64 = v.mask_words.to_u64();
+    if st.terminated || out.len() < mw || g.has_forks || m.has_override_stops || v.dialect != g.dialect { return 0i32 };
+    if st.pc.to_u64() >= g.insts.len() || st.sub != STR_CLEAN.to_u32() { return 0i32 };
+    let inst: Inst = g.insts[st.pc.to_u64()];
+    let (bounded, next): (bool, u32) = match inst {
+        .Str { bounded: b0, next: n0, .. } => (b0, n0),
+        _ => { return 0i32 }
+    };
+    let use_unbounded_tbl: bool = v.use_separate_bounded && !bounded;
+    let max_r: u32 = st.max_rem;
+    let min_r: u32 = st.min_rem;
+    let hi_b: u64 = 0u64;
+    if use_unbounded_tbl {
+        if min_r > 0u32 { return 0i32 };
+        if v.str_unbounded.combined_close0_le.len() < mw { return 0i32 };
+    } else {
+        if min_r > UNBOUNDED_LEN_BUCKET { return 0i32 };
+        let scap: u32 = v.str_bounded.slab_cap;
+        let ubkt: u32 = v.str_bounded.unbounded_bucket;
+        if max_r <= scap {
+            hi_b = max_r.to_u64();
+        } else if max_r > v.max_tok_chars {
+            hi_b = ubkt.to_u64();
+        } else {
+            return 0i32
+        };
+        if (hi_b + 1u64) * mw > v.str_bounded.combined_close0_le.len() { return 0i32 };
+    };
+
+    let ar: VmArena = m.arena;
+    m.arena = empty_vm_arena();
+    ar.limit_hit = false;
+    let fmark: u64 = ar.frames.len();
+    let hits: Vec<u32> = m.close_hits_scratch;
+    m.close_hits_scratch = [];
+    hits.clear();
+
+    if min_r <= max_r {
+        let after_st: MachineState = st;
+        after_st.pc = next;
+        after_st.sub = 0u32;
+        after_st.min_rem = 0u32;
+        after_st.max_rem = 0u32;
+        let norm_ok: bool = normalize_eps_det(g, mut ar, mut after_st);
+        if norm_ok && !ar.limit_hit && after_st.pc.to_u64() < g.insts.len() {
+            if !(g.insts[after_st.pc.to_u64()] is .Eof) {
+                let dat_v: [u8] = v.data.view_of();
+                if use_unbounded_tbl {
+                    eval_close_by_fb_collect(g, mut ar, fmark, after_st, dat_v, v.str_unbounded.by_fb_off.view_of(), v.str_unbounded.by_fb_cands.view_of(), 0u32, max_r, false, mut m, mut hits);
+                } else {
+                    eval_close_by_fb_collect(g, mut ar, fmark, after_st, dat_v, v.str_bounded.by_fb_off.view_of(), v.str_bounded.by_fb_cands.view_of(), min_r, max_r, true, mut m, mut hits);
+                };
+            };
+        };
+    };
+    let eof_s: bool = if !ar.limit_hit { can_eof_single(g, mut ar, st) } else { false };
+    let hit: bool = ar.limit_hit;
+    truncate_frames(mut ar, fmark);
+    m.arena = move ar;
+    if hit {
+        m.close_hits_scratch = move hits;
+        return ERR_LIMIT
+    };
+
+    if use_unbounded_tbl {
+        copy_words_fast(v.str_unbounded.combined_close0_le.view_of()[0..mw], mut out, mw);
+    } else {
+        let base: u64 = hi_b * mw;
+        copy_words_fast(v.str_bounded.combined_close0_le.view_of()[base..(base + mw)], mut out, mw);
+        if min_r > 0u32 {
+            let lim: u64 = min_r.to_u64();
+            if v.str_bounded.exact_close_off.len() > lim {
+                let cend: u64 = v.str_bounded.exact_close_off[lim].to_u64();
+                let etoks: [u32] = v.str_bounded.exact_close_toks.view_of();
+                let ei2: u64 = 0u64;
+                while ei2 < cend && ei2 < etoks.len() {
+                    let et: u32 = etoks[ei2];
+                    let ew: u64 = (et >> 5u32).to_u64();
+                    if ew < mw {
+                        out[ew] = out[ew] & ((1u32 << (et & 31u32)) ^ 0xffff_ffffu32);
+                    };
+                    ei2 += 1u64;
+                };
+            };
+        };
+    };
+    let hn: u64 = hits.len();
+    let hi: u64 = 0u64;
+    while hi < hn {
+        let tid: u32 = hits[hi];
+        let w: u64 = (tid >> 5u32).to_u64();
+        if w < mw {
+            out[w] = out[w] | (1u32 << (tid & 31u32));
+        };
+        hi += 1u64;
+    };
+    m.close_hits_scratch = move hits;
+    finalize_mask_tail_eof(v, m, eof_s, mut out);
+    1i32
+}
+
+priv fn eval_close_by_fb(
+    g: CompiledGrammar,
+    mut ar: VmArena,
+    fmark: u64,
+    after_st: MachineState,
+    dat_v: [u8],
+    fb_off: [u32],
+    cands: [CloseCand],
+    min_chars: u32,
+    hi_chars: u32,
+    is_bounded: bool,
+    mut m: Matcher,
+    mut out: [u32],
+) {
+    let empty_offs: [u32; 0] = [];
+    eval_close_by_fb_ex(empty_offs, g, mut ar, fmark, after_st, dat_v, fb_off, cands, min_chars, hi_chars, 0u64, 0u64, is_bounded, mut m, mut out);
+}

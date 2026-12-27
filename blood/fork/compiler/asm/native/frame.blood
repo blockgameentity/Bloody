@@ -1,0 +1,689 @@
+/// Frame colouring and persistent stack-frame planning for the shared
+/// native backend: spill liveness, slot homes, and frame layout helpers.
+namespace compiler
+
+// Frame colouring. Number instructions in layout order, not dominance order. Every
+// interval is closed: an argument and a call result, or a dead owner and the value
+// that replaces it, must still have different addresses during this instruction.
+struct SpillLife {
+    first: Option<u64> = .None
+    last: u64 = 0
+    pin: bool = false
+    priv array_init: Option<(u64, u64)> = .None
+    written: Option<u64> = .None
+    other_defs: Vec<u64> = []
+    entries: Vec<u64> = []
+}
+
+priv fn SpillLife.note_first(mut r: SpillLife, at: u64) {
+    let earlier = match r.first { .None => true, .Some(f) => at < f }
+    if earlier { r.first = .Some(at) }
+}
+
+fn SpillLife.touch(mut r: SpillLife, b: u64, at: u64, write: bool) {
+    r.note_first(at)
+    if at > r.last { r.last = at }
+    if r.written is .Some(w) && w == b { return }
+    if write {
+        if r.written is .Some(w) { r.other_defs.push(w) }
+        r.written = .Some(b)
+    } else if r.entries.len() == 0 || r.entries[r.entries.len() - 1] != b { r.entries.push(b) }
+}
+
+struct SpillBlock { first: u64 = 0, last: u64 = 0, preds: Vec<u64> = [] }
+
+/// Sparse backwards liveness. A read before the first local definition needs the
+/// incoming value on *every* edge. Stop at the last definition on each path, not
+/// at a jump in layout order. One visited stamp per block also handles back edges;
+/// `defs` holds matching O(1) definition stamps when `other_defs` is non-empty so
+/// `seen` records only visited blocks. An empty `defs` is lazily filled with `0`,
+/// so callers reusing it must pass distinct non-zero `stamp` values (or pre-fill
+/// `defs` to length `cfg.len()` with `seen`'s unused sentinel).
+fn SpillLife.extend_with(mut r: SpillLife, cfg: Vec<SpillBlock>, mut seen: Vec<u64>, mut defs: Vec<u64>, stamp: u64) {
+    if r.entries.len() == 0 { return }
+    let has_other = r.other_defs.len() > 0
+    if has_other {
+        if defs.len() == 0 { defs = Vec.filled(cfg.len(), 0u64) }
+        for d in r.other_defs {
+            if d < defs.len() { defs[d] = stamp }
+        }
+    }
+    while (try r.entries.pop()) is .Ok(b) {
+        if seen[b] == stamp { continue }
+        seen[b] = stamp
+        r.note_first(cfg[b].first)
+        for p in cfg[b].preds {
+            if cfg[p].last > r.last { r.last = cfg[p].last }
+            let killed = (r.written is .Some(w) && w == p) || (has_other && defs[p] == stamp)
+            if !killed && seen[p] != stamp { r.entries.push(p) }
+        }
+    }
+}
+
+fn SpillLife.extend(mut r: SpillLife, cfg: Vec<SpillBlock>, mut seen: Vec<u64>, stamp: u64) {
+    let defs: Vec<u64> = if stamp == 0 && r.entries.len() > 0 && r.other_defs.len() > 0 {
+        Vec.filled(cfg.len(), 1u64)
+    } else { [] }
+    r.extend_with(cfg, mut seen, mut defs, stamp)
+}
+
+/// Machine-only uses omitted from BIR's value metadata: the operands printed on
+/// a failed assertion and the owner consumed by an otherwise empty ContractEnd.
+priv fn spill_reads(mut reads: Vec<u32>, inst: BirInst, program: Option<NativeProgram>, id: u32, i: u64) {
+    if inst.ownership is .Some(.DropValue { src }) { reads.push(operand_reg(src)) }
+    if inst.op is .TestCheck && program is .Some(s) && s.checks.lookup_at(id, i) is .Some(.Full { arm }) {
+        reads.push(arm.l)
+        reads.push(arm.r)
+    }
+}
+
+priv fn is_plain_scalar_ty(m: BirModule, ty: u32) -> bool {
+    let slot = ty.to_u64()
+    slot < m.types.len() && (m.types[slot] is .Unit | .Scalar | .Bool)
+}
+
+priv fn fn_formal_at(m: BirModule, callee_row: Option<u64>, i: u64) -> Option<(u32, ParamConvention)> {
+    let .Some(row) = callee_row else { return .None }
+    if i >= m.functions[row].function.params.len() { return .None }
+    let p = m.functions[row].function.params[i]
+    .Some((p.ty, p.convention))
+}
+
+priv fn call_arg_may_escape(abi: Option<FnAbi>, i: u64) -> bool {
+    let .Some(a) = abi else { return true }
+    !(i < a.escape.len() && a.escape[i] is PtrEscape.Cannot)
+}
+
+priv fn param_abi_may_pass_ptr(m: BirModule, mut memo: AbiMemo, pa: ParamAbi, formal_ty: u32, exported: bool) -> bool {
+    match pa {
+        ParamAbi.RefPtr | ParamAbi.UnpackedSlice => true
+        ParamAbi.AggregateByMovePtr | ParamAbi.Scalar | ParamAbi.Coerced => {
+            if exported && is_aggregate_ty(m, mut memo, formal_ty) {
+                // `arm_record`'s `CPass.Memory` decision is identical across Darwin and Linux ARM64;
+                // x86-64 rejects direct `@export` calls in `NativeCode.fn_sig`.
+                if (try arm_record(m, mut memo, formal_ty, .Aarch64MacOs)) is .Ok(s) { s.sret } else { true }
+            } else {
+                pa is ParamAbi.AggregateByMovePtr
+            }
+        }
+    }
+}
+
+priv fn call_val_may_pass_ptr(
+    m: BirModule,
+    mut memo: AbiMemo,
+    actual_ty: u32,
+    arg_conv: ParamConvention,
+    formal: Option<(u32, ParamConvention)>,
+    exported: bool,
+    abi: Option<FnAbi>,
+    i: u64,
+) -> bool {
+    if arg_conv is .Inout || actual_ty.to_u64() >= m.types.len() { return true }
+    let .Some((formal_ty, formal_conv)) = formal else { return true }
+    if formal_conv is .Inout || formal_ty.to_u64() >= m.types.len() { return true }
+    if is_plain_scalar_ty(m, actual_ty) && is_plain_scalar_ty(m, formal_ty) { return false }
+    if abi is .Some(a) && i < a.params.len() {
+        param_abi_may_pass_ptr(m, mut memo, a.params[i], formal_ty, exported)
+    } else {
+        let pa = param_abi(m, mut memo, formal_ty, formal_conv)
+        param_abi_may_pass_ptr(m, mut memo, pa, formal_ty, exported)
+    }
+}
+
+priv fn call_arg_needs_pin_check(m: BirModule, f: BirFunction, arg: BirCallArg, formal: Option<(u32, ParamConvention)>) -> bool {
+    match arg {
+        .ByPlace => true
+        .ByValue { reg, convention } => {
+            if convention is .Inout { return true }
+            let .Some((formal_ty, formal_conv)) = formal else { return true }
+            if formal_conv is .Inout { return true }
+            !(is_plain_scalar_ty(m, f.reg_types[reg.to_u64()]) && is_plain_scalar_ty(m, formal_ty))
+        }
+    }
+}
+
+priv struct CallPinInfo {
+    priv formal: Option<(u32, ParamConvention)>
+    priv exported: bool
+    priv index: u64
+}
+
+priv fn pin_call_arg(
+    m: BirModule,
+    mut memo: AbiMemo,
+    f: BirFunction,
+    n: u64,
+    arg: BirCallArg,
+    abi: Option<FnAbi>,
+    info: CallPinInfo,
+    mut lives: Vec<SpillLife>,
+) {
+    match arg {
+        .ByPlace { place, .. } => lives[n + place.root.to_u64()].pin = true
+        .ByValue { reg, convention } => {
+            if call_val_may_pass_ptr(m, mut memo, f.reg_types[reg.to_u64()], convention, info.formal, info.exported, abi, info.index) {
+                lives[reg.to_u64()].pin = true
+            }
+        }
+    }
+}
+
+/// A place lender or the address kept in a stack closure cannot expire on its
+/// last syntactic use. A regular load copies bytes; a borrowed inline string,
+/// in contrast, can be rehomed to point back into the lender's cell.
+priv fn spill_lenders(m: BirModule, mut memo: AbiMemo, f: BirFunction, inst: BirInst, sites: Option<NativeProgram>, ids: LocalOperands, mut lives: Vec<SpillLife>) {
+    let n = f.reg_types.len()
+    match inst.op {
+        .Call { dst, callee, args } => if args.len() > 0 {
+            let callee_row = fn_row(memo.functions, callee)
+            let check = for i in 0..args.len() {
+                if call_arg_needs_pin_check(m, f, args[i], fn_formal_at(m, callee_row, i)) { break true }
+            } else { false }
+            if check {
+                // A pointer-carrying return or mut parameter can retain a loan;
+                // otherwise follow `FnAbi.escape`, failing closed on missing
+                // callees, bodyless cross-unit stubs, and out-of-range indices.
+                let exported = callee_row is .Some(row) && m.functions[row].function.export_name is .Some
+                let lends = reg_carries_pointer(m, mut memo, f, dst)
+                for i in 0..args.len() {
+                    let formal = fn_formal_at(m, callee_row, i)
+                    if args[i] is .ByPlace { convention: .Inout, .. }
+                        || args[i] is .ByValue { convention: .Inout, .. }
+                        || formal is .Some((_, .Inout)) {
+                        lends = true
+                    }
+                }
+                let abi: Option<FnAbi> = if !lends && callee_row is .Some(row) {
+                    .Some(callee_abi(m, mut memo, callee, m.functions[row].function))
+                } else { .None }
+                for i in 0..args.len() {
+                    if lends || call_arg_may_escape(abi, i) {
+                        let info = CallPinInfo { formal: fn_formal_at(m, callee_row, i), exported, index: i }
+                        pin_call_arg(m, mut memo, f, n, args[i], abi, info, mut lives)
+                    }
+                }
+            }
+        }
+        .CallFn { callee, args, .. } => if args.len() > 0 {
+            let callee_ty = f.reg_types[callee.to_u64()].to_u64()
+            // Indirect calls have no static callee ABI, so pin every place and
+            // every register argument that may cross by pointer unconditionally.
+            for i in 0..args.len() {
+                let formal: Option<(u32, ParamConvention)> = if callee_ty < m.types.len() {
+                    match m.types[callee_ty] {
+                        .Fn { params, .. } | .Closure { params, .. } if i < params.len() => .Some((params[i].ty, params[i].convention))
+                        _ => .None
+                    }
+                } else { .None }
+                let info = CallPinInfo { formal, exported: false, index: i }
+                pin_call_arg(m, mut memo, f, n, args[i], Option<FnAbi>.None, info, mut lives)
+            }
+        }
+        .MakeStackFn => {
+            for r in ids.reads { lives[r.to_u64()].pin = true }
+            for s in ids.slots { lives[n + s.to_u64()].pin = true }
+        }
+        .RtSlicePtr { src, .. } | .RtStrParts { src, .. } | .RtJobParts { src, .. }
+        | .StrSlice { src, .. } | .SliceSub { src, .. } => lives[src.to_u64()].pin = true
+        .LendPlace | .AtomicAddr | .BufSlice | .BufStrView | .RtSliceFromParts | .RtBindBorrow | .CCall => {
+            for s in ids.slots { lives[n + s.to_u64()].pin = true }
+        }
+        .LoadPlace { dst, place } if inst.ownership is .Some(.Read) && sites is .Some(s) && s.inline_strings.contains(f.reg_types[dst.to_u64()]) => lives[n + place.root.to_u64()].pin = true
+        _ => ()
+    }
+    match inst.ownership {
+        .Some(.Lend { access, .. }) => {
+            let root = access_place(access).root.to_u64()
+            if root < f.slots.len() { lives[n + root].pin = true }
+        }
+        .Some(.LendValue { src, .. }) => {
+            let r = src.to_u64()
+            if r < n { lives[r].pin = true }
+        }
+        _ => ()
+    }
+}
+
+/// A whole scalar array store has no ownership glue and can be a change of name.
+priv fn array_store_source(m: BirModule, f: BirFunction, inst: BirInst, program: Option<NativeProgram>) -> Option<u64> {
+    let .StorePlace { place, src } = inst.op else { return .None }
+    if !slot_whole_access_ok(f, false, place, src) { return .None }
+    if inst.ownership is .Some(row) {
+        let .Fill { access: .Root { at }, src: value } = row else { return .None }
+        if at.root != place.root || at.projections.len() != 0 || operand_reg(value) != src { return .None }
+    }
+    let ri = src.to_u64()
+    if f.counted is .Some(own) && own.regs[ri].needs_zero { return .None }
+    if program is .Some(sites) && sites.glue.contains(f.reg_types[ri]) { return .None }
+    let ty = f.reg_types[ri].to_u64()
+    if ty < m.types.len() && m.types[ty] is .Array { elem, .. } && is_plain_scalar_ty(m, elem) {
+        return .Some(ri)
+    }
+    .None
+}
+
+priv fn spill_lives(m: BirModule, mut memo: AbiMemo, f: BirFunction, program: Option<NativeProgram>) -> Vec<SpillLife> fails { NativeGap } {
+    let n = f.reg_types.len()
+    let lives = Vec.filled(n + f.slots.len(), SpillLife {})
+    let cfg = Vec.filled(f.blocks.len(), SpillBlock {})
+    let owned = Vec.filled(f.slots.len(), false)
+    if f.counted is .Some(own) {
+        if !counted_bounds_ok(own, f) { fail NativeGap.Ownership(.InvalidSolution) }
+        for i in 0..f.slots.len() {
+            owned[i] = !own.slots[i].borrowed && owns_buf(m, f.slots[i].ty, mut memo)
+        }
+    }
+    for i in 0..f.slots.len() {
+        let s = f.slots[i]
+        if s.guarded || !(s.kind is .Temp | .Local) { lives[n + i].pin = true }
+    }
+    for p in f.params {
+        if p.slot.to_u64() >= f.slots.len() { fail NativeGap.Local(p.slot) }
+        lives[n + p.slot.to_u64()].pin = true
+        lives[n + p.slot.to_u64()].first = .Some(0)
+    }
+    let at = 0u64
+    let states: Vec<SlotState> = []
+    let ids = LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+    for b in 0..f.blocks.len() {
+        let block = f.blocks[b]
+        cfg[b].first = at
+        if f.counted is .Some(own) {
+            states.clear()
+            states.append_copy(own.blocks[b].entry)
+            for r in own.blocks[b].dead_on_entry { lives[r.to_u64()].touch(b, at, false) }
+        }
+        for ii in 0..block.insts.len() {
+            at += 1
+            let inst = block.insts[ii]
+            slot_clear_locals(mut ids)
+            BirIds.push_locals(inst.op, mut ids)
+            spill_reads(mut ids.reads, inst, program, block.id, ii)
+            if f.counted is .Some(own) {
+                for r in own.blocks[b].insts[ii].dead_uses { ids.reads.push(r) }
+            }
+            for r in ids.reads {
+                let i = r.to_u64()
+                if i >= n { fail NativeGap.Local(r) }
+                lives[i].touch(b, at, false)
+            }
+            for r in ids.defs {
+                if r.to_u64() >= n { fail NativeGap.Local(r) }
+                lives[r.to_u64()].touch(b, at, true)
+            }
+            for s in ids.slots {
+                let i = s.to_u64()
+                if i >= f.slots.len() { fail NativeGap.Local(s) }
+                // A full write kills the incoming contents unless the old owner
+                // is read by a replace. A projection never defines the root.
+                let full = inst.op is .StorePlace { place, .. } && place.projections.len() == 0
+                let replace = inst.ownership is .Some(.Replace) || (owned[i] && !(states[i] is .Uninit))
+                if full && !replace && lives[n + i].first is .None && array_store_source(m, f, inst, program) is .Some(src) {
+                    lives[n + i].array_init = .Some((src, at))
+                }
+                lives[n + i].touch(b, at, full && !replace)
+            }
+            spill_lenders(m, mut memo, f, inst, program, ids, mut lives)
+            if f.counted is .Some(own) {
+                let info = own.blocks[b].insts[ii]
+                if info.unused_def is .Some(r) { lives[r.to_u64()].touch(b, at, false) }
+                step_ownership(mut states, info)
+            }
+        }
+        at += 1
+        cfg[b].last = at
+        match block.term {
+            .Branch { cond: r, .. } | .Switch { discr: r, .. } | .Return { value: r, .. } => {
+                if r.to_u64() >= n { fail NativeGap.Local(r) }
+                lives[r.to_u64()].touch(b, at, false)
+            }
+            .Trap | .Jump | .Interrupt => ()
+        }
+        if block.term is .Return || block.term is .Interrupt {
+            for i in 0..states.len() {
+                if owned[i] && dropped_at_return(f.slots[i]) && !(states[i] is .Uninit) { lives[n + i].touch(b, at, false) }
+            }
+        }
+        for succ in successors(block.term) {
+            if succ.to_u64() >= cfg.len() { fail NativeGap.Local(succ) }
+            cfg[succ.to_u64()].preds.push(b)
+        }
+        at += 1
+    }
+    // Zero is an ordinary reaching definition. An unconditional first write
+    // kills it. Otherwise extend includes the entry (and every intervening
+    // back edge); a prologue clear can never touch a parameter, which is pinned.
+    let seen = Vec.filled(cfg.len(), 0u64)
+    let defs: Vec<u64> = []
+    for i in 0..lives.len() {
+        if lives[i].pin || lives[i].entries.len() == 0 { continue }
+        if lives[i].other_defs.len() == 0 { lives[i].extend(cfg, mut seen, i + 1) }
+        else { lives[i].extend_with(cfg, mut seen, mut defs, i + 1) }
+    }
+    lives
+}
+
+@derive(Copy)
+struct NativeHome { depth: u64 = 0, size: u64, align: u64 }
+struct NativeHomes {
+    cells: Vec<NativeHome> = []
+    used: u64 = 0
+    largest: u64 = 0
+    align: u64 = 16
+    peak: u64 = 0
+}
+
+/// Limit excess scratch, not the bytes the function simultaneously needs.
+/// Before colouring the allowance was two copies of its largest value. Keep
+/// this for explicit aggregates, but count the measured active set when it
+/// is larger. Dead declarations, padding and fragmentation don't qualify.
+/// The target's absolute limit and stack probes apply to the full amount.
+fn NativeHomes.limit(h: NativeHomes) -> u64 {
+    32768 + (if h.peak > 2 * h.largest { h.peak } else { 2 * h.largest })
+}
+
+fn NativeHome.extent(h: NativeHome) -> u64 {
+    h.size + (if h.align > 16 { h.align - 16 } else { 0u64 })
+}
+
+fn NativeHome.below(h: NativeHome, top: u64) -> u64 fails { NativeGap } {
+    if h.align == 0u64 || (h.align & (h.align - 1u64)) != 0u64 { fail NativeGap.Extent(h.align) }
+    let pad = if h.align > 16u64 { h.align - 16u64 } else { 0u64 }
+    let ext = checked_add(h.size, pad) ?? fail NativeGap.Extent(h.size)
+    let end = checked_add(top, ext) ?? fail NativeGap.Extent(top)
+    let depth = align_up(end, if h.align > 16u64 { 16u64 } else { h.align }) ?? fail NativeGap.Extent(end)
+    if depth > MAX_STACK_FRAME_BYTES { fail NativeGap.Extent(depth) }
+    depth
+}
+
+priv fn native_prepare_home(m: BirModule, mut memo: AbiMemo, f: BirFunction, indirect: Vec<bool>, n: u64, i: u64, dead: bool, mut out: NativeHomes) -> Option<NativeHome> fails { NativeGap } {
+    let ty = if i < n { f.reg_types[i] } else { f.slots[i - n].ty }
+    let h = if i >= n && indirect[i - n] { TypeLayout { size: 8, align: 8 } }
+        else { type_layout(m, mut memo, ty) ?? fail NativeGap.Layout(ty) }
+    if dead {
+        out.cells.push(NativeHome { size: 0, align: 1 })
+        return .None
+    }
+    if h.align > MAX_STACK_FRAME_BYTES { fail NativeGap.Extent(h.align) }
+    if h.size > MAX_STACK_FRAME_BYTES { fail NativeGap.Extent(h.size) }
+    if h.size == 0 { h.size = 8; if h.align <= 1 { h.align = 8 } }
+    if h.size > out.largest { out.largest = h.size }
+    if h.align > out.align { out.align = h.align }
+    .Some(NativeHome { size: h.size, align: h.align })
+}
+
+/// A solved body often retains type ids for values removed by earlier passes. An entirely absent id
+/// gets no bytes, not even prologue zeroing. Without the ownership
+/// solution keep the declared storage (including unreferenced locals).
+priv fn native_homes(m: BirModule, mut memo: AbiMemo, f: BirFunction, indirect: Vec<bool>, program: Option<NativeProgram>) -> NativeHomes fails { NativeGap } {
+    let out = NativeHomes {}
+    let n = f.reg_types.len()
+    let lives = spill_lives(m, mut memo, f, program)?
+    let shared: Vec<(u64, u64)> = []
+    let order: Vec<(u64, u64)> = []
+    for i in 0..lives.len() {
+        let dead = f.counted is .Some && lives[i].first is .None &&
+            (i < n || (f.slots[i - n].kind is .Local | .Temp && !f.slots[i - n].guarded))
+        let .Some(cell) = native_prepare_home(m, mut memo, f, indirect, n, i, dead, mut out)? else { continue }
+        match lives[i].first {
+            .None => {
+                cell.depth = cell.below(out.used)?
+                out.used = cell.depth
+            }
+            .Some(first) => {
+                if lives[i].pin {
+                    cell.depth = cell.below(out.used)?
+                    out.used = cell.depth
+                    out.peak += cell.size
+                } else if lives[i].array_init is .Some((src, at)) && first == at && lives[src].last == at && !lives[src].pin {
+                    let end = lives[i].last
+                    lives[src].last = end
+                    shared.push((i, src))
+                } else {
+                    order.push((first, i))
+                }
+            }
+        }
+        out.cells.push(cell)
+    }
+    color_homes(move order, lives, mut out)?
+    for (slot, src) in shared { out.cells[slot].depth = out.cells[src].depth }
+    out
+}
+
+priv fn color_homes(move order: Vec<(u64, u64)>, lives: Vec<SpillLife>, mut out: NativeHomes) fails { NativeGap } {
+    order.sort_by(|a: (u64, u64), b: (u64, u64)| -> Ordering { a.0.cmp(b.0).then(a.1.cmp(b.1)) })
+    if order.len() > HOME_LINEAR_LIMIT {
+        // Real TypeLayout alignments are powers of two; guard here so home_color_heap only sees
+        // effective alignments in {1, 2, 4, 8, 16} (clamped above 16) and stays strictly O(log N).
+        let all_pow2 = for (_, idx) in order {
+            let a = out.cells[idx].align
+            if a > 1 && a < 16 && !cf_is_pow2(a) { break false }
+        } else { true }
+        if all_pow2 { return home_color_heap(order, lives, mut out)? }
+    }
+    // In depth order the active intervals describe *all* holes. Expiring a
+    // value coalesces both adjacent holes, so several words can become one
+    // record, and a record can later hold several simultaneous words.
+    let fixed = out.used
+    let used = out.peak
+    let active: Vec<u64> = []
+    for (first, i) in order {
+        let h = out.cells[i]
+        let depth = h.below(fixed)?
+        let count = 0u64
+        let before = 0u64
+        for j in 0..active.len() {
+            let k = active[j]
+            let other = out.cells[k]
+            if lives[k].last < first { used -= other.size; continue }
+            if depth > other.depth - other.extent() {
+                depth = h.below(other.depth)?
+                before = count + 1
+            }
+            active.items.set(count, k)
+            count += 1
+        }
+        active.items.truncate(count)
+        active.insert_copy(before, i) ?? fail NativeGap.Extent(depth)
+        used += h.size
+        if used > out.peak { out.peak = used }
+        if depth > out.used { out.used = depth }
+        out.cells[i].depth = depth
+    }
+}
+
+/// Canonical callee-saved register bitsets shared across frame layout,
+/// prologue/epilogue emission, and `check_stack_slots`:
+/// - x86-64 SysV64: GP bits `0..=4` (`Rbx, R12, R13, R14, R15`), no FP regs.
+/// - ARM64 AAPCS64/Apple: GP bits `0..=9` (`X19..=X28`), FP bits `0..=7`
+///   (`D8..=D15`, low 64 bits).
+priv const CALLEE_GP_X64_MASK: u16 = 0x001fu16
+priv const CALLEE_FP_X64_MASK: u16 = 0u16
+priv const CALLEE_GP_ARM64_MASK: u16 = 0x03ffu16
+priv const CALLEE_FP_ARM64_MASK: u16 = 0x00ffu16
+
+/// Allowed `(gp, fp)` callee-saved bitsets for the active native target.
+priv fn native_callee_masks(x86: bool) -> (u16, u16) {
+    if x86 { (CALLEE_GP_X64_MASK, CALLEE_FP_X64_MASK) }
+    else { (CALLEE_GP_ARM64_MASK, CALLEE_FP_ARM64_MASK) }
+}
+
+/// Number of set bits (saved 8-byte slots) in a callee-saved register mask.
+priv fn native_callee_count(mask: u16) -> u64 {
+    let cur = mask
+    let count = 0u64
+    while cur != 0u16 {
+        cur &= cur - 1u16
+        count += 1u64
+    }
+    count
+}
+
+struct NativeFrame {
+    homes: NativeHomes
+    indirect: Vec<bool>
+    guard: Vec<i32> = []
+    env: Map<u32, NativeEnv> = Map.new()
+    snapshots: Vec<NativeSnapshot> = []
+    sret: i32 = 0
+    blame: i32 = 0
+    saved: i32 = 0
+    stage: i32 = 0
+    deadlines: i32 = 0
+    callee_gp: u16 = 0
+    callee_fp: u16 = 0
+    callee_gp_off: i32 = 0
+    callee_fp_off: i32 = 0
+    promoted: Vec<NativeSlotLoc> = []
+    bytes: u64 = 0
+}
+fn NativeFrame.alloc(mut h: NativeFrame, size: u64, align: u64) -> i32 fails { NativeGap } {
+    h.bytes = NativeHome { size, align }.below(h.bytes)?
+    -h.bytes.to_i32()
+}
+fn NativeBody.ty(b: NativeBody, r: u32) -> u32 { b.f.reg_types[r.to_u64()] }
+fn NativeBody.reg(b: NativeBody, r: u32) -> i32 { -b.frame.homes.cells[r.to_u64()].depth.to_i32() }
+fn NativeBody.slot(b: NativeBody, i: u32) -> NativeHome { b.frame.homes.cells[b.f.reg_types.len() + i.to_u64()] }
+fn NativeBody.local(b: NativeBody, i: u32) -> i32 { -b.slot(i).depth.to_i32() }
+fn NativeBody.promoted_loc(b: NativeBody, i: u32) -> NativeSlotLoc {
+    let idx = i.to_u64()
+    if idx < b.frame.promoted.len() { b.frame.promoted[idx] } else { .Stack }
+}
+fn NativeBody.layout(b: NativeBody, mut memo: AbiMemo, ty: u32) -> TypeLayout fails { NativeGap } {
+    type_layout(b.m, mut memo, ty) ?? fail NativeGap.Layout(ty)
+}
+fn NativeCode.size(mut c: NativeCode, body: NativeBody, ty: u32) -> u64 fails { NativeGap } {
+    body.layout(mut c.memo, ty)?.size
+}
+fn NativeCode.bytes(mut c: NativeCode, body: NativeBody, reg: u32) -> u64 fails { NativeGap } {
+    c.size(body, body.ty(reg))?
+}
+priv fn native_align(n: u64, a: u64) -> u64 { if a <= 1 || n % a == 0 { n } else { n + (a - n % a) } }
+priv fn native_word_left(size: u64, k: u64) -> u64 {
+    let at = k * 8
+    if size <= at { 0 } else if size - at >= 8 { 8 } else { size - at }
+}
+
+/// Plan the persistent frame once. Argument staging is a separate probed
+/// reservation for the exact crossing (not the worst call in every block).
+/// Uncolored monotonic bump-allocated fallback used only if `check_stack_slots`
+/// refuses a colored frame. Every live/required cell gets disjoint bytes.
+priv fn native_homes_bump(m: BirModule, mut memo: AbiMemo, f: BirFunction, indirect: Vec<bool>, program: Option<NativeProgram>) -> NativeHomes fails { NativeGap } {
+    let out = NativeHomes {}
+    let n = f.reg_types.len()
+    let total = n + f.slots.len()
+    let touched = Vec.filled(total, f.counted is .None)
+    if f.counted is .Some(own) {
+        if !counted_bounds_ok(own, f) { fail NativeGap.Ownership(.InvalidSolution) }
+        for i in 0..f.slots.len() {
+            if f.slots[i].guarded || !(f.slots[i].kind is .Temp | .Local) { touched[n + i] = true }
+        }
+        for p in f.params {
+            if p.slot.to_u64() >= f.slots.len() { fail NativeGap.Local(p.slot) }
+            touched[n + p.slot.to_u64()] = true
+        }
+        let ids = LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+        for b in 0..f.blocks.len() {
+            let block = f.blocks[b]
+            for r in own.blocks[b].dead_on_entry { if r.to_u64() < n { touched[r.to_u64()] = true } }
+            for ii in 0..block.insts.len() {
+                slot_clear_locals(mut ids)
+                BirIds.push_locals(block.insts[ii].op, mut ids)
+                spill_reads(mut ids.reads, block.insts[ii], program, block.id, ii)
+                for r in own.blocks[b].insts[ii].dead_uses { ids.reads.push(r) }
+                for r in ids.reads { if r.to_u64() < n { touched[r.to_u64()] = true } }
+                for r in ids.defs { if r.to_u64() < n { touched[r.to_u64()] = true } }
+                for s in ids.slots { if s.to_u64() < f.slots.len() { touched[n + s.to_u64()] = true } }
+                if own.blocks[b].insts[ii].unused_def is .Some(r) && r.to_u64() < n { touched[r.to_u64()] = true }
+            }
+            match block.term {
+                .Branch { cond: r, .. } | .Switch { discr: r, .. } | .Return { value: r, .. } => {
+                    if r.to_u64() < n { touched[r.to_u64()] = true }
+                }
+                .Trap | .Jump | .Interrupt => ()
+            }
+        }
+    }
+    for i in 0..total {
+        let .Some(cell) = native_prepare_home(m, mut memo, f, indirect, n, i, !touched[i], mut out)? else { continue }
+        cell.depth = cell.below(out.used)?
+        out.used = cell.depth
+        out.cells.push(cell)
+    }
+    out
+}
+
+priv fn native_indirect_slots(f: BirFunction, sig: NativeSig) -> Vec<bool> fails { NativeGap } {
+    if sig.args.len() != f.params.len() { fail NativeGap.Call(.ArgCountMismatch) }
+    let indirect = Vec.filled(f.slots.len(), false)
+    for i in 0..f.params.len() {
+        let slot = f.params[i].slot.to_u64()
+        if slot >= f.slots.len() { fail NativeGap.Local(f.params[i].slot) }
+        indirect[slot] = sig.args[i].indirect
+    }
+    indirect
+}
+
+fn NativeCode.build_frame_with_callee(mut c: NativeCode, m: BirModule, f: BirFunction, sig: NativeSig, sites: Option<NativeProgram>, colored: bool, callee_gp: u16, callee_fp: u16) -> NativeFrame fails { NativeGap } {
+    let (gp_allowed, fp_allowed) = native_callee_masks(c.x86())
+    if (callee_gp & (0xffffu16 ^ gp_allowed)) != 0u16 || (callee_fp & (0xffffu16 ^ fp_allowed)) != 0u16 {
+        fail NativeGap.Frame(.InvalidFrame)
+    }
+    let indirect = native_indirect_slots(f, sig)?
+    let homes = if colored { native_homes(m, mut c.memo, f, indirect, sites)? } else { native_homes_bump(m, mut c.memo, f, indirect, sites)? }
+    let frame = NativeFrame { bytes: homes.used, homes, indirect }
+    for slot in f.slots {
+        let off = if slot.guarded { frame.alloc(1, 1)? } else { 0i32 }
+        frame.guard.push(off)
+    }
+    if sig.ret.sret { frame.sret = frame.alloc(8, 8)? }
+    if sig.caller is .Some { frame.blame = frame.alloc(16, 8)? }
+    if f.counted is .Some {
+        frame.saved = frame.alloc(64, 16)?
+        let stage = 0u64
+        for block in f.blocks {
+            for inst in block.insts {
+                if native_replacement(m, mut c.memo, f, inst) is .Some(r) {
+                    let h = frame.homes.cells[r]
+                    if h.extent() > stage { stage = h.extent() }
+                }
+                if inst.op is .MakeStackFn { dst, code, captures } && captures.len() > 0 {
+                    let packet = sites is .Some(p) && p.packets.contains(dst)
+                    frame.environment(m, mut c.memo, f, code, dst, captures, packet)?
+                }
+            }
+        }
+        if stage > 0 { frame.stage = frame.alloc(stage, 16)? }
+    }
+    if sites is .Some(p) && (f.budget is .Some || !(p.steps is .Off)) { frame.deadlines = frame.alloc(48, 8)? }
+    if callee_gp != 0u16 {
+        frame.callee_gp = callee_gp
+        frame.callee_gp_off = frame.alloc(native_callee_count(callee_gp) * 8u64, 8u64)?
+    }
+    if callee_fp != 0u16 {
+        frame.callee_fp = callee_fp
+        frame.callee_fp_off = frame.alloc(native_callee_count(callee_fp) * 8u64, 8u64)?
+    }
+    frame.bytes = native_align(frame.bytes, 16)
+    if sites is .Some && frame.bytes > frame.homes.limit() { fail NativeGap.Extent(frame.bytes) }
+    if frame.bytes >= MAX_STACK_FRAME_BYTES || (c.x86() && frame.bytes > 1048576) { fail NativeGap.Extent(frame.bytes) }
+    frame
+}
+
+fn NativeCode.frame_with_callee(mut c: NativeCode, m: BirModule, f: BirFunction, sig: NativeSig, sites: Option<NativeProgram>, callee_gp: u16, callee_fp: u16) -> NativeFrame fails { NativeGap } {
+    let frame = c.build_frame_with_callee(m, f, sig, sites, true, callee_gp, callee_fp)?
+    if check_stack_slots(m, mut c.memo, f, sig, sites, frame, c.x86()) is .Some {
+        let bump = c.build_frame_with_callee(m, f, sig, sites, false, callee_gp, callee_fp)?
+        if check_stack_slots(m, mut c.memo, f, sig, sites, bump, c.x86()) is .Some {
+            fail NativeGap.Frame(.InvalidFrame)
+        }
+        return bump
+    }
+    frame
+}
+
+fn NativeCode.frame(mut c: NativeCode, m: BirModule, f: BirFunction, sig: NativeSig, sites: Option<NativeProgram>) -> NativeFrame fails { NativeGap } {
+    c.frame_with_callee(m, f, sig, sites, 0u16, 0u16)?
+}

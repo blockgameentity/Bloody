@@ -1,0 +1,634 @@
+/// Offline-testable Win32 error/exit-code mapping, `PATH`/`PATHEXT` resolution,
+/// MSVCRT command-line quoting, and UTF-16 environment encoding for `win_process.blood`.
+namespace std;
+
+// ---------------------------------------------------------------------------
+// Pure Blood Windows helpers (100% offline, testable on all OSes)
+// ---------------------------------------------------------------------------
+
+/// Maps a Win32 error code from `GetLastError()` to `std.sys.IoError`. Every
+/// `IoKind.Other.code` is a target errno, including for Winsock and unmapped Win32 codes.
+/// Invalid handles, overlong filenames, and bad executable formats keep their `Invalid` classification.
+pub fn std.sys.win_error_to_io(code: u32, path: str) -> std.sys.IoError {
+    if code == WINP_ERROR_INVALID_HANDLE || code == WINP_ERROR_FILENAME_EXCED_RANGE || code == WINP_ERROR_BAD_EXE_FORMAT {
+        return std.sys.io(.Invalid, path)
+    }
+    std.sys.io_of(std.sys.win32_error_to_errno(code), path)
+}
+
+/// Maps a 32-bit Win32 process exit code (`DWORD` from `GetExitCodeProcess`, read ONLY after
+/// waiting on `hProcess`!) to `std.sys.Exit` without ever truncating a non-zero exit code to
+/// `Exit.Code { code: 0 }`:
+///
+/// - `0` -> `Exit.Code { code: 0 }`
+/// - Known NTSTATUS crash/signal codes (`0xC000013A` CONTROL_C_EXIT -> 2, `0xC000001D`
+///   ILLEGAL_INSTRUCTION -> 4, `0x80000003` BREAKPOINT -> 5, `0xC0000409` FAST_FAIL /
+///   `0xC0000374` HEAP_CORRUPTION -> 6, `0xC000008E..=0xC0000095` arithmetic traps incl.
+///   INT_DIVIDE_BY_ZERO -> 8, `0xC0000009` timeout/abort/`SIGKILL` -> 9, `0xC0000005`
+///   ACCESS_VIOLATION / `0xC00000FD` STACK_OVERFLOW -> 11) and the customer-defined range
+///   `0xE042_4C01..=0xE042_4CFF` (emitted by `Process.kill` for non-`SIGKILL` signals in
+///   `1..=255`) map to `Exit.Signal`.
+/// - All other non-zero codes — including ordinary negative exit codes like `-1` (`0xFFFF_FFFF`
+///   -> `Exit.Code { code: 255 }`) and `259` (`STILL_ACTIVE` as a real exit code -> `3`) — map to
+///   `Exit.Code`, clamping a zero low byte (e.g. `0x0100`, `0xC000_0100`) to `1` so no failure
+///   ever reads as a false pass.
+pub fn std.sys.win_exit_code_to_exit(code: u32) -> std.sys.Exit {
+    if code == 0u32 {
+        std.sys.Exit.Code { code: 0u8 }
+    } else if code == 3221225786u32 {
+        // 0xC000_013A STATUS_CONTROL_C_EXIT
+        std.sys.Exit.Signal { number: 2u8 }
+    } else if code == 3221225501u32 {
+        // 0xC000_001D STATUS_ILLEGAL_INSTRUCTION
+        std.sys.Exit.Signal { number: 4u8 }
+    } else if code == 2147483651u32 {
+        // 0x8000_0003 STATUS_BREAKPOINT
+        std.sys.Exit.Signal { number: 5u8 }
+    } else if code == 3221226505u32 || code == 3221226356u32 {
+        // 0xC000_0409 STATUS_STACK_BUFFER_OVERRUN / FAST_FAIL, 0xC000_0374 STATUS_HEAP_CORRUPTION
+        std.sys.Exit.Signal { number: 6u8 }
+    } else if code >= 3221225614u32 && code <= 3221225621u32 {
+        // 0xC000_008E..=0xC000_0095 FLT/INT arithmetic exceptions (incl. 0xC000_0094 INT_DIVIDE_BY_ZERO)
+        std.sys.Exit.Signal { number: 8u8 }
+    } else if code == WINP_KILL_EXIT_CODE {
+        // 0xC000_0009 synthetic timeout/abort/SIGKILL termination
+        std.sys.Exit.Signal { number: 9u8 }
+    } else if code == 3221225477u32 || code == 3221225725u32 {
+        // 0xC000_0005 STATUS_ACCESS_VIOLATION, 0xC000_00FD STATUS_STACK_OVERFLOW
+        std.sys.Exit.Signal { number: 11u8 }
+    } else if code > WINP_SIGNAL_EXIT_BASE && code <= WINP_SIGNAL_EXIT_MAX {
+        .Signal { number: (code - WINP_SIGNAL_EXIT_BASE).to_u8() }
+    } else if code <= 255u32 {
+        std.sys.Exit.Code { code: code.to_u8() }
+    } else {
+        let lo: u8 = (code & 255u32).to_u8()
+        std.sys.Exit.Code { code: if lo == 0u8 { 1u8 } else { lo } }
+    }
+}
+
+/// Encodes a non-zero signal number for Windows `TerminateProcess`, or returns `None` when `sig`
+/// is outside `1..=255` (the range `Exit.Signal` represents). `SIGKILL` (9) reuses
+/// `WINP_KILL_EXIT_CODE` (`0xC000_0009`) to match timeout and abort kills; other signals use
+/// `WINP_SIGNAL_EXIT_BASE + sig` so `win_exit_code_to_exit` recovers the exact signal without
+/// spoofing `STATUS_CONTROL_C_EXIT` or colliding with `0..=255` voluntary exit codes.
+priv fn win_kill_exit_code(sig: i32) -> Option<u32> {
+    if sig <= 0 || sig > 255 {
+        .None
+    } else if sig == std.sys.SIGKILL {
+        .Some(WINP_KILL_EXIT_CODE)
+    } else {
+        .Some(WINP_SIGNAL_EXIT_BASE + sig.to_u32())
+    }
+}
+
+priv fn winp_ascii_upper(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+/// Whether `path` contains an NTFS Alternate Data Stream colon (`:` outside a valid Windows
+/// drive prefix `X:` or verbatim drive prefix `\\?\X:`).
+priv fn win_has_ads_colon(path: str) -> bool {
+    let wp: std.path.WinPrefix = std.path.parse_win_prefix(path)
+    std.text.find_byte_in(path, wp.prefix_end, path.len, 58u8) < path.len
+}
+
+/// The trailing 3-byte ASCII-uppercased extension of `path` after stripping trailing ASCII spaces
+/// and dots that Windows normalizes away, when preceded by `'.'`.
+priv fn winp_trimmed_ext3(path: str) -> Option<(u8, u8, u8)> {
+    let end: u64 = path.len
+    while end > 0u64 {
+        let b: u8 = path.byte(end - 1u64)
+        if b == ' ' || b == '.' { end -= 1u64 } else { break }
+    }
+    if end < 4u64 || path.byte(end - 4u64) != '.' { return .None }
+    .Some((
+        winp_ascii_upper(path.byte(end - 3u64)),
+        winp_ascii_upper(path.byte(end - 2u64)),
+        winp_ascii_upper(path.byte(end - 1u64)),
+    ))
+}
+
+/// True when `path` names a Windows batch script (`.bat` or `.cmd`, case-insensitive, after
+/// stripping trailing ASCII spaces and dots that Windows normalizes away — CVE-2024-24576).
+pub fn std.sys.win_is_batch_extension(path: str) -> bool {
+    match winp_trimmed_ext3(path) {
+        .Some((b1, b2, b3)) => (b1 == 'B' && b2 == 'A' && b3 == 'T') || (b1 == 'C' && b2 == 'M' && b3 == 'D'),
+        .None => false,
+    }
+}
+
+/// True when `path` ends with a native Win32 executable extension (`.exe` or `.com`,
+/// case-insensitive, after stripping trailing ASCII spaces and dots that Windows normalizes
+/// away) and carries no NTFS Alternate Data Stream colon. Rejects `.bat`, `.cmd`, `.vbs`,
+/// `.js`, `.wsf`, `.msc`, `.txt`, extensionless files, and ADS paths such as `run.bat::$DATA`.
+pub fn std.sys.win_is_native_binary_extension(path: str) -> bool {
+    if win_has_ads_colon(path) { return false }
+    match winp_trimmed_ext3(path) {
+        .Some((b1, b2, b3)) => (b1 == 'E' && b2 == 'X' && b3 == 'E') || (b1 == 'C' && b2 == 'O' && b3 == 'M'),
+        .None => false,
+    }
+}
+
+/// Splits a Windows `PATH` value on unquoted `';'`, stripping `"` quotes and keeping only
+/// fully-qualified Windows directory entries (`C:\...`, `\\srv\share`, verbatim/device) to
+/// prevent CWD and bare-rooted executable hijacking.
+pub fn std.sys.win_parse_path_dirs(path_env: str) -> Vec<str> {
+    let dirs: Vec<str> = Vec.new()
+    for dir in std.path.split_paths_in(std.path.PathFlavor.Windows, path_env) {
+        if std.path.is_fully_qualified_win(dir) {
+            dirs.push(dir.clone())
+        }
+    }
+    dirs
+}
+
+/// Splits a Windows `PATHEXT` value on `';'` under `mode`:
+/// - `WhichMode.BinaryOnly`: strict allowlist keeping ONLY `.exe` / `.com` (case-insensitive,
+///   stripping trailing dots/spaces), defaulting to `[".EXE", ".COM"]` when empty.
+/// - `WhichMode.AllowScripts`: keeps any non-ADS `.ext` entry (`len >= 2`), defaulting to
+///   `[".EXE", ".COM", ".BAT", ".CMD"]` when empty.
+pub fn std.sys.win_parse_pathext_for(pathext_env: str, mode: std.sys.WhichMode) -> Vec<str> {
+    let exts: Vec<str> = Vec.new()
+    let n: u64 = pathext_env.len
+    loop (start: u64 = 0u64) {
+        if start >= n { break }
+        let end: u64 = std.text.find_byte_in(pathext_env, start, n, 59u8)
+        if end > start {
+            let ext: str = pathext_env[start..end]
+            if ext.len >= 2u64 && ext.byte(0u64) == '.' && !win_has_ads_colon(ext) {
+                let allowed: bool = match mode {
+                    std.sys.WhichMode.BinaryOnly => std.sys.win_is_native_binary_extension(ext),
+                    std.sys.WhichMode.AllowScripts => true,
+                }
+                if allowed {
+                    exts.push(ext.clone())
+                }
+            }
+        }
+        if end >= n { break }
+        continue(end + 1u64)
+    }
+    if exts.len() == 0u64 {
+        exts.push(".EXE")
+        exts.push(".COM")
+        if mode is std.sys.WhichMode.AllowScripts {
+            exts.push(".BAT")
+            exts.push(".CMD")
+        }
+    }
+    exts
+}
+
+/// Splits a Windows `PATHEXT` value on `';'` using the strict [[std.sys.WhichMode.BinaryOnly]]
+/// allowlist (`.EXE`/`.COM` only, defaulting to `[".EXE", ".COM"]`).
+pub fn std.sys.win_parse_pathext(pathext_env: str) -> Vec<str> {
+    std.sys.win_parse_pathext_for(pathext_env, std.sys.WhichMode.BinaryOnly)
+}
+
+/// Whether `program` contains a Windows path separator or leading drive prefix (`X:`).
+priv fn win_has_path_prefix(program: str) -> bool {
+    if program.len >= 2u64 && program.byte(1u64) == ':' {
+        return true
+    }
+    for i in 0u64..program.len {
+        let b: u8 = program.byte(i)
+        if b == '\\' || b == '/' { return true }
+    }
+    false
+}
+
+/// Whether the leaf component of `path` contains a `.`.
+priv fn win_leaf_has_dot(path: str) -> bool {
+    let start: u64 = 0u64
+    for i in 0u64..path.len {
+        let b: u8 = path.byte(i)
+        if b == '\\' || b == '/' { start = i + 1u64 }
+    }
+    std.text.find_byte_in(path, start, path.len, 46u8) < path.len
+}
+
+/// ASCII-lowercased copy of `s` so uppercase Windows `PATHEXT` entries (`.EXE`) probe clean
+/// lowercase `.exe` names first on both case-insensitive NTFS and case-sensitive `MemFs`.
+priv fn win_ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    for i in 0u64..s.len {
+        let b: u8 = s.byte(i)
+        let lo: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        out.push_byte(lo)
+    }
+    try { (out).to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Whether `cand` is an existing regular file in `std.sys.Fs` (following symlinks via `Fs.resolve`).
+priv fn win_fs_is_file(cand: str) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(cand)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if st.kind is std.sys.FileKind.Symlink {
+        let resolved: str = try {
+            std.sys.Fs.resolve(cand)?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+        st = try {
+            std.sys.Fs.stat(resolved)?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+    }
+    st.kind is std.sys.FileKind.File
+}
+
+/// Whether candidate path `cand` is permitted under `mode`:
+/// - `BinaryOnly`: strict native binary allowlist (`.exe` / `.com` only, no ADS).
+/// - `AllowScripts`: any path without an ADS colon.
+priv fn win_cand_allowed(cand: str, mode: std.sys.WhichMode) -> bool {
+    match mode {
+        std.sys.WhichMode.BinaryOnly => std.sys.win_is_native_binary_extension(cand),
+        std.sys.WhichMode.AllowScripts => !win_has_ads_colon(cand),
+    }
+}
+
+/// Probes `base` against `exts` under `mode`: checks exact `base` first when `has_dot` and
+/// allowed, then probes `base + lower(ext)` (and `base + ext` if different) for each `ext`.
+priv fn win_probe_base(base: str, has_dot: bool, exts: Vec<str>, mode: std.sys.WhichMode) -> Option<str> needs { std.sys.Fs } {
+    if has_dot && win_cand_allowed(base, mode) && win_fs_is_file(base) {
+        return .Some(base.clone())
+    }
+    for i in 0u64..exts.len() {
+        let raw_ext: str = exts[i]
+        let lo_ext: str = win_ascii_lower(raw_ext)
+        let cand_lo: str = std.text.with_capacity(base.len + lo_ext.len)
+        cand_lo.push(base)
+        cand_lo.push(lo_ext)
+        if win_cand_allowed(cand_lo, mode) && win_fs_is_file(cand_lo) {
+            return .Some(cand_lo)
+        }
+        if lo_ext != raw_ext {
+            let cand_raw: str = std.text.with_capacity(base.len + raw_ext.len)
+            cand_raw.push(base)
+            cand_raw.push(raw_ext)
+            if win_cand_allowed(cand_raw, mode) && win_fs_is_file(cand_raw) {
+                return .Some(cand_raw)
+            }
+        }
+    }
+    Option.None
+}
+
+/// Outcome of the unified Windows executable resolver ([[win_resolve_in_fs]]).
+priv enum WinResolveHit {
+    Found { path: str },
+    Rejected,
+    NotFound,
+}
+
+/// Rebases a non-rooted relative Windows `program` path containing a path separator (`./tool`,
+/// `.\bin\app`, `bin/app`) onto `cwd` when `cwd` is non-empty, so `CreateProcessW` resolves
+/// relative separator paths against `cmd.cwd` rather than the parent's CWD. Bare names,
+/// rooted/absolute paths (`C:\...`, `\...`, `\\srv\share\...`), and drive-relative paths
+/// (`C:foo`) pass through unchanged.
+priv fn win_rebase_program_for_cwd(program: str, cwd: str) -> str {
+    if cwd.len == 0u64 || program.len == 0u64 {
+        return program.clone()
+    }
+    if !win_has_path_prefix(program) {
+        return program.clone()
+    }
+    let b0: u8 = program.byte(0u64)
+    if b0 == '/' || b0 == '\\'
+        || std.path.is_abs_in(std.path.PathFlavor.Windows, program)
+        || std.path.has_win_prefix(program)
+    {
+        return program.clone()
+    }
+    std.path.normalize_in(
+        std.path.PathFlavor.Windows,
+        std.path.join_in(std.path.PathFlavor.Windows, cwd, program),
+    )
+}
+
+/// Single Windows executable resolver shared by [[std.sys.which_for]] and `winp_resolve_program`:
+/// - Rejects empty strings (`NotFound`), embedded NUL, and NTFS Alternate Data Stream colons (`Rejected`).
+/// - Under [[std.sys.WhichMode.BinaryOnly]], enforces a strict allowlist (`.exe` / `.com` only,
+///   stripping trailing dots/spaces first) on both explicit paths and `PATHEXT` candidates.
+/// - Rebases non-rooted relative paths with separators (`./tool`, `.\bin\app`) onto `cwd` when
+///   non-empty so explicit relative spawns resolve in `cmd.cwd` instead of the parent's CWD.
+/// - For bare program names, searches ONLY fully-qualified `PATH` directories (never CWD, `.`,
+///   relative dirs, bare-rooted `\dir`, or drive-relative `C:dir`).
+priv fn win_resolve_in_fs(
+    program: str,
+    cwd: str,
+    path_raw: str,
+    pathext_raw: str,
+    mode: std.sys.WhichMode,
+) -> WinResolveHit needs { std.sys.Fs } {
+    if program.len == 0u64 {
+        return WinResolveHit.NotFound
+    }
+    if std.text.find_byte_in(program, 0u64, program.len, 0u8) < program.len || win_has_ads_colon(program) {
+        return WinResolveHit.Rejected
+    }
+    if (mode is std.sys.WhichMode.BinaryOnly) && std.sys.win_is_batch_extension(program) {
+        return WinResolveHit.Rejected
+    }
+    let exts: Vec<str> = std.sys.win_parse_pathext_for(pathext_raw, mode)
+
+    if win_has_path_prefix(program) {
+        let target: str = win_rebase_program_for_cwd(program, cwd)
+        let has_dot: bool = win_leaf_has_dot(target)
+        if win_probe_base(target, has_dot, exts, mode) is .Some(value) {
+            return WinResolveHit.Found { path: value }
+        }
+        if (mode is std.sys.WhichMode.BinaryOnly) && !win_cand_allowed(target, mode) && win_fs_is_file(target) {
+            return WinResolveHit.Rejected
+        }
+        return WinResolveHit.NotFound
+    }
+
+    let has_dot: bool = win_leaf_has_dot(program)
+
+    let dirs: Vec<str> = std.sys.win_parse_path_dirs(path_raw)
+    let saw_rejected: bool = false
+    for di in 0u64..dirs.len() {
+        let base: str = std.path.join_in(std.path.PathFlavor.Windows, dirs[di], program)
+        if win_probe_base(base, has_dot, exts, mode) is .Some(value) {
+            return WinResolveHit.Found { path: value }
+        }
+        if (mode is std.sys.WhichMode.BinaryOnly) && has_dot && !win_cand_allowed(base, mode) && win_fs_is_file(base) {
+            saw_rejected = true
+        }
+    }
+    if saw_rejected { WinResolveHit.Rejected } else { WinResolveHit.NotFound }
+}
+
+priv fn winp_env_match(entry: str, key_upper: str) -> Option<str> {
+    let eq: u64 = std.text.find_byte_in(entry, 0u64, entry.len, 61u8)
+    if eq != key_upper.len || eq >= entry.len { return Option.None }
+    for k in 0u64..eq {
+        if winp_ascii_upper(entry.byte(k)) != key_upper.byte(k) { return Option.None }
+    }
+    Option.Some { value: entry[(eq + 1u64)..entry.len].clone() }
+}
+
+priv fn winp_lookup_env_override(env: Option<Vec<str>>, key_upper: str) -> Option<str> {
+    match env {
+        .None => Option.None,
+        .Some(entries) => {
+            let found: Option<str> = Option.None
+            for i in 0u64..entries.len() {
+                if winp_env_match(entries[i], key_upper) is .Some(value) {
+                    found = Option.Some { value }
+                }
+            }
+            found
+        },
+    }
+}
+
+/// Looks up `key_upper` (case-insensitive ASCII) in the process's environment vector via
+/// `std.rt.env_at` (backed by `shareable extern service std.rt.RtSys`), keeping `SystemProcess`,
+/// `std.sys.spawn_stdin`, and `std.sys.run_bytes` free of non-shareable `WinEnvRawSys` so worker
+/// tasks (`fork`) can spawn children concurrently across OS threads.
+priv fn winp_lookup_rt_env(key_upper: str) -> Option<str> {
+    let found: Option<str> = Option.None
+    loop (i: u64 = 0u64) {
+        match std.rt.env_at(i) {
+            .None => break,
+            .Some(e) => {
+                if winp_env_match(e, key_upper) is .Some(value) {
+                    found = Option.Some { value }
+                }
+                continue(i + 1u64)
+            },
+        }
+    }
+    found
+}
+
+priv fn winp_get_env_for_resolve(env: Option<Vec<str>>, key_upper: str) -> Option<str> {
+    match winp_lookup_env_override(env, key_upper) {
+        .Some(value) => Option.Some(value),
+        .None => winp_lookup_rt_env(key_upper),
+    }
+}
+
+/// Resolves `cmd.program` to an explicit executable path for `CreateProcessW`'s
+/// `lpApplicationName` through the shared [[win_resolve_in_fs]] resolver under
+/// [[std.sys.WhichMode.BinaryOnly]] (strict `.exe`/`.com` allowlist, zero CWD hijacking,
+/// zero ADS bypasses), canonicalizing explicit paths via `GetFullPathNameW`.
+priv fn winp_resolve_program(program: str, cwd: str, env: Option<Vec<str>>) -> str fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    let path_raw: str = winp_get_env_for_resolve(env, "PATH") ?? ""
+    let pathext_raw: str = winp_get_env_for_resolve(env, "PATHEXT") ?? ""
+    let hit: WinResolveHit = provide { std.sys.SystemFs } {
+        win_resolve_in_fs(program, cwd, path_raw, pathext_raw, std.sys.WhichMode.BinaryOnly)
+    }
+    match hit {
+        WinResolveHit.Found { path } => if win_has_path_prefix(program) { winp_full_path(path)? } else { path },
+        WinResolveHit.Rejected => fail std.sys.io(std.sys.IoKind.Invalid, program),
+        WinResolveHit.NotFound => fail std.sys.io(std.sys.IoKind.NotFound, program),
+    }
+}
+priv fn winp_needs_quoting(arg: str) -> bool {
+    if arg.len == 0u64 { return true }
+    for i in 0u64..arg.len {
+        let b: u8 = arg.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == 11u8 || b == '\r' || b == '"' {
+            return true
+        }
+    }
+    false
+}
+
+/// Quotes one command-line argument according to the exact MSVCRT `CommandLineToArgvW` rules:
+/// - Empty arguments or arguments containing whitespace (`' '`, `'\t'`, `'\n'`, `'\x0b'`, `'\r'`)
+///   or `'"'` are wrapped in double quotes.
+/// - Every `k` consecutive backslashes immediately preceding `'"'` become `2*k + 1` backslashes
+///   followed by `'"'`.
+/// - Every `k` trailing backslashes before the closing `'"'` become `2*k` backslashes.
+/// - All other backslashes are emitted verbatim.
+pub fn std.sys.win_quote_arg(arg: str) -> str {
+    if !winp_needs_quoting(arg) {
+        return arg.clone()
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(arg.len + 4u64)
+    out.push(34u8)
+    let bs: u64 = 0u64
+    for i in 0u64..arg.len {
+        let b: u8 = arg.byte(i)
+        if b == '\\' {
+            bs += 1u64
+        } else if b == '"' {
+            let count: u64 = bs * 2u64 + 1u64
+            for _k in 0u64..count { out.push(92u8) }
+            out.push(34u8)
+            bs = 0u64
+        } else {
+            for _k in 0u64..bs { out.push(92u8) }
+            out.push(b)
+            bs = 0u64
+        }
+    }
+    let tail: u64 = bs * 2u64
+    for _k in 0u64..tail { out.push(92u8) }
+    out.push(34u8)
+    std.sys.decode_utf8_lossy(out)
+}
+
+/// Quotes `program` (`argv[0]`) for `CreateProcessW` and appends every argument in `args`
+/// separated by a single space using [`std.sys.win_quote_arg`].
+pub fn std.sys.win_build_command_line(program: str, args: Vec<str>) -> str {
+    let out: str = ""
+    if winp_needs_quoting(program) {
+        out.push("\"")
+        out.push(program)
+        out.push("\"")
+    } else {
+        out.push(program)
+    }
+    for i in 0u64..args.len() {
+        out.push(" ")
+        out.push(std.sys.win_quote_arg(args[i]))
+    }
+    out
+}
+
+/// Builds the full Win32 `CreateProcessW` command line for `cmd`: uses `cmd.raw_win_args`
+/// verbatim after the quoted `program` when set (preventing MSVCRT `\"` mangling on
+/// `cmd.exe /d /s /c`), otherwise MSVCRT-quotes every entry in `cmd.args`.
+pub fn std.sys.win_command_line_for(cmd: std.sys.Command) -> str {
+    match cmd.raw_win_args {
+        .Some(raw) => {
+            let out: str = ""
+            if winp_needs_quoting(cmd.program) {
+                out.push("\"")
+                out.push(cmd.program)
+                out.push("\"")
+            } else {
+                out.push(cmd.program)
+            }
+            if raw.len > 0u64 {
+                out.push(" ")
+                out.push(raw)
+            }
+            out
+        },
+        .None => std.sys.win_build_command_line(cmd.program, cmd.args),
+    }
+}
+
+priv fn winp_env_key_len(entry: str) -> u64 {
+    let start: u64 = if entry.len > 0u64 && entry.byte(0) == 61u8 { 1u64 } else { 0u64 }
+    let eq: u64 = std.text.find_byte_in(entry, start, entry.len, 61u8)
+    if eq < entry.len { eq } else { entry.len }
+}
+
+priv fn winp_env_key_cmp(a: str, b: str) -> i32 {
+    let na: u64 = winp_env_key_len(a)
+    let nb: u64 = winp_env_key_len(b)
+    let n: u64 = if na < nb { na } else { nb }
+    for i in 0u64..n {
+        let ca: u8 = winp_ascii_upper(a.byte(i))
+        let cb: u8 = winp_ascii_upper(b.byte(i))
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+    }
+    if na < nb { -1 } else if na > nb { 1 } else { 0 }
+}
+
+/// Indices into `entries` after ASCII case-insensitive key deduplication (later entry wins, e.g.
+/// `"PATH=..."` overrides an earlier `"Path=..."`) and ASCII case-insensitive key sorting.
+priv fn winp_env_order(entries: Vec<str>) -> Vec<u64> {
+    let n: u64 = entries.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        let ei: str = entries[i]
+        let replaced: bool = for idx in mut order {
+            if winp_env_key_cmp(entries[idx], ei) == 0 {
+                idx = i
+                break true
+            }
+        } else { false }
+        if !replaced {
+            order.push(i)
+        }
+    }
+    let m: u64 = order.len()
+    for i in 1u64..m {
+        let cur_idx: u64 = order[i]
+        let cur_entry: str = entries[cur_idx]
+        let pos: u64 = i
+        while pos > 0u64 && winp_env_key_cmp(entries[order[pos - 1u64]], cur_entry) > 0 {
+            order[pos] = order[pos - 1u64]
+            pos -= 1u64
+        }
+        order[pos] = cur_idx
+    }
+    order
+}
+
+/// Deduplicates `entries` by ASCII case-insensitive key name (later entry wins) and returns them
+/// sorted ASCII case-insensitively, matching Windows `CREATE_UNICODE_ENVIRONMENT` rules.
+pub fn std.sys.win_sort_env(entries: Vec<str>) -> Vec<str> {
+    let order: Vec<u64> = winp_env_order(entries)
+    let out: Vec<str> = Vec.with_capacity<str>(order.len())
+    for i in 0u64..order.len() {
+        out.push(entries[order[i]].clone())
+    }
+    out
+}
+
+/// Builds the UTF-16 `CREATE_UNICODE_ENVIRONMENT` block for `CreateProcessW`: each `"KEY=VALUE"`
+/// entry deduplicated and sorted ASCII case-insensitively, NUL-terminated, ending in an extra
+/// `0u16` sentinel (`[0u16, 0u16]` when empty).
+pub fn std.sys.win_build_env_block(entries: Vec<str>) -> Vec<u16> {
+    let order: Vec<u64> = winp_env_order(entries)
+    if order.len() == 0u64 {
+        return [0u16, 0u16]
+    }
+    let block: Vec<u16> = Vec.with_capacity<u16>(order.len() * 32u64 + 1u64)
+    for i in 0u64..order.len() {
+        let entry: str = entries[order[i]]
+        let units: Vec<u16> = std.sys.utf8_to_utf16_nul(entry)
+        for k in 0u64..units.len() {
+            block.push(units[k])
+        }
+    }
+    block.push(0u16)
+    block
+}
+
+/// Encodes `cwd` as NUL-terminated UTF-16 for `CreateProcessW`'s `lpCurrentDirectory`, rewriting
+/// `'/'` to `'\\'` outside paths matching `std.path.win_is_verbatim_path` (`\\?\`, `\\.\`,
+/// and their `'/'` device forms).
+///
+/// Unlike `to_win32_wide_path`, this never adds `\\?\` or `\\?\UNC\`: `CreateProcessW` forwards a
+/// verbatim prefix directly to the child (causing tools such as `cmd.exe` to reject it and fall
+/// back to `C:\Windows`) and rejects directories longer than `WINP_MAX_CWD_U16` (258 UTF-16 code
+/// units plus NUL) regardless of `LongPathsEnabled`, `longPathAware`, or a verbatim prefix.
+/// Raw `cwd` values above that limit fail `IoKind.Invalid` naming `cwd`; relative, rooted, or
+/// drive-relative paths that cross `MAX_PATH - 2` only after resolution remain for
+/// `CreateProcessW` to reject. Callers skip empty `cwd` to inherit the parent directory and
+/// reject embedded NULs beforehand (`validate_command`).
+priv fn winp_encode_cwd(cwd: str) -> Vec<u16> fails { std.sys.IoError } {
+    let max_units = WINP_MAX_CWD_U16 - 1
+    // Valid UTF-8 uses at most 3 bytes per UTF-16 code unit (3-byte BMP scalar -> 1 unit).
+    if cwd.len() > max_units * 3 {
+        fail std.sys.io(.Invalid, cwd)
+    }
+    let out = std.sys.utf8_to_utf16_nul(cwd)
+    if out.len() > WINP_MAX_CWD_U16 {
+        fail std.sys.io(.Invalid, cwd)
+    }
+    if !std.path.win_is_verbatim_path(cwd) {
+        for u in mut out {
+            if u == 47 { u = 92 }
+        }
+    }
+    out
+}

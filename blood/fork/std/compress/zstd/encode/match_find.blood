@@ -1,0 +1,694 @@
+/// Dual-hash indexing, match extension, and dict/no-dict sequence finders.
+namespace std.compress.zstd
+
+@inline
+priv fn pick_hash_log(span: u64) -> u64 {
+    if span <= 4096u64 { 11u64 }
+    else if span <= 16384u64 { 13u64 }
+    else if span <= 65536u64 { 15u64 }
+    else if span <= 131_072u64 { 16u64 }
+    else { 17u64 }
+}
+
+priv const HASH_SIZE: u64 = 32768u64
+/// Rebase threshold keeping `origin + pos + 1` strictly inside 24 bits so the upper 8 bits of each
+/// hash slot hold an inline fingerprint that rejects collisions before touching `input`.
+priv const ORIGIN_REBASE_LIMIT: u64 = 0x00c0_0000u64
+priv const ORIGIN_MAX_TAG: u64 = 0x00f8_0000u64
+priv const HASH_TAG_MASK: u32 = 0xff00_0000u32
+priv const PRIME8: u64 = 0x9e37_79b1_85eb_ca87u64
+
+@inline
+@overflow(wrap)
+priv fn hash4(word: u32) -> u64 { ((word.to_u64() * 2654435761u64) >> 17u64) & 32767u64 }
+
+@inline
+@overflow(wrap)
+priv fn hash4_tagged(word32: u32, shift: u64, mask: u64) -> (u64, u32) {
+    let h: u64 = word32.to_u64() * PRIME8
+    ((h >> (shift & 63u64)) & mask, (h >> 8u64).to_u32() & HASH_TAG_MASK)
+}
+
+@inline
+@overflow(wrap)
+priv fn hash8_tagged(word: u64, shift: u64, mask: u64) -> (u64, u32) {
+    let h: u64 = word * PRIME8
+    ((h >> (shift & 63u64)) & mask, (h >> 8u64).to_u32() & HASH_TAG_MASK)
+}
+
+/// Cold SIMD/8-byte/scalar continuation of match extension past an inline 8-byte probe
+/// (or within 7 bytes of `input.len`). Kept out-of-line so short matches in
+/// `find_sequences_nodict_17` avoid `ymm` register use (`vzeroupper`) and spilling.
+@cold
+@overflow(wrap)
+priv fn extend_match_tail(input: [u8], prev: u64, at: u64, start_len: u64) -> u64 {
+    let n: u64 = input.len
+    let p: u64 = at + start_len
+    let q: u64 = prev + start_len
+    if n >= 32u64 {
+        let lim32: u64 = n - 32u64
+        while p <= lim32 {
+            let d: u32 = (std.simd.u8x32.load(input, q) != std.simd.u8x32.load(input, p)).bitmask()
+            if d != 0u32 { return (p - at) + d.trailing_zeros().to_u64() }
+            p = p + 32u64; q = q + 32u64
+        }
+    }
+    if n >= 8u64 {
+        let lim8: u64 = n - 8u64
+        while p <= lim8 {
+            let diff8: u64 = std.bytes.load_u64_le(input, q) ^ std.bytes.load_u64_le(input, p)
+            if diff8 != 0u64 { return (p - at) + (diff8.trailing_zeros() >> 3u64) }
+            p = p + 8u64; q = q + 8u64
+        }
+    }
+    while p < n && input[q] == input[p] { p = p + 1u64; q = q + 1u64 }
+    p - at
+}
+
+/// How far the match at `at` and `prev` (`prev < at`) runs past `start_len` already-equal bytes.
+@inline(always)
+@overflow(wrap)
+priv fn extend_match_from(input: [u8], prev: u64, at: u64, start_len: u64) -> u64 {
+    let p: u64 = at + start_len
+    if input.len >= 8u64 && p <= input.len - 8u64 {
+        let diff64: u64 = std.bytes.load_u64_le(input, prev + start_len) ^ std.bytes.load_u64_le(input, p)
+        if diff64 != 0u64 { return start_len + (diff64.trailing_zeros() >> 3u64) }
+        return extend_match_tail(input, prev, at, start_len + 8u64)
+    }
+    extend_match_tail(input, prev, at, start_len)
+}
+
+@inline
+@overflow(wrap)
+priv fn extend_match(input: [u8], prev: u64, at: u64) -> u64 {
+    if prev >= at || at > input.len { return 4u64 }
+    extend_match_from(input, prev, at, 4u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn encode_offset(dist: u64, ll: u64, mut r0: u64, mut r1: u64, mut r2: u64) -> u64 {
+    if ll > 0u64 {
+        if dist == r0 { return 1u64 }
+        if dist == r1 { r1 = r0; r0 = dist; return 2u64 }
+        if dist == r2 { r2 = r1; r1 = r0; r0 = dist; return 3u64 }
+    } else {
+        if dist == r1 { r1 = r0; r0 = dist; return 1u64 }
+        if dist == r2 { r2 = r1; r1 = r0; r0 = dist; return 2u64 }
+        if r0 > 1u64 && dist == r0 - 1u64 { r2 = r1; r1 = r0; r0 = dist; return 3u64 }
+    }
+    r2 = r1; r1 = r0; r0 = dist
+    dist + 3u64
+}
+
+/// Encodes a dictionary match offset into `SeqCode.c`'s `u32` width without overflowing `dist + 3`
+/// or truncating high bits. Returns `.None` without updating `r0`/`r1`/`r2` when `dist == 0` or an
+/// explicit offset exceeds `u32.MAX`, so `find_sequences_dict` can fall back cleanly to raw output.
+@inline
+@overflow(wrap)
+priv fn encode_dict_offset_u32(
+    dist: u64, ll: u64, mut r0: u64, mut r1: u64, mut r2: u64,
+) -> Option<u32> {
+    if dist == 0u64 { return Option.None }
+    let nr0: u64 = r0; let nr1: u64 = r1; let nr2: u64 = r2
+    let is_rep: bool = if ll > 0u64 {
+        dist == nr0 || dist == nr1 || dist == nr2
+    } else {
+        dist == nr1 || dist == nr2 || (nr0 > 1u64 && dist == nr0 - 1u64)
+    }
+    let max_u32: u64 = std.u32.MAX.to_u64()
+    if !is_rep && dist > max_u32 - 3u64 { return Option.None }
+    let ov: u64 = encode_offset(dist, ll, mut nr0, mut nr1, mut nr2)
+    if ov > max_u32 { return Option.None }
+    r0 = nr0; r1 = nr1; r2 = nr2
+    Option.Some(ov.to_u32())
+}
+
+@inline
+@overflow(wrap)
+priv fn insert_dual(input: [u8], p: u64, origin: u64, hshift: u64, hmask: u64, mut hs: [u32], mut wide: [u32]) {
+    let w: u64 = std.bytes.load_u64_le(input, p)
+    let pos1: u32 = (origin + p + 1u64).to_u32()
+    let (ks, fps): (u64, u32) = hash4_tagged(w.to_u32(), hshift, hmask)
+    hs[ks] = fps | pos1
+    let (kw, fpw): (u64, u32) = hash8_tagged(w, hshift, hmask)
+    wide[kw] = fpw | pos1
+}
+
+/// Warm blocks only need the seven positions whose 8-byte keys cross the
+/// block boundary. A fresh or rebased table samples the whole retained window.
+@inline
+priv fn seed_match_tables(
+    input: [u8], start: u64, window: u64, origin: u64, phase: HeadsPhase,
+    shift: u64, mask: u64, mut short: [u32], mut wide: [u32],
+) {
+    if phase is HeadsPhase.Dirty {
+        for i in 0..short.len() {
+            short[i] = 0
+            wide[i] = 0
+        }
+    }
+    if start == 0 { return }
+    let history: u64 = if phase is HeadsPhase.Warm { 7 } else { window }
+    let span = min_u64(start, history)
+    let step: u64 = if span <= 131_072 { 1 } else { span >> 17 }
+    let stop = min_u64(start, input.len() - 7)
+    let p = start - span
+    while p < stop {
+        insert_dual(input, p, origin, shift, mask, mut short, mut wide)
+        p += step
+    }
+}
+
+/// The fast stores may touch the next literal's slot; both slices must have
+/// space for the entire store. Tails without slack use the exact copy.
+@inline
+@overflow(wrap)
+priv fn copy_match_literals(mut dst: [u8], pos: u64, lits: [u8], cursor: u64, ll: u64) {
+    if ll <= 8 && dst.len() >= 8 && pos <= dst.len() - 8 && lits.len() >= 8 && cursor <= lits.len() - 8 {
+        std.bytes.store_u64_le_slice(mut dst, pos, std.bytes.load_u64_le(lits, cursor))
+        return
+    }
+    if ll <= 32 && dst.len() >= 32 && pos <= dst.len() - 32 && lits.len() >= 32 && cursor <= lits.len() - 32 {
+        std.bytes.store_u64_le_slice(mut dst, pos, std.bytes.load_u64_le(lits, cursor))
+        std.bytes.store_u64_le_slice(mut dst, pos + 8, std.bytes.load_u64_le(lits, cursor + 8))
+        if ll > 16 {
+            std.bytes.store_u64_le_slice(mut dst, pos + 16, std.bytes.load_u64_le(lits, cursor + 16))
+            if ll > 24 {
+                std.bytes.store_u64_le_slice(mut dst, pos + 24, std.bytes.load_u64_le(lits, cursor + 24))
+            }
+        }
+        return
+    }
+    copy_literals_long(mut dst, pos, lits, cursor, ll)
+}
+
+priv fn copy_literals_long(mut dst: [u8], pos: u64, lits: [u8], cursor: u64, ll: u64) {
+    copy_slice_bytes(mut dst, pos, lits, cursor, ll)
+}
+
+@inline
+@overflow(wrap)
+priv fn insert_dual_fast(input: [u8], p: u64, org1: u64, hshift: u64, hmask: u64, mut hs: [u32], mut wide: [u32]) {
+    let w: u64 = std.bytes.load_u64_le(input, p)
+    let pos1: u32 = (org1 + p).to_u32()
+    let hs_h: u64 = w.to_u32().to_u64() * PRIME8
+    hs[(hs_h >> (hshift & 63u64)) & hmask] = ((hs_h >> 8u64).to_u32() & HASH_TAG_MASK) | pos1
+    let hw_h: u64 = w * PRIME8
+    wide[(hw_h >> (hshift & 63u64)) & hmask] = ((hw_h >> 8u64).to_u32() & HASH_TAG_MASK) | pos1
+}
+
+@inline
+@overflow(wrap)
+priv fn insert_wide_fast(input: [u8], p: u64, org1: u64, hshift: u64, hmask: u64, mut wide: [u32]) {
+    let hw_h: u64 = std.bytes.load_u64_le(input, p) * PRIME8
+    wide[(hw_h >> (hshift & 63u64)) & hmask] = ((hw_h >> 8u64).to_u32() & HASH_TAG_MASK) | (org1 + p).to_u32()
+}
+
+/// Combined 128K-entry 8-byte wide table (0..WIDE_17_LEN) and 64K-entry 5-byte short table
+/// (WIDE_17_LEN..DUAL_17_LEN), totaling 768 KiB in one buffer so both share a single base pointer.
+priv const WIDE_17_LEN: u64 = 131_072u64
+priv const DUAL_17_LEN: u64 = 196_608u64
+
+@inline(always)
+@overflow(wrap)
+priv fn insert_dual_17(input: [u8], p: u64, org1: u64, mut tbl: [u32]) {
+    let w: u64 = std.bytes.load_u64_le(input, p)
+    let pos1: u32 = (org1 + p).to_u32()
+    let hs_h: u64 = (w << 24u64) * PRIME8
+    tbl[(hs_h >> 48u64) + WIDE_17_LEN] = ((hs_h >> 8u64).to_u32() & HASH_TAG_MASK) | pos1
+    let hw_h: u64 = w * PRIME8
+    tbl[hw_h >> 47u64] = (hw_h.to_u32() & HASH_TAG_MASK) | pos1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn insert_short_17(input: [u8], p: u64, org1: u64, mut tbl: [u32]) {
+    let hs_h: u64 = (std.bytes.load_u64_le(input, p) << 24u64) * PRIME8
+    tbl[(hs_h >> 48u64) + WIDE_17_LEN] = ((hs_h >> 8u64).to_u32() & HASH_TAG_MASK) | (org1 + p).to_u32()
+}
+
+@overflow(wrap)
+priv fn prepare_tables_17(
+    input: [u8], start: u64, window: u64, org1: u64,
+    phase: HeadsPhase, mut tbl: [u32],
+) {
+    if tbl.len < DUAL_17_LEN || input.len < 8u64 { return }
+    if phase is HeadsPhase.Dirty {
+        for i: u64 in 0..DUAL_17_LEN { tbl[i] = 0u32 }
+    }
+    if start == 0u64 { return }
+    let history: u64 = if phase is HeadsPhase.Warm { 7u64 } else { window }
+    let span: u64 = min_u64(start, history)
+    let step: u64 = if span <= 131_072u64 { 1u64 } else { span >> 17u64 }
+    let stop: u64 = min_u64(start, input.len - 7u64)
+    let p: u64 = start - span
+    while p < stop {
+        insert_dual_17(input, p, org1, mut tbl)
+        p = p + step
+    }
+}
+
+priv fn ensure_seq_buf(mut seq_buf: buf<SeqCode>, need: u64) {
+    let cur: u64 = seq_buf.len()
+    if cur >= need { return }
+    seq_buf.reserve(need - cur)
+    let zero: SeqCode = SeqCode { a: 0u32, b: 0u32, c: 0u32, pad: 0u32 }
+    for _ in cur..need {
+        seq_buf.push(zero)
+    }
+}
+
+priv const SEQ_BUF_INIT_CAP: u64 = 4096u64
+
+/// Two-loop dual-table LZ77 for spans above 128 KiB (128K 8-byte wide + 64K 5-byte short in one
+/// 768 KiB buffer with 8-bit inline fingerprint tags, merged `at + 1` wide lookahead, and
+/// immediate repeat-offset-2/3 chaining). Writes 16-byte `SeqCode` records into a pre-sized slice.
+/// Caller guarantees `1 <= r0, r1, r2 <= window` and `window >= 8`.
+@overflow(wrap)
+priv fn find_sequences_nodict_17(
+    input: [u8], mut heads: buf<u32>, mut heads_phase: HeadsPhase,
+    mut lits: buf<u8>, mut seq_buf: buf<SeqCode>,
+    mut r0: u64, mut r1: u64, mut r2: u64, start: u64, window: u64, origin: u64,
+) -> (u64, u64) {
+    let n: u64 = input.len
+    if n < 9u64 || start >= n || heads.len() < DUAL_17_LEN {
+        seq_buf.clear()
+        return (0u64, 0u64)
+    }
+    let span: u64 = n - start
+    if lits.len() < span {
+        seq_buf.clear()
+        return (0u64, 0u64)
+    }
+    let max_seqs: u64 = (span >> 2u64) + 1u64
+    if seq_buf.len() < max_seqs { ensure_seq_buf(mut seq_buf, max_seqs) }
+    let tbl: [u32] = heads.slice_mut(0u64, DUAL_17_LEN)
+    let ldst: [u8] = lits.slice_u8_mut(0u64, span)
+    let sv: [SeqCode] = seq_buf.slice_mut(0u64, max_seqs)
+    let lim8: u64 = n - 8u64
+    let org1: u64 = origin + 1u64
+    if (heads_phase is HeadsPhase.Dirty) || start > 0u64 {
+        prepare_tables_17(input, start, window, org1, heads_phase, mut tbl)
+    }
+    heads_phase = HeadsPhase.Warm
+    let lr0: u64 = r0; let lr1: u64 = r1; let lr2: u64 = r2
+    let lits_len: u64 = 0u64; let qi: u64 = 0u64
+    let at: u64 = start; let anchor: u64 = start
+    let matched: u64 = 0u64
+    let bail_at: u64 = start + 16_384u64
+    let bail_done: u64 = (span + (span >> 6u64) + 1u64) >> 7u64
+    if at == 0u64 {
+        insert_dual_17(input, 0u64, org1, mut tbl)
+        at = 1u64
+    }
+    loop {
+        let kind: u64 = 0u64
+        let mprev: u64 = 0u64
+        let scan_lim: u64 = min_u64(lim8, bail_at)
+        while at < scan_lim {
+            let word: u64 = std.bytes.load_u64_le(input, at)
+            let pos1: u32 = (org1 + at).to_u32()
+            let hs0: u64 = (word << 24u64) * PRIME8
+            let ks0: u64 = (hs0 >> 48u64) + WIDE_17_LEN
+            let fps0: u32 = (hs0 >> 8u64).to_u32() & HASH_TAG_MASK
+            let es0: u32 = tbl[ks0]
+            tbl[ks0] = fps0 | pos1
+            let hw0: u64 = word * PRIME8
+            let kw0: u64 = hw0 >> 47u64
+            let fpw0: u32 = hw0.to_u32() & HASH_TAG_MASK
+            let ew0: u32 = tbl[kw0]
+            tbl[kw0] = fpw0 | pos1
+            let at1: u64 = at + 1u64
+            if lr0 <= at1 && (word >> 8u64).to_u32() == std.bytes.load_u32_le(input, at1 - lr0) {
+                mprev = at1 - lr0; kind = 1u64; break
+            }
+            let pw0: u64 = (ew0 ^ fpw0).to_u64() - org1
+            if pw0 < at && at - pw0 <= window && std.bytes.load_u64_le(input, pw0) == word {
+                mprev = pw0; kind = 2u64; break
+            }
+            let ps0: u64 = (es0 ^ fps0).to_u64() - org1
+            if ps0 < at && at - ps0 <= window && std.bytes.load_u32_le(input, ps0) == word.to_u32() {
+                mprev = ps0; kind = 3u64; break
+            }
+            at = at1 + ((at - anchor) >> 7u64)
+        }
+        if kind == 0u64 {
+            if at >= bail_at && matched < bail_done {
+                return (0u64, 0u64)
+            }
+            break
+        }
+        let curr: u64 = at
+        let mstart: u64 = if kind == 1u64 { at + 1u64 } else { at }
+        let base_len: u64 = if kind == 2u64 { 8u64 } else { 4u64 }
+        let mlen: u64 = extend_match_from(input, mprev, mstart, base_len)
+        let dist: u64 = mstart - mprev
+        if kind >= 2u64 && curr + 1u64 <= lim8 {
+            let p1: u64 = curr + 1u64
+            let w1: u64 = std.bytes.load_u64_le(input, p1)
+            let pos_p1: u32 = (org1 + p1).to_u32()
+            let hw1: u64 = w1 * PRIME8
+            let kw1: u64 = hw1 >> 47u64
+            let fpw1: u32 = hw1.to_u32() & HASH_TAG_MASK
+            if mlen < 16u64 {
+                let pw1: u64 = (tbl[kw1] ^ fpw1).to_u64() - org1
+                if pw1 < p1 && p1 - pw1 <= window && std.bytes.load_u64_le(input, pw1) == w1 {
+                    let lw1: u64 = 8u64
+                    if p1 + 8u64 <= lim8 {
+                        let d1: u64 = std.bytes.load_u64_le(input, pw1 + 8u64) ^ std.bytes.load_u64_le(input, p1 + 8u64)
+                        lw1 = if d1 != 0u64 { 8u64 + (d1.trailing_zeros() >> 3u64) } else { extend_match_tail(input, pw1, p1, 16u64) }
+                    } else {
+                        lw1 = extend_match_tail(input, pw1, p1, 8u64)
+                    }
+                    if lw1 > mlen + 1u64 || (lw1 > mlen && p1 - pw1 < dist) {
+                        mstart = p1; mlen = lw1; dist = p1 - pw1
+                    }
+                }
+            }
+            tbl[kw1] = fpw1 | pos_p1
+            let hs1: u64 = (w1 << 24u64) * PRIME8
+            tbl[(hs1 >> 48u64) + WIDE_17_LEN] = ((hs1 >> 8u64).to_u32() & HASH_TAG_MASK) | pos_p1
+        }
+        if kind != 1u64 {
+            while mstart > anchor && mstart > dist && input[mstart - 1u64] == input[mstart - dist - 1u64] {
+                mstart = mstart - 1u64
+                mlen = mlen + 1u64
+            }
+        }
+        let ll: u64 = mstart - anchor
+        if ll > 0u64 {
+            copy_match_literals(mut ldst, lits_len, input, anchor, ll)
+            lits_len = lits_len + ll
+        }
+        let ov: u64 = encode_offset(dist, ll, mut lr0, mut lr1, mut lr2)
+        if qi < max_seqs {
+            sv[qi] = SeqCode { a: ll.to_u32(), b: mlen.to_u32(), c: ov.to_u32(), pad: 0u32 }
+        }
+        qi = qi + 1u64
+        matched = matched + mlen
+        if matched >= bail_done {
+            bail_at = lim8
+        } else {
+            let bl: u64 = start + ((matched + 1u64) << 7u64)
+            if bl > bail_at { bail_at = bl }
+        }
+        at = mstart + mlen
+        anchor = at
+        if at <= lim8 && at >= 2u64 {
+            if curr + 4u64 < at && curr + 2u64 <= lim8 { insert_dual_17(input, curr + 2u64, org1, mut tbl) }
+            insert_dual_17(input, at - 2u64, org1, mut tbl)
+            insert_short_17(input, at - 1u64, org1, mut tbl)
+            while at <= lim8 {
+                let wr: u32 = std.bytes.load_u32_le(input, at)
+                if lr1 <= at && std.bytes.load_u32_le(input, at - lr1) == wr {
+                    let rl: u64 = extend_match_from(input, at - lr1, at, 4u64)
+                    let tr: u64 = lr1; lr1 = lr0; lr0 = tr
+                    insert_dual_17(input, at, org1, mut tbl)
+                    if qi < max_seqs { sv[qi] = SeqCode { a: 0u32, b: rl.to_u32(), c: 1u32, pad: 0u32 } }
+                    qi = qi + 1u64; matched = matched + rl; at = at + rl; anchor = at
+                } else if lr2 <= at && std.bytes.load_u32_le(input, at - lr2) == wr {
+                    let rl: u64 = extend_match_from(input, at - lr2, at, 4u64)
+                    let tr: u64 = lr2; lr2 = lr1; lr1 = lr0; lr0 = tr
+                    insert_dual_17(input, at, org1, mut tbl)
+                    if qi < max_seqs { sv[qi] = SeqCode { a: 0u32, b: rl.to_u32(), c: 2u32, pad: 0u32 } }
+                    qi = qi + 1u64; matched = matched + rl; at = at + rl; anchor = at
+                } else { break }
+            }
+            if matched >= bail_done {
+                bail_at = lim8
+            } else {
+                let bl: u64 = start + ((matched + 1u64) << 7u64)
+                if bl > bail_at { bail_at = bl }
+            }
+        }
+    }
+    r0 = lr0; r1 = lr1; r2 = lr2
+    let tail: u64 = n - anchor
+    if tail > 0u64 { copy_literals_long(mut ldst, lits_len, input, anchor, tail); lits_len = lits_len + tail }
+    (lits_len, qi)
+}
+
+/// Dual-table LZ77 writing compact 16-byte `SeqCode` records into reusable `seq_buf`
+/// (lazy uninitialized reserve on the first match, single-branch 16 KiB bailout, non-wrapping distance verification).
+/// Returns `(lits_len, seq_count)`.
+@overflow(wrap)
+priv fn find_sequences_nodict_fast(
+    input: [u8], mut heads: buf<u32>, hash_log: u64, mut heads_phase: HeadsPhase,
+    mut wide_buf: buf<u32>, mut lits: buf<u8>, mut seq_buf: buf<SeqCode>,
+    mut r0: u64, mut r1: u64, mut r2: u64, start: u64, window: u64, origin: u64,
+) -> (u64, u64) {
+    seq_buf.clear()
+    let n: u64 = input.len
+    if n < 8u64 || start >= n || hash_log < 10u64 || hash_log > 20u64 { return (0u64, 0u64) }
+    let span: u64 = n - start
+    let hsize: u64 = 1u64 << hash_log
+    let hmask: u64 = hsize - 1u64
+    let hshift: u64 = 64u64 - hash_log
+    if heads.len() < hsize || wide_buf.len() < hsize || lits.len() < span { return (0u64, 0u64) }
+    // Every emitted match consumes at least 4 bytes, so `span / 4 + 1` strictly bounds sequence count.
+    let init_cap: u64 = min_u64(span / 4u64 + 1u64, SEQ_BUF_INIT_CAP)
+    let hs: [u32] = heads.slice_mut(0u64, hsize)
+    let wide: [u32] = wide_buf.slice_mut(0u64, hsize)
+    let ldst: [u8] = lits.slice_u8_mut(0u64, span)
+    let lim8: u64 = n - 8u64
+    let org1: u64 = origin + 1u64
+    seed_match_tables(input, start, window, origin, heads_phase, hshift, hmask, mut hs, mut wide)
+    heads_phase = HeadsPhase.Warm
+    let lr0: u64 = r0; let lr1: u64 = r1; let lr2: u64 = r2
+    let lits_len: u64 = 0u64; let qi: u64 = 0u64
+    let at: u64 = start; let anchor: u64 = start; let matched: u64 = 0u64
+    let bail_at: u64 = start + 16384u64
+    if at == 0u64 {
+        insert_dual_fast(input, 0u64, org1, hshift, hmask, mut hs, mut wide)
+        at = 1u64
+    }
+    while at <= lim8 {
+        let word: u64 = std.bytes.load_u64_le(input, at)
+        let w32: u32 = word.to_u32()
+        let pos1: u32 = (org1 + at).to_u32()
+        let hs_h: u64 = w32.to_u64() * PRIME8
+        let ks: u64 = (hs_h >> hshift) & hmask
+        let fps: u32 = (hs_h >> 8u64).to_u32() & HASH_TAG_MASK
+        let es: u32 = hs[ks]
+        hs[ks] = fps | pos1
+        let hw_h: u64 = word * PRIME8
+        let kw: u64 = (hw_h >> hshift) & hmask
+        let fpw: u32 = (hw_h >> 8u64).to_u32() & HASH_TAG_MASK
+        let ew: u32 = wide[kw]
+        wide[kw] = fpw | pos1
+        let dist: u64 = 0u64
+        let mlen: u64 = 0u64
+        let match_at: u64 = at
+        let at1: u64 = at + 1u64
+        if lr0 > 0u64 && lr0 <= at1 && lr0 <= window && (word >> 8u64).to_u32() == std.bytes.load_u32_le(input, at1 - lr0) {
+            match_at = at1
+            dist = lr0
+            mlen = extend_match_from(input, at1 - lr0, at1, 4u64)
+        } else if at == anchor && lr1 > 0u64 && lr1 <= at && lr1 <= window && std.bytes.load_u32_le(input, at - lr1) == w32 {
+            dist = lr1
+            mlen = extend_match_from(input, at - lr1, at, 4u64)
+        } else if at == anchor && lr2 > 0u64 && lr2 <= at && lr2 <= window && std.bytes.load_u32_le(input, at - lr2) == w32 {
+            dist = lr2
+            mlen = extend_match_from(input, at - lr2, at, 4u64)
+        } else {
+            let pw: u64 = (ew ^ fpw).to_u64() - org1
+            if pw < at && at - pw <= window && std.bytes.load_u64_le(input, pw) == word {
+                dist = at - pw
+                mlen = extend_match_from(input, pw, at, 8u64)
+            } else {
+                let ps: u64 = (es ^ fps).to_u64() - org1
+                if ps >= at || at - ps > window || std.bytes.load_u32_le(input, ps) != w32 {
+                    at = at + 1u64 + ((at - anchor) >> 6u64)
+                    if at >= bail_at && matched < ((at - start) >> 7u64) {
+                        seq_buf.clear()
+                        r0 = lr0; r1 = lr1; r2 = lr2
+                        return (0u64, 0u64)
+                    }
+                    continue
+                }
+                dist = at - ps
+                mlen = extend_match_from(input, ps, at, 4u64)
+            }
+            if mlen < 40u64 && at < lim8 {
+                let w1: u64 = std.bytes.load_u64_le(input, at1)
+                let hw1: u64 = w1 * PRIME8
+                let kw1: u64 = (hw1 >> hshift) & hmask
+                let fpw1: u32 = (hw1 >> 8u64).to_u32() & HASH_TAG_MASK
+                let pw1: u64 = (wide[kw1] ^ fpw1).to_u64() - org1
+                if pw1 < at1 && at1 - pw1 <= window && std.bytes.load_u64_le(input, pw1) == w1 {
+                    let lw1: u64 = extend_match_from(input, pw1, at1, 8u64)
+                    let dw1: u64 = at1 - pw1
+                    if lw1 > mlen + 1u64 || (lw1 > mlen && dw1 < dist) {
+                        wide[kw1] = fpw1 | (org1 + at1).to_u32()
+                        match_at = at1; dist = dw1; mlen = lw1
+                    }
+                } else if mlen < 16u64 {
+                    let w1_32: u32 = w1.to_u32()
+                    let hs1: u64 = w1_32.to_u64() * PRIME8
+                    let ks1: u64 = (hs1 >> hshift) & hmask
+                    let fps1: u32 = (hs1 >> 8u64).to_u32() & HASH_TAG_MASK
+                    let ps1: u64 = (hs[ks1] ^ fps1).to_u64() - org1
+                    if ps1 < at1 && at1 - ps1 <= window && std.bytes.load_u32_le(input, ps1) == w1_32 {
+                        let ln0: u64 = extend_match_from(input, ps1, at1, 4u64)
+                        let dn0: u64 = at1 - ps1
+                        if ln0 > mlen + 1u64 || (ln0 > mlen && dn0 < dist) {
+                            hs[ks1] = fps1 | (org1 + at1).to_u32()
+                            match_at = at1; dist = dn0; mlen = ln0
+                        }
+                    }
+                }
+            }
+        }
+        let end: u64 = match_at + mlen
+        let mstart: u64 = match_at
+        while mstart > anchor && mstart > dist && input[mstart - 1u64] == input[mstart - dist - 1u64] {
+            mstart = mstart - 1u64
+        }
+        let final_len: u64 = end - mstart
+        let ll: u64 = mstart - anchor
+        if ll > 0u64 {
+            copy_match_literals(mut ldst, lits_len, input, anchor, ll)
+            lits_len = lits_len + ll
+        }
+        let ov: u64 = encode_offset(dist, ll, mut lr0, mut lr1, mut lr2)
+        if qi == 0u64 { seq_buf.reserve(init_cap) }
+        seq_buf.push(SeqCode { a: ll.to_u32(), b: final_len.to_u32(), c: ov.to_u32(), pad: 0u32 })
+        qi = qi + 1u64
+        matched = matched + final_len
+        if end <= lim8 + 1u64 {
+            let gap: u64 = end - match_at
+            if gap <= 8u64 {
+                let p: u64 = match_at + 1u64
+                while p < end {
+                    insert_dual_fast(input, p, org1, hshift, hmask, mut hs, mut wide)
+                    p = p + 1u64
+                }
+            } else {
+                insert_dual_fast(input, match_at + 1u64, org1, hshift, hmask, mut hs, mut wide)
+                insert_wide_fast(input, match_at + 2u64, org1, hshift, hmask, mut wide)
+                if gap <= 24u64 {
+                    insert_dual_fast(input, match_at + 3u64, org1, hshift, hmask, mut hs, mut wide)
+                    insert_wide_fast(input, match_at + 4u64, org1, hshift, hmask, mut wide)
+                    if gap >= 12u64 { insert_wide_fast(input, match_at + 6u64, org1, hshift, hmask, mut wide) }
+                    if gap >= 16u64 { insert_wide_fast(input, match_at + 8u64, org1, hshift, hmask, mut wide) }
+                    insert_wide_fast(input, end - 4u64, org1, hshift, hmask, mut wide)
+                }
+                insert_dual_fast(input, end - 2u64, org1, hshift, hmask, mut hs, mut wide)
+                insert_dual_fast(input, end - 1u64, org1, hshift, hmask, mut hs, mut wide)
+            }
+        }
+        at = end; anchor = end
+    }
+    r0 = lr0; r1 = lr1; r2 = lr2
+    let tail: u64 = n - anchor
+    if tail > 0u64 { copy_slice_bytes(mut ldst, lits_len, input, anchor, tail); lits_len = lits_len + tail }
+    (lits_len, qi)
+}
+
+/// Dictionary-aware hash-chain LZ77 used when `dict_len > 0` and dictionary content sits at
+/// `input[0..dict_len]` (reachable while `frame_before + (at - start) < window`).
+@overflow(wrap)
+priv fn find_sequences_dict(
+    input: [u8], mut heads: buf<u32>, mut heads_phase: HeadsPhase, mut chain: buf<u32>,
+    mut lits: buf<u8>, mut seq_buf: buf<SeqCode>, mut r0: u64, mut r1: u64, mut r2: u64,
+    start: u64, window: u64, dict_len: u64, frame_before: u64,
+) -> (u64, u64) {
+    seq_buf.clear()
+    let n: u64 = input.len
+    if n < 4u64 || start >= n || n >= std.u32.MAX.to_u64() { return (0u64, 0u64) }
+    let span: u64 = n - start
+    if heads.len() < HASH_SIZE || chain.len() < n || lits.len() < span { return (0u64, 0u64) }
+    let init_cap: u64 = min_u64(span / 4u64 + 1u64, SEQ_BUF_INIT_CAP)
+    let hs: [u32] = heads.slice_mut(0, HASH_SIZE)
+    let ch: [u32] = chain.slice_mut(0, n)
+    let ldst: [u8] = lits.slice_u8_mut(0, span)
+    if !(heads_phase is HeadsPhase.Zeroed) { for i: u64 in 0..HASH_SIZE { hs[i] = 0u32 } }
+    heads_phase = HeadsPhase.Dirty
+    let lim4: u64 = n - 4u64
+    if start > 0u64 {
+        let seed_step: u64 = if start <= 131072u64 { 1u64 } else { start >> 17u64 }
+        let seed_lim: u64 = min_u64(start, lim4 + 1u64)
+        let p: u64 = 0u64
+        while p < seed_lim {
+            let ph: u64 = hash4(std.bytes.load_u32_le(input, p))
+            ch[p] = hs[ph]
+            hs[ph] = (p + 1u64).to_u32()
+            p = p + seed_step
+        }
+    }
+    let lr0: u64 = r0; let lr1: u64 = r1; let lr2: u64 = r2
+    let lits_len: u64 = 0; let qi: u64 = 0u64; let at: u64 = start; let anchor: u64 = start; let matched: u64 = 0
+    while at <= lim4 {
+        let cur4: u32 = std.bytes.load_u32_le(input, at)
+        let h: u64 = hash4(cur4)
+        let cand: u64 = hs[h].to_u64()
+        let miss: u64 = at - anchor
+        let step: u64 = min_u64((miss >> 6u64) + 1u64, 32u64)
+        ch[at] = cand.to_u32(); hs[h] = (at + 1u64).to_u32()
+        let max_tries: u64 = if step == 1u64 { 8u64 } else { 1u64 }
+        let best: u64 = 0; let dist: u64 = 0; let tries: u64 = 0
+        let max_len: u64 = n - at
+        let dict_ok: bool = frame_before + (at - start) < window
+        let best_byte: u8 = 0u8
+        while cand != 0u64 && cand <= at && tries < max_tries {
+            let prev: u64 = cand - 1u64
+            let allowed: bool = if prev < dict_len { dict_ok } else { at - prev <= window }
+            if allowed && (best == 0u64 || (best < max_len && input[prev + best] == best_byte)) && std.bytes.load_u32_le(input, prev) == cur4 {
+                let len: u64 = extend_match(input, prev, at)
+                if len > best {
+                    best = len; dist = at - prev
+                    if best >= 96u64 || best == max_len { break }
+                    best_byte = input[at + best]
+                }
+            }
+            cand = ch[prev].to_u64(); tries = tries + 1u64
+        }
+        if best >= 4u64 {
+            let end: u64 = at + best
+            let mstart: u64 = at
+            while mstart > anchor && mstart > dist
+                && (mstart - dist > dict_len || frame_before + (mstart - 1u64 - start) < window)
+                && input[mstart - 1u64] == input[mstart - dist - 1u64] {
+                mstart = mstart - 1u64
+            }
+            let final_len: u64 = end - mstart
+            let ll: u64 = mstart - anchor
+            if ll > 0 {
+                copy_match_literals(mut ldst, lits_len, input, anchor, ll)
+                lits_len += ll
+            }
+            let ov: u32 = match encode_dict_offset_u32(dist, ll, mut lr0, mut lr1, mut lr2) {
+                Option.Some(v) => v,
+                Option.None => {
+                    seq_buf.clear()
+                    return (0u64, 0u64)
+                },
+            }
+            if qi == 0u64 { seq_buf.reserve(init_cap) }
+            seq_buf.push(SeqCode { a: ll.to_u32(), b: final_len.to_u32(), c: ov, pad: 0u32 })
+            qi = qi + 1u64
+            matched = matched + final_len
+            let ins: u64 = if final_len <= 32u64 { 1u64 } else { final_len - 3u64 }
+            let plim: u64 = min_u64(end, lim4 + 1u64)
+            let p: u64 = at + 1u64
+            while p < plim {
+                let ph: u64 = hash4(std.bytes.load_u32_le(input, p))
+                ch[p] = hs[ph]; hs[ph] = (p + 1u64).to_u32()
+                p = p + ins
+            }
+            at = end; anchor = end
+        } else {
+            at = at + step
+            if at - start >= 16384u64 && matched < ((at - start) >> 7u64) {
+                r0 = lr0; r1 = lr1; r2 = lr2
+                seq_buf.clear()
+                return (0u64, 0u64)
+            }
+        }
+    }
+    r0 = lr0; r1 = lr1; r2 = lr2
+    let tail: u64 = n - anchor
+    if tail > 0u64 { copy_slice_bytes(mut ldst, lits_len, input, anchor, tail); lits_len = lits_len + tail }
+    (lits_len, qi)
+}

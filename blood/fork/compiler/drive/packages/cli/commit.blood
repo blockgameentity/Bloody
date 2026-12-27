@@ -1,0 +1,998 @@
+/// Phase 0.5 package management CLI: `add`, `remove`, `update`, `why`, and `info`.
+///
+/// Mutating commands (`add`, `remove`, `update`) are strictly transactional: they validate the
+/// edited `package.blood` in memory, resolve the dependency graph, enforce the non-interactive
+/// exit-3 authority gate (D5: copy-pasteable `Dep` / `Grant` snippets with no `pin:` and exact
+/// CLI flags), and write `package.blood` and `package.lock` atomically (rolling back
+/// `package.blood` if writing `package.lock` fails). Read-only commands (`why`, `info`) are
+/// strictly offline.
+namespace blood.drive;
+
+/// Exit code emitted when a direct or transitive dependency requests authority (`caps`,
+/// `allow_ffi`, or `allow_callbacks`) not approved by `package.blood` / `workspace.blood`.
+pub const PKG_EXIT_AUTHORITY_REQUIRED: u8 = 3u8
+
+priv const PKG_WHY_MAX_CHAINS: u64 = 256u64
+
+/// Creation mode (`0o644`) for newly written `package.blood` and `package.lock` files; POSIX
+/// `open` masks this with the process `umask`, while existing files keep their own mode.
+priv const PKG_FILE_CREATE_MODE: u32 = 420u32
+
+pub fn pkg_cli_bytes(s: str) -> Vec<u8> {
+    [s.byte(i) for i in 0..s.len()]
+}
+
+pub fn pkg_cli_clean_root(ws_root: str) -> str {
+    std.path.trim_dir_in(std.path.host_flavor(), ws_root)
+}
+
+priv fn pkg_cli_join_in(flavor: std.path.PathFlavor, dir: str, leaf: str) -> str {
+    if dir == "." || dir == "" { leaf.clone() }
+    else if std.path.is_sep_in(flavor, dir.byte(dir.len() - 1u64)) { "$dir$leaf" }
+    else { "$dir/$leaf" }
+}
+
+pub fn pkg_cli_join(dir: str, leaf: str) -> str {
+    pkg_cli_join_in(std.path.host_flavor(), dir, leaf)
+}
+
+priv fn pkg_cli_path_key_in(flavor: std.path.PathFlavor, p: str, cwd: Option<str>) -> str {
+    let norm = std.path.normalize_in(flavor, p)
+    if std.path.is_abs_in(flavor, norm) { return norm }
+    match cwd {
+        Option.Some(c) => std.path.normalize_in(flavor, pkg_cli_join_in(flavor, c, norm))
+        Option.None => norm
+    }
+}
+
+priv fn pkg_cli_path_key(p: str) -> str {
+    pkg_cli_path_key_in(std.path.host_flavor(), p, blood.drive_core.call_cwd())
+}
+
+/// Caller directory and target `package.blood` directory for rebasing a local path spec.
+priv struct PkgPathOrigin {
+    priv start_dir: str
+    priv pkg_dir: str
+}
+
+/// Manifest directory (`base`) and dependency target (`target`) endpoints for path rebasing.
+priv struct PkgRebasePair {
+    priv base: str
+    priv target: str
+}
+
+/// Anchor a POSIX `path` onto `cwd` without folding `..` so symlinks stay intact for resolution.
+priv fn pkg_cli_anchor_posix(path: str, cwd: Option<str>) -> str {
+    if !std.path.is_abs_in(.Posix, path) && cwd is .Some(c) { std.path.join_in(.Posix, c, path) }
+    else { path.clone() }
+}
+
+/// Anchor and lexically fold a Windows `path` against `base` via [[k2_win_anchor_logical]] and
+/// [[k2_win_effective_path]], rejecting incomplete prefixes, device paths, and unstrippable
+/// verbatim paths.
+priv fn pkg_cli_anchor_win(base: str, path: str) -> str fails { PkgFault } {
+    if std.path.win_prefix_is_complete(path, std.path.parse_win_prefix(path))
+        && k2_win_anchor_logical(base, path) is .Some(anchored)
+        && k2_win_effective_path(anchored) is .Some(folded)
+    {
+        return folded
+    }
+    fail PkgFault { why: "cannot resolve local path '$path': unsupported Windows path" }
+}
+
+/// Anchor `origin.pkg_dir` and `spec` (joined onto `origin.start_dir`) for physical resolution.
+priv fn pkg_cli_prepare_rebase_in(
+    flavor: std.path.PathFlavor,
+    origin: PkgPathOrigin,
+    spec: str,
+    cwd: Option<str>,
+) -> PkgRebasePair fails { PkgFault } {
+    if flavor is .Windows {
+        let cwd_str = match cwd { .Some(c) => c, .None => "" }
+        let base = pkg_cli_anchor_win(cwd_str, origin.pkg_dir)?
+        let from = pkg_cli_anchor_win(cwd_str, origin.start_dir)?
+        let target = pkg_cli_anchor_win(from, spec)?
+        return PkgRebasePair { base, target }
+    }
+    let base = pkg_cli_anchor_posix(origin.pkg_dir, cwd)
+    let from = pkg_cli_anchor_posix(origin.start_dir, cwd)
+    PkgRebasePair { base, target: std.path.join_in(.Posix, from, spec) }
+}
+
+/// Format `pair` as a forward-slash manifest path relative to `pair.base`, failing closed when
+/// unanchored or when a POSIX result contains a literal `\`.
+priv fn pkg_cli_format_rebased_in(
+    flavor: std.path.PathFlavor,
+    pair: PkgRebasePair,
+    spec: str,
+) -> str fails { PkgFault } {
+    let rel = if flavor is .Windows {
+        let base = blood.drive_core.strip_win_verbatim(pair.base) ?? pair.base.clone()
+        let target = blood.drive_core.strip_win_verbatim(pair.target) ?? pair.target.clone()
+        std.path.relative_in(.Windows, base, target)
+    } else {
+        std.path.relative_in(.Posix, pair.base, pair.target)
+    }
+    if rel == "" {
+        fail PkgFault {
+            why: "cannot rebase local path '$spec' without a current working directory",
+        }
+    }
+    if flavor is .Windows { return blood.drive_core.path_to_slashes(rel) }
+    if rel.contains("\\") {
+        let msg = "contains a literal backslash ('\\'); manifest paths must use '/' separators"
+        fail PkgFault { why: "local path dependency '$spec' $msg" }
+    }
+    if blood.drive_core.path_is_drive_prefix(rel) { return "./$rel" }
+    rel
+}
+
+/// Build a `PkgFault` for a failed local path resolution.
+priv fn pkg_cli_resolve_fault(path: str, err: std.os.Errno) -> PkgFault {
+    PkgFault { why: "cannot resolve local path '$path': ${std.os.Errno.message(err)}" }
+}
+
+/// Rebased manifest-relative local dependency path and the matched workspace member's
+/// `Package.name`, when the target resolves to a declared local member.
+priv struct PkgRebasedPath {
+    priv path: str
+    priv member_name: Option<str>
+}
+
+priv fn pkg_cli_member_name(members: Vec<blood.drive_core.PkgFound>, dir: str) -> Option<str> {
+    for m in members {
+        if m.dir == dir { return .Some(m.manifest.name.clone()) }
+    }
+    .None
+}
+
+/// Rebase a local `DepSource.Path` spec from `origin.start_dir` to `origin.pkg_dir` using
+/// canonical physical resolution for both endpoints, preserving declared workspace-member
+/// spelling and returning its `Package.name` when directory identity matches.
+priv fn pkg_cli_rebase_local_path(
+    origin: PkgPathOrigin,
+    ws_root: str,
+    members: Vec<blood.drive_core.PkgFound>,
+    spec: str,
+) -> PkgRebasedPath needs { std.os.Libc } fails { PkgFault } {
+    let flavor = std.path.host_flavor()
+    let cwd = blood.drive_core.call_cwd()
+    let raw = pkg_cli_prepare_rebase_in(flavor, origin, spec, cwd)?
+    let base = try { std.os.physical_path(raw.base)? } catch {
+        err => fail pkg_cli_resolve_fault(origin.pkg_dir, err)
+    }
+    let target = try { std.os.physical_path(raw.target)? } catch {
+        err => fail pkg_cli_resolve_fault(spec, err)
+    }
+    let member_name: Option<str> = .None
+    if members.len() > 0 {
+        let ws_in: Option<str> = if flavor is .Windows {
+            let cwd_str = match cwd { .Some(c) => c, .None => "" }
+            (try pkg_cli_anchor_win(cwd_str, ws_root)).ok()
+        } else {
+            .Some(pkg_cli_anchor_posix(ws_root, cwd))
+        }
+        if ws_in is .Some(ws_path)
+            && (try std.os.physical_path(ws_path)) is .Ok(ws_phys)
+            && blood.drive_core.pkg_declared_member_dir(ws_phys, members, target)
+                is .Some(target_dir)
+        {
+            member_name = pkg_cli_member_name(members, target_dir)
+            if blood.drive_core.pkg_declared_member_dir(ws_phys, members, base) is .Some(base_dir) {
+                let pair = PkgRebasePair { base: "/$base_dir", target: "/$target_dir" }
+                let path = pkg_cli_format_rebased_in(.Posix, pair, spec)?
+                return PkgRebasedPath { path, member_name }
+            }
+        }
+    }
+    let path = pkg_cli_format_rebased_in(flavor, PkgRebasePair { base, target }, spec)?
+    PkgRebasedPath { path, member_name }
+}
+
+priv fn pkg_cli_spec_usage(spec: str) -> PkgFault {
+    PkgFault {
+        why: "unsupported dependency spec '$spec'; expected an official short name (e.g. 'http'), 'github:owner/repo[@ref]', a Git URL (e.g. 'https://...'), or a local path ('./...' or '../...')",
+    }
+}
+
+/// Whether `name` is a valid canonical package identifier (dot-separated `[a-z][a-z0-9_-]*` segments).
+priv fn pkg_cli_name_ok(name: str) -> bool {
+    if name == "" { return false }
+    let seg_start = true
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if seg_start {
+            if !(b >= 'a' && b <= 'z') { return false }
+            seg_start = false
+        } else if b == '.' {
+            seg_start = true
+        } else {
+            let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+            if !ok { return false }
+        }
+    }
+    !seg_start
+}
+
+priv fn pkg_cli_strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1u64) == '/' { end = end - 1u64 }
+    s[0..end].clone()
+}
+
+priv fn pkg_cli_basename(p: str) -> str {
+    let trimmed = pkg_cli_strip_trailing_slashes(p)
+    if trimmed == "" || trimmed == "." || trimmed == ".." { return "" }
+    let last: Option<u64> = try { Option.Some(std.text.rfind(trimmed, "/")?) } catch { NotFound {} => Option.None }
+    let seg = match last {
+        Option.Some(pos) => trimmed[(pos + 1u64)..trimmed.len()].clone()
+        Option.None => trimmed.clone()
+    }
+    if seg == "." || seg == ".." { "" } else { seg.clone() }
+}
+
+priv fn pkg_cli_strip_git_scheme(s: str) -> str {
+    if s.starts_with("https://") { s[8..s.len()].clone() }
+    else if s.starts_with("http://") { s[7..s.len()].clone() }
+    else if s.starts_with("ssh://") { s[6..s.len()].clone() }
+    else if s.starts_with("git://") { s[6..s.len()].clone() }
+    else if s.starts_with("file://") { s[7..s.len()].clone() }
+    else { s.clone() }
+}
+
+/// Whether a scheme-bearing Git URL carries `@` in its final path segment (after the last `/`),
+/// avoiding false positives on authority userinfo such as `https://user@host/repo.git` or
+/// `ssh://git@github.com/owner/repo.git`.
+priv fn pkg_cli_url_has_at_ref(url: str) -> bool {
+    let body = pkg_cli_strip_git_scheme(pkg_cli_strip_trailing_slashes(url))
+    if std.text.find_byte_in(body, 0, body.len(), '/') >= body.len() { return false }
+    let base = pkg_cli_basename(body)
+    std.text.find_byte_in(base, 0, base.len(), '@') < base.len()
+}
+
+priv fn pkg_cli_url_repo_name(url: str) -> str {
+    let body = pkg_cli_strip_git_scheme(pkg_cli_strip_trailing_slashes(url))
+    let slash = std.text.find_byte_in(body, 0, body.len(), '/')
+    if slash >= body.len() { return "" }
+    let base = pkg_cli_basename(body)
+    if base.ends_with(".git") { base[0..(base.len() - 4u64)].clone() } else { base }
+}
+
+priv fn pkg_cli_has_git_scheme(s: str) -> bool {
+    s.starts_with("https://")
+        || s.starts_with("http://")
+        || s.starts_with("ssh://")
+        || s.starts_with("git://")
+        || s.starts_with("file://")
+}
+
+priv fn pkg_cli_is_local_path(s: str) -> bool {
+    s == "." || s == ".." || s.starts_with("./") || s.starts_with("../") || s.starts_with("/")
+}
+
+@derive(Copy)
+priv enum PkgNameScope { Local, External }
+
+priv fn pkg_cli_pick_name(
+    explicit: Option<str>,
+    inferred: str,
+    spec: str,
+    scope: PkgNameScope,
+) -> str fails { PkgFault } {
+    match explicit {
+        .Some(n) => n.clone()
+        .None => {
+            let ok = match scope {
+                .Local => blood.drive_core.pkg_name_fault(inferred) is .None
+                .External => blood.drive_core.pkg_external_name_refusal(inferred) is .None
+            }
+            if !ok {
+                fail PkgFault {
+                    why: "cannot infer a valid package name from '$spec'; pass --name NAME",
+                }
+            }
+            inferred.clone()
+        }
+    }
+}
+
+priv fn pkg_cli_check_no_shadow(
+    name: str,
+    in_workspace: bool,
+    ws_members: Vec<blood.drive_core.PkgFound>,
+    root_name: str,
+) fails { PkgFault } {
+    for m in ws_members {
+        if m.manifest.name == name {
+            if in_workspace {
+                fail PkgFault {
+                    why: "cannot add external dependency '$name': workspace already has a local member named '$name' (depend on it by path instead)",
+                }
+            }
+            fail PkgFault {
+                why: "cannot add external dependency '$name': the root package is already named '$name'",
+            }
+        }
+    }
+    if root_name != "" && root_name == name {
+        fail PkgFault {
+            why: "cannot add external dependency '$name': the root package is already named '$name'",
+        }
+    }
+    if blood.drive_core.pkg_external_name_refusal(name) is Option.Some(at) {
+        fail PkgFault { why: at }
+    }
+}
+
+/// Normalize a `blood pkg add` request into a canonical `DepSpec` (D4).
+///
+/// - Plain short name (`http`, `ui.desktop`) maps strictly to `DepSource.Blood` (lockstep with
+///   the active toolchain; resolved at lock/fetch time against `BLOOD_PKG_OFFICIAL_REPO` /
+///   `BLOOD_TOOLCHAIN_REPO` and the mirror's `workspace.blood`), rejecting `--name`, `--path`,
+///   `--hash`, `--tag`, `--branch`, `--rev`, and `@ref` overrides.
+/// - `github:owner/repo[@ref]` normalizes via `pkg_parse_github_spec` (40-hex `@ref` -> `rev`,
+///   otherwise `tag`).
+/// - Git URLs (`https://`, `http://`, `ssh://`, `git://`, `file://`) keep their URL and explicit
+///   selector.
+/// - Local paths (`.`, `..`, `./`, `../`, `/`) produce `DepSource.Path` with `name` left `""` when
+///   `--name` is omitted so callers infer it after resolving the target directory.
+/// - Every external dependency whose effective name matches a local workspace member or the root
+///   package is refused regardless of spec form or `--name`.
+priv fn pkg_normalize_add_spec(
+    req: PkgAddRequest,
+    in_workspace: bool,
+    ws_members: Vec<blood.drive_core.PkgFound>,
+    root_name: str,
+) -> blood.drive_core.DepSpec fails { PkgFault } {
+    if req.spec == "" { fail pkg_cli_spec_usage(req.spec) }
+    let explicit_name: Option<str> = match req.name {
+        Option.Some(n) => {
+            if !pkg_cli_name_ok(n) {
+                fail PkgFault { why: "invalid --name '$n': expected a lower-case package name (dot-separated [a-z][a-z0-9_-]* segments)" }
+            }
+            Option.Some(n.clone())
+        }
+        Option.None => Option.None
+    }
+    let hash_val = match req.hash {
+        Option.Some(h) => {
+            if !blood.drive_core.pkg_pin_hash_ok(h) {
+                fail PkgFault { why: "invalid --hash '$h': expected `blake3:` and 64 lower-case hex digits" }
+            }
+            h.clone()
+        }
+        Option.None => ""
+    }
+    let sub_path = match req.path {
+        Option.Some(p) => {
+            if p == "" || !pkg_git_subpath_ok(p) {
+                fail PkgFault { why: "invalid --path '$p': expected a clean relative subdirectory without leading '/', '..', or '\\'" }
+            }
+            p.clone()
+        }
+        Option.None => ""
+    }
+    let sel_count: u64 = (if req.tag is Option.Some { .. } { 1u64 } else { 0u64 })
+        + (if req.branch is Option.Some { .. } { 1u64 } else { 0u64 })
+        + (if req.rev is Option.Some { .. } { 1u64 } else { 0u64 })
+    if sel_count > 1u64 {
+        fail PkgFault { why: "at most one of --tag, --branch, or --rev may be specified" }
+    }
+    let req_tag = match req.tag {
+        Option.Some(t) => {
+            if !blood.drive_core.pkg_git_ref_name_ok(t) {
+                fail PkgFault { why: "invalid --tag '$t': expected a valid Git tag name" }
+            }
+            t.clone()
+        }
+        Option.None => ""
+    }
+    let req_branch = match req.branch {
+        Option.Some(b) => {
+            if b == "HEAD" || !blood.drive_core.pkg_git_ref_name_ok(b) {
+                fail PkgFault { why: "invalid --branch '$b': expected a valid Git branch name" }
+            }
+            b.clone()
+        }
+        Option.None => ""
+    }
+    let req_rev = match req.rev {
+        Option.Some(r) => {
+            if !pkg_git_ref_ok(r) {
+                fail PkgFault { why: "invalid --rev '$r': expected a valid Git revision or commit SHA" }
+            }
+            r.clone()
+        }
+        Option.None => ""
+    }
+    if req.allow_callbacks.len() > 0 && !req.allow_ffi {
+        fail PkgFault { why: "--allow-callback requires --allow-ffi" }
+    }
+    for cb in req.allow_callbacks {
+        if !blood.export_name_ok(cb) {
+            fail PkgFault { why: "invalid --allow-callback '$cb': expected a C identifier" }
+        }
+    }
+    let caps: Vec<blood.drive_core.Cap> = []
+    pkg_merge_caps(mut caps, req.caps)
+    caps = pkg_sort_caps(caps)
+    let allow_callbacks = blood.drive_core.lock_names_sorted(req.allow_callbacks)
+    let spec = req.spec
+
+    if pkg_cli_is_local_path(spec) {
+        if req_tag != "" { fail PkgFault { why: "cannot combine --tag with local path dependency '$spec'" } }
+        if req_branch != "" { fail PkgFault { why: "cannot combine --branch with local path dependency '$spec'" } }
+        if req_rev != "" { fail PkgFault { why: "cannot combine --rev with local path dependency '$spec'" } }
+        if sub_path != "" { fail PkgFault { why: "cannot combine --path with local path dependency '$spec'" } }
+        if hash_val != "" { fail PkgFault { why: "cannot combine --hash with local path dependency '$spec'" } }
+        if allow_callbacks.len() > 0 {
+            fail PkgFault { why: "--allow-callback is only valid on external Git dependencies, not local path '$spec'" }
+        }
+        for i in 0..spec.len() {
+            if spec.byte(i) == 0u8 || spec.byte(i) == '\n' || spec.byte(i) == '\r' {
+                fail PkgFault { why: "invalid local path dependency '$spec'" }
+            }
+        }
+        return blood.drive_core.DepSpec {
+            name: explicit_name ?? "",
+            source: blood.drive_core.DepSource.Path { path: spec.clone() },
+            caps,
+            allow_ffi: req.allow_ffi,
+            allow_callbacks: [],
+        }
+    }
+
+    if spec.starts_with("github:") {
+        let gh = pkg_parse_github_spec(spec)?
+        let (rev, tag, branch): (str, str, str) = match gh.git_ref {
+            Option.Some(r) => {
+                if sel_count > 0u64 {
+                    fail PkgFault { why: "cannot combine '@$r' in '$spec' with --tag, --branch, or --rev" }
+                }
+                if pkg_git_is_commit_sha(r) {
+                    (r.clone(), "", "")
+                } else {
+                    ("", r.clone(), "")
+                }
+            }
+            Option.None => (req_rev, req_tag, req_branch)
+        }
+        let inferred = if sub_path != "" { pkg_cli_basename(sub_path) } else { gh.repo.clone() }
+        let name = pkg_cli_pick_name(explicit_name, inferred, spec, .External)?
+        pkg_cli_check_no_shadow(name, in_workspace, ws_members, root_name)?
+        return blood.drive_core.DepSpec {
+            name,
+            source: blood.drive_core.DepSource.Git {
+                url: gh.url,
+                rev,
+                tag,
+                branch,
+                hash: hash_val,
+                path: sub_path,
+            },
+            caps,
+            allow_ffi: req.allow_ffi,
+            allow_callbacks,
+        }
+    }
+
+    if pkg_cli_has_git_scheme(spec) {
+        if !pkg_arg_ok(spec) {
+            fail PkgFault { why: "invalid Git URL '$spec': contains whitespace or control characters" }
+        }
+        if pkg_cli_url_has_at_ref(spec) {
+            fail PkgFault { why: "'@ref' shorthand is only supported for github:owner/repo@ref; pass --tag, --branch, or --rev with full Git URLs" }
+        }
+        let inferred = if sub_path != "" { pkg_cli_basename(sub_path) } else { pkg_cli_url_repo_name(spec) }
+        let name = pkg_cli_pick_name(explicit_name, inferred, spec, .External)?
+        pkg_cli_check_no_shadow(name, in_workspace, ws_members, root_name)?
+        return blood.drive_core.DepSpec {
+            name,
+            source: blood.drive_core.DepSource.Git {
+                url: spec.clone(),
+                rev: req_rev,
+                tag: req_tag,
+                branch: req_branch,
+                hash: hash_val,
+                path: sub_path,
+            },
+            caps,
+            allow_ffi: req.allow_ffi,
+            allow_callbacks,
+        }
+    }
+
+    if !spec.contains("/") && !spec.contains("\\") && !spec.contains(":") && !spec.starts_with(".") {
+        let at_pos = std.text.find_byte_in(spec, 0, spec.len(), '@')
+        if at_pos < spec.len() {
+            let base = spec[0..at_pos]
+            if pkg_cli_name_ok(base) {
+                fail PkgFault {
+                    why: "official short package name '$base' is pinned to toolchain version v${blood.BLOOD_VERSION} and cannot take '@ref'; use 'github:owner/repo@ref' for a custom ref",
+                }
+            }
+        }
+        if pkg_cli_name_ok(spec) {
+            if sub_path != "" {
+                fail PkgFault { why: "cannot pass --path with official short package name '$spec' (path is resolved from the official workspace manifest)" }
+            }
+            if sel_count > 0u64 {
+                fail PkgFault {
+                    why: "official short package name '$spec' is pinned to toolchain version v${blood.BLOOD_VERSION} and cannot be combined with --tag, --branch, or --rev; use 'github:owner/repo@ref' for a custom ref",
+                }
+            }
+            if hash_val != "" {
+                fail PkgFault { why: "cannot pass --hash with official short package name '$spec' (official packages are pinned in package.lock)" }
+            }
+            if explicit_name is Option.Some(n) {
+                if n == spec {
+                    pkg_cli_check_no_shadow(spec, in_workspace, ws_members, root_name)?
+                }
+                fail PkgFault { why: "cannot pass --name with official short package name '$spec' (package aliases are not supported)" }
+            }
+            pkg_cli_check_no_shadow(spec, in_workspace, ws_members, root_name)?
+            return blood.drive_core.DepSpec {
+                name: spec.clone(),
+                source: blood.drive_core.DepSource.Blood,
+                caps,
+                allow_ffi: req.allow_ffi,
+                allow_callbacks,
+            }
+        }
+    }
+
+    fail pkg_cli_spec_usage(spec)
+}
+
+priv fn pkg_cli_locate_target(start_dir: str) -> (str, str, str, str) needs { std.os.Libc } fails { PkgFault } {
+    let disk = blood.drive_core.system_disk()
+    let pkg_dir = match blood.drive_core.pkg_enclosing_package(mut disk, start_dir) {
+        blood.drive_core.EnclosingPkg.Package { dir } => dir
+        blood.drive_core.EnclosingPkg.WorkspaceOnly { dir } => {
+            fail PkgFault { why: "no package.blood at workspace root '$dir'; run from a workspace member directory" }
+        }
+        blood.drive_core.EnclosingPkg.None => {
+            fail PkgFault { why: "manifest missing: package.blood" }
+        }
+    }
+    let ws_root = match blood.drive_core.pkg_root_above(mut disk, pkg_dir) {
+        Option.Some(value) => value
+        Option.None => pkg_dir.clone()
+    }
+    let manifest_path = pkg_cli_join(pkg_dir, "package.blood")
+    let lock_path = pkg_cli_join(ws_root, "package.lock")
+    (pkg_dir, manifest_path, ws_root, lock_path)
+}
+
+priv fn pkg_cli_locate_ws(start_dir: str) -> (str, str) needs { std.os.Libc } {
+    let disk = blood.drive_core.system_disk()
+    let ws_root = match blood.drive_core.pkg_root_above(mut disk, start_dir) {
+        Option.Some(value) => value
+        Option.None => start_dir.clone()
+    }
+    (ws_root.clone(), pkg_cli_join(ws_root, "package.lock"))
+}
+
+priv fn pkg_cli_read_manifest_text_with(path: str) -> str needs { blood.drive_core.ManifestWorkspaceReader } fails { PkgFault } {
+    let opt = try { blood.drive_core.ManifestWorkspaceReader.read_opt_text(path)? } catch {
+        err => fail pkg_workspace_fault(err)
+    }
+    match opt {
+        Option.Some(text) => text
+        Option.None => fail PkgFault { why: "manifest missing: $path" }
+    }
+}
+
+priv fn pkg_cli_read_opt_lock_with(lock_path: str) -> (bool, str, blood.drive_core.PackageLock) needs { blood.drive_core.ManifestWorkspaceReader } fails { PkgFault } {
+    let opt = try { blood.drive_core.ManifestWorkspaceReader.read_opt_text(lock_path)? } catch {
+        err => fail pkg_workspace_fault(err)
+    }
+    let Option.Some(text) = opt else { return (false, "", blood.drive_core.PackageLock {}) }
+    let lock = pkg_parse_lock(lock_path, text)?
+    (true, text, lock)
+}
+
+pub fn pkg_cli_read_opt_lock(lock_path: str) -> (bool, str, blood.drive_core.PackageLock) needs { std.os.Libc } fails { PkgFault } {
+    provide { blood.drive_core.SystemManifestWorkspaceReader } {
+        pkg_cli_read_opt_lock_with(lock_path)?
+    }
+}
+
+priv service PkgCommitStore {
+    fn read_opt(path: str) -> Option<Vec<u8>> fails { PkgFault };
+    fn member_dirs(ws_root: str) -> Vec<str> fails { PkgFault };
+    fn replace(path: str, bytes: Vec<u8>) fails { PkgFault };
+    fn remove(path: str) fails { PkgFault };
+}
+
+priv layer SystemPkgCommitStore: PkgCommitStore needs { std.os.Libc } {
+    fn read_opt(path: str) -> Option<Vec<u8>> fails { PkgFault } {
+        let disk = blood.drive_core.system_disk()
+        try {
+            Option.Some(blood.drive_core.disk_read(mut disk, path)?)
+        } catch {
+            std.NotFound {} => Option.None
+            blood.drive_core.IoFailed { path: p, code } => fail PkgFault { why: "$p: I/O error $code" }
+        }
+    }
+    fn member_dirs(ws_root: str) -> Vec<str> fails { PkgFault } {
+        let disk = blood.drive_core.system_disk()
+        let (cur_dirs, _) = try { blood.drive_core.pkg_member_dirs(mut disk, pkg_cli_clean_root(ws_root))? } catch {
+            err => fail pkg_workspace_fault(err)
+        }
+        cur_dirs
+    }
+    fn replace(path: str, bytes: Vec<u8>) fails { PkgFault } {
+        let disk = blood.drive_core.system_disk()
+        try { blood.drive_core.disk_replace_with_mode(mut disk, path, bytes, std.os.Durability.Synced, PKG_FILE_CREATE_MODE)? } catch {
+            blood.drive_core.IoFailed { path: p, code } => fail PkgFault { why: "$p: I/O error $code" }
+        }
+    }
+    fn remove(path: str) fails { PkgFault } {
+        let _ = pkg_cli_remove_if_present(path)?
+    }
+}
+
+priv fn pkg_cli_remove_if_present(path: str) -> bool needs { std.os.Libc } fails { PkgFault } {
+    provide { std.sys.SystemFs } {
+        try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => false
+            std.sys.IoError { kind, path: p } => fail PkgFault { why: "$p: cannot remove ($kind)" }
+        }
+    }
+}
+
+priv fn pkg_cli_check_snapshot(path: str, expected: Option<Vec<u8>>) needs { PkgCommitStore } fails { PkgFault } {
+    let current = PkgCommitStore.read_opt(path)?
+    match expected {
+        Option.Some(exp) => match current {
+            Option.Some(cur) => if cur != exp {
+                fail PkgFault { why: "$path changed during the operation; re-run the command" }
+            }
+            Option.None => fail PkgFault { why: "$path was removed during the operation; re-run the command" }
+        }
+        Option.None => match current {
+            Option.Some { .. } => fail PkgFault { why: "$path was created during the operation; re-run the command" }
+            Option.None => ()
+        }
+    }
+}
+
+/// Restore `path` to `orig` during rollback only when its current bytes still match `written`.
+/// Leaves `path` untouched if it already matches `orig` (e.g. a write failed before rename), and
+/// fails without overwriting if a concurrent writer modified or removed `path`.
+priv fn pkg_cli_restore_opt(path: str, orig: Option<Vec<u8>>, written: Vec<u8>) needs { PkgCommitStore } fails { PkgFault } {
+    let current = PkgCommitStore.read_opt(path)?
+    let already_orig = match orig {
+        Option.Some(exp) => match current {
+            Option.Some(cur) => cur == exp
+            Option.None => false
+        }
+        Option.None => current is Option.None
+    }
+    if already_orig { return }
+    match current {
+        Option.Some(cur) => if cur != written {
+            fail PkgFault { why: "modified externally during rollback; preserved newer contents" }
+        }
+        Option.None => fail PkgFault { why: "removed externally during rollback; left absent" }
+    }
+    match orig {
+        Option.Some(bytes) => PkgCommitStore.replace(path, bytes)?
+        Option.None => PkgCommitStore.remove(path)?
+    }
+}
+
+/// One workspace input path and its snapshotted raw bytes (`Option.None` when absent at snapshot
+/// time) re-verified under the workspace commit lock before any manifest or lockfile write.
+pub struct PkgFileGuard {
+    path: str
+    expected: Option<Vec<u8>>
+}
+
+/// Consistent workspace and lockfile snapshot taken under `pkg_with_commit_lock`.
+pub struct PkgWsLockSnapshot {
+    ws: blood.drive_core.ManifestWorkspaceSnapshot
+    had_lock: bool
+    prior_text: str
+    prior_lock: blood.drive_core.PackageLock
+    guards: Vec<PkgFileGuard>
+    member_dirs: Option<Vec<str>>
+}
+
+priv fn pkg_cli_check_member_dirs(ws_root: str, expected_member_dirs: Option<Vec<str>>) needs { PkgCommitStore } fails { PkgFault } {
+    if expected_member_dirs is Option.Some(exp_dirs) {
+        let cur_dirs = PkgCommitStore.member_dirs(ws_root)?
+        if cur_dirs != exp_dirs {
+            fail PkgFault { why: "workspace members under $ws_root changed during the operation; re-run the command" }
+        }
+    }
+}
+
+/// Verify wildcard membership first, then all read-only workspace guards (deduplicating against the
+/// primary manifest/lock paths), and finally the primary targets with the first-written target last
+/// so it is checked immediately before its `replace` call.
+priv fn pkg_cli_check_all_snapshots(
+    ws_root: str,
+    manifest_path: str,
+    orig_manifest: Option<Vec<u8>>,
+    lock_path: str,
+    orig_lock: Option<Vec<u8>>,
+    manifest_changed: bool,
+    lock_changed: bool,
+    extra_guards: Vec<PkgFileGuard>,
+    expected_member_dirs: Option<Vec<str>>,
+) needs { PkgCommitStore } fails { PkgFault } {
+    pkg_cli_check_member_dirs(ws_root, expected_member_dirs)?
+    let seen = Set.new<str>()
+    let manifest_key = if manifest_path != "" {
+        let k = pkg_cli_path_key(manifest_path)
+        let _ = seen.insert_str_view(k)
+        k
+    } else {
+        ""
+    }
+    let lock_key = if lock_path != "" {
+        let k = pkg_cli_path_key(lock_path)
+        let _ = seen.insert_str_view(k)
+        k
+    } else {
+        ""
+    }
+    for g in extra_guards {
+        if g.path == "" { continue }
+        if !seen.insert_str_view(pkg_cli_path_key(g.path)) { continue }
+        pkg_cli_check_snapshot(g.path, g.expected)?
+    }
+    let check_manifest = manifest_path != "" && manifest_key != lock_key
+    if !manifest_changed && lock_changed {
+        if check_manifest { pkg_cli_check_snapshot(manifest_path, orig_manifest)? }
+        if lock_path != "" { pkg_cli_check_snapshot(lock_path, orig_lock)? }
+    } else {
+        if lock_path != "" { pkg_cli_check_snapshot(lock_path, orig_lock)? }
+        if check_manifest { pkg_cli_check_snapshot(manifest_path, orig_manifest)? }
+    }
+}
+
+priv fn pkg_cli_write_committed_with(
+    manifest_path: str,
+    orig_manifest: Option<Vec<u8>>,
+    new_manifest: Vec<u8>,
+    manifest_changed: bool,
+    lock_path: str,
+    orig_lock: Option<Vec<u8>>,
+    new_lock: Vec<u8>,
+    lock_changed: bool,
+) needs { PkgCommitStore } fails { PkgFault } {
+    if manifest_changed {
+        try {
+            PkgCommitStore.replace(manifest_path, new_manifest)?
+        } catch {
+            PkgFault { why } => {
+                try {
+                    pkg_cli_restore_opt(manifest_path, orig_manifest, new_manifest)?
+                } catch {
+                    PkgFault { why: rb } => fail PkgFault { why: "$why (also failed to roll back $manifest_path: $rb)" }
+                }
+                fail PkgFault { why }
+            }
+        }
+    }
+    if lock_changed {
+        // When writing `package.lock` after the manifest, re-verify `package.lock` right before
+        // replacing it so an external edit between the two writes rolls back only the manifest.
+        if manifest_changed && lock_path != "" {
+            try {
+                pkg_cli_check_snapshot(lock_path, orig_lock)?
+            } catch {
+                PkgFault { why } => {
+                    try {
+                        pkg_cli_restore_opt(manifest_path, orig_manifest, new_manifest)?
+                    } catch {
+                        PkgFault { why: rb } => fail PkgFault { why: "$why (also failed to roll back $manifest_path: $rb)" }
+                    }
+                    fail PkgFault { why }
+                }
+            }
+        }
+        try {
+            PkgCommitStore.replace(lock_path, new_lock)?
+        } catch {
+            PkgFault { why } => {
+                let rb_errs: Vec<str> = []
+                if manifest_changed {
+                    try {
+                        pkg_cli_restore_opt(manifest_path, orig_manifest, new_manifest)?
+                    } catch {
+                        PkgFault { why: rb } => rb_errs.push("$manifest_path: $rb")
+                    }
+                }
+                try {
+                    pkg_cli_restore_opt(lock_path, orig_lock, new_lock)?
+                } catch {
+                    PkgFault { why: rb } => rb_errs.push("$lock_path: $rb")
+                }
+                if rb_errs.len() > 0 {
+                    fail PkgFault { why: "$why (also failed to roll back ${std.text.join(rb_errs, "; ")})" }
+                }
+                fail PkgFault { why }
+            }
+        }
+    }
+}
+
+/// Commit `package.blood` and `package.lock` after verifying every non-empty target and read-only
+/// workspace guard still matches its snapshotted bytes, with rollback safe against post-rename
+/// `disk_replace` failures, concurrent external edits, and lock edits between the two writes.
+priv fn pkg_cli_commit_files_with(
+    ws_root: str,
+    manifest_path: str,
+    orig_manifest: Option<Vec<u8>>,
+    new_manifest: Vec<u8>,
+    manifest_changed: bool,
+    lock_path: str,
+    orig_lock: Option<Vec<u8>>,
+    new_lock: Vec<u8>,
+    lock_changed: bool,
+    extra_guards: Vec<PkgFileGuard>,
+    expected_member_dirs: Option<Vec<str>>,
+) needs { PkgCommitStore } fails { PkgFault } {
+    if !manifest_changed && !lock_changed { return }
+    pkg_cli_check_all_snapshots(ws_root, manifest_path, orig_manifest, lock_path, orig_lock, manifest_changed, lock_changed, extra_guards, expected_member_dirs)?
+    pkg_cli_write_committed_with(manifest_path, orig_manifest, new_manifest, manifest_changed, lock_path, orig_lock, new_lock, lock_changed)?
+}
+
+/// Ensure the per-user lock directory exists and return the path of the persistent lock file
+/// (`<key>.pkg-mutation.lock`) serializing workspace snapshots and commits. Kept on disk like
+/// `pkg_git_cache`'s sibling `.lock` files to avoid the POSIX `flock` unlink race.
+priv fn pkg_commit_lock_path(ws_root: str) -> str needs { std.os.Libc } fails { PkgFault } {
+    match (try blood.drive_core.resolve_workspace_lock_path(pkg_cli_clean_root(ws_root), "pkg-mutation")) {
+        .Ok(path) => path
+        .Err(err) => fail PkgFault { why: err.message() }
+    }
+}
+
+/// Run `f` while holding the workspace's exclusive advisory commit lock (`pkg-mutation.lock`).
+/// Mirrors `std.sys.Fs.with_lock` (`ReadWriteCreateNoFollow`, regular-file check, LIFO unlock then
+/// close) directly so `f` is invoked without wrapping a second-class closure inside a second one.
+@inline
+pub fn pkg_with_commit_lock<R>(
+    ws_root: str,
+    f: || -> R from { f } fails E,
+) -> R needs { std.os.Libc } fails { PkgFault, E } {
+    provide { std.sys.SystemFs } {
+        let commit_lock = pkg_commit_lock_path(ws_root)?
+        let fd: std.os.Fd = try {
+            std.sys.Fs.open(commit_lock, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+        } catch {
+            std.sys.IoError { kind, path } => fail PkgFault { why: "cannot lock package commit lock $path: $kind" }
+        }
+        let acquired: Option<std.sys.IoError> = try {
+            let st = std.sys.Fs.stat_fd(fd)?
+            if !(st.kind is std.sys.FileKind.File) {
+                let kind = if st.kind is std.sys.FileKind.Dir { std.sys.IoKind.IsDir } else { std.sys.IoKind.Invalid }
+                fail std.sys.IoError { kind, path: commit_lock.clone() }
+            }
+            std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+            Option.None
+        } catch {
+            err => Option.Some(err)
+        }
+        if acquired is Option.Some(std.sys.IoError { kind, path }) {
+            std.sys.Fs.close_quiet(move fd)
+            let p = if path == "" { commit_lock.clone() } else { path }
+            fail PkgFault { why: "cannot lock package commit lock $p: $kind" }
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        defer { let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock) }
+        f()?
+    }
+}
+
+/// Verify `ws_root` holds a readable `package.blood` or `workspace.blood` before acquiring the
+/// snapshot commit lock, so missing-manifest and probe errors (such as `ENAMETOOLONG` on
+/// `workspace.blood`) report the manifest fault without creating `.blood/` or skipping locking.
+pub fn pkg_cli_require_manifest(ws_root: str) needs { std.os.Libc } fails { PkgFault } {
+    let clean = pkg_cli_clean_root(ws_root)
+    let pkg_path = pkg_cli_join(clean, "package.blood")
+    let ws_path = pkg_cli_join(clean, "workspace.blood")
+    let has_pkg = std.os.exists(pkg_path) catch { std.os.Errno { .. } => fail PkgFault { why: "cannot read manifest: $pkg_path" } }
+    let has_ws = std.os.exists(ws_path) catch { std.os.Errno { .. } => fail PkgFault { why: "cannot read manifest: $ws_path" } }
+    if !has_pkg && !has_ws {
+        fail PkgFault { why: "manifest missing: package.blood" }
+    }
+}
+
+/// Derive raw byte guards and wildcard member dirs directly from an already-loaded
+/// `ManifestWorkspaceSnapshot` (deduplicated against `skip_paths`) without re-reading disk.
+priv fn pkg_cli_guards_from_snapshot(
+    snap: blood.drive_core.ManifestWorkspaceSnapshot,
+    skip_paths: Vec<str>,
+) -> (Vec<PkgFileGuard>, Option<Vec<str>>) {
+    let seen = Set.new<str>()
+    for sp in skip_paths {
+        if sp != "" { let _ = seen.insert_str_view(pkg_cli_path_key(sp)) }
+    }
+    let guards: Vec<PkgFileGuard> = []
+    for f in snap.files {
+        if f.path == "" { continue }
+        if !seen.insert_str_view(pkg_cli_path_key(f.path)) { continue }
+        let expected: Option<Vec<u8>> = match f.text {
+            Option.Some(t) => Option.Some(pkg_cli_bytes(t))
+            Option.None => Option.None
+        }
+        guards.push(PkgFileGuard { path: f.path.clone(), expected })
+    }
+    (guards, snap.wildcard_member_dirs.clone())
+}
+
+priv fn pkg_cli_snapshot_ws_and_lock_with(
+    ws_root: str,
+    lock_path: str,
+    capture_guards: bool,
+) -> PkgWsLockSnapshot needs { blood.drive_core.ManifestWorkspaceReader } fails { PkgFault } {
+    let ws = try {
+        blood.drive_core.manifest_workspace_snapshot_with(ws_root, "", Option.None)?
+    } catch {
+        err => fail pkg_workspace_fault(err)
+    }
+    let (had_lock, prior_text, prior_lock) = pkg_cli_read_opt_lock_with(lock_path)?
+    let (guards, member_dirs): (Vec<PkgFileGuard>, Option<Vec<str>>) = if capture_guards {
+        pkg_cli_guards_from_snapshot(ws, [lock_path.clone()])
+    } else {
+        ([], Option.None)
+    }
+    PkgWsLockSnapshot { ws, had_lock, prior_text, prior_lock, guards, member_dirs }
+}
+
+/// Read the workspace grant/members, `package.lock`, and (when `capture_guards` is true) raw byte
+/// guards for all workspace manifests in one pass; callers hold `pkg_with_commit_lock` when mutating.
+pub fn pkg_cli_snapshot_ws_and_lock(
+    ws_root: str,
+    lock_path: str,
+    capture_guards: bool,
+) -> PkgWsLockSnapshot needs { std.os.Libc } fails { PkgFault } {
+    provide { blood.drive_core.SystemManifestWorkspaceReader } {
+        pkg_cli_snapshot_ws_and_lock_with(ws_root, lock_path, capture_guards)?
+    }
+}
+
+pub fn pkg_cli_verify_snapshot(
+    ws_root: str,
+    manifest_path: str,
+    orig_manifest: Option<Vec<u8>>,
+    lock_path: str,
+    orig_lock: Option<Vec<u8>>,
+    extra_guards: Vec<PkgFileGuard>,
+    expected_member_dirs: Option<Vec<str>>,
+) needs { std.os.Libc } fails { PkgFault } {
+    pkg_with_commit_lock(ws_root, || {
+        provide { SystemPkgCommitStore } {
+            pkg_cli_check_all_snapshots(ws_root, manifest_path, orig_manifest, lock_path, orig_lock, false, false, extra_guards, expected_member_dirs)?
+        }
+    })?
+}
+
+pub fn pkg_cli_commit_files(
+    ws_root: str,
+    manifest_path: str,
+    orig_manifest: Option<Vec<u8>>,
+    new_manifest: Vec<u8>,
+    manifest_changed: bool,
+    lock_path: str,
+    orig_lock: Option<Vec<u8>>,
+    new_lock: Vec<u8>,
+    lock_changed: bool,
+    extra_guards: Vec<PkgFileGuard>,
+    expected_member_dirs: Option<Vec<str>>,
+) needs { std.os.Libc } fails { PkgFault } {
+    if !manifest_changed && !lock_changed { return }
+    pkg_with_commit_lock(ws_root, || {
+        provide { SystemPkgCommitStore } {
+            pkg_cli_commit_files_with(ws_root, manifest_path, orig_manifest, new_manifest, manifest_changed, lock_path, orig_lock, new_lock, lock_changed, extra_guards, expected_member_dirs)?
+        }
+    })?
+}

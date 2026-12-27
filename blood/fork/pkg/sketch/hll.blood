@@ -1,0 +1,568 @@
+/// HyperLogLog cardinality estimator with O(1) HIP estimation, Ertl's unbiased tau/sigma
+/// estimator for merged sketches, and SIMD `u8x16` merge.
+///
+/// - Precision `p` in `4..=18` (`m = 2^p` 1-byte registers).
+/// - Single-stream updates maintain exact Historical Inverse Probability (HIP) accumulators
+///   (`kxq0`, `kxq1`, `hip_est`) inside the rare `rho > old_val` branch, yielding O(1) queries
+///   and ~`0.836 / sqrt(m)` relative standard error (matching Apache DataSketches HIP).
+/// - Merging (`merge`) uses 16-way SIMD byte-wise `max` (`std.simd.u8x16.max`) and switches
+///   `estimate()` to Otmar Ertl's unbiased tau/sigma estimator (~`1.039 / sqrt(m)` RSE with zero
+///   bias across `0..10^15`, no magic transition threshold, and no bias lookup tables).
+/// - [[HyperLogLog.estimate_ertl]] always computes the strictly order-independent register-only
+///   Ertl estimate.
+namespace sketch
+
+priv const HLL_MAGIC_0: u8 = 0x48u8 // 'H'
+priv const HLL_MAGIC_1: u8 = 0x4cu8 // 'L'
+priv const HLL_MAGIC_2: u8 = 0x4cu8 // 'L'
+priv const HLL_MAGIC_3: u8 = 0x31u8 // '1'
+priv const HLL_VERSION: u8 = 1u8
+priv const HLL_HEADER_LEN: u64 = 40u64
+
+pub const HLL_MIN_PRECISION: u8 = 4u8
+pub const HLL_MAX_PRECISION: u8 = 18u8
+
+priv const HLL_TWO_LN2: f64 = 1.386_294_361_119_890_6
+
+/// Exact `2^(-k)` for `k in 0..=64` via IEEE-754 exponent construction.
+@inline(always)
+priv fn pow2_neg(k: u64) -> f64 {
+    std.f64.from_bits((1023u64 - k) << 52u64)
+}
+
+/// HyperLogLog distinct-count sketch (`1 byte` per register).
+pub struct HyperLogLog {
+    priv regs: buf<u8>,
+    priv precision: u8,
+    priv seed: u64,
+    priv hip_valid: bool,
+    priv hip_est: f64,
+    priv kxq0: f64,
+    priv kxq1: f64,
+}
+
+/// Creates a HyperLogLog sketch with `2^precision` registers (`precision in 4..=18`).
+pub fn HyperLogLog.new(precision: u8, seed: u64) -> HyperLogLog fails { Error } {
+    if precision < HLL_MIN_PRECISION || precision > HLL_MAX_PRECISION {
+        fail Error.InvalidParameter
+    }
+    let m: u64 = 1u64 << precision.to_u64()
+    let regs: buf<u8> = std.buf.filled<u8>(m, 0u8)
+    HyperLogLog {
+        regs,
+        precision,
+        seed,
+        hip_valid: true,
+        hip_est: 0.0,
+        kxq0: m.to_f64(),
+        kxq1: 0.0,
+    }
+}
+
+/// Creates a HyperLogLog sketch choosing the smallest precision `p in 4..=18` whose merged
+/// relative standard error (`1.04 / sqrt(2^p)`) is at or below `rel_error`.
+pub fn HyperLogLog.with_error(rel_error: f64, seed: u64) -> HyperLogLog fails { Error } {
+    if rel_error.is_nan() || !(rel_error > 0.0 && rel_error < 1.0) {
+        fail Error.InvalidParameter
+    }
+    let need_m: f64 = (1.04 / rel_error) * (1.04 / rel_error)
+    let p_f: f64 = need_m.log2().ceil()
+    let p: u8 = if p_f < HLL_MIN_PRECISION.to_f64() {
+        HLL_MIN_PRECISION
+    } else if p_f > HLL_MAX_PRECISION.to_f64() {
+        fail Error.InvalidParameter
+    } else {
+        p_f.to_u64().to_u8()
+    }
+    HyperLogLog.new(p, seed)?
+}
+
+
+@inline
+pub fn HyperLogLog.precision(h: HyperLogLog) -> u8 { h.precision }
+
+@inline
+pub fn HyperLogLog.register_count(h: HyperLogLog) -> u64 { 1u64 << h.precision.to_u64() }
+
+@inline
+pub fn HyperLogLog.seed(h: HyperLogLog) -> u64 { h.seed }
+
+@inline
+pub fn HyperLogLog.memory_bytes(h: HyperLogLog) -> u64 { h.regs.len() }
+
+/// Returns `true` when the O(1) HIP estimator is active (unmerged sketch).
+@inline
+pub fn HyperLogLog.is_hip_active(h: HyperLogLog) -> bool { h.hip_valid }
+
+/// Theoretical relative standard error (`0.836 / sqrt(m)` when unmerged HIP, `1.039 / sqrt(m)`
+/// after merge).
+pub fn HyperLogLog.relative_error(h: HyperLogLog) -> f64 {
+    let coeff: f64 = if h.hip_valid { 0.836 } else { 1.039 }
+    coeff / h.register_count().to_f64().sqrt()
+}
+
+/// Returns `true` if no elements have been added.
+pub fn HyperLogLog.is_empty(h: HyperLogLog) -> bool {
+    if h.hip_valid {
+        return h.hip_est == 0.0
+    }
+    let n: u64 = h.regs.len()
+    for i in 0u64..n {
+        if h.regs[i] != 0u8 { return false }
+    }
+    true
+}
+
+/// Resets all registers and HIP accumulators to empty without reallocating.
+pub fn HyperLogLog.clear(mut h: HyperLogLog) {
+    let n: u64 = h.regs.len()
+    for i in 0u64..n {
+        h.regs[i] = 0u8
+    }
+    h.hip_valid = true
+    h.hip_est = 0.0
+    h.kxq0 = n.to_f64()
+    h.kxq1 = 0.0
+}
+
+/// Cold HIP accumulator update called only on the ~`O(m log(n/m))` updates that raise a register.
+@cold
+priv fn hll_update_hip(mut h: HyperLogLog, old_v: u8, new_v: u8) {
+    let m_f: f64 = h.regs.len().to_f64()
+    let denom: f64 = h.kxq0 + h.kxq1
+    if denom > 0.0 {
+        h.hip_est += m_f / denom
+    }
+    let old_p: f64 = pow2_neg(old_v.to_u64())
+    let new_p: f64 = pow2_neg(new_v.to_u64())
+    if old_v < 32u8 {
+        h.kxq0 -= old_p
+    } else {
+        h.kxq1 -= old_p
+    }
+    if new_v < 32u8 {
+        h.kxq0 += new_p
+    } else {
+        h.kxq1 += new_p
+    }
+}
+
+/// Adds a precomputed 64-bit hash `hash` to the sketch.
+@inline(always)
+@overflow(wrap)
+pub fn HyperLogLog.add_hash(mut h: HyperLogLog, hash: u64) {
+    let p: u64 = h.precision.to_u64()
+    let idx: u64 = hash >> (64u64 - p)
+    let w: u64 = hash << p
+    let rho: u8 = if w == 0u64 {
+        (65u64 - p).to_u8()
+    } else {
+        (w.leading_zeros() + 1u64).to_u8()
+    }
+    let cur: u8 = h.regs[idx]
+    if rho > cur {
+        h.regs[idx] = rho
+        if h.hip_valid {
+            hll_update_hip(mut h, cur, rho)
+        }
+    }
+}
+
+/// Adds a `u64` key to the sketch.
+@inline(always)
+pub fn HyperLogLog.add_u64(mut h: HyperLogLog, key: u64) {
+    h.add_hash(hash64_u64(key, h.seed))
+}
+
+/// Adds a byte slice to the sketch.
+@inline
+pub fn HyperLogLog.add_bytes(mut h: HyperLogLog, data: [u8]) {
+    h.add_hash(hash64_bytes(data, h.seed))
+}
+
+/// Ertl (2017) `sigma(x)` helper for small-cardinality Poisson correction.
+priv fn ertl_sigma(x_in: f64) -> f64 {
+    if x_in == 1.0 { return std.f64.INFINITY }
+    let x: f64 = x_in
+    let z: f64 = x
+    let y: f64 = 1.0
+    loop {
+        x = x * x
+        let z_prev: f64 = z
+        z += x * y
+        if z_prev == z { break z }
+        y += y
+    }
+}
+
+/// Ertl (2017) `tau(x)` helper for large-cardinality saturation correction.
+priv fn ertl_tau(x_in: f64) -> f64 {
+    if x_in == 0.0 || x_in == 1.0 { return 0.0 }
+    let x: f64 = x_in
+    let z: f64 = 1.0 - x
+    let y: f64 = 1.0
+    loop {
+        x = x.sqrt()
+        let z_prev: f64 = z
+        y *= 0.5
+        let d: f64 = 1.0 - x
+        z -= (d * d) * y
+        if z_prev == z { break z / 3.0 }
+    }
+}
+
+/// Order-independent register-only cardinality estimate using Ertl's improved tau/sigma estimator
+/// (arXiv:1702.01284, Algorithm 4).
+@overflow(wrap)
+pub fn HyperLogLog.estimate_ertl(h: HyperLogLog) -> f64 {
+    let m: u64 = h.regs.len()
+    let q: u64 = 64u64 - h.precision.to_u64()
+    let c0: [u32; 64] = [0u32; 64]
+    let c1: [u32; 64] = [0u32; 64]
+    let regs: [u8] = h.regs.slice_u8(0u64, m)
+    let i: u64 = 0u64
+    while i + 2u64 <= m {
+        let s0: u64 = regs[i].to_u64() & 63u64
+        let s1: u64 = regs[i + 1u64].to_u64() & 63u64
+        c0[s0] = c0[s0] + 1u32
+        c1[s1] = c1[s1] + 1u32
+        i += 2u64
+    }
+    let zeros: u64 = (c0[0u64] + c1[0u64]).to_u64()
+    if zeros == m {
+        return 0.0
+    }
+    let m_f: f64 = m.to_f64()
+    let top: u32 = c0[q + 1u64] + c1[q + 1u64]
+    let z: f64 = m_f * ertl_tau(1.0 - top.to_f64() / m_f)
+    let k: u64 = q
+    while k >= 1u64 {
+        z = (z + (c0[k] + c1[k]).to_f64()) * 0.5
+        k -= 1u64
+    }
+    z += m_f * ertl_sigma(zeros.to_f64() / m_f)
+    (m_f * m_f) / (HLL_TWO_LN2 * z)
+}
+
+/// Estimated distinct cardinality: O(1) HIP estimate on unmerged sketches (~`0.836/sqrt(m)` RSE),
+/// or Ertl's unbiased tau/sigma estimate after merging (~`1.039/sqrt(m)` RSE).
+@inline
+pub fn HyperLogLog.estimate(h: HyperLogLog) -> f64 {
+    if h.hip_valid {
+        h.hip_est
+    } else {
+        h.estimate_ertl()
+    }
+}
+
+/// Merges `other` into `h` in place via 16-way SIMD byte-wise `max`.
+///
+/// Both sketches must have the same `precision` and `seed`. Preserves HIP when either operand
+/// is empty; otherwise invalidates HIP so subsequent `estimate()` calls use Ertl's unbiased
+/// register estimator.
+pub fn HyperLogLog.merge(mut h: HyperLogLog, other: HyperLogLog) fails { Error } {
+    if h.precision != other.precision || h.seed != other.seed {
+        fail Error.IncompatibleSketch
+    }
+    if other.is_empty() {
+        return
+    }
+    if h.is_empty() {
+        let m: u64 = h.regs.len()
+        h.regs.copy_from_slice(0u64, other.regs.slice_u8(0u64, m), 0u64, m)
+        h.hip_valid = other.hip_valid
+        h.hip_est = other.hip_est
+        h.kxq0 = other.kxq0
+        h.kxq1 = other.kxq1
+        return
+    }
+    let m: u64 = h.regs.len()
+    let src: [u8] = other.regs.slice_u8(0u64, m)
+    let dst: [u8] = h.regs.slice_u8_mut(0u64, m)
+    let i: u64 = 0u64
+    while i + 16u64 <= m {
+        let va: simd<u8, 16> = std.simd.u8x16.load(dst, i)
+        let vb: simd<u8, 16> = std.simd.u8x16.load(src, i)
+        std.simd.u8x16.store(std.simd.u8x16.max(va, vb), mut dst, i)
+        i += 16u64
+    }
+    h.hip_valid = false
+    h.hip_est = 0.0
+}
+
+priv const HLL_CODEC_RAW: u8 = 0u8
+priv const HLL_CODEC_SPARSE: u8 = 1u8
+priv const HLL_CODEC_BASE4: u8 = 2u8
+
+/// Serializes the HyperLogLog sketch into its canonical compact lossless binary format.
+///
+/// Automatically selects the smallest lossless representation among:
+/// - **Sparse (`codec = 1`):** sorted `(index, value)` pairs for empty or low-cardinality sketches.
+/// - **4-bit base+delta (`codec = 2`):** `cur_min` + 4-bit nibbles (`0..14` inline, `15` escape)
+///   + sorted exception list (~2.18 KiB dense at `p = 12`, ~47% smaller than raw registers).
+/// - **Raw (`codec = 0`):** `m` direct register bytes (fallback when exceptions are unusually dense).
+pub fn HyperLogLog.to_bytes(h: HyperLogLog) -> Vec<u8> {
+    let m: u64 = h.regs.len()
+    let regs: [u8] = h.regs.slice_u8(0u64, m)
+    let use_u16_idx: bool = h.precision <= 16u8
+    let entry_bytes: u64 = if use_u16_idx { 3u64 } else { 5u64 }
+
+    let nonzero: u64 = 0u64
+    let min_v: u8 = 255u8
+    for i in 0u64..m {
+        let v: u8 = regs[i]
+        if v != 0u8 { nonzero += 1u64 }
+        if v < min_v { min_v = v }
+    }
+    let exc_count: u64 = 0u64
+    for i in 0u64..m {
+        if regs[i] - min_v >= 15u8 {
+            exc_count += 1u64
+        }
+    }
+
+    let raw_size: u64 = m
+    let sparse_size: u64 = 4u64 + nonzero * entry_bytes
+    let base4_size: u64 = 5u64 + (m >> 1u64) + exc_count * entry_bytes
+
+    let codec: u8 = HLL_CODEC_RAW
+    let payload_size: u64 = raw_size
+    if base4_size < payload_size {
+        codec = HLL_CODEC_BASE4
+        payload_size = base4_size
+    }
+    if sparse_size < payload_size {
+        codec = HLL_CODEC_SPARSE
+        payload_size = sparse_size
+    }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(HLL_HEADER_LEN + payload_size)
+    out.push(HLL_MAGIC_0)
+    out.push(HLL_MAGIC_1)
+    out.push(HLL_MAGIC_2)
+    out.push(HLL_MAGIC_3)
+    out.push(HLL_VERSION)
+    out.push(h.precision)
+    out.push(if h.hip_valid { 1u8 } else { 0u8 })
+    out.push(codec)
+    out.push_u64_le(h.seed)
+    // Canonicalize merged-sketch HIP fields to 0.0 so identical register arrays produce identical
+    // wire bytes regardless of merge history.
+    wire_push_f64(mut out, if h.hip_valid { h.hip_est } else { 0.0 })
+    wire_push_f64(mut out, if h.hip_valid { h.kxq0 } else { 0.0 })
+    wire_push_f64(mut out, if h.hip_valid { h.kxq1 } else { 0.0 })
+
+    if codec == HLL_CODEC_SPARSE {
+        out.push_u32_le(nonzero.to_u32())
+        for i in 0u64..m {
+            let v: u8 = regs[i]
+            if v != 0u8 {
+                if use_u16_idx {
+                    out.push_u16_le(i.to_u16())
+                } else {
+                    out.push_u32_le(i.to_u32())
+                }
+                out.push(v)
+            }
+        }
+    } else if codec == HLL_CODEC_BASE4 {
+        out.push(min_v)
+        out.push_u32_le(exc_count.to_u32())
+        let i: u64 = 0u64
+        while i < m {
+            let d0: u8 = regs[i] - min_v
+            let d1: u8 = regs[i + 1u64] - min_v
+            let n0: u8 = if d0 >= 15u8 { 15u8 } else { d0 }
+            let n1: u8 = if d1 >= 15u8 { 15u8 } else { d1 }
+            out.push(n0 | (n1 << 4u8))
+            i += 2u64
+        }
+        for j in 0u64..m {
+            let v: u8 = regs[j]
+            if v - min_v >= 15u8 {
+                if use_u16_idx {
+                    out.push_u16_le(j.to_u16())
+                } else {
+                    out.push_u32_le(j.to_u32())
+                }
+                out.push(v)
+            }
+        }
+    } else {
+        out.push_bytes(regs)
+    }
+    out
+}
+
+/// Deserializes a HyperLogLog sketch from bytes produced by [[HyperLogLog.to_bytes]].
+pub fn HyperLogLog.from_bytes(bytes: [u8]) -> HyperLogLog fails { Error } {
+    wire_check_magic(bytes, HLL_MAGIC_0, HLL_MAGIC_1, HLL_MAGIC_2, HLL_MAGIC_3, HLL_VERSION)?
+    if bytes.len < HLL_HEADER_LEN {
+        fail Error.MalformedEncoding { at: bytes.len }
+    }
+    let precision: u8 = bytes[5u64]
+    let hip_flag: u8 = bytes[6u64]
+    let codec: u8 = bytes[7u64]
+    if precision < HLL_MIN_PRECISION || precision > HLL_MAX_PRECISION {
+        fail Error.MalformedEncoding { at: 5u64 }
+    }
+    if hip_flag != 0u8 && hip_flag != 1u8 {
+        fail Error.MalformedEncoding { at: 6u64 }
+    }
+    let seed: u64 = wire_read_u64(bytes, 8u64)?
+    let hip_est: f64 = wire_read_f64(bytes, 16u64)?
+    let kxq0: f64 = wire_read_f64(bytes, 24u64)?
+    let kxq1: f64 = wire_read_f64(bytes, 32u64)?
+    if !hip_est.is_finite() || hip_est < 0.0 || !kxq0.is_finite() || kxq0 < 0.0 || !kxq1.is_finite() || kxq1 < 0.0 {
+        fail Error.MalformedEncoding { at: 16u64 }
+    }
+    let m: u64 = 1u64 << precision.to_u64()
+    let max_rho: u8 = (65u64 - precision.to_u64()).to_u8()
+    let use_u16_idx: bool = precision <= 16u8
+    let entry_bytes: u64 = if use_u16_idx { 3u64 } else { 5u64 }
+
+    let regs: buf<u8> = if codec == HLL_CODEC_RAW {
+        if bytes.len != HLL_HEADER_LEN + m {
+            fail Error.MalformedEncoding { at: bytes.len }
+        }
+        let r: buf<u8> = std.buf.filled<u8>(m, 0u8)
+        for i in 0u64..m {
+            let v: u8 = bytes[HLL_HEADER_LEN + i]
+            if v > max_rho {
+                fail Error.MalformedEncoding { at: HLL_HEADER_LEN + i }
+            }
+            r[i] = v
+        }
+        r
+    } else if codec == HLL_CODEC_SPARSE {
+        let count: u64 = wire_read_u32(bytes, HLL_HEADER_LEN)?.to_u64()
+        if count > m {
+            fail Error.MalformedEncoding { at: HLL_HEADER_LEN }
+        }
+        let entries_off: u64 = HLL_HEADER_LEN + 4u64
+        if bytes.len != entries_off + count * entry_bytes {
+            fail Error.MalformedEncoding { at: bytes.len }
+        }
+        let has_prev: bool = false
+        let prev_idx: u64 = 0u64
+        for e in 0u64..count {
+            let off: u64 = entries_off + e * entry_bytes
+            let idx: u64 = if use_u16_idx {
+                wire_read_u16(bytes, off)?.to_u64()
+            } else {
+                wire_read_u32(bytes, off)?.to_u64()
+            }
+            let v: u8 = bytes[off + entry_bytes - 1u64]
+            if idx >= m || (has_prev && idx <= prev_idx) || v == 0u8 || v > max_rho {
+                fail Error.MalformedEncoding { at: off }
+            }
+            has_prev = true
+            prev_idx = idx
+        }
+        let r: buf<u8> = std.buf.filled<u8>(m, 0u8)
+        for e in 0u64..count {
+            let off: u64 = entries_off + e * entry_bytes
+            let idx: u64 = if use_u16_idx {
+                wire_read_u16(bytes, off)?.to_u64()
+            } else {
+                wire_read_u32(bytes, off)?.to_u64()
+            }
+            r[idx] = bytes[off + entry_bytes - 1u64]
+        }
+        r
+    } else if codec == HLL_CODEC_BASE4 {
+        if bytes.len < HLL_HEADER_LEN + 5u64 {
+            fail Error.MalformedEncoding { at: bytes.len }
+        }
+        let min_v: u8 = bytes[HLL_HEADER_LEN]
+        if min_v > max_rho {
+            fail Error.MalformedEncoding { at: HLL_HEADER_LEN }
+        }
+        let exc_count: u64 = wire_read_u32(bytes, HLL_HEADER_LEN + 1u64)?.to_u64()
+        let nibbles_off: u64 = HLL_HEADER_LEN + 5u64
+        let nibbles_len: u64 = m >> 1u64
+        let exc_off: u64 = nibbles_off + nibbles_len
+        if exc_count > m || bytes.len != exc_off + exc_count * entry_bytes {
+            fail Error.MalformedEncoding { at: bytes.len }
+        }
+        let r: buf<u8> = std.buf.filled<u8>(m, 0u8)
+        let escaped: u64 = 0u64
+        let i: u64 = 0u64
+        while i < m {
+            let b: u8 = bytes[nibbles_off + (i >> 1u64)]
+            let n0: u8 = b & 0x0fu8
+            let n1: u8 = b >> 4u8
+            if n0 == 15u8 {
+                r[i] = 255u8
+                escaped += 1u64
+            } else {
+                let v0: u64 = min_v.to_u64() + n0.to_u64()
+                if v0 > max_rho.to_u64() { fail Error.MalformedEncoding { at: nibbles_off + (i >> 1u64) } }
+                r[i] = v0.to_u8()
+            }
+            if n1 == 15u8 {
+                r[i + 1u64] = 255u8
+                escaped += 1u64
+            } else {
+                let v1: u64 = min_v.to_u64() + n1.to_u64()
+                if v1 > max_rho.to_u64() { fail Error.MalformedEncoding { at: nibbles_off + (i >> 1u64) } }
+                r[i + 1u64] = v1.to_u8()
+            }
+            i += 2u64
+        }
+        if escaped != exc_count {
+            fail Error.MalformedEncoding { at: HLL_HEADER_LEN + 1u64 }
+        }
+        let has_prev: bool = false
+        let prev_idx: u64 = 0u64
+        for e in 0u64..exc_count {
+            let off: u64 = exc_off + e * entry_bytes
+            let idx: u64 = if use_u16_idx {
+                wire_read_u16(bytes, off)?.to_u64()
+            } else {
+                wire_read_u32(bytes, off)?.to_u64()
+            }
+            let v: u8 = bytes[off + entry_bytes - 1u64]
+            if idx >= m || (has_prev && idx <= prev_idx) || r[idx] != 255u8 || v > max_rho || v < min_v || (v - min_v) < 15u8 {
+                fail Error.MalformedEncoding { at: off }
+            }
+            r[idx] = v
+            has_prev = true
+            prev_idx = idx
+        }
+        r
+    } else {
+        fail Error.MalformedEncoding { at: 7u64 }
+    }
+
+    // Recompute exact kxq0/kxq1 and non-zero status from decoded registers to reject forged or
+    // inconsistent HIP metadata and prevent floating-point drift across round-trips.
+    let exact_kxq0: f64 = 0.0
+    let exact_kxq1: f64 = 0.0
+    let any_nonzero: bool = false
+    for i in 0u64..m {
+        let v: u8 = regs[i]
+        if v != 0u8 { any_nonzero = true }
+        let p2: f64 = pow2_neg(v.to_u64())
+        if v < 32u8 { exact_kxq0 += p2 } else { exact_kxq1 += p2 }
+    }
+    let hip_valid: bool = hip_flag == 1u8
+    if hip_valid {
+        if (!any_nonzero && hip_est != 0.0) || (any_nonzero && hip_est == 0.0) {
+            fail Error.MalformedEncoding { at: 16u64 }
+        }
+        let tol: f64 = 1e-6 * m.to_f64()
+        if (kxq0 - exact_kxq0).abs() > tol || (kxq1 - exact_kxq1).abs() > tol {
+            fail Error.MalformedEncoding { at: 24u64 }
+        }
+    }
+    HyperLogLog {
+        regs,
+        precision,
+        seed,
+        hip_valid,
+        hip_est: if hip_valid { hip_est } else { 0.0 },
+        kxq0: exact_kxq0,
+        kxq1: exact_kxq1,
+    }
+}

@@ -1,0 +1,309 @@
+/// Single-pass compact RFC 8259 encoder for [[Doc]] and [[DocNode]].
+///
+/// Walks the flat tape front to back once with an explicit heap frame stack (no recursion, so a
+/// document parsed with any `max_depth` encodes without growing the call stack), writing straight
+/// into one byte buffer pre-sized to the source length. Each step (one value plus its separator
+/// and key) checks its worst-case size once against the room left and then stores without further
+/// capacity checks; a step that does not fit grows the buffer (keeping the bytes written so far)
+/// and resumes.
+///
+/// Zero-scan string paths: `STR_SPAN` strings and shape keys are source bytes the parser already
+/// validated as escape-free UTF-8 string bodies, and `RAW_NUM` text is validated ASCII number
+/// grammar, so they are copied verbatim with no escape scan. Only decoded `STR_UNESC` text goes
+/// through [[std.json.put_str_bytes]]'s escaper, and `FLOAT` bits through [[std.json.put_f64]].
+/// Every emitted byte is ASCII or already-validated UTF-8, so the buffer becomes the returned
+/// `str` without a UTF-8 re-scan or copy.
+///
+/// Output matches `std.json.encode<std.json.Value>(doc.to_value())` byte for byte.
+namespace std.json;
+
+/// Grows `b` to `new_cap` bytes of unique capacity, keeping its first `used` bytes.
+@inline
+priv fn doc_enc_grow(mut b: buf<u8>, used: u64, new_cap: u64) = @intrinsic("buf_grow_u8");
+
+/// Room every step keeps past its counted size: it holds any non-string scalar or bracket (at most
+/// 32 bytes) plus the excess of a short string body copied as one fixed 32-byte block (later
+/// writes overwrite that excess before it is ever part of the output).
+priv const DOC_ENC_SLACK: u64 = 64u64;
+
+/// Frame kind for the encode stack's root pseudo-frame (no separators, no closing bracket).
+priv const DOC_ENC_ROOT: u8 = 3u8;
+
+/// One open container on the encode stack: the tape index its subtree ends at, how many children
+/// were written, the shape-key offset for shaped objects, and its kind (`DOC_FRAME_ARRAY`,
+/// `DOC_FRAME_OBJECT`, `DOC_FRAME_SHAPED` or `DOC_ENC_ROOT`).
+@derive(Copy)
+priv struct DocEncFrame {
+    priv end: u64,
+    priv count: u64,
+    priv keys_off: u64,
+    priv kind: u8,
+}
+
+/// Worst-case encoded size of node `nd` as a value beyond [[DOC_ENC_SLACK]]: quoted strings
+/// (`\u00XX` for every decoded byte) and verbatim number text. Every other scalar (at most 32
+/// bytes) and an opening bracket fit in the slack, so they count as `0`.
+@inline(always)
+@overflow(wrap)
+priv fn doc_enc_bound(nd: TapeNode) -> u64 {
+    let tag: u64 = nd.tag_len & DOC_TAG_MASK
+    if tag < DOC_TAG_RAW_NUM || tag > DOC_TAG_STR_UNESC { return 0u64 }
+    let len: u64 = nd.tag_len >> 8u64
+    if tag == DOC_TAG_STR_UNESC { len * 6u64 + 2u64 } else { len + 2u64 }
+}
+
+/// Copies `src` to `dst[at..at + src.len]` exactly: 32-byte blocks, then overlapping 16, 8 or 4-byte
+/// loads and stores for the tail, so the short strings that dominate JSON never pay for a
+/// `memcpy` call.
+@inline(always)
+@overflow(wrap)
+priv fn doc_enc_copy(mut dst: [u8], at: u64, src: [u8]) {
+    let n: u64 = src.len
+    if n >= 16u64 {
+        let i: u64 = 0u64
+        while i + 32u64 <= n {
+            std.simd.u8x32.store(std.simd.u8x32.load(src, i), mut dst, at + i)
+            i += 32u64
+        }
+        if i + 16u64 <= n {
+            std.simd.u8x16.store(std.simd.u8x16.load(src, i), mut dst, at + i)
+        }
+        std.simd.u8x16.store(std.simd.u8x16.load(src, n - 16u64), mut dst, at + n - 16u64)
+    } else if n >= 8u64 {
+        let a: u64 = std.bytes.load_u64_le(src, 0u64)
+        let b: u64 = std.bytes.load_u64_le(src, n - 8u64)
+        std.bytes.store_u64_le_slice(mut dst, at, a)
+        std.bytes.store_u64_le_slice(mut dst, at + n - 8u64, b)
+    } else if n >= 4u64 {
+        let a: u32 = std.bytes.load_u32_le(src, 0u64)
+        let b: u32 = std.bytes.load_u32_le(src, n - 4u64)
+        std.bytes.store_u32_le_slice(mut dst, at, a)
+        std.bytes.store_u32_le_slice(mut dst, at + n - 4u64, b)
+    } else if n > 0u64 {
+        let last: u64 = n - 1u64
+        let mid: u64 = n >> 1u64
+        dst[at] = src[0u64]
+        dst[at + mid] = src[mid]
+        dst[at + last] = src[last]
+    }
+}
+
+/// Writes `"src[off..off + n]"` at `at` and returns the end. The span must be a validated
+/// escape-free UTF-8 JSON string body (a `STR_SPAN` or shape key), so it is copied with no escape
+/// scan; a body of at most 32 bytes with 32 readable source bytes is copied as one fixed block
+/// into the step's [[DOC_ENC_SLACK]].
+@inline(always)
+@overflow(wrap)
+priv fn doc_enc_put_span(mut dst: [u8], at: u64, src: [u8], off: u64, n: u64) -> u64 {
+    dst[at] = '"'
+    if n <= 32u64 && off + 32u64 <= src.len {
+        std.simd.u8x32.store(std.simd.u8x32.load(src, off), mut dst, at + 1u64)
+    } else {
+        doc_enc_copy(mut dst, at + 1u64, src[off..off + n])
+    }
+    dst[at + 1u64 + n] = '"'
+    at + n + 2u64
+}
+
+/// Writes string node `nd` at `at` (a `STR_SPAN` verbatim, a `STR_UNESC` through the escaper)
+/// and returns the end.
+@inline(always)
+@overflow(wrap)
+priv fn doc_enc_put_str(doc: Doc, nd: TapeNode, mut dst: [u8], at: u64) -> u64 {
+    let len: u64 = nd.tag_len >> 8u64
+    if (nd.tag_len & DOC_TAG_MASK) == DOC_TAG_STR_SPAN {
+        return doc_enc_put_span(mut dst, at, doc_src(doc), nd.payload, len)
+    }
+    let end: u64 = at
+    std.json.put_str_bytes(mut dst, mut end, doc.unesc.view_of()[nd.payload..nd.payload + len])
+    end
+}
+
+/// Writes scalar node `nd` (any tag below `DOC_TAG_ARRAY`) at `at` and returns the end.
+@inline(always)
+@overflow(wrap)
+priv fn doc_enc_put_scalar(doc: Doc, nd: TapeNode, mut dst: [u8], at: u64) -> u64 {
+    let tag: u64 = nd.tag_len & DOC_TAG_MASK
+    if tag >= DOC_TAG_STR_SPAN { return doc_enc_put_str(doc, nd, mut dst, at) }
+    if tag == DOC_TAG_UINT { return std.text.write_decimal(mut dst, at, nd.payload) }
+    if tag == DOC_TAG_SINT {
+        // Two's-complement magnitude: `payload == 0` writes `-0`, and `std.i64.MIN` cannot overflow.
+        dst[at] = '-'
+        return std.text.write_decimal(mut dst, at + 1u64, 0u64 - nd.payload)
+    }
+    if tag == DOC_TAG_FLOAT {
+        let end: u64 = at
+        std.json.put_f64(mut dst, mut end, std.f64.from_bits(nd.payload))
+        return end
+    }
+    if tag == DOC_TAG_RAW_NUM {
+        let len: u64 = nd.tag_len >> 8u64
+        doc_enc_copy(mut dst, at, doc_src(doc)[nd.payload..nd.payload + len])
+        return at + len
+    }
+    if tag == DOC_TAG_FALSE {
+        dst[at] = 'f'
+        std.bytes.store_u32_le_slice(mut dst, at + 1u64, 0x6573_6c61u32)
+        return at + 5u64
+    }
+    std.bytes.store_u32_le_slice(mut dst, at, if tag == DOC_TAG_TRUE { 0x6575_7274u32 } else { 0x6c6c_756eu32 })
+    at + 4u64
+}
+
+@inline
+priv fn doc_enc_init_cap(doc: Doc, start_idx: u64, end_idx: u64) -> u64 {
+    let slen: u64 = doc_src(doc).len
+    if start_idx == 0u64 { return slen + DOC_ENC_SLACK }
+    let span: u64 = if end_idx > start_idx { end_idx - start_idx } else { 1u64 }
+    let est: u64 = if span > std.u64.MAX / 12u64 { slen } else { span * 12u64 }
+    std.num.min<u64>(est, slen) + DOC_ENC_SLACK
+}
+
+@overflow(wrap)
+priv fn doc_enc_raw(doc: Doc, start_idx: u64, end_idx: u64, mut out: buf<u8>, init_at: u64, init_cap: u64) -> u64 {
+    let cap: u64 = init_cap
+    let stack: buf<DocEncFrame> = std.buf.new<DocEncFrame>()
+    let top: DocEncFrame = DocEncFrame { end: end_idx, count: 0u64, keys_off: 0u64, kind: DOC_ENC_ROOT }
+    let at: u64 = init_at
+    let i: u64 = start_idx
+    loop {
+        // Each step checks its worst-case size plus [[DOC_ENC_SLACK]] once, so the stores below
+        // never pass `cap`; a step that does not fit stops with `at`, `i`, `top` and `stack` at
+        // a consistent resume point.
+        let dst: [u8] = std.buf.slice_u8_mut(mut out, 0u64, cap)
+        let pos: u64 = at
+        let need: u64 = loop {
+            if i >= top.end {
+                if top.kind == DOC_ENC_ROOT { break 0u64 }
+                if pos >= dst.len { break 1u64 }
+                dst[pos] = if top.kind == DOC_FRAME_ARRAY { ']' } else { '}' }
+                pos += 1u64
+                top = stack.pop()
+                continue
+            }
+            if top.kind == DOC_ENC_ROOT && top.count > 0u64 { break 0u64 }
+            let vi: u64 = i
+            let step: u64 = 1u64
+            let key: TapeNode = DOC_NODE_ZERO
+            let sp: DocKeySpan = DocKeySpan { off: 0u64, len: 0u64 }
+            if top.kind == DOC_FRAME_OBJECT {
+                if i + 1u64 >= top.end {
+                    i = top.end
+                    continue
+                }
+                key = doc.nodes.get(i)
+                step += doc_enc_bound(key) + 1u64
+                vi = i + 1u64
+            } else if top.kind == DOC_FRAME_SHAPED {
+                sp = doc.shape_spans.get(top.keys_off + top.count)
+                step += sp.len + 3u64
+            }
+            let nd: TapeNode = doc.nodes.get(vi)
+            step += doc_enc_bound(nd)
+            if step + DOC_ENC_SLACK > dst.len - pos { break step + DOC_ENC_SLACK }
+            // Branch-free separator: the comma lands in the slack and is kept after the first child.
+            dst[pos] = ','
+            pos += if top.count > 0u64 { 1u64 } else { 0u64 }
+            if top.kind == DOC_FRAME_OBJECT {
+                pos = doc_enc_put_str(doc, key, mut dst, pos)
+                dst[pos] = ':'
+                pos += 1u64
+            } else if top.kind == DOC_FRAME_SHAPED {
+                pos = doc_enc_put_span(mut dst, pos, doc_src(doc), sp.off, sp.len)
+                dst[pos] = ':'
+                pos += 1u64
+            }
+            top.count += 1u64
+            i = vi + 1u64
+            let tag: u64 = nd.tag_len & DOC_TAG_MASK
+            if tag < DOC_TAG_ARRAY {
+                pos = doc_enc_put_scalar(doc, nd, mut dst, pos)
+                continue
+            }
+            // Clamp the child's end into `(vi, top.end]` so the walk always makes progress.
+            let child_end: u64 = if nd.payload > vi && nd.payload <= top.end { nd.payload } else { top.end }
+            stack.push(top)
+            if tag == DOC_TAG_ARRAY {
+                dst[pos] = '['
+                top = DocEncFrame { end: child_end, count: 0u64, keys_off: 0u64, kind: DOC_FRAME_ARRAY }
+            } else {
+                dst[pos] = '{'
+                top = DocEncFrame { end: child_end, count: 0u64, keys_off: 0u64, kind: DOC_FRAME_OBJECT }
+                if tag == DOC_TAG_SHAPED_OBJ {
+                    top.keys_off = doc.shapes.get(nd.tag_len >> 56u64).keys_off.to_u64()
+                    top.kind = DOC_FRAME_SHAPED
+                }
+            }
+            pos += 1u64
+        }
+        at = pos
+        if need == 0u64 { break }
+        let twice: u64 = if cap > std.u64.MAX / 2u64 { std.u64.MAX } else { cap * 2u64 }
+        assert need <= std.u64.MAX - at
+        cap = std.num.max<u64>(twice, at + need)
+        doc_enc_grow(mut out, at, cap)
+    }
+    at
+}
+
+@overflow(wrap)
+priv fn doc_enc_range_str(doc: Doc, start_idx: u64) -> str {
+    let nlen: u64 = doc.nodes.len()
+    if start_idx >= nlen { return "" }
+    let end_idx: u64 = if start_idx == 0u64 { nlen } else { doc_next(doc, start_idx) }
+    let cap: u64 = doc_enc_init_cap(doc, start_idx, end_idx)
+    let out: buf<u8> = std.buf.new<u8>()
+    doc_enc_grow(mut out, 0u64, cap)
+    let at: u64 = doc_enc_raw(doc, start_idx, end_idx, mut out, 0u64, cap)
+    if at == 0u64 { return "" }
+    writer_into_str(move out, at)
+}
+
+namespace std.bytes;
+
+@inline
+priv fn std.json.doc_enc_into_direct(doc: std.json.Doc, start_idx: u64, end_idx: u64, cap: u64, mut out: std.bytes.Bytes) {
+    bytes_extend_buf(mut out, cap, { mut raw, base, raw_cap =>
+        std.json.doc_enc_raw(doc, start_idx, end_idx, mut raw, base, raw_cap)
+    })
+}
+
+namespace std.json;
+
+@overflow(wrap)
+priv fn doc_enc_range_into(doc: Doc, start_idx: u64, mut out: std.bytes.Bytes) {
+    let nlen: u64 = doc.nodes.len()
+    if start_idx >= nlen { return }
+    let end_idx: u64 = if start_idx == 0u64 { nlen } else { doc_next(doc, start_idx) }
+    let cap: u64 = doc_enc_init_cap(doc, start_idx, end_idx)
+    doc_enc_into_direct(doc, start_idx, end_idx, cap, mut out)
+}
+
+/// Encodes the whole document as compact RFC 8259 JSON (no insignificant whitespace; object
+/// members, including duplicate keys, in source order; matches [[std.json.Value.encode]]).
+/// Integers and verbatim out-of-range numbers keep their exact decimal spelling (`-0` stays
+/// `-0`); other floats use [[std.json.put_f64]]'s shortest round-trip form.
+@inline
+pub fn Doc.encode(doc: Doc) -> str {
+    doc_enc_range_str(doc, 0u64)
+}
+
+/// Appends the compact RFC 8259 encoding of `doc` to `out` (matching
+/// [[std.json.format_pretty_into]]).
+@inline
+pub fn Doc.encode_into(doc: Doc, mut out: std.bytes.Bytes) {
+    doc_enc_range_into(doc, 0u64, mut out)
+}
+
+/// Encodes the subtree rooted at `n` as compact RFC 8259 JSON. Also yields the exact source
+/// spelling for out-of-range numbers such as `1e400` or integers past `std.u64.MAX`.
+@inline
+pub fn DocNode.encode(n: DocNode) -> str {
+    doc_enc_range_str(doc_node_doc(n), doc_node_idx(n))
+}
+
+/// Appends the compact RFC 8259 encoding of the subtree rooted at `n` to `out`.
+@inline
+pub fn DocNode.encode_into(n: DocNode, mut out: std.bytes.Bytes) {
+    doc_enc_range_into(doc_node_doc(n), doc_node_idx(n), mut out)
+}

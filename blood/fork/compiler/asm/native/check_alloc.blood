@@ -1,0 +1,533 @@
+/// Independent, always-on register-allocation translation validator for the
+/// shared native backend's per-block `NativeScan` (`check_alloc`), paired with
+/// a conservative, emitter-audited `op_clobber_mask`.
+///
+/// Validates `NativeScan` via a single Rideau–Leroy forward abstract pass over
+/// the block's instructions using the exact `NativeBank` lane bitsets:
+/// - GP allocatable bits `0x03c0` (indices `6..9` -> `.A1, .A0, .A4, .A5`,
+///   never `Acc`, `Tmp`, `Ptr`, `A2`, `A3`, `Fp`, or `Sp`).
+/// - FP allocatable bits `0x3ffc` (indices `2..13` -> `Xmm2..13` on x64 and
+///   `D18..29` on arm64).
+namespace compiler
+
+priv const CA_GP_ALLOC: u16 = NATIVE_GP_ALLOC_MASK
+priv const CA_FP_ALLOC: u16 = NATIVE_FP_ALLOC_MASK
+priv const CA_ALL_MASK: (u16, u16) = (CA_GP_ALLOC, CA_FP_ALLOC)
+
+@derive(Copy, Eq)
+priv enum RegAllocRefusal {
+    BlockOutOfRange
+    RowCountMismatch
+    InvalidPhysTable
+    InvalidOwnership
+    ForbiddenLane
+    IntervalOutOfRange
+    NonCandidateAllocated
+    RegOutOfRange
+    TypeOutOfRange
+    UnsupportedType
+    BankMismatch
+    OperandMismatch
+    UnassignedLane
+    StaleLane
+    SkipHomeWithoutLane
+    InvalidSkipHome
+}
+
+@derive(Copy, Eq)
+priv enum CaClass { Gp, Fp }
+
+@derive(Copy, Eq)
+priv enum CaTypeCheck {
+    Ok(CaClass)
+    Refused(RegAllocRefusal)
+}
+
+@derive(Copy, Eq)
+priv enum CaCand {
+    NotCandidate
+    Candidate(Option<u32>, Option<u32>, Option<u32>)
+    Refused(RegAllocRefusal)
+}
+
+priv struct CaState {
+    priv gp_reg: [u32; 16]
+    priv gp_valid: u16 = 0u16
+    priv gp_skip: u16 = 0u16
+    priv gp_pending: [u8; 16]
+    priv fp_reg: [u32; 16]
+    priv fp_valid: u16 = 0u16
+    priv fp_skip: u16 = 0u16
+    priv fp_pending: [u8; 16]
+}
+
+priv fn ca_gp_index(g: G) -> Option<u64> {
+    native_gp_lane_index(g)
+}
+
+priv fn ca_fp_valid(i: u64) -> bool {
+    i >= NATIVE_FP_LANE_LO && i <= NATIVE_FP_LANE_HI
+}
+
+priv fn ca_phys_valid(p: NativePhys) -> bool {
+    match p {
+        .Home => true
+        .Gp(g) => ca_gp_index(g) is .Some
+        .Fp(i) => ca_fp_valid(i)
+    }
+}
+
+priv fn ca_type_scalar_or_bool(m: BirModule, ty: u32) -> bool {
+    let idx = ty.to_u64()
+    idx < m.types.len() && (m.types[idx] is .Scalar | .Bool)
+}
+
+priv fn ca_is_scalar_or_bool(m: BirModule, f: BirFunction, r: u32) -> bool {
+    let ri = r.to_u64()
+    ri < f.reg_types.len() && ca_type_scalar_or_bool(m, f.reg_types[ri])
+}
+
+priv fn ca_classify_type(m: BirModule, ty: u32) -> CaTypeCheck {
+    let idx = ty.to_u64()
+    if idx >= m.types.len() { return .Refused(.TypeOutOfRange) }
+    match m.types[idx] {
+        .Scalar { scalar: .F32 | .F64 } => .Ok(.Fp)
+        .Scalar { scalar: .F16 } => .Refused(.UnsupportedType)
+        .Scalar { .. } | .Bool => .Ok(.Gp)
+        _ => .Refused(.UnsupportedType)
+    }
+}
+
+priv fn ca_classify_reg(m: BirModule, f: BirFunction, r: u32) -> CaTypeCheck {
+    let ri = r.to_u64()
+    if ri >= f.reg_types.len() { return .Refused(.RegOutOfRange) }
+    ca_classify_type(m, f.reg_types[ri])
+}
+
+priv fn ca_plain_scalar_place(m: BirModule, f: BirFunction, place: BirPlace) -> bool {
+    if place.projections.len() != 0 { return false }
+    let si = place.root.to_u64()
+    if si >= f.slots.len() { return false }
+    if f.counted is .Some(own) && si >= own.slots.len() { return false }
+    ca_type_scalar_or_bool(m, f.slots[si].ty)
+}
+
+priv fn ca_dead_uses_scalar(m: BirModule, f: BirFunction, bi: u64, ii: u64) -> Option<bool> {
+    let .Some(own) = f.counted else { return .Some(true) }
+    if bi >= own.blocks.len() || ii >= own.blocks[bi].insts.len() { return .None }
+    let info = own.blocks[bi].insts[ii]
+    for r in info.dead_uses {
+        if r.to_u64() >= f.reg_types.len() { return .None }
+        if !ca_is_scalar_or_bool(m, f, r) { return .Some(false) }
+    }
+    if info.unused_def is .Some(r) {
+        if r.to_u64() >= f.reg_types.len() { return .None }
+        if !ca_is_scalar_or_bool(m, f, r) { return .Some(false) }
+    }
+    .Some(true)
+}
+
+@inline priv fn ca_check_reject(tc: CaTypeCheck) -> Option<CaCand> {
+    match tc {
+        .Ok => .None
+        .Refused(.UnsupportedType) => .Some(.NotCandidate)
+        .Refused(err) => .Some(.Refused(err))
+    }
+}
+
+priv fn ca_candidate(m: BirModule, f: BirFunction, bi: u64, ii: u64) -> CaCand {
+    let inst = f.blocks[bi].insts[ii]
+    if inst.ownership is .Some { return .NotCandidate }
+    let (d, a, b, aux0, aux1): (u32, Option<u32>, Option<u32>, Option<u32>, Option<u32>) = match inst.op {
+        .Const { dst, .. } => (dst, .None, .None, .None, .None)
+        .Binary { dst, operand_ty, op, lhs, rhs } if !(op is .FloatRem) =>
+            (dst, .Some(lhs), .Some(rhs), .Some(operand_ty), .None)
+        .Unary { dst, ty, src, .. } => (dst, .Some(src), .None, .Some(ty), .None)
+        .Cast { dst, src_ty, dst_ty, src, .. } => (dst, .Some(src), .None, .Some(src_ty), .Some(dst_ty))
+        _ => return .NotCandidate
+    }
+    if ca_check_reject(ca_classify_reg(m, f, d)) is .Some(c) { return c }
+    if a is .Some(x) && ca_check_reject(ca_classify_reg(m, f, x)) is .Some(c) { return c }
+    if b is .Some(y) && ca_check_reject(ca_classify_reg(m, f, y)) is .Some(c) { return c }
+    if aux0 is .Some(ty) && ca_check_reject(ca_classify_type(m, ty)) is .Some(c) { return c }
+    if aux1 is .Some(ty) && ca_check_reject(ca_classify_type(m, ty)) is .Some(c) { return c }
+    if f.counted is .Some(own) {
+        if bi >= own.blocks.len() || ii >= own.blocks[bi].insts.len() {
+            return .Refused(.InvalidOwnership)
+        }
+        let info = own.blocks[bi].insts[ii]
+        for r in info.dead_uses {
+            if r.to_u64() >= f.reg_types.len() { return .Refused(.InvalidOwnership) }
+            if !ca_is_scalar_or_bool(m, f, r) { return .NotCandidate }
+        }
+        if info.unused_def is .Some(reg) && reg != d { return .NotCandidate }
+    }
+    .Candidate(.Some(d), a, b)
+}
+
+priv fn ca_promoted_candidate(
+    m: BirModule,
+    f: BirFunction,
+    bi: u64,
+    ii: u64,
+    promoted: Vec<NativeSlotLoc>,
+) -> CaCand {
+    if promoted.len() == 0 { return .NotCandidate }
+    let inst = f.blocks[bi].insts[ii]
+    let (is_load, reg, root, n_proj): (bool, u32, u32, u64) = match inst.op {
+        .LoadPlace { dst, place } if native_load_copy_ok(inst.ownership, dst, place) =>
+            (true, dst, place.root, place.projections.len())
+        .StorePlace { place, src } if inst.ownership is .None =>
+            (false, src, place.root, place.projections.len())
+        _ => return .NotCandidate
+    }
+    if n_proj != 0 { return .NotCandidate }
+    let loc = native_promoted_at(promoted, root)
+    if loc is .Stack { return .NotCandidate }
+    let si = root.to_u64()
+    let ri = reg.to_u64()
+    if si >= f.slots.len() || ri >= f.reg_types.len() { return .NotCandidate }
+    if f.reg_types[ri] != f.slots[si].ty { return .NotCandidate }
+    let cls = match ca_classify_reg(m, f, reg) {
+        .Ok(c) => c
+        .Refused(.UnsupportedType) => return .NotCandidate
+        .Refused(err) => return .Refused(err)
+    }
+    let bank_ok = match loc {
+        .Gp => cls is .Gp
+        .Fp => cls is .Fp
+        .Stack => false
+    }
+    if !bank_ok { return .NotCandidate }
+    if f.counted is .Some(own) {
+        if bi >= own.blocks.len() || ii >= own.blocks[bi].insts.len() || si >= own.slots.len() {
+            return .Refused(.InvalidOwnership)
+        }
+        let info = own.blocks[bi].insts[ii]
+        for r in info.dead_uses {
+            if r.to_u64() >= f.reg_types.len() { return .Refused(.InvalidOwnership) }
+            if !ca_is_scalar_or_bool(m, f, r) { return .NotCandidate }
+        }
+        if info.unused_def is .Some(r) {
+            if r.to_u64() >= f.reg_types.len() { return .Refused(.InvalidOwnership) }
+            if !(is_load && r == reg) { return .NotCandidate }
+        }
+    }
+    if is_load { .Candidate(.Some(reg), .None, .None) } else { .Candidate(.None, .Some(reg), .None) }
+}
+
+/// Conservative `(gp_kill_mask, fp_kill_mask)` in `NativeBank` bit coordinates
+/// (`0x03c0` for GP indices `6..9` -> `.A1, .A0, .A4, .A5`; `0x3ffc` for FP
+/// indices `2..13` -> `Xmm2..13` / `D18..29`), beyond a candidate op's own
+/// `dst` write. Any instruction not proven untouched in `emit.blood`,
+/// `scalar.blood`, `place.blood`, and `own.blood` kills all allocatable lanes.
+/// Assumes the backend invariant shared with `native_candidate` that `Scalar`
+/// and `Bool` types never carry `sites.glue` and fit in `<= 8` bytes / `<= 8`
+/// alignment.
+priv fn op_clobber_mask(m: BirModule, f: BirFunction, bi: u64, ii: u64) -> (u16, u16) {
+    if bi >= f.blocks.len() || ii >= f.blocks[bi].insts.len() { return CA_ALL_MASK }
+    let inst = f.blocks[bi].insts[ii]
+    let own_ok = match inst.op {
+        .LoadPlace { dst, place } => native_load_copy_ok(inst.ownership, dst, place)
+        _ => inst.ownership is .None
+    }
+    if !own_ok { return CA_ALL_MASK }
+    match ca_dead_uses_scalar(m, f, bi, ii) {
+        .Some(true) => ()
+        _ => return CA_ALL_MASK
+    }
+    if ca_candidate(m, f, bi, ii) is .Candidate { return (0u16, 0u16) }
+    match inst.op {
+        .LoadPlace { dst, place } if ca_is_scalar_or_bool(m, f, dst) && ca_plain_scalar_place(m, f, place) =>
+            (0u16, 0u16)
+        .StorePlace { place, src } if ca_is_scalar_or_bool(m, f, src) && ca_plain_scalar_place(m, f, place) =>
+            (0u16, 0u16)
+        .Copy { dst, src } | .BlackBox { dst, src, .. }
+            if ca_is_scalar_or_bool(m, f, dst) && ca_is_scalar_or_bool(m, f, src) =>
+            (0u16, 0u16)
+        .MathUnary { dst, scalar, op: math, src }
+            if (math is .Abs | .Sqrt) && (scalar is .F32 | .F64)
+                && ca_is_scalar_or_bool(m, f, dst) && ca_is_scalar_or_bool(m, f, src) =>
+            (0u16, 0u16)
+        .ContractBegin | .ContractEnd | .TraceFail | .AtomicFence =>
+            (0u16, 0u16)
+        _ => CA_ALL_MASK
+    }
+}
+
+priv fn ca_kill_mask(mut st: CaState, gp_kill: u16, fp_kill: u16) -> Option<RegAllocRefusal> {
+    let g_drop = st.gp_valid & gp_kill & CA_GP_ALLOC
+    let g_cur = g_drop
+    while g_cur != 0u16 {
+        let i = g_cur.trailing_zeros().to_u64()
+        g_cur &= g_cur - 1u16
+        if st.gp_pending[i] != 0u8 { return .Some(.InvalidSkipHome) }
+    }
+    st.gp_valid &= 0xffffu16 ^ g_drop
+    st.gp_skip &= 0xffffu16 ^ g_drop
+    let f_drop = st.fp_valid & fp_kill & CA_FP_ALLOC
+    let f_cur = f_drop
+    while f_cur != 0u16 {
+        let i = f_cur.trailing_zeros().to_u64()
+        f_cur &= f_cur - 1u16
+        if st.fp_pending[i] != 0u8 { return .Some(.InvalidSkipHome) }
+    }
+    st.fp_valid &= 0xffffu16 ^ f_drop
+    st.fp_skip &= 0xffffu16 ^ f_drop
+    .None
+}
+
+priv fn ca_invalidate_reg(mut st: CaState, r: u32) -> Option<RegAllocRefusal> {
+    let g_cur = st.gp_valid
+    while g_cur != 0u16 {
+        let i = g_cur.trailing_zeros().to_u64()
+        g_cur &= g_cur - 1u16
+        if st.gp_reg[i] == r {
+            if st.gp_pending[i] != 0u8 { return .Some(.InvalidSkipHome) }
+            let clear = 0xffffu16 ^ (1u16 << i.to_u16())
+            st.gp_valid &= clear
+            st.gp_skip &= clear
+        }
+    }
+    let f_cur = st.fp_valid
+    while f_cur != 0u16 {
+        let i = f_cur.trailing_zeros().to_u64()
+        f_cur &= f_cur - 1u16
+        if st.fp_reg[i] == r {
+            if st.fp_pending[i] != 0u8 { return .Some(.InvalidSkipHome) }
+            let clear = 0xffffu16 ^ (1u16 << i.to_u16())
+            st.fp_valid &= clear
+            st.fp_skip &= clear
+        }
+    }
+    .None
+}
+
+priv fn ca_check_use(
+    m: BirModule,
+    f: BirFunction,
+    scan: NativeScan,
+    u: NativeUse,
+    expected: Option<u32>,
+    mut st: CaState,
+) -> Option<RegAllocRefusal> {
+    let p = scan.phys[u.interval]
+    if p is .Home { return .None }
+    if u.reg.to_u64() >= f.reg_types.len() { return .Some(.RegOutOfRange) }
+    if !(expected is .Some(er) && er == u.reg) { return .Some(.OperandMismatch) }
+    let cls = match ca_classify_reg(m, f, u.reg) {
+        .Ok(c) => c
+        .Refused(err) => return .Some(err)
+    }
+    match p {
+        .Home => .None
+        .Gp(g) => {
+            if !(cls is .Gp) { return .Some(.BankMismatch) }
+            let .Some(idx) = ca_gp_index(g) else { return .Some(.ForbiddenLane) }
+            let bit = 1u16 << idx.to_u16()
+            if (st.gp_valid & bit) == 0u16 { return .Some(.UnassignedLane) }
+            if st.gp_reg[idx] != u.reg { return .Some(.StaleLane) }
+            if (st.gp_skip & bit) != 0u16 {
+                if st.gp_pending[idx] == 0u8 { return .Some(.InvalidSkipHome) }
+                st.gp_pending[idx] -= 1u8
+            }
+            .None
+        }
+        .Fp(i) => {
+            if !(cls is .Fp) { return .Some(.BankMismatch) }
+            if !ca_fp_valid(i) { return .Some(.ForbiddenLane) }
+            let bit = 1u16 << i.to_u16()
+            if (st.fp_valid & bit) == 0u16 { return .Some(.UnassignedLane) }
+            if st.fp_reg[i] != u.reg { return .Some(.StaleLane) }
+            if (st.fp_skip & bit) != 0u16 {
+                if st.fp_pending[i] == 0u8 { return .Some(.InvalidSkipHome) }
+                st.fp_pending[i] -= 1u8
+            }
+            .None
+        }
+    }
+}
+
+priv fn ca_write_dst(
+    m: BirModule,
+    f: BirFunction,
+    d: u32,
+    dst: NativePhys,
+    skip_pending: Option<u8>,
+    mut st: CaState,
+) -> Option<RegAllocRefusal> {
+    if ca_invalidate_reg(mut st, d) is .Some(err) { return .Some(err) }
+    if dst is .Home {
+        if skip_pending is .Some { return .Some(.SkipHomeWithoutLane) }
+        return .None
+    }
+    let cls = match ca_classify_reg(m, f, d) {
+        .Ok(c) => c
+        .Refused(err) => return .Some(err)
+    }
+    let (is_skip, pend): (bool, u8) = match skip_pending {
+        .Some(p) => (true, p)
+        .None => (false, 0u8)
+    }
+    match dst {
+        .Home => .None
+        .Gp(g) => {
+            if !(cls is .Gp) { return .Some(.BankMismatch) }
+            let .Some(idx) = ca_gp_index(g) else { return .Some(.ForbiddenLane) }
+            let bit = 1u16 << idx.to_u16()
+            if (st.gp_valid & bit) != 0u16 && st.gp_pending[idx] != 0u8 {
+                return .Some(.InvalidSkipHome)
+            }
+            st.gp_reg[idx] = d
+            st.gp_valid |= bit
+            st.gp_pending[idx] = pend
+            if is_skip { st.gp_skip |= bit } else { st.gp_skip &= 0xffffu16 ^ bit }
+            .None
+        }
+        .Fp(i) => {
+            if !(cls is .Fp) { return .Some(.BankMismatch) }
+            if !ca_fp_valid(i) { return .Some(.ForbiddenLane) }
+            let bit = 1u16 << i.to_u16()
+            if (st.fp_valid & bit) != 0u16 && st.fp_pending[i] != 0u8 {
+                return .Some(.InvalidSkipHome)
+            }
+            st.fp_reg[i] = d
+            st.fp_valid |= bit
+            st.fp_pending[i] = pend
+            if is_skip { st.fp_skip |= bit } else { st.fp_skip &= 0xffffu16 ^ bit }
+            .None
+        }
+    }
+}
+
+/// Validates `scan` for block `bi` of `f`. Returns `.None` when every allocated
+/// operand read resolves to the exact live `BirReg` in the right bank and every
+/// write targets an allocatable lane; returns `.Some(refusal)` otherwise so the
+/// caller falls back cleanly to `native_empty_scan()`.
+priv fn check_alloc(m: BirModule, f: BirFunction, bi: u64, scan: NativeScan) -> Option<RegAllocRefusal> {
+    check_alloc_with_promoted(m, f, bi, scan, [])
+}
+
+/// Validates `scan` for block `bi` of `f`, also accepting def-only lanes on
+/// promoted whole-slot `LoadPlace` and use-only `left` lanes on promoted
+/// whole-slot `StorePlace` whose banks match `promoted`.
+priv fn check_alloc_with_promoted(
+    m: BirModule,
+    f: BirFunction,
+    bi: u64,
+    scan: NativeScan,
+    promoted: Vec<NativeSlotLoc>,
+) -> Option<RegAllocRefusal> {
+    check_alloc_full(m, f, bi, scan, promoted, [], [])
+}
+
+/// Validates `scan` for block `bi` of `f`, checking promoted whole-slot lanes
+/// and verifying every `row.skip_home` against function-wide `uses` and `defs`
+/// counts: `row.dst` must hold a live lane, `defs[d] == 1`, `0 < uses[d] < 255`,
+/// and every single read must be consumed from that lane before any overwrite,
+/// clobber, or block exit. Passing empty `uses`/`defs` refuses all `skip_home`.
+priv fn check_alloc_full(
+    m: BirModule,
+    f: BirFunction,
+    bi: u64,
+    scan: NativeScan,
+    promoted: Vec<NativeSlotLoc>,
+    uses: Vec<u8>,
+    defs: Vec<u8>,
+) -> Option<RegAllocRefusal> {
+    if bi >= f.blocks.len() { return .Some(.BlockOutOfRange) }
+    let block = f.blocks[bi]
+    let n_insts = block.insts.len()
+    if scan.rows.len() != n_insts { return .Some(.RowCountMismatch) }
+    if scan.phys.len() == 0u64 || !(scan.phys[0] is .Home) { return .Some(.InvalidPhysTable) }
+    if f.counted is .Some(own) {
+        if bi >= own.blocks.len() || own.blocks[bi].insts.len() != n_insts {
+            return .Some(.InvalidOwnership)
+        }
+    }
+    for k in 1u64..scan.phys.len() {
+        if !ca_phys_valid(scan.phys[k]) { return .Some(.ForbiddenLane) }
+    }
+    let st = CaState {
+        gp_reg: [0u32; 16],
+        gp_pending: [0u8; 16],
+        fp_reg: [0u32; 16],
+        fp_pending: [0u8; 16],
+    }
+    for ii in 0u64..n_insts {
+        let row = scan.rows[ii]
+        if row.left.interval >= scan.phys.len() || row.right.interval >= scan.phys.len() {
+            return .Some(.IntervalOutOfRange)
+        }
+        if !ca_phys_valid(row.dst) { return .Some(.ForbiddenLane) }
+        let (gp_kill, fp_kill) = op_clobber_mask(m, f, bi, ii)
+        let cand = match ca_candidate(m, f, bi, ii) {
+            .NotCandidate => ca_promoted_candidate(m, f, bi, ii, promoted)
+            other => other
+        }
+        match cand {
+            .Refused(err) => return .Some(err)
+            .NotCandidate => {
+                if !(row.dst is .Home)
+                    || !(scan.phys[row.left.interval] is .Home)
+                    || !(scan.phys[row.right.interval] is .Home) {
+                    return .Some(.NonCandidateAllocated)
+                }
+                if row.skip_home { return .Some(.SkipHomeWithoutLane) }
+                if ca_kill_mask(mut st, gp_kill, fp_kill) is .Some(err) { return .Some(err) }
+                let (d0, d1) = op_defs(block.insts[ii].op)
+                if d0 is .Some(r) && ca_invalidate_reg(mut st, r) is .Some(err) { return .Some(err) }
+                if d1 is .Some(r) && ca_invalidate_reg(mut st, r) is .Some(err) { return .Some(err) }
+            }
+            .Candidate(d, a, b) => {
+                if scan.phys[row.left.interval] is .Home
+                    && !(scan.phys[row.right.interval] is .Home)
+                    && row.left.reg == row.right.reg {
+                    return .Some(.OperandMismatch)
+                }
+                if ca_check_use(m, f, scan, row.left, a, mut st) is .Some(err) { return .Some(err) }
+                if ca_check_use(m, f, scan, row.right, b, mut st) is .Some(err) { return .Some(err) }
+                if ca_kill_mask(mut st, gp_kill, fp_kill) is .Some(err) { return .Some(err) }
+                if d is .Some(dr) {
+                    let skip_pending: Option<u8> = if row.skip_home {
+                        if row.dst is .Home { return .Some(.SkipHomeWithoutLane) }
+                        let di = dr.to_u64()
+                        if uses.len() != f.reg_types.len() || defs.len() != f.reg_types.len()
+                            || di >= uses.len() || defs[di] != 1u8
+                            || uses[di] == 0u8 || uses[di] == 255u8 {
+                            return .Some(.InvalidSkipHome)
+                        }
+                        .Some(uses[di])
+                    } else { .None }
+                    if ca_write_dst(m, f, dr, row.dst, skip_pending, mut st) is .Some(err) { return .Some(err) }
+                } else {
+                    if !(row.dst is .Home) { return .Some(.OperandMismatch) }
+                    if row.skip_home { return .Some(.SkipHomeWithoutLane) }
+                }
+            }
+        }
+    }
+    if ca_kill_mask(mut st, CA_GP_ALLOC, CA_FP_ALLOC) is .Some(err) { return .Some(err) }
+    .None
+}
+
+/// True when a dev program registers drop glue for any `Scalar | Bool` register
+/// type used by `f`. Scalar ownership cleanup can then call an external helper
+/// and clobber every cached volatile lane, so `NativeCode.body` disables
+/// intra-block caching for that function.
+priv fn has_scalar_glue(m: BirModule, f: BirFunction, sites: NativeProgram) -> bool {
+    if sites.glue.len() == 0 { return false }
+    for ty in f.reg_types {
+        let ti = ty.to_u64()
+        if ti < m.types.len() && (m.types[ti] is .Scalar | .Bool) && sites.glue.contains(ty) {
+            return true
+        }
+    }
+    for sl in f.slots {
+        let ti = sl.ty.to_u64()
+        if ti < m.types.len() && (m.types[ti] is .Scalar | .Bool) && sites.glue.contains(sl.ty) {
+            return true
+        }
+    }
+    false
+}

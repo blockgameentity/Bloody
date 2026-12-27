@@ -1,0 +1,842 @@
+namespace blood.check;
+
+/// Whether `a` and `b` of one table are one type as written (`blood.ViewRule.Exact`).
+/// Delegates to `ty_same_exact` in non-strict mode (using `infer_same_nominal`), allocating no
+/// visited-pair set during the first `TY_SAME_INLINE_STEPS` expansions.
+priv fn emit_same_ty(types: blood.Types, env: blood.Sigs, a: blood.TyId, b: blood.TyId) -> bool {
+    ty_same_exact(env, types, a, b, false) is TySameRes.Same
+}
+
+pub fn CfgBuilder.project(mut b: CfgBuilder, place: blood.cfg.PlaceId, move step: blood.cfg.Step, ty: blood.TyId) -> blood.cfg.PlaceId {
+    let base = place
+    if b.g.types.nodes[blood.Ordinal.index(b.g.place_view(base).ty)] is blood.TyNode.View { elem } {
+        base = b.step(base, blood.cfg.Step.Deref, elem)
+    }
+    b.step(base, step, ty)
+}
+pub fn emit_written(access: blood.Binder, copy: bool) -> blood.cfg.Use {
+    if copy { blood.cfg.Use.Copy } else { match access { blood.Binder.View => blood.cfg.Use.Value, blood.Binder.Mut => blood.cfg.Use.Mut, blood.Binder.Move => blood.cfg.Use.Move } }
+}
+pub fn CfgBuilder.pure(mut b: CfgBuilder, ty: blood.TyId, move scalar: blood.cfg.Scalar, move args: Vec<blood.cfg.Arg>) -> blood.cfg.TempId fails { blood.Unsupported } {
+    let operand = if args.len() == 0 { ty } else { match args[0] {
+        blood.cfg.Arg.Temp { temp } => b.g.temp_ty(temp)
+        blood.cfg.Arg.Site { site } => b.g.place_view(b.uses[blood.Ordinal.index(site)].place).ty
+    } }
+    let traps = blood.cfg.pure_traps(b.g.types, b.g.header.overflow, scalar, operand, ty)
+    let dst = b.temp(ty)
+    let _ = b.emit(blood.cfg.Op.Pure { dst, scalar, args, traps })?
+    dst
+}
+/// An intrinsic of `row` at `type_args` (size_of, align_of and the atomics read theirs). A buf_get
+/// of a place also names its element as a place, so ownership can take that one element.
+pub fn CfgBuilder.intrinsic(mut b: CfgBuilder, ty: blood.TyId, row: blood.intrinsics.IntrinsicId, move args: Vec<blood.cfg.Arg>, move type_args: Vec<blood.TyId>) -> blood.cfg.TempId fails { blood.Unsupported } {
+    let dst = b.temp(ty)
+    let sites = [site for arg in args if arg is blood.cfg.Arg.Site { site }]
+    if row is blood.intrinsics.IntrinsicId.BufGet && args.len() == 2 && args[0] is blood.cfg.Arg.Site { site } && args[1] is blood.cfg.Arg.Temp { temp: at } {
+        let _ = b.project(b.uses[blood.Ordinal.index(site)].place, blood.cfg.Step.Element { at }, ty)
+    }
+    let _ = b.activate(blood.cfg.Op.Intrinsic { dst, row, args, type_args }, sites)?
+    dst
+}
+/// Spill a non-place temp into a frame view local and lend a tracked `Arg.Site` view of it.
+pub fn CfgBuilder.spill_lend(mut b: CfgBuilder, temp: blood.cfg.TempId, got: blood.TyId, want: blood.TyId) -> blood.cfg.TempId fails { blood.Unsupported } {
+    let local = b.add_local(blood.cfg.CfgLocal { ty: got, binder: blood.Binder.View })
+    let dst = b.local(local)?
+    let _ = b.emit(blood.cfg.Op.Fill { dst, src: temp })?
+    let held = b.local(local)?
+    let site = b.next_use(held, blood.cfg.Use.View)
+    b.intrinsic(want, blood.intrinsics.IntrinsicId.Lend, [blood.cfg.Arg.Site { site }], [])?
+}
+/// How many leading `view` layers separate `got` from `want` (`>= 1`), or `None` when `got` is
+/// not a view, either chain is cyclic or out of bounds, `got` is not strictly deeper than `want`,
+/// or their peeled bases differ under `emit_same_ty`. Reuses `ty_peel_views` so peeling matches
+/// `ty_same` (`ViewRule.Collapse`) and `view_of`.
+priv fn emit_peel_views_to(types: blood.Types, env: blood.Sigs, got: blood.TyId, want: blood.TyId) -> Option<u64> {
+    let gi = blood.Ordinal.index(got)
+    if gi >= types.nodes.len() || !(types.nodes[gi] is .View { .. }) { return .None }
+    try {
+        match (ty_peel_views(types, got, .Whole)?, ty_peel_views(types, want, .Whole)?) {
+            (.Some((pg, dg)), .Some((pw, dw))) if dg > dw && emit_same_ty(types, env, pg, pw) => .Some(dg - dw)
+            _ => .None
+        }
+    } catch {
+        blood.Unsupported { .. } => .None
+    }
+}
+
+/// Maximum type-nesting depth accepted by `unview_allowed`.
+priv const UNVIEW_MAX_DEPTH: u64 = 64
+
+/// Steps `unview_allowed` walks before caching `true` outcomes, so small types never touch maps.
+priv const UNVIEW_INLINE_STEPS: u64 = 16
+
+/// Upper bound on retained generic frame slots in `gen_pool` / `gen_frame_ids` so structurally
+/// distinct generic instantiations stay within fixed memory. When full on insert,
+/// `unview_prune_gen_memo` retains completed generic nominals (plus their transitive generic
+/// ancestor frames) up to `UNVIEW_MEMO_CAP / 2` via age-banded `log2(work)`-bucketed LRU,
+/// increments `gen_epoch`, and clears active stack `gen_slot` caches so neither cheap leaf churn
+/// nor dead high-work prefixes can monopolize the pool. Per-node memos inside active generic frames
+/// live on `UnviewFrame.local_ok` (bounded by each frame's own `Sig.types.nodes`, retained across
+/// prunes, and dropped when the frame pops). Non-generic nodes live in `mono_ok` (bounded by input
+/// type-table sizes), and non-generic nominals live in `nom_ok` (bounded by `sigs.sig_count() + 1`).
+priv const UNVIEW_MEMO_CAP: u64 = 4096
+
+@derive(Copy)
+priv struct UnviewMemoVal {
+    height: u8
+    /// Saturating evictable recomputation cost (counting `gen_pool` hits by stored `work`, and
+    /// pinned `nom_ok`/`mono_ok`/`local_ok` hits as `1` since they are never evicted).
+    work: u64
+}
+
+priv struct UnviewFrame {
+    path: blood.SlotPath
+    row: Option<u32>
+    args_ty: Option<blood.TyId>
+    parent: u64
+    generic: bool = false
+    /// Cached slot index in `gen_pool` for the current `gen_epoch` (`generic` frames only).
+    gen_slot: Option<u64> = Option.None
+    /// True-only memo for non-leaf nodes in this active generic frame (`ty_idx` -> relative height).
+    local_ok: Map<u64, u8> = Map.new()
+}
+
+/// One generic type argument traced through enclosing `Param` substitutions to its first non-`Param`
+/// site (or root/malformed stop), preserving the exact substitution hop count (saturated at
+/// `UNVIEW_MAX_DEPTH`, since unread args are never rejected and read args at `>= 64` always fail).
+@derive(Copy, Eq, std.Hash)
+priv struct UnviewArg {
+    is_gen: bool
+    frame_id: u64
+    ty_idx: u64
+    hops: u8
+}
+
+@derive(Eq, std.Hash)
+priv struct UnviewFrameKey {
+    /// `0` for `own`, `r + 1` for `sigs` row `r`.
+    row_key: u64
+    args: Vec<UnviewArg>
+}
+
+priv struct UnviewGenSlot {
+    fid: u64
+    key: UnviewFrameKey
+    val: Option<UnviewMemoVal>
+    last_epoch: u64
+    last_use: u64
+}
+
+@derive(Copy, Eq, std.Hash)
+priv struct UnviewNodeKey {
+    frame_id: u64
+    ty_idx: u64
+}
+
+priv struct UnviewWalk {
+    frames: Vec<UnviewFrame>
+    active: Vec<u64>
+    steps: u64 = 0
+    peak: u64 = 0
+    work: u64 = 0
+    /// True-only memo for non-generic nominals (`0` for `own`, `r + 1` for row `r`), storing relative height.
+    nom_ok: Map<u64, u8> = Map.new()
+    /// True-only memo for root (`frame_id == 0`) and non-generic nominal frames (`1` for `own`, `r + 2` for row `r`), storing relative height.
+    mono_ok: Map<UnviewNodeKey, u8> = Map.new()
+    /// Generic frame slots (completed nominals plus referenced enclosing generic frames), capped at `UNVIEW_MEMO_CAP`.
+    gen_pool: Vec<UnviewGenSlot> = []
+    gen_frame_ids: Map<UnviewFrameKey, u64> = Map.new()
+    gen_fid_slot: Map<u64, u64> = Map.new()
+    next_gen_id: u64 = 1
+    gen_epoch: u64 = 0
+    use_tick: u64 = 0
+}
+
+priv fn unview_sat_add(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
+}
+
+priv fn unview_note_peak(mut w: UnviewWalk, p: u64) {
+    if p > w.peak { w.peak = p }
+}
+
+priv fn unview_check_height(mut w: UnviewWalk, depth: u64, h: u64) -> bool {
+    if h >= UNVIEW_MAX_DEPTH || depth + h >= UNVIEW_MAX_DEPTH { return false }
+    unview_note_peak(mut w, depth + h)
+    true
+}
+
+priv fn unview_next_tick(mut w: UnviewWalk) -> u64 {
+    w.use_tick += 1
+    w.use_tick
+}
+
+priv fn unview_check_hit(mut w: UnviewWalk, depth: u64, v: UnviewMemoVal) -> bool {
+    if !unview_check_height(mut w, depth, v.height.to_u64()) { return false }
+    w.work = unview_sat_add(w.work, v.work)
+    true
+}
+
+priv fn unview_check_pinned_hit(mut w: UnviewWalk, depth: u64, h: u8) -> bool {
+    if !unview_check_height(mut w, depth, h.to_u64()) { return false }
+    w.work = unview_sat_add(w.work, 1)
+    true
+}
+
+priv fn unview_mono_frame_id(frames: Vec<UnviewFrame>, fi: u64) -> u64 {
+    if fi == 0 { 0 } else { match frames[fi].row { Option.Some(r) => r.to_u64() + 2, Option.None => 1 } }
+}
+
+/// Bit-length bucket in `0..=64` (`0` for `work == 0`, else `floor(log2(work)) + 1`).
+priv fn unview_work_bucket(work: u64) -> u64 {
+    let b: u64 = 0
+    let x = work
+    loop {
+        if x == 0 { break b }
+        x = x >> 1
+        b += 1
+    }
+}
+
+/// Fills up to `limit` retained slots in `keep` by round-robin across non-empty `log2(work)`
+/// buckets (highest bucket first, each already sorted most-recently-used first), skipping slots
+/// older than `max_age` prune epochs and preserving transitive generic ancestor closure.
+priv fn unview_prune_band(pool: Vec<UnviewGenSlot>, fid_slot: Map<u64, u64>, all_buckets: Vec<Vec<(u64, u64, u8, u64)>>, cur_epoch: u64, max_age: u64, limit: u64, mut keep: Vec<bool>, start_kept: u64) -> u64 {
+    let kept_count = start_kept
+    if kept_count >= limit { return kept_count }
+    let active: Vec<Vec<u64>> = []
+    let max_len: u64 = 0
+    for off in 0u64..65u64 {
+        let b = 64u64 - off
+        let rows: Vec<u64> = []
+        for (ci, _, _, _) in all_buckets[b] {
+            if !keep[ci] && cur_epoch - pool[ci].last_epoch <= max_age {
+                rows.push(ci)
+            }
+        }
+        if rows.len() != 0 {
+            if rows.len() > max_len { max_len = rows.len() }
+            active.push(move rows)
+        }
+    }
+    for rank in 0..max_len {
+        if kept_count >= limit { break }
+        for bi in 0..active.len() {
+            if kept_count >= limit { break }
+            if rank >= active[bi].len() { continue }
+            let ci = active[bi][rank]
+            if keep[ci] { continue }
+            let add: Vec<u64> = []
+            let st: Vec<u64> = [ci]
+            let fits = true
+            loop {
+                let sl = st.len()
+                if sl == 0 { break }
+                let cur = st[sl - 1]
+                st.truncate(sl - 1)
+                if keep[cur] || add.contains(cur) { continue }
+                add.push(cur)
+                if kept_count + add.len() > limit { fits = false; break }
+                for arg in pool[cur].key.args {
+                    if arg.is_gen && fid_slot.get_cloned(arg.frame_id) is Option.Some(pi) {
+                        st.push(pi)
+                    }
+                }
+            }
+            if fits {
+                for ai in add {
+                    keep[ai] = true
+                    kept_count += 1
+                }
+            }
+        }
+    }
+    kept_count
+}
+
+/// Retains completed generic nominals (and their transitive generic ancestor frames) up to
+/// `UNVIEW_MEMO_CAP / 2` via four cumulative age-banded `log2(work)`-bucketed LRU passes
+/// (`age <= 0, 8, 64, MAX` with cumulative limits `1/4, 1/2, 3/4, 1` of `keep_cap`), keeping all
+/// referenced `frame_id`s closed and monotonic while preventing both cheap leaf churn and dead
+/// high-work prefixes from monopolizing the pool.
+priv fn unview_prune_gen_memo(mut w: UnviewWalk) {
+    let n = w.gen_pool.len()
+    let keep_cap: u64 = UNVIEW_MEMO_CAP / 2
+    let buckets: Vec<Vec<(u64, u64, u8, u64)>> = Vec.with_capacity(65)
+    for _ in 0u64..65u64 { buckets.push([]) }
+    for i in 0..n {
+        if w.gen_pool[i].val is Option.Some(v) {
+            let b = unview_work_bucket(v.work)
+            buckets[b].push((i, w.gen_pool[i].last_use, v.height, w.gen_pool[i].fid))
+        }
+    }
+    for b in 0u64..65u64 {
+        if buckets[b].len() <= 1 { continue }
+        buckets[b].sort_by(|a: (u64, u64, u8, u64), c: (u64, u64, u8, u64)| -> Ordering {
+            let (_, au, ah, af) = a
+            let (_, cu, ch, cf) = c
+            if au != cu { if au > cu { Ordering.Less } else { Ordering.Greater } }
+            else if ah != ch { if ah > ch { Ordering.Less } else { Ordering.Greater } }
+            else if af != cf { if af > cf { Ordering.Less } else { Ordering.Greater } }
+            else { Ordering.Equal }
+        })
+    }
+    let keep: Vec<bool> = Vec.filled(n, false)
+    let q = keep_cap / 4
+    let kept_count: u64 = 0
+    for (max_age, limit) in [(0u64, q), (8u64, q * 2), (64u64, q * 3), (std.u64.MAX, keep_cap)] {
+        if kept_count >= keep_cap { break }
+        kept_count = unview_prune_band(w.gen_pool, w.gen_fid_slot, buckets, w.gen_epoch, max_age, limit, mut keep, kept_count)
+    }
+    let new_pool: Vec<UnviewGenSlot> = Vec.with_capacity(kept_count)
+    let new_ids: Map<UnviewFrameKey, u64> = Map.new()
+    let new_fid_slot: Map<u64, u64> = Map.new()
+    for i in 0..n {
+        if !keep[i] { continue }
+        let new_si = new_pool.len()
+        let fid = w.gen_pool[i].fid
+        let rk = w.gen_pool[i].key.row_key
+        let args1 = w.gen_pool[i].key.args.clone()
+        let args2 = w.gen_pool[i].key.args.clone()
+        let val = w.gen_pool[i].val
+        let last_epoch = w.gen_pool[i].last_epoch
+        let last_use = w.gen_pool[i].last_use
+        new_ids.insert(UnviewFrameKey { row_key: rk, args: move args1 }, new_si)
+        new_fid_slot.insert(fid, new_si)
+        new_pool.push(UnviewGenSlot { fid, key: UnviewFrameKey { row_key: rk, args: move args2 }, val, last_epoch, last_use })
+    }
+    w.gen_pool = move new_pool
+    w.gen_frame_ids = move new_ids
+    w.gen_fid_slot = move new_fid_slot
+    w.gen_epoch += 1
+    for k in 1..w.frames.len() {
+        w.frames[k].gen_slot = Option.None
+    }
+}
+
+priv fn unview_sig_at(sigs: blood.Sigs, own: Option<blood.Sig>, row: Option<u32>) -> Option<view blood.Sig> from { sigs, own } {
+    match row {
+        .Some(r) => if r.to_u64() < sigs.sig_count() { .Some(sigs.sig_view(r.to_u64())) } else { .None }
+        .None => match own { .Some(sig) => .Some(sig), .None => .None }
+    }
+}
+
+priv fn unview_frame_node(types: blood.Types, sigs: blood.Sigs, own: Option<blood.Sig>, frames: Vec<UnviewFrame>, fi: u64, idx: u64) -> Option<view blood.TyNode> from { types, sigs, own } {
+    if fi == 0 {
+        types.nodes.get_view(idx)
+    } else {
+        let .Some(sig) = unview_sig_at(sigs, own, frames[fi].row) else { return .None }
+        sig.types.nodes.get_view(idx)
+    }
+}
+
+priv fn unview_param_index_at(sigs: blood.Sigs, own: Option<blood.Sig>, row: Option<u32>, idx: u64) -> Option<u32> {
+    let .Some(sig) = unview_sig_at(sigs, own, row) else { return .None }
+    let .Some(node) = sig.types.nodes.get_view(idx) else { return .None }
+    if node is blood.TyNode.Param { index } { .Some(index) } else { .None }
+}
+
+priv fn unview_frame_arg_count(types: blood.Types, sigs: blood.Sigs, own: Option<blood.Sig>, frames: Vec<UnviewFrame>, fi: u64) -> u64 {
+    let .Some(at) = frames[fi].args_ty else { return 0 }
+    let .Some(node) = unview_frame_node(types, sigs, own, frames, frames[fi].parent, blood.Ordinal.index(at)) else { return 0 }
+    if node is blood.TyNode.Named { args, .. } { args.len() } else { 0 }
+}
+
+/// Slot index in `gen_pool` for generic frame `fi` (`w.frames[fi].generic == true`) in the current
+/// `gen_epoch`. When `allow_insert` is `false` (entry probes), never allocates map storage, interns
+/// frames, or prunes generic memo state.
+priv fn unview_gen_frame_slot(types: blood.Types, sigs: blood.Sigs, own: Option<blood.Sig>, mut w: UnviewWalk, fi: u64, allow_insert: bool) -> Option<u64> {
+    if w.frames[fi].gen_slot is Option.Some(si) { return Option.Some(si) }
+    if !allow_insert && w.gen_frame_ids.is_empty() { return Option.None }
+    loop {
+        let count = unview_frame_arg_count(types, sigs, own, w.frames, fi)
+        if count == 0 { return Option.None }
+        let row_key: u64 = match w.frames[fi].row { Option.Some(r) => r.to_u64() + 1, Option.None => 0 }
+        let resolved: Vec<UnviewArg> = Vec.with_capacity(count)
+        let parent0 = w.frames[fi].parent
+        let start_epoch = w.gen_epoch
+        let ok = true
+        for pi in 0..count {
+            let Option.Some(start_ty) = unview_param_arg(types, sigs, own, w.frames, fi, pi) else { ok = false; break }
+            let cur_fi = parent0
+            let cur_ty = start_ty
+            let hops: u64 = 1
+            loop {
+                if cur_fi == 0 { break }
+                let cidx = blood.Ordinal.index(cur_ty)
+                let Option.Some(next_pi) = unview_param_index_at(sigs, own, w.frames[cur_fi].row, cidx) else { break }
+                let Option.Some(next_ty) = unview_param_arg(types, sigs, own, w.frames, cur_fi, next_pi.to_u64()) else { break }
+                cur_fi = w.frames[cur_fi].parent
+                cur_ty = next_ty
+                if hops < UNVIEW_MAX_DEPTH { hops += 1 }
+            }
+            let is_gen = w.frames[cur_fi].generic
+            let fid: u64 = if is_gen {
+                let Option.Some(psi) = unview_gen_frame_slot(types, sigs, own, mut w, cur_fi, allow_insert) else { ok = false; break }
+                w.gen_pool[psi].fid
+            } else {
+                unview_mono_frame_id(w.frames, cur_fi)
+            }
+            if w.gen_epoch != start_epoch { ok = false; break }
+            resolved.push(UnviewArg { is_gen, frame_id: fid, ty_idx: blood.Ordinal.index(cur_ty), hops: hops.to_u8() })
+        }
+        if !ok {
+            if allow_insert && w.gen_epoch != start_epoch { continue }
+            return Option.None
+        }
+        let fk = UnviewFrameKey { row_key, args: resolved }
+        if w.gen_frame_ids.get_cloned(fk) is Option.Some(existing) {
+            w.frames[fi].gen_slot = Option.Some(existing)
+            return Option.Some(existing)
+        }
+        if !allow_insert { return Option.None }
+        if w.gen_pool.len() >= UNVIEW_MEMO_CAP {
+            unview_prune_gen_memo(mut w)
+            continue
+        }
+        let fid = w.next_gen_id
+        w.next_gen_id += 1
+        let si = w.gen_pool.len()
+        let fk_copy = UnviewFrameKey { row_key: fk.row_key, args: fk.args.clone() }
+        w.gen_frame_ids.insert(move fk, si)
+        w.gen_fid_slot.insert(fid, si)
+        let tick = unview_next_tick(mut w)
+        w.gen_pool.push(UnviewGenSlot { fid, key: move fk_copy, val: Option.None, last_epoch: w.gen_epoch, last_use: tick })
+        w.frames[fi].gen_slot = Option.Some(si)
+        return Option.Some(si)
+    }
+}
+
+/// Whether the subject's own rigid parameter `index` carries a marker bound implying `std.Copy`.
+priv fn unview_param_copy(sigs: blood.Sigs, own: Option<blood.Sig>, index: u32) -> bool {
+    let Option.Some(sig) = own else { return false }
+    if index.to_u64() >= sig.generics.len() { return false }
+    for b in sig.generics[index.to_u64()].bounds {
+        if b.args.len() != 0 { continue }
+        let m_opt: Option<blood.MarkerTrait> = if b.target.slots.len() == 0 {
+            blood.marker_trait_sig(sig)
+        } else if blood.row_at(sigs, b.target) is Option.Some(r) {
+            blood.marker_trait_sig(sigs.sig_view(r.to_u64()))
+        } else { Option.None }
+        if m_opt is Option.Some(m) && m.implies(blood.MarkerTrait.Copy) { break true }
+    } else { false }
+}
+
+priv fn unview_param_arg(types: blood.Types, sigs: blood.Sigs, own: Option<blood.Sig>, frames: Vec<UnviewFrame>, fi: u64, p_idx: u64) -> Option<blood.TyId> {
+    let .Some(at) = frames[fi].args_ty else { return .None }
+    let .Some(node) = unview_frame_node(types, sigs, own, frames, frames[fi].parent, blood.Ordinal.index(at)) else { return .None }
+    if node is blood.TyNode.Named { args, .. } { args.get_cloned(p_idx) } else { .None }
+}
+
+priv fn unview_fields_ok(types: blood.Types, sigs: blood.Sigs, own: Option<blood.Sig>, mut w: UnviewWalk, fi: u64, fields: Vec<blood.SigField>, depth: u64) -> bool {
+    for f in fields {
+        if !unview_bits_walk(types, sigs, own, mut w, fi, f.ty, depth) { break false }
+    } else { true }
+}
+
+priv fn unview_sig_ok(types: blood.Types, sigs: blood.Sigs, own: Option<blood.Sig>, mut w: UnviewWalk, next_fi: u64, sig: blood.Sig, depth: u64) -> bool {
+    if w.frames[next_fi].row is .Some(row) && sigs.shell(row.to_u64()) is .Some(facts) {
+        return !facts.has(blood.SHELL_NOT_IMPLICIT) && unview_check_height(mut w, depth, facts.height().to_u64())
+    }
+    match sig.node {
+        blood.SigNode.Struct { fields, ownership, .. } => {
+            if !(ownership is blood.DeclOwnership.Copy) { false }
+            else { unview_fields_ok(types, sigs, own, mut w, next_fi, fields, depth + 1) }
+        }
+        blood.SigNode.Enum { variants, ownership, .. } => {
+            if !(ownership is blood.DeclOwnership.Copy) { false }
+            else {
+                for v in variants {
+                    if !unview_fields_ok(types, sigs, own, mut w, next_fi, v.fields, depth + 1) { break false }
+                } else { true }
+            }
+        }
+        blood.SigNode.Refined { base, .. } => unview_bits_walk(types, sigs, own, mut w, next_fi, base, depth + 1)
+        _ => false
+    }
+}
+
+priv fn unview_nominal_ok(types: blood.Types, sigs: blood.Sigs, own: Option<blood.Sig>, mut w: UnviewWalk, fi: u64, slot: blood.SlotPath, args_len: u64, args_ty: Option<blood.TyId>, depth: u64) -> bool {
+    if depth >= UNVIEW_MAX_DEPTH || slot.forwarded { return false }
+    let full = sig_prefix_path(w.frames[fi].path, slot)
+    let row: Option<u32> = if full.slots.len() == 0 {
+        if own is Option.None { return false }
+        Option.None
+    } else {
+        let Option.Some(r) = blood.row_at(sigs, full) else { return false }
+        Option.Some(r)
+    }
+    let .Some(row_sig) = unview_sig_at(sigs, own, row) else { return false }
+    let generics_len = row_sig.generics.len()
+    if args_len != generics_len { return false }
+    let track = args_len == 0
+    let key: u64 = match row { Option.Some(r) => r.to_u64() + 1, Option.None => 0 }
+    if track {
+        if w.active.contains(key) { return false }
+        if w.steps > UNVIEW_INLINE_STEPS && !w.nom_ok.is_empty() && w.nom_ok.get_cloned(key) is Option.Some(h) {
+            return unview_check_pinned_hit(mut w, depth, h)
+        }
+        w.active.push(key)
+    }
+    let next_fi = w.frames.len()
+    w.frames.push(UnviewFrame { path: full, row, args_ty, parent: fi, generic: !track })
+    if !track && w.steps > UNVIEW_INLINE_STEPS && !w.gen_pool.is_empty() {
+        if unview_gen_frame_slot(types, sigs, own, mut w, next_fi, false) is Option.Some(si) {
+            if w.gen_pool[si].val is Option.Some(v) {
+                let tick = unview_next_tick(mut w)
+                w.gen_pool[si].last_epoch = w.gen_epoch
+                w.gen_pool[si].last_use = tick
+                w.frames.truncate(next_fi)
+                return unview_check_hit(mut w, depth, v)
+            }
+        }
+    }
+    let saved = w.peak
+    let saved_work = w.work
+    w.peak = depth
+    w.work = 1
+    let ok = match row {
+        Option.Some(r) => unview_sig_ok(types, sigs, own, mut w, next_fi, sigs.sig_view(r.to_u64()), depth)
+        Option.None => match own {
+            Option.Some(s) => unview_sig_ok(types, sigs, own, mut w, next_fi, s, depth)
+            Option.None => false
+        }
+    }
+    if !ok {
+        w.frames.truncate(next_fi)
+        if track { let n = w.active.len(); w.active.truncate(n - 1) }
+        return false
+    }
+    let sub_peak = w.peak
+    let sub_work = w.work
+    if saved > w.peak { w.peak = saved }
+    w.work = unview_sat_add(saved_work, sub_work)
+    if w.steps > UNVIEW_INLINE_STEPS {
+        let h = (sub_peak - depth).to_u8()
+        if track {
+            w.nom_ok.insert(key, h)
+        } else if unview_gen_frame_slot(types, sigs, own, mut w, next_fi, true) is Option.Some(si) {
+            let tick = unview_next_tick(mut w)
+            w.gen_pool[si].val = Option.Some(UnviewMemoVal { height: h, work: sub_work })
+            w.gen_pool[si].last_epoch = w.gen_epoch
+            w.gen_pool[si].last_use = tick
+        }
+    }
+    w.frames.truncate(next_fi)
+    if track { let n = w.active.len(); w.active.truncate(n - 1) }
+    true
+}
+
+priv fn unview_node_walk(types: blood.Types, sigs: blood.Sigs, own: Option<blood.Sig>, mut w: UnviewWalk, fi: u64, t: blood.TyId, node: blood.TyNode, depth: u64) -> bool {
+    match node {
+        blood.TyNode.Int | blood.TyNode.Float | blood.TyNode.Bool | blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Fn | blood.TyNode.View | blood.TyNode.Slice => true
+        blood.TyNode.Array { elem, .. } => unview_bits_walk(types, sigs, own, mut w, fi, elem, depth + 1)
+        blood.TyNode.Simd { lane, .. } => unview_bits_walk(types, sigs, own, mut w, fi, lane, depth + 1)
+        blood.TyNode.Tuple { items } => for it in items {
+            if !unview_bits_walk(types, sigs, own, mut w, fi, it, depth + 1) { break false }
+        } else { true }
+        blood.TyNode.Param { index } => if fi == 0 {
+            unview_param_copy(sigs, own, index)
+        } else {
+            let Option.Some(arg) = unview_param_arg(types, sigs, own, w.frames, fi, index.to_u64()) else { return false }
+            let parent = w.frames[fi].parent
+            unview_bits_walk(types, sigs, own, mut w, parent, arg, depth + 1)
+        }
+        blood.TyNode.Named { slot, args } => unview_nominal_ok(types, sigs, own, mut w, fi, slot, args.len(), Option.Some(t), depth)
+        blood.TyNode.Variant { slot, .. } => unview_nominal_ok(types, sigs, own, mut w, fi, slot, 0, Option.None, depth)
+        _ => false
+    }
+}
+
+priv fn unview_bits_node(types: blood.Types, sigs: blood.Sigs, own: Option<blood.Sig>, mut w: UnviewWalk, fi: u64, t: blood.TyId, idx: u64, node: blood.TyNode, depth: u64) -> bool {
+    // Short-circuit childless leaves and unsupported variants before touching any memo map.
+    match node {
+        blood.TyNode.Int | blood.TyNode.Float | blood.TyNode.Bool | blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Fn | blood.TyNode.View | blood.TyNode.Slice => {
+            unview_note_peak(mut w, depth)
+            w.work = unview_sat_add(w.work, 1)
+            return true
+        }
+        blood.TyNode.Param { index } => if fi == 0 {
+            let ok = unview_param_copy(sigs, own, index)
+            if ok { unview_note_peak(mut w, depth); w.work = unview_sat_add(w.work, 1) }
+            return ok
+        }
+        blood.TyNode.Array | blood.TyNode.Simd | blood.TyNode.Tuple | blood.TyNode.Named | blood.TyNode.Variant => {}
+        _ => return false
+    }
+    let is_gen = w.frames[fi].generic
+    if w.steps > UNVIEW_INLINE_STEPS {
+        let hit: Option<u8> = if is_gen {
+            if !w.frames[fi].local_ok.is_empty() { w.frames[fi].local_ok.get_cloned(idx) } else { Option.None }
+        } else if !w.mono_ok.is_empty() {
+            w.mono_ok.get_cloned(UnviewNodeKey { frame_id: unview_mono_frame_id(w.frames, fi), ty_idx: idx })
+        } else {
+            Option.None
+        }
+        if hit is Option.Some(h) {
+            return unview_check_pinned_hit(mut w, depth, h)
+        }
+    }
+    let saved = w.peak
+    let saved_work = w.work
+    w.peak = depth
+    w.work = 1
+    if !unview_node_walk(types, sigs, own, mut w, fi, t, node, depth) { return false }
+    let sub_peak = w.peak
+    let sub_work = w.work
+    if saved > w.peak { w.peak = saved }
+    w.work = unview_sat_add(saved_work, sub_work)
+    if w.steps > UNVIEW_INLINE_STEPS {
+        let h = (sub_peak - depth).to_u8()
+        if is_gen {
+            w.frames[fi].local_ok.insert(idx, h)
+        } else {
+            w.mono_ok.insert(UnviewNodeKey { frame_id: unview_mono_frame_id(w.frames, fi), ty_idx: idx }, h)
+        }
+    }
+    true
+}
+
+priv fn unview_bits_walk(types: blood.Types, sigs: blood.Sigs, own: Option<blood.Sig>, mut w: UnviewWalk, fi: u64, t: blood.TyId, depth: u64) -> bool {
+    if depth >= UNVIEW_MAX_DEPTH { return false }
+    let idx = blood.Ordinal.index(t)
+    w.steps += 1
+    let .Some(node) = unview_frame_node(types, sigs, own, w.frames, fi, idx) else { return false }
+    unview_bits_node(types, sigs, own, mut w, fi, t, idx, node, depth)
+}
+
+/// Whether a `view ... want` value may implicitly collapse to `want` without `.to_owned()`:
+/// free and safe only for `str` (a `cap == 0` slice), another `view` (copying a borrow), and
+/// bitwise `copy` (`Bits`) types. Single source of truth shared by `view_unview_allowed`
+/// (`stage/body.blood`) and `CfgBuilder.coerce_temp` (`emit/types.blood`).
+priv fn unview_allowed(types: blood.Types, sigs: blood.Sigs, own: Option<blood.Sig>, want: blood.TyId) -> bool {
+    let i = blood.Ordinal.index(want)
+    if i >= types.nodes.len() { return false }
+    match types.nodes[i] {
+        blood.TyNode.Str | blood.TyNode.View | blood.TyNode.Int | blood.TyNode.Float | blood.TyNode.Bool | blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Fn | blood.TyNode.Slice => return true
+        blood.TyNode.Buf | blood.TyNode.Mut | blood.TyNode.Closure | blood.TyNode.Infer => return false
+        blood.TyNode.Param { index } => return unview_param_copy(sigs, own, index)
+        _ => ()
+    }
+    let w = UnviewWalk { frames: [UnviewFrame { path: blood.SlotPath { slots: [] }, row: Option.None, args_ty: Option.None, parent: 0 }], active: [] }
+    unview_node_walk(types, sigs, own, mut w, 0, want, types.nodes[i], 0)
+}
+
+/// Read `temp` through its `depth` `view` layers as a `want`; the caller has checked the unview is allowed.
+priv fn emit_peel_view_temp(mut b: CfgBuilder, temp: blood.cfg.TempId, depth: u64, want: blood.TyId) -> blood.cfg.TempId fails { blood.Unsupported } {
+    let want_at = blood.Ordinal.index(want)
+    if want_at >= b.g.types.nodes.len() { fail emit_malformed() }
+    let is_str = b.g.types.nodes[want_at] is blood.TyNode.Str
+    let cur = temp
+    for step in 0..depth {
+        let cur_ty = b.g.temp_ty(cur)
+        let cur_at = blood.Ordinal.index(cur_ty)
+        if cur_at >= b.g.types.nodes.len() { fail emit_malformed() }
+        let blood.TyNode.View { elem } = b.g.types.nodes[cur_at] else { fail emit_malformed() }
+        let target = if step + 1 == depth { want } else { elem }
+        if step + 1 == depth && is_str {
+            cur = b.intrinsic(target, blood.intrinsics.IntrinsicId.StrFromUtf8Unchecked, [blood.cfg.Arg.Temp { temp: cur }], [])?
+        } else {
+            let base = b.root(blood.cfg.Root.Temp { temp: cur }, cur_ty)
+            let place = b.step(base, blood.cfg.Step.Deref, target)
+            cur = b.read(place, blood.cfg.Use.Copy)?
+        }
+    }
+    cur
+}
+
+pub fn CfgBuilder.coerce_temp(mut b: CfgBuilder, env: blood.Sigs, temp: blood.cfg.TempId, want: blood.TyId) -> blood.cfg.TempId fails { blood.Unsupported } {
+    let got = b.g.temp_ty(temp)
+    if emit_same_ty(b.g.types, env, got, want) || b.g.types.nodes[blood.Ordinal.index(got)] is blood.TyNode.Never { return temp }
+    if emit_peel_views_to(b.g.types, env, got, want) is Option.Some(depth) {
+        if !unview_allowed(b.g.types, env, b.own, want) { fail emit_malformed() }
+        return emit_peel_view_temp(mut b, temp, depth, want)?
+    }
+    emit_lend_temp(mut b, env, temp, got, want)?
+}
+
+/// After exact reads and dereferences, a view can only come from lending its element once.
+priv fn emit_lend_temp(mut b: CfgBuilder, env: blood.Sigs, temp: blood.cfg.TempId, got: blood.TyId, want: blood.TyId) -> blood.cfg.TempId fails { blood.Unsupported } {
+    let i = blood.Ordinal.index(want)
+    if i >= b.g.types.nodes.len() { fail emit_malformed() }
+    let blood.TyNode.View { elem } = b.g.types.nodes[i] else { return temp }
+    if ty_is_never(b.g.types, got) { return temp }
+    if !emit_same_ty(b.g.types, env, got, elem) { fail emit_malformed() }
+    b.spill_lend(temp, got, want)?
+}
+pub fn CfgBuilder.materialize(mut b: CfgBuilder, env: blood.Sigs, value: ExprVal, want: blood.TyId) -> blood.cfg.TempId fails { blood.Unsupported } {
+    match value {
+        ExprVal.Temp { temp } => b.coerce_temp(env, temp, want)?
+        ExprVal.Dead => fail emit_malformed()
+    }
+}
+pub fn CfgBuilder.reserve(mut b: CfgBuilder, place: blood.cfg.PlaceId, how: blood.cfg.Use, eager: bool) -> blood.cfg.Arg fails { blood.Unsupported } {
+    let site = b.next_use(place, how)
+    if eager {
+        let ty = b.g.place_view(place).ty
+        let dst = b.temp(ty)
+        let _ = b.emit(blood.cfg.Op.Read { dst, site })?
+    }
+    blood.cfg.Arg.Site { site }
+}
+/// Acquisition remains on the Read; only sites not yet acquired are attached to activation.
+pub fn CfgBuilder.activate(mut b: CfgBuilder, move op: blood.cfg.Op, sites: Vec<blood.cfg.UseId>) -> blood.cfg.OpId fails { blood.Unsupported } {
+    let id = b.emit(move op)?
+    for site in sites {
+        let ui = blood.Ordinal.index(site)
+        let acquired = blood.Ordinal.index(b.uses[ui].op) < blood.Ordinal.index(id) &&
+            b.g.op_view(b.uses[ui].op) is blood.cfg.Op.Read { site: read_site } && read_site == site
+        if !acquired { b.uses[ui].op = id }
+    }
+    id
+}
+pub fn CfgBuilder.reservation_exit(mut b: CfgBuilder, bb: blood.cfg.BlockId, site: blood.cfg.UseId) fails { blood.Unsupported } {
+    if !(b.blocks[blood.Ordinal.index(bb)].term is blood.cfg.Term.Goto) { fail emit_malformed() }
+    let ty = b.g.place_view(b.uses[blood.Ordinal.index(site)].place).ty
+    let dst = b.temp(ty)
+    let _ = b.op_before_restore(bb, b.span, blood.cfg.Op.Read { dst, site })?
+}
+
+priv fn emit_ty_at(map: Vec<blood.TyId>, t: blood.TyId) -> blood.TyId { if blood.Ordinal.index(t) < map.len() { map[blood.Ordinal.index(t)] } else { t } }
+/// A type node with every type it names moved through `map`.
+priv fn emit_retype_node(map: Vec<blood.TyId>, move node: blood.TyNode) -> blood.TyNode {
+    match move node {
+        blood.TyNode.Named { slot, args } => {
+            for arg in mut args { arg = emit_ty_at(map, arg) }
+            blood.TyNode.Named { slot, args }
+        }
+        blood.TyNode.Slice { elem } => blood.TyNode.Slice { elem: emit_ty_at(map, elem) }
+        blood.TyNode.Array { len, elem } => blood.TyNode.Array { len, elem: emit_ty_at(map, elem) }
+        blood.TyNode.Tuple { items } => {
+            for item in mut items { item = emit_ty_at(map, item) }
+            blood.TyNode.Tuple { items }
+        }
+        blood.TyNode.Simd { lane, width } => blood.TyNode.Simd { lane: emit_ty_at(map, lane), width }
+        blood.TyNode.Buf { elem } => blood.TyNode.Buf { elem: emit_ty_at(map, elem) }
+        blood.TyNode.Fn { params, ret } => {
+            for param in mut params { param.ty = emit_ty_at(map, param.ty) }
+            blood.TyNode.Fn { params, ret: emit_ty_at(map, ret) }
+        }
+        blood.TyNode.Closure { params, ret, forwards_fails } => {
+            for param in mut params { param.ty = emit_ty_at(map, param.ty) }
+            blood.TyNode.Closure { params, ret: emit_ty_at(map, ret), forwards_fails }
+        }
+        blood.TyNode.View { elem } => blood.TyNode.View { elem: emit_ty_at(map, elem) }
+        blood.TyNode.Mut { elem } => blood.TyNode.Mut { elem: emit_ty_at(map, elem) }
+        other => other
+    }
+}
+priv fn emit_node_has_open(node: blood.TyNode, limit: u64, is_open: Vec<bool>) -> bool {
+    if node is blood.TyNode.Infer { return true }
+    let cj: u64 = 0
+    while blood.ty_child_at(node, cj) is .Some(c) {
+        let k = blood.Ordinal.index(c)
+        if k < limit && is_open[k] { return true }
+        cj += 1
+    }
+    false
+}
+/// `g`'s table without its open types (`open`, then any node over one): each closed type keeps
+/// its order, a settled variable reads as its answer (`answer`, by old id), and an open type
+/// nothing settled is dropped (a reference to it no longer validates). Closure bodies share the
+/// table they were finished with, so each takes the same one.
+priv fn emit_drop_open(mut g: blood.cfg.Cfg, open: Vec<bool>, answer: Vec<Option<blood.TyId>>) {
+    let old_nodes = std.mem.take(mut g.types.nodes)
+    let n = old_nodes.len()
+    let lost: blood.TyId = blood.Ordinal.of(std.u32.MAX.to_u64())
+    let map: Vec<blood.TyId> = Vec.with_capacity(n)
+    let is_open: Vec<bool> = Vec.with_capacity(n)
+    let kept = blood.Types { nodes: Vec.with_capacity(n) }
+    for i in 0..n {
+        let o = if i < open.len() { open[i] } else { emit_node_has_open(old_nodes[i], i, is_open) }
+        is_open.push(o)
+        if o { map.push(lost) } else {
+            map.push(blood.Ordinal.of(kept.nodes.len()))
+            let node = std.mem.replace<blood.TyNode>(mut old_nodes[i], blood.TyNode.Unit)
+            kept.nodes.push(emit_retype_node(map, move node))
+        }
+    }
+    for i in 0..answer.len() {
+        if i < n && answer[i] is Option.Some(a) && blood.Ordinal.index(a) < n && !is_open[blood.Ordinal.index(a)] { map[i] = map[blood.Ordinal.index(a)] }
+    }
+    emit_retype_graph_in(mut g, map)
+    emit_set_types(mut g, move kept)
+}
+
+priv fn emit_set_types(mut g: blood.cfg.Cfg, move types: blood.Types) {
+    if g.closures.rows.len() != 0 {
+        let crows = blood.Column.take_rows(mut g.closures)
+        for crow in mut crows { emit_set_types(mut crow.body, types.clone()) }
+        g.closures = blood.Column.from_rows(move crows)
+    }
+    g.types = move types
+}
+
+/// Moves the types `g` names through `map`: its return, the type arguments its evidence was
+/// chosen at, temps, locals, places, ops, and closure bodies. Type table nodes are retyped by
+/// `emit_drop_open` through `emit_retype_node`, not here.
+priv fn emit_retype_graph_in(mut g: blood.cfg.Cfg, map: Vec<blood.TyId>) {
+    let any_changed = for i in 0..map.len() { if blood.Ordinal.index(map[i]) != i { break true } } else { false }
+    if !any_changed { return }
+    g.header.ret = emit_ty_at(map, g.header.ret)
+    for i in 0..g.evidence.len() {
+        if g.evidence[i] is blood.Evidence.Impl { args, .. } && args.len() != 0 {
+            let prev = std.mem.replace<blood.Evidence>(mut g.evidence[i], blood.Evidence.Bound { param: 0, bound: 0 })
+            g.evidence[i] = match move prev {
+                blood.Evidence.Impl { slot, args: eargs, inner } => {
+                    for earg in mut eargs { earg = emit_ty_at(map, earg) }
+                    blood.Evidence.Impl { slot, args: eargs, inner }
+                }
+                other => other
+            }
+        }
+    }
+    if g.temps.rows.len() != 0 {
+        let trows = blood.Column.take_rows(mut g.temps)
+        for trow in mut trows { trow = emit_ty_at(map, trow) }
+        g.temps = blood.Column.from_rows(move trows)
+    }
+    if g.locals.rows.len() != 0 {
+        let lrows = blood.Column.take_rows(mut g.locals)
+        for lrow in mut lrows { lrow.ty = emit_ty_at(map, lrow.ty) }
+        g.locals = blood.Column.from_rows(move lrows)
+    }
+    if g.places.rows.len() != 0 {
+        let prows = blood.Column.take_rows(mut g.places)
+        for prow in mut prows { prow.ty = emit_ty_at(map, prow.ty) }
+        g.places = blood.Column.from_rows(move prows)
+    }
+    if g.ops.rows.len() != 0 {
+        let orows = blood.Column.take_rows(mut g.ops)
+        for i in 0..orows.len() {
+            let needs_op = match orows[i] {
+                blood.cfg.Op.Call { type_args, .. } => type_args.len() != 0
+                blood.cfg.Op.Intrinsic { type_args, .. } => type_args.len() != 0
+                _ => false
+            }
+            if needs_op {
+                let prev = std.mem.replace<blood.cfg.Op>(mut orows[i], blood.cfg.Op.Enter { arena: blood.Ordinal.of(0) })
+                orows[i] = match move prev {
+                    blood.cfg.Op.Call { dst, callee, args, type_args, evidence, conventions } => {
+                        for type_arg in mut type_args { type_arg = emit_ty_at(map, type_arg) }
+                        blood.cfg.Op.Call { dst, callee, args, type_args, evidence, conventions }
+                    }
+                    blood.cfg.Op.Intrinsic { dst, row, args, type_args } => {
+                        for type_arg in mut type_args { type_arg = emit_ty_at(map, type_arg) }
+                        blood.cfg.Op.Intrinsic { dst, row, args, type_args }
+                    }
+                    other => other
+                }
+            }
+        }
+        g.ops = blood.Column.from_rows(move orows)
+    }
+    if g.closures.rows.len() != 0 {
+        let crows = blood.Column.take_rows(mut g.closures)
+        for crow in mut crows {
+            crow.ret = emit_ty_at(map, crow.ret)
+            emit_retype_graph_in(mut crow.body, map)
+        }
+        g.closures = blood.Column.from_rows(move crows)
+    }
+}

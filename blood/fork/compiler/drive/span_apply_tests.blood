@@ -1,0 +1,815 @@
+/// Tests for the confined multi-file checkout applier in `compiler/drive/span_apply.blood`.
+namespace blood.drive
+
+/// Fault injected on a matching `FileReplaceHook` attempt.
+@derive(Copy)
+priv enum ReplaceFaultMode {
+    Pass
+    FailBefore
+    FailAfter
+}
+
+/// One-shot filesystem mutation executed during `FileReplaceHook.before_publish`.
+priv enum BeforeEffect {
+    SwapFile { path: str, text: str }
+    SwapSymlink { path: str, target: str }
+    SwapFifo { path: str }
+    Remove { path: str }
+}
+
+priv struct ReplaceFaultState {
+    priv target: str = ""
+    priv calls: u64 = 0
+    priv first: ReplaceFaultMode = .Pass
+    priv rest: ReplaceFaultMode = .Pass
+    priv active: ReplaceFaultMode = .Pass
+    priv overwrite: Option<str> = .None
+    priv trigger: str = ""
+    priv effects: Vec<BeforeEffect> = []
+}
+
+priv struct BeforeDecision {
+    priv step: HookStep
+    priv overwrite: Option<str>
+    priv effects: Vec<BeforeEffect>
+}
+
+priv struct AfterDecision {
+    priv step: HookStep
+    priv overwrite: Option<str>
+}
+
+/// Shared fault controller driving `FileReplaceHook` in `span_apply_tests` and `prepare_readonly_tests`.
+priv shareable service ReplaceFaultGate {
+    fn arm(target: str, first: ReplaceFaultMode, rest: ReplaceFaultMode, overwrite: Option<str>)
+    fn arm_before(trigger: str, effects: Vec<BeforeEffect>)
+    fn take_before(full: str) -> BeforeDecision
+    fn take_after(full: str) -> AfterDecision
+    fn calls() -> u64
+}
+
+priv layer ReplaceFaultStore(): ReplaceFaultGate {
+    let state: std.sync.Shared<std.sync.Mutex<ReplaceFaultState>> =
+        std.sync.Shared.new_mutex(ReplaceFaultState {})
+
+    fn arm(target: str, first: ReplaceFaultMode, rest: ReplaceFaultMode, overwrite: Option<str>) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.target = target.clone()
+            s.calls = 0
+            s.first = first
+            s.rest = rest
+            s.active = .Pass
+            s.overwrite = overwrite.clone()
+            s.trigger = ""
+            s.effects = []
+        })
+    }
+
+    fn arm_before(trigger: str, effects: Vec<BeforeEffect>) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.trigger = trigger.clone()
+            s.effects = effects.clone()
+        })
+    }
+
+    fn take_before(full: str) -> BeforeDecision {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            let effects: Vec<BeforeEffect> = if full == s.trigger && s.effects.len() > 0 {
+                let pending = s.effects.clone()
+                s.effects = []
+                pending
+            } else {
+                []
+            }
+            if full != s.target {
+                return BeforeDecision { step: .Continue, overwrite: .None, effects }
+            }
+            s.calls += 1
+            let mode = if s.calls == 1 { s.first } else { s.rest }
+            s.active = mode
+            match mode {
+                .FailBefore => BeforeDecision {
+                    step: .Fail,
+                    overwrite: s.overwrite.clone(),
+                    effects,
+                }
+                .Pass | .FailAfter => BeforeDecision {
+                    step: .Continue,
+                    overwrite: .None,
+                    effects,
+                }
+            }
+        })
+    }
+
+    fn take_after(full: str) -> AfterDecision {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            if full != s.target {
+                return AfterDecision { step: .Continue, overwrite: .None }
+            }
+            let mode = s.active
+            s.active = .Pass
+            match mode {
+                .FailAfter => AfterDecision { step: .Fail, overwrite: s.overwrite.clone() }
+                .Pass | .FailBefore => AfterDecision { step: .Continue, overwrite: .None }
+            }
+        })
+    }
+
+    fn calls() -> u64 {
+        std.sync.Shared.with_mutex(state, { mut s => s.calls })
+    }
+}
+
+priv fn atomic_swap_file(path: str, text: str) needs { std.sys.Fs } {
+    let tmp = "${path}.ext-swap.tmp"
+    let _ = try std.sys.Fs.write(tmp, std.bytes.of_str(text))
+    let _ = try std.sys.Fs.rename(tmp, path)
+}
+
+priv fn apply_before_effects(effects: Vec<BeforeEffect>) needs { std.os.Libc, std.sys.Fs } {
+    for eff in effects {
+        match eff {
+            .SwapFile { path, text } => atomic_swap_file(path, text)
+            .Remove { path } => { let _ = try std.sys.Fs.remove(path) }
+            .SwapSymlink { path, target } => {
+                if std.os.target_os() < 2 {
+                    let _ = try std.sys.Fs.remove(path)
+                    provide { B2bPosixLink } {
+                        let _ = try B2bPosixLink.symlink(target, path)
+                    }
+                }
+            }
+            .SwapFifo { path } => {
+                if std.os.target_os() < 2 {
+                    let _ = try std.sys.Fs.remove(path)
+                    provide { B2bPosixLink } {
+                        let _ = try B2bPosixLink.mkfifo(path, 438)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Test-only `FileReplaceHook` that runs queued external mutations in the test layer itself so
+/// production code never writes hook-supplied bytes.
+priv layer ReplaceFaultHook: FileReplaceHook needs {
+    ReplaceFaultGate, std.os.Libc, std.sys.Fs
+} {
+    fn before_publish(full: str) -> HookStep {
+        let dec = ReplaceFaultGate.take_before(full)
+        apply_before_effects(dec.effects)
+        if dec.overwrite is .Some(text) {
+            atomic_swap_file(full, text)
+        }
+        dec.step
+    }
+
+    fn after_publish(full: str) -> HookStep {
+        let dec = ReplaceFaultGate.take_after(full)
+        if dec.overwrite is .Some(text) {
+            atomic_swap_file(full, text)
+        }
+        dec.step
+    }
+}
+
+priv fn file_inode(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.inode
+}
+
+test "check_edit_path confines edits to normalized non-manifest .blood files" {
+    assert check_edit_path("lib.blood") is .Ok(_)
+    assert check_edit_path("src/nested/mod.blood") is .Ok(_)
+    assert check_edit_path("src/workspace.blood") is .Ok(_)
+    assert check_edit_path("src/target/x.blood") is .Ok(_)
+    assert check_edit_path("target/out.blood") is .Ok(_)
+    assert check_edit_path("COM10.blood") is .Ok(_)
+    assert check_edit_path("console.blood") is .Ok(_)
+    assert check_edit_path("") is .Err(.UnsafePath { .. })
+    assert check_edit_path("/abs/a.blood") is .Err(.UnsafePath { .. })
+    assert check_edit_path("../outside.blood") is .Err(.UnsafePath { .. })
+    assert check_edit_path("src/../a.blood") is .Err(.UnsafePath { .. })
+    assert check_edit_path("./a.blood") is .Err(.UnsafePath { .. })
+    assert check_edit_path("src//a.blood") is .Err(.UnsafePath { .. })
+    assert check_edit_path("src\\a.blood") is .Err(.UnsafePath { .. })
+    assert check_edit_path("C:a.blood") is .Err(.UnsafePath { .. })
+    let nul_path = std.bytes.to_str([97, 0, 46, 98, 108, 111, 111, 100])?
+    assert check_edit_path(nul_path) is .Err(.UnsafePath { .. })
+    // Windows-ambiguous segments (trailing dot/space, ADS colons, reserved device names) are
+    // rejected on every OS before touching the filesystem.
+    for win_bad in [
+        "a.blood.",
+        "a.blood ",
+        "dir./a.blood",
+        "dir /a.blood",
+        "foo:bar.blood",
+        "dir:ads/a.blood",
+        "a.blood:stream",
+        "CON",
+        "CON.blood",
+        "con.blood",
+        "prn.blood",
+        "AUX.blood",
+        "nul.txt.blood",
+        "COM1.blood",
+        "com9.blood",
+        "LPT1.blood",
+        "lpt9.blood",
+        "CON .blood",
+        "con/a.blood",
+        "NUL/a.blood",
+        "COM1.dir/a.blood",
+    ] {
+        assert check_edit_path(win_bad) is .Err(.UnsafePath { .. })
+    }
+    assert check_edit_path(".git/hooks.blood") is .Err(.ForbiddenDir)
+    assert check_edit_path(".GIT/hooks.blood") is .Err(.ForbiddenDir)
+    assert check_edit_path(".github/workflows/ci.blood") is .Err(.ForbiddenDir)
+    assert check_edit_path("sub/.blood/tmp.blood") is .Err(.ForbiddenDir)
+    assert check_edit_path("notes.txt") is .Err(.NotBloodFile)
+    assert check_edit_path(".blood") is .Err(.NotBloodFile)
+    assert check_edit_path(".hidden.blood") is .Err(.NotBloodFile)
+    assert check_edit_path("README") is .Err(.NotBloodFile)
+    assert check_edit_path("src/a.BLOOD") is .Err(.NotBloodFile)
+    assert check_edit_path("src/a.\u{1FA78}") is .Ok(_)
+    assert check_edit_path(".\u{1FA78}") is .Err(.NotBloodFile)
+    assert check_edit_path(".hidden.\u{1FA78}") is .Err(.NotBloodFile)
+    assert check_edit_path("package.blood") is .Err(.ManifestDenied)
+    assert check_edit_path("Package.blood") is .Err(.ManifestDenied)
+    assert check_edit_path("pkg/sub/package.blood") is .Err(.ManifestDenied)
+    assert check_edit_path("workspace.blood") is .Err(.ManifestDenied)
+    assert check_edit_path("WORKSPACE.blood") is .Err(.ManifestDenied)
+}
+
+test "span_apply denies nested workspace manifests and bounds snapshot and reopen reads" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, NoFileReplaceHook } {
+        let root = blood.drive_core.scratch_work_dir("blood-span-apply-test")?
+        defer { run_remove_tree_quiet(root) }
+        std.os.mkdir_all("$root/src")?
+        std.os.mkdir_all("$root/nested")?
+        b2b_put(root, "src/workspace.blood", "namespace demo\n")
+        b2b_put(root, "nested/workspace.blood", "Workspace { members: [] }\n")
+        let disk = blood.drive_core.system_disk()
+
+        assert read_checkout_snapshot(mut disk, root, "src/workspace.blood") is .Ready
+        assert read_checkout_snapshot(
+            mut disk, root, "nested/workspace.blood",
+        ) is .PathDenied { reason: .ManifestDenied }
+        assert read_checkout_snapshot(
+            mut disk, root, "src/workspace.blood", .Some(4),
+        ) is .TooBig
+
+        let denied = commit_file_edits_hooked(mut disk, root, [FileEditPlan {
+            path: "nested/workspace.blood",
+            base: "Workspace { members: [] }\n",
+            next: "Workspace { members: [\".\"] }\n",
+        }], ".blood-rewrite")
+        assert denied is .Aborted { abort: .PathDenied { reason: .ManifestDenied, .. }, .. }
+
+        let stale_big = commit_file_edits_hooked(mut disk, root, [FileEditPlan {
+            path: "src/workspace.blood",
+            base: "short",
+            next: "other",
+        }], ".blood-rewrite")
+        assert stale_big is .Aborted { abort: .Stale { path: "src/workspace.blood" }, .. }
+
+        let mem = blood.drive_core.mem_files()
+        blood.drive_core.disk_replace(mut mem, "src/m.blood", std.bytes.of_str("0123456789"))?
+        assert read_checkout_snapshot(mut mem, "", "src/m.blood", .Some(5)) is .TooBig
+    }
+}
+
+test "commit_file_edits_hooked writes atomically, preserves mode, leaves no temp files, and skips no-ops" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, NoFileReplaceHook } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-span-apply-ok")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let src_a = "fn café() {}\n"
+        let src_b = "fn b() {}\n"
+        let src_t = "fn t() {}\n"
+        b2b_put(root, "src/a.blood", src_a)
+        b2b_put(root, "src/b.blood", src_b)
+        b2b_put(root, "src/target/x.blood", src_t)
+        k2f_chmod("$root/src/a.blood", 488)?
+        let disk = blood.drive_core.system_disk()
+        let .Ready { snap: snap_a } = read_checkout_snapshot(mut disk, root, "src/a.blood") else {
+            assert false
+            return
+        }
+        let .Ready { snap: snap_b } = read_checkout_snapshot(mut disk, root, "src/b.blood") else {
+            assert false
+            return
+        }
+        assert snap_a.identity is .Some(_)
+        let out = commit_file_edits_hooked(mut disk, root, [
+            FileEditPlan {
+                path: "src/a.blood",
+                base: snap_a.text,
+                next: "pub fn cafe() {}\n",
+                identity: snap_a.identity,
+            },
+            FileEditPlan {
+                path: "src/b.blood",
+                base: snap_b.text,
+                next: "pub fn b() {}\n",
+                identity: snap_b.identity,
+            },
+            FileEditPlan {
+                path: "src/target/x.blood",
+                base: src_t,
+                next: "pub fn t() {}\n",
+            },
+        ], ".blood-rewrite")
+        match out {
+            .Applied { committed } => assert committed.len() == 3
+            _ => assert false
+        }
+        assert b2b_read(root, "src/a.blood") == "pub fn cafe() {}\n"
+        assert b2b_read(root, "src/b.blood") == "pub fn b() {}\n"
+        assert b2b_read(root, "src/target/x.blood") == "pub fn t() {}\n"
+        assert k2f_perm("$root/src/a.blood")? == 488
+        for entry in std.sys.Fs.list("$root/src")? {
+            assert !entry.name.starts_with(".blood-rewrite.")
+        }
+        // No-op plan validates path/duplicates and skips rewriting inode or mode.
+        let inode_before = file_inode("$root/src/a.blood")?
+        let mode_before = k2f_perm("$root/src/a.blood")?
+        let noop = commit_file_edits_hooked(mut disk, root, [
+            FileEditPlan {
+                path: "src/a.blood",
+                base: "pub fn cafe() {}\n",
+                next: "pub fn cafe() {}\n",
+            },
+        ], ".blood-rewrite")
+        match noop {
+            .Applied { committed } => assert committed.len() == 0
+            _ => assert false
+        }
+        assert file_inode("$root/src/a.blood")? == inode_before
+        assert k2f_perm("$root/src/a.blood")? == mode_before
+    }
+}
+
+test "commit_file_edits_hooked rejects unsafe and duplicate paths with zero writes" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, NoFileReplaceHook } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-span-apply-reject")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let src = "fn café() {}\n"
+        b2b_put(root, "a.blood", src)
+        let disk = blood.drive_core.system_disk()
+        // Seed real files on POSIX for forbidden/Windows-ambiguous paths so snapshot and commit
+        // are both proven to refuse them before reading or editing.
+        for bad_disk in [
+            ".git/x.blood",
+            ".hidden.blood",
+            "note.txt",
+            "package.blood",
+            "con.blood",
+            "aux.blood",
+            "foo:bar.blood",
+            "a.blood.",
+            "a.blood ",
+        ] {
+            b2b_put(root, bad_disk, "fn nope() {}\n")
+        }
+        for bad in [
+            "../a.blood",
+            ".git/x.blood",
+            ".github/x.blood",
+            ".hidden.blood",
+            "note.txt",
+            "package.blood",
+            "con.blood",
+            "aux.blood",
+            "foo:bar.blood",
+            "a.blood.",
+            "a.blood ",
+            "dir./a.blood",
+            "dir /a.blood",
+        ] {
+            assert read_checkout_snapshot(mut disk, root, bad) is .PathDenied { .. }
+            assert commit_file_edits_hooked(mut disk, root, [
+                FileEditPlan { path: "a.blood", base: src.clone(), next: "changed\n" },
+                FileEditPlan { path: bad.clone(), base: src.clone(), next: src.clone() },
+            ], ".blood-rewrite") is .Aborted { abort: .PathDenied { .. }, .. }
+            assert b2b_read(root, "a.blood") == src
+        }
+        // `lint_fix_render_abort` includes the `EditPathError` reason for every variant.
+        let r_win = lint_fix_render_abort(
+            .PathDenied { path: "con.blood", reason: .UnsafePath { why: "is a reserved Windows device name" } },
+            [],
+            .Json,
+        )
+        assert r_win.text.contains("path_denied") && r_win.text.contains("reserved Windows device name")
+        assert lint_fix_render_abort(.PathDenied { path: ".git/a.blood", reason: .ForbiddenDir }, [], .Tty)
+            .text.contains("hidden directory")
+        assert lint_fix_render_abort(.PathDenied { path: "note.txt", reason: .NotBloodFile }, [], .Tty)
+            .text.contains("Blood source file")
+        assert lint_fix_render_abort(.PathDenied { path: "package.blood", reason: .ManifestDenied }, [], .Tty)
+            .text.contains("manifest")
+        assert lint_fix_render_abort(.PathDenied { path: "a.blood", reason: .DuplicatePath }, [], .Tty)
+            .text.contains("more than once")
+        let denied_one = lint_fix_render_denied([
+            LintPathDenied {
+                path: "src/aux.blood",
+                reason: .UnsafePath { why: "is a reserved Windows device name" },
+            },
+        ], .Tty)
+        assert denied_one.text.contains("src/aux.blood")
+            && denied_one.text.contains("reserved Windows device name")
+            && !denied_one.text.contains("cannot read")
+        assert blood.rewrite.spans_overlap(5, 5, 5, 5)
+        assert commit_file_edits_hooked(mut disk, root, [
+            FileEditPlan { path: "a.blood", base: src.clone(), next: src.clone() },
+            FileEditPlan { path: "a.blood", base: src.clone(), next: src.clone() },
+        ], ".blood-rewrite") is .Aborted {
+            abort: .PathDenied { reason: .DuplicatePath, .. },
+            ..
+        }
+        assert b2b_read(root, "a.blood") == src
+    }
+}
+
+test "span applier rejects symlinks, symlink ancestors, and FIFOs on read and commit" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, NoFileReplaceHook } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-span-apply-sym")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let outside = "$dir/outside"
+        let secret = "fn secret() {}\n"
+        b2b_put(root, "a.blood", "fn a() {}\n")
+        b2b_put(outside, "target.blood", secret)
+        provide { B2bPosixLink } {
+            let _ = B2bPosixLink.symlink("$outside/target.blood", "$root/leaf.blood")?
+            let _ = B2bPosixLink.symlink(outside.clone(), "$root/linkdir")?
+            let _ = B2bPosixLink.mkfifo("$root/pipe.blood", 438)?
+        }
+        let disk = blood.drive_core.system_disk()
+        assert read_checkout_snapshot(mut disk, root, "leaf.blood") is .Unreadable
+        assert read_checkout_snapshot(mut disk, root, "linkdir/target.blood") is .Unreadable
+        assert read_checkout_snapshot(mut disk, root, "../outside/target.blood") is .PathDenied { .. }
+        assert read_checkout_snapshot(mut disk, root, "pipe.blood") is .Unreadable
+        for bad in ["leaf.blood", "linkdir/target.blood", "pipe.blood", "missing.blood"] {
+            assert commit_file_edits_hooked(mut disk, root, [
+                FileEditPlan { path: "a.blood", base: "fn a() {}\n", next: "pub fn a() {}\n" },
+                FileEditPlan { path: bad.clone(), base: secret.clone(), next: "pwned\n" },
+            ], ".blood-rewrite") is .Aborted { abort: .NotAFile { .. }, .. }
+            assert b2b_read(root, "a.blood") == "fn a() {}\n"
+        }
+        assert b2b_read(outside, "target.blood") == secret
+    }
+}
+
+test "span applier rejects stale bytes or replaced inode and preserves concurrent writers on failure" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, ReplaceFaultStore, NoFileReplaceHook } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-span-apply-stale")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        b2b_put(root, "a.blood", "fn a() {}\n")
+        b2b_put(root, "b.blood", "fn b() {}\n")
+        k2f_chmod("$root/a.blood", 384)?
+        let disk = blood.drive_core.system_disk()
+
+        // Stale bytes on second file roll back first file and preserve its mode.
+        let r_stale = commit_file_edits_hooked(mut disk, root, [
+            FileEditPlan { path: "a.blood", base: "fn a() {}\n", next: "pub fn a() {}\n" },
+            FileEditPlan { path: "b.blood", base: "fn old() {}\n", next: "pub fn b() {}\n" },
+        ], ".blood-rewrite")
+        assert r_stale is .Aborted { abort: .Stale { path: "b.blood" }, unrestored }
+            && unrestored.len() == 0
+        assert b2b_read(root, "a.blood") == "fn a() {}\n"
+        assert k2f_perm("$root/a.blood")? == 384
+
+        // Replaced inode holding identical bytes is rejected when identity is supplied.
+        let .Ready { snap } = read_checkout_snapshot(mut disk, root, "b.blood") else {
+            assert false
+            return
+        }
+        atomic_swap_file("$root/b.blood", "fn b() {}\n")
+        assert commit_file_edits_hooked(mut disk, root, [
+            FileEditPlan { path: "a.blood", base: "fn a() {}\n", next: "pub fn a() {}\n" },
+            FileEditPlan {
+                path: "b.blood",
+                base: snap.text,
+                next: "pub fn b() {}\n",
+                identity: snap.identity,
+            },
+        ], ".blood-rewrite") is .Aborted { abort: .Stale { path: "b.blood" }, .. }
+        assert b2b_read(root, "a.blood") == "fn a() {}\n"
+
+        // Read-only second file fails as WriteFailed and rolls back first file.
+        k2f_chmod("$root/b.blood", 292)?
+        assert commit_file_edits_hooked(mut disk, root, [
+            FileEditPlan { path: "a.blood", base: "fn a() {}\n", next: "pub fn a() {}\n" },
+            FileEditPlan { path: "b.blood", base: "fn b() {}\n", next: "pub fn b() {}\n" },
+        ], ".blood-rewrite") is .Aborted { abort: .WriteFailed { path: "b.blood" }, .. }
+        assert b2b_read(root, "a.blood") == "fn a() {}\n"
+        assert b2b_read(root, "b.blood") == "fn b() {}\n"
+
+        // POSIX unpublished failure must not overwrite a concurrent writer that independently wrote
+        // the exact `next` bytes onto a new inode.
+        b2b_put(root, "d.blood", "fn d() {}\n")
+        let d_inode_before = file_inode("$root/d.blood")?
+        ReplaceFaultGate.arm("$root/d.blood", .FailBefore, .Pass, .Some("pub fn d() {}\n"))
+        let r_unpub = provide { ReplaceFaultHook } {
+            commit_file_edits_hooked(mut disk, root, [
+                FileEditPlan { path: "a.blood", base: "fn a() {}\n", next: "pub fn a() {}\n" },
+                FileEditPlan { path: "d.blood", base: "fn d() {}\n", next: "pub fn d() {}\n" },
+            ], ".blood-rewrite")
+        }
+        assert r_unpub is .Aborted { abort: .WriteFailed { path: "d.blood" }, unrestored }
+            && unrestored.len() == 0
+        assert ReplaceFaultGate.calls() == 1
+        assert b2b_read(root, "a.blood") == "fn a() {}\n"
+        assert b2b_read(root, "d.blood") == "pub fn d() {}\n"
+        assert file_inode("$root/d.blood")? != d_inode_before
+
+        // Post-publish failure where a concurrent writer swaps in identical `next` bytes on a new
+        // inode leaves the concurrent file untouched and reports it unrestored.
+        b2b_put(root, "e.blood", "fn e() {}\n")
+        ReplaceFaultGate.arm("$root/e.blood", .FailAfter, .Pass, .Some("pub fn e() {}\n"))
+        let r_same = provide { ReplaceFaultHook } {
+            commit_file_edits_hooked(mut disk, root, [
+                FileEditPlan { path: "a.blood", base: "fn a() {}\n", next: "pub fn a() {}\n" },
+                FileEditPlan { path: "e.blood", base: "fn e() {}\n", next: "pub fn e() {}\n" },
+            ], ".blood-rewrite")
+        }
+        assert r_same is .Aborted { abort: .WriteFailed { path: "e.blood" }, unrestored }
+            && unrestored.len() == 1 && unrestored[0] == "e.blood"
+        assert ReplaceFaultGate.calls() == 1
+        assert b2b_read(root, "a.blood") == "fn a() {}\n"
+        assert b2b_read(root, "e.blood") == "pub fn e() {}\n"
+    }
+}
+
+test "ambiguous renameat EIO reconciles via staged identity without overwriting concurrent writers" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, NoFileReplaceHook, StageHookStore } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-span-apply-eio")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let disk = blood.drive_core.system_disk()
+        b2b_put(root, "a.blood", "fn a() {}\n")
+        b2b_put(root, "d.blood", "fn d() {}\n")
+        let batch: Vec<FileEditPlan> = [
+            FileEditPlan { path: "a.blood", base: "fn a() {}\n", next: "pub fn a() {}\n" },
+            FileEditPlan { path: "d.blood", base: "fn d() {}\n", next: "pub fn d() {}\n" },
+        ]
+
+        // 1. `EIO` after `renameat` actually installed `d.blood`: detected via `tmp_id` and rolled
+        //    back alongside `a.blood` (never left modified while claiming nothing changed).
+        StageHookGate.reset()
+        StageHookGate.arm_rename(1, .FailAfterRename { code: std.os.EIO }, "", .None)
+        let r_after = provide { TestCheckoutStageHook } {
+            commit_file_edits_staged(mut disk, root, batch.view_of(), ".blood-rewrite")
+        }
+        assert r_after is .Aborted { abort: .WriteFailed { path: "d.blood" }, unrestored }
+            && unrestored.len() == 0
+        assert b2b_read(root, "a.blood") == "fn a() {}\n"
+        assert b2b_read(root, "d.blood") == "fn d() {}\n"
+
+        // 2. `EIO` without `renameat` when `d.blood` still holds `orig_id` + `base`: confirmed
+        //    unchanged without rewriting `d.blood`'s inode.
+        let d_inode_unchanged = file_inode("$root/d.blood")?
+        StageHookGate.reset()
+        StageHookGate.arm_rename(1, .FailWithoutRename { code: std.os.EIO }, "", .None)
+        let r_same = provide { TestCheckoutStageHook } {
+            commit_file_edits_staged(mut disk, root, batch.view_of(), ".blood-rewrite")
+        }
+        assert r_same is .Aborted { abort: .WriteFailed { path: "d.blood" }, unrestored }
+            && unrestored.len() == 0
+        assert b2b_read(root, "a.blood") == "fn a() {}\n"
+        assert b2b_read(root, "d.blood") == "fn d() {}\n"
+        assert file_inode("$root/d.blood")? == d_inode_unchanged
+
+        // 3. `EIO` without `renameat` while a concurrent writer installs matching `next` bytes on a
+        //    different inode: leave the concurrent file untouched and report it unverified.
+        let d_inode_before = file_inode("$root/d.blood")?
+        StageHookGate.reset()
+        StageHookGate.arm_rename(
+            1,
+            .FailWithoutRename { code: std.os.EIO },
+            "$root/d.blood",
+            .Some("pub fn d() {}\n"),
+        )
+        let r_race = provide { TestCheckoutStageHook } {
+            commit_file_edits_staged(mut disk, root, batch.view_of(), ".blood-rewrite")
+        }
+        assert r_race is .Aborted { abort: .WriteFailed { path: "d.blood" }, unrestored }
+            && unrestored.len() == 1 && unrestored[0] == "d.blood"
+        assert b2b_read(root, "a.blood") == "fn a() {}\n"
+        assert b2b_read(root, "d.blood") == "pub fn d() {}\n"
+        assert file_inode("$root/d.blood")? != d_inode_before
+
+        // 4. `EACCES` (POSIX-guaranteed unchanged target) while a concurrent writer installs `next`
+        //    leaves the concurrent file untouched and reports `unrestored` empty.
+        b2b_put(root, "d.blood", "fn d() {}\n")
+        StageHookGate.reset()
+        StageHookGate.arm_rename(
+            1,
+            .FailWithoutRename { code: std.os.EACCES },
+            "$root/d.blood",
+            .Some("pub fn d() {}\n"),
+        )
+        let r_eacces = provide { TestCheckoutStageHook } {
+            commit_file_edits_staged(mut disk, root, batch.view_of(), ".blood-rewrite")
+        }
+        assert r_eacces is .Aborted { abort: .WriteFailed { path: "d.blood" }, unrestored }
+            && unrestored.len() == 0
+        assert b2b_read(root, "a.blood") == "fn a() {}\n"
+        assert b2b_read(root, "d.blood") == "pub fn d() {}\n"
+
+        // 5. `ENOMEM` on `renameat` is treated as uncertain (rolls back installed `d.blood`).
+        b2b_put(root, "d.blood", "fn d() {}\n")
+        StageHookGate.reset()
+        StageHookGate.arm_rename(1, .FailAfterRename { code: std.os.ENOMEM }, "", .None)
+        let r_nomem = provide { TestCheckoutStageHook } {
+            commit_file_edits_staged(mut disk, root, batch.view_of(), ".blood-rewrite")
+        }
+        assert r_nomem is .Aborted { abort: .WriteFailed { path: "d.blood" }, unrestored }
+            && unrestored.len() == 0
+        assert b2b_read(root, "a.blood") == "fn a() {}\n"
+        assert b2b_read(root, "d.blood") == "fn d() {}\n"
+
+        // 6. Delayed `close` errno after successful `renameat` triggers abort + rollback.
+        StageHookGate.reset()
+        StageHookGate.arm_close(1, std.os.EIO)
+        let r_close = provide { TestCheckoutStageHook } {
+            commit_file_edits_staged(mut disk, root, batch.view_of(), ".blood-rewrite")
+        }
+        assert r_close is .Aborted { abort: .WriteFailed { path: "d.blood" }, unrestored }
+            && unrestored.len() == 0
+        assert b2b_read(root, "a.blood") == "fn a() {}\n"
+        assert b2b_read(root, "d.blood") == "fn d() {}\n"
+
+        // 7. `ENOENT` after `renameat` (NFS lost-reply retransmission) is reconciled as uncertain
+        //    and rolled back alongside earlier files.
+        StageHookGate.reset()
+        StageHookGate.arm_rename(1, .FailAfterRename { code: std.os.ENOENT }, "", .None)
+        let r_enoent = provide { TestCheckoutStageHook } {
+            commit_file_edits_staged(mut disk, root, batch.view_of(), ".blood-rewrite")
+        }
+        assert r_enoent is .Aborted { abort: .WriteFailed { path: "d.blood" }, unrestored }
+            && unrestored.len() == 0
+        assert b2b_read(root, "a.blood") == "fn a() {}\n"
+        assert b2b_read(root, "d.blood") == "fn d() {}\n"
+
+        // 8. `FailAfterRename` combined with a delayed `close` `EIO` runs `checkout_close_pin`
+        //    on the `.Ours` path and rolls back both files (2 forward + 2 rollback closes).
+        StageHookGate.reset()
+        StageHookGate.arm_rename(1, .FailAfterRename { code: std.os.EIO }, "", .None)
+        StageHookGate.arm_close(1, std.os.EIO)
+        let r_after_close = provide { TestCheckoutStageHook } {
+            commit_file_edits_staged(mut disk, root, batch.view_of(), ".blood-rewrite")
+        }
+        assert r_after_close is .Aborted { abort: .WriteFailed { path: "d.blood" }, unrestored }
+            && unrestored.len() == 0
+        assert StageHookGate.close_calls() == 4 && StageHookGate.take_close_errno() is .None
+        assert b2b_read(root, "a.blood") == "fn a() {}\n"
+        assert b2b_read(root, "d.blood") == "fn d() {}\n"
+
+        // Also verify `replace_one_posix` directly surfaces `.PostPublishFailed` (not
+        // `.RenameUncertain`) and consumes the armed close error without any rollback calls.
+        StageHookGate.reset()
+        StageHookGate.arm_rename(0, .FailAfterRename { code: std.os.EIO }, "", .None)
+        StageHookGate.arm_close(0, std.os.EIO)
+        let .Ready(d_snap) = read_checkout_snapshot(mut disk, root, "d.blood") else {
+            assert false
+            return
+        }
+        let d_parts: Vec<str> = ["d.blood"]
+        let d_plan = FileEditPlan {
+            path: "d.blood",
+            base: d_snap.text,
+            next: "fn d() { 1 }\n",
+            identity: d_snap.identity,
+        }
+        let direct = provide { NoFileReplaceHook, TestCheckoutStageHook } {
+            replace_one_posix(root, d_parts.view_of(), d_plan, ".blood-rewrite")
+        }
+        assert direct is .PostPublishFailed { state: .Ours, .. }
+        assert StageHookGate.close_calls() == 1 && StageHookGate.take_close_errno() is .None
+    }
+}
+
+test "lint_render_fix avoids trailing blank list when every committed change is a no-op" {
+    let report = blood.lint.LintReport.empty()
+    let ctx = Map.new<str, blood.diag.DiagSpanContext>()
+    let plan = LintFixPlan { edits: [] }
+    let tty = lint_render_fix(report, ctx, LintFixOutcome { plan: plan.clone(), remaining: 0, unported: [] }, .Some([]), .Tty)
+    assert tty.text.contains("no files changed\n") && !tty.text.contains("committed: wrote ")
+    let js = lint_render_fix(report, ctx, LintFixOutcome { plan, remaining: 0, unported: [] }, .Some([]), .Json)
+    assert js.text.contains("\"written\": false")
+}
+
+test "commit_file_edits_hooked fails closed on non-system disks without touching ambient Fs" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, NoFileReplaceHook } {
+        let dir = std.os.temp_dir(sse_tmp(), "blood-span-apply-mem")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        b2b_put(root, "a.blood", "fn host_only() {}\n")
+        let mem = blood.drive_core.mem_files()
+        blood.drive_core.disk_replace(mut mem, "$root/a.blood", std.bytes.of_str("fn mem_base() {}\n"))?
+
+        let plan = FileEditPlan {
+            path: "a.blood",
+            base: "fn mem_base() {}\n",
+            next: "pub fn mem_next() {}\n",
+        }
+        let out = commit_file_edits_hooked(mut mem, root, [plan.clone()], ".blood-rewrite")
+        assert out is .Aborted { abort: .WriteFailed { path: "a.blood" }, unrestored }
+            && unrestored.len() == 0
+        assert b2b_read(root, "a.blood") == "fn host_only() {}\n"
+        assert read_checkout_snapshot(mut mem, root, "a.blood") is .Ready { snap }
+            && snap.text == "fn mem_base() {}\n"
+
+        // Direct fallback call and rollback also refuse without touching ambient Fs.
+        let fb = replace_one_fallback(mut mem, root, plan)
+        assert fb is .Unpublished
+        assert b2b_read(root, "a.blood") == "fn host_only() {}\n"
+        let lost = provide { NoCheckoutStageHook } {
+            rollback_files_hooked(mut mem, root, [FileEditPlan {
+                path: "a.blood",
+                base: "fn mem_base() {}\n",
+                next: "pub fn mem_next() {}\n",
+            }], ".blood-rewrite")
+        }
+        assert lost == ["a.blood"]
+        assert b2b_read(root, "a.blood") == "fn host_only() {}\n"
+
+        // A no-op entry for a path absent from ambient Fs fails closed as WriteFailed (not
+        // NotAFile from probing ambient Fs), while an empty batch is a no-op and path checks still
+        // run first.
+        let noop = commit_file_edits_hooked(mut mem, root, [FileEditPlan {
+            path: "missing.blood",
+            base: "fn x() {}\n",
+            next: "fn x() {}\n",
+        }], ".blood-rewrite")
+        assert noop is .Aborted { abort: .WriteFailed { path: "missing.blood" }, unrestored: nu }
+            && nu.len() == 0
+        let denied = commit_file_edits_hooked(mut mem, root, [FileEditPlan {
+            path: "../escape.blood",
+            base: "",
+            next: "",
+        }], ".blood-rewrite")
+        assert denied is .Aborted { abort: .PathDenied { .. }, .. }
+        let empty = commit_file_edits_hooked(mut mem, root, [], ".blood-rewrite")
+        assert empty is .Applied { committed } && committed.len() == 0
+    }
+}
+
+test "rollback reports delayed close EIO as unrestored even when cached bytes match" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, ReplaceFaultStore, StageHookStore } {
+        let dir = std.os.temp_dir(sse_tmp(), "blood-span-apply-rb-close")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let disk = blood.drive_core.system_disk()
+        b2b_put(root, "a.blood", "fn a() {}\n")
+        b2b_put(root, "d.blood", "fn d() {}\n")
+        let batch: Vec<FileEditPlan> = [
+            FileEditPlan { path: "a.blood", base: "fn a() {}\n", next: "pub fn a() {}\n" },
+            FileEditPlan { path: "d.blood", base: "fn d() {}\n", next: "pub fn d() {}\n" },
+        ]
+
+        // Forward: a.blood publishes (close 0), d.blood fails before rename (EACCES).
+        // Rollback: a.blood renames base back and hits delayed close EIO (close 1).
+        StageHookGate.reset()
+        StageHookGate.arm_rename(1, .FailWithoutRename { code: std.os.EACCES }, "", .None)
+        StageHookGate.arm_close(1, std.os.EIO)
+        let r_rb = provide { NoFileReplaceHook, TestCheckoutStageHook } {
+            commit_file_edits_staged(mut disk, root, batch.view_of(), ".blood-rewrite")
+        }
+        assert r_rb is .Aborted { abort: .WriteFailed { path: "d.blood" }, unrestored }
+            && unrestored == ["a.blood"]
+        assert StageHookGate.close_calls() == 2
+        assert StageHookGate.take_close_errno() is .None
+        assert b2b_read(root, "a.blood") == "fn a() {}\n"
+
+        // A failing after_publish hook still closes the pin through checkout_close_pin and reports
+        // the file unrestored during rollback.
+        b2b_put(root, "a.blood", "pub fn a() {}\n")
+        let undo: Vec<FileEditPlan> = [
+            FileEditPlan { path: "a.blood", base: "pub fn a() {}\n", next: "fn a() {}\n" },
+        ]
+        StageHookGate.reset()
+        StageHookGate.arm_close(0, std.os.EIO)
+        ReplaceFaultGate.arm("$root/a.blood", .FailAfter, .Pass, .None)
+        let lost_both = provide { ReplaceFaultHook, TestCheckoutStageHook } {
+            rollback_files_hooked(mut disk, root, undo.view_of(), ".blood-rewrite")
+        }
+        assert lost_both == ["a.blood"]
+        assert ReplaceFaultGate.calls() == 1
+        assert StageHookGate.close_calls() == 1
+        assert StageHookGate.take_close_errno() is .None
+    }
+}

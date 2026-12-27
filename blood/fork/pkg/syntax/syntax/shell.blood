@@ -1,0 +1,940 @@
+/// Shell substitution-frame constants, continuation, heredoc, and raw-string scanners.
+namespace syntax
+
+/// Maximum nested shell substitution / `case` frame depth tracked in `syntax_shell_scan`.
+/// Each frame byte packs kind (bits 0..2), active quote (bits 3..4), command-position (bit 5),
+/// first-word function-name candidate (bit 6), and empty `()` / `function` header flag (bit 7).
+priv const SYNTAX_SHELL_MAX_DEPTH: u64 = 64u64
+priv const SH_KIND_MASK: u8 = 0x07u8
+priv const SH_CMD: u8 = 0u8
+priv const SH_SUB: u8 = 1u8
+priv const SH_PARAM: u8 = 2u8
+priv const SH_CASE_HEAD: u8 = 3u8
+priv const SH_CASE_PAT: u8 = 4u8
+priv const SH_CASE_BODY: u8 = 5u8
+priv const SH_OUTER_DQ: u8 = 6u8
+priv const SH_CASE_IN: u8 = 7u8
+priv const SH_QUOTE_MASK: u8 = 0x18u8
+priv const SH_Q_NONE: u8 = 0x00u8
+priv const SH_Q_DQ: u8 = 0x08u8
+priv const SH_Q_SQ: u8 = 0x10u8
+priv const SH_Q_ANSIC: u8 = 0x18u8
+priv const SH_CMD_POS: u8 = 0x20u8
+priv const SH_FN_NAME: u8 = 0x40u8
+priv const SH_FN_PAREN: u8 = 0x80u8
+/// Unused combined flag bits (`SH_FN_NAME | SH_FN_PAREN`, never set simultaneously on any frame)
+/// on `SH_CASE_IN`, `SH_CASE_PAT`, and `SH_CASE_BODY` frames: marks a complete `in` or `esac`
+/// immediately preceding an EOL `\` continuation so the next line's first unspliced byte settles
+/// whether it is standalone (without colliding with `SH_FN_NAME` or `SH_FN_PAREN` on `SH_CASE_BODY`).
+priv const SH_PEND_KW: u8 = SH_FN_NAME | SH_FN_PAREN
+
+/// Returns the byte length (`2` for `\<nl>`, `3` for `\<crlf>`) of a single complete inline
+/// continuation starting at `p` strictly within `p..lim`, or `0` otherwise.
+priv fn syntax_sh_step_inline_cont(bytes: [u8], p: u64, lim: u64) -> u64 {
+    if p >= lim || bytes[p] != 92u8 {
+        0u64
+    } else if lim - p >= 3u64 && bytes[p + 1u64] == 13u8 && bytes[p + 2u64] == 10u8 {
+        3u64
+    } else if lim - p >= 2u64 && bytes[p + 1u64] == 10u8 {
+        2u64
+    } else {
+        0u64
+    }
+}
+
+priv fn syntax_sh_skip_inline_cont(bytes: [u8], from: u64, n: u64) -> u64 {
+    let i: u64 = from
+    while i < n && bytes[i] == 92u8 && !syntax_shell_is_eol_cont(bytes, i, n) {
+        let step: u64 = syntax_sh_step_inline_cont(bytes, i, n)
+        if step == 0u64 { break }
+        i += step
+    }
+    i
+}
+
+priv fn syntax_sh_has_pend_kw(frame: u8) -> bool {
+    let kind: u8 = frame & SH_KIND_MASK
+    (frame & SH_QUOTE_MASK) == SH_Q_NONE && (frame & SH_PEND_KW) == SH_PEND_KW
+        && (kind == SH_CASE_IN || kind == SH_CASE_PAT || kind == SH_CASE_BODY)
+}
+
+priv fn syntax_shell_word_end(byte: u8) -> bool {
+    syntax_is_space(byte) || byte == 59u8 || byte == 124u8 || byte == 38u8
+        || byte == 40u8 || byte == 41u8 || byte == 60u8 || byte == 62u8
+}
+
+/// Result of replaying shell tokens starting in `0..end_at` against the full `line` via
+/// `syntax_shell_replay_prefix`. When the final replayed token crosses `end_at`, `straddle_end`
+/// holds its clamped end offset (`> end_at`) and `straddle_tone` holds its tone; otherwise both
+/// are `0` and `.Plain`.
+priv struct ShellReplay {
+    priv lexer: Lexer,
+    priv straddle_end: u64,
+    priv straddle_tone: Tone,
+}
+
+/// Replays tokens starting before `end_at` forward through `syntax_next_ctx` against the full
+/// `line` (never truncating at `end_at`) in a shell lexer seeded from the inherited line-entry
+/// arithmetic depth and `SH_ENTRY_*` mode, so backslash escapes, `<<` / `<<<` operators, quotes,
+/// `#` comments, `((` arithmetic openers, and `$(...)` substitutions crossing `end_at` see their
+/// true continuation. When `check_heredoc` is false, any heredoc recorded during the scan is
+/// cleared before returning; when true, `syntax_next_ctx` validates and tags `<<` / `<<-` openers
+/// directly against `line` (keeping empty/invalid candidates so later delimiter edits stay live).
+priv fn syntax_shell_replay_prefix(
+    line: str, end_at: u64, entry_arith: u32, entry_mode: u8, check_heredoc: bool,
+) -> ShellReplay {
+    syntax_shell_replay_range(line, 0u64, end_at, entry_arith, entry_mode, check_heredoc, SYNTAX_REGEX_NEXT_CAP)
+}
+
+priv fn syntax_shell_is_eol_cont(bytes: [u8], k: u64, n: u64) -> bool {
+    k + 1u64 == n
+        || (k + 2u64 == n && (bytes[k + 1u64] == 13u8 || bytes[k + 1u64] == 10u8))
+        || (k + 3u64 == n && bytes[k + 1u64] == 13u8 && bytes[k + 2u64] == 10u8)
+}
+
+priv fn syntax_shell_hd_tag(bytes: [u8], hd_at: u64, n: u64) -> u16 {
+    if hd_at >= n { return 0u16 }
+    let lim: u64 = if n - hd_at < 32u64 { n } else { hd_at + 32u64 }
+    let h: u64 = syntax_fnv_step(SYNTAX_FNV_BASIS, n)
+    h = syntax_fnv_range(bytes, hd_at, lim, h)
+    (h & 0xFFFFu64).to_u16()
+}
+
+/// Result of scanning (or continuing across `\`-EOL) a shell heredoc delimiter.
+/// When `delim_cont` is true, `hash` is the unfinalized FNV-1a accumulator without length mixing.
+@derive(Copy)
+priv struct ShellHeredocScan {
+    priv hash: u64,
+    priv len: u16,
+    priv strip_tabs: bool,
+    priv delim: [u8; 21],
+    priv delim_cont: bool,
+}
+
+priv fn syntax_shell_hd_push(mut delim: [u8; 21], mut h: u64, mut dlen: u64, mut hit_nul: bool, b: u8) {
+    if hit_nul { return }
+    if b == 0u8 {
+        hit_nul = true
+        return
+    }
+    if dlen < SYNTAX_HEREDOC_INLINE_LEN { delim[dlen] = b }
+    h = syntax_fnv_step(h, b.to_u64())
+    dlen += 1u64
+}
+
+/// Decodes one Bash ANSI-C `$'...'` escape starting at the backslash `bytes[i]`, pushing the
+/// resulting bytes into `(delim, h, dlen)` and returning the next byte index. Unknown escapes
+/// (and `\x`/`\u`/`\U` with no following hex digit, or `\c` at EOL) preserve `\` and the byte.
+priv fn syntax_shell_hd_ansic_esc(
+    bytes: [u8], i: u64, n: u64,
+    mut delim: [u8; 21], mut h: u64, mut dlen: u64, mut hit_nul: bool,
+) -> u64 {
+    let ec: u8 = bytes[i + 1u64]
+    let simple: u16 = match ec {
+        97u8 => 7u16,
+        98u8 => 8u16,
+        101u8 | 69u8 => 27u16,
+        102u8 => 12u16,
+        110u8 => 10u16,
+        114u8 => 13u16,
+        116u8 => 9u16,
+        118u8 => 11u16,
+        39u8 | 34u8 | 63u8 | 92u8 => ec.to_u16(),
+        _ => 256u16,
+    }
+    if simple < 256u16 {
+        syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, simple.to_u8())
+        return i + 2u64
+    }
+    if ec >= 48u8 && ec <= 55u8 {
+        let val: u32 = (ec - 48u8).to_u32()
+        let j: u64 = i + 2u64
+        let lim: u64 = if i + 4u64 < n { i + 4u64 } else { n }
+        while j < lim && bytes[j] >= 48u8 && bytes[j] <= 55u8 {
+            val = val * 8u32 + (bytes[j] - 48u8).to_u32()
+            j += 1u64
+        }
+        syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, (val & 0xFFu32).to_u8())
+        return j
+    }
+    if ec == 120u8 || ec == 117u8 || ec == 85u8 {
+        let max_d: u64 = if ec == 120u8 { 2u64 } else if ec == 117u8 { 4u64 } else { 8u64 }
+        let j: u64 = i + 2u64
+        let lim: u64 = if j + max_d < n { j + max_d } else { n }
+        let val: u32 = 0u32
+        let count: u64 = 0u64
+        while j < lim {
+            let .Some(d) = std.enc.hex_nibble(bytes[j]) else { break }
+            val = (val << 4u32) | d.to_u32()
+            count += 1u64
+            j += 1u64
+        }
+        if count > 0u64 {
+            if ec == 120u8 || val <= 0x7Fu32 {
+                syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, (val & 0xFFu32).to_u8())
+            } else if val > 0x10FFFFu32 || (val >= 0xD800u32 && val <= 0xDFFFu32) {
+                syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, 0xEFu8)
+                syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, 0xBFu8)
+                syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, 0xBDu8)
+            } else if val <= 0x7FFu32 {
+                syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, (0xC0u32 | (val >> 6u32)).to_u8())
+                syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, (0x80u32 | (val & 0x3Fu32)).to_u8())
+            } else if val <= 0xFFFFu32 {
+                syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, (0xE0u32 | (val >> 12u32)).to_u8())
+                syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, (0x80u32 | ((val >> 6u32) & 0x3Fu32)).to_u8())
+                syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, (0x80u32 | (val & 0x3Fu32)).to_u8())
+            } else {
+                syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, (0xF0u32 | (val >> 18u32)).to_u8())
+                syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, (0x80u32 | ((val >> 12u32) & 0x3Fu32)).to_u8())
+                syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, (0x80u32 | ((val >> 6u32) & 0x3Fu32)).to_u8())
+                syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, (0x80u32 | (val & 0x3Fu32)).to_u8())
+            }
+            return j
+        }
+    }
+    if ec == 99u8 && i + 2u64 < n && bytes[i + 2u64] != 39u8 {
+        let cb: u8 = bytes[i + 2u64]
+        if cb == 92u8 {
+            syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, 28u8)
+            if i + 3u64 < n && bytes[i + 3u64] == 92u8 { return i + 4u64 }
+            if i + 3u64 < n && bytes[i + 3u64] == 39u8 {
+                syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, 39u8)
+                return i + 4u64
+            }
+            return i + 3u64
+        }
+        let ctrl: u8 = if cb == 63u8 { 127u8 } else { cb & 0x1Fu8 }
+        syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, ctrl)
+        return i + 3u64
+    }
+    syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, 92u8)
+    syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, ec)
+    i + 2u64
+}
+@derive(Copy)
+priv enum ShellHeredocParse {
+    Ok(ShellHeredocScan),
+    Invalid,
+    Exhausted,
+}
+
+priv fn syntax_shell_scan_heredoc_delim(
+    bytes: [u8], from: u64, n: u64, strip_tabs: bool,
+    h_in: u64, dlen_in: u64, delim_in: [u8; 21],
+) -> Option<ShellHeredocScan> {
+    let budget: u64 = n
+    match syntax_shell_scan_heredoc_delim_budgeted(bytes, from, n, strip_tabs, h_in, dlen_in, delim_in, mut budget) {
+        .Ok(scan) => .Some(scan),
+        .Invalid | .Exhausted => .None,
+    }
+}
+
+priv fn syntax_shell_scan_heredoc_delim_budgeted(
+    bytes: [u8], from: u64, n: u64, strip_tabs: bool,
+    h_in: u64, dlen_in: u64, delim_in: [u8; 21],
+    mut budget: u64,
+) -> ShellHeredocParse {
+    let i: u64 = from
+    let delim: [u8; 21] = delim_in
+    let dlen: u64 = dlen_in
+    let h: u64 = h_in
+    let q: u8 = 0u8
+    let hit_nul: bool = false
+    // When `delim_cont` is saved with `dlen == 0` (e.g. `<<$'\0'\\` or `<<''\\`), `delim[0] = 1`
+    // preserves `has_word` across the line break without changing `State` or `size_of<Lexer>()`.
+    let has_word: bool = dlen > 0u64 || delim[0u64] != 0u8
+    if dlen == 0u64 { delim[0u64] = 0u8 }
+    let delim_cont: bool = false
+    let steps: u64 = 0u64
+    if !has_word {
+        while i < n && (bytes[i] == 32u8 || bytes[i] == 9u8) {
+            if steps >= budget {
+                budget = 0u64
+                return .Exhausted
+            }
+            steps += 1u64
+            i += 1u64
+        }
+    }
+    while i < n {
+        if steps >= budget {
+            budget = 0u64
+            return .Exhausted
+        }
+        steps += 1u64
+        let c: u8 = bytes[i]
+        if q == 1u8 {
+            if c == 39u8 {
+                q = 0u8
+                hit_nul = false
+                i += 1u64
+            } else if c == 92u8 && i + 1u64 < n {
+                i = syntax_shell_hd_ansic_esc(bytes, i, n, mut delim, mut h, mut dlen, mut hit_nul)
+            } else {
+                syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, c)
+                i += 1u64
+            }
+        } else if q == 39u8 {
+            if c == 39u8 {
+                q = 0u8
+            } else if c != 0u8 {
+                if dlen < SYNTAX_HEREDOC_INLINE_LEN { delim[dlen] = c }
+                h = syntax_fnv_step(h, c.to_u64())
+                dlen += 1u64
+            }
+            i += 1u64
+        } else if q == 34u8 {
+            if c == 34u8 {
+                q = 0u8
+                hit_nul = false
+                i += 1u64
+            } else if c == 92u8 && i + 1u64 < n {
+                let ec: u8 = bytes[i + 1u64]
+                if ec == 36u8 || ec == 96u8 || ec == 34u8 || ec == 92u8 {
+                    syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, ec)
+                } else {
+                    syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, 92u8)
+                    syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, ec)
+                }
+                i += 2u64
+            } else {
+                syntax_shell_hd_push(mut delim, mut h, mut dlen, mut hit_nul, c)
+                i += 1u64
+            }
+        } else {
+            if syntax_shell_word_end(c) || (c == 35u8 && !has_word) { break }
+            if c == 36u8 && i + 1u64 < n && bytes[i + 1u64] == 39u8 {
+                has_word = true
+                q = 1u8
+                i += 2u64
+            } else if c == 39u8 || c == 34u8 {
+                has_word = true
+                q = c
+                i += 1u64
+            } else if c == 92u8 {
+                if syntax_shell_is_eol_cont(bytes, i, n) {
+                    delim_cont = true
+                    break
+                }
+                has_word = true
+                let ec: u8 = bytes[i + 1u64]
+                if dlen < SYNTAX_HEREDOC_INLINE_LEN { delim[dlen] = ec }
+                h = syntax_fnv_step(h, ec.to_u64())
+                dlen += 1u64
+                i += 2u64
+            } else {
+                has_word = true
+                if dlen < SYNTAX_HEREDOC_INLINE_LEN { delim[dlen] = c }
+                h = syntax_fnv_step(h, c.to_u64())
+                dlen += 1u64
+                i += 1u64
+            }
+        }
+    }
+    budget = if steps >= budget { 0u64 } else { budget - steps }
+    if q != 0u8 || (!delim_cont && dlen == 0u64) {
+        return .Invalid
+    }
+    if delim_cont && dlen == 0u64 && has_word { delim[0u64] = 1u8 }
+    let packed_len: u16 = if dlen > 0xFFFFu64 { 0xFFFFu16 } else { dlen.to_u16() }
+    // Mix the clamped 16-bit length so continued delimiters > 65535 bytes match their terminator.
+    let final_hash: u64 = if delim_cont { h } else { syntax_fnv_step(h, packed_len.to_u64()) }
+    .Ok(ShellHeredocScan { hash: final_hash, len: packed_len, strip_tabs, delim, delim_cont })
+}
+
+/// True when `at` is preceded by an odd number of consecutive backslashes, checking at most
+/// `max_steps` backslashes and returning `on_cap` when the run reaches that bound.
+priv fn syntax_shell_bs_escaped_at(bytes: [u8], at: u64, max_steps: u64, on_cap: bool) -> bool {
+    let bs: u64 = 0u64
+    let bp: u64 = at
+    while bp > 0u64 && bytes[bp - 1u64] == 92u8 {
+        if bs == max_steps { return on_cap }
+        bs += 1u64
+        bp -= 1u64
+    }
+    (bs & 1u64) != 0u64
+}
+
+priv fn syntax_shell_is_escaped(bytes: [u8], at: u64) -> bool {
+    syntax_shell_bs_escaped_at(bytes, at, at, false)
+}
+
+/// True when `at` starts an unescaped standalone `<<` opener (not preceded by an unescaped `<`
+/// and not followed by `<`), bounding the backslash-parity walk to `max_bs` bytes.
+priv fn syntax_shell_is_heredoc_open_capped(bytes: [u8], at: u64, n: u64, max_bs: u64, on_cap_open: bool) -> bool {
+    if at + 1u64 >= n || bytes[at] != 60u8 || bytes[at + 1u64] != 60u8 { return false }
+    if at + 2u64 < n && bytes[at + 2u64] == 60u8 { return false }
+    if at == 0u64 { return true }
+    let prev: u8 = bytes[at - 1u64]
+    if prev == 60u8 { return syntax_shell_bs_escaped_at(bytes, at - 1u64, max_bs, on_cap_open) }
+    if prev == 92u8 { return !syntax_shell_bs_escaped_at(bytes, at, max_bs, !on_cap_open) }
+    true
+}
+
+/// True when `at` starts an unescaped standalone `<<` opener (not preceded by an unescaped `<`
+/// and not followed by `<`).
+priv fn syntax_shell_is_heredoc_open(bytes: [u8], at: u64, n: u64) -> bool {
+    syntax_shell_is_heredoc_open_capped(bytes, at, n, at, false)
+}
+
+/// Parses a shell heredoc opener `<<` / `<<-` at `at`, returning a scan record on a valid
+/// non-empty, cleanly closed (or `\`-EOL-continued) delimiter. Rejects `<<<` here-strings,
+/// empty terminated delimiters (`<<`, `<<""`, `<<''`), and unclosed quoted delimiters.
+priv fn syntax_shell_parse_heredoc(bytes: [u8], at: u64, n: u64) -> Option<ShellHeredocScan> {
+    let budget: u64 = n
+    match syntax_shell_parse_heredoc_budgeted(bytes, at, n, mut budget) {
+        .Ok(scan) => .Some(scan),
+        .Invalid | .Exhausted => .None,
+    }
+}
+
+priv fn syntax_shell_parse_heredoc_budgeted(bytes: [u8], at: u64, n: u64, mut budget: u64) -> ShellHeredocParse {
+    if !syntax_shell_is_heredoc_open(bytes, at, n) { return .Invalid }
+    let i: u64 = at + 2u64
+    let strip_tabs: bool = false
+    if i < n && bytes[i] == 45u8 {
+        strip_tabs = true
+        i += 1u64
+    }
+    syntax_shell_scan_heredoc_delim_budgeted(bytes, i, n, strip_tabs, SYNTAX_FNV_BASIS, 0u64, [0u8; 21], mut budget)
+}
+
+priv fn syntax_shell_heredoc_run(
+    mut lexer: Lexer, bytes: [u8], at: u64, n: u64,
+    hash: u64, len: u16, strip_tabs: bool, delim: [u8; 21],
+) -> Run {
+    if at == 0u64 {
+        let lo: u64 = 0u64
+        if strip_tabs {
+            while lo < n && bytes[lo] == 9u8 { lo += 1u64 }
+        }
+        let hi: u64 = n
+        if hi > lo && bytes[hi - 1u64] == 10u8 { hi -= 1u64 }
+        if hi > lo && bytes[hi - 1u64] == 13u8 { hi -= 1u64 }
+        let body_len: u64 = hi - lo
+        let dlen: u64 = len.to_u64()
+        let len_ok: bool = if dlen < 0xFFFFu64 { body_len == dlen } else { body_len >= 0xFFFFu64 }
+        if len_ok {
+            let inline_n: u64 = if dlen < SYNTAX_HEREDOC_INLINE_LEN { dlen } else { SYNTAX_HEREDOC_INLINE_LEN }
+            let matched: bool = inline_n <= body_len
+            let i: u64 = 0u64
+            while matched && i < inline_n {
+                if bytes[lo + i] != delim[i] { matched = false }
+                i += 1u64
+            }
+            if matched && dlen > SYNTAX_HEREDOC_INLINE_LEN {
+                let h_len: u64 = if body_len > 0xFFFFu64 { 0xFFFFu64 } else { body_len }
+                let h: u64 = syntax_fnv_step(syntax_fnv_range(bytes, lo, hi, SYNTAX_FNV_BASIS), h_len)
+                if h != hash { matched = false }
+            }
+            if matched { lexer.state = .Normal }
+        }
+    }
+    Run { end: n, tone: .StringLit }
+}
+
+/// Returns true when `#` at `at` begins a new shell word (start of line or immediately after an
+/// unescaped shell metacharacter / whitespace separator).
+priv fn syntax_shell_comment_ok(bytes: [u8], at: u64) -> bool {
+    if at == 0u64 { return true }
+    let sep: u64 = at - 1u64
+    syntax_shell_word_end(bytes[sep]) && !syntax_shell_is_escaped(bytes, sep)
+}
+
+priv fn syntax_shell_is_list_intro(w: str) -> bool {
+    w == "if" || w == "then" || w == "elif" || w == "else" || w == "do"
+        || w == "while" || w == "until" || w == "time" || w == "coproc"
+}
+
+priv fn syntax_sh_subject_kind(kind: u8) -> u8 {
+    if kind == SH_CASE_HEAD { SH_CASE_IN } else { kind }
+}
+
+priv fn syntax_sh_after_word(frame: u8, kind: u8) -> u8 {
+    if kind == SH_CASE_HEAD {
+        SH_CASE_IN
+    } else if kind == SH_PARAM || kind == SH_CASE_IN {
+        frame
+    } else {
+        kind
+    }
+}
+
+/// True when `k` starts a new shell word inside `syntax_shell_scan`, rejecting bytes after a
+/// closing `$(...)`, a line-continued word from the prior line, an embedded `\<nl>` / `\<crlf>`
+/// continuation of a word, an escaped separator, or a non-metacharacter such as `{`.
+priv fn syntax_sh_word_start(
+    bytes: [u8], from: u64, k: u64, after_cmd_close: bool, init_cont_word: bool, after_lc: u8,
+) -> bool {
+    !after_cmd_close && !(k == 0u64 && init_cont_word)
+        && if after_lc == 0u8 { k == from || syntax_shell_comment_ok(bytes, k) } else { after_lc == 1u8 }
+}
+
+/// Scans or resumes a shell `$(...)` or `${...}` substitution tracking mixed nesting, per-level
+/// quote state (including ANSI-C `$'...'`), `#` comments, and `case ... in ... ) ... ;; esac`
+/// pattern closers on a bounded 64-frame stack. Persists unfinished stacks up to
+/// `SYNTAX_SHELL_SAVE_DEPTH` frames in `State.ShellSub`; otherwise resets `lexer.state` to
+/// `.Normal` (including on depth overflow).
+priv fn syntax_shell_scan(mut lexer: Lexer, bytes: [u8], line: str, from: u64, n: u64, init_frames: [u8; 30], init_depth: u8, init_cont_word: bool, pend_cont: bool) -> u64 {
+    let stack: [u8; 64] = [0u8; 64]
+    let sp: u64 = init_depth.to_u64()
+    if sp > SYNTAX_SHELL_SAVE_DEPTH { sp = SYNTAX_SHELL_SAVE_DEPTH }
+    let f: u64 = 0u64
+    while f < sp {
+        stack[f] = init_frames[f]
+        f += 1u64
+    }
+    let k: u64 = from
+    let just_closed_cmd: bool = false
+    let line_cont: u8 = 0u8
+    let end_cont_word: bool = false
+    if sp > 0u64 && syntax_sh_has_pend_kw(stack[sp - 1u64]) {
+        let tf: u8 = stack[sp - 1u64]
+        let tk: u8 = tf & SH_KIND_MASK
+        let can_resolve: bool = init_cont_word
+        let saw_ws: bool = false
+        if !init_cont_word && pend_cont && from <= SYNTAX_REGEX_NEXT_CAP {
+            let p: u64 = 0u64
+            while p < from {
+                let pb: u8 = bytes[p]
+                if pb == 32u8 || pb == 9u8 {
+                    saw_ws = true
+                    p += 1u64
+                } else if pb == 92u8 {
+                    let step: u64 = syntax_sh_step_inline_cont(bytes, p, from)
+                    if step == 0u64 { break }
+                    p += step
+                } else {
+                    break
+                }
+            }
+            can_resolve = p == from
+        }
+        if can_resolve {
+            if !init_cont_word && saw_ws {
+                if tk == SH_CASE_IN {
+                    stack[sp - 1u64] = SH_CASE_PAT | SH_CMD_POS
+                } else {
+                    sp -= 1u64
+                }
+            } else {
+                let ek0: u64 = syntax_sh_skip_inline_cont(bytes, from, n)
+                if ek0 < n && bytes[ek0] == 92u8 && syntax_shell_is_eol_cont(bytes, ek0, n) {
+                    end_cont_word = true
+                    k = n + 1u64
+                } else if ek0 == n || syntax_shell_word_end(bytes[ek0]) {
+                    if tk == SH_CASE_IN {
+                        stack[sp - 1u64] = SH_CASE_PAT | SH_CMD_POS
+                    } else {
+                        sp -= 1u64
+                    }
+                } else {
+                    stack[sp - 1u64] = if tk == SH_CASE_PAT { SH_CASE_PAT } else { tf & (0xFFu8 ^ SH_PEND_KW) }
+                    if !init_cont_word { line_cont = 2u8 }
+                }
+            }
+        } else {
+            stack[sp - 1u64] = if tk == SH_CASE_PAT && pend_cont { SH_CASE_PAT } else { tf & (0xFFu8 ^ SH_PEND_KW) }
+        }
+    }
+    while k < n && sp > 0u64 {
+        let after_cmd_close: bool = just_closed_cmd
+        just_closed_cmd = false
+        let after_lc: u8 = line_cont
+        line_cont = 0u8
+        let top: u64 = sp - 1u64
+        let frame: u8 = stack[top]
+        let kind: u8 = frame & SH_KIND_MASK
+        let quote: u8 = if kind == SH_OUTER_DQ { SH_Q_DQ } else { frame & SH_QUOTE_MASK }
+        let c: u8 = bytes[k]
+        if quote == SH_Q_SQ {
+            if c == 39u8 { stack[top] = kind }
+            k += 1u64
+        } else if quote == SH_Q_ANSIC {
+            if c == 92u8 {
+                k += 2u64
+            } else {
+                if c == 39u8 { stack[top] = kind }
+                k += 1u64
+            }
+        } else if quote == SH_Q_DQ {
+            if c == 92u8 {
+                k += 2u64
+            } else if c == 34u8 {
+                if kind == SH_OUTER_DQ {
+                    sp -= 1u64
+                    if sp == 0u64 {
+                        lexer.state = .Normal
+                        return k + 1u64
+                    }
+                } else {
+                    stack[top] = kind
+                }
+                k += 1u64
+            } else if c == 36u8 && k + 1u64 < n && (bytes[k + 1u64] == 40u8 || bytes[k + 1u64] == 123u8) {
+                if sp >= SYNTAX_SHELL_MAX_DEPTH {
+                    lexer.state = .Normal
+                    return n
+                }
+                stack[sp] = if bytes[k + 1u64] == 123u8 { SH_PARAM } else { SH_CMD | SH_CMD_POS }
+                sp += 1u64
+                k += 2u64
+            } else {
+                k += 1u64
+            }
+        } else if c == 92u8 {
+            if syntax_shell_is_eol_cont(bytes, k, n) {
+                end_cont_word = !syntax_sh_word_start(bytes, from, k, after_cmd_close, init_cont_word, after_lc)
+                k = n + 1u64
+            } else if k + 2u64 < n && bytes[k + 1u64] == 13u8 && bytes[k + 2u64] == 10u8 {
+                line_cont = if syntax_sh_word_start(bytes, from, k, after_cmd_close, init_cont_word, after_lc) { 1u8 } else { 2u8 }
+                k += 3u64
+            } else if bytes[k + 1u64] == 10u8 {
+                line_cont = if syntax_sh_word_start(bytes, from, k, after_cmd_close, init_cont_word, after_lc) { 1u8 } else { 2u8 }
+                k += 2u64
+            } else {
+                stack[top] = syntax_sh_after_word(frame, kind)
+                k += 2u64
+            }
+        } else if c == 35u8 && kind != SH_PARAM
+            && syntax_sh_word_start(bytes, from, k, after_cmd_close, init_cont_word, after_lc) {
+            k = n
+            break
+        } else if c == 39u8 {
+            stack[top] = syntax_sh_subject_kind(kind) | SH_Q_SQ
+            k += 1u64
+        } else if c == 34u8 {
+            stack[top] = syntax_sh_subject_kind(kind) | SH_Q_DQ
+            k += 1u64
+        } else if c == 36u8 {
+            if k + 1u64 < n && bytes[k + 1u64] == 39u8 {
+                stack[top] = syntax_sh_subject_kind(kind) | SH_Q_ANSIC
+                k += 2u64
+            } else if k + 1u64 < n && (bytes[k + 1u64] == 40u8 || bytes[k + 1u64] == 123u8) {
+                stack[top] = syntax_sh_after_word(frame, kind)
+                if sp >= SYNTAX_SHELL_MAX_DEPTH {
+                    lexer.state = .Normal
+                    return n
+                }
+                stack[sp] = if bytes[k + 1u64] == 123u8 { SH_PARAM } else { SH_CMD | SH_CMD_POS }
+                sp += 1u64
+                k += 2u64
+            } else {
+                stack[top] = syntax_sh_after_word(frame, kind)
+                k += 1u64
+            }
+        } else if c == 32u8 || c == 9u8 || c == 13u8 {
+            k += 1u64
+        } else if c == 10u8 {
+            if kind == SH_CMD || kind == SH_SUB || kind == SH_CASE_BODY {
+                stack[top] = kind | SH_CMD_POS
+            }
+            k += 1u64
+        } else if c == 59u8 {
+            if kind == SH_CASE_BODY && k + 1u64 < n && (bytes[k + 1u64] == 59u8 || bytes[k + 1u64] == 38u8) {
+                let step: u64 = if bytes[k + 1u64] == 59u8 && k + 2u64 < n && bytes[k + 2u64] == 38u8 {
+                    3u64
+                } else {
+                    2u64
+                }
+                stack[top] = SH_CASE_PAT | SH_CMD_POS
+                k += step
+            } else {
+                if kind == SH_CMD || kind == SH_SUB || kind == SH_CASE_BODY {
+                    stack[top] = kind | SH_CMD_POS
+                }
+                k += 1u64
+            }
+        } else if c == 124u8 || c == 38u8 {
+            if kind == SH_CMD || kind == SH_SUB || kind == SH_CASE_BODY {
+                stack[top] = kind | SH_CMD_POS
+            } else if kind == SH_CASE_PAT {
+                stack[top] = SH_CASE_PAT
+            }
+            k += 1u64
+        } else if c == 40u8 {
+            if kind == SH_CMD || kind == SH_SUB || kind == SH_CASE_BODY {
+                let fn_head: u8 = if (frame & (SH_CMD_POS | SH_FN_NAME)) != 0u8 { SH_FN_PAREN } else { 0u8 }
+                stack[top] = kind
+                if sp >= SYNTAX_SHELL_MAX_DEPTH {
+                    lexer.state = .Normal
+                    return n
+                }
+                stack[sp] = SH_SUB | SH_CMD_POS | fn_head
+                sp += 1u64
+            } else if kind == SH_CASE_PAT {
+                stack[top] = SH_CASE_PAT
+            }
+            k += 1u64
+        } else if c == 41u8 {
+            if kind == SH_CMD || kind == SH_SUB {
+                let was_cmd: bool = kind == SH_CMD
+                let was_fn_paren: bool = kind == SH_SUB && (frame & SH_FN_PAREN) != 0u8
+                sp -= 1u64
+                if sp == 0u64 {
+                    if was_cmd { lexer.flags = lexer.flags | SYNTAX_FLAG_SHELL_NO_CMT }
+                    lexer.state = .Normal
+                    return k + 1u64
+                }
+                if was_cmd {
+                    just_closed_cmd = true
+                } else if was_fn_paren {
+                    let pkind: u8 = stack[sp - 1u64] & SH_KIND_MASK
+                    if pkind == SH_CMD || pkind == SH_SUB || pkind == SH_CASE_BODY {
+                        stack[sp - 1u64] = pkind | SH_CMD_POS
+                    }
+                }
+            } else if kind == SH_CASE_PAT {
+                stack[top] = SH_CASE_BODY | SH_CMD_POS
+            }
+            k += 1u64
+        } else if c == 123u8 {
+            let cmd_pos: bool = (frame & SH_CMD_POS) != 0u8
+            if (kind == SH_CMD || kind == SH_SUB || kind == SH_CASE_BODY) && cmd_pos
+                && syntax_sh_word_start(bytes, from, k, after_cmd_close, init_cont_word, after_lc)
+                && (k + 1u64 == n || bytes[k + 1u64] == 32u8 || bytes[k + 1u64] == 9u8) {
+                stack[top] = kind | SH_CMD_POS
+            } else {
+                stack[top] = syntax_sh_after_word(frame, kind)
+            }
+            k += 1u64
+        } else if c == 125u8 {
+            if kind == SH_PARAM {
+                sp -= 1u64
+                if sp == 0u64 {
+                    lexer.state = .Normal
+                    return k + 1u64
+                }
+            } else {
+                stack[top] = syntax_sh_after_word(frame, kind)
+            }
+            k += 1u64
+        } else if c == 33u8 && (frame & SH_CMD_POS) != 0u8
+            && (kind == SH_CMD || kind == SH_SUB || kind == SH_CASE_BODY)
+            && syntax_sh_word_start(bytes, from, k, after_cmd_close, init_cont_word, after_lc) {
+            k += 1u64
+        } else if kind != SH_PARAM && syntax_ident_start(.Shell, c) {
+            let w_start: u64 = k
+            while k < n && syntax_ident_cont(.Shell, bytes[k]) { k += 1u64 }
+            let ws_start: bool = syntax_sh_word_start(bytes, from, w_start, after_cmd_close, init_cont_word, after_lc)
+            let ek: u64 = syntax_sh_skip_inline_cont(bytes, k, n)
+            let eol_cont: bool = ek < n && bytes[ek] == 92u8 && syntax_shell_is_eol_cont(bytes, ek, n)
+            let standalone: bool = ws_start && (ek == n || syntax_shell_word_end(bytes[ek]))
+            let cmd_pos: bool = (frame & SH_CMD_POS) != 0u8
+            let from_fn_kw: bool = (frame & SH_FN_PAREN) != 0u8
+            let cont_word: bool = w_start > from && !ws_start
+            if eol_cont && ws_start && k - w_start <= 8u64
+                && ((kind == SH_CASE_IN && line[w_start..k] == "in")
+                    || (cmd_pos && !from_fn_kw && (kind == SH_CASE_PAT || kind == SH_CASE_BODY) && line[w_start..k] == "esac")) {
+                stack[top] = frame | SH_PEND_KW
+            } else if standalone && k - w_start <= 8u64 {
+                let w: str = line[w_start..k]
+                if kind == SH_CASE_HEAD {
+                    stack[top] = SH_CASE_IN
+                } else if kind == SH_CASE_IN {
+                    if w == "in" { stack[top] = SH_CASE_PAT | SH_CMD_POS }
+                } else if kind == SH_CASE_PAT {
+                    if cmd_pos && w == "esac" {
+                        sp -= 1u64
+                    } else {
+                        stack[top] = SH_CASE_PAT
+                    }
+                } else if cmd_pos && w == "case" {
+                    stack[top] = kind
+                    if sp >= SYNTAX_SHELL_MAX_DEPTH {
+                        lexer.state = .Normal
+                        return n
+                    }
+                    stack[sp] = SH_CASE_HEAD
+                    sp += 1u64
+                } else if cmd_pos && !from_fn_kw && kind == SH_CASE_BODY && w == "esac" {
+                    sp -= 1u64
+                } else if cmd_pos && w == "function" {
+                    stack[top] = kind | SH_CMD_POS | SH_FN_PAREN
+                } else if cmd_pos && syntax_shell_is_list_intro(w) {
+                    stack[top] = kind | SH_CMD_POS
+                } else if cmd_pos && from_fn_kw {
+                    stack[top] = kind | SH_CMD_POS | SH_FN_NAME
+                } else if cmd_pos {
+                    stack[top] = kind | SH_FN_NAME
+                } else {
+                    stack[top] = kind
+                }
+            } else if kind == SH_CASE_PAT {
+                stack[top] = SH_CASE_PAT
+            } else if kind == SH_CASE_HEAD {
+                stack[top] = SH_CASE_IN
+            } else if kind != SH_CASE_IN {
+                if cont_word && (frame & SH_FN_NAME) != 0u8 {
+                    stack[top] = frame
+                } else if cmd_pos && from_fn_kw {
+                    stack[top] = kind | SH_CMD_POS | SH_FN_NAME
+                } else if cmd_pos {
+                    stack[top] = kind | SH_FN_NAME
+                } else {
+                    stack[top] = kind
+                }
+            }
+        } else {
+            if kind == SH_CASE_HEAD {
+                stack[top] = SH_CASE_IN
+            } else if kind != SH_PARAM && kind != SH_CASE_IN {
+                if (frame & SH_FN_NAME) != 0u8 && k > from && !syntax_shell_word_end(bytes[k - 1u64])
+                    && (c == 45u8 || c == 46u8 || c == 58u8 || syntax_is_digit(c)) {
+                    stack[top] = frame
+                } else {
+                    stack[top] = kind
+                }
+            }
+            k += 1u64
+        }
+    }
+    if sp == 0u64 || sp > SYNTAX_SHELL_SAVE_DEPTH {
+        lexer.state = .Normal
+        return n
+    }
+    if k <= n {
+        let top: u64 = sp - 1u64
+        let frame: u8 = stack[top]
+        let kind: u8 = frame & SH_KIND_MASK
+        let quote: u8 = frame & SH_QUOTE_MASK
+        if quote == SH_Q_NONE && (kind == SH_CMD || kind == SH_SUB || kind == SH_CASE_BODY) {
+            stack[top] = kind | SH_CMD_POS
+        }
+    }
+    if sp == 1u64 && (stack[0u64] & SH_KIND_MASK) == SH_OUTER_DQ {
+        lexer.state = .QuoteDouble
+        return n
+    }
+    let saved: [u8; 30] = [0u8; 30]
+    let j: u64 = 0u64
+    while j < sp {
+        saved[j] = stack[j]
+        j += 1u64
+    }
+    lexer.state = State.ShellSub { depth: sp.to_u8(), cont_word: end_cont_word, frames: saved }
+    n
+}
+
+priv fn syntax_shell_balanced(mut lexer: Lexer, bytes: [u8], line: str, open_at: u64, n: u64, open: u8) -> u64 {
+    let init: [u8; 30] = [0u8; 30]
+    init[0u64] = if open == 123u8 { SH_PARAM } else { SH_CMD | SH_CMD_POS }
+    syntax_shell_scan(mut lexer, bytes, line, open_at + 1u64, n, init, 1u8, false, false)
+}
+
+priv fn syntax_shell_double_quote(mut lexer: Lexer, bytes: [u8], line: str, from: u64, n: u64) -> Run {
+    let init: [u8; 30] = [0u8; 30]
+    init[0u64] = SH_OUTER_DQ | SH_Q_DQ
+    let end: u64 = syntax_shell_scan(mut lexer, bytes, line, from, n, init, 1u8, false, false)
+    Run { end, tone: .StringLit }
+}
+
+priv fn syntax_shell_dollar(mut lexer: Lexer, bytes: [u8], line: str, at: u64, n: u64) -> u64 {
+    let j = at + 1u64
+    if j >= n { return j }
+    if bytes[j] == 123u8 { return syntax_shell_balanced(mut lexer, bytes, line, j, n, 123u8) }
+    if bytes[j] == 40u8 { return syntax_shell_balanced(mut lexer, bytes, line, j, n, 40u8) }
+    let c = bytes[j]
+    if syntax_is_digit(c) || c == 36u8 || c == 45u8 || c == 63u8 || c == 35u8 || c == 64u8 || c == 42u8 || c == 33u8 {
+        return j + 1u64
+    }
+    if syntax_ident_start(.Shell, c) {
+        let k = j + 1u64
+        while k < n && syntax_ident_cont(.Shell, bytes[k]) { k += 1u64 }
+        return k
+    }
+    j
+}
+
+priv fn syntax_scan_block_from(bytes: [u8], from: u64, n: u64, start_depth: u64, nest: bool) -> LexScan {
+    let i = from
+    let depth = if start_depth == 0u64 { 1u64 } else { start_depth }
+    while i + 1u64 < n {
+        i = if nest {
+            std.bytes.find_byte2(bytes, i, n - 1u64, 42u8, 47u8)
+        } else {
+            std.bytes.find_byte(bytes, i, n - 1u64, 42u8)
+        }
+        if i + 1u64 >= n { break }
+        if nest && bytes[i] == 47u8 && bytes[i + 1u64] == 42u8 {
+            if depth < 1_000_000u64 { depth += 1u64 }
+            i += 2u64
+        } else if bytes[i] == 42u8 && bytes[i + 1u64] == 47u8 {
+            if !nest || depth <= 1u64 {
+                return LexScan { end: i + 2u64, closed: true, depth: 0u64 }
+            }
+            depth -= 1u64
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    LexScan { end: n, closed: false, depth: depth }
+}
+
+priv fn syntax_scan_quote_from(bytes: [u8], from: u64, n: u64, quote: u8, mode: QuoteMode) -> LexScan {
+    let escaped: bool = mode is .Escaped
+    let eff_n: u64 = if escaped { syntax_strip_line_end(bytes, from, n) } else { n }
+    let i = from
+    while i < eff_n {
+        i = if escaped {
+            std.bytes.find_byte2(bytes, i, eff_n, 92u8, quote)
+        } else {
+            std.bytes.find_byte(bytes, i, eff_n, quote)
+        }
+        if i >= eff_n { break }
+        let c = bytes[i]
+        if escaped && c == 92u8 {
+            if i + 1u64 == eff_n {
+                return LexScan { end: n, closed: false, trailing_escape: true }
+            }
+            i += 2u64
+        } else if c == quote {
+            if mode is .Sql && i + 1u64 < n && bytes[i + 1u64] == quote {
+                i += 2u64
+            } else {
+                return LexScan { end: i + 1u64, closed: true }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    LexScan { end: n, closed: false }
+}
+
+priv fn syntax_scan_triple_from(bytes: [u8], from: u64, n: u64, quote: u8, escapes: bool) -> LexScan {
+    let i = from
+    while i < n {
+        i = if escapes {
+            std.bytes.find_byte2(bytes, i, n, '\\', quote)
+        } else {
+            std.bytes.find_byte(bytes, i, n, quote)
+        }
+        if i >= n { break }
+        let c = bytes[i]
+        if escapes && c == 92u8 {
+            i += 2u64
+            if i > n { i = n }
+        } else if c == quote && i + 2u64 < n && bytes[i + 1u64] == quote && bytes[i + 2u64] == quote {
+            return LexScan { end: i + 3u64, closed: true }
+        } else {
+            i += 1u64
+        }
+    }
+    LexScan { end: n, closed: false }
+}
+
+priv fn syntax_raw_quote(bytes: [u8], at: u64, n: u64) -> u64 {
+    let i = at + 1u64
+    while i < n && bytes[i] == 35u8 { i += 1u64 }
+    if i < n && bytes[i] == 34u8 { i } else { 0u64 }
+}
+
+priv fn syntax_try_raw_string(mut lexer: Lexer, bytes: [u8], r_at: u64, n: u64) -> u64 {
+    let q = syntax_raw_quote(bytes, r_at, n)
+    if q <= r_at { return 0u64 }
+    let hashes = q - r_at - 1u64
+    let scan = syntax_scan_raw_from(bytes, q + 1u64, n, hashes)
+    if !scan.closed { lexer.state = State.RawString { hashes: hashes } }
+    scan.end
+}

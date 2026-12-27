@@ -1,0 +1,846 @@
+/// Folds constants, normalizes algebra, propagates copies, and removes dead code.
+namespace bawk2;
+
+// ─── Pass 4: Const Fold / Algebraic Norm / Copy-Prop / CSE / DCE ─────────────
+
+priv fn inst_is_pure_dce_safe(ins: IrInst) -> bool {
+    match ins.kind {
+        .Nop | .ConstI | .ConstF | .ConstS | .ConstU
+        | .MovI | .MovF | .MovV | .I2F | .F2I | .V2I | .V2F | .I2V | .F2V | .ToStr
+        | .AddI | .SubI | .MulI | .AddF | .SubF | .MulF | .NegF
+        | .ConcatTake | .CmpI | .CmpF | .CmpV
+        | .LdG | .LdL | .LdSpec | .ArrIn | .ArrLen | .MatchConst => true,
+        .LdFldV | .LdFldNum => (ins.flags & 1u8) != 0u8,
+        .CmpFieldNum => (ins.flags & 0x10u8) != 0u8,
+        .CallBuiltin => match BuiltinFn.from_u8_tag(ins.flags) {
+            .Some(BuiltinFn.Atan2) | .Some(BuiltinFn.Cos) | .Some(BuiltinFn.Sin)
+            | .Some(BuiltinFn.Exp) | .Some(BuiltinFn.Int) | .Some(BuiltinFn.Index)
+            | .Some(BuiltinFn.Length) | .Some(BuiltinFn.Substr)
+            | .Some(BuiltinFn.Tolower) | .Some(BuiltinFn.Toupper) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn inst_def_bank_reg(ins: IrInst) -> (u8, u32) {
+    match ins.kind {
+        .ConstI | .MovI | .F2I | .V2I | .AddI | .SubI | .MulI
+        | .CmpI | .CmpF | .CmpV | .CmpFieldNum | .ArrIn | .ArrLen
+        | .ForInNext | .MatchConst | .MatchDyn | .SubOp | .Getline => (BANK_I, ins.dst),
+        .LdSpec => if (ins.flags & 0x10u8) != 0u8 { (BANK_I, ins.dst) } else { (BANK_V, ins.dst) },
+        .ConstF | .MovF | .I2F | .V2F | .DivModF | .AddF | .SubF | .MulF | .NegF | .PowF
+        | .LdFldNum | .IncFld => (BANK_F, ins.dst),
+        .LdG => if ins.flags == BANK_F { (BANK_F, ins.dst) } else { (BANK_V, ins.dst) },
+        .ConstS | .ConstU | .MovV | .I2V | .F2V | .ToStr | .ConcatAppend | .ConcatTake
+        | .LdL | .LdFldV | .ArrLd | .CallBuiltin => (BANK_V, ins.dst),
+        .CallFn => if ins.dst != OPT_U32_SENTINEL { (BANK_V, ins.dst) } else { (255u8, 0u32) },
+        _ => (255u8, 0u32),
+    }
+}
+
+priv fn inst_clobbers_mem(ins: IrInst) -> bool {
+    match ins.kind {
+        .CallFn | .SubOp | .Getline | .StG | .StL | .StSpec | .StFld | .IncFld
+        | .ArrSt | .ArrAdd | .ArrDel | .ArrDelAll | .ForInBeg | .ForInNext | .ForInEnd => true,
+        .CallBuiltin => ins.flags == BuiltinFn.Split.bytecode_tag() || ins.flags == BuiltinFn.Match.bytecode_tag(),
+        _ => false,
+    }
+}
+
+priv fn inst_is_barrier(ins: IrInst) -> bool {
+    match ins.kind {
+        .Label | .Jmp | .JmpTrue | .JmpFalse | .EnterNumLoop | .Ret
+        | .NextRec | .NextFile | .ExitProg => true,
+        _ => false,
+    }
+}
+
+priv fn inst_is_term(ins: IrInst) -> bool {
+    match ins.kind {
+        .Jmp | .Ret | .NextRec | .NextFile | .ExitProg => true,
+        _ => false,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct CseEntry {
+    pub kind: IrKind,
+    pub flags: u8,
+    pub a: u32,
+    pub b: u32,
+    pub dst: u32,
+    pub is_fld: bool,
+}
+
+priv fn sub_uses_in_inst(ctx: OptCtx, ins: IrInst, mut ui: Vec<u32>, mut uf: Vec<u32>, mut uv: Vec<u32>) {
+    match ins.kind {
+        .MovI | .I2F | .I2V => { ui[ins.a.to_u64()] = ui[ins.a.to_u64()] + 1u32 },
+        .JmpTrue | .JmpFalse => { ui[ins.dst.to_u64()] = ui[ins.dst.to_u64()] + 1u32 },
+        .MovF | .F2I | .F2V | .NegF => { uf[ins.a.to_u64()] = uf[ins.a.to_u64()] + 1u32 },
+        .StG => {
+            if (ins.flags & 0x0fu8) == BANK_F { uf[ins.a.to_u64()] = uf[ins.a.to_u64()] + 1u32 }
+            else { uv[ins.a.to_u64()] = uv[ins.a.to_u64()] + 1u32 }
+        },
+        .MovV | .V2I | .V2F | .StL | .StSpec => { uv[ins.a.to_u64()] = uv[ins.a.to_u64()] + 1u32 },
+        .ToStr => {
+            if ins.flags == BANK_I { ui[ins.a.to_u64()] = ui[ins.a.to_u64()] + 1u32 }
+            else if ins.flags == BANK_F { uf[ins.a.to_u64()] = uf[ins.a.to_u64()] + 1u32 }
+            else { uv[ins.a.to_u64()] = uv[ins.a.to_u64()] + 1u32 }
+        },
+        .PinV => { if ins.flags == 0u8 { uv[ins.dst.to_u64()] = uv[ins.dst.to_u64()] + 1u32 } },
+        .AddI | .SubI | .MulI | .CmpI => { ui[ins.a.to_u64()] = ui[ins.a.to_u64()] + 1u32; ui[ins.b.to_u64()] = ui[ins.b.to_u64()] + 1u32 },
+        .DivModF | .AddF | .SubF | .MulF | .PowF | .CmpF => { uf[ins.a.to_u64()] = uf[ins.a.to_u64()] + 1u32; uf[ins.b.to_u64()] = uf[ins.b.to_u64()] + 1u32 },
+        .CmpV | .ConcatTake | .MatchDyn => { uv[ins.a.to_u64()] = uv[ins.a.to_u64()] + 1u32; uv[ins.b.to_u64()] = uv[ins.b.to_u64()] + 1u32 },
+        .ConcatAppend => { uv[ins.dst.to_u64()] = uv[ins.dst.to_u64()] + 1u32; uv[ins.a.to_u64()] = uv[ins.a.to_u64()] + 1u32 },
+        .CmpFieldNum => {
+            if (ins.flags & 0x10u8) == 0u8 { ui[ins.a.to_u64()] = ui[ins.a.to_u64()] + 1u32 }
+            uf[ins.b.to_u64()] = uf[ins.b.to_u64()] + 1u32
+        },
+        .Ret => {
+            if ins.flags == BANK_I { ui[ins.a.to_u64()] = ui[ins.a.to_u64()] + 1u32 }
+            else if ins.flags == BANK_F { uf[ins.a.to_u64()] = uf[ins.a.to_u64()] + 1u32 }
+            else if ins.flags == BANK_V { uv[ins.a.to_u64()] = uv[ins.a.to_u64()] + 1u32 }
+        },
+        .LdFldV | .LdFldNum => { if (ins.flags & 1u8) == 0u8 { ui[ins.a.to_u64()] = ui[ins.a.to_u64()] + 1u32 } },
+        .StFld => {
+            if (ins.flags & 1u8) == 0u8 { ui[ins.dst.to_u64()] = ui[ins.dst.to_u64()] + 1u32 }
+            uv[ins.a.to_u64()] = uv[ins.a.to_u64()] + 1u32
+        },
+        .IncFld => { if (ins.flags & 0x10u8) == 0u8 { ui[ins.a.to_u64()] = ui[ins.a.to_u64()] + 1u32 } },
+        .ExitProg => { if ins.flags == 1u8 { ui[ins.a.to_u64()] = ui[ins.a.to_u64()] + 1u32 } },
+        .ArrLd | .ArrIn => { uv[ins.b.to_u64()] = uv[ins.b.to_u64()] + 1u32 },
+        .ArrSt => { uv[ins.a.to_u64()] = uv[ins.a.to_u64()] + 1u32; uv[ins.b.to_u64()] = uv[ins.b.to_u64()] + 1u32 },
+        .ArrAdd => { uv[ins.a.to_u64()] = uv[ins.a.to_u64()] + 1u32; uf[ins.b.to_u64()] = uf[ins.b.to_u64()] + 1u32 },
+        .ArrDel | .MatchConst => { uv[ins.a.to_u64()] = uv[ins.a.to_u64()] + 1u32 },
+        .ForInNext => { uv[ins.a.to_u64()] = uv[ins.a.to_u64()] + 1u32 },
+        .PrintRec => { if (ins.flags & 0x0fu8) != RedirKind.None.bytecode_tag() { uv[ins.dst.to_u64()] = uv[ins.dst.to_u64()] + 1u32 } },
+        .PrintArgs => {
+            if (ins.flags & 0x0fu8) != RedirKind.None.bytecode_tag() { uv[ins.dst.to_u64()] = uv[ins.dst.to_u64()] + 1u32 }
+            let rs: Vec<u32> = ctx.arg_lists[ins.a.to_u64()].regs
+            for k in 0..rs.len() { let ridx: u64 = rs[k].to_u64(); uv[ridx] = uv[ridx] + 1u32 }
+        },
+        .PrintFmt => {
+            if (ins.flags & 0x20u8) == 0u8 { uv[ins.dst.to_u64()] = uv[ins.dst.to_u64()] + 1u32 }
+            if (ins.flags & 0x0fu8) != RedirKind.None.bytecode_tag() { uv[ins.b.to_u64()] = uv[ins.b.to_u64()] + 1u32 }
+            let rs: Vec<u32> = ctx.arg_lists[ins.a.to_u64()].regs
+            for k in 0..rs.len() { let ridx: u64 = rs[k].to_u64(); uv[ridx] = uv[ridx] + 1u32 }
+        },
+        .CallBuiltin => {
+            let rs: Vec<u32> = ctx.arg_lists[ins.a.to_u64()].regs
+            for k in 0..rs.len() { let ridx: u64 = rs[k].to_u64(); uv[ridx] = uv[ridx] + 1u32 }
+        },
+        .CallFn => {
+            let mid: u64 = ins.b.to_u64()
+            for k in 0..ctx.call_metas[mid].args.len() {
+                let ca: IrCallArg = ctx.call_metas[mid].args[k]
+                if ca.arg_kind == ARG_KIND_VREG {
+                    uv[ca.slot.to_u64()] = uv[ca.slot.to_u64()] + 1u32
+                } else if ca.arg_kind == ARG_KIND_LOCAL && ca.snap != OPT_U32_SENTINEL {
+                    uv[ca.snap.to_u64()] = uv[ca.snap.to_u64()] + 1u32
+                }
+            }
+        },
+        .SubOp => {
+            let sm: IrSubMeta = ctx.sub_metas[ins.a.to_u64()]
+            if sm.pat_is_vreg { uv[sm.pat_slot.to_u64()] = uv[sm.pat_slot.to_u64()] + 1u32 }
+            uv[sm.repl_vreg.to_u64()] = uv[sm.repl_vreg.to_u64()] + 1u32
+            if sm.tgt_kind == TGT_FLD_IREG { ui[sm.tgt_slot.to_u64()] = ui[sm.tgt_slot.to_u64()] + 1u32 }
+            if sm.tgt_kind == TGT_ARR_ELEM { uv[sm.key_vreg.to_u64()] = uv[sm.key_vreg.to_u64()] + 1u32 }
+        },
+        .Getline => {
+            let gm: IrGetlineMeta = ctx.getline_metas[ins.a.to_u64()]
+            if gm.tgt_kind == TGT_FLD_IREG { ui[gm.tgt_slot.to_u64()] = ui[gm.tgt_slot.to_u64()] + 1u32 }
+            if gm.tgt_kind == TGT_ARR_ELEM { uv[gm.key_vreg.to_u64()] = uv[gm.key_vreg.to_u64()] + 1u32 }
+            if gm.mode is GetlineMode.FromFile || gm.mode is GetlineMode.IntoVarFile || gm.mode is GetlineMode.FromPipe || gm.mode is GetlineMode.IntoVarPipe {
+                uv[gm.src_vreg.to_u64()] = uv[gm.src_vreg.to_u64()] + 1u32
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn count_global_reads(mut ctx: OptCtx) {
+    let ng: u64 = ctx.global_names.len()
+    ctx.global_reads = Vec.filled<u32>(ng, 0u32)
+    for fi in 0..ctx.funcs.len() {
+        if !ctx.funcs[fi].active { continue }
+        for i in 0..ctx.funcs[fi].insts.len() {
+            let ins: IrInst = ctx.funcs[fi].insts[i]
+            match ins.kind {
+                .LdG => { ctx.global_reads[ins.a.to_u64()] = ctx.global_reads[ins.a.to_u64()] + 1u32 },
+                .CallFn => {
+                    let mid: u64 = ins.b.to_u64()
+                    for k in 0..ctx.call_metas[mid].args.len() {
+                        let ca: IrCallArg = ctx.call_metas[mid].args[k]
+                        if ca.arg_kind == ARG_KIND_GLOBAL { ctx.global_reads[ca.slot.to_u64()] = ctx.global_reads[ca.slot.to_u64()] + 1u32 }
+                    }
+                },
+                .SubOp => {
+                    let sm: IrSubMeta = ctx.sub_metas[ins.a.to_u64()]
+                    if sm.tgt_kind == TGT_GLOBAL_V { ctx.global_reads[sm.tgt_slot.to_u64()] = ctx.global_reads[sm.tgt_slot.to_u64()] + 1u32 }
+                },
+                .ArrLen => {
+                    if (ins.flags & 3u8) == ARR_KIND_GLOBAL { ctx.global_reads[ins.a.to_u64()] = ctx.global_reads[ins.a.to_u64()] + 1u32 }
+                },
+                _ => (),
+            }
+        }
+    }
+}
+
+priv fn rewrite_reg(r: u32, tbl: Vec<u32>) -> u32 {
+    let cur: u32 = r
+    let steps: u32 = 0u32
+    while cur.to_u64() < tbl.len() && tbl[cur.to_u64()] != OPT_U32_SENTINEL && steps < 32u32 {
+        cur = tbl[cur.to_u64()]
+        steps += 1u32
+    }
+    cur
+}
+
+priv fn rewrite_inst_uses(mut ctx: OptCtx, ins: IrInst, ci: Vec<u32>, cf: Vec<u32>, cv: Vec<u32>) -> IrInst {
+    let r: IrInst = ins
+    match r.kind {
+        .MovI | .I2F | .I2V => { r.a = rewrite_reg(r.a, ci) },
+        .JmpTrue | .JmpFalse => { r.dst = rewrite_reg(r.dst, ci) },
+        .MovF | .F2I | .F2V | .NegF => { r.a = rewrite_reg(r.a, cf) },
+        .StG => {
+            if (r.flags & 0x0fu8) == BANK_F { r.a = rewrite_reg(r.a, cf) }
+            else { r.a = rewrite_reg(r.a, cv) }
+        },
+        .MovV | .V2I | .V2F | .StL | .StSpec => { r.a = rewrite_reg(r.a, cv) },
+        .ToStr => {
+            if r.flags == BANK_I { r.a = rewrite_reg(r.a, ci) }
+            else if r.flags == BANK_F { r.a = rewrite_reg(r.a, cf) }
+            else { r.a = rewrite_reg(r.a, cv) }
+        },
+        .PinV => { if r.flags == 0u8 { r.dst = rewrite_reg(r.dst, cv) } },
+        .AddI | .SubI | .MulI | .CmpI => { r.a = rewrite_reg(r.a, ci); r.b = rewrite_reg(r.b, ci) },
+        .DivModF | .AddF | .SubF | .MulF | .PowF | .CmpF => { r.a = rewrite_reg(r.a, cf); r.b = rewrite_reg(r.b, cf) },
+        .CmpV | .ConcatTake | .MatchDyn => { r.a = rewrite_reg(r.a, cv); r.b = rewrite_reg(r.b, cv) },
+        .ConcatAppend => { r.a = rewrite_reg(r.a, cv) },
+        .CmpFieldNum => {
+            if (r.flags & 0x10u8) == 0u8 { r.a = rewrite_reg(r.a, ci) }
+            r.b = rewrite_reg(r.b, cf)
+        },
+        .Ret => {
+            if r.flags == BANK_I { r.a = rewrite_reg(r.a, ci) }
+            else if r.flags == BANK_F { r.a = rewrite_reg(r.a, cf) }
+            else if r.flags == BANK_V { r.a = rewrite_reg(r.a, cv) }
+        },
+        .LdFldV | .LdFldNum => { if (r.flags & 1u8) == 0u8 { r.a = rewrite_reg(r.a, ci) } },
+        .StFld => {
+            if (r.flags & 1u8) == 0u8 { r.dst = rewrite_reg(r.dst, ci) }
+            r.a = rewrite_reg(r.a, cv)
+        },
+        .IncFld => { if (r.flags & 0x10u8) == 0u8 { r.a = rewrite_reg(r.a, ci) } },
+        .ExitProg => { if r.flags == 1u8 { r.a = rewrite_reg(r.a, ci) } },
+        .ArrLd | .ArrIn => { r.b = rewrite_reg(r.b, cv) },
+        .ArrSt => { r.a = rewrite_reg(r.a, cv); r.b = rewrite_reg(r.b, cv) },
+        .ArrAdd => { r.a = rewrite_reg(r.a, cv); r.b = rewrite_reg(r.b, cf) },
+        .ArrDel | .MatchConst => { r.a = rewrite_reg(r.a, cv) },
+        .PrintRec => { if (r.flags & 0x0fu8) != RedirKind.None.bytecode_tag() { r.dst = rewrite_reg(r.dst, cv) } },
+        .PrintArgs => {
+            if (r.flags & 0x0fu8) != RedirKind.None.bytecode_tag() { r.dst = rewrite_reg(r.dst, cv) }
+            let al: u64 = r.a.to_u64()
+            for k in 0..ctx.arg_lists[al].regs.len() {
+                ctx.arg_lists[al].regs[k] = rewrite_reg(ctx.arg_lists[al].regs[k], cv)
+            }
+        },
+        .PrintFmt => {
+            if (r.flags & 0x20u8) == 0u8 { r.dst = rewrite_reg(r.dst, cv) }
+            if (r.flags & 0x0fu8) != RedirKind.None.bytecode_tag() { r.b = rewrite_reg(r.b, cv) }
+            let al: u64 = r.a.to_u64()
+            for k in 0..ctx.arg_lists[al].regs.len() {
+                ctx.arg_lists[al].regs[k] = rewrite_reg(ctx.arg_lists[al].regs[k], cv)
+            }
+        },
+        .CallBuiltin => {
+            let al: u64 = r.a.to_u64()
+            for k in 0..ctx.arg_lists[al].regs.len() {
+                ctx.arg_lists[al].regs[k] = rewrite_reg(ctx.arg_lists[al].regs[k], cv)
+            }
+        },
+        .CallFn => {
+            let mid: u64 = r.b.to_u64()
+            for k in 0..ctx.call_metas[mid].args.len() {
+                let ca: IrCallArg = ctx.call_metas[mid].args[k]
+                if ca.arg_kind == ARG_KIND_VREG {
+                    ctx.call_metas[mid].args[k].slot = rewrite_reg(ca.slot, cv)
+                } else if ca.arg_kind == ARG_KIND_LOCAL && ca.snap != OPT_U32_SENTINEL {
+                    ctx.call_metas[mid].args[k].snap = rewrite_reg(ca.snap, cv)
+                }
+            }
+        },
+        .SubOp => {
+            let mid: u64 = r.a.to_u64()
+            if ctx.sub_metas[mid].pat_is_vreg { ctx.sub_metas[mid].pat_slot = rewrite_reg(ctx.sub_metas[mid].pat_slot, cv) }
+            ctx.sub_metas[mid].repl_vreg = rewrite_reg(ctx.sub_metas[mid].repl_vreg, cv)
+            if ctx.sub_metas[mid].tgt_kind == TGT_FLD_IREG { ctx.sub_metas[mid].tgt_slot = rewrite_reg(ctx.sub_metas[mid].tgt_slot, ci) }
+            if ctx.sub_metas[mid].tgt_kind == TGT_ARR_ELEM { ctx.sub_metas[mid].key_vreg = rewrite_reg(ctx.sub_metas[mid].key_vreg, cv) }
+        },
+        .Getline => {
+            let mid: u64 = r.a.to_u64()
+            if ctx.getline_metas[mid].tgt_kind == TGT_FLD_IREG { ctx.getline_metas[mid].tgt_slot = rewrite_reg(ctx.getline_metas[mid].tgt_slot, ci) }
+            if ctx.getline_metas[mid].tgt_kind == TGT_ARR_ELEM { ctx.getline_metas[mid].key_vreg = rewrite_reg(ctx.getline_metas[mid].key_vreg, cv) }
+            let m: GetlineMode = ctx.getline_metas[mid].mode
+            if m is GetlineMode.FromFile || m is GetlineMode.IntoVarFile || m is GetlineMode.FromPipe || m is GetlineMode.IntoVarPipe {
+                ctx.getline_metas[mid].src_vreg = rewrite_reg(ctx.getline_metas[mid].src_vreg, cv)
+            }
+        },
+        _ => (),
+    }
+    r
+}
+
+priv fn kill_reg_in_tbl(mut tbl: Vec<u32>, reg: u32) {
+    if reg.to_u64() < tbl.len() { tbl[reg.to_u64()] = OPT_U32_SENTINEL }
+    for slot in mut tbl {
+        if slot == reg { slot = OPT_U32_SENTINEL }
+    }
+}
+
+/// Runs one fold/CSE/DCE round on `fi`. All active functions must be lowered and inlined before
+/// whole-program `StG` DCE starts, and callers must refresh `ctx.global_reads` via
+/// `count_global_reads` before each round (re-counting cannot restore already-deleted stores).
+priv fn pass4_fold_func(mut ctx: OptCtx, fi: u64) -> bool fails { CompileError } {
+    let changed: bool = false
+    let ni: u64 = ctx.funcs[fi].n_i.to_u64()
+    let nf: u64 = ctx.funcs[fi].n_f.to_u64()
+    let nv: u64 = ctx.funcs[fi].n_v.to_u64()
+    let ng: u64 = ctx.global_names.len()
+    let nl: u64 = ctx.funcs[fi].local_names.len()
+
+    let ci: Vec<u32> = Vec.filled<u32>(ni, OPT_U32_SENTINEL)
+    let cf: Vec<u32> = Vec.filled<u32>(nf, OPT_U32_SENTINEL)
+    let cv: Vec<u32> = Vec.filled<u32>(nv, OPT_U32_SENTINEL)
+    let ki_has: Vec<bool> = Vec.filled<bool>(ni, false)
+    let ki_val: Vec<i64> = Vec.filled<i64>(ni, 0)
+    let kf_has: Vec<bool> = Vec.filled<bool>(nf, false)
+    let kf_val: Vec<f64> = Vec.filled<f64>(nf, 0.0)
+    let kv_is_i: Vec<bool> = Vec.filled<bool>(nv, false)
+    let kv_ireg: Vec<u32> = Vec.filled<u32>(nv, 0u32)
+    let kv_is_f: Vec<bool> = Vec.filled<bool>(nv, false)
+    let kv_freg: Vec<u32> = Vec.filled<u32>(nv, 0u32)
+    let kv_is_fld: Vec<bool> = Vec.filled<bool>(nv, false)
+    let kv_fld_const: Vec<bool> = Vec.filled<bool>(nv, false)
+    let kv_fld_k: Vec<u32> = Vec.filled<u32>(nv, 0u32)
+    let kv_fld_out_idx: Vec<u64> = Vec.filled<u64>(nv, 0)
+    let not_of: Vec<u32> = Vec.filled<u32>(ni, OPT_U32_SENTINEL)
+    let bi_bool: Vec<bool> = Vec.filled<bool>(ni, false)
+    let bf_nnz: Vec<bool> = Vec.filled<bool>(nf, false)
+    for k in 0..ni { bi_bool[k] = ctx.funcs[fi].i_is_bool[k] }
+    for k in 0..nf { bf_nnz[k] = ctx.funcs[fi].f_non_neg_zero[k] }
+    let g_val: Vec<u32> = Vec.filled<u32>(ng, OPT_U32_SENTINEL)
+    let l_val: Vec<u32> = Vec.filled<u32>(nl, OPT_U32_SENTINEL)
+    let cse: Vec<CseEntry> = []
+
+    let n: u64 = ctx.funcs[fi].insts.len()
+    let out: Vec<IrInst> = Vec.with_capacity(n)
+    let dead_tail: bool = false
+    let ui_pre: Vec<u32> = Vec.filled<u32>(ni, 0u32)
+    let uf_pre: Vec<u32> = Vec.filled<u32>(nf, 0u32)
+    let uv_pre: Vec<u32> = Vec.filled<u32>(nv, 0u32)
+    for pidx in 0..n {
+        sub_uses_in_inst(ctx, ctx.funcs[fi].insts[pidx], mut ui_pre, mut uf_pre, mut uv_pre)
+    }
+    for idx in 0..n {
+        let ins: IrInst = ctx.funcs[fi].insts[idx]
+        if ins.kind is IrKind.Nop { continue }
+        if dead_tail && !(ins.kind is IrKind.Label) {
+            changed = true
+            continue
+        }
+        if ins.kind is IrKind.Label {
+            dead_tail = false
+            for k in 0..ni { ci[k] = OPT_U32_SENTINEL; ki_has[k] = false; not_of[k] = OPT_U32_SENTINEL; bi_bool[k] = ctx.funcs[fi].i_is_bool[k] }
+            for k in 0..nf { cf[k] = OPT_U32_SENTINEL; kf_has[k] = false; bf_nnz[k] = ctx.funcs[fi].f_non_neg_zero[k] }
+            for k in 0..nv { cv[k] = OPT_U32_SENTINEL; kv_is_i[k] = false; kv_is_f[k] = false; kv_is_fld[k] = false }
+            for k in 0..ng { g_val[k] = OPT_U32_SENTINEL }
+            for k in 0..nl { l_val[k] = OPT_U32_SENTINEL }
+            cse.clear()
+            out.push(ins)
+            continue
+        }
+
+        let orig_a: u32 = ins.a
+        let orig_b: u32 = ins.b
+        ins = rewrite_inst_uses(mut ctx, ins, ci, cf, cv)
+
+        // Simplify V2I/V2F of just-boxed I2V/F2V.
+        if ins.kind is IrKind.V2F && kv_is_f[ins.a.to_u64()] {
+            let src_f: u32 = kv_freg[ins.a.to_u64()]
+            ins = mk_ir(IrKind.MovF, 0u8, ins.dst, src_f, 0u32, ins.line)
+            changed = true
+        } else if ins.kind is IrKind.V2F && kv_is_i[ins.a.to_u64()] {
+            let src_i: u32 = kv_ireg[ins.a.to_u64()]
+            ins = mk_ir(IrKind.I2F, 0u8, ins.dst, src_i, 0u32, ins.line)
+            changed = true
+        } else if ins.kind is IrKind.V2I && ins.flags == 0u8 && kv_is_i[ins.a.to_u64()] {
+            let src_i: u32 = kv_ireg[ins.a.to_u64()]
+            ins = mk_ir(IrKind.MovI, 0u8, ins.dst, src_i, 0u32, ins.line)
+            changed = true
+        } else if ins.kind is IrKind.V2I && ins.flags == 1u8 && kv_is_i[ins.a.to_u64()] {
+            let src_i: u32 = kv_ireg[ins.a.to_u64()]
+            if bi_bool[src_i.to_u64()] {
+                ins = mk_ir(IrKind.MovI, 0u8, ins.dst, src_i, 0u32, ins.line)
+                changed = true
+            }
+        }
+
+        // Fuse single-use V2F(LdFldV) -> LdFldNum when no record-clobber intervened.
+        if ins.kind is IrKind.V2F && kv_is_fld[ins.a.to_u64()] && uv_pre[ins.a.to_u64()] == 1u32 {
+            let fa: u64 = ins.a.to_u64()
+            if kv_fld_const[fa] {
+                ins = mk_ir(IrKind.LdFldNum, 1u8, ins.dst, kv_fld_k[fa], 0u32, ins.line)
+                changed = true
+            } else if orig_a == ins.a && out.len() > 0 && kv_fld_out_idx[fa] + 1 == out.len() {
+                out[kv_fld_out_idx[fa]] = mk_ir(IrKind.Nop, 0u8, 0u32, 0u32, 0u32, 0u32)
+                ins = mk_ir(IrKind.LdFldNum, 0u8, ins.dst, kv_fld_k[fa], 0u32, ins.line)
+                changed = true
+            }
+        }
+
+        // Fuse CmpV(LdFldV, num) / CmpV(num, LdFldV) -> CmpFieldNum.
+        if ins.kind is IrKind.CmpV {
+            let fa: u64 = ins.a.to_u64()
+            let fb: u64 = ins.b.to_u64()
+            let a_is_fld: bool = kv_is_fld[fa]
+            let b_is_fld: bool = kv_is_fld[fb]
+            let a_is_num: bool = kv_is_f[fa] || kv_is_i[fa]
+            let b_is_num: bool = kv_is_f[fb] || kv_is_i[fb]
+            if (a_is_fld && b_is_num && !b_is_fld) || (b_is_fld && a_is_num && !a_is_fld) {
+                let fld_on_a: bool = a_is_fld
+                let fv: u64 = if fld_on_a { fa } else { fb }
+                let num_v: u64 = if fld_on_a { fb } else { fa }
+                let fld_orig: u32 = if fld_on_a { orig_a } else { orig_b }
+                let fc: bool = kv_fld_const[fv]
+                let oi: u64 = kv_fld_out_idx[fv]
+                let dyn_adj: bool = !fc && uv_pre[fv] == 1u32 && fld_orig == fv.to_u32() && out.len() > 0 && oi + 1 == out.len()
+                if fc || dyn_adj {
+                    let nf_reg: u32 = if kv_is_f[num_v] {
+                        kv_freg[num_v]
+                    } else {
+                        let nr: u32 = fresh_f(mut ctx.funcs[fi], true)
+                        cf.push(OPT_U32_SENTINEL)
+                        kf_has.push(false)
+                        kf_val.push(0.0)
+                        bf_nnz.push(true)
+                        nf += 1
+                        out.push(mk_ir(IrKind.I2F, 0u8, nr, kv_ireg[num_v], 0u32, ins.line))
+                        nr
+                    }
+                    if dyn_adj {
+                        out[oi] = mk_ir(IrKind.Nop, 0u8, 0u32, 0u32, 0u32, 0u32)
+                    }
+                    let rop0: RelOp = rel_op_of_tag(ins.flags)
+                    let rop: RelOp = if fld_on_a { rop0 } else { flip_rel_op(rop0) }
+                    let cfl: u8 = rop.bytecode_tag() | (if fc { 0x10u8 } else { 0u8 })
+                    ins = mk_ir(IrKind.CmpFieldNum, cfl, ins.dst, kv_fld_k[fv], nf_reg, ins.line)
+                    changed = true
+                }
+            }
+        }
+
+        // Convert LdG/LdL to MovV when recently stored/loaded in same block.
+        if ins.kind is IrKind.LdG && ins.flags == BANK_V && g_val[ins.a.to_u64()] != OPT_U32_SENTINEL {
+            ins = mk_ir(IrKind.MovV, 0u8, ins.dst, g_val[ins.a.to_u64()], 0u32, ins.line)
+            changed = true
+        } else if ins.kind is IrKind.LdL && ins.flags == BANK_V && l_val[ins.a.to_u64()] != OPT_U32_SENTINEL {
+            ins = mk_ir(IrKind.MovV, 0u8, ins.dst, l_val[ins.a.to_u64()], 0u32, ins.line)
+            changed = true
+        }
+
+        // Fold `!!b -> b` ONLY when `b` is proven boolean.
+        if ins.kind is IrKind.CmpI && ins.flags == RelOp.Eq.bytecode_tag() {
+            let is_a_zero: bool = ki_has[ins.a.to_u64()] && ki_val[ins.a.to_u64()] == 0
+            let is_b_zero: bool = ki_has[ins.b.to_u64()] && ki_val[ins.b.to_u64()] == 0
+            let inner: u32 = if is_b_zero { ins.a } else if is_a_zero { ins.b } else { OPT_U32_SENTINEL }
+            if inner != OPT_U32_SENTINEL && not_of[inner.to_u64()] != OPT_U32_SENTINEL {
+                let orig: u32 = not_of[inner.to_u64()]
+                if bi_bool[orig.to_u64()] {
+                    ins = mk_ir(IrKind.MovI, 0u8, ins.dst, orig, 0u32, ins.line)
+                    changed = true
+                }
+            }
+        }
+
+        // Algebraic normalization: canonicalize commutative ops (const on RHS) & flip Gt/Ge -> Lt/Le.
+        match ins.kind {
+            .AddI | .MulI => {
+                if ki_has[ins.a.to_u64()] && !ki_has[ins.b.to_u64()] {
+                    let t: u32 = ins.a; ins.a = ins.b; ins.b = t; changed = true
+                }
+            },
+            .AddF | .MulF => {
+                if kf_has[ins.a.to_u64()] && !kf_has[ins.b.to_u64()] {
+                    let t: u32 = ins.a; ins.a = ins.b; ins.b = t; changed = true
+                }
+                // Elide `+ 0.0` ONLY when non-neg-zero is proved!
+                if ins.kind is IrKind.AddF && kf_has[ins.b.to_u64()] && kf_val[ins.b.to_u64()] == 0.0 && bf_nnz[ins.a.to_u64()] {
+                    ins = mk_ir(IrKind.MovF, 0u8, ins.dst, ins.a, 0u32, ins.line)
+                    changed = true
+                }
+            },
+            .CmpI | .CmpF | .CmpV => {
+                let rop: RelOp = rel_op_of_tag(ins.flags)
+                if rop is RelOp.Gt || rop is RelOp.Ge {
+                    let t: u32 = ins.a; ins.a = ins.b; ins.b = t
+                    ins.flags = flip_rel_op(rop).bytecode_tag()
+                    changed = true
+                } else if (rop is RelOp.Eq || rop is RelOp.Ne) {
+                    let a_c: bool = if ins.kind is IrKind.CmpI { ki_has[ins.a.to_u64()] } else if ins.kind is IrKind.CmpF { kf_has[ins.a.to_u64()] } else { false }
+                    let b_c: bool = if ins.kind is IrKind.CmpI { ki_has[ins.b.to_u64()] } else if ins.kind is IrKind.CmpF { kf_has[ins.b.to_u64()] } else { false }
+                    if a_c && !b_c {
+                        let t: u32 = ins.a; ins.a = ins.b; ins.b = t; changed = true
+                    }
+                }
+            },
+            _ => (),
+        }
+
+        // Constant folding (never fold DivModF by 0.0; preserve -0.0 via opt_neg_f64).
+        match ins.kind {
+            .I2F => {
+                if ki_has[ins.a.to_u64()] {
+                    let fv: f64 = ki_val[ins.a.to_u64()].to_f64()
+                    let fc: u32 = add_f_const(mut ctx, fv, ins.line)?
+                    ins = mk_ir(IrKind.ConstF, 0u8, ins.dst, fc, 0u32, ins.line)
+                    changed = true
+                }
+            },
+            .F2I => {
+                if kf_has[ins.a.to_u64()] && is_exact_i53(kf_val[ins.a.to_u64()]) {
+                    let ic: u32 = add_i_const(mut ctx, kf_val[ins.a.to_u64()].to_i64(), ins.line)?
+                    ins = mk_ir(IrKind.ConstI, 0u8, ins.dst, ic, 0u32, ins.line)
+                    changed = true
+                }
+            },
+            .NegF => {
+                if kf_has[ins.a.to_u64()] {
+                    let nv_: f64 = opt_neg_f64(kf_val[ins.a.to_u64()])
+                    let fc: u32 = add_f_const(mut ctx, nv_, ins.line)?
+                    ins = mk_ir(IrKind.ConstF, 0u8, ins.dst, fc, 0u32, ins.line)
+                    changed = true
+                }
+            },
+            .AddI => {
+                if ki_has[ins.a.to_u64()] && ki_has[ins.b.to_u64()] {
+                    if checked_i53_add(ki_val[ins.a.to_u64()], ki_val[ins.b.to_u64()]) is .Some(v) {
+                        let c: u32 = add_i_const(mut ctx, v, ins.line)?; ins = mk_ir(IrKind.ConstI, 0u8, ins.dst, c, 0u32, ins.line); changed = true
+                    }
+                }
+            },
+            .SubI => {
+                if ki_has[ins.a.to_u64()] && ki_has[ins.b.to_u64()] {
+                    if checked_i53_sub(ki_val[ins.a.to_u64()], ki_val[ins.b.to_u64()]) is .Some(v) {
+                        let c: u32 = add_i_const(mut ctx, v, ins.line)?; ins = mk_ir(IrKind.ConstI, 0u8, ins.dst, c, 0u32, ins.line); changed = true
+                    }
+                }
+            },
+            .MulI => {
+                if ki_has[ins.a.to_u64()] && ki_has[ins.b.to_u64()] {
+                    if checked_i53_mul(ki_val[ins.a.to_u64()], ki_val[ins.b.to_u64()]) is .Some(v) {
+                        let c: u32 = add_i_const(mut ctx, v, ins.line)?; ins = mk_ir(IrKind.ConstI, 0u8, ins.dst, c, 0u32, ins.line); changed = true
+                    }
+                }
+            },
+            .AddF => {
+                if kf_has[ins.a.to_u64()] && kf_has[ins.b.to_u64()] {
+                    let c: u32 = add_f_const(mut ctx, kf_val[ins.a.to_u64()] + kf_val[ins.b.to_u64()], ins.line)?
+                    ins = mk_ir(IrKind.ConstF, 0u8, ins.dst, c, 0u32, ins.line)
+                    changed = true
+                }
+            },
+            .SubF => {
+                if kf_has[ins.a.to_u64()] && kf_has[ins.b.to_u64()] {
+                    let c: u32 = add_f_const(mut ctx, kf_val[ins.a.to_u64()] - kf_val[ins.b.to_u64()], ins.line)?
+                    ins = mk_ir(IrKind.ConstF, 0u8, ins.dst, c, 0u32, ins.line)
+                    changed = true
+                }
+            },
+            .MulF => {
+                if kf_has[ins.a.to_u64()] && kf_has[ins.b.to_u64()] {
+                    let c: u32 = add_f_const(mut ctx, kf_val[ins.a.to_u64()] * kf_val[ins.b.to_u64()], ins.line)?
+                    ins = mk_ir(IrKind.ConstF, 0u8, ins.dst, c, 0u32, ins.line)
+                    changed = true
+                }
+            },
+            .DivModF => {
+                if kf_has[ins.a.to_u64()] && kf_has[ins.b.to_u64()] && kf_val[ins.b.to_u64()] != 0.0 {
+                    let res: Option<f64> = if ins.flags == 0u8 {
+                        .Some(kf_val[ins.a.to_u64()] / kf_val[ins.b.to_u64()])
+                    } else {
+                        try { .Some(awk_mod(kf_val[ins.a.to_u64()], kf_val[ins.b.to_u64()])?) } catch { RuntimeError { .. } => .None }
+                    }
+                    if res is .Some(v) {
+                        let c: u32 = add_f_const(mut ctx, v, ins.line)?; ins = mk_ir(IrKind.ConstF, 0u8, ins.dst, c, 0u32, ins.line); changed = true
+                    }
+                }
+            },
+            .CmpI => {
+                if ki_has[ins.a.to_u64()] && ki_has[ins.b.to_u64()] {
+                    let v: i64 = eval_rel_i(rel_op_of_tag(ins.flags), ki_val[ins.a.to_u64()], ki_val[ins.b.to_u64()])
+                    let c: u32 = add_i_const(mut ctx, v, ins.line)?
+                    ins = mk_ir(IrKind.ConstI, 0u8, ins.dst, c, 0u32, ins.line)
+                    changed = true
+                }
+            },
+            .CmpF => {
+                if kf_has[ins.a.to_u64()] && kf_has[ins.b.to_u64()] {
+                    let v: i64 = eval_rel_f(rel_op_of_tag(ins.flags), kf_val[ins.a.to_u64()], kf_val[ins.b.to_u64()])
+                    let c: u32 = add_i_const(mut ctx, v, ins.line)?
+                    ins = mk_ir(IrKind.ConstI, 0u8, ins.dst, c, 0u32, ins.line)
+                    changed = true
+                }
+            },
+            .JmpTrue => {
+                if ki_has[ins.dst.to_u64()] {
+                    changed = true
+                    if ki_val[ins.dst.to_u64()] != 0 {
+                        ins = mk_ir(IrKind.Jmp, 0u8, 0u32, ins.a, 0u32, ins.line)
+                    } else {
+                        continue
+                    }
+                }
+            },
+            .JmpFalse => {
+                if ki_has[ins.dst.to_u64()] {
+                    changed = true
+                    if ki_val[ins.dst.to_u64()] == 0 {
+                        ins = mk_ir(IrKind.Jmp, 0u8, 0u32, ins.a, 0u32, ins.line)
+                    } else {
+                        continue
+                    }
+                }
+            },
+            _ => (),
+        }
+
+        // Local CSE for pure non-move ops.
+        let is_cse_cand: bool = match ins.kind {
+            .ConstI | .ConstF | .ConstS | .I2F | .AddI | .SubI | .MulI
+            | .AddF | .SubF | .MulF | .NegF | .CmpI | .CmpF | .CmpV => true,
+            .LdFldV | .LdFldNum => (ins.flags & 1u8) != 0u8,
+            _ => false,
+        }
+        if is_cse_cand {
+            let hit: u32 = OPT_U32_SENTINEL
+            for k in 0..cse.len() {
+                let e: CseEntry = cse[k]
+                if e.kind == ins.kind && e.flags == ins.flags && e.a == ins.a && e.b == ins.b {
+                    hit = e.dst
+                    break
+                }
+            }
+            if hit != OPT_U32_SENTINEL && hit != ins.dst {
+                let (db, _) = inst_def_bank_reg(ins)
+                if db == BANK_I { ins = mk_ir(IrKind.MovI, 0u8, ins.dst, hit, 0u32, ins.line); changed = true }
+                else if db == BANK_F { ins = mk_ir(IrKind.MovF, 0u8, ins.dst, hit, 0u32, ins.line); changed = true }
+                else if db == BANK_V { ins = mk_ir(IrKind.MovV, 0u8, ins.dst, hit, 0u32, ins.line); changed = true }
+            } else {
+                let is_fld: bool = ins.kind is IrKind.LdFldV || ins.kind is IrKind.LdFldNum
+                if cse.len() < 128 {
+                    cse.push(CseEntry { kind: ins.kind, flags: ins.flags, a: ins.a, b: ins.b, dst: ins.dst, is_fld })
+                }
+            }
+        }
+
+        // Update tracking tables for the definition / side effects of `ins`.
+        let (db, dr) = inst_def_bank_reg(ins)
+        if db == BANK_I {
+            let prev_src_bool: bool = if ins.kind is IrKind.MovI && ins.dst != ins.a { bi_bool[ins.a.to_u64()] } else { false }
+            let prev_src_not: u32 = if ins.kind is IrKind.MovI && ins.dst != ins.a { not_of[ins.a.to_u64()] } else { OPT_U32_SENTINEL }
+            let prev_not_src: u32 = if ins.kind is IrKind.CmpI && ins.flags == RelOp.Eq.bytecode_tag() {
+                if ki_has[ins.b.to_u64()] && ki_val[ins.b.to_u64()] == 0 { ins.a }
+                else if ki_has[ins.a.to_u64()] && ki_val[ins.a.to_u64()] == 0 { ins.b }
+                else { OPT_U32_SENTINEL }
+            } else { OPT_U32_SENTINEL }
+            kill_reg_in_tbl(mut ci, dr)
+            kill_reg_in_tbl(mut not_of, dr)
+            ki_has[dr.to_u64()] = false
+            bi_bool[dr.to_u64()] = ctx.funcs[fi].i_is_bool[dr.to_u64()]
+            if ins.kind is IrKind.ConstI {
+                ki_has[dr.to_u64()] = true
+                ki_val[dr.to_u64()] = ctx.i_consts[ins.a.to_u64()]
+                let v: i64 = ki_val[dr.to_u64()]
+                if v == 0 || v == 1 { bi_bool[dr.to_u64()] = true }
+            } else if ins.kind is IrKind.MovI && ins.dst != ins.a {
+                ci[dr.to_u64()] = ins.a
+                ki_has[dr.to_u64()] = ki_has[ins.a.to_u64()]
+                ki_val[dr.to_u64()] = ki_val[ins.a.to_u64()]
+                bi_bool[dr.to_u64()] = prev_src_bool || bi_bool[dr.to_u64()]
+                if prev_src_not != dr { not_of[dr.to_u64()] = prev_src_not }
+            } else if prev_not_src != OPT_U32_SENTINEL && prev_not_src != dr {
+                not_of[dr.to_u64()] = prev_not_src
+            }
+            for k in 0..nv {
+                if kv_is_i[k] && kv_ireg[k] == dr { kv_is_i[k] = false }
+                if kv_is_fld[k] && !kv_fld_const[k] && kv_fld_k[k] == dr { kv_is_fld[k] = false }
+            }
+        } else if db == BANK_F {
+            let prev_f_nnz: bool = if ins.kind is IrKind.MovF && ins.dst != ins.a {
+                bf_nnz[ins.a.to_u64()]
+            } else if ins.kind is IrKind.AddF {
+                bf_nnz[ins.a.to_u64()] || bf_nnz[ins.b.to_u64()]
+            } else { false }
+            kill_reg_in_tbl(mut cf, dr)
+            kf_has[dr.to_u64()] = false
+            bf_nnz[dr.to_u64()] = ctx.funcs[fi].f_non_neg_zero[dr.to_u64()]
+            if ins.kind is IrKind.ConstF {
+                kf_has[dr.to_u64()] = true
+                kf_val[dr.to_u64()] = ctx.f_consts[ins.a.to_u64()]
+                if !is_neg_zero(kf_val[dr.to_u64()]) { bf_nnz[dr.to_u64()] = true }
+            } else if ins.kind is IrKind.MovF && ins.dst != ins.a {
+                cf[dr.to_u64()] = ins.a
+                kf_has[dr.to_u64()] = kf_has[ins.a.to_u64()]
+                kf_val[dr.to_u64()] = kf_val[ins.a.to_u64()]
+                bf_nnz[dr.to_u64()] = prev_f_nnz || bf_nnz[dr.to_u64()]
+            } else if ins.kind is IrKind.AddF {
+                if prev_f_nnz { bf_nnz[dr.to_u64()] = true }
+            }
+            for k in 0..nv { if kv_is_f[k] && kv_freg[k] == dr { kv_is_f[k] = false } }
+        } else if db == BANK_V {
+            kill_reg_in_tbl(mut cv, dr)
+            kv_is_i[dr.to_u64()] = false
+            kv_is_f[dr.to_u64()] = false
+            kv_is_fld[dr.to_u64()] = false
+            for k in 0..ng { if g_val[k] == dr { g_val[k] = OPT_U32_SENTINEL } }
+            for k in 0..nl { if l_val[k] == dr { l_val[k] = OPT_U32_SENTINEL } }
+            if ins.kind is IrKind.MovV && ins.dst != ins.a {
+                cv[dr.to_u64()] = ins.a
+                kv_is_i[dr.to_u64()] = kv_is_i[ins.a.to_u64()]
+                kv_ireg[dr.to_u64()] = kv_ireg[ins.a.to_u64()]
+                kv_is_f[dr.to_u64()] = kv_is_f[ins.a.to_u64()]
+                kv_freg[dr.to_u64()] = kv_freg[ins.a.to_u64()]
+                if kv_is_fld[ins.a.to_u64()] && kv_fld_const[ins.a.to_u64()] {
+                    kv_is_fld[dr.to_u64()] = true
+                    kv_fld_const[dr.to_u64()] = true
+                    kv_fld_k[dr.to_u64()] = kv_fld_k[ins.a.to_u64()]
+                }
+            } else if ins.kind is IrKind.I2V {
+                kv_is_i[dr.to_u64()] = true; kv_ireg[dr.to_u64()] = ins.a
+            } else if ins.kind is IrKind.F2V {
+                kv_is_f[dr.to_u64()] = true; kv_freg[dr.to_u64()] = ins.a
+            } else if ins.kind is IrKind.LdFldV {
+                kv_is_fld[dr.to_u64()] = true
+                kv_fld_const[dr.to_u64()] = (ins.flags & 1u8) != 0u8
+                kv_fld_k[dr.to_u64()] = ins.a
+                kv_fld_out_idx[dr.to_u64()] = out.len()
+            } else if ins.kind is IrKind.LdG && ins.flags == BANK_V {
+                g_val[ins.a.to_u64()] = dr
+            } else if ins.kind is IrKind.LdL && ins.flags == BANK_V {
+                l_val[ins.a.to_u64()] = dr
+            }
+        }
+        // Invalidate CSE entries killed by `dr` or record-clobbering ops.
+        if db != 255u8 {
+            let k: u64 = 0
+            while k < cse.len() {
+                let e: CseEntry = cse[k]
+                if e.dst == dr || e.a == dr || e.b == dr {
+                    let _ = cse.swap_remove(k) ?? break
+                } else {
+                    k += 1
+                }
+            }
+        }
+        if ins.kind is IrKind.StG {
+            g_val[ins.dst.to_u64()] = ins.a
+        } else if ins.kind is IrKind.StL {
+            l_val[ins.dst.to_u64()] = ins.a
+        } else if inst_clobbers_mem(ins) {
+            if ins.kind is IrKind.CallFn || ins.kind is IrKind.SubOp || ins.kind is IrKind.Getline {
+                for k in 0..ng { g_val[k] = OPT_U32_SENTINEL }
+                for k in 0..nl { l_val[k] = OPT_U32_SENTINEL }
+            }
+            if ins.kind is IrKind.StFld || ins.kind is IrKind.IncFld || ins.kind is IrKind.StSpec || ins.kind is IrKind.Getline || ins.kind is IrKind.SubOp || ins.kind is IrKind.CallFn {
+                for k in 0..nv { kv_is_fld[k] = false }
+                let k: u64 = 0
+                while k < cse.len() {
+                    if cse[k].is_fld { let _ = cse.swap_remove(k) ?? break } else { k += 1 }
+                }
+            }
+        }
+
+        if inst_is_term(ins) {
+            dead_tail = true
+        }
+        out.push(ins)
+    }
+    ctx.funcs[fi].insts = move out
+
+    // DCE + unused label cleanup.
+    let ui: Vec<u32> = Vec.filled<u32>(ni, 0u32)
+    let uf: Vec<u32> = Vec.filled<u32>(nf, 0u32)
+    let uv: Vec<u32> = Vec.filled<u32>(nv, 0u32)
+    let ul: Vec<u32> = Vec.filled<u32>(ctx.funcs[fi].n_labels.to_u64(), 0u32)
+    let local_reads: Vec<u32> = Vec.filled<u32>(nl, 0u32)
+    for i in 0..ctx.funcs[fi].insts.len() {
+        let ins: IrInst = ctx.funcs[fi].insts[i]
+        sub_uses_in_inst(ctx, ins, mut ui, mut uf, mut uv)
+        if ins.kind is IrKind.Jmp || ins.kind is IrKind.JmpTrue || ins.kind is IrKind.JmpFalse {
+            ul[ins.a.to_u64()] = ul[ins.a.to_u64()] + 1u32
+        } else if ins.kind is IrKind.EnterNumLoop {
+            ul[ins.a.to_u64()] = ul[ins.a.to_u64()] + 1u32
+        } else if ins.kind is IrKind.LdL {
+            local_reads[ins.a.to_u64()] = local_reads[ins.a.to_u64()] + 1u32
+        } else if ins.kind is IrKind.SubOp && ctx.sub_metas[ins.a.to_u64()].tgt_kind == TGT_LOCAL_V {
+            let lidx: u64 = ctx.sub_metas[ins.a.to_u64()].tgt_slot.to_u64(); local_reads[lidx] = local_reads[lidx] + 1u32
+        } else if ins.kind is IrKind.ArrLen && (ins.flags & 3u8) == ARR_KIND_LOCAL {
+            local_reads[ins.a.to_u64()] = local_reads[ins.a.to_u64()] + 1u32
+        } else if ins.kind is IrKind.CallFn {
+            let mid: u64 = ins.b.to_u64()
+            for k in 0..ctx.call_metas[mid].args.len() {
+                if ctx.call_metas[mid].args[k].arg_kind == ARG_KIND_LOCAL {
+                    let lidx: u64 = ctx.call_metas[mid].args[k].slot.to_u64(); local_reads[lidx] = local_reads[lidx] + 1u32
+                }
+            }
+        }
+    }
+
+    let kept: Vec<IrInst> = Vec.with_capacity(ctx.funcs[fi].insts.len())
+    for i in 0..ctx.funcs[fi].insts.len() {
+        let ins: IrInst = ctx.funcs[fi].insts[i]
+        if ins.kind is IrKind.Label && ul[ins.dst.to_u64()] == 0u32 {
+            changed = true; continue
+        }
+        if ins.kind is IrKind.StG && ctx.global_reads[ins.dst.to_u64()] == 0u32 {
+            changed = true; continue
+        }
+        if ins.kind is IrKind.StL && local_reads[ins.dst.to_u64()] == 0u32 {
+            changed = true; continue
+        }
+        if inst_is_pure_dce_safe(ins) {
+            let (db, dr) = inst_def_bank_reg(ins)
+            let dead: bool = (db == BANK_I && ui[dr.to_u64()] == 0u32)
+                || (db == BANK_F && uf[dr.to_u64()] == 0u32)
+                || (db == BANK_V && uv[dr.to_u64()] == 0u32)
+            if dead { changed = true; continue }
+        }
+        // Jump-to-next-label peephole.
+        if ins.kind is IrKind.Jmp && i + 1 < ctx.funcs[fi].insts.len() {
+            let nxt: IrInst = ctx.funcs[fi].insts[i + 1]
+            if nxt.kind is IrKind.Label && nxt.dst == ins.a {
+                changed = true; continue
+            }
+        }
+        kept.push(ins)
+    }
+    ctx.funcs[fi].insts = move kept
+    changed
+}
+
+priv fn pass4_fold_cse_dce(mut ctx: OptCtx) fails { CompileError } {
+    for _ in 0..OPT_FOLD_MAX_ROUNDS {
+        count_global_reads(mut ctx)
+        let any: bool = false
+        for fi in 0..ctx.funcs.len() {
+            if ctx.funcs[fi].active {
+                if pass4_fold_func(mut ctx, fi)? { any = true }
+            }
+        }
+        if !any { break }
+    }
+}

@@ -1,0 +1,760 @@
+/// Disk cache (`CachedBufFacts`), chunked graph-key and unit digests,
+/// and incremental patch validation for closed-world buffer facts in
+/// `compiler/emit/direct/bucket.blood`.
+namespace blood.emit;
+
+priv const BUF_FACTS_FILE_DOMAIN: str = "k2.emit.buf-facts.v2"
+priv const BUF_FACTS_GRAPH_DOMAIN: str = "k2.emit.buf-facts-graph.v4"
+/// Rows per `k2.emit.buf-facts-graph.v4` chunk digest: fixed, so the key never depends on `workers`.
+priv const BUF_FACTS_GRAPH_CHUNK: u64 = 1024u64
+priv const BUF_FACTS_MAX_BYTES: u64 = 67108864u64
+/// Leading scratch bytes reserved before the packed `CachedBufFacts` body so the varint
+/// `(digest, body_len)` header (four `u64` words plus one `u64` length, at most 50 bytes) writes
+/// directly ahead of the body without copying it.
+priv const BUF_FACTS_HEAD_PAD: u64 = 64u64
+priv const BUF_FACTS_MAX_PATCH_MOVED: u64 = 64u64
+/// Minimum packed wire bytes per entry across `CachedBufFacts`'s five `Vec` fields:
+/// `CachedBufUnit` (`UnitId` 5 + `Hash` 4 + `Hash` 4 + `u64` 1 = 14), `(UnitId, u64)` (6),
+/// `Hash` (4), and `(Hash, Hash)` (8).
+priv const BUF_FACTS_UNIT_MIN_WIRE_BYTES: u64 = 14u64
+priv const BUF_FACTS_MASK_MIN_WIRE_BYTES: u64 = 6u64
+priv const BUF_FACTS_HASH_MIN_WIRE_BYTES: u64 = 4u64
+priv const BUF_FACTS_GUARD_MIN_WIRE_BYTES: u64 = 8u64
+/// Absolute initial entry reservation ceiling per decoded `Vec` in `CachedBufFacts`: fits large
+/// builds in one allocation while bounding pre-validation memory on a malformed BLAKE3-matched
+/// file (larger valid lists still grow normally).
+priv const BUF_FACTS_RESERVE_MAX: u64 = 262_144u64
+/// `@derive(bind.Pack)` recursive inline record costs:
+/// `LeafBufFacts`: `1 + 4 * Vec (5) = 21`;
+/// `CachedBufFacts`: `1 + Hash (5) + Vec (5) + LeafBufFacts (21) = 32`.
+priv const BUF_FACTS_LEAF_RECORD_COST: u64 = 21u64
+priv const BUF_FACTS_RECORD_COST: u64 = 32u64
+
+/// Read-only closed-world graph and lookup tables shared by the buffer-fact cache and walk passes.
+priv struct BufFactsGraph {
+    priv plan: view ShardPlan
+    priv all: view [DirectFnUnit]
+    priv bucket_of_id: view Map<blood.link.UnitId, ShardBucket>
+    priv rt_by_name: view Map<str, blood.link.UnitId>
+}
+
+/// Prebuilt node maps from [[emit_direct_node_maps]] or empty stand-ins when the caller has none.
+priv struct BufFactsNodeMaps {
+    priv idx_of_id: view Map<blood.link.UnitId, u64>
+    priv by_def: view Map<blood.ingest.Lineage, blood.link.UnitId>
+    priv by_memo: view Map<blood.Hash, blood.link.UnitId>
+    priv has_maps: bool
+}
+
+@derive(bind.Pack)
+priv struct CachedBufUnit {
+    priv id: blood.link.UnitId
+    priv content: blood.Hash
+    priv uhash: blood.Hash
+    priv inout: u64
+}
+
+@derive(bind.Pack)
+priv struct CachedBufFacts {
+    priv graph_key: blood.Hash
+    priv units: Vec<CachedBufUnit>
+    priv facts: LeafBufFacts
+}
+
+priv fn emit_buf_rt_mode_tag(mode: compiler.RtMode) -> u8 {
+    match mode {
+        compiler.RtMode.Program => 0u8
+        compiler.RtMode.Library => 1u8
+        compiler.RtMode.Shared => 2u8
+        compiler.RtMode.HostExport => 3u8
+        compiler.RtMode.Resident => 4u8
+    }
+}
+
+priv fn emit_buf_facts_path(objs_dir: str, roots: blood.query.RootSpec, rt_mode: compiler.RtMode) -> str {
+    let buf: Vec<u8> = []
+    bind.Pack.pack(roots, mut buf.items)
+    buf.push(emit_buf_rt_mode_tag(rt_mode))
+    let tag = blood.digest(BUF_FACTS_FILE_DOMAIN, buf.view_of())
+    "$objs_dir/buf-facts-${compiler.hash_hex(blood.Hash.def(tag), 16)}.v1"
+}
+
+priv fn emit_buf_sort_unit_ids(ids: Vec<blood.link.UnitId>) -> Vec<blood.link.UnitId> {
+    let sorted = ids.clone()
+    sorted.sort_by(|x: blood.link.UnitId, y: blood.link.UnitId| -> Ordering { emit_unit_id_cmp(x, y) })
+    let out: Vec<blood.link.UnitId> = Vec.with_capacity(sorted.len())
+    for i in 0..sorted.len() {
+        if i == 0u64 || sorted[i] != sorted[i - 1u64] { out.push(sorted[i]) }
+    }
+    out
+}
+
+priv fn emit_buf_facts_graph_key(
+    plan: ShardPlan,
+    inp: DirectEmitInput,
+    all: [DirectFnUnit],
+    id_order: Vec<u64>,
+    bucket_of_id: Map<blood.link.UnitId, ShardBucket>,
+    rt_by_name: Map<str, blood.link.UnitId>,
+) -> blood.Hash {
+    let buf: Vec<u8> = Vec.with_capacity(4096u64 + (emit_buf_graph_chunks(plan.nodes.len()) + emit_buf_graph_chunks(id_order.len())) * 40u64)
+    bind.Pack.pack(inp.table.emitter, mut buf.items)
+    buf.push(emit_buf_rt_mode_tag(inp.table.rt_mode))
+    bind.Pack.pack(emit_rt_names_digest(rt_by_name), mut buf.items)
+    let rt_ext: Vec<blood.link.UnitId> = []
+    for rb in inp.table.rt_bindings { rt_ext.push(rb.id) }
+    for rt in inp.table.rt_by_name { rt_ext.push(rt.id) }
+    for rc in inp.table.rt_callees { rt_ext.push(rc.id) }
+    bind.Pack.pack(emit_buf_sort_unit_ids(rt_ext), mut buf.items)
+    let rt_lbls: Vec<(blood.link.UnitId, str)> = []
+    for (uid, lbl) in inp.table.labels { if lbl.starts_with("std.rt.") { rt_lbls.push((uid, lbl.clone())) } }
+    rt_lbls.sort_by(|x: (blood.link.UnitId, str), y: (blood.link.UnitId, str)| -> Ordering {
+        let c = emit_unit_id_cmp(x.0, y.0)
+        if !(c is Ordering.Equal) { c } else if x.1 < y.1 { Ordering.Less } else if x.1 > y.1 { Ordering.Greater } else { Ordering.Equal }
+    })
+    bind.Pack.pack(rt_lbls, mut buf.items)
+    bind.Pack.pack(plan.roots, mut buf.items)
+    bind.Pack.pack(plan.nodes.len(), mut buf.items)
+    bind.Pack.pack(id_order.len(), mut buf.items)
+    let no_buf_sorted = emit_no_buf_nominals_sorted(emit_no_buf_nominals_slice(inp.table.nominals.view_of()))
+    bind.Pack.pack(no_buf_sorted, mut buf.items)
+    let chunk_digs = emit_buf_graph_chunk_digests(plan, all, id_order, bucket_of_id, inp.workers)
+    bind.Pack.pack(chunk_digs, mut buf.items)
+    blood.digest(BUF_FACTS_GRAPH_DOMAIN, buf.view_of())
+}
+
+/// How many fixed `BUF_FACTS_GRAPH_CHUNK`-row chunks `rows` rows cut into.
+priv fn emit_buf_graph_chunks(rows: u64) -> u64 {
+    (rows + BUF_FACTS_GRAPH_CHUNK - 1u64) / BUF_FACTS_GRAPH_CHUNK
+}
+
+/// One `plan.nodes` chunk's digest: each node, its unit and its callee edges.
+priv fn emit_buf_graph_node_chunk(plan: ShardPlan, c: u64) -> blood.Hash {
+    let lo = c * BUF_FACTS_GRAPH_CHUNK
+    let hi = if lo + BUF_FACTS_GRAPH_CHUNK > plan.nodes.len() { plan.nodes.len() } else { lo + BUF_FACTS_GRAPH_CHUNK }
+    let buf: Vec<u8> = Vec.with_capacity((hi - lo) * 64u64)
+    for k in lo..hi {
+        bind.Pack.pack(plan.nodes[k].node, mut buf.items)
+        bind.Pack.pack(plan.nodes[k].summary.id, mut buf.items)
+        bind.Pack.pack(plan.nodes[k].summary.callees, mut buf.items)
+    }
+    blood.digest("k2.emit.buf-facts-graph.nodes.v2", buf.view_of())
+}
+
+/// One `id_order` chunk's digest: each unit's identity, bucket and every ref table the closed
+/// buffer passes read.
+priv fn emit_buf_graph_unit_chunk(all: [DirectFnUnit], id_order: Vec<u64>, bucket_of_id: Map<blood.link.UnitId, ShardBucket>, c: u64) -> blood.Hash {
+    let lo = c * BUF_FACTS_GRAPH_CHUNK
+    let hi = if lo + BUF_FACTS_GRAPH_CHUNK > id_order.len() { id_order.len() } else { lo + BUF_FACTS_GRAPH_CHUNK }
+    let buf: Vec<u8> = Vec.with_capacity((hi - lo) * 128u64)
+    for k in lo..hi {
+        let fu = all[id_order[k]]
+        bind.Pack.pack(fu.id, mut buf.items)
+        bind.Pack.pack(fu.content, mut buf.items)
+        buf.push(if fu.counted { 1u8 } else { 0u8 })
+        bind.Pack.pack(bucket_of_id.get_cloned(fu.id), mut buf.items)
+        bind.Pack.pack(fu.unit_refs, mut buf.items)
+        bind.Pack.pack(fu.refs, mut buf.items)
+        bind.Pack.pack(fu.unit.refs, mut buf.items)
+        bind.Pack.pack(fu.unit.group, mut buf.items)
+        bind.Pack.pack(fu.unit.forwarded_caps, mut buf.items)
+    }
+    blood.digest("k2.emit.buf-facts-graph.units.v3", buf.view_of())
+}
+
+/// Chunk `t` of the graph key: node chunks `0..nn`, then unit chunks.
+priv fn emit_buf_graph_chunk(plan: ShardPlan, all: [DirectFnUnit], id_order: Vec<u64>, bucket_of_id: Map<blood.link.UnitId, ShardBucket>, nn: u64, t: u64) -> blood.Hash {
+    if t < nn { emit_buf_graph_node_chunk(plan, t) } else { emit_buf_graph_unit_chunk(all, id_order, bucket_of_id, t - nn) }
+}
+
+priv fn emit_buf_graph_chunk_range(plan: ShardPlan, all: [DirectFnUnit], id_order: Vec<u64>, bucket_of_id: Map<blood.link.UnitId, ShardBucket>, nn: u64, span: ChunkSpan) -> Vec<blood.Hash> {
+    let start = span.start.to_u64()
+    let end = span.end.to_u64()
+    let out: Vec<blood.Hash> = Vec.with_capacity(end - start)
+    for t in start..end { out.push(emit_buf_graph_chunk(plan, all, id_order, bucket_of_id, nn, t)) }
+    out
+}
+
+/// Every graph-key chunk digest in chunk order. Chunks are cut at fixed `BUF_FACTS_GRAPH_CHUNK`
+/// rows and only spread across `PoolTasks`, so one worker and thirty-two land the same key.
+priv fn emit_buf_graph_chunk_digests(plan: ShardPlan, all: [DirectFnUnit], id_order: Vec<u64>, bucket_of_id: Map<blood.link.UnitId, ShardBucket>, workers: u64) -> Vec<blood.Hash> {
+    let nn = emit_buf_graph_chunks(plan.nodes.len())
+    let total = nn + emit_buf_graph_chunks(id_order.len())
+    let w_n: u64 = if workers > CHUNK_JOBS_MAX { CHUNK_JOBS_MAX } else { workers }
+    if total <= 1u64 || w_n <= 1u64 {
+        return emit_buf_graph_chunk_range(plan, all, id_order, bucket_of_id, nn, ChunkSpan { worker: 0u32, start: 0u32, end: total.to_u32() })
+    }
+    let spans = partition_chunks(total, w_n)
+    let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<blood.Hash> {
+            emit_buf_graph_chunk_range(plan, all, id_order, bucket_of_id, nn, span)
+        })
+    }
+    let out: Vec<blood.Hash> = Vec.with_capacity(total)
+    for part in parts {
+        for h in part { out.push(h) }
+    }
+    out
+}
+
+priv fn emit_buf_unit_digest(fu: DirectFnUnit) -> blood.Hash {
+    if fu.content_digest.eq(blood.zero_hash()) {
+        blood.query.raw_unit_content_digest(fu.unit)
+    } else {
+        fu.content_digest
+    }
+}
+
+priv fn emit_buf_uhash_range(all: [DirectFnUnit], id_order: Vec<u64>, span: ChunkSpan) -> Vec<(u64, blood.Hash)> {
+    let start = span.start.to_u64()
+    let end = span.end.to_u64()
+    let out: Vec<(u64, blood.Hash)> = Vec.with_capacity(end - start)
+    for k in start..end {
+        out.push((k, emit_buf_unit_digest(all[id_order[k]])))
+    }
+    out
+}
+
+priv fn emit_buf_facts_uhashes(all: [DirectFnUnit], id_order: Vec<u64>, workers: u64) -> Vec<blood.Hash> {
+    let n = id_order.len()
+    let w_n = emit_buf_worker_count(n, workers)
+    let need_hash = w_n > 1u64 && (for k in 0..n {
+        if all[id_order[k]].content_digest.eq(blood.zero_hash()) { break true }
+    } else { false })
+    if !need_hash {
+        return [emit_buf_unit_digest(all[id_order[k]]) for k in 0..n]
+    }
+    let weights: Vec<u64> = [all[id_order[k]].unit.body.len() + 256u64 for k in 0..n]
+    let spans = balance_spans(weights, w_n)
+    let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<(u64, blood.Hash)> {
+            emit_buf_uhash_range(all, id_order, span)
+        })
+    }
+    let out: Vec<blood.Hash> = Vec.filled(n, blood.zero_hash())
+    for part in parts {
+        for (k, h) in part { out[k] = h }
+    }
+    out
+}
+
+priv fn emit_buf_facts_from_leaf(move bf: LeafBufFacts) -> GlobalBufFacts {
+    let LeafBufFacts { clean: c_rows, never_static: ns_rows, sensitive, guards } = move bf
+    let clean = Map.with_capacity<blood.link.UnitId, u64>(c_rows.len())
+    for (id, m) in c_rows { if m != 0u64 { clean.insert(id, m) } }
+    let never_static = Map.with_capacity<blood.link.UnitId, u64>(ns_rows.len())
+    for (id, m) in ns_rows { if m != 0u64 { never_static.insert(id, m) } }
+    GlobalBufFacts { clean, never_static, sensitive, guards }
+}
+
+/// Verify the packed `(blood.Hash, Vec<u8>)` frame header and BLAKE3 digest in place, returning
+/// the byte offset where the packed `CachedBufFacts` body starts without copying it.
+priv fn emit_buf_facts_verify_frame_off(raw: [u8]) -> Option<u64> {
+    let r = (try { bind.reader_with_limit(raw, blood.codec.DERIVED_FRAME_MAX)? }).ok() ?? return Option.None
+    let digest: blood.Hash = (try { bind.Pack.unpack<blood.Hash>(raw, mut r)? }).ok() ?? return Option.None
+    let body_len: u64 = (try { bind.Pack.unpack<u64>(raw, mut r)? }).ok() ?? return Option.None
+    if r.at > raw.len() || body_len != raw.len() - r.at { return Option.None }
+    if !blood.digest(BUF_FACTS_FILE_DOMAIN, raw[r.at..raw.len()]).eq(digest) { return Option.None }
+    Option.Some(r.at)
+}
+
+priv fn emit_buf_facts_unpack_leaf(body: [u8], mut r: bind.Reader) -> LeafBufFacts fails { std.Malformed } {
+    bind.enter_record(mut r, BUF_FACTS_LEAF_RECORD_COST)?
+    defer bind.leave(mut r)
+    let clean = blood.codec.unpack_vec_presized<(blood.link.UnitId, u64)>(body, mut r, BUF_FACTS_MASK_MIN_WIRE_BYTES, BUF_FACTS_RESERVE_MAX, Option.None)?
+    let never_static = blood.codec.unpack_vec_presized<(blood.link.UnitId, u64)>(body, mut r, BUF_FACTS_MASK_MIN_WIRE_BYTES, BUF_FACTS_RESERVE_MAX, Option.None)?
+    let sensitive = blood.codec.unpack_vec_presized<blood.Hash>(body, mut r, BUF_FACTS_HASH_MIN_WIRE_BYTES, BUF_FACTS_RESERVE_MAX, Option.None)?
+    let guards = blood.codec.unpack_vec_presized<(blood.Hash, blood.Hash)>(body, mut r, BUF_FACTS_GUARD_MIN_WIRE_BYTES, BUF_FACTS_RESERVE_MAX, Option.None)?
+    LeafBufFacts { clean, never_static, sensitive, guards }
+}
+
+/// Unpack a `CachedBufFacts` payload while pre-sizing all five `Vec` fields past `bind`'s
+/// `reserve_hint` cap, preserving exact record cost, depth, word-scaled budget, `charge_empty_item`,
+/// and `bind.finished`. When `want_key` or `want_units` is `Some`, a mismatch fails before
+/// reserving or decoding the remaining fields.
+priv fn emit_buf_facts_unpack(body: [u8], mut r: bind.Reader, want_key: Option<blood.Hash>, want_units: Option<u64>) -> CachedBufFacts fails { std.Malformed } {
+    bind.enter_record(mut r, BUF_FACTS_RECORD_COST)?
+    defer bind.leave(mut r)
+    let graph_key: blood.Hash = bind.Pack.unpack(body, mut r)?
+    if want_key is Option.Some(wk) && !graph_key.eq(wk) { fail std.Malformed { at: r.at } }
+    let units = blood.codec.unpack_vec_presized<CachedBufUnit>(body, mut r, BUF_FACTS_UNIT_MIN_WIRE_BYTES, BUF_FACTS_RESERVE_MAX, want_units)?
+    let facts = emit_buf_facts_unpack_leaf(body, mut r)?
+    bind.finished(body, r)?
+    CachedBufFacts { graph_key, units, facts }
+}
+
+priv fn emit_buf_facts_load_matching(raw: [u8], want_key: blood.Hash, want_units: u64) -> Option<CachedBufFacts> {
+    let off = emit_buf_facts_verify_frame_off(raw) ?? return Option.None
+    let body = raw[off..raw.len()]
+    let r = (try { bind.reader_with_limit(body, blood.codec.DERIVED_FRAME_MAX)? }).ok() ?? return Option.None
+    (try { emit_buf_facts_unpack(body, mut r, Option.Some(want_key), Option.Some(want_units))? }).ok()
+}
+
+priv fn emit_buf_facts_write(objs_dir: str, path: str, entry: CachedBufFacts) -> bool needs { std.os.Libc } {
+    // Sized up front (about 128 bytes a unit plus header pad) so the multi-megabyte body never regrows
+    // and is written once in place behind the varint `(digest, body_len)` header of `(blood.Hash, Vec<u8>)`.
+    let frame: Vec<u8> = Vec.with_capacity(BUF_FACTS_HEAD_PAD + entry.units.len() * 128u64)
+    for _i in 0u64..BUF_FACTS_HEAD_PAD { frame.push(0u8) }
+    bind.Pack.pack(entry, mut frame.items)
+    let end = frame.len()
+    let body_len = end - BUF_FACTS_HEAD_PAD
+    if body_len > BUF_FACTS_MAX_BYTES { return false }
+    let digest = blood.digest(BUF_FACTS_FILE_DOMAIN, frame.items.slice_u8(BUF_FACTS_HEAD_PAD, end))
+    let hdr: Vec<u8> = Vec.with_capacity(BUF_FACTS_HEAD_PAD)
+    bind.Pack.pack((digest, body_len), mut hdr.items)
+    let hdr_len = hdr.len()
+    if hdr_len > BUF_FACTS_HEAD_PAD || body_len > BUF_FACTS_MAX_BYTES - hdr_len { return false }
+    let start = BUF_FACTS_HEAD_PAD - hdr_len
+    frame.copy_from_slice(start, hdr.view_of(), 0u64, hdr_len)
+    let _ = try { std.os.mkdir_all(objs_dir)?; true } catch { std.os.Errno { .. } => false }
+    try {
+        std.os.replace_file(path, frame.items.slice_u8(start, end), std.os.Durability.RenameOnly)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+priv struct PendingBufPatch {
+    priv graph_key: blood.Hash
+    priv units: Vec<CachedBufUnit>
+    priv facts: LeafBufFacts
+    priv moved_k: Vec<u64>
+    priv moved_memos: Set<blood.Hash>
+    priv moved_units: Vec<MovedBufUnit>
+    priv ns_map: Map<blood.link.UnitId, u64>
+}
+
+priv enum BufFactsLoad {
+    Miss
+    Hit { facts: GlobalBufFacts }
+    Patch { pending: PendingBufPatch }
+}
+
+priv fn emit_buf_facts_prepare_load(
+    path: str,
+    graph_key: blood.Hash,
+    all: [DirectFnUnit],
+    id_order: Vec<u64>,
+    uhashes: Vec<blood.Hash>,
+    rt_by_name: Map<str, blood.link.UnitId>,
+) -> BufFactsLoad needs { std.os.Libc } {
+    let n = id_order.len()
+    let raw = obj_receipt_read_bounded(path, BUF_FACTS_MAX_BYTES) ?? return BufFactsLoad.Miss
+    let cached = emit_buf_facts_load_matching(raw.view_of(), graph_key, n) ?? return BufFactsLoad.Miss
+    raw = []
+    let moved_k: Vec<u64> = []
+    for k in 0..n {
+        let fu = all[id_order[k]]
+        let cu = cached.units[k]
+        if cu.id != fu.id || !cu.content.eq(fu.content) { return BufFactsLoad.Miss }
+        if !cu.uhash.eq(uhashes[k]) {
+            if moved_k.len() >= BUF_FACTS_MAX_PATCH_MOVED { return BufFactsLoad.Miss }
+            moved_k.push(k)
+        }
+    }
+    if moved_k.len() == 0u64 {
+        let CachedBufFacts { facts, .. } = move cached
+        return BufFactsLoad.Hit { facts: emit_buf_facts_from_leaf(move facts) }
+    }
+    let seen_memo = Set.with_capacity<blood.Hash>(n)
+    for k in 0..n {
+        if !seen_memo.insert(all[id_order[k]].content) { return BufFactsLoad.Miss }
+    }
+    let moved_memos = Set.with_capacity<blood.Hash>(moved_k.len())
+    for k in moved_k { let _ = moved_memos.insert(all[id_order[k]].content) }
+    for sm in cached.facts.sensitive {
+        if moved_memos.contains(sm) { return BufFactsLoad.Miss }
+    }
+    let moved_units: Vec<MovedBufUnit> = Vec.with_capacity(moved_k.len())
+    for k in moved_k {
+        let fu = all[id_order[k]]
+        let cu = cached.units[k]
+        let dec = match (try emit_decode_fn_unit(fu.content, fu.unit, fu.unit_refs, fu.refs.clone(), rt_by_name)) {
+            Result.Ok(value) => value
+            Result.Err { .. } => return BufFactsLoad.Miss
+        }
+        if compiler.buf_inout_params(dec.function) != cu.inout { return BufFactsLoad.Miss }
+        if cu.inout != 0u64 && !emit_buf_unit_seedable(dec, fu.counted, cu.inout) {
+            return BufFactsLoad.Miss
+        }
+        moved_units.push(MovedBufUnit { memo: fu.content, id: fu.id, counted: fu.counted, dec: move dec })
+    }
+    let ns_map = Map.with_capacity<blood.link.UnitId, u64>(cached.facts.never_static.len())
+    for (id, mask) in cached.facts.never_static { ns_map.insert(id, mask) }
+    let CachedBufFacts { graph_key: _, units, facts } = move cached
+    BufFactsLoad.Patch { pending: PendingBufPatch { graph_key, units, facts, moved_k, moved_memos, moved_units, ns_map } }
+}
+
+priv fn emit_buf_facts_finish_patch(
+    path: str,
+    objs_dir: str,
+    move pending: PendingBufPatch,
+    uhashes: Vec<blood.Hash>,
+    shrunk_seeds: Set<blood.link.UnitId>,
+    no_buf_noms: Set<blood.link.LayoutId>,
+) -> Option<GlobalBufFacts> needs { std.os.Libc } {
+    let PendingBufPatch { graph_key, units, facts, moved_k, moved_memos, moved_units, ns_map } = move pending
+    if !patch_check_buf_facts(facts, moved_memos, moved_units, ns_map, shrunk_seeds, no_buf_noms) { return Option.None }
+    for k in moved_k { units[k].uhash = uhashes[k] }
+    let entry = CachedBufFacts { graph_key, units, facts }
+    let _ = emit_buf_facts_write(objs_dir, path, entry)
+    let CachedBufFacts { facts: out_facts, .. } = move entry
+    Option.Some(emit_buf_facts_from_leaf(move out_facts))
+}
+
+/// Load and patch-validate cached buffer facts, narrowing shrunk-seed candidates using
+/// `bucket_of_id` and [[emit_buf_external_units]] only when moved units are present. Reuses
+/// prebuilt node maps in `maps` when `maps.has_maps` is `true`, otherwise builds them on demand.
+priv fn emit_buf_facts_try_load_scoped_in(
+    path: str,
+    objs_dir: str,
+    graph_key: blood.Hash,
+    graph: BufFactsGraph,
+    table: EmitFrozenTable,
+    id_order: Vec<u64>,
+    uhashes: Vec<blood.Hash>,
+    maps: BufFactsNodeMaps,
+) -> Option<GlobalBufFacts> needs { std.os.Libc } {
+    match emit_buf_facts_prepare_load(path, graph_key, graph.all, id_order, uhashes, graph.rt_by_name) {
+        BufFactsLoad.Miss => Option.None
+        BufFactsLoad.Hit { facts } => Option.Some(facts)
+        BufFactsLoad.Patch { pending } => {
+            if emit_buf_lowered_in_multi_cycle(
+                graph.all, graph.rt_by_name, pending.facts, pending.moved_units, maps,
+            ) {
+                return .None
+            }
+            let Option.Some(shrunk) = emit_buf_shrunk_seed_candidates(graph, table, id_order, pending.units, pending.ns_map, maps) else {
+                return Option.None
+            }
+            let no_buf_noms = emit_no_buf_nominals_slice(table.nominals.view_of())
+            emit_buf_facts_finish_patch(path, objs_dir, move pending, uhashes, shrunk, no_buf_noms)
+        }
+    }
+}
+
+/// Bucketed, non-external, uncounted units whose cached `ParamInout` mask is nonzero and differs
+/// from their final `never_static` mask (including seeds that dropped to `0` and are absent from
+/// `ns_map`). Because [[emit_buf_seed_never_static]] only enters bucketed, non-external,
+/// uncounted, nonzero-`inout` units into `seed_ns`, unbucketed (for example foreign) and external
+/// units (plan roots, callees of un-emitted plan nodes, runtime entries, and `std.rt.*` labels)
+/// can never seed `never_static` or make a moved caller sensitive and are excluded here.
+/// `CachedBufFacts` still omits per-unit `export_name` and `budget.max_steps`, so bucketed,
+/// non-external, uncounted units with either set stay conservatively included so
+/// [[patch_check_buf_facts]] fails closed whenever a moved body calls or names one as a value.
+/// Returns `None` (fail closed) when a candidate exists and [[emit_buf_external_units]] cannot
+/// resolve `plan`.
+priv fn emit_buf_shrunk_seed_candidates(
+    graph: BufFactsGraph,
+    table: EmitFrozenTable,
+    id_order: Vec<u64>,
+    units: Vec<CachedBufUnit>,
+    ns_map: Map<blood.link.UnitId, u64>,
+    maps: BufFactsNodeMaps,
+) -> Option<Set<blood.link.UnitId>> {
+    let bucketed: Vec<blood.link.UnitId> = []
+    for k in 0..id_order.len() {
+        let cu = units[k]
+        if cu.inout != 0u64 && !graph.all[id_order[k]].counted && graph.bucket_of_id.contains(cu.id) {
+            let final_mask = ns_map.get_cloned(cu.id) ?? 0u64
+            if final_mask != cu.inout { bucketed.push(cu.id) }
+        }
+    }
+    if bucketed.len() == 0u64 { return Option.Some(Set.new<blood.link.UnitId>()) }
+    let ext_opt: Option<Set<blood.link.UnitId>> = if maps.has_maps {
+        emit_buf_external_units_with(graph.plan, table, maps.idx_of_id, maps.by_def, maps.by_memo)
+    } else {
+        let local_idx = Map.with_capacity<blood.link.UnitId, u64>(graph.all.len)
+        for i in 0..graph.all.len { local_idx.insert(graph.all[i].id, i) }
+        emit_buf_external_units(graph.plan, table, local_idx)
+    }
+    let Option.Some(external) = ext_opt else { return Option.None }
+    let out = Set.with_capacity<blood.link.UnitId>(bucketed.len())
+    for id in bucketed {
+        if !external.contains(id) { let _ = out.insert(id) }
+    }
+    Option.Some(out)
+}
+
+priv struct MovedBufUnit {
+    priv memo: blood.Hash
+    priv id: blood.link.UnitId
+    priv counted: bool
+    priv dec: blood.link.DecodedClosed
+}
+
+/// Whether `mu` may lie in a multi-node cycle of the decoded ref graph, checked without decoding
+/// untouched bodies. Because `rt_rewrite_op` can append an edge from any untouched unit to a
+/// target in `rt_by_name`, every runtime target is also seeded once `mu` reaches another
+/// unit. Sole `clean` cycle gate (covering lowered cyclic units and `ParamBorrow` seed growth) so
+/// `LeafBufFacts.sensitive` does not depend on runtime-marker edges absent from `fu.refs`.
+priv fn emit_buf_may_be_in_multi_cycle(
+    all: [DirectFnUnit],
+    rt_by_name: Map<str, blood.link.UnitId>,
+    idx_of_id: Map<blood.link.UnitId, u64>,
+    mu: MovedBufUnit,
+) -> bool {
+    let work = std.Worklist.with_capacity(all.len())
+    let any_other = false
+    for r in mu.dec.refs {
+        if r is .Some(.Unit { id }) && id != mu.id {
+            if idx_of_id.get_cloned(id) is .Some(ni) {
+                let _ = work.push(ni)
+                any_other = true
+            }
+        }
+    }
+    if !any_other { return false }
+    let rt_vals = rt_by_name.values_view()
+    for i in 0..rt_vals.len() {
+        let rt_id = rt_vals[i]
+        if rt_id == mu.id { return true }
+        if idx_of_id.get_cloned(rt_id) is .Some(ri) { let _ = work.push(ri) }
+    }
+    while work.pop() is .Some(cur) {
+        for r in all[cur].refs {
+            if r is .Some(.Unit { id }) {
+                if id == mu.id { return true }
+                if idx_of_id.get_cloned(id) is .Some(ni) { let _ = work.push(ni) }
+            }
+        }
+    }
+    false
+}
+
+/// Whether any moved unit with `old_clean != seed` may lie in a multi-node ref-graph cycle.
+/// Full-mask moved units (`old_clean == seed`) stay eligible even inside a cycle because they
+/// cannot rise above their seed.
+priv fn emit_buf_lowered_in_multi_cycle(
+    all: [DirectFnUnit],
+    rt_by_name: Map<str, blood.link.UnitId>,
+    bf: LeafBufFacts,
+    moved: Vec<MovedBufUnit>,
+    maps: BufFactsNodeMaps,
+) -> bool {
+    let lowered: Vec<u64> = []
+    for i in 0..moved.len() {
+        let mu = moved[i]
+        let old_clean: u64 = for (id, mask) in bf.clean {
+            if id == mu.id { break mask }
+        } else { 0 }
+        if old_clean != compiler.buf_clean_seed(mu.dec.function) { lowered.push(i) }
+    }
+    if lowered.is_empty() { return false }
+    if maps.has_maps {
+        for i in lowered {
+            if emit_buf_may_be_in_multi_cycle(all, rt_by_name, maps.idx_of_id, moved[i]) {
+                return true
+            }
+        }
+        return false
+    }
+    let local_idx = Map.with_capacity<blood.link.UnitId, u64>(all.len())
+    for k in 0..all.len() { local_idx.insert(all[k].id, k) }
+    for i in lowered {
+        if emit_buf_may_be_in_multi_cycle(all, rt_by_name, local_idx, moved[i]) { return true }
+    }
+    false
+}
+
+/// Whether a moved unit's greatest fixed-point clean mask still equals `old_clean` against settled
+/// masks for every other unit in `clean_map`. Seeds `self_id` at its new seed and iterates
+/// [[emit_direct_clean_drop]] until stable, leaving `clean_map[self_id] == old_clean` on `true` so
+/// self-recursive edits cannot stay stuck low and later moved units still see the settled mask.
+priv fn emit_buf_patch_clean_matches(
+    self_id: blood.link.UnitId,
+    dec: blood.link.DecodedClosed,
+    no_buf: [bool],
+    old_clean: u64,
+    mut clean_map: Map<blood.link.UnitId, u64>,
+) -> bool {
+    let seed = compiler.buf_clean_seed(dec.function)
+    if (old_clean & seed) != old_clean { return false }
+    if seed == 0 { return true }
+    clean_map.insert(self_id, seed)
+    while emit_direct_clean_drop(
+        mut clean_map, self_id, dec.function, dec.types.view_of(), no_buf, dec.refs,
+    ) {
+        if ((clean_map.get_cloned(self_id) ?? 0) & old_clean) != old_clean { return false }
+    }
+    (clean_map.get_cloned(self_id) ?? 0) == old_clean
+}
+
+/// Verify every `moved` unit leaves the sealed closed-world `LeafBufFacts` fixed point identical
+/// to a cold full build. The caller must have already rejected any moved memo in `bf.sensitive`
+/// (and any moved unit with `old_clean != seed` that may lie in a multi-node ref-graph cycle),
+/// populated `moved_memos` with the exact memos of `moved`, built `ns_map` from
+/// `bf.never_static`, and built `shrunk_seeds` via [[emit_buf_shrunk_seed_candidates]].
+priv fn patch_check_buf_facts(
+    bf: LeafBufFacts,
+    moved_memos: Set<blood.Hash>,
+    moved: Vec<MovedBufUnit>,
+    ns_map: Map<blood.link.UnitId, u64>,
+    shrunk_seeds: Set<blood.link.UnitId>,
+    no_buf_noms: Set<blood.link.LayoutId>,
+) -> bool {
+    let clean_map = Map.with_capacity<blood.link.UnitId, u64>(bf.clean.len())
+    for (id, mask) in bf.clean { clean_map.insert(id, mask) }
+    let guard_map = Map.with_capacity<blood.Hash, blood.Hash>(moved_memos.len())
+    for (m, dig) in bf.guards {
+        if moved_memos.contains(m) { guard_map.insert(m, dig) }
+    }
+    for mu in moved {
+        let dec = mu.dec
+        let no_buf = emit_ref_no_buf(dec.refs.view_of(), no_buf_noms)
+        let old_clean = clean_map.get_cloned(mu.id) ?? 0
+        if !emit_buf_patch_clean_matches(mu.id, dec, no_buf.view_of(), old_clean, mut clean_map) {
+            return false
+        }
+        let own_ns = ns_map.get_cloned(mu.id) ?? 0u64
+        if own_ns != 0u64 && !emit_buf_unit_seedable(dec, mu.counted, own_ns) {
+            return false
+        }
+        let has_ns_ref = ns_map.len() > 0u64 && emit_direct_refs_any_key(dec.refs, ns_map)
+        let has_shrunk_ref = shrunk_seeds.len() > 0u64 && emit_direct_refs_any_in(dec.refs, shrunk_seeds)
+        let called_ns = Set.new<blood.link.UnitId>()
+        if has_ns_ref || has_shrunk_ref {
+            for tid in emit_direct_fn_value_refs(dec.function, dec.refs) {
+                if (ns_map.get_cloned(tid) ?? 0u64) != 0u64 || shrunk_seeds.contains(tid) { return false }
+            }
+            let roots: Vec<u32> = if has_ns_ref {
+                compiler.buf_never_static_roots(dec.function, dec.types.view_of(), no_buf.view_of(), own_ns, emit_direct_ref_masks(dec.refs, clean_map))
+            } else {
+                Vec.new<u32>()
+            }
+            for bl in dec.function.blocks {
+                for inst in bl.insts {
+                    match inst.op {
+                        compiler.BirOp.Call { callee, args, .. } => {
+                            match emit_direct_ref_unit(dec.refs, callee) {
+                                Option.Some(t) => {
+                                    if shrunk_seeds.contains(t) { return false }
+                                    match ns_map.get_cloned(t) {
+                                        Option.Some(tm) => {
+                                            if tm != 0u64 {
+                                                if (compiler.buf_never_static_args(args, roots) & tm) != tm {
+                                                    return false
+                                                }
+                                                let _ = called_ns.insert(t)
+                                            }
+                                        }
+                                        Option.None => ()
+                                    }
+                                }
+                                Option.None => ()
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+        }
+        let new_guard: Option<blood.Hash> = if called_ns.len() > 0u64 {
+            Option.Some(emit_hash_sorted_unit_ids(called_ns.items()))
+        } else { Option.None }
+        let same_guard = match (guard_map.get_cloned(mu.memo), new_guard) {
+            (Option.None, Option.None) => true
+            (Option.Some(a), Option.Some(b)) => a.eq(b)
+            _ => false
+        }
+        if !same_guard { return false }
+    }
+    true
+}
+
+/// Disk-cached wrapper around `emit_direct_global_buf_facts_walked` keyed on `inp.table.emitter`, mode,
+/// runtime set, `plan.roots`, `plan.nodes` and sorted unit graph (`k2.emit.buf-facts-graph.v4`:
+/// fixed 1024-row chunk digests under one root, hashed across `PoolTasks`),
+/// reusing sealed `LeafBufFacts` on 0-edit warm builds and verifying up to 64 body-only edits via
+/// `patch_check_buf_facts` before falling back to a full recompute. Bypassed on cold-oracle,
+/// remarks, or profile runs. When the walk runs, its bodies for `all[0..keep_n]` land in `kept`
+/// ([[emit_direct_global_buf_facts_walked_keep]]); a cache hit decodes nothing and leaves it empty.
+priv fn emit_direct_global_buf_facts_cached(
+    plan: ShardPlan,
+    inp: DirectEmitInput,
+    all: [DirectFnUnit],
+    bucket_of_id: Map<blood.link.UnitId, ShardBucket>,
+    rt_by_name: Map<str, blood.link.UnitId>,
+    walks_all: bool,
+    keep_n: u64,
+    mut kept: Vec<blood.link.DecodedClosed>,
+) -> Option<GlobalBufFacts> needs { std.os.Libc } fails { EmitFault } {
+    let no_idx = Map.new<blood.link.UnitId, u64>()
+    let no_def = Map.new<blood.ingest.Lineage, blood.link.UnitId>()
+    let no_memo = Map.new<blood.Hash, blood.link.UnitId>()
+    let graph = BufFactsGraph { plan, all, bucket_of_id, rt_by_name }
+    let maps = BufFactsNodeMaps { idx_of_id: no_idx, by_def: no_def, by_memo: no_memo, has_maps: false }
+    emit_direct_global_buf_facts_cached_in(graph, inp, walks_all, maps, keep_n, mut kept)?
+}
+
+/// Backs [[emit_direct_global_buf_facts_cached]]; reuses prebuilt `idx_of_id` (bijecting `all`) and
+/// `(by_def, by_memo)` from [[emit_direct_node_maps]] when `maps.has_maps` is `true`, falling
+/// back to building them when `maps.has_maps` is `false`.
+priv fn emit_direct_global_buf_facts_cached_in(
+    graph: BufFactsGraph,
+    inp: DirectEmitInput,
+    walks_all: bool,
+    maps: BufFactsNodeMaps,
+    keep_n: u64,
+    mut kept: Vec<blood.link.DecodedClosed>,
+) -> Option<GlobalBufFacts> needs { std.os.Libc } fails { EmitFault } {
+    let plan = graph.plan
+    let all = graph.all
+    let bucket_of_id = graph.bucket_of_id
+    let rt_by_name = graph.rt_by_name
+    let has_maps = maps.has_maps
+    if !emit_buf_facts_enabled(inp, walks_all, all.len) {
+        return Option.None
+    }
+    if emit_receipt_oracle(inp.cold_oracle) || inp.remarks || inp.locate is compiler.LocateMode.Profile || inp.objs_dir == "" {
+        if has_maps {
+            return emit_direct_global_buf_facts_walked_keep_with(graph, inp, walks_all, maps, keep_n, mut kept)?
+        }
+        return emit_direct_global_buf_facts_walked_keep(plan, inp, all, bucket_of_id, rt_by_name, walks_all, keep_n, mut kept)?
+    }
+    let n = all.len
+    let id_order: Vec<u64> = [i for i in 0..n]
+    id_order.sort_unstable_by(|x: u64, y: u64| -> Ordering { emit_unit_id_cmp(all[x].id, all[y].id) })
+    for k in 1..n {
+        if all[id_order[k]].id == all[id_order[k - 1u64]].id { return Option.None }
+    }
+    let graph_key = emit_buf_facts_graph_key(plan, inp, all, id_order, bucket_of_id, rt_by_name)
+    let uhashes = emit_buf_facts_uhashes(all, id_order, inp.workers)
+    let path = emit_buf_facts_path(inp.objs_dir, plan.roots, inp.table.rt_mode)
+    if emit_buf_facts_try_load_scoped_in(path, inp.objs_dir, graph_key, graph, inp.table, id_order, uhashes, maps) is Option.Some(hit) {
+        return Option.Some(hit)
+    }
+    let gbf_opt: Option<GlobalBufFacts> = if has_maps {
+        emit_direct_global_buf_facts_walked_keep_with(graph, inp, walks_all, maps, keep_n, mut kept)?
+    } else {
+        emit_direct_global_buf_facts_walked_keep(plan, inp, all, bucket_of_id, rt_by_name, walks_all, keep_n, mut kept)?
+    }
+    let Option.Some(gbf) = move gbf_opt else { return Option.None }
+    let GlobalBufFacts { clean, never_static, sensitive, guards, inout } = move gbf
+    let has_inout = inout.len() > 0u64
+    let has_clean = clean.len() > 0u64
+    let has_ns = never_static.len() > 0u64
+    let units: Vec<CachedBufUnit> = Vec.with_capacity(n)
+    // `id_order` is strictly ascending under `emit_unit_id_cmp` and contains every key in `clean`
+    // and `never_static`, so scanning it yields canonical sorted nonzero slices without re-sorting.
+    let clean_sorted: Vec<(blood.link.UnitId, u64)> = Vec.with_capacity(clean.len())
+    let ns_sorted: Vec<(blood.link.UnitId, u64)> = Vec.with_capacity(never_static.len())
+    for k in 0..n {
+        let fu = all[id_order[k]]
+        let id = fu.id
+        let io: u64 = if has_inout { inout.get_cloned(id) ?? 0u64 } else { 0u64 }
+        units.push(CachedBufUnit { id, content: fu.content, uhash: uhashes[k], inout: io })
+        if has_clean && clean.get_cloned(id) is Option.Some(cm) && cm != 0u64 { clean_sorted.push((id, cm)) }
+        if has_ns && never_static.get_cloned(id) is Option.Some(nm) && nm != 0u64 { ns_sorted.push((id, nm)) }
+    }
+    let entry = CachedBufFacts {
+        graph_key,
+        units,
+        facts: LeafBufFacts { clean: clean_sorted, never_static: ns_sorted, sensitive: move sensitive, guards: move guards },
+    }
+    let _ = emit_buf_facts_write(inp.objs_dir, path, entry)
+    let CachedBufFacts { facts, .. } = move entry
+    let LeafBufFacts { sensitive: out_sens, guards: out_guards, .. } = move facts
+    Option.Some(GlobalBufFacts { clean, never_static, sensitive: out_sens, guards: out_guards, inout })
+}

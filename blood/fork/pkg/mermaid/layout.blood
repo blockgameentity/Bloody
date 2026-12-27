@@ -1,0 +1,924 @@
+/// Sugiyama-style layered layout engine for flowcharts (pure, iterative, deterministic).
+namespace mermaid
+
+priv const LAY_SUB_PAD_X: f32 = 18.0
+priv const LAY_SUB_PAD_BOTTOM: f32 = 16.0
+priv const LAY_DUMMY_ALONG: f32 = 12.0
+priv const LAY_LOOP_W: f32 = 26.0
+priv const LAY_LOOP_STEP: f32 = 14.0
+priv const LAY_CROSS_SWEEPS: u64 = 10
+priv const LAY_PAV_SWEEPS: u64 = 4
+priv const LAY_MAX_SUB_LAYOUT_DEPTH: u32 = 8
+
+priv struct LayMetrics {
+    priv node_lines: Vec<MeasuredLines>
+    priv node_w: Vec<f32>
+    priv node_h: Vec<f32>
+    priv node_styles: Vec<NodeStyle>
+    priv node_keys: Vec<str>
+    priv node_shapes: Vec<NodeShape>
+    priv node_subs: Vec<Option<SubgraphId>>
+    priv node_loop_extra: Vec<f32>
+    priv edge_from: Vec<u64>
+    priv edge_to: Vec<u64>
+    priv edge_from_sub: Vec<Option<SubgraphId>>
+    priv edge_to_sub: Vec<Option<SubgraphId>>
+    priv edge_line: Vec<EdgeLine>
+    priv edge_head_from: Vec<ArrowHead>
+    priv edge_head_to: Vec<ArrowHead>
+    priv edge_marker_span: Vec<f32>
+    priv edge_minlen: Vec<u8>
+    priv edge_labels: Vec<MeasuredLines>
+    priv edge_par_idx: Vec<u32>
+    priv edge_par_cnt: Vec<u32>
+    priv sub_keys: Vec<str>
+    priv sub_titles: Vec<str>
+    priv sub_title_lines: Vec<Vec<str>>
+    priv sub_title_line_h: f32
+    priv sub_parents: Vec<Option<SubgraphId>>
+    priv sub_dirs: Vec<Option<Dir>>
+    priv sub_styles: Vec<NodeStyle>
+    priv sub_title_w: Vec<f32>
+    priv sub_title_h: Vec<f32>
+    priv sub_depth: Vec<u32>
+    priv sub_enter: Vec<u32>
+    priv sub_exit: Vec<u32>
+    priv sub_order: Vec<u64>
+    priv sub_loop_extra: Vec<f32>
+    priv title: Option<str>
+    priv title_lines: Vec<str>
+    priv title_line_h: f32
+    priv title_w: f32
+    priv title_h: f32
+    priv padding: f32
+    priv node_spacing: f32
+    priv rank_spacing: f32
+    priv sub_pad_top: f32
+}
+
+@derive(Copy, Eq)
+priv struct LayVNode {
+    priv real_idx: Option<u64>
+    priv placeholder_sub: Option<SubgraphId>
+    priv composite_sub: Option<SubgraphId>
+    priv edge_idx: u64
+    priv along: f32
+    priv across: f32
+    priv rank: u32
+    priv sub: Option<SubgraphId>
+    priv cluster_key: u32
+}
+
+@derive(Copy, Eq)
+priv struct LayPavBlock {
+    priv start: u64
+    priv end: u64
+    priv sum_wy: f64
+    priv sum_w: f64
+}
+
+priv struct LayCsr {
+    priv off: Vec<u32>
+    priv dst: Vec<u32>
+}
+
+priv fn lay_sort_u64(mut a: Vec<u64>) { a.sort_unstable() }
+
+priv fn lay_csr_alloc(n: u64, mut off: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
+    for i in 0..n { off[i + 1] += off[i] }
+    let cur = off.clone()
+    let dst: Vec<u32> = Vec.filled(off[n].to_u64(), 0u32)
+    (move cur, move dst)
+}
+
+priv struct LaySortScratch {
+    priv keys: Vec<f32>
+    priv ckeys: Vec<u32>
+    priv packed: Vec<u64>
+    priv tmp: Vec<u64>
+}
+
+priv struct LayPavScratch {
+    priv prefix: Vec<f64>
+    priv blocks: Vec<LayPavBlock>
+}
+
+priv struct LayComposite {
+    priv sub_idx: u64
+    priv placed: PlacedGraph
+    priv node_map: Vec<u64>
+    priv sub_map: Vec<u64>
+    priv edge_map: Vec<u64>
+    priv inner_pad: f32
+}
+
+priv fn lay_place_flowchart<M: TextMeasure>(chart: Flowchart, style: Style, m: M) -> PlacedGraph fails { Error } {
+    let met = lay_collect_metrics(chart, style, m)?
+    let primary = lay_run_dir(met, chart.dir, false, 0)?
+    let horiz = chart.dir is .Right || chart.dir is .Left
+    if style.auto_turn && horiz {
+        let (max_w, min_s) = clamped_scale_bounds(style)
+        if max_w > 0.0 && primary.width > max_w / min_s {
+            let alt_dir = if chart.dir is .Right { Dir.Down } else { Dir.Up }
+            let alt_opt: Option<PlacedGraph> = try {
+                .Some(lay_run_dir(met, alt_dir, true, 0)?)
+            } catch {
+                Error.Empty
+                | Error.UnsupportedDiagram { .. }
+                | Error.Syntax { .. }
+                | Error.LimitExceeded { .. } => .None,
+            }
+            if alt_opt is .Some(alt) && alt.width < primary.width {
+                return alt
+            }
+        }
+    }
+    primary
+}
+
+priv fn lay_run_dir(met: LayMetrics, dir: Dir, turned: bool, depth: u32) -> PlacedGraph fails { Error } {
+    let n_nodes = met.node_w.len()
+    let n_subs = met.sub_keys.len()
+    let horiz = dir is .Right || dir is .Left
+
+    // Determine which subgraphs have direct children or member nodes.
+    let sub_has_child: Vec<bool> = Vec.filled(n_subs, false)
+    let sub_has_node: Vec<bool> = Vec.filled(n_subs, false)
+    for si in 0..n_subs {
+        if met.sub_parents[si] is .Some(pid) {
+            if pid.index() < n_subs { sub_has_child[pid.index()] = true }
+        }
+    }
+    for i in 0..n_nodes {
+        if met.node_subs[i] is .Some(sid) {
+            if sid.index() < n_subs { sub_has_node[sid.index()] = true }
+        }
+    }
+
+    // Detect isolated subgraphs with an explicit direction different from `dir`.
+    let node_absorbed: Vec<bool> = Vec.filled(n_nodes, false)
+    let sub_absorbed: Vec<bool> = Vec.filled(n_subs, false)
+    let sub_is_composite: Vec<Option<u64>> = Vec.filled(n_subs, Option<u64>.None)
+    let composites: Vec<LayComposite> = []
+    let has_alt_dir = if depth < LAY_MAX_SUB_LAYOUT_DEPTH {
+        for si in 0..n_subs {
+            if met.sub_dirs[si] is .Some(sd) && sd != dir { break true }
+        } else { false }
+    } else { false }
+    if has_alt_dir {
+        let ord_len = met.sub_order.len()
+        let sub_member_cnt: Vec<u64> = Vec.filled(n_subs, 0u64)
+        let sub_self_empty: Vec<u64> = Vec.filled(n_subs, 0u64)
+        for ni in 0..n_nodes {
+            if met.node_subs[ni] is .Some(ns) && ns.index() < n_subs {
+                sub_member_cnt[ns.index()] += 1
+            }
+        }
+        for k in 0..n_subs {
+            if !sub_has_node[k] && !sub_has_child[k] { sub_self_empty[k] = 1u64 }
+        }
+        let oi = ord_len
+        while oi > 0 {
+            oi -= 1
+            let u = met.sub_order[oi]
+            if met.sub_parents[u] is .Some(pid) && pid.index() < n_subs {
+                sub_member_cnt[pid.index()] += sub_member_cnt[u] + sub_self_empty[u]
+            }
+        }
+        for si in 0..n_subs {
+            if sub_absorbed[si] { continue }
+            if met.sub_dirs[si] is .Some(sd) {
+                if sd != dir && sub_member_cnt[si] >= 2 && lay_is_sub_isolated(met, si) {
+                    let comp = lay_build_sub_composite(met, si, sd, depth)?
+                    let cidx = composites.len()
+                    sub_is_composite[si] = .Some(cidx)
+                    let e0 = met.sub_enter[si].to_u64() + 1
+                    let e1 = met.sub_exit[si].to_u64()
+                    let p = e0
+                    while p <= e1 && p < ord_len {
+                        sub_absorbed[met.sub_order[p]] = true
+                        p += 1
+                    }
+                    composites.push(move comp)
+                }
+            }
+        }
+        if composites.len() > 0 {
+            for ni in 0..n_nodes {
+                if met.node_subs[ni] is .Some(ns) && ns.index() < n_subs {
+                    let s = ns.index()
+                    if sub_absorbed[s] || sub_is_composite[s].is_some() { node_absorbed[ni] = true }
+                }
+            }
+        }
+    }
+
+    // Build base virtual nodes: non-absorbed real nodes, composites, and empty leaf subgraph placeholders.
+    let vnodes: Vec<LayVNode> = []
+    let node_to_vn: Vec<Option<u64>> = Vec.filled(n_nodes, Option<u64>.None)
+    for i in 0..n_nodes {
+        if node_absorbed[i] { continue }
+        let extra_loop = met.node_loop_extra[i]
+        let nw = met.node_w[i] + extra_loop
+        let nh = met.node_h[i]
+        let along = if horiz { nh } else { nw }
+        let across = if horiz { nw } else { nh }
+        let vi = vnodes.len()
+        node_to_vn[i] = .Some(vi)
+        vnodes.push(LayVNode {
+            real_idx: .Some(i), placeholder_sub: .None, composite_sub: .None,
+            edge_idx: 0, along, across, rank: 0, sub: met.node_subs[i], cluster_key: 0,
+        })
+    }
+
+    let comp_vn: Vec<u64> = Vec.filled(composites.len(), 0u64)
+    for si in 0..n_subs {
+        if sub_absorbed[si] { continue }
+        if sub_is_composite[si] is .Some(cidx) {
+            let cw = composites[cidx].placed.width
+            let ch = composites[cidx].placed.height
+            let along = if horiz { ch } else { cw }
+            let across = if horiz { cw } else { ch }
+            let vi = vnodes.len()
+            comp_vn[cidx] = vi
+            vnodes.push(LayVNode {
+                real_idx: .None, placeholder_sub: .None, composite_sub: .Some(SubgraphId.of(si)),
+                edge_idx: cidx, along, across, rank: 0, sub: .Some(SubgraphId.of(si)), cluster_key: 0,
+            })
+        } else if !sub_has_node[si] && !sub_has_child[si] {
+            let pw = std.f32.max(44.0, met.sub_title_w[si])
+            let ph: f32 = 24.0
+            let along = if horiz { ph } else { pw }
+            let across = if horiz { pw } else { ph }
+            vnodes.push(LayVNode {
+                real_idx: .None, placeholder_sub: .Some(SubgraphId.of(si)), composite_sub: .None,
+                edge_idx: 0, along, across, rank: 0, sub: .Some(SubgraphId.of(si)), cluster_key: 0,
+            })
+        }
+    }
+
+    let n_base = vnodes.len()
+    if n_base == 0 {
+        let width = std.f32.max(1.0, met.title_w + met.padding * 2.0)
+        let title_off: f32 = if met.title is .Some(_) { met.title_h } else { 0.0 }
+        let height = std.f32.max(1.0, title_off + met.padding * 2.0)
+        let title_rect: Option<Rect> = if met.title is .Some(_) {
+            .Some(Rect.new((width - met.title_w) * 0.5, met.padding, met.title_w, met.title_h))
+        } else { .None }
+        return PlacedGraph {
+            dir, turned, title: met.title.clone(), title_lines: met.title_lines.clone(),
+            title_line_h: met.title_line_h, title_rect, width, height,
+            nodes: [], edges: [], subgraphs: [],
+        }
+    }
+
+    // Representative base vnode for each subgraph (for subgraph-endpoint edges).
+    let sub_rep_entry: Vec<Option<u64>> = Vec.filled(n_subs, Option<u64>.None)
+    let sub_rep_exit: Vec<Option<u64>> = Vec.filled(n_subs, Option<u64>.None)
+    for vi in 0..n_base {
+        if vnodes[vi].sub is .Some(sid) {
+            let si = sid.index()
+            if sub_rep_entry[si] is .None { sub_rep_entry[si] = .Some(vi) }
+            sub_rep_exit[si] = .Some(vi)
+        }
+    }
+    let oi_p = met.sub_order.len()
+    while oi_p > 0 {
+        oi_p -= 1
+        let si_p = met.sub_order[oi_p]
+        if met.sub_parents[si_p] is .Some(pid) {
+            let pi = pid.index()
+            if sub_rep_entry[pi] is .None && sub_rep_entry[si_p] is .Some(rv) { sub_rep_entry[pi] = .Some(rv) }
+            if sub_rep_exit[si_p] is .Some(rv) { sub_rep_exit[pi] = .Some(rv) }
+        }
+    }
+
+    let n_edges = met.edge_from.len()
+    let e_vn_from: Vec<u64> = Vec.filled(n_edges, 0u64)
+    let e_vn_to: Vec<u64> = Vec.filled(n_edges, 0u64)
+    let e_active: Vec<bool> = Vec.filled(n_edges, false)
+    let e_self: Vec<bool> = Vec.filled(n_edges, false)
+    for ei in 0..n_edges {
+        if met.edge_from_sub[ei] is .None && met.edge_to_sub[ei] is .None {
+            let u = met.edge_from[ei]
+            let v = met.edge_to[ei]
+            if node_absorbed[u] || node_absorbed[v] { continue }
+            if u == v {
+                e_self[ei] = true
+                continue
+            }
+            if node_to_vn[u] is .Some(vu) && node_to_vn[v] is .Some(vv) {
+                e_vn_from[ei] = vu
+                e_vn_to[ei] = vv
+                e_active[ei] = true
+            }
+            continue
+        }
+        // Check self-loop on same subgraph or ancestor-descendant pair.
+        if met.edge_from_sub[ei] is .Some(fs) && met.edge_to_sub[ei] is .Some(ts) {
+            if fs.index() == ts.index() {
+                e_self[ei] = true
+                continue
+            }
+            if lay_sub_contains(met.sub_enter, met.sub_exit, fs.index(), ts.index())
+                || lay_sub_contains(met.sub_enter, met.sub_exit, ts.index(), fs.index())
+            {
+                continue
+            }
+        }
+        let u_opt: Option<u64> = if met.edge_from_sub[ei] is .Some(fs) {
+            if sub_absorbed[fs.index()] { .None } else { sub_rep_exit[fs.index()] }
+        } else {
+            let u = met.edge_from[ei]
+            if node_absorbed[u] { .None } else { node_to_vn[u] }
+        }
+        let v_opt: Option<u64> = if met.edge_to_sub[ei] is .Some(ts) {
+            if sub_absorbed[ts.index()] { .None } else { sub_rep_entry[ts.index()] }
+        } else {
+            let v = met.edge_to[ei]
+            if node_absorbed[v] { .None } else { node_to_vn[v] }
+        }
+        if u_opt is .Some(vu) && v_opt is .Some(vv) && vu != vv {
+            // Skip ancestor-descendant constraint (e.g. `Outer -> node_inside_Outer`).
+            let skip = (met.edge_from_sub[ei] is .Some(fs) && vnodes[vv].sub is .Some(vs) && lay_sub_contains(met.sub_enter, met.sub_exit, fs.index(), vs.index()))
+                || (met.edge_to_sub[ei] is .Some(ts) && vnodes[vu].sub is .Some(us) && lay_sub_contains(met.sub_enter, met.sub_exit, ts.index(), us.index()))
+            if !skip {
+                e_vn_from[ei] = vu
+                e_vn_to[ei] = vv
+                e_active[ei] = true
+            }
+        }
+    }
+
+    let (bc_self, reversed) = lay_break_cycles(n_base, e_vn_from, e_vn_to, e_active)
+    for ei in 0..n_edges {
+        if bc_self[ei] { e_self[ei] = true; e_active[ei] = false }
+    }
+    let any_sub_edge = false
+    let e_use_sub: Vec<bool> = Vec.filled(n_edges, false)
+    if n_subs > 0 {
+        for ei in 0..n_edges {
+            if e_active[ei] && !e_self[ei] && (met.edge_from_sub[ei] is .Some(_) || met.edge_to_sub[ei] is .Some(_)) {
+                e_use_sub[ei] = true
+                any_sub_edge = true
+            }
+        }
+    }
+    let ranks: Vec<u32> = []
+    let max_rank: u32 = 0
+    let compound_ok = false
+    if any_sub_edge {
+        let init_reversed = reversed.clone()
+        let e_flipped_sub: Vec<bool> = Vec.filled(n_edges, false)
+        for _ in 0..24 {
+            let (ok, cranks, visited, cadj) = lay_run_compound_kahn(
+                n_base, n_subs, vnodes, met.sub_parents,
+                e_vn_from, e_vn_to, met.edge_from_sub, met.edge_to_sub,
+                met.edge_minlen, e_active, e_self, reversed, e_use_sub,
+            )
+            if ok {
+                ranks = Vec.with_capacity(n_base)
+                for vi in 0..n_base {
+                    let r = cranks[vi]
+                    if r > max_rank { max_rank = r }
+                    ranks.push(r)
+                }
+                compound_ok = true
+                break
+            }
+            // Only touch edges whose endpoints share a strongly connected component (true cycles),
+            // leaving acyclic downstream edges and inter-SCC bridges untouched.
+            let (scc, scc_cap) = lay_unvisited_scc(cadj, visited)
+            let scc_n = scc_cap.to_u64()
+            let scc_fixed: Vec<bool> = Vec.filled(scc_n, false)
+            let scc_pick_u: Vec<u64> = Vec.filled(scc_n, 0u64)
+            let scc_pick_v: Vec<u64> = Vec.filled(scc_n, 0u64)
+            let scc_drop: Vec<bool> = Vec.filled(scc_n, false)
+            let resolved = false
+            let ei = n_edges
+            while ei > 0 {
+                ei -= 1
+                if !e_use_sub[ei] || e_flipped_sub[ei] { continue }
+                let (cu, cv) = lay_compound_endpoints(
+                    n_base, n_subs, e_vn_from[ei], e_vn_to[ei],
+                    met.edge_from_sub[ei], met.edge_to_sub[ei], reversed[ei], true,
+                )
+                let cid = scc[cu]
+                if cid > 0 && cid == scc[cv] {
+                    let ci = cid.to_u64()
+                    if !scc_fixed[ci] {
+                        scc_fixed[ci] = true
+                        scc_pick_u[ci] = cu
+                        scc_pick_v[ci] = cv
+                        reversed[ei] = !reversed[ei]
+                        e_flipped_sub[ei] = true
+                        resolved = true
+                    } else if scc_pick_u[ci] == cu && scc_pick_v[ci] == cv {
+                        reversed[ei] = !reversed[ei]
+                        e_flipped_sub[ei] = true
+                    }
+                }
+            }
+            let ei2 = n_edges
+            while ei2 > 0 {
+                ei2 -= 1
+                if !e_use_sub[ei2] { continue }
+                let (cu, cv) = lay_compound_endpoints(
+                    n_base, n_subs, e_vn_from[ei2], e_vn_to[ei2],
+                    met.edge_from_sub[ei2], met.edge_to_sub[ei2], reversed[ei2], true,
+                )
+                let cid = scc[cu]
+                if cid > 0 && cid == scc[cv] {
+                    let ci = cid.to_u64()
+                    if !scc_fixed[ci] {
+                        scc_fixed[ci] = true
+                        scc_drop[ci] = true
+                        scc_pick_u[ci] = cu
+                        scc_pick_v[ci] = cv
+                        if e_flipped_sub[ei2] { reversed[ei2] = !reversed[ei2] }
+                        e_use_sub[ei2] = false
+                        resolved = true
+                    } else if scc_drop[ci] && scc_pick_u[ci] == cu && scc_pick_v[ci] == cv {
+                        if e_flipped_sub[ei2] { reversed[ei2] = !reversed[ei2] }
+                        e_use_sub[ei2] = false
+                    }
+                }
+            }
+            if !resolved { break }
+        }
+        if !compound_ok {
+            reversed = move init_reversed
+        }
+    }
+    if !compound_ok {
+        let (br, bm) = lay_assign_ranks(n_base, e_vn_from, e_vn_to, met.edge_minlen, e_active, e_self, reversed)
+        ranks = move br
+        max_rank = bm
+    }
+    // Re-bind subgraph-endpoint dummy representatives to the actual min/max-ranked boundary members.
+    if any_sub_edge {
+        let sub_min_vn: Vec<Option<u64>> = Vec.filled(n_subs, Option<u64>.None)
+        let sub_max_vn: Vec<Option<u64>> = Vec.filled(n_subs, Option<u64>.None)
+        for vi in 0..n_base {
+            if vnodes[vi].sub is .Some(sid) {
+                let si = sid.index()
+                let rv = ranks[vi]
+                let upd_min = if sub_min_vn[si] is .Some(cur) { rv < ranks[cur] } else { true }
+                if upd_min { sub_min_vn[si] = .Some(vi) }
+                let upd_max = if sub_max_vn[si] is .Some(cur) { rv > ranks[cur] } else { true }
+                if upd_max { sub_max_vn[si] = .Some(vi) }
+            }
+        }
+        let op = met.sub_order.len()
+        while op > 0 {
+            op -= 1
+            let sp = met.sub_order[op]
+            if met.sub_parents[sp] is .Some(pid) {
+                let pi = pid.index()
+                if sub_min_vn[sp] is .Some(cv) {
+                    let upd = if sub_min_vn[pi] is .Some(cur) { ranks[cv] < ranks[cur] } else { true }
+                    if upd { sub_min_vn[pi] = .Some(cv) }
+                }
+                if sub_max_vn[sp] is .Some(cv) {
+                    let upd = if sub_max_vn[pi] is .Some(cur) { ranks[cv] > ranks[cur] } else { true }
+                    if upd { sub_max_vn[pi] = .Some(cv) }
+                }
+            }
+        }
+        for ei in 0..n_edges {
+            if !e_active[ei] || e_self[ei] { continue }
+            if met.edge_from_sub[ei] is .None && met.edge_to_sub[ei] is .None { continue }
+            if !reversed[ei] {
+                let nu = if met.edge_from_sub[ei] is .Some(fs) { sub_max_vn[fs.index()] ?? e_vn_from[ei] } else { e_vn_from[ei] }
+                let nv = if met.edge_to_sub[ei] is .Some(ts) { sub_min_vn[ts.index()] ?? e_vn_to[ei] } else { e_vn_to[ei] }
+                if nu != nv && ranks[nv] > ranks[nu] { e_vn_from[ei] = nu; e_vn_to[ei] = nv }
+            } else {
+                let nu = if met.edge_to_sub[ei] is .Some(ts) { sub_max_vn[ts.index()] ?? e_vn_to[ei] } else { e_vn_to[ei] }
+                let nv = if met.edge_from_sub[ei] is .Some(fs) { sub_min_vn[fs.index()] ?? e_vn_from[ei] } else { e_vn_from[ei] }
+                if nu != nv && ranks[nv] > ranks[nu] { e_vn_to[ei] = nu; e_vn_from[ei] = nv }
+            }
+        }
+    }
+    // Guarantee every active non-self edge strictly increases rank before building dummies and layer adjacency.
+    for ei in 0..n_edges {
+        if !e_active[ei] || e_self[ei] { continue }
+        let u = if reversed[ei] { e_vn_to[ei] } else { e_vn_from[ei] }
+        let v = if reversed[ei] { e_vn_from[ei] } else { e_vn_to[ei] }
+        if ranks[u] > ranks[v] {
+            reversed[ei] = !reversed[ei]
+        } else if ranks[u] == ranks[v] {
+            e_active[ei] = false
+        }
+    }
+    for vi in 0..n_base { vnodes[vi].rank = ranks[vi] }
+    let num_layers = max_rank.to_u64() + 1
+
+    // Create virtual dummy nodes for edges spanning > 1 rank.
+    let edge_dummies: Vec<Vec<u64>> = Vec.with_capacity(n_edges)
+    let dummies_used: u32 = 0
+    for ei in 0..n_edges {
+        if !e_active[ei] || e_self[ei] {
+            edge_dummies.push([])
+            continue
+        }
+        let u = if reversed[ei] { e_vn_to[ei] } else { e_vn_from[ei] }
+        let v = if reversed[ei] { e_vn_from[ei] } else { e_vn_to[ei] }
+        let ru = ranks[u]
+        let rv = ranks[v]
+        if rv <= ru + 1 {
+            edge_dummies.push([])
+            continue
+        }
+        let need = rv - ru - 1
+        if dummies_used + need > MAX_DUMMIES {
+            fail .LimitExceeded { kind: .Dummies, limit: MAX_DUMMIES.to_u64(), line: 1, col: 1 }
+        }
+        dummies_used += need
+        let mid_k = need / 2
+        let ds: Vec<u64> = Vec.with_capacity(need.to_u64())
+        for k in 0..need.to_u64() {
+            let mut_along = LAY_DUMMY_ALONG
+            if k == mid_k.to_u64() && met.edge_labels[ei].lines.len() > 0 {
+                let lw = if horiz { met.edge_labels[ei].h } else { met.edge_labels[ei].w }
+                mut_along = std.f32.max(LAY_DUMMY_ALONG, std.f32.min(lw + 16.0, 240.0))
+            }
+            let d_id = vnodes.len()
+            vnodes.push(LayVNode {
+                real_idx: .None, placeholder_sub: .None, composite_sub: .None,
+                edge_idx: ei, along: mut_along, across: 1.0,
+                rank: ru + 1 + k.to_u32(), sub: .None, cluster_key: 0,
+            })
+            ds.push(d_id)
+        }
+        edge_dummies.push(move ds)
+    }
+
+    let (s_has_r, s_min_r, s_max_r) = lay_compute_sub_ranks(n_subs, n_base, vnodes, ranks, met.sub_parents, met.sub_order)
+    let has_subs = n_subs > 0
+    if has_subs {
+        let rank_diff: Vec<i64> = Vec.filled(num_layers + 1, 0i64)
+        for si in 0..n_subs {
+            if !s_has_r[si] { continue }
+            let lo = s_min_r[si].to_u64()
+            let hi = s_max_r[si].to_u64()
+            if lo < num_layers && lo <= hi {
+                rank_diff[lo] += 1i64
+                let end = if hi + 1 < num_layers { hi + 1 } else { num_layers }
+                rank_diff[end] -= 1i64
+            }
+        }
+        let rank_has_sub: Vec<bool> = Vec.filled(num_layers, false)
+        let active_subs: i64 = 0i64
+        for r in 0..num_layers {
+            active_subs += rank_diff[r]
+            if active_subs > 0i64 { rank_has_sub[r] = true }
+        }
+        let outside_key = n_subs.to_u32() + 2
+        for vn in mut vnodes {
+            if vn.sub is .Some(sid) {
+                vn.cluster_key = met.sub_enter[sid.index()] + 1
+            } else if rank_has_sub[vn.rank.to_u64()] {
+                vn.cluster_key = outside_key
+            } else {
+                vn.cluster_key = 0
+            }
+        }
+    }
+
+    let n_vn = vnodes.len()
+    let layers: Vec<Vec<u64>> = Vec.with_capacity(num_layers)
+    for _ in 0..num_layers { layers.push([]) }
+    for vn in 0..n_vn {
+        layers[vnodes[vn].rank.to_u64()].push(vn)
+    }
+
+    let (v_next, v_prev) = lay_build_v_csr(n_vn, n_edges, e_active, e_self, reversed, e_vn_from, e_vn_to, edge_dummies)
+    let pos: Vec<u32> = Vec.filled(n_vn, 0u32)
+    lay_refresh_pos(layers, mut pos)
+    let sort_sc = LaySortScratch { keys: [], ckeys: [], packed: [], tmp: [] }
+    if has_subs {
+        for r in 0..num_layers {
+            if lay_sort_layer(mut layers[r], v_prev, pos, vnodes, true, mut sort_sc) {
+                for k in 0..layers[r].len() { pos[layers[r][k]] = k.to_u32() }
+            }
+        }
+    }
+    let bit_sc: Vec<u32> = []
+    let nbs_sc: Vec<u64> = []
+    let best_cross = lay_count_crossings(layers, v_next, pos, mut bit_sc, mut nbs_sc)
+    if best_cross > 0 && num_layers > 1 {
+        let best_layers = layers.clone()
+        let stale: u32 = 0u32
+        for sw in 0..LAY_CROSS_SWEEPS {
+            let sweep_changed = false
+            if sw % 2 == 0 {
+                for r in 1..num_layers {
+                    if lay_sort_layer(mut layers[r], v_prev, pos, vnodes, has_subs, mut sort_sc) {
+                        for k in 0..layers[r].len() { pos[layers[r][k]] = k.to_u32() }
+                        sweep_changed = true
+                    }
+                }
+            } else {
+                let r = num_layers - 1
+                while r > 0 {
+                    r -= 1
+                    if lay_sort_layer(mut layers[r], v_next, pos, vnodes, has_subs, mut sort_sc) {
+                        for k in 0..layers[r].len() { pos[layers[r][k]] = k.to_u32() }
+                        sweep_changed = true
+                    }
+                }
+            }
+            if !sweep_changed {
+                stale += 1u32
+                if stale >= 2u32 { break }
+                continue
+            }
+            stale = 0u32
+            let c = lay_count_crossings(layers, v_next, pos, mut bit_sc, mut nbs_sc)
+            if c < best_cross {
+                best_cross = c
+                for r in 0..num_layers {
+                    best_layers[r].clear()
+                    for k in 0..layers[r].len() { best_layers[r].push(layers[r][k]) }
+                }
+                if best_cross == 0 { break }
+            }
+        }
+        layers = move best_layers
+        lay_refresh_pos(layers, mut pos)
+    }
+
+    // Precompute cumulative adjacent-rank incoming/outgoing label along-extent per base vnode.
+    let in_lbl_along: Vec<f32> = Vec.filled(n_vn, 0.0f32)
+    let out_lbl_along: Vec<f32> = Vec.filled(n_vn, 0.0f32)
+    for ei in 0..n_edges {
+        if !e_active[ei] || e_self[ei] || met.edge_labels[ei].lines.len() == 0 { continue }
+        let u = if reversed[ei] { e_vn_to[ei] } else { e_vn_from[ei] }
+        let v = if reversed[ei] { e_vn_from[ei] } else { e_vn_to[ei] }
+        if ranks[v] == ranks[u] + 1 {
+            let ls = if horiz { met.edge_labels[ei].h } else { met.edge_labels[ei].w } + 8.0
+            out_lbl_along[u] = std.f32.min(600.0, out_lbl_along[u] + ls)
+            in_lbl_along[v] = std.f32.min(600.0, in_lbl_along[v] + ls)
+        }
+    }
+
+    // Along-rank coordinate assignment (initial pack + alternating weighted PAV).
+    let vx: Vec<f32> = Vec.filled(n_vn, 0.0f32)
+    let gaps: Vec<Vec<f32>> = Vec.with_capacity(num_layers)
+    for r in 0..num_layers {
+        let m = layers[r].len()
+        let rg: Vec<f32> = Vec.with_capacity(m)
+        let last_in: Option<u64> = .None
+        let last_out: Option<u64> = .None
+        for k in 0..m {
+            let vn = layers[r][k]
+            if k == 0 {
+                rg.push(0.0)
+                vx[vn] = 0.0
+            } else {
+                let prev_vn = layers[r][k - 1]
+                let g = lay_pair_gap(vnodes[prev_vn], vnodes[vn], met, horiz)
+                rg.push(g)
+                vx[vn] = vx[prev_vn] + vnodes[prev_vn].along + g
+            }
+            if lay_is_solid_vnode(vnodes[vn]) {
+                if in_lbl_along[vn] > 0.0 {
+                    if last_in is .Some(j) && j < k {
+                        let jvn = layers[r][j]
+                        let cur_cx = vx[vn] + vnodes[vn].along * 0.5
+                        let j_cx = vx[jvn] + vnodes[jvn].along * 0.5
+                        let short = (in_lbl_along[jvn] + in_lbl_along[vn] + 20.0) - (cur_cx - j_cx)
+                        if short > 0.0 {
+                            let step = short / (k - j).to_f32()
+                            for t in (j + 1)..=k {
+                                rg[t] += step
+                                let tvn = layers[r][t]
+                                let pvn = layers[r][t - 1]
+                                vx[tvn] = vx[pvn] + vnodes[pvn].along + rg[t]
+                            }
+                        }
+                    }
+                    last_in = .Some(k)
+                }
+                if out_lbl_along[vn] > 0.0 {
+                    if last_out is .Some(j) && j < k {
+                        let jvn = layers[r][j]
+                        let cur_cx = vx[vn] + vnodes[vn].along * 0.5
+                        let j_cx = vx[jvn] + vnodes[jvn].along * 0.5
+                        let short = (out_lbl_along[jvn] + out_lbl_along[vn] + 20.0) - (cur_cx - j_cx)
+                        if short > 0.0 {
+                            let step = short / (k - j).to_f32()
+                            for t in (j + 1)..=k {
+                                rg[t] += step
+                                let tvn = layers[r][t]
+                                let pvn = layers[r][t - 1]
+                                vx[tvn] = vx[pvn] + vnodes[pvn].along + rg[t]
+                            }
+                        }
+                    }
+                    last_out = .Some(k)
+                }
+            }
+        }
+        gaps.push(move rg)
+    }
+
+    let pav_sc = LayPavScratch { prefix: [], blocks: [] }
+    for sw in 0..LAY_PAV_SWEEPS {
+        if sw % 2 == 0 {
+            for r in 0..num_layers {
+                lay_align_layer(layers[r], gaps[r], vnodes, v_prev, mut vx, mut pav_sc)
+            }
+        } else {
+            let r = num_layers
+            while r > 0 {
+                r -= 1
+                lay_align_layer(layers[r], gaps[r], vnodes, v_next, mut vx, mut pav_sc)
+            }
+        }
+    }
+
+    // Subgraph band synchronization: keep sibling/nested subgraphs disjoint, title-wide, and free of non-members.
+    if has_subs {
+        let _ = lay_sync_subgraph_bands(
+            n_base, vnodes, layers, gaps, pos,
+            s_has_r, s_min_r, s_max_r,
+            met.sub_parents, met.sub_depth, met.sub_enter, met.sub_exit, met.sub_order,
+            met.sub_title_w, met.sub_loop_extra,
+            met.node_spacing, met.sub_pad_top, horiz,
+            mut vx,
+        )
+    }
+
+    // Final deterministic monotonic clamp in f32 to eliminate rounding overlap.
+    for r in 0..num_layers {
+        for k in 1..layers[r].len() {
+            let prev_vn = layers[r][k - 1]
+            let vn = layers[r][k]
+            let min_x = vx[prev_vn] + vnodes[prev_vn].along + gaps[r][k]
+            if vx[vn] < min_x { vx[vn] = min_x }
+        }
+    }
+
+    // Across-rank coordinate assignment.
+    let rank_h: Vec<f32> = Vec.filled(num_layers, 1.0f32)
+    for r in 0..num_layers {
+        for k in 0..layers[r].len() {
+            let h = vnodes[layers[r][k]].across
+            if h > rank_h[r] { rank_h[r] = h }
+        }
+    }
+    let gap_after: Vec<f32> = Vec.filled(num_layers, met.rank_spacing)
+    for ei in 0..n_edges {
+        if !e_active[ei] || e_self[ei] { continue }
+        let has_label = met.edge_labels[ei].lines.len() > 0
+        let m_span = met.edge_marker_span[ei]
+        if !has_label && m_span <= 0.0 { continue }
+        let u = if reversed[ei] { e_vn_to[ei] } else { e_vn_from[ei] }
+        let v = if reversed[ei] { e_vn_from[ei] } else { e_vn_to[ei] }
+        if ranks[v] == ranks[u] + 1 {
+            let want = if has_label {
+                let l_span = if horiz { met.edge_labels[ei].w } else { met.edge_labels[ei].h }
+                l_span + m_span + 24.0
+            } else {
+                m_span + 12.0
+            }
+            let ru = ranks[u].to_u64()
+            if want > gap_after[ru] { gap_after[ru] = want }
+        }
+    }
+    if has_subs {
+        let enter_pad: Vec<f32> = Vec.filled(num_layers, 0.0f32)
+        let exit_pad: Vec<f32> = Vec.filled(num_layers, 0.0f32)
+        let min_r_step = match dir {
+            .Down => met.sub_pad_top + 4.0,
+            .Up => LAY_SUB_PAD_BOTTOM + 4.0,
+            .Right | .Left => LAY_SUB_PAD_X + 4.0,
+        }
+        let max_r_step = match dir {
+            .Down => LAY_SUB_PAD_BOTTOM + 4.0,
+            .Up => met.sub_pad_top + 4.0,
+            .Right | .Left => LAY_SUB_PAD_X + 4.0,
+        }
+        for si in 0..n_subs {
+            if !s_has_r[si] { continue }
+            let d = met.sub_depth[si].to_f32()
+            if s_min_r[si] > 0 {
+                let r_prev = (s_min_r[si] - 1).to_u64()
+                let ep = min_r_step * d
+                if ep > enter_pad[r_prev] { enter_pad[r_prev] = ep }
+            }
+            let r_end = s_max_r[si].to_u64()
+            if r_end + 1 < num_layers {
+                let xp = max_r_step * d
+                if xp > exit_pad[r_end] { exit_pad[r_end] = xp }
+            }
+        }
+        for r in 0..num_layers {
+            let need = met.rank_spacing + enter_pad[r] + exit_pad[r]
+            if need > gap_after[r] { gap_after[r] = need }
+        }
+        if horiz {
+            let extra_over: Vec<f32> = Vec.filled(num_layers, 0.0f32)
+            let child_over: Vec<f32> = Vec.filled(n_subs, 0.0f32)
+            if dir is .Left {
+                for ni in 0..n_nodes {
+                    if node_absorbed[ni] || met.node_loop_extra[ni] <= 0.0 { continue }
+                    if met.node_subs[ni] is .Some(sid) {
+                        let s0 = sid.index()
+                        if node_to_vn[ni] is .Some(vi) && s_has_r[s0] && ranks[vi] == s_min_r[s0] {
+                            if met.node_loop_extra[ni] > child_over[s0] { child_over[s0] = met.node_loop_extra[ni] }
+                        }
+                    }
+                }
+            }
+            let sub_has_inner: Vec<bool> = Vec.filled(n_subs, false)
+            let sub_min_inner: Vec<f32> = Vec.filled(n_subs, 0.0f32)
+            for vi in 0..n_base {
+                if vnodes[vi].sub is .Some(vs) && vs.index() < n_subs {
+                    let s = vs.index()
+                    if !sub_has_inner[s] || vnodes[vi].across < sub_min_inner[s] {
+                        sub_min_inner[s] = vnodes[vi].across
+                        sub_has_inner[s] = true
+                    }
+                }
+            }
+            let oi = met.sub_order.len()
+            while oi > 0 {
+                oi -= 1
+                let si = met.sub_order[oi]
+                if sub_has_inner[si] {
+                    if met.sub_parents[si] is .Some(pid) && pid.index() < n_subs {
+                        let pi = pid.index()
+                        if !sub_has_inner[pi] || sub_min_inner[si] < sub_min_inner[pi] {
+                            sub_min_inner[pi] = sub_min_inner[si]
+                            sub_has_inner[pi] = true
+                        }
+                    }
+                }
+                if !s_has_r[si] { continue }
+                let r_start = s_min_r[si].to_u64()
+                let r_end = s_max_r[si].to_u64()
+                let title_over: f32 = 0.0
+                if met.sub_title_w[si] > 0.0 {
+                    let base_span = if sub_has_inner[si] { sub_min_inner[si] } else { 0.0 }
+                    if r_end > r_start {
+                        for rr in (r_start + 1)..r_end {
+                            base_span += rank_h[rr]
+                        }
+                        for rr in r_start..r_end {
+                            base_span += gap_after[rr]
+                        }
+                    }
+                    if base_span < met.sub_title_w[si] {
+                        title_over = met.sub_title_w[si] - base_span
+                    }
+                }
+                let total_over = std.f32.max(child_over[si], title_over) + met.sub_loop_extra[si]
+                if met.sub_parents[si] is .Some(pid) {
+                    let pi = pid.index()
+                    let same_edge = if dir is .Right { s_max_r[si] == s_max_r[pi] } else { s_min_r[si] == s_min_r[pi] }
+                    if same_edge && total_over > child_over[pi] {
+                        child_over[pi] = total_over
+                    }
+                }
+                if total_over > 0.0 {
+                    if dir is .Right && r_end + 1 < num_layers {
+                        if total_over > extra_over[r_end] { extra_over[r_end] = total_over }
+                    } else if dir is .Left && s_min_r[si] > 0 {
+                        let rp = (s_min_r[si] - 1).to_u64()
+                        if total_over > extra_over[rp] { extra_over[rp] = total_over }
+                    }
+                }
+            }
+            for r in 0..num_layers { gap_after[r] += extra_over[r] }
+        }
+    }
+    if dir is .Left {
+        for i in 0..n_nodes {
+            if node_absorbed[i] || met.node_loop_extra[i] <= 0.0 { continue }
+            if node_to_vn[i] is .Some(vi) && ranks[vi] > 0 {
+                let extra = met.node_loop_extra[i]
+                let rp = (ranks[vi] - 1).to_u64()
+                if met.rank_spacing + extra > gap_after[rp] { gap_after[rp] = met.rank_spacing + extra }
+            }
+        }
+    }
+
+    let rank_y: Vec<f32> = Vec.filled(num_layers, 0.0f32)
+    for r in 1..num_layers {
+        rank_y[r] = rank_y[r - 1] + rank_h[r - 1] + gap_after[r - 1]
+    }
+    let total_across = rank_y[num_layers - 1] + rank_h[num_layers - 1]
+    let vy: Vec<f32> = Vec.filled(n_vn, 0.0f32)
+    for vn in 0..n_vn {
+        let r = vnodes[vn].rank.to_u64()
+        vy[vn] = rank_y[r] + (rank_h[r] - vnodes[vn].across) * 0.5
+    }
+
+    lay_finalize_graph(
+        met, dir, turned, ranks, pos, vx, vy, vnodes,
+        node_to_vn, node_absorbed, sub_absorbed, composites, comp_vn,
+        e_self, reversed, edge_dummies, total_across,
+    )?
+}

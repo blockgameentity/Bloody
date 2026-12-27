@@ -1,0 +1,511 @@
+/// `bdev receipt measure`: the Stage-2 self-build projected into one advisory `blood.perf/1` row,
+/// `DIR/JOB--stage2.perf.jsonl`, exactly as `tools/ci-receipt measure` builds it with `jq`. The row
+/// trusts only the receipt this checkout verified, its log's digest, and the two work files that
+/// are byte for byte the logged `reports stage2-build` ... `end-reports stage2-build` block; every
+/// doubtful input becomes a `state` and `reason`, and an operational failure warns without a row.
+namespace bdev;
+
+/// The worst state a measurement reached so far and the first reason for it.
+pub struct MeasureState {
+    state: str,
+    reason: str,
+}
+
+/// The two verified work-file snapshots: the build's JSON report and its mixed profile stderr.
+pub struct MeasureSnap {
+    report: Vec<u8>,
+    profile: Vec<u8>,
+}
+
+/// The row fields that come from flags, the environment and this run rather than a verified file.
+pub struct MeasureCtx {
+    source: str,
+    run: str,
+    attempt: str,
+    job: str,
+    step: str,
+    now: str,
+    sha: str,
+    runner: str,
+    driver: str,
+    driver_role: str = "stage1-dev",
+}
+
+/// Keeps the worse state and the first reason: only an `observed` row degrades, and a `partial`
+/// or `cancelled` row only to `invalid`.
+pub fn measure_degrade(mut st: MeasureState, next: str, reason: str) {
+    let ok: bool = st.state == "observed" || ((st.state == "partial" || st.state == "cancelled") && next == "invalid")
+    if ok {
+        st.state = next.clone()
+        st.reason = reason.clone()
+    }
+}
+
+priv fn rm_get(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? std.json.Value.Null
+}
+
+/// `jq`'s `a // b`: `a` unless it is `null` or `false`.
+priv fn rm_alt(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    match a {
+        .Null => b.clone(),
+        .Bool { value } => if value { a.clone() } else { b.clone() },
+        _ => a.clone(),
+    }
+}
+
+priv fn rm_s(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+priv fn rm_n(text: str) -> std.json.Value { .Number { value: std.json.Number { text: text.clone() } } }
+
+priv fn rm_is_str(v: std.json.Value) -> bool { v is .Str { .. } }
+
+priv fn rm_is_obj(v: std.json.Value) -> bool { v is .Object { .. } }
+
+priv fn rm_eq_str(v: std.json.Value, s: str) -> bool {
+    match v {
+        .Str { value } => value == s,
+        _ => false,
+    }
+}
+
+priv fn rm_num_text(v: std.json.Value) -> Option<str> {
+    match v {
+        .Number { value } => .Some(value.text.clone()),
+        _ => .None,
+    }
+}
+
+/// Whether a JSON number literal is zero, by its mantissa's digits.
+priv fn rm_num_zero(text: str) -> bool {
+    let b: [u8] = text
+    for c in b {
+        if c == 'e' || c == 'E' { return true }
+        if c >= '1' && c <= '9' { return false }
+    }
+    true
+}
+
+/// `jq`'s `count`: a number `>= 0`, else `null`.
+priv fn rm_count(v: std.json.Value) -> std.json.Value {
+    match rm_num_text(v) {
+        .Some(t) => if !t.starts_with("-") || rm_num_zero(t) { v.clone() } else { .Null },
+        .None => .Null,
+    }
+}
+
+/// `jq`'s `positive`: a number `> 0`, else `null`.
+priv fn rm_positive(v: std.json.Value) -> std.json.Value {
+    match rm_num_text(v) {
+        .Some(t) => if !t.starts_with("-") && !rm_num_zero(t) { v.clone() } else { .Null },
+        .None => .Null,
+    }
+}
+
+priv fn rm_eq_one(v: std.json.Value) -> bool {
+    match rm_num_text(v) {
+        .Some(t) => (std.num.parse_f64(t) ?? 0.0) == 1.0,
+        .None => false,
+    }
+}
+
+priv fn rm_has(v: std.json.Value, key: str) -> bool {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                if keys.get(i) == key { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// `{a, b, ...}` over `v`: each key with `v`'s value or `null`.
+priv fn rm_pick(v: std.json.Value, keys: [str]) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    for k in keys { o.push(k, rm_get(v, k)) }
+    o.finish()
+}
+
+/// The one JSON object `bytes` holds, as `jq -s` with `length == 1` and an object type reads it.
+pub fn measure_one_object(bytes: [u8]) -> Option<std.json.Value> {
+    let v: std.json.Value = try { std.json.decode_value_bytes(bytes, 256u64)? } catch { std.json.Bad { .. } => return .None }
+    if rm_is_obj(v) { .Some(v) } else { .None }
+}
+
+/// Every line of `bytes` that parses as an object with `profile == 1` and `mode == "on"`.
+pub fn measure_profiles(bytes: [u8]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bytes.len {
+        if i == bytes.len || bytes[i] == '\n' {
+            if i > start || i < bytes.len {
+                if measure_one_object(bytes[start..i]) is .Some(v) {
+                    if rm_eq_one(rm_get(v, "profile")) && rm_eq_str(rm_get(v, "mode"), "on") { out.push(v) }
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Whether a parsed receipt names this job, step, gate and log with well-typed fields.
+pub fn measure_receipt_ok(p: std.json.Value, job: str, step: str, gate: str) -> bool {
+    rm_eq_one(rm_get(p, "schema")) && rm_eq_str(rm_get(p, "job"), job) && rm_eq_str(rm_get(p, "step"), step)
+        && rm_eq_str(rm_get(p, "log"), "${job}--${step}.log") && rm_eq_str(rm_get(p, "gate"), gate)
+        && (rm_eq_str(rm_get(p, "result"), "pass") || rm_eq_str(rm_get(p, "result"), "fail"))
+        && rm_is_str(rm_get(p, "log_sha256")) && rm_is_str(rm_get(p, "rev"))
+        && rm_num_text(rm_get(p, "duration_s")) is .Some(_) && rm_is_str(rm_get(p, "started_at"))
+        && rm_is_str(rm_get(p, "runner"))
+}
+
+/// At most the first 12 bytes of `s` (`cut -c1-12`), backed off to a UTF-8 boundary so a
+/// multi-byte character straddling byte 12 is dropped whole rather than split.
+pub fn rm_first12(s: str) -> str {
+    let b: [u8] = s
+    if b.len <= 12u64 { return s.clone() }
+    let n: u64 = 12u64
+    while n > 0u64 && (b[n] & 192u8) == 128u8 { n -= 1u64 }
+    s[0u64..n].clone()
+}
+
+priv fn rm_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    match kz_stat(path) { .Some(st) => .Some(st.kind), .None => .None }
+}
+
+priv fn rm_is_file(path: str) -> bool needs { std.sys.Fs } { rm_kind(path) is .Some(std.sys.FileKind.File) }
+
+priv fn rm_read(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Proves the work files are the logged `reports TAG` block and returns their snapshots, or
+/// degrades `st` with why not. `result` is the verified receipt's result.
+pub fn measure_block(mut st: MeasureState, log: [u8], work: str, tag: str, incomplete: str, result: str) -> Option<MeasureSnap> needs { std.sys.Fs } {
+    let open: str = "k2-stage2: reports ${tag}"
+    let close: str = "k2-stage2: end-reports ${tag}"
+    let opens: u64 = 0u64
+    let closes: u64 = 0u64
+    let first_end: u64 = 0u64
+    let last_start: u64 = 0u64
+    let first_line: u64 = 0u64
+    let last_line: u64 = 0u64
+    let line_no: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < log.len {
+        if log[i] == '\n' || i + 1u64 == log.len {
+            let end: u64 = if log[i] == '\n' { i } else { i + 1u64 }
+            line_no += 1u64
+            let line: [u8] = log[start..end]
+            if std.bytes.eq(line, open) {
+                opens += 1u64
+                if first_line == 0u64 { first_line = line_no; first_end = end + 1u64 }
+            }
+            if std.bytes.eq(line, close) {
+                closes += 1u64
+                if last_line == 0u64 { last_line = line_no; last_start = start }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if opens == 1u64 && closes == 1u64 {
+        let report: str = "${work}/${tag}.json"
+        let profile: str = "${work}/${tag}.profile"
+        if !rm_is_file(report) || !rm_is_file(profile) {
+            measure_degrade(mut st, "invalid", "the log holds the ${tag} block, ${work} lacks ${tag}.json or ${tag}.profile")
+            return .None
+        }
+        if last_line <= first_line || last_start < first_end + 1u64 {
+            measure_degrade(mut st, "invalid", "the ${tag} block ends before it starts, or the log could not be read")
+            return .None
+        }
+        let span: u64 = last_start - first_end - 1u64
+        let r: Vec<u8> = match rm_read(report) { .Some(v) => v, .None => { measure_degrade(mut st, "invalid", "${tag} reports could not be read"); return .None } }
+        let p: Vec<u8> = match rm_read(profile) { .Some(v) => v, .None => { measure_degrade(mut st, "invalid", "${tag} reports could not be read"); return .None } }
+        let nbytes: u64 = r.len() + p.len()
+        if nbytes != span {
+            measure_degrade(mut st, "invalid", "${tag} reports are ${nbytes} bytes, the logged self-build block is ${span}")
+            return .None
+        }
+        let both: std.bytes.Bytes = std.bytes.Bytes.new()
+        both.push_bytes(r.view_of())
+        both.push_bytes(p.view_of())
+        if span == 0u64 || std.bytes.eq(log[first_end..first_end + span], both.view_of()) {
+            return .Some(MeasureSnap { report: r, profile: p })
+        }
+        measure_degrade(mut st, "invalid", "${tag} reports do not match the self-build block in the log")
+        return .None
+    }
+    if opens == 0u64 && closes == 0u64 && result == "fail" {
+        measure_degrade(mut st, incomplete, "the gate stopped before the ${tag} block")
+    } else if opens == 1u64 && closes == 0u64 && result == "fail" {
+        measure_degrade(mut st, incomplete, "the ${tag} block never closed")
+    } else {
+        measure_degrade(mut st, "invalid", "log has ${opens} '${tag}' report blocks and ${closes} ends, want 1 and 1")
+    }
+    .None
+}
+
+priv fn rm_opt(v: Option<std.json.Value>) -> std.json.Value {
+    match v {
+        .Some(x) => x.clone(),
+        .None => .Null,
+    }
+}
+
+priv fn rm_stages(prof: std.json.Value) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    let base: [str; 7] = ["stage", "calls", "total_ns", "max_ns", "hits", "misses", "bytes"]
+    match rm_alt(rm_get(prof, "stages"), .List { items: std.buf.new<std.json.Value>() }) {
+        .List { items: xs } => for k in 0u64..xs.len() {
+            let s: std.json.Value = xs.get(k).clone()
+            if rm_is_obj(s) {
+                let o: std.json.ObjectBuilder = std.json.object()
+                for key in base { o.push(key, rm_get(s, key)) }
+                if rm_has(s, "rss_delta_bytes") {
+                    o.push("rss_delta_bytes", rm_get(s, "rss_delta_bytes"))
+                    o.push("rss_peak_bytes", rm_get(s, "rss_peak_bytes"))
+                }
+                items.push(o.finish())
+            }
+        },
+        _ => (),
+    }
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for it in items { b.push(it.clone()) }
+    .List { items: b }
+}
+
+/// The `blood.perf/1` row, key for key as the shell's `jq` program builds it, or `.None` where
+/// that program would fail (a runner name `split` cannot read).
+pub fn measure_project(parent: Option<std.json.Value>, doc: Option<std.json.Value>, prof: Option<std.json.Value>,
+    st: MeasureState, ctx: MeasureCtx) -> Option<std.json.Value> {
+    let pv: std.json.Value = rm_opt(parent)
+    let dv: std.json.Value = rm_opt(doc)
+    let fv: std.json.Value = rm_opt(prof)
+    let host: str = match rm_alt(rm_get(pv, "runner"), rm_s(ctx.runner)) {
+        .Str { value } => value,
+        _ => return .None,
+    }
+    if host.len == 0u64 { return .None }
+    let parts: Vec<str> = host.split("-")
+    let arch: str = ""
+    for k in 1u64..parts.len() {
+        if k > 1u64 { arch.push("-") }
+        arch.push(parts[k])
+    }
+    let self_peak: std.json.Value = rm_positive(rm_get(fv, "peak_rss_bytes"))
+    let v2_peak: std.json.Value = rm_positive(rm_get(dv, "peak_rss_bytes"))
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("v", rm_s("blood.perf/1"))
+    o.push("source", rm_s(ctx.source))
+    o.push("run", rm_s(ctx.run))
+    o.push("attempt", rm_n(ctx.attempt))
+    o.push("job", rm_s(ctx.job))
+    o.push("step", rm_s(ctx.step))
+    o.push("case", rm_s("blood2.selfbuild.full@1"))
+    o.push("side", rm_s("candidate"))
+    o.push("trial", rm_n("1"))
+    o.push("at", rm_alt(rm_get(pv, "started_at"), rm_s(ctx.now)))
+    o.push("rev", rm_alt(rm_get(pv, "rev"), rm_s(ctx.sha)))
+    o.push("proof", if parent is .Some(_) { rm_pick(pv, ["gate", "result", "duration_s", "log_sha256"]) } else { .Null })
+    let input: std.json.ObjectBuilder = std.json.object()
+    input.push("tree", rm_s("self"))
+    input.push("checkout", rm_s("full"))
+    input.push("db", rm_s("fresh"))
+    input.push("policy", rm_s("incremental"))
+    input.push("timestamps", rm_s("checkout"))
+    o.push("input", input.finish())
+    let drv: std.json.ObjectBuilder = std.json.object()
+    drv.push("role", rm_s(if ctx.driver_role.len == 0u64 { "stage1-dev" } else { ctx.driver_role }))
+    drv.push("sha256", if ctx.driver.len == 0u64 { .Null } else { rm_s(ctx.driver) })
+    drv.push("route", rm_alt(rm_get(dv, "route"), .Null))
+    drv.push("output", rm_s("release"))
+    o.push("driver", drv.finish())
+    let h: std.json.ObjectBuilder = std.json.object()
+    h.push("runner", rm_s(host))
+    h.push("os", rm_s(std.text.ascii_lower_str(parts[0u64])))
+    h.push("arch", rm_s(arch))
+    o.push("host", h.finish())
+    o.push("state", rm_s(st.state))
+    o.push("reason", if st.reason.len == 0u64 { .Null } else { rm_s(st.reason) })
+    let ok: bool = rm_get(dv, "ok") is .Bool { value: true } && rm_eq_str(rm_get(dv, "route"), "query-v2")
+    o.push("command_ok", if doc is .Some(_) { .Bool { value: ok } } else { .Null })
+    let src: std.json.Value = if !(self_peak is .Null) {
+        rm_s("self-profile-v1")
+    } else if !(v2_peak is .Null) {
+        rm_s("v2-report")
+    } else {
+        .Null
+    }
+    o.push("rss_source", src)
+    o.push("peak_rss_bytes", rm_alt(self_peak, v2_peak))
+    o.push("wall_ns", rm_count(rm_get(fv, "wall_ns")))
+    o.push("elapsed_ns", .Null)
+    if doc is .Some(_) {
+        let q: std.json.ObjectBuilder = std.json.object()
+        for key in ["rechecked", "producers", "rebuilds", "seal_hit", "records", "pages"] { q.push(key, rm_get(dv, key)) }
+        let w: std.json.Value = rm_get(dv, "work")
+        let wv: std.json.Value = if rm_is_obj(w) { w } else { std.json.object().finish() }
+        q.push("work", rm_pick(wv, ["blobs_read", "staged_segment_bytes", "projected_units", "close_reads",
+            "link_bytes", "proof_hits", "proof_reads", "frontier_width"]))
+        o.push("query", q.finish())
+    } else {
+        o.push("query", .Null)
+    }
+    if prof is .Some(_) {
+        let pr: std.json.ObjectBuilder = std.json.object()
+        pr.push("stage_ns", rm_get(fv, "stage_ns"))
+        pr.push("unattributed_ns", rm_get(fv, "unattributed_ns"))
+        pr.push("asks", rm_alt(rm_get(fv, "asks"), .Null))
+        pr.push("query", rm_alt(rm_get(fv, "query"), .Null))
+        pr.push("stages", rm_stages(fv))
+        o.push("profile", pr.finish())
+    } else {
+        o.push("profile", .Null)
+    }
+    o.push("tests", .Null)
+    .Some(o.finish())
+}
+
+/// Whether a self-profile's `stages`, `asks` and `query` fields have the shapes the row reads.
+priv fn rm_prof_ok(p: std.json.Value) -> bool {
+    let stages: std.json.Value = rm_get(p, "stages")
+    let stages_ok: bool = match stages {
+        .Null => true,
+        .List { items } => {
+            let all: bool = true
+            for k in 0u64..items.len() { if !rm_is_obj(items.get(k)) { all = false } }
+            all
+        },
+        _ => false,
+    }
+    let asks: std.json.Value = rm_get(p, "asks")
+    let query: std.json.Value = rm_get(p, "query")
+    stages_ok && (asks is .Null || rm_is_obj(asks)) && (query is .Null || rm_is_obj(query))
+}
+
+/// `bdev receipt measure`, after the usage checks: always exit 0.
+pub fn receipt_measure(o: ReceiptOpts, id: ReceiptIdentity) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let tag: str = "stage2-build"
+    let sidecar: str = "${o.out}/${o.job}--${o.step}.perf.jsonl"
+    if rm_kind(sidecar) is .Some(std.sys.FileKind.Dir) { return receipt_fatal(true, "${sidecar} is a directory") }
+    let scratch: str = "${o.out}/.measure.${std.sys.Process.pid()}"
+    let made: bool = try { std.sys.Fs.create_dir(scratch)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { return receipt_fatal(true, "no scratch directory in ${o.out}") }
+    let cleaned: bool = try { std.sys.Fs.remove_tree(scratch)?; true } catch { std.sys.IoError { .. } => false }
+    if !cleaned { return receipt_fatal(true, "cannot remove scratch directory ${scratch}") }
+    let receipt: str = "${o.out}/${o.job}--${o.step}.json"
+    let log: str = "${o.out}/${o.job}--${o.step}.log"
+    let st: MeasureState = MeasureState { state: "observed", reason: "" }
+    let absent: str = if o.status == "cancelled" { "cancelled" } else { "missing" }
+    let parent: Option<std.json.Value> = .None
+    let log_bytes: Vec<u8> = []
+    let result: str = ""
+    if !rm_is_file(receipt) {
+        measure_degrade(mut st, absent, "no ${o.job}--${o.step}.json receipt")
+    } else {
+        let bytes: Vec<u8> = rm_read(receipt) ?? []
+        match measure_one_object(bytes.view_of()) {
+            .None => measure_degrade(mut st, "invalid", "receipt is not one JSON object"),
+            .Some(p) => {
+                let rev: str = match rm_get(p, "rev") { .Str { value } => value, _ => "" }
+                if !measure_receipt_ok(p, o.job, o.step, o.gate) {
+                    measure_degrade(mut st, "invalid", "receipt does not name this job, step, its ${o.gate} gate and log")
+                } else if rev != id.sha || !rm_eq_str(rm_get(p, "sha"), id.sha) {
+                    measure_degrade(mut st, "invalid", "receipt names ${rm_first12(rev)}, checkout is ${rm_first12(id.sha)}")
+                } else if !rm_is_file(log) {
+                    measure_degrade(mut st, "invalid", "receipt log ${o.job}--${o.step}.log is missing")
+                } else {
+                    // One read feeds both the digest and the block scan; an unreadable log has no
+                    // digest (the shell's empty `sha256_of`), so it can never match.
+                    match rm_read(log) {
+                        .None => measure_degrade(mut st, "invalid", "log digest does not match the receipt"),
+                        .Some(bytes) => if !rm_eq_str(rm_get(p, "log_sha256"), receipt_sha256_hex(bytes.view_of())) {
+                            measure_degrade(mut st, "invalid", "log digest does not match the receipt")
+                        } else {
+                            result = match rm_get(p, "result") { .Str { value } => value, _ => "" }
+                            log_bytes = bytes
+                            parent = .Some(p)
+                        },
+                    }
+                }
+            },
+        }
+    }
+    let incomplete: str = if o.status == "cancelled" && result == "fail" { "cancelled" } else { "partial" }
+    let doc: Option<std.json.Value> = .None
+    let prof: Option<std.json.Value> = .None
+    if parent is .Some(_) {
+        if measure_block(mut st, log_bytes.view_of(), o.work, tag, incomplete, result) is .Some(snap) {
+            doc = measure_one_object(snap.report.view_of())
+            match doc {
+                .None => measure_degrade(mut st, incomplete, "no final ${tag} JSON report"),
+                .Some(d) => {
+                    let w: std.json.Value = rm_get(d, "work")
+                    if !((w is .Null || rm_is_obj(w)) && (rm_get(d, "route") is .Null || rm_is_str(rm_get(d, "route")))) {
+                        doc = .None
+                        measure_degrade(mut st, "invalid", "the ${tag} JSON report has a malformed field")
+                    }
+                },
+            }
+            let profs: Vec<std.json.Value> = measure_profiles(snap.profile.view_of())
+            if profs.len() == 0u64 {
+                measure_degrade(mut st, incomplete, "no self-profile line in ${tag}.profile")
+            } else if profs.len() != 1u64 {
+                measure_degrade(mut st, "invalid", "${profs.len()} self-profile lines in ${tag}.profile, want 1")
+            } else {
+                if !rm_prof_ok(profs[0u64]) {
+                    measure_degrade(mut st, "invalid", "the self-profile line in ${tag}.profile has a malformed field")
+                }
+                prof = .Some(profs[0u64].clone())
+            }
+        }
+    }
+    if st.state == "invalid" { prof = .None }
+    let driver_sha: str = if rm_is_file(o.driver) { receipt_file_sha256(o.driver) ?? "" } else { "" }
+    let repo: str = std.sys.Env.var("GITHUB_REPOSITORY") ?? ""
+    let wf: str = std.sys.Env.var("GITHUB_WORKFLOW") ?? ""
+    let source: str = if repo.len > 0u64 { "gh:${receipt_filter("${repo}:${wf}", "._/:@-", 120u64)}" } else { "local" }
+    let run_raw: str = std.sys.Env.var("GITHUB_RUN_ID") ?? ""
+    let run_id: str = receipt_filter(if run_raw.len > 0u64 { run_raw } else { "local" }, "._-", 40u64)
+    let att_raw: str = std.sys.Env.var("GITHUB_RUN_ATTEMPT") ?? ""
+    let attempt: str = receipt_int(if att_raw.len > 0u64 { att_raw } else { "1" })
+    if attempt == "0" { attempt = "1" }
+    let ctx: MeasureCtx = MeasureCtx {
+        source, run: run_id, attempt, job: o.job.clone(), step: o.step.clone(),
+        now: br_utc_seconds(std.sys.Clock.wall().ns), sha: id.sha.clone(), runner: id.runner.clone(), driver: driver_sha,
+        driver_role: o.driver_role.clone(),
+    }
+    let row: std.json.Value = match measure_project(parent, doc, prof, st, ctx) {
+        .Some(v) => v,
+        .None => {
+            st.state = "invalid"
+            st.reason = "the ${tag} inputs could not be projected"
+            match measure_project(.None, .None, .None, st, ctx) {
+                .Some(v) => v,
+                .None => return receipt_fatal(true, "could not project a row"),
+            }
+        },
+    }
+    let text: str = std.json.encode(row)
+    text.push("\n")
+    let wrote: bool = try { std.sys.Fs.write_atomic(sidecar, text)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { return receipt_fatal(true, "could not write ${sidecar}") }
+    let peak: str = match rm_num_text(rm_get(row, "peak_rss_bytes")) {
+        .Some(t) => {
+            let src: str = match rm_get(row, "rss_source") { .Str { value } => value, _ => "null" }
+            ", peak ${t} bytes (${src})"
+        },
+        .None => ", peak RSS unknown",
+    }
+    let line: str = "ci-receipt: ${o.job}/${o.step} measured ${st.state}${peak} -> ${sidecar}\n"
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(line) catch { std.sys.IoError { .. } => false }
+    0u8
+}

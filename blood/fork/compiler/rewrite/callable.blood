@@ -1,0 +1,181 @@
+/// `callable-type` pass: rewrites legacy pipe closure types (`||`, `|| -> R`, `|A|`, `|A| -> R`,
+/// `|A, B| -> R`, `|mut A| -> R`) to canonical arrow closure types (`() -> ()`, `() -> R`,
+/// `A -> ()`, `A -> R`, `(A, B) -> R`, `(mut A) -> R`) and drops redundant parentheses around a
+/// single bare read-borrow parameter (`(A) -> R` -> `A -> R`) when precedence and trivia allow.
+/// Legacy `(A) => B` was already removed from the parser; `fn(A) -> R` and `quote` stay untouched.
+namespace blood.rewrite
+
+/// Mirrors `closure_param_needs_parens` in `compiler/print/items/types.blood` on `SurfaceType`.
+/// Also keeps parens when any unwrapped `view` target (or the param itself) starts with `(`, so
+/// `(view (A)) -> R` never turns into `view (A) -> R` (which binds `view` to the whole closure)
+/// and `((A)) -> R` stays unchanged in one idempotent pass.
+priv fn surface_param_needs_parens(
+    text: str,
+    tree: blood.Surface,
+    ty_id: blood.SurfaceTyId,
+) -> bool {
+    let cur = ty_id
+    for _ in 0..tree.types.len() {
+        let idx = cur.index()
+        if idx >= tree.types.len() { return true }
+        let node = tree.types[idx]
+        let lo = node.span.lo.to_u64()
+        if lo < text.len() && text.byte(lo) == '(' { return true }
+        match node.kind {
+            .View { elem } => cur = elem
+            .Unit | .Tuple | .Closure | .Fn | .Splice => return true
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Check every inter-token gap between `toks[from]` and `toks[to]` (inclusive) for comments or
+/// newlines, avoiding raw scans through string or char literals inside const-generic types.
+priv fn tokens_have_inner_trivia(
+    text: str,
+    base: u64,
+    toks: [blood.LexToken],
+    from: u64,
+    to: u64,
+) -> bool {
+    for k in from..to {
+        let gap_lo = base + toks[k].span.hi.to_u64()
+        let gap_hi = base + toks[k + 1].span.lo.to_u64()
+        if trivia_has_comment(text, gap_lo, gap_hi) || trivia_has_newline(text, gap_lo, gap_hi) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_closing_delim(
+    toks: [blood.LexToken],
+    base: u64,
+    from: u64,
+    thi: u64,
+    min_lo: u64,
+    close: blood.Punct,
+) -> Option<(u64, bool)> {
+    let has_comma = false
+    for i in from..thi {
+        let tlo = base + toks[i].span.lo.to_u64()
+        if tlo < min_lo { continue }
+        match toks[i].kind {
+            .Punct { p } if p == close => return .Some((i, has_comma))
+            .Punct { p: .Comma } => has_comma = true
+            _ => ()
+        }
+    }
+    .None
+}
+
+priv fn rewrite_closure_type(
+    text: str,
+    tree: blood.Surface,
+    params: [blood.SurfaceTypeArg],
+    has_ret: bool,
+    lo: u64,
+    hi: u64,
+    in_view: bool,
+    mut edits: Vec<SpanEdit>,
+) fails { Error } {
+    if lo >= hi || hi > text.len() { return }
+    let b0 = text.byte(lo)
+    if b0 != '|' && b0 != '(' { return }
+    let toks = lex_slice(text, lo, hi)?
+    let (tlo, thi, outer_parens) = peel_outer_parens(toks.view_of())
+    if tlo >= thi { return }
+    let open = toks[tlo]
+    let olo = lo + open.span.lo.to_u64()
+    let ohi = lo + open.span.hi.to_u64()
+    if open.kind is .Punct { p: .Or } {
+        let after = if has_ret { "()" } else { "() -> ()${space_if_word(text, ohi)}" }
+        edits.push(SpanEdit { lo: olo, hi: ohi, after })
+        return
+    }
+    let close: blood.Punct = match open.kind {
+        .Punct { p: .Pipe } => .Pipe
+        .Punct { p: .LParen } => .RParen
+        _ => return
+    }
+    if close is .RParen && (params.len() != 1 || !has_ret) { return }
+    if close is .Pipe && params.len() == 0 {
+        if tlo + 1 >= thi || !(toks[tlo + 1].kind is .Punct { p: .Pipe }) { return }
+        let clo = lo + toks[tlo + 1].span.lo.to_u64()
+        let chi = lo + toks[tlo + 1].span.hi.to_u64()
+        if trivia_has_comment(text, ohi, clo) || trivia_has_newline(text, ohi, clo) {
+            let close_after = if has_ret { ")" } else { ") -> ()${space_if_word(text, chi)}" }
+            edits.push(SpanEdit { lo: olo, hi: ohi, after: "(" })
+            edits.push(SpanEdit { lo: clo, hi: chi, after: close_after })
+        } else {
+            let after = if has_ret { "()" } else { "() -> ()${space_if_word(text, chi)}" }
+            edits.push(SpanEdit { lo: olo, hi: chi, after })
+        }
+        return
+    }
+    let last_ty_idx = params[params.len() - 1].ty.index()
+    if last_ty_idx >= tree.types.len() || tlo + 1 >= thi { return }
+    let last_hi = tree.types[last_ty_idx].span.hi.to_u64()
+    let .Some((ci, has_comma)) = find_closing_delim(
+        toks.view_of(),
+        lo,
+        tlo + 1,
+        thi,
+        last_hi,
+        close,
+    ) else { return }
+    let clo = lo + toks[ci].span.lo.to_u64()
+    let chi = lo + toks[ci].span.hi.to_u64()
+    let clean_inner = !tokens_have_inner_trivia(text, lo, toks.view_of(), tlo, ci)
+    let drop_parens = params.len() == 1
+        && params[0].binder is .View
+        && !has_comma
+        && clean_inner
+        && !surface_param_needs_parens(text, tree, params[0].ty)
+        && !(in_view && outer_parens == 0)
+    if drop_parens {
+        let open_end = skip_horiz_ws(text, ohi)
+        let close_start = rskip_horiz_ws(text, clo)
+        let open_after = if olo > 0 && blood.lex_word_byte(text.byte(olo - 1)) { " " } else { "" }
+        let close_after = if has_ret {
+            if chi < text.len() && text.byte(chi) == '-' { " " } else { "" }
+        } else {
+            " -> ()${space_if_word(text, chi)}"
+        }
+        edits.push(SpanEdit { lo: olo, hi: open_end, after: open_after })
+        edits.push(SpanEdit { lo: close_start, hi: chi, after: close_after })
+    } else if close is .Pipe {
+        let close_after = if has_ret { ")" } else { ") -> ()${space_if_word(text, chi)}" }
+        edits.push(SpanEdit { lo: olo, hi: ohi, after: "(" })
+        edits.push(SpanEdit { lo: clo, hi: chi, after: close_after })
+    }
+}
+
+priv fn rewrite_callable_types(text: str, tree: blood.Surface) -> Vec<SpanEdit> fails { Error } {
+    let quotes = collect_quote_spans(tree)
+    let in_view: Vec<bool> = []
+    for _ in 0..tree.types.len() { in_view.push(false) }
+    for t in tree.types {
+        if t.kind is .View { elem } && elem.index() < in_view.len() {
+            in_view[elem.index()] = true
+        }
+    }
+    let edits: Vec<SpanEdit> = []
+    for i in 0..tree.types.len() {
+        let t = tree.types[i]
+        let .Closure { params, ret, .. } = t.kind else { continue }
+        if span_in_ranges(t.span, quotes.view_of()) { continue }
+        rewrite_closure_type(
+            text,
+            tree,
+            params.view_of(),
+            ret is .Some,
+            t.span.lo.to_u64(),
+            t.span.hi.to_u64(),
+            in_view[i],
+            mut edits,
+        )?
+    }
+    edits
+}

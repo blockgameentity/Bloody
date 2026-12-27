@@ -1,0 +1,485 @@
+/// What each graph op does to its operands: the one table the checker, the planner and lower will
+/// read instead of matching ops themselves. Never what the checker chose:
+/// a Value use stays Choose until the plan says Read, Copy or Take.
+/// Also owns the shared local-write queries (`local_writes`, `local_immutable`,
+/// `collect_body_mutations`, and `collect_closures_writes`).
+namespace blood.cfg
+
+@derive(Eq, Copy)
+pub enum Access {
+    /// Reads bits and leaves the operand as it was.
+    Inspect
+    /// The checker chooses Read, Copy or Take (a Use.Value site).
+    Choose
+    /// Lends the place for as long as the op or its result holds it.
+    Hold { kind: blood.LoanKind }
+    /// Moves the value out: the operand is empty after.
+    Consume
+    /// Writes a place that may hold a value; whether that value is dropped first is the plan's.
+    Fill
+    /// Gives a temp or a local its first value.
+    Define
+}
+
+@derive(Eq, Copy)
+pub enum Operand { Site { site: UseId }, Place { place: PlaceId }, Temp { temp: TempId }, Local { local: blood.LocalId } }
+
+@derive(Eq, Copy)
+pub struct Touch { operand: Operand, access: Access }
+
+@inline(always)
+pub fn Op.defined_temp(op: Op) -> Option<TempId> {
+    match op {
+        Op.Read { dst } => Option.Some(dst)
+        Op.Make { dst } => Option.Some(dst)
+        Op.Call { dst } => Option.Some(dst)
+        Op.Intrinsic { dst } => Option.Some(dst)
+        Op.Pure { dst } => Option.Some(dst)
+        Op.Closure { dst } => Option.Some(dst)
+        Op.Fill | Op.Bind | Op.Assert | Op.Enter | Op.Leave | Op.ScopeEnd | Op.SpliceMut => Option.None
+    }
+}
+
+/// One operand of an op as the op states it. A use site's access is its written form's, which only
+/// the graph knows (`Cfg.touch`); every other operand's access is the op's own.
+@derive(Eq, Copy)
+pub enum Role { AsWritten { site: UseId }, Stated { touch: Touch } }
+
+/// A reader of `Cfg.each_role`: `touches`, `temp_operands`, the register plan's CSR and the
+/// copiers' site walks are each one sink, so no second match over `Op` names an operand.
+pub trait RoleSink { fn role(mut s: Self, g: Cfg, r: Role) }
+
+/// Each operand of op and what op does to it, the defined result last: the one operand table.
+/// Exhaustive over `Op` (`Enter`, `Leave`, and `ScopeEnd` share one no-op arm), so a new op
+/// without a row does not compile. The walk never reads `g`; it hands it to the sink, which
+/// resolves a site's access or place when it needs one.
+/// Maintained by hand rather than derived from static per-field attributes: `Op.Call` selects
+/// each argument's `Access` from `conventions[i]`, `UseId` and `Arg.Site` operands emit
+/// `Role.AsWritten` (while `Arg.Temp` uses the op's `Access`), and `Enter`/`Leave`/`ScopeEnd`
+/// (including `ScopeEnd.locals`) emit no roles.
+pub fn Cfg.each_role<S: RoleSink>(g: Cfg, op: Op, mut s: S) {
+    match op {
+        Op.SpliceMut { site } => RoleSink.role(mut s, g, Role.AsWritten { site })
+        Op.Read { dst, site } => { RoleSink.role(mut s, g, Role.AsWritten { site }); RoleSink.role(mut s, g, role_defines(dst)) }
+        Op.Fill { dst, src } => { RoleSink.role(mut s, g, role_stated(Operand.Temp { temp: src }, Access.Consume)); RoleSink.role(mut s, g, role_stated(Operand.Place { place: dst }, Access.Fill)) }
+        Op.Bind { local, site } => { RoleSink.role(mut s, g, Role.AsWritten { site }); RoleSink.role(mut s, g, role_stated(Operand.Local { local }, Access.Define)) }
+        Op.Make { dst, parts, .. } => {
+            for i in 0..parts.len() { RoleSink.role(mut s, g, role_stated(Operand.Temp { temp: parts[i] }, Access.Consume)) }
+            RoleSink.role(mut s, g, role_defines(dst))
+        }
+        Op.Call { dst, args, conventions, .. } => {
+            for i in 0..args.len() {
+                let access = match conventions[i] {
+                    blood.Binder.View => Access.Hold { kind: blood.LoanKind.View }
+                    blood.Binder.Mut => Access.Hold { kind: blood.LoanKind.Mut }
+                    blood.Binder.Move => Access.Consume
+                }
+                RoleSink.role(mut s, g, role_arg(args[i], access))
+            }
+            RoleSink.role(mut s, g, role_defines(dst))
+        }
+        Op.Intrinsic { dst, args, .. } => {
+            for i in 0..args.len() { RoleSink.role(mut s, g, role_arg(args[i], Access.Consume)) }
+            RoleSink.role(mut s, g, role_defines(dst))
+        }
+        Op.Pure { dst, args, .. } => {
+            for i in 0..args.len() { RoleSink.role(mut s, g, role_arg(args[i], Access.Inspect)) }
+            RoleSink.role(mut s, g, role_defines(dst))
+        }
+        Op.Closure { dst, captures, .. } => {
+            for i in 0..captures.len() { RoleSink.role(mut s, g, Role.AsWritten { site: captures[i] }) }
+            RoleSink.role(mut s, g, role_defines(dst))
+        }
+        Op.Assert { cond } => RoleSink.role(mut s, g, role_stated(Operand.Temp { temp: cond }, Access.Inspect))
+        Op.Enter | Op.Leave | Op.ScopeEnd => ()
+    }
+}
+
+priv fn role_stated(operand: Operand, access: Access) -> Role { Role.Stated { touch: Touch { operand, access } } }
+@inline(always)
+priv fn role_defines(t: TempId) -> Role { role_stated(Operand.Temp { temp: t }, Access.Define) }
+
+/// Call-like operand: a site as it is written, a temp as `temps` says.
+priv fn role_arg(a: Arg, temps: Access) -> Role {
+    match a {
+        Arg.Site { site } => Role.AsWritten { site }
+        Arg.Temp { temp } => role_stated(Operand.Temp { temp }, temps)
+    }
+}
+
+/// The touch a role stands for in `g`.
+pub fn Role.touch(r: Role, g: Cfg) -> Touch {
+    match r {
+        Role.AsWritten { site } => g.touch(site)
+        Role.Stated { touch } => touch
+    }
+}
+
+priv struct TouchRows { rows: Vec<Touch> }
+impl RoleSink for TouchRows { fn role(mut s: Self, g: Cfg, r: Role) { s.rows.push(r.touch(g)) } }
+
+priv struct RoleRows { rows: Vec<Role> }
+impl RoleSink for RoleRows { fn role(mut s: Self, _g: Cfg, r: Role) { s.rows.push(r) } }
+
+/// Each operand of op and what op does to it, the defined result last (`each_role`'s rows).
+pub fn Cfg.touches(g: Cfg, op: Op) -> Vec<Touch> {
+    let out = TouchRows { rows: [] }
+    Cfg.each_role<TouchRows>(g, op, mut out)
+    out.rows
+}
+
+/// `each_role`'s rows as they are, a site's access unresolved: what a copier walks to make each
+/// use site the op names, in operand order, before it renames the op.
+pub fn Cfg.roles(g: Cfg, op: Op) -> Vec<Role> {
+    let out = RoleRows { rows: [] }
+    Cfg.each_role<RoleRows>(g, op, mut out)
+    out.rows
+}
+
+/// A use site's touch: the access its written form gives its place.
+pub fn Cfg.touch(g: Cfg, site: UseId) -> Touch {
+    let access = match g.use_site(site).how {
+        Use.View => Access.Hold { kind: blood.LoanKind.View }
+        Use.Mut => Access.Hold { kind: blood.LoanKind.Mut }
+        Use.Move => Access.Consume
+        Use.Value => Access.Choose
+        Use.Copy => Access.Inspect
+    }
+    Touch { operand: Operand.Site { site }, access }
+}
+
+/// Maximum nested closure depth walked by local-write queries before failing closed.
+priv const MAX_WRITE_DEPTH: u64 = 32u64
+
+/// Initialization budget allowed for a local checked by [[local_immutable]].
+@derive(Eq, Copy)
+pub enum LocalInit {
+    /// No `Fill` or `Bind` may target the local (for parameters and captures).
+    Unwritten
+    /// At most one whole-local `Fill` or `Bind` in the root graph may target the local.
+    AtMostOnce
+}
+
+/// Which closure `capture_modes` entries count as writing a captured local.
+@derive(Eq, Copy)
+pub enum CaptureWrite {
+    /// Only `Binder.Mut` captures count as writes.
+    MutOnly
+    /// Any non-`Binder.View` capture (`Binder.Mut` or `Binder.Move`) counts as a write.
+    AnyNonView
+}
+
+/// Summary of writes to one local across a graph and its nested closures.
+@derive(Eq, Copy)
+pub enum LocalWrites {
+    /// Never initialized or mutated.
+    Unwritten
+    /// Initialized by one whole-local `Fill` or `Bind` in the root graph and never mutated.
+    /// `src` holds the initializing temp for a `Fill` or a `Bind` of an unprojected `Root.Temp`.
+    Once { src: Option<TempId> }
+    /// Written more than once, written through a projection or inside a nested closure, mutably
+    /// used, passed or captured, or unprovable (out-of-range id or nesting past 32).
+    Mutated
+}
+
+@derive(Eq, Copy)
+priv enum WriteRoot {
+    Local { local: blood.LocalId, projected: bool }
+    Other
+    Invalid
+}
+
+@derive(Eq, Copy)
+priv enum LocalWrite {
+    Fill { local: blood.LocalId, src: TempId }
+    Bind { local: blood.LocalId, site: UseId }
+    Mutate { local: blood.LocalId }
+    Unknown
+}
+
+priv trait LocalWriteSink {
+    /// Record one write event; return `false` to stop walking early.
+    fn on_write(mut s: Self, g: Cfg, ev: LocalWrite) -> bool
+}
+
+priv fn write_place_root(g: Cfg, pid: PlaceId) -> WriteRoot {
+    let pi = blood.Ordinal.index(pid)
+    if pi >= g.places.rows.len() { return .Invalid }
+    match g.places.rows[pi].root {
+        .Local { local } => .Local { local, projected: g.places.rows[pi].steps.len() != 0 }
+        .Temp | .Arena => .Other
+    }
+}
+
+priv fn write_arg_root(g: Cfg, uses: Vec<UseSite>, defs: Vec<Option<OpId>>, arg: Arg) -> WriteRoot {
+    let site_opt: Option<UseId> = match arg {
+        .Site { site } => .Some(site)
+        .Temp { temp } => {
+            let ti = blood.Ordinal.index(temp)
+            if ti >= g.temps.rows.len() { return .Invalid }
+            if defs.len() != 0 {
+                if ti >= defs.len() { return .Invalid }
+                match defs[ti] {
+                    .Some(id) => {
+                        let oi = blood.Ordinal.index(id)
+                        if oi >= g.ops.rows.len() { return .Invalid }
+                        if g.ops.rows[oi] is .Read { site, .. } { .Some(site) } else { .None }
+                    }
+                    .None => .None
+                }
+            } else {
+                g.arg_site(arg)
+            }
+        }
+    }
+    let .Some(site) = site_opt else { return .Other }
+    let ui = blood.Ordinal.index(site)
+    if ui >= uses.len() { return .Invalid }
+    write_place_root(g, uses[ui].place)
+}
+
+priv fn emit_mutate_root<S: LocalWriteSink>(g: Cfg, root: WriteRoot, mut s: S) -> bool {
+    match root {
+        .Local { local, .. } => LocalWriteSink.on_write(mut s, g, .Mutate { local })
+        .Other => true
+        .Invalid => LocalWriteSink.on_write(mut s, g, .Unknown)
+    }
+}
+
+/// Emit every direct write in `g` (using `uses`, which may be an open builder's use list, and
+/// optional `defs` indexed by `TempId` or `[]` to scan via `Cfg.arg_site`).
+priv fn each_body_write<S: LocalWriteSink>(g: Cfg, uses: Vec<UseSite>, defs: Vec<Option<OpId>>, mut s: S) -> bool {
+    for op in g.ops.rows {
+        match op {
+            .Bind { local, site } => if !LocalWriteSink.on_write(mut s, g, .Bind { local, site }) { return false }
+            .Fill { dst, src } => {
+                let keep = match write_place_root(g, dst) {
+                    .Local { local, projected: false } => LocalWriteSink.on_write(mut s, g, .Fill { local, src })
+                    .Local { local, projected: true } => LocalWriteSink.on_write(mut s, g, .Mutate { local })
+                    .Other => true
+                    .Invalid => LocalWriteSink.on_write(mut s, g, .Unknown)
+                }
+                if !keep { return false }
+            }
+            .Intrinsic { row, args, .. } => {
+                let spec = blood.intrinsics.row_at(row)
+                for i in 0..args.len() {
+                    if !blood.intrinsics.writes_elements_at(spec, i) { continue }
+                    if !emit_mutate_root<S>(g, write_arg_root(g, uses, defs, args[i]), mut s) { return false }
+                }
+            }
+            .Call { args, conventions, .. } => {
+                for k in 0..args.len() {
+                    if k < conventions.len() && conventions[k] is .Mut {
+                        if !emit_mutate_root<S>(g, write_arg_root(g, uses, defs, args[k]), mut s) { return false }
+                    }
+                }
+            }
+            .Read | .Make | .Pure | .Closure | .Assert | .Enter | .Leave | .ScopeEnd | .SpliceMut => ()
+        }
+    }
+    for site in uses {
+        if site.how is .Mut && !emit_mutate_root<S>(g, write_place_root(g, site.place), mut s) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn each_capture_write<S: LocalWriteSink>(g: Cfg, cl: CfgClosure, policy: CaptureWrite, mut s: S) -> bool {
+    for k in 0..cl.captures.len() {
+        if k >= cl.capture_modes.len() { continue }
+        let mode = cl.capture_modes[k]
+        let writes = match policy {
+            .MutOnly => mode is .Mut
+            .AnyNonView => !(mode is .View)
+        }
+        if writes && !LocalWriteSink.on_write(mut s, g, .Mutate { local: cl.captures[k] }) {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Eq, Copy)
+priv enum WriteInitTrack { Ignore, Record }
+
+priv struct LocalWriteSetSink {
+    priv track: WriteInitTrack
+    priv init: Set<blood.LocalId>
+    priv written: Set<blood.LocalId>
+    priv unknown: bool
+}
+
+impl LocalWriteSink for LocalWriteSetSink {
+    fn on_write(mut s: Self, _g: Cfg, ev: LocalWrite) -> bool {
+        match ev {
+            .Fill { local, .. } | .Bind { local, .. } => {
+                if s.track is .Record && !s.init.insert(local) {
+                    let _ = s.written.insert(local)
+                }
+            }
+            .Mutate { local } => { let _ = s.written.insert(local) }
+            .Unknown => { s.unknown = true }
+        }
+        true
+    }
+}
+
+priv fn mark_all_written(g: Cfg, parent_locals: Set<blood.LocalId>, mut written: Set<blood.LocalId>) {
+    for l in parent_locals.items_view() { let _ = written.insert(l) }
+    for li in 0..g.locals.rows.len() { let _ = written.insert(blood.Ordinal.of(li)) }
+}
+
+/// Record locals mutated in `g` via projected `Fill`, `Use.Mut`, `Op.Intrinsic` element-writing
+/// arguments, or `Op.Call` `Binder.Mut` arguments. Whole-local `Fill` and `Bind` are skipped so
+/// callers with custom initialization rules apply their own policy. Fails closed to all locals in
+/// `g` on out-of-range place, use, temp or op ids.
+pub fn collect_body_mutations(g: Cfg, uses: Vec<UseSite>, defs: Vec<Option<OpId>>, mut written: Set<blood.LocalId>) {
+    let sink = LocalWriteSetSink {
+        track: .Ignore,
+        init: Set.new<blood.LocalId>(),
+        written: std.mem.replace(mut written, Set.new<blood.LocalId>()),
+        unknown: false,
+    }
+    let _ = each_body_write<LocalWriteSetSink>(g, uses, defs, mut sink)
+    let LocalWriteSetSink { written: out, unknown, .. } = move sink
+    written = move out
+    if unknown {
+        for li in 0..g.locals.rows.len() { let _ = written.insert(blood.Ordinal.of(li)) }
+    }
+}
+
+priv fn collect_closure_writes_at(g: Cfg, parent_locals: Set<blood.LocalId>, depth: u64, mut written: Set<blood.LocalId>) {
+    if depth > MAX_WRITE_DEPTH {
+        mark_all_written(g, parent_locals, mut written)
+        return
+    }
+    let sink = LocalWriteSetSink {
+        track: .Record,
+        init: Set.new<blood.LocalId>(),
+        written: std.mem.replace(mut written, Set.new<blood.LocalId>()),
+        unknown: false,
+    }
+    let _ = each_body_write<LocalWriteSetSink>(g, g.uses.rows, [], mut sink)
+    let LocalWriteSetSink { init, written: out, unknown, .. } = move sink
+    written = move out
+    if unknown {
+        mark_all_written(g, parent_locals, mut written)
+    } else {
+        for l in init.items_view() {
+            if parent_locals.contains(l) { let _ = written.insert(l) }
+        }
+    }
+    if g.closures.rows.len() == 0 { return }
+    let known = parent_locals.clone()
+    for l in init.items_view() { let _ = known.insert(l) }
+    collect_closures_writes_at(g, known, depth, mut written)
+}
+
+priv fn collect_closures_writes_at(g: Cfg, parent_locals: Set<blood.LocalId>, depth: u64, mut written: Set<blood.LocalId>) {
+    let sink = LocalWriteSetSink {
+        track: .Ignore,
+        init: Set.new<blood.LocalId>(),
+        written: std.mem.replace(mut written, Set.new<blood.LocalId>()),
+        unknown: false,
+    }
+    for cl in g.closures.rows {
+        let _ = each_capture_write<LocalWriteSetSink>(g, cl, .MutOnly, mut sink)
+    }
+    let LocalWriteSetSink { written: out, .. } = move sink
+    written = move out
+    for cl in g.closures.rows {
+        collect_closure_writes_at(cl.body, parent_locals, depth + 1u64, mut written)
+    }
+}
+
+/// Record locals written by `g`'s nested closures (including `Binder.Mut` capture modes). Fails
+/// closed on out-of-range ids or closure nesting past 32.
+pub fn collect_closures_writes(g: Cfg, parent_locals: Set<blood.LocalId>, mut written: Set<blood.LocalId>) {
+    collect_closures_writes_at(g, parent_locals, 0u64, mut written)
+}
+
+@derive(Eq, Copy)
+priv enum WriteScope { Root, Nested }
+
+@derive(Copy)
+priv struct SingleLocalWriteSink {
+    priv target: blood.LocalId
+    priv scope: WriteScope
+    priv state: LocalWrites
+}
+
+impl LocalWriteSink for SingleLocalWriteSink {
+    fn on_write(mut s: Self, g: Cfg, ev: LocalWrite) -> bool {
+        match ev {
+            .Fill { local, src } => {
+                if local != s.target { return true }
+                if s.scope is .Nested || !(s.state is .Unwritten) {
+                    s.state = .Mutated
+                    return false
+                }
+                s.state = .Once { src: .Some(src) }
+                true
+            }
+            .Bind { local, site } => {
+                if local != s.target { return true }
+                if s.scope is .Nested || !(s.state is .Unwritten) {
+                    s.state = .Mutated
+                    return false
+                }
+                let ui = blood.Ordinal.index(site)
+                if ui >= g.uses.rows.len() { s.state = .Mutated; return false }
+                let pi = blood.Ordinal.index(g.uses.rows[ui].place)
+                if pi >= g.places.rows.len() { s.state = .Mutated; return false }
+                let src: Option<TempId> = if g.places.rows[pi].steps.len() == 0 && g.places.rows[pi].root is .Temp { temp } {
+                    .Some(temp)
+                } else {
+                    .None
+                }
+                s.state = .Once { src }
+                true
+            }
+            .Mutate { local } => {
+                if local != s.target { return true }
+                s.state = .Mutated
+                false
+            }
+            .Unknown => {
+                s.state = .Mutated
+                false
+            }
+        }
+    }
+}
+
+priv fn local_writes_at(g: Cfg, captures: CaptureWrite, depth: u64, mut sink: SingleLocalWriteSink) {
+    if depth > MAX_WRITE_DEPTH {
+        sink.state = .Mutated
+        return
+    }
+    sink.scope = if depth == 0u64 { .Root } else { .Nested }
+    if !each_body_write<SingleLocalWriteSink>(g, g.uses.rows, [], mut sink) { return }
+    for cl in g.closures.rows {
+        if !each_capture_write<SingleLocalWriteSink>(g, cl, captures, mut sink) { return }
+        local_writes_at(cl.body, captures, depth + 1u64, mut sink)
+        if sink.state is .Mutated { return }
+    }
+}
+
+/// Summarize writes to `local` in `g` and its nested closures. Fails closed to
+/// `LocalWrites.Mutated` on out-of-range place or use ids and closure nesting past 32.
+pub fn local_writes(g: Cfg, local: blood.LocalId, captures: CaptureWrite) -> LocalWrites {
+    let sink = SingleLocalWriteSink { target: local, scope: .Root, state: .Unwritten }
+    local_writes_at(g, captures, 0u64, mut sink)
+    sink.state
+}
+
+/// Whether `local` stays within `init` in `g` and is never mutated in `g` or its nested closures.
+pub fn local_immutable(g: Cfg, local: blood.LocalId, init: LocalInit, captures: CaptureWrite) -> bool {
+    match local_writes(g, local, captures) {
+        .Unwritten => true
+        .Once => init is .AtMostOnce
+        .Mutated => false
+    }
+}

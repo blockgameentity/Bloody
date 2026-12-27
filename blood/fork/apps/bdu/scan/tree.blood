@@ -1,0 +1,378 @@
+/// Packed directory entries, `TreeSink`, and `Scanner` stepping and background drivers.
+namespace bdu
+
+@derive(Copy)
+pub struct ScannedDirSpan { ticket: u32, own: RawDirMeta, entry_start: u64, entry_len: u64, name_start: u64, name_len: u64 }
+
+/// Set in a packed entry's flags when its `aux` indexes [[TreeSink.extras]] instead of holding
+/// a clamped mtime. `pack_flags` keeps bits 5..15 for flags, so it sits beside them.
+pub const PACK_HAS_EXTRA: u16 = 0x2000u16
+
+/// One entry as a worker holds it before it reaches the tree. Every entry has its size pair, a
+/// name window and its kind/exclude/extra flags; only a directory, a hardlink candidate or a
+/// read error spends an [[EntryExtra]]. A 200k-file scan therefore stages 32 B/entry instead of
+/// the 72 B a full `RawEntry` costs, which is most of what `--tree` and unbounded
+/// `--paths-only` used to hold at their peak.
+@derive(Copy)
+pub struct PackedEntry { dsize: u64, asize: u64, aux: u32, name_off: u32, name_len: u16, flags: u16 }
+
+/// The fields a [[PackedEntry]] cannot carry: a directory's identity and child ticket (the
+/// ingest builds its `DirMeta` from them), a hardlink candidate's identity, the exact mtime a
+/// directory export prints, and a read error's errno.
+@derive(Copy)
+pub struct EntryExtra { dev: u64, ino: u64, mtime: i64, nlink: u32, child_ticket: u32, errno_code: i32 }
+
+pub struct TreeSink {
+    spans: Vec<ScannedDirSpan>, entries: Vec<PackedEntry>, extras: Vec<EntryExtra>, names: std.bytes.Bytes,
+    cur_own: RawDirMeta, cur_entry_start: u64, cur_name_start: u64, deref: bool, track_inodes: bool,
+}
+
+/// `-L` makes a file's identity `(dev, ino)` even at `nlink == 1`, and a multi-operand scan
+/// tracks every inode, so both ask the sink to keep an [[EntryExtra]] per file.
+pub fn TreeSink.new(opts: ScanOpts) -> TreeSink {
+    TreeSink { spans: [], entries: [], extras: [], names: std.bytes.Bytes.new(), cur_own: RawDirMeta { own_dsize: 0u64, own_asize: 0u64, dev: 0u64, mtime: 0i64, read_err: false }, cur_entry_start: 0u64, cur_name_start: 0u64, deref: opts.deref, track_inodes: opts.track_inodes }
+}
+
+/// Rebuilds the full record the ingest reads from a packed entry and, when it has one, its extra.
+priv fn unpack_entry(p: PackedEntry, extras: [EntryExtra]) -> RawEntry {
+    let f: ItemFlags = ItemFlags { bits: p.flags }
+    let (dev, ino, mtime, nlink, child_ticket, errno): (u64, u64, i64, u32, u32, i32) =
+        if (p.flags & PACK_HAS_EXTRA) != 0u16 {
+            let x: EntryExtra = extras[p.aux.to_u64()]
+            (x.dev, x.ino, x.mtime, x.nlink, x.child_ticket, x.errno_code)
+        } else { (0u64, 0u64, p.aux.to_i64(), 1u32, 0u32, 0i32) }
+    RawEntry {
+        name_off: p.name_off, name_len: p.name_len, kind: f.kind(), exclude: f.exclude(),
+        dsize: p.dsize, asize: p.asize, dev, ino, nlink, mtime,
+        read_err: f.has(FLAG_READ_ERR), flags_extra: p.flags & 0xDFE0u16,
+        child_ticket, errno_code: errno,
+    }
+}
+
+impl WalkSink for TreeSink {
+    fn want_mtime(s: Self) -> bool { true }
+    fn on_open_err(mut s: Self, job: walk.DirJob, own_err: RawDirMeta) {
+        s.spans.push(ScannedDirSpan { ticket: job.ticket, own: own_err, entry_start: s.entries.len(), entry_len: 0u64, name_start: s.names.len(), name_len: 0u64 })
+    }
+    fn begin_dir(mut s: Self, job: walk.DirJob, own: RawDirMeta) {
+        let _ = job.ticket
+        s.cur_own = own; s.cur_entry_start = s.entries.len(); s.cur_name_start = s.names.len()
+    }
+    fn on_dirent_err(mut s: Self, job: walk.DirJob, code: i32) {
+        let _ = job.ticket; s.cur_own.read_err = true
+        if s.cur_own.errno_code == 0 { s.cur_own.errno_code = code }
+    }
+    fn on_entry(mut s: Self, job: walk.DirJob, cur_ord: u32, raw_leaf: [u8], valid_utf8: bool, e: RawEntry) -> u64 {
+        let _ = job.ticket; let _ = cur_ord; let _ = valid_utf8
+        let noff: u32 = (s.names.len() - s.cur_name_start).to_u32()
+        s.names.push_bytes(raw_leaf)
+        let need_extra: bool = (e.kind is EntryKind.Dir) || e.read_err || (e.ino != 0u64 && (e.nlink > 1u32 || s.deref || s.track_inodes))
+        let flags: u16 = pack_flags(e.kind, e.exclude, e.flags_extra | (if e.read_err { FLAG_READ_ERR } else { 0u16 })).bits
+        let aux: u32 = if need_extra {
+            flags |= PACK_HAS_EXTRA
+            let xi: u32 = s.extras.len().to_u32()
+            s.extras.push(EntryExtra { dev: e.dev, ino: e.ino, mtime: e.mtime, nlink: e.nlink, child_ticket: e.child_ticket, errno_code: e.errno_code })
+            xi
+        } else { clamp_mtime_u32(e.mtime) }
+        let idx: u64 = s.entries.len()
+        s.entries.push(PackedEntry { dsize: e.dsize, asize: e.asize, aux, name_off: noff, name_len: raw_leaf.len.to_u16(), flags })
+        idx
+    }
+    fn on_child_ticket(mut s: Self, sink_idx: u64, child_ticket: u32) {
+        let p: PackedEntry = s.entries[sink_idx]
+        if (p.flags & PACK_HAS_EXTRA) != 0u16 { s.extras[p.aux.to_u64()].child_ticket = child_ticket }
+    }
+    fn end_dir(mut s: Self, job: walk.DirJob, sub_count: u32, first_child_ticket: u32) {
+        let _ = sub_count; let _ = first_child_ticket
+        s.spans.push(ScannedDirSpan { ticket: job.ticket, own: s.cur_own, entry_start: s.cur_entry_start, entry_len: s.entries.len() - s.cur_entry_start, name_start: s.cur_name_start, name_len: s.names.len() - s.cur_name_start })
+    }
+}
+
+priv struct TreeWorkerRes { priv sink: TreeSink, priv leftover: Vec<walk.DirJob> }
+@derive(Copy)
+priv struct SpanRef { priv ticket: u32, priv worker_idx: u32, priv span_idx: u32 }
+pub struct Scanner {
+    opts: ScanOpts, pending: Vec<walk.DirJob>, ticket_nodes: Vec<NodeId>,
+    next_ticket: u32, start_ns: u64, elapsed_ms: u64, root_dev: u64, root_errno: i32, root_open_only: bool = false, done: bool,
+}
+
+priv fn mark_dir_read_err(mut tree: Tree, node: NodeId) {
+    let ni: u64 = node.raw.to_u64()
+    tree.nodes[ni].flags = tree.nodes[ni].flags.with(FLAG_READ_ERR)
+    tree.dirs[tree.nodes[ni].aux.to_u64()].scan_state = SCAN_DONE
+    tree.error_count += 1u64
+}
+
+pub fn Scanner.idle() -> Scanner {
+    Scanner { opts: ScanOpts.default(), pending: [], ticket_nodes: [], next_ticket: 1u32, start_ns: 0u64, elapsed_ms: 0u64, root_dev: 0u64, root_errno: 0, done: true }
+}
+
+priv fn scanner_start_with_hook<H: OpenHook + ?Discard>(raw_root: [u8], move opts_in: ScanOpts, start_ns: u64, hook: H) -> (Tree, Scanner) needs { std.os.Libc } {
+    let opts: ScanOpts = move opts_in
+    let p: RootProbe = probe_root_bytes_with_hook<H>(raw_root, opts, true, hook); opts.kern_dev = p.kern_dev
+    let tree: Tree = Tree.new(p.clean, p.clean, p.root_dev, p.own_d, p.own_a, p.mtime)
+    tree.set_root_raw(p.clean_raw.view_of()); tree.follow_root = p.follow_root; tree.count_links = opts.count_links
+    tree.deref = opts.deref
+    tree.track_inodes = opts.track_inodes
+    // The followed inode, so `-L link real` shares one directory identity and a root cycle guard
+    // compares the right target rather than the symlink's own inode.
+    tree.root_ino = p.root_ino
+    if p.root_kind is EntryKind.Dir {
+        if tree.root_ino == 0u64 {
+            if lstat_via_parent_bytes(p.clean_raw.view_of()) is .Ok(st) { tree.root_ino = std.sys.stat_ino(st) }
+        }
+        tree.dirs[0].ino = tree.root_ino
+    }
+    let pending: Vec<walk.DirJob> = []
+    let root_open_only: bool = false
+    if p.root_err { mark_dir_read_err(mut tree, ROOT_ID) }
+    else if p.root_is_cache {
+        tree.nodes[0].flags = pack_flags(EntryKind.Dir, ExcludeKind.CacheTag, p.extra)
+        tree.dirs[0].scan_state = SCAN_DONE; tree.excluded_count = 1u64
+    }
+    else if p.root_is_kernfs {
+        tree.nodes[0].flags = pack_flags(EntryKind.Dir, ExcludeKind.KernFs, p.extra)
+        tree.dirs[0].scan_state = SCAN_DONE; tree.excluded_count = 1u64
+    } else if p.root_kind is EntryKind.Dir {
+        if p.extra != 0u16 { tree.nodes[0].flags = pack_flags(EntryKind.Dir, ExcludeKind.None, p.extra) }
+        if p.can_open_dir { pending.push(make_root_job_bytes(raw_root, p)) }
+        else {
+            mark_dir_read_err(mut tree, ROOT_ID)
+            tree.diag_errors.push(ScanErrDiag { path: p.clean, code: p.root_errno })
+            root_open_only = true
+        }
+    } else {
+        tree.nodes[0].flags = pack_flags(p.root_kind, ExcludeKind.None, p.extra)
+        tree.nodes[0].aux = clamp_mtime_u32(p.mtime); tree.dir_count = 0u64
+        match p.root_kind { EntryKind.File => { tree.file_count = 1u64 }, EntryKind.Symlink => { tree.symlink_count = 1u64 }, EntryKind.Dir | EntryKind.Other => () }
+    }
+    let done: bool = pending.len() == 0u64
+    (tree, Scanner { opts, pending, ticket_nodes: [ROOT_ID], next_ticket: 1u32, start_ns, elapsed_ms: 0u64, root_dev: p.root_dev, root_errno: p.root_errno, root_open_only, done })
+}
+pub fn Scanner.start_bytes(raw_root: [u8], move opts_in: ScanOpts) -> (Tree, Scanner) needs { std.os.Libc } {
+    scanner_start_with_hook<NoOpenHook>(raw_root, move opts_in, std.perf.now_ns(), NoOpenHook {})
+}
+
+pub fn Scanner.is_active(sc: Scanner) -> bool { !sc.done }
+pub fn Scanner.stats(sc: Scanner, tree: Tree) -> ScanStats {
+    let ms: u64 = if sc.done { sc.elapsed_ms } else { (std.perf.now_ns() - sc.start_ns) / 1_000_000u64 }
+    ScanStats { files: tree.file_count, symlinks: tree.symlink_count, dirs: tree.dir_count, errors: tree.error_count, excluded: tree.excluded_count, elapsed_ms: ms, done: sc.done }
+}
+
+priv fn apply_tree_outputs(mut sc: Scanner, mut tree: Tree, outs: Vec<TreeWorkerRes>, total_tickets: u32) -> bool {
+    let total_spans: u64 = 0u64
+    let total_entries: u64 = 0u64
+    let total_names: u64 = 0u64
+    for w in 0..outs.len() {
+        total_spans += outs[w].sink.spans.len()
+        total_entries += outs[w].sink.entries.len()
+        total_names += outs[w].sink.names.len()
+    }
+    if total_spans == 0u64 { return false }
+    let tk_cap: u64 = total_tickets.to_u64()
+    if tk_cap > sc.ticket_nodes.len() {
+        sc.ticket_nodes.reserve(tk_cap - sc.ticket_nodes.len())
+        while sc.ticket_nodes.len() < tk_cap { sc.ticket_nodes.push(ROOT_ID) }
+    }
+    tree.nodes.reserve(total_entries)
+    tree.children.reserve(total_entries)
+    tree.names.bytes.reserve(total_names)
+    tree.dirs.reserve(total_spans)
+    let refs: Vec<SpanRef> = Vec.with_capacity(total_spans)
+    for w in 0..outs.len() {
+        for s in 0..outs[w].sink.spans.len() { refs.push(SpanRef { ticket: outs[w].sink.spans[s].ticket, worker_idx: w.to_u32(), span_idx: s.to_u32() }) }
+    }
+    if total_spans >= 64u64 { refs.sort_by_key(|a: SpanRef| -> u32 { a.ticket }) }
+    else { refs.sort_unstable_by(|a: SpanRef, b: SpanRef| -> std.Ordering { a.ticket.cmp(b.ticket) }) }
+    let accum: Vec<DirAccum> = Vec.filled<DirAccum>(tree.dirs.len() + total_spans, DirAccum { dsize: 0u64, asize: 0u64, items: 0u64 })
+    for i in 0..refs.len() {
+        let sr: SpanRef = refs[i]
+        let w_sink: view TreeSink = outs[sr.worker_idx.to_u64()].sink
+        let sp: ScannedDirSpan = w_sink.spans[sr.span_idx.to_u64()]
+        tree.apply_packed_span(
+            sp.own,
+            w_sink.entries.view_of()[sp.entry_start..(sp.entry_start + sp.entry_len)],
+            w_sink.extras.view_of(),
+            w_sink.names.view_range(sp.name_start, sp.name_start + sp.name_len),
+            sc.ticket_nodes[sp.ticket.to_u64()], mut sc.ticket_nodes, mut accum,
+        )
+    }
+    accum.truncate(tree.dirs.len())
+    tree.rollup_bottom_up(mut accum)
+    true
+}
+
+/// How many seeds one step dispatches. The step assembles its directories into the tree before
+/// the next one starts, so a worker's staging buffer holds this much of the scan (plus whatever
+/// one directory holds) instead of every entry — the tree is then the only structure whose size
+/// follows the entry count.
+pub const SCAN_STEP_SEEDS: u64 = 128u64
+
+/// Moves at most [[SCAN_STEP_SEEDS]] jobs off the pending stack, in the same LIFO order a worker
+/// would take them, so batching never changes which directory is walked first. The batch is
+/// exactly `pending[len - n .. len]` in stack order (the pops are reversed back): pushing the
+/// tail straight into a batch and popping it again would reverse the step's LIFO order, which
+/// reorders nested tickets and therefore hardlink crediting.
+pub fn take_seed_batch(mut pending: Vec<walk.DirJob>) -> Vec<walk.DirJob> {
+    let batch: Vec<walk.DirJob> = Vec.with_capacity(SCAN_STEP_SEEDS)
+    while batch.len() < SCAN_STEP_SEEDS && pending.len() > 0u64 {
+        let j: walk.DirJob = try { pending.pop()? } catch { NotFound {} => break }
+        batch.push(j)
+    }
+    batch.reverse()
+    batch
+}
+
+priv fn step_scanner_with_prog<H: OpenHook + ?Discard>(
+    mut sc: Scanner, mut tree: Tree, deadline_ns: u64, plan: walk.FdPlan, prog: SlowProgress, hook: H,
+) -> bool needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    if sc.done { return false }
+    if sc.pending.len() == 0u64 { sc.done = true; sc.ticket_nodes.clear(); sc.elapsed_ms = (std.perf.now_ns() - sc.start_ns) / 1_000_000u64; tree.finalize_hardlinks(); return false }
+    let root_dev: u64 = sc.root_dev; let pin_budget: u32 = plan.pin_budget; let w_opts: ScanOpts = sc.opts.clone_opts()
+    let peel_opts: ScanOpts = sc.opts.clone_opts()
+    // The peel is the only scan running, so a huge flat root stats on every core; the forked
+    // workers below set it back to one.
+    peel_opts.stat_workers = plan.workers
+    w_opts.stat_workers = 1u64
+    let sink0: TreeSink = TreeSink.new(sc.opts.clone_opts())
+    let ws0: WorkerScratch = WorkerScratch.new()
+    peel_root_chain_into<TreeSink, H>(peel_opts, root_dev, deadline_ns, prog, hook, mut sc.pending, mut sc.next_ticket, mut ws0, mut sink0)
+    let outs: Vec<TreeWorkerRes> = Vec.with_capacity(plan.workers)
+    let batch: Vec<walk.DirJob> = take_seed_batch(mut sc.pending)
+    if batch.len() == 0u64 {
+        outs.push(TreeWorkerRes { sink: sink0, leftover: [] })
+    } else {
+        let sh = walk.StealShared.new(mut batch, sc.next_ticket, plan.workers, deadline_ns)
+        if plan.workers <= 1u64 {
+            let (sink, leftover) = run_walk_worker_with_scratch<TreeSink, H>(0u64, w_opts, root_dev, pin_budget, sh, prog, hook, move sink0, move ws0)
+            outs.push(TreeWorkerRes { sink, leftover })
+        } else {
+            scope {
+                let rest_t: std.tasks.Task<Vec<TreeWorkerRes>, std.tasks.NoError> = fork {
+                    std.tasks.run_workers<TreeWorkerRes>(plan.workers - 1u64, |k: u64| -> TreeWorkerRes {
+                        let (sink, leftover) = run_walk_worker_with_hook<TreeSink, H>(k + 1u64, w_opts, root_dev, pin_budget, sh, prog, hook, move TreeSink.new(w_opts.clone_opts()))
+                        TreeWorkerRes { sink, leftover }
+                    })
+                }
+                let (sink, leftover) = run_walk_worker_with_scratch<TreeSink, H>(0u64, w_opts, root_dev, pin_budget, sh, prog, hook, move sink0, move ws0)
+                outs.push(TreeWorkerRes { sink, leftover })
+                for r in move std.tasks.Task.join_ok<Vec<TreeWorkerRes>>(move rest_t) { outs.push(move r) }
+            }
+        }
+        let (final_tk, chan_rem) = walk.StealShared.finish(move sh)
+        sc.next_ticket = final_tk
+        for j in move chan_rem { sc.pending.push(j) }
+    }
+    let progressed: bool = if SlowProgress.is_cancelled(prog) { false } else { apply_tree_outputs(mut sc, mut tree, outs, sc.next_ticket) }
+    for w_res in move outs { let TreeWorkerRes { leftover, .. } = move w_res; for j in move leftover { sc.pending.push(j) } }
+    if sc.pending.len() == 0u64 { sc.done = true; sc.ticket_nodes.clear(); sc.elapsed_ms = (std.perf.now_ns() - sc.start_ns) / 1_000_000u64; tree.finalize_hardlinks() }
+    progressed
+}
+
+priv fn run_tree_step_bg(
+    workers: u64, w_opts: ScanOpts, root_dev: u64, pin_budget: u32,
+    sh: (std.sync.Channel<walk.DirJob>, std.sync.Atomic<u64>, std.sync.Atomic<u32>, std.sync.Atomic<u32>, walk.StealConfig),
+    prog: SlowProgress, done: std.sync.WaitFlag,
+) -> Vec<TreeWorkerRes> needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    defer done.notify_all()
+    let n: u64 = if workers > 1u64 { workers } else { 1u64 }
+    std.tasks.run_workers<TreeWorkerRes>(n, |wi: u64| -> TreeWorkerRes {
+        let (sink, leftover) = run_walk_worker<TreeSink>(wi, w_opts, root_dev, pin_budget, sh, prog, move TreeSink.new(w_opts.clone_opts()))
+        TreeWorkerRes { sink, leftover }
+    })
+}
+
+/// Probes `raw_root` and scans it on the calling (background) thread, so a root stalled in the
+/// kernel never blocks the thread showing progress; marks `prog` finished, then notifies `done`.
+pub fn run_tree_scan_bg<H: OpenHook + ?Discard>(
+    raw_root: [u8], w_opts: ScanOpts, start_ns: u64, plan: walk.FdPlan,
+    prog: SlowProgress, hook: H, done: std.sync.WaitFlag,
+) -> (Tree, Scanner) needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    defer done.notify_all()
+    let (tree, sc) = scanner_start_with_hook<H>(raw_root, w_opts.clone_opts(), start_ns, hook)
+    SlowProgress.clear_active(prog, 0u64)
+    while sc.is_active() && !SlowProgress.is_cancelled(prog) && step_scanner_with_prog<H>(mut sc, mut tree, 0u64, plan, prog, hook) {}
+    SlowProgress.finish(prog)
+    (tree, sc)
+}
+
+priv fn step_scanner_inner(mut sc: Scanner, mut tree: Tree, show_progress: bool) -> bool needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    if sc.done { return false }
+    if sc.pending.len() == 0u64 { sc.done = true; sc.ticket_nodes.clear(); sc.elapsed_ms = (std.perf.now_ns() - sc.start_ns) / 1_000_000u64; return false }
+    let deadline_ns: u64 = 0u64
+    let plan: walk.FdPlan = walk.compute_fd_plan_reserved(scan_threads(sc.opts), CLI_FD_RESERVE)
+    let prog: SlowProgress = SlowProgress.new(plan.workers, sc.start_ns, SLOW_SCAN_INTERVAL_NS, show_progress)
+    if !show_progress {
+        let progressed: bool = step_scanner_with_prog<NoOpenHook>(mut sc, mut tree, deadline_ns, plan, prog, NoOpenHook {})
+        SlowProgress.close(move prog)
+        return progressed
+    }
+    let batch: Vec<walk.DirJob> = take_seed_batch(mut sc.pending)
+    let sh = walk.StealShared.new(mut batch, sc.next_ticket, plan.workers, deadline_ns)
+    let root_dev: u64 = sc.root_dev; let pin_budget: u32 = plan.pin_budget; let w_opts: ScanOpts = sc.opts.clone_opts()
+    let done: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let outs: Vec<TreeWorkerRes> = scope {
+        let t = fork { run_tree_step_bg(plan.workers, w_opts, root_dev, pin_budget, sh, prog, done) }
+        wait_progress_stderr(done, prog)
+        match std.tasks.Task.join<Vec<TreeWorkerRes>, std.tasks.NoError>(move t) {
+            Result.Ok { value } => value,
+            Result.Err { .. } => [],
+        }
+    }
+    std.sync.WaitFlag.close(move done)
+    SlowProgress.close(move prog)
+    let (final_tk, chan_rem) = walk.StealShared.finish(move sh)
+    sc.next_ticket = final_tk
+    for j in move chan_rem { sc.pending.push(j) }
+    let progressed: bool = apply_tree_outputs(mut sc, mut tree, outs, sc.next_ticket)
+    for w_res in move outs { let TreeWorkerRes { leftover, .. } = move w_res; for j in move leftover { sc.pending.push(j) } }
+    if sc.pending.len() == 0u64 { sc.done = true; sc.ticket_nodes.clear(); sc.elapsed_ms = (std.perf.now_ns() - sc.start_ns) / 1_000_000u64; tree.finalize_hardlinks() }
+    progressed
+}
+
+/// Probes and scans an entire `Tree` inside a background `Tasks.fork` while the caller runs the
+/// 0-FD `WaitFlag.wait_timeout` heartbeat loop, covering root-probe stalls as well as worker stalls.
+pub fn scan_tree_bytes_with_hooks<H: OpenHook + ?Discard, P: ProgressSink>(
+    raw_root: [u8], move opts_in: ScanOpts, interval_ns: u64, hook: H, mut ps: ProgressOut<P>,
+) -> (Tree, Scanner) needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    let start_ns: u64 = std.perf.now_ns()
+    let plan: walk.FdPlan = walk.compute_fd_plan_reserved(scan_threads(opts_in), CLI_FD_RESERVE)
+    if !opts_in.show_progress {
+        let prog: SlowProgress = SlowProgress.new(plan.workers, start_ns, interval_ns, false)
+        let (tree, sc) = scanner_start_with_hook<H>(raw_root, move opts_in, start_ns, hook)
+        // One step assembles one bounded batch of seeds, so the scan runs as many as it takes.
+        while sc.is_active() && step_scanner_with_prog<H>(mut sc, mut tree, 0u64, plan, prog, hook) {}
+        SlowProgress.close(move prog)
+        return (tree, sc)
+    }
+    let prog: SlowProgress = SlowProgress.new(plan.workers, start_ns, interval_ns, true)
+    SlowProgress.set_active(prog, 0u64, raw_root, start_ns)
+    let done: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let res_pair: (Tree, Scanner) = scope {
+        let t = fork { run_tree_scan_bg<H>(raw_root, opts_in, start_ns, plan, prog, hook, done) }
+        let line: std.bytes.Bytes = std.bytes.Bytes.new()
+        while wait_progress_next(done, prog, mut line) is .Some(ts) {
+            ProgressOut.emit<P>(mut ps, line.view_of(), ts)
+        }
+        match std.tasks.Task.join<(Tree, Scanner), std.tasks.NoError>(move t) {
+            Result.Ok { value } => value,
+            Result.Err { .. } => (Tree.new(".", ".", 0u64, 0u64, 0u64, 0i64), Scanner.idle()),
+        }
+    }
+    std.sync.WaitFlag.close(move done)
+    SlowProgress.close(move prog)
+    res_pair
+}
+
+pub fn scan_tree_bytes_with_progress(raw_root: [u8], move opts_in: ScanOpts) -> (Tree, Scanner) needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    let ps: ProgressOut<NoProgressSink> = ProgressOut<NoProgressSink>.Stderr
+    scan_tree_bytes_with_hooks<NoOpenHook, NoProgressSink>(raw_root, move opts_in, SLOW_SCAN_INTERVAL_NS, NoOpenHook {}, mut ps)
+}
+
+pub fn Scanner.scan_all(mut sc: Scanner, mut tree: Tree) needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    let show: bool = sc.opts.show_progress
+    // Each step drains one bounded batch; a cancelled or stalled step (no progress) stops here.
+    while sc.is_active() {
+        if !step_scanner_inner(mut sc, mut tree, show) && sc.is_active() { break }
+    }
+}

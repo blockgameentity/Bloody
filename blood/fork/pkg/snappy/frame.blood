@@ -1,0 +1,545 @@
+/// Snappy framing format (`.sz`, 2013-10-25 spec) encoder, one-shot/slice decoder, and streaming
+/// incremental `FrameEncoder` / `FrameDecoder` with masked CRC-32C checksums and bounded decoding.
+namespace snappy
+
+priv const CHUNK_COMPRESSED: u8 = 0x00u8
+priv const CHUNK_UNCOMPRESSED: u8 = 0x01u8
+priv const CHUNK_UNSKIPPABLE_MAX: u8 = 0x7fu8
+priv const CHUNK_PADDING: u8 = 0xfeu8
+priv const CHUNK_STREAM_ID: u8 = 0xffu8
+priv const MAX_UNCOMPRESSED_CHUNK_WIRE: u64 = 65_540u64 // 4B CRC + 65,536B payload
+/// Hard upper bound on a valid compressed chunk's wire length (`4B CRC + 5B varint + 6 * 65,536B`):
+/// every Snappy token outputs >= 1 byte and consumes <= 6 wire bytes (4B extended literal length
+/// + 1B tag + 1B data), so no valid <= 64 KiB compressed chunk can exceed 393,225 bytes.
+priv const MAX_COMPRESSED_CHUNK_WIRE: u64 = 393_225u64
+
+@inline(always)
+priv fn push_chunk_header_and_crc(mut out: Vec<u8>, kind: u8, len: u64, crc: u32) {
+    let hdr: [u8; 8] = [
+        kind,
+        (len & 0xffu64).to_u8(),
+        ((len >> 8u64) & 0xffu64).to_u8(),
+        ((len >> 16u64) & 0xffu64).to_u8(),
+        (crc & 0xffu32).to_u8(),
+        ((crc >> 8u32) & 0xffu32).to_u8(),
+        ((crc >> 16u32) & 0xffu32).to_u8(),
+        ((crc >> 24u32) & 0xffu32).to_u8(),
+    ]
+    out.push_bytes(hdr)
+}
+
+@inline(always)
+priv fn is_valid_stream_id_payload(payload: [u8]) -> bool {
+    payload.len() == 6u64
+        && payload[0] == 0x73u8
+        && payload[1] == 0x4eu8
+        && payload[2] == 0x61u8
+        && payload[3] == 0x50u8
+        && payload[4] == 0x70u8
+        && payload[5] == 0x59u8
+}
+
+/// Validates a compressed chunk's declared uncompressed length against `MAX_FRAME_CHUNK`, the
+/// remaining `max_out` budget, and Snappy's theoretical wire bounds (`body_len <= 6 * ulen` and
+/// [[max_uncompressed_for_body]]).
+priv fn validate_compressed_chunk_header(
+    raw_prefix: [u8], total_clen: u64, rem_out: u64,
+) -> (u64, u64) fails { Error } {
+    if total_clen < 4u64 || total_clen > MAX_COMPRESSED_CHUNK_WIRE { fail Error.Corrupt }
+    let (ulen, body_pos): (u64, u64) = read_varint32(raw_prefix)?
+    if ulen > MAX_FRAME_CHUNK { fail Error.Corrupt }
+    if ulen > rem_out { fail Error.OutputTooLarge }
+    let raw_total: u64 = total_clen - 4u64
+    if body_pos > raw_total { fail Error.Truncated }
+    let body_len: u64 = raw_total - body_pos
+    if ulen == 0u64 {
+        if body_len != 0u64 { fail Error.Corrupt }
+        return (0u64, body_pos)
+    }
+    if body_len > ulen * 6u64 { fail Error.Corrupt }
+    if ulen > EXPANSION_GUARD_THRESHOLD {
+        if ulen > max_uncompressed_for_body(body_len) { fail Error.Truncated }
+    }
+    (ulen, body_pos)
+}
+
+priv fn parse_compressed_chunk(payload: [u8], rem_out: u64) -> (u32, u64, u64) fails { Error } {
+    let clen: u64 = payload.len()
+    if clen < 4u64 || clen > MAX_COMPRESSED_CHUNK_WIRE { fail Error.Corrupt }
+    let want_crc: u32 = std.bytes.load_u32_le(payload, 0u64)
+    let (ulen, body_pos): (u64, u64) = validate_compressed_chunk_header(payload[4u64..clen], clen, rem_out)?
+    (want_crc, ulen, body_pos)
+}
+
+priv fn validate_uncompressed_chunk(payload: [u8], rem_out: u64) -> u64 fails { Error } {
+    let clen: u64 = payload.len()
+    if clen < 4u64 || clen > MAX_UNCOMPRESSED_CHUNK_WIRE { fail Error.Corrupt }
+    let data_len: u64 = clen - 4u64
+    if data_len > rem_out { fail Error.OutputTooLarge }
+    if masked_crc32c(payload[4u64..clen]) != std.bytes.load_u32_le(payload, 0u64) {
+        fail Error.ChecksumMismatch
+    }
+    data_len
+}
+
+priv fn decode_data_chunk_into(
+    kind: u8, payload: [u8], rem_out: u64, mut scratch: DecompressScratch, mut out: Vec<u8>,
+) -> u64 fails { Error } {
+    if kind == CHUNK_COMPRESSED {
+        let (want_crc, ulen, body_pos): (u32, u64, u64) = parse_compressed_chunk(payload, rem_out)?
+        if ulen == 0u64 {
+            if masked_crc32c(b"") != want_crc { fail Error.ChecksumMismatch }
+            return 0u64
+        }
+        ensure_work(mut scratch, ulen)
+        let work_buf: buf<u8> = std.mem.replace<buf<u8>>(mut scratch.work, std.buf.new<u8>())
+        defer { scratch.work = move work_buf }
+        let dec_n: u64 = {
+            let ws: [u8] = work_buf.slice_u8_mut(0u64, ulen)
+            decompress_raw_body(payload[4u64..payload.len()], body_pos, ulen, mut ws)?
+        }
+        let dec_view: [u8] = work_buf.slice_u8(0u64, dec_n)
+        if masked_crc32c(dec_view) != want_crc { fail Error.ChecksumMismatch }
+        out.push_bytes(dec_view)
+        return dec_n
+    }
+    if kind == CHUNK_UNCOMPRESSED {
+        let data_len: u64 = validate_uncompressed_chunk(payload, rem_out)?
+        out.push_bytes(payload[4u64..4u64 + data_len])
+        return data_len
+    }
+    fail Error.UnsupportedChunk
+}
+
+/// Emits one `<= MAX_FRAME_CHUNK` chunk onto `out`, choosing compressed (`0x00`) when raw Snappy
+/// shrinks the chunk strictly below `chunk.len()` and uncompressed (`0x01`) otherwise.
+priv fn emit_frame_chunk(chunk: [u8], mut scratch: CompressScratch, mut out: Vec<u8>) {
+    let n: u64 = chunk.len()
+    if n == 0u64 { return }
+    let crc: u32 = masked_crc32c(chunk)
+    // Using `n - 1` cap rejects expansion immediately in `compress_raw_try`.
+    if n > 4u64 {
+        let cap: u64 = n - 1u64
+        ensure_tmp(mut scratch, cap)
+        let tmp_buf: buf<u8> = std.mem.replace<buf<u8>>(mut scratch.tmp, std.buf.new<u8>())
+        defer { scratch.tmp = move tmp_buf }
+        let wrote: u64 = {
+            let ts: [u8] = tmp_buf.slice_u8_mut(0u64, cap)
+            compress_raw_try(chunk, mut ts, mut scratch)
+        }
+        if wrote != OVERFLOW_SENTINEL && wrote < n {
+            push_chunk_header_and_crc(mut out, CHUNK_COMPRESSED, 4u64 + wrote, crc)
+            out.push_bytes(tmp_buf.slice_u8(0u64, wrote))
+            return
+        }
+    }
+    push_chunk_header_and_crc(mut out, CHUNK_UNCOMPRESSED, 4u64 + n, crc)
+    out.push_bytes(chunk)
+}
+
+/// Appends one Snappy framed stream containing `src` onto `out` using reusable `scratch`,
+/// returning total framed bytes appended.
+pub fn compress_frame_with_scratch_into(
+    src: [u8], mut scratch: CompressScratch, mut out: Vec<u8>,
+) -> u64 {
+    let start_len: u64 = out.len()
+    let n: u64 = src.len()
+    let chunks: u64 = if n == 0u64 { 0u64 } else { (n + MAX_FRAME_CHUNK - 1u64) / MAX_FRAME_CHUNK }
+    out.reserve_u8(10u64 + n + chunks * 8u64)
+    out.push_bytes(FRAME_STREAM_IDENTIFIER)
+    let at: u64 = 0u64
+    while at < n {
+        let take: u64 = std.num.min<u64>(MAX_FRAME_CHUNK, n - at)
+        emit_frame_chunk(src[at..at + take], mut scratch, mut out)
+        at += take
+    }
+    out.len() - start_len
+}
+
+/// Decodes one or more concatenated Snappy framed streams from `src` onto `out` using reusable
+/// `scratch`, verifying stream identifier and per-chunk masked CRC-32C checksums.
+/// `max_out` is a hard cap on total appended bytes. Restores `out.len()` on any error.
+pub fn decompress_frame_with_scratch_into(
+    src: [u8], max_out: u64, mut scratch: DecompressScratch, mut out: Vec<u8>,
+) -> u64 fails { Error } {
+    let base: u64 = out.len()
+    errdefer out.truncate(base)
+    let slen: u64 = src.len()
+    if slen == 0u64 { fail Error.Truncated }
+    let ip: u64 = 0u64
+    let written: u64 = 0u64
+    let saw_header: bool = false
+
+    while ip < slen {
+        if slen - ip < 4u64 { fail Error.Truncated }
+        let kind: u8 = src[ip]
+        let clen: u64 = std.bytes.load_u24_le(src, ip + 1u64).to_u64()
+        ip += 4u64
+        if clen > slen - ip { fail Error.Truncated }
+        let payload: [u8] = src[ip..ip + clen]
+        ip += clen
+
+        if !saw_header {
+            if kind != CHUNK_STREAM_ID || !is_valid_stream_id_payload(payload) {
+                fail Error.BadMagic
+            }
+            saw_header = true
+            let rem_in: u64 = slen - ip
+            if rem_in > 0u64 && max_out > 0u64 {
+                out.reserve_u8(std.num.min<u64>(std.num.min<u64>(rem_in, max_out), 262_144u64))
+            }
+            continue
+        }
+
+        if kind == CHUNK_STREAM_ID {
+            if !is_valid_stream_id_payload(payload) { fail Error.BadMagic }
+            continue
+        }
+        if kind == CHUNK_COMPRESSED || kind == CHUNK_UNCOMPRESSED {
+            written += decode_data_chunk_into(kind, payload, max_out - written, mut scratch, mut out)?
+        } else if kind <= CHUNK_UNSKIPPABLE_MAX {
+            fail Error.UnsupportedChunk
+        } else {
+            // 0x80..=0xfd reserved skippable chunks and 0xfe padding chunk: skip per spec §4.4, §4.6.
+            continue
+        }
+    }
+    written
+}
+
+/// Decodes one or more concatenated Snappy framed streams directly into `dst[0..]` without
+/// intermediate allocations or zero-filling, returning total decoded bytes written.
+/// Fails with `Error.OutputTooLarge` when `dst` is too small. On error, `dst` may be partially
+/// overwritten.
+pub fn decompress_frame_slice(src: [u8], mut dst: [u8]) -> u64 fails { Error } {
+    let slen: u64 = src.len()
+    if slen == 0u64 { fail Error.Truncated }
+    let max_out: u64 = dst.len()
+    let ip: u64 = 0u64
+    let written: u64 = 0u64
+    let saw_header: bool = false
+
+    while ip < slen {
+        if slen - ip < 4u64 { fail Error.Truncated }
+        let kind: u8 = src[ip]
+        let clen: u64 = std.bytes.load_u24_le(src, ip + 1u64).to_u64()
+        ip += 4u64
+        if clen > slen - ip { fail Error.Truncated }
+        let payload: [u8] = src[ip..ip + clen]
+        ip += clen
+
+        if !saw_header {
+            if kind != CHUNK_STREAM_ID || !is_valid_stream_id_payload(payload) {
+                fail Error.BadMagic
+            }
+            saw_header = true
+            continue
+        }
+
+        if kind == CHUNK_STREAM_ID {
+            if !is_valid_stream_id_payload(payload) { fail Error.BadMagic }
+            continue
+        }
+        if kind == CHUNK_COMPRESSED {
+            let (want_crc, ulen, body_pos): (u32, u64, u64) = parse_compressed_chunk(payload, max_out - written)?
+            if ulen == 0u64 {
+                if masked_crc32c(b"") != want_crc { fail Error.ChecksumMismatch }
+                continue
+            }
+            let dec_n: u64 = decompress_raw_body(
+                payload[4u64..payload.len()], body_pos, ulen, mut dst[written..written + ulen],
+            )?
+            if masked_crc32c(dst[written..written + dec_n]) != want_crc { fail Error.ChecksumMismatch }
+            written += dec_n
+        } else if kind == CHUNK_UNCOMPRESSED {
+            let data_len: u64 = validate_uncompressed_chunk(payload, max_out - written)?
+            if data_len > 0u64 {
+                copy_exact_bytes(mut dst, written, payload[4u64..4u64 + data_len], 0u64, data_len)
+            }
+            written += data_len
+        } else if kind <= CHUNK_UNSKIPPABLE_MAX {
+            fail Error.UnsupportedChunk
+        } else {
+            continue
+        }
+    }
+    written
+}
+
+/// Streaming incremental Snappy framed encoder. Buffers partial input up to `MAX_FRAME_CHUNK`
+/// (`64 KiB`), emits the stream identifier once, and writes compressed or uncompressed chunks with
+/// masked CRC-32C checksums.
+pub struct FrameEncoder {
+    priv scratch: CompressScratch
+    priv pending: Vec<u8>
+    priv header_written: bool
+}
+
+/// Creates a fresh streaming [[FrameEncoder]].
+pub fn FrameEncoder.new() -> FrameEncoder {
+    FrameEncoder {
+        scratch: CompressScratch.new(),
+        pending: Vec.new<u8>(),
+        header_written: false,
+    }
+}
+
+priv fn FrameEncoder.ensure_header(mut enc: FrameEncoder, mut out: Vec<u8>) {
+    if !enc.header_written {
+        out.push_bytes(FRAME_STREAM_IDENTIFIER)
+        enc.header_written = true
+    }
+}
+
+/// Feeds `src` into the encoder, appending any completed framed chunks onto `out` and returning
+/// bytes appended to `out`.
+pub fn FrameEncoder.write_into(mut enc: FrameEncoder, src: [u8], mut out: Vec<u8>) -> u64 {
+    let start: u64 = out.len()
+    let n: u64 = src.len()
+    if n >= MAX_FRAME_CHUNK {
+        let full_chunks: u64 = (enc.pending.len() + n) / MAX_FRAME_CHUNK
+        out.reserve_u8(10u64 + full_chunks * (MAX_FRAME_CHUNK + 8u64))
+    }
+    enc.ensure_header(mut out)
+    let at: u64 = 0u64
+
+    // If partial bytes are buffered, top up to MAX_FRAME_CHUNK and emit one chunk.
+    if enc.pending.len() > 0u64 {
+        let room: u64 = MAX_FRAME_CHUNK - enc.pending.len()
+        let take: u64 = std.num.min<u64>(room, n)
+        enc.pending.push_bytes(src[0u64..take])
+        at += take
+        if enc.pending.len() == MAX_FRAME_CHUNK {
+            emit_frame_chunk(enc.pending.view_of(), mut enc.scratch, mut out)
+            enc.pending.clear()
+        }
+    }
+
+    // Emit full 64 KiB chunks directly from `src` without copying into `pending`.
+    while n - at >= MAX_FRAME_CHUNK {
+        emit_frame_chunk(src[at..at + MAX_FRAME_CHUNK], mut enc.scratch, mut out)
+        at += MAX_FRAME_CHUNK
+    }
+
+    // Buffer remaining tail (< 64 KiB).
+    if at < n {
+        enc.pending.push_bytes(src[at..n])
+    }
+    out.len() - start
+}
+
+/// Flushes any buffered bytes (< 64 KiB) as a framed chunk onto `out`, returning bytes appended.
+pub fn FrameEncoder.flush_into(mut enc: FrameEncoder, mut out: Vec<u8>) -> u64 {
+    let start: u64 = out.len()
+    enc.ensure_header(mut out)
+    if enc.pending.len() > 0u64 {
+        emit_frame_chunk(enc.pending.view_of(), mut enc.scratch, mut out)
+        enc.pending.clear()
+    }
+    out.len() - start
+}
+
+/// Emits the stream identifier (if not yet written) and flushes any buffered bytes, consuming the
+/// encoder and returning bytes appended to `out`.
+pub fn FrameEncoder.finish_into(move enc: FrameEncoder, mut out: Vec<u8>) -> u64 {
+    enc.flush_into(mut out)
+}
+
+@derive(Eq, Show, Copy)
+priv enum DecodePhase {
+    Header,
+    Payload,
+    SkipPayload,
+}
+
+/// Streaming incremental Snappy framed decoder supporting arbitrary input chunk boundaries (down
+/// to 1 byte per call), concatenated streams, padding/skippable chunks, per-chunk masked CRC-32C
+/// verification, early header/varint rejection, and a hard aggregate `max_out` cap across the
+/// stream.
+pub struct FrameDecoder {
+    priv max_out: u64
+    priv written: u64
+    priv saw_header: bool
+    priv phase: DecodePhase
+    priv hdr_buf: [u8; 4]
+    priv hdr_len: u64
+    priv chunk_kind: u8
+    priv chunk_len: u64
+    priv skip_rem: u64
+    priv payload_checked: bool
+    priv payload: Vec<u8>
+    priv scratch: DecompressScratch
+    priv failed: bool
+}
+
+/// Creates a fresh streaming [[FrameDecoder]] capped at `max_out` total decoded bytes.
+pub fn FrameDecoder.new(max_out: u64) -> FrameDecoder {
+    FrameDecoder {
+        max_out: max_out,
+        written: 0u64,
+        saw_header: false,
+        phase: .Header,
+        hdr_buf: [0u8; 4],
+        hdr_len: 0u64,
+        chunk_kind: 0u8,
+        chunk_len: 0u64,
+        skip_rem: 0u64,
+        payload_checked: false,
+        payload: Vec.new<u8>(),
+        scratch: DecompressScratch.new(),
+        failed: false,
+    }
+}
+
+/// Total decoded bytes produced by this decoder so far.
+pub fn FrameDecoder.total_written(dec: FrameDecoder) -> u64 {
+    dec.written
+}
+
+priv fn FrameDecoder.process_chunk(
+    mut dec: FrameDecoder, kind: u8, payload: [u8], mut out: Vec<u8>,
+) -> u64 fails { Error } {
+    if !dec.saw_header {
+        if kind != CHUNK_STREAM_ID || !is_valid_stream_id_payload(payload) {
+            fail Error.BadMagic
+        }
+        dec.saw_header = true
+        return 0u64
+    }
+    if kind == CHUNK_STREAM_ID {
+        if !is_valid_stream_id_payload(payload) { fail Error.BadMagic }
+        return 0u64
+    }
+    let dec_n: u64 = decode_data_chunk_into(kind, payload, dec.max_out - dec.written, mut dec.scratch, mut out)?
+    dec.written += dec_n
+    dec_n
+}
+
+/// Feeds framed input bytes `src`, appending decoded output onto `out` and returning bytes
+/// appended during this call. Restores both `out.len()` and `total_written()` on error.
+pub fn FrameDecoder.feed_into(mut dec: FrameDecoder, src: [u8], mut out: Vec<u8>) -> u64 fails { Error } {
+    if dec.failed { fail Error.Corrupt }
+    let base: u64 = out.len()
+    let base_written: u64 = dec.written
+    errdefer {
+        dec.failed = true
+        dec.written = base_written
+        dec.payload.clear()
+        out.truncate(base)
+    }
+    let ip: u64 = 0u64
+    let slen: u64 = src.len()
+    let appended: u64 = 0u64
+
+    while ip < slen {
+        match dec.phase {
+            .Header => {
+                while dec.hdr_len < 4u64 && ip < slen {
+                    dec.hdr_buf[dec.hdr_len] = src[ip]
+                    dec.hdr_len += 1u64
+                    ip += 1u64
+                }
+                if dec.hdr_len < 4u64 { break }
+                let kind: u8 = dec.hdr_buf[0]
+                let clen: u64 = dec.hdr_buf[1].to_u64()
+                    | (dec.hdr_buf[2].to_u64() << 8u64)
+                    | (dec.hdr_buf[3].to_u64() << 16u64)
+                dec.hdr_len = 0u64
+                dec.chunk_kind = kind
+                dec.chunk_len = clen
+                dec.payload_checked = false
+
+                if !dec.saw_header {
+                    if kind != CHUNK_STREAM_ID || clen != 6u64 { fail Error.BadMagic }
+                    dec.payload.clear()
+                    dec.phase = .Payload
+                } else if kind == CHUNK_STREAM_ID {
+                    if clen != 6u64 { fail Error.BadMagic }
+                    dec.payload.clear()
+                    dec.phase = .Payload
+                } else if kind == CHUNK_COMPRESSED {
+                    if clen < 4u64 || clen > MAX_COMPRESSED_CHUNK_WIRE { fail Error.Corrupt }
+                    dec.payload.clear()
+                    dec.phase = .Payload
+                } else if kind == CHUNK_UNCOMPRESSED {
+                    if clen < 4u64 || clen > MAX_UNCOMPRESSED_CHUNK_WIRE { fail Error.Corrupt }
+                    if clen - 4u64 > dec.max_out - dec.written { fail Error.OutputTooLarge }
+                    dec.payload.clear()
+                    dec.phase = .Payload
+                } else if kind <= CHUNK_UNSKIPPABLE_MAX {
+                    fail Error.UnsupportedChunk
+                } else {
+                    // Skippable or padding chunk: skip without buffering in memory!
+                    if clen == 0u64 {
+                        dec.phase = .Header
+                    } else {
+                        dec.skip_rem = clen
+                        dec.phase = .SkipPayload
+                    }
+                }
+            },
+            .SkipPayload => {
+                let take: u64 = std.num.min<u64>(dec.skip_rem, slen - ip)
+                ip += take
+                dec.skip_rem -= take
+                if dec.skip_rem == 0u64 {
+                    dec.phase = .Header
+                }
+            },
+            .Payload => {
+                // Fast zero-copy path when the entire chunk payload sits in `src[ip..]`.
+                if dec.payload.len() == 0u64 && slen - ip >= dec.chunk_len {
+                    let chunk_slice: [u8] = src[ip..ip + dec.chunk_len]
+                    ip += dec.chunk_len
+                    dec.phase = .Header
+                    appended += dec.process_chunk(dec.chunk_kind, chunk_slice, mut out)?
+                } else {
+                    // For compressed chunks split across feed calls, validate the 1..5 byte
+                    // varint and wire bounds as soon as the first <= 9 payload bytes arrive so
+                    // oversized or forged chunks fail before buffering the remaining body.
+                    if dec.chunk_kind == CHUNK_COMPRESSED && !dec.payload_checked {
+                        let pre_target: u64 = std.num.min<u64>(dec.chunk_len, 9u64)
+                        if dec.payload.len() < pre_target {
+                            let pre_take: u64 = std.num.min<u64>(pre_target - dec.payload.len(), slen - ip)
+                            dec.payload.push_bytes(src[ip..ip + pre_take])
+                            ip += pre_take
+                        }
+                        if dec.payload.len() >= pre_target {
+                            let pview: [u8] = dec.payload.view_of()
+                            let _ = validate_compressed_chunk_header(
+                                pview[4u64..pview.len()], dec.chunk_len, dec.max_out - dec.written,
+                            )?
+                            dec.payload_checked = true
+                        } else {
+                            break
+                        }
+                    }
+                    let need: u64 = dec.chunk_len - dec.payload.len()
+                    let take: u64 = std.num.min<u64>(need, slen - ip)
+                    if take > 0u64 {
+                        dec.payload.push_bytes(src[ip..ip + take])
+                        ip += take
+                    }
+                    if dec.payload.len() == dec.chunk_len {
+                        let tmp_payload: Vec<u8> = std.mem.replace<Vec<u8>>(mut dec.payload, Vec.new<u8>())
+                        defer {
+                            tmp_payload.clear()
+                            dec.payload = move tmp_payload
+                        }
+                        dec.phase = .Header
+                        appended += dec.process_chunk(dec.chunk_kind, tmp_payload.view_of(), mut out)?
+                    }
+                }
+            },
+        }
+    }
+    appended
+}
+
+/// Verifies that the framed stream saw a valid stream identifier and ended on a clean chunk
+/// boundary, consuming the decoder.
+pub fn FrameDecoder.finish(move dec: FrameDecoder) fails { Error } {
+    if dec.failed { fail Error.Corrupt }
+    if !dec.saw_header { fail Error.Truncated }
+    if !(dec.phase is .Header) || dec.hdr_len != 0u64 { fail Error.Truncated }
+}

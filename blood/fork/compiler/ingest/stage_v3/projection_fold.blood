@@ -1,0 +1,666 @@
+/// Companion and synthetic projection folding, rebasing, and inline-marker updates.
+namespace blood.ingest;
+
+/// Move `row` up to `target_ns` when `target_ns` is a strict dot-separated prefix of `row.ns`,
+/// preserving `declared_join(row.ns, row.label)`.
+priv fn sv3_rebase_projection(mut row: ItemProjection, target_ns: str) {
+    if row.ns.len <= target_ns.len { return }
+    if target_ns == "" {
+        row.label = "${row.ns}.${row.label}"
+        row.ns = ""
+        return
+    }
+    if row.ns.starts_with(target_ns) && row.ns.byte(target_ns.len) == '.' {
+        let tail = row.ns[target_ns.len + 1u64..row.ns.len]
+        row.label = "${tail}.${row.label}"
+        row.ns = target_ns.clone()
+    }
+}
+
+/// Step `row` up one segment at a time while `row.ns` stays strictly inside `limit` and differs
+/// from `row.lexical` and `""`, and each enclosing segment resolves to a visible same-package
+/// companion-owner type. Clamps `limit` to each intermediate owner's own projected home so a stale
+/// descendant home can never walk past a deeper intermediate ancestor (and stops after stepping
+/// into an unhomed owner's binding namespace rather than crossing past it). Preserves
+/// `declared_join(row.ns, row.label)`.
+priv fn sv3_step_companion_projection(ix: NameIndex, pkgs: Vec<blood.PkgMeta>, site: FoldSite, owner_homes: Map<Lineage, str>, mut row: ItemProjection, stop_home: str) {
+    let limit = stop_home.clone()
+    while row.ns != limit && row.ns != row.lexical && row.ns != "" && sv3_is_strict_ns_prefix(limit, row.ns) {
+        let (next_ns, next_leaf) = ing_split_qualified(row.ns)
+        if next_ns.len >= row.ns.len { break }
+        let .Some(mid_lin) = sv3_owner_type_lineage(ix, pkgs, site, row.lexical, next_ns, next_leaf) else { break }
+        let .Some(mid_home) = sv3_lookup_owner_home(owner_homes, ix, mid_lin) else {
+            row.label = "${next_leaf}.${row.label}"
+            row.ns = next_ns
+            break
+        }
+        if sv3_is_strict_ns_prefix(limit, mid_home) { limit = mid_home }
+        if !sv3_is_strict_ns_prefix(limit, row.ns) { break }
+        row.label = "${next_leaf}.${row.label}"
+        row.ns = next_ns
+    }
+}
+
+/// Read-only index, package table, and overlay owner-home map shared by companion-fold helpers.
+@derive(Copy)
+priv struct FoldCtx {
+    ix: view NameIndex
+    pkgs: view Vec<blood.PkgMeta>
+    owner_homes: view Map<Lineage, str>
+}
+
+/// Pre-step origin used when re-stepping a non-direct companion projection.
+@derive(Copy)
+priv struct FoldStep {
+    site: view FoldSite
+    start_ns: view str
+    start_label: view str
+}
+
+/// Result of evaluating a companion projection's advance toward a shallower owner home.
+priv enum CompanionAdvance {
+    Keep
+    Direct
+    Stepped { ns: str, label: str }
+}
+
+/// Decide how a companion at `cur_ns` advances toward `stop_home`: returns `Keep` when pinned at
+/// `lexical`, when `stop_home` is not a strict dot-separated prefix of `cur_ns`, or when stepping
+/// cannot move strictly shallower; `Direct` when `direct` is true (inline or same-inline-claim,
+/// bypassing missing intermediate owners); or `Stepped` after stepping a fresh probe from `step`
+/// via `sv3_step_companion_projection` so repeated passes respect intermediate owner clamps.
+priv fn sv3_plan_companion_advance(
+    ctx: FoldCtx,
+    cur_ns: str,
+    lexical: str,
+    stop_home: str,
+    direct: bool,
+    step: Option<FoldStep>,
+) -> CompanionAdvance {
+    if cur_ns == lexical || !sv3_is_strict_ns_prefix(stop_home, cur_ns) { return .Keep }
+    if direct { return .Direct }
+    let .Some(s) = step else { return .Keep }
+    let probe = ItemProjection { ns: s.start_ns.to_owned(), label: s.start_label.to_owned(), lexical: lexical.clone() }
+    sv3_step_companion_projection(ctx.ix, ctx.pkgs, s.site, ctx.owner_homes, mut probe, stop_home)
+    if probe.ns.len >= cur_ns.len { return .Keep }
+    .Stepped { ns: probe.ns, label: probe.label }
+}
+
+priv fn sv3_apply_companion_advance(mut row: ItemProjection, stop_home: str, move adv: CompanionAdvance) -> bool {
+    match adv {
+        .Keep => false
+        .Direct => {
+            sv3_rebase_projection(mut row, stop_home)
+            true
+        }
+        .Stepped { ns, label } => {
+            row.ns = ns
+            row.label = label
+            true
+        }
+    }
+}
+
+/// Re-step a companion projection from its pre-step `(start_ns, start_label)` so repeated
+/// fixed-point passes cannot resume past an intermediate owner's home clamp established earlier.
+/// Updates `(row.ns, row.label)` and returns `true` only when `row.ns` strictly shrinks.
+priv fn sv3_restep_companion_projection(ix: NameIndex, pkgs: Vec<blood.PkgMeta>, site: FoldSite, owner_homes: Map<Lineage, str>, mut row: ItemProjection, start_ns: str, start_label: str, stop_home: str) -> bool {
+    let ctx = FoldCtx { ix, pkgs, owner_homes }
+    let step = FoldStep { site, start_ns, start_label }
+    let adv = sv3_plan_companion_advance(ctx, row.ns, row.lexical, stop_home, false, .Some(step))
+    sv3_apply_companion_advance(mut row, stop_home, move adv)
+}
+
+/// Resolve the immediate visible same-package companion-owner type of `ns` when `ns` differs from
+/// `lexical` and `""`, returning `(owner_ns, owner_leaf, owner_lin)`.
+priv fn sv3_fold_one_hop(ix: NameIndex, pkgs: Vec<blood.PkgMeta>, site: FoldSite, ns: str, lexical: str) -> Option<(str, str, Lineage)> {
+    if ns == lexical || ns == "" { return .None }
+    let (owner_ns, owner_leaf) = ing_split_qualified(ns)
+    match sv3_owner_type_lineage(ix, pkgs, site, lexical, owner_ns, owner_leaf) {
+        .Some(owner_lin) => .Some((owner_ns, owner_leaf, owner_lin))
+        .None => .None
+    }
+}
+
+priv fn sv3_lookup_owner_home(owner_homes: Map<Lineage, str>, ix: NameIndex, lin: Lineage) -> Option<str> {
+    match owner_homes.get_cloned(lin) {
+        .Some(h) => .Some(h)
+        .None => if ix.owner_homes.len() > 0 { ix.owner_homes.get_cloned(lin) } else { .None }
+    }
+}
+
+priv fn sv3_is_strict_ns_prefix(prefix: str, ns: str) -> bool {
+    prefix.len < ns.len && (prefix == "" || (ns.starts_with(prefix) && ns.byte(prefix.len) == '.'))
+}
+
+priv fn sv3_item_key_parts(key: BindKey) -> Option<(str, str)> {
+    if key is BindKey.Item { ns, name, .. } { .Some((ns.clone(), name.clone())) } else { .None }
+}
+
+priv fn sv3_set_opt_proj(mut slot: Option<ItemProjection>, move next_ns: str, move next_label: str) -> bool {
+    let .Some(row) = std.mem.replace<Option<ItemProjection>>(mut slot, .None) else { return false }
+    row.ns = next_ns
+    row.label = next_label
+    slot = .Some(move row)
+    true
+}
+
+priv fn sv3_record_folded_item(mut by_file: Map<u64, Map<u32, str>>, file_idx: u64, item_idx: u32, ns: str) {
+    let at = by_file.ensure(file_idx, Map.new<u32, str>())
+    by_file.with_value_mut<u64, Map<u32, str>>(at, |mut inner: Map<u32, str>| -> () { inner.insert(item_idx, ns.clone()) })
+}
+
+priv fn sv3_rebase_inline_markers(mut infos: Vec<M1FileInfo>, folded_by_file: Map<u64, Map<u32, str>>) {
+    for fi in 0..folded_by_file.len() {
+        let file_idx = folded_by_file.keys.get(fi)
+        if infos[file_idx].claims.len() == 0 { continue }
+        for di in 0..infos[file_idx].decls.len() {
+            let .Some(ci) = infos[file_idx].decls[di].claim else { continue }
+            let ClaimOwner.Inline { item } = infos[file_idx].claims[ci.to_u64()].owner else { continue }
+            let .Some(tns) = folded_by_file.values.get(fi).get_cloned(item) else { continue }
+            let .Some(row) = std.mem.replace<Option<ItemProjection>>(mut infos[file_idx].decls[di].projection, .None) else { continue }
+            if row.ns != row.lexical { sv3_rebase_projection(mut row, tns) }
+            infos[file_idx].decls[di].projection = .Some(move row)
+        }
+    }
+}
+
+/// Fold `(proj.ns, proj.label)` into its immediate visible same-package owner type's enclosing
+/// namespace, then continue hopping while each enclosing owner is visible and strictly inside both
+/// `owner_homes[immediate_owner]` (or unstaged `ix.owner_homes`) and `proj.lexical`. When the
+/// immediate owner's projected home is unknown, preserve only the single hop.
+priv fn sv3_fold_companion_with_homes(ix: NameIndex, pkgs: Vec<blood.PkgMeta>, site: FoldSite, proj: ItemProjection, owner_homes: Map<Lineage, str>) -> Option<(str, str)> {
+    let .Some((cur_ns, owner_leaf, owner_lin)) = sv3_fold_one_hop(ix, pkgs, site, proj.ns, proj.lexical) else { return .None }
+    let cur_label = "${owner_leaf}.${proj.label}"
+    let .Some(owner_home) = sv3_lookup_owner_home(owner_homes, ix, owner_lin) else { return .Some((cur_ns, cur_label)) }
+    let step = ItemProjection { ns: cur_ns, label: cur_label, lexical: proj.lexical.clone() }
+    sv3_step_companion_projection(ix, pkgs, site, owner_homes, mut step, owner_home)
+    .Some((step.ns, step.label))
+}
+
+/// Immediate owner and strictly shallower `stop_home` for an already-folded companion from `orig_ns`.
+priv struct RefoldTarget { owner_ns: str, owner_leaf: str, owner_lin: Lineage, stop_home: str }
+
+priv fn sv3_refold_target(ix: NameIndex, pkgs: Vec<blood.PkgMeta>, site: FoldSite, owner_homes: Map<Lineage, str>, orig_ns: str, proj_ns: str, lexical: str) -> Option<RefoldTarget> {
+    if proj_ns == orig_ns || proj_ns == lexical { return .None }
+    let (owner_ns, owner_leaf) = ing_split_qualified(orig_ns)
+    let .Some(owner_lin) = sv3_owner_type_lineage(ix, pkgs, site, lexical, owner_ns, owner_leaf) else { return .None }
+    let .Some(stop_home) = sv3_lookup_owner_home(owner_homes, ix, owner_lin) else { return .None }
+    if !sv3_is_strict_ns_prefix(stop_home, proj_ns) { return .None }
+    .Some(RefoldTarget { owner_ns, owner_leaf, owner_lin, stop_home })
+}
+
+/// Fold each explicitly qualified or root companion candidate's `(owner, leaf)` projection into
+/// its enclosing namespace while stopping at the immediate owner type's own projected home and at
+/// `proj.lexical`. Folds type owners shallowest-first so nested companions see their owner's final
+/// home, then folds non-type companions, and finally rebases inline `@derive` markers whose
+/// non-`fn` (`type_owner`) target folded (skipping markers pinned to their lexical namespace).
+priv fn sv3_fold_projections(
+    mut infos: Vec<M1FileInfo>,
+    ix: NameIndex,
+    pkgs: Vec<blood.PkgMeta>,
+    own_lins: Vec<Vec<Lineage>>,
+    need_homes: bool,
+) -> Map<Lineage, str> {
+    if ix.type_owners.len() == 0 { return Map.new<Lineage, str>() }
+    let has_cand = for info in infos {
+        if (for d in info.decls { if d.fold_companion { break true } } else { false }) { break true }
+    } else { false }
+    if !has_cand && !need_homes { return Map.new<Lineage, str>() }
+    let owner_homes: Map<Lineage, str> = Map.new()
+    let fold_types: Vec<(u64, u64, u64)> = []
+    for i in 0..infos.len() {
+        let lins = own_lins[i]
+        for j in 0..infos[i].decls.len() {
+            let d = infos[i].decls[j]
+            if !d.type_owner { continue }
+            let .Some(proj) = d.projection else { continue }
+            if d.fold_companion {
+                fold_types.push((sv3_dot_count(proj.ns), i, j))
+            } else {
+                let lin = sv3_decl_lineage(lins, d.item_idx)
+                if lin != zero_lineage() { owner_homes.insert(lin, proj.ns.clone()) }
+            }
+        }
+    }
+    if !has_cand { return owner_homes }
+    fold_types.sort_unstable()
+    let folded_by_file: Map<u64, Map<u32, str>> = Map.new()
+    for entry in fold_types {
+        let (_, i, j) = entry
+        let fold_to: Option<(str, str)> = match infos[i].decls[j].projection {
+            .Some(proj) => sv3_fold_companion_with_homes(ix, pkgs, sv3_fold_site(pkgs, infos[i].origin), proj, owner_homes)
+            .None => .None
+        }
+        let final_ns: Option<str> = match fold_to {
+            .Some((next_ns, next_label)) => {
+                let kept = next_ns.clone()
+                let item_idx = infos[i].decls[j].item_idx
+                if sv3_set_opt_proj(mut infos[i].decls[j].projection, move next_ns, move next_label) {
+                    sv3_record_folded_item(mut folded_by_file, i, item_idx, kept)
+                    .Some(kept)
+                } else { .None }
+            }
+            .None => match infos[i].decls[j].projection {
+                .Some(proj) => .Some(proj.ns.clone())
+                .None => .None
+            }
+        }
+        if final_ns is .Some(home) {
+            let lin = sv3_decl_lineage(own_lins[i], infos[i].decls[j].item_idx)
+            if lin != zero_lineage() { owner_homes.insert(lin, home) }
+        }
+    }
+    for info in mut infos {
+        let has_non_type = for j in 0..info.decls.len() {
+            if info.decls[j].fold_companion && !info.decls[j].type_owner { break true }
+        } else { false }
+        if !has_non_type { continue }
+        let site = sv3_fold_site(pkgs, info.origin)
+        for decl in mut info.decls {
+            if !decl.fold_companion || decl.type_owner { continue }
+            let fold_to: Option<(str, str)> = match decl.projection {
+                .Some(proj) => sv3_fold_companion_with_homes(ix, pkgs, site, proj, owner_homes)
+                .None => .None
+            }
+            if fold_to is .Some((next_ns, next_label)) {
+                let _ = sv3_set_opt_proj(mut decl.projection, move next_ns, move next_label)
+            }
+        }
+    }
+    if folded_by_file.len() > 0 { sv3_rebase_inline_markers(mut infos, folded_by_file) }
+    owner_homes
+}
+
+/// Fold dotted generated companion projections a single hop against the completed same-package
+/// owner index (including synthetic nominal outputs) using `sv3_fold_one_hop`.
+priv fn sv3_fold_synth_projections(mut synth: SynthPlan, infos: Vec<M1FileInfo>, ix: NameIndex, pkgs: Vec<blood.PkgMeta>) {
+    if ix.type_owners.len() == 0 || synth.companions.len() == 0 { return }
+    for comp in mut synth.companions {
+        if !comp.fold_companion { continue }
+        let u = comp.unit_idx
+        if u >= infos.len() { continue }
+        let site = sv3_fold_site(pkgs, infos[u].origin)
+        if sv3_fold_one_hop(ix, pkgs, site, comp.projection.ns, comp.projection.lexical) is .Some((next_ns, owner_leaf, _)) {
+            comp.projection.label = "${owner_leaf}.${comp.projection.label}"
+            comp.projection.ns = next_ns
+        }
+    }
+}
+
+/// Unedited companion-owner type (or verified same-file synthetic nominal companion) resolved
+/// from the sealed catalog/store during `checkout_edit` so qualified companions fold identically
+/// to a full stage.
+priv struct ExternalCompanionOwner {
+    key: BindKey
+    path: str
+    lineage: Lineage
+    home: str
+    file_only: bool
+    same_file: bool = false
+}
+
+/// Fold companion candidates against type owners declared inside `infos` itself and against
+/// unedited cross-file companion owners supplied in `ext_owners` for checkout rebinds
+/// (`checkout_bind` / `checkout_bind_indexed`). Local private type owners preserve
+/// `PrivOwner.file_only` (both already-projected local companions and explicitly qualified
+/// `fold_companion` rows refreshed after local and external owners are seeded), matching full
+/// staging so same-batch companions in a child namespace cannot fold onto a file-only owner.
+/// Unedited owners are seeded with their sealed projected homes so cross-file qualified companions
+/// fold identically to a full stage, while unresolved companions stay unfolded so the caller's
+/// `DefName` check still fails closed.
+fn sv3_fold_local_projections(
+    mut infos: Vec<M1FileInfo>,
+    pkgs: Vec<blood.PkgMeta>,
+    lineages: Vec<Vec<Lineage>>,
+    ext_owners: [ExternalCompanionOwner],
+) -> bool {
+    let has_cand = false
+    let has_owner = false
+    for info in infos {
+        for d in info.decls {
+            if d.fold_companion { has_cand = true }
+            if d.type_owner { has_owner = true }
+            if has_cand && has_owner { break }
+        }
+        if has_cand && has_owner { break }
+    }
+    if !has_cand || (!has_owner && ext_owners.len() == 0) { return true }
+    let local_ix = NameIndex { pkgs: pkgs.clone() }
+    let local_lins: Vec<Vec<Lineage>> = Vec.with_capacity<Vec<Lineage>>(infos.len())
+    for i in 0..infos.len() {
+        let lins: Vec<Lineage> = Vec.filled(infos[i].lin_count.to_u64(), zero_lineage())
+        let origin = infos[i].origin
+        let site = sv3_fold_site(pkgs, origin)
+        let pkg = pkg_id_of_path(local_ix.pkgs, site.file)
+        for j in 0..infos[i].decls.len() {
+            let d = infos[i].decls[j]
+            if !d.type_owner { continue }
+            let lin = if i < lineages.len() { sv3_decl_lineage(lineages[i], d.item_idx) } else { zero_lineage() }
+            if lin == zero_lineage() || local_ix.type_owners.contains(lin) { return false }
+            let before = local_ix.entries.keys.len()
+            seed_binding_cached(mut local_ix, d.key.clone(), lin, origin, site.trust, pkg, Option<u64>.None)
+            if local_ix.entries.keys.len() > before {
+                if d.key is BindKey.Item { scope: VisScope.Private { unit_path: pf }, ns, name } {
+                    if d.projection is .Some(proj) {
+                        if proj.ns != ns {
+                            let _ = ix_priv_set_file_only(mut local_ix, pkg, pf, ns, name, true)
+                        } else if d.fold_companion {
+                            sv3_set_priv_fold_lex(mut local_ix, d.key, proj.lexical)
+                        }
+                    }
+                }
+            }
+            let _ = local_ix.type_owners.insert(lin)
+            let pos = d.item_idx.to_u64()
+            if pos < lins.len() { lins[pos] = lin }
+        }
+        local_lins.push(move lins)
+    }
+    // Seed unedited cross-file owners after local owners so a freshly parsed local owner always
+    // wins when an edited owner was just added or changed in this batch.
+    for ext in ext_owners {
+        if ext.lineage == zero_lineage() || local_ix.type_owners.contains(ext.lineage) { continue }
+        if !ext.same_file && ext.file_only && ext.key is BindKey.Item { scope: VisScope.Private { .. }, .. } { continue }
+        let origin = sv3_origin(ext.path)
+        let site = sv3_fold_site(pkgs, origin)
+        let pkg = pkg_id_of_path(local_ix.pkgs, site.file)
+        if ext.key is BindKey.Item { scope: VisScope.Private { .. }, ns, name } {
+            if local_ix.privs.contains(NsShortKey { pkg, ns: ns.clone(), short: name.clone() }) { continue }
+        }
+        let before = local_ix.entries.keys.len()
+        seed_binding_cached(mut local_ix, ext.key.clone(), ext.lineage, origin, site.trust, pkg, Option<u64>.None)
+        if local_ix.entries.keys.len() > before {
+            if ext.same_file && ext.file_only {
+                if ext.key is BindKey.Item { scope: VisScope.Private { unit_path }, ns, name } {
+                    let _ = ix_priv_set_file_only(mut local_ix, pkg, unit_path, ns, name, true)
+                }
+            }
+            let _ = local_ix.type_owners.insert(ext.lineage)
+            local_ix.owner_homes.insert(ext.lineage, ext.home.clone())
+        }
+    }
+    if local_ix.priv_fold_lex.len() > 0 {
+        let flipped = Set.new<BindKey>()
+        sv3_refresh_priv_file_only(mut local_ix, pkgs, mut flipped)
+    }
+    let _ = sv3_fold_projections(mut infos, local_ix, pkgs, local_lins, false)
+    true
+}
+
+/// Mutable overlay and bookkeeping shared across one `sv3_rebase_synth_projections` run.
+priv struct ProjectionFoldState {
+    owner_homes: Map<Lineage, str>
+    parent_homes: Map<Lineage, (str, str)> = Map.new()
+    comp_homes: Map<Lineage, (str, str, Lineage)> = Map.new()
+    moved_comp_ns: Map<u64, str> = Map.new()
+    refolded_by_file: Map<u64, Map<u32, str>> = Map.new()
+    inline_primaries: Set<Lineage> = Set.new()
+}
+
+/// Continue folding a written `fold_companion` row whose first hop already succeeded when its
+/// immediate owner type now sits at a strictly shallower home (for example a synthetic nominal
+/// rebased after `sv3_fold_projections`). Returns `(orig_ns, new_ns)` when `row.ns` moved shallower.
+priv fn sv3_try_refold_written_row(mut infos: Vec<M1FileInfo>, i: u64, j: u64, ix: NameIndex, pkgs: Vec<blood.PkgMeta>, owner_homes: Map<Lineage, str>) -> Option<(str, str)> {
+    let (orig_ns, orig_name): (str, str) = match (infos[i].decls[j].key, infos[i].decls[j].projection) {
+        (BindKey.Item { ns, name, .. }, .Some(proj)) if proj.ns != ns && proj.ns != proj.lexical => (ns.clone(), name.clone())
+        _ => return .None
+    }
+    let site = sv3_fold_site(pkgs, infos[i].origin)
+    let .Some(row) = std.mem.replace<Option<ItemProjection>>(mut infos[i].decls[j].projection, .None) else { return .None }
+    let moved: Option<(str, str)> = match sv3_refold_target(ix, pkgs, site, owner_homes, orig_ns, row.ns, row.lexical) {
+        .Some(t) => if sv3_restep_companion_projection(
+            ix, pkgs, site, owner_homes, mut row, t.owner_ns, "${t.owner_leaf}.${orig_name}", t.stop_home,
+        ) { .Some((orig_ns, row.ns.clone())) } else { .None }
+        .None => .None
+    }
+    infos[i].decls[j].projection = .Some(move row)
+    moved
+}
+
+/// Revisit written foldable `type_owner` (and `comp_parents`) rows shallowest-first after synthetic
+/// nominal homes are recorded, updating `state.owner_homes`, `parent_homes`, and `refolded_by_file`.
+priv fn sv3_refold_written_types(mut infos: Vec<M1FileInfo>, own_lins: Vec<Vec<Lineage>>, ix: NameIndex, pkgs: Vec<blood.PkgMeta>, comp_parents: Set<Lineage>, mut state: ProjectionFoldState) {
+    let rows: Vec<(u64, u64, u64)> = []
+    for i in 0..infos.len() {
+        let lins = own_lins[i]
+        for j in 0..infos[i].decls.len() {
+            let d = infos[i].decls[j]
+            if !d.fold_companion { continue }
+            if !d.type_owner {
+                let lin = sv3_decl_lineage(lins, d.item_idx)
+                if lin == zero_lineage() || !comp_parents.contains(lin) { continue }
+            }
+            let .Some(proj) = d.projection else { continue }
+            let BindKey.Item { ns: orig_ns, .. } = d.key else { continue }
+            if proj.ns != orig_ns && proj.ns != proj.lexical { rows.push((sv3_dot_count(orig_ns), i, j)) }
+        }
+    }
+    if rows.len() == 0 { return }
+    rows.sort_unstable()
+    for entry in rows {
+        let (_, i, j) = entry
+        if sv3_try_refold_written_row(mut infos, i, j, ix, pkgs, state.owner_homes) is .Some((orig_ns, new_ns)) {
+            let is_type_owner = infos[i].decls[j].type_owner
+            let item_idx = infos[i].decls[j].item_idx
+            if is_type_owner { sv3_record_folded_item(mut state.refolded_by_file, i, item_idx, new_ns) }
+            let lin = sv3_decl_lineage(own_lins[i], item_idx)
+            if lin != zero_lineage() {
+                if is_type_owner { state.owner_homes.insert(lin, new_ns.clone()) }
+                state.parent_homes.insert(lin, (orig_ns, new_ns))
+            }
+        }
+    }
+}
+
+priv fn sv3_inline_owner_matches_bind(state: ProjectionFoldState, owner_lin: Lineage, primary_lin: Lineage, parent_lin: Lineage, proj_ns: str) -> bool {
+    if !state.inline_primaries.contains(primary_lin) { return false }
+    let owner_primary: Option<Lineage> = match state.comp_homes.get_view(owner_lin) {
+        .Some(ch) if proj_ns == ch.0 => .Some(ch.2)
+        _ => .None
+    }
+    let bind_parent: Option<Lineage> = match state.parent_homes.get_view(owner_lin) {
+        .Some(ph) if proj_ns == ph.0 => .Some(parent_lin)
+        _ => .None
+    }
+    sv3_same_inline_claim(owner_lin, bind_parent, primary_lin, owner_primary)
+}
+
+/// Continue folding a `fold_companion` synthetic companion whose first hop already succeeded in
+/// `sv3_fold_synth_projections` up to its immediate owner type's final home, using
+/// `sv3_plan_companion_advance` and `sv3_apply_companion_advance` (rebasing inline targets
+/// directly past missing local-companion prefixes, and stepping all others).
+priv fn sv3_finish_folded_synth_companion(mut synth: SynthPlan, k: u64, orig_ns: str, orig_name: str, infos: Vec<M1FileInfo>, ix: NameIndex, pkgs: Vec<blood.PkgMeta>, state: ProjectionFoldState) {
+    let proj_ns = synth.companions[k].projection.ns
+    let lexical = synth.companions[k].projection.lexical
+    let u = synth.companions[k].unit_idx
+    if proj_ns == orig_ns || proj_ns == lexical || u >= infos.len() { return }
+    let site = sv3_fold_site(pkgs, infos[u].origin)
+    let .Some(t) = sv3_refold_target(ix, pkgs, site, state.owner_homes, orig_ns, proj_ns, lexical) else { return }
+    let direct = sv3_inline_owner_matches_bind(state, t.owner_lin, synth.companions[k].primary_lin, synth.companions[k].parent_lin, proj_ns)
+    let adv = {
+        let start_label = if direct { "" } else { "${t.owner_leaf}.${orig_name}" }
+        let ctx = FoldCtx { ix, pkgs, owner_homes: state.owner_homes }
+        let step = FoldStep { site, start_ns: t.owner_ns, start_label }
+        sv3_plan_companion_advance(ctx, proj_ns, lexical, t.stop_home, direct, .Some(step))
+    }
+    let _ = sv3_apply_companion_advance(mut synth.companions[k].projection, t.stop_home, move adv)
+}
+
+/// One fixed-point pass over non-`fold_companion` synthetic companions; returns `true` when any
+/// synthetic nominal moved shallower.
+priv fn sv3_rebase_plain_companions(mut synth: SynthPlan, infos: Vec<M1FileInfo>, ix: NameIndex, pkgs: Vec<blood.PkgMeta>, first_pass: bool, mut state: ProjectionFoldState) -> bool {
+    let synth_nom_moved = false
+    for k in 0..synth.companions.len() {
+        if synth.companions[k].fold_companion { continue }
+        let is_nom = sv3_is_nominal_out(synth.companions[k].kind)
+        let parent_lin = synth.companions[k].parent_lin
+        let primary_lin = synth.companions[k].primary_lin
+        let is_inline = state.inline_primaries.contains(primary_lin)
+        let target_info: Option<(str, str)> = match state.parent_homes.get_cloned(parent_lin) {
+            .Some(p) => .Some(p)
+            .None if !is_inline => match sv3_lookup_owner_home(state.owner_homes, ix, parent_lin) {
+                .Some(h) if sv3_is_strict_ns_prefix(h, synth.companions[k].projection.ns) =>
+                    .Some((synth.companions[k].projection.ns.clone(), h))
+                _ => .None
+            }
+            .None => .None
+        }
+        if target_info is .Some((bind_ns, proj_ns)) {
+            let expected = state.moved_comp_ns.get_cloned(k) ?? bind_ns.clone()
+            if synth.companions[k].projection.ns == expected && synth.companions[k].projection.ns != synth.companions[k].projection.lexical {
+                let before_len = synth.companions[k].projection.ns.len
+                let adv = {
+                    let cur_ns = synth.companions[k].projection.ns
+                    let lexical = synth.companions[k].projection.lexical
+                    let u = synth.companions[k].unit_idx
+                    let step_owned: Option<(FoldSite, str, str)> = if !is_inline && sv3_is_strict_ns_prefix(proj_ns, cur_ns) && u < infos.len() {
+                        match sv3_item_key_parts(synth.companions[k].key) {
+                            .Some((orig_ns, orig_name)) => .Some((sv3_fold_site(pkgs, infos[u].origin), orig_ns, orig_name))
+                            .None => .None
+                        }
+                    } else { .None }
+                    let ctx = FoldCtx { ix, pkgs, owner_homes: state.owner_homes }
+                    match step_owned {
+                        .Some((site, orig_ns, orig_name)) => sv3_plan_companion_advance(
+                            ctx, cur_ns, lexical, proj_ns, is_inline,
+                            .Some(FoldStep { site, start_ns: orig_ns, start_label: orig_name }),
+                        )
+                        .None => sv3_plan_companion_advance(ctx, cur_ns, lexical, proj_ns, is_inline, .None)
+                    }
+                }
+                let _ = sv3_apply_companion_advance(mut synth.companions[k].projection, proj_ns, move adv)
+                if synth.companions[k].projection.ns.len < before_len {
+                    let after = synth.companions[k].projection.ns.clone()
+                    state.moved_comp_ns.insert(k, after.clone())
+                    if is_nom {
+                        let lin = synth.companions[k].lineage
+                        let orig_bind = match state.comp_homes.get_cloned(lin) {
+                            .Some((ob, _, _)) => ob
+                            .None => move bind_ns
+                        }
+                        state.comp_homes.insert(lin, (orig_bind, after.clone(), primary_lin))
+                        state.owner_homes.insert(lin, after)
+                        synth_nom_moved = true
+                    }
+                }
+            }
+        }
+        if is_nom && first_pass && state.moved_comp_ns.get_view(k) is .None {
+            state.owner_homes.insert(synth.companions[k].lineage, synth.companions[k].projection.ns.clone())
+        }
+    }
+    synth_nom_moved
+}
+
+/// One fixed-point pass over folded synthetic nominals shallowest-first; returns `true` when any changed home.
+priv fn sv3_finish_folded_noms(mut synth: SynthPlan, folded_noms: Vec<(u64, u64)>, infos: Vec<M1FileInfo>, ix: NameIndex, pkgs: Vec<blood.PkgMeta>, first_pass: bool, mut state: ProjectionFoldState) -> bool {
+    let folded_nom_moved = false
+    for entry in folded_noms {
+        let k = entry.1
+        let .Some((orig_ns, orig_name)) = sv3_item_key_parts(synth.companions[k].key) else { continue }
+        sv3_finish_folded_synth_companion(mut synth, k, orig_ns, orig_name, infos, ix, pkgs, state)
+        let after = synth.companions[k].projection.ns.clone()
+        let lin = synth.companions[k].lineage
+        if after != orig_ns {
+            if state.moved_comp_ns.get_view(k) is .Some(prev) && prev == after { continue }
+            let primary_lin = synth.companions[k].primary_lin
+            state.moved_comp_ns.insert(k, after.clone())
+            state.comp_homes.insert(lin, (orig_ns.clone(), after.clone(), primary_lin))
+            state.parent_homes.insert(lin, (orig_ns, after.clone()))
+            state.owner_homes.insert(lin, after)
+            folded_nom_moved = true
+        } else if first_pass && state.moved_comp_ns.get_view(k) is .None {
+            state.owner_homes.insert(lin, after)
+        }
+    }
+    folded_nom_moved
+}
+
+/// Rebase synthetic bundle-expanded claims, named derive outputs, and forwarded derives toward
+/// their target's final projected home namespace, revisiting written companions of moved synthetic
+/// nominals until nominal homes stabilize. Inline claims (and their bundle expansions) inherit
+/// their target's home directly when not pinned to `lexical`; explicit projected derives step
+/// segment-by-segment via `sv3_step_companion_projection` so they stop at their own `lexical`
+/// namespace, target home, and visibility/package boundaries. Dotted `fn` outputs whose single hop
+/// succeeded in `sv3_fold_synth_projections` then finish folding up to their immediate owner
+/// type's final home (including inline `fn {T}.x` targeting a local companion directly).
+priv fn sv3_rebase_synth_projections(
+    mut synth: SynthPlan,
+    mut infos: Vec<M1FileInfo>,
+    own_lins: Vec<Vec<Lineage>>,
+    ix: NameIndex,
+    pkgs: Vec<blood.PkgMeta>,
+    mut owner_homes: Map<Lineage, str>,
+) {
+    if synth.expanded.len() == 0 && synth.companions.len() == 0 && synth.forwards.len() == 0 { return }
+    let comp_primaries: Set<Lineage> = Set.new()
+    let comp_parents: Set<Lineage> = Set.new()
+    let folded_noms: Vec<(u64, u64)> = []
+    for k in 0..synth.companions.len() {
+        let comp = synth.companions[k]
+        let _ = comp_primaries.insert(comp.primary_lin)
+        let _ = comp_parents.insert(comp.parent_lin)
+        if comp.fold_companion && sv3_is_nominal_out(comp.kind) && comp.key is BindKey.Item { ns, .. } {
+            folded_noms.push((sv3_dot_count(ns), k))
+        }
+    }
+    folded_noms.sort_unstable()
+    let inline_claims = sv3_collect_inline_claims(infos, own_lins, synth, comp_primaries, true)
+    let parent_homes: Map<Lineage, (str, str)> = Map.new()
+    for i in 0..infos.len() {
+        let lins = own_lins[i]
+        for d in infos[i].decls {
+            let lin = sv3_decl_lineage(lins, d.item_idx)
+            if lin == zero_lineage() || (!d.type_owner && !comp_parents.contains(lin)) { continue }
+            let .Some(proj) = d.projection else { continue }
+            let BindKey.Item { ns: bind_ns, .. } = d.key else { continue }
+            if proj.ns != bind_ns { parent_homes.insert(lin, (bind_ns.clone(), proj.ns.clone())) }
+        }
+    }
+    let state = ProjectionFoldState {
+        owner_homes: std.mem.replace<Map<Lineage, str>>(mut owner_homes, Map.new<Lineage, str>()),
+        parent_homes,
+        inline_primaries: inline_claims.primaries,
+    }
+    let any_synth_nom_moved = false
+    let first_pass = true
+    loop {
+        let plain_moved = sv3_rebase_plain_companions(mut synth, infos, ix, pkgs, first_pass, mut state)
+        let folded_moved = sv3_finish_folded_noms(mut synth, folded_noms, infos, ix, pkgs, first_pass, mut state)
+        first_pass = false
+        if !plain_moved && !folded_moved { break }
+        any_synth_nom_moved = true
+        sv3_refold_written_types(mut infos, own_lins, ix, pkgs, comp_parents, mut state)
+    }
+    if any_synth_nom_moved {
+        for i in 0..infos.len() {
+            for j in 0..infos[i].decls.len() {
+                if !infos[i].decls[j].fold_companion || infos[i].decls[j].type_owner { continue }
+                let _ = sv3_try_refold_written_row(mut infos, i, j, ix, pkgs, state.owner_homes)
+            }
+        }
+    }
+    if state.refolded_by_file.len() > 0 { sv3_rebase_inline_markers(mut infos, state.refolded_by_file) }
+    for ex in mut synth.expanded {
+        let .Some(plin) = inline_claims.source_parent.get_cloned(ex.source_lin) else { continue }
+        let .Some(home) = state.parent_homes.get_view(plin) else { continue }
+        if ex.projection.ns == home.0 && ex.projection.ns != ex.projection.lexical {
+            sv3_rebase_projection(mut ex.projection, home.1)
+        }
+    }
+    for k in 0..synth.companions.len() {
+        if !synth.companions[k].fold_companion || sv3_is_nominal_out(synth.companions[k].kind) { continue }
+        let .Some((orig_ns, orig_name)) = sv3_item_key_parts(synth.companions[k].key) else { continue }
+        sv3_finish_folded_synth_companion(mut synth, k, orig_ns, orig_name, infos, ix, pkgs, state)
+    }
+    if state.comp_homes.len() > 0 {
+        for fwd in mut synth.forwards {
+            let .Some(home) = state.comp_homes.get_view(fwd.comp_lin) else { continue }
+            if fwd.projection.ns == home.0 && fwd.projection.ns != fwd.projection.lexical {
+                sv3_rebase_projection(mut fwd.projection, home.1)
+            }
+        }
+    }
+    owner_homes = move state.owner_homes
+}

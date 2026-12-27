@@ -1,0 +1,940 @@
+/// `SystemProcess.kill` (`win_kill`), process/pipe state types, named-pipe and
+/// handle setup, and `STARTUPINFOEXW` child spawning for `win_process.blood`.
+namespace std;
+
+// ---------------------------------------------------------------------------
+// SystemProcess.kill on Windows
+// ---------------------------------------------------------------------------
+
+/// Map a Win32 `OpenProcess` failure code to a POSIX errno, failing closed (`EIO`) on
+/// indeterminate errors so callers never mistake resource/handle failures for `ESRCH`.
+priv fn win_kill_open_errno(err: u32) -> i32 {
+    if err == WINP_ERROR_ACCESS_DENIED {
+        std.os.EPERM
+    } else if err == WINP_ERROR_INVALID_PARAMETER {
+        std.os.ESRCH
+    } else {
+        std.os.EIO
+    }
+}
+
+/// Access rights held on a process handle opened for `win_kill(pid, sig)` (`sig != 0`).
+@derive(Copy)
+priv enum WinKillAccess {
+    TerminateAndSync,
+    TerminateOnly,
+}
+
+/// Opens a target process with `PROCESS_TERMINATE | SYNCHRONIZE` via `open` so a subsequent
+/// `ERROR_ACCESS_DENIED` from `TerminateProcess` can probe the same pinned handle without a
+/// PID-reuse race. Falls back to `PROCESS_TERMINATE` alone on `ERROR_ACCESS_DENIED` so targets
+/// whose DACL grants only `PROCESS_TERMINATE` remain terminable.
+priv fn win_kill_open_for_terminate(
+    open: u32 -> Result<u64, u32>,
+) -> (u64, WinKillAccess) fails { std.os.Errno } {
+    match open(WINP_PROCESS_TERMINATE | WINP_SYNCHRONIZE) {
+        .Ok(h) => (h, .TerminateAndSync),
+        .Err(err) if err == WINP_ERROR_ACCESS_DENIED => match open(WINP_PROCESS_TERMINATE) {
+            .Ok(h) => (h, .TerminateOnly),
+            .Err(fallback_err) => {
+                fail std.os.Errno { code: win_kill_open_errno(fallback_err) }
+            },
+        },
+        .Err(err) => fail std.os.Errno { code: win_kill_open_errno(err) },
+    }
+}
+
+/// Map a Win32 `TerminateProcess` failure code on an already-opened handle. When `err` is
+/// `ERROR_ACCESS_DENIED` and `waited` is a `WaitForSingleObject(h, 0)` probe returning
+/// `WAIT_OBJECT_0`, the target had already exited while another handle kept its PID alive, so
+/// report `ESRCH` to match `win_kill(pid, 0)`. Otherwise keep `EPERM` on `ERROR_ACCESS_DENIED`
+/// (unprobed, `WAIT_TIMEOUT` while still live or during in-flight `STATUS_PROCESS_IS_TERMINATING`
+/// teardown before the last thread exits, or an indeterminate probe such as `WAIT_FAILED` after a
+/// callback stripped `SYNCHRONIZE`) and fail closed with `EIO` for all other codes.
+priv fn win_kill_terminate_errno(err: u32, waited: Option<u32>) -> i32 {
+    if err != WINP_ERROR_ACCESS_DENIED {
+        return std.os.EIO
+    }
+    if waited is .Some(code) && win_kill_wait_errno(code) == .Some(std.os.ESRCH) {
+        std.os.ESRCH
+    } else {
+        std.os.EPERM
+    }
+}
+
+/// Classify a `WaitForSingleObject(h, 0)` probe for `win_kill`: `WAIT_TIMEOUT` means live
+/// (`None`), `WAIT_OBJECT_0` means confirmed exited (`Some(ESRCH)`), and `WAIT_FAILED` or any
+/// other indeterminate result fails closed (`Some(EIO)`).
+priv fn win_kill_wait_errno(waited: u32) -> Option<i32> {
+    if waited == WINP_WAIT_TIMEOUT {
+        .None
+    } else if waited == WINP_WAIT_OBJECT_0 {
+        .Some(std.os.ESRCH)
+    } else {
+        .Some(std.os.EIO)
+    }
+}
+
+priv fn win_kill(pid: u64, sig: i32) fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    if pid == 0u64 || pid > std.sys.PID_MAX {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let pid32: u32 = pid.to_u32()
+    if sig == 0 {
+        // Use SYNCHRONIZE + WaitForSingleObject(h, 0) == WAIT_TIMEOUT so a real exit code of
+        // 259 (STILL_ACTIVE) can never misreport a dead process as alive.
+        let h: u64 = winp_open_process(WINP_SYNCHRONIZE, pid32)
+        if h == 0u64 {
+            fail std.os.Errno { code: win_kill_open_errno(winp_get_last_error()) }
+        }
+        let waited: u32 = winp_wait_single(h, 0u32)
+        winp_close_handle(h)
+        if win_kill_wait_errno(waited) is .Some(code) {
+            fail std.os.Errno { code }
+        }
+    } else {
+        let .Some(term_code) = win_kill_exit_code(sig) else {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        let (h, access) = win_kill_open_for_terminate({ desired =>
+            let raw = winp_open_process(desired, pid32)
+            if raw != 0 { .Ok(raw) } else { .Err(winp_get_last_error()) }
+        })?
+        let ok: i32 = winp_terminate_process(h, term_code)
+        let err: u32 = if ok == 0 { winp_get_last_error() } else { 0 }
+        let waited: Option<u32> = if ok == 0
+            && err == WINP_ERROR_ACCESS_DENIED
+            && (access is .TerminateAndSync)
+        {
+            .Some(winp_wait_single(h, 0))
+        } else {
+            .None
+        }
+        winp_close_handle(h)
+        if ok == 0 {
+            fail std.os.Errno { code: win_kill_terminate_errno(err, waited) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Named pipes, files (`NUL`, `Stream.File`), and `STARTUPINFOEXW` spawn
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum WinPipeDir {
+    ParentRead,
+    ParentWrite,
+}
+
+@derive(Copy)
+priv enum WinGroupMode {
+    Ungrouped,
+    KillTree,
+    Detached,
+}
+
+@derive(Copy)
+priv enum WinConsoleMode {
+    DetachedNoWindow,
+    InheritConsole,
+}
+
+@derive(Copy)
+priv enum WinStdinMode {
+    Null,
+    Inherit,
+    Pipe { handle: u64 },
+}
+
+priv fn win_console_for(stdin_inherit: bool, stdout: std.sys.Stream, stderr: std.sys.Stream) -> WinConsoleMode {
+    let out_inh: bool = stdout is std.sys.Stream.Inherit
+    let err_inh: bool = stderr is std.sys.Stream.Inherit
+    if stdin_inherit || out_inh || err_inh {
+        WinConsoleMode.InheritConsole
+    } else {
+        WinConsoleMode.DetachedNoWindow
+    }
+}
+
+priv fn win_open_output_mode(append: bool) -> (u32, u32) {
+    if append {
+        (WINP_FILE_APPEND_DATA | WINP_SYNCHRONIZE, WINP_OPEN_ALWAYS)
+    } else {
+        (WINP_GENERIC_WRITE, WINP_OPEN_ALWAYS)
+    }
+}
+
+priv fn win_creation_flags(kept_count: u64, is_detached: bool, console: WinConsoleMode) -> u32 {
+    let flags: u32 = WINP_CREATE_SUSPENDED | WINP_CREATE_UNICODE_ENVIRONMENT
+    if kept_count > 0u64 {
+        flags |= WINP_EXTENDED_STARTUPINFO_PRESENT
+    }
+    if is_detached {
+        // `DETACHED_PROCESS` and `CREATE_NO_WINDOW` are mutually exclusive in `CreateProcessW`.
+        flags |= WINP_DETACHED_PROCESS | WINP_CREATE_NEW_PROCESS_GROUP
+    } else if console is WinConsoleMode.DetachedNoWindow {
+        flags |= WINP_CREATE_NO_WINDOW
+    }
+    flags
+}
+
+/// One parent-side overlapped read pipe. `block` is a pinned `cell_alloc` allocation of
+/// `WINP_OV_BYTES + READ_CHUNK` bytes (`OVERLAPPED` at `0..32`, read buffer at `32..`).
+/// Invariant: `block` is never freed while `in_flight` is `true` (its handle may be closed after
+/// bounded cancellation fails, leaving `block` intentionally leaked until the process exits).
+@derive(Copy)
+priv struct WinReadPipe {
+    handle: u64,
+    block: u64,
+    in_flight: bool,
+    closed_eof: bool,
+}
+
+priv fn winp_read_pipe_empty() -> WinReadPipe {
+    WinReadPipe { handle: 0u64, block: 0u64, in_flight: false, closed_eof: true }
+}
+
+/// One parent-side overlapped write pipe (`PipeChild` stdin).
+@derive(Copy)
+priv struct WinWritePipe {
+    handle: u64,
+    block: u64,
+    cap: u64,
+    in_flight: bool,
+}
+
+priv fn winp_write_pipe_empty() -> WinWritePipe {
+    WinWritePipe { handle: 0u64, block: 0u64, cap: 0u64, in_flight: false }
+}
+
+/// Live Win32 child state owned by `win_run_child`, `WinBatchSlot`, or `WinPipeChild`.
+@derive(Copy)
+priv struct WinChild {
+    h_process: u64,
+    h_job: u64,
+    job_iocp_attached: bool,
+    pid: u32,
+    out_pipe: WinReadPipe,
+    err_pipe: WinReadPipe,
+    budget: std.sys.RunBudget,
+    spent: bool,
+    grouped: bool,
+    process_exited: bool,
+    priv exit_pending: bool,
+    reaped: bool,
+    exit: std.sys.Exit,
+}
+
+priv fn winp_child_empty() -> WinChild {
+    WinChild {
+        h_process: 0u64,
+        h_job: 0u64,
+        job_iocp_attached: false,
+        pid: 0u32,
+        out_pipe: winp_read_pipe_empty(),
+        err_pipe: winp_read_pipe_empty(),
+        budget: std.sys.RunBudget { started: 0u64, limit_ns: 0u64 },
+        spent: false,
+        grouped: false,
+        process_exited: false,
+        exit_pending: false,
+        reaped: false,
+        exit: std.sys.Exit.Unknown,
+    }
+}
+
+/// Per-instance Win32 state embedded inside `std.sys.PipeChild` (zeroed on POSIX).
+@derive(Copy)
+priv struct WinPipeChild {
+    iocp: u64,
+    entries_ptr: u64,
+    child: WinChild,
+    stdin_pipe: WinWritePipe,
+    active: bool,
+}
+
+priv fn win_pipe_child_empty() -> WinPipeChild {
+    WinPipeChild {
+        iocp: 0u64,
+        entries_ptr: 0u64,
+        child: winp_child_empty(),
+        stdin_pipe: winp_write_pipe_empty(),
+        active: false,
+    }
+}
+
+/// Per-instance Win32 state embedded inside `std.sys.ReadPipeChild` (zeroed on POSIX).
+@derive(Copy)
+priv struct WinReadPipeChild {
+    iocp: u64,
+    entries_ptr: u64,
+    child: WinChild,
+    active: bool,
+    pending_err: u32,
+}
+
+priv fn win_read_pipe_child_empty() -> WinReadPipeChild {
+    WinReadPipeChild {
+        iocp: 0u64,
+        entries_ptr: 0u64,
+        child: winp_child_empty(),
+        active: false,
+        pending_err: 0u32,
+    }
+}
+
+/// Draws 128 bits of cryptographic entropy via `BCryptGenRandom` (`win_random_u64` in
+/// `std/sys/pal/win/host.blood`), avoiding any shared `RtRoot` counter and preventing
+/// pipe-squatting DoS on `\\.\pipe\LOCAL\blood-<pid>-<random_hex>`. Propagates RNG
+/// failures instead of falling back to predictable output.
+priv fn winp_pipe_name_u16() -> Vec<u16> fails { std.os.Errno } {
+    let pid: u32 = std.os.current_pid()
+    let r0: u64 = win_random_u64()?
+    let r1: u64 = win_random_u64()?
+    let name: str = "\\\\.\\pipe\\LOCAL\\blood-"
+    name.push_u64(pid.to_u64())
+    name.push("-")
+    std.text.push_hex_u64(mut name, r0, 16u64)
+    std.text.push_hex_u64(mut name, r1, 16u64)
+    std.sys.utf8_to_utf16_nul(name)
+}
+
+/// Builds a 24-byte `SECURITY_ATTRIBUTES` struct in a pinned allocation (`bInheritHandle = 1`).
+priv fn winp_alloc_inherit_sa() -> u64 fails { std.sys.IoError } {
+    let sa: u64 = winp_alloc_zeroed(WINP_SA_SIZE)?
+    winp_store_u32_le(sa, WINP_SA_OFF_LEN, WINP_SA_SIZE.to_u32())
+    winp_store_u32_le(sa, WINP_SA_OFF_INHERIT, 1u32)
+    sa
+}
+
+/// Creates one unique local named pipe: parent end is overlapped (`FILE_FLAG_OVERLAPPED`) and
+/// bound to `iocp` under `key`; child end is synchronous and inheritable with attribute access
+/// (`FILE_READ_ATTRIBUTES` on write ends, `FILE_WRITE_ATTRIBUTES` on read ends).
+priv fn winp_make_pipe_pair(
+    dir: WinPipeDir,
+    iocp: u64,
+    key: u64,
+    program: str,
+) -> (u64, u64) fails { std.sys.IoError } {
+    let open_mode: u32 = match dir {
+        WinPipeDir.ParentRead => WINP_PIPE_ACCESS_INBOUND | WINP_FILE_FLAG_FIRST_PIPE_INSTANCE | WINP_FILE_FLAG_OVERLAPPED,
+        WinPipeDir.ParentWrite => WINP_PIPE_ACCESS_OUTBOUND | WINP_FILE_FLAG_FIRST_PIPE_INSTANCE | WINP_FILE_FLAG_OVERLAPPED,
+    }
+    let child_access: u32 = match dir {
+        WinPipeDir.ParentRead => WINP_GENERIC_WRITE | WINP_FILE_READ_ATTRIBUTES,
+        WinPipeDir.ParentWrite => WINP_GENERIC_READ | WINP_FILE_WRITE_ATTRIBUTES,
+    }
+    let sa_inherit: u64 = winp_alloc_inherit_sa()?
+    let attempt: u64 = 0u64
+    let res: Result<(u64, u64), std.sys.IoError> = loop {
+        let name_u16: Vec<u16> = try {
+            winp_pipe_name_u16()?
+        } catch {
+            std.os.Errno { code } => break Result.Err(std.sys.io_of(code, program)),
+        }
+        let name_ptr: u64 = winp_slice_u16_ptr(name_u16.view_of())
+        let parent_h: u64 = winp_create_named_pipe(name_ptr, open_mode)
+        let parent_err: u32 = if parent_h == WINP_INVALID_HANDLE || parent_h == 0u64 { winp_get_last_error() } else { 0u32 }
+        let _keep1: u64 = name_u16.len()
+        if parent_h == WINP_INVALID_HANDLE || parent_h == 0u64 {
+            if (parent_err == WINP_ERROR_ACCESS_DENIED || parent_err == WINP_ERROR_PIPE_BUSY) && attempt < 32u64 {
+                attempt += 1u64
+                continue
+            }
+            break Result.Err(std.sys.win_error_to_io(parent_err, program))
+        }
+        let bound: u64 = winp_create_iocp(parent_h, iocp, key)
+        if bound == 0u64 {
+            let err: u32 = winp_get_last_error()
+            winp_close_handle(parent_h)
+            break Result.Err(std.sys.win_error_to_io(err, program))
+        }
+        let child_h: u64 = winp_create_file(
+            name_ptr,
+            child_access,
+            0u32,
+            sa_inherit,
+            WINP_OPEN_EXISTING,
+            WINP_FILE_ATTRIBUTE_NORMAL,
+        )
+        let child_err: u32 = if child_h == WINP_INVALID_HANDLE || child_h == 0u64 { winp_get_last_error() } else { 0u32 }
+        let _keep2: u64 = name_u16.len()
+        if child_h == WINP_INVALID_HANDLE || child_h == 0u64 {
+            winp_close_handle(parent_h)
+            break Result.Err(std.sys.win_error_to_io(child_err, program))
+        }
+        break Result.Ok((parent_h, child_h))
+    }
+    std.rt.cell_free(sa_inherit)
+    match res {
+        .Ok(pair) => pair,
+        .Err(e) => fail e,
+    }
+}
+
+/// Opens `NUL` as an inheritable handle with `access` (`GENERIC_READ` or `GENERIC_WRITE`).
+priv fn winp_open_nul(access: u32, program: str) -> u64 fails { std.sys.IoError } {
+    let sa: u64 = winp_alloc_inherit_sa()?
+    let nul_u16: Vec<u16> = std.sys.utf8_to_utf16_nul("\\\\.\\NUL")
+    let h: u64 = winp_create_file(
+        winp_slice_u16_ptr(nul_u16.view_of()),
+        access,
+        WINP_FILE_SHARE_READ | WINP_FILE_SHARE_WRITE,
+        sa,
+        WINP_OPEN_EXISTING,
+        WINP_FILE_ATTRIBUTE_NORMAL,
+    )
+    // Capture GetLastError BEFORE cell_free so heap cleanup cannot clobber thread error state!
+    let err: u32 = if h == WINP_INVALID_HANDLE || h == 0u64 { winp_get_last_error() } else { 0u32 }
+    let _keep: u64 = nul_u16.len()
+    std.rt.cell_free(sa)
+    if h == WINP_INVALID_HANDLE || h == 0u64 {
+        fail std.sys.win_error_to_io(err, program)
+    }
+    h
+}
+
+/// Encodes a `Stream.File` path after rejecting embedded NULs and non-verbatim trailing-dot,
+/// space, and stream-colon aliases with `IoKind.Invalid`.
+priv fn winp_stream_wide_path(path: str) -> Vec<u16> fails { std.sys.IoError } {
+    win_require_literal_path(path) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    std.sys.to_win32_wide_path(path)
+}
+
+/// Non-truncating probe matching POSIX `check_stream`: verifies `Stream.File` can be opened
+/// for writing without truncating existing contents, non-inheritable.
+priv fn winp_check_stream(s: std.sys.Stream) fails { std.sys.IoError } {
+    match s {
+        std.sys.Stream.File { path, append } => {
+            let (access, _): (u32, u32) = win_open_output_mode(append)
+            let wpath = winp_stream_wide_path(path)?
+            let h: u64 = winp_create_file(
+                winp_slice_u16_ptr(wpath.view_of()),
+                access,
+                WINP_FILE_SHARE_READ | WINP_FILE_SHARE_WRITE | WINP_FILE_SHARE_DELETE,
+                0u64,
+                WINP_OPEN_ALWAYS,
+                WINP_FILE_ATTRIBUTE_NORMAL,
+            )
+            let err: u32 = if h == WINP_INVALID_HANDLE || h == 0u64 { winp_get_last_error() } else { 0u32 }
+            let _keep: u64 = wpath.len()
+            if h == WINP_INVALID_HANDLE || h == 0u64 {
+                fail std.sys.win_error_to_io(err, path)
+            }
+            winp_close_handle(h)
+        },
+        _ => (),
+    }
+}
+
+/// Opens a `Stream.File` path for child stdout/stderr with `OPEN_ALWAYS` (inheritable, without
+/// truncating, so existing hidden/system files succeed and keep their attributes; callers truncate
+/// non-append disk handles via `winp_truncate_output_file` once spawn setup succeeds).
+priv fn winp_open_output_file(path: str, append: bool) -> u64 fails { std.sys.IoError } {
+    let (access, disp): (u32, u32) = win_open_output_mode(append)
+    let wpath = winp_stream_wide_path(path)?
+    let sa: u64 = winp_alloc_inherit_sa()?
+    let h: u64 = winp_create_file(
+        winp_slice_u16_ptr(wpath.view_of()),
+        access,
+        WINP_FILE_SHARE_READ | WINP_FILE_SHARE_WRITE | WINP_FILE_SHARE_DELETE,
+        sa,
+        disp,
+        WINP_FILE_ATTRIBUTE_NORMAL,
+    )
+    // Capture GetLastError BEFORE cell_free!
+    let err: u32 = if h == WINP_INVALID_HANDLE || h == 0u64 { winp_get_last_error() } else { 0u32 }
+    let _keep: u64 = wpath.len()
+    std.rt.cell_free(sa)
+    if h == WINP_INVALID_HANDLE || h == 0u64 {
+        fail std.sys.win_error_to_io(err, path)
+    }
+    h
+}
+
+/// Clears `HANDLE_FLAG_INHERIT` on a retained parent handle after `CreateProcessW` has already
+/// duplicated it into the suspended child, avoiding accidental inheritance by unrelated callers.
+priv fn winp_clear_inherit(h: u64) {
+    if std.os.target() is .Windows {
+        if h != 0 && h != WINP_INVALID_HANDLE {
+            let _ = provide { std.rt.WinKernelSys } {
+                std.rt.WinKernelSys.set_handle_information(h, WINP_HANDLE_FLAG_INHERIT, 0)
+            }
+        }
+    }
+}
+
+/// Whether `s` is a non-append `Stream.File` whose target is truncated before resuming the child.
+priv fn winp_stream_needs_truncate(s: std.sys.Stream) -> bool {
+    s is .File { append, .. } && !append
+}
+
+/// Truncates `h` to zero bytes when `s` is a non-append `Stream.File` backed by a disk file,
+/// leaving character devices (`NUL`, `CONOUT$`) and pipes untouched.
+priv fn winp_truncate_output_file(h: u64, s: std.sys.Stream) fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        if s is .File { path, append } && !append {
+            let (ftype, gle) = provide { std.rt.WinKernelSys } {
+                std.rt.WinKernelSys.set_last_error(0)
+                let ty = std.rt.WinKernelSys.get_file_type(h)
+                let err = if ty == WIN_FILE_TYPE_UNKNOWN {
+                    std.rt.WinKernelSys.get_last_error()
+                } else {
+                    0
+                }
+                (ty, err)
+            }
+            if ftype == WIN_FILE_TYPE_UNKNOWN && gle != 0 {
+                fail std.sys.win_error_to_io(gle, path)
+            }
+            if ftype == WIN_FILE_TYPE_DISK {
+                try {
+                    // Pass `.Empty` so `win_truncate_disk_handle` queries `FileStandardInfo` once:
+                    // non-empty files shrink via `FileAllocationInfo(0)` and already-empty files
+                    // refresh `LastWriteTime` via `FileEndOfFileInfo(0)`.
+                    win_truncate_disk_handle(h, .Empty)?
+                } catch {
+                    std.os.Errno { code } => fail std.sys.io_of(code, path),
+                }
+            }
+        }
+    }
+}
+
+/// Closes up to three child handles, deduplicating so a shared `NUL` or `Stream.File` handle
+/// is never double-closed.
+priv fn winp_close_child_handles(h_in: u64, h_out: u64, h_err: u64) {
+    winp_close_handle(h_in)
+    if h_out != h_in { winp_close_handle(h_out) }
+    if h_err != h_in && h_err != h_out { winp_close_handle(h_err) }
+}
+
+/// Rejects ill-formed WTF-8 in `entries` before Windows `PATH`/`PATHEXT` resolution and UTF-16
+/// environment-block encoding (which decode unchecked via `utf8_step_at`). Lone UTF-16 surrogates
+/// encoded as WTF-8 (e.g. from `Env.snapshot()` on `GetEnvironmentStringsW`) are accepted;
+/// overlong NUL/`=`, truncated sequences, stray continuation bytes, `> U+10FFFF`, and paired
+/// surrogates fail `IoKind.Invalid`.
+priv fn winp_validate_env_wtf8(entries: Vec<str>, label: str) fails { std.sys.IoError } {
+    let scratch: Vec<u16> = Vec.new<u16>()
+    for i in 0u64..entries.len() {
+        scratch.clear()
+        try {
+            std.utf16.wtf8_to_utf16_into(entries[i], mut scratch)?
+        } catch {
+            std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, label),
+        }
+    }
+}
+
+/// Spawns `cmd` suspended with an explicit resolved `lpApplicationName` (no CWD hijack, no
+/// `.bat`/`.cmd` implicit `cmd.exe`), a filtered+deduplicated `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`,
+/// a Win32 Job Object (with `KILL_ON_JOB_CLOSE` when `group == KillTree` and IOCP exit
+/// notifications under `job_key`), truncates non-append `Stream.File` targets and closes all
+/// parent copies of child stdio handles before resuming the child thread, then closes `hThread`.
+priv fn winp_spawn_child(
+    cmd: std.sys.Command,
+    iocp: u64,
+    out_key: u64,
+    err_key: u64,
+    job_key: u64,
+    stdin_mode: WinStdinMode,
+    group: WinGroupMode,
+    console: WinConsoleMode,
+) -> WinChild fails { std.sys.IoError } {
+    validate_command(cmd)?
+    if cmd.env is .Some(env_entries) {
+        winp_validate_env_wtf8(env_entries, cmd.program)?
+    }
+    let has_cwd = cmd.cwd.len() > 0
+    let cwd_u16 = if has_cwd {
+        winp_encode_cwd(cmd.cwd)?
+    } else {
+        Vec.new()
+    }
+    winp_check_stream(cmd.stdout)?
+    winp_check_stream(cmd.stderr)?
+
+    // Resolve executable explicitly (rebasing relative separator paths onto cmd.cwd) and reject .bat/.cmd before touching pipes/handles.
+    let resolved_app: str = winp_resolve_program(cmd.program, cmd.cwd, cmd.env)?
+    let app_u16: Vec<u16> = std.sys.to_win32_wide_path(resolved_app)
+
+    let cmd_line: str = std.sys.win_command_line_for(cmd)
+    let cmd_u16: Vec<u16> = std.sys.utf8_to_utf16_nul(cmd_line)
+    if cmd_u16.len() > WINP_MAX_CMDLINE_U16 {
+        fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
+    }
+
+    let has_env: bool = cmd.env is .Some(_)
+    let env_u16: Vec<u16> = match cmd.env {
+        .Some(value) => std.sys.win_build_env_block(value),
+        .None => Vec.new(),
+    }
+
+    let out_pipe: WinReadPipe = winp_read_pipe_empty()
+    let err_pipe: WinReadPipe = winp_read_pipe_empty()
+    let h_in: u64 = 0u64
+    let h_out: u64 = 0u64
+    let h_err: u64 = 0u64
+    let owns_in: bool = false
+    let owns_out: bool = false
+    let owns_err: bool = false
+
+    let setup_err: Option<std.sys.IoError> = try {
+        match stdin_mode {
+            WinStdinMode.Null => {
+                h_in = winp_open_nul(WINP_GENERIC_READ, cmd.program)?
+                owns_in = true
+            },
+            WinStdinMode.Inherit => {
+                let (dh, own): (u64, bool) = winp_dup_std_handle(WINP_STD_INPUT_HANDLE, cmd.program)?
+                h_in = dh
+                owns_in = own
+            },
+            WinStdinMode.Pipe { handle } => {
+                h_in = handle
+                owns_in = false
+            },
+        }
+        match cmd.stdout {
+            std.sys.Stream.Capture => {
+                let (ph, ch): (u64, u64) = winp_make_pipe_pair(WinPipeDir.ParentRead, iocp, out_key, cmd.program)?
+                let blk: u64 = try {
+                    winp_alloc_zeroed(WINP_OV_BYTES + std.sys.READ_CHUNK)?
+                } catch {
+                    e => {
+                        winp_close_handle(ph)
+                        winp_close_handle(ch)
+                        fail e
+                    },
+                }
+                out_pipe = WinReadPipe { handle: ph, block: blk, in_flight: false, closed_eof: false }
+                h_out = ch
+                owns_out = true
+            },
+            std.sys.Stream.Null => {
+                h_out = winp_open_nul(WINP_GENERIC_WRITE, cmd.program)?
+                owns_out = true
+            },
+            std.sys.Stream.File { path, append } => {
+                h_out = winp_open_output_file(path, append)?
+                owns_out = true
+            },
+            std.sys.Stream.Inherit => {
+                let (dh, own): (u64, bool) = winp_dup_std_handle(WINP_STD_OUTPUT_HANDLE, cmd.program)?
+                h_out = dh
+                owns_out = own
+            },
+            std.sys.Stream.MergeStdout => {
+                fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
+            },
+        }
+        if (is_file(cmd.stdout) && cmd.stdout.eq(cmd.stderr)) || (cmd.stderr is std.sys.Stream.MergeStdout) {
+            h_err = h_out
+            owns_err = owns_out
+        } else if cmd.stdout.eq(std.sys.Stream.Null) && cmd.stderr.eq(std.sys.Stream.Null) {
+            h_err = h_out
+            owns_err = owns_out
+        } else {
+            match cmd.stderr {
+                std.sys.Stream.Capture => {
+                    let (ph, ch): (u64, u64) = winp_make_pipe_pair(WinPipeDir.ParentRead, iocp, err_key, cmd.program)?
+                    let blk: u64 = try {
+                        winp_alloc_zeroed(WINP_OV_BYTES + std.sys.READ_CHUNK)?
+                    } catch {
+                        e => {
+                            winp_close_handle(ph)
+                            winp_close_handle(ch)
+                            fail e
+                        },
+                    }
+                    err_pipe = WinReadPipe { handle: ph, block: blk, in_flight: false, closed_eof: false }
+                    h_err = ch
+                    owns_err = true
+                },
+                std.sys.Stream.Null => {
+                    h_err = winp_open_nul(WINP_GENERIC_WRITE, cmd.program)?
+                    owns_err = true
+                },
+                std.sys.Stream.File { path, append } => {
+                    h_err = winp_open_output_file(path, append)?
+                    owns_err = true
+                },
+                std.sys.Stream.Inherit => {
+                    let (dh, own): (u64, bool) = winp_dup_std_handle(WINP_STD_ERROR_HANDLE, cmd.program)?
+                    h_err = dh
+                    owns_err = own
+                },
+                std.sys.Stream.MergeStdout => {
+                    h_err = h_out
+                    owns_err = owns_out
+                },
+            }
+        }
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    if setup_err is .Some(value) {
+        winp_close_child_handles(if owns_in { h_in } else { 0u64 }, if owns_out { h_out } else { 0u64 }, if owns_err { h_err } else { 0u64 })
+        winp_release_idle_read_pipe(mut out_pipe)
+        winp_release_idle_read_pipe(mut err_pipe)
+        fail value
+    }
+
+    // Build filtered + deduplicated inheritable handle allowlist (kept alive past CreateProcessW!).
+    let handle_list_ptr: u64 = try { winp_alloc_zeroed(24u64)? } catch {
+        e => {
+            winp_close_child_handles(if owns_in { h_in } else { 0u64 }, if owns_out { h_out } else { 0u64 }, if owns_err { h_err } else { 0u64 })
+            winp_release_idle_read_pipe(mut out_pipe)
+            winp_release_idle_read_pipe(mut err_pipe)
+            fail e
+        },
+    }
+    let kept_count: u64 = 0u64
+    let cands: [u64; 3] = [h_in, h_out, h_err]
+    for ci in 0u64..3u64 {
+        let h: u64 = cands[ci]
+        if winp_is_inheritable(h) {
+            let dup: bool = for k in 0u64..kept_count {
+                if winp_rt_load_u64(handle_list_ptr, k * 8u64) == h {
+                    break true
+                }
+            } else { false }
+            if !dup {
+                winp_rt_store_u64(handle_list_ptr, kept_count * 8u64, h)
+                kept_count += 1u64
+            }
+        }
+    }
+
+    // Fail closed if stdio was redirected (DetachedNoWindow) yet zero handles survived
+    // inheritable validation — never silently inherit the parent's console stdio!
+    let redirect_stdio: bool = console is WinConsoleMode.DetachedNoWindow
+    if redirect_stdio && kept_count == 0u64 {
+        std.rt.cell_free(handle_list_ptr)
+        winp_close_child_handles(if owns_in { h_in } else { 0u64 }, if owns_out { h_out } else { 0u64 }, if owns_err { h_err } else { 0u64 })
+        winp_release_idle_read_pipe(mut out_pipe)
+        winp_release_idle_read_pipe(mut err_pipe)
+        fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
+    }
+
+    // Allocate STARTUPINFOEXW (112 bytes) and optional PROC_THREAD_ATTRIBUTE_LIST.
+    let attr_list_ptr: u64 = 0u64
+    let attr_live: bool = false
+    let si_ptr: u64 = 0u64
+    let attr_err: Option<std.sys.IoError> = try {
+        si_ptr = winp_alloc_zeroed(WINP_SIEX_SIZE)?
+        if kept_count > 0u64 {
+            let attr_bytes: u64 = 0u64
+            let _ = winp_init_attr_list(0u64, 1u32, mut attr_bytes)
+            if attr_bytes == 0u64 {
+                fail std.sys.win_error_to_io(winp_get_last_error(), cmd.program)
+            }
+            attr_list_ptr = winp_alloc_zeroed(attr_bytes)?
+            if winp_init_attr_list(attr_list_ptr, 1u32, mut attr_bytes) == 0 {
+                fail std.sys.win_error_to_io(winp_get_last_error(), cmd.program)
+            }
+            attr_live = true
+            if winp_update_handle_list(attr_list_ptr, handle_list_ptr, kept_count * 8u64) == 0 {
+                fail std.sys.win_error_to_io(winp_get_last_error(), cmd.program)
+            }
+            // STARTUPINFOEXW: cb = 112, dwFlags at 60, hStdInput/Out/Err at 80/88/96, lpAttributeList at 104
+            winp_store_u32_le(si_ptr, WINP_SI_OFF_CB, WINP_SIEX_SIZE.to_u32())
+            winp_store_u32_le(si_ptr, WINP_SI_OFF_FLAGS, WINP_STARTF_USESTDHANDLES)
+            winp_rt_store_u64(si_ptr, WINP_SI_OFF_STDIN, h_in)
+            winp_rt_store_u64(si_ptr, WINP_SI_OFF_STDOUT, h_out)
+            winp_rt_store_u64(si_ptr, WINP_SI_OFF_STDERR, h_err)
+            winp_rt_store_u64(si_ptr, WINP_SIEX_OFF_ATTR_LIST, attr_list_ptr)
+        } else {
+            // InheritConsole with zero redirected handles: plain STARTUPINFOW (cb = 104), bInheritHandles = FALSE.
+            winp_store_u32_le(si_ptr, WINP_SI_OFF_CB, WINP_SI_SIZE.to_u32())
+        }
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    if attr_err is .Some(value) {
+        if attr_live { winp_delete_attr_list(attr_list_ptr) }
+        if attr_list_ptr != 0u64 { std.rt.cell_free(attr_list_ptr) }
+        if si_ptr != 0u64 { std.rt.cell_free(si_ptr) }
+        std.rt.cell_free(handle_list_ptr)
+        winp_close_child_handles(if owns_in { h_in } else { 0u64 }, if owns_out { h_out } else { 0u64 }, if owns_err { h_err } else { 0u64 })
+        winp_release_idle_read_pipe(mut out_pipe)
+        winp_release_idle_read_pipe(mut err_pipe)
+        fail value
+    }
+
+    let is_detached: bool = group is WinGroupMode.Detached
+    let flags: u32 = win_creation_flags(kept_count, is_detached, console)
+    let inherit_flag: i32 = if kept_count > 0u64 { 1 } else { 0 }
+    let app_ptr: u64 = winp_slice_u16_ptr(app_u16.view_of())
+    let env_ptr: u64 = if has_env { winp_slice_u16_ptr(env_u16.view_of()) } else { 0u64 }
+    let cwd_ptr: u64 = if has_cwd { winp_slice_u16_ptr(cwd_u16.view_of()) } else { 0u64 }
+    let cmd_ptr: u64 = winp_slice_u16_ptr(cmd_u16.view_of())
+
+    let pi: std.rt.WinProcessInformation = std.rt.WinProcessInformation { h_process: 0u64, h_thread: 0u64, process_id: 0u32, thread_id: 0u32 }
+    let started_ns: u64 = std.rt.monotonic_ns()
+    let created: i32 = winp_create_process_w(app_ptr, cmd_ptr, inherit_flag, flags, env_ptr, cwd_ptr, si_ptr, mut pi)
+    let create_err: u32 = if created == 0 { winp_get_last_error() } else { 0u32 }
+
+    // Keep UTF-16 buffers, handle_list_ptr, attr_list_ptr, and si_ptr alive strictly past CreateProcessW.
+    let _keep_u16: u64 = app_u16.len() + cmd_u16.len() + env_u16.len() + cwd_u16.len()
+    if attr_live { winp_delete_attr_list(attr_list_ptr) }
+    if attr_list_ptr != 0u64 { std.rt.cell_free(attr_list_ptr) }
+    std.rt.cell_free(si_ptr)
+    std.rt.cell_free(handle_list_ptr)
+
+    // Close parent copies of owned child ends immediately after CreateProcessW, holding only
+    // non-append Stream.File handles until deferred truncation runs before ResumeThread.
+    let pending_out = if created != 0 && owns_out && winp_stream_needs_truncate(cmd.stdout) {
+        h_out
+    } else {
+        0
+    }
+    let pending_err = if created != 0
+        && owns_err
+        && h_err != h_out
+        && winp_stream_needs_truncate(cmd.stderr)
+    {
+        h_err
+    } else {
+        0
+    }
+    winp_close_child_handles(
+        if owns_in { h_in } else { 0 },
+        if owns_out && h_out != pending_out { h_out } else { 0 },
+        if owns_err && h_err != pending_out && h_err != pending_err { h_err } else { 0 },
+    )
+    winp_clear_inherit(pending_out)
+    winp_clear_inherit(pending_err)
+
+    if created == 0 {
+        winp_release_idle_read_pipe(mut out_pipe)
+        winp_release_idle_read_pipe(mut err_pipe)
+        fail std.sys.win_error_to_io(create_err, cmd.program)
+    }
+
+    // Attach Win32 Job Object BEFORE ResumeThread (skipped for `WinGroupMode.Detached` so
+    // closing parent handles in `IoChild.detach` does not terminate the child via this handle's
+    // own job; note the child still inherits any enclosing job the launcher belongs to, and
+    // `abort`/timeout then terminates only the direct child process rather than grandchildren).
+    let want_kill_tree: bool = group is WinGroupMode.KillTree
+    let h_job: u64 = if is_detached { 0u64 } else { winp_create_job() }
+    let job_iocp_attached: bool = false
+    let job_err: Option<std.sys.IoError> = if h_job == 0u64 {
+        if want_kill_tree {
+            Option.Some(std.sys.win_error_to_io(winp_get_last_error(), cmd.program))
+        } else {
+            Option.None
+        }
+    } else {
+        try {
+            if want_kill_tree {
+                // JOBOBJECT_EXTENDED_LIMIT_INFORMATION = 144 bytes, LimitFlags at offset 16.
+                let lim: u64 = winp_alloc_zeroed(WINP_JOB_EXT_SIZE)?
+                winp_store_u32_le(lim, WINP_JOB_EXT_OFF_LIMIT_FLAGS, WINP_JOB_LIMIT_KILL_ON_JOB_CLOSE)
+                let ok: i32 = winp_set_job_info(h_job, WINP_JOB_EXTENDED_LIMIT_INFO, lim, WINP_JOB_EXT_SIZE.to_u32())
+                let e_code: u32 = if ok == 0 { winp_get_last_error() } else { 0u32 }
+                std.rt.cell_free(lim)
+                if ok == 0 {
+                    fail std.sys.win_error_to_io(e_code, cmd.program)
+                }
+            }
+            let assoc_ok: bool = false
+            if iocp != 0u64 {
+                // JOBOBJECT_ASSOCIATE_COMPLETION_PORT = 16 bytes (CompletionKey at 0, CompletionPort at 8).
+                let assoc: u64 = winp_alloc_zeroed(WINP_JOB_ASSOC_SIZE)?
+                winp_rt_store_u64(assoc, WINP_JOB_ASSOC_OFF_KEY, job_key)
+                winp_rt_store_u64(assoc, WINP_JOB_ASSOC_OFF_PORT, iocp)
+                assoc_ok = winp_set_job_info(h_job, WINP_JOB_ASSOC_COMPLETION_PORT, assoc, WINP_JOB_ASSOC_SIZE.to_u32()) != 0
+                std.rt.cell_free(assoc)
+            }
+            if winp_assign_job(h_job, pi.h_process) == 0 {
+                let e_code: u32 = winp_get_last_error()
+                if want_kill_tree {
+                    fail std.sys.win_error_to_io(e_code, cmd.program)
+                } else {
+                    winp_close_handle(h_job)
+                    h_job = 0u64
+                }
+            } else {
+                job_iocp_attached = assoc_ok
+            }
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+    }
+    if job_err is .Some(value) {
+        winp_close_child_handles(0, pending_out, pending_err)
+        let _ = winp_terminate_process(pi.h_process, WINP_KILL_EXIT_CODE)
+        let _ = winp_wait_single(pi.h_process, WINP_INFINITE)
+        winp_close_handle(pi.h_thread)
+        winp_close_handle(pi.h_process)
+        winp_close_handle(h_job)
+        winp_release_idle_read_pipe(mut out_pipe)
+        winp_release_idle_read_pipe(mut err_pipe)
+        fail value
+    }
+
+    // Defer truncation until both streams are open and process and job setup succeed while the
+    // child stays suspended. A truncation or ResumeThread failure cannot roll back earlier
+    // truncations.
+    let trunc_res: Result<(), std.sys.IoError> = try {
+        if pending_out != 0 {
+            winp_truncate_output_file(pending_out, cmd.stdout)?
+        }
+        if pending_err != 0 {
+            winp_truncate_output_file(pending_err, cmd.stderr)?
+        }
+    }
+    winp_close_child_handles(0, pending_out, pending_err)
+    if trunc_res is .Err(value) {
+        if h_job != 0 { let _ = winp_terminate_job(h_job, WINP_KILL_EXIT_CODE) }
+        let _ = winp_terminate_process(pi.h_process, WINP_KILL_EXIT_CODE)
+        let _ = winp_wait_single(pi.h_process, WINP_INFINITE)
+        winp_close_handle(pi.h_thread)
+        winp_close_handle(pi.h_process)
+        winp_close_handle(h_job)
+        winp_release_idle_read_pipe(mut out_pipe)
+        winp_release_idle_read_pipe(mut err_pipe)
+        fail value
+    }
+
+    let resumed: u32 = winp_resume_thread(pi.h_thread)
+    let resume_err: u32 = if resumed == WINP_INFINITE { winp_get_last_error() } else { 0u32 }
+    // Close hThread IMMEDIATELY after ResumeThread!
+    winp_close_handle(pi.h_thread)
+    if resumed == WINP_INFINITE {
+        if h_job != 0u64 { let _ = winp_terminate_job(h_job, WINP_KILL_EXIT_CODE) }
+        let _ = winp_terminate_process(pi.h_process, WINP_KILL_EXIT_CODE)
+        let _ = winp_wait_single(pi.h_process, WINP_INFINITE)
+        winp_close_handle(pi.h_process)
+        winp_close_handle(h_job)
+        winp_release_idle_read_pipe(mut out_pipe)
+        winp_release_idle_read_pipe(mut err_pipe)
+        fail std.sys.win_error_to_io(resume_err, cmd.program)
+    }
+
+    WinChild {
+        h_process: pi.h_process,
+        h_job,
+        job_iocp_attached,
+        pid: pi.process_id,
+        out_pipe,
+        err_pipe,
+        budget: std.sys.RunBudget { started: started_ns, limit_ns: cmd.timeout_ns },
+        spent: false,
+        grouped: want_kill_tree,
+        process_exited: false,
+        exit_pending: false,
+        reaped: false,
+        exit: std.sys.Exit.Unknown,
+    }
+}

@@ -1,0 +1,334 @@
+/// Bounded layout probe cache and text/rich measurement helpers for `pkg/tui`.
+/// Zero floating-point coordinates, zero temporary heap allocations.
+namespace tui.engine
+
+priv const PROBE_INIT_CAP: u64 = 256u64
+priv const PROBE_MAX_CAP: u64 = 262144u64
+
+priv fn probe_key(is_wfh: bool, c: u64, alloc: u64, depth: u64) -> Option<u64> {
+    if c < (1u64 << 39u64) && alloc <= 65535 && depth < 128 {
+        let tag = if is_wfh { 1u64 << 63u64 } else { 0u64 }
+        .Some(tag | (depth << 56u64) | (c << 16u64) | alloc)
+    } else {
+        .None
+    }
+}
+
+priv fn probe_hash(k: u64) -> u64 {
+    let x = k ^ (k >> 30u64)
+    let y = x ^ (x >> 17u64) ^ (x << 13u64)
+    y ^ (y >> 23u64) ^ (y << 7u64)
+}
+
+priv fn probe_get(l: Laid, key: u64) -> Option<u64> {
+    let cap = l.probe_keys.len()
+    if cap == 0 { return .None }
+    let mask = cap - 1
+    let gen = l.probe_gen
+    let slot = probe_hash(key) & mask
+    for _step in 0..cap {
+        if l.probe_gens[slot] != gen { return .None }
+        if l.probe_keys[slot] == key { return .Some(l.probe_vals[slot]) }
+        slot = (slot + 1) & mask
+    }
+    .None
+}
+
+priv fn probe_grow(mut l: Laid) {
+    let old_cap = l.probe_keys.len()
+    if old_cap >= PROBE_MAX_CAP { return }
+    let new_cap = if old_cap == 0 {
+        PROBE_INIT_CAP
+    } else {
+        let doubled = old_cap * 2
+        if doubled > PROBE_MAX_CAP { PROBE_MAX_CAP } else { doubled }
+    }
+    let new_keys = Vec.filled<u64>(new_cap, 0u64)
+    let new_vals = Vec.filled<u64>(new_cap, 0u64)
+    let new_gens = Vec.filled<u32>(new_cap, 0u32)
+    let mask = new_cap - 1
+    let gen = l.probe_gen
+    let kept = 0u64
+    for i in 0..old_cap {
+        if l.probe_gens[i] == gen {
+            let k = l.probe_keys[i]
+            let v = l.probe_vals[i]
+            let slot = probe_hash(k) & mask
+            for _step in 0..new_cap {
+                if new_gens[slot] != gen {
+                    new_keys[slot] = k
+                    new_vals[slot] = v
+                    new_gens[slot] = gen
+                    kept += 1
+                    break
+                }
+                slot = (slot + 1) & mask
+            }
+        }
+    }
+    l.probe_keys = new_keys
+    l.probe_vals = new_vals
+    l.probe_gens = new_gens
+    l.probe_len = kept
+}
+
+priv fn probe_put(mut l: Laid, key: u64, val: u64) {
+    let hash = probe_hash(key)
+    let gen = l.probe_gen
+    let cap = l.probe_keys.len()
+    if cap > 0 {
+        let half = cap >> 1u64
+        let mask = cap - 1
+        let slot = hash & mask
+        for _step in 0..cap {
+            if l.probe_gens[slot] != gen {
+                if l.probe_len < half {
+                    l.probe_keys[slot] = key
+                    l.probe_vals[slot] = val
+                    l.probe_gens[slot] = gen
+                    l.probe_len += 1
+                    return
+                }
+                if cap >= PROBE_MAX_CAP { return }
+                break
+            }
+            if l.probe_keys[slot] == key {
+                l.probe_vals[slot] = val
+                return
+            }
+            slot = (slot + 1) & mask
+        }
+    }
+    if cap >= PROBE_MAX_CAP { return }
+    probe_grow(mut l)
+    cap = l.probe_keys.len()
+    if cap == 0 { return }
+    let mask = cap - 1
+    let slot = hash & mask
+    for _step in 0..cap {
+        if l.probe_gens[slot] != gen {
+            if cap >= PROBE_MAX_CAP && l.probe_len >= (cap >> 1u64) {
+                return
+            }
+            l.probe_keys[slot] = key
+            l.probe_vals[slot] = val
+            l.probe_gens[slot] = gen
+            l.probe_len += 1
+            return
+        }
+        if l.probe_keys[slot] == key {
+            l.probe_vals[slot] = val
+            return
+        }
+        slot = (slot + 1) & mask
+    }
+}
+
+/// Converts a `u64` intermediate to `u16` by saturating at `65535`.
+priv fn layout_to_u16(v: u64) -> u16 {
+    if v > 65535 { 65535u16 } else { v.to_u16() }
+}
+
+/// Clamps `v` into `minv..=maxv`, tolerating malformed bounds where `minv > maxv`.
+priv fn clamp_axis(v: u64, minv: u64, maxv: u64) -> u64 {
+    let lo = if minv > 65535 { 65535u64 } else { minv }
+    let hi0 = if maxv > 65535 { 65535u64 } else { maxv }
+    let hi = if hi0 < lo { lo } else { hi0 }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Returns `(top, right, bottom, left)` total chrome (border + padding) of node `i`, in cells.
+priv fn layout_insets(d: Decl, i: u64) -> (u64, u64, u64, u64) {
+    let (pt, pr, pb, pl) = d.node_pad_sides(i)
+    if d.kind[i] is .Divider | .DividerV {
+        return (pt.to_u64(), pr.to_u64(), pb.to_u64(), pl.to_u64())
+    }
+    let st = d.style[i]
+    let (bt, br, bb, bl) = border_insets(st.border)
+    (bt.to_u64() + pt.to_u64(), br.to_u64() + pr.to_u64(), bb.to_u64() + pb.to_u64(), bl.to_u64() + pl.to_u64())
+}
+
+/// Whether `kind` is a container that stretches across an `ALIGN_STRETCH` cross axis.
+priv fn is_container(kind: NodeKind) -> bool {
+    kind is .Box | .Row | .Col | .Scroll
+}
+
+/// Returns `true` when `from <= to <= bytes.len` and every byte in `bytes[from..to]` is
+/// printable single-cell ASCII (`0x20..=0x7e`).
+@overflow(wrap)
+pub fn tui_is_printable_ascii(bytes: [u8], from: u64, to: u64) -> bool {
+    if to > bytes.len() || from > to { return false }
+    let p = from
+    if to - p >= 32 {
+        let lo = std.simd.u8x32.splat(0x20u8)
+        let hi = std.simd.u8x32.splat(0x7fu8)
+        let lim32 = to - 32
+        while p <= lim32 {
+            let v = std.simd.u8x32.load(bytes, p)
+            if ((v < lo).bitmask() | (v >= hi).bitmask()) != 0 { return false }
+            p += 32
+        }
+    }
+    while p < to {
+        let b = bytes[p]
+        if b < 0x20 || b > 0x7e { return false }
+        p += 1
+    }
+    true
+}
+
+/// Clamped byte range `start..end` of node `i`'s text slice inside `d.text`.
+priv fn text_bounds(d: Decl, i: u64) -> (u64, u64) {
+    let total = d.text.len()
+    let raw_start = d.text_off[i].to_u64()
+    let start = if raw_start > total { total } else { raw_start }
+    let raw_end = raw_start + d.text_len[i].to_u64()
+    let end = if raw_end > total { total } else if raw_end < start { start } else { raw_end }
+    (start, end)
+}
+
+/// Returns `(contiguous, start, end)` covering all spans of `RichText` node `i` inside `d.text`.
+/// Nodes built via `View.open_rich`/`View.span` are always contiguous.
+pub fn tui_rich_text_span(d: Decl, i: u64) -> (bool, u64, u64) {
+    let total_t = d.text.len()
+    let sp0 = d.span_off[i].to_u64()
+    let spn = d.span_len[i].to_u64()
+    let total_sp = d.spans.len()
+    let sp_end = if sp0 > total_sp { total_sp } else if spn > total_sp - sp0 { total_sp } else { sp0 + spn }
+    let has_any = false
+    let first = 0u64
+    let prev = 0u64
+    for k in sp0..sp_end {
+        let sp = d.spans[k]
+        let so = sp.off.to_u64()
+        let so_cl = if so > total_t { total_t } else { so }
+        let sl = sp.len.to_u64()
+        let se_cl = if sl > total_t - so_cl { total_t } else { so_cl + sl }
+        if !has_any {
+            has_any = true
+            first = so_cl
+            prev = se_cl
+        } else if so_cl == prev {
+            prev = se_cl
+        } else {
+            return (false, 0u64, 0u64)
+        }
+    }
+    (true, first, prev)
+}
+
+/// Single-line intrinsic measurement of `s[start..end]`: `(max line cols, line count)`.
+priv fn range_metrics(s: str, start: u64, end: u64, wm: ui.tokens.WidthMethod) -> (u64, u64) {
+    let lim = if end > s.len() { s.len() } else { end }
+    let from = if start > lim { lim } else { start }
+    let bytes: [u8] = s
+    if tui_is_printable_ascii(bytes, from, lim) {
+        return (lim - from, 1u64)
+    }
+    let maxw = 0u64
+    let lines = 0u64
+    loop (at: u64 = from) {
+        let (le0, nl) = line_bounds(s, at, lim)
+        let w = ui.tokens.str_width_range_with(s, at, le0, wm, 0u64)
+        if w > maxw { maxw = w }
+        lines += 1
+        if nl >= lim {
+            break
+        } else {
+            continue(nl + 1)
+        }
+    }
+    (maxw, if lines == 0 { 1u64 } else { lines })
+}
+
+/// Wrapped line count of `s[start..end]` at `width` text cells, using `ui.tokens.wrap_break_with`.
+/// Returns `0` when `width == 0` because zero-width text cannot paint any cells.
+priv fn range_wrapped_height(s: str, start: u64, end: u64, width: u64, wm: ui.tokens.WidthMethod) -> u64 {
+    if width == 0 { return 0u64 }
+    let lim = if end > s.len() { s.len() } else { end }
+    let from = if start > lim { lim } else { start }
+    let lines = 0u64
+    loop (at: u64 = from) {
+        let (pe0, nl) = line_bounds(s, at, lim)
+        if at >= pe0 {
+            lines += 1
+        } else {
+            let cur = at
+            loop {
+                let b = ui.tokens.wrap_break_with(s, cur, pe0, width, wm)
+                lines += 1
+                if b.next >= pe0 || b.next <= cur {
+                    break
+                } else {
+                    cur = b.next
+                }
+            }
+        }
+        if nl >= lim {
+            break
+        } else {
+            continue(nl + 1)
+        }
+    }
+    if lines == 0 { 1u64 } else { lines }
+}
+
+priv fn text_metrics(d: Decl, i: u64, wm: ui.tokens.WidthMethod) -> (u64, u64) {
+    let (start, end) = text_bounds(d, i)
+    range_metrics(d.text, start, end, wm)
+}
+
+priv fn wrapped_height(d: Decl, i: u64, width: u64, wm: ui.tokens.WidthMethod) -> u64 {
+    let (start, end) = text_bounds(d, i)
+    range_wrapped_height(d.text, start, end, width, wm)
+}
+
+priv fn rich_wrapped_height(d: Decl, i: u64, width: u64, wm: ui.tokens.WidthMethod) -> u64 {
+    if width == 0 { return 0u64 }
+    let (contig, start, end) = tui_rich_text_span(d, i)
+    if contig { range_wrapped_height(d.text, start, end, width, wm) } else { 1u64 }
+}
+
+priv fn row_has_width_dependent_child(d: Decl, first: u32) -> bool {
+    let ch_i = first
+    while ch_i != NO_NODE {
+        let cu = ch_i.to_u64()
+        let k = d.kind[cu]
+        if !(k is .Overlay) && (d.h[cu] is .Hug) {
+            if (k is .Text | .RichText) && (d.style[cu].flags & SFLAG_WRAP) != 0 { return true }
+            if k is .Box | .Row | .Col | .Scroll { return true }
+        }
+        ch_i = d.next_sibling[cu]
+    }
+    false
+}
+
+priv fn row_has_w_dep(d: Decl, l: Laid, first: u32) -> bool {
+    let ch_i = first
+    while ch_i != NO_NODE {
+        let cu = ch_i.to_u64()
+        if !(d.kind[cu] is .Overlay) && (d.w[cu] is .Hug) && has_w_dep_h(l, cu) {
+            return true
+        }
+        ch_i = d.next_sibling[cu]
+    }
+    false
+}
+
+/// Returns `(content_end, nl_pos)` for the line starting at `start` within `text[..limit]`.
+/// Strips a single `'\\r'` only when immediately followed by `'\\n'` inside `limit`, matching
+/// `ui.tokens.next_wrapped_line` so bare trailing `'\\r'` at EOF stays intact.
+pub fn line_bounds(text: str, start: u64, limit: u64) -> (u64, u64) {
+    let lim = if limit > text.len() { text.len() } else { limit }
+    let p = if start > lim { lim } else { start }
+    let bs: [u8] = text
+    let nl = std.bytes.find_byte(bs, p, lim, 10u8)
+    let ce = if nl < lim && nl > p && bs[nl - 1] == '\r' { nl - 1 } else { nl }
+    (ce, nl)
+}
+
+/// Lowercases an ASCII scalar, leaving other scalars unchanged.
+@inline
+pub fn lower_ascii(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}

@@ -1,0 +1,603 @@
+/// C FFI ABI lowering, C-string/argv marshaling, and foreign pointer
+/// result handling for the shared native backend.
+namespace compiler
+
+fn NativeCode.call_c(mut c: NativeCode, b: NativeBody, name: str) {
+    if c.x86() {
+        if b.dev { c.call_sym("$X64_C_IMPORT$name") } else { call_sym(mut c.x, name.clone()) }
+    } else { c.call_sym(name.clone()) }
+}
+
+/// SysV's two banks roll back together for a record. SSEUP lives in
+/// the upper half of the *same* register. AAPCS instead closes a bank
+/// when the whole record would not fit, and passes large records by copy.
+priv fn NativeCode.c_record(mut c: NativeCode, b: NativeBody, ty: u32, def: u32) -> NativeShape fails { NativeGap } {
+    match b.m.types[ty.to_u64()] {
+        .Struct { def: actual } | .Enum { def: actual } if actual == def => ()
+        _ => fail NativeGap.Layout(ty)
+    }
+    if c_def_target_int_mismatch(b.m, c.on, def, 0) is Option.Some { fail NativeGap.Call(.TargetWidthCRecord) }
+    if !c.x86() { return arm_record(b.m, mut c.memo, ty, c.on)? }
+    let l = b.layout(mut c.memo, ty)?
+    if l.align > 16 { fail NativeGap.Frame(.OverAlignedCRecord) }
+    let a = sysv_classify(b.m, mut c.memo, def, l)
+    NativeShape { size: l.size, n: a.gprs + a.sses, fp: a.sse_mask, skip: a.skip,
+        sret: a.pass is .ByVal, vector: a.regs == 16 && a.sses == 1 && a.gprs == 0 }
+}
+priv fn NativeCode.c_ret(mut c: NativeCode, b: NativeBody, ty: u32, ret: CRet) -> NativeShape fails { NativeGap } {
+    let s = match ret {
+        .Void | .Handle | .NullableCStr => return NativeShape {}
+        .Float { scalar } if scalar is .F32 | .F64 => return NativeShape { n: 1, fp: 1, size: scalar_layout(scalar).size }
+        .Float => fail NativeGap.Call(.HalfCResult)
+        .Int if b.m.types[ty.to_u64()] is .Bool => return native_int(1)
+        .Int | .TargetInt => native_int(c.size(b, ty)?)
+        .StructVal { def } => c.c_record(b, ty, def)?
+    }
+    if has_foreign_tags(b.m, mut c.memo, ty, 0) { fail NativeGap.Call(.ValidatedCResult) }
+    s
+}
+fn NativeCode.c_plan(mut c: NativeCode, b: NativeBody, ty: u32, sig: CSignature, args: Vec<BirCallArg>, fixed: u64) -> NativeSig fails { NativeGap } {
+    let ret = c.c_ret(b, ty, sig.ret)?
+    let p = NativeSig { on: c.on, ret }
+    if sig.kind is .Indirect { let _ = p.temp(8, 8) }
+    if ret.sret && c.x86() { p.gp = 1 }
+    for i in 0..args.len() {
+        let cp = sig.params[i]
+        if args[i] is .ByValue && native_c_needs_place(cp) { fail NativeGap.Call(.CArgNeedsPlace) }
+        let t = native_arg_cell_ty(b.m, b.f, args[i])
+        let a = NativeArg { ty: t, shape: native_int(8) }
+        let vararg = i >= fixed
+        let stack = vararg && c.on is .Aarch64MacOs
+        match cp {
+            .Int if i == 0 && sig.kind is .Indirect => ()
+            .StructVal { def } => {
+                if stack { fail NativeGap.Call(.VariadicRecord) }
+                let s = c.c_record(b, t, def)?
+                let l = b.layout(mut c.memo, t)?
+                a.shape = s
+                let fps = (s.fp & 1) + ((s.fp >> 1) & 1)
+                if c.x86() && (s.sret || p.gp + s.n - fps > 6 || p.fp + fps > 8) {
+                    a.memory = .Some(p.spill(l.size, if l.align == 16 { 16u64 } else { 8u64 }))
+                } else if s.sret {
+                    a.pointer = true
+                    a.scratch = p.temp(l.size, l.align)
+                    a.lanes.push(p.lane(false, 8))
+                } else if s.wide {
+                    // NativeSig.place allocates consecutive GPRs and 8-byte stack slots, without
+                    // AAPCS64 C.8 even-register pairing (Linux) or 16-byte stack spill alignment.
+                    fail NativeGap.Call(.Align16CRecordArg)
+                } else {
+                    if s.vector { a.scratch = p.temp(16, 16) }
+                    p.place(mut a, !c.x86())
+                }
+            }
+            .Slice | .IoVecs => {
+                a.lanes.push(p.lane(false, 8))
+                a.lanes.push(p.lane(false, if cp is .IoVecs { 4 } else { 8 }))
+            }
+            .Callback | .Block => fail NativeGap.Call(.MarshalledCArg(sig.symbol.clone()))
+            .TargetIntPtr => fail NativeGap.Call(.TargetWidthCOutWordFor(sig.symbol.clone()))
+            _ => {
+                let size = match cp {
+                    .Int { scalar } | .Float { scalar } => scalar_layout(scalar).size
+                    .TargetInt { kind, .. } => c_target_int_bits(c.on, kind) / 8
+                    _ => 8u64
+                }
+                if cp is .Float { scalar: .F16 } { fail NativeGap.Call(.HalfCArg) }
+                if cp is .ScalarPtr { a.scratch = p.temp(16, 8) }
+                if cp is .HandlePtr { a.scratch = p.temp(16, 8) }
+                if cp is .Argv { a.scratch = p.temp(40, 8) }
+                if cp is .CStr { a.scratch = p.temp(280, 8) }
+                if stack { a.lanes.push(.Stack(p.spill(8, 8))) }
+                else { a.lanes.push(p.lane(cp is .Float, size)) }
+            }
+        }
+        p.args.push(a)
+    }
+    p
+}
+priv fn NativeCode.c_slice(mut c: NativeCode, b: NativeBody, ty: u32, writable: bool) fails { NativeGap } {
+    let t = match b.m.types[ty.to_u64()] { .View { elem } | .Mut { elem } => elem, _ => ty }
+    match b.m.types[t.to_u64()] {
+        .Buf { elem } | .Slice { elem } => {
+            if c_layout_target_int_mismatch(b.m, c.on, elem, 0) is Option.Some { fail NativeGap.Call(.TargetWidthCSlice) }
+            if writable && has_foreign_tags(b.m, mut c.memo, elem, 0) { fail NativeGap.Call(.ValidatedCSlice) }
+        }
+        .Str if !writable => ()
+        _ => fail NativeGap.Layout(ty)
+    }
+    c.sequence_at(b, ty)?
+}
+fn NativeCode.c_arg(mut c: NativeCode, b: NativeBody, p: NativeSig, a: NativeArg, cp: CParam, vararg: bool, nul: Label) fails { NativeGap } {
+    let ty = a.ty
+    let tmp = p.area().to_i32() + a.scratch
+    let width = 8u64
+    match cp {
+        .StructVal => {
+            if a.memory is .Some(off) { c.copy_bytes(.Sp, off.to_i32(), .Ptr, 0, a.shape.size) }
+            else if a.shape.vector { c.copy_bytes(.Sp, tmp, .Ptr, 0, 16) }
+            else if a.pointer {
+                let l = b.layout(mut c.memo, ty)?
+                c.home(.Acc, .Sp, tmp, l.align)
+                c.copy_bytes(.Acc, 0, .Ptr, 0, l.size)
+                c.stage(p, a.lanes[0], .Acc, 8)
+            } else { c.stage_parts(p, a) }
+            return
+        }
+        .Int { scalar } | .Float { scalar } => {
+            width = scalar_layout(scalar).size
+            let n = if b.m.types[ty.to_u64()] is .Bool { 1u64 } else { width }
+            c.load_lane(.Acc, .Ptr, 0, n, .Some(scalar))
+            if vararg {
+                if scalar is .F32 {
+                    if c.x86() {
+                        x64_movq_xmm(mut c.x, .Xmm0, .Rax)
+                        begin_rr(mut c.x, .Rep, false, true, 0x5a, 0, 0)
+                        x64_movq_gpr(mut c.x, .Rax, .Xmm0)
+                    } else {
+                        a64_fmov_d_x(mut c.a, .D0, .X9)
+                        a64_fcvt_d_s(mut c.a, .D0, .D0)
+                        a64_fmov_x_d(mut c.a, .X9, .D0)
+                    }
+                }
+                width = 8
+            }
+        }
+        .TargetInt { kind, signed } => {
+            c.ld(.Acc, .Ptr, 0)
+            if c_target_int_bits(c.on, kind) == 32 {
+                width = 4
+                c.mov(.Tmp, .Acc)
+                c.canon(.Tmp, c_target_int_scalar(c.on, kind, signed))
+                c.cmp(.Tmp, .Acc)
+                c.guard(b, .Ne, .Kind(.AssertionFailed))
+            }
+        }
+        .Slice | .IoVecs => {
+            c.c_slice(b, ty, cp is .Slice { writable: true })?
+            if cp is .IoVecs {
+                c.imm(.Tmp, 0x7fff_ffff)
+                c.cmp(.A3, .Tmp)
+                c.take_if(.Hi, .A3, .Tmp)
+            }
+            c.stage(p, a.lanes[1], .A3, if cp is .IoVecs { 4 } else { 8 })
+        }
+        .SlicePtr { writable, nullable } => {
+            // One pointer: a `None` leaves zero in `Acc`, which C reads as `NULL`.
+            let done = c.label()
+            let inner = ty
+            if nullable {
+                let layout = c.c_option(b, ty)?
+                if niche_in_payload(layout) {
+                    let none = encoded_unit(layout, 0) ?? fail NativeGap.Layout(ty)
+                    c.read(.Acc, .Ptr, niche_offset(layout).to_i32(), layout.tag_size)
+                    c.imm(.Tmp, none)
+                    // Subtracting the sentinel leaves 0 in `Acc` and sets `.Eq` on `None`.
+                    c.sub(.Acc, .Tmp)
+                } else {
+                    c.c_tag(b, ty)?
+                }
+                c.branch(.Eq, done)
+                inner = native_c_inner(b, c.memo, ty)?
+                let off = c.offset(b, ty, .Some(1), 0)?
+                c.addr(.Ptr, .Ptr, off)
+            }
+            c.c_slice(b, inner, writable)?
+            c.bind(done)
+        }
+        .ScalarPtr { nullable, .. } | .StructPtr { nullable, .. } => {
+            let done = c.label()
+            let inner = ty
+            if nullable {
+                if cp is .ScalarPtr { c.zero(.Sp, tmp + 8, 8) }
+                c.c_tag(b, ty)?
+                c.branch(.Eq, done)
+                inner = native_c_inner(b, c.memo, ty)?
+                let off = c.offset(b, ty, .Some(1), 0)?
+                c.addr(.Ptr, .Ptr, off)
+            }
+            if cp is .ScalarPtr { scalar, .. } {
+                let size = scalar_layout(scalar).size
+                if b.m.types[inner.to_u64()] is .Bool && !is_float(scalar) { c.read(.Acc, .Ptr, 0, 1) }
+                else if b.m.types[inner.to_u64()] is .Scalar { scalar: actual } && scalar == actual { c.read(.Acc, .Ptr, 0, size) }
+                else { fail NativeGap.Layout(ty) }
+                c.write(.Sp, tmp, .Acc, size)
+                c.st(.Sp, tmp + 8, .Ptr)
+                c.addr(.Acc, .Sp, tmp)
+            } else {
+                if c_layout_target_int_mismatch(b.m, c.on, inner, 0) is Option.Some { fail NativeGap.Call(.TargetWidthCPointer) }
+                if cp is .StructPtr { writable: true } && (is_string_pool_ty(b.m, inner) || has_foreign_tags(b.m, mut c.memo, inner, 0)) {
+                    fail NativeGap.Call(.ValidatedCPointer)
+                }
+                c.mov(.Acc, .Ptr)
+            }
+            c.bind(done)
+        }
+        .Handle { nullable } | .HandlePtr { nullable } => {
+            let off = c.handle_offset(b, ty, nullable)?
+            let done = c.label()
+            if cp is .HandlePtr {
+                // Stage the handle word at `tmp` and save the caller's cell
+                // pointer at `tmp + 8` so failed calls never mutate it in place.
+                c.st(.Sp, tmp + 8, .Ptr)
+                if nullable { c.c_tag(b, ty)?; c.branch(.Eq, done) }
+                c.ld(.Acc, .Ptr, off)
+                c.bind(done)
+                c.st(.Sp, tmp, .Acc)
+                c.addr(.Acc, .Sp, tmp)
+            } else {
+                if nullable { c.c_tag(b, ty)?; c.branch(.Eq, done) }
+                c.ld(.Acc, .Ptr, off)
+                c.zero_flags(.Acc)
+                c.guard(b, .Eq, .Kind(.AssertionFailed))
+                c.bind(done)
+            }
+        }
+        .CStr | .Argv => {
+            if cp is .CStr { c.c_slice(b, ty, false)?; c.pair(.Sp, tmp); c.cstr_check(b, nul) }
+            else {
+                if argv_list(b.m, ty) { c.parts(false) }
+                else if b.m.types[ty.to_u64()] is .Slice { elem } && b.m.types[elem.to_u64()] is .Str { c.parts(false) }
+                else { fail NativeGap.Layout(ty) }
+                c.pair(.Sp, tmp)
+                c.argv(b, tmp, .Some(nul))
+            }
+            return
+        }
+        .Callback | .Block => fail NativeGap.Call(.Callback)
+        .TargetIntPtr => fail NativeGap.Call(.TargetWidthCOutWord)
+    }
+    c.stage(p, a.lanes[0], .Acc, width)
+}
+
+/// Capture the raw result *before* reading errno. Boolean conversion and
+/// the signed test both use the C width; the former may not trash the latter.
+priv fn NativeCode.c_result(mut c: NativeCode, b: NativeBody, dst: u32, s: NativeShape, ret: CRet) fails { NativeGap } {
+    let r = c.result()
+    let ty = b.ty(dst)
+    if ret is .Int { scalar } && b.m.types[ty.to_u64()] is .Bool {
+        let n = bit_width(scalar)
+        if !c.x86() && n < 64 { lsl_imm(mut c.a, .X9, .X0, 64 - n.to_u32()) }
+        else if c.x86() { c.mov(.A3, r); c.unsigned(.A3, n) }
+        else { c.mov(.Acc, r) }
+        let d: G = if c.x86() { .A3 } else { .Acc }
+        c.zero_flags(d)
+        c.set(d, .Ne)
+        c.write(.Fp, b.reg(dst), d, 1)
+        return
+    }
+    if ret is .TargetInt { kind, signed } { c.canon(r, c_target_int_scalar(c.on, kind, signed)) }
+    if s.vector { begin_mem(mut c.x, .Rep, false, true, 0x7f, 0, mem_operand(.Rbp, b.reg(dst))) }
+    else if ret is .Handle | .NullableCStr { c.pointer_result(b, dst, ret)? }
+    else { c.result_lanes(b, dst, s, true) }
+}
+fn NativeCode.c_errno(mut c: NativeCode, b: NativeBody, errno: u32, ret: CRet, failed: Label) fails { NativeGap } {
+    if !c_ret_supports_errno(ret) { fail NativeGap.Call(.NonIntegerCErrno) }
+    let bits = match ret {
+        .Int { scalar } => bit_width(scalar)
+        .TargetInt { kind, signed: true } => c_target_int_bits(c.on, kind)
+        _ => fail NativeGap.Call(.NonIntegerCErrno)
+    }
+    let at = b.reg(errno)
+    let ok = c.label()
+    let r = c.result()
+    if c.x86() { c.zero(.Fp, at, 4) } else { str_w(mut c.a, .Xzr, .X29, at) }
+    if bits < 64 { c.shl(r, (64 - bits).to_u32()) }
+    c.zero_flags(r)
+    c.branch(.Ge, ok)
+    c.call_c(b, if c.on is .Aarch64MacOs { "__error" } else { "__errno_location" })
+    c.read(.Acc, r, 0, 4)
+    c.write(.Fp, at, .Acc, 4)
+    c.jump(failed)
+    c.bind(ok)
+}
+
+priv fn NativeCode.c_invoke(mut c: NativeCode, b: NativeBody, dst: u32, p: NativeSig, sig: CSignature) {
+    c.arguments(b, p, dst)
+    if c.x86() {
+        for a in p.args {
+            if a.shape.vector && a.memory is .None && a.lanes[0] is .Fp(i) {
+                begin_mem(mut c.x, .Rep, false, true, 0x6f, i.to_u8(), mem_operand(.Rsp, p.area().to_i32() + a.scratch))
+            }
+        }
+        if sig.variadic_from is .Some { c.imm(.Acc, p.fp) }
+    }
+    if sig.kind is .Indirect {
+        c.ld(.Ptr, .Sp, p.area().to_i32())
+        if c.x86() { call_r(mut c.x, .R11) } else { blr(mut c.a, .X11) }
+    } else if !c.x86() && b.dev { bl_sym(mut c.a, "${ARM64_C_IMPORT}_${sig.symbol}") }
+    else { c.call_c(b, sig.symbol) }
+}
+fn NativeCode.ccall(mut c: NativeCode, b: NativeBody, dst: u32, errno: Option<u32>, sig: CSignature, args: Vec<BirCallArg>) fails { NativeGap } {
+    if sig.callbacks.len() != 0 || sig.ctx_params.len() != 0 || (sig.target_mask & (1u8 << target_profile(c.on).os_tag())) == 0 { fail NativeGap.Call(.UnavailableCTargetOrCallback) }
+    if errno is .Some && (!c_ret_supports_errno(sig.ret) || sig.kind is .Address) { fail NativeGap.Call(.NonIntegerCErrno) }
+    if sig.kind is .Address {
+        if c.x86() { x64_mov_got(mut c.x, .Rax, if b.dev { "$X64_C_IMPORT${sig.symbol}" } else { sig.symbol.clone() }) }
+        else if !b.dev {
+            let name = if c.on is .Aarch64MacOs { "_${sig.symbol}" } else { sig.symbol.clone() }
+            adrp_sym(mut c.a, .X9, name.clone())
+            add_pageoff_sym(mut c.a, .X9, .X9, name)
+        } else { fail NativeGap.Call(.ImportedCAddress) }
+        c.put(b, dst, .Acc)?
+        return
+    }
+    let fixed = match sig.variadic_from { .Some(n) => n.to_u64(), .None => args.len() }
+    if fixed > args.len() || sig.params.len() != args.len() { fail NativeGap.Call(.CArgCount) }
+    let p = c.c_plan(b, b.ty(dst), sig, args, fixed)?
+    if sig.kind is .Indirect {
+        if args.len() == 0 || !(sig.params[0] is .Int { scalar: .U64 }) { fail NativeGap.Call(.InvalidIndirectTarget) }
+    } else if !(sig.kind is .Plain) { fail NativeGap.Call(.SpecialCDispatch(sig.symbol.clone())) }
+    let n = p.total()?
+    let temp = p.area().to_i32()
+    let done = c.label()
+    let nul = c.label()
+    let cleanup = c.label()
+    let strings = false
+    c.reserve(n)
+    for i in 0..args.len() {
+        c.arg_addr(b, args[i])?
+        if i == 0 && sig.kind is .Indirect {
+            c.ld(.Acc, .Ptr, 0)
+            c.zero_flags(.Acc)
+            c.guard(b, .Eq, .Kind(.AssertionFailed))
+            c.st(.Sp, temp, .Acc)
+        } else {
+            if sig.params[i] is .CStr | .Argv { strings = true }
+            c.c_arg(b, p, p.args[i], sig.params[i], i >= fixed, nul)?
+        }
+    }
+    if strings { c.cstrings(b, p, sig, false) }
+    c.c_invoke(b, dst, p, sig)
+    c.c_result(b, dst, p.ret, sig.ret)?
+    if errno is .Some(r) { c.c_errno(b, r, sig.ret, cleanup)? }
+    // Verify every non-nullable handle out-word before writing any staged
+    // out-parameter back so trapping never leaves live handles mutated.
+    for i in 0..args.len() {
+        if sig.params[i] is .HandlePtr { nullable: false } {
+            c.ld(.Acc, .Sp, temp + p.args[i].scratch)
+            c.zero_flags(.Acc)
+            c.guard(b, .Eq, .Kind(.AssertionFailed))
+        }
+    }
+    for i in 0..args.len() {
+        let a = p.args[i]
+        let tmp = temp + a.scratch
+        if sig.params[i] is .ScalarPtr { scalar, nullable } {
+            let skip = c.label()
+            c.ld(.Ptr, .Sp, tmp + 8)
+            if nullable { c.zero_flags(.Ptr); c.branch(.Eq, skip) }
+            let size = scalar_layout(scalar).size
+            c.read(.Acc, .Sp, tmp, size)
+            let inner = if nullable { native_c_inner(b, c.memo, a.ty)? } else { a.ty }
+            if b.m.types[inner.to_u64()] is .Bool { c.zero_flags(.Acc); c.set(.Acc, .Ne); size = 1 }
+            c.write(.Ptr, 0, .Acc, size)
+            c.bind(skip)
+        } else if sig.params[i] is .HandlePtr { nullable } {
+            let off = c.handle_offset(b, a.ty, nullable)?
+            c.ld(.Ptr, .Sp, tmp + 8)
+            c.ld(.Acc, .Sp, tmp)
+            c.st(.Ptr, off, .Acc)
+            if nullable {
+                let l = c.c_option(b, a.ty)?
+                c.zero_flags(.Acc)
+                c.set(.Acc, .Ne)
+                c.write(.Ptr, 0, .Acc, l.tag_size)
+            }
+        }
+    }
+    c.bind(cleanup)
+    if strings { c.cstrings(b, p, sig, true); c.jump(done) }
+    c.bind(nul)
+    if strings {
+        if errno is .Some(r) {
+            c.imm(.Acc, if b.m.types[b.ty(dst).to_u64()] is .Bool { 0 } else { 0xffff_ffff_ffff_ffff })
+            c.put(b, dst, .Acc)?
+            c.imm(.Acc, 22)
+            c.write(.Fp, b.reg(r), .Acc, 4)
+        } else { let trap = c.failure(b, .Kind(.AssertionFailed)); c.jump(trap) }
+    }
+    c.bind(done)
+    c.release(n)
+}
+
+/// Validate all arguments before allocating any C string. A NUL takes
+/// the errno edge without a foreign call or write-back. Scratch contains
+/// source, length, the optional heap owner and a 256-byte inline buffer.
+priv fn NativeCode.cstr_check(mut c: NativeCode, b: NativeBody, nul: Label) {
+    let ok = c.label()
+    c.zero_flags(.A3)
+    c.branch(.Eq, ok)
+    c.mov(.A0, .Acc)
+    c.imm(.A1, 0)
+    c.mov(.A2, .A3)
+    c.call_c(b, "memchr")
+    let r = c.result()
+    c.zero_flags(r)
+    c.branch(.Ne, nul)
+    c.bind(ok)
+}
+/// One allocation holds the pointer table, its null sentinel, and every
+/// terminated byte string. Both passes read the same SSO-aware spans. Only
+/// the index and the running byte total (then write cursor) cross libc calls.
+priv fn NativeCode.argv(mut c: NativeCode, b: NativeBody, at: i32, check: Option<Label>) {
+    let oom = c.failure(b, .Kind(.ArenaOutOfMemory))
+    let loop_at = c.label()
+    let done = c.label()
+    c.ld(.A3, .Sp, at + 8)
+    if check is .Some {
+        c.imm(.Tmp, std.i64.MAX.to_u64() / 8 - 1)
+        c.cmp(.A3, .Tmp)
+        c.branch(.Hi, oom)
+    }
+    c.shl(.A3, 3)
+    if check is .None {
+        c.add(.A3, .A0)
+        c.zero(.A3, 0, 8)
+    }
+    c.addr(.A3, .A3, 8)
+    c.st(.Sp, at + 32, .A3)
+    c.zero(.Sp, at + 24, 8)
+    c.bind(loop_at)
+    c.ld(.A4, .Sp, at + 24)
+    c.ld(.Tmp, .Sp, at + 8)
+    c.cmp(.A4, .Tmp)
+    c.branch(.Eq, done)
+    c.addr(.Tmp, .A4, 1)
+    c.st(.Sp, at + 24, .Tmp)
+    c.ld(.Ptr, .Sp, at)
+    c.mov(.A2, .A4)
+    c.scale(.A2, 24)
+    c.add(.Ptr, .A2)
+    c.parts(true)
+    c.ld(.A0, .Sp, at + 32)
+    if check is .Some(nul) {
+        c.imm(.Tmp, std.i64.MAX.to_u64())
+        c.sub(.Tmp, .A0)
+        c.cmp(.A3, .Tmp)
+        c.branch(.Hs, oom)
+        c.add(.A0, .A3)
+        c.addr(.A0, .A0, 1)
+        c.st(.Sp, at + 32, .A0)
+        c.cstr_check(b, nul)
+    } else {
+        c.shl(.A4, 3)
+        c.ld(.Tmp, .Sp, at + 16)
+        c.add(.A4, .Tmp)
+        c.st(.A4, 0, .A0)
+        c.mov(.A1, .Acc)
+        c.mov(.A2, .A3)
+        c.add(.A3, .A0)
+        c.addr(.A3, .A3, 1)
+        c.st(.Sp, at + 32, .A3)
+        c.terminated_copy(b)
+    }
+    c.jump(loop_at)
+    c.bind(done)
+}
+priv fn NativeCode.terminated_copy(mut c: NativeCode, b: NativeBody) {
+    let done = c.label()
+    c.mov(.Acc, .A0)
+    c.add(.Acc, .A2)
+    c.zero(.Acc, 0, 1)
+    c.zero_flags(.A2)
+    c.branch(.Eq, done)
+    c.call_c(b, "memcpy")
+    c.bind(done)
+}
+priv fn NativeCode.cstrings(mut c: NativeCode, b: NativeBody, p: NativeSig, sig: CSignature, release: bool) {
+    for i in 0..sig.params.len() {
+        if !(sig.params[i] is .CStr | .Argv) { continue }
+        let a = p.args[i]
+        let at = p.area().to_i32() + a.scratch
+        let done = c.label()
+        if release {
+            c.ld(.A0, .Sp, at + 16)
+            c.zero_flags(.A0)
+            c.branch(.Eq, done)
+            c.call_c(b, "free")
+            c.bind(done)
+            continue
+        }
+        let ready = c.label()
+        let argv = sig.params[i] is .Argv
+        if argv { c.ld(.A0, .Sp, at + 32) }
+        else {
+            c.zero(.Sp, at + 16, 8)
+            c.addr(.A0, .Sp, at + 24)
+            c.ld(.A2, .Sp, at + 8)
+            c.imm(.Tmp, 256)
+            c.cmp(.A2, .Tmp)
+            c.branch(.Lo, ready)
+            c.addr(.A0, .A2, 1)
+            c.zero_flags(.A0)
+            c.guard(b, .Eq, .Kind(.ArenaOutOfMemory))
+        }
+        c.call_c(b, "malloc")
+        let ret = c.result()
+        c.mov(.A0, ret)
+        c.zero_flags(.A0)
+        c.guard(b, .Eq, .Kind(.ArenaOutOfMemory))
+        c.st(.Sp, at + 16, .A0)
+        c.bind(ready)
+        c.stage(p, a.lanes[0], .A0, 8)
+        if argv { c.argv(b, at, .None) }
+        else {
+            c.ld(.A1, .Sp, at)
+            c.ld(.A2, .Sp, at + 8)
+            c.terminated_copy(b)
+        }
+    }
+}
+priv fn NativeCode.c_option(mut c: NativeCode, b: NativeBody, ty: u32) -> EnumLayout fails { NativeGap } {
+    let .Enum { def } = b.m.types[ty.to_u64()] else { fail NativeGap.Layout(ty) }
+    enum_layout(b.m, mut c.memo, def) ?? fail NativeGap.Layout(ty)
+}
+priv fn native_c_inner(b: NativeBody, memo: AbiMemo, ty: u32) -> u32 fails { NativeGap } {
+    let .Enum { def } = b.m.types[ty.to_u64()] else { fail NativeGap.Layout(ty) }
+    let row = memo_enum_row(memo, def) ?? fail NativeGap.Layout(ty)
+    let opt = b.m.enums[row.to_u64()]
+    if opt.variants.len() != 2 || opt.variants[1].fields.len() != 1 { fail NativeGap.Layout(ty) }
+    opt.variants[1].fields[0].ty
+}
+priv fn NativeCode.c_tag(mut c: NativeCode, b: NativeBody, ty: u32) fails { NativeGap } {
+    let layout = c.c_option(b, ty)?
+    if !(layout.encoding is .Tagged) { fail NativeGap.Layout(ty) }
+    c.read(.Acc, .Ptr, 0, layout.tag_size)
+    c.zero_flags(.Acc)
+}
+priv fn NativeCode.handle_offset(mut c: NativeCode, b: NativeBody, ty: u32, nullable: bool) -> i32 fails { NativeGap } {
+    if nullable {
+        let inner = native_c_inner(b, c.memo, ty)?
+        let at = c.offset(b, ty, .Some(1), 0)?
+        return at + c.handle_offset(b, inner, false)?
+    }
+    if is_transparent_u64_struct(b.m, ty) { return 0 }
+    c.offset(b, ty, .Some(0), 0)?
+}
+priv fn NativeCode.pointer_result(mut c: NativeCode, b: NativeBody, dst: u32, ret: CRet) fails { NativeGap } {
+    let ty = b.ty(dst)
+    let string = ret is .NullableCStr
+    let nullable = string || ret is .Handle { nullable: true }
+    let at = b.reg(dst)
+    let r = c.result()
+    c.mov(.A1, r)
+    c.clear_reg(b, dst)
+    let done = c.label()
+    if nullable {
+        let l = c.c_option(b, ty)?
+        if niche_in_payload(l) && string {
+            let none = encoded_unit(l, 0) ?? fail NativeGap.Layout(ty)
+            c.imm(.Tmp, none)
+            c.write(.Fp, at + niche_offset(l).to_i32(), .Tmp, l.tag_size)
+        } else if !(l.encoding is .Tagged) { fail NativeGap.Layout(ty) }
+        c.zero_flags(.A1)
+        c.branch(.Eq, done)
+        if l.encoding is .Tagged {
+            c.imm(.Tmp, 1)
+            c.write(.Fp, at, .Tmp, l.tag_size)
+        }
+    } else { c.zero_flags(.A1); c.guard(b, .Eq, .Kind(.AssertionFailed)) }
+    if string {
+        b.require_buf()?
+        let off = c.offset(b, ty, .Some(1), 0)?
+        let tmp = b.frame.saved
+        c.st(.Fp, tmp, .A1)
+        c.mov(.A0, .A1)
+        c.call_c(b, "strlen")
+        c.st(.Fp, tmp + 8, r)
+        c.mov(.A1, r)
+        c.ld(.A0, .Fp, tmp)
+        c.call_sym("blood_dev_str_utf8_valid")
+        c.mask(r, 255)
+        c.zero_flags(r)
+        c.guard(b, .Eq, .Kind(.Utf8Boundary))
+        c.addr(.A0, .Fp, at + off)
+        c.ld(.A1, .Fp, tmp)
+        c.ld(.A2, .Fp, tmp + 8)
+        c.helper(b.sites, .A3, "str_copy_bytes")
+    } else {
+        let off = c.handle_offset(b, ty, nullable)?
+        c.st(.Fp, at + off, .A1)
+    }
+    c.bind(done)
+}

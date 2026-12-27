@@ -1,0 +1,426 @@
+/// Exercise the real host against an isolated PTY. The Linux ioctl numbers here are
+/// test fixtures: production raw mode and window queries use the platform headers.
+namespace terminal;
+
+test "std os signal and timer constants match darwin" {
+    let filt_ok: bool = (std.os.EVFILT_READ == -1 && std.os.EVFILT_WRITE == -2)
+        && (std.os.EVFILT_SIGNAL == -6 && std.os.EVFILT_TIMER == -7);
+    let note_a: bool = (std.os.NOTE_SECONDS == 1 && std.os.NOTE_USECONDS == 2)
+        && (std.os.NOTE_NSECONDS == 4 && std.os.NOTE_ABSOLUTE == 8);
+    let note_b: bool = (std.os.NOTE_LEEWAY == 16 && std.os.NOTE_CRITICAL == 32)
+        && (std.os.NOTE_BACKGROUND == 64 && std.os.NOTE_MACH_CONTINUOUS_TIME == 128);
+    let misc_ok: bool = std.os.NOTE_MACHTIME == 256
+        && std.os.SIGWINCH == 28
+        && std.os.TIOCGWINSZ == (if std.os.linux() { 0x5413 } else { 0x4008_7468 });
+    assert filt_ok;
+    assert note_a;
+    assert note_b;
+    assert misc_ok;
+}
+
+fn tty_test_close(fd: i32) needs { std.os.Libc } {
+    let _ = (try std.os.close(move std.os.from_raw(fd))).ok()
+}
+
+/// Read through short writes, with a bounded wait if a mode was skipped.
+fn tty_expect(fd: i32, want: [u8]) -> bool needs { std.os.Libc, HostSys } fails { std.os.Errno } {
+    let chunk: [u8; 256] = [0; 256]
+    loop (at: u64 = 0) {
+        if at == want.len { break std.os.term_poll(fd, std.os.POLLIN, 0) == 0 }
+        if std.os.term_poll(fd, std.os.POLLIN, 1000) != 1 { break false }
+        let n = std.os.Libc.read(fd, mut chunk)?
+        if n <= 0 || n.to_u64() > want.len - at { break false }
+        let end = at + n.to_u64()
+        if !std.bytes.eq(chunk[0..n.to_u64()], want[at..end]) { break false }
+        continue(end)
+    }
+}
+
+fn tty_o_noctty() -> i32 {
+    if std.os.linux() { 0x100i32 } else { 0x20000i32 }
+}
+
+fn tty_tiocswinsz() -> u64 {
+    if std.os.linux() { 0x5414u64 } else { 0x8008_7467u64 }
+}
+
+/// Open a POSIX PTY master/slave peer path via `/dev/ptmx` (Linux devpts or macOS TIOCPTY*).
+fn tty_open_pty_master_and_path() -> (i32, str) needs { std.os.Libc } fails { std.os.Errno } {
+    let master_flags: i32 = if std.os.linux() { std.os.O_RDWR } else { std.os.O_RDWR | tty_o_noctty() }
+    let master: i32 = std.os.Libc.open("/dev/ptmx", master_flags, 0u32)?
+    let peer: str = try {
+        let value = std.os.SockValue { bytes: [0u8; 128] }
+        if std.os.linux() {
+            let _ = std.os.Libc.ioctl(master, 0x4004_5431u64, mut value)?
+            let _ = std.os.Libc.ioctl(master, 0x8004_5430u64, mut value)?
+            "/dev/pts/${std.os.SockValue.load_u32_le(value, 0u64)}"
+        } else {
+            let _ = std.os.Libc.ioctl(master, 0x2000_7454u64, mut value)? // TIOCPTYGRANT
+            let _ = std.os.Libc.ioctl(master, 0x2000_7452u64, mut value)? // TIOCPTYUNLK
+            let _ = std.os.Libc.ioctl(master, 0x4080_7453u64, mut value)? // TIOCPTYGNAME
+            let nul: u64 = std.bytes.find_byte(value.bytes, 0u64, 128u64, 0u8)
+            std.text.from_utf8_lossy(value.bytes[0u64..nul])
+        }
+    } catch {
+        std.os.Errno { code } => {
+            tty_test_close(master)
+            fail std.os.Errno { code }
+        },
+    }
+    (master, peer)
+}
+
+/// Whether `attrs` has raw-mode `c_lflag` (ISIG|ICANON|ECHO|IEXTEN) cleared.
+fn tty_lflag_is_raw(attrs: std.os.SockValue) -> bool {
+    if std.os.linux() {
+        (std.os.SockValue.load_u32_le(attrs, 12u64) & 0x800bu32) == 0u32
+    } else {
+        (std.os.SockValue.load_u32_le(attrs, 24u64) & 0x588u32) == 0u32
+    }
+}
+
+/// Whether `attrs` has `OPOST` cleared in `c_oflag`.
+priv fn tty_opost_is_off(attrs: std.os.SockValue) -> bool {
+    let off: u64 = if std.os.linux() { 4u64 } else { 8u64 }
+    (std.os.SockValue.load_u32_le(attrs, off) & 1u32) == 0u32
+}
+
+/// TCGETS / TIOCGETA: compare the kernel's opaque snapshot before entry and after restoration.
+fn tty_attrs(fd: i32) -> std.os.SockValue needs { std.os.Libc } fails { std.os.Errno } {
+    let attrs = std.os.SockValue { bytes: [0; 128] }
+    let req: u64 = if std.os.linux() { 0x5401u64 } else { 0x4048_7413u64 }
+    let _ = std.os.Libc.ioctl(fd, req, mut attrs)?
+    attrs
+}
+
+/// Compare two `tty_attrs` snapshots, ignoring macOS's transient kernel-managed `PENDIN` bit
+/// (`0x2000_0000` in `c_lflag`, byte 27), which Darwin sets when returning from raw to canonical mode.
+fn tty_attrs_eq(a: std.os.SockValue, b: std.os.SockValue) -> bool {
+    if std.os.linux() { return std.bytes.eq(a.bytes, b.bytes) }
+    let x: std.os.SockValue = a
+    let y: std.os.SockValue = b
+    x.bytes[27u64] = x.bytes[27u64] & 0xDFu8
+    y.bytes[27u64] = y.bytes[27u64] & 0xDFu8
+    std.bytes.eq(x.bytes, y.bytes)
+}
+
+/// Compare two `F_GETFL` snapshots, ignoring XNU's sticky internal `FWASWRITTEN` bit (`0x10000`),
+/// which macOS exposes after the first `write()` to a PTY and `F_SETFL` cannot clear.
+fn tty_flags_eq(a: i32, b: i32) -> bool {
+    if std.os.linux() { return a == b }
+    let mask: i32 = 0x7FFF_FFFFi32 ^ 0x10000i32
+    (a & mask) == (b & mask)
+}
+
+priv fn tty_live(mut h: Host, master: i32) -> bool needs { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } fails { std.os.Errno } {
+    let raw = tty_attrs(h.in_fd)?
+    assert tty_lflag_is_raw(raw) && tty_opost_is_off(raw)
+    assert tty_expect(master, b"\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?2004h\x1b[?1003h\x1b[?1006h\x1b[?2048h")?
+
+    // TIOCSWINSZ: size queries and the wake pipe must see the same dimensions.
+    let ws = std.os.SockValue { bytes: [0; 128] }
+    std.os.SockValue.put_u32_le(mut ws, 0, (132u32 << 16) | 43u32)
+    let _ = std.os.Libc.ioctl(master, tty_tiocswinsz(), mut ws)?
+    assert h.size() == winsize_cells(132, 43)
+    let buf: [u8; 64] = [0; 64]
+    assert std.sys.ProcSys.kill(std.os.current_pid().to_i32(), std.os.SIGWINCH) == 0
+    let n = h.read(h.now() + 2_000_000_000, mut buf)
+    assert n > 0 && std.bytes.eq(buf[0..n.to_u64()], b"\x1b[=48;43;132;0;0t")
+    // The wake was drained. An idle wait expires instead of repeating the resize.
+    assert h.read(h.now() + 1_000_000, mut buf) == 0
+    let blocked = Modes { want: MODE_KITTY | MODE_PIXELS | MODE_THEME }
+    assert h.apply(mut blocked) && blocked.on == 0 && blocked.want == 0
+    h.opts.kitty = true
+    h.opts.probes = true
+    let modes = Modes { want: MODE_KITTY | MODE_PIXELS | MODE_THEME }
+    assert h.apply(mut modes)
+    tty_expect(master, b"\x1b[>31u\x1b[?u\x1b[?1016h\x1b[?1016\x24p\x1b[?2031h")?
+}
+
+priv fn tty_roundtrip() needs { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } fails { std.os.Errno } {
+    let (master, peer) = tty_open_pty_master_and_path()?
+    defer { tty_test_close(master) }
+    let no_ctty: i32 = tty_o_noctty()
+    let fd = std.os.Libc.open(peer, std.os.O_RDWR | no_ctty, 0)?
+    defer { tty_test_close(fd) }
+    let before = tty_attrs(fd)?
+    let flags = std.os.Libc.fcntl(fd, std.os.F_GETFL, 0)?
+    let opts = HostOptions { kitty: false, probes: false }
+    let h = provide { std.sys.Env.Empty } { host_open_fds(fd, fd, opts) }
+    let live = h.is_tty() && (try { tty_live(mut h, master)? } catch { std.os.Errno { .. } => false })
+    let rc = Host.close(move h)
+    assert live && rc == 0
+    assert tty_expect(master, b"\x1b[?2031l\x1b[?1016l\x1b[<u\x1b[?2048l\x1b[?1006l\x1b[?1003l\x1b[?2004l\x1b[?1004l\x1b[?2026l\x1b]8;;\x1b\\\x1b[0m\x1b[?25h\x1b[r\x1b[?1049l")?
+    let restored = tty_attrs(fd)?
+    assert tty_attrs_eq(before, restored)
+    assert tty_flags_eq(std.os.Libc.fcntl(fd, std.os.F_GETFL, 0)?, flags)
+
+    // A read-only tty passes isatty but rejects the first mode. Roll back raw mode,
+    // release the exclusive slot and remove the watch before another open.
+    let ro = std.os.Libc.open(peer, std.os.O_RDONLY | no_ctty, 0)?
+    defer { tty_test_close(ro) }
+    let broken = provide { std.sys.Env.Empty } { host_open_fds(fd, ro, opts) }
+    let failed = !broken.is_tty()
+    let status = Host.close(move broken)
+    assert failed && status == std.os.EBADF
+    let rolled_back = tty_attrs(fd)?
+    assert tty_attrs_eq(before, rolled_back)
+    assert tty_flags_eq(std.os.Libc.fcntl(fd, std.os.F_GETFL, 0)?, flags)
+
+    let plain = provide { std.sys.Env.Empty } { host_open_fds(fd, fd, HostOptions { mouse: false, kitty: false, probes: false }) }
+    let plain_status = Host.close(move plain)
+    assert plain_status == 0
+    assert tty_expect(master, b"\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?2004h\x1b[?2048h\x1b[?2048l\x1b[?2004l\x1b[?1004l\x1b[?2026l\x1b]8;;\x1b\\\x1b[0m\x1b[?25h\x1b[r\x1b[?1049l")?
+    let inline_host = provide { std.sys.Env.Empty } { host_open_fds(fd, fd, HostOptions { inline: 1, kitty: false, probes: false }) }
+    let inline_status = Host.close(move inline_host)
+    assert inline_status == 0
+    assert tty_expect(master, b"\x1b[?25l\x1b[?1004h\x1b[?2004h\x1b[?2048h\r\x1b[J\x1b7\x1b8\x1b[0m\r\n\x1b[?2048l\x1b[?2004l\x1b[?1004l\x1b[?2026l\x1b]8;;\x1b\\\x1b[0m\x1b[?25h")?
+}
+
+test "a real pty restores modes, flags and raw settings, wakes on SIGWINCH and rolls back failed entry" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } {
+        assert (try tty_roundtrip()) is .Ok { .. }
+    }
+}
+
+priv fn tty_r4_sigwinch_wait_ex() -> bool needs { HostSys, TermWakeCtlSys, std.os.Libc, std.os.TermWaitBridge, std.os.ExitCleanup, std.sys.ProcSys } fails { std.os.Errno } {
+    if std.os.target_os() >= 2u8 { return false }
+    let (master, peer) = tty_open_pty_master_and_path()?
+    defer { tty_test_close(master) }
+    let fd = std.os.Libc.open(peer, std.os.O_RDWR | tty_o_noctty(), 0)?
+    defer { tty_test_close(fd) }
+    let h = provide { std.sys.Env.Empty } { host_open_fds(fd, fd, HostOptions { kitty: false, probes: false }) }
+    let entered: bool = h.is_tty()
+    // Without a user WakeChannel open, SIGWINCH-only wait_ex(-1, -1, 0) must return 0 (not -EBADF).
+    let idle0: i32 = std.os.term_wait_ex(-1i32, -1i32, 0i64)
+    let killed: bool = std.sys.ProcSys.kill(std.os.current_pid().to_i32(), std.os.SIGWINCH) == 0
+    let got_winch: i32 = std.os.term_wait_ex(-1i32, -1i32, 2_000_000_000i64)
+    let idle1: i32 = std.os.term_wait_ex(-1i32, -1i32, 0i64)
+    // A borrowed host on the same fd must not target the raw host's slot or tear down SIGWINCH.
+    let hb = Host.from_fds(-1i32, fd)
+    let borrowed_refused: bool = !hb.set_cursor_shape(CursorShape.Bar)
+    let hb_rc: i32 = Host.close(move hb)
+    let still_alive: i32 = std.os.term_wait_ex(-1i32, -1i32, 0i64)
+    let rc: i32 = Host.close(move h)
+    let after_close: i32 = std.os.term_wait_ex(-1i32, -1i32, 0i64)
+    entered && idle0 == 0i32 && killed && (got_winch & WAIT_RESIZE) != 0i32 && idle1 == 0i32
+        && borrowed_refused && hb_rc == 0i32 && still_alive == 0i32
+        && rc == 0i32 && after_close == -std.os.EBADF
+}
+
+test "r4 blood_term_wait_ex supports SIGWINCH-only wait and borrowed host keeps watcher alive" {
+    if std.os.target_os() < 2u8 {
+        let ok: bool = provide { HostSys, TermWakeCtlSys, std.os.Libc, TermExitBridgeLive, std.os.ExitCleanup, std.sys.ProcSys } {
+            try { tty_r4_sigwinch_wait_ex()? } catch { std.os.Errno { .. } => false }
+        }
+        assert ok
+    } else {
+        assert std.os.target_os() >= 2u8
+    }
+}
+
+@derive(Copy)
+priv struct TttTurn {
+    decoded: u64,
+    bytes: u64,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ttt_zero_heap_batch_turn(
+    mut h: Host,
+    mut g: Grid,
+    mut enc: Encoder,
+    mut dec: Decoder,
+    mut rx: std.bytes.Bytes,
+    mut tx: std.bytes.Bytes,
+) -> TttTurn needs { HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let cap = rx.cap()
+    rx.resize(cap, 0u8)
+    let n = h.read(h.now() + 1_000_000_000, mut rx.slice_mut(0, cap))
+    if n <= 0 {
+        TttTurn { decoded: 0, bytes: 0 }
+    } else {
+        rx.truncate(n.to_u64())
+        let decoded: u64 = loop (count: u64 = 0, col: u64 = 0) {
+            let item: Event = next_event(rx.view_of(), mut dec, false);
+            match item {
+                Event.None => break count,
+                Event.Key { code, mods: _, kind: _, key: _, us_key: _ } => {
+                    put_char(mut g, col, 0, std.text.Char(code), default_style());
+                    continue(count + 1, col + 1)
+                },
+                Event.Mouse { col: mc, row: mr, button: _, mods: _, kind: _, sub_x: _, sub_y: _ } => {
+                    put_char(mut g, mc.to_u64(), mr.to_u64(), std.text.Char(88), default_style());
+                    continue(count + 1, col)
+                },
+                _ => continue(count + 1, col),
+            }
+        };
+        decoder_compact(mut dec, mut rx);
+        tx.clear();
+        let frame_bytes = diff(mut g, mut enc, mut tx)
+        if h.write(tx.view_of()) { TttTurn { decoded, bytes: frame_bytes } } else { TttTurn { decoded: 0, bytes: 0 } }
+    }
+}
+
+test "steady state input diff flush batch allocates zero heap" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } {
+        let g: Grid = new_grid(120, 40);
+        let enc: Encoder = new_encoder(true);
+        encoder_on_mode(mut enc, MODE_SYNC, 1);
+        let dec: Decoder = decoder();
+        let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(TTY_RX_CAP);
+        rx.push_byte(0);
+        rx.clear();
+        let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(frame_capacity(120, 40));
+        diff(mut g, mut enc, mut tx);
+        tx.clear();
+
+        let fds = std.sys.PipePair { read: -1, write: -1 }
+        assert (try std.sys.ProcSys.pipe(mut fds)) is .Ok { .. }
+        defer {
+            tty_test_close(fds.read)
+            tty_test_close(fds.write)
+        }
+        assert (std.os.Libc.write(fds.write, b"abc\x1b[<0;12;5M") ?? 0) > 0
+        // Loop one frame through a real pipe. No raw-mode registration belongs to this host.
+        let h = host_from_fds(fds.read, fds.write)
+        let before = std.perf.heap_allocs()
+        let res = ttt_zero_heap_batch_turn(mut h, mut g, mut enc, mut dec, mut rx, mut tx)
+        let after = std.perf.heap_allocs()
+        host_disarm(mut h)
+        let rc = Host.close(move h)
+        assert rc == 0 && res.decoded == 4 && res.bytes > 16
+        assert after == before && rx.len() == 0
+        assert tty_expect(fds.read, tx.view_of()) ?? false
+        assert (front_cell(g, 0, 0).a & 0xffff_ffff) == 97 && (front_cell(g, 1, 0).a & 0xffff_ffff) == 98
+        assert (front_cell(g, 2, 0).a & 0xffff_ffff) == 99 && (front_cell(g, 11, 4).a & 0xffff_ffff) == 88
+    }
+}
+
+/// Keep draining to EOF even on a mismatch so the writer can always finish.
+priv fn tty_check_frames(fd: i32, total: u64) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let part: [u8; 1024] = [0; 1024]
+    let ok = true
+    loop (at: u64 = 0) {
+        let n: i64 = try { std.os.Libc.read(fd, mut part)? } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue(at) } else { fail std.os.Errno { code } },
+        }
+        if n <= 0 { break ok && n == 0 && at == total }
+        for i in 0..n.to_u64() {
+            if part[i] != ((at + i) % 251).to_u8() { ok = false }
+        }
+        continue(at + n.to_u64())
+    }
+}
+
+test "Host.write resumes short nonblocking writes without losing or repeating a byte" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // A cooperative single-threaded interpreter cannot run a blocking pipe reader.
+        if std.tasks.Tasks.width() < 2 { return }
+        let fds = std.sys.PipePair { read: -1, write: -1 }
+        let _ = std.sys.ProcSys.pipe(mut fds)?
+        let reader = fds.read
+        defer { tty_test_close(reader) }
+        // Linux F_SETPIPE_SZ rounds up to a page; on macOS exceed the 64 KiB pipe buffer.
+        let total: u64 = if std.os.linux() {
+            let cap = std.os.Libc.fcntl(fds.write, 1031, 4096)?
+            3u64 * cap.to_u64() + 1
+        } else {
+            4u64 * 65536u64 + 1
+        }
+        let _ = std.os.Libc.fcntl(fds.write, std.os.F_SETFL, std.os.O_NONBLOCK)?
+        let bytes = std.bytes.Bytes.with_capacity(total)
+        for i in 0..total { bytes.push_byte((i % 251).to_u8()) }
+        let ok: bool = scope {
+            let drain: std.tasks.Task<bool, std.os.Errno> = fork { tty_check_frames(reader, total)? }
+            let h = host_from_fds(-1, fds.write)
+            let sent = h.write(bytes.view_of())
+            host_disarm(mut h)
+            let status = Host.close(move h)
+            tty_test_close(fds.write)
+            let received = std.tasks.Task.join<bool, std.os.Errno>(move drain).ok() ?? false
+            sent && status == 0 && received
+        }
+        assert ok
+    }
+}
+
+priv fn tty_r8_inline_resize_teardown() -> bool needs { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } fails { std.os.Errno } {
+    if std.os.target_os() >= 2u8 { return true }
+    let (master, peer) = tty_open_pty_master_and_path()?
+    defer { tty_test_close(master) }
+    let fd = std.os.Libc.open(peer, std.os.O_RDWR | tty_o_noctty(), 0)?
+    defer { tty_test_close(fd) }
+    // Start at 4 rows with requested inline height 8 -> initial reservation clamps to 4 (CSI 3 B).
+    let ws = std.os.SockValue { bytes: [0; 128] }
+    ws.bytes[0] = 4u8; ws.bytes[2] = 80u8; // struct winsize { u16 ws_row=4, ws_col=80, ... } little-endian
+    let _ = std.os.Libc.ioctl(fd, tty_tiocswinsz(), mut ws)?
+    // Prepare the resized 8-row inline Screen before opening linear `h` (no fallible calls while `h` is live).
+    let look: Look = Look { theme: ui.tokens.Theme.Dark, depth: ColorDepth.Truecolor }
+    let u = Screen.new(look, 80u16, 4u16)
+    u.inline = 8u16
+    u.trows = 4u16
+    encoder_inline(mut u.enc)
+    let _ = sc_apply_term_size(mut u, 80u16, 24u16)
+    let ch_a = std.text.Char('A')
+    let ch_b = std.text.Char('B')
+    let ch_c = std.text.Char('C')
+    let st_0 = style_fg(rgb(0u8, 0u8, 0u8))
+    put_char(mut u.grid, 0u64, 0u64, ch_a, st_0)
+    let n_bytes: u64 = u.present(1u64)
+    // A second resize after present() must not prevent show() from raising teardown to the encoded 8 rows.
+    let _ = sc_apply_term_size(mut u, 80u16, 6u16)
+    let h = provide { std.sys.Env.Empty } { host_open_fds(fd, fd, HostOptions { inline: 8u16, kitty: false, probes: false }) }
+    let init_ok: bool = h.is_tty() && h.inline_rows() == 4u16
+    let e_init: bool = match (try tty_expect(master, b"\x1b[?25l\x1b[?1004h\x1b[?2004h\x1b[?2048h\r\x1b[J\n\n\n\x1b[3A\x1b7")) { .Ok(v) => v, .Err { .. } => false }
+    // Push a later step (cursor shape) so the inline slot sits strictly between it and ?2048l.
+    let shape_ok: bool = h.set_cursor_shape(CursorShape.Bar)
+    let e_shape: bool = match (try tty_expect(master, b"\x1b[6 q")) { .Ok(v) => v, .Err { .. } => false }
+    // Grow PTY to 24 rows and update via Screen.show -> inline teardown updates in place to 8 (CSI 7 B).
+    ws.bytes[0] = 24u8
+    let io_ok: bool = (try std.os.Libc.ioctl(fd, tty_tiocswinsz(), mut ws)) is .Ok { .. }
+    let show_ok: bool = h.show(mut u, n_bytes)
+    let e_frame: bool = match (try tty_expect(master, u.out.view_of()[0..n_bytes])) { .Ok(v) => v, .Err { .. } => false }
+    let grew_ok: bool = h.inline_rows() == 8u16
+    // Now present the 6-row shrink frame: partial write of 1 byte must NOT shrink teardown yet.
+    let n_sh: u64 = u.present(2u64)
+    let part_ok: bool = n_sh > 1u64 && h.show(mut u, 1u64) && h.inline_rows() == 8u16
+    let e_part: bool = match (try tty_expect(master, u.out.view_of()[0..1])) { .Ok(v) => v, .Err { .. } => false }
+    // A subsequent cell-only diff (no td_area) must NOT lower teardown to 6 either.
+    put_char(mut u.grid, 0u64, 0u64, ch_b, st_0)
+    let n_cell: u64 = u.present(3u64)
+    let cell_ok: bool = n_cell > 0u64 && h.show(mut u, n_cell) && h.inline_rows() == 8u16
+    let e_cell: bool = match (try tty_expect(master, u.out.view_of()[0..n_cell])) { .Ok(v) => v, .Err { .. } => false }
+    // Re-encoding and fully writing the 6-row reservation DOES lower teardown to 6.
+    inline_area(mut u.enc, 6u64)
+    let n_sh2: u64 = u.present(4u64)
+    let full_sh_ok: bool = n_sh2 > 0u64 && h.show(mut u, n_sh2) && h.inline_rows() == 6u16
+    let e_sh: bool = match (try tty_expect(master, u.out.view_of()[0..n_sh2])) { .Ok(v) => v, .Err { .. } => false }
+    // A 5-row shrink frame superseded by a cell-only present() before show() must NOT lower teardown to 5.
+    let _ = sc_apply_term_size(mut u, 80u16, 5u16)
+    let _ = u.present(5u64)
+    put_char(mut u.grid, 0u64, 0u64, ch_c, st_0)
+    let n_sup: u64 = u.present(6u64)
+    let sup_ok: bool = n_sup > 0u64 && h.show(mut u, n_sup) && h.inline_rows() == 6u16
+    let e_sup: bool = match (try tty_expect(master, u.out.view_of()[0..n_sup])) { .Ok(v) => v, .Err { .. } => false }
+    // Shrink to 5 rows via set_inline_rows, then clamp above inline limit back to 8, then check close.
+    let shrink_ok: bool = part_ok && e_part && cell_ok && e_cell && full_sh_ok && e_sh && sup_ok && e_sup && h.set_inline_rows(5u16) && h.inline_rows() == 5u16
+    let clamp_ok: bool = h.set_inline_rows(99u16) && h.inline_rows() == 8u16
+    // Shrink once more to 6 so final teardown differs from both 4 and 8.
+    let final_set: bool = h.set_inline_rows(6u16) && h.inline_rows() == 6u16
+    let rc: i32 = Host.close(move h)
+    // Exact LIFO order: cursor shape reset, updated inline off (CSI 5 B), then enter inverses.
+    let e_close: bool = tty_expect(master, b"\x1b[0 q\x1b8\x1b[0m\r\x1b[5B\n\x1b[?2048l\x1b[?2004l\x1b[?1004l\x1b[?2026l\x1b]8;;\x1b\\\x1b[0m\x1b[?25h")?
+    init_ok && e_init && shape_ok && e_shape && io_ok && show_ok && e_frame && grew_ok && shrink_ok && clamp_ok && final_set && rc == 0i32 && e_close
+}
+
+test "inline teardown updates in place on PTY resize without duplicating DECRC" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } {
+        assert match (try tty_r8_inline_resize_teardown()) { .Ok(v) => v, .Err { .. } => false }
+    }
+}

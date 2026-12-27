@@ -1,0 +1,398 @@
+/// Zero-copy M1/M2 parallel binding: up to 32 pool workers read the
+/// caller's `SourceUnit`s, the R1 `NameIndex`, `DotIndex` and `own_lins` in place. M1 parses each
+/// file once and hands its `Surface` to M2, which binds and frees it (zero per-file projection
+/// copies, zero `open_draft` waves).
+namespace blood.ingest;
+
+/// Classification of a bound definition for staging without decoding `blood.Def`.
+@derive(Copy)
+pub enum BoundKind { Plain, TraitOrService, DeriveStub }
+
+/// Unresolved `@deriver` attribute role parsed in M1 for one trait declaration row.
+@derive(Eq)
+priv enum M1AttrRole {
+    Absent
+    BundleAttrs
+    OwnedBy(str)
+}
+
+/// Rare per-declaration metadata stored in `M1FileInfo.extras` so ordinary rows carry only a
+/// 4-byte `Option<std.NonMaxU32>` index on `M1DeclRow`.
+priv struct M1DeclExtra {
+    /// Trait lexical namespace and parsed `@deriver` `outputs`, `forward_derives`, and
+    /// `expand_derives` (non-empty only on multi-item or expanding deriver traits; carried into
+    /// `NameIndex.trait_outputs`).
+    priv trait_lex: str = ""
+    priv outputs: Vec<M1DeriveOut> = []
+    priv forward_derives: Vec<str> = []
+    priv expand_derives: Vec<str> = []
+    /// Parsed `@deriver` attribute role (`attrs` or `attr_owner`).
+    priv attr_role: M1AttrRole = .Absent
+    /// Operation names in declaration order for `service` items (`None` for non-services;
+    /// `Some([])` for an empty service), carried into `NameIndex.service_ops` for `{op}` expansion.
+    priv service_ops: Option<Vec<str>> = .None
+    /// Member names reserved against sibling declarations in the same scope (trait ops and enum variants).
+    priv reserved_members: Vec<str> = []
+}
+
+/// One declaration row returned by an M1 worker. `item_idx` is the row's slot in the file's
+/// `own_lins`: written items first, then the file's derive claims (`surface_derive_claims` order).
+/// Rare `@deriver`/service/member metadata and `ClaimHead` payloads live in `M1FileInfo.extras`
+/// and `M1FileInfo.claims`, indexed by 4-byte `Option<std.NonMaxU32>` slots.
+pub struct M1DeclRow {
+    projection: Option<ItemProjection> = .None
+    key: BindKey
+    store_name: str
+    /// The canonical public impl slot survives a change in marker spelling.
+    /// Named items, private impls and derive claims bind by name instead.
+    impl_slot: Option<Lineage> = .None
+    span: blood.TextSpan
+    /// Index into `M1FileInfo.claims`. A synthetic marker stays an Item, never a written impl slot.
+    priv claim: Option<std.NonMaxU32> = .None
+    /// Index into `M1FileInfo.extras`, set only when at least one rare field is non-default.
+    priv extra: Option<std.NonMaxU32> = .None
+    item_idx: u32 = 0u32
+    /// Whether this item declares a type that may own companions (`is_companion_owner_decl`).
+    type_owner: bool = false
+    /// Whether this item is a `test` or `prop` declaration (`SurfaceItemKind.Test`).
+    is_test: bool = false
+    /// Whether this row's projection may fold into its owner type's enclosing namespace after R1.
+    fold_companion: bool = false
+    /// Whether this item is a non-function declaration whose bare name can carry dotted members or
+    /// fields (`const`, `struct`, `enum`, `trait`, `service`, `layer`, `bundle`, `type`).
+    is_non_fn: bool = false
+}
+
+/// Append `row` to `extras` only when at least one field is non-default, returning its slot.
+priv fn m1_push_extra(mut extras: Vec<M1DeclExtra>, move row: M1DeclExtra) -> Option<std.NonMaxU32> {
+    if row.trait_lex == "" && row.outputs.len() == 0 && row.forward_derives.len() == 0
+        && row.expand_derives.len() == 0 && row.attr_role is .Absent
+        && row.service_ops is .None && row.reserved_members.len() == 0
+    {
+        return .None
+    }
+    let idx = extras.len()
+    assert idx < std.u32.MAX.to_u64()
+    extras.push(move row)
+    std.NonMaxU32.new(idx.to_u32())
+}
+
+/// Append `head` to `claims` and return its slot for `M1DeclRow.claim`.
+priv fn m1_push_claim(mut claims: Vec<ClaimHead>, move head: ClaimHead) -> Option<std.NonMaxU32> {
+    let idx = claims.len()
+    assert idx < std.u32.MAX.to_u64()
+    claims.push(move head)
+    std.NonMaxU32.new(idx.to_u32())
+}
+
+/// Only pay for the metadata R1 will use: lazy lookups need namespace
+/// and dot mentions.
+@derive(Copy)
+pub struct M1Needs {
+    project: bool = false
+    lazy_meta: bool = false
+    /// Skip balanced `fn`/`test`/`prop` bodies when the `Surface` is discarded and `!lazy_meta`.
+    priv skip_bodies: bool = false
+}
+
+/// Portable M1 result for one source file.
+pub struct M1FileInfo {
+    origin: UnitOrigin
+    ns: str
+    /// Lineage slots: one per item, then one per derive claim.
+    lin_count: u32 = 0u32
+    decls: Vec<M1DeclRow> = []
+    /// Side table for `M1DeclRow.extra` slots (empty when no row has rare metadata).
+    priv extras: Vec<M1DeclExtra> = []
+    /// Side table for `M1DeclRow.claim` slots (empty when the file has no derive claims).
+    priv claims: Vec<ClaimHead> = []
+    faults: Vec<LocatedFault> = []
+    refs: SurfaceRefs = SurfaceRefs {}
+    /// Extra same-file projections pinned by R1 for private synthetic derive companions.
+    own_pins: Vec<ProjectedName> = []
+}
+
+/// Portable M2 worker output for one bound item (100% public fields, sealed `SlotForm` v2).
+pub struct ParBoundItem {
+    unit_idx: u64
+    item_idx: u32
+    key: BindKey
+    display_name: str
+    store_name: str
+    lineage: Lineage
+    text_key: blood.Hash
+    text_payload: Vec<u8>
+    smap_key: blood.Hash
+    smap_payload: Vec<u8>
+    anchor: Option<ItemAnchor> = Option<ItemAnchor>.None
+    sealed: SealedDraft
+    sf_key: blood.Hash = blood.zero_hash()
+    sf_payload: Vec<u8> = []
+    def_h: blood.Hash = blood.zero_hash()
+    pub form_tag: u8 = 0u8
+    has_open: bool
+    kind: BoundKind = BoundKind.Plain
+    /// False for synthetic companion / forwarded-derive stubs that carry no source snippet record.
+    has_text: bool = true
+}
+
+/// Materialized M2 binding result for one file, including any diagnostics.
+pub struct ParBindOut {
+    path: str
+    batch: str = ""
+    digest: blood.Hash
+    ns: str
+    items: Vec<ParBoundItem> = []
+    faults: Vec<LocatedFault> = []
+}
+
+priv fn cold_parse_unit(unit: SourceUnit) -> Result<blood.Surface, Vec<blood.Diag>> {
+    try {
+        .Ok(blood.resolve.parse_for_unit(unit.path, unit.batch, unit.text, unit.default_ns)?)
+    } catch {
+        blood.Rejected { diags } => .Err(diags)
+    }
+}
+
+/// Parse `unit` for M1/M2 using `scratch`, skipping `SurfaceDoc.text` cloning: M1 slices
+/// `unit.text` directly via `item_member_docs_in` when projecting, and M2 reads only `target` /
+/// `span.lo` (discarding `Presentation.docs`).
+priv fn cold_parse_unit_with_scratch(unit: SourceUnit, mut scratch: blood.ParseScratch, skip_bodies: bool = false) -> Result<blood.Surface, Vec<blood.Diag>> {
+    let prev_keep = scratch.keep_doc_text
+    let prev_skip = scratch.skip_bodies
+    scratch.keep_doc_text = false
+    scratch.skip_bodies = skip_bodies
+    defer {
+        scratch.keep_doc_text = prev_keep
+        scratch.skip_bodies = prev_skip
+    }
+    try {
+        .Ok(blood.resolve.parse_for_unit_with_scratch(unit.path, unit.batch, unit.text, mut scratch, unit.default_ns)?)
+    } catch {
+        blood.Rejected { diags } => .Err(diags)
+    }
+}
+
+/// One `@derive(path)` output: the item it derives from, the deriver's `path`, the namespace the
+/// marker binds in, and the marker's full binding name (`blood.resolve.marker_label`).
+/// `lex` is the namespace the attribute was written in, where its trait path and bounds resolve.
+pub struct DeriveClaim { item: u32, path: str, ns: str, lex: str, full: str }
+
+/// Every `@derive` claim in `s` in item then attribute order, plus a fault per malformed attribute.
+/// M1 indexes these claims and M2 binds them, so claim `n` of a file has lineage
+/// `own_lins[file][items + n]` on both sides and no file is parsed twice to find them.
+pub fn surface_derive_claims(s: blood.Surface, path: str) -> (Vec<DeriveClaim>, Vec<LocatedFault>) {
+    let claims: Vec<DeriveClaim> = []
+    let faults: Vec<LocatedFault> = []
+    for k in 0..s.items.len() {
+        let it = s.items[k]
+        let can_derive = it.kind is blood.SurfaceItemKind.Fn || it.kind is blood.SurfaceItemKind.Struct
+            || it.kind is blood.SurfaceItemKind.Enum || it.kind is blood.SurfaceItemKind.Service
+        if !can_derive || it.name == "" { continue }
+        let has_derive = for a in it.attrs { if a.path == "derive" { break true } } else { false }
+        if !has_derive { continue }
+        let lexical = if it.ns != "" { it.ns } else { s.ns }
+        let ns = if it.kind is blood.SurfaceItemKind.Fn { lexical.clone() } else {
+            let (home, _) = blood.declared_binding(it, lexical, it.name)
+            home
+        }
+        let seen_derive = false
+        for attr in it.attrs {
+            if attr.path != "derive" { continue }
+            // Resolve refuses a duplicate `@derive` on the item itself; bind no sibling.
+            if seen_derive { continue }
+            seen_derive = true
+            let paths = try { blood.resolve.derive_paths(s, attr)? } catch {
+                // Forward resolve's exact diags so early M1 aborts keep them and sv3_dedup_faults
+                // collapses the matching M1/M2 pair into one diagnostic.
+                blood.Rejected { diags } => {
+                    faults.push(fb_fault(path, it.span, diags))
+                    continue
+                }
+                blood.Unsupported { site, .. } => {
+                    faults.push(fb_diag_fault(path, it.span, blood.Code.DeriveAttr, site, it.name.clone()))
+                    continue
+                }
+            }
+            for p in paths {
+                // `Copy` is structural on structs/enums and refused by resolve on fn/service;
+                // `Clone` is always refused by resolve. Neither binds a sibling.
+                if blood.resolve.derive_copy_marker(p) || blood.resolve.derive_clone_marker(p) { continue }
+                claims.push(DeriveClaim { item: k.to_u32(), path: p.clone(), ns: ns.clone(), lex: lexical.clone(), full: blood.declared_join(ns, blood.resolve.marker_label(p, it.name)) })
+            }
+        }
+    }
+    (claims, faults)
+}
+
+/// Extract syntactically valid `@deriver` `outputs`, `forward_derives`, `expand_derives`, and
+/// attribute role from a trait item for R1 via `blood.resolve.parse_trait_deriver_attrs`.
+/// Validates and strips `@prelude` first via `blood.resolve.prelude_export` with `.None` trust
+/// (no package table on `SourceUnit`, so M2 still checks the real `PackageTrust`). Unresolved
+/// duplicate `impl` outputs stay allowed in M1; malformed attributes return empty so M2
+/// (`item_trait`) reports them once.
+priv fn fb_trait_derive_outputs(
+    s: blood.Surface,
+    it: blood.SurfaceItem,
+    lex: str,
+    path: str,
+) -> (Vec<M1DeriveOut>, Vec<str>, Vec<str>, M1AttrRole) {
+    if it.attrs.len() == 0 { return ([], [], [], .Absent) }
+    let .Trait { members, .. } = it.kind else { return ([], [], [], .Absent) }
+    let prelude = (try blood.resolve.prelude_export(it, lex, path, .None)).ok()
+        ?? return ([], [], [], .Absent)
+    let parsed = if prelude is .Some {
+        let stripped = it.clone()
+        stripped.attrs = [a.clone() for a in it.attrs if a.path != "prelude"]
+        (try blood.resolve.parse_trait_deriver_attrs(s, stripped, members.len())).ok()
+    } else {
+        (try blood.resolve.parse_trait_deriver_attrs(s, it, members.len())).ok()
+    } ?? return ([], [], [], .Absent)
+    let expand_derives: Vec<str> = Vec.with_capacity<str>(parsed.expand_derives.len())
+    for entry in parsed.expand_derives {
+        let ep = std.text.join(entry.parts, ".")
+        if !dc_plain_path(ep) { return ([], [], [], .Absent) }
+        for prev in expand_derives { if prev == ep { return ([], [], [], .Absent) } }
+        expand_derives.push(ep)
+    }
+    let attr_role: M1AttrRole = if parsed.attr_owner is .Some(ao) {
+        let ap = std.text.join(ao.parts, ".")
+        if !dc_plain_path(ap) { return ([], [], [], .Absent) }
+        .OwnedBy(move ap)
+    } else if expand_derives.len() > 0 && parsed.attrs is .Some {
+        .BundleAttrs
+    } else {
+        .Absent
+    }
+    let blood.resolve.TraitDeriverAttrs { outputs: raw_outputs, forward_derives, .. } = parsed
+    let outputs: Vec<M1DeriveOut> = Vec.with_capacity<M1DeriveOut>(raw_outputs.len())
+    for entry in move raw_outputs {
+        match entry.out {
+            .Default => outputs.push(.Default)
+            .Named { kind, pattern, trait_parts } => {
+                let trait_path = if kind is .Impl { std.text.join(trait_parts, ".") } else { "" }
+                outputs.push(.Named { kind, pattern, trait_path })
+            }
+        }
+    }
+    (outputs, forward_derives, expand_derives, attr_role)
+}
+
+/// `collect_surface_refs` plus trait paths named inside `@deriver(..., outputs: ["impl <T> for ..."])`
+/// string entries, which `bind.collect_surface_refs` does not inspect inside string literals.
+priv fn fb_collect_surface_refs(s: blood.Surface) -> SurfaceRefs {
+    let refs = collect_surface_refs(s)
+    for it in s.items {
+        if !(it.kind is blood.SurfaceItemKind.Trait) { continue }
+        for a in it.attrs {
+            if a.path != "deriver" { continue }
+            for i: u64 in 1..a.args.len() {
+                if a.args[i].key != "outputs" { continue }
+                let .Some(entries) = (try blood.resolve.deriver_str_list(s, a.args[i].value, a.span, "outputs")).ok() else { continue }
+                for entry in entries {
+                    if (try blood.resolve.parse_deriver_output(entry.text, entry.span)).ok() is .Some(.Named { kind: blood.OutKind.Impl, trait_parts, .. }) {
+                        let trait_path = std.text.join(trait_parts, ".")
+                        if !refs.paths.contains(trait_path) { refs.paths.push(trait_path) }
+                    }
+                }
+            }
+        }
+    }
+    refs
+}
+
+priv fn fb_trait_lex(it_ns: str, file_ns: str) -> str {
+    if it_ns != "" { it_ns.clone() } else { file_ns.clone() }
+}
+
+/// Initial projection namespace for an inline `@derive` marker: inherits its target's
+/// `declared_ns_label` namespace so local dotted companions keep their derive markers in the
+/// lexical home namespace while preserving `declared_join(ns, label)`. Qualified companions that
+/// fold later in `sv3_fold_projections` are rebased there.
+priv fn fb_claim_projection_ns(target: blood.SurfaceItem, c: DeriveClaim) -> str {
+    if target.kind is blood.SurfaceItemKind.Fn { return c.ns.clone() }
+    let (tns, _) = blood.declared_ns_label(target, c.lex, target.name)
+    if tns == "" || c.ns == tns || (c.ns.len > tns.len && c.ns.starts_with(tns) && c.ns.byte(tns.len) == '.') {
+        tns
+    } else {
+        c.ns.clone()
+    }
+}
+
+/// Collect names of `Sig` and `Fn` members referenced by a `Service` or `Trait` item.
+priv fn callable_member_names(s: blood.Surface, members: [blood.SurfaceMemberId]) -> Vec<str> {
+    let names: Vec<str> = Vec.with_capacity<str>(members.len())
+    for m in members {
+        if m.index() < s.members.len() {
+            let mk = s.members[m.index()].kind
+            if mk is .Sig { .. } | .Fn { .. } {
+                names.push(s.members[m.index()].name.clone())
+            }
+        }
+    }
+    names
+}
+
+priv fn cold_m1_from_surface_ex(unit: SourceUnit, s: blood.Surface, need: M1Needs) -> M1FileInfo {
+    let origin = UnitOrigin.File { path: unit.path.clone(), digest: source_digest(unit.text) }
+    // Collect derive claims before reserving `decls` so files with `@derive` do not double the
+    // `M1DeclRow` buffer; `claim_faults` are still appended after item faults to preserve order.
+    let (derive_claims, claim_faults) = surface_derive_claims(s, unit.path)
+    let decls: Vec<M1DeclRow> = Vec.with_capacity<M1DeclRow>(s.items.len() + derive_claims.len())
+    let extras: Vec<M1DeclExtra> = []
+    let claims: Vec<ClaimHead> = if derive_claims.len() > 0 { Vec.with_capacity<ClaimHead>(derive_claims.len()) } else { [] }
+    let faults: Vec<LocatedFault> = []
+    for k in 0..s.items.len() {
+        let it = s.items[k]
+        let (full, sname) = try { item_store_names(s, unit.path, it)? } catch {
+            blood.Rejected { diags } => { faults.push(fb_fault(unit.path, it.span, diags)); continue }
+        }
+        if fb_item_key(s, unit.path, it, sname) is Option.Some(key) {
+            let impl_slot = key.impl_slot()
+            let lex = fb_trait_lex(it.ns, s.ns)
+            let projection: Option<ItemProjection> = if need.project { .Some(item_projection(s, unit.text, k, full)) } else { .None }
+            let type_owner = it.name != "" && blood.is_companion_owner_decl(it.kind)
+            let is_test = it.kind is blood.SurfaceItemKind.Test
+            let fold_companion = need.project && blood.is_companion_fold_candidate(it, lex, it.name)
+            let (outputs, forward_derives, expand_derives, attr_role) =
+                fb_trait_derive_outputs(s, it, lex, unit.path)
+            let trait_lex: str = if outputs.len() > 0 || forward_derives.len() > 0 || expand_derives.len() > 0 || attr_role is .OwnedBy { move lex } else { "" }
+            let service_ops: Option<Vec<str>> = match it.kind {
+                .Service { members, .. } => .Some(callable_member_names(s, members.view_of()))
+                _ => .None
+            }
+            let reserved_members: Vec<str> = match it.kind {
+                .Trait { members, .. } => callable_member_names(s, members.view_of())
+                blood.SurfaceItemKind.Enum { variants } => [v.name.clone() for v in variants]
+                _ => []
+            }
+            let is_non_fn = !(it.kind is blood.SurfaceItemKind.Fn
+                || it.kind is blood.SurfaceItemKind.Sig
+                || it.kind is blood.SurfaceItemKind.Test
+                || it.kind is blood.SurfaceItemKind.Impl
+                || it.kind is blood.SurfaceItemKind.DerivedImpl
+                || it.kind is blood.SurfaceItemKind.Cleanup)
+            let claim: Option<std.NonMaxU32> = match projected_claim_head(s, it) {
+                .Some(head) => m1_push_claim(mut claims, move head)
+                .None => .None
+            }
+            let extra = m1_push_extra(mut extras, M1DeclExtra {
+                trait_lex, outputs, forward_derives, expand_derives,
+                attr_role, service_ops, reserved_members,
+            })
+            decls.push(M1DeclRow {
+                projection, item_idx: k.to_u32(), key, store_name: sname, impl_slot, span: it.span,
+                claim, extra, type_owner, is_test, fold_companion, is_non_fn,
+            })
+        }
+    }
+    faults.append_move(move claim_faults)
+    for j in 0..derive_claims.len() {
+        let c = derive_claims[j]
+        let projection: Option<ItemProjection> = if need.project { .Some(projected_item(c.lex, fb_claim_projection_ns(s.items[c.item.to_u64()], c), c.full)) } else { .None }
+        let claim = m1_push_claim(mut claims, inline_claim_head(c))
+        decls.push(M1DeclRow { projection, item_idx: (s.items.len() + j).to_u32(), key: bind_key_of_store_name(c.full), store_name: c.full.clone(), span: s.items[c.item.to_u64()].span, claim })
+    }
+    let refs = if need.lazy_meta { fb_collect_surface_refs(s) } else { SurfaceRefs {} }
+    M1FileInfo { origin, ns: s.ns.clone(), lin_count: (s.items.len() + derive_claims.len()).to_u32(), decls, extras, claims, faults, refs }
+}

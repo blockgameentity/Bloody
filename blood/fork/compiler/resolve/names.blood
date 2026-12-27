@@ -1,0 +1,1440 @@
+/// Names, the prelude, written types, and minted origins. Resolves one item at a time against a
+/// names snapshot, matching how `blood show` writes names. Spec: `resolve_spec.blood`, `names_spec.blood`.
+namespace blood.resolve;
+
+/// `Lexical` keeps `SelfRef` matching for `self`, `self_key.full`, `c.ns`-relative, same-namespace
+/// bare-leaf, prelude, and prelude-companion hits, while skipping the whole `self_key.bind_ns` step
+/// (including its distinct-`bind_ns` bare-leaf `SelfRef` match).
+@derive(Copy)
+pub enum LookupSite { Item, Lexical, Sibling }
+
+/// Whether a miss pays for a suggestion or consults a [[FallbackNames]] overlay. `Suggest` and
+/// `SuggestLocal` run `near_bound` (putting a close local from `scope` first). `Quiet` keeps the
+/// same resolution, including any fallback overlay, without the near-spelling scan (for dot-call
+/// probes). `LiveOnly` is also quiet and skips fallback overlays across every segment count (for
+/// shadow probes such as `dbg`, bare pattern variants, and live `std` markers like `std.caller`).
+@derive(Copy)
+pub enum LookupHint { Suggest, SuggestLocal { scope: Scope }, Quiet, LiveOnly }
+
+/// Set the identity field from the key `it` binds (`declared_key`): the binding namespace,
+/// the own leaf and the full key, carried whole and never re-split from the joined form.
+/// The lexical namespace is `c.ns`, set when the Ctx is built.
+priv fn self_identity(mut c: Ctx, it: blood.SurfaceItem) {
+    c.self_key = blood.declared_key(it, c.ns, it.name)
+}
+
+/// Whether `path` belongs to the standard library tree (`std/`, with `bind`, `abi`, `cli` and `ws`).
+pub fn is_std_path(path: str) -> bool {
+    path.starts_with("std/") && blood.path_is_clean(path)
+}
+
+/// Whether `path` is in the compiler's own tree by its file alone (`compiler/`). A definition's
+/// realm is `realm_def`, which also asks where it binds and what its package is vouched as.
+pub fn is_compiler_path(path: str) -> bool {
+    path.starts_with("compiler/") && blood.path_is_clean(path)
+}
+
+@inline
+priv fn is_ns_or_child(name: str, ns: str) -> bool {
+    name.len >= ns.len && name.starts_with(ns) && (name.len == ns.len || name.byte(ns.len) == '.')
+}
+
+priv fn is_compiler_ns(name: str) -> bool {
+    is_ns_or_child(name, "blood") || is_ns_or_child(name, "compiler") || is_ns_or_child(name, "syntax")
+}
+
+/// Whether the definition bound as `home` (a binding name, private or not) from `path` is the
+/// compiler's own: a `compiler/` file whose home is in `COMPILER_NS` *and* whose package the
+/// load's `PKG1` vouches as `Compiler`. A package vouched anything else is never the compiler's,
+/// whatever its path spells; a `blood.` namespace is a user repo's to write, so `None` (a caller with
+/// no package table: a fixture) keeps the namespace rule alone and `Some` binds it.
+priv fn is_compiler_def(path: str, home: str, trust: Option<blood.PackageTrust>) -> bool {
+    if trust is .Some(t) && !(t is blood.PackageTrust.Compiler) { return false }
+    is_compiler_path(path) && is_compiler_ns(blood.ingest.vis_label(home))
+}
+
+/// Effective inherited namespace for a source unit: a non-empty `default_ns` override takes
+/// precedence over the implicit `std` namespace granted to the `std` batch and `std/` paths.
+pub fn unit_default_ns(path: str, batch: str, default_ns: str = "") -> str {
+    if default_ns != "" { default_ns.clone() }
+    else if batch == "std" || is_std_path(path) { "std" }
+    else { "" }
+}
+
+/// Parse `text` from `path`, honoring `unit_default_ns(path, "", default_ns)`.
+pub fn parse_for_path(path: str, text: str, default_ns: str = "") -> blood.Surface fails { blood.Rejected } {
+    blood.parse_scoped(text, unit_default_ns(path, "", default_ns))?
+}
+
+/// Parse `text` for a source unit, honoring `unit_default_ns(path, batch, default_ns)`.
+pub fn parse_for_unit(path: str, batch: str, text: str, default_ns: str = "") -> blood.Surface fails { blood.Rejected } {
+    blood.parse_scoped(text, unit_default_ns(path, batch, default_ns))?
+}
+
+/// Like [[parse_for_unit]], reusing `scratch`'s token and `Surface` buffers across files.
+pub fn parse_for_unit_with_scratch(path: str, batch: str, text: str, mut scratch: blood.ParseScratch, default_ns: str = "") -> blood.Surface fails { blood.Rejected } {
+    blood.parse_scoped_with_scratch(text, unit_default_ns(path, batch, default_ns), mut scratch)?
+}
+
+/// Whether `ns` claims the std or compiler bridging realm (excludes `syntax`).
+@inline
+priv fn std_realm_ns(ns: str) -> bool {
+    is_ns_or_child(ns, "std") || is_ns_or_child(ns, "blood") || is_ns_or_child(ns, "compiler")
+}
+
+/// Exact `std.<name>` binding hash in `c.names`, or `None` when absent.
+priv fn std_binding(c: Ctx, name: str) -> Option<blood.Hash> { c.names.bindings.get_cloned_str("std.$name") }
+/// Law S1/S3/S4: the tree a definition's file belongs to. `Std` is the standard library and
+/// `Compiler` the compiler's own program, the only code that may name `std.rt.*` and write `@intrinsic`
+/// (`compiler/`, whose only ingested writer today is this repo — a package's files
+/// must land under its package root, or this rule must key off that package id); `User` is an
+/// application, a dependency, or a caller that cannot name the file (""). Only `Std` and
+/// `Compiler` may bridge the platform, so an unknown file fails closed, never open.
+@derive(Copy)
+pub enum Realm { Std, Compiler, User }
+pub fn realm_file(path: str) -> Realm {
+    if is_std_path(path) { Realm.Std } else if is_compiler_path(path) { Realm.Compiler } else { Realm.User }
+}
+/// `realm_file` for a definition whose home binding is known: a `compiler/` file is `Compiler` only
+/// when it binds into the compiler's namespaces (`is_compiler_def`) under a package `trust` the
+/// load's `PKG1` vouches as `Compiler`, so a user project's `compiler/` folder never claims compiler
+/// trust. Each bridging tree needs its own vouch: a `std/` file is `Std` only under `Std` trust, a
+/// `compiler/` file `Compiler` only under `Compiler` trust, and any other pairing is `User`, so a
+/// package never borrows the other tree's trust by its path. `None` is a caller
+/// with no package table: the namespace rule alone.
+pub fn realm_def_trusted(path: str, home: str, trust: Option<blood.PackageTrust>) -> Realm {
+    match realm_file(path) {
+        Realm.Std => if trust is .Some(t) && !(t is blood.PackageTrust.Std) { Realm.User } else { Realm.Std }
+        Realm.Compiler => if is_compiler_def(path, home, trust) { Realm.Compiler } else { Realm.User }
+        Realm.User => Realm.User
+    }
+}
+/// Law S1: only the standard library and the compiler itself are home to the platform bridge.
+pub fn realm_bridges(r: Realm) -> bool { r is Realm.Std || r is Realm.Compiler }
+/// Whether `name` (a namespace, or a definition's home binding) is written in the std or compiler
+/// realm: the realms that may name `std.rt.*` and write `@intrinsic` (Laws S3 and S4), and the only
+/// fallback a `provide` has when the caller cannot name the file (an impl op binds no name).
+pub fn realm_name(name: str) -> bool { std_realm_ns(name) }
+/// The file's tree is `realm_def`'s, never `realm_file`'s: `compiler/evil.blood` writing `namespace std.evil;`
+/// is no compiler definition, so it gets no `@intrinsic`, `std.rt.*` or std `extern service`. The
+/// name it claims the std realm with — its binding, or the file's namespace when it binds none —
+/// must itself be written in a bridging tree, so `namespace blood.x; extern service std.evil.Raw` is
+/// refused: the b2 tree never lends its trust to the std name.
+pub fn in_std_realm_trusted(ns: str, bind_ns: str, path: str, trust: Option<blood.PackageTrust>) -> bool {
+    let name = if bind_ns.len != 0 { bind_ns } else { ns }
+    name.len != 0 && std_realm_ns(name) && realm_bridges(realm_def_trusted(path, name, trust))
+}
+/// Law S4: `@intrinsic` is written only in std (and compiler internals). Every head that can carry
+/// one (a top-level signature, a layer op, a unit fn with no written type) passes through
+/// `item_fn_head_at`, which asks this of the item itself. The code is the intrinsic table's (no
+/// realm code exists), so the Word names the realm rule: a refusal that named the op instead read
+/// like a bad signature and sent the reader hunting a row that is fine.
+priv fn check_intrinsic_realm(c: Ctx, it: blood.SurfaceItem) fails { blood.Rejected } {
+    if it.intrinsic is .Some(_) && !in_std_realm_trusted(c.ns, c.self_key.bind_ns, c.path, c.trust) {
+        fail word_reject(blood.Code.InvalidIntrinsicSignature, it.span, "@intrinsic is written only in the std or compiler realm, not in an application file")
+    }
+}
+
+/// Law S1: an `extern service` bound into a std or compiler namespace costs only Ffi to provide,
+/// because `provide_cost` reads its binding name; so only a std or compiler file may write one
+/// there, and `namespace std.evil; extern service Raw` in an application is refused. A
+/// namespace-less file binds at the top level (`bind_ns` is ""), so its key itself is the name
+/// that claims the realm: `extern service compiler` there is refused too.
+pub fn check_extern_realm(c: Ctx, it: blood.SurfaceItem, members: Vec<blood.SurfaceMemberId>) fails { blood.Rejected } {
+    let bind = if c.self_key.bind_ns.len != 0 { c.self_key.bind_ns } else { c.self_key.full }
+    if !(std_realm_ns(c.ns) || std_realm_ns(bind)) || in_std_realm_trusted(c.ns, bind, c.path, c.trust) { return }
+    for i in members { if i.index() < c.s.members.len() && c.s.members[i.index()].extern_binding is Option.Some { fail word_reject(blood.Code.ExternSignature, it.span, "an `extern service` in a std namespace is written only in std") } }
+}
+
+/// What `segments` (a dotted name as written, at least one segment) means in `scope`, longest
+/// head first. In order, as Rust resolves:
+/// 1. one binder in scope by its first segment (innermost): `Param` below `c.params`, else `Local`;
+///    the rest are fields.
+/// 2. `self`, `self_key.full`, `c.ns.<head> == self_key.full` (for multi-segment heads of
+///    non-`priv` items when `c.ns != ""`), and (when `self_key.bind_ns == c.ns`) bare
+///    `self_key.leaf` when `c.allow_self`: `SelfRef`. A multi-segment head starting with `std`
+///    skips relative matches; bare single-segment `std` still resolves normally.
+/// 3. a bound name, for each head length from longest to shortest: `c.ns.<head>` (the item's
+///    namespace, including root `<head>` when `c.ns == ""`; skipped for multi-segment heads
+///    starting with `std`, which are always absolute), then for a non-`priv` item the namespace
+///    it binds into when it differs (for a bare head, checking its own bare `self_key.leaf` as
+///    `SelfRef` ahead of `self_key.bind_ns.<head>` so a qualified declaration still names itself,
+///    e.g. `trait syntax.Canon` sees `Canon`, without shadowing an existing `c.ns.<head>` binding;
+///    for multi-segment heads, `self_key.bind_ns.<head>` resolves nested siblings such as
+///    `Inner.make` inside `fn Foo.bar`), then
+///    `<head>` as written, then for a prelude
+///    first segment `std.<head>` (`Vec.new` is `std.Vec.new`). A bare single segment then tries
+///    the prelude (`prelude`). A prelude or prelude-companion hit matching `self_key.full` returns
+///    `SelfRef` for a non-`priv` item when `c.allow_self` and `site` is not `Sibling`. The
+///    `bind_ns` and prelude steps are also skipped for multi-segment heads starting with `std`;
+///    `LookupSite.Lexical` also skips `bind_ns`.
+/// 4. a head that resolves with exactly one segment after it that is not bound under it:
+///    `Member` (a variant `Site.Text`, an op `Service.op`). More segments after a definition are
+///    fields (a const's field).
+/// Nothing found is `unbound_name` with the whole name. Never `Unsupported` for a plain name.
+pub fn lookup(c: Ctx, scope: Scope, segments: Vec<str>, at: blood.TextSpan) -> Resolved fails { blood.Rejected, blood.Unsupported } {
+    lookup_at(c, scope, segments, at, LookupSite.Item, LookupHint.Suggest)?
+}
+
+/// A probe can hold `std.rt` in one key or split it across the first dot. Inspect
+/// the two namespace segments in place; only a refusal needs the full spelling.
+@inline
+fn std_rt_refused(c: Ctx, first: str, second: str) -> bool {
+    std_rt_refused_realm(c.ns, c.self_key.bind_ns, c.path, c.trust, first, second)
+}
+
+@inline
+priv fn std_rt_refused_realm(ns: str, bind_ns: str, path: str, trust: Option<blood.PackageTrust>, first: str, second: str) -> bool {
+    is_std_rt_path(first, second) && !in_std_realm_trusted(ns, bind_ns, path, trust)
+}
+
+/// Whether `first` (or `first.second` when `first == "std"`) names `std.rt` or `std.rt.*`.
+@inline
+priv fn is_std_rt_path(first: str, second: str) -> bool {
+    let root = "std"
+    if first.len() < root.len() || first.byte(0) != 's' || !is_ns_or_child(first, root) {
+        return false
+    }
+    if first.len() == root.len() {
+        is_ns_or_child(second, "rt")
+    } else {
+        is_ns_or_child(first[root.len() + 1..first.len()], "rt")
+    }
+}
+
+@inline
+priv fn check_std_rt_realm(c: Ctx, key: str, at: blood.TextSpan) fails { blood.Rejected } {
+    if std_rt_refused(c, key, "") {
+        let owned: str = ""
+        owned.push(key)
+        fail unbound(at, owned)
+    }
+}
+
+@inline
+priv fn check_std_rt_pair(c: Ctx, a: str, b: str, at: blood.TextSpan) fails { blood.Rejected } {
+    if std_rt_refused(c, a, b) { fail unbound(at, "${a}.${b}") }
+}
+
+@inline
+priv fn check_std_rt_triple(c: Ctx, a: str, b: str, d: str, at: blood.TextSpan) fails { blood.Rejected } {
+    if std_rt_refused(c, a, b) { fail unbound(at, "${a}.${b}.${d}") }
+}
+
+/// Probe `a + sep + b` (and `.` + `d` when `has_d`) in `bindings` with zero heap allocs
+/// (stack SSO for <=23B, reusable `qbuf` above).
+@inline
+priv fn probe_join(bindings: Map<str, blood.Hash>, mut qbuf: std.bytes.Bytes, a: str, sep: u8, b: str, has_d: bool, d: str) -> Option<blood.Hash> {
+    let extra: u64 = if has_d { 1 + d.len } else { 0 }
+    if a.len + 1 + b.len + extra <= 23 {
+        let s: str = ""
+        s.push(a); s.push(if sep == '.' { "." } else { "\n" }); s.push(b)
+        if has_d { s.push("."); s.push(d) }
+        return bindings.get_cloned_str(s)
+    }
+    qbuf.clear()
+    qbuf.push_str(a); qbuf.push_byte(sep); qbuf.push_str(b)
+    if has_d { qbuf.push_byte('.'); qbuf.push_str(d) }
+    bindings.lookup_bytes(qbuf.view_of())
+}
+
+@inline
+priv fn probe_join2(bindings: Map<str, blood.Hash>, mut qbuf: std.bytes.Bytes, a: str, sep: u8, b: str) -> Option<blood.Hash> {
+    probe_join(bindings, mut qbuf, a, sep, b, false, "")
+}
+
+@inline
+priv fn probe_join3(bindings: Map<str, blood.Hash>, mut qbuf: std.bytes.Bytes, a: str, b: str, d: str) -> Option<blood.Hash> {
+    probe_join(bindings, mut qbuf, a, '.', b, true, d)
+}
+
+/// Probe `a + "." + segs[0..end].join(".")` (when `has_prefix`) or `segs[0..end].join(".")` with zero heap allocs.
+/// Uses 23B stack SSO whenever the total length fits, and `lookup_bytes` on `qbuf` above (materializing `str` only on a refused `std.rt` hit).
+priv fn probe_segs(c: Ctx, mut qbuf: std.bytes.Bytes, has_prefix: bool, prefix: str, segments: Vec<str>, end: u64, skip_first: bool, at: blood.TextSpan, source: ProbeSource = .Live) -> Option<blood.Hash> fails { blood.Rejected } {
+    let start: u64 = if skip_first { 1 } else { 0 }
+    let total: u64 = if has_prefix { prefix.len } else { 0 }
+    let any = has_prefix
+    for i in start..end {
+        if any { total = total + 1 }
+        total = total + segments[i].len
+        any = true
+    }
+    if total == 0 { return .None }
+    if total <= 23 {
+        let s: str = ""
+        let need_dot = false
+        if has_prefix { s.push(prefix); need_dot = true }
+        for i in start..end {
+            if need_dot { s.push(".") }
+            s.push(segments[i])
+            need_dot = true
+        }
+        return probe_segment_key(c, s, at, source)?
+    }
+    qbuf.clear()
+    let need_dot = false
+    if has_prefix {
+        qbuf.push_str(prefix)
+        need_dot = true
+    }
+    for i in start..end {
+        if need_dot { qbuf.push_byte('.') }
+        qbuf.push_str(segments[i])
+        need_dot = true
+    }
+    let hit = probe_bindings(c, source).lookup_bytes(qbuf.view_of())
+    if hit is .Some {
+        let refused = if has_prefix {
+            if start < end { std_rt_refused(c, prefix, segments[start]) } else { std_rt_refused(c, prefix, "") }
+        } else if start + 1 < end {
+            std_rt_refused(c, segments[start], segments[start + 1])
+        } else {
+            std_rt_refused(c, segments[start], "")
+        }
+        if refused {
+            let key = (try std.bytes.to_str(qbuf.view_of())).ok() ?? ""
+            fail unbound(at, key)
+        }
+    }
+    hit
+}
+
+/// Check the exact key already assembled in the probe's stack string or scratch buffer.
+@inline
+priv fn probe_segment_key(c: Ctx, key: str, at: blood.TextSpan, source: ProbeSource = .Live) -> Option<blood.Hash> fails { blood.Rejected } {
+    let hit = probe_bindings(c, source).get_cloned_str(key)
+    if hit is .Some { check_std_rt_realm(c, key, at)? }
+    hit
+}
+
+@inline
+priv fn is_own_leaf(c: Ctx, site: LookupSite, total_segs: u64, head: str) -> bool {
+    if site is .Sibling || !c.allow_self { return false }
+    !blood.head_is_absolute_std(total_segs, head) && c.self_key.leaf.len != 0 && head == c.self_key.leaf && !(c.priv_self && c.name.contains("."))
+}
+
+@inline
+priv fn can_match_own_full(c: Ctx, site: LookupSite) -> bool {
+    !(site is .Sibling) && c.allow_self && !c.priv_self && c.self_key.full.len() != 0
+}
+
+@inline
+priv fn is_own_full_pair(c: Ctx, site: LookupSite, prefix: str, tail: str) -> bool {
+    if !can_match_own_full(c, site) { return false }
+    let full = c.self_key.full
+    prefix.len() != 0 && full.len() > prefix.len() && full.len() - prefix.len() - 1 == tail.len()
+        && is_ns_or_child(full, prefix) && full.ends_with(tail)
+}
+
+priv fn is_own_full_segs(
+    c: Ctx, site: LookupSite, prefix: str, segments: Vec<str>, end: u64,
+) -> bool {
+    if !can_match_own_full(c, site) { return false }
+    let full = c.self_key.full
+    if full.len() <= prefix.len() || !is_ns_or_child(full, prefix) { return false }
+    let pos = prefix.len()
+    for i in 1..end {
+        let seg = segments[i]
+        if full.len() - pos <= seg.len() || full.byte(pos) != '.' { return false }
+        for k in 0..seg.len() {
+            if full.byte(pos + 1 + k) != seg.byte(k) { return false }
+        }
+        pos = pos + 1 + seg.len()
+    }
+    pos == full.len()
+}
+
+@inline
+priv fn is_own_head(c: Ctx, site: LookupSite, total_segs: u64, head: str) -> bool {
+    if site is .Sibling || !c.allow_self { return false }
+    if blood.head_is_bare_self(total_segs, head) { return true }
+    if c.self_key.bind_ns == c.ns && is_own_leaf(c, site, total_segs, head) { return true }
+    can_match_own_full(c, site) && head == c.self_key.full
+}
+
+/// Length and guard pre-check for matching `c.ns.<head> == c.self_key.full` as `SelfRef`.
+/// Callers must already have checked `!(site is .Sibling) && c.allow_self`.
+priv fn is_own_relative_len(c: Ctx, segment_count: u64, first_segment: str, total_len: u64) -> bool {
+    let ns_len = c.ns.len()
+    let full_len = c.self_key.full.len()
+    !c.priv_self && !blood.head_is_absolute_std(segment_count, first_segment)
+        && ns_len != 0 && full_len > ns_len && full_len - ns_len - 1 == total_len
+}
+
+priv fn is_own_pair(c: Ctx, site: LookupSite, seg0: str, tail: str) -> bool {
+    if site is .Sibling || !c.allow_self { return false }
+    let total_len = seg0.len + 1 + tail.len
+    let try_leaf = !blood.head_is_absolute_std(2, seg0) && c.self_key.leaf.len == total_len && !(c.priv_self && c.name.contains("."))
+    let try_full = !c.priv_self && c.self_key.full.len == total_len
+    let try_relative = is_own_relative_len(c, 2, seg0, total_len)
+    if !try_leaf && !try_full && !try_relative { return false }
+    let full: str = ""
+    full.push(seg0); full.push("."); full.push(tail)
+    (try_leaf && full == c.self_key.leaf) || (try_full && full == c.self_key.full) || (try_relative && is_own_full_pair(c, site, c.ns, full))
+}
+
+priv fn is_own_segs(c: Ctx, site: LookupSite, segments: Vec<str>, end: u64) -> bool {
+    if site is .Sibling || !c.allow_self { return false }
+    let n = segments.len()
+    if end == 1 { return is_own_head(c, site, n, segments[0]) }
+    let total_len = segments[0].len
+    for i in 1..end { total_len = total_len + 1 + segments[i].len }
+    let try_leaf = !blood.head_is_absolute_std(end, segments[0]) && c.self_key.leaf.len == total_len && !(c.priv_self && c.name.contains("."))
+    let try_full = !c.priv_self && c.self_key.full.len == total_len
+    let try_relative = is_own_relative_len(c, end, segments[0], total_len)
+    if !try_leaf && !try_full && !try_relative { return false }
+    let s: str = ""
+    s.push(segments[0])
+    for i in 1..end { s.push("."); s.push(segments[i]) }
+    (try_leaf && s == c.self_key.leaf) || (try_full && s == c.self_key.full) || (try_relative && is_own_full_pair(c, site, c.ns, s))
+}
+
+/// Resolved non-local head before member/field suffix interpretation.
+@derive(Copy, Eq)
+priv enum HeadHit {
+    SelfRef
+    Def { target: blood.Hash }
+}
+
+@derive(Copy)
+priv enum ProbeSource {
+    Live
+    /// Full live miss: also probes `prelude_companion_ns` (`str.*`, `bool.*`, `<scalar>.*`).
+    Fallback { bindings: view Map<str, blood.Hash> }
+    /// Shorter live prefix retry: skips `prelude_companion_ns` so a live binding of the same head
+    /// (such as `fn u64`) keeps precedence over `std.<type>.*`.
+    FallbackPrefix { bindings: view Map<str, blood.Hash> }
+}
+
+@inline
+priv fn probe_bindings(c: Ctx, source: ProbeSource) -> view Map<str, blood.Hash> from { c, source } {
+    match source {
+        .Live => c.names.bindings
+        .Fallback { bindings } | .FallbackPrefix { bindings } => bindings
+    }
+}
+
+/// Per-lookup memo for probes on the first segment so multi-cut queries never repeat them.
+priv struct HeadCache {
+    probed0: bool = false
+    uk0: Option<blood.Hash> = .None
+    q0: Option<blood.Hash> = .None
+    pref_checked: bool = false
+    pref_idx: Option<u64> = .None
+    source: ProbeSource = .Live
+}
+
+/// How `lookup_dotted_mode` rejects unresolved trailing field segments.
+@derive(Copy, Eq)
+priv enum DottedTail {
+    Type
+    Pattern
+}
+
+@inline
+priv fn ensure_ns0(c: Ctx, mut qbuf: std.bytes.Bytes, seg0: str, mut cache: HeadCache) {
+    if !cache.probed0 {
+        let b = probe_bindings(c, cache.source)
+        let live = cache.source is .Live
+        cache.uk0 = if live { probe_join2(b, mut qbuf, c.ns, '\n', seg0) } else { .None }
+        if cache.uk0 is .None && (live || c.ns.len != 0) { cache.q0 = probe_join2(b, mut qbuf, c.ns, '.', seg0) }
+        cache.probed0 = true
+    }
+}
+
+@inline
+priv fn prelude_index(c: Ctx, seg0: str, mut cache: HeadCache) -> Option<u64> {
+    if !cache.pref_checked {
+        cache.pref_idx = c.names.prelude.index_of_str_opt(seg0)
+        cache.pref_checked = true
+    }
+    cache.pref_idx
+}
+
+/// Whether `site` probes a non-empty binding namespace distinct from `c.ns`.
+@inline
+priv fn has_distinct_bind_ns(c: Ctx, site: LookupSite) -> bool {
+    !(site is .Lexical) && !c.priv_self && c.self_key.bind_ns.len() != 0
+        && c.self_key.bind_ns != c.ns
+}
+
+@inline
+priv fn prelude_prefix_allowed(
+    c: Ctx, mut qbuf: std.bytes.Bytes, site: LookupSite, seg0: str, mut cache: HeadCache,
+) -> Option<u64> {
+    let .Some(pi) = prelude_index(c, seg0, mut cache) else { return .None }
+    ensure_ns0(c, mut qbuf, seg0, mut cache)
+    if cache.uk0 is .Some || cache.q0 is .Some { return .None }
+    if has_distinct_bind_ns(c, site) {
+        if probe_join2(c.names.bindings, mut qbuf, c.self_key.bind_ns, '.', seg0) is .Some { return .None }
+    }
+    if seg0.len != 0 && c.names.bindings.get_cloned_str(seg0) is .Some { return .None }
+    .Some(pi)
+}
+
+/// Resolve a single non-local segment `seg` against own identity, namespace, binding namespace,
+/// root bindings, and prelude. Shared by all five lookup entry points.
+priv fn probe_head_one(c: Ctx, mut qbuf: std.bytes.Bytes, site: LookupSite, total_segs: u64, seg: str, mut cache: HeadCache, at: blood.TextSpan) -> Option<HeadHit> fails { blood.Rejected } {
+    let live = cache.source is .Live
+    if live && is_own_head(c, site, total_segs, seg) { return .Some(.SelfRef) }
+    let b = probe_bindings(c, cache.source)
+    let abs_std = blood.head_is_absolute_std(total_segs, seg)
+    if !abs_std {
+        ensure_ns0(c, mut qbuf, seg, mut cache)
+        if cache.uk0 is .Some(value) {
+            check_std_rt_pair(c, c.ns, seg, at)?
+            return .Some(.Def { target: value })
+        }
+        if cache.q0 is .Some(value) {
+            check_std_rt_pair(c, c.ns, seg, at)?
+            return .Some(.Def { target: value })
+        }
+        if c.ns.len == 0 && seg.len != 0 && b.get_cloned_str(seg) is .Some(value) {
+            check_std_rt_realm(c, seg, at)?
+            return .Some(.Def { target: value })
+        }
+        if has_distinct_bind_ns(c, site) {
+            if live && is_own_leaf(c, site, total_segs, seg) { return .Some(.SelfRef) }
+            if probe_join2(b, mut qbuf, c.self_key.bind_ns, '.', seg) is .Some(value) {
+                check_std_rt_pair(c, c.self_key.bind_ns, seg, at)?
+                return .Some(.Def { target: value })
+            }
+        }
+    }
+    if (abs_std || c.ns.len != 0) && seg.len != 0 && b.get_cloned_str(seg) is .Some(value) {
+        check_std_rt_realm(c, seg, at)?
+        return .Some(.Def { target: value })
+    }
+    if live && !abs_std && prelude_index(c, seg, mut cache) is .Some(pi) {
+        let pkey = c.names.prelude.values.get(pi)
+        if can_match_own_full(c, site) && pkey == c.self_key.full {
+            check_std_rt_realm(c, pkey, at)?
+            return .Some(.SelfRef)
+        }
+        if c.names.bindings.get_cloned_str(pkey) is .Some(value) {
+            check_std_rt_realm(c, pkey, at)?
+            return .Some(.Def { target: value })
+        }
+    }
+    .None
+}
+
+/// Resolve a multi-segment head split at its first dot (`seg0.tail`) without allocating a `Vec`.
+priv fn probe_head_pair(c: Ctx, mut qbuf: std.bytes.Bytes, site: LookupSite, seg0: str, tail: str, mut cache: HeadCache, at: blood.TextSpan) -> Option<HeadHit> fails { blood.Rejected } {
+    let live = cache.source is .Live
+    if live && is_own_pair(c, site, seg0, tail) { return .Some(.SelfRef) }
+    let b = probe_bindings(c, cache.source)
+    let abs_std = blood.head_is_absolute_std(2, seg0)
+    if !abs_std {
+        if c.ns.len() != 0 {
+            if probe_join3(b, mut qbuf, c.ns, seg0, tail) is .Some(value) {
+                check_std_rt_triple(c, c.ns, seg0, tail, at)?
+                return .Some(.Def { target: value })
+            }
+        } else if probe_join2(b, mut qbuf, seg0, '.', tail) is .Some(value) {
+            check_std_rt_pair(c, seg0, tail, at)?
+            return .Some(.Def { target: value })
+        }
+        if has_distinct_bind_ns(c, site)
+            && probe_join3(b, mut qbuf, c.self_key.bind_ns, seg0, tail)
+                is .Some(value)
+        {
+            check_std_rt_triple(c, c.self_key.bind_ns, seg0, tail, at)?
+            return .Some(.Def { target: value })
+        }
+    }
+    if (abs_std || c.ns.len() != 0)
+        && probe_join2(b, mut qbuf, seg0, '.', tail) is .Some(value)
+    {
+        check_std_rt_pair(c, seg0, tail, at)?
+        return .Some(.Def { target: value })
+    }
+    if live && !abs_std && prelude_prefix_allowed(c, mut qbuf, site, seg0, mut cache) is .Some(pi) {
+        let pbase = c.names.prelude.values.get(pi)
+        if is_own_full_pair(c, site, pbase, tail) {
+            check_std_rt_realm(c, c.self_key.full, at)?
+            return .Some(.SelfRef)
+        }
+        if probe_join2(c.names.bindings, mut qbuf, pbase, '.', tail) is .Some(value) {
+            check_std_rt_pair(c, pbase, tail, at)?
+            return .Some(.Def { target: value })
+        }
+    }
+    .None
+}
+
+/// Resolve a multi-segment head `segments[0..end]` (`end >= 3`) without joining into an owned `str`.
+priv fn probe_head_segs(c: Ctx, mut qbuf: std.bytes.Bytes, site: LookupSite, segments: Vec<str>, end: u64, mut cache: HeadCache, at: blood.TextSpan) -> Option<HeadHit> fails { blood.Rejected } {
+    let live = cache.source is .Live
+    if live && is_own_segs(c, site, segments, end) { return .Some(.SelfRef) }
+    let abs_std = blood.head_is_absolute_std(end, segments[0])
+    if !abs_std {
+        let has_ns = c.ns.len() != 0
+        if probe_segs(c, mut qbuf, has_ns, c.ns, segments, end, false, at, cache.source)? is .Some(value) {
+            return .Some(.Def { target: value })
+        }
+        if has_distinct_bind_ns(c, site)
+            && probe_segs(c, mut qbuf, true, c.self_key.bind_ns, segments, end, false, at, cache.source)?
+                is .Some(value)
+        {
+            return .Some(.Def { target: value })
+        }
+    }
+    if (abs_std || c.ns.len() != 0)
+        && probe_segs(c, mut qbuf, false, "", segments, end, false, at, cache.source)? is .Some(value)
+    {
+        return .Some(.Def { target: value })
+    }
+    if live && !abs_std && prelude_prefix_allowed(c, mut qbuf, site, segments[0], mut cache) is .Some(pi) {
+        let pbase = c.names.prelude.values.get(pi)
+        if is_own_full_segs(c, site, pbase, segments, end) {
+            check_std_rt_realm(c, c.self_key.full, at)?
+            return .Some(.SelfRef)
+        }
+        if probe_segs(c, mut qbuf, true, pbase, segments, end, true, at)? is .Some(value) { return .Some(.Def { target: value }) }
+    }
+    .None
+}
+
+@inline
+priv fn head_hit_meaning(hit: HeadHit) -> Meaning {
+    match hit {
+        HeadHit.SelfRef => Meaning.SelfRef
+        HeadHit.Def { target } => Meaning.Def { target }
+    }
+}
+
+@inline
+priv fn head_hit_member(hit: HeadHit, move member: str) -> Meaning {
+    match hit {
+        HeadHit.SelfRef => Meaning.Member { owner: blood.zero_hash(), self_owner: true, name: member }
+        HeadHit.Def { target } => Meaning.Member { owner: target, self_owner: false, name: member }
+    }
+}
+
+@inline
+priv fn fail_unbound(c: Ctx, name: str, at: blood.TextSpan, hint: LookupHint) -> blood.Rejected {
+    if hint is .Quiet | .LiveOnly { return unbound(at, name) }
+    unbound_near_local(c, hint, at, name) ?? unbound_near(at, name, near_bound(c, name))
+}
+
+/// Like `fail_unbound`, reusing `c.near_cache` across items in the same resolver `Session`.
+@cold
+priv fn fail_unbound_mut(
+    mut c: Ctx,
+    name: str,
+    at: blood.TextSpan,
+    hint: LookupHint,
+) -> blood.Rejected {
+    if hint is .Quiet | .LiveOnly { return unbound(at, name) }
+    unbound_near_local(c, hint, at, name) ?? unbound_near(at, name, near_bound_mut(mut c, name))
+}
+
+/// Reject a dotted path ending in a field, reusing `c.near_cache` for type-position hints.
+priv fn fail_dotted_tail_mut(
+    mut c: Ctx,
+    path: str,
+    at: blood.TextSpan,
+    tail: DottedTail,
+) -> Meaning fails { blood.Rejected, blood.Unsupported } {
+    match tail {
+        .Pattern => fail gap(at, .Construct { what: .Malformed })
+        .Type => fail unbound_near(at, path, near_bound_mut(mut c, path))
+    }
+}
+
+priv fn finish_resolved(hit: HeadHit, segments: Vec<str>, end: u64) -> Resolved {
+    let n = segments.len()
+    if end > n { return Resolved { meaning: head_hit_meaning(hit), rest: [] } }
+    let cut = n - end
+    if cut == 1 && end > 0 && nominal_spelling(segments[end - 1], segments[end]) {
+        return Resolved { meaning: head_hit_member(hit, segments[end].clone()), rest: [] }
+    }
+    let rest: Vec<str> = if cut == 0 { [] } else {
+        let r: Vec<str> = Vec.with_capacity<str>(cut)
+        for j in end..n { r.push(segments[j].clone()) }
+        r
+    }
+    Resolved { meaning: head_hit_meaning(hit), rest }
+}
+
+@derive(Copy)
+priv enum FallbackWant { AnyExact, DefOnly, AllowMemberTail }
+
+@derive(Copy)
+priv enum FallbackTrigger { FullMiss, PrefixRetry }
+
+@inline
+priv fn is_fn_target(c: Ctx, fb: FallbackNames, target: blood.Hash, is_self: bool) -> bool {
+    if is_self { c.self_is_fn } else { fb.fn_targets.contains(target) }
+}
+
+@inline
+priv fn is_fn_meaning_prefix(c: Ctx, fb: FallbackNames, r: Resolved) -> bool {
+    match r.meaning {
+        .Def { target } => r.rest.len() > 0 && fb.fn_targets.contains(target)
+        .SelfRef => r.rest.len() > 0 && c.self_is_fn
+        .Member { owner, self_owner, .. } => is_fn_target(c, fb, owner, self_owner)
+        .Param | .Local => false
+    }
+}
+
+@inline
+priv fn resolved_head_len(total: u64, r: Resolved) -> u64 {
+    let tail = r.rest.len() + (if r.meaning is .Member { 1u64 } else { 0u64 })
+    if tail >= total { 0u64 } else { total - tail }
+}
+
+@cold
+priv fn fallback_two_def(
+    c: Ctx, mut qbuf: std.bytes.Bytes, fb: FallbackNames,
+    seg0: str, seg1: str, at: blood.TextSpan,
+) -> Option<TwoHit> fails { blood.Rejected } {
+    let cache = HeadCache { source: .FallbackPrefix { bindings: fb.bindings } }
+    match probe_head_pair(c, mut qbuf, .Item, seg0, seg1, mut cache, at)? {
+        .Some(.Def { target }) => .Some(.Def { target })
+        .Some(.SelfRef) | .None => .None
+    }
+}
+
+/// Cold fallback retry shared by item-only sites that reject a trailing field (or member) on a
+/// shorter live prefix (such as a local-namespace `priv const` shadowing a retired dotted path).
+@cold
+priv fn fallback_exact_segs(
+    c: Ctx, segments: Vec<str>, at: blood.TextSpan, site: LookupSite, want: FallbackWant,
+    trigger: FallbackTrigger = .PrefixRetry,
+) -> Option<Meaning> fails { blood.Rejected } {
+    let .Some(fb_box) = c.fallback else { return .None }
+    let bindings = fb_box.view().bindings
+    let source: ProbeSource = match trigger {
+        .FullMiss => .Fallback { bindings }
+        .PrefixRetry => .FallbackPrefix { bindings }
+    }
+    let qbuf = std.bytes.Bytes.new()
+    let .Some(r) = lookup_segs_hit(c, mut qbuf, Scope {}, segments, at, site, source)? else { return .None }
+    if r.rest.len() == 0 {
+        if want is .DefOnly && !(r.meaning is .Def) { return .None }
+        return .Some(r.meaning)
+    }
+    if r.rest.len() == 1 && want is .AllowMemberTail {
+        return promote_trailing_member(r.meaning, r.rest[0])
+    }
+    .None
+}
+
+priv fn lookup_segs_or_fallback(
+    c: Ctx, mut qbuf: std.bytes.Bytes, scope: Scope, segments: Vec<str>,
+    at: blood.TextSpan, site: LookupSite, hint: LookupHint,
+) -> Option<Resolved> fails { blood.Rejected } {
+    let live = lookup_segs_hit(c, mut qbuf, scope, segments, at, site)?
+    if hint is .LiveOnly { return live }
+    let .Some(fb_box) = c.fallback else { return live }
+    let fb = fb_box.view()
+    match live {
+        .None => lookup_segs_hit(c, mut qbuf, Scope {}, segments, at, site, .Fallback { bindings: fb.bindings })?
+        .Some(r) => {
+            if is_fn_meaning_prefix(c, fb, r) {
+                let alt = lookup_segs_hit(c, mut qbuf, Scope {}, segments, at, site, .FallbackPrefix { bindings: fb.bindings })?
+                let total = segments.len()
+                if alt is .Some(ar) && resolved_head_len(total, ar) > resolved_head_len(total, r) {
+                    return .Some(ar)
+                }
+            }
+            .Some(r)
+        }
+    }
+}
+
+/// Probe a single segment, returning `.None` on a plain miss so `*_mut` callers can update
+/// `c.near_cache` only after releasing `qbuf` on the cold path.
+priv fn lookup_one_hit(
+    c: Ctx,
+    mut qbuf: std.bytes.Bytes,
+    scope: Scope,
+    seg: str,
+    at: blood.TextSpan,
+    site: LookupSite,
+    source: ProbeSource = .Live,
+) -> Option<Meaning> fails { blood.Rejected } {
+    if source is .Live && level_of(c, scope, seg) is .Some(k) {
+        return .Some(if k < c.params { .Param { index: k } } else { .Local { level: k } })
+    }
+    let cache = HeadCache { source }
+    if probe_head_one(c, mut qbuf, site, 1, seg, mut cache, at)? is .Some(hit) {
+        return .Some(head_hit_meaning(hit))
+    }
+    .None
+}
+
+/// Fast single-segment lookup using stack SSO / reusable `c.qbuf` with zero `Vec<str>` allocation.
+pub fn lookup_one_mut(
+    mut c: Ctx,
+    scope: Scope,
+    seg: str,
+    at: blood.TextSpan,
+    site: LookupSite,
+    hint: LookupHint,
+) -> Meaning fails { blood.Rejected } {
+    let qbuf = std.mem.replace<std.bytes.Bytes>(mut c.qbuf, std.bytes.Bytes.new())
+    let hit = try {
+        let live = lookup_one_hit(c, mut qbuf, scope, seg, at, site)?
+        if live is .None && !(hint is .LiveOnly) && c.fallback is .Some(fb_box) {
+            lookup_one_hit(c, mut qbuf, Scope {}, seg, at, site, .Fallback { bindings: fb_box.view().bindings })?
+        } else { live }
+    } catch {
+        blood.Rejected { diags } => { c.qbuf = move qbuf; fail blood.Rejected { diags } }
+    }
+    c.qbuf = move qbuf
+    if hit is .Some(meaning) { return meaning }
+    fail fail_unbound_mut(mut c, seg, at, hint)
+}
+
+/// Zero-`Vec<str>` outcome of resolving a 2-segment name `seg0.seg1`.
+@derive(Copy)
+pub enum TwoHit {
+    /// `seg0.seg1` itself resolved to a `Def` (cut == 0).
+    Def { target: blood.Hash }
+    /// `seg0.seg1` itself is `SelfRef` (cut == 0).
+    SelfRef
+    /// `seg0` resolved to a nominal owner and `seg1` is a member (cut == 1, `nominal_spelling(seg0, seg1)`).
+    Member { owner: blood.Hash, self_owner: bool }
+    /// `seg0` resolved to a `Def` / `SelfRef` and `seg1` is a field (cut == 1, `!nominal_spelling`).
+    Field { base: blood.Hash, self_base: bool }
+}
+
+/// The namespace a prelude type's companions live in, or None for a name that is no prelude
+/// type. Scalar companions are spelled under the type's own name (`u64.MAX`, `f64.exp`), and
+/// the two non-numeric prelude types keep the std module that already owns their operations:
+/// `str.from_utf8` is `std.text.from_utf8` and `bool.black_box` is `std.bool.black_box`.
+/// This is the one table: every multi-segment lookup checks it only after normal resolution
+/// misses, so a local or a definition of the same spelling always wins.
+pub fn prelude_companion_ns(name: str) -> Option<str> {
+    if blood.type_scalar(name) is Option.Some { Option.Some { value: name.clone() } } else { match name {
+        "str" => Option.Some("text"),
+        "bool" => Option.Some("bool"),
+        _ => Option.None
+    } }
+}
+
+priv fn lookup_two_hit(
+    c: Ctx,
+    mut qbuf: std.bytes.Bytes,
+    seg0: str,
+    seg1: str,
+    at: blood.TextSpan,
+    source: ProbeSource = .Live,
+) -> Option<TwoHit> fails { blood.Rejected } {
+    let cache = HeadCache { source }
+    if probe_head_pair(c, mut qbuf, LookupSite.Item, seg0, seg1, mut cache, at)? is .Some(hit) {
+        return match hit {
+            HeadHit.SelfRef => .Some(TwoHit.SelfRef)
+            HeadHit.Def { target } => .Some(TwoHit.Def { target })
+        }
+    }
+    if probe_head_one(c, mut qbuf, LookupSite.Item, 2, seg0, mut cache, at)? is .Some(hit) {
+        let (h1, own1): (blood.Hash, bool) = match hit {
+            HeadHit.SelfRef => (blood.zero_hash(), true)
+            HeadHit.Def { target } => (target, false)
+        }
+        return if nominal_spelling(seg0, seg1) {
+            .Some(TwoHit.Member { owner: h1, self_owner: own1 })
+        } else {
+            .Some(TwoHit.Field { base: h1, self_base: own1 })
+        }
+    }
+    if !(source is .FallbackPrefix) && prelude_companion_ns(seg0) is .Some(ns) {
+        if source is .Live && can_match_own_full(c, .Item)
+            && c.self_key.full.starts_with("std.") && c.self_key.full.ends_with(seg1)
+            && is_own_full_pair(c, .Item, "std.$ns", seg1)
+        {
+            check_std_rt_realm(c, c.self_key.full, at)?
+            return .Some(TwoHit.SelfRef)
+        }
+        if probe_join3(probe_bindings(c, source), mut qbuf, "std", ns, seg1) is .Some(value) {
+            check_std_rt_triple(c, "std", ns, seg1, at)?
+            return .Some(TwoHit.Def { target: value })
+        }
+    }
+    .None
+}
+
+/// Zero-`Vec<str>` lookup of a 2-segment non-local name `seg0.seg1` (caller already ruled out `level_of(seg0)`).
+pub fn lookup_two_mut(
+    mut c: Ctx,
+    seg0: str,
+    seg1: str,
+    at: blood.TextSpan,
+    hint: LookupHint,
+) -> Option<TwoHit> fails { blood.Rejected } {
+    let qbuf = std.mem.replace<std.bytes.Bytes>(mut c.qbuf, std.bytes.Bytes.new())
+    let res = try {
+        let live = lookup_two_hit(c, mut qbuf, seg0, seg1, at)?
+        if !(hint is .LiveOnly) && c.fallback is .Some(fb_box) {
+            let fb = fb_box.view()
+            match live {
+                .None => lookup_two_hit(c, mut qbuf, seg0, seg1, at, .Fallback { bindings: fb.bindings })?
+                .Some(.Field { base: owner, self_base: is_self })
+                | .Some(.Member { owner, self_owner: is_self })
+                    if is_fn_target(c, fb, owner, is_self) =>
+                    match fallback_two_def(c, mut qbuf, fb, seg0, seg1, at)? {
+                        .Some(d) => .Some(d)
+                        .None => live
+                    }
+                .Some => live
+            }
+        } else { live }
+    } catch {
+        blood.Rejected { diags } => { c.qbuf = move qbuf; fail blood.Rejected { diags } }
+    }
+    c.qbuf = move qbuf
+    if res is .None && !(hint is .Quiet | .LiveOnly) { fail fail_unbound_mut(mut c, "$seg0.$seg1", at, hint) }
+    res
+}
+
+/// Outcome of probing a dotted path before consulting `c.near_cache` on a miss.
+priv enum DottedLookup {
+    Found { meaning: Meaning }
+    Unbound
+    FieldTail
+}
+
+/// Promote a resolved `Def` or `SelfRef` plus one non-empty trailing segment into a `Member`,
+/// used in construct, pattern, and type-applied path positions where field projection cannot apply.
+priv fn promote_trailing_member(m: Meaning, name: str) -> Option<Meaning> {
+    if name.len() == 0 { return .None }
+    match m {
+        .Def { target } => .Some(.Member { owner: target, self_owner: false, name: name.clone() })
+        .SelfRef => .Some(.Member {
+            owner: blood.zero_hash(),
+            self_owner: true,
+            name: name.clone(),
+        })
+        .Param | .Local | .Member => .None
+    }
+}
+
+/// Probe a dotted path without touching `c.near_cache`.
+priv fn lookup_dotted_hit(
+    c: Ctx,
+    mut qbuf: std.bytes.Bytes,
+    path: str,
+    at: blood.TextSpan,
+    tail: DottedTail,
+) -> DottedLookup fails { blood.Rejected } {
+    let plen = path.len()
+    let first_dot: u64 = for i in 0..plen { if path.byte(i) == '.' { break i } } else { plen }
+    if first_dot == plen {
+        return match lookup_one_hit(c, mut qbuf, Scope {}, path, at, .Item)? {
+            .Some(meaning) => .Found { meaning }
+            .None => .Unbound
+        }
+    }
+    let last_dot = first_dot
+    let prev_dot = first_dot
+    for i in first_dot + 1..plen {
+        if path.byte(i) == '.' { prev_dot = last_dot; last_dot = i }
+    }
+    if last_dot == first_dot {
+        let tail_seg = path[first_dot + 1..plen]
+        let .Some(hit) = lookup_two_hit(c, mut qbuf, path[0..first_dot], tail_seg, at)? else {
+            return .Unbound
+        }
+        return match hit {
+            .Def { target } => .Found { meaning: .Def { target } }
+            .SelfRef => .Found { meaning: .SelfRef }
+            .Member { owner, self_owner } => .Found {
+                meaning: .Member { owner, self_owner, name: tail_seg.clone() },
+            }
+            .Field { base, self_base } => match tail {
+                .Pattern if tail_seg.len() > 0 => .Found {
+                    meaning: .Member { owner: base, self_owner: self_base, name: tail_seg.clone() },
+                }
+                .Pattern | .Type => .FieldTail
+            }
+        }
+    }
+    let cache = HeadCache {}
+    let seg0 = path[0..first_dot]
+    if probe_head_pair(
+        c, mut qbuf, .Item, seg0, path[first_dot + 1..plen], mut cache, at,
+    )? is .Some(hit) {
+        return .Found { meaning: head_hit_meaning(hit) }
+    }
+    let last_seg = path[last_dot + 1..plen]
+    let allow_member = tail is .Pattern
+        || nominal_spelling(path[prev_dot + 1..last_dot], last_seg)
+    if last_dot + 1 < plen && allow_member {
+        if probe_head_pair(
+            c, mut qbuf, .Item, seg0, path[first_dot + 1..last_dot], mut cache, at,
+        )? is .Some(hit) {
+            return .Found { meaning: head_hit_member(hit, last_seg.clone()) }
+        }
+    }
+    let .Some(r) = lookup_segs_hit(c, mut qbuf, Scope {}, path.split("."), at, .Item)? else {
+        return .Unbound
+    }
+    if r.rest.len() == 1 && tail is .Pattern {
+        if promote_trailing_member(r.meaning, r.rest[0]) is .Some(meaning) {
+            return .Found { meaning }
+        }
+    }
+    if r.rest.len() != 0 { return .FieldTail }
+    .Found { meaning: r.meaning }
+}
+
+/// Fast dotted-string lookup (for type, bound, and pattern paths) using stack SSO / reusable `c.qbuf`.
+/// When `pat_mode` is true, a single trailing segment after a resolved definition becomes a
+/// `Member` regardless of ASCII case; longer tails reject with `Unsupported(Malformed)`.
+pub fn lookup_dotted_mut(mut c: Ctx, path: str, at: blood.TextSpan) -> Meaning fails { blood.Rejected, blood.Unsupported } {
+    lookup_dotted_mode(mut c, path, at, false)?
+}
+
+/// Like [[lookup_dotted_mut]], but also retries fallback for an exact `Def` when live lookup yields
+/// a `.Member` on a non-`fn` owner (for sites that reject `Meaning.Member`, such as bounds,
+/// generic written types, and tagged-string `*.begin` interpolators).
+priv fn lookup_dotted_def_mut(mut c: Ctx, path: str, at: blood.TextSpan) -> Meaning fails { blood.Rejected, blood.Unsupported } {
+    let m = lookup_dotted_mode(mut c, path, at, false)?
+    if m is .Member { owner, self_owner, .. } && c.fallback is .Some(fb_box)
+        && !is_fn_target(c, fb_box.view(), owner, self_owner)
+    {
+        if fallback_exact_segs(c, path.split("."), at, .Item, .DefOnly)? is .Some(fb_m) {
+            return fb_m
+        }
+    }
+    m
+}
+
+pub fn lookup_dotted_mode(
+    mut c: Ctx,
+    path: str,
+    at: blood.TextSpan,
+    pat_mode: bool,
+) -> Meaning fails { blood.Rejected, blood.Unsupported } {
+    let tail = if pat_mode { DottedTail.Pattern } else { DottedTail.Type }
+    let qbuf = std.mem.replace<std.bytes.Bytes>(mut c.qbuf, std.bytes.Bytes.new())
+    let hit = try { lookup_dotted_hit(c, mut qbuf, path, at, tail)? } catch {
+        blood.Rejected { diags } => { c.qbuf = move qbuf; fail blood.Rejected { diags } }
+    }
+    c.qbuf = move qbuf
+    if c.fallback is .Some(fb_box) {
+        let fb = fb_box.view()
+        let miss_want: FallbackWant = if tail is .Pattern { .AllowMemberTail } else { .AnyExact }
+        let retry: Option<(FallbackWant, FallbackTrigger)> = match hit {
+            .Unbound => .Some((miss_want, .FullMiss))
+            .FieldTail => .Some((miss_want, .PrefixRetry))
+            .Found { meaning: .Member { owner, self_owner, .. } }
+                if is_fn_target(c, fb, owner, self_owner) => .Some((.DefOnly, .PrefixRetry))
+            .Found => .None
+        }
+        if retry is .Some((want, trigger)) {
+            if fallback_exact_segs(c, path.split("."), at, .Item, want, trigger)? is .Some(meaning) {
+                return meaning
+            }
+        }
+    }
+    match hit {
+        .Found { meaning } => meaning
+        .Unbound => fail unbound_near(at, path, near_bound_mut(mut c, path))
+        .FieldTail => fail_dotted_tail_mut(mut c, path, at, tail)?
+    }
+}
+
+/// Probe a segmented path without touching `c.near_cache` on a plain miss.
+priv fn lookup_segs_hit(
+    c: Ctx,
+    mut qbuf: std.bytes.Bytes,
+    scope: Scope,
+    segments: Vec<str>,
+    at: blood.TextSpan,
+    site: LookupSite,
+    source: ProbeSource = .Live,
+) -> Option<Resolved> fails { blood.Rejected } {
+    let n = segments.len()
+    if n == 0 { fail unbound(at, "") }
+    if n == 1 {
+        return match lookup_one_hit(c, mut qbuf, scope, segments[0], at, site, source)? {
+            .Some(meaning) => .Some(Resolved { meaning, rest: [] })
+            .None => .None
+        }
+    }
+    let seg0 = segments[0]
+    if source is .Live && level_of(c, scope, seg0) is .Some(k) {
+        let rest: Vec<str> = Vec.with_capacity<str>(n - 1)
+        for j in 1..n { rest.push(segments[j].clone()) }
+        let meaning = if k < c.params {
+            Meaning.Param { index: k }
+        } else {
+            Meaning.Local { level: k }
+        }
+        return .Some(Resolved { meaning, rest })
+    }
+    let cache = HeadCache { source }
+    for cut in 0..n {
+        let end = n - cut
+        let hit = if end == 1 {
+            probe_head_one(c, mut qbuf, site, n, seg0, mut cache, at)?
+        } else if end == 2 {
+            probe_head_pair(c, mut qbuf, site, seg0, segments[1], mut cache, at)?
+        } else {
+            probe_head_segs(c, mut qbuf, site, segments, end, mut cache, at)?
+        }
+        if hit is .Some(h) { return .Some(finish_resolved(h, segments, end)) }
+    }
+    if !(source is .FallbackPrefix) && prelude_companion_ns(seg0) is .Some(ns) {
+        let cn = "std.$ns"
+        for cut in 0..n - 1 {
+            let end = n - cut
+            if source is .Live && is_own_full_segs(c, site, cn, segments, end) {
+                check_std_rt_realm(c, c.self_key.full, at)?
+                return .Some(finish_resolved(.SelfRef, segments, end))
+            }
+            if probe_segs(c, mut qbuf, true, cn, segments, end, true, at, source)? is .Some(value) {
+                return .Some(finish_resolved(.Def { target: value }, segments, end))
+            }
+        }
+    }
+    .None
+}
+
+pub fn lookup_at_mut(
+    mut c: Ctx,
+    scope: Scope,
+    segments: Vec<str>,
+    at: blood.TextSpan,
+    site: LookupSite,
+    hint: LookupHint,
+) -> Resolved fails { blood.Rejected, blood.Unsupported } {
+    let qbuf = std.mem.replace<std.bytes.Bytes>(mut c.qbuf, std.bytes.Bytes.new())
+    let hit = try { lookup_segs_or_fallback(c, mut qbuf, scope, segments, at, site, hint)? } catch {
+        blood.Rejected { diags } => { c.qbuf = move qbuf; fail blood.Rejected { diags } }
+    }
+    c.qbuf = move qbuf
+    if hit is .Some(res) { return res }
+    fail fail_unbound_mut(mut c, std.text.join(segments, "."), at, hint)
+}
+
+pub fn lookup_at(
+    c: Ctx,
+    scope: Scope,
+    segments: Vec<str>,
+    at: blood.TextSpan,
+    site: LookupSite,
+    hint: LookupHint,
+) -> Resolved fails { blood.Rejected, blood.Unsupported } {
+    let qbuf = std.bytes.Bytes.new()
+    if lookup_segs_or_fallback(c, mut qbuf, scope, segments, at, site, hint)? is .Some(res) { return res }
+    fail fail_unbound(c, std.text.join(segments, "."), at, hint)
+}
+
+/// Whether `prefix` names an existing namespace in scope (absolute, relative to `c.ns` or a
+/// distinct non-`priv` `c.self_key.bind_ns` excluding `std` and `std.*` which are always absolute,
+/// or `c.ns` / `c.self_key.full` itself). Called only on cold unbound-member error paths.
+pub fn namespace_prefix_exists(c: Ctx, prefix: str) -> bool {
+    if prefix == "" { return false }
+    let dot_prefix = "${prefix}."
+    let rel_ok = prefix != "std" && !prefix.starts_with("std.")
+    let ns_dot_prefix = if c.ns != "" && rel_ok { "${c.ns}.${prefix}." } else { "" }
+    let bind_dot_prefix = if has_distinct_bind_ns(c, .Item) && rel_ok {
+        "${c.self_key.bind_ns}.${prefix}."
+    } else {
+        ""
+    }
+    if c.ns == prefix || c.ns.starts_with(dot_prefix) { return true }
+    if c.self_key.full.starts_with(dot_prefix) || (ns_dot_prefix != "" && c.self_key.full.starts_with(ns_dot_prefix)) { return true }
+    for key in c.names.bindings.keys_view() {
+        if !near_in_scope(c, key) { continue }
+        if blood.ingest.vis_is_private(key) {
+            let disp = blood.ingest.vis_label(key)
+            if disp.starts_with(dot_prefix) || (ns_dot_prefix != "" && disp.starts_with(ns_dot_prefix)) { return true }
+        } else if key.starts_with(dot_prefix)
+            || (ns_dot_prefix != "" && key.starts_with(ns_dot_prefix))
+            || (bind_dot_prefix != "" && key.starts_with(bind_dot_prefix))
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Length `k` (`1 <= k < parts.len()`) of the longest existing namespace prefix `parts[0..k]`,
+/// or `0` when no prefix is a namespace.
+pub fn longest_namespace_prefix(c: Ctx, parts: Vec<str>) -> u64 {
+    if parts.len() < 2 { return 0 }
+    let k = parts.len() - 1
+    while k >= 1 {
+        let segs = [parts[i].clone() for i in 0..k]
+        if namespace_prefix_exists(c, std.text.join(segs, ".")) { return k }
+        k = k - 1
+    }
+    0
+}
+
+/// Whether `key` may be suggested while resolving `c`: a private key only in its own file.
+priv fn near_in_scope(c: Ctx, key: str) -> bool { near_in_scope_path(c.path, key) }
+
+/// Rust path::is_type_name: a capitalised owner is nominal, so `Option.None` is a variant. An
+/// owner with no lowercase letter is still nominal when its member is capitalised — `E.A`,
+/// `URL.Parse`, `IO.Read` - because a lowercase member after one may be a field or op
+/// (`COOL.x`, `Ku64.to_u32()`, `URL.parse`), so bare expression paths keep it open for `check`.
+pub fn nominal_spelling(owner: str, member: str) -> bool {
+    if owner.len == 0 || std.text.byte(owner, 0) < 65 || std.text.byte(owner, 0) > 90 { return false }
+    for i in 1..owner.len { let b = std.text.byte(owner, i); if b >= 97 && b <= 122 { return true } }
+    member.len > 0 && std.text.byte(member, 0) >= 65 && std.text.byte(member, 0) <= 90
+}
+
+/// The short name each std item exports with `@prelude`, and the item that states that fact. The
+/// driver fills `Names.prelude` from this one table because the store keeps no `@prelude`
+/// attributes; `prelude_tests` holds it to the std source item for item, so the two cannot drift.
+pub const PRELUDE_ITEMS: [(str, str); 25] = [
+    ("Box", "std.Box"),
+    ("Show", "std.Show"),
+    ("Map", "std.Map"),
+    ("Set", "std.Set"),
+    ("NotFound", "std.NotFound"),
+    ("Malformed", "std.Malformed"),
+    ("Eq", "std.Eq"),
+    ("Ordering", "std.Ordering"),
+    ("Ord", "std.Ord"),
+    ("Hash", "std.Hash"),
+    ("Default", "std.Default"),
+    ("Option", "std.Option"),
+    ("Result", "std.Result"),
+    ("Vec", "std.Vec"),
+    ("Portable", "std.Portable"),
+    ("Shareable", "std.Shareable"),
+    ("Copy", "std.Copy"),
+    ("Clone", "std.Clone"),
+    ("Discard", "std.Discard"),
+    ("Storable", "std.Storable"),
+    ("Arena", "std.mem.Arena"),
+    ("Shared", "std.sync.Shared"),
+    ("Mutex", "std.sync.Mutex"),
+    ("Atomic", "std.sync.Atomic"),
+    ("Gen", "std.Gen"),
+]
+
+/// Initial snapshots without std doc records use the @prelude names from blood-std.
+pub fn std_prelude() -> Map<str, str> {
+    let out = Map.with_capacity<str, str>(PRELUDE_ITEMS.len)
+    for row: (str, str) in PRELUDE_ITEMS { out.insert(row.0.clone(), row.1.clone()) }
+    out
+}
+
+/// A written type, from `c.s.types[t]`, as a type node in `c.d.types`: unit, `bool`, scalars,
+/// `str`, a type parameter of `c.generics` (`Param { index }`), `Self` (Named SelfRef), a named
+/// definition with its arguments (`Named`, by `lookup` with an empty scope; the item itself is
+/// `SelfRef`), a variant type `E.V` (`Variant`, when `E.V` is not itself bound), slices, `buf`,
+/// arrays (the length literal), tuples, stored functions, closure parameters and `view T`.
+pub fn ty(mut c: Ctx, t: blood.SurfaceTyId) -> std.meta.Ty fails { blood.Rejected, blood.Unsupported } {
+    let idx = blood.Ordinal.index(t)
+    if idx >= c.s.types.len() { fail gap(blood.TextSpan { lo: 0, hi: 0 }, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    if c.impl_self is .Some(for_ty) {
+        if c.s.types[idx].kind is blood.SurfaceTypeKind.Path { name, args } {
+            if name == "Self" {
+                if args.len() != 0 { fail gap(c.s.types[idx].span, blood.Feature.TraitCall) }
+                let prev_suppress = c.suppress_refs
+                c.impl_self = Option.None
+                c.suppress_refs = true
+                let out = try { ty(mut c, for_ty)? } catch {
+                    blood.Rejected { diags } => { c.impl_self = Option.Some(for_ty); c.suppress_refs = prev_suppress; fail blood.Rejected { diags } }
+                    blood.Unsupported { feature, site } => { c.impl_self = Option.Some(for_ty); c.suppress_refs = prev_suppress; fail blood.Unsupported { feature, site } }
+                }
+                c.impl_self = Option.Some(for_ty)
+                c.suppress_refs = prev_suppress
+                return out
+            }
+        }
+    }
+    let span = c.s.types[idx].span
+    let prev_depth = c.depth
+    // Types encode on their own MAX_WIRE_DEPTH stack, so only native recursion depth applies.
+    if c.depth >= MAX_RESOLVE_DEPTH { fail depth_reject(span) }
+    c.depth = c.depth + 1
+    defer { c.depth = prev_depth }
+    let node: std.meta.TyNode = match c.s.types[idx].kind {
+        blood.SurfaceTypeKind.Unit => std.meta.TyNode.Unit
+        blood.SurfaceTypeKind.Simd { lane, width } => std.meta.TyNode.Simd { lane, width }
+        blood.SurfaceTypeKind.Array { len, elem } => std.meta.TyNode.Array { len, elem: ty(mut c, elem)? }
+        blood.SurfaceTypeKind.Slice { elem } => std.meta.TyNode.Slice { elem: ty(mut c, elem)? }
+        blood.SurfaceTypeKind.Buf { elem } => std.meta.TyNode.Buf { elem: ty(mut c, elem)? }
+        blood.SurfaceTypeKind.View { elem } => std.meta.TyNode.View { elem: ty(mut c, elem)? }
+        blood.SurfaceTypeKind.Splice { .. } => fail gap(span, blood.Feature.Construct { what: blood.Construct.Quote })
+        blood.SurfaceTypeKind.Any { ty } => {
+            if ty.index() >= c.s.types.len() { fail gap(span, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+            let inner_idx = ty.index()
+            let saved_self: Option<blood.SurfaceTyId> = Option.None
+            if c.impl_self is .Some(for_ty) {
+                if c.s.types[inner_idx].kind is blood.SurfaceTypeKind.Path { name, args } {
+                    if name == "Self" {
+                        if args.len() != 0 { fail gap(c.s.types[inner_idx].span, blood.Feature.TraitCall) }
+                        inner_idx = blood.Ordinal.index(for_ty)
+                        if inner_idx >= c.s.types.len() { fail gap(span, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+                        saved_self = Option.Some(for_ty)
+                        c.impl_self = Option.None
+                    }
+                }
+            }
+            if saved_self is .Some {
+                let prev_suppress = c.suppress_refs
+                c.suppress_refs = true
+                let res = try { ty_path(mut c, inner_idx, .Dyn)? } catch {
+                    blood.Rejected { diags } => { c.impl_self = saved_self; c.suppress_refs = prev_suppress; fail blood.Rejected { diags } }
+                    blood.Unsupported { feature, site } => { c.impl_self = saved_self; c.suppress_refs = prev_suppress; fail blood.Unsupported { feature, site } }
+                }
+                c.impl_self = saved_self
+                c.suppress_refs = prev_suppress
+                res
+            } else {
+                ty_path(mut c, inner_idx, .Dyn)?
+            }
+        }
+        blood.SurfaceTypeKind.Path { .. } => ty_path(mut c, idx, .Written)?
+        blood.SurfaceTypeKind.Tuple { .. } | blood.SurfaceTypeKind.Fn { .. } | blood.SurfaceTypeKind.Closure { .. } => ty_slow(mut c, idx, span)?
+    }
+    push_ty(mut c, move node)
+}
+
+@derive(Copy)
+enum TypePathSite { Written, Dyn }
+
+/// `dyn Shape` and ordinary types use the same path lookup. Check the head before
+/// walking arguments, and borrow the surface path until resolution mutates `c`.
+@inline
+fn ty_path(mut c: Ctx, idx: u64, site: TypePathSite) -> std.meta.TyNode fails { blood.Rejected, blood.Unsupported } {
+    let span = c.s.types[idx].span
+    let .Path { name, args } = c.s.types[idx].kind else {
+        fail word_reject(blood.Code.UnsupportedType, span, "`dyn` names a trait, as in `dyn Shape`")
+    }
+    let bare = args.len() == 0
+    if site is .Dyn && !bare {
+        fail word_reject(blood.Code.UnsupportedType, span, "a `dyn` trait takes no type arguments yet: generic trait objects wait for the trait-object runtime")
+    }
+    if site is .Written && name == "Self" {
+        if !c.allow_self_type { fail word_reject(blood.Code.UnsupportedType, span, "`Self` names a type only inside a struct, enum, trait, or impl body") }
+        let ts: Vec<std.meta.Ty> = if bare { [] } else {
+            let ids = args.clone()
+            tys(mut c, ids)?
+        }
+        return std.meta.TyNode.Named { def: self_ref(mut c), args: ts }
+    }
+    if builtin_type(c, name) is .Some(value) {
+        if site is .Dyn {
+            fail word_reject(blood.Code.UnsupportedType, span, "`dyn $name`: `$name` is a type parameter or builtin type, not a trait")
+        }
+        if !bare {
+            let kind = if value is .Param { "type parameter" } else { "primitive type" }
+            fail word_reject(blood.Code.TypeArgument, span, "$kind `$name` takes no type arguments")
+        }
+        return value
+    }
+    let nm = name.clone()
+    let ids: Vec<blood.SurfaceTyId> = if bare { [] } else { args.clone() }
+    let m = if site is .Written {
+        try {
+            if bare { lookup_dotted_mut(mut c, nm, span)? } else { lookup_dotted_def_mut(mut c, nm, span)? }
+        } catch {
+            blood.Rejected { diags } => fail blood.Rejected { diags: mark_written_type(move diags) }
+            _ => ?
+        }
+    } else if bare {
+        lookup_dotted_mut(mut c, nm, span)?
+    } else {
+        lookup_dotted_def_mut(mut c, nm, span)?
+    }
+    if site is .Dyn && m is .Member {
+        fail word_reject(blood.Code.UnsupportedType, span, "`dyn $nm`: the head names a trait, not a variant or op")
+    }
+    let target = if recording(c) && idx < c.orig_types {
+        meaning_ref_with(mut c, m, span, span, path_seg_count(nm, m is Meaning.Member), Option.None)?
+    } else {
+        meaning_ref_synth(mut c, m, span)?
+    }
+    // A trait object has no layout, vtable or indirect call, so `dyn` refuses here with its
+    // alternatives, at the type's own span, before any later stage could see a `TyNode.Any`.
+    if site is .Dyn { fail word_reject(blood.Code.UnsupportedType, span, "`dyn $nm`: ${blood.TRAIT_OBJECT_FIX}") }
+    match m {
+        Meaning.Member { name: variant, .. } => {
+            if !bare { fail variant_type_args_reject(span, nm, variant) }
+            std.meta.TyNode.Variant { target, variant }
+        }
+        Meaning.Def { .. } | Meaning.SelfRef | Meaning.Param { .. } | Meaning.Local { .. } =>
+            std.meta.TyNode.Named { def: target, args: if bare { [] } else { tys(mut c, ids)? } }
+    }
+}
+
+priv fn ty_slow(mut c: Ctx, idx: u64, span: blood.TextSpan) -> std.meta.TyNode fails { blood.Rejected, blood.Unsupported } {
+    let st_kind = c.s.types[idx].kind.clone()
+    match st_kind {
+        blood.SurfaceTypeKind.Tuple { items } => std.meta.TyNode.Tuple { items: tys(mut c, items)? }
+        blood.SurfaceTypeKind.Fn { params, ret } => std.meta.TyNode.Fn { ty: std.meta.FnType {
+            params: ty_binders(mut c, params)?, ret: item_ret(mut c, ret)?, from: unwritten_from()
+        } }
+        blood.SurfaceTypeKind.Closure { params, ret, forwards_fails, from_clause } => {
+            let siblings: Option<Vec<str>> = move c.ceiling
+            c.ceiling = Option.None
+            let ct = std.meta.ClosureType { params: ty_binders(mut c, params)?, ret: item_ret(mut c, ret)?, forwards_fails }
+            match from_clause {
+                .None => std.meta.TyNode.Closure { ty: ct }
+                .Some(names) => std.meta.TyNode.ClosureFrom { ty: ct, from: closure_ceiling(span, siblings, names)? }
+            }
+        }
+        _ => std.meta.TyNode.Unit
+    }
+}
+
+/// A closure parameter's written ceiling, `from { h, part }`: the parameters beside it that its
+/// result may hold, as one row rooted at the result with a `Value` origin per name in parameter
+/// order (`item_from_clause`'s shape, its indices into the enclosing list). `from {}` is one
+/// empty row. A name that is no parameter of that list is unbound and a name written twice is
+/// refused, as on an op; a ceiling on a closure type that is not a parameter's own type has no
+/// list to name, so it is refused too.
+priv fn closure_ceiling(at: blood.TextSpan, siblings: Option<Vec<str>>, names: Vec<str>) -> std.meta.FromClause fails { blood.Rejected } {
+    let ps: Vec<str> = siblings ?? fail word_reject(blood.Code.UnsupportedType, at, "a closure type's `from` names the parameters beside it, so it is written only on a parameter's own closure type")
+    from_clause_of(at, names, |name: str| -> Option<u32> {
+        if name.len == 0 { Option.None } else {
+            for i in 0..ps.len() { if ps[i] == name { break Option.Some(i.to_u32()) } } else { Option.None }
+        }
+    })?
+}
+
+/// Resolve a slice of written types in order.
+pub fn tys(mut c: Ctx, ids: Vec<blood.SurfaceTyId>) -> Vec<std.meta.Ty> fails { blood.Rejected, blood.Unsupported } {
+    let n = ids.len()
+    if n == 0 { return [] }
+    let out: Vec<std.meta.Ty> = Vec.with_capacity<std.meta.Ty>(n)
+    for k in 0..n { out.push(ty(mut c, ids[k])?) }
+    out
+}
+
+/// Resolve callable inputs in written order, with the same binder conventions as closure literals.
+priv fn ty_binders(mut c: Ctx, params: Vec<blood.SurfaceTypeArg>) -> Vec<std.meta.Binder> fails { blood.Rejected, blood.Unsupported } {
+    let out: Vec<std.meta.Binder> = Vec.with_capacity<std.meta.Binder>(params.len())
+    for p in params { out.push(control_binder(p.binder, ty(mut c, p.ty)?)) }
+    out
+}
+
+/// A written type name that is not a path: the item's own type parameter first (scalar names are
+/// plain words, so `fn pick<u64>` names its parameter `u64` and every written `u64` in that item
+/// is that parameter); then the scalar table, `str` and `bool`. With no parameter of that name
+/// the builtin is what is named.
+priv fn builtin_type(c: Ctx, name: str) -> Option<std.meta.TyNode> {
+    for k in 0..c.generics.len() { if c.generics[k] == name { return Option.Some(std.meta.TyNode.Param { index: k.to_u32() }) } }
+    blood.primitive_type(name)
+}
+
+/// The origin Rust mints for a nominal declared as `ns.name` with no prior binding to carry:
+/// the first 16 bytes of BLAKE3 derive-key `blood.origin.v1` over `len(ns) u64le, ns,
+/// len(name) u64le, name, n u32le`.
+/// Carrying a bound type's origin needs the prior definition, which `Names` does not hold.
+pub fn origin(ns: str, name: str, n: u32) -> [u8; 16] {
+    let data: Vec<u8> = Vec.with_capacity<u8>(ns.len + name.len + 20)
+    blood.codec.put_le(mut data, ns.len, 8)
+    data.push_str(ns)
+    blood.codec.put_le(mut data, name.len, 8)
+    data.push_str(name)
+    blood.codec.put_le(mut data, n.to_u64(), 4)
+    let digest = std.hash.blake3_derive_key("blood.origin.v1", data.view_of())
+    let out: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut out, digest)
+    out
+}

@@ -1,0 +1,958 @@
+/// Symbol, dot-call, and document-index helpers for the `blood lsp` backend.
+namespace blood.drive;
+
+/// Whether `d` is an unexpanded `@derive` impl stub whose stored text is synthetic (or shared with
+/// its bundle/parent anchor) and must not claim a physical file byte span in LSP indexing.
+priv fn lsp_is_derive_stub(d: K2Def) -> bool {
+    if !d.loaded { return false }
+    match d.def.kind {
+        .Impl { derive_site: .Some(_), ops, .. } => ops.len() == 0u64
+        _ => false
+    }
+}
+
+/// Resolves a unique routed dot-call target, matching `k2_add_site_dot_edges`: requires at least
+/// one routed candidate, rejects any unresolved/conflicting routed candidate, and rejects any
+/// unresolved or conflicting unrouted pinned candidate for the same member name.
+priv fn lsp_unique_dot_row(read: K2Read, d: K2Def, site: blood.find.ExprDots) -> Option<u64> {
+    if site.builtin_intercepted || site.dots.len() == 0u64 { return .None }
+    let unique: Option<u64> = .None
+    for c in site.dots {
+        let .Some(to) = k2_dot_target_row(read.by_id, read.by_stem, c.target) else { return .None }
+        match unique {
+            .None => { unique = .Some(to) }
+            .Some(prev) => if prev != to { return .None }
+        }
+    }
+    let .Some(target_row) = unique else { return .None }
+    let member: str = for o in d.open {
+        if o is .DotCall { expr, member } && expr == site.expr { break member.clone() }
+    } else { "" }
+    if member != "" {
+        for pd in d.dots {
+            if pd.member != member || !k2_is_unrouted_pinned_dot(pd, read.by_id, read.by_stem) { continue }
+            let .Some(to) = k2_dot_target_row(read.by_id, read.by_stem, pd.target) else { return .None }
+            if to != target_row { return .None }
+        }
+    }
+    .Some(target_row)
+}
+
+priv fn lsp_expr_slot_id(d: K2Def, node: std.meta.ExprNode) -> Option<blood_core.DefId> {
+    let ref_opt: Option<std.meta.Def> = match node {
+        .Call { callee, .. } => .Some(callee)
+        .Def { target, .. } => .Some(target)
+        .StructInit { ty, .. } => .Some(ty)
+        .EnumInit { ty, .. } => .Some(ty)
+        .StructUpdate { ty, .. } => .Some(ty)
+        _ => .None
+    }
+    let .Some(r) = ref_opt else { return .None }
+    k2_slot_id(d, r)
+}
+
+/// Ensures `id` is bound in `read` (resolving via `read.pin.name` for lazy or `QueryStd.overlay`
+/// rows absent from `read.by_id`), queueing unloaded rows into `extra_rows`.
+priv fn lsp_ensure_row_by_id(
+    mut read: K2Read,
+    id: blood_core.DefId,
+    upstream_pkgs: Set<str>,
+    mut name_to_row: Map<blood_core.DefName, u64>,
+    mut extra_set: Set<u64>,
+    mut extra_rows: Vec<u64>,
+) -> Option<u64> needs { std.sys.Fs } {
+    if id.hi == 0u64 && id.lo == 0u64 { return .None }
+    if read.by_id.get_cloned(id) is .Some(row) {
+        if row < read.defs.len() && !read.defs[row].loaded && extra_set.insert(row) {
+            extra_rows.push(row)
+        }
+        return .Some(row)
+    }
+    let .Some(name) = read.pin.name(id) else { return .None }
+    .Some(lsp_bind_resolved_row(mut read, id, move name, upstream_pkgs, mut name_to_row, mut extra_set, mut extra_rows))
+}
+
+priv fn lsp_bind_resolved_row(
+    mut read: K2Read,
+    id: blood_core.DefId,
+    move name: blood_core.DefName,
+    upstream_pkgs: Set<str>,
+    mut name_to_row: Map<blood_core.DefName, u64>,
+    mut extra_set: Set<u64>,
+    mut extra_rows: Vec<u64>,
+) -> u64 {
+    let row: u64 = match name_to_row.get_cloned(name) {
+        .Some(existing) => {
+            read.defs[existing].id = id
+            read.defs[existing].bound = true
+            read.by_id.insert(id, existing)
+            read.by_id_names.insert(id, read.defs[existing].display.clone())
+            existing
+        }
+        .None => {
+            let idx = read.defs.len()
+            let trust = if upstream_pkgs.contains_str(name.pkg) { blood.PackageTrust.Std } else { blood.PackageTrust.User }
+            let disp = k2_display(name)
+            read.defs.push(k2_index_row(.Some(id), name, "", false, trust))
+            read.dots_done.push(false)
+            read.by_id.insert(id, idx)
+            read.by_id_names.insert(id, disp.clone())
+            read.by_display.push_entry<str, u64>(disp, idx)
+            name_to_row.insert(name, idx)
+            idx
+        }
+    }
+    if !read.defs[row].loaded && extra_set.insert(row) {
+        extra_rows.push(row)
+    }
+    row
+}
+
+priv fn lsp_structural_head_of_key(k: blood.ingest.ImplTypeKey) -> Option<blood.query.ImplHead> {
+    match k {
+        .View { elem } => lsp_structural_head_of_key(elem)
+        .Unit => .Some(.Unit)
+        .Tuple { items } => .Some(.Tuple { arity: items.len() })
+        .Prim { .. } | .Path { .. } | .Slice { .. } | .Buf { .. } | .Array { .. }
+        | .Fn { .. } | .Closure { .. } | .Simd { .. } | .Param { .. } | .Splice | .Unknown => .None
+    }
+}
+
+/// Derive trait metadata and structural impl heads from an already-verified `StdNames` table.
+priv fn lsp_build_std_nav(table: StdNames) -> Option<LspStdNav> {
+    let raw_traits = table.methods.operations.entries() ?? return .None
+    let trait_lins = Set.new<blood.ingest.Lineage>()
+    for pair in raw_traits {
+        if !trait_lins.insert(pair.0) { return .None }
+    }
+    let key_entries = table.names.keys.entries() ?? return .None
+    let trait_meta: Map<blood.ingest.Lineage, (str, bool)> = Map.with_capacity(trait_lins.len())
+    let structural_set = Set.new<blood.query.ImplHead>()
+    let structural_heads: Vec<blood.query.ImplHead> = []
+    if structural_set.insert(.Unit) { structural_heads.push(.Unit) }
+    for ke in move key_entries {
+        match ke.0 {
+            .Item { scope, ns, name } => {
+                if trait_lins.contains(ke.1) {
+                    if trait_meta.contains(ke.1) { return .None }
+                    let is_priv = !(scope is .Public)
+                    trait_meta.insert(ke.1, (blood.declared_join(ns, name), is_priv))
+                }
+            }
+            .Impl { head_key, .. } => {
+                if lsp_structural_head_of_key(head_key) is .Some(sh) {
+                    if structural_set.insert(sh) { structural_heads.push(sh) }
+                }
+            }
+        }
+    }
+    let traits: Vec<LspStdTrait> = Vec.with_capacity(raw_traits.len())
+    for pair in move raw_traits {
+        let tlin = pair.0
+        let origin = table.methods.origins.probe(tlin) ?? return .None
+        let lo = table.names.ordinals.probe(tlin) ?? return .None
+        let meta = trait_meta.get_cloned(tlin) ?? return .None
+        traits.push(LspStdTrait { origin, lo, display: meta.0, is_private: meta.1 })
+    }
+    .Some(LspStdNav { traits: move traits, structural_heads: move structural_heads })
+}
+
+priv fn lsp_ensure_std_cache(mut be: LspBackend) -> bool needs { std.sys.Fs } {
+    if !be.std_lib.k2 || be.std_lib.dir.len() == 0
+        || be.std_lib.key.is_zero() || be.std_lib.catalog.is_zero()
+    {
+        return false
+    }
+    if be.std_cache is .Some(sc)
+        && sc.memo.key == be.std_lib.key && sc.memo.catalog == be.std_lib.catalog
+    {
+        if sc.nav is .Some { return true }
+        let .Some(sc) = std.mem.take(mut be.std_cache) else { return false }
+        let nav = lsp_build_std_nav(sc.memo.table)
+        let ok = nav is .Some
+        be.std_cache = .Some(LspStdCache { memo: move sc.memo, nav: move nav })
+        return ok
+    }
+    let bundle = std_bundle(be.std_lib.dir, be.std_lib.key)
+    let tables = read_std_tables(bundle, false) ?? return false
+    if tables.catalog != be.std_lib.catalog { return false }
+    let parsed = blood_core.unpacked_within<StdNames>(tables.names, STD_PACK_LIMIT) ?? return false
+    let nav = lsp_build_std_nav(parsed) ?? return false
+    let memo = StdNamesMemo {
+        key: be.std_lib.key, catalog: be.std_lib.catalog,
+        sources: blood_core.ContentDigest.zero(), table: move parsed,
+    }
+    be.std_cache = .Some(LspStdCache { memo: move memo, nav: .Some(move nav) })
+    true
+}
+
+/// Ensures `id` (obtained from `std.names.ordinals`) matches `expected_display` in `upstream_pkgs`
+/// and queues post-load verification of `expected_private` and `expected_trait` so an upgraded warm
+/// store whose ordinals shifted fails closed to the full catalog scan instead of binding a wrong row.
+priv fn lsp_ensure_expected_std_row(
+    mut read: K2Read,
+    id: blood_core.DefId,
+    expected_display: str,
+    expected_private: bool,
+    expected_trait: bool,
+    upstream_pkgs: Set<str>,
+    mut name_to_row: Map<blood_core.DefName, u64>,
+    mut queued_set: Set<u64>,
+    mut wave_rows: Vec<u64>,
+    mut verify_rows: Vec<(u64, bool, bool)>,
+) -> Option<u64> needs { std.sys.Fs } {
+    if id.hi == 0u64 && id.lo == 0u64 { return .None }
+    let row: u64 = match read.by_id.get_cloned(id) {
+        .Some(existing) => {
+            if existing >= read.defs.len() { return .None }
+            let nm = read.defs[existing].name
+            if !upstream_pkgs.contains_str(nm.pkg) || k2_display(nm) != expected_display { return .None }
+            if !read.defs[existing].loaded && queued_set.insert(existing) { wave_rows.push(existing) }
+            existing
+        }
+        .None => {
+            let name = read.pin.name(id) ?? return .None
+            if !upstream_pkgs.contains_str(name.pkg) || k2_display(name) != expected_display { return .None }
+            lsp_bind_resolved_row(mut read, id, move name, upstream_pkgs, mut name_to_row, mut queued_set, mut wave_rows)
+        }
+    }
+    if read.defs[row].loaded {
+        if read.defs[row].private != expected_private || (expected_trait && read.defs[row].tag != "trait") {
+            return .None
+        }
+    } else {
+        verify_rows.push((row, expected_private, expected_trait))
+    }
+    .Some(row)
+}
+
+priv fn lsp_fetch_bucket_keys(
+    mut owner: blood.store_v2.Session,
+    fence: blood_core.PublishFence,
+    keys: Vec<blood_core.InputKey>,
+) -> Option<Vec<blood_core.DefId>> needs { std.sys.Fs } {
+    if keys.len() == 0u64 { return .Some([]) }
+    let admitted: Option<bool> = try { owner.admit_inputs(keys.view_of())?; true }
+    if admitted is .None { return .None }
+    let out: Vec<blood_core.DefId> = []
+    for key in keys {
+        let val = (try owner.fetch_input(fence, key)).ok() ?? return .None
+        if val.bytes is .Some(bytes) {
+            let ids = (try blood_core.unpacked<Vec<blood_core.DefId>>(bytes.view_of())).ok() ?? return .None
+            for id in ids { out.push(id) }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn lsp_push_structural_heads(structural_heads: Vec<blood.query.ImplHead>, mut out: Vec<blood.query.ImplHead>) {
+    for sh in structural_heads { out.push(sh) }
+}
+
+priv fn lsp_collect_type_heads(
+    types: Vec<std.meta.TyNode>,
+    structural_heads: Vec<blood.query.ImplHead>,
+    mut out: Vec<blood.query.ImplHead>,
+    mut saw_simd: bool,
+) {
+    for t in types {
+        match t {
+            .Str | .Text => out.push(.Str)
+            .Bool => out.push(.Bool)
+            .Buf { .. } => out.push(.Buf)
+            .Slice { .. } | .Array { .. } => {
+                out.push(.Slice)
+                out.push(.Array)
+            }
+            .Scalar { kind } => {
+                if blood.query.ImplHead.typed(blood.check.sig_type_scalar(kind)) is .Some(h) {
+                    out.push(h)
+                }
+            }
+            .Simd { .. } => { saw_simd = true }
+            .Unit | .Tuple { .. } | .Closure { .. } | .ClosureFrom { .. } | .Fn { .. } => {
+                lsp_push_structural_heads(structural_heads, mut out)
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn lsp_collect_owner_key_heads(
+    owners: Vec<K2OwnerKey>,
+    structural_heads: Vec<blood.query.ImplHead>,
+    mut out: Vec<blood.query.ImplHead>,
+    mut saw_simd: bool,
+) -> bool {
+    for ok in owners {
+        match k2_decode_owner_key(ok) {
+            .Some(.Builtin { head }) => match head {
+                .Text => out.push(.Str)
+                .Slice | .Bytes => {
+                    out.push(.Slice)
+                    out.push(.Array)
+                }
+                .Buf => out.push(.Buf)
+                .Bool => out.push(.Bool)
+                .Scalar { kind } => match blood.query.ImplHead.typed(blood.check.sig_type_scalar(kind)) {
+                    .Some(h) => out.push(h)
+                    .None => return false
+                }
+                .Simd { .. } => saw_simd = true
+            }
+            .Some(.Structural) => lsp_push_structural_heads(structural_heads, mut out)
+            .Some(.Nominal { .. }) | .None => return false
+        }
+    }
+    true
+}
+
+priv fn lsp_push_impl_head_with_aliases(
+    h: blood.query.ImplHead,
+    structural_heads: Vec<blood.query.ImplHead>,
+    mut out: Vec<blood.query.ImplHead>,
+) {
+    match h {
+        .Slice | .Array => {
+            out.push(.Slice)
+            out.push(.Array)
+        }
+        .Unit | .Tuple { .. } => {
+            lsp_push_structural_heads(structural_heads, mut out)
+        }
+        .Nominal { .. } | .Int { .. } | .Float { .. } | .Bool | .Str | .Buf | .Wildcard => out.push(h)
+    }
+}
+
+priv fn lsp_display_ends_with_member(display: str, member_set: Set<str>) -> bool {
+    let .Some(dot_at) = k2_last_dot(display) else { return false }
+    let dlen = display.len()
+    if dot_at + 1u64 >= dlen { return false }
+    member_set.contains_str(display[dot_at + 1u64..dlen])
+}
+
+/// Resolves the verified `NominalOrigin` of a mounted `std` nominal row, matching `d.id` against
+/// `table.names.ordinals` (and resolving private `std` nominals through `table.names.privs`).
+/// Returns `.None` on an unindexed `file_only` private, ambiguity, or shifted warm-store ordinal.
+priv fn lsp_std_nominal_origin(table: StdNames, d: K2Def) -> Option<blood.NominalOrigin> {
+    if d.id.hi != blood.query.LIBRARY_WRITER { return .None }
+    if !d.private {
+        let lin = match table.names.keys.probe(blood.ingest.bind_key_of_store_name(d.display)) {
+            .Some(l) => l
+            .None => {
+                let key = blood.ingest.BindKey.Item {
+                    scope: .Public, ns: d.name.ns.clone(), name: d.name.label.clone(),
+                }
+                table.names.keys.probe(key) ?? return .None
+            }
+        }
+        let lo = table.names.ordinals.probe(lin) ?? return .None
+        if lo != d.id.lo { return .None }
+        return table.methods.origins.probe(lin)
+    }
+    let ck = blood.ingest.CatalogName { ns: d.name.ns.clone(), name: d.name.label.clone() }
+    let cands = table.names.privs.probe(ck) ?? return .None
+    let matched: Option<blood.ingest.Lineage> = .None
+    let d_path = if d.path.len() > 0u64 { cli_path_key(d.path) } else { "" }
+    for cand in cands {
+        let unit_path = cand.0
+        let lin = cand.1
+        let .Some(lo) = table.names.ordinals.probe(lin) else { continue }
+        if lo != d.id.lo { continue }
+        if d_path.len() > 0u64 && cli_path_key(unit_path) != d_path { continue }
+        if matched is .Some(_) { return .None }
+        matched = .Some(lin)
+    }
+    let .Some(lin) = matched else { return .None }
+    table.methods.origins.probe(lin)
+}
+
+/// Hydrates every remaining entry in `read.pin` and loads unloaded rows (defers `k2_need_text` to
+/// `kept_std` rows actually exposed by `be.defs`).
+priv fn lsp_hydrate_all_catalog(
+    mut read: K2Read,
+    upstream_pkgs: Set<str>,
+    mut name_to_row: Map<blood_core.DefName, u64>,
+    lazy_decls: bool,
+) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    if lazy_decls {
+        let entries = read.pin.entries()?
+        for e in entries {
+            if read.by_id.contains(e.id) || name_to_row.contains(e.name) { continue }
+            let idx = read.defs.len()
+            let trust = if upstream_pkgs.contains_str(e.name.pkg) { blood.PackageTrust.Std } else { blood.PackageTrust.User }
+            let disp = k2_display(e.name)
+            read.defs.push(k2_index_row(.Some(e.id), e.name, "", false, trust))
+            read.dots_done.push(false)
+            read.by_id.insert(e.id, idx)
+            read.by_id_names.insert(e.id, disp.clone())
+            read.by_display.push_entry<str, u64>(disp, idx)
+            name_to_row.insert(e.name.clone(), idx)
+        }
+    }
+    let missing: Vec<u64> = [i for i in 0u64..read.defs.len() if !read.defs[i].loaded]
+    if missing.len() > 0u64 {
+        k2_load(mut read, missing)?
+    }
+}
+
+/// Hydrates only the mounted `std` rows needed to resolve `open_members` with exact parity to
+/// `k2_build_dot_index` + `k2_populate_dot_row` (when `fallback_wide` does not trigger):
+/// - all `std` traits (verified against `read.pin.name`, visibility, and `tag == "trait"`),
+/// - all `OpenDot` (builtin) and `TraitHelper` candidates matching `open_members` (with
+///   `TraitHelper` hits enqueued for signature expansion; nominal companions come from
+///   `method_bucket` for each reached head, and `fallback_wide` falls back to the full catalog),
+/// - all `std` wildcard impls (`Impl { trait_origin, head: Wildcard }`), and
+/// - the transitive wave-batched `iface`-slot, signature-builtin (via `k2_collect_sig_builtin_owners`),
+///   `impl` `target`/`self_type`, trait `uses`, and `Impl`/`Method` bucket closure (expanding full
+///   `def.types`/`def.exprs` only on `open_rows`, arity-erased `structural_heads` on any structural
+///   type/closure, and `method_bucket(m, Wildcard)` when `.Simd` is seen).
+/// Returns `false` to fall back to the full catalog scan when any ordinal, lookup, or bucket fails.
+priv fn lsp_hydrate_std_dots_with(
+    table: StdNames,
+    nav: LspStdNav,
+    mut owner: blood.store_v2.Session,
+    mut read: K2Read,
+    open_rows: Vec<u64>,
+    open_members: Vec<str>,
+    upstream_pkgs: Set<str>,
+    mut name_to_row: Map<blood_core.DefName, u64>,
+) -> bool needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let queued_set = Set.new<u64>()
+    let wave_rows: Vec<u64> = []
+    let verify_rows: Vec<(u64, bool, bool)> = []
+    let reach_set = Set.new<u64>()
+    let reach_queue: Vec<u64> = []
+
+    for tr in nav.traits {
+        let tid = blood_core.DefId { hi: blood.query.LIBRARY_WRITER, lo: tr.lo }
+        if lsp_ensure_expected_std_row(mut read, tid, tr.display, tr.is_private, true, upstream_pkgs, mut name_to_row, mut queued_set, mut wave_rows, mut verify_rows) is .None {
+            if !read.pin.verify() { fail .Source(.Superseded) }
+            return false
+        }
+    }
+
+    let fence = read.pin.stamp().fence
+    let member_set = Set.new<str>()
+    let od_keys: Vec<blood_core.InputKey> = Vec.with_capacity(open_members.len())
+    let seed_reach_keys: Vec<blood_core.InputKey> =
+        Vec.with_capacity(open_members.len() + nav.traits.len())
+    for m in open_members {
+        let _ = member_set.insert_str_view(m)
+        od_keys.push(blood.query.CandidateBucket.key(.OpenDot { op: m.clone() }))
+        seed_reach_keys.push(blood.query.CandidateBucket.key(.TraitHelper { op: m.clone() }))
+    }
+    let probed_heads = Set.new<blood_core.ContentDigest>()
+    let pending_heads: Vec<blood.query.ImplHead> = []
+    let saw_simd = false
+    let probed_simd_wildcard = false
+    let wildcard_hd = blood.query.as_digest(blood.query.ImplHead.digest(.Wildcard))
+    let _ = probed_heads.insert(wildcard_hd)
+    for tr in nav.traits {
+        seed_reach_keys.push(blood.query.CandidateBucket.key(.Impl { trait_origin: tr.origin, head: wildcard_hd }))
+    }
+    let .Some(od_ids) = lsp_fetch_bucket_keys(mut owner, fence, od_keys) else {
+        if !read.pin.verify() { fail .Source(.Superseded) }
+        return false
+    }
+    for id in od_ids {
+        if lsp_ensure_row_by_id(mut read, id, upstream_pkgs, mut name_to_row, mut queued_set, mut wave_rows) is .None {
+            if !read.pin.verify() { fail .Source(.Superseded) }
+            return false
+        }
+    }
+    let .Some(seed_reach_ids) = lsp_fetch_bucket_keys(mut owner, fence, seed_reach_keys) else {
+        if !read.pin.verify() { fail .Source(.Superseded) }
+        return false
+    }
+    for id in seed_reach_ids {
+        let .Some(r) = lsp_ensure_row_by_id(mut read, id, upstream_pkgs, mut name_to_row, mut queued_set, mut wave_rows) else {
+            if !read.pin.verify() { fail .Source(.Superseded) }
+            return false
+        }
+        if reach_set.insert(r) { reach_queue.push(r) }
+    }
+
+    // Seed reachable rows from `open_rows` (including all direct `slots`, full `def.types`, and
+    // `def.exprs`, matching `k2_ensure_fallback_owners`), plus loaded workspace impls, companions
+    // ending in an open member name, and workspace traits declaring an open member op.
+    let open_row_set = Set.new<u64>()
+    let expr_heads = Set.new<blood.query.ImplHead>()
+    for oi in open_rows {
+        let _ = open_row_set.insert(oi)
+        if reach_set.insert(oi) { reach_queue.push(oi) }
+        let slots = read.defs[oi].slots.clone()
+        for sid in slots {
+            if sid.hi == 0u64 && sid.lo == 0u64 { continue }
+            let .Some(r) = lsp_ensure_row_by_id(mut read, sid, upstream_pkgs, mut name_to_row, mut queued_set, mut wave_rows) else {
+                if !read.pin.verify() { fail .Source(.Superseded) }
+                return false
+            }
+            if reach_set.insert(r) { reach_queue.push(r) }
+        }
+        lsp_collect_type_heads(
+            read.defs[oi].def.types, nav.structural_heads, mut pending_heads, mut saw_simd,
+        )
+        for ex in read.defs[oi].def.exprs {
+            blood.query.collect_expr_heads(ex, mut expr_heads)
+            if ex is .Closure { .. } {
+                lsp_push_structural_heads(nav.structural_heads, mut pending_heads)
+            } else if ex is .Buffer { op: .Len, .. } {
+                pending_heads.push(.Int { signed: false, bits: 64u8 })
+            } else if ex is .List { clause: .Some(cl), .. } && cl.source is .Range { .. } {
+                pending_heads.push(.Int { signed: false, bits: 64u8 })
+            }
+        }
+    }
+    for h in expr_heads.items_view() {
+        lsp_push_impl_head_with_aliases(h, nav.structural_heads, mut pending_heads)
+    }
+    let initial_n = read.defs.len()
+    for i in 0u64..initial_n {
+        if !read.defs[i].loaded || upstream_pkgs.contains_str(read.defs[i].name.pkg) { continue }
+        let seed = if read.defs[i].tag == "impl" || lsp_display_ends_with_member(read.defs[i].display, member_set) {
+            true
+        } else if read.defs[i].tag == "trait" && read.defs[i].def.kind is .Trait { ops, .. } {
+            for op in ops { if member_set.contains_str(op.name) { break true } } else { false }
+        } else {
+            false
+        }
+        if seed && reach_set.insert(i) { reach_queue.push(i) }
+    }
+
+    let reach_qhead: u64 = 0u64
+    while wave_rows.len() > 0u64 || reach_qhead < reach_queue.len() || pending_heads.len() > 0u64 || (saw_simd && !probed_simd_wildcard) {
+        if wave_rows.len() > 0u64 {
+            let batch = move wave_rows
+            wave_rows = []
+            k2_load(mut read, batch)?
+            if verify_rows.len() > 0u64 {
+                let checks = move verify_rows
+                verify_rows = []
+                for chk in checks {
+                    let vr = chk.0
+                    let exp_priv = chk.1
+                    let exp_trait = chk.2
+                    if vr >= read.defs.len() || !read.defs[vr].loaded { return false }
+                    if read.defs[vr].private != exp_priv || (exp_trait && read.defs[vr].tag != "trait") {
+                        return false
+                    }
+                }
+            }
+        }
+        // Snapshot `wave_end` so newly pushed unloaded rows wait for the next `k2_load` batch.
+        let wave_end = reach_queue.len()
+        while reach_qhead < wave_end {
+            let r = reach_queue[reach_qhead]
+            reach_qhead += 1u64
+            if r >= read.defs.len() || !read.defs[r].loaded { return false }
+            let n_slots = read.defs[r].slots.len()
+            let n_def_slots = read.defs[r].def.slots.len()
+            let lim = if n_slots < n_def_slots { n_slots } else { n_def_slots }
+            let follow: Vec<blood_core.DefId> = []
+            for k in 0u64..lim {
+                if read.defs[r].def.slots[k].iface {
+                    let nid = read.defs[r].slots[k]
+                    if nid.hi != 0u64 || nid.lo != 0u64 { follow.push(nid) }
+                }
+            }
+            if read.defs[r].tag == "impl" {
+                if read.defs[r].def.kind is .Impl { target, self_type, .. } {
+                    if k2_slot_id(read.defs[r], target) is .Some(tid) && (tid.hi != 0u64 || tid.lo != 0u64) {
+                        follow.push(tid)
+                    }
+                    if k2_peel_view_mut(read.defs[r].def.types, self_type.id) is .Some(si) {
+                        if si < read.defs[r].def.types.len() && read.defs[r].def.types[si] is .Named { def, .. } {
+                            if k2_slot_id(read.defs[r], def) is .Some(sid) && (sid.hi != 0u64 || sid.lo != 0u64) {
+                                follow.push(sid)
+                            }
+                        }
+                    }
+                }
+            } else if read.defs[r].tag == "trait" {
+                if read.defs[r].def.kind is .Trait { uses, .. } {
+                    for uref in uses {
+                        if k2_slot_id(read.defs[r], uref) is .Some(uid) && (uid.hi != 0u64 || uid.lo != 0u64) {
+                            follow.push(uid)
+                        }
+                    }
+                }
+            }
+            for nid in follow {
+                let .Some(nr) = lsp_ensure_row_by_id(mut read, nid, upstream_pkgs, mut name_to_row, mut queued_set, mut wave_rows) else {
+                    if !read.pin.verify() { fail .Source(.Superseded) }
+                    return false
+                }
+                if reach_set.insert(nr) { reach_queue.push(nr) }
+            }
+            let tag = read.defs[r].tag.clone()
+            let is_nom = tag == "struct" || tag == "enum" || tag == "refined" || tag == "trait"
+            if !is_nom && tag == "impl" && read.defs[r].def.kind is .Impl { derive_site: .Some(site), .. } {
+                if blood.ingest.parse_companion_derive_site(site) is .Some(comp) && (comp.kind is blood.OutKind.Struct || comp.kind is blood.OutKind.Enum) {
+                    is_nom = true
+                }
+            }
+            if is_nom && upstream_pkgs.contains_str(read.defs[r].name.pkg) {
+                let .Some(orig) = lsp_std_nominal_origin(table, read.defs[r]) else { return false }
+                pending_heads.push(blood.query.ImplHead.from_origin(orig))
+            }
+            if !open_row_set.contains(r) {
+                let sig_owners: Vec<K2OwnerKey> = []
+                if !k2_collect_sig_builtin_owners(read.defs[r].def, mut sig_owners) { return false }
+                if !lsp_collect_owner_key_heads(
+                    sig_owners, nav.structural_heads, mut pending_heads, mut saw_simd,
+                ) { return false }
+            }
+        }
+        let wave_keys: Vec<blood_core.InputKey> = []
+        if saw_simd && !probed_simd_wildcard {
+            probed_simd_wildcard = true
+            for m in open_members {
+                wave_keys.push(blood.query.CandidateBucket.key(blood.query.method_bucket(m, wildcard_hd)))
+            }
+        }
+        if pending_heads.len() > 0u64 {
+            let heads = move pending_heads
+            pending_heads = []
+            for h in heads {
+                let hd = blood.query.as_digest(blood.query.ImplHead.digest(h))
+                if !probed_heads.insert(hd) { continue }
+                for tr in nav.traits {
+                    wave_keys.push(blood.query.CandidateBucket.key(.Impl { trait_origin: tr.origin, head: hd }))
+                }
+                for m in open_members {
+                    wave_keys.push(blood.query.CandidateBucket.key(blood.query.method_bucket(m, hd)))
+                }
+            }
+        }
+        if wave_keys.len() > 0u64 {
+            let .Some(ids) = lsp_fetch_bucket_keys(mut owner, fence, wave_keys) else {
+                if !read.pin.verify() { fail .Source(.Superseded) }
+                return false
+            }
+            for id in ids {
+                let .Some(nr) = lsp_ensure_row_by_id(mut read, id, upstream_pkgs, mut name_to_row, mut queued_set, mut wave_rows) else {
+                    if !read.pin.verify() { fail .Source(.Superseded) }
+                    return false
+                }
+                if reach_set.insert(nr) { reach_queue.push(nr) }
+            }
+        }
+    }
+    true
+}
+
+/// Rebuilds `be.defs`, `be.defs_by_path`, `be.expr_targets`, `be.snapshots`, and `be.uri_by_rel`
+/// atomically from a freshly prepared `K2Read`. Leaves `be.*` untouched if any `k2_need` or
+/// catalog read fails.
+priv fn lsp_index_from_read(
+    mut be: LspBackend,
+    mut owner: blood.store_v2.Session,
+    mut read: K2Read,
+    uri_by_rel: Map<str, str>,
+    open_rels: Vec<str>,
+    upstream_pkgs: Set<str>,
+    lazy_decls: bool,
+) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let name_to_row: Map<blood_core.DefName, u64> = Map.new()
+    let user_rows: Vec<u64> = []
+    for i in 0u64..read.defs.len() {
+        name_to_row.insert(read.defs[i].name.clone(), i)
+        if !upstream_pkgs.contains_str(read.defs[i].name.pkg) {
+            user_rows.push(i)
+        }
+    }
+    k2_need(mut read, user_rows)?
+
+    // Resolve and load referenced rows (including upstream `std` rows not yet bound under
+    // `K2Open.Lazy` or omitted from `decls` by `QueryStd.overlay`) via `read.pin.name`.
+    let extra_set = Set.new<u64>()
+    let extra_rows: Vec<u64> = []
+    let open_rows: Vec<u64> = []
+    let initial_n = read.defs.len()
+    for i in 0u64..initial_n {
+        if !read.defs[i].loaded || upstream_pkgs.contains_str(read.defs[i].name.pkg) { continue }
+        let rel = cli_path_key(read.defs[i].path)
+        if !uri_by_rel.contains_str(rel) { continue }
+        open_rows.push(i)
+        let slot_count = read.defs[i].slots.len()
+        for s in 0u64..slot_count {
+            let sid = read.defs[i].slots[s]
+            let _ = lsp_ensure_row_by_id(mut read, sid, upstream_pkgs, mut name_to_row, mut extra_set, mut extra_rows)
+        }
+    }
+    if extra_rows.len() > 0u64 {
+        k2_need(mut read, extra_rows)?
+    }
+
+    // Populate dot-call candidates for open rows directly (avoiding `scan_keeps_path` negation on
+    // `!`-prefixed filenames). When an open row has a dot call and an upstream `std` store is
+    // mounted, hydrate only the dot-call-relevant `std` closure via `StdNames` + `CandidateBucket`
+    // (falling back to the full catalog scan only when `std.names` or a bucket lookup is absent).
+    let open_member_set = Set.new<str>()
+    let open_members: Vec<str> = []
+    for oi in open_rows {
+        for o in read.defs[oi].open {
+            if o is blood.Open.DotCall { expr, member } &&
+                (!blood.builtin_copy_member(member) || k2_is_static_dot_call(read.defs, read.by_id, oi, expr)) {
+                if open_member_set.insert_str_view(member) {
+                    open_members.push(member.clone())
+                }
+            }
+        }
+    }
+    if open_members.len() > 0u64 {
+        let used_targeted = false
+        if upstream_pkgs.len() > 0u64 {
+            let hydrated = if lsp_ensure_std_cache(mut be) {
+                match be.std_cache {
+                    .Some(LspStdCache { memo, nav: .Some(nav) }) => lsp_hydrate_std_dots_with(
+                        memo.table, nav, mut owner, mut read, open_rows, open_members,
+                        upstream_pkgs, mut name_to_row,
+                    )?
+                    .Some | .None => false
+                }
+            } else { false }
+            used_targeted = hydrated
+            if !hydrated {
+                lsp_hydrate_all_catalog(mut read, upstream_pkgs, mut name_to_row, lazy_decls)?
+            }
+        }
+        let ix = k2_take_or_build_dot_index(mut read)
+        let saved_dots: Vec<(u64, Vec<blood.DotCandidate>)> = []
+        let hit_wide = for oi in open_rows {
+            if !read.dots_done[oi] {
+                if used_targeted {
+                    saved_dots.push((oi, read.defs[oi].dots.clone()))
+                }
+                read.dots_done[oi] = true
+                if k2_populate_dot_row_checked(mut read.defs, read.by_id, read.by_stem, mut ix, oi) && used_targeted {
+                    break true
+                }
+            }
+        } else { false }
+        if used_targeted && hit_wide {
+            for saved in move saved_dots {
+                read.defs[saved.0].dots = move saved.1
+                read.defs[saved.0].dot_sites = []
+                read.dots_done[saved.0] = false
+            }
+            read.dot_index = .None
+            lsp_hydrate_all_catalog(mut read, upstream_pkgs, mut name_to_row, lazy_decls)?
+            ix = k2_take_or_build_dot_index(mut read)
+            for oi in open_rows {
+                if !read.dots_done[oi] {
+                    read.dots_done[oi] = true
+                    k2_populate_dot_row(mut read.defs, read.by_id, read.by_stem, mut ix, oi)
+                }
+            }
+        }
+        read.dot_index = .Some(move ix)
+    }
+
+    // Collect raw expression and direct type-slot target rows for open files so `be.defs` keeps
+    // only workspace defs plus upstream `std` defs actually targeted by hover/definition.
+    let n = read.defs.len()
+    let raw_targets_by_row: Map<u64, Map<u32, u64>> = Map.new()
+    let kept_std = Set.new<u64>()
+    for oi in open_rows {
+        let d = read.defs[oi]
+        let targets: Map<u32, u64> = Map.new()
+        for e in 0u64..d.def.exprs.len() {
+            if lsp_expr_slot_id(d, d.def.exprs[e]) is .Some(sid) {
+                if read.by_id.get_cloned(sid) is .Some(to) && to < n {
+                    targets.insert(e.to_u32(), to)
+                    if upstream_pkgs.contains_str(read.defs[to].name.pkg) {
+                        let _ = kept_std.insert(to)
+                    }
+                }
+            }
+        }
+        for site in d.dot_sites {
+            if lsp_unique_dot_row(read, d, site) is .Some(to) && to < n {
+                targets.insert(site.expr, to)
+                if upstream_pkgs.contains_str(read.defs[to].name.pkg) {
+                    let _ = kept_std.insert(to)
+                }
+            }
+        }
+        for sid in d.slots {
+            if sid.hi == 0u64 && sid.lo == 0u64 { continue }
+            if read.by_id.get_cloned(sid) is .Some(to) && to < n {
+                let td = read.defs[to]
+                if upstream_pkgs.contains_str(td.name.pkg) && !td.private && lsp_is_type_nav_tag(td.tag) {
+                    let _ = kept_std.insert(to)
+                }
+            }
+        }
+        raw_targets_by_row.insert(oi, move targets)
+    }
+
+    let kept_std_text: Vec<u64> = [i for i in kept_std.items_view() if read.defs[i].loaded && (!read.defs[i].text || read.defs[i].source == "")]
+    if kept_std_text.len() > 0u64 {
+        k2_need_text(mut read, kept_std_text)
+    }
+
+    let kept_rows: Vec<u64> = []
+    let row_to_out: Map<u64, u64> = Map.new()
+    for i in 0u64..n {
+        let is_up = upstream_pkgs.contains_str(read.defs[i].name.pkg)
+        if !is_up || kept_std.contains(i) {
+            row_to_out.insert(i, kept_rows.len())
+            kept_rows.push(i)
+        }
+    }
+
+    k2_need_impl_target_names(mut read, kept_rows)
+
+    let defs: Vec<LspDefInfo> = Vec.with_capacity(kept_rows.len())
+    let defs_by_path: Map<str, Vec<u64>> = Map.new()
+    let expr_targets_by_def: Map<u64, Map<u32, u64>> = Map.new()
+    let idx_defs_by_rel: Map<str, Vec<blood.lsp.IndexedDef>> = Map.new()
+    let pkg_by_rel: Map<str, str> = Map.new()
+    let type_resolver = lsp_type_resolver_new()
+    let sig_scratch = blood.parse_scratch_new()
+
+    for out_idx in 0u64..kept_rows.len() {
+        let i = kept_rows[out_idx]
+        let d = read.defs[i]
+        let rel = cli_path_key(d.path)
+        let is_up = upstream_pkgs.contains_str(d.name.pkg)
+        let is_open = !is_up && uri_by_rel.contains_str(rel)
+        let (sig, doc_text): (str, str) = if d.loaded {
+            let source = k2_def_source(read, d)
+            let sig = extract_def_sig_with_scratch(
+                source, d.display, d.tag, k2_impl_target(read, d), mut sig_scratch,
+            )
+            (sig, d.sidecar.docs.clone())
+        } else {
+            (d.display.clone(), "")
+        }
+        let has_span = false
+        let item_span = blood.lsp.ByteSpan.new(0u64, 0u64)
+        let sel_span = item_span
+        let item_file_lo: u64 = 0u64
+        if !is_up && !lsp_is_derive_stub(d) && d.anchor is .Some(a) {
+            has_span = true
+            let full_src = if d.loaded { k2_def_source(read, d) } else { "" }
+            let pfx = d.prefix.to_u64()
+            let body_lo = if pfx <= full_src.len() && std.text.is_char_boundary(full_src, pfx) { pfx } else { 0u64 }
+            let stripped = full_src[body_lo..full_src.len()]
+            item_file_lo = a.file_byte_lo.to_u64()
+            let span_hi = item_file_lo + (if stripped.len() > 0u64 { stripped.len() } else { 1u64 })
+            item_span = blood.lsp.ByteSpan.new(item_file_lo, span_hi)
+            let label_kind = if d.tag == "test" { LspLabelKind.Literal } else { LspLabelKind.Ident }
+            sel_span = lsp_find_selection_span(stripped, item_file_lo, d.name.label, label_kind, item_span)
+        }
+        // `k2_attached` only attaches unexpanded derive stubs (`has_span == false`), so a spanned
+        // item never has a parent row; `parent_row` only names `container` for those stubs.
+        let parent_row: Option<u64> = match d.attached {
+            .Some(pid) => read.by_id.get_cloned(pid)
+            .None => .None
+        }
+        let container: Option<str> = match parent_row {
+            .Some(pr) => if pr < n { .Some(read.defs[pr].display.clone()) } else { .None }
+            .None => if d.name.ns != "" { .Some(d.name.ns.clone()) } else { .None }
+        }
+        let indexed_exprs: Vec<blood.lsp.IndexedExpr> = []
+        if d.loaded && is_open {
+            if raw_targets_by_row.get_cloned(i) is .Some(raw_t) {
+                let expr_targets: Map<u32, u64> = Map.new()
+                for eid in raw_t.keys_view() {
+                    if raw_t.get_cloned(eid) is .Some(to_row) {
+                        if row_to_out.get_cloned(to_row) is .Some(to_out) {
+                            expr_targets.insert(eid, to_out)
+                        }
+                    }
+                }
+                if !expr_targets.is_empty() {
+                    expr_targets_by_def.insert(out_idx, move expr_targets)
+                }
+            }
+            if has_span {
+                for e in 0u64..d.spans.len() {
+                    let es = d.spans[e]
+                    if blood.lsp.ByteSpan.from_item_rel(item_file_lo, es.rel_lo.to_u64(), es.len.to_u64()) is .Some(esp) {
+                        indexed_exprs.push(blood.lsp.IndexedExpr { expr_id: e.to_u32(), span: esp })
+                    }
+                }
+                idx_defs_by_rel.push_entry<str, blood.lsp.IndexedDef>(rel.clone(), blood.lsp.IndexedDef {
+                    def_index: out_idx,
+                    span: item_span,
+                    selection_span: sel_span,
+                    parent_def_index: .None,
+                    exprs: indexed_exprs,
+                })
+            }
+        }
+        if has_span && rel.len() > 0u64 {
+            defs_by_path.push_entry<str, u64>(rel.clone(), out_idx)
+            if !is_up {
+                if !pkg_by_rel.contains_str(rel) {
+                    pkg_by_rel.insert(rel.clone(), d.name.pkg.clone())
+                }
+                lsp_type_resolver_add(mut type_resolver, LspTypeEntry {
+                    origin: LspNavOrigin { rel: rel.clone(), pkg: d.name.pkg.clone() },
+                    ns: d.name.ns.clone(),
+                    label: d.name.label.clone(),
+                    display: d.display.clone(),
+                    tag: d.tag.clone(),
+                    is_private: d.private,
+                    def_index: out_idx,
+                })
+            }
+        } else if is_up && !d.private && lsp_is_type_nav_tag(d.tag) {
+            lsp_type_resolver_add(mut type_resolver, LspTypeEntry {
+                origin: LspNavOrigin { rel: "", pkg: d.name.pkg.clone() },
+                ns: d.name.ns.clone(),
+                label: d.name.label.clone(),
+                display: d.display.clone(),
+                tag: d.tag.clone(),
+                is_private: false,
+                def_index: out_idx,
+            })
+        }
+        defs.push(LspDefInfo {
+            id: d.id,
+            def_index: out_idx,
+            name: d.name.label.clone(),
+            display: d.display.clone(),
+            path: rel,
+            tag: d.tag.clone(),
+            is_upstream_std: is_up,
+            has_span,
+            sig,
+            doc: doc_text,
+            span: item_span,
+            selection_span: sel_span,
+            parent_def_index: .None,
+            container_name: container,
+        })
+    }
+
+    // Build a fresh `SnapshotStore` and per-document navigation index so no stale aliased URI
+    // keeps old `def_index` or local-binding entries.
+    let next_snapshots = blood.lsp.SnapshotStore.new()
+    let next_nav_by_uri: Map<str, LspDocNav> = Map.new()
+    for rel in open_rels {
+        if uri_by_rel.get_cloned_str(rel) is .Some(uri) {
+            if be.open_docs.get_cloned_str(uri) is .Some(doc) {
+                let rel_pkg = pkg_by_rel.get_cloned_str(rel) ?? ""
+                let nav = lsp_build_doc_nav(LspNavOrigin { rel: rel.clone(), pkg: rel_pkg }, doc.text, type_resolver)
+                next_nav_by_uri.insert(uri, nav)
+                let rows = idx_defs_by_rel.get_cloned_str(rel) ?? []
+                let fidx = blood.lsp.FileIndex.build(rows)
+                next_snapshots.record_doc(doc, fidx)
+            }
+        }
+    }
+
+    if !read.pin.verify() { fail .Source(.Superseded) }
+    be.defs = defs
+    be.defs_by_path = defs_by_path
+    be.expr_targets = expr_targets_by_def
+    be.snapshots = next_snapshots
+    be.nav_by_uri = next_nav_by_uri
+    be.uri_by_rel = uri_by_rel.clone()
+    be.has_indexed = true
+}

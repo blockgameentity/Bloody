@@ -1,0 +1,566 @@
+/// std.url: WHATWG URL parsing, serialization, resolution, query decoding, and building.
+///
+/// `parse` (and `parse_bytes` for raw UTF-8 `[u8]`), `resolve`, and `Url.resolve` implement the
+/// WHATWG URL Standard (input stripping of leading/trailing C0+space and ASCII tab/LF/CR, special
+/// vs opaque schemes, default-port stripping, backslash normalization, `file:` and Windows drive
+/// letters, shorthand/hex/octal IPv4 normalization and "ends in a number", RFC 5952 IPv6
+/// compression, multi-`@` authority handling, dot-segment removal including `%2e`, per-component
+/// percent-encode sets, and canonical `Url.href` serialization stored in `Url.text`). ASCII
+/// domains are returned ASCII-lowercased directly per WHATWG §3.3 (`beStrict = false`, so ASCII
+/// `xn--` labels pass without Punycode validation, followed by empty and forbidden domain code point
+/// checks), while non-ASCII domain hosts delegate to internal `idna_to_ascii_whatwg` (using
+/// non-strict [[std.url.domain_to_ascii_with]] options; bare `xn--` labels are rejected there).
+/// These hosts undergo nontransitional UTS #46 mapping and NFC, without Bidi or ContextJ/O checks.
+/// Clean ASCII `http://` and `https://` URLs stay on a single-pass SIMD fast path with inline SSO
+/// storage up to 23 bytes.
+///
+/// `parse_view` stays a strict zero-allocation RFC 3986 slice parser (checked in tests)
+/// borrowing the input `str` without lowercasing, stripping, or normalizing. It rejects raw
+/// whitespace/controls, backslashes, extra `@`, and invalid host/userinfo escapes, but still
+/// accepts RFC 3986 empty hosts (such as `http:///x`), `IPvFuture` literals, and digit/dot
+/// reg-names (such as `127.1`); callers must enforce required-host, empty-host, IPv4, scheme, and
+/// port policies separately. `decode_component` (`+` as space) and `decode_segment` (`+` as plus) decode
+/// individual pieces, and `next_param` walks a query.
+///
+/// The value of one query parameter, decoded: `tag=new%20year` gives `std.url.Param { key:
+/// "tag", value: "new year" }`.
+namespace std;
+
+@derive(std.Eq, std.Show)
+pub struct std.url.Param {
+    /// Decoded, with `+` read as a space.
+    key: str,
+    /// Decoded, with `+` read as a space. Empty when the field had no `=`.
+    value: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct std.url.Url {
+    /// Canonical serialized WHATWG URL (`href`).
+    text: str,
+    /// Lowercased ASCII scheme without `:`.
+    scheme: str,
+    /// Encoded userinfo (`""`, `"user"`, `":pass"`, or `"user:pass"`). `:` inside password is `%3A`.
+    userinfo: str,
+    /// Serialized host (lowercased/Punycode domain, dotted-decimal IPv4, `[...]` IPv6, or opaque
+    /// host; `""` for a null or empty host).
+    host: str,
+    /// Non-default port (`None` when absent, empty `:`, or equal to a special scheme's default
+    /// port); `Some(0)` for an explicit `:0`.
+    port: Option<u16>,
+    /// Serialized path (`/`-prefixed for list paths, raw string for opaque paths, `""` for empty
+    /// opaque or empty non-special list paths).
+    path: str,
+    /// Without its `?`; `None` when there is no `?`, `Some("")` for a bare `?`. Encoded per the
+    /// WHATWG query (or special-query) percent-encode set.
+    query: Option<str>,
+    /// Without its `#`; `None` when there is no `#`, `Some("")` for a bare `#`. Encoded per the
+    /// WHATWG fragment percent-encode set.
+    fragment: Option<str>,
+}
+
+/// Zero-copy borrowed view of a parsed URL whose component slices borrow the input `str`.
+///
+/// Unlike [[std.url.Url]], `scheme` and `host` stay as written (not lowercased) so
+/// [[std.url.parse_view]] allocates nothing; compare ASCII schemes with
+/// `std.text.eq_ignore_ascii_case`, or call [[std.url.parse]] for normalized owned fields.
+pub struct std.url.View {
+    /// The URL as written.
+    text: view str,
+    /// As written (not lowercased).
+    scheme: view str,
+    /// Before the `@` of the authority; empty when there is none. Still encoded.
+    userinfo: view str,
+    /// As written (not lowercased). `[a:b:c]` for IPv6, and empty for a scheme with no authority (`mailto:`).
+    host: view str,
+    /// `None` when the URL names no port (or an empty `:` delimiter); `Some(0)` for an explicit `:0`.
+    port: Option<u16>,
+    /// `/` when an authority is followed by nothing. Still encoded.
+    path: view str,
+    /// Without its `?`; `None` when there is no `?`, `Some("")` for a bare `?`. Still encoded.
+    query: Option<view str>,
+    /// Without its `#`; `None` when there is no `#`, `Some("")` for a bare `#`. Still encoded.
+    fragment: Option<view str>,
+}
+
+priv const URL_LUT_HOST_LO: u8 = 4u8
+priv const URL_LUT_REG: u8 = 8u8
+priv const URL_LUT_HOST_ASC: u8 = 16u8
+priv const URL_LUT_SCHEME: u8 = 32u8
+priv const URL_LUT_LIT_SAFE: u8 = 64u8
+priv const URL_LUT_FORBID_HOST: u8 = 128u8
+
+priv fn build_url_lut() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    for i in 0..128 {
+        let b: u8 = i.to_u8()
+        let is_alnum: bool = (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        let is_common: bool = is_alnum || b == '-' || b == '.' || b == '_'
+        let flags: u8 = 0u8
+        if is_alnum || b == '+' || b == '-' || b == '.' { flags = flags | URL_LUT_SCHEME }
+        let is_sub: bool = b == '!' || b == '$' || b == '&' || b == '\''
+            || b == '(' || b == ')' || b == '*' || b == '+'
+            || b == ',' || b == ';' || b == '='
+        let is_reg_nocolon: bool = is_common || b == '~' || is_sub
+        if is_reg_nocolon || b == ':' { flags = flags | URL_LUT_REG }
+        if is_reg_nocolon { flags = flags | URL_LUT_HOST_ASC }
+        if is_reg_nocolon && !(b >= 'A' && b <= 'Z') { flags = flags | URL_LUT_HOST_LO }
+        if b > ' ' && b != 127u8 && b != '\\' { flags = flags | URL_LUT_LIT_SAFE }
+        if b <= ' ' || b == 127u8 || b == '#' || b == '/' || b == ':' || b == '<' || b == '>'
+            || b == '?' || b == '@' || b == '[' || b == '\\' || b == ']' || b == '^' || b == '|' {
+            flags = flags | URL_LUT_FORBID_HOST
+        }
+        t[i] = flags
+    }
+    t
+}
+
+/// Shared 256-byte byte-class LUT (4 cache lines) for scheme, literal, and authority scanning.
+priv const URL_LUT: [u8; 256] = build_url_lut()
+
+/// Nibble LUT pair for lowercase-only fast-path host bytes (uppercase stays out of the hot loop).
+priv const URL_HOST_HI: [u8; 16] = [
+    0u8, 0u8, 1u8, 2u8, 0u8, 4u8, 8u8, 16u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+priv const URL_HOST_LO: [u8; 16] = [
+    18u8, 27u8, 26u8, 26u8, 27u8, 26u8, 27u8, 27u8, 27u8, 27u8, 25u8, 11u8, 9u8, 11u8, 25u8, 12u8,
+]
+priv const URL_HOST_HI32: [u8; 32] = std.bytes.repeat_lut16_to_32(URL_HOST_HI)
+priv const URL_HOST_LO32: [u8; 32] = std.bytes.repeat_lut16_to_32(URL_HOST_LO)
+/// Same host alphabet with uppercase ASCII `A-Z` added for mixed-case hosts.
+priv const URL_HOST_ASC_HI: [u8; 16] = [
+    0u8, 0u8, 1u8, 2u8, 8u8, 4u8, 8u8, 16u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+priv const URL_HOST_ASC_LO: [u8; 16] = [
+    22u8, 31u8, 30u8, 30u8, 31u8, 30u8, 31u8, 31u8, 31u8, 31u8, 29u8, 11u8, 9u8, 11u8, 25u8, 12u8,
+]
+priv const URL_HOST_ASC_HI32: [u8; 32] = std.bytes.repeat_lut16_to_32(URL_HOST_ASC_HI)
+priv const URL_HOST_ASC_LO32: [u8; 32] = std.bytes.repeat_lut16_to_32(URL_HOST_ASC_LO)
+
+/// Nibble LUT pair for every URL-tail byte that needs a closer look: raw bad bytes (C0/C1
+/// controls, space, DEL, backslash, non-ASCII leads) plus the ? and # delimiters.
+priv const URL_SCAN_HI: [u8; 16] = [
+    1u8, 1u8, 2u8, 4u8, 0u8, 8u8, 0u8, 4u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+]
+priv const URL_SCAN_LO: [u8; 16] = [
+    3u8, 1u8, 1u8, 3u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 9u8, 1u8, 1u8, 5u8,
+]
+priv const URL_SCAN_HI32: [u8; 32] = std.bytes.repeat_lut16_to_32(URL_SCAN_HI)
+priv const URL_SCAN_LO32: [u8; 32] = std.bytes.repeat_lut16_to_32(URL_SCAN_LO)
+
+@cold
+priv fn url_part_long(bs: [u8], a: u64, b: u64) -> str {
+    raw_str_view(bs[a..b])
+}
+
+/// Copies an ASCII-delimited subslice of bs: inline SSO for <= 23 bytes, one heap block past
+/// that, skipping the out-of-line sliced-UTF-8 boundary checks already guaranteed by ASCII delimiters.
+@inline(always)
+@overflow(wrap)
+priv fn url_part(bs: [u8], a: u64, b: u64) -> str {
+    let len: u64 = b - a
+    if len == 0u64 { "" } else if len <= 23u64 { raw_str_view(bs[a..b]) } else { url_part_long(bs, a, b) }
+}
+
+/// Lowercases ASCII `A`–`Z` in UTF-8 slice `bs[a..b]`, preserving non-ASCII bytes verbatim and
+/// keeping `<= 23`-byte results inline (zero alloc).
+@overflow(wrap)
+priv fn url_ascii_lower(bs: [u8], a: u64, b: u64) -> str {
+    let len: u64 = b - a
+    if len == 0u64 { return "" }
+    if len <= 23u64 {
+        let tmp: [u8; 24] = [0u8; 24]
+        for k in 0u64..len {
+            let c: u8 = bs[a + k]
+            tmp[k] = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        }
+        return raw_str_view(tmp[0u64..len])
+    }
+    let out: buf<u8> = std.buf.new<u8>()
+    grow_u8(mut out, 0u64, len)
+    {
+        let dst: [u8] = out.slice_u8_mut(0u64, len)
+        if dst.len >= len && b <= bs.len {
+            let k: u64 = 0u64
+            while len - k >= 32u64 {
+                let v: simd<u8, 32> = std.simd.u8x32.load(bs, a + k)
+                let up: simd<bool, 32> = (v - std.simd.u8x32.splat('A')) < 26u8
+                std.simd.u8x32.store(std.simd.u8x32.select(up, v | std.simd.u8x32.splat(32u8), v), mut dst, k)
+                k += 32u64
+            }
+            if len - k >= 16u64 {
+                let v: simd<u8, 16> = std.simd.u8x16.load(bs, a + k)
+                let up: simd<bool, 16> = (v - std.simd.u8x16.splat('A')) < 26u8
+                std.simd.u8x16.store(std.simd.u8x16.select(up, v | std.simd.u8x16.splat(32u8), v), mut dst, k)
+                k += 16u64
+            }
+            while k < len {
+                let c: u8 = bs[a + k]
+                dst[k] = if (c - 'A') < 26u8 { c | 32u8 } else { c }
+                k += 1u64
+            }
+        }
+    }
+    text_into_str(out, len)
+}
+
+/// Inline short-span byte search avoiding out-of-line `find_byte_near` calls on `< 32`-byte spans.
+@inline(always)
+@overflow(wrap)
+priv fn url_find1(bs: [u8], from: u64, to: u64, a: u8) -> u64 {
+    if from >= to { return to }
+    let rem: u64 = to - from
+    if rem < 16u64 {
+        let i: u64 = from
+        while i < to {
+            if bs[i] == a { return i }
+            i += 1u64
+        }
+        to
+    } else if rem < 32u64 {
+        let v0: simd<u8, 16> = std.simd.u8x16.load(bs, from)
+        let m0: u32 = (v0 == a).bitmask()
+        if m0 != 0u32 { return from + m0.trailing_zeros().to_u64() }
+        let tail: u64 = to - 16u64
+        if tail > from {
+            let m1: u32 = (std.simd.u8x16.load(bs, tail) == a).bitmask()
+            if m1 != 0u32 { return tail + m1.trailing_zeros().to_u64() }
+        }
+        to
+    } else {
+        let m0: u32 = (std.simd.u8x32.load(bs, from) == a).bitmask()
+        if m0 != 0u32 { from + m0.trailing_zeros().to_u64() } else if rem == 32u64 { to } else { std.bytes.find_byte(bs, from + 32u64, to, a) }
+    }
+}
+
+/// Inline short-span 2-byte search avoiding out-of-line `find_byte2_near` calls on `< 32`-byte spans.
+@inline(always)
+@overflow(wrap)
+priv fn url_find2(bs: [u8], from: u64, to: u64, a: u8, b: u8) -> u64 {
+    if from >= to { return to }
+    let rem: u64 = to - from
+    if rem < 16u64 {
+        let i: u64 = from
+        while i < to {
+            let c: u8 = bs[i]
+            if c == a || c == b { return i }
+            i += 1u64
+        }
+        to
+    } else if rem < 32u64 {
+        let v0: simd<u8, 16> = std.simd.u8x16.load(bs, from)
+        let m0: u32 = ((v0 == a) | (v0 == b)).bitmask()
+        if m0 != 0u32 { return from + m0.trailing_zeros().to_u64() }
+        let tail: u64 = to - 16u64
+        if tail > from {
+            let v1: simd<u8, 16> = std.simd.u8x16.load(bs, tail)
+            let m1: u32 = ((v1 == a) | (v1 == b)).bitmask()
+            if m1 != 0u32 { return tail + m1.trailing_zeros().to_u64() }
+        }
+        to
+    } else {
+        let v0: simd<u8, 32> = std.simd.u8x32.load(bs, from)
+        let m0: u32 = ((v0 == a) | (v0 == b)).bitmask()
+        if m0 != 0u32 { from + m0.trailing_zeros().to_u64() } else if rem == 32u64 { to } else { std.bytes.find_byte2(bs, from + 32u64, to, a, b) }
+    }
+}
+
+/// Decodes `%XX` starting at `i` inside `bs[..limit]`, returning `(decoded_byte, has_upper_hex)`.
+@inline
+@overflow(wrap)
+priv fn scan_pct_byte(bs: [u8], i: u64, limit: u64) -> (u8, bool) fails { std.Malformed } {
+    if limit - i < 3u64 { fail std.Malformed { at: i } }
+    let b1: u8 = bs[i + 1u64]
+    let b2: u8 = bs[i + 2u64]
+    let hi: u8 = std.enc.HEX_VALUES[b1.to_u64()]
+    let lo: u8 = std.enc.HEX_VALUES[b2.to_u64()]
+    if (hi | lo) >= 16u8 { fail std.Malformed { at: i } };
+    ((hi << 4u8) | lo, std.text.is_ascii_upper(b1) || std.text.is_ascii_upper(b2))
+}
+
+/// WHATWG forbidden host bytes plus ASCII controls/DEL: rejected when percent-encoded inside a host
+/// so downstream host decoders cannot be smuggled into CRLF, NUL, or authority/path delimiters.
+@inline(always)
+@overflow(wrap)
+priv fn is_forbidden_host_decoded(b: u8) -> bool {
+    (URL_LUT[b.to_u64()] & URL_LUT_FORBID_HOST) != 0u8
+}
+
+/// RFC 3986 §3.2.2 `unreserved / sub-delims / ":"`, used for `userinfo` and `IPvFuture` hosts.
+@inline(always)
+@overflow(wrap)
+priv fn is_ipvfuture_byte(b: u8) -> bool {
+    (URL_LUT[b.to_u64()] & URL_LUT_REG) != 0u8
+}
+
+/// Validates an RFC 3986 §3.2.2 `IPv6address` in `bs[inner_start..close]` inline (delegating
+/// IPv4-mapped literals containing `.` to `std/sys/ip.blood`); returns whether it contained any uppercase ASCII hex digit.
+/// Reports `host_start` on group-count mismatches and exact byte offsets on syntax faults.
+@overflow(wrap)
+priv fn scan_ipv6_host(bs: [u8], host_start: u64, inner_start: u64, close: u64) -> bool fails { std.Malformed } {
+    let i: u64 = inner_start
+    let count: u64 = 0u64
+    let has_gap: bool = false
+    let upper: bool = false
+    if i < close && bs[i] == ':' {
+        if i + 1u64 >= close || bs[i + 1u64] != ':' { fail std.Malformed { at: i } }
+        has_gap = true
+        i += 2u64
+        if i < close && bs[i] == ':' { fail std.Malformed { at: i } }
+    }
+    while i < close {
+        let hlen: u64 = 0u64
+        while i < close {
+            let b: u8 = bs[i]
+            if std.enc.HEX_VALUES[b.to_u64()] >= 16u8 { break }
+            if hlen == 4u64 { fail std.Malformed { at: i } }
+            if (b - 'A') < 26u8 { upper = true }
+            hlen += 1u64
+            i += 1u64
+        }
+        if i < close && bs[i] == '.' {
+            let (_, v4_upper) = ip_parse_v6_in(bs[inner_start..close], inner_start, .Some(host_start))?
+            return v4_upper
+        }
+        if hlen == 0u64 { fail std.Malformed { at: i } }
+        if count == 8u64 { fail std.Malformed { at: host_start } }
+        count += 1u64
+        if i == close { break }
+        if bs[i] != ':' { fail std.Malformed { at: i } }
+        i += 1u64
+        if i == close { fail std.Malformed { at: i - 1u64 } }
+        if bs[i] == ':' {
+            if has_gap { fail std.Malformed { at: i } }
+            has_gap = true
+            i += 1u64
+            if i < close && bs[i] == ':' { fail std.Malformed { at: i } }
+        }
+    }
+    if has_gap {
+        if count > 7u64 { fail std.Malformed { at: host_start } }
+    } else if count != 8u64 {
+        fail std.Malformed { at: host_start }
+    }
+    upper
+}
+
+/// Validates a bracketed `IP-literal` starting at `host_start` (`[`) within `auth_end`:
+/// strict RFC 3986 §3.2.2 `IPv6address` or `IPvFuture` (`v1*HEXDIG.1*...`).
+/// Returns `(index_past_close_bracket, has_ascii_upper)`.
+@overflow(wrap)
+priv fn scan_bracket_host(bs: [u8], host_start: u64, auth_end: u64) -> (u64, bool) fails { std.Malformed } {
+    let inner_start: u64 = host_start + 1u64
+    let close: u64 = url_find1(bs, inner_start, auth_end, ']')
+    if close >= auth_end { fail std.Malformed { at: host_start } }
+    if close == inner_start { fail std.Malformed { at: close } }
+    let head: u8 = bs[inner_start]
+    if head == 'v' || head == 'V' {
+        let (dot, upper_ver) = loop (i: u64 = inner_start + 1u64, upper: bool = head == 'V') {
+            if i >= close {
+                fail std.Malformed { at: close }
+            } else {
+                let b: u8 = bs[i]
+                if b == '.' {
+                    break (i, upper)
+                } else if std.enc.HEX_VALUES[b.to_u64()] < 16u8 {
+                    continue(i + 1u64, upper || std.text.is_ascii_upper(b))
+                } else {
+                    fail std.Malformed { at: i }
+                }
+            }
+        }
+        if dot == inner_start + 1u64 || dot + 1u64 >= close {
+            fail std.Malformed { at: dot }
+        }
+        let upper_all: bool = loop (i: u64 = dot + 1u64, upper: bool = upper_ver) {
+            if i >= close {
+                break upper
+            } else {
+                let b: u8 = bs[i]
+                if !is_ipvfuture_byte(b) {
+                    fail std.Malformed { at: i }
+                }
+                continue(i + 1u64, upper || std.text.is_ascii_upper(b))
+            }
+        };
+        (close + 1u64, upper_all)
+    } else {
+        (close + 1u64, scan_ipv6_host(bs, host_start, inner_start, close)?)
+    }
+}
+
+/// Checks `bs[from..]` for the first raw control/space (`<= 32`), DEL (`127`), `\`, or C1 (`0xC2 0x80..0x9F`).
+@overflow(wrap)
+priv fn url_check_bad_from(bs: [u8], from: u64) fails { std.Malformed } {
+    let n: u64 = bs.len
+    let i: u64 = from
+    while n - i >= 32u64 {
+        let v: simd<u8, 32> = std.simd.u8x32.load(bs, i)
+        let m: u32 = ((v <= 32u8) | (v == '\\') | (v >= 127u8)).bitmask()
+        if m != 0u32 {
+            while m != 0u32 {
+                let at: u64 = i + m.trailing_zeros().to_u64()
+                let b: u8 = bs[at]
+                if b <= ' ' || b == 127u8 || b == '\\' { fail std.Malformed { at } }
+                if b == 0xc2u8 && at + 1u64 < n {
+                    let b2: u8 = bs[at + 1u64]
+                    if b2 >= 0x80u8 && b2 <= 0x9fu8 { fail std.Malformed { at } }
+                }
+                m = m & (m - 1u32)
+            }
+        }
+        i += 32u64
+    }
+    if n - i >= 16u64 {
+        let v: simd<u8, 16> = std.simd.u8x16.load(bs, i)
+        let m: u32 = ((v <= 32u8) | (v == '\\') | (v >= 127u8)).bitmask()
+        if m != 0u32 {
+            while m != 0u32 {
+                let at: u64 = i + m.trailing_zeros().to_u64()
+                let b: u8 = bs[at]
+                if b <= ' ' || b == 127u8 || b == '\\' { fail std.Malformed { at } }
+                if b == 0xc2u8 && at + 1u64 < n {
+                    let b2: u8 = bs[at + 1u64]
+                    if b2 >= 0x80u8 && b2 <= 0x9fu8 { fail std.Malformed { at } }
+                }
+                m = m & (m - 1u32)
+            }
+        }
+        i += 16u64
+    }
+    while i < n {
+        let b: u8 = bs[i]
+        if b <= ' ' || b == 127u8 || b == '\\' {
+            fail std.Malformed { at: i }
+        } else if b == 0xc2u8 && i + 1u64 < n {
+            let b2: u8 = bs[i + 1u64]
+            if b2 >= 0x80u8 && b2 <= 0x9fu8 { fail std.Malformed { at: i } }
+        }
+        i += 1u64
+    }
+}
+
+/// Preserves exact whole-string bad-byte error precedence when `parse` fails before finishing the tail.
+@cold
+priv fn url_fail_at(bs: [u8], scan_from: u64, err_at: u64) fails { std.Malformed } {
+    url_check_bad_from(bs, scan_from)?
+    fail std.Malformed { at: err_at }
+}
+
+/// Advances the tail delimiter state across the interesting bits of one SIMD chunk mask.
+@inline(always)
+@overflow(wrap)
+priv fn url_tail_bits(bs: [u8], m0: u32, i: u64, n: u64, path_end0: u64, hash_at0: u64, non_ascii0: bool) -> (u64, u64, bool) fails { std.Malformed } {
+    let m: u32 = m0
+    let path_end: u64 = path_end0
+    let hash_at: u64 = hash_at0
+    let non_ascii: bool = non_ascii0
+    while m != 0u32 {
+        let at: u64 = i + m.trailing_zeros().to_u64()
+        let c: u8 = bs[at]
+        if c <= ' ' || c == 127u8 || c == '\\' { fail std.Malformed { at } }
+        if c >= 128u8 {
+            non_ascii = true
+            if c == 0xc2u8 && at + 1u64 < n {
+                let c2: u8 = bs[at + 1u64]
+                if c2 >= 0x80u8 && c2 <= 0x9fu8 { fail std.Malformed { at } }
+            }
+        } else if c == '?' {
+            if hash_at == n && path_end == n { path_end = at }
+        } else if c == '#' {
+            if hash_at == n {
+                hash_at = at
+                if path_end == n { path_end = at }
+            }
+        }
+        m = m & (m - 1u32)
+    }
+    (path_end, hash_at, non_ascii)
+}
+
+/// Single-pass SIMD scan of the URL tail from path_start: records the path terminator
+/// (? or #), the query terminator (#), and whether any byte was `>= 0x80`, while rejecting the
+/// first raw bad byte. Tails past one chunk re-scan the final overlapping chunk instead of
+/// draining a scalar remainder.
+@overflow(wrap)
+priv fn url_scan_tail(bs: [u8], path_start: u64) -> (u64, u64, bool) fails { std.Malformed } requires path_start <= bs.len {
+    let n: u64 = bs.len
+    let i: u64 = path_start
+    let path_end: u64 = n
+    let hash_at: u64 = n
+    let non_ascii: bool = false
+    if n - i >= 32u64 {
+        let shi: simd<u8, 32> = std.simd.u8x32.from_array(URL_SCAN_HI32)
+        let slo: simd<u8, 32> = std.simd.u8x32.from_array(URL_SCAN_LO32)
+        while n - i >= 32u64 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(bs, i)
+            let m: u32 = ((std.simd.u8x32.swizzle(slo, v & 15u8) & std.simd.u8x32.swizzle(shi, v >> 4u8)) != 0u8).bitmask()
+            if m != 0u32 {
+                let (pe, ha, na) = url_tail_bits(bs, m, i, n, path_end, hash_at, non_ascii)?
+                path_end = pe
+                hash_at = ha
+                non_ascii = na
+            }
+            i += 32u64
+        }
+        if i < n {
+            let j: u64 = n - 32u64
+            let v: simd<u8, 32> = std.simd.u8x32.load(bs, j)
+            let m: u32 = ((std.simd.u8x32.swizzle(slo, v & 15u8) & std.simd.u8x32.swizzle(shi, v >> 4u8)) != 0u8).bitmask()
+            if m != 0u32 {
+                let (pe, ha, na) = url_tail_bits(bs, m, j, n, path_end, hash_at, non_ascii)?
+                path_end = pe
+                hash_at = ha
+                non_ascii = na
+            }
+            i = n
+        }
+    } else if n - i >= 16u64 {
+        let shi: simd<u8, 16> = std.simd.u8x16.from_array(URL_SCAN_HI)
+        let slo: simd<u8, 16> = std.simd.u8x16.from_array(URL_SCAN_LO)
+        let v: simd<u8, 16> = std.simd.u8x16.load(bs, i)
+        let m: u32 = ((std.simd.u8x16.swizzle(slo, v & 15u8) & std.simd.u8x16.swizzle(shi, v >> 4u8)) != 0u8).bitmask()
+        if m != 0u32 {
+            let (pe, ha, na) = url_tail_bits(bs, m, i, n, path_end, hash_at, non_ascii)?
+            path_end = pe
+            hash_at = ha
+            non_ascii = na
+        }
+        i += 16u64
+        if i < n {
+            let j: u64 = n - 16u64
+            let v2: simd<u8, 16> = std.simd.u8x16.load(bs, j)
+            let m2: u32 = ((std.simd.u8x16.swizzle(slo, v2 & 15u8) & std.simd.u8x16.swizzle(shi, v2 >> 4u8)) != 0u8).bitmask()
+            if m2 != 0u32 {
+                let (pe, ha, na) = url_tail_bits(bs, m2, j, n, path_end, hash_at, non_ascii)?
+                path_end = pe
+                hash_at = ha
+                non_ascii = na
+            }
+            i = n
+        }
+    }
+    while i < n {
+        let c: u8 = bs[i]
+        if c <= ' ' || c == 127u8 || c == '\\' {
+            fail std.Malformed { at: i }
+        }
+        if c >= 128u8 {
+            non_ascii = true
+            if c == 0xc2u8 && i + 1u64 < n {
+                let c2: u8 = bs[i + 1u64]
+                if c2 >= 0x80u8 && c2 <= 0x9fu8 { fail std.Malformed { at: i } }
+            }
+        } else if c == '?' {
+            if hash_at == n && path_end == n { path_end = i }
+        } else if c == '#' {
+            if hash_at == n {
+                hash_at = i
+                if path_end == n { path_end = i }
+            }
+        }
+        i += 1u64
+    }
+    let has_query: bool = path_end < n && bs[path_end] == '?'
+    (path_end, if has_query { hash_at } else { path_end }, non_ascii)
+}

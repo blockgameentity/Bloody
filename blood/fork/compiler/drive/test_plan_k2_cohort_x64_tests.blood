@@ -1,0 +1,277 @@
+/// End-to-end Linux x64 direct-image cohort regression test.
+/// Spawns the resident x64 supervisor with the test runner's `BLOOD_DEV_TEST_HOST`, so it requires
+/// a host compiler built from this revision (matching `compiler/dev_x64/{run,channel}_tests.blood`)
+/// and is scheduled under the `blood-pr` `x64-jit` CI step rather than the seed `compiler-tests` job.
+namespace blood.drive;
+
+priv fn kf_provider_sos(db: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = "$db/k2-objects/dev-x64/provider"
+    let out: Vec<str> = []
+    for entry in (std.sys.Fs.list(dir) ?? []) {
+        if entry.name.ends_with(".so") { out.push(entry.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+@target(os: "linux")
+priv extern service KfShmSys {
+    fn shmget(key: i32, size: u64, flags: i32) -> i32 = "shmget";
+    fn shmctl(id: i32, cmd: i32, buf: u64) -> i32 = "shmctl";
+}
+
+priv fn kf_shm_remove(key: i32) needs { std.os.Libc } {
+    if !std.os.linux() { return }
+    provide { KfShmSys } {
+        let id = KfShmSys.shmget(key, 0u64, 0)
+        if id >= 0 { let _ = KfShmSys.shmctl(id, 0, 0u64) }
+    }
+}
+
+priv fn kf_read_text(path: str) -> str needs { std.os.Libc } {
+    let bytes = std.bytes.Bytes.new()
+    std.os.read_file(path, mut bytes) ?? return ""
+    std.sys.decode_utf8_lossy(bytes.into_vec())
+}
+
+test "K2 cohort: x64 direct image shares one provider.so across -k switches and BLOOD_TEST_COHORT=0 stays singleton" {
+    if !std.os.linux() || !blood.dev_x64.supported() { return }
+    blood.dev_x64.enable_test_host_override()
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let saved_cohort = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_TEST_COHORT") } ?? ""
+        let saved_backend = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_DEV_BACKEND") } ?? ""
+        let saved_stats = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_DEV_STATS") } ?? ""
+        let saved_no_vc = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_NO_VERDICT_CACHE") } ?? ""
+        defer {
+            blood.drive_core.host_setenv("BLOOD_TEST_COHORT", saved_cohort)
+            blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", saved_backend)
+            blood.drive_core.host_setenv("BLOOD_DEV_STATS", saved_stats)
+            blood.drive_core.host_setenv("BLOOD_NO_VERDICT_CACHE", saved_no_vc)
+        }
+        // Opt into widening for this 1-of-2 `-k` reuse test (selections < K2_COHORT_WIDEN_MIN stay narrow by default).
+        blood.drive_core.host_setenv("BLOOD_TEST_COHORT", "1")
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "x64")
+        blood.drive_core.host_setenv("BLOOD_NO_VERDICT_CACHE", "1")
+
+        let dir = std.os.temp_dir(sse_tmp(), "k2-cohort-x64")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = kf_cohort_write_fixture(dir)?
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(77), "")?
+
+        let db = "$dir/db-x64"
+        let stats_b = "$dir/stats-b.log"
+        blood.drive_core.host_setenv("BLOOD_DEV_STATS", "$dir/stats-a.log")
+        let req_a = TestRequest { filter: ["alpha"], show_output: true }
+        let inv_a = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Test { req: req_a.clone() } }
+        let lib_a = kf_open_std(mut disk, dir, id)?
+        let prof_a = blood.drive_core.RunProfile.off()
+        let ra = k2_test_checkout(mut disk, inv_a, req_a, root, root, mut lib_a, id, mut prof_a)?
+        assert ra.ok && ra.passed == 1 && ra.executed == 1 && ra.choices.len() == 1 && ra.refused == 0
+        let oa = ra.choices[0].observation ?? fail NotFound {}
+        assert oa.stdout.starts_with("A") && !oa.stdout.contains("B")
+        let sos_a = kf_provider_sos(db)
+        assert sos_a.len() == 1
+
+        blood.drive_core.host_setenv("BLOOD_DEV_STATS", stats_b)
+        let req_b = TestRequest { filter: ["beta"], show_output: true }
+        let inv_b = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Test { req: req_b.clone() } }
+        let lib_b = kf_open_std(mut disk, dir, id)?
+        let prof_b = blood.drive_core.RunProfile.off()
+        let rb = k2_test_checkout(mut disk, inv_b, req_b, root, root, mut lib_b, id, mut prof_b)?
+        assert rb.ok && rb.passed == 1 && rb.executed == 1 && rb.choices.len() == 1 && rb.refused == 0
+        let ob = rb.choices[0].observation ?? fail NotFound {}
+        assert ob.stdout.starts_with("B") && !ob.stdout.contains("A")
+        assert kf_provider_sos(db) == sos_a
+        let sb = kf_read_text(stats_b)
+        assert sb.contains("mode=warm") && sb.contains("functions=0") && sb.contains("tools=0") && sb.contains("roots=2")
+
+        // Dirty unselected sibling gamma_broken is excluded; alpha and beta still warm-hit one cohort.
+        std.sys.Fs.write("$root/src/broken_tests.blood", std.bytes.of_str("namespace app;\ntest \"gamma_broken\" { let bad: u64 = \"nope\"; assert bad == 1u64 }\n"))?
+        let db_dirty = "$dir/db-dirty"
+        let stats_db = "$dir/stats-dirty-b.log"
+        blood.drive_core.host_setenv("BLOOD_DEV_STATS", "$dir/stats-dirty-a.log")
+        let inv_da = CliInvocation { db: db_dirty.clone(), branch: "main", format: .Compact, cmd: .Test { req: req_a.clone() } }
+        let lib_da = kf_open_std(mut disk, dir, id)?
+        let prof_da = blood.drive_core.RunProfile.off()
+        let rda = k2_test_checkout(mut disk, inv_da, req_a, root, root, mut lib_da, id, mut prof_da)?
+        assert rda.ok && rda.passed == 1 && rda.refused == 0 && (rda.choices[0].observation ?? fail NotFound {}).stdout.starts_with("A")
+        let sos_da = kf_provider_sos(db_dirty)
+        assert sos_da.len() == 1
+        blood.drive_core.host_setenv("BLOOD_DEV_STATS", stats_db)
+        let inv_db = CliInvocation { db: db_dirty.clone(), branch: "main", format: .Compact, cmd: .Test { req: req_b.clone() } }
+        let lib_db = kf_open_std(mut disk, dir, id)?
+        let prof_db = blood.drive_core.RunProfile.off()
+        let rdb = k2_test_checkout(mut disk, inv_db, req_b, root, root, mut lib_db, id, mut prof_db)?
+        assert rdb.ok && rdb.passed == 1 && rdb.refused == 0 && (rdb.choices[0].observation ?? fail NotFound {}).stdout.starts_with("B")
+        assert kf_provider_sos(db_dirty) == sos_da
+        let sdb = kf_read_text(stats_db)
+        assert sdb.contains("mode=warm") && sdb.contains("roots=2")
+
+        // BLOOD_TEST_COHORT=0 preserves singleton provider compilation (2 distinct .so files).
+        blood.drive_core.host_setenv("BLOOD_TEST_COHORT", "0")
+        let db_off = "$dir/db-x64-off"
+        let inv_oa = CliInvocation { db: db_off.clone(), branch: "main", format: .Compact, cmd: .Test { req: req_a.clone() } }
+        let lib_oa = kf_open_std(mut disk, dir, id)?
+        let prof_oa = blood.drive_core.RunProfile.off()
+        let roa = k2_test_checkout(mut disk, inv_oa, req_a, root, root, mut lib_oa, id, mut prof_oa)?
+        assert roa.ok && (roa.choices[0].observation ?? fail NotFound {}).stdout.starts_with("A")
+        let inv_ob = CliInvocation { db: db_off.clone(), branch: "main", format: .Compact, cmd: .Test { req: req_b.clone() } }
+        let lib_ob = kf_open_std(mut disk, dir, id)?
+        let prof_ob = blood.drive_core.RunProfile.off()
+        let rob = k2_test_checkout(mut disk, inv_ob, req_b, root, root, mut lib_ob, id, mut prof_ob)?
+        assert rob.ok && (rob.choices[0].observation ?? fail NotFound {}).stdout.starts_with("B")
+        assert kf_provider_sos(db_off).len() == 2
+    }
+}
+
+test "K2 cohort: HostEffectful tests dispatch concurrently in one x64 worker batch with deterministic order" {
+    if !std.os.linux() || !blood.dev_x64.supported() { return }
+    blood.dev_x64.enable_test_host_override()
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let saved_cohort = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_TEST_COHORT") } ?? ""
+        let saved_backend = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_DEV_BACKEND") } ?? ""
+        let saved_stats = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_DEV_STATS") } ?? ""
+        let saved_no_vc = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_NO_VERDICT_CACHE") } ?? ""
+        let saved_jobs = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_JOBS") } ?? ""
+        defer {
+            blood.drive_core.host_setenv("BLOOD_TEST_COHORT", saved_cohort)
+            blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", saved_backend)
+            blood.drive_core.host_setenv("BLOOD_DEV_STATS", saved_stats)
+            blood.drive_core.host_setenv("BLOOD_NO_VERDICT_CACHE", saved_no_vc)
+            blood.drive_core.host_setenv("BLOOD_JOBS", saved_jobs)
+        }
+        blood.drive_core.host_setenv("BLOOD_TEST_COHORT", "")
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "x64")
+        blood.drive_core.host_setenv("BLOOD_NO_VERDICT_CACHE", "1")
+        blood.drive_core.host_setenv("BLOOD_JOBS", "4")
+
+        let dir = std.os.temp_dir(sse_tmp(), "k2-cohort-par-x64")?
+        defer { std.os.remove_all(dir) ?? () }
+        // Pure scalar libc imports keep the minimal sysroot free of `str` FFI helpers and
+        // `c_sources` (which route outside `dev_x64`), while `shmget`/`shmctl` form a
+        // cross-process barrier requiring width >= 2 (serial execution times out).
+        let std_io = "${KF_ASSERTS_SHIM}shareable extern service OutSys {\n    fn putchar(c: i32) -> i32 = \"putchar\";\n    fn fflush(stream: u64) -> i32 = \"fflush\";\n    fn shmget(key: i32, size: u64, flags: i32) -> i32 = \"shmget\";\n    fn shmctl(id: i32, cmd: i32, buf: u64) -> i32 = \"shmctl\";\n    fn usleep(us: u32) -> i32 = \"usleep\";\n}\npub fn emit_char(ch: i32) {\n    provide { OutSys } {\n        let _ = OutSys.putchar(ch)\n        let _ = OutSys.fflush(0u64)\n    }\n}\npub fn signal_key(key: i32) -> bool {\n    provide { OutSys } { OutSys.shmget(key, 64u64, 896) >= 0 }\n}\npub fn wait_key(key: i32) -> bool {\n    provide { OutSys } {\n        let waited: u64 = 0u64\n        loop {\n            let id = OutSys.shmget(key, 0u64, 0)\n            if id >= 0 { let _ = OutSys.shmctl(id, 0, 0u64); break true }\n            if waited >= 3000u64 { break false }\n            let _ = OutSys.usleep(5000u32)\n            waited += 5u64\n        }\n    }\n}\n"
+        let std_ok: Option<u8> = try qv2_std_source(dir, std_io)
+        assert std_ok is .Some(_)
+        let root = "$dir/app"
+        std.os.mkdir_all("$root/src")?
+        std.sys.Fs.write("$root/package.blood", std.bytes.of_str("Package { name: \"app\", version: \"0.1.0\" }\n"))?
+        let base_key = ((std.os.current_pid() & 0x00ff_ffffu32) * 4u32 + 0x10000u32).to_i32()
+        let k1 = base_key + 1
+        let k3 = base_key + 3
+        kf_shm_remove(k1)
+        kf_shm_remove(k3)
+        defer { kf_shm_remove(k1); kf_shm_remove(k3) }
+        // Pair-wise gates require width >= 2 (safe on 2-core CI runners) so serial execution fails
+        // while output order must stay 0, 1, 2, 3. On 1-core hosts skip the barrier.
+        let suite = if std.os.cpu_count() >= 2u64 {
+            "namespace app;\ntest \"t0\" { assert std.wait_key(${k1}); std.emit_char(48) }\ntest \"t1\" { assert std.signal_key(${k1}); std.emit_char(49) }\ntest \"t2\" { assert std.wait_key(${k3}); std.emit_char(50) }\ntest \"t3\" { assert std.signal_key(${k3}); std.emit_char(51) }\n"
+        } else {
+            "namespace app;\ntest \"t0\" { std.emit_char(48) }\ntest \"t1\" { std.emit_char(49) }\ntest \"t2\" { std.emit_char(50) }\ntest \"t3\" { std.emit_char(51) }\n"
+        }
+        std.sys.Fs.write("$root/src/par_tests.blood", std.bytes.of_str(suite))?
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(78), "")?
+        let db = "$dir/db"
+        let stats = "$dir/stats.log"
+        blood.drive_core.host_setenv("BLOOD_DEV_STATS", stats.clone())
+        let req = TestRequest { show_output: true }
+        let inv = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Test { req: req.clone() } }
+        let lib = kf_open_std(mut disk, dir, id)?
+        let prof = blood.drive_core.RunProfile.off()
+        let r = k2_test_checkout(mut disk, inv, req, root, root, mut lib, id, mut prof)?
+        assert r.ok && r.passed == 4 && r.executed == 4 && r.choices.len() == 4 && r.refused == 0
+        assert (r.choices[0].observation ?? fail NotFound {}).stdout.starts_with("0")
+        assert (r.choices[1].observation ?? fail NotFound {}).stdout.starts_with("1")
+        assert (r.choices[2].observation ?? fail NotFound {}).stdout.starts_with("2")
+        assert (r.choices[3].observation ?? fail NotFound {}).stdout.starts_with("3")
+        assert kf_provider_sos(db).len() == 1
+        let runner_stats = kf_read_text("$stats.runner")
+        assert runner_stats.contains("cases=4")
+    }
+}
+
+test "K2 direct x64 blames ensures callee across unmarked, @inline, @inline(always), and multi-level chains while requires blames caller" {
+    if !std.os.linux() || !blood.dev_x64.supported() { return }
+    blood.dev_x64.enable_test_host_override()
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let saved_env = bp_save_env([
+            "BLOOD_RT_SCRUB", "BLOOD_RT_NOCACHE", "BLOOD_RT_GUARD", "BLOOD_RT_GUARD_UNDERFLOW",
+            "BLOOD_TEST_COHORT", "BLOOD_DEV_BACKEND", "BLOOD_DEV_STATS", "BLOOD_NO_VERDICT_CACHE",
+        ])
+        defer { bp_restore_env(saved_env) }
+        for k in [
+            "BLOOD_RT_SCRUB", "BLOOD_RT_NOCACHE", "BLOOD_RT_GUARD", "BLOOD_RT_GUARD_UNDERFLOW",
+            "BLOOD_TEST_COHORT",
+        ] { bp_unsetenv(k) }
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "x64")
+        blood.drive_core.host_setenv("BLOOD_NO_VERDICT_CACHE", "1")
+
+        let dir = std.os.temp_dir(sse_tmp(), "k2-ensures-blame-x64")?
+        defer { std.os.remove_all(dir) ?? () }
+        let std_src = "${KF_ASSERTS_SHIM}pub fn std.u64.black_box(x: u64) -> u64 = @intrinsic(\"black_box\");\nnamespace std.rt;\npub fn buf_flush() {}\n"
+        assert qv2_std_source(dir, std_src)? == 0u8
+        let root = "$dir/post"
+        std.os.mkdir_all(root)?
+        std.sys.Fs.write("$root/package.blood", std.bytes.of_str("Package { name: \"post\" }\n"))?
+        std.sys.Fs.write("$root/main.blood", std.bytes.of_str(KF_CONTRACT_BLAME_SUITE))?
+
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(537), "")?
+        let db = "$dir/db-x64"
+        let stats = "$dir/stats.log"
+        blood.drive_core.host_setenv("BLOOD_DEV_STATS", stats)
+        let req = TestRequest {}
+        let inv = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Test { req: req.clone() } }
+        let lib = kf_open_std(mut disk, dir, id)?
+        let prof = blood.drive_core.RunProfile.off()
+        let r = k2_test_checkout(mut disk, inv, req, root, root, mut lib, id, mut prof)?
+        verify_kf_contract_blame_native(r)?
+        assert kf_provider_sos(db).len() == 1
+        let runner_stats = kf_read_text("$stats.runner")
+        assert runner_stats.contains("direct_x64_executed=5")
+    }
+}
+
+test "K2 direct x64 reports callee name and line for traps in small and nested inlined callees" {
+    if !std.os.linux() || !blood.dev_x64.supported() { return }
+    blood.dev_x64.enable_test_host_override()
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let saved_env = bp_save_env([
+            "BLOOD_RT_SCRUB", "BLOOD_RT_NOCACHE", "BLOOD_RT_GUARD", "BLOOD_RT_GUARD_UNDERFLOW",
+            "BLOOD_TEST_COHORT", "BLOOD_DEV_BACKEND", "BLOOD_DEV_STATS", "BLOOD_NO_VERDICT_CACHE",
+        ])
+        defer { bp_restore_env(saved_env) }
+        for k in [
+            "BLOOD_RT_SCRUB", "BLOOD_RT_NOCACHE", "BLOOD_RT_GUARD", "BLOOD_RT_GUARD_UNDERFLOW",
+            "BLOOD_TEST_COHORT",
+        ] { bp_unsetenv(k) }
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "x64")
+        blood.drive_core.host_setenv("BLOOD_NO_VERDICT_CACHE", "1")
+
+        let dir = std.os.temp_dir(sse_tmp(), "k2-inlined-trap-loc-x64")?
+        defer { std.os.remove_all(dir) ?? () }
+        let std_src = "${KF_ASSERTS_SHIM}namespace std.rt;\npub fn buf_flush() {}\n"
+        assert qv2_std_source(dir, std_src)? == 0
+        let root = "$dir/app"
+        std.os.mkdir_all(root)?
+        std.sys.Fs.write("$root/package.blood", std.bytes.of_str("Package { name: \"app\" }\n"))?
+        std.sys.Fs.write("$root/main.blood", std.bytes.of_str(KF_INLINED_TRAP_LOC_SUITE))?
+
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(1730), "")?
+        let db = "$dir/db-x64"
+        let stats = "$dir/stats.log"
+        blood.drive_core.host_setenv("BLOOD_DEV_STATS", stats)
+        let req = TestRequest {}
+        let inv = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Test { req: req.clone() } }
+        let lib = kf_open_std(mut disk, dir, id)?
+        let prof = blood.drive_core.RunProfile.off()
+        let r = k2_test_checkout(mut disk, inv, req, root, root, mut lib, id, mut prof)?
+        verify_kf_inlined_trap_loc_native(r)?
+        assert kf_provider_sos(db).len() == 1
+        let runner_stats = kf_read_text("$stats.runner")
+        assert runner_stats.contains("direct_x64_executed=4")
+    }
+}

@@ -1,0 +1,329 @@
+/// Single-key, zero-allocation, exact-rational token-bucket / GCRA rate limiter (`Limiter`).
+namespace ratelimit
+
+/// Value-owned single-key rate limiter (`Portable`, zero heap allocations, zero atomics).
+///
+/// Supports arbitrary rational rates (`tokens / period_ns`), explicit monotonic timestamps,
+/// weighted requests (`allow_n`, `check_n`), pacing reservations with `max_wait_ns` (`reserve`,
+/// `reserve_n`) and `cancel`, and live reconfiguration (`set_rate`, `set_burst`).
+///
+/// For lock-free cross-thread sharing of a single bucket, see [[AtomicLimiter]]. `Limiter` is also
+/// `Portable`, so it can be wrapped directly in `std.sync.Shared<std.sync.Mutex<Limiter>>` when
+/// multi-threaded `cancel` or live `set_rate`/`set_burst` is required.
+@derive(Eq, Show)
+pub struct Limiter {
+    priv params: RateParams,
+    priv state: BucketState,
+    /// Bumped whenever `set_config` changes `rate` on a used limiter, invalidating `cancel` for
+    /// reservations from earlier rates until `reset`. `std.u64.MAX` is an exhausted sentinel under
+    /// which `cancel` fails closed until `reset`.
+    priv rate_gen: u64 = 0u64,
+    /// `true` once any positive-weight, non-unlimited request has been admitted or reserved since
+    /// construction or the last `reset`. Kept distinct from `state` so a `set_burst` shrink that
+    /// returns `state` to its initial representation still causes later rate changes to bump
+    /// `rate_gen`.
+    priv used: bool = false,
+}
+
+/// Creates a new full [[Limiter]] with the given `config`.
+@inline
+pub fn Limiter.new(config: Config) -> Limiter {
+    Limiter {
+        params: rate_params_new(config),
+        state: bucket_state_new(),
+    }
+}
+
+/// Returns the current configuration of `lim`.
+@inline
+pub fn Limiter.config(lim: Limiter) -> Config {
+    Config { rate: lim.params.rate, burst: lim.params.burst }
+}
+
+/// Returns the current replenishment rate of `lim`.
+@inline
+pub fn Limiter.rate(lim: Limiter) -> Rate {
+    lim.params.rate
+}
+
+/// Returns the current burst capacity of `lim`.
+@inline
+pub fn Limiter.burst(lim: Limiter) -> u64 {
+    lim.params.burst
+}
+
+/// Marks `lim` as used after a successful positive-weight, non-unlimited admission or reservation.
+@inline
+priv fn Limiter.record_admission(mut lim: Limiter, weight: u64) {
+    if weight > 0 && !lim.params.rate.is_unlimited() {
+        lim.used = true
+    }
+}
+
+/// Attempts to consume `1` token at `now_ns`, returning `true` if admitted.
+@inline(always)
+pub fn Limiter.allow(mut lim: Limiter, now_ns: u64) -> bool {
+    let allowed: bool = bucket_allow_one(lim.params, mut lim.state, now_ns)
+    if allowed {
+        lim.record_admission(1)
+    }
+    allowed
+}
+
+/// Attempts to consume `weight` tokens at `now_ns`, returning `true` if admitted.
+@inline
+pub fn Limiter.allow_n(mut lim: Limiter, now_ns: u64, weight: u64) -> bool {
+    lim.check_n(now_ns, weight).is_allowed()
+}
+
+/// Checks and consumes `1` token at `now_ns`, returning [[Decision]] with exact `retry_after_ns`
+/// on denial.
+@inline
+pub fn Limiter.check(mut lim: Limiter, now_ns: u64) -> Decision {
+    lim.check_n(now_ns, 1)
+}
+
+/// Checks and consumes `weight` tokens at `now_ns`, returning [[Decision]] with exact
+/// `retry_after_ns` on denial.
+@inline
+pub fn Limiter.check_n(mut lim: Limiter, now_ns: u64, weight: u64) -> Decision {
+    let dec: Decision = bucket_check_n(lim.params, mut lim.state, now_ns, weight)
+    if dec.is_allowed() {
+        lim.record_admission(weight)
+    }
+    dec
+}
+
+/// Reserves `1` token at `now_ns` if it will become ready within `max_wait_ns` nanoseconds.
+///
+/// See [[Limiter.reserve_n]] for exact `max_wait_ns` comparison before saturation.
+@inline
+pub fn Limiter.reserve(mut lim: Limiter, now_ns: u64, max_wait_ns: u64) -> ReserveDecision {
+    lim.reserve_n(now_ns, 1, max_wait_ns)
+}
+
+/// Reserves `weight` tokens at `now_ns` if they will become ready within `max_wait_ns` nanoseconds.
+///
+/// For positive `weight <= burst` under a finite-positive rate, returns [[ReserveDecision.Denied]]
+/// without mutating `lim` if the exact ceiling wait exceeds `max_wait_ns` (including when
+/// `max_wait_ns == std.u64.MAX`). `retry_after_ns` saturates at `std.u64.MAX`; debt-clamped
+/// buckets deny such requests with `retry_after_ns: std.u64.MAX`. Zero-weight requests and
+/// requests under [[Rate.unlimited]] succeed immediately; for finite rates, `weight > burst`
+/// returns [[ReserveDecision.ExceedsBurst]].
+@inline
+pub fn Limiter.reserve_n(
+    mut lim: Limiter,
+    now_ns: u64,
+    weight: u64,
+    max_wait_ns: u64,
+) -> ReserveDecision {
+    match bucket_reserve_n(lim.params, mut lim.state, now_ns, weight, max_wait_ns) {
+        .Reserved(r) => {
+            lim.record_admission(weight)
+            r.rate_gen = lim.rate_gen
+            .Reserved(r)
+        },
+        .Denied { retry_after_ns } => .Denied { retry_after_ns },
+        .ExceedsBurst => .ExceedsBurst,
+    }
+}
+
+/// Cancels a previously granted [[Reservation]] at `now_ns`. Cancellation after `ready_at_ns` is a
+/// no-op, and zero-weight or unlimited-rate reservations restore nothing. For a zero-rate
+/// reservation while the limiter remains zero-rate, restores up to `weight` consumed burst tokens.
+///
+/// For an eligible finite-positive reservation, subtracts
+/// `max(0, res_cost - max(0, last_event - res_event))` from current debt, flooring the remaining
+/// debt at zero (so later reservations stay paced, following Go `x/time/rate.CancelAt`'s refund
+/// approach while flooring the event-time difference at zero). When cancelling the latest event,
+/// `last_event` rolls back to the post-cancel live-debt event rather than `res_event - res_cost`.
+///
+/// Changing `rate` on a used limiter via [[Limiter.set_rate]] or [[Limiter.set_config]] invalidates
+/// cancellation of earlier reservations (fail-closed no-op). Burst-only changes via
+/// [[Limiter.set_burst]] keep the same generation; see [[Limiter.set_config]] for event-tail and
+/// overflow handling. If the internal rate-change generation saturates at `std.u64.MAX`, `cancel`
+/// fails closed until [[Limiter.reset]].
+///
+/// [[Limiter.reset]] ends the lifetime of all previously issued reservations (including any whose
+/// cancellation was invalidated by a rate change) and restores generation `0`; callers must discard
+/// pre-reset reservations rather than passing them back to `cancel`.
+@inline
+pub fn Limiter.cancel(mut lim: Limiter, now_ns: u64, reservation: Reservation) {
+    if lim.rate_gen == std.u64.MAX || reservation.rate_gen != lim.rate_gen {
+        return
+    }
+    bucket_cancel(lim.params, mut lim.state, now_ns, reservation)
+}
+
+/// Returns the number of whole tokens currently available at `now_ns` (`std.u64.MAX` for
+/// [[Rate.unlimited]]).
+@inline
+pub fn Limiter.available_tokens(lim: Limiter, now_ns: u64) -> u64 {
+    bucket_available_tokens(lim.params, lim.state, now_ns)
+}
+
+/// Resets `lim` to a fresh full state equal to `Limiter.new(lim.config())`, clearing any clamped
+/// debt state, usage flag, and rate-change generation.
+///
+/// Ends the lifetime of all previously issued reservations (including any invalidated by an earlier
+/// rate change); callers must discard pre-reset reservations.
+@inline
+pub fn Limiter.reset(mut lim: Limiter) {
+    lim.state = bucket_state_new()
+    lim.rate_gen = 0u64
+    lim.used = false
+}
+
+/// Updates `lim`'s replenishment rate and burst capacity as of `now_ns`, preserving current token
+/// balance (clamped to `new_burst`) and any active reservation debt.
+///
+/// Changing `rate` on a used limiter invalidates [[Limiter.cancel]] for reservations granted
+/// before the change (fail-closed no-op, until [[Limiter.reset]]). Burst-only changes preserve the
+/// cancellation generation and do not shorten an outstanding event tail (advancing an older event
+/// to the effective timestamp); debt overflow still clamps the bucket and disables cancellation.
+pub fn Limiter.set_config(mut lim: Limiter, now_ns: u64, config: Config) {
+    let old_p: RateParams = lim.params
+    let new_p: RateParams = rate_params_new(config)
+    if old_p.rate == new_p.rate && old_p.burst == new_p.burst {
+        return
+    }
+    if old_p.rate != new_p.rate && lim.used {
+        lim.rate_gen = std.u64.saturating_add(lim.rate_gen, 1u64)
+    }
+    if new_p.rate.is_unlimited() {
+        lim.params = new_p
+        lim.state = bucket_state_new()
+        return
+    }
+    // Capture current state at `now_ns` under `old_p`.
+    let eff_now: u64 = if now_ns > lim.state.last_ns { now_ns } else { lim.state.last_ns }
+    if old_p.rate.is_unlimited() {
+        // Was full / unlimited -> starts full under new config.
+        lim.params = new_p
+        lim.state = BucketState {
+            last_ns: eff_now,
+            debt_lo: 0,
+            debt_hi: 0,
+            debt_rem: 0,
+            last_event_hi: 0,
+            last_event_ns: eff_now,
+            debt_clamped: false,
+        }
+        return
+    }
+    if new_p.rate.is_zero() {
+        let avail: u64 = bucket_available_tokens(old_p, lim.state, eff_now)
+        let kept: u64 = if avail > new_p.burst { new_p.burst } else { avail }
+        lim.params = new_p
+        lim.state = BucketState {
+            last_ns: eff_now,
+            debt_lo: new_p.burst - kept,
+            debt_hi: 0,
+            debt_rem: 0,
+            last_event_hi: 0,
+            last_event_ns: eff_now,
+            debt_clamped: false,
+        }
+        return
+    }
+    if old_p.rate.is_zero() {
+        let avail: u64 = std.u64.saturating_sub(old_p.burst, lim.state.debt_lo)
+        let kept: u64 = if avail > new_p.burst { new_p.burst } else { avail }
+        let missing: u64 = new_p.burst - kept
+        let new_debt: RatTime = mul_div_rat(missing, new_p.rate.den, new_p.rate.num)
+        lim.params = new_p
+        lim.state = BucketState {
+            last_ns: eff_now,
+            debt_lo: new_debt.lo,
+            debt_hi: new_debt.hi,
+            debt_rem: new_debt.rem,
+            last_event_hi: 0,
+            last_event_ns: eff_now,
+            debt_clamped: false,
+        }
+        return
+    }
+    // Both old and new rates are finite positive.
+    if lim.state.debt_clamped {
+        lim.params = new_p
+        lim.state = bucket_state_clamped(eff_now, new_p.rate.num)
+        return
+    }
+    let elapsed: u64 = std.u64.saturating_sub(eff_now, lim.state.last_ns)
+    let cur_old: RatTime = rat_sub_u64_sat(
+        RatTime { hi: lim.state.debt_hi, lo: lim.state.debt_lo, rem: lim.state.debt_rem },
+        elapsed,
+    )
+    // Express `tokens = old_burst - cur_old_tokens` relative to `new_burst`:
+    // If cur_old <= old_burst_time, we have non-negative tokens `avail_old = old_burst_time - cur_old`
+    // in old-rate time. Convert `avail_old` to new-rate time, clamp to `new_burst_time`, then
+    // `new_debt = new_burst_time - clamped_avail_new`.
+    // If cur_old > old_burst_time (future reservation deficit), convert `deficit = cur_old - old_burst_time`
+    // to new-rate time, and `new_debt = new_burst_time + deficit_new`.
+    let new_debt: RatTime = if rat_le(cur_old, old_p.burst_time) {
+        let avail_old: RatTime = rat_sub_sat(old_p.burst_time, cur_old, old_p.rate.num)
+        let avail_new: RatTime = rat_convert_rate(
+            avail_old,
+            old_p.rate.num,
+            old_p.rate.den,
+            new_p.rate.num,
+            new_p.rate.den,
+        )
+        if rat_le(new_p.burst_time, avail_new) {
+            rat_zero()
+        } else {
+            rat_sub_sat(new_p.burst_time, avail_new, new_p.rate.num)
+        }
+    } else {
+        let def_old: RatTime = rat_sub_sat(cur_old, old_p.burst_time, old_p.rate.num)
+        let (def_new, def_inex): (RatTime, bool) = rat_convert_rate_checked(
+            def_old,
+            old_p.rate.num,
+            old_p.rate.den,
+            new_p.rate.num,
+            new_p.rate.den,
+        )
+        let def_sat: bool = def_inex && rat_is_max(def_new, new_p.rate.num)
+        let (sum, ovf): (RatTime, bool) = rat_add(new_p.burst_time, def_new, new_p.rate.num)
+        if def_sat || ovf {
+            lim.params = new_p
+            lim.state = bucket_state_clamped(eff_now, new_p.rate.num)
+            return
+        }
+        sum
+    }
+    // Preserve any detached `last_event` tail across a same-rate burst change (only raising it to
+    // `eff_now` when the clock passed it); a rate change invalidates earlier reservations, so
+    // recomputing from live debt is safe and exact.
+    let (ev_hi, ev_lo): (u64, u64) = if old_p.rate == new_p.rate {
+        let ev_st: BucketState = lim.state
+        bucket_advance_last_event_u64(mut ev_st, eff_now)
+        (ev_st.last_event_hi, ev_st.last_event_ns)
+    } else {
+        bucket_wait_event_128(eff_now, new_debt, new_p.burst_time, new_p.rate.num)
+    }
+    lim.params = new_p
+    lim.state = BucketState {
+        last_ns: eff_now,
+        debt_lo: new_debt.lo,
+        debt_hi: new_debt.hi,
+        debt_rem: new_debt.rem,
+        last_event_hi: ev_hi,
+        last_event_ns: ev_lo,
+        debt_clamped: false,
+    }
+}
+
+/// Updates `lim`'s replenishment rate at `now_ns`, keeping its current burst capacity; see
+/// [[Limiter.set_config]] for cancellation-generation and overflow semantics.
+@inline
+pub fn Limiter.set_rate(mut lim: Limiter, now_ns: u64, rate: Rate) {
+    lim.set_config(now_ns, Config { rate, burst: lim.params.burst })
+}
+
+/// Updates `lim`'s burst capacity at `now_ns`, keeping its current rate; see [[Limiter.set_config]]
+/// for cancellation-generation, event-tail, and overflow semantics.
+@inline
+pub fn Limiter.set_burst(mut lim: Limiter, now_ns: u64, burst: u64) {
+    lim.set_config(now_ns, Config { rate: lim.params.rate, burst })
+}

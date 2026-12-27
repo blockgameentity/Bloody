@@ -1,0 +1,687 @@
+/// Object keying, host object-cache directory resolution, atomic publish and write
+/// fan-out, and small filesystem helpers for `cc.blood`.
+namespace blood.emit;
+
+/// Content-addressed object key folding the compiler identity and emitted unit bytes.
+/// On `-Os`/`-Oz` builds (both Clang and libLLVM), folds [[EMIT_SIZE_RECIPE]] into the key so
+/// changes to [[emit_ir_with_size_attr]] invalidate cached size-tier objects on every backend
+/// without moving `-O0`..`-O3` keys.
+priv fn emit_obj_key(cc: CcIdentity, bytes_hex: str) -> compiler.DefHash {
+    if libllvm_level_is_size(emit_flags_opt_level(cc.flags.view_of())) {
+        let tagged = CcIdentity { version: "${cc.version} $EMIT_SIZE_RECIPE", ..cc.clone() }
+        compiler.derive_key("blood.unit.obj.v6", tagged, bytes_hex)
+    } else {
+        compiler.derive_key("blood.unit.obj.v6", cc, bytes_hex)
+    }
+}
+
+/// Path for one object file in `objs_dir` (`blob_path`'s `o<hex>.o`).
+priv fn emit_obj_path(objs_dir: str, cc: CcIdentity, bytes_hex: str) -> str {
+    blob_path(objs_dir, BlobKind.Obj, blood.Hash.of_def(emit_obj_key(cc, bytes_hex)))
+}
+
+priv fn emit_trim_slash(p: str) -> str {
+    std.path.trim_dir_in(std.path.host_flavor(), p)
+}
+
+/// Per-user cache root directory resolved via [[blood.host.CacheEnv]] (never
+/// `BLOOD_OBJ_CACHE`), so an object-cache override cannot redirect the per-user plan-cache key.
+priv fn emit_host_cache_base_dir() -> Option<str> needs { std.os.Libc } {
+    let env = provide { std.sys.SystemEnv } { blood.host.CacheEnv.from_env() }
+    let .Some(base) = env.root() else { return .None }
+    if blood.drive_core.is_cache_dir_usable(base, [], .ReadOnly) { .Some(base) } else { .None }
+}
+
+/// Pure result of selecting the shared host object cache from `BLOOD_OBJ_CACHE` and `CacheEnv`.
+pub enum ObjCacheSelection {
+    Disabled
+    Invalid
+    Override(str)
+    Default { root: str, dir: str }
+}
+
+/// Selects the per-host shared object cache directory from `BLOOD_OBJ_CACHE` and `env`: blank
+/// values use `env.root()` plus `objs`; trimmed values matching
+/// [[blood.drive_core.env_value_disabled]] disable the cache; any other value must pass
+/// [[blood.host.cache_override_dir]] untrimmed.
+pub fn emit_host_obj_cache_select(env_raw: str, env: blood.host.CacheEnv) -> ObjCacheSelection {
+    let trimmed = std.text.trim(env_raw)
+    if trimmed != "" {
+        if blood.drive_core.env_value_disabled(trimmed) { return .Disabled }
+        return match blood.host.cache_override_dir(env.flavor, env_raw) {
+            .Some(dir) => .Override(dir)
+            .None => .Invalid
+        }
+    }
+    let .Some(root) = env.root() else { return .Disabled }
+    let dir = std.path.join_in(env.flavor, root, "objs")
+    .Default { root, dir }
+}
+
+/// Per-host shared object cache directory resolved from `BLOOD_OBJ_CACHE` and
+/// [[blood.host.CacheEnv]], returning `None` when disabled, invalid, or unusable.
+pub fn emit_host_obj_cache_dir() -> Option<str> {
+    provide { std.os.Libc } {
+        let env = provide { std.sys.SystemEnv } { blood.host.CacheEnv.from_env() }
+        let raw = blood.drive_core.env_text("BLOOD_OBJ_CACHE")
+        match emit_host_obj_cache_select(raw, env) {
+            .Disabled => .None
+            .Invalid => {
+                std.os.write_stderr("blood: ignoring BLOOD_OBJ_CACHE (${blood.host.INVALID_CACHE_PATH_REASON}); object cache disabled\n")
+                .None
+            }
+            .Override(dir) => {
+                if !blood.drive_core.is_cache_dir_usable(dir, [], .ReadOnly) {
+                    std.os.write_stderr("blood: ignoring BLOOD_OBJ_CACHE (directory is not usable); object cache disabled\n")
+                    return .None
+                }
+                .Some(dir)
+            }
+            .Default { root, dir } => {
+                if !blood.drive_core.is_cache_dir_usable(root, ["objs"], .ReadOnly) { return .None }
+                .Some(dir)
+            }
+        }
+    }
+}
+
+/// The host cache a build may reuse, unless it is the build's own `objs_dir` (staging into it
+/// would hit and republish the very objects it is making).
+priv fn emit_host_cache_guard(dir: str, norm_objs: str) -> Option<str> {
+    let norm = emit_trim_slash(dir)
+    if norm == norm_objs { Option<str>.None } else { Option<str>.Some { value: norm } }
+}
+
+/// Mode for immutable shared host-cache blobs (`0o400` on POSIX; `FILE_ATTRIBUTE_READONLY` on
+/// Windows via `std.os.fchmod`).
+priv const EMIT_HOST_BLOB_MODE: u32 = 0o400
+/// Mode for workspace-local blobs staged into `objs_dir` (subject to POSIX umask).
+priv const EMIT_LOCAL_BLOB_MODE: u32 = 0o600
+/// Minimum age before a `.ReadWrite` host-cache hit refreshes an entry's `mtime` (1 hour).
+priv const EMIT_HOST_TOUCH_MIN_AGE_NS: i64 = 3_600_000_000_000i64
+
+/// Atomically replace `path` with `bytes` at `mode` without preserving an existing target's mode
+/// bits (unlike `std.os.replace_file_bytes_with_mode`, which keeps POSIX target modes and skips
+/// `fchmod` on Windows where `win_open` ignores the create mode). Stages at `0o600` (subject to
+/// umask) with `O_NOFOLLOW`, calls `std.os.fchmod` when `mode != 0o600`, and returns `0` or the
+/// raw errno (unlike `std.sys.AtomicFile`, which maps failures to `IoKind`). Wasm delegates to
+/// `std.os.replace_file`.
+priv fn emit_replace_file_mode(path: str, bytes: [u8], mode: u32) -> i32 needs { std.os.Libc } {
+    if std.os.target() is .Wasm {
+        return try {
+            std.os.replace_file(path, bytes, std.os.Durability.RenameOnly)?
+            0
+        } catch {
+            std.os.Errno { code } => code
+        }
+    }
+    let raw = std.bytes.of_str(path)
+    let rv = raw.view_of()
+    if rv.len() == 0u64 { return std.os.ENOENT }
+    if std.bytes.find_byte(rv, 0u64, rv.len(), 0u8) < rv.len() { return std.os.EINVAL }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if std.path.is_sep_in(flavor, rv[rv.len() - 1u64]) { return std.os.EINVAL }
+    let os_p = std.path.OsPath.from_bytes(rv)
+    let Option.Some { value: leaf } = os_p.file_name_in(flavor) else { return std.os.EINVAL }
+    let leaf_err: i32 = try {
+        std.os.validate_single_leaf_bytes_in(flavor is .Windows, leaf)?
+        0
+    } catch {
+        std.os.Errno { code } => code
+    }
+    if leaf_err != 0 { return leaf_err }
+    let Option.Some { value: dir } = os_p.parent_in(flavor) else { return std.os.EINVAL }
+    let pid: i32 = std.os.current_pid().to_i32()
+    let seed: u64 = std.rt.temp_nonce_bytes(pid, leaf)
+    let flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    for attempt: u64 in 0..64 {
+        let nonce = std.u64.wrapping_add(seed, attempt)
+        let tmp: std.path.OsPath = std.os.temp_name_bytes_in(flavor, dir, leaf, pid, nonce)
+        let opened: std.Result<std.os.Fd, i32> = try {
+            .Ok(std.os.open_bytes(tmp.view_of(), flags, EMIT_LOCAL_BLOB_MODE)?)
+        } catch {
+            std.os.Errno { code } => .Err(code)
+        }
+        match opened {
+            .Ok(fd) => {
+                let werr: i32 = try {
+                    std.os.write_all(fd, bytes)?
+                    if mode != EMIT_LOCAL_BLOB_MODE {
+                        std.os.fchmod(fd.borrow().raw_fd(), mode)?
+                    }
+                    0
+                } catch {
+                    std.os.Errno { code } => code
+                }
+                if werr != 0 {
+                    std.os.close_quiet(move fd)
+                    std.os.unlink_bytes_quiet(tmp.view_of())
+                    return werr
+                }
+                try {
+                    std.os.close(move fd)?
+                    std.os.rename_bytes(tmp.view_of(), rv)?
+                } catch {
+                    std.os.Errno { code } => {
+                        std.os.unlink_bytes_quiet(tmp.view_of())
+                        return code
+                    }
+                }
+                return 0
+            }
+            .Err(error) => if error != std.os.EEXIST { return error }
+        }
+    }
+    std.os.EEXIST
+}
+
+/// Whether a host-cache entry with `mtime_ns` is old enough relative to `now_ns` for
+/// [[emit_touch_host_hit]] to refresh its `mtime`.
+priv fn emit_host_mtime_touch_due(mtime_ns: i64, now_ns: i64) -> bool {
+    now_ns >= std.i64.MIN + EMIT_HOST_TOUCH_MIN_AGE_NS
+        && mtime_ns <= now_ns - EMIT_HOST_TOUCH_MIN_AGE_NS
+}
+
+/// [[emit_host_mtime_touch_due]] for a `ProbeStat`'s split `(mtime_sec, mtime_nsec)`, saturating on
+/// `i64` overflow to match `std.sys.stat_meta`.
+priv fn emit_host_stat_touch_due(st: blood.drive_core.ProbeStat, now_ns: i64) -> bool {
+    let mtime_ns: i64 = if st.mtime_sec == -9223372037 && st.mtime_nsec >= 145224192 {
+        std.i64.MIN + (st.mtime_nsec - 145224192)
+    } else {
+        match (try st.mtime_sec.checked_mul(1_000_000_000)) {
+            .Ok(base) => (try base.checked_add(st.mtime_nsec)).ok()
+                ?? (if st.mtime_nsec >= 0 { std.i64.MAX } else { std.i64.MIN })
+            .Err(_) => if st.mtime_sec > 0 { std.i64.MAX } else { std.i64.MIN }
+        }
+    }
+    emit_host_mtime_touch_due(mtime_ns, now_ns)
+}
+
+/// Refresh `mtime` on distinct surviving host-backed hit objects after the final fence passes, so
+/// local-receipt hits carrying `obj_stat` do not self-invalidate before fencing.
+priv fn emit_receipt_touch_host_objs(
+    host_dir: Option<str>,
+    receipts: Vec<ObjReceipt>,
+    paths: Vec<str>,
+    touch_host: HostTouch,
+) needs { std.os.Libc } {
+    if !(touch_host is .TouchStale) { return }
+    let .Some(hd) = host_dir else { return }
+    let seen = Set.new<str>()
+    let n = if receipts.len() < paths.len() { receipts.len() } else { paths.len() }
+    for i in 0..n {
+        let name = receipts[i].obj_name
+        if paths[i] != "$hd/$name" { continue }
+        if !seen.insert(name.clone()) { continue }
+        emit_touch_host_hit(paths[i])
+    }
+}
+
+/// Best-effort throttled `mtime` refresh for a shared host-cache (`objs/`) entry on a `.ReadWrite`
+/// hit, keeping active entries ahead of LRU eviction without rewriting metadata on every build.
+/// Skips symlinks, non-regular files, shared inodes (`nlink != 1`), and (on POSIX) files not owned
+/// by the effective UID or carrying group/other write bits. Never call on sealed `dev-provider` or
+/// `dev-x64/provider` entries.
+priv fn emit_touch_host_hit(path: str) needs { std.os.Libc } {
+    if std.os.target() is .Wasm { return }
+    let .Some((fd, st, _)) = emit_open_regular_file(path) else { return }
+    defer std.os.close_quiet(move fd)
+    if !emit_host_blob_stat_ok(st) { return }
+    let mtime_ns: i64 = std.sys.stat_meta(st).modified.ns
+    let now_ns: i64 = std.rt.wall_ns()
+    if !emit_host_mtime_touch_due(mtime_ns, now_ns) { return }
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.set_times_fd(fd, .Omit, .Now) ?? ()
+    }
+}
+
+/// Whether `path` is a non-empty, `O_NOFOLLOW`, unshared, owner-private regular host-cache blob of
+/// at most `max_bytes`.
+priv fn emit_host_blob_ok(path: str, max_bytes: u64) -> bool needs { std.os.Libc } {
+    let .Some((fd, st, len)) = emit_open_regular_file(path) else { return false }
+    defer std.os.close_quiet(move fd)
+    len > 0u64 && len <= max_bytes && emit_host_blob_stat_ok(st)
+}
+
+/// Whether `path` is a valid shared host-cache object (`1..=EMIT_MAX_OBJ_BYTES`, `nlink == 1`,
+/// POSIX owner-owned without group/other write bits).
+priv fn emit_host_obj_ok(path: str) -> bool needs { std.os.Libc } {
+    emit_host_blob_ok(path, EMIT_MAX_OBJ_BYTES)
+}
+
+/// Whether `path` is a valid shared host-cache object of exact byte length `want_len`.
+priv fn emit_host_obj_len_ok(path: str, want_len: u64) -> bool needs { std.os.Libc } {
+    if want_len == 0u64 || want_len > EMIT_MAX_OBJ_BYTES { return false }
+    let .Some((fd, st, len)) = emit_open_regular_file(path) else { return false }
+    defer std.os.close_quiet(move fd)
+    len == want_len && emit_host_blob_stat_ok(st)
+}
+
+/// Read a shared host-cache object in one `O_NOFOLLOW` open after checking
+/// [[emit_host_blob_stat_ok]] and `1..=EMIT_MAX_OBJ_BYTES`.
+priv fn emit_read_host_obj(path: str) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let .Some((fd, st, len)) = emit_open_regular_file(path) else { return .None }
+    let raw_fd = fd.raw
+    defer std.os.close_quiet(move fd)
+    if len == 0u64 || len > EMIT_MAX_OBJ_BYTES || !emit_host_blob_stat_ok(st) { return .None }
+    emit_read_fd_exact(raw_fd, len)
+}
+
+/// Read a shared host-cache object in one `O_NOFOLLOW` open only when its length equals
+/// `want_len`, it passes [[emit_host_blob_stat_ok]], and it is already read-only
+/// (`EMIT_HOST_BLOB_MODE` on POSIX, no write bits on Windows) so a writable existing entry is
+/// still replaced at read-only mode.
+priv fn emit_read_host_obj_matching_len(path: str, want_len: u64) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if want_len == 0u64 || want_len > EMIT_MAX_OBJ_BYTES { return .None }
+    let .Some((fd, st, len)) = emit_open_regular_file(path) else { return .None }
+    let raw_fd = fd.raw
+    defer std.os.close_quiet(move fd)
+    if len != want_len || !emit_host_blob_stat_ok(st) { return .None }
+    if std.os.target() is .Windows {
+        if (std.sys.stat_mode(st) & 0o222u16) != 0u16 { return .None }
+    } else if !(std.os.target() is .Wasm)
+        && (std.sys.stat_mode(st).to_u32() & 0o7777u32) != EMIT_HOST_BLOB_MODE {
+        return .None
+    }
+    emit_read_fd_exact(raw_fd, len)
+}
+
+/// Whether `dir` is a usable writable cache directory (gates `.ReadWrite` `mtime` refresh so
+/// owner-owned entries inside an unwritable directory are left untouched).
+priv fn emit_host_dir_writable(dir: str) -> bool needs { std.os.Libc } {
+    blood.drive_core.is_cache_dir_usable(dir, [], .ReadWrite)
+}
+
+/// Ensure `dir` exists as a real, usable, owner-private writable host-cache directory.
+priv fn emit_host_pub_dir_ready(dir: str) -> bool needs { std.os.Libc } {
+    (try blood.drive_core.ensure_cache_dir(dir)).is_ok() && emit_receipt_ensure_real_dir_ok(dir)
+}
+
+/// Whether a failed host-cache replace may accept an existing byte-identical host object.
+@derive(Copy, std.Eq)
+priv enum HostReplace { KeepIdentical, ForceReplace }
+
+/// Destination policy for [[emit_write_objs_par]] and [[emit_write_obj_job]].
+@derive(Copy, std.Eq)
+priv enum HostObjWrite { LocalOnly, Host { replace: HostReplace } }
+
+/// Whether shared host-cache hits refresh stale `mtime` stamps.
+@derive(Copy, std.Eq)
+priv enum HostTouch { Skip, TouchStale }
+
+/// Attempt to atomically direct-publish in-memory `bytes` to `dst` at `EMIT_HOST_BLOB_MODE`.
+/// Under `.KeepIdentical`, leaves an existing valid read-only byte-identical host object in place
+/// without replacing its inode or `mtime`. On replace failure (for example a Windows sharing
+/// violation), accepts an existing host object only when `replace` is `.KeepIdentical` and its
+/// bytes are identical to `bytes`; otherwise returns `(false, .None)` so the caller falls back to
+/// `objs_dir`.
+priv fn emit_try_write_host_obj(
+    dst: str,
+    bytes: [u8],
+    replace: HostReplace,
+) -> (bool, Option<blood.Hash>) needs { std.os.Libc } {
+    if bytes.len == 0u64 || bytes.len > EMIT_MAX_OBJ_BYTES { return (false, .None) }
+    if replace is .KeepIdentical
+        && emit_read_host_obj_matching_len(dst, bytes.len) is .Some(cur)
+        && cur.view_of() == bytes {
+        return (true, .Some(emit_obj_cas_digest(bytes)))
+    }
+    if emit_replace_file_mode(dst, bytes, EMIT_HOST_BLOB_MODE) == 0 {
+        return (true, .Some(emit_obj_cas_digest(bytes)))
+    }
+    if replace is .KeepIdentical
+        && emit_read_host_obj(dst) is .Some(existing)
+        && existing.view_of() == bytes {
+        return (true, .Some(emit_obj_cas_digest(bytes)))
+    }
+    (false, .None)
+}
+
+/// Restore `EMIT_LOCAL_BLOB_MODE` on a staged `tmp_o` after a failed host rename so the caller can
+/// unlink it (including on Windows) or rename it into `objs_dir` as an owner-writable local object.
+priv fn emit_restore_local_blob_mode(path: str) needs { std.os.Libc } {
+    if std.os.target() is .Wasm { return }
+    let .Some((fd, _, _)) = emit_open_regular_file(path) else { return }
+    defer std.os.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), EMIT_LOCAL_BLOB_MODE) ?? ()
+}
+
+/// Finish [[emit_promote_host_tmp_obj]] after `std.os.rename(tmp_o, cached)` failed with `ren_err`:
+/// copies via [[emit_try_write_host_obj]] on `EXDEV`, or accepts a byte-identical existing host
+/// object under `.KeepIdentical`. Always restores `EMIT_LOCAL_BLOB_MODE` before unlinking `tmp_o`
+/// (on success) or leaving it intact for the caller's `objs_dir` rename (on failure).
+priv fn emit_promote_host_tmp_after_rename_err(
+    tmp_o: str,
+    cached: str,
+    replace: HostReplace,
+    ren_err: i32,
+) -> bool needs { std.os.Libc } {
+    let promoted = if ren_err == std.os.EXDEV {
+        emit_read_host_obj(tmp_o) is .Some(src_b)
+            && emit_try_write_host_obj(cached, src_b.view_of(), replace).0
+    } else {
+        replace is .KeepIdentical
+            && emit_read_host_obj(tmp_o) is .Some(src_b)
+            && emit_read_host_obj(cached) is .Some(dst_b)
+            && src_b.view_of() == dst_b.view_of()
+    }
+    emit_restore_local_blob_mode(tmp_o)
+    if promoted { std.os.unlink_quiet(tmp_o) }
+    promoted
+}
+
+/// Promote a `clang`-written `tmp_o` staged inside `objs_dir` to `cached` at `EMIT_HOST_BLOB_MODE`
+/// (`nlink == 1`). Checks ownership before `fchmod` so a permissive umask is tightened rather than
+/// rejected. Uses a same-filesystem `rename`, falling back to [[emit_try_write_host_obj]] on
+/// `EXDEV`. On other rename failures, accepts an existing byte-identical host object when `replace`
+/// is `.KeepIdentical` (unlinking `tmp_o`); otherwise restores `EMIT_LOCAL_BLOB_MODE` on `tmp_o`
+/// and returns `false` so the caller can rename `tmp_o` into `objs_dir`.
+priv fn emit_promote_host_tmp_obj(
+    tmp_o: str,
+    cached: str,
+    replace: HostReplace,
+) -> bool needs { std.os.Libc } {
+    let .Some((fd, st, len)) = emit_open_regular_file(tmp_o) else { return false }
+    let ok_stat = len > 0u64 && len <= EMIT_MAX_OBJ_BYTES && std.sys.stat_nlink(st) == 1u64
+        && (std.os.target() is .Windows | .Wasm
+            || (std.os.current_euid() is .Some(euid) && std.sys.stat_uid(st) == euid))
+    if !ok_stat {
+        std.os.close_quiet(move fd)
+        return false
+    }
+    if replace is .KeepIdentical
+        && tmp_o != cached
+        && emit_read_host_obj_matching_len(cached, len) is .Some(dst_b)
+        && emit_read_fd_exact(fd.borrow().raw_fd(), len) is .Some(src_b)
+        && src_b.view_of() == dst_b.view_of() {
+        std.os.close_quiet(move fd)
+        emit_restore_local_blob_mode(tmp_o)
+        std.os.unlink_quiet(tmp_o)
+        return true
+    }
+    if !(std.os.target() is .Wasm) {
+        if (try std.os.fchmod(fd.borrow().raw_fd(), EMIT_HOST_BLOB_MODE)) is .Err(_) {
+            std.os.close_quiet(move fd)
+            return false
+        }
+    }
+    if (try std.os.close(move fd)) is .Err(_) {
+        emit_restore_local_blob_mode(tmp_o)
+        return false
+    }
+    let ren_err: i32 = try { std.os.rename(tmp_o, cached)?; 0 } catch {
+        std.os.Errno { code } => code
+    }
+    if ren_err == 0 { return true }
+    emit_promote_host_tmp_after_rename_err(tmp_o, cached, replace, ren_err)
+}
+
+/// Result of writing one in-memory compiled object via [[emit_write_objs_par]].
+@derive(Copy)
+priv struct EmitObjWrite {
+    priv digest: Option<blood.Hash> = .None
+    priv in_host: bool = false
+}
+
+/// Atomically writes in-memory object `bytes` to `dst` once (zero `.o.tmp` re-read; safe under
+/// concurrent multi-process builds via `replace_file` and Windows rename backoff).
+/// Returns `Some(obj_cas_digest)` hashed directly from in-RAM `bytes` when our write landed
+/// (`err == 0` and valid object size), avoiding reopening/rereading `.o` from NTFS during seal;
+/// returns `None` when another writer already won so sealing re-hashes the winning on-disk file.
+priv fn emit_write_obj_bytes(dst: str, bytes: [u8]) -> Option<blood.Hash> needs { std.os.Libc } fails { EmitFault } {
+    let err: i32 = try { std.os.replace_file(dst, bytes, std.os.Durability.RenameOnly)?; 0 } catch {
+        std.os.Errno { code } => code
+    }
+    if err == 0 {
+        if bytes.len > 0u64 && bytes.len <= EMIT_MAX_OBJ_BYTES {
+            return Option.Some { value: emit_obj_cas_digest(bytes) }
+        }
+        return Option.None
+    }
+    if !emit_obj_present(dst)? { fail EmitFault.Io { op: .Replace, code: err, path: dst.clone() } }
+    Option.None
+}
+
+/// Output of [[emit_obj_io_par]]: either direct `ix`-order results (single-worker path) or
+/// LPT-partitioned per-span results alongside `spans_len` for caller-owned scatter validation.
+priv enum EmitObjIoParts<R, S> {
+    Single { rows: Vec<R> }
+    Split { spans_len: u64, parts: Vec<S> }
+}
+
+/// Dispatches `ix` across `PoolTasks`: with one worker maps `on_one` directly over each job index
+/// in `ix`; with more than one worker partitions `ix` largest object first (`partition_weighted`)
+/// and maps `on_chunk` over each worker's positions `k` into `ix`.
+priv fn emit_obj_io_par<R: std.Portable, S: std.Portable>(
+    raw: Vec<LlvmEmitResult>,
+    slot_of_job: Vec<u64>,
+    ix: Vec<u64>,
+    on_one: |u64| -> R from {},
+    on_chunk: |Vec<u64>| -> S from {},
+) -> EmitObjIoParts<R, S> {
+    let w_n: u64 = emit_obj_io_workers(ix.len())
+    if w_n <= 1u64 {
+        return EmitObjIoParts.Single {
+            rows: provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(ix.view_of(), on_one) },
+        }
+    }
+    let (order, spans) = partition_weighted(emit_obj_io_weights(ix, raw, slot_of_job), w_n)
+    let chunks: Vec<Vec<u64>> = [[order[pos] for pos: u64 in span.start.to_u64()..span.end.to_u64()] for span in spans]
+    EmitObjIoParts.Split {
+        spans_len: spans.len(),
+        parts: provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(chunks.view_of(), on_chunk) },
+    }
+}
+
+/// Writes each job's in-memory object across `PoolTasks`, answered in `jobs` order (`raw` is in
+/// LPT slot order, `slot_of_job` maps back). With more than one worker the jobs are dealt largest
+/// object first to the least-loaded worker (`partition_weighted`), so a multi-MB write and hash
+/// starts early instead of trailing a contiguous slice. Every job owns a distinct `obj`
+/// (`CcStage.seen`), so no two workers ever write one name; a job whose compile failed writes nothing.
+priv fn emit_write_objs_par(
+    jobs: Vec<CcJob>,
+    raw: Vec<LlvmEmitResult>,
+    slot_of_job: Vec<u64>,
+    host_write: HostObjWrite = .LocalOnly,
+) -> Vec<std.Result<EmitObjWrite, EmitFault>> needs { std.os.Libc } fails { EmitFault } {
+    let n: u64 = jobs.len()
+    let ix: Vec<u64> = [j for j: u64 in 0..n]
+    let dispatched = emit_obj_io_par(
+        raw, slot_of_job, ix,
+        |j: u64| -> std.Result<EmitObjWrite, EmitFault> {
+            emit_write_obj_job(jobs[j], raw[slot_of_job[j]], host_write)
+        },
+        |chunk: Vec<u64>| -> Vec<(u64, std.Result<EmitObjWrite, EmitFault>)> {
+            [
+                (j, emit_write_obj_job(jobs[j], raw[slot_of_job[j]], host_write))
+                for j in chunk
+            ]
+        },
+    )
+    match move dispatched {
+        .Single { rows } => rows
+        .Split { spans_len, parts } => emit_scatter_write_parts(n, spans_len, move parts)?
+    }
+}
+
+/// Scatters the per-span `(job, result)` answers of `emit_write_objs_par` back into job order
+/// `0..n`. A span count other than `spans_len`, a job index out of range or answered twice, or a
+/// job left unanswered is an emitter fault, never a shorter or reordered answer.
+priv fn emit_scatter_write_parts<T: std.Storable>(
+    n: u64,
+    spans_len: u64,
+    move parts: Vec<Vec<(u64, T)>>,
+) -> Vec<T> fails { EmitFault } {
+    if parts.len() != spans_len {
+        fail EmitFault.BodyGap { item: "emit_write_objs", reason: "parallel object write returned mismatched span count" }
+    }
+    let rows: Vec<Option<T>> = Vec.filled<Option<T>>(n, Option.None)
+    for part in move parts {
+        for entry in move part {
+            let (j, w) = move entry
+            if j >= n {
+                fail EmitFault.BodyGap { item: "emit_write_objs", reason: "parallel object write returned out-of-range job index" }
+            }
+            if rows[j] is Option.Some { .. } {
+                fail EmitFault.BodyGap { item: "emit_write_objs", reason: "parallel object write returned duplicate job result" }
+            }
+            rows[j] = Option.Some(move w)
+        }
+    }
+    let out: Vec<T> = Vec.with_capacity(n)
+    for slot in mut rows {
+        let row = slot.take() ?? fail EmitFault.BodyGap { item: "emit_write_objs", reason: "parallel object write dropped job result" }
+        out.push(move row)
+    }
+    out
+}
+
+/// Write one job's compiled object directly into its host-cache slot when `host_write` is `.Host`
+/// and `job.cached` is set, falling back to `job.obj` on host-write failure. A failed compile
+/// writes nothing.
+priv fn emit_write_obj_job(
+    job: CcJob,
+    res: LlvmEmitResult,
+    host_write: HostObjWrite,
+) -> std.Result<EmitObjWrite, EmitFault> needs { std.os.Libc } {
+    let LlvmEmitResult.Ok { bytes } = res else { return .Ok(EmitObjWrite {}) }
+    if host_write is .Host { replace } && job.cached is .Some(cached) {
+        let (in_host, digest) = emit_try_write_host_obj(cached, bytes.view_of(), replace)
+        if in_host { return .Ok(EmitObjWrite { digest, in_host: true }) }
+    }
+    try {
+        let digest = emit_write_obj_bytes(job.obj, bytes.view_of())?
+        .Ok(EmitObjWrite { digest, in_host: false })
+    } catch {
+        f => .Err(f)
+    }
+}
+
+/// Workers for `n` object writes or cache publishes: the pool's width, capped at
+/// `CHUNK_JOBS_MAX` and at `n`.
+priv fn emit_obj_io_workers(n: u64) -> u64 {
+    if n <= 1u64 { return 1u64 }
+    let w: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+    let w_n: u64 = if w < 1u64 { 1u64 } else if w > CHUNK_JOBS_MAX { CHUNK_JOBS_MAX } else { w }
+    if n < w_n { n } else { w_n }
+}
+
+/// The LPT weight of each job `ix[k]`: its object's size plus a fixed 4 KiB for the file
+/// operations around it, or zero when its compile failed and nothing is written.
+priv fn emit_obj_io_weights(ix: Vec<u64>, raw: Vec<LlvmEmitResult>, slot_of_job: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(ix.len())
+    for k: u64 in 0..ix.len() {
+        out.push(if raw[slot_of_job[ix[k]]] is LlvmEmitResult.Ok { bytes } { bytes.len() + 4096u64 } else { 0u64 })
+    }
+    out
+}
+
+/// Whether an object is there to reuse: a regular, non-empty file. A name that is missing, a
+/// directory, a symlink, or a file a crashed run truncated to nothing is rebuilt, never linked.
+priv fn emit_obj_present(path: str) -> bool needs { std.os.Libc } fails { EmitFault } {
+    emit_regular_file_present(path, true)
+}
+
+priv fn emit_make_dir(path: str) needs { std.os.Libc } fails { EmitFault } {
+    let disk = blood.drive_core.system_disk()
+    try { blood.drive_core.disk_make_dir(mut disk, path)? } catch {
+        blood.drive_core.IoFailed { path: p, code } => fail EmitFault.StoreIo { path: p, code }
+    }
+}
+
+/// `path` and every missing parent: an object directory a fresh database has never held is made
+/// before a receipt build drops its private scratch inside it.
+priv fn emit_make_dir_all(path: str) needs { std.os.Libc } fails { EmitFault } {
+    let disk = blood.drive_core.system_disk()
+    try { blood.drive_core.disk_make_dir_all(mut disk, path)? } catch {
+        blood.drive_core.IoFailed { path: p, code } => fail EmitFault.StoreIo { path: p, code }
+    }
+}
+
+/// Opens an existing real object directory without following a trailing symlink, refusing an empty
+/// path, a symlink, or a non-directory.
+priv fn emit_open_real_dir(path: str) -> std.os.DirFd needs { std.os.Libc } fails { EmitFault } {
+    let clean = emit_trim_slash(path)
+    if clean == "" {
+        fail EmitFault.BodyGap { item: path.clone(), reason: "object directory path is empty" }
+    }
+    let dir: std.os.DirFd = try {
+        std.os.DirFd.open_dir_nofollow(clean)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ELOOP || code == std.os.ENOTDIR {
+                fail EmitFault.BodyGap { item: path.clone(), reason: "object directory is a symlink or not a directory" }
+            }
+            fail EmitFault.StoreIo { path: path.clone(), code }
+        }
+    }
+    let st: std.sys.CStat = try {
+        dir.borrow().fstat()?
+    } catch {
+        std.os.Errno { code } => {
+            std.os.DirFd.close_quiet(move dir)
+            fail EmitFault.StoreIo { path: path.clone(), code }
+        }
+    }
+    if !(std.sys.stat_meta(st).kind is std.sys.FileKind.Dir) {
+        std.os.DirFd.close_quiet(move dir)
+        fail EmitFault.BodyGap { item: path.clone(), reason: "object directory is a symlink or not a directory" }
+    }
+    dir
+}
+
+/// Opens `path` as a real directory, creating it and its missing parents only when it is absent.
+/// A symlink (including a dangling one) or file at `path` is refused before any directory is made,
+/// so a dangling symlink never causes its target to be created.
+priv fn emit_ensure_real_dir(path: str) -> std.os.DirFd needs { std.os.Libc } fails { EmitFault } {
+    try {
+        emit_open_real_dir(path)?
+    } catch {
+        err => {
+            if err is EmitFault.StoreIo { code, .. } && code == std.os.ENOENT {
+                emit_make_dir_all(path)?
+                emit_open_real_dir(path)?
+            } else {
+                fail err
+            }
+        }
+    }
+}
+
+priv fn emit_make_stage_dir(objs_dir: str, pid: i32, seed: u64) -> str needs { std.os.Libc } fails { EmitFault } {
+    for attempt: u64 in 0..64 {
+        let cand = "$objs_dir/tmp-${pid.to_i64()}-${std.u64.wrapping_add(seed, attempt)}"
+        let ok: bool = try {
+            std.os.mkdir(cand, 448u32)?
+            true
+        } catch {
+            std.os.Errno { code } => if code == std.os.EEXIST { false } else { fail EmitFault.Io { op: .Mkdir, code, path: cand } }
+        }
+        if ok { break cand }
+    } else {
+        fail EmitFault.Io { op: .Mkdir, code: std.os.EEXIST, path: "$objs_dir/tmp-${pid.to_i64()}-$seed" }
+    }
+}
+
+priv fn emit_write_exclusive(path: str, text: str) needs { std.os.Libc } fails { EmitFault } {
+    let fd = try { std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 438)? } catch {
+        std.os.Errno { code } => fail EmitFault.Io { op: .Open, code, path: path.clone() }
+    }
+    let write_err: Option<i32> = try { std.os.write_all(fd, text)?; Option<i32>.None } catch {
+        std.os.Errno { code } => Option<i32>.Some { value: code }
+    }
+    match write_err {
+        Option.Some { value: code } => { std.os.close_quiet(move fd); std.os.unlink_quiet(path); fail EmitFault.Io { op: .Write, code, path: path.clone() } }
+        Option.None => try { std.os.close(move fd)? } catch {
+            std.os.Errno { code } => { std.os.unlink_quiet(path); fail EmitFault.Io { op: .Close, code, path: path.clone() } }
+        }
+    }
+}
+
+priv fn emit_unlink_all(paths: Vec<str>) needs { std.os.Libc } {
+    for p in paths { std.os.unlink_quiet(p) }
+}
+
+priv fn emit_unlink_remaining_ll(jobs: Vec<CcJob>, order: Vec<u64>, from: u64) needs { std.os.Libc } {
+    for i: u64 in from..order.len() { std.os.unlink_quiet(jobs[order[i]].ll) }
+}

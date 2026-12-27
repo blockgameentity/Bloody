@@ -1,0 +1,529 @@
+/// Streaming DEFLATE block execution (`step_compressed*`, `run`, `run_src`).
+namespace std.compress.gzip
+
+/// Why a run of literals and matches stopped.
+@derive(Copy)
+priv enum Step {
+    /// The block's end-of-block symbol: the caller resumes at the next block header.
+    BlockEnd,
+    /// The staged feed no longer holds a whole unit; more input is needed.
+    NeedInput,
+    /// EMIT_HIGH bytes are pending, so the window must be handed to the caller first.
+    WindowFull,
+}
+
+/// Out-of-line SIMD doubling wild copy for `1 <= dist <= 31` when `dst` holds at least
+/// `FAST_SLACK` bytes past `pos`. All bounds are discharged once at entry via `.len()`.
+@cold
+@overflow(wrap)
+priv fn copy_repeat_wild(mut dst: [u8], pos: u64, dist: u64, length: u64) {
+    let dlen = dst.len()
+    if dlen < 328u64 || dlen > (1u64 << 60) || dist == 0u64 || dist > pos || length > 258u64 || pos > dlen - 328u64 {
+        return
+    }
+    let end = pos + length
+    let src = pos - dist
+    let at = pos
+    if dist == 1u64 {
+        let lane = std.simd.u8x32.splat(dst[src])
+        while at < end {
+            std.simd.u8x32.store(lane, mut dst, at)
+            std.simd.u8x32.store(lane, mut dst, at + 32u64)
+            at += 64u64
+        }
+        return
+    }
+    let step = dist
+    while step <= 16u64 && at < end {
+        std.simd.u8x32.store(std.simd.u8x32.load(dst, src), mut dst, at)
+        at += step
+        step += step
+    }
+    if at < end {
+        let lane = std.simd.u8x32.load(dst, src)
+        while at < end {
+            std.simd.u8x32.store(lane, mut dst, at)
+            at += step
+        }
+    }
+}
+
+/// Steady-state slack-guarded inflate loop operating on `dst` sliced from the current member's
+/// history start through `out_safe + FAST_SLACK` and packed `u32` Huffman tables (10-bit root).
+/// Uses `.len()` and inline `640u64` so `dst_safe = dlen - 640u64` lets `prove` discharge every hot
+/// load/store bounds check. Carries the next root lookup across the refill (reloading only when
+/// fewer than `lit_root` bits remained) and unrolls up to 4 root literals or `lit -> root match`
+/// per refill. Returns `0` at `in_safe`/`dst_safe`, `1` on EOB, or `2` on corrupt input.
+@inline(never)
+@overflow(wrap)
+priv fn step_compressed_fast(
+    input: [u8], mut bits: Bits, lit_table: [u32], lit_root: u64,
+    dist_table: [u32], dist_root: u64,
+    mut pos: u64, mut dst: [u8],
+) -> u8 {
+    let in_len = input.len()
+    let dlen = dst.len()
+    if in_len < 8u64 || in_len > (1u64 << 60) || dlen < 640u64 || dlen > (1u64 << 60) { return 0u8 }
+    if lit_root == 0u64 || lit_root > ROOT_BITS || dist_root == 0u64 || dist_root > ROOT_BITS { return 0u8 }
+    let lit_mask = (1u64 << lit_root) - 1u64
+    let dist_mask = (1u64 << dist_root) - 1u64
+    let lit_len = lit_table.len()
+    let dist_len = dist_table.len()
+    if lit_mask >= lit_len || dist_mask >= dist_len { return 0u8 }
+    let in_safe = in_len - 8u64
+    let dst_safe = dlen - 640u64
+    let at = bits.at
+    let buf = bits.buffer
+    let cnt = bits.count & 63u64
+    let p = pos
+    if p > dst_safe || at > in_safe { return 0u8 }
+    let next_e = lit_table[buf & lit_mask].to_u64()
+    let status = 0u8
+    while p <= dst_safe && at <= in_safe {
+        let prev_cnt = cnt
+        buf |= std.bytes.load_u64_le(input, at) << (cnt & 63u64)
+        at += (63u64 ^ (cnt & 63u64)) >> 3u64
+        cnt |= 56u64
+        let e = if prev_cnt < lit_root { lit_table[buf & lit_mask].to_u64() } else { next_e }
+        if e >= 0x8000_0000u64 {
+            dst[p] = (e >> 16u64).to_u8()
+            let n1 = e & 15u64; buf >>= n1; cnt -= n1
+            let e2 = lit_table[buf & lit_mask].to_u64()
+            if e2 >= 0x8000_0000u64 {
+                dst[p + 1u64] = (e2 >> 16u64).to_u8()
+                let n2 = e2 & 15u64; buf >>= n2; cnt -= n2
+                let e3 = lit_table[buf & lit_mask].to_u64()
+                if e3 >= 0x8000_0000u64 {
+                    dst[p + 2u64] = (e3 >> 16u64).to_u8()
+                    let n3 = e3 & 15u64; buf >>= n3; cnt -= n3
+                    let e4 = lit_table[buf & lit_mask].to_u64()
+                    if e4 >= 0x8000_0000u64 {
+                        dst[p + 3u64] = (e4 >> 16u64).to_u8()
+                        let n4 = e4 & 15u64; buf >>= n4; cnt -= n4
+                        p += 4u64
+                        next_e = lit_table[buf & lit_mask].to_u64()
+                    } else {
+                        p += 3u64
+                        next_e = e4
+                    }
+                } else {
+                    p += 2u64
+                    next_e = e3
+                }
+                continue
+            }
+            p += 1u64
+            if e2 >= 0x4000_0000u64 {
+                next_e = e2
+                continue
+            }
+            e = e2 // cnt >= 56 - 10 = 46 >= 10 + 5 + 15 + 13 = 43
+        } else if e >= 0x4000_0000u64 {
+            if e >= 0x6000_0000u64 {
+                let sub_idx = ((e >> 8u64) & 0xffffu64) + ((buf >> lit_root) & ((1u64 << (e & 15u64)) - 1u64))
+                if sub_idx >= lit_len { status = 2u8; break }
+                e = lit_table[sub_idx].to_u64()
+                if e >= 0x8000_0000u64 {
+                    dst[p] = (e >> 16u64).to_u8()
+                    p += 1u64
+                    let n = e & 15u64
+                    buf >>= n
+                    cnt -= n
+                    next_e = lit_table[buf & lit_mask].to_u64()
+                    continue
+                }
+            }
+            if e >= 0x4000_0000u64 {
+                let n = e & 15u64
+                if e >= 0x5000_0000u64 || n == 0u64 { status = 2u8; break }
+                buf >>= n; cnt -= n; status = 1u8; break
+            }
+        }
+        let ltot = (e >> 8u64) & 31u64
+        let length = ((e >> 16u64) + ((buf >> (e & 15u64)) & ((1u64 << ((e >> 4u64) & 15u64)) - 1u64))) & 511u64
+        buf >>= ltot
+        let de = dist_table[buf & dist_mask].to_u64()
+        if de >= 0x8000_0000u64 {
+            let sub_ex = de & 15u64
+            if sub_ex == 0u64 { status = 2u8; break }
+            let sub_idx = ((de >> 8u64) & 0xffffu64) + ((buf >> dist_root) & ((1u64 << sub_ex) - 1u64))
+            if sub_idx >= dist_len { status = 2u8; break }
+            de = dist_table[sub_idx].to_u64()
+            if de >= 0x8000_0000u64 { status = 2u8; break }
+        }
+        let dtot = (de >> 8u64) & 31u64
+        let dist = (de >> 16u64) + ((buf >> (de & 15u64)) & ((1u64 << ((de >> 4u64) & 15u64)) - 1u64))
+        buf >>= dtot
+        cnt -= ltot + dtot
+        if dist == 0u64 || dist > p { status = 2u8; break }
+        next_e = lit_table[buf & lit_mask].to_u64()
+        if dist >= 32u64 {
+            let src_at = p - dist
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, src_at), mut dst, p)
+            if length > 32u64 {
+                let dst_at = p + 32u64
+                let sa = src_at + 32u64
+                let mend = p + length
+                while dst_at < mend && sa < mend {
+                    std.simd.u8x32.store(std.simd.u8x32.load(dst, sa), mut dst, dst_at)
+                    std.simd.u8x32.store(std.simd.u8x32.load(dst, sa + 32u64), mut dst, dst_at + 32u64)
+                    sa += 64u64; dst_at += 64u64
+                }
+            }
+        } else {
+            copy_repeat_wild(mut dst[0u64..dlen], p, dist, length)
+        }
+        p += length
+    }
+    if cnt < 64u64 { buf &= (1u64 << cnt) - 1u64 }
+    bits = Bits { at, buffer: buf, count: cnt }
+    pos = p
+    status
+}
+
+/// Decodes literals and matches until the block ends, the window needs handing over, or the
+/// input runs out. Runs `step_compressed_fast` while `>= 8` unread bytes and `> 262` bytes of
+/// `max_out` headroom remain, then falls through to the exact canonical tail walker.
+priv fn step_compressed(mut d: Decoder, ext: [u8], use_ext: bool, fixed: bool) -> Step fails { Error } {
+    if d.win_ring { linearize_win(mut d) }
+    if d.emitted > WINDOW && d.win.len() >= EMIT_HIGH { compact_keep(mut d) }
+    let input: [u8] = if use_ext { ext } else { d.feed.view_of() }
+    let in_len: u64 = input.len
+    let bits: Bits = d.bits
+    let lit_table: [u32] = if fixed { FIXED_LIT_TABLE } else { d.lit.table.slice(0, d.lit.table.len()) }
+    let lit_root: u64 = if fixed { 9u64 } else { d.lit.root_bits }
+    let dist_table: [u32] = if fixed { FIXED_DIST_TABLE } else { d.dist.table.slice(0, d.dist.table.len()) }
+    let dist_root: u64 = if fixed { 5u64 } else { d.dist.root_bits }
+
+    while in_len >= 8u64 && bits.at <= in_len - 8u64 {
+        let pos0: u64 = d.win.len()
+        let emit_cap: u64 = d.emitted + EMIT_HIGH
+        if pos0 + 6u64 >= emit_cap { break }
+        let rem_max: u64 = if d.opts.max_out >= d.total { d.opts.max_out - d.total } else { 0u64 }
+        if rem_max <= 266u64 { break }
+        let avail_out: u64 = std.num.min<u64>(emit_cap - 6u64 - pos0, rem_max - 266u64)
+        let rem_in: u64 = in_len - bits.at
+        let est_span: u64 = std.num.min<u64>(avail_out, if rem_in > 4_096u64 { EMIT_HIGH } else { rem_in * 16u64 + 1_024u64 })
+        let full_cap: u64 = pos0 + avail_out + FAST_SLACK
+        let want_cap: u64 = pos0 + est_span + FAST_SLACK
+        if d.win_cap < want_cap { d.win_cap = want_cap }
+        gzip_grow_u8(mut d.win, pos0, std.num.min<u64>(full_cap, d.win_cap))
+        let cur_cap: u64 = d.win.len()
+        let out_safe: u64 = std.num.min<u64>(pos0 + avail_out, cur_cap - FAST_SLACK)
+        let hist_slack = if pos0 > d.member_out { pos0 - d.member_out } else { 0u64 }
+        let rel_pos = pos0 - hist_slack
+        let dst = d.win.slice_u8_mut(hist_slack, out_safe + FAST_SLACK)
+        let st = step_compressed_fast(input, mut bits, lit_table, lit_root, dist_table, dist_root, mut rel_pos, mut dst)
+        let pos = hist_slack + rel_pos
+        d.win.truncate(pos)
+        let wrote: u64 = pos - pos0
+        d.total += wrote; d.member_out += wrote
+        if st == 1u8 { d.bits = bits; finish_block(mut d); return Step.BlockEnd }
+        if st == 2u8 { d.bits = bits; fail Error.Corrupt }
+        if bits.at > in_len - 8u64 || pos >= pos0 + avail_out || d.win_cap >= full_cap { break }
+        d.win_cap = std.num.min<u64>(full_cap, d.win_cap * 2u64)
+    }
+
+    while true {
+        if pending(d) >= EMIT_HIGH { d.bits = bits; return Step.WindowFull }
+        let saved: Bits = bits
+        let tail_sym: Option<u16> = if fixed { fixed_lit_slow(input, mut bits) } else { hdecode_slow(input, mut bits, d.lit)? }
+        let .Some(s) = tail_sym else {
+            d.bits = saved
+            return .NeedInput
+        }
+        let symbol: u64 = s.to_u64()
+        if symbol < 256 {
+            if !room(d, 1) { d.bits = bits; fail Error.OutputTooLarge }
+            d.win.push(symbol.to_u8()); d.total += 1; d.member_out += 1; continue
+        }
+        if symbol == 256 { d.bits = bits; finish_block(mut d); return Step.BlockEnd }
+        if symbol > 285 { d.bits = bits; fail Error.Corrupt }
+        let li: u64 = symbol - 257
+        let .Some(length_extra) = take_bits(input, mut bits, std.compress.deflate.LENGTH_EXTRA[li].to_u64()) else {
+            d.bits = saved
+            return .NeedInput
+        }
+        let length: u64 = std.compress.deflate.LENGTH_BASE[li].to_u64() + length_extra
+        let tail_dist: Option<u16> = if fixed { fixed_dist_slow(input, mut bits) } else { hdecode_slow(input, mut bits, d.dist)? }
+        let .Some(ds) = tail_dist else {
+            d.bits = saved
+            return .NeedInput
+        }
+        let dsym: u64 = ds.to_u64()
+        if dsym > 29 { d.bits = bits; fail Error.Corrupt }
+        let .Some(dist_extra) = take_bits(input, mut bits, std.compress.deflate.DIST_EXTRA[dsym].to_u64()) else {
+            d.bits = saved
+            return .NeedInput
+        }
+        let distance: u64 = std.compress.deflate.DIST_BASE[dsym].to_u64() + dist_extra
+        if distance > d.member_out || distance > d.win.len() || distance > WINDOW { d.bits = bits; fail Error.Corrupt }
+        if !room(d, length) { d.bits = bits; fail Error.OutputTooLarge }
+        append_match(mut d, distance, length)
+    }
+    d.bits = bits
+    Step.BlockEnd
+}
+
+@inline
+priv fn run(mut d: Decoder, eof: bool) -> bool fails { Error } {
+    run_src(mut d, b"", false, eof)?
+}
+
+/// The resumable stream machine, reading either from `ext` directly (when `use_ext` is true and
+/// `d.feed` is empty) or from `d.feed`. Returns true when it needs more input (or EOF is done),
+/// false when the window must be drained first.
+priv fn run_src(mut d: Decoder, ext: [u8], use_ext: bool, eof: bool) -> bool fails { Error } {
+    let in_len: u64 = if use_ext { ext.len } else { d.feed.len() }
+    while true {
+        if d.phase is .Magic {
+            if d.have == 0 && d.bits.count == 0 {
+                let input: [u8] = if use_ext { ext } else { d.feed.view_of() }
+                let at0: u64 = d.bits.at
+                if d.seen_any {
+                    while at0 < in_len && input[at0] == 0u8 { at0 += 1u64 }
+                    d.bits.at = at0; d.hcrc = 0u32
+                }
+                if in_len - at0 >= 10u64 {
+                    let pfx: u32 = std.bytes.load_u32_le(input, at0)
+                    if pfx == HEADER_MAGIC_PLAIN { d.bits.at = at0 + 10u64; begin_member(mut d); continue }
+                    if (pfx & 0xe0ff_ffffu32) == HEADER_MAGIC_PLAIN {
+                        let hdr_res: Result<u64, Error> = try { .Ok(member_body_at(input, at0)?) } catch { e => .Err(e) }
+                        match hdr_res {
+                            .Ok(body) => { d.bits.at = body; begin_member(mut d); continue },
+                            .Err(.Truncated) => (),
+                            .Err(e) => fail e,
+                        }
+                    }
+                }
+            }
+            let input: [u8] = if use_ext { ext } else { d.feed.view_of() }
+            if d.have == 0 {
+                let b: u64 = match take_bits(input, mut d.bits, 8) { .Some(v) => v, .None => return true }
+                if b == 0 && d.seen_any { d.hcrc = 0 }
+                else { if b != 0x1f { fail Error.BadMagic }; d.have = 1; d.hcrc = header_crc(0, b.to_u8()) }
+            } else {
+                let b: u64 = match take_bits(input, mut d.bits, 8) { .Some(v) => v, .None => return true }
+                if b != 0x8b { fail Error.BadMagic }
+                d.hcrc = header_crc(d.hcrc, b.to_u8()); d.have = 0; d.phase = .Method
+            }
+        } else if d.phase is .Method {
+            let b: u64 = match take_bits(if use_ext { ext } else { d.feed.view_of() }, mut d.bits, 8) { .Some(v) => v, .None => return true }
+            d.hcrc = header_crc(d.hcrc, b.to_u8())
+            if b != 8 { fail Error.Corrupt }
+            d.phase = .Flags
+        } else if d.phase is .Flags {
+            let b: u64 = match take_bits(if use_ext { ext } else { d.feed.view_of() }, mut d.bits, 8) { .Some(v) => v, .None => return true }
+            if (b & 0xe0) != 0 { fail Error.Corrupt }
+            if (b & 0x02) != 0 { d.hcrc = header_crc(d.hcrc, b.to_u8()) }
+            d.flags = b; d.have = 0; d.phase = .Mtime
+        } else if d.phase is .Mtime {
+            let need_crc: bool = (d.flags & 0x02) != 0
+            while d.have < 4 {
+                let b: u64 = match take_bits(if use_ext { ext } else { d.feed.view_of() }, mut d.bits, 8) { .Some(v) => v, .None => return true }
+                if need_crc { d.hcrc = header_crc(d.hcrc, b.to_u8()) }
+                d.have += 1
+            }
+            d.have = 0; d.phase = .Xfl
+        } else if d.phase is .Xfl {
+            let b: u64 = match take_bits(if use_ext { ext } else { d.feed.view_of() }, mut d.bits, 8) { .Some(v) => v, .None => return true }
+            if (d.flags & 0x02) != 0 { d.hcrc = header_crc(d.hcrc, b.to_u8()) }
+            d.phase = .Os
+        } else if d.phase is .Os {
+            let b: u64 = match take_bits(if use_ext { ext } else { d.feed.view_of() }, mut d.bits, 8) { .Some(v) => v, .None => return true }
+            if (d.flags & 0x02) != 0 { d.hcrc = header_crc(d.hcrc, b.to_u8()) }
+            header_dispatch(mut d)
+        } else if d.phase is .ExtraLen {
+            let input: [u8] = if use_ext { ext } else { d.feed.view_of() }
+            let need_crc: bool = (d.flags & 0x02) != 0
+            if d.have == 0 && d.bits.count == 0 && in_len - d.bits.at >= 2u64 {
+                let at0: u64 = d.bits.at
+                let xlen: u64 = std.bytes.load_u16_le(input, at0).to_u64()
+                if need_crc { d.hcrc = std.hash.crc32_from(d.hcrc, input[at0..at0 + 2u64]) }
+                d.bits.at = at0 + 2u64; d.extra_rem = xlen
+                if xlen == 0 { header_after_extra(mut d) } else { d.phase = .Extra }
+                continue
+            }
+            while d.have < 2 {
+                let b: u64 = match take_bits(input, mut d.bits, 8) { .Some(v) => v, .None => return true }
+                if need_crc { d.hcrc = header_crc(d.hcrc, b.to_u8()) }
+                d.part |= b << (d.have * 8); d.have += 1
+            }
+            d.extra_rem = d.part; d.part = 0; d.have = 0
+            if d.extra_rem == 0 { header_after_extra(mut d) } else { d.phase = .Extra }
+        } else if d.phase is .Extra {
+            let need_crc: bool = (d.flags & 0x02) != 0
+            while d.bits.count >= 8 && d.extra_rem > 0 {
+                let b: u8 = (d.bits.buffer & 0xff).to_u8(); drop_bits(mut d.bits, 8)
+                if need_crc { d.hcrc = header_crc(d.hcrc, b) }
+                d.extra_rem -= 1
+            }
+            if d.extra_rem > 0 {
+                if d.bits.at >= in_len { return true }
+                let n: u64 = std.num.min<u64>(d.extra_rem, in_len - d.bits.at)
+                if need_crc {
+                    let input: [u8] = if use_ext { ext } else { d.feed.view_of() }
+                    d.hcrc = std.hash.crc32_from(d.hcrc, input[d.bits.at..d.bits.at + n])
+                }
+                d.bits.at += n; d.extra_rem -= n
+                if d.extra_rem > 0 { return true }
+            }
+            header_after_extra(mut d)
+        } else if d.phase is .Name || d.phase is .Comment {
+            let need_crc: bool = (d.flags & 0x02) != 0
+            let is_name: bool = d.phase is .Name
+            let done: bool = false
+            while d.bits.count >= 8 {
+                let b: u8 = (d.bits.buffer & 0xff).to_u8(); drop_bits(mut d.bits, 8)
+                if need_crc { d.hcrc = header_crc(d.hcrc, b) }
+                if b == 0u8 { done = true; break }
+            }
+            if !done {
+                if d.bits.at >= in_len { return true }
+                let input: [u8] = if use_ext { ext } else { d.feed.view_of() }
+                let at0: u64 = d.bits.at
+                let end: u64 = std.bytes.find_byte(input, at0, in_len, 0u8)
+                let stop: u64 = if end == in_len { in_len } else { end + 1u64 }
+                if need_crc { d.hcrc = std.hash.crc32_from(d.hcrc, input[at0..stop]) }
+                d.bits.at = stop
+                if end == in_len { return true }
+            }
+            if is_name { header_after_name(mut d) } else { header_after_comment(mut d) }
+        } else if d.phase is .HeaderCrc {
+            let input: [u8] = if use_ext { ext } else { d.feed.view_of() }
+            if d.have == 0 && d.bits.count == 0 && in_len - d.bits.at >= 2u64 {
+                let want: u64 = std.bytes.load_u16_le(input, d.bits.at).to_u64()
+                d.bits.at += 2u64
+                if want != (d.hcrc & 0xffff).to_u64() { fail Error.ChecksumMismatch }
+                begin_member(mut d); continue
+            }
+            while d.have < 2 {
+                let b: u64 = match take_bits(input, mut d.bits, 8) { .Some(v) => v, .None => return true }
+                d.part |= b << (d.have * 8); d.have += 1
+            }
+            if d.part != (d.hcrc & 0xffff).to_u64() { fail Error.ChecksumMismatch }
+            begin_member(mut d)
+        } else if d.phase is .BlockHeader {
+            let input: [u8] = if use_ext { ext } else { d.feed.view_of() }
+            let bits: Bits = d.bits
+            let .Some(hdr) = take_bits(input, mut bits, 3) else { return true }
+            let last: bool = (hdr & 1u64) != 0u64
+            let kind: u64 = hdr >> 1u64
+            if kind == 0 {
+                d.have = 0
+                d.part = 0
+                d.phase = .StoredLen
+            } else if kind == 1 {
+                d.fixed_block = true
+                d.phase = .Compressed
+            } else if kind == 2 {
+                match dynamic_tables(input, mut bits, mut d.lit, mut d.dist)? {
+                    .Some(()) => {
+                        d.fixed_block = false
+                        d.phase = .Compressed
+                    },
+                    .None => {
+                        if eof { fail Error.Truncated }
+                        return true
+                    },
+                }
+            } else {
+                d.bits = bits
+                fail Error.Corrupt
+            }
+            d.bits = bits
+            d.last_block = last
+        } else if d.phase is .StoredLen {
+            align_byte(mut d.bits)
+            let input: [u8] = if use_ext { ext } else { d.feed.view_of() }
+            while d.bits.count >= 8 && d.have < 4 {
+                d.part |= (d.bits.buffer & 0xffu64) << (d.have * 8); drop_bits(mut d.bits, 8); d.have += 1
+            }
+            while d.have < 4 {
+                if d.bits.at >= in_len { return true }
+                d.part |= input[d.bits.at].to_u64() << (d.have * 8); d.bits.at += 1; d.have += 1
+            }
+            let len: u64 = d.part & 0xffffu64
+            if (len ^ 0xffff) != ((d.part >> 16) & 0xffffu64) { fail Error.Corrupt }
+            d.stored_rem = len; d.part = 0; d.have = 0
+            if d.stored_rem == 0 { finish_block(mut d) } else { d.phase = .StoredData }
+        } else if d.phase is .StoredData {
+            if d.win_ring { linearize_win(mut d) }
+            if pending(d) >= EMIT_HIGH { return false }
+            while d.bits.count >= 8 && d.stored_rem > 0 {
+                if pending(d) >= EMIT_HIGH { return false }
+                let b: u8 = (d.bits.buffer & 0xff).to_u8(); drop_bits(mut d.bits, 8)
+                if !room(d, 1) { fail Error.OutputTooLarge }
+                if d.emitted > WINDOW && d.win.len() >= WINDOW + EMIT_HIGH { compact_keep(mut d) }
+                d.win.push(b); d.total += 1; d.member_out += 1; d.stored_rem -= 1
+            }
+            if d.stored_rem > 0 && d.bits.count == 0 {
+                if pending(d) >= EMIT_HIGH { return false }
+                let avail: u64 = if d.bits.at < in_len { in_len - d.bits.at } else { 0 }
+                let n: u64 = std.num.min<u64>(std.num.min<u64>(d.stored_rem, avail), EMIT_HIGH - pending(d))
+                if n > 0 {
+                    if !room(d, n) { fail Error.OutputTooLarge }
+                    if d.emitted > WINDOW && d.win.len() + n > WINDOW + EMIT_HIGH { compact_keep(mut d) }
+                    let start = d.win.len()
+                    d.win.reserve(n)
+                    d.win.copy_from_slice(start, if use_ext { ext } else { d.feed.view_of() }, d.bits.at, n)
+                    d.bits.at += n; d.stored_rem -= n; d.total += n; d.member_out += n
+                }
+            }
+            if d.stored_rem == 0 { finish_block(mut d); if pending(d) >= EMIT_HIGH { return false } }
+            else if pending(d) >= EMIT_HIGH { return false }
+            else { return true }
+        } else if d.phase is .Compressed {
+            if pending(d) >= EMIT_HIGH { return false }
+            if d.bits.count == 0 && d.bits.at >= in_len {
+                if eof { fail Error.Truncated }
+                return true
+            }
+            match step_compressed(mut d, ext, use_ext, d.fixed_block)? {
+                .WindowFull => return false,
+                .NeedInput => {
+                    if eof { fail Error.Truncated }
+                    return true
+                },
+                .BlockEnd => (),
+            }
+        } else if d.phase is .Trailer {
+            // Drain prefetched bytes without over-refilling so the next member starts with
+            // `bits.count == 0` and takes the direct header fast path.
+            while d.bits.count >= 8 && d.have < 8 {
+                d.part |= (d.bits.buffer & 0xffu64) << ((d.have & 3) * 8); drop_bits(mut d.bits, 8); d.have += 1
+                if d.have == 4 {
+                    flush_crc(mut d)
+                    if (d.member_crc & 0xffff_ffff) != d.part.to_u32() { fail Error.ChecksumMismatch }
+                    d.part = 0
+                }
+            }
+            if d.have == 0 && in_len - d.bits.at >= 8u64 {
+                let input: [u8] = if use_ext { ext } else { d.feed.view_of() }
+                let want_crc: u32 = std.bytes.load_u32_le(input, d.bits.at)
+                let want_size: u64 = std.bytes.load_u32_le(input, d.bits.at + 4u64).to_u64()
+                d.bits.at += 8u64
+                flush_crc(mut d)
+                if (d.member_crc & 0xffff_ffff) != want_crc || (d.member_out & 0xffff_ffff) != want_size {
+                    fail Error.ChecksumMismatch
+                }
+            } else {
+                while d.have < 8 {
+                    if d.bits.at >= in_len { return true }
+                    let b: u64 = (if use_ext { ext } else { d.feed.view_of() })[d.bits.at].to_u64()
+                    d.bits.at += 1; d.part |= b << ((d.have & 3) * 8); d.have += 1
+                    if d.have == 4 {
+                        flush_crc(mut d)
+                        if (d.member_crc & 0xffff_ffff) != d.part.to_u32() { fail Error.ChecksumMismatch }
+                        d.part = 0
+                    }
+                }
+                if (d.member_out & 0xffff_ffff) != (d.part & 0xffff_ffff) { fail Error.ChecksumMismatch }
+            }
+            d.part = 0; d.have = 0; d.members += 1; d.seen_any = true; d.phase = .Magic
+        } else {
+            fail Error.Corrupt
+        }
+    }
+    fail Error.Corrupt
+}

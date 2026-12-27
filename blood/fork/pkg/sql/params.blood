@@ -1,0 +1,376 @@
+/// Typed, named SQL statement templates (`Slot<P, T>`, `Params`, `Template<P>`, `TemplateBuilder<P>`,
+/// `tmpl`, and `@derive(sql.Params)`).
+///
+/// Each field of a `@derive(sql.Params)` struct `P` becomes a zero-based `Slot<P, FieldTy>` on the
+/// emitted `{P}.Slots` struct (obtained via `P.slots()`). Phantom parameter `P` prevents splicing a
+/// slot from one parameter struct into another's template at compile time. Slots may be referenced
+/// zero, one, or multiple times and in any order.
+///
+/// `sql.tmpl<P>` builds through `TemplateBuilder<P>` rather than encoding a sentinel inside `Val`
+/// so placeholders can never collide with real `Val.Bytes` values without adding a template-slot
+/// variant to `Query`.
+// Once `Query` has a slot variant of its own, `tmpl<P>` can also accept `sql"..."` directly.
+namespace sql;
+
+/// Typed placeholder slot pinned to parameter struct `P` and field type `T`.
+@derive(Copy, Eq, Show)
+pub struct Slot<P, T> {
+    priv index: u64,
+}
+
+/// Zero-based field index represented by `s`.
+@inline
+pub fn Slot.index<P, T>(s: Slot<P, T>) -> u64 from {} {
+    s.index
+}
+
+@inline
+priv fn make_slot<P, T>(index: u64) -> Slot<P, T> from {} {
+    Slot { index }
+}
+
+/// Construct a `Slot<P, T>` for field `index`.
+/// Referenced by `@derive(sql.Params)` expansions. `TemplateBuilder.slot` and `Template.bind`
+/// both bounds-check `index` against `P.param_count()` and record `Error.Usage` if out of range.
+@inline
+pub fn sql.internal.derive_slot<P, T>(index: u64) -> Slot<P, T> from {} {
+    make_slot<P, T>(index)
+}
+
+/// Encode one field value via `ToVal`.
+/// Referenced by `@derive(sql.Params)` expansions.
+@inline
+pub fn sql.internal.encode_param<T: ToVal>(v: T) -> Val from {} fails { Error } {
+    ToVal.to_val(v)?
+}
+
+/// Named parameter struct encoder derived via `@derive(sql.Params)`.
+/// Deriving `sql.Params` also emits `{T}.Slots` and `fn {T}.slots() -> {T}.Slots`.
+@deriver(
+    sql.derive_params,
+    outputs: [
+        "default",
+        "struct {T}.Slots",
+        "fn {T}.slots",
+    ],
+    uses: [
+        sql.Slot,
+        sql.internal.derive_slot,
+        sql.internal.encode_param,
+    ],
+)
+pub trait Params {
+    fn param_count() -> u64 from {}
+    fn encode_params(p: Self) -> Vec<Val> from {} fails { Error }
+}
+
+/// Reusable, dialect-neutral parameterized SQL template bound to `P`.
+///
+/// Stores `n + 1` parameter-free `Query` segments (`parts`, preserving dialect-deferred identifier
+/// holes) interleaved with `n` zero-based field indices (`slots`) into `P.encode_params(p)`. Any
+/// deferred build error (invalid identifier, parameterized fragment, or out-of-range slot index)
+/// is kept in `err` and surfaced by `bind`, `build`, and every execution helper without calling `Db`.
+@derive(Eq, Show)
+pub struct Template<P> {
+    priv parts: Vec<Query>,
+    priv slots: Vec<u64>,
+    priv err: Option<Error>,
+}
+
+/// Incremental builder passed to the closure of `sql.tmpl<P>`.
+pub struct TemplateBuilder<P> {
+    priv parts: Vec<Query>,
+    priv cur: QueryBuilder,
+    priv slots: Vec<u64>,
+    priv err: Option<Error>,
+}
+
+/// Create an empty `TemplateBuilder<P>`.
+@inline
+pub fn TemplateBuilder.new<P>() -> TemplateBuilder<P> from {} {
+    TemplateBuilder {
+        parts: Vec.new<Query>(),
+        cur: begin(0u64, 0u64),
+        slots: Vec.new<u64>(),
+        err: Option<Error>.None,
+    }
+}
+
+/// Append a trusted literal SQL chunk `s`. Ignored once `b` holds a deferred error.
+@inline
+pub fn TemplateBuilder.lit<P>(mut b: TemplateBuilder<P>, s: str) {
+    if b.err is Option.Some { .. } { return }
+    b.cur.lit(s)
+}
+
+/// Append a validated SQL identifier whose quote delimiter is deferred to `Query.build`
+/// (`` `name` `` on `Dialect.Mysql`, `"name"` elsewhere).
+/// Marks the segment dynamic-shape (matching `QueryBuilder.push_ident`) so bound queries skip
+/// automatic prepared-statement caching unless `with_prepare(PrepareMode.Always)` is set.
+/// Records `Error.Usage` if `name` fails `validate_ident`.
+@inline
+pub fn TemplateBuilder.ident<P>(mut b: TemplateBuilder<P>, name: str) {
+    if b.err is Option.Some { .. } { return }
+    b.cur.push_ident(name)
+    if b.cur.err is Option.Some(e) {
+        b.err = Option.Some(e)
+    }
+}
+
+/// Append a validated, static-shape, dialect-deferred column identifier from `c`.
+@inline
+pub fn TemplateBuilder.col<P, T>(mut b: TemplateBuilder<P>, c: Col<T>) {
+    if b.err is Option.Some { .. } { return }
+    builder_push_static_ident(mut b.cur, c.name)
+    if b.cur.err is Option.Some(e) {
+        b.err = Option.Some(e)
+    }
+}
+
+/// Append a parameter-free `Query` fragment (such as `Todo.table()`, `Todo.cols()`,
+/// `Todo.cols_as("t")`, `Col.of(c, "t")`, `sql.ident(...)`, or `sql.frag(...)`), preserving
+/// any dialect-deferred identifier holes.
+/// Propagates any deferred error on `q` (first error wins) and records `Error.Usage` if `q`
+/// carries bound params.
+pub fn TemplateBuilder.fragment<P>(mut b: TemplateBuilder<P>, q: Query) {
+    if b.err is Option.Some { .. } { return }
+    if q.err is Option.Some(e) {
+        b.err = Option.Some(e)
+        return
+    }
+    if q.param_count() != 0u64 {
+        b.err = Option.Some(Error.Usage)
+        return
+    }
+    b.cur.push_query(q)
+    if b.cur.err is Option.Some(e) {
+        b.err = Option.Some(e)
+    }
+}
+
+/// Append a placeholder referencing field slot `s` of `P`.
+/// May be called multiple times with the same slot and in any order.
+/// Records `Error.Usage` if `s.index >= P.param_count()`.
+@inline
+pub fn TemplateBuilder.slot<P: Params, T>(mut b: TemplateBuilder<P>, s: Slot<P, T>) {
+    if b.err is Option.Some { .. } { return }
+    if b.cur.err is Option.Some(e) {
+        b.err = Option.Some(e)
+        return
+    }
+    if s.index >= P.param_count() {
+        b.err = Option.Some(Error.Usage)
+        return
+    }
+    let seg: QueryBuilder = std.mem.replace(mut b.cur, begin(0u64, 0u64))
+    b.parts.push(seg.finish())
+    b.slots.push(s.index)
+}
+
+/// Record the first deferred `Error` on `b`; subsequent appends and errors are ignored.
+@inline
+pub fn TemplateBuilder.record_error<P>(mut b: TemplateBuilder<P>, err: Error) {
+    if b.err is Option.None {
+        b.err = Option.Some(err)
+    }
+}
+
+@inline
+priv fn template_from_parts<P>(move parts: Vec<Query>, move slots: Vec<u64>, err: Option<Error>) -> Template<P> from {} {
+    Template { parts, slots, err }
+}
+
+/// Consume `b` and produce the compiled `Template<P>` without cloning.
+@inline
+pub fn TemplateBuilder.finish<P>(move b: TemplateBuilder<P>) -> Template<P> {
+    let TemplateBuilder { parts, cur, slots, err } = move b
+    if err is Option.Some { .. } {
+        return template_from_parts<P>(Vec.new<Query>(), Vec.new<u64>(), err)
+    }
+    parts.push(cur.finish())
+    for i in 0u64..parts.len() {
+        if parts[i].err is Option.Some(e) {
+            return template_from_parts<P>(Vec.new<Query>(), Vec.new<u64>(), Option.Some(e))
+        }
+    }
+    template_from_parts<P>(move parts, move slots, Option<Error>.None)
+}
+
+/// Build a reusable, dialect-neutral `Template<P>` via `build`.
+pub fn tmpl<P: Params>(build: |mut TemplateBuilder<P>| -> () from { build }) -> Template<P> {
+    let b: TemplateBuilder<P> = TemplateBuilder.new<P>()
+    build(mut b)
+    b.finish()
+}
+
+/// True when `t` holds no deferred build error.
+@inline
+pub fn Template.is_ok<P>(t: Template<P>) -> bool from {} {
+    t.err is Option.None
+}
+
+/// Number of placeholder occurrences in `t` (`0` when `t` holds a deferred error).
+@inline
+pub fn Template.slot_count<P>(t: Template<P>) -> u64 from {} {
+    if t.err is Option.Some { .. } { 0u64 } else { t.slots.len() }
+}
+
+/// Bind `p` to `t`, producing a dialect-neutral `Query`.
+/// Template errors are checked before encoding `p`. All fields of `P` are encoded once via
+/// `P.encode_params(p)` even when a slot is omitted from `t`, so an overflowing field (such as
+/// `u64.MAX`) fails deterministically regardless of which slots are referenced. Encoding failures
+/// and template errors are deferred on the returned `Query` and surfaced by `build` and every
+/// execution helper without calling `Db`.
+pub fn Template.bind<P: Params>(t: Template<P>, p: P) -> Query from {} {
+    if t.err is Option.Some(e) { return query_err(e) }
+    let expected: u64 = P.param_count()
+    let n: u64 = t.slots.len()
+    if n == U64_MAX || t.parts.len() != n + 1u64 {
+        return query_err(Error.Usage)
+    }
+    let static_bytes: u64 = 0u64
+    let total_holes: u64 = n
+    for i in 0u64..t.parts.len() {
+        if t.parts[i].err is Option.Some(e) {
+            return query_err(e)
+        }
+        let pl: u64 = t.parts[i].sql.len()
+        if pl > U64_MAX - static_bytes {
+            return query_err(Error.Usage)
+        }
+        static_bytes += pl
+        let hl: u64 = t.parts[i].holes.len()
+        if hl > U64_MAX - total_holes {
+            return query_err(Error.Usage)
+        }
+        total_holes += hl
+    }
+    let vals: Vec<Val> = match (try P.encode_params(p)) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return query_err(error),
+    }
+    if vals.len() != expected {
+        return query_err(Error.Usage)
+    }
+    let b: QueryBuilder = begin(total_holes, static_bytes)
+    b.push_query(t.parts[0u64])
+    for i in 0u64..n {
+        let idx: u64 = t.slots[i]
+        if idx >= vals.len() {
+            b.record_error(Error.Usage)
+            return b.finish()
+        }
+        b.push_val(vals[idx].clone())
+        b.push_query(t.parts[i + 1u64])
+    }
+    b.finish()
+}
+
+/// Bind `p` to `t` and render the dialect-native `(sql, params)` pair.
+pub fn Template.build<P: Params>(t: Template<P>, p: P, dialect: Dialect) -> (str, Vec<Val>) fails { Error } {
+    t.bind(p).build(dialect)?
+}
+
+/// Bind `p` to `t` and execute via `Query.exec`, returning the affected row count.
+pub fn Template.exec<P: Params>(t: Template<P>, p: P) -> i64 needs { Db } fails { Error } {
+    t.bind(p).exec()?
+}
+
+/// Bind `p` to `t` and execute via `Query.query_as<R>`.
+pub fn Template.query_as<P: Params, R: Row>(t: Template<P>, p: P) -> Vec<R> needs { Db } fails { Error } {
+    t.bind(p).query_as<R>()?
+}
+
+/// Bind `p` to `t` and execute via `Query.query_one<R>`.
+pub fn Template.query_one<P: Params, R: Row>(t: Template<P>, p: P) -> R needs { Db } fails { Error } {
+    t.bind(p).query_one<R>()?
+}
+
+/// Bind `p` to `t` and execute via `Query.query_opt<R>`.
+pub fn Template.query_opt<P: Params, R: Row>(t: Template<P>, p: P) -> Option<R> needs { Db } fails { Error } {
+    t.bind(p).query_opt<R>()?
+}
+
+/// Bind `p` to `t` and execute via `Query.scalar<R>`.
+pub fn Template.scalar<P: Params, R: FromVal>(t: Template<P>, p: P) -> R needs { Db } fails { Error } {
+    t.bind(p).scalar<R>()?
+}
+
+@derive(Copy)
+priv struct ParamsUses {
+    priv slot: std.meta.Def,
+    priv derive_slot: std.meta.Def,
+    priv encode_param: std.meta.Def,
+}
+
+priv fn load_params_uses(s: std.meta.Schema) -> ParamsUses fails { std.meta.Refused } {
+    ParamsUses {
+        slot: std.meta.declared_use(s, "sql.Slot")?,
+        derive_slot: std.meta.declared_use(s, "sql.internal.derive_slot")?,
+        encode_param: std.meta.declared_use(s, "sql.internal.encode_param")?,
+    }
+}
+
+priv fn build_params_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let (target_name, fields) = meta_check_named_struct(s, "sql.Params")?
+    let n: u64 = fields.len()
+    for i in 0u64..n {
+        let f = fields[i].clone()
+        if f.attrs.len() != 0u64 {
+            fail refuse(f.name, "sql.Params does not accept field attributes")
+        }
+        check_sql_val_ty(s, f.name, f.ty, false, "sql.Params")?
+    }
+    let u = load_params_uses(s)?
+    let b = std.meta.builder(s)
+    let target_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: Vec.new<std.meta.Ty>() })
+    let slots_name: str = meta_method_name(target_name, "Slots")
+    let slots_ty = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: 0u64 })
+    let slots_def = std.meta.emitted_def(0u64)
+
+    let struct_fields: Vec<std.meta.StructField> = Vec.with_capacity<std.meta.StructField>(n)
+    let slot_inits: Vec<std.meta.FieldInit> = Vec.with_capacity<std.meta.FieldInit>(n)
+    let val_exprs: Vec<std.meta.Expr> = Vec.with_capacity<std.meta.Expr>(n)
+    let p_param = std.meta.param(mut b, 0u32)
+    for i in 0u64..n {
+        let f = fields[i].clone()
+        let fslot_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u.slot, args: [target_ty, f.ty] })
+        struct_fields.push(std.meta.StructField { name: f.name.clone(), ty: fslot_ty })
+        let idx_lit = std.meta.u64_lit(mut b, i)
+        let mk_slot: std.meta.Expr = quote { $(u.derive_slot)::<$(target_ty), $(f.ty)>($idx_lit) }
+        slot_inits.push(std.meta.FieldInit { name: f.name.clone(), value: mk_slot })
+
+        let fval: std.meta.Expr = quote { $p_param.$(f.name) }
+        let enc: std.meta.Expr = quote { $(u.encode_param)::<$(f.ty)>($fval) }
+        val_exprs.push(quote { $enc? })
+    }
+
+    let slots_body: std.meta.Expr = quote { $slots_def { ..$slot_inits } }
+    let count_body = std.meta.u64_lit(mut b, n)
+    let encode_body: std.meta.Expr = quote { [..$val_exprs] }
+
+    let items: Vec<std.meta.Item> = [
+        // Index 0: {T}.Slots (referenced via TyNode.Emitted { item: 0 }).
+        std.meta.Item.Struct { name: slots_name, fields: struct_fields },
+        meta_fn_item(meta_method_name(target_name, "slots"), Vec.new<std.meta.ParamSig>(), slots_ty, slots_body),
+        std.meta.Item.Impl {
+            trait_def: s.trait_def,
+            self_type: target_ty,
+            fns: [
+                std.meta.ImplFn { name: "param_count", overflow: std.meta.OverflowMode.Default, body: count_body },
+                std.meta.ImplFn { name: "encode_params", overflow: std.meta.OverflowMode.Default, body: encode_body },
+            ],
+        },
+    ]
+    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+/// Deriver entry point referenced by `@deriver(sql.derive_params, ...)` on `sql.Params`.
+@budget(max_steps: 500000)
+pub fn derive_params(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build_params_plan(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

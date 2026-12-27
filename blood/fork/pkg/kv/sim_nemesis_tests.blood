@@ -1,0 +1,1509 @@
+/// Deterministic Nemesis verification harness for `pkg/kv` under `std.sim.SimHost` + `pkg/verify`.
+///
+/// One `std.Tape` drives workload operations, `Disk.faults_from` (`EIO` / `ENOSPC`),
+/// `Disk.crash_from` (torn writes + unlanded directory entries), `SimNet` faults (short I/O,
+/// `EAGAIN`, `ECONNRESET`, jittered latency, symmetric partitions), `SimPoll`, and
+/// `SimRandom`. Covers:
+/// 1. Multi-epoch crash-consistent LSM + WAL + `with_tx` + flush + compaction + blob GC model check.
+/// 2. Concurrent TCP KV client/server over `SimNet` + `SimPoll` + `SimFs` verified with `pkg/verify`
+///    Porcupine `:info` linearizability and Antithesis `ReachTracker` (`always` + `sometimes`).
+/// 3. Bit-for-bit `bt1_` token strict replay (`SimEnv.replay_strict` + `SimEnv.check_exact`).
+namespace kv
+
+// ---------------------------------------------------------------------------
+// Shared reference model & byte helpers (zero `.copy()`, zero `unsafe`)
+// ---------------------------------------------------------------------------
+
+priv struct NemRow {
+    priv key: Vec<u8>,
+    priv val: Vec<u8>,
+}
+
+priv struct NemSnap {
+    priv rows: Vec<NemRow>,
+}
+
+priv struct NemModel {
+    priv rows: Vec<NemRow>,
+    priv tombstones: Vec<Vec<u8>>,
+}
+
+priv fn nem_model_new() -> NemModel {
+    NemModel { rows: Vec.new<NemRow>(), tombstones: Vec.new<Vec<u8>>() }
+}
+
+priv fn nem_rows_clone(rows: [NemRow]) -> Vec<NemRow> {
+    let out: Vec<NemRow> = Vec.with_capacity<NemRow>(rows.len)
+    for i in 0u64..rows.len {
+        out.push(NemRow {
+            key: owned_vec(rows[i].key.view_of()),
+            val: owned_vec(rows[i].val.view_of()),
+        })
+    }
+    out
+}
+
+priv fn nem_rows_set(mut rows: Vec<NemRow>, key: [u8], val: [u8]) {
+    for i in 0u64..rows.len() {
+        if std.bytes.eq(rows[i].key.view_of(), key) {
+            rows[i].val = owned_vec(val)
+            return
+        }
+    }
+    rows.push(NemRow { key: owned_vec(key), val: owned_vec(val) })
+}
+
+priv fn nem_rows_del(mut rows: Vec<NemRow>, key: [u8]) -> bool {
+    let removed: bool = false
+    let kept: Vec<NemRow> = Vec.with_capacity<NemRow>(rows.len())
+    for i in 0u64..rows.len() {
+        if std.bytes.eq(rows[i].key.view_of(), key) {
+            removed = true
+        } else {
+            kept.push(NemRow {
+                key: owned_vec(rows[i].key.view_of()),
+                val: owned_vec(rows[i].val.view_of()),
+            })
+        }
+    }
+    rows = kept
+    removed
+}
+
+priv fn nem_rows_get(rows: [NemRow], key: [u8]) -> Option<Vec<u8>> {
+    for i in 0u64..rows.len {
+        if std.bytes.eq(rows[i].key.view_of(), key) {
+            return Option.Some(owned_vec(rows[i].val.view_of()))
+        }
+    }
+    Option<Vec<u8>>.None
+}
+
+priv fn nem_rows_snap(rows: [NemRow]) -> NemSnap {
+    let out: Vec<NemRow> = nem_rows_clone(rows)
+    out.sort_by(|a: NemRow, b: NemRow| -> std.Ordering {
+        std.bytes.cmp(a.key.view_of(), b.key.view_of())
+    })
+    NemSnap { rows: out }
+}
+
+priv fn nem_snap_clone(s: NemSnap) -> NemSnap {
+    NemSnap { rows: nem_rows_clone(s.rows.view_of()) }
+}
+
+priv fn nem_snap_matches(got: [Entry], want: NemSnap) -> bool {
+    if got.len != want.rows.len() { return false }
+    for i in 0u64..got.len {
+        let same: bool = std.bytes.eq(got[i].key.view_of(), want.rows[i].key.view_of())
+            && std.bytes.eq(got[i].value.view_of(), want.rows[i].val.view_of())
+        if !same { return false }
+    }
+    true
+}
+
+priv fn nem_snap_range(want: NemSnap, lo: [u8], hi: [u8]) -> NemSnap {
+    let out: Vec<NemRow> = Vec.new<NemRow>()
+    for i in 0u64..want.rows.len() {
+        let in_lo: bool = lo.len == 0u64 || !(std.bytes.cmp(want.rows[i].key.view_of(), lo) is std.Ordering.Less)
+        let in_hi: bool = hi.len == 0u64 || (std.bytes.cmp(want.rows[i].key.view_of(), hi) is std.Ordering.Less)
+        if in_lo && in_hi {
+            out.push(NemRow {
+                key: owned_vec(want.rows[i].key.view_of()),
+                val: owned_vec(want.rows[i].val.view_of()),
+            })
+        }
+    }
+    NemSnap { rows: out }
+}
+
+priv fn nem_tombstone_add(mut tombs: Vec<Vec<u8>>, key: [u8]) {
+    for i in 0u64..tombs.len() {
+        if std.bytes.eq(tombs[i].view_of(), key) { return }
+    }
+    tombs.push(owned_vec(key))
+}
+
+priv fn nem_tombstone_remove(mut tombs: Vec<Vec<u8>>, key: [u8]) {
+    let kept: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(tombs.len())
+    for i in 0u64..tombs.len() {
+        if !std.bytes.eq(tombs[i].view_of(), key) {
+            let item: Vec<u8> = owned_vec(tombs[i].view_of())
+            kept.push(move item)
+        }
+    }
+    tombs = kept
+}
+
+priv fn nem_tombstones_clone(tombs: [Vec<u8>]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(tombs.len)
+    for i in 0u64..tombs.len {
+        let item: Vec<u8> = owned_vec(tombs[i].view_of())
+        out.push(move item)
+    }
+    out
+}
+
+priv fn nem_lsm_key(idx: u64) -> Vec<u8> {
+    let s: str = "k"
+    s.push("${(idx / 10u64) % 10u64}${idx % 10u64}")
+    std.bytes.of_str(s)
+}
+
+priv fn nem_lsm_val(tag: u64, seq: u64, large: bool) -> Vec<u8> {
+    let len: u64 = if large { 640u64 } else { 20u64 }
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    for i in 0u64..len {
+        out.push(((tag.wrapping_mul(31u64) + seq.wrapping_mul(17u64) + i) & 255u64).to_u8())
+    }
+    out
+}
+
+priv fn nem_snap_digest(s: NemSnap) -> u64 {
+    let h: u64 = 0x9e37_79b9_7f4a_7c15u64
+    for i in 0u64..s.rows.len() {
+        let kh: u64 = std.hash.wyhash(s.rows[i].key.view_of(), 1u64)
+        let vh: u64 = std.hash.wyhash(s.rows[i].val.view_of(), 2u64)
+        h = std.hash.wymix(h ^ kh, vh ^ i)
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Test 1 core: Crash-consistent LSM + WAL + tx + flush + compaction Nemesis
+// ---------------------------------------------------------------------------
+
+priv struct LsmEpochOutcome {
+    priv final_snap: NemSnap,
+    priv crashes: u64,
+    priv writes_ok: u64,
+    priv writes_failed: u64,
+    priv flushes_ok: u64,
+    priv compacts_ok: u64,
+}
+
+priv fn nem_verify_reopen(
+    dir: str,
+    opts: Config,
+    committed: NemSnap,
+    pending: Option<NemSnap>,
+    committed_tombs: Vec<Vec<u8>>,
+    mut rt: verify.ReachTracker,
+) -> (KvDb, NemSnap) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let db: KvDb = KvDb.open_with(dir, opts)?
+    let adopted: NemSnap = nem_snap_clone(committed)
+    let err: Option<Error> = try {
+        let fsck_ok: bool = (try db.fsck()).is_ok()
+        assert rt.always("lsm.fsck_ok", fsck_ok)
+
+        let got: Vec<Entry> = db.scan(.None, .None)?
+        let matched_committed: bool = nem_snap_matches(got.view_of(), committed)
+        let matched_pending: bool = match pending {
+            Option.Some(p) => nem_snap_matches(got.view_of(), p),
+            Option.None => false,
+        }
+        let exact_ok: bool = matched_committed || matched_pending
+        assert rt.always("lsm.exact_model_agreement", exact_ok)
+
+        if matched_pending {
+            if pending is Option.Some(p) {
+                adopted = nem_snap_clone(p)
+            }
+        }
+
+        // Explicitly verify every committed key (0..12 including SST-flushed anchor k10 and
+        // tombstone anchor k11) survived untouched, and every tombstone stayed absent.
+        for idx in 0u64..12u64 {
+            let k: Vec<u8> = nem_lsm_key(idx)
+            let db_val: Option<Vec<u8>> = db.get(k.view_of())?
+            let want_val: Option<Vec<u8>> = nem_rows_get(adopted.rows.view_of(), k.view_of())
+            let point_ok: bool = match (db_val, want_val) {
+                (Option.Some(a), Option.Some(b)) => std.bytes.eq(a.view_of(), b.view_of()),
+                (Option.None, Option.None) => true,
+                _ => false,
+            }
+            assert rt.always("lsm.point_get_matches_scan", point_ok)
+
+            let was_committed: Option<Vec<u8>> = nem_rows_get(committed.rows.view_of(), k.view_of())
+            let in_pending: Option<Vec<u8>> = match pending {
+                Option.Some(p) => nem_rows_get(p.rows.view_of(), k.view_of()),
+                Option.None => match was_committed {
+                    Option.Some(v) => Option.Some(owned_vec(v.view_of())),
+                    Option.None => Option<Vec<u8>>.None,
+                },
+            }
+            if was_committed is Option.Some(cv) {
+                let untouched: bool = match in_pending {
+                    Option.Some(pv) => std.bytes.eq(cv.view_of(), pv.view_of()),
+                    Option.None => false,
+                }
+                if untouched {
+                    let kept: bool = match db_val {
+                        Option.Some(dv) => std.bytes.eq(cv.view_of(), dv.view_of()),
+                        Option.None => false,
+                    }
+                    assert rt.always("lsm.zero_lost_committed_keys", kept)
+                }
+            }
+        }
+
+        for i in 0u64..committed_tombs.len() {
+            let still_absent_in_committed: bool = nem_rows_get(committed.rows.view_of(), committed_tombs[i].view_of()) is Option.None
+            let still_absent_in_pending: bool = match pending {
+                Option.Some(p) => nem_rows_get(p.rows.view_of(), committed_tombs[i].view_of()) is Option.None,
+                Option.None => true,
+            }
+            if still_absent_in_committed && still_absent_in_pending {
+                let live_after: Option<Vec<u8>> = db.get(committed_tombs[i].view_of())?
+                assert rt.always("lsm.zero_resurrected_tombstones", live_after is Option.None)
+            }
+        }
+        Option<Error>.None
+    } catch { e => Option.Some(e) }
+    if err is Option.Some(fault) {
+        KvDb.close_quiet(move db)
+        fail fault
+    }
+    (db, adopted)
+}
+
+priv fn run_lsm_nemesis(seed: u64, mut rt: verify.ReachTracker) -> LsmEpochOutcome needs {
+    std.sim.TapeCtrl,
+    std.sim.Disk,
+    std.sys.Fs,
+    std.test.Asserts,
+} fails { Error } {
+    let dir: str = "/nem_lsm"
+    let opts: Config = Config {
+        memtable_bytes: 4096u64,
+        blob_threshold: 256u64,
+        l0_trigger: 2u32,
+        l1_max_bytes: 2048u64,
+        level_ratio: 2u64,
+        target_file_bytes: 2048u64,
+        checksum: if std.sim.TapeCtrl.pick(2u64) == 0u64 { ChecksumKind.Xxh64 } else { ChecksumKind.Blake3 },
+        durability: if std.sim.TapeCtrl.pick(2u64) == 0u64 { Durability.Stable } else { Durability.Ordered },
+        verify_on_open: VerifyMode.Full,
+        auto_compact: std.sim.TapeCtrl.pick(2u64) == 1u64,
+    }
+
+    rt.expect(.Always, "lsm.fsck_ok")
+    rt.expect(.Always, "lsm.exact_model_agreement")
+    rt.expect(.Always, "lsm.point_get_matches_scan")
+    rt.expect(.Always, "lsm.zero_lost_committed_keys")
+    rt.expect(.Always, "lsm.zero_resurrected_tombstones")
+    rt.expect(.Always, "lsm.live_read_matches_model")
+    rt.expect(.Sometimes, "lsm.crash_reopened")
+
+    let model: NemModel = nem_model_new()
+    let seq: u64 = 1u64
+    let crashes: u64 = 0u64
+    let writes_ok: u64 = 0u64
+    let writes_failed: u64 = 0u64
+    let flushes_ok: u64 = 0u64
+    let compacts_ok: u64 = 0u64
+
+    let db: KvDb = KvDb.open_with(dir, opts)?
+
+    // Seed SST-flushed anchor keys `k10` (kept) and `k11` (flushed to SST then deleted), so every
+    // crash-reopen tests both durable key survival and SST-shadowing tombstone durability.
+    let anchor_keep: Vec<u8> = nem_lsm_key(10u64)
+    let anchor_keep_v: Vec<u8> = nem_lsm_val(seed, seq, false)
+    seq = seq + 1u64
+    let anchor_tomb: Vec<u8> = nem_lsm_key(11u64)
+    let anchor_tomb_v: Vec<u8> = nem_lsm_val(seed, seq, true)
+    seq = seq + 1u64
+    let seed_err: Option<Error> = try {
+        {
+            db.put(anchor_keep.view_of(), anchor_keep_v.view_of())?
+            nem_rows_set(mut model.rows, anchor_keep.view_of(), anchor_keep_v.view_of())
+            db.put(anchor_tomb.view_of(), anchor_tomb_v.view_of())?
+            nem_rows_set(mut model.rows, anchor_tomb.view_of(), anchor_tomb_v.view_of())
+        }
+        db.flush()?
+        {
+            db.delete(anchor_tomb.view_of())?
+            let _ = nem_rows_del(mut model.rows, anchor_tomb.view_of())
+            nem_tombstone_add(mut model.tombstones, anchor_tomb.view_of())
+            let check_keep: Option<Vec<u8>> = db.get(anchor_keep.view_of())?
+            let ok_keep: bool = match check_keep {
+                Option.Some(v) => std.bytes.eq(v.view_of(), anchor_keep_v.view_of()),
+                Option.None => false,
+            }
+            assert rt.always("lsm.live_read_matches_model", ok_keep)
+        }
+        Option<Error>.None
+    } catch { e => Option.Some(e) }
+    match seed_err {
+        Option.Some(fault) => {
+            KvDb.close_quiet(move db)
+            fail fault
+        }
+        Option.None => (),
+    }
+    writes_ok = writes_ok + 3u64
+    flushes_ok = flushes_ok + 1u64
+
+    for epoch in 0u64..3u64 {
+        let fault_step: u64 = 2u64 + std.sim.TapeCtrl.pick(8u64)
+        let pending: Option<NemSnap> = Option<NemSnap>.None
+
+        for step in 0u64..14u64 {
+            if step == fault_step {
+                let max_eio: u64 = 80u64 + epoch * 80u64
+                std.sim.Env.disk_faults_from_tape(max_eio, 131_072u64)
+            }
+            let op: u64 = std.sim.TapeCtrl.pick(8u64)
+            let k_idx: u64 = std.sim.TapeCtrl.pick(10u64)
+            let k: Vec<u8> = nem_lsm_key(k_idx)
+
+            if op == 0u64 || op == 1u64 {
+                let large: bool = std.sim.TapeCtrl.pick(3u64) == 0u64
+                let v: Vec<u8> = nem_lsm_val(seed ^ epoch, seq, large)
+                seq = seq + 1u64
+                let cand_rows: Vec<NemRow> = nem_rows_clone(model.rows.view_of())
+                nem_rows_set(mut cand_rows, k.view_of(), v.view_of())
+                let was_poisoned: bool = db.is_poisoned()
+                let ok: bool = try {
+                    db.put(k.view_of(), v.view_of())?
+                    true
+                } catch { Error.Io | Error.CommitUnknown | Error.Poisoned => false, other => { KvDb.close_quiet(move db); fail other } }
+                if ok {
+                    model.rows = cand_rows
+                    nem_tombstone_remove(mut model.tombstones, k.view_of())
+                    writes_ok = writes_ok + 1u64
+                } else {
+                    writes_failed = writes_failed + 1u64
+                    if !was_poisoned {
+                        pending = Option.Some(nem_rows_snap(cand_rows.view_of()))
+                    }
+                    break
+                }
+            } else if op == 2u64 {
+                let cand_rows: Vec<NemRow> = nem_rows_clone(model.rows.view_of())
+                let existed: bool = nem_rows_del(mut cand_rows, k.view_of())
+                let was_poisoned: bool = db.is_poisoned()
+                let ok: bool = try {
+                    db.delete(k.view_of())?
+                    true
+                } catch { Error.Io | Error.CommitUnknown | Error.Poisoned => false, other => { KvDb.close_quiet(move db); fail other } }
+                if ok {
+                    model.rows = cand_rows
+                    if existed {
+                        nem_tombstone_add(mut model.tombstones, k.view_of())
+                    }
+                    writes_ok = writes_ok + 1u64
+                } else {
+                    writes_failed = writes_failed + 1u64
+                    if !was_poisoned {
+                        pending = Option.Some(nem_rows_snap(cand_rows.view_of()))
+                    }
+                    break
+                }
+            } else if op == 3u64 {
+                let got_res: Result<Option<Vec<u8>>, Error> = try {
+                    Result<Option<Vec<u8>>, Error>.Ok { value: db.get(k.view_of())? }
+                } catch { e => Result<Option<Vec<u8>>, Error>.Err { error: e } }
+                if got_res is Result.Ok { value: got } {
+                    let want: Option<Vec<u8>> = nem_rows_get(model.rows.view_of(), k.view_of())
+                    let ok: bool = match (got, want) {
+                        (Option.Some(a), Option.Some(b)) => std.bytes.eq(a.view_of(), b.view_of()),
+                        (Option.None, Option.None) => true,
+                        _ => false,
+                    }
+                    assert rt.always("lsm.live_read_matches_model", ok)
+                }
+            } else if op == 4u64 {
+                let lo_i: u64 = std.sim.TapeCtrl.pick(6u64)
+                let hi_i: u64 = lo_i + 1u64 + std.sim.TapeCtrl.pick(5u64)
+                let lo: Vec<u8> = nem_lsm_key(lo_i)
+                let hi: Vec<u8> = nem_lsm_key(hi_i)
+                let from: Option<[u8]> = if lo.len() > 0u64 { .Some(lo.view_of()) } else { .None }
+                let to: Option<[u8]> = if hi.len() > 0u64 { .Some(hi.view_of()) } else { .None }
+                let scan_res: Result<Vec<Entry>, Error> = try {
+                    Result<Vec<Entry>, Error>.Ok { value: db.scan(from, to)? }
+                } catch { e => Result<Vec<Entry>, Error>.Err { error: e } }
+                if scan_res is Result.Ok { value: got } {
+                    let full_snap: NemSnap = nem_rows_snap(model.rows.view_of())
+                    let want_range: NemSnap = nem_snap_range(full_snap, lo.view_of(), hi.view_of())
+                    let ok: bool = nem_snap_matches(got.view_of(), want_range)
+                    assert rt.always("lsm.live_read_matches_model", ok)
+                }
+            } else if op == 5u64 {
+                let k2: Vec<u8> = nem_lsm_key((k_idx + 3u64) % 10u64)
+                let k3: Vec<u8> = nem_lsm_key((k_idx + 6u64) % 10u64)
+                let v1: Vec<u8> = nem_lsm_val(seed ^ epoch, seq, std.sim.TapeCtrl.pick(3u64) == 0u64)
+                seq = seq + 1u64
+                let v2: Vec<u8> = nem_lsm_val(seed ^ epoch, seq, false)
+                seq = seq + 1u64
+                let do_rollback: bool = std.sim.TapeCtrl.pick(4u64) == 0u64
+                let cand_rows: Vec<NemRow> = nem_rows_clone(model.rows.view_of())
+                let k3_existed: bool = false
+                if !do_rollback {
+                    {
+                        nem_rows_set(mut cand_rows, k.view_of(), v1.view_of())
+                        nem_rows_set(mut cand_rows, k2.view_of(), v2.view_of())
+                        k3_existed = nem_rows_del(mut cand_rows, k3.view_of())
+                    }
+                }
+                let was_poisoned: bool = db.is_poisoned()
+                let tx_ok: bool = try {
+                    db.with_tx(|mut tx: WriteTx| -> Result<(), Error> {
+                        try {
+                            {
+                                tx.put(k.view_of(), v1.view_of())?
+                                tx.put(k2.view_of(), v2.view_of())?
+                                tx.delete(k3.view_of())?
+                            }
+                            if do_rollback {
+                                Result<(), Error>.Err { error: Error.Usage }
+                            } else {
+                                Result<(), Error>.Ok { value: () }
+                            }
+                        } catch { e => Result<(), Error>.Err { error: e } }
+                    })?
+                    true
+                } catch { Error.Io | Error.CommitUnknown | Error.Poisoned | Error.Usage => false, other => { KvDb.close_quiet(move db); fail other } }
+                if !do_rollback {
+                    if tx_ok {
+                        model.rows = cand_rows
+                        nem_tombstone_remove(mut model.tombstones, k.view_of())
+                        nem_tombstone_remove(mut model.tombstones, k2.view_of())
+                        if k3_existed { nem_tombstone_add(mut model.tombstones, k3.view_of()) }
+                        writes_ok = writes_ok + 1u64
+                    } else {
+                        writes_failed = writes_failed + 1u64
+                        if !was_poisoned {
+                            pending = Option.Some(nem_rows_snap(cand_rows.view_of()))
+                        }
+                        break
+                    }
+                }
+            } else if op == 6u64 {
+                let ok: bool = try { db.flush()?; true } catch { Error.Io | Error.Poisoned => false, other => { KvDb.close_quiet(move db); fail other } }
+                if ok { flushes_ok = flushes_ok + 1u64 } else { break }
+            } else {
+                let sub: u64 = std.sim.TapeCtrl.pick(3u64)
+                let ok: bool = if sub == 0u64 {
+                    try { let _ = db.compact_step()?; true } catch { Error.Io | Error.Poisoned => false, other => { KvDb.close_quiet(move db); fail other } }
+                } else if sub == 1u64 {
+                    try { db.compact()?; true } catch { Error.Io | Error.Poisoned => false, other => { KvDb.close_quiet(move db); fail other } }
+                } else {
+                    try { let _ = db.blob_gc(1u64)?; true } catch { Error.Io | Error.Poisoned => false, other => { KvDb.close_quiet(move db); fail other } }
+                }
+                if ok { compacts_ok = compacts_ok + 1u64 } else { break }
+            }
+        }
+
+        // Power-loss crash mid-flight while `db` is still live (no graceful close before crash!).
+        std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+        std.sim.Env.disk_crash()
+        KvDb.close_quiet(move db)
+        crashes = crashes + 1u64
+
+        let committed_snap: NemSnap = nem_rows_snap(model.rows.view_of())
+        let tombs_copy: Vec<Vec<u8>> = nem_tombstones_clone(model.tombstones.view_of())
+        let (reopened, adopted) = nem_verify_reopen(dir, opts, committed_snap, pending, tombs_copy, mut rt)?
+        db = reopened
+        model.rows = nem_rows_clone(adopted.rows.view_of())
+        let _ = rt.sometimes("lsm.crash_reopened", true)
+    }
+
+    let final_snap: NemSnap = nem_rows_snap(model.rows.view_of())
+    KvDb.close_quiet(move db)
+    LsmEpochOutcome { final_snap, crashes, writes_ok, writes_failed, flushes_ok, compacts_ok }
+}
+
+// ---------------------------------------------------------------------------
+// Test 2 core: SimNet + SimPoll + SimFs TCP KV + ReachTracker + Porcupine :info
+// ---------------------------------------------------------------------------
+
+/// Linearizable per-key register model for `pkg/verify`'s Porcupine checker (`0` = absent).
+@derive(std.Eq, std.Ord, std.Hash, Copy)
+pub enum NemKvOp {
+    Put { v: u64 },
+    Del,
+    Get { got: u64 },
+}
+
+@derive(Copy)
+pub struct NemKvModel {}
+
+impl verify.Model<u64, NemKvOp> for NemKvModel {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0u64) }
+    fn actions(_m: Self, s: u64, mut out: Vec<NemKvOp>) {
+        out.push(NemKvOp.Put { v: s + 1u64 })
+        out.push(NemKvOp.Del)
+        out.push(NemKvOp.Get { got: s })
+    }
+    fn step(_m: Self, s: u64, a: NemKvOp) -> Option<u64> {
+        match a {
+            NemKvOp.Put { v } => Option.Some(v),
+            NemKvOp.Del => Option.Some(0u64),
+            NemKvOp.Get { got } => if got == s { Option.Some(s) } else { Option<u64>.None },
+        }
+    }
+    fn check(_m: Self, _s: u64, mut _broken: Vec<verify.FailureId>) {}
+}
+
+impl verify.Named<NemKvOp> for NemKvModel {
+    fn action_name(_m: Self, a: NemKvOp) -> str {
+        match a {
+            NemKvOp.Put { v } => "put(${v})",
+            NemKvOp.Del => "del",
+            NemKvOp.Get { got } => "get->${got}",
+        }
+    }
+}
+
+priv fn nem_parse_u64(s: str) -> Option<u64> {
+    if s.len == 0u64 || s.len > 20u64 { return Option<u64>.None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len {
+        let ch: u8 = s.byte(i)
+        if ch < '0' || ch > '9' { return Option<u64>.None }
+        let d: u64 = (ch - 48u8).to_u64()
+        if acc > (0xffff_ffff_ffff_ffffu64 - d) / 10u64 { return Option<u64>.None }
+        acc = acc * 10u64 + d
+    }
+    Option.Some(acc)
+}
+
+priv fn nem_tag_str(body: str) -> u64 {
+    let b: Vec<u8> = std.bytes.of_str(body)
+    std.hash.wyhash(b.view_of(), 0x517c_c1b7_2722_0a95u64)
+}
+
+priv fn nem_encode_stored_val(val: u64) -> Vec<u8> {
+    let body: str = "v:${val}"
+    let tag: u64 = nem_tag_str(body)
+    std.bytes.of_str("${body}:${tag}")
+}
+
+/// Decodes a value stored in `KvDb`; returns `None` if bytes were corrupted.
+priv fn nem_decode_stored_val(raw: [u8]) -> Option<u64> {
+    let text: str = match (try std.text.from_utf8(owned_vec(raw))) {
+        Result.Ok { value } => value,
+        Result.Err { .. } => return Option<u64>.None,
+    }
+    let parts: Vec<str> = text.split(":")
+    if parts.len() != 3u64 || parts[0u64] != "v" { return Option<u64>.None }
+    let Option.Some(v) = nem_parse_u64(parts[1u64]) else { return Option<u64>.None }
+    let Option.Some(got_tag) = nem_parse_u64(parts[2u64]) else { return Option<u64>.None }
+    let want_tag: u64 = nem_tag_str("v:${v}")
+    if got_tag != want_tag || v == 0u64 { Option<u64>.None } else { Option.Some(v) }
+}
+
+priv fn nem_encode_req(kind: str, req_id: u64, key: u64, val: u64) -> str {
+    let body: str = "${kind}:${req_id}:${key}:${val}"
+    let tag: u64 = nem_tag_str(body)
+    "${body}:${tag}\n"
+}
+
+priv fn nem_encode_rep(req_id: u64, val: u64) -> str {
+    let body: str = "R:${req_id}:${val}"
+    let tag: u64 = nem_tag_str(body)
+    "${body}:${tag}\n"
+}
+
+@derive(Copy)
+priv struct NemWireReq {
+    priv kind: u8,
+    priv req_id: u64,
+    priv key: u64,
+    priv val: u64,
+}
+
+priv fn nem_decode_req(line: str) -> Option<NemWireReq> {
+    let parts: Vec<str> = line.split(":")
+    if parts.len() != 5u64 { return Option<NemWireReq>.None }
+    let kstr: str = parts[0u64]
+    let kind: u8 = if kstr == "P" { 1u8 } else if kstr == "D" { 2u8 } else if kstr == "G" { 3u8 } else { return Option<NemWireReq>.None }
+    let Option.Some(req_id) = nem_parse_u64(parts[1u64]) else { return Option<NemWireReq>.None }
+    let Option.Some(key) = nem_parse_u64(parts[2u64]) else { return Option<NemWireReq>.None }
+    let Option.Some(val) = nem_parse_u64(parts[3u64]) else { return Option<NemWireReq>.None }
+    let Option.Some(got_tag) = nem_parse_u64(parts[4u64]) else { return Option<NemWireReq>.None }
+    let want_tag: u64 = nem_tag_str("${kstr}:${req_id}:${key}:${val}")
+    if got_tag != want_tag { return Option<NemWireReq>.None }
+    Option.Some { value: NemWireReq { kind, req_id, key, val } }
+}
+
+@derive(Copy)
+priv struct NemWireRep {
+    priv req_id: u64,
+    priv val: u64,
+}
+
+priv fn nem_decode_rep(line: str) -> Option<NemWireRep> {
+    let parts: Vec<str> = line.split(":")
+    if parts.len() != 4u64 || parts[0u64] != "R" { return Option<NemWireRep>.None }
+    let Option.Some(req_id) = nem_parse_u64(parts[1u64]) else { return Option<NemWireRep>.None }
+    let Option.Some(val) = nem_parse_u64(parts[2u64]) else { return Option<NemWireRep>.None }
+    let Option.Some(got_tag) = nem_parse_u64(parts[3u64]) else { return Option<NemWireRep>.None }
+    let want_tag: u64 = nem_tag_str("R:${req_id}:${val}")
+    if got_tag != want_tag { return Option<NemWireRep>.None }
+    Option.Some { value: NemWireRep { req_id, val } }
+}
+
+priv fn nem_net_is_eagain(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock => true,
+        _ => false,
+    }
+}
+
+priv fn nem_close_net(move fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = try std.sys.Net.close(move fd)
+}
+
+priv fn nem_send_all(fd: std.os.Fd, s: str) -> bool needs { std.sys.Net } {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    (try std.sys.Net.send(fd, b.view_of())).is_ok()
+}
+
+/// Extracts one `\n`-terminated line from `buf`, consuming through the newline.
+priv fn nem_pop_line(mut buf: std.bytes.Bytes) -> Option<str> {
+    let n: u64 = buf.len()
+    let nl: Option<u64> = Option<u64>.None
+    for i in 0u64..n {
+        if buf.byte(i) == '\n' {
+            nl = Option.Some(i)
+            break
+        }
+    }
+    let Option.Some(pos) = nl else { return Option<str>.None }
+    let slice_bytes: Vec<u8> = owned_vec(buf.view_of()[0u64..pos])
+    buf.consume(pos + 1u64)
+    (try std.text.from_utf8(slice_bytes)).ok()
+}
+
+priv struct NemSrvConn {
+    priv raw_fd: i32,
+    priv rx: std.bytes.Bytes,
+    priv alive: bool,
+}
+
+priv struct NemServer {
+    priv dir: str,
+    priv opts: Config,
+    priv db: Option<KvDb>,
+    priv listener_raw: i32,
+    priv port: u16,
+    priv poll: std.sys.Poller,
+    priv conns: Vec<NemSrvConn>,
+    priv handled: u64,
+    priv crashes: u64,
+}
+
+priv fn nem_server_open(dir: str, opts: Config, port: u16) -> NemServer needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 16 })?
+    let listener_raw: i32 = std.os.into_raw(move listener)
+    let poll_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        std.sys.Poll.register(mut p, listener_raw, std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable))?
+        Result<std.sys.Poller, std.sys.IoError>.Ok { value: p }
+    } catch { e => Result<std.sys.Poller, std.sys.IoError>.Err { error: e } }
+    let poll: std.sys.Poller = match poll_res {
+        Result.Ok { value: p } => p,
+        Result.Err { error } => {
+            nem_close_net(std.os.from_raw(listener_raw))
+            fail error
+        }
+    }
+    let db_res: Result<KvDb, Error> = try {
+        Result<KvDb, Error>.Ok { value: KvDb.open_with(dir, opts)? }
+    } catch { e => Result<KvDb, Error>.Err { error: e } }
+    let db: KvDb = match db_res {
+        Result.Ok { value: d } => d,
+        Result.Err { error } => {
+            let _ = try std.sys.Poll.close(mut poll)
+            nem_close_net(std.os.from_raw(listener_raw))
+            fail error
+        }
+    }
+    NemServer {
+        dir: dir.clone(),
+        opts,
+        db: Option<KvDb>.Some { value: db },
+        listener_raw,
+        port,
+        poll,
+        conns: Vec.new<NemSrvConn>(),
+        handled: 0u64,
+        crashes: 0u64,
+    }
+}
+
+priv fn nem_server_drop_conns(mut srv: NemServer) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0u64..srv.conns.len() {
+        if srv.conns[i].alive {
+            let raw: i32 = srv.conns[i].raw_fd
+            let _ = try std.sys.Poll.deregister(mut srv.poll, raw)
+            nem_close_net(std.os.from_raw(raw))
+            srv.conns[i].alive = false
+        }
+    }
+    srv.conns = Vec.new<NemSrvConn>()
+}
+
+priv fn nem_server_close(move srv: NemServer) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let s: NemServer = srv
+    nem_server_drop_conns(mut s)
+    match s {
+        NemServer { db, listener_raw, poll, .. } => {
+            let p: std.sys.Poller = poll
+            let _ = try std.sys.Poll.deregister(mut p, listener_raw)
+            let _ = try std.sys.Poll.close(mut p)
+            nem_close_net(std.os.from_raw(listener_raw))
+            match move db { Option.Some(d) => KvDb.close_quiet(move d), Option.None => () }
+        }
+    }
+}
+
+priv fn nem_server_accept_all(mut srv: NemServer) needs { std.sys.Net, std.sys.Poll } {
+    let listener: std.os.Fd = std.os.from_raw(srv.listener_raw)
+    for _ in 0u64..8u64 {
+        let got: Result<std.os.Fd, std.sys.IoError> = try {
+            Result<std.os.Fd, std.sys.IoError>.Ok { value: std.sys.Net.accept_nonblocking(listener)? }
+        } catch { e => Result<std.os.Fd, std.sys.IoError>.Err { error: e } }
+        match got {
+            Result.Ok { value: cfd } => {
+                let raw: i32 = std.os.into_raw(move cfd)
+                let tok: u64 = srv.conns.len() + 1u64
+                let _ = try std.sys.Poll.register(mut srv.poll, raw, std.sys.Token { raw: tok }, std.sys.Interest.of(.Readable))
+                srv.conns.push(NemSrvConn { raw_fd: raw, rx: std.bytes.Bytes.new(), alive: true })
+            }
+            Result.Err { .. } => break,
+        }
+    }
+    let _ = std.os.into_raw(move listener)
+}
+
+priv fn nem_server_crash_and_reopen(mut srv: NemServer, mut rt: verify.ReachTracker) needs {
+    std.sim.TapeCtrl,
+    std.sim.Disk,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.test.Asserts,
+} fails { Error } {
+    nem_server_drop_conns(mut srv)
+    std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+    std.sim.Env.disk_crash()
+    // Close before reopening: SimFs.disk_crash clears fs.fds, so closing stale fds after open can
+    // close the fresh handle's reused slots.
+    let old: Option<KvDb> = move srv.db
+    srv.db = Option<KvDb>.None
+    match move old { Option.Some(d) => KvDb.close_quiet(move d), Option.None => () }
+    let fresh: KvDb = KvDb.open_with(srv.dir, srv.opts)?
+    let fsck_ok: bool = (try fresh.fsck()).is_ok()
+    let empty: Option<KvDb> = move srv.db
+    srv.db = Option<KvDb>.Some { value: fresh }
+    match move empty { Option.Some(d) => KvDb.close_quiet(move d), Option.None => () }
+    assert rt.always("net.fsck_after_crash", fsck_ok)
+    srv.crashes = srv.crashes + 1u64
+}
+
+priv fn nem_server_step(mut srv: NemServer, mut rt: verify.ReachTracker) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.test.Asserts,
+} {
+    let evs: Vec<std.sys.PollEvent> = Vec.new<std.sys.PollEvent>()
+    let _ = try std.sys.Poll.wait(mut srv.poll, mut evs, Option.Some(1_000_000u64))
+    nem_server_accept_all(mut srv)
+
+    for i in 0u64..srv.conns.len() {
+        if !srv.conns[i].alive { continue }
+        let raw: i32 = srv.conns[i].raw_fd
+        let fd: std.os.Fd = std.os.from_raw(raw)
+        let drop_conn: bool = false
+        for _ in 0u64..8u64 {
+            let step: Result<u64, std.sys.IoError> = try {
+                Result<u64, std.sys.IoError>.Ok { value: std.sys.Net.recv(fd, mut srv.conns[i].rx)? }
+            } catch { e => Result<u64, std.sys.IoError>.Err { error: e } }
+            match step {
+                Result.Ok { value: 0u64 } => { drop_conn = true; break }
+                Result.Ok { .. } => ()
+                Result.Err { error } => {
+                    if !nem_net_is_eagain(error) { drop_conn = true }
+                    break
+                }
+            }
+        }
+        while !drop_conn {
+            let Option.Some(line) = nem_pop_line(mut srv.conns[i].rx) else { break }
+            let Option.Some(req) = nem_decode_req(line) else {
+                drop_conn = true
+                break
+            }
+            let key_bytes: Vec<u8> = nem_lsm_key(req.key)
+            if req.kind == 1u8 {
+                let val_bytes: Vec<u8> = nem_encode_stored_val(req.val)
+                let ok: bool = match move srv.db { Option.Some(d) => { let r = (try d.put(key_bytes.view_of(), val_bytes.view_of())).is_ok(); srv.db = Option<KvDb>.Some { value: d }; r }, Option.None => { srv.db = Option<KvDb>.None; false } }
+                if ok {
+                    srv.handled = srv.handled + 1u64
+                    if !nem_send_all(fd, nem_encode_rep(req.req_id, 0u64)) { drop_conn = true }
+                } else {
+                    drop_conn = true
+                }
+            } else if req.kind == 2u8 {
+                let ok: bool = match move srv.db { Option.Some(d) => { let r = (try d.delete(key_bytes.view_of())).is_ok(); srv.db = Option<KvDb>.Some { value: d }; r }, Option.None => { srv.db = Option<KvDb>.None; false } }
+                if ok {
+                    srv.handled = srv.handled + 1u64
+                    if !nem_send_all(fd, nem_encode_rep(req.req_id, 0u64)) { drop_conn = true }
+                } else {
+                    drop_conn = true
+                }
+            } else {
+                let got_res: Result<Option<Vec<u8>>, Error> = match move srv.db {
+                    Option.Some(d) => {
+                        let r: Result<Option<Vec<u8>>, Error> = try { Result<Option<Vec<u8>>, Error>.Ok { value: d.get(key_bytes.view_of())? } } catch { e => Result<Option<Vec<u8>>, Error>.Err { error: e } }
+                        srv.db = Option<KvDb>.Some { value: d }
+                        r
+                    }
+                    Option.None => { srv.db = Option<KvDb>.None; Result<Option<Vec<u8>>, Error>.Err { error: Error.Io } }
+                }
+                match got_res {
+                    Result.Ok { value: Option.None } => {
+                        srv.handled = srv.handled + 1u64
+                        if !nem_send_all(fd, nem_encode_rep(req.req_id, 0u64)) { drop_conn = true }
+                    }
+                    Result.Ok { value: Option.Some(raw_v) } => {
+                        let dec: Option<u64> = nem_decode_stored_val(raw_v.view_of())
+                        let valid: bool = dec is Option.Some
+                        assert rt.always("net.no_corrupted_value", valid)
+                        let out_v: u64 = dec ?? 0u64
+                        srv.handled = srv.handled + 1u64
+                        if !nem_send_all(fd, nem_encode_rep(req.req_id, out_v)) { drop_conn = true }
+                    }
+                    Result.Err { .. } => { drop_conn = true }
+                }
+            }
+        }
+        if drop_conn {
+            let _ = try std.sys.Poll.deregister(mut srv.poll, raw)
+            nem_close_net(move fd)
+            srv.conns[i].alive = false
+        } else {
+            let _ = std.os.into_raw(move fd)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct NemInFlight {
+    priv req_id: u64,
+    priv key: u64,
+    priv op: NemKvOp,
+    priv invoke_t: u64,
+    priv deadline_ns: u64,
+}
+
+priv struct NemClient {
+    priv client_id: u16,
+    priv raw_fd: Option<i32>,
+    priv poll: std.sys.Poller,
+    priv rx: std.bytes.Bytes,
+    priv inflight: Option<NemInFlight>,
+}
+
+priv fn nem_client_new(client_id: u16) -> NemClient needs { std.sys.Poll } fails { std.sys.IoError } {
+    NemClient {
+        client_id,
+        raw_fd: Option<i32>.None,
+        poll: std.sys.Poll.open()?,
+        rx: std.bytes.Bytes.new(),
+        inflight: Option<NemInFlight>.None,
+    }
+}
+
+priv fn nem_client_disconnect(mut cli: NemClient) needs { std.sys.Net, std.sys.Poll } {
+    if cli.raw_fd is Option.Some(raw) {
+        let _ = try std.sys.Poll.deregister(mut cli.poll, raw)
+        nem_close_net(std.os.from_raw(raw))
+        cli.raw_fd = Option<i32>.None
+    }
+    cli.rx.clear()
+}
+
+priv fn nem_client_close(move cli: NemClient) needs { std.sys.Net, std.sys.Poll } {
+    let c: NemClient = cli
+    nem_client_disconnect(mut c)
+    match c {
+        NemClient { poll, .. } => {
+            let p: std.sys.Poller = poll
+            let _ = try std.sys.Poll.close(mut p)
+        }
+    }
+}
+
+priv fn nem_client_ensure_conn(mut cli: NemClient, port: u16) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if cli.raw_fd is Option.Some { return true }
+    let res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result<std.os.Fd, std.sys.IoError>.Ok {
+            value: std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.Some { value: std.os.Timespec { sec: 0, nsec: 15_000_000 } })?
+        }
+    } catch { e => Result<std.os.Fd, std.sys.IoError>.Err { error: e } }
+    match res {
+        Result.Ok { value: fd } => {
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let raw: i32 = std.os.into_raw(move fd)
+            let _ = try std.sys.Poll.register(mut cli.poll, raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))
+            cli.raw_fd = Option.Some(raw)
+            true
+        }
+        Result.Err { .. } => false,
+    }
+}
+
+/// Retires an in-flight call as `:info` (if a write) and allocates a fresh client ID per Jepsen/Porcupine
+/// so a delayed packet from the old connection can never violate per-client program order.
+priv fn nem_client_abort_inflight(
+    mut cli: NemClient,
+    mut calls: Vec<verify.Call<NemKvOp>>,
+    mut info_count: u64,
+    mut next_client_id: u16,
+) needs { std.sys.Net, std.sys.Poll } {
+    if cli.inflight is Option.Some(inf) {
+        if !(inf.op is NemKvOp.Get { .. }) {
+            calls.push(verify.Call.indeterminate<NemKvOp>(cli.client_id, inf.invoke_t, inf.key, inf.op))
+            info_count = info_count + 1u64
+            cli.client_id = next_client_id
+            next_client_id = next_client_id + 1u16
+        }
+        cli.inflight = Option<NemInFlight>.None
+    }
+    nem_client_disconnect(mut cli)
+}
+
+priv fn nem_client_start_op(
+    mut cli: NemClient,
+    port: u16,
+    req_id: u64,
+    key: u64,
+    op: NemKvOp,
+    timeout_ns: u64,
+    mut calls: Vec<verify.Call<NemKvOp>>,
+    mut info_count: u64,
+    mut next_client_id: u16,
+) -> bool needs { std.sim.ClockCtrl, std.sys.Net, std.sys.Poll } {
+    if cli.inflight is Option.Some { return false }
+    if !nem_client_ensure_conn(mut cli, port) { return false }
+    let Option.Some(raw) = cli.raw_fd else { return false }
+    let wire: str = match op {
+        NemKvOp.Put { v } => nem_encode_req("P", req_id, key, v),
+        NemKvOp.Del => nem_encode_req("D", req_id, key, 0u64),
+        NemKvOp.Get { .. } => nem_encode_req("G", req_id, key, 0u64),
+    }
+    let invoke_t: u64 = std.sim.Env.now_ns()
+    cli.inflight = Option.Some { value: NemInFlight { req_id, key, op, invoke_t, deadline_ns: invoke_t + timeout_ns } }
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let sent: bool = nem_send_all(fd, wire)
+    let _ = std.os.into_raw(move fd)
+    if !sent {
+        nem_client_abort_inflight(mut cli, mut calls, mut info_count, mut next_client_id)
+        return false
+    }
+    true
+}
+
+priv fn nem_client_poll(
+    mut cli: NemClient,
+    mut calls: Vec<verify.Call<NemKvOp>>,
+    mut completed_count: u64,
+    mut info_count: u64,
+    mut next_client_id: u16,
+    mut rt: verify.ReachTracker,
+) -> Option<u64> needs { std.sim.ClockCtrl, std.sys.Net, std.sys.Poll, std.test.Asserts } {
+    let Option.Some(inf) = cli.inflight else { return Option<u64>.None }
+    let Option.Some(raw) = cli.raw_fd else {
+        nem_client_abort_inflight(mut cli, mut calls, mut info_count, mut next_client_id)
+        return Option<u64>.None
+    }
+    let evs: Vec<std.sys.PollEvent> = Vec.new<std.sys.PollEvent>()
+    let _ = try std.sys.Poll.wait(mut cli.poll, mut evs, Option.Some(1_000_000u64))
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let broken: bool = false
+    for _ in 0u64..8u64 {
+        let step: Result<u64, std.sys.IoError> = try {
+            Result<u64, std.sys.IoError>.Ok { value: std.sys.Net.recv(fd, mut cli.rx)? }
+        } catch { e => Result<u64, std.sys.IoError>.Err { error: e } }
+        match step {
+            Result.Ok { value: 0u64 } => { broken = true; break }
+            Result.Ok { .. } => ()
+            Result.Err { error } => {
+                if !nem_net_is_eagain(error) { broken = true }
+                break
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+
+    if !broken {
+        while true {
+            let Option.Some(line) = nem_pop_line(mut cli.rx) else { break }
+            let Option.Some(rep) = nem_decode_rep(line) else {
+                broken = true
+                break
+            }
+            if rep.req_id == inf.req_id {
+                let return_t: u64 = std.sim.Env.now_ns()
+                let done_op: NemKvOp = match inf.op {
+                    NemKvOp.Put { v } => NemKvOp.Put { v },
+                    NemKvOp.Del => NemKvOp.Del,
+                    NemKvOp.Get { .. } => {
+                        assert rt.always("net.no_corrupted_value", rep.val < 1_000_000u64)
+                        NemKvOp.Get { got: rep.val }
+                    }
+                }
+                calls.push(verify.Call.completed<NemKvOp>(cli.client_id, inf.invoke_t, return_t, inf.key, done_op))
+                completed_count = completed_count + 1u64
+                cli.inflight = Option<NemInFlight>.None
+                return Option.Some(rep.val)
+            }
+        }
+    }
+
+    if broken || std.sim.Env.now_ns() >= inf.deadline_ns {
+        nem_client_abort_inflight(mut cli, mut calls, mut info_count, mut next_client_id)
+    }
+    Option<u64>.None
+}
+
+/// Runs one synchronous verified Put + Get round-trip on a fresh client to prove recovery after a
+/// partition heal or server crash.
+priv fn nem_verify_roundtrip(
+    mut srv: NemServer,
+    key: u64,
+    val: u64,
+    mut next_req_id: u64,
+    mut next_client_id: u16,
+    mut calls: Vec<verify.Call<NemKvOp>>,
+    mut completed_count: u64,
+    mut info_count: u64,
+    mut rt: verify.ReachTracker,
+) -> bool needs {
+    std.sim.ClockCtrl,
+    std.sim.NetCtrl,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.test.Asserts,
+} fails { std.sys.IoError } {
+    let probe: NemClient = nem_client_new(next_client_id)?
+    next_client_id = next_client_id + 1u16
+
+    let put_req: u64 = next_req_id
+    next_req_id = next_req_id + 1u64
+    let put_ok: bool = false
+    if nem_client_start_op(mut probe, srv.port, put_req, key, NemKvOp.Put { v: val }, 80_000_000u64, mut calls, mut info_count, mut next_client_id) {
+        for _ in 0u64..40u64 {
+            std.sim.Env.advance_ns(3_000_000u64)
+            nem_server_step(mut srv, mut rt)
+            if nem_client_poll(mut probe, mut calls, mut completed_count, mut info_count, mut next_client_id, mut rt) is Option.Some {
+                put_ok = true
+                break
+            }
+        }
+    }
+    if !put_ok {
+        nem_client_close(move probe)
+        return false
+    }
+
+    let get_req: u64 = next_req_id
+    next_req_id = next_req_id + 1u64
+    let got_val: Option<u64> = Option<u64>.None
+    if nem_client_start_op(mut probe, srv.port, get_req, key, NemKvOp.Get { got: 0u64 }, 80_000_000u64, mut calls, mut info_count, mut next_client_id) {
+        for _ in 0u64..40u64 {
+            std.sim.Env.advance_ns(3_000_000u64)
+            nem_server_step(mut srv, mut rt)
+            let r: Option<u64> = nem_client_poll(mut probe, mut calls, mut completed_count, mut info_count, mut next_client_id, mut rt)
+            if r is Option.Some {
+                got_val = r
+                break
+            }
+        }
+    }
+    nem_client_close(move probe)
+    match got_val {
+        Option.Some(v) => v == val,
+        Option.None => false,
+    }
+}
+
+priv fn nem_calls_digest(calls: [verify.Call<NemKvOp>]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    for i in 0u64..calls.len {
+        let c: verify.Call<NemKvOp> = calls[i]
+        let (tag, v): (u64, u64) = match c.op {
+            NemKvOp.Put { v } => (1u64, v),
+            NemKvOp.Del => (2u64, 0u64),
+            NemKvOp.Get { got } => (3u64, got),
+        }
+        let (ind, ret_t): (u64, u64) = match c.return_t {
+            Option.Some(rt) => (0u64, rt),
+            Option.None => (1u64, 0u64),
+        }
+        h = std.hash.wymix(h ^ c.client.to_u64(), c.invoke_t ^ ret_t)
+        h = std.hash.wymix(h ^ c.key, (tag << 48u64) ^ (ind << 40u64) ^ v)
+    }
+    h
+}
+
+@derive(std.Eq, std.Show)
+priv struct SimNetSummary {
+    priv calls_len: u64,
+    priv completed: u64,
+    priv indeterminate: u64,
+    priv calls_digest: u64,
+    priv end_mono_ns: u64,
+    priv reach_summary: str,
+}
+
+priv fn run_simnet_nemesis(seed: u64) -> SimNetSummary needs {
+    std.sim.TapeCtrl,
+    std.sim.ClockCtrl,
+    std.sim.NetCtrl,
+    std.sim.Disk,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.test.Asserts,
+} fails { Error, std.sys.IoError } {
+    let port: u16 = 9700u16
+    let opts: Config = Config {
+        memtable_bytes: 4096u64,
+        blob_threshold: 256u64,
+        l0_trigger: 2u32,
+        l1_max_bytes: 2048u64,
+        level_ratio: 2u64,
+        target_file_bytes: 2048u64,
+        checksum: ChecksumKind.Xxh64,
+        durability: Durability.Stable,
+        verify_on_open: VerifyMode.Full,
+        auto_compact: false,
+    }
+
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Always, "net.no_corrupted_value")
+    rt.expect(.Always, "net.fsck_after_crash")
+    rt.expect(.Always, "net.linearizable")
+    rt.expect(.Sometimes, "net.recovery_after_crash")
+    rt.expect(.Sometimes, "net.recovery_after_partition")
+    rt.expect(.Sometimes, "net.info_recorded")
+
+    let srv: NemServer = nem_server_open("/nem_net_kv", opts, port)?
+    defer nem_server_close(move srv)
+    let c0: NemClient = nem_client_new(0u16)?
+    defer nem_client_close(move c0)
+    let c1: NemClient = nem_client_new(1u16)?
+    defer nem_client_close(move c1)
+    let c2: NemClient = nem_client_new(2u16)?
+    defer nem_client_close(move c2)
+    let next_client_id: u16 = 3u16
+    let next_req_id: u64 = 1u64
+    let next_val: u64 = 1u64 + (seed % 50u64)
+
+    let calls: Vec<verify.Call<NemKvOp>> = Vec.new<verify.Call<NemKvOp>>()
+    let completed_count: u64 = 0u64
+    let info_count: u64 = 0u64
+
+    let faults: std.sim.NetFaults = std.sim.NetFaults {
+        short_io: true,
+        eagain_one_in: 4u64,
+        reset_one_in: 14u64,
+        base_delay_ns: 2_000_000u64,
+        max_jitter_ns: 4_000_000u64,
+        connect_timeout_one_in: 0u64,
+    }
+    std.sim.Env.set_net_faults(faults)
+
+    // Phase A: Concurrent overlapping TCP ops under short I/O, EAGAIN, and ECONNRESET.
+    for tick in 0u64..28u64 {
+        if tick < 18u64 {
+            let slot: u64 = std.sim.TapeCtrl.pick(3u64)
+            let key: u64 = std.sim.TapeCtrl.pick(3u64)
+            let kind: u64 = std.sim.TapeCtrl.pick(3u64)
+            let op: NemKvOp = if kind == 0u64 {
+                let v: u64 = next_val
+                next_val = next_val + 1u64
+                NemKvOp.Put { v }
+            } else if kind == 1u64 {
+                NemKvOp.Del
+            } else {
+                NemKvOp.Get { got: 0u64 }
+            }
+            let rid: u64 = next_req_id
+            next_req_id = next_req_id + 1u64
+            if slot == 0u64 {
+                let _ = nem_client_start_op(mut c0, port, rid, key, op, 35_000_000u64, mut calls, mut info_count, mut next_client_id)
+            } else if slot == 1u64 {
+                let _ = nem_client_start_op(mut c1, port, rid, key, op, 35_000_000u64, mut calls, mut info_count, mut next_client_id)
+            } else {
+                let _ = nem_client_start_op(mut c2, port, rid, key, op, 35_000_000u64, mut calls, mut info_count, mut next_client_id)
+            }
+        }
+        std.sim.Env.advance_ns(4_000_000u64)
+        nem_server_step(mut srv, mut rt)
+        let _ = nem_client_poll(mut c0, mut calls, mut completed_count, mut info_count, mut next_client_id, mut rt)
+        let _ = nem_client_poll(mut c1, mut calls, mut completed_count, mut info_count, mut next_client_id, mut rt)
+        let _ = nem_client_poll(mut c2, mut calls, mut completed_count, mut info_count, mut next_client_id, mut rt)
+        if tick == 10u64 { match move srv.db { Option.Some(d) => { let _ = try d.flush(); srv.db = Option<KvDb>.Some { value: d } }, Option.None => { srv.db = Option<KvDb>.None } } }
+        if tick == 16u64 { match move srv.db { Option.Some(d) => { let _ = try d.compact_step(); srv.db = Option<KvDb>.Some { value: d } }, Option.None => { srv.db = Option<KvDb>.None } } }
+    }
+
+    // Phase B: Symmetric network partition (`partition_both`) -> in-flight write times out as `:info` -> `heal_both` -> verified recovery.
+    let ep_srv: std.sim.Endpoint = std.sim.Endpoint.loopback(port)
+    let ep_host: std.sim.Endpoint = std.sim.Endpoint.host(std.sim.SIMNET_LOOPBACK)
+    std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 5_000_000u64 })
+    let part_cli: NemClient = nem_client_new(next_client_id)?
+    defer nem_client_close(move part_cli)
+    next_client_id = next_client_id + 1u16
+    let p_key: u64 = std.sim.TapeCtrl.pick(3u64)
+    let p_val: u64 = next_val
+    next_val = next_val + 1u64
+    let p_rid: u64 = next_req_id
+    next_req_id = next_req_id + 1u64
+    let _ = nem_client_start_op(mut part_cli, port, p_rid, p_key, NemKvOp.Put { v: p_val }, 25_000_000u64, mut calls, mut info_count, mut next_client_id)
+    std.sim.Env.partition_both(ep_host, ep_srv)
+    for _ in 0u64..8u64 {
+        std.sim.Env.advance_ns(5_000_000u64)
+        nem_server_step(mut srv, mut rt)
+        let _ = nem_client_poll(mut part_cli, mut calls, mut completed_count, mut info_count, mut next_client_id, mut rt)
+        let _ = nem_client_poll(mut c0, mut calls, mut completed_count, mut info_count, mut next_client_id, mut rt)
+        let _ = nem_client_poll(mut c1, mut calls, mut completed_count, mut info_count, mut next_client_id, mut rt)
+        let _ = nem_client_poll(mut c2, mut calls, mut completed_count, mut info_count, mut next_client_id, mut rt)
+    }
+    std.sim.Env.heal_both(ep_host, ep_srv)
+    std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+    let rec_part_val: u64 = next_val
+    next_val = next_val + 1u64
+    let part_ok: bool = nem_verify_roundtrip(
+        mut srv,
+        p_key,
+        rec_part_val,
+        mut next_req_id,
+        mut next_client_id,
+        mut calls,
+        mut completed_count,
+        mut info_count,
+        mut rt,
+    )?
+    let _ = rt.sometimes("net.recovery_after_partition", part_ok)
+
+    // Phase C: Server disk crash + reopen while a write is in flight.
+    std.sim.Env.set_net_faults(faults)
+    let crash_cli: NemClient = nem_client_new(next_client_id)?
+    defer nem_client_close(move crash_cli)
+    next_client_id = next_client_id + 1u16
+    let c_key: u64 = std.sim.TapeCtrl.pick(3u64)
+    let c_val: u64 = next_val
+    next_val = next_val + 1u64
+    let c_rid: u64 = next_req_id
+    next_req_id = next_req_id + 1u64
+    let _ = nem_client_start_op(mut crash_cli, port, c_rid, c_key, NemKvOp.Put { v: c_val }, 30_000_000u64, mut calls, mut info_count, mut next_client_id)
+    if std.sim.TapeCtrl.pick(2u64) == 1u64 {
+        std.sim.Env.advance_ns(6_000_000u64)
+        nem_server_step(mut srv, mut rt)
+    }
+    nem_server_crash_and_reopen(mut srv, mut rt)?
+    for _ in 0u64..8u64 {
+        std.sim.Env.advance_ns(5_000_000u64)
+        nem_server_step(mut srv, mut rt)
+        let _ = nem_client_poll(mut crash_cli, mut calls, mut completed_count, mut info_count, mut next_client_id, mut rt)
+        let _ = nem_client_poll(mut c0, mut calls, mut completed_count, mut info_count, mut next_client_id, mut rt)
+        let _ = nem_client_poll(mut c1, mut calls, mut completed_count, mut info_count, mut next_client_id, mut rt)
+        let _ = nem_client_poll(mut c2, mut calls, mut completed_count, mut info_count, mut next_client_id, mut rt)
+    }
+
+    // Drain any remaining in-flight ops, then verify post-crash recovery on clean network.
+    nem_client_abort_inflight(mut crash_cli, mut calls, mut info_count, mut next_client_id)
+    nem_client_abort_inflight(mut c0, mut calls, mut info_count, mut next_client_id)
+    nem_client_abort_inflight(mut c1, mut calls, mut info_count, mut next_client_id)
+    nem_client_abort_inflight(mut c2, mut calls, mut info_count, mut next_client_id)
+    std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+
+    let rec_crash_val: u64 = next_val
+    next_val = next_val + 1u64
+    let crash_ok: bool = nem_verify_roundtrip(
+        mut srv,
+        c_key,
+        rec_crash_val,
+        mut next_req_id,
+        mut next_client_id,
+        mut calls,
+        mut completed_count,
+        mut info_count,
+        mut rt,
+    )?
+    let _ = rt.sometimes("net.recovery_after_crash", crash_ok)
+
+    // Read every key after crash recovery to anchor all `:info` writes against final durable state.
+    for k_idx in 0u64..3u64 {
+        let reader: NemClient = nem_client_new(next_client_id)?
+        next_client_id = next_client_id + 1u16
+        let rid: u64 = next_req_id
+        next_req_id = next_req_id + 1u64
+        if nem_client_start_op(mut reader, port, rid, k_idx, NemKvOp.Get { got: 0u64 }, 80_000_000u64, mut calls, mut info_count, mut next_client_id) {
+            for _ in 0u64..30u64 {
+                std.sim.Env.advance_ns(2_000_000u64)
+                nem_server_step(mut srv, mut rt)
+                if nem_client_poll(mut reader, mut calls, mut completed_count, mut info_count, mut next_client_id, mut rt) is Option.Some {
+                    break
+                }
+            }
+        }
+        nem_client_close(move reader)
+    }
+
+    let _ = rt.sometimes("net.info_recorded", info_count > 0u64)
+
+    // Verify Porcupine linearizability with `:info` indeterminate calls.
+    let digest: u64 = nem_calls_digest(calls.view_of())
+    let calls_len: u64 = calls.len()
+    let kv_spec = verify.spec<NemKvModel, u64, NemKvOp>(NemKvModel {})
+    let proof: verify.Proof<verify.Call<NemKvOp>> = kv_spec.try_linearizable(
+        move calls,
+        name: "kv_simnet_nemesis",
+    )
+    assert rt.always("net.linearizable", proof is verify.Proof.Proved { .. })
+
+    // Negative control: confirm Porcupine rejects a stale read after a completed write.
+    let bad_history: Vec<verify.Call<NemKvOp>> = [
+        verify.Call.completed<NemKvOp>(0u16, 0u64, 10u64, 0u64, NemKvOp.Put { v: 7u64 }),
+        verify.Call.completed<NemKvOp>(1u16, 20u64, 30u64, 0u64, NemKvOp.Get { got: 0u64 }),
+    ]
+    let bad_proof: verify.Proof<verify.Call<NemKvOp>> = kv_spec.try_linearizable(
+        move bad_history,
+        name: "kv_simnet_control",
+    )
+    assert bad_proof is verify.Proof.Violated { .. }
+    rt.assert_all()
+
+    let end_mono_ns: u64 = std.sim.Env.now_ns()
+    let reach_summary: str = rt.summary()
+
+    SimNetSummary {
+        calls_len,
+        completed: completed_count,
+        indeterminate: info_count,
+        calls_digest: digest,
+        end_mono_ns,
+        reach_summary,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3 core: Combined deterministic Nemesis transcript for `bt1_` replay
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+priv struct NemesisTranscript {
+    priv nonce: Vec<u8>,
+    priv lsm_digest: u64,
+    priv lsm_crashes: u64,
+    priv lsm_writes_ok: u64,
+    priv net: SimNetSummary,
+}
+
+priv fn run_full_nemesis_transcript(seed: u64) -> NemesisTranscript needs {
+    std.sim.TapeCtrl,
+    std.sim.ClockCtrl,
+    std.sim.NetCtrl,
+    std.sim.Disk,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.test.Asserts,
+} fails { Error, std.sys.IoError, std.os.Errno } {
+    let nonce: Vec<u8> = std.sys.Random.bytes(16u64)?
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    let lsm: LsmEpochOutcome = run_lsm_nemesis(seed, mut rt)?
+    rt.assert_all()
+    let net: SimNetSummary = run_simnet_nemesis(seed)?
+    NemesisTranscript {
+        nonce,
+        lsm_digest: nem_snap_digest(lsm.final_snap),
+        lsm_crashes: lsm.crashes,
+        lsm_writes_ok: lsm.writes_ok,
+        net,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Seeded Nemesis tests (`blood sim --engine auto --seeds 32` + `blood test`)
+// ---------------------------------------------------------------------------
+
+test "nemesis: crash-consistent LSM, WAL, with_tx, and compaction match model under SimFs faults" (seed: u64) {
+    provide {
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimDisk,
+        std.sim.SimEnvStore,
+        std.sim.SimHost,
+    } {
+        std.sim.Env.seed(seed)
+        let rt: verify.ReachTracker = verify.ReachTracker.new()
+        let out: LsmEpochOutcome = run_lsm_nemesis(seed, mut rt)?
+        assert out.crashes == 3u64
+        assert out.writes_ok >= 3u64
+        rt.assert_all()
+    }
+}
+
+test "nemesis: SimNet TCP KV linearizes with Porcupine :info and hits Antithesis reachability" (seed: u64) {
+    provide {
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimDisk,
+        std.sim.SimEnvStore,
+        std.sim.SimHost,
+    } {
+        std.sim.Env.seed(seed)
+        let s: SimNetSummary = run_simnet_nemesis(seed)?
+        assert s.completed > 0u64
+        assert s.indeterminate > 0u64
+        assert s.calls_len == s.completed + s.indeterminate
+    }
+}
+
+test "nemesis: seeded KV crash and SimNet run replays bit-for-bit from bt1_ token" (seed: u64) {
+    let run1: Option<NemesisTranscript> = Option<NemesisTranscript>.None
+    let token: str = ""
+    provide {
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimDisk,
+        std.sim.SimEnvStore,
+        std.sim.SimHost,
+    } {
+        std.sim.Env.seed(seed)
+        run1 = Option.Some(run_full_nemesis_transcript(seed)?)
+        token = std.sim.Env.replay_token("kv_nemesis", seed)
+    }
+    let Option.Some(t1) = run1 else { assert false; return }
+    assert token.starts_with("bt1_")
+
+    let rep: std.tape.Replay = std.tape.decode_token(token)?
+    assert rep.suite == "kv_nemesis" && rep.seed == seed && rep.draws.len() > 0u64
+
+    provide {
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimDisk,
+        std.sim.SimEnvStore,
+        std.sim.SimHost,
+    } {
+        std.sim.Env.replay_strict(rep.draws)
+        let t2: NemesisTranscript = run_full_nemesis_transcript(seed)?
+        assert t2 == t1
+        assert std.sim.Env.check_exact() is Option.None
+    }
+}

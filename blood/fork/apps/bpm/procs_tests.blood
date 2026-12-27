@@ -1,0 +1,1229 @@
+/// The process data layer's proof: `/proc` text with hostile names, CPU rates across readings and
+/// reused pids, Darwin records decoded from synthetic bytes, and a full Linux reading through a
+/// `/proc` held in memory.
+namespace bpm.procs
+
+priv fn bytes_of(s: str) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+/// A `/proc/<pid>/stat` line for `comm` with the fields a row reads filled in.
+priv fn stat_line(pid: u64, comm: str, ppid: u64, utime: u64, stime: u64, threads: u64, start: u64) -> str {
+    "$pid ($comm) S $ppid 1 1 0 -1 4194304 100 0 0 0 $utime $stime 0 0 20 0 $threads 0 $start 1000000 250 0\n"
+}
+
+test "a stat line reads its fields after the last parenthesis" {
+    let b: std.bytes.Bytes = bytes_of(stat_line(42, "a) R 7 (x", 7, 150, 50, 3, 12345))
+    let .Some(s) = parse_linux_stat(b.view_of()) else { assert false; return }
+    assert s.pid == 42
+    assert s.comm == "a) R 7 (x"
+    assert s.ppid == 7
+    assert s.state == State.Sleeping
+    assert s.utime == 150 && s.stime == 50
+    assert s.threads == 3
+    assert s.start_ticks == 12345
+    assert s.kind == Kind.User
+}
+
+test "the PF_KTHREAD flag marks a kernel thread" {
+    let b: std.bytes.Bytes = bytes_of("33 (kworker/0:1-events) I 2 0 0 0 -1 69238880 0 0 0 0 0 4 0 0 20 0 1 0 50 0 0 0\n")
+    let .Some(s) = parse_linux_stat(b.view_of()) else { assert false; return }
+    assert s.kind == Kind.Kernel
+    assert s.state == State.Idle
+}
+
+test "a stat name keeps spaces, control bytes and escape sequences as they are" {
+    let b: std.bytes.Bytes = bytes_of(stat_line(9, "evil \x1b[2J\n(name)", 1, 0, 0, 1, 1))
+    let .Some(s) = parse_linux_stat(b.view_of()) else { assert false; return }
+    assert s.comm == "evil \x1b[2J\n(name)"
+    assert s.ppid == 1
+}
+
+test "a truncated or unparenthesised stat line is refused" {
+    let short: std.bytes.Bytes = bytes_of("12 (x) S 1 2")
+    assert parse_linux_stat(short.view_of()) is .None
+    let none: std.bytes.Bytes = bytes_of("12 x S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20")
+    assert parse_linux_stat(none.view_of()) is .None
+}
+
+test "status gives the effective uid, the real one beside it, and the resident set" {
+    let b: std.bytes.Bytes = bytes_of("Name:\tbash\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\nVmRSS:\t    2048 kB\nThreads:\t1\n")
+    let st: LinuxStatus = parse_linux_status(b.view_of())
+    assert st.uid == 1000 && st.ruid == 1000
+    assert st.rss_bytes == 2048 * 1024
+    let kernel: std.bytes.Bytes = bytes_of("Name:\tkthreadd\nUid:\t0\t0\t0\t0\n")
+    assert parse_linux_status(kernel.view_of()).rss_bytes == 0
+}
+
+test "a setuid process shows its effective uid, with the real one kept as ruid" {
+    let b: std.bytes.Bytes = bytes_of("Name:\tfusermount3\nUid:\t1000\t0\t0\t0\nGid:\t1000\t1000\t1000\t1000\n")
+    let st: LinuxStatus = parse_linux_status(b.view_of())
+    assert st.uid == 0
+    assert st.ruid == 1000
+    let users: Map<u64, str> = Map.new()
+    users.insert(0, "root")
+    users.insert(1000, "alice")
+    let p: Proc = linux_proc(LinuxStat { pid: 9, comm: "fusermount3", kind: .User, state: .Sleeping, ppid: 1, utime: 0, stime: 0, threads: 1, start_ticks: 0 }, st, [], 0)
+    let r: Reading = reading([p], 0)
+    let rows: Vec<Row> = rows_of(r, r, users)
+    assert rows[0].user == "root"
+    assert rows[0].uid == 0 && rows[0].ruid == 1000
+}
+
+test "cmdline splits on NUL and keeps a title rewritten without one" {
+    let b: std.bytes.Bytes = bytes_of("sleep")
+    b.push_byte(0); b.push_str("300"); b.push_byte(0)
+    let args: Vec<str> = parse_cmdline(b.view_of())
+    assert args.len() == 2
+    assert args[0] == "sleep" && args[1] == "300"
+    let titled: std.bytes.Bytes = bytes_of("sshd: user [priv]")
+    assert parse_cmdline(titled.view_of()).len() == 1
+    let empty: std.bytes.Bytes = bytes_of("")
+    assert parse_cmdline(empty.view_of()).len() == 0
+}
+
+test "loadavg reads hundredths" {
+    let b: std.bytes.Bytes = bytes_of("0.52 1.2 13.00 2/641 99\n")
+    let .Some((a, c, d)) = parse_loadavg(b.view_of()) else { assert false; return }
+    assert a == 52 && c == 120 && d == 1300
+}
+
+test "proc stat gives boot time and the cpu count" {
+    let b: std.bytes.Bytes = bytes_of("cpu  1 2 3\ncpu0 1 2 3\ncpu1 1 2 3\nintr 5\nbtime 1700000000\n")
+    let (boot, n) = parse_proc_stat(b.view_of())
+    assert boot == .Some(1700000000)
+    assert n == 2
+}
+
+test "passwd maps uids to names and skips junk lines" {
+    let b: std.bytes.Bytes = bytes_of("# comment\nroot:x:0:0::/root:/bin/sh\n\nbad line\nalice:x:1000:1000::/home/alice:/bin/zsh\n")
+    let m: Map<u64, str> = parse_passwd(b.view_of())
+    assert m.len() == 2
+    assert m.get_cloned(1000) == .Some("alice")
+    assert m.get_cloned(0) == .Some("root")
+}
+
+test "cpu rate is tenths of a percent of one core" {
+    assert cpu_rate(0, 100_000_000, 200_000_000) == 500
+    assert cpu_rate(0, 400_000_000, 200_000_000) == 2000
+    assert cpu_rate(500, 100, 200_000_000) == 0
+    assert cpu_rate(0, 100, 0) == 0
+    assert tenths_of(1, 3) == 333
+    assert tenths_of(5, 0) == 0
+}
+
+priv fn proc_at(pid: u32, cpu_ns: u64, start: i64) -> Proc {
+    Proc { pid, ppid: 1, uid: 1000, ruid: 1000, kind: .User, state: .Running, threads: 1, cpu_ns, rss_bytes: 1024 * 1024, start_unix: start, name: "p$pid", args: [] }
+}
+
+priv fn reading(move procs: Vec<Proc>, taken_ns: u64) -> Reading {
+    Reading { procs, taken_ns, now_unix: 1000, ncpu: 4, mem_total: 1024 * 1024 * 100, mem_available: .Some(1024 * 1024 * 60), load: .None, boot_unix: 0 }
+}
+
+test "rows rate each process against the same pid and start, and a reused pid starts at zero" {
+    let before: Reading = reading([proc_at(10, 1_000_000_000, 500), proc_at(11, 0, 500)], 1_000_000_000)
+    let after: Reading = reading([proc_at(10, 1_500_000_000, 500), proc_at(11, 9_000_000_000, 900), proc_at(12, 7, 950)], 2_000_000_000)
+    let users: Map<u64, str> = Map.new()
+    users.insert(1000, "alice")
+    let rows: Vec<Row> = rows_of(before, after, users)
+    assert rows.len() == 3
+    assert rows[0].cpu_tenths == 500
+    assert rows[1].cpu_tenths == 0
+    assert rows[2].cpu_tenths == 0
+    assert rows[0].user == "alice"
+    assert rows[0].mem_tenths == 10
+    assert rows[0].elapsed_secs == 500
+    let t: Totals = totals_of(after, rows.view_of())
+    assert t.cpu_tenths == 125
+    assert t.mem_used == 1024 * 1024 * 40
+}
+
+test "same-second pid reuse with different sub-second ticks resets cpu rate and linux_start_time" {
+    let p_a: Proc = proc_at(10, 1_000_000_000, 500)
+    p_a.start_usec = 50_000
+    let p_same: Proc = proc_at(10, 1_500_000_000, 500)
+    p_same.start_usec = 50_000
+    let p_reused: Proc = proc_at(10, 1_500_000_000, 500)
+    p_reused.start_usec = 60_000
+    let r_before: Reading = reading([p_a], 1_000_000_000)
+    let r_same: Reading = reading([p_same], 2_000_000_000)
+    let r_reused: Reading = reading([p_reused], 2_000_000_000)
+    assert rows_of(r_before, r_same, Map.new())[0].cpu_tenths == 500
+    assert rows_of(r_before, r_reused, Map.new())[0].cpu_tenths == 0
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/42")?
+        seed("/proc/stat", "cpu 1 2\nbtime 1000\n")?
+        seed("/proc/42/stat", stat_line(42, "w", 1, 0, 0, 1, 505))?
+        let t1: Option<StartTime> = linux_start_time(42)
+        assert t1 == .Some(StartTime { secs: 1005, usec: 50_000 })
+        seed("/proc/42/stat", stat_line(42, "w", 1, 0, 0, 1, 506))?
+        let t2: Option<StartTime> = linux_start_time(42)
+        assert t2 == .Some(StartTime { secs: 1005, usec: 60_000 })
+        assert t1 != t2
+    }
+}
+
+test "a uid with no name shows its number" {
+    let r: Reading = reading([proc_at(1, 0, 0)], 0)
+    let rows: Vec<Row> = rows_of(r, r, Map.new())
+    assert rows[0].user == "1000"
+}
+
+priv fn push_text(mut b: Vec<u8>, s: str) {
+    let t: [u8] = s
+    for c in t { b.push(c) }
+}
+
+priv fn put_le(mut b: Vec<u8>, at: u64, v: u64, n: u64) {
+    for k in 0..n { b[at + k] = ((v >> (k * 8)) & 0xFF).to_u8() }
+}
+
+test "a darwin kinfo_proc record decodes pid, parent, uid, state, start and name" {
+    let rec: Vec<u8> = []
+    for _ in 0..KINFO_SIZE { rec.push(0) }
+    put_le(mut rec, 0, 1_700_000_000, 8)
+    rec[36] = 2
+    put_le(mut rec, 40, 321, 4)
+    put_le(mut rec, 392, 501, 4)
+    put_le(mut rec, 420, 0, 4)
+    put_le(mut rec, 560, 1, 4)
+    let name: [u8] = "launchd"
+    for i in 0..name.len { rec[243 + i] = name[i] }
+    let .Some(p) = darwin_kinfo(rec.view_of()) else { assert false; return }
+    assert p.pid == 321 && p.ppid == 1 && p.uid == 0 && p.ruid == 501
+    assert p.state == State.Running
+    assert p.start_unix == 1_700_000_000
+    assert p.start_usec == 0
+    assert p.name == "launchd"
+    put_le(mut rec, 8, 654_321, 4)
+    let .Some(p_us) = darwin_kinfo(rec.view_of()) else { assert false; return }
+    assert p_us.start() == StartTime { secs: 1_700_000_000, usec: 654_321 }
+    put_le(mut rec, 8, 654_322, 4)
+    let .Some(p_next) = darwin_kinfo(rec.view_of()) else { assert false; return }
+    assert p_us.start() != p_next.start()
+    put_le(mut rec, 8, 1_500_000, 4)
+    let .Some(p_bad) = darwin_kinfo(rec.view_of()) else { assert false; return }
+    assert p_bad.start_usec == 0
+    assert darwin_kinfo(rec.view_of()[0..100]) is .None
+}
+
+test "darwin task info scales mach ticks by the timebase" {
+    let ti: Vec<u8> = []
+    for _ in 0..TASKINFO_SIZE { ti.push(0) }
+    put_le(mut ti, 8, 4096, 8)
+    put_le(mut ti, 16, 300, 8)
+    put_le(mut ti, 24, 300, 8)
+    put_le(mut ti, 84, 7, 4)
+    put_le(mut ti, 88, 0, 4)
+    let p: Proc = proc_at(1, 0, 0)
+    darwin_task(mut p, ti.view_of(), DarwinTimebase { numer: 125, denom: 3 })
+    assert p.rss_bytes == 4096
+    assert p.threads == 7
+    assert p.cpu_ns == 25_000
+    assert p.state == State.Sleeping
+}
+
+test "dscl output maps uids to names" {
+    let m: Map<u64, str> = parse_dscl("_www  70\nalice   501\nbroken\n")
+    assert m.len() == 2
+    assert m.get_cloned(501) == .Some("alice")
+}
+
+test "darwin procargs skips the exec path and its padding" {
+    let b: Vec<u8> = [2, 0, 0, 0]
+    push_text(mut b, "/bin/sleep")
+    b.push(0); b.push(0); b.push(0)
+    push_text(mut b, "sleep")
+    b.push(0)
+    push_text(mut b, "5")
+    b.push(0)
+    push_text(mut b, "PATH=/x")
+    b.push(0)
+    let args: Vec<str> = darwin_procargs(b.view_of())
+    assert args.len() == 2
+    assert args[0] == "sleep" && args[1] == "5"
+}
+
+test "darwin loadavg divides by fscale" {
+    let b: Vec<u8> = []
+    for _ in 0..24 { b.push(0) }
+    put_le(mut b, 0, 2048, 4)
+    put_le(mut b, 4, 1024, 4)
+    put_le(mut b, 8, 512, 4)
+    put_le(mut b, 16, 2048, 8)
+    let .Some((a, c, d)) = darwin_loadavg(b.view_of()) else { assert false; return }
+    assert a == 100 && c == 50 && d == 25
+}
+
+test "signals have this host's numbers" {
+    assert Signal.Term.number() == 15
+    assert Signal.Kill.number() == 9
+    if std.os.target() is .Linux { assert Signal.Stop.number() == 19 && Signal.Cont.number() == 18 }
+    if std.os.target() is .MacOs { assert Signal.Stop.number() == 17 && Signal.Cont.number() == 19 }
+}
+
+priv fn seed(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "a linux reading walks /proc, skips non-pids and vanished processes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/1")?
+        std.sys.Fs.make_dir_all("/proc/77")?
+        std.sys.Fs.make_dir_all("/proc/88")?
+        std.sys.Fs.make_dir_all("/proc/self")?
+        seed("/proc/stat", "cpu 1 2\ncpu0 1 2\nbtime 1000\n")?
+        seed("/proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 250 kB\n")?
+        seed("/proc/loadavg", "1.00 0.50 0.25 1/2 3\n")?
+        seed("/proc/1/stat", stat_line(1, "init", 0, 10, 10, 1, 500))?
+        seed("/proc/1/status", "Uid:\t0\t0\t0\t0\nVmRSS:\t4 kB\n")?
+        seed("/proc/1/cmdline", "/sbin/init")?
+        seed("/proc/77/stat", stat_line(77, "x\x1b]0;pwn\x07", 1, 0, 0, 2, 600))?
+        seed("/proc/77/status", "Uid:\t1000\t1000\t1000\t1000\n")?
+        // 88 has a stat but vanished before its status was read.
+        seed("/proc/88/stat", stat_line(88, "gone", 1, 0, 0, 1, 600))?
+        let r: Reading = linux_reading(5, 2000)?
+        assert r.procs.len() == 2
+        assert r.ncpu == 1
+        assert r.mem_total == 1000 * 1024
+        assert r.mem_available == .Some(250 * 1024)
+        assert r.load == .Some((100, 50, 25))
+        assert r.boot_unix == 1000
+        assert r.procs[0].pid == 1 || r.procs[1].pid == 1
+        let init: Proc = if r.procs[0].pid == 1 { r.procs[0].clone() } else { r.procs[1].clone() }
+        assert init.start_unix == 1005
+        assert init.cpu_ns == 200_000_000
+        assert init.rss_bytes == 4096
+        assert init.args.len() == 1
+    }
+}
+
+test "socket tables give listening tcp and bound udp with their inodes" {
+    let tcp: std.bytes.Bytes = bytes_of("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4242 1 0 100 0 0 10 0\n   1: 0100007F:1F91 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 4343 1 0 100 0 0 10 0\n")
+    let socks: Vec<Socket> = parse_net(tcp.view_of(), .Tcp)
+    assert socks.len() == 1
+    assert socks[0].addr == "127.0.0.1:8080"
+    assert socks[0].inode == 4242
+    let udp6: std.bytes.Bytes = bytes_of("hdr\n  0: 00000000000000000000000000000000:0035 00000000000000000000000000000000:0000 07 00000000:00000000 00:00000000 00000000 0 0 77 2\n  1: 00000000000000000000000001000000:0000 00000000000000000000000000000000:0000 07 00000000:00000000 00:00000000 00000000 0 0 78 2\n")
+    let u: Vec<Socket> = parse_net(udp6.view_of(), .Udp6)
+    assert u.len() == 1
+    assert u[0].addr == "[::]:53"
+}
+
+test "an ipv6 address prints its groups and loopback is short" {
+    let lo: [u8] = "00000000000000000000000001000000:0016"
+    assert net_addr(lo, 0, lo.len) == .Some("[::1]:22")
+    let full: [u8] = "B80D0120000000000000000001000000:0050"
+    assert net_addr(full, 0, full.len) == .Some("[2001:db8:0:0:0:0:0:1]:80")
+    let bad: [u8] = "XYZ:1"
+    assert net_addr(bad, 0, bad.len) is .None
+}
+
+test "a descriptor link names a socket inode only in socket form" {
+    assert socket_inode("socket:[12345]") == .Some(12345)
+    assert socket_inode("/tmp/socket:[1]") is .None
+    assert socket_inode("pipe:[9]") is .None
+}
+
+priv struct PidMockState {
+    priv script: Vec<i32>,
+    priv calls: Vec<i32>,
+    priv lens_ok: bool,
+    priv idx: u64,
+    priv raw_return: bool,
+}
+
+priv service PidMockCtrl {
+    fn reset(move script: Vec<i32>, raw_return: bool);
+    fn calls() -> Vec<i32>;
+    fn lens_ok() -> bool;
+}
+
+priv layer FakeDarwinPidList(): DarwinPidList, PidMockCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<PidMockState>> = std.sync.Shared.new_mutex<PidMockState>(PidMockState {
+        script: [],
+        calls: [],
+        lens_ok: true,
+        idx: 0,
+        raw_return: false,
+    })
+    fn reset(move script: Vec<i32>, raw_return: bool) {
+        std.sync.Shared.with_mutex<PidMockState, ()>(state, |mut st: PidMockState| {
+            st.script = move script
+            st.calls = []
+            st.lens_ok = true
+            st.idx = 0
+            st.raw_return = raw_return
+        })
+    }
+    fn calls() -> Vec<i32> {
+        std.sync.Shared.with_mutex<PidMockState, Vec<i32>>(state, |mut st: PidMockState| -> Vec<i32> {
+            st.calls.clone()
+        })
+    }
+    fn lens_ok() -> bool {
+        std.sync.Shared.with_mutex<PidMockState, bool>(state, |mut st: PidMockState| -> bool {
+            st.lens_ok
+        })
+    }
+    fn list_pids(mut pids: [i32], bytes: i32) -> i32 {
+        let (target, raw): (i32, bool) = std.sync.Shared.with_mutex<PidMockState, (i32, bool)>(state, |mut st: PidMockState| -> (i32, bool) {
+            st.calls.push(bytes)
+            let expected: u64 = pids.len * PID_BYTES
+            if bytes < 0 || bytes.to_u64() != expected { st.lens_ok = false }
+            let val: i32 = if st.script.len() == 0 {
+                0
+            } else {
+                let at: u64 = if st.idx < st.script.len() { st.idx } else { st.script.len() - 1 }
+                st.idx += 1
+                st.script[at]
+            }
+            (val, st.raw_return)
+        })
+        if target < 0 || bytes < 0 { return -1 }
+        if raw {
+            if pids.len > 0 {
+                pids[0] = 100
+                pids[pids.len - 1] = 200
+            }
+            let tu: u64 = target.to_u64()
+            if tu <= pids.len {
+                for i in 0..tu { pids[i] = (i + 100).to_i32() }
+            }
+            return target
+        }
+        let fit_bytes: u64 = bytes.to_u64() / PID_BYTES
+        let fit: u64 = if fit_bytes < pids.len { fit_bytes } else { pids.len }
+        let want: u64 = target.to_u64()
+        let write: u64 = if want < fit { want } else { fit }
+        for i in 0..write { pids[i] = (i + 100).to_i32() }
+        write.to_i32()
+    }
+}
+
+priv fn check_pid_seq(got: [i32], expected_len: u64) {
+    assert got.len == expected_len
+    for i in 0..expected_len { assert got[i] == (i + 100).to_i32() }
+}
+
+test "darwin_list_pids passes byte counts and does not truncate across 8191, 8192 and 8193" {
+    provide { FakeDarwinPidList } {
+        PidMockCtrl.reset([0], false)
+        assert darwin_list_pids()?.len() == 0
+        assert PidMockCtrl.lens_ok()
+        assert PidMockCtrl.calls() == [16384]
+
+        PidMockCtrl.reset([8191], false)
+        let p8191: Vec<i32> = darwin_list_pids()?
+        check_pid_seq(p8191.view_of(), 8191)
+        assert PidMockCtrl.lens_ok()
+        assert PidMockCtrl.calls() == [16384, 32768]
+
+        PidMockCtrl.reset([8192], false)
+        let p8192: Vec<i32> = darwin_list_pids()?
+        check_pid_seq(p8192.view_of(), 8192)
+        assert PidMockCtrl.lens_ok()
+        assert PidMockCtrl.calls() == [16384, 32768, 65536]
+
+        PidMockCtrl.reset([8193], false)
+        let p8193: Vec<i32> = darwin_list_pids()?
+        check_pid_seq(p8193.view_of(), 8193)
+        assert PidMockCtrl.lens_ok()
+        assert PidMockCtrl.calls() == [16384, 32768, 65536]
+    }
+}
+
+test "darwin_list_pids retries with doubled byte buffers while the process table grows" {
+    provide { FakeDarwinPidList } {
+        PidMockCtrl.reset([5000, 9000, 17000, 17000], false)
+        let pids: Vec<i32> = darwin_list_pids()?
+        check_pid_seq(pids.view_of(), 17000)
+        assert PidMockCtrl.lens_ok()
+        assert PidMockCtrl.calls() == [16384, 32768, 65536, 131072]
+    }
+}
+
+test "darwin_list_pids fails cleanly with Errno on negative return" {
+    provide { FakeDarwinPidList } {
+        PidMockCtrl.reset([-1], false)
+        let err1: Option<i32> = try { let _ = darwin_list_pids()?; .None } catch { std.os.Errno { code } => .Some(code) }
+        assert err1 == .Some(DARWIN_ENOMEM)
+        assert PidMockCtrl.calls() == [16384]
+
+        PidMockCtrl.reset([5000, -1], false)
+        let err2: Option<i32> = try { let _ = darwin_list_pids()?; .None } catch { std.os.Errno { code } => .Some(code) }
+        assert err2 == .Some(DARWIN_ENOMEM)
+        assert PidMockCtrl.lens_ok()
+        assert PidMockCtrl.calls() == [16384, 32768]
+    }
+}
+
+test "darwin_list_pids clamps over-large returns and stops at the upper cap" {
+    provide { FakeDarwinPidList } {
+        PidMockCtrl.reset([99999, 50], true)
+        let recovered: Vec<i32> = darwin_list_pids()?
+        check_pid_seq(recovered.view_of(), 50)
+        assert PidMockCtrl.lens_ok()
+        assert PidMockCtrl.calls() == [16384, 32768]
+
+        PidMockCtrl.reset([std.i32.MAX], true)
+        let capped: Vec<i32> = darwin_list_pids()?
+        assert capped.len() == PID_MAX_CAP
+        assert capped[0] == 100
+        assert capped[PID_MAX_CAP - 1] == 200
+        assert PidMockCtrl.lens_ok()
+        assert PidMockCtrl.calls() == [16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304]
+    }
+}
+
+// ── detail (Linux & Darwin) ──
+
+priv fn sim_detail_cell() -> std.sync.Shared<std.sync.Mutex<std.sim.SimFs>> {
+    let fs: std.sim.SimFs = std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    let _ = try std.sim.sim_fs_run(mut fs, std.sim.SimOp.MakeDirAll { path: "/proc/42/fd" })
+    let _ = try std.sim.sim_fs_run(mut fs, std.sim.SimOp.MakeDirAll { path: "/proc/43" })
+    let _ = try std.sim.sim_fs_run(mut fs, std.sim.SimOp.MakeDirAll { path: "/proc/net" })
+    let _ = try std.sim.mem_tree_symlink(mut fs.live, "/proc/42/cwd", "/srv/app")
+    let _ = try std.sim.mem_tree_symlink(mut fs.live, "/proc/42/exe", "/usr/bin/app")
+    let _ = try std.sim.mem_tree_symlink(mut fs.live, "/proc/42/fd/0", "/var/log/dup.log")
+    let _ = try std.sim.mem_tree_symlink(mut fs.live, "/proc/42/fd/1", "/var/log/dup.log")
+    for i in 0..10u64 {
+        let _ = try std.sim.mem_tree_symlink(mut fs.live, "/proc/42/fd/${i + 2}", "/var/log/f$i.log")
+    }
+    let _ = try std.sim.mem_tree_symlink(mut fs.live, "/proc/42/fd/12", "pipe:[9]")
+    let _ = try std.sim.mem_tree_symlink(mut fs.live, "/proc/42/fd/13", "socket:[4242]")
+    let _ = try std.sim.mem_tree_symlink(mut fs.live, "/proc/42/fd/14", "socket:[77]")
+    let _ = try std.sim.mem_tree_symlink(mut fs.live, "/proc/42/fd/15", "socket:[4343]")
+    let _ = try std.sim.mem_tree_symlink(mut fs.live, "/proc/43/cwd", "/tmp/only-cwd")
+    let tcp: str = "  sl local rem st tx rx tr tm retr uid to inode\n   0: 0100007F:1F90 00000000:0000 0A 0:0 0:0 0 1000 0 4242\n   1: 0100007F:1F91 0100007F:9C40 01 0:0 0:0 0 1000 0 4343\n"
+    let udp6: str = "hdr\n  0: 00000000000000000000000000000000:0035 00000000000000000000000000000000:0000 07 0:0 0:0 0 0 0 77\n"
+    let _ = try std.sim.sim_fs_run(mut fs, std.sim.SimOp.Write { path: "/proc/net/tcp", bytes: std.bytes.of_str(tcp) })
+    let _ = try std.sim.sim_fs_run(mut fs, std.sim.SimOp.Write { path: "/proc/net/udp6", bytes: std.bytes.of_str(udp6) })
+    std.sync.Shared.new_mutex<std.sim.SimFs>(fs)
+}
+
+priv layer SimDetailDisk(): std.sim.Disk {
+    let cell: std.sync.Shared<std.sync.Mutex<std.sim.SimFs>> = sim_detail_cell()
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: Result<std.sim.SimOut, std.sys.IoError> = Result.Err(std.sys.io(std.sys.IoKind.Invalid, ""))
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(cell, |mut m: std.sim.SimFs| {
+            got = try { Result.Ok(std.sim.sim_fs_run(mut m, op)?) } catch { e => Result.Err(e) }
+        })
+        match got { Result.Ok(value) => value, Result.Err(error) => fail error }
+    }
+    fn crash(seed: u64) { let _ = seed }
+    fn crash_from(mut t: std.Tape) { let _ = t }
+    fn faults(f: std.sim.SimFsFaults) { let _ = f }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) { let _ = t; let _ = max_eio_op; let _ = max_space }
+}
+
+priv fn has_socket(xs: [Socket], proto: Proto, addr: str) -> bool {
+    for s in xs { if s.proto == proto && s.addr == addr { break true } } else { false }
+}
+
+priv fn count_str(xs: [str], needle: str) -> u64 {
+    let n: u64 = 0
+    for s in xs { if s == needle { n += 1 } }
+    n
+}
+
+test "linux_detail reads cwd, exe, deduplicated capped files, listening sockets, and missing processes" {
+    provide { SimDetailDisk, std.sys.SimFs } {
+        let d: Detail = linux_detail(42)
+        assert d.cwd == .Some("/srv/app")
+        assert d.exe == .Some("/usr/bin/app")
+        assert d.fds == .Some(16)
+        assert d.files.len() == DETAIL_FILES
+        assert count_str(d.files.view_of(), "/var/log/dup.log") <= 1
+        assert count_str(d.files.view_of(), "pipe:[9]") == 0
+        assert d.listening.len() == 2
+        assert has_socket(d.listening.view_of(), .Tcp, "127.0.0.1:8080")
+        assert has_socket(d.listening.view_of(), .Udp6, "[::]:53")
+
+        let partial: Detail = linux_detail(43)
+        assert partial.cwd == .Some("/tmp/only-cwd")
+        assert partial.exe is .None
+        assert partial.fds is .None
+
+        let gone: Detail = linux_detail(999)
+        assert gone.cwd is .None && gone.exe is .None && gone.fds is .None
+        assert gone.files.len() == 0 && gone.listening.len() == 0
+    }
+}
+
+priv fn write_str_at(mut b: Vec<u8>, off: u64, s: str) {
+    let t: [u8] = s
+    for i in 0..t.len() { b[off + i] = t[i] }
+    b[off + t.len()] = 0
+}
+
+priv fn write_str_slice(mut b: [u8], off: u64, s: str) {
+    let t: [u8] = s
+    for i in 0..t.len() { b[off + i] = t[i] }
+    if off + t.len() < b.len() { b[off + t.len()] = 0 }
+}
+
+priv fn put_le_slice(mut b: [u8], at: u64, v: u64, n: u64) {
+    for k in 0..n { b[at + k] = ((v >> (k * 8)) & 0xFF).to_u8() }
+}
+
+priv fn zero_vec(n: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { b.push(0) }
+    b
+}
+
+test "darwin detail decoders parse cwd, vnode path, and sockets and reject invalid records" {
+    let vnp: Vec<u8> = zero_vec(VNODEPATH_SIZE)
+    assert darwin_cdir(vnp.view_of()) is .None
+    write_str_at(mut vnp, VP_CDIR_PATH, "/Users/dev/work")
+    assert darwin_cdir(vnp.view_of()) == .Some("/Users/dev/work")
+    assert darwin_cdir(vnp.view_of()[0..100]) is .None
+
+    let vf: Vec<u8> = zero_vec(VNODEFD_SIZE)
+    put_le(mut vf, VF_VTYPE, DARWIN_VREG.to_u64(), 4)
+    write_str_at(mut vf, VF_PATH, "/var/log/app.log")
+    assert darwin_fd_vnode_path(vf.view_of()) == .Some("/var/log/app.log")
+    write_str_at(mut vf, VF_PATH, "relative/path")
+    assert darwin_fd_vnode_path(vf.view_of()) is .None
+    write_str_at(mut vf, VF_PATH, "/tmp/dir")
+    put_le(mut vf, VF_VTYPE, 2, 4)
+    assert darwin_fd_vnode_path(vf.view_of()) is .None
+    assert darwin_fd_vnode_path(vf.view_of()[0..64]) is .None
+
+    let s4: Vec<u8> = zero_vec(SOCKFD_SIZE)
+    put_le(mut s4, SI_FAMILY, DARWIN_AF_INET.to_u64(), 4)
+    put_le(mut s4, SI_KIND, SOCKINFO_TCP.to_u64(), 4)
+    put_le(mut s4, SI_PROTOCOL, 6, 4)
+    put_le(mut s4, SI_TCP_STATE, TSI_S_LISTEN.to_u64(), 4)
+    s4[SI_LPORT] = 0x30; s4[SI_LPORT + 1] = 0x39 // 12345 in network byte order
+    s4[SI_VFLAG] = INI_IPV4
+    s4[SI_ADDR4] = 127; s4[SI_ADDR4 + 1] = 0; s4[SI_ADDR4 + 2] = 0; s4[SI_ADDR4 + 3] = 1
+    let .Some(got4) = darwin_fd_socket(s4.view_of()) else { assert false; return }
+    assert got4.proto == .Tcp && got4.addr == "127.0.0.1:12345"
+
+    // Non-listening TCP is skipped.
+    put_le(mut s4, SI_TCP_STATE, 4, 4)
+    assert darwin_fd_socket(s4.view_of()) is .None
+
+    // Listening TCP IPv6 loopback.
+    let s6: Vec<u8> = zero_vec(SOCKFD_SIZE)
+    put_le(mut s6, SI_FAMILY, DARWIN_AF_INET6.to_u64(), 4)
+    put_le(mut s6, SI_KIND, SOCKINFO_TCP.to_u64(), 4)
+    put_le(mut s6, SI_PROTOCOL, 6, 4)
+    put_le(mut s6, SI_TCP_STATE, TSI_S_LISTEN.to_u64(), 4)
+    s6[SI_LPORT] = 0x01; s6[SI_LPORT + 1] = 0xBB // 443
+    s6[SI_VFLAG] = INI_IPV6
+    s6[SI_ADDR6 + 15] = 1
+    let .Some(got6) = darwin_fd_socket(s6.view_of()) else { assert false; return }
+    assert got6.proto == .Tcp6 && got6.addr == "[::1]:443"
+
+    // Bound UDP IPv4, port-0 UDP rejected, mismatched vflag rejected, short buffer rejected.
+    let u4: Vec<u8> = zero_vec(SOCKFD_SIZE)
+    put_le(mut u4, SI_FAMILY, DARWIN_AF_INET.to_u64(), 4)
+    put_le(mut u4, SI_KIND, SOCKINFO_IN.to_u64(), 4)
+    put_le(mut u4, SI_PROTOCOL, DARWIN_IPPROTO_UDP.to_u64(), 4)
+    u4[SI_LPORT] = 0x14; u4[SI_LPORT + 1] = 0xE9 // 5353
+    u4[SI_VFLAG] = INI_IPV4
+    let .Some(got_u4) = darwin_fd_socket(u4.view_of()) else { assert false; return }
+    assert got_u4.proto == .Udp && got_u4.addr == "0.0.0.0:5353"
+
+    u4[SI_LPORT] = 0; u4[SI_LPORT + 1] = 0
+    assert darwin_fd_socket(u4.view_of()) is .None
+    u4[SI_LPORT] = 0x00; u4[SI_LPORT + 1] = 0x35
+    u4[SI_VFLAG] = INI_IPV6
+    assert darwin_fd_socket(u4.view_of()) is .None
+    assert darwin_fd_socket(u4.view_of()[0..128]) is .None
+}
+
+priv service DetailMockCtrl {
+    fn list_calls() -> Vec<u64>;
+    fn total_calls() -> u64;
+}
+
+priv struct DetailMockState {
+    priv list: Vec<u64>,
+    priv total: u64,
+}
+
+priv layer FakeDarwinDetailOps(): DarwinDetailOps, DetailMockCtrl {
+    let calls: std.sync.Shared<std.sync.Mutex<DetailMockState>> = std.sync.Shared.new_mutex<DetailMockState>(DetailMockState { list: [], total: 0 })
+    fn list_calls() -> Vec<u64> {
+        std.sync.Shared.with_mutex<DetailMockState, Vec<u64>>(calls, |mut st: DetailMockState| -> Vec<u64> { st.list.clone() })
+    }
+    fn total_calls() -> u64 {
+        std.sync.Shared.with_mutex<DetailMockState, u64>(calls, |mut st: DetailMockState| -> u64 { st.total })
+    }
+    fn pidinfo(pid: i32, flavor: i32, mut buf: [u8]) -> i32 {
+        std.sync.Shared.with_mutex<DetailMockState, ()>(calls, |mut st: DetailMockState| {
+            st.total += 1
+            if flavor == PROC_PIDLISTFDS { st.list.push(buf.len()) }
+        })
+        if pid != 77 { return 0 }
+        if flavor == PROC_PIDVNODEPATHINFO && buf.len() >= VNODEPATH_SIZE {
+            write_str_slice(mut buf, VP_CDIR_PATH, "/tmp/work")
+            return VNODEPATH_SIZE.to_i32()
+        }
+        if flavor == PROC_PIDLISTFDS {
+            let total: u64 = 300
+            let fit: u64 = buf.len() / FDINFO_SIZE
+            let n: u64 = if total < fit { total } else { fit }
+            for k in 0..n {
+                let off: u64 = k * FDINFO_SIZE
+                put_le_slice(mut buf, off, k, 4)
+                let ty: u32 = if k == 20 || k == 21 { PROX_FDTYPE_SOCKET } else if k <= 12 { PROX_FDTYPE_VNODE } else { 9 }
+                put_le_slice(mut buf, off + 4, ty.to_u64(), 4)
+            }
+            return (n * FDINFO_SIZE).to_i32()
+        }
+        0
+    }
+    fn pidpath(pid: i32, mut buf: [u8]) -> i32 {
+        std.sync.Shared.with_mutex<DetailMockState, ()>(calls, |mut st: DetailMockState| { st.total += 1 })
+        if pid != 77 { return 0 }
+        let path: str = "/usr/local/bin/srv"
+        write_str_slice(mut buf, 0, path)
+        path.len().to_i32()
+    }
+    fn pidfdinfo(pid: i32, fd: i32, flavor: i32, mut buf: [u8]) -> i32 {
+        std.sync.Shared.with_mutex<DetailMockState, ()>(calls, |mut st: DetailMockState| { st.total += 1 })
+        if pid != 77 { return 0 }
+        for i in 0..buf.len() { buf[i] = 0 }
+        if flavor == PROC_PIDFDVNODEPATHINFO && buf.len() >= VNODEFD_SIZE {
+            if fd == 0 {
+                put_le_slice(mut buf, VF_VTYPE, 2, 4) // VDIR skipped
+                write_str_slice(mut buf, VF_PATH, "/tmp/dir")
+                return VNODEFD_SIZE.to_i32()
+            }
+            put_le_slice(mut buf, VF_VTYPE, DARWIN_VREG.to_u64(), 4)
+            let p: str = if fd == 1 || fd == 2 { "/tmp/dup.dat" } else { "/tmp/file-$fd.dat" }
+            write_str_slice(mut buf, VF_PATH, p)
+            return VNODEFD_SIZE.to_i32()
+        }
+        if flavor == PROC_PIDFDSOCKETINFO && buf.len() >= SOCKFD_SIZE {
+            if fd == 20 {
+                put_le_slice(mut buf, SI_FAMILY, DARWIN_AF_INET.to_u64(), 4)
+                put_le_slice(mut buf, SI_KIND, SOCKINFO_TCP.to_u64(), 4)
+                put_le_slice(mut buf, SI_PROTOCOL, 6, 4)
+                put_le_slice(mut buf, SI_TCP_STATE, TSI_S_LISTEN.to_u64(), 4)
+                buf[SI_LPORT] = 0x1F; buf[SI_LPORT + 1] = 0x90 // 8080
+                buf[SI_VFLAG] = INI_IPV4
+                buf[SI_ADDR4] = 127; buf[SI_ADDR4 + 3] = 1
+                return SOCKFD_SIZE.to_i32()
+            }
+            if fd == 21 {
+                put_le_slice(mut buf, SI_FAMILY, DARWIN_AF_INET6.to_u64(), 4)
+                put_le_slice(mut buf, SI_KIND, SOCKINFO_IN.to_u64(), 4)
+                put_le_slice(mut buf, SI_PROTOCOL, DARWIN_IPPROTO_UDP.to_u64(), 4)
+                buf[SI_LPORT] = 0x00; buf[SI_LPORT + 1] = 0x35 // 53
+                buf[SI_VFLAG] = INI_IPV6
+                return SOCKFD_SIZE.to_i32()
+            }
+        }
+        0
+    }
+}
+
+test "darwin_detail_with grows fd buffer, collects detail fields, and handles inaccessible pids" {
+    provide { FakeDarwinDetailOps } {
+        let neg: Detail = darwin_detail_with(-1)
+        assert neg.fds is .None && DetailMockCtrl.total_calls() == 0
+
+        let d: Detail = darwin_detail_with(77)
+        assert d.cwd == .Some("/tmp/work")
+        assert d.exe == .Some("/usr/local/bin/srv")
+        assert d.fds == .Some(300)
+        assert DetailMockCtrl.list_calls() == [2048, 4096]
+        assert d.files.len() == DETAIL_FILES
+        assert count_str(d.files.view_of(), "/tmp/dup.dat") == 1
+        assert count_str(d.files.view_of(), "/tmp/dir") == 0
+        assert d.listening.len() == 2
+        assert has_socket(d.listening.view_of(), .Tcp, "127.0.0.1:8080")
+        assert has_socket(d.listening.view_of(), .Udp6, "[::]:53")
+
+        let denied: Detail = darwin_detail_with(1)
+        assert denied.cwd is .None && denied.exe is .None && denied.fds is .None
+        assert denied.files.len() == 0 && denied.listening.len() == 0
+    }
+}
+
+test "linux and darwin parsers saturate instead of overflowing on extreme numeric values" {
+    let max_kb: u64 = std.u64.MAX / 1024
+    let exact_kb: std.bytes.Bytes = bytes_of("VmRSS:\t${max_kb} kB\n")
+    assert key_number(exact_kb.view_of(), "VmRSS") == .Some(max_kb * 1024)
+    let over_kb: std.bytes.Bytes = bytes_of("VmRSS:\t${max_kb + 1} kB\n")
+    assert key_number(over_kb.view_of(), "VmRSS") == .Some(std.u64.MAX)
+    let huge_kb: std.bytes.Bytes = bytes_of("VmRSS:\t18446744073709551609 kB\n")
+    assert key_number(huge_kb.view_of(), "VmRSS") == .Some(std.u64.MAX)
+    assert parse_linux_status(huge_kb.view_of()).rss_bytes == std.u64.MAX
+    let huge_raw: std.bytes.Bytes = bytes_of("Threads:\t18446744073709551609\n")
+    assert key_number(huge_raw.view_of(), "Threads") == .Some(18_446_744_073_709_551_609)
+
+    let la1: std.bytes.Bytes = bytes_of("184467440737095516.15 184467440737095516.16 184467440737095516.2 1/1 1\n")
+    assert parse_loadavg(la1.view_of()) == .Some((std.u64.MAX, std.u64.MAX, std.u64.MAX))
+    let la2: std.bytes.Bytes = bytes_of("184467440737095517 18446744073709551609 0.50 1/1 1\n")
+    assert parse_loadavg(la2.view_of()) == .Some((std.u64.MAX, std.u64.MAX, 50))
+
+    let ns_per_tick: u64 = 1_000_000_000 / LINUX_HZ
+    let max_ticks: u64 = std.u64.MAX / ns_per_tick
+    let st_ok: LinuxStat = LinuxStat { pid: 1, comm: "x", kind: .User, state: .Running, ppid: 0, utime: max_ticks, stime: 0, threads: 1, start_ticks: 0 }
+    let empty_status: LinuxStatus = LinuxStatus { uid: 0, ruid: 0, rss_bytes: 0 }
+    assert linux_proc(st_ok, empty_status, [], 0).cpu_ns == max_ticks * ns_per_tick
+    let st_over: LinuxStat = LinuxStat { pid: 1, comm: "x", kind: .User, state: .Running, ppid: 0, utime: max_ticks + 1, stime: 0, threads: 1, start_ticks: 0 }
+    assert linux_proc(st_over, empty_status, [], 0).cpu_ns == std.u64.MAX
+    let st_sum: LinuxStat = LinuxStat { pid: 1, comm: "x", kind: .User, state: .Running, ppid: 0, utime: std.u64.MAX, stime: std.u64.MAX, threads: 1, start_ticks: 0 }
+    assert linux_proc(st_sum, empty_status, [], 0).cpu_ns == std.u64.MAX
+
+    let ti: Vec<u8> = []
+    for _ in 0..TASKINFO_SIZE { ti.push(0) }
+    put_le(mut ti, 16, std.u64.MAX, 8)
+    put_le(mut ti, 24, std.u64.MAX, 8)
+    let p: Proc = proc_at(1, 0, 0)
+    darwin_task(mut p, ti.view_of(), DarwinTimebase { numer: 125, denom: 3 })
+    assert p.cpu_ns == std.u64.MAX
+    put_le(mut ti, 24, 0, 8)
+    darwin_task(mut p, ti.view_of(), DarwinTimebase { numer: 1, denom: 1 })
+    assert p.cpu_ns == std.u64.MAX
+    darwin_task(mut p, ti.view_of(), DarwinTimebase { numer: std.u32.MAX, denom: std.u32.MAX - 1 })
+    assert p.cpu_ns == std.u64.MAX
+    darwin_task(mut p, ti.view_of(), DarwinTimebase { numer: std.u32.MAX - 1, denom: std.u32.MAX })
+    assert p.cpu_ns > 0 && p.cpu_ns < std.u64.MAX
+}
+
+priv fn reading_error_kind(path_want: str) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
+    try {
+        let _ = linux_reading(5, 2000)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if path != path_want { return .None }
+            .Some(kind)
+        },
+    }
+}
+
+test "tenths_of avoids overflow, preserves huge ratios, and saturates" {
+    let m: u64 = std.u64.MAX
+    let lim: u64 = m / 1000
+    assert tenths_of(0, 0) == 0
+    assert tenths_of(5, 0) == 0
+    assert tenths_of(0, m) == 0
+    assert tenths_of(1, 3) == 333
+    assert tenths_of(2, 3) == 667
+    assert tenths_of(1, 2000) == 1
+    assert tenths_of(m, m) == 1000
+    assert tenths_of(m / 2, m) == 500
+    assert tenths_of(1u64 << 63, m) == 500
+    assert tenths_of(lim, m) == 1
+    assert tenths_of(lim + 1, m) == 1
+    // `lim * 1000` fits in u64, while adding `whole / 2` (1000) carries past 2^64.
+    assert tenths_of(lim, 2000) == 9_223_372_036_854_776
+    assert tenths_of(m, 1000) == m
+    assert tenths_of(lim, 1) == lim * 1000
+    assert tenths_of(lim + 1, 1) == m
+    assert tenths_of(m, 999) == m
+    assert tenths_of(m, 1) == m
+}
+
+test "linux_reading and linux_start_time fail closed on missing btime or MemTotal" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/1")?
+        seed("/proc/1/stat", stat_line(1, "init", 0, 1, 1, 1, 500))?
+        seed("/proc/1/status", "Uid:\t0\t0\t0\t0\n")?
+
+        assert reading_error_kind("/proc/stat") == .Some(std.sys.IoKind.NotFound)
+        assert linux_start_time(1) is .None
+
+        seed("/proc/stat", "cpu 1 2\ncpu0 1 2\n")?
+        assert reading_error_kind("/proc/stat") == .Some(std.sys.IoKind.Invalid)
+        assert linux_start_time(1) is .None
+
+        seed("/proc/stat", "cpu 1 2\nbtime 1000\n")?
+        assert reading_error_kind("/proc/meminfo") == .Some(std.sys.IoKind.NotFound)
+
+        seed("/proc/meminfo", "MemAvailable: 128 kB\n")?
+        assert reading_error_kind("/proc/meminfo") == .Some(std.sys.IoKind.Invalid)
+
+        seed("/proc/meminfo", "MemTotal: 512 kB\n")?
+        let r: Reading = linux_reading(5, 2000)?
+        assert r.boot_unix == 1000
+        assert r.ncpu == 1
+        assert r.mem_total == 512 * 1024
+        assert r.mem_available is .None
+        assert r.load is .None
+        assert linux_start_time(1) == .Some(StartTime { secs: 1005, usec: 0 })
+    }
+}
+
+test "w23bpm: parse_passwd skips comment lines starting with hash" {
+    let m = parse_passwd("#root:x:0:0:root:/root:/bin/sh\nroot:x:0:0:root:/root:/bin/sh\n#ghost:x:42:42:g:/:/bin/false\n")
+    assert m.get_cloned(0u64) == .Some("root")
+    assert m.get_cloned(42u64) is .None
+}
+
+// Windows pure decoders and live host checks
+
+priv fn write_utf16le_at(mut b: Vec<u8>, off: u64, units: [u16]) {
+    for i in 0..units.len() {
+        let u: u16 = units[i]
+        b[off + i * 2] = (u & 0xFF).to_u8()
+        b[off + i * 2 + 1] = (u >> 8).to_u8()
+    }
+}
+
+priv fn make_sid(auth: u64, subs: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8 + subs.len() * 4)
+    out.push(1)
+    out.push(subs.len().to_u8())
+    for i in 0..6u64 {
+        let shift: u64 = (5 - i) * 8
+        out.push(((auth >> shift) & 0xFF).to_u8())
+    }
+    for s in subs {
+        out.push((s & 0xFF).to_u8())
+        out.push(((s >> 8) & 0xFF).to_u8())
+        out.push(((s >> 16) & 0xFF).to_u8())
+        out.push(((s >> 24) & 0xFF).to_u8())
+    }
+    out
+}
+
+test "windows UTF-16LE and UNICODE_STRING decoders handle surrogates, NULs, and bounds" {
+    // "a", U+00E9, U+1F600 (D83D DE00), lone high D800, NUL, trailing "z", odd byte.
+    let raw: [u8; 15] = [
+        0x61, 0x00, 0xE9, 0x00, 0x3D, 0xD8, 0x00, 0xDE,
+        0x00, 0xD8, 0x00, 0x00, 0x7A, 0x00, 0x41,
+    ]
+    assert windows_utf16le_lossy(raw) == "a\u{00e9}\u{1f600}\u{fffd}"
+    let odd: [u8; 3] = [0x6F, 0x00, 0xFF]
+    assert windows_utf16le_lossy(odd) == "o"
+
+    let base: u64 = 0x1000_0000
+    let buf: Vec<u8> = zero_vec(32)
+    write_utf16le_at(mut buf, 16, [0x68u16, 0x69u16])
+    // Empty Length yields Some("").
+    assert windows_unicode_string(buf.view_of(), 0, base) == .Some("")
+    // Valid in-bounds pointer.
+    put_le(mut buf, 0, 4, 2)
+    put_le(mut buf, 8, base + 16, 8)
+    assert windows_unicode_string(buf.view_of(), 0, base) == .Some("hi")
+    // Odd byte length rejected.
+    put_le(mut buf, 0, 3, 2)
+    assert windows_unicode_string(buf.view_of(), 0, base) is .None
+    // Pointer before base rejected.
+    put_le(mut buf, 0, 4, 2)
+    put_le(mut buf, 8, base - 2, 8)
+    assert windows_unicode_string(buf.view_of(), 0, base) is .None
+    // Pointer + length past buffer end rejected.
+    put_le(mut buf, 8, base + 30, 8)
+    assert windows_unicode_string(buf.view_of(), 0, base) is .None
+    // Overflow-safe when base_addr is u64.MAX and truncated header rejected.
+    put_le(mut buf, 8, std.u64.MAX, 8)
+    assert windows_unicode_string(buf.view_of(), 0, std.u64.MAX) is .None
+    assert windows_unicode_string(buf.view_of(), 20, base) is .None
+}
+
+test "windows FILETIME and boot time conversions stay exact and never underflow" {
+    let epoch: u64 = 116_444_736_000_000_000
+    assert windows_start_from_filetime(0, 1700000000) == StartTime { secs: 1700000000, usec: 0 }
+    assert windows_start_from_filetime(epoch, 0) == StartTime { secs: 0, usec: 0 }
+    let t: u64 = epoch + 1_700_000_000 * 10_000_000 + 250_123 * 10 + 9
+    assert windows_start_from_filetime(t, 0) == StartTime { secs: 1_700_000_000, usec: 250_123 }
+
+    assert windows_boot_unix(1000, 250_999) == 750
+    assert windows_boot_unix(100, 250_000) == 0
+    assert windows_boot_unix(1000, std.u64.MAX) == 0
+    assert windows_boot_unix(-5, 0) == 0
+}
+
+test "windows_thread_state classifies idle, unknown, running, stopped, dead, and sleeping" {
+    assert windows_thread_state(0, 4, []) == .Idle
+    assert windows_thread_state(100, 0, []) == .Unknown
+    assert windows_thread_state(100, 2, []) == .Unknown
+
+    let tb: Vec<u8> = zero_vec(WIN_STI_SIZE * 2)
+    // Both waiting and suspended -> Stopped.
+    put_le(mut tb, WIN_STI_THREAD_STATE, WIN_THREAD_WAITING.to_u64(), 4)
+    put_le(mut tb, WIN_STI_WAIT_REASON, WIN_WAIT_SUSPENDED.to_u64(), 4)
+    put_le(mut tb, WIN_STI_SIZE + WIN_STI_THREAD_STATE, WIN_THREAD_WAITING.to_u64(), 4)
+    put_le(mut tb, WIN_STI_SIZE + WIN_STI_WAIT_REASON, WIN_WAIT_SUSPENDED.to_u64(), 4)
+    assert windows_thread_state(100, 2, tb.view_of()) == .Stopped
+    // Truncated array (1 of 2 visible) must not claim all threads are suspended.
+    assert windows_thread_state(100, 2, tb.view_of()[0..WIN_STI_SIZE]) == .Sleeping
+    // One suspended, one waiting on UserRequest (6) -> Sleeping.
+    put_le(mut tb, WIN_STI_SIZE + WIN_STI_WAIT_REASON, 6, 4)
+    assert windows_thread_state(100, 2, tb.view_of()) == .Sleeping
+    // One running -> Running.
+    put_le(mut tb, WIN_STI_SIZE + WIN_STI_THREAD_STATE, WIN_THREAD_RUNNING.to_u64(), 4)
+    assert windows_thread_state(100, 2, tb.view_of()) == .Running
+    // Both terminated -> Dead.
+    put_le(mut tb, WIN_STI_THREAD_STATE, WIN_THREAD_TERMINATED.to_u64(), 4)
+    put_le(mut tb, WIN_STI_SIZE + WIN_STI_THREAD_STATE, WIN_THREAD_TERMINATED.to_u64(), 4)
+    assert windows_thread_state(100, 2, tb.view_of()) == .Dead
+}
+
+test "windows_processes decodes records, zeroes idle CPU, saturates ticks, and stops on bad offsets" {
+    let base: u64 = 0x2000_0000
+    let epoch: u64 = 116_444_736_000_000_000
+    let e0_size: u64 = WIN_SPI_SIZE
+    let e1_size: u64 = WIN_SPI_SIZE + WIN_STI_SIZE + 16
+    let e2_size: u64 = WIN_SPI_SIZE + WIN_STI_SIZE + 32
+    let e3_size: u64 = WIN_SPI_SIZE
+    let buf: Vec<u8> = zero_vec(e0_size + e1_size + e2_size + e3_size)
+
+    // Entry 0: PID 0 (System Idle Process) with huge KernelTime and zero CreateTime.
+    put_le(mut buf, WIN_SPI_NEXT, e0_size, 4)
+    put_le(mut buf, WIN_SPI_THREADS, 8, 4)
+    put_le(mut buf, WIN_SPI_KERNEL_TIME, 999_999_999, 8)
+    put_le(mut buf, WIN_SPI_PID, 0, 8)
+    put_le(mut buf, WIN_SPI_WORKING_SET, 8192, 8)
+
+    // Entry 1: PID 4 (System), 1 waiting thread, empty ImageName -> "System".
+    let o1: u64 = e0_size
+    put_le(mut buf, o1 + WIN_SPI_NEXT, e1_size, 4)
+    put_le(mut buf, o1 + WIN_SPI_THREADS, 1, 4)
+    put_le(mut buf, o1 + WIN_SPI_CREATE_TIME, epoch + 1000 * 10_000_000, 8)
+    put_le(mut buf, o1 + WIN_SPI_USER_TIME, 10, 8)
+    put_le(mut buf, o1 + WIN_SPI_KERNEL_TIME, 20, 8)
+    put_le(mut buf, o1 + WIN_SPI_PID, 4, 8)
+    put_le(mut buf, o1 + WIN_SPI_PPID, 0, 8)
+    put_le(mut buf, o1 + WIN_SPI_WORKING_SET, 4096, 8)
+    put_le(mut buf, o1 + WIN_SPI_SIZE + WIN_STI_THREAD_STATE, WIN_THREAD_WAITING.to_u64(), 4)
+    put_le(mut buf, o1 + WIN_SPI_SIZE + WIN_STI_WAIT_REASON, 6, 4)
+
+    // Entry 2: PID 420, ppid > u32.MAX (clamped to 0), overflowing CPU ticks, UTF-16 name "app.exe".
+    let o2: u64 = o1 + e1_size
+    let name_off: u64 = o2 + WIN_SPI_SIZE + WIN_STI_SIZE
+    let name_u16: [u16; 7] = [0x61, 0x70, 0x70, 0x2E, 0x65, 0x78, 0x65]
+    write_utf16le_at(mut buf, name_off, name_u16)
+    put_le(mut buf, o2 + WIN_SPI_NEXT, e2_size, 4)
+    put_le(mut buf, o2 + WIN_SPI_THREADS, 1, 4)
+    put_le(mut buf, o2 + WIN_SPI_CREATE_TIME, epoch + 1500 * 10_000_000 + 500 * 10, 8)
+    put_le(mut buf, o2 + WIN_SPI_USER_TIME, std.u64.MAX, 8)
+    put_le(mut buf, o2 + WIN_SPI_KERNEL_TIME, std.u64.MAX, 8)
+    put_le(mut buf, o2 + WIN_SPI_IMAGE_NAME, 14, 2)
+    put_le(mut buf, o2 + WIN_SPI_IMAGE_NAME + WIN_USTR_BUF, base + name_off, 8)
+    put_le(mut buf, o2 + WIN_SPI_PID, 420, 8)
+    put_le(mut buf, o2 + WIN_SPI_PPID, std.u64.MAX, 8)
+    put_le(mut buf, o2 + WIN_SPI_WORKING_SET, 2_097_152, 8)
+    put_le(mut buf, o2 + WIN_SPI_SIZE + WIN_STI_THREAD_STATE, WIN_THREAD_RUNNING.to_u64(), 4)
+
+    // Entry 3: PID > u32.MAX is skipped; NextEntryOffset == 0 ends the walk.
+    let o3: u64 = o2 + e2_size
+    put_le(mut buf, o3 + WIN_SPI_PID, std.u32.MAX.to_u64() + 1, 8)
+
+    let ps: Vec<Proc> = windows_processes(buf.view_of(), base, 999)
+    assert ps.len() == 3
+    assert ps[0].pid == 0 && ps[0].kind == .Kernel && ps[0].state == .Idle
+    assert ps[0].cpu_ns == 0 && ps[0].rss_bytes == 0 && ps[0].start_unix == 999
+    assert ps[0].name == "System Idle Process" && ps[0].user == .Some("SYSTEM")
+    assert ps[1].pid == 4 && ps[1].kind == .Kernel && ps[1].state == .Sleeping
+    assert ps[1].cpu_ns == 3000 && ps[1].rss_bytes == 4096 && ps[1].name == "System"
+    assert ps[0].uid == 0 && ps[0].ruid == 0 && ps[1].uid == 0 && ps[1].ruid == 0
+    assert ps[2].pid == 420 && ps[2].ppid == 0 && ps[2].kind == .User && ps[2].state == .Running
+    assert ps[2].uid == WIN_UNKNOWN_UID && ps[2].ruid == WIN_UNKNOWN_UID
+
+    // SystemTimeOfDayInformation.BootTime gives a stable boot_unix for CreateTime == 0 (PID 4).
+    let stodi: Vec<u8> = zero_vec(WIN_STODI_SIZE)
+    assert win_boot_unix_from_stodi(stodi.view_of()) is .None
+    assert win_boot_unix_from_stodi(stodi.view_of()[0..7]) is .None
+    put_le(mut stodi, 0, epoch - 10, 8)
+    assert win_boot_unix_from_stodi(stodi.view_of()) is .None
+    put_le(mut stodi, 0, std.u64.MAX, 8)
+    assert win_boot_unix_from_stodi(stodi.view_of()) is .None
+    put_le(mut stodi, 0, epoch + 1000 * 10_000_000 + 5_000_000, 8)
+    let boot_a: i64 = win_boot_unix_from_stodi(stodi.view_of()) ?? 0
+    put_le(mut stodi, 8, epoch + 1001 * 10_000_000 + 2_000_000, 8)
+    let boot_b: i64 = win_boot_unix_from_stodi(stodi.view_of()) ?? 0
+    assert boot_a == 1000 && boot_b == 1000
+    put_le(mut buf, o1 + WIN_SPI_CREATE_TIME, 0, 8)
+    let s1: Vec<Proc> = windows_processes(buf.view_of(), base, boot_a)
+    put_le(mut buf, o1 + WIN_SPI_KERNEL_TIME, 5_000_020, 8)
+    let s2: Vec<Proc> = windows_processes(buf.view_of(), base, boot_b)
+    let r_rows: Vec<Row> = rows_of(reading(s1, 0), reading(s2, 1_000_000_000), Map.new())
+    assert r_rows[1].pid == 4 && r_rows[1].start_unix == 1000 && r_rows[1].cpu_tenths == 500
+    assert ps[2].cpu_ns == std.u64.MAX && ps[2].rss_bytes == 2_097_152
+    assert ps[2].start() == StartTime { secs: 1500, usec: 500 }
+    assert ps[2].name == "app.exe" && ps[2].user == .Some("-")
+
+    // Short non-zero NextEntryOffset stops without looping or emitting the corrupt record.
+    put_le(mut buf, o1 + WIN_SPI_NEXT, 16, 4)
+    assert windows_processes(buf.view_of(), base, 999).len() == 1
+    // Out-of-bounds NextEntryOffset stops cleanly.
+    put_le(mut buf, o1 + WIN_SPI_NEXT, 999_999, 4)
+    assert windows_processes(buf.view_of(), base, 999).len() == 1
+}
+
+test "windows_cmdline splits quoted argv0, backslash escapes, and doubled quotes" {
+    assert windows_cmdline("").len() == 0
+    assert windows_cmdline("   \t  ").len() == 0
+    assert windows_cmdline("C:\\Windows\\System32\\svchost.exe -k netsvcs -p")
+        == ["C:\\Windows\\System32\\svchost.exe", "-k", "netsvcs", "-p"]
+    assert windows_cmdline("  \"C:\\Program Files\\App\\app.exe\" --msg \"hello world\" \"a\"\"b\" \"c\\\\\" \\\"q\\\"")
+        == ["C:\\Program Files\\App\\app.exe", "--msg", "hello world", "a\"b", "c\\", "\"q\""]
+    assert windows_cmdline("tool.exe C:\\dir\\") == ["tool.exe", "C:\\dir\\"]
+}
+
+test "windows SID decoding validates TOKEN_USER bounds and preserves distinct owners in rows_of" {
+    let sys_sid: Vec<u8> = make_sid(5, [18u32])
+    let ls_sid: Vec<u8> = make_sid(5, [19u32])
+    let ns_sid: Vec<u8> = make_sid(5, [20u32])
+    let user_sid: Vec<u8> = make_sid(5, [21u32, 100, 200, 300, 1001])
+    let dwm_sid: Vec<u8> = make_sid(5, [90u32, 0, 1])
+    let umfd_sid: Vec<u8> = make_sid(5, [96u32, 0, 1])
+    let big_sid: Vec<u8> = make_sid(0x1_0000_0002, [7u32])
+
+    assert windows_well_known_sid_name(sys_sid.view_of()) == .Some("SYSTEM")
+    assert windows_well_known_sid_name(ls_sid.view_of()) == .Some("LOCAL SERVICE")
+    assert windows_well_known_sid_name(ns_sid.view_of()) == .Some("NETWORK SERVICE")
+    assert windows_well_known_sid_name(user_sid.view_of()) is .None
+    assert windows_sid_uid(sys_sid.view_of()) == 0
+    assert windows_sid_uid(ls_sid.view_of()) == 19
+    assert windows_sid_uid(user_sid.view_of()) == 1001
+    let umfd0_sid: Vec<u8> = make_sid(5, [96u32, 0, 0])
+    let empty_subs_sid: Vec<u8> = make_sid(5, [])
+    let no_bytes: [u8] = []
+    assert windows_sid_uid(umfd0_sid.view_of()) == WIN_UNKNOWN_UID
+    assert windows_sid_uid(empty_subs_sid.view_of()) == WIN_UNKNOWN_UID
+    assert windows_sid_uid(no_bytes) == WIN_UNKNOWN_UID
+    assert WIN_UNKNOWN_UID == std.u32.MAX
+    let static_users: Map<u64, str> = windows_users()
+    assert static_users.len() == 3 && static_users.get_cloned(0) == .Some("SYSTEM")
+    assert windows_sid_key(user_sid.view_of()) == "S-1-5-21-100-200-300-1001"
+    assert windows_sid_key(dwm_sid.view_of()) != windows_sid_key(umfd_sid.view_of())
+    assert windows_sid_key(big_sid.view_of()) == "S-1-0x100000002-7"
+
+    let base: u64 = 0x3000_0000
+    let tu: Vec<u8> = zero_vec(WIN_TOKEN_USER_HDR + user_sid.len())
+    put_le(mut tu, 0, base + WIN_TOKEN_USER_HDR, 8)
+    for i in 0..user_sid.len() { tu[WIN_TOKEN_USER_HDR + i] = user_sid[i] }
+    assert win_token_user_sid_span(tu.view_of(), base) == .Some((WIN_TOKEN_USER_HDR, user_sid.len()))
+    // Pointer inside TOKEN_USER header, before base, bad revision, too many subs, truncated.
+    put_le(mut tu, 0, base + 8, 8)
+    assert win_token_user_sid_span(tu.view_of(), base) is .None
+    put_le(mut tu, 0, base - 4, 8)
+    assert win_token_user_sid_span(tu.view_of(), base) is .None
+    put_le(mut tu, 0, base + WIN_TOKEN_USER_HDR, 8)
+    tu[WIN_TOKEN_USER_HDR] = 2
+    assert win_token_user_sid_span(tu.view_of(), base) is .None
+    tu[WIN_TOKEN_USER_HDR] = 1
+    tu[WIN_TOKEN_USER_HDR + 1] = 16
+    assert win_token_user_sid_span(tu.view_of(), base) is .None
+    tu[WIN_TOKEN_USER_HDR + 1] = 5
+    assert win_token_user_sid_span(tu.view_of()[0..tu.len() - 1], base) is .None
+
+    // rows_of prefers Proc.user so colliding RIDs and unreadable tokens stay distinct.
+    let p_dwm: Proc = proc_at(10, 0, 100)
+    p_dwm.uid = 1
+    p_dwm.user = .Some("DWM-1")
+    let p_umfd: Proc = proc_at(11, 0, 100)
+    p_umfd.uid = 1
+    p_umfd.user = .Some("UMFD-1")
+    let p_denied: Proc = proc_at(12, 0, 100)
+    p_denied.uid = 0
+    p_denied.user = .Some("-")
+    let users: Map<u64, str> = Map.new()
+    users.insert(0, "SYSTEM")
+    users.insert(1, "DWM-1")
+    let r: Reading = reading([p_dwm, p_umfd, p_denied], 0)
+    let rows: Vec<Row> = rows_of(r, r, users)
+    assert rows[0].user == "DWM-1"
+    assert rows[1].user == "UMFD-1"
+    assert rows[2].user == "-"
+}
+
+test "windows_signal allows only TERM and KILL and refuses non-terminating signals with ENOTSUP" {
+    assert windows_signal_supported(.Term)
+    assert windows_signal_supported(.Kill)
+    assert !windows_signal_supported(.Int)
+    assert !windows_signal_supported(.Hup)
+    assert !windows_signal_supported(.Stop)
+    assert !windows_signal_supported(.Cont)
+    provide { std.sys.SystemProcess } {
+        let me: u32 = std.os.current_pid()
+        for sig in [Signal.Int, Signal.Hup, Signal.Stop, Signal.Cont] {
+            let err: Option<i32> = try { windows_signal(me, sig)?; .None } catch {
+                std.os.Errno { code } => .Some(code),
+            }
+            assert err == .Some(std.os.ENOTSUP)
+        }
+        let zero_err: Option<i32> = try { windows_signal(0, .Term)?; .None } catch {
+            std.os.Errno { code } => .Some(code),
+        }
+        assert zero_err == .Some(std.os.EINVAL)
+    }
+}
+
+test "windows live backend reads System and self, matches start_time, and resolves detail" {
+    if !(std.os.target() is .Windows) { return }
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess,
+        DarwinProcSys, std.Unsafe,
+    } {
+        provide { WindowsProcSys } {
+            provide { SystemProcs } {
+                let users: Map<u64, str> = Procs.users()
+                assert users.len() == 3
+                assert users.get_cloned(0) == .Some("SYSTEM")
+                assert users.get_cloned(19) == .Some("LOCAL SERVICE")
+                assert users.get_cloned(20) == .Some("NETWORK SERVICE")
+
+                let r: Reading = Procs.read()?
+                assert r.ncpu >= 1
+                assert r.mem_total > 0
+                let .Some(avail) = r.mem_available else { assert false; return }
+                assert avail <= r.mem_total
+                assert r.load is .None
+                assert r.boot_unix > 0
+
+                let me: u32 = std.os.current_pid()
+                let saw_idle: bool = false
+                let saw_sys: bool = false
+                let self_start: Option<StartTime> = .None
+                let sys_start: Option<StartTime> = .None
+                for p in r.procs {
+                    if p.pid == 0 {
+                        saw_idle = true
+                        assert p.kind == .Kernel && p.state == .Idle && p.cpu_ns == 0
+                    } else if p.pid == 4 {
+                        saw_sys = true
+                        assert p.kind == .Kernel && p.name == "System" && p.user == .Some("SYSTEM")
+                        sys_start = .Some(p.start())
+                    } else if p.pid == me {
+                        assert p.kind == .User && p.threads >= 1 && p.rss_bytes > 0
+                        assert !p.args.is_empty()
+                        let .Some(owner) = p.user else { assert false; return }
+                        assert !owner.is_empty() && owner != "-"
+                        self_start = .Some(p.start())
+                    }
+                }
+                assert saw_idle
+                assert saw_sys
+                assert self_start is .Some
+                assert Procs.start_time(me) == self_start
+                assert sys_start is .Some && Procs.start_time(4) == sys_start
+                assert Procs.start_time(0) is .None
+                let missing: u32 = std.sys.PID_MAX.to_u32()
+                assert Procs.start_time(missing) is .None
+
+                let d: Detail = Procs.detail(me)
+                let .Some(exe) = d.exe else { assert false; return }
+                assert std.path.is_fully_qualified_win(exe)
+                assert Procs.detail(0).exe is .None
+                assert Procs.detail(4).exe is .None
+
+                let stop_err: Option<i32> = try { Procs.signal(me, .Stop)?; .None } catch {
+                    std.os.Errno { code } => .Some(code),
+                }
+                assert stop_err == .Some(std.os.ENOTSUP)
+                let missing_err: Option<i32> = try { Procs.signal(missing, .Term)?; .None } catch {
+                    std.os.Errno { code } => .Some(code),
+                }
+                assert missing_err == .Some(std.os.ESRCH)
+            }
+        }
+    }
+}

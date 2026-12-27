@@ -1,0 +1,751 @@
+/// Tests for PR 2: honest `--compare` (Decision #124), paired ABBA `--against` via `std.perf.stats`,
+/// M2 `loadavg` gating, `--warmup` / `--allow-exit` / `--no-checksum`, `--threads` spawn count,
+/// and backwards-compatible JSON decoding of legacy `ProfileReceipt` / `ProfileReport` payloads.
+namespace blood.drive;
+
+priv fn pc_side(walls: Vec<u64>, code: u8, ck: Option<u64>, insns: Option<u64>) -> ProfileDuelSide {
+    let rr: Vec<ProfileRun> = [ProfileRun { exit_code: .Some(code), signal: .None, checksum: ck } for _ in 0..walls.len()]
+    let med = prof_median_u64(walls) ?? 0u64
+    let (mad_pct, iqr_pct) = prof_spread_pct(walls, Option.None, Option.None)
+    ProfileDuelSide {
+        run_results: rr, wall_ns: med, wall_ms: med.to_f64() / 1_000_000.0,
+        rss_bytes: .None, minor_faults: 0, stripped_bytes: .None, checksum: ck,
+        insns, cycles: .None, ipc: .None, branch_misses: .None, l1d_misses: .None,
+        dtlb_misses: .None, fe_stall_pct: .None, be_stall_pct: .None, stlf: .None,
+        wall_samples: walls.clone(), mad_pct, iqr_pct,
+    }
+}
+
+priv fn pc_rec(walls: Vec<u64>, ck: Option<u64>, insns: Option<u64>, cycles: Option<u64>, allocs: Option<u64>, copies: Option<u64>) -> ProfileReceipt {
+    let n = walls.len()
+    let med = prof_median_u64(walls) ?? 0u64
+    let (mad_pct, iqr_pct) = prof_spread_pct(walls, Option.None, Option.None)
+    let ipc: Option<f64> = match (insns, cycles) {
+        (Option.Some(i), Option.Some(c)) if c > 0u64 => Option.Some(i.to_f64() / c.to_f64())
+        _ => Option.None
+    }
+    ProfileReceipt {
+        schema: PROFILE_RECEIPT_SCHEMA_V2, tag: "base", build_mode: "release", args: [], unit: "ns",
+        run_results: prof_test_runs(n, ck), rival_run_results: [], threads: .None, failure: .None,
+        entry: "app.main", def_hash: "abcd1234", head: "11223344", cpu: "zen4-kvm",
+        triple: "x86_64-unknown-linux-gnu", emit_hash: "feedface", checksum: ck, runs: n, bytes: 0,
+        wall_ns: med, rss_bytes: Option.Some(4_194_304), size_bytes: 70_000, text_bytes: 20_000,
+        insns, cycles, ipc, branch_misses: .None, l1d_misses: .None, dtlb_misses: .None, llc_misses: .None,
+        fe_stall_pct: .None, be_stall_pct: .None, stlf: .None,
+        heap_allocs: allocs, heap_bytes: .None, buffer_copies: copies,
+        wall_samples: walls.clone(), mad_pct, iqr_pct,
+        alloc_source: if allocs is Option.Some || copies is Option.Some { Option.Some { value: PROFILE_ALLOC_SOURCE_STATS_V1 } } else { Option.None },
+    }
+}
+
+priv fn pc_empty_report() -> ProfileReport {
+    ProfileReport {
+        schema: PROFILE_SCHEMA_V1, ok: true, exit_code: 0u8,
+        target: ProfileTarget {
+            entry: "app.main", def_hash: "1", head: "2", cpu: "x", triple: "t",
+            emit_hash: "3", cc_digest: "c", std_store: "default", std_store_ok: true,
+            build_mode: "release", objects_scanned: 0, objdump: .None, checksum: .None,
+        },
+        summary: .None, hot: [], findings: [], saved: .None, compare: .None,
+    }
+}
+
+test "profile_compare: argv splitter, --allow-exit parser, and CLI flag validation" {
+    let Result.Ok(v1) = profile_split_argv("./old --flag 'a b' \"c\\\"d\" e\\ f") else { assert false; return }
+    assert v1 == ["./old", "--flag", "a b", "c\"d", "e f"]
+    let Result.Err(e_empty) = profile_split_argv("   ") else { assert false; return }
+    assert e_empty.contains("--against") && !e_empty.contains("--vs")
+    let Result.Err(e_quote) = profile_split_argv("./old 'unterminated") else { assert false; return }
+    assert e_quote.contains("--against")
+    let Result.Err(e_bs) = profile_split_argv("./old \\") else { assert false; return }
+    assert e_bs.contains("--against")
+
+    let Result.Ok(ae) = profile_parse_allow_exit("0, 1, 0, 255") else { assert false; return }
+    assert ae == [0u8, 1u8, 255u8]
+    assert profile_exit_allowed(0u8, []) && !profile_exit_allowed(1u8, [])
+    assert profile_exit_allowed(1u8, ae.clone()) && !profile_exit_allowed(2u8, ae)
+    assert profile_parse_allow_exit("") is Result.Err
+    assert profile_parse_allow_exit("0,,1") is Result.Err
+    assert profile_parse_allow_exit("256") is Result.Err
+    assert profile_parse_allow_exit("-1") is Result.Err
+    assert profile_parse_allow_exit("abc") is Result.Err
+
+    let inv = parse_args(["profile", "--against", "./old -n 1", "--runs", "6", "--warmup", "2", "--allow-exit", "0,1", "--no-checksum", "app.main"], "st", blood.diag.RenderFormat.Tty)?
+    let Command.Profile { req } = inv.cmd else { assert false; return }
+    assert req.vs_cmd == .Some("./old -n 1") && req.runs == 6 && req.warmup == 2 && req.allow_exit == [0u8, 1u8] && req.no_checksum
+    assert query_v2_validate(inv) is QueryAdmission.Admitted
+
+    // Default warmup is 1.
+    let inv_def = parse_args(["profile", "app.main"], "st", blood.diag.RenderFormat.Tty)?
+    let Command.Profile { req: rd } = inv_def.cmd else { assert false; return }
+    assert rd.warmup == 1u64 && rd.allow_exit.len() == 0 && !rd.no_checksum
+
+    // Invalid flag combos fail cleanly.
+    assert (try parse_args(["profile", "--against", "./old", "--runs", "5", "app.main"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+    assert (try parse_args(["profile", "--against", "./old", "--runs", "4", "app.main"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+    assert (try parse_args(["profile", "--against", "./old 'bad", "app.main"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+    assert (try parse_args(["profile", "--no-checksum", "--sums", "s.tsv", "app.main"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+    assert (try parse_args(["profile", "--prove", "--warmup", "0", "app.f"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+    assert (try parse_args(["profile", "--prove", "--allow-exit", "0", "app.f"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+    assert (try parse_args(["profile", "--prove", "--no-checksum", "app.f"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+    assert (try parse_args(["profile", "--static", "--warmup", "0", "app.main"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+    assert (try parse_args(["profile", "--static", "--allow-exit", "0", "app.main"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+    assert (try parse_args(["profile", "--static", "--no-checksum", "app.main"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+}
+
+test "profile_compare: M2 loadavg gate thresholds at 0.5 * cpu_count and logs raw load/cpus" {
+    let (b0, e0, d0) = profile_load_gate(.None, .Some(32u32))
+    assert !b0 && !e0 && d0 == ""
+    let (b1, e1, _) = profile_load_gate(.Some(0.4), .Some(32u32))
+    assert !b1 && !e1
+    let (b2, e2, d2) = profile_load_gate(.Some(4.0), .Some(32u32))
+    assert !b2 && e2 && d2.contains("4.00/32")
+    let (b3, e3, d3) = profile_load_gate(.Some(17.0), .Some(32u32))
+    assert b3 && e3 && d3.contains("17.00/32")
+    let (b4, e4, _) = profile_load_gate(.Some(1.0), .Some(2u32))
+    assert !b4 && e4
+    let (b5, e5, d5) = profile_load_gate(.Some(1.01), .Some(2u32))
+    assert b5 && e5 && d5.contains("1.01/2")
+}
+
+test "profile_compare: duel judge anti-noise, swap symmetry, M2 loadavg, allow-exit, and no-checksum" {
+    // 1% delta -> NOISE / INCONCLUSIVE (below 2% practical effect).
+    let b_1: Vec<u64> = [990, 990, 990, 990, 990, 990]
+    let r_1: Vec<u64> = [1000, 1000, 1000, 1000, 1000, 1000]
+    let (d1, c1) = profile_judge_duel_with("./old", b_1.clone(), r_1.clone(), pc_side(b_1, 0u8, .Some(7u64), .None), pc_side(r_1, 0u8, .Some(7u64), .None), [], false, .None, .None, 0u64)
+    assert c1 == 0u8 && d1.verdict == "NOISE"
+    let txt1 = render_profile(ProfileReport { duel: .Some(d1), ..pc_empty_report() }, blood.diag.RenderFormat.Tty).text
+    assert txt1.contains("NOISE / INCONCLUSIVE") && txt1.contains("wall-only (no PMU insns)")
+
+    // 15% MAD -> NOISE / INCONCLUSIVE.
+    let b_mad: Vec<u64> = [1000, 1000, 1000, 1000, 1000, 1000]
+    let r_mad: Vec<u64> = [850, 850, 850, 1150, 1150, 1150]
+    let (dm, cm) = profile_judge_duel_with("./old", b_mad.clone(), r_mad.clone(), pc_side(b_mad, 0u8, .Some(7u64), .None), pc_side(r_mad, 0u8, .Some(7u64), .None), [], false, .None, .None, 0u64)
+    assert cm == 0u8 && dm.verdict == "NOISE"
+
+    // Bimodal split (0.80x and 1.30x) -> NOISE / INCONCLUSIVE.
+    let b_bi: Vec<u64> = [1000, 1000, 1000, 1000, 1000, 1000]
+    let r_bi: Vec<u64> = [800, 800, 800, 1300, 1300, 1300]
+    let (db, cb) = profile_judge_duel_with("./old", b_bi.clone(), r_bi.clone(), pc_side(b_bi, 0u8, .Some(7u64), .None), pc_side(r_bi, 0u8, .Some(7u64), .None), [], false, .None, .None, 0u64)
+    assert cb == 0u8 && db.verdict == "NOISE" && db.reason.contains("bimodal")
+
+    // Clean 10% delta with 6 ABBA pairs -> FASTER; swapping sides mirrors SLOWER.
+    let b_fast: Vec<u64> = [900, 902, 898, 901, 899, 900]
+    let r_base: Vec<u64> = [1000, 1002, 998, 1001, 999, 1000]
+    let (df, cf) = profile_judge_duel_with("./old", b_fast.clone(), r_base.clone(), pc_side(b_fast.clone(), 0u8, .Some(7u64), .None), pc_side(r_base.clone(), 0u8, .Some(7u64), .None), [], false, .Some(4.0), .Some(32u32), 1u64)
+    assert cf == 0u8 && df.verdict == "FASTER" && df.load_elevated && df.warmup == 1u64 && df.blood_wins == 6u64
+    let (ds, cs) = profile_judge_duel_with("./old", r_base.clone(), b_fast.clone(), pc_side(r_base.clone(), 0u8, .Some(7u64), .None), pc_side(b_fast.clone(), 0u8, .Some(7u64), .None), [], false, .Some(4.0), .Some(32u32), 1u64)
+    assert cs == 0u8 && ds.verdict == "SLOWER" && ds.rival_wins == 6u64
+
+    // Load above 0.5 * cpu_count blocks wall-only win (both directions).
+    let (dbusy, cbusy) = profile_judge_duel_with("./old", b_fast.clone(), r_base.clone(), pc_side(b_fast.clone(), 0u8, .Some(7u64), .None), pc_side(r_base.clone(), 0u8, .Some(7u64), .None), [], false, .Some(1.5), .Some(2u32), 0u64)
+    assert cbusy == 0u8 && dbusy.verdict == "NOISE" && dbusy.reason.contains("1.50/2")
+    let (dbusy_s, _) = profile_judge_duel_with("./old", r_base.clone(), b_fast.clone(), pc_side(r_base.clone(), 0u8, .Some(7u64), .None), pc_side(b_fast.clone(), 0u8, .Some(7u64), .None), [], false, .Some(1.5), .Some(2u32), 0u64)
+    assert dbusy_s.verdict == "NOISE"
+
+    // With PMU insns present (matching direction), load1 does not block FASTER; diverging insns -> MIXED.
+    let (dpmu, _) = profile_judge_duel_with("./old", b_fast.clone(), r_base.clone(), pc_side(b_fast.clone(), 0u8, .Some(7u64), .Some(900_000)), pc_side(r_base.clone(), 0u8, .Some(7u64), .Some(1_000_000)), [], false, .Some(5.0), .Some(2u32), 0u64)
+    assert dpmu.verdict == "FASTER"
+    let (dmix, _) = profile_judge_duel_with("./old", b_fast.clone(), r_base.clone(), pc_side(b_fast.clone(), 0u8, .Some(7u64), .Some(1_100_000)), pc_side(r_base.clone(), 0u8, .Some(7u64), .Some(1_000_000)), [], false, .Some(0.1), .Some(8u32), 0u64)
+    assert dmix.verdict == "MIXED"
+
+    // --allow-exit 0,1 passes when both exit 1; fails without allow-exit; fails on exit parity mismatch.
+    let (dae_ok, cae_ok) = profile_judge_duel_with("./old", b_fast.clone(), r_base.clone(), pc_side(b_fast.clone(), 1u8, .Some(7u64), .None), pc_side(r_base.clone(), 1u8, .Some(7u64), .None), [0u8, 1u8], false, .None, .None, 0u64)
+    assert cae_ok == 0u8 && dae_ok.verdict == "FASTER"
+    let (dae_bad, cae_bad) = profile_judge_duel_with("./old", b_fast.clone(), r_base.clone(), pc_side(b_fast.clone(), 1u8, .Some(7u64), .None), pc_side(r_base.clone(), 1u8, .Some(7u64), .None), [], false, .None, .None, 0u64)
+    assert cae_bad == 3u8 && dae_bad.verdict == "FAILED_RUN"
+    let (dae_par, cae_par) = profile_judge_duel_with("./old", b_fast.clone(), r_base.clone(), pc_side(b_fast.clone(), 0u8, .Some(7u64), .None), pc_side(r_base.clone(), 1u8, .Some(7u64), .None), [0u8, 1u8], false, .None, .None, 0u64)
+    assert cae_par == 3u8 && dae_par.verdict == "FAILED_RUN"
+
+    // --no-checksum skips checksum mismatch and still renders 95% CI.
+    let (dnck, cnck) = profile_judge_duel_with("./old", b_fast.clone(), r_base.clone(), pc_side(b_fast.clone(), 0u8, .Some(1u64), .None), pc_side(r_base.clone(), 0u8, .Some(9u64), .None), [], true, .None, .None, 0u64)
+    assert cnck == 0u8 && dnck.verdict == "FASTER" && dnck.checksum_status == "skipped" && !dnck.checksum_ok
+    let nck_txt = render_profile(ProfileReport { duel: .Some(dnck), ..pc_empty_report() }, blood.diag.RenderFormat.Tty).text
+    assert nck_txt.contains("ck=skipped") && nck_txt.contains("[")
+    let (dck_bad, cck_bad) = profile_judge_duel_with("./old", b_fast.clone(), r_base.clone(), pc_side(b_fast, 0u8, .Some(1u64), .None), pc_side(r_base, 0u8, .Some(9u64), .None), [], false, .None, .None, 0u64)
+    assert cck_bad == 3u8 && dck_bad.verdict == "CHECKSUM_MISMATCH"
+    let raw_ck = ProfileFailure { verdict: dck_bad.verdict.clone(), reason: dck_bad.reason.clone() }
+    let hinted_ck = prof_with_checksum_hint(.Some(raw_ck.clone()), true, true)
+    let hinted_txt = render_profile(ProfileReport { failure: hinted_ck, duel: .Some(dck_bad), ..pc_empty_report() }, blood.diag.RenderFormat.Tty).text
+    assert hinted_txt.contains("CHECKSUM_MISMATCH:") && hinted_txt.contains("(pass --no-checksum to skip output comparison)")
+    let run_hinted = prof_with_checksum_hint(.Some(raw_ck.clone()), false, true)
+    assert run_hinted == .Some(ProfileFailure { verdict: raw_ck.verdict.clone(), reason: "${raw_ck.reason} (pass --no-checksum if stdout varies across runs)" })
+    assert prof_with_checksum_hint(.Some(raw_ck.clone()), true, false) == .Some(raw_ck.clone())
+    assert prof_with_checksum_hint(.Some(raw_ck), false, false) is .Some(f) && !f.reason.contains("--no-checksum")
+}
+
+test "profile_compare: --compare judge uses ratio_ci_95, MAD/IQR gates, M2 loadavg, and Decision #124" {
+    let base_w = pc_rec([1000, 1000, 1000, 1000, 1000, 1000], .Some(42u64), .None, .None, .None, .None)
+    // -6% wall with 12% MAD -> NOISE (exit 0) + pairing hint.
+    let noisy_cur = pc_rec([820, 820, 940, 940, 1060, 1060], .Some(42u64), .None, .None, .None, .None)
+    let (cn, en) = profile_judge_compare("base", base_w.clone(), noisy_cur)
+    assert en == 0u8 && cn.verdict == "NOISE" && cn.hint == .Some(PROFILE_NOISE_HINT)
+    let cn_txt = render_profile(ProfileReport { compare: .Some(cn), ..pc_empty_report() }, blood.diag.RenderFormat.Tty).text
+    assert cn_txt.contains("NOISE / INCONCLUSIVE") && cn_txt.contains("hint: pass --against ./old-bin for live ABBA pairing")
+
+    // Clean -10% wall (6 samples each, no PMU, quiet) -> FASTER (exit 0), labeled wall-only.
+    let fast_cur = pc_rec([900, 901, 899, 900, 902, 898], .Some(42u64), .None, .None, .None, .None)
+    let (cf, ef) = profile_judge_compare("base", base_w.clone(), fast_cur.clone())
+    assert ef == 0u8 && cf.verdict == "FASTER" && cf.note.contains("wall-only (no PMU insns)")
+    assert cf.ratio_ci_lo is Option.Some && cf.ratio_ci_hi is Option.Some
+
+    // Same -10% wall on saturated host -> NOISE.
+    let busy_cur = ProfileReceipt { loadavg_1m: .Some(2.0), cpu_count: .Some(2u32), ..fast_cur.clone() }
+    let (cb, eb) = profile_judge_compare("base", base_w.clone(), busy_cur)
+    assert eb == 0u8 && cb.verdict == "NOISE" && cb.load_elevated && cb.note.contains("2.00/2")
+
+    // Clean +10% wall (no PMU) -> SLOWER but exit 0 (advisory per #124).
+    let slow_cur = pc_rec([1100, 1101, 1099, 1100, 1102, 1098], .Some(42u64), .None, .None, .None, .None)
+    let (cs, es) = profile_judge_compare("base", base_w.clone(), slow_cur)
+    assert es == 0u8 && cs.verdict == "SLOWER"
+
+    // Legacy receipts with no wall_samples (no PMU) -> NOISE even on -50% median.
+    let leg_base = ProfileReceipt { wall_samples: [], mad_pct: .None, iqr_pct: .None, ..base_w.clone() }
+    let leg_fast = ProfileReceipt { wall_ns: 500, wall_samples: [], mad_pct: .None, iqr_pct: .None, ..base_w.clone() }
+    let (cl, el) = profile_judge_compare("base", leg_base, leg_fast)
+    assert el == 0u8 && cl.verdict == "NOISE"
+
+    // Too few samples (3 < 6, no PMU) -> NOISE.
+    let short_b = pc_rec([1000, 1000, 1000], .Some(42u64), .None, .None, .None, .None)
+    let short_c = pc_rec([800, 800, 800], .Some(42u64), .None, .None, .None, .None)
+    let (csh, esh) = profile_judge_compare("base", short_b, short_c)
+    assert esh == 0u8 && csh.verdict == "NOISE" && csh.note.contains("too few")
+
+    // Deterministic buffer_copies and heap_allocs regressions -> SLOWER (exit 2).
+    let copy_src: Option<str> = Option.Some(PROFILE_ALLOC_SOURCE_STATS_V1)
+    let copy_cur = ProfileReceipt { buffer_copies: .Some(1u64), alloc_source: copy_src.clone(), ..fast_cur.clone() }
+    let (cc, ec) = profile_judge_compare("base", ProfileReceipt { buffer_copies: .Some(0u64), alloc_source: copy_src, ..base_w.clone() }, copy_cur)
+    assert ec == 2u8 && cc.verdict == "SLOWER" && cc.note.contains("buffer_copies")
+
+    // --no-checksum skips checksum mismatch, while target mismatch stays INCOMPATIBLE_BASELINE (exit 3).
+    let diff_ck = pc_rec([900, 901, 899, 900, 902, 898], .Some(99u64), .None, .None, .None, .None)
+    let (cnck, enck) = profile_judge_compare_with("base", base_w.clone(), diff_ck.clone(), true)
+    assert enck == 0u8 && cnck.verdict == "FASTER" && cnck.checksum_status == "skipped"
+    let bad_triple = ProfileReceipt { triple: "aarch64-apple-darwin", ..diff_ck }
+    let (cinc, einc) = profile_judge_compare_with("base", base_w.clone(), bad_triple, true)
+    assert einc == 3u8 && cinc.verdict == "INCOMPATIBLE_BASELINE"
+
+    // Receipts carrying allow_exit: [0, 1] pass when exit_code is 1.
+    let rr1: Vec<ProfileRun> = [ProfileRun { exit_code: .Some(1u8), signal: .None, checksum: .Some(42u64) } for _ in 0..6]
+    let ae_b = ProfileReceipt { run_results: rr1.clone(), allow_exit: [0u8, 1u8], ..base_w }
+    let ae_c = ProfileReceipt { run_results: rr1, allow_exit: [0u8, 1u8], ..fast_cur }
+    let (cae, eae) = profile_judge_compare("base", ae_b, ae_c)
+    assert eae == 0u8 && cae.verdict == "FASTER"
+}
+
+test "profile_compare: legacy ProfileReceipt and ProfileReport JSON decode cleanly with defaults" {
+    let rec = pc_rec([1000, 1000, 1000, 1000, 1000, 1000], .Some(42u64), .None, .None, .None, .None)
+    let enc = std.json.encode<ProfileReceipt>(rec.clone())
+    assert std.json.decode<ProfileReceipt>(enc)? == rec
+    let Option.Some(cut) = (try std.text.find(enc, ",\"wall_samples\":")).ok() else { assert false; return }
+    let legacy = "${enc[0u64..cut]}}"
+    let dec = std.json.decode<ProfileReceipt>(legacy)?
+    assert dec.wall_samples.len() == 0 && dec.mad_pct is Option.None && dec.iqr_pct is Option.None
+    assert dec.loadavg_1m is Option.None && dec.cpu_count is Option.None && dec.warmup == 0u64
+    assert dec.user_ns == 0u64 && dec.sys_ns == 0u64 && !dec.no_checksum && dec.allow_exit.len() == 0
+    assert dec.alloc_source is Option.None
+    assert prof_valid_receipt(dec)
+
+    // Mismatched wall_samples length fails validation.
+    let bad_len = ProfileReceipt { wall_samples: [100u64], ..rec.clone() }
+    assert !prof_valid_receipt(bad_len)
+
+    // ProfileReport round-trip and legacy omit of new ProfileCompare/ProfileDuel/ProfileSummary fields.
+    let rep = ProfileReport {
+        compare: .Some(profile_judge_compare("base", rec.clone(), rec.clone()).0),
+        ..pc_empty_report()
+    }
+    let rep_j = std.text.trim(render_profile(rep.clone(), blood.diag.RenderFormat.Json).text)
+    assert std.json.decode<ProfileReport>(rep_j)? == rep
+    let Option.Some(ccut) = (try std.text.find(rep_j, ",\"ratio_ci_lo\":")).ok() else { assert false; return }
+    let Option.Some(cend) = (try std.text.find_from(rep_j, "},\"samples\":", ccut)).ok() else { assert false; return }
+    let leg_rep_j = "${rep_j[0u64..ccut]}${rep_j[cend..rep_j.len]}"
+    let leg_rep = std.json.decode<ProfileReport>(leg_rep_j)?
+    assert leg_rep.compare is Option.Some
+    if leg_rep.compare is Option.Some(lc) {
+        assert lc.ratio_ci_lo is Option.None && lc.hint is Option.None && !lc.load_elevated
+    }
+}
+
+test "profile_compare: live POSIX warmup, ABBA schedule, allow-exit, no-checksum, and --threads spawn count" {
+    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("prof-cmp-live")?
+        defer { let _ = try { std.os.remove_all(dir.clone())?; true } catch { std.os.Errno { .. } => false } }
+        let sizes = ProfBinSizes { binary_bytes: 0, text_bytes: 0, stripped_bytes: 0 }
+
+        // 1. --threads 1,2 --runs 1 --warmup 0 spawns EXACTLY 2 children (and warmup=1 spawns 4).
+        let log_t0 = "$dir/t0.log"
+        let (sw0, sum0_opt, ck0) = prof_run_threads("/bin/sh", ["-c", "echo x >> \"$1\"; echo ok", "_", log_t0.clone()], [1u64, 2u64], 1u64, 0u64, 0u64, sizes, "app.main", dir.clone(), false)?
+        assert sw0.rows.len() == 2u64 && sum0_opt is Option.Some && ck0 is Option.Some
+        let t0_lines = [ln.clone() for ln in (std.sys.Fs.read_text(log_t0) ?? "").trim().split("\n") if ln != ""]
+        assert t0_lines.len() == 2u64
+
+        let log_t1 = "$dir/t1.log"
+        let _ = prof_run_threads("/bin/sh", ["-c", "echo x >> \"$1\"; echo ok", "_", log_t1.clone()], [1u64, 2u64], 1u64, 1u64, 0u64, sizes, "app.main", dir.clone(), false)?
+        let t1_lines = [ln.clone() for ln in (std.sys.Fs.read_text(log_t1) ?? "").trim().split("\n") if ln != ""]
+        assert t1_lines.len() == 4u64
+
+        // 2. prof_run_suite records warmup, wall_samples, loadavg, cpu_count, and honors --allow-exit.
+        let (sum_ae, ck_ae) = prof_run_suite("/bin/sh", ["-c", "echo 42; exit 1"], "app.main", 2u64, 1u64, 0u64, sizes, dir.clone(), [0u8, 1u8], false)?
+        assert sum_ae.runs == 2u64 && sum_ae.warmup == 1u64 && sum_ae.wall_samples.len() == 2u64
+        assert sum_ae.loadavg_1m is Option.Some && sum_ae.cpu_count is Option.Some
+        assert prof_run_failure_with(sum_ae.run_results.clone(), ck_ae, "Blood", [0u8, 1u8], false) is Option.None
+        assert prof_run_failure_with(sum_ae.run_results, ck_ae, "Blood", [], false) is Option.Some
+
+        // 3. prof_measure with no_checksum skips checksum on varying output and ignores stdout allocs=.
+        let acc = prof_run_acc()
+        prof_measure(mut acc, "/bin/sh", ["-c", "echo rand1 allocs=7"], prof_stdio_out("$dir/nck.txt"), [], "app.main", true)?
+        prof_measure(mut acc, "/bin/sh", ["-c", "echo rand2 allocs=7"], prof_stdio_out("$dir/nck.txt"), [], "app.main", true)?
+        assert acc.first.checksum is Option.None && acc.first.heap_allocs is Option.None && acc.first.heap_bytes is Option.None && acc.first.buffer_copies is Option.None
+        assert prof_run_failure_with(acc.run_results, .None, "Blood", [], true) is Option.None
+
+        // 4. prof_run_duel runs warmup + 6 ABBA-interleaved pairs (BR + BR RB BR RB BR RB).
+        let log_d = "$dir/duel.log"
+        let bargs: Vec<str> = ["-c", "echo B >> \"$1\"; echo 123", "_", log_d.clone()]
+        let rargv: Vec<str> = ["/bin/sh", "-c", "echo R >> \"$1\"; echo 123", "_", log_d.clone()]
+        let (dsum, dck, duel, dcode) = prof_run_duel("/bin/sh", bargs, "/bin/sh rival", rargv, "app.main", 6u64, 1u64, 0u64, sizes, dir.clone(), [], false)?
+        assert dcode == 0u8 && dck == .Some(123u64) && dsum.wall_samples.len() == 6u64
+        assert duel.runs == 6u64 && duel.warmup == 1u64 && duel.schedule == "ABBA" && duel.checksum_ok
+        assert duel.blood.wall_samples.len() == 6u64 && duel.rival.wall_samples.len() == 6u64
+        let order = std.text.join([ln.clone() for ln in (std.sys.Fs.read_text(log_d) ?? "").trim().split("\n") if ln != ""], "")
+        // 1 warmup AB pair (BR) + 6 timed ABBA pairs (BR RB BR RB BR RB); on Linux, extra PMU bank probes append BBRR after the timed schedule.
+        assert order == "BRBRRBBRRBBRRB" || (std.os.target_os() == 0u8 && order == "BRBRRBBRRBBRRBBBRR")
+    }
+}
+
+test "profile_compare: R2 audit regressions (caller-only no-checksum, zero wall, PMU/M2 gates, caps, NUL/empty argv0, exit parity)" {
+    let base_w = pc_rec([1000, 1000, 1000, 1000, 1000, 1000], .Some(42u64), .None, .None, .None, .None)
+    let fast_w = pc_rec([900, 901, 899, 900, 902, 898], .Some(42u64), .None, .None, .None, .None)
+
+    // P1 #1: base.no_checksum == true must NOT silently disable checksum enforcement when caller passes false.
+    let base_nck = ProfileReceipt { no_checksum: true, checksum: .None, run_results: prof_test_runs(6, .None), ..base_w.clone() }
+    let (c_nck_ref, e_nck_ref) = profile_judge_compare("base", base_nck.clone(), fast_w.clone())
+    assert e_nck_ref == 3u8 && c_nck_ref.verdict == "INCOMPATIBLE_BASELINE" && c_nck_ref.note.contains("--no-checksum")
+    let (c_nck_w, e_nck_w) = profile_judge_compare_with("base", base_nck.clone(), fast_w.clone(), false)
+    assert e_nck_w == 3u8 && c_nck_w.verdict == "INCOMPATIBLE_BASELINE"
+    // Explicit caller no_checksum == true permits the comparison.
+    let (c_nck_ok, e_nck_ok) = profile_judge_compare_with("base", base_nck, fast_w.clone(), true)
+    assert e_nck_ok == 0u8 && c_nck_ok.verdict == "FASTER" && c_nck_ok.checksum_status == "skipped"
+
+    // P1 #2: zero-duration wall_samples are rejected as NOISE (never FASTER from 1 positive sample).
+    let zero_cur = pc_rec([0, 0, 0, 0, 0, 500], .Some(42u64), .None, .None, .None, .None)
+    let (cz, ez) = profile_judge_compare("base", base_w.clone(), zero_cur)
+    assert ez == 0u8 && cz.verdict == "NOISE" && cz.note.contains("zero wall sample") && cz.ratio_ci_lo is Option.None
+    let zero_base = pc_rec([0, 1000, 1000, 1000, 1000, 1000], .Some(42u64), .None, .None, .None, .None)
+    let (czb, ezb) = profile_judge_compare("base", zero_base, fast_w.clone())
+    assert ezb == 0u8 && czb.verdict == "NOISE" && czb.note.contains("zero wall sample")
+
+    // P1 #3a: duel with PMU present, equal insns (0% delta), and busy host -> NOISE (not FASTER/SLOWER).
+    let b_fast: Vec<u64> = [900, 902, 898, 901, 899, 900]
+    let r_base: Vec<u64> = [1000, 1002, 998, 1001, 999, 1000]
+    let (deq_f, _) = profile_judge_duel_with("./old", b_fast.clone(), r_base.clone(), pc_side(b_fast.clone(), 0u8, .Some(7u64), .Some(1_000_000)), pc_side(r_base.clone(), 0u8, .Some(7u64), .Some(1_000_000)), [], false, .Some(8.0), .Some(2u32), 0u64)
+    assert deq_f.verdict == "NOISE" && deq_f.reason.contains("8.00/2")
+    let (deq_s, _) = profile_judge_duel_with("./old", r_base.clone(), b_fast.clone(), pc_side(r_base, 0u8, .Some(7u64), .Some(1_000_000)), pc_side(b_fast, 0u8, .Some(7u64), .Some(1_000_000)), [], false, .Some(8.0), .Some(2u32), 0u64)
+    assert deq_s.verdict == "NOISE" && deq_s.reason.contains("8.00/2")
+
+    // P1 #3b: deterministic insns regression (+5%) keeps exit 2 even when cycles drop -2.5%,
+    // and noisy/busy hosts suppress cyc_faster so it stays SLOWER (not MIXED).
+    let pmu_base = pc_rec([1000, 1000, 1000, 1000, 1000, 1000], .Some(42u64), .Some(1_000_000), .Some(500_000), .Some(0), .Some(0))
+    let pmu_reg_busy = ProfileReceipt { loadavg_1m: .Some(4.0), cpu_count: .Some(2u32), ..pc_rec([1000, 1000, 1000, 1000, 1000, 1000], .Some(42u64), .Some(1_050_000), .Some(487_500), .Some(0), .Some(0)) }
+    let (crb, erb) = profile_judge_compare("base", pmu_base.clone(), pmu_reg_busy)
+    assert erb == 2u8 && crb.verdict == "SLOWER"
+    let pmu_reg_noisy = pc_rec([820, 820, 1000, 1000, 1180, 1180], .Some(42u64), .Some(1_050_000), .Some(487_500), .Some(0), .Some(0))
+    let (crn, ern) = profile_judge_compare("base", pmu_base.clone(), pmu_reg_noisy)
+    assert ern == 2u8 && crn.verdict == "SLOWER"
+    let pmu_reg_clean = pc_rec([1000, 1000, 1000, 1000, 1000, 1000], .Some(42u64), .Some(1_050_000), .Some(487_500), .Some(0), .Some(0))
+    let (crc, erc) = profile_judge_compare("base", pmu_base.clone(), pmu_reg_clean)
+    assert erc == 2u8 && crc.verdict == "MIXED"
+    // Steady insns with noisy/busy cycle jitter must not claim FASTER/SLOWER.
+    let pmu_cyc_busy = ProfileReceipt { loadavg_1m: .Some(4.0), cpu_count: .Some(2u32), ..pc_rec([1000, 1000, 1000, 1000, 1000, 1000], .Some(42u64), .Some(1_000_000), .Some(450_000), .Some(0), .Some(0)) }
+    let (ccb, ecb) = profile_judge_compare("base", pmu_base, pmu_cyc_busy)
+    assert ecb == 0u8 && ccb.verdict == "NOISE"
+
+    // Baseline pin failures classify by kind rather than matching path substrings.
+    assert prof_pin_error_rendered(ProfileBaselineError { kind: .Malformed, path: "b.jsonl", message: "INVALID_BASELINE: malformed JSONL" }, .Compact).code == 3
+    assert prof_pin_error_rendered(ProfileBaselineError { kind: .Incompatible, path: "b.jsonl", message: "INCOMPATIBLE_BASELINE: expected CPU" }, .Compact).code == 3
+    assert prof_pin_error_rendered(ProfileBaselineError { kind: .Missing, path: "INVALID_BASELINE.jsonl", message: "file not found" }, .Compact).code == 1
+    assert prof_pin_error_rendered(ProfileBaselineError { kind: .Unreadable, path: "INCOMPATIBLE_BASELINE.jsonl", message: "not readable" }, .Compact).code == 1
+
+    // P2 #7: overflow-safe profile_duel_runs and CLI caps on --runs / --warmup.
+    assert profile_duel_runs(std.u64.MAX) == std.u64.MAX - 1u64
+    assert profile_duel_runs(7u64) == 8u64
+    assert (try parse_args(["profile", "--warmup", "18446744073709551615", "app.main"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+    assert (try parse_args(["profile", "--warmup", "100001", "app.main"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+    assert (try parse_args(["profile", "--runs", "100001", "app.main"], "st", blood.diag.RenderFormat.Tty)) is Result.Err { error: CliError.BadOperand { .. } }
+
+    // P2 #8: profile_split_argv rejects empty argv[0] and embedded NUL.
+    assert profile_split_argv("''") is Result.Err
+    assert profile_split_argv("\"\"") is Result.Err
+    assert profile_split_argv("'' --flag") is Result.Err
+    assert profile_split_argv("bin\0arg") is Result.Err
+    assert profile_split_argv("bin\\\0arg") is Result.Err
+
+    // P2 #9: busy-baseline prefix and fail-closed on NaN/Inf/negative loadavg_1m.
+    let busy_base = ProfileReceipt { loadavg_1m: .Some(2.0), cpu_count: .Some(2u32), ..base_w.clone() }
+    let (cbb, ebb) = profile_judge_compare("base", busy_base.clone(), fast_w.clone())
+    assert ebb == 0u8 && cbb.verdict == "NOISE" && cbb.note.contains("baseline host load 2.00/2")
+    let busy_cur = ProfileReceipt { loadavg_1m: .Some(3.0), cpu_count: .Some(2u32), ..fast_w.clone() }
+    let (cboth, _) = profile_judge_compare("base", busy_base, busy_cur)
+    assert cboth.verdict == "NOISE" && cboth.note.contains("baseline & current")
+    assert profile_load_gate(.Some(0.0 / 0.0), .Some(8u32)).0
+    assert profile_load_gate(.Some(-1.0), .Some(8u32)).0
+    assert profile_load_gate(.Some(1.0 / 0.0), .Some(8u32)).0
+
+    // P2 #10: cross-receipt exit-code mismatch exits 3 (INCOMPATIBLE_BASELINE).
+    let rr1: Vec<ProfileRun> = [ProfileRun { exit_code: .Some(1u8), signal: .None, checksum: .Some(42u64) } for _ in 0..6]
+    let base_ex1 = ProfileReceipt { run_results: rr1, allow_exit: [0u8, 1u8], ..base_w }
+    let (cex, eex) = profile_judge_compare("base", base_ex1, fast_w)
+    assert eex == 3u8 && cex.verdict == "INCOMPATIBLE_BASELINE"
+}
+
+test "profile_compare: rival arg resolution and stderr snippet formatting" {
+    assert prof_rival_args(["git"], ["status", "-s"]) == ["status", "-s"]
+    assert prof_rival_args(["./old"], ["--json", "--help"]) == ["--json", "--help"]
+    assert prof_rival_args(["git"], []) == []
+    assert prof_rival_args(["./old", "-n", "1"], []) == ["-n", "1"]
+    assert prof_rival_args(["git", "status"], ["status"]) == ["status"]
+    assert prof_rival_args(["./old", "--a"], ["--b"]) == ["--a"]
+
+    // Flag-like tokens after `--` stay in `req.args` and do not toggle global `blood` flags.
+    let inv = parse_args(["profile", "app.main", "--against", "git", "--", "status", "--json"], "st", blood.diag.RenderFormat.Tty)?
+    assert inv.format is blood.diag.RenderFormat.Tty
+    let Command.Profile { req } = inv.cmd else { assert false; return }
+    assert req.vs_cmd == .Some("git") && req.args == ["status", "--json"]
+
+    assert prof_format_stderr_snippet("", false) == ""
+    assert prof_format_stderr_snippet("  \r\n\t\n", false) == ""
+    assert prof_format_stderr_snippet("  \n", true) == "..."
+    assert prof_format_stderr_snippet("fatal:\tbad flag\r\n", false) == "fatal: bad flag"
+    assert prof_format_stderr_snippet("l1\nl2\nl3\nl4\n", false) == "l1 | l2 | l3 | l4"
+    assert prof_format_stderr_snippet("l1\nl2\nl3\nl4\nl5\n", false) == "l1 | l2 | l3 | l4..."
+
+    let ctrl = std.bytes.Bytes.with_capacity(32)
+    ctrl.push_byte(0x1B)
+    ctrl.push_str("[31mboom")
+    ctrl.push_byte(0x0D)
+    ctrl.push_byte(0x7F)
+    assert prof_format_stderr_snippet(ctrl.to_str()?, false) == "?[31mboom??"
+
+    // Multi-byte UTF-8 boundary: 511 ASCII bytes + 4-byte emoji cuts cleanly to 511 + "...".
+    let utf_buf = std.bytes.Bytes.with_capacity(520)
+    for _ in 0..511 { utf_buf.push_byte('a') }
+    utf_buf.push_str("🔥")
+    let utf_snip = prof_format_stderr_snippet(utf_buf.to_str()?, false)
+    assert utf_snip.len() == 514 && utf_snip.ends_with("a...")
+}
+
+test "profile_compare: live POSIX --against forwards -- ARGS and reports rival stderr" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("prof-cmp-args-err")?
+        defer { let _ = try { std.os.remove_all(dir.clone())?; true } catch { std.os.Errno { .. } => false } }
+        let sizes = ProfBinSizes { binary_bytes: 0, text_bytes: 0, stripped_bytes: 0 }
+
+        // 1. Bare rival command receives forwarded `-- ARGS` and matches checksum.
+        let rlog_fwd = "$dir/fwd.log"
+        let b_echo = "$dir/b_echo.sh"
+        let r_echo = "$dir/r_echo.sh"
+        prof_t_write_exec(b_echo.clone(), "#!/bin/sh\nprintf '%s\\n' \"$$*\"\n")?
+        prof_t_write_exec(r_echo.clone(), "#!/bin/sh\nprintf '%s\\n' \"$$*\" > \"$rlog_fwd\"\nprintf '%s\\n' \"$$*\"\n")?
+        let (_, _, d_fwd, c_fwd) = prof_run_duel(b_echo.clone(), ["status", "-s"], r_echo.clone(), [r_echo.clone()], "app.main", 6, 0, 0, sizes, dir.clone(), [], false)?
+        assert c_fwd == 0 && d_fwd.checksum_ok
+        assert (std.sys.Fs.read_text(rlog_fwd) ?? "").trim() == "status -s"
+
+        // 2. Rival with inline arguments keeps them verbatim instead of appending `-- ARGS`.
+        let rlog_inl = "$dir/inl.log"
+        let r_inl = "$dir/r_inl.sh"
+        prof_t_write_exec(r_inl.clone(), "#!/bin/sh\nprintf '%s\\n' \"$$*\" > \"$rlog_inl\"\necho ok\n")?
+        let (_, _, _, c_inl) = prof_run_duel(b_echo.clone(), ["ok"], "$r_inl inline", [r_inl, "inline"], "app.main", 6, 0, 0, sizes, dir.clone(), [], false)?
+        assert c_inl == 0
+        assert (std.sys.Fs.read_text(rlog_inl) ?? "").trim() == "inline"
+
+        // 3. Non-zero rival exit surfaces captured stderr in duel reason and rendered output.
+        let r_fail = "$dir/r_fail.sh"
+        prof_t_write_exec(r_fail.clone(), "#!/bin/sh\nprintf 'fatal: unknown flag --nope\\ndetail line\\n' >&2\nexit 128\n")?
+        let (_, _, d_fail, c_fail) = prof_run_duel(b_echo.clone(), ["ok"], r_fail.clone(), [r_fail], "app.main", 6, 0, 0, sizes, dir.clone(), [], false)?
+        assert c_fail == 3 && d_fail.verdict == "FAILED_RUN"
+        assert d_fail.reason == "rival run 1: exit 128; stderr: fatal: unknown flag --nope | detail line"
+        let rendered = render_profile(ProfileReport {
+            failure: .Some(ProfileFailure { verdict: d_fail.verdict.clone(), reason: d_fail.reason.clone() }),
+            duel: .Some(d_fail),
+            ..pc_empty_report()
+        }, blood.diag.RenderFormat.Tty).text
+        assert rendered.contains("FAILED_RUN: rival run 1: exit 128; stderr: fatal: unknown flag --nope | detail line")
+
+        // 4. Non-zero rival exit with empty stderr leaves reason unpadded.
+        let r_quiet = "$dir/r_quiet.sh"
+        prof_t_write_exec(r_quiet.clone(), "#!/bin/sh\nexit 2\n")?
+        let (_, _, d_quiet, c_quiet) = prof_run_duel(b_echo.clone(), ["ok"], r_quiet.clone(), [r_quiet], "app.main", 6, 0, 0, sizes, dir.clone(), [], false)?
+        assert c_quiet == 3 && d_quiet.reason == "rival run 1: exit 2"
+
+        // 5. Under --allow-exit 0,1: exit parity mismatch attaches rival stderr; matching exit 1 does not.
+        let r_one = "$dir/r_one.sh"
+        prof_t_write_exec(r_one.clone(), "#!/bin/sh\necho ok\nprintf 'not matching\\n' >&2\nexit 1\n")?
+        let (_, _, d_par, c_par) = prof_run_duel(b_echo.clone(), ["ok"], r_one.clone(), [r_one.clone()], "app.main", 6, 0, 0, sizes, dir.clone(), [0, 1], false)?
+        assert c_par == 3 && d_par.reason.contains("exit code differs from Blood") && d_par.reason.contains("stderr: not matching")
+        let b_one = "$dir/b_one.sh"
+        prof_t_write_exec(b_one.clone(), "#!/bin/sh\necho ok\nexit 1\n")?
+        let (_, _, d_ok1, c_ok1) = prof_run_duel(b_one, [], r_one.clone(), [r_one], "app.main", 6, 0, 0, sizes, dir.clone(), [0, 1], false)?
+        assert c_ok1 == 0 && !d_ok1.reason.contains("not matching")
+
+        // 6. Disallowed exit stderr takes precedence over an earlier allowed non-zero exit stderr.
+        let cnt_f = "$dir/cnt"
+        let r_seq = "$dir/r_seq.sh"
+        let seq_body = "#!/bin/sh\n"
+        seq_body.push("n=0; [ -f \"$cnt_f\" ] && read n < \"$cnt_f\"\n")
+        seq_body.push("n=$$((n + 1)); printf '%d' \"$$n\" > \"$cnt_f\"\n")
+        seq_body.push("if [ \"$$n\" -eq 1 ]; then printf 'soft warn\\n' >&2; exit 1; fi\n")
+        seq_body.push("printf 'hard fail\\n' >&2; exit 2\n")
+        prof_t_write_exec(r_seq.clone(), seq_body)?
+        let (_, _, d_seq, c_seq) = prof_run_duel(b_echo.clone(), ["ok"], r_seq.clone(), [r_seq], "app.main", 6, 0, 0, sizes, dir.clone(), [0, 1], false)?
+        assert c_seq == 3 && d_seq.reason.contains("hard fail") && !d_seq.reason.contains("soft warn")
+
+        // 7. Oversized rival stderr (>4096 bytes) is bounded with "...".
+        let r_big = "$dir/r_big.sh"
+        let big_body = "#!/bin/sh\n"
+        big_body.push("i=0; while [ \"$$i\" -lt 100 ]; do printf '012345678901234567890123456789012345678901234567890123456789' >&2; i=$$((i + 1)); done\n")
+        big_body.push("exit 1\n")
+        prof_t_write_exec(r_big.clone(), big_body)?
+        let (_, _, d_big, c_big) = prof_run_duel(b_echo, ["ok"], r_big.clone(), [r_big], "app.main", 6, 0, 0, sizes, dir, [], false)?
+        assert c_big == 3 && d_big.reason.len() <= 560 && d_big.reason.ends_with("...")
+    }
+}
+
+priv fn pc_summary_runs(run_results: Vec<ProfileRun>) -> ProfileSummary {
+    ProfileSummary {
+        runs: run_results.len(), run_results: run_results.clone(), bytes: 0u64, wall_ns: 1_000_000u64, wall_ms: 1.0,
+        rss_bytes: Option.None, binary_bytes: 0u64, stripped_bytes: 0u64, text_bytes: 0u64,
+        insns: Option.None, cycles: Option.None, ipc: Option.None, branch_misses: Option.None,
+        cache_misses: Option.None, l1d_misses: Option.None, dtlb_misses: Option.None, llc_misses: Option.None,
+        fe_stall_pct: Option.None, be_stall_pct: Option.None, stlf: Option.None,
+        minor_faults: 0u64, major_faults: 0u64, voluntary_csw: 0u64, involuntary_csw: 0u64,
+        heap_allocs: Option.None, heap_bytes: Option.None, buffer_copies: Option.None,
+        regime: "UNKNOWN", mb_per_s: Option.None, bw_gbs: Option.None,
+        insns_per_byte: Option.None, cycles_per_byte: Option.None,
+    }
+}
+
+test "profile: CHECKSUM_MISMATCH hints --no-checksum for varying stdout while preserving exit 3 and respecting --sums" {
+    let pt = ProfileTarget { checksum: .Some(1u64), ..pc_empty_report().target }
+    let fmt = blood.diag.RenderFormat.Tty
+    let varying = pc_summary_runs([
+        ProfileRun { exit_code: .Some(0u8), signal: .None, checksum: .Some(1u64) },
+        ProfileRun { exit_code: .Some(0u8), signal: .None, checksum: .Some(2u64) },
+    ])
+    let steady = pc_summary_runs([
+        ProfileRun { exit_code: .Some(0u8), signal: .None, checksum: .Some(1u64) },
+        ProfileRun { exit_code: .Some(0u8), signal: .None, checksum: .Some(1u64) },
+    ])
+    let inv_def = parse_args(["profile", "app.main", "--lines"], "st", fmt)?
+    let Command.Profile { req: def_req } = inv_def.cmd else { assert false; return }
+    assert !def_req.no_checksum && def_req.runs == PROFILE_DUEL_DEFAULT_RUNS && def_req.warmup == PROFILE_DEFAULT_WARMUP
+    let lines_req = ProfileRequest { entry: "app.main", mode: ProfileMode.Sample { lines: true }, runs: 2u64, warmup: 0u64 }
+
+    // Eligibility guard: only Run/Sample without --sums and without --no-checksum already set.
+    assert prof_can_suggest_no_checksum(lines_req)
+    assert prof_can_suggest_no_checksum(ProfileRequest { entry: "app.main", mode: ProfileMode.Run })
+    assert prof_can_suggest_no_checksum(ProfileRequest { entry: "app.main", mode: ProfileMode.Sample { lines: false } })
+    assert !prof_can_suggest_no_checksum(ProfileRequest { sums: .Some("sums.tsv"), ..lines_req.clone() })
+    assert !prof_can_suggest_no_checksum(ProfileRequest { no_checksum: true, ..lines_req.clone() })
+    for mode in [ProfileMode.Static, ProfileMode.Samply, ProfileMode.Asm { mca: false, diff_asm: .None }, ProfileMode.Prove { targets: [], profdata: .None }, ProfileMode.Profdata { path: "a.profdata" }] {
+        assert !prof_can_suggest_no_checksum(ProfileRequest { entry: "app.main", mode: mode.clone() })
+    }
+
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("prof-ck-hint")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+
+        // Standalone --lines with varying stdout keeps exit 3 and adds the repeated-run hint.
+        let .Ok(out_lines) = profile_finalize_and_save_receipt(lines_req, pt, .Some(varying.clone()), .Some(1u64), .None, .None, .None, .None, .None, 0u8, true, true, fmt) else { assert false; return }
+        assert out_lines.exit_code == 3u8
+        assert out_lines.failure == .Some(ProfileFailure { verdict: "CHECKSUM_MISMATCH", reason: "Blood run 2: checksum mismatch (pass --no-checksum if stdout varies across runs)" })
+
+        // --no-checksum on standalone --lines allows varying stdout and exits 0.
+        let .Ok(out_nck) = profile_finalize_and_save_receipt(ProfileRequest { no_checksum: true, ..lines_req.clone() }, pt, .Some(varying.clone()), .None, .None, .None, .None, .None, .None, 0u8, true, true, fmt) else { assert false; return }
+        assert out_nck.exit_code == 0u8 && out_nck.failure is .None
+
+        // --sums suppresses the hint for both varying runs and mismatches against the golden table.
+        let sums = Map.new<str, u64>()
+        sums.insert("app.main", 99u64)
+        let sums_req = ProfileRequest { sums: .Some("sums.tsv"), ..lines_req.clone() }
+        let .Ok(out_sums_var) = profile_finalize_and_save_receipt(sums_req, pt, .Some(varying.clone()), .Some(1u64), .None, .None, .Some(sums.clone()), .None, .None, 0u8, true, true, fmt) else { assert false; return }
+        assert out_sums_var.exit_code == 3u8
+        assert out_sums_var.failure == .Some(ProfileFailure { verdict: "CHECKSUM_MISMATCH", reason: "Blood run 2: checksum mismatch" })
+
+        let .Ok(out_sums_tbl) = profile_finalize_and_save_receipt(sums_req, pt, .Some(steady.clone()), .Some(1u64), .None, .None, .Some(sums.clone()), .None, .None, 0u8, true, true, fmt) else { assert false; return }
+        assert out_sums_tbl.exit_code == 3u8
+        assert out_sums_tbl.failure == .Some(ProfileFailure { verdict: "CHECKSUM_MISMATCH", reason: "checksum differs from --sums" })
+
+        // --against duel mismatch keeps comparison wording and omits the hint when --sums is set.
+        let ws: Vec<u64> = [100u64, 100u64, 100u64, 100u64, 100u64, 100u64]
+        let (duel_ck, _) = profile_judge_duel_with("./old", ws, ws, pc_side(ws, 0u8, .Some(1u64), .None), pc_side(ws, 0u8, .Some(9u64), .None), [], false, .None, .None, 0u64)
+        let duel_req = ProfileRequest { entry: "app.main", vs_cmd: .Some("./old") }
+        let .Ok(out_duel) = profile_finalize_and_save_receipt(duel_req, pt, .Some(steady.clone()), .Some(1u64), .Some(duel_ck.clone()), .None, .None, .None, .None, 3u8, false, false, fmt) else { assert false; return }
+        assert out_duel.exit_code == 3u8 && out_duel.failure is .Some(df) && df.reason.contains("(pass --no-checksum to skip output comparison)")
+        let .Ok(out_duel_sums) = profile_finalize_and_save_receipt(ProfileRequest { sums: .Some("sums.tsv"), ..duel_req.clone() }, pt, .Some(steady.clone()), .Some(1u64), .Some(duel_ck), .None, .Some(sums.clone()), .None, .None, 3u8, false, false, fmt) else { assert false; return }
+        assert out_duel_sums.exit_code == 3u8 && out_duel_sums.failure is .Some(dfs) && !dfs.reason.contains("--no-checksum")
+
+        // Thread sweep mismatch across thread counts gets the repeated-run hint unless --sums is set.
+        let sweep = ProfileThreadSweep {
+            runs: 2u64, base_threads: 1u64,
+            rows: [
+                ProfileThreadRow { run_results: steady.run_results.clone(), threads: 1u64, wall_ns: 1000u64, wall_ms: 0.001, speedup: 1.0, efficiency_pct: 100.0, rss_bytes: .None, insns: .None, cycles: .None },
+                ProfileThreadRow { run_results: [ProfileRun { exit_code: .Some(0u8), signal: .None, checksum: .Some(3u64) }, ProfileRun { exit_code: .Some(0u8), signal: .None, checksum: .Some(3u64) }], threads: 2u64, wall_ns: 500u64, wall_ms: 0.0005, speedup: 2.0, efficiency_pct: 100.0, rss_bytes: .None, insns: .None, cycles: .None },
+            ],
+        }
+        let thr_req = ProfileRequest { entry: "app.main", threads: [1u64, 2u64], runs: 2u64, warmup: 0u64 }
+        let .Ok(out_thr) = profile_finalize_and_save_receipt(thr_req, pt, .Some(steady.clone()), .Some(1u64), .None, .Some(sweep.clone()), .None, .None, .None, 0u8, false, false, fmt) else { assert false; return }
+        assert out_thr.exit_code == 3u8
+        assert out_thr.failure == .Some(ProfileFailure { verdict: "CHECKSUM_MISMATCH", reason: "threads=2 run 1: checksum mismatch (pass --no-checksum if stdout varies across runs)" })
+        let .Ok(out_thr_sums) = profile_finalize_and_save_receipt(ProfileRequest { sums: .Some("sums.tsv"), ..thr_req }, pt, .Some(steady), .Some(1u64), .None, .Some(sweep), .Some(sums), .None, .None, 0u8, false, false, fmt) else { assert false; return }
+        assert out_thr_sums.exit_code == 3u8
+        assert out_thr_sums.failure == .Some(ProfileFailure { verdict: "CHECKSUM_MISMATCH", reason: "threads=2 run 1: checksum mismatch" })
+
+        // Non-checksum run failures and sampling-only failures are untouched.
+        let bad_exit = pc_summary_runs([ProfileRun { exit_code: .Some(2u8), signal: .None, checksum: .Some(1u64) }])
+        let .Ok(out_exit) = profile_finalize_and_save_receipt(lines_req, pt, .Some(bad_exit), .Some(1u64), .None, .None, .None, .None, .None, 0u8, true, true, fmt) else { assert false; return }
+        assert out_exit.exit_code == 3u8
+        assert out_exit.failure == .Some(ProfileFailure { verdict: "FAILED_RUN", reason: "Blood run 1: exit 2" })
+
+        let samp_fail = ProfileFailure { verdict: "profiler_unavailable", reason: "sample missing" }
+        let .Ok(out_samp) = profile_finalize_and_save_receipt(lines_req, pt, .None, .None, .None, .None, .None, .None, .Some(samp_fail.clone()), 0u8, true, true, fmt) else { assert false; return }
+        assert out_samp.exit_code == 1u8 && out_samp.failure == .Some(samp_fail)
+
+        // --save keeps the raw failure in the persisted JSONL receipt while hinting in report output.
+        let save_path = "$dir/receipt.jsonl"
+        let save_req = ProfileRequest { entry: "app.main", save: .Some(save_path.clone()), runs: 2u64, warmup: 0u64 }
+        let .Ok(out_save) = profile_finalize_and_save_receipt(save_req, pt, .Some(varying), .Some(1u64), .None, .None, .None, .None, .None, 0u8, false, false, fmt) else { assert false; return }
+        assert out_save.exit_code == 3u8
+        assert out_save.failure is .Some(sf) && sf.reason.contains("--no-checksum")
+        let saved_txt = std.sys.Fs.read_text(save_path) ?? ""
+        assert saved_txt.contains("Blood run 2: checksum mismatch") && !saved_txt.contains("--no-checksum")
+
+        // Standalone --bin live POSIX path: varying stdout exits 3 with hint, --no-checksum passes, --sums omits hint.
+        if !(std.os.target() is .Windows | .Wasm) {
+            let cnt = "$dir/cnt"
+            let vary_sh = "$dir/vary.sh"
+            prof_t_write_exec(vary_sh, "#!/bin/sh\nprintf x >> \"$cnt\"\ncat \"$cnt\"\n")?
+            let res_hint = profile_bin_standalone(ProfileRequest { entry: "", bin: .Some(vary_sh.clone()), runs: 2u64, warmup: 0u64 }, "deadbeef", fmt)
+            assert res_hint.code == 3u8 && res_hint.text.contains("CHECKSUM_MISMATCH: Blood run 2: checksum mismatch (pass --no-checksum if stdout varies across runs)")
+            let res_ok = profile_bin_standalone(ProfileRequest { entry: "", bin: .Some(vary_sh.clone()), runs: 2u64, warmup: 0u64, no_checksum: true }, "deadbeef", fmt)
+            assert res_ok.code == 0u8
+            let sums_path = "$dir/sums.tsv"
+            std.sys.Fs.write(sums_path, std.bytes.of_str("other\t1\n"))?
+            let res_sums = profile_bin_standalone(ProfileRequest { entry: "", bin: .Some(vary_sh), runs: 2u64, warmup: 0u64, sums: .Some(sums_path) }, "deadbeef", fmt)
+            assert res_sums.code == 3u8 && res_sums.text.contains("CHECKSUM_MISMATCH: Blood run 2: checksum mismatch") && !res_sums.text.contains("--no-checksum")
+        }
+    }
+}
+
+priv fn is_baseline_refusal(
+    human: blood.diag.Rendered,
+    json: blood.diag.Rendered,
+    want_code: u8,
+    want_error: str,
+    want_path: str,
+    want_needle: str,
+) -> bool {
+    let .Some(doc) = (try std.json.decode<blood.diag.ErrorJson>(json.text.trim())).ok() else { return false }
+    human.code == want_code && json.code == want_code
+        && human.text == "profile: ${doc.message}\n"
+        && json.text == "${std.json.encode(doc)}\n"
+        && !human.text.contains("[lower]") && !human.text.contains("rejected emit")
+        && !doc.ok && doc.error == want_error
+        && doc.message.contains(want_path) && doc.message.contains(want_needle)
+}
+
+test "profile_compare: --compare baseline failures render profile error envelopes with newline" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("prof-cmp-baseline-err")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        let rec = pc_rec([1000, 1000], .Some(42), .None, .None, .None, .None)
+        let entry_line = std.json.encode<ProfileReceipt>(ProfileReceipt { entry: "app.other", ..rec.clone() })
+        let files: Vec<(str, str)> = [
+            ("$dir/empty.jsonl", " \n"),
+            ("$dir/bad.jsonl", "{bad json\n"),
+            ("$dir/bad-schema.jsonl", "${std.json.encode<ProfileReceipt>(ProfileReceipt { schema: "blood.profile.receipt.v1", ..rec.clone() })}\n"),
+            ("$dir/valid.jsonl", "${std.json.encode<ProfileReceipt>(rec.clone())}\n"),
+            ("$dir/wrong-target.jsonl", "${std.json.encode<ProfileReceipt>(ProfileReceipt { triple: "aarch64-apple-darwin", ..rec.clone() })}\n"),
+            ("$dir/wrong-entry.jsonl", "$entry_line\n"),
+            ("$dir/bad-tail.jsonl", "$entry_line\n{broken\n"),
+        ]
+        for (p, body) in files { std.sys.Fs.write(p, std.bytes.of_str(body))? }
+        let raw_utf8: Vec<u8> = [0xFF, 0xFE, 0x0A]
+        std.sys.Fs.write("$dir/bad-utf8.jsonl", raw_utf8)?
+        std.os.mkdir_all("$dir/dir.jsonl")?
+
+        let missing = "$dir/INVALID_BASELINE.jsonl"
+        let bad_json = "$dir/bad.jsonl"
+        let valid = "$dir/valid.jsonl"
+        let cases: Vec<(str, Vec<str>, u8, str, str)> = [
+            (missing.clone(), [], 1, "baseline_missing", "file not found"),
+            ("$dir/dir.jsonl", [], 1, "baseline_unreadable", "not a regular file"),
+            ("$dir/empty.jsonl", [], 3, "baseline_malformed", "INVALID_BASELINE: receipt file is empty"),
+            (bad_json.clone(), [], 3, "baseline_malformed", "INVALID_BASELINE: malformed JSONL line 1"),
+            ("$dir/bad-utf8.jsonl", [], 3, "baseline_malformed", "INVALID_BASELINE: receipt is not UTF-8"),
+            ("$dir/bad-schema.jsonl", [], 3, "baseline_malformed", "INVALID_BASELINE: invalid schema"),
+            ("$dir/bad-tail.jsonl", [], 3, "baseline_malformed", "INVALID_BASELINE: malformed JSONL line 2"),
+            (valid.clone(), ["extra"], 3, "baseline_incompatible", "INCOMPATIBLE_BASELINE: different argument vector"),
+            ("$dir/wrong-target.jsonl", [], 3, "baseline_incompatible", "INCOMPATIBLE_BASELINE: expected target"),
+            ("$dir/wrong-entry.jsonl", [], 3, "baseline_incompatible", "INCOMPATIBLE_BASELINE: expected entry"),
+        ]
+        if !(std.os.target() is .Windows) {
+            std.os.symlink(bad_json, "$dir/link.jsonl")?
+            cases.push(("$dir/link.jsonl", [], 1, "baseline_unreadable", "symbolic link"))
+            cases.push(("$bad_json/child.jsonl", [], 1, "baseline_unreadable", "not readable"))
+        }
+        if std.os.target() is .Linux && (std.sys.Fs.exists("/proc/self/stat") ?? false) {
+            cases.push(("/proc/self/stat", [], 1, "baseline_unreadable", "changed while it was read"))
+        }
+        for (path, args, want_code, want_err, needle) in cases {
+            let req = ProfileRequest { entry: "app.main", compare: .Some(path.clone()), args: args.clone() }
+            let .Err(err) = (try prof_pin_baseline(req, "x86_64-unknown-linux-gnu", "zen4-kvm", "release", "", "app.main")) else { assert false; return }
+            let tty = prof_pin_error_rendered(err, .Tty)
+            let compact = prof_pin_error_rendered(err, .Compact)
+            let json = prof_pin_error_rendered(err, .Json)
+            assert tty.text == compact.text && tty.code == compact.code
+            assert is_baseline_refusal(compact, json, want_code, want_err, path, needle)
+        }
+        let pinned = prof_pin_baseline(ProfileRequest { entry: "app.main", compare: .Some(valid.clone()) }, "x86_64-unknown-linux-gnu", "zen4-kvm", "release", "", "app.main")?
+        assert pinned == .Some(rec)
+
+        // Entry mode (exec_profile_v2) and standalone --bin mode both emit the profile envelope.
+        let root = "$dir/app"
+        b2b_std_workspace(root)
+        b2b_put(root, "src/app.blood", "namespace app;\npub fn main() -> u8 { 0 }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 7, b: 4, c: 2, d: 2 }, "")?
+        let entry_cases: Vec<(str, u8, str, str)> = [
+            (missing.clone(), 1, "baseline_missing", "file not found"),
+            (bad_json.clone(), 3, "baseline_malformed", "INVALID_BASELINE: malformed JSONL line 1"),
+            (valid, 3, "baseline_incompatible", "INCOMPATIBLE_BASELINE:"),
+        ]
+        for (path, want_code, want_err, needle) in entry_cases {
+            let req = ProfileRequest { entry: "app.main", release_only: true, compare: .Some(path.clone()), args: ["extra"] }
+            let h = b2b_profile(root, b2b_inv("$dir/db", .Profile { req: req.clone() }), id)
+            let j = b2b_profile(root, CliInvocation { format: .Json, ..b2b_inv("$dir/db", .Profile { req }) }, id)
+            assert is_baseline_refusal(h, j, want_code, want_err, path, needle)
+        }
+        if !(std.os.target() is .Windows) {
+            let ok_sh = "$dir/ok.sh"
+            let bin_base = "$dir/bin-base.jsonl"
+            prof_t_write_exec(ok_sh, "#!/bin/sh\nprintf 'hi\\n'\n")?
+            assert profile_bin_standalone(ProfileRequest { entry: "", bin: .Some(ok_sh.clone()), runs: 1, warmup: 0, save: .Some(bin_base.clone()) }, "deadbeef", .Json).code == 0
+            let bin_cases: Vec<(str, Vec<str>, u8, str, str)> = [
+                (missing, [], 1, "baseline_missing", "file not found"),
+                (bad_json, [], 3, "baseline_malformed", "INVALID_BASELINE: malformed JSONL line 1"),
+                (bin_base.clone(), ["extra"], 3, "baseline_incompatible", "INCOMPATIBLE_BASELINE: different argument vector"),
+            ]
+            for (path, args, want_code, want_err, needle) in bin_cases {
+                let req = ProfileRequest { entry: "", bin: .Some(ok_sh.clone()), runs: 1, warmup: 0, compare: .Some(path.clone()), args: args.clone() }
+                let h = profile_bin_standalone(req, "deadbeef", .Compact)
+                let j = profile_bin_standalone(req, "deadbeef", .Json)
+                assert is_baseline_refusal(h, j, want_code, want_err, path, needle)
+            }
+            let cmp_ok = profile_bin_standalone(ProfileRequest { entry: "", bin: .Some(ok_sh), runs: 1, warmup: 0, compare: .Some(bin_base) }, "deadbeef", .Json)
+            assert (cmp_ok.code == 0 || cmp_ok.code == 2) && cmp_ok.text.ends_with("\n") && cmp_ok.text.contains("\"compare\":{")
+        }
+    }
+}

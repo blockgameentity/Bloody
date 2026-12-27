@@ -1,0 +1,674 @@
+/// Block-index row decoding, interpolation/binary search, fanout bounds, and in-memory index building.
+namespace kv
+
+@inline
+@overflow(wrap)
+priv fn decode_row_at(s: [u8], off: u64, filter_off: u64) -> BlockIndexRow fails { Error } {
+    if !fits_to(s.len, off, BLOCK_INDEX_ROW_LEN) { fail Error.Corrupt }
+    let row: BlockIndexRow = BlockIndexRow {
+        first_prefix_be: std.bytes.load_u64_le(s, off),
+        block_off: std.bytes.load_u64_le(s, off + 8u64),
+        block_len: std.bytes.load_u32_le(s, off + 16u64),
+        fence_off: std.bytes.load_u32_le(s, off + 20u64),
+    }
+    if !fits_to(filter_off, row.block_off, row.block_len.to_u64()) { fail Error.Corrupt }
+    row
+}
+
+@inline
+@overflow(wrap)
+priv fn sst_read_row_parts(b: TableBacking, meta: TableMeta, idx: u32, mut scratch: std.bytes.Bytes) -> BlockIndexRow needs { std.sys.Fs } fails { Error } {
+    if idx >= meta.block_count { fail Error.Corrupt }
+    let rel: u64 = FANOUT_BYTES + idx.to_u64() * BLOCK_INDEX_ROW_LEN
+    if !fits_to(backing_len(b), meta.index_off, rel + BLOCK_INDEX_ROW_LEN) { fail Error.Corrupt }
+    let off: u64 = meta.index_off + rel
+    match b.kind {
+        TableBackingKind.Mapped => decode_row_at(b.map.view_of(), off, meta.filter_off)?
+        TableBackingKind.Mem => decode_row_at(b.bytes.view_of(), off, meta.filter_off)?
+        TableBackingKind.Pread => {
+            backing_read_exact(b, off, BLOCK_INDEX_ROW_LEN, mut scratch)?
+            decode_row_at(scratch.view_of(), 0u64, meta.filter_off)?
+        }
+    }
+}
+
+/// Interpolated probe index. Interpolation is worth its 64-bit divide only while the candidate
+/// window is still wide: past two probes the divide costs more than the midpoint it saves.
+@inline
+@overflow(wrap)
+priv fn interp_mid(left: u64, right: u64, a: u64, hi_be: u64, target_be: u64, probes: u32) -> u64 {
+    let span: u64 = right - left
+    if probes < 2u32 && span > 4u64 && hi_be > a && target_be > a && target_be < hi_be {
+        let diff: u64 = hi_be - a
+        let shift: u64 = if diff > 0xffff_ffffu64 { 32u64 - diff.leading_zeros() } else { 0u64 }
+        let num: u64 = (target_be - a) >> shift
+        let den: u64 = diff >> shift
+        let g: u64 = if den > 0u64 { left + (num * (span - 1u64)) / den } else { left }
+        if g <= left || g >= right - 1u64 { left + (span >> 1u64) } else { g }
+    } else {
+        left + (span >> 1u64)
+    }
+}
+
+@overflow(wrap)
+priv fn key_prefix_be_at_short(s: [u8], off: u64, rem: u64) -> u64 {
+    kv_prefix_be_short_at(s, off, rem)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn key_prefix_be_at(s: [u8], off: u64, rem: u64) -> u64
+    requires off <= s.len
+    requires rem <= s.len - off {
+    if rem >= 8u64 { return std.bytes.load_u64_le(s, off).swap_bytes() }
+    key_prefix_be_at_short(s, off, rem)
+}
+
+/// Binary-searches full fence keys inside an equal-prefix run `[left0, right0)`.
+@cold
+@overflow(wrap)
+priv fn find_lower_fence_run(
+    s: [u8], rows_base: u64, fence_base: u64, footer_off: u64,
+    bc: u64, left0: u64, right0: u64, target: [u8],
+) -> (u32, bool) fails { Error }
+    requires bc <= 0xffff_ffffu64
+    requires rows_base <= fence_base
+    requires bc * BLOCK_INDEX_ROW_LEN == fence_base - rows_base
+    requires fence_base <= footer_off
+    requires footer_off <= s.len
+    requires left0 <= right0
+    requires right0 <= bc {
+    let after_rows: [u8] = s[rows_base..fence_base]
+    let rows: [u8] = after_rows[0u64..bc * BLOCK_INDEX_ROW_LEN]
+    let fences: [u8] = s[fence_base..footer_off]
+    let win: [u8] = rows[left0 * BLOCK_INDEX_ROW_LEN..right0 * BLOCK_INDEX_ROW_LEN]
+    let left: u64 = left0
+    let eq_at: u64 = bc
+    while win.len >= BLOCK_INDEX_ROW_LEN {
+        let half_rem: u64 = (win.len - BLOCK_INDEX_ROW_LEN) >> 1u64
+        let mid_rows: u64 = half_rem / BLOCK_INDEX_ROW_LEN
+        let mid_off: u64 = mid_rows * BLOCK_INDEX_ROW_LEN
+        let mid: u64 = left + mid_rows
+        let f_at: u64 = std.bytes.load_u32_le(win, mid_off + 20u64).to_u64()
+        if f_at > fences.len { fail Error.Corrupt }
+        if 4u64 > fences.len - f_at { fail Error.Corrupt }
+        let flen: u64 = std.bytes.load_u32_le(fences, f_at).to_u64()
+        let f_data: u64 = f_at + 4u64
+        if flen > fences.len - f_data { fail Error.Corrupt }
+        match std.bytes.cmp(fences[f_data..f_data + flen], target) {
+            std.Ordering.Less => {
+                left = mid + 1u64
+                win = win[mid_off + BLOCK_INDEX_ROW_LEN..win.len]
+            }
+            std.Ordering.Equal => {
+                eq_at = mid
+                win = win[0u64..mid_off]
+            }
+            std.Ordering.Greater => win = win[0u64..mid_off]
+        }
+    }
+    (left.to_u32(), left < bc && left == eq_at)
+}
+
+@cold
+@overflow(wrap)
+priv fn fanout_bucket_bounds(s: [u8], index_off: u64, bc: u64, target: [u8]) -> (u64, u64) fails { Error }
+    requires index_off <= s.len
+    requires FANOUT_BYTES <= s.len - index_off {
+    let fan: [u8] = s[index_off..index_off + FANOUT_BYTES]
+    let bucket: u64 = first_byte(target) & 255u64
+    let lo: u64 = if bucket == 0u64 { 0u64 } else {
+        std.bytes.load_u32_le(fan, (bucket - 1u64) << 2u64).to_u64()
+    }
+    let hi: u64 = std.bytes.load_u32_le(fan, bucket << 2u64).to_u64()
+    if lo > hi || hi > bc { fail Error.Corrupt }
+    (lo, hi)
+}
+
+/// Whether an index-bearing slice starts at file offset 0 (including the trailing footer) or at
+/// `meta.filter_off` (ending at `footer_off`, as stored in `OpenTable.meta_bytes`).
+@derive(Copy)
+priv enum IndexOrigin { File, Meta }
+
+@inline
+@overflow(wrap)
+priv fn find_lower_table_in(
+    s: [u8], meta: TableMeta, origin: IndexOrigin, idx_pfx: [u8], idx_table: [u64],
+    bc: u64, target: [u8], target_be: u64,
+) -> (u32, bool) fails { Error } {
+    if idx_has_prefixes(idx_table, bc) {
+        find_lower_indexed_in(s, meta, origin, idx_pfx, idx_table, bc, target)?
+    } else {
+        find_lower_slice_in(s, meta, origin, target, target_be)?
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn find_lower_table_slice(
+    s: [u8], meta: TableMeta, idx_pfx: [u8], idx_table: [u64], bc: u64, target: [u8], target_be: u64,
+) -> (u32, bool) fails { Error } {
+    find_lower_table_in(s, meta, .File, idx_pfx, idx_table, bc, target, target_be)?
+}
+
+@inline
+@overflow(wrap)
+priv fn find_rows_lower(rows: [u8], target_be: u64) -> (u64, bool) {
+    let pos: u64 = 0u64
+    let eq: bool = false
+    let win: [u8] = rows
+    while win.len >= BLOCK_INDEX_ROW_LEN {
+        let half_rem: u64 = (win.len - BLOCK_INDEX_ROW_LEN) >> 1u64
+        let mid_rows: u64 = half_rem / BLOCK_INDEX_ROW_LEN
+        let mid_off: u64 = mid_rows * BLOCK_INDEX_ROW_LEN
+        let v: u64 = std.bytes.load_u64_le(win, mid_off)
+        if v < target_be {
+            pos = pos + mid_rows + 1u64
+            win = win[mid_off + BLOCK_INDEX_ROW_LEN..win.len]
+        } else {
+            if v == target_be { eq = true }
+            win = win[0u64..mid_off]
+        }
+    }
+    (pos, eq)
+}
+
+@inline
+@overflow(wrap)
+priv fn find_rows_upper(rows: [u8], target_be: u64) -> u64 {
+    let pos: u64 = 0u64
+    let win: [u8] = rows
+    while win.len >= BLOCK_INDEX_ROW_LEN {
+        let half_rem: u64 = (win.len - BLOCK_INDEX_ROW_LEN) >> 1u64
+        let mid_rows: u64 = half_rem / BLOCK_INDEX_ROW_LEN
+        let mid_off: u64 = mid_rows * BLOCK_INDEX_ROW_LEN
+        if std.bytes.load_u64_le(win, mid_off) <= target_be {
+            pos = pos + mid_rows + 1u64
+            win = win[mid_off + BLOCK_INDEX_ROW_LEN..win.len]
+        } else {
+            win = win[0u64..mid_off]
+        }
+    }
+    pos
+}
+
+@inline
+@overflow(wrap)
+priv fn find_lower_rows_slice(
+    s: [u8], rows_base: u64, fence_base: u64, footer_off: u64,
+    bc: u64, lo: u64, hi: u64, target: [u8], target_be: u64,
+) -> (u32, bool) fails { Error }
+    requires bc <= 0xffff_ffffu64
+    requires rows_base <= fence_base
+    requires bc * BLOCK_INDEX_ROW_LEN == fence_base - rows_base
+    requires fence_base <= footer_off
+    requires footer_off <= s.len
+    requires lo <= hi
+    requires hi <= bc {
+    let after_rows: [u8] = s[rows_base..fence_base]
+    let rows: [u8] = after_rows[0u64..bc * BLOCK_INDEX_ROW_LEN]
+    let win: [u8] = rows[lo * BLOCK_INDEX_ROW_LEN..hi * BLOCK_INDEX_ROW_LEN]
+    let (rel, eq) = find_rows_lower(win, target_be)
+    let base: u64 = lo + rel
+    if eq {
+        let run_rel: u64 = find_rows_upper(win, target_be)
+        let run_end: u64 = if run_rel > rel { lo + run_rel } else { base }
+        return find_lower_fence_run(s, rows_base, fence_base, footer_off, bc, base, run_end, target)?
+    }
+    (base.to_u32(), false)
+}
+
+/// Validates that `s_len` and `meta` hold a full footer, `filter_off <= index_off`, fanout table,
+/// and `bc` index rows without overflow, returning `(rows_base, fence_base, footer_off)`.
+@inline(always)
+@overflow(wrap)
+priv fn checked_index_layout(s_len: u64, meta: TableMeta, bc: u64) -> (u64, u64, u64) fails { Error }
+    requires bc <= 0xffff_ffffu64 {
+    if s_len != meta.file_len { fail Error.Corrupt }
+    if s_len < SST_FOOTER_LEN { fail Error.Corrupt }
+    let footer_off: u64 = s_len - SST_FOOTER_LEN
+    let index_off: u64 = meta.index_off
+    if meta.filter_off > index_off { fail Error.Corrupt }
+    if index_off > footer_off { fail Error.Corrupt }
+    if FANOUT_BYTES > footer_off - index_off { fail Error.Corrupt }
+    let rows_base: u64 = index_off + FANOUT_BYTES
+    let rows_bytes: u64 = bc * BLOCK_INDEX_ROW_LEN
+    if rows_bytes > footer_off - rows_base { fail Error.Corrupt }
+    (rows_base, rows_base + rows_bytes, footer_off)
+}
+
+/// Resolves `(index_off, rows_base, fence_base, end_off)` relative to `s` for either a full-file
+/// slice or a retained `[filter_off .. footer_off)` metadata tail, via [[checked_index_layout]].
+@inline(always)
+@overflow(wrap)
+priv fn checked_index_layout_in(
+    s_len: u64, meta: TableMeta, bc: u64, origin: IndexOrigin,
+) -> (u64, u64, u64, u64) fails { Error }
+    requires bc <= 0xffff_ffff {
+    match origin {
+        .File => {
+            let (rows_base, fence_base, footer_off) = checked_index_layout(s_len, meta, bc)?
+            (meta.index_off, rows_base, fence_base, footer_off)
+        }
+        .Meta => {
+            let (rows_base, fence_base, footer_off) = checked_index_layout(meta.file_len, meta, bc)?
+            let base: u64 = meta.filter_off
+            if s_len != footer_off - base { fail .Corrupt }
+            (meta.index_off - base, rows_base - base, fence_base - base, s_len)
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn find_lower_slice_in(
+    s: [u8], meta: TableMeta, origin: IndexOrigin, target: [u8], target_be: u64,
+) -> (u32, bool) fails { Error } {
+    let bc: u64 = meta.block_count.to_u64()
+    if (origin is .File) && s.len() != meta.file_len { fail .Corrupt }
+    if bc == 0 { return (0, false) }
+    let (idx_off, rows_base, fence_base, end_off) = checked_index_layout_in(s.len(), meta, bc, origin)?
+    let (lo, hi) = fanout_bucket_bounds(s, idx_off, bc, target)?
+    if lo == hi { return (lo.to_u32(), false) }
+    find_lower_rows_slice(s, rows_base, fence_base, end_off, bc, lo, hi, target, target_be)?
+}
+
+@inline
+@overflow(wrap)
+priv fn find_lower_slice(s: [u8], meta: TableMeta, target: [u8], target_be: u64) -> (u32, bool) fails { Error } {
+    find_lower_slice_in(s, meta, .File, target, target_be)?
+}
+
+/// Validates the leading `BLOCK_INDEX_ROW_LEN`-byte index row in `row` against `fences`,
+/// returning `(row_prefix, fence_bytes)`.
+@inline(always)
+priv fn checked_index_fence(row: [u8], fences: [u8], filter_off: u64) -> (u64, [u8]) fails { Error }
+    requires row.len >= BLOCK_INDEX_ROW_LEN {
+    let row_p: u64 = std.bytes.load_u64_le(row, 0u64)
+    let boff: u64 = std.bytes.load_u64_le(row, 8u64)
+    let blen: u64 = std.bytes.load_u32_le(row, 16u64).to_u64()
+    if !fits_to(filter_off, boff, blen) { fail Error.Corrupt }
+    let fa: u64 = std.bytes.load_u32_le(row, 20u64).to_u64()
+    if fa > fences.len { fail Error.Corrupt }
+    if 4u64 > fences.len - fa { fail Error.Corrupt }
+    let flen: u64 = std.bytes.load_u32_le(fences, fa).to_u64()
+    let f_data: u64 = fa + 4u64
+    if flen > fences.len - f_data { fail Error.Corrupt }
+    if row_p != key_prefix_be_at(fences, f_data, flen) { fail Error.Corrupt }
+    (row_p, fences[f_data..f_data + flen])
+}
+
+/// Validates the fanout table and every index row's block span, fence bounds, fence-prefix
+/// agreement, and full fence-key order over the `[index_off .. footer_off)` slice `idx`.
+priv fn sst_verify_index_slice(idx: [u8], meta: TableMeta) fails { Error } {
+    let bc: u64 = meta.block_count.to_u64()
+    if bc == 0u64 { return }
+    sst_verify_fanout_slice(idx, 0u64, meta.block_count)?
+    if FANOUT_BYTES > idx.len { fail Error.Corrupt }
+    let idx_tail: [u8] = idx[FANOUT_BYTES..idx.len]
+    let rows_bytes: u64 = bc * BLOCK_INDEX_ROW_LEN
+    if rows_bytes > idx_tail.len { fail Error.Corrupt }
+    let rem_rows: [u8] = idx_tail[0u64..rows_bytes]
+    let fences: [u8] = idx_tail[rows_bytes..idx_tail.len]
+    let has_prev: bool = false
+    let prev_p: u64 = 0u64
+    let prev_end: u64 = 0u64
+    let counts: [u32; 256] = [0u32; 256]
+    let prev_fence: [u8] = idx[0u64..0u64]
+    while rem_rows.len >= BLOCK_INDEX_ROW_LEN {
+        let (row_p, fence) = checked_index_fence(rem_rows, fences, meta.filter_off)?
+        let boff: u64 = std.bytes.load_u64_le(rem_rows, 8u64)
+        let blen: u64 = std.bytes.load_u32_le(rem_rows, 16u64).to_u64()
+        if blen < BLOCK_TRAILER_LEN + BLK_HDR_LEN || boff < prev_end { fail Error.Corrupt }
+        prev_end = boff + blen
+        let bkt: u64 = row_p >> 56u64
+        counts[bkt] = counts[bkt] + 1u32
+        if has_prev {
+            if row_p < prev_p { fail Error.Corrupt }
+            if row_p == prev_p && !fence_order_ok(std.bytes.cmp(prev_fence, fence), meta.has_split_key) {
+                fail Error.Corrupt
+            }
+        }
+        has_prev = true
+        prev_p = row_p
+        prev_fence = fence
+        rem_rows = rem_rows[BLOCK_INDEX_ROW_LEN..rem_rows.len]
+    }
+    sst_check_fanout_slice_counts(idx, counts)?
+}
+
+/// Builds a compact dense 8-byte-per-block fence-key prefix array (past the common prefix of all
+/// fence keys in the table) from a full-file slice for branchless lower-bound search.
+/// Returns empty buffers if the table is empty or any index row, fence, or prefix is invalid.
+priv fn build_index_from_slice(s: [u8], meta: TableMeta) -> (std.bytes.Bytes, Vec<u64>) {
+    if meta.block_count == 0 || s.len() != meta.file_len || s.len() < SST_FOOTER_LEN {
+        return (std.bytes.Bytes.new(), Vec.new<u64>())
+    }
+    let footer_off: u64 = footer_off_of(s.len())
+    if meta.index_off > footer_off {
+        return (std.bytes.Bytes.new(), Vec.new<u64>())
+    }
+    build_index_from_region(s[meta.index_off..footer_off], meta)
+}
+
+/// Builds the compact fence-key prefix array from an `[index_off .. footer_off)` slice `idx`.
+/// Returns empty buffers if the table is empty or any index row, fence, or prefix is invalid.
+priv fn build_index_from_region(idx: [u8], meta: TableMeta) -> (std.bytes.Bytes, Vec<u64>) {
+    let bc: u64 = meta.block_count.to_u64()
+    if bc == 0 || FANOUT_BYTES > idx.len() {
+        return (std.bytes.Bytes.new(), Vec.new<u64>())
+    }
+    let rows_bytes: u64 = bc * BLOCK_INDEX_ROW_LEN
+    let idx_tail: [u8] = idx[FANOUT_BYTES..idx.len()]
+    if rows_bytes > idx_tail.len {
+        return (std.bytes.Bytes.new(), Vec.new<u64>())
+    }
+    let rows: [u8] = idx_tail[0u64..rows_bytes]
+    let fences: [u8] = idx_tail[rows_bytes..idx_tail.len]
+    let (_p0, f0) = match (try checked_index_fence(rows, fences, meta.filter_off)) {
+        .Ok(value) => value
+        std.Result.Err { .. } => return (std.bytes.Bytes.new(), Vec.new<u64>())
+    }
+    let (_pl, fl) = match (try checked_index_fence(rows[rows_bytes - BLOCK_INDEX_ROW_LEN..rows_bytes], fences, meta.filter_off)) {
+        .Ok(value) => value
+        std.Result.Err { .. } => return (std.bytes.Bytes.new(), Vec.new<u64>())
+    }
+    let pfx_len: u64 = std.bytes.common_prefix_len(f0, fl)
+    let common: [u8] = f0[0u64..pfx_len]
+    let pfx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pfx_len)
+    if pfx_len > 0u64 { pfx.push_bytes(common) }
+    let can_pack_spans: bool = meta.filter_off < (1u64 << 40u64) && bc <= 0x0fff_ffffu64
+    let prefixes: Vec<u64> = Vec.with_capacity<u64>(if can_pack_spans { bc * 2u64 } else { bc })
+    let has_prev: bool = false
+    let prev_p: u64 = 0u64
+    let prev_tail: [u8] = idx[0..0]
+    let rem_rows: [u8] = rows
+    while rem_rows.len >= BLOCK_INDEX_ROW_LEN {
+        let (row_p, fence) = match (try checked_index_fence(rem_rows, fences, meta.filter_off)) {
+            .Ok(value) => value
+            std.Result.Err { .. } => return (std.bytes.Bytes.new(), Vec.new<u64>())
+        }
+        if fence.len < pfx_len { return (std.bytes.Bytes.new(), Vec.new<u64>()) }
+        if pfx_len > 0u64 && !std.bytes.eq(fence[0u64..pfx_len], common) {
+            return (std.bytes.Bytes.new(), Vec.new<u64>())
+        }
+        let tail: [u8] = fence[pfx_len..fence.len]
+        let cp: u64 = if pfx_len == 0u64 { row_p } else { key_prefix_be_at(tail, 0u64, tail.len) }
+        if has_prev {
+            if cp < prev_p { return (std.bytes.Bytes.new(), Vec.new<u64>()) }
+            if cp == prev_p && !fence_order_ok(std.bytes.cmp(prev_tail, tail), meta.has_split_key) {
+                return (std.bytes.Bytes.new(), Vec.new<u64>())
+            }
+        }
+        has_prev = true
+        prev_p = cp
+        prev_tail = tail
+        prefixes.push(cp)
+        rem_rows = rem_rows[BLOCK_INDEX_ROW_LEN..rem_rows.len]
+    }
+    if can_pack_spans {
+        let min_flen: u64 = BLOCK_TRAILER_LEN + BLK_HDR_LEN
+        let all_ok: bool = true
+        let span_rows: [u8] = rows
+        while span_rows.len >= BLOCK_INDEX_ROW_LEN {
+            let boff: u64 = std.bytes.load_u64_le(span_rows, 8u64)
+            let blen: u64 = std.bytes.load_u32_le(span_rows, 16u64).to_u64()
+            if !fits_to(meta.filter_off, boff, blen) || blen < min_flen || blen >= (1u64 << 24u64) {
+                all_ok = false
+                break
+            }
+            prefixes.push((boff << 24u64) | blen)
+            span_rows = span_rows[BLOCK_INDEX_ROW_LEN..span_rows.len]
+        }
+        if !all_ok {
+            prefixes.truncate(bc)
+        } else if bc > 16u64 {
+            let counts: [u32; 256] = build_index_fanout_counts(prefixes.view_of(), bc)
+            prefixes.reserve(IDX_FANOUT_WORDS)
+            for w: u64 in 0u64..IDX_FANOUT_WORDS {
+                let lo_w: u64 = counts[w << 1u64].to_u64()
+                let hi_w: u64 = counts[(w << 1u64) + 1u64].to_u64()
+                prefixes.push(lo_w | (hi_w << 32u64))
+            }
+        }
+    }
+    (pfx, prefixes)
+}
+
+/// Builds cumulative 256-bucket counts over `prefixes[0..bc]`; `bc <= 0x0fff_ffff` precludes `u32` wrap.
+@overflow(wrap)
+priv fn build_index_fanout_counts(prefixes: [u64], bc: u64) -> [u32; 256]
+    requires bc <= prefixes.len
+    requires bc <= 0x0fff_ffffu64 {
+    let counts: [u32; 256] = [0u32; 256]
+    for i: u64 in 0u64..bc {
+        let b: u64 = prefixes[i] >> 56u64
+        counts[b] = counts[b] + 1u32
+    }
+    let run: u32 = 0u32
+    for b: u64 in 0u64..256u64 {
+        run = run + counts[b]
+        counts[b] = run
+    }
+    counts
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn idx_has_prefixes(idx_table: [u64], bc: u64) -> bool {
+    let twice: u64 = bc << 1u64
+    idx_table.len == bc || idx_table.len == twice || idx_table.len == twice + IDX_FANOUT_WORDS
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn idx_fanout_at(idx_table: [u64], fbase: u64, b: u64) -> u64
+    requires b < FANOUT_LEN
+    requires fbase <= idx_table.len
+    requires IDX_FANOUT_WORDS <= idx_table.len - fbase {
+    (idx_table[fbase + (b >> 1u64)] >> ((b & 1u64) << 5u64)) & 0xffff_ffffu64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn idx_block_span_at(
+    s: [u8], index_off: u64, filter_off: u64, idx_table: [u64], bc: u64, bi: u64,
+) -> (u64, u64) fails { Error } {
+    let twice: u64 = bc << 1
+    if idx_table.len() == twice || idx_table.len() == twice + IDX_FANOUT_WORDS {
+        let sp: u64 = idx_table[bc + bi]
+        return (sp >> 24, sp & 0xff_ffff)
+    }
+    let rel: u64 = FANOUT_BYTES + bi * BLOCK_INDEX_ROW_LEN
+    if !fits_to(s.len(), index_off, rel + BLOCK_INDEX_ROW_LEN) { fail .Corrupt }
+    let row: BlockIndexRow = decode_row_at(s, index_off + rel, filter_off)?
+    (row.block_off, row.block_len.to_u64())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn idx_block_span(s: [u8], meta: TableMeta, idx_table: [u64], bc: u64, bi: u64) -> (u64, u64) fails { Error } {
+    idx_block_span_at(s, meta.index_off, meta.filter_off, idx_table, bc, bi)?
+}
+
+/// Populates `t.idx_prefixes` and `t.idx_pfx` for a `Mapped`/`Mem` open table or a `Pread` table
+/// holding a retained `meta_bytes` tail.
+priv fn populate_table_index(mut t: OpenTable) {
+    let (pfx, prefixes) = match t.backing.kind {
+        TableBackingKind.Mapped => build_index_from_slice(t.backing.map.view_of(), t.meta)
+        TableBackingKind.Mem => build_index_from_slice(t.backing.bytes.view_of(), t.meta)
+        .Pread => {
+            let ms: [u8] = t.meta_bytes.view_of()
+            let bc: u64 = t.meta.block_count.to_u64()
+            if bc == 0 || ms.len() == 0 {
+                (std.bytes.Bytes.new(), Vec.new<u64>())
+            } else {
+                match (try checked_index_layout_in(ms.len(), t.meta, bc, .Meta)) {
+                    .Ok((idx_off, _rb, _fb, end_off)) => build_index_from_region(ms[idx_off..end_off], t.meta)
+                    .Err(_) => (std.bytes.Bytes.new(), Vec.new<u64>())
+                }
+            }
+        }
+    }
+    t.idx_pfx = pfx
+    t.idx_prefixes = prefixes
+}
+
+@cold
+@overflow(wrap)
+priv fn find_lower_indexed_tie(
+    s: [u8], rows_base: u64, fence_base: u64, footer_off: u64,
+    prefixes: [u64], base: u64, hi: u64, bc: u64,
+    target: [u8], tp: u64,
+) -> (u32, bool) fails { Error }
+    requires base <= hi
+    requires hi <= bc
+    requires bc <= prefixes.len
+    requires bc <= 0xffff_ffffu64
+    requires rows_base <= fence_base
+    requires bc * BLOCK_INDEX_ROW_LEN == fence_base - rows_base
+    requires fence_base <= footer_off
+    requires footer_off <= s.len {
+    let run_end: u64 = base
+    let win: [u64] = prefixes[base..hi]
+    while win.len > 0u64 {
+        let half: u64 = (win.len - 1u64) >> 1u64
+        if win[half] <= tp {
+            run_end = run_end + half + 1u64
+            win = win[half + 1u64..win.len]
+        } else {
+            win = win[0u64..half]
+        }
+    }
+    find_lower_fence_run(s, rows_base, fence_base, footer_off, bc, base, run_end, target)?
+}
+
+@cold
+priv fn idx_pfx_mismatch_pos(pfx: [u8], target: [u8], bc: u64) -> u32 {
+    let lim: u64 = if pfx.len < target.len { pfx.len } else { target.len }
+    let d: u64 = std.bytes.common_prefix_len(pfx[0u64..lim], target[0u64..lim])
+    if d < lim && pfx[d] < target[d] { bc.to_u32() } else { 0u32 }
+}
+
+/// Fast forward probe for narrow range/prefix scans: when the first block strictly above `hi`
+/// lies within 16 blocks of `start_b` (with no 8-byte prefix tie), returns its index without a
+/// second binary search. Returns `bc + 1` to request a full `find_lower_table_slice` fallback.
+@inline(always)
+@overflow(wrap)
+priv fn find_stop_block_near(pfx: [u8], idx_table: [u64], bc: u64, start_b: u64, hi: [u8]) -> u64
+    requires bc <= 0xffff_ffffu64 {
+    if start_b >= bc || idx_table.len < bc || !idx_has_prefixes(idx_table, bc) { return bc + 1u64 }
+    let pfx_len: u64 = pfx.len
+    if pfx_len > 0u64 && (hi.len < pfx_len || !kv_bytes_eq(pfx, hi[0u64..pfx_len])) {
+        return bc + 1u64
+    }
+    let hp: u64 = key_prefix_be_at(hi, pfx_len, hi.len - pfx_len)
+    let lim: u64 = if bc - start_b < 17u64 { bc } else { start_b + 17u64 }
+    let bi: u64 = start_b
+    while bi < lim {
+        let v: u64 = idx_table[bi]
+        if v >= hp {
+            return if v == hp { bc + 1u64 } else { bi }
+        }
+        bi = bi + 1u64
+    }
+    if lim == bc { bc } else { bc + 1u64 }
+}
+
+/// Branchless lower-bound search over `idx_table[0..bc]` (8 bytes/block past `pfx`) for a
+/// full-file slice `s`.
+@inline
+@overflow(wrap)
+priv fn find_lower_indexed(
+    s: [u8], meta: TableMeta, pfx: [u8], idx_table: [u64], bc: u64, target: [u8],
+) -> (u32, bool) fails { Error } {
+    find_lower_indexed_in(s, meta, .File, pfx, idx_table, bc, target)?
+}
+
+/// Branchless lower-bound search over `idx_table[0..bc]` (8 bytes/block past `pfx`), resolving
+/// fanout fallback and equal-prefix fence ties against `s` according to `origin`.
+@inline
+@overflow(wrap)
+priv fn find_lower_indexed_in(
+    s: [u8], meta: TableMeta, origin: IndexOrigin, pfx: [u8], idx_table: [u64], bc: u64, target: [u8],
+) -> (u32, bool) fails { Error } {
+    if bc == 0u64 { return (0u32, false) }
+    if bc > 0xffff_ffffu64 { fail Error.Corrupt }
+    if bc > idx_table.len { fail Error.Corrupt }
+    let pfx_len: u64 = pfx.len
+    if pfx_len > 0u64 && (target.len < pfx_len || !kv_bytes_eq(pfx, target[0u64..pfx_len])) {
+        return (idx_pfx_mismatch_pos(pfx, target, bc), false)
+    }
+    let tp: u64 = key_prefix_be_at(target, pfx_len, target.len - pfx_len)
+    let lo: u64 = 0u64
+    let hi: u64 = bc
+    let twice: u64 = bc << 1u64
+    if idx_table.len == twice + IDX_FANOUT_WORDS {
+        let bucket: u64 = tp >> 56u64
+        lo = if bucket == 0u64 { 0u64 } else { idx_fanout_at(idx_table, twice, bucket - 1u64) }
+        hi = idx_fanout_at(idx_table, twice, bucket)
+        if lo > hi || hi > bc { fail Error.Corrupt }
+        if lo == hi { return (lo.to_u32(), false) }
+    } else if pfx_len == 0u64 && bc > 16u64 {
+        let (idx_off, _rb, _fb, _fo) = checked_index_layout_in(s.len(), meta, bc, origin)?
+        let (blo, bhi) = fanout_bucket_bounds(s, idx_off, bc, target)?
+        if blo == bhi { return (blo.to_u32(), false) }
+        lo = blo
+        hi = bhi
+    }
+    let arr: [u64] = idx_table[lo..hi]
+    let base: u64 = 0u64
+    let rem: u64 = arr.len
+    // 4-ary branchless search: issues 3 independent probes per step (3x MLP) and uses
+    // pure integer masks so LLVM cannot turn the update back into a mispredicting branch.
+    // `arr` is verified non-decreasing at index build time, so `c3 == 1` iff `c1 == c2 == c3 == 1`.
+    while rem >= 16u64 {
+        let sub: [u64] = arr[base..base + rem]
+        let q: u64 = rem >> 2u64
+        let q2: u64 = q << 1u64
+        let q3: u64 = q2 + q
+        let c1: u64 = if sub[q] < tp { 1u64 } else { 0u64 }
+        let c2: u64 = if sub[q2] < tp { 1u64 } else { 0u64 }
+        let c3: u64 = if sub[q3] < tp { 1u64 } else { 0u64 }
+        base = base + (q & (0u64 - c1)) + (q & (0u64 - c2)) + (q & (0u64 - c3))
+        rem = q + ((rem & 3u64) & (0u64 - c3))
+    }
+    let add: u64 = 0u64
+    let j: u64 = 0u64
+    if rem > 0u64 {
+        let tail: [u64] = arr[base..base + rem]
+        if j + 8u64 <= rem {
+            add = add + (if tail[0u64] < tp { 1u64 } else { 0u64 })
+            add = add + (if tail[1u64] < tp { 1u64 } else { 0u64 })
+            add = add + (if tail[2u64] < tp { 1u64 } else { 0u64 })
+            add = add + (if tail[3u64] < tp { 1u64 } else { 0u64 })
+            add = add + (if tail[4u64] < tp { 1u64 } else { 0u64 })
+            add = add + (if tail[5u64] < tp { 1u64 } else { 0u64 })
+            add = add + (if tail[6u64] < tp { 1u64 } else { 0u64 })
+            add = add + (if tail[7u64] < tp { 1u64 } else { 0u64 })
+            j = 8u64
+        }
+        if j + 4u64 <= rem {
+            add = add + (if tail[j] < tp { 1u64 } else { 0u64 })
+            add = add + (if tail[j + 1u64] < tp { 1u64 } else { 0u64 })
+            add = add + (if tail[j + 2u64] < tp { 1u64 } else { 0u64 })
+            add = add + (if tail[j + 3u64] < tp { 1u64 } else { 0u64 })
+            j = j + 4u64
+        }
+        if j + 2u64 <= rem {
+            add = add + (if tail[j] < tp { 1u64 } else { 0u64 })
+            add = add + (if tail[j + 1u64] < tp { 1u64 } else { 0u64 })
+            j = j + 2u64
+        }
+        if j < rem {
+            add = add + (if tail[j] < tp { 1u64 } else { 0u64 })
+        }
+    }
+    let pos: u64 = base + add
+    let abs_pos: u64 = lo + pos
+    if pos < arr.len && arr[pos] == tp {
+        let (_idx_off, rows_base, fence_base, end_off) = checked_index_layout_in(s.len(), meta, bc, origin)?
+        return find_lower_indexed_tie(s, rows_base, fence_base, end_off, idx_table, abs_pos, hi, bc, target, tp)?
+    }
+    (abs_pos.to_u32(), false)
+}

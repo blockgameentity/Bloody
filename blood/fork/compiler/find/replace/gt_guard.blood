@@ -1,0 +1,1205 @@
+/// Greater-than disambiguation spans, token-follower guards, and template offset mapping for
+/// `find --replace`.
+namespace blood.find;
+
+@derive(Copy)
+priv struct GtSpan {
+    priv lo: u64 = 0u64
+    priv hi: u64 = 0u64
+    priv lhs_lo: u64 = 0u64
+    priv lhs_hi: u64 = 0u64
+    priv wrapped: bool = false
+    priv expr_idx: u64 = 0u64
+}
+
+/// Inspect `t.exprs[i]`: if it is a single-`>` `Binary { op: Gt }` within `tpl_lo..tpl_hi` whose
+/// whole span or `lhs` is unwrapped, return the `>` offset relative to `tpl_lo` and its `GtSpan`.
+priv fn gt_span_for_expr(t: blood.Surface, whole: str, i: u64, tpl_lo: u64, tpl_hi: u64) -> Option<(u64, GtSpan)> {
+    let n = t.exprs.len()
+    if i >= n { return Option.None }
+    let e = t.exprs[i]
+    let blood.SurfaceExprKind.Binary { op, lhs, .. } = e.kind else { return Option.None }
+    if !(op is std.meta.BinOp.Gt) || lhs.index() >= n { return Option.None }
+    let is_wrapped = text_span_wrapped(whole, e.span)
+    let lsp = t.exprs[lhs.index()].span
+    let lhs_wrapped = text_span_wrapped(whole, lsp)
+    if is_wrapped && lhs_wrapped { return Option.None }
+    let llo = lsp.lo.to_u64()
+    let lhi = lsp.hi.to_u64()
+    let p = skip_trivia_fwd(whole, lhi, whole.len)
+    if p >= whole.len || whole.byte(p) != '>' { return Option.None }
+    if p + 1u64 < whole.len && (whole.byte(p + 1u64) == '=' || whole.byte(p + 1u64) == '>') { return Option.None }
+    if p < tpl_lo || p >= tpl_hi { return Option.None }
+    let glo = e.span.lo.to_u64()
+    let ghi = e.span.hi.to_u64()
+    if glo >= tpl_lo && ghi <= tpl_hi && glo < ghi {
+        let (rl, rh) = if !lhs_wrapped && llo >= tpl_lo && lhi <= tpl_hi && llo < lhi { (llo - tpl_lo, lhi - tpl_lo) } else { (0u64, 0u64) }
+        Option.Some((p - tpl_lo, GtSpan { lo: glo - tpl_lo, hi: ghi - tpl_lo, lhs_lo: rl, lhs_hi: rh, wrapped: is_wrapped, expr_idx: i }))
+    } else {
+        Option.None
+    }
+}
+
+/// Byte offset of a trailing single `>` before `end` (skipping trailing ASCII whitespace),
+/// excluding `>=`, `>>`, `->`, and `=>`.
+priv fn find_trailing_gt(text: str, end: u64) -> Option<u64> {
+    let lim = if end > text.len { text.len } else { end }
+    let p = skip_ws_bwd(text, lim)
+    if p == 0u64 || text.byte(p - 1u64) != '>' { return Option.None }
+    let gt = p - 1u64
+    if gt > 0u64 {
+        let prev = text.byte(gt - 1u64)
+        if prev == '>' || prev == '-' || prev == '=' { return Option.None }
+    }
+    Option.Some(gt)
+}
+
+/// Whether `toks[ti - 1]` can head a generic type-argument list (`expr_word_primary` and
+/// `expr_strong` member access, including tuple-index `Tok.Number` directly after `.`).
+priv fn is_generic_head(toks: Vec<blood.LexToken>, ti: u64) -> bool {
+    if ti == 0u64 || ti >= toks.len() { return false }
+    let hi_idx = generic_head_idx(toks, ti)
+    if hi_idx > 0u64 && (toks[hi_idx - 1u64].kind is blood.Tok.Punct { p: blood.Punct.Dollar }) { return false }
+    match toks[ti - 1u64].kind {
+        blood.Tok.Word | blood.Tok.Context { .. } | blood.Tok.ExprHead { .. }
+        | blood.Tok.TypeHead { .. } | blood.Tok.Keyword { .. } | blood.Tok.Pin => true
+        blood.Tok.Number => ti >= 2u64 && toks[ti - 2u64].kind is blood.Tok.Punct { p: blood.Punct.Dot }
+        _ => false
+    }
+}
+
+/// Whether `code` starts with a token that triggers `expr_type_args_follow` when placed right
+/// after `>` (`(`, `.`, `{`, or a leading newline; per
+/// `compiler/syntax/parse/expr/type_args.blood`).
+priv fn starts_generic_follower(code: str) -> bool {
+    let b = first_non_ws_byte(code)
+    b == '(' || b == '.' || b == '{' || has_newline_before_token(code)
+}
+
+/// When `expr_type_args_follow` holds at `toks[ti]` (`<`), return the closing `>`/`>>` token index.
+priv fn expr_type_args_end_idx(toks: Vec<blood.LexToken>, ti: u64) -> Option<u64> {
+    let n = toks.len()
+    let depth: u64 = 1u64
+    for i in (ti + 1u64)..n {
+        match toks[i].kind {
+            blood.Tok.Punct { p: blood.Punct.Lt | blood.Punct.LBracket | blood.Punct.LParen } => {
+                depth = depth + 1u64
+            }
+            blood.Tok.Punct { p: blood.Punct.Gt | blood.Punct.RParen | blood.Punct.RBracket } => {
+                if depth == 0u64 { return Option.None }
+                depth = depth - 1u64
+                if depth == 0u64 { return if toks[i].kind is blood.Tok.Punct { p: blood.Punct.Gt } { Option.Some(i) } else { Option.None } }
+            }
+            blood.Tok.Punct { p: blood.Punct.Shr } => {
+                if depth < 2u64 { return Option.None }
+                depth = depth - 2u64
+                if depth == 0u64 { return Option.Some(i) }
+            }
+            _ => ()
+        }
+    }
+    Option.None
+}
+
+/// Lex any source slice (such as a Pass 3 prefix or a generic-span scan), using the
+/// interpolation-hole lexer when `src` starts inside a braced `${...}` hole.
+priv fn parse_guard_tokens(src: str, in_hole: bool) -> Vec<blood.LexToken> fails { blood.Rejected } {
+    let toks = if in_hole { blood.parse_lex_hole(src)? } else { blood.parse_lex(src)? }
+    toks
+}
+
+/// If placing a generic follower (`(`, `.`, `{`) right after `full[gt_pos]` (`>`) makes an earlier
+/// `<` parse as a generic type-argument list closing at that exact `>` via
+/// `blood.expr_type_args_follow`, return the byte offset of that `<`. Worst-case O(n^2) on chained
+/// `<`, reusing a single cursor pair.
+priv fn gt_generic_lt_pos(full: str, gt_pos: u64, in_hole: bool) -> Option<u64> {
+    if gt_pos >= full.len || full.byte(gt_pos) != '>' { return Option.None }
+    let .Some(seg) = slice_span(full, 0u64, gt_pos + 1u64) else { return Option.Some(0u64) }
+    let toks: Vec<blood.LexToken> = try { parse_guard_tokens(seg, in_hole)? } catch {
+        blood.Rejected { .. } => {
+            // Fail closed when `full` cannot be lexed if `<` appears in the
+            // same statement/block slice, allowing `;` inside balanced `[...]`.
+            let k = gt_pos
+            let brack: u64 = 0u64
+            while k > 0u64 {
+                k = k - 1u64
+                let b = full.byte(k)
+                if b == ']' { brack = brack + 1u64 }
+                else if b == '[' { if brack > 0u64 { brack = brack - 1u64 } }
+                else if b == '<' { return Option.Some(k) }
+                else if (b == ';' && brack == 0u64) || b == '{' || b == '}' { return Option.None }
+            }
+            return Option.None
+        }
+    }
+    if toks.len() < 2u64 { return Option.None }
+    let last_idx = toks.len() - 1u64
+    let z = blood.TextSpan { lo: 0u32, hi: 0u32 }
+    let toks_lp = toks.clone()
+    toks_lp[last_idx] = blood.LexToken { text: "", kind: blood.Tok.Punct { p: blood.Punct.LParen }, span: z, newline: false }
+    let toks_pl = toks
+    toks_pl[last_idx] = blood.LexToken { text: "", kind: blood.Tok.Punct { p: blood.Punct.Plus }, span: z, newline: false }
+    let c_lp = blood.ParseCursor { tokens: toks_lp, pos: 0u64, quote_depth: 0u32, pattern: false }
+    let c_pl = blood.ParseCursor { tokens: toks_pl, pos: 0u64, quote_depth: 0u32, pattern: false }
+    for ti in 1..last_idx {
+        if !(c_lp.tokens[ti].kind is blood.Tok.Punct { p: blood.Punct.Lt }) { continue }
+        if !is_generic_head(c_lp.tokens, ti) { continue }
+        c_lp.pos = ti
+        if blood.expr_type_args_follow(c_lp) {
+            c_pl.pos = ti
+            if !blood.expr_type_args_follow(c_pl) {
+                return Option.Some(c_lp.tokens[ti].span.lo.to_u64())
+            }
+        }
+    }
+    Option.None
+}
+
+/// Whether `code` contains a `<`, does not start wholly parenthesized, and has an unclosed
+/// generic-head `<` that could capture a following `>`.
+priv fn has_exposed_unclosed_lt(code: str) -> bool {
+    code.contains("<") && !(first_non_ws_byte(code) == '(' && wrapped(code)) && has_unclosed_generic_lt(code)
+}
+
+/// Whether `code` contains an unparenthesized `<` that captures a `>` inside `right` / `tail` via
+/// `blood.expr_type_args_follow` (e.g. `f($x, c > (d))` with `$x = a < b`). Callers must have
+/// verified `has_exposed_unclosed_lt(code)`.
+priv fn lt_in_code_captures_suffix(code: str, right: str, tail: str) -> bool {
+    if !right.contains(">") && !tail.contains(">") { return false }
+    let combined = "$code$right$tail"
+    let toks: Vec<blood.LexToken> = try { blood.parse_lex(combined)? } catch {
+        blood.Rejected { .. } => return true
+    }
+    let n = toks.len()
+    let c = blood.ParseCursor { tokens: toks, pos: 0u64, quote_depth: 0u32, pattern: false }
+    let depth: u64 = 0u64
+    for ti in 0..n {
+        let tk = c.tokens[ti]
+        if tk.span.lo.to_u64() >= code.len { break }
+        match tk.kind {
+            blood.Tok.Punct { p: blood.Punct.LParen | blood.Punct.LBracket | blood.Punct.LBrace } => {
+                depth = depth + 1u64
+            }
+            blood.Tok.Punct { p: blood.Punct.RParen | blood.Punct.RBracket | blood.Punct.RBrace } => {
+                if depth > 0u64 { depth = depth - 1u64 }
+            }
+            blood.Tok.Punct { p: blood.Punct.Lt } if depth == 0u64 && is_generic_head(c.tokens, ti) => {
+                c.pos = ti
+                if blood.expr_type_args_follow(c) {
+                    match expr_type_args_end_idx(c.tokens, ti) {
+                        .Some(end_ti) => if c.tokens[end_ti].span.hi.to_u64() > code.len { return true }
+                        .None => return true
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Whether `code` starts with a token that would attach to a preceding expression across a newline
+/// (per `expr_line_prefix`, `peek_infix`, `expr_strong`, and `expr_dot_literal_ahead` in
+/// `compiler/syntax/parse/expr.blood`): `||`, detached `|`, `-` (including followed by
+/// `//` comments; a touching `-` is also a line continuation when `tight_minus`), `?`,
+/// non-literal `.`, or `is`. A
+/// touching `|` is a line continuation unless its tokens lex cleanly and
+/// `blood.pipe_closure_header_follows` accepts them as a closure header.
+priv fn starts_line_continuation_for(code: str, tight_minus: bool) -> bool {
+    let n = code.len
+    let i = skip_trivia_fwd(code, 0u64, n)
+    if i >= n { return false }
+    let b = code.byte(i)
+    let nb: u8 = if i + 1u64 < n { code.byte(i + 1u64) } else { 0u8 }
+    let detached = i + 1u64 >= n || is_ascii_ws(nb)
+        || (nb == '/' && i + 2u64 < n && code.byte(i + 2u64) == '/')
+    if b == '|' {
+        if nb == '|' || detached {
+            true
+        } else {
+            let tail: str = match slice_span(code, i, n) {
+                .Some(seg) => seg,
+                .None => return true,
+            }
+            let toks: Vec<blood.LexToken> = try { blood.parse_lex(tail)? } catch {
+                blood.Rejected { .. } => return true
+            }
+            if toks.len() < 2u64 || toks[0u64].span.hi != toks[1u64].span.lo { return true }
+            let c = blood.ParseCursor { tokens: toks, pos: 0u64, quote_depth: 0u32, pattern: false }
+            !blood.pipe_closure_header_follows(c)
+        }
+    } else if b == '-' {
+        detached || tight_minus
+    } else if b == '?' {
+        true
+    } else if b == '.' {
+        if nb == '.' { return false }
+        let j = skip_trivia_fwd(code, i + 1u64, n)
+        if j >= n { return true }
+        match lex_next_tok(code, i + 1u64, j, false, true) {
+            .Some(nt) => !(blood.is_dot_literal_member(nt)
+                || nt.kind is blood.Tok.Punct { p: blood.Punct.LBrace })
+            .None => true
+        }
+    } else if b == 'i' && nb == 's' {
+        i + 2u64 >= n || !blood.lex_word_byte(code.byte(i + 2u64))
+    } else {
+        false
+    }
+}
+
+priv fn starts_line_continuation(code: str) -> bool {
+    starts_line_continuation_for(code, false)
+}
+
+priv fn tok_can_end_expr(prev: Option<blood.Tok>, k: blood.Tok) -> bool {
+    match k {
+        blood.Tok.Word | blood.Tok.Number | blood.Tok.Quoted | blood.Tok.Bytes | blood.Tok.CStr
+        | blood.Tok.Char | blood.Tok.Pin | blood.Tok.Context { .. } | blood.Tok.ExprHead { .. }
+        | blood.Tok.TypeHead { .. } => true
+        blood.Tok.Keyword { k: kw } => kw is blood.Keyword.True | blood.Keyword.False
+            | blood.Keyword.SelfValue | blood.Keyword.SelfType | blood.Keyword.View | blood.Keyword.Wild
+            | blood.Keyword.Break | blood.Keyword.Continue | blood.Keyword.Return | blood.Keyword.Recur
+            || (!(kw is blood.Keyword.Mut | blood.Keyword.Move) && (prev is .Some(blood.Tok.Punct { p: blood.Punct.Dot })))
+        blood.Tok.Punct { p } => p is blood.Punct.RParen | blood.Punct.RBracket | blood.Punct.RBrace
+            | blood.Punct.Question | blood.Punct.Gt | blood.Punct.Shr
+        _ => false
+    }
+}
+
+/// Scan `text[0..lim]` skipping literals and `//` comments, returning `(last_non_trivia_end,
+/// saw_trailing_newline, has_non_trivia_token)`.
+priv fn scan_trailing_trivia(text: str, lim: u64) -> (u64, bool, bool) {
+    let end = if lim > text.len { text.len } else { lim }
+    let i: u64 = 0u64
+    let last_non_trivia_end: u64 = 0u64
+    let saw_nl = false
+    let has_tok = false
+    let bytes: [u8] = text
+    while i < end {
+        let b = bytes[i]
+        if is_ascii_ws(b) {
+            if b == 10u8 || b == 13u8 { saw_nl = true }
+            i = i + 1u64
+        } else if b == '/' && i + 1u64 < end && bytes[i + 1u64] == '/' {
+            i = i + 2u64
+            while i < end && bytes[i] != 10u8 && bytes[i] != 13u8 { i = i + 1u64 }
+        } else {
+            has_tok = true
+            saw_nl = false
+            let stepped: u64 = try {
+                match scan_literal_end(text, bytes, i, 0u64)? {
+                    .Some(ei) if ei > i => ei
+                    _ => i + 1u64
+                }
+            } catch { blood.Rejected { .. } => i + 1u64 }
+            i = if stepped > end { end } else { stepped }
+            last_non_trivia_end = i
+        }
+    }
+    (last_non_trivia_end, saw_nl, has_tok)
+}
+
+/// Whether `text[0..lim]` ends with trailing trivia containing a newline immediately after an
+/// expression (or after `has_prev_hole` when `text[0..lim]` is pure trivia/comments).
+priv fn newline_after_prev_expr(text: str, lim: u64, has_prev_hole: bool) -> bool {
+    let (last_non_trivia_end, saw_nl, has_tok) = scan_trailing_trivia(text, lim)
+    if !saw_nl { return false }
+    if !has_tok { return has_prev_hole }
+    match lex_last_two_toks(text, 0u64, last_non_trivia_end) {
+        .Some((prev, k)) => tok_can_end_expr(prev, k)
+        .None => true
+    }
+}
+
+/// Whether a braced interpolation hole prefix `seg` ends with trailing trivia containing a
+/// newline after an expression, lexing the complete hole prefix with `parse_lex_hole`. Fails
+/// closed (`true`) on lex rejection.
+priv fn newline_after_prev_expr_hole(seg: str) -> bool {
+    let toks: Vec<blood.LexToken> = try { blood.parse_lex_hole(seg)? } catch { blood.Rejected { .. } => return true }
+    let i = toks.len()
+    while i > 0u64 && (toks[i - 1u64].kind is blood.Tok.End | blood.Tok.Doc) { i = i - 1u64 }
+    if i == 0u64 { return false }
+    let last_idx = i - 1u64
+    let last = toks[last_idx]
+    let last_hi = last.span.hi.to_u64()
+    if last_hi > seg.len { return true }
+    if last_hi == seg.len { return false }
+    let tail: str = match slice_span(seg, last_hi, seg.len) {
+        .Some(t) => t
+        .None => return true,
+    }
+    if !tail.contains("\n") && !tail.contains("\r") { return false }
+    let prev: Option<blood.Tok> = Option.None
+    if last_idx > 0u64 {
+        let j = last_idx
+        while j > 0u64 && (toks[j - 1u64].kind is blood.Tok.End | blood.Tok.Doc) { j = j - 1u64 }
+        if j > 0u64 { prev = Option.Some(toks[j - 1u64].kind) }
+    }
+    tok_can_end_expr(prev, last.kind)
+}
+
+/// Classify a newline predecessor in the complete rendered template prefix `skeleton[0..off]`
+/// (where each captured hole is a valid expression placeholder): string text is not an
+/// expression predecessor; a braced hole expression is classified from its inner prefix with the
+/// hole lexer; the top scope uses the full-template prefix; rejected scope fails closed.
+priv fn newline_after_prev_expr_scoped(skeleton: str, off: u64) -> bool {
+    match enclosing_tpl_scope(skeleton, off) {
+        TplScope.InStringText => false,
+        TplScope.Rejected => true,
+        TplScope.Top => newline_after_prev_expr(skeleton, off, false),
+        TplScope.Hole { lo: hlo, .. } => {
+            if hlo >= off { false } else {
+                match slice_span(skeleton, hlo, off) {
+                    .Some(seg) => newline_after_prev_expr_hole(seg),
+                    .None => true,
+                }
+            }
+        }
+    }
+}
+
+/// Whether `k` is a token whose parser consumes a following `(` across a newline: bare
+/// `scope` / `with_timeout` (`next_kind` crosses newlines) or `continue` (`eat_punct` skips
+/// newlines).
+priv fn tok_takes_newline_lparen(k: blood.Tok) -> bool {
+    k is blood.Tok.ExprHead { k: blood.ExprHead.Scope | blood.ExprHead.WithTimeout }
+        || k is blood.Tok.Keyword { k: blood.Keyword.Continue }
+}
+
+/// Whether placing `(` right after `text`'s trailing newline would be consumed by a preceding
+/// `scope`, `with_timeout`, or `continue` head (not preceded by `.`). Short-circuits to
+/// `ConsumerHit.No` without lexing when `scan_trailing_trivia` finds no trailing newline after a
+/// non-trivia byte; otherwise returns `ConsumerHit.Rejected` when `text` cannot be lexed in
+/// `in_hole` mode.
+priv fn newline_after_lparen_consumer(text: str, in_hole: bool) -> ConsumerHit {
+    let (_, saw_nl, has_tok) = scan_trailing_trivia(text, text.len)
+    if !saw_nl || !has_tok { return ConsumerHit.No }
+    let hits = query_consumer_before_offsets_in(text, [text.len], in_hole)
+    hits[0]
+}
+
+/// Whether `code`'s last non-trivia token is one of the bare newline-`(` consumer words (not
+/// raw-escaped like `r#scope` and not preceded by `.`). Short-circuits to `false` without lexing
+/// unless `trailing_word_tok` matches a consumer word; otherwise fails closed (`true`) when
+/// `lex_last_two_toks` rejects `code`.
+priv fn ends_with_consumer_word(code: str) -> bool {
+    let (tail, _, has_tok) = scan_trailing_trivia(code, code.len)
+    if !has_tok { return false }
+    let .Some(k) = trailing_word_tok(code, tail) else { return false }
+    if !tok_takes_newline_lparen(k) { return false }
+    match lex_last_two_toks(code, 0u64, tail) {
+        .Some((prev, last)) => tok_takes_newline_lparen(last)
+            && !(prev is .Some(blood.Tok.Punct { p: blood.Punct.Dot }))
+        .None => true
+    }
+}
+
+/// One lexical scope of [[query_consumer_before_offsets]]: a byte range and the slice of sorted
+/// query offsets that fall inside it. `is_hole` lexes `${...}` interpolation contents.
+@derive(Copy)
+priv struct ConsumerScopeWork {
+    priv lo: u64
+    priv hi: u64
+    priv q_lo: u64
+    priv q_hi: u64
+    priv is_hole: bool
+}
+
+/// Whether sorted `sorted` has an element in the inclusive/exclusive range between `lo` and `hi`.
+priv fn sorted_has_in_range(sorted: Vec<u64>, lo: u64, hi: u64, inc_lo: bool, inc_hi: bool) -> bool {
+    let a: u64 = 0u64
+    let b = sorted.len()
+    while a < b {
+        let mid = a + (b - a) / 2u64
+        let go_right = if inc_lo { sorted[mid] < lo } else { sorted[mid] <= lo }
+        if go_right { a = mid + 1u64 } else { b = mid }
+    }
+    a < sorted.len() && (if inc_hi { sorted[a] <= hi } else { sorted[a] < hi })
+}
+
+/// Per-query result of [[query_consumer_before_offsets]].
+@derive(Copy)
+priv enum ConsumerHit {
+    No
+    Yes { last_end: u64 }
+    Rejected
+}
+
+priv fn mark_consumer_rejected(mut out: Vec<ConsumerHit>, lo: u64, hi: u64) {
+    let ri = lo
+    while ri < hi { out[ri] = ConsumerHit.Rejected; ri = ri + 1u64 }
+}
+
+/// Lex `text[lo..hi]` in hole or top-level mode, returning `.None` on invalid bounds or lex failure.
+priv fn lex_scope_tokens(text: str, lo: u64, hi: u64, is_hole: bool) -> Option<Vec<blood.LexToken>> {
+    if lo > hi || hi > text.len
+        || !std.text.is_char_boundary(text, lo)
+        || !std.text.is_char_boundary(text, hi) {
+        return Option.None
+    }
+    let slice: view str = text[lo..hi]
+    if is_hole {
+        try { Option.Some(blood.parse_lex_hole(slice)?) } catch { blood.Rejected { .. } => Option.None }
+    } else {
+        try { Option.Some(blood.parse_lex_for_parse(slice)?) } catch { blood.Rejected { .. } => Option.None }
+    }
+}
+
+priv fn is_interp_quoted_text(tk_text: str) -> bool {
+    tk_text.len >= 3u64 && tk_text.byte(0u64) == '"' && tk_text.contains("$")
+}
+
+/// Extract and validate `StringPiece.Expr` byte spans `(hlo, hhi)` inside an interpolated
+/// `Tok.Quoted` token covering `[tlo, thi)` within a parent scope of length `scope_len`.
+/// Returns `.None` when `blood.string_frame` fails or any `Expr` span is empty, out of bounds,
+/// or fails to strictly shrink relative to `scope_len`.
+priv fn quoted_expr_hole_spans(tk_text: str, tlo: u64, thi: u64, scope_len: u64) -> Option<Vec<(u64, u64)>> {
+    let frame: blood.StringFrame = try { blood.string_frame(tk_text, 0u64)? } catch { blood.Rejected { .. } => return Option.None }
+    let span_len = if thi >= tlo { thi - tlo } else { return Option.None }
+    let spans: Vec<(u64, u64)> = []
+    for piece in frame.pieces {
+        match piece {
+            blood.StringPiece.Expr { lo: hlo_rel, hi: hhi_rel } => {
+                if hhi_rel <= hlo_rel || hhi_rel > tk_text.len || hhi_rel > span_len || hhi_rel - hlo_rel >= scope_len {
+                    return Option.None
+                }
+                spans.push((tlo + hlo_rel, tlo + hhi_rel))
+            }
+            _ => ()
+        }
+    }
+    Option.Some(spans)
+}
+
+/// Answer, for each sorted query offset, whether the nearest token before it in the composed
+/// lexical scope is a newline-`(` consumer (`scope`, `with_timeout`, or `continue`, not preceded by
+/// `.`) with a newline after it; `Yes { last_end }` reports the consumer token end. Lexes each
+/// scope once and iteratively recurses into `${...}` expression holes of quoted tokens that
+/// contain a query, mirroring [[interp_index_ensure]]. Out-of-bounds queries, bounds failures, lex
+/// failures, [[blood.string_frame]] failures, empty, invalid, or non-shrinking `Expr` spans, and
+/// worklist budget exhaustion mark affected queries `Rejected` instead of proving absence.
+priv fn query_consumer_before_offsets(text: str, queries: Vec<u64>) -> Vec<ConsumerHit> {
+    query_consumer_before_offsets_in(text, queries, false)
+}
+
+priv fn query_consumer_before_offsets_in(text: str, queries: Vec<u64>, is_hole: bool) -> Vec<ConsumerHit> {
+    let qn = queries.len()
+    let out: Vec<ConsumerHit> = Vec.filled(qn, ConsumerHit.No)
+    if qn == 0u64 { return out }
+    let in_hi = qn
+    while in_hi > 0u64 && queries[in_hi - 1u64] > text.len {
+        in_hi = in_hi - 1u64
+        out[in_hi] = ConsumerHit.Rejected
+    }
+    if in_hi == 0u64 || text.len == 0u64 { return out }
+    let work: Vec<ConsumerScopeWork> = [ConsumerScopeWork { lo: 0u64, hi: text.len, q_lo: 0u64, q_hi: in_hi, is_hole: is_hole }]
+    let steps: u64 = 0u64
+    let max_steps = text.len + 1u64
+    while work.len() > 0u64 && steps < max_steps {
+        steps = steps + 1u64
+        let w = work.pop() ?? break
+        if w.q_lo >= w.q_hi || w.lo >= w.hi {
+            mark_consumer_rejected(mut out, w.q_lo, w.q_hi)
+            continue
+        }
+        let .Some(toks) = lex_scope_tokens(text, w.lo, w.hi, w.is_hole) else {
+            mark_consumer_rejected(mut out, w.q_lo, w.q_hi)
+            continue
+        }
+        let prev_is_dot = false
+        let last_was_dot = false
+        let last_is_consumer = false
+        let last_end = w.lo
+        let nl_pos = w.lo
+        let nl_seen = false
+        let qi = w.q_lo
+        for tk in toks {
+            if qi >= w.q_hi { break }
+            if tk.kind is blood.Tok.End { break }
+            if tk.kind is blood.Tok.Doc { continue }
+            let tlo = w.lo + tk.span.lo.to_u64()
+            let thi = w.lo + tk.span.hi.to_u64()
+            while qi < w.q_hi && queries[qi] <= tlo {
+                let q = queries[qi]
+                if q > w.hi {
+                    out[qi] = ConsumerHit.Rejected
+                } else if last_is_consumer && !prev_is_dot && q >= last_end {
+                    while nl_pos < q {
+                        let nb = text.byte(nl_pos)
+                        if nb == 10u8 || nb == 13u8 { nl_seen = true }
+                        nl_pos = nl_pos + 1u64
+                    }
+                    if nl_seen {
+                        out[qi] = ConsumerHit.Yes { last_end: last_end }
+                    }
+                }
+                qi = qi + 1u64
+            }
+            if qi < w.q_hi && queries[qi] < thi {
+                let sub_end = qi
+                while sub_end < w.q_hi && queries[sub_end] < thi { sub_end = sub_end + 1u64 }
+                if tk.kind is blood.Tok.Quoted && is_interp_quoted_text(tk.text) {
+                    match quoted_expr_hole_spans(tk.text, tlo, thi, w.hi - w.lo) {
+                        .Some(spans) => {
+                            let sq = qi
+                            for (hlo, hhi) in spans {
+                                while sq < sub_end && queries[sq] < hlo { sq = sq + 1u64 }
+                                let he = sq
+                                while he < sub_end && queries[he] <= hhi { he = he + 1u64 }
+                                if he > sq {
+                                    work.push(ConsumerScopeWork { lo: hlo, hi: hhi, q_lo: sq, q_hi: he, is_hole: true })
+                                }
+                                sq = he
+                            }
+                        }
+                        .None => {
+                            mark_consumer_rejected(mut out, qi, sub_end)
+                        }
+                    }
+                }
+                qi = sub_end
+            }
+            prev_is_dot = last_was_dot
+            last_was_dot = tk.kind is blood.Tok.Punct { p: blood.Punct.Dot }
+            last_is_consumer = tok_takes_newline_lparen(tk.kind)
+            last_end = thi
+            nl_pos = thi
+            nl_seen = false
+        }
+        while qi < w.q_hi {
+            let q = queries[qi]
+            if q > w.hi {
+                out[qi] = ConsumerHit.Rejected
+            } else if last_is_consumer && !prev_is_dot && q >= last_end {
+                while nl_pos < q {
+                    let nb = text.byte(nl_pos)
+                    if nb == 10u8 || nb == 13u8 { nl_seen = true }
+                    nl_pos = nl_pos + 1u64
+                }
+                if nl_seen {
+                    out[qi] = ConsumerHit.Yes { last_end: last_end }
+                }
+            }
+            qi = qi + 1u64
+        }
+    }
+    while work.len() > 0u64 {
+        let w = work.pop() ?? break
+        mark_consumer_rejected(mut out, w.q_lo, w.q_hi)
+    }
+    out
+}
+
+priv fn first_non_trivia_is_lparen(code: str) -> bool {
+    let i = skip_trivia_fwd(code, 0u64, code.len)
+    i < code.len && code.byte(i) == '('
+}
+
+priv fn brace_end_before_is(code: str, right: str, right_tail: str, no_struct: bool) -> bool {
+    if !no_struct { return false }
+    let last_b = if code.contains("//") {
+        let (tail, _, has_tok) = scan_trailing_trivia(code, code.len)
+        if has_tok && tail > 0u64 { code.byte(tail - 1u64) } else { 0u8 }
+    } else {
+        last_non_ws_byte(code)
+    }
+    if last_b != '}' { return false }
+    if first_non_ws_byte(code) == '(' && wrapped(code) { return false }
+    let ni = skip_trivia_fwd(right, 0u64, right.len)
+    if ni < right.len { starts_with_word_at(right, ni, right.len, "is") }
+    else { starts_with_word_at(right_tail, 0u64, right_tail.len, "is") }
+}
+
+/// Whether wrapping `seg` in `(...)` (which re-enters `parse_expr` with `constructors = true`)
+/// would fail to parse or introduce a constructor-only form (`scope(...)`, `all/race/fork/quote`,
+/// struct literal, trailing closure, or braced `is` pattern). Fails closed on lex/parse rejection.
+priv fn paren_wrap_changes_ctor_mode(seg: str) -> bool {
+    let whole = stmts_source(seg)
+    let .Some(rendered) = parse_rendered_expr(whole) else { return true }
+    surface_has_construct(rendered.tree, rendered.id, whole)
+}
+
+priv fn generic_head_idx(toks: Vec<blood.LexToken>, ti: u64) -> u64 {
+    if ti >= 2u64 && (toks[ti - 1u64].kind is blood.Tok.Pin) && toks[ti - 2u64].span.hi == toks[ti - 1u64].span.lo {
+        ti - 2u64
+    } else {
+        ti - 1u64
+    }
+}
+
+priv fn is_word_primary_generic(toks: Vec<blood.LexToken>, head_idx: u64) -> bool {
+    !(toks[head_idx].kind is blood.Tok.Number)
+        && !(head_idx > 0u64 && (toks[head_idx - 1u64].kind is blood.Tok.Punct { p: blood.Punct.Dot }))
+}
+
+@derive(Copy)
+priv enum AppliedTail {
+    None
+    At { lo: u64, hi: u64 }
+    Unknown
+}
+
+/// Lexical container of a byte offset in the complete rendered template.
+@derive(Copy)
+priv enum TplScope {
+    Top
+    Hole { lo: u64, hi: u64 }
+    InStringText
+    Rejected
+}
+
+/// Locate a trailing word-primary `Applied` expression (`worker<u64>` / `worker<Vec<u64>>`) right
+/// before a newline (either in `text[0..lim]`'s trailing trivia or `extra_nl`), retained
+/// conservatively to match existing rewrite wrapping even though `expr_word_primary` now checks
+/// `!peek_newline(c)`.
+priv fn find_trailing_applied_nl(text: str, lim: u64, extra_nl: bool, in_hole: bool) -> AppliedTail {
+    let (end, saw_nl, has_tok) = scan_trailing_trivia(text, lim)
+    if (!saw_nl && !extra_nl) || !has_tok || end == 0u64 || text.byte(end - 1u64) != '>' {
+        return AppliedTail.None
+    }
+    let .Some(seg) = slice_span(text, 0u64, end) else { return AppliedTail.Unknown }
+    if !seg.contains("<") { return AppliedTail.None }
+    let toks: Vec<blood.LexToken> = try { parse_guard_tokens(seg, in_hole)? } catch {
+        blood.Rejected { .. } => return AppliedTail.Unknown
+    }
+    let n = toks.len()
+    if n < 3u64 { return AppliedTail.None }
+    let end_idx = n - 1u64
+    while end_idx > 0u64 && (toks[end_idx].kind is blood.Tok.End | blood.Tok.Doc) { end_idx = end_idx - 1u64 }
+    if !(toks[end_idx].kind is blood.Tok.Punct { p: blood.Punct.Gt | blood.Punct.Shr }) {
+        return AppliedTail.None
+    }
+    let c = blood.ParseCursor { tokens: toks, pos: 0u64, quote_depth: 0u32, pattern: false }
+    if (c.tokens[0u64].kind is blood.Tok.Punct { p: blood.Punct.Lt }) && !c.tokens[0u64].newline {
+        c.pos = 0u64
+        if blood.expr_type_args_follow(c) {
+            if expr_type_args_end_idx(c.tokens, 0u64) is .Some(close_ti) && close_ti == end_idx {
+                return AppliedTail.Unknown
+            }
+        }
+    }
+    for ti in 1..end_idx {
+        if !(c.tokens[ti].kind is blood.Tok.Punct { p: blood.Punct.Lt }) { continue }
+        if !is_generic_head(c.tokens, ti) { continue }
+        let hi_idx = generic_head_idx(c.tokens, ti)
+        if !is_word_primary_generic(c.tokens, hi_idx) { continue }
+        c.pos = ti
+        if blood.expr_type_args_follow(c) {
+            if expr_type_args_end_idx(c.tokens, ti) is .Some(close_ti) && close_ti == end_idx {
+                return AppliedTail.At { lo: c.tokens[hi_idx].span.lo.to_u64(), hi: c.tokens[end_idx].span.hi.to_u64() }
+            }
+        }
+    }
+    AppliedTail.None
+}
+
+/// Locate the innermost lexical container of `off` in the complete rendered template `tpl`.
+/// Mirrors [[query_consumer_before_offsets]]'s iterative quoted-token and `StringPiece.Expr`
+/// descent, accepting `hlo <= off <= hhi` when the expression scope strictly shrinks.
+priv fn enclosing_tpl_scope(tpl: str, off: u64) -> TplScope {
+    if off > tpl.len { return TplScope.Rejected }
+    let lo: u64 = 0u64
+    let hi = tpl.len
+    let is_hole = false
+    let steps: u64 = 0u64
+    let max_steps = tpl.len + 1u64
+    while steps < max_steps {
+        steps = steps + 1u64
+        if off < lo || off > hi { return TplScope.Rejected }
+        let .Some(toks) = lex_scope_tokens(tpl, lo, hi, is_hole) else { return TplScope.Rejected }
+        let descended = false
+        for tk in toks {
+            if tk.kind is blood.Tok.End { break }
+            if tk.kind is blood.Tok.Doc { continue }
+            if !(tk.kind is blood.Tok.Quoted) { continue }
+            let tlo = lo + tk.span.lo.to_u64()
+            let thi = lo + tk.span.hi.to_u64()
+            if tlo < off && off < thi {
+                if is_interp_quoted_text(tk.text) {
+                    let .Some(spans) = quoted_expr_hole_spans(tk.text, tlo, thi, hi - lo) else { return TplScope.Rejected }
+                    for (hlo, hhi) in spans {
+                        if hlo <= off && off <= hhi {
+                            lo = hlo
+                            hi = hhi
+                            is_hole = true
+                            descended = true
+                            break
+                        }
+                    }
+                }
+                if !descended { return TplScope.InStringText }
+                break
+            }
+        }
+        if descended { continue }
+        if is_hole { return TplScope.Hole { lo: lo, hi: hi } }
+        return TplScope.Top
+    }
+    TplScope.Rejected
+}
+
+priv fn slice_span_or_empty(s: str, lo: u64, hi: u64) -> Option<str> {
+    if lo == hi && lo <= s.len && std.text.is_char_boundary(s, lo) { return Option.Some("") }
+    slice_span(s, lo, hi)
+}
+
+priv fn slice_tpl_range(lits: Vec<str>, rendered: Vec<str>, add_nl: Vec<bool>, ol: u64, oo: u64, cl: u64, co: u64) -> Option<str> {
+    if ol > cl || cl >= lits.len() { return Option.None }
+    if ol == cl {
+        return if oo <= co { slice_span_or_empty(lits[ol], oo, co) } else { Option.None }
+    }
+    let .Some(head) = slice_span_or_empty(lits[ol], oo, lits[ol].len) else { return Option.None }
+    let out = head
+    let j = ol
+    while j < cl {
+        if j < rendered.len() { out.push(rendered[j]) }
+        if j < add_nl.len() && add_nl[j] { out.push("\n") }
+        j = j + 1u64
+        if j < cl {
+            out.push(lits[j])
+        } else {
+            let .Some(tail) = slice_span_or_empty(lits[cl], 0u64, co) else { return Option.None }
+            out.push(tail)
+        }
+    }
+    Option.Some(out)
+}
+
+priv struct HoleSpec {
+    priv name: str
+    priv slot: OuterSlot
+    priv bare_arg: bool
+    priv root: bool
+    priv gt_lo: u64
+    priv gt_hi: u64
+    priv lhs_lo: u64
+    priv lhs_hi: u64
+    priv open_lit: u64 = 0u64
+    priv open_off: u64 = 0u64
+    priv close_lit: u64 = 0u64
+    priv close_off: u64 = 0u64
+    priv has_gt: bool = false
+    priv lhs_open_lit: u64 = 0u64
+    priv lhs_open_off: u64 = 0u64
+    priv lhs_close_lit: u64 = 0u64
+    priv lhs_close_off: u64 = 0u64
+    priv has_gt_lhs: bool = false
+    priv gt_unmapped: bool = false
+    priv gt_wrapped: bool = false
+    priv gt_no_struct: bool = false
+    priv gt_ctor_may_true: bool = false
+}
+
+@derive(Copy)
+priv struct ParenMark { priv lit: u64, priv off: u64, priv is_open: bool, priv check_ctor: bool = false, priv sep_prefix: bool = false }
+
+/// One Pass 3 opening mark candidate in template-relative byte space, for sorted eligibility
+/// mapping and deduplication.
+@derive(Copy)
+priv struct OpenMarkCand { priv mpos_rel: u64, priv lit: u64, priv off: u64, priv si: u64 }
+
+priv fn mark_pos_lt(l0: u64, o0: u64, l1: u64, o1: u64) -> bool {
+    l0 < l1 || (l0 == l1 && o0 < o1)
+}
+
+priv fn push_paren_wrap(
+    ol: u64,
+    oo: u64,
+    cl: u64,
+    co: u64,
+    check_ctor: bool,
+    max_marks: u64,
+    mut marks: Vec<ParenMark>,
+) -> bool {
+    if !mark_pos_lt(ol, oo, cl, co) { return false }
+    let i: u64 = 0u64
+    while i + 1u64 < marks.len() {
+        let m0 = marks[i]
+        let m1 = marks[i + 1u64]
+        if m0.is_open && !m1.is_open && m0.lit == ol && m0.off == oo && m1.lit == cl && m1.off == co {
+            return true
+        }
+        let start_in = mark_pos_lt(m0.lit, m0.off, ol, oo) && mark_pos_lt(ol, oo, m1.lit, m1.off) && mark_pos_lt(m1.lit, m1.off, cl, co)
+        let end_in = mark_pos_lt(ol, oo, m0.lit, m0.off) && mark_pos_lt(m0.lit, m0.off, cl, co) && mark_pos_lt(cl, co, m1.lit, m1.off)
+        if start_in || end_in { return false }
+        i = i + 2u64
+    }
+    if marks.len() + 2u64 > max_marks { return false }
+    marks.push(ParenMark { lit: ol, off: oo, is_open: true, check_ctor })
+    marks.push(ParenMark { lit: cl, off: co, is_open: false, check_ctor })
+    true
+}
+
+priv fn push_applied_wrap(
+    lit_text: str,
+    lit: u64,
+    alo: u64,
+    ahi: u64,
+    off: u64,
+    check_ctor: bool,
+    max_marks: u64,
+    mut marks: Vec<ParenMark>,
+) -> bool {
+    if alo >= ahi || ahi > off { return false }
+    if check_ctor {
+        match slice_span(lit_text, alo, ahi) {
+            .Some(seg) => if paren_wrap_changes_ctor_mode(seg) { return false }
+            .None => return false
+        }
+    }
+    push_paren_wrap(lit, alo, lit, ahi, check_ctor, max_marks, mut marks)
+}
+
+priv struct MappedGt {
+    priv ol: u64
+    priv oo: u64
+    priv cl: u64
+    priv co: u64
+    priv has_lhs: bool
+    priv lol: u64
+    priv loo: u64
+    priv lcl: u64
+    priv lco: u64
+    priv wrapped: bool
+    priv no_struct: bool
+    priv ctor_may_true: bool
+}
+
+/// Parallel chunk-offset tables mapping rendered template literals back to template source spans.
+priv struct LitChunks { priv lo: Vec<u64>, priv hi: Vec<u64>, priv lit: Vec<u64>, priv base: Vec<u64> }
+
+/// Slot and position parameters for [[apply_gt_wrap]].
+@derive(Copy)
+priv struct GtWrapSpec { priv slot_no_struct: bool, priv max_lit: u64, priv lt_pos: u64, priv max_marks: u64 }
+
+/// Literal position, newline context, and constructor check for [[guard_applied_nl_at]].
+@derive(Copy)
+priv struct AppliedNlSpec { priv body_pre_len: u64, priv lit: u64, priv off: u64, priv extra_nl: bool, priv check_ctor: bool, priv max_marks: u64, priv in_hole: bool }
+
+/// Byte slice inside one rendered literal for [[push_lit_crlf_slice]].
+@derive(Copy)
+priv struct CrlfSliceSpec { priv lo: u64, priv hi: u64, priv lit_idx: u64 }
+
+/// Position and guard settings for [[guard_gt_at]].
+@derive(Copy)
+priv struct GtAtSpec { priv body_pre_len: u64, priv slot_no_struct: bool, priv lit: u64, priv off: u64, priv max_marks: u64, priv in_hole: bool }
+
+priv fn apply_gt_wrap(
+    g: MappedGt,
+    spec: GtWrapSpec,
+    lits: Vec<str>,
+    rendered: Vec<str>,
+    add_nl: Vec<bool>,
+    pref: str,
+    lit_abs: Vec<u64>,
+    mut marks: Vec<ParenMark>,
+) -> bool {
+    let GtWrapSpec { slot_no_struct, max_lit, lt_pos, max_marks } = spec
+    let in_lhs = g.has_lhs
+        && g.lol <= max_lit && g.lcl <= max_lit
+        && lt_pos >= lit_abs[g.lol] + g.loo
+        && lt_pos < lit_abs[g.lcl] + g.lco
+    let may_no_struct = g.no_struct || (slot_no_struct && !g.ctor_may_true)
+    if in_lhs {
+        if may_no_struct {
+            let alo = lit_abs[g.lol] + g.loo
+            let ahi = lit_abs[g.lcl] + g.lco
+            match slice_span(pref, alo, ahi) {
+                .Some(seg) => if paren_wrap_changes_ctor_mode(seg) { return false }
+                .None => return false
+            }
+        }
+        push_paren_wrap(g.lol, g.loo, g.lcl, g.lco, may_no_struct, max_marks, mut marks)
+    } else {
+        if g.wrapped { return false }
+        if may_no_struct {
+            match slice_tpl_range(lits, rendered, add_nl, g.ol, g.oo, g.cl, g.co) {
+                .Some(seg) => if paren_wrap_changes_ctor_mode(seg) { return false }
+                .None => return false
+            }
+        }
+        push_paren_wrap(g.ol, g.oo, g.cl, g.co, may_no_struct, max_marks, mut marks)
+    }
+}
+
+/// Conservatively guard a `(` placed at `(lit, off)` (or after trivia carrying `extra_nl`) after a
+/// preceding word-primary `Applied` expression across a newline, retained to match existing
+/// rewrite wrapping even though `expr_word_primary` now checks `!peek_newline(c)`. Appends a
+/// deduplicated wrap pair when the `Applied` sits strictly inside `lits[lit][0..off]`; returns
+/// `false` (fail closed) if it crosses out of the literal within the template, overlaps an existing
+/// mark, fails to lex, exceeds `max_marks`, or changes constructor-mode parsing when `check_ctor` is set.
+priv fn guard_applied_nl_at(
+    spec: AppliedNlSpec,
+    lits: Vec<str>,
+    pref: str,
+    lit_abs: Vec<u64>,
+    mut marks: Vec<ParenMark>,
+) -> bool {
+    let AppliedNlSpec { body_pre_len, lit, off, extra_nl, check_ctor, max_marks, in_hole } = spec
+    let lim = if off > lits[lit].len { lits[lit].len } else { off }
+    let check_pref = if lit > 0u64 {
+        true
+    } else {
+        let (end, saw_nl, has_tok) = scan_trailing_trivia(lits[lit], lim)
+        has_tok && (saw_nl || extra_nl) && end > 0u64 && lits[lit].byte(end - 1u64) == '>'
+    }
+    if !check_pref { return true }
+    let base = lit_abs[lit]
+    let abs_off = base + lim
+    if pref.len > body_pre_len && abs_off >= body_pre_len {
+        let .Some(tpl_view) = slice_span(pref, body_pre_len, pref.len) else { return false }
+        let tpl_off = abs_off - body_pre_len
+        match enclosing_tpl_scope(tpl_view, tpl_off) {
+            TplScope.InStringText => return true,
+            TplScope.Hole { lo: hlo, .. } => {
+                let sbase = body_pre_len + hlo
+                if sbase == abs_off { return true }
+                if sbase < abs_off {
+                    let .Some(seg) = slice_span(pref, sbase, abs_off) else { return false }
+                    match find_trailing_applied_nl(seg, seg.len, extra_nl, true) {
+                        AppliedTail.At { lo: alo_rel, hi: ahi_rel } => {
+                            let alo = sbase + alo_rel
+                            let ahi = sbase + ahi_rel
+                            if alo >= base && ahi <= abs_off {
+                                return push_applied_wrap(lits[lit], lit, alo - base, ahi - base, lim, check_ctor, max_marks, mut marks)
+                            }
+                            if ahi > body_pre_len { return false }
+                            return true
+                        }
+                        AppliedTail.None => return true
+                        AppliedTail.Unknown => return false
+                    }
+                }
+                return false
+            }
+            TplScope.Top => ()
+            TplScope.Rejected => return false
+        }
+    }
+    match find_trailing_applied_nl(pref, abs_off, extra_nl, in_hole) {
+        AppliedTail.At { lo: alo, hi: ahi } => {
+            if alo >= base && ahi <= abs_off {
+                push_applied_wrap(lits[lit], lit, alo - base, ahi - base, lim, check_ctor, max_marks, mut marks)
+            } else if ahi > body_pre_len {
+                false
+            } else {
+                true
+            }
+        }
+        AppliedTail.None => true
+        AppliedTail.Unknown => false
+    }
+}
+
+priv fn insert_paren_marks(s: str, marks: Vec<ParenMark>, lit_idx: u64) -> str {
+    let local: Vec<ParenMark> = []
+    for m in marks { if m.lit == lit_idx { local.push(m) } }
+    if local.len() == 0u64 { return s.clone() }
+    // Sort by (off desc, is_open desc, sep_prefix asc) so at the same offset `sep_prefix` inserts
+    // after the plain `(` (ending up in front of it as `; ((`) and `)` is emitted before `(`.
+    local.sort_by(|a: ParenMark, b: ParenMark| -> Ordering {
+        b.off.cmp(a.off).then(b.is_open.cmp(a.is_open)).then(a.sep_prefix.cmp(b.sep_prefix))
+    })
+    let cur = s.clone()
+    for m in local {
+        let pos = if m.off > cur.len { cur.len } else { m.off }
+        let ch = if m.is_open { if m.sep_prefix { "; (" } else { "(" } } else { ")" }
+        cur = "${cur[0u64..pos]}$ch${cur[pos..cur.len]}"
+    }
+    cur
+}
+
+priv fn map_tpl_offset(off: u64, chunk_lo: Vec<u64>, chunk_hi: Vec<u64>, chunk_lit: Vec<u64>, chunk_base: Vec<u64>) -> Option<(u64, u64)> {
+    for ci in 0..chunk_lo.len() {
+        if chunk_lo[ci] <= off && off <= chunk_hi[ci] {
+            return Option.Some((chunk_lit[ci], chunk_base[ci] + (off - chunk_lo[ci])))
+        }
+    }
+    Option.None
+}
+
+priv fn unmap_lit_offset(lit: u64, off: u64, chunk_lo: Vec<u64>, chunk_hi: Vec<u64>, chunk_lit: Vec<u64>, chunk_base: Vec<u64>) -> Option<u64> {
+    for ci in 0..chunk_lo.len() {
+        if chunk_lit[ci] == lit {
+            let len = chunk_hi[ci] - chunk_lo[ci]
+            if off >= chunk_base[ci] && off < chunk_base[ci] + len {
+                return Option.Some(chunk_lo[ci] + (off - chunk_base[ci]))
+            }
+        }
+    }
+    Option.None
+}
+
+/// Byte spans inside `tpl_text` covered by string, byte, C-string, or char literals containing a
+/// physical `'\n'`. Fails closed to the whole template if lexing rejects so literal bytes never shift.
+priv fn literal_newline_spans(tpl_text: str) -> Vec<(u64, u64)> {
+    let whole = stmts_source(tpl_text)
+    let toks: Vec<blood.LexToken> = try { blood.parse_lex_for_parse(whole)? } catch {
+        blood.Rejected { .. } => return [(0u64, tpl_text.len())]
+    }
+    let spans: Vec<(u64, u64)> = []
+    for t in toks {
+        if !(t.kind is blood.Tok.Quoted | blood.Tok.Bytes | blood.Tok.CStr | blood.Tok.Char) { continue }
+        let tlo = t.span.lo.to_u64()
+        let thi = t.span.hi.to_u64()
+        if thi <= 2u64 || tlo >= 2u64 + tpl_text.len() { continue }
+        let lo = if tlo > 2u64 { tlo - 2u64 } else { 0u64 }
+        let hi = if thi - 2u64 < tpl_text.len() { thi - 2u64 } else { tpl_text.len() }
+        if hi > lo && (for k in lo..hi { if tpl_text.byte(k) == '\n' { break true } } else { false }) {
+            spans.push((lo, hi))
+        }
+    }
+    spans
+}
+
+priv fn in_byte_spans(spans: Vec<(u64, u64)>, off: u64) -> bool {
+    for sp in spans {
+        if off >= sp.0 && off < sp.1 { return true }
+    }
+    false
+}
+
+/// Append `s[lo..hi]` (from `lits[lit_idx]`), converting bare `'\n'` to `"\r\n"` unless the byte
+/// maps into `skip_nl` (a template literal token) or already follows `'\r'`.
+priv fn push_lit_crlf_slice(
+    mut out: str,
+    s: str,
+    spec: CrlfSliceSpec,
+    skip_nl: Vec<(u64, u64)>,
+    chunks: LitChunks,
+) {
+    let CrlfSliceSpec { lo, hi, lit_idx } = spec
+    if lo >= hi { return }
+    if !s[lo..hi].contains("\n") {
+        out.push(s[lo..hi])
+        return
+    }
+    let seg = lo
+    let i = lo
+    while i < hi {
+        if s.byte(i) == '\n' && !(i > 0u64 && s.byte(i - 1u64) == '\r') {
+            let keep_lf = skip_nl.len() > 0u64 && match unmap_lit_offset(lit_idx, i, chunks.lo, chunks.hi, chunks.lit, chunks.base) {
+                .Some(toff) => in_byte_spans(skip_nl, toff)
+                .None => false
+            }
+            if !keep_lf {
+                if i > seg { out.push(s[seg..i]) }
+                out.push("\r\n")
+                seg = i + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    if seg < hi { out.push(s[seg..hi]) }
+}
+
+priv fn push_lit_crlf_marks(
+    mut out: str,
+    s: str,
+    lit_idx: u64,
+    marks: Vec<ParenMark>,
+    skip_nl: Vec<(u64, u64)>,
+    chunks: LitChunks,
+) {
+    let local: Vec<ParenMark> = []
+    for m in marks { if m.lit == lit_idx { local.push(m) } }
+    if local.len() == 0u64 {
+        push_lit_crlf_slice(mut out, s, CrlfSliceSpec { lo: 0u64, hi: s.len(), lit_idx: lit_idx }, skip_nl, chunks)
+        return
+    }
+    // Sort by (off asc, is_open asc, sep_prefix desc) to match `insert_paren_marks`: at equal
+    // offsets and open flags, `sep_prefix` is emitted before the plain `(`, yielding `; ((`, and
+    // `)` is emitted before `(`.
+    local.sort_by(|a: ParenMark, b: ParenMark| -> Ordering {
+        a.off.cmp(b.off).then(a.is_open.cmp(b.is_open)).then(b.sep_prefix.cmp(a.sep_prefix))
+    })
+    let prev: u64 = 0u64
+    for m in local {
+        let pos = if m.off > s.len() { s.len() } else { m.off }
+        if pos > prev {
+            push_lit_crlf_slice(mut out, s, CrlfSliceSpec { lo: prev, hi: pos, lit_idx: lit_idx }, skip_nl, chunks)
+            prev = pos
+        }
+        out.push(if m.is_open { if m.sep_prefix { "; (" } else { "(" } } else { ")" })
+    }
+    push_lit_crlf_slice(mut out, s, CrlfSliceSpec { lo: prev, hi: s.len(), lit_idx: lit_idx }, skip_nl, chunks)
+}
+
+priv fn assemble_fill_crlf(
+    lits: Vec<str>,
+    rendered: Vec<str>,
+    add_nl: Vec<bool>,
+    marks: Vec<ParenMark>,
+    tpl_text: str,
+    chunks: LitChunks,
+) -> str {
+    let skip_nl = if tpl_text.contains("\n") { literal_newline_spans(tpl_text) } else { [] }
+    let k = rendered.len()
+    let out = ""
+    for j in 0..k {
+        push_lit_crlf_marks(mut out, lits[j], j, marks, skip_nl, chunks)
+        out.push(rendered[j])
+        if add_nl[j] { out.push("\r\n") }
+    }
+    push_lit_crlf_marks(mut out, lits[k], k, marks, skip_nl, chunks)
+    out
+}
+
+/// Ensure a `(` inserted at `(lit, off)` cannot turn a preceding same-line single `>` comparison
+/// (e.g. `a < b > worker<u64>` after wrapping `worker<u64>`) into a generic type-argument call.
+/// Newline-separated `>` was already parsed as `Applied` (per `expr_type_args_follow`) and is
+/// guarded by `guard_applied_nl_at`. Returns `false` (fail closed) if the `>` cannot be mapped to
+/// a compiled `TplGt`, crosses an existing mark, fails to lex, exceeds `max_marks`, or flips
+/// constructor-mode parsing under `no_struct`.
+priv fn guard_gt_at(
+    tpl_gts: Vec<TplGt>,
+    lits: Vec<str>,
+    rendered: Vec<str>,
+    add_nl: Vec<bool>,
+    pref: str,
+    lit_abs: Vec<u64>,
+    chunks: LitChunks,
+    spec: GtAtSpec,
+    mut marks: Vec<ParenMark>,
+) -> bool {
+    let GtAtSpec { body_pre_len, slot_no_struct, lit, off, max_marks, in_hole } = spec
+    let lim = if off > lits[lit].len { lits[lit].len } else { off }
+    let (end, saw_nl, has_tok) = scan_trailing_trivia(lits[lit], lim)
+    if saw_nl { return true }
+    let after_i = skip_trivia_fwd(lits[lit], lim, lits[lit].len)
+    if after_i < lits[lit].len {
+        let ab = lits[lit].byte(after_i)
+        if ab == '(' || ab == '.' || ab == '{' { return true }
+    }
+    if !has_tok {
+        if lit == 0u64 || (lit - 1u64 < add_nl.len() && add_nl[lit - 1u64]) { return true }
+        let .Some(gt_abs) = find_trailing_gt(pref, lit_abs[lit] + lim) else { return true }
+        if gt_abs < body_pre_len { return true }
+        return !(gt_generic_lt_pos(pref, gt_abs, in_hole) is .Some(_))
+    }
+    if end == 0u64 || lits[lit].byte(end - 1u64) != '>' { return true }
+    let gt_off = end - 1u64
+    let gt_abs = lit_abs[lit] + gt_off
+    if gt_abs > 0u64 {
+        let prev = pref.byte(gt_abs - 1u64)
+        if prev == '>' || prev == '-' || prev == '=' { return true }
+    }
+    let .Some(lt_pos) = gt_generic_lt_pos(pref, gt_abs, in_hole) else { return true }
+    let .Some(tpl_gt_off) = unmap_lit_offset(lit, gt_off, chunks.lo, chunks.hi, chunks.lit, chunks.base) else { return false }
+    let found: Option<TplGt> = for g in tpl_gts {
+        if g.gt_off == tpl_gt_off { break Option.Some(g) }
+    } else { Option.None }
+    let .Some(g) = found else { return false }
+    let .Some((ol, oo)) = map_tpl_offset(g.lo, chunks.lo, chunks.hi, chunks.lit, chunks.base) else { return false }
+    let .Some((cl, co)) = map_tpl_offset(g.hi, chunks.lo, chunks.hi, chunks.lit, chunks.base) else { return false }
+    let (has_lhs, lol, loo, lcl, lco) = if g.lhs_hi > g.lhs_lo {
+        let .Some((a, b)) = map_tpl_offset(g.lhs_lo, chunks.lo, chunks.hi, chunks.lit, chunks.base) else { return false }
+        let .Some((c, d)) = map_tpl_offset(g.lhs_hi, chunks.lo, chunks.hi, chunks.lit, chunks.base) else { return false }
+        (true, a, b, c, d)
+    } else {
+        (false, 0u64, 0u64, 0u64, 0u64)
+    }
+    let mg = MappedGt { ol, oo, cl, co, has_lhs, lol, loo, lcl, lco, wrapped: g.wrapped, no_struct: g.no_struct, ctor_may_true: g.ctor_may_true }
+    apply_gt_wrap(mg, GtWrapSpec { slot_no_struct: slot_no_struct, max_lit: lit, lt_pos: lt_pos, max_marks: max_marks }, lits, rendered, add_nl, pref, lit_abs, mut marks)
+}

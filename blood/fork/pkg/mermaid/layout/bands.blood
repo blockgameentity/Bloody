@@ -1,0 +1,480 @@
+/// Fenwick-tree, binary-search, and subgraph-band synchronization helpers for `layout.blood`.
+namespace mermaid
+
+@inline
+priv fn lay_bit_max_update(mut bit: Vec<f32>, base: u64, m: u64, idx: u64, val: f32) {
+    let i = idx + 1
+    while i <= m {
+        let slot = base + i
+        if val > bit[slot] { bit[slot] = val }
+        i += i & (0u64.wrapping_sub(i))
+    }
+}
+
+@inline
+priv fn lay_bit_max_query(bit: Vec<f32>, base: u64, count: u64) -> f32 {
+    let i = count
+    let acc = std.f32.NEG_INFINITY
+    while i > 0 {
+        let v = bit[base + i]
+        if v > acc { acc = v }
+        i -= i & (0u64.wrapping_sub(i))
+    }
+    acc
+}
+
+@inline
+priv fn lay_lower_bound_ck(layer: Vec<u64>, vnodes: Vec<LayVNode>, key: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = layer.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if vnodes[layer[mid]].cluster_key < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+@inline
+priv fn lay_upper_bound_ck(layer: Vec<u64>, vnodes: Vec<LayVNode>, start: u64, key: u32) -> u64 {
+    let lo = start
+    let hi = layer.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if vnodes[layer[mid]].cluster_key <= key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+@derive(Copy)
+priv struct BandSegNode { priv tag: f32, priv mx: f32, priv stamp: u64 }
+
+/// Queries range-max on `[lo, hi)` (`write` is `.None`) or applies non-lazy range-chmax
+/// (`write` is `.Some(val)`) in a generation-stamped `2 * cap` tree; returns `(max, visits)`.
+priv fn lay_seg_range(
+    mut seg: [BandSegNode], cap: u64, gen: u64, lo: u64, hi: u64, write: Option<f32>,
+) -> (f32, u64) {
+    let neg = std.f32.NEG_INFINITY
+    if lo >= hi || (write is .Some(v) && !(v > neg)) { return (neg, 0) }
+    let (l0, r0) = (lo + cap, hi + cap)
+    let (l, r, acc, ops) = (l0, r0, neg, 0u64)
+    while l < r {
+        let u = if (l & 1) == 1 {
+            l += 1
+            l - 1
+        } else if (r & 1) == 1 {
+            r -= 1
+            r
+        } else {
+            l >>= 1
+            r >>= 1
+            continue
+        }
+        let n = seg[u]
+        if write is .Some(v) {
+            let tag = if n.stamp == gen && n.tag > v { n.tag } else { v }
+            let mx = if n.stamp == gen && n.mx > v { n.mx } else { v }
+            seg[u] = BandSegNode { tag, mx, stamp: gen }
+        } else if n.stamp == gen && n.mx > acc {
+            acc = n.mx
+        }
+        ops += 1
+    }
+    for leaf in [l0, r0 - 1] {
+        let i = leaf >> 1
+        while i > 0 {
+            let n = seg[i]
+            if write is .Some(v) {
+                let tag = if n.stamp == gen { n.tag } else { neg }
+                let mx = if n.stamp == gen && n.mx > v { n.mx } else { v }
+                seg[i] = BandSegNode { tag, mx, stamp: gen }
+            } else if n.stamp == gen && n.tag > acc {
+                acc = n.tag
+            }
+            ops += 1
+            i >>= 1
+        }
+    }
+    (acc, ops)
+}
+
+/// Synchronizes subgraph horizontal/along-rank bands to a fixpoint (bounded by `n_subs + 8`).
+///
+/// Requires each `layers[r]` to be sorted in non-decreasing `cluster_key` order, `pos[vn]` to match
+/// `vn`'s index in `layers[vnodes[vn].rank]`, and `sub_enter`/`sub_exit`/`sub_order` to form a valid
+/// DFS Euler tour over `0..sub_parents.len()`. Preserves bit-for-bit identical `f32` updates against
+/// the full-layer scan by indexing subtree members via an Euler-tour CSR, querying left clearance
+/// via a monotonic per-layer prefix-max Fenwick tree, pruning right scans with per-layer suffix
+/// minima, and skipping already-satisfied right bounds and unchanged ranks.
+/// Returns `(passes, sib_checks)` for outer fixpoint passes and sibling segment-tree node visits.
+priv fn lay_sync_subgraph_bands(
+    n_base: u64,
+    vnodes: Vec<LayVNode>,
+    layers: Vec<Vec<u64>>,
+    gaps: Vec<Vec<f32>>,
+    pos: Vec<u32>,
+    s_has_r: Vec<bool>,
+    s_min_r: Vec<u32>,
+    s_max_r: Vec<u32>,
+    sub_parents: Vec<Option<SubgraphId>>,
+    sub_depth: Vec<u32>,
+    sub_enter: Vec<u32>,
+    sub_exit: Vec<u32>,
+    sub_order: Vec<u64>,
+    sub_title_w: Vec<f32>,
+    sub_loop_extra: Vec<f32>,
+    node_spacing: f32,
+    sub_pad_top: f32,
+    horiz: bool,
+    mut vx: Vec<f32>,
+) -> (u64, u64) {
+    let n_subs = sub_parents.len()
+    let num_layers = layers.len()
+    if n_subs == 0 || num_layers == 0 { return (0, 0) }
+
+    // Group base vnodes by DFS entry time so subtree `s` is the contiguous slice
+    // `sub_v_dst[sub_v_off[sub_enter[s]]..sub_v_off[sub_exit[s] + 1]]`.
+    let sub_v_off: Vec<u32> = Vec.filled(n_subs + 1, 0u32)
+    for vi in 0..n_base {
+        if vnodes[vi].sub is .Some(sid) {
+            let si = sid.index()
+            if si < n_subs { sub_v_off[sub_enter[si].to_u64() + 1] += 1u32 }
+        }
+    }
+    let (sub_v_cur, sub_v_dst) = lay_csr_alloc(n_subs, mut sub_v_off)
+    for vi in 0..n_base {
+        if vnodes[vi].sub is .Some(sid) {
+            let si = sid.index()
+            if si < n_subs {
+                let e = sub_enter[si].to_u64()
+                sub_v_dst[sub_v_cur[e].to_u64()] = vi.to_u32()
+                sub_v_cur[e] += 1u32
+            }
+        }
+    }
+
+    // Flat per-layer storage for 1-indexed prefix-max Fenwick trees and 0-indexed suffix minima.
+    let layer_off: Vec<u64> = Vec.with_capacity(num_layers + 1)
+    let total_slots: u64 = 0
+    layer_off.push(0)
+    for r in 0..num_layers {
+        total_slots += layers[r].len() + 1
+        layer_off.push(total_slots)
+    }
+    let bit_max: Vec<f32> = Vec.filled(total_slots, std.f32.NEG_INFINITY)
+    let suf_min_vx: Vec<f32> = Vec.filled(total_slots, 0.0f32)
+    for r in 0..num_layers {
+        let m = layers[r].len()
+        let bo = layer_off[r]
+        for k in 0..m {
+            let vn = layers[r][k]
+            if vnodes[vn].cluster_key > 0 {
+                let sep = if lay_is_solid_vnode(vnodes[vn]) { node_spacing } else { node_spacing * 0.5 }
+                lay_bit_max_update(mut bit_max, bo, m, k, vx[vn] + vnodes[vn].along + sep)
+            }
+        }
+    }
+
+    let pad_lo = if horiz { sub_pad_top } else { LAY_SUB_PAD_X }
+    let pad_hi = if horiz { LAY_SUB_PAD_BOTTOM } else { LAY_SUB_PAD_X }
+    let max_sub_depth: u32 = 0u32
+    for si in 0..n_subs {
+        if sub_depth[si] > max_sub_depth { max_sub_depth = sub_depth[si] }
+    }
+    let max_sep = std.f32.max(node_spacing, node_spacing * 0.5)
+    let max_extra = if pad_lo > 0.0 { pad_lo * max_sub_depth.to_f32() } else { 0.0f32 }
+
+    let b_has: Vec<bool> = Vec.filled(n_subs, false)
+    let b_lo: Vec<f32> = Vec.filled(n_subs, 0.0f32)
+    let b_hi: Vec<f32> = Vec.filled(n_subs, 0.0f32)
+    let done_right: Vec<bool> = Vec.filled(n_subs, false)
+    let done_b_hi: Vec<f32> = Vec.filled(n_subs, std.f32.NEG_INFINITY)
+    let sub_left_ver: Vec<u64> = Vec.filled(n_subs, 0u64)
+    let sub_left_b_lo: Vec<f32> = Vec.filled(n_subs, std.f32.NEG_INFINITY)
+    let seg_cap: u64 = 1
+    while seg_cap < num_layers { seg_cap <<= 1 }
+    let empty_seg = BandSegNode { tag: std.f32.NEG_INFINITY, mx: std.f32.NEG_INFINITY, stamp: 0 }
+    let seg: Vec<BandSegNode> = Vec.filled(seg_cap * 2, empty_seg)
+    let seg_gen: u64 = 0
+    let rank_ver: Vec<u64> = Vec.filled(num_layers, 1u64)
+    let suf_ver: Vec<u64> = Vec.filled(num_layers, 0u64)
+    let clamp_ver: Vec<u64> = Vec.filled(num_layers, 0u64)
+
+    let vx_ver: u64 = 1u64
+    let prev_iter_ver: u64 = 0u64
+    let prev_d_lo: u64 = 0
+    let prev_d_hi = num_layers
+    let sync_lim = n_subs + 8
+    let passes: u64 = 0
+    let sib_checks: u64 = 0
+
+    for _ in 0..sync_lim {
+        passes += 1
+        let iter_start_ver = vx_ver
+        let cur_d_lo = num_layers
+        let cur_d_hi: u64 = 0
+        let changed = false
+
+        // Because `vx` is monotonically non-decreasing, suffix minima of pre-pass `vx` remain valid
+        // lower bounds for every node to the right throughout this pass.
+        for r in 0..num_layers {
+            if rank_ver[r] == suf_ver[r] { continue }
+            let m = layers[r].len()
+            if m > 0 {
+                let bo = layer_off[r]
+                let cur = vx[layers[r][m - 1]]
+                suf_min_vx[bo + (m - 1)] = cur
+                let k = m - 1
+                while k > 0 {
+                    k -= 1
+                    let v = vx[layers[r][k]]
+                    if std.f32.is_nan(v) || (!std.f32.is_nan(cur) && v < cur) { cur = v }
+                    suf_min_vx[bo + k] = cur
+                }
+            }
+            suf_ver[r] = rank_ver[r]
+        }
+
+        for si in 0..n_subs { b_has[si] = false }
+        for p in 0..sub_v_dst.len() {
+            let vi = sub_v_dst[p].to_u64()
+            if vnodes[vi].sub is .Some(sid) {
+                let si = sid.index()
+                let lo = vx[vi]
+                let hi = vx[vi] + vnodes[vi].along
+                if !b_has[si] || lo < b_lo[si] { b_lo[si] = lo }
+                if !b_has[si] || hi > b_hi[si] { b_hi[si] = hi }
+                b_has[si] = true
+            }
+        }
+        let oi = sub_order.len()
+        while oi > 0 {
+            oi -= 1
+            let si = sub_order[oi]
+            if !b_has[si] { continue }
+            let lo = b_lo[si] - pad_lo
+            let hi_raw = b_hi[si] + pad_hi
+            let min_title_span = if horiz { 0.0f32 } else { sub_title_w[si] + LAY_SUB_PAD_X * 2.0 }
+            let loop_span = if horiz { 0.0f32 } else { sub_loop_extra[si] }
+            let hi = std.f32.max(hi_raw, lo + min_title_span) + loop_span
+            b_lo[si] = lo
+            b_hi[si] = hi
+            if sub_parents[si] is .Some(pid) {
+                let pi = pid.index()
+                if !b_has[pi] || lo < b_lo[pi] { b_lo[pi] = lo }
+                if !b_has[pi] || hi > b_hi[pi] { b_hi[pi] = hi }
+                b_has[pi] = true
+            }
+        }
+
+        // Separate direct sibling subgraphs with overlapping rank spans in post-order (children
+        // before parent, roots last) so each parent's `b_hi` grows by one step before its siblings.
+        let po = sub_order.len() + 1
+        while po > 0 {
+            po -= 1
+            let pi = if po > 0 { sub_order[po - 1] } else { 0 }
+            let oi_s = if po > 0 { sub_enter[pi].to_u64() + 1 } else { 0 }
+            let end_sib = if po > 0 { sub_exit[pi].to_u64() + 1 } else { sub_order.len() }
+            if oi_s >= end_sib { continue }
+            if seg_gen == std.u64.MAX {
+                for node in mut seg { node.stamp = 0 }
+                seg_gen = 0
+            }
+            seg_gen += 1
+            while oi_s < end_sib {
+                let s = sub_order[oi_s]
+                oi_s = sub_exit[s].to_u64() + 1
+                if !b_has[s] { continue }
+                let r_lo = s_min_r[s].to_u64()
+                let r_hi = std.num.min(s_max_r[s].to_u64() + 1, num_layers)
+                if s_has_r[s] && r_lo < r_hi {
+                    let (max_hi, q) = lay_seg_range(mut seg, seg_cap, seg_gen, r_lo, r_hi, .None)
+                    sib_checks += q
+                    let need_lo = max_hi + node_spacing
+                    let sib_push = if b_lo[s] + 0.05 < need_lo { need_lo - b_lo[s] } else { 0.0 }
+                    if sib_push > 0.05 && std.f32.is_finite(sib_push) {
+                        let (e_lo, e_hi) = (sub_enter[s].to_u64(), sub_exit[s].to_u64())
+                        let (m_lo, m_hi) = (sub_v_off[e_lo].to_u64(), sub_v_off[e_hi + 1].to_u64())
+                        let can_move = false
+                        for p in m_lo..m_hi {
+                            let x = vx[sub_v_dst[p].to_u64()]
+                            if !std.f32.is_finite(x) { continue }
+                            can_move = x + sib_push > x
+                            if !can_move { break }
+                        }
+                        if can_move {
+                            vx_ver += 1
+                            for p in m_lo..m_hi {
+                                let vi = sub_v_dst[p].to_u64()
+                                let nx = vx[vi] + sib_push
+                                if !(nx > vx[vi]) { continue }
+                                vx[vi] = nx
+                                let mr = vnodes[vi].rank.to_u64()
+                                if mr >= num_layers { continue }
+                                let (mm, mk) = (layers[mr].len(), pos[vi].to_u64())
+                                if mk < mm && vnodes[vi].cluster_key > 0 {
+                                    let solid = lay_is_solid_vnode(vnodes[vi])
+                                    let msep = if solid { node_spacing } else { node_spacing * 0.5 }
+                                    let end_x = nx + vnodes[vi].along + msep
+                                    lay_bit_max_update(mut bit_max, layer_off[mr], mm, mk, end_x)
+                                }
+                                rank_ver[mr] = vx_ver
+                                if mr < cur_d_lo { cur_d_lo = mr }
+                                if mr + 1 > cur_d_hi { cur_d_hi = mr + 1 }
+                            }
+                            for ep in e_lo..=e_hi {
+                                let d = sub_order[ep]
+                                if !b_has[d] { continue }
+                                b_lo[d] += sib_push
+                                b_hi[d] += sib_push
+                            }
+                            changed = true
+                        }
+                    }
+                    let (_, w) = lay_seg_range(
+                        mut seg, seg_cap, seg_gen, r_lo, r_hi, .Some(b_hi[s]),
+                    )
+                    sib_checks += w
+                }
+                if po > 0 {
+                    let cand = (b_hi[s] + pad_hi) + if horiz { 0.0f32 } else { sub_loop_extra[pi] }
+                    if cand > b_hi[pi] { b_hi[pi] = cand }
+                }
+            }
+        }
+
+        for s in 0..n_subs {
+            if !b_has[s] || !s_has_r[s] { continue }
+            let r_lo = s_min_r[s].to_u64()
+            if r_lo >= num_layers { continue }
+            let r_hi_raw = s_max_r[s].to_u64() + 1
+            let r_hi = if r_hi_raw < num_layers { r_hi_raw } else { num_layers }
+
+            let need_right = !done_right[s] || !(b_hi[s] <= done_b_hi[s])
+            let left_valid = sub_left_ver[s] > 0u64 && b_lo[s] >= sub_left_b_lo[s]
+            if !need_right && left_valid && sub_left_ver[s] >= prev_iter_ver {
+                let d_lo = if cur_d_lo < prev_d_lo { cur_d_lo } else { prev_d_lo }
+                let d_hi = if cur_d_hi > prev_d_hi { cur_d_hi } else { prev_d_hi }
+                if d_lo > r_lo { r_lo = d_lo }
+                if d_hi < r_hi { r_hi = d_hi }
+            }
+
+            let s_enter_key = sub_enter[s] + 1
+            let s_exit_key = sub_exit[s] + 1
+            let max_need = (b_hi[s] + max_sep) + max_extra
+            let left_push: f32 = 0.0
+            if r_lo < r_hi {
+                for r in r_lo..r_hi {
+                    let need_left_r = !left_valid || rank_ver[r] > sub_left_ver[s]
+                    if !need_right && !need_left_r { continue }
+                    let m = layers[r].len()
+                    if m == 0 { continue }
+                    let bo = layer_off[r]
+                    let k_lo: u64 = 0
+                    if need_left_r {
+                        k_lo = lay_lower_bound_ck(layers[r], vnodes, s_enter_key)
+                        if k_lo > 0 {
+                            let max_need_lo = lay_bit_max_query(bit_max, bo, k_lo)
+                            if b_lo[s] + 0.05 < max_need_lo {
+                                let delta = max_need_lo - b_lo[s]
+                                if delta > left_push { left_push = delta }
+                            }
+                        }
+                    }
+                    if need_right {
+                        let k = lay_upper_bound_ck(layers[r], vnodes, k_lo, s_exit_key)
+                        while k < m {
+                            if suf_min_vx[bo + k] + 0.05 >= max_need { break }
+                            let vn = layers[r][k]
+                            let sep = if lay_is_solid_vnode(vnodes[vn]) { node_spacing } else { node_spacing * 0.5 }
+                            let base_need = b_hi[s] + sep
+                            let extra_in: f32 = 0.0
+                            if vnodes[vn].sub is .Some(vs) {
+                                let vsi = vs.index()
+                                if !lay_sub_contains(sub_enter, sub_exit, s, vsi) {
+                                    let vn_depth = sub_depth[vsi]
+                                    if vx[vn] + 0.05 < base_need + pad_lo * vn_depth.to_f32() {
+                                        let vn_lca = lay_sub_lca_depth(.Some(SubgraphId.of(s)), .Some(vs), sub_parents, sub_depth)
+                                        extra_in = pad_lo * (vn_depth - vn_lca).to_f32()
+                                    }
+                                }
+                            }
+                            let need = base_need + extra_in
+                            if vx[vn] + 0.05 < need {
+                                vx[vn] = need
+                                lay_bit_max_update(mut bit_max, bo, m, k, need + vnodes[vn].along + sep)
+                                vx_ver += 1u64
+                                rank_ver[r] = vx_ver
+                                if r < cur_d_lo { cur_d_lo = r }
+                                if r + 1 > cur_d_hi { cur_d_hi = r + 1 }
+                                changed = true
+                            }
+                            k += 1
+                        }
+                    }
+                }
+            }
+            if need_right {
+                done_right[s] = true
+                done_b_hi[s] = b_hi[s]
+            }
+            if left_push > 0.05 {
+                let m_lo = sub_v_off[sub_enter[s].to_u64()].to_u64()
+                let m_hi = sub_v_off[sub_exit[s].to_u64() + 1].to_u64()
+                vx_ver += 1u64
+                for p in m_lo..m_hi {
+                    let vi = sub_v_dst[p].to_u64()
+                    vx[vi] += left_push
+                    let mr = vnodes[vi].rank.to_u64()
+                    if mr < num_layers {
+                        let mm = layers[mr].len()
+                        let mk = pos[vi].to_u64()
+                        if mk < mm && vnodes[vi].cluster_key > 0 {
+                            let msep = if lay_is_solid_vnode(vnodes[vi]) { node_spacing } else { node_spacing * 0.5 }
+                            lay_bit_max_update(mut bit_max, layer_off[mr], mm, mk, vx[vi] + vnodes[vi].along + msep)
+                        }
+                        rank_ver[mr] = vx_ver
+                        if mr < cur_d_lo { cur_d_lo = mr }
+                        if mr + 1 > cur_d_hi { cur_d_hi = mr + 1 }
+                    }
+                }
+                b_lo[s] += left_push
+                b_hi[s] += left_push
+                changed = true
+                sub_left_ver[s] = 0u64
+            } else {
+                sub_left_ver[s] = vx_ver
+                sub_left_b_lo[s] = b_lo[s]
+            }
+        }
+
+        for r in 0..num_layers {
+            if rank_ver[r] == clamp_ver[r] { continue }
+            let m = layers[r].len()
+            let bo = layer_off[r]
+            for k in 1..m {
+                let prev_vn = layers[r][k - 1]
+                let vn = layers[r][k]
+                let min_x = vx[prev_vn] + vnodes[prev_vn].along + gaps[r][k]
+                if vx[vn] < min_x {
+                    vx[vn] = min_x
+                    if vnodes[vn].cluster_key > 0 {
+                        let sep = if lay_is_solid_vnode(vnodes[vn]) { node_spacing } else { node_spacing * 0.5 }
+                        lay_bit_max_update(mut bit_max, bo, m, k, min_x + vnodes[vn].along + sep)
+                    }
+                    vx_ver += 1u64
+                    rank_ver[r] = vx_ver
+                    if r < cur_d_lo { cur_d_lo = r }
+                    if r + 1 > cur_d_hi { cur_d_hi = r + 1 }
+                    changed = true
+                }
+            }
+            clamp_ver[r] = rank_ver[r]
+        }
+
+        prev_d_lo = cur_d_lo
+        prev_d_hi = cur_d_hi
+        prev_iter_ver = iter_start_ver
+        if !changed { break }
+    }
+    (passes, sib_checks)
+}

@@ -1,0 +1,755 @@
+/// std.utf16: the lossless UTF-16 / WTF-8 codec. UTF-16 is the code-unit view Windows and the
+/// JSON/JS world hand around: a BMP scalar is one `u16`, an astral scalar (`>= 0x10000`) a
+/// high/low surrogate pair (RFC 2781). WTF-8 is RFC 3629 widened so a lone surrogate spells its
+/// own 3-byte sequence, which makes the UTF-16 <-> WTF-8 pair total and bijective (Simon Sapin,
+/// "The WTF-8 encoding"): every unit sequence round-trips exactly, surrogates included.
+///
+/// | In | Out | An unpaired surrogate |
+/// |---|---|---|
+/// | `str` (valid UTF-8) | UTF-16 units | cannot occur |
+/// | UTF-16 units | `str` | strict refuses it, lossy writes one U+FFFD |
+/// | UTF-16 units | WTF-8 bytes | kept as its own 3-byte sequence |
+/// | WTF-8 bytes | UTF-16 units | kept as its own code unit |
+///
+/// `std.Malformed.at` names the first offending element: a **UTF-16 code-unit index** in
+/// [[utf16_to_utf8_strict]], and a **byte offset** (bad lead, bad continuation, or non-canonical
+/// low-surrogate lead) in [[wtf8_to_utf16_into]] / [[wtf8_to_utf16]]. A truncated sequence fails
+/// at the input's length, matching `std.bytes.validate_utf8`.
+/// Kept distinct from `std.sys.utf16_*` in `std/sys/pal/win/paths.blood`, which is the lower
+/// Windows PAL layer for NUL-terminated Win32 paths and streaming `pending_hi` console chunks;
+/// that layer calls the surrogate predicates and pair scalar below instead of restating them.
+namespace std.utf16;
+
+priv fn utf16_grow_u8(mut b: buf<u8>, used: u64, new_cap: u64) = @intrinsic("buf_grow_u8");
+priv fn utf16_into_str(move b: buf<u8>, len: u64) -> str = @intrinsic("buf_into_str_unchecked");
+// Copies validated UTF-8 bytes into an owned `str` (inline SSO for len <= 23; never borrows `bytes`).
+priv fn utf16_raw_str(bytes: [u8]) -> str = @intrinsic("str_from_utf8_unchecked");
+priv const ERR_NONE: u64 = std.u64.MAX;
+
+/// Per-lane shuffle extracting four 3-byte UTF-8 triples into `[b0, b1, b2, 0]` `u32` lanes.
+priv const UTF8_3B_IDX: [u8; 32] = [0u8,1u8,2u8,16u8,3u8,4u8,5u8,16u8,6u8,7u8,8u8,16u8,9u8,10u8,11u8,16u8, 0u8,1u8,2u8,16u8,3u8,4u8,5u8,16u8,6u8,7u8,8u8,16u8,9u8,10u8,11u8,16u8];
+/// Per-lane shuffle compacting even bytes of each 128-bit lane into its low 8 bytes.
+priv const PACK16_IDX: [u8; 32] = [0u8,2u8,4u8,6u8,8u8,10u8,12u8,14u8,16u8,16u8,16u8,16u8,16u8,16u8,16u8,16u8, 0u8,2u8,4u8,6u8,8u8,10u8,12u8,14u8,16u8,16u8,16u8,16u8,16u8,16u8,16u8,16u8];
+/// Per-lane shuffles interleaving 8 `[b0, b1]` pairs (`u16`) and 8 `b2` low bytes into 24 UTF-8 bytes.
+priv const BMP3_A01_IDX: [u8; 32] = [0u8,1u8,16u8,2u8,3u8,16u8,4u8,5u8,16u8,6u8,7u8,16u8,8u8,9u8,16u8,10u8, 0u8,1u8,16u8,2u8,3u8,16u8,4u8,5u8,16u8,6u8,7u8,16u8,8u8,9u8,16u8,10u8];
+priv const BMP3_A2_IDX: [u8; 32] = [16u8,16u8,0u8,16u8,16u8,2u8,16u8,16u8,4u8,16u8,16u8,6u8,16u8,16u8,8u8,16u8, 16u8,16u8,0u8,16u8,16u8,2u8,16u8,16u8,4u8,16u8,16u8,6u8,16u8,16u8,8u8,16u8];
+priv const BMP3_B01_IDX: [u8; 32] = [11u8,16u8,12u8,13u8,16u8,14u8,15u8,16u8,16u8,16u8,16u8,16u8,16u8,16u8,16u8,16u8, 11u8,16u8,12u8,13u8,16u8,14u8,15u8,16u8,16u8,16u8,16u8,16u8,16u8,16u8,16u8,16u8];
+priv const BMP3_B2_IDX: [u8; 32] = [16u8,10u8,16u8,16u8,12u8,16u8,16u8,14u8,16u8,16u8,16u8,16u8,16u8,16u8,16u8,16u8, 16u8,10u8,16u8,16u8,12u8,16u8,16u8,14u8,16u8,16u8,16u8,16u8,16u8,16u8,16u8,16u8];
+
+/// Zero-cost SROA-friendly SIMD bitcasts (also valid in the BIR VM for const eval).
+@inline(always) priv fn i16x16_to_u16x16(v: simd<i16, 16>) -> simd<u16, 16> { let t: [u8; 32] = [0u8; 32]; std.simd.i16x16.store(v, mut t, 0u64); std.simd.u16x16.load(t, 0u64) }
+@inline(always) priv fn u16x16_to_u8x32(v: simd<u16, 16>) -> simd<u8, 32> { let t: [u8; 32] = [0u8; 32]; std.simd.u16x16.store(v, mut t, 0u64); std.simd.u8x32.load(t, 0u64) }
+@inline(always) priv fn u16x16_to_u32x8(v: simd<u16, 16>) -> simd<u32, 8> { let t: [u8; 32] = [0u8; 32]; std.simd.u16x16.store(v, mut t, 0u64); std.simd.u32x8.load(t, 0u64) }
+@inline(always) priv fn u8x32_to_u32x8(v: simd<u8, 32>) -> simd<u32, 8> { let t: [u8; 32] = [0u8; 32]; std.simd.u8x32.store(v, mut t, 0u64); std.simd.u32x8.load(t, 0u64) }
+@inline(always) priv fn u32x8_to_u16x16(v: simd<u32, 8>) -> simd<u16, 16> { let t: [u8; 32] = [0u8; 32]; std.simd.u32x8.store(v, mut t, 0u64); std.simd.u16x16.load(t, 0u64) }
+@inline(always) priv fn u8x16_to_u32x4(v: simd<u8, 16>) -> simd<u32, 4> { let t: [u8; 16] = [0u8; 16]; std.simd.u8x16.store(v, mut t, 0u64); std.simd.u32x4.load(t, 0u64) }
+@inline(always) priv fn u8x32_split(v: simd<u8, 32>) -> (simd<u8, 16>, simd<u8, 16>) { let t: [u8; 32] = [0u8; 32]; std.simd.u8x32.store(v, mut t, 0u64); (std.simd.u8x16.load(t, 0u64), std.simd.u8x16.load(t, 16u64)) }
+@inline(always) priv fn widen_ascii16(v: simd<u8, 16>) -> simd<u16, 16> { i16x16_to_u16x16(std.simd.i16x16.widen_u8(v)) }
+
+@inline(always) priv fn u8x16_join_u32x8(lo: simd<u8, 16>, hi: simd<u8, 16>, idx: simd<u8, 32>) -> simd<u32, 8> {
+    let a: simd<u32, 4> = u8x16_to_u32x4(lo); let b: simd<u32, 4> = u8x16_to_u32x4(hi)
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.u32x8.store(std.simd.u32x8.from_array([
+        a.lane(0u64), a.lane(1u64), a.lane(2u64), a.lane(3u64),
+        b.lane(0u64), b.lane(1u64), b.lane(2u64), b.lane(3u64),
+    ]), mut t, 0u64)
+    u8x32_to_u32x8(std.simd.u8x32.swizzle(std.simd.u8x32.load(t, 0u64), idx))
+}
+
+/// Packs 32 ASCII `u16` lanes (`< 128`) into 32 `u8` lanes.
+@inline(always) priv fn pack_ascii32(v0: simd<u16, 16>, v1: simd<u16, 16>) -> simd<u8, 32> {
+    let a: [u16; 16] = std.simd.u16x16.to_array(v0); let b: [u16; 16] = std.simd.u16x16.to_array(v1)
+    std.simd.u8x32.from_array([
+        a[0u64].to_u8(), a[1u64].to_u8(), a[2u64].to_u8(), a[3u64].to_u8(), a[4u64].to_u8(), a[5u64].to_u8(), a[6u64].to_u8(), a[7u64].to_u8(),
+        a[8u64].to_u8(), a[9u64].to_u8(), a[10u64].to_u8(), a[11u64].to_u8(), a[12u64].to_u8(), a[13u64].to_u8(), a[14u64].to_u8(), a[15u64].to_u8(),
+        b[0u64].to_u8(), b[1u64].to_u8(), b[2u64].to_u8(), b[3u64].to_u8(), b[4u64].to_u8(), b[5u64].to_u8(), b[6u64].to_u8(), b[7u64].to_u8(),
+        b[8u64].to_u8(), b[9u64].to_u8(), b[10u64].to_u8(), b[11u64].to_u8(), b[12u64].to_u8(), b[13u64].to_u8(), b[14u64].to_u8(), b[15u64].to_u8(),
+    ])
+}
+
+/// Packs 16 ASCII `u16` lanes (`< 128`) into 16 `u8` lanes (`vpshufb` + `vpermq`, 0 scalar extracts).
+@inline(always) priv fn pack_ascii16(v: simd<u16, 16>) -> simd<u8, 16> {
+    let p: simd<u32, 8> = u8x32_to_u32x8(std.simd.u8x32.swizzle(u16x16_to_u8x32(v), std.simd.u8x32.from_array(PACK16_IDX)))
+    let t: [u8; 16] = [0u8; 16]
+    std.simd.u32x4.store(std.simd.u32x4.from_array([p.lane(0u64), p.lane(1u64), p.lane(4u64), p.lane(5u64)]), mut t, 0u64)
+    std.simd.u8x16.load(t, 0u64)
+}
+
+/// Packs two `u32x8` BMP scalars (`<= 0xFFFF`) into 16 `u16` lanes.
+@inline(always) priv fn pack_u32x8_u16(q0: simd<u32, 8>, q1: simd<u32, 8>) -> simd<u16, 16> {
+    let a: [u32; 8] = std.simd.u32x8.to_array(q0); let b: [u32; 8] = std.simd.u32x8.to_array(q1)
+    std.simd.u16x16.from_array([
+        a[0u64].to_u16(), a[1u64].to_u16(), a[2u64].to_u16(), a[3u64].to_u16(), a[4u64].to_u16(), a[5u64].to_u16(), a[6u64].to_u16(), a[7u64].to_u16(),
+        b[0u64].to_u16(), b[1u64].to_u16(), b[2u64].to_u16(), b[3u64].to_u16(), b[4u64].to_u16(), b[5u64].to_u16(), b[6u64].to_u16(), b[7u64].to_u16(),
+    ])
+}
+
+@cold @overflow(wrap)
+priv fn decode_utf8_2b_run(src: [u8], start: u64, mut dst: [u16], start_w: u64) -> (u64, u64) {
+    let n: u64 = src.len; let cap: u64 = dst.len; let at: u64 = start; let w: u64 = start_w
+    let m2 = std.simd.u16x16.splat(0xC0E0u16); let e2 = std.simd.u16x16.splat(0x80C0u16)
+    let ov_m = std.simd.u16x16.splat(0x00FEu16); let ov_v = std.simd.u16x16.splat(0x00C0u16)
+    let m_lo = std.simd.u16x16.splat(0x001Fu16); let m_hi = std.simd.u16x16.splat(0x003Fu16)
+    let s6 = std.simd.u16x16.splat(6u16); let s8 = std.simd.u16x16.splat(8u16)
+    while at <= n && n - at >= 32u64 && w <= cap && cap - w >= 16u64 {
+        let v: simd<u16, 16> = std.simd.u16x16.load(src, at)
+        if (((v & m2) != e2) | ((v & ov_m) == ov_v)).any() { break }
+        std.simd.u16x16.store_slice(((v & m_lo) << s6) | ((v >> s8) & m_hi), mut dst, w)
+        at = at + 32u64; w = w + 16u64
+    }
+    (at, w)
+}
+
+@cold @overflow(wrap)
+priv fn decode_utf8_3b_run(src: [u8], start: u64, mut dst: [u16], start_w: u64) -> (u64, u64) {
+    let n: u64 = src.len; let cap: u64 = dst.len; let at: u64 = start; let w: u64 = start_w
+    let idx3 = std.simd.u8x32.from_array(UTF8_3B_IDX)
+    let m3 = std.simd.u32x8.splat(0x00C0C0F0u32); let e3 = std.simd.u32x8.splat(0x008080E0u32)
+    let ms = std.simd.u32x8.splat(0x000020FFu32); let eo = std.simd.u32x8.splat(0x000000E0u32); let es = std.simd.u32x8.splat(0x000020EDu32)
+    let f0 = std.simd.u32x8.splat(0x0000000Fu32); let f1 = std.simd.u32x8.splat(0x00003F00u32); let f2 = std.simd.u32x8.splat(0x003F0000u32)
+    let c12 = std.simd.u32x8.splat(12u32); let c2 = std.simd.u32x8.splat(2u32); let c16 = std.simd.u32x8.splat(16u32)
+    while at <= n && n - at >= 52u64 && w <= cap && cap - w >= 16u64 {
+        let p0 = u8x16_join_u32x8(std.simd.u8x16.load(src, at), std.simd.u8x16.load(src, at + 12u64), idx3)
+        let p1 = u8x16_join_u32x8(std.simd.u8x16.load(src, at + 24u64), std.simd.u8x16.load(src, at + 36u64), idx3)
+        let bad0 = ((p0 & m3) != e3) | ((p0 & ms) == eo) | ((p0 & ms) == es)
+        let bad1 = ((p1 & m3) != e3) | ((p1 & ms) == eo) | ((p1 & ms) == es)
+        if (bad0 | bad1).any() { break }
+        let q0 = ((p0 & f0) << c12) | ((p0 & f1) >> c2) | ((p0 & f2) >> c16)
+        let q1 = ((p1 & f0) << c12) | ((p1 & f1) >> c2) | ((p1 & f2) >> c16)
+        std.simd.u16x16.store_slice(pack_u32x8_u16(q0, q1), mut dst, w)
+        at = at + 48u64; w = w + 16u64
+    }
+    (at, w)
+}
+
+@cold @overflow(wrap)
+priv fn decode_utf8_4b_run(src: [u8], start: u64, mut dst: [u16], start_w: u64) -> (u64, u64) {
+    let n: u64 = src.len; let cap: u64 = dst.len; let at: u64 = start; let w: u64 = start_w
+    let m4 = std.simd.u32x8.splat(0xC0C0C0F8u32); let e4 = std.simd.u32x8.splat(0x808080F0u32)
+    let g0 = std.simd.u32x8.splat(0x00000007u32); let g1 = std.simd.u32x8.splat(0x00003F00u32)
+    let g2 = std.simd.u32x8.splat(0x003F0000u32); let g3 = std.simd.u32x8.splat(0x3F000000u32)
+    let sub_base = std.simd.u32x8.splat(0x10000u32); let max_u = std.simd.u32x8.splat(0x100000u32)
+    let d8 = std.simd.u32x8.splat(0xDC00D800u32); let m10 = std.simd.u32x8.splat(0x03FFu32)
+    let c18 = std.simd.u32x8.splat(18u32); let c4 = std.simd.u32x8.splat(4u32)
+    let c10 = std.simd.u32x8.splat(10u32); let c24 = std.simd.u32x8.splat(24u32); let c16 = std.simd.u32x8.splat(16u32)
+    while at <= n && n - at >= 32u64 && w <= cap && cap - w >= 16u64 {
+        let p: simd<u32, 8> = std.simd.u32x8.load(src, at)
+        let cp = ((p & g0) << c18) | ((p & g1) << c4) | ((p & g2) >> c10) | ((p & g3) >> c24)
+        let u = cp - sub_base
+        if (((p & m4) != e4) | (u >= max_u)).any() { break }
+        std.simd.u16x16.store_slice(u32x8_to_u16x16(d8 | (u >> c10) | ((u & m10) << c16)), mut dst, w)
+        at = at + 32u64; w = w + 16u64
+    }
+    (at, w)
+}
+
+/// Decodes `src[start..]` as UTF-8 (`wtf8 == false`) or WTF-8 (`wtf8 == true`) into `dst`
+/// (`dst.len >= 2`), returning `(next_at, written, next_prev_high, err_at)` (`ERR_NONE` if ok).
+@overflow(wrap)
+priv fn decode_utf8_span(src: [u8], start: u64, mut dst: [u16], wtf8: bool, init_prev_high: bool) -> (u64, u64, bool, u64) requires start <= src.len && dst.len >= 2u64 {
+    let n: u64 = src.len; let cap: u64 = dst.len
+    let at: u64 = start; let w: u64 = 0u64
+    let prev_high: bool = init_prev_high
+    let hi8: simd<u8, 16> = std.simd.u8x16.splat(128u8)
+    while at < n && w < cap {
+        let b0: u8 = src[at]
+        if b0 < 128u8 {
+            prev_high = false
+            if n - at >= 16u64 && cap - w >= 16u64 {
+                let vp: simd<u8, 16> = std.simd.u8x16.load(src, at)
+                let mp: u32 = (vp >= hi8).bitmask()
+                std.simd.u16x16.store_slice(widen_ascii16(vp), mut dst, w)
+                if mp != 0u32 {
+                    let adv: u64 = mp.trailing_zeros().to_u64()
+                    at = at + adv; w = w + adv
+                    continue
+                }
+                at = at + 16u64; w = w + 16u64
+                let ascii_ok: bool = true
+                while ascii_ok {
+                    let a0: u64 = at; let w0: u64 = w
+                    if a0 <= src.len && src.len - a0 >= 256u64 && w0 <= dst.len && dst.len - w0 >= 256u64 {
+                        for c: u64 in 0u64..4u64 {
+                            let bi: u64 = a0 + (c << 6u64); let di: u64 = w0 + (c << 6u64)
+                            let v0 = std.simd.u8x16.load(src, bi); let v1 = std.simd.u8x16.load(src, bi + 16u64)
+                            let v2 = std.simd.u8x16.load(src, bi + 32u64); let v3 = std.simd.u8x16.load(src, bi + 48u64)
+                            if (((v0 | v1) | (v2 | v3)) >= hi8).any() { at = bi; w = di; ascii_ok = false; break }
+                            std.simd.u16x16.store_slice(widen_ascii16(v0), mut dst, di); std.simd.u16x16.store_slice(widen_ascii16(v1), mut dst, di + 16u64)
+                            std.simd.u16x16.store_slice(widen_ascii16(v2), mut dst, di + 32u64); std.simd.u16x16.store_slice(widen_ascii16(v3), mut dst, di + 48u64)
+                        }
+                        if ascii_ok { at = a0 + 256u64; w = w0 + 256u64 }
+                    } else { break }
+                }
+                while ascii_ok {
+                    let a0: u64 = at; let w0: u64 = w
+                    if a0 <= src.len && src.len - a0 >= 64u64 && w0 <= dst.len && dst.len - w0 >= 64u64 {
+                        let v0 = std.simd.u8x16.load(src, a0); let v1 = std.simd.u8x16.load(src, a0 + 16u64)
+                        let v2 = std.simd.u8x16.load(src, a0 + 32u64); let v3 = std.simd.u8x16.load(src, a0 + 48u64)
+                        if (((v0 | v1) | (v2 | v3)) >= hi8).any() { break }
+                        std.simd.u16x16.store_slice(widen_ascii16(v0), mut dst, w0); std.simd.u16x16.store_slice(widen_ascii16(v1), mut dst, w0 + 16u64)
+                        std.simd.u16x16.store_slice(widen_ascii16(v2), mut dst, w0 + 32u64); std.simd.u16x16.store_slice(widen_ascii16(v3), mut dst, w0 + 48u64)
+                        at = a0 + 64u64; w = w0 + 64u64
+                    } else { break }
+                }
+                if at <= n && n - at >= 32u64 && w <= cap && cap - w >= 32u64 {
+                    let v0 = std.simd.u8x16.load(src, at); let v1 = std.simd.u8x16.load(src, at + 16u64)
+                    if !((v0 | v1) >= hi8).any() { std.simd.u16x16.store_slice(widen_ascii16(v0), mut dst, w); std.simd.u16x16.store_slice(widen_ascii16(v1), mut dst, w + 16u64); at = at + 32u64; w = w + 32u64 }
+                }
+                continue
+            }
+            while at < n && w < cap {
+                let b: u8 = src[at]
+                if b >= 128u8 { break }
+                dst[w] = b.to_u16()
+                w = w + 1u64; at = at + 1u64
+            }
+            continue
+        }
+        if b0 < 194u8 { return (at, w, prev_high, at) }
+        let avail: u64 = n - at
+        if b0 < 224u8 {
+            if avail >= 32u64 && cap - w >= 16u64 && src[at + 2u64] >= 194u8 && src[at + 2u64] < 224u8 {
+                let (na, nw) = decode_utf8_2b_run(src, at, mut dst, w)
+                if na > at { at = na; w = nw; prev_high = false; continue }
+            }
+            if avail < 2u64 { return (at, w, prev_high, n) }
+            let b1: u8 = src[at + 1u64]
+            if (b1 & 192u8) != 128u8 { return (at, w, prev_high, at + 1u64) }
+            dst[w] = (((b0.to_u32() & 31u32) << 6u32) | (b1.to_u32() & 63u32)).to_u16()
+            w = w + 1u64; at = at + 2u64; prev_high = false
+        } else if b0 < 240u8 {
+            if avail >= 52u64 && cap - w >= 16u64 && src[at + 3u64] >= 224u8 && src[at + 3u64] < 240u8 {
+                let (na, nw) = decode_utf8_3b_run(src, at, mut dst, w)
+                if na > at { at = na; w = nw; prev_high = false; continue }
+            }
+            if avail < 2u64 { return (at, w, prev_high, n) }
+            let b1: u8 = src[at + 1u64]
+            let lo2: u8 = if b0 == 224u8 { 160u8 } else { 128u8 }
+            let hi2: u8 = if !wtf8 && b0 == 237u8 { 159u8 } else { 191u8 }
+            if b1 < lo2 || b1 > hi2 { return (at, w, prev_high, at + 1u64) }
+            if avail < 3u64 { return (at, w, prev_high, n) }
+            let b2: u8 = src[at + 2u64]
+            if (b2 & 192u8) != 128u8 { return (at, w, prev_high, at + 2u64) }
+            let u: u16 = (((b0.to_u32() & 15u32) << 12u32) | ((b1.to_u32() & 63u32) << 6u32) | (b2.to_u32() & 63u32)).to_u16()
+            if wtf8 && prev_high && is_low_surrogate(u) { return (at, w, prev_high, at) }
+            dst[w] = u
+            w = w + 1u64; at = at + 3u64
+            prev_high = wtf8 && is_high_surrogate(u)
+        } else if b0 <= 244u8 {
+            if avail >= 32u64 && cap - w >= 16u64 && src[at + 4u64] >= 240u8 && src[at + 4u64] <= 244u8 {
+                let (na, nw) = decode_utf8_4b_run(src, at, mut dst, w)
+                if na > at { at = na; w = nw; prev_high = false; continue }
+            }
+            if avail < 2u64 { return (at, w, prev_high, n) }
+            let b1: u8 = src[at + 1u64]
+            let lo2: u8 = if b0 == 240u8 { 144u8 } else { 128u8 }
+            let hi2: u8 = if b0 == 244u8 { 143u8 } else { 191u8 }
+            if b1 < lo2 || b1 > hi2 { return (at, w, prev_high, at + 1u64) }
+            if avail < 3u64 { return (at, w, prev_high, n) }
+            let b2: u8 = src[at + 2u64]
+            if (b2 & 192u8) != 128u8 { return (at, w, prev_high, at + 2u64) }
+            if avail < 4u64 { return (at, w, prev_high, n) }
+            let b3: u8 = src[at + 3u64]
+            if (b3 & 192u8) != 128u8 { return (at, w, prev_high, at + 3u64) }
+            if cap - w < 2u64 { break }
+            let u: u32 = (((b0.to_u32() & 7u32) << 18u32) | ((b1.to_u32() & 63u32) << 12u32) | ((b2.to_u32() & 63u32) << 6u32) | (b3.to_u32() & 63u32)) - 0x10000u32
+            dst[w] = (0xD800u32 + (u >> 10u32)).to_u16()
+            dst[w + 1u64] = (0xDC00u32 + (u & 0x3FFu32)).to_u16()
+            w = w + 2u64; at = at + 4u64; prev_high = false
+        } else {
+            return (at, w, prev_high, at)
+        }
+    }
+    (at, w, prev_high, ERR_NONE)
+}
+
+@cold @overflow(wrap)
+priv fn decode_utf8_slow_tail(s: str, start: u64, mut out: Vec<u16>) {
+    let at: u64 = start
+    while at < s.len {
+        let d: std.text.Decoded = s.decode_char(at)
+        let cp: u32 = d.c
+        if cp < 0x10000u32 { out.push(cp.to_u16()) } else {
+            let u: u32 = cp - 0x10000u32
+            out.push((0xD800u32 + (u >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (u & 0x3FFu32)).to_u16())
+        }
+        at = at + d.len
+    }
+}
+
+@cold priv fn decode_bytes_small(src: [u8], saved_len: u64, wtf8: bool, init_ph: bool, mut out: Vec<u16>) -> u64 {
+    let chunk: [u16; 64] = [0u16; 64]; let (_, k, _, err) = decode_utf8_span(src, 0u64, mut chunk, wtf8, init_ph)
+    if err != ERR_NONE { return err }; out.reserve(k); out.items.copy_from_slice(saved_len, chunk[0u64..k], 0u64, k); ERR_NONE
+}
+priv fn decode_bytes_256(src: [u8], saved_len: u64, wtf8: bool, init_ph: bool, mut out: Vec<u16>) -> u64 {
+    let chunk: [u16; 256] = [0u16; 256]; let (_, k, _, err) = decode_utf8_span(src, 0u64, mut chunk, wtf8, init_ph)
+    if err != ERR_NONE { return err }; out.reserve(k); out.items.copy_from_slice(saved_len, chunk[0u64..k], 0u64, k); ERR_NONE
+}
+priv fn decode_bytes_1024(src: [u8], saved_len: u64, wtf8: bool, init_ph: bool, mut out: Vec<u16>) -> u64 {
+    let chunk: [u16; 1024] = [0u16; 1024]; let (_, k, _, err) = decode_utf8_span(src, 0u64, mut chunk, wtf8, init_ph)
+    if err != ERR_NONE { return err }; out.reserve(k); out.items.copy_from_slice(saved_len, chunk[0u64..k], 0u64, k); ERR_NONE
+}
+
+/// Streams `src` through an L1-resident stack buffer into `out` (after reserving `src.len`).
+/// Needed because `buf_grow_u8` keeps `buf<u16>`'s live length unchanged, so `slice_mut` cannot cover spare capacity.
+@overflow(wrap) priv fn decode_bytes_chunked(src: [u8], saved_len: u64, wtf8: bool, init_ph: bool, mut out: Vec<u16>) -> u64 {
+    let chunk: [u16; 2048] = [0u16; 2048]
+    out.reserve(src.len)
+    let at: u64 = 0u64; let pos: u64 = saved_len; let ph: bool = init_ph
+    while at < src.len {
+        let (next_at, k, next_ph, err) = decode_utf8_span(src, at, mut chunk, wtf8, ph)
+        if err != ERR_NONE {
+            out.truncate(saved_len)
+            return err
+        }
+        if k == 0u64 { break }
+        out.items.copy_from_slice(pos, chunk[0u64..k], 0u64, k)
+        pos = pos + k; at = next_at; ph = next_ph
+    }
+    ERR_NONE
+}
+
+@inline @overflow(wrap)
+priv fn decode_bytes_into(src: [u8], saved_len: u64, wtf8: bool, init_ph: bool, mut out: Vec<u16>) -> u64 {
+    let n: u64 = src.len
+    if n < 16u64 {
+        let chunk: [u16; 16] = [0u16; 16]
+        let i: u64 = 0u64
+        while i < n && i < src.len {
+            let b: u8 = src[i]
+            if b >= 128u8 { return decode_bytes_small(src, saved_len, wtf8, init_ph, mut out) }
+            chunk[i] = b.to_u16()
+            i = i + 1u64
+        }
+        out.reserve(n); out.items.copy_from_slice(saved_len, chunk[0u64..n], 0u64, n)
+        return ERR_NONE
+    } else if n <= 64u64 {
+        let chunk: [u16; 64] = [0u16; 64]
+        let hi8: simd<u8, 16> = std.simd.u8x16.splat(128u8)
+        let i: u64 = 0u64
+        while i <= n && n - i >= 16u64 && i <= 48u64 {
+            let v: simd<u8, 16> = std.simd.u8x16.load(src, i)
+            if (v >= hi8).any() { return decode_bytes_small(src, saved_len, wtf8, init_ph, mut out) }
+            std.simd.u16x16.store_slice(widen_ascii16(v), mut chunk, i)
+            i = i + 16u64
+        }
+        if i < n && n <= 64u64 {
+            let vt: simd<u8, 16> = std.simd.u8x16.load(src, n - 16u64)
+            if (vt >= hi8).any() { return decode_bytes_small(src, saved_len, wtf8, init_ph, mut out) }
+            std.simd.u16x16.store_slice(widen_ascii16(vt), mut chunk, n - 16u64)
+        }
+        out.reserve(n); out.items.copy_from_slice(saved_len, chunk[0u64..n], 0u64, n)
+        return ERR_NONE
+    }
+    if n <= 256u64 { return decode_bytes_256(src, saved_len, wtf8, init_ph, mut out) }
+    if n <= 1024u64 { return decode_bytes_1024(src, saved_len, wtf8, init_ph, mut out) }
+    decode_bytes_chunked(src, saved_len, wtf8, init_ph, mut out)
+}
+
+/// Appends the UTF-16 code units of the valid UTF-8 `s` to `out`: one unit per BMP scalar, a
+/// high/low surrogate pair per astral scalar. The units `out` already holds stay put; `s.len`
+/// units are reserved first, which is exact for ASCII and short by the pair count for astral
+/// text, so an ASCII text grows its buffer at most once.
+pub fn utf8_to_utf16_into(s: str, mut out: Vec<u16>) {
+    if s.len == 0u64 { return }
+    let saved: u64 = out.len()
+    let src: [u8] = s
+    if decode_bytes_into(src, saved, false, false, mut out) != ERR_NONE {
+        out.truncate(saved)
+        decode_utf8_slow_tail(s, 0u64, mut out)
+    }
+}
+
+/// The UTF-16 code units of the valid UTF-8 `s`, in a fresh list.
+pub fn utf8_to_utf16(s: str) -> Vec<u16> {
+    let n: u64 = s.len
+    if n == 0u64 { return Vec.new<u16>() }
+    if n > 16_842_752u64 {
+        let out: Vec<u16> = Vec.filled<u16>(n, 0u16)
+        let (written, err): (u64, u64) = {
+            let src: [u8] = s
+            let dst: [u16] = std.buf.slice_mut<u16>(mut out.items, 0u64, n)
+            let (_, w, _, e) = decode_utf8_span(src, 0u64, mut dst, false, false)
+            (w, e)
+        }
+        out.truncate(if err == ERR_NONE { written } else { 0u64 })
+        if err != ERR_NONE { decode_utf8_slow_tail(s, 0u64, mut out) }
+        return out
+    }
+    let out: Vec<u16> = Vec.new<u16>()
+    utf8_to_utf16_into(s, mut out)
+    out
+}
+
+/// Whether `u` is a high surrogate (`0xD800..=0xDBFF`), the first half of a pair.
+@inline
+pub fn std.utf16.is_high_surrogate(u: u16) -> bool { u >= 0xD800 && u <= 0xDBFF }
+
+/// Whether `u` is a low surrogate (`0xDC00..=0xDFFF`), the second half of a pair.
+@inline
+pub fn std.utf16.is_low_surrogate(u: u16) -> bool { u >= 0xDC00 && u <= 0xDFFF }
+
+/// The scalar the pair `hi`/`lo` spells: `0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)`.
+@inline
+pub fn std.utf16.surrogate_scalar(hi: u16, lo: u16) -> u32 {
+    0x10000 + ((hi.to_u32() - 0xD800) << 10) + (lo.to_u32() - 0xDC00)
+}
+
+@inline(always) @overflow(wrap)
+priv fn pair_scalar_wrap(hi: u16, lo: u16) -> u32 {
+    0x10000u32 + ((hi.to_u32() - 0xD800u32) << 10u32) + (lo.to_u32() - 0xDC00u32)
+}
+
+@overflow(trap) priv fn next_utf8_cap(cap: u64, w: u64, need: u64, rem_units: u64) -> u64 {
+    let max_bytes: u64 = if rem_units <= 6_148_914_691_236_517_205u64 { rem_units * 3u64 } else { std.u64.MAX }
+    let eff_need: u64 = if max_bytes < need { max_bytes } else { need }
+    let min_cap: u64 = w + eff_need
+    let max_cap: u64 = if w <= std.u64.MAX - max_bytes { w + max_bytes } else { min_cap }
+    if rem_units <= 32u64 { return max_cap }
+    let doubled: u64 = if cap > 9_223_372_036_854_775_807u64 { min_cap } else { cap * 2u64 }
+    let grow: u64 = if doubled >= min_cap { doubled } else { min_cap }
+    if grow > max_cap { max_cap } else { grow }
+}
+
+/// How `utf16_to_utf8_span` treats an unpaired surrogate: refuse it, write U+FFFD, or keep it as its
+/// raw 3-byte WTF-8 sequence.
+@derive(Copy, Eq)
+priv enum Utf16Mode { Strict, Lossy, Wtf8 }
+
+@cold @overflow(wrap)
+priv fn utf16_enc_2b_run(units: [u16], start_i: u64, mut dst: [u8], start_w: u64) -> (u64, u64) {
+    let n: u64 = units.len; let lim: u64 = dst.len; let i: u64 = start_i; let w: u64 = start_w
+    let hi16 = std.simd.u16x16.splat(128u16); let span2 = std.simd.u16x16.splat(0x0780u16)
+    let hdr2 = std.simd.u16x16.splat(0x80C0u16); let m6 = std.simd.u16x16.splat(0x003Fu16)
+    let s6 = std.simd.u16x16.splat(6u16); let s8 = std.simd.u16x16.splat(8u16)
+    while i <= n && n - i >= 16u64 && w <= lim && lim - w >= 32u64 {
+        let v: simd<u16, 16> = std.simd.u16x16.load_slice(units, i)
+        if ((v - hi16) >= span2).any() { break }
+        std.simd.u16x16.store(hdr2 | (v >> s6) | ((v & m6) << s8), mut dst, w)
+        i = i + 16u64; w = w + 32u64
+    }
+    (i, w)
+}
+
+@cold @overflow(wrap)
+priv fn utf16_enc_3b_run(units: [u16], start_i: u64, mut dst: [u8], start_w: u64) -> (u64, u64) {
+    let n: u64 = units.len; let lim: u64 = dst.len; let i: u64 = start_i; let w: u64 = start_w
+    let lo3 = std.simd.u16x16.splat(0x0800u16); let sur_m = std.simd.u16x16.splat(0xF800u16); let sur_v = std.simd.u16x16.splat(0xD800u16)
+    let h01 = std.simd.u16x16.splat(0x80E0u16); let h2 = std.simd.u16x16.splat(0x0080u16)
+    let mm = std.simd.u16x16.splat(0x0FC0u16); let m6 = std.simd.u16x16.splat(0x003Fu16)
+    let s12 = std.simd.u16x16.splat(12u16); let s2 = std.simd.u16x16.splat(2u16)
+    let a01 = std.simd.u8x32.from_array(BMP3_A01_IDX); let a2 = std.simd.u8x32.from_array(BMP3_A2_IDX)
+    let b01 = std.simd.u8x32.from_array(BMP3_B01_IDX); let b2 = std.simd.u8x32.from_array(BMP3_B2_IDX)
+    while i <= n && n - i >= 16u64 && w <= lim && lim - w >= 56u64 {
+        let v: simd<u16, 16> = std.simd.u16x16.load_slice(units, i)
+        if ((v < lo3) | ((v & sur_m) == sur_v)).any() { break }
+        let p01 = u16x16_to_u8x32(h01 | (v >> s12) | ((v & mm) << s2))
+        let p2 = u16x16_to_u8x32(h2 | (v & m6))
+        let (oa0, oa1) = u8x32_split(std.simd.u8x32.swizzle(p01, a01) | std.simd.u8x32.swizzle(p2, a2))
+        let (ob0, ob1) = u8x32_split(std.simd.u8x32.swizzle(p01, b01) | std.simd.u8x32.swizzle(p2, b2))
+        std.simd.u8x16.store(oa0, mut dst, w); std.simd.u8x16.store(ob0, mut dst, w + 16u64)
+        std.simd.u8x16.store(oa1, mut dst, w + 24u64); std.simd.u8x16.store(ob1, mut dst, w + 40u64)
+        i = i + 16u64; w = w + 48u64
+    }
+    (i, w)
+}
+
+@cold @overflow(wrap)
+priv fn utf16_enc_4b_run(units: [u16], start_i: u64, mut dst: [u8], start_w: u64) -> (u64, u64) {
+    let n: u64 = units.len; let lim: u64 = dst.len; let i: u64 = start_i; let w: u64 = start_w
+    let pm = std.simd.u32x8.splat(0xFC00FC00u32); let pe = std.simd.u32x8.splat(0xDC00D800u32)
+    let m10 = std.simd.u32x8.splat(0x03FFu32); let base4 = std.simd.u32x8.splat(0x10000u32)
+    let hdr4 = std.simd.u32x8.splat(0x808080F0u32); let k1 = std.simd.u32x8.splat(0x3F000u32)
+    let k2 = std.simd.u32x8.splat(0x00FC0u32); let k3 = std.simd.u32x8.splat(0x0003Fu32)
+    let s10 = std.simd.u32x8.splat(10u32); let s16 = std.simd.u32x8.splat(16u32)
+    let s18 = std.simd.u32x8.splat(18u32); let s4 = std.simd.u32x8.splat(4u32); let s24 = std.simd.u32x8.splat(24u32)
+    while i <= n && n - i >= 16u64 && w <= lim && lim - w >= 32u64 {
+        let pv = u16x16_to_u32x8(std.simd.u16x16.load_slice(units, i))
+        if ((pv & pm) != pe).any() { break }
+        let cp = base4 + ((pv & m10) << s10) + ((pv >> s16) & m10)
+        std.simd.u32x8.store(hdr4 | (cp >> s18) | ((cp & k1) >> s4) | ((cp & k2) << s10) | ((cp & k3) << s24), mut dst, w)
+        i = i + 16u64; w = w + 32u64
+    }
+    (i, w)
+}
+
+/// Decodes `units[start_i..]` into `dst[start_w..]`, returning `(next_i, next_w, need_grow)`.
+@overflow(wrap)
+priv fn utf16_to_utf8_span(units: [u16], start_i: u64, mut dst: [u8], start_w: u64, mode: Utf16Mode) -> (u64, u64, u64) fails { std.Malformed } requires start_i <= units.len && start_w <= dst.len {
+    let n: u64 = units.len; let lim: u64 = dst.len
+    let i: u64 = start_i; let w: u64 = start_w
+    let hi16: simd<u16, 16> = std.simd.u16x16.splat(128u16)
+    while i < n {
+        let u: u16 = units[i]
+        if u < 128u16 {
+            if n - i >= 16u64 && w <= lim && lim - w >= 16u64 {
+                let vp: simd<u16, 16> = std.simd.u16x16.load_slice(units, i)
+                let mp: u32 = (vp >= hi16).bitmask()
+                std.simd.u8x16.store(pack_ascii16(vp), mut dst, w)
+                if mp != 0u32 {
+                    let adv: u64 = mp.trailing_zeros().to_u64()
+                    i = i + adv; w = w + adv
+                    continue
+                }
+                i = i + 16u64; w = w + 16u64
+                let ascii_ok: bool = true
+                while ascii_ok {
+                    let i0: u64 = i; let w0: u64 = w
+                    if i0 <= units.len && units.len - i0 >= 256u64 && w0 <= dst.len && dst.len - w0 >= 256u64 {
+                        for c: u64 in 0u64..4u64 {
+                            let bi: u64 = i0 + (c << 6u64); let di: u64 = w0 + (c << 6u64)
+                            let v0 = std.simd.u16x16.load_slice(units, bi); let v1 = std.simd.u16x16.load_slice(units, bi + 16u64)
+                            let v2 = std.simd.u16x16.load_slice(units, bi + 32u64); let v3 = std.simd.u16x16.load_slice(units, bi + 48u64)
+                            if (((v0 | v1) | (v2 | v3)) >= hi16).any() { i = bi; w = di; ascii_ok = false; break }
+                            std.simd.u8x32.store(pack_ascii32(v0, v1), mut dst, di); std.simd.u8x32.store(pack_ascii32(v2, v3), mut dst, di + 32u64)
+                        }
+                        if ascii_ok { i = i0 + 256u64; w = w0 + 256u64 }
+                    } else { break }
+                }
+                while ascii_ok {
+                    let i0: u64 = i; let w0: u64 = w
+                    if i0 <= units.len && units.len - i0 >= 64u64 && w0 <= dst.len && dst.len - w0 >= 64u64 {
+                        let v0 = std.simd.u16x16.load_slice(units, i0); let v1 = std.simd.u16x16.load_slice(units, i0 + 16u64)
+                        let v2 = std.simd.u16x16.load_slice(units, i0 + 32u64); let v3 = std.simd.u16x16.load_slice(units, i0 + 48u64)
+                        if (((v0 | v1) | (v2 | v3)) >= hi16).any() { break }
+                        std.simd.u8x32.store(pack_ascii32(v0, v1), mut dst, w0); std.simd.u8x32.store(pack_ascii32(v2, v3), mut dst, w0 + 32u64)
+                        i = i0 + 64u64; w = w0 + 64u64
+                    } else { break }
+                }
+                if i <= n && n - i >= 32u64 && w <= lim && lim - w >= 32u64 {
+                    let v0 = std.simd.u16x16.load_slice(units, i); let v1 = std.simd.u16x16.load_slice(units, i + 16u64)
+                    if !((v0 | v1) >= hi16).any() { std.simd.u8x32.store(pack_ascii32(v0, v1), mut dst, w); i = i + 32u64; w = w + 32u64 }
+                }
+                continue
+            }
+            while i < n && w < lim {
+                let u0: u16 = units[i]
+                if u0 >= 128u16 { break }
+                dst[w] = u0.to_u8()
+                w = w + 1u64; i = i + 1u64
+            }
+            if i < n && w >= lim { return (i, w, 16u64) }
+            continue
+        }
+        if u < 0x800u16 {
+            if n - i >= 16u64 && w <= lim && lim - w >= 32u64 && units[i + 1u64] >= 128u16 && units[i + 1u64] < 0x800u16 {
+                let (ni, nw) = utf16_enc_2b_run(units, i, mut dst, w)
+                if ni > i { i = ni; w = nw; continue }
+            }
+            if w > lim || lim - w < 2u64 { return (i, w, 32u64) }
+            std.bytes.store_u16_le_slice(mut dst, w, 0x80C0u16 | (u >> 6u16) | ((u & 0x3Fu16) << 8u16))
+            w = w + 2u64; i = i + 1u64
+        } else if (u & 0xF800u16) != 0xD800u16 {
+            if n - i >= 16u64 && w <= lim && lim - w >= 56u64 {
+                let u1: u16 = units[i + 1u64]
+                if u1 >= 0x800u16 && (u1 & 0xF800u16) != 0xD800u16 {
+                    let (ni, nw) = utf16_enc_3b_run(units, i, mut dst, w)
+                    if ni > i { i = ni; w = nw; continue }
+                }
+            }
+            if w > lim || lim - w < 3u64 { return (i, w, 56u64) }
+            let cp: u32 = u.to_u32()
+            std.bytes.store_u16_le_slice(mut dst, w, (0x80E0u32 | (cp >> 12u32) | ((cp & 0x0FC0u32) << 2u32)).to_u16())
+            dst[w + 2u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+            w = w + 3u64; i = i + 1u64
+        } else if is_high_surrogate(u) && n - i >= 2u64 && is_low_surrogate(units[i + 1u64]) {
+            if n - i >= 16u64 && w <= lim && lim - w >= 32u64 && is_high_surrogate(units[i + 2u64]) {
+                let (ni, nw) = utf16_enc_4b_run(units, i, mut dst, w)
+                if ni > i { i = ni; w = nw; continue }
+            }
+            if w > lim || lim - w < 4u64 { return (i, w, 32u64) }
+            let cp: u32 = pair_scalar_wrap(u, units[i + 1u64])
+            std.bytes.store_u32_le_slice(mut dst, w, 0x808080F0u32 | (cp >> 18u32) | ((cp & 0x3F000u32) >> 4u32) | ((cp & 0x00FC0u32) << 10u32) | ((cp & 0x0003Fu32) << 24u32))
+            w = w + 4u64; i = i + 2u64
+        } else if mode == Utf16Mode.Strict {
+            fail std.Malformed { at: i }
+        } else if w > lim || lim - w < 3u64 {
+            return (i, w, 16u64)
+        } else if mode == Utf16Mode.Wtf8 {
+            let cp: u32 = u.to_u32()
+            std.bytes.store_u16_le_slice(mut dst, w, (0x80E0u32 | (cp >> 12u32) | ((cp & 0x0FC0u32) << 2u32)).to_u16())
+            dst[w + 2u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+            w = w + 3u64; i = i + 1u64
+        } else {
+            std.bytes.store_u16_le_slice(mut dst, w, 0xBFEFu16)
+            dst[w + 2u64] = 0xBDu8
+            w = w + 3u64; i = i + 1u64
+        }
+    }
+    (i, w, 0u64)
+}
+
+@cold priv fn utf16_to_utf8_short_slow(units: [u16], mode: Utf16Mode) -> str fails { std.Malformed } requires units.len <= 23u64 {
+    let wide: [u8; 72] = [0u8; 72]
+    let (_, w, _) = utf16_to_utf8_span(units, 0u64, mut wide, 0u64, mode)?
+    utf16_raw_str(wide[0u64..w])
+}
+
+@overflow(wrap)
+priv fn utf16_to_utf8_core(units: [u16], strict: bool) -> str fails { std.Malformed } {
+    let n: u64 = units.len
+    if n == 0u64 { return "" }
+    let mode: Utf16Mode = if strict { Utf16Mode.Strict } else { Utf16Mode.Lossy }
+    if n <= 23u64 {
+        let tmp: [u8; 24] = [0u8; 24]
+        if n >= 16u64 {
+            let v0 = std.simd.u16x16.load_slice(units, 0u64)
+            let v1 = std.simd.u16x16.load_slice(units, n - 16u64)
+            if ((v0 | v1) >= std.simd.u16x16.splat(128u16)).any() { return utf16_to_utf8_short_slow(units, mode)? }
+            std.simd.u8x16.store(pack_ascii16(v0), mut tmp, 0u64)
+            std.simd.u8x16.store(pack_ascii16(v1), mut tmp, n - 16u64)
+            return utf16_raw_str(tmp[0u64..n])
+        }
+        let i: u64 = 0u64
+        while i < n && i < units.len {
+            let u: u16 = units[i]
+            if u >= 128u16 { return utf16_to_utf8_short_slow(units, mode)? }
+            tmp[i] = u.to_u8()
+            i = i + 1u64
+        }
+        return utf16_raw_str(tmp[0u64..n])
+    }
+    let b: buf<u8> = std.buf.new<u8>()
+    let cap: u64 = n
+    utf16_grow_u8(mut b, 0u64, cap)
+    if n <= 64u64 && n <= units.len {
+        let ok: bool = {
+            let dst: [u8] = std.buf.slice_u8_mut(mut b, 0u64, cap)
+            if dst.len >= n && n >= 32u64 {
+                let v0 = std.simd.u16x16.load_slice(units, 0u64); let v1 = std.simd.u16x16.load_slice(units, 16u64)
+                let v2 = std.simd.u16x16.load_slice(units, n - 32u64); let v3 = std.simd.u16x16.load_slice(units, n - 16u64)
+                if !(((v0 | v1) | (v2 | v3)) >= std.simd.u16x16.splat(128u16)).any() {
+                    std.simd.u8x32.store(pack_ascii32(v0, v1), mut dst, 0u64); std.simd.u8x32.store(pack_ascii32(v2, v3), mut dst, n - 32u64)
+                    true
+                } else { false }
+            } else if dst.len >= n {
+                let v0 = std.simd.u16x16.load_slice(units, 0u64); let v1 = std.simd.u16x16.load_slice(units, n - 16u64)
+                if !((v0 | v1) >= std.simd.u16x16.splat(128u16)).any() {
+                    std.simd.u8x16.store(pack_ascii16(v0), mut dst, 0u64); std.simd.u8x16.store(pack_ascii16(v1), mut dst, n - 16u64)
+                    true
+                } else { false }
+            } else { false }
+        }
+        if ok { return utf16_into_str(move b, n) }
+    }
+    let i: u64 = 0u64; let w: u64 = 0u64
+    while i < n {
+        let (next_i, next_w, need_grow) = {
+            let dst: [u8] = std.buf.slice_u8_mut(mut b, 0u64, cap)
+            utf16_to_utf8_span(units, i, mut dst, w, mode)?
+        }
+        i = next_i; w = next_w
+        if need_grow > 0u64 {
+            cap = next_utf8_cap(cap, w, need_grow, n - i)
+            utf16_grow_u8(mut b, w, cap)
+        }
+    }
+    utf16_into_str(move b, w)
+}
+
+/// Decodes `units` as strict UTF-16 into valid UTF-8. A surrogate pair becomes its 4-byte
+/// sequence; a lone high surrogate (last, or followed by anything but a low one) and a lone low
+/// surrogate are refused, `Malformed { at }` naming the offending **code-unit** index.
+pub fn utf16_to_utf8_strict(units: [u16]) -> str fails { std.Malformed } {
+    utf16_to_utf8_core(units, true)?
+}
+
+/// Total UTF-16 to UTF-8: a valid surrogate pair becomes its 4-byte sequence and every unpaired
+/// surrogate code unit becomes exactly one U+FFFD (`EF BF BD`), never one per byte and never
+/// three. The result is valid UTF-8 by construction.
+pub fn utf16_to_utf8_lossy(units: [u16]) -> str {
+    utf16_to_utf8_core(units, false) ?? ""
+}
+
+/// The scalar a 3-byte sequence's lead and two continuation bytes spell:
+/// `((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)`.
+@inline
+fn wtf8_3byte_scalar(b0: u8, b1: u8, b2: u8) -> u32 {
+    ((b0.to_u32() & 0x0F) << 12) | ((b1.to_u32() & 0x3F) << 6) | (b2.to_u32() & 0x3F)
+}
+
+@overflow(trap) priv fn utf16_to_wtf8_append(units: [u16], start: u64, mut out: Vec<u8>) requires start <= units.len {
+    let n: u64 = units.len; let rem: u64 = n - start
+    if rem == 0u64 { return }
+    let used: u64 = out.len(); let cap: u64 = used + rem
+    utf16_grow_u8(mut out.items, used, cap)
+    let i: u64 = start; let w: u64 = used
+    if rem <= 15u64 {
+        let dst: [u8] = std.buf.slice_u8_mut(mut out.items, 0u64, cap)
+        while i < n && w < dst.len {
+            let u: u16 = units[i]
+            if u >= 128u16 { break }
+            dst[w] = u.to_u8()
+            i = i + 1u64; w = w + 1u64
+        }
+        if i == n { out.items.truncate(w); return }
+    }
+    while i < n {
+        let (next_i, next_w, need_grow) = {
+            let dst: [u8] = std.buf.slice_u8_mut(mut out.items, 0u64, cap)
+            utf16_to_utf8_span(units, i, mut dst, w, Utf16Mode.Wtf8) ?? (i, w, 0u64)
+        }
+        i = next_i; w = next_w
+        if need_grow > 0u64 {
+            cap = next_utf8_cap(cap, w, need_grow, n - i)
+            utf16_grow_u8(mut out.items, w, cap)
+        }
+    }
+    out.items.truncate(w)
+}
+
+/// Appends the WTF-8 bytes of `units` to `out`: the total, lossless encoder. A surrogate pair
+/// becomes one 4-byte sequence and advances two units; any other unit -- including a lone high or
+/// low surrogate -- becomes its own 1, 2 or 3-byte sequence, written as raw bytes so a surrogate
+/// keeps its code unit instead of collapsing to U+FFFD. Per WTF-8 §6 (concatenation), if `out`
+/// ends with a 3-byte high surrogate and `units[0]` is a low surrogate, the trailing 3 bytes are
+/// replaced with the merged 4-byte supplementary scalar so chunked calls stay canonical.
+/// `units.len` bytes are reserved first, which is exact for ASCII and never over-allocates 3x.
+pub fn utf16_to_wtf8_into(units: [u16], mut out: Vec<u8>) {
+    if units.len == 0u64 { return }
+    let start: u64 = 0u64
+    if is_low_surrogate(units[0u64]) {
+        let n: u64 = out.len()
+        if n >= 3u64 {
+            let b0: u8 = out[n - 3u64]; let b1: u8 = out[n - 2u64]; let b2: u8 = out[n - 1u64]
+            if b0 == 0xEDu8 && b1 >= 0xA0u8 && b1 <= 0xAFu8 && b2 >= 0x80u8 && b2 <= 0xBFu8 {
+                let cp: u32 = surrogate_scalar(wtf8_3byte_scalar(b0, b1, b2).to_u16(), units[0u64])
+                out.truncate(n - 3u64)
+                out.push_bytes([0xF0u8 | ((cp >> 18u32) & 7u32).to_u8(), 0x80u8 | ((cp >> 12u32) & 63u32).to_u8(), 0x80u8 | ((cp >> 6u32) & 63u32).to_u8(), 0x80u8 | (cp & 63u32).to_u8()])
+                start = 1u64
+            }
+        }
+    }
+    utf16_to_wtf8_append(units, start, mut out)
+}
+
+/// The WTF-8 encoding of `units`, in a fresh byte list.
+pub fn utf16_to_wtf8(units: [u16]) -> Vec<u8> {
+    if units.len == 0u64 { return Vec.new<u8>() }
+    let out: Vec<u8> = Vec.new<u8>()
+    utf16_to_wtf8_append(units, 0u64, mut out)
+    out
+}
+
+/// Decodes well-formed WTF-8 `bytes` into code units appended to `out`. A refusal restores `out`
+/// to its entry length, so a caller's buffer never keeps a partial decode, and `at` is the first
+/// offending byte offset (a cut-off sequence fails at `bytes.len`). Also checks the trailing unit
+/// already in `out` so chunked calls refuse a 3-byte low surrogate appended directly after a
+/// 3-byte high surrogate. Lossless: `wtf8_to_utf16(utf16_to_wtf8(u))` gives back `u` for every
+/// unit sequence.
+pub fn wtf8_to_utf16_into(bytes: [u8], mut out: Vec<u16>) fails { std.Malformed } {
+    if bytes.len == 0u64 { return }
+    let saved_len: u64 = out.len()
+    let prev_high: bool = saved_len > 0u64 && is_high_surrogate(out[saved_len - 1u64])
+    let err: u64 = decode_bytes_into(bytes, saved_len, true, prev_high, mut out)
+    if err != ERR_NONE { fail std.Malformed { at: err } }
+}
+
+/// The code units of the well-formed WTF-8 `bytes`, in a fresh list.
+pub fn wtf8_to_utf16(bytes: [u8]) -> Vec<u16> fails { std.Malformed } {
+    if bytes.len == 0u64 { return Vec.new<u16>() }
+    let out: Vec<u16> = Vec.new<u16>()
+    wtf8_to_utf16_into(bytes, mut out)?
+    out
+}

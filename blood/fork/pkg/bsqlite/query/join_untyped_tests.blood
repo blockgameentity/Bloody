@@ -1,0 +1,144 @@
+namespace bsqlite
+
+test "untyped join: grouped maxima stay below the join step limit" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/groups.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE events(at INTEGER PRIMARY KEY, stamp INTEGER); INSERT INTO events VALUES(1, 1);")?
+        let count: u64 = 1
+        for _ in 0..13 {
+            let _ = db.exec("INSERT INTO events(stamp) SELECT stamp + $count FROM events;")?
+            count *= 2
+        }
+        // Each nested loop would visit 4,096 × 8,192 pairs, over the 25M step limit.
+        let groups = "(SELECT max(stamp) AS last FROM events GROUP BY (stamp-1)/2)"
+        let rows = db.query("SELECT count(*) FROM events e JOIN $groups g ON e.stamp=g.last")?
+        assert rows.outcome.plan is .HashJoin
+        assert rows.rows[0].vals[0] is .Int(n) && n == 4096
+        assert mc_rows(mut db, "SELECT count(*) FROM $groups g JOIN events e ON e.at=g.last")? == "4096\n"
+        let _ = db.exec("CREATE TABLE saved(last); INSERT INTO saved SELECT max(stamp) FROM events GROUP BY (stamp-1)/2;")?
+        let saved = db.query("SELECT count(*) FROM saved JOIN events e ON e.stamp=saved.last")?
+        assert saved.outcome.plan is .HashJoin
+        assert saved.rows[0].vals[0] is .Int(n) && n == 4096
+    }
+}
+
+test "untyped join: storage classes, affinity and collations match SQLite" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let db = Database.open_writer("/affinity.db", "")?
+        defer Database.close(move db)
+        let setup = """
+            CREATE TABLE u(k);
+            INSERT INTO u VALUES(1),(1.0),('1'),('01'),(x'31'),(NULL),('a'),('A'),('a '),(1.5);
+            CREATE TABLE n(k INTEGER);
+            INSERT INTO n VALUES(1),(1.5),('a'),(x'31'),(NULL);
+            CREATE TABLE t(k TEXT);
+            INSERT INTO t VALUES('1'),('1.0'),('01'),('a'),(x'31'),(NULL);
+            """
+        let _ = db.exec(setup)?
+        let grouped = "(SELECT rowid AS i, max(k) AS k FROM u GROUP BY rowid)"
+        let stock = b8_has_stock()
+        for (from, predicate) in [
+            ("u.rowid,m.i FROM u JOIN $grouped m", "u.k=m.k"),
+            ("a.i,m.i FROM $grouped a JOIN $grouped m", "a.k=m.k COLLATE BINARY"),
+            ("a.i,m.i FROM $grouped a JOIN $grouped m", "a.k=m.k COLLATE NOCASE"),
+            ("u.rowid,m.i FROM u JOIN $grouped m", "m.k=u.k COLLATE RTRIM"),
+            ("n.rowid,u.rowid FROM n CROSS JOIN u", "n.k=u.k"),
+            ("n.rowid,m.i FROM $grouped m JOIN n", "n.k=m.k"),
+            ("t.rowid,u.rowid FROM t JOIN u", "u.k=t.k"),
+            ("t.rowid,m.i FROM t JOIN $grouped m", "t.k=m.k"),
+            ("m.i,t.rowid FROM (SELECT rowid AS i,k/1 AS k FROM n) m JOIN t", "t.k=m.k"),
+            ("t.rowid,coalesce(m.i,0) FROM t LEFT JOIN (SELECT rowid AS i,k/1 AS k FROM n WHERE rowid=1) m", "t.k=m.k AND t.rowid=m.i"),
+            ("n.rowid,m.i FROM n JOIN (SELECT rowid AS i,avg(k) AS k FROM u GROUP BY rowid) m", "m.k=n.k"),
+            ("n.rowid,coalesce(m.i,0) FROM n LEFT JOIN $grouped m", "m.k=n.k AND m.i>1"),
+        ] {
+            let sql = "SELECT $from ON $predicate ORDER BY 1,2"
+            assert db.query(sql)?.outcome.plan is .HashJoin
+            let got = mc_rows(mut db, sql)?
+            // OR forces the scalar comparison even when sqlite3 is unavailable.
+            assert got == mc_rows(mut db, "SELECT $from ON ($predicate OR 0) ORDER BY 1,2")?
+            if stock { assert got == b8_stock(":memory:", "$setup $sql")? }
+        }
+    }
+}
+
+test "untyped join: derived TEXT values compare numerically through views" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let db = Database.open_writer("/views.db", "")?
+        defer Database.close(move db)
+        let scalar = "SELECT (SELECT 1 UNION ALL SELECT k FROM t) AS k"
+        let setup = "CREATE TABLE t(k TEXT); CREATE VIEW v AS $scalar;"
+        let _ = db.exec(setup)?
+        let aggregate = "(SELECT max(1.0) AS k)"
+        let stock = b8_has_stock()
+        for sql in [
+            "SELECT count(*) FROM v CROSS JOIN $aggregate b ON v.k=b.k",
+            "SELECT count(a.k) FROM ($scalar) a JOIN $aggregate b ON a.k=b.k",
+            "SELECT count(a.k) FROM $aggregate b LEFT JOIN ($scalar) a ON a.k=b.k",
+        ] {
+            let got = mc_rows(mut db, sql)?
+            assert got == "1\n"
+            assert !(db.query(sql)?.outcome.plan is .HashJoin)
+            if stock { assert got == b8_stock(":memory:", "$setup $sql")? }
+        }
+    }
+}
+
+test "untyped join: USING matches signed zeros and distinguishes large integers" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let db = Database.open_writer("/numbers.db", "")?
+        defer Database.close(move db)
+        let setup = """
+            CREATE TABLE a(k);
+            INSERT INTO a VALUES(-0.0),(9007199254740993),(9223372036854775807);
+            CREATE TABLE b(k);
+            INSERT INTO b VALUES(0.0),(9007199254740992.0),(9223372036854775806),
+                                (9007199254740993),(9223372036854775807);
+            """
+        let _ = db.exec(setup)?
+        let sql = "SELECT a.rowid,b.rowid FROM a JOIN b USING(k) ORDER BY 1,2"
+        assert db.query(sql)?.outcome.plan is .HashJoin
+        let got = mc_rows(mut db, sql)?
+        assert got == "1\t1\n2\t4\n3\t5\n"
+        if b8_has_stock() { assert got == b8_stock(":memory:", "$setup $sql")? }
+    }
+}
+
+test "untyped join: index probes respect the comparison affinity" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/indexed.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE n(k INTEGER); INSERT INTO n VALUES(1); CREATE TABLE u(k); INSERT INTO u VALUES(1),(1.0),('01'),('1'),(x'31');")?
+        for _ in 0..4 { let _ = db.exec("INSERT INTO u SELECT NULL FROM u")? }
+        let _ = db.exec("CREATE TABLE t(k TEXT); INSERT INTO t SELECT k FROM u; CREATE INDEX by_text ON t(k); CREATE INDEX by_key ON u(k);")?
+        for table in ["u", "t"] {
+            let rows = db.query("SELECT count(*) FROM n CROSS JOIN $table b ON n.k=b.k")?
+            assert rows.outcome.plan is .HashJoin
+            assert rows.rows[0].vals[0] is .Int(n) && n == 4
+        }
+        let _ = db.exec("CREATE TABLE ids(id INTEGER PRIMARY KEY); INSERT INTO ids SELECT rowid FROM u;")?
+        assert mc_rows(mut db, "SELECT count(*) FROM u CROSS JOIN ids ON u.k=ids.id")? == "4\n"
+        let direct = "SELECT t.rowid FROM u CROSS JOIN t ON t.k=u.k WHERE u.rowid=1"
+        mc_check_cached_probe(mut db, direct, 1, 1, false, "")?
+        let derived = "SELECT t.rowid FROM (SELECT max(k) AS k FROM u WHERE rowid=1) m CROSS JOIN t ON t.k=m.k ORDER BY 1"
+        assert !(db.query(derived)?.outcome.plan is .HashJoin)
+        assert mc_rows(mut db, derived)? == "1\n4\n"
+    }
+}
+
+test "untyped join: text conversion respects the composite key budget" {
+    let k = JoinKey { left: 0, right: 0, coll: .Binary, mode: .Text, matched: expr_id(0), can_strip: false }
+    let buf = Buf { row: b"", lits: b"", agg: b"" }
+    let key = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.new()
+    let cases: [(Val, u64); 2] = [(.Int(42), 11), (.Real(1.5), 12)]
+    for (v, size) in cases {
+        let start = key.len()
+        assert (try append_join_bytes_capped(k, v, buf, start + size - 1, mut scratch, mut key)) is .Err(.ResourceLimit)
+        assert scratch.len() == 0
+        assert key.len() == start
+        append_join_bytes_capped(k, v, buf, start + size, mut scratch, mut key)?
+        assert scratch.len() == 0
+        assert key.len() == start + size
+    }
+}

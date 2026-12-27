@@ -1,0 +1,270 @@
+namespace bsqlite
+
+// Frozen public consumer tests, kept verbatim with the same-file helpers they
+// (or another public file) use.
+
+// Construct an independent WalIndexHdr from the last frame on disk.
+// The uncommitted/next commit tail is appended after taking this copy.
+priv fn test_index(wal: [u8]) -> Vec<u8> fails { Error } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(3007000)
+    b.push_u32_le(0)
+    b.push_u32_le(7)
+    b.push_byte(1)
+    b.push_byte(0)
+    if wal.len == 0 {
+        b.resize(40, 0)
+    } else {
+        let ps: u64 = be32(wal, 8)?.to_u64()
+        let tail: u64 = wal.len - ps - 24
+        b.push_u16_le(ps.to_u16())
+        b.push_u32_le(((wal.len - 32) / (ps + 24)).to_u32())
+        b.push_u32_le(be32(wal, tail + 4)?)
+        b.push_u32_le(be32(wal, tail + 16)?)
+        b.push_u32_le(be32(wal, tail + 20)?)
+        b.push_bytes(wal[16..24])
+    }
+    let (x, y) = wal_cksum(b.view_of(), 0, 0, false)
+    b.push_u32_le(x)
+    b.push_u32_le(y)
+    let both: std.bytes.Bytes = std.bytes.Bytes.new()
+    both.push_bytes(b.view_of())
+    both.push_bytes(b.view_of())
+    both.resize(104, 0)
+    both.resize(120, 255)
+    both.resize(32768, 0)
+    std.bytes.Bytes.into_vec(move both)
+}
+
+test "wal index: slot zero reads only main and excludes checkpoints even with frames at EOF" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(x); INSERT INTO t VALUES(5); PRAGMA journal_mode=WAL; UPDATE t SET x=6")?
+        std.sys.Fs.write("/db-shm", test_index(b"")?)?
+        let stock: std.os.Fd = std.sys.Fs.open("/db-shm", .ReadWrite)?
+        defer std.sys.close_quiet(move stock)
+        std.sys.Fs.lock(stock, .RangeShared { start: 128, len: 1 })?
+        assert write_test_script("SELECT x FROM t")? == "5\n"
+        std.sys.Fs.lock(stock, .RangeExclusive { start: 123, len: 1 })?
+        assert try { let _ = write_test_script("SELECT x FROM t")?; false } catch { e => e is .Busy }
+    }
+}
+
+test "wal index: the advertised last commit must validate; failed open releases every lock" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(9)")?
+        let wal: Vec<u8> = std.sys.Fs.read("/db-wal")?
+        std.sys.Fs.write("/db-shm", test_index(wal.view_of())?)?
+        wal.truncate(wal.len() - 1)
+        std.sys.Fs.write("/db-wal", wal)?
+        let stock: std.os.Fd = std.sys.Fs.open("/db-shm", .ReadWrite)?
+        defer std.sys.close_quiet(move stock)
+        std.sys.Fs.lock(stock, .RangeShared { start: 128, len: 1 })?
+        assert try { let _ = write_test_script("SELECT x FROM t")?; false } catch { e => e is .Busy }
+        std.sys.Fs.lock(stock, .RangeExclusive { start: 120, len: 9 })?
+    }
+}
+
+test "wal index: a shared main owner without a visible index cannot authorize an offline scan" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(9)")?
+        let stock: std.os.Fd = std.sys.Fs.open("/db", .Read)?
+        defer std.sys.close_quiet(move stock)
+        std.sys.Fs.lock(stock, .RangeShared { start: 0x4000_0002, len: 510 })?
+        assert try { let _ = write_test_script("SELECT x FROM t")?; false } catch { e => e is .Busy }
+    }
+}
+
+test "wal index: a damaged backfill count cannot skip an update still absent from main" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(x); INSERT INTO t VALUES(41); PRAGMA journal_mode=WAL; UPDATE t SET x=42")?
+        let wal: Vec<u8> = std.sys.Fs.read("/db-wal")?
+        let index: Vec<u8> = test_index(wal.view_of())?
+        // Claim all frames are on main, although no checkpoint even started.
+        // Both checksummed headers remain valid. The last frame is the table's page.
+        assert le32(index.view_of(), 16)? >= 1
+        for i in 0..4 { index[96 + i] = index[16 + i] }
+        std.sys.Fs.write("/db-shm", index)?
+        let stock: std.os.Fd = std.sys.Fs.open("/db-shm", .ReadWrite)?
+        defer std.sys.close_quiet(move stock)
+        std.sys.Fs.lock(stock, .RangeShared { start: 128, len: 1 })?
+        assert try { let _ = write_test_script("SELECT x FROM t")?; false } catch { e => e is .Busy }
+    }
+}
+
+priv fn wi_scan_pager(path: str, wal: str) -> Pager needs { std.sys.Fs } fails { Error } {
+    let p = opening_pager(path, .Reader, "/")?
+    errdefer Pager.close(move p)
+    p.files.main = .Some(test_slot(path)?)
+    p.files.wal = .Some(test_slot(wal)?)
+    p.lease.guard = .Private
+    finish_open(mut p)?
+    p
+}
+
+test "wal index: the first reader rebuilds the SQLite index, pins its end and retires the name" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(9); UPDATE t SET x=10")?
+        let wal: Vec<u8> = std.sys.Fs.read("/db-wal")?
+        assert !std.sys.Fs.exists("/db-shm")?
+        let stride = be32(wal.view_of(), 8)?.to_u64() + 24
+        let frames = (wal.len() - 32) / stride
+        let p = acquire("/db", .Reader, "")?
+        let .Live(pin) = p.lease.guard else { fail Error.Busy }
+        assert p.files.made_shm && p.files.recovered && frames >= 2
+        let index: Vec<u8> = std.sys.Fs.read("/db-shm")?
+        let b = index.view_of()
+        let pub = inspect_index(b)?
+        assert index.len() == 32768 && pub.end.to_u64() == frames && pin.slot == .Positive(1, pub.end)
+        assert le32(b, 96)? == 0 && le32(b, 100)? == 0 && le32(b, 104)? == pub.end && le32(b, 108)? == 0xffff_ffff
+        assert le32(b, 128)? == pub.end && pub.salt1 == be32(wal.view_of(), 16)? && pub.size == 4096
+        // Every frame's page number is in aPgno and reachable along its probe.
+        for f in 1..(frames + 1) {
+            let page = be32(wal.view_of(), 32 + (f - 1) * stride)?
+            assert le32(b, 136 + (f - 1) * 4)? == page
+            let key = (page.to_u64() * 383) & 8191
+            let found = false
+            for _ in 0..8192 {
+                let slot = le16(b, 16384 + key * 2)?.to_u64()
+                if slot == 0 || slot == f { found = slot == f; break }
+                key = (key + 1) & 8191
+            }
+            assert found
+        }
+        let .Wal(log) = p.snap.base else { fail Error.Corrupt }
+        assert log.shared is .Some && log.committed.frames.to_u64() == frames
+        Pager.close(move p)
+        assert !std.sys.Fs.exists("/db-shm")?
+        assert write_test_script("SELECT x FROM t")? == "10\n"
+    }
+}
+
+test "wal index: the shared map and the single checked pass agree on every page" {
+    provide { std.sys.MemFs } {
+        let sql = "PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"
+        let pad = "abcdefghij".repeat(90)
+        for i in 0..40 { sql.push("; INSERT INTO t VALUES($i, '$pad')") }
+        sql.push("; UPDATE t SET v='x' WHERE id % 3 = 0; DELETE FROM t WHERE id > 30")
+        let _ = write_test_script(sql)?
+        assert !std.sys.Fs.exists("/db-shm")?
+        // Run and close the offline .Private scan before acquire creates /db-shm:
+        // check_lease_names refuses a .Private pager with shm=.None once -shm exists.
+        let pages = 0u64
+        let frames = 0u64
+        let ps = 0u64
+        let scan_frames: Vec<Option<u32>> = []
+        let scan_bytes = std.bytes.Bytes.new()
+        {
+            let b = wi_scan_pager("/db", "/db-wal")?
+            defer Pager.close(move b)
+            let .Wal(scanned) = b.snap.base else { fail Error.Corrupt }
+            assert scanned.shared is .None && scanned.map is .Indexed
+            pages = page_count(b)
+            frames = wal_pages(b)
+            ps = page_size(b)
+            assert pages > 4 && ps > 0
+            let y = std.bytes.Bytes.new()
+            for n in 1..(pages + 1) {
+                let fb = committed_frame(mut b, PageId { raw: n.to_u32() })?
+                scan_frames.push(match fb {
+                    .None => .None
+                    .Some(v) => .Some(v.raw)
+                })
+                let _ = page_into(mut b, n.to_u32(), mut y)?
+                assert y.len() == ps
+                scan_bytes.push_bytes(y.view_of())
+            }
+        }
+        let a = acquire("/db", .Reader, "")?
+        defer Pager.close(move a)
+        assert std.sys.Fs.exists("/db-shm")?
+        let .Wal(shared) = a.snap.base else { fail Error.Corrupt }
+        assert shared.shared is .Some
+        assert page_count(a) == pages && wal_pages(a) == frames && page_size(a) == ps
+        let x = std.bytes.Bytes.new()
+        for n in 1..(pages + 1) {
+            let fa = committed_frame(mut a, PageId { raw: n.to_u32() })?
+            let fb = scan_frames[n - 1]
+            assert (fa is .None && fb is .None) || (fa is .Some(u) && fb is .Some(v) && u.raw == v)
+            let _ = page_into(mut a, n.to_u32(), mut x)?
+            assert x.view_of().eq(scan_bytes.view_range((n - 1) * ps, n * ps))
+        }
+    }
+}
+
+test "wal index: an uncommitted overwrite never hides the committed frame beneath it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/u", h_fixture(FIXTURE_WAL_DB))?
+        let w = wal_header(WAL_MAGIC_NATIVE, WAL_VERSION, 4096, 7, 9)
+        let h = parse_wal_header(w.view_of())?
+        let p41 = h_zero_page(4096, 0x41)
+        let p42 = h_zero_page(4096, 0x42)
+        let p43 = h_zero_page(4096, 0x43)
+        let (a, b) = h_wal_frame(mut w, 2, 2, p41.view_of(), 7, 9, h.cksum1, h.cksum2)
+        let (c, d) = h_wal_frame(mut w, 2, 0, p42.view_of(), 7, 9, a, b)
+        let _ = h_wal_frame(mut w, 2, 0, p43.view_of(), 7, 9, c, d)
+        std.sys.Fs.write("/u-wal", w)?
+        let scan = wi_scan_pager("/u", "/u-wal")?
+        defer Pager.close(move scan)
+        assert committed_frame(mut scan, PageId { raw: 2 })? is .Some(f) && f.raw == 1 && wal_pages(scan) == 1
+        let p = acquire("/u", .Reader, "")?
+        defer Pager.close(move p)
+        let .Live(pin) = p.lease.guard else { fail Error.Busy }
+        assert pin.published.end == 1 && p.files.recovered
+        assert committed_frame(mut p, PageId { raw: 2 })? is .Some(g) && g.raw == 1
+        let out = std.bytes.Bytes.new()
+        let _ = page_into(mut p, 2, mut out)?
+        assert out.view_of()[0] == 0x41 && out.view_of()[1] == 0
+    }
+}
+
+test "wal index: a live index without page numbers for its frames falls back to the checked pass" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(x); INSERT INTO t VALUES(5); PRAGMA journal_mode=WAL; UPDATE t SET x=6")?
+        let wal: Vec<u8> = std.sys.Fs.read("/db-wal")?
+        std.sys.Fs.write("/db-shm", test_index(wal.view_of())?)?
+        let stock: std.os.Fd = std.sys.Fs.open("/db-shm", .ReadWrite)?
+        defer std.sys.close_quiet(move stock)
+        std.sys.Fs.lock(stock, .RangeShared { start: 128, len: 1 })?
+        let p = acquire("/db", .Reader, "")?
+        defer Pager.close(move p)
+        let .Wal(log) = p.snap.base else { fail Error.Corrupt }
+        assert p.lease.guard is .Live && !p.files.recovered && !p.files.made_shm
+        assert log.shared is .None && log.map is .Indexed && wal_pages(p) >= 1
+        assert write_test_script("SELECT x FROM t")? == "6\n"
+    }
+}
+
+
+test "wal index: shared hash lookup rejects out-of-range slots above region capacity" {
+    provide { std.sys.MemFs } {
+        // A header-only commit last, so the lookup of page 2 probes the hash.
+        let _ = write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(9); UPDATE t SET x=10; PRAGMA user_version=1")?
+        let p = acquire("/db", .Reader, "")?
+        defer Pager.close(move p)
+        let .Wal(log) = p.snap.base else { fail Error.Corrupt }
+        assert log.shared is .Some
+        // Corrupt region 0's hash entry for page 2 to slot 4063 (> SHM_FIRST=4062) and 4097 (> SHM_PAGES=4096).
+        let key = shm_hash(2)
+        let off = SHM_HASH_AT + key * 2
+        let orig0 = p.io.shm.view_of()[off]
+        let orig1 = p.io.shm.view_of()[off + 1]
+        for bad_slot in [4063u64, 4097u64] {
+            let copy = std.bytes.Bytes.new()
+            copy.push_bytes(p.io.shm.view_of())
+            let raw = std.bytes.Bytes.into_vec(move copy)
+            raw[off] = (bad_slot & 0xff).to_u8()
+            raw[off + 1] = ((bad_slot >> 8) & 0xff).to_u8()
+            p.io.shm.clear()
+            p.io.shm.push_bytes(raw.view_of())
+            assert try { let _ = committed_frame(mut p, PageId { raw: 2 })?; false } catch { e => e is .Corrupt }
+        }
+        let restore = std.bytes.Bytes.new()
+        restore.push_bytes(p.io.shm.view_of())
+        let raw2 = std.bytes.Bytes.into_vec(move restore)
+        raw2[off] = orig0
+        raw2[off + 1] = orig1
+        p.io.shm.clear()
+        p.io.shm.push_bytes(raw2.view_of())
+        assert committed_frame(mut p, PageId { raw: 2 })? is .Some
+    }
+}

@@ -1,0 +1,450 @@
+/// Conservative JavaScript sub-lexer for `<script>` elements in [[Interpolator]].
+///
+/// Tracks strings, template literals (refusing `${...}` substitutions), incomplete string/template
+/// escapes (`\`, `\r`, `\xHH`, `\uHHHH`, `\u{...}`, and `\0`..`\7` digit runs), `//` and
+/// `/* ... */` comments, and regex literals only where the lexical goal of `/` is established
+/// without keyword tables or guessed token boundaries:
+/// - `Regex` at script start, after a proven division `/`, and after the explicit
+///   expression-introducing ASCII punctuators `( [ { , ; : ? = ! ~ & | ^ * % < >`.
+/// - `Div` on the same line after a closed string, template, or regex literal, `]`, or plain ASCII
+///   decimal digits not continuing an identifier or non-ASCII byte.
+/// - `Ambiguous` after everything else (identifiers, keywords, `)`, `}`, `.`, `+`, `-`, `#`, `@`,
+///   non-ASCII bytes, and any line terminator after `Div`).
+///
+/// Once a bare `/` hits `Ambiguous`, or code encounters `\`, NUL, `#!`, Annex B `<!--`, line-start
+/// `-->`, template `${`, nested `[` in a regex character class, or an unescaped newline in a
+/// string or regex, `JsLex.Ambiguous` persists for the rest of the `<script>` element.
+namespace html
+
+@derive(Copy, Eq)
+priv enum SlashKind {
+    Regex,
+    Div,
+    Ambiguous,
+}
+
+@derive(Copy, Eq)
+priv enum JsEscape {
+    Ready,
+    Backslash,
+    AfterCr,
+    Hex { remaining: u8 },
+    UnicodeStart,
+    UnicodeBrace { saw_digit: bool },
+    Octal,
+}
+
+@derive(Copy, Eq)
+priv enum JsLex {
+    Code,
+    Quoted { quote: StringQuote, escape: JsEscape },
+    Template { escape: JsEscape },
+    TemplateDollar,
+    Slash,
+    LineComment,
+    BlockComment,
+    BlockCommentStar,
+    Regex,
+    RegexEscape,
+    RegexClass,
+    RegexClassEscape,
+    Ambiguous,
+}
+
+@derive(Copy, Eq)
+priv struct JsState {
+    priv lex: JsLex
+    priv slash: SlashKind
+    priv in_ident: bool
+    priv after_hash: bool
+    priv at_line_start: bool
+    priv line_dashes: u8
+    priv html_open: u8
+}
+
+priv fn new_js_state() -> JsState {
+    JsState {
+        lex: .Code,
+        slash: .Regex,
+        in_ident: false,
+        after_hash: false,
+        at_line_start: true,
+        line_dashes: 0,
+        html_open: 0,
+    }
+}
+
+priv fn js_in_ready_string(js: JsState) -> bool {
+    js.lex is .Quoted { escape: .Ready, .. } | .Template { escape: .Ready } | .TemplateDollar
+}
+
+priv fn js_allows_raw_hole(js: JsState) -> bool {
+    js.lex == .Code || js_in_ready_string(js)
+}
+
+priv fn js_context_label(js: JsState) -> str {
+    match js.lex {
+        .Quoted | .Template | .TemplateDollar => "raw-script-string",
+        .Code | .Slash | .LineComment | .BlockComment | .BlockCommentStar
+        | .Regex | .RegexEscape | .RegexClass | .RegexClassEscape | .Ambiguous => "raw-script",
+    }
+}
+
+priv fn taint_js_boundary(mut js: JsState) {
+    match js.lex {
+        .Quoted { escape: .Ready, .. } | .Template { escape: .Ready } | .TemplateDollar
+        | .Code | .LineComment | .BlockComment | .Regex | .RegexClass | .Ambiguous => {},
+        .Quoted | .Template | .Slash | .BlockCommentStar | .RegexEscape | .RegexClassEscape => {
+            js.lex = .Ambiguous
+        },
+    }
+}
+
+priv fn note_js_string_hole_written(mut js: JsState, s: str) {
+    if js.lex == .TemplateDollar && !s.is_empty() {
+        js.lex = .Template(.Ready)
+    }
+}
+
+priv fn note_js_edge_rewrite(mut js: JsState) {
+    js.html_open = 0
+    if !(js_in_ready_string(js) || js.lex is .LineComment | .BlockComment | .BlockCommentStar) {
+        js.lex = .Ambiguous
+    }
+}
+
+priv fn step_js_decoded(mut js: JsState, mut pending_cr: bool, seg: [u8]) {
+    if js.lex == .Ambiguous { return }
+    let decoded = std.bytes.Bytes.new()
+    if preprocess_html_segment(mut pending_cr, seg, .Data, mut decoded) {
+        step_js_bytes(mut js, decoded.view_of())
+    } else {
+        step_js_bytes(mut js, seg)
+    }
+}
+
+priv fn js_line_term_len(sb: [u8], i: u64, n: u64) -> u64 {
+    let c = sb[i]
+    if c == '\n' || c == '\r' { return 1 }
+    if is_utf8_line_sep(sb, i, n) { return 3 }
+    0
+}
+
+priv fn note_js_line_term(mut js: JsState) {
+    js.at_line_start = true
+    js.line_dashes = 0
+    // ASI (for example after `import "m"`) can turn a leading `/` on the next line into a regex.
+    if js.slash == .Div { js.slash = .Ambiguous }
+}
+
+priv fn finish_js_primary(mut js: JsState) {
+    js.slash = .Div
+    js.in_ident = false
+    js.after_hash = false
+    js.at_line_start = false
+    js.line_dashes = 0
+    js.html_open = 0
+}
+
+priv fn step_js_bytes(mut js: JsState, sb: [u8]) {
+    let n = sb.len()
+    let i: u64 = 0
+    while i < n && js.lex != .Ambiguous {
+        let c = sb[i]
+        let lt = js_line_term_len(sb, i, n)
+        i += match js.lex {
+            .Code => step_js_code(mut js, c, lt),
+            .Quoted { quote, escape } => step_js_quoted(mut js, c, lt, quote, escape),
+            .Template { escape } => step_js_template(mut js, c, lt, escape),
+            .TemplateDollar => step_js_template_dollar(mut js, c),
+            .Slash => step_js_slash(mut js, c),
+            .LineComment => {
+                if lt > 0 {
+                    js.lex = .Code
+                    note_js_line_term(mut js)
+                    lt
+                } else {
+                    1
+                }
+            },
+            .BlockComment | .BlockCommentStar => step_js_block_comment(mut js, c, lt),
+            .Regex | .RegexEscape | .RegexClass | .RegexClassEscape => step_js_regex(mut js, c, lt),
+            .Ambiguous => return,
+        }
+    }
+}
+
+priv fn step_js_escape(escape: JsEscape, c: u8, lt: u64) -> Option<(JsEscape, u64)> {
+    match escape {
+        .Backslash => {
+            if c == '\r' { return .Some((.AfterCr, 1)) }
+            if lt > 0 { return .Some((.Ready, lt)) }
+            if c == 'x' { return .Some((.Hex(2), 1)) }
+            if c == 'u' { return .Some((.UnicodeStart, 1)) }
+            if c >= '0' && c <= '7' { return .Some((.Octal, 1)) }
+            .Some((.Ready, 1))
+        },
+        .AfterCr => if c == '\n' { .Some((.Ready, 1)) } else { .Some((.Ready, 0)) },
+        .Hex { remaining } => {
+            if !std.text.is_ascii_hexdigit(c) { return .None }
+            let next: JsEscape = if remaining == 1 { .Ready } else { .Hex(remaining - 1) }
+            .Some((next, 1))
+        },
+        .UnicodeStart => {
+            if c == '{' { return .Some((.UnicodeBrace(false), 1)) }
+            if std.text.is_ascii_hexdigit(c) { return .Some((.Hex(3), 1)) }
+            .None
+        },
+        .UnicodeBrace { saw_digit } => {
+            if std.text.is_ascii_hexdigit(c) { return .Some((.UnicodeBrace(true), 1)) }
+            if c == '}' && saw_digit { return .Some((.Ready, 1)) }
+            .None
+        },
+        .Octal => {
+            if std.text.is_ascii_digit(c) { .Some((.Octal, 1)) } else { .Some((.Ready, 0)) }
+        },
+        .Ready => .Some((.Ready, 0)),
+    }
+}
+
+priv fn step_js_quoted(
+    mut js: JsState,
+    c: u8,
+    lt: u64,
+    quote: StringQuote,
+    escape: JsEscape,
+) -> u64 {
+    if escape != .Ready {
+        return match step_js_escape(escape, c, lt) {
+            .Some((next, consumed)) => {
+                js.lex = .Quoted { quote, escape: next }
+                consumed
+            },
+            .None => {
+                js.lex = .Ambiguous
+                1
+            },
+        }
+    }
+    if c == quote_byte(quote) {
+        js.lex = .Code
+        finish_js_primary(mut js)
+    } else if c == '\\' {
+        js.lex = .Quoted { quote, escape: .Backslash }
+    } else if c == '\n' || c == '\r' {
+        js.lex = .Ambiguous
+    }
+    1
+}
+
+priv fn step_js_template(mut js: JsState, c: u8, lt: u64, escape: JsEscape) -> u64 {
+    if escape != .Ready {
+        return match step_js_escape(escape, c, lt) {
+            .Some((next, consumed)) => {
+                js.lex = .Template(next)
+                consumed
+            },
+            .None => {
+                js.lex = .Ambiguous
+                1
+            },
+        }
+    }
+    if c == '`' {
+        js.lex = .Code
+        finish_js_primary(mut js)
+    } else if c == '\\' {
+        js.lex = .Template(.Backslash)
+    } else if c == '$' {
+        js.lex = .TemplateDollar
+    }
+    1
+}
+
+priv fn step_js_template_dollar(mut js: JsState, c: u8) -> u64 {
+    if c == '{' {
+        js.lex = .Ambiguous
+    } else if c == '`' {
+        js.lex = .Code
+        finish_js_primary(mut js)
+    } else if c == '\\' {
+        js.lex = .Template(.Backslash)
+    } else if c != '$' {
+        js.lex = .Template(.Ready)
+    }
+    1
+}
+
+priv fn step_js_slash(mut js: JsState, c: u8) -> u64 {
+    if c == '/' {
+        js.lex = .LineComment
+        return 1
+    }
+    if c == '*' {
+        js.lex = .BlockComment
+        return 1
+    }
+    js.at_line_start = false
+    js.line_dashes = 0
+    match js.slash {
+        .Div => {
+            js.lex = .Code
+            js.slash = .Regex
+        },
+        .Regex => { js.lex = .Regex },
+        .Ambiguous => { js.lex = .Ambiguous },
+    }
+    0
+}
+
+priv fn step_js_block_comment(mut js: JsState, c: u8, lt: u64) -> u64 {
+    if js.lex == .BlockCommentStar && c == '/' {
+        js.lex = .Code
+        return 1
+    }
+    if lt > 0 {
+        note_js_line_term(mut js)
+        js.lex = .BlockComment
+        return lt
+    }
+    js.lex = if c == '*' { .BlockCommentStar } else { .BlockComment }
+    1
+}
+
+priv fn step_js_regex(mut js: JsState, c: u8, lt: u64) -> u64 {
+    if lt > 0 {
+        js.lex = .Ambiguous
+        return 1
+    }
+    match js.lex {
+        .Regex => {
+            if c == '\\' {
+                js.lex = .RegexEscape
+            } else if c == '[' {
+                js.lex = .RegexClass
+            } else if c == '/' {
+                js.lex = .Code
+                finish_js_primary(mut js)
+            }
+        },
+        .RegexEscape => { js.lex = .Regex },
+        .RegexClass => {
+            if c == '[' {
+                // ES2024 `/v` allows nested character classes whose `]` does not end the class.
+                js.lex = .Ambiguous
+            } else if c == '\\' {
+                js.lex = .RegexClassEscape
+            } else if c == ']' {
+                js.lex = .Regex
+            }
+        },
+        .RegexClassEscape => { js.lex = .RegexClass },
+        .Code | .Quoted | .Template | .TemplateDollar | .Slash | .LineComment
+        | .BlockComment | .BlockCommentStar | .Ambiguous => {},
+    }
+    1
+}
+
+priv fn step_js_code(mut js: JsState, c: u8, lt: u64) -> u64 {
+    if lt > 0 {
+        js.in_ident = false
+        js.after_hash = false
+        js.html_open = 0
+        note_js_line_term(mut js)
+        return lt
+    }
+    if c == ' ' || c == '\t' || c == '\x0B' || c == '\x0C' {
+        js.in_ident = false
+        js.after_hash = false
+        js.html_open = 0
+        if js.line_dashes > 0 {
+            js.at_line_start = false
+            js.line_dashes = 0
+        }
+        return 1
+    }
+    if c == '\\' || c == 0 {
+        // `\` in code only starts a Unicode-escaped identifier (such as `\u{61}`), whose braces
+        // are not block punctuators; fail closed instead of scanning identifier escapes.
+        js.lex = .Ambiguous
+        return 1
+    }
+    if std.text.is_ascii_digit(c) {
+        if !js.in_ident { js.slash = .Div }
+        js.after_hash = false
+        js.html_open = 0
+        js.at_line_start = false
+        js.line_dashes = 0
+        return 1
+    }
+    if std.text.is_ascii_alpha(c) || c == '_' || c == '$' {
+        js.in_ident = true
+        js.slash = .Ambiguous
+        js.after_hash = false
+        js.html_open = 0
+        js.at_line_start = false
+        js.line_dashes = 0
+        return 1
+    }
+    if c >= 0x80 {
+        // Non-ASCII bytes may be Unicode whitespace (preserving line-start `-->`) or identifier
+        // characters; keep `at_line_start` when no leading `-` has been seen yet.
+        js.in_ident = true
+        js.slash = .Ambiguous
+        js.after_hash = false
+        js.html_open = 0
+        if js.line_dashes > 0 {
+            js.at_line_start = false
+            js.line_dashes = 0
+        }
+        return 1
+    }
+    js.in_ident = false
+    if c == '!' && js.after_hash {
+        js.lex = .Ambiguous
+        return 1
+    }
+    js.after_hash = false
+    if step_js_html_comment(mut js, c) { return 1 }
+    match c {
+        '"' => { js.lex = .Quoted { quote: .Double, escape: .Ready } },
+        '\'' => { js.lex = .Quoted { quote: .Single, escape: .Ready } },
+        '`' => { js.lex = .Template(.Ready) },
+        '/' => { js.lex = .Slash },
+        ']' => { js.slash = .Div },
+        '#' => {
+            js.after_hash = true
+            js.in_ident = true
+            js.slash = .Ambiguous
+        },
+        '(' | '[' | '{' | ',' | ';' | ':' | '?' | '=' | '!' | '~'
+        | '&' | '|' | '^' | '*' | '%' | '<' | '>' => { js.slash = .Regex },
+        _ => { js.slash = .Ambiguous },
+    }
+    1
+}
+
+/// Fails closed on Annex B `<!--` and line-start `-->` in JS code: classic scripts treat them as
+/// single-line comments, while ES modules parse `a<!--b` as `a < !(--b)`.
+priv fn step_js_html_comment(mut js: JsState, c: u8) -> bool {
+    if step_html_comment_open(mut js.html_open, c) {
+        js.at_line_start = false
+        js.line_dashes = 0
+        js.lex = .Ambiguous
+        return true
+    }
+    if js.at_line_start {
+        if c == '-' && js.line_dashes < 2 {
+            js.line_dashes += 1
+        } else if c == '>' && js.line_dashes == 2 {
+            js.at_line_start = false
+            js.line_dashes = 0
+            js.lex = .Ambiguous
+            return true
+        } else if !(c == '/' && js.line_dashes == 0) {
+            js.at_line_start = false
+            js.line_dashes = 0
+        }
+    }
+    false
+}

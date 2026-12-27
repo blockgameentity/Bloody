@@ -1,0 +1,1542 @@
+/// Compact, threadless-ready wait registration and wakeup core shared across `std.sync` and
+/// `std.tasks`.
+///
+/// Separates three concerns so OS-thread waits work directly today while cooperative, immovable
+/// stackless continuation frames can plug in later without rewriting synchronization primitives:
+/// - [[WAIT_LINE_BYTES]] (`8 B`, 8-byte aligned): circular doubly-linked `tail` pointer
+///   (`head = tail.next`), guarded by the owning primitive's existing lock. Pairing `tail` at
+///   `+0` with a dedicated `4 B` lock at `+8` gives [[WAIT_LINE_LOCKED_BYTES]] (`12 B`) usable
+///   inline footprint (arrays of independently aligned records still require a `16 B` stride).
+/// - [[WAIT_ROUND_BYTES]] (`32 B`, `32 B`-aligned on heap): pinned logical wait record holding the
+///   packed `ctl` word (`state:3 | flags:5 | firing_ref:12 | wait_gen:44`), exclusive `claim` tag,
+///   native `bell` futex word, 8-byte-aligned `target` packed with backend/ownership bits, and
+///   earliest inherited monotonic `deadline_ns` (the exact `arm_count` is kept by the caller).
+/// - [[WAIT_ARM_BYTES]] (`32 B`): contiguous link records immediately following `WaitRound`
+///   (`32 + 32 * K` bytes total, `K <= 1024`), so one round supports multi-arm `select`, cancel,
+///   and timer enrollment and recovers its owning round via index arithmetic (`O(1)`).
+///
+/// Protocol invariants:
+/// - Zero dependency on `Mutex`, `lockdep`, or the `Tasks` service. Callers hold the source lock
+///   across [[wait_line_push_back]], [[wait_line_unlink]], [[wait_line_pop_front]],
+///   [[wait_line_take_all_pinned]], [[wait_line_relay_one_locked]], [[wait_arm_try_claim]], and
+///   [[wait_arm_try_wake]], and must keep `round_a`'s storage alive until a pin is acquired
+///   (generation matching rejects reuse of live storage, not freed memory).
+/// - [[FirePin]] (`16 B`, `linear`): acquired under the source lock (incrementing `firing_ref`),
+///   carried across payload move and unlock, and consumed once by [[wait_notify]],
+///   [[wait_notify_resume]], or [[wait_pin_abort]]. The region from acquiring a pin (or detaching
+///   a pinned chain) to consuming it must not recoverably trap via `_longjmp` (evaluate payloads
+///   before claiming, move-only, unlock, notify); a sender unwind hook must call [[wait_pin_abort]]
+///   so unpublished claims abort cleanly instead of stranding the waiter.
+/// - Claim-first, move-once, publish-last: [[wait_arm_try_claim]] wins `claim: 0 -> tag` under the
+///   source lock; the sole winner moves its payload into the slot at [[fire_pin_target]], unlocks,
+///   and calls [[wait_notify]] / [[wait_notify_resume]] to publish [[WAIT_FLAG_PUBLISHED]] and drop
+///   its pin. When no native waiter, publication sleeper, or [[ResumeToken]] transfer needs the pin,
+///   publication and unpin fuse into one atomic CAS (final memory access to the round).
+/// - One-shot continuation resume: [[wait_notify_resume]] (and [[wait_arm_fire_detached_chain_with]])
+///   returns a `linear` [[ResumeToken]] iff a [[WAIT_BACKEND_CONT]] round crosses `PARKED -> READY`,
+///   transferring the `firing_ref` pin into the token until the scheduler calls
+///   [[resume_token_consume]] after enqueuing the target. [[wait_notify]] and
+///   [[wait_arm_fire_detached_chain]] fail closed on unconsumed continuation resumes.
+/// - Wake suppression and lifetime-safe retirement: [[wait_round_wait_published]] registers
+///   [[WAIT_FLAG_PUB_WAIT]] before sleeping so early claims skip `bell` wakes.
+///   [[wait_round_retire]] registers [[WAIT_FLAG_RETIRE_WAIT]]; when the final pin holder sees it,
+///   it shifts `RETIRING -> DRAINING` while keeping `firing_ref == 1`, wakes `bell`, and only then
+///   drops `firing_ref: 1 -> 0` as its final touch to the round.
+/// - Recoverable `@export` frames: allocate `WaitRound` on the heap ([[wait_round_alloc]]) AND, for
+///   exclusive claims, keep `target` (payload slot or frame) in heap-pinned storage retained until
+///   `firing_ref == 0` (never an unwindable stack slot). On unwind, the owner calls
+///   [[wait_round_abort_trap]], retires (or hands the round to a deferred reclaimer), and disposes
+///   any published abandoned payload before freeing `round_a` and `target`.
+namespace std.rt;
+
+/// `WaitLine` layout (`8 B`, 8-byte aligned circular `tail` pointer; guarded by an external lock).
+/// Usable inline footprint with `tail` at `+0` and a `4 B` lock at `+8` is `12 B` (not an array
+/// stride; independently aligned records require `16 B` stride).
+pub const WAIT_LINE_BYTES: u64 = 8u64
+pub const WAIT_LINE_TAIL: u64 = 0u64
+pub const WAIT_LINE_LOCKED_BYTES: u64 = 12u64
+priv const WAIT_LINE_ALIGN_MASK: u64 = 7u64
+
+/// `WaitArm` layout (`32 B`, contiguous at `round_a + 32 + 32 * index`, up to `1024` arms).
+pub const WAIT_ARM_BYTES: u64 = 32u64
+pub const WAIT_ARM_PREV: u64 = 0u64
+pub const WAIT_ARM_NEXT: u64 = 8u64
+/// Owning `line_a` (with [[WAIT_ARM_DETACHED_BIT]] after a bulk detach), or `0`.
+pub const WAIT_ARM_LINE: u64 = 16u64
+/// Packed metadata word: `(gen << 12) | (kind << 10) | index`.
+pub const WAIT_ARM_META: u64 = 24u64
+/// Bit `62` set in [[WAIT_ARM_LINE]] by [[wait_line_take_all_pinned]] only *after* pinning live
+/// rounds and writing final links. Observing this bit via [[wait_arm_is_detached]] (`Acquire`) is
+/// the *only* condition permitting an owner to skip the source lock on unregister (observing
+/// `WAIT_ARM_LINE == 0` after [[wait_line_pop_front]] does *not*, because the popper may still be
+/// pinning the arm under the lock).
+pub const WAIT_ARM_DETACHED_BIT: u64 = 0x4000_0000_0000_0000u64
+
+/// Maximum contiguous arms per `WaitRound` (10-bit arm index `0..1023`).
+pub const WAIT_ROUND_MAX_ARMS: u32 = 1024u32
+priv const WAIT_ARM_INDEX_MASK: u64 = 0x3FFu64
+priv const WAIT_ARM_KIND_SHIFT: u64 = 10u64
+priv const WAIT_ARM_KIND_MASK: u64 = 0x3u64
+priv const WAIT_ARM_KIND_CLEAR: u64 = 0xFFFF_FFFF_FFFF_F3FFu64
+priv const WAIT_ARM_ID_MASK: u64 = 0xFFFu64
+priv const WAIT_ARM_GEN_SHIFT: u64 = 12u64
+
+/// `WaitArm` source categories stored in [[WAIT_ARM_META]].
+pub const WAIT_ARM_SOURCE: u32 = 0u32
+pub const WAIT_ARM_CANCEL: u32 = 1u32
+pub const WAIT_ARM_TIMER: u32 = 2u32
+
+/// `WaitRound` layout (`32 B`, `32 B`-aligned on heap so no header or arm splits a cache line).
+pub const WAIT_ROUND_BYTES: u64 = 32u64
+pub const WAIT_ROUND_ALIGN: u64 = 32u64
+pub const WAIT_ROUND_CTL: u64 = 0u64
+pub const WAIT_ROUND_CLAIM: u64 = 8u64
+pub const WAIT_ROUND_BELL: u64 = 12u64
+/// 8-byte-aligned opaque target (continuation frame or payload slot) plus low 3 metadata bits:
+/// `bits 0..2` backend (`WAIT_BACKEND_*`), `bit 2` heap-owned flag ([[wait_round_alloc]]).
+pub const WAIT_ROUND_TARGET: u64 = 16u64
+pub const WAIT_ROUND_DEADLINE: u64 = 24u64
+
+priv const WAIT_TARGET_BACKEND_MASK: u64 = 3u64
+priv const WAIT_TARGET_HEAP_OWNED: u64 = 4u64
+priv const WAIT_TARGET_META_MASK: u64 = 7u64
+priv const WAIT_TARGET_ADDR_MASK: u64 = 0xFFFF_FFFF_FFFF_FFF8u64
+
+/// `WaitRound.ctl` states (`bits 0..3`).
+pub const WAIT_STATE_ARMING: u64 = 0u64
+pub const WAIT_STATE_PARKING: u64 = 1u64
+pub const WAIT_STATE_PARKED: u64 = 2u64
+pub const WAIT_STATE_READY: u64 = 3u64
+pub const WAIT_STATE_RUNNING: u64 = 4u64
+pub const WAIT_STATE_RETIRING: u64 = 5u64
+pub const WAIT_STATE_IDLE: u64 = 6u64
+/// Final pin holder claimed the retire wake (`firing_ref == 1`), is waking `bell`, and will drop
+/// `firing_ref` to `0` as its final access to the round.
+pub const WAIT_STATE_DRAINING: u64 = 7u64
+
+/// `WaitRound.ctl` flags (`bits 3..8`).
+/// Cancellation request latched on this generation (not a terminal claim until arbitrated).
+pub const WAIT_FLAG_CANCELLED: u64 = 8u64
+/// Exclusive claimant finished moving its payload and published it.
+pub const WAIT_FLAG_PUBLISHED: u64 = 16u64
+/// Round or exclusive claim was aborted; callers must not consume an unpublished payload.
+pub const WAIT_FLAG_ABORTED: u64 = 32u64
+/// Owner registered to sleep on `bell` waiting for [[WAIT_FLAG_PUBLISHED]] (cleared on publish).
+pub const WAIT_FLAG_PUB_WAIT: u64 = 64u64
+/// Owner registered to sleep on `bell` waiting for `firing_ref == 0` in [[wait_round_retire]].
+pub const WAIT_FLAG_RETIRE_WAIT: u64 = 128u64
+
+/// `WaitRound.ctl` firing-pin refcount (`bits 8..20`, max `4095`) and generation (`bits 20..64`).
+pub const WAIT_FIRING_REF_MAX: u64 = 4095u64
+/// Maximum `firing_ref` pins handed to non-cancel wakes/claims; slot `4095` stays reserved for the
+/// single `WAIT_FLAG_CANCELLED` `0 -> 1` transition per generation so cancellation cannot lose its
+/// wake under saturation.
+pub const WAIT_WAKE_REF_CAP: u64 = 4094u64
+pub const WAIT_GEN_SHIFT: u64 = 20u64
+pub const WAIT_GEN_MAX: u64 = 0xFFF_FFFF_FFFFu64
+
+priv const WAIT_STATE_MASK: u64 = 0x7u64
+priv const WAIT_STATE_CLEAR: u64 = 0xFFFF_FFFF_FFFF_FFF8u64
+priv const WAIT_FLAGS_MASK: u64 = 0xF8u64
+priv const WAIT_CTL_CLEAR_PUB_WAIT: u64 = 0xFFFF_FFFF_FFFF_FFBFu64
+priv const WAIT_CTL_CLEAR_RETIRE_WAIT: u64 = 0xFFFF_FFFF_FFFF_FF7Fu64
+priv const WAIT_CTL_CLEAR_WAITERS: u64 = 0xFFFF_FFFF_FFFF_FF3Fu64
+priv const WAIT_REF_SHIFT: u64 = 8u64
+priv const WAIT_REF_MASK: u64 = 0xFFFu64
+priv const WAIT_FIRING_REF_ONE: u64 = 256u64
+
+/// Reserved `WaitRound.claim` tags (even numbers; caller source tags start at [[WAIT_CLAIM_FIRST]]).
+pub const WAIT_CLAIM_NONE: u32 = 0u32
+pub const WAIT_CLAIM_TIMEOUT: u32 = 2u32
+pub const WAIT_CLAIM_CANCEL: u32 = 4u32
+pub const WAIT_CLAIM_POISONED: u32 = 6u32
+pub const WAIT_CLAIM_ABORTED: u32 = 8u32
+pub const WAIT_CLAIM_FIRST: u32 = 16u32
+
+/// Execution backends stored in the low 2 bits of [[WAIT_ROUND_TARGET]].
+/// - `NATIVE`: parks via [[wait_round_park_native]] on `bell`; [[wait_notify]] wakes `bell` on
+///   `PARKED`/`PARKING` and returns `bool`.
+/// - `DET`: deterministic simulated waiter (no native `bell` wake on `PARKED -> READY`); the
+///   scheduler drives parking via [[wait_round_begin_park_coop]] / [[wait_round_commit_park_coop]]
+///   and checks [[wait_notify]]'s `bool` return value to re-enqueue.
+/// - `CONT`: stackless continuation frame (no native `bell` wake on `PARKED -> READY`); callers
+///   must use [[wait_notify_resume]] / [[wait_arm_fire_detached_chain_with]] and enqueue via the
+///   returned pinned linear [[ResumeToken]].
+pub const WAIT_BACKEND_NATIVE: u32 = 0u32
+pub const WAIT_BACKEND_DET: u32 = 1u32
+pub const WAIT_BACKEND_CONT: u32 = 2u32
+
+/// Sentinel `deadline_ns` representing an untimed wait (no clock read on park).
+pub const WAIT_DEADLINE_NONE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+/// Largest representable finite deadline (`WAIT_DEADLINE_NONE - 1`).
+pub const WAIT_DEADLINE_MAX_FINITE: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+
+priv const WAIT_DRAIN_SPINS: u32 = 64u32
+priv const WAIT_DRAINING_SPINS: u32 = 16u32
+priv const WAIT_DRAINING_YIELDS: u32 = 32u32
+/// Bounded fallback slice used only when the final pin holder is preempted between `wake_one_u32`
+/// and its final `fetch_sub` in [[WAIT_STATE_DRAINING]], preventing indefinite spinning.
+priv const WAIT_DRAIN_FALLBACK_NS: u64 = 50_000u64
+
+/// Outcome returned by [[wait_round_park_native]].
+@derive(std.Eq, std.Show, Copy)
+pub enum WaitParkStatus {
+    /// Wake notification or published exclusive claim arrived. When mixing notify-only wakes and
+    /// exclusive claims on the same round, treat `Woken` as a retry indication: re-read
+    /// [[wait_round_claim]] and confirm [[wait_round_wait_published]] before reading a payload.
+    Woken,
+    Cancelled,
+    TimedOut,
+    Aborted,
+}
+
+/// Linear wakeup capability (`16 B`) pinning `firing_ref` on `round_a` until consumed by
+/// [[wait_notify]], [[wait_notify_resume]], or [[wait_pin_abort]]. Acquired under the source lock
+/// and consumed after payload move and unlock in a region free of recoverable `_longjmp` traps.
+pub linear struct FirePin {
+    priv round_a: u64,
+    priv tag: u32,
+    priv exclusive: bool,
+}
+
+/// One-shot linear capability (`16 B`) authorizing a continuation scheduler to enqueue a
+/// [[WAIT_BACKEND_CONT]] round's target exactly once after its `PARKED -> READY` transition.
+/// Retains the round's `firing_ref` pin (preventing retirement, reset, or destruction while in
+/// transit) until the scheduler calls [[resume_token_consume]] after enqueuing the target.
+pub linear struct ResumeToken {
+    priv round_a: u64,
+    priv target: u64,
+}
+
+/// Returns the round address held by `pin` (valid until consumed).
+@inline
+pub fn fire_pin_round(pin: FirePin) -> u64 { pin.round_a }
+
+/// Returns the tag carried by `pin`: [[WAIT_CLAIM_NONE]] (`0`) for notify-only wakes,
+/// [[WAIT_CLAIM_CANCEL]] (`4`, with `exclusive == false`) for cancellation pins, or a caller tag
+/// `>= WAIT_CLAIM_FIRST` (with `exclusive == true`) for exclusive claim pins.
+@inline
+pub fn fire_pin_tag(pin: FirePin) -> u32 { pin.tag }
+
+/// Returns `true` iff `pin` holds an exclusive claim that publishes [[WAIT_FLAG_PUBLISHED]].
+@inline
+pub fn fire_pin_is_exclusive(pin: FirePin) -> bool { pin.exclusive }
+
+/// Returns the 8-byte-aligned target address (payload slot or frame) of the round pinned by `pin`.
+/// Across recoverable `@export` boundaries, callers must ensure this target lives in heap-pinned
+/// storage retained until `firing_ref == 0`, not on an unwindable stack frame.
+@inline
+pub fn fire_pin_target(pin: FirePin) -> u64 { wait_round_target(pin.round_a) }
+
+/// Returns the round address pinned by `tok` (valid until [[resume_token_consume]]).
+@inline
+pub fn resume_token_round(tok: ResumeToken) -> u64 { tok.round_a }
+
+/// Returns the continuation target to enqueue (valid until [[resume_token_consume]]).
+@inline
+pub fn resume_token_target(tok: ResumeToken) -> u64 { tok.target }
+
+/// Releases the `firing_ref` pin retained by `tok` after the scheduler has enqueued `target` and
+/// established its own ownership lease over the frame.
+@inline
+pub fn resume_token_consume(move tok: ResumeToken) {
+    let ResumeToken { round_a, target: _ } = move tok
+    wait_round_unpin(round_a)
+}
+
+/// Extracts the 3-bit lifecycle state from a packed `ctl` word.
+@inline(always)
+pub fn wait_ctl_state(ctl: u64) -> u64 { ctl & WAIT_STATE_MASK }
+
+/// Extracts the 12-bit `firing_ref` count from a packed `ctl` word.
+@inline(always)
+pub fn wait_ctl_refs(ctl: u64) -> u64 { (ctl >> WAIT_REF_SHIFT) & WAIT_REF_MASK }
+
+/// Extracts the 44-bit monotonic `wait_gen` from a packed `ctl` word.
+@inline(always)
+pub fn wait_ctl_gen(ctl: u64) -> u64 { ctl >> WAIT_GEN_SHIFT }
+
+/// Packs `state`, `flags`, `refs`, and `gen` into a `WaitRound.ctl` word.
+@inline(always)
+@overflow(trap)
+pub fn wait_ctl_pack(state: u64, flags: u64, refs: u64, gen: u64) -> u64 {
+    if state > WAIT_STATE_DRAINING || refs > WAIT_FIRING_REF_MAX || gen == 0u64 || gen > WAIT_GEN_MAX {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    (gen << WAIT_GEN_SHIFT) | (refs << WAIT_REF_SHIFT) | (flags & WAIT_FLAGS_MASK) | state
+}
+
+/// Advances a non-repeating 44-bit generation (`0 -> 1`, trapping fatally at [[WAIT_GEN_MAX]]).
+/// Long-lived callers should replace the round before [[wait_round_gen]] reaches [[WAIT_GEN_MAX]].
+@inline
+@overflow(trap)
+pub fn wait_gen_next(gen: u64) -> u64 {
+    if gen >= WAIT_GEN_MAX { rt_trap(TRAP_INTEGER_OVERFLOW | TRAP_FLAG_FATAL, 0u64) }
+    gen + 1u64
+}
+
+/// Converts a relative duration `dur_ns` from `now_ns` into a finite deadline strictly below
+/// [[WAIT_DEADLINE_NONE]], so saturating arithmetic never turns a timed wait into untimed.
+@inline
+@overflow(trap)
+pub fn wait_deadline_from(now_ns: u64, dur_ns: u64) -> u64 {
+    let sum: u64 = add_sat_u64(now_ns, dur_ns)
+    if sum >= WAIT_DEADLINE_NONE { WAIT_DEADLINE_MAX_FINITE } else { sum }
+}
+
+/// Returns the earlier of two deadlines (where [[WAIT_DEADLINE_NONE]] is infinity).
+@inline
+pub fn wait_deadline_min(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// Computes remaining nanoseconds for finite native deadline `dl` at `now_ns`. Returns `0` when
+/// `now_ns == 0` (unavailable native monotonic clock) or `now_ns >= dl`, failing closed.
+@inline
+@overflow(trap)
+pub fn wait_initial_rem_ns(dl: u64, now_ns: u64) -> u64 {
+    if now_ns == 0u64 || now_ns >= dl { 0u64 } else { dl - now_ns }
+}
+
+/// Returns the contiguous byte size (`32 + 32 * arm_count`) for a `WaitRound` and its arms.
+@inline
+@overflow(trap)
+pub fn wait_round_size_bytes(arm_count: u32) -> u64 {
+    if arm_count > WAIT_ROUND_MAX_ARMS { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
+    WAIT_ROUND_BYTES + arm_count.to_u64() * WAIT_ARM_BYTES
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wl_addr(base: u64, off: u64) -> u64 { base + off }
+
+@inline(always)
+@overflow(wrap)
+priv fn wl_bump_bell(round_a: u64) -> u32 {
+    atomic_fetch_add_at<u32>(wl_addr(round_a, WAIT_ROUND_BELL), 1u32, std.sync.Ordering.SeqCst)
+}
+
+/// Whether `line_a` is a valid wait-line address (non-zero, not detached-tagged, and aligned).
+/// Under the BIR VM (`std.perf.steps() != 0`), `atomic_addr` on a `ScopeCell`/`Atomic` returns a
+/// consecutive synthetic handle rather than an 8-byte-aligned native byte pointer.
+@inline(always)
+@overflow(trap)
+priv fn wl_line_valid(line_a: u64) -> bool {
+    line_a != 0u64
+        && (line_a & WAIT_ARM_DETACHED_BIT) == 0u64
+        && (std.perf.steps() != 0u64 || (line_a & WAIT_LINE_ALIGN_MASK) == 0u64)
+}
+
+@inline(always)
+@overflow(trap)
+priv fn wl_check_line(line_a: u64) {
+    if !wl_line_valid(line_a) {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+}
+
+@inline(always)
+@overflow(trap)
+priv fn wl_arm_meta_pack(gen: u64, kind: u32, index: u32) -> u64 {
+    if index >= WAIT_ROUND_MAX_ARMS || kind > WAIT_ARM_TIMER || gen == 0u64 || gen > WAIT_GEN_MAX {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    (gen << WAIT_ARM_GEN_SHIFT) | (kind.to_u64() << WAIT_ARM_KIND_SHIFT) | index.to_u64()
+}
+
+@inline(always)
+@overflow(trap)
+priv fn wl_round_from_arm_meta(arm_a: u64, meta: u64) -> u64 {
+    let off: u64 = WAIT_ROUND_BYTES + (meta & WAIT_ARM_INDEX_MASK) * WAIT_ARM_BYTES
+    if arm_a <= off { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
+    arm_a - off
+}
+
+@inline(always)
+@overflow(trap)
+priv fn wl_target_pack(target: u64, backend: u32, heap_owned: bool) -> u64 {
+    if (target & WAIT_TARGET_META_MASK) != 0u64 || backend > WAIT_BACKEND_CONT {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    target | backend.to_u64() | (if heap_owned { WAIT_TARGET_HEAP_OWNED } else { 0u64 })
+}
+
+@inline(always)
+priv fn wl_is_cont(raw_target: u64) -> bool {
+    (raw_target & WAIT_TARGET_BACKEND_MASK) == WAIT_BACKEND_CONT.to_u64()
+}
+
+@inline(always)
+priv fn wl_is_native(raw_target: u64) -> bool {
+    (raw_target & WAIT_TARGET_BACKEND_MASK) == WAIT_BACKEND_NATIVE.to_u64()
+}
+
+/// Initializes an empty `WaitLine` (`8 B`, 8-byte aligned) at `line_a`.
+@inline
+@overflow(trap)
+pub fn wait_line_init(line_a: u64) {
+    wl_check_line(line_a)
+    atomic_store_at<u64>(wl_addr(line_a, WAIT_LINE_TAIL), 0u64, std.sync.Ordering.Relaxed)
+}
+
+/// Returns `true` when `line_a` has no linked arms (caller holds the owning primitive's lock).
+@inline
+pub fn wait_line_is_empty(line_a: u64) -> bool {
+    atomic_load_at<u64>(wl_addr(line_a, WAIT_LINE_TAIL), std.sync.Ordering.Relaxed) == 0u64
+}
+
+/// Returns the newest (tail) arm of `line_a`, or `0` if empty (caller holds the owning lock).
+@inline
+pub fn wait_line_tail(line_a: u64) -> u64 {
+    atomic_load_at<u64>(wl_addr(line_a, WAIT_LINE_TAIL), std.sync.Ordering.Relaxed)
+}
+
+/// Returns the oldest (head) arm of `line_a`, or `0` if empty (caller holds the owning lock).
+@inline
+pub fn wait_line_head(line_a: u64) -> u64 {
+    let tail: u64 = wait_line_tail(line_a)
+    if tail == 0u64 { 0u64 } else { atomic_load_at<u64>(wl_addr(tail, WAIT_ARM_NEXT), std.sync.Ordering.Relaxed) }
+}
+
+/// Returns the arm after `arm_a` on circular `line_a`, or `0` if `arm_a` is the tail (or `0`).
+/// Caller holds `line_a`'s lock.
+@inline
+pub fn wait_line_next(line_a: u64, arm_a: u64) -> u64 {
+    if arm_a == 0u64 || arm_a == wait_line_tail(line_a) {
+        0u64
+    } else {
+        atomic_load_at<u64>(wl_addr(arm_a, WAIT_ARM_NEXT), std.sync.Ordering.Relaxed)
+    }
+}
+
+/// Extracts the 0-based contiguous slot index (`0..1023`) from `arm_a`.
+@inline(always)
+pub fn wait_arm_index(arm_a: u64) -> u32 {
+    (atomic_load_at<u64>(wl_addr(arm_a, WAIT_ARM_META), std.sync.Ordering.Relaxed) & WAIT_ARM_INDEX_MASK).to_u32()
+}
+
+/// Extracts the `WAIT_ARM_*` source category from `arm_a`.
+@inline(always)
+pub fn wait_arm_kind(arm_a: u64) -> u32 {
+    ((atomic_load_at<u64>(wl_addr(arm_a, WAIT_ARM_META), std.sync.Ordering.Relaxed) >> WAIT_ARM_KIND_SHIFT) & WAIT_ARM_KIND_MASK).to_u32()
+}
+
+/// Extracts the packed wait generation from `arm_a`.
+@inline(always)
+pub fn wait_arm_gen(arm_a: u64) -> u64 {
+    atomic_load_at<u64>(wl_addr(arm_a, WAIT_ARM_META), std.sync.Ordering.Relaxed) >> WAIT_ARM_GEN_SHIFT
+}
+
+/// Computes the owning `WaitRound` address for contiguous `arm_a` in `O(1)`.
+@inline(always)
+@overflow(trap)
+pub fn wait_arm_round(arm_a: u64) -> u64 {
+    wl_round_from_arm_meta(arm_a, atomic_load_at<u64>(wl_addr(arm_a, WAIT_ARM_META), std.sync.Ordering.Relaxed))
+}
+
+/// Initializes a contiguous `WaitArm` slot at `arm_a` in the unlinked state.
+/// Never reinitialize an arm while [[WAIT_ARM_DETACHED_BIT]] is live: a detached chain may still
+/// own its links. Reuse is safe only after [[wait_round_retire]] returns (`firing_ref == 0` and
+/// `state == IDLE`). [[wait_round_reset]] clears the marker on trailing arms.
+@inline
+@overflow(trap)
+pub fn wait_arm_init(arm_a: u64, gen: u64, index: u32, kind: u32) {
+    let meta: u64 = wl_arm_meta_pack(gen, kind, index)
+    atomic_store_at<u64>(wl_addr(arm_a, WAIT_ARM_PREV), 0u64, std.sync.Ordering.Relaxed)
+    atomic_store_at<u64>(wl_addr(arm_a, WAIT_ARM_NEXT), 0u64, std.sync.Ordering.Relaxed)
+    atomic_store_at<u64>(wl_addr(arm_a, WAIT_ARM_LINE), 0u64, std.sync.Ordering.Relaxed)
+    atomic_store_at<u64>(wl_addr(arm_a, WAIT_ARM_META), meta, std.sync.Ordering.Relaxed)
+}
+
+/// Updates the category (`WAIT_ARM_SOURCE`, `WAIT_ARM_CANCEL`, `WAIT_ARM_TIMER`) of an already
+/// initialized, unlinked arm before enrolling it.
+@overflow(trap)
+pub fn wait_arm_set_kind(arm_a: u64, kind: u32) {
+    let raw: u64 = atomic_load_at<u64>(wl_addr(arm_a, WAIT_ARM_LINE), std.sync.Ordering.Acquire)
+    if raw != 0u64 || kind > WAIT_ARM_TIMER {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    let meta_a: u64 = wl_addr(arm_a, WAIT_ARM_META)
+    let cur: u64 = atomic_load_at<u64>(meta_a, std.sync.Ordering.Relaxed)
+    let next: u64 = (cur & WAIT_ARM_KIND_CLEAR) | (kind.to_u64() << WAIT_ARM_KIND_SHIFT)
+    atomic_store_at<u64>(meta_a, next, std.sync.Ordering.Relaxed)
+}
+
+/// Returns `true` if `arm_a` is currently linked onto a line (not `0` and not marked detached).
+/// Do *not* skip acquiring the source lock on `false` unless [[wait_arm_is_detached]] is `true`.
+@inline
+pub fn wait_arm_is_linked(arm_a: u64) -> bool {
+    let raw: u64 = atomic_load_at<u64>(wl_addr(arm_a, WAIT_ARM_LINE), std.sync.Ordering.Acquire)
+    raw != 0u64 && (raw & WAIT_ARM_DETACHED_BIT) == 0u64
+}
+
+/// Returns `true` if [[wait_line_take_all_pinned]] marked `arm_a` detached (`Acquire`), allowing
+/// the owner to skip the source lock on unregister before calling [[wait_round_retire]].
+@inline
+pub fn wait_arm_is_detached(arm_a: u64) -> bool {
+    (atomic_load_at<u64>(wl_addr(arm_a, WAIT_ARM_LINE), std.sync.Ordering.Acquire) & WAIT_ARM_DETACHED_BIT) != 0u64
+}
+
+/// Traps fatally unless `arm_a` is 8-byte aligned, unlinked (not marked detached), and its packed
+/// `gen` matches its contiguous owning `WaitRound`'s current generation.
+@overflow(trap)
+pub fn wait_arm_check_ready(arm_a: u64) {
+    if arm_a == 0u64 || (arm_a & WAIT_TARGET_META_MASK) != 0u64 {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    let raw: u64 = atomic_load_at<u64>(wl_addr(arm_a, WAIT_ARM_LINE), std.sync.Ordering.Acquire)
+    let meta: u64 = atomic_load_at<u64>(wl_addr(arm_a, WAIT_ARM_META), std.sync.Ordering.Relaxed)
+    let gen: u64 = meta >> WAIT_ARM_GEN_SHIFT
+    let round_a: u64 = wl_round_from_arm_meta(arm_a, meta)
+    if raw != 0u64 || gen == 0u64 || gen != wait_round_gen(round_a) {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+}
+
+/// Appends an unlinked `arm_a` to the tail of circular 8-byte-aligned `line_a` (FIFO order).
+/// Caller holds the source lock. Traps fatally if `line_a` is misaligned or `arm_a` is not ready.
+@overflow(trap)
+pub fn wait_line_push_back(line_a: u64, arm_a: u64) {
+    wait_arm_check_ready(arm_a)
+    wl_check_line(line_a)
+    let tail_a: u64 = wl_addr(line_a, WAIT_LINE_TAIL)
+    let tail: u64 = atomic_load_at<u64>(tail_a, std.sync.Ordering.Relaxed)
+    if tail == 0u64 {
+        atomic_store_at<u64>(wl_addr(arm_a, WAIT_ARM_PREV), arm_a, std.sync.Ordering.Relaxed)
+        atomic_store_at<u64>(wl_addr(arm_a, WAIT_ARM_NEXT), arm_a, std.sync.Ordering.Relaxed)
+    } else {
+        let head: u64 = atomic_load_at<u64>(wl_addr(tail, WAIT_ARM_NEXT), std.sync.Ordering.Relaxed)
+        atomic_store_at<u64>(wl_addr(arm_a, WAIT_ARM_PREV), tail, std.sync.Ordering.Relaxed)
+        atomic_store_at<u64>(wl_addr(arm_a, WAIT_ARM_NEXT), head, std.sync.Ordering.Relaxed)
+        atomic_store_at<u64>(wl_addr(head, WAIT_ARM_PREV), arm_a, std.sync.Ordering.Relaxed)
+        atomic_store_at<u64>(wl_addr(tail, WAIT_ARM_NEXT), arm_a, std.sync.Ordering.Relaxed)
+    }
+    atomic_store_at<u64>(wl_addr(arm_a, WAIT_ARM_LINE), line_a, std.sync.Ordering.Release)
+    atomic_store_at<u64>(tail_a, arm_a, std.sync.Ordering.Relaxed)
+}
+
+/// Removes `arm_a` from `line_a` if it is currently linked there. Idempotent in O(1); returns
+/// `true` iff `arm_a` was unlinked. Caller holds `line_a`'s lock (unless [[wait_arm_is_detached]]
+/// already returned `true`).
+@overflow(trap)
+pub fn wait_line_unlink(line_a: u64, arm_a: u64) -> bool {
+    if !wl_line_valid(line_a) {
+        return false
+    }
+    let cur_line: u64 = atomic_load_at<u64>(wl_addr(arm_a, WAIT_ARM_LINE), std.sync.Ordering.Acquire)
+    if cur_line != line_a { return false }
+    let prev: u64 = atomic_load_at<u64>(wl_addr(arm_a, WAIT_ARM_PREV), std.sync.Ordering.Relaxed)
+    let next: u64 = atomic_load_at<u64>(wl_addr(arm_a, WAIT_ARM_NEXT), std.sync.Ordering.Relaxed)
+    let tail_a: u64 = wl_addr(line_a, WAIT_LINE_TAIL)
+    if next == arm_a {
+        atomic_store_at<u64>(tail_a, 0u64, std.sync.Ordering.Relaxed)
+    } else {
+        atomic_store_at<u64>(wl_addr(next, WAIT_ARM_PREV), prev, std.sync.Ordering.Relaxed)
+        atomic_store_at<u64>(wl_addr(prev, WAIT_ARM_NEXT), next, std.sync.Ordering.Relaxed)
+        if atomic_load_at<u64>(tail_a, std.sync.Ordering.Relaxed) == arm_a {
+            atomic_store_at<u64>(tail_a, prev, std.sync.Ordering.Relaxed)
+        }
+    }
+    atomic_store_at<u64>(wl_addr(arm_a, WAIT_ARM_PREV), 0u64, std.sync.Ordering.Relaxed)
+    atomic_store_at<u64>(wl_addr(arm_a, WAIT_ARM_NEXT), 0u64, std.sync.Ordering.Relaxed)
+    atomic_store_at<u64>(wl_addr(arm_a, WAIT_ARM_LINE), 0u64, std.sync.Ordering.Release)
+    true
+}
+
+/// Pops and returns the oldest (head) arm of `line_a`, or `0` if empty. Caller holds `line_a`'s
+/// lock and must pin the returned arm (if firing it) *before* releasing the lock.
+@inline
+pub fn wait_line_pop_front(line_a: u64) -> u64 {
+    let head: u64 = wait_line_head(line_a)
+    if head != 0u64 { let _ = wait_line_unlink(line_a, head) }
+    head
+}
+
+/// Under the source lock, detaches every arm from `line_a`, pins each live round (latching
+/// [[WAIT_FLAG_CANCELLED]] when `is_cancel` is `true`), and prepends pinned arms in reverse FIFO
+/// order onto the singly-linked `0`-terminated chain `acc`. Consume the returned head once after
+/// unlock with [[wait_arm_fire_detached_chain]] or [[wait_arm_fire_detached_chain_with]].
+/// [[WAIT_ARM_DETACHED_BIT]] is published with `Release` only after pinning and writing final links.
+@overflow(trap)
+pub fn wait_line_take_all_pinned(line_a: u64, is_cancel: bool, acc: u64 = 0u64) -> u64 {
+    wl_check_line(line_a)
+    let tail_a: u64 = wl_addr(line_a, WAIT_LINE_TAIL)
+    let tail: u64 = atomic_load_at<u64>(tail_a, std.sync.Ordering.Relaxed)
+    if tail == 0u64 { return acc }
+    let head: u64 = atomic_load_at<u64>(wl_addr(tail, WAIT_ARM_NEXT), std.sync.Ordering.Relaxed)
+    // Break the circular ring at `tail` before clearing `line_a` and walking to `0`.
+    atomic_store_at<u64>(wl_addr(tail, WAIT_ARM_NEXT), 0u64, std.sync.Ordering.Relaxed)
+    atomic_store_at<u64>(tail_a, 0u64, std.sync.Ordering.Relaxed)
+    let detached_tag: u64 = line_a | WAIT_ARM_DETACHED_BIT
+    loop (cur: u64 = head, out: u64 = acc) {
+        if cur == 0u64 { break out }
+        let next: u64 = atomic_load_at<u64>(wl_addr(cur, WAIT_ARM_NEXT), std.sync.Ordering.Relaxed)
+        atomic_store_at<u64>(wl_addr(cur, WAIT_ARM_PREV), 0u64, std.sync.Ordering.Relaxed)
+        let pinned: bool = if is_cancel { wait_arm_pin_cancel_locked(cur) } else { wait_arm_pin_wake_locked(cur) }
+        atomic_store_at<u64>(wl_addr(cur, WAIT_ARM_NEXT), if pinned { out } else { 0u64 }, std.sync.Ordering.Relaxed)
+        atomic_store_at<u64>(wl_addr(cur, WAIT_ARM_LINE), detached_tag, std.sync.Ordering.Release)
+        continue(next, if pinned { cur } else { out })
+    }
+}
+
+/// Initializes a `WaitRound` and `arm_count` contiguous trailing `WaitArm` slots in-place at
+/// `round_a` (zero heap allocation, `ARMING` state). `round_a` and `target` must be 8-byte aligned
+/// (prefer [[WAIT_ROUND_ALIGN]] = `32 B` for `round_a`). The buffer must be at least
+/// `wait_round_size_bytes(arm_count)` bytes.
+@overflow(trap)
+pub fn wait_round_init_at(
+    round_a: u64,
+    arm_count: u32,
+    backend: u32,
+    target: u64,
+    gen: u64,
+    deadline_ns: u64,
+) {
+    if round_a == 0u64 || (round_a & WAIT_TARGET_META_MASK) != 0u64 || arm_count > WAIT_ROUND_MAX_ARMS {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    let ctl: u64 = wait_ctl_pack(WAIT_STATE_ARMING, 0u64, 0u64, gen)
+    let packed_target: u64 = wl_target_pack(target, backend, false)
+    atomic_store_at<u64>(wl_addr(round_a, WAIT_ROUND_CTL), ctl, std.sync.Ordering.Relaxed)
+    atomic_store_at<u32>(wl_addr(round_a, WAIT_ROUND_CLAIM), WAIT_CLAIM_NONE, std.sync.Ordering.Relaxed)
+    atomic_store_at<u32>(wl_addr(round_a, WAIT_ROUND_BELL), 0u32, std.sync.Ordering.Relaxed)
+    atomic_store_at<u64>(wl_addr(round_a, WAIT_ROUND_TARGET), packed_target, std.sync.Ordering.Relaxed)
+    atomic_store_at<u64>(wl_addr(round_a, WAIT_ROUND_DEADLINE), deadline_ns, std.sync.Ordering.Relaxed)
+    loop (i: u32 = 0u32) {
+        if i == arm_count { break }
+        wait_arm_init(wl_addr(round_a, WAIT_ROUND_BYTES + i.to_u64() * WAIT_ARM_BYTES), gen, i, WAIT_ARM_SOURCE)
+        continue(i + 1u32)
+    }
+    atomic_store_at<u64>(wl_addr(round_a, WAIT_ROUND_CTL), ctl, std.sync.Ordering.Release)
+}
+
+/// Allocates a single 32-byte-aligned heap block holding one `WaitRound` plus `arm_count` trailing
+/// contiguous `WaitArm` slots (`32 + 32 * arm_count` bytes, `ARMING`, `gen = 1`). Returns `0` on
+/// OOM or when `arm_count > WAIT_ROUND_MAX_ARMS`. Across recoverable `@export` boundaries, any
+/// exclusive-claim `target` must likewise reside in heap-pinned storage kept alive until
+/// `firing_ref == 0`.
+@overflow(trap)
+pub fn wait_round_alloc(arm_count: u32, backend: u32, target: u64, deadline_ns: u64) -> u64 {
+    if arm_count > WAIT_ROUND_MAX_ARMS { return 0u64 }
+    let packed_target: u64 = wl_target_pack(target, backend, true)
+    let total: u64 = WAIT_ROUND_BYTES + arm_count.to_u64() * WAIT_ARM_BYTES
+    let round_a: u64 = cell_alloc_aligned(total, WAIT_ROUND_ALIGN)
+    if round_a == 0u64 { return 0u64 }
+    wait_round_init_at(round_a, arm_count, backend, target, 1u64, deadline_ns)
+    atomic_store_at<u64>(wl_addr(round_a, WAIT_ROUND_TARGET), packed_target, std.sync.Ordering.Release)
+    round_a
+}
+
+/// Returns the address of contiguous trailing arm `index` in `round_a` (traps if `>= 1024`).
+/// The `32 B` header omits `arm_count`; callers must keep `index` within the allocated count.
+@inline
+@overflow(trap)
+pub fn wait_round_arm_at(round_a: u64, index: u32) -> u64 {
+    if index >= WAIT_ROUND_MAX_ARMS { rt_trap(TRAP_BOUNDS_CHECK | TRAP_FLAG_FATAL, 0u64) }
+    wl_addr(round_a, WAIT_ROUND_BYTES + index.to_u64() * WAIT_ARM_BYTES)
+}
+
+/// Re-arms an `IDLE` `WaitRound` and its `arm_count` trailing arms under the next monotonic
+/// generation without reallocating (preserving each arm's `kind` and the round's backend/ownership
+/// bits). `arm_count` must equal the exact count originally allocated or initialized. Traps
+/// fatally if `round_a` is not `IDLE`, still has live pins, or still has a linked arm.
+@overflow(trap)
+pub fn wait_round_reset(round_a: u64, arm_count: u32, target: u64, deadline_ns: u64) -> u64 {
+    if arm_count > WAIT_ROUND_MAX_ARMS || (target & WAIT_TARGET_META_MASK) != 0u64 {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    let ctl_a: u64 = wl_addr(round_a, WAIT_ROUND_CTL)
+    let cur: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)
+    if wait_ctl_state(cur) != WAIT_STATE_IDLE || wait_ctl_refs(cur) != 0u64 {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    let next_gen: u64 = wait_gen_next(wait_ctl_gen(cur))
+    let target_a: u64 = wl_addr(round_a, WAIT_ROUND_TARGET)
+    let meta_bits: u64 = atomic_load_at<u64>(target_a, std.sync.Ordering.Relaxed) & WAIT_TARGET_META_MASK
+    atomic_store_at<u32>(wl_addr(round_a, WAIT_ROUND_CLAIM), WAIT_CLAIM_NONE, std.sync.Ordering.Relaxed)
+    atomic_store_at<u64>(target_a, target | meta_bits, std.sync.Ordering.Relaxed)
+    atomic_store_at<u64>(wl_addr(round_a, WAIT_ROUND_DEADLINE), deadline_ns, std.sync.Ordering.Relaxed)
+    let gen_bits: u64 = next_gen << WAIT_ARM_GEN_SHIFT
+    loop (i: u32 = 0u32) {
+        if i == arm_count { break }
+        let arm_a: u64 = wl_addr(round_a, WAIT_ROUND_BYTES + i.to_u64() * WAIT_ARM_BYTES)
+        let line: u64 = atomic_load_at<u64>(wl_addr(arm_a, WAIT_ARM_LINE), std.sync.Ordering.Relaxed)
+        let meta: u64 = atomic_load_at<u64>(wl_addr(arm_a, WAIT_ARM_META), std.sync.Ordering.Relaxed)
+        if (line != 0u64 && (line & WAIT_ARM_DETACHED_BIT) == 0u64) || (meta & WAIT_ARM_INDEX_MASK) != i.to_u64() {
+            rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+        }
+        atomic_store_at<u64>(wl_addr(arm_a, WAIT_ARM_PREV), 0u64, std.sync.Ordering.Relaxed)
+        atomic_store_at<u64>(wl_addr(arm_a, WAIT_ARM_NEXT), 0u64, std.sync.Ordering.Relaxed)
+        atomic_store_at<u64>(wl_addr(arm_a, WAIT_ARM_LINE), 0u64, std.sync.Ordering.Relaxed)
+        atomic_store_at<u64>(wl_addr(arm_a, WAIT_ARM_META), gen_bits | (meta & WAIT_ARM_ID_MASK), std.sync.Ordering.Relaxed)
+        continue(i + 1u32)
+    }
+    atomic_store_at<u64>(ctl_a, wait_ctl_pack(WAIT_STATE_ARMING, 0u64, 0u64, next_gen), std.sync.Ordering.Release)
+    next_gen
+}
+
+/// Frees a `WaitRound` returned by [[wait_round_alloc]]. Traps fatally unless it is heap-owned,
+/// `IDLE`, and has `firing_ref == 0`.
+@overflow(trap)
+pub fn wait_round_free(round_a: u64) {
+    if round_a == 0u64 { return }
+    let raw_target: u64 = atomic_load_at<u64>(wl_addr(round_a, WAIT_ROUND_TARGET), std.sync.Ordering.Acquire)
+    let cur: u64 = atomic_load_at<u64>(wl_addr(round_a, WAIT_ROUND_CTL), std.sync.Ordering.Acquire)
+    if (raw_target & WAIT_TARGET_HEAP_OWNED) == 0u64 || wait_ctl_state(cur) != WAIT_STATE_IDLE || wait_ctl_refs(cur) != 0u64 {
+        rt_trap(TRAP_USE_AFTER_FREE | TRAP_FLAG_FATAL, 0u64)
+    }
+    cell_free_aligned(round_a, WAIT_ROUND_ALIGN)
+}
+
+/// Reads the unpacked 8-byte-aligned target address of `round_a`.
+@inline
+pub fn wait_round_target(round_a: u64) -> u64 {
+    atomic_load_at<u64>(wl_addr(round_a, WAIT_ROUND_TARGET), std.sync.Ordering.Acquire) & WAIT_TARGET_ADDR_MASK
+}
+
+/// Reads the `WAIT_BACKEND_*` tag of `round_a`.
+@inline
+pub fn wait_round_backend(round_a: u64) -> u32 {
+    (atomic_load_at<u64>(wl_addr(round_a, WAIT_ROUND_TARGET), std.sync.Ordering.Relaxed) & WAIT_TARGET_BACKEND_MASK).to_u32()
+}
+
+/// Reads the current `claim` tag (`Acquire`).
+@inline
+pub fn wait_round_claim(round_a: u64) -> u32 {
+    atomic_load_at<u32>(wl_addr(round_a, WAIT_ROUND_CLAIM), std.sync.Ordering.Acquire)
+}
+
+/// Reads the current generation (`Acquire`).
+@inline
+pub fn wait_round_gen(round_a: u64) -> u64 {
+    wait_ctl_gen(atomic_load_at<u64>(wl_addr(round_a, WAIT_ROUND_CTL), std.sync.Ordering.Acquire))
+}
+
+/// Returns `true` if [[WAIT_FLAG_CANCELLED]] is latched on `round_a`.
+@inline
+pub fn wait_round_is_cancelled(round_a: u64) -> bool {
+    (atomic_load_at<u64>(wl_addr(round_a, WAIT_ROUND_CTL), std.sync.Ordering.Acquire) & WAIT_FLAG_CANCELLED) != 0u64
+}
+
+/// Returns `true` if [[WAIT_FLAG_PUBLISHED]] is latched on `round_a`.
+@inline
+pub fn wait_round_is_published(round_a: u64) -> bool {
+    (atomic_load_at<u64>(wl_addr(round_a, WAIT_ROUND_CTL), std.sync.Ordering.Acquire) & WAIT_FLAG_PUBLISHED) != 0u64
+}
+
+/// Returns `true` if [[WAIT_FLAG_ABORTED]] is latched on `round_a`.
+@inline
+pub fn wait_round_is_aborted(round_a: u64) -> bool {
+    (atomic_load_at<u64>(wl_addr(round_a, WAIT_ROUND_CTL), std.sync.Ordering.Acquire) & WAIT_FLAG_ABORTED) != 0u64
+}
+
+/// Reads the current `ctl` word (`Acquire`).
+@inline
+pub fn wait_round_ctl(round_a: u64) -> u64 {
+    atomic_load_at<u64>(wl_addr(round_a, WAIT_ROUND_CTL), std.sync.Ordering.Acquire)
+}
+
+/// Increments `firing_ref` when `round_a` matches `gen`, is active (not retiring/idle/draining/
+/// aborted), and has headroom below [[WAIT_WAKE_REF_CAP]]. Caller keeps `round_a` alive.
+@overflow(trap)
+priv fn wait_round_try_pin(round_a: u64, gen: u64) -> bool {
+    let ctl_a: u64 = wl_addr(round_a, WAIT_ROUND_CTL)
+    loop (cur: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)) {
+        if wait_ctl_gen(cur) != gen { break false }
+        if wait_ctl_state(cur) >= WAIT_STATE_RETIRING || (cur & WAIT_FLAG_ABORTED) != 0u64 {
+            break false
+        }
+        if wait_ctl_refs(cur) >= WAIT_WAKE_REF_CAP { break false }
+        let (prev, won): (u64, bool) = atomic_cas_at<u64>(
+            ctl_a, cur, cur + WAIT_FIRING_REF_ONE, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+        )
+        if won { break true }
+        continue(prev)
+    }
+}
+
+/// Completes a retire wake after transitioning `RETIRING -> DRAINING` while keeping
+/// `firing_ref == 1`. The `fetch_sub` is the caller's final touch to `round_a`.
+@inline
+@overflow(trap)
+priv fn wl_finish_draining_wake(round_a: u64, ctl_a: u64) {
+    let _ = wl_bump_bell(round_a)
+    wake_one_u32(wl_addr(round_a, WAIT_ROUND_BELL))
+    let prev: u64 = atomic_fetch_sub_at<u64>(ctl_a, WAIT_FIRING_REF_ONE, std.sync.Ordering.AcqRel)
+    if wait_ctl_refs(prev) == 0u64 { rt_trap(TRAP_USE_AFTER_FREE | TRAP_FLAG_FATAL, 0u64) }
+}
+
+/// Drops one `firing_ref` pin (`AcqRel`), performing the `RETIRING -> DRAINING` wake handshake if
+/// this is the final pin and [[wait_round_retire]] registered [[WAIT_FLAG_RETIRE_WAIT]].
+@overflow(trap)
+priv fn wait_round_unpin(round_a: u64) {
+    let ctl_a: u64 = wl_addr(round_a, WAIT_ROUND_CTL)
+    loop (cur: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)) {
+        let refs: u64 = wait_ctl_refs(cur)
+        if refs == 0u64 { rt_trap(TRAP_USE_AFTER_FREE | TRAP_FLAG_FATAL, 0u64) }
+        if wait_ctl_state(cur) == WAIT_STATE_RETIRING && refs == 1u64 && (cur & WAIT_FLAG_RETIRE_WAIT) != 0u64 {
+            let next: u64 = ((cur & WAIT_STATE_CLEAR) & WAIT_CTL_CLEAR_RETIRE_WAIT) | WAIT_STATE_DRAINING
+            let (prev, won): (u64, bool) = atomic_cas_at<u64>(
+                ctl_a, cur, next, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire,
+            )
+            if !won { continue(prev) }
+            wl_finish_draining_wake(round_a, ctl_a)
+            break
+        }
+        let (prev, won): (u64, bool) = atomic_cas_at<u64>(
+            ctl_a, cur, cur - WAIT_FIRING_REF_ONE, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+        )
+        if won { break }
+        continue(prev)
+    }
+}
+
+/// Exclusive claim: direct payload handoff (claim-first, move-once, publish-last).
+///
+/// Caller holds the source lock (keeping `arm_a`'s round alive). `tag` must be at least
+/// [[WAIT_CLAIM_FIRST]]. On `.Some(pin)`, the caller is the sole winner and must move its already-
+/// evaluated payload into [[fire_pin_target]], unlock, and consume `pin` with [[wait_notify]] or
+/// [[wait_notify_resume]] without recoverably trapping (or call [[wait_pin_abort]] on unwind).
+/// A late cancel cannot revoke this claim.
+@overflow(trap)
+pub fn wait_arm_try_claim(arm_a: u64, tag: u32) -> Option<FirePin> {
+    if tag < WAIT_CLAIM_FIRST { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
+    let meta: u64 = atomic_load_at<u64>(wl_addr(arm_a, WAIT_ARM_META), std.sync.Ordering.Relaxed)
+    let round_a: u64 = wl_round_from_arm_meta(arm_a, meta)
+    if !wait_round_try_pin(round_a, meta >> WAIT_ARM_GEN_SHIFT) { return Option<FirePin>.None }
+    let (_, won): (u32, bool) = atomic_cas_at<u32>(
+        wl_addr(round_a, WAIT_ROUND_CLAIM), WAIT_CLAIM_NONE, tag, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire,
+    )
+    if !won {
+        wait_round_unpin(round_a)
+        return Option<FirePin>.None
+    }
+    Option<FirePin>.Some(FirePin { round_a, tag, exclusive: true })
+}
+
+/// Notify-only: "look again", with no payload handoff.
+///
+/// Pin under the source lock (keeping `arm_a`'s round alive) and consume after unlock. If
+/// cancellation, timeout, a losing select arm, or a partial grant leaves work available, unlink
+/// the departing arm and forward via [[wait_line_relay_one_locked]] under the same lock.
+@overflow(trap)
+pub fn wait_arm_try_wake(arm_a: u64) -> Option<FirePin> {
+    let meta: u64 = atomic_load_at<u64>(wl_addr(arm_a, WAIT_ARM_META), std.sync.Ordering.Relaxed)
+    let round_a: u64 = wl_round_from_arm_meta(arm_a, meta)
+    if !wait_round_try_pin(round_a, meta >> WAIT_ARM_GEN_SHIFT) { return Option<FirePin>.None }
+    Option<FirePin>.Some(FirePin { round_a, tag: WAIT_CLAIM_NONE, exclusive: false })
+}
+
+/// Scans circular `line_a` from head to tail under the source lock without changing membership,
+/// skipping arms that cannot take a wake pin (stale, retiring, or saturated). Consume the returned
+/// pin with [[wait_notify]] or [[wait_notify_resume]] after unlock.
+@overflow(trap)
+pub fn wait_line_relay_one_locked(line_a: u64) -> Option<FirePin> {
+    let tail: u64 = wait_line_tail(line_a)
+    if tail == 0u64 { return Option<FirePin>.None }
+    let head: u64 = atomic_load_at<u64>(wl_addr(tail, WAIT_ARM_NEXT), std.sync.Ordering.Relaxed)
+    loop (cur: u64 = head) {
+        match move wait_arm_try_wake(cur) {
+            .Some(pin) => { break Option<FirePin>.Some(move pin) },
+            .None => {
+                if cur == tail { break Option<FirePin>.None }
+                continue(atomic_load_at<u64>(wl_addr(cur, WAIT_ARM_NEXT), std.sync.Ordering.Relaxed))
+            },
+        }
+    }
+}
+
+/// Pins an arm for a detached notify-only chain under the source lock (counted against
+/// [[WAIT_WAKE_REF_CAP]]). Must be consumed by [[wait_arm_fire_detached_chain]] or
+/// [[wait_arm_fire_detached_chain_with]].
+@overflow(trap)
+priv fn wait_arm_pin_wake_locked(arm_a: u64) -> bool {
+    let meta: u64 = atomic_load_at<u64>(wl_addr(arm_a, WAIT_ARM_META), std.sync.Ordering.Relaxed)
+    wait_round_try_pin(wl_round_from_arm_meta(arm_a, meta), meta >> WAIT_ARM_GEN_SHIFT)
+}
+
+/// Latches the cancellation-request bit [[WAIT_FLAG_CANCELLED]] on `round_a` without overwriting
+/// an existing `claim`, and returns a non-exclusive `FirePin` tagged [[WAIT_CLAIM_CANCEL]]. The
+/// first `0 -> 1` cancel transition per generation uses reserved slot [[WAIT_FIRING_REF_MAX]].
+/// Caller must keep `round_a`'s storage alive (for example via a hub lock or external lease) across
+/// this call; `gen` only rejects reuse of live storage.
+@overflow(trap)
+pub fn wait_round_try_cancel(round_a: u64, gen: u64) -> Option<FirePin> {
+    if wait_round_try_pin_cancel(round_a, gen) {
+        Option<FirePin>.Some(FirePin { round_a, tag: WAIT_CLAIM_CANCEL, exclusive: false })
+    } else {
+        Option<FirePin>.None
+    }
+}
+
+@overflow(trap)
+priv fn wait_round_try_pin_cancel(round_a: u64, gen: u64) -> bool {
+    let ctl_a: u64 = wl_addr(round_a, WAIT_ROUND_CTL)
+    loop (cur: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)) {
+        if wait_ctl_gen(cur) != gen { break false }
+        if wait_ctl_state(cur) >= WAIT_STATE_RETIRING || (cur & WAIT_FLAG_ABORTED) != 0u64 {
+            break false
+        }
+        let refs: u64 = wait_ctl_refs(cur)
+        if (cur & WAIT_FLAG_CANCELLED) != 0u64 {
+            if refs >= WAIT_WAKE_REF_CAP { break false }
+        } else if refs >= WAIT_FIRING_REF_MAX {
+            rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+        }
+        let (prev, won): (u64, bool) = atomic_cas_at<u64>(
+            ctl_a, cur, (cur | WAIT_FLAG_CANCELLED) + WAIT_FIRING_REF_ONE, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+        )
+        if won { break true }
+        continue(prev)
+    }
+}
+
+/// Latches [[WAIT_FLAG_CANCELLED]] and pins `arm_a`'s round under the cancel hub's lock.
+/// Must be linked onto the chain consumed by [[wait_arm_fire_detached_chain]] or
+/// [[wait_arm_fire_detached_chain_with]] after unlock.
+@overflow(trap)
+priv fn wait_arm_pin_cancel_locked(arm_a: u64) -> bool {
+    let meta: u64 = atomic_load_at<u64>(wl_addr(arm_a, WAIT_ARM_META), std.sync.Ordering.Relaxed)
+    wait_round_try_pin_cancel(wl_round_from_arm_meta(arm_a, meta), meta >> WAIT_ARM_GEN_SHIFT)
+}
+
+/// Consumes a pinned chain from [[wait_line_take_all_pinned]] after unlock, invoking `on_resume`
+/// for every [[WAIT_BACKEND_CONT]] round that crosses `PARKED -> READY` (each token retains its
+/// `firing_ref` pin until consumed by [[resume_token_consume]]). Cancellation was already latched
+/// at pin time. Reads `next` and `meta` before notifying each arm. `on_resume` must not recoverably
+/// trap across `_longjmp` while remaining arms are pinned. Returns the number of arms fired.
+@overflow(trap)
+pub fn wait_arm_fire_detached_chain_with(
+    head: u64,
+    on_resume: |move ResumeToken| -> () from { on_resume },
+) -> u64 {
+    loop (cur: u64 = head, fired: u64 = 0u64) {
+        if cur == 0u64 { break fired }
+        let next: u64 = atomic_load_at<u64>(wl_addr(cur, WAIT_ARM_NEXT), std.sync.Ordering.Relaxed)
+        let meta: u64 = atomic_load_at<u64>(wl_addr(cur, WAIT_ARM_META), std.sync.Ordering.Relaxed)
+        let round_a: u64 = wl_round_from_arm_meta(cur, meta)
+        match move wait_notify_resume(FirePin { round_a, tag: WAIT_CLAIM_NONE, exclusive: false }) {
+            .Some(tok) => on_resume(move tok),
+            .None => (),
+        }
+        continue(next, fired + 1u64)
+    }
+}
+
+/// Consumes a pinned chain from [[wait_line_take_all_pinned]] after unlock when no continuation
+/// scheduler sink is attached. Traps fatally if any [[WAIT_BACKEND_CONT]] arm crosses
+/// `PARKED -> READY` so a suspended continuation can never be silently dropped.
+@overflow(trap)
+pub fn wait_arm_fire_detached_chain(head: u64) -> u64 {
+    wait_arm_fire_detached_chain_with(head, |move tok| {
+        resume_token_consume(move tok)
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    })
+}
+
+@overflow(trap)
+priv fn wait_notify_inner(round_a: u64, exclusive: bool, abort_claim: bool) -> (bool, u64) {
+    let raw_target: u64 = atomic_load_at<u64>(wl_addr(round_a, WAIT_ROUND_TARGET), std.sync.Ordering.Relaxed)
+    let native: bool = wl_is_native(raw_target)
+    let cont: bool = wl_is_cont(raw_target)
+    let ctl_a: u64 = wl_addr(round_a, WAIT_ROUND_CTL)
+    let set_bit: u64 = if abort_claim { WAIT_FLAG_ABORTED } else if exclusive { WAIT_FLAG_PUBLISHED } else { 0u64 }
+    loop (cur: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)) {
+        let st: u64 = wait_ctl_state(cur)
+        let refs: u64 = wait_ctl_refs(cur)
+        if refs == 0u64 { rt_trap(TRAP_USE_AFTER_FREE | TRAP_FLAG_FATAL, 0u64) }
+        let active: bool = st < WAIT_STATE_RETIRING
+        let parked: bool = st == WAIT_STATE_PARKED
+        let pub_wake: bool = active
+            && (abort_claim || (exclusive && (cur & WAIT_FLAG_PUBLISHED) == 0u64))
+            && (cur & WAIT_FLAG_PUB_WAIT) != 0u64
+        let retire_wake: bool = st == WAIT_STATE_RETIRING && refs == 1u64 && (cur & WAIT_FLAG_RETIRE_WAIT) != 0u64
+        let wake_bell: bool = retire_wake || pub_wake || (native && (parked || st == WAIT_STATE_PARKING))
+        let keep_for_resume: bool = cont && parked
+        let next_st: u64 = if retire_wake {
+            WAIT_STATE_DRAINING
+        } else if active {
+            WAIT_STATE_READY
+        } else {
+            st
+        }
+        let masked: u64 = (cur & WAIT_STATE_CLEAR)
+            & (if pub_wake { WAIT_CTL_CLEAR_PUB_WAIT } else { 0xFFFF_FFFF_FFFF_FFFFu64 })
+            & (if retire_wake { WAIT_CTL_CLEAR_RETIRE_WAIT } else { 0xFFFF_FFFF_FFFF_FFFFu64 })
+        let base_next: u64 = masked | next_st | set_bit
+        let next: u64 = if wake_bell || keep_for_resume { base_next } else { base_next - WAIT_FIRING_REF_ONE }
+        let (prev, won): (u64, bool) = atomic_cas_at<u64>(
+            ctl_a, cur, next, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire,
+        )
+        if !won { continue(prev) }
+        if !wake_bell {
+            // Either the pin was fused-dropped above or transferred to the returned ResumeToken.
+            break (parked, raw_target)
+        }
+        if retire_wake {
+            wl_finish_draining_wake(round_a, ctl_a)
+        } else {
+            let _ = wl_bump_bell(round_a)
+            wake_one_u32(wl_addr(round_a, WAIT_ROUND_BELL))
+            if !keep_for_resume { wait_round_unpin(round_a) }
+        }
+        break (parked, raw_target)
+    }
+}
+
+/// Consumes `pin` for [[WAIT_BACKEND_NATIVE]] or [[WAIT_BACKEND_DET]] rounds after unlock,
+/// publishes [[WAIT_FLAG_PUBLISHED]] (for exclusive claims), advances active states to `READY`,
+/// wakes `bell` only when required, and drops `firing_ref` as its final touch to `round_a`.
+/// Traps fatally on [[WAIT_BACKEND_CONT]] rounds; use [[wait_notify_resume]] for continuations.
+/// Returns `true` iff this call performed the exact `PARKED -> READY` transition.
+@inline
+@overflow(trap)
+pub fn wait_notify(move pin: FirePin) -> bool {
+    let FirePin { round_a, tag: _, exclusive } = move pin
+    if wl_is_cont(atomic_load_at<u64>(wl_addr(round_a, WAIT_ROUND_TARGET), std.sync.Ordering.Relaxed)) {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    let (woke_parked, _): (bool, u64) = wait_notify_inner(round_a, exclusive, false)
+    woke_parked
+}
+
+/// Backend-aware companion to [[wait_notify]]: returns `.Some(ResumeToken)` (retaining `firing_ref`
+/// until [[resume_token_consume]]) iff a [[WAIT_BACKEND_CONT]] round crossed `PARKED -> READY`.
+@inline
+pub fn wait_notify_resume(move pin: FirePin) -> Option<ResumeToken> {
+    let FirePin { round_a, tag: _, exclusive } = move pin
+    let (woke_parked, raw_target): (bool, u64) = wait_notify_inner(round_a, exclusive, false)
+    if woke_parked && wl_is_cont(raw_target) {
+        Option<ResumeToken>.Some(ResumeToken { round_a, target: raw_target & WAIT_TARGET_ADDR_MASK })
+    } else {
+        Option<ResumeToken>.None
+    }
+}
+
+/// Aborts an in-flight `pin` (for example from a sender-side unwind hook) without setting
+/// [[WAIT_FLAG_PUBLISHED]], waking any parked waiter or retiring owner and dropping the pin's
+/// reference; only an exclusive pin latches [[WAIT_FLAG_ABORTED]] and wakes a [[WAIT_FLAG_PUB_WAIT]]
+/// sleeper, whereas a non-exclusive pin preserves any latched [[WAIT_FLAG_CANCELLED]] without
+/// aborting an independent exclusive claim. Returns `.Some(ResumeToken)` if a [[WAIT_BACKEND_CONT]]
+/// round crossed `PARKED -> READY`.
+@inline
+pub fn wait_pin_abort(move pin: FirePin) -> Option<ResumeToken> {
+    let FirePin { round_a, tag: _, exclusive } = move pin
+    let (woke_parked, raw_target): (bool, u64) = wait_notify_inner(round_a, false, exclusive)
+    if woke_parked && wl_is_cont(raw_target) {
+        Option<ResumeToken>.Some(ResumeToken { round_a, target: raw_target & WAIT_TARGET_ADDR_MASK })
+    } else {
+        Option<ResumeToken>.None
+    }
+}
+
+// Single-owner protocol: while sleeping for publication, `state` is never `PARKED`/`PARKING`, so
+// at most 1 exclusive publish plus `WAIT_FIRING_REF_MAX` (4095) delayed bumpers can increment the
+// 32-bit `bell` (far below `2^32`), making an untimed `park_point` wrap-free without polling.
+@cold
+@overflow(trap)
+priv fn wl_wait_published_slow(round_a: u64, ctl_a: u64) -> bool {
+    let bell_a: u64 = wl_addr(round_a, WAIT_ROUND_BELL)
+    loop (spin: u32 = 0u32) {
+        let cur: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)
+        if (cur & WAIT_FLAG_ABORTED) != 0u64 || wait_ctl_state(cur) >= WAIT_STATE_RETIRING { break false }
+        if (cur & WAIT_FLAG_PUBLISHED) != 0u64 { break true }
+        if spin < WAIT_DRAIN_SPINS && std.perf.steps() == 0u64 {
+            continue(spin + 1u32)
+        }
+        if std.os.target_os() == 3u8 { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
+        let snap: u32 = atomic_load_at<u32>(bell_a, std.sync.Ordering.SeqCst)
+        let cur2: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.SeqCst)
+        if (cur2 & WAIT_FLAG_ABORTED) != 0u64 || wait_ctl_state(cur2) >= WAIT_STATE_RETIRING { break false }
+        if (cur2 & WAIT_FLAG_PUBLISHED) != 0u64 { break true }
+        if (cur2 & WAIT_FLAG_PUB_WAIT) == 0u64 {
+            let (_, won): (u64, bool) = atomic_cas_at<u64>(
+                ctl_a, cur2, cur2 | WAIT_FLAG_PUB_WAIT, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire,
+            )
+            if !won { continue(spin) }
+        }
+        park_point(bell_a, snap, Option<u64>.None)
+        continue(spin)
+    }
+}
+
+/// Waits until an exclusive claimant that set `claim >= WAIT_CLAIM_FIRST` sets
+/// [[WAIT_FLAG_PUBLISHED]]. Returns `true` iff the payload was published on an active, unaborted
+/// round, or `false` if the round was aborted/retiring (callers must check this before reading a
+/// transferred payload). Registers [[WAIT_FLAG_PUB_WAIT]] only when parking so early claims emit
+/// zero `bell` wakes.
+@inline
+@overflow(trap)
+pub fn wait_round_wait_published(round_a: u64) -> bool {
+    let ctl_a: u64 = wl_addr(round_a, WAIT_ROUND_CTL)
+    let cur: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)
+    if (cur & WAIT_FLAG_ABORTED) != 0u64 || wait_ctl_state(cur) >= WAIT_STATE_RETIRING { return false }
+    if (cur & WAIT_FLAG_PUBLISHED) != 0u64 { return true }
+    wl_wait_published_slow(round_a, ctl_a)
+}
+
+/// Re-arms a `READY` or `RUNNING` round back to `ARMING` for another notify-only retry-loop pass.
+/// Returns `true` if a wakeup had moved the round to `READY` (caller should re-poll before parking).
+@overflow(trap)
+pub fn wait_round_rearm(round_a: u64) -> bool {
+    let ctl_a: u64 = wl_addr(round_a, WAIT_ROUND_CTL)
+    loop (cur: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)) {
+        let st: u64 = wait_ctl_state(cur)
+        if st != WAIT_STATE_READY && st != WAIT_STATE_RUNNING { break false }
+        let (prev, won): (u64, bool) = atomic_cas_at<u64>(
+            ctl_a, cur, (cur & WAIT_STATE_CLEAR) | WAIT_STATE_ARMING, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire,
+        )
+        if won { break st == WAIT_STATE_READY }
+        continue(prev)
+    }
+}
+
+/// Phase 1 of cooperative parking (`ARMING -> PARKING`). Returns `false` if a wakeup, exclusive
+/// claim, cancellation, or abort already arrived so the caller skips suspending the frame.
+@inline
+pub fn wait_round_begin_park_coop(round_a: u64) -> bool {
+    wait_round_begin_park_from(round_a, wait_round_ctl(round_a))
+}
+
+/// Retries CAS failures caused solely by `firing_ref` or metadata changes while rechecking state.
+@overflow(trap)
+priv fn wait_round_begin_park_from(round_a: u64, initial: u64) -> bool {
+    let ctl_a: u64 = wl_addr(round_a, WAIT_ROUND_CTL)
+    loop (cur: u64 = initial) {
+        if wait_ctl_state(cur) != WAIT_STATE_ARMING || (cur & (WAIT_FLAG_CANCELLED | WAIT_FLAG_ABORTED)) != 0u64 {
+            break false
+        }
+        if wait_round_claim(round_a) != WAIT_CLAIM_NONE { break false }
+        let (prev, won): (u64, bool) = atomic_cas_at<u64>(
+            ctl_a, cur, (cur & WAIT_STATE_CLEAR) | WAIT_STATE_PARKING, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire,
+        )
+        if won { break true }
+        continue(prev)
+    }
+}
+
+/// Phase 2 of cooperative parking (`PARKING -> PARKED`), invoked by the scheduler only *after*
+/// control returns from the suspended frame. Returns `true` if parked, or `false` if a concurrent
+/// wakeup/cancel raced it away from `PARKING` (scheduler must re-enqueue immediately).
+@overflow(trap)
+pub fn wait_round_commit_park_coop(round_a: u64) -> bool {
+    let ctl_a: u64 = wl_addr(round_a, WAIT_ROUND_CTL)
+    loop (cur: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)) {
+        if wait_ctl_state(cur) != WAIT_STATE_PARKING || (cur & (WAIT_FLAG_CANCELLED | WAIT_FLAG_ABORTED)) != 0u64 {
+            break false
+        }
+        let (prev, won): (u64, bool) = atomic_cas_at<u64>(
+            ctl_a, cur, (cur & WAIT_STATE_CLEAR) | WAIT_STATE_PARKED, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire,
+        )
+        if won { break true }
+        continue(prev)
+    }
+}
+
+/// Marks a `READY`, `ARMING`, or `PARKING` round `RUNNING` once resumed.
+@overflow(trap)
+pub fn wait_round_mark_running(round_a: u64) -> bool {
+    let ctl_a: u64 = wl_addr(round_a, WAIT_ROUND_CTL)
+    loop (cur: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)) {
+        let st: u64 = wait_ctl_state(cur)
+        if st == WAIT_STATE_RUNNING { break true }
+        if st != WAIT_STATE_READY && st != WAIT_STATE_ARMING && st != WAIT_STATE_PARKING { break false }
+        let (prev, won): (u64, bool) = atomic_cas_at<u64>(
+            ctl_a, cur, (cur & WAIT_STATE_CLEAR) | WAIT_STATE_RUNNING, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+        )
+        if won { break true }
+        continue(prev)
+    }
+}
+
+@overflow(trap)
+priv fn wait_round_resolve_claim(round_a: u64, claimed: u32) -> WaitParkStatus {
+    if claimed == WAIT_CLAIM_ABORTED { return WaitParkStatus.Aborted }
+    if claimed >= WAIT_CLAIM_FIRST && !wait_round_wait_published(round_a) {
+        return WaitParkStatus.Aborted
+    }
+    let _ = wait_round_mark_running(round_a)
+    if claimed == WAIT_CLAIM_CANCEL { WaitParkStatus.Cancelled }
+    else if claimed == WAIT_CLAIM_TIMEOUT { WaitParkStatus.TimedOut }
+    else { WaitParkStatus.Woken }
+}
+
+@overflow(trap)
+priv fn wait_round_finish_claim(round_a: u64, terminal_tag: u32, fallback: WaitParkStatus) -> WaitParkStatus {
+    let (prev, won): (u32, bool) = atomic_cas_at<u32>(
+        wl_addr(round_a, WAIT_ROUND_CLAIM), WAIT_CLAIM_NONE, terminal_tag, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire,
+    )
+    if won {
+        let _ = wait_round_mark_running(round_a)
+        return fallback
+    }
+    wait_round_resolve_claim(round_a, prev)
+}
+
+/// Parks the calling native OS thread on `round_a`'s private `bell` via [[park_point]] until a
+/// wakeup, cancellation, abort, or `deadline_ns` arrives. Traps if `round_a`'s backend is not
+/// [[WAIT_BACKEND_NATIVE]]. Reads no clock when `deadline_ns` is [[WAIT_DEADLINE_NONE]].
+/// Finite deadlines use the native monotonic clock ([[monotonic_ns]]). Callers running under VM
+/// cooperative fibers must pass [[WAIT_DEADLINE_NONE]] and arm a virtual timer externally (this
+/// module intentionally avoids referencing `std.tasks.fiber_*` so pure native tests stay un-tainted).
+/// On WASM (`target_os == 3`), timed waits return [[WaitParkStatus.TimedOut]] and untimed blocking
+/// waits trap fatally.
+@overflow(trap)
+pub fn wait_round_park_native(round_a: u64) -> WaitParkStatus {
+    if wait_round_backend(round_a) != WAIT_BACKEND_NATIVE {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+    }
+    let ctl_a: u64 = wl_addr(round_a, WAIT_ROUND_CTL)
+    let bell_a: u64 = wl_addr(round_a, WAIT_ROUND_BELL)
+    let dl: u64 = atomic_load_at<u64>(wl_addr(round_a, WAIT_ROUND_DEADLINE), std.sync.Ordering.Relaxed)
+    let has_dl: bool = dl != WAIT_DEADLINE_NONE
+    let init_now: u64 = if has_dl { monotonic_ns() } else { 0u64 }
+    let init_rem: u64 = if !has_dl { 0u64 } else { wait_initial_rem_ns(dl, init_now) }
+    loop (rem_ns: u64 = init_rem, last_now: u64 = init_now, fresh: bool = true) {
+        let cur: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)
+        let st: u64 = wait_ctl_state(cur)
+        if (cur & WAIT_FLAG_ABORTED) != 0u64 || st >= WAIT_STATE_RETIRING {
+            break WaitParkStatus.Aborted
+        }
+        let claimed: u32 = wait_round_claim(round_a)
+        if claimed != WAIT_CLAIM_NONE { break wait_round_resolve_claim(round_a, claimed) }
+        if (cur & WAIT_FLAG_CANCELLED) != 0u64 {
+            break wait_round_finish_claim(round_a, WAIT_CLAIM_CANCEL, WaitParkStatus.Cancelled)
+        }
+        if st == WAIT_STATE_READY {
+            let _ = wait_round_mark_running(round_a)
+            break WaitParkStatus.Woken
+        }
+        if st != WAIT_STATE_ARMING { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
+        let (step_ns, step_now): (u64, u64) = if !has_dl {
+            (0u64, 0u64)
+        } else if fresh {
+            (rem_ns, last_now)
+        } else {
+            let now: u64 = monotonic_ns()
+            let left: u64 = wait_initial_rem_ns(dl, now)
+            (if left < rem_ns { left } else { rem_ns }, if now > last_now { now } else { last_now })
+        }
+        if has_dl && step_ns == 0u64 {
+            break wait_round_finish_claim(round_a, WAIT_CLAIM_TIMEOUT, WaitParkStatus.TimedOut)
+        }
+        if std.os.target_os() == 3u8 {
+            if has_dl { break wait_round_finish_claim(round_a, WAIT_CLAIM_TIMEOUT, WaitParkStatus.TimedOut) }
+            rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+        }
+        let rem_opt: Option<u64> = if has_dl { Option<u64>.Some(step_ns) } else { Option<u64>.None }
+        let snap: u32 = atomic_load_at<u32>(bell_a, std.sync.Ordering.SeqCst)
+        let (_, parked): (u64, bool) = atomic_cas_at<u64>(
+            ctl_a, cur, (cur & WAIT_STATE_CLEAR) | WAIT_STATE_PARKED, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire,
+        )
+        if !parked { continue(step_ns, step_now, false) }
+        park_point(bell_a, snap, rem_opt)
+        loop (after: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)) {
+            if wait_ctl_state(after) != WAIT_STATE_PARKED { break }
+            let (prev, restored): (u64, bool) = atomic_cas_at<u64>(
+                ctl_a, after, (after & WAIT_STATE_CLEAR) | WAIT_STATE_ARMING, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire,
+            )
+            if restored { break }
+            continue(prev)
+        }
+        if !has_dl { continue(0u64, 0u64, true) }
+        // `park_point` only returns with `bell` unchanged once its full `step_ns` budget elapsed.
+        let bell_now: u32 = atomic_load_at<u32>(bell_a, std.sync.Ordering.Acquire)
+        if bell_now == snap { continue(0u64, step_now, true) }
+        continue(step_ns, step_now, false)
+    }
+}
+
+/// Owner-only helper closing a heap-pinned round during a recoverable `@export` `_longjmp` unwind
+/// so no late sender can claim `0 -> tag` into an abandoned frame. Must not be called concurrently
+/// with `wait_round_park_native`, `wait_round_wait_published`, `wait_round_retire`, or
+/// `wait_round_free` (cross-thread callers use [[wait_round_try_cancel]], or [[wait_pin_abort]] on
+/// an exclusive pin).
+/// No-op when `round_a` is already `IDLE`. Does not free `round_a` or dispose any already-published
+/// payload; the owner or deferred reclaimer must retire `round_a` before freeing `round_a` and its
+/// heap-pinned `target`.
+@overflow(trap)
+pub fn wait_round_abort_trap(round_a: u64) {
+    let ctl_a: u64 = wl_addr(round_a, WAIT_ROUND_CTL)
+    if wait_ctl_state(atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)) == WAIT_STATE_IDLE {
+        return
+    }
+    let _ = atomic_cas_at<u32>(
+        wl_addr(round_a, WAIT_ROUND_CLAIM), WAIT_CLAIM_NONE, WAIT_CLAIM_ABORTED, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire,
+    )
+    let native: bool = wl_is_native(atomic_load_at<u64>(wl_addr(round_a, WAIT_ROUND_TARGET), std.sync.Ordering.Relaxed))
+    let need_wake: bool = loop (cur: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)) {
+        let st: u64 = wait_ctl_state(cur)
+        if st == WAIT_STATE_IDLE { break false }
+        let next_st: u64 = if st == WAIT_STATE_DRAINING { WAIT_STATE_DRAINING } else { WAIT_STATE_RETIRING }
+        let had_waiter: bool = (cur & (WAIT_FLAG_PUB_WAIT | WAIT_FLAG_RETIRE_WAIT)) != 0u64
+            || (native && (st == WAIT_STATE_PARKED || st == WAIT_STATE_PARKING))
+        let next: u64 = ((cur & WAIT_STATE_CLEAR) & WAIT_CTL_CLEAR_WAITERS) | next_st | WAIT_FLAG_ABORTED
+        let (prev, won): (u64, bool) = atomic_cas_at<u64>(
+            ctl_a, cur, next, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire,
+        )
+        if won { break had_waiter }
+        continue(prev)
+    }
+    if need_wake {
+        let _ = wl_bump_bell(round_a)
+        wake_one_u32(wl_addr(round_a, WAIT_ROUND_BELL))
+    }
+}
+
+// Once `state >= WAIT_STATE_RETIRING`, no new pin can be acquired, so at most `WAIT_FIRING_REF_MAX`
+// (4095) `bell` bumps remain (far below `2^32`); untimed `park_point` in `RETIRE_WAIT` cannot wrap.
+// Only `WAIT_STATE_DRAINING` keeps the bounded `WAIT_DRAIN_FALLBACK_NS` slice in case the final
+// pin holder is preempted between `wake_one_u32` and its final `fetch_sub`.
+@cold
+@overflow(trap)
+priv fn wl_retire_slow(round_a: u64, ctl_a: u64) {
+    let bell_a: u64 = wl_addr(round_a, WAIT_ROUND_BELL)
+    loop (spin: u32 = 0u32, drain_spin: u32 = 0u32) {
+        let cur: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)
+        if wait_ctl_refs(cur) == 0u64 { break }
+        if wait_ctl_state(cur) == WAIT_STATE_DRAINING {
+            if drain_spin < WAIT_DRAINING_SPINS && std.perf.steps() == 0u64 {
+                continue(spin, drain_spin + 1u32)
+            }
+            if drain_spin < WAIT_DRAINING_YIELDS && std.perf.steps() == 0u64 {
+                pool_yield_now()
+                continue(spin, drain_spin + 1u32)
+            }
+            if std.os.target_os() == 3u8 { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
+            let snap: u32 = atomic_load_at<u32>(bell_a, std.sync.Ordering.Acquire)
+            if wait_ctl_refs(atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)) == 0u64 { break }
+            park_point(bell_a, snap, Option<u64>.Some(WAIT_DRAIN_FALLBACK_NS))
+            continue(spin, drain_spin)
+        }
+        if spin < WAIT_DRAIN_SPINS && std.perf.steps() == 0u64 {
+            continue(spin + 1u32, drain_spin)
+        }
+        if std.os.target_os() == 3u8 { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
+        let snap: u32 = atomic_load_at<u32>(bell_a, std.sync.Ordering.SeqCst)
+        let cur2: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.SeqCst)
+        if wait_ctl_refs(cur2) == 0u64 { break }
+        if wait_ctl_state(cur2) == WAIT_STATE_DRAINING { continue(spin, drain_spin) }
+        if (cur2 & WAIT_FLAG_RETIRE_WAIT) == 0u64 {
+            let (_, won): (u64, bool) = atomic_cas_at<u64>(
+                ctl_a, cur2, cur2 | WAIT_FLAG_RETIRE_WAIT, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire,
+            )
+            if !won { continue(spin, drain_spin) }
+        }
+        park_point(bell_a, snap, Option<u64>.None)
+        continue(spin, drain_spin)
+    }
+}
+
+/// Transitions `round_a` to `RETIRING`, waits until every outstanding [[FirePin]] and
+/// [[ResumeToken]] drops (`firing_ref == 0`) via the lifetime-safe [[WAIT_FLAG_RETIRE_WAIT]] ->
+/// [[WAIT_STATE_DRAINING]] handshake, and stores `IDLE` so `round_a` can be reset or freed.
+/// Preserves [[WAIT_FLAG_PUBLISHED]] and [[WAIT_FLAG_ABORTED]] observed after draining until the
+/// next [[wait_round_reset]] so post-abort cleanup can tell whether a sender published an
+/// initialized payload (or called [[wait_pin_abort]]) during retirement. Owner-only; unlink (or
+/// confirm [[wait_arm_is_detached]] for) every arm first.
+@overflow(trap)
+pub fn wait_round_retire(round_a: u64) {
+    let ctl_a: u64 = wl_addr(round_a, WAIT_ROUND_CTL)
+    let (gen, init_refs, init_ctl): (u64, u64, u64) = loop (cur: u64 = atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)) {
+        let g: u64 = wait_ctl_gen(cur)
+        let st: u64 = wait_ctl_state(cur)
+        if st == WAIT_STATE_IDLE { return }
+        if st == WAIT_STATE_RETIRING || st == WAIT_STATE_DRAINING { break (g, wait_ctl_refs(cur), cur) }
+        let next: u64 = ((cur & WAIT_STATE_CLEAR) & WAIT_CTL_CLEAR_WAITERS) | WAIT_STATE_RETIRING
+        let (prev, won): (u64, bool) = atomic_cas_at<u64>(
+            ctl_a, cur, next, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire,
+        )
+        if won { break (g, wait_ctl_refs(cur), next) }
+        continue(prev)
+    }
+    let final_ctl: u64 = if init_refs != 0u64 {
+        wl_retire_slow(round_a, ctl_a)
+        atomic_load_at<u64>(ctl_a, std.sync.Ordering.Acquire)
+    } else {
+        init_ctl
+    }
+    let keep_flags: u64 = final_ctl & (WAIT_FLAG_PUBLISHED | WAIT_FLAG_ABORTED)
+    atomic_store_at<u64>(ctl_a, wait_ctl_pack(WAIT_STATE_IDLE, keep_flags, 0u64, gen), std.sync.Ordering.Release)
+}
+
+/// Step-uncounted (`@cold`, zero counted callees) bulk detach+pin companion to
+/// [[wait_line_take_all_pinned]] for paths reachable from recoverable `@export` step budgets.
+@cold
+@overflow(wrap)
+pub fn wait_line_detach_all_uc(line_a: u64, is_cancel: bool, acc: u64) -> u64 {
+    if line_a == 0u64 || (line_a & WAIT_ARM_DETACHED_BIT) != 0u64 || (std.perf.steps() == 0u64 && (line_a & WAIT_LINE_ALIGN_MASK) != 0u64) {
+        rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+        return acc
+    }
+    let tail: u64 = atomic_load_at<u64>(line_a, std.sync.Ordering.Relaxed)
+    if tail == 0u64 { return acc }
+    let head: u64 = atomic_load_at<u64>(tail + WAIT_ARM_NEXT, std.sync.Ordering.Relaxed)
+    atomic_store_at<u64>(tail + WAIT_ARM_NEXT, 0u64, std.sync.Ordering.Relaxed)
+    atomic_store_at<u64>(line_a, 0u64, std.sync.Ordering.Relaxed)
+    let detached_tag: u64 = line_a | WAIT_ARM_DETACHED_BIT
+    let cur: u64 = head
+    let out: u64 = acc
+    while cur != 0u64 {
+        let next: u64 = atomic_load_at<u64>(cur + WAIT_ARM_NEXT, std.sync.Ordering.Relaxed)
+        let meta: u64 = atomic_load_at<u64>(cur + WAIT_ARM_META, std.sync.Ordering.Relaxed)
+        let gen: u64 = meta >> WAIT_ARM_GEN_SHIFT
+        let off: u64 = WAIT_ROUND_BYTES + (meta & WAIT_ARM_INDEX_MASK) * WAIT_ARM_BYTES
+        let round_a: u64 = cur - off
+        atomic_store_at<u64>(cur + WAIT_ARM_PREV, 0u64, std.sync.Ordering.Relaxed)
+        let pinned: bool = if cur <= off {
+            rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+            false
+        } else {
+            loop (c: u64 = atomic_load_at<u64>(round_a, std.sync.Ordering.Acquire)) {
+                if (c >> WAIT_GEN_SHIFT) != gen || (c & WAIT_STATE_MASK) >= WAIT_STATE_RETIRING || (c & WAIT_FLAG_ABORTED) != 0u64 {
+                    break false
+                }
+                let refs: u64 = (c >> WAIT_REF_SHIFT) & WAIT_REF_MASK
+                let first_cancel: bool = is_cancel && (c & WAIT_FLAG_CANCELLED) == 0u64
+                if first_cancel && refs >= WAIT_FIRING_REF_MAX {
+                    rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+                    break false
+                }
+                let cap: u64 = if first_cancel { WAIT_FIRING_REF_MAX } else { WAIT_WAKE_REF_CAP }
+                if refs >= cap { break false }
+                let want: u64 = (if is_cancel { c | WAIT_FLAG_CANCELLED } else { c }) + WAIT_FIRING_REF_ONE
+                let (prev, won): (u64, bool) = atomic_cas_at<u64>(round_a, c, want, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+                if won { break true }
+                continue(prev)
+            }
+        }
+        atomic_store_at<u64>(cur + WAIT_ARM_NEXT, if pinned { out } else { 0u64 }, std.sync.Ordering.Relaxed)
+        atomic_store_at<u64>(cur + WAIT_ARM_LINE, detached_tag, std.sync.Ordering.Release)
+        if pinned { out = cur }
+        cur = next
+    }
+    out
+}
+
+/// Step-uncounted (`@cold`, zero counted callees) companion to [[wait_arm_fire_detached_chain]].
+/// Traps fatally if any non-native arm crosses `PARKED -> READY` without a scheduler sink.
+@cold
+@overflow(wrap)
+pub fn wait_line_fire_chain_uc(head: u64) -> u64 {
+    let cur: u64 = head
+    let fired: u64 = 0u64
+    while cur != 0u64 {
+        let next: u64 = atomic_load_at<u64>(cur + WAIT_ARM_NEXT, std.sync.Ordering.Relaxed)
+        let meta: u64 = atomic_load_at<u64>(cur + WAIT_ARM_META, std.sync.Ordering.Relaxed)
+        let off: u64 = WAIT_ROUND_BYTES + (meta & WAIT_ARM_INDEX_MASK) * WAIT_ARM_BYTES
+        let round_a: u64 = cur - off
+        let raw_target: u64 = atomic_load_at<u64>(round_a + WAIT_ROUND_TARGET, std.sync.Ordering.Relaxed)
+        let backend: u64 = raw_target & WAIT_TARGET_BACKEND_MASK
+        let native: bool = backend == WAIT_BACKEND_NATIVE.to_u64()
+        loop (c: u64 = atomic_load_at<u64>(round_a, std.sync.Ordering.Acquire)) {
+            let st: u64 = c & WAIT_STATE_MASK
+            let refs: u64 = (c >> WAIT_REF_SHIFT) & WAIT_REF_MASK
+            if refs == 0u64 { rt_trap(TRAP_USE_AFTER_FREE | TRAP_FLAG_FATAL, 0u64); break }
+            let parked: bool = st == WAIT_STATE_PARKED
+            let retire_wake: bool = st == WAIT_STATE_RETIRING && refs == 1u64 && (c & WAIT_FLAG_RETIRE_WAIT) != 0u64
+            let wake_bell: bool = retire_wake || (native && (parked || st == WAIT_STATE_PARKING))
+            let next_st: u64 = if retire_wake { WAIT_STATE_DRAINING } else if st < WAIT_STATE_RETIRING { WAIT_STATE_READY } else { st }
+            let masked: u64 = (c & WAIT_STATE_CLEAR) & (if retire_wake { WAIT_CTL_CLEAR_RETIRE_WAIT } else { 0xFFFF_FFFF_FFFF_FFFFu64 })
+            let base_next: u64 = masked | next_st
+            let want: u64 = if wake_bell || (!native && parked) { base_next } else { base_next - WAIT_FIRING_REF_ONE }
+            let (prev, won): (u64, bool) = atomic_cas_at<u64>(round_a, c, want, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire)
+            if !won { continue(prev) }
+            if wake_bell {
+                let bell_a: u64 = round_a + WAIT_ROUND_BELL
+                let _ = atomic_fetch_add_at<u32>(bell_a, 1u32, std.sync.Ordering.SeqCst)
+                wake_one_u32_raw(bell_a)
+                if retire_wake {
+                    let _ = atomic_fetch_sub_at<u64>(round_a, WAIT_FIRING_REF_ONE, std.sync.Ordering.AcqRel)
+                } else {
+                    // Unpin with RETIRE_WAIT -> DRAINING handshake inline (zero counted callees).
+                    loop (u: u64 = atomic_load_at<u64>(round_a, std.sync.Ordering.Acquire)) {
+                        let ur: u64 = (u >> WAIT_REF_SHIFT) & WAIT_REF_MASK
+                        if ur == 0u64 { rt_trap(TRAP_USE_AFTER_FREE | TRAP_FLAG_FATAL, 0u64); break }
+                        if (u & WAIT_STATE_MASK) == WAIT_STATE_RETIRING && ur == 1u64 && (u & WAIT_FLAG_RETIRE_WAIT) != 0u64 {
+                            let un: u64 = ((u & WAIT_STATE_CLEAR) & WAIT_CTL_CLEAR_RETIRE_WAIT) | WAIT_STATE_DRAINING
+                            let (up, uok): (u64, bool) = atomic_cas_at<u64>(round_a, u, un, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire)
+                            if !uok { continue(up) }
+                            let _ = atomic_fetch_add_at<u32>(bell_a, 1u32, std.sync.Ordering.SeqCst)
+                            wake_one_u32_raw(bell_a)
+                            let _ = atomic_fetch_sub_at<u64>(round_a, WAIT_FIRING_REF_ONE, std.sync.Ordering.AcqRel)
+                            break
+                        }
+                        let (up, uok): (u64, bool) = atomic_cas_at<u64>(round_a, u, u - WAIT_FIRING_REF_ONE, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+                        if uok { break }
+                        continue(up)
+                    }
+                }
+            }
+            if !native && parked {
+                rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+            }
+            break
+        }
+        fired = fired + 1u64
+        cur = next
+    }
+    fired
+}
+
+/// Step-uncounted (`@cold`, zero counted callees) detach-and-fire while the caller holds `line_a`'s
+/// lock, used by `CancelHub` so a recoverable step trap cannot split detach from fire.
+@cold
+pub fn wait_line_drain_and_fire_uc(line_a: u64, is_cancel: bool) {
+    let head: u64 = wait_line_detach_all_uc(line_a, is_cancel, 0u64)
+    if head != 0u64 { let _ = wait_line_fire_chain_uc(head) }
+}
+
+/// `std.sync.WaitFlag.state` bit shared with `std.sync.WaitFlag` (internal to `std.rt`).
+pub const WAIT_FLAG_STATE_SET: u32 = 1u32
+/// `std.sync.WaitFlag.state` bit shared with `std.sync.WaitFlag` (internal to `std.rt`).
+pub const WAIT_FLAG_STATE_HAS_WAKE: u32 = 2u32
+/// `std.sync.WaitFlag.state` bit shared with `std.sync.WaitFlag` (internal to `std.rt`).
+pub const WAIT_FLAG_STATE_HAS_LINE: u32 = 4u32
+
+/// Step-uncounted (`@cold`, zero counted callees) commit path for `std.sync.WaitFlag.notify_all`:
+/// atomically publishes `SET` (`1`), wakes `state`, wakes `wake` if `HAS_WAKE` (`2`), and if
+/// `HAS_LINE` (`4`) acquires the raw 4 B leaf lock (`0=unlocked, 1=locked, 2=contended`), detaches
+/// `line_a`, unlocks, and fires every pinned waiter without releasing to a step-counted caller.
+@cold
+@overflow(wrap)
+pub fn wait_flag_notify_commit_uc(state_a: u64, wake_a: u64, line_a: u64, lock_a: u64) {
+    let prev: u32 = atomic_fetch_or_at<u32>(state_a, WAIT_FLAG_STATE_SET, std.sync.Ordering.SeqCst)
+    if (prev & WAIT_FLAG_STATE_SET) != 0u32 { return }
+    wake_all_u32_raw(state_a)
+    if (prev & WAIT_FLAG_STATE_HAS_WAKE) != 0u32 {
+        let _ = atomic_fetch_add_at<u32>(wake_a, 1u32, std.sync.Ordering.SeqCst)
+        wake_all_u32_raw(wake_a)
+    }
+    if (prev & WAIT_FLAG_STATE_HAS_LINE) == 0u32 { return }
+    let (lc0, lwon0): (u32, bool) = atomic_cas_at<u32>(lock_a, std.sync.MUTEX_UNLOCKED, std.sync.MUTEX_LOCKED, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed)
+    if !lwon0 {
+        let lc: u32 = lc0
+        let spins: u32 = 0u32
+        while lc == std.sync.MUTEX_LOCKED && spins < 40u32 {
+            lc = atomic_load_at<u32>(lock_a, std.sync.Ordering.Relaxed)
+            spins = spins + 1u32
+        }
+        let parked: bool = false
+        loop {
+            if lc == std.sync.MUTEX_UNLOCKED {
+                let want: u32 = if parked { std.sync.MUTEX_LOCKED_CONTENDED } else { std.sync.MUTEX_LOCKED }
+                let (lp, ok): (u32, bool) = atomic_cas_at<u32>(lock_a, std.sync.MUTEX_UNLOCKED, want, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed)
+                if ok { break }
+                lc = lp
+                continue
+            }
+            if lc == std.sync.MUTEX_LOCKED {
+                let (lp, sw): (u32, bool) = atomic_cas_at<u32>(lock_a, std.sync.MUTEX_LOCKED, std.sync.MUTEX_LOCKED_CONTENDED, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed)
+                if !sw { lc = lp; continue }
+            }
+            parked = true
+            park_u32_raw(lock_a, std.sync.MUTEX_LOCKED_CONTENDED)
+            lc = atomic_load_at<u32>(lock_a, std.sync.Ordering.Relaxed)
+        }
+    }
+    let head: u64 = wait_line_detach_all_uc(line_a, false, 0u64)
+    let uprev: u32 = atomic_swap_at<u32>(lock_a, std.sync.MUTEX_UNLOCKED, std.sync.Ordering.Release)
+    if uprev == std.sync.MUTEX_LOCKED_CONTENDED { wake_one_u32_raw(lock_a) }
+    if head != 0u64 { let _ = wait_line_fire_chain_uc(head) }
+}

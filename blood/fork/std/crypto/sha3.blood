@@ -1,0 +1,1018 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// FIPS 202 SHA-3 (`SHA3-224`, `SHA3-256`, `SHA3-384`, `SHA3-512`) cryptographic hash functions,
+/// legacy (pre-FIPS 202) `Keccak-256`, and `SHAKE128` / `SHAKE256` extendable-output functions
+/// (XOFs) over Keccak-f[1600].
+///
+/// Pure Blood, zero heap allocations for streaming hashers/XOFs, fixed-size `sha3_*` /
+/// `keccak256` helpers, and slice-filling `sha3_*_into` / `keccak256_into` / `shake*_into`
+/// helpers; variable-length [[shake128]] and [[shake256]] allocate the returned `Vec<u8>` once
+/// (and allocate nothing when `out_len == 0`).
+/// Keccak-f[1600] runs 24 rounds with compile-time lane indices and literal rotation counts, so
+/// execution performs no secret-dependent branches, table lookups, or divisions.
+///
+/// All explicit stack and struct buffers holding the 1600-bit sponge state are wiped in place via
+/// DSE-proof opaque zero stores and masked read-back before return or on `wipe`, `finish`, and
+/// `finish_into_wipe`. Clearing CPU registers, LLVM backend spill slots, and unoptimized
+/// (`--dev` / `-O0`) aggregate-copy temporaries is best-effort.
+///
+/// Tests: `sha3_tests.blood`.
+namespace std.crypto;
+
+/// SHA3-224 digest length in bytes (FIPS 202 §6.1).
+pub const SHA3_224_LEN: u64 = 28
+
+/// SHA3-224 sponge rate in bytes (`1152` bits, FIPS 202 §6.1).
+pub const SHA3_224_RATE: u64 = 144
+
+/// SHA3-256 digest length in bytes (FIPS 202 §6.1).
+pub const SHA3_256_LEN: u64 = 32
+
+/// SHA3-256 sponge rate in bytes (`1088` bits, FIPS 202 §6.1).
+pub const SHA3_256_RATE: u64 = 136
+
+/// SHA3-384 digest length in bytes (FIPS 202 §6.1).
+pub const SHA3_384_LEN: u64 = 48
+
+/// SHA3-384 sponge rate in bytes (`832` bits, FIPS 202 §6.1).
+pub const SHA3_384_RATE: u64 = 104
+
+/// SHA3-512 digest length in bytes (FIPS 202 §6.1).
+pub const SHA3_512_LEN: u64 = 64
+
+/// SHA3-512 sponge rate in bytes (`576` bits, FIPS 202 §6.1).
+pub const SHA3_512_RATE: u64 = 72
+
+/// SHAKE128 sponge rate in bytes (`1344` bits, FIPS 202 §6.2).
+pub const SHAKE128_RATE: u64 = 168
+
+/// SHAKE256 sponge rate in bytes (`1088` bits, FIPS 202 §6.2).
+pub const SHAKE256_RATE: u64 = 136
+
+/// Legacy Keccak-256 digest length in bytes (pre-FIPS 202 `Keccak[512]`).
+pub const KECCAK256_LEN: u64 = 32
+
+/// Legacy Keccak-256 sponge rate in bytes (`1088` bits, pre-FIPS 202 `Keccak[512]`).
+pub const KECCAK256_RATE: u64 = 136
+
+/// FIPS 202 §6.1 SHA-3 domain suffix `01` combined with `pad10*1` leading `1` (LSB-first `0x06`).
+priv const SHA3_DOMAIN: u8 = 0x06u8
+
+/// FIPS 202 §6.2 SHAKE domain suffix `1111` combined with `pad10*1` leading `1` (LSB-first `0x1f`).
+priv const SHAKE_DOMAIN: u8 = 0x1fu8
+
+/// Legacy (pre-FIPS 202) Keccak `pad10*1` leading `1` with no SHA-3 domain suffix (LSB-first `0x01`).
+priv const KECCAK_DOMAIN: u8 = 0x01u8
+
+/// Keccak-f[1600] `iota` round constants split into even (`RC[2*r]`) and odd (`RC[2*r + 1]`)
+/// 12-entry tables (FIPS 202 §3.2.5, Algorithm 5) so `0..12` double-round loops have no bounds split.
+priv const KECCAK_RC_EVEN: [u64; 12] = [
+    0x0000000000000001u64, 0x800000000000808au64, 0x000000000000808bu64, 0x8000000080008081u64,
+    0x000000000000008au64, 0x0000000080008009u64, 0x000000008000808bu64, 0x8000000000008089u64,
+    0x8000000000008002u64, 0x000000000000800au64, 0x8000000080008081u64, 0x0000000080000001u64,
+]
+priv const KECCAK_RC_ODD: [u64; 12] = [
+    0x0000000000008082u64, 0x8000000080008000u64, 0x0000000080000001u64, 0x8000000000008009u64,
+    0x0000000000000088u64, 0x000000008000000au64, 0x800000000000008bu64, 0x8000000000008003u64,
+    0x8000000000000080u64, 0x800000008000000au64, 0x8000000000008080u64, 0x8000000080008008u64,
+]
+
+/// Zeroes all 25 Keccak lanes via volatile memset (matching `sha_wipe_u32_8`).
+@inline(always)
+priv fn keccak_wipe_state(mut st: [u64; 25]) {
+    std.mem.volatile_zero_slice(mut st)
+}
+
+/// FIPS 202 §3.3 Keccak-f[1600] (`Keccak-p[1600, 24]`) permutation in place over 25 little-endian
+/// `u64` lanes laid out as `st[x + 5 * y]`, double-round unrolled with interleaved theta parity.
+@overflow(wrap)
+priv fn keccak_f1600(mut st: [u64; 25]) {
+    let a0: u64 = st[0]; let a1: u64 = st[1]; let a2: u64 = st[2]; let a3: u64 = st[3]; let a4: u64 = st[4]
+    let a5: u64 = st[5]; let a6: u64 = st[6]; let a7: u64 = st[7]; let a8: u64 = st[8]; let a9: u64 = st[9]
+    let a10: u64 = st[10]; let a11: u64 = st[11]; let a12: u64 = st[12]; let a13: u64 = st[13]; let a14: u64 = st[14]
+    let a15: u64 = st[15]; let a16: u64 = st[16]; let a17: u64 = st[17]; let a18: u64 = st[18]; let a19: u64 = st[19]
+    let a20: u64 = st[20]; let a21: u64 = st[21]; let a22: u64 = st[22]; let a23: u64 = st[23]; let a24: u64 = st[24]
+    let e0: u64 = 0; let e1: u64 = 0; let e2: u64 = 0; let e3: u64 = 0; let e4: u64 = 0
+    let e5: u64 = 0; let e6: u64 = 0; let e7: u64 = 0; let e8: u64 = 0; let e9: u64 = 0
+    let e10: u64 = 0; let e11: u64 = 0; let e12: u64 = 0; let e13: u64 = 0; let e14: u64 = 0
+    let e15: u64 = 0; let e16: u64 = 0; let e17: u64 = 0; let e18: u64 = 0; let e19: u64 = 0
+    let e20: u64 = 0; let e21: u64 = 0; let e22: u64 = 0; let e23: u64 = 0; let e24: u64 = 0
+    let d0: u64 = 0; let d1: u64 = 0; let d2: u64 = 0; let d3: u64 = 0; let d4: u64 = 0
+    let b0: u64 = 0; let b1: u64 = 0; let b2: u64 = 0; let b3: u64 = 0; let b4: u64 = 0
+    let c0: u64 = a0 ^ a5 ^ a10 ^ a15 ^ a20; let c1: u64 = a1 ^ a6 ^ a11 ^ a16 ^ a21; let c2: u64 = a2 ^ a7 ^ a12 ^ a17 ^ a22; let c3: u64 = a3 ^ a8 ^ a13 ^ a18 ^ a23; let c4: u64 = a4 ^ a9 ^ a14 ^ a19 ^ a24
+    for r in 0..12u64 {
+        d0 = c4 ^ c1.rotate_left(1); d1 = c0 ^ c2.rotate_left(1); d2 = c1 ^ c3.rotate_left(1); d3 = c2 ^ c4.rotate_left(1); d4 = c3 ^ c0.rotate_left(1)
+        b0 = a0 ^ d0; b1 = (a6 ^ d1).rotate_left(44); b2 = (a12 ^ d2).rotate_left(43); b3 = (a18 ^ d3).rotate_left(21); b4 = (a24 ^ d4).rotate_left(14)
+        e0 = b0 ^ ((~b1) & b2) ^ KECCAK_RC_EVEN[r]; e1 = b1 ^ ((~b2) & b3); e2 = b2 ^ ((~b3) & b4); e3 = b3 ^ ((~b4) & b0); e4 = b4 ^ ((~b0) & b1)
+        c0 = e0; c1 = e1; c2 = e2; c3 = e3; c4 = e4
+        b0 = (a3 ^ d3).rotate_left(28); b1 = (a9 ^ d4).rotate_left(20); b2 = (a10 ^ d0).rotate_left(3); b3 = (a16 ^ d1).rotate_left(45); b4 = (a22 ^ d2).rotate_left(61)
+        e5 = b0 ^ ((~b1) & b2); e6 = b1 ^ ((~b2) & b3); e7 = b2 ^ ((~b3) & b4); e8 = b3 ^ ((~b4) & b0); e9 = b4 ^ ((~b0) & b1)
+        c0 ^= e5; c1 ^= e6; c2 ^= e7; c3 ^= e8; c4 ^= e9
+        b0 = (a1 ^ d1).rotate_left(1); b1 = (a7 ^ d2).rotate_left(6); b2 = (a13 ^ d3).rotate_left(25); b3 = (a19 ^ d4).rotate_left(8); b4 = (a20 ^ d0).rotate_left(18)
+        e10 = b0 ^ ((~b1) & b2); e11 = b1 ^ ((~b2) & b3); e12 = b2 ^ ((~b3) & b4); e13 = b3 ^ ((~b4) & b0); e14 = b4 ^ ((~b0) & b1)
+        c0 ^= e10; c1 ^= e11; c2 ^= e12; c3 ^= e13; c4 ^= e14
+        b0 = (a4 ^ d4).rotate_left(27); b1 = (a5 ^ d0).rotate_left(36); b2 = (a11 ^ d1).rotate_left(10); b3 = (a17 ^ d2).rotate_left(15); b4 = (a23 ^ d3).rotate_left(56)
+        e15 = b0 ^ ((~b1) & b2); e16 = b1 ^ ((~b2) & b3); e17 = b2 ^ ((~b3) & b4); e18 = b3 ^ ((~b4) & b0); e19 = b4 ^ ((~b0) & b1)
+        c0 ^= e15; c1 ^= e16; c2 ^= e17; c3 ^= e18; c4 ^= e19
+        b0 = (a2 ^ d2).rotate_left(62); b1 = (a8 ^ d3).rotate_left(55); b2 = (a14 ^ d4).rotate_left(39); b3 = (a15 ^ d0).rotate_left(41); b4 = (a21 ^ d1).rotate_left(2)
+        e20 = b0 ^ ((~b1) & b2); e21 = b1 ^ ((~b2) & b3); e22 = b2 ^ ((~b3) & b4); e23 = b3 ^ ((~b4) & b0); e24 = b4 ^ ((~b0) & b1)
+        c0 ^= e20; c1 ^= e21; c2 ^= e22; c3 ^= e23; c4 ^= e24
+        d0 = c4 ^ c1.rotate_left(1); d1 = c0 ^ c2.rotate_left(1); d2 = c1 ^ c3.rotate_left(1); d3 = c2 ^ c4.rotate_left(1); d4 = c3 ^ c0.rotate_left(1)
+        b0 = e0 ^ d0; b1 = (e6 ^ d1).rotate_left(44); b2 = (e12 ^ d2).rotate_left(43); b3 = (e18 ^ d3).rotate_left(21); b4 = (e24 ^ d4).rotate_left(14)
+        a0 = b0 ^ ((~b1) & b2) ^ KECCAK_RC_ODD[r]; a1 = b1 ^ ((~b2) & b3); a2 = b2 ^ ((~b3) & b4); a3 = b3 ^ ((~b4) & b0); a4 = b4 ^ ((~b0) & b1)
+        c0 = a0; c1 = a1; c2 = a2; c3 = a3; c4 = a4
+        b0 = (e3 ^ d3).rotate_left(28); b1 = (e9 ^ d4).rotate_left(20); b2 = (e10 ^ d0).rotate_left(3); b3 = (e16 ^ d1).rotate_left(45); b4 = (e22 ^ d2).rotate_left(61)
+        a5 = b0 ^ ((~b1) & b2); a6 = b1 ^ ((~b2) & b3); a7 = b2 ^ ((~b3) & b4); a8 = b3 ^ ((~b4) & b0); a9 = b4 ^ ((~b0) & b1)
+        c0 ^= a5; c1 ^= a6; c2 ^= a7; c3 ^= a8; c4 ^= a9
+        b0 = (e1 ^ d1).rotate_left(1); b1 = (e7 ^ d2).rotate_left(6); b2 = (e13 ^ d3).rotate_left(25); b3 = (e19 ^ d4).rotate_left(8); b4 = (e20 ^ d0).rotate_left(18)
+        a10 = b0 ^ ((~b1) & b2); a11 = b1 ^ ((~b2) & b3); a12 = b2 ^ ((~b3) & b4); a13 = b3 ^ ((~b4) & b0); a14 = b4 ^ ((~b0) & b1)
+        c0 ^= a10; c1 ^= a11; c2 ^= a12; c3 ^= a13; c4 ^= a14
+        b0 = (e4 ^ d4).rotate_left(27); b1 = (e5 ^ d0).rotate_left(36); b2 = (e11 ^ d1).rotate_left(10); b3 = (e17 ^ d2).rotate_left(15); b4 = (e23 ^ d3).rotate_left(56)
+        a15 = b0 ^ ((~b1) & b2); a16 = b1 ^ ((~b2) & b3); a17 = b2 ^ ((~b3) & b4); a18 = b3 ^ ((~b4) & b0); a19 = b4 ^ ((~b0) & b1)
+        c0 ^= a15; c1 ^= a16; c2 ^= a17; c3 ^= a18; c4 ^= a19
+        b0 = (e2 ^ d2).rotate_left(62); b1 = (e8 ^ d3).rotate_left(55); b2 = (e14 ^ d4).rotate_left(39); b3 = (e15 ^ d0).rotate_left(41); b4 = (e21 ^ d1).rotate_left(2)
+        a20 = b0 ^ ((~b1) & b2); a21 = b1 ^ ((~b2) & b3); a22 = b2 ^ ((~b3) & b4); a23 = b3 ^ ((~b4) & b0); a24 = b4 ^ ((~b0) & b1)
+        c0 ^= a20; c1 ^= a21; c2 ^= a22; c3 ^= a23; c4 ^= a24
+    }
+    st[0] = a0; st[1] = a1; st[2] = a2; st[3] = a3; st[4] = a4
+    st[5] = a5; st[6] = a6; st[7] = a7; st[8] = a8; st[9] = a9
+    st[10] = a10; st[11] = a11; st[12] = a12; st[13] = a13; st[14] = a14
+    st[15] = a15; st[16] = a16; st[17] = a17; st[18] = a18; st[19] = a19
+    st[20] = a20; st[21] = a21; st[22] = a22; st[23] = a23; st[24] = a24
+}
+
+/// Absorbs all complete 136-byte blocks starting at `start` in `data` using unrolled sliced
+/// 64-bit little-endian loads, returning the updated byte offset. Shared by `SHA3-256`,
+/// `SHAKE256`, and legacy `Keccak-256`.
+@overflow(wrap)
+priv fn keccak_absorb_blocks_136(mut st: [u64; 25], data: [u8], start: u64) -> u64 {
+    let n: u64 = data.len
+    if start > n || n < 136u64 { return start }
+    let limit: u64 = n - 136u64
+    let at: u64 = start
+    while at <= limit {
+        let blk: [u8] = data[at..(at + 136u64)]
+        st[0] ^= std.bytes.load_u64_le(blk, 0u64); st[1] ^= std.bytes.load_u64_le(blk, 8u64); st[2] ^= std.bytes.load_u64_le(blk, 16u64); st[3] ^= std.bytes.load_u64_le(blk, 24u64)
+        st[4] ^= std.bytes.load_u64_le(blk, 32u64); st[5] ^= std.bytes.load_u64_le(blk, 40u64); st[6] ^= std.bytes.load_u64_le(blk, 48u64); st[7] ^= std.bytes.load_u64_le(blk, 56u64)
+        st[8] ^= std.bytes.load_u64_le(blk, 64u64); st[9] ^= std.bytes.load_u64_le(blk, 72u64); st[10] ^= std.bytes.load_u64_le(blk, 80u64); st[11] ^= std.bytes.load_u64_le(blk, 88u64)
+        st[12] ^= std.bytes.load_u64_le(blk, 96u64); st[13] ^= std.bytes.load_u64_le(blk, 104u64); st[14] ^= std.bytes.load_u64_le(blk, 112u64); st[15] ^= std.bytes.load_u64_le(blk, 120u64)
+        st[16] ^= std.bytes.load_u64_le(blk, 128u64)
+        keccak_f1600(mut st); at = at + 136u64
+    }
+    at
+}
+
+/// Absorbs all complete `rate`-byte blocks starting at `start` in `data` using unrolled sliced
+/// 64-bit little-endian loads, returning the updated byte offset.
+@inline
+@overflow(wrap)
+priv fn keccak_absorb_blocks(mut st: [u64; 25], data: [u8], start: u64, rate: u64) -> u64 {
+    if rate == 136u64 { return keccak_absorb_blocks_136(mut st, data, start) }
+    let n: u64 = data.len
+    if start > n { return n }
+    let at: u64 = start
+    match rate {
+        72u64 => { if n >= 72u64 { let limit: u64 = n - 72u64; while at <= limit {
+            let blk: [u8] = data[at..(at + 72u64)]
+            st[0] ^= std.bytes.load_u64_le(blk, 0u64); st[1] ^= std.bytes.load_u64_le(blk, 8u64); st[2] ^= std.bytes.load_u64_le(blk, 16u64); st[3] ^= std.bytes.load_u64_le(blk, 24u64)
+            st[4] ^= std.bytes.load_u64_le(blk, 32u64); st[5] ^= std.bytes.load_u64_le(blk, 40u64); st[6] ^= std.bytes.load_u64_le(blk, 48u64); st[7] ^= std.bytes.load_u64_le(blk, 56u64)
+            st[8] ^= std.bytes.load_u64_le(blk, 64u64)
+            keccak_f1600(mut st); at = at + 72u64
+        } } }
+        168u64 => { if n >= 168u64 { let limit: u64 = n - 168u64; while at <= limit {
+            let blk: [u8] = data[at..(at + 168u64)]
+            st[0] ^= std.bytes.load_u64_le(blk, 0u64); st[1] ^= std.bytes.load_u64_le(blk, 8u64); st[2] ^= std.bytes.load_u64_le(blk, 16u64); st[3] ^= std.bytes.load_u64_le(blk, 24u64)
+            st[4] ^= std.bytes.load_u64_le(blk, 32u64); st[5] ^= std.bytes.load_u64_le(blk, 40u64); st[6] ^= std.bytes.load_u64_le(blk, 48u64); st[7] ^= std.bytes.load_u64_le(blk, 56u64)
+            st[8] ^= std.bytes.load_u64_le(blk, 64u64); st[9] ^= std.bytes.load_u64_le(blk, 72u64); st[10] ^= std.bytes.load_u64_le(blk, 80u64); st[11] ^= std.bytes.load_u64_le(blk, 88u64)
+            st[12] ^= std.bytes.load_u64_le(blk, 96u64); st[13] ^= std.bytes.load_u64_le(blk, 104u64); st[14] ^= std.bytes.load_u64_le(blk, 112u64); st[15] ^= std.bytes.load_u64_le(blk, 120u64)
+            st[16] ^= std.bytes.load_u64_le(blk, 128u64); st[17] ^= std.bytes.load_u64_le(blk, 136u64); st[18] ^= std.bytes.load_u64_le(blk, 144u64); st[19] ^= std.bytes.load_u64_le(blk, 152u64)
+            st[20] ^= std.bytes.load_u64_le(blk, 160u64)
+            keccak_f1600(mut st); at = at + 168u64
+        } } }
+        144u64 => { if n >= 144u64 { let limit: u64 = n - 144u64; while at <= limit {
+            let blk: [u8] = data[at..(at + 144u64)]
+            st[0] ^= std.bytes.load_u64_le(blk, 0u64); st[1] ^= std.bytes.load_u64_le(blk, 8u64); st[2] ^= std.bytes.load_u64_le(blk, 16u64); st[3] ^= std.bytes.load_u64_le(blk, 24u64)
+            st[4] ^= std.bytes.load_u64_le(blk, 32u64); st[5] ^= std.bytes.load_u64_le(blk, 40u64); st[6] ^= std.bytes.load_u64_le(blk, 48u64); st[7] ^= std.bytes.load_u64_le(blk, 56u64)
+            st[8] ^= std.bytes.load_u64_le(blk, 64u64); st[9] ^= std.bytes.load_u64_le(blk, 72u64); st[10] ^= std.bytes.load_u64_le(blk, 80u64); st[11] ^= std.bytes.load_u64_le(blk, 88u64)
+            st[12] ^= std.bytes.load_u64_le(blk, 96u64); st[13] ^= std.bytes.load_u64_le(blk, 104u64); st[14] ^= std.bytes.load_u64_le(blk, 112u64); st[15] ^= std.bytes.load_u64_le(blk, 120u64)
+            st[16] ^= std.bytes.load_u64_le(blk, 128u64); st[17] ^= std.bytes.load_u64_le(blk, 136u64)
+            keccak_f1600(mut st); at = at + 144u64
+        } } }
+        104u64 => { if n >= 104u64 { let limit: u64 = n - 104u64; while at <= limit {
+            let blk: [u8] = data[at..(at + 104u64)]
+            st[0] ^= std.bytes.load_u64_le(blk, 0u64); st[1] ^= std.bytes.load_u64_le(blk, 8u64); st[2] ^= std.bytes.load_u64_le(blk, 16u64); st[3] ^= std.bytes.load_u64_le(blk, 24u64)
+            st[4] ^= std.bytes.load_u64_le(blk, 32u64); st[5] ^= std.bytes.load_u64_le(blk, 40u64); st[6] ^= std.bytes.load_u64_le(blk, 48u64); st[7] ^= std.bytes.load_u64_le(blk, 56u64)
+            st[8] ^= std.bytes.load_u64_le(blk, 64u64); st[9] ^= std.bytes.load_u64_le(blk, 72u64); st[10] ^= std.bytes.load_u64_le(blk, 80u64); st[11] ^= std.bytes.load_u64_le(blk, 88u64)
+            st[12] ^= std.bytes.load_u64_le(blk, 96u64)
+            keccak_f1600(mut st); at = at + 104u64
+        } } }
+        _ => {
+            if rate > 0u64 && rate <= 200u64 && n >= rate {
+                let lanes: u64 = rate >> 3u64
+                let limit: u64 = n - rate
+                while at <= limit {
+                    for i in 0..lanes { st[i] ^= std.bytes.load_u64_le(data, at + (i << 3u64)) }
+                    keccak_f1600(mut st); at = at + rate
+                }
+            }
+        }
+    }
+    at
+}
+
+@inline(always)
+priv fn keccak_store_block21(st: [u64; 25], mut dst: [u8]) {
+    std.bytes.store_u64_le_slice(mut dst, 0u64, st[0]); std.bytes.store_u64_le_slice(mut dst, 8u64, st[1]); std.bytes.store_u64_le_slice(mut dst, 16u64, st[2]); std.bytes.store_u64_le_slice(mut dst, 24u64, st[3])
+    std.bytes.store_u64_le_slice(mut dst, 32u64, st[4]); std.bytes.store_u64_le_slice(mut dst, 40u64, st[5]); std.bytes.store_u64_le_slice(mut dst, 48u64, st[6]); std.bytes.store_u64_le_slice(mut dst, 56u64, st[7])
+    std.bytes.store_u64_le_slice(mut dst, 64u64, st[8]); std.bytes.store_u64_le_slice(mut dst, 72u64, st[9]); std.bytes.store_u64_le_slice(mut dst, 80u64, st[10]); std.bytes.store_u64_le_slice(mut dst, 88u64, st[11])
+    std.bytes.store_u64_le_slice(mut dst, 96u64, st[12]); std.bytes.store_u64_le_slice(mut dst, 104u64, st[13]); std.bytes.store_u64_le_slice(mut dst, 112u64, st[14]); std.bytes.store_u64_le_slice(mut dst, 120u64, st[15])
+    std.bytes.store_u64_le_slice(mut dst, 128u64, st[16]); std.bytes.store_u64_le_slice(mut dst, 136u64, st[17]); std.bytes.store_u64_le_slice(mut dst, 144u64, st[18]); std.bytes.store_u64_le_slice(mut dst, 152u64, st[19])
+    std.bytes.store_u64_le_slice(mut dst, 160u64, st[20])
+}
+
+@inline(always)
+priv fn keccak_store_block17(st: [u64; 25], mut dst: [u8]) {
+    std.bytes.store_u64_le_slice(mut dst, 0u64, st[0]); std.bytes.store_u64_le_slice(mut dst, 8u64, st[1]); std.bytes.store_u64_le_slice(mut dst, 16u64, st[2]); std.bytes.store_u64_le_slice(mut dst, 24u64, st[3])
+    std.bytes.store_u64_le_slice(mut dst, 32u64, st[4]); std.bytes.store_u64_le_slice(mut dst, 40u64, st[5]); std.bytes.store_u64_le_slice(mut dst, 48u64, st[6]); std.bytes.store_u64_le_slice(mut dst, 56u64, st[7])
+    std.bytes.store_u64_le_slice(mut dst, 64u64, st[8]); std.bytes.store_u64_le_slice(mut dst, 72u64, st[9]); std.bytes.store_u64_le_slice(mut dst, 80u64, st[10]); std.bytes.store_u64_le_slice(mut dst, 88u64, st[11])
+    std.bytes.store_u64_le_slice(mut dst, 96u64, st[12]); std.bytes.store_u64_le_slice(mut dst, 104u64, st[13]); std.bytes.store_u64_le_slice(mut dst, 112u64, st[14]); std.bytes.store_u64_le_slice(mut dst, 120u64, st[15])
+    std.bytes.store_u64_le_slice(mut dst, 128u64, st[16])
+}
+
+/// Squeezes all complete `rate`-byte blocks into `out[start..]` (`rate` is `168` for SHAKE128 or
+/// `136` for SHAKE256; fixed SHA-3 outputs are always shorter than one rate block).
+@inline
+@overflow(wrap)
+priv fn keccak_squeeze_blocks(mut st: [u64; 25], mut out: [u8], start: u64, rate: u64, permute_first: bool) -> u64 {
+    let n: u64 = out.len; let at: u64 = start; let do_perm: bool = permute_first
+    if rate == 168u64 {
+        while n - at >= 168u64 {
+            if do_perm { keccak_f1600(mut st) }
+            do_perm = true
+            keccak_store_block21(st, mut out[at..(at + 168u64)])
+            at = at + 168u64
+        }
+    } else if rate == 136u64 {
+        while n - at >= 136u64 {
+            if do_perm { keccak_f1600(mut st) }
+            do_perm = true
+            keccak_store_block17(st, mut out[at..(at + 136u64)])
+            at = at + 136u64
+        }
+    } else {
+        let lanes: u64 = rate >> 3u64
+        while n - at >= rate {
+            if do_perm { keccak_f1600(mut st) }
+            do_perm = true
+            for i in 0..lanes { std.bytes.store_u64_le_slice(mut out, at + (i << 3u64), st[i]) }
+            at = at + rate
+        }
+    }
+    at
+}
+
+/// XORs all bytes of `src` into `st` starting at byte offset `start_pos`, packing unaligned
+/// head bytes into a single lane XOR and using unaligned 64-bit / 32-bit little-endian loads.
+@inline(always)
+@overflow(wrap)
+priv fn keccak_xor_bytes(mut st: [u64; 25], src: [u8], start_pos: u64) {
+    let n: u64 = src.len
+    if n == 0u64 || start_pos >= 200u64 || n > 200u64 - start_pos { return }
+    let at: u64 = 0u64
+    let pos: u64 = start_pos
+    let off: u64 = pos & 7u64
+    if off != 0u64 {
+        let take: u64 = 8u64 - off
+        let head: u64 = if n < take { n } else { take }
+        let w: u64 = 0u64; let sh: u64 = off << 3u64
+        if at + 4u64 <= head { w = std.bytes.load_u32_le(src, at).to_u64() << sh; at = at + 4u64; sh = sh + 32u64 }
+        if at + 2u64 <= head { w = w | ((src[at].to_u64() | (src[at + 1u64].to_u64() << 8u64)) << sh); at = at + 2u64; sh = sh + 16u64 }
+        if at < head { w = w | (src[at].to_u64() << sh); at = at + 1u64 }
+        st[pos >> 3u64] ^= w
+        if at == n { return }
+        pos = pos + head
+    }
+    let lane: u64 = pos >> 3u64
+    while at + 8u64 <= n {
+        st[lane] ^= std.bytes.load_u64_le(src, at)
+        lane = lane + 1u64; at = at + 8u64
+    }
+    if at < n {
+        let w: u64 = 0u64; let sh: u64 = 0u64
+        if at + 4u64 <= n { w = std.bytes.load_u32_le(src, at).to_u64(); at = at + 4u64; sh = 32u64 }
+        if at + 2u64 <= n { w = w | ((src[at].to_u64() | (src[at + 1u64].to_u64() << 8u64)) << sh); at = at + 2u64; sh = sh + 16u64 }
+        if at < n { w = w | (src[at].to_u64() << sh) }
+        st[lane] ^= w
+    }
+}
+
+/// XORs the remaining tail `tail` (`tail.len < rate`) into `st` at offset 0 together with
+/// `domain || pad10*1` padding (`0x80` at byte `rate - 1`).
+@inline(always)
+@overflow(wrap)
+priv fn keccak_xor_tail_pad(mut st: [u64; 25], tail: [u8], rate: u64, domain: u8) {
+    let n: u64 = tail.len
+    if rate == 0u64 || rate > 200u64 || n >= rate { return }
+    let at: u64 = 0u64; let lane: u64 = 0u64
+    while at + 8u64 <= n {
+        st[lane] ^= std.bytes.load_u64_le(tail, at)
+        lane = lane + 1u64; at = at + 8u64
+    }
+    let w: u64 = 0u64; let sh: u64 = 0u64
+    if at + 4u64 <= n { w = std.bytes.load_u32_le(tail, at).to_u64(); at = at + 4u64; sh = 32u64 }
+    if at + 2u64 <= n { w = w | ((tail[at].to_u64() | (tail[at + 1u64].to_u64() << 8u64)) << sh); at = at + 2u64; sh = sh + 16u64 }
+    if at < n { w = w | (tail[at].to_u64() << sh); sh = sh + 8u64 }
+    st[lane] ^= w ^ (domain.to_u64() << sh)
+    st[(rate >> 3u64) - 1u64] ^= 0x8000_0000_0000_0000u64
+}
+
+/// Copies `count` bytes from `st` starting at byte offset `start_pos` into `out[start..]`, using
+/// unaligned 64-bit and 32-bit little-endian stores whenever lane-aligned.
+@inline(always)
+@overflow(wrap)
+priv fn keccak_store_bytes(st: [u64; 25], mut out: [u8], start: u64, start_pos: u64, count: u64) {
+    let at: u64 = start; let pos: u64 = start_pos; let rem: u64 = count
+    if (pos & 7u64) != 0u64 {
+        while rem > 0u64 && (pos & 7u64) != 0u64 {
+            out[at] = ((st[pos >> 3u64] >> ((pos & 7u64) << 3u64)) & 0xffu64).to_u8()
+            pos = pos + 1u64; at = at + 1u64; rem = rem - 1u64
+        }
+    }
+    let lane: u64 = pos >> 3u64
+    while rem >= 8u64 {
+        std.bytes.store_u64_le_slice(mut out, at, st[lane])
+        lane = lane + 1u64; at = at + 8u64; rem = rem - 8u64
+    }
+    if rem > 0u64 {
+        let w: u64 = st[lane]
+        if rem >= 4u64 { std.bytes.store_u32_le_slice(mut out, at, (w & 0xffff_ffffu64).to_u32()); w = w >> 32u64; at = at + 4u64; rem = rem - 4u64 }
+        if rem >= 2u64 { out[at] = (w & 0xffu64).to_u8(); out[at + 1u64] = ((w >> 8u64) & 0xffu64).to_u8(); w = w >> 16u64; at = at + 2u64; rem = rem - 2u64 }
+        if rem == 1u64 { out[at] = (w & 0xffu64).to_u8() }
+    }
+}
+
+/// Shared non-`Copy` Keccak-f[1600] sponge state backing all SHA-3, SHAKE, and legacy Keccak types.
+/// While absorbing (`!squeezing`), `pos` stays strictly in `0..rate`. While squeezing, `pos` stays
+/// in `0..=rate` so a permutation is deferred until the next byte is requested.
+priv struct KeccakSponge {
+    priv state: [u64; 25]
+    priv pos: u64
+    priv rate: u64
+    priv squeezing: bool
+    priv wiped: bool
+}
+
+@inline
+priv fn KeccakSponge.new(rate: u64) -> KeccakSponge
+    requires rate > 0 && rate <= 200 && (rate & 7u64) == 0 {
+    KeccakSponge { state: [0u64; 25], pos: 0, rate, squeezing: false, wiped: false }
+}
+
+@inline
+priv fn KeccakSponge.blank() -> KeccakSponge {
+    KeccakSponge { state: [0u64; 25], pos: 0, rate: 0, squeezing: false, wiped: true }
+}
+
+@inline
+priv fn KeccakSponge.fork(s: KeccakSponge) -> KeccakSponge requires !s.wiped {
+    KeccakSponge {
+        state: s.state,
+        pos: s.pos,
+        rate: s.rate,
+        squeezing: s.squeezing,
+        wiped: s.wiped,
+    }
+}
+
+priv fn KeccakSponge.wipe(mut s: KeccakSponge) {
+    keccak_wipe_state(mut s.state)
+    s.pos = 0
+    s.rate = 0
+    s.squeezing = false
+    s.wiped = true
+}
+
+@inline
+priv fn KeccakSponge.transfer(mut src: KeccakSponge, mut dst: KeccakSponge) {
+    dst.wipe()
+    for i in 0..25 { dst.state[i] = src.state[i] }
+    dst.pos = src.pos
+    dst.rate = src.rate
+    dst.squeezing = src.squeezing
+    dst.wiped = src.wiped
+    src.wipe()
+}
+
+
+/// Block-crossing path for [[KeccakSponge.update]] when `data` reaches or spans a rate boundary.
+@overflow(wrap)
+priv fn KeccakSponge.update_blocks(mut s: KeccakSponge, data: [u8]) {
+    let n: u64 = data.len
+    let rate: u64 = s.rate; let pos: u64 = s.pos; let at: u64 = 0u64
+    if rate == 0u64 || rate > 200u64 || pos >= rate { return }
+    if pos > 0u64 {
+        let need: u64 = rate - pos
+        if n < need {
+            keccak_xor_bytes(mut s.state, data, pos)
+            s.pos = pos + n
+            return
+        }
+        keccak_xor_bytes(mut s.state, data[0u64..need], pos)
+        keccak_f1600(mut s.state)
+        pos = 0u64; at = need
+    }
+    if n - at >= rate { at = keccak_absorb_blocks(mut s.state, data, at, rate) }
+    if at < n { keccak_xor_bytes(mut s.state, data[at..n], 0u64); pos = n - at }
+    s.pos = pos
+}
+
+/// Absorbs `data` into `s`, handling in-block chunks directly without callee-saved spills and
+/// delegating block-crossing input to [[KeccakSponge.update_blocks]].
+@overflow(wrap)
+priv fn KeccakSponge.update(mut s: KeccakSponge, data: [u8])
+    requires !s.wiped && !s.squeezing && s.rate > 0 && s.rate <= 200 && (s.rate & 7u64) == 0 && s.pos < s.rate {
+    let n: u64 = data.len
+    if n == 0u64 { return }
+    let pos: u64 = s.pos
+    let rate: u64 = s.rate
+    let need: u64 = rate - pos
+    if n < need {
+        if n == 1u64 {
+            s.state[pos >> 3u64] ^= data[0u64].to_u64() << ((pos & 7u64) << 3u64)
+        } else {
+            keccak_xor_bytes(mut s.state, data, pos)
+        }
+        s.pos = pos + n
+        return
+    }
+    s.update_blocks(data)
+}
+
+/// Applies `domain || pad10*1` padding (`0x80` on `rate - 1`, merging to `domain ^ 0x80` when
+/// `pos == rate - 1`), permutes once, and enters the squeezing phase.
+@inline(always)
+@overflow(wrap)
+priv fn KeccakSponge.finalize_absorb(mut s: KeccakSponge, domain: u8) {
+    let last: u64 = s.rate - 1u64
+    s.state[s.pos >> 3u64] ^= domain.to_u64() << ((s.pos & 7u64) << 3u64)
+    s.state[last >> 3u64] ^= 0x80u64 << ((last & 7u64) << 3u64)
+    keccak_f1600(mut s.state)
+    s.pos = 0u64; s.squeezing = true
+}
+
+/// Transitions from absorbing to squeezing (if not already squeezing) and fills `out`.
+@overflow(wrap)
+priv fn KeccakSponge.squeeze(mut s: KeccakSponge, domain: u8, mut out: [u8])
+    requires !s.wiped && s.rate > 0 && s.rate <= 200 && (s.rate & 7u64) == 0 && s.pos <= s.rate && (s.squeezing || s.pos < s.rate) {
+    if !s.squeezing { s.finalize_absorb(domain) }
+    let n: u64 = out.len
+    if n == 0u64 { return }
+    let rate: u64 = s.rate; let pos: u64 = s.pos; let at: u64 = 0u64
+    if pos > 0u64 && pos < rate {
+        let avail: u64 = rate - pos
+        let take: u64 = if n < avail { n } else { avail }
+        keccak_store_bytes(s.state, mut out, 0u64, pos, take)
+        pos = pos + take; at = take
+    }
+    if at < n {
+        if n - at >= rate {
+            at = keccak_squeeze_blocks(mut s.state, mut out, at, rate, pos == rate)
+            pos = rate
+        }
+        let rem: u64 = n - at
+        if rem > 0u64 {
+            if pos == rate { keccak_f1600(mut s.state); pos = 0u64 }
+            keccak_store_bytes(s.state, mut out, at, pos, rem)
+            pos = pos + rem
+        }
+    }
+    s.pos = pos
+}
+
+@inline(always)
+priv fn KeccakSponge.finish_into(s: KeccakSponge, domain: u8, mut out: [u8]) {
+    let c: KeccakSponge = s.fork()
+    if !c.squeezing && out.len <= c.rate {
+        c.finalize_absorb(domain)
+        if out.len > 0u64 { keccak_store_bytes(c.state, mut out, 0u64, 0u64, out.len) }
+    } else {
+        c.squeeze(domain, mut out)
+    }
+    c.wipe()
+}
+
+@inline(always)
+priv fn KeccakSponge.finish_into_wipe(mut s: KeccakSponge, domain: u8, mut out: [u8]) {
+    if !s.squeezing && out.len <= s.rate {
+        s.finalize_absorb(domain)
+        if out.len > 0u64 { keccak_store_bytes(s.state, mut out, 0u64, 0u64, out.len) }
+    } else {
+        s.squeeze(domain, mut out)
+    }
+    s.wipe()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn keccak_oneshot_into(rate: u64, domain: u8, data: [u8], mut out: [u8]) {
+    let st: [u64; 25] = [0u64; 25]
+    let n: u64 = data.len
+    let tail: [u8] = if n >= rate {
+        let at: u64 = keccak_absorb_blocks(mut st, data, 0u64, rate)
+        if at <= n { data[at..n] } else { data[n..n] }
+    } else { data }
+    keccak_xor_tail_pad(mut st, tail, rate, domain)
+    keccak_f1600(mut st)
+    let olen: u64 = out.len
+    if olen <= rate {
+        if olen > 0u64 { keccak_store_bytes(st, mut out, 0u64, 0u64, olen) }
+    } else {
+        let oat: u64 = keccak_squeeze_blocks(mut st, mut out, 0u64, rate, false)
+        if oat < olen {
+            keccak_f1600(mut st)
+            keccak_store_bytes(st, mut out, oat, 0u64, olen - oat)
+        }
+    }
+    keccak_wipe_state(mut st)
+}
+
+priv fn keccak_oneshot_vec(rate: u64, domain: u8, data: [u8], out_len: u64) -> Vec<u8>
+    requires rate > 0 && rate <= 200 && (rate & 7u64) == 0 {
+    if out_len == 0 { return Vec.new<u8>() }
+    let out: Vec<u8> = Vec.filled(out_len, 0u8)
+    let dst: [u8] = Vec.slice_mut<u8>(mut out, 0, out_len)
+    keccak_oneshot_into(rate, domain, data, mut dst)
+    out
+}
+
+/// A running FIPS 202 SHA3-224 digest (`28`-byte output, `144`-byte rate).
+///
+/// Intentionally non-`Copy` so intermediate sponge state is never copied implicitly; call
+/// [[Sha3_224.fork]] to clone explicitly or [[Sha3_224.finish_into]] to snapshot without consuming
+/// the hasher. Wrap in [[Secret]] via [[Wipe]] for linear non-discardable enforcement.
+pub struct Sha3_224 { priv inner: KeccakSponge }
+
+/// Starts an empty SHA3-224 digest.
+@inline
+pub fn Sha3_224.new() -> Sha3_224 { Sha3_224 { inner: KeccakSponge.new(SHA3_224_RATE) } }
+
+/// Whether `h` has been finished or wiped.
+@inline
+pub fn Sha3_224.is_wiped(h: Sha3_224) -> bool { h.inner.wiped }
+
+/// Absorbs `data` of any length into `h`. Refuses a wiped state.
+@inline
+pub fn Sha3_224.update(mut h: Sha3_224, data: [u8]) requires !h.inner.wiped { h.inner.update(data) }
+
+/// Explicitly copies a running SHA3-224 state; wipe both copies when hashing sensitive input.
+@inline
+pub fn Sha3_224.fork(h: Sha3_224) -> Sha3_224 requires !h.inner.wiped { Sha3_224 { inner: h.inner.fork() } }
+
+/// Overwrites the sponge state of `h` in place and marks `h` wiped. Idempotent.
+@inline
+pub fn Sha3_224.wipe(mut h: Sha3_224) { h.inner.wipe() }
+
+/// Writes the 28-byte digest of everything absorbed so far into `out`, leaving `h` usable.
+@inline
+pub fn Sha3_224.finish_into(h: Sha3_224, mut out: [u8]) requires !h.inner.wiped && out.len == SHA3_224_LEN {
+    h.inner.finish_into(SHA3_DOMAIN, mut out)
+}
+
+/// Finalizes `h` in place, writes 28 bytes into `out[0..28]` (leaving trailing bytes untouched), and wipes `h`.
+@inline
+pub fn Sha3_224.finish_into_wipe(mut h: Sha3_224, mut out: [u8]) requires !h.inner.wiped && out.len >= SHA3_224_LEN {
+    h.inner.finish_into_wipe(SHA3_DOMAIN, mut out[0..SHA3_224_LEN])
+}
+
+/// Finishes `h` in place, wipes `h`, and returns the 28-byte SHA3-224 digest.
+pub fn Sha3_224.finish(mut h: Sha3_224) -> [u8; 28] requires !h.inner.wiped {
+    let out: [u8; 28] = [0u8; 28]
+    h.inner.finish_into_wipe(SHA3_DOMAIN, mut out)
+    out
+}
+
+impl Wipe for Sha3_224 {
+    @inline fn wipe_in_place(mut x: Self) { x.inner.wipe() }
+    @inline fn wipe_blank() -> Self { Sha3_224 { inner: KeccakSponge.blank() } }
+    @inline fn wipe_transfer(mut src: Self, mut dst: Self) { KeccakSponge.transfer(mut src.inner, mut dst.inner) }
+}
+
+/// A running FIPS 202 SHA3-256 digest (`32`-byte output, `136`-byte rate).
+///
+/// Intentionally non-`Copy` so intermediate sponge state is never copied implicitly; call
+/// [[Sha3_256.fork]] to clone explicitly or [[Sha3_256.finish_into]] to snapshot without consuming
+/// the hasher. Wrap in [[Secret]] via [[Wipe]] for linear non-discardable enforcement.
+pub struct Sha3_256 { priv inner: KeccakSponge }
+
+/// Starts an empty SHA3-256 digest.
+@inline
+pub fn Sha3_256.new() -> Sha3_256 { Sha3_256 { inner: KeccakSponge.new(SHA3_256_RATE) } }
+
+/// Whether `h` has been finished or wiped.
+@inline
+pub fn Sha3_256.is_wiped(h: Sha3_256) -> bool { h.inner.wiped }
+
+/// Absorbs `data` of any length into `h`. Refuses a wiped state.
+@inline
+pub fn Sha3_256.update(mut h: Sha3_256, data: [u8]) requires !h.inner.wiped { h.inner.update(data) }
+
+/// Explicitly copies a running SHA3-256 state; wipe both copies when hashing sensitive input.
+@inline
+pub fn Sha3_256.fork(h: Sha3_256) -> Sha3_256 requires !h.inner.wiped { Sha3_256 { inner: h.inner.fork() } }
+
+/// Overwrites the sponge state of `h` in place and marks `h` wiped. Idempotent.
+@inline
+pub fn Sha3_256.wipe(mut h: Sha3_256) { h.inner.wipe() }
+
+/// Writes the 32-byte digest of everything absorbed so far into `out`, leaving `h` usable.
+@inline
+pub fn Sha3_256.finish_into(h: Sha3_256, mut out: [u8]) requires !h.inner.wiped && out.len == SHA3_256_LEN {
+    h.inner.finish_into(SHA3_DOMAIN, mut out)
+}
+
+/// Finalizes `h` in place, writes 32 bytes into `out[0..32]` (leaving trailing bytes untouched), and wipes `h`.
+@inline
+pub fn Sha3_256.finish_into_wipe(mut h: Sha3_256, mut out: [u8]) requires !h.inner.wiped && out.len >= SHA3_256_LEN {
+    h.inner.finish_into_wipe(SHA3_DOMAIN, mut out[0..SHA3_256_LEN])
+}
+
+/// Finishes `h` in place, wipes `h`, and returns the 32-byte SHA3-256 digest.
+pub fn Sha3_256.finish(mut h: Sha3_256) -> [u8; 32] requires !h.inner.wiped {
+    let out: [u8; 32] = [0u8; 32]
+    h.inner.finish_into_wipe(SHA3_DOMAIN, mut out)
+    out
+}
+
+impl Wipe for Sha3_256 {
+    @inline fn wipe_in_place(mut x: Self) { x.inner.wipe() }
+    @inline fn wipe_blank() -> Self { Sha3_256 { inner: KeccakSponge.blank() } }
+    @inline fn wipe_transfer(mut src: Self, mut dst: Self) { KeccakSponge.transfer(mut src.inner, mut dst.inner) }
+}
+
+/// A running FIPS 202 SHA3-384 digest (`48`-byte output, `104`-byte rate).
+///
+/// Intentionally non-`Copy` so intermediate sponge state is never copied implicitly; call
+/// [[Sha3_384.fork]] to clone explicitly or [[Sha3_384.finish_into]] to snapshot without consuming
+/// the hasher. Wrap in [[Secret]] via [[Wipe]] for linear non-discardable enforcement.
+pub struct Sha3_384 { priv inner: KeccakSponge }
+
+/// Starts an empty SHA3-384 digest.
+@inline
+pub fn Sha3_384.new() -> Sha3_384 { Sha3_384 { inner: KeccakSponge.new(SHA3_384_RATE) } }
+
+/// Whether `h` has been finished or wiped.
+@inline
+pub fn Sha3_384.is_wiped(h: Sha3_384) -> bool { h.inner.wiped }
+
+/// Absorbs `data` of any length into `h`. Refuses a wiped state.
+@inline
+pub fn Sha3_384.update(mut h: Sha3_384, data: [u8]) requires !h.inner.wiped { h.inner.update(data) }
+
+/// Explicitly copies a running SHA3-384 state; wipe both copies when hashing sensitive input.
+@inline
+pub fn Sha3_384.fork(h: Sha3_384) -> Sha3_384 requires !h.inner.wiped { Sha3_384 { inner: h.inner.fork() } }
+
+/// Overwrites the sponge state of `h` in place and marks `h` wiped. Idempotent.
+@inline
+pub fn Sha3_384.wipe(mut h: Sha3_384) { h.inner.wipe() }
+
+/// Writes the 48-byte digest of everything absorbed so far into `out`, leaving `h` usable.
+@inline
+pub fn Sha3_384.finish_into(h: Sha3_384, mut out: [u8]) requires !h.inner.wiped && out.len == SHA3_384_LEN {
+    h.inner.finish_into(SHA3_DOMAIN, mut out)
+}
+
+/// Finalizes `h` in place, writes 48 bytes into `out[0..48]` (leaving trailing bytes untouched), and wipes `h`.
+@inline
+pub fn Sha3_384.finish_into_wipe(mut h: Sha3_384, mut out: [u8]) requires !h.inner.wiped && out.len >= SHA3_384_LEN {
+    h.inner.finish_into_wipe(SHA3_DOMAIN, mut out[0..SHA3_384_LEN])
+}
+
+/// Finishes `h` in place, wipes `h`, and returns the 48-byte SHA3-384 digest.
+pub fn Sha3_384.finish(mut h: Sha3_384) -> [u8; 48] requires !h.inner.wiped {
+    let out: [u8; 48] = [0u8; 48]
+    h.inner.finish_into_wipe(SHA3_DOMAIN, mut out)
+    out
+}
+
+impl Wipe for Sha3_384 {
+    @inline fn wipe_in_place(mut x: Self) { x.inner.wipe() }
+    @inline fn wipe_blank() -> Self { Sha3_384 { inner: KeccakSponge.blank() } }
+    @inline fn wipe_transfer(mut src: Self, mut dst: Self) { KeccakSponge.transfer(mut src.inner, mut dst.inner) }
+}
+
+/// A running FIPS 202 SHA3-512 digest (`64`-byte output, `72`-byte rate).
+///
+/// Intentionally non-`Copy` so intermediate sponge state is never copied implicitly; call
+/// [[Sha3_512.fork]] to clone explicitly or [[Sha3_512.finish_into]] to snapshot without consuming
+/// the hasher. Wrap in [[Secret]] via [[Wipe]] for linear non-discardable enforcement.
+pub struct Sha3_512 { priv inner: KeccakSponge }
+
+/// Starts an empty SHA3-512 digest.
+@inline
+pub fn Sha3_512.new() -> Sha3_512 { Sha3_512 { inner: KeccakSponge.new(SHA3_512_RATE) } }
+
+/// Whether `h` has been finished or wiped.
+@inline
+pub fn Sha3_512.is_wiped(h: Sha3_512) -> bool { h.inner.wiped }
+
+/// Absorbs `data` of any length into `h`. Refuses a wiped state.
+@inline
+pub fn Sha3_512.update(mut h: Sha3_512, data: [u8]) requires !h.inner.wiped { h.inner.update(data) }
+
+/// Explicitly copies a running SHA3-512 state; wipe both copies when hashing sensitive input.
+@inline
+pub fn Sha3_512.fork(h: Sha3_512) -> Sha3_512 requires !h.inner.wiped { Sha3_512 { inner: h.inner.fork() } }
+
+/// Overwrites the sponge state of `h` in place and marks `h` wiped. Idempotent.
+@inline
+pub fn Sha3_512.wipe(mut h: Sha3_512) { h.inner.wipe() }
+
+/// Writes the 64-byte digest of everything absorbed so far into `out`, leaving `h` usable.
+@inline
+pub fn Sha3_512.finish_into(h: Sha3_512, mut out: [u8]) requires !h.inner.wiped && out.len == SHA3_512_LEN {
+    h.inner.finish_into(SHA3_DOMAIN, mut out)
+}
+
+/// Finalizes `h` in place, writes 64 bytes into `out[0..64]` (leaving trailing bytes untouched), and wipes `h`.
+@inline
+pub fn Sha3_512.finish_into_wipe(mut h: Sha3_512, mut out: [u8]) requires !h.inner.wiped && out.len >= SHA3_512_LEN {
+    h.inner.finish_into_wipe(SHA3_DOMAIN, mut out[0..SHA3_512_LEN])
+}
+
+/// Finishes `h` in place, wipes `h`, and returns the 64-byte SHA3-512 digest.
+pub fn Sha3_512.finish(mut h: Sha3_512) -> [u8; 64] requires !h.inner.wiped {
+    let out: [u8; 64] = [0u8; 64]
+    h.inner.finish_into_wipe(SHA3_DOMAIN, mut out)
+    out
+}
+
+impl Wipe for Sha3_512 {
+    @inline fn wipe_in_place(mut x: Self) { x.inner.wipe() }
+    @inline fn wipe_blank() -> Self { Sha3_512 { inner: KeccakSponge.blank() } }
+    @inline fn wipe_transfer(mut src: Self, mut dst: Self) { KeccakSponge.transfer(mut src.inner, mut dst.inner) }
+}
+
+/// A running FIPS 202 SHAKE128 extendable-output function (`168`-byte rate, arbitrary output length).
+///
+/// Intentionally non-`Copy`. Absorb arbitrary input with [[Shake128.update]], then draw arbitrary
+/// output with one or more [[Shake128.squeeze]] calls. Once squeezing begins (including with an
+/// empty slice), further [[Shake128.update]] calls trap `requires_violation`. Call
+/// [[Shake128.finish_into]] to snapshot without advancing or consuming `h`, or
+/// [[Shake128.finish_into_wipe]] / [[Shake128.wipe]] to zeroize the sponge state.
+pub struct Shake128 { priv inner: KeccakSponge }
+
+/// Starts an empty SHAKE128 sponge in the absorbing phase.
+@inline
+pub fn Shake128.new() -> Shake128 { Shake128 { inner: KeccakSponge.new(SHAKE128_RATE) } }
+
+/// Whether `h` has been wiped.
+@inline
+pub fn Shake128.is_wiped(h: Shake128) -> bool { h.inner.wiped }
+
+/// Whether `h` has transitioned from absorbing to squeezing.
+@inline
+pub fn Shake128.is_squeezing(h: Shake128) -> bool { h.inner.squeezing }
+
+/// Absorbs `data` into `h`. Traps `requires_violation` if `h` is wiped or already squeezing.
+@inline
+pub fn Shake128.update(mut h: Shake128, data: [u8]) requires !h.inner.wiped && !h.inner.squeezing {
+    h.inner.update(data)
+}
+
+/// Squeezes `out.len()` bytes of SHAKE128 output into `out`, transitioning from absorbing to
+/// squeezing on the first call (even when `out` is empty). Consecutive calls yield the same stream
+/// as a single call of combined length. Refuses a wiped state.
+@inline
+pub fn Shake128.squeeze(mut h: Shake128, mut out: [u8]) requires !h.inner.wiped {
+    h.inner.squeeze(SHAKE_DOMAIN, mut out)
+}
+
+/// Explicitly copies `h` (whether absorbing or squeezing); wipe both copies on sensitive input.
+@inline
+pub fn Shake128.fork(h: Shake128) -> Shake128 requires !h.inner.wiped { Shake128 { inner: h.inner.fork() } }
+
+/// Overwrites the sponge state of `h` in place and marks `h` wiped. Idempotent.
+@inline
+pub fn Shake128.wipe(mut h: Shake128) { h.inner.wipe() }
+
+/// Writes `out.len()` bytes from a forked copy of `h` into `out`, leaving `h` unchanged (still
+/// absorbing if it was absorbing, or at the same squeeze offset if already squeezing).
+@inline
+pub fn Shake128.finish_into(h: Shake128, mut out: [u8]) requires !h.inner.wiped {
+    h.inner.finish_into(SHAKE_DOMAIN, mut out)
+}
+
+/// Squeezes `out.len()` bytes into `out` (finalizing absorption if needed) and wipes `h`.
+@inline
+pub fn Shake128.finish_into_wipe(mut h: Shake128, mut out: [u8]) requires !h.inner.wiped {
+    h.inner.finish_into_wipe(SHAKE_DOMAIN, mut out)
+}
+
+impl Wipe for Shake128 {
+    @inline fn wipe_in_place(mut x: Self) { x.inner.wipe() }
+    @inline fn wipe_blank() -> Self { Shake128 { inner: KeccakSponge.blank() } }
+    @inline fn wipe_transfer(mut src: Self, mut dst: Self) { KeccakSponge.transfer(mut src.inner, mut dst.inner) }
+}
+
+/// A running FIPS 202 SHAKE256 extendable-output function (`136`-byte rate, arbitrary output length).
+///
+/// Intentionally non-`Copy`. Absorb arbitrary input with [[Shake256.update]], then draw arbitrary
+/// output with one or more [[Shake256.squeeze]] calls. Once squeezing begins (including with an
+/// empty slice), further [[Shake256.update]] calls trap `requires_violation`. Call
+/// [[Shake256.finish_into]] to snapshot without advancing or consuming `h`, or
+/// [[Shake256.finish_into_wipe]] / [[Shake256.wipe]] to zeroize the sponge state.
+pub struct Shake256 { priv inner: KeccakSponge }
+
+/// Starts an empty SHAKE256 sponge in the absorbing phase.
+@inline
+pub fn Shake256.new() -> Shake256 { Shake256 { inner: KeccakSponge.new(SHAKE256_RATE) } }
+
+/// Whether `h` has been wiped.
+@inline
+pub fn Shake256.is_wiped(h: Shake256) -> bool { h.inner.wiped }
+
+/// Whether `h` has transitioned from absorbing to squeezing.
+@inline
+pub fn Shake256.is_squeezing(h: Shake256) -> bool { h.inner.squeezing }
+
+/// Absorbs `data` into `h`. Traps `requires_violation` if `h` is wiped or already squeezing.
+@inline
+pub fn Shake256.update(mut h: Shake256, data: [u8]) requires !h.inner.wiped && !h.inner.squeezing {
+    h.inner.update(data)
+}
+
+/// Squeezes `out.len()` bytes of SHAKE256 output into `out`, transitioning from absorbing to
+/// squeezing on the first call (even when `out` is empty). Consecutive calls yield the same stream
+/// as a single call of combined length. Refuses a wiped state.
+@inline
+pub fn Shake256.squeeze(mut h: Shake256, mut out: [u8]) requires !h.inner.wiped {
+    h.inner.squeeze(SHAKE_DOMAIN, mut out)
+}
+
+/// Explicitly copies `h` (whether absorbing or squeezing); wipe both copies on sensitive input.
+@inline
+pub fn Shake256.fork(h: Shake256) -> Shake256 requires !h.inner.wiped { Shake256 { inner: h.inner.fork() } }
+
+/// Overwrites the sponge state of `h` in place and marks `h` wiped. Idempotent.
+@inline
+pub fn Shake256.wipe(mut h: Shake256) { h.inner.wipe() }
+
+/// Writes `out.len()` bytes from a forked copy of `h` into `out`, leaving `h` unchanged (still
+/// absorbing if it was absorbing, or at the same squeeze offset if already squeezing).
+@inline
+pub fn Shake256.finish_into(h: Shake256, mut out: [u8]) requires !h.inner.wiped {
+    h.inner.finish_into(SHAKE_DOMAIN, mut out)
+}
+
+/// Squeezes `out.len()` bytes into `out` (finalizing absorption if needed) and wipes `h`.
+@inline
+pub fn Shake256.finish_into_wipe(mut h: Shake256, mut out: [u8]) requires !h.inner.wiped {
+    h.inner.finish_into_wipe(SHAKE_DOMAIN, mut out)
+}
+
+impl Wipe for Shake256 {
+    @inline fn wipe_in_place(mut x: Self) { x.inner.wipe() }
+    @inline fn wipe_blank() -> Self { Shake256 { inner: KeccakSponge.blank() } }
+    @inline fn wipe_transfer(mut src: Self, mut dst: Self) { KeccakSponge.transfer(mut src.inner, mut dst.inner) }
+}
+
+/// A running legacy (pre-FIPS 202) Keccak-256 digest (`32`-byte output, `136`-byte rate, `0x01`
+/// `pad10*1` padding without the FIPS 202 `01` SHA-3 domain suffix).
+///
+/// Intentionally non-`Copy` so intermediate sponge state is never copied implicitly; call
+/// [[Keccak256.fork]] to clone explicitly or [[Keccak256.finish_into]] to snapshot without
+/// consuming the hasher. Wrap in [[Secret]] via [[Wipe]] for linear non-discardable enforcement.
+pub struct Keccak256 { priv inner: KeccakSponge }
+
+/// Starts an empty legacy Keccak-256 digest.
+@inline
+pub fn Keccak256.new() -> Keccak256 { Keccak256 { inner: KeccakSponge.new(KECCAK256_RATE) } }
+
+/// Whether `h` has been finished or wiped.
+@inline
+pub fn Keccak256.is_wiped(h: Keccak256) -> bool { h.inner.wiped }
+
+/// Absorbs `data` of any length into `h`. Refuses a wiped state.
+@inline
+pub fn Keccak256.update(mut h: Keccak256, data: [u8]) requires !h.inner.wiped { h.inner.update(data) }
+
+/// Explicitly copies a running legacy Keccak-256 state; wipe both copies when hashing sensitive input.
+@inline
+pub fn Keccak256.fork(h: Keccak256) -> Keccak256 requires !h.inner.wiped { Keccak256 { inner: h.inner.fork() } }
+
+/// Overwrites the sponge state of `h` in place and marks `h` wiped. Idempotent.
+@inline
+pub fn Keccak256.wipe(mut h: Keccak256) { h.inner.wipe() }
+
+/// Writes the 32-byte digest of everything absorbed so far into `out`, leaving `h` usable.
+@inline
+pub fn Keccak256.finish_into(h: Keccak256, mut out: [u8]) requires !h.inner.wiped && out.len == KECCAK256_LEN {
+    h.inner.finish_into(KECCAK_DOMAIN, mut out)
+}
+
+/// Finalizes `h` in place, writes 32 bytes into `out[0..32]` (leaving trailing bytes untouched), and wipes `h`.
+@inline
+pub fn Keccak256.finish_into_wipe(mut h: Keccak256, mut out: [u8]) requires !h.inner.wiped && out.len >= KECCAK256_LEN {
+    h.inner.finish_into_wipe(KECCAK_DOMAIN, mut out[0..KECCAK256_LEN])
+}
+
+/// Finishes `h` in place, wipes `h`, and returns the 32-byte legacy Keccak-256 digest.
+pub fn Keccak256.finish(mut h: Keccak256) -> [u8; 32] requires !h.inner.wiped {
+    let out: [u8; 32] = [0u8; 32]
+    h.inner.finish_into_wipe(KECCAK_DOMAIN, mut out)
+    out
+}
+
+impl Wipe for Keccak256 {
+    @inline fn wipe_in_place(mut x: Self) { x.inner.wipe() }
+    @inline fn wipe_blank() -> Self { Keccak256 { inner: KeccakSponge.blank() } }
+    @inline fn wipe_transfer(mut src: Self, mut dst: Self) { KeccakSponge.transfer(mut src.inner, mut dst.inner) }
+}
+
+/// Computes SHA3-224(`data`) directly into `out` with zero heap allocations, wiping temporary state.
+pub fn sha3_224_into(data: [u8], mut out: [u8]) requires out.len == SHA3_224_LEN {
+    keccak_oneshot_into(SHA3_224_RATE, SHA3_DOMAIN, data, mut out)
+}
+
+/// Computes SHA3-224(`data`) in one call with zero heap allocations, wiping temporary state.
+pub fn sha3_224(data: [u8]) -> [u8; 28] {
+    let out: [u8; 28] = [0u8; 28]
+    keccak_oneshot_into(SHA3_224_RATE, SHA3_DOMAIN, data, mut out)
+    out
+}
+
+/// Computes SHA3-256(`data`) directly into `out` with zero heap allocations, wiping temporary state.
+pub fn sha3_256_into(data: [u8], mut out: [u8]) requires out.len == SHA3_256_LEN {
+    keccak_oneshot_into(SHA3_256_RATE, SHA3_DOMAIN, data, mut out)
+}
+
+/// Computes SHA3-256(`data`) in one call with zero heap allocations, wiping temporary state.
+pub fn sha3_256(data: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    keccak_oneshot_into(SHA3_256_RATE, SHA3_DOMAIN, data, mut out)
+    out
+}
+
+/// Computes SHA3-384(`data`) directly into `out` with zero heap allocations, wiping temporary state.
+pub fn sha3_384_into(data: [u8], mut out: [u8]) requires out.len == SHA3_384_LEN {
+    keccak_oneshot_into(SHA3_384_RATE, SHA3_DOMAIN, data, mut out)
+}
+
+/// Computes SHA3-384(`data`) in one call with zero heap allocations, wiping temporary state.
+pub fn sha3_384(data: [u8]) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    keccak_oneshot_into(SHA3_384_RATE, SHA3_DOMAIN, data, mut out)
+    out
+}
+
+/// Computes SHA3-512(`data`) directly into `out` with zero heap allocations, wiping temporary state.
+pub fn sha3_512_into(data: [u8], mut out: [u8]) requires out.len == SHA3_512_LEN {
+    keccak_oneshot_into(SHA3_512_RATE, SHA3_DOMAIN, data, mut out)
+}
+
+/// Computes SHA3-512(`data`) in one call with zero heap allocations, wiping temporary state.
+pub fn sha3_512(data: [u8]) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    keccak_oneshot_into(SHA3_512_RATE, SHA3_DOMAIN, data, mut out)
+    out
+}
+
+/// Computes `out.len()` bytes of SHAKE128(`data`) directly into `out` with zero heap allocations,
+/// wiping temporary state before returning.
+pub fn shake128_into(data: [u8], mut out: [u8]) {
+    keccak_oneshot_into(SHAKE128_RATE, SHAKE_DOMAIN, data, mut out)
+}
+
+/// Computes `out.len()` bytes of SHAKE256(`data`) directly into `out` with zero heap allocations,
+/// wiping temporary state before returning.
+pub fn shake256_into(data: [u8], mut out: [u8]) {
+    keccak_oneshot_into(SHAKE256_RATE, SHAKE_DOMAIN, data, mut out)
+}
+
+/// Computes `out_len` bytes of SHAKE128(`data`) as an owned `Vec<u8>` (zero allocations when
+/// `out_len == 0`), wiping temporary state before returning.
+pub fn shake128(data: [u8], out_len: u64) -> Vec<u8> {
+    keccak_oneshot_vec(SHAKE128_RATE, SHAKE_DOMAIN, data, out_len)
+}
+
+/// Computes `out_len` bytes of SHAKE256(`data`) as an owned `Vec<u8>` (zero allocations when
+/// `out_len == 0`), wiping temporary state before returning.
+pub fn shake256(data: [u8], out_len: u64) -> Vec<u8> {
+    keccak_oneshot_vec(SHAKE256_RATE, SHAKE_DOMAIN, data, out_len)
+}
+
+/// Computes legacy Keccak-256(`data`) directly into `out` with zero heap allocations, wiping
+/// temporary state.
+pub fn keccak256_into(data: [u8], mut out: [u8]) requires out.len == KECCAK256_LEN {
+    keccak_oneshot_into(KECCAK256_RATE, KECCAK_DOMAIN, data, mut out)
+}
+
+/// Computes legacy Keccak-256(`data`) in one call with zero heap allocations, wiping temporary
+/// state.
+pub fn keccak256(data: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    keccak_oneshot_into(KECCAK256_RATE, KECCAK_DOMAIN, data, mut out)
+    out
+}

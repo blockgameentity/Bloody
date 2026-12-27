@@ -1,0 +1,247 @@
+/// Linux `inotify` + `epoll` watch PAL core operations (`open`, `add_watch*`, `list_subdirs`, `wait`, `read`, `close`).
+namespace std.sys;
+
+// ============================================================================
+// Linux PAL (`inotify` + `epoll`)
+// ============================================================================
+
+priv fn linux_make_epoll_entry(want: u32, data: u64) -> std.os.EpollEntry {
+    let lay: std.os.EpollLayout = std.os.epoll_layout(std.os.host_cpu())
+    let words: [u32; 4] = [0u32; 4]
+    words[0] = want
+    words[lay.data_at] = (data & 0xFFFF_FFFFu64).to_u32()
+    words[lay.data_at + 1u64] = (data >> 32).to_u32()
+    std.os.EpollEntry { words }
+}
+
+/// Opens one Linux `inotify` descriptor (`IN_NONBLOCK | IN_CLOEXEC`) and one `epoll` descriptor
+/// (`EPOLL_CLOEXEC`) with `ifd` registered for `EPOLLIN`. Fails `ENOSYS` on non-Linux hosts or
+/// layers without the native watcher token.
+pub fn std.sys.pal_watch_linux_open() -> std.sys.LinuxWatchHandles needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.target() is .Linux && std.sys.allows_native_watch() {
+        provide { LinuxInotifySys } {
+            let ifd: i32 = try {
+                LinuxInotifySys.init1(PAL_LINUX_IN_NONBLOCK | PAL_LINUX_IN_CLOEXEC)?
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, "inotify_init1"),
+            }
+            let ep: i32 = try {
+                LinuxInotifySys.epoll_create1(std.os.EPOLL_CLOEXEC)?
+            } catch {
+                std.os.Errno { code } => {
+                    let _ = try { LinuxInotifySys.close(ifd)? } catch { std.os.Errno { .. } => 0i32 }
+                    fail std.sys.io_of(code, "epoll_create1")
+                },
+            }
+            let ev: std.os.EpollEntry = linux_make_epoll_entry(std.os.EPOLLIN, 1u64)
+            try {
+                let _ = LinuxInotifySys.epoll_ctl(ep, std.os.EPOLL_CTL_ADD, ifd, ev)?;
+                ()
+            } catch {
+                std.os.Errno { code } => {
+                    let _ = try { LinuxInotifySys.close(ep)? } catch { std.os.Errno { .. } => 0i32 }
+                    let _ = try { LinuxInotifySys.close(ifd)? } catch { std.os.Errno { .. } => 0i32 }
+                    fail std.sys.io_of(code, "epoll_ctl")
+                },
+            }
+            std.sys.LinuxWatchHandles { ifd, ep }
+        }
+    } else {
+        fail std.sys.io_of(std.os.ENOSYS, "inotify")
+    }
+}
+
+/// Adds one `inotify` watch for raw OS `path` bytes (preserving valid non-UTF-8 Linux paths).
+/// Returns `-1` on failure or on non-Linux hosts.
+pub fn std.sys.pal_watch_linux_add_watch(ifd: i32, path: [u8], mask: u32) -> i32 needs { std.sys.Fs } {
+    if std.os.target() is .Linux && std.sys.allows_native_watch() {
+        provide { std.mem.Arena, LinuxInotifySys } {
+            let cpath: std.ffi.CStr = try {
+                std.ffi.CStr.from_bytes(path)?
+            } catch {
+                std.Malformed { .. } => return -1i32,
+            }
+            try {
+                LinuxInotifySys.add_watch(ifd, cpath, mask)?
+            } catch {
+                std.os.Errno { .. } => -1i32,
+            }
+        }
+    } else {
+        -1i32
+    }
+}
+
+/// Adds a batch of `inotify` watches (raw OS byte paths) inside a single `Arena` frame so
+/// 50k-directory attaches recycle page-guarded `CStr` slots instead of allocating one frame per dir.
+pub fn std.sys.pal_watch_linux_add_watch_batch(
+    ifd: i32,
+    paths: Vec<std.bytes.Bytes>,
+    mask: u32,
+    mut out_wds: Vec<i32>,
+) needs { std.sys.Fs } {
+    out_wds.clear()
+    if std.os.target() is .Linux && std.sys.allows_native_watch() {
+        provide { std.mem.Arena, LinuxInotifySys } {
+            for i in 0u64..paths.len() {
+                let cpath: Option<std.ffi.CStr> = try {
+                    Option.Some(std.ffi.CStr.from_bytes(paths[i].view_of())?)
+                } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                let wd: i32 = match cpath {
+                    .Some(cp) => try {
+                        LinuxInotifySys.add_watch(ifd, cp, mask)?
+                    } catch {
+                        std.os.Errno { .. } => -1i32,
+                    },
+                    .None => -1i32,
+                }
+                out_wds.push(wd)
+            }
+        }
+    }
+}
+
+priv fn linux_fmt_proc_path(prefix: [u8], raw_fd: i32, mut buf: std.bytes.Bytes) {
+    buf.clear()
+    buf.push_bytes(prefix)
+    let digits: [u8; 12] = [0u8; 12]
+    let nd: u64 = 0u64
+    let v: u32 = raw_fd.to_u32()
+    loop {
+        digits[nd] = (48u32 + (v % 10u32)).to_u8()
+        nd += 1u64
+        v = v / 10u32
+        if v == 0u32 { break }
+    }
+    while nd > 0u64 {
+        nd -= 1u64
+        buf.push_byte(digits[nd])
+    }
+}
+
+priv fn linux_fmt_proc_fd(raw_fd: i32, mut buf: std.bytes.Bytes) {
+    linux_fmt_proc_path(b"/proc/self/fd/", raw_fd, mut buf)
+}
+
+/// Lists immediate subdirectory names (raw OS bytes, including valid non-UTF-8 Linux names)
+/// inside `dir`. Follows symlinks only when `follow_dir` is true (for a symlinked watch root);
+/// subdirectories are always checked without following symlinks (`DT_DIR` or `AT_SYMLINK_NOFOLLOW`).
+pub fn std.sys.pal_watch_linux_list_subdirs(
+    dir: [u8],
+    follow_dir: bool,
+    mut out_names: Vec<std.bytes.Bytes>,
+) -> bool needs { std.sys.Fs } {
+    out_names.clear()
+    if !(std.os.target() is .Linux) || !std.sys.allows_native_watch() { return false }
+    provide { std.os.Libc } {
+        let dfd: std.os.DirFd = try {
+            if follow_dir {
+                std.os.DirFd.open_dir_bytes(dir)?
+            } else {
+                std.os.DirFd.open_dir_nofollow_bytes(dir)?
+            }
+        } catch {
+            std.os.Errno { .. } => return false,
+        }
+        defer std.os.DirFd.close_quiet(move dfd)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(16384u64)
+        let cur: std.os.DirCursor = std.os.DirCursor.new()
+        loop {
+            let next: Option<std.os.RawDirent> = try {
+                cur.next(dfd, mut buf, 16384u64)?
+            } catch {
+                std.os.Errno { .. } => return false,
+            }
+            let .Some(d) = next else { break }
+            let name_slice: [u8] = buf.view_range(d.name_off, d.name_off + d.name_len)
+            let is_dir: bool = if d.dtype == 4u8 {
+                true
+            } else if d.dtype == 0u8 {
+                try {
+                    let cst: std.sys.CStat = dfd.fstatat_bytes(name_slice, std.os.AT_SYMLINK_NOFOLLOW)?;
+                    (std.sys.stat_mode(cst) & 61440u16) == 16384u16
+                } catch {
+                    std.os.Errno { .. } => false,
+                }
+            } else {
+                false
+            }
+            if is_dir {
+                let copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.name_len)
+                copy.push_bytes(name_slice)
+                out_names.push(move copy)
+            }
+        }
+        true
+    }
+}
+
+/// Removes one Linux `inotify` watch descriptor; errors are ignored because the kernel may have
+/// already retired `wd`.
+pub fn std.sys.pal_watch_linux_rm_watch(ifd: i32, wd: i32) needs { std.sys.Fs } {
+    if std.os.target() is .Linux && std.sys.allows_native_watch() {
+        if ifd >= 0i32 && wd >= 0i32 {
+            provide { LinuxInotifySys } {
+                let _ = try {
+                    LinuxInotifySys.rm_watch(ifd, wd)?
+                } catch {
+                    std.os.Errno { .. } => 0i32,
+                }
+            }
+        }
+    }
+}
+
+/// Waits up to `timeout_ms` on the Linux watcher's `epoll` fd. Returns `true` when readable,
+/// `false` on timeout or `EINTR`.
+pub fn std.sys.pal_watch_linux_wait(ep: i32, timeout_ms: i32) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.target() is .Linux && std.sys.allows_native_watch() {
+        provide { LinuxInotifySys } {
+            let evs: std.os.EpollEvents = std.os.EpollEvents { words: [0u32; 256] }
+            let n: i32 = try {
+                LinuxInotifySys.epoll_wait(ep, mut evs, 8i32, timeout_ms)?
+            } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR {
+                        return false
+                    }
+                    fail std.sys.io_of(code, "epoll_wait")
+                },
+            }
+            n > 0i32
+        }
+    } else {
+        fail std.sys.io_of(std.os.ENOSYS, "epoll_wait")
+    }
+}
+
+/// Non-blocking read from the Linux `inotify` fd. Returns bytes read, or `-1` on `EAGAIN`/error.
+pub fn std.sys.pal_watch_linux_read(ifd: i32, mut buf: [u8]) -> i64 needs { std.sys.Fs } {
+    if std.os.target() is .Linux && std.sys.allows_native_watch() {
+        provide { LinuxInotifySys } {
+            try {
+                LinuxInotifySys.read(ifd, mut buf)?
+            } catch {
+                std.os.Errno { .. } => -1i64,
+            }
+        }
+    } else {
+        -1i64
+    }
+}
+
+/// Closes both Linux watcher descriptors (`ep` and `ifd`). Safe on negative descriptors.
+pub fn std.sys.pal_watch_linux_close(ifd: i32, ep: i32) needs { std.sys.Fs } {
+    if std.os.target() is .Linux && std.sys.allows_native_watch() {
+        provide { LinuxInotifySys } {
+            if ep >= 0i32 {
+                let _ = try { LinuxInotifySys.close(ep)? } catch { std.os.Errno { .. } => 0i32 }
+            }
+            if ifd >= 0i32 {
+                let _ = try { LinuxInotifySys.close(ifd)? } catch { std.os.Errno { .. } => 0i32 }
+            }
+        }
+    }
+}

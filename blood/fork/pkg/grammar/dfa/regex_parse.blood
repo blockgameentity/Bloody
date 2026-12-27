@@ -1,0 +1,708 @@
+/// Recursive-descent regex parser, escapes, UTF-8 scalar ranges, and character classes.
+namespace grammar;
+
+// Recursive-descent regex parser state
+priv struct RxCursor {
+    priv src: Vec<u8>,
+    priv pos: u64,
+    priv end: u64,
+    priv json_wire: bool,
+    priv dialect: u32,
+}
+
+priv fn rx_add_shorthand(esc: u8, mut bm: [u64; 4]) -> Option<bool> {
+    if esc == 'd' {
+        bm_set_range_raw(mut bm, '0', '9');
+        return .Some(false)
+    };
+    if esc == 'D' {
+        bm_set_range_raw(mut bm, 0x00u8, 0x2fu8);
+        bm_set_range_raw(mut bm, 0x3au8, 0x7fu8);
+        return .Some(true)
+    };
+    if esc == 'w' {
+        bm_set_range_raw(mut bm, 'a', 'z');
+        bm_set_range_raw(mut bm, 'A', 'Z');
+        bm_set_range_raw(mut bm, '0', '9');
+        bm_set_raw(mut bm, '_');
+        return .Some(false)
+    };
+    if esc == 'W' {
+        for c in 0u32..128u32 {
+            let cb: u8 = c.to_u8();
+            let is_w: bool = (cb >= 'a' && cb <= 'z') || (cb >= 'A' && cb <= 'Z') || (cb >= '0' && cb <= '9') || cb == '_';
+            if !is_w { bm_set_raw(mut bm, cb); };
+        };
+        return .Some(true)
+    };
+    if esc == 's' {
+        bm_set_raw(mut bm, ' ');
+        bm_set_raw(mut bm, '\t');
+        bm_set_raw(mut bm, '\n');
+        bm_set_raw(mut bm, '\r');
+        bm_set_raw(mut bm, '\x0c');
+        bm_set_raw(mut bm, '\x0b');
+        return .Some(false)
+    };
+    if esc == 'S' {
+        for c in 0u32..128u32 {
+            let cb: u8 = c.to_u8();
+            let is_s: bool = cb == ' ' || cb == '\t' || cb == '\n' || cb == '\r' || cb == '\x0c' || cb == '\x0b';
+            if !is_s { bm_set_raw(mut bm, cb); };
+        };
+        return .Some(true)
+    };
+    .None
+}
+
+/// Decode a single escaped char in a regex (`\n`, `\t`, `\r`, `\xHH`, `\uHHHH`, or literal `\c`).
+/// Writes UTF-8 bytes of the decoded scalar into `out_utf8` and returns `true` on success.
+priv fn rx_parse_escape_scalar(mut rx: RxCursor, mut out_utf8: Vec<u8>) -> bool {
+    if rx.pos >= rx.end { return false };
+    let esc: u8 = rx.src[rx.pos];
+    rx.pos += 1u64;
+    if esc >= '1' && esc <= '9' { return false };
+    // A word boundary is a lookaround: not regular over this byte model, so fail closed.
+    // (Inside a class, `\\b` is the backspace byte and never reaches here.)
+    if esc == 'b' || esc == 'B' { return false };
+    if esc == 'n' { out_utf8.push('\n'); return true };
+    if esc == 'r' { out_utf8.push('\r'); return true };
+    if esc == 't' { out_utf8.push('\t'); return true };
+    if esc == 'f' { out_utf8.push('\x0c'); return true };
+    if esc == 'v' { out_utf8.push('\x0b'); return true };
+    if esc == '0' { out_utf8.push(0u8); return true };
+    if esc == 'x' {
+        if rx.pos + 2u64 > rx.end { return false };
+        let h1: i32 = hex_val(rx.src[rx.pos]);
+        let h2: i32 = hex_val(rx.src[rx.pos + 1u64]);
+        if h1 < 0i32 || h2 < 0i32 { return false };
+        rx.pos += 2u64;
+        let code: u32 = (h1 * 16i32 + h2).to_u32();
+        if rx.json_wire && code >= 0x80u32 {
+            out_utf8.push((0xc0u32 | (code >> 6u32)).to_u8());
+            out_utf8.push((0x80u32 | (code & 0x3fu32)).to_u8());
+        } else {
+            out_utf8.push(code.to_u8());
+        };
+        return true
+    };
+    if esc == 'u' {
+        if rx.pos + 4u64 > rx.end { return false };
+        let h1: i32 = hex_val(rx.src[rx.pos]);
+        let h2: i32 = hex_val(rx.src[rx.pos + 1u64]);
+        let h3: i32 = hex_val(rx.src[rx.pos + 2u64]);
+        let h4: i32 = hex_val(rx.src[rx.pos + 3u64]);
+        if h1 < 0i32 || h2 < 0i32 || h3 < 0i32 || h4 < 0i32 { return false };
+        rx.pos += 4u64;
+        let cp: u32 = (((h1 * 16i32 + h2) * 16i32 + h3) * 16i32 + h4).to_u32();
+        if cp >= 0xd800u32 && cp <= 0xdfffu32 { return false };
+        if cp < 0x80u32 {
+            out_utf8.push(cp.to_u8());
+        } else if cp < 0x800u32 {
+            out_utf8.push((0xc0u32 | (cp >> 6u32)).to_u8());
+            out_utf8.push((0x80u32 | (cp & 0x3fu32)).to_u8());
+        } else {
+            out_utf8.push((0xe0u32 | (cp >> 12u32)).to_u8());
+            out_utf8.push((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8());
+            out_utf8.push((0x80u32 | (cp & 0x3fu32)).to_u8());
+        };
+        return true
+    };
+    // Reject \p, \P, unrecognized ASCII-letter escapes, controls, and non-ASCII escapes.
+    if (esc >= 'a' && esc <= 'z') || (esc >= 'A' && esc <= 'Z') || esc < 0x20u8 || esc >= 0x7fu8 {
+        return false
+    };
+    out_utf8.push(esc);
+    true
+}
+
+/// Decode one valid RFC 3629 UTF-8 scalar from `src[pos..end]`. Returns `(cp, byte_len)`.
+priv fn decode_utf8_scalar_at(src: [u8], pos: u64, end: u64) -> Option<(u32, u64)> {
+    if pos >= end { return .None };
+    let b0: u8 = src[pos];
+    if b0 < 0x80u8 {
+        return .Some((b0.to_u32(), 1u64))
+    };
+    if b0 >= 0xc2u8 && b0 <= 0xdfu8 {
+        if pos + 2u64 > end { return .None };
+        let b1: u8 = src[pos + 1u64];
+        if (b1 & 0xc0u8) != 0x80u8 { return .None };
+        let cp: u32 = ((b0 & 0x1fu8).to_u32() << 6u32) | (b1 & 0x3fu8).to_u32();
+        return .Some((cp, 2u64))
+    };
+    if b0 >= 0xe0u8 && b0 <= 0xefu8 {
+        if pos + 3u64 > end { return .None };
+        let b1: u8 = src[pos + 1u64];
+        let b2: u8 = src[pos + 2u64];
+        if (b1 & 0xc0u8) != 0x80u8 || (b2 & 0xc0u8) != 0x80u8 { return .None };
+        if b0 == 0xe0u8 && b1 < 0xa0u8 { return .None };
+        if b0 == 0xedu8 && b1 >= 0xa0u8 { return .None };
+        let cp: u32 = ((b0 & 0x0fu8).to_u32() << 12u32)
+            | ((b1 & 0x3fu8).to_u32() << 6u32)
+            | (b2 & 0x3fu8).to_u32();
+        return .Some((cp, 3u64))
+    };
+    if b0 >= 0xf0u8 && b0 <= 0xf4u8 {
+        if pos + 4u64 > end { return .None };
+        let b1: u8 = src[pos + 1u64];
+        let b2: u8 = src[pos + 2u64];
+        let b3: u8 = src[pos + 3u64];
+        if (b1 & 0xc0u8) != 0x80u8 || (b2 & 0xc0u8) != 0x80u8 || (b3 & 0xc0u8) != 0x80u8 { return .None };
+        if b0 == 0xf0u8 && b1 < 0x90u8 { return .None };
+        if b0 == 0xf4u8 && b1 > 0x8fu8 { return .None };
+        let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((b1 & 0x3fu8).to_u32() << 12u32)
+            | ((b2 & 0x3fu8).to_u32() << 6u32)
+            | (b3 & 0x3fu8).to_u32();
+        return .Some((cp, 4u64))
+    };
+    .None
+}
+
+priv fn encode_utf8_scalar_arr(cp: u32) -> (u8, [u8; 4]) {
+    if cp < 0x80u32 {
+        (1u8, [cp.to_u8(), 0u8, 0u8, 0u8])
+    } else if cp < 0x800u32 {
+        (2u8, [(0xc0u32 | (cp >> 6u32)).to_u8(), (0x80u32 | (cp & 0x3fu32)).to_u8(), 0u8, 0u8])
+    } else if cp < 0x10000u32 {
+        (3u8, [
+            (0xe0u32 | (cp >> 12u32)).to_u8(),
+            (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8(),
+            (0x80u32 | (cp & 0x3fu32)).to_u8(),
+            0u8,
+        ])
+    } else {
+        (4u8, [
+            (0xf0u32 | (cp >> 18u32)).to_u8(),
+            (0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8(),
+            (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8(),
+            (0x80u32 | (cp & 0x3fu32)).to_u8(),
+        ])
+    }
+}
+
+priv fn utf8_range_max_for_len(nbytes: u8) -> u32 {
+    if nbytes == 1u8 { 0x7fu32 }
+    else if nbytes == 2u8 { 0x7ffu32 }
+    else if nbytes == 3u8 { 0xffffu32 }
+    else { 0x10ffffu32 }
+}
+
+priv fn utf8_scalar_len(cp: u32) -> u8 {
+    if cp < 0x80u32 { 1u8 }
+    else if cp < 0x800u32 { 2u8 }
+    else if cp < 0x10000u32 { 3u8 }
+    else { 4u8 }
+}
+
+/// Split an inclusive scalar range `[lo, hi]` (already surrogate-free and `<= 0x10FFFF`) into
+/// exact aligned UTF-8 byte-range sequences (Cox/Thompson algorithm).
+priv fn push_utf8_scalar_range(lo: u32, hi: u32, mut out: Vec<Utf8ByteSeq>) {
+    if lo > hi { return };
+    let stack_lo: Vec<u32> = [lo];
+    let stack_hi: Vec<u32> = [hi];
+    while stack_lo.len() > 0u64 {
+        let idx: u64 = stack_lo.len() - 1u64;
+        let a: u32 = stack_lo[idx];
+        let b: u32 = stack_hi[idx];
+        let _ = stack_lo.items.pop();
+        let _ = stack_hi.items.pop();
+        if a > b { continue };
+
+        // Exclude UTF-16 surrogate range `[0xD800, 0xDFFF]`.
+        if a < 0xd800u32 && b >= 0xd800u32 {
+            if b > 0xdfffu32 {
+                stack_lo.push(0xe000u32);
+                stack_hi.push(b);
+            };
+            stack_lo.push(a);
+            stack_hi.push(0xd7ffu32);
+            continue
+        };
+        if a >= 0xd800u32 && a <= 0xdfffu32 {
+            if b > 0xdfffu32 {
+                stack_lo.push(0xe000u32);
+                stack_hi.push(b);
+            };
+            continue
+        };
+
+        // Split across UTF-8 byte-length boundaries.
+        let la: u8 = utf8_scalar_len(a);
+        let lb: u8 = utf8_scalar_len(b);
+        if la != lb {
+            let cut: u32 = utf8_range_max_for_len(la);
+            stack_lo.push(cut + 1u32);
+            stack_hi.push(b);
+            stack_lo.push(a);
+            stack_hi.push(cut);
+            continue
+        };
+
+        // Same byte length: split off unaligned lower/upper tails on continuation-byte masks.
+        let split_done: bool = false;
+        let shift: u32 = 6u32;
+        while shift <= 18u32 {
+            let mask: u32 = (1u32 << shift) - 1u32;
+            if (a & mask) != 0u32 && (a | mask) < b {
+                let mid: u32 = a | mask;
+                stack_lo.push(mid + 1u32);
+                stack_hi.push(b);
+                stack_lo.push(a);
+                stack_hi.push(mid);
+                split_done = true;
+                break
+            };
+            shift += 6u32;
+        };
+        if split_done { continue };
+
+        let shift2: u32 = 6u32;
+        while shift2 <= 18u32 {
+            let mask: u32 = (1u32 << shift2) - 1u32;
+            if (b & mask) != mask && (b & (mask ^ 0xffff_ffffu32)) > a {
+                let mid: u32 = b & (mask ^ 0xffff_ffffu32);
+                stack_lo.push(mid);
+                stack_hi.push(b);
+                stack_lo.push(a);
+                stack_hi.push(mid - 1u32);
+                split_done = true;
+                break
+            };
+            shift2 += 6u32;
+        };
+        if split_done { continue };
+
+        let (ea_len, ea): (u8, [u8; 4]) = encode_utf8_scalar_arr(a);
+        let (_, eb): (u8, [u8; 4]) = encode_utf8_scalar_arr(b);
+        out.push(Utf8ByteSeq { len: ea_len, lo: ea, hi: eb });
+    };
+}
+
+/// Sort and complement inclusive non-ASCII scalar intervals against `[0x80, 0x10FFFF]`.
+priv fn complement_non_ascii_ranges(
+    ex_lo: [u32],
+    ex_hi: [u32],
+    mut out_lo: Vec<u32>,
+    mut out_hi: Vec<u32>,
+) {
+    let n: u64 = ex_lo.len;
+    let slo: Vec<u32> = Vec.with_capacity<u32>(n);
+    let shi: Vec<u32> = Vec.with_capacity<u32>(n);
+    for i in 0..n {
+        let a: u32 = if ex_lo[i] < 0x80u32 { 0x80u32 } else { ex_lo[i] };
+        let b: u32 = if ex_hi[i] > 0x10ffffu32 { 0x10ffffu32 } else { ex_hi[i] };
+        if a <= b {
+            slo.push(a);
+            shi.push(b);
+        };
+    };
+    let m: u64 = slo.len();
+    for i in 1..m {
+        let kl: u32 = slo[i];
+        let kh: u32 = shi[i];
+        let j: u64 = i;
+        while j > 0u64 && slo[j - 1u64] > kl {
+            slo[j] = slo[j - 1u64];
+            shi[j] = shi[j - 1u64];
+            j -= 1u64;
+        };
+        slo[j] = kl;
+        shi[j] = kh;
+    };
+    let cur: u32 = 0x80u32;
+    for i in 0..m {
+        let a: u32 = slo[i];
+        let b: u32 = shi[i];
+        if a > cur {
+            out_lo.push(cur);
+            out_hi.push(a - 1u32);
+        };
+        if b >= 0x10ffffu32 { return };
+        if b + 1u32 > cur { cur = b + 1u32; };
+    };
+    if cur <= 0x10ffffu32 {
+        out_lo.push(cur);
+        out_hi.push(0x10ffffu32);
+    };
+}
+
+priv fn nfa_push_utf8_seq(mut nfa: NfaBuilder, seq: Utf8ByteSeq) -> Option<NfaFrag> {
+    let n: u64 = seq.len.to_u64();
+    if n == 0u64 { return .None };
+    let acc_opt: Option<NfaFrag> = .None;
+    for i in 0..n {
+        let bm: [u64; 4] = [0u64; 4];
+        bm_set_range_raw(mut bm, seq.lo[i], seq.hi[i]);
+        let .Some(f) = nfa_single_bitmap(mut nfa, bm) else { return .None };
+        acc_opt = match acc_opt {
+            .None => .Some(f),
+            .Some(prev) => .Some(nfa_concat(mut nfa, prev, f)),
+        };
+    };
+    acc_opt
+}
+
+priv fn rx_parse_class_atom_scalar(mut rx: RxCursor, mut bm: [u64; 4]) -> Option<(bool, bool, u32)> {
+    // Returns `(is_shorthand, inc_mb, scalar_cp)`.
+    if rx.pos >= rx.end { return .None };
+    let c0: u8 = rx.src[rx.pos];
+    if c0 == '\\' {
+        rx.pos += 1u64;
+        if rx.pos >= rx.end { return .None };
+        let peek: u8 = rx.src[rx.pos];
+        if rx_add_shorthand(peek, mut bm) is .Some(inc_mb) {
+            rx.pos += 1u64;
+            return .Some((true, inc_mb, 0u32))
+        };
+        if peek == 'b' {
+            rx.pos += 1u64;
+            return .Some((false, false, 0x08u32))
+        };
+        if peek == 'u' && rx.pos + 5u64 <= rx.end && rx.src[rx.pos + 1u64] == '{' {
+            let p: u64 = rx.pos + 2u64;
+            let cp: u32 = 0u32;
+            let digits: u32 = 0u32;
+            while p < rx.end && rx.src[p] != '}' {
+                let hv: i32 = hex_val(rx.src[p]);
+                if hv < 0i32 || digits >= 6u32 { return .None };
+                cp = (cp << 4u32) | hv.to_u32();
+                digits += 1u32;
+                p += 1u64;
+            };
+            if digits == 0u32 || p >= rx.end || cp > 0x10ffffu32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) {
+                return .None
+            };
+            rx.pos = p + 1u64;
+            return .Some((false, false, cp))
+        };
+        let tmp: Vec<u8> = [];
+        if !rx_parse_escape_scalar(mut rx, mut tmp) { return .None };
+        let .Some((cp, blen)) = decode_utf8_scalar_at(tmp.view_of(), 0u64, tmp.len()) else { return .None };
+        if blen != tmp.len() { return .None };
+        return .Some((false, false, cp))
+    };
+    let .Some((cp, blen)) = decode_utf8_scalar_at(rx.src.view_of(), rx.pos, rx.end) else { return .None };
+    rx.pos += blen;
+    .Some((false, false, cp))
+}
+
+priv fn rx_parse_char_class(mut rx: RxCursor, mut nfa: NfaBuilder) -> Option<NfaFrag> {
+    let neg: bool = false;
+    if rx.pos < rx.end && rx.src[rx.pos] == '^' {
+        neg = true;
+        rx.pos += 1u64;
+    };
+    if rx.pos >= rx.end { return .None };
+
+    let bm: [u64; 4] = [0u64; 4];
+    let has_multibyte_all: bool = false;
+    let mb_lo: Vec<u32> = [];
+    let mb_hi: Vec<u32> = [];
+    let closed: bool = false;
+    let first_in_class: bool = true;
+
+    while rx.pos < rx.end {
+        let c0: u8 = rx.src[rx.pos];
+        if c0 == ']' && !first_in_class {
+            closed = true;
+            rx.pos += 1u64;
+            break
+        };
+        first_in_class = false;
+        if c0 == '[' && rx.pos + 1u64 < rx.end {
+            let c1: u8 = rx.src[rx.pos + 1u64];
+            if c1 == ':' || c1 == '.' || c1 == '=' { return .None };
+        };
+
+        let .Some((is_sh, inc_mb, lo_cp)) = rx_parse_class_atom_scalar(mut rx, mut bm) else { return .None };
+        if is_sh {
+            if rx.pos + 1u64 < rx.end && rx.src[rx.pos] == '-' && rx.src[rx.pos + 1u64] != ']' {
+                return .None
+            };
+            if inc_mb { has_multibyte_all = true; };
+            continue
+        };
+
+        let hi_cp: u32 = lo_cp;
+        if rx.pos + 1u64 < rx.end && rx.src[rx.pos] == '-' && rx.src[rx.pos + 1u64] != ']' {
+            rx.pos += 1u64;
+            let .Some((hi_sh, _, hcp)) = rx_parse_class_atom_scalar(mut rx, mut bm) else { return .None };
+            if hi_sh || hcp < lo_cp { return .None };
+            hi_cp = hcp;
+        };
+
+        if lo_cp < 0x80u32 {
+            let asc_hi: u32 = if hi_cp < 0x80u32 { hi_cp } else { 0x7fu32 };
+            bm_set_range_raw(mut bm, lo_cp.to_u8(), asc_hi.to_u8());
+        };
+        if hi_cp >= 0x80u32 {
+            let mlo: u32 = if lo_cp < 0x80u32 { 0x80u32 } else { lo_cp };
+            mb_lo.push(mlo);
+            mb_hi.push(hi_cp);
+        };
+    };
+
+    if !closed { return .None };
+
+    if neg {
+        let inv: [u64; 4] = [0u64; 4];
+        let has_mb_excl: bool = mb_lo.len() > 0u64;
+        let include_all_mb: bool = !has_multibyte_all && !has_mb_excl;
+        let res_opt: Option<NfaFrag> = if rx.json_wire {
+            let lo_c: u32 = if rx.dialect == DIALECT_XGRAMMAR { 0x20u32 } else { 0x00u32 };
+            for cu in lo_c..0x80u32 {
+                let cb: u8 = cu.to_u8();
+                if rx.dialect == DIALECT_XGRAMMAR && (cb == '\r' || cb == '\n') {
+                    ()
+                } else if !char_in_bitmap(bm, cb) {
+                    bm_set_raw(mut inv, cb);
+                };
+            };
+            nfa_wire_char_set(mut nfa, inv, include_all_mb, true, rx.dialect)
+        } else {
+            for cu in 0u32..0x80u32 {
+                let cb: u8 = cu.to_u8();
+                if !char_in_bitmap(bm, cb) {
+                    bm_set_raw(mut inv, cb);
+                };
+            };
+            let has_asc = (inv[0] | inv[1]) != 0
+            if include_all_mb {
+                let um: Utf8MultibyteMode = if rx.dialect == DIALECT_XGRAMMAR {
+                    .XgrammarEbnf
+                } else {
+                    .Rfc3629Strict
+                }
+                let .Some(f_utf8) = nfa_multibyte_utf8(mut nfa, um) else { return .None }
+                if !has_asc {
+                    .Some(f_utf8)
+                } else {
+                    let .Some(f_asc) = nfa_single_bitmap(mut nfa, inv) else { return .None }
+                    let .Some(both) = nfa_alt(mut nfa, f_asc, f_utf8) else { return .None }
+                    .Some(both)
+                }
+            } else if has_asc {
+                let .Some(f_asc) = nfa_single_bitmap(mut nfa, inv) else { return .None }
+                .Some(f_asc)
+            } else {
+                .None
+            }
+        };
+        if !has_multibyte_all && has_mb_excl {
+            let comp_lo: Vec<u32> = [];
+            let comp_hi: Vec<u32> = [];
+            complement_non_ascii_ranges(mb_lo.view_of(), mb_hi.view_of(), mut comp_lo, mut comp_hi);
+            let seqs: Vec<Utf8ByteSeq> = [];
+            for i in 0..comp_lo.len() {
+                push_utf8_scalar_range(comp_lo[i], comp_hi[i], mut seqs);
+            };
+            for si in 0..seqs.len() {
+                let .Some(sf) = nfa_push_utf8_seq(mut nfa, seqs[si]) else { return .None };
+                res_opt = match res_opt { .None => .Some(sf), .Some(prev) => nfa_alt(mut nfa, prev, sf) };
+                if res_opt is .None { return .None };
+            };
+        };
+        // Keep an empty bitmap so alternation and repetition can handle an empty class;
+        // `prune_dead_dfa_states` rejects the regex if no accepting path survives.
+        if !rx.json_wire && res_opt is .None {
+            return nfa_single_bitmap(mut nfa, inv)
+        }
+        return res_opt
+    };
+
+    let res_opt: Option<NfaFrag> = nfa_wire_char_set(mut nfa, bm, has_multibyte_all, rx.json_wire, rx.dialect);
+    if !has_multibyte_all && mb_lo.len() > 0u64 {
+        let seqs: Vec<Utf8ByteSeq> = [];
+        for i in 0..mb_lo.len() {
+            push_utf8_scalar_range(mb_lo[i], mb_hi[i], mut seqs);
+        };
+        for si in 0..seqs.len() {
+            let .Some(sf) = nfa_push_utf8_seq(mut nfa, seqs[si]) else { return .None };
+            res_opt = match res_opt { .None => .Some(sf), .Some(prev) => nfa_alt(mut nfa, prev, sf) };
+            if res_opt is .None { return .None };
+        };
+    };
+    res_opt
+}
+
+priv fn rx_parse_alt(mut rx: RxCursor, mut nfa: NfaBuilder, depth: u32) -> Option<NfaFrag> {
+    if depth > 64u32 { return .None };
+    let .Some(first) = rx_parse_seq(mut rx, mut nfa, depth) else { return .None };
+    let acc: NfaFrag = first;
+    while rx.pos < rx.end && rx.src[rx.pos] == '|' {
+        rx.pos += 1u64;
+        let .Some(rhs) = rx_parse_seq(mut rx, mut nfa, depth) else { return .None };
+        let .Some(m) = nfa_alt(mut nfa, acc, rhs) else { return .None };
+        acc = m;
+    };
+    .Some(acc)
+}
+
+priv fn rx_parse_seq(mut rx: RxCursor, mut nfa: NfaBuilder, depth: u32) -> Option<NfaFrag> {
+    let acc_opt: Option<NfaFrag> = .None;
+    while rx.pos < rx.end {
+        let c: u8 = rx.src[rx.pos];
+        if c == ')' || c == '|' { break };
+        let .Some(term) = rx_parse_term(mut rx, mut nfa, depth) else { return .None };
+        acc_opt = match acc_opt {
+            .None => .Some(term),
+            .Some(prev) => .Some(nfa_concat(mut nfa, prev, term)),
+        };
+    };
+    match acc_opt {
+        .Some(f) => .Some(f),
+        .None => nfa_lit_bytes(mut nfa, b""),
+    }
+}
+
+priv fn rx_parse_term(mut rx: RxCursor, mut nfa: NfaBuilder, depth: u32) -> Option<NfaFrag> {
+    let c: u8 = rx.src[rx.pos];
+    let is_anchor: bool = c == '^' || c == '$';
+    let atom_opt: Option<NfaFrag> = if c == '(' {
+        rx.pos += 1u64;
+        if rx.pos < rx.end && rx.src[rx.pos] == '?' {
+            if rx.pos + 1u64 < rx.end && rx.src[rx.pos + 1u64] == ':' {
+                rx.pos += 2u64;
+            } else {
+                return .None
+            };
+        };
+        let .Some(inner) = rx_parse_alt(mut rx, mut nfa, depth + 1u32) else { return .None };
+        if rx.pos >= rx.end || rx.src[rx.pos] != ')' { return .None };
+        rx.pos += 1u64;
+        .Some(inner)
+    } else if c == '[' {
+        rx.pos += 1u64;
+        rx_parse_char_class(mut rx, mut nfa)
+    } else if c == '.' {
+        rx.pos += 1u64;
+        let dot_bm: [u64; 4] = [0u64; 4];
+        if rx.json_wire {
+            let lo_c: u32 = if rx.dialect == DIALECT_XGRAMMAR { 0x20u32 } else { 0x00u32 };
+            for cu in lo_c..0x80u32 {
+                let cb: u8 = cu.to_u8();
+                if cb != '\n' && cb != '\r' {
+                    bm_set_raw(mut dot_bm, cb);
+                };
+            };
+            nfa_wire_char_set(mut nfa, dot_bm, true, true, rx.dialect)
+        } else if rx.dialect == DIALECT_XGRAMMAR {
+            for cu in 0u32..0x80u32 {
+                bm_set_raw(mut dot_bm, cu.to_u8());
+            };
+            nfa_wire_char_set(mut nfa, dot_bm, true, false, rx.dialect)
+        } else {
+            for cu in 0u32..0x80 {
+                let cb = cu.to_u8()
+                if cb != '\n' && cb != '\r' {
+                    bm_set_raw(mut dot_bm, cb)
+                }
+            }
+            nfa_wire_char_set(mut nfa, dot_bm, true, false, rx.dialect)
+        }
+    } else if c == '^' {
+        rx.pos += 1u64;
+        nfa_anchor_frag(mut nfa, NfaAnchor.Start)
+    } else if c == '$' {
+        rx.pos += 1u64;
+        nfa_anchor_frag(mut nfa, NfaAnchor.End)
+    } else if c == '\\' {
+        rx.pos += 1u64;
+        if rx.pos >= rx.end { return .None };
+        let peek: u8 = rx.src[rx.pos];
+        let sh_bm: [u64; 4] = [0u64; 4];
+        if rx_add_shorthand(peek, mut sh_bm) is .Some(inc_mb) {
+            rx.pos += 1u64;
+            nfa_wire_char_set(mut nfa, sh_bm, inc_mb, rx.json_wire, rx.dialect)
+        } else {
+            let tmp: Vec<u8> = [];
+            if !rx_parse_escape_scalar(mut rx, mut tmp) { return .None };
+            if tmp.len() == 1u64 && tmp[0] < 0x80u8 {
+                let lbm: [u64; 4] = [0u64; 4];
+                bm_set_raw(mut lbm, tmp[0]);
+                nfa_wire_char_set(mut nfa, lbm, false, rx.json_wire, rx.dialect)
+            } else {
+                nfa_lit_bytes(mut nfa, tmp.view_of())
+            }
+        }
+    } else if c == '*' || c == '+' || c == '?' || c == '{' {
+        return .None
+    } else if c >= 0x80u8 {
+        let .Some((_, u_len)) = decode_utf8_scalar_at(rx.src.view_of(), rx.pos, rx.end) else { return .None };
+        let u_bytes: Vec<u8> = [];
+        for k in 0..u_len { u_bytes.push(rx.src[rx.pos + k]); };
+        rx.pos += u_len;
+        nfa_lit_bytes(mut nfa, u_bytes.view_of())
+    } else {
+        rx.pos += 1u64;
+        let lbm: [u64; 4] = [0u64; 4];
+        bm_set_raw(mut lbm, c);
+        nfa_wire_char_set(mut nfa, lbm, false, rx.json_wire, rx.dialect)
+    };
+
+    let .Some(atom) = atom_opt else { return .None };
+
+    // Optional quantifier: *, +, ?, {m}, {m,}, {m,n} (with optional lazy '?' suffix)
+    if rx.pos >= rx.end { return .Some(atom) };
+    let q: u8 = rx.src[rx.pos];
+    if is_anchor && rx.json_wire {
+        if q == '*' || q == '+' || q == '?' || q == '{' { return .None };
+        return .Some(atom)
+    };
+    let qmin: u32 = 1u32;
+    let qmax: u32 = 1u32;
+    let has_q: bool = false;
+
+    if q == '*' {
+        qmin = 0u32; qmax = NO_BOUND; rx.pos += 1u64; has_q = true;
+    } else if q == '+' {
+        qmin = 1u32; qmax = NO_BOUND; rx.pos += 1u64; has_q = true;
+    } else if q == '?' {
+        qmin = 0u32; qmax = 1u32; rx.pos += 1u64; has_q = true;
+    } else if q == '{' {
+        let save_p: u64 = rx.pos;
+        rx.pos += 1u64;
+        let n1_u64: u64 = 0u64;
+        let has1: bool = false;
+        while rx.pos < rx.end && rx.src[rx.pos] >= '0' && rx.src[rx.pos] <= '9' {
+            n1_u64 = n1_u64 * 10u64 + (rx.src[rx.pos] - '0').to_u64();
+            if n1_u64 > MAX_BOUND_VAL { return .None };
+            has1 = true;
+            rx.pos += 1u64;
+        };
+        let n1: u32 = n1_u64.to_u32();
+        if has1 && rx.pos < rx.end && rx.src[rx.pos] == '}' {
+            qmin = n1; qmax = n1; rx.pos += 1u64; has_q = true;
+        } else if has1 && rx.pos < rx.end && rx.src[rx.pos] == ',' {
+            rx.pos += 1u64;
+            if rx.pos < rx.end && rx.src[rx.pos] == '}' {
+                qmin = n1; qmax = NO_BOUND; rx.pos += 1u64; has_q = true;
+            } else {
+                let n2_u64: u64 = 0u64;
+                let has2: bool = false;
+                while rx.pos < rx.end && rx.src[rx.pos] >= '0' && rx.src[rx.pos] <= '9' {
+                    n2_u64 = n2_u64 * 10u64 + (rx.src[rx.pos] - '0').to_u64();
+                    if n2_u64 > MAX_BOUND_VAL { return .None };
+                    has2 = true;
+                    rx.pos += 1u64;
+                };
+                let n2: u32 = n2_u64.to_u32();
+                if has2 && rx.pos < rx.end && rx.src[rx.pos] == '}' && n2 >= n1 {
+                    qmin = n1; qmax = n2; rx.pos += 1u64; has_q = true;
+                } else {
+                    return .None
+                };
+            };
+        } else {
+            rx.pos = save_p;
+            return .None
+        };
+    };
+
+    if !has_q { return .Some(atom) };
+    if rx.pos < rx.end && rx.src[rx.pos] == '?' {
+        rx.pos += 1u64; // non-greedy matches identical regular language
+    };
+    nfa_repeat(mut nfa, atom, qmin, qmax)
+}

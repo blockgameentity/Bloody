@@ -1,0 +1,307 @@
+/// `provide`-scoped `Db` middleware (`ReadOnly`, `QueryBudget`, `SlowLog`) for `pkg/sql`.
+namespace sql;
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+
+/// Scoped middleware that restricts an outer `Db` to read-only operations.
+///
+/// Forwards `dialect`, `run` with `BatchKind.Query` (for both `Auto` and `In`), `commit`,
+/// `rollback`, `in_tx_signal`, and `in_tx_savepoint`, forwards `begin` only for
+/// `TxMode.ReadOnly`, and forwards `run_batch` only when every operation has
+/// `BatchKind.Query` (rejecting mixed batches before touching the outer `Db`).
+/// Rejects `BatchKind.Exec`, `BatchKind.Returning`, `exec_script`, direct `run_savepoint`,
+/// `begin_with_foreign_keys`, and non-`ReadOnly` `begin` modes (`Deferred`, `Immediate`,
+/// `Exclusive`) with `Error.Usage` before calling the outer `Db`. Only `InTx`'s managed savepoints
+/// are admitted, via the package-private `in_tx_savepoint` hook (uncallable and non-overridable
+/// outside `pkg/sql`); direct `Db.run_savepoint` and raw `SAVEPOINT sp_<digits>` SQL sent through
+/// `Db.run` or `sql.exec` are rejected with `Error.Usage` like any other `Exec`.
+///
+/// Layer ordering: `ReadOnly` must wrap `InTx` for `sql.savepoint()`, because `sql.savepoint()`
+/// calls `Db.begin(TxMode.Deferred)`, which an inner `ReadOnly` rejects with `Error.Usage`. When
+/// `ReadOnly` sits inside `InTx`, callers must use `tx_with(TxMode.ReadOnly, ...)` or
+/// `Db.begin(TxMode.ReadOnly)`.
+///
+/// Enforces read-only access at the `Db` operation boundary; it does not parse SQL strings.
+pub layer ReadOnly: Db needs { Db } {
+    fn dialect() -> Dialect { Db.dialect() }
+
+    fn run(tx: TxScope, kind: BatchKind, s: str, params: [Val], stmt_id: u64) -> BatchOut fails { Error } {
+        if !(kind is BatchKind.Query) { fail Error.Usage }
+        Db.run(tx, kind, s, params, stmt_id)?
+    }
+
+    fn run_batch(tx: TxScope, ops: [BatchOp]) -> Vec<BatchOut> fails { Error } {
+        for i in 0u64..ops.len() {
+            if !(ops[i].kind is BatchKind.Query) { fail Error.Usage }
+        }
+        Db.run_batch(tx, ops)?
+    }
+
+    fn exec_script(_s: str) fails { Error } {
+        fail Error.Usage
+    }
+
+    fn begin(mode: TxMode) -> u64 fails { Error } {
+        if !(mode is TxMode.ReadOnly) { fail Error.Usage }
+        Db.begin(mode)?
+    }
+
+    fn commit(tx_id: u64) fails { Error } {
+        Db.commit(tx_id)?
+    }
+
+    fn rollback(tx_id: u64) fails { Error } {
+        Db.rollback(tx_id)?
+    }
+
+    fn run_savepoint(_tx_id: u64, _op: SavepointOp, _seq: u64) fails { Error } {
+        fail Error.Usage
+    }
+
+    fn begin_with_foreign_keys(_mode: ForeignKeysMode) -> (u64, ForeignKeysMode) fails { Error } {
+        fail .Usage
+    }
+
+    fn in_tx_signal(sig: InTxSignal) -> Option<u64> {
+        Db.in_tx_signal(sig)
+    }
+
+    fn in_tx_savepoint(tx_id: u64, op: SavepointOp, seq: u64) fails { Error } {
+        Db.in_tx_savepoint(tx_id, op, seq)?
+    }
+}
+
+/// Inspection service paired with `QueryBudget` inside `provide { sql.QueryBudget(max) }`.
+pub service QueryBudgetCtrl {
+    /// Number of statement calls charged against this budget so far.
+    fn used() -> u64
+    /// Remaining statement calls allowed before `Error.Usage` is raised.
+    fn remaining() -> u64
+    /// Configured maximum number of statement calls for this budget scope.
+    fn limit() -> u64
+}
+
+priv fn budget_take_n(count: std.sync.Atomic<u64>, max_queries: u64, n: u64) fails { Error } {
+    if n == 0u64 { return }
+    if n > max_queries { fail Error.Usage }
+    let ceiling: u64 = max_queries - n
+    loop {
+        let cur: u64 = count.load(std.sync.Ordering.Relaxed)
+        if cur > ceiling { fail Error.Usage }
+        let (_, ok) = count.compare_exchange(
+            cur,
+            cur + n,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Relaxed,
+        )
+        if ok { return }
+    }
+}
+
+priv fn budget_take(count: std.sync.Atomic<u64>, max_queries: u64) fails { Error } {
+    budget_take_n(count, max_queries, 1u64)?
+}
+
+/// Scoped middleware that caps the total number of SQL statements issued against an outer `Db`
+/// (an N+1 guard).
+///
+/// Counts every `run`, `exec_script`, and each entry of `run_batch` (including calls
+/// whose outer execution subsequently fails) using a lock-free per-scope atomic counter.
+/// `run_batch` reserves `ops.len()` slots atomically before forwarding (so an over-budget batch
+/// fails with `Error.Usage` without touching the outer `Db`, while an empty batch charges 0).
+/// `dialect`, `begin`, `begin_with_foreign_keys`, `commit`, `rollback`, `in_tx_signal`, and
+/// `in_tx_savepoint` are not charged so transaction lifecycle and rollback guards remain able to
+/// clean up after a budget breach. `in_tx_signal` and `in_tx_savepoint` are forwarded uncharged, so
+/// only `InTx`'s package-private managed savepoints are uncharged (uncallable and non-overridable
+/// outside `pkg/sql`). Direct `Db.run_savepoint` calls charge 1 slot before forwarding, and raw
+/// `SAVEPOINT sp_<digits>` SQL sent through `Db.run` or `sql.exec` is charged normally via `run`.
+/// `QueryBudget` forwards every `TxMode`, so it works either outside or inside `InTx`.
+pub layer QueryBudget(max_queries: u64): Db, QueryBudgetCtrl needs { Db } {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn dialect() -> Dialect { Db.dialect() }
+
+    fn run(tx: TxScope, kind: BatchKind, s: str, params: [Val], stmt_id: u64) -> BatchOut fails { Error } {
+        budget_take(count, max_queries)?
+        Db.run(tx, kind, s, params, stmt_id)?
+    }
+
+    fn run_batch(tx: TxScope, ops: [BatchOp]) -> Vec<BatchOut> fails { Error } {
+        budget_take_n(count, max_queries, ops.len())?
+        Db.run_batch(tx, ops)?
+    }
+
+    fn exec_script(s: str) fails { Error } {
+        budget_take(count, max_queries)?
+        Db.exec_script(s)?
+    }
+
+    fn begin(mode: TxMode) -> u64 fails { Error } {
+        Db.begin(mode)?
+    }
+
+    fn commit(tx_id: u64) fails { Error } {
+        Db.commit(tx_id)?
+    }
+
+    fn rollback(tx_id: u64) fails { Error } {
+        Db.rollback(tx_id)?
+    }
+
+    fn run_savepoint(tx_id: u64, op: SavepointOp, seq: u64) fails { Error } {
+        budget_take(count, max_queries)?
+        Db.run_savepoint(tx_id, op, seq)?
+    }
+
+    fn in_tx_signal(sig: InTxSignal) -> Option<u64> {
+        Db.in_tx_signal(sig)
+    }
+
+    fn in_tx_savepoint(tx_id: u64, op: SavepointOp, seq: u64) fails { Error } {
+        Db.in_tx_savepoint(tx_id, op, seq)?
+    }
+
+    fn begin_with_foreign_keys(mode: ForeignKeysMode) -> (u64, ForeignKeysMode) fails { Error } {
+        Db.begin_with_foreign_keys(mode)?
+    }
+
+    fn used() -> u64 {
+        count.load(std.sync.Ordering.Acquire)
+    }
+
+    fn remaining() -> u64 {
+        let cur: u64 = count.load(std.sync.Ordering.Acquire)
+        if cur >= max_queries { 0u64 } else { max_queries - cur }
+    }
+
+    fn limit() -> u64 { max_queries }
+}
+
+priv fn slow_elapsed_ns(start_ns: u64, threshold_ms: u64) -> Option<u64> needs { std.sys.Clock } {
+    let end_ns: u64 = std.sys.Clock.now()
+    let elapsed_ns: u64 = if end_ns >= start_ns { end_ns - start_ns } else { 0u64 }
+    if elapsed_ns / NS_PER_MS >= threshold_ms { Option.Some(elapsed_ns) } else { Option.None }
+}
+
+priv fn slow_finish(op: str, s: str, start_ns: u64, threshold_ms: u64) needs { std.sys.Clock, std.Log } {
+    if slow_elapsed_ns(start_ns, threshold_ms) is Option.Some(elapsed_ns) {
+        std.Log.log(.Warn, "sql.slow", "slow query", [
+            .Str("op", op),
+            .Str("sql", s),
+            .Uint("elapsed_ms", elapsed_ns / NS_PER_MS),
+            .Uint("elapsed_ns", elapsed_ns),
+        ])
+    }
+}
+
+priv fn slow_finish_batch(count: u64, start_ns: u64, threshold_ms: u64) needs { std.sys.Clock, std.Log } {
+    if slow_elapsed_ns(start_ns, threshold_ms) is Option.Some(elapsed_ns) {
+        if std.Log.enabled(.Warn, "sql.slow") {
+            let summary: str = "batch(${count})"
+            std.Log.emit(.Warn, "sql.slow", .None, "slow query", [
+                .Str("op", "batch"),
+                .Str("sql", summary),
+                .Uint("elapsed_ms", elapsed_ns / NS_PER_MS),
+                .Uint("elapsed_ns", elapsed_ns),
+            ])
+        }
+    }
+}
+
+priv fn slow_finish_savepoint(op: SavepointOp, seq: u64, start_ns: u64, threshold_ms: u64) needs { std.sys.Clock, std.Log } {
+    if slow_elapsed_ns(start_ns, threshold_ms) is Option.Some(elapsed_ns) {
+        if std.Log.enabled(.Warn, "sql.slow") {
+            let text: str = savepoint_op_sql(op, seq)
+            std.Log.emit(.Warn, "sql.slow", .None, "slow query", [
+                .Str("op", "tx_exec"),
+                .Str("sql", text),
+                .Uint("elapsed_ms", elapsed_ns / NS_PER_MS),
+                .Uint("elapsed_ns", elapsed_ns),
+            ])
+        }
+    }
+}
+
+priv fn slow_op_name(tx: TxScope, kind: BatchKind) -> str {
+    match tx {
+        TxScope.Auto => match kind {
+            BatchKind.Query => "query",
+            BatchKind.Exec => "exec",
+            BatchKind.Returning => "returning",
+        },
+        TxScope.In(_) => match kind {
+            BatchKind.Query => "tx_query",
+            BatchKind.Exec => "tx_exec",
+            BatchKind.Returning => "tx_returning",
+        },
+    }
+}
+
+/// Scoped middleware that times every statement call using `std.sys.Clock.now()` and emits a
+/// `Warn` event on target `"sql.slow"` with message `"slow query"` when elapsed time meets or
+/// exceeds `threshold_ms`.
+///
+/// Events carry fields `op`, `sql`, `elapsed_ms`, and `elapsed_ns` (never `params`). They are
+/// emitted via `defer`, so slow statements that fail with `Error` are still logged while
+/// preserving the original error. `run_batch` forwards once to the outer `Db` (including empty
+/// batches) and emits a single event with `op` `"batch"` and `sql` formatted as
+/// `"batch(<n>)"` (where `<n>` is `ops.len()`). SQL text (and the batch summary string) is
+/// allocated only when the threshold is reached and logging is enabled; below threshold or when
+/// disabled there is zero allocation. Non-monotonic clock readings clamp to `0`. Direct
+/// `run_savepoint` calls reject `seq == 0` with `Error.Usage` and otherwise time, log with `op`
+/// `"tx_exec"` (allocating the SQL text only when slow and enabled), and forward;
+/// `dialect`/`begin`/`begin_with_foreign_keys`/`commit`/`rollback`/`in_tx_signal`/`in_tx_savepoint`
+/// forward directly without reading the clock or logging.
+pub layer SlowLog(threshold_ms: u64): Db needs { Db, std.sys.Clock, std.Log } {
+    fn dialect() -> Dialect { Db.dialect() }
+
+    fn run(tx: TxScope, kind: BatchKind, s: str, params: [Val], stmt_id: u64) -> BatchOut fails { Error } {
+        let start_ns: u64 = std.sys.Clock.now()
+        defer slow_finish(slow_op_name(tx, kind), s, start_ns, threshold_ms)
+        Db.run(tx, kind, s, params, stmt_id)?
+    }
+
+    fn run_batch(tx: TxScope, ops: [BatchOp]) -> Vec<BatchOut> fails { Error } {
+        let count: u64 = ops.len()
+        let start_ns: u64 = std.sys.Clock.now()
+        defer slow_finish_batch(count, start_ns, threshold_ms)
+        Db.run_batch(tx, ops)?
+    }
+
+    fn exec_script(s: str) fails { Error } {
+        let start_ns: u64 = std.sys.Clock.now()
+        defer slow_finish("exec_script", s, start_ns, threshold_ms)
+        Db.exec_script(s)?
+    }
+
+    fn begin(mode: TxMode) -> u64 fails { Error } {
+        Db.begin(mode)?
+    }
+
+    fn commit(tx_id: u64) fails { Error } {
+        Db.commit(tx_id)?
+    }
+
+    fn rollback(tx_id: u64) fails { Error } {
+        Db.rollback(tx_id)?
+    }
+
+    fn run_savepoint(tx_id: u64, op: SavepointOp, seq: u64) fails { Error } {
+        if seq == 0u64 { fail Error.Usage }
+        let start_ns: u64 = std.sys.Clock.now()
+        defer slow_finish_savepoint(op, seq, start_ns, threshold_ms)
+        Db.run_savepoint(tx_id, op, seq)?
+    }
+
+    fn in_tx_signal(sig: InTxSignal) -> Option<u64> {
+        Db.in_tx_signal(sig)
+    }
+
+    fn in_tx_savepoint(tx_id: u64, op: SavepointOp, seq: u64) fails { Error } {
+        Db.in_tx_savepoint(tx_id, op, seq)?
+    }
+
+    fn begin_with_foreign_keys(mode: ForeignKeysMode) -> (u64, ForeignKeysMode) fails { Error } {
+        Db.begin_with_foreign_keys(mode)?
+    }
+}

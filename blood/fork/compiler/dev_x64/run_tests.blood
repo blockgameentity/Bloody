@@ -1,0 +1,1326 @@
+/// The launcher is the only artifact a user runs, so it pins the interpreter, the snapshot and the
+/// provider in one file, and the three standard descriptions cross to the supervisor as descriptors
+/// rather than as copies. Spawning needs the harness to name a compiler built from this revision
+/// (`BLOOD_DEV_TEST_HOST`): a test runner binary has no CLI, so only the compiler can answer its
+/// worker flag, and a production compiler always names itself.
+namespace blood.dev_x64;
+
+priv fn stream_pair() -> std.sys.PipePair needs { std.os.Libc } fails { std.os.Errno } {
+    let (read, write): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+    std.sys.PipePair { read: std.os.into_raw(move read), write: std.os.into_raw(move write) }
+}
+
+@derive(Copy)
+@repr(transparent)
+priv struct StdioFilePtr { priv addr: u64 }
+
+@target(os: "linux")
+priv extern service StdioFileSys {
+    fn open_file(path: str, mode: str) -> Option<StdioFilePtr> = "fopen";
+    fn write_text(text: str, fp: StdioFilePtr) -> i32 = "fputs";
+    fn close_file(fp: StdioFilePtr) -> i32 = "fclose";
+}
+
+test "closed standard streams cannot become the launcher socket" {
+    if !std.os.linux() { return }
+    provide { RunSys, std.sys.ProcSys, std.os.Libc } {
+        let path = "/tmp/blood-x64-stdio-${std.os.current_pid()}-${std.rt.monotonic_ns()}"
+        let listener: std.os.Fd = std.os.unix_listen(path, 1)?
+        defer {
+            let _ = try std.os.Libc.unlink(path)
+            std.os.close_quiet(move listener)
+        }
+        let pid = RunSys.fork_child()?
+        if pid == 0 {
+            for i in 0..3u64 { std.sys.close_raw(i.to_i32()) }
+            reserve_stdio() ?? std.sys.ProcSys._exit(1)
+            let socket = try {
+                let fd: std.os.Fd = std.os.unix_connect(path)?
+                std.os.into_raw(move fd)
+            } catch {
+                std.os.Errno { .. } => -1,
+            }
+            let byte = [0u8; 1]
+            let ok = socket > 2 && (std.sys.read_raw(0, mut byte) ?? 1) == 0
+                && (try std.os.write_raw_all(1, b"out")) is .Ok
+                && (try std.os.write_raw_all(2, b"err")) is .Ok
+            if socket > 2 { std.sys.close_raw(socket) }
+            std.sys.ProcSys._exit(if ok { 0i32 } else { 1i32 })
+        }
+        let st = std.sys.SpawnStatus { value: 0 }
+        assert std.sys.ProcSys.wait(pid, mut st, 0)? == pid
+        assert std.sys.wait_exit(st.value) == .Code(0)
+    }
+}
+
+test "a launcher pins a snapshot it reads back, and refuses a damaged one" {
+    if !std.os.linux() || !supported() { return }
+    enable_test_host_override()
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "blood-x64-launcher")?
+        defer { let _ = try std.os.remove_all(root) }
+        let provider = fixture_provider(root)?.provider
+        let image = Image { root: root.clone(), provider, roots: .Tests([.Some(0), .None]) }
+        stage(mut image, [fixture_unit()])?
+        let path = "$root/program"
+        let _ = publish_launcher_digest(path.clone(), image, "test.launcher")?
+        let back = read_launcher(path.clone())?
+        assert back.root == image.root && back.provider == image.provider && back.bodies == image.bodies
+        let .Tests(back_roots) = back.roots else { assert false; return }
+        assert back_roots.len() == 2 && back_roots[0] is .Some(0) && back_roots[1] is .None
+        // The pinned digest covers the snapshot bytes, so one flipped byte is a damaged launcher.
+        let raw = std.sys.Fs.read(path.clone()) ?? return assert false
+        assert raw.len() > 40
+        raw[raw.len() - 1] = raw[raw.len() - 1] ^ 0x40u8
+        std.sys.Fs.write(path.clone(), raw) ?? return assert false
+        assert (try read_launcher(path)) is .Err
+    }
+}
+
+test "the standard descriptions cross a socket as descriptors, never as copies" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, LocalSys, std.sys.SystemFs } {
+        let path = "/tmp/blood-x64-streams-${std.os.current_pid()}-${std.rt.monotonic_ns()}"
+        let listener: std.os.Fd = std.os.unix_listen(path.clone(), 1)?
+        defer {
+            std.sys.Fs.remove(path) ?? ()
+            std.os.close_quiet(move listener)
+        }
+        let client = blood.dev.dial_worker(path.clone())?
+        defer std.sys.close_raw(client)
+        let accepted: std.os.Fd = std.os.unix_accept(listener) ?? return assert false
+        let server = std.os.into_raw(move accepted)
+        defer std.sys.close_raw(server)
+        let sent = pass_streams(server, true)?
+        for i in 0..3u64 { assert sent[i] == i.to_i32() }
+        let streams = pass_streams(client, false)?
+        // A received descriptor is a fresh one: nothing may alias the sender's 0, 1 and 2.
+        for i in 0..3u64 { assert streams[i] >= 3i32 }
+        for i in 0..3u64 { std.sys.close_raw(streams[i]) }
+    }
+}
+
+test "truncated SCM_RIGHTS closes every installed descriptor including the padding slot" {
+    if !std.os.linux() { return }
+    provide { RunSys, std.sys.ProcSys, std.os.Libc } {
+        let ends = stream_pair()?
+        defer { std.sys.close_raw(ends.read); std.sys.close_raw(ends.write) }
+        let pipe = std.sys.PipePair { read: -1, write: -1 }
+        let _ = std.sys.ProcSys.pipe(mut pipe)?
+        defer std.sys.close_raw(pipe.read)
+        // Five references to the same writer. The reader sees EOF only
+        // once all the descriptors delivered by recvmsg have been closed.
+        let base = std.rt.cell_alloc(64)
+        assert base != 0
+        defer std.rt.cell_free(base)
+        let msg = Message { iov: base, control: base + 24, size: 40 }
+        std.rt.cell_store_at<u64>(base, base + 16)
+        std.rt.cell_store_at<u64>(base + 8, 1)
+        std.rt.cell_store_at<u64>(base + 16, 1)
+        std.rt.cell_store_at<u64>(base + 24, 36)
+        std.rt.cell_store_at<i32>(base + 32, 1)
+        std.rt.cell_store_at<i32>(base + 36, 1)
+        for i in 0..5u64 { std.rt.cell_store_at<i32>(base + 40 + 4 * i, pipe.write) }
+        assert RunSys.put(ends.write, msg, MSG_NOSIGNAL)? == 1
+        std.sys.close_raw(pipe.write)
+        assert (try pass_streams(ends.read, false)) is .Err
+        assert blood.dev.readable(pipe.read, 0)
+        let byte = [0u8; 1]
+        assert std.sys.read_raw(pipe.read, mut byte)? == 0
+    }
+}
+
+test "a disconnected launcher cancels and reaps even a TERM-ignoring program" {
+    if !std.os.linux() { return }
+    provide { RunSys, std.sys.ProcSys, std.os.Libc } {
+        let ends = stream_pair()?
+        defer std.sys.close_raw(ends.read)
+        let pid = RunSys.fork_child()?
+        if pid == 0 {
+            let _ = std.sys.ProcSys.signal(std.os.SIGTERM, std.os.SIG_IGN)
+            std.sys.close_raw(ends.write)
+            let _ = blood.dev.readable(-1, 3000)
+            std.sys.ProcSys._exit(1)
+        }
+        std.sys.close_raw(ends.write)
+        let status = wait_program(pid, ends.read)?
+        assert std.sys.wait_exit(status) == .Signal(std.sys.SIGKILL.to_u8())
+        let st = std.sys.SpawnStatus { value: 0 }
+        assert (try std.sys.ProcSys.wait(pid, mut st, std.sys.WNOHANG)) is .Err
+    }
+}
+
+fn idle_peer(listener: i32) -> i32 needs { std.os.Libc } {
+    for i in 0..2u64 {
+        let deadline = std.rt.monotonic_ns() + 5_000_000_000u64
+        let fd: i32 = loop {
+            let now = std.rt.monotonic_ns()
+            if now >= deadline { return 1 }
+            let left = (deadline - now) / 1_000_000u64
+            let wait: i32 = if left == 0u64 { 1i32 } else { left.to_i32() }
+            if !blood.dev.readable(listener, wait) { return 1 }
+            let streak: u64 = 0u64
+            let accepted = blood.dev.accept_worker_fd(listener, mut streak) ?? return 2
+            if accepted is .Some(fd) { break fd }
+        }
+        let _ = receive<Request>(fd, 5000) ?? return 3
+        if i == 1 {
+            send(fd, Ack { pid: std.os.current_pid(), stats: PatchStats {} }) ?? return 4
+        }
+        std.sys.close_raw(fd)
+    }
+    0
+}
+
+test "a peer disappearing before the acknowledgement gets one locked redial" {
+    if !std.os.linux() { return }
+    enable_test_host_override()
+    provide { RunSys, LocalSys, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "blood-redial")?
+        defer { let _ = try std.os.remove_all(root) }
+        let image = Image { root: root.clone(), provider: blood.zero_hash(), roots: .Program(true) }
+        // The supervisor endpoint names the same compiler `preflight` will spawn.
+        let path = endpoint(host_exe()?, image.root, image.provider)?
+        let listener_fd: std.os.Fd = std.os.unix_listen(path.clone(), 2)?
+        let listener = std.os.into_raw(move listener_fd)
+        defer std.sys.close_raw(listener)
+        defer { let _ = try std.os.Libc.unlink(path); let _ = try std.os.Libc.unlink("$path.lock") }
+        let pid = RunSys.fork_child()?
+        if pid == 0 { std.sys.ProcSys._exit(idle_peer(listener)) }
+        let ack = try preflight(image)
+        let st = std.sys.SpawnStatus { value: 0 }
+        assert std.sys.ProcSys.wait(pid, mut st, 0)? == pid
+        assert std.sys.wait_exit(st.value) == .Code(0)
+        assert ack is .Ok(reply) && reply.pid == pid.to_u32()
+        assert std.sys.Fs.exists("$path.lock")?
+    }
+}
+
+priv fn fixture_worker(handle: u64, entry: u64, dir: str) -> Worker fails { blood.dev.Fallback } {
+    let arena = open_arena(handle)?
+    Worker { arena, entry, table: 0u64, root: dir.clone(), provider: blood.zero_hash() }
+}
+
+test "observed_cases_on runs fork children concurrently with deterministic output order and process-group cleanup" {
+    if !std.os.linux() || !supported() { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.ProcSys, RunSys, JitSys } {
+        let cc = compiler.ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-x64-par")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let c_src = "#include <fcntl.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\nint blood_dev_entry(int argc, char **argv, char **envp) {\n  (void)envp;\n  if (argc >= 3 && strcmp(argv[1], \"grandchild\") == 0) {\n    pid_t g = fork();\n    if (g == 0) { sleep(10); _exit(0); }\n    if (g < 0) return 2;\n    FILE *f = fopen(argv[2], \"w\");\n    if (!f) return 3;\n    fprintf(f, \"%d\", (int)g);\n    fclose(f);\n    return 0;\n  }\n  if (argc < 5) return 2;\n  if (argc >= 7) {\n    uint64_t **slot = (uint64_t **)(uintptr_t)strtoull(argv[5], NULL, 10);\n    **slot = strtoull(argv[6], NULL, 10);\n  }\n  int fd = open(argv[2], O_CREAT | O_WRONLY | O_TRUNC, 0600);\n  if (fd >= 0) close(fd);\n  if (argv[3][0] != '\\0') {\n    int waited = 0;\n    while (access(argv[3], F_OK) != 0 && waited < 3000) { usleep(5000); waited += 5; }\n    if (access(argv[3], F_OK) != 0) return 4;\n  }\n  fputs(argv[4], stdout);\n  fflush(stdout);\n  return 0;\n}\n"
+        let src_path = "$dir/entry.c"
+        let so_path = "$dir/entry.so"
+        std.sys.Fs.write(src_path, std.bytes.of_str(c_src))?
+        let build = std.sys.Process.run_status(std.sys.argv_command([cc, "-shared", "-fPIC", "-O1", src_path, "-o", so_path.clone()]))?
+        assert build.status == .Code(0)
+        let handle = JitSys.dlopen(so_path, RTLD_NOW)
+        assert handle != 0u64
+        defer { let _ = JitSys.dlclose(handle) }
+        let entry = JitSys.symbol(handle, "blood_dev_entry")
+        assert entry != 0u64
+        let worker = fixture_worker(handle, entry, dir)?
+        defer close_arena(worker.arena)
+        let witness_ptr = worker.arena.base + DATA
+
+        // 0 waits for m3, 1 waits for m2, 2 waits for m3, 3 releases m3 immediately.
+        // Serial execution would time out; concurrent execution finishes in reverse order.
+        let cmds: Vec<std.sys.Command> = [
+            make_case_cmd(dir, ["barrier", "$dir/m0", "$dir/m3", "out-0", "$witness_ptr", "100"], 5_000_000_000u64),
+            make_case_cmd(dir, ["barrier", "$dir/m1", "$dir/m2", "out-1", "$witness_ptr", "101"], 5_000_000_000u64),
+            make_case_cmd(dir, ["barrier", "$dir/m2", "$dir/m3", "out-2", "$witness_ptr", "102"], 5_000_000_000u64),
+            make_case_cmd(dir, ["barrier", "$dir/m3", "", "out-3", "$witness_ptr", "103"], 5_000_000_000u64),
+        ]
+        let seen = observed_cases_on(worker, cmds, 4u64, -1, 2)?
+        assert seen.reply.results.len() == 4u64 && seen.entered.len() == 4u64
+        for i in 0..4u64 {
+            assert seen.reply.results[i].status == 0
+            assert !seen.reply.results[i].timed_out
+            assert std.sys.decode_utf8_lossy(seen.reply.results[i].stdout) == "out-$i"
+            assert seen.entered[i] == 100u64 + i
+        }
+
+        // A surviving grandchild in the child's process group is killed when the child exits.
+        let gfile = "$dir/gpid"
+        let gcmd = std.sys.command("case")
+        gcmd.cwd = dir.clone()
+        gcmd.env = .Some([])
+        gcmd.args = ["grandchild", gfile.clone()]
+        gcmd.timeout_ns = 5_000_000_000u64
+        let greply = observed_cases_on(worker, [gcmd], 1u64, -1, 2)?
+        assert greply.reply.results.len() == 1u64 && greply.reply.results[0].status == 0
+        let graw = std.sys.Fs.read(gfile)?
+        let gtext = std.sys.decode_utf8_lossy(graw).trim()
+        let gpid = (std.text.parse_u64(gtext) ?? 0u64).to_i32()
+        assert gpid > 0
+        assert wait_pid_gone(gpid, 2000u64)
+
+        // When SIGCHLD is ignored or sets SA_NOCLDWAIT, fail closed before forking so auto-reaped PIDs are never signaled.
+        let probe = RunSys.fork_child()?
+        if probe == 0 {
+            let _ = std.sys.ProcSys.signal(std.os.SIGCHLD, std.os.SIG_IGN)
+            let ok_cmd = make_case_cmd(dir, ["barrier", "$dir/ign", "", "ok"], 3_000_000_000u64)
+            let res = try observed_cases_on(worker, [ok_cmd], 1u64, -1, 2)
+            let is_sigchld_err = match res {
+                .Err(blood.dev.Fallback { reason }) => reason.contains("SIGCHLD")
+                .Ok(_) => false
+            }
+            let ran = std.sys.Fs.exists("$dir/ign") ?? true
+            std.sys.ProcSys._exit(if is_sigchld_err && !ran { 0 } else { 1 })
+        }
+        let .Some(pst) = blood.dev.reap_pid(probe) else { assert false; return }
+        assert std.sys.wait_exit(pst) == .Code(0)
+
+        let probe2 = RunSys.fork_child()?
+        if probe2 == 0 {
+            let act = std.os.LinuxSigaction { handler: std.os.SIG_DFL, mask: [0u64; 16], flags: 0x0000_0002i32, pad: 0i32, restorer: 0u64 }
+            let old = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+            if (try std.sys.ProcSys.linux_sigaction(std.os.SIGCHLD, .Some(act), mut old)) is .Err {
+                std.sys.ProcSys._exit(2)
+            }
+            let ok_cmd = make_case_cmd(dir, ["barrier", "$dir/nocldwait", "", "ok"], 3_000_000_000u64)
+            let res = try observed_cases_on(worker, [ok_cmd], 1u64, -1, 2)
+            let is_sigchld_err = match res {
+                .Err(blood.dev.Fallback { reason }) => reason.contains("SIGCHLD")
+                .Ok(_) => false
+            }
+            let ran = std.sys.Fs.exists("$dir/nocldwait") ?? true
+            std.sys.ProcSys._exit(if is_sigchld_err && !ran { 0 } else { 1 })
+        }
+        let .Some(pst2) = blood.dev.reap_pid(probe2) else { assert false; return }
+        assert std.sys.wait_exit(pst2) == .Code(0)
+    }
+}
+
+test "arm_pdeathsig kills a forked child in its own process group when its parent dies" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, RunSys, std.sys.ProcSys } {
+        let pipe = std.sys.PipePair { read: -1, write: -1 }
+        let _ = std.sys.ProcSys.pipe(mut pipe)?
+        defer { std.sys.close_raw(pipe.read) }
+        let sup = RunSys.fork_child()?
+        if sup == 0 {
+            std.sys.close_raw(pipe.read)
+            let me = std.os.current_pid().to_i32()
+            let grand = match (try RunSys.fork_child()) { .Ok(p) => p, .Err(_) => { std.sys.ProcSys._exit(2); -1 } }
+            if grand == 0 {
+                std.sys.close_raw(pipe.write)
+                arm_pdeathsig(me)
+                let _ = RunSys.join(0, 0)
+                let _ = blood.dev.readable(-1, 10000)
+                std.sys.ProcSys._exit(0)
+            }
+            let buf = std.bytes.Bytes.new()
+            buf.push_u64_le(grand.to_u64())
+            let _ = try std.os.write_raw_all(pipe.write, buf.view_of())
+            std.sys.close_raw(pipe.write)
+            let _ = blood.dev.readable(-1, 10000)
+            std.sys.ProcSys._exit(0)
+        }
+        std.sys.close_raw(pipe.write)
+        assert blood.dev.readable(pipe.read, 5000)
+        let raw = std.bytes.Bytes.zeroed(8u64)
+        let part = raw.slice_mut(0u64, 8u64)
+        assert std.sys.read_raw(pipe.read, mut part)? == 8u64
+        let gpid = std.bytes.load_u64_le(raw.view_of(), 0u64).to_i32()
+        assert gpid > 0
+        defer { let _ = std.sys.ProcSys.kill(gpid, std.sys.SIGKILL) }
+        let _ = std.sys.ProcSys.kill(sup, std.sys.SIGKILL)
+        let st = std.sys.SpawnStatus { value: 0 }
+        let _ = try std.sys.ProcSys.wait(sup, mut st, 0)
+        assert wait_pid_gone(gpid, 2000u64)
+    }
+}
+
+priv fn write_crafted_launcher(path: str, prefix: Vec<u8>, raw: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = []
+    for i in 0u64..prefix.len() { bytes.push(prefix[i]) }
+    let id = blood.digest("blood.x64.snapshot.v2", raw.view_of())
+    for b in blood.hash_to_bytes(id) { bytes.push(b) }
+    for i in 0u64..raw.len() { bytes.push(raw[i]) }
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn wait_file_exists(path: str, timeout_ms: u64) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let deadline = std.rt.monotonic_ns() + timeout_ms * 1_000_000u64
+    loop {
+        if std.sys.Fs.exists(path.clone()) ?? false { return true }
+        if std.rt.monotonic_ns() >= deadline { return false }
+        let _ = blood.dev.readable(-1, 2)
+    }
+}
+
+priv fn wait_pid_gone(pid: i32, timeout_ms: u64) -> bool needs { std.os.Libc, std.sys.ProcSys } {
+    if !std.os.linux() { return true }
+    let deadline = std.rt.monotonic_ns() + timeout_ms * 1_000_000u64
+    loop {
+        if pid_gone(pid) { return true }
+        if std.rt.monotonic_ns() >= deadline { return false }
+        let _ = blood.dev.readable(-1, 5)
+    }
+}
+
+priv fn wait_pid_status(pid: i32, options: i32) -> Option<i32> needs { std.sys.ProcSys } {
+    if !std.os.linux() { return .None }
+    let st = std.sys.SpawnStatus { value: 0 }
+    loop {
+        match (try std.sys.ProcSys.wait(pid, mut st, options)) {
+            .Ok(got) => return if got == pid { .Some(st.value) } else { .None }
+            .Err(e) => if e.code != std.os.EINTR { return .None }
+        }
+    }
+}
+
+test "read_launcher rejects missing newline, non-shebang, and malformed headers with a valid digest" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "blood-x64-hdr")?
+        defer { let _ = try std.os.remove_all(root) }
+        let image = Image { root: root.clone(), provider: blood.zero_hash(), roots: .Tests([.Some(0), .None]) }
+        let raw = blood.dev.encode(image)
+        let path = "$root/crafted"
+        let suffix = std.bytes.of_str(" $RUN_FLAG")
+
+        // 256-byte no-newline prefix and 257-byte prefix (previously `off` stopped at 256 and
+        // `off += 1` skipped byte 256, accepting a valid digest placed at offset 257).
+        let no_nl = std.bytes.of_str("#!/")
+        while no_nl.len() + suffix.len() < 256u64 { no_nl.push(97u8) }
+        for i in 0u64..suffix.len() { no_nl.push(suffix[i]) }
+        assert no_nl.len() == 256u64
+        write_crafted_launcher(path.clone(), no_nl.clone(), raw)?
+        assert (try read_launcher(path.clone())) is .Err
+        no_nl.push(120u8)
+        write_crafted_launcher(path.clone(), no_nl, raw)?
+        assert (try read_launcher(path.clone())) is .Err
+
+        // Exact 255-byte header (`\n` at index 254) matches `publish_launcher_digest`'s ceiling and succeeds;
+        // 256-byte header (`\n` at index 255) exceeds `header.len < 256` and is rejected.
+        let max_ok = std.bytes.of_str("#!/")
+        while max_ok.len() + suffix.len() < 254u64 { max_ok.push(97u8) }
+        for i in 0u64..suffix.len() { max_ok.push(suffix[i]) }
+        max_ok.push(10u8)
+        assert max_ok.len() == 255u64
+        write_crafted_launcher(path.clone(), max_ok, raw)?
+        let ok_max = read_launcher(path.clone())?
+        assert ok_max.root == root && ok_max.provider == blood.zero_hash()
+
+        // Both read_launcher and hash_file refuse a symlink at the final path component.
+        let launcher_link = "$root/launcher-link"
+        std.os.symlink(path.clone(), launcher_link.clone())?
+        assert (try read_launcher(launcher_link.clone())) is .Err
+        let launcher_bytes = std.sys.Fs.read(path.clone())?
+        assert hash_file(path.clone())? == blood.digest("blood.x64.file.v1", launcher_bytes.view_of())
+        assert (try hash_file(launcher_link)) is .Err
+
+        let too_long = std.bytes.of_str("#!/")
+        while too_long.len() + suffix.len() < 255u64 { too_long.push(97u8) }
+        for i in 0u64..suffix.len() { too_long.push(suffix[i]) }
+        too_long.push(10u8)
+        assert too_long.len() == 256u64
+        write_crafted_launcher(path.clone(), too_long, raw)?
+        assert (try read_launcher(path.clone())) is .Err
+
+        let bad_headers: Vec<str> = [
+            "//usr/bin/blood $RUN_FLAG\n",
+            "#!/bin/sh\n",
+            "#!/usr/bin/blood --wrong-flag\n",
+            "#!/usr/bin/blood$RUN_FLAG\n",
+            "#! $RUN_FLAG\n",
+            "#!/bin/sh -c $RUN_FLAG\n",
+            "#!/bin/sh\t$RUN_FLAG\n",
+            "#!/bin/sh\tflag $RUN_FLAG\n",
+            "#!/usr/bin/blood $RUN_FLAG\r\n",
+        ]
+        for i in 0u64..bad_headers.len() {
+            write_crafted_launcher(path.clone(), std.bytes.of_str(bad_headers[i].clone()), raw)?
+            assert (try read_launcher(path.clone())) is .Err
+        }
+
+        let with_nul = std.bytes.of_str("#!/bin/sh")
+        with_nul.push(0u8)
+        let nul_tail = std.bytes.of_str("x $RUN_FLAG\n")
+        for i in 0u64..nul_tail.len() { with_nul.push(nul_tail[i]) }
+        write_crafted_launcher(path.clone(), with_nul, raw)?
+        assert (try read_launcher(path.clone())) is .Err
+
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(""))?
+        assert (try read_launcher(path.clone())) is .Err
+        std.sys.Fs.write(path.clone(), std.bytes.of_str("#!/usr/bin/blood"))?
+        assert (try read_launcher(path)) is .Err
+    }
+}
+
+test "observed_cases_on drains buffered stdout and stderr on timeout and ignores detached pipe holders" {
+    if !std.os.linux() || !supported() { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.ProcSys, RunSys, JitSys } {
+        let cc = compiler.ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-x64-tmo")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let c_src = "#include <errno.h>\n#include <fcntl.h>\n#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\nstatic void touch(const char *p) {\n  int fd = open(p, O_CREAT | O_WRONLY | O_TRUNC, 0600);\n  if (fd >= 0) close(fd);\n}\nstatic void write_all(int fd, const char *s) {\n  size_t n = strlen(s), off = 0;\n  while (off < n) {\n    ssize_t w = write(fd, s + off, n - off);\n    if (w <= 0) break;\n    off += (size_t)w;\n  }\n}\nint blood_dev_entry(int argc, char **argv, char **envp) {\n  (void)envp;\n  if (argc >= 5 && strcmp(argv[1], \"hold\") == 0) {\n    touch(argv[2]);\n    int waited = 0;\n    while (access(argv[3], F_OK) != 0 && waited < 5000) { usleep(1000); waited += 1; }\n    if (access(argv[3], F_OK) != 0) return 3;\n    write_all(1, \"timeout-stdout\");\n    write_all(2, \"timeout-stderr\");\n    touch(argv[4]);\n    sleep(10);\n    return 0;\n  }\n  if (argc >= 4 && strcmp(argv[1], \"detached\") == 0) {\n    pid_t g = fork();\n    if (g == 0) {\n      if (setsid() < 0) _exit(2);\n      touch(argv[3]);\n      sleep(10);\n      _exit(0);\n    }\n    if (g < 0) return 2;\n    FILE *f = fopen(argv[2], \"w\");\n    if (!f) return 3;\n    fprintf(f, \"%d\", (int)g);\n    fclose(f);\n    int waited = 0;\n    while (access(argv[3], F_OK) != 0 && waited < 5000) { usleep(1000); waited += 1; }\n    write_all(1, \"det-out\");\n    write_all(2, \"det-err\");\n    sleep(10);\n    return 0;\n  }\n  if (argc >= 4 && strcmp(argv[1], \"flood\") == 0) {\n    int p[2];\n    if (pipe(p) != 0) return 4;\n    pid_t g = fork();\n    if (g == 0) {\n      close(p[1]);\n      if (setsid() < 0) _exit(2);\n      alarm(10);\n      touch(argv[3]);\n      char b = 0;\n      while (read(p[0], &b, 1) < 0 && errno == EINTR) {}\n      close(p[0]);\n      static char buf[65536];\n      memset(buf, 'F', sizeof(buf));\n      while (1) {\n        ssize_t w = write(1, buf, sizeof(buf));\n        if (w <= 0) {\n          if (w < 0 && errno == EINTR) continue;\n          break;\n        }\n      }\n      _exit(0);\n    }\n    close(p[0]);\n    if (g < 0) return 2;\n    FILE *f = fopen(argv[2], \"w\");\n    if (!f) return 3;\n    fprintf(f, \"%d\", (int)g);\n    fclose(f);\n    int waited = 0;\n    while (access(argv[3], F_OK) != 0 && waited < 5000) { usleep(1000); waited += 1; }\n    write_all(1, \"flood-prefix\");\n    write_all(2, \"flood-err\");\n    sleep(10);\n    return 0;\n  }\n  return 1;\n}\n"
+        let src_path = "$dir/entry.c"
+        let so_path = "$dir/entry.so"
+        std.sys.Fs.write(src_path, std.bytes.of_str(c_src))?
+        let build = std.sys.Process.run_status(std.sys.argv_command([cc, "-shared", "-fPIC", "-O1", src_path, "-o", so_path.clone()]))?
+        assert build.status == .Code(0)
+        let handle = JitSys.dlopen(so_path, RTLD_NOW)
+        assert handle != 0u64
+        defer { let _ = JitSys.dlclose(handle) }
+        let entry = JitSys.symbol(handle, "blood_dev_entry")
+        assert entry != 0u64
+        let worker = fixture_worker(handle, entry, dir)?
+        defer close_arena(worker.arena)
+
+        // Pause the supervisor before the child writes so stdout/stderr sit unread in the kernel
+        // pipes when `timeout_ns` expires; resuming with `SIGCONT` interrupts `epoll` and hits the
+        // `SIGKILL` timeout branch directly. `WUNTRACED` is 2 on Linux.
+        let ready_file = "$dir/ready"
+        let go_file = "$dir/go"
+        let wrote_file = "$dir/wrote"
+        let runner = RunSys.fork_child()?
+        if runner == 0 {
+            let cmd = std.sys.command("case")
+            cmd.cwd = dir.clone()
+            cmd.env = .Some([])
+            cmd.args = ["hold", ready_file.clone(), go_file.clone(), wrote_file.clone()]
+            cmd.timeout_ns = 500_000_000u64
+            let res = try observed_cases_on(worker, [cmd], 1u64, -1, 2)
+            let code: i32 = match res {
+                .Err(_) => 10
+                .Ok(seen) => {
+                    let reply = seen.reply
+                    if reply.results.len() != 1u64 { 11 }
+                    else if !reply.results[0].timed_out { 12 }
+                    else if reply.results[0].status != 0i32 - std.sys.SIGKILL { 13 }
+                    else if std.sys.decode_utf8_lossy(reply.results[0].stdout) != "timeout-stdout" { 14 }
+                    else if std.sys.decode_utf8_lossy(reply.results[0].stderr) != "timeout-stderr" { 15 }
+                    else if reply.results[0].truncated { 16 }
+                    else { 0 }
+                }
+            }
+            std.sys.ProcSys._exit(code)
+        }
+        let runner_reaped = false
+        defer {
+            if !runner_reaped {
+                let _ = std.sys.ProcSys.kill(runner, std.os.SIGCONT)
+                let _ = std.sys.ProcSys.kill(runner, std.sys.SIGKILL)
+                let _ = wait_pid_status(runner, 0)
+            }
+        }
+        assert wait_file_exists(ready_file, 5000u64)
+        assert std.sys.ProcSys.kill(runner, std.os.SIGSTOP) == 0
+        let stopped = wait_pid_status(runner, 2i32) ?? -1i32
+        assert (stopped & 0xffi32) == 0x7fi32
+        std.sys.Fs.write(go_file, std.bytes.of_str("1"))?
+        assert wait_file_exists(wrote_file, 5000u64)
+        let _ = blood.dev.readable(-1, 600)
+        assert std.sys.ProcSys.kill(runner, std.os.SIGCONT) == 0
+        let final_st = wait_pid_status(runner, 0) ?? -1i32
+        runner_reaped = true
+        assert std.sys.wait_exit(final_st) == .Code(0)
+
+        // A detached (`setsid`) grandchild keeping stdout/stderr open cannot hang timeout reaping.
+        let gfile = "$dir/gpid"
+        let gready = "$dir/gready"
+        let dcmd = std.sys.command("case")
+        dcmd.cwd = dir.clone()
+        dcmd.env = .Some([])
+        dcmd.args = ["detached", gfile.clone(), gready.clone()]
+        dcmd.timeout_ns = 400_000_000u64
+        let dreply = observed_cases_on(worker, [dcmd], 1u64, -1, 2)?.reply
+        let graw = std.sys.Fs.read(gfile)?
+        let gtext = std.sys.decode_utf8_lossy(graw).trim()
+        let gpid = (std.text.parse_u64(gtext) ?? 0u64).to_i32()
+        defer { if gpid > 1 { let _ = std.sys.ProcSys.kill(gpid, std.sys.SIGKILL) } }
+        assert gpid > 1
+        assert dreply.run_ns < 5_000_000_000u64
+        assert dreply.results.len() == 1u64
+        assert dreply.results[0].timed_out
+        assert dreply.results[0].status == 0i32 - std.sys.SIGKILL
+        assert std.sys.decode_utf8_lossy(dreply.results[0].stdout) == "det-out"
+        assert std.sys.decode_utf8_lossy(dreply.results[0].stderr) == "det-err"
+        let _ = std.sys.ProcSys.kill(gpid, std.sys.SIGKILL)
+        assert wait_pid_gone(gpid, 2000u64)
+
+        // A detached (`setsid`) grandchild that starts flooding stdout when the timed-out parent
+        // dies cannot stall reaping or grow captured stdout past `MAX_DRAIN_PER_CALL` after timeout.
+        let ffile = "$dir/fpid"
+        let fready = "$dir/fready"
+        let fcmd = std.sys.command("case")
+        fcmd.cwd = dir.clone()
+        fcmd.env = .Some([])
+        fcmd.args = ["flood", ffile.clone(), fready.clone()]
+        fcmd.timeout_ns = 400_000_000u64
+        let freply = observed_cases_on(worker, [fcmd], 1u64, -1, 2)?.reply
+        let fraw = std.sys.Fs.read(ffile)?
+        let ftext = std.sys.decode_utf8_lossy(fraw).trim()
+        let fpid = (std.text.parse_u64(ftext) ?? 0u64).to_i32()
+        defer { if fpid > 1 { let _ = std.sys.ProcSys.kill(fpid, std.sys.SIGKILL) } }
+        assert fpid > 1
+        assert freply.run_ns < 5_000_000_000u64
+        assert freply.results.len() == 1u64
+        assert freply.results[0].timed_out
+        assert freply.results[0].status == 0i32 - std.sys.SIGKILL
+        assert freply.results[0].stdout.len() <= blood.dev.MAX_DRAIN_PER_CALL + 12u64
+        assert std.bytes.starts_with(freply.results[0].stdout.view_of(), b"flood-prefix")
+        assert std.sys.decode_utf8_lossy(freply.results[0].stderr) == "flood-err"
+        let _ = std.sys.ProcSys.kill(fpid, std.sys.SIGKILL)
+        assert wait_pid_gone(fpid, 2000u64)
+    }
+}
+
+priv fn make_case_cmd(dir: str, args: Vec<str>, timeout_ns: u64) -> std.sys.Command {
+    let cmd = std.sys.command("case")
+    cmd.cwd = dir.clone()
+    cmd.env = .Some([])
+    cmd.args = args.clone()
+    cmd.timeout_ns = timeout_ns
+    cmd
+}
+
+priv fn raw_fd_open(fd: i32) -> bool needs { std.os.Libc } {
+    fd >= 0i32 && (try std.os.Libc.fcntl(fd, F_GETFD, 0i32)) is .Ok
+}
+
+priv fn parse_pid_pair(path: str) -> Option<(i32, i32)> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) ?? return .None
+    let text = std.sys.decode_utf8_lossy(raw).trim()
+    let pair = std.text.split_once(text, "\n") ?? return .None
+    let cpid = (std.text.parse_u64(pair.before.trim()) ?? return .None).to_i32()
+    let gpid = (std.text.parse_u64(pair.after.trim()) ?? return .None).to_i32()
+    .Some((cpid, gpid))
+}
+
+/// Returns `true` iff direct child `pid` was already reaped before this call (`ECHILD`).
+/// Signals `pid` and its process group only while `waitpid(WNOHANG)` reports it still running (`0`),
+/// so an already-reaped PID (`done == pid`) is never signaled.
+priv fn is_child_reaped(pid: i32) -> bool needs { std.sys.ProcSys } {
+    if pid <= 1i32 || !std.os.linux() { return false }
+    let st = std.sys.SpawnStatus { value: 0i32 }
+    loop {
+        match (try std.sys.ProcSys.wait(pid, mut st, std.sys.WNOHANG)) {
+            .Ok(done) => {
+                if done == 0i32 {
+                    let _ = std.sys.ProcSys.kill(0i32 - pid, std.sys.SIGKILL)
+                    let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+                    let _ = blood.dev.reap_pid(pid)
+                }
+                return false
+            }
+            .Err(e) => if e.code != std.os.EINTR { return e.code == std.os.ECHILD }
+        }
+    }
+}
+
+priv fn check_observed_limits_and_disconnect(worker: Worker, dir: str) -> Result<(), str> needs { RunSys, std.os.Libc, std.sys.Fs, std.sys.ProcSys } {
+    if !std.os.linux() { return .Err("Linux required") }
+    // 1. A descriptor above `poller.fd` and the case pipes is closed when covered by `base_high`.
+    {
+        let probe = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let _ = std.sys.ProcSys.pipe(mut probe) ?? return .Err("base_high: pipe failed")
+        defer { std.sys.close_raw(probe.read); std.sys.close_raw(probe.write) }
+        let high_fd = std.os.Libc.fcntl(probe.read, F_DUPFD_CLOEXEC, 40i32) ?? return .Err("base_high: dup failed")
+        defer std.sys.close_raw(high_fd)
+        let seen = observed_cases_on(worker, [make_case_cmd(dir, ["check_fd", "$high_fd"], 5_000_000_000u64)], 1u64, -1i32, high_fd)
+            ?? return .Err("base_high: observed_cases_on failed")
+        if seen.reply.results.len() != 1u64 || seen.reply.results[0].status != 0i32 {
+            return .Err("base_high: descriptor at base_high leaked into child")
+        }
+    }
+
+    // 2. Pre-closed client_fd aborts before launching any case and keeps borrowed client_fd open.
+    {
+        let ends = stream_pair() ?? return .Err("pre: socketpair failed")
+        std.sys.close_raw(ends.write)
+        defer std.sys.close_raw(ends.read)
+        let mark = "$dir/pre-mark"
+        let res = try observed_cases_on(worker, [make_case_cmd(dir, ["mark", mark.clone()], 5_000_000_000u64)], 1u64, ends.read, 2i32)
+        if !(match res { .Err(blood.dev.Fallback { reason }) => reason.contains("disconnected"), .Ok(_) => false }) {
+            return .Err("pre: expected disconnected Fallback error")
+        }
+        if std.sys.Fs.exists(mark) ?? true { return .Err("pre: case launched after client disconnect") }
+        if !raw_fd_open(ends.read) { return .Err("pre: closed borrowed client_fd") }
+    }
+
+    // 3. Mid-batch client_fd disconnect kills active child + TERM-ignoring grandchild and skips queued cases.
+    {
+        let ends = stream_pair() ?? return .Err("mid: socketpair failed")
+        defer std.sys.close_raw(ends.read)
+        let pid_tmp = "$dir/mid.pids.tmp"
+        let pid_file = "$dir/mid.pids"
+        let queued = "$dir/mid-queued"
+        let helper = match (try RunSys.fork_child()) {
+            .Ok(p) => p
+            .Err(_) => { std.sys.close_raw(ends.write); return .Err("mid: fork helper failed") }
+        }
+        if helper == 0i32 {
+            std.sys.close_raw(ends.read)
+            let _ = wait_file_exists(pid_file.clone(), 5000u64)
+            std.sys.close_raw(ends.write)
+            std.sys.ProcSys._exit(0i32)
+        }
+        std.sys.close_raw(ends.write)
+        defer {
+            let _ = std.sys.ProcSys.kill(helper, std.sys.SIGKILL)
+            let _ = blood.dev.reap_pid(helper)
+        }
+        let cmds: Vec<std.sys.Command> = [
+            make_case_cmd(dir, ["sleep", pid_tmp, pid_file.clone()], 30_000_000_000u64),
+            make_case_cmd(dir, ["mark", queued.clone()], 5_000_000_000u64),
+        ]
+        let t0 = std.rt.monotonic_ns()
+        let res = try observed_cases_on(worker, cmds, 1u64, ends.read, 2i32)
+        let elapsed_ns = std.rt.monotonic_ns() - t0
+        let err: Option<str> = .None
+        if !(match res { .Err(blood.dev.Fallback { reason }) => reason.contains("disconnected"), .Ok(_) => false }) {
+            err = .Some("mid: expected disconnected Fallback error")
+        }
+        if err is .None && elapsed_ns >= 5_000_000_000u64 { err = .Some("mid: disconnect abort took >= 5s") }
+        match parse_pid_pair(pid_file) {
+            .None => if err is .None { err = .Some("mid: missing pid file") }
+            .Some((cpid, gpid)) => {
+                let reaped = is_child_reaped(cpid)
+                // Never `SIGKILL` the unowned numeric `gpid` (its fixture `sleep(10)` self-exits).
+                let gone = wait_pid_gone(gpid, 2000u64)
+                if !reaped && err is .None { err = .Some("mid: child was not reaped") }
+                if !gone && err is .None { err = .Some("mid: TERM-ignoring grandchild survived") }
+            }
+        }
+        if err is .None && (std.sys.Fs.exists(queued) ?? true) { err = .Some("mid: queued case ran after disconnect") }
+        if err is .None && !raw_fd_open(ends.read) { err = .Some("mid: closed borrowed client_fd") }
+        if err is .Some(msg) { return .Err(msg.clone()) }
+    }
+
+    // 4. Child exiting before signaling ready fails cleanly without hanging.
+    {
+        let bad_cwd = make_case_cmd("$dir/missing-subdir", ["mark", "$dir/never"], 5_000_000_000u64)
+        let t0 = std.rt.monotonic_ns()
+        let res = try observed_cases_on(worker, [bad_cwd], 1u64, -1i32, 2i32)
+        if std.rt.monotonic_ns() - t0 >= 5_000_000_000u64 { return .Err("early: bad cwd hung") }
+        if !(match res { .Err(blood.dev.Fallback { reason }) => reason.contains("could not start"), .Ok(_) => false }) {
+            return .Err("early: expected setup failure on missing cwd")
+        }
+        let no_env = std.sys.command("case")
+        no_env.cwd = dir.clone()
+        no_env.env = .None
+        no_env.timeout_ns = 5_000_000_000u64
+        let res2 = try observed_cases_on(worker, [no_env], 1u64, -1i32, 2i32)
+        if !(match res2 { .Err(blood.dev.Fallback { reason }) => reason.contains("could not start"), .Ok(_) => false }) {
+            return .Err("early: expected setup failure on missing env")
+        }
+    }
+
+    // 5. Capture limit accepts exact cap without truncation and fails closed on overflow (not silent truncation).
+    {
+        let exact = observed_cases_on_capped(worker, [make_case_cmd(dir, ["emit", "1024"], 5_000_000_000u64)], 1u64, -1i32, 2i32, 1024u64)
+            ?? return .Err("cap: exact 1024-byte output failed")
+        if exact.reply.results.len() != 1u64 || exact.reply.results[0].stdout.len() != 1024u64 || exact.reply.results[0].truncated {
+            return .Err("cap: exact 1024-byte output mismatch")
+        }
+
+        let ends = stream_pair() ?? return .Err("cap: socketpair failed")
+        defer { std.sys.close_raw(ends.read); std.sys.close_raw(ends.write) }
+        let pid_tmp = "$dir/ov.pids.tmp"
+        let pid_file = "$dir/ov.pids"
+        let queued = "$dir/ov-queued"
+        let cmds: Vec<std.sys.Command> = [
+            make_case_cmd(dir, ["overflow_exit", pid_tmp, pid_file.clone(), "1025"], 5_000_000_000u64),
+            make_case_cmd(dir, ["mark", queued.clone()], 5_000_000_000u64),
+        ]
+        let ov_out = try observed_cases_on_capped(worker, cmds, 1u64, ends.read, 2i32, 1024u64)
+        let err: Option<str> = .None
+        if !(match ov_out { .Err(blood.dev.Fallback { reason }) => reason.contains("output exceeded"), .Ok(_) => false }) {
+            err = .Some("cap: expected stdout output exceeded Fallback error")
+        }
+        match parse_pid_pair(pid_file) {
+            .None => if err is .None { err = .Some("cap: missing pid file") }
+            .Some((cpid, gpid)) => {
+                let reaped = is_child_reaped(cpid)
+                let gone = wait_pid_gone(gpid, 2000u64)
+                if !reaped && err is .None { err = .Some("cap: overflowing child was not reaped") }
+                if !gone && err is .None { err = .Some("cap: grandchild survived overflow exit") }
+            }
+        }
+        if err is .None && (std.sys.Fs.exists(queued) ?? true) { err = .Some("cap: queued case ran after overflow") }
+        if err is .None && !raw_fd_open(ends.read) { err = .Some("cap: closed borrowed client_fd") }
+        if err is .Some(msg) { return .Err(msg.clone()) }
+
+        let ov_err = try observed_cases_on_capped(worker, [make_case_cmd(dir, ["emit_err", "1025"], 5_000_000_000u64)], 1u64, -1i32, 2i32, 1024u64)
+        if !(match ov_err { .Err(blood.dev.Fallback { reason }) => reason.contains("output exceeded"), .Ok(_) => false }) {
+            return .Err("cap: expected stderr output exceeded Fallback error")
+        }
+    }
+    // 6. Killing the supervisor while a case runs terminates the forked child via PR_SET_PDEATHSIG.
+    {
+        let pid_tmp = "$dir/pd.pids.tmp"
+        let pid_file = "$dir/pd.pids"
+        let sup = RunSys.fork_child() ?? return .Err("pdeath: fork supervisor failed")
+        if sup == 0i32 {
+            let _ = try observed_cases_on(worker, [make_case_cmd(dir, ["sleep_only", pid_tmp, pid_file.clone()], 30_000_000_000u64)], 1u64, -1i32, 2i32)
+            std.sys.ProcSys._exit(0i32)
+        }
+        let saw_pid = wait_file_exists(pid_file.clone(), 5000u64)
+        let _ = std.sys.ProcSys.kill(sup, std.sys.SIGKILL)
+        let _ = blood.dev.reap_pid(sup)
+        if !saw_pid { return .Err("pdeath: missing child pid file") }
+        match parse_pid_pair(pid_file) {
+            .None => return .Err("pdeath: invalid child pid file")
+            .Some((cpid, _)) => {
+                if cpid <= 1i32 { return .Err("pdeath: invalid child pid") }
+                if !wait_pid_gone(cpid, 2000u64) { return .Err("pdeath: child survived SIGKILL of supervisor") }
+            }
+        }
+    }
+
+    // 7. A case switching process groups while leaving a grandchild in `-pid` is still killed on timeout.
+    {
+        let pid_tmp = "$dir/pg.pids.tmp"
+        let pid_file = "$dir/pg.pids"
+        let pg_tmp = "$dir/pg.new.tmp"
+        let pg_file = "$dir/pg.new"
+        let t0 = std.rt.monotonic_ns()
+        let seen = observed_cases_on(worker, [make_case_cmd(dir, ["switch_pgrp", pid_tmp, pid_file.clone(), pg_tmp, pg_file.clone()], 600_000_000u64)], 1u64, -1i32, 2i32)
+            ?? return .Err("pgrp: observed_cases_on failed")
+        let elapsed_ns = std.rt.monotonic_ns() - t0
+        let err: Option<str> = .None
+        if elapsed_ns >= 5_000_000_000u64 { err = .Some("pgrp: timeout took >= 5s") }
+        if err is .None && (seen.reply.results.len() != 1u64 || !seen.reply.results[0].timed_out || seen.reply.results[0].status != 0i32 - std.sys.SIGKILL) {
+            err = .Some("pgrp: expected timed-out SIGKILL result")
+        }
+        match parse_pid_pair(pid_file) {
+            .None => if err is .None { err = .Some("pgrp: missing pid file") }
+            .Some((cpid, gpid)) => {
+                let reaped = is_child_reaped(cpid)
+                let gone = wait_pid_gone(gpid, 2000u64)
+                let new_pg_raw = std.sys.Fs.read(pg_file) ?? []
+                let new_pg = (std.text.parse_u64(std.sys.decode_utf8_lossy(new_pg_raw).trim()) ?? 0u64).to_i32()
+                if (cpid <= 1i32 || gpid <= 1i32 || new_pg <= 1i32 || new_pg == cpid) && err is .None {
+                    err = .Some("pgrp: case did not switch process groups")
+                }
+                if !reaped && err is .None { err = .Some("pgrp: switched-pgrp case was not reaped") }
+                if !gone && err is .None { err = .Some("pgrp: original-pgrp grandchild survived timeout") }
+            }
+        }
+        if err is .Some(msg) { return .Err(msg.clone()) }
+    }
+    .Ok(())
+}
+
+test "observed_cases_on isolates base_high, aborts on disconnect or early exit, and reports capture overflow" {
+    if !std.os.linux() || !supported() { return }
+    provide { RunSys, JitSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.ProcSys } {
+        let cc = compiler.ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-x64-obs")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let c_src = """
+            #include <errno.h>
+            #include <fcntl.h>
+            #include <signal.h>
+            #include <stdio.h>
+            #include <stdlib.h>
+            #include <string.h>
+            #include <sys/wait.h>
+            #include <unistd.h>
+            static void write_pids(const char *tmp, const char *dst, int gpid) {
+              FILE *f = fopen(tmp, "w");
+              if (f) {
+                fprintf(f, "%d\\n%d\\n", (int)getpid(), gpid);
+                fclose(f);
+                rename(tmp, dst);
+              }
+            }
+            static void emit_n(int fd, size_t n, char ch) {
+              char buf[1024];
+              memset(buf, ch, sizeof(buf));
+              size_t left = n;
+              while (left > 0) {
+                size_t step = left < sizeof(buf) ? left : sizeof(buf);
+                ssize_t w = write(fd, buf, step);
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) break;
+                left -= (size_t)w;
+              }
+            }
+            int blood_dev_entry(int argc, char **argv, char **envp) {
+              (void)envp;
+              if (argc >= 3 && strcmp(argv[1], "check_fd") == 0) {
+                int fd = atoi(argv[2]);
+                return fcntl(fd, F_GETFD) == -1 ? 0 : 99;
+              }
+              if (argc >= 3 && strcmp(argv[1], "mark") == 0) {
+                FILE *f = fopen(argv[2], "w");
+                if (f) { fputs("ran", f); fclose(f); }
+                return 0;
+              }
+              if (argc >= 4 && strcmp(argv[1], "sleep") == 0) {
+                signal(SIGTERM, SIG_IGN);
+                pid_t g = fork();
+                if (g == 0) { sleep(10); _exit(0); }
+                if (g < 0) return 2;
+                write_pids(argv[2], argv[3], (int)g);
+                sleep(30);
+                return 0;
+              }
+              if (argc >= 4 && strcmp(argv[1], "sleep_only") == 0) {
+                write_pids(argv[2], argv[3], 0);
+                sleep(10);
+                return 0;
+              }
+              if (argc >= 3 && strcmp(argv[1], "emit") == 0) {
+                emit_n(1, (size_t)strtoull(argv[2], NULL, 10), 'a');
+                return 0;
+              }
+              if (argc >= 3 && strcmp(argv[1], "emit_err") == 0) {
+                emit_n(2, (size_t)strtoull(argv[2], NULL, 10), 'e');
+                return 0;
+              }
+              if (argc >= 5 && strcmp(argv[1], "overflow_exit") == 0) {
+                signal(SIGTERM, SIG_IGN);
+                pid_t g = fork();
+                if (g == 0) { close(1); close(2); sleep(10); _exit(0); }
+                if (g < 0) return 2;
+                write_pids(argv[2], argv[3], (int)g);
+                emit_n(1, (size_t)strtoull(argv[4], NULL, 10), 'o');
+                return 0;
+              }
+              if (argc >= 6 && strcmp(argv[1], "switch_pgrp") == 0) {
+                pid_t g1 = fork();
+                if (g1 == 0) { close(1); close(2); sleep(10); _exit(0); }
+                if (g1 < 0) return 2;
+                int p[2];
+                if (pipe(p) != 0) { kill(g1, SIGKILL); return 3; }
+                pid_t g2 = fork();
+                if (g2 == 0) {
+                  close(p[0]);
+                  if (setpgid(0, 0) != 0) _exit(2);
+                  char ok = '1';
+                  ssize_t w = write(p[1], &ok, 1);
+                  (void)w;
+                  close(p[1]);
+                  sleep(5);
+                  _exit(0);
+                }
+                close(p[1]);
+                if (g2 < 0) { close(p[0]); kill(g1, SIGKILL); return 4; }
+                char ack = 0;
+                while (read(p[0], &ack, 1) < 0 && errno == EINTR) {}
+                close(p[0]);
+                int moved = (ack == '1' && setpgid(0, g2) == 0);
+                kill(g2, SIGKILL);
+                while (waitpid(g2, NULL, 0) < 0 && errno == EINTR) {}
+                if (!moved) { kill(g1, SIGKILL); return 5; }
+                FILE *f = fopen(argv[4], "w");
+                if (f) { fprintf(f, "%d", (int)getpgrp()); fclose(f); rename(argv[4], argv[5]); }
+                write_pids(argv[2], argv[3], (int)g1);
+                sleep(30);
+                return 0;
+              }
+              return 7;
+            }
+            """
+        let src_path = "$dir/entry.c"
+        let so_path = "$dir/entry.so"
+        std.sys.Fs.write(src_path, std.bytes.of_str(c_src))?
+        let build = std.sys.Process.run_status(std.sys.argv_command([cc, "-shared", "-fPIC", "-O1", src_path, "-o", so_path.clone()]))?
+        assert build.status == .Code(0)
+        let handle = JitSys.dlopen(so_path, RTLD_NOW)
+        assert handle != 0u64
+        defer { let _ = JitSys.dlclose(handle) }
+        let entry = JitSys.symbol(handle, "blood_dev_entry")
+        assert entry != 0u64
+        let worker = fixture_worker(handle, entry, dir)?
+        let outcome = check_observed_limits_and_disconnect(worker, dir)
+        close_arena(worker.arena)
+        let failure = match outcome {
+            .Ok(_) => ""
+            .Err(msg) => msg
+        }
+        assert failure == ""
+    }
+}
+
+priv fn retire_test_worker(slot_hash: blood.Hash) -> Worker {
+    Worker {
+        arena: Arena {
+            base: 0u64,
+            runtime: 0u64,
+            layout: Layout {
+                slots: [Body { entry: test_entry(0u32) }],
+                text_end: 0u64,
+                ro_end: 0u64,
+                data_end: 0u64,
+            },
+        },
+        entry: 0u64,
+        table: 0u64,
+        root: "/dev-x64-retire-test",
+        provider: blood.zero_hash(),
+        installed: [slot_hash],
+    }
+}
+
+priv fn run_handle_retire_case(
+    threads: u64,
+    req: Request,
+    slot_hash: blood.Hash,
+    close_peer: bool,
+    commit: Option<bool>,
+    one_shot_env: bool,
+) -> (bool, bool, Result<bool, blood.dev.Fallback>, Option<Ack>) needs { LocalSys, std.os.Libc } fails { std.os.Errno, std.sys.IoError, blood.dev.Fallback } {
+    if !std.os.linux() { fail decline("Linux required") }
+    let root = std.os.temp_dir("/tmp", "blood-x64-retire")?
+    defer { let _ = try std.os.remove_all(root) }
+    let path = std.path.join(root, "sock")
+    let listener: std.os.Fd = std.os.unix_listen(path, 2)?
+    let lraw: i32 = std.os.into_raw(move listener)
+    let retired = false
+    defer { if !retired { std.sys.close_raw(lraw) } }
+    let own_ino = std.sys.stat_ino(std.os.lstat(path)?)
+    let ends = stream_pair()?
+    let client_open = true
+    defer {
+        std.sys.close_raw(ends.read)
+        if client_open { std.sys.close_raw(ends.write) }
+    }
+    send(ends.write, req)?
+    if commit is .Some(committed) { send(ends.write, committed)? }
+    if close_peer {
+        client_open = false
+        std.sys.close_raw(ends.write)
+    }
+    // Under `MemFs`, `retire_own_endpoint` exercises its host-`Libc` `unlink_if_inode` fallback; locked `remove_worker_sidecars` is covered under `SystemFs` in `channel_tests.blood`.
+    let (alone, res, sock_ok, fd_ok) = provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/self/task")?
+        for i in 0u64..threads {
+            std.sys.Fs.create_dir("/proc/self/task/${i + 1u64}")?
+        }
+        let alone = single_threaded()
+        let worker = retire_test_worker(slot_hash)
+        let res = try handle(mut worker, ends.read, -1i32, one_shot_env, path, own_ino, lraw, mut retired)
+        let sock_ok = match (try std.os.lstat(path)) {
+            .Err(e) => retired && e.code == std.os.ENOENT
+            .Ok(_) => !retired
+        }
+        let fd_ok = match (try std.os.Libc.fcntl(lraw, F_GETFD, 0)) {
+            .Err(e) => retired && e.code == std.os.EBADF
+            .Ok(_) => !retired
+        }
+        (alone, res, sock_ok, fd_ok)
+    }
+    assert sock_ok && fd_ok
+    let ack: Option<Ack> = if close_peer { .None } else { .Some(receive<Ack>(ends.write, 1000i32)?) }
+    // Idempotent second call with `retired == true` must not touch a live descriptor.
+    let probe_ok = provide { std.sys.MemFs } {
+        if retired {
+            let probe = stream_pair()?
+            defer { std.sys.close_raw(probe.read); std.sys.close_raw(probe.write) }
+            retire_listener_fd(path, own_ino, probe.read, mut retired)
+            (try std.os.Libc.fcntl(probe.read, F_GETFD, 0)) is .Ok
+        } else { true }
+    }
+    assert probe_ok
+    (alone, retired, res, ack)
+}
+
+/// Deterministically verifies a one-shot listener socket is already absent when the peer checks
+/// after receiving `Ack` and before sending `commit` (while `handle` waits in `receive<bool>`).
+/// Strict ordering ahead of `send(Ack)` itself is established by `worker.blood` calling
+/// `retire_listener_fd` immediately before `send`.
+priv fn check_retire_before_commit(ok_image: Image, slot_hash: blood.Hash, one_shot: bool, one_shot_env: bool) needs { LocalSys, RunSys, std.sys.ProcSys, std.os.Libc } fails { std.os.Errno, std.sys.IoError, blood.dev.Fallback } {
+    let root = std.os.temp_dir("/tmp", "blood-x64-retire-ord")?
+    defer { let _ = try std.os.remove_all(root) }
+    let path = std.path.join(root, "sock")
+    let listener: std.os.Fd = std.os.unix_listen(path, 2)?
+    let lraw: i32 = std.os.into_raw(move listener)
+    let retired = false
+    defer { if !retired { std.sys.close_raw(lraw) } }
+    let own_ino = std.sys.stat_ino(std.os.lstat(path)?)
+    let ends = stream_pair()?
+    let client_open = true
+    defer {
+        std.sys.close_raw(ends.read)
+        if client_open { std.sys.close_raw(ends.write) }
+    }
+    send(ends.write, Request {
+        image: ok_image.clone(),
+        cases: [blood.dev.WorkerCase { args: [], cwd: "/", env: [], timeout_ns: 0u64 }],
+        one_shot,
+    })?
+    let pid = RunSys.fork_child()?
+    if pid == 0 {
+        std.sys.close_raw(lraw)
+        std.sys.close_raw(ends.read)
+        let ok = match (try receive<Ack>(ends.write, 5000i32)) {
+            .Ok(ack) => ack.reason == "" && (try std.os.lstat(path)) is .Err(e) && e.code == std.os.ENOENT,
+            .Err(_) => false,
+        }
+        send(ends.write, false) ?? ()
+        std.sys.close_raw(ends.write)
+        std.sys.ProcSys._exit(if ok { 0i32 } else { 1i32 })
+    }
+    client_open = false
+    std.sys.close_raw(ends.write)
+    let reaped = false
+    defer {
+        if !reaped {
+            let _ = std.sys.ProcSys.send_signal(pid, std.sys.SIGKILL) ?? 0i32
+            let _ = blood.dev.reap_pid_bounded(pid, 5_000u64) ?? -1i32
+        }
+    }
+    let (res, fd_ok) = provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/self/task")?
+        std.sys.Fs.create_dir("/proc/self/task/1")?
+        let worker = retire_test_worker(slot_hash)
+        let res = try handle(mut worker, ends.read, -1i32, one_shot_env, path, own_ino, lraw, mut retired)
+        let fd_ok = (try std.os.Libc.fcntl(lraw, F_GETFD, 0)) is .Err(e) && e.code == std.os.EBADF
+        (res, fd_ok)
+    }
+    let status = blood.dev.reap_pid_bounded(pid, 5_000u64) ?? fail decline("wait worker")
+    reaped = true
+    assert retired && fd_ok && res is .Ok(true) && std.sys.wait_exit(status) == .Code(0)
+}
+
+test "worker retires when multi-threaded or on one-shot prepare failure even if ack send fails" {
+    assert serve_handle_outcome(.Ok(false), true) == (true, false)
+    assert serve_handle_outcome(.Ok(true), true) == (true, true)
+    assert serve_handle_outcome(.Ok(false), false) == (true, true)
+    assert serve_handle_outcome(.Ok(true), false) == (true, true)
+    assert serve_handle_outcome(.Err(decline("eof")), true) == (false, false)
+    assert serve_handle_outcome(.Err(decline("eof")), false) == (false, true)
+    if !std.os.linux() { return }
+    provide { LocalSys, std.os.Libc } {
+        let slot_hash = blood.digest("test.dev_x64.worker_retire", b"slot0")
+        let ok_image = Image {
+            root: "/dev-x64-retire-test",
+            provider: blood.zero_hash(),
+            bodies: [slot_hash],
+            roots: .Program(true),
+        }
+        let bad_image = Image {
+            root: "/dev-x64-retire-other",
+            provider: blood.zero_hash(),
+            bodies: [],
+            roots: .Program(true),
+        }
+
+        // Multi-threaded after `prepare`: retire even when the client disconnected and `send` fails.
+        let (p1, ret1, r1, a1) = run_handle_retire_case(2u64, Request { image: ok_image.clone(), one_shot: false }, slot_hash, true, .None, false)?
+        assert !p1 && ret1 && r1 is .Ok(true) && a1 is .None
+
+        // Multi-threaded after `prepare` with live peer: deliver refusal reason and retire.
+        let (p2, ret2, r2, a2) = run_handle_retire_case(2u64, Request { image: ok_image.clone(), one_shot: false }, slot_hash, false, .None, false)?
+        assert !p2 && ret2 && r2 is .Ok(true) && a2 is .Some(ack) && ack.reason == "worker acquired a thread"
+
+        // Single-threaded `prepare` succeeds with no cases and live peer: stay resident.
+        let (p3, ret3, r3, a3) = run_handle_retire_case(1u64, Request { image: ok_image.clone(), one_shot: false }, slot_hash, false, .None, false)?
+        assert p3 && !ret3 && r3 is .Ok(false) && a3 is .Some(ack) && ack.reason == ""
+
+        // `prepare` failure with `one_shot` and disconnected peer: still retire.
+        let (p4, ret4, r4, a4) = run_handle_retire_case(1u64, Request { image: bad_image.clone(), one_shot: true }, slot_hash, true, .None, false)?
+        assert p4 && ret4 && r4 is .Ok(true) && a4 is .None
+
+        // `prepare` failure while multi-threaded with disconnected peer: still retire.
+        let (p5, ret5, r5, a5) = run_handle_retire_case(2u64, Request { image: bad_image.clone(), one_shot: false }, slot_hash, true, .None, false)?
+        assert !p5 && ret5 && r5 is .Ok(true) && a5 is .None
+
+        // `prepare` failure while multi-threaded with live peer: deliver reason and retire.
+        let (p6, ret6, r6, a6) = run_handle_retire_case(2u64, Request { image: bad_image.clone(), one_shot: false }, slot_hash, false, .None, false)?
+        assert !p6 && ret6 && r6 is .Ok(true) && a6 is .Some(ack) && ack.reason == "provider changed"
+
+        // Single-threaded `prepare` failure, not one-shot, disconnected peer: propagate send error.
+        let (p7, ret7, r7, a7) = run_handle_retire_case(1u64, Request { image: bad_image.clone(), one_shot: false }, slot_hash, true, .None, false)?
+        assert p7 && !ret7 && r7 is .Err(e) && e.reason.starts_with("worker socket write") && a7 is .None
+
+        // Single-threaded `prepare` failure, not one-shot, live peer: deliver reason and stay resident.
+        let (p8, ret8, r8, a8) = run_handle_retire_case(1u64, Request { image: bad_image.clone(), one_shot: false }, slot_hash, false, .None, false)?
+        assert p8 && !ret8 && r8 is .Ok(false) && a8 is .Some(ack) && ack.reason == "provider changed"
+
+        // Post-prepare `Ack` send failure with `one_shot`: retire instead of leaving a shell resident.
+        let (p9, ret9, r9, a9) = run_handle_retire_case(1u64, Request { image: ok_image.clone(), one_shot: true }, slot_hash, true, .None, false)?
+        assert p9 && ret9 && r9 is .Ok(true) && a9 is .None
+
+        // Post-prepare `Ack` send failure while resident: propagate the write error.
+        let (p10, ret10, r10, a10) = run_handle_retire_case(1u64, Request { image: ok_image.clone(), one_shot: false }, slot_hash, true, .None, false)?
+        assert p10 && !ret10 && r10 is .Err(e) && e.reason.starts_with("worker socket write") && a10 is .None
+
+        let one_case: Vec<blood.dev.WorkerCase> = [
+            blood.dev.WorkerCase { args: [], cwd: "/", env: [], timeout_ns: 0u64 },
+        ]
+        let two_cases: Vec<blood.dev.WorkerCase> = [
+            blood.dev.WorkerCase { args: [], cwd: "/", env: [], timeout_ns: 0u64 },
+            blood.dev.WorkerCase { args: [], cwd: "/", env: [], timeout_ns: 0u64 },
+        ]
+        // Post-prepare command-count failure with one_shot: retire instead of leaving a worker resident.
+        let (p11, ret11, r11, a11) = run_handle_retire_case(1u64, Request { image: ok_image.clone(), cases: two_cases.clone(), width: 0u64, one_shot: true }, slot_hash, false, .Some(true), false)?
+        assert p11 && ret11 && r11 is .Ok(true) && a11 is .Some(ack) && ack.reason == ""
+
+        // Post-prepare command-count failure while resident: propagate the error without retiring.
+        let (p12, ret12, r12, a12) = run_handle_retire_case(1u64, Request { image: ok_image.clone(), cases: two_cases, width: 0u64, one_shot: false }, slot_hash, false, .Some(true), false)?
+        assert p12 && !ret12 && r12 is .Err(e) && e.reason == "missing command" && a12 is .Some(ack) && ack.reason == ""
+
+        // Prepare failure with `one_shot_env` and disconnected peer: retire even when ack send fails.
+        let (p13, ret13, r13, a13) = run_handle_retire_case(1u64, Request { image: bad_image.clone(), one_shot: false }, slot_hash, true, .None, true)?
+        assert p13 && ret13 && r13 is .Ok(true) && a13 is .None
+
+        // Prepare failure with `one_shot_env` and live peer: deliver refusal reason and retire.
+        let (p14, ret14, r14, a14) = run_handle_retire_case(1u64, Request { image: bad_image.clone(), one_shot: false }, slot_hash, false, .None, true)?
+        assert p14 && ret14 && r14 is .Ok(true) && a14 is .Some(ack) && ack.reason == "provider changed"
+
+        // Preflight with `one_shot_env` (request not one-shot): retire listener, deliver Ack, and return true.
+        let (p15, ret15, r15, a15) = run_handle_retire_case(1u64, Request { image: ok_image.clone(), one_shot: false }, slot_hash, false, .None, true)?
+        assert p15 && ret15 && r15 is .Ok(true) && a15 is .Some(ack) && ack.reason == ""
+
+        // Preflight with `one_shot`: retire listener, deliver Ack, and return true.
+        let (p16, ret16, r16, a16) = run_handle_retire_case(1u64, Request { image: ok_image.clone(), one_shot: true }, slot_hash, false, .None, false)?
+        assert p16 && ret16 && r16 is .Ok(true) && a16 is .Some(ack) && ack.reason == ""
+
+        // Uncommitted request with `one_shot_env`: retire listener, deliver Ack, and return true on success.
+        let (p17, ret17, r17, a17) = run_handle_retire_case(1u64, Request { image: ok_image.clone(), cases: one_case.clone(), one_shot: false }, slot_hash, false, .Some(false), true)?
+        assert p17 && ret17 && r17 is .Ok(true) && a17 is .Some(ack) && ack.reason == ""
+
+        // Resident uncommitted request: stay resident and return false.
+        let (p18, ret18, r18, a18) = run_handle_retire_case(1u64, Request { image: ok_image.clone(), cases: one_case, one_shot: false }, slot_hash, false, .Some(false), false)?
+        assert p18 && !ret18 && r18 is .Ok(false) && a18 is .Some(ack) && ack.reason == ""
+
+        // Post-prepare `Ack` send failure under `one_shot_env`: retire and return true.
+        let (p19, ret19, r19, a19) = run_handle_retire_case(1u64, Request { image: ok_image, one_shot: false }, slot_hash, true, .None, true)?
+        assert p19 && ret19 && r19 is .Ok(true) && a19 is .None
+    }
+}
+
+test "worker retires one-shot listener before commit after Ack" {
+    if !std.os.linux() { return }
+    provide { LocalSys, RunSys, std.sys.ProcSys, std.os.Libc } {
+        let slot_hash = blood.digest("test.dev_x64.worker_retire", b"slot0")
+        let ok_image = Image {
+            root: "/dev-x64-retire-test",
+            provider: blood.zero_hash(),
+            bodies: [slot_hash],
+            roots: .Program(true),
+        }
+        check_retire_before_commit(ok_image, slot_hash, true, false)?
+        check_retire_before_commit(ok_image, slot_hash, false, true)?
+    }
+}
+
+test "install_stdio_fd clears FD_CLOEXEC on same-fd stdio and replaces a distinct descriptor" {
+    if !std.os.linux() { return }
+    provide { RunSys, std.os.Libc } {
+        let same = stream_pair()?
+        defer { std.sys.close_raw(same.read); std.sys.close_raw(same.write) }
+        assert (try std.os.Libc.fcntl(same.read, std.os.F_SETFD, std.os.FD_CLOEXEC)) is .Ok
+        match (try std.os.Libc.fcntl(same.read, F_GETFD, 0)) {
+            .Ok(flags) => assert (flags & std.os.FD_CLOEXEC) != 0,
+            .Err(_) => assert false,
+        }
+        assert install_stdio_fd(same.read, same.read)
+        match (try std.os.Libc.fcntl(same.read, F_GETFD, 0)) {
+            .Ok(flags) => assert (flags & std.os.FD_CLOEXEC) == 0,
+            .Err(_) => assert false,
+        }
+        let src = stream_pair()?
+        let dst = stream_pair()?
+        defer { std.sys.close_raw(src.write); std.sys.close_raw(dst.write) }
+        defer std.sys.close_raw(dst.read)
+        assert src.read >= 3i32 && dst.read >= 3i32 && src.read != dst.read
+        assert (try std.os.Libc.fcntl(dst.read, std.os.F_SETFD, std.os.FD_CLOEXEC)) is .Ok
+        assert (try std.os.write_raw_all(src.write, b"A")) is .Ok
+        assert install_stdio_fd(src.read, dst.read)
+        match (try std.os.Libc.fcntl(src.read, F_GETFD, 0)) {
+            .Err(e) => assert e.code == std.os.EBADF,
+            .Ok(_) => assert false,
+        }
+        match (try std.os.Libc.fcntl(dst.read, F_GETFD, 0)) {
+            .Ok(flags) => assert (flags & std.os.FD_CLOEXEC) == 0,
+            .Err(_) => assert false,
+        }
+        let got = [0u8; 1]
+        assert std.sys.read_raw(dst.read, mut got)? == 1u64 && got[0] == 65u8
+    }
+}
+
+test "dup2_retry and install_stdio_fd reject an invalid source descriptor" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc } {
+        let dst = stream_pair()?
+        defer { std.sys.close_raw(dst.read); std.sys.close_raw(dst.write) }
+        assert !blood.dev.dup2_retry(-1i32, dst.read)
+        assert !install_stdio_fd(-1i32, dst.read)
+        assert (try std.os.Libc.fcntl(dst.read, F_GETFD, 0)) is .Ok
+    }
+}
+
+test "should_close_child_fd never closes standard streams, the listener, or the skip descriptor" {
+    assert !should_close_child_fd(-1i32, LISTENER, -1i32)
+    assert !should_close_child_fd(0i32, LISTENER, -1i32)
+    assert !should_close_child_fd(1i32, LISTENER, -1i32)
+    assert !should_close_child_fd(2i32, LISTENER, -1i32)
+    assert !should_close_child_fd(LISTENER, LISTENER, -1i32)
+    assert !should_close_child_fd(7i32, LISTENER, 7i32)
+    assert should_close_child_fd(4i32, LISTENER, -1i32)
+    assert should_close_child_fd(3i32, 9i32, 7i32)
+    assert should_close_child_fd(7i32, LISTENER, 8i32)
+}
+
+test "flush_stdio drains buffered C stdio before fork so a child flush cannot duplicate output" {
+    if !std.os.linux() { return }
+    provide { RunSys, StdioFileSys, std.os.Libc, std.sys.ProcSys, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-stdio-flush")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let path = "$dir/buffered"
+        let .Some(fp) = StdioFileSys.open_file(path.clone(), "w+b") else { return assert false }
+        defer { let _ = StdioFileSys.close_file(fp) }
+        assert StdioFileSys.write_text("once\n", fp) >= 0i32
+        // A regular file is block-buffered: nothing reaches the descriptor before flushing.
+        let before = std.sys.Fs.read(path)?
+        assert before.len() == 0u64
+        blood.dev.flush_stdio()
+        let flushed = std.sys.Fs.read(path)?
+        assert flushed == std.bytes.of_str("once\n")
+        let pid = RunSys.fork_child()?
+        if pid == 0 {
+            // Without the pre-fork flush the child inherits "once\n" and writes it again.
+            blood.dev.flush_stdio()
+            std.sys.ProcSys._exit(0)
+        }
+        let st = std.sys.SpawnStatus { value: 0 }
+        assert std.sys.ProcSys.wait(pid, mut st, 0)? == pid
+        assert std.sys.wait_exit(st.value) == .Code(0)
+        let after = std.sys.Fs.read(path)?
+        assert after == std.bytes.of_str("once\n")
+    }
+}
+
+test "read_launcher rejects a launcher one byte over LAUNCHER_MAX_BYTES" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "blood-x64-launcher-big")?
+        defer { let _ = try std.os.remove_all(root) }
+        let image = Image { root: root.clone(), provider: blood.zero_hash(), roots: .Program(true) }
+        let raw = blood.dev.encode(image)
+        let path = "$root/crafted"
+        let header = std.bytes.of_str("#!/bin/sh $RUN_FLAG\n")
+        write_crafted_launcher(path.clone(), header.clone(), raw)?
+        let small = read_launcher(path.clone())?
+        assert small.root == root
+        let big = std.bytes.Bytes.zeroed(LAUNCHER_MAX_BYTES + 1u64)
+        {
+            let head_dst = big.slice_mut(0u64, header.len())
+            for i in 0..header.len() { head_dst[i] = header[i] }
+        }
+        let id = blood.digest("blood.x64.snapshot.v2", big.view_of()[header.len() + 32u64..big.len()])
+        let digest = blood.hash_to_bytes(id)
+        {
+            let digest_dst = big.slice_mut(header.len(), header.len() + 32u64)
+            for i in 0..32u64 { digest_dst[i] = digest[i] }
+        }
+        assert big.len() == LAUNCHER_MAX_BYTES + 1u64
+        std.sys.Fs.write_atomic(path.clone(), big.view_of())?
+        match (try read_launcher(path)) {
+            .Err(e) => assert e.reason == "read launcher",
+            .Ok(_) => assert false,
+        }
+    }
+}

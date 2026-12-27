@@ -1,0 +1,473 @@
+namespace blood.codec
+
+pub struct PatternBinders { seen: Set<str>, allowed: Option<Set<str>>, small: Vec<str> = [], trail: Vec<str> = [], or_depth: u64 = 0 }
+
+priv fn pb_new() -> PatternBinders {
+    PatternBinders { seen: Set.new<str>(), allowed: Option.None, small: [] }
+}
+
+priv fn pb_len(b: PatternBinders) -> u64 {
+    if b.seen.len() > 0 { b.seen.len() } else { b.small.len() }
+}
+
+priv fn pb_begin_or(mut b: PatternBinders) -> u64 {
+    b.or_depth += 1
+    b.trail.len()
+}
+
+/// Build the set of bindings introduced by an `Or` pattern's first arm from `b.trail[mark..]`
+/// without copying outer bindings. Keeps entries when nested inside an enclosing `Or` arm 0,
+/// and drains back to `mark` once `or_depth` returns to zero.
+priv fn pb_finish_or_first(mut b: PatternBinders, mark: u64) -> Set<str> {
+    b.or_depth -= 1
+    let added = b.trail.len() - mark
+    if added == 0 { return Set.new<str>() }
+    let allow: Set<str> = Set.with_capacity<str>(added)
+    if b.or_depth == 0 {
+        while b.trail.len() > mark {
+            let name = b.trail.pop() ?? break
+            allow.insert(move name)
+        }
+    } else {
+        for i: u64 in mark..b.trail.len() { allow.insert_str_view(b.trail[i]) }
+    }
+    allow
+}
+
+/// Swap `binders` into a reused per-arm scope for `Or` alternative `>= 1` (initializing its
+/// allowed set once from arm 0's newly bound names on alternative 1) and push the outer scope
+/// onto `or_outers` so neither `PatReadStep` nor `PatternPutStep` carries a `PatternBinders`.
+priv fn pb_enter_or_arm(mut binders: PatternBinders, has_cached: bool, mut or_inners: Vec<PatternBinders>, mut or_outers: Vec<PatternBinders>, or_mark: u64, at: u64) fails { Malformed } {
+    let inner = if has_cached {
+        or_inners.pop() ?? fail Malformed { at }
+    } else {
+        PatternBinders { seen: Set.new<str>(), allowed: .Some(pb_finish_or_first(mut binders, or_mark)) }
+    }
+    or_outers.push(std.mem.replace(mut binders, move inner))
+}
+
+/// Check that an `Or` alternative `>= 1` bound every name introduced by arm 0, restore the outer
+/// scope from `or_outers`, and keep the cleared per-arm scope in `or_inners` when more arms follow.
+priv fn pb_exit_or_arm(mut binders: PatternBinders, keep_cached: bool, mut or_inners: Vec<PatternBinders>, mut or_outers: Vec<PatternBinders>, at: u64) fails { Malformed } {
+    let ok = match binders.allowed {
+        .Some(allow) => pb_len(binders) == allow.len()
+        .None => false
+    }
+    let outer = or_outers.pop() ?? fail Malformed { at }
+    if ok && keep_cached {
+        binders.seen.clear()
+        binders.small.clear()
+        binders.trail.clear()
+        or_inners.push(std.mem.replace(mut binders, move outer))
+    } else {
+        binders = move outer
+        if !ok { fail Malformed { at } }
+    }
+}
+
+priv fn pattern_bind(mut b: PatternBinders, name: str, at: u64) fails { Malformed } {
+    if b.allowed is .Some(value) && !value.contains_str(name) { fail Malformed { at } }
+    if b.seen.len() > 0 {
+        if !b.seen.insert_str_view(name) { fail Malformed { at } }
+    } else if b.small.len() < LINEAR_UNIQ_MAX {
+        for x in b.small { if x == name { fail Malformed { at } } }
+        b.small.push(name.clone())
+    } else {
+        let small = std.mem.take(mut b.small)
+        for x in move small { b.seen.insert(move x) }
+        if !b.seen.insert_str_view(name) { fail Malformed { at } }
+    }
+    if b.or_depth > 0 { b.trail.push(name.clone()) }
+}
+
+priv fn pattern_read_name(bs: [u8], mut r: Reader, mut b: PatternBinders) -> str fails { Malformed } {
+    let at = r.at
+    let level: u64 = if b.allowed is Option.Some { read_le(bs, mut r, 4)? } else {
+        let fresh = r.locals
+        if fresh > std.u32.MAX.to_u64() { fail Malformed { at } }
+        r.locals = fresh + 1; fresh
+    }
+    let name = expr_local_name(level)
+    pattern_bind(mut b, name, at)?
+    name
+}
+
+pub struct PatReadFields { id: u64, ty: std.meta.Def, variant: Option<str>, left: u64, fields: Vec<std.meta.PatField>, names: Set<str> }
+pub struct PatReadItems { id: u64, is_or: bool, left: u64, items: Vec<std.meta.Pat>, or_mark: u64 }
+pub struct PatReadSlice { id: u64, phase: u8, left: u64, prefix: Vec<std.meta.Pat>, rest: Option<std.meta.SliceRest>, suffix: Vec<std.meta.Pat> }
+
+pub enum PatReadStep {
+    Node
+    Fields { frame: PatReadFields }
+    FieldVal { frame: PatReadFields, name: str }
+    Items { frame: PatReadItems }
+    ItemVal { frame: PatReadItems, in_or_arm: bool }
+    Slice { frame: PatReadSlice }
+    SliceVal { frame: PatReadSlice }
+}
+
+/// Decode the payload of a leaf pattern `tag` (one with no child pattern), or `None` for a
+/// compound tag, reading nothing. The single-field shortcut uses this same reader.
+@inline
+priv fn read_leaf_pat(tag: u8, bs: [u8], mut r: Reader, mut d: blood.Def, mut binders: PatternBinders) -> Option<std.meta.PatNode> fails { Malformed, Unsupported } {
+    match tag {
+        PAT_TAG_WILDCARD => Option.Some { value: std.meta.PatNode.Wildcard }
+        PAT_TAG_BIND => Option.Some { value: std.meta.PatNode.Bind { name: pattern_read_name(bs, mut r, mut binders)? } }
+        PAT_TAG_LIT => Option.Some { value: std.meta.PatNode.Lit { lit: read_literal(bs, mut r)? } }
+        PAT_TAG_BARE => Option.Some { value: std.meta.PatNode.Bare { name: member_read_ident(bs, mut r)? } }
+        PAT_TAG_CONST => {
+            let ty = read_ref(bs, mut r, mut d)?
+            Option.Some { value: std.meta.PatNode.Const { ty, name: item_text(bs, mut r)? } }
+        }
+        PAT_TAG_RANGE => {
+            let lo = read_literal(bs, mut r)?
+            let hi = read_literal(bs, mut r)?
+            let inclusive = nominal_flag(bs, mut r)?
+            Option.Some { value: std.meta.PatNode.Range { lo, hi, inclusive } }
+        }
+        _ => Option.None
+    }
+}
+
+@inline
+priv fn push_pat(mut d: blood.Def, move node: std.meta.PatNode) -> std.meta.Pat {
+    let id = d.pats.len(); d.pats.push(move node); std.meta.Pat { id }
+}
+
+fn finish_pat_fields(mut d: blood.Def, move frame: PatReadFields) -> std.meta.Pat {
+    let id = frame.id
+    d.pats[id] = match frame.variant {
+        .Some(variant) => std.meta.PatNode.Variant { ty: frame.ty, variant, fields: frame.fields }
+        .None => std.meta.PatNode.Struct { ty: frame.ty, fields: frame.fields }
+    }
+    std.meta.Pat { id }
+}
+
+/// Read one node in preorder. A completed node needs no work stack; otherwise the
+/// new frame owns the reserved parent slot until its children have been read.
+fn read_pat_node(bs: [u8], mut r: Reader, mut d: blood.Def, mut binders: PatternBinders, depth: u64, mut stack: Vec<PatReadStep>) -> Option<std.meta.Pat> fails { Malformed, Unsupported } {
+    let tag_at = r.at
+    let tag = read_le(bs, mut r, 1)?.to_u8()
+    if read_leaf_pat(tag, bs, mut r, mut d, mut binders)? is .Some(node) {
+        return .Some(push_pat(mut d, move node))
+    }
+    let id = d.pats.len()
+    d.pats.push(std.meta.PatNode.Wildcard)
+    match tag {
+        PAT_TAG_VARIANT | PAT_TAG_STRUCT => {
+            let ty = read_ref(bs, mut r, mut d)?
+            let variant: Option<str> = if tag == PAT_TAG_VARIANT { .Some(member_read_ident(bs, mut r)?) } else { .None }
+            let n = nominal_count(bs, mut r, 6)?
+            if n > 0 && depth >= MAX_WIRE_DEPTH { fail Malformed { at: tag_at } }
+            let frame = PatReadFields { id, ty, variant, left: n, fields: Vec.with_capacity<std.meta.PatField>(wire_cap(n)), names: Set.new<str>() }
+            if n == 0 { return .Some(finish_pat_fields(mut d, move frame)) }
+            if n == 1 && depth == 0 {
+                let name = member_read_ident(bs, mut r)?
+                let child_at = r.at
+                let child_tag = read_le(bs, mut r, 1)?.to_u8()
+                if read_leaf_pat(child_tag, bs, mut r, mut d, mut binders)? is .Some(node) {
+                    let pat = push_pat(mut d, move node)
+                    frame.fields.push(std.meta.PatField { name, pat })
+                    return .Some(finish_pat_fields(mut d, move frame))
+                }
+                r.at = child_at
+                stack.push(PatReadStep.FieldVal { frame, name })
+                stack.push(PatReadStep.Node)
+            } else { stack.push(PatReadStep.Fields { frame }) }
+        }
+        PAT_TAG_TUPLE => {
+            let n = nominal_count(bs, mut r, 1)?
+            if n == 0 || depth >= MAX_WIRE_DEPTH { fail Malformed { at: if n == 0 { r.at - 4 } else { tag_at } } }
+            stack.push(PatReadStep.Items { frame: PatReadItems { id, is_or: false, left: n, items: Vec.with_capacity<std.meta.Pat>(wire_cap(n)), or_mark: 0 } })
+        }
+        PAT_TAG_OR => {
+            let n = nominal_count(bs, mut r, 1)?
+            if n < 2 || depth >= MAX_WIRE_DEPTH { fail Malformed { at: if n < 2 { r.at - 4 } else { tag_at } } }
+            let or_mark = pb_begin_or(mut binders)
+            stack.push(PatReadStep.Items { frame: PatReadItems { id, is_or: true, left: n, items: Vec.with_capacity<std.meta.Pat>(wire_cap(n)), or_mark } })
+        }
+        PAT_TAG_SLICE => {
+            let n = nominal_count(bs, mut r, 1)?
+            if depth >= MAX_WIRE_DEPTH { fail Malformed { at: tag_at } }
+            stack.push(PatReadStep.Slice { frame: PatReadSlice { id, phase: 0, left: n, prefix: if n == 0 { [] } else { Vec.with_capacity<std.meta.Pat>(wire_cap(n)) }, rest: Option.None, suffix: [] } })
+        }
+        _ => fail Malformed { at: tag_at }
+    }
+    .None
+}
+
+priv fn read_pattern(bs: [u8], mut r: Reader, mut d: blood.Def) -> std.meta.Pat fails { Malformed, Unsupported } {
+    let binders = pb_new()
+    let stack: Vec<PatReadStep> = []
+    if read_pat_node(bs, mut r, mut d, mut binders, 0, mut stack)? is .Some(root) { return root }
+    let results: Vec<std.meta.Pat> = []
+    let or_outers: Vec<PatternBinders> = []
+    let or_inners: Vec<PatternBinders> = []
+    let depth: u64 = 1
+    loop {
+        let step = stack.pop() ?? break
+        match move step {
+            PatReadStep.Node => match read_pat_node(bs, mut r, mut d, mut binders, depth, mut stack)? {
+                .Some(pat) => results.push(pat)
+                .None => { depth += 1 }
+            }
+            PatReadStep.Fields { frame } => {
+                if frame.left == 0 {
+                    results.push(finish_pat_fields(mut d, move frame))
+                    depth -= 1
+                } else {
+                    let at = r.at; let name = member_read_ident(bs, mut r)?
+                    if frame.names.len() > 0 { nominal_unique(mut frame.names, name, at)? }
+                    else if frame.fields.len() < LINEAR_UNIQ_MAX {
+                        for f in frame.fields { if f.name == name { fail Malformed { at } } }
+                    } else {
+                        for f in frame.fields { frame.names.insert(f.name.clone()) }
+                        nominal_unique(mut frame.names, name, at)?
+                    }
+                    stack.push(PatReadStep.FieldVal { frame, name })
+                    stack.push(PatReadStep.Node)
+                }
+            }
+            PatReadStep.FieldVal { frame, name } => {
+                let pat = results.pop() ?? fail Malformed { at: r.at }
+                frame.fields.push(std.meta.PatField { name, pat })
+                frame.left = frame.left - 1
+                stack.push(PatReadStep.Fields { frame })
+            }
+            PatReadStep.Items { frame } => {
+                if frame.left == 0 {
+                    let pid = frame.id
+                    d.pats[pid] = if frame.is_or { std.meta.PatNode.Or { alts: frame.items } } else { std.meta.PatNode.Tuple { items: frame.items } }
+                    results.push(std.meta.Pat { id: pid })
+                    depth -= 1
+                } else {
+                    let in_or_arm = frame.is_or && frame.items.len() > 0
+                    if in_or_arm {
+                        pb_enter_or_arm(mut binders, frame.items.len() > 1, mut or_inners, mut or_outers, frame.or_mark, r.at)?
+                    }
+                    stack.push(PatReadStep.ItemVal { frame: move frame, in_or_arm })
+                    stack.push(PatReadStep.Node)
+                }
+            }
+            PatReadStep.ItemVal { frame, in_or_arm } => {
+                let pat = results.pop() ?? fail Malformed { at: r.at }
+                if in_or_arm {
+                    pb_exit_or_arm(mut binders, frame.left > 1, mut or_inners, mut or_outers, r.at)?
+                }
+                if frame.is_or && d.pats[pat.id] is std.meta.PatNode.Or { fail Malformed { at: r.at } }
+                frame.items.push(pat); frame.left = frame.left - 1
+                stack.push(PatReadStep.Items { frame: move frame })
+            }
+            PatReadStep.Slice { frame } => {
+                if frame.left == 0 {
+                    if frame.phase == 0 {
+                        let rest: Option<std.meta.SliceRest> = match read_le(bs, mut r, 4)? {
+                            PAT_REST_NONE => .None
+                            PAT_REST_SKIP => .Some(std.meta.SliceRest.Skip)
+                            PAT_REST_BIND => .Some(std.meta.SliceRest.Bind { name: pattern_read_name(bs, mut r, mut binders)? })
+                            _ => fail Malformed { at: r.at - 4 }
+                        }
+                        let ns = nominal_count(bs, mut r, 1)?
+                        if ns == 0 {
+                            let pid = frame.id
+                            d.pats[pid] = std.meta.PatNode.Slice { prefix: frame.prefix, rest, suffix: [] }
+                            results.push(std.meta.Pat { id: pid })
+                            depth -= 1
+                        } else {
+                            frame.phase = 1; frame.left = ns; frame.rest = rest; frame.suffix = Vec.with_capacity<std.meta.Pat>(wire_cap(ns))
+                            stack.push(PatReadStep.SliceVal { frame })
+                            stack.push(PatReadStep.Node)
+                        }
+                    } else {
+                        let pid = frame.id
+                        d.pats[pid] = std.meta.PatNode.Slice { prefix: frame.prefix, rest: frame.rest, suffix: frame.suffix }
+                        results.push(std.meta.Pat { id: pid })
+                        depth -= 1
+                    }
+                } else {
+                    stack.push(PatReadStep.SliceVal { frame })
+                    stack.push(PatReadStep.Node)
+                }
+            }
+            PatReadStep.SliceVal { frame } => {
+                let pat = results.pop() ?? fail Malformed { at: r.at }
+                if frame.phase == 0 { frame.prefix.push(pat) } else { frame.suffix.push(pat) }
+                frame.left = frame.left - 1
+                stack.push(PatReadStep.Slice { frame })
+            }
+        }
+        continue
+    }
+    if results.len() != 1 { fail Malformed { at: r.at } }
+    results.pop() ?? fail Malformed { at: r.at }
+}
+
+priv fn pattern_put_name(name: str, mut out: Vec<u8>, mut b: PatternBinders) fails { Malformed, Unsupported } {
+    if !nominal_ident_ok(name) { fail Malformed { at: out.len() } }
+    pattern_bind(mut b, name, out.len())?
+    if b.allowed is Option.Some {
+        let level = local_level(name, 'v') ?? fail Malformed { at: out.len() }
+        pattern_fresh_end(name, level)?
+        put_le(mut out, level, 4)
+    }
+}
+
+pub enum PatternPutStep {
+    Node { pat: std.meta.Pat, active: u64 }
+    Fields { parent: u64, next: u64, keys: Set<str>, active: u64 }
+    Items { parent: u64, next: u64, is_or: bool, or_mark: u64, active: u64 }
+    OrArmDone { more: bool }
+    SliceRest { parent: u64, active: u64 }
+    SliceSuffix { parent: u64, next: u64, active: u64 }
+}
+
+@inline
+fn put_pattern_variant_head(d: blood.Def, ty: std.meta.Def, variant: str, count: u64, mut out: Vec<u8>) fails { Malformed, Unsupported } {
+    out.push(PAT_TAG_VARIANT)
+    put_ref_use(d, ty, false, mut out)?
+    member_put_ident(mut out, variant)?
+    nominal_put_count(mut out, count)?
+}
+
+priv fn put_pattern(d: blood.Def, p: std.meta.Pat, mut out: Vec<u8>) fails { Malformed, Unsupported } {
+    // A sole leaf cannot repeat a binder. Its wire form needs only the tag, not a
+    // saved name or a binder set. Nested variants still share their siblings' scope.
+    if p.id < d.pats.len() && d.pats[p.id] is .Variant { ty, variant, fields } && fields.len() == 1 {
+        let child = fields[0].pat.id
+        if child < d.pats.len() && d.pats[child] is .Wildcard | .Bind {
+            put_pattern_variant_head(d, ty, variant, 1, mut out)?
+            member_put_ident(mut out, fields[0].name)?
+            if d.pats[child] is .Bind { name } {
+                out.push(PAT_TAG_BIND)
+                if !nominal_ident_ok(name) { fail Malformed { at: out.len() } }
+            } else { out.push(PAT_TAG_WILDCARD) }
+            return
+        }
+    }
+    let binders = pb_new()
+    pattern_put_walk(d, move PatternPutStep.Node { pat: p, active: 0 }, mut out, mut binders)?
+}
+
+/// Carry the next step directly. Leaves and single-field chains use the same tag dispatch
+/// as the general walk, without pushing a frame until there is a sibling to revisit.
+priv fn pattern_put_walk(d: blood.Def, move start: PatternPutStep, mut out: Vec<u8>, mut binders: PatternBinders) fails { Malformed, Unsupported } {
+    let npats = d.pats.len()
+    let max_depth = wire_depth_limit(npats)
+    let stack: Vec<PatternPutStep> = []
+    let or_outers: Vec<PatternBinders> = []
+    let or_inners: Vec<PatternBinders> = []
+    loop (step: PatternPutStep = move start) {
+        match move step {
+            PatternPutStep.Node { pat, active } => {
+                let id = pat.id
+                if id >= npats { fail Malformed { at: out.len() } }
+                let na = active + 1
+                match d.pats[id] {
+                    std.meta.PatNode.Wildcard => out.push(PAT_TAG_WILDCARD)
+                    std.meta.PatNode.Bind { name } => {
+                        if active == 0 && !nominal_ident_ok(name) { fail Malformed { at: out.len() } }
+                        out.push(PAT_TAG_BIND)
+                        if active != 0 { pattern_put_name(name, mut out, mut binders)? }
+                    }
+                    std.meta.PatNode.Lit { lit } => { out.push(PAT_TAG_LIT); put_literal(lit, mut out)? }
+                    std.meta.PatNode.Bare { name } => { out.push(PAT_TAG_BARE); member_put_ident(mut out, name)? }
+                    std.meta.PatNode.Variant { ty, variant, fields } => {
+                        if fields.len() > 0 { check_pattern_depth(active, max_depth)? }
+                        put_pattern_variant_head(d, ty, variant, fields.len(), mut out)?
+                        if fields.len() > 0 { continue(PatternPutStep.Fields { parent: id, next: 0, keys: Set.new<str>(), active: na }) }
+                    }
+                    std.meta.PatNode.Struct { ty, fields } => {
+                        if fields.len() > 0 { check_pattern_depth(active, max_depth)? }
+                        out.push(PAT_TAG_STRUCT); put_ref_use(d, ty, false, mut out)?
+                        nominal_put_count(mut out, fields.len())?
+                        if fields.len() > 0 { continue(PatternPutStep.Fields { parent: id, next: 0, keys: Set.new<str>(), active: na }) }
+                    }
+                    std.meta.PatNode.Const { ty, name } => { out.push(PAT_TAG_CONST); put_ref_use(d, ty, false, mut out)?; put_item_text(name, mut out)? }
+                    std.meta.PatNode.Tuple { items } => {
+                        if items.len() == 0 { fail Malformed { at: out.len() } }
+                        check_pattern_depth(active, max_depth)?
+                        out.push(PAT_TAG_TUPLE); nominal_put_count(mut out, items.len())?
+                        stack.push(PatternPutStep.Items { parent: id, next: 0, is_or: false, or_mark: 0, active: na })
+                    }
+                    std.meta.PatNode.Or { alts } => {
+                        if alts.len() < 2 { fail Malformed { at: out.len() } }
+                        check_pattern_depth(active, max_depth)?
+                        out.push(PAT_TAG_OR); nominal_put_count(mut out, alts.len())?
+                        let or_mark = pb_begin_or(mut binders)
+                        stack.push(PatternPutStep.Items { parent: id, next: 0, is_or: true, or_mark, active: na })
+                    }
+                    std.meta.PatNode.Slice { prefix, .. } => {
+                        check_pattern_depth(active, max_depth)?
+                        out.push(PAT_TAG_SLICE); nominal_put_count(mut out, prefix.len())?
+                        stack.push(PatternPutStep.SliceRest { parent: id, active: na })
+                        if prefix.len() > 0 { stack.push(PatternPutStep.Items { parent: id, next: 0, is_or: false, or_mark: 0, active: na }) }
+                    }
+                    std.meta.PatNode.Range { lo, hi, inclusive } => {
+                        out.push(PAT_TAG_RANGE)
+                        put_literal(lo, mut out)?
+                        put_literal(hi, mut out)?
+                        put_flag(mut out, inclusive)
+                    }
+                    _ => fail Unsupported { what: "pattern kind" }
+                }
+            }
+            PatternPutStep.Fields { parent, next, keys, active } => {
+                match d.pats[parent] {
+                    std.meta.PatNode.Variant { fields, .. } | std.meta.PatNode.Struct { fields, .. } => if next < fields.len() {
+                        let f = fields[next]
+                        if fields.len() <= LINEAR_UNIQ_MAX {
+                            for j: u64 in 0..next { if fields[j].name == f.name { fail Malformed { at: out.len() } } }
+                        } else {
+                            nominal_unique(mut keys, f.name, out.len())?
+                        }
+                        member_put_ident(mut out, f.name)?
+                        if next + 1 < fields.len() { stack.push(PatternPutStep.Fields { parent, next: next + 1, keys, active }) }
+                        continue(PatternPutStep.Node { pat: f.pat, active })
+                    }
+                    _ => fail Malformed { at: out.len() }
+                }
+            }
+            PatternPutStep.Items { parent, next, is_or, or_mark, active } => {
+                let (has_item, pat_id, more): (bool, u64, bool) = match d.pats[parent] {
+                    std.meta.PatNode.Tuple { items } => if next < items.len() { (true, items[next].id, next + 1 < items.len()) } else { (false, 0, false) }
+                    std.meta.PatNode.Or { alts } => if next < alts.len() { (true, alts[next].id, next + 1 < alts.len()) } else { (false, 0, false) }
+                    std.meta.PatNode.Slice { prefix, .. } => if next < prefix.len() { (true, prefix[next].id, next + 1 < prefix.len()) } else { (false, 0, false) }
+                    _ => fail Malformed { at: out.len() }
+                }
+                if has_item {
+                    if is_or && (pat_id >= npats || d.pats[pat_id] is std.meta.PatNode.Or) { fail Malformed { at: out.len() } }
+                    if more { stack.push(PatternPutStep.Items { parent, next: next + 1, is_or, or_mark, active }) }
+                    if is_or && next > 0 {
+                        pb_enter_or_arm(mut binders, next > 1, mut or_inners, mut or_outers, or_mark, out.len())?
+                        stack.push(PatternPutStep.OrArmDone { more })
+                    }
+                    stack.push(PatternPutStep.Node { pat: std.meta.Pat { id: pat_id }, active })
+                }
+            }
+            PatternPutStep.OrArmDone { more } => {
+                pb_exit_or_arm(mut binders, more, mut or_inners, mut or_outers, out.len())?
+            }
+            PatternPutStep.SliceRest { parent, active } => match d.pats[parent] {
+                std.meta.PatNode.Slice { rest, suffix, .. } => {
+                    match rest {
+                        .None => put_le(mut out, PAT_REST_NONE, 4)
+                        .Some(std.meta.SliceRest.Skip) => put_le(mut out, PAT_REST_SKIP, 4)
+                        Option.Some { value: std.meta.SliceRest.Bind { name } } => { put_le(mut out, PAT_REST_BIND, 4); pattern_put_name(name, mut out, mut binders)? }
+                    }
+                    nominal_put_count(mut out, suffix.len())?
+                    if suffix.len() > 0 { stack.push(PatternPutStep.SliceSuffix { parent, next: 0, active }) }
+                }
+                _ => fail Malformed { at: out.len() }
+            }
+            PatternPutStep.SliceSuffix { parent, next, active } => match d.pats[parent] {
+                std.meta.PatNode.Slice { suffix, .. } => if next < suffix.len() {
+                    if next + 1 < suffix.len() { stack.push(PatternPutStep.SliceSuffix { parent, next: next + 1, active }) }
+                    stack.push(PatternPutStep.Node { pat: suffix[next], active })
+                }
+                _ => fail Malformed { at: out.len() }
+            }
+        }
+        let next = stack.pop() ?? break
+        continue(move next)
+    }
+}

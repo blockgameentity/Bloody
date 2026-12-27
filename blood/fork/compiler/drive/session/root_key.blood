@@ -1,0 +1,217 @@
+/// Live helpers shared by K2 and non-V1 driver paths (worker count, canonical
+/// store/package paths, single-open checkout reads, checkout root resolution,
+/// item/fault naming, and `--std-store` staging/sealing), kept in
+/// `namespace blood.drive;` so callers remain unchanged when `ingest.blood`
+/// is deleted.
+namespace blood.drive;
+
+const INGEST_MAX_WORKERS: u64 = 64u64
+
+/// Parallel workers for query and ingest staging: `BLOOD_JOBS`, else the RAM-aware query default
+/// `min(cores, max(1, ram_gib / 2))`,
+/// capped at `INGEST_MAX_WORKERS` (matching `POOL_SLOTS`).
+pub fn ingest_workers() -> u64 needs { std.os.Libc } {
+    let n = blood.drive_core.query_jobs()
+    if n > INGEST_MAX_WORKERS { INGEST_MAX_WORKERS } else { n }
+}
+
+/// The store's one spelling of `path`: `std.sys.canon_rel_path` folds `\` and `/`, drops `.`
+/// and empty segments and pops an internal `..`, so `src\foo\bar.blood` and `src/foo/bar.blood`
+/// name the same store key on every host. A path with no place inside the tree (empty, `.`,
+/// absolute, drive-qualified or colon-bearing, or a `..` that climbs past the root) has no
+/// store spelling and is `Option.None`, which is how every caller fails closed.
+priv fn ing_store_path(path: str) -> Option<str> {
+    if path.len() == 0 { return Option<str>.None }
+    try {
+        let canon = std.sys.canon_rel_path(path)?
+        if canon == "." { Option<str>.None } else { Option<str>.Some(canon) }
+    } catch {
+        std.sys.PathEscape {} => Option<str>.None
+    }
+}
+
+/// Maps a virtual external package file `.blood/pkgs/<64-hex>/<inner>` to `(cache_dir,
+/// "<64-hex>/<inner>")` inside the checkout-guarded read-only package cache (reusing
+/// `package_cache` when already resolved), never opening `root/.blood` or falling back to `root`.
+priv fn ing_external_package_target(root: str, rel: str, package_cache: Option<str>) -> Result<(str, str), str> needs { std.os.Libc } {
+    let .Some(parsed) = blood.drive_core.pkg_external_split(rel) else {
+        return .Err("invalid external package path")
+    }
+    let .Some(inner) = parsed.inner else {
+        return .Err("invalid external package file path")
+    }
+    let cache = match package_cache {
+        .Some(resolved) => resolved.clone()
+        .None => try {
+            blood.drive_core.resolve_package_cache_for_checkout(root, .ReadOnly)?
+        } catch {
+            err => return .Err(err.message())
+        }
+    }
+    .Ok((cache, "${parsed.hash_hex}/$inner"))
+}
+
+/// Read checkout file `rel` under `root` through `openat`-pinned descriptors (`checkout_read_under`)
+/// on a system disk: rejects unnormalized paths upfront, routes `.blood/pkgs/...` virtual keys
+/// strictly to the checkout-guarded read-only package cache (never opening `root/.blood`), verifies
+/// `fstat` reports a regular file, and caps size at `max_bytes` (`Option.None` reads any regular
+/// file below `std.sys.MAX_FILE_LEN`). A `Mem` disk holds plain bytes and reads `mem_path`,
+/// enforcing the same `max_bytes` cap as System.
+priv fn ing_read_checkout(mut disk: blood.drive_core.Disk, root: str, rel: str, mem_path: str, max_bytes: Option<u64>, package_cache: Option<str> = .None) -> CheckoutRead needs { std.os.Libc } fails { blood.drive_core.IoFailed } {
+    if disk.is_system() {
+        let r = if root == "" { "." } else { root }
+        if checkout_rel_fault(rel) is .Some(why) {
+            return CheckoutRead.Refused { why }
+        }
+        let (base, sub): (str, str) = if blood.drive_core.pkg_external_dir(rel) {
+            match ing_external_package_target(r, rel, package_cache) {
+                .Ok(pair) => pair
+                .Err(why) => return .Refused { why }
+            }
+        } else {
+            (r.clone(), rel.clone())
+        }
+        return checkout_read_under(base, sub, max_bytes)
+    }
+    let resolved = if !disk.mem_contains(mem_path) && (root == "" || root == ".") && !mem_path.starts_with("./") && disk.mem_contains("./$mem_path") { "./$mem_path" } else { mem_path.clone() }
+    try {
+        match max_bytes {
+            Option.Some(limit) => match blood.drive_core.disk_read_bounded(mut disk, resolved, limit)? {
+                blood.drive_core.DiskReadBounded.Ok { bytes } => CheckoutRead.Bytes { bytes }
+                blood.drive_core.DiskReadBounded.TooBig { .. } => CheckoutRead.Refused { why: checkout_too_big_msg(limit) }
+            }
+            Option.None => CheckoutRead.Bytes { bytes: blood.drive_core.disk_read(mut disk, resolved)? }
+        }
+    } catch {
+        NotFound {} => CheckoutRead.Missing
+        err => fail err
+    }
+}
+
+/// The root among `pkgs` that holds `path` (`pkg_root_holds`), or None. `dir_pkg_slot` stamps a file
+/// by the longest root holding it, so a user checkout file under a platform package's root would be
+/// stamped that package's trust and vanish from the default `check`/`test`: `load`, `edit`,
+/// and `move` refuse such a path while a backing store lends the root. Both sides are separator-folded,
+/// canonicalized when relative, and case-folded so a case-insensitive checkout (`Std/`, `STD/`)
+/// matches its platform root under every caller.
+fn ing_norm_pkg_roots(pkgs: view Vec<blood.PkgMeta>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..pkgs.len() {
+        let root = pkgs[i].root
+        if root != "" {
+            let sep_root = blood.drive_core.path_to_slashes(root)
+            let norm_root = ing_clean_root(ing_store_path(sep_root) ?? sep_root)
+            if norm_root != "" { out.push((root.clone(), std.text.lower(norm_root))) }
+        }
+    }
+    out
+}
+
+fn ing_pkg_holding_norm(roots: view Vec<(str, str)>, path: str) -> Option<str> {
+    if roots.len() == 0u64 { return .None }
+    let sep_path = blood.drive_core.path_to_slashes(path)
+    let norm_path = ing_store_path(sep_path) ?? sep_path
+    let folded_path = std.text.lower(norm_path)
+    for i in 0..roots.len() {
+        let (orig, folded_root) = roots[i]
+        if blood.pkg_root_holds(folded_root, folded_path) {
+            return .Some(orig.clone())
+        }
+    }
+    .None
+}
+
+// The checkout root contract: the one place a checkout tree's identity is decided. `load`, `edit`
+// and sync record a root through `checkout_root_record`; sync, `status`, write-out, merge, rename,
+// `edit --stdin`, `find --replace --apply`, `lint --fix` and `check --fix` compare or
+// write through `sync_roots_match` and `checkout_write_root`. Nothing else canonicalizes a root.
+
+/// The canonical path of a recorded `checkout-root`, or `None` when it has none. A recorded root
+/// is absolute, or relative to the project that holds the store (the directory above its `.blood/`,
+/// so moving a project with its store keeps its checkout); both resolve with links followed. A
+/// root that no longer resolves (moved or deleted), or a relative one under a store that sits in no
+/// project, names no tree: it matches nothing, and nothing reads it as the working directory.
+/// A Mem disk has no working directory and no links: its keys are the folded spellings.
+pub fn checkout_root_key(disk: blood.drive_core.Disk, store_dir: str, recorded: str) -> Option<str> needs { std.os.Libc } {
+    if !disk.is_system() { return Option<str>.Some(cli_path_key(recorded)) }
+    let flavor = std.path.host_flavor()
+    if cli_split_root_in(flavor, recorded).is_abs { return checkout_resolve(recorded) }
+    let .Some(base) = checkout_store_project(store_dir) else { return Option<str>.None }
+    let rel = cli_path_key_in(flavor, recorded)
+    checkout_resolve(if rel == "." || rel == "" { base } else { cli_join_rel_in(flavor, base, rel) })
+}
+
+/// The canonical path of `dir` as this process names it (relative to the working directory), or
+/// `None` when it does not resolve; the folded spelling on a Mem disk.
+pub fn checkout_dir_key(disk: blood.drive_core.Disk, dir: str) -> Option<str> needs { std.os.Libc } {
+    if !disk.is_system() { return Option<str>.Some(cli_path_key(dir)) }
+    checkout_resolve(dir)
+}
+
+/// Whether `dir` (named from here) is the tree `recorded` (a `checkout-root` of the store at
+/// `store_dir`) names: both resolve, to one path. Never a comparison of spellings, so `.` recorded
+/// by one directory never matches `.` read from another.
+pub fn sync_roots_match(disk: blood.drive_core.Disk, store_dir: str, dir: str, recorded: str) -> bool needs { std.os.Libc } {
+    let .Some(here) = checkout_dir_key(disk, dir) else { return false }
+    let .Some(root) = checkout_root_key(disk, store_dir, recorded) else { return false }
+    here == root
+}
+
+/// What to record as the checkout root for `dir` (named from here): `.` for the store's project,
+/// a path relative to it for a tree inside it, the canonical absolute path for any other tree, and
+/// `None` when `dir` does not resolve. Recorded this way it reads back the same from any
+/// directory (`checkout_root_key`).
+pub fn checkout_root_record(disk: blood.drive_core.Disk, store_dir: str, dir: str) -> Option<str> needs { std.os.Libc } {
+    if !disk.is_system() { return Option<str>.Some(dir.clone()) }
+    let .Some(abs) = checkout_resolve(dir) else { return Option<str>.None }
+    let .Some(base) = checkout_store_project(store_dir) else { return Option<str>.Some(abs) }
+    if abs == base { return Option<str>.Some(".") }
+    if checkout_dir_has_manifest(base) {
+        let pref = if base.ends_with("/") { move base } else { "$base/" }
+        if abs.starts_with(pref) { return Option<str>.Some { value: abs[pref.len()..abs.len()].clone() } }
+    }
+    Option<str>.Some(abs)
+}
+
+/// The canonical path of an existing `path`: `Fs.resolve` resolves a missing path lexically (ENOENT
+/// is "not a link"), which let a moved or deleted checkout root keep a key and a writer recreate it.
+priv fn checkout_resolve(path: str) -> Option<str> needs { std.os.Libc } {
+    if std.path.host_flavor() is .Windows {
+        let pp = std.path.parse_win_prefix(path)
+        let target = if pp.kind is .DriveAbs || pp.kind is .Unc || std.path.win_kind_seps_literal(pp.kind) {
+            path.clone()
+        } else {
+            let proc_cwd = blood.drive_core.call_cwd() ?? return Option<str>.None
+            k2_win_anchor_logical(proc_cwd, path) ?? return Option<str>.None
+        }
+        let resolved = k2_system_resolve(.Windows, target) ?? return Option<str>.None
+        let ord = k2_win_strip_verbatim(resolved) ?? return Option<str>.None
+        let here: bool = try { std.os.exists(ord)? } catch { std.os.Errno { .. } => false }
+        return if here { Option<str>.Some(cli_path_key(ord)) } else { Option<str>.None }
+    }
+    let r = provide { std.sys.SystemFs } { std.sys.Fs.resolve(path) ?? "" }
+    if r == "" { return Option<str>.None }
+    let here: bool = try { std.os.exists(r)? } catch { std.os.Errno { .. } => false }
+    if !here { return Option<str>.None }
+    // On POSIX, `Fs.resolve` already returns a canonical `/` path; strip only trailing `/` so
+    // literal `\` bytes inside directory names are not folded into `/`.
+    let end = r.len()
+    while end > 1u64 && r.byte(end - 1u64) == '/' { end -= 1u64 }
+    Option<str>.Some(if end == r.len() { r } else { r[0u64..end].clone() })
+}
+
+/// The canonical project directory of the store at `store_dir` (above its `.blood/`), or `None`
+/// for a store outside any project (`--db /tmp/db`) or one that does not resolve.
+priv fn checkout_store_project(store_dir: str) -> Option<str> needs { std.os.Libc } {
+    let .Some(abs) = checkout_resolve(store_dir) else { return Option<str>.None }
+    cli_dot_blood_root(abs)
+}
+
+/// Whether `dir` directly contains a `workspace.blood` or `package.blood` manifest.
+priv fn checkout_dir_has_manifest(dir: str) -> bool needs { std.os.Libc } {
+    if dir == "" { return false }
+    let flavor = std.path.host_flavor()
+    let disk = blood.drive_core.system_disk()
+    if blood.drive_core.pkg_has_workspace_manifest(mut disk, cli_join_rel_in(flavor, dir, "workspace.blood")) { return true }
+    try { std.os.exists(cli_join_rel_in(flavor, dir, "package.blood"))? } catch { std.os.Errno { .. } => false }
+}

@@ -1,0 +1,416 @@
+namespace ffv1
+
+priv struct SliceOffsets {
+    priv starts: [u64; 257] = [0; 257]
+    priv count: u64 = 0
+}
+
+priv fn slice_footer_len(check_crc: bool) -> u64 {
+    if check_crc { 8 } else { 3 }
+}
+
+/// Slices carry trailing lengths (and optional error status + CRC-32).
+/// Walk from the end into a fixed stack buffer before touching the destination.
+priv fn slice_offsets_into(
+    packet: [u8], max_slices: u64, check_crc: bool, mut out: SliceOffsets,
+) fails { Error } {
+    if max_slices == 0 || max_slices > MAX_SLICES { fail .Malformed }
+    let footer_len = slice_footer_len(check_crc)
+    let end = packet.len()
+    if end < footer_len { fail .Truncated }
+    let count = 0u64
+    out.starts[MAX_SLICES] = end
+    while end > 0 {
+        if count == max_slices { fail .Malformed }
+        if end < footer_len { fail .Truncated }
+        let footer = end - footer_len
+        let length = std.bytes.load_u24_be(packet, footer).to_u64()
+        if length > footer { fail .Truncated }
+        let start = footer - length
+        if check_crc {
+            if parity(packet[start..end]) != 0 { fail .ChecksumMismatch }
+            if packet[footer + 3] != 0 { fail .Malformed }
+        }
+        count += 1
+        out.starts[MAX_SLICES - count] = start
+        end = start
+    }
+    let shift = MAX_SLICES - count
+    if shift > 0 {
+        for i in 0..(count + 1) {
+            out.starts[i] = out.starts[shift + i]
+        }
+    }
+    out.count = count
+}
+
+/// Maximum bits the default RFC 9043 range coder can read from `span <= 65280`
+/// before dropping below 256 across all reachable states (`8..=248`, worst case
+/// `state = 8`, `bit = 0`). A slice ending with `L - 1` renormalizations decodes
+/// at most `177 * L - 1` bits, so `B` required bits need at least `B / 177 + 1` bytes.
+priv const MAX_BITS_PER_SLICE_BYTE: u64 = 177
+
+@derive(Copy)
+priv struct SliceHeader {
+    priv reader: RangeReader
+    priv x: u16
+    priv y: u16
+    priv w: u16
+    priv h: u16
+    priv luma: u8
+    priv chroma: u8
+    priv alpha: u8
+}
+
+priv struct SliceHeaders {
+    priv items: [SliceHeader; 256]
+}
+
+priv fn empty_slice_headers() -> SliceHeaders {
+    let empty = SliceHeader {
+        reader: RangeReader { low: 0, part: .Slice },
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+        luma: 0,
+        chroma: 0,
+        alpha: 0,
+    }
+    SliceHeaders { items: [empty; 256] }
+}
+
+/// Validates minimum payload lengths, slice headers, exact grid coverage, and
+/// quant table indices for every slice without heap allocation.
+priv fn prepare_slices_into(
+    d: Decoder, packet: [u8], offsets: SliceOffsets, mut out: SliceHeaders,
+) -> bool fails { Error } {
+    let footer_len = slice_footer_len(d.crc)
+    let has_chroma = fmt_has_chroma(d.format)
+    let has_alpha = fmt_has_alpha(d.format)
+    let (hs, vs) = fmt_shifts(d.format)
+    let min_lw = d.size.width / d.cols
+    let min_lh = d.size.height / d.rows
+    let min_cw = if has_chroma { min_lw >> hs } else { 0u64 }
+    let min_ch = if has_chroma { min_lh >> vs } else { 0u64 }
+    let min_cell_samples = min_lw * min_lh
+        + (if has_chroma { 2 * min_cw * min_ch } else { 0u64 })
+        + (if has_alpha { min_lw * min_lh } else { 0u64 })
+    let min_cell_rows = min_lh
+        + (if has_chroma { 2 * min_ch } else { 0u64 })
+        + (if has_alpha { min_lh } else { 0u64 })
+    let hdr_bits = if has_alpha { 11u64 } else { 10u64 }
+    let is_rice = d.coder is .Rice
+    // Each range slice reads >= 9 (or 10 with alpha) header symbols, sample-leading bits,
+    // and 1 sentinel bit. Each Golomb-Rice row resets run_count and reads >= 1 bit.
+    let min_cell_len = if is_rice {
+        1 + (min_cell_rows + 7) / 8
+    } else {
+        (min_cell_samples + hdr_bits) / d.max_bits_per_byte + 1
+    }
+
+    let covered: [u64; 4] = [0; 4]
+    let covered_count = 0u64
+    let total_cells = d.cols * d.rows
+    let keyframe = true
+    let state_bytes = 0u64
+    for i in 0..offsets.count {
+        let data = packet[offsets.starts[i]..offsets.starts[i + 1] - footer_len]
+        let r = start_range(data, .Slice)?
+        if data.len() < min_cell_len { fail .Malformed }
+        if i == 0 {
+            let key = 128u8
+            keyframe = read_bit(mut r, data, mut key)? == 1
+            if !keyframe {
+                if d.intra_only || !d.state.keyframe_seen || offsets.count != d.state.slice_count {
+                    fail .Malformed
+                }
+            }
+        }
+
+        let header: [u8; 32] = [128; 32]
+        let rx = read_hdr_sym(d.coder, mut r, data, mut header)?
+        let ry = read_hdr_sym(d.coder, mut r, data, mut header)?
+        let rw = read_hdr_sym(d.coder, mut r, data, mut header)?
+        let rh = read_hdr_sym(d.coder, mut r, data, mut header)?
+        if rx < 0 || ry < 0 || rw < 0 || rh < 0 { fail .Malformed }
+        let x = rx.to_u64()
+        let y = ry.to_u64()
+        let w = rw.to_u64() + 1
+        let h = rh.to_u64() + 1
+        if x >= d.cols || y >= d.rows || w > d.cols - x || h > d.rows - y { fail .Malformed }
+        if d.size.width * d.size.height > RFC9043_MIN_MULTI_SLICE_PIXELS && 4 * w * h > total_cells {
+            fail .Malformed
+        }
+        for cy in y..(y + h) {
+            for cx in x..(x + w) {
+                let cell = cy * d.cols + cx
+                let word = cell >> 6
+                let bit = 1u64 << (cell & 63)
+                if (covered[word] & bit) != 0 { fail .Malformed }
+                covered[word] |= bit
+                covered_count += 1
+            }
+        }
+
+        let ya = slice_region_fmt(d.size, d.format, d.cols, d.rows, x, y, w, h, 0)
+        let ya_n = ya.width * ya.height
+        let (c_n, c_h) = if has_chroma {
+            let ca = slice_region_fmt(d.size, d.format, d.cols, d.rows, x, y, w, h, 1)
+            (2 * ca.width * ca.height, 2 * ca.height)
+        } else {
+            (0u64, 0u64)
+        }
+        let slice_samples = ya_n + c_n + (if has_alpha { ya_n } else { 0u64 })
+        let slice_rows = ya.height + c_h + (if has_alpha { ya.height } else { 0u64 })
+        let min_len = if is_rice {
+            1 + (slice_rows + 7) / 8
+        } else {
+            (slice_samples + hdr_bits) / d.max_bits_per_byte + 1
+        }
+        if data.len() < min_len { fail .Malformed }
+
+        // RFC 9043 §4.6.5: in version 3, quant_table_set_index_count is 2 + extra_plane
+        // even when chroma_planes == 0.
+        let rl = read_hdr_sym(d.coder, mut r, data, mut header)?
+        let rc = read_hdr_sym(d.coder, mut r, data, mut header)?
+        if rl < 0 || rc < 0 { fail .Malformed }
+        let luma = rl.to_u64()
+        let chroma = rc.to_u64()
+        let .Some(luma_table) = d.tables.get_view(luma) else { fail .Malformed }
+        if luma_table.contexts == 0 || luma_table.contexts > MAX_CONTEXTS { fail .Malformed }
+        let .Some(chroma_table) = d.tables.get_view(chroma) else { fail .Malformed }
+        if chroma_table.contexts == 0 || chroma_table.contexts > MAX_CONTEXTS { fail .Malformed }
+        let (alpha, alpha_ctx) = if has_alpha {
+            let ra = read_hdr_sym(d.coder, mut r, data, mut header)?
+            if ra < 0 { fail .Malformed }
+            let a = ra.to_u64()
+            let .Some(alpha_table) = d.tables.get_view(a) else { fail .Malformed }
+            if alpha_table.contexts == 0 || alpha_table.contexts > MAX_CONTEXTS { fail .Malformed }
+            (a, alpha_table.contexts)
+        } else {
+            (0u64, 0u64)
+        }
+        if !d.intra_only {
+            if !keyframe {
+                check_inter_slice(
+                    d.state, i, pack_slice_rect(x.to_u16(), y.to_u16(), w.to_u16(), h.to_u16()),
+                    has_chroma, has_alpha,
+                    luma_table.contexts, chroma_table.contexts, alpha_ctx,
+                )?
+            }
+            state_bytes += slice_state_bytes(
+                is_rice, has_chroma, has_alpha,
+                luma_table.contexts, chroma_table.contexts, alpha_ctx,
+            )
+            if state_bytes > MAX_INTER_STATE_BYTES { fail .Unsupported }
+        }
+        let picture_structure = read_hdr_sym(d.coder, mut r, data, mut header)?
+        if picture_structure < 0 || picture_structure > 3 { fail .Malformed }
+        // Sample aspect ratio describes display, not the packed planes.
+        let _ = read_hdr_sym(d.coder, mut r, data, mut header)?
+        let _ = read_hdr_sym(d.coder, mut r, data, mut header)?
+        out.items[i] = SliceHeader {
+            reader: r,
+            x: x.to_u16(),
+            y: y.to_u16(),
+            w: w.to_u16(),
+            h: h.to_u16(),
+            luma: luma.to_u8(),
+            chroma: chroma.to_u8(),
+            alpha: alpha.to_u8(),
+        }
+    }
+    if covered_count != total_cells { fail .Malformed }
+    keyframe
+}
+
+@inline(always)
+priv fn read_hdr_sym(coder: Coder, mut r: RangeReader, data: [u8], mut header: [u8]) -> i32 fails { Error } {
+    match coder {
+        .RangeCustom(tab) => read_symbol_tab(mut r, data, tab.view_of(), mut header, .Unsigned)?,
+        _ => read_symbol(mut r, data, mut header, .Unsigned)?,
+    }
+}
+
+@inline(never)
+priv fn decode_slices_rice(
+    d: Decoder, packet: [u8], offsets: SliceOffsets, headers: SliceHeaders, mut pixels: [u8],
+) fails { Error } {
+    let footer_len = slice_footer_len(d.crc)
+    let planes = fmt_planes(d.format)
+    let has_chroma = fmt_has_chroma(d.format)
+    let vlc: Vec<VlcState> = []
+    for i in 0..offsets.count {
+        let data = packet[offsets.starts[i]..offsets.starts[i + 1] - footer_len]
+        let h = headers.items[i]
+        let r = h.reader
+        let br = start_rice_slice(mut r, data)?
+        for plane in 0..planes {
+            let area = slice_region_fmt(
+                d.size, d.format, d.cols, d.rows,
+                h.x.to_u64(), h.y.to_u64(), h.w.to_u64(), h.h.to_u64(), plane,
+            )
+            let idx = plane_quant_index(d.format, plane, h.luma.to_u64(), h.chroma.to_u64(), h.alpha.to_u64())
+            let .Some(table) = d.tables.get_view(idx) else { fail .Malformed }
+            if !(has_chroma && plane == 2) { reset_vlc(mut vlc, table)? }
+            read_plane_rice(mut br, data, table, mut vlc.slice_mut(0, table.contexts), area, mut pixels)?
+        }
+        finish_rice_slice(mut br, data)?
+    }
+}
+
+@inline(never)
+priv fn decode_slices_custom(
+    d: Decoder, tab: [u8], packet: [u8], offsets: SliceOffsets, headers: SliceHeaders, mut pixels: [u8],
+) fails { Error } {
+    let footer_len = slice_footer_len(d.crc)
+    let planes = fmt_planes(d.format)
+    let has_chroma = fmt_has_chroma(d.format)
+    let states: Vec<u8> = []
+    for i in 0..offsets.count {
+        let data = packet[offsets.starts[i]..offsets.starts[i + 1] - footer_len]
+        let h = headers.items[i]
+        let r = h.reader
+        for plane in 0..planes {
+            let area = slice_region_fmt(
+                d.size, d.format, d.cols, d.rows,
+                h.x.to_u64(), h.y.to_u64(), h.w.to_u64(), h.h.to_u64(), plane,
+            )
+            let idx = plane_quant_index(d.format, plane, h.luma.to_u64(), h.chroma.to_u64(), h.alpha.to_u64())
+            let .Some(table) = d.tables.get_view(idx) else { fail .Malformed }
+            if !(has_chroma && plane == 2) { reset_states(mut states, table)? }
+            read_plane_tab(mut r, data, tab, table, mut states, area, mut pixels)?
+        }
+        finish_slice(mut r, data)?
+    }
+}
+
+priv fn decode_slices_at(
+    d: Decoder, packet: [u8], offsets: SliceOffsets, headers: SliceHeaders, mut pixels: [u8],
+) fails { Error } {
+    if fmt_is_rgb(d.format) {
+        if fmt_bits(d.format) > 8 {
+            decode_slices_rct_wide(d, packet, offsets, headers, mut pixels)?
+        } else {
+            decode_slices_rct(d, packet, offsets, headers, mut pixels)?
+        }
+        return
+    }
+    if fmt_bits(d.format) > 8 {
+        decode_slices_wide(d, packet, offsets, headers, mut pixels)?
+        return
+    }
+    match d.coder {
+        .Rice => { decode_slices_rice(d, packet, offsets, headers, mut pixels)?; return }
+        .RangeCustom(tab) => { decode_slices_custom(d, tab.view_of(), packet, offsets, headers, mut pixels)?; return }
+        .RangeDefault => {}
+    }
+    let footer_len = slice_footer_len(d.crc)
+    let planes = fmt_planes(d.format)
+    let has_chroma = fmt_has_chroma(d.format)
+    let states: Vec<u8> = []
+    for i in 0..offsets.count {
+        let data = packet[offsets.starts[i]..offsets.starts[i + 1] - footer_len]
+        let h = headers.items[i]
+        let r = h.reader
+        // Each slice starts fresh. Cb and Cr share one adaptive model when present.
+        for plane in 0..planes {
+            let area = slice_region_fmt(
+                d.size, d.format, d.cols, d.rows,
+                h.x.to_u64(), h.y.to_u64(), h.w.to_u64(), h.h.to_u64(), plane,
+            )
+            let idx = plane_quant_index(d.format, plane, h.luma.to_u64(), h.chroma.to_u64(), h.alpha.to_u64())
+            let .Some(table) = d.tables.get_view(idx) else { fail .Malformed }
+            if !(has_chroma && plane == 2) { reset_states(mut states, table)? }
+            read_plane(mut r, data, table, mut states, area, mut pixels)?
+        }
+        finish_slice(mut r, data)?
+    }
+}
+
+priv fn reset_states(mut states: Vec<u8>, table: Quant) fails { Error } {
+    if table.contexts == 0 || table.contexts > MAX_CONTEXTS { fail .Malformed }
+    let need = STATE_SIZE * table.contexts
+    states.clear()
+    if table.initial.is_empty() {
+        states.resize_u8(need, 128)
+    } else {
+        if table.initial.len() != need { fail .Malformed }
+        states.push_bytes(table.initial.view_of())
+    }
+}
+
+/// Write a single-cell (`1x1`) FFV1 version 3 slice header. The first slice
+/// (`sx == 0 && sy == 0`) carries the frame-level `keyframe` bit (RFC 9043 §4.5).
+priv fn write_slice_header(mut w: RangeWriter, sx: u64, sy: u64, qti_count: u64, keyframe: bool) {
+    if sx == 0 && sy == 0 {
+        let key = 128u8
+        write_bit(mut w, mut key, if keyframe { 1 } else { 0 })
+    }
+    let header: [u8; 32] = [128; 32]
+    write_symbol(mut w, mut header, .Unsigned, sx.to_i32())
+    write_symbol(mut w, mut header, .Unsigned, sy.to_i32())
+    write_symbol(mut w, mut header, .Unsigned, 0) // slice_width - 1
+    write_symbol(mut w, mut header, .Unsigned, 0) // slice_height - 1
+    for _ in 0..qti_count { write_symbol(mut w, mut header, .Unsigned, 0) }
+    write_symbol(mut w, mut header, .Unsigned, 3) // progressive
+    write_symbol(mut w, mut header, .Unsigned, 0) // unknown sample aspect ratio
+    write_symbol(mut w, mut header, .Unsigned, 0)
+}
+
+/// Commit a slice footer (24-bit payload length plus optional error status and
+/// CRC-32) or clear `bytes` on encode failure or overflow past 16 MiB - 1.
+priv fn finish_slice_footer(
+    mut bytes: Vec<u8>, start: u64, crc_enabled: bool, res: Result<u8, Error>,
+) fails { Error } {
+    if res is .Err(err) {
+        bytes.clear()
+        fail err
+    }
+    let length = bytes.len() - start
+    if length > 0xff_ffff {
+        bytes.clear()
+        fail .InvalidSize
+    }
+    bytes.push_u24_be(length.to_u32())
+    if crc_enabled {
+        bytes.push(0)
+        let crc = parity(bytes.view_of()[start..])
+        bytes.push_u32_be(crc)
+    }
+}
+
+priv fn encode_slices_into(
+    size: Size,
+    format: PixelFormat,
+    cols: u64,
+    rows: u64,
+    crc_enabled: bool,
+    q: Quant,
+    pixels: [u8],
+    mut states: Vec<u8>,
+    mut bytes: Vec<u8>,
+) fails { Error } {
+    let planes = fmt_planes(format)
+    let has_chroma = fmt_has_chroma(format)
+    let qti_count = if fmt_has_alpha(format) { 3u64 } else { 2u64 }
+    for sy in 0..rows {
+        for sx in 0..cols {
+            let start = bytes.len()
+            let w = RangeWriter { bytes }
+            let res: Result<u8, Error> = try {
+                write_slice_header(mut w, sx, sy, qti_count, true)
+                for plane in 0..planes {
+                    if !(has_chroma && plane == 2) { reset_states(mut states, q)? }
+                    let area = slice_region_fmt(size, format, cols, rows, sx, sy, 1, 1, plane)
+                    write_plane(mut w, q, mut states, area, pixels)?
+                }
+                finish_range(mut w, .Slice)
+                .Ok(0u8)
+            } catch { err => .Err(err) }
+            bytes = w.bytes
+            finish_slice_footer(mut bytes, start, crc_enabled, res)?
+        }
+    }
+}

@@ -1,0 +1,353 @@
+/// Process-wide once-only libLLVM loading, published-state persistence, lock/poison coordination,
+/// and per-architecture LLVM target registration.
+namespace blood.emit;
+
+/// Minimum LLVM major version accepted by the in-process backend (`LLVMCreateTargetMachineOptions`
+/// was introduced in LLVM 18).
+pub const MIN_LLVM_MAJOR: u32 = 18u32
+
+/// Bit 28 of `RtRoot[ROOT_LIBLLVM_TARGETS]`: latched when a new `dlopen`/`LoadLibraryExW` succeeded
+/// and subsequent verification, binding, or state allocation failed, or when target registration
+/// failed after reserving state (module left pinned and unloaded-safe).
+priv const LIBLLVM_LOAD_POISONED: u32 = 0x1000_0000u32
+/// Bit 29 of `RtRoot[ROOT_LIBLLVM_TARGETS]`: serializes initial `libllvm_load` publication.
+priv const LIBLLVM_LOAD_LOCK: u32 = 0x2000_0000u32
+/// Mask clearing `LIBLLVM_LOAD_LOCK` while preserving poisoned, ready, arch-lock, and target bits.
+priv const LIBLLVM_LOAD_UNLOCK_MASK: u32 = 0xDFFF_FFFFu32
+/// Bit 30 of `RtRoot[ROOT_LIBLLVM_TARGETS]`: set once `ROOT_LIBLLVM_STATE_{LO,HI}` is published.
+priv const LIBLLVM_LOAD_READY: u32 = 0x4000_0000u32
+/// Bit 31 of `RtRoot[ROOT_LIBLLVM_TARGETS]`: serializes LLVM global `TargetRegistry` writes.
+priv const LIBLLVM_ARCH_LOCK: u32 = 0x8000_0000u32
+/// Mask clearing `LIBLLVM_ARCH_LOCK` while preserving load-state and all published target-init bits.
+priv const LIBLLVM_ARCH_UNLOCK_MASK: u32 = 0x7FFF_FFFFu32
+
+/// Diagnostic returned whenever `LIBLLVM_LOAD_POISONED` is set.
+priv const LIBLLVM_POISONED_MSG: str = "a prior libLLVM load failed after opening a module; refusing to load libLLVM in this process"
+/// Byte size of the six `u64` header words in the published loaded-libLLVM record.
+priv const LIBLLVM_STATE_HDR_BYTES: u64 = 48u64
+
+/// Process-wide loaded libLLVM handle and the file identity captured when it was loaded.
+priv struct LibllvmLoadedState {
+    priv handle: u64
+    priv key: LibllvmFileKey
+}
+
+/// LLVM target backend architectures Blood registers in-process before `PoolTasks` fan-out.
+@derive(Copy)
+priv enum LlvmArch { X86, AArch64, WebAssembly }
+
+priv fn libllvm_arch_name(a: LlvmArch) -> str {
+    match a {
+        LlvmArch.X86 => "X86"
+        LlvmArch.AArch64 => "AArch64"
+        LlvmArch.WebAssembly => "WebAssembly"
+    }
+}
+
+priv fn libllvm_arch_bit(a: LlvmArch) -> u32 {
+    match a {
+        LlvmArch.X86 => 1u32
+        LlvmArch.AArch64 => 2u32
+        LlvmArch.WebAssembly => 4u32
+    }
+}
+
+/// Pure target-arch lookup: an explicit triple always decides; only an empty/unrecognized triple
+/// falls back to the host (`PROCESSOR_ARCHITECTURE == "ARM64"` -> `AArch64`, else `X86` on
+/// Windows; `host_cpu` on POSIX).
+priv fn libllvm_arch_for(triple: str, target_os: std.os.Os, win_proc_arch: str, host_cpu: std.os.CpuArch) -> LlvmArch {
+    let parts = triple.split("-")
+    let head: str = if parts.len() > 0u64 { parts[0].clone() } else { "" }
+    if head.starts_with("aarch64") || head.starts_with("arm64") { return LlvmArch.AArch64 }
+    if head.starts_with("x86_64") || head.starts_with("i686") || head.starts_with("i386") { return LlvmArch.X86 }
+    if head.starts_with("wasm32") || head.starts_with("wasm64") { return LlvmArch.WebAssembly }
+    if target_os == std.os.Os.Windows {
+        if std.bytes.eq_ignore_ascii_case(win_proc_arch, 0u64, win_proc_arch.len, "ARM64") { LlvmArch.AArch64 } else { LlvmArch.X86 }
+    } else {
+        match host_cpu {
+            std.os.CpuArch.Aarch64 => LlvmArch.AArch64
+            std.os.CpuArch.X86_64 => LlvmArch.X86
+        }
+    }
+}
+
+/// Effective Windows host arch from `PROCESSOR_ARCHITECTURE` and `PROCESSOR_ARCHITEW6432` so
+/// ARM64 Windows hosts running 32-bit WOW64 shells still report `"ARM64"`.
+priv fn libllvm_effective_win_arch(proc_arch: str, proc_arch_w6432: str) -> str {
+    let pa = proc_arch.trim()
+    if std.bytes.eq_ignore_ascii_case(pa, 0u64, pa.len, "ARM64") {
+        return pa
+    }
+    let w64 = proc_arch_w6432.trim()
+    if std.bytes.eq_ignore_ascii_case(w64, 0u64, w64.len, "ARM64") {
+        return w64
+    }
+    pa
+}
+
+priv fn libllvm_arch(triple: str) -> LlvmArch {
+    if std.os.target() == std.os.Os.Windows {
+        let win_arch: str = provide { std.sys.SystemEnv } {
+            let pa = std.sys.Env.var("PROCESSOR_ARCHITECTURE") ?? ""
+            let pa_trim = pa.trim()
+            if std.bytes.eq_ignore_ascii_case(pa_trim, 0u64, pa_trim.len, "ARM64") {
+                pa_trim
+            } else {
+                let w64 = std.sys.Env.var("PROCESSOR_ARCHITEW6432") ?? ""
+                libllvm_effective_win_arch(pa, w64)
+            }
+        }
+        libllvm_arch_for(triple, std.os.Os.Windows, win_arch, std.os.CpuArch.X86_64)
+    } else {
+        libllvm_arch_for(triple, std.os.target(), "", std.os.host_cpu())
+    }
+}
+
+/// Allocates a process-lifetime native record holding the loaded module handle and captured file
+/// identity (`[handle, has_id, dev, low, high, path_len, utf8...]`), or `0` on allocation failure.
+priv fn libllvm_alloc_loaded_state(handle: u64, key: LibllvmFileKey) -> u64 {
+    let n = key.canonical.len
+    if handle == 0u64 || n > std.u64.MAX - LIBLLVM_STATE_HDR_BYTES { return 0u64 }
+    let cell = std.rt.cell_alloc_native(LIBLLVM_STATE_HDR_BYTES + n, 8u64)
+    if cell == 0u64 { return 0u64 }
+    let (has_id, dev, low, high): (u64, u64, u64, u64) = match key.id {
+        Option.Some(fid) => (1u64, fid.dev, fid.low, fid.high)
+        Option.None => (0u64, 0u64, 0u64, 0u64)
+    }
+    std.rt.atomic_store_at<u64>(cell, handle, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(cell + 8u64, has_id, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(cell + 16u64, dev, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(cell + 24u64, low, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(cell + 32u64, high, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(cell + 40u64, n, std.sync.Ordering.Relaxed)
+    for i in 0u64..n {
+        std.rt.cell_store_at<u8>(cell + LIBLLVM_STATE_HDR_BYTES + i, key.canonical.byte(i))
+    }
+    cell
+}
+
+/// Writes `cell`'s 64-bit address across `ROOT_LIBLLVM_STATE_{LO,HI}` before the caller publishes
+/// `LIBLLVM_LOAD_READY` with `Release` ordering.
+priv fn libllvm_store_loaded_state_ptr(cell: u64) {
+    std.rt.atomic_store_at<u32>(std.rt.root_at(std.rt.ROOT_LIBLLVM_STATE_LO), (cell & 0xFFFF_FFFFu64).to_u32(), std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u32>(std.rt.root_at(std.rt.ROOT_LIBLLVM_STATE_HI), (cell >> 32u64).to_u32(), std.sync.Ordering.Relaxed)
+}
+
+/// Reads the published loaded-libLLVM record after the caller has observed `LIBLLVM_LOAD_READY` with
+/// `Acquire` ordering.
+priv fn libllvm_read_loaded_state() -> Option<LibllvmLoadedState> {
+    let lo = std.rt.atomic_load_at<u32>(std.rt.root_at(std.rt.ROOT_LIBLLVM_STATE_LO), std.sync.Ordering.Relaxed).to_u64()
+    let hi = std.rt.atomic_load_at<u32>(std.rt.root_at(std.rt.ROOT_LIBLLVM_STATE_HI), std.sync.Ordering.Relaxed).to_u64()
+    let cell = lo | (hi << 32u64)
+    if cell == 0u64 { return Option.None }
+    let handle = std.rt.atomic_load_at<u64>(cell, std.sync.Ordering.Relaxed)
+    if handle == 0u64 { return Option.None }
+    let has_id = std.rt.atomic_load_at<u64>(cell + 8u64, std.sync.Ordering.Relaxed)
+    let id: Option<std.sys.FileId> = if has_id != 0u64 {
+        Option.Some(std.sys.FileId {
+            dev: std.rt.atomic_load_at<u64>(cell + 16u64, std.sync.Ordering.Relaxed),
+            low: std.rt.atomic_load_at<u64>(cell + 24u64, std.sync.Ordering.Relaxed),
+            high: std.rt.atomic_load_at<u64>(cell + 32u64, std.sync.Ordering.Relaxed),
+        })
+    } else {
+        Option.None
+    }
+    let n = std.rt.atomic_load_at<u64>(cell + 40u64, std.sync.Ordering.Relaxed)
+    let canonical = if n == 0u64 { "" } else { std.rt.str_copy_bytes(cell + LIBLLVM_STATE_HDR_BYTES, n, 0u64) }
+    Option.Some(LibllvmLoadedState { handle, key: LibllvmFileKey { id, canonical } })
+}
+
+/// Reuses the previously recorded module-specific handle only when `path`'s current file identity
+/// still matches the identity captured at load time; fails closed on replacement, retargeted
+/// symlinks, or distinct libraries.
+priv fn libllvm_reuse_recorded(path: str) -> Llvm needs { std.os.Libc } fails { LlvmFault } {
+    let Option.Some(rec) = libllvm_read_loaded_state() else {
+        fail LlvmFault { msg: "an already-loaded libLLVM with unknown state is present; refusing to load $path" }
+    }
+    let Option.Some(req) = libllvm_capture_file_key(path) else {
+        fail LlvmFault { msg: "libLLVM at ${rec.key.canonical} is already loaded; refusing to load $path" }
+    }
+    if !libllvm_file_key_matches(rec.key, req) {
+        fail LlvmFault { msg: "libLLVM at ${rec.key.canonical} is already loaded; refusing to load $path" }
+    }
+    provide { LlvmC } { libllvm_bind_handle(rec.handle, path)? }
+}
+
+/// Clears the lock bit(s) excluded by `unlock_mask` in `slot`, ORs in `publish_bit` with Release
+/// ordering (preserving all other state/target bits), and wakes waiters.
+priv fn libllvm_unlock_root_bit(slot: u64, unlock_mask: u32, publish_bit: u32) {
+    loop {
+        let cur = std.rt.atomic_load_at<u32>(slot, std.sync.Ordering.Acquire)
+        let next = (cur & unlock_mask) | publish_bit
+        let (_, won): (u32, bool) = std.rt.atomic_cas_at<u32>(
+            slot,
+            cur,
+            next,
+            std.sync.Ordering.Release,
+            std.sync.Ordering.Relaxed,
+        )
+        if won { break }
+        continue
+    }
+    std.rt.wake_all_u32(slot)
+}
+
+/// libLLVM opened dynamically (`dlopen` on POSIX, `LoadLibraryExW` on Windows), checked to be
+/// LLVM `>= 18` with this host's target table registered. Non-`shareable` loader services statically
+/// forbid calling `libllvm_load` inside `PoolTasks` workers.
+///
+/// Process-global identity contract:
+/// - **Prior `libllvm_load` calls:** the first successful load records its owned, module-specific
+///   handle and captured file identity in `RtRoot[ROOT_LIBLLVM_STATE_{LO,HI}]` (gated by bits 28–30
+///   of `ROOT_LIBLLVM_TARGETS`). Later calls always check the requested file's current identity
+///   against that record and bind every symbol through the recorded handle (never `RTLD_DEFAULT`),
+///   catching distinct files, replaced files, retargeted symlinks, and arbitrary Windows basenames.
+/// - **Externally pre-loaded images (before the first call):** detected when exported in POSIX
+///   global scope (`RTLD_GLOBAL` via `RTLD_DEFAULT`) or loaded on Windows as `"LLVM-C.dll"`, `path`,
+///   or its canonical path (acquiring an owned ref via `GetModuleHandleExA`/`GetModuleHandleExW`).
+///   Linux verifies mapped-inode identity through a `link_map`-free `/proc/self/fd` `RTLD_NOLOAD`
+///   slot (failing closed if `/proc/self/fd` is unavailable) and confirms the handle's own
+///   `link_map::l_addr` via `dlinfo(RTLD_DI_LINKMAP)` matches `dladdr(LLVMGetVersion).dli_fbase`
+///   so transitive `DT_NEEDED` wrappers are rejected; macOS verifies canonical-path `RTLD_NOLOAD`,
+///   equal `LLVMGetVersion` address, and `dladdr` path identity; Windows verifies
+///   `GetModuleFileNameW` path identity. External `RTLD_LOCAL` libraries and unrelated
+///   custom-basename Windows DLLs loaded outside `libllvm_load` cannot be enumerated without
+///   OS-level loader hooks and are outside this external-preload guarantee.
+/// - **Failure & poisoning:** host target registration runs only after state-record allocation
+///   succeeds (still under `LIBLLVM_LOAD_LOCK`), so pre-open failures, external-preload mismatches,
+///   and external-preload allocation failures release any acquired probe reference with zero
+///   target-init bits published and leave `LIBLLVM_LOAD_POISONED` clear. If a fresh
+///   `dlopen`/`LoadLibraryExW` succeeds and verification, binding, or state-record allocation then
+///   fails — or if target registration fails after allocation (in which case the state cell is
+///   freed and the handle stays pinned) — the module is not unloaded and `LIBLLVM_LOAD_POISONED`
+///   (bit 28) is latched so subsequent `libllvm_load` calls fail closed immediately.
+pub fn libllvm_load() -> Llvm needs { std.os.Libc } fails { LlvmFault } {
+    let slot = std.rt.root_at(std.rt.ROOT_LIBLLVM_TARGETS)
+    let entry_bits = std.rt.atomic_load_at<u32>(slot, std.sync.Ordering.Acquire)
+    if (entry_bits & LIBLLVM_LOAD_POISONED) != 0u32 {
+        fail LlvmFault { msg: LIBLLVM_POISONED_MSG }
+    }
+    let located = match libllvm_locate() {
+        Option.Some(value) => value
+        Option.None => {
+            if std.os.target() == std.os.Os.Windows {
+                let probed: Option<Vec<str>> = Option.Some([])
+                let _ = libllvm_locate_win_with(mut probed)
+                let paths: Vec<str> = match probed {
+                    Option.Some(value) => value
+                    Option.None => []
+                }
+                fail LlvmFault { msg: libllvm_win_not_found_msg(paths) }
+            }
+            fail LlvmFault { msg: "libLLVM >= $MIN_LLVM_MAJOR not found ($$BLOOD_LIBLLVM, $$BLOOD_LLVM_DLL, or the usual paths)" }
+        }
+    }
+    let path = located.path
+    if (entry_bits & LIBLLVM_LOAD_READY) != 0u32 {
+        return libllvm_reuse_recorded(path)?
+    }
+    loop (spins: u64 = 0u64) {
+        let cur = std.rt.atomic_load_at<u32>(slot, std.sync.Ordering.Acquire)
+        if (cur & LIBLLVM_LOAD_POISONED) != 0u32 {
+            fail LlvmFault { msg: LIBLLVM_POISONED_MSG }
+        }
+        if (cur & LIBLLVM_LOAD_READY) != 0u32 {
+            return libllvm_reuse_recorded(path)?
+        }
+        if (cur & LIBLLVM_LOAD_LOCK) != 0u32 {
+            continue(std.rt.once_spin_or_park(slot, cur, spins))
+        }
+        let (_, won): (u32, bool) = std.rt.atomic_cas_at<u32>(
+            slot,
+            cur,
+            cur | LIBLLVM_LOAD_LOCK,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
+        if won { break }
+        continue(spins)
+    }
+    let attempt = if std.os.target() == std.os.Os.Windows {
+        libllvm_win_open_first(path)
+    } else {
+        libllvm_posix_open_first(path)
+    }
+    match attempt {
+        .Opened { llvm, handle, key, newly_loaded } => {
+            let cell = libllvm_alloc_loaded_state(handle, key)
+            if cell == 0u64 {
+                if newly_loaded {
+                    libllvm_unlock_root_bit(slot, LIBLLVM_LOAD_UNLOCK_MASK, LIBLLVM_LOAD_POISONED)
+                } else {
+                    libllvm_release_module_handle(handle)
+                    libllvm_unlock_root_bit(slot, LIBLLVM_LOAD_UNLOCK_MASK, 0u32)
+                }
+                fail LlvmFault { msg: "failed to allocate libLLVM state record" }
+            }
+            match (try libllvm_ensure_target(llvm, "")) {
+                .Ok(_) => {
+                    libllvm_store_loaded_state_ptr(cell)
+                    libllvm_unlock_root_bit(slot, LIBLLVM_LOAD_UNLOCK_MASK, LIBLLVM_LOAD_READY)
+                    llvm
+                }
+                .Err(err) => {
+                    std.rt.cell_free_native(cell)
+                    libllvm_unlock_root_bit(slot, LIBLLVM_LOAD_UNLOCK_MASK, LIBLLVM_LOAD_POISONED)
+                    fail err
+                }
+            }
+        }
+        .FailedClean { err } => {
+            libllvm_unlock_root_bit(slot, LIBLLVM_LOAD_UNLOCK_MASK, 0u32)
+            fail err
+        }
+        .FailedPoisoned { err } => {
+            libllvm_unlock_root_bit(slot, LIBLLVM_LOAD_UNLOCK_MASK, LIBLLVM_LOAD_POISONED)
+            fail err
+        }
+    }
+}
+
+/// Registers all five LLVM target entry points (`TargetInfo`, `Target`, `TargetMC`, `AsmPrinter`,
+/// `AsmParser`) for `triple`'s architecture once per process, tracked by an atomic bitmask + init
+/// lock in `RtRoot[ROOT_LIBLLVM_TARGETS]`. Unlike probing `TargetHasTargetMachine`/`TargetHasAsmBackend`
+/// (which cannot observe whether `AsmPrinter`/`AsmParser` ran), the bit is published with Release
+/// ordering only after all five initializers succeed, guaranteeing every `PoolTasks` worker sees a
+/// complete target table before fan-out. Calls non-`shareable` `libllvm_sym`, statically forbidding
+/// registration inside `PoolTasks` workers.
+priv fn libllvm_ensure_target(l: Llvm, triple: str) fails { LlvmFault } {
+    let arch = libllvm_arch(triple)
+    let bit = libllvm_arch_bit(arch)
+    let slot = std.rt.root_at(std.rt.ROOT_LIBLLVM_TARGETS)
+    if (std.rt.atomic_load_at<u32>(slot, std.sync.Ordering.Acquire) & bit) != 0u32 { return }
+    loop (spins: u64 = 0u64) {
+        let cur = std.rt.atomic_load_at<u32>(slot, std.sync.Ordering.Acquire)
+        if (cur & bit) != 0u32 { return }
+        if (cur & LIBLLVM_ARCH_LOCK) != 0u32 {
+            continue(std.rt.once_spin_or_park(slot, cur, spins))
+        }
+        let (_, won): (u32, bool) = std.rt.atomic_cas_at<u32>(
+            slot,
+            cur,
+            cur | LIBLLVM_ARCH_LOCK,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
+        if won { break }
+        continue(spins)
+    }
+    let arch_name = libllvm_arch_name(arch)
+    let fault: Option<LlvmFault> = provide { LlvmC } {
+        try {
+            for part in ["TargetInfo", "Target", "TargetMC", "AsmPrinter", "AsmParser"] {
+                LlvmC.v0(libllvm_sym(l.lib, "Initialize$arch_name$part")?)
+            }
+            Option.None
+        } catch {
+            err => Option.Some(err)
+        }
+    }
+    let publish_bit: u32 = if fault is Option.None { bit } else { 0u32 }
+    libllvm_unlock_root_bit(slot, LIBLLVM_ARCH_UNLOCK_MASK, publish_bit)
+    if fault is Option.Some(err) { fail err }
+}

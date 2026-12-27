@@ -1,0 +1,299 @@
+namespace diff
+
+/// Text decoration is applied as lines are emitted, before their newline.
+/// A marker that follows an unterminated line is never part of that line.
+@derive(Copy)
+pub struct Presentation {
+    pub color: bool = false
+    pub expand_tabs: bool = false
+    pub initial_tab: bool = false
+    pub suppress_blank_empty: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Ink { Plain, Header, Range, Removed, Added }
+
+@inline
+pub fn start_ink(mut out: std.bytes.Bytes, ink: Ink) {
+    match ink {
+        .Plain => (),
+        .Header => out.push_str("\x1b[1m"),
+        .Range => out.push_str("\x1b[36m"),
+        .Removed => out.push_str("\x1b[31m"),
+        .Added => out.push_str("\x1b[32m"),
+    }
+}
+
+@inline
+pub fn end_ink(mut out: std.bytes.Bytes, ink: Ink) {
+    if ink != .Plain { out.push_str("\x1b[0m") }
+}
+
+/// Append `label` using GNU diffutils C-locale quoting so embedded line breaks stay on one line.
+@cold
+priv fn push_quoted_label(mut out: std.bytes.Bytes, label: [u8]) {
+    out.push_byte('"')
+    for c in label {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            7 => out.push_str("\\a"),
+            8 => out.push_str("\\b"),
+            11 => out.push_str("\\v"),
+            12 => out.push_str("\\f"),
+            '"' | '\\' => { out.push_byte('\\'); out.push_byte(c) },
+            _ => {
+                if c < ' ' || c >= 127 {
+                    out.push_byte('\\')
+                    out.push_byte('0' + (c >> 6))
+                    out.push_byte('0' + ((c >> 3) & 7))
+                    out.push_byte('0' + (c & 7))
+                } else {
+                    out.push_byte(c)
+                }
+            },
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Append one patch header line (`prefix`, `label`, and `\n`), C-quoting `label` when it contains
+/// `\n` or `\r` so a label cannot inject a second header or hunk line.
+pub fn push_title(mut out: std.bytes.Bytes, prefix: str, label: [u8], color: bool) {
+    if color { start_ink(mut out, .Header) }
+    out.push_str(prefix)
+    if std.bytes.find_any2(label, '\n', '\r') is .None {
+        out.push_bytes(label)
+    } else {
+        push_quoted_label(mut out, label)
+    }
+    if color { end_ink(mut out, .Header) }
+    out.push_byte('\n')
+}
+
+/// A resumable run of original lines. `offset` counts input bytes in the
+/// current line, so a single enormous line can cross many output buffers
+/// without repeating its prefix, color, or end-of-file marker.
+@derive(Copy)
+pub struct Rows {
+    priv done: u64 = 0
+    priv offset: u64 = 0
+    priv column: u64 = 0
+}
+
+/// Returns a fresh `Rows` cursor at the start of a line run.
+pub fn Rows.new() -> Rows { Rows {} }
+
+priv fn lead(mut out: std.bytes.Bytes, prefix: str, p: Presentation) {
+    if prefix.len() == 0 { return }
+    if p.initial_tab {
+        if prefix.len() > 1 || prefix.byte(0) != ' ' { out.push_byte(prefix.byte(0)) }
+        out.push_byte('\t')
+    } else {
+        out.push_str(prefix)
+    }
+}
+
+@cold
+priv fn expand(mut w: Rows, mut out: std.bytes.Bytes, line: [u8], prefix: str, p: Presentation, limit: u64) {
+    let start = w.offset
+    while w.offset < line.len && (w.offset == start || out.len() < limit) {
+        let ch = line[w.offset]
+        w.offset += 1
+        match ch {
+            '\t' => {
+                let n = 8 - w.column % 8
+                for _ in 0..n { out.push_byte(' ') }
+                w.column += n
+            },
+            '\r' => {
+                out.push_byte(ch)
+                w.column = 0
+                // Normal and context repeat the two-byte leader on overprint.
+                if w.offset < line.len && prefix.len() > 1 { lead(mut out, prefix, p) }
+            },
+            8 => if w.column > 0 { out.push_byte(ch); w.column -= 1 },
+            _ => {
+                out.push_byte(ch)
+                if ch >= ' ' && ch < 127 { w.column += 1 }
+            },
+        }
+    }
+}
+
+/// Inline copy into a `SpareWriter` that keeps 1..64-byte lines inline via two `<= 32`-byte
+/// `push_bytes` calls instead of hitting `@cold` `spare_push_bytes_slow` for 33..=64-byte lines.
+@inline(always)
+@overflow(wrap)
+priv fn spare_push_bytes_fast(mut sw: std.bytes.SpareWriter, src: [u8]) {
+    let n = src.len
+    if n <= 32 {
+        sw.push_bytes(src)
+    } else if n <= 64 {
+        sw.push_bytes(src[0..32])
+        sw.push_bytes(src[32..n])
+    } else {
+        sw.push_bytes(src)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rows_push_spare(mut sw: std.bytes.SpareWriter, budget: u64, d: [u8], starts: [u64],
+                        start_i: u64, fast_to: u64, base_off: u64, p0: u8, p1: u8, plen: u64) -> u64 {
+    let prev = base_off
+    let used: u64 = 0
+    let i = start_i
+    while i < fast_to {
+        let cur = starts[i + 1]
+        let ln = cur - prev
+        if cur <= prev || d[cur - 1] != '\n' || ln + plen > budget - used { break }
+        sw.push(p0)
+        if plen == 2 { sw.push(p1) }
+        spare_push_bytes_fast(mut sw, d[prev..cur])
+        used += ln + plen
+        prev = cur
+        i += 1
+    }
+    i - start_i
+}
+
+@inline(always)
+priv fn rows_push_fast(mut out: std.bytes.Bytes, fast_need: u64, d: [u8], starts: [u64],
+                       start_i: u64, fast_to: u64, base_off: u64, p0: u8, p1: u8, plen: u64) -> u64 {
+    let wrote: u64 = 0
+    let _ = out.write_spare(fast_need, |mut sw: std.bytes.SpareWriter| -> () {
+        wrote = rows_push_spare(mut sw, fast_need, d, starts, start_i, fast_to, base_off, p0, p1, plen)
+    })
+    wrote
+}
+/// Append lines [from, to). Drain `out` and resume on false. `limit` is a
+/// soft byte cap: a prefix, tab stop or EOF marker may cross the boundary.
+/// An empty prefix copies script data, without adding newlines or markers.
+@overflow(wrap)
+pub fn Rows.push(mut w: Rows, mut out: std.bytes.Bytes, d: [u8], starts: [u64], from: u64, to: u64,
+                 prefix: str, ink: Ink, p: Presentation, limit: u64) -> bool {
+    let cap = std.num.max(1u64, limit)
+    let shade = if p.color { ink } else { Ink.Plain }
+    let simple = !p.expand_tabs && !p.initial_tab && !p.suppress_blank_empty
+    let plain = simple && shade == .Plain
+    let plen = prefix.len()
+    let one_byte = plen == 1
+    let p0: u8 = if plen >= 1 { prefix.byte(0) } else { 0u8 }
+    let p1: u8 = if plen == 2 { prefix.byte(1) } else { 0u8 }
+    if plain && (plen == 1 || plen == 2) && w.offset == 0 && from + w.done + 1 < to && out.len() < cap && to < starts.len {
+        let start_i = from + w.done
+        let base_off = starts[start_i]
+        let end_off = starts[to]
+        let room = cap - out.len()
+        if end_off > base_off && end_off <= d.len {
+            let fast_to = if d[end_off - 1] == '\n' { to } else { to - 1 }
+            if fast_to > start_i + 1 {
+                let fast_end = starts[fast_to]
+                let prefix_bytes = (fast_to - start_i) * plen
+                let total_bytes = fast_end - base_off
+                let fast_need = if prefix_bytes <= room && total_bytes <= room - prefix_bytes {
+                    prefix_bytes + total_bytes
+                } else {
+                    room
+                }
+                let wrote = rows_push_fast(mut out, fast_need, d, starts, start_i, fast_to, base_off, p0, p1, plen)
+                if wrote > 0 {
+                    w.done += wrote
+                    if from + w.done >= to { return true }
+                    if from + w.done < fast_to { return false }
+                }
+            }
+        }
+    }
+    while from + w.done < to {
+        if out.len() >= cap { return false }
+        let i = from + w.done
+        let lo = starts[i]
+        let hi = starts[i + 1]
+        let complete = d[hi - 1] == '\n'
+        if plain && complete && w.offset == 0 && hi - lo <= cap - out.len() {
+            if one_byte { out.push_byte(p0) } else { out.push_str(prefix) }
+            out.push_bytes(d[lo..hi])
+            w.done += 1
+            continue
+        }
+        let end = if complete { hi - 1 } else { hi }
+        if w.offset == 0 {
+            start_ink(mut out, shade)
+            if p.suppress_blank_empty && end == lo && prefix.len() > 0 {
+                if prefix.byte(0) != ' ' { out.push_byte(prefix.byte(0)) }
+            } else {
+                lead(mut out, prefix, p)
+            }
+        }
+        if p.expand_tabs {
+            expand(mut w, mut out, d[lo..end], prefix, p, cap)
+        } else {
+            // Always consume at least one byte after writing a prefix.
+            let room = if out.len() < cap { cap - out.len() } else { 1 }
+            let n = std.num.min(end - lo - w.offset, room)
+            out.push_bytes(d[lo + w.offset..lo + w.offset + n])
+            w.offset += n
+        }
+        if w.offset < end - lo { return false }
+        end_ink(mut out, shade)
+        if complete { out.push_byte('\n') }
+        else if prefix.len() > 0 { out.push_str("\n\\ No newline at end of file\n") }
+        w.offset = 0
+        w.column = 0
+        w.done += 1
+    }
+    true
+}
+
+/// Ranges in the patch are one-based except at a pure insertion/deletion:
+/// an empty side names the line immediately *before* the change.
+priv fn push_count(mut out: std.bytes.Bytes, start: u64, count: u64) {
+    out.push_u64(if count == 0 { start } else { start + 1 })
+    if count != 1 {
+        out.push_byte(',')
+        out.push_u64(count)
+    }
+}
+
+/// One unified hunk. Step zero emits the header, then each step consumes
+/// one edit or its clipped context. No caller has to collect whole hunks.
+@derive(Copy)
+pub struct Unified {
+    priv step: u64 = 0
+    priv rows: Rows = Rows {}
+}
+
+/// Returns a fresh `Unified` hunk writer starting at the `@@` header.
+pub fn Unified.new() -> Unified { Unified { step: 0, rows: Rows.new() } }
+
+pub fn Unified.push(mut w: Unified, mut out: std.bytes.Bytes, a: [u8], b: [u8], c: Comparison,
+                    h: Section, base: u64, p: Presentation, limit: u64) -> bool {
+    if w.step == 0 {
+        if p.color { start_ink(mut out, .Range) }
+        out.push_str("@@ -")
+        push_count(mut out, base + h.a0, h.a1 - h.a0)
+        out.push_str(" +")
+        push_count(mut out, base + h.b0, h.b1 - h.b0)
+        out.push_str(" @@")
+        if p.color { end_ink(mut out, .Range) }
+        out.push_byte('\n')
+        w.step = 1
+    }
+    while w.step <= h.parts() {
+        let e = h.part(c.edits, w.step - 1)
+        let done = if e.op is .Insert {
+            w.rows.push(mut out, b, c.right, e.b_start, e.b_start + e.b_len, "+", .Added, p, limit)
+        } else {
+            let prefix: str = if e.op is .Equal { " " } else { "-" }
+            let ink = if e.op is .Equal { Ink.Plain } else { Ink.Removed }
+            w.rows.push(mut out, a, c.left, e.a_start, e.a_start + e.a_len, prefix, ink, p, limit)
+        }
+        if !done { return false }
+        w.step += 1
+        w.rows = Rows.new()
+    }
+    true
+}

@@ -1,0 +1,576 @@
+/// `unused_pure_result`: flag a statement-position call that silently
+/// discards a non-unit, non-`Never` return value when the callee is known to be pure:
+///
+/// * empty `needs {}` and empty `fails {}` (and concrete impl evidence with empty `op_needs`)
+/// * no `mut` parameter or `mut` call-site convention
+/// * no `@interior_mut` parameter (directly or transitively through structs, enums, refined types,
+///   tuples, arrays, SIMD, `view`, `mut`, `[T]`, `buf<T>`, `std.sync.{Atomic,Mutex,Channel,Sink,Receiver}`,
+///   `std.rt` atomic cells, and `std.sync.Shared<T>` when `T` carries interior mutability)
+/// * not `@intrinsic`, `std.dbg`, or `std.mem.trim_heap` (which perform runtime side effects with
+///   empty `needs {}`)
+/// * not a higher-order callback-taking call (`|..|`, `fn(..)`, `forwards_fails`, or inline block
+///   parameters) and not an indirect call through a closure/local (`Callee.Local`)
+///
+/// Explicit discards (`let _ = f()`) are allowed. Unresolved signatures, `Infer`, service ops,
+/// sibling `Callee.Member` calls, generic trait bounds (`Evidence.Bound`), uninstantiated caller
+/// type parameters, depth overflows, and type-walk budget exhaustion fail closed (stay quiet) to
+/// avoid false positives.
+namespace blood.lint;
+
+priv const UPR_TYPE_DEPTH: u64 = 32u64
+priv const UPR_TYPE_BUDGET: u64 = 512u64
+priv const UPR_CALLABLE_DEPTH: u32 = 16u32
+priv const UPR_EVIDENCE_DEPTH: u32 = 32u32
+
+@derive(Eq, std.Hash, Copy)
+priv struct UprVisit { priv row: u32, priv variant: u32, priv mask: u64 }
+
+/// Shared traversal state for `upr_ty_has_interior_mut`: active ancestor `stack`, memoized `clean`
+/// nominals proven free of `@interior_mut` with no unresolved dependency on an active ancestor,
+/// remaining `upr_ty_walk` node `budget`, lowest `stack` index hit in the current subtree
+/// (`std.u64.MAX` when none), and whether `budget` or `UPR_TYPE_DEPTH` was exhausted (kept
+/// distinct from a real `@interior_mut` hit so phantom generics cannot ignore exhaustion or cache
+/// an incomplete traversal in `clean`).
+priv struct UprWalk { priv stack: Vec<UprVisit>, priv clean: Set<UprVisit>, priv budget: u64, priv low: u64, priv exhausted: bool }
+
+priv fn upr_stack_index(stack: Vec<UprVisit>, row: u32, variant: u32, mask: u64) -> Option<u64> {
+    for i in 0..stack.len() {
+        let v = stack[i]
+        if v.row == row && v.mask == mask && (v.variant == std.u32.MAX || v.variant == variant) {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+priv fn upr_walk_new(budget: u64) -> UprWalk {
+    UprWalk { stack: [], clean: Set.new<UprVisit>(), budget, low: std.u64.MAX, exhausted: false }
+}
+
+/// Whether `ty` is `()`, empty `()`, `Never`, `Infer`, or out of bounds.
+priv fn upr_ty_is_unit_or_never(types: blood.Types, ty: blood.TyId) -> bool {
+    let idx = blood.Ordinal.index(ty)
+    if idx >= types.nodes.len() { return true }
+    match types.nodes[idx] {
+        blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Infer => true
+        blood.TyNode.Tuple { items } => items.len() == 0u64
+        _ => false
+    }
+}
+
+/// Whether `ty` is or wraps a closure or function-pointer type (matching `requires.blood`).
+priv fn upr_ty_is_callable(types: blood.Types, ty: blood.TyId, depth: u32) -> bool {
+    if depth >= UPR_CALLABLE_DEPTH { return true }
+    let idx = blood.Ordinal.index(ty)
+    if idx >= types.nodes.len() { return true }
+    match types.nodes[idx] {
+        blood.TyNode.Closure | blood.TyNode.Fn | blood.TyNode.Infer => true
+        blood.TyNode.View { elem } | blood.TyNode.Mut { elem } | blood.TyNode.Slice { elem }
+        | blood.TyNode.Array { elem, .. } | blood.TyNode.Buf { elem } => upr_ty_is_callable(types, elem, depth + 1u32)
+        blood.TyNode.Tuple { items } | blood.TyNode.Named { args: items, .. } => {
+            for t in items {
+                if upr_ty_is_callable(types, t, depth + 1u32) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Whether `ty` (in `types` when `home == std.u32.MAX`, else in `env.sigs[home].types`) may
+/// transitively hold `@interior_mut` storage. When `check_mask` is `true`, `TyNode.Param` reads
+/// `arg_mask` (used for instantiated callee signatures, including `Callee.SelfRef`, and nominal
+/// bodies); when `false`, any `TyNode.Param` is an uninstantiated caller parameter and fails
+/// closed (`true`). Resets per-query fields on `walk` while retaining its `clean` memo and `stack`
+/// capacity across queries against the same `env`. Fails closed (`true`) on missing rows, cycles
+/// past `UPR_TYPE_DEPTH`, walks exhausting `UPR_TYPE_BUDGET`, and `Infer`.
+priv fn upr_ty_has_interior_mut(
+    types: blood.Types,
+    env: blood.Sigs,
+    home: u32,
+    check_mask: bool,
+    arg_mask: u64,
+    ty: blood.TyId,
+    mut walk: UprWalk,
+) -> bool {
+    walk.stack.truncate(0u64)
+    walk.budget = UPR_TYPE_BUDGET
+    walk.low = std.u64.MAX
+    walk.exhausted = false
+    let res = upr_ty_walk(types, env, home, check_mask, arg_mask, ty, mut walk, 0u64)
+    res || walk.exhausted
+}
+
+priv fn upr_ty_walk(
+    types: blood.Types,
+    env: blood.Sigs,
+    home: u32,
+    check_mask: bool,
+    arg_mask: u64,
+    ty: blood.TyId,
+    mut walk: UprWalk,
+    depth: u64,
+) -> bool {
+    if walk.exhausted { return true }
+    if depth >= UPR_TYPE_DEPTH || walk.budget == 0u64 {
+        walk.exhausted = true
+        return true
+    }
+    walk.budget = walk.budget - 1u64
+    let ti = blood.Ordinal.index(ty)
+    if home == std.u32.MAX {
+        if ti >= types.nodes.len() { return true }
+        upr_ty_walk_node(types, env, home, check_mask, arg_mask, types.nodes[ti], mut walk, depth)
+    } else {
+        let r = home.to_u64()
+        if r >= env.sig_count() { return true }
+        let sig = env.sig_view(r)
+        if ti >= sig.types.nodes.len() { return true }
+        upr_ty_walk_node(types, env, home, check_mask, arg_mask, sig.types.nodes[ti], mut walk, depth)
+    }
+}
+
+priv fn upr_ty_walk_node(
+    types: blood.Types,
+    env: blood.Sigs,
+    home: u32,
+    check_mask: bool,
+    arg_mask: u64,
+    node: blood.TyNode,
+    mut walk: UprWalk,
+    depth: u64,
+) -> bool {
+    if walk.exhausted { return true }
+    match node {
+        blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool
+        | blood.TyNode.Int | blood.TyNode.Float | blood.TyNode.Str
+        | blood.TyNode.Fn | blood.TyNode.Closure => false
+        blood.TyNode.Infer => true
+        blood.TyNode.Param { index } => {
+            if !check_mask { true }
+            else if index.to_u64() < 64u64 { ((arg_mask >> index.to_u64()) & 1u64) != 0u64 }
+            else { true }
+        }
+        blood.TyNode.View { elem } | blood.TyNode.Mut { elem } | blood.TyNode.Slice { elem }
+        | blood.TyNode.Buf { elem } | blood.TyNode.Array { elem, .. } => {
+            upr_ty_walk(types, env, home, check_mask, arg_mask, elem, mut walk, depth + 1u64)
+        }
+        blood.TyNode.Simd { lane, .. } => upr_ty_walk(types, env, home, check_mask, arg_mask, lane, mut walk, depth + 1u64)
+        blood.TyNode.Tuple { items } => {
+            for item in items {
+                if upr_ty_walk(types, env, home, check_mask, arg_mask, item, mut walk, depth + 1u64) { return true }
+            }
+            false
+        }
+        blood.TyNode.Named { slot, args } => {
+            upr_ty_walk_nominal(types, env, home, check_mask, arg_mask, slot, args, std.u32.MAX, mut walk, depth)
+        }
+        blood.TyNode.Variant { slot, variant } => {
+            let empty: Vec<blood.TyId> = []
+            upr_ty_walk_nominal(types, env, home, check_mask, arg_mask, slot, empty, variant, mut walk, depth)
+        }
+    }
+}
+
+priv fn upr_ty_walk_nominal(
+    types: blood.Types,
+    env: blood.Sigs,
+    home: u32,
+    check_mask: bool,
+    arg_mask: u64,
+    slot: blood.SlotPath,
+    args: Vec<blood.TyId>,
+    variant_only: u32,
+    mut walk: UprWalk,
+    depth: u64,
+) -> bool {
+    if walk.exhausted { return true }
+    let Option.Some(row) = blood.row_from(env, home, slot) else { return true }
+    let r = row.to_u64()
+    if r >= env.sig_count() { return true }
+    let sig = env.sig_view(r)
+    let next_mask: u64 = 0u64
+    if variant_only == std.u32.MAX {
+        if args.len() != sig.generics.len() || args.len() > 64u64 { return true }
+        for ai in 0..args.len() {
+            let arg_hit = upr_ty_walk(types, env, home, check_mask, arg_mask, args[ai], mut walk, depth + 1u64)
+            if walk.exhausted { return true }
+            if arg_hit { next_mask = next_mask | (1u64 << ai) }
+        }
+    } else if sig.generics.len() != 0u64 {
+        // `TyNode.Variant` carries no type arguments, so treat every type parameter of a generic
+        // enum as conservatively interior-mutable (payloadless/non-generic variants still walk clean).
+        next_mask = std.u64.MAX
+    }
+    if upr_stack_index(walk.stack, row, variant_only, next_mask) is Option.Some(idx) {
+        if idx < walk.low { walk.low = idx }
+        return false
+    }
+    let key = UprVisit { row, variant: variant_only, mask: next_mask }
+    let all_variants = UprVisit { row, variant: std.u32.MAX, mask: next_mask }
+    if walk.clean.contains(key) || (variant_only != std.u32.MAX && walk.clean.contains(all_variants)) {
+        return false
+    }
+    match sig.node {
+        blood.SigNode.Struct { origin, interior_mut, .. } => {
+            if interior_mut || blood.is_interior_mut_origin(origin) { return true }
+            // `std.sync.Shared<T>` stores an erased `ptr: u64`, so check its type argument directly.
+            if origin == blood.STD_SYNC_SHARED_ORIGIN && next_mask != 0u64 { return true }
+        }
+        blood.SigNode.Enum { .. } | blood.SigNode.Refined { .. } => ()
+        _ => return true
+    }
+    let saved = walk.stack.len()
+    let saved_low = walk.low
+    walk.low = std.u64.MAX
+    walk.stack.push(key)
+    let hit: bool = match sig.node {
+        blood.SigNode.Struct { fields, .. } => {
+            let found = false
+            for f in fields {
+                if upr_ty_walk(types, env, row, true, next_mask, f.ty, mut walk, depth + 1u64) { found = true; break () }
+            }
+            found
+        }
+        blood.SigNode.Enum { variants, .. } => {
+            if variant_only != std.u32.MAX && variant_only.to_u64() >= variants.len() {
+                walk.stack.truncate(saved)
+                walk.low = saved_low
+                return true
+            }
+            let found = false
+            for vi in 0..variants.len() {
+                if variant_only != std.u32.MAX && vi != variant_only.to_u64() { continue }
+                for f in variants[vi].fields {
+                    if upr_ty_walk(types, env, row, true, next_mask, f.ty, mut walk, depth + 1u64) { found = true; break () }
+                }
+                if found { break () }
+            }
+            found
+        }
+        blood.SigNode.Refined { base, .. } => upr_ty_walk(types, env, row, true, next_mask, base, mut walk, depth + 1u64)
+        _ => true
+    }
+    walk.stack.truncate(saved)
+    if !hit && !walk.exhausted && walk.low >= saved {
+        let _ = walk.clean.insert(key)
+        walk.low = saved_low
+    } else if hit || walk.exhausted || saved_low < walk.low {
+        walk.low = saved_low
+    }
+    hit || walk.exhausted
+}
+
+priv fn upr_sig_evidence_is_pure(sig: blood.Sig) -> bool {
+    match sig.node {
+        blood.SigNode.Impl { op_needs, .. } => {
+            for op in op_needs {
+                if op.needs.len() != 0u64 { return false }
+            }
+            true
+        }
+        blood.SigNode.Trait { .. } => true
+        _ => false
+    }
+}
+
+priv fn upr_evidence_is_pure(subject: LintSubject, table: Vec<blood.Evidence>, eid: blood.EvidenceId, depth: u32) -> bool {
+    if depth >= UPR_EVIDENCE_DEPTH { return false }
+    let idx = blood.Ordinal.index(eid)
+    if idx >= table.len() { return false }
+    match table[idx] {
+        blood.Evidence.Bound { .. } => false
+        blood.Evidence.Impl { slot, inner, .. } => {
+            if slot.slots.len() == 0u64 {
+                let Option.Some(own) = subject.sig else { return false }
+                if !upr_sig_evidence_is_pure(own) { return false }
+            } else {
+                let Option.Some(row) = blood.row_at(subject.env, slot) else { return false }
+                let ru = row.to_u64()
+                if ru >= subject.env.sig_count() || !upr_sig_evidence_is_pure(subject.env.sig_view(ru)) { return false }
+            }
+            for child in inner {
+                if !upr_evidence_is_pure(subject, table, child, depth + 1u32) { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn upr_expr_is_closure(def: blood.Def, e: std.meta.Expr, depth: u32) -> bool {
+    if depth >= 16u32 || e.id >= def.exprs.len() { return false }
+    match def.exprs[e.id] {
+        std.meta.ExprNode.Closure { .. } => true
+        std.meta.ExprNode.Move { value } => upr_expr_is_closure(def, value, depth + 1u32)
+        _ => false
+    }
+}
+
+priv fn upr_slot_label(subject: LintSubject, slot: u16) -> str {
+    let raw = perf_env_slot_name(subject, slot)
+    if raw.len != 0u64 { blood.ingest.vis_label(raw) } else { "" }
+}
+
+priv fn upr_check_fn_sig(
+    subject: LintSubject,
+    caller_types: blood.Types,
+    home: u32,
+    sig: blood.Sig,
+    type_args: Vec<blood.TyId>,
+    mut walk: UprWalk,
+) -> bool {
+    let blood.SigNode.Fn { params, ret, needs, fails: errors, intrinsic, inline_uses, forwards_fails, .. } = sig.node else {
+        return false
+    }
+    if intrinsic is Option.Some { return false }
+    if needs.len() != 0u64 || errors.len() != 0u64 || forwards_fails { return false }
+    for u in inline_uses {
+        if !(u is blood.InlineBlockUse.None) { return false }
+    }
+    if upr_ty_is_unit_or_never(sig.types, ret) { return false }
+    if type_args.len() != sig.generics.len() || type_args.len() > 64u64 { return false }
+    let arg_mask: u64 = 0u64
+    for ai in 0..type_args.len() {
+        if upr_ty_has_interior_mut(caller_types, subject.env, std.u32.MAX, false, 0u64, type_args[ai], mut walk) {
+            arg_mask = arg_mask | (1u64 << ai)
+        }
+    }
+    for p in params {
+        if p.binder is blood.Binder.Mut { return false }
+        if upr_ty_is_callable(sig.types, p.ty, 0u32) { return false }
+        if upr_ty_has_interior_mut(sig.types, subject.env, home, true, arg_mask, p.ty, mut walk) { return false }
+    }
+    true
+}
+
+/// Returns the display label of `op` if it is a pure non-unit call whose discarded result should
+/// be reported, or `Option.None` otherwise.
+priv fn upr_pure_call_name(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    sp: u32,
+    op: blood.cfg.Op,
+    mut walk: UprWalk,
+) -> Option<str> {
+    let blood.cfg.Op.Call { dst, callee, args, type_args, evidence, conventions } = op else {
+        return Option<str>.None
+    }
+    let dst_idx = blood.Ordinal.index(dst)
+    if dst_idx >= g.temps.rows.len() || upr_ty_is_unit_or_never(g.types, g.temps.rows[dst_idx]) {
+        return Option<str>.None
+    }
+    for conv in conventions {
+        if conv is blood.Binder.Mut { return Option<str>.None }
+    }
+    if sp.to_u64() < subject.def.exprs.len() {
+        if subject.def.exprs[sp.to_u64()] is std.meta.ExprNode.Call { args: ast_args, .. } {
+            for a in ast_args {
+                if a.convention is std.meta.Convention.Inout || upr_expr_is_closure(subject.def, a.value, 0u32) {
+                    return Option<str>.None
+                }
+            }
+        }
+    }
+    for arg in args {
+        let .Some(aty) = g.arg_ty(arg) else { return .None }
+        if upr_ty_is_callable(g.types, aty, 0u32) { return Option<str>.None }
+        if upr_ty_has_interior_mut(g.types, subject.env, std.u32.MAX, false, 0u64, aty, mut walk) { return Option<str>.None }
+    }
+    for eid in evidence {
+        if !upr_evidence_is_pure(subject, g.evidence, eid, 0u32) { return Option<str>.None }
+    }
+    match callee {
+        blood.Callee.Local { .. } | blood.Callee.Member { .. } => Option<str>.None
+        blood.Callee.SelfRef => {
+            let Option.Some(own) = subject.sig else { return Option<str>.None }
+            if !upr_check_fn_sig(subject, g.types, std.u32.MAX, own, type_args, mut walk) { return Option<str>.None }
+            Option<str>.Some(subject.label())
+        }
+        blood.Callee.Slot { slot } => {
+            let label = upr_slot_label(subject, slot)
+            // `std.dbg` and `std.mem.trim_heap` perform runtime side effects (stderr output and
+            // host allocator trimming) through private runtime externs with empty `needs {}`.
+            if label == "std.dbg" || label == "std.mem.trim_heap" { return .None }
+            let Option.Some(row) = blood.row_at(subject.env, blood.SlotPath { slots: [slot] }) else {
+                return Option<str>.None
+            }
+            let ru = row.to_u64()
+            if ru >= subject.env.sig_count() { return Option<str>.None }
+            if !upr_check_fn_sig(subject, g.types, row, subject.env.sig_view(ru), type_args, mut walk) {
+                return Option<str>.None
+            }
+            Option<str>.Some(label)
+        }
+        blood.Callee.Op { slot, op: op_idx } => {
+            if evidence.len() == 0u64 { return Option<str>.None }
+            let Option.Some(row) = blood.row_at(subject.env, blood.SlotPath { slots: [slot] }) else {
+                return Option<str>.None
+            }
+            let ru = row.to_u64()
+            if ru >= subject.env.sig_count() { return Option<str>.None }
+            let sig = subject.env.sig_view(ru)
+            let blood.SigNode.Trait { ops, .. } = sig.node else { return Option<str>.None }
+            let oi = op_idx.to_u64()
+            if oi >= ops.len() || ops[oi].fails.len() != 0u64 { return Option<str>.None }
+            if upr_ty_is_unit_or_never(sig.types, ops[oi].ret) { return Option<str>.None }
+            for p in ops[oi].params {
+                if p.binder is blood.Binder.Mut { return Option<str>.None }
+                if upr_ty_is_callable(sig.types, p.ty, 0u32) { return Option<str>.None }
+            }
+            let owner = upr_slot_label(subject, slot)
+            let op_name = ops[oi].name.clone()
+            let full = if owner.len != 0u64 { "${owner}.${op_name}" } else { op_name }
+            Option<str>.Some(full)
+        }
+    }
+}
+
+/// Collect pre-seal `ExprId`s of `ExprNode.Call` nodes whose value is discarded by a statement
+/// (`Block.stmts`, `For.each.body`, `Defer`/`Errdefer` action) or flows out of a branch, `??`
+/// fallback, `loop`/`for` `break`, or `race`/`all` arm in a discarded position. `Let` and
+/// `Destructure` initializers (including `let _ = ...`) and `?` operands are not discarded.
+priv fn upr_collect_discarded(
+    def: blood.Def,
+    root: std.meta.Expr,
+    root_ctx: DiscardContext,
+    mut budget: u64,
+    mut kids: Vec<u32>,
+    mut out: Set<u32>,
+) {
+    let en = def.exprs.len()
+    if root.id >= en || root.id > std.u32.MAX.to_u64() { return }
+    let stack: Vec<(u32, DiscardContext)> = [(root.id.to_u32(), root_ctx)]
+    loop {
+        if budget == 0 { break }
+        let (eid, ctx) = stack.pop() ?? break
+        budget -= 1
+        let idx = eid.to_u64()
+        if idx >= en { continue }
+        if ctx.value && def.exprs[idx] is std.meta.ExprNode.Call {
+            let _ = out.insert(eid)
+        }
+        push_discard_children(mut stack, mut kids, def, idx, ctx, DiscardPolicy.PureResult)
+    }
+}
+
+priv fn upr_collect_fn(def: blood.Def, func: blood.DefFn, mut budget: u64, mut kids: Vec<u32>, mut out: Set<u32>) {
+    if func.intrinsic is Option.Some { return }
+    for pre in func.pre { upr_collect_discarded(def, pre, DISCARD_USED, mut budget, mut kids, mut out) }
+    for post in func.post { upr_collect_discarded(def, post, DISCARD_USED, mut budget, mut kids, mut out) }
+    upr_collect_discarded(def, func.body, DISCARD_USED, mut budget, mut kids, mut out)
+}
+
+/// Whether `op` is a synthetic `std.tasks.Tasks` wrapper call (`fork`, `join_raw`, `scope_context`,
+/// `cancel`) stamped with a concurrency arm's pre-seal `ExprId` `sp`, rather than a user call
+/// directly targeting that same `Tasks` service.
+priv fn upr_is_synthetic_tasks_call(env: blood.Sigs, sealed: blood.Def, sp: u32, op: blood.cfg.Op) -> bool {
+    let blood.cfg.Op.Call { callee: blood.Callee.Op { slot, .. }, .. } = op else { return false }
+    let Option.Some(row) = blood.row_at(env, blood.SlotPath { slots: [slot] }) else { return false }
+    let ru = row.to_u64()
+    if ru >= env.sig_count() || !is_std_tasks_service(env.sig_view(ru)) { return false }
+    let si = sp.to_u64()
+    if si >= sealed.exprs.len() { return true }
+    let std.meta.ExprNode.Call { callee, .. } = sealed.exprs[si] else { return true }
+    if callee.id >= sealed.refs.len() { return true }
+    let blood.DefRef.External { slot: ast_slot } = sealed.refs[callee.id] else { return true }
+    match def_slot_env_row_in(sealed, env, ast_slot) {
+        .Some(ast_row) => ast_row != ru
+        .None => ast_slot != slot
+    }
+}
+
+/// Scan `g` backwards so when multiple `Op.Call` ops share one pre-seal span (e.g. a desugared
+/// outer call and an argument helper), only the outermost call is inspected. Synthetic
+/// `std.tasks.Tasks` wrapper calls are skipped before recording `sp` in `seen` so they cannot
+/// shadow the real call inside a `race`, `race_ok`, `all`, or `with_timeout` task closure.
+priv fn upr_scan_cfg(
+    subject: LintSubject,
+    sealed: blood.Def,
+    g: blood.cfg.Cfg,
+    discarded: Set<u32>,
+    depth: u64,
+    mut seen: Set<u32>,
+    mut walk: UprWalk,
+    mut out: LintReport,
+) {
+    if depth >= MAX_LINT_DEPTH { return }
+    let oi: u64 = g.ops.rows.len()
+    while oi > 0u64 {
+        oi = oi - 1u64
+        if !(g.ops.rows[oi] is blood.cfg.Op.Call) { continue }
+        let Option.Some(sp) = perf_op_span(g, oi) else { continue }
+        if !discarded.contains(sp) || seen.contains(sp) { continue }
+        if upr_is_synthetic_tasks_call(subject.env, sealed, sp, g.ops.rows[oi]) { continue }
+        let _ = seen.insert(sp)
+        if upr_pure_call_name(subject, g, sp, g.ops.rows[oi], mut walk) is Option.Some(cname) {
+            let msg = if cname.len != 0u64 {
+                "discarded result of pure call `$cname`"
+            } else {
+                "discarded result of pure call"
+            }
+            flag_finding(mut out, RuleId.UnusedPureResult, subject.def_name, blood.Site.Expr { id: sp },
+                move msg,
+                "use the return value, bind it with `let _ = ...` to discard it intentionally, or allow `unused_pure_result` in blood-lint.json")
+        }
+    }
+    for ci in 0..g.closures.rows.len() {
+        upr_scan_cfg(subject, sealed, g.closures.rows[ci].body, discarded, depth + 1u64, mut seen, mut walk, mut out)
+    }
+}
+
+/// Rule: `UnusedPureResult` — flag statement-position calls discarding a pure, non-unit result.
+pub fn check_unused_pure_result(subject: LintSubject, checked: blood.Checked, mut out: LintReport) {
+    if subject.def.exprs.len() == 0u64 { return }
+    let discarded: Set<u32> = Set.new<u32>()
+    let budget = lint_walk_budget(subject.def.exprs.len(), subject.def.pats.len())
+    let kids: Vec<u32> = []
+    match subject.def.kind {
+        blood.DefKind.Fn { func } => upr_collect_fn(subject.def, func, mut budget, mut kids, mut discarded)
+        blood.DefKind.Test { body, guard, .. } => {
+            upr_collect_discarded(subject.def, body, DISCARD_USED, mut budget, mut kids, mut discarded)
+            if guard is Option.Some(g) {
+                upr_collect_discarded(subject.def, g, DISCARD_USED, mut budget, mut kids, mut discarded)
+            }
+        }
+        blood.DefKind.Const { value, .. } => upr_collect_discarded(subject.def, value, DISCARD_USED, mut budget, mut kids, mut discarded)
+        blood.DefKind.Impl { ops, derive_site, .. } => {
+            if derive_site is Option.Some { return }
+            for op in ops { upr_collect_fn(subject.def, op.func, mut budget, mut kids, mut discarded) }
+        }
+        blood.DefKind.Layer { steps, ops, .. } => {
+            for step in steps {
+                match step {
+                    blood.LayerStep.Let { state } => upr_collect_discarded(subject.def, state.value, DISCARD_USED, mut budget, mut kids, mut discarded)
+                    blood.LayerStep.Cleanup { action, .. } => upr_collect_discarded(subject.def, action, DISCARD_STMT, mut budget, mut kids, mut discarded)
+                }
+            }
+            for op in ops { upr_collect_fn(subject.def, op.func, mut budget, mut kids, mut discarded) }
+        }
+        blood.DefKind.Service { ops, defaults: Option.Some(methods), .. }
+        | blood.DefKind.Trait { ops, defaults: Option.Some(methods), .. } => {
+            for i in 0..ops.len() {
+                if methods.body(i) is Option.Some(body) {
+                    upr_collect_discarded(subject.def, body, DISCARD_USED, mut budget, mut kids, mut discarded)
+                }
+            }
+        }
+        blood.DefKind.Refined { rule, .. } => upr_collect_discarded(subject.def, rule, DISCARD_USED, mut budget, mut kids, mut discarded)
+        _ => ()
+    }
+    if discarded.len() == 0u64 { return }
+    let seen: Set<u32> = Set.new<u32>()
+    let walk = upr_walk_new(UPR_TYPE_BUDGET)
+    if checked.cfg.blocks.rows.len() != 0u64 {
+        upr_scan_cfg(subject, checked.def, checked.cfg, discarded, 0u64, mut seen, mut walk, mut out)
+    }
+    for op in checked.ops {
+        if op.blocks.rows.len() != 0u64 {
+            upr_scan_cfg(subject, checked.def, op, discarded, 0u64, mut seen, mut walk, mut out)
+        }
+    }
+    // `state_finish_steps` clears `step_cfg.blocks` (while keeping `ops`, `uses`, and `closures`),
+    // so scan without gating on `blocks`.
+    if checked.step_cfg is Option.Some(sc) {
+        upr_scan_cfg(subject, checked.def, sc, discarded, 0u64, mut seen, mut walk, mut out)
+    }
+}

@@ -1,0 +1,552 @@
+namespace blood.own;
+
+pub struct LiveResult {
+    holder_stride: u32
+    owner_stride: u32
+    loan_stride: u32
+    holder_entry: Vec<u64>
+    holder_exit: Vec<u64>
+    owner_entry: Vec<u64>
+    owner_exit: Vec<u64>
+    before_op_active: Vec<u64>
+    before_op_reserved: Vec<u64>
+    after_op_active: Vec<u64>
+    term_active: Vec<u64>
+    loan_ends: Vec<Vec<blood.cfg.Point>>
+    owner_drops: Vec<(LeafId, blood.cfg.Point)>
+    /// Where a destructured `linear struct`, or a linear enum of plain bits, is done with
+    /// (`live_shell_ends_with`), by its hidden local. Nothing is freed there and nothing is owed:
+    /// where the shell owns no storage the plan states it as a drop that empties the slot, so
+    /// `verify_bir_own` sees the linear value spent, not left (`OwnRule.LinearAtExit`).
+    shell_ends: Vec<(blood.LocalId, blood.cfg.Point)> = []
+    /// Whole enums dropped where their variant is not known: the enum's own drop glue reads the
+    /// tag, where a payload drop would project a variant unchecked.
+    whole_drops: Vec<(OwnPathId, blood.cfg.Point)> = []
+    /// An enum whose variant is not known would drop while one of its payloads may already be
+    /// moved out (or it has no place to name): neither a payload drop nor its drop glue is right.
+    /// The first point where one would.
+    enum_drop_partial: Option<blood.cfg.Point> = Option<blood.cfg.Point>.None
+}
+
+@inline
+priv fn live_or(mut dst: Vec<u64>, off: u64, src: Vec<u64>, from: u64, w: u64) {
+    for k in 0..w { dst[off + k] = dst[off + k] | src[from + k] }
+}
+priv fn live_save(mut dst: Vec<u64>, off: u64, src: Vec<u64>) {
+    for k in 0..src.len() { dst[off + k] = src[k] }
+}
+/// Sink for reverse liveness transfer: direct bitset updates (`LiveBits`) and per-block
+/// summary accumulation (`LiveGenKill`), matching `((out & ~kill) | gen)`.
+priv trait LiveSink {
+    fn gen(mut s: Self, bit: u64)
+    fn kill(mut s: Self, bit: u64)
+}
+priv struct LiveBits { priv bits: Vec<u64> }
+impl LiveSink for LiveBits {
+    @inline fn gen(mut s: Self, bit: u64) { own_set(mut s.bits, 0, bit) }
+    @inline fn kill(mut s: Self, bit: u64) { own_clear(mut s.bits, 0, bit) }
+}
+priv struct LiveGenKill { priv kill: Vec<u64>, priv gen: Vec<u64> }
+impl LiveSink for LiveGenKill {
+    @inline fn gen(mut s: Self, bit: u64) { own_set(mut s.gen, 0, bit) }
+    @inline fn kill(mut s: Self, bit: u64) { own_set(mut s.kill, 0, bit); own_clear(mut s.gen, 0, bit) }
+}
+priv fn live_path_sub<S: LiveSink>(d: BodyDomains, pi: u64, mut sink: S) {
+    if d.path_view_slot[pi] is .Some(value) {
+        LiveSink.gen(mut sink, blood.Ordinal.index(value))
+    }
+    for ch in d.tree.child_lists[pi] { live_path_sub(d, blood.Ordinal.index(ch), mut sink) }
+}
+/// Kills every view slot at or under `pi` except those marked in `keep` (`loans.param_behind`),
+/// whose stored borrows survive replacing a parameter (`flow_kept_stores`).
+priv fn live_kill_sub<S: LiveSink>(d: BodyDomains, pi: u64, keep: Vec<bool>, mut sink: S) {
+    if d.path_view_slot[pi] is .Some(value) {
+        let b = blood.Ordinal.index(value)
+        if b >= keep.len() || !keep[b] { LiveSink.kill(mut sink, b) }
+    }
+    for ch in d.tree.child_lists[pi] { live_kill_sub(d, blood.Ordinal.index(ch), keep, mut sink) }
+}
+/// Marks every slotted ancestor from `start` up to the root live.
+priv fn live_gen_up<S: LiveSink>(d: BodyDomains, start: Option<OwnPathId>, mut sink: S) {
+    let at = start
+    while at is .Some(base) {
+        let bi = blood.Ordinal.index(base)
+        if d.path_view_slot[bi] is .Some(value) {
+            LiveSink.gen(mut sink, blood.Ordinal.index(value))
+        }
+        at = d.tree.paths[bi].up
+    }
+}
+priv fn live_path<S: LiveSink>(d: BodyDomains, path: OwnPathId, mut sink: S) {
+    let pi = blood.Ordinal.index(path)
+    live_path_sub(d, pi, mut sink)
+    let unslotted = d.path_view_slot[pi] is .None
+    if unslotted || flow_elem_count(d, path) >= 2 {
+        // Keep live the collapsed slots a read of `path` pulls from (`flow_collapse_path`, e.g.
+        // `g[].s` for `g[0][0].s`) and its enclosing fold slot (`flow_fold_slot`), even when
+        // `extra_view_paths` slotted a multi-`Element` leaf, without widening a spilled field onto
+        // its root's tracked siblings.
+        let collapsed = flow_collapse_path(d, path)
+        let read = match collapsed { .Exact(p) | .Prefix(p) => p }
+        let fold = flow_fold_slot(d, read)
+        let ri = blood.Ordinal.index(read)
+        if read != path {
+            if collapsed is .Exact {
+                live_path_sub(d, ri, mut sink)
+            } else if d.path_view_slot[ri] is .Some(value) {
+                LiveSink.gen(mut sink, blood.Ordinal.index(value))
+            } else if fold is .None {
+                live_path_sub(d, ri, mut sink)
+            }
+            // Keep collapsed enclosing handle slots live (e.g. `a[].inner` when reading
+            // `a[0][0].inner[0].data`), which `flow_holder_base(path)` cannot see because the
+            // uncollapsed `a[0][0].inner` has no slot of its own.
+            live_gen_up(d, d.tree.paths[ri].up, mut sink)
+        }
+        if fold is .Some(fp) && d.path_view_slot[blood.Ordinal.index(fp)] is .Some(value) {
+            LiveSink.gen(mut sink, blood.Ordinal.index(value))
+        }
+        let read_slotted = d.path_view_slot[ri] is .Some
+            || (fold is .Some && !flow_has_slot(d, read))
+        if unslotted && d.frame_slots.len() > 0 && d.tree.paths[pi].has_element && !read_slotted
+            && (path_is_scope_frame(d, path) || flow_is_frame_handle(d, path)
+                || path_has_scope_frame(d, path)) {
+            for anchor in flow_trunc_roots(d, path) {
+                for fs in d.frame_slots {
+                    if own_path_covers(d.tree, anchor, d.view_slots[blood.Ordinal.index(fs)]) {
+                        LiveSink.gen(mut sink, blood.Ordinal.index(fs))
+                    }
+                }
+            }
+        }
+    }
+    live_gen_up(d, .Some(flow_holder_base(d, path)), mut sink)
+}
+@inline
+priv fn live_operand_path(g: blood.cfg.Cfg, d: BodyDomains, operand: blood.cfg.Operand) -> Option<OwnPathId> {
+    match operand {
+        blood.cfg.Operand.Site { site } => Option.Some(flow_path(g, d, g.use_site(site).place))
+        blood.cfg.Operand.Place { place } => Option.Some(flow_path(g, d, place))
+        blood.cfg.Operand.Temp { temp } => flow_root(d, blood.cfg.Root.Temp { temp })
+        blood.cfg.Operand.Local { local } => flow_root(d, blood.cfg.Root.Local { local })
+    }
+}
+priv fn live_term<S: LiveSink>(g: blood.cfg.Cfg, d: BodyDomains, flow: FlowResult, term: blood.cfg.Term, mut sink: S) {
+    let used: Option<blood.cfg.TempId> = match term {
+        blood.cfg.Term.Return { value } | blood.cfg.Term.Raise { value } => Option.Some(value)
+        blood.cfg.Term.Branch { cond } => Option.Some(cond)
+        blood.cfg.Term.Switch { on } => Option.Some(on)
+        _ => Option.None
+    }
+    if used is .Some(temp) {
+        if flow_root(d, .Temp { temp }) is .Some(path) { live_path(d, path, mut sink) }
+    }
+    if mode_is_exit_term(term) {
+        for i in 0..g.header.param_count.to_u64() {
+            if g.locals.rows[i].binder == blood.Binder.Mut || flow.param_ref_written[i] || param_has_scope_frame(g, d, i) {
+                if flow_root(d, .Local { local: blood.Ordinal.of(i) }) is .Some(path) {
+                    live_path(d, path, mut sink)
+                }
+            }
+        }
+    }
+}
+priv fn live_reverse_id<S: LiveSink>(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, id: blood.cfg.OpId, mut sink: S) {
+    let oi = blood.Ordinal.index(id)
+    let lo = d.op_touch_off[oi].to_u64()
+    let hi = d.op_touch_off[oi + 1].to_u64()
+    for ti in lo..hi {
+        let touch = d.op_touches[ti]
+        if !(touch.access is blood.cfg.Access.Define || touch.access is blood.cfg.Access.Fill) { continue }
+        if live_operand_path(g, d, touch.operand) is .Some(path) {
+            let pi = blood.Ordinal.index(path)
+            if !d.tree.paths[pi].has_element && !d.tree.paths[pi].has_deref {
+                live_kill_sub(d, pi, loans.param_behind, mut sink)
+            }
+        }
+    }
+    for ti in lo..hi {
+        let touch = d.op_touches[ti]
+        if touch.access is blood.cfg.Access.Define { continue }
+        if touch.access is blood.cfg.Access.Fill {
+            if live_operand_path(g, d, touch.operand) is .Some(path) {
+                let pi = blood.Ordinal.index(path)
+                if d.tree.paths[pi].has_element || d.tree.paths[pi].has_deref {
+                    live_path(d, flow_holder_base(d, path), mut sink)
+                }
+            }
+        } else if live_operand_path(g, d, touch.operand) is .Some(path) {
+            live_path(d, path, mut sink)
+        }
+    }
+    if oi < loans.task_rewrap_src.len() {
+        if loans.task_rewrap_src[oi] is .Some(src) { live_path(d, src, mut sink) }
+    }
+}
+priv fn live_reserved_sites(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult) -> Vec<bool> {
+    let out = Vec.filled(g.uses.rows.len(), false)
+    for ui in 0..g.uses.rows.len() {
+        let u = g.uses.rows[ui]
+        if mode.rpo.use_consumer[ui] == u.op { continue }
+        let pi = blood.Ordinal.index(u.place)
+        let own = d.type_own[blood.Ordinal.index(g.places.rows[pi].ty)]
+        let ci = blood.Ordinal.index(mode.rpo.use_consumer[ui])
+        let holder = own.holds_ref || own.is_scope_frame || own.is_task
+        out[ui] = u.how == blood.cfg.Use.Mut || (u.how == blood.cfg.Use.Move && holder)
+            || own_place_indexes(g, u.place) || g.places.rows[pi].root is blood.cfg.Root.Temp || holder
+            || g.ops.rows[ci] is blood.cfg.Op.Make || (u.how == blood.cfg.Use.Value && !(g.ops.rows[ci] is blood.cfg.Op.Call))
+    }
+    out
+}
+priv fn live_reverse_reserved<S: LiveSink>(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, flow: FlowResult, eligible: Vec<bool>, id: blood.cfg.OpId, mut sink: S) {
+    let oi = blood.Ordinal.index(id)
+    let lo = d.op_touch_off[oi].to_u64()
+    let hi = d.op_touch_off[oi + 1].to_u64()
+    for ti in lo..hi {
+        if d.op_touches[ti].operand is blood.cfg.Operand.Site { site } {
+            let ui = blood.Ordinal.index(site)
+            if !eligible[ui] { continue }
+            if flow.loans.use_loan[ui] is .Some(loan) {
+                let lb = blood.Ordinal.index(loan)
+                if mode.rpo.use_consumer[ui] == id { LiveSink.gen(mut sink, lb) }
+                if g.uses.rows[ui].op == id { LiveSink.kill(mut sink, lb) }
+            }
+        }
+    }
+}
+@derive(Copy)
+priv struct LiveReadWord {
+    priv vword: u32
+    priv mask: u64
+}
+@inline
+priv fn live_active_base_w1(cur: StateCursor, holders: Vec<u64>, ho: u64, pending: Vec<u64>, po: u64) -> u64 {
+    let acc = pending[po]
+    for ti in 0..cur.origins.touched.len() {
+        let si = blood.Ordinal.index(cur.origins.touched[ti])
+        if (holders[ho + (si >> 6)] & (1u64 << (si & 63))) != 0 {
+            let off = cur.origins.slot_off[si]
+            if off != std.u32.MAX { acc = acc | cur.origins.words[off.to_u64()] }
+        }
+    }
+    for vi in 0..cur.vacancies.len() {
+        acc = acc | (1u64 << (blood.Ordinal.index(cur.vacancies[vi].guard_loan) & 63))
+    }
+    acc
+}
+@inline
+priv fn live_active_base_wn(cur: StateCursor, holders: Vec<u64>, ho: u64, pending: Vec<u64>, po: u64, w: u64, mut out: Vec<u64>) {
+    for k in 0..w { out[k] = pending[po + k] }
+    for ti in 0..cur.origins.touched.len() {
+        let si = blood.Ordinal.index(cur.origins.touched[ti])
+        if (holders[ho + (si >> 6)] & (1u64 << (si & 63))) != 0 {
+            let off = cur.origins.slot_off[si]
+            if off != std.u32.MAX {
+                let base = off.to_u64()
+                for k in 0..w { out[k] = out[k] | cur.origins.words[base + k] }
+            }
+        }
+    }
+    for vi in 0..cur.vacancies.len() {
+        let b = blood.Ordinal.index(cur.vacancies[vi].guard_loan)
+        out[b >> 6] = out[b >> 6] | (1u64 << (b & 63))
+    }
+}
+priv fn live_active_into(flow: FlowResult, read_loans: Vec<(u64, u64)>, cur: StateCursor, holders: Vec<u64>, ho: u64, values: Vec<u64>, vo: u64, pending: Vec<u64>, po: u64, mut out: Vec<u64>) {
+    let w = out.len()
+    if w == 1 {
+        let acc = live_active_base_w1(cur, holders, ho, pending, po)
+        for ri in 0..read_loans.len() {
+            let (vbit, lbit) = read_loans[ri]
+            if (values[vo + (vbit >> 6)] & (1u64 << (vbit & 63))) != 0 { acc = acc | (1u64 << (lbit & 63)) }
+        }
+        out[0] = live_expand_w1(flow.loans, acc)
+        return
+    }
+    live_active_base_wn(cur, holders, ho, pending, po, w, mut out)
+    for ri in 0..read_loans.len() {
+        let (vbit, lbit) = read_loans[ri]
+        if (values[vo + (vbit >> 6)] & (1u64 << (vbit & 63))) != 0 { out[lbit >> 6] = out[lbit >> 6] | (1u64 << (lbit & 63)) }
+    }
+    live_expand(flow.loans, mut out)
+}
+/// `live_active_into` with `read_loan` temps grouped by value-liveness word.
+priv fn live_active_bucketed_into(flow: FlowResult, read_words: Vec<LiveReadWord>, cur: StateCursor, holders: Vec<u64>, ho: u64, values: Vec<u64>, vo: u64, pending: Vec<u64>, po: u64, mut out: Vec<u64>) {
+    let w = out.len()
+    let nloc = flow.slabs.num_locals.to_u64()
+    if w == 1 {
+        let acc = live_active_base_w1(cur, holders, ho, pending, po)
+        for wi in 0..read_words.len() {
+            let rw = read_words[wi]
+            let rem = values[vo + rw.vword.to_u64()] & rw.mask
+            let base = rw.vword.to_u64() << 6
+            while rem != 0 {
+                let b = rem.trailing_zeros()
+                if flow.loans.read_loan[base + b - nloc] is .Some(loan) { acc = acc | (1u64 << (blood.Ordinal.index(loan) & 63)) }
+                rem = rem & (rem - 1)
+            }
+        }
+        out[0] = live_expand_w1(flow.loans, acc)
+        return
+    }
+    live_active_base_wn(cur, holders, ho, pending, po, w, mut out)
+    for wi in 0..read_words.len() {
+        let rw = read_words[wi]
+        let rem = values[vo + rw.vword.to_u64()] & rw.mask
+        let base = rw.vword.to_u64() << 6
+        while rem != 0 {
+            let b = rem.trailing_zeros()
+            if flow.loans.read_loan[base + b - nloc] is .Some(loan) {
+                let lbit = blood.Ordinal.index(loan)
+                out[lbit >> 6] = out[lbit >> 6] | (1u64 << (lbit & 63))
+            }
+            rem = rem & (rem - 1)
+        }
+    }
+    live_expand(flow.loans, mut out)
+}
+/// Packs an Euler interval `[tin, tout]` so ascending `u64` order sorts by `tin` ascending,
+/// then `tout` descending (an outer covering interval precedes any inner one).
+@inline
+priv fn live_span_key(tin: u32, tout: u32) -> u64 {
+    (tin.to_u64() << 32) | (std.u32.MAX - tout).to_u64()
+}
+
+/// Emits every leaf in `local_leaf_ids[lo..hi]` covered by `group`; returns `true` when every
+/// leaf in the slice was covered so the caller can stop scanning that local.
+priv fn live_owner_gen_group<S: LiveSink>(d: BodyDomains, lo: u64, hi: u64, group: OwnPathId, mut sink: S) -> bool {
+    let all = true
+    for kj in lo..hi {
+        let j = d.local_leaf_ids[kj].to_u64()
+        if own_path_covers(d.tree, group, d.leaves[j].path) {
+            LiveSink.gen(mut sink, j)
+        } else {
+            all = false
+        }
+    }
+    all
+}
+
+/// Emits every leaf in `local_leaf_ids[lo..hi]` covered by at least one packed `[tin, tout]`
+/// interval in `spans`, collapsing duplicate and nested intervals first so each leaf checks
+/// the single rightmost interval with `tin <= jtin`.
+priv fn live_owner_gen_spans<S: LiveSink>(d: BodyDomains, lo: u64, hi: u64, mut spans: Vec<u64>, mut sink: S) {
+    spans.sort_u64()
+    let write: u64 = 0
+    let max_tout: u32 = 0
+    for k in 0..spans.len() {
+        let key = spans[k]
+        let tout = std.u32.MAX - (key & 0xFFFFFFFFu64).to_u32()
+        if write > 0 && tout <= max_tout { continue }
+        spans[write] = key
+        write += 1
+        max_tout = tout
+    }
+    for kj in lo..hi {
+        let j = d.local_leaf_ids[kj].to_u64()
+        let jp = blood.Ordinal.index(d.leaves[j].path)
+        let jtin = d.tree.paths[jp].tin
+        let jtout = d.tree.paths[jp].tout
+        let l: u64 = 0
+        let r: u64 = write
+        while l < r {
+            let mid = l + (r - l) / 2
+            let mtin = (spans[mid] >> 32).to_u32()
+            if mtin <= jtin { l = mid + 1 } else { r = mid }
+        }
+        if l > 0 {
+            let ptout = std.u32.MAX - (spans[l - 1] & 0xFFFFFFFFu64).to_u32()
+            if jtout <= ptout { LiveSink.gen(mut sink, j) }
+        }
+    }
+}
+
+/// An enum split into variant payloads lives as one: a payload is live while any of its enum's
+/// payloads is (`groups`), including a sibling payload with no leaf of its own, so they all die
+/// together and a drop where the variant is not known cannot run before that payload is read.
+/// Requires `LiveSink.gen` to be idempotent and commutative; groups already covered by `path`
+/// are emitted by the outer loop, and remaining distinct groups are scanned once (zero heap
+/// allocation for 0 or 1 distinct group, sorted interval sweep for 2+).
+priv fn live_owner_path<S: LiveSink>(d: BodyDomains, groups: Vec<Option<OwnPathId>>, path: OwnPathId, mut sink: S, generate: bool) {
+    let blood.cfg.Root.Local { local } = d.tree.paths[blood.Ordinal.index(path)].root else { return }
+    let li = blood.Ordinal.index(local)
+    if li + 1 >= d.local_leaf_off.len() { return }
+    let lo = d.local_leaf_off[li].to_u64()
+    let hi = d.local_leaf_off[li + 1].to_u64()
+    if lo == hi { return }
+    if !generate {
+        for ki in lo..hi {
+            let i = d.local_leaf_ids[ki].to_u64()
+            if own_path_covers(d.tree, path, d.leaves[i].path) { LiveSink.kill(mut sink, i) }
+        }
+        return
+    }
+    let matched = false
+    let first_group: Option<OwnPathId> = Option.None
+    let last_extra: Option<OwnPathId> = Option.None
+    let extra_spans: Vec<u64> = []
+    for ki in lo..hi {
+        let i = d.local_leaf_ids[ki].to_u64()
+        if !own_path_overlaps(d.tree, path, d.leaves[i].path) { continue }
+        matched = true
+        LiveSink.gen(mut sink, i)
+        let .Some(group) = groups[i] else { continue }
+        if own_path_covers(d.tree, path, group) { continue }
+        match first_group {
+            .None => {
+                first_group = Option.Some(group)
+                if live_owner_gen_group(d, lo, hi, group, mut sink) { return }
+            }
+            .Some(fg) => {
+                if group == fg || own_path_covers(d.tree, fg, group) { continue }
+                if last_extra is .Some(lg) && (group == lg || own_path_covers(d.tree, lg, group)) { continue }
+                last_extra = Option.Some(group)
+                let gp = blood.Ordinal.index(group)
+                extra_spans.push(live_span_key(d.tree.paths[gp].tin, d.tree.paths[gp].tout))
+            }
+        }
+    }
+    if extra_spans.len() > 0 {
+        live_owner_gen_spans(d, lo, hi, mut extra_spans, mut sink)
+    } else if !matched {
+        if live_enum_group(d, path) is .Some(group) {
+            let _ = live_owner_gen_group(d, lo, hi, group, mut sink)
+        }
+    }
+}
+/// The ancestor of `path` with `k` steps.
+priv fn live_prefix(d: BodyDomains, path: OwnPathId, k: u64) -> OwnPathId {
+    let at = path
+    let n = d.tree.paths[blood.Ordinal.index(path)].steps.len()
+    for _ in k..n { at = d.tree.paths[blood.Ordinal.index(at)].up ?? break }
+    at
+}
+/// The enum a leaf is a payload of: the place before its first variant step.
+priv fn live_enum_group(d: BodyDomains, path: OwnPathId) -> Option<OwnPathId> {
+    let ix = blood.Ordinal.index(path)
+    for k in 0..d.tree.paths[ix].steps.len() {
+        if d.tree.paths[ix].steps[k] is blood.PathStep.VariantField { return .Some(live_prefix(d, path, k)) }
+    }
+    Option.None
+}
+priv fn live_owner_active(masks: Vec<u64>, count: u64, lw: u64, active: Vec<u64>, off: u64, mut dst: Vec<u64>, doff: u64, stride: u64) {
+    for wi in 0..lw {
+        let word = active[off + wi]
+        while word != 0 {
+            let li = wi * 64 + word.trailing_zeros()
+            word = word & (word - 1)
+            if li >= count { break }
+            live_or(mut dst, doff, masks, li * stride, stride)
+        }
+    }
+}
+priv fn live_owner_reverse<S: LiveSink>(g: blood.cfg.Cfg, d: BodyDomains, groups: Vec<Option<OwnPathId>>, apart: Vec<bool>, flow: FlowResult, id: blood.cfg.OpId, mut sink: S) {
+    let oi = blood.Ordinal.index(id)
+    let lo = d.op_touch_off[oi].to_u64()
+    let hi = d.op_touch_off[oi + 1].to_u64()
+    for ti in lo..hi {
+        let touch = d.op_touches[ti]
+        if touch.access is blood.cfg.Access.Define || touch.access is blood.cfg.Access.Fill {
+            if live_operand_path(g, d, touch.operand) is .Some(path) { live_owner_path(d, groups, path, mut sink, false) }
+        }
+    }
+    for ti in lo..hi {
+        let touch = d.op_touches[ti]
+        if touch.access is blood.cfg.Access.Define { continue }
+        if touch.access is blood.cfg.Access.Fill {
+            if touch.operand is blood.cfg.Operand.Place { place } {
+                let pi = blood.Ordinal.index(place)
+                let proot = g.places.rows[pi].root
+                if g.places.rows[pi].steps.len() > 0 {
+                    if flow_root(d, proot) is .Some(root) { live_owner_path(d, groups, root, mut sink, true) }
+                } else if (flow.store_actions.get(id) ?? .IntoEmpty) == .ReplaceOld
+                    && !flow.maybe_stores.contains(id)
+                    && !live_root_apart(apart, proot) {
+                    // Only definite whole-place overwrites (`StoreVerdict.ReplaceOld`, not
+                    // `ReplaceOldMaybe`) keep the prior value live so the store owns the drop.
+                    // A `ReplaceOldMaybe` store (e.g. a local declared inside a loop or
+                    // `try/catch` inside a loop, where forward flow joins entry `Empty` with
+                    // backedge `Full`) must not keep the local live across the backedge, or
+                    // `solve_live` suppresses its drop until the next iteration or return.
+                    live_owner_path(d, groups, flow_path(g, d, place), mut sink, true)
+                }
+            }
+            continue
+        }
+        if live_operand_path(g, d, touch.operand) is .Some(path) { live_owner_path(d, groups, path, mut sink, true) }
+    }
+}
+/// Enum locals a payload is moved out of alone (`live_moved_apart`) and opened pattern roots
+/// (`root_taken_apart`). A store replacing one does not keep its old value live: kept live to
+/// the replace, a value refilled in a loop dies only at the loop's exits (where an enum's variant
+/// is unknown, or where an opened `linear struct` with only unbound owning fields left still
+/// carries no taken hole and trips `FillOccupied` on refill). Dead, each unbound field drops
+/// right after the fill that staged it (or under the arm that knows its variant).
+priv fn live_apart_locals(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, groups: Vec<Option<OwnPathId>>) -> Vec<bool> {
+    let out = Vec.filled(g.locals.rows.len(), false)
+    for li in 0..out.len() {
+        if root_taken_apart(g, li) { out[li] = true }
+    }
+    let seen = out.clone()
+    for i in 0..d.leaves.len() {
+        let .Some(group) = groups[i] else { continue }
+        let blood.cfg.Root.Local { local } = d.tree.paths[blood.Ordinal.index(group)].root else { continue }
+        let li = blood.Ordinal.index(local)
+        if li >= out.len() || seen[li] { continue }
+        seen[li] = true
+        let root = flow_root(d, blood.cfg.Root.Local { local }) ?? continue
+        out[li] = live_moved_apart(g, d, mode, root)
+    }
+    out
+}
+/// Enum-bearing locals where any op takes a strict payload (even when `flow_consumed_enum` reports
+/// the take consumes the entire enum variant). Keeping such a local live across a `ReplaceOld`
+/// whole-slot store in a loop defers dropping another variant's payload past the switch join to
+/// the loop exit, where `flow_edge_switch_tag` leaves the taken variant at `Moved` (`1`) beside
+/// the surviving variant at `Maybe` (`3`) and trips `PartialGap.BranchFieldState`. Kept separate
+/// from `apart` so `live_emit_drops` still accepts a whole drop of a non-apart `Maybe` enum.
+priv fn live_no_replace_keep_locals(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, groups: Vec<Option<OwnPathId>>, apart: Vec<bool>) -> Vec<bool> {
+    let out = apart.clone()
+    let has_split = for i in 0..d.leaves.len() {
+        let .Some(group) = groups[i] else { continue }
+        if d.tree.paths[blood.Ordinal.index(group)].root is blood.cfg.Root.Local { local } {
+            let li = blood.Ordinal.index(local)
+            if li < out.len() && !out[li] { break true }
+        }
+    } else { false }
+    if !has_split { return out }
+    let is_split = Vec.filled(out.len(), false)
+    for i in 0..d.leaves.len() {
+        let .Some(group) = groups[i] else { continue }
+        if d.tree.paths[blood.Ordinal.index(group)].root is blood.cfg.Root.Local { local } {
+            let li = blood.Ordinal.index(local)
+            if li < is_split.len() && !out[li] { is_split[li] = true }
+        }
+    }
+    for ui in 0..g.uses.rows.len() {
+        if mode.releases[ui] != blood.Release.Take { continue }
+        let p = flow_path(g, d, g.uses.rows[ui].place)
+        let pi = blood.Ordinal.index(p)
+        if !d.tree.paths[pi].steps.any(|st| st is blood.PathStep.VariantField) { continue }
+        if d.tree.paths[pi].root is blood.cfg.Root.Local { local } {
+            let li = blood.Ordinal.index(local)
+            if li < is_split.len() && is_split[li] { out[li] = true }
+        }
+    }
+    out
+}
+priv fn live_root_apart(apart: Vec<bool>, root: blood.cfg.Root) -> bool {
+    root is blood.cfg.Root.Local { local } && blood.Ordinal.index(local) < apart.len() && apart[blood.Ordinal.index(local)]
+}
+priv fn live_note_end(mut result: LiveResult, li: u64, point: blood.cfg.Point) {
+    if !result.loan_ends[li].contains(point) { result.loan_ends[li].push(point) }
+}
+priv fn live_end_diff(a: Vec<u64>, ao: u64, b: Vec<u64>, bo: u64, lw: u64, nloans: u64, pt: blood.cfg.Point, mut result: LiveResult) {
+    for wi in 0..lw {
+        let dead = a[ao + wi] & ~b[bo + wi]
+        while dead != 0 {
+            let li = wi * 64 + dead.trailing_zeros(); dead = dead & (dead - 1)
+            if li < nloans { live_note_end(mut result, li, pt) }
+        }
+    }
+}

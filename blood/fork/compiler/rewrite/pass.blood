@@ -1,0 +1,287 @@
+/// Built-in rewrite passes and validated span-edit splicing.
+namespace blood.rewrite
+
+/// Category of failure returned by `Pass.run`, `leading_dot_candidates`, `Migration.parse`,
+/// `Migration.Plan`, or `apply_span_edits`.
+@derive(Copy, Eq)
+pub enum Error.Kind {
+    Syntax
+    InvalidSpan
+    OverlappingSpan
+    InvalidMigration
+    Resolve
+}
+
+/// Structured failure from running a rewrite pass, parsing a migration, or splicing span edits.
+pub struct Error {
+    pub kind: Error.Kind
+    /// Byte offset in the input source when the failure points to a specific location.
+    pub at: Option<u64> = .None
+    pub message: str
+}
+
+/// One built-in rewrite pass. All passes are idempotent and runnable via
+/// `blood rewrite --pass NAME` except `FlipVisibility`, a one-shot cutover pass gated off in the
+/// CLI until the private-by-default flip (do not run it twice or before the parser flips).
+@derive(Copy, Eq)
+pub enum Pass {
+    NamespaceSemicolon
+    ExplicitVisibility
+    FlipVisibility
+    BareMatchVariant
+    LeadingDot
+    CallableType
+    AttributeSyntax
+}
+
+priv const PASSES: [(Pass, str); 7] = [
+    (.NamespaceSemicolon, "namespace-semicolon"),
+    (.ExplicitVisibility, "explicit-visibility"),
+    (.FlipVisibility, "flip-visibility"),
+    (.BareMatchVariant, "bare-match-variant"),
+    (.LeadingDot, "leading-dot"),
+    (.CallableType, "callable-type"),
+    (.AttributeSyntax, "attribute-syntax"),
+]
+
+/// Look up a built-in pass by its kebab-case CLI name.
+pub fn Pass.from_name(name: str) -> Option<Pass> {
+    for (pass, label) in PASSES {
+        if label == name { return .Some(pass) }
+    }
+    .None
+}
+
+/// Canonical kebab-case CLI name for a built-in pass.
+pub fn Pass.name(pass: Pass) -> str {
+    for (entry, label) in PASSES {
+        if entry == pass { return label.clone() }
+    }
+    ""
+}
+
+/// All enabled built-in passes in canonical CLI order (excludes gated `FlipVisibility`).
+pub fn Pass.all() -> Vec<Pass> {
+    let out: Vec<Pass> = Vec.with_capacity(PASSES.len())
+    for (pass, _) in PASSES {
+        if !(pass is .FlipVisibility) { out.push(pass) }
+    }
+    out
+}
+
+/// Comma-separated list of enabled built-in pass names for help and diagnostics.
+pub fn Pass.names() -> str {
+    let out = ""
+    for (pass, label) in PASSES {
+        if pass is .FlipVisibility { continue }
+        if out.len() > 0 { out.push(", ") }
+        out.push(label)
+    }
+    out
+}
+
+/// Whether `pass` requires workspace name resolution (and therefore cannot run standalone via
+/// `Pass.run`). `LeadingDot` also requires driver-side type-check verification of candidates
+/// returned by `leading_dot_candidates`.
+pub fn Pass.needs_resolve(pass: Pass) -> bool {
+    pass is .LeadingDot
+}
+
+/// Run a syntax-only built-in rewrite pass on one file's UTF-8 source text.
+/// Fails closed with `Error.Kind.Resolve` (before parsing) when `pass.needs_resolve()`, or
+/// `Error.Kind.Syntax` if the source does not parse cleanly.
+pub fn Pass.run(pass: Pass, text: str) -> Vec<SpanEdit> fails { Error } {
+    if pass.needs_resolve() { fail resolve_required_error(pass) }
+    let tree = parse_surface(text)?
+    match pass {
+        .NamespaceSemicolon => strip_namespace_semicolons(text, tree)
+        .ExplicitVisibility => rewrite_visibility(text, tree, .Explicit)
+        .FlipVisibility => rewrite_visibility(text, tree, .Flip)
+        .BareMatchVariant => strip_bare_match_variants(text, tree)?
+        .LeadingDot => fail resolve_required_error(pass)
+        .CallableType => rewrite_callable_types(text, tree)?
+        .AttributeSyntax => rewrite_attribute_syntax(text, tree)?
+    }
+}
+
+/// Sort `edits` in ascending span order (`O(N log N)`), verify every edit is in-bounds, aligned
+/// on UTF-8 and CRLF boundaries, and non-overlapping, then splice into `text`.
+pub fn apply_span_edits(text: str, move edits: Vec<SpanEdit>) -> str fails { Error } {
+    if edits.len() == 0 { return text.clone() }
+    edits.sort_by { a, b => compare_spans(a.lo, a.hi, b.lo, b.hi) }
+    let splicer = SpanSplicer.with_capacity(text.len())
+    for i in 0..edits.len() {
+        let cur = edits[i]
+        if cur.lo > cur.hi || !is_edit_boundary(text, cur.lo) || !is_edit_boundary(text, cur.hi) {
+            fail Error {
+                kind: .InvalidSpan,
+                message: "span [${cur.lo}, ${cur.hi}) is out of bounds or splits UTF-8/CRLF",
+            }
+        }
+        if i > 0 {
+            let prev = edits[i - 1]
+            if spans_overlap(prev.lo, prev.hi, cur.lo, cur.hi) {
+                fail Error {
+                    kind: .OverlappingSpan,
+                    message: "span [${cur.lo}, ${cur.hi}) overlaps [${prev.lo}, ${prev.hi})",
+                }
+            }
+        }
+        splicer.push(text, cur)
+    }
+    splicer.finish(text)
+}
+
+priv fn syntax_error() -> Error {
+    Error { kind: .Syntax, message: "file has syntax errors" }
+}
+
+priv fn resolve_required_error(pass: Pass) -> Error {
+    Error { kind: .Resolve, message: "pass `${pass.name()}` requires workspace resolution and cannot run via Pass.run" }
+}
+
+priv fn parse_surface(text: str) -> blood.Surface fails { Error } {
+    try { blood.parse(text)? } catch { blood.Rejected { .. } => fail syntax_error() }
+}
+
+priv fn lex_slice(text: str, lo: u64, hi: u64) -> Vec<blood.LexToken> fails { Error } {
+    try { blood.parse_lex_hole(text[lo..hi])? } catch {
+        blood.Rejected { .. } => fail syntax_error()
+    }
+}
+
+priv fn non_end_len(toks: [blood.LexToken]) -> u64 {
+    let n = toks.len()
+    if n > 0 && toks[n - 1].kind is .End { n - 1 } else { n }
+}
+
+priv fn collect_quote_spans(tree: blood.Surface) -> Vec<blood.TextSpan> {
+    let raw: Vec<blood.TextSpan> = []
+    for e in tree.exprs {
+        if e.kind is .Quote { raw.push(e.span) }
+    }
+    merge_spans(move raw)
+}
+
+/// Sort `raw` by `lo` ascending and coalesce overlapping or nested spans for `span_in_ranges`.
+priv fn merge_spans(move raw: Vec<blood.TextSpan>) -> Vec<blood.TextSpan> {
+    if raw.len() <= 1 { return raw }
+    raw.sort_by { a, b =>
+        let cl = a.lo.cmp(b.lo)
+        if !(cl is .Equal) { cl } else { b.hi.cmp(a.hi) }
+    }
+    let out: Vec<blood.TextSpan> = [raw[0]]
+    for i in 1..raw.len() {
+        let cur = raw[i]
+        let last = out.len() - 1
+        if cur.lo < out[last].hi {
+            if cur.hi > out[last].hi { out[last].hi = cur.hi }
+        } else {
+            out.push(cur)
+        }
+    }
+    out
+}
+
+/// Requires `ranges` sorted by `lo` and non-overlapping (as from `collect_quote_spans`).
+priv fn span_in_ranges(sp: blood.TextSpan, ranges: [blood.TextSpan]) -> bool {
+    if ranges.len() == 0 { return false }
+    let lo: u64 = 0
+    let hi = ranges.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ranges[mid].lo <= sp.lo { lo = mid + 1 } else { hi = mid }
+    }
+    lo > 0 && sp.hi <= ranges[lo - 1].hi
+}
+
+/// Only call on source slices known to contain no string or char literals.
+priv fn trivia_has_comment(text: str, lo: u64, hi: u64) -> bool {
+    lo < hi && text[lo..hi].contains("//")
+}
+
+priv fn trivia_has_newline(text: str, lo: u64, hi: u64) -> bool {
+    for i in lo..hi {
+        let b = text.byte(i)
+        if b == '\n' || b == '\r' { return true }
+    }
+    false
+}
+
+priv fn is_horiz_ws(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn skip_horiz_ws(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && is_horiz_ws(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn rskip_horiz_ws(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && is_horiz_ws(text.byte(i - 1)) { i -= 1 }
+    i
+}
+
+priv fn space_if_word(text: str, at: u64) -> str {
+    if at < text.len() && blood.lex_word_byte(text.byte(at)) { " " } else { "" }
+}
+
+priv fn parens_match_outer(toks: [blood.LexToken], lo: u64, hi: u64) -> bool {
+    let depth: u64 = 0
+    for i in lo..hi {
+        match toks[i].kind {
+            .Punct { p: .LParen } => depth += 1
+            .Punct { p: .RParen } => {
+                if depth == 0 { return false }
+                depth -= 1
+                if depth == 0 { return i + 1 == hi }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Strip matched enclosing `(`..`)` tokens (excluding trailing `Tok.End`), returning
+/// `(inner_lo, inner_hi, peeled_count)`.
+priv fn peel_outer_parens(toks: [blood.LexToken]) -> (u64, u64, u64) {
+    let lo: u64 = 0
+    let hi = non_end_len(toks)
+    let peeled: u64 = 0
+    while lo + 1 < hi
+        && toks[lo].kind is .Punct { p: .LParen }
+        && toks[hi - 1].kind is .Punct { p: .RParen }
+        && parens_match_outer(toks, lo, hi)
+    {
+        lo += 1
+        hi -= 1
+        peeled += 1
+    }
+    (lo, hi, peeled)
+}
+
+priv fn push_namespace_semi_edit(
+    text: str,
+    bytes: [u8],
+    span: blood.TextSpan,
+    mut edits: Vec<SpanEdit>,
+) {
+    let hi = span.hi.to_u64()
+    if hi > 0 && hi <= text.len() && text.byte(hi - 1) == ';'
+        && blood.lex_trivia_ends_line(bytes, hi)
+    {
+        edits.push(SpanEdit { lo: hi - 1, hi, after: "" })
+    }
+}
+
+priv fn strip_namespace_semicolons(text: str, tree: blood.Surface) -> Vec<SpanEdit> {
+    let bytes: [u8] = text
+    let edits: Vec<SpanEdit> = []
+    if tree.ns_span is .Some(span) {
+        push_namespace_semi_edit(text, bytes, span, mut edits)
+    }
+    for scope in tree.scopes {
+        push_namespace_semi_edit(text, bytes, scope.span, mut edits)
+    }
+    edits
+}

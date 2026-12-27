@@ -1,0 +1,139 @@
+/// Persistent bare Git mirror cache, safe `git` executable lookup, tree export, and monorepo
+/// `workspace.blood` member lookup.
+///
+/// Functions stay `priv fn` (callable by short name across `namespace blood.drive`); the
+/// shared types and domain constant are `pub`.
+namespace blood.drive;
+
+/// BLAKE3 derive-key domain isolating persistent bare Git mirror paths under `<cache>/git/`.
+pub const PKG_GIT_MIRROR_DOMAIN: str = "blood.pkg.git-mirror.v1"
+
+const PKG_GIT_MAX_EXPORT_ENTRIES: u64 = 65536
+const PKG_GIT_MAX_WORKSPACE_MEMBERS: u64 = 4096
+const PKG_GIT_PREFETCH_CHUNK: u64 = 4096
+const PKG_GIT_TIMEOUT_NS: u64 = 120_000_000_000
+priv const PKG_GIT_CRED_CONFIG_REGEX: str =
+    "credential\\.helper|credential\\..+\\.helper|credential\\.usehttppath"
+priv const PKG_GIT_HTTP_PROXY_REGEX: str =
+    "http\\.proxy|http\\..+\\.proxy"
+priv const PKG_GIT_HTTP_SSL_CA_REGEX: str =
+    "http\\.sslcainfo|http\\..+\\.sslcainfo|http\\.sslcapath"
+priv const PKG_GIT_HTTP_SSL_BACKEND_REGEX: str =
+    "http\\.sslbackend|http\\..+\\.sslbackend"
+priv const PKG_GIT_HTTP_SCHANNEL_REGEX: str =
+    "http\\.schannelusesslcainfo|http\\..+\\.schannelusesslcainfo"
+priv const PKG_GIT_HTTP_SSL_REGEX: str =
+    "${PKG_GIT_HTTP_SSL_CA_REGEX}|${PKG_GIT_HTTP_SSL_BACKEND_REGEX}|${PKG_GIT_HTTP_SCHANNEL_REGEX}"
+priv const PKG_GIT_USER_CONFIG_REGEX: str =
+    "^(${PKG_GIT_CRED_CONFIG_REGEX}|${PKG_GIT_HTTP_PROXY_REGEX}|${PKG_GIT_HTTP_SSL_REGEX})$"
+
+/// Whether a Git mirror operation permits direct local filesystem or `file://` URLs.
+/// `BLOOD_PKG_ALLOW_LOCAL=1` still admits local URLs when `Deny` is passed, matching `pkg_fetch`.
+@derive(Copy, Eq, Show)
+pub enum PkgGitLocal { Deny, Allow }
+
+@derive(Copy, Eq)
+priv enum PkgGitProto { None, Https, File }
+
+@derive(Copy, Eq)
+priv enum LsRemoteRefKind { Empty, Head, Exact, Tag, Branch }
+
+/// Whether `rev` is a full 40-character lowercase hexadecimal Git commit SHA.
+priv fn pkg_git_is_commit_sha(rev: str) -> bool {
+    blood.drive_core.pkg_commit_sha_ok(rev)
+}
+
+/// Standard POSIX absolute locations probed for `git` before walking `PATH`.
+priv fn pkg_git_default_posix_paths() -> Vec<str> {
+    ["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"]
+}
+
+priv fn pkg_git_path_is_abs(style: blood.drive_core.PathStyle, path: str) -> bool {
+    match style {
+        blood.drive_core.PathStyle.Posix => std.path.is_abs_in(std.path.PathFlavor.Posix, path)
+        blood.drive_core.PathStyle.Windows => std.path.is_fully_qualified_win(path)
+    }
+}
+
+/// Ordered candidate `git` executable paths for `style`:
+/// - when `override_path` (`BLOOD_GIT`) is non-empty, returns `[override_path]` only if strictly
+///   absolute (else `[]`, so the caller fails closed on relative overrides);
+/// - otherwise probes `defaults` first (standard POSIX locations), then strictly absolute,
+///   non-empty entries from `path_env`, skipping `.` and all relative entries.
+priv fn pkg_git_candidates_with(style: blood.drive_core.PathStyle, override_path: str, path_env: str, defaults: Vec<str>) -> Vec<str> {
+    let ov = override_path.trim()
+    if ov != "" {
+        let has_nul = std.text.find_byte_in(ov, 0, ov.len(), 0u8) < ov.len()
+        return if !has_nul && pkg_git_path_is_abs(style, ov) { [ov] } else { [] }
+    }
+    if style is blood.drive_core.PathStyle.Windows {
+        let out: Vec<str> = []
+        for cand in defaults {
+            if pkg_git_path_is_abs(style, cand) && !out.contains(cand) { out.push(cand.clone()) }
+        }
+        for cand in move pkg_win_git_candidates("", path_env) {
+            if pkg_git_path_is_abs(style, cand) && !out.contains(cand) { out.push(move cand) }
+        }
+        return out
+    }
+    let out: Vec<str> = []
+    for cand in defaults {
+        if pkg_git_path_is_abs(style, cand) && !out.contains(cand) { out.push(cand.clone()) }
+    }
+    for dir in move blood.drive_core.split_path_list(path_env, style) {
+        if !pkg_git_path_is_abs(style, dir) { continue }
+        if std.text.find_byte_in(dir, 0, dir.len(), 0u8) < dir.len() { continue }
+        let cand = blood.drive_core.path_join_sep(dir, "git")
+        if !out.contains(cand) { out.push(move cand) }
+    }
+    out
+}
+
+/// Checks `cand` resolves (following symlinks) to a regular executable file; checking `FileKind.File`
+/// via `host_tool_is_executable` before `faccessat(AT_EACCESS, X_OK)` ensures POSIX directories
+/// (which carry `X_OK` for search) are rejected.
+priv fn pkg_git_cand_executable(cand: str, style: blood.drive_core.PathStyle) -> bool needs { std.os.Libc } {
+    if !blood.drive_core.host_tool_is_executable(cand, style) { return false }
+    if style is blood.drive_core.PathStyle.Windows || std.os.windows() { return true }
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer { let _: i32 = std.os.DirFd.into_raw(move cwd) }
+    let raw = std.bytes.of_str(cand)
+    cwd.access_bytes(raw.view_of(), std.os.X_OK)
+}
+
+/// Resolve an absolute, executable `git` binary from `override_path`, `defaults`, and `path_env`.
+priv fn pkg_git_exe_with(style: blood.drive_core.PathStyle, override_path: str, path_env: str, defaults: Vec<str>) -> str needs { std.os.Libc } fails { PkgFault } {
+    let ov = override_path.trim()
+    let cands = pkg_git_candidates_with(style, ov, path_env, defaults)
+    if ov != "" {
+        if cands.len() == 0 {
+            fail PkgFault { why: "BLOOD_GIT must be an absolute path" }
+        }
+        let chosen = cands[0].clone()
+        if !pkg_git_cand_executable(chosen, style) {
+            fail PkgFault { why: "BLOOD_GIT is not an executable file: $chosen" }
+        }
+        return chosen
+    }
+    for cand in move cands {
+        if pkg_git_cand_executable(cand, style) { return cand }
+    }
+    fail PkgFault { why: "git executable not found (set BLOOD_GIT to an absolute path)" }
+}
+
+/// Resolve the host `git` executable safely: honors an absolute, executable `BLOOD_GIT` override
+/// when set; on POSIX checks `/usr/bin/git`, `/opt/homebrew/bin/git`, and `/usr/local/bin/git`
+/// before walking strictly absolute `PATH` entries; on Windows walks strictly absolute `PATH`
+/// entries for `git.exe`. Relative `PATH` entries and empty segments are always ignored.
+priv fn pkg_git_exe() -> str needs { std.os.Libc } fails { PkgFault } {
+    let style = blood.drive_core.host_path_style()
+    let ov = blood.drive_core.env_text("BLOOD_GIT")
+    let path_env = if style is blood.drive_core.PathStyle.Windows {
+        let p = blood.drive_core.env_text("PATH")
+        if p != "" { p } else { blood.drive_core.env_text("Path") }
+    } else {
+        blood.drive_core.env_text("PATH")
+    }
+    let defaults: Vec<str> = if style is blood.drive_core.PathStyle.Windows { [] } else { pkg_git_default_posix_paths() }
+    pkg_git_exe_with(style, ov, path_env, defaults)?
+}

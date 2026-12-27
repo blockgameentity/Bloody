@@ -1,0 +1,889 @@
+/// Unified direct `UnitInput` & `ConstUnitInput` lowering backed by a shared read-only `DirectEmitEnv`.
+namespace blood.link;
+
+/// Each runtime declaration row's symbol index and transitively reached `NamedType` rows
+/// from `UnitRtDecl.type_deps`.
+pub fn direct_env_build_rt_index(rt_table: Vec<compiler.UnitRtDecl>) -> (Map<str, u64>, Vec<Vec<u64>>) {
+    let n = rt_table.len()
+    let idx = Map.with_capacity<str, u64>(n)
+    for i in 0..n { idx.insert(rt_table[i].sym.clone(), i) }
+    let deps: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for i in 0..n {
+        let row_deps: Vec<u64> = []
+        for dep in rt_table[i].type_deps {
+            if idx.lookup_str(dep) is Option.Some(at) && at != i
+                && rt_table[at].kind is compiler.UnitRtKind.NamedType && !row_deps.contains(at) {
+                row_deps.push(at)
+            }
+        }
+        deps.push(row_deps)
+    }
+    let mark: Vec<u64> = Vec.filled(n, 0u64); let gen: u64 = 0u64; let grew = true
+    while grew {
+        grew = false
+        for i in 0..n {
+            let orig = deps[i].len()
+            if orig == 0 || !(for k in 0..orig { if deps[deps[i][k]].len() != 0 { break true } } else { false }) { continue }
+            gen = gen + 1u64
+            for k in 0..orig { mark[deps[i][k]] = gen }
+            for k in 0..orig {
+                let src = deps[i][k]
+                for j in 0..deps[src].len() { let td = deps[src][j]; if mark[td] != gen { mark[td] = gen; deps[i].push(td); grew = true } }
+            }
+        }
+    }
+    (idx, deps)
+}
+
+@derive(Copy)
+priv enum RtPresence { Required, IfPresent }
+@derive(Copy)
+priv enum TyWalk { Compact, Direct }
+/// Borrowed view over either a unit's sparse `DefRef` table or a dense `LayoutId` table.
+@derive(Copy)
+priv enum DbDefs {
+    Refs { rows: [Option<DefRef>] },
+    Layouts { rows: [LayoutId] },
+}
+/// Generation-stamped memo reused across `db_lookup_ty` calls; `ready` activates lazily on the
+/// first non-leaf lookup so leaf-only pools never allocate `mark`, `hit`, or `stack`.
+priv struct DbTyLookup {
+    priv mark: Vec<u32> = [], priv hit: Vec<u32> = [], priv stack: Vec<u64> = [], priv epoch: u32 = 0u32, priv ready: bool = false,
+}
+/// Per-pool memo slot for [[db_ty_with]] storing the interned destination id and subtree height
+/// (number of edges to the deepest descendant within the same pool; leaves/nominals have height 0)
+/// plus a `Visiting` sentinel so branching diamonds and cycles finish in linear time while keeping
+/// `MAX_TYPE_DEPTH` enforcement exact.
+@derive(Copy)
+priv enum DbTyMemo {
+    Empty,
+    Visiting,
+    Done { dst: u32, height: u32 },
+}
+
+priv struct DirectBufRead { priv id: UnitId, priv fields: Vec<u64> }
+
+priv struct DirectState {
+    priv def_index: compiler.TableIndex = compiler.TableIndex.new(), priv def_list: Vec<DefRef> = [],
+    priv layout: compiler.LayoutEnv = compiler.LayoutEnv { types: [], structs: Map.new(), enums: Map.new() },
+    priv index: compiler.TableIndex = compiler.TableIndex.new(),
+    priv structs: Vec<LayoutId> = [], priv struct_seen: Set<LayoutId> = Set.new(),
+    priv enums: Vec<LayoutId> = [], priv enum_seen: Set<LayoutId> = Set.new(),
+    priv result_enums: Set<LayoutId> = Set.new(),
+    priv callees: Vec<UnitId> = [], priv callee_seen: Set<UnitId> = Set.new(),
+    priv consts: Vec<UnitId> = [], priv const_seen: Set<UnitId> = Set.new(),
+    priv const_bufs: Vec<DirectBufRead> = [], priv rt_names: Vec<str> = [], priv rt_seen: Set<str> = Set.new(),
+    priv unit_ty_map: Vec<Option<u32>> = [], priv unit_ty_memo: Vec<DbTyMemo> = [], priv self_fail_nom: Option<NominalLayout> = Option.None,
+    priv resolved_tys: Vec<u32> = [], priv struct_ty_off: Vec<u64> = [], priv enum_ty_off: Vec<u64> = [],
+    priv callee_ty_off: Vec<u64> = [], priv const_tys: Vec<u32> = [],
+    priv has_quotes: bool = false,
+}
+
+priv fn db_def(mut b: DirectState, ref_id: DefRef) -> u32 {
+    let id = b.def_index.intern<DefRef>(mut b.def_list, ref_id)
+    assert id <= std.u32.MAX_U64
+    id.to_u32()
+}
+priv fn db_lookup_def(b: DirectState, ref_id: DefRef) -> Option<u32> {
+    match b.def_index.lookup<DefRef>(b.def_list, ref_id) {
+        Option.Some(value) => Option.Some(value.to_u32())
+        Option.None => Option.None
+    }
+}
+priv fn db_req_def(b: DirectState, ref_id: DefRef, what: str) -> u32 fails { compiler.BodyGap } { db_lookup_def(b, ref_id) ?? fail compiler.BodyGap { reason: "missing $what" } }
+@inline
+priv fn db_defs_layout(defs: DbDefs, idx: u32) -> LayoutId fails { compiler.BodyGap } {
+    let i = idx.to_u64()
+    match defs {
+        DbDefs.Refs { rows } => {
+            if i >= rows.len() { fail compiler.BodyGap { reason: "def index $i out of range in direct unit build" } }
+            let r = rows[i] ?? fail compiler.BodyGap { reason: "reference to evidence at index $i in direct unit build" }
+            match r {
+                DefRef.Layout { id } => id
+                DefRef.Unit | DefRef.Quote { .. } => fail compiler.BodyGap { reason: "expected nominal layout ref at index $i in direct unit build" }
+            }
+        }
+        DbDefs.Layouts { rows } => {
+            if i >= rows.len() { fail compiler.BodyGap { reason: "def index $i out of range in direct unit build" } }
+            rows[i]
+        }
+    }
+}
+@inline
+priv fn db_defs_get(defs: DbDefs, idx: u32) -> Option<DefRef> {
+    let i = idx.to_u64()
+    match defs {
+        DbDefs.Refs { rows } => if i < rows.len() { rows[i] } else { Option.None }
+        DbDefs.Layouts { rows } => if i < rows.len() { Option.Some(DefRef.Layout { id: rows[i] }) } else { Option.None }
+    }
+}
+/// Reserve `n` contiguous destination-type slots before recursive `db_ty_with` calls so nested
+/// nominal or callee visits append past this entry's span without interleaving.
+priv fn db_reserve_tys(mut b: DirectState, n: u64) -> u64 {
+    let off = b.resolved_tys.len()
+    if n > 0u64 {
+        b.resolved_tys.reserve(n)
+        for _i in 0u64..n { b.resolved_tys.push(0u32) }
+    }
+    off
+}
+
+priv fn db_def_at(defs: Vec<Option<DefRef>>, idx: u32) -> DefRef fails { compiler.BodyGap } {
+    if idx.to_u64() >= defs.len() { fail compiler.BodyGap { reason: "def index ${idx.to_u64()} out of range in direct unit build" } }
+    defs[idx.to_u64()] ?? fail compiler.BodyGap { reason: "reference to evidence at index ${idx.to_u64()} in direct unit build" }
+}
+priv fn db_src_unit(defs: Vec<Option<DefRef>>, idx: u32) -> UnitId fails { compiler.BodyGap } { match db_def_at(defs, idx)? { DefRef.Unit { id } => id, DefRef.Layout | DefRef.Quote { .. } => fail compiler.BodyGap { reason: "expected unit ref at index ${idx.to_u64()} in direct unit build" } } }
+priv fn db_src_layout(defs: Vec<Option<DefRef>>, idx: u32) -> LayoutId fails { compiler.BodyGap } { match db_def_at(defs, idx)? { DefRef.Layout { id } => id, DefRef.Unit | DefRef.Quote { .. } => fail compiler.BodyGap { reason: "expected nominal layout ref at index ${idx.to_u64()} in direct unit build" } } }
+priv fn db_src_quote(defs: Vec<Option<DefRef>>, idx: u32) -> DefRef fails { compiler.BodyGap } {
+    if idx.to_u64() >= defs.len() { fail compiler.BodyGap { reason: "def index ${idx.to_u64()} out of range in direct unit build" } }
+    match defs[idx.to_u64()] {
+        Option.Some(DefRef.Quote { lin }) => DefRef.Quote { lin }
+        Option.None => fail compiler.BodyGap { reason: "missing quote lineage ref at index ${idx.to_u64()} in direct unit build" }
+        Option.Some(DefRef.Unit) | Option.Some(DefRef.Layout) => fail compiler.BodyGap { reason: "expected quote lineage ref at index ${idx.to_u64()} in direct unit build" }
+    }
+}
+priv fn db_intern_node(mut b: DirectState, move node: compiler.BirTypeNode) -> u32 { b.index.intern<compiler.BirTypeNode>(mut b.layout.types, move node).to_u32() }
+
+priv fn db_compact_layouts(b: DirectState) -> Vec<LayoutId> fails { compiler.BodyGap } {
+    let out: Vec<LayoutId> = Vec.with_capacity(b.def_list.len())
+    for r in b.def_list {
+        match r {
+            DefRef.Layout { id } => out.push(id)
+            DefRef.Unit | DefRef.Quote { .. } => fail compiler.BodyGap { reason: "unexpected unit ref in layout table" }
+        }
+    }
+    out
+}
+
+priv fn db_rt(mut b: DirectState, env: DirectEmitEnv, name: str, presence: RtPresence) fails { compiler.BodyGap } {
+    if presence is RtPresence.IfPresent && env.rt_by_name.len() == 0 { return }
+    if b.rt_seen.contains(name) { return }
+    match env.rt_by_name.lookup_str(name) {
+        Option.Some(rdef) => { b.rt_seen.insert(name.clone()); b.rt_names.push(name.clone()); db_callee(mut b, env, rdef)? }
+        Option.None => if presence is RtPresence.Required { fail compiler.BodyGap { reason: "missing runtime helper during direct build: $name" } }
+    }
+}
+
+priv fn db_nominal_visit(mut b: DirectState, env: DirectEmitEnv, id: LayoutId, nom: NominalLayout) fails { compiler.BodyGap } {
+    match nom {
+        NominalLayout.Struct { fields, field_ranges, types, defs } => {
+            let _ = b.struct_seen.insert(id); b.structs.push(id)
+            if compiler.is_std_box_struct(fields, field_ranges, types) {
+                db_rt(mut b, env, "std.rt.box_alloc_cell", .IfPresent)?
+            }
+            let nf = fields.len()
+            let off = db_reserve_tys(mut b, nf)
+            b.struct_ty_off.push(off)
+            let drefs = DbDefs.Layouts { rows: defs.view_of() }
+            let memo: Vec<DbTyMemo> = []
+            for fi in 0u64..nf {
+                let dst = db_ty_with(mut b, env, types, drefs, fields[fi].ty, TyWalk.Direct, 0u32, false, mut memo)?
+                b.resolved_tys[off + fi] = dst
+            }
+        }
+        NominalLayout.Enum { variants, group, types, defs } => {
+            let _ = b.enum_seen.insert(id); b.enums.push(id)
+            let nf: u64 = 0u64
+            for v in variants { nf = nf + v.fields.len() }
+            let off = db_reserve_tys(mut b, nf)
+            b.enum_ty_off.push(off)
+            for gd in group { db_nominal(mut b, env, gd)? }
+            let drefs = DbDefs.Layouts { rows: defs.view_of() }
+            let memo: Vec<DbTyMemo> = []
+            let k: u64 = 0u64
+            for v in variants {
+                for f in v.fields {
+                    let dst = db_ty_with(mut b, env, types, drefs, f.ty, TyWalk.Direct, 0u32, false, mut memo)?
+                    b.resolved_tys[off + k] = dst
+                    k = k + 1u64
+                }
+            }
+        }
+    }
+}
+
+priv fn db_nominal(mut b: DirectState, env: DirectEmitEnv, id: LayoutId) fails { compiler.BodyGap } {
+    if b.struct_seen.contains(id) || b.enum_seen.contains(id) { return }
+    let _ = db_def(mut b, DefRef.Layout { id })
+    if env.nominal_by_id.get_view(id) is Option.Some(nom) {
+        db_nominal_visit(mut b, env, id, nom)?
+        return
+    }
+    let fallback = match b.self_fail_nom {
+        Option.Some(value) => if nominal_layout_id(value) == id { value.clone() } else { fail compiler.BodyGap { reason: "missing nominal layout during direct build" } }
+        Option.None => fail compiler.BodyGap { reason: "missing nominal layout during direct build" }
+    }
+    db_nominal_visit(mut b, env, id, fallback)?
+}
+
+priv fn db_ty_walk(
+    mut b: DirectState, env: DirectEmitEnv,
+    src_types: Vec<compiler.BirTypeNode>, src_defs: DbDefs,
+    ty: u32, walk: TyWalk, depth: u32, record_unit: bool,
+    mut memo: Vec<DbTyMemo>,
+) -> (u32, u32) fails { compiler.BodyGap } {
+    if depth >= MAX_TYPE_DEPTH { fail compiler.BodyGap { reason: "type nesting exceeded MAX_TYPE_DEPTH in direct unit build" } }
+    let idx = ty.to_u64()
+    let n = src_types.len()
+    if idx >= n { fail compiler.BodyGap { reason: "type index $idx out of range in direct unit build" } }
+    let raw = src_types[idx]
+    let zero_height = is_leaf_bir_type(raw) || raw is compiler.BirTypeNode.Struct || raw is compiler.BirTypeNode.Enum
+    if zero_height {
+        if memo.len() > 0u64 {
+            assert memo.len() == n
+            if memo[idx] is DbTyMemo.Done { dst, .. } { return (dst, 0u32) }
+        }
+        if record_unit && idx < b.unit_ty_map.len() {
+            if b.unit_ty_map[idx] is Option.Some(hit) {
+                if memo.len() > 0u64 { memo[idx] = DbTyMemo.Done { dst: hit, height: 0u32 } }
+                return (hit, 0u32)
+            }
+        }
+        if walk is TyWalk.Direct { db_ty_rt(mut b, env, raw)? }
+        let out: u32 = match raw {
+            compiler.BirTypeNode.Struct { def } | compiler.BirTypeNode.Enum { def } => {
+                let lh = db_defs_layout(src_defs, def)?
+                let d = db_def(mut b, DefRef.Layout { id: lh })
+                let s = db_intern_node(mut b, if raw is compiler.BirTypeNode.Struct { compiler.BirTypeNode.Struct { def: d } } else { compiler.BirTypeNode.Enum { def: d } })
+                if walk is TyWalk.Direct { db_nominal(mut b, env, lh)? }
+                s
+            }
+            compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar
+            | compiler.BirTypeNode.Tuple | compiler.BirTypeNode.Array | compiler.BirTypeNode.Slice
+            | compiler.BirTypeNode.Str | compiler.BirTypeNode.Buf | compiler.BirTypeNode.Fn
+            | compiler.BirTypeNode.Closure | compiler.BirTypeNode.Simd | compiler.BirTypeNode.View
+            | compiler.BirTypeNode.Mut | compiler.BirTypeNode.RuntimeCell => db_intern_node(mut b, raw.clone())
+        }
+        if memo.len() > 0u64 { memo[idx] = DbTyMemo.Done { dst: out, height: 0u32 } }
+        if record_unit && idx < b.unit_ty_map.len() { b.unit_ty_map[idx] = Option.Some(out) }
+        return (out, 0u32)
+    }
+    if memo.len() == 0u64 { memo = Vec.filled(n, DbTyMemo.Empty) }
+    assert memo.len() == n
+    match memo[idx] {
+        DbTyMemo.Done { dst, height } => {
+            if height >= MAX_TYPE_DEPTH - depth {
+                fail compiler.BodyGap { reason: "type nesting exceeded MAX_TYPE_DEPTH in direct unit build" }
+            }
+            return (dst, height)
+        }
+        DbTyMemo.Visiting => fail compiler.BodyGap { reason: "type nesting exceeded MAX_TYPE_DEPTH in direct unit build" }
+        DbTyMemo.Empty => ()
+    }
+    memo[idx] = DbTyMemo.Visiting
+    errdefer { memo[idx] = DbTyMemo.Empty }
+    if walk is TyWalk.Direct { db_ty_rt(mut b, env, raw)? }
+    let (out, height): (u32, u32) = match raw {
+        compiler.BirTypeNode.Buf { elem } | compiler.BirTypeNode.Slice { elem } | compiler.BirTypeNode.View { elem }
+        | compiler.BirTypeNode.Mut { elem } | compiler.BirTypeNode.Array { elem } | compiler.BirTypeNode.RuntimeCell { elem } => {
+            let (ne, eh) = self(mut b, env, src_types, src_defs, elem, walk, depth + 1u32, record_unit, mut memo)?
+            (db_intern_node(mut b, bir_type_with_one_kid(raw, ne)), eh + 1u32)
+        }
+        compiler.BirTypeNode.Tuple { items } => {
+            let kids = Vec.with_capacity<u32>(items.len())
+            let max_h: u32 = 0u32
+            for k in items {
+                let (nk, kh) = self(mut b, env, src_types, src_defs, k, walk, depth + 1u32, record_unit, mut memo)?
+                kids.push(nk)
+                if kh + 1u32 > max_h { max_h = kh + 1u32 }
+            }
+            (db_intern_node(mut b, compiler.BirTypeNode.Tuple { items: move kids }), max_h)
+        }
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar
+        | compiler.BirTypeNode.Struct | compiler.BirTypeNode.Enum | compiler.BirTypeNode.Str
+        | compiler.BirTypeNode.Fn | compiler.BirTypeNode.Closure | compiler.BirTypeNode.Simd => {
+            let raw_kids = bir_type_kids(raw)
+            let kids = Vec.with_capacity<u32>(raw_kids.len())
+            let max_h: u32 = 0u32
+            for k in raw_kids {
+                let (nk, kh) = self(mut b, env, src_types, src_defs, k, walk, depth + 1u32, record_unit, mut memo)?
+                kids.push(nk)
+                if kh + 1u32 > max_h { max_h = kh + 1u32 }
+            }
+            (db_intern_node(mut b, bir_type_with_kids(raw, move kids)), max_h)
+        }
+    }
+    memo[idx] = DbTyMemo.Done { dst: out, height }
+    if record_unit && idx < b.unit_ty_map.len() { b.unit_ty_map[idx] = Option.Some(out) }
+    (out, height)
+}
+
+/// Unified `BirTypeNode` interner/compactor: in `TyWalk.Compact` interns types and layout refs only
+/// (ABI/failure slicing); in `TyWalk.Direct` also pulls transitive nominal layouts and runtime helpers.
+/// `memo` is scoped to one `src_types` pool and one `TyWalk` mode on `b`; it stays empty (zero
+/// allocations) for leaf/nominal-only walks and otherwise caches `(dst, height)` plus a `Visiting`
+/// sentinel so shared branching diamonds and cycles finish in linear time with exact `MAX_TYPE_DEPTH`
+/// checks. When `record_unit` is true, also records each visited source type in `b.unit_ty_map`.
+@inline
+priv fn db_ty_with(
+    mut b: DirectState, env: DirectEmitEnv,
+    src_types: Vec<compiler.BirTypeNode>, src_defs: DbDefs,
+    ty: u32, walk: TyWalk, depth: u32, record_unit: bool,
+    mut memo: Vec<DbTyMemo>,
+) -> u32 fails { compiler.BodyGap } {
+    db_ty_walk(mut b, env, src_types, src_defs, ty, walk, depth, record_unit, mut memo)?.0
+}
+
+@inline
+priv fn db_ty(mut b: DirectState, env: DirectEmitEnv, src_types: Vec<compiler.BirTypeNode>, src_defs: Vec<Option<DefRef>>, ty: u32, walk: TyWalk, depth: u32) -> u32 fails { compiler.BodyGap } {
+    let memo: Vec<DbTyMemo> = []
+    db_ty_with(mut b, env, src_types, DbDefs.Refs { rows: src_defs.view_of() }, ty, walk, depth, false, mut memo)?
+}
+
+priv fn db_ty_lookup_activate(mut lk: DbTyLookup, n: u64) {
+    let cur = lk.mark.len()
+    if cur < n {
+        let cap = if n > cur * 2u64 { n } else { cur * 2u64 }
+        lk.mark = Vec.filled(cap, 0u32)
+        lk.hit = Vec.filled(cap, 0u32)
+        lk.epoch = 2u32
+    } else if lk.epoch >= std.u32.MAX - 2u32 {
+        for i in 0u64..cur { lk.mark[i] = 0u32 }
+        lk.epoch = 2u32
+    } else {
+        lk.epoch = lk.epoch + 2u32
+    }
+    lk.ready = true
+}
+
+@inline
+priv fn db_lookup_nom(b: DirectState, src_defs: DbDefs, raw: compiler.BirTypeNode, def: u32) -> Option<u32> {
+    if db_defs_get(src_defs, def) is Option.Some(r) && db_lookup_def(b, r) is Option.Some(value) {
+        lookup_bir_type(b.index, b.layout.types, if raw is compiler.BirTypeNode.Struct { compiler.BirTypeNode.Struct { def: value } } else { compiler.BirTypeNode.Enum { def: value } })
+    } else { Option.None }
+}
+
+@inline
+priv fn db_lookup_push_rev(mut stack: Vec<u64>, items: Vec<u32>) {
+    let j = items.len()
+    while j > 0u64 { j = j - 1u64; stack.push(items[j].to_u64() << 1u64) }
+}
+
+priv fn db_lookup_finish(b: DirectState, node: compiler.BirTypeNode, hit: Vec<u32>) -> Option<u32> {
+    let rebuilt: compiler.BirTypeNode = match node {
+        compiler.BirTypeNode.Buf { elem } | compiler.BirTypeNode.Slice { elem } | compiler.BirTypeNode.View { elem }
+        | compiler.BirTypeNode.Mut { elem } | compiler.BirTypeNode.Array { elem } | compiler.BirTypeNode.RuntimeCell { elem } =>
+            bir_type_with_one_kid(node, hit[elem.to_u64()])
+        compiler.BirTypeNode.Tuple { items } => {
+            let kids: Vec<u32> = [hit[k.to_u64()] for k in items]
+            compiler.BirTypeNode.Tuple { items: move kids }
+        }
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar
+        | compiler.BirTypeNode.Struct | compiler.BirTypeNode.Enum | compiler.BirTypeNode.Str
+        | compiler.BirTypeNode.Fn | compiler.BirTypeNode.Closure | compiler.BirTypeNode.Simd => {
+            let raw_kids = bir_type_kids(node)
+            let kids: Vec<u32> = [hit[k.to_u64()] for k in raw_kids]
+            bir_type_with_kids(node, move kids)
+        }
+    }
+    lookup_bir_type(b.index, b.layout.types, rebuilt)
+}
+
+/// Destination id of one source type from `b.index`, or None while any part is not interned yet.
+/// Callers reset `lk.ready = false` before querying a different `src_types` pool.
+/// Uses an iterative post-order stack on `lk` (bit 0 marks post-visit) so deep chains never overflow.
+priv fn db_lookup_ty(b: DirectState, src_types: Vec<compiler.BirTypeNode>, src_defs: DbDefs, ty: u32, mut lk: DbTyLookup) -> Option<u32> {
+    let idx = ty.to_u64()
+    let n = src_types.len()
+    if idx >= n { return Option.None }
+    let raw = src_types[idx]
+    if is_leaf_bir_type(raw) { return lookup_bir_type(b.index, b.layout.types, raw) }
+    if !lk.ready || lk.mark.len() < n { db_ty_lookup_activate(mut lk, n) }
+    let done = lk.epoch
+    let visiting = done - 1u32
+    let m0 = lk.mark[idx]
+    if m0 == visiting { return Option.None }
+    if m0 == done { return Option.Some(lk.hit[idx]) }
+    match raw {
+        compiler.BirTypeNode.Struct { def } | compiler.BirTypeNode.Enum { def } => {
+            let resolved = db_lookup_nom(b, src_defs, raw, def)
+            if resolved is Option.Some(value) { lk.mark[idx] = done; lk.hit[idx] = value } else { lk.mark[idx] = visiting }
+            return resolved
+        }
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar
+        | compiler.BirTypeNode.Tuple | compiler.BirTypeNode.Array | compiler.BirTypeNode.Slice
+        | compiler.BirTypeNode.Str | compiler.BirTypeNode.Buf | compiler.BirTypeNode.Fn
+        | compiler.BirTypeNode.Closure | compiler.BirTypeNode.Simd | compiler.BirTypeNode.View
+        | compiler.BirTypeNode.Mut | compiler.BirTypeNode.RuntimeCell => ()
+    }
+    lk.stack.clear()
+    lk.stack.push(idx << 1u64)
+    let ok = true
+    loop {
+        let Option.Some(entry) = lk.stack.try_pop() else { break }
+        let ci = entry >> 1u64
+        if (entry & 1u64) != 0u64 {
+            let Option.Some(value) = db_lookup_finish(b, src_types[ci], lk.hit) else { ok = false; break }
+            lk.mark[ci] = done; lk.hit[ci] = value
+            continue
+        }
+        if ci >= n { ok = false; break }
+        let m = lk.mark[ci]
+        if m == visiting { ok = false; break }
+        if m == done { continue }
+        let node = src_types[ci]
+        if is_leaf_bir_type(node) {
+            let Option.Some(value) = lookup_bir_type(b.index, b.layout.types, node) else { ok = false; break }
+            lk.mark[ci] = done; lk.hit[ci] = value
+            continue
+        }
+        lk.mark[ci] = visiting
+        match node {
+            compiler.BirTypeNode.Struct { def } | compiler.BirTypeNode.Enum { def } => {
+                let Option.Some(value) = db_lookup_nom(b, src_defs, node, def) else { ok = false; break }
+                lk.mark[ci] = done; lk.hit[ci] = value
+            }
+            compiler.BirTypeNode.Buf { elem } | compiler.BirTypeNode.Slice { elem } | compiler.BirTypeNode.View { elem }
+            | compiler.BirTypeNode.Mut { elem } | compiler.BirTypeNode.Array { elem } | compiler.BirTypeNode.RuntimeCell { elem } => {
+                lk.stack.push((ci << 1u64) | 1u64)
+                lk.stack.push(elem.to_u64() << 1u64)
+            }
+            compiler.BirTypeNode.Tuple { items } => {
+                lk.stack.push((ci << 1u64) | 1u64)
+                db_lookup_push_rev(mut lk.stack, items)
+            }
+            compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar
+            | compiler.BirTypeNode.Str | compiler.BirTypeNode.Fn | compiler.BirTypeNode.Closure
+            | compiler.BirTypeNode.Simd => {
+                let raw_kids = bir_type_kids(node)
+                lk.stack.push((ci << 1u64) | 1u64)
+                db_lookup_push_rev(mut lk.stack, raw_kids)
+            }
+        }
+    }
+    if !ok { lk.stack.clear(); return Option.None }
+    Option.Some(lk.hit[idx])
+}
+
+priv fn db_req_ty(b: DirectState, src_types: Vec<compiler.BirTypeNode>, src_defs: DbDefs, ty: u32, mut lk: DbTyLookup) -> u32 fails { compiler.BodyGap } {
+    db_lookup_ty(b, src_types, src_defs, ty, mut lk) ?? fail compiler.BodyGap { reason: "unmapped type index ${ty.to_u64()} during direct build" }
+}
+
+/// Remap `fs` against `src_types`/`src_defs` using an already-scoped `lk` (caller clears `lk.ready`).
+priv fn db_remap_fields_with(
+    b: DirectState, src_types: Vec<compiler.BirTypeNode>, src_defs: DbDefs,
+    fs: Vec<compiler.BirField>, mut lk: DbTyLookup,
+) -> Vec<compiler.BirField> fails { compiler.BodyGap } {
+    let out: Vec<compiler.BirField> = Vec.with_capacity(fs.len())
+    for i in 0u64..fs.len() {
+        out.push(compiler.BirField { name: fs[i].name.clone(), ty: db_req_ty(b, src_types, src_defs, fs[i].ty, mut lk)?, align: fs[i].align, private: fs[i].private })
+    }
+    out
+}
+
+/// Every source def's destination id, `.None` for one this unit never read.
+priv fn db_def_map(b: DirectState, src_defs: Vec<Option<DefRef>>) -> Vec<Option<u32>> {
+    [match r { Option.Some(value) => db_lookup_def(b, value), Option.None => .None } for r in src_defs]
+}
+
+/// Every source type's destination id, `.None` for one this unit never read.
+priv fn db_type_map(b: DirectState, src_types: Vec<compiler.BirTypeNode>, src_defs: Vec<Option<DefRef>>) -> Vec<Option<u32>> {
+    let n = src_types.len(); let types: Vec<Option<u32>> = Vec.with_capacity(n)
+    let defs = DbDefs.Refs { rows: src_defs.view_of() }
+    let lk = DbTyLookup {}
+    for i in 0u64..n { types.push(db_lookup_ty(b, src_types, defs, i.to_u32(), mut lk)) }
+    types
+}
+
+priv fn db_remap_enum_parts(
+    b: DirectState, group: Vec<LayoutId>, types: Vec<compiler.BirTypeNode>,
+    defs: Vec<LayoutId>, variants: Vec<compiler.BirVariantDef>, group_what: str, mut lk: DbTyLookup,
+) -> (Vec<u32>, Vec<compiler.BirVariantDef>) fails { compiler.BodyGap } {
+    let lg: Vec<u32> = [db_req_def(b, DefRef.Layout { id: g }, group_what)? for g in group]
+    lk.ready = false
+    let drefs = DbDefs.Layouts { rows: defs.view_of() }
+    let vs: Vec<compiler.BirVariantDef> = Vec.with_capacity(variants.len())
+    for i in 0u64..variants.len() {
+        vs.push(compiler.BirVariantDef { name: variants[i].name.clone(), fields: db_remap_fields_with(b, types, drefs, variants[i].fields, mut lk)?, field_ranges: variants[i].field_ranges.clone() })
+    }
+    (lg, vs)
+}
+
+/// Resolve any `fails_opt` variant field type not already visited during `db_walk_fn` (such as an
+/// error payload interned only via `env.nominal_by_id`), leaving uninterned slots `.None` so
+/// `db_remap_unit_fn` reports the same `BodyGap` as `db_type_map`.
+priv fn db_fill_fails_types(
+    b: DirectState, fails_opt: Option<compiler.BirEnumDef>,
+    src_types: Vec<compiler.BirTypeNode>, src_defs: Vec<Option<DefRef>>,
+    mut ty_map: Vec<Option<u32>>, mut lk: DbTyLookup,
+) {
+    let Option.Some(fen) = fails_opt else { return }
+    let defs = DbDefs.Refs { rows: src_defs.view_of() }
+    let started = false
+    for v in fen.variants {
+        for fld in v.fields {
+            let ti = fld.ty.to_u64()
+            if ti < ty_map.len() && ty_map[ti] is Option.None {
+                if !started { lk.ready = false; started = true }
+                let mapped = db_lookup_ty(b, src_types, defs, fld.ty, mut lk)
+                ty_map[ti] = mapped
+            }
+        }
+    }
+}
+
+priv fn db_callee(mut b: DirectState, env: DirectEmitEnv, id: UnitId) fails { compiler.BodyGap } {
+    let _ = db_def(mut b, DefRef.Unit { id })
+    if !b.callee_seen.insert(id) { return }
+    b.callees.push(id)
+    let Option.Some(c) = env.callee_by_id.get_view(id) else { fail compiler.BodyGap { reason: "missing callee ABI during direct build" } }
+    let np = c.params.len()
+    let off = db_reserve_tys(mut b, np + 1u64)
+    b.callee_ty_off.push(off)
+    let drefs = DbDefs.Layouts { rows: c.defs.view_of() }
+    let memo: Vec<DbTyMemo> = []
+    let ret_ty = db_ty_with(mut b, env, c.types, drefs, c.return_type, TyWalk.Direct, 0u32, false, mut memo)?
+    b.resolved_tys[off + np] = ret_ty
+    for pi in 0u64..np {
+        let pty = db_ty_with(mut b, env, c.types, drefs, c.params[pi].ty, TyWalk.Direct, 0u32, false, mut memo)?
+        b.resolved_tys[off + pi] = pty
+    }
+    if env.failure_by_id.get_view(id) is Option.Some(fs) { let rl = fs.result_layout; let _ = b.result_enums.insert(rl); db_nominal(mut b, env, rl)? }
+}
+
+priv fn db_const(mut b: DirectState, env: DirectEmitEnv, id: UnitId) fails { compiler.BodyGap } {
+    let _ = db_def(mut b, DefRef.Unit { id })
+    if !b.const_seen.insert(id) { return }
+    let slot = b.consts.len()
+    b.consts.push(id)
+    b.const_tys.push(0u32)
+    let Option.Some(cs) = env.const_by_id.get_view(id) else { fail compiler.BodyGap { reason: "missing constant slice during direct build" } }
+    let memo: Vec<DbTyMemo> = []
+    let cty = db_ty_with(mut b, env, cs.types, DbDefs.Layouts { rows: cs.defs.view_of() }, cs.ty, TyWalk.Direct, 0u32, false, mut memo)?
+    b.const_tys[slot] = cty
+}
+
+priv fn db_unit_ty(mut b: DirectState, env: DirectEmitEnv, src_types: Vec<compiler.BirTypeNode>, src_defs: Vec<Option<DefRef>>, ty: u32) fails { compiler.BodyGap } {
+    let idx = ty.to_u64()
+    if idx < b.unit_ty_map.len() && b.unit_ty_map[idx] is Option.Some { return }
+    let memo: Vec<DbTyMemo> = std.mem.take(mut b.unit_ty_memo)
+    defer { b.unit_ty_memo = move memo }
+    let _ = db_ty_with(mut b, env, src_types, DbDefs.Refs { rows: src_defs.view_of() }, ty, TyWalk.Direct, 0u32, true, mut memo)?
+}
+
+priv fn db_visit_operands(
+    mut b: DirectState, env: DirectEmitEnv,
+    src_types: Vec<compiler.BirTypeNode>, src_defs: Vec<Option<DefRef>>,
+    operands: Vec<compiler.OpOperand>,
+) fails { compiler.BodyGap } {
+    for operand in operands {
+        match operand {
+            .Type(id) => db_unit_ty(mut b, env, src_types, src_defs, id)?
+            .Layout(id) => db_nominal(mut b, env, db_src_layout(src_defs, id)?)?
+            .Callee(id) => db_callee(mut b, env, db_src_unit(src_defs, id)?)?
+            .Quote(id) => { let _ = db_def(mut b, db_src_quote(src_defs, id)?); b.has_quotes = true }
+            .Const(id) => db_const(mut b, env, db_src_unit(src_defs, id)?)?
+        }
+    }
+}
+
+priv fn db_own(
+    mut b: DirectState, env: DirectEmitEnv,
+    src_types: Vec<compiler.BirTypeNode>, src_defs: Vec<Option<DefRef>>,
+    op: compiler.OwnershipOp, mut operands: Vec<compiler.OpOperand>,
+) fails { compiler.BodyGap } {
+    operands.truncate(0)
+    compiler.BirIds.push_operands(op, mut operands)
+    db_visit_operands(mut b, env, src_types, src_defs, operands)?
+}
+
+priv fn db_const_buf(mut b: DirectState, id: UnitId, fields: Vec<u64>) {
+    for cb in b.const_bufs { if cb.id == id && cb.fields == fields { return } }
+    b.const_bufs.push(DirectBufRead { id, fields: fields.clone() })
+}
+
+priv fn db_op(
+    mut b: DirectState, env: DirectEmitEnv,
+    src_types: Vec<compiler.BirTypeNode>, src_defs: Vec<Option<DefRef>>,
+    op: compiler.BirOp, mut operands: Vec<compiler.OpOperand>,
+) fails { compiler.BodyGap } {
+    compiler.bir_op_operands(op, mut operands)
+    db_visit_operands(mut b, env, src_types, src_defs, operands)?
+    match op {
+        .BufLen { source: .Const { def, fields }, .. } | .BufGet { source: .Const { def, fields }, .. } =>
+            db_const_buf(mut b, db_src_unit(src_defs, def)?, fields)
+        _ => ()
+    }
+    db_rt_bits(mut b, env, rt_op_bits(op), .Required)?
+}
+
+/// Bind every runtime helper whose need bit is set in `bits`.
+priv fn db_rt_bits(mut b: DirectState, env: DirectEmitEnv, bits: u64, presence: RtPresence) fails { compiler.BodyGap } {
+    if bits == 0 || (presence is RtPresence.IfPresent && env.rt_by_name.len() == 0) { return }
+    for r in RT_HELPERS {
+        if (bits & rt_need_bit(r.need)) != 0 { db_rt(mut b, env, r.name, presence)? }
+    }
+}
+
+/// Bind implicit runtime glue helpers referenced by one `BirTypeNode` during direct lowering.
+/// `Channel`/`Sink` drop glue (`llvm_type_glue.write_runtime_cell_buf_drop`) only calls
+/// `RT_BUF_FREE_SIZED`, so it stays narrower than `direct_kind_bits`'s full `BufGlue` supply bit.
+priv fn db_ty_rt(mut b: DirectState, env: DirectEmitEnv, raw: compiler.BirTypeNode) fails { compiler.BodyGap } {
+    if env.rt_by_name.len() == 0 { return }
+    match bir_node_kind(raw) {
+        .RuntimeCell { kind: .Channel } | .RuntimeCell { kind: .Sink } =>
+            db_rt(mut b, env, RT_BUF_FREE_SIZED, .IfPresent)?
+        kind => db_rt_bits(mut b, env, direct_kind_bits(kind), .IfPresent)?
+    }
+}
+
+priv fn db_walk_fn(
+    mut b: DirectState, env: DirectEmitEnv, id: UnitId,
+    f: compiler.BirFunction, src_defs: Vec<Option<DefRef>>, types: Vec<compiler.BirTypeNode>,
+) fails { compiler.BodyGap } {
+    b.unit_ty_map = Vec.filled(types.len(), Option<u32>.None)
+    b.unit_ty_memo = []
+    let _ = db_def(mut b, if f.def.to_u64() < src_defs.len() { src_defs[f.def.to_u64()] ?? DefRef.Unit { id } } else { DefRef.Unit { id } })
+    db_unit_ty(mut b, env, types, src_defs, f.return_type)?
+    for p in f.params { db_unit_ty(mut b, env, types, src_defs, p.ty)? }
+    for s in f.slots { db_unit_ty(mut b, env, types, src_defs, s.ty)? }
+    for r in f.reg_types { db_unit_ty(mut b, env, types, src_defs, r)? }
+    let operands: Vec<compiler.OpOperand> = []
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            db_op(mut b, env, types, src_defs, f.blocks[bi].insts[ii].op, mut operands)?
+            // A C call's UTF-8 checks read the unit's layouts and callee ABIs, which only `f` places.
+            db_rt_bits(mut b, env, rt_op_utf8_bits_unit(env, types, src_defs, f, f.blocks[bi].insts[ii].op), .Required)?
+            if f.blocks[bi].insts[ii].ownership is Option.Some(value) { db_own(mut b, env, types, src_defs, value, mut operands)? }
+        }
+    }
+    if f.fails is Option.Some(fen) { let eh = db_src_layout(src_defs, fen.def)?; let _ = b.result_enums.insert(eh); db_nominal(mut b, env, eh)? }
+}
+
+priv fn db_leaf_matches_callee(lf: compiler.BirFunction, c: compiler.UnitCallee) -> bool {
+    c.signature_mismatch(lf) is .None && compiler.checks_requires(lf) == c.caller_site
+}
+
+/// Remap a function's type/def ids via `relocate` (`reloc.blood`), canonicalizing debug names/spans
+/// and clearing non-unit headers while keeping failure-enum recursive groups. `copy` is remapped in
+/// place and `types`/`defs` move into its `Reloc`, so no body or table is copied.
+priv fn db_remap_unit_fn(move types: Vec<Option<u32>>, move defs: Vec<Option<u32>>, move copy: compiler.BirFunction) -> compiler.BirFunction fails { blood.Unsupported } {
+    let fails_raw = std.mem.replace<Option<compiler.BirEnumDef>>(mut copy.fails, Option.None)
+    copy.call_muts = []; copy.wired = []; copy.needs = []; copy.call_caps = []
+    let def = fast_map_id(defs, copy.def)?
+    let fails_opt: Option<compiler.BirEnumDef> = match fails_raw {
+        Option.Some(value) => Option.Some { value: compiler.BirEnumDef {
+            def: fast_map_id(defs, value.def)?,
+            variants: [compiler.BirVariantDef { name: v.name.clone(), fields: [compiler.BirField { name: fld.name.clone(), ty: fast_map_id(types, fld.ty)?, align: fld.align, private: fld.private } for fld in v.fields], field_ranges: v.field_ranges.clone() } for v in value.variants],
+            group: [fast_map_id(defs, g)? for g in value.group], repr: value.repr, align: value.align, linear: value.linear, copy: value.copy,
+        } }
+        Option.None => Option.None
+    }
+    let out = relocate(move copy, Reloc.of(move types, move defs, def))?
+    for param in mut out.params { param.name = "" }
+    for slot in mut out.slots { slot.name = "" }
+    for bi in 0..out.blocks.len() {
+        out.blocks[bi].label = ""
+        for ii in 0..out.blocks[bi].insts.len() { out.blocks[bi].insts[ii].body_start = 0; out.blocks[bi].insts[ii].body_len = 0 }
+    }
+    out.fails = fails_opt
+    out
+}
+
+priv fn db_remap_unit_fn_gap(move types: Vec<Option<u32>>, move defs: Vec<Option<u32>>, move f: compiler.BirFunction) -> compiler.BirFunction fails { compiler.BodyGap } {
+    let call_muts = reloc_call_muts_gap(std.mem.replace<Vec<compiler.BirCallMut>>(mut f.call_muts, []), defs)?
+    let out = try { db_remap_unit_fn(move types, move defs, move f)? } catch { blood.Unsupported { .. } => fail compiler.BodyGap { reason: "direct unit remap saw an unmapped or out-of-range type or def index" } }
+    out.call_muts = call_muts
+    out
+}
+
+/// A constant's unit input when its nominal layouts are already interned in `nom_env`
+/// (`DirectEmitEnv.of_nominals`), built once per program and lent to every constant.
+pub fn direct_const_unit_input_with_nominals(
+    id: UnitId, baked: blood.Baked, row: u64, env: blood.Sigs,
+    nom_env: DirectEmitEnv, target: str, mode: ConstEmitMode,
+) -> compiler.ConstUnitInput fails { blood.Unsupported, compiler.BodyGap } {
+    if baked.root.to_u64() >= baked.nodes.len() { fail link_stop(LinkStop.ConstPool) }
+    let cx = cx_layouts(); let root_ty = const_project_ty(baked, row, env, mut cx)?
+    let cb = DirectState {}
+    let ty_memo: Vec<DbTyMemo> = []
+    let ty = db_ty_with(mut cb, nom_env, cx.types, DbDefs.Layouts { rows: cx.layout_defs.view_of() }, root_ty, TyWalk.Direct, 0u32, false, mut ty_memo)?
+    let (unit_structs, unit_enums) = direct_finish_nominals(mut cb, nom_env)?
+    let layouts = db_compact_layouts(cb)?
+    let local_m = compiler.nominal_unit_module(cb.layout.types, unit_structs, unit_enums, layouts.len())
+    let hash_ids = Map.with_capacity<blood.Hash, u32>(layouts.len())
+    for i in 0..layouts.len() { hash_ids.insert(layout_id_hash(layouts[i]), i.to_u32()) }
+    let input = const_input_indexed(baked, row, env, hash_ids)?; let val_memo = Map.new<u64, ConstMemoEntry>(); let cpool = ConstPool {}
+    let baked_root = const_value(input, baked.root, ty, local_m, mut val_memo, mut cpool)?
+    let llvm_target = compiler.target_from_triple(target) ?? fail compiler.BodyGap { reason: "unknown target triple in direct_const_unit_input: $target" }
+    local_m.baked = cpool.nodes; let memo = compiler.abi_memo_for(local_m, llvm_target); let sa = compiler.type_size_align(local_m, mut memo, ty); let sym = unit_const_sym(id)?
+    if mode is ConstEmitMode.ZeroedTrap {
+        return compiler.check_const_unit_input(compiler.ConstUnitInput {
+            target: target.clone(), sym, zeroed: true, ty, types: cb.layout.types, structs: unit_structs, enums: unit_enums,
+            align: sa.align, bytes: [], ptrs: [], side: [], strings: [],
+        })?
+    }
+    let baker = compiler.const_baker(local_m, compiler.static_strings())
+    let packed = compiler.bake(mut baker, mut memo, baked_root, ty, sa.size) ?? fail compiler.BodyGap { reason: "const did not bake for its direct unit: ${unit_id_hex(id, 24)}" }
+    compiler.check_const_unit_input(compiler.pack_baked_const_unit(target.clone(), sym, ty, cb.layout.types, unit_structs, unit_enums, sa.align, baker, packed))?
+}
+
+/// Build `UnitInput` with eligible cross-unit `available_externally` leaves remapped into
+/// the caller's type/def/callee/const/rt tables (skipping `skip_leaf_ids` and any cycles).
+pub fn direct_unit_input_with_leaves(
+    id: UnitId, f: compiler.BirFunction, refs: Vec<Option<DefRef>>, types: Vec<compiler.BirTypeNode>,
+    steps: compiler.StepCount, opts: UnitDirectOptions, rt_table: Vec<compiler.UnitRtDecl>, env: DirectEmitEnv,
+    leaf_candidates: Vec<DirectLeafCandidate>, skip_leaf_ids: Set<UnitId>,
+) -> DirectUnitWithLeaves fails { std.Malformed, compiler.BodyGap } {
+    let leaf_calls: Vec<Vec<UnitId>> = [direct_fn_call_targets(c.function, c.refs) for c in leaf_candidates]
+    let leaf_idxs: Vec<u64> = [i for i in 0..leaf_candidates.len()]
+    direct_unit_input_with_leaf_pool(id, f.clone(), refs, types, steps, opts, rt_table, env, leaf_candidates, leaf_calls, leaf_idxs, skip_leaf_ids, LeafPoolFilter.Unchecked)?
+}
+
+/// [[direct_unit_input_with_leaves]] over the pool leaves `leaf_idxs` names, read in place:
+/// `leaf_calls[i]` holds pool leaf `i`'s direct callees ([[direct_fn_call_targets]]), so a
+/// caller that lends one decoded pool to many units copies and re-walks no leaf body. `f` is
+/// remapped in place into the unit's function. When `pool_filter` is `LeafPoolFilter.PreFiltered`,
+/// the caller guarantees `leaf_idxs` is already acyclic and passed [[direct_leaf_eligible]] and
+/// [[direct_leaf_matches_env]] against `env`; per-unit exclusions (`id`, `skip_leaf_ids`, and
+/// direct callers of `id`) and the post-remap [[db_leaf_matches_callee]] guard still run. With no
+/// `leaf_idxs` this is [[direct_unit_input_with_env]] with an owned `f`.
+pub fn direct_unit_input_with_leaf_pool(
+    id: UnitId, move f: compiler.BirFunction, refs: Vec<Option<DefRef>>, types: Vec<compiler.BirTypeNode>,
+    steps: compiler.StepCount, opts: UnitDirectOptions, rt_table: Vec<compiler.UnitRtDecl>, env: DirectEmitEnv,
+    leaf_pool: Vec<DirectLeafCandidate>, leaf_calls: Vec<Vec<UnitId>>, leaf_idxs: Vec<u64>, skip_leaf_ids: Set<UnitId>,
+    pool_filter: LeafPoolFilter,
+) -> DirectUnitWithLeaves fails { std.Malformed, compiler.BodyGap } {
+    let self_fail: Option<LayoutId> = match f.fails { Option.Some(fen) => Option.Some(db_src_layout(refs, fen.def)?), Option.None => Option.None }
+    let self_fail_nom: Option<NominalLayout> = if f.fails is Option.Some(fen) && self_fail is Option.Some(eh) && !env.nominal_by_id.contains(eh) {
+        let group: Vec<LayoutId> = [db_src_layout(refs, gd)? for gd in fen.group]
+        let lay_defs: Vec<LayoutId> = [match r { Option.Some(DefRef.Layout { id: lid }) => lid, Option.Some(DefRef.Unit) | Option.Some(DefRef.Quote { .. }) | Option.None => layout_id_content(blood.zero_hash()) } for r in refs]
+        Option.Some(NominalLayout.Enum { id: eh, variants: fen.variants.clone(), group, types: types.clone(), defs: lay_defs })
+    } else { Option.None }
+    let b = DirectState { self_fail_nom }
+    db_walk_fn(mut b, env, id, f, refs, types)?
+    let unit_ty_map: Vec<Option<u32>> = std.mem.take(mut b.unit_ty_map)
+    let selected_idxs: Vec<u64> = []
+    let leaf_ty_maps: Vec<Vec<Option<u32>>> = []
+    let has_external_callee = b.callees.len() > 1u64 || (b.callees.len() == 1u64 && b.callees[0] != id)
+    if leaf_idxs.len() > 0u64 && has_external_callee && steps is compiler.StepCount.Off {
+        let nc = leaf_idxs.len()
+        let cand_by_id = Map.with_capacity<UnitId, u64>(nc)
+        if pool_filter is LeafPoolFilter.PreFiltered {
+            for i in leaf_idxs {
+                let cid_i = leaf_pool[i].id
+                if cid_i != id && !skip_leaf_ids.contains(cid_i) && !leaf_calls[i].contains(id) {
+                    cand_by_id.insert(cid_i, i)
+                }
+            }
+        } else {
+            let acyclic = direct_acyclic_leaf_ids_indexed(leaf_pool, leaf_calls, leaf_idxs)
+            for i in leaf_idxs {
+                let cid_i = leaf_pool[i].id
+                if cid_i != id && !skip_leaf_ids.contains(cid_i) && acyclic.contains(cid_i) && !leaf_calls[i].contains(id)
+                    && direct_leaf_eligible(leaf_pool[i].function, leaf_pool[i].types) && direct_leaf_matches_env(leaf_pool[i], env) {
+                    cand_by_id.insert(cid_i, i)
+                }
+            }
+        }
+        if cand_by_id.len() > 0 {
+            let selected_set = Set.new<UnitId>()
+            let other_count: u64 = 0; let other_ops: u64 = 0
+            let frontier = direct_fn_call_targets(f, refs)
+            for rn in b.rt_names { if env.rt_by_name.lookup_str(rn) is Option.Some(rdef) { push_unique_unit(mut frontier, rdef) } }
+            let depth: u64 = 0
+            while depth < DIRECT_LEAF_MAX_DEPTH && frontier.len() > 0 {
+                let next_frontier: Vec<UnitId> = []
+                for cid in frontier {
+                    if selected_set.contains(cid) { continue }
+                    let Option.Some(ci) = cand_by_id.get_cloned(cid) else { continue }
+                    let cops = direct_leaf_op_count(leaf_pool[ci].function)
+                    // An explicit `@inline` is the author's promise that this body belongs in the
+                    // caller, so it is eviction-immune exactly like a tiny unmarked leaf: the
+                    // per-unit budget only shapes the implicit Tier-2 kernels.
+                    let immune = leaf_pool[ci].function.always_inline || leaf_pool[ci].function.inline_hint || cops <= compiler.INLINE_LEAF_MAX
+                    if !immune && (other_count >= DIRECT_LEAF_MAX_PER_UNIT || other_ops + cops > DIRECT_LEAF_OPS_PER_UNIT) { continue }
+                    db_walk_fn(mut b, env, leaf_pool[ci].id, leaf_pool[ci].function, leaf_pool[ci].refs, leaf_pool[ci].types)?
+                    leaf_ty_maps.push(std.mem.take(mut b.unit_ty_map))
+                    let _ = selected_set.insert(cid); selected_idxs.push(ci)
+                    if !immune { other_count = other_count + 1u64; other_ops = other_ops + cops }
+                    for sub in leaf_calls[ci] { if !selected_set.contains(sub) { next_frontier.push(sub) } }
+                }
+                frontier = next_frontier; depth = depth + 1u64
+            }
+        }
+    }
+    let lk = DbTyLookup {}
+    let (structs, enums) = direct_finish_nominals_with(mut b, env, mut lk)?
+    let callees = db_finish_callees(b, env, id, mut lk)?
+    let (runtime, consts) = db_finish_tables(b, env, mut lk)?
+    db_fill_fails_types(b, f.fails, types, refs, mut unit_ty_map, mut lk)
+    let uf = db_remap_unit_fn_gap(move unit_ty_map, db_def_map(b, refs), move f)?
+    let leaves: Vec<compiler.UnitLeaf> = Vec.with_capacity(selected_idxs.len())
+    let leaf_ids: Vec<UnitId> = Vec.with_capacity(selected_idxs.len())
+    if selected_idxs.len() > 0u64 {
+        // `callees[i].def` is the distinct def of a distinct callee unit, and `fn_sym` depends only on
+        // the unit's symbol and label (never its fallibility), so matching by def is matching by symbol.
+        let callee_by_def = Map.with_capacity<u32, u64>(callees.len())
+        for i in 0u64..callees.len() { callee_by_def.insert(callees[i].def, i) }
+        for si in 0u64..selected_idxs.len() {
+            let ci = selected_idxs[si]
+            let cand_id = leaf_pool[ci].id
+            let hit: Option<u64> = match db_lookup_def(b, DefRef.Unit { id: cand_id }) { Option.Some(d) => callee_by_def.get_cloned(d), Option.None => Option<u64>.None }
+            if hit is Option.Some(cidx) {
+                let lsym = compiler.unit_sym_text(callees[cidx].syms.fn_sym)
+                let ltm: Vec<Option<u32>> = std.mem.take(mut leaf_ty_maps[si])
+                db_fill_fails_types(b, leaf_pool[ci].function.fails, leaf_pool[ci].types, leaf_pool[ci].refs, mut ltm, mut lk)
+                let luf = db_remap_unit_fn_gap(move ltm, db_def_map(b, leaf_pool[ci].refs), leaf_pool[ci].function.clone())?
+                if db_leaf_matches_callee(luf, callees[cidx]) {
+                    let ldecl = match env.callee_by_id.get_view(cand_id) {
+                        Option.Some(ca) => compiler.render_effect_attrs(compiler.FnEffect { memory: ca.memory, willreturn: ca.willreturn }),
+                        Option.None => ""
+                    }
+                    leaves.push(compiler.UnitLeaf { sym: lsym, function: luf, decl_attrs: ldecl }); leaf_ids.push(cand_id)
+                } else {
+                    fail compiler.BodyGap { reason: "attached leaf ABI mismatched callee after remap in direct unit build" }
+                }
+            }
+        }
+    }
+    let self_owner: Option<compiler.SymbolHash> = match env.failure_by_id.get_view(id) { Option.Some(fs) => fs.fail_exit_owner, Option.None => Option<compiler.SymbolHash>.None }
+    let self_sym = db_unit_fn_syms(
+        id, self_fail, self_owner, env.label_by_id.get_cloned(id), env.blame_by_id.get_cloned(id),
+    )?
+    let eff_steps = compiler.effective_unit_steps(self_sym.unit_name, steps)
+    let rt_decls = db_select_rt_decls(rt_table, env, uf, eff_steps, opts.unchecked_bounds, b.layout.types, enums, leaves)?
+    let self_decl = if steps is compiler.StepCount.Off {
+        match env.callee_by_id.get_view(id) {
+            Option.Some(ca) => compiler.render_effect_attrs(compiler.FnEffect { memory: ca.memory, willreturn: ca.willreturn }),
+            Option.None => ""
+        }
+    } else { "" }
+    let quotes: Vec<compiler.UnitQuote> = if b.has_quotes {
+        let qs: Vec<compiler.UnitQuote> = []
+        for i in 0u64..b.def_list.len() {
+            if b.def_list[i] is DefRef.Quote { lin } { qs.push(compiler.UnitQuote { def: i.to_u32(), lin }) }
+        }
+        qs
+    } else { [] }
+    let input = compiler.UnitInput {
+        target: opts.target.clone(), self_sym, function: uf, steps: eff_steps,
+        located: opts.located, unchecked_bounds: opts.unchecked_bounds, recoverable_handles: opts.recoverable_handles,
+        types: b.layout.types, structs, enums, callees, runtime, services: [], consts, rt_decls, leaves, decl_attrs: self_decl,
+        apple_objc: opts.apple_objc, simd_isa: opts.simd_isa, rt_mode: opts.rt_mode,
+        target_attrs: opts.target_attrs.clone(), nominal_hashes_verified: true,
+        quotes,
+    }
+    DirectUnitWithLeaves { defs: DirectUnitInputDefs { input, folded: b.def_list }, leaf_ids }
+}
+
+/// `defs.input` with each callee's `clean_buf_params` read from `clean` through the unit's def
+/// table (`folded` is indexed by unit def), and `never_static_params` for the unit's own function.
+pub fn direct_unit_with_buf_facts(move defs: DirectUnitInputDefs, clean: Map<UnitId, u64>, never_static_params: u64) -> compiler.UnitInput {
+    let DirectUnitInputDefs { input, folded } = defs
+    for callee in mut input.callees {
+        let lid = callee.def.to_u64()
+        if lid < folded.len() && folded[lid] is DefRef.Unit { id } && clean.get_cloned(id) is Option.Some(value) && callee.clean_buf_params != value {
+            callee.clean_buf_params = value
+        }
+    }
+    input.never_static_params = never_static_params
+    input
+}
+
+pub fn direct_unit_input_with_env(
+    id: UnitId, f: compiler.BirFunction, refs: Vec<Option<DefRef>>, types: Vec<compiler.BirTypeNode>,
+    steps: compiler.StepCount, opts: UnitDirectOptions, rt_table: Vec<compiler.UnitRtDecl>, env: DirectEmitEnv,
+) -> DirectUnitInputDefs fails { std.Malformed, compiler.BodyGap } {
+    direct_unit_input_with_leaves(id, f, refs, types, steps, opts, rt_table, env, [], Set.new<UnitId>())?.defs
+}

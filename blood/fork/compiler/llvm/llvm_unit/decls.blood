@@ -1,0 +1,750 @@
+/// Reference scanning, C/runtime/callee declaration rows, layout glue emission,
+/// and `dev_type_glue` helpers for `llvm_unit.blood`.
+namespace compiler;
+
+pub fn push_fn_declare(mut out: str, m: BirModule, mut memo: EmitMemo, abi: FnAbi, return_type: u32, sym: str, cold: bool) {
+    out.push(ir_fn_decl(IrFnDef { ret: render_ret_signature(m, return_type, abi.ret), cold, ..ir_fn_head(abi, llvm_sret_ty(m, mut memo, abi.ret), sym, IrLinkage.Hidden, "", "") }))
+}
+
+priv const DEDUP_SET_THRESHOLD: u64 = 8u64
+
+pub struct UnitRefs {
+    tys: Vec<u32>, enums: Vec<u32>, callees: Vec<u32>, consts: Vec<u32>, slices: Vec<u32>,
+    closures: Vec<(u32, ClosureGlue)>, cb_targets: Vec<u32>, cb_encs: Vec<(u32, CCallback)>,
+    cb_list: Vec<(u32, CCallback)>, objc_blocks: Vec<(u32, ObjcBlockKind, CCallback)>,
+    fail_exits: Vec<u32>,
+    objc_sels: Vec<str>, objc_classes: Vec<str>,
+    callee_set: Set<u32> = Set.new<u32>(),
+    /// Lazy dedup overlay for `consts` once its length exceeds `16` (`SpillU32Set`).
+    priv consts_spill: SpillU32Set = SpillU32Set {},
+    /// Lazy dedup overlay for `slices` once its length exceeds `16` (`SpillU32Set`).
+    priv slices_spill: SpillU32Set = SpillU32Set {},
+    /// Lazy dedup overlay for `cb_targets` once its length exceeds `16` (`SpillU32Set`).
+    priv cb_targets_spill: SpillU32Set = SpillU32Set {},
+    /// Lazy dedup overlay for `fail_exits` once its length exceeds `16` (`SpillU32Set`).
+    priv fail_exits_spill: SpillU32Set = SpillU32Set {},
+}
+
+pub fn empty_unit_refs() -> UnitRefs {
+    UnitRefs { tys: Vec.new(), enums: Vec.new(), callees: Vec.new(), consts: Vec.new(), slices: Vec.new(), closures: Vec.new(), cb_targets: Vec.new(), cb_encs: Vec.new(), cb_list: Vec.new(), objc_blocks: Vec.new(), fail_exits: Vec.new(), objc_sels: Vec.new(), objc_classes: Vec.new() }
+}
+
+
+priv fn unit_refs_has_callee(refs: UnitRefs, key: u32) -> bool {
+    if refs.callee_set.is_empty() { has_index(refs.callees, key) } else { refs.callee_set.contains(key) }
+}
+
+pub fn add_callee(mut refs: UnitRefs, m: BirModule, mut memo: AbiMemo, key: u32) {
+    let n = refs.callees.len()
+    let is_new = if refs.callee_set.is_empty() {
+        if n <= DEDUP_SET_THRESHOLD {
+            !has_index(refs.callees, key)
+        } else {
+            refs.callee_set.reserve(n + 1u64)
+            for i in 0..n { let _ = refs.callee_set.insert(refs.callees[i]) }
+            refs.callee_set.insert(key)
+        }
+    } else {
+        refs.callee_set.insert(key)
+    }
+    if is_new {
+        refs.callees.push(key)
+        if fn_row(memo.functions, key) is Option.Some(row) {
+            let cf = m.functions[row].function
+            refs.tys.push(cf.return_type)
+            for p in cf.params { refs.tys.push(p.ty) }
+            push_fn_fail_types(cf, mut refs.tys)
+        }
+    }
+}
+
+priv fn add_const_ref(mut refs: UnitRefs, m: BirModule, memo: EmitMemo, def: u32) {
+    if insert_seen_u32(mut refs.consts, mut refs.consts_spill, def) {
+        let found = match memo.mode {
+            LlvmEmitMode.Module => const_row(memo.module_consts, def)
+            LlvmEmitMode.Unit => const_row_scan(m, def)
+        }
+        if found is Option.Some(row) { refs.tys.push(m.consts[row].ty) }
+    }
+}
+
+pub fn scan_unit_ops(m: BirModule, mut memo: EmitMemo, f: BirFunction, ops: Vec<BirOp>, mut strings: StaticStrings, mut refs: UnitRefs) fails { BodyGap } {
+    push_fn_types(f, mut refs.tys)
+    push_fn_fail_types(f, mut refs.tys)
+    for oi in 0..ops.len() {
+        match ops[oi] {
+            BirOp.StrConst { value, .. } => { intern(mut strings, value); () }
+            BirOp.LoadConstDef { dst, def_hash } => match memo_static_const_text(m, memo, def_hash) {
+                Option.Some(value) => { intern(mut strings, value); () }
+                Option.None => if memo_static_const_literal(m, memo, f.reg_types[dst.to_u64()], def_hash) is Option.None { add_const_ref(mut refs, m, memo, def_hash) }
+            }
+            BirOp.BufGet { source: BirBufRead.Const { def, .. }, .. } => add_const_ref(mut refs, m, memo, def)
+            BirOp.Call { callee, .. } => add_callee(mut refs, m, mut memo.abi, callee)
+            BirOp.MakeFn { dst, code, captures } => {
+                if captures.len() > 0 { fail BodyGap { reason: "capturing MakeFn is not supported; use MakeStackFn" } }
+                add_callee(mut refs, m, mut memo.abi, code)
+                match m.types[f.reg_types[dst.to_u64()].to_u64()] {
+                    BirTypeNode.Fn { params, ret } =>
+                        refs.closures.push((code, ClosureGlue { params: params.clone(), ret, caps: [] }))
+                    BirTypeNode.Closure { params, ret, forwards_fails } =>
+                        refs.closures.push((code, ClosureGlue { params: params.clone(), ret, caps: [], forwards_fails }))
+                    _ => ()
+                }
+            }
+            BirOp.MakeStackFn { dst, code, captures } => {
+                add_callee(mut refs, m, mut memo.abi, code)
+                match m.types[f.reg_types[dst.to_u64()].to_u64()] {
+                    BirTypeNode.Closure { params, ret, forwards_fails } => {
+                        let cap_tys: Vec<u32> = [match cap { BirCallArg.ByPlace { place, .. } => place_ty(f, place), BirCallArg.ByValue { reg, .. } => f.reg_types[reg.to_u64()] } for cap in captures]
+                        refs.closures.push((code, ClosureGlue { params: params.clone(), ret, caps: cap_tys, forwards_fails }))
+                    }
+                    _ => fail BodyGap { reason: "a stack closure is typed as an owning fn: dropping it would free the caller's stack" }
+                }
+            }
+            BirOp.ArenaAllocSlice { elem_ty, .. } => {
+                refs.tys.push(elem_ty)
+                if owns_buf(m, elem_ty, mut memo.abi) && !spill_u32_has(refs.slices, mut refs.slices_spill, elem_ty) {
+                    spill_u32_push(mut refs.slices, mut refs.slices_spill, elem_ty)
+                }
+            }
+            .TypeSize { ty, .. } | .RtCellAddr { ty, .. } => refs.tys.push(ty)
+            BirOp.MakeEnum { enum_hash, .. } | BirOp.BufPushWithinCap { enum_hash, .. } | BirOp.ExtractEnumTag { enum_hash, .. } | BirOp.ExtractEnumField { enum_hash, .. }
+            | BirOp.ConstructRec { enum_hash, .. } | BirOp.TakeRec { enum_hash, .. } => refs.enums.push(enum_hash)
+            BirOp.CCall { sig, .. } => {
+                if objc_any_sel_of(sig) is Option.Some(sel) && !refs.objc_sels.contains(sel) { refs.objc_sels.push(sel) }
+                if objc_class_of(sig) is Option.Some(cls) && !refs.objc_classes.contains(cls) { refs.objc_classes.push(cls) }
+                for ci in 0..sig.callbacks.len() {
+                let cb = sig.callbacks[ci]
+                if cb.target is Option.Some(target) {
+                    add_callee(mut refs, m, mut memo.abi, target)
+                    if !spill_u32_has(refs.cb_targets, mut refs.cb_targets_spill, target) {
+                        spill_u32_push(mut refs.cb_targets, mut refs.cb_targets_spill, target)
+                    }
+                    match sig_block_kind_for(sig, ci) {
+                        Option.Some(kind) => {
+                            let seen_blk = for ob in refs.objc_blocks {
+                                let (ot, ok, _): (u32, ObjcBlockKind, CCallback) = ob
+                                if ot == target && ok == kind { break true }
+                            } else { false }
+                            if !seen_blk { refs.objc_blocks.push((target, kind, cb.clone())) }
+                        }
+                        Option.None => {
+                            let seen_cb = for existing in refs.cb_list { let (et, _): (u32, CCallback) = existing; if et == target { break true } } else { false }
+                            if !seen_cb {
+                                if sig.kind is FfiKind.ClassAddMethod { refs.cb_encs.push((target, cb.clone())) }
+                                refs.cb_list.push((target, cb.clone()))
+                                if m.functions[fn_row_or_gap(memo.abi.functions, target)?].function.fails is Option.Some(fen) && !spill_u32_has(refs.fail_exits, mut refs.fail_exits_spill, fen.def) {
+                                    spill_u32_push(mut refs.fail_exits, mut refs.fail_exits_spill, fen.def); refs.enums.push(fen.def)
+                                }
+                            }
+                        }
+                    }
+                }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv const BASE_DECL_STRTOD: str = base_c_decl_line("strtod", PtrWidth.B64)
+priv const BASE_DECL_DPRINTF: str = base_c_decl_line("dprintf", PtrWidth.B64)
+priv const BASE_DECL_DUP2: str = base_c_decl_line("dup2", PtrWidth.B64)
+priv const BASE_DECL_FFLUSH: str = base_c_decl_line("fflush", PtrWidth.B64)
+priv const BASE_DECL_MEMCMP_B32: str = base_c_decl_line("memcmp", PtrWidth.B32)
+priv const BASE_DECL_MEMCMP_B64: str = base_c_decl_line("memcmp", PtrWidth.B64)
+priv const BASE_DECL_POSIX_MEMALIGN_B32: str = base_c_decl_line("posix_memalign", PtrWidth.B32)
+priv const BASE_DECL_POSIX_MEMALIGN_B64: str = base_c_decl_line("posix_memalign", PtrWidth.B64)
+priv const BASE_DECL_PRINTF: str = base_c_decl_line("printf", PtrWidth.B64)
+priv const BASE_DECL_STRCMP: str = base_c_decl_line("strcmp", PtrWidth.B64)
+priv const BASE_DECL_CTLZ_I64: str = "${DECL_CTLZ_I64}\n"
+priv const BASE_DECL_UADD_SAT_I64: str = "${DECL_UADD_SAT_I64}\n"
+priv const BASE_DECL_UMIN_I64: str = "${DECL_UMIN_I64}\n"
+priv const BASE_DECL_STRTOLL: str = base_c_decl_line("strtoll", PtrWidth.B64)
+priv const BASE_DECL_STRTOULL: str = base_c_decl_line("strtoull", PtrWidth.B64)
+priv const BASE_DECL_MALLOC_B32: str = base_c_decl_line("malloc", PtrWidth.B32)
+priv const BASE_DECL_MALLOC_B64: str = base_c_decl_line("malloc", PtrWidth.B64)
+priv const BASE_DECL_TLS_ADDR: str = "${DECL_TLS_ADDR}\n"
+priv const BASE_DECL_EXIT: str = base_c_decl_line("_exit", PtrWidth.B64)
+priv const BASE_DECL_FREE: str = base_c_decl_line("free", PtrWidth.B64)
+priv const BASE_DECL_ASSUME: str = "${DECL_ASSUME}\n"
+priv const BASE_DECL_MEMCPY: str = "${DECL_MEMCPY}\n"
+priv const BASE_DECL_MEMMOVE: str = "${DECL_MEMMOVE}\n"
+priv const BASE_DECL_MEMSET: str = "${DECL_MEMSET}\n"
+priv const BASE_DECL_UADD_OVF_I64: str = "${DECL_UADD_OVF_I64}\n"
+priv const BASE_DECL_UMUL_OVF_I64: str = "${DECL_UMUL_OVF_I64}\n"
+priv const BASE_DECL_STRTOD_NONLAZY: str = base_c_decl_line_nonlazy("strtod")
+priv const BASE_DECL_DPRINTF_NONLAZY: str = base_c_decl_line_nonlazy("dprintf")
+priv const BASE_DECL_DUP2_NONLAZY: str = base_c_decl_line_nonlazy("dup2")
+priv const BASE_DECL_FFLUSH_NONLAZY: str = base_c_decl_line_nonlazy("fflush")
+priv const BASE_DECL_MEMCMP_B64_NONLAZY: str = base_c_decl_line_nonlazy("memcmp")
+priv const BASE_DECL_POSIX_MEMALIGN_B64_NONLAZY: str = base_c_decl_line_nonlazy("posix_memalign")
+priv const BASE_DECL_PRINTF_NONLAZY: str = base_c_decl_line_nonlazy("printf")
+priv const BASE_DECL_STRCMP_NONLAZY: str = base_c_decl_line_nonlazy("strcmp")
+priv const BASE_DECL_STRTOLL_NONLAZY: str = base_c_decl_line_nonlazy("strtoll")
+priv const BASE_DECL_STRTOULL_NONLAZY: str = base_c_decl_line_nonlazy("strtoull")
+priv const BASE_DECL_MALLOC_B64_NONLAZY: str = base_c_decl_line_nonlazy("malloc")
+priv const BASE_DECL_EXIT_NONLAZY: str = base_c_decl_line_nonlazy("_exit")
+priv const BASE_DECL_FREE_NONLAZY: str = base_c_decl_line_nonlazy("free")
+
+/// Every unit's C and intrinsic declarations, sorted by text: C functions derived at compile time
+/// from [[C_RT_SIGS]] / [[runtime_declaration_for]] (with `nonlazybind` on 64-bit Linux) and
+/// intrinsics from the `DECL_*` constants in `runtime/sigs.blood`.
+/// Pre-baked `const` lines avoid const-array retains and 23 per-unit string allocations.
+pub fn base_unit_c_decls_for(target: LlvmTarget) -> Vec<EmitRow> {
+    let win = target_is_windows(target)
+    let is_b32 = target_ptr_width(target) is PtrWidth.B32
+    let nonlazy = target_uses_nonlazybind(target)
+    let out: Vec<EmitRow> = Vec.with_capacity(if win { 20 } else { 23 })
+    let row_kind = RowKind.Declare { kind: .RuntimeFn }
+    out.push(EmitRow {
+        kind: row_kind, key: "@strtod",
+        text: if nonlazy { BASE_DECL_STRTOD_NONLAZY } else { BASE_DECL_STRTOD },
+    })
+    if !win {
+        out.push(EmitRow {
+            kind: row_kind, key: "@dprintf",
+            text: if nonlazy { BASE_DECL_DPRINTF_NONLAZY } else { BASE_DECL_DPRINTF },
+        })
+        out.push(EmitRow {
+            kind: row_kind, key: "@dup2",
+            text: if nonlazy { BASE_DECL_DUP2_NONLAZY } else { BASE_DECL_DUP2 },
+        })
+    }
+    out.push(EmitRow {
+        kind: row_kind, key: "@fflush",
+        text: if nonlazy { BASE_DECL_FFLUSH_NONLAZY } else { BASE_DECL_FFLUSH },
+    })
+    let memcmp_decl = if is_b32 {
+        BASE_DECL_MEMCMP_B32
+    } else if nonlazy {
+        BASE_DECL_MEMCMP_B64_NONLAZY
+    } else {
+        BASE_DECL_MEMCMP_B64
+    }
+    out.push(EmitRow { kind: row_kind, key: "@memcmp", text: memcmp_decl })
+    if !win {
+        let posix_memalign_decl = if is_b32 {
+            BASE_DECL_POSIX_MEMALIGN_B32
+        } else if nonlazy {
+            BASE_DECL_POSIX_MEMALIGN_B64_NONLAZY
+        } else {
+            BASE_DECL_POSIX_MEMALIGN_B64
+        }
+        out.push(EmitRow { kind: row_kind, key: "@posix_memalign", text: posix_memalign_decl })
+    }
+    out.push(EmitRow {
+        kind: row_kind, key: "@printf",
+        text: if nonlazy { BASE_DECL_PRINTF_NONLAZY } else { BASE_DECL_PRINTF },
+    })
+    out.push(EmitRow {
+        kind: row_kind, key: "@strcmp",
+        text: if nonlazy { BASE_DECL_STRCMP_NONLAZY } else { BASE_DECL_STRCMP },
+    })
+    out.push(EmitRow { kind: row_kind, key: "@llvm.ctlz.i64", text: BASE_DECL_CTLZ_I64 })
+    out.push(EmitRow { kind: row_kind, key: "@llvm.uadd.sat.i64", text: BASE_DECL_UADD_SAT_I64 })
+    out.push(EmitRow { kind: row_kind, key: "@llvm.umin.i64", text: BASE_DECL_UMIN_I64 })
+    out.push(EmitRow {
+        kind: row_kind, key: "@strtoll",
+        text: if nonlazy { BASE_DECL_STRTOLL_NONLAZY } else { BASE_DECL_STRTOLL },
+    })
+    out.push(EmitRow {
+        kind: row_kind, key: "@strtoull",
+        text: if nonlazy { BASE_DECL_STRTOULL_NONLAZY } else { BASE_DECL_STRTOULL },
+    })
+    let malloc_decl = if is_b32 {
+        BASE_DECL_MALLOC_B32
+    } else if nonlazy {
+        BASE_DECL_MALLOC_B64_NONLAZY
+    } else {
+        BASE_DECL_MALLOC_B64
+    }
+    out.push(EmitRow { kind: row_kind, key: "@malloc", text: malloc_decl })
+    out.push(EmitRow {
+        kind: row_kind, key: "@llvm.threadlocal.address.p0", text: BASE_DECL_TLS_ADDR,
+    })
+    out.push(EmitRow {
+        kind: row_kind, key: "@_exit",
+        text: if nonlazy { BASE_DECL_EXIT_NONLAZY } else { BASE_DECL_EXIT },
+    })
+    out.push(EmitRow {
+        kind: row_kind, key: "@free",
+        text: if nonlazy { BASE_DECL_FREE_NONLAZY } else { BASE_DECL_FREE },
+    })
+    out.push(EmitRow { kind: row_kind, key: "@llvm.assume", text: BASE_DECL_ASSUME })
+    out.push(EmitRow { kind: row_kind, key: "@llvm.memcpy.p0.p0.i64", text: BASE_DECL_MEMCPY })
+    out.push(EmitRow { kind: row_kind, key: "@llvm.memmove.p0.p0.i64", text: BASE_DECL_MEMMOVE })
+    out.push(EmitRow { kind: row_kind, key: "@llvm.memset.p0.i64", text: BASE_DECL_MEMSET })
+    out.push(EmitRow {
+        kind: row_kind, key: "@llvm.uadd.with.overflow.i64", text: BASE_DECL_UADD_OVF_I64,
+    })
+    out.push(EmitRow {
+        kind: row_kind, key: "@llvm.umul.with.overflow.i64", text: BASE_DECL_UMUL_OVF_I64,
+    })
+    out
+}
+
+/// Target-aware gate for [[collect_op_decls_isa]]: on 32-bit targets `MakeEnum`
+/// can narrow a C pointer field and trap, while 64-bit units keep their exact
+/// base declaration order.
+priv fn op_may_add_c_decl(op: BirOp, target: LlvmTarget) -> bool {
+    match op {
+        BirOp.Binary { op: bin, .. } => bin is BirBinOp.IntAddChecked || bin is BirBinOp.IntSubChecked || bin is BirBinOp.IntMulChecked || bin is BirBinOp.RotateLeft || bin is BirBinOp.RotateRight || bin is BirBinOp.Clmul
+        BirOp.Unary { op: un, .. } => un is BirUnaryOp.TrailingZeros || un is BirUnaryOp.LeadingZeros || un is BirUnaryOp.PopCount || un is BirUnaryOp.SwapBytes || un is BirUnaryOp.IntNegChecked
+        BirOp.LaneBinary { .. } | BirOp.LaneOp { .. } | BirOp.CryptoSha256Blocks { .. } | BirOp.Crc32Ieee { .. } | BirOp.CryptoAesCtrXor { .. } | BirOp.CryptoGhashBlocks { .. } | BirOp.CryptoSha512Blocks { .. } | BirOp.CryptoSha1Blocks { .. } | BirOp.RtSliceFromParts { .. } | BirOp.RtBufFromParts { .. } | BirOp.RtMemcmp { .. } | BirOp.RtStrFromParts { .. } | BirOp.VolatileZero { .. } | BirOp.LoadLe { .. } | BirOp.StoreLe { .. } | BirOp.MathUnary { .. } | BirOp.CarryArith { .. } | BirOp.CCall { .. } | BirOp.TestCheck { .. } => true
+        BirOp.MakeStruct { .. } | BirOp.StorePlace { .. } => true
+        .MakeEnum => target_ptr_width(target) is .B32
+        BirOp.MakeStackFn { captures, .. } => captures.len() > 0
+        BirOp.Cast { kind, .. } => kind is BirCastKind.FloatToIntSatSigned || kind is BirCastKind.FloatToIntSatUnsigned
+        _ => false
+    }
+}
+
+pub fn collect_unit_c_decls_isa(m: BirModule, target: LlvmTarget, isa: SimdIsa, dotprod: bool, attrs: TargetCpuAttrs, ops: Vec<BirOp>, mut memo: EmitMemo, monotonic_contracts: bool) -> Vec<EmitRow> fails { BodyGap } {
+    let own_len = ops.len()
+    collect_unit_c_decls_with_own_isa(m, target, isa, dotprod, attrs, ops, own_len, isa, mut memo, monotonic_contracts)?
+}
+
+priv fn collect_unit_c_decls_with_own_isa(m: BirModule, target: LlvmTarget, isa: SimdIsa, dotprod: bool, attrs: TargetCpuAttrs, ops: Vec<BirOp>, own_ops_len: u64, own_lane_isa: SimdIsa, mut memo: EmitMemo, monotonic_contracts: bool) -> Vec<EmitRow> fails { BodyGap } {
+    let decls = base_unit_c_decls_for(target)
+    let base_len = decls.len()
+    let has_addr: bool = false
+    for oi in 0..ops.len() {
+        if !op_may_add_c_decl(ops[oi], target) { continue }
+        if monotonic_contracts && (ops[oi] is BirOp.CryptoAesCtrXor { .. } || ops[oi] is BirOp.CryptoGhashBlocks { .. } || ops[oi] is BirOp.CryptoSha512Blocks { .. } || ops[oi] is BirOp.CryptoSha1Blocks { .. }) { continue }
+        let op_isa: SimdIsa = if oi < own_ops_len && ops[oi] is BirOp.LaneOp { .. } { own_lane_isa } else { isa }
+        collect_op_decls_isa(m, target, op_isa, dotprod, attrs, ops[oi], mut memo, mut decls)?
+        if ops[oi] is BirOp.CCall { sig, .. } {
+            if objc_uses_stret(m, mut memo, target, sig)? {
+                let stret: str = if objc_super_sel_of(sig) is Option.Some { "objc_msgSendSuper2_stret" } else { "objc_msgSend_stret" }
+                decls.push(c_decl(stret, "declare void @${stret}()"))
+            }
+            if target_is_windows(target) && (sig.symbol == "_setjmp" || sig.symbol == "_setjmpex") {
+                let sj = target_setjmp_abi(target)
+                if sj.frame_intrinsic_sym is Option.Some(fsym) && sj.frame_intrinsic_decl is Option.Some(fdecl) {
+                    decls.push(c_decl(fsym, fdecl))
+                }
+            }
+            if sig.kind is FfiKind.Address { has_addr = true }
+        }
+    }
+    if has_addr { push_c_symbol_addr_decls(mut decls, target, ops) }
+    if decls.len() > base_len { sort_and_dedup(mut decls)? }
+    decls
+}
+
+/// An `@c_symbol` unit takes a C function's address, so its symbol gets a
+/// [[DeclKind.SymbolAddr]] placeholder unless one of the unit's C records already keys it (the
+/// base set, a call's own symbol, the runtime C names and OS stubs it pulls in, the ObjC block and
+/// `stret` names): one name is declared once. A typed declaration of the same key from another
+/// unit outranks the placeholder in the shard.
+pub fn push_c_symbol_addr_decls(mut decls: Vec<EmitRow>, target: LlvmTarget, ops: Vec<BirOp>) {
+    let declared: Set<str> = Set.new()
+    for i in 0..decls.len() { declared.insert(decls[i].key.clone()); () }
+    for op in ops {
+        if op is BirOp.CCall { sig, .. } && sig.kind is FfiKind.Address {
+            let key: str = match target_c_symbol_alias(target, sig.symbol) {
+                Option.Some(a) => "@$a",
+                Option.None => "@${sig.symbol}",
+            }
+            if !declared.contains_str(key) {
+                decls.push(symbol_addr_row(key, "${key} = external global i8"))
+                let _ = declared.insert(move key)
+            }
+        }
+    }
+}
+
+/// Keeps `one` (a tag's whole glue) unless the unit already wrote that tag, in which case the two
+/// must be the same definitions: one tag naming two layouts is an incomplete helper identity.
+pub fn push_unique_glue(mut out: GlueOut, mut seen: Map<str, str>, tag: str, one: GlueOut, kind: str) fails { BodyGap } {
+    let text: str = ""
+    for d in one.defs { push_ir_glue_def(mut text, d) }
+    if (try seen.get(tag)).ok() is Option.Some(prev) {
+        if prev != text { fail BodyGap { reason: "glue tag $tag is shared by $kind - the helper identity is incomplete" } }
+        return
+    }
+    seen.insert(tag.clone(), text)
+    for d in one.defs { out.defs.push(d.clone()) }
+}
+
+/// The Blood types a type's glue spells: the type itself, and a buffer's or cell's element, whose
+/// LLVM type its element loops index by.
+priv fn type_glue_types(m: BirModule, ty: u32) -> Vec<u32> {
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Buf { elem } | BirTypeNode.Slice { elem } | BirTypeNode.RuntimeCell { elem, .. } => [ty, elem]
+        _ => [ty]
+    }
+}
+
+/// Deduplicated per-LayoutHash `linkonce_odr hidden` (ELF `comdat`) glue for types, slices, and
+/// closures, as typed definitions. `shard_glue` holds the glue (`ty:`/`sl:` tag, closure thunk,
+/// and its `cs|` canonical thunk-IR digest keys) a shard's earlier units already wrote: the shard
+/// keeps their copy, so this unit skips those bodies and adds its own keys.
+pub fn emit_layout_glue_group(m: BirModule, mut memo: EmitMemo, glue: Vec<u32>, tags: Vec<str>, slices: Vec<u32>, closures: Vec<(u32, ClosureGlue)>, target: LlvmTarget, mut shard_glue: Set<str>) -> Vec<IrGlueDef> fails { BodyGap } {
+    let fresh: Vec<str> = Vec.new()
+    let defs = layout_glue_group_fresh(m, mut memo, glue, tags, slices, closures, target, shard_glue, mut fresh)?
+    for key in move fresh { shard_glue.insert(move key); () }
+    defs
+}
+
+/// `emit_layout_glue_group` that leaves `shard_glue` as it is and pushes the keys of the glue it
+/// wrote to `fresh`, for a unit that publishes them only once it emits whole.
+priv fn layout_glue_group_fresh(m: BirModule, mut memo: EmitMemo, glue: Vec<u32>, tags: Vec<str>, slices: Vec<u32>, closures: Vec<(u32, ClosureGlue)>, target: LlvmTarget, shard_glue: Set<str>, mut fresh: Vec<str>) -> Vec<IrGlueDef> fails { BodyGap } {
+    let out = glue_out(target)
+    // `glue` is a read-only borrow for the whole call. Share one lazy index once
+    // `glue.len() > GLUE_INDEX_SPILL`; smaller groups can never allocate the index and stay on the
+    // direct unindexed public helpers (also keeping those helpers wired in production).
+    if glue.len() != tags.len() { fail BodyGap { reason: "glue id count ${glue.len()} does not match tag count ${tags.len()}" } }
+    let use_index = glue.len() > GLUE_INDEX_SPILL
+    let index = GlueIndex {}
+    let checked_ids: Vec<u32> = Vec.new()
+    let checked_spill = SpillU32Set {}
+    let seen_types: Map<str, str> = Map.new()
+    for id in 0..glue.len() {
+        let root = glue[id]
+        check_type_ids_with_seen(m, mut memo.abi, root, "type glue", mut checked_ids, mut checked_spill)?
+        let glue_tys = type_glue_types(m, root)
+        for ti in 1..glue_tys.len() { check_type_ids_with_seen(m, mut memo.abi, glue_tys[ti], "type glue", mut checked_ids, mut checked_spill)? }
+        let tkey = "ty:${tags[id]}"
+        if shard_glue.contains(tkey) {
+            match m.types[root.to_u64()] {
+                BirTypeNode.Buf { elem } => { let _ = layout_or_gap(m, mut memo.abi, elem, "buf element")? }
+                BirTypeNode.RuntimeCell { kind, elem } => if !(kind is RuntimeCellKind.SlabArena) { let _ = layout_or_gap(m, mut memo.abi, elem, "runtime cell element")? }
+                BirTypeNode.Array | BirTypeNode.Tuple | BirTypeNode.Struct => { let _ = layout_or_gap(m, mut memo.abi, root, "type glue")? }
+                BirTypeNode.Enum { def } => {
+                    let _ = layout_or_gap(m, mut memo.abi, root, "type glue")?
+                    let e = m.enums[body_enum_row(memo.abi, def)?]
+                    check_enum_cell_layouts(m, mut memo, def, e)?
+                }
+                .Str => ()
+                _ => fail BodyGap { reason: "non-owning type glue" }
+            }
+            continue
+        }
+        let one = glue_out(target)
+        one.types = glue_types_of(m, mut memo, glue_tys)
+        if use_index {
+            write_type_glue_in(mut one, m, mut memo, glue, mut index, id, mut checked_ids, mut checked_spill)?
+            write_cell_disposers_in(mut one, m, mut memo, glue, mut index, id, mut checked_ids, mut checked_spill)?
+        } else {
+            write_type_glue(mut one, m, mut memo, glue, id)?
+            write_cell_disposers(mut one, m, mut memo, glue, id)?
+        }
+        glue_close(mut one, mut memo)
+        push_unique_glue(mut out, mut seen_types, tags[id], one, "structurally different types")?
+        fresh.push(move tkey)
+    }
+    let seen_slices: Map<str, str> = Map.new()
+    for slice_ty in slices {
+        let gid = if use_index { require_glue_in(glue, mut index, slice_ty)? } else { require_glue(glue, slice_ty)? }
+        check_type_ids_with_seen(m, mut memo.abi, slice_ty, "slice glue", mut checked_ids, mut checked_spill)?
+        let _ = layout_or_gap(m, mut memo.abi, slice_ty, "slice glue")?
+        let skey = "sl:${tags[gid]}"
+        if shard_glue.contains(skey) { continue }
+        let one = glue_out(target)
+        one.types = glue_types_of(m, mut memo, [slice_ty])
+        let elty = mem_ty(m, mut memo, slice_ty)
+        write_slice_drop_fn_tag(mut one, mut memo, tags[gid], elty)
+        push_unique_glue(mut out, mut seen_slices, tags[gid], one, "slices of different layouts")?
+        fresh.push(move skey)
+    }
+    let seen_cl: Map<str, str> = Map.new()
+    let pb = ptr_bytes(memo.abi.ptr)
+    for cl in closures {
+        let (code, cg): (u32, ClosureGlue) = cl
+        let thunk = memo_closure_thunk_symbol(m, memo, code)?
+        let cached_hit = seen_cl.get_view(thunk) is Option.Some || shard_glue.contains(thunk)
+        let one = glue_out(target)
+        let was_tracking = memo.tracking.on
+        let was_track_types = memo.track_types
+        if cached_hit {
+            memo.tracking.on = false
+            memo.track_types = false
+        }
+        let err: Option<str> = try {
+            if closures.len() == 1 && !cached_hit {
+                write_closure_helpers(mut one, m, mut memo, glue, code, cg)?
+            } else {
+                let checked = validate_closure_glue(m, mut memo.abi, code, cg, mut checked_ids, mut checked_spill)?
+                write_closure_helpers_checked(mut one, m, mut memo, glue, code, cg, move checked)?
+            }
+            Option.None
+        } catch {
+            BodyGap { reason } => Option.Some(reason)
+        }
+        memo.tracking.on = was_tracking
+        memo.track_types = was_track_types
+        if err is Option.Some(reason) { fail BodyGap { reason } }
+        if one.defs.len() != 1 { fail BodyGap { reason: "closure body ${code.to_u64()} emitted ${one.defs.len()} glue definitions (expected 1)" } }
+        let shape_key = "cs|${pb}|${thunk}|${hash_shared_glue_def(one.defs[0])}"
+        if seen_cl.get_view(thunk) is Option.Some(prev_shape) {
+            if prev_shape != shape_key {
+                fail BodyGap { reason: "closure body ${code.to_u64()} has conflicting thunk IR" }
+            }
+            continue
+        }
+        if shard_glue.contains(thunk) {
+            if !shard_glue.contains(shape_key) {
+                fail BodyGap { reason: "closure body ${code.to_u64()} conflicts with cached shard thunk IR" }
+            }
+            continue
+        }
+        if closures.len() > 1 { let _ = seen_cl.insert(thunk.clone(), shape_key.clone()) }
+        for d in move one.defs { out.defs.push(move d) }
+        fresh.push(thunk)
+        fresh.push(move shape_key)
+    }
+    out.defs
+}
+
+/// The unit's shared glue (returned, typed) and its private helpers' records (pushed to `rows`).
+/// The keys of the glue it writes go to `fresh`, for the shard to take once the unit emits whole.
+pub fn push_unit_glue_and_helpers(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, glue: Vec<u32>, tags: Vec<str>, refs: UnitRefs, ops: Vec<BirOp>, flags: HeadFlags, mut traps: TrapSiteTable, target: LlvmTarget, shard_glue: Set<str>, mut fresh: Vec<str>, rt_mode: RtMode, apple_objc: bool) -> Vec<IrGlueDef> fails { BodyGap } {
+    let defs = layout_glue_group_fresh(m, mut memo, glue, tags, refs.slices, refs.closures, target, shard_glue, mut fresh)?
+    let helpers: Vec<EmitRow> = Vec.new()
+    for enc in refs.cb_encs { let (t, c): (u32, CCallback) = enc; helpers.push(cstr_row(memo_cbenc_symbol(m, memo, t)?, objc_type_encoding(m, mut memo, target, c)?)) }
+    for cb in refs.cb_list { let (t, c): (u32, CCallback) = cb; trampoline_for(mut helpers, m, mut memo, mut traps, target, flags, t, c, rt_mode, apple_objc)? }
+    for ob in refs.objc_blocks { let (t, kind, c): (u32, ObjcBlockKind, CCallback) = ob; let _ = emit_objc_block_helpers(mut helpers, m, mut memo, mut traps, target, flags, t, kind, c, rt_mode, apple_objc)? }
+    if m.uses_arena && (refs.cb_list.len() > 0 || refs.objc_blocks.len() > 0) {
+        let exit_sym = cb_arena_exit_sym()
+        let exit: str = ""
+        push_cb_arena_exit(mut exit, exit_sym)
+        helpers.push(text_def_row(exit_sym, exit, true))
+    }
+    move_rows_into(mut rows, move helpers)
+    defs
+}
+
+/// The exit a callback trampoline takes when a foreign thread (GCD, CoreAudio, FSEvents) adopted a
+/// scratch arena on its first allocation: delegates to the runtime's `@__blood_arena_foreign_exit`,
+/// which releases overflow and parked spares through `std.rt.arena_release` and returns the block
+/// so no 1 MiB block outlives the callback. A thread that already had a block (a Blood worker
+/// re-entering through C) keeps it because its trampoline entry saw a non-null base.
+pub fn push_cb_arena_exit(mut out: str, sym: str) {
+    out.push("define internal void $sym() noinline #0 {\nentry:\n  call void @__blood_arena_foreign_exit()\n  ret void\n}\n\n")
+}
+
+priv fn rt_decl_line_at(row: UnitRtDecl, ptr: PtrWidth) -> str { row.line.clone() }
+
+/// Refuses any runtime thread-local recorded in `meta.tls` that `rt_rows` leaves out.
+priv fn verify_tracked_rt_tls(rt_rows: Vec<UnitRtDecl>, meta: EmitMeta) fails { BodyGap } {
+    for sym in meta.tls {
+        if rt_tls_sym(sym) {
+            let declared = for row in rt_rows { if row.sym == sym { break true } } else { false }
+            if !declared {
+                fail BodyGap { reason: "the body reads runtime thread-local $sym but the unit's runtime declarations leave it out" }
+            }
+        }
+    }
+}
+
+/// Whether a runtime declaration row for `sym` should be emitted under `meta.tls`.
+priv fn keep_tracked_rt_decl(sym: str, meta: EmitMeta) -> bool {
+    !rt_tls_sym(sym) || meta.tls.contains(sym)
+}
+
+priv fn push_tracked_rt_decl_rows(mut rows: Vec<EmitRow>, rt_rows: Vec<UnitRtDecl>, meta: EmitMeta, ptr: PtrWidth) fails { BodyGap } {
+    verify_tracked_rt_tls(rt_rows, meta)?
+    for row in rt_rows {
+        if !keep_tracked_rt_decl(row.sym, meta) { continue }
+        let line = rt_decl_line_at(row, ptr)
+        // The `RT_SIGS` row that built `row` already recorded whether it is a named type, a
+        // runtime function, or an external global.
+        rows.push(match row.kind {
+            UnitRtKind.NamedType => named_row(row.sym, move line)
+            .RuntimeFn => decl_row(rt_decl_emit_key(row), move line)
+            UnitRtKind.ExternalGlobal => external_global_row(row.sym, move line)
+        })
+    }
+}
+
+priv fn push_unit_callee_decl_rows(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, callees: Vec<u32>, self_def: u32, leaf_defs: Vec<u32>) fails { BodyGap } {
+    let probes = callees.len() + m.runtime.len()
+    if probes == 0u64 { return }
+    let all: Vec<u32> = if probes <= 1u64 || probes + leaf_defs.len() <= DEDUP_SET_THRESHOLD {
+        let out: Vec<u32> = Vec.new()
+        for k in callees { if k != self_def && !has_index(leaf_defs, k) && !has_index(out, k) { out.push(k) } }
+        for r in m.runtime { if r.def != self_def && !has_index(leaf_defs, r.def) && !has_index(out, r.def) { out.push(r.def) } }
+        out
+    } else {
+        let out: Vec<u32> = Vec.with_capacity(probes)
+        let seen: Set<u32> = Set.with_capacity(1u64 + leaf_defs.len() + probes)
+        let _ = seen.insert(self_def)
+        for k in leaf_defs { let _ = seen.insert(k) }
+        for k in callees { if seen.insert(k) { out.push(k) } }
+        for r in m.runtime { if seen.insert(r.def) { out.push(r.def) } }
+        out
+    }
+    for k in all {
+        let row = fn_row_or_gap(memo.abi.functions, k)?
+        let abi = callee_abi(m, mut memo.abi, k, m.functions[row].function)
+        let sym = memo_fn_symbol(m, memo, k)?
+        // A callee's stub carries its `@cold` (`callee_stub_fn`) and the module its proved effect
+        // summary (`m.callee_effects`), so the declaration states both as the definition does.
+        let effect = m.callee_effects.lookup(k) ?? FnEffect {}
+        let attrs = render_effect_attrs(effect)
+        let callee_ret = render_ret_signature(m, m.functions[row].function.return_type, abi.ret)
+        rows.push(decl_row(sym, ir_fn_decl(IrFnDef { ret: callee_ret, cold: m.functions[row].function.cold, decl_attrs: attrs, ..ir_fn_head(abi, llvm_sret_ty(m, mut memo, abi.ret), sym, IrLinkage.Hidden, "", "") })))
+    }
+}
+
+priv fn push_blame_decl_rows_small(mut rows: Vec<EmitRow>, m: BirModule, memo: EmitMemo, mut declared: Vec<str>, defs: Vec<u32>) fails { BodyGap } {
+    for d in defs {
+        let b = memo_blame_symbol(m, memo, d)?
+        if !declared.contains(b) {
+            rows.push(external_global_row(b, "$b = external hidden constant i8"))
+            declared.push(move b)
+        }
+    }
+}
+
+priv fn push_blame_decl_rows(mut rows: Vec<EmitRow>, m: BirModule, memo: EmitMemo, mut declared: Set<str>, defs: Vec<u32>) fails { BodyGap } {
+    for d in defs {
+        let b = memo_blame_symbol(m, memo, d)?
+        if !declared.contains_str(b) {
+            rows.push(external_global_row(b, "$b = external hidden constant i8"))
+            let _ = declared.insert(move b)
+        }
+    }
+}
+
+priv const TRUSTED_ABI_ATTR_GROUP: u16 = 7
+
+priv fn format_unit_attr_row_fp(group: u16, unwind: UnitUnwind, target: LlvmTarget, mode: LocateMode, target_attrs: TargetCpuAttrs, sanitizer: Sanitizer, extra_attrs: str, fp_none: bool) -> EmitRow {
+    let eff_unwind: UnitUnwind = if locate_line_tables(mode) && unwind is UnitUnwind.None { UnitUnwind.Tables } else { unwind }
+    let san: str = match sanitizer.ir_attr() { .Some(attr) => " ${attr}", .None => "" }
+    let fp: str = if mode is LocateMode.Profile || sanitizer.requires_frame_pointer() { "all" } else if fp_none { "none" } else { "non-leaf" }
+    let probe = unit_stack_probe_attrs(target)
+    let suffix = target_cpu_attr_suffix(target_attrs)
+    EmitRow { kind: RowKind.Named, key: "attributes #${group}", text: "attributes #${group} = { ${unit_unwind_words(eff_unwind)}${san} \"frame-pointer\"=\"${fp}\" ${UNIT_ATTR_FP_MATH}${probe}${suffix}${extra_attrs} }\n" }
+}
+
+priv fn format_unit_attr_row(group: u16, unwind: UnitUnwind, target: LlvmTarget, mode: LocateMode, target_attrs: TargetCpuAttrs, sanitizer: Sanitizer, extra_attrs: str) -> EmitRow {
+    format_unit_attr_row_fp(group, unwind, target, mode, target_attrs, sanitizer, extra_attrs, false)
+}
+
+priv fn push_unit_attr_rows(mut rows: Vec<EmitRow>, unwind: UnitUnwind, target: LlvmTarget, mode: LocateMode, target_attrs: TargetCpuAttrs, sanitizer: Sanitizer) {
+    rows.push(format_unit_attr_row(0u16, unwind, target, mode, target_attrs, sanitizer, ""))
+    rows.push(EmitRow { kind: RowKind.Named, key: "attributes #1", text: UNIT_ATTR_TRAP })
+}
+
+priv fn push_unit_feature_attr_row(mut rows: Vec<EmitRow>, group: u16, unwind: UnitUnwind, target: LlvmTarget, mode: LocateMode, target_attrs: TargetCpuAttrs, extra_features: str, sanitizer: Sanitizer) {
+    rows.push(format_unit_attr_row(group, unwind, target, mode, merge_target_cpu_attrs(target_attrs, extra_features), sanitizer, " \"prefer-vector-width\"=\"512\""))
+}
+
+priv fn move_rows_into(mut dst: Vec<EmitRow>, move src: Vec<EmitRow>) {
+    for value in move src { dst.push(move value) }
+}
+
+priv fn collect_unit_glue_types(m: BirModule, mut memo: AbiMemo, mut glue: Vec<u32>, mut refs: UnitRefs) {
+    let glue_idx = GlueInternIndex {}
+    for s in refs.slices { let _ = intern_glue_indexed(mut glue, mut glue_idx, m, mut memo, s) }
+    for ob in refs.objc_blocks {
+        let (target, kind, cb): (u32, ObjcBlockKind, CCallback) = ob
+        if !(kind is ObjcBlockKind.View) && fn_row(memo.functions, target) is Option.Some(row) {
+            let bf = m.functions[row].function
+            for k in 0..cb.captures {
+                let pj = cb.params.len() + k
+                if pj < bf.params.len() && owns_buf(m, bf.params[pj].ty, mut memo) { let _ = intern_glue_indexed(mut glue, mut glue_idx, m, mut memo, bf.params[pj].ty) }
+            }
+        }
+    }
+    for g in glue { refs.tys.push(g) }
+    for rt in m.runtime {
+        if fn_row(memo.functions, rt.def) is Option.Some(rrow) {
+            let rf = m.functions[rrow].function
+            refs.tys.push(rf.return_type)
+            for p in rf.params { refs.tys.push(p.ty) }
+        }
+    }
+}
+
+/// Pushes `rows`, keeping a thread-local one only when `meta` records the body reading it, and
+/// refuses a runtime thread-local (`RT_SIGS`) the body reads that `rows` leaves out, so no unit
+/// reaches the linker naming an undeclared one. A unit's own thread-locals (a callback's
+/// `@__blood_cbctx_*`, a thread cell) are defined with the unit, not here.
+pub fn push_tracked_rt_decls(mut out: str, rows: Vec<UnitRtDecl>, meta: EmitMeta, ptr: PtrWidth) fails { BodyGap } {
+    verify_tracked_rt_tls(rows, meta)?
+    for row in rows {
+        if !keep_tracked_rt_decl(row.sym, meta) { continue }
+        out.push("${rt_decl_line_at(row, ptr)}\n")
+    }
+}
+
+/// Supply only the layout-dependent glue referenced by a direct machine
+/// body. Use the same tags, symbol table and declarations as `emit_unit_on_target`:
+/// a value can cross the provider boundary in either direction, including
+/// within an ownership operation. No function body is lowered here.
+pub fn dev_type_glue(input: UnitInput, m: BirModule, mut tags_by_ty: Map<u32, str>, mut inline_strings: Set<u32>, mut thunks: Map<u32, NativeThunk>, mut disposers: Map<u32, str>, mut packets: Set<u32>, mut seen: Set<str>) -> Vec<EmitRow> fails { BodyGap } {
+    let target = target_from_triple(input.target) ?? fail BodyGap { reason: "native glue target" }
+    let prefix = if target is .Aarch64MacOs { "_" } else { "" }
+    let memo = unit_emit_memo_for(m, target, empty_emit_syms(""))
+    let ids: Vec<u32> = []
+    let glue_idx = GlueInternIndex {}
+    for ty in input.function.reg_types {
+        if owns_buf(m, ty, mut memo.abi) { let _ = intern_glue_indexed(mut ids, mut glue_idx, m, mut memo.abi, ty) }
+    }
+    for s in input.function.slots {
+        if owns_buf(m, s.ty, mut memo.abi) { let _ = intern_glue_indexed(mut ids, mut glue_idx, m, mut memo.abi, s.ty) }
+    }
+    let ops: Vec<BirOp> = []
+    for b in input.function.blocks {
+        for inst in b.insts {
+            if inst.op is .MakeFn || inst.op is .MakeStackFn { ops.push(inst.op.clone()) }
+            if inst.op is .MakeStackFn { dst, captures, .. } && is_task_packet_dst(m, input.function.reg_types[dst.to_u64()], captures.len()) { packets.insert(dst); () }
+        }
+    }
+    if ids.len() == 0 && ops.len() == 0 { return [] }
+    memo.arena_drops = .Some(true)
+    memo.syms = build_emit_syms(input)
+    begin_tracking(mut memo, target)
+    populate_nominal_layouts(m, mut memo)
+    populate_result_enum_tags(m, mut memo)?
+    let tags = unit_glue_tags_in(m, memo, ids)?
+    for i in 0..ids.len() {
+        tags_by_ty.insert(ids[i], tags[i].clone())
+        if holds_inline_str(m, ids[i], mut memo.abi) { inline_strings.insert(ids[i]) }
+    }
+    let slices: Vec<u32> = []
+    let slices_spill = SpillU32Set {}
+    for b in input.function.blocks {
+        for inst in b.insts {
+            if inst.op is .ArenaAllocSlice { elem_ty, .. } && tags_by_ty.contains(elem_ty) {
+                let _ = insert_seen_u32(mut slices, mut slices_spill, elem_ty)
+            }
+        }
+    }
+    let cl = empty_unit_refs()
+    let adapters: Vec<(u32, ClosureGlue)> = []
+    if ops.len() > 0 {
+        let strings = static_strings()
+        scan_unit_ops(m, mut memo, input.function, ops, mut strings, mut cl)?
+        for (code, env) in cl.closures {
+            if target is .Aarch64MacOs {
+                let body = m.functions[fn_row_or_gap(memo.abi.functions, code)?].function
+                if env.caps.len() == 0 && !checks_requires(body) {
+                    thunks.insert(code, .Tail("${prefix}${sym_ident(memo_fn_symbol(m, memo, code)?)}"))
+                    continue
+                }
+            }
+            adapters.push((code, env.clone()))
+            thunks.insert(code, .Adapter("${prefix}${sym_ident(memo_closure_thunk_symbol(m, memo, code)?)}"))
+        }
+    }
+    let defs = emit_layout_glue_group(m, mut memo, ids, tags, slices, adapters, target, mut seen)?
+    if defs.len() == 0 { return [] }
+    let rows: Vec<EmitRow> = []
+    push_tracked_rt_decl_rows(mut rows, input.rt_decls, tracked_meta(memo), memo.abi.ptr)?
+    let ids_spill = SpillU32Set {}
+    for ty in cl.tys { if !spill_u32_has(ids, mut ids_spill, ty) { spill_u32_push(mut ids, mut ids_spill, ty) } }
+    push_unit_typedef_rows(mut rows, m, mut memo, ids, [], [])?
+    let decls = base_unit_c_decls_for(target)
+    move_rows_into(mut rows, move decls)
+    let refs: Vec<u32> = []
+    for c in input.callees { refs.push(c.def) }
+    push_unit_callee_decl_rows(mut rows, m, mut memo, refs, input.function.def, [])?
+    for d in move defs { rows.push(glue_def_row(move d)) }
+    push_unit_attr_rows(mut rows, unit_unwind_for(target, input.apple_objc, input.rt_mode), target, unit_locate_mode(input), input.target_attrs, input.sanitizer)
+    rows
+}

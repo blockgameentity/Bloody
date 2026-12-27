@@ -1,0 +1,194 @@
+/// Pure performance alarm detector for one finished call record: no IO, environment reads, or
+/// clocks, and output never names definitions, source text, or paths.
+///
+/// Two alarms are backed by the Step 1a fields on `CallRecord` today: `stage_unexplained` (wall
+/// time a stage or the whole run left unexplained) and `host_obj_bypass` (many objects compiled
+/// with the host object cache active yet never consulted). The remaining 13 alarms from the
+/// compiler instrumentation plan (`discarded_work`, `empty_warm_store`, `recheck_ratio`,
+/// `access_rework`, `scc_cold_restart`, `full_import_small_edit`, `fallback_unlabelled`,
+/// `closure_growth`, `memo_per_function`, `repeated_solve`, `emit_double_build`,
+/// `comptime_no_reuse`, `pool_width_low`) wait on Step 1b/1c counters before being added here.
+///
+/// `BLOOD_PERF_WARN=1` (or `true`, `on`, `yes`) prints at most one `perf warning:` line to stderr
+/// per invocation without enabling `BLOOD_CALLS`.
+namespace blood.diag;
+
+priv const PERF_WARN_ENV: str = "BLOOD_PERF_WARN"
+priv const STAGE_UNEXPLAINED_MIN_MS: u64 = 1000u64
+priv const HOST_OBJ_BYPASS_MIN_COMPILED: u64 = 20u64
+
+priv fn perf_warn_choice(move env_val: Option<str>) -> bool {
+    match env_val {
+        .Some(v) => blood.drive_core.env_switch_on(v)
+        .None => false
+    }
+}
+
+priv fn perf_warn_enabled() -> bool {
+    let v = provide { std.sys.SystemEnv } { std.sys.Env.var(PERF_WARN_ENV) }
+    perf_warn_choice(move v)
+}
+
+/// Run-level or per-stage unexplained wall time: strictly above 1000 ms and strictly above a
+/// quarter of the wall time (for the run) or of the stage total. For non-negative integers,
+/// `u > wall_ms / 4` is exact `4 * u > wall_ms` without `u64` overflow.
+priv fn perf_stage_unexplained(rec: CallRecord) -> bool {
+    if rec.unaccounted_ms is .Some(u) {
+        if u > STAGE_UNEXPLAINED_MIN_MS && u > rec.wall_ms / 4u64 { return true }
+    }
+    for r in rec.residual_ms {
+        if r.n > STAGE_UNEXPLAINED_MIN_MS {
+            match find_tally(rec.phases, r.name) {
+                .Some(idx) => if r.n > rec.phases[idx].n / 4u64 { return true }
+                .None => ()
+            }
+        }
+    }
+    false
+}
+
+/// Whether `tok` (without `=`) consumes the following argv token as its value for `verb`,
+/// matching the driver's flag table. Overlapping flags are keyed by the verbs that take them.
+/// `blood.drive` pins parity with `GLOBAL_FLAGS` and `VERB_SPECS` directly.
+pub fn perf_flag_takes_value(verb: str, tok: str) -> bool {
+    match tok {
+        "--slot" => true
+        "--db" | "--store-branch" | "--color" | "--format" | "--self-profile-trace" => true
+        "--emit" | "--opt" | "--lto" | "--pgo" | "--emit-header" | "--rt-prefix" | "--state-type" | "-o" | "--std-store" => verb == "build"
+        "--timeout" | "--skip-tag" | "--seed" | "--seeds" | "--fuzz" | "--engine" | "--replay" | "--slowest" | "--trials" | "--shrink-probes" => verb == "test"
+        "--tag" => verb == "test" || verb == "pkg"
+        "--name" => verb == "pkg" || verb == "new"
+        "--path" | "--branch" | "--rev" | "--hash" | "--caps" | "--allow-callback" => verb == "pkg"
+        "--max-gb" => verb == "cache"
+        "--entry" => verb == "lint"
+        "--kind" => verb == "show" || verb == "map"
+        "--in" => verb == "map" || verb == "rewrite"
+        "--file" => verb == "map"
+        "--pass" | "--to" | "--from" => verb == "rewrite"
+        "-k" => verb == "test" || verb == "bench"
+        "--target" => verb == "build" || verb == "run" || verb == "profile"
+        "--samples" | "--warmup-ms" | "--min-ms" | "--twin" => verb == "bench"
+        "--save" | "--compare" | "--sums" => verb == "bench" || verb == "profile"
+        "--limit" => verb == "profile" || verb == "map"
+        "--bin" | "--callers" | "--sampler" | "--folded" | "--against" | "--threads" | "--fn" | "--runs" | "--warmup" | "--allow-exit" | "--bytes" | "--profdata" | "--diff-asm" => verb == "profile"
+        _ => false
+    }
+}
+
+/// Whether `argv` passes the `--read-only-store` switch before `--` (child args) and before a
+/// direct script's own args. Mirrors `call_redact_argv_for`'s direct-script rule and skips values
+/// of value-taking flags so `--db --read-only-store` does not look read-only.
+priv fn perf_argv_has_frozen(verb: str, argv: Vec<str>) -> bool {
+    if verb == "run" && argv.len() > 0u64 && !argv[0u64].starts_with("-") && blood.host.has_blood_source_ext(argv[0u64]) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let tok = argv[i]
+        if tok == "--" { break }
+        if tok == "--read-only-store" { return true }
+        if perf_flag_takes_value(verb, tok) { i += 2u64 } else { i += 1u64 }
+    }
+    false
+}
+
+/// Whether `s` has any byte outside `std.text.is_ascii_space` (`9, 10, 12, 13, 32`), matching
+/// `str.trim()` without allocating a trimmed copy.
+priv fn perf_has_non_ws(s: str) -> bool {
+    for i in 0..s.len {
+        if !std.text.is_ascii_space(s.byte(i)) { break true }
+    } else { false }
+}
+
+/// Whether the host object cache is disabled or unused for this invocation, so zero host
+/// hits/misses is expected rather than a bypass.
+///
+/// Verified against the driver: `emit_closed_shards_in_place` evaluates
+/// `emit_receipt_oracle` on every emit path (including `test`), and `bypass_host` in
+/// `compiler/emit/direct/receipt.blood` turns the host cache off when `BLOOD_VERIFY=1|full`
+/// or `BLOOD_QUERY_V2_COLD=1` (`BLOOD_VERIFY=dirty` returns false), so those flags suppress
+/// unconditionally. `profile` suppresses unconditionally too because `prof_k2_emit` ->
+/// `emit_receipt_profiled_labeled` passes `host_cache = Option<str>.None`. `build`/`run`/
+/// `bench` resolve `qv2_artifacts_cache` to `ArtifactsCache.Scratch` under `--frozen` and
+/// pass `cold_oracle = true` to `qv2_host_obj_cache_dir`; for `bench`,
+/// `scratch = cache is ArtifactsCache.Scratch`. Under `--frozen`, `test` calls
+/// `k2_test_host_obj_cache`: it also returns `.None` in cold mode and on explicit
+/// `0`/`off`/`none` overrides (already suppressed above); otherwise under `--frozen` it
+/// returns `.None` when `BLOOD_OBJ_CACHE` is unset or blank, though it can still read an
+/// already-existing `<db>/k2-objects` or ambient cache directory, which `CallRecord` does not
+/// record, so suppress when no non-blank `BLOOD_OBJ_CACHE` is present. `build`/`bench` with
+/// `BLOOD_OBJ_CACHE` and `HOME` (`LOCALAPPDATA`/`USERPROFILE` on Windows) all unset also have
+/// no ambient host cache, and `run` uses `StorePolicy.NoStore` with a local `RunProfile.off()`
+/// while direct-script builds set `disable_dev_image`; these ambient facts are not in
+/// `CallRecord`. `BLOOD_QUERY_V2_COLD=1` is captured at `call_begin_with` into
+/// `rec.begun.query_cold` (leaving `calls.jsonl` `env` arrays unchanged), while
+/// `BLOOD_OBJ_CACHE=` and `BLOOD_VERIFY=` in `rec.begun.env` are both last-entry-wins.
+priv fn perf_host_obj_cache_disabled(rec: CallRecord) -> bool {
+    let has_explicit_obj_cache: bool = false
+    let obj_cache_disabled: bool = false
+    let verify_full: bool = false
+    for entry in rec.begun.env {
+        if entry.starts_with("BLOOD_OBJ_CACHE=") {
+            let val: view str = entry[16u64..entry.len()]
+            obj_cache_disabled = blood.drive_core.env_value_disabled(val)
+            has_explicit_obj_cache = perf_has_non_ws(val)
+        }
+        if entry.starts_with("BLOOD_VERIFY=") {
+            verify_full = entry == "BLOOD_VERIFY=1" || entry == "BLOOD_VERIFY=full"
+        }
+    }
+    if obj_cache_disabled || verify_full || rec.begun.query_cold { return true }
+    if rec.begun.verb == "profile" { return true }
+    if perf_argv_has_frozen(rec.begun.verb, rec.begun.argv) {
+        if perf_uses_artifact_scratch(rec.begun.verb) { return true }
+        return !has_explicit_obj_cache
+    }
+    false
+}
+
+/// Verbs whose `--frozen` artifacts path resolves through `qv2_artifacts_cache` into
+/// `ArtifactsCache.Scratch` (host object cache off). `profile` is suppressed separately above.
+priv fn perf_uses_artifact_scratch(verb: str) -> bool {
+    verb == "build" || verb == "run" || verb == "bench"
+}
+
+priv fn perf_host_obj_bypass(rec: CallRecord) -> bool {
+    let .Some(o) = rec.obj else { return false }
+    o.compiled > HOST_OBJ_BYPASS_MIN_COMPILED && o.host_hits == 0u64 && o.host_misses == 0u64 && !perf_host_obj_cache_disabled(rec)
+}
+
+/// Deduplicated performance alarm identifiers for `record`, in fixed order. Pure and
+/// deterministic: no IO, environment, clock, or source-derived names.
+pub fn perf_alarms(record: CallRecord) -> Vec<str> {
+    let out: Vec<str> = []
+    if perf_stage_unexplained(record) { out.push("stage_unexplained") }
+    if perf_host_obj_bypass(record) { out.push("host_obj_bypass") }
+    out
+}
+
+/// `verb` with every byte outside printable ASCII (`0x20`..`0x7E`) replaced by a space,
+/// covering controls, DEL, C1 controls, and non-ASCII bytes including Unicode line separators,
+/// so a warning is always one printable ASCII line even for a synthetic record.
+priv fn perf_sanitize_verb(verb: str) -> str {
+    let dirty: bool = for i in 0..verb.len {
+        let b = verb.byte(i)
+        if b < 0x20u8 || b >= 0x7Fu8 { break true }
+    } else { false }
+    if !dirty { return verb.clone() }
+    let out = std.bytes.Bytes.with_capacity(verb.len)
+    for i in 0..verb.len {
+        let b = verb.byte(i)
+        if b < 0x20u8 || b >= 0x7Fu8 { out.push_byte(32u8) } else { out.push_byte(b) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn perf_warn_line(verb: str, wall_ms: u64, alarms: Vec<str>) -> str {
+    let clean_verb = perf_sanitize_verb(verb)
+    let names = std.text.join(alarms, ", ")
+    if perf_has_non_ws(clean_verb) {
+        "perf warning: ${clean_verb} (${wall_ms}ms): ${names}"
+    } else {
+        "perf warning (${wall_ms}ms): ${names}"
+    }
+}

@@ -1,0 +1,464 @@
+/// ELF64, Mach-O, and optimization-remark YAML scanning for `blood profile`.
+namespace blood.drive;
+
+/// Scans an ELF64 or Mach-O 64-bit relocatable `.o` into per-function code slices and relocations.
+pub fn profile_scan_object(b: [u8]) -> Vec<ProfObjFn> { if prof_is_elf64(b) { prof_scan_elf64(b) } else if prof_is_macho64(b) { prof_scan_macho64(b) } else { [] } }
+
+/// Pure-Blood `.text` and stripped-equivalent byte sizes for an ELF64 or Mach-O 64 binary.
+pub fn profile_binary_sizes(b: [u8]) -> ProfBinSizes {
+    if prof_elf_sh(b) is Option.Some(e) {
+        let text_sz: u64 = 0; let strip_sz: u64 = 0
+        for i in 0..e.shnum {
+            let h = e.shoff + i * e.shent; let ty = prof_u32(b, h + 4); let fl = prof_u64(b, h + 8); let sz = prof_u64(b, h + 32)
+            if ty == 1 && (fl & 6) == 6 && sz <= b.len() { text_sz += sz }
+            else if ty != 8 && (fl & 2) == 0 && sz <= b.len() { let nm = prof_cstr_at(b, e.shstr_o, prof_u32(b, h), e.shstr_e); if ty == 2 || nm == ".strtab" || nm == ".comment" || nm.starts_with(".debug_") { strip_sz += sz } }
+        }
+        return ProfBinSizes { binary_bytes: b.len(), text_bytes: text_sz, stripped_bytes: if b.len() > strip_sz { b.len() - strip_sz } else { b.len() } }
+    }
+    if prof_is_macho64(b) {
+        let off: u64 = 32; let text_sz: u64 = 0; let strip_sz: u64 = 0
+        for _ in 0..prof_u32(b, 16) {
+            if !prof_span_ok(off, 8, b.len()) { break }; let cmd = prof_u32(b, off); let sz = prof_u32(b, off + 4); if sz < 8 || !prof_span_ok(off, sz, b.len()) { break }
+            if cmd == 0x19 && sz >= 72 { let ns = prof_u32(b, off + 64); let cap = (sz - 72) / 80; for k in 0..(if ns < cap { ns } else { cap }) { let sh = off + 72 + k * 80; if prof_cstr(b, sh, sh + 16) == "__text" && prof_cstr(b, sh + 16, sh + 32) == "__TEXT" { text_sz = prof_u64(b, sh + 40) } } }
+            else if cmd == 0x02 && sz >= 24 { let nsy = prof_u32(b, off + 12); let ssz = prof_u32(b, off + 20); if nsy <= b.len() / 16 && ssz <= b.len() { strip_sz = nsy * 16 + ssz } }
+            off += sz
+        }
+        return ProfBinSizes { binary_bytes: b.len(), text_bytes: text_sz, stripped_bytes: if b.len() > strip_sz { b.len() - strip_sz } else { b.len() } }
+    }
+    ProfBinSizes { binary_bytes: b.len(), text_bytes: 0, stripped_bytes: b.len() }
+}
+
+priv fn prof_scan_elf64(b: [u8]) -> Vec<ProfObjFn> {
+    let Option.Some(e) = prof_elf_sh(b) else { return [] }
+    let sym_o: u64 = 0; let sym_e: u64 = 0; let sym_sz: u64 = 24; let ss_o: u64 = 0; let ss_e: u64 = 0
+    for i in 0..e.shnum { let h = e.shoff + i * e.shent; if prof_u32(b, h + 4) == 2 { sym_o = prof_u64(b, h + 24); sym_e = prof_span_end(sym_o, prof_u64(b, h + 32), b.len()); let es = prof_u64(b, h + 56); if es >= 24 { sym_sz = es }; let lk = prof_u32(b, h + 40); if lk < e.shnum { let lh = e.shoff + lk * e.shent; ss_o = prof_u64(b, lh + 24); ss_e = prof_span_end(ss_o, prof_u64(b, lh + 32), b.len()) }; break } }
+    // In ET_REL (e_type == 1), st_value and r_offset are section-relative even if sh_addr != 0.
+    let is_et_rel = prof_u16(b, 16) == 1u64
+    let out: Vec<ProfObjFn> = []; let sec_map = Map.new<u64, u64>()
+    // For plain `.text` sections (non-`-ffunction-sections` `.o` files and linked ELF binaries),
+    // split via `.symtab` `STT_FUNC` entries so `--diff-asm` and static scanning see individual fns.
+    // (rel_lo, rel_hi, out_idx, prefix_max_hi) sorted by rel_lo for O(log N) lookup incl. nested ranges.
+    let text_ranges = Map.new<u64, Vec<(u64, u64, u64, u64)>>()
+    let text_vaddr = Map.new<u64, u64>()
+    for i in 0..e.shnum {
+        let h = e.shoff + i * e.shent
+        if prof_u32(b, h + 4) != 1 || (prof_u64(b, h + 8) & 4) == 0 { continue }
+        let nm = prof_cstr_at(b, e.shstr_o, prof_u32(b, h), e.shstr_e)
+        let off = prof_u64(b, h + 24); let sz = prof_u64(b, h + 32); let vaddr = if is_et_rel { 0u64 } else { prof_u64(b, h + 16) }
+        if !prof_span_ok(off, sz, b.len()) { continue }
+        if nm == ".text" && sym_o > 0 && sym_e > sym_o {
+            let defs: Vec<(u64, u64, str)> = []
+            let nsyms = (sym_e - sym_o) / sym_sz
+            for si in 0..nsyms {
+                let so = sym_o + si * sym_sz
+                if !prof_span_ok(so, 24, sym_e) { break }
+                let st_info = b[so + 4]
+                if (st_info & 0xFu8) != 2u8 { continue }
+                if prof_u16(b, so + 6) != i { continue }
+                let st_val = prof_u64(b, so + 8); let st_sz = prof_u64(b, so + 16)
+                if st_sz == 0 || st_val < vaddr || !prof_span_ok(st_val - vaddr, st_sz, sz) { continue }
+                let fnm = prof_cstr_at(b, ss_o, prof_u32(b, so), ss_e)
+                if fnm != "" { defs.push((st_val - vaddr, st_sz, fnm)) }
+            }
+            if defs.len() > 0 {
+                let ord = blood.sort_order<u64>([d.0 for d in defs])
+                let ranges: Vec<(u64, u64, u64, u64)> = []
+                let max_hi: u64 = 0u64
+                for idx in ord {
+                    let (rel, fsz, fnm) = defs[idx]
+                    let hi = rel + fsz
+                    if hi > max_hi { max_hi = hi }
+                    let oi = out.len()
+                    ranges.push((rel, hi, oi, max_hi))
+                    out.push(ProfObjFn { sym: fnm.clone(), arch: e.arch, code_off: off + rel, code_len: fsz, relocs: [] })
+                }
+                text_ranges.insert(i, ranges)
+                text_vaddr.insert(i, vaddr)
+                continue
+            }
+        }
+        let sym = if nm.starts_with(".text.unlikely.") { let rest = nm[15..nm.len()]; if rest.contains(".cold.") || rest.ends_with(".cold") { rest.clone() } else { nm[6..nm.len()].clone() } } else if nm.starts_with(".text.") { nm[6..nm.len()].clone() } else if nm == ".text" { ".text" } else { continue }
+        sec_map.insert(i, out.len()); out.push(ProfObjFn { sym, arch: e.arch, code_off: off, code_len: sz, relocs: [] })
+    }
+    for i in 0..e.shnum {
+        let h = e.shoff + i * e.shent; if prof_u32(b, h + 4) != 4 { continue }
+        let tgt_sec = prof_u32(b, h + 44)
+        let single_oi = sec_map.lookup(tgt_sec)
+        let split_opt = text_ranges.lookup(tgt_sec)
+        if single_oi is Option.None && split_opt is Option.None { continue }
+        let base_va = text_vaddr.lookup(tgt_sec) ?? 0u64
+        let ro = prof_u64(b, h + 24); let rs = prof_u64(b, h + 32); let re = prof_u64(b, h + 56); if re < 24 || !prof_span_ok(ro, rs, b.len()) { continue }
+        let r_end = ro + rs; let p = ro
+        while r_end - p >= re {
+            let si = prof_u64(b, p + 8) >> 32
+            if sym_o > 0 && sym_o <= sym_e && si <= (sym_e - sym_o) / sym_sz {
+                let so = sym_o + si * sym_sz
+                if prof_span_ok(so, 24, sym_e) {
+                    let t = prof_cstr_at(b, ss_o, prof_u32(b, so), ss_e)
+                    if t != "" {
+                        if single_oi is Option.Some(oi) {
+                            out[oi].relocs.push(t)
+                        } else if split_opt is Option.Some(ranges) {
+                            let r_off = prof_u64(b, p)
+                            if r_off >= base_va && ranges.len() > 0u64 {
+                                let rel = r_off - base_va
+                                // Lower-bound on monotonic prefix_max_hi > rel finds the earliest
+                                // entry that can cover rel (preserving first-match for aliases and nested ranges).
+                                let lo: u64 = 0u64; let hi: u64 = ranges.len()
+                                while lo < hi {
+                                    let mid = lo + (hi - lo) / 2u64
+                                    if ranges[mid].3 <= rel { lo = mid + 1u64 } else { hi = mid }
+                                }
+                                if lo < ranges.len() && ranges[lo].0 <= rel && rel < ranges[lo].1 {
+                                    out[ranges[lo].2].relocs.push(t.clone())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            p += re
+        }
+    }
+    prof_fold_synth_stubs(move out)
+}
+
+priv fn prof_scan_macho64(b: [u8]) -> Vec<ProfObjFn> {
+    let ct = prof_u32(b, 4); let arch = if ct == 0x0100000Cu64 { ProfArch.Aarch64 } else if ct == 0x01000007u64 { ProfArch.X86_64 } else { ProfArch.Other }
+    let off: u64 = 32; let ts: u64 = 0; let ta: u64 = 0; let to: u64 = 0; let tz: u64 = 0; let ro: u64 = 0; let nr: u64 = 0; let syo: u64 = 0; let nsy: u64 = 0; let sto: u64 = 0; let ste: u64 = 0; let si: u64 = 0
+    for _ in 0..prof_u32(b, 16) {
+        if !prof_span_ok(off, 8, b.len()) { break }; let cmd = prof_u32(b, off); let sz = prof_u32(b, off + 4); if sz < 8 || !prof_span_ok(off, sz, b.len()) { break }
+        if cmd == 0x19 && sz >= 72 { let ns = prof_u32(b, off + 64); let cap = (sz - 72) / 80; for k in 0..(if ns < cap { ns } else { cap }) { si += 1; let sh = off + 72 + k * 80; if prof_cstr(b, sh, sh + 16) == "__text" && prof_cstr(b, sh + 16, sh + 32) == "__TEXT" { ts = si; ta = prof_u64(b, sh + 32); tz = prof_u64(b, sh + 40); to = prof_u32(b, sh + 48); ro = prof_u32(b, sh + 56); nr = prof_u32(b, sh + 60) } } } else if cmd == 0x02 && sz >= 24 { syo = prof_u32(b, off + 8); nsy = prof_u32(b, off + 12); sto = prof_u32(b, off + 16); ste = prof_span_end(sto, prof_u32(b, off + 20), b.len()) }
+        off += sz
+    }
+    if ts == 0 || !prof_span_ok(to, tz, b.len()) || syo > b.len() || nsy > (b.len() - syo) / 16 { return [] }
+    let defs: Vec<(u64, str)> = []; for i in 0..nsy { let e = syo + i * 16; let nt = b[e + 4]; if (nt & 0xE0u8) == 0u8 && (nt & 0x0Eu8) == 0x0Eu8 && b[e + 5].to_u64() == ts { let v = prof_u64(b, e + 8); if v >= ta && v - ta < tz { let raw = prof_cstr_at(b, sto, prof_u32(b, e), ste); if !raw.starts_with("ltmp") && !raw.starts_with("L") { defs.push((v - ta, prof_strip_under(raw))) } } } }
+    let ord = blood.sort_order<u64>([d.0 for d in defs])
+    let out: Vec<ProfObjFn> = []
+    let starts: Vec<u64> = []
+    let first_oi: Vec<u64> = []
+    let i: u64 = 0
+    while i < ord.len() {
+        let st = defs[ord[i]].0
+        let j = i + 1
+        while j < ord.len() && defs[ord[j]].0 == st { j += 1 }
+        let en = if j < ord.len() { defs[ord[j]].0 } else { tz }
+        if en > st {
+            starts.push(st)
+            first_oi.push(out.len())
+            for m in i..j {
+                out.push(ProfObjFn { sym: defs[ord[m]].1.clone(), arch, code_off: to + st, code_len: en - st, relocs: [] })
+            }
+        }
+        i = j
+    }
+    let nr_cap = if ro <= b.len() { (b.len() - ro) / 8 } else { 0u64 }
+    let reloc_n = if nr < nr_cap { nr } else { nr_cap }
+    if starts.len() > 0 {
+        for k in 0..reloc_n {
+            let rp = ro + k * 8
+            let ra = prof_u32(b, rp)
+            if ra < starts[0] || ra >= tz { continue }
+            let rw = prof_u32(b, rp + 4)
+            if ((rw >> 27) & 1) == 0 { continue }
+            let idx = rw & 0x00FFFFFFu64
+            if idx >= nsy { continue }
+            let lo: u64 = 0
+            let hi = starts.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if starts[mid] <= ra { lo = mid + 1 } else { hi = mid }
+            }
+            if lo > 0 {
+                let oi = first_oi[lo - 1]
+                let s0 = starts[lo - 1]
+                if ra - s0 < out[oi].code_len {
+                    let rn = prof_strip_under(prof_cstr_at(b, sto, prof_u32(b, syo + idx * 16), ste))
+                    out[oi].relocs.push(rn)
+                }
+            }
+        }
+    }
+    prof_fold_synth_stubs(move out)
+}
+
+priv fn prof_is_synth_stub(s: str) -> bool { !prof_is_rt_stub(s) && (s.contains(".cold.") || s.ends_with(".cold") || s.starts_with("unlikely.") || s.starts_with("_OUTLINED_FUNCTION_") || s.starts_with("OUTLINED_FUNCTION_")) }
+
+/// Folds relocations from compiler-split `.cold.*` and `_OUTLINED_FUNCTION_*` stubs back into their caller.
+priv fn prof_fold_synth_stubs(move fns: Vec<ProfObjFn>) -> Vec<ProfObjFn> {
+    let stubs = Map.new<str, u64>()
+    for i in 0..fns.len() { if prof_is_synth_stub(fns[i].sym) { stubs.insert(fns[i].sym.clone(), i) } }
+    if stubs.len() == 0 { return fns }
+    let out: Vec<ProfObjFn> = []
+    for f in fns {
+        if prof_is_synth_stub(f.sym) { continue }
+        let merged: Vec<str> = []; let seen = Set.new<str>(); let work = [r.clone() for r in f.relocs]; let wi: u64 = 0
+        while wi < work.len() {
+            let r = work[wi].clone(); wi += 1
+            match stubs.lookup(r) {
+                Option.Some(si) => if seen.insert(r) { for sr in fns[si].relocs { work.push(sr.clone()) } }
+                Option.None => merged.push(r)
+            }
+        }
+        out.push(ProfObjFn { sym: f.sym.clone(), arch: f.arch, code_off: f.code_off, code_len: f.code_len, relocs: merged })
+    }
+    out
+}
+
+/// Scans a Clang `.opt.yaml` optimization record for `!Missed` remarks.
+priv fn profile_scan_opt_yaml(text: str, labels: Map<str, (str, str)>) -> (Vec<ProfileFinding>, Set<str>) {
+    profile_scan_opt_yaml_with(text, labels, Map.new<str, ProfGlueLabel>())
+}
+
+fn prof_yaml_indent(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && pstat_is_ws(line.byte(i)) { i += 1 }
+    i
+}
+
+fn prof_yaml_strip_seq_dash(line: str, indent: u64) -> Option<(u64, str)> {
+    if indent >= line.len() || line.byte(indent) != '-' { return Option.None }
+    if indent + 1 == line.len() { return Option.Some((indent + 1, "")) }
+    if !pstat_is_ws(line.byte(indent + 1)) { return Option.None }
+    let j = indent + 1
+    while j < line.len() && pstat_is_ws(line.byte(j)) { j += 1 }
+    Option.Some((j, line[j..line.len()].trim()))
+}
+
+/// Splits a YAML mapping entry `key: value` at the first unquoted `:` separator
+/// (followed by whitespace or end-of-line, or immediately following a quoted key).
+fn prof_yaml_split_kv(s: str) -> Option<(str, str)> {
+    let i: u64 = 0
+    let quote: u8 = 0
+    let after_quote = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if quote == '\'' {
+            if b == '\'' {
+                if i + 1 < s.len() && s.byte(i + 1) == '\'' { i += 2; continue }
+                quote = 0
+                after_quote = true
+            }
+        } else if quote == '"' {
+            if b == '\\' && i + 1 < s.len() { i += 2; continue }
+            if b == '"' { quote = 0; after_quote = true }
+        } else if i == 0 && (b == '\'' || b == '"') {
+            quote = b
+        } else if b == ':' && (after_quote || i + 1 == s.len() || pstat_is_ws(s.byte(i + 1))) {
+            let key = prof_unquote(s[0..i])
+            if key == "" { return Option.None }
+            return Option.Some((key, s[(i + 1)..s.len()].clone()))
+        } else if after_quote && !pstat_is_ws(b) {
+            return Option.None
+        }
+        i += 1
+    }
+    Option.None
+}
+
+fn prof_yaml_ends_with_odd_bs(s: str) -> bool {
+    let n: u64 = 0
+    while n < s.len() && s.byte(s.len() - 1 - n) == '\\' { n += 1 }
+    (n & 1) == 1
+}
+
+/// Appends one decoded LLVM remark `Args:` entry in order, skipping metadata-only `DebugLoc`.
+fn prof_yaml_push_arg(key: str, raw_val: str, key_col: u64, mut reason: str, mut pending: str, mut skip_indent: Option<u64>) {
+    let trimmed = raw_val.trim()
+    if key == "DebugLoc" {
+        if trimmed == "" || trimmed.starts_with("#") || (trimmed.starts_with("{") && !trimmed.contains("}")) {
+            skip_indent = Option.Some(key_col)
+        }
+        return
+    }
+    if trimmed == "" { return }
+    match prof_yaml_unquote_opt(trimmed) {
+        Option.Some(val) => reason.push(val)
+        Option.None => pending = trimmed
+    }
+}
+
+/// Normalizes concatenated YAML remark `Args:` text onto one sanitized line for `ProfileFinding.cause`.
+fn prof_yaml_normalize_reason(raw: str) -> str {
+    let dirty = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < ' ' || b == 127 { dirty = true; break }
+    }
+    if !dirty { return raw.trim() }
+    let s = std.text.replace(std.text.replace(std.text.replace(std.text.replace(raw, "\r\n", " "), "\r", " "), "\n", " "), "\t", " ")
+    prof_sanitize_ctrl(s).trim()
+}
+
+fn profile_scan_opt_yaml_with(text: str, labels: Map<str, (str, str)>, glue_labels: Map<str, ProfGlueLabel>) -> (Vec<ProfileFinding>, Set<str>) {
+    let out: Vec<ProfileFinding> = []; let spill_fns = Set.new<str>()
+    let active = false; let in_args = false; let skip_indent: Option<u64> = Option.None; let pending = ""
+    let pass = ""; let rname = ""; let func = ""; let file = ""; let line: u32 = 0; let reason = ""
+    let lines = text.split("\n"); lines.push("---")
+    for raw in lines {
+        let ln = prof_asm_trim_cr(raw)
+        let indent = prof_yaml_indent(ln)
+        let t = ln[indent..ln.len()].trim()
+        let is_doc_start = indent == 0 && t.starts_with("---") && (t.len() == 3 || pstat_is_ws(t.byte(3)))
+        let is_doc_end = indent == 0 && t.starts_with("...") && (t.len() == 3 || pstat_is_ws(t.byte(3)))
+        if is_doc_start || is_doc_end {
+            if active && func != "" && (pass == "loop-vectorize" || pass == "inline" || pass == "sroa" || pass == "licm" || pass == "regalloc") {
+                if pending != "" { reason.push(pending) }
+                let hx = prof_sym_hex(func); let (fn_name, fpath) = match labels.lookup(hx) { Option.Some(value) => (value.0.clone(), if file != "" { file.clone() } else { value.1.clone() }), Option.None => (prof_demangle_with(func, glue_labels), file.clone()) }
+                if pass == "regalloc" || rname.contains("Spill") || rname.contains("spill") { if hx != "" { let _ = spill_fns.insert(hx); let _ = spill_fns.insert(fn_name.clone()) } else { let _ = spill_fns.insert(prof_strip_under(func)) } }
+                let fix = if pass == "loop-vectorize" { "remove loop-carried dep or hoist bounds check" } else if pass == "inline" { "add @inline or trim cold path below tier ceiling" } else if pass == "regalloc" { "split live ranges or shrink inner-loop state" } else { "simplify loop-invariant loads/stores" }
+                let msg = prof_yaml_normalize_reason(reason)
+                out.push(ProfileFinding { kind: ProfileKind.MissedOpt, fn_name, file: fpath, line, count: 1, cause: if msg != "" { "$pass/$rname: $msg" } else { "$pass/$rname" }, fix })
+            }
+            active = is_doc_start && t == "--- !Missed"; in_args = false; skip_indent = Option.None; pending = ""
+            pass = ""; rname = ""; func = ""; file = ""; line = 0; reason = ""
+        } else if active {
+            if in_args && pending != "" {
+                if t == "" {
+                    pending.push(" ")
+                } else if pending.byte(0) == '"' && prof_yaml_ends_with_odd_bs(pending) {
+                    pending = pending[0..(pending.len() - 1)].clone()
+                    pending.push(t)
+                } else {
+                    pending.push(" ")
+                    pending.push(t)
+                }
+                if prof_yaml_unquote_opt(pending) is Option.Some(val) {
+                    reason.push(val)
+                    pending = ""
+                }
+                continue
+            }
+            if t == "" || t.starts_with("#") { continue }
+            if in_args {
+                if skip_indent is Option.Some(si) {
+                    if indent > si { continue }
+                    skip_indent = Option.None
+                }
+                if prof_yaml_strip_seq_dash(ln, indent) is Option.Some((key_col, item)) {
+                    if item != "" && !item.starts_with("#") {
+                        if prof_yaml_split_kv(item) is Option.Some((key, raw_val)) {
+                            prof_yaml_push_arg(key, raw_val, key_col, mut reason, mut pending, mut skip_indent)
+                        }
+                    }
+                    continue
+                }
+                if indent > 0 {
+                    if prof_yaml_split_kv(t) is Option.Some((key, raw_val)) {
+                        prof_yaml_push_arg(key, raw_val, indent, mut reason, mut pending, mut skip_indent)
+                    }
+                    continue
+                }
+                in_args = false
+            }
+            if indent > 0 { continue }
+            if t.starts_with("Pass:") { pass = prof_unquote(t[5..t.len()]) } else if t.starts_with("Name:") { rname = prof_unquote(t[5..t.len()]) } else if t.starts_with("Function:") { func = prof_unquote(t[9..t.len()]) } else if t.starts_with("DebugLoc:") { file = prof_kv_inline(t, "File:"); let raw_ln = std.num.parse_u64(prof_kv_inline(t, "Line:")) ?? 0; line = (if raw_ln > std.u32.MAX.to_u64() { std.u32.MAX.to_u64() } else { raw_ln }).to_u32() } else if t.starts_with("Args:") { let rest = t[5..t.len()].trim(); if rest == "" || rest.starts_with("#") { in_args = true } }
+        }
+    }
+    (out, spill_fns)
+}
+
+priv const TRAP_BOUNDS_FIX: str = "slice src[start..end] once before loop or add requires bound"
+priv const TRAP_ALLOC_BUDGET_FIX: str =
+    "move @budget to a test wrapper or remove allocations and copies inside the loop"
+priv const TRAP_STEP_BUDGET_FIX: str =
+    "move @budget(max_steps: ...) to a test wrapper or reduce work inside the loop"
+priv const TRAP_FALLBACK_FIX: str = "inspect the surviving trap site with --fn <name> --asm"
+
+priv fn trap_kind_fix(kind: compiler.BirTrapKind) -> str {
+    match kind {
+        .BoundsCheck => TRAP_BOUNDS_FIX
+        .IntegerOverflow =>
+            "widen the type, guard range (incl. MIN / -1), or use @overflow(wrap) for modular math"
+        .DivisionByZero =>
+            "guard against a zero divisor before the loop or prove a nonzero divisor invariant"
+        .ShiftOutOfBounds =>
+            "mask the shift count below the bit width, guard range, or use @overflow(wrap)"
+        .Utf8Boundary => "operate on raw [u8] bytes inside the loop and validate UTF-8 once"
+        .ArenaOutOfMemory | .HostMemoryLimit => "preallocate or reuse buffers outside the loop"
+        .StepBudgetExceeded => TRAP_STEP_BUDGET_FIX
+        .HeapBudgetExceeded => TRAP_ALLOC_BUDGET_FIX
+        .RequiresViolation | .EnsuresViolation | .AssertionFailed =>
+            "hoist loop-invariant checks or assertions outside the loop"
+        .CallbackOffThread | .HostDepthLimit | .Deadlock => TRAP_FALLBACK_FIX
+    }
+}
+
+/// Returns kind-specific loop-trap remediation for a stripped trap symbol name.
+priv fn trap_fix_advice(sym: str) -> str {
+    if compiler.trap_hook(sym) is .Some(row) {
+        if row.kind is .Some(kind) { return trap_kind_fix(kind) }
+        if row.name == "buffer_copy_budget_exceeded" { return TRAP_ALLOC_BUDGET_FIX }
+        return TRAP_FALLBACK_FIX
+    }
+    if sym.contains("bounds_check") { TRAP_BOUNDS_FIX } else { TRAP_FALLBACK_FIX }
+}
+
+/// Evaluates static anti-pattern detectors on one scanned `.o` function and returns its hot-fn row.
+pub fn profile_analyze_fn(obj: ProfObjFn, c: [u8], facts_opt: Option<ProfBirFacts>, evicted: Map<str, str>, spill_rmk: SpillRemark, mut out: Vec<ProfileFinding>) -> ProfileHotFn {
+    let (fn_name, file, line, has_loop, vc_ops, trap_ops) = match facts_opt { Option.Some(f) => (f.name.clone(), f.file.clone(), f.line, f.has_loop, f.view_clone_ops, f.loop_trap_ops), Option.None => (prof_demangle(obj.sym), "", 0u32, false, 0u64, 0u64) }
+    let spans: Vec<(u64, u64)> = []
+    if obj.arch is ProfArch.X86_64 {
+        for i in 0..c.len() {
+            let b = c[i]
+            if ((b >= 0x70u8 && b <= 0x7Fu8) || b == 0xEBu8) && i + 2 <= c.len() && c[i + 1] >= 0x80u8 { let bk = 256u64 - c[i + 1].to_u64(); if i + 2 >= bk { spans.push((i + 2 - bk, i + 2)) } }
+            else if b == 0x0Fu8 && i + 6 <= c.len() && c[i + 1] >= 0x80u8 && c[i + 1] <= 0x8Fu8 { let r = prof_u32(c, i + 2); if r >= 0x80000000u64 { let bk = 0x100000000u64 - r; if i + 6 >= bk { spans.push((i + 6 - bk, i + 6)) } } }
+            else if b == 0xE9u8 && i + 5 <= c.len() { let r = prof_u32(c, i + 1); if r >= 0x80000000u64 { let bk = 0x100000000u64 - r; if i + 5 >= bk { spans.push((i + 5 - bk, i + 5)) } } }
+        }
+    } else if obj.arch is ProfArch.Aarch64 {
+        let bi: u64 = 0; while bi + 4 <= c.len() { let w = prof_u32(c, bi); let bk: u64 = 0; if (w & 0xFC000000u64) == 0x14000000u64 { let imm = w & 0x03FFFFFFu64; if imm >= 0x02000000u64 { bk = (0x04000000u64 - imm) * 4 } } else if (w & 0xFF000010u64) == 0x54000000u64 || (w & 0x7E000000u64) == 0x34000000u64 { let imm = (w >> 5) & 0x7FFFFu64; if imm >= 0x40000u64 { bk = (0x80000u64 - imm) * 4 } } else if (w & 0x7E000000u64) == 0x36000000u64 { let imm = (w >> 5) & 0x3FFFu64; if imm >= 0x2000u64 { bk = (0x4000u64 - imm) * 4 } }; if bk > 0 && bi >= bk { spans.push((bi - bk, bi + 4)) }; bi += 4 }
+    }
+    let looped = has_loop || spans.len() > 0
+    let retain_n: u64 = 0
+    let trap_n: u64 = 0
+    let evict_n: u64 = 0
+    let evict_lbl = ""
+    let trap_counts = Map.new<str, u64>()
+    for r in obj.relocs {
+        let rs = prof_strip_under(r)
+        if rs.contains("__blood_retain_") || rs.contains("__blood_drop_") || rs.contains("__blood_cell_drop") || rs.contains("str_clone") || rs.contains("buf_copy") { retain_n += 1 }
+        if rs.starts_with(compiler.TRAP_HOOK_PREFIX) || rs.contains("bounds_check") {
+            trap_n += 1
+            if looped {
+                let _ = trap_counts.update_or_insert_str(rs, { => 1u64 }, { mut n => n += 1 })
+            }
+        }
+        let rh = prof_sym_hex(r); if (if rh != "" { evicted.lookup(rh) } else { evicted.lookup(rs) }) is Option.Some(lbl) { evict_n += 1; if evict_lbl == "" { evict_lbl = lbl } }
+    }
+    let vzu: u64 = 0; let gath: u64 = 0; let spills: u64 = 0; let sb: u64 = 0; let lim = if c.len() < 32 { c.len() } else { 32 }; let i: u64 = 0
+    if obj.arch is ProfArch.X86_64 {
+        while i + 4 <= lim { if c[i] == 0x48u8 && c[i + 1] == 0x83u8 && c[i + 2] == 0xECu8 && c[i + 3] < 0x80u8 { sb += c[i + 3].to_u64(); i += 4 } else if i + 7 <= lim && c[i] == 0x48u8 && c[i + 1] == 0x81u8 && c[i + 2] == 0xECu8 { let v = prof_u32(c, i + 3); if v < 0x80000000u64 { sb += v }; i += 7 } else { i += 1 } }
+        i = 0; while i < c.len() {
+            if i + 3 <= c.len() && c[i] == 0xC5u8 && c[i + 1] == 0xF8u8 && c[i + 2] == 0x77u8 && prof_in_spans(spans, i) && (i + 3 >= c.len() || c[i + 3] != 0xC3u8) { vzu += 1; i += 3; continue }
+            if i + 4 <= c.len() && c[i] == 0xC4u8 && (c[i + 1] & 0x1Fu8) == 0x02u8 && (c[i + 2] & 0x03u8) == 0x01u8 && (c[i + 3] == 0x90u8 || c[i + 3] == 0x91u8) { gath += 1; i += 4; continue }
+            let op = c[i]; if prof_in_spans(spans, i) && (op == 0x89u8 || op == 0x8Bu8 || op == 0x10u8 || op == 0x11u8 || op == 0x28u8 || op == 0x29u8 || op == 0x6Fu8 || op == 0x7Fu8) && i + 2 < c.len() { let m = c[i + 1] & 0xC7u8; if (m == 0x44u8 || m == 0x84u8) && c[i + 2] == 0x24u8 { spills += 1; i += if m == 0x44u8 { 4 } else { 7 }; continue }; if (m == 0x45u8 && c[i + 2] >= 0x80u8) || (m == 0x85u8 && i + 6 <= c.len() && prof_u32(c, i + 2) >= 0x80000000u64) { spills += 1; i += if m == 0x45u8 { 3 } else { 6 }; continue } }
+            i += 1
+        }
+    } else if obj.arch is ProfArch.Aarch64 {
+        while i + 4 <= lim { let w = prof_u32(c, i); if (w & 0xFF8003FFu64) == 0xD10003FFu64 { let imm = (w >> 10) & 0xFFFu64; sb += if ((w >> 22) & 1) == 1 { imm << 12 } else { imm } } else if (w & 0xFFC003E0u64) == 0xA98003E0u64 { let i7 = (w >> 15) & 0x7Fu64; if i7 >= 64 { sb += (128 - i7) * 8 } }; i += 4 }
+        i = 0; while i + 4 <= c.len() { if prof_in_spans(spans, i) && (prof_u32(c, i) & 0x3B8003E0u64) == 0x390003E0u64 { spills += 1 }; i += 4 }
+    }
+    if vc_ops > 0 && retain_n > 0 { out.push(ProfileFinding { kind: ProfileKind.ViewCloneInLoop, fn_name: fn_name.clone(), file: file.clone(), line, count: retain_n, cause: "bir_view_ops=$vc_ops relocs=$retain_n", fix: "borrow slice/view inside loop instead of cloning" }) }
+    if looped && evict_n > 0 { out.push(ProfileFinding { kind: ProfileKind.EvictedLeafInLoop, fn_name: fn_name.clone(), file: file.clone(), line, count: evict_n, cause: "unmirrored cross-shard leaf $evict_lbl", fix: "annotate @inline or split cold path so fast-path <= 14 wops" }) }
+    if looped {
+        let trap_syms = trap_counts.keys_view()
+        let trap_vals = trap_counts.values_view()
+        let bir_key = if trap_syms.len() == 1 { "bir_checked" } else { "fn_bir_checked" }
+        for i in 0..trap_syms.len() {
+            let sym = trap_syms[i]
+            let cnt = trap_vals[i]
+            out.push(ProfileFinding {
+                kind: .LoopTrap,
+                fn_name: fn_name.clone(),
+                file: file.clone(),
+                line,
+                count: cnt,
+                cause: "$sym ($bir_key=$trap_ops)",
+                fix: trap_fix_advice(sym),
+            })
+        }
+    }
+    if looped && (vzu > 0 || gath > 0) { out.push(ProfileFinding { kind: ProfileKind.SimdHazardInLoop, fn_name: fn_name.clone(), file: file.clone(), line, count: vzu + gath, cause: "vzeroupper=$vzu vpgather=$gath", fix: "avoid mixing SSE/AVX in loop or replace gather with contiguous loads" }) }
+    if sb >= 128 && ((looped && spills >= 4) || spill_rmk is SpillRemark.Present) { out.push(ProfileFinding { kind: ProfileKind.SpillFrame, fn_name: fn_name.clone(), file: file.clone(), line, count: sb, cause: "stack=${sb}B spills=$spills", fix: "shrink stack buffers or split cold branch into separate fn" }) }
+    ProfileHotFn { fn_name, file, size_bytes: obj.code_len, vec_bytes: 1u8, frame_bytes: sb, spills, traps: trap_n, avx2_ops: 0, zmm_ops: 0, vmovmskps_ops: 0 }
+}

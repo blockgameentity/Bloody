@@ -1,0 +1,957 @@
+/// Regression tests for warm `.ReadOnly` scoped waves: `facets_only` / `serve_facet`
+/// fast paths, multi-root dirty-seed pre-settling without widening outside `scope`,
+/// parity with `.WhenClean` / `.Cold`, error/observation preservation, corrupt-blob
+/// fallback, and zero writes to the read-only cache.
+namespace blood.query;
+
+priv fn ro_dir_digest(dir: str) -> blood_core.ContentDigest needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    entries.sort_by_key(|e: std.sys.DirEntry| -> str { e.name.clone() })
+    let acc = std.bytes.Bytes.new()
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        acc.push_str(e.name)
+        acc.push_bytes([0u8])
+        match e.kind {
+            .Dir => {
+                acc.push_bytes([1u8])
+                ro_dir_digest(full)?.append_le(mut acc)
+            }
+            .File => {
+                acc.push_bytes([2u8])
+                let bytes = std.sys.Fs.read(full)?
+                blood_core.digest("ro.test.file", bytes.view_of()).append_le(mut acc)
+            }
+            _ => acc.push_bytes([3u8])
+        }
+    }
+    blood_core.digest("ro.test.dir", acc.view_of())
+}
+
+priv fn ro_init_ws() needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, blood.store_v2.DiskFault } {
+    std.sys.Fs.make_dir_all("/cache")?
+    let cuts = blood.store_v2.Cuts {}
+    blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+}
+
+priv fn ro_assert_untouched(cache: Cache, stats: QueryStats, dir_before: blood_core.ContentDigest, held: QueryIndex, accepted: blood_core.PublishFence) needs { std.sys.Fs } fails { std.sys.IoError, CacheFault, blood.store_v2.DiskFault } {
+    assert cache.read_only
+    assert cache.dirty.len() == 0
+    assert stats.work.pages_dirtied == 0
+    assert stats.work.staged_segment_bytes == 0
+    assert ro_dir_digest("/cache")? == dir_before
+    assert read_seal("/cache")? == held
+    assert blood.store_v2.recover_tip("/store")?.owner() == accepted
+}
+
+priv fn ro_issues_match(a: [QueryIssue], b: [QueryIssue]) -> bool {
+    let ra = reported_issues(a)
+    let rb = reported_issues(b)
+    if ra.len() != rb.len() { return false }
+    let pa: Vec<Vec<u8>> = [blood_core.packed(i) for i in ra]
+    let pb: Vec<Vec<u8>> = [blood_core.packed(i) for i in rb]
+    pa.sort()
+    pb.sort()
+    pa == pb
+}
+
+test "readonly scoped wave enables facets_only and serves unchanged deps without materializing or writing" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            ro_init_ws()?
+            let base = "struct Pair { a: u64, b: u64 }\nfn stable(p: Pair) -> u64 { p.a + p.b }\nfn leaf(x: u64) -> u64 { x + 1 }\nfn caller(p: Pair, x: u64) -> u64 { stable(p) + leaf(x) }"
+            let ws_q = cutoff_request()
+            ws_q.copy_answers = false
+            let ws = real_check(base, ws_q.clone())?
+            assert ws.is_clean()
+            let pair_id = find_def_id(mut ws, "Pair", 16)?
+            let stable_id = find_def_id(mut ws, "stable", 16)?
+            let leaf_id = find_def_id(mut ws, "leaf", 16)?
+            let caller_id = find_def_id(mut ws, "caller", 16)?
+            let accepted = ws.result.owner
+            let held = read_seal("/cache")?
+            let before = ro_dir_digest("/cache")?
+            ws.close()
+
+            let caller_check = member_product(caller_id, .Check)
+            let stable_contract = member_product(stable_id, .Contract)
+            let stable_access = member_product(stable_id, .Access)
+            let pair_contract = member_product(pair_id, .Contract)
+            let leaf_contract = member_product(leaf_id, .Contract)
+
+            // Borrow `/cache` into a non-existent `cache_dir` with `copy_answers = false`.
+            let ro_q = QueryRequest {
+                cache_dir: "/cache/ro-sel",
+                borrow_dir: .Some("/cache"),
+                scope: .Roots([caller_check]),
+                copy_answers: false,
+                ..ws_q.clone()
+            }
+
+            // 1. Unchanged pin parity against `.WhenClean` and `.Cold`, zero writes.
+            let same_ro = QuerySession.inspect(real_owner(base)?, ro_q.clone())?
+            assert same_ro.is_clean() && same_ro.reader.wave.facets_only
+            assert same_ro.reader.cache.parent is .Some(_) && same_ro.result.stats.rebuilds == 0
+            assert !(std.sys.Fs.exists("/cache/ro-sel") ?? true)
+            ro_assert_untouched(same_ro.reader.cache, same_ro.result.stats, before, held, accepted)?
+            let same_cold = QuerySession.inspect(real_owner(base)?, QueryRequest { mode: .Cold, ..ro_q.clone() })?
+            assert same_cold.is_clean() && !same_cold.reader.wave.facets_only
+            assert same_ro.replay_evidence()?.0 == same_cold.replay_evidence()?.0
+            same_ro.close()
+            same_cold.close()
+
+            // 2. Dirty leaf edit: `caller_check` runs, unchanged `stable`/`Pair` deps are served
+            //    via `serve_facet` (not placed in `wave.computed`), reading fewer blobs than eager.
+            let edited = "struct Pair { a: u64, b: u64 }\nfn stable(p: Pair) -> u64 { p.a + p.b }\nfn leaf(x: u64) -> u64 { x + 2 }\nfn caller(p: Pair, x: u64) -> u64 { stable(p) + leaf(x) }"
+            let warm = QuerySession.inspect(real_owner(edited)?, ro_q.clone())?
+            assert warm.is_clean() && warm.reader.wave.facets_only
+            assert warm.reader.cache.parent is .Some(_) && warm.result.stats.rebuilds == 0
+            assert warm.reader.wave.computed.contains(caller_check)
+            assert warm.reader.wave.produced.contains(leaf_contract)
+            assert !warm.reader.wave.computed.contains(stable_contract) && !warm.reader.wave.produced.contains(stable_contract)
+            assert !warm.reader.wave.computed.contains(stable_access) && !warm.reader.wave.produced.contains(stable_access)
+            assert !warm.reader.wave.computed.contains(pair_contract) && !warm.reader.wave.produced.contains(pair_contract)
+            assert !(std.sys.Fs.exists("/cache/ro-sel") ?? true)
+            ro_assert_untouched(warm.reader.cache, warm.result.stats, before, held, accepted)?
+            let warm_blobs = warm.ledger().work.blobs_read
+
+            let eager_q = QueryRequest { copy_answers: true, ..ro_q.clone() }
+            let eager = QuerySession.inspect(real_owner(edited)?, eager_q)?
+            assert eager.is_clean() && !eager.reader.wave.facets_only
+            assert eager.reader.wave.computed.contains(stable_contract)
+            assert warm_blobs < eager.ledger().work.blobs_read
+            ro_assert_untouched(eager.reader.cache, eager.result.stats, before, held, accepted)?
+
+            let cold = QuerySession.inspect(real_owner(edited)?, QueryRequest { mode: .Cold, ..ro_q.clone() })?
+            assert cold.is_clean()
+            assert warm.replay_evidence()?.0 == cold.replay_evidence()?.0
+            assert warm.replay_evidence()?.0 == eager.replay_evidence()?.0
+            assert warm.output(stable_contract, .Signature)? == cold.output(stable_contract, .Signature)?
+            warm.close()
+            eager.close()
+            cold.close()
+
+            // 3. `collect_dependencies = true` and workspace-scoped `.ReadOnly` keep `facets_only = false`.
+            let deps_q = QueryRequest { collect_dependencies: true, ..ro_q }
+            let deps = run_query(real_owner(edited)?, QueryStage<WaveRecorder> {}, deps_q, .ReadOnly)?
+            assert !deps.reader.wave.facets_only
+            deps.reader.close()
+
+            let ws_ro = QuerySession.inspect(real_owner(base)?, ws_q)?
+            assert ws_ro.is_clean() && !ws_ro.reader.wave.facets_only
+            ro_assert_untouched(ws_ro.reader.cache, ws_ro.result.stats, before, held, accepted)?
+            ws_ro.close()
+        }
+    }
+}
+
+test "readonly scoped wave pre-settles dirty seeds before clean callers without widening to unrelated roots" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            ro_init_ws()?
+            let base = "fn leaf(x: u64) -> u64 { x + 1 }\nfn caller(x: u64) -> u64 { leaf(x) + 1 }\nfn top(x: u64) -> u64 { caller(x) + 1 }\nfn unrelated() -> u64 { 0 }"
+            let ws_q = cutoff_request()
+            ws_q.copy_answers = false
+            let ws = real_check(base, ws_q.clone())?
+            assert ws.is_clean()
+            let leaf_id = find_def_id(mut ws, "leaf", 16)?
+            let caller_id = find_def_id(mut ws, "caller", 16)?
+            let top_id = find_def_id(mut ws, "top", 16)?
+            let unrelated_id = find_def_id(mut ws, "unrelated", 16)?
+            let accepted = ws.result.owner
+            let held = read_seal("/cache")?
+            let before = ro_dir_digest("/cache")?
+            ws.close()
+
+            // Edit `leaf` body (preserving signature and loan) and break `unrelated`.
+            let edited = "fn leaf(x: u64) -> u64 { x + 9 }\nfn caller(x: u64) -> u64 { leaf(x) + 1 }\nfn top(x: u64) -> u64 { caller(x) + 1 }\nfn unrelated() -> u64 { false }"
+
+            // List callers BEFORE `leaf` so pre-settling must reorder dirty seeds into `wave.pending`.
+            let access_q = QueryRequest {
+                cache_dir: "/cache",
+                scope: .Roots([member_product(top_id, .Access), member_product(caller_id, .Access), member_product(leaf_id, .Access)]),
+                copy_answers: false,
+                ..ws_q.clone()
+            }
+            let warm = QuerySession.inspect(real_owner(edited)?, access_q.clone())?
+            assert warm.is_clean() && warm.reader.wave.facets_only && warm.result.stats.rebuilds == 0
+            assert warm.reader.wave.produced.contains(member_product(leaf_id, .Access))
+            assert warm.reader.wave.produced.contains(member_product(leaf_id, .Check))
+            assert !warm.reader.wave.produced.contains(member_product(caller_id, .Access))
+            assert !warm.reader.wave.produced.contains(member_product(caller_id, .Check))
+            assert !warm.reader.wave.produced.contains(member_product(top_id, .Access))
+            assert !warm.reader.wave.produced.contains(member_product(top_id, .Check))
+            assert !warm.reader.wave.produced.contains(member_product(unrelated_id, .Check))
+            assert !warm.reader.wave.computed.contains(member_product(unrelated_id, .Check))
+            assert warm.result.stats.checks == 1
+            ro_assert_untouched(warm.reader.cache, warm.result.stats, before, held, accepted)?
+            let cold = QuerySession.inspect(real_owner(edited)?, QueryRequest { mode: .Cold, ..access_q })?
+            assert cold.is_clean() && warm.replay_evidence()?.0 == cold.replay_evidence()?.0
+            warm.close()
+            cold.close()
+
+            // Also check `.Check` roots listed caller-first.
+            let check_q = QueryRequest {
+                cache_dir: "/cache",
+                scope: .Roots([member_product(caller_id, .Check), member_product(leaf_id, .Check)]),
+                copy_answers: false,
+                ..ws_q
+            }
+            let warm_c = QuerySession.inspect(real_owner(edited)?, check_q.clone())?
+            assert warm_c.is_clean() && warm_c.reader.wave.produced.contains(member_product(leaf_id, .Check))
+            assert !warm_c.reader.wave.produced.contains(member_product(caller_id, .Check))
+            assert warm_c.result.stats.checks == 1
+            ro_assert_untouched(warm_c.reader.cache, warm_c.result.stats, before, held, accepted)?
+            let cold_c = QuerySession.inspect(real_owner(edited)?, QueryRequest { mode: .Cold, ..check_q })?
+            assert cold_c.is_clean() && warm_c.replay_evidence()?.0 == cold_c.replay_evidence()?.0
+            warm_c.close()
+            cold_c.close()
+        }
+    }
+}
+
+test "readonly scoped wave re-evaluates dirty upstream readers and matches cold and incremental parity on errors" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            ro_init_ws()?
+            let base = "fn leaf(x: u64) -> u64 { x + 1 }\nfn caller(x: u64) -> u64 { leaf(x) + 1 }\nfn stable(x: u64) -> u64 { x * 2 }\nfn keep(x: u64) -> u64 { stable(x) }"
+            let ws_q = cutoff_request()
+            ws_q.copy_answers = false
+            let ws = real_check(base, ws_q.clone())?
+            assert ws.is_clean()
+            let leaf_id = find_def_id(mut ws, "leaf", 16)?
+            let caller_id = find_def_id(mut ws, "caller", 16)?
+            let keep_id = find_def_id(mut ws, "keep", 16)?
+            let accepted = ws.result.owner
+            let held = read_seal("/cache")?
+            let before = ro_dir_digest("/cache")?
+            ws.close()
+
+            let q = QueryRequest {
+                cache_dir: "/cache",
+                scope: .Roots([member_product(caller_id, .Access), member_product(keep_id, .Access), member_product(leaf_id, .Access)]),
+                copy_answers: false,
+                ..ws_q.clone()
+            }
+
+            // A. Signature change with updated caller: `leaf` and `caller` re-run, `keep` replays.
+            let ok_sig = "fn leaf(x: u64) -> bool { x == 0 }\nfn caller(x: u64) -> u64 { if leaf(x) { 1 } else { 2 } }\nfn stable(x: u64) -> u64 { x * 2 }\nfn keep(x: u64) -> u64 { stable(x) }"
+            let ro_ok = QuerySession.inspect(real_owner(ok_sig)?, q.clone())?
+            assert ro_ok.is_clean() && ro_ok.result.stats.rebuilds == 0
+            assert ro_ok.reader.wave.produced.contains(member_product(leaf_id, .Access))
+            assert ro_ok.reader.wave.produced.contains(member_product(caller_id, .Access))
+            assert !ro_ok.reader.wave.produced.contains(member_product(keep_id, .Access))
+            ro_assert_untouched(ro_ok.reader.cache, ro_ok.result.stats, before, held, accepted)?
+            let cold_ok = QuerySession.inspect(real_owner(ok_sig)?, QueryRequest { mode: .Cold, ..q.clone() })?
+            assert cold_ok.is_clean() && ro_ok.replay_evidence()?.0 == cold_ok.replay_evidence()?.0
+            ro_ok.close()
+            cold_ok.close()
+
+            // B. Signature change breaks unedited `caller`: exact issues and replay observations match `.Cold`.
+            let bad_sig = "fn leaf(x: u64) -> bool { false }\nfn caller(x: u64) -> u64 { leaf(x) + 1 }\nfn stable(x: u64) -> u64 { x * 2 }\nfn keep(x: u64) -> u64 { stable(x) }"
+            let ro_bad = QuerySession.inspect(real_owner(bad_sig)?, q.clone())?
+            let cold_bad = QuerySession.inspect(real_owner(bad_sig)?, QueryRequest { mode: .Cold, ..q.clone() })?
+            assert !ro_bad.is_clean() && !cold_bad.is_clean() && ro_bad.result.stats.rebuilds == 0
+            assert ro_issues_match(ro_bad.result.issues.view_of(), cold_bad.result.issues.view_of())
+            assert ro_bad.replay_evidence()?.0 == cold_bad.replay_evidence()?.0
+            ro_assert_untouched(ro_bad.reader.cache, ro_bad.result.stats, before, held, accepted)?
+            ro_bad.close()
+            cold_bad.close()
+
+            // Single-root caller-only `.ReadOnly` also rejects when upstream `leaf` changes signature.
+            let single_q = QueryRequest { scope: .Roots([member_product(caller_id, .Access)]), ..q.clone() }
+            let ro_single = QuerySession.inspect(real_owner(bad_sig)?, single_q.clone())?
+            let cold_single = QuerySession.inspect(real_owner(bad_sig)?, QueryRequest { mode: .Cold, ..single_q })?
+            assert !ro_single.is_clean() && !cold_single.is_clean()
+            assert ro_issues_match(ro_single.result.issues.view_of(), cold_single.result.issues.view_of())
+            assert ro_single.replay_evidence()?.0 == cold_single.replay_evidence()?.0
+            ro_assert_untouched(ro_single.reader.cache, ro_single.result.stats, before, held, accepted)?
+            ro_single.close()
+            cold_single.close()
+
+            // C. Body error in `leaf` while `caller` is requested: exact issues and observations match `.Cold`.
+            let bad_body = "fn leaf(x: u64) -> u64 { false }\nfn caller(x: u64) -> u64 { leaf(x) + 1 }\nfn stable(x: u64) -> u64 { x * 2 }\nfn keep(x: u64) -> u64 { stable(x) }"
+            let ro_err = QuerySession.inspect(real_owner(bad_body)?, q.clone())?
+            let cold_err = QuerySession.inspect(real_owner(bad_body)?, QueryRequest { mode: .Cold, ..q.clone() })?
+            assert !ro_err.is_clean() && !cold_err.is_clean()
+            assert ro_issues_match(ro_err.result.issues.view_of(), cold_err.result.issues.view_of())
+            assert ro_err.replay_evidence()?.0 == cold_err.replay_evidence()?.0
+            ro_assert_untouched(ro_err.reader.cache, ro_err.result.stats, before, held, accepted)?
+            ro_err.close()
+            cold_err.close()
+
+            // D. Parity with `.WhenClean` on a clean incremental edit (`caller` + `leaf` + `keep`).
+            let wc_q = QueryRequest {
+                cache_dir: "/cache/sel-wc",
+                borrow_dir: .Some("/cache"),
+                scope: .Roots([member_product(caller_id, .Access), member_product(keep_id, .Access), member_product(leaf_id, .Access)]),
+                copy_answers: false,
+                ..ws_q
+            }
+            std.sys.Fs.make_dir_all("/cache/sel-wc")?
+            let wc_eval = run_query(real_owner(base)?, QueryStage<WaveRecorder> {}, wc_q, .WhenClean)?
+            assert wc_eval.result.issues.len() == 0
+            let ro_base = QuerySession.inspect(real_owner(base)?, q)?
+            let Evaluation { result: wc_res, reader: wc_reader } = move wc_eval
+            let wc_cs = QuerySession { result: move wc_res, reader: move wc_reader, selected: Set.new() }
+            assert ro_base.replay_evidence()?.0 == wc_cs.replay_evidence()?.0
+            ro_base.close()
+            wc_cs.close()
+        }
+    }
+}
+
+test "serve_facet matches replay_slot_outputs bytes and digests, guards removed/refused/absent, and falls back cold on corrupt cache" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let ws_q = cutoff_request()
+            ws_q.copy_answers = false
+            let initial = cutoff_start(ws_q.clone())?
+            let pin = initial.evaluated
+            let leaf_id = blood_core.DefId { hi: 7, lo: 1 }
+            let caller_id = blood_core.DefId { hi: 7, lo: 2 }
+            let leaf_access = member_product(leaf_id, .Access)
+            let caller_check = member_product(caller_id, .Check)
+            let loan_key = output_key(leaf_access, .ControlFlowLoan)
+            let absent_key = output_key(leaf_access, .EmbeddedBody)
+
+            // 1. Direct parity: `serve_facet` vs `replay_task` / `replay_slot_outputs`.
+            let c_sf = open_cache(pin, ws_q.clone())?
+            c_sf.read_only = true
+            let w_sf = Wave { domains: ws_q.domains, parameters: Map.new(), publication: .ReadOnly, facets_only: true }
+            let _ = w_sf.target_affected.insert(leaf_access)
+            let saved = Map.new<blood_core.OutputKey, Option<blood_core.Answer>>()
+            assert serve_facet(mut c_sf, mut w_sf, mut saved, loan_key)?
+            assert serve_facet(mut c_sf, mut w_sf, mut saved, absent_key)?
+
+            let c_rp = open_cache(pin, ws_q.clone())?
+            c_rp.read_only = true
+            let w_rp = Wave { domains: ws_q.domains, parameters: Map.new(), publication: .ReadOnly, copy_answers: true }
+            assert replay_task(mut c_rp, mut w_rp, leaf_access)?
+
+            let .Some(rp_rows) = w_rp.computed.get_view(leaf_access) else { fail NotFound {} }
+            let rp_loan: Option<blood_core.Answer> = for row in rp_rows.view_of() {
+                if row.facet is .ControlFlowLoan { break .Some(row.answer.clone()) }
+            } else { .None }
+            assert rp_loan is .Some(_)
+            assert saved.get_cloned(loan_key) == .Some(rp_loan)
+            assert w_sf.memo.digests.get_cloned(loan_key) == w_rp.memo.digests.get_cloned(loan_key)
+            assert saved.get_cloned(absent_key) == .Some(.None)
+            assert !w_sf.computed.contains(leaf_access)
+            assert w_sf.served.len() == 0
+            // `Access` holds `.ControlFlowLoan` and `.CheckedUnit`; `serve_facet` reads only 1 blob.
+            assert c_sf.stats.work.blobs_read == 1 && c_rp.stats.work.blobs_read == 2
+            assert c_sf.dirty.len() == 0
+
+            // 2. Deleted member is never served by `serve_facet`.
+            let _ = w_sf.removed.insert(leaf_id)
+            assert !serve_facet(mut c_sf, mut w_sf, mut saved, loan_key)?
+            let _ = w_sf.removed.remove(leaf_id)
+
+            // 3. Refused cached answer is rejected as `CacheFault.Damaged`.
+            cache_object_insert(mut c_sf, loan_key, blood_core.Output { facet: .ControlFlowLoan, answer: .Rejected([9u8]) })
+            assert (try serve_facet(mut c_sf, mut w_sf, mut saved, loan_key)) is .Err(.Damaged)
+            c_sf.close()
+            c_rp.close()
+
+            // 4. Corrupt `BlobRef` (`block = 0`) is rejected as `CacheFault.Damaged`.
+            let c_bad = open_cache(pin, ws_q.clone())?
+            c_bad.read_only = true
+            let probe = blood_core.Probe { product: leaf_access, domain: ws_q.domains.access }
+            let .Some((row, slot)) = read_memo_slot(mut c_bad, probe)? else { fail NotFound {} }
+            for j in 0..c_bad.rows[row].memos[slot].outputs.len() {
+                if c_bad.rows[row].memos[slot].outputs[j].facet is .ControlFlowLoan {
+                    c_bad.rows[row].memos[slot].outputs[j].blob = BlobRef { digest: c_bad.rows[row].memos[slot].outputs[j].blob.digest }
+                }
+            }
+            let w_bad = Wave { domains: ws_q.domains, parameters: Map.new(), publication: .ReadOnly, facets_only: true }
+            let saved_bad = Map.new<blood_core.OutputKey, Option<blood_core.Answer>>()
+            assert (try serve_facet(mut c_bad, mut w_bad, mut saved_bad, loan_key)) is .Err(.Damaged)
+
+            // 5. End-to-end corrupt answer block in `memo.pack`: `.ReadOnly` `run_query` falls back
+            //    cleanly to cold (`rebuilds == 1`) with zero writes to the cache.
+            let c_loc = open_cache(pin, ws_q.clone())?
+            load_directory(mut c_loc)?
+            let .Some((lrow, lslot)) = read_memo_slot(mut c_loc, probe)? else { fail NotFound {} }
+            let block_id: u32 = for out in c_loc.rows[lrow].memos[lslot].outputs {
+                if out.facet is .ControlFlowLoan { break out.blob.block }
+            } else { 0u32 }
+            assert block_id > 0u32
+            let stored = c_loc.graph.blocks.get_cloned(block_id.to_u64() - 1) ?? fail NotFound {}
+            let memo_file = pack_path(c_loc.pack_dir, "memo", .None)
+            c_loc.close()
+            c_bad.close()
+
+            let raw_pack = std.sys.Fs.read(memo_file.clone())?
+            let flip_at = stored.span.at
+            assert flip_at < raw_pack.len()
+            raw_pack[flip_at] = raw_pack[flip_at] ^ 0xffu8
+            std.sys.Fs.write(memo_file, raw_pack)?
+            let corrupt_digest = ro_dir_digest("/cache")?
+
+            let owner = blood.store_v2.recover_tip("/store")?
+            let body = draft_definition(cutoff_member("", "arg", "u64", "leaf(arg) + 1", [DraftSlot.Follow(.Bound(leaf_id))]))?
+            let prep = owner.prepare(owner.current(), [.UpdateDef { id: caller_id, body }])?
+            if prep is .Err(fault) { fail QueryFault.Conflict(fault.clone()) }
+            let ro_q = QueryRequest {
+                cache_dir: "/cache",
+                scope: .Roots([caller_check]),
+                copy_answers: false,
+                ..ws_q
+            }
+            let recovered = run_query(owner.clone(), CutoffStage<WaveRecorder> {}, ro_q.clone(), .ReadOnly)?
+            let cold = run_query(move owner, CutoffStage<WaveRecorder> {}, QueryRequest { mode: .Cold, ..ro_q }, .ReadOnly)?
+            assert recovered.result.issues.len() == 0 && recovered.result.stats.rebuilds == 1
+            assert recovered.reader.cache.read_only && recovered.reader.cache.dirty.len() == 0
+            assert recovered.result.stats.work.staged_segment_bytes == 0
+            assert ro_dir_digest("/cache")? == corrupt_digest
+            assert recovered.reader.wave.computed.get_cloned(caller_check) == cold.reader.wave.computed.get_cloned(caller_check)
+            recovered.reader.close()
+            cold.reader.close()
+        }
+    }
+}
+
+test "serve_facet on Contract.Signature co-serves sibling Fields without reading Effects or Abi" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            ro_init_ws()?
+            let src = "struct Boxed { x: u64, y: u64 }\nfn plain(n: u64) -> u64 { n + 1 }\n"
+            let ws_q = cutoff_request()
+            ws_q.copy_answers = false
+            let ws = real_check(src, ws_q.clone())?
+            assert ws.is_clean()
+            let pin = ws.result.evaluated
+            let boxed_id = find_def_id(mut ws, "Boxed", 16)?
+            let plain_id = find_def_id(mut ws, "plain", 16)?
+            ws.close()
+
+            let boxed_c = member_product(boxed_id, .Contract)
+            let sig_key = output_key(boxed_c, .Signature)
+            let fld_key = output_key(boxed_c, .Fields)
+            let eff_key = output_key(boxed_c, .Effects)
+            let abi_key = output_key(boxed_c, .Abi)
+
+            let c_sf = open_cache(pin, ws_q.clone())?
+            c_sf.read_only = true
+            let w_sf = Wave { domains: ws_q.domains, parameters: Map.new(), selection: true, facets_only: true }
+            let saved = Map.new<blood_core.OutputKey, Option<blood_core.Answer>>()
+            assert serve_facet(mut c_sf, mut w_sf, mut saved, sig_key)?
+            assert saved.contains(sig_key) && saved.contains(fld_key)
+            assert w_sf.memo.digests.contains(sig_key) && w_sf.memo.digests.contains(fld_key)
+            assert !saved.contains(eff_key) && !saved.contains(abi_key)
+            assert !w_sf.memo.digests.contains(eff_key) && !w_sf.memo.digests.contains(abi_key)
+            assert !w_sf.computed.contains(boxed_c)
+            // Reads only Signature and Fields (2 blobs), leaving Effects and Abi unopened.
+            assert c_sf.stats.work.blobs_read == 2
+
+            let c_rp = open_cache(pin, ws_q.clone())?
+            c_rp.read_only = true
+            let w_rp = Wave { domains: ws_q.domains, parameters: Map.new(), selection: true }
+            assert replay_task(mut c_rp, mut w_rp, boxed_c)?
+            let .Some(rp_rows) = w_rp.computed.get_view(boxed_c) else { fail NotFound {} }
+            let rp_fld: Option<blood_core.Answer> = for row in rp_rows.view_of() {
+                if row.facet is .Fields { break .Some(row.answer.clone()) }
+            } else { .None }
+            assert rp_fld is .Some(_) && saved.get_cloned(fld_key) == .Some(rp_fld)
+            assert w_sf.memo.digests.get_cloned(fld_key) == w_rp.memo.digests.get_cloned(fld_key)
+            assert c_rp.stats.work.blobs_read == 4
+
+            // Non-nominal fn has no Fields facet: reads only Signature (1 blob) and inserts no Fields key.
+            let plain_c = member_product(plain_id, .Contract)
+            let before_plain = c_sf.stats.work.blobs_read
+            assert serve_facet(mut c_sf, mut w_sf, mut saved, output_key(plain_c, .Signature))?
+            assert c_sf.stats.work.blobs_read == before_plain + 1
+            assert !saved.contains(output_key(plain_c, .Fields))
+            c_sf.close()
+            c_rp.close()
+
+            // Corrupt sibling Fields blob propagates `CacheFault.Damaged`.
+            let c_bad = open_cache(pin, ws_q.clone())?
+            c_bad.read_only = true
+            let probe = blood_core.Probe { product: boxed_c, domain: ws_q.domains.contract }
+            let .Some((row, slot)) = read_memo_slot(mut c_bad, probe)? else { fail NotFound {} }
+            for j in 0..c_bad.rows[row].memos[slot].outputs.len() {
+                if c_bad.rows[row].memos[slot].outputs[j].facet is .Fields {
+                    c_bad.rows[row].memos[slot].outputs[j].blob = BlobRef { digest: c_bad.rows[row].memos[slot].outputs[j].blob.digest }
+                }
+            }
+            let w_bad = Wave { domains: ws_q.domains, parameters: Map.new(), selection: true, facets_only: true }
+            let saved_bad = Map.new<blood_core.OutputKey, Option<blood_core.Answer>>()
+            assert (try serve_facet(mut c_bad, mut w_bad, mut saved_bad, sig_key)) is .Err(.Damaged)
+            c_bad.close()
+        }
+    }
+}
+
+priv fn ro_qf_name(f: QueryFault) -> str {
+    match f {
+        .Cache(_) => "Cache"
+        .Disk(_) => "Disk"
+        .Source(_) => "Source"
+        .Conflict(_) => "Conflict"
+        .Read(_) => "Read"
+        .Producer { .. } => "Producer"
+        .Io(_) => "Io"
+        .Invalid => "Invalid"
+        .LinkFrame { .. } => "LinkFrame"
+        .CycleNoConvergence => "CycleNoConvergence"
+        .MissingMemo => "MissingMemo"
+        .MissingFacet => "MissingFacet"
+        .MissingInput => "MissingInput"
+        .MissingSeal => "MissingSeal"
+        .MissingTrace => "MissingTrace"
+        .SchedulerFault => "SchedulerFault"
+        .Unsettled => "Unsettled"
+        .Unavailable => "Unavailable"
+    }
+}
+
+priv fn ro_ext(step: str, mut cs: QuerySession, extra: Vec<blood_core.Product>, req: QueryRequest) -> bool needs { std.sys.Fs, std.sys.Process, std.test.Asserts } {
+    try { cs.inspect_more(extra, req)? } catch {
+        f => {
+            std.r#test.assert_msg(false, "$step: inspect_more failed with ${ro_qf_name(f)}")
+            false
+        }
+    }
+}
+
+test "inspect_more extends cold and warm-dirty readonly sessions without re-checking Phase 1 or writing cache" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            ro_init_ws()?
+            let base = "fn leaf(x: u64) -> u64 { x + 1 }\nfn caller(x: u64) -> u64 { leaf(x) + 1 }\nfn keep(x: u64) -> u64 { x * 2 }"
+            let ws_q = cutoff_request()
+            ws_q.copy_answers = false
+            let ws = real_check(base, ws_q.clone())?
+            assert ws.is_clean()
+            let leaf_id = find_def_id(mut ws, "leaf", 16)?
+            let caller_id = find_def_id(mut ws, "caller", 16)?
+            let keep_id = find_def_id(mut ws, "keep", 16)?
+            let accepted = ws.result.owner
+            let held = read_seal("/cache")?
+            let before = ro_dir_digest("/cache")?
+            ws.close()
+
+            let leaf_c = member_product(leaf_id, .Check)
+            let leaf_a = member_product(leaf_id, .Access)
+            let caller_c = member_product(caller_id, .Check)
+            let caller_a = member_product(caller_id, .Access)
+            let keep_c = member_product(keep_id, .Check)
+            let keep_a = member_product(keep_id, .Access)
+            let phase1: Vec<blood_core.Product> = [leaf_c, leaf_a]
+            let all: Vec<blood_core.Product> = [leaf_c, leaf_a, caller_c, caller_a, keep_c, keep_a]
+
+            // 1. Cold continuation reuses Phase 1 without double-checking and matches single-pass evidence.
+            let cold_p1_q = QueryRequest { cache_dir: "/cache/cold-ro", mode: .Cold, copy_answers: false, workers: 2, scope: .Roots(phase1.clone()), ..ws_q.clone() }
+            let cold_all_q = QueryRequest { scope: .Roots(all.clone()), ..cold_p1_q.clone() }
+            let ext_cold = QuerySession.inspect(real_owner(base)?, cold_p1_q)?
+            defer ext_cold.close()
+            assert ext_cold.is_clean() && ext_cold.result.stats.checks == 1 && ext_cold.result.stats.roots == 1
+            assert ro_ext("s1a", mut ext_cold, all.clone(), cold_all_q.clone())
+            assert ext_cold.is_clean() && ext_cold.result.stats.checks == 3 && ext_cold.result.stats.roots == 3 && ext_cold.result.stats.completed == 3
+            // Duplicate extension is a no-op.
+            assert ro_ext("s1b", mut ext_cold, all.clone(), cold_all_q.clone())
+            assert ext_cold.result.stats.checks == 3 && ext_cold.result.stats.roots == 3
+            let ref_cold = QuerySession.inspect(real_owner(base)?, cold_all_q)?
+            defer ref_cold.close()
+            assert ref_cold.is_clean()
+            let ec_ev = try { ext_cold.replay_evidence()?.0 } catch { f => { std.r#test.assert_msg(false, "s1 ev: ${ro_qf_name(f)}"); fail f } }
+            let rc_ev = try { ref_cold.replay_evidence()?.0 } catch { f => { std.r#test.assert_msg(false, "s1 ref ev: ${ro_qf_name(f)}"); fail f } }
+            assert ec_ev == rc_ev
+
+            // 2. Warm dirty single-root -> multi-root continuation preserves cache immutability and cold parity.
+            let edited = "fn leaf(x: u64) -> bool { x == 0 }\nfn caller(x: u64) -> u64 { if leaf(x) { 1 } else { 2 } }\nfn keep(x: u64) -> u64 { x * 2 }"
+            let warm_q = QueryRequest { cache_dir: "/cache/ro-ext", borrow_dir: .Some("/cache"), copy_answers: false, scope: .Roots([keep_c]), ..ws_q.clone() }
+            let warm_all_q = QueryRequest { scope: .Roots(all.clone()), ..warm_q.clone() }
+            let ext_warm = QuerySession.inspect(real_owner(edited)?, warm_q)?
+            defer ext_warm.close()
+            assert ext_warm.is_clean() && !ext_warm.reader.wave.produced.contains(keep_c)
+            let checks_p1 = ext_warm.result.stats.checks
+            assert ro_ext("s2", mut ext_warm, all.clone(), warm_all_q.clone())
+            assert ext_warm.is_clean() && ext_warm.result.stats.checks == checks_p1 + 2
+            assert !ext_warm.reader.wave.produced.contains(keep_c)
+            ro_assert_untouched(ext_warm.reader.cache, ext_warm.result.stats, before, held, accepted)?
+            let ref_edit = QuerySession.inspect(real_owner(edited)?, QueryRequest { mode: .Cold, ..warm_all_q })?
+            defer ref_edit.close()
+            let ew_ev = try { ext_warm.replay_evidence()?.0 } catch { f => { std.r#test.assert_msg(false, "s2 ev: ${ro_qf_name(f)}"); fail f } }
+            let re_ev = try { ref_edit.replay_evidence()?.0 } catch { f => { std.r#test.assert_msg(false, "s2 ref ev: ${ro_qf_name(f)}"); fail f } }
+            std.r#test.assert_msg(ew_ev.projections == re_ev.projections, "s2 projections differ")
+            std.r#test.assert_msg(ew_ev.roots == re_ev.roots, "s2 roots differ")
+            std.r#test.assert_msg(ew_ev.diagnostics == re_ev.diagnostics, "s2 diagnostics differ")
+            assert ew_ev == re_ev
+
+            // 3. Error introduced in Phase 2 surfaces identical issues and blocks further inspect_more.
+            let broken = "fn leaf(x: u64) -> bool { false }\nfn caller(x: u64) -> u64 { leaf(x) + 1 }\nfn keep(x: u64) -> u64 { x * 2 }"
+            let brk_p1_q = QueryRequest { cache_dir: "/cache/ro-brk", borrow_dir: .Some("/cache"), copy_answers: false, scope: .Roots([keep_c, keep_a]), ..ws_q.clone() }
+            let brk_all_q = QueryRequest { scope: .Roots(all.clone()), ..brk_p1_q.clone() }
+            let ext_brk = QuerySession.inspect(real_owner(broken)?, brk_p1_q)?
+            defer ext_brk.close()
+            assert ext_brk.is_clean()
+            assert ro_ext("s3a", mut ext_brk, all.clone(), brk_all_q.clone())
+            assert !ext_brk.is_clean()
+            assert !ro_ext("s3b", mut ext_brk, all.clone(), brk_all_q.clone())
+            ro_assert_untouched(ext_brk.reader.cache, ext_brk.result.stats, before, held, accepted)?
+            let ref_brk = QuerySession.inspect(real_owner(broken)?, QueryRequest { mode: .Cold, ..brk_all_q })?
+            defer ref_brk.close()
+            assert ro_issues_match(ext_brk.result.issues.view_of(), ref_brk.result.issues.view_of())
+
+            // 4. Unsupported copy_answers, .Cold on a warm session, and accepted-head catalog
+            //    mismatch return false cleanly without releasing the session.
+            let copy_q = QueryRequest { copy_answers: true, scope: .Roots(all.clone()), ..ws_q.clone() }
+            assert !ro_ext("s4a", mut ext_warm, [caller_c], copy_q)
+            let cold_on_warm_q = QueryRequest { mode: .Cold, copy_answers: false, scope: .Roots(all.clone()), ..ws_q.clone() }
+            assert !ro_ext("s4b", mut ext_warm, [caller_c], cold_on_warm_q)
+            assert ext_warm.output(keep_c, .Diagnostics)? is .Some(_)
+            let cat_q = QueryRequest { cache_dir: "/cache/ro-cat", borrow_dir: .Some("/cache"), copy_answers: false, scope: .Roots([keep_c]), ..ws_q.clone() }
+            let ext_cat = QuerySession.inspect(real_owner(base)?, cat_q.clone())?
+            defer ext_cat.close()
+            let bad_cat = blood_core.digest("ro.test.cat", [9u8])
+            let cat_mismatch_q = QueryRequest { catalog: .Some(bad_cat), scope: .Roots(all.clone()), ..cat_q }
+            assert !ro_ext("s4c", mut ext_cat, all.clone(), cat_mismatch_q)
+            assert ext_cat.output(keep_c, .Diagnostics)? is .Some(_)
+
+            // 5. Mid-wave cache corruption during Phase 2 returns false and releases the session.
+            let bad_q = QueryRequest { cache_dir: "/cache/ro-bad", borrow_dir: .Some("/cache"), copy_answers: false, scope: .Roots([keep_c, keep_a]), ..ws_q }
+            let ext_bad = QuerySession.inspect(real_owner(base)?, bad_q.clone())?
+            defer ext_bad.close()
+            assert ext_bad.is_clean()
+            let caller_k = member_product(caller_id, .Contract)
+            let probe = blood_core.Probe { product: caller_k, domain: bad_q.domains.contract }
+            let .Some((row, slot)) = read_memo_slot(mut ext_bad.reader.cache, probe)? else { fail NotFound {} }
+            let corrupted = false
+            for j in 0..ext_bad.reader.cache.rows[row].memos[slot].outputs.len() {
+                if ext_bad.reader.cache.rows[row].memos[slot].outputs[j].facet is .Signature {
+                    let d = ext_bad.reader.cache.rows[row].memos[slot].outputs[j].blob.digest
+                    ext_bad.reader.cache.rows[row].memos[slot].outputs[j].blob = BlobRef { digest: d }
+                    corrupted = true
+                }
+            }
+            assert corrupted
+            let bad_next: Vec<blood_core.Product> = [caller_k]
+            assert !ro_ext("s5", mut ext_bad, bad_next.clone(), QueryRequest { scope: .Roots(bad_next.clone()), ..bad_q.clone() })
+            assert (try ext_bad.inspect_more(bad_next.clone(), QueryRequest { scope: .Roots(bad_next), ..bad_q })) is .Err(.Unavailable)
+            assert (try ext_bad.output(keep_c, .Diagnostics)) is .Err(.Unavailable)
+        }
+    }
+}
+
+test "ranked ReadOnly workspace-covered Roots skips untouched Access memos once invalidated roots settle" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            ro_init_ws()?
+            let base = "fn leaf(x: u64) -> u64 { x + 1 }\nfn keep(x: u64) -> u64 { x * 2 }\nfn caller(x: u64) -> u64 { leaf(x) }\n"
+            let ws_q = cutoff_request()
+            ws_q.copy_answers = false
+            ws_q.scope = .Workspace([])
+            let ws = real_check(base, ws_q)?
+            assert ws.is_clean()
+            let leaf_id = find_def_id(mut ws, "leaf", 16)?
+            let keep_id = find_def_id(mut ws, "keep", 16)?
+            let caller_id = find_def_id(mut ws, "caller", 16)?
+            let accepted = ws.result.owner
+            let held = read_seal("/cache")?
+            let before = ro_dir_digest("/cache")?
+            ws.close()
+
+            let leaf_a = member_product(leaf_id, .Access)
+            let keep_a = member_product(keep_id, .Access)
+            let caller_a = member_product(caller_id, .Access)
+            let q = QueryRequest { cache_dir: "/cache", scope: .Roots([leaf_a, keep_a, caller_a]), copy_answers: false, ..ws_q.clone() }
+
+            // 1. Body-only edit of `leaf` settles with unchanged contract/loan: `keep` and `caller`
+            //    are trusted without replaying their outputs or loading facet blobs (matching cold).
+            let edited = "fn leaf(x: u64) -> u64 { x + 2 }\nfn keep(x: u64) -> u64 { x * 2 }\nfn caller(x: u64) -> u64 { leaf(x) }\n"
+            let warm = QuerySession.inspect(real_owner(edited)?, q)?
+            defer warm.close()
+            assert warm.is_clean() && warm.reader.wave.ranked && warm.reader.wave.ws_access is .All
+            assert warm.result.stats.checks == 1 && warm.result.stats.completed == 3
+            assert warm.reader.wave.trusted_root_count == 2
+            assert warm.result.stats.proof_ns <= warm.result.stats.replay_ns
+            assert warm.ledger().work.ready_lookups == 1
+            assert !warm.reader.wave.computed.contains(keep_a) && !warm.reader.wave.computed.contains(caller_a)
+            ro_assert_untouched(warm.reader.cache, warm.result.stats, before, held, accepted)?
+            let cold = QuerySession.inspect(real_owner(edited)?, QueryRequest { mode: .Cold, ..q.clone() })?
+            defer cold.close()
+            assert warm.output(keep_a, .ControlFlowLoan)? == cold.output(keep_a, .ControlFlowLoan)?
+            assert warm.output(caller_a, .CheckedUnit)? == cold.output(caller_a, .CheckedUnit)?
+            assert warm.replay_evidence()?.0 == cold.replay_evidence()?.0
+
+            // 2. Signature change breaking `caller` is NOT skipped.
+            let broken = "fn leaf(x: u64) -> bool { true }\nfn keep(x: u64) -> u64 { x * 2 }\nfn caller(x: u64) -> u64 { leaf(x) }\n"
+            let bad = QuerySession.inspect(real_owner(broken)?, q)?
+            defer bad.close()
+            assert !bad.is_clean()
+            let bad_cold = QuerySession.inspect(real_owner(broken)?, QueryRequest { mode: .Cold, ..q.clone() })?
+            defer bad_cold.close()
+            assert ro_issues_match(bad.result.issues.view_of(), bad_cold.result.issues.view_of())
+
+            // 3. An unknown DefId absent from the workspace seal is NOT falsely trusted: both warm
+            //    and cold fail with `Producer { fault: .Inconsistent }` on its missing contract.
+            let bogus_id = blood_core.DefId { hi: 99, lo: 99 }
+            let bogus_a = member_product(bogus_id, .Access)
+            let bogus_k = member_product(bogus_id, .Contract)
+            let bogus_q = QueryRequest { scope: .Roots([leaf_a, bogus_a]), ..q.clone() }
+            let bogus_owner = real_owner(edited)?
+            let bogus_res = try QuerySession.inspect(move bogus_owner, bogus_q)
+            assert bogus_res is .Err(.Producer { product, fault: .Inconsistent }) &&
+                product == bogus_k
+            let bogus_cold_owner = real_owner(edited)?
+            let bogus_cold_q = QueryRequest { mode: .Cold, ..bogus_q }
+            let bogus_cold = try QuerySession.inspect(move bogus_cold_owner, bogus_cold_q)
+            assert bogus_cold is .Err(.Producer { product, fault: .Inconsistent }) &&
+                product == bogus_k
+
+            // 4. A previously-interned DefId deleted in an earlier published workspace seal keeps
+            //    a nonzero ordinal in `cache.ordinals` after `retire_member` removes its memos;
+            //    an unrelated body edit plus an explicit Access request for it must NOT be trusted
+            //    as clean/completed and must match cold.
+            let without_caller = "fn leaf(x: u64) -> u64 { x + 1 }\nfn keep(x: u64) -> u64 { x * 2 }\n"
+            let ws2 = real_check(without_caller, ws_q)?
+            assert ws2.is_clean()
+            assert ws2.reader.cache.ordinals.find(task_subject(.Member(caller_id), .None))? != 0
+            ws2.close()
+            let edited2 = "fn leaf(x: u64) -> u64 { x + 3 }\nfn keep(x: u64) -> u64 { x * 2 }\n"
+            let del_q = QueryRequest { scope: .Roots([leaf_a, caller_a]), ..q }
+            let caller_k = member_product(caller_id, .Contract)
+            let del_warm_owner = real_owner(edited2)?
+            let del_warm = try QuerySession.inspect(move del_warm_owner, del_q)
+            assert del_warm is .Err(.Producer { product, fault: .Inconsistent }) &&
+                product == caller_k
+            let del_cold_owner = real_owner(edited2)?
+            let del_cold = try QuerySession.inspect(
+                move del_cold_owner, QueryRequest { mode: .Cold, ..del_q },
+            )
+            assert del_cold is .Err(.Producer { product, fault: .Inconsistent }) &&
+                product == caller_k
+        }
+    }
+}
+
+test "ranked ReadOnly workspace-covered Roots walks a mutually recursive Access ring once via group replay" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            ro_init_ws()?
+            let ring_fns = "fn r0(n: u64) -> u64 { if n == 0 { 0 } else { r1(n - 1) } }\nfn r1(n: u64) -> u64 { if n == 0 { 1 } else { r2(n - 1) } }\nfn r2(n: u64) -> u64 { if n == 0 { 2 } else { r3(n - 1) } }\nfn r3(n: u64) -> u64 { if n == 0 { 3 } else { r0(n - 1) } }\n"
+            let base = "fn leaf(x: u64) -> u64 { x + 1 }\nfn keep(x: u64) -> u64 { x * 2 }\n$ring_fns"
+            let ws_q = cutoff_request()
+            ws_q.copy_answers = false
+            ws_q.scope = .Workspace([])
+            let ws = real_check(base, ws_q)?
+            assert ws.is_clean()
+            let leaf_a = member_product(find_def_id(mut ws, "leaf", 32)?, .Access)
+            let keep_a = member_product(find_def_id(mut ws, "keep", 32)?, .Access)
+            let r0 = member_product(find_def_id(mut ws, "r0", 32)?, .Access)
+            let r1 = member_product(find_def_id(mut ws, "r1", 32)?, .Access)
+            let r2 = member_product(find_def_id(mut ws, "r2", 32)?, .Access)
+            let r3 = member_product(find_def_id(mut ws, "r3", 32)?, .Access)
+            let accepted = ws.result.owner
+            let held = read_seal("/cache")?
+            let before = ro_dir_digest("/cache")?
+            ws.close()
+
+            let edited = "fn leaf(x: u64) -> u64 { x + 2 }\nfn keep(x: u64) -> u64 { x * 2 }\n$ring_fns"
+            let q = QueryRequest { cache_dir: "/cache", scope: .Roots([leaf_a, keep_a, r0, r1, r2, r3]), copy_answers: false, ..ws_q }
+            let warm = QuerySession.inspect(real_owner(edited)?, q)?
+            defer warm.close()
+            assert warm.is_clean() && warm.reader.wave.ranked && warm.reader.wave.ws_access is .All
+            assert warm.result.stats.checks == 1 && warm.result.stats.completed == 6
+            // Verify `r0..r3` truly form a peer-bearing `.Access` ring, routed to group replay
+            // (1 `converged_ring` walk total, not 4) with lazy `.Access` facets kept unloaded,
+            // while non-ring `keep` is still trusted directly.
+            let .Some((rat, ri)) = read_memo_slot(mut warm.reader.cache, blood_core.Probe { domain: warm.reader.wave.domains.access, product: r0 })? else { assert false; return }
+            assert warm.reader.cache.rows[rat].memos[ri].peers.len() != 0
+            assert warm.reader.wave.trusted_root_count == 1
+            assert warm.reader.wave.ring_walk_count == 1
+            assert !warm.reader.wave.computed.contains(keep_a)
+            for rp in [r0, r1, r2, r3] {
+                assert warm.reader.wave.computed.contains(rp)
+                assert warm.reader.wave.lazy_facets.contains(output_key(rp, .CheckedUnit))
+                assert warm.reader.wave.lazy_facets.contains(output_key(rp, .ControlFlowLoan))
+            }
+            ro_assert_untouched(warm.reader.cache, warm.result.stats, before, held, accepted)?
+        }
+    }
+}
+
+test "inspect_more accepts empty and duplicate extensions on seeded sessions, rejects new roots" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            ro_init_ws()?
+            let base = "fn leaf(x: u64) -> u64 { x + 1 }\nfn keep(x: u64) -> u64 { x * 2 }\n"
+            let ws_q = QueryRequest { copy_answers: false, ..cutoff_request() }
+            let ws = real_check(base, ws_q)?
+            assert ws.is_clean()
+            let leaf_id = find_def_id(mut ws, "leaf", 16)?
+            let keep_id = find_def_id(mut ws, "keep", 16)?
+            ws.close()
+
+            let leaf_c = member_product(leaf_id, .Check)
+            let leaf_a = member_product(leaf_id, .Access)
+            let keep_c = member_product(keep_id, .Check)
+            let p1_q = QueryRequest {
+                cache_dir: "/cache/ro-seed", scope: .Roots([leaf_c, leaf_a]), ..ws_q
+            }
+            let cs = QuerySession.inspect(real_owner(base)?, p1_q.clone())?
+            defer cs.close()
+            assert cs.is_clean()
+            // Real `seed_std` and `seed_parent` sessions stay `.Incremental` (engine.blood).
+            cs.reader.cache.mode = .Incremental
+            let checks = cs.result.stats.checks
+            let roots = cs.result.stats.roots
+            let empty_q = QueryRequest { scope: .Roots([]), ..p1_q.clone() }
+            let more_q = QueryRequest { scope: .Roots([leaf_c, keep_c]), ..p1_q.clone() }
+            let copy_q = QueryRequest { copy_answers: true, scope: .Roots([]), ..p1_q.clone() }
+            let cold_q = QueryRequest { mode: .Cold, scope: .Roots([]), ..p1_q.clone() }
+            let bumped_ban = BanFence { epoch: p1_q.ban.epoch + 1u64, ..p1_q.ban }
+            let ban_q = QueryRequest { ban: bumped_ban, scope: .Roots([]), ..p1_q.clone() }
+
+            let zero = blood_core.ContentDigest { a: 0, b: 0, c: 0, d: 0 }
+            let dummy_seed = StdPrefix {
+                members: 1u32, intern_len: 0u32, intern_digest: zero, intern_size: 0u64,
+                memo_size: 0u64, memo_root: Span { at: 0u64, len: 0u32, plain: 0u32, digest: zero },
+            }
+            for use_prefix in [false, true] {
+                cs.reader.cache.seed_parent = !use_prefix
+                cs.reader.cache.seed = if use_prefix { .Some(dummy_seed) } else { .None }
+                assert ro_ext("empty", mut cs, [], empty_q)
+                assert ro_ext("dup", mut cs, [leaf_c, leaf_a, leaf_c], p1_q)
+                assert !ro_ext("copy", mut cs, [], copy_q)
+                assert !ro_ext("cold", mut cs, [], cold_q)
+                assert !ro_ext("ban", mut cs, [], ban_q)
+                assert !ro_ext("ban-dup", mut cs, [leaf_c], ban_q)
+                let saved_ban = cs.reader.opened_ban
+                cs.reader.opened_ban = .None
+                assert !ro_ext("no-ban", mut cs, [], empty_q)
+                cs.reader.opened_ban = saved_ban
+                assert !ro_ext("new", mut cs, [leaf_c, keep_c], more_q)
+                assert cs.output(leaf_c, .Diagnostics)? is .Some(_)
+            }
+            cs.reader.cache.seed = .None
+            cs.reader.cache.seed_parent = false
+            assert cs.result.stats.checks == checks
+            assert cs.result.stats.roots == roots
+        }
+    }
+}
+
+/// Forwarding `std.sys.Fs` wrapper that optionally replaces `/store/HEAD` (simulating a concurrent
+/// commit after `PinnedCheckout.entries`'s pre-check) and fails opening `target`.
+priv layer Fs.FaultObjectsOpen(
+    target: str, new_head: Option<Vec<u8>>, kind: std.sys.IoKind,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == target {
+            if new_head is .Some(bytes) {
+                std.sys.Fs.write_atomic("/store/HEAD", bytes.view_of())?
+            }
+            fail std.sys.io(kind, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "PinnedCheckout.entries reports Superseded on incarnation rotation and mid-read pin move" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            ro_init_ws()?
+            let req = cutoff_request()
+            let c1 = real_check("fn a() -> u64 { 1 }\n", req)?
+            assert c1.is_clean()
+            c1.close()
+            let head1 = std.sys.Fs.read("/store/HEAD")?
+            let fmt1 = blood.store_v2.disk_anchor("/store")?.format
+            let pin = PinnedCheckout.open(blood.store_v2.recover_tip("/store")?)?
+
+            let c2 = real_check("fn a() -> u64 { 2 }\n", req)?
+            assert c2.is_clean()
+            c2.close()
+            let head2 = std.sys.Fs.read("/store/HEAD")?
+            assert blood.store_v2.disk_anchor("/store")?.format == fmt1
+            std.sys.Fs.write_atomic("/store/HEAD", head1.view_of())?
+            assert pin.verify()
+
+            // Live pin preserves Corrupt and Unavailable.
+            provide { Fs.FaultObjectsOpen("/store/objects", .None, .NotFound) } {
+                assert (try pin.entries()) is .Err(.Disk(.Corrupt))
+            }
+            provide { Fs.FaultObjectsOpen("/store/objects", .None, .Denied) } {
+                assert (try pin.entries()) is .Err(.Unavailable)
+            }
+
+            // Pin moved between pre-check and `admit_catalog` (same format) prefers Superseded.
+            for kind in [std.sys.IoKind.NotFound, std.sys.IoKind.Denied] {
+                provide { Fs.FaultObjectsOpen("/store/objects", .Some(head2.clone()), kind) } {
+                    assert (try pin.entries()) is .Err(.Source(.Superseded))
+                }
+                std.sys.Fs.write_atomic("/store/HEAD", head1.view_of())?
+            }
+
+            // Same-fence compaction rotates `HEAD.format` while `pin.verify()` stays true, so the
+            // explicit `DiskFault.Superseded` arm (not `pinned_fail`) must report Superseded.
+            let compactor = blood.store_v2.recover_tip("/store")?
+            let cuts = blood.store_v2.Cuts {}
+            compactor.compact(mut cuts)?
+            assert blood.store_v2.disk_anchor("/store")?.format != fmt1
+            assert pin.verify()
+            assert !std.sys.Fs.exists("/store/objects")?
+            assert (try pin.entries()) is .Err(.Source(.Superseded))
+            let fresh = PinnedCheckout.open(blood.store_v2.recover_tip("/store")?)?
+            assert fresh.entries()?.len() == 1
+        }
+    }
+}
+
+test "between-wave reads do not leak proof_ns or replay_ns into inspect_more" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            ro_init_ws()?
+            let tail = "fn other(x: u64) -> u64 { x + 3 }\nfn keep(x: u64) -> u64 { other(x) }\n"
+            let base = "fn leaf(x: u64) -> u64 { x + 1 }\n$tail"
+            let ws_q = QueryRequest { copy_answers: false, ..cutoff_request() }
+            let ws = real_check(base, ws_q)?
+            assert ws.is_clean()
+            let leaf_id = find_def_id(mut ws, "leaf", 16)?
+            let keep_id = find_def_id(mut ws, "keep", 16)?
+            let other_id = find_def_id(mut ws, "other", 16)?
+            ws.close()
+
+            let leaf_a = member_product(leaf_id, .Access)
+            let keep_a = member_product(keep_id, .Access)
+            let other_a = member_product(other_id, .Access)
+            let edited = "fn leaf(x: u64) -> u64 { x + 2 }\n$tail"
+            // Leave edited `leaf` unsettled in phase 1 so `keep` (above `leaf`'s rank) must run
+            // a real `memo_slot_holds` proof walk instead of cutting off below `clean_prefix`.
+            let p1_q = QueryRequest { scope: .Roots([other_a]), ..ws_q.clone() }
+            let cs = QuerySession.inspect(real_owner(edited)?, p1_q)?
+            defer cs.close()
+            assert cs.is_clean() && !cs.reader.wave.computed.contains(keep_a)
+
+            let proof_before = cs.result.stats.proof_ns
+            let replay_before = cs.result.stats.replay_ns
+            let reads_before = cs.reader.cache.stats.work.proof_reads
+            assert cs.output(keep_a, .ControlFlowLoan)? is .Some(_)
+            assert cs.reader.cache.stats.work.proof_reads > reads_before
+            assert cs.reader.cache.stats.proof_ns > proof_before
+            // Also exercise between-wave `replay_task` (used by `closed` / `selected_link`), which
+            // drifts `replay_ns` and settles `keep_a` so extending with `keep_a` runs no new work.
+            assert replay_task(mut cs.reader.cache, mut cs.reader.wave, keep_a)?
+            assert cs.reader.wave.computed.contains(keep_a)
+            assert cs.reader.cache.stats.replay_ns > replay_before
+            let reads_after = cs.reader.cache.stats.work.proof_reads
+            let pages_after = cs.reader.cache.stats.pages
+
+            let p2_q = QueryRequest { scope: .Roots([other_a, keep_a]), ..ws_q.clone() }
+            assert ro_ext("keep", mut cs, [other_a, keep_a], p2_q)
+            assert cs.result.stats.proof_ns == proof_before
+            assert cs.result.stats.replay_ns == replay_before
+            assert cs.result.stats.work.proof_reads == reads_after
+            assert cs.result.stats.pages == pages_after
+
+            let p3_q = QueryRequest { scope: .Roots([other_a, keep_a, leaf_a]), ..ws_q }
+            assert ro_ext("leaf", mut cs, [other_a, keep_a, leaf_a], p3_q)
+            assert cs.result.stats.proof_ns <= cs.result.stats.replay_ns
+        }
+    }
+}

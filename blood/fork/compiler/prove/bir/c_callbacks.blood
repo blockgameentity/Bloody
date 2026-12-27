@@ -1,0 +1,506 @@
+/// C callback signature verification, deduplication, TLS checks, and full `CCall` shape validation.
+namespace blood.prove;
+
+priv fn c_capture_ty_ok(m: compiler.BirModule, actual: u32, want: u32, convention: compiler.ParamConvention) -> bool {
+    if actual.to_u64() >= m.types.len() || want.to_u64() >= m.types.len() { return false }
+    if compiler.same_bir_ty(m, actual, want) { return true }
+    if !(convention is compiler.ParamConvention.Read) { return false }
+    let (hb, hd) = compiler.thin_base(m, actual) ?? return false
+    let (wb, wd) = compiler.thin_base(m, want) ?? return false
+    if wd > hd + 1 { return false }
+    if compiler.same_bir_ty(m, hb, wb) { return true }
+    let an = m.types[hb.to_u64()]
+    let bn = m.types[wb.to_u64()]
+    if (an is compiler.BirTypeNode.Str && compiler.is_view_str(m, wb)) || (compiler.is_view_str(m, hb) && bn is compiler.BirTypeNode.Str) { return true }
+    if hd == 0 && wd == 0 {
+        if an is compiler.BirTypeNode.View { elem } && compiler.same_bir_ty(m, elem, wb) { return true }
+        if bn is compiler.BirTypeNode.View { elem } && compiler.same_bir_ty(m, hb, elem) { return true }
+        if compiler.read_callable_pair(m, hb, wb) { return true }
+    }
+    false
+}
+
+priv fn c_arg_ty_conv(f: compiler.BirFunction, arg: compiler.BirCallArg) -> (u32, compiler.ParamConvention, bool) {
+    match arg {
+        compiler.BirCallArg.ByValue { reg, convention } => (f.reg_types[reg.to_u64()], convention, true)
+        compiler.BirCallArg.ByPlace { place, convention } => (compiler.place_ty(f, place), convention, false)
+    }
+}
+
+priv fn c_ty_contains_borrow(m: compiler.BirModule, abi: compiler.AbiMemo, ty: u32, concrete: bool, mut seen: Vec<u32>) -> bool {
+    let slot = ty.to_u64()
+    if slot >= m.types.len() { return true }
+    if seen.contains(ty) { return false }
+    seen.push(ty)
+    match m.types[slot] {
+        compiler.BirTypeNode.View { .. } | compiler.BirTypeNode.Mut { .. }
+        | compiler.BirTypeNode.Slice { .. } | compiler.BirTypeNode.Closure { .. } => true
+        compiler.BirTypeNode.Struct { def } => match compiler.memo_struct_row(abi, def) {
+            Option.Some { value: row } => for f in m.structs[row.to_u64()].fields {
+                if self(m, abi, f.ty, concrete, mut seen) { break true }
+            } else { false }
+            Option.None => concrete
+        }
+        compiler.BirTypeNode.Enum { def } => match compiler.memo_enum_row(abi, def) {
+            Option.Some { value: row } => {
+                for v in m.enums[row.to_u64()].variants {
+                    for f in v.fields {
+                        if self(m, abi, f.ty, concrete, mut seen) { return true }
+                    }
+                }
+                false
+            }
+            Option.None => concrete
+        }
+        compiler.BirTypeNode.Tuple { items } => for it in items {
+            if self(m, abi, it, concrete, mut seen) { break true }
+        } else { false }
+        compiler.BirTypeNode.Array { elem, .. } | compiler.BirTypeNode.Buf { elem }
+        | compiler.BirTypeNode.RuntimeCell { elem, .. } => self(m, abi, elem, concrete, mut seen)
+        _ => false
+    }
+}
+
+priv fn c_verify_callback(m: compiler.BirModule, mut abi: compiler.AbiMemo, f: compiler.BirFunction, cb: compiler.CCallback, block_kind: Option<compiler.ObjcBlockKind>, args: Vec<compiler.BirCallArg>, first: u64, concrete: bool, mut must_fail_cb: bool, mut maybe_fail_cb: bool, mut fail_cb_defs: Vec<u32>) fails { compiler.InvalidBir } {
+    for ci: u64 in 0..cb.captures {
+        let (aty, _, _): (u32, compiler.ParamConvention, bool) = c_arg_ty_conv(f, args[first + ci])
+        req_rule(aty.to_u64() < m.types.len(), compiler.VerifyRule.ParamType)?
+    }
+    let is_block = block_kind is Option.Some
+    if cb.ctx_param is Option.Some(ci) {
+        req_rule(!is_block, compiler.VerifyRule.ParamType)?
+        let cj = ci.to_u64()
+        req_rule(cj < cb.params.len() && cb.params[cj] is compiler.CParam.Handle { nullable: false }, compiler.VerifyRule.ParamType)?
+    }
+    let target = match cb.target {
+        Option.Some { value } => value
+        Option.None => {
+            req_rule(!concrete, compiler.VerifyRule.Target)?
+            if !is_block { maybe_fail_cb = true }
+            return ()
+        }
+    }
+    req_rule(target.to_u64() < m.refs.len() && (!concrete || compiler.bir_ref_symbol(m.refs[target.to_u64()]) is Option.Some), compiler.VerifyRule.Target)?
+    let row = match compiler.fn_row(abi.functions, target) {
+        Option.Some { value } => value
+        Option.None => {
+            req_rule(!concrete, compiler.VerifyRule.Target)?
+            if !is_block { maybe_fail_cb = true }
+            return ()
+        }
+    }
+    let body = m.functions[row].function
+    let np = cb.params.len()
+    req_rule(np <= body.params.len() && body.params.len() - np == cb.captures, compiler.VerifyRule.ParamType)?
+    for p in body.params { req_rule(p.ty.to_u64() < m.types.len(), compiler.VerifyRule.ParamType)? }
+    req_rule(body.return_type.to_u64() < m.types.len(), compiler.VerifyRule.ReturnType)?
+    for j: u64 in 0..np {
+        c_cb_param_ok(m, mut abi, cb.params[j], body.params[j], concrete)?
+    }
+    if cb.ctx_param is Option.Some(ci) {
+        req_rule(c_ffi_ctx_ty_ok(m, abi, body.params[ci.to_u64()].ty, concrete), compiler.VerifyRule.ParamType)?
+    }
+    match body.fails {
+        Option.Some { value: cb_res } => {
+            req_rule(!is_block, compiler.VerifyRule.ReturnType)?
+            req_rule(m.types[body.return_type.to_u64()] is compiler.BirTypeNode.Enum { def } && def == cb_res.def, compiler.VerifyRule.ReturnType)?
+            req_rule(
+                c_result_enum_ok(m, mut abi, cb_res.def, cb_res, false),
+                compiler.VerifyRule.ReturnType,
+            )?
+            let ok_fields = match compiler.memo_enum_row(abi, cb_res.def) {
+                Option.Some { value: ei } => {
+                    let nom_e = m.enums[ei.to_u64()]
+                    req_rule(c_enum_defs_match(m, cb_res, nom_e) && c_result_enum_ok(m, mut abi, cb_res.def, nom_e, concrete), compiler.VerifyRule.ReturnType)?
+                    nom_e.variants[0].fields
+                }
+                Option.None => if concrete {
+                    fail compiler.InvalidBir { rule: compiler.VerifyRule.ReturnType }
+                } else {
+                    cb_res.variants[0].fields
+                }
+            }
+            req_rule(ok_fields[0].ty.to_u64() < m.types.len(), compiler.VerifyRule.ReturnType)?
+            c_cb_ret_ok(m, mut abi, ok_fields[0].ty, cb.ret, concrete)?
+            must_fail_cb = true
+            maybe_fail_cb = true
+            fail_cb_defs.push(cb_res.def)
+        }
+        Option.None => c_cb_ret_ok(m, mut abi, body.return_type, cb.ret, concrete)?
+    }
+    for ci: u64 in 0..cb.captures {
+        let formal = body.params[np + ci]
+        let (actual, given, is_val): (u32, compiler.ParamConvention, bool) = c_arg_ty_conv(f, args[first + ci])
+        req_rule(std.Eq.eq(given, formal.convention), compiler.VerifyRule.ParamKind)?
+        if formal.convention is compiler.ParamConvention.Inout { req_rule(!is_val, compiler.VerifyRule.ParamKind)? }
+        req_rule(c_capture_ty_ok(m, actual, formal.ty, formal.convention), compiler.VerifyRule.ParamType)?
+        match block_kind {
+            Option.None => if concrete && (is_val || formal.convention is compiler.ParamConvention.Move) {
+                req_rule(!compiler.owns_buf(m, actual, mut abi), compiler.VerifyRule.ParamType)?
+            }
+            Option.Some { value: bk } => {
+                match bk {
+                    compiler.ObjcBlockKind.Once => {
+                        req_rule(!(formal.convention is compiler.ParamConvention.Inout), compiler.VerifyRule.ParamKind)?
+                        if concrete && compiler.owns_buf(m, formal.ty, mut abi) {
+                            req_rule(formal.convention is compiler.ParamConvention.Move, compiler.VerifyRule.ParamKind)?
+                        }
+                    }
+                    compiler.ObjcBlockKind.Repeatable => {
+                        req_rule(formal.convention is compiler.ParamConvention.Read, compiler.VerifyRule.ParamKind)?
+                        if concrete { req_rule(!compiler.owns_buf(m, formal.ty, mut abi), compiler.VerifyRule.ParamType)? }
+                    }
+                    compiler.ObjcBlockKind.View => if concrete && compiler.owns_buf(m, formal.ty, mut abi) {
+                        req_rule(!(formal.convention is compiler.ParamConvention.Move), compiler.VerifyRule.ParamKind)?
+                    }
+                }
+                let is_view = bk is compiler.ObjcBlockKind.View
+                if !is_view {
+                    let seen: Vec<u32> = Vec.new()
+                    req_rule(!c_ty_contains_borrow(m, abi, formal.ty, concrete, mut seen), compiler.VerifyRule.ParamType)?
+                }
+                if concrete {
+                    let pa = compiler.param_abi(m, mut abi, formal.ty, formal.convention)
+                    if !is_view {
+                        req_rule(!(pa is compiler.ParamAbi.UnpackedSlice) && !compiler.inline_atomic(m, abi, formal.ty), compiler.VerifyRule.ParamType)?
+                        req_rule(compiler.type_size_align(m, mut abi, formal.ty).align <= 16u64, compiler.VerifyRule.ParamType)?
+                    }
+                    let shared_read = is_view && (pa is compiler.ParamAbi.Scalar || pa is compiler.ParamAbi.Coerced) && compiler.interior_mut(m, mut abi, formal.ty)
+                    let by_ptr = shared_read || (is_view && (pa is compiler.ParamAbi.RefPtr || pa is compiler.ParamAbi.AggregateByMovePtr))
+                    let is_slice = !shared_read && is_view && pa is compiler.ParamAbi.UnpackedSlice
+                    if is_val {
+                        if is_slice { fail compiler.InvalidBir { rule: compiler.VerifyRule.ParamKind } }
+                        if !by_ptr { req_rule(compiler.same_bir_ty(m, actual, formal.ty), compiler.VerifyRule.ParamType)? }
+                    } else if !by_ptr && !is_slice && !compiler.same_bir_ty(m, actual, formal.ty) {
+                        let (hb, hd) = compiler.thin_base(m, actual) ?? fail compiler.InvalidBir { rule: compiler.VerifyRule.ParamType }
+                        let (wb, wd) = compiler.thin_base(m, formal.ty) ?? fail compiler.InvalidBir { rule: compiler.VerifyRule.ParamType }
+                        req_rule(hd >= wd && compiler.same_bir_ty(m, hb, wb), compiler.VerifyRule.ParamType)?
+                    }
+                } else if is_val && !is_view {
+                    req_rule(compiler.same_bir_ty(m, actual, formal.ty), compiler.VerifyRule.ParamType)?
+                }
+            }
+        }
+    }
+}
+
+priv fn c_no_callbacks(params: Vec<compiler.CParam>) -> bool {
+    for cp in params { if cp is compiler.CParam.Callback { break false } } else { true }
+}
+
+/// Number of C arguments passed after the `prefix` Objective-C receiver and class parameters.
+priv fn c_objc_arg_count(params: Vec<compiler.CParam>, prefix: u64) -> u64 {
+    let count: u64 = 0
+    for i in prefix..params.len() {
+        count += compiler.c_param_arg_count(params[i], .MsgSend)
+    }
+    count
+}
+
+/// Like [[c_handle_ty_ok]], defers missing struct rows when `!concrete` while rejecting non-struct
+/// types unconditionally and verifying `is_ffi_ctx_ty` once the row is present.
+priv fn c_ffi_ctx_ty_ok(m: compiler.BirModule, abi: compiler.AbiMemo, ty: u32, concrete: bool) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    let compiler.BirTypeNode.Struct { def } = m.types[ty.to_u64()] else { return false }
+    match compiler.memo_struct_row(abi, def) {
+        .None => !concrete
+        .Some(si) => compiler.is_std_ffi_ctx_struct(m.structs[si.to_u64()], m.types)
+    }
+}
+
+@derive(Copy)
+priv enum VbCbKey {
+    Sym { sym: compiler.SymbolHash },
+    Ref { def: u32 },
+}
+
+priv struct VbSeenCb {
+    key: VbCbKey,
+    block_kind: Option<compiler.ObjcBlockKind>,
+    is_add_method: bool,
+    cb: compiler.CCallback,
+}
+
+priv fn vb_cb_key(m: compiler.BirModule, target: u32) -> VbCbKey {
+    if target.to_u64() < m.refs.len() {
+        if compiler.bir_ref_symbol(m.refs[target.to_u64()]) is Option.Some { value: sym }
+            && (sym.a != 0u64 || sym.b != 0u64 || sym.c != 0u64 || sym.d != 0u64) {
+            return VbCbKey.Sym { sym }
+        }
+    }
+    VbCbKey.Ref { def: target }
+}
+
+priv fn vb_cb_key_eq(a: VbCbKey, b: VbCbKey) -> bool {
+    match (a, b) {
+        (VbCbKey.Sym { sym: sa }, VbCbKey.Sym { sym: sb }) => std.Eq.eq(sa, sb)
+        (VbCbKey.Ref { def: da }, VbCbKey.Ref { def: db }) => da == db
+        _ => false
+    }
+}
+
+priv fn c_block_kind_eq(a: Option<compiler.ObjcBlockKind>, b: Option<compiler.ObjcBlockKind>) -> bool {
+    match (a, b) {
+        (Option.None, Option.None) => true
+        (Option.Some { value: ka }, Option.Some { value: kb }) => std.Eq.eq(ka, kb)
+        _ => false
+    }
+}
+
+priv fn c_param_eq(a: compiler.CParam, b: compiler.CParam) -> bool {
+    match (a, b) {
+        (compiler.CParam.Int { scalar: sa }, compiler.CParam.Int { scalar: sb })
+        | (compiler.CParam.Float { scalar: sa }, compiler.CParam.Float { scalar: sb }) =>
+            compiler.scalar_tag(sa) == compiler.scalar_tag(sb)
+        (compiler.CParam.ScalarPtr { scalar: sa, nullable: na }, compiler.CParam.ScalarPtr { scalar: sb, nullable: nb }) =>
+            compiler.scalar_tag(sa) == compiler.scalar_tag(sb) && na == nb
+        (compiler.CParam.Handle { nullable: na }, compiler.CParam.Handle { nullable: nb })
+        | (compiler.CParam.HandlePtr { nullable: na }, compiler.CParam.HandlePtr { nullable: nb }) => na == nb
+        (compiler.CParam.Slice { writable: wa }, compiler.CParam.Slice { writable: wb }) => wa == wb
+        (compiler.CParam.CStr, compiler.CParam.CStr)
+        | (compiler.CParam.Argv, compiler.CParam.Argv)
+        | (compiler.CParam.IoVecs, compiler.CParam.IoVecs) => true
+        (compiler.CParam.StructVal { def: da }, compiler.CParam.StructVal { def: db }) => da == db
+        (compiler.CParam.StructPtr { writable: wa, nullable: na }, compiler.CParam.StructPtr { writable: wb, nullable: nb })
+        | (compiler.CParam.SlicePtr { writable: wa, nullable: na }, compiler.CParam.SlicePtr { writable: wb, nullable: nb }) =>
+            wa == wb && na == nb
+        (compiler.CParam.Callback { index: ia }, compiler.CParam.Callback { index: ib }) => ia == ib
+        (compiler.CParam.Block { index: ia, kind: ka }, compiler.CParam.Block { index: ib, kind: kb }) =>
+            ia == ib && std.Eq.eq(ka, kb)
+        (compiler.CParam.TargetInt { kind: ka, signed: sa }, compiler.CParam.TargetInt { kind: kb, signed: sb })
+        | (compiler.CParam.TargetIntPtr { kind: ka, signed: sa }, compiler.CParam.TargetIntPtr { kind: kb, signed: sb }) =>
+            std.Eq.eq(ka, kb) && sa == sb
+        _ => false
+    }
+}
+
+priv fn c_ret_eq(a: compiler.CRet, b: compiler.CRet) -> bool {
+    match (a, b) {
+        (compiler.CRet.Void, compiler.CRet.Void)
+        | (compiler.CRet.NullableCStr, compiler.CRet.NullableCStr) => true
+        (compiler.CRet.Int { scalar: sa }, compiler.CRet.Int { scalar: sb })
+        | (compiler.CRet.Float { scalar: sa }, compiler.CRet.Float { scalar: sb }) =>
+            compiler.scalar_tag(sa) == compiler.scalar_tag(sb)
+        (compiler.CRet.Handle { nullable: na }, compiler.CRet.Handle { nullable: nb }) => na == nb
+        (compiler.CRet.StructVal { def: da }, compiler.CRet.StructVal { def: db }) => da == db
+        (compiler.CRet.TargetInt { kind: ka, signed: sa }, compiler.CRet.TargetInt { kind: kb, signed: sb }) =>
+            std.Eq.eq(ka, kb) && sa == sb
+        _ => false
+    }
+}
+
+priv fn c_callback_eq(a: compiler.CCallback, b: compiler.CCallback) -> bool {
+    if a.captures != b.captures || a.params.len() != b.params.len() || !c_ret_eq(a.ret, b.ret) || !std.Eq.eq(a.ctx_param, b.ctx_param) { return false }
+    for i: u64 in 0..a.params.len() {
+        if !c_param_eq(a.params[i], b.params[i]) { return false }
+    }
+    true
+}
+
+priv fn c_record_seen_cb(key: VbCbKey, bk: Option<compiler.ObjcBlockKind>, is_add_method: bool, cb: compiler.CCallback, mut seen_cbs: Vec<VbSeenCb>) fails { compiler.InvalidBir } {
+    for entry in seen_cbs {
+        if vb_cb_key_eq(entry.key, key) && c_block_kind_eq(entry.block_kind, bk) {
+            req_rule(entry.is_add_method == is_add_method && c_callback_eq(entry.cb, cb), compiler.VerifyRule.ParamType)?
+            return ()
+        }
+    }
+    seen_cbs.push(VbSeenCb { key, block_kind: bk, is_add_method, cb: cb.clone() })
+}
+
+priv fn c_cb_uses_tls(m: compiler.BirModule, abi: compiler.AbiMemo, target: u32, cb: compiler.CCallback, concrete: bool) -> bool {
+    match compiler.fn_row(abi.functions, target) {
+        Option.Some { value: row } => {
+            let body = m.functions[row].function
+            if cb.captures == 0u64 && body.fails is Option.None { return false }
+            match cb.ctx_param {
+                Option.Some(ci) => {
+                    let cj = ci.to_u64()
+                    !(cj < cb.params.len() && cb.params[cj] is compiler.CParam.Handle { nullable: false }
+                        && cj < body.params.len() && c_ffi_ctx_ty_ok(m, abi, body.params[cj].ty, concrete))
+                }
+                Option.None => true
+            }
+        }
+        Option.None => {
+            if cb.captures == 0u64 { return false }
+            match cb.ctx_param {
+                Option.Some(ci) => !(ci.to_u64() < cb.params.len() && cb.params[ci.to_u64()] is compiler.CParam.Handle { nullable: false })
+                Option.None => true
+            }
+        }
+    }
+}
+
+priv fn c_shapes(m: compiler.BirModule, mut abi: compiler.AbiMemo, f: compiler.BirFunction, dst: u32, errno: Option<u32>, sig: compiler.CSignature, args: Vec<compiler.BirCallArg>, concrete: bool, mut seen_cbs: Vec<VbSeenCb>) fails { compiler.InvalidBir } {
+    let binding = if sig.kind is .MsgSend { blood.ffi_binding(sig.symbol) } else { blood.FfiBinding.Plain }
+    if sig.kind is .Address {
+        req_rule(sig.params.len() == 0 && sig.variadic_from is .None, .ParamType)?
+    }
+    if sig.kind is .Block {
+        req_rule(sig.variadic_from is .None && sig.params.len() == 1 && sig.callbacks.len() == 1, .ParamType)?
+        req_rule(sig.params[0] is compiler.CParam.Block { index: 0, kind } && !(kind is compiler.ObjcBlockKind.View), .ParamType)?
+    }
+    if sig.kind is .Indirect {
+        req_rule(sig.variadic_from is .None && sig.params.len() >= 1 && sig.params[0] is compiler.CParam.Int { scalar: compiler.BirScalar.U64 }, .ParamType)?
+    }
+    if sig.kind is .RuntimeArg {
+        req_rule(sig.symbol == "blood_arg" && sig.variadic_from is .None && !sig.errno
+            && sig.params.len() == 1 && sig.params[0] is compiler.CParam.Int { scalar: compiler.BirScalar.U64 }, .ParamType)?
+        req_rule(sig.ret is compiler.CRet.NullableCStr, .ReturnType)?
+    }
+    if sig.kind is .MsgSend {
+        match binding {
+            blood.FfiBinding.ObjcMsg => {
+                let sel = blood.ffi_binding_name(sig.symbol, blood.FfiBinding.ObjcMsg)
+                req_rule(sig.variadic_from is .None && sig.params.len() >= 1
+                    && sig.params[0] is compiler.CParam.Handle { .. }
+                    && c_no_callbacks(sig.params)
+                    && blood.objc_selector_colons(sel, false) is .Some(c)
+                    && c == c_objc_arg_count(sig.params, 1), .ParamType)?
+            }
+            blood.FfiBinding.ObjcSuper => {
+                let sel = blood.ffi_binding_name(sig.symbol, blood.FfiBinding.ObjcSuper)
+                req_rule(sig.variadic_from is .None && sig.params.len() >= 2
+                    && sig.params[0] is compiler.CParam.Handle { .. }
+                    && sig.params[1] is compiler.CParam.Handle { nullable: false }
+                    && c_no_callbacks(sig.params)
+                    && blood.objc_selector_colons(sel, false) is .Some(c)
+                    && c == c_objc_arg_count(sig.params, 2), .ParamType)?
+            }
+            blood.FfiBinding.ObjcClass => {
+                let cls = blood.ffi_binding_name(sig.symbol, blood.FfiBinding.ObjcClass)
+                req_rule(sig.params.len() == 0 && sig.variadic_from is .None && blood.objc_selector_colons(cls, true) is Option.Some, .ParamType)?
+            }
+            _ => fail compiler.InvalidBir { rule: compiler.VerifyRule.ParamType }
+        }
+    }
+    if sig.variadic_from is .Some(fixed) {
+        // The typed variadic tail is already part of params; each trailing argument must already be C-promoted.
+        req_rule(fixed > 0 && fixed.to_u64() < sig.params.len(), .ParamType)?
+        for vi: u64 in fixed.to_u64()..sig.params.len() {
+            req_rule(compiler.c_param_variadic_ok(sig.params[vi]), .ParamType)?
+        }
+    }
+    // LLVM consumes the indirect address, ObjC receiver, or super receiver pair before dispatching on CParam.
+    let prefix: u64 = if sig.kind is .Indirect || binding is .ObjcMsg { 1 } else if binding is .ObjcSuper { 2 } else { 0 }
+    if sig.ctx_params.len() > 0u64 { req_rule(!c_no_callbacks(sig.params), .ParamType)? }
+    for idx_i: u64 in 0..sig.ctx_params.len() {
+        let ci = sig.ctx_params[idx_i]
+        if idx_i > 0u64 { req_rule(ci > sig.ctx_params[idx_i - 1u64], .ParamType)? }
+        let cj = ci.to_u64()
+        req_rule(cj >= prefix && cj < sig.params.len() && sig.params[cj] is compiler.CParam.Handle { nullable: false }, .ParamType)?
+        if sig.variadic_from is Option.Some(vf) { req_rule(cj < vf.to_u64(), .ParamType)? }
+    }
+    let must_fail_cb = false
+    let maybe_fail_cb = false
+    let fail_cb_defs: Vec<u32> = []
+    let used_cb: Vec<bool> = Vec.filled(sig.callbacks.len(), false)
+    let call_tls_cbs: Vec<VbCbKey> = []
+    let ctx_takers: u64 = 0
+    let k: u64 = 0
+    for i: u64 in 0..sig.params.len() {
+        let cp = sig.params[i]
+        match cp {
+            compiler.CParam.Callback { index } | compiler.CParam.Block { index, .. } => {
+                let cbi = index.to_u64()
+                req_rule(k >= prefix && cbi < sig.callbacks.len() && !used_cb[cbi], .ParamType)?
+                used_cb[cbi] = true
+                let cb = sig.callbacks[cbi]
+                let captures = cb.captures
+                req_rule(captures <= args.len() - k, .ParamType)?
+                let bk: Option<compiler.ObjcBlockKind> = match cp {
+                    compiler.CParam.Block { kind, .. } => Option.Some { value: kind }
+                    _ => Option.None
+                }
+                c_verify_callback(m, mut abi, f, cb, bk, args, k, concrete, mut must_fail_cb, mut maybe_fail_cb, mut fail_cb_defs)?
+                if bk is Option.None && cb.ctx_param is Option.Some { ctx_takers += 1u64 }
+                if cb.target is Option.Some { value: target } {
+                    let key = vb_cb_key(m, target)
+                    let is_add = bk is Option.None && sig.kind is compiler.FfiKind.ClassAddMethod
+                    c_record_seen_cb(key, bk, is_add, cb, mut seen_cbs)?
+                    if bk is Option.None && c_cb_uses_tls(m, abi, target, cb, concrete) {
+                        for tk in call_tls_cbs { req_rule(!vb_cb_key_eq(tk, key), .ParamType)? }
+                        call_tls_cbs.push(key)
+                    }
+                }
+                k += captures
+            }
+            _ => {
+                req_rule(k < args.len(), .ParamType)?
+                match args[k] {
+                    compiler.BirCallArg.ByValue { reg, .. } => {
+                        let aty = f.reg_types[reg.to_u64()]
+                        req_rule(aty.to_u64() < m.types.len(), compiler.VerifyRule.ParamType)?
+                        let ok = if i == 0 && sig.kind is .Indirect {
+                            compiler.node_has_scalar(m.types[aty.to_u64()], compiler.BirScalar.U64)
+                        } else {
+                            match cp {
+                                compiler.CParam.Int { scalar } => c_scalar_ty_ok(m, mut abi, aty, scalar, false, concrete)
+                                compiler.CParam.Float { scalar } => c_scalar_ty_ok(m, mut abi, aty, scalar, true, concrete)
+                                compiler.CParam.TargetInt { kind, signed } => c_target_int_ty_ok(m, abi, aty, kind, signed, concrete)
+                                compiler.CParam.StructVal { def } => c_struct_val_ty_ok(m, mut abi, aty, def, concrete)
+                                _ => fail compiler.InvalidBir { rule: compiler.VerifyRule.ParamKind }
+                            }
+                        }
+                        req_rule(ok, compiler.VerifyRule.ParamType)?
+                    }
+                    compiler.BirCallArg.ByPlace { place, convention } => {
+                        if c_param_writable(cp) {
+                            req_rule(convention is compiler.ParamConvention.Inout, compiler.VerifyRule.ParamKind)?
+                        }
+                        let aty = compiler.place_ty(f, place)
+                        let nullable = match cp {
+                            compiler.CParam.Handle { nullable: n } | compiler.CParam.HandlePtr { nullable: n }
+                            | compiler.CParam.ScalarPtr { nullable: n, .. } | compiler.CParam.StructPtr { nullable: n, .. }
+                            | compiler.CParam.SlicePtr { nullable: n, .. } => n
+                            _ => false
+                        }
+                        if nullable {
+                            let opt = c_option_inner(m, mut abi, aty, cp is .SlicePtr, concrete)
+                            if c_req_option(opt)? is .Some(inner) {
+                                req_rule(c_param_place_ty_ok(m, mut abi, cp, inner, concrete), compiler.VerifyRule.ParamType)?
+                                if cp is compiler.CParam.SlicePtr { writable: true, nullable: true } {
+                                    if compiler.c_slice_elem(m, inner) is Option.Some { value: elem } {
+                                        req_rule(!compiler.has_foreign_tags(m, mut abi, elem, 0u64), compiler.VerifyRule.ParamType)?
+                                    }
+                                }
+                            }
+                        } else {
+                            let ok = if i == 0 && sig.kind is .Indirect {
+                                aty.to_u64() < m.types.len() && compiler.node_has_scalar(m.types[aty.to_u64()], compiler.BirScalar.U64)
+                            } else { c_param_place_ty_ok(m, mut abi, cp, aty, concrete) }
+                            req_rule(ok, compiler.VerifyRule.ParamType)?
+                            if i <= 255u64 && sig.ctx_params.contains(i.to_u8()) {
+                                req_rule(c_ffi_ctx_ty_ok(m, abi, aty, concrete), compiler.VerifyRule.ParamType)?
+                            }
+                        }
+                    }
+                }
+                k += 1
+            }
+        }
+    }
+    for used in used_cb { req_rule(used, .ParamType)? }
+    // Excess `sig.ctx_params` are intentionally lowered to `null` by `c_plan_cb_ctx`, so require `<=`.
+    req_rule(ctx_takers <= sig.ctx_params.len(), .ParamType)?
+    req_rule(k == args.len(), .ParamType)?
+    let dst_ty = f.reg_types[dst.to_u64()]
+    if sig.ret is compiler.CRet.Handle { nullable: true } {
+        req_rule(!must_fail_cb, compiler.VerifyRule.ReturnType)?
+        if c_req_option_inner(m, mut abi, dst_ty, concrete)? is Option.Some { value: inner } {
+            req_rule(c_handle_ty_ok(m, abi, inner, concrete), compiler.VerifyRule.ReturnType)?
+        }
+    } else {
+        req_rule(c_ret_dst_ok(m, mut abi, dst_ty, sig.ret, must_fail_cb, maybe_fail_cb, fail_cb_defs, concrete), compiler.VerifyRule.ReturnType)?
+    }
+    if sig.kind is .Address || binding is .ObjcClass || sig.kind is .Block {
+        req_rule(sig.ret is compiler.CRet.Handle { nullable: false }, compiler.VerifyRule.ReturnType)?
+    }
+    match errno {
+        Option.Some { value: r } => {
+            req_rule(sig.errno && compiler.c_ret_supports_errno(sig.ret), compiler.VerifyRule.ParamType)?
+            req_rule(reg_scalar(m, f.reg_types, r, compiler.BirScalar.I32, compiler.VerifyRule.ParamType)?, compiler.VerifyRule.ParamType)?
+        }
+        Option.None => req_rule(!sig.errno, compiler.VerifyRule.ParamType)?
+    }
+}

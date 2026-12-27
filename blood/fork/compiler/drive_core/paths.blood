@@ -1,0 +1,2088 @@
+/// Filesystem checks, creation, and fallback resolution for per-user cache directories.
+namespace blood.drive_core
+
+/// `std.os` exports `X_OK` only; `W_OK` is `2` on Linux and Darwin.
+priv const POSIX_W_OK: i32 = 2
+
+/// Subdirectory segments beneath the cache root holding external workspace store slots.
+pub const WORKSPACE_WS_SUBDIRS: [str; 2] = ["v1", "ws"]
+/// Subdirectory segments beneath the cache root holding per-slot resolution lock files.
+pub const WORKSPACE_LOCKS_SUBDIRS: [str; 2] = ["v1", "locks"]
+/// Subdirectory segments beneath the cache root holding retired workspace slots.
+pub const WORKSPACE_TMP_SUBDIRS: [str; 2] = ["v1", "tmp"]
+/// Directory-name prefix for retired workspace slots (`stale-<key>-<pid>-<ns>`).
+pub const WORKSPACE_STALE_PREFIX: str = "stale-"
+/// Lowercase hex length of a workspace slot key in `v1/ws/` and `v1/tmp/stale-*`.
+pub const WORKSPACE_KEY_HEX_LEN: u64 = 32
+/// Leaf name for the JSON checkout-identity record inside each `v1/ws/<key>/` slot.
+pub const WORKSPACE_ORIGIN_LEAF: str = "origin"
+/// Leaf name for the prune and shared workspace-store lease lock file.
+pub const PRUNE_LOCK_LEAF: str = ".prune.lock"
+
+priv struct CacheDirRejection {
+    priv path: str
+    priv reason: str
+    priv code: i32
+}
+
+priv fn cache_dir_errno_reason(code: i32) -> str {
+    if code == std.os.ELOOP { return "is a symlink" }
+    if code == std.os.ENOTDIR { return "is not a directory" }
+    if code == std.os.EACCES || code == std.os.EPERM { return "permission denied" }
+    "cannot be opened (errno $code)"
+}
+
+priv fn check_cache_ancestor_access(dir: str, access: blood.host.CacheAccess) -> Option<CacheDirRejection> needs { std.os.Libc } {
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer { let _: i32 = std.os.DirFd.into_raw(move cwd) }
+    let raw = std.bytes.of_str(dir)
+    let mode = if access is .ReadWrite { POSIX_W_OK | std.os.X_OK } else { std.os.X_OK }
+    if cwd.access_bytes(raw.view_of(), mode) {
+        .None
+    } else {
+        let reason = if access is .ReadWrite { "parent directory is not writable" } else { "parent directory is not searchable" }
+        .Some(CacheDirRejection { path: dir.clone(), reason, code: std.os.EACCES })
+    }
+}
+
+priv fn check_missing_cache_parent(root: str, access: blood.host.CacheAccess) -> Option<CacheDirRejection> needs { std.os.Libc } {
+    let cur = host_path_parent_dir(root, .Posix)
+    while cur != "" {
+        let st = std.sys.zero_stat()
+        let code = std.os.lstat_code(cur, mut st)
+        if code == std.os.ENOENT {
+            if cur == "/" { break }
+            let next = host_path_parent_dir(cur, .Posix)
+            if next == "" || next == cur { break }
+            cur = next
+            continue
+        }
+        if code != 0 {
+            return .Some(CacheDirRejection { path: cur, reason: cache_dir_errno_reason(code), code })
+        }
+        match std.sys.stat_meta(st).kind {
+            .Dir => return check_cache_ancestor_access(cur, access)
+            .Symlink => {
+                if host_path_is_dir(cur) {
+                    return check_cache_ancestor_access(cur, access)
+                }
+                return .Some(CacheDirRejection { path: cur, reason: "is not a directory", code: std.os.ENOTDIR })
+            }
+            _ => return .Some(CacheDirRejection { path: cur, reason: "is not a directory", code: std.os.ENOTDIR })
+        }
+    }
+    .Some(CacheDirRejection { path: root.clone(), reason: "has no existing ancestor directory", code: std.os.ENOENT })
+}
+
+priv fn check_cache_dir_cstat(st: std.sys.CStat, path: str, uid: u32) -> Option<CacheDirRejection> {
+    if !(std.sys.stat_meta(st).kind is .Dir) {
+        return .Some(CacheDirRejection { path: path.clone(), reason: "is not a directory", code: std.os.ENOTDIR })
+    }
+    if std.sys.stat_uid(st) != uid {
+        return .Some(CacheDirRejection { path: path.clone(), reason: "owned by another user", code: std.os.EACCES })
+    }
+    if (std.sys.stat_mode(st) & blood.dev.GROUP_OTHER_WRITE_MASK) != 0 {
+        return .Some(CacheDirRejection { path: path.clone(), reason: "writable by group or others; remove write permission with chmod go-w", code: std.os.EACCES })
+    }
+    .None
+}
+
+priv fn check_cache_dir_stat(dir: std.os.DirFd, path: str, uid: u32) -> Option<CacheDirRejection> needs { std.os.Libc } {
+    let st = match (try dir.fstatat_bytes(".", 0)) {
+        .Ok(value) => value
+        .Err(std.os.Errno { code }) => {
+            return .Some(CacheDirRejection { path: path.clone(), reason: "cannot be inspected", code })
+        }
+    }
+    check_cache_dir_cstat(st, path, uid)
+}
+
+priv fn check_cache_dir(root: str, subdirs: [str], access: blood.host.CacheAccess) -> Option<CacheDirRejection> needs { std.os.Libc } {
+    if root == "" || root.contains("\0") {
+        return .Some(CacheDirRejection { path: root.clone(), reason: blood.host.INVALID_CACHE_PATH_REASON, code: std.os.EINVAL })
+    }
+    let flavor = std.path.host_flavor()
+    let clean_root = std.path.trim_dir_in(flavor, root)
+    let count = subdirs.len()
+    for i in 0..count {
+        let name = subdirs[i]
+        if !blood.host.is_single_cache_component(flavor, name) {
+            return .Some(CacheDirRejection { path: name.clone(), reason: "invalid cache subdirectory name", code: std.os.EINVAL })
+        }
+    }
+    if std.os.target() is .Wasm { return .None }
+    let is_posix = !(std.os.target() is .Windows)
+    let opened_root = try std.os.DirFd.open_dir_nofollow(clean_root)
+    let root_dir = match move opened_root {
+        .Ok(dir) => dir
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ENOENT {
+                return if is_posix { check_missing_cache_parent(clean_root, access) } else { .None }
+            }
+            return .Some(CacheDirRejection { path: clean_root.clone(), reason: cache_dir_errno_reason(code), code })
+        }
+    }
+    let uid: u32 = if is_posix { dir_cache_euid() } else { 0 }
+    if is_posix {
+        if check_cache_dir_stat(root_dir, clean_root, uid) is .Some(rejection) {
+            std.os.DirFd.close_quiet(move root_dir)
+            return .Some(rejection)
+        }
+    }
+    loop (cur: std.os.DirFd = move root_dir, cur_path: str = clean_root, index: u64 = 0) {
+        if index >= count {
+            if is_posix && access is .ReadWrite && !cur.access_bytes(b".", POSIX_W_OK | std.os.X_OK) {
+                std.os.DirFd.close_quiet(move cur)
+                break .Some(CacheDirRejection { path: cur_path, reason: "is not writable", code: std.os.EACCES })
+            }
+            std.os.DirFd.close_quiet(move cur)
+            break .None
+        }
+        let name = subdirs[index]
+        let child_path = std.path.join_in(flavor, cur_path, name)
+        let opened = try cur.open_dir_at_nofollow(name)
+        match move opened {
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.ENOENT {
+                    if is_posix && access is .ReadWrite && !cur.access_bytes(b".", POSIX_W_OK | std.os.X_OK) {
+                        std.os.DirFd.close_quiet(move cur)
+                        break .Some(CacheDirRejection { path: cur_path, reason: "is not writable", code: std.os.EACCES })
+                    }
+                    std.os.DirFd.close_quiet(move cur)
+                    break .None
+                }
+                std.os.DirFd.close_quiet(move cur)
+                break .Some(CacheDirRejection { path: child_path, reason: cache_dir_errno_reason(code), code })
+            }
+            .Ok(next) => {
+                std.os.DirFd.close_quiet(move cur)
+                if is_posix {
+                    if check_cache_dir_stat(next, child_path, uid) is .Some(rejection) {
+                        std.os.DirFd.close_quiet(move next)
+                        break .Some(rejection)
+                    }
+                }
+                continue(move next, child_path, index + 1)
+            }
+        }
+    }
+}
+
+/// Checks whether `root` and each existing component of `subdirs` can be used as a cache
+/// directory for `access` without creating directories or changing permissions. Opens `root` and
+/// each child without following symlinks (ancestors above `root` may be symlinks to real
+/// directories). On POSIX, a missing `root` checks its nearest existing ancestor, existing entries
+/// must be owner-owned directories without group or other write bits, and `.ReadWrite` also
+/// requires write and search access on the deepest existing directory.
+pub fn is_cache_dir_usable(root: str, subdirs: [str], access: blood.host.CacheAccess) -> bool needs { std.os.Libc } {
+    check_cache_dir(root, subdirs, access) is .None
+}
+
+/// Creates any missing directory components of `path` with mode `0700` without changing permissions
+/// on existing directories, then verifies `path` is a usable writable cache directory.
+pub fn ensure_cache_dir(path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    if path == "" || path.contains("\0") {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let flavor = std.path.host_flavor()
+    let style = host_path_style()
+    let clean = std.path.trim_dir_in(flavor, path)
+    let missing: Vec<str> = []
+    let cur = clean.clone()
+    while cur != "" {
+        let st = std.sys.zero_stat()
+        let code = std.os.lstat_code(cur, mut st)
+        if code == 0 { break }
+        if code != std.os.ENOENT { fail std.os.Errno { code } }
+        missing.push(cur.clone())
+        let next = host_path_parent_dir(cur, style)
+        if next == "" || next == cur { break }
+        cur = next
+    }
+    let index = missing.len()
+    while index > 0 {
+        index -= 1
+        try {
+            std.os.mkdir(missing[index], blood.dev.PRIVATE_DIR_CREATE_MODE)?
+        } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EEXIST { fail std.os.Errno { code } }
+            }
+        }
+    }
+    if check_cache_dir(clean, [], .ReadWrite) is .Some(rejection) {
+        fail std.os.Errno { code: rejection.code }
+    }
+}
+
+priv fn exit_without_private_cache(detail: str) -> str needs { std.os.Libc } {
+    let hint = if std.os.target() is .Windows { "LOCALAPPDATA" } else { "HOME" }
+    std.os.write_stderr("blood: $detail; set BLOOD_CACHE_DIR or $hint\n")
+    std.os.exit(1)
+    assert false
+    ""
+}
+
+priv const NO_PRIVATE_TEMP_CACHE_REASON: str = "unable to create a private temporary cache directory"
+
+priv fn fallback_cache_candidates() -> Vec<str> needs { std.os.Libc } {
+    if std.os.target() is .Wasm { return [] }
+    let flavor = std.path.host_flavor()
+    let candidates: Vec<str> = []
+    if (try blood.dev.private_worker_dir_path("blood-cache")).ok() is .Some(dir)
+        && blood.host.cache_override_dir(flavor, dir) is .Some(clean) {
+        candidates.push(clean)
+    }
+    if std.os.target() is .Windows {
+        let temp_base = provide { std.sys.SystemEnv } { std.sys.temp_dir_for(.Windows) }
+        if blood.host.cache_override_dir(.Windows, temp_base) is .Some(clean_base)
+            && (try blood.dev.resolve_windows_private_dir(clean_base, "blood-cache")).ok() is .Some(dir)
+            && blood.host.cache_override_dir(.Windows, dir) is .Some(clean) {
+            if candidates.is_empty() || candidates[0] != clean {
+                candidates.push(clean)
+            }
+        }
+    }
+    candidates
+}
+
+priv fn fallback_cache_dir() -> str needs { std.os.Libc } {
+    let candidates = fallback_cache_candidates()
+    for i in 0..candidates.len() {
+        if (try blood.dev.ensure_private_dir(candidates[i])).ok() is .Some(dir) {
+            return dir
+        }
+    }
+    exit_without_private_cache(NO_PRIVATE_TEMP_CACHE_REASON)
+}
+
+priv const CACHE_WARN_DIR_BIT: u32 = 1
+priv const CACHE_WARN_VAR_BIT: u32 = 2
+
+priv fn claim_cache_warn_once(bit: u32) -> bool {
+    let at = std.rt.root_at(std.rt.ROOT_COMPILER_WARN_ONCE)
+    if (std.rt.atomic_load_at<u32>(at, .Relaxed) & bit) != 0 { return false }
+    (std.rt.atomic_fetch_or_at<u32>(at, bit, .AcqRel) & bit) == 0
+}
+
+priv fn warn_cache_dir_fallback(path: str, reason: str, fallback: str) needs { std.os.Libc } {
+    if !claim_cache_warn_once(CACHE_WARN_DIR_BIT) { return }
+    let safe_path = std.text.fmt_quoted(path)
+    let safe_fallback = std.text.fmt_quoted(fallback)
+    std.os.write_stderr("blood: ignoring cache directory $safe_path ($reason); using $safe_fallback\n")
+}
+
+priv fn warn_cache_var_fallback(variable: str, reason: str, fallback: str) needs { std.os.Libc } {
+    if !claim_cache_warn_once(CACHE_WARN_VAR_BIT) { return }
+    let safe_fallback = std.text.fmt_quoted(fallback)
+    std.os.write_stderr("blood: ignoring $variable ($reason); using $safe_fallback\n")
+}
+
+priv fn join_subdirs(flavor: std.path.PathFlavor, base: str, subdirs: [str]) -> str {
+    let out = base.clone()
+    for i in 0..subdirs.len() {
+        out = std.path.join_in(flavor, out, subdirs[i])
+    }
+    out
+}
+
+@derive(Copy)
+priv enum CacheResolveMode {
+    Writable
+}
+
+priv fn validate_cache_path(
+    flavor: std.path.PathFlavor,
+    base: str,
+    subdirs: [str],
+) -> Result<str, CacheDirRejection> needs { std.os.Libc } {
+    let .Some(clean_base) = blood.host.cache_override_dir(flavor, base) else {
+        return .Err(CacheDirRejection { path: base.clone(), reason: blood.host.INVALID_CACHE_PATH_REASON, code: std.os.EINVAL })
+    }
+    let target = join_subdirs(flavor, clean_base, subdirs)
+    if check_cache_dir(clean_base, subdirs, .ReadWrite) is .Some(rejection) {
+        return .Err(rejection)
+    }
+    .Ok(target)
+}
+
+priv fn fallback_cache_path(
+    flavor: std.path.PathFlavor,
+    subdirs: [str],
+) -> str needs { std.os.Libc } {
+    match validate_cache_path(flavor, fallback_cache_dir(), subdirs) {
+        .Ok(target) => target
+        .Err(rejection) => exit_without_private_cache(
+            "private temporary cache directory ${std.text.fmt_quoted(rejection.path)} is not usable (${rejection.reason})",
+        )
+    }
+}
+
+priv fn resolve_cache_path(subdirs: [str], _mode: CacheResolveMode) -> str needs { std.os.Libc } {
+    let env = provide { std.sys.SystemEnv } { blood.host.CacheEnv.from_env() }
+    match env.select() {
+        .Selected { path: root, .. } => match validate_cache_path(env.flavor, root, subdirs) {
+            .Ok(candidate) => candidate
+            .Err(rejection) => {
+                let target = fallback_cache_path(env.flavor, subdirs)
+                warn_cache_dir_fallback(rejection.path, rejection.reason, target)
+                target
+            }
+        }
+        .Invalid { variable } => {
+            let target = fallback_cache_path(env.flavor, subdirs)
+            warn_cache_var_fallback(variable, blood.host.INVALID_CACHE_PATH_REASON, target)
+            target
+        }
+        .Absent => fallback_cache_path(env.flavor, subdirs)
+    }
+}
+
+/// Resolves the per-user cache root directory, falling back to a private per-user temporary
+/// directory when no valid usable cache root is configured.
+pub fn resolve_cache_root() -> str needs { std.os.Libc } {
+    resolve_cache_path([], .Writable)
+}
+
+/// Boundary checked when verifying a cache directory sits outside a checkout.
+@derive(Copy, std.Eq, std.Show)
+pub enum CheckoutScope {
+    /// Check only the resolved project root (used for default user cache variables so a home
+    /// directory tracked in git still keeps its default cache).
+    Project
+    /// Walk upward to the enclosing `.git` work tree root on the same device when present.
+    GitWorktree
+}
+
+/// Resolved external workspace store directory under `<cache>/v1/ws/<key>/f<CACHE_FORMAT>`.
+pub struct WorkspaceStore {
+    pub key: str
+    pub store_dir: str
+    pub state: WorkspaceStore.State
+}
+
+/// Shared file lock held on an active workspace store's `f<N>/.prune.lock`.
+///
+/// Always holds an open descriptor; release it with [[WorkspaceStore.Lease.release]]. Keeps the
+/// owned descriptor as a raw `i32` (non-`Copy`, no sentinel) rather than `linear` `std.os.Fd` so
+/// `mut`-closed host structs (`LspBackend`, `DaemonServer`) can clear it on shutdown without
+/// converting every caller to a `move`-consuming destructor.
+pub struct WorkspaceStore.Lease {
+    priv raw: i32
+}
+
+/// Releases a shared workspace-store lease and closes its underlying descriptor.
+pub fn WorkspaceStore.Lease.release(move lease: WorkspaceStore.Lease) needs { std.os.Libc } {
+    let WorkspaceStore.Lease { raw } = move lease
+    let fd = std.os.from_raw(raw)
+    std.os.flock(fd, .Unlock) ?? ()
+    std.os.close_quiet(move fd)
+}
+
+@derive(Copy)
+priv enum WorkspaceLeaseMode {
+    Unleased
+    Shared
+}
+
+priv fn release_workspace_lease(move lease: Option<WorkspaceStore.Lease>) needs { std.os.Libc } {
+    if move lease is .Some(held) {
+        WorkspaceStore.Lease.release(move held)
+    }
+}
+
+/// Lifecycle state observed or produced by [[WorkspaceStore.resolve]].
+@derive(Copy, std.Eq, std.Show)
+pub enum WorkspaceStore.State {
+    Absent
+    Existing
+    Created
+    Reset
+}
+
+/// Whether a workspace slot's recorded checkout root still exists on its original volume.
+///
+/// `Deleted` is returned only when the original volume is proven mounted: either `physical_path`
+/// fails `lstat` with `ENOENT` or `ENOTDIR` and its nearest existing non-symlink ancestor shares
+/// the stored non-zero `file_id.dev`, or `physical_path` now holds a different entry (non-dir,
+/// different file ID, or different birth time) on that same non-zero `file_id.dev`. Missing,
+/// unreadable, malformed, or newer-version `origin` files, any other `lstat` errno (such as
+/// `EACCES`, `EIO`, `ESTALE`, or `ELOOP`), missing or zero `file_id.dev`, and mismatched ancestor
+/// device IDs (such as an unmounted volume) return `Unknown`.
+@derive(Copy, std.Eq, std.Show)
+pub enum WorkspaceStore.OriginStatus {
+    Live
+    Deleted
+    Unknown
+}
+
+/// Failure returned when resolving or validating a workspace cache directory or lock path.
+@derive(std.Eq, std.Show)
+pub enum WorkspaceStore.Error {
+    CacheInsideCheckout { cache: str, root: str }
+    InvalidSlot { name: str }
+    InvalidLockName { name: str }
+    Unusable { path: str, reason: str }
+    Io { path: str, code: i32 }
+}
+
+/// Formats `err` as a concise human-readable diagnostic message.
+pub fn WorkspaceStore.Error.message(err: WorkspaceStore.Error) -> str {
+    match err {
+        .CacheInsideCheckout { cache, root } =>
+            "cache directory ${std.text.fmt_quoted(cache)} is inside checkout ${std.text.fmt_quoted(root)}; choose a directory outside the checkout"
+        .InvalidSlot { name } =>
+            "invalid slot name ${std.text.fmt_quoted(name)} (${blood.host.INVALID_SLOT_NAME_REASON})"
+        .InvalidLockName { name } =>
+            "invalid lock name ${std.text.fmt_quoted(name)} (${blood.host.INVALID_SLOT_NAME_REASON})"
+        .Unusable { path, reason } =>
+            "cache path ${std.text.fmt_quoted(path)} is not usable: $reason"
+        .Io { path, code } =>
+            "cannot inspect ${std.text.fmt_quoted(path)} (errno $code)"
+    }
+}
+
+priv const WORKSPACE_ORIGIN_VERSION: u32 = 1
+priv const WORKSPACE_KIND_PROJECT: u8 = 0
+priv const WORKSPACE_ORIGIN_MAX_BYTES: u64 = 65536
+priv const WORKSPACE_ORIGIN_READ_CHUNK: u64 = 4096
+
+@derive(Copy, std.Json, std.Eq)
+priv struct WorkspaceOriginFileId {
+    priv dev: u64
+    priv low: u64
+    priv high: u64
+}
+
+@derive(Copy, std.Json, std.Eq)
+priv struct WorkspaceOriginBirth {
+    priv sec: i64
+    priv nsec: u32
+}
+
+@derive(std.Json, std.Eq)
+priv struct WorkspaceOrigin {
+    priv version: u32
+    priv kind: u8
+    priv slot: Option<str>
+    priv physical_path: str
+    priv file_id: Option<WorkspaceOriginFileId>
+    priv birth: Option<WorkspaceOriginBirth>
+}
+
+priv fn workspace_io_error(path: str, code: i32) -> WorkspaceStore.Error {
+    .Io { path: path.clone(), code }
+}
+
+priv fn workspace_unusable(rejection: CacheDirRejection) -> WorkspaceStore.Error {
+    .Unusable { path: rejection.path.clone(), reason: rejection.reason.clone() }
+}
+
+priv fn workspace_require_cache_dir(
+    root: str,
+    subdirs: [str],
+    access: blood.host.CacheAccess,
+) needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    if check_cache_dir(root, subdirs, access) is .Some(rejection) {
+        fail workspace_unusable(rejection)
+    }
+}
+
+priv fn workspace_ensure_dir(path: str) needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    try {
+        ensure_cache_dir(path)?
+    } catch {
+        std.os.Errno { code } => fail workspace_io_error(path, code)
+    }
+}
+
+/// Walks upward from `start` on the same POSIX device for a `.git` entry (without following it).
+/// Lives here because `drive-core` loads before `drive-workspace`'s `pkg_nearest_git_root`.
+priv fn git_worktree_root(
+    start: str,
+    start_id: Option<std.sys.FileId>,
+) -> Option<str> needs { std.os.Libc } {
+    let flavor = std.path.host_flavor()
+    let style = host_path_style()
+    let is_posix = !(std.os.target() is .Windows) && !(std.os.target() is .Wasm)
+    let cur = start.clone()
+    while cur != "" {
+        let st = std.sys.zero_stat()
+        let marker = std.path.join_in(flavor, cur, ".git")
+        if std.os.lstat_code(marker, mut st) == 0 {
+            return .Some(cur)
+        }
+        if std.path.is_root_in(flavor, cur) { break }
+        let next = host_path_parent_dir(cur, style)
+        if next == "" || next == cur { break }
+        if is_posix && start_id is .Some(sid) && host_path_file_id_follow(next) is .Some(nid) && nid.dev != sid.dev {
+            break
+        }
+        cur = next
+    }
+    .None
+}
+
+priv fn cache_path_last_segment(flavor: std.path.PathFlavor, path: str) -> str {
+    let len = path.len()
+    let idx = len
+    while idx > 0 && !std.path.is_sep_in(flavor, path.byte(idx - 1)) {
+        idx -= 1
+    }
+    path[idx..len].clone()
+}
+
+priv fn cache_path_is_abs(flavor: std.path.PathFlavor, path: str) -> bool {
+    match flavor {
+        .Posix => std.path.is_abs_in(.Posix, path)
+        .Windows => std.path.is_fully_qualified_win(path)
+    }
+}
+
+priv fn path_is_inside_boundary(
+    flavor: std.path.PathFlavor,
+    style: PathStyle,
+    phys_cache: str,
+    phys_ancestor: str,
+    target: str,
+    target_id: Option<std.sys.FileId>,
+) -> bool needs { std.os.Libc } {
+    let same_text = if flavor is .Windows {
+        std.text.lower(phys_cache) == std.text.lower(target)
+    } else {
+        phys_cache == target
+    }
+    if same_text || std.path.is_under_in(flavor, phys_cache, target) {
+        return true
+    }
+    if target_id is .Some(tid) {
+        let anc = phys_ancestor.clone()
+        while anc != "" {
+            if host_path_file_id_follow(anc) is .Some(aid) && aid == tid {
+                return true
+            }
+            if std.path.is_root_in(flavor, anc) { break }
+            let next = host_path_parent_dir(anc, style)
+            if next == "" || next == anc { break }
+            anc = next
+        }
+    }
+    false
+}
+
+priv struct ResolvedCheckoutBoundary {
+    priv path: str
+    priv id: Option<std.sys.FileId>
+}
+
+priv fn push_checkout_boundary(
+    mut out: Vec<ResolvedCheckoutBoundary>,
+    path: str,
+    id: Option<std.sys.FileId>,
+) {
+    for i in 0..out.len() {
+        if out[i].path == path { return }
+    }
+    out.push(ResolvedCheckoutBoundary { path: path.clone(), id })
+}
+
+priv fn mountinfo_matching_root(
+    table: str,
+    roots: [ResolvedCheckoutBoundary],
+    phys_ancestor: str,
+    phys_cache: str,
+) -> Option<str> {
+    if roots.is_empty() { return .None }
+    let anc = mountinfo_resolve(table, phys_ancestor)
+    let cache: Option<(str, str)> = if phys_cache == phys_ancestor { .None } else { mountinfo_resolve(table, phys_cache) }
+    if anc is .None && cache is .None { return .None }
+    for i in 0..roots.len() {
+        let root = roots[i].path
+        let .Some((b_dev, b_fs)) = mountinfo_resolve(table, root) else { continue }
+        if anc is .Some((a_dev, a_fs)) && mountinfo_resolved_contains(b_dev, b_fs, a_dev, a_fs) {
+            return .Some(root.clone())
+        }
+        if cache is .Some((c_dev, c_fs)) && mountinfo_resolved_contains(b_dev, b_fs, c_dev, c_fs) {
+            return .Some(root.clone())
+        }
+    }
+    .None
+}
+
+priv fn check_cache_paths_outside_checkout(
+    cache_paths: [str],
+    checkout_roots: [str],
+    scope: CheckoutScope,
+) needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    if cache_paths.is_empty() { return }
+    for i in 0..cache_paths.len() {
+        let cache_root = cache_paths[i]
+        if cache_root == "" || cache_root.contains("\0") {
+            fail .Unusable { path: cache_root.clone(), reason: blood.host.INVALID_CACHE_PATH_REASON }
+        }
+    }
+    if checkout_roots.is_empty() { return }
+    let targets: Vec<ResolvedCheckoutBoundary> = []
+    for i in 0..checkout_roots.len() {
+        let checkout_root = checkout_roots[i]
+        let phys_checkout = try {
+            std.os.physical_path(checkout_root)?
+        } catch {
+            std.os.Errno { code } => fail workspace_io_error(checkout_root, code)
+        }
+        let checkout_id = host_path_file_id_follow(phys_checkout)
+        if scope is .GitWorktree {
+            let boundary = git_worktree_root(phys_checkout, checkout_id) ?? phys_checkout.clone()
+            let boundary_id = if boundary == phys_checkout {
+                checkout_id
+            } else {
+                host_path_file_id_follow(boundary)
+            }
+            push_checkout_boundary(mut targets, boundary, boundary_id)
+        }
+        push_checkout_boundary(mut targets, phys_checkout, checkout_id)
+    }
+    let flavor = std.path.host_flavor()
+    let style = host_path_style()
+    let mountinfo_loaded = false
+    let mountinfo_table: Option<str> = .None
+    for i in 0..cache_paths.len() {
+        let cache_root = cache_paths[i]
+        let abs_cache = if cache_path_is_abs(flavor, cache_root) {
+            cache_root.clone()
+        } else {
+            if flavor is .Windows && std.path.is_abs_in(.Windows, cache_root) {
+                fail .Unusable { path: cache_root.clone(), reason: blood.host.INVALID_CACHE_PATH_REASON }
+            }
+            let .Some(cwd) = call_cwd() else {
+                fail .Unusable { path: cache_root.clone(), reason: "cannot determine current working directory" }
+            }
+            std.path.join_in(flavor, cwd, cache_root)
+        }
+        let cur = std.path.trim_dir_in(flavor, abs_cache)
+        let missing: Vec<str> = []
+        let has_missing_parent_seg = false
+        let existing_ancestor: Option<str> = .None
+        let existing_is_symlink = false
+        while cur != "" {
+            let st = std.sys.zero_stat()
+            let code = std.os.lstat_code(cur, mut st)
+            if code == 0 {
+                existing_is_symlink = std.sys.stat_meta(st).kind is .Symlink
+                existing_ancestor = .Some(cur.clone())
+                break
+            }
+            if code == std.os.ENOTDIR {
+                fail .Unusable { path: cache_root.clone(), reason: "is not a directory" }
+            }
+            if code != std.os.ENOENT {
+                fail workspace_io_error(cur, code)
+            }
+            if std.path.is_root_in(flavor, cur) { break }
+            let seg = cache_path_last_segment(flavor, cur)
+            if seg == ".." { has_missing_parent_seg = true }
+            missing.push(seg)
+            let next = host_path_parent_dir(cur, style)
+            if next == "" || next == cur { break }
+            cur = std.path.trim_dir_in(flavor, next)
+        }
+        let .Some(ancestor) = existing_ancestor else {
+            fail .Unusable { path: cache_root.clone(), reason: "has no existing ancestor directory" }
+        }
+        let phys_ancestor = try {
+            std.os.physical_path(ancestor)?
+        } catch {
+            std.os.Errno { code } => {
+                if existing_is_symlink && code == std.os.ENOENT {
+                    fail .Unusable { path: cache_root.clone(), reason: "contains a dangling symlink" }
+                }
+                fail workspace_io_error(ancestor, code)
+            }
+        }
+        let phys_cache = phys_ancestor.clone()
+        let idx = missing.len()
+        while idx > 0 {
+            idx -= 1
+            let seg = missing[idx]
+            if seg == "" || seg == "." || seg == ".." { continue }
+            phys_cache = std.path.join_in(flavor, phys_cache, seg)
+        }
+        for j in 0..targets.len() {
+            if path_is_inside_boundary(flavor, style, phys_cache, phys_ancestor, targets[j].path, targets[j].id) {
+                fail .CacheInsideCheckout { cache: cache_root.clone(), root: targets[j].path.clone() }
+            }
+        }
+        if std.os.target() is .Linux {
+            if !mountinfo_loaded {
+                mountinfo_table = read_mountinfo()
+                mountinfo_loaded = true
+            }
+            match mountinfo_table {
+                .Some(table) => {
+                    if mountinfo_matching_root(table, targets.view_of(), phys_ancestor, phys_cache) is .Some(root) {
+                        fail .CacheInsideCheckout { cache: cache_root.clone(), root }
+                    }
+                }
+                .None => if scope is .GitWorktree {
+                    fail .Unusable { path: MOUNTINFO_PATH, reason: "cannot inspect Linux mount table" }
+                }
+            }
+        }
+        if has_missing_parent_seg {
+            fail .Unusable { path: cache_root.clone(), reason: "contains '..' after a missing path component" }
+        }
+    }
+}
+
+/// Fails with [[WorkspaceStore.Error.CacheInsideCheckout]] when `cache_root` equals or lies inside
+/// `checkout_root` (or its enclosing git work tree when `scope` is `.GitWorktree`). Relative
+/// `cache_root` values are anchored to the current working directory, and missing trailing
+/// components are checked by resolving the deepest existing ancestor via [[std.os.physical_path]]
+/// and comparing both normalized paths and ancestor `FileId`s.
+pub fn check_cache_outside_checkout(
+    cache_root: str,
+    checkout_root: str,
+    scope: CheckoutScope,
+) needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    check_cache_paths_outside_checkout([cache_root.clone()], [checkout_root.clone()], scope)?
+}
+
+priv fn workspace_key(phys_root: str, slot: Option<str>) -> str {
+    let hasher = std.hash.Blake3.derive_key("blood.workspace.v1")
+    let buf: Vec<u8> = []
+    bind.Pack.pack(WORKSPACE_KIND_PROJECT, mut buf.items)
+    bind.Pack.pack(phys_root, mut buf.items)
+    bind.Pack.pack(slot, mut buf.items)
+    hasher.update(buf.view_of())
+    let hex = std.enc.hex_32(hasher.finish())
+    hex[0..WORKSPACE_KEY_HEX_LEN].clone()
+}
+
+priv fn workspace_mutation_lock_key(phys_root: str, file_id: Option<std.sys.FileId>) -> str {
+    let hasher = std.hash.Blake3.derive_key("blood.workspace-lock.v1")
+    let buf: Vec<u8> = []
+    match file_id {
+        .Some(fid) => {
+            let tag: u8 = 1
+            bind.Pack.pack(tag, mut buf.items)
+            bind.Pack.pack(fid.dev, mut buf.items)
+            bind.Pack.pack(fid.low, mut buf.items)
+            bind.Pack.pack(fid.high, mut buf.items)
+        }
+        .None => {
+            let tag: u8 = 0
+            bind.Pack.pack(tag, mut buf.items)
+            bind.Pack.pack(phys_root, mut buf.items)
+        }
+    }
+    hasher.update(buf.view_of())
+    let hex = std.enc.hex_32(hasher.finish())
+    hex[0..32].clone()
+}
+
+priv fn windows_workspace_lock_base() -> str needs { std.sys.Env } {
+    let local = std.text.trim(std.sys.Env.var("LOCALAPPDATA") ?? "")
+    if local != "" { return local }
+    std.text.trim(std.sys.Env.var("USERPROFILE") ?? "")
+}
+
+priv fn workspace_fallback_cache_root_from(
+    checkout_roots: [str],
+    access: blood.host.CacheAccess,
+    candidates: [str],
+) -> Option<str> needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    if std.os.target() is .Wasm {
+        if access is .ReadOnly { return .None }
+        fail .Unusable { path: "", reason: NO_PRIVATE_TEMP_CACHE_REASON }
+    }
+    let last_path = ""
+    let last_reason = NO_PRIVATE_TEMP_CACHE_REASON
+    for i in 0..candidates.len() {
+        let cand = candidates[i].clone()
+        check_cache_paths_outside_checkout([cand.clone()], checkout_roots, .Project)?
+        if access is .ReadOnly {
+            if !workspace_entry_exists(cand)? { continue }
+            try {
+                blood.dev.verify_private_dir(cand)?
+            } catch {
+                blood.dev.Fallback { reason } => fail .Unusable { path: cand, reason }
+            }
+            workspace_require_cache_dir(cand, [], .ReadOnly)?
+            return .Some(cand)
+        }
+        let ensured: Result<str, str> = try {
+            .Ok(blood.dev.ensure_private_dir(cand)?)
+        } catch {
+            blood.dev.Fallback { reason } => .Err(reason)
+        }
+        match ensured {
+            .Ok(_) => {
+                workspace_require_cache_dir(cand, [], .ReadWrite)?
+                return .Some(cand)
+            }
+            .Err(reason) => {
+                last_path = cand
+                last_reason = reason
+            }
+        }
+    }
+    if access is .ReadOnly { return .None }
+    fail .Unusable { path: last_path, reason: last_reason }
+}
+
+@derive(Copy)
+priv enum FallbackProbe {
+    None
+    PreferExisting
+}
+
+priv struct SelectedCacheRoot {
+    priv path: str
+    priv scope: CheckoutScope
+    priv fallback_probe: FallbackProbe = .None
+}
+
+priv fn workspace_override_dir(
+    raw: str,
+    checkout_roots: [str],
+    access: blood.host.CacheAccess,
+) -> str needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    let .Some(clean) = blood.host.cache_override_dir(std.path.host_flavor(), raw) else {
+        fail .Unusable { path: raw.clone(), reason: blood.host.INVALID_CACHE_PATH_REASON }
+    }
+    check_cache_paths_outside_checkout([clean.clone()], checkout_roots, .GitWorktree)?
+    workspace_require_cache_dir(clean, [], access)?
+    clean
+}
+
+priv fn select_workspace_cache_root_in(
+    checkout_roots: [str],
+    access: blood.host.CacheAccess,
+    cache_root: Option<str>,
+    env: blood.host.CacheEnv,
+    fallback_candidates: () -> Vec<str>,
+) -> Option<SelectedCacheRoot> needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    if cache_root is .Some(raw) {
+        let clean = workspace_override_dir(raw, checkout_roots, access)?
+        return .Some(SelectedCacheRoot { path: clean, scope: .GitWorktree })
+    }
+    match env.select() {
+        .Selected { variable, path } => {
+            let is_override = variable == "BLOOD_CACHE_DIR"
+            let scope: CheckoutScope = if is_override { .GitWorktree } else { .Project }
+            check_cache_paths_outside_checkout([path.clone()], checkout_roots, scope)?
+            if check_cache_dir(path, [], access) is .Some(rejection) {
+                if is_override { fail workspace_unusable(rejection) }
+                let cands = fallback_candidates()
+                let .Some(dir) = workspace_fallback_cache_root_from(checkout_roots, access, cands.view_of())? else {
+                    return .None
+                }
+                if access is .ReadWrite {
+                    warn_cache_dir_fallback(rejection.path, rejection.reason, dir)
+                }
+                return .Some(SelectedCacheRoot { path: dir, scope: .Project })
+            }
+            let fallback_probe: FallbackProbe = if !is_override
+                && access is .ReadOnly
+                && check_cache_dir(path, [], .ReadWrite) is .Some {
+                .PreferExisting
+            } else {
+                .None
+            }
+            .Some(SelectedCacheRoot { path, scope, fallback_probe })
+        }
+        .Invalid { variable } => {
+            if variable == "BLOOD_CACHE_DIR" {
+                fail .Unusable { path: env.cache_dir.clone(), reason: blood.host.INVALID_CACHE_PATH_REASON }
+            }
+            let cands = fallback_candidates()
+            let .Some(dir) = workspace_fallback_cache_root_from(checkout_roots, access, cands.view_of())? else {
+                return .None
+            }
+            if access is .ReadWrite {
+                warn_cache_var_fallback(variable, blood.host.INVALID_CACHE_PATH_REASON, dir)
+            }
+            .Some(SelectedCacheRoot { path: dir, scope: .Project })
+        }
+        .Absent => {
+            let cands = fallback_candidates()
+            let .Some(dir) = workspace_fallback_cache_root_from(checkout_roots, access, cands.view_of())? else {
+                return .None
+            }
+            .Some(SelectedCacheRoot { path: dir, scope: .Project })
+        }
+    }
+}
+
+priv fn statx_birth_outcome(
+    path: str,
+    res: Result<(), std.os.Errno>,
+    stx: std.os.StatxBuf,
+) -> Option<WorkspaceOriginBirth> fails { WorkspaceStore.Error } {
+    match res {
+        .Ok(_) => if (stx.mask & std.os.STATX_BTIME) != 0 {
+            .Some(WorkspaceOriginBirth { sec: stx.btime_sec, nsec: stx.btime_nsec })
+        } else {
+            .None
+        }
+        .Err(std.os.Errno { code }) => if code == std.os.ENOSYS || code == std.os.ENOTSUP || code == std.os.EINVAL {
+            .None
+        } else {
+            fail workspace_io_error(path, code)
+        }
+    }
+}
+
+priv fn read_workspace_birth(
+    phys_root: str,
+    st: std.sys.CStat,
+) -> Option<WorkspaceOriginBirth> needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    if std.os.target() is .MacOs {
+        return match std.sys.stat_birth(st) {
+            .Some(ts) => if ts.nsec >= 0 {
+                .Some(WorkspaceOriginBirth { sec: ts.sec, nsec: ts.nsec.to_u32() })
+            } else {
+                .None
+            }
+            .None => .None
+        }
+    }
+    if std.os.linux() {
+        let opened = try std.os.DirFd.open_dir_nofollow(phys_root)
+        let dir = match move opened {
+            .Ok(v) => v
+            .Err(std.os.Errno { code }) => fail workspace_io_error(phys_root, code)
+        }
+        defer std.os.DirFd.close_quiet(move dir)
+        let stx = std.os.zero_statx()
+        let res = try dir.statx_self(std.os.STATX_BTIME, mut stx)
+        return statx_birth_outcome(phys_root, res, stx)?
+    }
+    .None
+}
+
+priv fn current_workspace_origin(
+    phys_root: str,
+    slot: Option<str>,
+) -> WorkspaceOrigin needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    let st = try {
+        std.os.lstat(phys_root)?
+    } catch {
+        std.os.Errno { code } => fail workspace_io_error(phys_root, code)
+    }
+    let meta = std.sys.stat_meta(st)
+    if !(meta.kind is .Dir) {
+        fail .Unusable { path: phys_root.clone(), reason: "is not a directory" }
+    }
+    let file_id: Option<WorkspaceOriginFileId> = match meta.file_id() {
+        .Some(fid) => .Some(WorkspaceOriginFileId { dev: fid.dev, low: fid.low, high: fid.high })
+        .None => .None
+    }
+    let birth = read_workspace_birth(phys_root, st)?
+    WorkspaceOrigin {
+        version: WORKSPACE_ORIGIN_VERSION,
+        kind: WORKSPACE_KIND_PROJECT,
+        slot: slot.clone(),
+        physical_path: phys_root.clone(),
+        file_id,
+        birth,
+    }
+}
+
+priv fn read_workspace_origin_fd(
+    fd: std.os.Fd,
+    origin_path: str,
+) -> Option<WorkspaceOrigin> needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    let st = try {
+        fd.fstat()?
+    } catch {
+        std.os.Errno { code } => fail workspace_io_error(origin_path, code)
+    }
+    let meta = std.sys.stat_meta(st)
+    if !(meta.kind is .File) || meta.len > WORKSPACE_ORIGIN_MAX_BYTES { return .None }
+    let is_posix = !(std.os.target() is .Windows) && !(std.os.target() is .Wasm)
+    if is_posix {
+        if std.sys.stat_uid(st) != dir_cache_euid() { return .None }
+        if (std.sys.stat_mode(st) & blood.dev.GROUP_OTHER_WRITE_MASK) != 0 { return .None }
+    }
+    let out = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(WORKSPACE_ORIGIN_READ_CHUNK)
+    chunk.resize(WORKSPACE_ORIGIN_READ_CHUNK, 0)
+    loop {
+        let dst = chunk.slice_mut(0, WORKSPACE_ORIGIN_READ_CHUNK)
+        let n = try {
+            std.os.read(fd, mut dst)?
+        } catch {
+            std.os.Errno { code } => fail workspace_io_error(origin_path, code)
+        }
+        if n == 0 { break }
+        if out.len() + n > WORKSPACE_ORIGIN_MAX_BYTES { return .None }
+        out.push_bytes(chunk.view_of()[0..n])
+    }
+    let .Ok(text) = (try out.to_str_range(0, out.len())) else { return .None }
+    (try std.json.decode<WorkspaceOrigin>(text)).ok()
+}
+
+priv fn read_workspace_origin(
+    origin_path: str,
+) -> Option<WorkspaceOrigin> needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let opened = try std.os.open(origin_path, flags, 0)
+    let fd = match move opened {
+        .Ok(v) => v
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ENOENT || code == std.os.ELOOP { return .None }
+            fail workspace_io_error(origin_path, code)
+        }
+    }
+    defer std.os.close_quiet(move fd)
+    read_workspace_origin_fd(fd, origin_path)?
+}
+
+priv fn read_workspace_origin_at(
+    slot_fd: std.os.Fd,
+    origin_path: str,
+) -> Option<WorkspaceOrigin> needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let opened = try std.os.openat(slot_fd, WORKSPACE_ORIGIN_LEAF, flags, 0)
+    let fd = match move opened {
+        .Ok(v) => v
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ENOENT || code == std.os.ELOOP { return .None }
+            fail workspace_io_error(origin_path, code)
+        }
+    }
+    defer std.os.close_quiet(move fd)
+    read_workspace_origin_fd(fd, origin_path)?
+}
+
+priv fn workspace_origin_matches(stored: WorkspaceOrigin, current: WorkspaceOrigin) -> bool {
+    if stored.version != WORKSPACE_ORIGIN_VERSION || stored.kind != current.kind { return false }
+    if stored.slot != current.slot || stored.physical_path != current.physical_path { return false }
+    match (stored.birth, current.birth) {
+        (.Some(sb), .Some(cb)) => match (stored.file_id, current.file_id) {
+            (.Some(sf), .Some(cf)) => sf.low == cf.low && sf.high == cf.high && sb == cb
+            _ => false
+        }
+        (.None, .None) => match (stored.file_id, current.file_id) {
+            (.Some(sf), .Some(cf)) => sf == cf
+            _ => false
+        }
+        _ => false
+    }
+}
+
+priv const WORKSPACE_ORIGIN_MAX_PARENT_HOPS: u64 = 256
+
+priv fn workspace_origin_path_usable(path: str, flavor: std.path.PathFlavor) -> bool {
+    if path == "" || std.path.OsPath.from_str(path).has_nul() { return false }
+    if !cache_path_is_abs(flavor, path) { return false }
+    if flavor is .Windows && (std.path.parse_win_prefix(path).kind is .Device) {
+        return false
+    }
+    true
+}
+
+priv fn workspace_ancestor_matches_dev(
+    path: str,
+    flavor: std.path.PathFlavor,
+    expected_dev: u64,
+) -> bool needs { std.os.Libc } {
+    let cur = path.clone()
+    let hops: u64 = 0
+    while hops < WORKSPACE_ORIGIN_MAX_PARENT_HOPS {
+        let op = std.path.OsPath.from_str(cur)
+        let .Some(pb) = op.parent_in(flavor) else { return false }
+        if pb.len() == 0 { return false }
+        let .Ok(next) = (try std.path.OsPath.from_bytes(pb).to_str()) else { return false }
+        if next == cur { return false }
+        match (try std.os.lstat(next)) {
+            .Ok(ast) => {
+                let ameta = std.sys.stat_meta(ast)
+                if ameta.kind is .Symlink { return false }
+                return ameta.file_id() is .Some(af) && af.dev == expected_dev
+            }
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.ENOENT && code != std.os.ENOTDIR { return false }
+                cur = next
+            }
+        }
+        hops += 1
+    }
+    false
+}
+
+priv fn workspace_origin_replaced_on_same_dev(
+    stored: WorkspaceOrigin,
+    current: WorkspaceOrigin,
+) -> bool {
+    let .Some(sf) = stored.file_id else { return false }
+    let .Some(cf) = current.file_id else { return false }
+    if sf.dev == 0 || sf.dev != cf.dev { return false }
+    if sf.low != cf.low || sf.high != cf.high { return true }
+    stored.birth is .Some(sb) && current.birth is .Some(cb) && sb != cb
+}
+
+/// Inspects `origin` inside an already-open `v1/ws/<key>` directory descriptor without following
+/// symlinks and classifies whether the recorded checkout root is still live, proven deleted on the
+/// same mounted volume, or unknown.
+pub fn WorkspaceStore.probe_origin_at(
+    slot_dir: std.os.DirFd,
+) -> WorkspaceStore.OriginStatus needs { std.os.Libc } {
+    if std.os.target() is .Wasm { return .Unknown }
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let leaf = std.bytes.of_str(WORKSPACE_ORIGIN_LEAF)
+    let opened = try slot_dir.open_at_bytes(leaf.view_of(), flags, 0)
+    let fd = match move opened {
+        .Ok(v) => v
+        .Err(_) => return .Unknown
+    }
+    defer std.os.close_quiet(move fd)
+    let .Ok(.Some(stored)) = (try read_workspace_origin_fd(fd, WORKSPACE_ORIGIN_LEAF)) else {
+        return .Unknown
+    }
+    if stored.version != WORKSPACE_ORIGIN_VERSION || stored.kind != WORKSPACE_KIND_PROJECT {
+        return .Unknown
+    }
+    let flavor = std.path.host_flavor()
+    if !workspace_origin_path_usable(stored.physical_path, flavor) { return .Unknown }
+    match (try std.os.lstat(stored.physical_path)) {
+        .Ok(st) => {
+            let meta = std.sys.stat_meta(st)
+            if !(meta.kind is .Dir) {
+                let same_dev = stored.file_id is .Some(sf) && sf.dev != 0
+                    && meta.file_id() is .Some(cf) && cf.dev == sf.dev
+                return if same_dev { .Deleted } else { .Unknown }
+            }
+            let .Ok(current) = (try current_workspace_origin(stored.physical_path, stored.slot)) else {
+                return .Unknown
+            }
+            if workspace_origin_matches(stored, current) { return .Live }
+            if workspace_origin_replaced_on_same_dev(stored, current) { .Deleted } else { .Unknown }
+        }
+        .Err(std.os.Errno { code }) => {
+            if code != std.os.ENOENT && code != std.os.ENOTDIR { return .Unknown }
+            let .Some(sf) = stored.file_id else { return .Unknown }
+            if sf.dev == 0 { return .Unknown }
+            if workspace_ancestor_matches_dev(stored.physical_path, flavor, sf.dev) {
+                .Deleted
+            } else {
+                .Unknown
+            }
+        }
+    }
+}
+
+priv fn write_workspace_origin(
+    origin_path: str,
+    origin: WorkspaceOrigin,
+) needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    let encoded = "${std.json.encode(origin)}\n"
+    let raw = std.bytes.of_str(encoded)
+    try {
+        std.os.replace_file_bytes_with_mode(origin_path, raw.view_of(), .RenameOnly, 0o600)?
+    } catch {
+        std.os.Errno { code } => fail workspace_io_error(origin_path, code)
+    }
+}
+
+/// Open or create `lock_path` (no-follow), verify it is a regular file with a stable `file_id`,
+/// take its exclusive file lock, and re-verify after locking that the locked descriptor is
+/// still the entry at `lock_path` (both sides must report matching `file_id` values). On POSIX,
+/// also verifies the locked file is owned by the current effective UID and is not writable by
+/// group or others (`SystemFs.open` creates with mode `0644`). Permanent failures fail immediately
+/// with their cause; an unlinked, replaced, or non-delete-pending entry closes its descriptor and
+/// retries up to 4 attempts, while a Windows delete-pending transition uses a bounded 12-attempt
+/// budget with backoff between Denied reopens.
+priv fn acquire_lock_file(lock_path: str) -> Result<std.os.Fd, str> needs { std.os.Libc } {
+    let fd = match (provide { std.sys.SystemFs } { acquire_lock_file_in(lock_path) }) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(msg)
+    }
+    if !(std.os.target() is .Windows) && !(std.os.target() is .Wasm) {
+        let st = match (try fd.fstat()) {
+            .Ok(v) => v
+            .Err(std.os.Errno { code }) => {
+                std.os.close_quiet(move fd)
+                return .Err("failed to inspect lock '$lock_path' (errno $code)")
+            }
+        }
+        if check_posix_lock_file_stat(st, lock_path) is .Some(reason) {
+            std.os.close_quiet(move fd)
+            return .Err(reason)
+        }
+    }
+    .Ok(move fd)
+}
+
+priv const LOCK_FILE_ATTEMPTS: u64 = 4
+priv const LOCK_FILE_DELETE_PENDING_ATTEMPTS: u64 = 12
+priv const LOCK_FILE_BACKOFF_MS: [u64; 5] = [1, 2, 4, 8, 16]
+priv const LOCK_FILE_BACKOFF_MAX_MS: u64 = 25
+
+/// Bounded backoff for a Windows delete-pending lock reopen: 1, 2, 4, 8, 16, then 25 ms.
+priv fn lock_file_delete_pending_backoff_ms(retry: u64) -> u64 {
+    if retry < LOCK_FILE_BACKOFF_MS.len() { LOCK_FILE_BACKOFF_MS[retry] } else { LOCK_FILE_BACKOFF_MAX_MS }
+}
+
+/// Backing implementation of [[acquire_lock_file]] over the active `std.sys.Fs` so tests can
+/// inject deterministic post-lock race outcomes.
+priv fn acquire_lock_file_in(lock_path: str) -> Result<std.os.Fd, str> needs { std.sys.Fs } {
+    acquire_lock_file_in_mode(
+        lock_path,
+        std.os.target() is .Windows,
+        { ms => provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) } },
+    )
+}
+
+/// Kernel of [[acquire_lock_file_in]] with an explicit Windows delete-pending retry switch and
+/// sleep hook so POSIX fast-fail, cleared-transition, and backoff behavior stay deterministic.
+priv fn acquire_lock_file_in_mode(
+    lock_path: str,
+    retry_denied_on_delete_pending: bool,
+    sleep_ms: u64 -> (),
+) -> Result<std.os.Fd, str> needs { std.sys.Fs } {
+    let attempt: u64 = 0
+    let max_attempts: u64 = LOCK_FILE_ATTEMPTS
+    let delete_pending_retries: u64 = 0
+    let saw_delete_pending = false
+    while attempt < max_attempts {
+        attempt += 1
+        let open_res: Result<std.os.Fd, std.sys.IoKind> = try {
+            .Ok(std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind)
+        }
+        let fd = match open_res {
+            .Ok(fd) => fd
+            .Err(kind) => {
+                // Windows delete-pending leaves CreateFileW failing ERROR_ACCESS_DENIED
+                // (IoKind.Denied) while another waiter holds the old handle. Retry only on
+                // Windows after a post-lock lst.file_id() None transition, with bounded backoff
+                // across the handle-close window; permanent ACL denials still fail fast.
+                if retry_denied_on_delete_pending && saw_delete_pending && kind is .Denied && attempt < max_attempts {
+                    let delay_ms = lock_file_delete_pending_backoff_ms(delete_pending_retries)
+                    delete_pending_retries += 1
+                    sleep_ms(delay_ms)
+                    continue
+                }
+                return .Err("failed to open lock '$lock_path': $kind")
+            }
+        }
+        saw_delete_pending = false
+        let st_res: Result<std.sys.Stat, std.sys.IoKind> = try {
+            .Ok(std.sys.Fs.stat_fd(fd)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind)
+        }
+        let st = match st_res {
+            .Ok(st) => st
+            .Err(kind) => {
+                std.sys.Fs.close_quiet(move fd)
+                return .Err("failed to inspect lock '$lock_path': $kind")
+            }
+        }
+        if !(st.kind is .File) {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err("lock '$lock_path' is not a regular file (${st.kind})")
+        }
+        let fd_id = match st.file_id() {
+            .Some(id) => id
+            .None => {
+                std.sys.Fs.close_quiet(move fd)
+                return .Err("lock '$lock_path' has no file id")
+            }
+        }
+        let lock_res: Result<(), std.sys.IoKind> = try {
+            std.sys.Fs.lock(fd, .Exclusive)?
+            .Ok(())
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind)
+        }
+        match lock_res {
+            .Ok(_) => {}
+            .Err(kind) => {
+                std.sys.Fs.close_quiet(move fd)
+                return .Err("failed to lock '$lock_path': $kind")
+            }
+        }
+        let lst_res: Result<std.sys.Stat, std.sys.IoKind> = try {
+            .Ok(std.sys.Fs.lstat(lock_path)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind)
+        }
+        let lst = match lst_res {
+            .Ok(lst) => lst
+            .Err(kind) => {
+                std.sys.Fs.close_quiet(move fd)
+                if kind is .NotFound { continue }
+                return .Err("failed to inspect lock '$lock_path': $kind")
+            }
+        }
+        if !(lst.kind is .File) {
+            std.sys.Fs.close_quiet(move fd)
+            continue
+        }
+        let lst_id = match lst.file_id() {
+            .Some(id) => id
+            .None => {
+                // Windows FindFirstFileW fallback on a delete-pending entry has no file id; close
+                // to finalize the deletion and retry instead of failing permanently.
+                saw_delete_pending = true
+                if retry_denied_on_delete_pending && max_attempts < LOCK_FILE_DELETE_PENDING_ATTEMPTS {
+                    max_attempts = LOCK_FILE_DELETE_PENDING_ATTEMPTS
+                }
+                std.sys.Fs.close_quiet(move fd)
+                continue
+            }
+        }
+        if lst_id == fd_id { return .Ok(move fd) }
+        std.sys.Fs.close_quiet(move fd)
+    }
+    .Err("failed to acquire lock '$lock_path' after $attempt attempts")
+}
+
+priv fn check_posix_lock_file_stat(st: std.sys.CStat, lock_path: str) -> Option<str> needs { std.os.Libc } {
+    if std.sys.stat_uid(st) != dir_cache_euid() {
+        return .Some("lock '$lock_path' is owned by another user")
+    }
+    if (std.sys.stat_mode(st) & blood.dev.GROUP_OTHER_WRITE_MASK) != 0 {
+        return .Some("lock '$lock_path' is writable by group or others")
+    }
+    .None
+}
+
+priv fn workspace_lease_open_flags(access: blood.host.CacheAccess) -> (i32, u32) {
+    match access {
+        .ReadOnly => (std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0u32)
+        .ReadWrite => (std.os.O_RDWR | std.os.O_CREAT | std.os.O_NONBLOCK | std.os.o_nofollow(), 0o600u32)
+    }
+}
+
+priv fn lock_workspace_lease_fd(
+    move fd: std.os.Fd,
+    lease_path: str,
+) -> (WorkspaceStore.Lease, std.sys.FileId) needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    let st = match (try fd.fstat()) {
+        .Ok(v) => v
+        .Err(std.os.Errno { code }) => {
+            std.os.close_quiet(move fd)
+            fail workspace_io_error(lease_path, code)
+        }
+    }
+    let meta = std.sys.stat_meta(st)
+    if !(meta.kind is .File) {
+        std.os.close_quiet(move fd)
+        fail .Unusable { path: lease_path.clone(), reason: "lock is not a regular file" }
+    }
+    if !(std.os.target() is .Windows) && !(std.os.target() is .Wasm) {
+        if check_posix_lock_file_stat(st, lease_path) is .Some(reason) {
+            std.os.close_quiet(move fd)
+            fail .Unusable { path: lease_path.clone(), reason }
+        }
+    }
+    let .Some(file_id) = meta.file_id() else {
+        std.os.close_quiet(move fd)
+        fail .Unusable { path: lease_path.clone(), reason: "lock has no file id" }
+    }
+    match (try std.os.flock(fd, .Shared)) {
+        .Ok(_) => (WorkspaceStore.Lease { raw: std.os.into_raw(move fd) }, file_id)
+        .Err(std.os.Errno { code }) => {
+            std.os.close_quiet(move fd)
+            fail workspace_io_error(lease_path, code)
+        }
+    }
+}
+
+priv fn workspace_lease_open_err(lease_path: str, code: i32) -> WorkspaceStore.Error {
+    if code == std.os.ELOOP || code == std.os.ENOTDIR {
+        .Unusable { path: lease_path.clone(), reason: cache_dir_errno_reason(code) }
+    } else if code == std.os.EISDIR {
+        .Unusable { path: lease_path.clone(), reason: "lock is not a regular file" }
+    } else {
+        workspace_io_error(lease_path, code)
+    }
+}
+
+priv fn acquire_workspace_lease_at(
+    fmt_fd: std.os.Fd,
+    lease_path: str,
+    access: blood.host.CacheAccess,
+) -> (Option<WorkspaceStore.Lease>, Option<std.sys.FileId>) needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    let (flags, mode) = workspace_lease_open_flags(access)
+    let opened = try std.os.openat(fmt_fd, PRUNE_LOCK_LEAF, flags, mode)
+    let fd = match move opened {
+        .Ok(v) => v
+        .Err(std.os.Errno { code }) => {
+            if access is .ReadOnly && code == std.os.ENOENT { return (.None, .None) }
+            fail workspace_lease_open_err(lease_path, code)
+        }
+    }
+    let (lease, file_id) = lock_workspace_lease_fd(move fd, lease_path)?
+    (.Some(move lease), .Some(file_id))
+}
+
+priv fn acquire_workspace_lease_path(
+    lease_path: str,
+    access: blood.host.CacheAccess,
+) -> (Option<WorkspaceStore.Lease>, Option<std.sys.FileId>) needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    if std.os.target() is .Wasm { return (.None, .None) }
+    let (flags, mode) = workspace_lease_open_flags(access)
+    let opened = try std.os.open(lease_path, flags, mode)
+    let fd = match move opened {
+        .Ok(v) => v
+        .Err(std.os.Errno { code }) => {
+            if access is .ReadOnly && code == std.os.ENOENT { return (.None, .None) }
+            fail workspace_lease_open_err(lease_path, code)
+        }
+    }
+    let (lease, file_id) = lock_workspace_lease_fd(move fd, lease_path)?
+    (.Some(move lease), .Some(file_id))
+}
+
+priv fn workspace_path_id_matches(
+    path: str,
+    want: std.sys.FileId,
+) -> bool needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    workspace_lstat_file_id(path)? is .Some(id) && id == want
+}
+
+/// Opens (creating with mode `0600` on POSIX) and shared-locks `<store_dir>/.prune.lock` while the
+/// caller still holds `v1/locks/<key>.lock`, so no gap exists before the slot lock is dropped.
+priv fn acquire_workspace_lease_rw(
+    flavor: std.path.PathFlavor,
+    store_dir: str,
+) -> Option<WorkspaceStore.Lease> needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    if std.os.target() is .Wasm { return .None }
+    let lease_path = std.path.join_in(flavor, store_dir, PRUNE_LOCK_LEAF)
+    let is_posix = !(std.os.target() is .Windows)
+    let (lease, lease_id) = if is_posix {
+        let dir_flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_directory() | std.os.o_nofollow()
+        let opened_fmt = try std.os.open(store_dir, dir_flags, 0)
+        let fmt_fd = match move opened_fmt {
+            .Ok(v) => v
+            .Err(std.os.Errno { code }) => fail workspace_lease_open_err(store_dir, code)
+        }
+        defer std.os.close_quiet(move fmt_fd)
+        let fmt_st = try { fmt_fd.fstat()? } catch {
+            std.os.Errno { code } => fail workspace_io_error(store_dir, code)
+        }
+        workspace_check_posix_dir_stat(fmt_st, store_dir, dir_cache_euid())?
+        acquire_workspace_lease_at(fmt_fd, lease_path, .ReadWrite)?
+    } else {
+        acquire_workspace_lease_path(lease_path, .ReadWrite)?
+    }
+    errdefer release_workspace_lease(std.mem.replace<Option<WorkspaceStore.Lease>>(mut lease, .None))
+    let .Some(want_id) = lease_id else {
+        fail .Unusable { path: lease_path, reason: "lock has no file id" }
+    }
+    if !workspace_path_id_matches(lease_path, want_id)? {
+        fail .Unusable { path: lease_path, reason: "lock file changed while acquiring shared lease" }
+    }
+    std.mem.replace<Option<WorkspaceStore.Lease>>(mut lease, .None)
+}
+
+priv fn workspace_readonly_still_current(
+    slot_dir: str,
+    slot_id: std.sys.FileId,
+    store_dir: str,
+    fmt_id: std.sys.FileId,
+    lease_path: str,
+    lease_id: Option<std.sys.FileId>,
+) -> bool needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    if !workspace_path_id_matches(slot_dir, slot_id)? { return false }
+    if !workspace_path_id_matches(store_dir, fmt_id)? { return false }
+    // `lease_id` is `.None` strictly when no lease was opened (`.Unleased`, `ENOENT`, or Wasm).
+    match lease_id {
+        .Some(want) => workspace_path_id_matches(lease_path, want)?
+        .None => true
+    }
+}
+
+priv fn acquire_workspace_lock(lock_path: str) -> std.os.Fd needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    match acquire_lock_file(lock_path) {
+        .Ok(fd) => fd
+        .Err(reason) => fail .Unusable { path: lock_path.clone(), reason }
+    }
+}
+
+priv fn workspace_entry_exists(path: str) -> bool needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    let st = std.sys.zero_stat()
+    let code = std.os.lstat_code(path, mut st)
+    if code == 0 { return true }
+    if code == std.os.ENOENT { return false }
+    fail workspace_io_error(path, code)
+}
+
+priv fn workspace_lstat_file_id(path: str) -> Option<std.sys.FileId> needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    let st = std.sys.zero_stat()
+    let code = std.os.lstat_code(path, mut st)
+    if code == std.os.ENOENT { return .None }
+    if code != 0 { fail workspace_io_error(path, code) }
+    std.sys.stat_meta(st).file_id()
+}
+
+priv fn workspace_check_posix_dir_stat(st: std.sys.CStat, path: str, uid: u32) fails { WorkspaceStore.Error } {
+    if check_cache_dir_cstat(st, path, uid) is .Some(rejection) {
+        fail workspace_unusable(rejection)
+    }
+}
+
+priv struct WorkspaceSlotPaths {
+    priv cache_root: str
+    priv ws_dir: str
+    priv key: str
+    priv slot_dir: str
+    priv format_seg: str
+    priv store_dir: str
+    priv origin_path: str
+}
+
+priv fn WorkspaceSlotPaths.for_root(flavor: std.path.PathFlavor, cache_root: str, key: str) -> WorkspaceSlotPaths {
+    let format_seg = "f${blood_core.CACHE_FORMAT}"
+    let ws_dir = join_subdirs(flavor, cache_root, WORKSPACE_WS_SUBDIRS)
+    let slot_dir = std.path.join_in(flavor, ws_dir, key)
+    let store_dir = std.path.join_in(flavor, slot_dir, format_seg)
+    let origin_path = std.path.join_in(flavor, slot_dir, WORKSPACE_ORIGIN_LEAF)
+    WorkspaceSlotPaths {
+        cache_root: cache_root.clone(),
+        ws_dir,
+        key: key.clone(),
+        slot_dir,
+        format_seg,
+        store_dir,
+        origin_path,
+    }
+}
+
+priv fn probe_workspace_store_readonly(
+    flavor: std.path.PathFlavor,
+    checkout_roots: [str],
+    scope: CheckoutScope,
+    paths: WorkspaceSlotPaths,
+    current: WorkspaceOrigin,
+    lease_mode: WorkspaceLeaseMode,
+) -> (WorkspaceStore, Option<WorkspaceStore.Lease>) needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    check_cache_paths_outside_checkout(
+        [paths.cache_root.clone(), paths.ws_dir.clone(), paths.slot_dir.clone(), paths.store_dir.clone()],
+        checkout_roots,
+        scope,
+    )?
+    let store_subdirs: Vec<str> = [WORKSPACE_WS_SUBDIRS[0].clone(), WORKSPACE_WS_SUBDIRS[1].clone(), paths.key.clone(), paths.format_seg.clone()]
+    workspace_require_cache_dir(paths.cache_root, store_subdirs.view_of(), .ReadOnly)?
+    resolve_workspace_store_readonly(flavor, paths, current, lease_mode)?
+}
+
+priv fn resolve_workspace_store_readonly(
+    flavor: std.path.PathFlavor,
+    paths: WorkspaceSlotPaths,
+    current: WorkspaceOrigin,
+    lease_mode: WorkspaceLeaseMode,
+) -> (WorkspaceStore, Option<WorkspaceStore.Lease>) needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    let key = paths.key
+    let slot_dir = paths.slot_dir
+    let format_seg = paths.format_seg
+    let store_dir = paths.store_dir
+    let origin_path = paths.origin_path
+    let lease_path = std.path.join_in(flavor, store_dir, PRUNE_LOCK_LEAF)
+    let is_posix = !(std.os.target() is .Windows) && !(std.os.target() is .Wasm)
+    if is_posix {
+        let dir_flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_directory() | std.os.o_nofollow()
+        let opened_slot = try std.os.open(slot_dir, dir_flags, 0)
+        let slot_fd = match move opened_slot {
+            .Ok(v) => v
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.ENOENT { return (WorkspaceStore { key: key.clone(), store_dir: "", state: .Absent }, .None) }
+                if code == std.os.ENOTDIR || code == std.os.ELOOP {
+                    fail .Unusable { path: slot_dir.clone(), reason: cache_dir_errno_reason(code) }
+                }
+                fail workspace_io_error(slot_dir, code)
+            }
+        }
+        defer std.os.close_quiet(move slot_fd)
+        let slot_st = try {
+            slot_fd.fstat()?
+        } catch {
+            std.os.Errno { code } => fail workspace_io_error(slot_dir, code)
+        }
+        let uid = dir_cache_euid()
+        workspace_check_posix_dir_stat(slot_st, slot_dir, uid)?
+        let .Some(slot_id) = std.sys.stat_meta(slot_st).file_id() else {
+            return (WorkspaceStore { key: key.clone(), store_dir: "", state: .Absent }, .None)
+        }
+        let .Some(stored) = read_workspace_origin_at(slot_fd, origin_path)? else {
+            return (WorkspaceStore { key: key.clone(), store_dir: "", state: .Absent }, .None)
+        }
+        if !workspace_origin_matches(stored, current) {
+            return (WorkspaceStore { key: key.clone(), store_dir: "", state: .Absent }, .None)
+        }
+        let opened_fmt = try std.os.openat(slot_fd, format_seg, dir_flags, 0)
+        let fmt_fd = match move opened_fmt {
+            .Ok(v) => v
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.ENOENT { return (WorkspaceStore { key: key.clone(), store_dir: "", state: .Absent }, .None) }
+                if code == std.os.ENOTDIR || code == std.os.ELOOP {
+                    fail .Unusable { path: store_dir.clone(), reason: cache_dir_errno_reason(code) }
+                }
+                fail workspace_io_error(store_dir, code)
+            }
+        }
+        defer std.os.close_quiet(move fmt_fd)
+        let fmt_st = try {
+            fmt_fd.fstat()?
+        } catch {
+            std.os.Errno { code } => fail workspace_io_error(store_dir, code)
+        }
+        workspace_check_posix_dir_stat(fmt_st, store_dir, uid)?
+        let .Some(fmt_id) = std.sys.stat_meta(fmt_st).file_id() else {
+            return (WorkspaceStore { key: key.clone(), store_dir: "", state: .Absent }, .None)
+        }
+        let (lease, lease_id): (Option<WorkspaceStore.Lease>, Option<std.sys.FileId>) = match lease_mode {
+            .Unleased => (.None, .None)
+            .Shared => acquire_workspace_lease_at(fmt_fd, lease_path, .ReadOnly)?
+        }
+        errdefer release_workspace_lease(std.mem.replace<Option<WorkspaceStore.Lease>>(mut lease, .None))
+        if workspace_readonly_still_current(slot_dir, slot_id, store_dir, fmt_id, lease_path, lease_id)? {
+            let held = std.mem.replace<Option<WorkspaceStore.Lease>>(mut lease, .None)
+            return (WorkspaceStore { key: key.clone(), store_dir: store_dir.clone(), state: .Existing }, move held)
+        }
+        release_workspace_lease(std.mem.replace<Option<WorkspaceStore.Lease>>(mut lease, .None))
+        return (WorkspaceStore { key: key.clone(), store_dir: "", state: .Absent }, .None)
+    }
+    let .Some(slot_id) = workspace_lstat_file_id(slot_dir)? else {
+        return (WorkspaceStore { key: key.clone(), store_dir: "", state: .Absent }, .None)
+    }
+    let .Some(stored) = read_workspace_origin(origin_path)? else {
+        return (WorkspaceStore { key: key.clone(), store_dir: "", state: .Absent }, .None)
+    }
+    if !workspace_origin_matches(stored, current) {
+        return (WorkspaceStore { key: key.clone(), store_dir: "", state: .Absent }, .None)
+    }
+    let .Some(fmt_id) = workspace_lstat_file_id(store_dir)? else {
+        return (WorkspaceStore { key: key.clone(), store_dir: "", state: .Absent }, .None)
+    }
+    let (lease, lease_id): (Option<WorkspaceStore.Lease>, Option<std.sys.FileId>) = match lease_mode {
+        .Unleased => (.None, .None)
+        .Shared => acquire_workspace_lease_path(lease_path, .ReadOnly)?
+    }
+    errdefer release_workspace_lease(std.mem.replace<Option<WorkspaceStore.Lease>>(mut lease, .None))
+    if workspace_readonly_still_current(slot_dir, slot_id, store_dir, fmt_id, lease_path, lease_id)? {
+        let held = std.mem.replace<Option<WorkspaceStore.Lease>>(mut lease, .None)
+        return (WorkspaceStore { key: key.clone(), store_dir: store_dir.clone(), state: .Existing }, move held)
+    }
+    release_workspace_lease(std.mem.replace<Option<WorkspaceStore.Lease>>(mut lease, .None))
+    (WorkspaceStore { key: key.clone(), store_dir: "", state: .Absent }, .None)
+}
+
+/// Fails with [[WorkspaceStore.Error.Unusable]] when an existing `slot_dir` equals or encloses any
+/// protected checkout in `checkout_roots`, preventing a stale-slot reset from renaming and deleting
+/// a checkout nested beneath `slot_dir`. Uses `.Project` scope so the boundary stays anchored to
+/// `slot_dir` itself rather than climbing to an enclosing git-tracked home directory.
+priv fn check_slot_excludes_checkouts(
+    slot_dir: str,
+    checkout_roots: [str],
+) needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    if (try check_cache_paths_outside_checkout(checkout_roots, [slot_dir.clone()], .Project)) is .Err(err) {
+        match err {
+            .CacheInsideCheckout { cache, .. } => fail .Unusable {
+                path: slot_dir.clone(),
+                reason: "encloses checkout ${std.text.fmt_quoted(cache)}; choose a cache directory outside the checkout",
+            }
+            other => fail other
+        }
+    }
+}
+
+priv fn reset_stale_workspace_slot(
+    flavor: std.path.PathFlavor,
+    slot_dir: str,
+    tmp_dir: str,
+    key: str,
+    checkout_roots: [str],
+) needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    check_slot_excludes_checkouts(slot_dir, checkout_roots)?
+    workspace_ensure_dir(tmp_dir)?
+    let pid = std.os.current_pid()
+    let ns = clock_now_ns()
+    let stale = std.path.join_in(flavor, tmp_dir, "$WORKSPACE_STALE_PREFIX$key-$pid-$ns")
+    try {
+        std.os.rename(slot_dir, stale)?
+    } catch {
+        std.os.Errno { code } => fail workspace_io_error(slot_dir, code)
+    }
+    // The rename already vacated the slot; removing the displaced tree is best-effort.
+    std.os.remove_all(stale) ?? ()
+}
+
+priv fn resolve_workspace_store_in(
+    root: str,
+    slot: Option<str>,
+    access: blood.host.CacheAccess,
+    cache_root: Option<str>,
+    env: blood.host.CacheEnv,
+    fallback_candidates: () -> Vec<str>,
+    boundary_root: Option<str> = .None,
+    extra_boundary: Option<str> = .None,
+) -> WorkspaceStore needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    let (store, lease) = resolve_workspace_store_leased_in(
+        root, slot, access, cache_root, env, fallback_candidates, boundary_root, extra_boundary, .Unleased,
+    )?
+    release_workspace_lease(move lease)
+    store
+}
+
+priv fn resolve_workspace_store_leased_in(
+    root: str,
+    slot: Option<str>,
+    access: blood.host.CacheAccess,
+    cache_root: Option<str>,
+    env: blood.host.CacheEnv,
+    fallback_candidates: () -> Vec<str>,
+    boundary_root: Option<str>,
+    extra_boundary: Option<str>,
+    lease_mode: WorkspaceLeaseMode,
+) -> (WorkspaceStore, Option<WorkspaceStore.Lease>) needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    if slot is .Some(name) && !blood.host.is_valid_slot_name(name) {
+        fail .InvalidSlot { name: name.clone() }
+    }
+    let phys_root = try {
+        std.os.physical_path(root)?
+    } catch {
+        std.os.Errno { code } => fail workspace_io_error(root, code)
+    }
+    let flavor = std.path.host_flavor()
+    let phys_boundary = match boundary_root {
+        .Some(b) => try {
+            std.os.physical_path(b)?
+        } catch {
+            std.os.Errno { code } => fail workspace_io_error(b, code)
+        }
+        .None => phys_root.clone()
+    }
+    if phys_boundary != phys_root
+        && !path_is_inside_boundary(flavor, host_path_style(), phys_root, phys_root, phys_boundary, host_path_file_id_follow(phys_boundary)) {
+        fail .Unusable { path: phys_boundary, reason: "containment boundary must enclose workspace root" }
+    }
+    let checkout_roots: Vec<str> = if phys_boundary == phys_root {
+        [phys_root.clone()]
+    } else {
+        [phys_boundary.clone(), phys_root.clone()]
+    }
+    if extra_boundary is .Some(eb) {
+        let phys_extra = try {
+            std.os.physical_path(eb)?
+        } catch {
+            std.os.Errno { code } => fail workspace_io_error(eb, code)
+        }
+        if !checkout_roots.contains(phys_extra) {
+            checkout_roots.push(phys_extra)
+        }
+    }
+    let current = current_workspace_origin(phys_root, slot)?
+    let key = workspace_key(phys_root, slot)
+    let .Some(selected) = select_workspace_cache_root_in(checkout_roots.view_of(), access, cache_root, env, fallback_candidates)? else {
+        return (WorkspaceStore { key, store_dir: "", state: .Absent }, .None)
+    }
+    let selected_root = selected.path
+    let slot_paths = WorkspaceSlotPaths.for_root(flavor, selected_root, key)
+    if access is .ReadOnly {
+        if selected.fallback_probe is .PreferExisting {
+            let cands = fallback_candidates()
+            if workspace_fallback_cache_root_from(checkout_roots.view_of(), .ReadOnly, cands.view_of())? is .Some(fb) {
+                let fb_paths = WorkspaceSlotPaths.for_root(flavor, fb, key)
+                let (fallback, fb_lease) = probe_workspace_store_readonly(flavor, checkout_roots.view_of(), .Project, fb_paths, current, lease_mode)?
+                if fallback.state is .Existing {
+                    return (fallback, move fb_lease)
+                }
+                release_workspace_lease(move fb_lease)
+            }
+        }
+        return probe_workspace_store_readonly(flavor, checkout_roots.view_of(), selected.scope, slot_paths, current, lease_mode)?
+    }
+
+    let ws_dir = slot_paths.ws_dir
+    let slot_dir = slot_paths.slot_dir
+    let format_seg = slot_paths.format_seg
+    let store_dir = slot_paths.store_dir
+    let origin_path = slot_paths.origin_path
+    let locks_dir = join_subdirs(flavor, selected_root, WORKSPACE_LOCKS_SUBDIRS)
+    let lock_path = std.path.join_in(flavor, locks_dir, "$key.lock")
+    let tmp_dir = join_subdirs(flavor, selected_root, WORKSPACE_TMP_SUBDIRS)
+
+    check_cache_paths_outside_checkout(
+        [selected_root.clone(), ws_dir.clone(), slot_dir.clone(), store_dir.clone(), locks_dir.clone(), tmp_dir.clone()],
+        checkout_roots.view_of(),
+        selected.scope,
+    )?
+    let store_subdirs: Vec<str> = [WORKSPACE_WS_SUBDIRS[0].clone(), WORKSPACE_WS_SUBDIRS[1].clone(), key.clone(), format_seg.clone()]
+    workspace_require_cache_dir(selected_root, store_subdirs.view_of(), .ReadWrite)?
+    workspace_require_cache_dir(selected_root, WORKSPACE_LOCKS_SUBDIRS, .ReadWrite)?
+    workspace_require_cache_dir(selected_root, WORKSPACE_TMP_SUBDIRS, .ReadWrite)?
+    if workspace_entry_exists(slot_dir)? {
+        check_slot_excludes_checkouts(slot_dir, checkout_roots.view_of())?
+    }
+    workspace_ensure_dir(locks_dir)?
+    workspace_ensure_dir(ws_dir)?
+    workspace_require_cache_dir(selected_root, WORKSPACE_LOCKS_SUBDIRS, .ReadWrite)?
+    workspace_require_cache_dir(selected_root, WORKSPACE_WS_SUBDIRS, .ReadWrite)?
+
+    let lock_fd = acquire_workspace_lock(lock_path)?
+    defer std.os.close_quiet(move lock_fd)
+    defer { let _ = try std.os.flock(lock_fd, .Unlock) }
+
+    if root != phys_root {
+        let rechecked = try {
+            std.os.physical_path(root)?
+        } catch {
+            std.os.Errno { code } => fail workspace_io_error(root, code)
+        }
+        if rechecked != phys_root {
+            fail .Unusable { path: root.clone(), reason: "checkout path changed while acquiring workspace lock" }
+        }
+    }
+    let locked_current = current_workspace_origin(phys_root, slot)?
+
+    check_cache_paths_outside_checkout(
+        [slot_dir.clone(), store_dir.clone(), tmp_dir.clone()],
+        checkout_roots.view_of(),
+        selected.scope,
+    )?
+    workspace_require_cache_dir(selected_root, store_subdirs.view_of(), .ReadWrite)?
+    workspace_require_cache_dir(selected_root, WORKSPACE_TMP_SUBDIRS, .ReadWrite)?
+
+    let state: WorkspaceStore.State = if !workspace_entry_exists(slot_dir)? {
+        workspace_ensure_dir(slot_dir)?
+        write_workspace_origin(origin_path, locked_current)?
+        workspace_ensure_dir(store_dir)?
+        .Created
+    } else if read_workspace_origin(origin_path)? is .Some(stored) && workspace_origin_matches(stored, locked_current) {
+        // Refresh `file_id` (for example a changed `dev` after reboot when `birth` matched) so
+        // later mount-device checks see the current volume identifier.
+        if stored.file_id != locked_current.file_id {
+            write_workspace_origin(origin_path, locked_current)?
+        }
+        if workspace_entry_exists(store_dir)? {
+            .Existing
+        } else {
+            workspace_ensure_dir(store_dir)?
+            .Created
+        }
+    } else {
+        reset_stale_workspace_slot(flavor, slot_dir, tmp_dir, key, checkout_roots.view_of())?
+        workspace_ensure_dir(slot_dir)?
+        write_workspace_origin(origin_path, locked_current)?
+        workspace_ensure_dir(store_dir)?
+        .Reset
+    }
+    workspace_require_cache_dir(selected_root, store_subdirs.view_of(), .ReadWrite)?
+    let lease: Option<WorkspaceStore.Lease> = match lease_mode {
+        .Unleased => {
+            // Ensure `.prune.lock` exists while holding `v1/locks/<key>.lock` so subsequent
+            // `.ReadOnly` `resolve_leased` callers can take a shared lease without creating it.
+            release_workspace_lease(acquire_workspace_lease_rw(flavor, store_dir)?)
+            .None
+        }
+        .Shared => acquire_workspace_lease_rw(flavor, store_dir)?
+    }
+    (WorkspaceStore { key, store_dir, state }, move lease)
+}
+
+/// Resolves the external workspace store directory for `root` and optional `slot` under
+/// `<cache>/v1/ws/<32hex>/f<CACHE_FORMAT>`.
+///
+/// Under `.ReadOnly`, nothing is created, locked, modified, or removed; a missing cache root,
+/// missing slot, missing format directory, or missing/corrupt/mismatched `origin` returns
+/// `state: .Absent` with `store_dir: ""`. When the default primary cache root is unwritable,
+/// `.ReadOnly` silently probes an existing private fallback first and returns it when it holds a
+/// matching slot, otherwise probing the readable primary. Under `.ReadWrite`, an exclusive lock at
+/// `<cache>/v1/locks/<key>.lock` guards slot creation, ensuring `<store_dir>/.prune.lock` exists
+/// (without keeping it locked), refreshing a matching `origin` whose
+/// `file_id` changed (such as a new device ID after reboot), and atomic reset when `origin` does
+/// not match the current checkout identity.
+///
+/// When `boundary_root` is `.Some`, cache-containment checks (including effective destination
+/// directories, read-only probes, and fallback probes) run against both `boundary_root` and `root`,
+/// and `boundary_root` must enclose `root` (otherwise `.Unusable`). When `.None`, it defaults to
+/// `root`. When `extra_boundary` is `.Some`, the same containment checks also run against it
+/// without requiring it to enclose `root` (for example the launch checkout on a cross-checkout
+/// `load`). Under `.ReadWrite`, an existing target slot that encloses any protected checkout fails
+/// `.Unusable` before creating lock/tmp directories or resetting the slot. Slot identity stays
+/// keyed on `root`.
+pub fn WorkspaceStore.resolve(
+    root: str,
+    slot: Option<str>,
+    access: blood.host.CacheAccess,
+    cache_root: Option<str> = .None,
+    boundary_root: Option<str> = .None,
+    extra_boundary: Option<str> = .None,
+) -> WorkspaceStore needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    let env = provide { std.sys.SystemEnv } { blood.host.CacheEnv.from_env() }
+    resolve_workspace_store_in(root, slot, access, cache_root, env, { => fallback_cache_candidates() }, boundary_root, extra_boundary)?
+}
+
+/// Like [[WorkspaceStore.resolve]], and also acquires a shared file lease on
+/// `<store_dir>/.prune.lock` so concurrent cache pruning sees the store as active.
+///
+/// Under `.ReadWrite`, `.prune.lock` is opened or created (`0600` on POSIX) and shared-locked
+/// before releasing `<cache>/v1/locks/<key>.lock`, and a matching `origin` whose `file_id` changed
+/// (such as a new device ID after reboot) is refreshed. Unlike [[WorkspaceStore.resolve]], under
+/// `.ReadOnly` an existing `.prune.lock` is opened read-only and shared-locked (still never
+/// creating, modifying, or removing any file); a missing `.prune.lock` yields `.None`, and if the
+/// slot or format directory changes while waiting for the lock, the lease is released and `.Absent`
+/// is returned. On Wasm, returns `.None` for the lease.
+pub fn WorkspaceStore.resolve_leased(
+    root: str,
+    slot: Option<str>,
+    access: blood.host.CacheAccess,
+    cache_root: Option<str> = .None,
+    boundary_root: Option<str> = .None,
+    extra_boundary: Option<str> = .None,
+) -> (WorkspaceStore, Option<WorkspaceStore.Lease>) needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    let env = provide { std.sys.SystemEnv } { blood.host.CacheEnv.from_env() }
+    resolve_workspace_store_leased_in(root, slot, access, cache_root, env, { => fallback_cache_candidates() }, boundary_root, extra_boundary, .Shared)?
+}
+
+priv fn resolve_workspace_lock_path_in(
+    root: str,
+    name: str,
+    resolve_dir: () -> Result<str, WorkspaceStore.Error>,
+) -> str needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    if !blood.host.is_valid_slot_name(name) {
+        fail .InvalidLockName { name: name.clone() }
+    }
+    let phys_root = try {
+        std.os.physical_path(root)?
+    } catch {
+        std.os.Errno { code } => fail workspace_io_error(root, code)
+    }
+    let st = try {
+        std.os.lstat(phys_root)?
+    } catch {
+        std.os.Errno { code } => fail workspace_io_error(phys_root, code)
+    }
+    let file_id = std.sys.stat_meta(st).file_id()
+    let locks_dir = match resolve_dir() {
+        .Ok(dir) => dir
+        .Err(err) => fail err
+    }
+    check_cache_outside_checkout(locks_dir, phys_root, .Project)?
+    try {
+        let _ = blood.dev.ensure_private_dir(locks_dir)?
+    } catch {
+        blood.dev.Fallback { reason } => fail .Unusable { path: locks_dir.clone(), reason }
+    }
+    workspace_require_cache_dir(locks_dir, [], .ReadWrite)?
+    let key = workspace_mutation_lock_key(phys_root, file_id)
+    std.path.join_in(std.path.host_flavor(), locks_dir, "$key.$name.lock")
+}
+
+/// Ensures the per-user lock directory exists and returns `<locks-dir>/<32hex>.<name>.lock` for
+/// workspace `root`. On POSIX this uses `blood.dev.private_worker_dir_path("blood-locks")`
+/// (`/tmp/blood-locks-<uid>`); on Windows it uses `blood.dev.resolve_windows_private_dir` over
+/// startup `LOCALAPPDATA` (else `USERPROFILE`), ignoring `BLOOD_CACHE_DIR`, `XDG_CACHE_HOME`,
+/// `HOME`, and `TEMP`/`TMP`/`TMPDIR`. Windows verbatim (`\\?\`) and device prefixes are refused
+/// via `blood.host.cache_override_dir`, and unset `LOCALAPPDATA` and `USERPROFILE` fail with
+/// `.Unusable`. The `<32hex>` key is derived from the checkout's filesystem identity (`FileId`)
+/// when available (falling back to the physical path when absent), separate from
+/// `WorkspaceStore`'s cache-slot key, so aliases of one checkout share one lock. Pass `name`
+/// without a `.lock` suffix (for example `"pkg-mutation"`).
+pub fn resolve_workspace_lock_path(root: str, name: str) -> str needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    let flavor = std.path.host_flavor()
+    resolve_workspace_lock_path_in(root, name, { =>
+        let is_windows = std.os.target() is .Windows
+        let resolved = if is_windows {
+            let base = provide { std.sys.Env.Snapshot } { windows_workspace_lock_base() }
+            try blood.dev.resolve_windows_private_dir(base, "blood-locks")
+        } else {
+            try blood.dev.private_worker_dir_path("blood-locks")
+        }
+        match resolved {
+            .Ok(raw_dir) => match blood.host.cache_override_dir(flavor, raw_dir) {
+                .Some(clean) => .Ok(clean)
+                .None => .Err(.Unusable { path: raw_dir, reason: blood.host.INVALID_CACHE_PATH_REASON })
+            }
+            .Err(blood.dev.Fallback { reason }) => {
+                let detail = if is_windows { "LOCALAPPDATA/USERPROFILE: $reason" } else { reason }
+                .Err(.Unusable { path: "", reason: detail })
+            }
+        }
+    })?
+}
+
+priv fn resolve_package_cache_for_checkout_in(
+    root: str,
+    access: blood.host.CacheAccess,
+    pkg_override: str,
+    env: blood.host.CacheEnv,
+    fallback_candidates: () -> Vec<str>,
+) -> str needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    let checkout = if root == "" { "." } else { root }
+    let phys_root = try {
+        std.os.physical_path(checkout)?
+    } catch {
+        std.os.Errno { code } => fail workspace_io_error(checkout, code)
+    }
+    let checkout_roots: Vec<str> = [phys_root.clone()]
+    if pkg_override != "" {
+        return workspace_override_dir(pkg_override, checkout_roots.view_of(), access)?
+    }
+    let .Some(selected) = select_workspace_cache_root_in(
+        checkout_roots.view_of(),
+        access,
+        .None,
+        env,
+        fallback_candidates,
+    )? else {
+        let reason = if access is .ReadOnly { "no package cache directory configured" } else { NO_PRIVATE_TEMP_CACHE_REASON }
+        fail .Unusable { path: "", reason }
+    }
+    let flavor = std.path.host_flavor()
+    let subdirs = blood.host.PACKAGE_CACHE_SUBDIRS
+    let pkgs_dir = join_subdirs(flavor, selected.path, subdirs)
+    if access is .ReadOnly {
+        if selected.fallback_probe is .PreferExisting {
+            let cands = fallback_candidates()
+            if workspace_fallback_cache_root_from(checkout_roots.view_of(), .ReadOnly, cands.view_of())? is .Some(fb) {
+                let fb_pkgs = join_subdirs(flavor, fb, subdirs)
+                check_cache_paths_outside_checkout([fb.clone(), fb_pkgs.clone()], checkout_roots.view_of(), .Project)?
+                workspace_require_cache_dir(fb, subdirs, .ReadOnly)?
+                if workspace_entry_exists(fb_pkgs)? {
+                    return fb_pkgs
+                }
+            }
+        }
+        check_cache_paths_outside_checkout([selected.path.clone(), pkgs_dir.clone()], checkout_roots.view_of(), selected.scope)?
+        workspace_require_cache_dir(selected.path, subdirs, .ReadOnly)?
+        return pkgs_dir
+    }
+    check_cache_paths_outside_checkout([selected.path.clone(), pkgs_dir.clone()], checkout_roots.view_of(), selected.scope)?
+    workspace_require_cache_dir(selected.path, subdirs, .ReadWrite)?
+    workspace_ensure_dir(pkgs_dir)?
+    workspace_require_cache_dir(selected.path, subdirs, .ReadWrite)?
+    pkgs_dir
+}
+
+/// Resolves the package cache directory for checkout `root`, failing closed when an explicit
+/// `BLOOD_PKG_CACHE` or `BLOOD_CACHE_DIR` override is invalid, unusable, or inside `root` (or its
+/// enclosing git work tree). Default user cache roots are checked against `root` alone (`.Project`)
+/// so a home directory tracked in git continues to work. Under `.ReadOnly`, no directory is created
+/// and no fallback warning is emitted; when the default primary cache root is unwritable, an
+/// existing private fallback is probed first and returned when its `v1/pkgs` exists (even if the
+/// primary also has `v1/pkgs`), otherwise returning the readable primary `v1/pkgs`. Under
+/// `.ReadWrite`, the default `<cache>/v1/pkgs` directory is created with mode `0700` when missing
+/// and verified.
+pub fn resolve_package_cache_for_checkout(
+    root: str,
+    access: blood.host.CacheAccess,
+) -> str needs { std.os.Libc } fails { WorkspaceStore.Error } {
+    let raw = env_text("BLOOD_PKG_CACHE")
+    let env = provide { std.sys.SystemEnv } { blood.host.CacheEnv.from_env() }
+    resolve_package_cache_for_checkout_in(root, access, raw, env, { => fallback_cache_candidates() })?
+}
+
+/// Returns whether `<root>/.blood` exists according to `lstat`, without opening, following, or
+/// modifying it.
+pub fn has_dot_blood_entry(root: str) -> bool needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    std.os.lstat_code(std.path.join_in(std.path.host_flavor(), root, ".blood"), mut st) == 0
+}

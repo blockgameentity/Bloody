@@ -1,0 +1,588 @@
+/// Cold reachability graph walk and per-test cone construction over the compact `UnitSummary`
+/// table (`build-v2-clean-architecture.md` §2): `close_cold_walk` (~8 ms) walks the reachable
+/// graph and cuts each test's cone, which a close keeps in its `ClosedBundle`. Object shards
+/// belong to the emit path (`emit_build_fn_shards`).
+namespace blood.query;
+
+/// Exact lexicographic order on `bind.Pack`-encoded `CloseNode` without allocating.
+@inline
+priv fn close_node_pack_cmp(a: CloseNode, b: CloseNode) -> Ordering {
+    match a {
+        CloseNode.Member { def: da } => match b {
+            CloseNode.Member { def: db } => lin_pack_cmp(da, db)
+            CloseNode.Inst { .. } => Ordering.Less
+        }
+        CloseNode.Inst { memo: ma } => match b {
+            CloseNode.Member { .. } => Ordering.Greater
+            CloseNode.Inst { memo: mb } => hash_pack_cmp(ma, mb)
+        }
+    }
+}
+
+/// Exact lexicographic order on `bind.Pack`-encoded `UnitId` without allocating.
+@inline
+priv fn unit_id_pack_cmp(a: blood.link.UnitId, b: blood.link.UnitId) -> Ordering {
+    match a {
+        blood.link.UnitId.Symbol { sym: sa } => match b {
+            blood.link.UnitId.Symbol { sym: sb } => hash_pack_cmp(
+                blood.Hash { a: sa.a, b: sa.b, c: sa.c, d: sa.d },
+                blood.Hash { a: sb.a, b: sb.b, c: sb.c, d: sb.d },
+            )
+            blood.link.UnitId.Content { .. } => Ordering.Less
+        }
+        blood.link.UnitId.Content { hash: ha } => match b {
+            blood.link.UnitId.Symbol { .. } => Ordering.Greater
+            blood.link.UnitId.Content { hash: hb } => hash_pack_cmp(ha, hb)
+        }
+    }
+}
+
+/// Canonicalize `roots`: `Tests` sorted by `lineage_before` and deduplicated; `Main` unchanged.
+pub fn close_canon_roots(roots: RootSpec) -> RootSpec {
+    match roots {
+        RootSpec.Main { entry } => RootSpec.Main { entry }
+        RootSpec.Tests { tests } => RootSpec.Tests { tests: close_sort_lineages(tests) }
+    }
+}
+
+/// Root `CloseNode`s for canonical `roots` (each test is a `Member`).
+pub fn close_root_nodes(roots: RootSpec) -> Vec<CloseNode> {
+    match roots {
+        RootSpec.Main { entry } => [CloseNode.Member { def: entry }]
+        RootSpec.Tests { tests } => [CloseNode.Member { def: t } for t in tests]
+    }
+}
+
+/// Reachable `CloseNode`s from `roots`, following `callees` (`Concrete`/`Inst`, never `Runtime`) and `consts`.
+pub fn close_reach(roots: Vec<CloseNode>, summaries: Map<CloseNode, UnitSummary>) -> Set<CloseNode> {
+    let seen: Set<CloseNode> = Set.with_capacity(roots.len())
+    let queue: Vec<CloseNode> = Vec.with_capacity(roots.len())
+    for r in roots {
+        if seen.insert(r) { queue.push(r) }
+    }
+    let i: u64 = 0u64
+    while i < queue.len() {
+        let node = queue[i]
+        i = i + 1
+        if summaries.index_of_opt(node) is Option.Some(si) {
+            let s = summaries.values[si]
+            for e in s.callees {
+                if e is CalleeEdge.Concrete { def } {
+                    let nxt = CloseNode.Member { def }
+                    if seen.insert(nxt) { queue.push(nxt) }
+                } else if e is CalleeEdge.Inst { req } {
+                    let nxt = CloseNode.Inst { memo: req.memo }
+                    if seen.insert(nxt) { queue.push(nxt) }
+                }
+            }
+            for c in s.consts {
+                let nxt = CloseNode.Member { def: c }
+                if seen.insert(nxt) { queue.push(nxt) }
+            }
+        }
+    }
+    seen
+}
+
+/// `entries` sorted canonically by packed `CloseNode`.
+pub fn close_sort_entries(move entries: Vec<ClosedNodeEntry>) -> Vec<ClosedNodeEntry> {
+    let n = entries.len()
+    if n <= 1 { return entries }
+    let pos: Vec<u64> = [i for i in 0..n]
+    pos.sort_unstable_by(|a: u64, b: u64| -> Ordering {
+        close_node_pack_cmp(entries[a].node, entries[b].node)
+    })
+    let done = Vec.filled<bool>(n, false)
+    for i in 0..n {
+        if done[i] || pos[i] == i { done[i] = true; continue }
+        let cur = i
+        loop {
+            let nxt = pos[cur]
+            done[cur] = true
+            if nxt == i { break }
+            entries.swap(cur, nxt)
+            cur = nxt
+        }
+    }
+    entries
+}
+
+/// `a` then `b`, packed as one sortable key.
+priv fn pack_pair<A: bind.Pack, B: bind.Pack>(a: A, b: B) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(80u64)
+    bind.Pack.pack(a, mut out.items)
+    bind.Pack.pack(b, mut out.items)
+    out
+}
+
+/// The cold reachability walk (~8 ms over the compact `UnitSummary` table, ~1.33 MB compiler-wide;
+/// `Aspect.Unit` bodies stay cold on disk): a BFS from canonicalized `roots` (`Main { entry }` or
+/// sorted unique `Tests { tests }`) strictly by `blood.ingest.Lineage` over `summary.callees`
+/// (`Concrete { def }`, `Inst { req.memo }`, skipping `Runtime`) and `summary.consts`, resolving
+/// each `Lineage` to its CURRENT `UnitSummary` / `unit_digest` at close time (never via stale
+/// caller-embedded `DefHash`es). Answers the reached nodes, sorted by packed `CloseNode`, and the
+/// cone of each test (`layout_digests` is what a cone folds for each layout its units name).
+pub fn close_cold_walk(roots: RootSpec, target: str, summaries: Map<CloseNode, UnitSummary>, layout_digests: Map<blood.ingest.Lineage, blood.Hash>) -> (Vec<ClosedNodeEntry>, Vec<TestConeSpec>) {
+    let canon = close_canon_roots(roots)
+    let nodes = close_graph(close_root_nodes(canon), summaries)
+    let test_cones = close_build_test_cones(canon, target, nodes, layout_digests)
+    (nodes, test_cones)
+}
+
+/// Allocator boundaries whose native host probes or `mmap`/`munmap` paths are bypassed under the
+/// BIR VM, so cones reaching host effects only through them drop to uncached `.RunDependent`.
+priv fn is_run_dependent_alloc_boundary(s: UnitSummary) -> bool {
+    (s.flags.bits & UNIT_FLAG_VM_STRING_ALLOC) != 0 || is_rt_scratch_boundary(s.id)
+}
+
+/// The VM implements `str_with_capacity` and `str_reserve`, and `ScratchU{32,64}.{new,wipe}`
+/// take their portable `std.buf.filled` branch when `std.perf.steps() != 0`. Keep their native
+/// bodies in the cone digest, but count their allocator probes only if another path reaches them.
+/// Neither verdict can be cached, and ordinary tests still default to native execution.
+priv fn native_effects(nodes: Vec<ClosedNodeEntry>, tests: Vec<blood.ingest.Lineage>) -> Vec<bool> {
+    close_test_reaches(nodes, tests, |s: UnitSummary| -> TestReach {
+        if is_run_dependent_alloc_boundary(s) { return .Boundary }
+        if TestTier.from_flags(s.flags.bits) is .HostEffectful { return .Source }
+        for edge in s.callees { if edge is .Runtime { return .Source } }
+        .Follow
+    })
+}
+
+/// The shared graph alone: multiple library exports have no per-root test verdicts.
+pub fn close_graph(seeds: Vec<CloseNode>, summaries: Map<CloseNode, UnitSummary>) -> Vec<ClosedNodeEntry> {
+    let reach = close_reach(seeds, summaries)
+    let entries: Vec<ClosedNodeEntry> = Vec.with_capacity(reach.len())
+    for key in reach.items_view() {
+        if summaries.index_of_opt(key) is Option.Some(si) {
+            entries.push(ClosedNodeEntry { node: key, summary: summaries.values[si].clone() })
+        }
+    }
+    close_sort_entries(move entries)
+}
+
+priv const TEST_CONE_DOMAIN: str = "b2.test.cone.v2"
+
+/// The one `TestConeSpec.cone_obj_digest`: `BLAKE3("b2.test.cone.v2", sorted[(unit_id, unit_digest)] || sorted[(layout, layout_digest)])`.
+/// Order-free, so the close (`close_build_test_cones`) and the driver (`inst_test_cones`) agree on any cone.
+pub fn test_cone_digest(units: Vec<(blood.link.UnitId, blood.Hash)>, layers: Vec<(blood.ingest.Lineage, blood.Hash)>) -> blood.Hash {
+    let keys: Vec<Vec<u8>> = [pack_pair(u.0, u.1) for u in units]
+    let lays: Vec<Vec<u8>> = [pack_pair(l.0, l.1) for l: (blood.ingest.Lineage, blood.Hash) in layers]
+    let sk = if keys.len() <= 1 { keys } else { blood.permute<Vec<u8>>(keys, blood.sort_order<Vec<u8>>(keys)) }
+    let sl = if lays.len() <= 1 { lays } else { blood.permute<Vec<u8>>(lays, blood.sort_order<Vec<u8>>(lays)) }
+    let buf: Vec<u8> = Vec.with_capacity_u8(keys.len() * 80u64 + sl.len() * 64u64 + 16u64)
+    bind.Pack.pack(sk, mut buf.items)
+    bind.Pack.pack(sl, mut buf.items)
+    blood.digest(TEST_CONE_DOMAIN, buf.view_of())
+}
+
+/// Per-test `TestConeSpec` rows: empty for `Main`; for `Tests`, each test's reachable subset of
+/// `nodes`, its worst `TestTier` from the reached `UnitFlags`, and `test_cone_digest` over the cone.
+/// If the cohort includes a VM-handled string allocator or a `std.rt` scratch-buffer boundary,
+/// one shared reverse walk distinguishes its own host probes from effects reachable independently,
+/// dropping cones with no other host effect from `.HostEffectful` to uncached `.RunDependent`.
+/// One bottom-up pass: components are condensed sinks first (`compiler.csr_sccs`), a component's cone is
+/// its members' bits OR its successors' cones (a successor's bits are freed once its last reacher
+/// has read them), and a test's digest streams its cone's set bits, which rank order makes the
+/// sorted keys, straight into BLAKE3: no per-test walk, sort, key or node lookup. A test the plan
+/// holds no node for is host-effectful: a cone this walk cannot see is never cached as pure. So is a
+/// cone holding a unit that names a runtime symbol (`CalleeEdge.Runtime`): that body is not a unit
+/// the digest names, so a `std/rt_*.blood` edit would leave the cone's digest unchanged.
+/// When `tests` has one canonical root, `close_single_test_cone` walks it directly with a single
+/// visited bitset instead of condensing SCCs and propagating per-component bitsets.
+pub fn close_build_test_cones(roots: RootSpec, target: str, nodes: Vec<ClosedNodeEntry>, layout_digests: Map<blood.ingest.Lineage, blood.Hash>) -> Vec<TestConeSpec> {
+    let tests = match roots {
+        RootSpec.Main { .. } => Vec.new<blood.ingest.Lineage>()
+        RootSpec.Tests { tests } => close_sort_lineages(tests)
+    }
+    if tests.len() == 0 { return Vec.new<TestConeSpec>() }
+    let g = cone_graph(nodes, layout_digests, tests)
+    let cones = cone_specs(g, tests, target)
+    let has_alloc_boundary = for e in nodes {
+        if is_run_dependent_alloc_boundary(e.summary) { break true }
+    } else { false }
+    if has_alloc_boundary {
+        let host = native_effects(nodes, tests)
+        for i in 0..cones.len() {
+            if g.roots[i] != std.u64.MAX && cones[i].tier is .HostEffectful && !host[i] {
+                cones[i].tier = .RunDependent
+            }
+        }
+    }
+    cones
+}
+
+priv fn cone_specs(g: ConeGraph, tests: Vec<blood.ingest.Lineage>, target: str) -> Vec<TestConeSpec> {
+    let n = g.flags.len()
+    let words = (n + 63) / 64
+    let none = std.u64.MAX
+    let nl = g.lay_key_at.len() - 1
+    let sc = ConeScratch { lay_count: Vec.filled(nl, 0u64), lay_bits: Vec.filled((nl + 63) / 64, 0u64), head: Vec.with_capacity_u8(16u64), body: Vec.new<u8>() }
+    if tests.len() == 1 {
+        return [close_single_test_cone(g, tests[0], target, mut sc)]
+    }
+    let sccs = compiler.csr_sccs(g.succ_at.view_of(), g.succ.view_of())
+    let nc = sccs.at.len() - 1
+    let refs: Vec<u64> = Vec.filled(nc, 0u64)
+    for r in 0..n {
+        for e in g.succ_at[r]..g.succ_at[r + 1] {
+            let cw = sccs.comp[g.succ[e]]
+            if cw != sccs.comp[r] { refs[cw] = refs[cw] + 1 }
+        }
+    }
+    let tests_at: Vec<u64> = Vec.filled(nc + 1, 0u64)
+    for ti in 0..tests.len() {
+        if g.roots[ti] != none { let c = sccs.comp[g.roots[ti]]; tests_at[c + 1] = tests_at[c + 1] + 1 }
+    }
+    for c in 0..nc { tests_at[c + 1] = tests_at[c + 1] + tests_at[c] }
+    let fill: Vec<u64> = [tests_at[c] for c in 0..nc]
+    let by_comp: Vec<u64> = Vec.filled(tests_at[nc], 0u64)
+    for ti in 0..tests.len() {
+        if g.roots[ti] != none { let c = sccs.comp[g.roots[ti]]; by_comp[fill[c]] = ti; fill[c] = fill[c] + 1 }
+    }
+    let empty: Vec<u64> = Vec.filled(words, 0u64)
+    let empty_digest = cone_digest(g, empty, mut sc)
+    let digests: Vec<blood.Hash> = Vec.filled(tests.len(), empty_digest)
+    let tiers: Vec<TestTier> = Vec.filled(tests.len(), TestTier.Pure)
+    let bits: Vec<Vec<u64>> = Vec.filled(nc, Vec.new<u64>())
+    let comp_tier: Vec<TestTier> = Vec.filled(nc, TestTier.Pure)
+    let comp_rt: Vec<bool> = Vec.filled(nc, false)
+    let mark: Vec<u64> = Vec.filled(nc, none)
+    let free: Vec<Vec<u64>> = []
+    for c in 0..nc {
+        let ms = sccs.at[c]
+        let steal: u64 = if sccs.at[c + 1] == ms + 1 {
+            let r0 = sccs.members[ms]; let es = g.succ_at[r0]
+            if g.succ_at[r0 + 1] == es + 1 {
+                let cw = sccs.comp[g.succ[es]]
+                if cw != c && refs[cw] == 1 { cw } else { none }
+            } else { none }
+        } else { none }
+        let bx: Vec<u64> = if steal != none {
+            std.mem.replace<Vec<u64>>(mut bits[steal], Vec.new<u64>())
+        } else if free.len() != 0 {
+            let buf = free.pop() ?? []
+            for wi in 0..words { buf[wi] = 0u64 }
+            buf
+        } else { Vec.filled(words, 0u64) }
+        let tier: TestTier = if steal != none { comp_tier[steal] } else { TestTier.Pure }
+        let calls_rt: bool = if steal != none { comp_rt[steal] } else { false }
+        if steal != none { refs[steal] = 0u64 }
+        for m in ms..sccs.at[c + 1] {
+            let r = sccs.members[m]
+            bx[r / 64] = bx[r / 64] | (1u64 << (r % 64))
+            tier = tier.worst(TestTier.from_flags(g.flags[r]))
+            if g.rt[r] { calls_rt = true }
+            if steal != none { break }
+            for e in g.succ_at[r]..g.succ_at[r + 1] {
+                let cw = sccs.comp[g.succ[e]]
+                if cw != c {
+                    if mark[cw] != c {
+                        mark[cw] = c
+                        cone_or(mut bx, bits[cw])
+                        tier = tier.worst(comp_tier[cw])
+                        if comp_rt[cw] { calls_rt = true }
+                    }
+                    refs[cw] = refs[cw] - 1
+                    if refs[cw] == 0 { free.push(std.mem.replace<Vec<u64>>(mut bits[cw], Vec.new<u64>())) }
+                }
+            }
+        }
+        let test_tier: TestTier = if calls_rt { tier.worst(TestTier.HostEffectful) } else { tier }
+        let ts = tests_at[c]; let te = tests_at[c + 1]
+        if ts < te {
+            let cd = cone_digest(g, bx, mut sc)
+            for k in ts..te {
+                let ti = by_comp[k]
+                digests[ti] = cd
+                tiers[ti] = test_tier
+            }
+        }
+        comp_tier[c] = tier
+        comp_rt[c] = calls_rt
+        if refs[c] > 0 { bits[c] = move bx } else { free.push(move bx) }
+    }
+    let out: Vec<TestConeSpec> = Vec.with_capacity(tests.len())
+    for ti in 0..tests.len() {
+        let tier = if g.roots[ti] == none { TestTier.HostEffectful } else { tiers[ti] }
+        out.push(TestConeSpec.of(tier, target, tests[ti], digests[ti]))
+    }
+    out
+}
+
+/// Single-root walk for `close_build_test_cones`: marks every rank reachable from `g.roots[0]` in
+/// one visited bitset (skipping Tarjan SCC decomposition and per-component bitset propagation),
+/// folds the exact same worst `TestTier` and `CalleeEdge.Runtime` escalation, and calls
+/// `cone_digest` so unit-key order, layout multiplicity, digest domain, and missing-root handling
+/// stay byte-identical to the multi-root path.
+priv fn close_single_test_cone(g: ConeGraph, test_def: blood.ingest.Lineage, target: str, mut sc: ConeScratch) -> TestConeSpec {
+    let words = (g.flags.len() + 63) / 64
+    let bx: Vec<u64> = Vec.filled(words, 0u64)
+    let root = g.roots[0]
+    if root == std.u64.MAX {
+        return TestConeSpec.of(TestTier.HostEffectful, target, test_def, cone_digest(g, bx, mut sc))
+    }
+    bx[root / 64] = bx[root / 64] | (1u64 << (root % 64))
+    let stack: Vec<u64> = [root]
+    let tier: TestTier = TestTier.Pure
+    let calls_rt: bool = false
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let r = stack[top]
+        stack.truncate(top)
+        tier = tier.worst(TestTier.from_flags(g.flags[r]))
+        if g.rt[r] { calls_rt = true }
+        for e in g.succ_at[r]..g.succ_at[r + 1] {
+            let w = g.succ[e]
+            let wi = w / 64
+            let mask = 1u64 << (w % 64)
+            if (bx[wi] & mask) == 0u64 {
+                bx[wi] = bx[wi] | mask
+                stack.push(w)
+            }
+        }
+    }
+    let test_tier: TestTier = if calls_rt { tier.worst(TestTier.HostEffectful) } else { tier }
+    TestConeSpec.of(test_tier, target, test_def, cone_digest(g, bx, mut sc))
+}
+
+/// `close_build_test_cones`' graph over a plan's `nodes`, by rank: rank `r` is the node whose
+/// `pack_pair` sorts `r`-th, so a cone's bits read low to high are its sorted unit keys.
+/// `keys[key_at[r]..key_at[r + 1]]` is rank `r`'s key packed as one `Vec<Vec<u8>>` element
+/// (length, then bytes), `succ` its in-plan successors (CSR), `lays` one layout rank per `layouts`
+/// entry the table digests, into `lay_keys` (each `(layout, layout_digest)` packed the same way,
+/// sorted), `roots[i]` test `i`'s rank (`u64.MAX` when the plan holds no node for it), and `rt`
+/// the ranks that call the runtime directly (`CalleeEdge.Runtime`, whose body no cone can see).
+priv struct ConeGraph {
+    priv flags: Vec<u8>
+    priv rt: Vec<bool>
+    priv key_at: Vec<u64>
+    priv keys: Vec<u8>
+    priv succ_at: Vec<u64>
+    priv succ: Vec<u64>
+    priv lay_at: Vec<u64>
+    priv lays: Vec<u64>
+    priv lay_key_at: Vec<u64>
+    priv lay_keys: Vec<u8>
+    priv roots: Vec<u64>
+}
+
+/// What one cone digest reuses across tests: per-layout-rank counts and their set bits, the bytes
+/// of one length prefix, and the digest's own byte stream (`body`, reused across tests) so a
+/// dense cone reaches BLAKE3 in two updates instead of one per key.
+priv struct ConeScratch { priv lay_count: Vec<u64>, priv lay_bits: Vec<u64>, priv head: Vec<u8>, priv body: Vec<u8> }
+
+/// The rank-ordered graph of `nodes`: each unit key and layout key is packed once, and every edge
+/// and test is resolved to a rank once, here.
+@derive(Copy)
+priv struct ConeLay { priv lin: blood.ingest.Lineage, priv dig: blood.Hash }
+
+priv fn cone_graph(nodes: Vec<ClosedNodeEntry>, layout_digests: Map<blood.ingest.Lineage, blood.Hash>, tests: Vec<blood.ingest.Lineage>) -> ConeGraph {
+    let n = nodes.len()
+    let order: Vec<u64> = [i for i in 0..n]
+    order.sort_unstable_by(|a: u64, b: u64| -> Ordering {
+        let sa = nodes[a].summary; let sb = nodes[b].summary
+        let c = unit_id_pack_cmp(sa.id, sb.id)
+        if c is Ordering.Equal { hash_pack_cmp(sa.unit_digest, sb.unit_digest).then(a.cmp(b)) } else { c }
+    })
+    let rank: Vec<u64> = Vec.filled(n, 0u64)
+    for r in 0..n { rank[order[r]] = r }
+    let at: Map<CloseNode, u64> = Map.with_capacity(n)
+    for i in 0..n { at.insert(nodes[i].node, rank[i]) }
+    let lay_items: Vec<ConeLay> = Vec.with_capacity(layout_digests.len())
+    if !layout_digests.is_empty() {
+        let seen_lay: Set<blood.ingest.Lineage> = Set.with_capacity(layout_digests.len())
+        for e in nodes {
+            for l in e.summary.layouts {
+                if layout_digests.get_cloned(l) is Option.Some(d) {
+                    if seen_lay.insert(l) { lay_items.push(ConeLay { lin: l, dig: d }) }
+                }
+            }
+        }
+    }
+    let nl = lay_items.len()
+    let lay_ord: Vec<u64> = [i for i in 0..nl]
+    if nl > 1u64 {
+        lay_ord.sort_unstable_by(|a: u64, b: u64| -> Ordering {
+            let c = lin_pack_cmp(lay_items[a].lin, lay_items[b].lin)
+            if c is Ordering.Equal { hash_pack_cmp(lay_items[a].dig, lay_items[b].dig) } else { c }
+        })
+    }
+    let lay_rank: Map<blood.ingest.Lineage, u64> = Map.with_capacity(nl)
+    let lay_key_at: Vec<u64> = Vec.with_capacity(nl + 1u64); lay_key_at.push(0u64)
+    let lay_keys: Vec<u8> = Vec.with_capacity_u8(nl * 64u64)
+    let tmp: Vec<u8> = Vec.with_capacity_u8(96u64)
+    for k in 0..nl {
+        let it = lay_items[lay_ord[k]]
+        lay_rank.insert(it.lin, k)
+        tmp.clear()
+        bind.Pack.pack(it.lin, mut tmp.items)
+        bind.Pack.pack(it.dig, mut tmp.items)
+        bind.pack_u8_vec(tmp, mut lay_keys.items)
+        lay_key_at.push(lay_keys.len())
+    }
+    let flags: Vec<u8> = Vec.with_capacity(n)
+    let key_at: Vec<u64> = Vec.with_capacity(n + 1u64); key_at.push(0u64)
+    let keys: Vec<u8> = Vec.with_capacity_u8(n * 80u64)
+    let succ_at: Vec<u64> = Vec.with_capacity(n + 1u64); succ_at.push(0u64)
+    let succ: Vec<u64> = Vec.with_capacity(n * 3u64)
+    let lay_at: Vec<u64> = Vec.with_capacity(n + 1u64); lay_at.push(0u64)
+    let lays: Vec<u64> = if nl == 0u64 { Vec.new<u64>() } else { Vec.with_capacity(n * 2u64) }
+    let rt: Vec<bool> = Vec.filled(n, false)
+    for r in 0..n {
+        let s = nodes[order[r]].summary
+        flags.push(s.flags.bits)
+        tmp.clear()
+        bind.Pack.pack(s.id, mut tmp.items)
+        bind.Pack.pack(s.unit_digest, mut tmp.items)
+        bind.pack_u8_vec(tmp, mut keys.items)
+        key_at.push(keys.len())
+        for e in s.callees {
+            match e {
+                CalleeEdge.Concrete { def } => if at.get_cloned(CloseNode.Member { def }) is Option.Some(w) { succ.push(w) }
+                CalleeEdge.Inst { req } => if at.get_cloned(CloseNode.Inst { memo: req.memo }) is Option.Some(w) { succ.push(w) }
+                CalleeEdge.Runtime { .. } => { rt[r] = true }
+            }
+        }
+        for c in s.consts {
+            if at.get_cloned(CloseNode.Member { def: c }) is Option.Some(w) { succ.push(w) }
+        }
+        succ_at.push(succ.len())
+        if nl != 0u64 {
+            for l in s.layouts {
+                if lay_rank.get_cloned(l) is Option.Some(k) { lays.push(k) }
+            }
+        }
+        lay_at.push(lays.len())
+    }
+    let roots: Vec<u64> = [at.get_cloned(CloseNode.Member { def: t }) ?? std.u64.MAX for t in tests]
+    ConeGraph { flags, rt, key_at, keys, succ_at, succ, lay_at, lays, lay_key_at, lay_keys, roots }
+}
+
+/// `dst |= src` word by word; an empty `src` (a cone already freed) adds nothing.
+priv fn cone_or(mut dst: Vec<u64>, src: Vec<u64>) {
+    for w in 0..src.len() { dst[w] = dst[w] | src[w] }
+}
+
+/// Appends `count` copies of `block` to `body` by reserving the final span once and doubling what
+/// has already been written, so a cone naming one layout 30,000 times costs one grow and O(log n)
+/// moves instead of 30,000 appends.
+pub fn cone_repeat(mut body: Vec<u8>, block: [u8], count: u64) {
+    if count == 0u64 || block.len == 0 { return }
+    let base = body.len()
+    let one = block.len
+    body.reserve(count * one)
+    body.items.copy_from_slice(base, block, 0, one)
+    let have: u64 = 1u64
+    while have < count {
+        let want = if have < count - have { have } else { count - have }
+        let at = base + have * one
+        body.items.copy_within(at, base, want * one)
+        have = have + want
+    }
+}
+
+/// `test_cone_digest` of the cone `bits` marks, byte for byte, with no key built: the unit count,
+/// then each set rank's packed key in rank (sorted) order, then the layer count, then each layout
+/// key as many times as cone units name it, in layout-rank (sorted) order.
+priv fn cone_digest(g: ConeGraph, bits: Vec<u64>, mut sc: ConeScratch) -> blood.Hash {
+    let units: u64 = 0u64
+    let layers: u64 = 0u64
+    for w in 0..bits.len() {
+        let m: u64 = bits[w]
+        while m != 0u64 {
+            let r = w * 64 + m.trailing_zeros()
+            m = m & (m - 1u64)
+            units = units + 1
+            for j in g.lay_at[r]..g.lay_at[r + 1] {
+                let k = g.lays[j]
+                sc.lay_count[k] = sc.lay_count[k] + 1
+                sc.lay_bits[k / 64] = sc.lay_bits[k / 64] | (1u64 << (k % 64))
+                layers = layers + 1
+            }
+        }
+    }
+    {
+        let h = std.hash.Blake3.derive_key(TEST_CONE_DOMAIN)
+        sc.head.clear()
+        bind.Pack.pack(units, mut sc.head.items)
+        h.update(sc.head.view_of())
+        let keys: [u8] = g.keys.view_of()
+        let n = g.flags.len()
+        let nw = bits.len()
+        sc.body.clear()
+        let run_on = false
+        let run_start: u64 = 0u64
+        for wi in 0..nw {
+            let word = bits[wi]
+            let base = wi * 64u64
+            if word == 0u64 {
+                if run_on {
+                    let end = if base < n { base } else { n }
+                    sc.body.push_bytes(keys[g.key_at[run_start]..g.key_at[end]])
+                    run_on = false
+                }
+            } else if word == std.u64.MAX && base + 64u64 <= n {
+                if !run_on { run_start = base; run_on = true }
+            } else {
+                let cur = word
+                let b: u64 = 0u64
+                if run_on {
+                    if (cur & 1u64) == 0u64 {
+                        sc.body.push_bytes(keys[g.key_at[run_start]..g.key_at[base]])
+                        run_on = false
+                    } else {
+                        let ones = (cur ^ std.u64.MAX).trailing_zeros()
+                        let end = base + ones
+                        if end >= n {
+                            sc.body.push_bytes(keys[g.key_at[run_start]..g.key_at[n]])
+                            run_on = false
+                            break
+                        }
+                        sc.body.push_bytes(keys[g.key_at[run_start]..g.key_at[end]])
+                        run_on = false
+                        b = ones
+                        cur = cur >> ones
+                    }
+                }
+                while cur != 0u64 {
+                    let z = cur.trailing_zeros()
+                    b = b + z
+                    if base + b >= n { break }
+                    cur = cur >> z
+                    let rs = base + b
+                    let ones = (cur ^ std.u64.MAX).trailing_zeros()
+                    if b + ones == 64u64 && base + 64u64 < n {
+                        run_start = rs
+                        run_on = true
+                        break
+                    }
+                    let re = if base + b + ones < n { base + b + ones } else { n }
+                    sc.body.push_bytes(keys[g.key_at[rs]..g.key_at[re]])
+                    if ones >= 64u64 { break }
+                    b = b + ones
+                    cur = cur >> ones
+                }
+            }
+        }
+        if run_on { sc.body.push_bytes(keys[g.key_at[run_start]..g.key_at[n]]) }
+        h.update(sc.body.view_of())
+        sc.head.clear()
+        bind.Pack.pack(layers, mut sc.head.items)
+        h.update(sc.head.view_of())
+        let lay_keys: [u8] = g.lay_keys.view_of()
+        sc.body.clear()
+        for w in 0..sc.lay_bits.len() {
+            let m: u64 = sc.lay_bits[w]
+            sc.lay_bits[w] = 0u64
+            while m != 0u64 {
+                let k = w * 64 + m.trailing_zeros()
+                m = m & (m - 1u64)
+                let count = sc.lay_count[k]
+                cone_repeat(mut sc.body, lay_keys[g.lay_key_at[k]..g.lay_key_at[k + 1]], count)
+                sc.lay_count[k] = 0u64
+            }
+        }
+        h.update(sc.body.view_of())
+        blood.hash_from_bytes(h.finish())
+    }
+}

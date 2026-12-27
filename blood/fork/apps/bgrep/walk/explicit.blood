@@ -1,0 +1,212 @@
+/// Parallel fan-out for runs of explicit non-`-` file operands when output order is unconstrained.
+/// Uses `walk.compute_fd_plan` to respect `RLIMIT_NOFILE`, admits only non-materializing paths
+/// (`is_count_only` or `is_direct_human`) with bounded field separators and no `-z` / `--heading` / `--null-data`,
+/// and returns deferred indices sorted in original operand order.
+namespace bgrep
+
+priv const EXPLICIT_PAR_MIN_ROOTS: u64 = 16u64
+priv const EXPLICIT_PAR_MAX_BYTES: u64 = 2_097_152u64
+priv const EXPLICIT_PAR_LINES_MAX_BYTES: u64 = 131_072u64
+priv const EXPLICIT_PAR_LINES_MAX_OUT: u64 = 1_048_576u64
+
+priv struct ExplicitErr {
+    priv path: std.bytes.Bytes,
+    priv code: i32,
+}
+
+priv struct ExplicitWorkerOut {
+    priv totals: Totals,
+    priv matched: bool,
+    priv had_error: bool,
+    priv buf_out: std.bytes.Bytes,
+    priv dir_idxs: Vec<u64>,
+    priv serial_idxs: Vec<u64>,
+    priv errs: Vec<ExplicitErr>,
+}
+
+priv fn can_par_explicit_roots(opts: Options, color: bool, workers: u64, sink_mode: SinkMode) -> bool {
+    !opts.is_sorted() && workers > 1u64 && opts.roots.len() >= EXPLICIT_PAR_MIN_ROOTS
+        && !(opts.mode is .Files) && !(sink_mode is SinkMode.LineFlush) && !opts.stop_on_match()
+        && !opts.heading && !opts.search_zip && !opts.null_data
+        && field_sep_bytes(opts).len <= 8u64 && field_context_sep_bytes(opts).len <= 8u64
+        && (is_count_only(opts) || is_direct_human(opts, color, file_shape(opts)))
+}
+
+priv fn make_explicit_worker_opts(opts: Options) -> Options {
+    let w_opts: Options = copy_options(opts)
+    w_opts.threads = 1u64
+    w_opts.roots = []
+    w_opts
+}
+
+priv fn flush_worker_sink(mut local_sink: std.bytes.Bytes, stop_flag: std.sync.Atomic<u64>, out_mx: std.sync.Mutex<i32>) -> bool needs { std.os.Libc } {
+    if local_sink.len() == 0u64 { return false }
+    let stop: bool = out_mx.with(|mut first_err: i32| -> bool {
+        if first_err != 0i32 { return true }
+        try { flush(mut local_sink)?; false } catch { std.os.Errno { code } => { first_err = code; true } }
+    })
+    local_sink.clear()
+    if stop { stop_flag.store(1u64, std.sync.Ordering.Release) }
+    stop
+}
+
+priv fn run_explicit_worker(
+    roots: [std.bytes.Bytes], w_opts: Options, e: Engine, color: bool,
+    sink_mode: SinkMode, batch: u64, next_idx: std.sync.Atomic<u64>,
+    stop_flag: std.sync.Atomic<u64>, out_mx: std.sync.Mutex<i32>,
+) -> ExplicitWorkerOut needs { std.os.Libc, std.tasks.Tasks } {
+    let is_buffered: bool = sink_mode is SinkMode.Buffer
+    let is_count: bool = is_count_only(w_opts)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let local_sink: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if is_buffered { 4096u64 } else { OUT_CHUNK })
+    let ctx: Ctx = Ctx.new(0u64, 0u64)
+    let w_totals: Totals = Totals {}
+    let matched: bool = false
+    let had_error: bool = false
+    let dir_idxs: Vec<u64> = []
+    let serial_idxs: Vec<u64> = []
+    let errs: Vec<ExplicitErr> = []
+    let st: std.sys.CStat = std.sys.zero_stat()
+    loop {
+        if stop_flag.load(std.sync.Ordering.Acquire) != 0u64 { break }
+        let lo: u64 = next_idx.fetch_add(batch, std.sync.Ordering.AcqRel)
+        if lo >= roots.len { break }
+        let hi: u64 = if roots.len - lo < batch { roots.len } else { lo + batch }
+        for ri in lo..hi {
+            if stop_flag.load(std.sync.Ordering.Acquire) != 0u64 { break }
+            let rv: [u8] = roots[ri].view_of()
+            let st_res: Result<i64, i32> = try { let _ = stat_of(rv, mut st)?; .Ok(std.sys.stat_size(st)) } catch { std.os.Errno { code } => .Err(code) }
+            match st_res {
+                .Err(code) => {
+                    had_error = true
+                    if !w_opts.no_messages { errs.push(ExplicitErr { path: roots[ri].clone(), code }) }
+                },
+                .Ok(fsize_i) => {
+                    let kind: u16 = std.sys.stat_mode(st) & 0xF000u16
+                    let fsize: u64 = if fsize_i < 0i64 { EXPLICIT_PAR_MAX_BYTES + 1u64 } else { fsize_i.to_u64() }
+                    if kind == 0x4000u16 {
+                        dir_idxs.push(ri)
+                    } else if kind != 0x8000u16 || fsize > EXPLICIT_PAR_MAX_BYTES
+                        || (!is_count && (fsize > EXPLICIT_PAR_LINES_MAX_BYTES || rv.len > 4096u64 || fsize * (rv.len + 64u64) > EXPLICIT_PAR_LINES_MAX_OUT))
+                    {
+                        serial_idxs.push(ri)
+                    } else {
+                        // Call search_file directly (search_zip is excluded) so non-EPIPE unit
+                        // diagnostics stay buffered in errs and flush only after workers join.
+                        let sres: Result<Option<FileHit>, i32> = try {
+                            .Ok(.Some(search_file(rv, w_opts, e, color, .Explicit, mut scratch, mut local_sink, mut ctx, SinkMode.Buffer)?))
+                        } catch {
+                            std.os.Errno { code } => .Err(code),
+                            NotFound { .. } => .Err(std.os.EINVAL),
+                        }
+                        match sres {
+                            .Ok(.Some(hit)) => if record_hit(mut w_totals, hit) { matched = true },
+                            .Ok(.None) => (),
+                            .Err(code) => if code == std.os.EPIPE {
+                                stop_flag.store(1u64, std.sync.Ordering.Release)
+                                out_mx.with(|mut first_err: i32| { if first_err == 0i32 { first_err = code } })
+                                break
+                            } else {
+                                had_error = true
+                                if !w_opts.no_messages { errs.push(ExplicitErr { path: roots[ri].clone(), code }) }
+                            },
+                        }
+                        if !is_buffered && local_sink.len() >= OUT_CHUNK && flush_worker_sink(mut local_sink, stop_flag, out_mx) {
+                            break
+                        }
+                    }
+                },
+            }
+        }
+    }
+    if !is_buffered {
+        if stop_flag.load(std.sync.Ordering.Acquire) == 0u64 {
+            let _ = flush_worker_sink(mut local_sink, stop_flag, out_mx)
+        } else {
+            local_sink.clear()
+        }
+    }
+    ExplicitWorkerOut { totals: w_totals, matched, had_error, buf_out: local_sink, dir_idxs, serial_idxs, errs }
+}
+
+/// Searches a run of explicit non-`-` regular files in parallel. Caller supplies single-threaded
+/// `w_opts` (built once via `make_explicit_worker_opts`) to avoid cloning `opts.roots` per worker
+/// or per `-`-separated run. Returns directory and deferred file indices sorted ascending.
+priv fn par_search_explicit_roots(
+    roots: [std.bytes.Bytes], w_opts: Options, e: Engine, color: bool,
+    workers: u64, sink_mode: SinkMode, mut totals: Totals, mut status: RunResult,
+    mut sink: std.bytes.Bytes,
+) -> (Vec<u64>, Vec<u64>) needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    if !(sink_mode is SinkMode.Buffer) && sink.len() > 0u64 { flush(mut sink)? }
+    let plan: walk.FdPlan = walk.compute_fd_plan(if std.os.target_os() == 1u8 && workers > 8u64 { 8u64 } else { workers })
+    let w: u64 = if plan.workers > roots.len { roots.len } else if plan.workers < 1u64 { 1u64 } else { plan.workers }
+    let batch: u64 = if roots.len < w * 32u64 {
+        let b: u64 = (roots.len + w - 1u64) / w
+        if b < 4u64 { 4u64 } else { b }
+    } else {
+        32u64
+    }
+    let next_idx: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let stop_flag: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let out_mx: std.sync.Mutex<i32> = std.sync.Mutex.new(0i32)
+    let outs: Vec<ExplicitWorkerOut> = std.tasks.run_workers<ExplicitWorkerOut>(w, |_wi: u64| -> ExplicitWorkerOut {
+        run_explicit_worker(roots, w_opts, e, color, sink_mode, batch, next_idx, stop_flag, out_mx)
+    })
+    let _ = std.sync.Atomic.into_inner<u64>(move next_idx)
+    let _ = std.sync.Atomic.into_inner<u64>(move stop_flag)
+    let first_err: i32 = std.sync.Mutex.into_inner<i32>(move out_mx)
+    let all_dirs: Vec<u64> = []
+    let all_serial: Vec<u64> = []
+    for item in move outs {
+        let ExplicitWorkerOut { totals: wt, matched, had_error, buf_out, dir_idxs, serial_idxs, errs } = move item
+        totals.add(wt)
+        if matched { status.matched = true }
+        if had_error { status.had_error = true }
+        if (sink_mode is SinkMode.Buffer) && buf_out.len() > 0u64 { sink.push_bytes(buf_out.view_of()) }
+        for di in move dir_idxs { all_dirs.push(di) }
+        for si in move serial_idxs { all_serial.push(si) }
+        if !w_opts.no_messages {
+            for err in move errs { std.sys.Stdio.eprintln(fmt_errno_msg(err.path.view_of(), err.code)) }
+        }
+    }
+    all_dirs.sort()
+    all_serial.sort()
+    if first_err != 0i32 { fail std.os.Errno { code: first_err } }
+    (all_dirs, all_serial)
+}
+
+/// Drains sorted directory and deferred-file indices in ascending operand order, flushing any
+/// preceding batch of directories before each serial operand (e.g. a FIFO waiting on a directory).
+priv fn drain_explicit_deferred(
+    slice: [std.bytes.Bytes], dir_idxs: [u64], serial_idxs: [u64],
+    opts: Options, e: Engine, color: bool, workers: u64, sink_mode: SinkMode,
+    mut totals: Totals, mut status: RunResult, mut scratch: std.bytes.Bytes,
+    mut sink: std.bytes.Bytes, mut ctx: Ctx,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } fails { std.os.Errno, NotFound } {
+    let pending_dirs: Vec<std.bytes.Bytes> = []
+    let di: u64 = 0u64
+    let si: u64 = 0u64
+    while di < dir_idxs.len || si < serial_idxs.len {
+        if di < dir_idxs.len && (si >= serial_idxs.len || dir_idxs[di] < serial_idxs[si]) {
+            pending_dirs.push(slice[dir_idxs[di]].clone())
+            di += 1u64
+        } else {
+            if pending_dirs.len() > 0u64 {
+                let dir_out: ParDirOutcome = par_search_dirs_unsorted(pending_dirs.view_of(), .Keep, opts, e, color, workers, sink_mode, mut totals, mut sink, mut ctx)?
+                pending_dirs.clear()
+                if dir_out.had_error { status.had_error = true }
+                if dir_out.matched { status.matched = true }
+            }
+            if search_one_seq(slice[serial_idxs[si]].view_of(), opts, e, color, .Explicit, mut totals, mut status, mut scratch, mut sink, mut ctx, sink_mode)? {
+                status.matched = true
+            }
+            if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+            si += 1u64
+        }
+    }
+    if pending_dirs.len() > 0u64 {
+        let dir_out: ParDirOutcome = par_search_dirs_unsorted(pending_dirs.view_of(), .Keep, opts, e, color, workers, sink_mode, mut totals, mut sink, mut ctx)?
+        if dir_out.had_error { status.had_error = true }
+        if dir_out.matched { status.matched = true }
+    }
+}

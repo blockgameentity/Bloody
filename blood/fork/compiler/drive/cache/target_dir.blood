@@ -1,0 +1,406 @@
+/// Store-directory open/create and per-target query-cache directory traversal and pinning.
+///
+/// Kept under `compiler/drive/cache/` so both `cli/run.blood` (`<db>/run`) and
+/// `session/execute.blood` (`k2-cache/targets/<digest>/<leaf>`) share the same `<db>` open/create
+/// validation and POSIX write-bit rules without `session/` reaching into `cli/`.
+namespace blood.drive
+
+/// POSIX owner-only `0o700` permission mode.
+priv const RUN_POSIX_MODE_0700: u32 = 0o700
+/// POSIX group and other write bits (`0o022`).
+priv const RUN_POSIX_GROUP_OTHER_WRITE: u16 = 0o022
+/// POSIX sticky bit (`0o1000`).
+priv const RUN_POSIX_STICKY: u16 = 0o1000
+
+/// Whether [[qv2_open_target_cache_dir_for]] only checks existing segments or creates missing ones.
+@derive(Copy, Eq)
+priv enum TargetDirMode { VerifyExisting, EnsureCreated }
+
+/// Whether a POSIX target-cache directory allows group/other write bits when sticky (`<db>`).
+@derive(Copy, Eq)
+priv enum TargetDirWritePolicy { NoGroupOtherWrite, AllowSticky }
+
+/// Verified descriptors kept open across a path-based `daemon_open_store` call so the target
+/// leaf directory (and, on POSIX, any existing initialized `cursor`) stays pinned against reuse.
+priv struct Qv2TargetDirPin {
+    priv dir: std.os.DirFd
+    priv dir_id: Option<std.sys.FileId>
+    priv cursor: Option<std.os.DirFd>
+    priv cursor_id: Option<std.sys.FileId>
+    priv cursor_had_head: bool
+}
+
+/// Whether POSIX directory mode bits satisfy `policy`: neither group- nor world-writable, or
+/// sticky when `policy` is `AllowSticky`.
+priv fn dir_mode_write_ok(mode: u16, policy: TargetDirWritePolicy) -> bool {
+    let sticky_ok = (policy is .AllowSticky) && (mode & RUN_POSIX_STICKY) != 0
+    (mode & RUN_POSIX_GROUP_OTHER_WRITE) == 0 || sticky_ok
+}
+
+priv fn run_split_dir_parent_leaf_in(
+    flavor: std.path.PathFlavor,
+    path: str,
+) -> Option<(str, str)> {
+    let clean = std.path.trim_dir_in(flavor, path)
+    let is_win = flavor is .Windows
+    let is_root = clean == ""
+        || clean == "/"
+        || (is_win && (
+            clean == "\\"
+                || blood.drive_core.path_is_drive_root(clean)
+                || blood.drive_core.path_is_unc_root(clean)
+        ))
+    if is_root { return .None }
+    let cut: Option<u64> = .None
+    for i in 0..clean.len() {
+        if std.path.is_sep_in(flavor, clean.byte(i)) { cut = .Some(i) }
+    }
+    let parent: str = match cut {
+        .None => "."
+        .Some(0) => if is_win && clean.byte(0) == '\\' { "\\" } else { "/" }
+        .Some(c) => std.path.trim_dir_in(flavor, clean[0..c + 1].clone())
+    }
+    let leaf: str = match cut {
+        .Some(c) => clean[c + 1..clean.len()].clone()
+        .None => clean
+    }
+    if leaf == "" || leaf == "." || leaf == ".." { return .None }
+    .Some((parent, leaf))
+}
+
+/// Whether an existing POSIX store directory `st` is owned by `uid` and safe against rename
+/// swaps by another local user (neither group- nor world-writable unless sticky).
+priv fn run_db_dir_stat_ok(st: std.sys.CStat, uid: u32) -> bool {
+    std.sys.stat_uid(st) == uid && dir_mode_write_ok(std.sys.stat_mode(st), .AllowSticky)
+}
+
+priv fn run_open_db_err(path: str, code: i32) -> HostRefusal {
+    if code == std.os.ELOOP || code == std.os.ENOTDIR {
+        return HostRefusal { text: "refusing symlinked or non-directory store path at $path" }
+    }
+    HostRefusal { text: "cannot open '$path' (errno $code)" }
+}
+
+priv fn run_refuse_db_dir(path: str) -> HostRefusal {
+    HostRefusal {
+        text: "refusing store directory at $path: it must be a directory you own and not writable by group or others without the sticky bit",
+    }
+}
+
+/// Open `clean_db` (already normalized via [[k2_strip_trailing_dot_segs]]) without following a
+/// final symlink, creating any missing ancestors and `clean_db` segment-by-segment on POSIX with
+/// mode `0o755` adjusted to `(raw & 0o755) | 0o700` when freshly created (so `umask 0000` never
+/// leaves `0o777` ancestors and `umask 0177` never leaves `0o600` directories that block
+/// `mkdirat`). Assumes pre-existing ancestor directories above `clean_db` (and the existing
+/// `anchor`) are trusted by the caller rather than non-sticky directories writable by other local
+/// users.
+priv fn run_open_or_create_db_dir(
+    clean_db: str,
+    uid: u32,
+) -> std.os.DirFd needs { std.os.Libc } fails { HostRefusal } {
+    if std.os.target() is .Windows {
+        provide { std.sys.SystemFs } {
+            try { std.sys.Fs.make_dir_all(clean_db)? } catch {
+                std.sys.IoError { kind, path } => fail HostRefusal {
+                    text: "cannot create '$path': ${kind.message()}",
+                }
+            }
+        }
+        return match move (try std.os.DirFd.open_dir_nofollow(clean_db)) {
+            .Ok(d) => move d
+            .Err(std.os.Errno { code }) => fail run_open_db_err(clean_db, code)
+        }
+    }
+    let flavor = std.path.host_flavor()
+    let anchor = clean_db.clone()
+    let leaves: Vec<str> = []
+    let probe = std.sys.zero_stat()
+    while leaves.len() < 4096 && std.os.lstat_code(anchor, mut probe) == std.os.ENOENT {
+        let .Some((parent, leaf)) = run_split_dir_parent_leaf_in(flavor, anchor) else { break }
+        leaves.push(leaf)
+        anchor = parent
+    }
+    if leaves.len() == 0 {
+        let db_fd: std.os.DirFd = match move (try std.os.DirFd.open_dir_nofollow(clean_db)) {
+            .Ok(d) => d
+            .Err(std.os.Errno { code }) => fail run_open_db_err(clean_db, code)
+        }
+        {
+            errdefer std.os.DirFd.close_quiet(move db_fd)
+            let st = match (try db_fd.borrow().fstat()) {
+                .Ok(v) => v
+                .Err(_) => fail run_refuse_db_dir(clean_db)
+            }
+            if !run_db_dir_stat_ok(st, uid) { fail run_refuse_db_dir(clean_db) }
+        }
+        return move db_fd
+    }
+    let cur: std.os.DirFd = match move (try std.os.DirFd.open_dir(anchor)) {
+        .Ok(d) => d
+        .Err(std.os.Errno { code }) => fail run_open_db_err(anchor, code)
+    }
+    {
+        errdefer std.os.DirFd.close_quiet(move cur)
+        let cur_path = anchor
+        let i = leaves.len()
+        while i > 0 {
+            i -= 1
+            let leaf = leaves[i]
+            cur_path = std.path.join_in(flavor, cur_path, leaf)
+            let made: bool = try {
+                cur.mkdir_at_bytes(leaf, blood.host.STORE_DIR_MODE)?
+                true
+            } catch {
+                std.os.Errno { code } => if code == std.os.EEXIST { false } else {
+                    fail HostRefusal { text: "cannot create '$cur_path' (errno $code)" }
+                }
+            }
+            let next: std.os.DirFd = match move (try cur.open_dir_at_nofollow(leaf)) {
+                .Ok(d) => d
+                .Err(std.os.Errno { code }) => fail run_open_db_err(cur_path, code)
+            }
+            {
+                errdefer std.os.DirFd.close_quiet(move next)
+                let st = match (try next.borrow().fstat()) {
+                    .Ok(v) => v
+                    .Err(_) => fail run_refuse_db_dir(cur_path)
+                }
+                if made {
+                    if std.sys.stat_uid(st) != uid { fail run_refuse_db_dir(cur_path) }
+                    let raw = std.sys.stat_mode(st).to_u32() & 0o777
+                    let want = (raw & blood.host.STORE_DIR_MODE) | RUN_POSIX_MODE_0700
+                    if want != raw {
+                        let ok: bool = try {
+                            std.os.fchmod(next.raw_fd(), want)?
+                            run_db_dir_stat_ok(next.borrow().fstat()?, uid)
+                        } catch {
+                            std.os.Errno { .. } => false
+                        }
+                        if !ok { fail run_refuse_db_dir(cur_path) }
+                    }
+                } else if !run_db_dir_stat_ok(st, uid) {
+                    fail run_refuse_db_dir(cur_path)
+                }
+            }
+            std.os.DirFd.close_quiet(move cur)
+            cur = move next
+        }
+    }
+    move cur
+}
+
+priv fn qv2_close_target_dir_pin(move pin: Qv2TargetDirPin) needs { std.os.Libc } {
+    let Qv2TargetDirPin { dir, cursor, .. } = move pin
+    if move cursor is .Some(c) { std.os.DirFd.close_quiet(move c) }
+    std.os.DirFd.close_quiet(move dir)
+}
+
+priv fn qv2_target_dir_err(path: str, code: i32) -> HostRefusal {
+    if code == std.os.ELOOP {
+        return HostRefusal { text: "refusing symbolic link in target cache path '$path'" }
+    }
+    if code == std.os.ENOTDIR {
+        return HostRefusal { text: "refusing non-directory in target cache path '$path'" }
+    }
+    HostRefusal { text: blood.drive_core.io_code_text(path, code) }
+}
+
+priv fn qv2_check_target_dir_fd(
+    dir: std.os.DirFd,
+    path: str,
+    euid: u32,
+    policy: TargetDirWritePolicy,
+) needs { std.os.Libc } fails { HostRefusal } {
+    let st = match (try hc_dir_fd_stat_owned_by(dir, euid)) {
+        .Ok(s) => s
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.EPERM {
+                fail HostRefusal { text: "refusing target cache directory not owned by caller at '$path'" }
+            }
+            fail qv2_target_dir_err(path, code)
+        }
+    }
+    if std.os.target() is .Windows | .Wasm { return }
+    if !dir_mode_write_ok(std.sys.stat_mode(st), policy) {
+        fail HostRefusal { text: "refusing group- or world-writable target cache directory at '$path'" }
+    }
+}
+
+priv fn qv2_ensure_child_dir(
+    parent: std.os.DirFd,
+    seg: str,
+    path: str,
+    euid: u32,
+) -> std.os.DirFd needs { std.os.Libc } fails { HostRefusal } {
+    let next = match move (try hc_open_child_dir_nofollow(parent, seg)) {
+        .Ok(d) => d
+        .Err(std.os.Errno { code }) => {
+            if code != std.os.ENOENT { fail qv2_target_dir_err(path, code) }
+            let mk_code: i32 = try {
+                parent.mkdir_at_bytes(seg, blood.host.STORE_DIR_MODE)?
+                0
+            } catch {
+                std.os.Errno { code: mc } => mc
+            }
+            if mk_code != 0 && mk_code != std.os.EEXIST { fail qv2_target_dir_err(path, mk_code) }
+            match move (try hc_open_child_dir_nofollow(parent, seg)) {
+                .Ok(d) => d
+                .Err(std.os.Errno { code: oc }) => fail qv2_target_dir_err(path, oc)
+            }
+        }
+    }
+    {
+        errdefer std.os.DirFd.close_quiet(move next)
+        qv2_check_target_dir_fd(next, path, euid, .NoGroupOtherWrite)?
+    }
+    move next
+}
+
+/// Ensure `<db>` and `<db>/k2-cache` exist with safe POSIX modes (`0o755` when created, matching
+/// [[run_open_or_create_db_dir]] and [[qv2_check_target_dir_fd]]) before opening the store for a
+/// `.BranchGreen` cross-target build.
+priv fn qv2_ensure_db_and_cache(
+    db: str,
+    euid: u32,
+) needs { std.os.Libc } fails { HostRefusal } {
+    let flavor = std.path.host_flavor()
+    let clean_db = k2_strip_trailing_dot_segs(flavor, db)
+    let db_fd = run_open_or_create_db_dir(clean_db, euid)?
+    defer std.os.DirFd.close_quiet(move db_fd)
+    let cache_path = std.path.join_in(flavor, clean_db, K2_CACHE_LEAF)
+    let cache_fd = qv2_ensure_child_dir(db_fd, K2_CACHE_LEAF, cache_path, euid)?
+    std.os.DirFd.close_quiet(move cache_fd)
+}
+
+/// Traverse (and under `EnsureCreated`, create) `k2-cache/targets/<digest_hex>/<leaf>` inside
+/// `db` using `O_NOFOLLOW | O_DIRECTORY` at every step, reusing [[run_open_or_create_db_dir]]
+/// for `db` and [[hc_dir_fd_stat_owned_by]] plus POSIX write-bit rejection on `k2-cache`,
+/// `targets`, `<digest_hex>`, `<leaf>`, and any existing `cursor` child under `build`/`image`.
+/// Returns the pinned leaf descriptor (and, on POSIX, any existing `cursor` containing `HEAD`),
+/// or `None` when `VerifyExisting` stops at a missing segment.
+priv fn qv2_open_target_cache_dir_for(
+    db: str,
+    digest_hex: str,
+    leaf: str,
+    mode: TargetDirMode,
+    euid: u32,
+) -> Option<Qv2TargetDirPin> needs { std.os.Libc } fails { HostRefusal } {
+    let flavor = std.path.host_flavor()
+    let clean_db = k2_strip_trailing_dot_segs(flavor, db)
+    let cur: std.os.DirFd = if mode is .EnsureCreated {
+        run_open_or_create_db_dir(clean_db, euid)?
+    } else {
+        match move (try std.os.DirFd.open_dir_nofollow(clean_db)) {
+            .Ok(d) => {
+                {
+                    errdefer std.os.DirFd.close_quiet(move d)
+                    qv2_check_target_dir_fd(d, clean_db, euid, .AllowSticky)?
+                }
+                move d
+            }
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.ENOENT { return .None }
+                fail qv2_target_dir_err(clean_db, code)
+            }
+        }
+    }
+    errdefer std.os.DirFd.close_quiet(move cur)
+    let segs: Vec<str> = [K2_CACHE_LEAF, K2_TARGETS_LEAF, digest_hex.clone()]
+    if leaf != "" { segs.push(leaf.clone()) }
+    let cur_path = clean_db
+    for seg in segs {
+        cur_path = std.path.join_in(flavor, cur_path, seg)
+        let next: std.os.DirFd = if mode is .EnsureCreated {
+            qv2_ensure_child_dir(cur, seg, cur_path, euid)?
+        } else {
+            let d = match move (try hc_open_child_dir_nofollow(cur, seg)) {
+                .Ok(v) => v
+                .Err(std.os.Errno { code }) => {
+                    if code == std.os.ENOENT {
+                        std.os.DirFd.close_quiet(move cur)
+                        return .None
+                    }
+                    fail qv2_target_dir_err(cur_path, code)
+                }
+            }
+            {
+                errdefer std.os.DirFd.close_quiet(move d)
+                qv2_check_target_dir_fd(d, cur_path, euid, .NoGroupOtherWrite)?
+            }
+            move d
+        }
+        std.os.DirFd.close_quiet(move cur)
+        cur = move next
+    }
+    let dir_id = k2_std_fd_id(cur)
+    let cursor_id: Option<std.sys.FileId> = .None
+    let cursor_had_head = false
+    let cursor: Option<std.os.DirFd> = if leaf == "build" || leaf == "image" {
+        let cursor_path = std.path.join_in(flavor, cur_path, "cursor")
+        match move (try hc_open_child_dir_nofollow(cur, "cursor")) {
+            .Ok(cfd) => {
+                {
+                    errdefer std.os.DirFd.close_quiet(move cfd)
+                    qv2_check_target_dir_fd(cfd, cursor_path, euid, .NoGroupOtherWrite)?
+                }
+                cursor_had_head = (try cfd.fstatat_bytes("HEAD", std.os.AT_SYMLINK_NOFOLLOW)).is_ok()
+                cursor_id = k2_std_fd_id(cfd)
+                if !(std.os.target() is .Windows) && cursor_had_head {
+                    .Some(move cfd)
+                } else {
+                    std.os.DirFd.close_quiet(move cfd)
+                    .None
+                }
+            }
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.ENOENT { fail qv2_target_dir_err(cursor_path, code) }
+                .None
+            }
+        }
+    } else { .None }
+    .Some(Qv2TargetDirPin {
+        dir: move cur,
+        dir_id,
+        cursor: move cursor,
+        cursor_id,
+        cursor_had_head,
+    })
+}
+
+priv fn qv2_check_target_cache_dir(
+    db: str,
+    digest_hex: str,
+    leaf: str,
+    mode: TargetDirMode,
+) needs { std.os.Libc } fails { HostRefusal } {
+    let euid = blood.drive_core.dir_cache_euid()
+    if move qv2_open_target_cache_dir_for(db, digest_hex, leaf, mode, euid)? is .Some(pin) {
+        qv2_close_target_dir_pin(move pin)
+    }
+}
+
+priv fn qv2_verify_target_dir_pin(
+    pin: Qv2TargetDirPin,
+    cache_dir: str,
+    store_dir: str,
+    euid: u32,
+) needs { std.os.Libc } fails { HostRefusal } {
+    if !k2_std_same_dir(cache_dir, pin.dir_id) {
+        fail HostRefusal { text: "refusing target cache directory at '$cache_dir': directory changed after opening" }
+    }
+    if pin.cursor_had_head {
+        if !k2_std_same_dir(store_dir, pin.cursor_id) {
+            fail HostRefusal { text: "refusing target cache cursor at '$store_dir': directory changed after opening" }
+        }
+        return
+    }
+    let cfd = match move (try hc_open_child_dir_nofollow(pin.dir, "cursor")) {
+        .Ok(d) => d
+        .Err(std.os.Errno { code }) => fail qv2_target_dir_err(store_dir, code)
+    }
+    defer std.os.DirFd.close_quiet(move cfd)
+    qv2_check_target_dir_fd(cfd, store_dir, euid, .NoGroupOtherWrite)?
+    if !k2_std_same_dir(store_dir, k2_std_fd_id(cfd)) {
+        fail HostRefusal { text: "refusing target cache cursor at '$store_dir': directory changed after opening" }
+    }
+}

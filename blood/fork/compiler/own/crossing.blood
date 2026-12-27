@@ -1,0 +1,655 @@
+/// Judgment J7, concurrency crossing (plan §2.3): what a `Tasks.fork` job may capture, the state
+/// of a layer a job reaches, declared `Portable`/`Shareable` evidence and generic callees' slot
+/// bounds, and the body's own inferred `slot_bounds`.
+namespace blood.own;
+
+priv struct CrossingResult {
+    priv diags: Vec<CheckDiag>
+    priv slot_bounds: Vec<blood.SlotBound>
+}
+
+/// How many reads and fills a worker value may pass through before its literal is out of reach.
+priv const CX_WORKER_HOPS: u64 = 8
+
+/// Service and layer crossing strength required of an evidence row or worker closure body.
+/// `Scoped` covers `Tasks.fork` and `ServiceShareable`; `Shareable` covers `CallbackShareable`
+/// (and `Tasks` layer dependencies); `Stateless` covers `Threads.spawn_raw`, `CallbackDetached`,
+/// and `ServiceStateless`, where the worker may outlive the caller's `provide` frame.
+@derive(Copy, Eq)
+priv enum ServiceCrossing { Scoped, Shareable, Stateless }
+
+priv fn ServiceCrossing.rank(req: ServiceCrossing) -> u8 {
+    match req {
+        .Scoped => 0u8
+        .Shareable => 1u8
+        .Stateless => 2u8
+    }
+}
+
+/// Crossing strength required by a service-domain `SlotBoundKind` (domain 1).
+priv fn ServiceCrossing.of_bound(kind: blood.SlotBoundKind) -> ServiceCrossing fails { blood.Unsupported } {
+    match kind {
+        .ServiceShareable => .Scoped
+        .ServiceStateless => .Stateless
+        _ => fail sg_malformed(0)
+    }
+}
+
+/// Published service-domain `SlotBoundKind` for `req` (free function so sibling `worker.blood`
+/// can call it; `priv` companion methods are file-local).
+priv fn service_crossing_bound(req: ServiceCrossing) -> blood.SlotBoundKind {
+    match req {
+        .Scoped | .Shareable => .ServiceShareable
+        .Stateless => .ServiceStateless
+    }
+}
+
+/// Callback crossing strength required of a callable value formal.
+@derive(Copy, Eq)
+priv enum CallbackCrossing { Scoped, Detached }
+
+/// Crossing strength required by a callback-domain `SlotBoundKind` (domain 2).
+priv fn CallbackCrossing.of_bound(kind: blood.SlotBoundKind) -> CallbackCrossing fails { blood.Unsupported } {
+    match kind {
+        .CallbackShareable => .Scoped
+        .CallbackDetached => .Detached
+        _ => fail sg_malformed(0)
+    }
+}
+
+/// Published callback-domain `SlotBoundKind` for `kind` (free function for sibling `worker.blood`).
+priv fn callback_crossing_bound(kind: CallbackCrossing) -> blood.SlotBoundKind {
+    match kind {
+        .Scoped => .CallbackShareable
+        .Detached => .CallbackDetached
+    }
+}
+
+/// Records `req` in `seen` and returns `true` only when `seen` did not already cover `req`, so a
+/// weaker `ServiceShareable` check never suppresses a later `ServiceStateless` check.
+priv fn cx_note_checked(mut seen: Option<ServiceCrossing>, req: ServiceCrossing) -> bool {
+    match seen {
+        .Some(prev) if prev.rank() >= req.rank() => false
+        _ => {
+            seen = .Some(req)
+            true
+        }
+    }
+}
+
+/// J7 over one body, needing only its types and callee summaries. One diagnostic per offending
+/// op or evidence row; bounds come back sorted by slot with one merged kind each.
+priv fn crossing_judge(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, oracle: CalleeOracle) -> CrossingResult fails { blood.Unsupported } {
+    crossing_judge_in(g, g, Option<u32>.None, env, domains, oracle)?
+}
+
+/// J7 over `g` inside enclosing definition `owner` (and its signature row `self_row`, when
+/// known, so standalone `Callee.SelfRef` calls resolve `Sig.generics` directly). Closure IDs
+/// still address `g.closures.rows` so `sg_closure_sig` keeps its own closure table.
+priv fn crossing_judge_in(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, domains: BodyDomains, oracle: CalleeOracle) -> CrossingResult fails { blood.Unsupported } {
+    crossing_judge_with_tbl(g, owner, g, self_row, env, domains, oracle)?
+}
+
+priv fn crossing_judge_with_tbl(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tbl: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, domains: BodyDomains, oracle: CalleeOracle) -> CrossingResult fails { blood.Unsupported } {
+    let out = crossing_body(g, cl_tbl, owner, self_row, CrossingScope.Root, env, domains, oracle)?
+    for cl in g.closures.rows {
+        if cl.body.blocks.rows.len() == 0 { continue }
+        // Only direct children share this body's local coordinates. Keep their flat IDs;
+        // unrelated siblings and ancestors must never enter this body's remapping. A closure
+        // that makes none is judged as it stands, with no copy.
+        let body = if cl.body.ops.rows.any(|op| op is blood.cfg.Op.Closure) {
+            let child = cl.clone()
+            let referenced = Vec.filled(g.closures.rows.len(), false)
+            for op in cl.body.ops.rows {
+                if op is blood.cfg.Op.Closure { closure } {
+                    let i = blood.Ordinal.index(closure)
+                    if i >= referenced.len() { fail sg_malformed(0) }
+                    referenced[i] = true
+                }
+            }
+            for i in 0..g.closures.rows.len() {
+                child.body.closures.append(if referenced[i] { g.closures.rows[i].clone() }
+                    else { blood.cfg.CfgClosure { params: [], captures: [], ret: cl.ret, body: blood.cfg.Cfg { entry: blood.Ordinal.of(0) } } })
+            }
+            check_closure_input(g, child)?
+        } else { check_closure_input(g, cl)? }
+        let d = build_body_domains_from(body, env, oracle.slot_sigs, [])?
+        let co = build_callee_oracle_with_tbl(body, owner, cl_tbl, self_row, env, mut d, oracle.slot_sigs, oracle.self_sig, oracle.group_sigs)?
+        let judged = crossing_body(body, cl_tbl, owner, self_row, CrossingScope.Closure, env, d, co)?
+        for diag in judged.diags { out.diags.push(diag.clone()) }
+        for bound in judged.slot_bounds { note_slot_bound(mut out.slot_bounds, bound) }
+    }
+    out.slot_bounds = sorted_slot_bounds(out.slot_bounds)
+    out
+}
+
+/// Index into `oracle.slot_sigs` of the published bounds for an impl evidence slot, if any.
+@inline
+priv fn impl_slot_bounds(env: blood.Sigs, oracle: CalleeOracle, slot: blood.SlotPath) -> Option<u64> {
+    let .Some(si) = impl_evidence_slot(env, slot) else { return Option.None }
+    if si >= oracle.slot_sigs.len() { return Option.None }
+    let .Some(cs) = oracle.slot_sigs[si] else { return Option.None }
+    if cs.slot_bounds.len() == 0 { return Option.None }
+    Option.Some(si)
+}
+
+/// Closure IDs address the enclosing graph's flat table, including in a closure's body: `root`
+/// is that graph, the one place every closure's own body is whole (a closure judged as `g`
+/// carries only its direct children).
+priv fn cx_needs_check(g: blood.cfg.Cfg, env: blood.Sigs, oracle: CalleeOracle) -> bool {
+    for e in g.evidence {
+        if e is blood.Evidence.Impl { slot, .. } {
+            if blood.row_from(env, std.u32.MAX, slot) is Option.Some(row) && row.to_u64() < env.sig_count() && blood.crossing_trait_sig(env.sig_view(row.to_u64())) is Option.Some { return true }
+            if impl_slot_bounds(env, oracle, slot) is Option.Some { return true }
+        }
+    }
+    for i in 0..g.ops.rows.len() {
+        match g.ops.rows[i] {
+            blood.cfg.Op.Call { callee, .. } => {
+                if callee is .Op { slot, op: which } && (cx_service_op(env, slot, which, STD_TASKS_ORIGIN, "fork") || cx_service_op(env, slot, which, blood.STD_SYS_THREADS_ORIGIN, "spawn_raw")) { return true }
+                // A monomorphic callee taking `f: |u64| -> u64 from {}` has bounds too (`CallbackShareable`).
+                let si = oracle_sig_idx(oracle, i); if si != std.u32.MAX && oracle.summaries[si.to_u64()].slot_bounds.len() != 0 { return true }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv enum CrossingScope { Root, Closure }
+
+/// `scope`: `CrossingScope.Root` when `g` is the definition's own body, so its formals are
+/// the slots a `CallbackShareable` bound names (a closure judged as `g` has formals of its own).
+/// `root` holds the flat closure table for `g`; `owner` (with optional `self_row`) is the
+/// enclosing definition whose `header` and `Sig.generics` govern `SelfRef`/`Member` calls.
+priv fn crossing_body(g: blood.cfg.Cfg, root: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Option<u32>, scope: CrossingScope, env: blood.Sigs, domains: BodyDomains, oracle: CalleeOracle) -> CrossingResult fails { blood.Unsupported } {
+    if !cx_needs_check(g, env, oracle) { return CrossingResult { diags: [], slot_bounds: [] } }
+    let m = type_memo_new()
+    let bounds: Vec<blood.SlotBound> = []
+    let diags: Vec<CheckDiag> = []
+    let defs = own_temp_defs(g, TempDefMode.Last)
+    for e in 0..g.evidence.len() {
+        if g.evidence[e] is blood.Evidence.Impl { slot, args, .. } {
+            if blood.row_from(env, std.u32.MAX, slot) is Option.Some(row) && row.to_u64() < env.sig_count() {
+                let site = cx_evidence_site(g, e)
+                if blood.crossing_trait_sig(env.sig_view(row.to_u64())) is Option.Some(kind) {
+                    if args.len() == 0 { fail sg_malformed(0) }
+                    if !cx_meets(g, env, mut m, args[0], kind, mut bounds)? { diags.push(cx_bound_diag(site, blood.SlotBound { slot: 0, kind })) }
+                }
+            }
+        }
+    }
+    for i in 0..g.ops.rows.len() {
+        let op: blood.cfg.OpId = blood.Ordinal.of(i)
+        let site = g.op_site(op)
+        match g.ops.rows[i] {
+            blood.cfg.Op.Call { callee, args, type_args, evidence, .. } => {
+                if callee is blood.Callee.Op { slot, op: which } {
+                    if cx_service_op(env, slot, which, STD_TASKS_ORIGIN, "fork") {
+                        if cx_spawn(
+                            g, root, owner, self_row, scope is .Root, env, mut m, oracle, defs,
+                            op, site, args, mut bounds,
+                        )? is .Some(d) {
+                            diags.push(d)
+                        }
+                    } else if cx_service_op(env, slot, which, blood.STD_SYS_THREADS_ORIGIN, "spawn_raw") {
+                        if cx_thread_spawn(g, root, owner, self_row, scope, env, mut m, oracle, defs, op, args, mut bounds)? is .Some(v) { diags.push(cx_worker_diag(site, v)) }
+                    }
+                }
+                let si = oracle_sig_idx(oracle, i)
+                if si != std.u32.MAX {
+                    let s = oracle.summaries[si.to_u64()]
+                    for b in s.slot_bounds {
+                        if b.kind.is_service() {
+                            let req = ServiceCrossing.of_bound(b.kind)?
+                            match cx_service_ev_range(owner, self_row, env, callee, type_args.len(), evidence.len(), b.slot, i.to_u32())? {
+                                .Some(range) => {
+                                    let failed = for pos in range.0..range.1 {
+                                        if cx_layer_violation(g, owner, self_row, env, mut m, oracle, evidence[pos], 0, req, mut bounds)? is .Some(v) {
+                                            diags.push(cx_worker_diag(site, v))
+                                            break true
+                                        }
+                                    } else { false }
+                                    if failed { break }
+                                }
+                                .None => note_slot_bound(mut bounds, b)
+                            }
+                        } else if b.kind.is_callback() {
+                            let kind = CallbackCrossing.of_bound(b.kind)?
+                            if cx_callback_arg(g, root, owner, self_row, scope is .Root, env, domains, mut m, oracle, defs, args, b.slot, kind, mut bounds)? is .Some(v) { diags.push(cx_worker_diag(site, v)); break }
+                        } else if type_args.len() != 0 {
+                            if b.slot.to_u64() >= type_args.len() { fail sg_gap(i.to_u32(), .Generics) }
+                            if !cx_meets(g, env, mut m, type_args[b.slot.to_u64()], b.kind, mut bounds)? { diags.push(cx_bound_diag(site, b)); break }
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    cx_check_impl_evidence_bounds(g, root, owner, self_row, env, mut m, oracle, mut bounds, mut diags)?
+    CrossingResult { diags, slot_bounds: sorted_slot_bounds(bounds) }
+}
+
+priv fn cx_has_worker_at(diags: Vec<CheckDiag>, site: blood.Site) -> bool {
+    for d in diags { if d.code is blood.Code.WorkerViolation && d.site == site { return true } }
+    false
+}
+
+@derive(Copy)
+priv enum CxImplEvSpan { Slice { start: u64, end: u64 }, ImplNeeds { start: u64, end: u64 }, Whole }
+
+/// Counts evidence-bearing (`!foreign`, non-empty ops) Blood services in `needs` resolved from
+/// `row` (`std.u32.MAX` walks the root slot table via `blood.row_at`), matching `blood_needs` in
+/// the type checker and linker. Returns `None` when any need fails to resolve.
+priv fn cx_blood_needs_from(env: blood.Sigs, row: u32, needs: Vec<blood.SlotPath>) -> Option<u64> {
+    let count: u64 = 0
+    for p in needs {
+        let r = blood.row_from(env, row, p) ?? return Option<u64>.None
+        if r.to_u64() >= env.sig_count() { return Option<u64>.None }
+        if blood.Sig.takes_evidence(env.sig_view(r.to_u64())) { count += 1 }
+    }
+    Option<u64>.Some(count)
+}
+
+priv fn cx_ev_is_nested(g: blood.cfg.Cfg, eid: blood.EvidenceId) -> bool {
+    for ev in g.evidence {
+        if ev is blood.Evidence.Impl { inner, .. } && inner.contains(eid) { return true }
+    }
+    false
+}
+
+@derive(Copy)
+priv enum CxEvRecvMode {
+    DirectOp
+    WrittenRoute { slot: view blood.SlotPath, routes: view Vec<blood.LayerRoute> }
+}
+
+priv fn cx_check_ev_recv_callee(env: blood.Sigs, mode: CxEvRecvMode, callee: blood.Callee, mut seen: Option<u32>) -> bool {
+    match mode {
+        CxEvRecvMode.DirectOp => {
+            let Option.Some { value: op } = sg_call_recv_op(env, callee) else { return false }
+            match seen {
+                Option.Some { value: prev } => prev == op
+                Option.None => {
+                    seen = Option.Some { value: op }
+                    true
+                }
+            }
+        }
+        CxEvRecvMode.WrittenRoute { slot, routes } => {
+            let blood.Callee.Op { slot: svc_slot, op: which } = callee else { return false }
+            let Option.Some { value: flat } = blood.layer_op_index(env, slot, svc_slot, which) else { return false }
+            if flat.to_u64() >= routes.len() || !(routes[flat.to_u64()] is blood.LayerRoute.Written) { return false }
+            seen = Option.Some { value: 0u32 }
+            true
+        }
+    }
+}
+
+priv fn cx_scan_ev_recv_call(env: blood.Sigs, mode: CxEvRecvMode, callee: blood.Callee, evidence: Vec<blood.EvidenceId>, eid: blood.EvidenceId, mut seen: Option<u32>) -> bool {
+    for k in 0..evidence.len() {
+        if evidence[k] != eid { continue }
+        if k != 0 || !cx_check_ev_recv_callee(env, mode, callee, mut seen) { return false }
+    }
+    true
+}
+
+priv fn cx_scan_ev_recv_in(body: blood.cfg.Cfg, env: blood.Sigs, mode: CxEvRecvMode, eid: blood.EvidenceId, mut seen: Option<u32>) -> bool {
+    for row in body.ops.rows {
+        if row is blood.cfg.Op.Call { callee, evidence, .. } && !cx_scan_ev_recv_call(env, mode, callee, evidence, eid, mut seen) { return false }
+    }
+    for sc in body.spliced_calls {
+        if !cx_scan_ev_recv_call(env, mode, sc.callee, sc.evidence, eid, mut seen) { return false }
+    }
+    true
+}
+
+priv fn cx_scan_ev_recv_closures(closures: Vec<blood.cfg.CfgClosure>, g_ev: Vec<blood.Evidence>, env: blood.Sigs, mode: CxEvRecvMode, eid: blood.EvidenceId, mut seen: Option<u32>) -> bool {
+    for cl in closures {
+        // Closures inherit a verbatim clone of the enclosing table via `cfg_share_closure_tables`;
+        // require exact equality to skip synthetic closures whose evidence tables differ.
+        if cl.body.blocks.rows.len() != 0 && cl.body.evidence == g_ev && !cx_scan_ev_recv_in(cl.body, env, mode, eid, mut seen) { return false }
+    }
+    true
+}
+
+/// Scans `g`, `owner`, and every non-empty closure in `owner` and `root` sharing `g.evidence` for
+/// uses of `e`. Returns `Some(seen)` only when `e` is never nested in `Evidence.Impl.inner`,
+/// appears only as `evidence[0]`, and every matching callee passes `mode` (at least once).
+priv fn cx_scan_ev_recv(g: blood.cfg.Cfg, root: blood.cfg.Cfg, owner: blood.cfg.Cfg, env: blood.Sigs, mode: CxEvRecvMode, e: u64) -> Option<u32> {
+    let eid: blood.EvidenceId = blood.Ordinal.of(e)
+    if cx_ev_is_nested(g, eid) { return Option<u32>.None }
+    let seen: Option<u32> = Option<u32>.None
+    if !cx_scan_ev_recv_in(g, env, mode, eid, mut seen) { return Option<u32>.None }
+    // Require exact table equality; see the `cfg_share_closure_tables` note in `cx_scan_ev_recv_closures`.
+    if owner.evidence == g.evidence && !cx_scan_ev_recv_in(owner, env, mode, eid, mut seen) { return .None }
+    if !cx_scan_ev_recv_closures(owner.closures.rows, g.evidence, env, mode, eid, mut seen) { return Option<u32>.None }
+    if !cx_scan_ev_recv_closures(root.closures.rows, g.evidence, env, mode, eid, mut seen) { return Option<u32>.None }
+    seen
+}
+
+/// If `e` is used strictly as the receiver (`evidence[0]`) of direct `Callee.Op` trait calls to a
+/// single op `op` across `g`, `owner`, and every closure body sharing `g.evidence` (never at
+/// `ei > 0`, never nested in another `Evidence.Impl.inner`, and never as a non-trait or mixed-op
+/// call), returns `Some(op)`; otherwise `None` (union-shaped `inner`).
+priv fn cx_impl_evidence_direct_op(g: blood.cfg.Cfg, root: blood.cfg.Cfg, owner: blood.cfg.Cfg, env: blood.Sigs, e: u64) -> Option<u32> {
+    cx_scan_ev_recv(g, root, owner, env, CxEvRecvMode.DirectOp, e)
+}
+
+/// Whether `e` (a `SigNode.Layer` with at least one `LayerRoute.Inherited`) can reach a non-`Written`
+/// route across `g`, `owner`, and every closure body sharing `g.evidence`. Returns `false` only
+/// when every use of `e` is `evidence[0]` of a direct `Callee.Op` whose `layer_op_index` resolves
+/// to `LayerRoute.Written` (and at least one such use exists).
+priv fn cx_layer_reaches_inherited(g: blood.cfg.Cfg, root: blood.cfg.Cfg, owner: blood.cfg.Cfg, env: blood.Sigs, slot: blood.SlotPath, routes: Vec<blood.LayerRoute>, e: u64) -> bool {
+    cx_scan_ev_recv(g, root, owner, env, CxEvRecvMode.WrittenRoute { slot, routes }, e) is Option.None
+}
+
+/// Map a published `ServiceShareable` bound slot `param` on `g.evidence[e]` (`Evidence.Impl`) to
+/// the span of `inner` it governs, failing closed when the target sig is missing or `inner` is
+/// truncated.
+/// - `blood.INHERITED_SELF_SLOT` (copied by `body_shared` from an inherited `Service` default op)
+///   validates `inner_len == n_bounds + n_needs` and yields `Whole` only when `e` can reach a
+///   non-`Written` route; written-op-only uses and layers whose inherited sibling has no
+///   `ServiceShareable` keep exact `Slice` indexing via `cx_generics_ev_range`.
+/// - `SigNode.Impl` ops index their own `op_needs` after `n_bounds`, while direct calls encode
+///   only `impl_op_needs(op)` (`traits.impl_call`) and bound uses encode `impl_needs_union`. When
+///   `op_needs` is non-empty, validate `need_idx < union_n` and require `inner_len - n_bounds` to
+///   match `union_n` (or `op_n` for a single-op direct call), returning `n_bounds..inner_len` (empty
+///   for a needs-free direct op) while keeping trait bounds `0..n_bounds` untouched.
+/// - Known conservative over-rejections (sound, deferred as P2s): `body_shared` merges `Service`
+///   default `slot_bounds` service-wide (per-default provenance requires per-op `FactsSig` bounds),
+///   and `sig.sg_evidence_service_bound` still checks the whole receiver on direct `Callee.Op`.
+priv fn cx_impl_service_ev_range(g: blood.cfg.Cfg, root: blood.cfg.Cfg, owner: blood.cfg.Cfg, env: blood.Sigs, slot: blood.SlotPath, param: u32, inner_len: u64, e: u64) -> CxImplEvSpan fails { blood.Unsupported } {
+    let row = blood.row_from(env, std.u32.MAX, slot) ?? fail sg_malformed(0)
+    if row.to_u64() >= env.sig_count() { fail sg_malformed(0) }
+    let sig = env.sig_view(row.to_u64())
+    let n_bounds: u64 = 0
+    for gp in sig.generics {
+        if gp.bounds.len() > inner_len - n_bounds { fail sg_malformed(0) }
+        n_bounds += gp.bounds.len()
+    }
+    if param == blood.INHERITED_SELF_SLOT {
+        let blood.SigNode.Layer { needs, routes, .. } = sig.node else { fail sg_malformed(0) }
+        if !routes.any(|r| r is blood.LayerRoute.Inherited) { fail sg_malformed(0) }
+        let n_needs = cx_blood_needs_from(env, row, needs) ?? fail sg_malformed(0)
+        if inner_len - n_bounds != n_needs { fail sg_malformed(0) }
+        return if cx_layer_reaches_inherited(g, root, owner, env, slot, routes, e) { CxImplEvSpan.Whole } else { CxImplEvSpan.Slice { start: 0, end: 0 } }
+    }
+    if sig.node is blood.SigNode.Impl { target, op_needs, .. } && param.to_u64() >= sig.generics.len() {
+        let need_idx = param.to_u64() - sig.generics.len()
+        if op_needs.len() != 0u64 {
+            let Option.Some { value: tr } = blood.sig_walk(env, row, target, 0) else { fail sg_malformed(0) }
+            if tr.to_u64() >= env.sig_count() { fail sg_malformed(0) }
+            let blood.SigNode.Trait { ops: declared, .. } = env.sig_view(tr.to_u64()).node else { fail sg_malformed(0) }
+            if op_needs.len() != declared.len() { fail sg_malformed(0) }
+            let union_n = cx_blood_needs_from(env, row, blood.impl_needs_union(op_needs)) ?? fail sg_malformed(0)
+            if need_idx >= union_n { fail sg_malformed(0) }
+            let ok_len = inner_len - n_bounds == union_n
+            if !ok_len && cx_impl_evidence_direct_op(g, root, owner, env, e) is Option.Some { value: op } {
+                if op.to_u64() >= op_needs.len() { fail sg_malformed(0) }
+                let op_n = cx_blood_needs_from(env, row, blood.impl_op_needs(op_needs, op)) ?? fail sg_malformed(0)
+                ok_len = inner_len - n_bounds == op_n
+            }
+            if !ok_len { fail sg_malformed(0) }
+            return CxImplEvSpan.ImplNeeds { start: n_bounds, end: inner_len }
+        }
+        let _ = cx_generics_ev_range(sig.generics, param, inner_len) ?? fail sg_malformed(0)
+        return CxImplEvSpan.ImplNeeds { start: n_bounds, end: inner_len }
+    }
+    let range = cx_generics_ev_range(sig.generics, param, inner_len) ?? fail sg_malformed(0)
+    CxImplEvSpan.Slice { start: range.0, end: range.1 }
+}
+
+/// Check published `Portable`/`Shareable` (`domain == 0`) and `ServiceShareable` (`domain == 1`)
+/// bounds on every `Evidence.Impl` row in `g.evidence`. Direct `Callee.Op` checking in
+/// `sg_op_slot_bounds` skips `domain == 0` bounds, and a wrapper calling through `Evidence.Bound`
+/// (`fn go() needs { Runner }`) hides `ServiceShareable` until the concrete layer/impl is wired.
+/// Runs after the `Op.Call` pass and suppresses duplicate `WorkerViolation` diagnostics at the
+/// same `site` while still letting `cx_layer_violation` forward `Evidence.Bound` requirements.
+priv fn cx_check_impl_evidence_bounds(g: blood.cfg.Cfg, root: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, mut m: TypeMemo, oracle: CalleeOracle, mut bounds: Vec<blood.SlotBound>, mut diags: Vec<CheckDiag>) fails { blood.Unsupported } {
+    for e in 0..g.evidence.len() {
+        let blood.Evidence.Impl { slot, args, inner } = g.evidence[e] else { continue }
+        let Option.Some { value: si } = impl_slot_bounds(env, oracle, slot) else { continue }
+        let Option.Some { value: cs } = oracle.slot_sigs[si] else { continue }
+        let site = cx_evidence_site(g, e)
+        let checked_impl_needs: Option<ServiceCrossing> = .None
+        let checked_whole: Option<ServiceCrossing> = .None
+        for b in cs.slot_bounds {
+            if b.kind.is_service() {
+                let req = ServiceCrossing.of_bound(b.kind)?
+                let span = cx_impl_service_ev_range(g, root, owner, env, slot, b.slot, inner.len(), e)?
+                match span {
+                    .Whole => {
+                        if !cx_note_checked(mut checked_whole, req) { continue }
+                        if cx_layer_violation(g, owner, self_row, env, mut m, oracle, blood.Ordinal.of(e), 0, req, mut bounds)? is .Some(v) {
+                            if !cx_has_worker_at(diags, site) { diags.push(cx_worker_diag(site, v)) }
+                            break
+                        }
+                    }
+                    .Slice { start, end } | .ImplNeeds { start, end } => {
+                        if span is .ImplNeeds && !cx_note_checked(mut checked_impl_needs, req) { continue }
+                        let failed = for pos in start..end {
+                            if cx_layer_violation(g, owner, self_row, env, mut m, oracle, inner[pos], 0, req, mut bounds)? is .Some(v) {
+                                if !cx_has_worker_at(diags, site) { diags.push(cx_worker_diag(site, v)) }
+                                break true
+                            }
+                        } else { false }
+                        if failed { break }
+                    }
+                }
+            } else if !b.kind.is_callback() {
+                if b.slot.to_u64() >= args.len() { fail sg_gap(0, .Generics) }
+                if !cx_meets(g, env, mut m, args[b.slot.to_u64()], b.kind, mut bounds)? {
+                    diags.push(cx_bound_diag(site, b))
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn cx_not_portable() -> Option<blood.WorkerViolation> { Option.Some(blood.WorkerViolation.CaptureNotPortable) }
+
+priv fn cx_detached_capture() -> Option<blood.WorkerViolation> { .Some(.DetachedCapture) }
+
+priv fn cx_worker_diag(
+    site: blood.Site,
+    v: blood.WorkerViolation,
+    capture: Option<WorkerCapture> = .None,
+) -> CheckDiag {
+    let why: Why = .Worker { violation: v.clone(), capture: capture.clone() }
+    CheckDiag { code: .WorkerViolation, site, why }
+}
+
+priv fn cx_bound_diag(site: blood.Site, bound: blood.SlotBound) -> CheckDiag {
+    CheckDiag { code: blood.Code.TraitImpl, site, why: Why.Bound { bound } }
+}
+
+/// The call whose evidence list names row `e`, else the whole body.
+priv fn cx_evidence_site(g: blood.cfg.Cfg, e: u64) -> blood.Site {
+    for i in 0..g.ops.rows.len() {
+        if g.ops.rows[i] is blood.cfg.Op.Call { evidence, .. } && evidence.contains(blood.Ordinal.of(e)) { return g.op_site(blood.Ordinal.of(i)) }
+    }
+    blood.Site.Whole
+}
+
+/// Whether `ty` (in `g.types`) meets `kind`; only when it does are its per-slot obligations kept.
+/// `m` memoizes walks over `g`'s own table alone.
+priv fn cx_meets(g: blood.cfg.Cfg, env: blood.Sigs, mut m: TypeMemo, ty: blood.TyId, kind: blood.SlotBoundKind, mut bounds: Vec<blood.SlotBound>) -> bool fails { blood.Unsupported } {
+    cx_meets_in(g.header.hash, g.types, env, mut m, 0u32, ty, kind, mut bounds)?
+}
+
+priv fn cx_meets_in(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut m: TypeMemo, home: u32, ty: blood.TyId, kind: blood.SlotBoundKind, mut bounds: Vec<blood.SlotBound>) -> bool fails { blood.Unsupported } {
+    let pending: Vec<blood.SlotBound> = []
+    let p = if blood.SlotBoundKind.needs_portable(kind) {
+        tm_walk_crossing_in(dh, types, env, 0u32, CrossingQ.Portable, mut m, mut pending, [StackFrame { id: home, q: CrossingQ.Portable, guards: 0u32 }], home, ty, 0u32, 0u32)?.value == 0u8
+    } else { true }
+    let s = if p && blood.SlotBoundKind.needs_shareable(kind) {
+        tm_walk_crossing_in(dh, types, env, 0u32, CrossingQ.Shareable, mut m, mut pending, [StackFrame { id: home, q: CrossingQ.Shareable, guards: 0u32 }], home, ty, 0u32, 0u32)?.value == 0u8
+    } else { p }
+    if s { for b in pending { note_slot_bound(mut bounds, b) } }
+    s
+}
+
+/// Substitute and check `inherited` trait-default `slot_bounds` in `impl_sig`'s own generic
+/// coordinates (`0..trait_arity-1` map to `impl_args`, `trait_arity` maps to `impl_self_ty`).
+/// Satisfied concrete obligations are discharged; remaining generic obligations are merged into
+/// `bounds`; failing concrete obligations return a `Code.TraitImpl` diagnostic; service bounds
+/// (`ServiceShareable`, `ServiceStateless`) are refused cleanly because `INHERITED_SELF_SLOT`
+/// applies only to `Layer`s; out-of-range slots and callback bounds fail closed with
+/// `Construct.Malformed`.
+pub fn remap_impl_trait_bounds(
+    impl_sig: blood.Sig,
+    own_row: Option<u32>,
+    env: blood.Sigs,
+    trait_arity: u64,
+    impl_args: Vec<blood.TyId>,
+    impl_self_ty: blood.TyId,
+    inherited: Vec<blood.SlotBound>,
+    mut bounds: Vec<blood.SlotBound>,
+) -> Option<blood.Diag> fails { blood.Unsupported } {
+    if impl_args.len() != trait_arity { fail sg_malformed(0) }
+    let m = type_memo_new()
+    let (types, home): (blood.Types, u32) = match own_row {
+        Option.Some(row) => {
+            if row.to_u64() >= env.sig_count() || env.sig_view(row.to_u64()).hash != impl_sig.hash { fail sg_malformed(0) }
+            let param_nodes: Vec<blood.TyNode> = [blood.TyNode.Param { index: p.to_u32() } for p in 0..impl_sig.generics.len()]
+            let param_args: Vec<ArgKey> = [ArgKey { home: 0u32, ty: blood.Ordinal.of(p) } for p in 0..impl_sig.generics.len()]
+            let id = tm_intern(mut m, FrameKey { table: TypeTable.Sig { row }, scope: VariantScope.Any, args: param_args })
+            (blood.Types { nodes: param_nodes }, id)
+        }
+        Option.None => (impl_sig.types.clone(), 0u32)
+    }
+    for b in inherited {
+        if b.kind.is_service() {
+            let what = if ServiceCrossing.of_bound(b.kind)? is .Stateless { "stateless shareable" } else { "shareable" }
+            return .Some(blood.Diag {
+                code: .OwnershipUncertified,
+                site: .Whole,
+                args: [.Word { text: "inherited trait default requires a ${what} service bound on slot ${b.slot}, which a trait impl cannot forward" }],
+            })
+        } else if b.kind.is_callback() {
+            fail sg_malformed(0)
+        } else {
+            let slot_i = b.slot.to_u64()
+            if slot_i > trait_arity { fail sg_malformed(0) }
+            let sub_ty = if slot_i < trait_arity { impl_args[slot_i] } else { impl_self_ty }
+            if !cx_meets_in(impl_sig.hash, types, env, mut m, home, sub_ty, b.kind, mut bounds)? {
+                return .Some(render_bound_diag(.Whole, b))
+            }
+        }
+    }
+    Option.None
+}
+
+/// The state field that keeps the layer at `row` (instantiated at `args`) to one thread: its
+/// first `let` that is not both `Shareable` and `Portable` (the second excludes a `CancelToken`,
+/// Shareable by view but never state a worker reaches). None when every thread may read the
+/// layer at once; a rigid parameter then records its bound for the instantiation site to prove.
+priv fn layer_thread_local(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut m: TypeMemo, row: u32, args: Vec<blood.TyId>, mut bounds: Vec<blood.SlotBound>) -> Option<str> fails { blood.Unsupported } {
+    if row.to_u64() >= env.sig_count() { fail sg_malformed(0) }
+    let state = blood.layer_state_fields(env.sig_view(row.to_u64()))
+    if state.len() == 0 { return Option<str>.None }
+    let frame_args: Vec<ArgKey> = []
+    for ty in args { frame_args.push(ArgKey { home: 0, ty }) }
+    let home = tm_intern(mut m, FrameKey { table: TypeTable.Sig { row }, scope: VariantScope.Any, args: frame_args })
+    let found: Vec<blood.SlotBound> = []
+    for f in state {
+        let w = tm_walk_crossing_in(dh, types, env, 0, CrossingQ.Shareable, mut m, mut found, [StackFrame { id: home, q: CrossingQ.Shareable, guards: 0 }], home, f.ty, 0, 0)?
+        let p = tm_walk_crossing_in(dh, types, env, 0, CrossingQ.Portable, mut m, mut found, [StackFrame { id: home, q: CrossingQ.Portable, guards: 0 }], home, f.ty, 0, 0)?
+        if w.value != 0 || p.value != 0 { return Option.Some(f.name.clone()) }
+    }
+    for b in found { note_slot_bound(mut bounds, b) }
+    Option<str>.None
+}
+
+/// The state field that keeps a layer worker closure `ci` reaches to one thread: a layer some
+/// call in the worker's body (or in a closure made there) is wired to, itself or as what
+/// another layer needs. A layer no worker reaches keeps to its one thread, whatever its state
+/// holds, so only a worker asks. A service the worker reaches as its function's own `needs` has
+/// no layer yet: the function is judged again, here, once one is wired in.
+/// `seen` holds, per closure of `root`, 0 until the walk enters it, 1 while the walk is inside it
+/// and 2 once it reached no layer: copies of a defer's action share the closures made in it, so
+/// a closure is reached by many paths and walked once.
+/// Translates a `ServiceShareable` slot against a callee's signature generics into the half-open
+/// call-site `evidence` range `(start, end)` (matching `expand_cfg.x_bound_ev_pos`). A service need
+/// (`p >= gen.len()`) maps to its single entry; a type parameter (`p < gen.len()`) maps to all of
+/// its trait-bound entries (conservative when a parameter has multiple bounds, because `SlotBound`
+/// carries no bound ordinal yet — per-bound precision is a separate wire-format follow-up). Returns
+/// `None` when `p` names an unbounded type parameter or the range exceeds `ev_len`.
+priv fn cx_generics_ev_range(gen: Vec<blood.SigGeneric>, param: u32, ev_len: u64) -> Option<(u64, u64)> {
+    let p = param.to_u64()
+    let limit = if p < gen.len() { p } else { gen.len() }
+    let pos: u64 = if p < gen.len() { 0 } else { p - gen.len() }
+    if pos > ev_len { return Option<(u64, u64)>.None }
+    for q in 0..limit {
+        let nb = gen[q].bounds.len()
+        if nb > ev_len - pos { return Option<(u64, u64)>.None }
+        pos += nb
+    }
+    let count: u64 = if p < gen.len() { gen[p].bounds.len() } else { 1 }
+    if count == 0 || count > ev_len - pos { return Option<(u64, u64)>.None }
+    Option<(u64, u64)>.Some((pos, pos + count))
+}
+
+/// Maps a callee's `ServiceShareable` bound slot to its half-open call-site `evidence` range
+/// (matches `expand_cfg.x_bound_ev_pos`), or `None` for a `Callee.Local` closure call (which
+/// carries no call-site evidence and shares the enclosing definition's `Evidence.Bound` namespace,
+/// so the caller forwards the bound directly). Fails closed when the callee's signature is missing
+/// or the mapped range falls outside `evidence`.
+priv fn cx_service_ev_range(owner: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, callee: blood.Callee, n_gen: u64, ev_len: u64, param: u32, n: u32) -> Option<(u64, u64)> fails { blood.Unsupported } {
+    let p = param.to_u64()
+    let is_self_member = match callee {
+        blood.Callee.Member { index } => owner.header.group is Option.Some(gm) && gm.index < gm.count && gm.index == index
+        _ => false
+    }
+    let row_opt: Option<u32> = match callee {
+        blood.Callee.Op { .. } => {
+            // `sg_op_slot_bounds` emits `slot` directly as the call-site `evidence` index.
+            if p >= ev_len { fail sg_malformed(n) }
+            return Option<(u64, u64)>.Some((p, p + 1))
+        }
+        blood.Callee.Local { .. } => {
+            if ev_len != 0 { fail sg_malformed(n) }
+            return Option<(u64, u64)>.None
+        }
+        blood.Callee.Slot { slot } => blood.row_at(env, blood.SlotPath { slots: [slot] })
+        blood.Callee.Member { index } => match sg_member_row(owner, env, index) {
+            Option.Some(value) => Option<u32>.Some(value)
+            Option.None => if is_self_member { self_row } else { Option<u32>.None }
+        }
+        blood.Callee.SelfRef => match self_row {
+            Option.Some(value) => Option<u32>.Some(value)
+            Option.None => match owner.header.group {
+                Option.Some(gm) => sg_member_row(owner, env, gm.index)
+                Option.None => Option<u32>.None
+            }
+        }
+    }
+    if row_opt is Option.Some(row) {
+        if row.to_u64() >= env.sig_count() { fail sg_malformed(n) }
+        let sig = env.sig_view(row.to_u64())
+        let range = cx_generics_ev_range(sig.generics, param, ev_len) ?? fail sg_malformed(n)
+        return Option<(u64, u64)>.Some(range)
+    }
+    if !(callee is blood.Callee.SelfRef) && !is_self_member { fail sg_malformed(n) }
+    // Fallback only when `self_row` is `None` and the self row is absent from `env.defs`
+    // (synthetic/isolated callers): `type_args` has length `generics.len()`, and `evidence` holds
+    // every trait bound followed by one entry per evidence-bearing service in `owner.header.needs`.
+    let n_needs = cx_blood_needs_from(env, std.u32.MAX, owner.header.needs) ?? fail sg_malformed(n)
+    if ev_len < n_needs { fail sg_malformed(n) }
+    let n_bounds = ev_len - n_needs
+    if p >= n_gen {
+        let need_idx = p - n_gen
+        if need_idx >= n_needs { fail sg_malformed(n) }
+        let pos = n_bounds + need_idx
+        return Option<(u64, u64)>.Some((pos, pos + 1))
+    }
+    if n_bounds == 0 { fail sg_malformed(n) }
+    if n_gen == 1 { return Option<(u64, u64)>.Some((0, n_bounds)) }
+    if n_bounds == 1 { return Option<(u64, u64)>.Some((0, 1)) }
+    // Without `self_row`'s `Sig.generics`, the bound slice for generic `p` is unknown.
+    fail sg_gap(n, blood.Feature.Generics)
+}

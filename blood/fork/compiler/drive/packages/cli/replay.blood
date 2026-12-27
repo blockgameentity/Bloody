@@ -1,0 +1,831 @@
+/// Lockfile delta calculation, mutation JSON rendering, and replay helpers for `blood pkg`.
+namespace blood.drive;
+
+@derive(std.Json)
+priv struct PkgDeltaEntryJson {
+    priv name: str
+    @std.Json(omit_empty: true) priv version: str = ""
+    @std.Json(omit_empty: true) priv rev: str = ""
+}
+
+@derive(std.Json)
+priv struct PkgUpdateEntryJson {
+    priv name: str
+    priv old_version: str
+    priv new_version: str
+    priv old_rev: str
+    priv new_rev: str
+    @std.Json(omit_empty: true) priv old_allow_ffi: Option<bool> = .None
+    @std.Json(omit_empty: true) priv new_allow_ffi: Option<bool> = .None
+    @std.Json(omit_empty: true) priv caps_added: Vec<str> = []
+    @std.Json(omit_empty: true) priv caps_removed: Vec<str> = []
+    @std.Json(omit_empty: true) priv callbacks_added: Vec<str> = []
+    @std.Json(omit_empty: true) priv callbacks_removed: Vec<str> = []
+    @std.Json(omit_empty: true) priv via: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct PkgMutateOkJson {
+    priv ok: bool
+    priv command: str
+    priv dry_run: bool
+    priv changed: bool
+    priv manifest_changed: bool
+    priv lock_changed: bool
+    @std.Json(omit_empty: true) priv dep: str = ""
+    @std.Json(omit_empty: true) priv rendered: str = ""
+    priv added: Vec<PkgDeltaEntryJson> = []
+    priv updated: Vec<PkgUpdateEntryJson> = []
+    priv removed: Vec<PkgDeltaEntryJson> = []
+}
+
+priv struct PkgLockDelta {
+    priv added: Vec<PkgDeltaEntryJson>
+    priv updated: Vec<PkgUpdateEntryJson>
+    priv removed: Vec<PkgDeltaEntryJson>
+}
+
+/// Resolved commit SHA for a locked dependency, falling back to `rev` when absent.
+priv fn pkg_cli_locked_rev(d: blood.drive_core.LockedDep) -> str {
+    if d.commit != "" { d.commit.clone() } else { d.rev.clone() }
+}
+
+priv fn pkg_cli_diff_lock(prior: blood.drive_core.PackageLock, next: blood.drive_core.PackageLock) -> PkgLockDelta {
+    let added: Vec<PkgDeltaEntryJson> = []
+    let updated: Vec<PkgUpdateEntryJson> = []
+    let removed: Vec<PkgDeltaEntryJson> = []
+    for d in next.deps {
+        match pkg_locked_by_name(prior, d.name) {
+            Option.None => added.push(PkgDeltaEntryJson { name: d.name.clone(), version: d.version.clone(), rev: d.rev.clone() })
+            Option.Some(old) => {
+                let old_at = pkg_cli_locked_rev(old)
+                let new_at = pkg_cli_locked_rev(d)
+                let changed = old.rev != d.rev
+                    || old_at != new_at
+                    || old.hash != d.hash
+                    || old.version != d.version
+                if changed {
+                    let (old_rev, new_rev) = if old_at != new_at {
+                        (old_at, new_at)
+                    } else {
+                        (old.rev.clone(), d.rev.clone())
+                    }
+                    updated.push(PkgUpdateEntryJson {
+                        name: d.name.clone(),
+                        old_version: old.version.clone(),
+                        new_version: d.version.clone(),
+                        old_rev,
+                        new_rev,
+                    })
+                }
+            }
+        }
+    }
+    for old in prior.deps {
+        if pkg_locked_by_name(next, old.name) is Option.None {
+            removed.push(PkgDeltaEntryJson { name: old.name.clone(), version: old.version.clone(), rev: old.rev.clone() })
+        }
+    }
+    PkgLockDelta { added, updated, removed }
+}
+
+priv fn pkg_cli_requested_auth_cached(cache: str, d: blood.drive_core.LockedDep) -> Option<PkgRequestedAuth> needs { std.os.Libc } {
+    let .Some((dir, manifest)) = pkg_cli_offline_manifest(cache, d.hash) else { return .None }
+    (try pkg_cli_extract_requested_auth(dir, manifest, d, .None)).ok()
+}
+
+priv fn pkg_cli_find_requested_auth(requested: Vec<PkgRequestedAuth>, name: str) -> Option<PkgRequestedAuth> {
+    for r in requested {
+        if r.name == name { return .Some(r.clone()) }
+    }
+    .None
+}
+
+priv fn pkg_cli_cap_words_diff(from: Vec<blood.drive_core.Cap>, against: Vec<blood.drive_core.Cap>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in from {
+        if !against.contains(c) { out.push(blood.drive_core.pkg_cap_word(c)) }
+    }
+    out
+}
+
+priv fn pkg_cli_names_diff(from: Vec<str>, against: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in from {
+        if !against.contains(s) { out.push(s.clone()) }
+    }
+    out
+}
+
+/// Like `pkg_cli_diff_lock`, plus requested-manifest authority deltas and shortest transitive
+/// `via` paths for `blood pkg update`. Reuses `after_ext` and `next_requested` already gathered
+/// by `pkg_cli_resolve_and_gate` so unchanged or newly gated trees are not re-hashed or re-scanned.
+priv fn pkg_cli_diff_update(
+    cache: str,
+    root: blood.drive_core.PackageManifest,
+    prior: blood.drive_core.PackageLock,
+    next: blood.drive_core.PackageLock,
+    after_ext: Vec<blood.drive_core.PkgFound>,
+    next_requested: Vec<PkgRequestedAuth>,
+) -> PkgLockDelta needs { std.os.Libc } {
+    let delta = pkg_cli_diff_lock(prior, next)
+    if delta.updated.len() == 0u64 { return delta }
+    for i in 0u64..delta.updated.len() {
+        let name = delta.updated[i].name.clone()
+        let .Some(old) = pkg_locked_by_name(prior, name) else { continue }
+        let .Some(cur) = pkg_locked_by_name(next, name) else { continue }
+        let old_auth = pkg_cli_requested_auth_cached(cache, old)
+        let new_auth: Option<PkgRequestedAuth> = match pkg_cli_find_requested_auth(next_requested, cur.name) {
+            .Some(found) => .Some(found),
+            .None => pkg_cli_requested_auth_cached(cache, cur),
+        }
+        if old_auth is .Some(oa) {
+            delta.updated[i].old_allow_ffi = .Some(oa.allow_ffi)
+        }
+        if new_auth is .Some(na) {
+            delta.updated[i].new_allow_ffi = .Some(na.allow_ffi)
+        }
+        if old_auth is .Some(oa) {
+            if new_auth is .Some(na) {
+                delta.updated[i].caps_added = pkg_cli_cap_words_diff(na.caps, oa.caps)
+                delta.updated[i].caps_removed = pkg_cli_cap_words_diff(oa.caps, na.caps)
+                delta.updated[i].callbacks_added = pkg_cli_names_diff(na.callbacks, oa.callbacks)
+                delta.updated[i].callbacks_removed = pkg_cli_names_diff(oa.callbacks, na.callbacks)
+            }
+        }
+        let grant_root = blood.drive_core.pkg_root_for(root, cur.test_only)
+        let is_direct = for e in grant_root.deps { if e.name == cur.name { break true } } else { false }
+        if !is_direct {
+            let via = pkg_find_via(cache, grant_root.deps, next, after_ext, cur.name)
+            if via.len() >= 2u64 {
+                delta.updated[i].via = via
+            }
+        }
+    }
+    delta
+}
+
+priv fn pkg_cli_format_update_authority(u: PkgUpdateEntryJson) -> str {
+    let parts: Vec<str> = []
+    for c in u.caps_added { parts.push("+$c") }
+    for c in u.caps_removed { parts.push("-$c") }
+    match (u.old_allow_ffi, u.new_allow_ffi) {
+        (.Some(false), .Some(true)) => parts.push("+ffi"),
+        (.Some(true), .Some(false)) => parts.push("-ffi"),
+        (.None, .Some(true)) => parts.push("(prior authority unavailable; requests ffi)"),
+        (.None, .Some(false)) => parts.push("(prior authority unavailable)"),
+        (.Some(_), .None) => parts.push("(new authority unavailable)"),
+        _ => {}
+    }
+    for cb in u.callbacks_added { parts.push("+callback:$cb") }
+    for cb in u.callbacks_removed { parts.push("-callback:$cb") }
+    if parts.len() == 0u64 { return "" }
+    if u.via.len() >= 2u64 {
+        parts.push("(via ${std.text.join(u.via, " -> ")})")
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn pkg_cli_short_rev(rev: str) -> str {
+    if rev.len() > 12u64 && pkg_git_is_commit_sha(rev) { rev[0..12].clone() } else { rev.clone() }
+}
+
+priv fn pkg_cli_render_mutate(
+    cmd: str,
+    dry_run: bool,
+    manifest_changed: bool,
+    lock_changed: bool,
+    dep: str,
+    rendered: str,
+    delta: PkgLockDelta,
+    fmt: blood.diag.RenderFormat,
+    dep_existed: bool,
+) -> blood.diag.Rendered {
+    let changed = manifest_changed || lock_changed
+    if fmt is blood.diag.RenderFormat.Json {
+        return blood.diag.Rendered.json(PkgMutateOkJson {
+            ok: true,
+            command: cmd.clone(),
+            dry_run,
+            changed,
+            manifest_changed,
+            lock_changed,
+            dep: dep.clone(),
+            rendered: rendered.clone(),
+            added: delta.added.clone(),
+            updated: delta.updated.clone(),
+            removed: delta.removed.clone(),
+        }, 0u8)
+    }
+    let prefix = if dry_run { "pkg (dry-run)" } else { "pkg" }
+    let out = ""
+    if !changed {
+        out.push("$prefix: $cmd: unchanged\n")
+    } else if cmd == "add" {
+        if !manifest_changed {
+            let verb = if dry_run { "would reconcile" } else { "reconciled" }
+            out.push("$prefix: $verb lockfile for $dep\n")
+        } else {
+            let verb = if dep_existed {
+                if dry_run { "would update" } else { "updated" }
+            } else {
+                if dry_run { "would add" } else { "added" }
+            }
+            out.push("$prefix: $verb $dep\n")
+            if rendered != "" { out.push("  $rendered\n") }
+        }
+    } else if cmd == "remove" {
+        let verb = if dry_run { "would remove" } else { "removed" }
+        out.push("$prefix: $verb $dep\n")
+    } else {
+        let verb = if dry_run { "would update" } else { "updated" }
+        let n = delta.updated.len() + delta.added.len() + delta.removed.len()
+        out.push("$prefix: $verb lockfile ($n change(s))\n")
+    }
+    for a in delta.added {
+        let ver = if a.version != "" { " ${a.version}" } else { "" }
+        out.push("  + ${a.name}$ver (${pkg_cli_short_rev(a.rev)})\n")
+    }
+    for u in delta.updated {
+        let vpart = if u.old_version != u.new_version { " ${u.old_version} -> ${u.new_version}" } else { "" }
+        let apart = pkg_cli_format_update_authority(u)
+        let asuffix = if apart != "" { " $apart" } else { "" }
+        out.push("  ~ ${u.name}$vpart (${pkg_cli_short_rev(u.old_rev)} -> ${pkg_cli_short_rev(u.new_rev)})$asuffix\n")
+    }
+    for r in delta.removed {
+        let ver = if r.version != "" { " ${r.version}" } else { "" }
+        out.push("  - ${r.name}$ver\n")
+    }
+    let doc = if fmt is blood.diag.RenderFormat.Tty {
+        Option.Some(pkg_build_mutate_doc(cmd, dry_run, manifest_changed, lock_changed, dep, rendered, delta, dep_existed))
+    } else {
+        Option<blood.diag.HumanDoc>.None
+    }
+    blood.diag.Rendered { text: out, code: 0u8, doc }
+}
+
+priv struct PkgFfiReachCtx {
+    priv enabled: bool = false
+    priv before_local: Vec<blood.drive_core.PkgFound> = []
+    priv after_local: Vec<blood.drive_core.PkgFound> = []
+    priv root_entry: str = ""
+    priv target_dir: str = ""
+    priv added_dep: Option<blood.drive_core.DepSpec> = Option.None
+    priv added_test_only: bool = false
+    priv ws_override: Option<blood.drive_core.ManifestWorkspaceOverride> = Option.None
+}
+
+priv fn pkg_cli_root_entry(root_pkg: Option<blood.drive_core.PackageManifest>) -> str {
+    match root_pkg {
+        Option.Some(rp) => rp.entry.clone()
+        Option.None => ""
+    }
+}
+
+priv fn pkg_cli_build_external_found(
+    cache: str,
+    lock: blood.drive_core.PackageLock,
+    selected_found: Vec<blood.drive_core.PkgFound>,
+) -> Vec<blood.drive_core.PkgFound> needs { std.os.Libc } {
+    let out: Vec<blood.drive_core.PkgFound> = []
+    for d in lock.deps {
+        let dir = blood.drive_core.pkg_external_key(d.hash)
+            ?? "${blood.host.EXTERNAL_PACKAGE_PREFIX}/${d.name}"
+        let manifest = match pkg_cli_offline_manifest(cache, d.hash) {
+            Option.Some((_, m)) => m
+            Option.None => {
+                let from_sel = for f in selected_found {
+                    if f.manifest.name == d.name { break Option.Some(f.manifest.clone()) }
+                } else {
+                    Option.None
+                }
+                match from_sel {
+                    Option.Some(m) => m
+                    Option.None => {
+                        let synth_deps: Vec<blood.drive_core.DepSpec> = []
+                        for child_name in d.deps {
+                            let child_ffi = match pkg_locked_by_name(lock, child_name) {
+                                Option.Some(cd) => cd.allow_ffi
+                                Option.None => false
+                            }
+                            synth_deps.push(blood.drive_core.DepSpec { name: child_name.clone(), allow_ffi: child_ffi })
+                        }
+                        blood.drive_core.PackageManifest { name: d.name.clone(), deps: synth_deps }
+                    }
+                }
+            }
+        }
+        out.push(blood.drive_core.PkgFound { dir, manifest })
+    }
+    out
+}
+
+priv fn pkg_cli_join_found(
+    local: Vec<blood.drive_core.PkgFound>,
+    ext: Vec<blood.drive_core.PkgFound>,
+) -> Vec<blood.drive_core.PkgFound> {
+    let all = local.clone()
+    if ext.len() > 0 {
+        all.append_move(move ext.clone())
+    }
+    all
+}
+
+priv fn pkg_cli_ext_declares_ffi(ext_found: Vec<blood.drive_core.PkgFound>, name: view str) -> bool {
+    for f in ext_found {
+        if f.manifest.name == name { return f.manifest.ffi is Option.Some { .. } }
+    }
+    false
+}
+
+priv fn pkg_cli_reachable_ffi_names(
+    local: Vec<blood.drive_core.PkgFound>,
+    ext: Vec<blood.drive_core.PkgFound>,
+    root_entry: str,
+    grants: Vec<blood.drive_core.Grant>,
+) -> (Set<str>, Set<str>) {
+    let all = pkg_cli_join_found(local, ext)
+    let roots = blood.drive_core.pkg_program_roots(all, root_entry)
+    let reach = blood.drive_core.pkg_ffi_reachable(all, roots, grants, false)
+    let local_names = Set.new<str>()
+    for i in 0..local.len() {
+        if reach.contains(i) && all[i].manifest.ffi is Option.Some { .. } {
+            let _ = local_names.insert_str_view(all[i].manifest.name)
+        }
+    }
+    let ext_names = Set.new<str>()
+    for i in local.len()..all.len() {
+        if reach.contains(i) {
+            let _ = ext_names.insert_str_view(all[i].manifest.name)
+        }
+    }
+    (local_names, ext_names)
+}
+
+priv fn pkg_cli_fail_unreachable_ffi(
+    all: Vec<blood.drive_core.PkgFound>,
+    roots: Vec<u64>,
+    target: str,
+    is_external: bool,
+) fails { PkgFault } {
+    let kind = if is_external { "external FFI dependency" } else { "local FFI package" }
+    let missing = blood.drive_core.pkg_ffi_blocking_local_edges(all, roots, target, is_external)
+    if missing.len() > 0 {
+        fail PkgFault {
+            why: "$kind '$target' is not reachable from any workspace program root: local edge ${std.text.join(missing, ", ")} does not set allow_ffi: true (no files modified; approve allow_ffi: true on the upstream local edge first)",
+        }
+    }
+    fail PkgFault {
+        why: "$kind '$target' is not reachable from any workspace program root via allow_ffi edges or a root grant (no files modified)",
+    }
+}
+
+/// Verify that every ordinary external package newly granted FFI (via the edited edge, lock change,
+/// or newly declared `ffi` block on update), every local package declaring `ffi`, and every package
+/// previously FFI-reachable before the edit remains reachable from a workspace program root under
+/// the shared `pkg_table` root and FFI walk.
+priv fn pkg_cli_check_ffi_reachability_in(
+    cache: str,
+    before_local: Vec<blood.drive_core.PkgFound>,
+    after_local: Vec<blood.drive_core.PkgFound>,
+    root_entry: str,
+    before_grants: Vec<blood.drive_core.Grant>,
+    after_grants: Vec<blood.drive_core.Grant>,
+    prior_lock: blood.drive_core.PackageLock,
+    after_lock: blood.drive_core.PackageLock,
+    after_ext: Vec<blood.drive_core.PkgFound>,
+    target_dir: str,
+    added_dep: Option<blood.drive_core.DepSpec>,
+    added_test_only: bool,
+) needs { std.os.Libc } fails { PkgFault } {
+    if after_local.len() == 0 { return }
+    let has_local_ffi = for f in after_local {
+        if f.manifest.ffi is Option.Some { .. } { break true }
+    } else { false }
+    if after_lock.deps.len() == 0 && !has_local_ffi { return }
+    let before_ext = pkg_cli_build_external_found(cache, prior_lock, [])
+    let (before_reach_local, before_reach_ext) = pkg_cli_reachable_ffi_names(before_local, before_ext, root_entry, before_grants)
+    let after_all = pkg_cli_join_found(after_local, after_ext)
+    let after_roots = blood.drive_core.pkg_program_roots(after_all, root_entry)
+    let after_reach_idx = blood.drive_core.pkg_ffi_reachable(after_all, after_roots, after_grants, false)
+    let after_reach_ext = Set.new<str>()
+    for i in after_local.len()..after_all.len() {
+        if after_reach_idx.contains(i) {
+            let _ = after_reach_ext.insert_str_view(after_all[i].manifest.name)
+        }
+    }
+    let edited_ext = Set.new<str>()
+    let edited_local = Set.new<str>()
+    if added_dep is Option.Some(ad) && !added_test_only && ad.allow_ffi {
+        if pkg_dep_is_external(ad.source) {
+            let _ = edited_ext.insert_str_view(ad.name)
+        } else if blood.drive_core.pkg_dep_target_index(after_all, target_dir, ad) is Option.Some(j) {
+            let sub = blood.drive_core.pkg_ffi_reachable(after_all, [j], [], false)
+            for i in 0..after_local.len() {
+                if sub.contains(i) && after_all[i].manifest.ffi is Option.Some { .. } {
+                    let _ = edited_local.insert_str_view(after_all[i].manifest.name)
+                }
+            }
+            for i in after_local.len()..after_all.len() {
+                if sub.contains(i) {
+                    let _ = edited_ext.insert_str_view(after_all[i].manifest.name)
+                }
+            }
+        }
+    }
+    let failing_ext_raw: Vec<str> = []
+    for d in after_lock.deps {
+        if d.test_only || !d.allow_ffi { continue }
+        if after_reach_ext.contains_str(d.name) { continue }
+        let (had_prior_ffi, had_prior_decl) = match pkg_locked_by_name(prior_lock, d.name) {
+            Option.Some(pd) => (!pd.test_only && pd.allow_ffi, !pd.test_only && pkg_cli_ext_declares_ffi(before_ext, d.name))
+            Option.None => (false, false)
+        }
+        let now_decl = pkg_cli_ext_declares_ffi(after_ext, d.name)
+        let newly_gained = !had_prior_ffi || (!had_prior_decl && now_decl)
+        if newly_gained || before_reach_ext.contains_str(d.name) || edited_ext.contains_str(d.name) {
+            failing_ext_raw.push(d.name.clone())
+        }
+    }
+    let failing_ext = blood.drive_core.lock_names_sorted(failing_ext_raw)
+    if failing_ext.len() > 0 {
+        pkg_cli_fail_unreachable_ffi(after_all, after_roots, failing_ext[0], true)?
+    }
+    let failing_local_raw: Vec<str> = []
+    for i in 0..after_local.len() {
+        let f = after_local[i]
+        if !(f.manifest.ffi is Option.Some { .. }) { continue }
+        if after_reach_idx.contains(i) { continue }
+        if before_reach_local.contains_str(f.manifest.name) || edited_local.contains_str(f.manifest.name) {
+            failing_local_raw.push(f.manifest.name.clone())
+        }
+    }
+    let failing_local = blood.drive_core.lock_names_sorted(failing_local_raw)
+    if failing_local.len() > 0 {
+        pkg_cli_fail_unreachable_ffi(after_all, after_roots, failing_local[0], false)?
+    }
+}
+
+priv fn pkg_cli_decode_snippet(field: str, snippet: str) -> (str, str) {
+    let prefix = "Package { name: \"replay\", ${field}: ["
+    ("${prefix}${snippet}] }\n", prefix)
+}
+
+priv fn pkg_cli_shift_span(lo: u32, hi: u32, prefix_len: u64, snippet_len: u64) -> (u32, u32) {
+    blood.drive_core.pkg_shift_span(lo, hi, prefix_len, snippet_len)
+}
+
+priv fn pkg_cli_decode_snippet_err(
+    kind_label: str,
+    type_label: str,
+    name: str,
+    snippet: str,
+    prefix_len: u64,
+    diags: Vec<blood.Diag>,
+) -> str {
+    let shifted: Vec<blood.Diag> = []
+    for d in diags {
+        let site = match d.site {
+            blood.Site.Text { lo, hi } => {
+                let (lo_c, hi_c) = pkg_cli_shift_span(lo, hi, prefix_len, snippet.len())
+                blood.Site.Text { lo: lo_c, hi: hi_c }
+            }
+            other => other
+        }
+        shifted.push(blood.Diag { code: d.code, site, args: d.args.clone() })
+    }
+    let tail = "not a valid ${type_label}"
+    let detail = blood.drive_core.pkg_rejected_at(snippet, shifted, tail)
+    if detail == tail {
+        "generated ${kind_label} snippet for '${name}' is ${tail}"
+    } else {
+        "generated ${kind_label} snippet for '${name}': ${detail}"
+    }
+}
+
+priv fn pkg_cli_decode_snippet_manifest_err(
+    kind_label: str,
+    snippet_name: str,
+    snippet: str,
+    prefix_len: u64,
+    err: blood.drive_core.ManifestError,
+) -> str {
+    let head = "generated ${kind_label} snippet for '${snippet_name}': "
+    "${head}${blood.drive_core.pkg_error_at_shifted(snippet, err, prefix_len)}"
+}
+
+priv fn pkg_cli_decode_issue_dep(it: PkgAuthorityIssue) -> (Vec<blood.drive_core.Cap>, bool, Vec<str>) fails { PkgFault } {
+    let field = if it.test_only { "test_deps" } else { "deps" }
+    let (src, prefix) = pkg_cli_decode_snippet(field, it.snippet)
+    let parsed = try { blood.drive_core.pkg_decode(src)? } catch {
+        blood.Rejected { diags } => fail PkgFault { why: pkg_cli_decode_snippet_err("manifest", "Dep", it.name, it.snippet, prefix.len(), diags) }
+        err => fail PkgFault { why: pkg_cli_decode_snippet_manifest_err("manifest", it.name, it.snippet, prefix.len(), err) }
+    }
+    let list = if it.test_only { parsed.test_deps } else { parsed.deps }
+    if list.len() != 1u64 || list[0].name != it.name {
+        fail PkgFault { why: "generated manifest snippet for '${it.name}' is not a valid Dep" }
+    }
+    (list[0].caps.clone(), list[0].allow_ffi, list[0].allow_callbacks.clone())
+}
+
+priv fn pkg_cli_decode_issue_grant(it: PkgAuthorityIssue) -> blood.drive_core.Grant fails { PkgFault } {
+    let (src, prefix) = pkg_cli_decode_snippet("grants", it.snippet)
+    let parsed = try { blood.drive_core.pkg_decode(src)? } catch {
+        blood.Rejected { diags } => fail PkgFault { why: pkg_cli_decode_snippet_err("grant", "Grant", it.name, it.snippet, prefix.len(), diags) }
+        err => fail PkgFault { why: pkg_cli_decode_snippet_manifest_err("grant", it.name, it.snippet, prefix.len(), err) }
+    }
+    if parsed.grants.len() != 1u64 {
+        fail PkgFault { why: "generated grant snippet for '${it.name}' is not a valid Grant" }
+    }
+    let g = parsed.grants[0].clone()
+    if g.via.len() < 2u64 || g.via[g.via.len() - 1u64] != it.name {
+        fail PkgFault { why: "generated grant snippet for '${it.name}' does not target '${it.name}'" }
+    }
+    g
+}
+
+priv fn pkg_cli_apply_ext_found(
+    mut found: Vec<blood.drive_core.PkgFound>,
+    manifest: view str,
+    test_only: bool,
+    name: view str,
+    caps: Vec<blood.drive_core.Cap>,
+    allow_ffi: bool,
+    allow_callbacks: Vec<str>,
+) -> bool {
+    let updated = false
+    for li in 0..found.len() {
+        if pkg_cli_member_manifest_path(found[li].dir) != manifest { continue }
+        if test_only {
+            for di in 0..found[li].manifest.test_deps.len() {
+                if pkg_dep_is_external(found[li].manifest.test_deps[di].source) && found[li].manifest.test_deps[di].name == name {
+                    found[li].manifest.test_deps[di].caps = caps.clone()
+                    found[li].manifest.test_deps[di].allow_ffi = allow_ffi
+                    found[li].manifest.test_deps[di].allow_callbacks = allow_callbacks.clone()
+                    updated = true
+                }
+            }
+        } else {
+            for di in 0..found[li].manifest.deps.len() {
+                if pkg_dep_is_external(found[li].manifest.deps[di].source) && found[li].manifest.deps[di].name == name {
+                    found[li].manifest.deps[di].caps = caps.clone()
+                    found[li].manifest.deps[di].allow_ffi = allow_ffi
+                    found[li].manifest.deps[di].allow_callbacks = allow_callbacks.clone()
+                    updated = true
+                }
+            }
+        }
+    }
+    updated
+}
+
+priv fn pkg_cli_rebuild_lock_authority(
+    cache: str,
+    sim_root: blood.drive_core.PackageManifest,
+    base_lock: blood.drive_core.PackageLock,
+    selected_found: Vec<blood.drive_core.PkgFound>,
+) -> blood.drive_core.PackageLock needs { std.os.Libc } fails { PkgFault } {
+    let prod_root = blood.drive_core.pkg_root_for(sim_root, false)
+    let test_root = blood.drive_core.pkg_root_for(sim_root, true)
+    let prod_reach = Set.new<str>()
+    let all_reach = Set.new<str>()
+    for d in base_lock.deps {
+        let _ = all_reach.insert_str_view(d.name)
+        if !d.test_only { let _ = prod_reach.insert_str_view(d.name) }
+    }
+    let sim_lock = base_lock.clone()
+    for dep in mut sim_lock.deps {
+        let chosen = dep.clone()
+        let (prod_caps, prod_ffi, test_caps, test_ffi) = pkg_edge_authority(cache, sim_root, prod_reach, all_reach, base_lock, selected_found, chosen.name)
+        if !chosen.test_only {
+            if test_ffi && !prod_ffi {
+                fail PkgFault { why: "test dependency requires broader allow_ffi on production dependency '${chosen.name}'; declare it in deps" }
+            }
+            for c in test_caps {
+                if !prod_caps.contains(c) {
+                    fail PkgFault { why: "test dependency requires broader capability '${blood.drive_core.pkg_cap_word(c)}' on production dependency '${chosen.name}'; declare it in deps" }
+                }
+            }
+            chosen.caps = pkg_sort_caps(prod_caps)
+            chosen.allow_ffi = prod_ffi
+            chosen.allow_callbacks = blood.drive_core.root_callbacks(prod_root, chosen)
+        } else {
+            chosen.caps = pkg_sort_caps(test_caps)
+            chosen.allow_ffi = test_ffi
+            chosen.allow_callbacks = blood.drive_core.root_callbacks(test_root, chosen)
+        }
+        dep = chosen
+    }
+    sim_lock
+}
+
+/// Run `pkg_check_cached_detailed` read-only without writing cache files against an
+/// already-replayed hypothetical state, returning the verified external packages and failing with
+/// the upstream-edge conflict or member-ceiling diagnostic when present, otherwise the exact
+/// validator refusal.
+priv fn pkg_cli_check_cached_readonly(
+    ws_root: str,
+    cache: str,
+    root: blood.drive_core.PackageManifest,
+    local_members: Vec<blood.drive_core.PkgFound>,
+    lock: blood.drive_core.PackageLock,
+    selected_found: Vec<blood.drive_core.PkgFound>,
+) -> Vec<blood.drive_core.PkgFound> needs { std.os.Libc } fails { PkgFault } {
+    let disk = blood.drive_core.system_disk()
+    let checked = try {
+        blood.drive_core.pkg_check_cached_detailed(
+            mut disk, ws_root, root, lock, .ReadOnly, local_members,
+        )?
+    } catch {
+        err => fail pkg_workspace_fault(err)
+    }
+    match checked {
+        blood.drive_core.PkgCachedCheck.Authority { deficits, why } => {
+            let _ = pkg_cli_issues_from_deficits(cache, root, lock, selected_found, local_members, deficits)?
+            fail PkgFault { why }
+        }
+        blood.drive_core.PkgCachedCheck.Ok { found: checked_found } => checked_found
+    }
+}
+
+priv fn pkg_cli_check_caps_gate(
+    local_members: Vec<blood.drive_core.PkgFound>,
+    checked_found: Vec<blood.drive_core.PkgFound>,
+    root: blood.drive_core.PackageManifest,
+) fails { PkgFault } {
+    try {
+        blood.drive_core.manifest_check_caps_gate(local_members, checked_found, root.grants, root.caps)?
+    } catch {
+        err => fail pkg_workspace_fault(err)
+    }
+}
+
+priv fn pkg_cli_verify_readonly_lock_state(
+    ws_root: str,
+    cache: str,
+    sim_root: blood.drive_core.PackageManifest,
+    in_workspace: bool,
+    sim_local_all: Vec<blood.drive_core.PkgFound>,
+    root_name: str,
+    sim_lock: blood.drive_core.PackageLock,
+    selected_found: Vec<blood.drive_core.PkgFound>,
+) -> Vec<blood.drive_core.PkgFound> needs { std.os.Libc } fails { PkgFault } {
+    pkg_cli_check_resolved_no_shadow(cache, sim_root, sim_lock, selected_found, in_workspace, sim_local_all, root_name)?
+    try {
+        blood.drive_core.pkg_validate_lock(sim_root, sim_lock)?
+    } catch {
+        err => fail PkgFault { why: blood.drive_core.pkg_error_plain(err) }
+    }
+    pkg_cli_check_cached_readonly(ws_root, cache, sim_root, sim_local_all, sim_lock, selected_found)?
+}
+
+priv struct PkgReplayAfter {
+    priv grant: blood.drive_core.PackageManifest
+    priv found: Vec<blood.drive_core.PkgFound>
+    priv root_pkg: Option<blood.drive_core.PackageManifest>
+    priv more_local: Vec<blood.drive_core.PkgLocalDeficit> = []
+}
+
+priv fn pkg_cli_apply_replay_after(
+    ws: blood.drive_core.ManifestWorkspaceOverride,
+    after: PkgReplayAfter,
+) -> blood.drive_core.ManifestWorkspaceOverride {
+    let target_manifest = match ws.target_index {
+        Option.Some(ti) => if ti < after.found.len() { after.found[ti].manifest.clone() } else { ws.target_manifest.clone() }
+        Option.None => match after.root_pkg {
+            Option.Some(rp) => if ws.target_dir == "." || ws.target_dir == "" { rp.clone() } else { ws.target_manifest.clone() }
+            Option.None => ws.target_manifest.clone()
+        }
+    }
+    blood.drive_core.ManifestWorkspaceOverride {
+        vouched: ws.vouched,
+        found: after.found.clone(),
+        grant: after.grant.clone(),
+        root_pkg: after.root_pkg.clone(),
+        target_index: ws.target_index,
+        target_dir: ws.target_dir.clone(),
+        target_manifest,
+    }
+}
+
+/// Replay the exact `Dep` and `Grant` snippets proposed for an exit-3 prompt in memory against the
+/// real validator pipeline (`manifest_check_external_edge_ceilings`, `pkg_validate_lock`,
+/// read-only `pkg_check_cached_detailed`, shadowing, `manifest_check_caps_gate`, and FFI
+/// reachability) with zero disk writes or network calls. When `ffi_ctx.ws_override` is present,
+/// `manifest_validate_local_graph` runs on the repaired workspace before `manifest_check_caps_gate`
+/// and FFI reachability; any newly exposed target-member local deficits are returned in
+/// `more_local` so the caller's fixpoint replays them and runs those final gates on convergence.
+/// Fails with exit 1 if the proposed edit would still be rejected by `pkg_check_cached` or
+/// `pkg_table`.
+priv fn pkg_cli_verify_exit3_replay(
+    ws_root: str,
+    cache: str,
+    edited_root: blood.drive_core.PackageManifest,
+    in_workspace: bool,
+    local_members: Vec<blood.drive_core.PkgFound>,
+    root_name: str,
+    ffi_ctx: PkgFfiReachCtx,
+    prior_lock: blood.drive_core.PackageLock,
+    base_lock: blood.drive_core.PackageLock,
+    selected_found: Vec<blood.drive_core.PkgFound>,
+    after_ext: Vec<blood.drive_core.PkgFound>,
+    issues: Vec<PkgAuthorityIssue>,
+    check_local_caps: bool = true,
+) -> PkgReplayAfter needs { std.os.Libc } fails { PkgFault } {
+    let sim_grants = edited_root.grants.clone()
+    let sim_local_all = local_members.clone()
+    let sim_after_local = ffi_ctx.after_local.clone()
+    let sim_added = ffi_ctx.added_dep.clone()
+    let target_manifest = if ffi_ctx.enabled && ffi_ctx.target_dir != "" {
+        pkg_cli_member_manifest_path(ffi_ctx.target_dir)
+    } else {
+        ""
+    }
+    let prod_names = Set.new<str>()
+    for d in edited_root.deps { let _ = prod_names.insert_str_view(d.name) }
+    for it in issues {
+        if it.direct {
+            let (dep_caps, dep_ffi, dep_cbs) = pkg_cli_decode_issue_dep(it)?
+            if !pkg_cli_apply_ext_found(mut sim_local_all, it.manifest, it.test_only, it.name, dep_caps, dep_ffi, dep_cbs) {
+                fail PkgFault { why: "generated manifest snippet for '${it.name}' targets unknown manifest '${it.manifest}'" }
+            }
+            let _ = pkg_cli_apply_ext_found(mut sim_after_local, it.manifest, it.test_only, it.name, dep_caps, dep_ffi, dep_cbs)
+            if target_manifest != "" && it.manifest == target_manifest && sim_added is Option.Some(ad) && ffi_ctx.added_test_only == it.test_only && pkg_dep_is_external(ad.source) && ad.name == it.name {
+                let updated = ad.clone()
+                updated.caps = dep_caps
+                updated.allow_ffi = dep_ffi
+                updated.allow_callbacks = dep_cbs
+                sim_added = Option.Some(updated)
+            }
+        } else {
+            let grant_spec = pkg_cli_decode_issue_grant(it)?
+            let replace_idx: Option<u64> = Option.None
+            for gi in 0..sim_grants.len() {
+                let g = sim_grants[gi]
+                if g.via.len() == 0 || g.via[g.via.len() - 1u64] != it.name { continue }
+                let starts_prod = prod_names.contains_str(g.via[0])
+                if it.test_only != starts_prod {
+                    replace_idx = Option.Some(gi)
+                    break
+                }
+                fail PkgFault { why: "cannot add grant for '${it.name}': a grant for '${it.name}' already exists in another dependency scope" }
+            }
+            match replace_idx {
+                Option.Some(gi) => { sim_grants[gi] = grant_spec }
+                Option.None => sim_grants.push(grant_spec)
+            }
+        }
+    }
+    let sim_root = blood.drive_core.manifest_build_workspace_grant(sim_local_all, Option.None, sim_grants)
+    try {
+        blood.drive_core.manifest_check_external_edge_ceilings(sim_local_all)?
+    } catch {
+        err => fail pkg_workspace_fault(err)
+    }
+    let sim_lock = pkg_cli_rebuild_lock_authority(cache, sim_root, base_lock, selected_found)?
+    let checked_found = pkg_cli_verify_readonly_lock_state(ws_root, cache, sim_root, in_workspace, sim_local_all, root_name, sim_lock, selected_found)?
+    let sim_root_pkg: Option<blood.drive_core.PackageManifest> = for f in sim_local_all {
+        if f.dir == "." || f.dir == "" { break Option.Some(f.manifest.clone()) }
+    } else {
+        Option.None
+    }
+    let after = PkgReplayAfter { grant: sim_root, found: sim_after_local, root_pkg: sim_root_pkg }
+    if ffi_ctx.enabled && ffi_ctx.ws_override is Option.Some(wso) {
+        let post_ws = pkg_cli_apply_replay_after(wso, after)
+        let more = try {
+            blood.drive_core.manifest_validate_local_graph(post_ws, sim_added, ffi_ctx.added_test_only, after_ext)?
+        } catch {
+            err => fail pkg_workspace_fault(err)
+        }
+        if more.len() > 0 {
+            after.more_local = more
+            return after
+        }
+    }
+    if check_local_caps {
+        pkg_cli_check_caps_gate(sim_local_all, checked_found, after.grant)?
+    } else {
+        try {
+            blood.drive_core.manifest_check_external_members(sim_local_all, checked_found)?
+        } catch {
+            err => fail pkg_workspace_fault(err)
+        }
+    }
+    if ffi_ctx.enabled {
+        pkg_cli_check_ffi_reachability_in(
+            cache,
+            ffi_ctx.before_local,
+            after.found,
+            ffi_ctx.root_entry,
+            edited_root.grants,
+            after.grant.grants,
+            prior_lock,
+            sim_lock,
+            after_ext,
+            ffi_ctx.target_dir,
+            sim_added,
+            ffi_ctx.added_test_only,
+        )?
+    }
+    after
+}

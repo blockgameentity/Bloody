@@ -1,0 +1,478 @@
+/// `bdev bench-run --suite`: the checks before anything runs (runs, load, core spec,
+/// `libcnt.so`, in-process manifest validation), suite selection, `--dry-run`, the host gates
+/// (`--blood`, `taskset`, `--check-quiet`) and the run loop that executes each suite through
+/// `std.sys.Process` with its fairness environment. Classification and the report are in
+/// `report.blood`.
+namespace bdev;
+
+/// The resolved inputs of one suite run.
+pub struct BrPlan {
+    runs: str,
+    max_load: str,
+    pin: str,
+    libcnt: str,
+    blood_arg: str,
+    corpus: str,
+    bench_bin: str,
+    bsq_out_dir: str,
+    ids: Vec<str>,
+    doc: std.json.Value,
+}
+
+/// `check_libcnt_path`: refuses a path `LD_PRELOAD` would split.
+priv fn br_check_libcnt(p: str) fails { BrDie } {
+    for i in 0..p.len() {
+        let b: u8 = p.byte(i)
+        if b == ':' || b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            fail br_die("libcnt.so path must not contain ':' or whitespace (LD_PRELOAD delimiter): ${p}")
+        }
+    }
+}
+
+/// Whether `p` is a readable regular file (`[ -f p ] && [ -r p ]`).
+priv fn br_readable_file(p: str) -> bool needs { std.sys.Fs } {
+    if !bench_is_file(p) { return false }
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(p, std.sys.OpenHow.Read)?
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// `resolve_libcnt`: `$PROF_LIBCNT`, else the first built `libcnt.so` in the repository.
+priv fn br_resolve_libcnt(o: BrOpts) -> str needs { std.sys.Fs } fails { BrDie } {
+    if o.libcnt.len() > 0u64 {
+        let p: str = br_abs(o.pwd, o.libcnt)
+        br_check_libcnt(p)?
+        if !br_readable_file(p) { fail br_die("PROF_LIBCNT not found or unreadable: ${p} (build with: sh tools/prof/build.sh)") }
+        return p
+    }
+    for rel in ["target/prof/libcnt.so", "tools/prof/libcnt.so"] {
+        let cand: str = bench_join(o.repo, rel)
+        if br_readable_file(cand) {
+            br_check_libcnt(cand)?
+            return cand
+        }
+    }
+    fail br_die("--collect-counters requires libcnt.so (checked target/prof/libcnt.so and tools/prof/libcnt.so; build with: sh tools/prof/build.sh, or set PROF_LIBCNT)")
+}
+
+/// The manifest suite with id `id` (the first, as `select(.id == $id)` lists it).
+pub fn br_suite(doc: std.json.Value, id: str) -> std.json.Value {
+    for s in jitems(jget(doc, "suites")) {
+        if jtype(s) == "object" && jstr_is(jget(s, "id"), id) { return s.clone() }
+    }
+    std.json.Value.Null
+}
+
+/// jq `-r` text of `v`: a string raw, `null` as `null`, anything else as JSON.
+pub fn br_raw(v: std.json.Value) -> str {
+    match v {
+        std.json.Value.Str { value } => value.clone(),
+        std.json.Value.List { .. } => bench_anchor_end(br_pretty(v, false)),
+        std.json.Value.Object { .. } => bench_anchor_end(br_pretty(v, false)),
+        _ => br_tojson(v),
+    }
+}
+
+/// The suite ids `--suite SPEC` selects, as `$WORK/selected.txt` lists them.
+priv fn br_select(o: BrOpts, doc: std.json.Value) -> Vec<str> fails { BrDie } {
+    let spec: str = o.suite ?? ""
+    let ids: Vec<str> = []
+    if spec == "all" {
+        for s in jitems(jget(doc, "suites")) {
+            if !jstr_is(jget(s, "status"), "active") || !br_has_tag(s, o.tag) { continue }
+            ids.push(br_raw(jget(s, "id")))
+        }
+        if ids.len() == 0u64 {
+            if o.tag.len() > 0u64 { fail br_die("no active suites matched tag: ${o.tag}") }
+            fail br_die("no active suites found in manifest")
+        }
+        return ids
+    }
+    for req in br_split_spec(spec)? {
+        let s: std.json.Value = br_suite(doc, req)
+        if jtype(s) == "null" { fail br_die("unknown suite: ${req}") }
+        if jstr_is(jget(s, "status"), "planned") { fail br_die("suite '${req}' is planned and not yet wired to run") }
+        if o.tag.len() > 0u64 && !br_has_tag(s, o.tag) { continue }
+        if !ids.contains(req) { ids.push(req.clone()) }
+    }
+    if ids.len() == 0u64 { fail br_die("no selected suites matched tag: ${o.tag}") }
+    ids
+}
+
+/// The `K=V` pairs of a suite's `fairness.env`, in manifest order.
+pub fn br_fair_env(s: std.json.Value) -> Vec<str> {
+    let env: std.json.Value = jget(jget(s, "fairness"), "env")
+    let out: Vec<str> = []
+    for k in jkeys(env) { out.push("${k}=${br_raw(jget(env, k))}") }
+    out
+}
+
+/// Every check `bench/run` makes before a `--suite` run touches the host, then the selection.
+pub fn br_plan(o: BrOpts) -> BrPlan needs { std.sys.Fs, std.sys.Stdio } fails { BrDie } {
+    if !br_is_pos_int(o.runs) { fail br_die("--runs must be a positive integer") }
+    if !br_is_nonneg_num(o.max_load) { fail br_die("--max-load must be a non-negative number") }
+    let pin: str = o.pin_core.clone() ?? ""
+    if o.pin_core is .Some(spec) && !br_is_core_spec(spec) {
+        fail br_die("--pin-core must match CPU list spec (e.g. 0, 0-3, 0,2-3); got: ${spec}")
+    }
+    let libcnt: str = if o.collect { br_resolve_libcnt(o)? } else { "" }
+    let verdict: BenchRun = bench_validate(.Some(o.repo.clone()), .Some(o.manifest.clone()))
+    if verdict.code != 0u8 {
+        if verdict.err.len() > 0u64 { std.sys.Stdio.eprintln(bench_anchor_end(verdict.err)) }
+        fail br_die("manifest validation failed")
+    }
+    let docs: Vec<std.json.Value> = br_read_docs(o.manifest) ?? []
+    let doc: std.json.Value = docs.get_cloned(0u64) ?? std.json.Value.Null
+    let ids: Vec<str> = br_select(o, doc)?
+    if o.runs_set && !(br_digits_fit(o.runs) && br_digits_value(o.runs) <= 15u64) {
+        for id in ids.view_of() {
+            if jstr_is(jget(br_suite(doc, id), "kind"), "bsqlite") { fail br_die("--runs must be <= 15 for bsqlite (got ${o.runs})") }
+        }
+    }
+    BrPlan {
+        runs: o.runs.clone(),
+        max_load: o.max_load.clone(),
+        pin,
+        libcnt,
+        blood_arg: o.blood.clone(),
+        corpus: if o.corpus.len() > 0u64 { br_abs(o.pwd, o.corpus) } else { "" },
+        bench_bin: if o.bench_bin.len() > 0u64 { br_abs(o.pwd, o.bench_bin) } else { "" },
+        bsq_out_dir: if o.bsq_out_dir.len() > 0u64 { br_abs(o.pwd, o.bsq_out_dir) } else { "" },
+        ids,
+        doc,
+    }
+}
+
+/// `--dry-run`: the planned environment and command of every selected suite.
+pub fn br_dry_run(o: BrOpts, p: BrPlan) -> str {
+    let out: str = ""
+    let blood: str = if std.text.contains(p.blood_arg, "/") { br_abs(o.pwd, p.blood_arg) } else { p.blood_arg.clone() }
+    let bench_bin: str = if p.bench_bin.len() > 0u64 { p.bench_bin.clone() } else { "<tmp/bin>" }
+    let rounds: str = if o.runs_set { p.runs.clone() } else { "3" }
+    let dir: str = if p.bsq_out_dir.len() > 0u64 { p.bsq_out_dir.clone() } else { "<tmp/bsqlite>" }
+    for sid in p.ids.view_of() {
+        let s: std.json.Value = br_suite(p.doc, sid)
+        let kind: str = br_raw(jget(s, "kind"))
+        let env: Vec<str> = br_fair_env(s)
+        if blood.len() > 0u64 { env.push("BLOOD=${blood}") }
+        if kind == "cli-suite" { env.push("BENCH_BIN=${bench_bin}") }
+        if p.corpus.len() > 0u64 { env.push("BENCH_CORPUS=${p.corpus}") }
+        let env_text: str = std.text.join(env, " ")
+        out.push("[dry-run] ${sid} (kind=${kind})\n")
+        out.push("  env: ${if env_text.len() > 0u64 { env_text } else { "(none)" }}\n")
+        if kind == "cli-suite" {
+            let extra: str = ""
+            if p.pin.len() > 0u64 { extra.push(" --pin-core ${p.pin}") }
+            if o.collect { extra.push(" --collect-counters ${p.libcnt}") }
+            out.push("  cmd: blood-dev bench-cli-suite --tool ${br_raw(jget(s, "tool"))} --runs ${p.runs}${extra} --out <tmp.json>\n")
+        } else if kind == "bsqlite" {
+            let extra: str = if p.pin.len() > 0u64 { " --cpu ${p.pin}" } else { "" }
+            out.push("  cmd: sh ${bench_join(o.repo, "bench/bsqlite/run.sh")} --rounds ${rounds} --out-dir ${dir}${extra} --out <tmp.json>\n")
+        } else if kind == "blood-test" {
+            let script: str = bench_join(bench_join(o.repo, br_raw(jget(s, "target"))), "run.sh")
+            let pfx: str = if p.pin.len() > 0u64 { "taskset -c ${p.pin} " } else { "" }
+            let bopt: str = if p.blood_arg.len() > 0u64 { " --blood ${blood}" } else { "" }
+            out.push("  cmd: ${pfx}sh ${script}${bopt} --runs ${rounds} --no-table --out <tmp.json>\n")
+        } else if kind == "blood-pkg" {
+            let entry: str = br_raw(jalt(jget(s, "entry"), std.json.Value.Str { value: "" }))
+            let target: str = if entry.len() > 0u64 { entry } else { br_raw(jget(s, "package")) }
+            let pfx: str = if p.pin.len() > 0u64 { "taskset -c ${p.pin} " } else { "" }
+            out.push("  cmd: $${BLOOD:-blood} build ${target} -o <tmp/bin/${sid}> && ${pfx}<tmp/bin/${sid}>\n")
+        } else {
+            out.push("  cmd: (custom runner for ${sid})\n")
+        }
+    }
+    out
+}
+
+/// `resolve_blood` for an explicit `--blood`/`$BLOOD`: a path is made absolute, a bare name is
+/// looked up on `PATH`, and either must be an executable non-directory.
+priv fn br_resolve_explicit_blood(o: BrOpts, arg: str) -> str needs { std.sys.Fs, std.sys.Env } fails { BrDie } {
+    let path: str = if std.text.contains(arg, "/") {
+        br_abs(o.pwd, arg)
+    } else {
+        let Some(found) = std.sys.which(arg, std.sys.WhichMode.AllowScripts) else { fail br_die("blood compiler not found: ${arg}") }
+        found
+    }
+    if !bench_is_exec(path) || bench_is_dir(path) || !bench_exists(path) { fail br_die("blood compiler is not executable: ${path}") }
+    path
+}
+
+/// `resolve_blood` with no explicit compiler: `blood` on `PATH`, else `$HOME/blood-head`.
+priv fn br_default_blood() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.which("blood", std.sys.WhichMode.AllowScripts) is .Some(p) { return p }
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    if home.len() > 0u64 {
+        let head: str = "${home}/blood-head"
+        if bench_is_exec(head) && !bench_is_dir(head) { return head }
+    }
+    ""
+}
+
+/// The settings a run fixes before its first suite.
+pub struct BrSetup {
+    blood: str,
+    blood_ver: str,
+    start_load: str,
+    out_file: str,
+}
+
+/// `version_line`: the first line of `bin --version 2>&1`, at most 160 characters.
+priv fn br_version_line(host: BrHost, bin: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let merged: str = bench_join(host.work, "blood-version.out")
+    let run: BrProc = br_exec_files([bin.clone(), "--version"], "", .None, merged, merged)
+    if !run.spawned { return "" }
+    let text: str = br_text(merged)
+    let first: str = std.text.split(text, "\n")[0].clone()
+    br_cut_chars(first, 160u64)
+}
+
+/// The first `n` characters of `s` (`cut -c1-n`).
+pub fn br_cut_chars(s: str, n: u64) -> str {
+    let count: u64 = 0u64
+    for i in 0..s.len() {
+        if (s.byte(i) & 0xc0u8) != 0x80u8 {
+            if count == n { return s[0u64..i].clone() }
+            count += 1u64
+        }
+    }
+    s.clone()
+}
+
+/// The host gates and settings between planning and the first suite: compiler, `taskset`,
+/// counters platform, quiet host, report path and the `--compare` baseline.
+pub fn br_setup(o: BrOpts, host: BrHost) -> BrSetup needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { BrDie } {
+    let blood: str = if o.blood.len() > 0u64 { br_resolve_explicit_blood(o, o.blood)? } else { "" }
+    let pin: str = o.pin_core.clone() ?? ""
+    if pin.len() > 0u64 && std.sys.which("taskset", std.sys.WhichMode.AllowScripts) is .None {
+        fail BrDie { code: 3u8, msg: "bench/run: --pin-core requires taskset (not found on ${br_uname("-s")})" }
+    }
+    if o.collect {
+        let os: str = br_uname("-s")
+        if os != "Linux" { fail br_die("--collect-counters requires Linux LD_PRELOAD support (detected ${os})") }
+    }
+    let start_load: str = if o.check_quiet { br_check_quiet(o, pin)? } else { br_read_load() ?? "" }
+    let out_file: str = if o.out == "-" { "" } else if o.out.len() > 0u64 { o.out.clone() } else { bench_join(o.repo, "bench/out/run.json") }
+    if out_file.starts_with("-") { out_file = "./${out_file}" }
+    if out_file.len() > 0u64 {
+        let made: bool = try { std.sys.Fs.make_dir_all(br_dirname(out_file))?; true } catch { std.sys.IoError { .. } => false }
+        if !made { fail br_die("cannot create output directory") }
+    }
+    if o.compare_base.len() > 0u64 { let _ = br_report_docs(o.compare_base, "baseline")? }
+    if blood.len() == 0u64 { blood = br_default_blood() }
+    let blood_ver: str = if blood.len() > 0u64 { br_version_line(host, blood) } else { "" }
+    BrSetup { blood, blood_ver, start_load, out_file }
+}
+
+/// `check_quiet_host`: exit `3` unless the 1-minute load is readable and at most `--max-load`.
+priv fn br_check_quiet(o: BrOpts, pin: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BrDie } {
+    let Some(load) = br_read_load() else { fail BrDie { code: 3u8, msg: "bench/run: cannot read 1-min load average for --check-quiet" } }
+    if !br_is_nonneg_num(load) { fail BrDie { code: 3u8, msg: "bench/run: unexpected load average value: ${load}" } }
+    if br_num_of(load) > br_num_of(o.max_load) {
+        fail BrDie { code: 3u8, msg: "bench/run: host too noisy (load_1m=${load} > max_load=${o.max_load})" }
+    }
+    if br_cpu_governor(pin) is .Some(gov) && gov != "performance" {
+        std.sys.Stdio.eprintln("bench/run: cpu_governor is '${gov}' (not 'performance')")
+    }
+    load
+}
+
+/// The environment of a suite child: inherited, then the suite's valid `fairness.env` keys.
+pub fn br_suite_env(s: std.json.Value) -> Vec<str> needs { std.sys.ProcSys } {
+    let env: Vec<str> = std.sys.inherited_env()
+    let fair: std.json.Value = jget(jget(s, "fairness"), "env")
+    for k in jkeys(fair) {
+        if k.len() == 0u64 || std.text.is_ascii_digit(k.byte(0u64)) { continue }
+        let ok: bool = true
+        for i in 0..k.len() {
+            let b: u8 = k.byte(i)
+            if !(std.text.is_ascii_alnum(b) || b == '_') { ok = false }
+        }
+        if ok { br_env_set(mut env, k, br_raw(jget(fair, k))) }
+    }
+    env
+}
+
+/// The value of `key` in environment list `env`, or empty.
+pub fn br_env_get(env: [str], key: str) -> str {
+    let prefix: str = "${key}="
+    let found: str = ""
+    for e in env {
+        if e.starts_with(prefix) { found = e[prefix.len()..].clone() }
+    }
+    found
+}
+
+/// Copies the child's stderr file to ours, as `cat "$s_err" >&2`.
+pub fn br_relay(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return }
+    if bytes.len() == 0u64 { return }
+    let _ = try { std.sys.Stdio.write_err_bytes(bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Writes `why` to `path` when a child could not start, standing in for the shell's message.
+/// When `path` cannot take it, the reason goes straight to our stderr instead.
+priv fn br_note_spawn(run: BrProc, prog: str, path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if run.spawned { return }
+    let line: str = "bench/run: ${prog}: ${run.why}"
+    let noted: bool = try { std.sys.Fs.write(path, std.bytes.of_str("${line}\n"))?; true } catch { std.sys.IoError { .. } => false }
+    if !noted { std.sys.Stdio.eprintln(line) }
+}
+
+/// Runs suite `sid` and answers its record.
+priv fn br_run_one(o: BrOpts, p: BrPlan, st: BrSetup, host: BrHost, idx: u64, sid: str) -> BrRecord needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } fails { BrDie } {
+    let tag: str = ""
+    std.text.push_u64_pad_start(mut tag, idx, 3u64, std.text.Char(48))
+    tag.push("-${sid}")
+    let s: std.json.Value = br_suite(p.doc, sid)
+    let kind: str = br_raw(jget(s, "kind"))
+    let w: str = host.work
+    let f: BrFiles = BrFiles { out: "${w}/suite-${tag}.out", err: "${w}/suite-${tag}.err", data: "${w}/suite-${tag}.data.json" }
+    let made: bool = try { std.sys.Fs.write(f.err, [])?; true } catch { std.sys.IoError { .. } => false }
+    if !made { fail br_die("cannot create ${f.err}") }
+    std.sys.Stdio.eprintln("bench/run: running ${sid} (${kind})")
+    let t0: u64 = std.sys.Clock.now()
+    if kind == "cli-suite" {
+        let env: Vec<str> = br_suite_env(s)
+        if st.blood.len() > 0u64 { br_env_set(mut env, "BLOOD", st.blood) }
+        if p.corpus.len() > 0u64 { br_env_set(mut env, "BENCH_CORPUS", p.corpus) }
+        br_env_unset(mut env, "BENCH_PIN_CORE")
+        br_env_unset(mut env, "BENCH_LIBCNT")
+        br_env_set(mut env, "BENCH_BIN", if p.bench_bin.len() > 0u64 { p.bench_bin.clone() } else { "${w}/bin" })
+        let self_bin: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => fail br_die("cannot resolve blood-dev executable path") }
+        let argv: Vec<str> = [self_bin.clone(), "bench-cli-suite", "--tool", br_raw(jget(s, "tool")), "--runs", p.runs.clone(), "--out", f.data.clone()]
+        if p.pin.len() > 0u64 {
+            argv.push("--pin-core")
+            argv.push(p.pin.clone())
+        }
+        if o.collect {
+            argv.push("--collect-counters")
+            argv.push(p.libcnt.clone())
+        }
+        let run: BrProc = br_exec_files(argv.view_of(), o.repo, .Some(env), f.out, f.err)
+        br_note_spawn(run, self_bin, f.err)
+        let elapsed: u64 = br_ms_since(t0)
+        br_relay(f.err)
+        return br_classify_cli(sid, run.code, elapsed, f)
+    }
+    if kind == "bsqlite" {
+        let env: Vec<str> = br_suite_env(s)
+        let rounds: str = if o.runs_set { p.runs.clone() } else { "3" }
+        let dir: str = if p.bsq_out_dir.len() > 0u64 { p.bsq_out_dir.clone() } else { "${w}/bsqlite" }
+        let argv: Vec<str> = ["sh", bench_join(o.repo, "bench/bsqlite/run.sh"), "--rounds", rounds, "--out-dir", dir, "--out", f.data.clone()]
+        if st.blood.len() > 0u64 {
+            argv.push("--blood")
+            argv.push(st.blood.clone())
+        }
+        if p.pin.len() > 0u64 {
+            argv.push("--cpu")
+            argv.push(p.pin.clone())
+        }
+        if o.collect { std.sys.Stdio.eprintln("bench/run: ${sid}: --collect-counters (libcnt.so) applies to cli-suite workloads only; skipping") }
+        let run: BrProc = br_exec_files(argv.view_of(), o.repo, .Some(env), f.out, f.err)
+        br_note_spawn(run, "sh", f.err)
+        let elapsed: u64 = br_ms_since(t0)
+        br_relay(f.err)
+        return br_classify_bsqlite(sid, run.code, elapsed, f)
+    }
+    if kind == "blood-test" {
+        if st.blood.len() == 0u64 {
+            return br_record(sid, "error", br_ms_since(t0), false, .None, .Some("no blood compiler found (pass --blood or set BLOOD)"))
+        }
+        let env: Vec<str> = br_suite_env(s)
+        let bt_runs: str = if o.runs_set { p.runs.clone() } else { "3" }
+        let script: str = bench_join(bench_join(o.repo, br_raw(jget(s, "target"))), "run.sh")
+        let argv: Vec<str> = []
+        if p.pin.len() > 0u64 {
+            argv.push("taskset")
+            argv.push("-c")
+            argv.push(p.pin.clone())
+        }
+        argv.push("sh")
+        argv.push(script)
+        argv.push("--blood")
+        argv.push(st.blood.clone())
+        argv.push("--runs")
+        argv.push(bt_runs)
+        argv.push("--no-table")
+        argv.push("--out")
+        argv.push(f.data.clone())
+        if o.collect { std.sys.Stdio.eprintln("bench/run: ${sid}: --collect-counters (libcnt.so) applies to cli-suite workloads only; skipping") }
+        let run: BrProc = br_exec_files(argv.view_of(), o.repo, .Some(env), f.out, f.err)
+        br_note_spawn(run, argv[0], f.err)
+        let elapsed: u64 = br_ms_since(t0)
+        br_relay(f.err)
+        return br_classify_blood_test(sid, run.code, elapsed, f)
+    }
+    if kind == "blood-pkg" { return br_run_pkg(o, p, st, host, tag, sid, s, f, t0) }
+    br_record(sid, "error", br_ms_since(t0), false, .None, .Some("custom suite runner not implemented for ${sid}"))
+}
+
+/// Milliseconds since monotonic `t0`.
+pub fn br_ms_since(t0: u64) -> u64 needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if now > t0 { (now - t0) / 1_000_000u64 } else { 0u64 }
+}
+
+/// Builds and runs a `blood-pkg` suite (`compress` parses its TSV; `ui` validates its JSON).
+priv fn br_run_pkg(o: BrOpts, p: BrPlan, st: BrSetup, host: BrHost, tag: str, sid: str, s: std.json.Value, f: BrFiles, t0: u64) -> BrRecord needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } {
+    if st.blood.len() == 0u64 {
+        return br_record(sid, "error", br_ms_since(t0), false, .None, .Some("no blood compiler found (pass --blood or set BLOOD)"))
+    }
+    let entry: str = br_raw(jalt(jget(s, "entry"), std.json.Value.Str { value: "" }))
+    let target: str = if entry.len() > 0u64 { entry } else { br_raw(jget(s, "package")) }
+    let fmt: str = br_raw(jget(s, "output_format"))
+    let bin: str = "${host.work}/bin/${sid}"
+    let log: str = "${host.work}/build-${tag}.log"
+    let build: BrProc = br_exec_files([st.blood.clone(), "build", target.clone(), "-o", bin.clone()], o.repo, .None, log, log)
+    br_note_spawn(build, st.blood, log)
+    if !build.spawned || build.code != 0u64 {
+        let elapsed: u64 = br_ms_since(t0)
+        let text: str = br_text(log)
+        let lines: Vec<str> = bench_lines(text)
+        let from: u64 = if lines.len() > 20u64 { lines.len() - 20u64 } else { 0u64 }
+        let tail: Vec<str> = []
+        for i in from..lines.len() { tail.push(lines[i].clone()) }
+        if tail.len() > 0u64 { std.sys.Stdio.eprintln(std.text.join(tail, "\n")) }
+        let msg: str = br_last_err_line(log)
+        let why: str = if msg.len() > 0u64 { msg } else { "blood build failed for ${target}" }
+        return br_record(sid, "error", elapsed, false, .None, .Some("build failed: ${why}"))
+    }
+    let env: Vec<str> = br_suite_env(s)
+    if o.collect { std.sys.Stdio.eprintln("bench/run: ${sid}: --collect-counters (libcnt.so) applies to cli-suite workloads only; skipping") }
+    let argv: Vec<str> = []
+    if p.pin.len() > 0u64 {
+        argv.push("taskset")
+        argv.push("-c")
+        argv.push(p.pin.clone())
+    }
+    argv.push(bin.clone())
+    if sid == "compress" && br_env_get(env.view_of(), "COMPRESS_BENCH_CHECK") == "1" { argv.push("--check") }
+    let run: BrProc = br_exec_files(argv.view_of(), o.repo, .Some(env), f.out, f.err)
+    br_note_spawn(run, argv[0], f.err)
+    let elapsed: u64 = br_ms_since(t0)
+    br_relay(f.err)
+    if sid == "compress" { return br_classify_compress(host, sid, run.code, elapsed, f) }
+    if sid == "ui" { return br_classify_ui(sid, fmt, run.code, elapsed, f) }
+    br_classify_pkg(sid, fmt, run.code, elapsed, f)
+}
+
+/// `bench/run --suite ...`: plan, run every selected suite, write the report, then compare.
+pub fn br_run_suites(o: BrOpts, host: BrHost) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } fails { BrDie } {
+    let p: BrPlan = br_plan(o)?
+    if o.dry_run { return bench_emit(bench_run(0u8, br_dry_run(o, p), "")) }
+    let st: BrSetup = br_setup(o, host)?
+    let dirs: bool = try { std.sys.Fs.make_dir_all("${host.work}/bin")?; true } catch { std.sys.IoError { .. } => false }
+    if !dirs { fail br_die("cannot create work subdirectories") }
+    let records: Vec<BrRecord> = []
+    let idx: u64 = 0u64
+    for sid in p.ids.view_of() {
+        idx += 1u64
+        records.push(br_run_one(o, p, st, host, idx, sid)?)
+    }
+    br_finish(o, p, st, host, records.view_of())?
+}

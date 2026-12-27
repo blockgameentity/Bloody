@@ -1,0 +1,958 @@
+/// Multiline output emission (`-o`, `--vimgrep`, `-r`, `--json`, human/context) and slice/fd search drivers.
+namespace bgrep
+
+priv fn clip_span(sm: Submatch, rel_lo: u64, rel_hi: u64, include_end_empty: bool) -> Option<Submatch> {
+    if sm.start == sm.end {
+        if sm.start >= rel_lo && (if include_end_empty { sm.start <= rel_hi } else { sm.start < rel_hi }) {
+            .Some(Submatch { start: sm.start - rel_lo, end: sm.end - rel_lo })
+        } else {
+            .None
+        }
+    } else if sm.end > rel_lo && sm.start < rel_hi {
+        let lo: u64 = if sm.start > rel_lo { sm.start - rel_lo } else { 0 }
+        let hi: u64 = if sm.end < rel_hi { sm.end - rel_lo } else { rel_hi - rel_lo }
+        if hi > lo { .Some(Submatch { start: lo, end: hi }) } else { .None }
+    } else {
+        .None
+    }
+}
+
+/// Clips `block_subs` (relative to block start) to physical line `[rel_lo..rel_hi)`, keeping
+/// empty matches sitting at `rel_hi`.
+priv fn clip_subs_to_line(block_subs: [Submatch], rel_lo: u64, rel_hi: u64) -> Vec<Submatch> {
+    let out: Vec<Submatch> = Vec.new()
+    for k in 0..block_subs.len {
+        let sm: Submatch = block_subs[k]
+        if sm.end < rel_lo { continue }
+        if sm.start > rel_hi { break }
+        if clip_span(sm, rel_lo, rel_hi, true) is .Some(c) { out.push(c) }
+    }
+    out
+}
+
+/// Whether any block span intersects the physical line `[rel_lo..rel_hi)`.
+priv fn line_has_span(block_subs: [Submatch], rel_lo: u64, rel_hi: u64) -> bool {
+    for k in 0..block_subs.len {
+        let sm: Submatch = block_subs[k]
+        if sm.end < rel_lo { continue }
+        if sm.start > rel_hi { break }
+        if clip_span(sm, rel_lo, rel_hi, false) is .Some(_) { return true }
+    }
+    false
+}
+
+/// The block spans belonging to the physical line range `[rel_lo..rel_hi)` (terminators included),
+/// re-based to `rel_lo` and clamped to the range so multi-line matches never underflow `u64`.
+priv fn line_spans(block_subs: [Submatch], rel_lo: u64, rel_hi: u64) -> Vec<Submatch> {
+    let out: Vec<Submatch> = Vec.new()
+    for k in 0..block_subs.len {
+        let sm: Submatch = block_subs[k]
+        if sm.end < rel_lo { continue }
+        if sm.start > rel_hi { break }
+        if clip_span(sm, rel_lo, rel_hi, false) is .Some(c) { out.push(c) }
+    }
+    out
+}
+
+priv fn push_group_sep(mut out: std.bytes.Bytes, opts: Options, fmt: Format) {
+    push_context_sep(mut out, opts.context_separator, fmt)
+}
+
+@inline
+priv fn shown_prefix_path(path: [u8], opts: Options, fmt: Format) -> std.bytes.Bytes {
+    if fmt.show_path { shown_path_bytes(path, opts.path_separator) } else { std.bytes.Bytes.new() }
+}
+
+/// Renders one physical line of a matched or context range.
+priv fn emit_multi_physical_line(
+    mut out: std.bytes.Bytes, shown: [u8], ln: u64, col: Option<u64>, offset: u64, text: [u8],
+    subs: [Submatch], kind: LineKind, opts: Options, fmt: Format, e: Engine, block_has_spans: bool,
+) {
+    push_prefix_at(mut out, shown, ln, col, offset, kind, field_sep_bytes(opts), field_context_sep_bytes(opts), fmt)
+    // With submatches on a multiline match block, `rg` writes its own `--crlf` terminator;
+    // zero-span blocks (such as after-`-m` tail fallbacks and `-v`) keep an existing terminator.
+    let end: u64 = if fmt.crlf && (kind is .Match) && block_has_spans && needs_spans(opts, fmt.color) { line_body_len_opt(text, fmt) } else { text.len }
+    push_line_body(mut out, text[..end], subs, kind, fmt, .None, e)
+}
+
+/// Emits a zero-span multiline match block one physical line at a time without rewriting existing
+/// LF terminators under `--crlf`, matching `rg -o` and `rg --vimgrep`.
+priv fn emit_multi_whole_fallback_lines(
+    mut out: std.bytes.Bytes, shown: [u8], chunk: [u8], start_off: u64, first_line: u64,
+    opts: Options, fmt: Format, e: Engine,
+) {
+    let pos: u64 = 0
+    let ln: u64 = first_line
+    while pos < chunk.len {
+        let nl: u64 = std.bytes.find_byte(chunk, pos, chunk.len, NL)
+        let full_end: u64 = if nl < chunk.len { nl + 1 } else { chunk.len }
+        let no_subs: [Submatch] = []
+        emit_multi_physical_line(mut out, shown, ln, .None, start_off + pos, chunk[pos..full_end], no_subs, LineKind.Match, opts, fmt, e, false)
+        if full_end == nl && nl == chunk.len { break }
+        pos = full_end
+        ln += 1
+    }
+}
+
+/// Emits `-o` output for a multiline block: each submatch (or replaced text) split on `\n` with
+/// per-line prefix, column, byte offset, and color (repeating match start col/offset on continuation lines).
+priv fn emit_multi_only_block(
+    mut out: std.bytes.Bytes, path: [u8], data: [u8], blk: MultiBlock,
+    opts: Options, fmt: Format, e: Engine, allow_whole_fallback: bool,
+) {
+    let chunk: [u8] = data[blk.start..blk.full_end]
+    let shown: std.bytes.Bytes = shown_prefix_path(path, opts, fmt)
+    if blk.subs.len() == 0 {
+        if !allow_whole_fallback { return }
+        // A file whose only match has no submatch (e.g. terminal `\Z` on an unterminated last
+        // line) prints its whole matched line, matching `rg -o`; blocks trailing an earlier real
+        // match stay silent so `printf 'x\n!' | bgrep -U -o '\w*\s*$'` prints only `x`.
+        emit_multi_whole_fallback_lines(mut out, shown.view_of(), chunk, blk.start, blk.first_line, opts, fmt, e)
+        return
+    }
+    let caps: buf<regex.Captures> = match opts.replace {
+        Option.Some(tpl) => line_captures_for(chunk, tpl, e),
+        Option.None => std.buf.new<regex.Captures>(),
+    }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let prev_off: u64 = 0
+    let cur_ln: u64 = blk.first_line
+    let pcre_cur: PcreReplayCursor = PcreReplayCursor {}
+    for k in 0..blk.subs.len() {
+        let sm: Submatch = blk.subs[k]
+        if sm.start >= prev_off {
+            cur_ln += count_byte_avx2(chunk[prev_off..sm.start], NL)
+        } else {
+            cur_ln = blk.first_line + count_byte_avx2(chunk[0..sm.start], NL)
+        }
+        prev_off = sm.start
+        let base_ln: u64 = cur_ln
+        // Intentional byte-exact ripgrep 16.0.0 parity (9e734ec6e9): only --vimgrep uses line_begin.
+        let first_col_val: u64 = sm.start + 1
+        let match_off: u64 = blk.start + sm.start
+        let span_bytes: [u8] = match opts.replace {
+            Option.Some(tpl) => {
+                tmp.clear()
+                push_expanded_match_cur(mut tmp, chunk, sm, k, caps, tpl, e, mut pcre_cur)
+                tmp.view_of()
+            },
+            Option.None => chunk[sm.start..sm.end],
+        }
+        let mcol: bool = fmt.has_match_color()
+        let at: u64 = 0
+        let seg_idx: u64 = 0
+        loop {
+            let nl: u64 = std.bytes.find_byte(span_bytes, at, span_bytes.len, NL)
+            let seg_end: u64 = nl
+            if opts.crlf && seg_end > at && span_bytes[seg_end - 1] == 13u8 { seg_end -= 1 }
+            let seg: [u8] = if fmt.trim { ltrim_ascii_ws(span_bytes[at..seg_end]) } else { span_bytes[at..seg_end] }
+            if seg_end == at {
+                if nl >= span_bytes.len { break }
+                at = nl + 1
+                seg_idx += 1
+                continue
+            }
+            push_match_prefix(mut out, shown.view_of(), base_ln + seg_idx, .Some(first_col_val), match_off, field_sep_bytes(opts), fmt)
+            if fmt.max_columns is Option.Some(max_col) {
+                if seg.len > max_col {
+                    if fmt.max_columns_preview {
+                        let cut: u64 = preview_cut_pos(seg, max_col)
+                        if mcol && cut > 0 { push_color_open(mut out, fmt.colors.matched) }
+                        std.bytes.Bytes.push_bytes(mut out, seg[0..cut])
+                        if mcol && cut > 0 { std.bytes.Bytes.push_str(mut out, ANSI_RESET) }
+                        std.bytes.Bytes.push_str(mut out, " [... 0 more matches]")
+                    } else {
+                        std.bytes.Bytes.push_str(mut out, "[Omitted long matching line]")
+                    }
+                } else if seg.len > 0 {
+                    if mcol { push_color_open(mut out, fmt.colors.matched) }
+                    std.bytes.Bytes.push_bytes(mut out, seg)
+                    if mcol { std.bytes.Bytes.push_str(mut out, ANSI_RESET) }
+                }
+            } else if seg.len > 0 {
+                if mcol { push_color_open(mut out, fmt.colors.matched) }
+                std.bytes.Bytes.push_bytes(mut out, seg)
+                if mcol { std.bytes.Bytes.push_str(mut out, ANSI_RESET) }
+            }
+            push_line_term(mut out, fmt)
+            if nl >= span_bytes.len { break }
+            if nl + 1 == span_bytes.len { break }
+            at = nl + 1
+            seg_idx += 1
+        }
+    }
+}
+
+/// Emits `--vimgrep` output for a multiline block: one `path:line:col:first_line_text` row per submatch.
+priv fn emit_multi_vimgrep_block(
+    mut out: std.bytes.Bytes, path: [u8], data: [u8], blk: MultiBlock,
+    opts: Options, fmt: Format, e: Engine, allow_whole_fallback: bool,
+) {
+    let chunk: [u8] = data[blk.start..blk.full_end]
+    let shown: std.bytes.Bytes = shown_prefix_path(path, opts, fmt)
+    if blk.subs.len() == 0 {
+        if allow_whole_fallback {
+            emit_multi_whole_fallback_lines(mut out, shown.view_of(), chunk, blk.start, blk.first_line, opts, fmt, e)
+        }
+        return
+    }
+    let no_caps = std.buf.new<regex.Captures>()
+    let tmp = std.bytes.Bytes.new()
+    let pcre_cur = PcreReplayCursor {}
+    let prev_off: u64 = 0
+    let cur_ln: u64 = blk.first_line
+    for k in 0..blk.subs.len() {
+        let sm: Submatch = blk.subs[k]
+        if sm.start >= prev_off {
+            cur_ln += count_byte_avx2(chunk[prev_off..sm.start], NL)
+        } else {
+            cur_ln = blk.first_line + count_byte_avx2(chunk[0..sm.start], NL)
+        }
+        prev_off = sm.start
+        let ln: u64 = cur_ln
+        let ls: u64 = line_begin(chunk, sm.start)
+        if sm.end <= ls {
+            let .Some(tpl) = opts.replace else { continue }
+            tmp.clear()
+            push_expanded_match_cur(mut tmp, chunk, sm, 0, no_caps, tpl, e, mut pcre_cur)
+            if tmp.len() == 0 { continue }
+        }
+        let nl: u64 = std.bytes.find_byte(chunk, ls, chunk.len, NL)
+        let full_le: u64 = if nl < chunk.len { nl + 1 } else { chunk.len }
+        let line_slice: [u8] = chunk[ls..full_le]
+        let te: u64 = crlf_text_end(chunk, ls, nl, fmt.crlf)
+        let rel_lo: u64 = sm.start - ls
+        let raw_hi: u64 = if sm.end < te { sm.end - ls } else { te - ls }
+        let rel_hi: u64 = if raw_hi > rel_lo { raw_hi } else { rel_lo }
+        let row_sub: Vec<Submatch> = [Submatch { start: rel_lo, end: rel_hi }]
+        emit_multi_physical_line(
+            mut out, shown.view_of(), ln, .Some(rel_lo + 1), blk.start + ls,
+            line_slice, row_sub.view_of(), .Match, opts, fmt, e, true,
+        )
+    }
+}
+
+/// Emits one physical line of a `-r` block, optionally without its prefix (when it continues a
+/// line an earlier replacement left open) and without its terminator (when a replacement consumed
+/// the block's final newline; the caller flushes it before the next line). Under `--crlf`,
+/// terminated lines only rewrite their terminator when `block_has_spans` is true (matching
+/// `emit_multi_physical_line`).
+priv fn emit_multi_replace_line(
+    mut out: std.bytes.Bytes, shown: [u8], ln: u64, col: Option<u64>, offset: u64, text: [u8],
+    subs: [Submatch], opts: Options, fmt: Format, e: Engine, prefix: bool, term: bool,
+    block_has_spans: bool,
+) {
+    let mark: u64 = out.len()
+    if prefix {
+        push_prefix_at(mut out, shown, ln, col, offset, LineKind.Match, field_sep_bytes(opts), field_context_sep_bytes(opts), fmt)
+    }
+    let end: u64 = if fmt.crlf && term && block_has_spans { line_body_len_opt(text, fmt) } else { text.len }
+    push_line_body(mut out, text[..end], subs, LineKind.Match, fmt, .None, e)
+    if !term && out.len() > mark {
+        let n: u64 = out.len()
+        if out.view_of()[n - 1] == fmt.term { n -= 1 }
+        if fmt.crlf && n > mark && out.view_of()[n - 1] == 13u8 { n -= 1 }
+        std.bytes.Bytes.truncate(mut out, n)
+    }
+}
+
+/// Emits `-r` replacement output for a multiline block (expanding matches across `\n` boundaries).
+/// Returns whether the output line is left unterminated (a replacement swallowed the block's final
+/// newline) for the next block or context range to continue.
+priv fn emit_multi_replace_block(
+    mut out: std.bytes.Bytes, path: [u8], data: [u8], blk: MultiBlock,
+    tpl: str, opts: Options, fmt: Format, e: Engine, open_line: bool,
+) -> bool {
+    let chunk: [u8] = data[blk.start..blk.full_end]
+    let caps: buf<regex.Captures> = line_captures_for(chunk, tpl, e)
+    let rendered: std.bytes.Bytes = std.bytes.Bytes.with_capacity(chunk.len + tpl.len)
+    let rep_subs: Vec<Submatch> = Vec.with_capacity(blk.subs.len())
+    let at: u64 = 0
+    let pcre_cur: PcreReplayCursor = PcreReplayCursor {}
+    for k in 0..blk.subs.len() {
+        let sm: Submatch = blk.subs[k]
+        if sm.start > at { std.bytes.Bytes.push_bytes(mut rendered, chunk[at..sm.start]) }
+        let rs: u64 = rendered.len()
+        push_expanded_match_cur(mut rendered, chunk, sm, k, caps, tpl, e, mut pcre_cur)
+        rep_subs.push(Submatch { start: rs, end: rendered.len() })
+        at = sm.end
+    }
+    if at < chunk.len { std.bytes.Bytes.push_bytes(mut rendered, chunk[at..chunk.len]) }
+    let rv: [u8] = rendered.view_of()
+    if rv.len() == 0 { return open_line }
+    let first_nl: u64 = std.bytes.find_byte(rv, 0, rv.len(), NL)
+    // Intentional byte-exact ripgrep 16.0.0 parity (9e734ec6e9): only --vimgrep uses line_begin.
+    let rep_col: Option<u64> = if rep_subs.len() > 0 { .Some(rep_subs[0].start + 1) } else { .None }
+    let shown: std.bytes.Bytes = if !open_line || first_nl + 1 < rv.len() { shown_prefix_path(path, opts, fmt) } else { std.bytes.Bytes.new() }
+    let pos: u64 = 0
+    let ln: u64 = blk.first_line
+    let first: bool = true
+    while pos < rv.len {
+        let nl: u64 = if first { first_nl } else { std.bytes.find_byte(rv, pos, rv.len(), NL) }
+        let full_end: u64 = if nl < rv.len { nl + 1 } else { rv.len }
+        let te: u64 = crlf_text_end(rv, pos, nl, fmt.crlf)
+        let lsubs: Vec<Submatch> = clip_subs_to_line(rep_subs.view_of(), pos, te)
+        let tail_open: bool = full_end == rv.len && rv[rv.len - 1] != fmt.term
+        emit_multi_replace_line(mut out, shown.view_of(), ln, rep_col, blk.start + pos, rv[pos..full_end], lsubs.view_of(), opts, fmt, e, !(first && open_line), !tail_open, blk.subs.len() > 0)
+        first = false
+        if full_end == nl && nl == rv.len { break }
+        pos = full_end
+        ln += 1
+    }
+    rv[rv.len() - 1] != fmt.term
+}
+
+/// Emits the `--json` records of one multiline block: a run of adjacent lines holding spans is one
+/// record, while a line kept matched by an empty match right after `\n` (no span of its own) gets
+/// its own record with `submatches: []`, matching `rg -U --json`.
+priv fn emit_multi_json_block(
+    mut out: std.bytes.Bytes, path: [u8], data: [u8], blk: MultiBlock, opts: Options, e: Engine,
+) {
+    let chunk: [u8] = data[blk.start..blk.full_end]
+    let jpath: std.bytes.Bytes = json_path(path, opts)
+    let all: [Submatch] = blk.subs.view_of()
+    let no_subs: [Submatch] = []
+    let pos: u64 = 0
+    let ln: u64 = blk.first_line
+    while pos < chunk.len {
+        let nl: u64 = std.bytes.find_byte(chunk, pos, chunk.len, NL)
+        let full_end: u64 = if nl < chunk.len { nl + 1 } else { chunk.len }
+        if !line_has_span(all, pos, full_end) {
+            json_line_record(mut out, jpath.view_of(), opts.line_number, ln, blk.start + pos, chunk[pos..full_end], no_subs, LineKind.Match, opts.replace, e)
+            ln += 1
+            pos = full_end
+        } else {
+            let g_end: u64 = full_end
+            let scan: u64 = full_end
+            while scan < chunk.len {
+                let n2: u64 = std.bytes.find_byte(chunk, scan, chunk.len, NL)
+                let f2: u64 = if n2 < chunk.len { n2 + 1 } else { chunk.len }
+                if !line_has_span(all, scan, f2) { break }
+                g_end = f2
+                scan = f2
+            }
+            let gsubs: Vec<Submatch> = line_spans(all, pos, g_end)
+            json_line_record_multi(mut out, jpath.view_of(), opts.line_number, ln, blk.start + pos, chunk[pos..g_end], gsubs.view_of(), LineKind.Match, opts.replace, e)
+            ln += count_lines(chunk[pos..g_end])
+            pos = g_end
+        }
+        if full_end == nl && nl == chunk.len { break }
+    }
+}
+
+/// Emits one [[MultiBlock]]'s matched lines in human/color/`-o`/`--vimgrep`/`-r` format.
+/// Returns whether the block left its final output line unterminated (`-r` only).
+priv fn emit_multi_block_human(
+    mut out: std.bytes.Bytes, path: [u8], data: [u8], blk: MultiBlock,
+    opts: Options, fmt: Format, e: Engine, allow_whole_fallback: bool, open_line: bool,
+) -> bool {
+    if opts.only_matching {
+        if open_line { push_line_term(mut out, fmt) }
+        emit_multi_only_block(mut out, path, data, blk, opts, fmt, e, allow_whole_fallback)
+        return false
+    }
+    if opts.vimgrep {
+        if open_line { push_line_term(mut out, fmt) }
+        emit_multi_vimgrep_block(mut out, path, data, blk, opts, fmt, e, allow_whole_fallback)
+        return false
+    }
+    if opts.replace is Option.Some(tpl) {
+        return emit_multi_replace_block(mut out, path, data, blk, tpl, opts, fmt, e, open_line)
+    }
+    if open_line { push_line_term(mut out, fmt) }
+    let chunk: [u8] = data[blk.start..blk.full_end]
+    let blk_col: Option<u64> = if blk.subs.len() > 0 { .Some(blk.subs[0].start + 1) } else { .None }
+    let shown: std.bytes.Bytes = shown_prefix_path(path, opts, fmt)
+    let pos: u64 = 0
+    let ln: u64 = blk.first_line
+    while pos < chunk.len {
+        let nl: u64 = std.bytes.find_byte(chunk, pos, chunk.len, NL)
+        let full_end: u64 = if nl < chunk.len { nl + 1 } else { chunk.len }
+        let te: u64 = crlf_text_end(chunk, pos, nl, fmt.crlf)
+        let lsubs: Vec<Submatch> = if fmt.color { clip_subs_to_line(blk.subs.view_of(), pos, te) } else { Vec.new() }
+        emit_multi_physical_line(mut out, shown.view_of(), ln, blk_col, blk.start + pos, chunk[pos..full_end], lsubs.view_of(), LineKind.Match, opts, fmt, e, blk.subs.len() > 0)
+        if full_end == nl && nl == chunk.len { break }
+        pos = full_end
+        ln += 1
+    }
+    false
+}
+
+/// Walks backwards `n` physical lines from byte offset `before_off` in `data`, returning `(start_off, count)`.
+priv fn walk_back_lines(data: [u8], before_off: u64, n: u64) -> (u64, u64) {
+    if n == 0 || before_off == 0 { return (before_off, 0) }
+    let pos: u64 = before_off
+    let moved: u64 = 0
+    while moved < n && pos > 0 {
+        let prev_end: u64 = if data[pos - 1] == NL { pos - 1 } else { pos }
+        pos = line_begin(data, prev_end)
+        moved += 1
+    }
+    (pos, moved)
+}
+
+/// Emits plain context lines covering byte range `data[lo..hi]` starting at 1-based `first_ln`.
+priv fn emit_multi_context_range(
+    mut out: std.bytes.Bytes, path: [u8], data: [u8], lo: u64, hi: u64, first_ln: u64,
+    opts: Options, fmt: Format, e: Engine,
+) {
+    if lo >= hi { return }
+    let empty_subs: [Submatch] = []
+    let jpath: std.bytes.Bytes = if opts.json { json_path(path, opts) } else { std.bytes.Bytes.new() }
+    let shown: std.bytes.Bytes = if opts.json { std.bytes.Bytes.new() } else { shown_prefix_path(path, opts, fmt) }
+    let pos: u64 = lo
+    let ln: u64 = first_ln
+    while pos < hi {
+        let nl: u64 = std.bytes.find_byte(data, pos, hi, NL)
+        let full_end: u64 = if nl < hi { nl + 1 } else { hi }
+        if opts.json {
+            json_line_record(mut out, jpath.view_of(), opts.line_number, ln, pos, data[pos..full_end], empty_subs, LineKind.Context, .None, e)
+        } else {
+            emit_multi_physical_line(mut out, shown.view_of(), ln, .None, pos, data[pos..full_end], empty_subs, LineKind.Context, opts, fmt, e, false)
+        }
+        if full_end == nl && nl == hi { break }
+        pos = full_end
+        ln += 1
+    }
+}
+
+/// Count and render paths both re-test the fixed tail one line at a time. If
+/// none match, the multiline search reports searching through EOF.
+priv fn scan_multi_after_tail(
+    data: [u8], lo: u64, hi: u64, opts: Options, e: Engine,
+    mut matched_lines: u64, mut matches: u64, mut searched: u64,
+) -> Scan fails { std.os.Errno } {
+    let tail: Scan = scan_after_tail(data, lo, hi, opts, e, true)?
+    let n: u64 = tail.lines.len()
+    matched_lines += n
+    matches += submatch_total_for(tail, suppress_zero_span_floor(opts))
+    searched = if n > 0 { lo + tail.lines[n - 1].full_end } else { data.len }
+    tail
+}
+
+/// After the last budgeted block, each line is a separate haystack. A match here
+/// changes its label and counts, but cannot start another context window.
+priv fn emit_multi_after_tail(
+    mut out: std.bytes.Bytes, path: [u8], data: [u8], lo: u64, hi: u64, first_ln: u64,
+    opts: Options, fmt: Format, e: Engine, mut tail: Scan,
+) {
+    let pos: u64 = lo
+    let ln: u64 = first_ln
+    for line in mut tail.lines {
+        let start: u64 = lo + line.start
+        let first_line: u64 = first_ln + line.number - 1
+        emit_multi_context_range(mut out, path, data, pos, start, ln, opts, fmt, e)
+        pos = lo + line.full_end
+        ln = first_line + 1
+        let blk: MultiBlock = MultiBlock { start, full_end: pos, first_line, line_count: 1, subs: std.mem.take(mut line.matches) }
+        if opts.json {
+            emit_multi_json_block(mut out, path, data, blk, opts, e)
+        } else if emit_multi_block_human(mut out, path, data, blk, opts, fmt, e, true, false) {
+            push_line_term(mut out, fmt)
+        }
+    }
+    emit_multi_context_range(mut out, path, data, pos, hi, ln, opts, fmt, e)
+}
+
+/// Expands `ms.blocks` into one physical [[LineMatch]] per covered line (with empty submatches)
+/// so `-U -v --passthru` marks matched multiline spans as `Context` and uncovered lines as `Match`.
+priv fn build_positive_multiline_lines(data: [u8], ms: MultiScan, crlf: bool) -> Scan {
+    let lines: Vec<LineMatch> = Vec.new()
+    for bi in 0..ms.blocks.len() {
+        let blk: MultiBlock = ms.blocks[bi]
+        let pos: u64 = blk.start
+        let ln: u64 = blk.first_line
+        while pos < blk.full_end {
+            let nl: u64 = std.bytes.find_byte(data, pos, blk.full_end, NL)
+            let full_end: u64 = if nl < blk.full_end { nl + 1 } else { blk.full_end }
+            let te: u64 = crlf_text_end(data, pos, nl, crlf)
+            lines.push(LineMatch { number: ln, start: pos, text_end: te, full_end, matches: Vec.new() })
+            if full_end == nl && nl == blk.full_end { break }
+            pos = full_end
+            ln += 1
+        }
+    }
+    Scan { lines, binary: false }
+}
+
+priv fn build_inverted_multiline_scan(data: [u8], ms: MultiScan, limit: Option<u64>, crlf: bool) -> Scan {
+    let lines: Vec<LineMatch> = Vec.new()
+    if budget_spent(limit) || data.len == 0 { return Scan { lines, binary: false } }
+    let bi: u64 = 0
+    let at: u64 = 0
+    let ln: u64 = 1
+    while at < data.len {
+        while bi < ms.blocks.len() && ms.blocks[bi].full_end <= at { bi += 1 }
+        if bi < ms.blocks.len() && at >= ms.blocks[bi].start && at < ms.blocks[bi].full_end {
+            ln += ms.blocks[bi].line_count
+            at = ms.blocks[bi].full_end
+            bi += 1
+            continue
+        }
+        let nl: u64 = std.bytes.find_byte(data, at, data.len, NL)
+        let full_end: u64 = if nl < data.len { nl + 1 } else { data.len }
+        let te: u64 = crlf_text_end(data, at, nl, crlf)
+        lines.push(LineMatch { number: ln, start: at, text_end: te, full_end, matches: Vec.new() })
+        if reached_limit(lines.len(), limit) || (full_end == nl && nl == data.len) { break }
+        at = full_end
+        ln += 1
+    }
+    Scan { lines, binary: false }
+}
+
+/// Core whole-buffer multiline searcher (`-U` / `--multiline` + `--multiline-dotall`).
+pub fn search_multiline_slice(
+    path: [u8], opts: Options, e: Engine, color: bool, data: [u8], check: BinaryCheck,
+    mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape,
+) -> FileHit fails { std.os.Errno, NotFound } {
+    search_multiline_slice_with(path, opts, e, color, data, check, .None, mut sink, mut ctx, paint, shape)?
+}
+
+priv fn search_multiline_slice_with(
+    path: [u8], opts: Options, e: Engine, color: bool, data: [u8], check: BinaryCheck,
+    bin_off: Option<u64>, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape,
+) -> FileHit fails { std.os.Errno, NotFound } {
+    if !opts.text && (check is BinaryCheck.Needed) {
+        let head_lim: u64 = if data.len < READ_BLOCK { data.len } else { READ_BLOCK }
+        if find_nul_range(data, 0, head_lim) < head_lim {
+            return skipped_binary_hit(opts)
+        }
+    }
+    let track_stats: bool = opts.json || opts.stats
+    let start_ns: u64 = if track_stats { std.perf.now_ns() } else { 0 }
+    let limit: Option<u64> = file_limit(opts)
+    if !opts.invert && !opts.json && ((shape is Shape.Quiet) || is_count_mode(opts) || (opts.mode is Mode.List) || (opts.mode is Mode.FilesWithoutMatch)) {
+        let sum: MultiSummary = scan_multiline_summary(data, opts, e, shape, limit, track_stats)?
+        let matched_lines: u64 = sum.total_lines
+        let matches: u64 = sum.total_matches
+        let searched: u64 = if sum.budget_hit && sum.blocks > 0 { sum.last_full_end } else { data.len }
+        if is_count_mode(opts) && !opts.passthru && opts.after > 0 && sum.blocks > 0
+            && reached_limit(sum.hits, limit) && sum.last_full_end < data.len {
+            let end: u64 = skip_n_lines(data, sum.last_full_end, opts.after)
+            let _ = scan_multi_after_tail(data, sum.last_full_end, end, opts, e, mut matched_lines, mut matches, mut searched)?
+        }
+        let elapsed_ns: u64 = if track_stats { elapsed_since(start_ns) } else { 0 }
+        if shape is Shape.Quiet {
+            let m_q: bool = if opts.mode is Mode.FilesWithoutMatch {
+                sum.blocks == 0 && !budget_spent(opts.limit)
+            } else {
+                sum.blocks > 0
+            }
+            return FileHit { matched: m_q, matched_lines, matches, searched, bytes_printed: 0, elapsed_ns }
+        }
+        let count_lines_for_c: u64 = if opts.mode is Mode.Count { matches } else { matched_lines }
+        let matched: bool = emit_summary_mode(mut sink, path, opts, shape, count_lines_for_c, matches, color)
+        return FileHit { matched, matched_lines, matches, searched, bytes_printed: 0, elapsed_ns }
+    }
+    let fmt: Format = fmt_for(opts, color)
+    if is_plain_multiline_human(opts, fmt, shape) {
+        return scan_multiline_plain_human(data, opts, e, limit, mut sink)?
+    }
+    let raw_spans: Vec<MSpan> = collect_multiline_spans(data, opts, e)?
+    let ms: MultiScan = build_multi_scan(data, raw_spans.view_of(), limit, !opts.invert)
+
+    if opts.invert {
+        let inv: Scan = build_inverted_multiline_scan(data, ms, limit, opts.crlf)
+        let lines: u64 = inv.lines.len()
+        let matched: bool = lines > 0
+        let searched: u64 = match bin_off {
+            Option.Some(at) => if opts.json && at < data.len { at } else { data.len },
+            Option.None => data.len,
+        }
+        let bp: u64 = 0
+        let elapsed_ns: u64 = 0
+        if !(shape is Shape.Quiet) {
+            if is_count_mode(opts) || (opts.mode is Mode.List) || (opts.mode is Mode.FilesWithoutMatch) {
+                let m_res: bool = emit_summary_mode(mut sink, path, opts, shape, lines, lines, color)
+                if track_stats { elapsed_ns = elapsed_since(start_ns) }
+                return FileHit { matched: m_res, matched_lines: lines, matches: lines, searched, bytes_printed: 0, elapsed_ns }
+            }
+            let b0: u64 = if track_stats { sink.len() } else { 0 }
+            if opts.passthru && (opts.mode is Mode.Lines || opts.json) {
+                // `-U -v --passthru`: `render_passthru_block` takes the pattern's own positive
+                // lines (empty submatches, matching `rg -U -v --passthru`), renders them as
+                // `Context` (`-`), and renders every uncovered line as `Match` (`:`).
+                // True multiline search in `rg` keeps rendering every uncovered line as `Match`
+                // under `-m > 0` (only suppressing output when `-m 0` via `stop_at == 0`).
+                let pos_lines: Scan = build_positive_multiline_lines(data, ms, opts.crlf)
+                let stop_at: u64 = if budget_spent(opts.limit) { 0 } else { data.len }
+                let pst: PassthruState = PassthruState { started: false, printed_any: ctx.printed_any, remaining: Option.None, matched_lines: 0 }
+                render_passthru_block(mut sink, path, data, pos_lines, 1, 0, opts, e, fmt, stop_at, mut pst)
+                ctx.printed_any = pst.printed_any
+                lines = pst.matched_lines
+                matched = lines > 0
+                if track_stats {
+                    bp = stats_visible_len(sink.view_of()[b0..sink.len()], color && !opts.json)
+                    elapsed_ns = elapsed_since(start_ns)
+                    if opts.json && pst.started {
+                        let jpath_2: std.bytes.Bytes = json_path(path, opts)
+                        json_end_stats(mut sink, jpath_2.view_of(), searched, lines, 0, bin_off, bp, elapsed_ns)
+                    }
+                }
+            } else if shape is Shape.Context {
+                let win_end: u64 = window_end(inv, limit, opts.after)
+                if lines > 0 { feed_lines(mut ctx, mut sink, paint, e, data, inv, 1, 0, win_end)? }
+                Ctx.finish_with(mut ctx, mut sink, paint, e)?
+                if track_stats {
+                    bp = stats_visible_len(sink.view_of()[b0..sink.len()], color && !opts.json)
+                    elapsed_ns = elapsed_since(start_ns)
+                    if opts.json && ctx.started {
+                        let jpath_3: std.bytes.Bytes = json_path(path, opts)
+                        json_end_stats(mut sink, jpath_3.view_of(), searched, ctx.matched_lines, ctx.matches, bin_off, bp, elapsed_ns)
+                    }
+                }
+            } else if opts.json {
+                if lines > 0 {
+                    let jpath_4: std.bytes.Bytes = json_path(path, opts)
+                    json_begin(mut sink, jpath_4.view_of())
+                    let jpath_5: std.bytes.Bytes = json_path(path, opts)
+                    render_json_matches(mut sink, jpath_5.view_of(), opts.line_number, data, inv, 1, 0, .None, e)
+                    bp = sink.len() - b0
+                    elapsed_ns = elapsed_since(start_ns)
+                    let jpath_6: std.bytes.Bytes = json_path(path, opts)
+                    json_end_stats(mut sink, jpath_6.view_of(), searched, lines, 0, bin_off, bp, elapsed_ns)
+                } else {
+                    elapsed_ns = elapsed_since(start_ns)
+                }
+            } else if lines > 0 {
+                if use_heading(opts) {
+                    push_heading_display(mut sink, path, opts.path_separator, fmt, opts.with_filename, heading_gap(ctx.printed_any))
+                    ctx.printed_any = true
+                }
+                render_scan_block(mut sink, path, data, inv, 1, 0, opts, e, color)
+                if track_stats {
+                    bp = stats_visible_len(sink.view_of()[b0..sink.len()], color)
+                    elapsed_ns = elapsed_since(start_ns)
+                }
+            }
+        } else if opts.mode is Mode.FilesWithoutMatch {
+            if track_stats { elapsed_ns = elapsed_since(start_ns) }
+            return FileHit { matched: lines == 0 && !budget_spent(opts.limit), matched_lines: lines, matches: 0, searched, bytes_printed: 0, elapsed_ns }
+        } else if track_stats {
+            elapsed_ns = elapsed_since(start_ns)
+        }
+        return FileHit { matched, matched_lines: lines, matches: 0, searched, bytes_printed: bp, elapsed_ns }
+    }
+
+    let matched_lines: u64 = ms.total_lines
+    let matches: u64 = ms.total_matches
+    let raw_searched: u64 = if ms.budget_hit && ms.blocks.len() > 0 { ms.blocks[ms.blocks.len() - 1].full_end } else { data.len }
+    let searched: u64 = match bin_off {
+        Option.Some(at) => if opts.json && at < raw_searched { at } else { raw_searched },
+        Option.None => raw_searched,
+    }
+    if shape is Shape.Quiet {
+        let m_q: bool = if opts.mode is Mode.FilesWithoutMatch {
+            ms.blocks.len() == 0 && !budget_spent(opts.limit)
+        } else {
+            ms.blocks.len() > 0
+        }
+        let elapsed_ns: u64 = if track_stats { elapsed_since(start_ns) } else { 0 }
+        return FileHit { matched: m_q, matched_lines, matches, searched, bytes_printed: 0, elapsed_ns }
+    }
+    if !opts.json && (is_count_mode(opts) || (opts.mode is Mode.List) || (opts.mode is Mode.FilesWithoutMatch)) {
+        let count_lines_for_c: u64 = if opts.mode is Mode.Count { matches } else { matched_lines }
+        let matched: bool = emit_summary_mode(mut sink, path, opts, shape, count_lines_for_c, matches, color)
+        let elapsed_ns: u64 = if track_stats { elapsed_since(start_ns) } else { 0 }
+        return FileHit { matched, matched_lines, matches, searched, bytes_printed: 0, elapsed_ns }
+    }
+
+    let b0: u64 = if track_stats { sink.len() } else { 0 }
+    if opts.passthru && (opts.mode is Mode.Lines || opts.json) {
+        let started: bool = false
+        let pos: u64 = 0
+        let ln: u64 = 1
+        let open_line: bool = false
+        for bi in 0..ms.blocks.len() {
+            let blk: MultiBlock = ms.blocks[bi]
+            if pos < blk.start {
+                if !started {
+                    if opts.json {
+                        let jpath_7: std.bytes.Bytes = json_path(path, opts)
+                        json_begin(mut sink, jpath_7.view_of())
+                    }
+                    else if use_heading(opts) { push_heading_display(mut sink, path, opts.path_separator, fmt, opts.with_filename, heading_gap(ctx.printed_any)); ctx.printed_any = true }
+                    started = true
+                }
+                if open_line { push_line_term(mut sink, fmt); open_line = false }
+                emit_multi_context_range(mut sink, path, data, pos, blk.start, ln, opts, fmt, e)
+            }
+            if !started {
+                if opts.json {
+                    let jpath_8: std.bytes.Bytes = json_path(path, opts)
+                    json_begin(mut sink, jpath_8.view_of())
+                }
+                else if use_heading(opts) { push_heading_display(mut sink, path, opts.path_separator, fmt, opts.with_filename, heading_gap(ctx.printed_any)); ctx.printed_any = true }
+                started = true
+            }
+            if opts.json {
+                emit_multi_json_block(mut sink, path, data, blk, opts, e)
+            } else {
+                open_line = emit_multi_block_human(mut sink, path, data, blk, opts, fmt, e, ms.total_matches == 0, open_line)
+            }
+            pos = blk.full_end
+            ln = blk.first_line + blk.line_count
+        }
+        if pos < data.len {
+            if !started {
+                if opts.json {
+                    let jpath_9: std.bytes.Bytes = json_path(path, opts)
+                    json_begin(mut sink, jpath_9.view_of())
+                }
+                else if use_heading(opts) { push_heading_display(mut sink, path, opts.path_separator, fmt, opts.with_filename, heading_gap(ctx.printed_any)); ctx.printed_any = true }
+                started = true
+            }
+            if open_line { push_line_term(mut sink, fmt); open_line = false }
+            emit_multi_context_range(mut sink, path, data, pos, data.len, ln, opts, fmt, e)
+        }
+        if open_line { push_line_term(mut sink, fmt) }
+        let bp: u64 = if track_stats { stats_visible_len(sink.view_of()[b0..sink.len()], color && !opts.json) } else { 0 }
+        let elapsed_ns: u64 = if track_stats { elapsed_since(start_ns) } else { 0 }
+        if opts.json && started {
+            let jpath_10: std.bytes.Bytes = json_path(path, opts)
+            json_end_stats(mut sink, jpath_10.view_of(), searched, matched_lines, matches, bin_off, bp, elapsed_ns)
+        }
+        return FileHit { matched: ms.blocks.len() > 0, matched_lines, matches, searched, bytes_printed: bp, elapsed_ns }
+    }
+
+    if ms.blocks.len() == 0 {
+        let elapsed_ns: u64 = if track_stats { elapsed_since(start_ns) } else { 0 }
+        return FileHit { matched: false, matched_lines: 0, matches: 0, searched, bytes_printed: 0, elapsed_ns }
+    }
+
+    let has_ctx: bool = (shape is Shape.Context) && (opts.before > 0 || opts.after > 0)
+    if opts.json {
+        let jpath_11: std.bytes.Bytes = json_path(path, opts)
+        json_begin(mut sink, jpath_11.view_of())
+    } else if use_heading(opts) {
+        push_heading_display(mut sink, path, opts.path_separator, fmt, opts.with_filename, heading_gap(ctx.printed_any))
+        ctx.printed_any = true
+    } else if has_ctx && ctx.printed_any {
+        push_group_sep(mut sink, opts, fmt)
+    }
+
+    let emitted_end: u64 = 0
+    let emitted_ln: u64 = 1
+    let emitted_any_in_file: bool = false
+    let open_line: bool = false
+    for bi in 0..ms.blocks.len() {
+        let blk: MultiBlock = ms.blocks[bi]
+        if has_ctx && opts.before > 0 && blk.start > emitted_end {
+            let (b_start, b_cnt) = walk_back_lines(data, blk.start, opts.before)
+            let actual_start: u64 = if b_start < emitted_end { emitted_end } else { b_start }
+            let actual_ln: u64 = if b_start < emitted_end { emitted_ln } else { blk.first_line - b_cnt }
+            if !opts.json && emitted_any_in_file && actual_start > emitted_end {
+                if open_line { push_line_term(mut sink, fmt); open_line = false }
+                push_group_sep(mut sink, opts, fmt)
+            }
+            if actual_start < blk.start {
+                if open_line { push_line_term(mut sink, fmt); open_line = false }
+                emit_multi_context_range(mut sink, path, data, actual_start, blk.start, actual_ln, opts, fmt, e)
+                emitted_end = blk.start
+                emitted_ln = blk.first_line
+                emitted_any_in_file = true
+            }
+        } else if !opts.json && has_ctx && emitted_any_in_file && blk.start > emitted_end {
+            if open_line { push_line_term(mut sink, fmt); open_line = false }
+            push_group_sep(mut sink, opts, fmt)
+        }
+
+        if opts.json {
+            emit_multi_json_block(mut sink, path, data, blk, opts, e)
+        } else {
+            if open_line && blk.start > emitted_end { push_line_term(mut sink, fmt); open_line = false }
+            open_line = emit_multi_block_human(mut sink, path, data, blk, opts, fmt, e, ms.total_matches == 0, open_line)
+        }
+        emitted_end = blk.full_end
+        emitted_ln = blk.first_line + blk.line_count
+        emitted_any_in_file = true
+
+        if has_ctx && opts.after > 0 && emitted_end < data.len {
+            let next_blk_start: u64 = if bi + 1 < ms.blocks.len() { ms.blocks[bi + 1].start } else { data.len }
+            let after_stop: u64 = skip_n_lines(data, emitted_end, opts.after)
+            let lim_end: u64 = if after_stop < next_blk_start { after_stop } else { next_blk_start }
+            if lim_end > emitted_end {
+                if open_line { push_line_term(mut sink, fmt); open_line = false }
+                if bi + 1 == ms.blocks.len() && (ms.budget_hit || reached_limit(ms.total_matches, limit)) {
+                    let tail: Scan = scan_multi_after_tail(data, emitted_end, lim_end, opts, e, mut matched_lines, mut matches, mut searched)?
+                    if bin_off is .Some(at) && opts.json && at < searched { searched = at }
+                    emit_multi_after_tail(mut sink, path, data, emitted_end, lim_end, emitted_ln, opts, fmt, e, mut tail)
+                } else {
+                    emit_multi_context_range(mut sink, path, data, emitted_end, lim_end, emitted_ln, opts, fmt, e)
+                }
+                emitted_ln += count_lines(data[emitted_end..lim_end])
+                emitted_end = lim_end
+            }
+        }
+    }
+    if open_line { push_line_term(mut sink, fmt) }
+    if !opts.json && has_ctx && emitted_any_in_file { ctx.printed_any = true }
+    let bp: u64 = if track_stats { stats_visible_len(sink.view_of()[b0..sink.len()], color && !opts.json) } else { 0 }
+    let elapsed_ns: u64 = if track_stats { elapsed_since(start_ns) } else { 0 }
+    if opts.json {
+        let jpath_12: std.bytes.Bytes = json_path(path, opts)
+        json_end_stats(mut sink, jpath_12.view_of(), searched, matched_lines, matches, bin_off, bp, elapsed_ns)
+    }
+    FileHit { matched: true, matched_lines, matches, searched, bytes_printed: bp, elapsed_ns }
+}
+
+priv fn open_read_map_fd(fd: std.os.Fd, len: u64) -> std.ReadMap needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.mmap_ro_fd(fd.borrow(), len)?
+}
+
+priv fn try_map_multiline_fd(fd: std.os.Fd, len: u64) -> Option<std.ReadMap> needs { std.os.Libc } {
+    try {
+        .Some(open_read_map_fd(fd, len)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+/// Reads the remainder of `fd` into `carry` (or maps regular BOM/NUL-free files zero-copy),
+/// applies binary detection matching `rg`, and runs [[search_multiline_slice]].
+pub fn search_multiline_fd(
+    path: [u8], opts: Options, e: Engine, init_tc: Transcoder,
+    fd: std.os.Fd, origin: PathOrigin, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes,
+    mut ctx: Ctx, paint: Paint, shape: Shape, sink_mode: SinkMode,
+) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
+    let known: u64 = std.os.regular_file_size(fd)
+    if (init_tc.bom is BomKind.None) && !init_tc.needs_decode() && carry.len() >= READ_BLOCK && known > carry.len() {
+        let head_ok: bool = opts.text || find_nul_range(carry.view_of(), 0, READ_BLOCK) == READ_BLOCK
+        if head_ok {
+            let map_opt: Option<std.ReadMap> = try_map_multiline_fd(fd, known)
+            match move map_opt {
+                Option.Some(map) => {
+                    defer { let _ = try std.ReadMap.close(move map); () }
+                    let mapped: [u8] = std.ReadMap.view_of(map)
+                    if mapped.len == known {
+                        carry.clear()
+                        let stop: Option<(u64, u64)> = multiline_nul_stop(mapped, opts, e, origin, shape)?
+                        let hit: FileHit = search_multiline_until(path, opts, e, paint.fmt.color, mapped, stop, mut sink, mut ctx, paint, shape)?
+                        if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+                        return hit
+                    }
+                },
+                Option.None => (),
+            }
+        }
+    }
+    let tc: Transcoder = init_tc
+    let raw: std.bytes.Bytes = if tc.needs_decode() { std.bytes.Bytes.with_capacity(READ_BLOCK) } else { std.bytes.Bytes.new() }
+    if (tc.bom is BomKind.None) && carry.len() == 0 {
+        if raw.cap() < READ_BLOCK { raw.reserve(READ_BLOCK) }
+        let first: u64 = read_append(fd, mut raw, READ_BLOCK, READ_BLOCK)?
+        if first > 0 {
+            let (sniffed, bskip) = Transcoder.sniff(opts.encoding, raw.view_of())
+            tc = sniffed
+            let rv: [u8] = raw.view_of()
+            if !tc.needs_decode() && bskip == 0 && known > rv.len {
+                raw.reserve(known - rv.len)
+                carry = move raw
+                raw = std.bytes.Bytes.new()
+            } else if rv.len > bskip {
+                if !tc.needs_decode() && known > bskip { carry.reserve(known - bskip) }
+                tc.decode_chunk(rv[bskip..rv.len], false, mut carry)
+            }
+        }
+    } else if !tc.needs_decode() && known > carry.len() {
+        carry.reserve(known - carry.len())
+    }
+    let read_step: u64 = if !tc.needs_decode() { CHUNK } else { READ_BLOCK }
+    while !tc.read_decoded(fd, read_step, mut raw, mut carry)? {}
+    if !opts.text {
+        let head_lim: u64 = if carry.len() < READ_BLOCK { carry.len() } else { READ_BLOCK }
+        let nul: u64 = find_nul_range(carry.view_of(), 0, head_lim)
+        if nul < head_lim {
+            if !treat_as_binary(opts, origin) {
+                carry.clear()
+                return skipped_binary_hit(opts)
+            }
+            let hit: FileHit = run_multiline_binary_buf(path, opts, e, paint.fmt.color, shape, nul, mut carry, mut sink, mut ctx)?
+            if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+            return hit
+        }
+    }
+    let stop: Option<(u64, u64)> = multiline_nul_stop(carry.view_of(), opts, e, origin, shape)?
+    let hit: FileHit = search_multiline_until(path, opts, e, paint.fmt.color, carry.view_of(), stop, mut sink, mut ctx, paint, shape)?
+    if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+    hit
+}
+
+/// Where ripgrep ends a named file's multiline output when a NUL lies past its first 64 KiB: the
+/// first matched block (whole lines) that holds one is never printed, and the notice ends the
+/// output instead. Mapped or read, ripgrep's multiline search NUL-checks each block it prints.
+/// Returns that block's first byte and its NUL, or `.None` when no printed block holds one or
+/// the search is one bgrep keeps on its plain path (context, `--json`, `--passthru`, `-v`, `-m`).
+priv fn multiline_nul_stop(data: [u8], opts: Options, e: Engine, origin: PathOrigin, shape: Shape) -> Option<(u64, u64)> fails { std.os.Errno } {
+    if opts.text || !(origin is PathOrigin.Explicit) || !(opts.mode is Mode.Lines) || opts.quiet || opts.json
+        || opts.passthru || opts.invert || !(shape is Shape.Plain) || (opts.limit is Option.Some)
+        || data.len <= READ_BLOCK || find_nul_range(data, READ_BLOCK, data.len) == data.len {
+        return .None
+    }
+    let spans: Vec<MSpan> = collect_multiline_spans(data, opts, e)?
+    for k in 0..spans.len() {
+        let lo: u64 = line_begin(data, spans[k].start)
+        let at: u64 = find_nul_range(data, lo, spans[k].block_end)
+        if at < spans[k].block_end { return .Some((lo, at)) }
+    }
+    .None
+}
+
+/// [[search_multiline_slice]] over `data`, ended by the notice at `stop` ([[multiline_nul_stop]]):
+/// the stopping block counts as one matched line, searched up to its NUL.
+priv fn search_multiline_until(
+    path: [u8], opts: Options, e: Engine, color: bool, data: [u8], stop: Option<(u64, u64)>,
+    mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape,
+) -> FileHit fails { std.os.Errno, NotFound } {
+    match stop {
+        .None => search_multiline_slice(path, opts, e, color, data, BinaryCheck.Checked, mut sink, mut ctx, paint, shape)?,
+        .Some(cut_at) => {
+            let (cut, at): (u64, u64) = cut_at
+            let pre: FileHit = search_multiline_slice(path, opts, e, color, data[0..cut], BinaryCheck.Checked, mut sink, mut ctx, paint, shape)?
+            let note: FileHit = emit_explicit_binary_hit(path, opts, color, shape, at, at, mut sink)
+            FileHit {
+                matched: true, matched_lines: pre.matched_lines + 1, matches: pre.matches + 1, searched: at,
+                bytes_printed: pre.bytes_printed + note.bytes_printed, elapsed_ns: pre.elapsed_ns,
+            }
+        },
+    }
+}
+
+/// Runs multiline search on an already-buffered explicit/`--binary` file whose first NUL is at `at`.
+priv fn run_multiline_binary_buf(
+    path: [u8], opts: Options, e: Engine, color: bool, shape: Shape, at: u64,
+    mut buf: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx,
+) -> FileHit fails { std.os.Errno, NotFound } {
+    if binary_scans_full(opts) {
+        let paint: Paint = make_paint(path, opts, color, shape)
+        return search_multiline_slice_with(path, opts, e, color, buf.view_of(), BinaryCheck.Checked, .Some(at), mut sink, mut ctx, paint, shape)?
+    }
+    let matched: bool = if opts.invert {
+        let spans: Vec<MSpan> = collect_multiline_spans(buf.view_of(), opts, e)?
+        let ms: MultiScan = build_multi_scan(buf.view_of(), spans.view_of(), .None, false)
+        build_inverted_multiline_scan(buf.view_of(), ms, .Some(1), opts.crlf).lines.len() > 0
+    } else {
+        scan_multiline_summary(buf.view_of(), opts, e, Shape.Quiet, .Some(1), false)?.blocks > 0
+    }
+    let searched: u64 = buf.len()
+    buf.clear()
+    if matched {
+        emit_explicit_binary_hit(path, opts, color, shape, at, searched, mut sink)
+    } else {
+        emit_explicit_binary_miss(path, opts, color, shape, searched, mut sink)
+    }
+}
+
+/// Multiline handler for `search_binary_fd` (explicit or `--binary` files with an early NUL).
+pub fn search_multiline_binary_fd(
+    path: [u8], opts: Options, e: Engine, color: bool, shape: Shape, at: u64, fd: std.os.Fd,
+    mut scratch: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode,
+) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
+    scratch.clear()
+    match (try fd.lseek(0, std.os.SEEK_SET)) {
+        .Ok(_) => (),
+        .Err(err) => if err.code != std.os.ESPIPE { fail err },
+    }
+    let paint: Paint = make_paint(path, opts, color, shape)
+    search_multiline_fd(path, opts, e, Transcoder.passthrough(), fd, PathOrigin.Explicit, mut scratch, mut sink, mut ctx, paint, shape, sink_mode)?
+}

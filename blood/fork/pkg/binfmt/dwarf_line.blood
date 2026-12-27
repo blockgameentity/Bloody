@@ -1,0 +1,396 @@
+/// The DWARF `.debug_line` reader: every line-number program of a section (versions 2 to 4, the
+/// 32-bit format), decoded from its header to its rows by the state machine of DWARF 4 §6.2, and
+/// the address-to-line lookup a symbolizer asks of them. It reads the linked ELF image or the
+/// `.dSYM` a `blood build --symbols` produces exactly as `atos`, `addr2line` and `lldb` do, so the
+/// compiler's line tables have a judge that needs no external tool. Every read is bounded and
+/// every address sum wraps; a malformed or unsupported program answers `None`. A sequence whose
+/// `DW_LNE_set_address` is a discarded-section tombstone (`0`, `u32.MAX` or `u64.MAX`) emits no rows.
+namespace binfmt
+
+/// The first byte of an extended opcode, which carries its own length.
+pub const DW_LNS_EXTENDED: u8 = 0
+/// Appends a row from the registers.
+pub const DW_LNS_COPY: u8 = 1
+/// Advances the address by a ULEB128 count of instructions.
+pub const DW_LNS_ADVANCE_PC: u8 = 2
+/// Advances the line by an SLEB128 delta.
+pub const DW_LNS_ADVANCE_LINE: u8 = 3
+/// Sets the file register to a ULEB128 index.
+pub const DW_LNS_SET_FILE: u8 = 4
+/// Sets the column register to a ULEB128 value.
+pub const DW_LNS_SET_COLUMN: u8 = 5
+/// Flips the `is_stmt` register.
+pub const DW_LNS_NEGATE_STMT: u8 = 6
+/// Advances the address by what special opcode 255 would, appending no row.
+pub const DW_LNS_CONST_ADD_PC: u8 = 8
+/// Advances the address by one unscaled little-endian `u16`.
+pub const DW_LNS_FIXED_ADVANCE_PC: u8 = 9
+
+/// Ends a sequence: appends its closing row and resets the registers.
+pub const DW_LNE_END_SEQUENCE: u8 = 1
+/// Sets the address register to a relocated target address.
+pub const DW_LNE_SET_ADDRESS: u8 = 2
+/// Appends a file entry to the line program's file table (DWARF 4 §6.2.5.3).
+priv const DW_LNE_DEFINE_FILE: u8 = 3
+
+/// The longest directory or file name a header entry may carry.
+pub const LINE_NAME_MAX: u64 = 4096
+
+/// One file a line program names: its name, and the 1-based `include_directories` entry it sits
+/// in (`0` is the compile unit's own directory).
+pub struct LineFile {
+    pub name: str
+    pub dir: u64
+}
+
+/// One row of the line-number matrix: the first address of a run of instructions and the source
+/// position they were compiled from. `end_sequence` marks the first address past a contiguous
+/// block of code; its position is not a source location.
+@derive(Eq, Show, Copy)
+pub struct LineRow {
+    pub address: u64
+    pub file: u64
+    pub line: u64
+    pub column: u64
+    pub is_stmt: bool
+    pub end_sequence: bool
+}
+
+/// One compile unit's line-number program: its header tables and every row its opcodes append,
+/// in program order. `breaks` indexes rows whose live run an address reset ended without
+/// `DW_LNE_end_sequence`, so a lookup never extends them across the gap that follows.
+pub struct LineProgram {
+    pub version: u16
+    pub include_dirs: Vec<str>
+    pub files: Vec<LineFile>
+    pub rows: Vec<LineRow>
+    pub breaks: Vec<u64> = []
+    /// Internal flag set by `parse_one_line_program` when `rows` addresses are monotonically
+    /// non-decreasing, enabling O(log N) lookup in `line_for_address` when `breaks` is empty.
+    priv rows_monotonic: bool = false
+    priv breaks_checked: bool = false
+}
+
+/// The source position an address resolves to.
+pub struct LineHit {
+    pub path: str
+    pub line: u64
+    pub column: u64
+}
+
+/// Decodes every line-number program in `section` (`.debug_line` or `__DWARF,__debug_line`), one
+/// per compile unit, or `None` when any unit is truncated, 64-bit or outside versions 2 to 4.
+pub fn parse_debug_line(section: [u8]) -> Option<Vec<LineProgram>> {
+    let out: Vec<LineProgram> = []
+    let at: u64 = 0
+    while at < section.len {
+        let unit_len: u64 = u32_le(section, at)?.to_u64()
+        // `0xFFFF_FFF0` and above are reserved; `0xFFFF_FFFF` opens the 64-bit format.
+        if unit_len >= 0xFFFF_FFF0 { return .None }
+        let unit: [u8] = span(section, at + 4, unit_len)?
+        out.push(parse_line_program(unit)?)
+        at = at + 4 + unit_len
+    }
+    .Some(out)
+}
+
+/// A header's `line_base`: one signed byte.
+priv fn line_signed_byte(b: u8) -> i64 {
+    if b >= 128 { b.to_i64() - 256 } else { b.to_i64() }
+}
+
+/// The line a row carries. A line the program drove below zero has no source position.
+priv fn line_number(line: i64) -> u64 {
+    if line < 0 { 0 } else { line.to_u64() }
+}
+
+/// Whether `DW_LNE_set_address` gives a discarded-section tombstone rather than code: ld.lld
+/// writes zero for a dead `.debug_line` relocation by default, or the address-width all-ones
+/// value when asked for it, and address zero maps no code either.
+priv fn line_tombstone(address: u64) -> bool {
+    address == 0 || address == 0xFFFF_FFFF || address == 0xFFFF_FFFF_FFFF_FFFF
+}
+
+/// Decodes one program. `unit` is the unit past its `unit_length`: the version, the header and
+/// the opcodes that run the state machine from its initial registers to the last sequence's end.
+pub fn parse_line_program(unit: [u8]) -> Option<LineProgram> {
+    let c: SpanCursor = SpanCursor.new(unit)
+    let version: u16 = c.read_u16_le()?
+    if version < 2 || version > 4 { return .None }
+    let header_len: u64 = c.read_u32_le()?.to_u64()
+    let program_at: u64 = checked_add(c.offset(), header_len)?
+    if program_at > unit.len { return .None }
+    let min_inst: u64 = c.read_u8()?.to_u64()
+    // Version 4 added `maximum_operations_per_instruction`; only scalar targets (1) are supported.
+    if version >= 4 {
+        let max_ops: u8 = c.read_u8()?
+        if max_ops != 1u8 { return .None }
+    }
+    let default_is_stmt: bool = c.read_u8()? != 0
+    let line_base: i64 = line_signed_byte(c.read_u8()?)
+    let line_range: u64 = c.read_u8()?.to_u64()
+    let opcode_base: u8 = c.read_u8()?
+    if line_range == 0 || opcode_base == 0 { return .None }
+    let lengths: Vec<u8> = Vec.with_capacity<u8>((opcode_base - 1u8).to_u64())
+    let op_i: u8 = 1
+    while op_i < opcode_base {
+        lengths.push(c.read_u8()?)
+        op_i += 1
+    }
+    let include_dirs: Vec<str> = []
+    loop {
+        let dir: str = c.read_cstr(LINE_NAME_MAX + 1)?
+        if dir.len == 0 { break }
+        include_dirs.push(dir)
+    }
+    let files: Vec<LineFile> = []
+    loop {
+        let name: str = c.read_cstr(LINE_NAME_MAX + 1)?
+        if name.len == 0 { break }
+        let dir: u64 = read_uleb128(mut c)?
+        let _ = read_uleb128(mut c)?
+        let _ = read_uleb128(mut c)?
+        files.push(LineFile { name: name, dir: dir })
+    }
+    if c.offset() > program_at { return .None }
+
+    let p: SpanCursor = SpanCursor.new(unit)
+    if !p.seek(program_at) { return .None }
+    let rem_prog: u64 = p.remaining()
+    let rows: Vec<LineRow> = Vec.with_capacity<LineRow>(if rem_prog >= 64u64 { std.num.min<u64>(rem_prog / 2u64 + 1u64, 65536u64) } else { 0u64 })
+    let breaks: Vec<u64> = []
+    let address: u64 = 0
+    let file: u64 = 1
+    let line: i64 = 1
+    let column: u64 = 0
+    let is_stmt: bool = default_is_stmt
+    let dead: bool = false
+    let mono: bool = true
+    let prev_addr: u64 = 0u64
+    let lr_recip: u64 = (65536u64 + line_range - 1u64) / line_range
+    let const_addr_adv: u64 = ((255u8 - opcode_base).to_u64() / line_range).wrapping_mul(min_inst)
+    while !p.at_end() {
+        let op: u8 = p.read_u8()?
+        if op >= opcode_base {
+            // A special opcode advances the address and the line together, then appends a row.
+            let adjusted: u64 = (op - opcode_base).to_u64()
+            let q: u64 = (adjusted * lr_recip) >> 16u64
+            let r: u64 = adjusted - q * line_range
+            address = address.wrapping_add(q.wrapping_mul(min_inst))
+            line = line.wrapping_add(line_base + r.to_i64())
+            if !dead {
+                if address < prev_addr { mono = false }
+                prev_addr = address
+                rows.push(LineRow { address: address, file: file, line: line_number(line), column: column, is_stmt: is_stmt, end_sequence: false })
+            }
+        } else if op == DW_LNS_EXTENDED {
+            let len: u64 = read_uleb128(mut p)?
+            if len == 0 || len > p.remaining() { return .None }
+            let next: u64 = p.offset() + len
+            let sub: u8 = p.read_u8()?
+            if sub == DW_LNE_END_SEQUENCE {
+                if !dead {
+                    if address < prev_addr { mono = false }
+                    prev_addr = address
+                    rows.push(LineRow { address: address, file: file, line: line_number(line), column: column, is_stmt: is_stmt, end_sequence: true })
+                }
+                address = 0
+                file = 1
+                line = 1
+                column = 0
+                is_stmt = default_is_stmt
+                dead = false
+            } else if sub == DW_LNE_SET_ADDRESS {
+                // A SET_ADDRESS without an end_sequence closes any live row it interrupts.
+                if !dead && rows.len() > 0 && !rows[rows.len() - 1].end_sequence
+                    && (breaks.len() == 0 || breaks[breaks.len() - 1] != rows.len() - 1) {
+                    breaks.push(rows.len() - 1)
+                }
+                if len == 9 {
+                    address = p.read_u64_le()?
+                } else if len == 5 {
+                    address = p.read_u32_le()?.to_u64()
+                } else {
+                    return .None
+                }
+                dead = line_tombstone(address)
+            } else if sub == DW_LNE_DEFINE_FILE {
+                let name: str = p.read_cstr(LINE_NAME_MAX + 1)?
+                let dir: u64 = read_uleb128(mut p)?
+                let _ = read_uleb128(mut p)?
+                let _ = read_uleb128(mut p)?
+                if p.offset() > next { return .None }
+                files.push(LineFile { name: name, dir: dir })
+            }
+            // `DW_LNE_set_discriminator` and vendor opcodes move no
+            // register a row carries: their length says where the next opcode starts.
+            if !p.seek(next) { return .None }
+        } else if op == DW_LNS_COPY {
+            if !dead {
+                if address < prev_addr { mono = false }
+                prev_addr = address
+                rows.push(LineRow { address: address, file: file, line: line_number(line), column: column, is_stmt: is_stmt, end_sequence: false })
+            }
+        } else if op == DW_LNS_ADVANCE_PC {
+            address = address.wrapping_add(read_uleb128(mut p)?.wrapping_mul(min_inst))
+        } else if op == DW_LNS_ADVANCE_LINE {
+            line = line.wrapping_add(read_sleb128(mut p)?)
+        } else if op == DW_LNS_SET_FILE {
+            file = read_uleb128(mut p)?
+        } else if op == DW_LNS_SET_COLUMN {
+            column = read_uleb128(mut p)?
+        } else if op == DW_LNS_NEGATE_STMT {
+            is_stmt = !is_stmt
+        } else if op == DW_LNS_CONST_ADD_PC {
+            address = address.wrapping_add(const_addr_adv)
+        } else if op == DW_LNS_FIXED_ADVANCE_PC {
+            address = address.wrapping_add(p.read_u16_le()?.to_u64())
+        } else {
+            // `set_basic_block`, `set_prologue_end`, `set_epilogue_begin`, `set_isa` and any
+            // opcode a later producer adds: skip the ULEB128 operands the header declares.
+            let operands: u8 = lengths[(op - 1).to_u64()]
+            let k: u8 = 0
+            while k < operands {
+                let _ = read_uleb128(mut p)?
+                k += 1
+            }
+        }
+    }
+    // `breaks` only receives strictly increasing `rows.len() - 1` indices above, so it is sorted.
+    .Some(LineProgram { version: version, include_dirs: include_dirs, files: files, rows: rows, breaks: breaks, rows_monotonic: mono, breaks_checked: true })
+}
+
+/// First index in strictly sorted `breaks` with `breaks[i] >= target` (or `breaks.len`).
+priv fn breaks_lower_bound(breaks: [u64], target: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = breaks.len
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if breaks[mid] < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// The path of file `index` (1-based, as a row's `file` register names it): its include
+/// directory joined to its name, or the bare name when it sits in the compile unit's own
+/// directory or is already absolute.
+pub fn LineProgram.file_path(p: LineProgram, index: u64) -> Option<str> {
+    if index == 0 || index > p.files.len() { return .None }
+    let name: str = p.files[index - 1].name
+    let dir_idx: u64 = p.files[index - 1].dir
+    if dir_idx == 0 || dir_idx > p.include_dirs.len() || name.starts_with("/") { return .Some(name.clone()) }
+    let dir: str = p.include_dirs[dir_idx - 1]
+    .Some("$dir/$name")
+}
+
+/// The source position of `address`: the row that opens the run of instructions holding it, in
+/// whichever program's sequence covers it. Of several rows at one address the last is the
+/// position, as every DWARF consumer reads it. `None` when no sequence covers the address.
+pub fn line_for_address(programs: Vec<LineProgram>, address: u64) -> Option<LineHit> {
+    let pi: u64 = 0
+    while pi < programs.len() {
+        let n: u64 = programs[pi].rows.len()
+        if n == 0 {
+            pi += 1
+            continue
+        }
+        let raw_breaks: [u64] = programs[pi].breaks.view_of()
+        if programs[pi].rows_monotonic {
+            // Find upper_bound of `address` (first row with address > target).
+            let lo: u64 = 0u64
+            let hi: u64 = n
+            while lo < hi {
+                let mid: u64 = lo + (hi - lo) / 2u64
+                if programs[pi].rows[mid].address <= address { lo = mid + 1u64 } else { hi = mid }
+            }
+            if lo > 0u64 {
+                let idx: u64 = lo - 1u64
+                let row: LineRow = programs[pi].rows[idx]
+                if raw_breaks.len == 0u64 {
+                    if !row.end_sequence && (idx + 1u64 < n || address == row.address) {
+                        return .Some(LineHit { path: programs[pi].file_path(row.file)?, line: row.line, column: row.column })
+                    }
+                } else if row.address == address {
+                    // Since `lo` is upper_bound, `idx` is the last row at `address` and covers it
+                    // (either final row or strictly below `rows[idx + 1].address`).
+                    if !row.end_sequence {
+                        return .Some(LineHit { path: programs[pi].file_path(row.file)?, line: row.line, column: row.column })
+                    }
+                    // Otherwise an earlier tied row covers `address` iff it is live and broken.
+                    // Find lower_bound in O(log n), then walk backwards from lower_bound(idx) in sorted `raw_breaks`.
+                    let fl: u64 = 0u64
+                    let fh: u64 = idx
+                    while fl < fh {
+                        let mid: u64 = fl + (fh - fl) / 2u64
+                        if programs[pi].rows[mid].address < address { fl = mid + 1u64 } else { fh = mid }
+                    }
+                    let best: u64 = n
+                    let bi: u64 = breaks_lower_bound(raw_breaks, idx)
+                    while bi > 0u64 {
+                        bi -= 1u64
+                        let b: u64 = raw_breaks[bi]
+                        if b < fl { break }
+                        if !programs[pi].rows[b].end_sequence {
+                            best = b
+                            break
+                        }
+                    }
+                    if best < n {
+                        let brow: LineRow = programs[pi].rows[best]
+                        return .Some(LineHit { path: programs[pi].file_path(brow.file)?, line: brow.line, column: brow.column })
+                    }
+                } else if idx + 1u64 < n && !row.end_sequence {
+                    // Strictly below `address`: covers iff not broken at `idx`.
+                    let bi: u64 = breaks_lower_bound(raw_breaks, idx)
+                    if bi >= raw_breaks.len || raw_breaks[bi] != idx {
+                        return .Some(LineHit { path: programs[pi].file_path(row.file)?, line: row.line, column: row.column })
+                    }
+                }
+            }
+            pi += 1
+            continue
+        }
+        let sorted_breaks: Vec<u64> = []
+        let use_tmp: bool = false
+        if !programs[pi].breaks_checked {
+            let increasing: bool = true
+            let j: u64 = 1
+            while j < raw_breaks.len {
+                if raw_breaks[j] < raw_breaks[j - 1] {
+                    increasing = false
+                    break
+                }
+                j += 1
+            }
+            if !increasing {
+                let copy: Vec<u64> = programs[pi].breaks.clone()
+                copy.sort_u64()
+                sorted_breaks = move copy
+                use_tmp = true
+            }
+        }
+        let br: [u64] = if use_tmp { sorted_breaks.view_of() } else { raw_breaks }
+        let bi: u64 = br.len
+        let i: u64 = n
+        while i > 0 {
+            i -= 1
+            while bi > 0 && br[bi - 1] > i { bi -= 1 }
+            let broken: bool = bi > 0 && br[bi - 1] == i
+            let row: LineRow = programs[pi].rows[i]
+            // An interrupted run has no high_pc of its own: its row answers only its own address.
+            // The final row has no successor to bound a run either, so it answers its own address.
+            let covers: bool = if broken || i + 1 == n {
+                address == row.address
+            } else {
+                row.address <= address && address < programs[pi].rows[i + 1].address
+            }
+            // Later rows at the same address are the position, including after a tombstone, so the
+            // first live covering row walking backwards is the answer.
+            if !row.end_sequence && covers {
+                return .Some(LineHit { path: programs[pi].file_path(row.file)?, line: row.line, column: row.column })
+            }
+        }
+        pi += 1
+    }
+    .None
+}

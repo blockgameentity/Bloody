@@ -1,0 +1,571 @@
+/// M1 ingest application, index seeding, trait outputs, and file-info plumbing for `stage_v3`.
+namespace blood.ingest;
+
+/// The trust a package table vouches for `path`, or `None` when empty so a table-less stage keeps
+/// its path-based default.
+priv fn sv3_owner_trust(pkgs: Vec<blood.PkgMeta>, path: str) -> Option<blood.PackageTrust> {
+    if pkgs.len() == 0 { Option<blood.PackageTrust>.None } else { Option<blood.PackageTrust>.Some(unit_trust(pkgs, path)) }
+}
+
+/// The owner a path seeds: a file, or a snippet when empty.
+priv fn sv3_origin(path: str) -> UnitOrigin {
+    if path == "" { UnitOrigin.Snippet { file: "" } } else { UnitOrigin.File { path: path.clone(), digest: blood.zero_hash() } }
+}
+
+/// Indices of deduplicated `Upsert` ops sorted by path, keeping the last entry per path.
+priv fn stage_v3_affected_ops(delta: IngestDelta) -> Vec<u64> {
+    if delta.ops.len() == 0 { return [] }
+    if delta.ops.len() == 1 {
+        return if delta.ops[0] is DeltaOp.Upsert { .. } { [0u64] } else { [] }
+    }
+    let by_path: Map<str, u64> = Map.with_capacity<str, u64>(delta.ops.len())
+    for i in 0..delta.ops.len() {
+        if delta.ops[i] is DeltaOp.Upsert { unit } { by_path.insert(unit.path.clone(), i) }
+    }
+    let n = by_path.keys.len()
+    let keys: Vec<str> = Vec.with_capacity<str>(n)
+    for i in 0..n { keys.push(by_path.keys.get(i).clone()) }
+    let order = blood.sort_order<str>(keys)
+    let out: Vec<u64> = Vec.with_capacity<u64>(n)
+    for k in order { out.push(by_path.values.get(k)) }
+    out
+}
+
+/// Deduplicated `Upsert` units sorted by path, keeping the last entry per path.
+priv fn stage_v3_affected_units(delta: IngestDelta) -> Vec<SourceUnit> {
+    let order = stage_v3_affected_ops(delta)
+    let units: Vec<SourceUnit> = Vec.with_capacity<SourceUnit>(order.len())
+    for idx in order {
+        if delta.ops[idx] is DeltaOp.Upsert { unit } { units.push(unit.clone()) }
+    }
+    units
+}
+
+/// Move a pathless snippet's `by_file` membership to `file`, dropping any `by_file[""]` row left
+/// by `NameIndex.seed` (including an adopted prior key) and avoiding duplicates in `by_file[file]`.
+priv fn sv3_register_snippet_takeover(
+    mut ix: NameIndex,
+    file: str,
+    key: BindKey,
+    adopted_from: Option<BindKey>,
+    mut file_slot: Option<u64>,
+) {
+    if ix.by_file.index_of_str_opt("") is Option.Some(si) {
+        let hit = for k in ix.by_file.values.get(si) {
+            if k == key || (adopted_from is Option.Some(fk) && k == fk) { break true }
+        } else { false }
+        if hit && ix.by_file.remove("") is Option.Some(cur) {
+            let next: Vec<BindKey> = Vec.with_capacity<BindKey>(cur.len())
+            for k in move cur {
+                if k != key && !(adopted_from is Option.Some(fk) && k == fk) { next.push(k) }
+            }
+            if next.len() > 0 { ix.by_file.insert("", move next) }
+            file_slot = Option<u64>.None
+        }
+    }
+    let fi = match file_slot {
+        Option.Some(slot) => slot
+        Option.None => {
+            let slot = ix.by_file.ensure_str<Vec<BindKey>>(file, Vec.new<BindKey>())
+            file_slot = Option<u64>.Some(slot)
+            slot
+        }
+    }
+    if !ix.by_file.values.get(fi).contains(key) {
+        ix.by_file.push_at<str, BindKey>(fi, key.clone())
+    }
+}
+
+/// Outcome of matching one staged M1 declaration against existing or adoptable entries in `ix`.
+priv enum M1EntryResolution {
+    Fresh
+    Existing { lineage: Lineage, owner_path: str, adopted_from: Option<BindKey> }
+    HeldConflict { owner_path: str }
+}
+
+/// Resolve `d` against `ix.entries` when it is not already known fresh (`has_base || d.store_name == ""`):
+/// reuse an exact hit, adopt a held or relocated prior key (clearing `file_slot`, recording the prior
+/// key in `diff`/`changed_seen`, and queueing `Move.Remove` when a relocation changes the store name),
+/// or report a held-key conflict.
+priv fn sv3_resolve_m1_entry(
+    mut ix: NameIndex,
+    d: M1DeclRow,
+    file: str,
+    file_pkg: blood.PackageId,
+    trust: Option<blood.PackageTrust>,
+    has_base: bool,
+    staged: Set<str>,
+    infos: Vec<M1FileInfo>,
+    total_decls: u64,
+    mut staged_decls: StagedDecls,
+    mut file_slot: Option<u64>,
+    mut diff: IndexDiff,
+    mut changed_seen: Set<BindKey>,
+    mut move_list: Vec<Move>,
+) -> M1EntryResolution {
+    if ix.entries.index_of_opt(d.key) is Option.Some(ei) {
+        let e = ix.entries.values.get(ei)
+        return M1EntryResolution.Existing {
+            lineage: e.lineage,
+            owner_path: UnitOrigin.path(e.owner),
+            adopted_from: Option<BindKey>.None,
+        }
+    }
+    if !has_base || d.store_name == "" { return M1EntryResolution.Fresh }
+    let held = sv3_held_key(d)
+    if adopt_binding_key(mut ix, held, d.key, file, staged, false, trust) is Option.Some(entry) {
+        file_slot = Option<u64>.None
+        ix_record_change(mut diff, mut changed_seen, held)
+        return M1EntryResolution.Existing {
+            lineage: entry.lineage,
+            owner_path: UnitOrigin.path(entry.owner),
+            adopted_from: Option<BindKey>.Some(move held),
+        }
+    }
+    if held != d.key && ix.entries.get_view(held) is Option.Some(he) {
+        return M1EntryResolution.HeldConflict { owner_path: UnitOrigin.path(he.owner) }
+    }
+    let Option.Some(from) = sv3_relocation_key(ix, d.key, file, file_pkg, staged) else {
+        return M1EntryResolution.Fresh
+    }
+    if !sv3_unique_staged_label(mut staged_decls, infos, ix.pkgs, total_decls, file_pkg, d.store_name, from, d.key) {
+        return M1EntryResolution.Fresh
+    }
+    let Option.Some(entry) = adopt_binding_key(mut ix, from, d.key, file, staged, true, trust) else {
+        return M1EntryResolution.Fresh
+    }
+    file_slot = Option<u64>.None
+    ix_record_change(mut diff, mut changed_seen, from)
+    if bind_store_name(from) is Option.Some(nm) && nm != d.store_name {
+        move_list.push(Move.Remove { name: nm })
+    }
+    M1EntryResolution.Existing {
+        lineage: entry.lineage,
+        owner_path: UnitOrigin.path(entry.owner),
+        adopted_from: Option<BindKey>.Some(move from),
+    }
+}
+
+@derive(Eq, Ord)
+priv struct M1InlineClaimKey {
+    item: u32
+    store_name: str
+}
+
+/// Lazy per-file lookup for colliding inline `@derive` claims; untouched on clean files.
+priv struct M1InlineClaimLookup {
+    built: bool = false
+    first_claim: std.BTreeMap<M1InlineClaimKey, u64> = std.BTreeMap.new<M1InlineClaimKey, u64>()
+    owner_non_fn: std.BTreeMap<u32, bool> = std.BTreeMap.new<u32, bool>()
+}
+
+priv fn sv3_inline_claim_index_ensure(mut index: M1InlineClaimLookup, info: M1FileInfo) {
+    if index.built { return }
+    index.built = true
+    for k in 0..info.decls.len() {
+        let row = info.decls[k]
+        if row.claim is .Some(ci) && info.claims[ci.to_u64()].owner is ClaimOwner.Inline { item } {
+            let key = M1InlineClaimKey { item, store_name: row.store_name.clone() }
+            if !index.first_claim.contains(key) {
+                index.first_claim.insert(move key, k)
+            }
+        } else if !index.owner_non_fn.contains(row.item_idx) {
+            index.owner_non_fn.insert(row.item_idx, row.is_non_fn)
+        }
+    }
+}
+
+/// Explain two distinct `@derive` spellings colliding on a non-`fn` item's generated marker,
+/// checking `blood.resolve.slug_leaf` so matching impl slugs do not suggest bare `@derive impl`.
+priv fn sv3_derive_type_collision_detail(prev_trait: str, head: ClaimHead, label: str) -> str {
+    let prev_slug = blood.resolve.slug_leaf(prev_trait)
+    if prev_slug != blood.resolve.slug_leaf(head.trait_path) {
+        return "`@derive` traits `${prev_trait}` and `${head.trait_path}` both generate `${label}`; remove the duplicate if both name the same trait, or write separate `@derive impl` declarations instead"
+    }
+    let unqual = if !prev_trait.contains(".") {
+        prev_trait
+    } else if !head.trait_path.contains(".") {
+        head.trait_path
+    } else {
+        ""
+    }
+    if unqual != "" && head.lex != "" {
+        let qualified = "${head.lex}.${unqual}"
+        if blood.resolve.slug_leaf(qualified) != prev_slug {
+            let shown = blood.print.escape_path(qualified)
+            return "`@derive` traits `${prev_trait}` and `${head.trait_path}` both generate `${label}`, and both spellings share the same impl marker slug; remove the duplicate if both name the same trait, or qualify the local trait as `${shown}` in a separate `@derive impl` declaration"
+        }
+    }
+    "`@derive` traits `${prev_trait}` and `${head.trait_path}` both generate `${label}`, and both spellings share the same impl marker slug; remove the duplicate if both name the same trait"
+}
+
+/// Build the `DuplicateDefinition` fault for a colliding M1 row, explaining the
+/// generated marker name when two attached `@derive` entries on the same item collide.
+priv fn sv3_duplicate_fault(
+    info: M1FileInfo,
+    idx: u64,
+    file: str,
+    label: str,
+    first: str,
+    mut inline_claims: M1InlineClaimLookup,
+) -> LocatedFault {
+    let d = info.decls[idx]
+    if first == file && d.claim is .Some(ci) && info.claims[ci.to_u64()].owner is ClaimOwner.Inline { item } {
+        let head = info.claims[ci.to_u64()]
+        sv3_inline_claim_index_ensure(mut inline_claims, info)
+        let key = M1InlineClaimKey { item, store_name: d.store_name.clone() }
+        if inline_claims.first_claim.get_cloned(key) is .Some(first_k) && first_k < idx
+            && info.decls[first_k].claim is .Some(prev_ci)
+            && info.claims[prev_ci.to_u64()].trait_path != ""
+        {
+            let prev_head = info.claims[prev_ci.to_u64()]
+            let detail = if prev_head.trait_path == head.trait_path {
+                "`@derive` lists `${head.trait_path}` more than once, generating `${label}` twice; remove the duplicate entry"
+            } else if inline_claims.owner_non_fn.get_cloned(item) ?? false {
+                sv3_derive_type_collision_detail(prev_head.trait_path, head, label)
+            } else {
+                "`@derive` traits `${prev_head.trait_path}` and `${head.trait_path}` both generate `${label}` because attached `@derive` uses only the trait's last segment"
+            }
+            return duplicate_declaration(file, d.span, label, first, .Some(detail))
+        }
+    }
+    duplicate_declaration(file, d.span, label, first)
+}
+
+/// Whether `sv3_apply_m1_infos` records admitted keys into `diff.changed`.
+@derive(Copy, Eq)
+priv enum DiffMode { Record, Skip }
+
+/// M1 applies declared names in source order within the path-sorted files.
+/// A collision refuses the whole declaration set before any body can bind
+/// against an accidental winner. Only the first row has a lineage.
+/// `diff_mode: .Skip` suppresses `diff.changed` recording only when `ix.entries` is empty.
+priv fn sv3_apply_m1_infos(
+    mut ix: NameIndex,
+    mut infos: Vec<M1FileInfo>,
+    mut diff: IndexDiff,
+    mut faults: Vec<LocatedFault>,
+    pkgs: Vec<blood.PkgMeta>,
+    mut move_list: Vec<Move>,
+    mut removed_privs: Map<NsShortKey, RemovedPriv>,
+    mut snippet_owner_touched: bool,
+    workers: u64,
+    diff_mode: DiffMode = .Record,
+) -> (Vec<Vec<Lineage>>, Declarations) {
+    let has_base = ix.entries.keys.len() > 0
+    let record_diff = diff_mode is .Record || has_base
+    let total_decls: u64 = 0
+    for info in infos { total_decls = total_decls + info.decls.len() }
+    if !has_base && total_decls > 0 {
+        ix.entries.reserve(total_decls)
+        ix.used_lineages.reserve(total_decls)
+        ix.privs.reserve(total_decls / 3 + 8)
+        ix.by_file.reserve(infos.len())
+        if record_diff { diff.changed.reserve(total_decls) }
+    }
+    // A fresh index with an empty diff only grows `entries` until a row meets a held key, so a
+    // newly seeded key cannot be in `diff.changed` yet; the dedup set is built only once one is.
+    let track = record_diff && (has_base || diff.changed.len() > 0)
+    let changed_seen: Set<BindKey> = if track { sv3_changed_seen(diff, total_decls) } else { Set.new<BindKey>() }
+    let first_lins = sv3_first_lineages_par(infos, has_base, total_decls, workers)
+    let own_lins: Vec<Vec<Lineage>> = Vec.with_capacity<Vec<Lineage>>(infos.len())
+    let staged: Set<str> = Set.with_capacity<str>(infos.len())
+    for info in infos { let _ = staged.insert(UnitOrigin.path(info.origin)) }
+    let claims = reserve_declarations(ix, staged, total_decls, mut faults)
+    let staged_decls = StagedDecls {}
+    let any_ext = pkgs_any_external(pkgs)
+    for i in 0..infos.len() {
+        let info = infos[i]
+        for f in info.faults { faults.push(f.clone()) }
+        let file = UnitOrigin.path(info.origin)
+        let trust = sv3_owner_trust(pkgs, file)
+        let ext_name = external_pkg_name(pkgs, file)
+        let may_be_taken = any_ext && ext_name is .None
+        let decl_pkg_slot = if any_ext { dir_pkg_slot(pkgs, file) } else { 0u64 }
+        let file_pkg = pkg_id_of_path(ix.pkgs, file)
+        let file_slot: Option<u64> = Option<u64>.None
+        let inline_claims = M1InlineClaimLookup {}
+        let flins: Vec<Lineage> = Vec.filled(info.lin_count.to_u64(), zero_lineage())
+        for j in 0..info.decls.len() {
+            let d = info.decls[j]
+            if is_spoofed_private_key(d.key, d.store_name) {
+                faults.push(LocatedFault { path: file.clone(), span: d.span, diags: [reserved_priv_prefix_diag(d.span)] })
+                continue
+            }
+            if ext_name is .Some(pkg_name) {
+                if external_foreign_ns_diag(pkg_name, d.key, d.store_name, d.span) is .Some(diag) {
+                    faults.push(LocatedFault { path: file.clone(), span: d.span, diags: [diag] })
+                    continue
+                }
+            }
+            if may_be_taken {
+                if local_taken_ns_diag(pkgs, d.key, d.store_name, d.span) is .Some(diag) {
+                    faults.push(LocatedFault { path: file.clone(), span: d.span, diags: [diag] })
+                    continue
+                }
+            }
+            if any_ext && d.is_non_fn {
+                if external_head_clash_diag(pkgs, decl_pkg_slot, d.key, d.span) is .Some(diag) {
+                    faults.push(LocatedFault { path: file.clone(), span: d.span, diags: [diag] })
+                    continue
+                }
+            }
+            if claim_declaration(mut claims, file_pkg, file, d.store_name, d.impl_slot) is .Some((label, first)) {
+                faults.push(sv3_duplicate_fault(info, j, file, label, first, mut inline_claims))
+                continue
+            }
+            if d.extra is .Some(ei) {
+                let ex = info.extras[ei.to_u64()]
+                if ex.service_ops is .Some(ops) && claim_member_names(mut claims, file_pkg, file, d.span, d.store_name, ops.view_of(), mut faults) {
+                    continue
+                }
+                if ex.reserved_members.len() > 0 && claim_member_names(mut claims, file_pkg, file, d.span, d.store_name, ex.reserved_members.view_of(), mut faults) {
+                    continue
+                }
+            }
+            let res = if !has_base && d.store_name != "" {
+                M1EntryResolution.Fresh
+            } else {
+                sv3_resolve_m1_entry(
+                    mut ix, d, file, file_pkg, trust, has_base, staged, infos, total_decls,
+                    mut staged_decls, mut file_slot, mut diff, mut changed_seen, mut move_list,
+                )
+            }
+            let replaced_snippet = false
+            let lin: Lineage = match res {
+                M1EntryResolution.HeldConflict { owner_path } => {
+                    faults.push(duplicate_declaration(file, d.span, vis_label(d.store_name), owner_path))
+                    continue
+                }
+                M1EntryResolution.Existing { lineage, owner_path, adopted_from } => {
+                    if record_diff && !track {
+                        changed_seen = sv3_changed_seen(diff, total_decls)
+                        track = true
+                    }
+                    if d.store_name != "" && owner_path != "" && !staged.contains(owner_path) {
+                        faults.push(duplicate_declaration(file, d.span, vis_label(d.store_name), owner_path))
+                        continue
+                    } else if owner_path == "" || owner_path == file {
+                        replaced_snippet = owner_path == ""
+                        ix.entries.insert(d.key.clone(), NameEntry { lineage, owner: info.origin.clone() })
+                        if replaced_snippet && file != "" {
+                            sv3_register_snippet_takeover(mut ix, file, d.key, adopted_from, mut file_slot)
+                        }
+                        if d.key is BindKey.Item { scope: VisScope.Private { unit_path: pf }, ns, name } {
+                            ix_priv_add_pkg(mut ix, file_pkg, pf, ns, name, lineage, trust)
+                        }
+                        if record_diff && changed_seen.insert(d.key.clone()) { diff.changed.push(d.key.clone()) }
+                        lineage
+                    } else {
+                        if record_diff {
+                            index_drop_file_keys(mut ix, owner_path, [d.key.clone(), sv3_held_key(d)], mut diff, mut changed_seen)
+                        } else {
+                            let ignored = IndexDiff {}
+                            let ignored_seen = Set.new<BindKey>()
+                            index_drop_file_keys(mut ix, owner_path, [d.key.clone(), sv3_held_key(d)], mut ignored, mut ignored_seen)
+                        }
+                        file_slot = Option<u64>.None
+                        if file != "" { file_slot = Option<u64>.Some(ix.by_file.ensure_str<Vec<BindKey>>(file, Vec.new<BindKey>())) }
+                        seed_binding_cached(mut ix, d.key.clone(), lineage, info.origin, trust, file_pkg, file_slot)
+                        lineage
+                    }
+                }
+                M1EntryResolution.Fresh => {
+                    let fresh = match sv3_take_removed_priv(mut ix, mut removed_privs, d, file, file_pkg, infos, total_decls, mut staged_decls) {
+                        Option.Some(adopted) => adopted
+                        Option.None => sv3_mint(mut ix, d, sv3_first_lineage(first_lins, i, j))
+                    }
+                    if file != "" && file_slot is Option.None {
+                        // A fresh index meets each file once, so its key list is sized up front.
+                        let rows = if has_base { Vec.new<BindKey>() } else { Vec.with_capacity<BindKey>(info.decls.len()) }
+                        file_slot = Option<u64>.Some { value: ix.by_file.ensure_str<Vec<BindKey>>(file, move rows) }
+                    }
+                    let before = ix.entries.keys.len()
+                    seed_binding_cached(mut ix, d.key.clone(), fresh, info.origin, trust, file_pkg, file_slot)
+                    if record_diff {
+                        if !track && ix.entries.keys.len() == before {
+                            changed_seen = sv3_changed_seen(diff, total_decls)
+                            track = true
+                        }
+                        if !track || changed_seen.insert(d.key.clone()) { diff.changed.push(d.key.clone()) }
+                    }
+                    fresh
+                }
+            }
+            if d.key is BindKey.Item { scope: VisScope.Private { unit_path: pf }, ns, name } {
+                let is_local_comp = d.projection is .Some(proj) && proj.ns != ns
+                if is_local_comp {
+                    ix_priv_add_pkg_vis(mut ix, file_pkg, pf, ns, name, lin, trust, true)
+                    sv3_clear_priv_fold_track(mut ix, d.key)
+                } else if d.fold_companion && d.projection is .Some(proj) {
+                    sv3_set_priv_fold_lex(mut ix, d.key, proj.lexical)
+                } else {
+                    // `cold_m1_from_surface_ex` sets `fold_companion` only when `need.project`
+                    // populates `projection`, so a `fold_companion` row without one cannot arise
+                    // from production M1; clearing both maps avoids stale `priv_fold_lex` entries
+                    // on synthetic rows too.
+                    sv3_clear_priv_fold_track(mut ix, d.key)
+                }
+            } else {
+                sv3_clear_priv_fold_track(mut ix, d.key)
+            }
+            if d.type_owner { let _ = ix.type_owners.insert(lin) }
+            else {
+                let dropped = ix_forget_owner_lineage(mut ix, lin)
+                if replaced_snippet && dropped {
+                    snippet_owner_touched = true
+                }
+            }
+            if d.is_test { let _ = ix.test_lineages.insert(lin) }
+            else if ix.test_lineages.len() > 0 { let _ = ix.test_lineages.remove(lin) }
+            let pos = d.item_idx.to_u64()
+            if pos < flins.len() { flins[pos] = lin } else { flins.push(lin) }
+        }
+        own_lins.push(flins)
+    }
+    (own_lins, claims)
+}
+
+/// The complete, original M1 keys are important: e.g. a dotted test
+/// label and a qualified name need not split at the same dot.
+pub fn NameIndex.seed(mut ix: NameIndex, key: BindKey, lineage: Lineage, path: str) {
+    let trust = sv3_owner_trust(ix.pkgs, path)
+    let pkg = pkg_id_of_path(ix.pkgs, path)
+    let slot = ix.by_file.ensure_str<Vec<BindKey>>(path, Vec.new<BindKey>())
+    let before = ix.entries.keys.len()
+    seed_binding_cached(mut ix, key.clone(), lineage, sv3_origin(path), trust, pkg, .Some(slot))
+    // Mounted K2 `std.pack` rows do not store `synth_by_file` separately; rows verified by
+    // `k2_files_ok` can only carry a cross-file `Private` key for a same-package detached
+    // synthetic companion. Require an explicit `.Std` package table on both paths so user,
+    // table-less, cross-package, and pathless seeds stay strictly rejected by `reserve_declarations`.
+    if ix.entries.keys.len() > before && trust is .Some(.Std) && path != "" {
+        if key is BindKey.Item { scope: VisScope.Private { unit_path }, .. }
+            && unit_path != ""
+            && unit_path != path
+            && pkg_id_of_path(ix.pkgs, unit_path) == pkg
+            && sv3_owner_trust(ix.pkgs, unit_path) is .Some(.Std)
+        {
+            let si = ix.synth_by_file.ensure_str<Vec<BindKey>>(path, Vec.new<BindKey>())
+            ix.synth_by_file.push_at<str, BindKey>(si, key.clone())
+        }
+    }
+}
+
+/// Whether `sv3_apply_decl_extra` probes the four metadata maps to remove stale entries.
+@derive(Copy, Eq)
+priv enum StaleMeta { Skip, Clear }
+
+priv fn sv3_apply_decl_extra(mut ix: NameIndex, lin: Lineage, path: str, ex: M1DeclExtra, stale: StaleMeta) {
+    let clear = stale is .Clear
+    if ex.outputs.len() > 0 || ex.forward_derives.len() > 0 || ex.expand_derives.len() > 0 {
+        ix.trait_outputs.insert(lin, TraitDeriveOutputs {
+            lex: ex.trait_lex.clone(), file: path.clone(),
+            outputs: ex.outputs.clone(), forward_derives: ex.forward_derives.clone(),
+            expand_derives: ex.expand_derives.clone(),
+        })
+    } else if clear && ix.trait_outputs.len() > 0 {
+        let _ = ix.trait_outputs.remove(lin)
+    }
+    match ex.attr_role {
+        .Absent => if clear && ix.trait_attr_roles.len() > 0 { let _ = ix.trait_attr_roles.remove(lin) }
+        .BundleAttrs => ix.trait_attr_roles.insert(lin, .BundleAttrs)
+        .OwnedBy(owner_path) => ix.trait_attr_roles.insert(lin, .OwnedBy {
+            file: path.clone(), lex: ex.trait_lex.clone(), path: owner_path.clone(),
+        })
+    }
+    if ex.service_ops is .Some(ops) {
+        ix.service_ops.insert(lin, ops.clone())
+    } else if clear && ix.service_ops.len() > 0 {
+        let _ = ix.service_ops.remove(lin)
+    }
+    if ex.reserved_members.len() > 0 {
+        ix.reserved_members.insert(lin, ex.reserved_members.clone())
+    } else if clear && ix.reserved_members.len() > 0 {
+        let _ = ix.reserved_members.remove(lin)
+    }
+}
+
+/// Staged derive-claim keys whose binding already lived in `ix.entries` before M1 admission (after
+/// explicit removals and synthetic-key eviction), so `stage_seeded` emits `Move.Remove` only if
+/// bundle expansion later drops a prior primary marker.
+priv fn sv3_prior_claim_keys(ix: NameIndex, infos: Vec<M1FileInfo>) -> Set<BindKey> {
+    let out: Set<BindKey> = Set.new<BindKey>()
+    for info in infos {
+        for d in info.decls {
+            if d.claim is .None || d.store_name == "" { continue }
+            if ix.entries.index_of_opt(d.key) is .Some(_)
+                || ix.entries.index_of_opt(sv3_held_key(d)) is .Some(_)
+            {
+                let _ = out.insert(d.key.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Every M1 declaration row across `infos`.
+priv fn sv3_decl_count(infos: Vec<M1FileInfo>) -> u64 {
+    let n: u64 = 0
+    for info in infos { n += info.decls.len() }
+    n
+}
+
+/// Every declaration's projection by store name, in `infos` order (keeping the first row on a
+/// repeated name; duplicate store names are rejected by `claim_declaration` and `canonical_moves`),
+/// moved out of its M1 row with its store name instead of cloned in one probe: a row with a
+/// projection is left with neither it nor its `store_name`.
+priv fn sv3_take_projections(mut infos: Vec<M1FileInfo>) -> Map<str, ItemProjection> {
+    let out = Map.with_capacity<str, ItemProjection>(sv3_decl_count(infos))
+    for info in mut infos {
+        for decl in mut info.decls {
+            if decl.store_name == "" { continue }
+            match std.mem.replace<Option<ItemProjection>>(mut decl.projection, Option<ItemProjection>.None) {
+                .Some(row) => { let _ = out.ensure(std.mem.replace<str>(mut decl.store_name, ""), move row) }
+                .None => ()
+            }
+        }
+    }
+    out
+}
+
+/// Fewest M1 declaration rows `sv3_free_decls` frees on the pool.
+priv const SV3_PAR_FREE_MIN_DECLS: u64 = 1024
+
+/// Free every file's M1 declaration rows across at most `fb_chunks(workers, infos.len())` pool
+/// chunks rather than one by one when `infos` drops. Only the rows cross to the pool: an
+/// `M1FileInfo` carries its faults, which stay on the caller.
+priv fn sv3_free_decls(mut infos: Vec<M1FileInfo>, workers: u64) {
+    let n = infos.len()
+    let width = fb_chunks(workers, n)
+    if width <= 1 || sv3_decl_count(infos) < SV3_PAR_FREE_MIN_DECLS { return }
+    let freed: Vec<Vec<M1DeclRow>> = Vec.with_capacity<Vec<M1DeclRow>>(n)
+    for info in mut infos { freed.push(std.mem.replace<Vec<M1DeclRow>>(mut info.decls, [])) }
+    let chunk = (n + width - 1u64) / width
+    let all: [Vec<M1DeclRow>] = freed.view_of_mut()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_for_chunks_mut<Vec<M1DeclRow>>(mut all, chunk, |_c: u64, mut part: [Vec<M1DeclRow>]| -> () {
+            for slot in mut part { slot = [] }
+        })
+    }
+}
+
+/// One broken file is parsed twice (M1's summary, M2's bind), so its refusal arrives twice: keep
+/// the first copy of each `(path, diags)`, so callers report a file's faults once.
+priv fn sv3_dedup_faults(fs: Vec<LocatedFault>) -> Vec<LocatedFault> {
+    if fs.len() <= 1 { return fs.clone() }
+    let out: Vec<LocatedFault> = Vec.with_capacity<LocatedFault>(fs.len())
+    let seen = Set.with_capacity<blood.Hash>(fs.len())
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(128)
+    for f in fs {
+        bytes.clear()
+        bind.Pack.pack(f.path, mut bytes.items); bind.Pack.pack(f.diags, mut bytes.items)
+        let key = blood.digest("b2.ingest.fault-key.v1", bytes.view_of())
+        if seen.insert(key) { out.push(f.clone()) }
+    }
+    out
+}
+
+/// Push `r` unless a record with its key is already staged (records are content-addressed).
+priv fn sv3_push_rec(mut recs: Vec<Record>, mut seen: Set<blood.Hash>, move r: Record) {
+    if seen.insert(r.key) { recs.push(r) }
+}

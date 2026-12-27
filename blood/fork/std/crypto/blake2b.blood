@@ -1,0 +1,554 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// RFC 7693 BLAKE2b cryptographic hash function (`1..=64`-byte digest, optional `0..=64`-byte key).
+///
+/// Pure Blood, zero heap allocations for streaming [[Blake2b]], fixed-size [[blake2b_512]] /
+/// [[blake2b_512_keyed]], and slice-filling [[blake2b_into]] / [[blake2b_keyed_into]]; variable-size
+/// [[blake2b]] and [[blake2b_keyed]] allocate the returned `Vec<u8>` once (and allocate nothing when
+/// validation fails). The 12-round row-parallel `simd<u64, 4>` ARX compression function is fully unrolled with literal
+/// message word indices, so execution performs no secret-dependent branches, table lookups, or divisions.
+///
+/// All explicit stack and struct buffers holding chaining states or padded blocks are wiped in place
+/// via DSE-proof zeroization before return or on [[Blake2b.wipe]], [[Blake2b.finish]], and
+/// [[Blake2b.finish_into_wipe]]. Clearing CPU registers, LLVM backend spill slots, and unoptimized
+/// (`--dev` / `-O0`) aggregate-copy temporaries is best-effort.
+///
+/// Tests: `blake2b_tests.blood`.
+namespace std.crypto;
+
+/// BLAKE2b input block size in bytes (RFC 7693 §2.1).
+pub const BLAKE2B_BLOCK_LEN: u64 = 128
+
+/// Default (BLAKE2b-512) and maximum BLAKE2b digest length in bytes (RFC 7693 §2.1, `1..=64`).
+pub const BLAKE2B_OUT_LEN: u64 = 64
+
+/// Maximum BLAKE2b key length in bytes (RFC 7693 §2.1, `0..=64`).
+pub const BLAKE2B_MAX_KEY_LEN: u64 = 64
+
+/// Failure returned when constructing or calling BLAKE2b with an out-of-range key or digest length.
+@derive(std.Eq, std.Show, Copy)
+pub enum Blake2bError {
+    /// Requested digest length is `0` or exceeds [[BLAKE2B_OUT_LEN]] (`64`).
+    InvalidOutputLength,
+    /// Key length exceeds [[BLAKE2B_MAX_KEY_LEN]] (`64`).
+    InvalidKeyLength,
+}
+
+/// Adds `add` to the 128-bit little-endian counter `(t0, t1)`, wrapping modulo `2^128`.
+@inline
+@overflow(wrap)
+priv fn b2b_add_u128(t0: u64, t1: u64, add: u64) -> (u64, u64) {
+    let next: u64 = t0 + add
+    let carry: u64 = if next < t0 { 1u64 } else { 0u64 }
+    (next, t1 + carry)
+}
+
+/// Returns `true` when `(t0, t1) + fill + add` fits in an unsigned 128-bit counter.
+@inline
+@overflow(wrap)
+priv fn b2b_len_fits(t0: u64, t1: u64, fill: u64, add: u64) -> bool {
+    let s1: u64 = t0 + fill
+    let c1: u64 = if s1 < t0 { 1u64 } else { 0u64 }
+    let s2: u64 = s1 + add
+    let c2: u64 = if s2 < s1 { 1u64 } else { 0u64 }
+    c1 + c2 <= std.u64.MAX - t1
+}
+
+/// Traps when absorbing `add` more bytes would overflow the 128-bit RFC 7693 §2.1 byte counter.
+@inline
+priv fn b2b_len_ok(t0: u64, t1: u64, fill: u64, add: u64)
+    requires b2b_len_fits(t0, t1, fill, add) {
+    ()
+}
+
+/// Builds the initial BLAKE2b chaining state for sequential mode (`fanout = 1`, `depth = 1`),
+/// XORing `0x0101_0000 ^ (key_len << 8) ^ out_len` into `IV[0]` (RFC 7693 §2.5, §3.3).
+@inline
+priv fn b2b_init_state(key_len: u64, out_len: u64) -> [u64; 8]
+    requires key_len <= BLAKE2B_MAX_KEY_LEN && out_len >= 1 && out_len <= BLAKE2B_OUT_LEN {
+    let st: [u64; 8] = SHA512_IV
+    st[0] ^= 0x0101_0000u64 ^ (key_len << 8) ^ out_len
+    st
+}
+
+priv fn b2b_u64x4_load(bytes: [u8], at: u64) -> simd<u64, 4> = @intrinsic("simd_load");
+priv fn b2b_u64x4_store(v: simd<u64, 4>, mut dst: [u8], at: u64) = @intrinsic("simd_store");
+priv fn b2b_u64x4_rotr(v: simd<u64, 4>, n: u64) -> simd<u64, 4> = @intrinsic("rotate_right");
+
+priv const B2B_ZERO_BLK: [u8; 128] = [0u8; 128]
+
+@inline @overflow(wrap)
+priv fn b2b_v4(a: u64, b: u64, c: u64, d: u64) -> simd<u64, 4> {
+    s5_u64x4_from([a, b, c, d])
+}
+
+@inline @overflow(wrap)
+priv fn b2b_rotl1(v: simd<u64, 4>) -> simd<u64, 4> {
+    s5_u64x4_from([s5_u64x4_lane(v, 1), s5_u64x4_lane(v, 2), s5_u64x4_lane(v, 3), s5_u64x4_lane(v, 0)])
+}
+
+@inline @overflow(wrap)
+priv fn b2b_rotl2(v: simd<u64, 4>) -> simd<u64, 4> {
+    s5_u64x4_from([s5_u64x4_lane(v, 2), s5_u64x4_lane(v, 3), s5_u64x4_lane(v, 0), s5_u64x4_lane(v, 1)])
+}
+
+@inline @overflow(wrap)
+priv fn b2b_rotr1(v: simd<u64, 4>) -> simd<u64, 4> {
+    s5_u64x4_from([s5_u64x4_lane(v, 3), s5_u64x4_lane(v, 0), s5_u64x4_lane(v, 1), s5_u64x4_lane(v, 2)])
+}
+
+/// One row-parallel RFC 7693 §3.1/§3.2 BLAKE2b round (column + diagonal). Keeping row 1 pinned in
+/// place and rotating rows 0, 2, and 3 (with diagonal message lanes rotated right by one) keeps the
+/// cross-lane permutes off the `rotr63` critical path; `(r0 + m) + r1` keeps the message add off it
+/// as well.
+@inline @overflow(wrap)
+priv fn b2b_round(
+    mut r0: simd<u64, 4>, mut r1: simd<u64, 4>, mut r2: simd<u64, 4>, mut r3: simd<u64, 4>,
+    cx: simd<u64, 4>, cy: simd<u64, 4>, dx: simd<u64, 4>, dy: simd<u64, 4>,
+) {
+    r0 = (r0 + cx) + r1
+    r3 = b2b_u64x4_rotr(r3 ^ r0, 32u64)
+    r2 = r2 + r3
+    r1 = b2b_u64x4_rotr(r1 ^ r2, 24u64)
+    r0 = (r0 + cy) + r1
+    r3 = b2b_u64x4_rotr(r3 ^ r0, 16u64)
+    r2 = r2 + r3
+    r1 = b2b_u64x4_rotr(r1 ^ r2, 63u64)
+    r0 = b2b_rotr1(r0)
+    r2 = b2b_rotl1(r2)
+    r3 = b2b_rotl2(r3)
+    r0 = (r0 + dx) + r1
+    r3 = b2b_u64x4_rotr(r3 ^ r0, 32u64)
+    r2 = r2 + r3
+    r1 = b2b_u64x4_rotr(r1 ^ r2, 24u64)
+    r0 = (r0 + dy) + r1
+    r3 = b2b_u64x4_rotr(r3 ^ r0, 16u64)
+    r2 = r2 + r3
+    r1 = b2b_u64x4_rotr(r1 ^ r2, 63u64)
+    r0 = b2b_rotl1(r0)
+    r2 = b2b_rotr1(r2)
+    r3 = b2b_rotl2(r3)
+}
+
+/// Compresses one or more contiguous 128-byte blocks `data[start..end]` using RFC 7693 §3.2 `F`,
+/// keeping the 8-word chaining state and IV constants in vector registers across the loop.
+/// `(t0_first, t1_first)` is the 128-bit byte counter inclusive of the first block; `last_mask_end`
+/// is `0xffff_ffff_ffff_ffffu64` when the last block in `start..end` is final and `0u64` otherwise.
+/// Returns the counter inclusive of the last compressed block.
+@overflow(wrap)
+priv fn b2b_compress_blocks(
+    mut h: [u64; 8], data: [u8], start: u64, end: u64, t0_first: u64, t1_first: u64, last_mask_end: u64,
+) -> (u64, u64) requires start < end && end <= data.len && ((end - start) & 127u64) == 0u64 {
+    let iv0: simd<u64, 4> = b2b_v4(SHA512_IV[0], SHA512_IV[1], SHA512_IV[2], SHA512_IV[3])
+    let h0: simd<u64, 4> = b2b_v4(h[0], h[1], h[2], h[3])
+    let h1: simd<u64, 4> = b2b_v4(h[4], h[5], h[6], h[7])
+    let t0: u64 = t0_first
+    let t1: u64 = t1_first
+    let at: u64 = start
+    loop {
+        let next_at: u64 = at + BLAKE2B_BLOCK_LEN
+        let is_last: bool = next_at == end
+        let lm: u64 = if is_last { last_mask_end } else { 0u64 }
+        let win: [u8] = data[at..next_at]
+        let b0: simd<u64, 4> = b2b_u64x4_load(win, 0)
+        let b1: simd<u64, 4> = b2b_u64x4_load(win, 32)
+        let b2: simd<u64, 4> = b2b_u64x4_load(win, 64)
+        let b3: simd<u64, 4> = b2b_u64x4_load(win, 96)
+        let m0: u64 = s5_u64x4_lane(b0, 0); let m1: u64 = s5_u64x4_lane(b0, 1); let m2: u64 = s5_u64x4_lane(b0, 2); let m3: u64 = s5_u64x4_lane(b0, 3)
+        let m4: u64 = s5_u64x4_lane(b1, 0); let m5: u64 = s5_u64x4_lane(b1, 1); let m6: u64 = s5_u64x4_lane(b1, 2); let m7: u64 = s5_u64x4_lane(b1, 3)
+        let m8: u64 = s5_u64x4_lane(b2, 0); let m9: u64 = s5_u64x4_lane(b2, 1); let m10: u64 = s5_u64x4_lane(b2, 2); let m11: u64 = s5_u64x4_lane(b2, 3)
+        let m12: u64 = s5_u64x4_lane(b3, 0); let m13: u64 = s5_u64x4_lane(b3, 1); let m14: u64 = s5_u64x4_lane(b3, 2); let m15: u64 = s5_u64x4_lane(b3, 3)
+        let r0: simd<u64, 4> = h0
+        let r1: simd<u64, 4> = h1
+        let r2: simd<u64, 4> = iv0
+        let r3: simd<u64, 4> = b2b_v4(SHA512_IV[4] ^ t0, SHA512_IV[5] ^ t1, SHA512_IV[6] ^ lm, SHA512_IV[7])
+        b2b_round(mut r0, mut r1, mut r2, mut r3, b2b_v4(m0, m2, m4, m6), b2b_v4(m1, m3, m5, m7), b2b_v4(m14, m8, m10, m12), b2b_v4(m15, m9, m11, m13))
+        b2b_round(mut r0, mut r1, mut r2, mut r3, b2b_v4(m14, m4, m9, m13), b2b_v4(m10, m8, m15, m6), b2b_v4(m5, m1, m0, m11), b2b_v4(m3, m12, m2, m7))
+        b2b_round(mut r0, mut r1, mut r2, mut r3, b2b_v4(m11, m12, m5, m15), b2b_v4(m8, m0, m2, m13), b2b_v4(m9, m10, m3, m7), b2b_v4(m4, m14, m6, m1))
+        b2b_round(mut r0, mut r1, mut r2, mut r3, b2b_v4(m7, m3, m13, m11), b2b_v4(m9, m1, m12, m14), b2b_v4(m15, m2, m5, m4), b2b_v4(m8, m6, m10, m0))
+        b2b_round(mut r0, mut r1, mut r2, mut r3, b2b_v4(m9, m5, m2, m10), b2b_v4(m0, m7, m4, m15), b2b_v4(m3, m14, m11, m6), b2b_v4(m13, m1, m12, m8))
+        b2b_round(mut r0, mut r1, mut r2, mut r3, b2b_v4(m2, m6, m0, m8), b2b_v4(m12, m10, m11, m3), b2b_v4(m1, m4, m7, m15), b2b_v4(m9, m13, m5, m14))
+        b2b_round(mut r0, mut r1, mut r2, mut r3, b2b_v4(m12, m1, m14, m4), b2b_v4(m5, m15, m13, m10), b2b_v4(m8, m0, m6, m9), b2b_v4(m11, m7, m3, m2))
+        b2b_round(mut r0, mut r1, mut r2, mut r3, b2b_v4(m13, m7, m12, m3), b2b_v4(m11, m14, m1, m9), b2b_v4(m2, m5, m15, m8), b2b_v4(m10, m0, m4, m6))
+        b2b_round(mut r0, mut r1, mut r2, mut r3, b2b_v4(m6, m14, m11, m0), b2b_v4(m15, m9, m3, m8), b2b_v4(m10, m12, m13, m1), b2b_v4(m5, m2, m7, m4))
+        b2b_round(mut r0, mut r1, mut r2, mut r3, b2b_v4(m10, m8, m7, m1), b2b_v4(m2, m4, m6, m5), b2b_v4(m13, m15, m9, m3), b2b_v4(m0, m11, m14, m12))
+        b2b_round(mut r0, mut r1, mut r2, mut r3, b2b_v4(m0, m2, m4, m6), b2b_v4(m1, m3, m5, m7), b2b_v4(m14, m8, m10, m12), b2b_v4(m15, m9, m11, m13))
+        b2b_round(mut r0, mut r1, mut r2, mut r3, b2b_v4(m14, m4, m9, m13), b2b_v4(m10, m8, m15, m6), b2b_v4(m5, m1, m0, m11), b2b_v4(m3, m12, m2, m7))
+        h0 = (h0 ^ r0) ^ r2
+        h1 = (h1 ^ r3) ^ r1
+        if is_last { break }
+        at = next_at
+        let nt: (u64, u64) = b2b_add_u128(t0, t1, BLAKE2B_BLOCK_LEN)
+        t0 = nt.0
+        t1 = nt.1
+    }
+    s5_u64x4_store_slice(h0, mut h, 0)
+    s5_u64x4_store_slice(h1, mut h, 4)
+    (t0, t1)
+}
+
+/// RFC 7693 §3.2 BLAKE2b compression function `F` over the 128-byte block `blk[at..at + 128]`.
+/// `(t0, t1)` is the 128-bit total number of bytes compressed including this block (low word `t0`,
+/// high word `t1`); `last_mask` is `0xffff_ffff_ffff_ffffu64` for the final block and `0u64`
+/// otherwise.
+@inline @overflow(wrap)
+priv fn b2b_compress(mut h: [u64; 8], blk: [u8], at: u64, t0: u64, t1: u64, last_mask: u64)
+    requires at <= blk.len && blk.len - at >= BLAKE2B_BLOCK_LEN {
+    let _ = b2b_compress_blocks(mut h, blk, at, at + BLAKE2B_BLOCK_LEN, t0, t1, last_mask)
+}
+
+/// Writes the first `out_len` (`1..=64`) little-endian bytes of `st` into `out[0..out_len]`,
+/// leaving `out[out_len..]` untouched.
+@inline(always)
+priv fn b2b_store_digest(st: [u64; 8], mut out: [u8], out_len: u64)
+    requires out_len >= 1 && out_len <= BLAKE2B_OUT_LEN && out_len <= out.len {
+    if out_len == BLAKE2B_OUT_LEN {
+        b2b_u64x4_store(b2b_v4(st[0], st[1], st[2], st[3]), mut out, 0)
+        b2b_u64x4_store(b2b_v4(st[4], st[5], st[6], st[7]), mut out, 32)
+        return
+    }
+    if out_len == 32u64 {
+        b2b_u64x4_store(b2b_v4(st[0], st[1], st[2], st[3]), mut out, 0)
+        return
+    }
+    let full_words: u64 = out_len >> 3
+    for i in 0..full_words {
+        std.bytes.store_u64_le_slice(mut out, i << 3, st[i])
+    }
+    let rem: u64 = out_len & 7u64
+    if rem > 0 {
+        let w: u64 = st[full_words]
+        let base: u64 = full_words << 3
+        for j in 0..rem {
+            out[base + j] = ((w >> (j << 3)) & 0xffu64).to_u8()
+        }
+    }
+}
+
+/// A running RFC 7693 BLAKE2b digest (`1..=64`-byte output, optional `0..=64`-byte key).
+///
+/// Intentionally non-`Copy` so keyed or intermediate state is never copied implicitly; call
+/// [[Blake2b.fork]] to clone explicitly or [[Blake2b.finish_into]] to read an intermediate digest
+/// without consuming the hasher. Wiped in place by [[Blake2b.finish]], [[Blake2b.finish_into_wipe]],
+/// or [[Blake2b.wipe]]. Callers that want linear non-discardable enforcement can wrap it in
+/// [[Secret]] via its [[Wipe]] implementation.
+pub struct Blake2b {
+    priv state: [u64; 8]
+    priv block: [u8; 128]
+    priv fill: u64
+    priv t0: u64
+    priv t1: u64
+    priv out_len: u64
+    priv wiped: bool
+}
+
+/// Starts an empty unkeyed BLAKE2b-512 digest (`64`-byte output).
+@inline
+pub fn Blake2b.new() -> Blake2b {
+    Blake2b {
+        state: b2b_init_state(0, BLAKE2B_OUT_LEN),
+        block: [0u8; 128],
+        fill: 0,
+        t0: 0,
+        t1: 0,
+        out_len: BLAKE2B_OUT_LEN,
+        wiped: false,
+    }
+}
+
+/// Starts an empty unkeyed BLAKE2b digest producing `out_len` bytes (`1..=64`).
+/// Fails [[Blake2bError.InvalidOutputLength]] when `out_len` is `0` or exceeds `64`.
+pub fn Blake2b.new_with_len(out_len: u64) -> Blake2b fails { Blake2bError } {
+    if out_len == 0 || out_len > BLAKE2B_OUT_LEN { fail .InvalidOutputLength }
+    Blake2b {
+        state: b2b_init_state(0, out_len),
+        block: [0u8; 128],
+        fill: 0,
+        t0: 0,
+        t1: 0,
+        out_len,
+        wiped: false,
+    }
+}
+
+/// Starts an empty keyed BLAKE2b digest using `key` (`0..=64` bytes) and producing `out_len` bytes
+/// (`1..=64`). An empty `key` produces the unkeyed BLAKE2b parameter block (RFC 7693 §2.5).
+/// Fails [[Blake2bError.InvalidKeyLength]] when `key.len() > 64`, then
+/// [[Blake2bError.InvalidOutputLength]] when `out_len` is `0` or exceeds `64`.
+pub fn Blake2b.new_keyed(key: [u8], out_len: u64) -> Blake2b fails { Blake2bError } {
+    let klen: u64 = key.len()
+    if klen > BLAKE2B_MAX_KEY_LEN { fail .InvalidKeyLength }
+    if out_len == 0 || out_len > BLAKE2B_OUT_LEN { fail .InvalidOutputLength }
+    let h: Blake2b = Blake2b {
+        state: b2b_init_state(klen, out_len),
+        block: [0u8; 128],
+        fill: 0,
+        t0: 0,
+        t1: 0,
+        out_len,
+        wiped: false,
+    }
+    if klen > 0 {
+        sha512_copy_lt128(mut h.block, 0, key)
+        h.fill = BLAKE2B_BLOCK_LEN
+    }
+    h
+}
+
+/// Configured digest length in bytes (`1..=64`), or `0` after `h` has been wiped.
+@inline
+pub fn Blake2b.out_len(h: Blake2b) -> u64 {
+    h.out_len
+}
+
+/// Whether `h` has been finished or wiped.
+@inline
+pub fn Blake2b.is_wiped(h: Blake2b) -> bool {
+    h.wiped
+}
+
+/// Absorbs `data` of any length into `h`. A full 128-byte block remains buffered until at least one
+/// more byte arrives so finalization can set the RFC 7693 §3.2 final-block flag. Refuses a wiped
+/// state and traps if total compressed bytes (including the 128-byte padded key block in keyed mode)
+/// would exceed `2^128 - 1`.
+pub fn Blake2b.update(mut h: Blake2b, data: [u8]) requires !h.wiped {
+    let n: u64 = data.len()
+    if n == 0 { return }
+    let fill: u64 = h.fill
+    b2b_len_ok(h.t0, h.t1, fill, n)
+    let at: u64 = 0
+    if fill > 0 {
+        let room: u64 = BLAKE2B_BLOCK_LEN - fill
+        if n <= room {
+            sha512_copy_lt128(mut h.block, fill, data)
+            h.fill = fill + n
+            return
+        }
+        if room > 0 {
+            sha512_copy_lt128(mut h.block, fill, data[0..room])
+            at = room
+        }
+        let next: (u64, u64) = b2b_add_u128(h.t0, h.t1, BLAKE2B_BLOCK_LEN)
+        h.t0 = next.0
+        h.t1 = next.1
+        b2b_compress(mut h.state, h.block, 0, h.t0, h.t1, 0u64)
+        // Scrub the first compressed block immediately so raw key bytes do not linger in
+        // `h.block[tail..64]` during long keyed streams.
+        if h.t0 == BLAKE2B_BLOCK_LEN && h.t1 == 0u64 { std.mem.volatile_zero(mut h.block) }
+        h.fill = 0
+    }
+    let rem: u64 = n - at
+    if rem > BLAKE2B_BLOCK_LEN {
+        let end: u64 = at + ((rem - 1) & ~127u64)
+        let first_t: (u64, u64) = b2b_add_u128(h.t0, h.t1, BLAKE2B_BLOCK_LEN)
+        let nt: (u64, u64) = b2b_compress_blocks(mut h.state, data, at, end, first_t.0, first_t.1, 0u64)
+        h.t0 = nt.0
+        h.t1 = nt.1
+        at = end
+    }
+    let tail: u64 = n - at
+    sha512_copy_lt128(mut h.block, 0, data[at..n])
+    h.fill = tail
+}
+
+/// Overwrites the chaining state and partial block of `h` in place, clears counters and `out_len`,
+/// and marks `h` wiped. Idempotent: wiping an already wiped state is safe.
+pub fn Blake2b.wipe(mut h: Blake2b) {
+    std.mem.volatile_zero(mut h.block)
+    std.mem.volatile_zero_slice(mut h.state)
+    h.fill = 0
+    h.t0 = 0
+    h.t1 = 0
+    h.out_len = 0
+    h.wiped = true
+}
+
+/// Explicitly copies a running `Blake2b` state; callers should wipe both copies when keyed or
+/// processing sensitive input.
+@inline
+pub fn Blake2b.fork(h: Blake2b) -> Blake2b {
+    Blake2b {
+        state: h.state,
+        block: h.block,
+        fill: h.fill,
+        t0: h.t0,
+        t1: h.t1,
+        out_len: h.out_len,
+        wiped: h.wiped,
+    }
+}
+
+/// Finalizes `h` in place, writes `h.out_len()` bytes into `out[0..h.out_len()]` (leaving any
+/// trailing bytes untouched), and wipes `h`.
+pub fn Blake2b.finish_into_wipe(mut h: Blake2b, mut out: [u8])
+    requires !h.wiped && out.len >= h.out_len {
+    for i in h.fill..BLAKE2B_BLOCK_LEN { h.block[i] = 0u8 }
+    let ft: (u64, u64) = b2b_add_u128(h.t0, h.t1, h.fill)
+    b2b_compress(mut h.state, h.block, 0, ft.0, ft.1, 0xffff_ffff_ffff_ffffu64)
+    b2b_store_digest(h.state, mut out, h.out_len)
+    h.wipe()
+}
+
+/// Writes the digest of everything absorbed so far into `out` (`out.len() == h.out_len()`), leaving
+/// `h` usable and wiping temporary stack copies before returning.
+pub fn Blake2b.finish_into(h: Blake2b, mut out: [u8])
+    requires !h.wiped && out.len == h.out_len {
+    let st: [u64; 8] = h.state
+    let blk: [u8; 128] = [0u8; 128]
+    if h.fill > 0 { sha512_copy_lt128(mut blk, 0, h.block[0..h.fill]) }
+    let ft: (u64, u64) = b2b_add_u128(h.t0, h.t1, h.fill)
+    b2b_compress(mut st, blk, 0, ft.0, ft.1, 0xffff_ffff_ffff_ffffu64)
+    b2b_store_digest(st, mut out, h.out_len)
+    std.mem.volatile_zero(mut blk)
+    std.mem.volatile_zero_slice(mut st)
+}
+
+/// Finishes a 64-byte `Blake2b` in place, wipes `h`, and returns the 64-byte digest.
+/// For digest lengths other than `64`, call [[Blake2b.finish_into]] or [[Blake2b.finish_into_wipe]].
+pub fn Blake2b.finish(mut h: Blake2b) -> [u8; 64]
+    requires !h.wiped && h.out_len == BLAKE2B_OUT_LEN {
+    let out: [u8; 64] = [0u8; 64]
+    h.finish_into_wipe(mut out)
+    out
+}
+
+impl Wipe for Blake2b {
+    @inline fn wipe_in_place(mut x: Self) { x.wipe() }
+    @inline fn wipe_blank() -> Self {
+        Blake2b {
+            state: [0u64; 8],
+            block: [0u8; 128],
+            fill: 0,
+            t0: 0,
+            t1: 0,
+            out_len: 0,
+            wiped: true,
+        }
+    }
+    @inline fn wipe_transfer(mut src: Self, mut dst: Self) {
+        dst.wipe()
+        for i in 0..8 { dst.state[i] = src.state[i] }
+        let _ = std.slice.copy_bytes(mut dst.block, src.block)
+        dst.fill = src.fill
+        dst.t0 = src.t0
+        dst.t1 = src.t1
+        dst.out_len = src.out_len
+        dst.wiped = src.wiped
+        src.wipe()
+    }
+}
+
+/// Shared one-shot RFC 7693 BLAKE2b core after validating `key.len()` and `out.len()`.
+@inline
+priv fn b2b_oneshot_into(key: [u8], data: [u8], mut out: [u8])
+    requires key.len <= BLAKE2B_MAX_KEY_LEN && out.len >= 1 && out.len <= BLAKE2B_OUT_LEN {
+    let klen: u64 = key.len()
+    let olen: u64 = out.len()
+    let n: u64 = data.len()
+    let st: [u64; 8] = b2b_init_state(klen, olen)
+    if klen > 0 {
+        let kblk: [u8; 128] = [0u8; 128]
+        sha512_copy_lt128(mut kblk, 0, key)
+        if n == 0 {
+            b2b_compress(mut st, kblk, 0, BLAKE2B_BLOCK_LEN, 0u64, 0xffff_ffff_ffff_ffffu64)
+            std.mem.volatile_zero(mut kblk)
+        } else {
+            b2b_compress(mut st, kblk, 0, BLAKE2B_BLOCK_LEN, 0u64, 0u64)
+            std.mem.volatile_zero(mut kblk)
+            if (n & 127u64) == 0u64 {
+                let _ = b2b_compress_blocks(mut st, data, 0u64, n, BLAKE2B_BLOCK_LEN + BLAKE2B_BLOCK_LEN, 0u64, 0xffff_ffff_ffff_ffffu64)
+            } else {
+                let t0: u64 = BLAKE2B_BLOCK_LEN
+                let t1: u64 = 0u64
+                let end: u64 = (n - 1) & ~127u64
+                if end > 0u64 {
+                    let nt: (u64, u64) = b2b_compress_blocks(mut st, data, 0u64, end, BLAKE2B_BLOCK_LEN + BLAKE2B_BLOCK_LEN, 0u64, 0u64)
+                    t0 = nt.0
+                    t1 = nt.1
+                }
+                // `kblk` was just zeroed in full by `std.mem.volatile_zero` above.
+                sha512_copy_lt128(mut kblk, 0, data[end..n])
+                let ft: (u64, u64) = b2b_add_u128(t0, t1, n - end)
+                b2b_compress(mut st, kblk, 0, ft.0, ft.1, 0xffff_ffff_ffff_ffffu64)
+                std.mem.volatile_zero(mut kblk)
+            }
+        }
+    } else if n == 0 {
+        b2b_compress(mut st, B2B_ZERO_BLK, 0, 0u64, 0u64, 0xffff_ffff_ffff_ffffu64)
+    } else if (n & 127u64) == 0u64 {
+        let _ = b2b_compress_blocks(mut st, data, 0u64, n, BLAKE2B_BLOCK_LEN, 0u64, 0xffff_ffff_ffff_ffffu64)
+    } else {
+        let t0: u64 = 0u64
+        let t1: u64 = 0u64
+        let end: u64 = (n - 1) & ~127u64
+        if end > 0u64 {
+            let nt: (u64, u64) = b2b_compress_blocks(mut st, data, 0u64, end, BLAKE2B_BLOCK_LEN, 0u64, 0u64)
+            t0 = nt.0
+            t1 = nt.1
+        }
+        let blk: [u8; 128] = [0u8; 128]
+        sha512_copy_lt128(mut blk, 0, data[end..n])
+        let ft: (u64, u64) = b2b_add_u128(t0, t1, n - end)
+        b2b_compress(mut st, blk, 0, ft.0, ft.1, 0xffff_ffff_ffff_ffffu64)
+        std.mem.volatile_zero(mut blk)
+    }
+    b2b_store_digest(st, mut out, olen)
+    std.mem.volatile_zero_slice(mut st)
+}
+
+/// Computes unkeyed BLAKE2b-512(`data`) in one call with zero heap allocations, wiping temporary
+/// stack state before returning.
+pub fn blake2b_512(data: [u8]) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    b2b_oneshot_into(b"", data, mut out)
+    out
+}
+
+/// Computes keyed BLAKE2b-512(`key`, `data`) in one call with zero heap allocations, wiping
+/// temporary stack state before returning. Fails [[Blake2bError.InvalidKeyLength]] when
+/// `key.len() > 64`.
+pub fn blake2b_512_keyed(key: [u8], data: [u8]) -> [u8; 64] fails { Blake2bError } {
+    if key.len() > BLAKE2B_MAX_KEY_LEN { fail .InvalidKeyLength }
+    let out: [u8; 64] = [0u8; 64]
+    b2b_oneshot_into(key, data, mut out)
+    out
+}
+
+/// Computes unkeyed BLAKE2b(`data`) of length `out.len()` (`1..=64`) directly into `out` with zero
+/// heap allocations, wiping temporary stack state before returning. Fails
+/// [[Blake2bError.InvalidOutputLength]] without modifying `out` when `out.len()` is `0` or `> 64`.
+pub fn blake2b_into(data: [u8], mut out: [u8]) fails { Blake2bError } {
+    let olen: u64 = out.len()
+    if olen == 0 || olen > BLAKE2B_OUT_LEN { fail .InvalidOutputLength }
+    b2b_oneshot_into(b"", data, mut out)
+}
+
+/// Computes keyed BLAKE2b(`key`, `data`) of length `out.len()` (`1..=64`) directly into `out` with
+/// zero heap allocations, wiping temporary stack state before returning. Fails
+/// [[Blake2bError.InvalidKeyLength]] when `key.len() > 64`, then
+/// [[Blake2bError.InvalidOutputLength]] when `out.len()` is `0` or `> 64`, without modifying `out`.
+pub fn blake2b_keyed_into(key: [u8], data: [u8], mut out: [u8]) fails { Blake2bError } {
+    if key.len() > BLAKE2B_MAX_KEY_LEN { fail .InvalidKeyLength }
+    let olen: u64 = out.len()
+    if olen == 0 || olen > BLAKE2B_OUT_LEN { fail .InvalidOutputLength }
+    b2b_oneshot_into(key, data, mut out)
+}
+
+/// Computes keyed BLAKE2b(`key`, `data`) returning an owned `out_len`-byte (`1..=64`) digest.
+/// Fails [[Blake2bError.InvalidKeyLength]] when `key.len() > 64`, then
+/// [[Blake2bError.InvalidOutputLength]] when `out_len` is `0` or `> 64`, before allocating.
+pub fn blake2b_keyed(key: [u8], data: [u8], out_len: u64) -> Vec<u8> fails { Blake2bError } {
+    if key.len() > BLAKE2B_MAX_KEY_LEN { fail .InvalidKeyLength }
+    if out_len == 0 || out_len > BLAKE2B_OUT_LEN { fail .InvalidOutputLength }
+    let out: Vec<u8> = Vec.filled(out_len, 0u8)
+    let dst: [u8] = Vec.slice_mut<u8>(mut out, 0, out_len)
+    b2b_oneshot_into(key, data, mut dst)
+    out
+}
+
+/// Computes unkeyed BLAKE2b(`data`) returning an owned `out_len`-byte (`1..=64`) digest.
+/// Fails [[Blake2bError.InvalidOutputLength]] when `out_len` is `0` or `> 64`, before allocating.
+pub fn blake2b(data: [u8], out_len: u64) -> Vec<u8> fails { Blake2bError } {
+    blake2b_keyed(b"", data, out_len)?
+}

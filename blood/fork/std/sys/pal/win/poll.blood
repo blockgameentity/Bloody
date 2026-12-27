@@ -1,0 +1,459 @@
+/// Win32 `WSAPoll` + loopback TCP waker backend for [[std.sys.Poll.Live]].
+///
+/// Pre-allocates and mutates a contiguous native `WSAPOLLFD` array (`Poller.win_fds`, reusing
+/// [[std.sys.WsaPollFd]] from `std/sys/pal/win/net.blood`) and parallel registration metadata
+/// (`Poller.win_meta`) ONLY on `register`, `modify`, `deregister`, and `waker` — warm `wait` and
+/// `Waker.wake` allocate zero heap and zero arena bytes.
+///
+/// Highlights:
+/// - Reuses `std.sys.wsa_ensure()` (process-lifetime Winsock latch; never calls `WSACleanup`),
+///   `std.rt.win_fd_resolve_socket()` (`win_fd_table` `WinFdKind.Socket` check, failing `EBADF`
+///   or `ENOTSOCK`), and `WinNetSys` from `std/sys/pal/win/net.blood` with zero duplicate Winsock
+///   declarations.
+/// - Real Winsock flags (`WSA_POLLRDNORM = 0x0100`, `WSA_POLLWRNORM = 0x0010`,
+///   `WSA_POLLERR = 0x0001`, `WSA_POLLHUP = 0x0002`, `WSA_POLLNVAL = 0x0004`), never POSIX `POLLOUT`.
+/// - Private loopback wake socket (`127.0.0.1:0` with `SO_EXCLUSIVEADDRUSE`, verified peer
+///   endpoint match, closed temporary listener, both ends non-blocking and non-inheritable) is
+///   identified by slot metadata (`is_wake`), never by `Token` value, and sends/drains through
+///   stack `@repr(C)` buffers (zero `Arena`, zero `RtTls`, zero heap).
+/// - Round-robin scan cursor (`Poller.win_cursor`) rotates across ready entries when more than
+///   [[std.sys.POLL_BATCH]] (64) descriptors are ready so none starve.
+/// - Unsupported `InterestFlag.Edge` registrations fail cleanly with `ENOTSUP`.
+/// - Zero registered sockets avoid `WSAPoll(nfds == 0)` (`WSAEINVAL`) by sleeping cleanly via
+///   [[std.sys.win_sleep_ns]] (high-res waitable timer) for positive finite timeouts.
+namespace std.sys;
+
+@overflow(trap)
+priv fn win_poll_fds_ptr(s: [std.sys.WsaPollFd]) -> u64 = @intrinsic("rt_slice_ptr");
+
+/// `Poller.fd` sentinel for a live Windows `WSAPoll` queue (non-negative so shared system-queue
+/// guards match POSIX without holding a POSIX kernel descriptor).
+pub const std.sys.WIN_POLL_QUEUE: i32 = 0i32;
+
+priv const WIN_INFINITE_MS: u32 = 0xFFFF_FFFFu32;
+priv const WIN_WSAEINTR: i32 = 10004i32;
+priv const WIN_POLL_NFDS_MAX: u64 = 0xFFFF_FFFFu64;
+
+/// Parallel registration metadata stored beside `Poller.win_fds` on Windows (`win_fds[i]` <->
+/// `win_meta[i]`). `is_wake` distinguishes the poller's private loopback wake socket by slot
+/// identity rather than by `Token` value, so a user socket sharing the same `Token` is never
+/// drained or misclassified as the waker.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.sys.WinPollMeta {
+    fd: i32,
+    slot_gen: u32,
+    token: std.sys.Token,
+    interest: std.sys.Interest,
+    is_wake: bool,
+}
+
+/// Translates a [[std.sys.Interest]] to Winsock2 `WSAPoll` event flags (`WSA_POLLRDNORM` and/or
+/// `WSA_POLLWRNORM`). Rejecting `InterestFlag.Edge` happens at registration/modification before calling this.
+pub fn std.sys.win_wsa_events(interest: std.sys.Interest) -> i16 {
+    let ev: i16 = 0i16
+    if interest.contains(.Readable) { ev = ev | std.sys.WSA_POLLRDNORM }
+    if interest.contains(.Writable) { ev = ev | std.sys.WSA_POLLWRNORM }
+    ev
+}
+
+/// Translates one `WSAPoll` `revents` mask for `token` into a [[std.sys.PollEvent]].
+/// `WSA_POLLHUP` reads as `readable` too (matching POSIX `epoll`/`kqueue`), and `WSA_POLLERR` /
+/// `WSA_POLLNVAL` set `error` (and wake both read and write waiters so failed non-blocking
+/// connects never stall).
+pub fn std.sys.win_wsa_event_of(token: std.sys.Token, revents: i16) -> std.sys.PollEvent {
+    let hangup: bool = (revents & std.sys.WSA_POLLHUP) != 0i16
+    let failed: bool = (revents & (std.sys.WSA_POLLERR | std.sys.WSA_POLLNVAL)) != 0i16
+    std.sys.PollEvent {
+        token,
+        readable: (revents & std.sys.WSA_POLLRDNORM) != 0i16 || hangup || failed,
+        writable: (revents & std.sys.WSA_POLLWRNORM) != 0i16 || failed,
+        hangup,
+        error: failed,
+    }
+}
+
+/// Converts `timeout_ns` into the signed millisecond `INT` timeout `WSAPoll` expects:
+/// - `None` -> `-1` (wait indefinitely)
+/// - `Some(0)` -> `0` (non-blocking probe)
+/// - `Some(ns > 0)` -> ceiling-rounded milliseconds clamped to `i32::MAX` (`2_147_483_647`),
+///   never overflowing into negative / `INFINITE` (`-1`).
+pub fn std.sys.win_poll_timeout_ms(timeout_ns: Option<u64>) -> i32 {
+    match timeout_ns {
+        .None => -1i32,
+        .Some(ns) => {
+            if ns == 0u64 {
+                0i32
+            } else {
+                let whole: u64 = ns / 1_000_000u64
+                let ms: u64 = if ns % 1_000_000u64 > 0u64 { whole + 1u64 } else { whole }
+                if ms > 2_147_483_647u64 { 2_147_483_647i32 } else { ms.to_i32() }
+            }
+        },
+    }
+}
+
+/// Scans `fds`/`meta` starting at `cursor` (round-robin), appending up to `batch_max` ready
+/// events into `out` with zero heap allocations. Returns `(next_cursor, wake_ready)`:
+/// - `next_cursor` advances past the last visited ready entry when capped by `batch_max`,
+///   guaranteeing no socket starves when more than [[std.sys.POLL_BATCH]] sockets stay ready.
+/// - `wake_ready` is `true` iff the poller's private wake slot (`meta[i].is_wake`) was emitted in
+///   this batch (distinguished by slot identity, never by `Token` value).
+pub fn std.sys.win_poll_collect(
+    fds: [std.sys.WsaPollFd],
+    meta: [std.sys.WinPollMeta],
+    cursor: u64,
+    batch_max: u64,
+    mut out: Vec<std.sys.PollEvent>,
+) -> (u64, bool) {
+    let n: u64 = if fds.len < meta.len { fds.len } else { meta.len }
+    if n == 0u64 || batch_max == 0u64 {
+        return (0u64, false)
+    }
+    let start: u64 = cursor % n
+    let wake_ready: bool = false
+    let emitted: u64 = 0u64
+    let next_cursor: u64 = start
+    for step in 0u64..n {
+        if emitted >= batch_max {
+            break ()
+        }
+        let idx: u64 = (start + step) % n
+        let rev: i16 = fds[idx].revents
+        if rev != 0i16 {
+            let m: std.sys.WinPollMeta = meta[idx]
+            if m.is_wake {
+                wake_ready = true
+                out.push(std.sys.PollEvent {
+                    token: m.token,
+                    readable: true,
+                    writable: false,
+                    hangup: false,
+                    error: false,
+                })
+            } else {
+                out.push(std.sys.win_wsa_event_of(m.token, rev))
+            }
+            emitted = emitted + 1u64
+            next_cursor = (idx + 1u64) % n
+        }
+    };
+    (next_cursor, wake_ready)
+}
+
+/// Finds user registration `fd` in `p.win_meta` (skipping the internal wake slot).
+priv fn win_find_reg(p: std.sys.Poller, fd: i32) -> Option<u64> {
+    let n: u64 = p.win_meta.len()
+    for i in 0u64..n {
+        let m: std.sys.WinPollMeta = p.win_meta[i]
+        if !m.is_wake && m.fd == fd {
+            return .Some(i)
+        }
+    }
+    Option.None
+}
+
+/// Opens a Windows `Poll.Live` queue, ensuring Winsock 2.2 is initialized once via the
+/// process-lifetime `std.sys.wsa_ensure()` latch (never paired with `WSACleanup()`).
+priv fn win_poll_open() -> std.sys.Poller fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    }
+    try {
+        std.sys.wsa_ensure()?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "WSAStartup"),
+    }
+    std.sys.Poller {
+        fd: std.sys.WIN_POLL_QUEUE,
+        shape: std.sys.EpollShape { stride: 0, data_word: 0 },
+        regs: Vec.new<std.sys.PollReg>(),
+        waits: 0,
+        last_timeout: Option.None,
+        wake_cell: 0u64,
+        wait_mode: std.sys.LinuxWaitMode.Pwait2,
+        win_fds: Vec.new<std.sys.WsaPollFd>(),
+        win_meta: Vec.new<std.sys.WinPollMeta>(),
+        win_cursor: 0u64,
+    }
+}
+
+/// Registers `fd` in Windows `Poller`'s pre-allocated `WSAPOLLFD` + metadata vectors, resolving
+/// its Winsock `SOCKET` through `win_fd_table` (`WinFdKind.Socket` check; fails `EBADF`/`ENOTSOCK`).
+/// Rejects `InterestFlag.Edge` with `ENOTSUP` and duplicate `fd` with `Exists`.
+priv fn win_poll_register(
+    mut p: std.sys.Poller,
+    fd: i32,
+    token: std.sys.Token,
+    interest: std.sys.Interest,
+) fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    }
+    if interest.contains(.Edge) {
+        fail std.sys.io_of(std.os.ENOTSUP, "edge-triggered polling unsupported on Windows")
+    }
+    let (sock, slot_gen): (u64, u32) = try {
+        std.rt.win_fd_resolve_socket(fd)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    }
+    if win_find_reg(p, fd) is .Some(at) {
+        if p.win_meta[at].slot_gen == slot_gen {
+            fail std.sys.io(std.sys.IoKind.Exists, "")
+        }
+        // Previous registration belonged to a closed descriptor whose slot was recycled; replace it.
+        p.win_fds[at] = std.sys.WsaPollFd.new(sock, std.sys.win_wsa_events(interest))
+        p.win_meta[at] = std.sys.WinPollMeta {
+            fd,
+            slot_gen,
+            token,
+            interest,
+            is_wake: false,
+        }
+        return
+    }
+    if p.win_fds.len() >= WIN_POLL_NFDS_MAX {
+        fail std.sys.io_of(std.os.ENOMEM, "WSAPoll descriptor limit")
+    }
+    p.win_fds.push(std.sys.WsaPollFd.new(sock, std.sys.win_wsa_events(interest)))
+    p.win_meta.push(std.sys.WinPollMeta {
+        fd,
+        slot_gen,
+        token,
+        interest,
+        is_wake: false,
+    })
+}
+
+/// Modifies `fd`'s token and interest in place (zero allocation), resolving `SOCKET` through
+/// `win_fd_table`. Rejects `InterestFlag.Edge` with `ENOTSUP` and missing (or stale-generation) `fd` with
+/// `NotFound`.
+priv fn win_poll_modify(
+    mut p: std.sys.Poller,
+    fd: i32,
+    token: std.sys.Token,
+    interest: std.sys.Interest,
+) fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    }
+    if interest.contains(.Edge) {
+        fail std.sys.io_of(std.os.ENOTSUP, "edge-triggered polling unsupported on Windows")
+    }
+    let (sock, slot_gen): (u64, u32) = try {
+        std.rt.win_fd_resolve_socket(fd)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    }
+    match win_find_reg(p, fd) {
+        .None => fail std.sys.io(std.sys.IoKind.NotFound, ""),
+        .Some(at) => {
+            if p.win_meta[at].slot_gen != slot_gen {
+                let _ = try p.win_fds.swap_remove(at)
+                let _ = try p.win_meta.swap_remove(at)
+                let rem: u64 = p.win_fds.len()
+                p.win_cursor = if rem == 0u64 { 0u64 } else { p.win_cursor % rem }
+                fail std.sys.io(std.sys.IoKind.NotFound, "")
+            }
+            p.win_fds[at] = std.sys.WsaPollFd.new(sock, std.sys.win_wsa_events(interest))
+            p.win_meta[at] = std.sys.WinPollMeta {
+                fd,
+                slot_gen,
+                token,
+                interest,
+                is_wake: false,
+            }
+        },
+    }
+}
+
+/// Removes `fd` in O(1) via parallel swap-remove on `win_fds` and `win_meta`. No-op if absent.
+priv fn win_poll_deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    }
+    if fd < 0 {
+        fail std.sys.io_of(std.os.EBADF, "")
+    }
+    match win_find_reg(p, fd) {
+        .None => (),
+        .Some(at) => {
+            let _ = try p.win_fds.swap_remove(at)
+            let _ = try p.win_meta.swap_remove(at)
+            let rem: u64 = p.win_fds.len()
+            p.win_cursor = if rem == 0u64 { 0u64 } else { p.win_cursor % rem }
+        },
+    }
+}
+
+/// Opens the private connected loopback TCP waker pair via `std.rt.win_wsa_waker_open_pair`.
+priv fn win_waker_open_pair() -> (u64, u64) fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    }
+    try {
+        std.rt.win_wsa_waker_open_pair()?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "waker"),
+    }
+}
+
+/// Appends the private loopback wake read socket into `p.win_fds`/`p.win_meta` with `is_wake = true`.
+priv fn win_poll_attach_wake_slot(mut p: std.sys.Poller, read_sock: u64, token: std.sys.Token) {
+    p.win_fds.push(std.sys.WsaPollFd.new(read_sock, std.sys.WSA_POLLRDNORM))
+    p.win_meta.push(std.sys.WinPollMeta {
+        fd: -1i32,
+        slot_gen: 0u32,
+        token,
+        interest: std.sys.Interest.of(.Readable),
+        is_wake: true,
+    })
+}
+
+/// Re-tags the private wake slot with `token` once `Poller.waker` adopts an internal-only channel.
+priv fn win_poll_retoken_wake_slot(mut p: std.sys.Poller, token: std.sys.Token) {
+    let n: u64 = p.win_meta.len()
+    for i in 0u64..n {
+        let m: std.sys.WinPollMeta = p.win_meta[i]
+        if m.is_wake {
+            p.win_meta[i] = std.sys.WinPollMeta { fd: m.fd, slot_gen: m.slot_gen, token, interest: m.interest, is_wake: true }
+        }
+    }
+}
+
+/// Removes the wake slot's event (readable-only under `token`) that [[std.sys.win_poll_collect]]
+/// emitted for a wake carrying only a scope cancellation, or on an internal-only channel. A user
+/// socket's identical event under the same token is interchangeable with it, so dropping the first
+/// match leaves the same events.
+priv fn win_poll_drop_wake_event(mut out: Vec<std.sys.PollEvent>, token: std.sys.Token) {
+    let n: u64 = out.len()
+    let at: Option<u64> = Option.None
+    for i in 0u64..n {
+        let e: std.sys.PollEvent = out[i]
+        if at is Option.None && e.token == token && e.readable && !e.writable && !e.hangup && !e.error {
+            at = Option.Some(i)
+        }
+    }
+    if at is Option.Some(value) {
+        let _ = try {
+            let _gone: std.sys.PollEvent = out.remove(value)?
+            true
+        } catch {
+            NotFound {} => false,
+        }
+    }
+}
+
+/// Drains all buffered bytes from the Windows loopback waker's read socket (stack buffer: zero
+/// arena/heap).
+priv fn win_waker_drain(read_sock: u64) {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    std.rt.win_wsa_waker_drain(read_sock)
+}
+
+/// Closes both ends of a Windows loopback waker pair.
+priv fn win_waker_close_pair(read_sock: u64, write_sock: u64) {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    std.rt.win_wsa_close_socket(read_sock)
+    std.rt.win_wsa_close_socket(write_sock)
+}
+
+/// Zero-warm-allocation `WSAPoll` wait on Windows:
+/// - With `0` registered sockets (no user sockets and no waker), skips `WSAPoll` (which returns
+///   `WSAEINVAL` for `nfds == 0`) and sleeps cleanly for `timeout_ns` via [[std.sys.win_sleep_ns]]
+///   (or blocks on `Sleep(INFINITE)` for `None`).
+/// - With `>= 1` sockets, calls `WSAPoll` directly on `p.win_fds`'s backing buffer, rotates
+///   `p.win_cursor` via [[std.sys.win_poll_collect]], and drains the wake socket before clearing
+///   `WAKE_STATE_PENDING` when the wake slot fired.
+priv fn win_poll_wait(
+    mut p: std.sys.Poller,
+    mut out: Vec<std.sys.PollEvent>,
+    timeout_ns: Option<u64>,
+) -> u64 fails { std.sys.IoError } {
+    out.clear()
+    p.timed_out_ns = .None
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    }
+    // Stale-SOCKET ABA guard: prune any user registration whose descriptor was closed (or whose
+    // slot was recycled to a new generation) BEFORE calling `WSAPoll`, and clear `revents` in the
+    // same pass (zero heap allocations).
+    loop (i: u64 = 0u64) {
+        let cur_len: u64 = p.win_fds.len()
+        if i >= cur_len {
+            break ()
+        }
+        let m: std.sys.WinPollMeta = p.win_meta[i]
+        if !m.is_wake && !std.rt.wfd_slot_matches_socket_gen(m.fd, m.slot_gen) {
+            let _ = try p.win_fds.swap_remove(i)
+            let _ = try p.win_meta.swap_remove(i)
+            continue(i)
+        }
+        let cur: std.sys.WsaPollFd = p.win_fds[i]
+        if cur.revents != 0i16 {
+            p.win_fds[i] = std.sys.WsaPollFd.new(cur.sock, cur.events)
+        }
+        continue(i + 1u64)
+    }
+    let n: u64 = p.win_fds.len()
+    p.win_cursor = if n == 0u64 { 0u64 } else { p.win_cursor % n }
+    if n == 0u64 {
+        match timeout_ns {
+            .None => {
+                provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.sleep_ms(WIN_INFINITE_MS) }
+                return 0u64
+            },
+            .Some(ns) => {
+                if ns > 0u64 {
+                    provide { std.os.Libc } { std.sys.win_sleep_ns(ns) }
+                }
+                p.timed_out_ns = poll_served_cap_ns(timeout_ns)
+                return 0u64
+            },
+        }
+    }
+    let timeout_ms: i32 = std.sys.win_poll_timeout_ms(timeout_ns)
+    let rc: i32 = {
+        let s: [std.sys.WsaPollFd] = std.buf.slice_mut<std.sys.WsaPollFd>(mut p.win_fds.items, 0u64, n)
+        std.rt.win_wsa_poll_many(win_poll_fds_ptr(s), n.to_u32(), timeout_ms)
+    }
+    if rc == std.sys.WIN_SOCKET_ERROR {
+        let wsa: i32 = std.rt.win_wsa_last_error_code()
+        if wsa == WIN_WSAEINTR {
+            p.interrupted = true
+            return 0u64
+        }
+        fail std.sys.io_of(std.sys.wsa_err_to_errno(wsa), "WSAPoll")
+    }
+    if rc <= 0i32 {
+        if rc == 0 { p.timed_out_ns = poll_served_cap_ns(timeout_ns) }
+        return 0u64
+    }
+    // Suppress any entry whose descriptor closed concurrently while `WSAPoll` was blocked.
+    for i in 0u64..n {
+        let cur: std.sys.WsaPollFd = p.win_fds[i]
+        if cur.revents != 0i16 {
+            let m: std.sys.WinPollMeta = p.win_meta[i]
+            if !m.is_wake && !std.rt.wfd_slot_matches_socket_gen(m.fd, m.slot_gen) {
+                p.win_fds[i] = std.sys.WsaPollFd.new(cur.sock, cur.events)
+            }
+        }
+    }
+    let (next_cursor, wake_ready): (u64, bool) = std.sys.win_poll_collect(
+        p.win_fds.view_of(),
+        p.win_meta.view_of(),
+        p.win_cursor,
+        std.sys.POLL_BATCH,
+        mut out,
+    )
+    p.win_cursor = next_cursor
+    if wake_ready && p.wake_cell != 0u64 {
+        win_waker_drain(wake_cell_win_read_sock(p.wake_cell))
+        if !wake_consume(p.wake_cell) { win_poll_drop_wake_event(mut out, std.sys.Token { raw: wake_cell_token(p.wake_cell) }) }
+    }
+    out.len()
+}

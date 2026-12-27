@@ -1,0 +1,968 @@
+/// One record per `blood` invocation, appended as one JSON line: schema v2 (retaining every v1 key).
+///
+/// A record states only facts the run already computed — its stage times, the counts its report
+/// carried, the branch head either side of it, and the diagnostic codes it rejected with — so the
+/// time a verb takes can be graphed per day without a rebuild. A key a verb does not compute is
+/// left out, never guessed.
+///
+/// `BLOOD_CALLS` is opt-in: unset, empty/whitespace, or `0`, `off`, `none`, `false`, or `no`
+/// (case-insensitive) writes nothing. `BLOOD_CALLS=1` (or `true`, `on`, `yes`, any case) enables
+/// `~/.blood/calls.jsonl` on POSIX (`%LOCALAPPDATA%/blood/calls.jsonl` on Windows) for a store on
+/// disk; an in-process `DiskBackend.Mem` store still records nothing unless `BLOOD_CALLS` names an
+/// explicit path, because a test suite's synthetic runs are not a box's calls. Any other non-empty
+/// value names an explicit file for both live and `Mem` stores. The file is opened `0600` on POSIX
+/// (tightening wider existing files via `fchmod`), with `O_NOFOLLOW` and a regular-file check;
+/// arguments after `--` and direct-script arguments are redacted to `"<redacted>"`; and it rotates
+/// to `<path>.1` once appending would exceed 10 MiB. A write that fails is dropped, because a
+/// record is never worth failing a command over. A usage refusal (parse error) writes none:
+/// nothing ran. Appended by `drive_run_parsed` once the command's verdict is rendered. Tested in
+/// telemetry_tests.blood.
+namespace blood.diag;
+
+priv const CALLS_SCHEMA: u64 = 2
+priv const CALLS_DEFAULT_DIR: str = ".blood"
+priv const CALLS_DEFAULT_FILE: str = "calls.jsonl"
+priv const CALL_TRACE_BYTES: u64 = 16
+priv const CALL_SESSION_MAX_BYTES: u64 = 4096
+priv const CALLS_FILE_MODE: u32 = 384u32 // 0o600
+priv const CALLS_OWNER_RW_MASK: u16 = 384u16 // 0o600
+priv const CALLS_PERM_BITS: u16 = 4095u16 // 0o7777
+priv const CALLS_MAX_BYTES: u64 = 10485760u64 // 10 MiB per file (active + .1 backup)
+
+/// One case that did not pass: its name, which bad ending it hit (`fail`, `timeout`, `crash`), the
+/// exit code (0 for the last two), the assert site its output named (`""` for none), and its first
+/// line.
+@derive(std.Json)
+pub struct FailedTestTelemetry { pub name: str, pub kind: str, pub exit_code: i32, pub site: str, pub message: str }
+
+@derive(std.Eq, std.Json)
+pub struct CallCounts {
+    @std.Json(omit_empty: true) pub files: Option<u64> = .None, @std.Json(omit_empty: true) pub stored: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub unchanged: Option<u64> = .None, @std.Json(omit_empty: true) pub rechecked: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub rejected: Option<u64> = .None, @std.Json(omit_empty: true) pub passed: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub failed: Option<u64> = .None, @std.Json(omit_empty: true) pub crashed: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub timed_out: Option<u64> = .None, @std.Json(omit_empty: true) pub refused: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub blocked_callers: Option<u64> = .None,
+}
+
+@derive(std.Eq, std.Json, Copy)
+pub struct CallAsks {
+    @std.Json(omit_empty: true) pub hits: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub misses: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub cutoffs: Option<u64> = .None,
+}
+
+/// One `name: number` pair of the record's `phases` and `faults` objects: a stage's
+/// milliseconds, or a diagnostic code's fault count.
+pub struct CallTally { pub name: str, pub n: u64 }
+
+/// One `name: { hits, misses }` pair of the record's `phase_cache` object.
+pub struct CallPhaseCache { pub name: str, pub hits: u64, pub misses: u64 }
+
+/// Already-collected query-engine metrics carried from `RunProfile.query` in `calls.jsonl` v2.
+@derive(std.Eq, std.Json, Copy)
+pub struct CallQuery {
+    pub producers: u64 = 0
+    pub retries: u64 = 0
+    pub wave_rounds: u64 = 0
+    pub solve_depth: u64 = 0
+    pub producer_ns: u64 = 0
+    pub proof_ns: u64 = 0
+}
+
+/// Already-collected object-cache counters carried from `RunProfile.emit` in `calls.jsonl` v2.
+@derive(std.Eq, std.Json, Copy)
+pub struct CallObj {
+    pub compiled: u64 = 0
+    pub local_hits: u64 = 0
+    pub backing_hits: u64 = 0
+    pub host_hits: u64 = 0
+    pub host_misses: u64 = 0
+}
+
+/// The invocation's own facts, taken once when it starts: when, where, and what was asked.
+/// `trace_id` is this call's W3C trace id and `session` the agent turn that asked for it, so an
+/// OTLP trace backend joins a turn's spans to the `blood` calls it made.
+pub struct CallBegun {
+    pub ts: str
+    pub trace_id: Option<str>
+    pub session: Option<str>
+    pub host: Option<str>
+    pub pid: u64
+    pub cwd: Option<str>
+    pub argv: Vec<str>
+    pub verb: str
+    pub db: str
+    pub branch: str
+    pub start_ns: u64
+    /// Non-default verifier, object-cache, and runtime-sanitizer flags active for this run.
+    pub env: Vec<str> = []
+    /// Whether `BLOOD_QUERY_V2_COLD=1` was active when the call began. Kept as a typed flag
+    /// rather than appended to `env` so `calls.jsonl` `env` arrays stay unchanged while
+    /// `perf_alarms` still suppresses `host_obj_bypass` on cold-oracle runs.
+    pub query_cold: bool = false
+}
+
+/// One invocation's finished record: schema v2 (retaining every v1 key). Written by `call_record_json`.
+pub struct CallRecord {
+    pub begun: CallBegun
+    /// The compiler that ran the command.
+    pub compiler: str
+    /// The shape the verb took, as its report names it: `stage_edit` for a fast edit, `sync` for an
+    /// incremental load, `full` for a load into an empty branch. Left out when the verb has none.
+    pub mode: Option<str>
+    pub exit: u8
+    pub wall_ms: u64
+    pub phases: Vec<CallTally>
+    pub counts: CallCounts
+    pub asks: CallAsks
+    /// The cases that did not pass: crashes first, then timeouts, then failures,
+    /// each in report order, so a crash is never hidden behind a failure.
+    pub failed_tests: Vec<FailedTestTelemetry> = []
+    pub head_before: Option<str>
+    pub head_after: Option<str>
+    pub faults: Vec<CallTally>
+    /// Query-only run outcome carried beside the stage rows; left out for non-query commands.
+    pub rebuilds: Option<u64> = .None
+    pub seal_hit: Option<bool> = .None
+    pub fallback_reason: Option<str> = .None
+    pub compiler_version: str = blood.BLOOD_VERSION
+    /// Compiler build git commit SHA when embedded; omitted until build/release scripts stamp one.
+    pub compiler_commit: Option<str> = .None
+    /// Wall time minus the union of timed non-nested `RunProfile.intervals`, in whole ms (`None` when profiling was off).
+    pub unaccounted_ms: Option<u64> = .None
+    /// Per-stage unexplained residual time (whole ms, only stages with a breakdown and residual > 0).
+    pub residual_ms: Vec<CallTally> = []
+    pub query: Option<CallQuery> = .None
+    pub obj: Option<CallObj> = .None
+    /// Per-stage cache hits/misses for stages with `hits > 0 || misses > 0`.
+    pub phase_cache: Vec<CallPhaseCache> = []
+    /// Performance alarm identifiers triggered by this invocation (empty when none fired).
+    pub alarms: Vec<str> = []
+}
+
+/// The record a run fills in as it goes. `begun` is `None` until `begin` finds a sink or
+/// `BLOOD_PERF_WARN` is enabled, so a run nobody records pays two environment lookups in `begin`
+/// and one branch per hook, and nothing else.
+pub struct CallTelemetry {
+    pub verb: str = ""
+    pub argv: Vec<str> = []
+    pub sink: Option<str> = Option<str>.None
+    pub begun: Option<CallBegun> = Option<CallBegun>.None
+    pub counts: CallCounts = CallCounts {}
+    pub mode: Option<str> = Option<str>.None
+    pub asks: CallAsks = CallAsks {}
+    /// The cases that did not pass, crashes first.
+    pub failed_tests: Vec<FailedTestTelemetry> = []
+    /// Rows a command's own report timed its stage with; they replace the command span's row of
+    /// the same stage in `finish`, because the report measured that stage itself.
+    pub phases: Vec<CallTally> = []
+    pub faults: Vec<CallTally> = []
+    pub head_before: Option<str> = Option<str>.None
+    pub head_after: Option<str> = Option<str>.None
+    /// Whether `BLOOD_PERF_WARN` was enabled when this invocation began.
+    pub perf_warn: bool = false
+}
+
+pub fn CallTelemetry.off() -> CallTelemetry { CallTelemetry {} }
+
+/// Starts a record for the invocation whose words are `argv`, redacted in `argv` and `begun`.
+/// `live` is "the store is on disk", the only case where an explicit opt-in (`BLOOD_CALLS=1`,
+/// `true`, `on`, `yes`) enables the default calls file; unset or an off value writes nothing.
+/// A run with neither a calls sink nor `BLOOD_PERF_WARN` enabled stays `begun: None`.
+pub fn CallTelemetry.begin(argv: Vec<str>, verb: str, db: str, branch: str, live: bool) -> CallTelemetry {
+    call_begin_with(argv, verb, db, branch, live, calls_sink(live), perf_warn_enabled())
+}
+
+/// `begin` with an explicit sink and `BLOOD_PERF_WARN` decision: a sink writes every sink-only
+/// field, while `perf_warn` alone keeps `begun` minimal and skips `/dev/urandom`, hostname,
+/// cwd and `<db>/.b2-session` reads.
+priv fn call_begin_with(argv: Vec<str>, verb: str, db: str, branch: str, live: bool, move sink: Option<str>, perf_warn: bool) -> CallTelemetry {
+    if sink is .None && !perf_warn {
+        let t = CallTelemetry.off()
+        t.verb = verb.clone()
+        t.argv = call_redact_argv_for(verb.clone(), argv.clone())
+        return t
+    }
+    let query_cold = call_env_nonempty("BLOOD_QUERY_V2_COLD") is .Some("1")
+    let record_argv = call_redact_argv_for(verb.clone(), argv.clone())
+    match sink {
+        .Some(path) => CallTelemetry {
+            verb: verb.clone()
+            argv: record_argv.clone()
+            sink: Option<str>.Some(path)
+            perf_warn: perf_warn
+            begun: Option<CallBegun>.Some { value: CallBegun {
+                ts: call_ts()
+                trace_id: call_trace_id()
+                session: call_session(db, live)
+                host: call_host()
+                pid: call_pid()
+                cwd: blood.drive_core.call_cwd()
+                argv: record_argv
+                verb: verb.clone()
+                db: db.clone()
+                branch: branch.clone()
+                start_ns: blood.drive_core.clock_now_ns()
+                env: call_active_env()
+                query_cold: query_cold
+            } }
+        }
+        .None => CallTelemetry {
+            verb: verb.clone()
+            argv: record_argv.clone()
+            sink: Option<str>.None
+            perf_warn: perf_warn
+            begun: Option<CallBegun>.Some { value: CallBegun {
+                ts: ""
+                trace_id: Option<str>.None
+                session: Option<str>.None
+                host: Option<str>.None
+                pid: 0u64
+                cwd: Option<str>.None
+                argv: record_argv
+                verb: verb.clone()
+                db: db.clone()
+                branch: branch.clone()
+                start_ns: blood.drive_core.clock_now_ns()
+                env: call_active_env()
+                query_cold: query_cold
+            } }
+        }
+    }
+}
+
+/// Records one non-diagnostic refusal or failure code in `t.faults` when telemetry is active.
+pub fn CallTelemetry.record_fault_code(mut t: CallTelemetry, code: str) {
+    if t.begun is .Some && code.len > 0 { call_tally(mut t, code) }
+}
+
+/// Records `err`'s canonical fault key into `t` and renders `err` in one call.
+pub fn CallTelemetry.fail_store(mut t: CallTelemetry, err: StoreError, fmt: RenderFormat) -> Rendered {
+    CallTelemetry.record_fault_code(mut t, store_error_code(err))
+    render_store_error(err, fmt)
+}
+
+priv fn store_error_code(err: StoreError) -> str {
+    match err {
+        StoreError.NotFound { .. } => "not_found"
+        .Io { .. } | .IoError { .. } => "io"
+        StoreError.Corrupt { .. } => "corrupt"
+        StoreError.Unsupported { gap } => call_unsupported_code(gap.feature)
+        StoreError.StdStoreRefused { .. } => "std_store_refused"
+    }
+}
+
+priv fn find_tally(xs: Vec<CallTally>, name: str) -> Option<u64> {
+    for i in 0..xs.len() {
+        if xs[i].name == name { break Option<u64>.Some(i) }
+    } else { Option<u64>.None }
+}
+
+/// Sets the row named `row.name` in `xs` to `row.n`, or appends it.
+priv fn call_phase_put(mut xs: Vec<CallTally>, move row: CallTally) {
+    match find_tally(xs, row.name) {
+        .Some(i) => xs[i].n = row.n
+        .None => xs.push(move row)
+    }
+}
+
+/// `unsupported:<gap>`: a Construct names itself (`callee_facts`, `borrowed_view`), not the
+/// feature spelling's `construct: callee_facts`, so one dashboard row is one piece of work.
+priv fn call_unsupported_code(f: blood.Feature) -> str {
+    match f {
+        blood.Feature.Construct { what } => "unsupported:${blood.Name.name(what)}"
+        _ => "unsupported:${blood.feature_name(f)}"
+    }
+}
+
+/// Counts one more `name` in `t.faults`.
+priv fn call_tally(mut t: CallTelemetry, name: str) {
+    match find_tally(t.faults, name) {
+        .Some(i) => t.faults[i].n = t.faults[i].n + 1
+        .None => t.faults.push(CallTally { name: name.clone(), n: 1 })
+    }
+}
+
+/// `prof`'s stages that ran, in pipeline order, as whole milliseconds: the record's `phases`,
+/// taken from the same rows `--profile` prints.
+pub fn call_phases(prof: blood.drive_core.RunProfile) -> Vec<CallTally> {
+    let all = blood.drive_core.profile_stages()
+    let out: Vec<CallTally> = []
+    let limit = if prof.stats.len() < all.len() { prof.stats.len() } else { all.len() }
+    for i in 0..limit {
+        if prof.stats[i].calls > 0 { out.push(CallTally { name: all[i].name(), n: prof.stats[i].total_ns / 1000000 }) }
+    }
+    out
+}
+
+/// Per-stage unexplained residual time (whole ms) for stages with an active breakdown and
+/// residual >= 1 ms, in pipeline order.
+pub fn call_residual_ms(prof: blood.drive_core.RunProfile) -> Vec<CallTally> {
+    let all = blood.drive_core.profile_stages()
+    let limit = if prof.stats.len() < all.len() { prof.stats.len() } else { all.len() }
+    let out: Vec<CallTally> = []
+    for i in 0..limit {
+        if blood.drive_core.profile_stage_residual_ns(prof, all[i]) is .Some(ns) {
+            let ms: u64 = ns / 1000000
+            if ms > 0 { out.push(CallTally { name: all[i].name(), n: ms }) }
+        }
+    }
+    out
+}
+
+/// Per-stage cache hit/miss counts for stages with non-zero hits or misses, in pipeline order.
+pub fn call_phase_cache(prof: blood.drive_core.RunProfile) -> Vec<CallPhaseCache> {
+    let all = blood.drive_core.profile_stages()
+    let limit = if prof.stats.len() < all.len() { prof.stats.len() } else { all.len() }
+    let out: Vec<CallPhaseCache> = []
+    for i in 0..limit {
+        let st = prof.stats[i]
+        if st.hits > 0 || st.misses > 0 {
+            out.push(CallPhaseCache { name: all[i].name(), hits: st.hits, misses: st.misses })
+        }
+    }
+    out
+}
+
+/// `finish` at an explicit clock reading: builds the finished record from `t`, `prof`, and
+/// `now`, or returns `None` when `t` never began.
+priv fn call_finish_at(mut t: CallTelemetry, exit: u8, now: u64, prof: blood.drive_core.RunProfile, compiler: blood.Hash) -> Option<CallRecord> {
+    let .Some(b) = std.mem.take(mut t.begun) else { return Option<CallRecord>.None }
+    let wall_ns: u64 = std.u64.saturating_sub(now, b.start_ns)
+    let phases = call_phases(prof)
+    let own_phases = std.mem.take(mut t.phases)
+    for row in move own_phases { call_phase_put(mut phases, move row) }
+    let counts = std.mem.replace(mut t.counts, CallCounts {})
+    let rebuilds: Option<u64> = Option<u64>.None
+    let seal_hit: Option<bool> = Option<bool>.None
+    let fallback_reason: Option<str> = Option<str>.None
+    let query: Option<CallQuery> = Option<CallQuery>.None
+    if prof.query is .Some(q) {
+        counts.rechecked = .Some(q.rechecked)
+        rebuilds = Option<u64>.Some(q.rebuilds)
+        if q.seal_hits > 0 || q.seal_misses > 0 { seal_hit = Option<bool>.Some(q.is_seal_hit()) }
+        fallback_reason = Option<str>.Some(q.fallback.name())
+        query = Option<CallQuery>.Some(CallQuery {
+            producers: q.producers
+            retries: q.retries
+            wave_rounds: q.wave_rounds
+            solve_depth: q.solve_depth
+            producer_ns: q.producer_ns
+            proof_ns: q.proof_ns
+        })
+    }
+    let obj: Option<CallObj> = match prof.emit {
+        .Some(e) => Option<CallObj>.Some(CallObj {
+            compiled: e.compiled
+            local_hits: e.obj_local_hits
+            backing_hits: e.obj_backing_hits
+            host_hits: e.obj_host_hits
+            host_misses: e.obj_host_misses
+        })
+        .None => Option<CallObj>.None
+    }
+    let unaccounted_ms: Option<u64> = if prof.mode is blood.drive_core.ProfileMode.On { .. } {
+        Option<u64>.Some(blood.drive_core.profile_unattributed_ns_for(prof, wall_ns) / 1000000)
+    } else {
+        Option<u64>.None
+    }
+    let rec = CallRecord {
+        begun: b
+        compiler: blood.drive_core.short_hash(compiler)
+        mode: std.mem.take(mut t.mode)
+        exit
+        wall_ms: wall_ns / 1000000
+        phases
+        counts: counts
+        asks: t.asks
+        failed_tests: std.mem.take(mut t.failed_tests)
+        head_before: std.mem.take(mut t.head_before)
+        head_after: std.mem.take(mut t.head_after)
+        faults: std.mem.take(mut t.faults)
+        rebuilds: rebuilds
+        seal_hit: seal_hit
+        fallback_reason: fallback_reason
+        compiler_version: blood.BLOOD_VERSION
+        compiler_commit: Option<str>.None
+        unaccounted_ms: unaccounted_ms
+        residual_ms: call_residual_ms(prof)
+        query: query
+        obj: obj
+        phase_cache: call_phase_cache(prof)
+        alarms: []
+    }
+    rec.alarms = perf_alarms(rec)
+    Option<CallRecord>.Some(move rec)
+}
+
+/// Stamps the wall time, appends the one line, and prints at most one `perf warning:` line to
+/// stderr when `BLOOD_PERF_WARN` is enabled and an alarm fired. Never fails the command: a
+/// record that cannot be written is dropped, and a `Mem`-store run that named no file writes nothing.
+pub fn CallTelemetry.finish(mut t: CallTelemetry, exit: u8, prof: blood.drive_core.RunProfile, compiler: blood.Hash) {
+    if t.begun is .None { return }
+    provide { std.sys.SystemStdio } {
+        call_finish_at_with_stdio(mut t, exit, blood.drive_core.clock_now_ns(), prof, compiler)
+    }
+}
+
+/// `finish` over the active `Stdio`: builds the record and warn line, appends the JSON line
+/// when a sink is set, then prints the single warn line when enabled.
+priv fn call_finish_at_with_stdio(mut t: CallTelemetry, exit: u8, now: u64, prof: blood.drive_core.RunProfile, compiler: blood.Hash) needs { std.sys.Stdio } {
+    if t.begun is .None { return }
+    let .Some(rec) = call_finish_at(mut t, exit, now, prof, compiler) else { return }
+    let warn_line: Option<str> = if t.perf_warn && rec.alarms.len() > 0 {
+        Option<str>.Some(perf_warn_line(rec.begun.verb, rec.wall_ms, rec.alarms))
+    } else {
+        Option<str>.None
+    }
+    match std.mem.take(mut t.sink) {
+        .Some(path) => call_append(path, call_record_json(move rec))
+        .None => ()
+    }
+    match warn_line {
+        .Some(line) => std.sys.Stdio.eprintln(line)
+        .None => ()
+    }
+}
+
+/// `finish` for commands that never reach the dispatch table and so have no stage
+/// profile to state; hands `out` back so a caller can return it in one line.
+pub fn CallTelemetry.finish_and(mut t: CallTelemetry, move out: Rendered, prof: blood.drive_core.RunProfile, compiler: blood.Hash) -> Rendered {
+    CallTelemetry.finish(mut t, out.code, prof, compiler)
+    out
+}
+
+@derive(std.Json)
+priv struct CallRecordJson {
+    priv v: u64, priv ts: str,
+    @std.Json(omit_empty: true) priv trace_id: Option<str> = .None, @std.Json(omit_empty: true) priv host: Option<str> = .None,
+    priv pid: u64, @std.Json(omit_empty: true) priv cwd: Option<str> = .None,
+    priv argv: Vec<str>, priv verb: str, @std.Json(omit_empty: true) priv mode: Option<str> = .None,
+    priv db: str, priv branch: str,
+    @std.Json(omit_empty: true) priv session: Option<str> = .None, priv compiler: str,
+    @std.Json(omit_empty: true) priv env: Vec<str> = [], priv exit: u8, priv wall_ms: u64,
+    @std.Json(omit_empty: true) priv phases: Option<std.json.Value> = .None,
+    @std.Json(omit_empty: true) priv counts: Option<CallCounts> = .None, @std.Json(omit_empty: true) priv asks: Option<CallAsks> = .None,
+    @std.Json(omit_empty: true) priv rebuilds: Option<u64> = .None, @std.Json(omit_empty: true) priv seal_hit: Option<bool> = .None,
+    @std.Json(omit_empty: true) priv fallback_reason: Option<str> = .None,
+    @std.Json(omit_empty: true) priv failed_tests: Vec<FailedTestTelemetry> = [],
+    @std.Json(omit_empty: true) priv head_before: Option<str> = .None, @std.Json(omit_empty: true) priv head_after: Option<str> = .None,
+    @std.Json(omit_empty: true) priv faults: Option<std.json.Value> = .None,
+    priv compiler_version: str = "",
+    @std.Json(omit_empty: true) priv compiler_commit: Option<str> = .None,
+    @std.Json(omit_empty: true) priv unaccounted_ms: Option<u64> = .None,
+    @std.Json(omit_empty: true) priv residual_ms: Option<std.json.Value> = .None,
+    @std.Json(omit_empty: true) priv query: Option<CallQuery> = .None,
+    @std.Json(omit_empty: true) priv obj: Option<CallObj> = .None,
+    @std.Json(omit_empty: true) priv phase_cache: Option<std.json.Value> = .None,
+    @std.Json(omit_empty: true) priv alarms: Vec<str> = [],
+}
+
+priv fn call_tally_value(xs: Vec<CallTally>) -> std.json.Value {
+    let o = std.json.object()
+    for x in xs { o.push(x.name, .Number(std.json.Number { text: "${x.n}" })) }
+    o.finish()
+}
+
+priv fn call_phase_cache_value(xs: Vec<CallPhaseCache>) -> std.json.Value {
+    let o = std.json.object()
+    for x in xs {
+        let pair = std.json.object()
+        pair.push("hits", .Number(std.json.Number { text: "${x.hits}" }))
+        pair.push("misses", .Number(std.json.Number { text: "${x.misses}" }))
+        o.push(x.name, pair.finish())
+    }
+    o.finish()
+}
+
+priv fn call_record_json(move r: CallRecord) -> str {
+    let CallRecord {
+        begun, compiler, mode, exit, wall_ms, phases: raw_phases, counts: raw_counts,
+        asks: raw_asks, failed_tests, head_before, head_after, faults: raw_faults,
+        rebuilds, seal_hit, fallback_reason, compiler_version, compiler_commit,
+        unaccounted_ms, residual_ms: raw_residual_ms, query, obj, phase_cache: raw_phase_cache, alarms: raw_alarms
+    } = move r
+    let CallBegun { ts, trace_id, session, host, pid, cwd, argv, verb, db, branch, env, .. } = move begun
+    let out = CallRecordJson {
+        v: CALLS_SCHEMA, ts, trace_id, host,
+        pid, cwd, argv: call_redact_argv_for(verb.clone(), move argv), verb, mode,
+        db, branch, session, compiler,
+        env, exit, wall_ms,
+        phases: if raw_phases.len() > 0 { .Some(call_tally_value(raw_phases)) } else { .None },
+        counts: if raw_counts == (CallCounts {}) { .None } else { .Some(raw_counts) },
+        asks: if raw_asks == (CallAsks {}) { .None } else { .Some(raw_asks) },
+        rebuilds, seal_hit, fallback_reason,
+        failed_tests,
+        head_before, head_after,
+        faults: if raw_faults.len() > 0 { .Some(call_tally_value(raw_faults)) } else { .None },
+        compiler_version, compiler_commit, unaccounted_ms,
+        residual_ms: if raw_residual_ms.len() > 0 { .Some(call_tally_value(raw_residual_ms)) } else { .None },
+        query, obj,
+        phase_cache: if raw_phase_cache.len() > 0 { .Some(call_phase_cache_value(raw_phase_cache)) } else { .None },
+        alarms: raw_alarms,
+    }
+    "${std.json.encode(out)}\n"
+}
+
+
+/// Where a record goes: `BLOOD_CALLS` is opt-in, so unset, whitespace/empty, or an off word writes
+/// nothing; an explicit path writes there for live and `Mem` stores; an on word (`1`, `true`, `on`,
+/// `yes`) enables the default file only for a store on disk.
+priv enum CallsSinkChoice { Off, Default, Path { value: str } }
+
+priv fn calls_sink_choice(move env_val: Option<str>) -> CallsSinkChoice {
+    let .Some(value) = env_val else { return CallsSinkChoice.Off }
+    let trimmed = value.trim()
+    if trimmed.len() == 0u64 || value == blood.drive_core.CALLS_OFF || blood.drive_core.env_value_disabled(value) {
+        return CallsSinkChoice.Off
+    }
+    let lower = std.text.lower(trimmed)
+    if lower == "false" || lower == "no" || lower == "off" || lower == "none" {
+        return CallsSinkChoice.Off
+    }
+    if blood.drive_core.env_switch_on(value) {
+        return CallsSinkChoice.Default
+    }
+    CallsSinkChoice.Path { value }
+}
+
+priv fn calls_sink(live: bool) -> Option<str> {
+    let raw = provide { std.sys.SystemEnv } { std.sys.Env.var(blood.drive_core.CALLS_ENV) }
+    match calls_sink_choice(move raw) {
+        CallsSinkChoice.Off => Option<str>.None
+        CallsSinkChoice.Default => if live { default_calls_path() } else { Option<str>.None }
+        CallsSinkChoice.Path { value } => Option<str>.Some(value)
+    }
+}
+
+priv fn calls_path_under(flavor: std.path.PathFlavor, raw: str, subdir: str) -> Option<str> {
+    let .Some(base) = blood.host.cache_override_dir(flavor, raw) else { return .None }
+    .Some(std.path.join_in(flavor, std.path.join_in(flavor, base, subdir), CALLS_DEFAULT_FILE))
+}
+
+/// Default `calls.jsonl` location from the highest-precedence configured home directory.
+/// Rejects relative, padded, or dot-segment values without falling through to a lower variable.
+priv fn default_calls_path_from(os: std.os.Os, local_app_data: Option<str>, userprofile: Option<str>, home: Option<str>) -> Option<str> {
+    let flavor: std.path.PathFlavor = if os is .Windows { .Windows } else { .Posix }
+    if os is .Windows {
+        if local_app_data is .Some(lad) { return calls_path_under(.Windows, lad, "blood") }
+        if userprofile is .Some(up) { return calls_path_under(.Windows, up, CALLS_DEFAULT_DIR) }
+    }
+    match home {
+        .Some(h) => calls_path_under(flavor, h, CALLS_DEFAULT_DIR)
+        .None => .None
+    }
+}
+
+priv fn default_calls_path() -> Option<str> {
+    if std.os.target() is .Windows {
+        default_calls_path_from(.Windows, call_env_nonempty("LOCALAPPDATA"), call_env_nonempty("USERPROFILE"), call_env_nonempty("HOME"))
+    } else {
+        default_calls_path_from(std.os.target(), Option<str>.None, Option<str>.None, call_env_nonempty("HOME"))
+    }
+}
+
+/// 32 hex digits naming this call in a trace backend, from the host's entropy; `None` when the
+/// host will not answer, because a made-up id would join the wrong spans.
+priv fn call_trace_id() -> Option<str> {
+    let bytes: Option<Vec<u8>> = try { Option<Vec<u8>>.Some(provide { std.sys.Random.Live } { std.sys.Random.bytes(CALL_TRACE_BYTES)? }) } catch {
+        std.os.Errno { .. } => Option<Vec<u8>>.None
+    }
+    match bytes {
+        .None => Option<str>.None
+        .Some(b) => Option<str>.Some(std.enc.hex_str(b.view_of()))
+    }
+}
+
+/// The agent turn that asked for this call, so an OTLP trace backend joins a turn's `blood` calls:
+/// `OPENCODE_SESSION_ID`, then `BLOOD_SESSION`, then the one
+/// line `<store>/.b2-session` keeps (a
+/// forked store stamps it, so a call made over `ssh`, where neither variable crosses, still names
+/// its turn). `None` outside an agent shell.
+priv fn call_session(db: str, live: bool) -> Option<str> {
+    match call_env_nonempty("OPENCODE_SESSION_ID") {
+        .Some(value) => Option<str>.Some(value)
+        .None => match call_env_knob("SESSION") {
+            .Some(value) => Option<str>.Some(value)
+            .None => if live { call_session_file(db) } else { Option<str>.None }
+        }
+    }
+}
+
+/// Non-default verifier, cache, and runtime-sanitizer flags active for this process.
+priv fn call_active_env() -> Vec<str> {
+    let out: Vec<str> = []
+    if provide { std.os.Libc } { blood.drive_core.VerifyMode.from_env().telemetry_env() } is .Some(value) { out.push(value) }
+    if call_env_nonempty("BLOOD_OBJ_CACHE") is .Some(value) { out.push("BLOOD_OBJ_CACHE=$value") }
+    if call_env_nonempty("BLOOD_RT_SCRUB") is .Some("1") { out.push("BLOOD_RT_SCRUB=1") }
+    if call_env_nonempty("BLOOD_RT_NOCACHE") is .Some("1") { out.push("BLOOD_RT_NOCACHE=1") }
+    out
+}
+
+priv fn nonempty_opt(move v: Option<str>) -> Option<str> {
+    match v {
+        .Some(value) => if value.len == 0 { Option<str>.None } else { Option<str>.Some(value) }
+        .None => Option<str>.None
+    }
+}
+
+/// A tuning knob's value (`BLOOD_<suffix>`), unless it is unset or empty.
+priv fn call_env_knob(suffix: str) -> Option<str> {
+    let v = provide { std.sys.SystemEnv } { std.sys.env_knob(suffix) }
+    nonempty_opt(move v)
+}
+
+/// `name`'s value in this process's environment, unless it is unset or empty.
+priv fn call_env_nonempty(name: str) -> Option<str> {
+    let v = provide { std.sys.SystemEnv } { std.sys.Env.var(name) }
+    nonempty_opt(move v)
+}
+
+/// Whether `db` is empty or lexically normalizes to a filesystem root under `flavor` (never
+/// treating `"."` as a root, so relative current-directory stores remain readable).
+priv fn call_session_db_is_root(flavor: std.path.PathFlavor, db: str) -> bool {
+    if db.len() == 0 { return true }
+    let norm = std.path.normalize_in(flavor, db)
+    norm != "." && std.path.is_root_in(flavor, norm)
+}
+
+/// Returns the joined `.b2-session` stamp path under `flavor`, or `None` when `db` is empty or
+/// normalizes to a root. Uses `std.path.join_in` so a bare Windows drive-relative `db` such as
+/// `"C:"` yields `"C:.b2-session"` instead of `"C:/.b2-session"` (which Windows opens at the
+/// drive root `C:\.b2-session`).
+priv fn call_session_stamp_path(flavor: std.path.PathFlavor, db: str) -> Option<str> {
+    if call_session_db_is_root(flavor, db) { return Option<str>.None }
+    Option<str>.Some(std.path.join_in(flavor, db, ".b2-session"))
+}
+
+/// The single line `<db>/.b2-session` holds when a store was forked with the turn that keeps it
+/// named: whitespace around it is dropped, and an absent or empty file names nothing. Ignores an
+/// empty or (after normalization) root `db`, a symlink, a non-regular file, a file larger than
+/// `CALL_SESSION_MAX_BYTES`, and invalid UTF-8.
+priv fn call_session_file(db: str) -> Option<str> {
+    let .Some(stamp) = call_session_stamp_path(std.path.host_flavor(), db) else { return Option<str>.None }
+    let bytes = try {
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.read_regular_bounded_nofollow(stamp, CALL_SESSION_MAX_BYTES)?
+        }
+    } catch {
+        std.sys.IoError { .. } => return Option<str>.None
+    }
+    let text = try { std.bytes.to_str(bytes.view_of())? } catch {
+        std.Malformed { .. } => return Option<str>.None
+    }
+    let lines = std.text.lines(text)
+    if lines.len() == 0 { return Option<str>.None }
+    let id = lines[0].trim()
+    if id.len == 0 { Option<str>.None } else { Option<str>.Some(id) }
+}
+
+/// The invocation's start, RFC 3339 in UTC at millisecond resolution: the instant a graph buckets
+/// a call by.
+priv fn call_ts() -> str {
+    let ns = std.rt.wall_ns()
+    let floored = ns - ns % 1000000
+    std.time.format_rfc3339(std.time.Timestamp { ns: floored })
+}
+
+/// The host's name, or `None` when the host will not say: nothing else in a record tells two boxes
+/// apart.
+priv fn call_host() -> Option<str> {
+    try {
+        Option<str>.Some(provide { std.sys.SystemEnv } { std.sys.Env.hostname()? })
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None
+    }
+}
+
+priv fn call_pid() -> u64 {
+    std.os.current_pid().to_u64()
+}
+
+/// Keeps `argv` up through the first `"--"` and collapses any arguments after it to one
+/// `"<redacted>"` token, so secrets passed after `--` are never retained. A literal `"--"`
+/// consumed as the separate value of `--db` (or `--profdata` on `profile`) — the two flags
+/// `flag_rejects_flag_value` allows to take a leading-dash separate value — is kept rather than
+/// treated as the end-of-options separator. A direct script invocation (`verb == "run"` with a
+/// leading `.blood` entry and no `--`) collapses all arguments after the script path to
+/// `"<redacted>"`. Idempotent.
+priv fn call_redact_argv_for(verb: str, move argv: Vec<str>) -> Vec<str> {
+    if verb == "run" && argv.len() > 1u64 && !argv[0u64].starts_with("-") && blood.host.has_blood_source_ext(argv[0u64]) {
+        return [argv[0u64].clone(), "<redacted>"]
+    }
+    let out: Vec<str> = []
+    let after_separator: bool = false
+    let skip_value: bool = false
+    let any_after: bool = false
+    for word in move argv {
+        if after_separator {
+            any_after = true
+        } else if skip_value {
+            skip_value = false
+            out.push(move word)
+        } else {
+            let is_separator = word == "--"
+            let takes_dash_value = word == "--db" || (word == "--profdata" && verb == "profile")
+            out.push(move word)
+            if is_separator { after_separator = true }
+            else if takes_dash_value { skip_value = true }
+        }
+    }
+    if any_after { out.push("<redacted>") }
+    out
+}
+
+/// An opened calls file with the metadata read from its descriptor.
+priv struct OpenedCalls {
+    priv fd: std.os.Fd
+    priv st: std.sys.Stat
+}
+
+priv fn call_open_flags() -> i32 {
+    let base = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND | std.os.o_nofollow()
+    if std.os.target() is .Windows { base } else { base | std.os.O_NONBLOCK }
+}
+
+priv fn call_open_once(path: str) -> Result<std.os.Fd, i32> needs { std.os.Libc } {
+    try {
+        Result.Ok(std.os.open(path, call_open_flags(), CALLS_FILE_MODE)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(code)
+    }
+}
+
+/// Tightens a regular descriptor's permission bits to `0600` without ever widening narrower
+/// bits; returns `false` when `fchmod` failed.
+priv fn call_tighten_mode(raw_fd: i32, mode: u16) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return true }
+    let perms = mode & CALLS_PERM_BITS
+    let tight = perms & CALLS_OWNER_RW_MASK
+    if tight == perms { return true }
+    let ok: bool = try {
+        std.os.fchmod(raw_fd, tight.to_u32())?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    ok
+}
+
+/// An append-only regular descriptor at `path`, making its directory when a first try finds none,
+/// refusing symlinks and non-regular files, and tightening permission bits to `0600`; `None`
+/// when the host refused for any other reason.
+priv fn call_open_append(path: str) -> Option<OpenedCalls> needs { std.os.Libc, std.sys.Fs } {
+    let fd: std.os.Fd = match call_open_once(path) {
+        Result.Ok(value) => value
+        Result.Err(error) => {
+            if error != std.os.ENOENT { return Option.None }
+            call_make_parent(path)
+            match call_open_once(path) {
+                Result.Ok(value) => value
+                Result.Err(_) => return Option.None
+            }
+        }
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.os.close_quiet(move fd)
+            return Option.None
+        }
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        std.os.close_quiet(move fd)
+        return Option.None
+    }
+    if !call_tighten_mode(fd.borrow().raw_fd(), st.mode) {
+        std.os.close_quiet(move fd)
+        return Option.None
+    }
+    Option.Some(OpenedCalls { fd: move fd, st: st })
+}
+
+priv fn call_is_sep(flavor: std.path.PathFlavor, verbatim: bool, b: u8) -> bool {
+    if verbatim { b == 92u8 } else { std.path.is_sep_in(flavor, b) }
+}
+
+/// True iff `path` names a candidate file destination under `flavor`: non-empty, free of embedded
+/// NUL bytes, strictly past any Windows volume/root prefix, with no trailing host separator, and
+/// with a final component accepted by [[blood.host.StageDir.is_valid_leaf_in]] (no empty, `.`,
+/// `..`, `/`, `\`, NUL, or Windows `:`) so callers never create parent directories for a leaf
+/// that `StageDir.lock` will reject.
+priv fn call_dest_path_ok_in(flavor: std.path.PathFlavor, path: str) -> bool {
+    let n: u64 = path.len()
+    if n == 0u64 { return false }
+    if std.text.find_byte_in(path, 0u64, n, 0u8) < n { return false }
+    let verbatim: bool = false
+    let root_end: u64 = 0u64
+    if flavor is std.path.PathFlavor.Windows {
+        let wp: std.path.WinPrefix = std.path.parse_win_prefix(path)
+        verbatim = std.path.win_kind_seps_literal(wp.kind)
+        root_end = wp.root_end
+    }
+    if n <= root_end { return false }
+    if call_is_sep(flavor, verbatim, path.byte(n - 1u64)) { return false }
+    let leaf_start: u64 = n
+    while leaf_start > root_end && !call_is_sep(flavor, verbatim, path.byte(leaf_start - 1u64)) {
+        leaf_start -= 1u64
+    }
+    let leaf: view str = path[leaf_start..n]
+    blood.host.StageDir.is_valid_leaf_in(flavor, leaf)
+}
+
+/// True iff `path` is absent (`IoKind.NotFound`) or an existing regular file under `lstat`;
+/// symlinks (including dangling), directories, other non-regular entries, and non-`NotFound`
+/// `lstat` errors fail closed before any parent directory or sibling lock file is created.
+priv fn call_dest_lstat_ok(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.lstat(path)?
+        st.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { kind, .. } => kind is std.sys.IoKind.NotFound
+    }
+}
+
+/// Takes an exclusive advisory lock on the stable sibling `"$path.lock"`, leaving the lock file in
+/// place after unlock so no unlock-unlink race exists. It validates `path` with
+/// `call_dest_path_ok_in` and `call_dest_lstat_ok` before creating parent directories or opening
+/// `"$path.lock"`. The file is opened no-follow, verified as a regular file with a stable `FileId`,
+/// tightened to `0600`, locked, and re-verified by a post-lock `lstat` so a replaced or unlinked
+/// entry is retried up to 4 attempts; any permanent failure fails closed with `None`.
+priv fn call_acquire_lock(path: str) -> Option<blood.host.Lock> needs { std.os.Libc } {
+    if std.os.target() is .Wasm { return Option.None }
+    provide { std.sys.SystemFs } { call_acquire_lock_in(path) }
+}
+
+priv fn call_acquire_lock_in(path: str) -> Option<blood.host.Lock> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    if !call_dest_path_ok_in(flavor, path) || !call_dest_lstat_ok(path) { return Option.None }
+    let .Some(raw_parent) = (try std.path.parent_in(flavor, path)).ok() else { return Option.None }
+    let .Some(leaf) = (try std.path.file_name_in(flavor, path)).ok() else { return Option.None }
+    let lock_leaf = "${leaf}.lock"
+    if !blood.host.StageDir.is_valid_leaf_in(flavor, leaf)
+        || !blood.host.StageDir.is_valid_leaf_in(flavor, lock_leaf) { return Option.None }
+    let parent = if raw_parent == "" { "." } else { raw_parent }
+    // Telemetry allows a live user-chosen symlinked parent directory (e.g. macOS `/tmp`) while
+    // refusing dangling parent symlinks (via `make_cache_dir_all`) and symlinks at `path`/`.lock`.
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(parent))) {
+        .Ok(st) => if !(st.kind is .Dir) { return Option.None },
+        .Err(err) => {
+            if !(err.kind is .NotFound) { return Option.None }
+            if (try blood.host.make_cache_dir_all(parent)).is_err() { return Option.None }
+        }
+    }
+    let .Some(resolved_parent) = (try std.sys.Fs.resolve(parent)).ok() else { return Option.None }
+    let dir = try {
+        blood.host.StageDir.open(resolved_parent, blood.host.StageDir.OpenOptions { create: .Existing })?
+    } catch { blood.host.FsError { .. } => return Option.None }
+    defer blood.host.StageDir.close(move dir)
+    let opts = blood.host.Lock.Options { create: .CreateMissing, mode: CALLS_FILE_MODE, tighten_mode: true }
+    try { Option.Some(dir.lock(lock_leaf, opts)?) } catch { blood.host.FsError { .. } => Option.None }
+}
+
+priv fn call_write_and_close(move fd: std.os.Fd, line: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.write_all(fd, line)
+    let _ = try std.sys.Fs.close(move fd)
+}
+
+priv fn call_needs_rotate(cur_len: u64, add_len: u64, max_bytes: u64) -> bool {
+    max_bytes > 0u64 && cur_len > 0u64 && (add_len >= max_bytes || cur_len > max_bytes - add_len)
+}
+
+/// Rotation is skipped unless both descriptors expose a matching `FileId`, matching
+/// `std.sys.Stat.file_id`'s non-aliasing contract: an inode-less filesystem cannot confirm the
+/// entry is still the observed file, so it falls through to the reopen/drop path instead.
+priv fn call_same_file(a: Option<std.sys.FileId>, b: Option<std.sys.FileId>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y
+        _ => false
+    }
+}
+
+/// Rotates `path` to `<path>.1` when it is still the regular file observed on `orig_id` and at
+/// least as long as `orig_len`. The sibling `flock` on `"$path.lock"` is an advisory lock that
+/// serializes cooperating `blood` writers (preventing concurrent backup loss and double-rotation
+/// and serializing near-cap size checks and appends), while keeping `fd` open across
+/// `lstat`/`rename` on POSIX avoids inode reuse. Uncooperative external processes that ignore
+/// the lock require exclusive control of the directory.
+priv fn call_rotate_same(path: str, orig_id: Option<std.sys.FileId>, orig_len: u64) needs { std.sys.Fs } {
+    let should_rename = match (try std.sys.Fs.lstat(path)).ok() {
+        .Some(lst) => lst.kind is std.sys.FileKind.File && lst.len >= orig_len && call_same_file(orig_id, lst.file_id())
+        .None => false
+    }
+    if should_rename {
+        let _ = try std.sys.Fs.rename(path, "$path.1")
+    }
+}
+
+/// Appends `line` to `path` within `max_bytes`, rotating the old file to `<path>.1` first when
+/// the append would exceed the cap and dropping the record if rotation cannot make room. Cooperating
+/// writers serialize on the sibling `"$path.lock"` held across the open, rotation, reopen, write and
+/// close; Wasm has no `flock`, skips rotation, and drops writes once over the cap. The advisory lock
+/// cannot stop uncooperative external processes, which require exclusive control of the directory.
+priv fn call_append_capped(path: str, line: str, max_bytes: u64) {
+    if max_bytes > 0u64 && line.len() > max_bytes { return }
+    if !call_dest_path_ok_in(std.path.host_flavor(), path) { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        if std.os.target() is .Wasm {
+            if !call_dest_lstat_ok(path) { return }
+            call_append_capped_locked(path, line, max_bytes)
+            return
+        }
+        let Option.Some(lock) = call_acquire_lock(path) else { return }
+        defer blood.host.Lock.release(move lock)
+        call_append_capped_locked(path, line, max_bytes)
+    }
+}
+
+priv fn call_append_capped_locked(path: str, line: str, max_bytes: u64) needs { std.os.Libc, std.sys.Fs } {
+    let .Some(opened) = call_open_append(path) else { return }
+    let OpenedCalls { fd, st } = move opened
+    if !call_needs_rotate(st.len, line.len(), max_bytes) {
+        call_write_and_close(move fd, line)
+        return
+    }
+    if std.os.target() is .Wasm {
+        std.os.close_quiet(move fd)
+        return
+    }
+    let orig_id = st.file_id()
+    let orig_len = st.len
+    if std.os.target() is .Windows {
+        std.os.close_quiet(move fd)
+        call_rotate_same(path, orig_id, orig_len)
+    } else {
+        call_rotate_same(path, orig_id, orig_len)
+        std.os.close_quiet(move fd)
+    }
+    let .Some(reopened) = call_open_append(path) else { return }
+    let OpenedCalls { fd: fd2, st: st2 } = move reopened
+    if call_needs_rotate(st2.len, line.len(), max_bytes) {
+        std.os.close_quiet(move fd2)
+        return
+    }
+    call_write_and_close(move fd2, line)
+}
+
+/// Appends `line` to `path`, making the directory it needs; drops I/O failure so a record never fails a command.
+priv fn call_append(path: str, line: str) {
+    call_append_capped(path, line, CALLS_MAX_BYTES)
+}
+
+/// The parent directory of `path` under `flavor` when non-empty, or `None` when `path` has none.
+priv fn call_parent_dir_in(flavor: std.path.PathFlavor, path: str) -> Option<str> {
+    if (try std.path.parent_in(flavor, path)).ok() is .Some(dir) && dir.len > 0 {
+        Option<str>.Some(dir)
+    } else {
+        Option<str>.None
+    }
+}
+
+/// The directory `path` sits in, made when missing; a path with no separator keeps the cwd.
+priv fn call_make_parent(path: str) {
+    if call_parent_dir_in(std.path.host_flavor(), path) is .Some(dir) {
+        provide { std.sys.SystemFs } { blood.host.make_cache_dir_all(dir) ?? () }
+    }
+}

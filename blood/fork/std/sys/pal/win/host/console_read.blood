@@ -1,0 +1,453 @@
+/// Windows console UTF-16 decoding, spill buffering, and `stdin` read helpers for `std/sys/pal/win/host.blood`.
+namespace std;
+
+/// Outcome of decoding one length-delimited UTF-16 chunk from `ReadConsoleW`.
+@derive(std.Eq, Copy)
+pub enum std.sys.WinConsoleRead {
+    /// Clean end of console input (`n == 0` or leading Ctrl+Z `0x1A` with no pending surrogate).
+    Eof,
+    /// Decoded `n` code units into `out`, appending `bytes` UTF-8 bytes; a trailing high
+    /// surrogate at `n - 1` is held in `pending_hi` for the next chunk.
+    Data { bytes: u64 },
+}
+
+/// Decodes `units[0..n]` from Windows `ReadConsoleW` into UTF-8 bytes appended to `out`.
+///
+/// Preserves leading and embedded `U+0000` (`0u16` -> `0x00u8`), pairs a carried `pending_hi`
+/// surrogate across chunk boundaries, and treats `n == 0` or leading Ctrl+Z (`0x1A` at index 0
+/// when `pending_hi == 0`) as clean `WinConsoleRead.Eof`. Fails `Utf16Invalid` if EOF or a
+/// non-low surrogate arrives while `pending_hi != 0`, or on any lone surrogate.
+pub fn std.sys.win_decode_console_units(
+    units: [u16],
+    n: u64,
+    mut pending_hi: u16,
+    mut out: std.bytes.Bytes,
+) -> std.sys.WinConsoleRead fails { std.sys.Utf16Invalid } {
+    if n > units.len {
+        fail std.sys.Utf16Invalid { at: units.len }
+    }
+    if n == 0u64 {
+        std.sys.utf16_decode_finish(pending_hi)?
+        return std.sys.WinConsoleRead.Eof
+    }
+    if pending_hi == 0u16 && units[0] == 0x001Au16 {
+        return std.sys.WinConsoleRead.Eof
+    }
+    let before: u64 = out.len()
+    std.sys.utf16_decode_chunk_into(units[0u64..n], mut pending_hi, mut out)?
+    std.sys.WinConsoleRead.Data { bytes: out.len() - before }
+}
+
+priv const WIN_FILE_TYPE_UNKNOWN: u32 = 0u32;
+
+/// Borrow token anchoring `win_volatile_zero_u16_vec`'s raw byte slice to a `Vec<u16>` buffer.
+@derive(Copy)
+priv struct WinZeroPin { addr: u64, len: u64 }
+
+/// Wrapper struct so `atomic_addr` can hand `std.rt.rt_slice_mut_at` a slice of the `u16` buffer.
+@interior_mut
+priv struct WinZeroSliceSlot { slice: [u8] }
+
+@overflow(trap)
+priv fn win_zero_pin_slice(pin: WinZeroPin, addr: u64, len: u64) -> [u8] = @intrinsic("rt_slice_from_parts");
+
+@overflow(trap)
+priv fn win_zero_slice_addr(slot: WinZeroSliceSlot) -> u64 = @intrinsic("atomic_addr");
+
+/// Volatile-zeroes `buf`'s backing `u16` storage (`cap` elements natively, `len` under the BIR VM)
+/// so console keystrokes cannot linger in heap memory after `win_read_console` returns.
+@overflow(wrap)
+priv fn win_volatile_zero_u16_vec(mut buf: Vec<u16>) {
+    let len: u64 = buf.len()
+    if len == 0u64 { return }
+    if std.perf.steps() != 0u64 {
+        for i: u64 in 0u64..len {
+            buf[i] = 0u16
+        }
+        return
+    }
+    let s: [u16] = std.buf.slice_mut<u16>(mut buf.items, 0u64, len)
+    let addr: u64 = win_u16_slice_ptr(s)
+    let cap: u64 = buf.cap()
+    let count: u64 = if cap > len { cap } else { len }
+    if addr == 0u64 || count > (std.u64.MAX / 2u64) { return }
+    let nbytes: u64 = count * 2u64
+    let pin: WinZeroPin = WinZeroPin { addr, len: nbytes }
+    let ro: [u8] = win_zero_pin_slice(pin, addr, nbytes)
+    let slot: WinZeroSliceSlot = WinZeroSliceSlot { slice: ro }
+    let writable: [u8] = std.rt.rt_slice_mut_at<u8>(win_zero_slice_addr(slot))
+    std.mem.volatile_zero(mut writable)
+    let _ = slot.slice.len
+}
+/// Largest number of initial UTF-16 code units `ReadConsoleW` may fetch so decoded UTF-8 (including
+/// a 1-unit tail read for a trailing high surrogate) stays within `max_bytes` bytes. Since `k >= 1`
+/// units expand to at most `3 * k + 1` UTF-8 bytes (`k - 1` BMP 3-byte scalars plus one 4-byte
+/// surrogate pair), `max_bytes < 4` cannot guarantee a single scalar fits and returns `0`.
+priv fn win_console_max_wchars(max_bytes: u64) -> u64 {
+    if max_bytes < 4u64 { return 0u64 }
+    let by_utf8: u64 = (max_bytes - 1u64) / 3u64
+    if by_utf8 > WIN_CONSOLE_CHUNK_WCHARS { WIN_CONSOLE_CHUNK_WCHARS } else { by_utf8 }
+}
+
+/// Reads up to `max_wchars` UTF-16 code units from interactive Windows console handle `h` via
+/// `ReadConsoleW` and appends their UTF-8 encoding to `into`, preserving leading and embedded
+/// `U+0000` and completing any surrogate pair that lands on the chunk boundary. Treats Ctrl+Z
+/// (`0x1A`) at start of input (with no pending surrogate) as EOF (`0`).
+priv fn win_read_console(h: u64, mut into: std.bytes.Bytes, max_wchars: u64) -> u64 fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    if max_wchars == 0u64 {
+        return 0u64
+    }
+    let cap: u64 = if max_wchars > WIN_CONSOLE_CHUNK_WCHARS { WIN_CONSOLE_CHUNK_WCHARS } else { max_wchars }
+    let buf: Vec<u16> = Vec.filled<u16>(cap, 0u16)
+    defer win_volatile_zero_u16_vec(mut buf)
+    let got: u32 = 0u32
+    let ok: i32 = {
+        let s: [u16] = std.buf.slice_mut<u16>(mut buf.items, 0u64, cap)
+        provide { WinHostSys } {
+            WinHostSys.read_console_w(h, std.rt.win_opt_ptr(win_u16_slice_ptr(s)), cap.to_u32(), mut got, Option.None)
+        }
+    }
+    if ok == 0i32 {
+        let err: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        if err == WIN_ERROR_BROKEN_PIPE {
+            return 0u64
+        }
+        fail std.os.Errno { code: std.sys.win32_error_to_errno(err) }
+    }
+    let n_units: u64 = got.to_u64()
+    if n_units > cap {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+    let saved: u64 = into.len()
+    // Pre-reserve exact worst-case UTF-8 expansion (`3 * n_units + 1` bytes when `n_units >= 1`:
+    // at most 3 bytes per unit, plus 1 extra byte if the last unit is a high surrogate completed
+    // by a 1-unit tail read into a 4-byte scalar) so decoding never reallocates while holding
+    // keystrokes and stays within the caller's byte cap.
+    let max_utf8: u64 = if n_units == 0u64 { 0u64 } else { n_units * 3u64 + 1u64 }
+    if std.u64.MAX - saved < max_utf8 {
+        fail std.os.Errno { code: std.os.ENOMEM }
+    }
+    into.reserve(max_utf8)
+    let pending_hi: u16 = 0u16
+    let first: std.sys.WinConsoleRead = try {
+        std.sys.win_decode_console_units(buf.view_of(), n_units, mut pending_hi, mut into)?
+    } catch {
+        std.sys.Utf16Invalid { .. } => {
+            into.truncate_zeroize(saved)
+            fail std.os.Errno { code: std.os.EINVAL }
+        },
+    }
+    if first is std.sys.WinConsoleRead.Eof {
+        return 0u64
+    }
+    if pending_hi != 0u16 {
+        // Chunk ended on a high surrogate: read one more WCHAR immediately so callers never
+        // observe split scalars or false EOF across ReadConsoleW chunk boundaries.
+        let tail_got: u32 = 0u32
+        let tail_ok: i32 = {
+            let ts: [u16] = std.buf.slice_mut<u16>(mut buf.items, 0u64, 1u64)
+            provide { WinHostSys } {
+                WinHostSys.read_console_w(h, std.rt.win_opt_ptr(win_u16_slice_ptr(ts)), 1u32, mut tail_got, Option.None)
+            }
+        }
+        if tail_ok == 0i32 {
+            into.truncate_zeroize(saved)
+            let err: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            if err == WIN_ERROR_BROKEN_PIPE {
+                fail std.os.Errno { code: std.os.EINVAL }
+            }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(err) }
+        }
+        let tail_n: u64 = tail_got.to_u64()
+        if tail_n > 1u64 {
+            into.truncate_zeroize(saved)
+            fail std.os.Errno { code: std.os.EIO }
+        }
+        let _ = try {
+            std.sys.win_decode_console_units(buf.view_of(), tail_n, mut pending_hi, mut into)?
+        } catch {
+            std.sys.Utf16Invalid { .. } => {
+                into.truncate_zeroize(saved)
+                fail std.os.Errno { code: std.os.EINVAL }
+            },
+        }
+    }
+    into.len() - saved
+}
+
+priv fn win_stdin_handle() -> u64 fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let h: u64 = std.rt.win_opt_ptr_raw(provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_std_handle(WIN_STD_INPUT_HANDLE) })
+    if h == 0u64 || h == WIN_INVALID_HANDLE {
+        fail std.os.Errno { code: std.os.EBADF }
+    }
+    h
+}
+
+priv fn win_console_spill_pack(len: u8, b0: u8, b1: u8, b2: u8) -> u32 {
+    len.to_u32() | (b0.to_u32() << 8u32) | (b1.to_u32() << 16u32) | (b2.to_u32() << 24u32)
+}
+
+priv fn win_console_spill_byte(packed: u32, idx: u64) -> u8 {
+    let shift: u32 = ((idx + 1u64) * 8u64).to_u32()
+    ((packed >> shift) & 0xFFu32).to_u8()
+}
+
+/// Returns an empty [[WinConsoleSpill]] with zeroed lanes and handle.
+/// Shared by Windows console read and write spill buffering.
+priv fn win_console_spill_empty() -> WinConsoleSpill {
+    WinConsoleSpill { packed: 0, handle: 0 }
+}
+
+/// Returns `st` when it holds `1..=3` bytes owned by non-zero console handle `h`, or an empty
+/// spill when `st` is empty, malformed, or belongs to a different handle.
+priv fn win_console_spill_for_handle(st: WinConsoleSpill, h: u64) -> WinConsoleSpill {
+    let len = (st.packed & 0xFF).to_u64()
+    if h == 0 || len == 0 || len > 3 || st.handle != h {
+        win_console_spill_empty()
+    } else {
+        st
+    }
+}
+
+/// Packs `bytes` (`1..=3` bytes) for non-zero console handle `h`, keeping unused lanes zero.
+/// Returns an empty spill when `h == 0` or `bytes.len()` is outside `1..=3`.
+priv fn win_console_spill_from_bytes(h: u64, bytes: [u8]) -> WinConsoleSpill {
+    let len = bytes.len()
+    if h == 0 || len == 0 || len > 3 {
+        return win_console_spill_empty()
+    }
+    let b0 = bytes[0]
+    let b1: u8 = if len > 1 { bytes[1] } else { 0 }
+    let b2: u8 = if len > 2 { bytes[2] } else { 0 }
+    WinConsoleSpill { packed: win_console_spill_pack(len.to_u8(), b0, b1, b2), handle: h }
+}
+
+/// Removes the leading `drop` bytes from `st` after validating ownership by `h`, repacking any
+/// remaining suffix into the low lanes and clearing unused lanes.
+priv fn win_console_spill_drop(st: WinConsoleSpill, h: u64, drop: u64) -> WinConsoleSpill {
+    let norm = win_console_spill_for_handle(st, h)
+    let len = (norm.packed & 0xFF).to_u64()
+    if drop == 0 {
+        return norm
+    }
+    if drop >= len {
+        return win_console_spill_empty()
+    }
+    let rem = len - drop
+    let b0 = win_console_spill_byte(norm.packed, drop)
+    let b1: u8 = if rem > 1 { win_console_spill_byte(norm.packed, drop + 1) } else { 0 }
+    WinConsoleSpill { packed: win_console_spill_pack(rem.to_u8(), b0, b1, 0), handle: h }
+}
+
+/// Drains up to `max_bytes` buffered UTF-8 spillover bytes belonging to console handle `h` into
+/// `into`, clearing consumed lanes (and clearing the entire spill when `st` is empty, malformed,
+/// or owned by a different handle). Returns `0` immediately when `max_bytes == 0` without
+/// touching `st` or `into`.
+priv fn win_console_spill_drain(
+    mut st: WinConsoleSpill,
+    h: u64,
+    max_bytes: u64,
+    mut into: std.bytes.Bytes,
+) -> u64 {
+    if max_bytes == 0 || st.packed == 0 {
+        return 0
+    }
+    let norm = win_console_spill_for_handle(st, h)
+    let len = (norm.packed & 0xFF).to_u64()
+    if len == 0 {
+        st = norm
+        return 0
+    }
+    let take = if max_bytes < len { max_bytes } else { len }
+    for i in 0..take {
+        into.push_byte(win_console_spill_byte(norm.packed, i))
+    }
+    st = win_console_spill_drop(norm, h, take)
+    take
+}
+
+/// Appends `min(decoded.len(), max_bytes)` bytes of a newly decoded single-scalar UTF-8 slice into
+/// `into` and stores the remaining `0..=3` bytes in `st` for console handle `h` (clearing unused
+/// lanes and resetting `st` when empty). Fails `EIO` if more than 3 bytes would remain.
+priv fn win_console_spill_commit(
+    mut st: WinConsoleSpill,
+    h: u64,
+    decoded: [u8],
+    max_bytes: u64,
+    mut into: std.bytes.Bytes,
+) -> u64 fails { std.os.Errno } {
+    let total = decoded.len()
+    if total == 0 || max_bytes == 0 {
+        st = win_console_spill_empty()
+        return 0
+    }
+    let take = if max_bytes < total { max_bytes } else { total }
+    if total - take > 3 {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+    into.push_bytes(decoded[..take])
+    st = win_console_spill_from_bytes(h, decoded[take..])
+    take
+}
+
+/// Serialized interactive console read for `read_in` / `win_read_stdin_all`: drains any buffered
+/// UTF-8 spill bytes for `h` first without blocking in `ReadConsoleW`.
+priv fn win_read_console_chunk(h: u64, mut into: std.bytes.Bytes) -> u64 fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let tbl: u64 = win_console_table_get()
+    win_console_lock(tbl)
+    defer win_console_unlock(tbl)
+    let st: WinConsoleSpill = win_console_spill_load(tbl)
+    if st.packed != 0u32 {
+        let drained: u64 = win_console_spill_drain(mut st, h, 3u64, mut into)
+        win_console_spill_store(tbl, st)
+        if drained > 0u64 {
+            return drained
+        }
+    }
+    win_read_console(h, mut into, WIN_CONSOLE_CHUNK_WCHARS)?
+}
+
+/// Serialized bounded interactive console read for `read_in_max`: drains any buffered UTF-8 spill
+/// bytes for `h` first; otherwise fetches at most `win_console_max_wchars(max_bytes)` UTF-16 units
+/// when `max_bytes >= 4`, or reads one UTF-16 unit (plus a trailing low surrogate if needed) into a
+/// zeroized 4-byte scratch buffer when `1 <= max_bytes <= 3`, returning `min(decoded, max_bytes)`
+/// and stashing the remaining `0..=3` bytes in the console spill slot.
+priv fn win_read_console_max(h: u64, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    if max_bytes == 0u64 {
+        return 0u64
+    }
+    let tbl: u64 = win_console_table_get()
+    win_console_lock(tbl)
+    defer win_console_unlock(tbl)
+    let st: WinConsoleSpill = win_console_spill_load(tbl)
+    if st.packed != 0u32 {
+        let drained: u64 = win_console_spill_drain(mut st, h, max_bytes, mut into)
+        win_console_spill_store(tbl, st)
+        if drained > 0u64 {
+            return drained
+        }
+    }
+    let max_wchars: u64 = win_console_max_wchars(max_bytes)
+    if max_wchars > 0u64 {
+        return win_read_console(h, mut into, max_wchars)?
+    }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    defer tmp.zeroize()
+    let n: u64 = win_read_console(h, mut tmp, 1u64)?
+    if n == 0u64 {
+        return 0u64
+    }
+    let take: u64 = win_console_spill_commit(mut st, h, tmp.view_of(), max_bytes, mut into)?
+    win_console_spill_store(tbl, st)
+    take
+}
+
+/// Reads at most `min(chunk_bytes, WIN_WRITE_CHUNK_MAX)` bytes from non-console Windows handle `h`
+/// into `into`, classifying `ReadFile` failures via [[std.sys.win_read_fail_bytes]] so
+/// `ERROR_MORE_DATA` on message-mode named pipes delivers partial bytes and pipe/handle EOF codes
+/// return `0`.
+priv fn win_read_stdin_file(
+    h: u64,
+    kind: WinStdioHandleKind,
+    mut into: std.bytes.Bytes,
+    chunk_bytes: u64,
+) -> u64 fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    if chunk_bytes == 0u64 {
+        return 0u64
+    }
+    let start: u64 = into.len()
+    let want: u64 = if chunk_bytes > WIN_WRITE_CHUNK_MAX { WIN_WRITE_CHUNK_MAX } else { chunk_bytes }
+    if std.u64.MAX - start < want {
+        fail std.os.Errno { code: std.os.ENOMEM }
+    }
+    into.resize(start + want, 0)
+    errdefer { into.truncate(start) }
+    let n = {
+        let tail = into.slice_mut(start, start + want)
+        let accepted: u64 = 0
+        win_stdio_io_once(h, .Read, win_u8_slice_ptr(tail), want.to_u32(), kind, mut accepted)?
+    }
+    if n > want {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+    into.truncate(start + n)
+    n
+}
+
+/// Reads one chunk of up to `chunk_bytes` from Windows standard input into `into`.
+/// Interactive consoles use UTF-16 `ReadConsoleW` (draining any pending spill bytes first);
+/// redirected pipes/files use `ReadFile` via [[win_read_stdin_file]].
+priv fn win_read_stdin_chunk(mut into: std.bytes.Bytes, chunk_bytes: u64) -> u64 fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let h: u64 = win_stdin_handle()?
+    let kind = win_stdio_handle_kind(h)
+    if kind is .Console {
+        return win_read_console_chunk(h, mut into)?
+    }
+    win_read_stdin_file(h, kind, mut into, chunk_bytes)?
+}
+
+/// Reads at most `min(max_bytes, std.sys.READ_SPARE)` bytes from Windows standard input into
+/// `into`. Returns `0` immediately when `max_bytes == 0`. Redirected pipes/files cap each
+/// `ReadFile` to `std.sys.READ_SPARE` so large spare tails are never repeatedly zero-filled across
+/// short reads; interactive consoles serialize under a dedicated console lock and use a 3-byte
+/// UTF-8 spill buffer so `1 <= max_bytes <= 3` succeeds without dropping bytes.
+priv fn win_read_stdin_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    if max_bytes == 0u64 {
+        return 0u64
+    }
+    let want: u64 = if max_bytes > std.sys.READ_SPARE { std.sys.READ_SPARE } else { max_bytes }
+    let h: u64 = win_stdin_handle()?
+    let kind = win_stdio_handle_kind(h)
+    if kind is .Console {
+        return win_read_console_max(h, mut into, want)?
+    }
+    win_read_stdin_file(h, kind, mut into, want)?
+}
+
+/// Reads one chunk from Windows standard input into `into`.
+priv fn win_read_stdin(mut into: std.bytes.Bytes) -> u64 fails { std.os.Errno } {
+    win_read_stdin_chunk(mut into, std.sys.READ_SPARE)?
+}
+
+/// Appends all of Windows standard input to `into` in 64 KiB chunks until EOF; restores
+/// `into`'s length on error.
+priv fn win_read_stdin_all(mut into: std.bytes.Bytes) fails { std.os.Errno } {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let saved: u64 = into.len()
+    let err_code: i32 = try {
+        loop {
+            if win_read_stdin_chunk(mut into, WIN_STDIN_ALL_CHUNK)? == 0u64 {
+                break 0i32
+            }
+        }
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if err_code != 0i32 {
+        into.truncate(saved)
+        fail std.os.Errno { code: err_code }
+    }
+}

@@ -1,0 +1,716 @@
+/// `bgrep`: a recursive searcher with ripgrep's contract, in Blood only. Plain patterns keep the
+/// literal SIMD path; regex patterns compile once through `pkg/regex`'s DFA.
+namespace bgrep
+
+/// Whether POSIX `st_mode` identifies a readable stream (`S_IFIFO`, `S_IFREG`, or `S_IFSOCK`).
+/// Character devices such as `/dev/null` and terminals return `false` so `bgrep pat </dev/null` searches `.`.
+pub fn mode_is_stdin_source(mode: u16) -> bool {
+    let kind: u16 = mode & 0xF000u16
+    kind == 0x1000u16 || kind == 0x8000u16 || kind == 0xC000u16
+}
+
+/// Whether fd 0 should be read implicitly when no path is given on the command line.
+pub fn stdin_is_readable() -> bool needs { std.sys.Stdio, std.os.Libc } {
+    if std.sys.Stdio.is_tty(0) { return false }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let ok: bool = if std.os.target_os() == 2u8 {
+        try { std.sys.win_fstat(0, mut st)?; true } catch { std.os.Errno { .. } => false }
+    } else {
+        try { std.os.Libc.fstat(0, mut st)? == 0 } catch { std.os.Errno { .. } => false }
+    }
+    ok && mode_is_stdin_source(std.sys.stat_mode(st))
+}
+
+/// Stats a CLI root following symlinks and Linux procfs magic links (e.g. `/dev/fd/63` from `<(...)`).
+priv fn stat_root_mode(root: [u8]) -> u16 needs { std.os.Libc } fails { std.os.Errno } {
+    stat_root_mode_bytes(root)?
+}
+
+priv fn is_single_file_root(opts: Options) -> bool needs { std.os.Libc } {
+    if opts.implicit_root || opts.roots.len() != 1 { return false }
+    let root: [u8] = opts.roots[0].view_of()
+    if std.bytes.eq(root, b"-") { return true }
+    try { (stat_root_mode(root)? & 0xF000u16) != 0x4000u16 } catch { std.os.Errno { .. } => false }
+}
+
+/// ripgrep's memory-map choice for this run, settled once so every named file shares it. macOS
+/// (`target_os` `1`) never maps (grep-searcher's `MmapChoice::open`); elsewhere `--mmap` and
+/// `--no-mmap` decide, and by default ripgrep maps only when it is given at most 10 paths and
+/// every one is a regular file (`HiArgs`), so stdin, a directory or an 11th path turns it off.
+pub fn mmap_for_run(opts: Options, target_os: u8) -> MmapMode needs { std.os.Libc } {
+    if target_os == 1u8 { return .Never }
+    match opts.mmap {
+        .Always => .Always,
+        .Never => .Never,
+        .Auto => {
+            let all_files: bool = !opts.implicit_root && opts.roots.len() <= 10 && for ri in 0..opts.roots.len() {
+                let regular: bool = try { (stat_root_mode(opts.roots[ri].view_of())? & 0xF000u16) == 0x8000u16 } catch { std.os.Errno { .. } => false }
+                if !regular { break false }
+            } else { true }
+            if all_files { .Always } else { .Never }
+        },
+    }
+}
+
+/// Whether `TERM` disables `--color=auto` on `target_os`: `TERM=dumb` always disables color,
+/// while an unset `TERM` disables color on Unix but stays enabled on Windows (`2u8`), where
+/// Windows Terminal and PowerShell leave `TERM` unset by default.
+priv fn term_disables_color(term: Option<str>, target_os: u8) -> bool {
+    match term {
+        Option.Some(t) => t == "dumb",
+        Option.None => target_os != 2u8,
+    }
+}
+
+/// Whether a match is coloured under `--color=auto`, matching `rg --color=auto`: a pipe never
+/// colors (even with `CLICOLOR_FORCE`), while a TTY colors only when `NO_COLOR` is unset,
+/// `CLICOLOR` is not `0`, and `TERM` is not `dumb` (with unset `TERM` allowed on Windows).
+pub fn color_on(opts: Options) -> bool needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    match opts.color {
+        std.sys.ColorMode.Never => false,
+        std.sys.ColorMode.Always => {
+            let _ = std.sys.enable_vt_if_console(1i32)
+            true
+        },
+        std.sys.ColorMode.Auto => {
+            let no_color: bool = std.sys.Env.var("NO_COLOR") is .Some(_)
+            let clicolor_off: bool = match std.sys.Env.var("CLICOLOR") {
+                Option.Some(v) => v == "0",
+                Option.None => false,
+            }
+            let term_off: bool = term_disables_color(std.sys.Env.var("TERM"), std.os.target_os())
+            if !no_color && !clicolor_off && !term_off && std.sys.Stdio.is_tty(1) {
+                // Only touch the real Win32 console when stdout is one: `enable_vt_if_console`
+                // probes the actual handle, so piped and fake-`Stdio` tests stay deterministic.
+                std.sys.enable_vt_if_console(1i32)
+            } else {
+                false
+            }
+        },
+    }
+}
+
+/// Resolves stdout buffering: `--line-buffered` or an interactive TTY flushes immediately.
+pub fn sink_mode_for(opts: Options) -> SinkMode needs { std.sys.Stdio } {
+    match opts.buffer {
+        .Line => .LineFlush,
+        .Block => .Flush,
+        .Auto => if std.sys.Stdio.is_tty(1) { .LineFlush } else { .Flush },
+    }
+}
+
+/// Strips a leading `./` (or `.\\` on Windows) emitted by walking an implicit `.` root so output matches `rg`;
+/// raw bytes in, raw bytes out, never a lossy decode.
+pub fn display_path_bytes_for(path: [u8], strip_dot: bool, target_os: u8) -> std.bytes.Bytes {
+    if strip_dot && path.len >= 2 && path[0] == '.' && (path[1] == '/' || (target_os == 2u8 && path[1] == '\\')) {
+        path_bytes(path[2..path.len])
+    } else {
+        path_bytes(path)
+    }
+}
+
+pub fn display_path_bytes(path: [u8], strip_dot: bool) -> std.bytes.Bytes {
+    display_path_bytes_for(path, strip_dot, std.os.target_os())
+}
+
+/// Translates `bgrep`'s flags into `walk.Options`, flipping `--glob` entries into `excludes`.
+pub fn walk_opts(roots: Vec<str>, opts: Options, gitignore: walk.GitIgnorePolicy) -> walk.Options needs { std.sys.Fs, std.sys.Env } {
+    let wo: walk.Options = walk.Options.new(roots)
+    wo.hidden = opts.hidden
+    wo.no_ignore = opts.no_ignore
+    wo.gitignore = gitignore
+    wo.max_depth = opts.max_depth ?? 0
+    wo.enter_git = true
+    // A metadata sort orders files by a time only `stat` knows, so the walk itself stays unsorted.
+    wo.sorted = opts.is_sorted() && !opts.stop_on_match() && !opts.sorts_by_time()
+    // Each ignore source's switch travels with the walk: the walkers consult `ignore` when they
+    // load a directory's .ignore/.gitignore/.git/info/exclude rules.
+    wo.ignore = ignore_opts(opts)
+    if !opts.no_ignore && !opts.no_ignore_vcs && !opts.no_ignore_global {
+        wo.global_ignore = walk.resolve_global_ignore_env()
+    }
+    wo.excludes = walk_excludes(opts.globs)
+    wo
+}
+
+priv fn copy_glob(g: walk.Glob, negated: bool) -> walk.Glob {
+    walk.Glob { pattern: g.pattern.clone(), negated, dir_only: g.dir_only, anchored: g.anchored, case_insensitive: g.case_insensitive }
+}
+
+pub fn walk_excludes(globs: Vec<walk.Glob>) -> Vec<walk.Glob> {
+    let out: Vec<walk.Glob> = Vec.with_capacity(globs.len())
+    for g in globs {
+        if g.pattern.len == 0 { continue }
+        out.push(copy_glob(g, !g.negated))
+    }
+    out
+}
+
+/// A deep copy of a glob list: `Glob` owns its pattern text, so `Options` copies are explicit.
+priv fn clone_globs(globs: Vec<walk.Glob>) -> Vec<walk.Glob> {
+    let out: Vec<walk.Glob> = Vec.with_capacity(globs.len())
+    for g in globs {
+        out.push(copy_glob(g, g.negated))
+    }
+    out
+}
+
+@derive(Copy)
+pub struct Totals {
+    searches: u64 = 0,
+    matched_files: u64 = 0,
+    bytes: u64 = 0,
+    lines: u64 = 0,
+    matches: u64 = 0,
+    bytes_printed: u64 = 0,
+    elapsed_ns: u64 = 0,
+}
+
+pub fn Totals.add(mut t: Totals, other: Totals) {
+    t.searches += other.searches
+    t.matched_files += other.matched_files
+    t.bytes += other.bytes
+    t.lines += other.lines
+    t.matches += other.matches
+    t.bytes_printed += other.bytes_printed
+    t.elapsed_ns += other.elapsed_ns
+}
+
+/// Reads newline-separated patterns from `-f`/`--file` sources (`-` reads stdin once).
+priv fn load_pattern_files(mut opts: Options) -> bool needs { std.os.Libc } fails { Fault } {
+    let used_stdin: bool = false
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let use_raw: bool = opts.raw_pattern_files.len() == opts.pattern_files.len()
+    let count: u64 = if use_raw { opts.raw_pattern_files.len() } else { opts.pattern_files.len() }
+    for idx in 0..count {
+        let pf_os: std.path.OsPath = if use_raw { opts.raw_pattern_files[idx].clone() } else { std.path.OsPath.from_str(opts.pattern_files[idx]) }
+        let pf_shown: str = pf_os.display_safe()
+        raw.clear()
+        if pf_os.is_dash() {
+            used_stdin = true
+            let fd0: std.os.Fd = std.os.from_raw(0)
+            defer { let _raw: i32 = std.os.into_raw(move fd0); () }
+            let ok: bool = try {
+                loop { if raw.read_from_fd(fd0, 4096)? == 0 { break } }
+                true
+            } catch { std.os.Errno { code } => fail Fault.Usage { msg: fmt_errno_msg("<stdin>", code) } }
+            let _ = ok
+        } else {
+            let fd: std.os.Fd = try { std.os.open_bytes(pf_os.view_of(), std.os.O_RDONLY, 0)? } catch {
+                std.os.Errno { code } => fail Fault.Usage { msg: fmt_errno_msg(pf_shown, code) },
+            }
+            defer std.os.close_quiet(move fd)
+            let ok: bool = try {
+                loop { if raw.read_from_fd(fd, 4096)? == 0 { break } }
+                true
+            } catch { std.os.Errno { code } => fail Fault.Usage { msg: fmt_errno_msg(pf_shown, code) } }
+            let _ = ok
+        }
+        let v: [u8] = raw.view_of()
+        let shown: str = if pf_os.is_dash() { "<stdin>" } else { pf_shown }
+        let lo: u64 = 0
+        while lo < v.len {
+            let nl: u64 = std.bytes.find_byte(v, lo, v.len, NL)
+            let hi: u64 = nl
+            if hi > lo && v[hi - 1] == 13u8 { hi -= 1 }
+            let pat: str = try { std.text.from_utf8_slice(v[lo..hi])? } catch {
+                std.Malformed { .. } => fail Fault.Usage { msg: "bgrep: $shown: found invalid UTF-8 in pattern" },
+            }
+            opts.patterns.push(pat)
+            if nl >= v.len { break }
+            lo = nl + 1
+        }
+    }
+    if opts.patterns.len() > 0 { opts.query = opts.patterns[0].clone() }
+    opts.ignore_case = resolve_case(opts.case_mode, opts.patterns.view_of(), opts.fixed, opts.engine)
+    used_stdin
+}
+
+/// The output buffer's size: a typical `write(2)` and small enough to stay in cache.
+pub const OUT_CHUNK: u64 = std.io.STDOUT_BUFFER_BYTES
+
+/// Sends what the output buffer holds and empties it.
+pub fn flush(mut out: std.bytes.Bytes) needs { std.os.Libc } fails { std.os.Errno } {
+    if out.len() > 0 {
+        std.os.write_raw_all(1, out.view_of())?
+        out.clear()
+    }
+}
+
+/// Writes `data` through `sink`, bypassing the copy when `data` is already at least `OUT_CHUNK`.
+pub fn write_bytes(mut sink: std.bytes.Bytes, data: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    if data.len >= OUT_CHUNK {
+        flush(mut sink)?
+        std.os.write_raw_all(1, data)?
+    } else if data.len > 0 {
+        sink.push_bytes(data)
+        if sink.len() >= OUT_CHUNK { flush(mut sink)? }
+    }
+}
+
+pub fn record_hit(mut totals: Totals, h: FileHit) -> bool {
+    totals.searches += 1
+    totals.bytes += h.searched
+    totals.lines += h.matched_lines
+    totals.matches += h.matches
+    totals.bytes_printed += h.bytes_printed
+    totals.elapsed_ns += h.elapsed_ns
+    // `--files-without-match` inverts only what is printed: a file that held matches is still one
+    // that "contained matches", exactly what `rg --files-without-match --stats` counts.
+    if h.matched_lines > 0 { totals.matched_files += 1 }
+    h.matched
+}
+
+/// Mutable search status (`had_error` produces exit code `2` unless `quiet && matched`, matching `rg`).
+@derive(Copy)
+pub struct RunResult { matched: bool = false, had_error: bool = false, quiet: bool = false }
+
+pub fn exit_code_for(res: RunResult) -> u8 {
+    if res.quiet && res.matched { 0u8 } else if res.had_error { 2u8 } else if res.matched { 0u8 } else { 1u8 }
+}
+
+/// Counts one search unit's errno as an error and reports it like `rg`, unless it is `EPIPE`,
+/// which stops the whole run at once.
+priv fn note_unit_errno(shown: str, opts: Options, code: i32, mut status: RunResult) needs { std.sys.Stdio } fails { std.os.Errno } {
+    if code == std.os.EPIPE { fail std.os.Errno { code } }
+    status.had_error = true
+    if !opts.no_messages { std.sys.Stdio.eprintln(fmt_errno_msg(shown, code)) }
+}
+
+/// Records one search unit's hit; a unit that could not be searched matched nothing.
+priv fn admit_unit(hit: Option<FileHit>, mut totals: Totals) -> bool {
+    match hit { .None => false, .Some(h) => record_hit(mut totals, h) }
+}
+
+pub fn search_one_seq(
+    path: [u8], opts: Options, e: Engine, color: bool, origin: PathOrigin,
+    mut totals: Totals, mut status: RunResult, mut scratch: std.bytes.Bytes,
+    mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode,
+) -> bool needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Process } fails { std.os.Errno, NotFound } {
+    let hit: Option<FileHit> = try {
+        // `-z`: an explicit compressed file (or non-regular FIFO routed to `ZIP_ERR_NOT_REGULAR`)
+        // goes through `search_compressed_path`; plain regular files take `search_file`.
+        if opts.search_zip && zip_file_is_compressed(path) {
+            .Some(search_compressed_path(path, opts, e, color, file_shape(opts), mut sink, mut ctx, sink_mode)?)
+        } else {
+            .Some(search_file(path, opts, e, color, origin, mut scratch, mut sink, mut ctx, sink_mode)?)
+        }
+    } catch {
+        std.os.Errno { code } => { note_unit_errno(path_lossy(path), opts, code, mut status)?; .None },
+        _ => ?,
+    }
+    admit_unit(hit, mut totals)
+}
+
+priv fn run_stdin(
+    opts: Options, e: Engine, color: bool, mut totals: Totals, mut status: RunResult,
+    mut scratch: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode,
+) -> bool needs { std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Fs } fails { std.os.Errno, NotFound } {
+    let hit: Option<FileHit> = try {
+        .Some(search_stdin(opts, e, color, mut scratch, mut sink, mut ctx, sink_mode)?)
+    } catch {
+        std.os.Errno { code } => { note_unit_errno("<stdin>", opts, code, mut status)?; .None },
+        _ => ?,
+    }
+    admit_unit(hit, mut totals)
+}
+
+/// What a metadata-sorted run (`--sort modified|accessed|created`) found, for its exit code.
+@derive(Copy)
+pub struct TimeSortOutcome { matched: bool = false, had_error: bool = false }
+
+/// One path awaiting a metadata order: the path it prints and opens, where it came from, and the
+/// `(sec, nsec)` time it sorts by (split so neither part is ever multiplied and overflow-trapped).
+pub struct SortEntry { path: std.bytes.Bytes, origin: PathOrigin, when_sec: i64, when_nsec: i64 }
+
+/// `st_mtim`, `st_atim`, or `st_birthtim` of `st` as `(sec, nsec)`. A platform whose `stat`
+/// carries no birth time (Linux) orders `created` by `st_ctim`, the closest stamp it does carry.
+pub fn stat_time(st: std.sys.CStat, key: SortKey) -> (i64, i64) {
+    let n: std.sys.StatLayout = std.sys.stat_layout()
+    let at: u64 = match key {
+        .Accessed => n.atime_at,
+        .Created => {
+            // Darwin's `st_birthtimespec` starts at word `mtime_at + 4` (sec, then nsec at +5).
+            // Windows packs NTFS `ftCreationTime` into `ctime_at`; Linux falls back to `st_ctim`.
+            if std.os.macos() { n.mtime_at + 4 } else { n.ctime_at }
+        },
+        _ => n.mtime_at,
+    }
+    (st.words[at], st.words[at + 1])
+}
+
+/// Ascending `(sec, nsec)` order, then path, so equal times stay deterministic.
+pub fn time_entry_cmp(a: SortEntry, b: SortEntry) -> std.Ordering {
+    let by_sec: std.Ordering = a.when_sec.cmp(b.when_sec)
+    let by_time: std.Ordering = if by_sec is std.Ordering.Equal { a.when_nsec.cmp(b.when_nsec) } else { by_sec }
+    if by_time is std.Ordering.Equal { path_cmp(a.path.view_of(), b.path.view_of()) } else { by_time }
+}
+
+/// `stat(path)` following symlinks into `st`, by raw path bytes.
+priv fn stat_of(path: [u8], mut st: std.sys.CStat) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    st = stat_at_bytes(path, 0i32)?
+    true
+}
+
+/// Adds every file under `root` (a directory) to `entries`. The traversal is the live walker run
+/// in `--files` mode (NUL-separated into a buffer), so `-L`, `-d`, `--ignore-file`,
+/// `--no-ignore-parent`, globs, types and `--max-filesize` are exactly a search's filters — no
+/// second walk to drift. Each path is then `stat`ed for its time; a failed `stat` is an error.
+pub fn collect_time_entries(root: [u8], opts: Options, key: SortKey, mut entries: Vec<SortEntry>, mut had_error: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
+    let wopts: Options = copy_options(opts)
+    wopts.mode = Mode.Files
+    wopts.quiet = false
+    wopts.null_sep = true
+    wopts.path_separator = .None
+    wopts.sort_mode = SortMode.None
+    wopts.limit = .None
+    let engine: Engine = try { Engine.new(wopts)? } catch { regex.Refused { .. } => return }
+    let totals: Totals = Totals {}
+    let sink: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ctx: Ctx = Ctx.new(0, 0)
+    let prefix_mode: RootPrefix = if opts.implicit_root { RootPrefix.StripDot } else { RootPrefix.Keep }
+    // The walk behind a time sort takes the same `walk.Options` a search does, so `-g '!sub/'`, the
+    // global ignore file, `-d`, hidden, types and `--max-filesize` filter the sorted run too.
+    let wo: walk.Options = walk_opts([path_lossy(root)], opts, gitignore_policy(opts))
+    let res: ParDirOutcome = try {
+        par_search_dir(root, prefix_mode, wo.global_ignore, wo.excludes.view_of(), wopts, engine, false, 1u64, SinkMode.Buffer, mut totals, mut sink, mut ctx)?
+    } catch {
+        std.os.Errno { .. } => { had_error = true; return },
+    }
+    if res.had_error { had_error = true }
+    let data: [u8] = sink.view_of()
+    let at: u64 = 0
+    while at < data.len {
+        let end: u64 = std.bytes.find_byte(data, at, data.len, 0u8)
+        if end > at {
+            let p: std.bytes.Bytes = path_bytes(data[at..end])
+            let st: std.sys.CStat = std.sys.zero_stat()
+            let here: bool = try { stat_of(p.view_of(), mut st)?; true } catch {
+                std.os.Errno { code } => {
+                    had_error = true
+                    if !opts.no_messages { std.sys.Stdio.eprintln(fmt_errno_msg(p.view_of(), code)) }
+                    false
+                },
+            }
+            if here {
+                let (sec, nsec): (i64, i64) = stat_time(st, key)
+                entries.push(SortEntry { path: move p, origin: PathOrigin.Walked, when_sec: sec, when_nsec: nsec })
+            }
+        }
+        if end >= data.len { break }
+        at = end + 1
+    }
+}
+
+/// The `--sort modified|accessed|created` order: every path is collected first (a file's time is
+/// only known after `stat`), sorted by that time and then by path so equal times stay
+/// deterministic, and searched in that order — the one-thread file order a time sort implies.
+pub fn search_time_sorted(
+    opts: Options, e: Engine, color: bool, mut totals: Totals, mut sink: std.bytes.Bytes,
+    mut ctx: Ctx, sink_mode: SinkMode, mut status: RunResult,
+) -> TimeSortOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Process, walk.DarwinBulkSys } fails { std.os.Errno, NotFound } {
+    let key: SortKey = opts.sort_mode.key()
+    let entries: Vec<SortEntry> = []
+    let out: TimeSortOutcome = TimeSortOutcome {}
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let stdin_roots: u64 = 0
+    for ri in 0..opts.roots.len() {
+        let root: std.bytes.Bytes = opts.roots[ri].clone()
+        if std.bytes.eq(root.view_of(), b"-") {
+            stdin_roots += 1
+            continue
+        }
+        let st: std.sys.CStat = std.sys.zero_stat()
+        let here: bool = try { stat_of(root.view_of(), mut st)?; true } catch {
+            std.os.Errno { code } => {
+                out.had_error = true
+                if !opts.no_messages { std.sys.Stdio.eprintln(fmt_errno_msg(root.view_of(), code)) }
+                false
+            },
+        }
+        if !here { continue }
+        if (std.sys.stat_mode(st) & 0xF000u16) == 0x4000u16 {
+            collect_time_entries(root.view_of(), opts, key, mut entries, mut out.had_error)
+        } else {
+            let (sec, nsec): (i64, i64) = stat_time(st, key)
+            entries.push(SortEntry {
+                path: display_path_bytes(root.view_of(), opts.implicit_root), origin: PathOrigin.Explicit,
+                when_sec: sec, when_nsec: nsec,
+            })
+        }
+    }
+    entries.sort_by(|a: SortEntry, b: SortEntry| -> std.Ordering { time_entry_cmp(a, b) })
+    if opts.sort_mode.reverse() { entries.reverse() }
+    if stdin_roots > 0 {
+        if run_stdin(opts, e, color, mut totals, mut status, mut scratch, mut sink, mut ctx, sink_mode)? {
+            out.matched = true
+        }
+    }
+    for i in 0..entries.len() {
+        if opts.stop_on_match() && out.matched { break }
+        let ent: SortEntry = entries[i]
+        if opts.mode is Mode.Files {
+            if !opts.quiet { push_path(mut sink, ent.path.view_of(), opts, color) }
+            out.matched = true
+        } else if search_one_seq(ent.path.view_of(), opts, e, color, ent.origin, mut totals, mut status, mut scratch, mut sink, mut ctx, sink_mode)? {
+            out.matched = true
+        }
+        if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+    }
+    if opts.implicit_root && !(opts.mode is Mode.Files) && totals.searches == 0 {
+        out.had_error = true
+        if !opts.no_messages {
+            std.sys.Stdio.eprintln("bgrep: No files were searched, which means bgrep probably applied a filter you didn't expect.
+Try running with --no-ignore or --hidden.")
+        }
+    }
+    if status.had_error { out.had_error = true }
+    out
+}
+
+priv fn run_with_args(argv: [str], raw_words: Vec<std.bytes.Bytes>) -> RunResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Process, walk.DarwinBulkSys, std.sys.Clock } fails { Fault, std.sys.IoError, Malformed, std.os.Errno, regex.Refused, NotFound } {
+    if raw_words.len() > 0 {
+        return run_with_raw_args(raw_words)?
+    }
+    run_with_raw_args(roots_from_text(argv))?
+}
+
+priv fn run_with_raw_args(raw_words: Vec<std.bytes.Bytes>) -> RunResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Process, walk.DarwinBulkSys, std.sys.Clock } fails { Fault, std.sys.IoError, Malformed, std.os.Errno, regex.Refused, NotFound } {
+    check_argv_utf8_cli(raw_words.view_of(), std.os.target_os())?
+    let eff_argv: Vec<std.bytes.Bytes> = expand_config_argv_bytes(raw_words.view_of())
+    let opts: Options = parse_argv_bytes(eff_argv.view_of())?
+    let used_stdin_patterns: bool = if opts.pattern_files.len() > 0 { load_pattern_files(mut opts)? } else { false }
+    if !(opts.mode is .Files) && (budget_spent(opts.limit) || (opts.patterns.len() == 0 && opts.pattern_files.len() > 0 && !opts.invert)) {
+        return RunResult { matched: false, had_error: false, quiet: opts.quiet }
+    }
+    let run_start_ns: u64 = if opts.json || opts.stats { std.perf.now_ns() } else { 0 }
+    let e: Engine = Engine.new(opts)?
+    normalize_multiline(mut opts)
+    let color: bool = color_on(opts)
+    let sink_mode: SinkMode = sink_mode_for(opts)
+    let stdout_tty: bool = std.sys.Stdio.is_tty(1)
+    let workers: u64 = par_threads(opts.threads)
+    let totals: Totals = Totals {}
+    let status: RunResult = RunResult { quiet: opts.quiet }
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sink: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ctx: Ctx = Ctx.new(opts.before, opts.after)
+
+    let implicit_stdin: bool = opts.implicit_root && !used_stdin_patterns && !(opts.mode is .Files) && stdin_is_readable()
+    let sole_stdin: bool = implicit_stdin || (opts.roots.len() == 1 && std.bytes.eq(opts.roots[0].view_of(), b"-") && !(opts.mode is .Files))
+    apply_output_defaults(mut opts, OutputEnv { stdout_tty, single_file: sole_stdin || is_single_file_root(opts), sole_stdin })
+    opts.walk_mmap = std.os.linux() && !(opts.mmap is MmapMode.Never)
+    opts.mmap = mmap_for_run(opts, std.os.target_os())
+
+    let (frag_opt, frag_map) = if !sole_stdin { open_fragments(opts, e) } else { (Option<FragmentCache>.None, std.ReadMap.empty()) }
+    defer { let _ = try std.ReadMap.close(move frag_map); () }
+    opts.fragments = frag_opt
+    let frag_bytes: [u8] = std.ReadMap.view_of(frag_map)
+    if sole_stdin {
+        if run_stdin(opts, e, color, mut totals, mut status, mut scratch, mut sink, mut ctx, sink_mode)? {
+            status.matched = true
+        }
+    } else if opts.sorts_by_time() {
+        let tsort: TimeSortOutcome = search_time_sorted(opts, e, color, mut totals, mut sink, mut ctx, sink_mode, mut status)?
+        if tsort.had_error { status.had_error = true }
+        if tsort.matched { status.matched = true }
+    } else if can_par_explicit_roots(opts, color, workers, sink_mode) {
+        let all_roots: [std.bytes.Bytes] = opts.roots.view_of()
+        let w_opts: Options = make_explicit_worker_opts(opts)
+        let run_lo: u64 = 0u64
+        while run_lo < all_roots.len {
+            if std.bytes.eq(all_roots[run_lo].view_of(), b"-") {
+                if run_stdin(opts, e, color, mut totals, mut status, mut scratch, mut sink, mut ctx, sink_mode)? { status.matched = true }
+                if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+                run_lo += 1u64
+                continue
+            }
+            let run_hi: u64 = run_lo + 1u64
+            while run_hi < all_roots.len && !std.bytes.eq(all_roots[run_hi].view_of(), b"-") { run_hi += 1u64 }
+            let slice: [std.bytes.Bytes] = all_roots[run_lo..run_hi]
+            let (dir_idxs, serial_idxs) = par_search_explicit_roots(slice, w_opts, e, color, workers, sink_mode, mut totals, mut status, mut sink)?
+            drain_explicit_deferred(slice, dir_idxs.view_of(), serial_idxs.view_of(), opts, e, color, workers, sink_mode, mut totals, mut status, mut scratch, mut sink, mut ctx)?
+            run_lo = run_hi
+        }
+    } else {
+        let strip_dot: bool = opts.implicit_root
+        let prefix_mode: RootPrefix = if strip_dot { .StripDot } else { .Keep }
+        let pending_dirs: Vec<std.bytes.Bytes> = []
+        for ri in 0..opts.roots.len() {
+            let root: std.bytes.Bytes = opts.roots[ri].clone()
+            if std.bytes.eq(root.view_of(), b"-") && !(opts.mode is .Files) {
+                if pending_dirs.len() > 0 {
+                    let dir_out: ParDirOutcome = par_search_dirs_unsorted(pending_dirs.view_of(), prefix_mode, opts, e, color, workers, sink_mode, mut totals, mut sink, mut ctx)?
+                    pending_dirs.clear()
+                    if dir_out.had_error { status.had_error = true }
+                    if dir_out.matched { status.matched = true; if opts.stop_on_match() { break } }
+                }
+                if run_stdin(opts, e, color, mut totals, mut status, mut scratch, mut sink, mut ctx, sink_mode)? {
+                    status.matched = true
+                    if opts.stop_on_match() { break }
+                }
+                if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+                continue
+            }
+            let root_mode: u16 = try { stat_root_mode(root.view_of())? } catch {
+                std.os.Errno { code } => {
+                    status.had_error = true
+                    if !opts.no_messages { std.sys.Stdio.eprintln(fmt_errno_msg(root.view_of(), code)) }
+                    continue
+                },
+            }
+            let root_kind: u16 = root_mode & 0xF000u16
+            if root_kind == 0x4000u16 {
+                if !opts.is_sorted() && workers > 1 && opts.roots.len() > 1 {
+                    pending_dirs.push(root.clone())
+                } else {
+                    let wo: walk.Options = walk_opts([path_lossy(root.view_of())], opts, gitignore_policy(opts))
+                    let dir_out: ParDirOutcome = par_search_dir_cached(
+                        root.view_of(), prefix_mode, wo.global_ignore, wo.excludes.view_of(),
+                        opts, e, color, workers, sink_mode, frag_bytes, mut totals, mut sink, mut ctx,
+                    )?
+                    if dir_out.had_error { status.had_error = true }
+                    if dir_out.matched { status.matched = true; if opts.stop_on_match() { break } }
+                }
+            } else {
+                if pending_dirs.len() > 0 {
+                    let dir_out: ParDirOutcome = par_search_dirs_unsorted(pending_dirs.view_of(), prefix_mode, opts, e, color, workers, sink_mode, mut totals, mut sink, mut ctx)?
+                    pending_dirs.clear()
+                    if dir_out.had_error { status.had_error = true }
+                    if dir_out.matched { status.matched = true; if opts.stop_on_match() { break } }
+                }
+                if opts.mode is .Files {
+                    // An explicit operand is printed whatever its kind: `rg --files /dev/null`
+                    // answers `/dev/null` (a FIFO or device named on the command line is the
+                    // caller's choice, not a filter to apply).
+                    let shown: std.bytes.Bytes = display_path_bytes(root.view_of(), strip_dot)
+                    if !opts.quiet { push_path(mut sink, shown.view_of(), opts, color) }
+                    status.matched = true
+                    if opts.stop_on_match() { break }
+                    if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+                } else {
+                    let shown: std.bytes.Bytes = display_path_bytes(root.view_of(), strip_dot)
+                    if search_one_seq(shown.view_of(), opts, e, color, .Explicit, mut totals, mut status, mut scratch, mut sink, mut ctx, sink_mode)? {
+                        status.matched = true
+                        if opts.stop_on_match() { break }
+                    }
+                    if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+                }
+            }
+        }
+        if pending_dirs.len() > 0 && !(opts.stop_on_match() && status.matched) {
+            let dir_out: ParDirOutcome = par_search_dirs_unsorted(pending_dirs.view_of(), prefix_mode, opts, e, color, workers, sink_mode, mut totals, mut sink, mut ctx)?
+            if dir_out.had_error { status.had_error = true }
+            if dir_out.matched { status.matched = true }
+        }
+        if opts.implicit_root && !(opts.mode is .Files) && totals.searches == 0 {
+            status.had_error = true
+            if !opts.no_messages {
+                std.sys.Stdio.eprintln("bgrep: No files were searched, which means bgrep probably applied a filter you didn't expect.
+Try running with --no-ignore or --hidden.")
+            }
+        }
+    }
+    push_run_summary(mut sink, opts, totals, elapsed_since(run_start_ns))
+    flush(mut sink)?
+    status
+}
+
+/// Emits the trailing `--json` summary record or the human `--stats` block. `rg --files --stats`
+/// lists files only (nothing was searched), so that pair prints no totals at all.
+pub fn push_run_summary(mut sink: std.bytes.Bytes, opts: Options, totals: Totals, total_ns: u64) {
+    if opts.json {
+        sink.push_str("{\"data\":{\"elapsed_total\":")
+        push_json_duration(mut sink, total_ns, true)
+        sink.push_str(",\"stats\":{\"bytes_printed\":")
+        sink.push_u64(totals.bytes_printed)
+        sink.push_str(",\"bytes_searched\":")
+        sink.push_u64(totals.bytes)
+        sink.push_str(",\"elapsed\":")
+        push_json_duration(mut sink, totals.elapsed_ns, true)
+        sink.push_str(",\"matched_lines\":")
+        sink.push_u64(totals.lines)
+        sink.push_str(",\"matches\":")
+        sink.push_u64(totals.matches)
+        sink.push_str(",\"searches\":")
+        sink.push_u64(totals.searches)
+        sink.push_str(",\"searches_with_match\":")
+        sink.push_u64(totals.matched_files)
+        sink.push_str("}},\"type\":\"summary\"}\n")
+    } else if opts.stats && !(opts.mode is Mode.Files) {
+        push_human_stats(mut sink, totals, total_ns)
+    }
+}
+
+/// `main`'s exit: a final status, or a broken stdout pipe whose `SIGPIPE` reraise and fallback
+/// diagnostic happen after the guard is consumed.
+@derive(Copy)
+priv enum MainExit { Code { code: u8 }, BrokenPipe }
+
+priv fn write_info_line(text: str) -> MainExit needs { std.sys.Stdio, std.os.Libc } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len + 1)
+    out.push_str(text)
+    out.push_byte(NL)
+    try { flush(mut out)?; MainExit.Code { code: 0u8 } } catch {
+        std.os.Errno { code } => if code == std.os.EPIPE {
+            MainExit.BrokenPipe
+        } else {
+            MainExit.Code { code: errno_exit(code) }
+        },
+    }
+}
+
+/// The status a failed syscall becomes. An I/O error is the documented `2` (the README says
+/// "2 on usage, regex, or I/O error"); under inherited `SIG_IGN`, `EPIPE` lands here as well.
+pub fn errno_exit(code: i32) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bgrep: ${(std.os.Errno { code }).message()}")
+    2u8
+}
+
+pub fn regex_error(from: u64, to: u64, why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bgrep: regex: $why (bytes $from..$to)")
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let guard: Option<std.sys.SigpipeGuard> = try {
+            .Some(std.sys.ignore_sigpipe_scoped()?)
+        } catch {
+            std.os.Errno { .. } => .None,
+        }
+        let raw_args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+        let outcome: MainExit = try {
+            MainExit.Code { code: exit_code_for(run_with_raw_args(raw_args)?) }
+        } catch {
+            Fault.Help => write_info_line(help_text()),
+            Fault.Version => write_info_line(VERSION_TEXT),
+            Fault.TypeList => {
+                let eff_argv: Vec<std.bytes.Bytes> = expand_config_argv_bytes(raw_args.view_of())
+                write_info_line(format_type_list_for_argv_bytes(eff_argv.view_of()))
+            },
+            Fault.Usage { msg } => { std.sys.Stdio.eprintln(msg); MainExit.Code { code: 2u8 } },
+            regex.Refused { from, to, why } => MainExit.Code { code: regex_error(from, to, why) },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bgrep: $path: $kind"); MainExit.Code { code: 2u8 } },
+            Malformed { .. } => { std.sys.Stdio.eprintln("bgrep: a .gitignore is not UTF-8"); MainExit.Code { code: 2u8 } },
+            std.os.Errno { code } => if code == std.os.EPIPE {
+                MainExit.BrokenPipe
+            } else {
+                MainExit.Code { code: errno_exit(code) }
+            },
+            NotFound { .. } => { std.sys.Stdio.eprintln("bgrep: internal: an empty context window"); MainExit.Code { code: 2u8 } },
+        }
+        match move guard {
+            .Some(g) => if outcome is .BrokenPipe {
+                g.reraise()
+            } else {
+                g.restore()
+            },
+            .None => (),
+        }
+        match outcome {
+            .BrokenPipe => errno_exit(std.os.EPIPE),
+            .Code { code } => code,
+        }
+    }
+}

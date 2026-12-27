@@ -1,0 +1,549 @@
+namespace blood.check;
+
+pub fn callback_param_type(env: Env, mut s: State, p: blood.SigParam) -> blood.TyId fails { blood.Unsupported } {
+    let at = blood.Site.Whole
+    let own = blood.SlotPath { slots: [] }
+    match pat_node(env.own.types, p.ty, at)? {
+        blood.TyNode.Closure { params, ret, forwards_fails } => {
+            if !(p.binder is blood.Binder.View) { fail gap(at, blood.Feature.Closure) }
+            let ps: Vec<blood.SigParam> = []
+            for param in params {
+                let t = import_ty(env, mut s, env.own.types, own, below(p.ty, param.ty, at)?, at)?
+                ps.push(blood.SigParam { binder: param.binder, ty: t })
+            }
+            let result = import_ty(env, mut s, env.own.types, own, below(p.ty, ret, at)?, at)?
+            ty(mut s, blood.TyNode.Closure { params: ps, ret: result, forwards_fails }, at)?
+        }
+        _ => import_ty(env, mut s, env.own.types, own, p.ty, at)?
+    }
+}
+
+/// Layer state precedes the explicit formals in canonical source locals, but
+/// follows them in the CFG. Only the explicit formals can be callbacks.
+pub fn callback_formal(name: str, captures: u64, params: u64) -> Option<u64> {
+    let end = captures + params
+    let level = blood.codec.expr_level(name, captures, end)
+    if level < end { .Some(level - captures) } else { .None }
+}
+
+pub fn callback_invoke(env: Env, mut s: State, r: Request, name: str, args: Vec<std.meta.CallArg>) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(r.expr)
+    if in_const_or_refined(env) {
+        fail reject(at, blood.Code.InvalidConstExpression, [])
+    }
+    let params: Vec<blood.SigParam> = match env.own.node {
+        blood.SigNode.Fn { params } | blood.SigNode.Test { params } => params
+        _ => fail gap(at, blood.Feature.Closure)
+    }
+    let count = s.param_count.to_u64()
+    if count < params.len() { fail missing(at, blood.Construct.Malformed) }
+    // A name the body bound (a pattern or a rebinding) names its CFG local
+    // directly; otherwise read the canonical level past any layer state.
+    let n_scope = r.scope.len()
+    let scoped: Option<u64> = for k in 0..n_scope {
+        let b = r.scope[n_scope - 1 - k]
+        if b.name == name { break Option.Some(b.local.to_u64()) }
+    } else { Option<u64>.None }
+    let i = match scoped {
+        Option.Some(value) => value
+        Option.None => callback_formal(name, count - params.len(), params.len()) ?? fail gap(at, blood.Feature.Closure)
+    }
+    let is_param = i < params.len()
+    if i >= s.b.g.locals.rows.len() { fail missing(at, blood.Construct.Malformed) }
+    if v_isolated_outer_local(s, i.to_u32()) {
+        fail reject(at, blood.Code.SecondClassClosure, [blood.DiagArg.Word { text: "cannot call an outer callback from inside `std.tasks.fiber_spawn`: the spawned fiber cannot capture or call ambient-service callbacks because it may outlive enclosing `provide` scopes" }])
+    }
+    let (sig, formals, ret, forwards_fails): (blood.Sig, Vec<blood.SigParam>, blood.TyId, bool) = if is_param {
+        let (fs, fwd): (Vec<blood.SigParam>, bool) = match pat_node(env.own.types, params[i].ty, at)? {
+            blood.TyNode.Closure { params: formals, forwards_fails } => (formals, forwards_fails)
+            blood.TyNode.Fn { params: formals, .. } => (formals, false)
+            _ => fail gap(at, blood.Feature.Closure)
+        }
+        if fwd && r.ctx.mode is FailureMode.Plain { fail reject(at, blood.Code.UnhandledFailure, [blood.DiagArg.Word { text: "this callback forwards its caller's failures, so a bare call lets them escape here: handle them inside `try ... catch`, or pass a callback whose failures are its own" }]) }
+        let got = known_local_ty(mut s, i.to_u32(), at)?
+        let rty: blood.TyId = match pat_node(s.b.g.types, got, at)? {
+            blood.TyNode.Closure { ret } | blood.TyNode.Fn { ret } => ret
+            _ => fail missing(at, blood.Construct.Malformed)
+        }
+        (env.own.clone(), fs, rty, fwd)
+    } else {
+        let got = known_local_ty(mut s, i.to_u32(), at)?
+        let rty = match pat_node(s.b.g.types, got, at)? {
+            .Fn { ret, .. } => ret
+            .Closure => fail gap(at, .Closure)
+            _ => fail reject(
+                at,
+                .TypeMismatch,
+                [
+                    .Word { text: "expected a callable `fn` value" },
+                    scalar_arg(s.b.g.types, got),
+                ],
+            )
+        }
+        let tree = blood.detach_ty(s.b.g.types, got)
+        let blood.TyNode.Fn { params: fs, .. } = pat_node(tree.types, tree.root, at)? else { fail missing(at, blood.Construct.Malformed) }
+        (blood.Sig { types: tree.types, ..env.own.clone() }, fs, rty, false)
+    }
+    let inf: Infer = Infer { binds: [], self_ty: Option.None, self_mode: MatchSelf.Closed }
+    for j in 0..env.own.generics.len() {
+        let rigid = ty(mut s, blood.TyNode.Param { index: j.to_u32() }, at)?
+        inf.binds.push(Bind.Fixed { ty: rigid })
+    }
+    let lid: blood.LocalId = blood.Ordinal.of(i)
+    let call_local: u32 = if !is_param && (s.b.names_place(lid) || s.b.names_element(lid) || args.len() > 0) {
+        // Materialize aliased bindings (`for f in mut xs`) and non-parameter stored `fn` locals
+        // called with arguments into a fresh local before evaluating arguments so
+        // `f({ f = sub1; 5u64 })` and `f(swap(mut f))` invoke the pre-argument callable.
+        let fn_ty = known_local_ty(mut s, i.to_u32(), at)?
+        let tmp = new_view_local(mut s, fn_ty)
+        let src = v_local_use(mut s, i.to_u32(), [], fn_ty, r.expr)
+        if !v_bind(env, mut s, tmp, src)? {
+            return v_dead(mut s, ret, r.expr)
+        }
+        tmp
+    } else {
+        i.to_u32()
+    }
+    let callee = blood.Callee.Local { local: call_local }
+    let t = Target { callee, path: blood.SlotPath { slots: [] }, sig }
+    let checked = check_call_args_defaults(env, mut s, r, t, formals, mut inf, args, Option.None, t.path, t.sig, [])?
+    let raised = EffectRow.wire(EffectRow.with_callback([], forwards_fails))
+    let start = s.b.g.ops.rows.len()
+    let n = v_call(env, mut s, callee, checked, raised, [], [], ret, r.expr)?
+    if is_param { callback_block_call(env, mut s, i.to_u32(), start)? }
+    n
+}
+
+/// Records the call of block formal `local` written from op `start` on, with its exits: the chain
+/// out of this graph's scopes a block's own exit leaves by. Expansion reads it when it splices a
+/// block literal there.
+priv fn callback_block_call(env: Env, mut s: State, local: u32, start: u64) fails { blood.Unsupported } {
+    let found: Option<blood.cfg.OpId> = for i in start..s.b.g.ops.rows.len() {
+        if s.b.g.ops.rows[i] is blood.cfg.Op.Call { callee: blood.Callee.Local { local: l }, .. } && l == local { break Option.Some(blood.Ordinal.of(i)) }
+    } else { Option<blood.cfg.OpId>.None }
+    let Option.Some(op) = found else { return }
+    // No loop step: a block's `break`/`continue` names only a loop written inside the block.
+    s.b.block_call(op, Option.Some(0), Option.None)?
+}
+
+priv fn callback_local(env: Env, s: State, r: Request, e: std.meta.Expr) -> Option<u32> fails { blood.Rejected } {
+    let id: Option<u32> = if e.id >= env.d.exprs.len() { Option.None } else { match env.d.exprs[e.id] {
+        std.meta.ExprNode.Param { index } => if index < s.param_count { Option.Some(index) } else { Option.None }
+        std.meta.ExprNode.Local { name } => Option.Some(local(r.scope, name, site(e))?)
+        _ => Option.None
+    } }
+    match id {
+        Option.Some(value) => if value.to_u64() < s.b.g.locals.rows.len() && closed_local_ty(s, value) is Option.Some(lt) && s.b.g.types.nodes[blood.Ordinal.index(lt)] is blood.TyNode.Closure { Option.Some(value) } else { Option.None }
+        Option.None => Option.None
+    }
+}
+
+pub fn callback_pass(env: Env, s: State, r: Request, p: blood.SigParam, arg: std.meta.CallArg) -> bool fails { blood.Rejected } {
+    p.binder is blood.Binder.View && callback_local(env, s, r, arg.value)? is Option.Some
+}
+
+pub fn callback_pass_arg(env: Env, mut s: State, r: Request, t: Target, mut inf: Infer, p: blood.SigParam, arg: std.meta.CallArg) -> CArg fails { blood.Rejected, blood.Unsupported } {
+    let e = arg.value
+    visit_expr(mut s, e)?
+    let id = callback_local(env, s, r, e)? ?? fail missing(site(e), blood.Construct.Malformed)
+    if !(call_access(arg.convention) is blood.Binder.View) { fail reject(site(e), blood.Code.ConventionMismatch, [blood.DiagArg.Word { text: "pass this argument by view: the closure reads it and never keeps it" }]) }
+    if pat_node(t.sig.types, p.ty, site(e))? is blood.TyNode.View | blood.TyNode.Mut | blood.TyNode.Slice | blood.TyNode.Array | blood.TyNode.Buf {
+        fail reject(site(e), blood.Code.SecondClassClosure, [])
+    }
+    if call_closure_is_fiber_spawn(env, t) && !call_closure_in_det_fork(env) {
+        fail reject(site(e), blood.Code.SecondClassClosure, [blood.DiagArg.Word { text: "cannot pass a closure parameter into `std.tasks.fiber_spawn`: the spawned fiber cannot capture or call ambient-service callbacks because it may outlive enclosing `provide` scopes" }])
+    }
+    if v_isolated_outer_local(s, id) {
+        fail reject(site(e), blood.Code.SecondClassClosure, [blood.DiagArg.Word { text: "cannot forward an outer callback from inside `std.tasks.fiber_spawn`: the spawned fiber cannot capture or call ambient-service callbacks because it may outlive enclosing `provide` scopes" }])
+    }
+    let lt = known_local_ty(mut s, id, site(e))?
+    let formal_fwd = call_formal_wants_adapter(t, p.ty, false)
+    let (l_params, l_ret, l_fwd): (Vec<blood.SigParam>, blood.TyId, bool) = match pat_node(s.b.g.types, lt, site(e))? {
+        blood.TyNode.Closure { params, ret, forwards_fails } => (params, ret, forwards_fails)
+        _ => fail missing(site(e), blood.Construct.Malformed)
+    }
+    if formal_fwd && !l_fwd {
+        let lifted_ty = ty(mut s, blood.TyNode.Closure { params: l_params.clone(), ret: l_ret, forwards_fails: true }, site(e))?
+        infer_bind_rel(env, mut s, mut inf, t.sig, t.path, p.ty, lifted_ty,
+            InferBindPolicy { rel: Rel.Read, origin: ExpectOrigin.Branch { site: site(e) } })?
+        let wrapped = callback_wrap_local(env, mut s, id, l_params, l_ret, false, blood.cfg.CallbackAdapter.Infallible, e)?
+        return CArg { value: wrapped, access: blood.Binder.View }
+    }
+    infer_bind_rel(env, mut s, mut inf, t.sig, t.path, p.ty, lt,
+        InferBindPolicy { rel: Rel.Read, origin: ExpectOrigin.Branch { site: site(e) } })?
+    if formal_fwd && l_fwd {
+        if s.in_errdefer {
+            let wrapped = callback_wrap_local(env, mut s, id, l_params, l_ret, true, blood.cfg.CallbackAdapter.SuppressPublish, e)?
+            return CArg { value: wrapped, access: blood.Binder.View }
+        }
+        if callback_enclosing_adapted(s) {
+            let wrapped = callback_wrap_local(env, mut s, id, l_params, l_ret, true, blood.cfg.CallbackAdapter.Forwarding, e)?
+            return CArg { value: wrapped, access: blood.Binder.View }
+        }
+    }
+    let n = v_local_use(mut s, id, [], lt, e)
+    CArg { value: n, access: blood.Binder.View }
+}
+
+/// Whether an enclosing closure within the current lifted frame carries a forwarding adapter.
+priv fn callback_enclosing_adapted(s: State) -> bool {
+    let cur = s.cur.to_u64()
+    while cur != 0 && cur < s.bodies.len() {
+        if !(s.bodies[cur].adapter is blood.cfg.CallbackAdapter.None) { return true }
+        if s.bodies[cur].kind is BodyKind.Lifted { return false }
+        cur = s.bodies[cur].parent.to_u64()
+    }
+    false
+}
+
+/// Whether a non-plain, non-foreign call formal expects the unified forwarding closure ABI.
+priv fn call_formal_wants_adapter(t: Target, formal: blood.TyId, plain: bool) -> bool {
+    !plain && !(t.sig.node is blood.SigNode.Service { foreign: true, .. }) && call_formal_forwards(t.sig, formal)
+}
+
+/// Synthesize a lifted stack adapter closure forwarding all arguments to closure local `local_id`
+/// under `adapter` (`.Infallible` for a non-forwarding local at a forwarding formal, or
+/// `.SuppressPublish` for a forwarding local inside an unwinding `errdefer`).
+priv fn callback_wrap_local(env: Env, mut s: State, local_id: u32, l_params: Vec<blood.SigParam>, l_ret: blood.TyId, l_fwd: bool, adapter: blood.cfg.CallbackAdapter, e: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(e)
+    let first = s.b.g.locals.rows.len()
+    let locals: Vec<u32> = Vec.with_capacity(l_params.len())
+    let signature: Vec<blood.SigParam> = Vec.with_capacity(l_params.len())
+    for lp in l_params {
+        locals.push(new_local(mut s, lp.ty, lp.binder))
+        signature.push(lp)
+    }
+    let callable = ty(mut s, blood.TyNode.Closure { params: signature.clone(), ret: l_ret, forwards_fails: l_fwd }, at)?
+    let body_id = v_open_body(mut s, l_ret, first, locals, callable, BodyKind.Lifted, BodyAmbient.Scoped, e)?
+    s.bodies[body_id.to_u64()].adapter = adapter
+    let args: Vec<CArg> = Vec.with_capacity(locals.len())
+    for i in 0..locals.len() {
+        args.push(v_carg(s, v_local_use(mut s, locals[i], [], signature[i].ty, e), signature[i].binder))
+    }
+    let raised: Vec<blood.SlotPath> = if l_fwd { [blood.SlotPath { slots: [], forwarded: true }] } else { [] }
+    let body = v_call(env, mut s, blood.Callee.Local { local: local_id }, args, raised, [], [], l_ret, e)?
+    v_end_body(env, mut s, body_id, body, l_ret, e)?
+}
+
+/// One caller-owned stack `Option<Ei>` slot holding a concrete failure escaping a non-inline
+/// forwarding callback actual (captured `ByPlace(Inout)` and inspected on `CallbackFailed`).
+pub struct CallbackFailSlot {
+    error: blood.SlotPath
+    local: u32
+    err_ty: blood.TyId
+    opt_ty: blood.TyId
+}
+
+/// Concrete-failing slot metadata attached to a callback actual value node on `State.cb_fail_slots`.
+pub struct CallbackFailEntry {
+    val: u32
+    slots: Vec<CallbackFailSlot>
+    has_opaque: bool
+}
+
+priv fn callback_ty_forwards(s: State, t: blood.TyId) -> bool {
+    let k = blood.Ordinal.index(t)
+    k < s.b.g.types.nodes.len() && s.b.g.types.nodes[k] is blood.TyNode.Closure { forwards_fails: true }
+}
+
+/// Resolve and authenticate `std.Option<T> { None, Some { value: T } }` in `env.sigs.slot`.
+priv fn callback_option_slot(env: Env, at: blood.Site) -> blood.SlotPath fails { blood.Rejected, blood.Unsupported } {
+    let option = blood.SlotPath { slots: [std_option_slot(env, at)?] }
+    let row = row_of(env, option, at)?
+    let sig = env.sigs.sig_view(row)
+    let bad = "std.Option must be `enum Option<T> { None, Some { value: T } }` for fallible callbacks"
+    if sig.generics.len() != 1 { fail reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: bad }]) }
+    let blood.SigNode.Enum { variants, ownership, .. } = sig.node else { fail reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: bad }]) }
+    if variants.len() != 2 || variants[0].fields.len() != 0 || variants[1].fields.len() != 1 {
+        fail reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: bad }])
+    }
+    if !(pat_node(sig.types, variants[1].fields[0].ty, at)? is blood.TyNode.Param { index: 0 }) {
+        fail reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: bad }])
+    }
+    shaped_open_guard(env, option, variants, ownership.is_linear(), at, "a fallible callback", "opens and builds")?
+    option
+}
+
+/// Partition `paths` into distinct concrete errors ordered canonically by `NominalOrigin` plus
+/// whether an opaque forwarded callback marker was present.
+priv fn callback_collect_concrete(env: Env, paths: Vec<blood.SlotPath>, at: blood.Site) -> (Vec<blood.SlotPath>, bool) fails { blood.Unsupported } {
+    let concrete: Vec<blood.SlotPath> = []
+    let has_opaque = false
+    for p in paths {
+        if p.forwarded {
+            has_opaque = true
+            continue
+        }
+        let origin = effect_origin_of(env, p, at)?
+        let pos: Option<u64> = for i in 0..concrete.len() {
+            let prev = effect_origin_of(env, concrete[i], at)?
+            if origin == prev { break Option<u64>.None }
+            if failure_origin_before(origin, prev) { break Option.Some(i) }
+        } else { Option.Some(concrete.len()) }
+        if pos is Option.Some(at_i) {
+            let carry = p.clone()
+            for i in at_i..concrete.len() {
+                carry = std.mem.replace(mut concrete[i], move carry)
+            }
+            concrete.push(move carry)
+        }
+    }
+    (concrete, has_opaque)
+}
+
+/// Stably insert `slot` into `out` ordered by `NominalOrigin`, preserving distinct callback slots
+/// that share the same error nominal across sibling callback arguments.
+priv fn callback_insert_slot(env: Env, mut out: Vec<CallbackFailSlot>, slot: CallbackFailSlot, at: blood.Site) fails { blood.Unsupported } {
+    let origin = effect_origin_of(env, slot.error, at)?
+    let pos: u64 = for i in 0..out.len() {
+        let prev = effect_origin_of(env, out[i].error, at)?
+        if failure_origin_before(origin, prev) { break i }
+    } else { out.len() }
+    let carry = slot.clone()
+    for i in pos..out.len() {
+        carry = std.mem.replace(mut out[i], move carry)
+    }
+    out.push(move carry)
+}
+
+priv fn callback_find_entry(s: State, val: u32) -> Option<u64> {
+    loop (i: u64 = s.cb_fail_slots.len()) {
+        if i == 0 { break Option<u64>.None }
+        if s.cb_fail_slots[i - 1].val == val { break Option.Some(i - 1) }
+        continue(i - 1)
+    }
+}
+
+/// Whether callback value `val` forwards failures, independent of whether its parameter or return
+/// types still contain unbound inference variables (such as a diverging closure whose generic
+/// return is waiting on unit defaulting or a later constraint).
+pub fn callback_val_forwards(s: State, val: u32) -> bool {
+    if val.to_u64() >= s.vals.len() { return false }
+    if callback_ty_forwards(s, s.vals[val.to_u64()].ty) { return true }
+    s.cb_fail_slots.len() != 0 && callback_find_entry(s, val) is Option.Some
+}
+
+/// Refresh any concrete-failing callback value whose inference variables have all settled (e.g.
+/// `apply_rev(gen_boom, 8u64)` after a later argument fixes `T`) so downstream closed-type queries
+/// read its closed `Closure { forwards_fails: true }` type eagerly.
+priv fn callback_settle_open_vals(mut s: State) fails { blood.Unsupported } {
+    if s.cb_fail_slots.len() == 0 || s.elab.inf.slots.len() == 0 || s.elab.open_vals.len() == 0 { return }
+    for entry in s.cb_fail_slots {
+        let n = entry.val
+        if n.to_u64() < s.vals.len() && ty_open(mut s, s.vals[n.to_u64()].ty) {
+            if elab_try_zonk(mut s, s.vals[n.to_u64()].ty)? is Option.Some(closed) {
+                elab_set_node_ty(mut s, n, closed)?
+            }
+        }
+    }
+}
+
+/// Gather every concrete-failing callback slot across `args` in canonical order, plus whether any
+/// forwarding argument retains an opaque incoming `E` tail.
+priv fn callback_collect_call_slots(env: Env, s: State, args: Vec<CArg>, at: blood.Site) -> (Vec<CallbackFailSlot>, bool) fails { blood.Unsupported } {
+    let out: Vec<CallbackFailSlot> = []
+    let has_opaque = false
+    for a in args {
+        match callback_find_entry(s, a.value) {
+            Option.Some(ei) => {
+                let entry = s.cb_fail_slots[ei]
+                if entry.has_opaque { has_opaque = true }
+                for sl in entry.slots { callback_insert_slot(env, mut out, sl, at)? }
+            }
+            Option.None => {
+                if callback_val_forwards(s, a.value) {
+                    has_opaque = true
+                }
+            }
+        }
+    }
+    (out, has_opaque)
+}
+
+/// Replace the trailing forwarded marker on `errors` with the deduplicated union of recovered
+/// concrete callback error types, keeping the trailing marker only when `has_opaque` is true.
+priv fn callback_merge_logical_errors(env: Env, errors: Vec<blood.SlotPath>, all_slots: Vec<CallbackFailSlot>, has_opaque: bool, at: blood.Site) -> Vec<blood.SlotPath> fails { blood.Unsupported } {
+    let out: Vec<blood.SlotPath> = Vec.with_capacity(errors.len() + all_slots.len())
+    for e in errors {
+        if !e.forwarded && !effect_contains(env, out, e, at)? { out.push(e.clone()) }
+    }
+    for sl in all_slots {
+        if !effect_contains(env, out, sl.error, at)? { out.push(sl.error.clone()) }
+    }
+    if has_opaque { out.push(blood.SlotPath { slots: [], forwarded: true }) }
+    out
+}
+
+/// Logical failure row for a call whose arguments `checked` may include concrete-failing callbacks.
+priv fn callback_logical_raised(env: Env, s: State, checked: Vec<CArg>, raised: Vec<blood.SlotPath>, at: blood.Site) -> Vec<blood.SlotPath> fails { blood.Unsupported } {
+    if raised.len() == 0 || !blood.SlotPath.is_forward_marker(raised[raised.len() - 1]) { return raised.clone() }
+    let (all_slots, has_opaque) = callback_collect_call_slots(env, s, checked, at)?
+    if all_slots.len() == 0 { return raised.clone() }
+    callback_merge_logical_errors(env, raised, all_slots, has_opaque, at)?
+}
+
+priv fn callback_close_unit_gap(env: Env, mut s: State, move gap: PendingGap, origin: std.meta.Expr) fails { blood.Unsupported } {
+    let saved = s.b.resume_gap_take(mut gap)?
+    let u = v_unit(mut s, s.b.g.temp_ty(gap.dst_temp), origin)?
+    let Option.Some(ut) = v_value(env, mut s, u)? else { fail missing(site(origin), blood.Construct.Malformed) }
+    s.b.close_gap(env.sigs, gap, ExprVal.Temp { temp: ut }, move saved)?
+}
+
+priv fn callback_init_parent_slots(env: Env, mut s: State, move gap: PendingGap, slots: Vec<CallbackFailSlot>, origin: std.meta.Expr) fails { blood.Unsupported } {
+    let saved = s.b.resume_gap_take(mut gap)?
+    for sl in slots {
+        let none_n = v_make_vals(env, mut s, blood.cfg.Shape.Enum { variant: 0 }, [], [], sl.opt_ty, origin)?
+        let _ = v_bind(env, mut s, sl.local, none_n)?
+    }
+    let u = v_unit(mut s, s.b.g.temp_ty(gap.dst_temp), origin)?
+    let Option.Some(ut) = v_value(env, mut s, u)? else { fail missing(site(origin), blood.Construct.Malformed) }
+    s.b.close_gap(env.sigs, gap, ExprVal.Temp { temp: ut }, move saved)?
+}
+
+/// Allocate the adapter's `pub_flag` placeholder (initialized to `true` in `pre_pub` and bound to
+/// the closure's own `publish: bool` parameter in `lift_cfg`) plus one parent `Option<Ei>` slot
+/// per distinct concrete escaping error in `concrete`.
+priv fn callback_alloc_pub_and_slots(env: Env, mut s: State, concrete: Vec<blood.SlotPath>, move pre_pub: Option<PendingGap>, origin: std.meta.Expr) -> (u32, blood.TyId, Vec<CallbackFailSlot>) fails { blood.Rejected, blood.Unsupported } {
+    let at = site(origin)
+    let opt_slot = callback_option_slot(env, at)?
+    let unit_ty = ty(mut s, blood.TyNode.Unit, at)?
+    let bool_ty = ty(mut s, blood.TyNode.Bool, at)?
+    let pub_flag = new_local(mut s, bool_ty, blood.Binder.Move)
+    match move pre_pub {
+        Option.Some(pp) => {
+            s.b.g.header.publish_local = Option.Some(pub_flag)
+            let saved = s.b.resume_gap_take(mut pp)?
+            let t_true = v_lit(mut s, 1, bool_ty, origin)?
+            let _ = v_bind(env, mut s, pub_flag, t_true)?
+            let u = v_unit(mut s, unit_ty, origin)?
+            let Option.Some(ut) = v_value(env, mut s, u)? else { fail missing(at, blood.Construct.Malformed) }
+            s.b.close_gap(env.sigs, pp, ExprVal.Temp { temp: ut }, move saved)?
+        }
+        Option.None => ()
+    }
+    let slots: Vec<CallbackFailSlot> = Vec.with_capacity(concrete.len())
+    for err_path in concrete {
+        let err_ty = v_error_ty(env, mut s, err_path, unit_ty, origin)?
+        let opt_ty = ty(mut s, blood.TyNode.Named { slot: opt_slot.clone(), args: [err_ty] }, at)?
+        let local = v_parent_local(mut s, opt_ty)
+        slots.push(CallbackFailSlot { error: err_path.clone(), local, err_ty, opt_ty })
+    }
+    (pub_flag, unit_ty, slots)
+}
+
+priv fn callback_emit_unit_raise(env: Env, mut s: State, unit_ty: blood.TyId, trace: blood.cfg.Trace, origin: std.meta.Expr) fails { blood.Unsupported } {
+    let u = v_unit(mut s, unit_ty, origin)?
+    let Option.Some(ut) = v_value(env, mut s, u)? else { fail missing(site(origin), blood.Construct.Malformed) }
+    v_at(mut s, origin.id.to_u32())
+    s.b.end(blood.cfg.Term.Raise { row: blood.Ordinal.of(1), value: ut, trace })?
+}
+
+/// Emit `if pub_flag { slot = Option.Some(err) }; raise CallbackFailed(())` at the current block.
+/// Reading `pub_flag` uses `Use.Copy` so the boolean is never consumed; when `pub_flag` is false,
+/// `err_local` stays unmoved so `blood.own` drops its payload cleanly before returning.
+priv fn callback_emit_publish_arm(env: Env, mut s: State, pub_flag: u32, unit_ty: blood.TyId, slot: CallbackFailSlot, err_local: u32, trace: blood.cfg.Trace, origin: std.meta.Expr) fails { blood.Unsupported } {
+    let pub_place = s.b.local(blood.Ordinal.of(pub_flag.to_u64()))?
+    let pub_t = s.b.read(pub_place, blood.cfg.Use.Copy)?
+    let yes_bb = s.b.new_block()
+    let no_bb = s.b.new_block()
+    s.b.end(blood.cfg.Term.Branch { cond: pub_t, yes: yes_bb, no: no_bb })?
+    s.b.enter(yes_bb)?
+    let ev = v_local_use(mut s, err_local, [], slot.err_ty, origin)
+    let some_n = v_make_vals(env, mut s, blood.cfg.Shape.Enum { variant: 1 }, [ev], [], slot.opt_ty, origin)?
+    let _ = v_bind(env, mut s, slot.local, some_n)?
+    callback_emit_unit_raise(env, mut s, unit_ty, trace, origin)?
+    s.b.enter(no_bb)?
+    callback_emit_unit_raise(env, mut s, unit_ty, trace, origin)?
+    s.b.at = Option.None
+}
+
+/// Lower every landing recorded in open handler `hf` of a concrete-failing closure literal into
+/// its `pub_flag`-guarded parent `Option<Ei>` write (passing opaque forwarded landings straight on).
+priv fn callback_wire_open_slots(env: Env, mut s: State, concrete: Vec<blood.SlotPath>, hf: HandlerFrame, move pre_pub: Option<PendingGap>, origin: std.meta.Expr) -> Vec<CallbackFailSlot> fails { blood.Rejected, blood.Unsupported } {
+    let at = site(origin)
+    let (pub_flag, unit_ty, slots) = callback_alloc_pub_and_slots(env, mut s, concrete, move pre_pub, origin)?
+    let saved_at = s.b.at
+    let lands = s.b.landings(hf)?
+    for arm in lands {
+        if arm.error.forwarded {
+            s.b.pass_on_landing(env.sigs, arm)?
+            continue
+        }
+        let si: u64 = for i in 0..slots.len() {
+            if same_effect(env, slots[i].error, arm.error, at)? { break i }
+        } else { fail missing(at, blood.Construct.Malformed) }
+        s.b.at = Option.None
+        s.b.enter(arm.to)?
+        callback_emit_publish_arm(env, mut s, pub_flag, unit_ty, slots[si], blood.Ordinal.index(arm.local).to_u32(), arm.trace, origin)?
+    }
+    s.b.at = saved_at
+    slots
+}
+
+/// Push a closed handler covering the statically known concrete error row of a named fallible `fn`
+/// (supporting both eager and deferred generic instantiations) and emit each publish landing block.
+priv fn callback_push_closed_slots(env: Env, mut s: State, concrete: Vec<blood.SlotPath>, move pre_pub: Option<PendingGap>, origin: std.meta.Expr) -> Vec<CallbackFailSlot> fails { blood.Rejected, blood.Unsupported } {
+    let (pub_flag, unit_ty, slots) = callback_alloc_pub_and_slots(env, mut s, concrete, move pre_pub, origin)?
+    let saved_at = s.b.at
+    let arms: Vec<HandlerArm> = Vec.with_capacity(slots.len())
+    for sl in slots {
+        let err_local = new_view_local(mut s, sl.err_ty)
+        let to = s.b.new_block()
+        s.b.at = Option.None
+        s.b.enter(to)?
+        callback_emit_publish_arm(env, mut s, pub_flag, unit_ty, sl, err_local, blood.cfg.Trace.PassOn, origin)?
+        arms.push(HandlerArm { error: sl.error.clone(), local: blood.Ordinal.of(err_local.to_u64()), to })
+    }
+    s.b.at = saved_at
+    s.b.handlers.push(HandlerFrame { arms, pass_on: true, unwind_depth: s.b.unwinds.len(), open: Option.None })
+    slots
+}
+
+/// Emit caller-side `CallbackFailed` recovery at `fwd_bb`: probe each `Option<Ei>` slot in
+/// canonical order, take and clear (`Option.None`) the occupied slot, and route `err: Ei` into the
+/// caller's normal `CfgBuilder.route` path. When no slot is occupied, propagate `CallbackFailed` if
+/// `has_opaque` is true, else terminate `Unreachable`.
+priv fn callback_emit_recovery(env: Env, mut s: State, fwd_bb: blood.cfg.BlockId, fwd_temp: blood.cfg.TempId, all_slots: Vec<CallbackFailSlot>, has_opaque: bool, fwd_marker: blood.SlotPath, origin: std.meta.Expr) fails { blood.Unsupported } {
+    let open_counts: Vec<u64> = [arms.len() for arms in s.b.open_arms]
+    s.b.at = Option.None
+    s.b.enter(fwd_bb)?
+    for sl in all_slots {
+        let on = v_local_use(mut s, sl.local, [], sl.opt_ty, origin)
+        let Option.Some(opt_t) = v_value(env, mut s, on)? else {
+            s.b.end(blood.cfg.Term.Unreachable)?
+            break
+        }
+        let (none_bb, some_bb) = failure_switch(mut s, opt_t, EnumShape { empty: 0, full: 1, carries: false }, origin)?
+        s.b.enter(some_bb)?
+        let el = new_view_local(mut s, sl.err_ty)
+        failure_bind_variant(env, mut s, opt_t, sl.opt_ty, 1, el, sl.err_ty, origin)?
+        let ev = v_local_use(mut s, el, [], sl.err_ty, origin)
+        match v_value(env, mut s, ev)? {
+            Option.Some(err_t) => {
+                let none_n = v_make_vals(env, mut s, blood.cfg.Shape.Enum { variant: 0 }, [], [], sl.opt_ty, origin)?
+                let _ = v_bind(env, mut s, sl.local, none_n)?
+                v_at(mut s, origin.id.to_u32())
+                s.b.route(env.sigs, sl.error, err_t, blood.cfg.Trace.PassOn)?
+            }
+            Option.None => ()
+        }
+        s.b.at = Option.None
+        s.b.enter(none_bb)?
+    }
+    if !s.b.is_dead() {
+        if has_opaque {
+            v_at(mut s, origin.id.to_u32())
+            s.b.route(env.sigs, fwd_marker, fwd_temp, blood.cfg.Trace.PassOn)?
+        } else {
+            s.b.end(blood.cfg.Term.Unreachable)?
+        }
+    }
+    s.b.at = Option.None
+    for hi in 0..open_counts.len() {
+        let start = open_counts[hi]
+        let cur_len = s.b.open_arms[hi].len()
+        for j in start..cur_len {
+            s.b.open_arms[hi][j].from = Option.Some(fwd_bb)
+        }
+    }
+}

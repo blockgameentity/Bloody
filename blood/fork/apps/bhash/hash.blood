@@ -1,0 +1,396 @@
+/// Hashing for `bhash`: BLAKE3 from `std.hash` and hardware-accelerated SHA-256 from
+/// `std.crypto.Sha256`. Large regular SHA-256 files are mapped read-only; large regular BLAKE3
+/// files fan out 256 KiB power-of-two subtrees across `std.tasks.Tasks` via positioned `read_at`
+/// reads into per-worker L2-resident buffers (flat RSS, no 16-way 1 KiB-strided page-fault stalls);
+/// smaller files and streams use one-shot hashing when the entire input fits in one buffer.
+namespace bhash
+
+/// The digest algorithms `bhash` offers.
+@derive(std.Eq, Copy)
+pub enum Alg { Blake3, Sha256 }
+
+/// Streaming read buffer size: 256 KiB stays L2-resident and keeps RSS flat.
+pub const READ_CHUNK: u64 = 262144
+priv const MMAP_MIN: u64 = 524288
+priv const B3_TILE_CHUNKS: u64 = 256u64
+priv const B3_TILE_BYTES: u64 = B3_TILE_CHUNKS * std.hash.BLAKE3_CHUNK_LEN
+/// Minimum regular-file length before parallelizing BLAKE3 across `Tasks` workers (2 MiB = 8 tiles).
+priv const B3_PAR_MIN: u64 = 8u64 * B3_TILE_BYTES
+/// Max 256 KiB tiles per MT BLAKE3 wave (64 MiB -> fixed 8 KiB CV buffer regardless of file size).
+priv const MT_WAVE_TILES: u64 = 256u64
+/// Half the 64 KiB Linux pipe buffer so SHA-256 double-buffers with the upstream writer.
+priv const SHA_PIPE_CHUNK: u64 = 32768u64
+priv const MODE_FMT_MASK: u16 = 61440u16
+priv const MODE_REG: u16 = 32768u16
+priv const MODE_DIR: u16 = 16384u16
+
+/// Execution knobs for `bhash`: `native_stdin` is true only from `main` (where `SystemStdio` owns
+/// fd `0`); `parallel` enables multi-core BLAKE3 and multi-file/check dispatch when `cpus >= 2`.
+@derive(Copy)
+priv struct RunCfg { priv native_stdin: bool, priv parallel: bool }
+
+/// Where a digest comes from: standard input (`-`) or exact raw OS path bytes (no lossy UTF-8
+/// replacement).
+pub enum Source { Stdin, File { path: std.bytes.Bytes } }
+
+/// A stream to hash or check: an open descriptor borrowed from its owner, or standard input.
+@derive(Copy)
+pub enum Reader { Fd { raw: i32 }, Stdin }
+
+priv fn is_posix_fast() -> bool { std.os.linux() || std.os.target() is .MacOs }
+
+priv fn par_cpus(cfg: RunCfg) -> u64 needs { std.os.Libc } {
+    if cfg.parallel && is_posix_fast() { std.os.cpu_count() } else { 1u64 }
+}
+
+/// Whether `path` under `base` is an independent regular file safe to hash concurrently (follows
+/// symlinks via `fstatat(2)`, never `open`, so FIFOs/special files never block).
+priv fn is_par_reg_file(base: std.os.DirFd, path: [u8]) -> bool needs { std.os.Libc } {
+    if std.bytes.eq(path, b"-") || std.bytes.eq(path, b"/dev/stdin") || std.bytes.starts_with(path, b"/dev/fd/") || std.bytes.starts_with(path, b"/proc/self/fd/") || std.bytes.starts_with(path, b"/proc/thread-self/fd/") { return false }
+    try { (std.sys.stat_mode(base.fstatat_bytes(path, 0i32)?) & MODE_FMT_MASK) == MODE_REG } catch { std.os.Errno { .. } => false }
+}
+
+/// Appends one read's bytes to `buf`: how many landed, `0` at end of stream.
+pub fn Reader.read(r: Reader, mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match r {
+        Reader.Fd { raw } => { let fd: std.os.Fd = std.os.from_raw(raw); defer { let _ = std.os.into_raw(move fd) }; std.sys.Fs.read_some(fd, mut buf)? },
+        Reader.Stdin => std.sys.Stdio.read_in(mut buf)?,
+    }
+}
+
+/// Clears `buf` and refills it up to `READ_CHUNK`; returns `true` at EOF.
+pub fn Reader.fill(r: Reader, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    buf.clear()
+    while buf.len() + std.sys.READ_SPARE <= READ_CHUNK { if r.read(mut buf)? == 0 { return true } }
+    false
+}
+
+/// Reads once from OS descriptor `raw` into `buf` up to `limit` without growing past `limit`.
+priv fn read_raw_fd_once(raw: i32, mut buf: std.bytes.Bytes, limit: u64, err_path: str) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try {
+        let bfd: std.os.BorrowedFd = fd.borrow()
+        let cap: u64 = buf.cap()
+        if cap > 0u64 && cap <= limit && buf.len() < cap { buf.read_from_borrowed_fd(bfd, 0u64)? }
+        else { buf.read_from_borrowed_fd_upto(bfd, limit - buf.len())? }
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, err_path) }
+}
+
+priv fn fill_raw_fd(raw: i32, mut buf: std.bytes.Bytes, limit: u64, err_path: str) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    buf.clear()
+    while buf.len() < limit {
+        if read_raw_fd_once(raw, mut buf, limit, err_path)? == 0u64 { return true }
+    }
+    false
+}
+
+/// BLAKE3 Merkle CV stack (`>= 2` leaves); defers one pending CV so `ROOT` runs only at finish.
+priv struct Blake3Tree { priv stack: [[u32; 8]; 54], priv sizes: [u64; 54], priv depth: u64, priv pending_cv: [u32; 8], priv pending_sz: u64, priv has_pending: bool }
+
+priv fn b3_tree_new() -> Blake3Tree {
+    Blake3Tree { stack: [[0u32; 8]; 54], sizes: [0u64; 54], depth: 0u64, pending_cv: [0u32; 8], pending_sz: 0u64, has_pending: false }
+}
+
+priv fn b3_tree_merge(mut t: Blake3Tree, cv_in: [u32; 8], sz_in: u64, is_final: bool) {
+    let cv: [u32; 8] = cv_in
+    let sz: u64 = sz_in
+    while t.depth > 0u64 && t.sizes[t.depth - 1u64] == sz && (!is_final || t.depth > 1u64) {
+        t.depth -= 1u64; cv = std.hash.blake3_parent_cv(t.stack[t.depth], cv); sz = sz << 1u64
+    }
+    t.stack[t.depth] = cv; t.sizes[t.depth] = sz; t.depth += 1u64
+}
+
+priv fn b3_tree_push(mut t: Blake3Tree, cv: [u32; 8], sz: u64) {
+    if t.has_pending { b3_tree_merge(mut t, t.pending_cv, t.pending_sz, false) }
+    t.pending_cv = cv; t.pending_sz = sz; t.has_pending = true
+}
+
+priv fn b3_tree_push_tail(mut t: Blake3Tree, tail: [u8], counter_in: u64) {
+    let full: u64 = tail.len >> 10u64
+    let at: u64 = 0u64
+    let counter: u64 = counter_in
+    let bit: u64 = B3_TILE_CHUNKS >> 1u64
+    while bit > 0u64 {
+        if (full & bit) != 0u64 {
+            let bytes: u64 = bit << 10u64
+            b3_tree_push(mut t, std.hash.blake3_subtree_cv(tail[at..at + bytes], counter), bit)
+            at += bytes; counter += bit
+        }
+        bit = bit >> 1u64
+    }
+    if at < tail.len { b3_tree_push(mut t, std.hash.blake3_chunk_cv(tail[at..tail.len], counter), 1u64) }
+}
+
+priv fn b3_tree_finish(mut t: Blake3Tree) -> [u8; 32] {
+    b3_tree_merge(mut t, t.pending_cv, t.pending_sz, true)
+    let acc: [u32; 8] = t.stack[t.depth - 1u64]
+    let i: u64 = t.depth - 1u64
+    while i > 1u64 { i -= 1u64; acc = std.hash.blake3_parent_cv(t.stack[i], acc) }
+    std.hash.blake3_parent_root(t.stack[0u64], acc)
+}
+
+/// Hashes a contiguous byte slice in one shot.
+priv fn digest_slice(alg: Alg, data: [u8]) -> [u8; 32] {
+    match alg { Alg.Blake3 => std.hash.blake3(data), Alg.Sha256 => std.crypto.sha256(data) }
+}
+
+priv fn pread_exact(raw: i32, mut buf: std.bytes.Bytes, off_in: u64, want: u64) -> bool needs { std.os.Libc } {
+    buf.clear()
+    let off: u64 = off_in
+    while buf.len() < want {
+        let got: u64 = try { buf.read_at(raw, off, want - buf.len())? } catch { std.os.Errno { .. } => return false }
+        if got == 0u64 { return false }
+        off += got
+    }
+    true
+}
+
+/// Parallel BLAKE3 over regular fd `raw` (`size >= B3_PAR_MIN`) in bounded `wave_tiles` waves via
+/// positioned `read_at`, folding each wave into `Blake3Tree`. Returns `None` on short read, `Errno`,
+/// or concurrent size change so the caller falls back cleanly to streaming.
+priv fn try_blake3_par_fd(raw: i32, size: u64, cpus: u64, wave_tiles: u64, has_first: bool, first_cv: [u32; 8], mut tail_buf: std.bytes.Bytes) -> Option<[u8; 32]> needs { std.os.Libc, std.tasks.Tasks } {
+    let n_tiles: u64 = size / B3_TILE_BYTES
+    if n_tiles < 2u64 || size > std.sys.MAX_FILE_LEN || wave_tiles == 0u64 { return Option.None }
+    let start_tile: u64 = if has_first { 1u64 } else { 0u64 }
+    let rem_tiles: u64 = n_tiles - start_tile
+    let wave_cap: u64 = std.num.min(rem_tiles, wave_tiles)
+    let cvs: Vec<[u32; 8]> = Vec.filled<[u32; 8]>(wave_cap, [0u32; 8])
+    let tree: Blake3Tree = b3_tree_new()
+    if has_first { b3_tree_push(mut tree, first_cv, B3_TILE_CHUNKS) }
+    let done: u64 = 0u64
+    while done < rem_tiles {
+        let wave_len: u64 = std.num.min(wave_cap, rem_tiles - done)
+        let wave_start: u64 = start_tile + done
+        cvs.truncate(wave_len)
+        let chunk_len: u64 = std.num.max(1u64, (wave_len + cpus - 1u64) / cpus)
+        let failed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        std.tasks.par_for_chunks_mut<[u32; 8]>(mut cvs.view_of_mut(), chunk_len, |ci: u64, mut slot: [[u32; 8]]| -> () {
+            let base_t: u64 = wave_start + ci * chunk_len
+            let wbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(B3_TILE_BYTES)
+            for k in 0..slot.len {
+                let t: u64 = base_t + k
+                if !pread_exact(raw, mut wbuf, t * B3_TILE_BYTES, B3_TILE_BYTES) { let _ = failed.store(1u64, std.sync.Ordering.Relaxed); return }
+                slot[k] = std.hash.blake3_subtree_cv(wbuf.view_of(), t * B3_TILE_CHUNKS)
+            }
+        })
+        if std.sync.Atomic.into_inner<u64>(move failed) != 0u64 { return Option.None }
+        for i in 0..wave_len { b3_tree_push(mut tree, cvs[i], B3_TILE_CHUNKS) }
+        done += wave_len
+    }
+    let covered: u64 = n_tiles * B3_TILE_BYTES
+    let tail_len: u64 = size - covered
+    if tail_len > 0u64 && !pread_exact(raw, mut tail_buf, covered, tail_len) { return Option.None }
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd); () }
+    let cur_sz: i64 = try { std.sys.stat_size(fd.borrow().fstat()?) } catch { std.os.Errno { .. } => return Option.None }
+    if cur_sz != size.to_i64() { return Option.None }
+    if tail_len > 0u64 { b3_tree_push_tail(mut tree, tail_buf.view_of(), n_tiles * B3_TILE_CHUNKS) }
+    Option.Some(b3_tree_finish(mut tree))
+}
+
+/// Streams `raw` starting with any bytes already in `buf`. For pipes/FIFOs (`!is_reg`) or
+/// SHA-256, feeds each `read(2)` immediately so producer and consumer overlap across the 64 KiB
+/// OS pipe buffer. For regular BLAKE3 files (where `buf` holds a full `READ_CHUNK`), hashes full
+/// 256 KiB subtrees through `Blake3Tree` to stay inside the 16-wide SIMD kernel.
+priv fn digest_raw_stream(raw: i32, alg: Alg, is_reg: bool, mut buf: std.bytes.Bytes, err_path: str) -> [u8; 32] needs { std.os.Libc } fails { std.sys.IoError } {
+    if alg is Alg.Sha256 {
+        let step: u64 = if is_reg { READ_CHUNK } else { SHA_PIPE_CHUNK }
+        let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+        if buf.len() > 0u64 { h.update(buf.view_of()) }
+        loop { buf.clear(); if read_raw_fd_once(raw, mut buf, step, err_path)? == 0u64 { break }; h.update(buf.view_of()) }
+        return h.finish()
+    }
+    if is_reg && buf.len() == B3_TILE_BYTES {
+        let tree: Blake3Tree = b3_tree_new()
+        let half_b: u64 = B3_TILE_BYTES >> 1u64
+        let half_c: u64 = B3_TILE_CHUNKS >> 1u64
+        { let v: [u8] = buf.view_of(); b3_tree_push(mut tree, std.hash.blake3_subtree_cv(v[0u64..half_b], 0u64), half_c); b3_tree_push(mut tree, std.hash.blake3_subtree_cv(v[half_b..B3_TILE_BYTES], half_c), half_c) }
+        let chunks: u64 = B3_TILE_CHUNKS
+        loop {
+            let eof: bool = fill_raw_fd(raw, mut buf, READ_CHUNK, err_path)?
+            let n: u64 = buf.len()
+            if n == B3_TILE_BYTES { b3_tree_push(mut tree, std.hash.blake3_subtree_cv(buf.view_of(), chunks), B3_TILE_CHUNKS); chunks += B3_TILE_CHUNKS }
+            else if n > 0u64 { b3_tree_push_tail(mut tree, buf.view_of(), chunks) }
+            if eof { break }
+        }
+        return b3_tree_finish(mut tree)
+    }
+    let h: std.hash.Blake3 = std.hash.Blake3.new()
+    if buf.len() > 0u64 { h.update(buf.view_of()) }
+    loop { buf.clear(); if read_raw_fd_once(raw, mut buf, READ_CHUNK, err_path)? == 0u64 { break }; h.update(buf.view_of()) }
+    h.finish()
+}
+
+priv fn cursor_at(fd: std.os.Fd, want: u64) -> bool needs { std.os.Libc } {
+    try { fd.lseek(0i64, std.os.SEEK_CUR)? == want } catch { std.os.Errno { .. } => false }
+}
+
+priv fn seek_set(fd: std.os.Fd, off: i64, err_path: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    try { let _ = fd.lseek(off, std.os.SEEK_SET)?; () } catch { std.os.Errno { code } => fail std.sys.io_of(code, err_path) }
+}
+
+/// Maps and SHA-256-hashes regular `fd` (`0..raw_sz`) only when its cursor equals `first_len`
+/// (`0` unprobed, or `buf.len()` after a probe from offset 0). On `Some(d)`, advances `fd` to
+/// `raw_sz` so shared-OFD callers see EOF; otherwise leaves `fd` untouched for streaming.
+priv fn try_sha256_mapped_fd(fd: std.os.Fd, raw_sz: i64, first_len: u64, err_path: str) -> Option<[u8; 32]> needs { std.os.Libc } fails { std.sys.IoError } {
+    if raw_sz <= 0i64 || !cursor_at(fd, first_len) { return Option.None }
+    let map_opt: Option<std.ReadMap> = try { Option.Some(std.os.mmap_ro_fd(fd.borrow(), raw_sz.to_u64())?) } catch { std.os.Errno { .. } => Option.None }
+    let .Some(m) = move map_opt else { return Option.None }
+    let d: [u8; 32] = {
+        let map: std.ReadMap = move m
+        defer { let _ = try std.ReadMap.close(move map); () }
+        std.crypto.sha256(std.ReadMap.view_of(map))
+    }
+    seek_set(fd, raw_sz, err_path)?
+    Option.Some(d)
+}
+
+/// Hashes one stream, taking the one-shot slice path when the entire stream fits in one buffer.
+pub fn digest_reader(r: Reader, alg: Alg, mut buf: std.bytes.Bytes) -> [u8; 32] needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if r.fill(mut buf)? { return digest_slice(alg, buf.view_of()) }
+    match alg {
+        Alg.Blake3 => {
+            let h: std.hash.Blake3 = std.hash.Blake3.new()
+            h.update(buf.view_of())
+            loop { let eof: bool = r.fill(mut buf)?; if buf.len() > 0 { h.update(buf.view_of()) }; if eof { break } }
+            h.finish()
+        },
+        Alg.Sha256 => {
+            let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+            h.update(buf.view_of())
+            loop { let eof: bool = r.fill(mut buf)?; if buf.len() > 0 { h.update(buf.view_of()) }; if eof { break } }
+            h.finish()
+        },
+    }
+}
+
+/// Rejects directories; regular files, symlinks, and readable special files proceed.
+pub fn reject_file_kind(path: str, kind: std.sys.FileKind) fails { std.sys.IoError } {
+    if kind is std.sys.FileKind.Dir { fail std.sys.IoError { kind: std.sys.IoKind.IsDir, path: path.clone() } }
+}
+
+priv fn open_raw_ro_stat(base: std.os.DirFd, path: [u8]) -> (std.os.Fd, std.sys.Stat) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd: std.os.Fd = try { base.open_at_bytes(path, std.os.O_RDONLY, 0u32)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    let st: std.sys.Stat = try {
+        let info: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        reject_file_kind("", info.kind)?
+        info
+    } catch { err => { std.sys.Fs.close_quiet(move fd); fail err } }
+    (fd, st)
+}
+
+/// Opens raw OS `path` bytes read-only relative to `base` via `openat(base, ...)` and rejects
+/// directories via a single `fstat(2)` on the open descriptor.
+pub fn open_raw_ro(base: std.os.DirFd, path: [u8]) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let (fd, _): (std.os.Fd, std.sys.Stat) = open_raw_ro_stat(base, path)?
+    fd
+}
+
+/// Tries parallel BLAKE3 over regular `fd` (`raw_sz >= B3_PAR_MIN`) only when its cursor equals
+/// `first_len` (`0` unprobed, or `B3_TILE_BYTES` after a probe from offset 0). On `Some(d)`,
+/// advances `fd` to `raw_sz` so shared-OFD callers see EOF. Leaves `fd` and `buf` untouched on
+/// mismatch or `Errno`; if `probed` and `try_blake3_par_fd` returns `None`, refills `buf` from `0`.
+priv fn try_blake3_par_stat(
+    fd: std.os.Fd, raw_sz: i64, probed: bool, cfg: RunCfg, mut buf: std.bytes.Bytes, err_path: str,
+) -> Option<[u8; 32]> needs { std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    if raw_sz < B3_PAR_MIN.to_i64() { return Option.None }
+    let cpus: u64 = par_cpus(cfg)
+    if cpus < 2u64 { return Option.None }
+    let first_len: u64 = if probed { buf.len() } else { 0u64 }
+    if probed && first_len != B3_TILE_BYTES { return Option.None }
+    if !cursor_at(fd, first_len) { return Option.None }
+    let raw: i32 = fd.borrow().raw_fd()
+    let first_cv: [u32; 8] = if probed { std.hash.blake3_subtree_cv(buf.view_of(), 0u64) } else { [0u32; 8] }
+    if try_blake3_par_fd(raw, raw_sz.to_u64(), cpus, MT_WAVE_TILES, probed, first_cv, mut buf) is .Some(d) {
+        seek_set(fd, raw_sz, err_path)?
+        return Option.Some(d)
+    }
+    if probed {
+        seek_set(fd, 0i64, err_path)?
+        if fill_raw_fd(raw, mut buf, READ_CHUNK, err_path)? { return Option.Some(digest_slice(Alg.Blake3, buf.view_of())) }
+    }
+    Option.None
+}
+
+priv fn digest_posix_stat_fd(fd: std.os.Fd, st: std.sys.CStat, alg: Alg, mut buf: std.bytes.Bytes, probed: bool, cfg: RunCfg) -> [u8; 32] needs { std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let raw: i32 = fd.borrow().raw_fd()
+    let is_reg: bool = (std.sys.stat_mode(st) & MODE_FMT_MASK) == MODE_REG
+    let raw_sz: i64 = std.sys.stat_size(st)
+    if is_reg && raw_sz >= MMAP_MIN.to_i64() {
+        if alg is Alg.Sha256 {
+            let first_len: u64 = if probed { buf.len() } else { 0u64 }
+            if try_sha256_mapped_fd(fd, raw_sz, first_len, "")? is .Some(d) { return d }
+        } else if try_blake3_par_stat(fd, raw_sz, probed, cfg, mut buf, "")? is .Some(d) {
+            return d
+        }
+    }
+    if !probed {
+        if !is_reg { buf.clear() }
+        else if fill_raw_fd(raw, mut buf, READ_CHUNK, "")? { return digest_slice(alg, buf.view_of()) }
+    }
+    digest_raw_stream(raw, alg, is_reg, mut buf, "")?
+}
+
+/// POSIX file digest; when `probe_first` is true, reads before `fstat(2)` so small files skip it.
+priv fn digest_posix_file(base: std.os.DirFd, path: [u8], alg: Alg, mut buf: std.bytes.Bytes, probe_first: bool, cfg: RunCfg) -> [u8; 32] needs { std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fd: std.os.Fd = try { base.open_at_bytes(path, std.os.O_RDONLY, 0u32)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    defer { let _ = try std.os.close(move fd); () }
+    if probe_first && fill_raw_fd(fd.borrow().raw_fd(), mut buf, READ_CHUNK, "")? { return digest_slice(alg, buf.view_of()) }
+    let st: std.sys.CStat = try { fd.borrow().fstat()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    if !probe_first && (std.sys.stat_mode(st) & MODE_FMT_MASK) == MODE_DIR { fail std.sys.io_of(std.os.EISDIR, "") }
+    digest_posix_stat_fd(fd, st, alg, mut buf, probe_first, cfg)?
+}
+
+/// Parallel-worker digest: opens with `O_NONBLOCK` and checks `S_ISREG` before reading (`None` otherwise).
+priv fn digest_posix_reg_only(base: std.os.DirFd, path: [u8], alg: Alg, mut buf: std.bytes.Bytes, cfg: RunCfg) -> Option<[u8; 32]> needs { std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fd: std.os.Fd = try { base.open_at_bytes(path, std.os.O_RDONLY | std.os.O_NONBLOCK, 0u32)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    defer { let _ = try std.os.close(move fd); () }
+    let st: std.sys.CStat = try { fd.borrow().fstat()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    if (std.sys.stat_mode(st) & MODE_FMT_MASK) != MODE_REG { return Option.None }
+    Option.Some(digest_posix_stat_fd(fd, st, alg, mut buf, false, cfg)?)
+}
+
+priv fn digest_file_fast(base: std.os.DirFd, path: [u8], alg: Alg, mut buf: std.bytes.Bytes, probe_first: bool, cfg: RunCfg) -> [u8; 32] needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    if is_posix_fast() { return digest_posix_file(base, path, alg, mut buf, probe_first, cfg)? }
+    let (fd, st): (std.os.Fd, std.sys.Stat) = open_raw_ro_stat(base, path)?
+    defer { let _ = try std.sys.Fs.close(move fd); () }
+    if (alg is Alg.Sha256) && st.kind is std.sys.FileKind.File && st.len >= MMAP_MIN {
+        let map_opt: Option<std.ReadMap> = try { Option.Some(std.sys.Fs.mmap_ro_fd(fd)?) } catch { std.sys.IoError { .. } => Option.None }
+        if move map_opt is .Some(m) {
+            let map: std.ReadMap = move m
+            defer { let _ = try std.ReadMap.close(move map); () }
+            return std.crypto.sha256(std.ReadMap.view_of(map))
+        }
+    }
+    digest_reader(Reader.Fd { raw: fd.borrow().raw_fd() }, alg, mut buf)?
+}
+
+priv fn digest_stdin_fd(raw: i32, alg: Alg, mut buf: std.bytes.Bytes, cfg: RunCfg) -> [u8; 32] needs { std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd); () }
+    let st_opt: Option<std.sys.CStat> = try { Option.Some(fd.borrow().fstat()?) } catch { std.os.Errno { .. } => Option.None }
+    let is_reg: bool = st_opt is .Some(st0) && (std.sys.stat_mode(st0) & MODE_FMT_MASK) == MODE_REG
+    if (alg is Alg.Blake3) && is_reg && st_opt is .Some(st) {
+        if try_blake3_par_stat(fd, std.sys.stat_size(st), false, cfg, mut buf, "<stdin>")? is .Some(d) { return d }
+    }
+    if !is_reg { buf.clear() }
+    else if fill_raw_fd(raw, mut buf, READ_CHUNK, "<stdin>")? { return digest_slice(alg, buf.view_of()) }
+    digest_raw_stream(raw, alg, is_reg, mut buf, "<stdin>")?
+}
+
+priv fn digest_stdin_fast(alg: Alg, mut buf: std.bytes.Bytes, cfg: RunCfg) -> [u8; 32] needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    if !cfg.native_stdin || !is_posix_fast() { return digest_reader(Reader.Stdin, alg, mut buf)? }
+    digest_stdin_fd(0i32, alg, mut buf, cfg)?
+}
+
+/// Test-facing entry matching `digest_file_fast` / `digest_reader` on a `Source`.
+priv fn digest_source_with(base: std.os.DirFd, src: Source, alg: Alg, mut buf: std.bytes.Bytes) -> [u8; 32] needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let cfg: RunCfg = RunCfg { native_stdin: false, parallel: false }
+        match src {
+            Source.File { path } => digest_file_fast(base, path.view_of(), alg, mut buf, true, cfg)?,
+            Source.Stdin => digest_reader(Reader.Stdin, alg, mut buf)?,
+        }
+    }
+}

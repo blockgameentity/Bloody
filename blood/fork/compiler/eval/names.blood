@@ -1,0 +1,627 @@
+/// Presentation-name sidecar codec for `blood.Def`: splits into pure single-direction passes —
+/// `names_apply` (read/restore names from a blob onto a canonical `Def`) and `names_encode`
+/// (write a presentation-name blob from a read-only `Shown` or `Def`) — with zero mode flags.
+namespace blood.eval;
+
+priv const QSTEP_LHS: u8 = 0
+priv const QSTEP_RHS: u8 = 1
+priv const QSTEP_BASE: u8 = 2
+priv const QSTEP_SCRUTINEE: u8 = 3
+priv const QSTEP_VALUE: u8 = 4
+priv const QSTEP_BODY: u8 = 5
+
+priv fn names_charge_n(mut visits: u64, n: u64) fails { Gap } {
+    if visits > EVAL_PLAN_VISIT_LIMIT || n > EVAL_PLAN_VISIT_LIMIT - visits {
+        fail Gap { what: "names: walk visit limit" }
+    }
+    visits += n
+}
+
+priv fn names_charge(mut visits: u64) fails { Gap } {
+    names_charge_n(mut visits, 1)?
+}
+
+priv fn names_charge_bytes(mut text_bytes: u64, n: u64) fails { Gap } {
+    if text_bytes > VM_MAX_BYTES || n > VM_MAX_BYTES - text_bytes {
+        fail Gap { what: "names: text byte limit" }
+    }
+    text_bytes += n
+}
+
+/// Charges `head` framing bytes plus `n` payload bytes onto `text_bytes`.
+priv fn names_charge_framed(mut text_bytes: u64, head: u64, n: u64) fails { Gap } {
+    if head > VM_MAX_BYTES || n > VM_MAX_BYTES - head {
+        fail Gap { what: "names: text byte limit" }
+    }
+    names_charge_bytes(mut text_bytes, head + n)?
+}
+
+/// Charges two `n`-byte copies plus `head` total framing bytes (`head + n + n`, e.g. `head = 0` for two binder string copies, or `head = 4` for one string copy plus a 4-byte length-prefixed wire copy) atomically, rejecting before the caller allocates.
+/// Leaves `text_bytes` unchanged on failure.
+priv fn names_charge_text_pair(mut text_bytes: u64, head: u64, n: u64) fails { Gap } {
+    if head > VM_MAX_BYTES || n > (VM_MAX_BYTES - head) / 2 {
+        fail Gap { what: "names: text byte limit" }
+    }
+    names_charge_bytes(mut text_bytes, head + n + n)?
+}
+
+/// Charges `n * 4` ordinal bytes onto `text_bytes` without overflowing `u64`.
+/// Leaves `text_bytes` unchanged on failure.
+priv fn names_charge_ordinal_bytes(mut text_bytes: u64, n: u64) fails { Gap } {
+    if n > VM_MAX_BYTES / 4 { fail Gap { what: "names: text byte limit" } }
+    names_charge_bytes(mut text_bytes, n * 4)?
+}
+
+/// Validates framing for `n` 4-byte ordinals in `input[at..]` and charges `n * 4` bytes onto
+/// `text_bytes` atomically before a caller allocates or inspects permutation values (matching
+/// `names_check_char_ords`). The budget and framing check allocates no permutation scratch
+/// storage; `names_read_u`'s formatted `"names: truncated integer at ..."` diagnostic may
+/// still allocate its error string. When `input` ends early, charges the complete 4-byte
+/// ordinals present on a copy first so byte-limit, truncated-ordinal, and
+/// `"names: missing permutation"` errors keep their order. Leaves `text_bytes` unchanged on
+/// failure.
+priv fn names_charge_ordinals_from(input: [u8], at: u64, mut text_bytes: u64, n: u64) fails { Gap } {
+    if n == 0 { return }
+    let avail = if at < input.len() { input.len() - at } else { 0 }
+    let complete = avail / 4
+    let present = if n < complete { n } else { complete }
+    let next_bytes = text_bytes
+    names_charge_ordinal_bytes(mut next_bytes, present)?
+    if n > complete {
+        if avail % 4 != 0 {
+            let cur = at + complete * 4
+            let _ = names_read_u(input, mut cur, 4)?
+        }
+        fail Gap { what: "names: missing permutation" }
+    }
+    text_bytes = next_bytes
+}
+
+/// Validates and copies `n` precharged 4-byte ordinal permutation entries shared by encode and
+/// apply, leaving `at` and `out` unchanged on `"names: invalid permutation"`. Callers verified
+/// `input[at..]` carries all `n * 4` bytes and pre-charged `text_bytes`.
+priv fn names_copy_permutation_precharged(input: [u8], mut at: u64, mut out: Vec<u8>, n: u64) fails { Gap } {
+    if n == 0 { return }
+    let seen = Vec.filled(n, false)
+    let scan = at
+    for _ in 0..n {
+        let k = names_read_u(input, mut scan, 4)?
+        if k >= n || seen[k] { fail Gap { what: "names: invalid permutation" } }
+        seen[k] = true
+    }
+    for _ in 0..n {
+        let k = names_read_u(input, mut at, 4)?
+        blood.codec.put_le(mut out, k, 4)
+    }
+}
+
+priv struct NamesInitOrderCache {
+    slots: Map<u64, u64> = Map.new<u64, u64>(),
+    orders: Vec<Vec<u64>> = [],
+}
+
+priv enum NamesQuoteNode {
+    None,
+    LitInt,
+    Expr1 { a: std.meta.Expr },
+    Expr2 { a: std.meta.Expr, b: std.meta.Expr },
+    Binary,
+    Field { splice: Option<std.meta.Expr> },
+    Method { splice: Option<std.meta.Expr>, args: std.meta.Expr },
+    Match { arms: std.meta.Expr },
+    Let { name: str, ty: std.meta.Expr },
+}
+
+priv enum NamesOutlivesStep {
+    None,
+    ExportPat { pat: std.meta.Pat },
+    OutlivesPair { lhs: std.meta.Expr, rhs: std.meta.Expr },
+    OutlivesOrPair { lhs: std.meta.Expr, rhs: std.meta.Expr },
+    Fallback { e: std.meta.Expr },
+}
+
+/// First row in `d.init_orders` for `expr_id`, lazily building the lookup index once.
+priv fn names_init_order_row(d: blood.Def, mut cache: Option<blood.InitOrderIndex>, mut visits: u64, mut text_bytes: u64, expr_id: u64) -> Option<u64> fails { Gap } {
+    let n = d.init_orders.len()
+    if n == 0 { return .None }
+    if cache is .None {
+        let next_visits = visits
+        names_charge_n(mut next_visits, n)?
+        let next_bytes = text_bytes
+        names_charge_bytes(mut next_bytes, n * 16)?
+        visits = next_visits
+        text_bytes = next_bytes
+        cache = .Some(blood.InitOrderIndex.build(d))
+    }
+    match cache {
+        .Some(index) => match index.rows.get_cloned(expr_id) {
+            .Some(row) => if row < n && d.init_orders[row].expr == expr_id { .Some(row) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Sorting slot for an initializer's field names, cached by expression id so cyclic arenas stay
+/// O(1) after the first visit. `None` means identity order.
+priv fn names_init_order_slot(d: blood.Def, mut cache: NamesInitOrderCache, mut visits: u64, mut text_bytes: u64, expr_id: u64, n: u64) -> Option<u64> fails { Gap } {
+    if n <= 1 { return .None }
+    if cache.slots.get_cloned(expr_id) is .Some(code) {
+        if code == 0 { return .None }
+        return .Some(code - 1)
+    }
+    if expr_id >= d.exprs.len() { fail Gap { what: "names: initializer node" } }
+    match d.exprs[expr_id] {
+        .StructInit { fields, .. } | .EnumInit { fields, .. } | .StructUpdate { fields, .. } => {
+            if fields.len() != n { fail Gap { what: "names: initializer node" } }
+            let next_visits = visits
+            names_charge_n(mut next_visits, n)?
+            let next_bytes = text_bytes
+            for i in 0..n {
+                names_charge_bytes(mut next_bytes, fields[i].name.len())?
+            }
+            visits = next_visits
+            text_bytes = next_bytes
+            let sorted = for i in 1..n {
+                if fields[i - 1].name.cmp(fields[i].name) is Ordering.Greater { break false }
+            } else { true }
+            if sorted {
+                cache.slots.insert(expr_id, 0)
+                return .None
+            }
+            let keys: Vec<str> = []
+            for i in 0..n {
+                keys.push(fields[i].name.clone())
+            }
+            let order = blood.sort_order<str>(keys)
+            let slot = cache.orders.len()
+            cache.orders.push(order)
+            cache.slots.insert(expr_id, slot + 1)
+            .Some(slot)
+        }
+        _ => fail Gap { what: "names: initializer node" },
+    }
+}
+
+priv fn names_init_field_idx(cache: NamesInitOrderCache, order_slot: Option<u64>, i: u64) -> u64 {
+    match order_slot {
+        Option.Some(slot) => cache.orders[slot][i],
+        Option.None => i,
+    }
+}
+
+priv fn names_init_field_value(d: blood.Def, expr_id: u64, field_index: u64) -> std.meta.Expr fails { Gap } {
+    if expr_id >= d.exprs.len() { fail Gap { what: "names: initializer node" } }
+    match d.exprs[expr_id] {
+        std.meta.ExprNode.StructInit { fields, .. } | std.meta.ExprNode.EnumInit { fields, .. } | std.meta.ExprNode.StructUpdate { fields, .. } => {
+            if field_index >= fields.len() { fail Gap { what: "names: initializer field order" } }
+            fields[field_index].value
+        }
+        _ => fail Gap { what: "names: initializer node" },
+    }
+}
+
+priv fn names_provider_expr(item: std.meta.ProvideItem) -> std.meta.Expr {
+    match item {
+        std.meta.ProvideItem.Service { layer, .. } => layer,
+        std.meta.ProvideItem.Wiring { item: arg } => arg.value,
+    }
+}
+
+priv fn names_step_expr_seq(d: blood.Def, expr_id: u64, idx: u64) -> (std.meta.Expr, bool) fails { Gap } {
+    if expr_id >= d.exprs.len() { fail Gap { what: "names: expression sequence node" } }
+    match d.exprs[expr_id] {
+        std.meta.ExprNode.Block { stmts, .. } => {
+            if idx >= stmts.len() { fail Gap { what: "names: expression sequence node" } }
+            (stmts[idx], idx + 1 < stmts.len())
+        }
+        std.meta.ExprNode.Recur { args } => {
+            if idx >= args.len() { fail Gap { what: "names: expression sequence node" } }
+            (args[idx], idx + 1 < args.len())
+        }
+        std.meta.ExprNode.Tuple { items } => {
+            if idx >= items.len() { fail Gap { what: "names: expression sequence node" } }
+            (items[idx], idx + 1 < items.len())
+        }
+        std.meta.ExprNode.All { arms } => {
+            if idx >= arms.len() { fail Gap { what: "names: expression sequence node" } }
+            (arms[idx], idx + 1 < arms.len())
+        }
+        std.meta.ExprNode.Race { arms, .. } => {
+            if idx >= arms.len() { fail Gap { what: "names: expression sequence node" } }
+            (arms[idx], idx + 1 < arms.len())
+        }
+        _ => fail Gap { what: "names: expression sequence node" },
+    }
+}
+
+priv fn names_step_args(d: blood.Def, expr_id: u64, idx: u64) -> (std.meta.Expr, bool) fails { Gap } {
+    if expr_id >= d.exprs.len() { fail Gap { what: "names: call argument node" } }
+    match d.exprs[expr_id] {
+        std.meta.ExprNode.Call { args, .. } | std.meta.ExprNode.CallClosure { args, .. } => {
+            if idx >= args.len() { fail Gap { what: "names: call argument node" } }
+            (args[idx].value, idx + 1 < args.len())
+        }
+        _ => fail Gap { what: "names: call argument node" },
+    }
+}
+
+priv fn names_step_loop_init(d: blood.Def, expr_id: u64, idx: u64) -> (std.meta.Expr, bool) fails { Gap } {
+    if expr_id >= d.exprs.len() { fail Gap { what: "names: loop initializer node" } }
+    match d.exprs[expr_id] {
+        std.meta.ExprNode.TailLoop { inits, .. } => {
+            if idx >= inits.len() { fail Gap { what: "names: loop initializer node" } }
+            (inits[idx].value, idx + 1 < inits.len())
+        }
+        _ => fail Gap { what: "names: loop initializer node" },
+    }
+}
+
+priv fn names_step_list_item(d: blood.Def, expr_id: u64, idx: u64) -> (std.meta.ListItem, bool) fails { Gap } {
+    if expr_id >= d.exprs.len() { fail Gap { what: "names: list item node" } }
+    match d.exprs[expr_id] {
+        std.meta.ExprNode.List { items, .. } => {
+            if idx >= items.len() { fail Gap { what: "names: list item node" } }
+            (items[idx], idx + 1 < items.len())
+        }
+        _ => fail Gap { what: "names: list item node" },
+    }
+}
+
+priv fn names_step_provider(d: blood.Def, expr_id: u64, idx: u64) -> (std.meta.Expr, bool) fails { Gap } {
+    if expr_id >= d.exprs.len() { fail Gap { what: "names: provider sequence node" } }
+    match d.exprs[expr_id] {
+        std.meta.ExprNode.ProvideItems { items, .. } => {
+            if idx >= items.len() { fail Gap { what: "names: provider sequence node" } }
+            (names_provider_expr(items[idx]), idx + 1 < items.len())
+        }
+        _ => fail Gap { what: "names: provider sequence node" },
+    }
+}
+
+priv fn names_step_arm(d: blood.Def, expr_id: u64, idx: u64) -> (std.meta.MatchArm, bool) fails { Gap } {
+    if expr_id >= d.exprs.len() { fail Gap { what: "names: match arm node" } }
+    match d.exprs[expr_id] {
+        std.meta.ExprNode.Match { arms, .. } | std.meta.ExprNode.Try { arms, .. } => {
+            if idx >= arms.len() { fail Gap { what: "names: match arm node" } }
+            (arms[idx], idx + 1 < arms.len())
+        }
+        _ => fail Gap { what: "names: match arm node" },
+    }
+}
+
+priv fn names_step_pat_seq(d: blood.Def, pat_id: u64, idx: u64, phase: u8) -> (std.meta.Pat, bool, bool) fails { Gap } {
+    if pat_id >= d.pats.len() { fail Gap { what: "names: pattern sequence node" } }
+    match d.pats[pat_id] {
+        std.meta.PatNode.Tuple { items } => {
+            if idx >= items.len() { fail Gap { what: "names: pattern sequence node" } }
+            (items[idx], idx + 1 < items.len(), false)
+        }
+        std.meta.PatNode.Variant { fields, .. } | std.meta.PatNode.Struct { fields, .. } => {
+            if idx >= fields.len() { fail Gap { what: "names: pattern sequence node" } }
+            (fields[idx].pat, idx + 1 < fields.len(), false)
+        }
+        std.meta.PatNode.Or { alts } => {
+            if idx >= alts.len() { fail Gap { what: "names: pattern sequence node" } }
+            (alts[idx], idx + 1 < alts.len(), true)
+        }
+        std.meta.PatNode.Slice { prefix, suffix, .. } => if phase == 0 {
+            if idx >= prefix.len() { fail Gap { what: "names: pattern sequence node" } }
+            (prefix[idx], idx + 1 < prefix.len(), false)
+        } else {
+            if idx >= suffix.len() { fail Gap { what: "names: pattern sequence node" } }
+            (suffix[idx], idx + 1 < suffix.len(), false)
+        },
+        _ => fail Gap { what: "names: pattern sequence node" },
+    }
+}
+
+priv fn names_step_export_pat_seq(d: blood.Def, pat_id: u64, idx: u64, phase: u8) -> (std.meta.Pat, bool) fails { Gap } {
+    if pat_id >= d.pats.len() { fail Gap { what: "names: exported pattern sequence node" } }
+    match d.pats[pat_id] {
+        std.meta.PatNode.Tuple { items } => {
+            if idx >= items.len() { fail Gap { what: "names: exported pattern sequence node" } }
+            (items[idx], idx + 1 < items.len())
+        }
+        std.meta.PatNode.Variant { fields, .. } | std.meta.PatNode.Struct { fields, .. } => {
+            if idx >= fields.len() { fail Gap { what: "names: exported pattern sequence node" } }
+            (fields[idx].pat, idx + 1 < fields.len())
+        }
+        std.meta.PatNode.Slice { prefix, suffix, .. } => if phase == 0 {
+            if idx >= prefix.len() { fail Gap { what: "names: exported pattern sequence node" } }
+            (prefix[idx], idx + 1 < prefix.len())
+        } else {
+            if idx >= suffix.len() { fail Gap { what: "names: exported pattern sequence node" } }
+            (suffix[idx], idx + 1 < suffix.len())
+        },
+        _ => fail Gap { what: "names: exported pattern sequence node" },
+    }
+}
+
+priv fn names_step_outlives(d: blood.Def, e: std.meta.Expr, is_or: bool) -> NamesOutlivesStep fails { Gap } {
+    if e.id >= d.exprs.len() { fail Gap { what: "names: exported expression depth or index" } }
+    if is_or {
+        match d.exprs[e.id] {
+            std.meta.ExprNode.Unary { op: std.meta.UnOp.Not, operand } => {
+                if operand.id < d.exprs.len() {
+                    if d.exprs[operand.id] is std.meta.ExprNode.Is { pattern, .. } { NamesOutlivesStep.ExportPat { pat: pattern } }
+                    else { NamesOutlivesStep.None }
+                } else {
+                    NamesOutlivesStep.None
+                }
+            }
+            std.meta.ExprNode.Binary { op: std.meta.BinOp.Or, lhs, rhs } => NamesOutlivesStep.OutlivesOrPair { lhs: lhs, rhs: rhs },
+            _ => NamesOutlivesStep.Fallback { e: e },
+        }
+    } else {
+        match d.exprs[e.id] {
+            std.meta.ExprNode.Is { pattern, .. } => NamesOutlivesStep.ExportPat { pat: pattern },
+            std.meta.ExprNode.Binary { op: std.meta.BinOp.And, lhs, rhs } => NamesOutlivesStep.OutlivesPair { lhs: lhs, rhs: rhs },
+            _ => NamesOutlivesStep.None,
+        }
+    }
+}
+
+priv fn names_quote_node(tree: std.meta.QuoteTree, mut text_bytes: u64) -> NamesQuoteNode fails { Gap } {
+    match tree {
+        .Splice { expr } => .Expr1 { a: expr },
+        .Block { stmts } => .Expr1 { a: stmts },
+        .Lit { literal } => if literal is .Int { .LitInt } else { .None },
+        .Binary { .. } => .Binary,
+        .Field { field, .. } => .Field {
+            splice: if field is .Splice { expr } { .Some(expr) } else { .None },
+        },
+        .Method { member, args, .. } => .Method {
+            splice: if member is .Splice { expr } { .Some(expr) } else { .None },
+            args: args,
+        },
+        .Call { callee, args } => .Expr2 { a: callee, b: args },
+        .Record { ty, fields } => .Expr2 { a: ty, b: fields },
+        .Match { arms, .. } => .Match { arms: arms },
+        .Let { name, ty, .. } => {
+            names_charge_bytes(mut text_bytes, name.len())?
+            .Let { name: name.clone(), ty: ty }
+        }
+        .Local { .. } => .None,
+    }
+}
+
+priv fn names_quote_at(tree: std.meta.QuoteTree, path: Vec<u8>, at: u64, mut text_bytes: u64) -> NamesQuoteNode fails { Gap } {
+    let cur: view std.meta.QuoteTree = tree
+    let i = at
+    loop {
+        if i >= path.len() { return names_quote_node(cur, mut text_bytes)? }
+        let step = path[i]
+        let next: view std.meta.QuoteTree = match cur {
+            .Binary { lhs, rhs, .. } => if step == QSTEP_LHS { lhs } else if step == QSTEP_RHS { rhs } else { fail Gap { what: "names: quote path" } },
+            .Field { base, .. } => if step == QSTEP_BASE { base } else { fail Gap { what: "names: quote path" } },
+            .Method { base, .. } => if step == QSTEP_BASE { base } else { fail Gap { what: "names: quote path" } },
+            .Match { scrutinee, .. } => if step == QSTEP_SCRUTINEE { scrutinee } else { fail Gap { what: "names: quote path" } },
+            .Let { value, body, .. } => if step == QSTEP_VALUE { value } else if step == QSTEP_BODY { body } else { fail Gap { what: "names: quote path" } },
+            .Splice { .. }
+            | .Lit { .. }
+            | .Block { .. }
+            | .Call { .. }
+            | .Record { .. }
+            | .Local { .. } => fail Gap { what: "names: quote path" },
+        }
+        cur = next
+        i += 1
+    }
+}
+
+/// Recorded initializer field permutation for a single `StructInit`/`EnumInit`/`StructUpdate` node.
+priv struct NamesInit { expr: u64, ordinals: Vec<u64> }
+
+/// Metadata recovered while applying a names blob to a canonical `blood.Def`.
+priv struct NamesApplied {
+    label: Option<str>,
+    params: Vec<Vec<str>>,
+    rest: Vec<u8>,
+    inits: Vec<NamesInit>,
+}
+
+priv fn names_read_u(input: [u8], mut at: u64, width: u64) -> u64 fails { Gap } {
+    let n = try { blood.codec.read_le_at(input, at, width)? } catch { Malformed { at: bad } => fail Gap { what: "names: truncated integer at $bad" } }
+    at = at + width
+    n
+}
+
+/// Returns the payload start and length of the length-prefixed text at `at`, validating the
+/// length prefix and truncation without advancing `at` or charging.
+priv fn names_text_span(input: [u8], at: u64) -> (u64, u64) fails { Gap } {
+    let cur = at
+    let n = names_read_u(input, mut cur, 4)?
+    if n > input.len() - cur { fail Gap { what: "names: truncated text at $cur" } }
+    (cur, n)
+}
+
+priv fn names_text_decode(input: [u8], start: u64, n: u64) -> str fails { Gap } {
+    let end = start + n
+    try { std.bytes.to_str(input[start..end])? } catch { Malformed { at: bad } => fail Gap { what: "names: UTF8 at ${start + bad}" } }
+}
+
+priv fn names_read_text(input: [u8], mut at: u64, mut text_bytes: u64) -> str fails { Gap } {
+    let (start, n) = names_text_span(input, at)?
+    let next_bytes = text_bytes
+    names_charge_bytes(mut next_bytes, n)?
+    let text = names_text_decode(input, start, n)?
+    text_bytes = next_bytes
+    at = start + n
+    text
+}
+
+/// Validates the length-prefixed span and atomically charges two `n`-byte copies plus `head` total framing bytes (`head + n + n`, for callers retaining both the decoded string and a clone or length-prefixed wire copy) before decoding UTF-8 or committing `at` and `text_bytes`.
+/// Leaves `text_bytes` and `at` unchanged on failure.
+priv fn names_read_text_copies(input: [u8], mut at: u64, mut text_bytes: u64, head: u64) -> str fails { Gap } {
+    let (start, n) = names_text_span(input, at)?
+    let next_bytes = text_bytes
+    names_charge_text_pair(mut next_bytes, head, n)?
+    let text = names_text_decode(input, start, n)?
+    text_bytes = next_bytes
+    at = start + n
+    text
+}
+
+/// Validates and re-emits the character-ordinal tail shared by encode and apply.
+priv fn names_check_char_ords(input: [u8], start: u64, int_lits: u64, mut visits: u64, mut text_bytes: u64, mut out: Vec<u8>) -> u64 fails { Gap } {
+    if start >= input.len() { fail Gap { what: "names: missing permutation" } }
+    let cur = start
+    let n = names_read_u(input, mut cur, 4)?
+    if n == 0 { fail Gap { what: "names: empty character ordinal tail" } }
+    if n > (input.len() - cur) / 4 { fail Gap { what: "names: truncated character ordinal tail" } }
+    let next_visits = visits
+    names_charge_n(mut next_visits, n)?
+    let next_bytes = text_bytes
+    names_charge_bytes(mut next_bytes, 4 + n * 4)?
+    let scan = cur
+    let prev: u64 = 0
+    for i in 0..n {
+        let k = names_read_u(input, mut scan, 4)?
+        if k >= int_lits { fail Gap { what: "names: character ordinal outside literals" } }
+        if i > 0 && k <= prev { fail Gap { what: "names: character ordinal order" } }
+        prev = k
+    }
+    visits = next_visits
+    text_bytes = next_bytes
+    blood.codec.put_le(mut out, n, 4)
+    let write = cur
+    for _ in 0..n {
+        let k = names_read_u(input, mut write, 4)?
+        blood.codec.put_le(mut out, k, 4)
+    }
+    scan
+}
+
+priv fn names_put_text(mut out: Vec<u8>, text: str) {
+    blood.codec.put_str(mut out, text)
+}
+
+priv fn names_copy_extra_text(input: [u8], mut at: u64, mut text_bytes: u64, mut out: Vec<u8>) -> str fails { Gap } {
+    let text = names_read_text_copies(input, mut at, mut text_bytes, 4)?
+    names_put_text(mut out, text)
+    text
+}
+
+priv fn names_read_label(input: [u8], mut at: u64, mut text_bytes: u64) -> Option<str> fails { Gap } {
+    let cur = at
+    let tag = names_read_u(input, mut cur, 1)?
+    match tag {
+        0 => {
+            names_charge_framed(mut text_bytes, 1, 0)?
+            at = cur
+            .None
+        }
+        1 => {
+            let (start, n) = names_text_span(input, cur)?
+            let next_bytes = text_bytes
+            names_charge_framed(mut next_bytes, 5, n)?
+            let text = names_text_decode(input, start, n)?
+            text_bytes = next_bytes
+            at = start + n
+            .Some(text)
+        }
+        _ => fail Gap { what: "names: invalid label tag" },
+    }
+}
+
+/// Applies presentation names from `blob` directly onto canonical definition `d`, returning
+/// its decoded label, per-function parameter lists, metadata tail (`rest`), and initializer orders.
+priv fn names_apply(mut d: blood.Def, blob: [u8]) -> NamesApplied fails { Gap } {
+    let r = NamesReader {}
+    let label = names_read_label(blob, mut r.at, mut r.text_bytes)?
+    apply_definition(mut d, blob, mut r)?
+    apply_suffix(blob, mut r)?
+    NamesApplied { label, params: r.params, rest: r.extra, inits: r.inits }
+}
+
+/// Clones `d` and restores presentation names from `blob` into a `Shown` view.
+pub fn names_decode(d: blood.Def, blob: [u8]) -> Shown fails { Gap } {
+    let shown = d.clone()
+    let got = names_apply(mut shown, blob)?
+    Shown { label: got.label, def: shown, params: got.params, rest: got.rest }
+}
+
+/// Reads non-canonical initializer field permutations recorded in `blob` for `d`.
+priv fn names_read_orders(d: blood.Def, blob: [u8]) -> Vec<blood.InitOrder> fails { Gap } {
+    let scratch = d.clone()
+    let got = names_apply(mut scratch, blob)?
+    let out: Vec<blood.InitOrder> = []
+    for init in got.inits {
+        if init.expr >= d.exprs.len() { fail Gap { what: "names: initializer expression index" } }
+        let noncanonical = for k in 0..init.ordinals.len() {
+            if init.ordinals[k] != k { break true }
+        } else { false }
+        if noncanonical { out.push(blood.InitOrder { expr: init.expr, positions: init.ordinals.clone() }) }
+    }
+    out
+}
+
+/// Encodes presentation names for `d` without mutating it, returning `(blob, d)`.
+pub fn names_encode_keep(move d: blood.Def, label: Option<str>, move params: Vec<Vec<str>>) -> (Vec<u8>, blood.Def) fails { Gap } {
+    let w = NamesEncoder { params }
+    let empty: Vec<u8> = []
+    let rest = empty.view_of()
+    encode_put_label(mut w, label)?
+    encode_definition(d, rest, mut w)?
+    if w.param_at != w.params.len() { fail Gap { what: "names: unused function parameter lists" } }
+    encode_suffix(rest, mut w)?
+    (w.out, d)
+}
+
+/// Encodes presentation names from `shown` without mutating or cloning `shown.def`.
+priv fn names_encode(shown: Shown) -> Vec<u8> fails { Gap } {
+    let visits: u64 = 0
+    let text_bytes: u64 = 0
+    names_charge_n(mut visits, shown.params.len())?
+    for i in 0..shown.params.len() {
+        names_charge_n(mut visits, shown.params[i].len())?
+        for j in 0..shown.params[i].len() {
+            names_charge_bytes(mut text_bytes, shown.params[i][j].len())?
+        }
+    }
+    names_charge_n(mut visits, shown.locals.len())?
+    for i in 0..shown.locals.len() {
+        names_charge_bytes(mut text_bytes, shown.locals[i].len())?
+    }
+    names_charge_n(mut visits, shown.type_params.len())?
+    for i in 0..shown.type_params.len() {
+        names_charge_bytes(mut text_bytes, shown.type_params[i].len())?
+    }
+    let w = NamesEncoder {
+        visits,
+        text_bytes,
+        params: shown.params.clone(),
+        locals: shown.locals.clone(),
+        type_params: shown.type_params.clone(),
+    }
+    let rest = shown.rest.view_of()
+    encode_put_label(mut w, shown.label)?
+    encode_definition(shown.def, rest, mut w)?
+    if w.param_at != w.params.len() { fail Gap { what: "names: unused function parameter lists" } }
+    if w.locals.len() > 0 && w.bound != w.locals.len() { fail Gap { what: "names: ${w.locals.len()} source binders for ${w.bound}" } }
+    if w.type_params.len() > 0 && w.typed != w.type_params.len() { fail Gap { what: "names: ${w.type_params.len()} source type parameters for ${w.typed}" } }
+    encode_suffix(rest, mut w)?
+    w.out
+}
+
+/// Rewrites a refined type's presentation blob into the blob for its derived `T__rule(v)` function.
+priv fn names_rule(w: World, refined: blood.Hash, label: str) -> Vec<u8> fails { Gap } {
+    let bi = w.blobs.index_of_opt(refined) ?? fail Gap { what: "names: refined blob unavailable" }
+    let raw = w.blobs.values[bi]
+    let src = raw.view_of()
+    let at: u64 = 0
+    let text_bytes: u64 = 0
+    let _ = names_read_label(src, mut at, mut text_bytes)?
+    if names_read_text(src, mut at, mut text_bytes)? != "self" { fail Gap { what: "names: refined binder is not self" } }
+    let out_w = NamesEncoder { text_bytes }
+    if label == "" {
+        encode_put_label(mut out_w, .None)?
+    } else {
+        encode_put_some_label(mut out_w, label)?
+    }
+    encode_put_text(mut out_w, "v")?
+    names_charge_bytes(mut out_w.text_bytes, raw.len() - at)?
+    for i in at..raw.len() { out_w.out.push(raw[i]) }
+    out_w.out
+}

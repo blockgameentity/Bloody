@@ -1,0 +1,238 @@
+/// Unverified candidate scanner for the `leading-dot` rewrite pass: strips the explicit enum
+/// owner prefix on qualified variant expressions and test-role patterns (`E.V` -> `.V`).
+namespace blood.rewrite
+
+/// One unverified `leading-dot` candidate edit and the end offset of its variant member token.
+@derive(Eq)
+pub struct LeadingDotCandidate {
+    pub edit: SpanEdit
+    /// Exclusive byte offset in `text` right after the variant member token (`edit.hi` is `.`).
+    pub member_hi: u64
+}
+
+/// Collect sorted, deduplicated, non-overlapping `LeadingDotCandidate`s that shorten qualified
+/// enum variant references (`E.V`, `pkg.E.V`, `Owner.E.V`) to leading-dot form (`.V`) when `E`'s
+/// resolved target handle is in `enum_variants` and `V` is in that enum's declared variant set.
+///
+/// Returned edits are **unverified** candidates: `blood.rewrite` performs name resolution only,
+/// so callers (such as `blood rewrite` in `blood.drive`) must type-check the spliced workspace
+/// and drop candidates that lack an expected type or introduce errors (for example, unannotated
+/// `let x = E.V` or `fail E1.V` under `fails { E1, E2 }` when both declare `V`).
+///
+/// Returns `[]` immediately when `enum_variants` is empty or `unit.scope` is `.ObserveOnly`.
+/// Skips non-variant members (including trait-op calls on an enum), type positions, `catch`
+/// patterns, `for`/comprehension binders (`PatRole.Binder`), `quote` spans and `.ObserveOnly`
+/// reference sites, `Self` and self-references, lowercase or raw-identifier members, explicit
+/// `<...>` type arguments, paren-free trailing-closure variant calls (`E.V { x => ... }`),
+/// references immediately after `.` (such as `..E.V`), `defer`/`errdefer`
+/// action starts, `>`/`>>` RHS starts, `assert` operands where `blood.assert_takes_operand` rejects
+/// a leading `.`, `fail` operands nested inside `try`/`try`-result/closure/`fork`/`race_ok`/
+/// `defer`/`errdefer`/`with_timeout` (where `fail .V` consults the enclosing function's `fails`
+/// row), and any prefix containing comments or newlines (or whitespace between `.` and `V`).
+pub fn leading_dot_candidates(
+    text: str,
+    unit: Migration.Unit,
+    enum_variants: Map<blood.Hash, Set<str>>,
+    mut session: Option<blood.resolve.Session>,
+    project: blood.Surface -> blood.Names,
+) -> Vec<LeadingDotCandidate> fails { Error } {
+    if enum_variants.is_empty() || unit.scope is .ObserveOnly { return [] }
+    let tree = parse_unit(text, unit)?
+    let item_count = tree.items.len()
+    if item_count == 0 { return [] }
+    let guards = LeadingDotGuards.collect(text, tree)
+    let names = project(tree)
+    let active_session = open_recording_session(mut session, move names, unit)
+    let slot: Vec<blood.Surface> = [move tree]
+    let raw: Vec<LeadingDotCandidate> = []
+    let resolve_err: Option<Error> = .None
+    for k in 0..item_count {
+        let pres = match move blood.resolve.resolve_session_item(mut active_session, mut slot, k.to_u32()) {
+            .Ok { pres } => pres
+            .Rejected => {
+                resolve_err = .Some(Error { kind: .Resolve, message: "item $k failed name resolution" })
+                break
+            }
+            .Unsupported => {
+                resolve_err = .Some(Error { kind: .Resolve, message: "item $k uses an unsupported construct during name resolution" })
+                break
+            }
+        }
+        collect_item_leading_dots(text, enum_variants, guards, pres, mut raw)
+        recycle_presented(mut active_session, move pres)
+    }
+    session = .Some(move active_session)
+    if resolve_err is .Some(err) { fail err }
+    dedup_leading_dot_candidates(move raw)
+}
+
+priv struct LeadingDotGuards {
+    priv quotes: Vec<blood.TextSpan>
+    priv catch_pats: Vec<blood.TextSpan>
+    priv guarded_fails: Vec<blood.TextSpan>
+    priv guarded_starts: std.BTreeSet<u64>
+}
+
+priv fn push_expr_span(tree: blood.Surface, id: blood.SurfaceExprId, mut out: Vec<blood.TextSpan>) {
+    if id.index() < tree.exprs.len() { out.push(tree.exprs[id.index()].span) }
+}
+
+/// Delegate the `assert` operand-start check to `blood.assert_takes_operand` by lexing the exact
+/// slice between `assert` and its operand followed by `.`.
+priv fn assert_takes_dot(text: str, elo: u64, clo: u64) -> bool {
+    if elo >= clo || clo > text.len() { return false }
+    let probe = "${text[elo..clo]}."
+    let .Ok(toks) = (try blood.parse_lex_hole(probe)) else { return false }
+    blood.assert_takes_operand(blood.ParseCursor { tokens: move toks, pos: 0u64, quote_depth: 0u32, pattern: false })
+}
+
+/// Collect syntax-level exclusion spans in one pass over `tree.exprs`:
+/// - `catch` arm patterns (`Try.arms` resolve under `PatRole.Test`, but `catch` forbids `.V`);
+/// - `fail` operands inside inner `TryFrame` scopes whose raised errors may be caught or dropped
+///   instead of matching the enclosing function's `fails` row (`fail_variant_hint_for`);
+/// - operand starts where replacing `E` with `.` shifts parsing (`defer`/`errdefer` action heads,
+///   `>`/`>>` RHS starts that could close earlier `<...>` type args, and `assert` before `.`).
+priv fn LeadingDotGuards.collect(text: str, tree: blood.Surface) -> LeadingDotGuards {
+    let quotes = collect_quote_spans(tree)
+    let n = tree.exprs.len()
+    let pat_n = tree.pats.len()
+    let catch_raw: Vec<blood.TextSpan> = []
+    let scope_raw: Vec<blood.TextSpan> = []
+    let fails_seen: Vec<(blood.TextSpan, blood.TextSpan)> = []
+    let guarded_starts: std.BTreeSet<u64> = std.BTreeSet.new()
+    for e in tree.exprs {
+        if span_in_ranges(e.span, quotes.view_of()) { continue }
+        match e.kind {
+            .Try { body, arms, .. } => {
+                push_expr_span(tree, body, mut scope_raw)
+                for arm in arms {
+                    if arm.pat.index() < pat_n { catch_raw.push(tree.pats[arm.pat.index()].span) }
+                }
+            }
+            .Closure { body, .. } | .Fork { body } | .WithTimeout { body, .. } =>
+                push_expr_span(tree, body, mut scope_raw)
+            .TryResult { operand } => push_expr_span(tree, operand, mut scope_raw)
+            .Race { arms, ok_only: true } => {
+                for arm in arms { push_expr_span(tree, arm, mut scope_raw) }
+            }
+            .Defer { action, .. } | .Errdefer { action, .. } => {
+                push_expr_span(tree, action, mut scope_raw)
+                if action.index() < n { let _ = guarded_starts.insert(tree.exprs[action.index()].span.lo.to_u64()) }
+            }
+            .Binary { op: .Gt | .Shr, rhs, .. } => {
+                if rhs.index() < n { let _ = guarded_starts.insert(tree.exprs[rhs.index()].span.lo.to_u64()) }
+            }
+            .Assert { cond } => {
+                if cond.index() < n {
+                    let clo = tree.exprs[cond.index()].span.lo.to_u64()
+                    if !assert_takes_dot(text, e.span.lo.to_u64(), clo) {
+                        let _ = guarded_starts.insert(clo)
+                    }
+                }
+            }
+            .Fail { value } => {
+                if value.index() < n { fails_seen.push((e.span, tree.exprs[value.index()].span)) }
+            }
+            _ => ()
+        }
+    }
+    let scopes = merge_spans(move scope_raw)
+    let fail_raw: Vec<blood.TextSpan> = []
+    if scopes.len() > 0 {
+        for (fsp, vsp) in fails_seen {
+            if span_in_ranges(fsp, scopes.view_of()) { fail_raw.push(vsp) }
+        }
+    }
+    LeadingDotGuards {
+        quotes,
+        catch_pats: merge_spans(move catch_raw),
+        guarded_fails: merge_spans(move fail_raw),
+        guarded_starts,
+    }
+}
+
+priv fn collect_item_leading_dots(
+    text: str,
+    enum_variants: Map<blood.Hash, Set<str>>,
+    guards: LeadingDotGuards,
+    pres: blood.resolve.Presented,
+    mut out: Vec<LeadingDotCandidate>,
+) {
+    let exprs = pres.draft.def.exprs.view_of()
+    for site in pres.ref_sites {
+        if !site.is_member || site.self_ref || site.kind is .ObserveOnly { continue }
+        let .Some(th) = site.target else { continue }
+        let .Some(variants) = enum_variants.get_view(th) else { continue }
+        if span_in_ranges(site.span, guards.quotes.view_of()) { continue }
+        let is_call = false
+        let expected_member: Option<str> = match site.expr_id {
+            .Some(eid) => {
+                let eidx = eid.to_u64()
+                if eidx >= exprs.len() || span_in_ranges(site.span, guards.guarded_fails.view_of()) { continue }
+                let name = match exprs[eidx] {
+                    .EnumInit { type_args, variant, .. } if type_args.len() == 0 => variant
+                    .Call { type_args, has_member: true, member, .. } if type_args.len() == 0 => { is_call = true; member }
+                    _ => continue
+                }
+                if !variants.contains(name) { continue }
+                .Some(name.clone())
+            }
+            .None => {
+                if !(site.pat_role is .Some(.Test)) || span_in_ranges(site.span, guards.catch_pats.view_of()) { continue }
+                .None
+            }
+        }
+        let .Some(ps) = extract_ref_path(text, site) else { continue }
+        if ps.segs.len() == 0 || ps.segs[0] == "Self" { continue }
+        if ps.lo > 0 && text.byte(ps.lo - 1) == '.' { continue }
+        if guards.guarded_starts.contains(ps.lo) { continue }
+        let dot = skip_horiz_ws(text, ps.hi)
+        if dot >= text.len() || text.byte(dot) != '.' { continue }
+        if trivia_has_comment(text, ps.lo, dot) || trivia_has_newline(text, ps.lo, dot) { continue }
+        let mem_lo = dot + 1
+        if mem_lo >= text.len() || !std.text.is_ascii_upper(text.byte(mem_lo)) { continue }
+        let mem_hi = mem_lo + 1
+        while mem_hi < text.len() && blood.lex_word_byte(text.byte(mem_hi)) { mem_hi += 1 }
+        let member = text[mem_lo..mem_hi]
+        if expected_member is .Some(want) && member != want { continue }
+        if expected_member is .None && !variants.contains(member) { continue }
+        if is_call {
+            // Paren-free trailing-closure calls (`E.V { x => ... }`) cannot shorten to `.V { ... }`,
+            // which the parser routes to struct-variant construction instead of a call.
+            let after = skip_horiz_ws(text, mem_hi)
+            if after >= text.len() || text.byte(after) != '(' { continue }
+        }
+        let .Ok(toks) = (try lex_slice(text, mem_lo, mem_hi)) else { continue }
+        if non_end_len(toks.view_of()) != 1 || !blood.is_dot_literal_member(toks[0]) { continue }
+        out.push(LeadingDotCandidate { edit: SpanEdit { lo: ps.lo, hi: dot, after: "" }, member_hi: mem_hi })
+    }
+}
+
+/// Sort candidates by `(lo asc, hi desc)`, collapse identical duplicates, and drop every member of
+/// any connected overlapping span group.
+priv fn dedup_leading_dot_candidates(move raw: Vec<LeadingDotCandidate>) -> Vec<LeadingDotCandidate> {
+    if raw.len() <= 1 { return raw }
+    raw.sort_by { a, b => a.edit.lo.cmp(b.edit.lo).then(b.edit.hi.cmp(a.edit.hi)) }
+    let out: Vec<LeadingDotCandidate> = Vec.with_capacity(raw.len())
+    let group_lo: u64 = 0
+    let group_hi: u64 = 0
+    let has_group = false
+    let conflicted = false
+    for cur in move raw {
+        if has_group && spans_overlap(group_lo, group_hi, cur.edit.lo, cur.edit.hi) {
+            if !conflicted && out[out.len() - 1] == cur { continue }
+            if !conflicted {
+                out.truncate(out.len() - 1)
+                conflicted = true
+            }
+            if cur.edit.hi > group_hi { group_hi = cur.edit.hi }
+            continue
+        }
+        group_lo = cur.edit.lo
+        group_hi = cur.edit.hi
+        has_group = true
+        conflicted = false
+        out.push(move cur)
+    }
+    out
+}

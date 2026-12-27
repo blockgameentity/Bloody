@@ -1,0 +1,171 @@
+/// Canonical physical path resolution for existing files and directories across hosts.
+namespace std
+
+/// Darwin `F_GETPATH` (`<sys/fcntl.h>`): returns the kernel's path for an open descriptor.
+priv const DARWIN_F_GETPATH: i32 = 50
+
+/// Buffer capacity for Darwin `F_GETPATH` (`MAXPATHLEN` is 1024, rounded up with slack).
+priv const DARWIN_PATH_MAX: u64 = 1040
+
+priv fn physical_path_slice_ptr(s: [u8]) -> u64 = @intrinsic("rt_slice_ptr")
+
+priv fn physical_path_io_errno(kind: std.sys.IoKind) -> i32 {
+    match kind {
+        .NotFound => std.os.ENOENT
+        .Denied => std.os.EACCES
+        .NotPermitted => std.os.EPERM
+        .Exists => std.os.EEXIST
+        .NotDir => std.os.ENOTDIR
+        .IsDir => std.os.EISDIR
+        .Invalid => std.os.EINVAL
+        .NotEmpty => std.os.ENOTEMPTY
+        .TimedOut => std.os.ETIMEDOUT
+        .BrokenPipe => std.os.EPIPE
+        .WouldBlock => std.os.EAGAIN
+        .UnexpectedEof => std.os.EINVAL
+        .Other { code } => code
+    }
+}
+
+priv fn physical_path_darwin(path: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)?
+    defer std.os.close_quiet(move fd)
+    std.sys.darwin_fd_path(fd.borrow().raw_fd())?
+}
+
+/// Returns the kernel's path for an open Darwin descriptor via `F_GETPATH`, retrying `EINTR` and
+/// failing `EINVAL` when the returned path is empty, unterminated, or not valid UTF-8.
+priv fn std.sys.darwin_fd_path(raw_fd: i32) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let buf = std.bytes.Bytes.with_capacity(DARWIN_PATH_MAX)
+    buf.resize(DARWIN_PATH_MAX, 0)
+    let ptr = physical_path_slice_ptr(buf.slice_mut(0, DARWIN_PATH_MAX))
+    loop {
+        let step: std.os.Attempt<i32> = try {
+            .Done(std.os.Libc.fcntl_ptr(raw_fd, DARWIN_F_GETPATH, ptr)?)
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code)
+        }
+        if std.os.settle(step)? is .Some { break }
+    }
+    let raw = buf.view_of()
+    let len = std.bytes.find_byte(raw, 0, raw.len(), 0)
+    if len == 0 || len >= raw.len() {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    try {
+        buf.to_str_range(0, len)?
+    } catch {
+        std.Malformed => fail std.os.Errno { code: std.os.EINVAL }
+    }
+}
+
+priv fn physical_path_win_open(path: str, flags: u32) -> u64 fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let stk = std.sys.WinWideScratch { units: [0u16; 272] }
+        let heap: Vec<u16> = Vec.new()
+        let enc = win_encode_path_errno(path, mut stk, mut heap)?
+        let path_ptr: u64 = match enc.storage {
+            .Stack => win_wide_scratch_addr(stk)
+            .Heap => win_fs_u16_ptr(heap.view_of())
+        }
+        let h: u64 = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.create_file_w(
+                std.rt.win_opt_ptr(path_ptr),
+                WIN_FILE_READ_ATTRIBUTES,
+                std.sys.WIN_SHARE_ALL,
+                .None,
+                WIN_OPEN_EXISTING,
+                flags,
+                0,
+            )
+        }
+        let open_gle: u32 = if h == std.os.WIN_INVALID_HANDLE {
+            provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        } else {
+            0
+        }
+        let nul_ok = win_wide_keep_alive_nul(enc, stk, heap.view_of())
+        if !nul_ok {
+            if h != std.os.WIN_INVALID_HANDLE {
+                let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+            }
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        if h == std.os.WIN_INVALID_HANDLE {
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(open_gle) }
+        }
+        h
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+priv fn physical_path_windows(path: str) -> str fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let h = physical_path_win_open(path, WIN_FLAG_BACKUP_SEMANTICS)?
+        defer { let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) } }
+        let wide = win_final_path_wide(h)?
+        let raw = try {
+            std.sys.utf16_to_utf8(wide)?
+        } catch {
+            std.sys.Utf16Invalid => fail std.os.Errno { code: std.os.EINVAL }
+        }
+        let norm = win_normalize_verbatim_prefix(raw.clone(), "\\\\?\\")
+        if norm == raw { return raw }
+        let .Some(orig_id) = win_query_file_id_info(h) else { return raw }
+        let reopen_flags = WIN_FLAG_BACKUP_SEMANTICS | WIN_FLAG_OPEN_REPARSE_POINT
+        let .Ok(nh) = (try physical_path_win_open(norm, reopen_flags)) else { return raw }
+        defer { let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(nh) } }
+        if win_query_file_id_info(nh) is .Some(norm_id) && norm_id == orig_id {
+            norm
+        } else {
+            raw
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+priv fn physical_path_linux(path: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let _ = std.os.stat_bytes(path)?
+    let resolved = try {
+        provide { std.sys.SystemFs } { std.sys.Fs.resolve(path)? }
+    } catch {
+        std.sys.IoError { kind, .. } => fail std.os.Errno { code: physical_path_io_errno(kind) }
+    }
+    let st = std.os.lstat(resolved)?
+    if resolve_needs_dir_in(.Posix, path) && !(std.sys.stat_meta(st).kind is .Dir) {
+        fail std.os.Errno { code: std.os.ENOTDIR }
+    }
+    resolved
+}
+
+/// Resolves an existing file or directory `path` to its absolute physical path with symlinks
+/// expanded and `.` / `..` segments folded. Fails `ENOENT` when `path` is empty or any component
+/// (including the final one) is missing on POSIX, and `EINVAL` on interior NUL bytes or non-UTF-8
+/// paths. On Windows, ordinary (non-verbatim) paths have `.` and `..` folded lexically by Win32
+/// before `CreateFileW` opens them, so `missing\..\existing` resolves to `existing` without
+/// inspecting `missing` (while POSIX fails `ENOENT`).
+///
+/// On macOS (`F_GETPATH`) and Windows (`GetFinalPathNameByHandleW`), the returned path uses the
+/// filesystem's stored case. On macOS, `F_GETPATH` opens the target with `O_RDONLY`, so search-only
+/// (`0111`) directories fail with `EACCES`. On Windows, a leading `\\?\` verbatim prefix is
+/// stripped only when reopening the normalized path without following reparse points yields the
+/// same `FileIdInfo` identity; otherwise the verbatim path is kept. On Linux, symlink expansion
+/// and dot folding run via [[std.sys.SystemFs]] and do not recover stored case on
+/// case-insensitive Linux mounts. Other targets fail `ENOSYS`.
+pub fn std.os.physical_path(path: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    if path.len() == 0 { fail std.os.Errno { code: std.os.ENOENT } }
+    if std.text.find_byte_in(path, 0, path.len(), 0) < path.len() {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    if std.os.target() is .MacOs {
+        physical_path_darwin(path)?
+    } else if std.os.target() is .Windows {
+        physical_path_windows(path)?
+    } else if std.os.linux() {
+        physical_path_linux(path)?
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}

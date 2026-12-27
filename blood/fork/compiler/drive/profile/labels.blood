@@ -1,0 +1,599 @@
+/// `blood profile` on K2: the selected closed program and its checked BIR come from one
+/// read-only evaluation; B1 emits the release objects, a profile evaluation emits with
+/// `LocateMode.Profile` and optimization remarks so its measured build never shares an ordinary
+/// release shard. `--prove` reads the checked BIR units, never a bank lookup.
+namespace blood.drive;
+
+/// Names, files and BIR facts for one closed program, keyed by symbol hex.
+struct ProfK2Labels {
+    hex_by_id: Map<blood.link.UnitId, str>
+    labels: Map<str, (str, str)>
+    facts: Map<str, ProfBirFacts>
+    glue_labels: Map<str, ProfGlueLabel> = Map.new()
+    nominal_labels: Map<blood.link.LayoutId, str> = Map.new()
+}
+
+/// Static `.o` and `objdump` findings and hot-function rows, keyed by symbol hex so distinct
+/// generic specializations sharing a display name stay separate.
+struct ProfK2StaticAcc {
+    all: Vec<ProfileFinding>
+    hot_list: Vec<ProfileHotFn>
+    hot_keys: Vec<str>
+    hot_by_sym: Map<str, u64>
+    alloc_sites: Vec<ProfileAllocSite>
+    trap_seen: Set<str>
+    obj_seen: Set<str>
+    od_seen: Set<str>
+}
+
+fn prof_k2_static_acc() -> ProfK2StaticAcc {
+    ProfK2StaticAcc {
+        all: [],
+        hot_list: [],
+        hot_keys: [],
+        hot_by_sym: Map.new<str, u64>(),
+        alloc_sites: [],
+        trap_seen: Set.new<str>(),
+        obj_seen: Set.new<str>(),
+        od_seen: Set.new<str>(),
+    }
+}
+
+priv fn prof_k2_sym_key(sym_hex: str, raw_sym: str) -> str {
+    if sym_hex != "" { sym_hex.clone() } else { "raw:${prof_strip_under(raw_sym)}" }
+}
+
+fn prof_k2_scan_object_bytes(
+    bv: [u8],
+    labels: ProfK2Labels,
+    bucket_of: Map<str, blood.emit.ShardBucket>,
+    memo_of: Map<str, blood.Hash>,
+    mirrored: Map<blood.emit.ShardBucket, Set<blood.Hash>>,
+    rt_hexes: Vec<str>,
+    spill_fns: Set<str>,
+    filter: str,
+    want_alloc: bool,
+    mut acc: ProfK2StaticAcc,
+) {
+    for ofn in profile_scan_object(bv) {
+        let hx = prof_sym_hex(ofn.sym)
+        if hx != "" && !acc.obj_seen.insert(hx.clone()) { continue }
+        let raw_sym = prof_strip_under(ofn.sym)
+        let base_dem = prof_demangle(ofn.sym)
+        let raw_dem = prof_demangle_with(ofn.sym, labels.glue_labels)
+        let sym_key = prof_k2_sym_key(hx, raw_sym)
+        let fo: Option<ProfBirFacts> = if hx != "" {
+            match labels.facts.lookup(hx) {
+                .Some(f) => Option.Some(f)
+                .None => match labels.labels.get_view(hx) {
+                    .Some(lb) => Option.Some(ProfBirFacts { name: lb.0.clone(), file: lb.1.clone() })
+                    .None => Option<ProfBirFacts>.None
+                }
+            }
+        } else if raw_dem != base_dem {
+            Option.Some(ProfBirFacts { name: raw_dem.clone(), file: "" })
+        } else {
+            Option<ProfBirFacts>.None
+        }
+        let ev = Map.new<str, str>()
+        if bucket_of.lookup(hx) is .Some(cb) {
+            if fo is .Some(bf) { for ch in bf.loop_callees { prof_mark_evicted(ch, "", cb, bucket_of, memo_of, mirrored, labels.facts, mut ev) } }
+            for rh in rt_hexes { prof_mark_evicted(rh, "runtime helper ", cb, bucket_of, memo_of, mirrored, labels.facts, mut ev) }
+        }
+        let rmk = if hx != "" {
+            if spill_fns.contains(hx) { SpillRemark.Present } else { SpillRemark.Absent }
+        } else if spill_fns.contains(raw_sym) {
+            SpillRemark.Present
+        } else {
+            SpillRemark.Absent
+        }
+        let orelocs = if want_alloc { ofn.relocs.clone() } else { [] }
+        let hrow = profile_analyze_fn(ofn, bv[ofn.code_off..(ofn.code_off + ofn.code_len)], fo, ev, rmk, mut acc.all)
+        let matches_flt = (filter == "" && !prof_is_rt_stub(hrow.fn_name)) || (filter != "" && (hrow.fn_name.contains(filter) || raw_dem.contains(filter)))
+        if want_alloc && matches_flt {
+            if profile_alloc_site_of(hrow.fn_name, hrow.file, orelocs) is .Some(asite) { acc.alloc_sites.push(asite) }
+        }
+        if hrow.traps > 0 { let _ = acc.trap_seen.insert(sym_key.clone()) }
+        if matches_flt && acc.hot_by_sym.get_cloned(sym_key) is .None {
+            acc.hot_by_sym.insert(sym_key.clone(), acc.hot_list.len())
+            acc.hot_list.push(hrow)
+            acc.hot_keys.push(sym_key)
+        }
+    }
+}
+
+fn prof_k2_merge_objdump(
+    rows: Vec<ProfStaticFn>,
+    labels: Map<str, (str, str)>,
+    glue_labels: Map<str, ProfGlueLabel>,
+    filter: str,
+    mut acc: ProfK2StaticAcc,
+) {
+    for od in rows {
+        let raw_sym = if od.raw_sym != "" { prof_strip_under(od.raw_sym) } else { prof_strip_under(od.fn_name) }
+        let sym_key = prof_k2_sym_key(od.sym_hex, raw_sym)
+        if !acc.od_seen.insert(sym_key.clone()) { continue }
+        let od_dem = if od.raw_sym != "" { prof_demangle_with(od.raw_sym, glue_labels) } else { od.fn_name.clone() }
+        let (od_name, fpath) = match labels.get_view(od.sym_hex) {
+            .Some(lb) => (lb.0.clone(), lb.1.clone())
+            .None => (od_dem, "")
+        }
+        if filter != "" && !od_name.contains(filter) && !od.fn_name.contains(filter) && !raw_sym.contains(filter) { continue }
+        if acc.hot_by_sym.get_cloned(sym_key) is .Some(hi) {
+            let cur = acc.hot_list[hi].clone()
+            acc.hot_list[hi] = ProfileHotFn {
+                vec_bytes: if od.vec_bytes > cur.vec_bytes { od.vec_bytes } else { cur.vec_bytes },
+                avx2_ops: cur.avx2_ops + od.avx2_ops,
+                zmm_ops: cur.zmm_ops + od.zmm_ops,
+                vmovmskps_ops: cur.vmovmskps_ops + od.vmovmskps_ops,
+                size_bytes: if cur.size_bytes > 0 { cur.size_bytes } else { od.size_bytes },
+                ..cur
+            }
+        }
+        if od.vmovmskps_ops > 0 {
+            acc.all.push(ProfileFinding {
+                kind: ProfileKind.SimdHazardInLoop, fn_name: od_name.clone(), file: fpath.clone(), line: 0u32,
+                count: od.vmovmskps_ops, cause: "scalarized vmovmskps (${od.vmovmskps_ops} ops)",
+                fix: "use AVX2 32-byte vpmovmskb path or refresh backing std-store",
+            })
+        }
+        if od.zmm_ops > 0 && (od.k_mask_ops > 0 || od.size_bytes <= 256 || od.zmm_ops <= 4) {
+            acc.all.push(ProfileFinding {
+                kind: ProfileKind.SimdHazardInLoop, fn_name: od_name.clone(), file: fpath.clone(), line: 0u32,
+                count: od.zmm_ops, cause: "short-vector AVX-512 zmm (${od.zmm_ops} zmm, ${od.k_mask_ops} k-mask, ${od.size_bytes}B)",
+                fix: "check IPC against x86-64-v3 (256-bit ymm) on Zen 4",
+            })
+        }
+        if od.trap_calls > 0 && !acc.trap_seen.contains(sym_key) && (filter != "" || !prof_is_rt_stub(od_name)) {
+            let _ = acc.trap_seen.insert(sym_key)
+            acc.all.push(ProfileFinding {
+                kind: ProfileKind.LoopTrap, fn_name: od_name, file: fpath, line: 0u32,
+                count: od.trap_calls, cause: "surviving trap/bounds_check call in machine code (${od.trap_calls})",
+                fix: TRAP_FALLBACK_FIX,
+            })
+        }
+    }
+}
+
+/// Every linked unit's declared name: a closed K2 bundle keeps no signature names of its own.
+priv fn prof_k2_unit_names(link: blood.query.LinkInputs) -> Map<blood.link.UnitId, blood_core.DefName> {
+    let out = Map.new<blood.link.UnitId, blood_core.DefName>()
+    for row in link.units { out.insert(row.id, row.name.clone()) }
+    out
+}
+
+/// The file a declared name was captured from. Keyed by the full `DefName`, package included,
+/// so two packages' same-named `priv` helpers never borrow each other's file.
+priv fn prof_k2_site_path(sites: ImportSites, name: blood_core.DefName) -> str {
+    if sites.names.get_view(name) is .Some(site) { return pkg_trap_short_path(name.pkg, site.path) ?? site.path.clone() }
+    if query_unit_source(sites, name, blood.emit.SourceRequest.Traps) is .Some(src) { return src.file.clone() }
+    ""
+}
+
+priv fn prof_k2_sym_private_path(sym: Option<compiler.SymbolName>) -> str {
+    match sym {
+        Option.Some { value: compiler.SymbolName.Private { file, .. } } => file.clone()
+        Option.Some { value: compiler.SymbolName.Public { .. } }
+        | Option.Some { value: compiler.SymbolName.Lifted { .. } }
+        | Option.Some { value: compiler.SymbolName.Entry { .. } }
+        | Option.None => ""
+    }
+}
+
+priv fn prof_k2_subject_def(
+    subj: blood.DefSubject,
+    def_by_id: Map<blood_core.DefId, blood_core.DefName>,
+    def_by_hash: Map<blood.Hash, blood_core.DefName>,
+) -> Option<blood_core.DefName> {
+    match subj {
+        blood.DefSubject.Definition { hi, lo } => {
+            if def_by_id.get_cloned(blood_core.DefId { hi, lo }) is .Some(n) {
+                return .Some(n)
+            }
+            def_by_hash.get_cloned(blood.DefSubject.id(subj))
+        }
+        blood.DefSubject.Lifted { .. } | blood.DefSubject.Instance { .. } => Option<blood_core.DefName>.None
+    }
+}
+
+priv fn prof_k2_parent_path(
+    sites: ImportSites,
+    prog: blood.query.ClosedBundle,
+    unit_names: Map<blood.link.UnitId, blood_core.DefName>,
+    def_by_id: Map<blood_core.DefId, blood_core.DefName>,
+    def_by_hash: Map<blood.Hash, blood_core.DefName>,
+    unit_by_hash: Map<blood.Hash, u64>,
+    start: blood.Hash,
+) -> str {
+    let cur = start
+    let max_hops = prog.units.len() + 1u64
+    for _ in 0u64..max_hops {
+        if def_by_hash.get_view(cur) is .Some(n) {
+            let p = prof_k2_site_path(sites, n)
+            if p != "" { return p }
+        }
+        let .Some(ui) = unit_by_hash.get_cloned(cur) else { return "" }
+        let pu = prog.units[ui]
+        if unit_names.get_view(pu.id) is .Some(n) {
+            let p = prof_k2_site_path(sites, n)
+            if p != "" { return p }
+        }
+        match pu.unit.origin {
+            blood.link.LinkOrigin.Plain => {
+                if def_by_hash.get_view(pu.content) is .Some(n) {
+                    let p = prof_k2_site_path(sites, n)
+                    if p != "" { return p }
+                }
+                return prof_k2_sym_private_path(pu.unit.symbol)
+            }
+            blood.link.LinkOrigin.Instance { key } => {
+                match key.def {
+                    blood.DefSubject.Definition { .. } => {
+                        if prof_k2_subject_def(key.def, def_by_id, def_by_hash) is .Some(n) {
+                            let p = prof_k2_site_path(sites, n)
+                            if p != "" { return p }
+                        }
+                        return prof_k2_sym_private_path(pu.unit.symbol)
+                    }
+                    blood.DefSubject.Lifted { parent, .. } => { cur = parent }
+                    blood.DefSubject.Instance { id } => { cur = id }
+                }
+            }
+            blood.link.LinkOrigin.Lifted { parent, .. } => { cur = parent }
+        }
+    }
+    ""
+}
+
+priv fn prof_k2_origin_path(
+    sites: ImportSites,
+    prog: blood.query.ClosedBundle,
+    cu: blood.query.FinalUnit,
+    unit_names: Map<blood.link.UnitId, blood_core.DefName>,
+    def_by_id: Map<blood_core.DefId, blood_core.DefName>,
+    def_by_hash: Map<blood.Hash, blood_core.DefName>,
+    unit_by_hash: Map<blood.Hash, u64>,
+) -> str {
+    match cu.unit.origin {
+        blood.link.LinkOrigin.Plain => {
+            if unit_names.get_view(cu.id) is .Some(n) {
+                let p = prof_k2_site_path(sites, n)
+                if p != "" { return p }
+            }
+            if def_by_hash.get_view(cu.content) is .Some(n) {
+                let p = prof_k2_site_path(sites, n)
+                if p != "" { return p }
+            }
+            if def_by_hash.get_view(cu.unit.id) is .Some(n) {
+                let p = prof_k2_site_path(sites, n)
+                if p != "" { return p }
+            }
+            prof_k2_sym_private_path(cu.unit.symbol)
+        }
+        blood.link.LinkOrigin.Instance { key } => {
+            if unit_names.get_view(cu.id) is .Some(n) {
+                let p = prof_k2_site_path(sites, n)
+                if p != "" { return p }
+            }
+            match key.def {
+                blood.DefSubject.Definition { .. } => {
+                    if prof_k2_subject_def(key.def, def_by_id, def_by_hash) is .Some(n) {
+                        let p = prof_k2_site_path(sites, n)
+                        if p != "" { return p }
+                    }
+                    prof_k2_sym_private_path(cu.unit.symbol)
+                }
+                blood.DefSubject.Lifted { parent, .. } => prof_k2_parent_path(sites, prog, unit_names, def_by_id, def_by_hash, unit_by_hash, parent)
+                blood.DefSubject.Instance { id } => prof_k2_parent_path(sites, prog, unit_names, def_by_id, def_by_hash, unit_by_hash, id)
+            }
+        }
+        blood.link.LinkOrigin.Lifted { parent, .. } => {
+            let p = prof_k2_parent_path(sites, prog, unit_names, def_by_id, def_by_hash, unit_by_hash, parent)
+            if p != "" { return p }
+            if unit_names.get_view(cu.id) is .Some(n) { return prof_k2_site_path(sites, n) }
+            ""
+        }
+    }
+}
+
+priv fn prof_k2_hash_def_label(
+    prog: blood.query.ClosedBundle,
+    def_by_hash: Map<blood.Hash, blood_core.DefName>,
+    h: blood.Hash,
+) -> Option<str> {
+    if def_by_hash.get_view(h) is .Some(n) {
+        return .Some(blood.declared_join(n.ns, n.label))
+    }
+    prof_k2_def_row_label(prog, h)
+}
+
+priv fn prof_k2_subject_label(
+    subj: blood.DefSubject,
+    prog: blood.query.ClosedBundle,
+    unit_names: Map<blood.link.UnitId, blood_core.DefName>,
+    def_by_id: Map<blood_core.DefId, blood_core.DefName>,
+    def_by_hash: Map<blood.Hash, blood_core.DefName>,
+    unit_by_hash: Map<blood.Hash, u64>,
+) -> Option<str> {
+    let cur = subj
+    let max_hops = prog.units.len() + 1u64
+    for _ in 0u64..max_hops {
+        match cur {
+            blood.DefSubject.Definition { .. } => {
+                if prof_k2_subject_def(cur, def_by_id, def_by_hash) is .Some(n) {
+                    return .Some(blood.declared_join(n.ns, n.label))
+                }
+                return prof_k2_def_row_label(prog, blood.DefSubject.id(cur))
+            }
+            blood.DefSubject.Instance { id } => {
+                if prof_k2_hash_def_label(prog, def_by_hash, id) is .Some(lbl) {
+                    return .Some(lbl)
+                }
+                let .Some(ui) = unit_by_hash.get_cloned(id) else { return Option<str>.None }
+                let pu = prog.units[ui]
+                if unit_names.get_view(pu.id) is .Some(n) {
+                    return .Some(blood.declared_join(n.ns, n.label))
+                }
+                match pu.unit.origin {
+                    blood.link.LinkOrigin.Instance { key } => { cur = key.def }
+                    blood.link.LinkOrigin.Plain => {
+                        if prof_k2_hash_def_label(prog, def_by_hash, pu.content) is .Some(lbl) {
+                            return .Some(lbl)
+                        }
+                        return prof_k2_hash_def_label(prog, def_by_hash, pu.unit.id)
+                    }
+                    blood.link.LinkOrigin.Lifted { .. } => return Option<str>.None
+                }
+            }
+            blood.DefSubject.Lifted { .. } => return Option<str>.None
+        }
+    }
+    Option<str>.None
+}
+
+priv fn prof_k2_non_lifted_base_label(
+    prog: blood.query.ClosedBundle,
+    cu: blood.query.FinalUnit,
+    unit_names: Map<blood.link.UnitId, blood_core.DefName>,
+    def_by_id: Map<blood_core.DefId, blood_core.DefName>,
+    def_by_hash: Map<blood.Hash, blood_core.DefName>,
+    unit_by_hash: Map<blood.Hash, u64>,
+) -> str {
+    if unit_names.get_view(cu.id) is .Some(n) {
+        return blood.declared_join(n.ns, n.label)
+    }
+    match cu.unit.origin {
+        blood.link.LinkOrigin.Instance { key } => {
+            if prof_k2_subject_label(key.def, prog, unit_names, def_by_id, def_by_hash, unit_by_hash) is .Some(lbl) && lbl.len() > 0 {
+                return lbl
+            }
+            if prof_k2_hash_def_label(prog, def_by_hash, cu.content) is .Some(lbl) && lbl.len() > 0 {
+                return lbl
+            }
+            if prof_k2_hash_def_label(prog, def_by_hash, cu.unit.id) is .Some(lbl) && lbl.len() > 0 {
+                return lbl
+            }
+        }
+        blood.link.LinkOrigin.Plain => {
+            if prof_k2_hash_def_label(prog, def_by_hash, cu.content) is .Some(lbl) && lbl.len() > 0 {
+                return lbl
+            }
+            if prof_k2_hash_def_label(prog, def_by_hash, cu.unit.id) is .Some(lbl) && lbl.len() > 0 {
+                return lbl
+            }
+        }
+        blood.link.LinkOrigin.Lifted { .. } => ()
+    }
+    match cu.unit.symbol {
+        .Some(sym) => compiler.symbol_fn_label(sym)
+        .None => ""
+    }
+}
+
+priv fn prof_k2_parent_hash_label(
+    prog: blood.query.ClosedBundle,
+    unit_names: Map<blood.link.UnitId, blood_core.DefName>,
+    def_by_id: Map<blood_core.DefId, blood_core.DefName>,
+    def_by_hash: Map<blood.Hash, blood_core.DefName>,
+    base_by_sym: Map<compiler.SymbolHash, str>,
+    base_by_hash: Map<blood.Hash, str>,
+    unit_by_hash: Map<blood.Hash, u64>,
+    start: blood.Hash,
+) -> Option<str> {
+    if base_by_hash.get_cloned(start) is .Some(lbl) { return .Some(lbl) }
+    let cur = start
+    let ordinals: Vec<u32> = []
+    let root_lbl: Option<str> = Option<str>.None
+    let max_hops = prog.units.len() + 1u64
+    for _ in 0u64..max_hops {
+        if base_by_hash.get_cloned(cur) is .Some(lbl) {
+            root_lbl = Option.Some(lbl)
+            break
+        }
+        if prof_k2_hash_def_label(prog, def_by_hash, cur) is .Some(lbl) {
+            root_lbl = Option.Some(lbl)
+            break
+        }
+        let .Some(ui) = unit_by_hash.get_cloned(cur) else { break }
+        let pu = prog.units[ui]
+        if pu.unit.symbol is Option.Some { value: compiler.SymbolName.Lifted { parent: psh, ordinal, .. } } {
+            ordinals.push(ordinal)
+            if base_by_sym.get_cloned(psh) is .Some(lbl) {
+                root_lbl = Option.Some(lbl)
+                break
+            }
+            if pu.unit.origin is blood.link.LinkOrigin.Lifted { parent: ph, .. } {
+                cur = ph
+                continue
+            }
+            break
+        }
+        if pu.unit.origin is blood.link.LinkOrigin.Lifted { parent: ph, ordinal } {
+            ordinals.push(ordinal)
+            cur = ph
+            continue
+        }
+        if pu.unit.origin is blood.link.LinkOrigin.Instance { key } {
+            if key.def is blood.DefSubject.Lifted { parent: ph, ordinal } {
+                ordinals.push(ordinal)
+                cur = ph
+                continue
+            }
+            if unit_names.get_view(pu.id) is .Some(n) {
+                root_lbl = Option.Some(blood.declared_join(n.ns, n.label))
+            } else {
+                root_lbl = prof_k2_subject_label(key.def, prog, unit_names, def_by_id, def_by_hash, unit_by_hash)
+            }
+            break
+        }
+        if unit_names.get_view(pu.id) is .Some(n) {
+            root_lbl = Option.Some(blood.declared_join(n.ns, n.label))
+        }
+        break
+    }
+    let acc = root_lbl
+    let zero_sh = compiler.SymbolHash { a: 0u64, b: 0u64, c: 0u64, d: 0u64 }
+    let k = ordinals.len()
+    while k > 0u64 {
+        k -= 1u64
+        let step = compiler.symbol_fn_label_with_parent(compiler.lifted_symbol(zero_sh, ordinals[k]), acc)
+        acc = if step.len() > 0 { Option.Some(step) } else { Option<str>.None }
+    }
+    acc
+}
+
+priv fn prof_k2_lifted_label(
+    prog: blood.query.ClosedBundle,
+    cu: blood.query.FinalUnit,
+    parent: blood.Hash,
+    ordinal: u32,
+    unit_names: Map<blood.link.UnitId, blood_core.DefName>,
+    def_by_id: Map<blood_core.DefId, blood_core.DefName>,
+    def_by_hash: Map<blood.Hash, blood_core.DefName>,
+    base_by_sym: Map<compiler.SymbolHash, str>,
+    base_by_hash: Map<blood.Hash, str>,
+    unit_by_hash: Map<blood.Hash, u64>,
+    hx: str,
+) -> str {
+    let zero_sh = compiler.SymbolHash { a: 0u64, b: 0u64, c: 0u64, d: 0u64 }
+    let parent_lbl: Option<str> = match cu.unit.symbol {
+        Option.Some { value: compiler.SymbolName.Lifted { parent: psh, .. } } => match base_by_sym.get_cloned(psh) {
+            .Some(lbl) => Option.Some(lbl)
+            .None => prof_k2_parent_hash_label(prog, unit_names, def_by_id, def_by_hash, base_by_sym, base_by_hash, unit_by_hash, parent)
+        }
+        Option.Some { value: compiler.SymbolName.Public { .. } }
+        | Option.Some { value: compiler.SymbolName.Private { .. } }
+        | Option.Some { value: compiler.SymbolName.Entry { .. } }
+        | Option.None => match prof_k2_parent_hash_label(prog, unit_names, def_by_id, def_by_hash, base_by_sym, base_by_hash, unit_by_hash, parent) {
+            .Some(lbl) => Option.Some(lbl)
+            .None => match unit_names.get_view(cu.id) {
+                .Some(n) => Option.Some(blood.declared_join(n.ns, n.label))
+                .None => Option<str>.None
+            }
+        }
+    }
+    let lbl = match cu.unit.symbol {
+        Option.Some { value: compiler.SymbolName.Lifted { parent: psh, ordinal: sym_ord, .. } } =>
+            compiler.symbol_fn_label_with_parent(compiler.lifted_symbol(psh, sym_ord), parent_lbl)
+        Option.Some { value: compiler.SymbolName.Public { .. } }
+        | Option.Some { value: compiler.SymbolName.Private { .. } }
+        | Option.Some { value: compiler.SymbolName.Entry { .. } }
+        | Option.None =>
+            compiler.symbol_fn_label_with_parent(compiler.lifted_symbol(zero_sh, ordinal), parent_lbl)
+    }
+    if lbl.len() > 0 { lbl } else { hx.clone() }
+}
+
+fn prof_k2_labels(sites: ImportSites, entries: [blood_core.DefEntry], prog: blood.query.ClosedBundle, unit_names: Map<blood.link.UnitId, blood_core.DefName>) -> ProfK2Labels fails { blood.Unsupported } {
+    let def_by_id = Map.new<blood_core.DefId, blood_core.DefName>()
+    let def_by_hash = Map.new<blood.Hash, blood_core.DefName>()
+    for e in entries {
+        def_by_id.insert(e.id, e.name.clone())
+        def_by_hash.insert(blood.DefSubject.id(blood.DefSubject.Definition { hi: e.id.hi, lo: e.id.lo }), e.name.clone())
+    }
+    let hex_by_hash = Map.new<blood.Hash, str>()
+    let hex_by_id = Map.new<blood.link.UnitId, str>()
+    let unit_by_hash = Map.new<blood.Hash, u64>()
+    let base_by_sym = Map.new<compiler.SymbolHash, str>()
+    let base_by_hash = Map.new<blood.Hash, str>()
+    for i in 0u64..prog.units.len() {
+        let cu = prog.units[i]
+        unit_by_hash.insert(cu.unit.id, i)
+        unit_by_hash.insert(cu.content, i)
+        if cu.unit.origin is blood.link.LinkOrigin.Plain && unit_names.get_view(cu.id) is .Some(n) {
+            if !def_by_hash.contains(cu.unit.id) { def_by_hash.insert(cu.unit.id, n.to_owned()) }
+            if !def_by_hash.contains(cu.content) { def_by_hash.insert(cu.content, n.to_owned()) }
+        }
+        if cu.id is blood.link.UnitId.Symbol { sym } {
+            let h = compiler.symbol_hex(sym, compiler.INTERNAL_HEX_DIGITS)
+            hex_by_hash.insert(cu.unit.id, h.clone())
+            hex_by_id.insert(cu.id, h)
+        }
+    }
+    for cu in prog.units {
+        let origin_lifted = match cu.unit.origin {
+            blood.link.LinkOrigin.Lifted { .. } => true
+            blood.link.LinkOrigin.Instance { key } => key.def is blood.DefSubject.Lifted { .. }
+            blood.link.LinkOrigin.Plain => false
+        }
+        let is_lifted = origin_lifted || (cu.unit.symbol is Option.Some { value: compiler.SymbolName.Lifted { .. } })
+        if !is_lifted {
+            let base_lbl = prof_k2_non_lifted_base_label(prog, cu, unit_names, def_by_id, def_by_hash, unit_by_hash)
+            if base_lbl.len() > 0 {
+                if cu.unit.symbol is .Some(sym) { base_by_sym.insert(compiler.symbol_hash(sym), base_lbl.clone()) }
+                base_by_hash.insert(cu.unit.id, base_lbl.clone())
+                base_by_hash.insert(cu.content, base_lbl)
+            }
+        }
+    }
+    let labels = Map.new<str, (str, str)>()
+    let facts = Map.new<str, ProfBirFacts>()
+    for cu in prog.units {
+        let .Some(hx) = hex_by_id.get_cloned(cu.id) else { continue }
+        let fpath = prof_k2_origin_path(sites, prog, cu, unit_names, def_by_id, def_by_hash, unit_by_hash)
+        let dname = match cu.unit.origin {
+            blood.link.LinkOrigin.Lifted { parent, ordinal } =>
+                prof_k2_lifted_label(prog, cu, parent, ordinal, unit_names, def_by_id, def_by_hash, base_by_sym, base_by_hash, unit_by_hash, hx)
+            blood.link.LinkOrigin.Instance { key } => match key.def {
+                blood.DefSubject.Lifted { parent, ordinal } =>
+                    prof_k2_lifted_label(prog, cu, parent, ordinal, unit_names, def_by_id, def_by_hash, base_by_sym, base_by_hash, unit_by_hash, hx)
+                blood.DefSubject.Definition { .. } | blood.DefSubject.Instance { .. } => {
+                    if base_by_hash.get_cloned(cu.unit.id) is .Some(lbl) && lbl.len() > 0 { lbl }
+                    else if prof_k2_subject_label(key.def, prog, unit_names, def_by_id, def_by_hash, unit_by_hash) is .Some(lbl) && lbl.len() > 0 { lbl }
+                    else if prof_k2_hash_def_label(prog, def_by_hash, cu.content) is .Some(lbl) && lbl.len() > 0 { lbl }
+                    else if cu.unit.symbol is .Some(sym) {
+                        let parent_lbl: Option<str> = match sym {
+                            compiler.SymbolName.Lifted { parent: psh, .. } => base_by_sym.get_cloned(psh)
+                            compiler.SymbolName.Public { .. } | compiler.SymbolName.Private { .. } | compiler.SymbolName.Entry { .. } => Option<str>.None
+                        }
+                        let lbl = compiler.symbol_fn_label_with_parent(sym, parent_lbl)
+                        if lbl.len() > 0 { lbl } else { hx.clone() }
+                    } else { hx.clone() }
+                }
+            }
+            blood.link.LinkOrigin.Plain => {
+                if base_by_hash.get_cloned(cu.unit.id) is .Some(lbl) && lbl.len() > 0 { lbl }
+                else if prof_k2_hash_def_label(prog, def_by_hash, cu.content) is .Some(lbl) && lbl.len() > 0 { lbl }
+                else if cu.unit.symbol is .Some(sym) {
+                    let parent_lbl: Option<str> = match sym {
+                        compiler.SymbolName.Lifted { parent: psh, .. } => base_by_sym.get_cloned(psh)
+                        compiler.SymbolName.Public { .. } | compiler.SymbolName.Private { .. } | compiler.SymbolName.Entry { .. } => Option<str>.None
+                    }
+                    let lbl = compiler.symbol_fn_label_with_parent(sym, parent_lbl)
+                    if lbl.len() > 0 { lbl } else { hx.clone() }
+                } else { hx.clone() }
+            }
+        }
+        labels.insert(hx.clone(), (dname.clone(), fpath.clone()))
+        let chx: Vec<str> = [match r { .Some(rh) => hex_by_hash.get_cloned(rh) ?? "", .None => "" } for r in cu.unit.refs]
+        let bf_opt: Option<compiler.BirFunction> = try {
+            Option<compiler.BirFunction>.Some(blood.link.decode_unit_body(cu.unit)?)
+        } catch {
+            blood.Unsupported { .. } => Option<compiler.BirFunction>.None
+            std.Malformed { .. } => Option<compiler.BirFunction>.None
+        }
+        if bf_opt is .Some(bf) { facts.insert(hx, profile_bir_facts(dname, fpath, bf, cu.unit.unit.types, chx)) }
+    }
+    let nom_names = prof_nominal_names(def_by_id, prog)?
+    ProfK2Labels { hex_by_id, labels, facts, glue_labels: nom_names.glue_labels, nominal_labels: nom_names.by_key }
+}

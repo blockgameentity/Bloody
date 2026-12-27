@@ -1,0 +1,399 @@
+/// Focused tests for on-demand power-of-two growth of the global `PoolTasks` injector ring
+/// (`INJ_SLOTS` -> `INJ_MAX_SLOTS` via `INJ_CAP_OFF`).
+namespace std.rt;
+
+priv fn ig_zero(bytes: u64) -> u64 {
+    let p: u64 = rt_alloc_host(bytes)
+    assert p != 0
+    for i: u64 in 0..(bytes >> 3) { rt_store_u64(p, i << 3, 0) }
+    p
+}
+
+/// Isolated non-root pool page with slot 1 marked live so `pool_inject_on` neither spawns nor drains.
+priv fn ig_page() -> u64 {
+    let page: u64 = ig_zero(POOL_PAGE_BYTES)
+    pool_st(page + POOL_WIDTH_OFF, 2)
+    pool_st(page + POOL_TIDS_OFF + 8, 0xBEEF)
+    std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 2, .Release)
+    std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 3, .SeqCst)
+    std.rt.atomic_store_at<u32>(page + POOL_CLOTMON_ARMED_OFF, 1, .SeqCst)
+    page
+}
+
+priv fn ig_free_owned_ring(page: u64) {
+    let r: u64 = pool_ld(page + INJ_RING_OFF)
+    let c: u64 = pool_ld(page + INJ_CAP_OFF)
+    if r != 0 && c != 0 { pool_ring_free(r, inj_ring_bytes(c)) }
+}
+
+priv fn ig_read_cap(page: u64) -> u64 {
+    let lock_a: u64 = page + INJ_LOCK_OFF
+    let owner_a: u64 = page + INJ_OWNER_OFF
+    std.rt.mutex_lock_no_hint_at(lock_a, owner_a)
+    let c: u64 = pool_ld(page + INJ_CAP_OFF)
+    std.rt.mutex_unlock_at(lock_a, owner_a)
+    c
+}
+
+test "injector ring: layout, wrapped doubling, stamps, exact take, batch take, and unwind drain" {
+    if std.perf.steps() != 0 { return }
+    assert INJ_CAP_OFF == 17488 && INJ_CAP_OFF >= INJ_DIRTY_OFF + 8
+    assert INJ_CAP_OFF % 8 == 0 && INJ_CAP_OFF + 8 <= BLK_LOCK_OFF
+    assert INJ_MAX_SLOTS == 16_384 && (INJ_MAX_SLOTS & (INJ_MAX_SLOTS - 1)) == 0
+    assert INJ_MAX_SLOTS > INJ_SLOTS && inj_ring_bytes(INJ_MAX_SLOTS) == 1152 * 1024
+
+    let page: u64 = ig_page()
+    let live_a: u64 = ig_zero(8)
+    let live_b: u64 = ig_zero(8)
+    let env: u64 = ig_zero(64)
+    defer { ig_free_owned_ring(page); rt_free_host(env); rt_free_host(live_b); rt_free_host(live_a); rt_free_host(page) }
+
+    // Seed an owned ring, then wrap `h` across `INJ_SLOTS` (and later across `8192`).
+    assert pool_inject_on(page, live_a, 1, env, 0, 1)
+    let r0: u64 = pool_ld(page + INJ_RING_OFF)
+    assert r0 != 0 && pool_ld(page + INJ_CAP_OFF) == INJ_SLOTS
+    assert pool_inj_stamps(page, r0) == r0 + (INJ_SLOTS << 6)
+    assert pool_inj_take_on(page, 0, 0, 0).code == 1
+
+    let base: u64 = 3000
+    let total: u64 = 9000
+    pool_st(page + INJ_HEAD_OFF, base)
+    pool_st(page + INJ_TAIL_OFF, base)
+    let gen0: u64 = pool_ld(page + INJ_COMPACT_GEN_OFF)
+    let seq_mid: u64 = 0
+    for k: u64 in 0..total {
+        if k == 2000 {
+            rt_store_u64(env, 0, 0xCAFE_0001)
+            assert pool_inject_on(page, live_a, 1000 + k, env, 64, 0)
+        } else {
+            rt_store_u64(env, 0, k)
+            rt_store_u64(env, 8, k ^ 0x55AA)
+            assert pool_inject_on(page, live_a, 1000 + k, env, 16, 0)
+        }
+        if k == 2500 {
+            let st: u64 = pool_inj_stamps(page, pool_ld(page + INJ_RING_OFF))
+            seq_mid = pool_ld(st + (((base + k) & INJ_MASK) << 3))
+        }
+    }
+    assert pool_ld(page + INJ_CAP_OFF) == 16_384
+    assert pool_ld(page + INJ_COMPACT_GEN_OFF) == gen0
+    assert pool_ld(page + INJ_HEAD_OFF) == base && pool_ld(page + INJ_TAIL_OFF) == base + total
+    assert pool_inj_live_count_on(page) == total
+    assert pool_inj_holds_on(page, live_a, 0xCAFE_0001, 0)
+    assert seq_mid != 0
+
+    // Exact take finds the wrapped entry by its original `(idx, gen, seq)` across two doublings.
+    assert pool_inj_take_exact_on(page, live_a, base + 2500, gen0, seq_mid).code == 3500
+    assert pool_inj_take_exact_on(page, live_a, base + 2500, gen0, seq_mid).code == 0
+
+    // Pop remaining entries in strict FIFO order, checking inline and spilled payloads.
+    for k: u64 in 0..total {
+        if k == 2500 { continue }
+        let j: PoolJob = pool_inj_take_on(page, 0, 0, 0)
+        assert j.code == 1000 + k
+        if k == 2000 {
+            assert j.pay == 64 && rt_load_u64(j.e0, 0) == 0xCAFE_0001
+            rt_free(j.e0)
+        } else {
+            assert j.e0 == k && j.e1 == (k ^ 0x55AA)
+        }
+    }
+    assert pool_inj_live_count_on(page) == 0
+
+    // Verify `pool_inj_take_batch_on`, `unwind_drain_inj`, and `unwind_inj_quiesced` past index 4096.
+    assert pool_init_slot_on(page, 1)
+    let d1: u64 = page_deque_at(page, 1)
+    defer {
+        let dr: u64 = rt_load_u64(d1, DQ_RING)
+        if dr != 0 { pool_ring_free(dr, RING_BLOCK_BYTES) }
+    }
+    pool_st(page + INJ_HEAD_OFF, 12_280)
+    pool_st(page + INJ_TAIL_OFF, 12_280)
+    for k: u64 in 0..6 { assert pool_inject_on(page, live_a, 50 + k, env, 0, 0) }
+    let (first, pushed) = pool_inj_take_batch_on(page, 0, 1)
+    assert first.code == 50 && pushed == 3
+    std.rt.atomic_store_at<u64>(live_b, 2, .SeqCst)
+    assert pool_inject_on(page, live_b, 77, env, 0, 0)
+    assert pool_inject_on(page, live_b, 78, env, 0, 0)
+    assert pool_inject_on(page, live_a, 56, env, 0, 0)
+    let r_big: u64 = pool_ld(page + INJ_RING_OFF)
+    let seq_56: u64 = pool_ld(pool_inj_stamps(page, r_big) + ((12_288 & 16_383) << 3))
+    let gen_b: u64 = pool_ld(page + INJ_COMPACT_GEN_OFF)
+    assert !unwind_inj_quiesced(page, pool_tid(), live_b)
+    unwind_drain_inj(page, pool_tid(), live_b)
+    assert unwind_inj_quiesced(page, pool_tid(), live_b)
+    assert (std.rt.atomic_load_at<u64>(live_b, .Acquire) & LIVE_COUNT) == 0
+    assert pool_inj_compact_locked(page, r_big) == 12_287
+    assert pool_inj_take_exact_on(page, live_a, 12_288, gen_b, seq_56).code == 56
+    assert pool_inj_take_on(page, 0, 0, 0).code == 54
+    assert pool_inj_take_on(page, 0, 0, 0).code == 55
+    assert pool_inj_live_count_on(page) == 0
+}
+
+test "injector ring: OOM, losing race, unowned ring, cap, and deque spill" {
+    if std.perf.steps() != 0 { return }
+    let page: u64 = ig_page()
+    let live: u64 = ig_zero(8)
+    let env: u64 = ig_zero(64)
+    let out: u64 = ig_zero(16)
+    let saw_unlocked: u64 = ig_zero(8)
+    defer {
+        ig_free_owned_ring(page)
+        rt_free_host(saw_unlocked); rt_free_host(out); rt_free_host(env); rt_free_host(live); rt_free_host(page)
+    }
+    let none: (u64, u64, u64) = (0, 0, 0)
+    for k: u64 in 0..INJ_SLOTS { assert pool_inject_on(page, live, 1 + k, env, 0, 1) }
+    let orig_ring: u64 = pool_ld(page + INJ_RING_OFF)
+    let grown_slots: u64 = INJ_SLOTS << 1
+    let il: u64 = page + INJ_LOCK_OFF
+
+    // 1. OOM during growth leaves ring, live count, and lock intact and frees the spill buffer.
+    std.rt.atomic_store_at<u64>(live, 2, .SeqCst)
+    let null_hook = rt_job_parts_fn(|| -> () {
+        if std.rt.atomic_load_at<u32>(il, .Acquire) == 0 { rt_store_u64(saw_unlocked, 0, 1) }
+        rt_store_u64(out, 0, 0)
+    })
+    assert !pool_inject_with(page, live, 9999, env, 64, 1, none, null_hook, out)
+    let _ = std.u64.black_box(null_hook.1)
+    assert rt_load_u64(saw_unlocked, 0) == 1
+    assert std.rt.atomic_load_at<u64>(live, .Acquire) == 2
+    assert std.rt.atomic_load_at<u32>(il, .Acquire) == 0
+    assert pool_ld(page + INJ_RING_OFF) == orig_ring && pool_ld(page + INJ_CAP_OFF) == INJ_SLOTS
+
+    // 2. Unstamped `ring_hook` buffer (even sized for `INJ_SLOTS`, not `grown_slots`) is neither
+    //    zeroed past its end nor installed over a full owned stamped ring.
+    let full_hook = rt_job_parts_fn(|| -> () {
+        rt_store_u64(out, 0, block_fresh(INJ_SLOTS << 6, 64))
+    })
+    assert !pool_inject_with(page, live, 9999, env, 64, 1, none, full_hook, out)
+    let _ = std.u64.black_box(full_hook.1)
+    assert (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 2
+    assert pool_ld(page + INJ_RING_OFF) == orig_ring && pool_ld(page + INJ_CAP_OFF) == INJ_SLOTS
+
+    // 3. Losing race: another thread drains a slot while unlocked; candidate is discarded and push wins.
+    let drain_hook = rt_job_parts_fn(|| -> () {
+        let _ = pool_inj_take_on(page, 0, 0, 0)
+        rt_store_u64(out, 0, block_fresh(grown_slots << 6, 64))
+    })
+    assert pool_inject_with(page, live, 8888, env, 0, 1, none, drain_hook, out)
+    let _ = std.u64.black_box(drain_hook.1)
+    assert pool_ld(page + INJ_RING_OFF) == orig_ring && pool_ld(page + INJ_CAP_OFF) == INJ_SLOTS
+    assert pool_inj_live_count_on(page) == INJ_SLOTS
+
+    // 4. Unowned stamped synthetic ring (`INJ_CAP_OFF == 0`) is never grown or passed to `pool_ring_free`.
+    let syn_page: u64 = ig_page()
+    let syn_ring: u64 = ig_zero(inj_ring_bytes(INJ_SLOTS))
+    defer { rt_free_host(syn_ring); rt_free_host(syn_page) }
+    pool_st(syn_page + INJ_RING_OFF, syn_ring)
+    pool_st(syn_page + INJ_STAMPS_OFF, syn_ring + (INJ_SLOTS << 6))
+    pool_st(syn_page + INJ_TAIL_OFF, INJ_SLOTS)
+    assert !pool_inject_on(syn_page, live, 1, env, 0, 1)
+    assert pool_ld(syn_page + INJ_RING_OFF) == syn_ring
+
+    // 5. Amortized compaction on owned rings: `>= cap / 4` tombstones compacts in place without
+    //    growing, while 1 interior tombstone grows instead of shifting the whole ring.
+    let q_tomb: u64 = INJ_SLOTS >> 2
+    let h_cur: u64 = pool_ld(page + INJ_HEAD_OFF)
+    for k: u64 in 1..(1 + q_tomb) { pool_st(inj_slot(orig_ring, INJ_MASK, h_cur + k) + JOB_CODE, 0) }
+    pool_st(page + INJ_TOMBSTONES_OFF, q_tomb)
+    let gen_c0: u64 = pool_ld(page + INJ_COMPACT_GEN_OFF)
+    assert pool_inject_on(page, live, 7000, env, 0, 1)
+    assert pool_ld(page + INJ_CAP_OFF) == INJ_SLOTS && pool_ld(page + INJ_TOMBSTONES_OFF) == 0
+    assert pool_ld(page + INJ_COMPACT_GEN_OFF) == gen_c0 + 1
+    assert pool_ld(page + INJ_TAIL_OFF) == h_cur + INJ_SLOTS - q_tomb + 1
+    for k: u64 in 0..(q_tomb - 1) { assert pool_inject_on(page, live, 7001 + k, env, 0, 1) }
+    pool_st(inj_slot(orig_ring, INJ_MASK, h_cur + 1) + JOB_CODE, 0)
+    pool_st(page + INJ_TOMBSTONES_OFF, 1)
+    assert pool_inject_on(page, live, 7999, env, 0, 1)
+    assert pool_ld(page + INJ_CAP_OFF) == grown_slots && pool_ld(page + INJ_TOMBSTONES_OFF) == 1
+    assert pool_ld(page + INJ_COMPACT_GEN_OFF) == gen_c0 + 1
+
+    // 6. Hard ceiling `INJ_MAX_SLOTS` rejects without growing or thrashing on 1 tombstone.
+    let cap_page: u64 = ig_page()
+    let max_ring: u64 = pool_ring_alloc(inj_ring_bytes(INJ_MAX_SLOTS))
+    assert max_ring != 0
+    defer { pool_ring_free(max_ring, inj_ring_bytes(INJ_MAX_SLOTS)); rt_free_host(cap_page) }
+    pool_st(cap_page + INJ_RING_OFF, max_ring)
+    pool_st(cap_page + INJ_STAMPS_OFF, max_ring + (INJ_MAX_SLOTS << 6))
+    pool_st(cap_page + INJ_CAP_OFF, INJ_MAX_SLOTS)
+    pool_st(cap_page + INJ_TAIL_OFF, INJ_MAX_SLOTS)
+    assert !pool_inject_on(cap_page, live, 1, env, 0, 1)
+    pool_st(cap_page + INJ_TOMBSTONES_OFF, 1)
+    assert !pool_inject_on(cap_page, live, 1, env, 0, 1)
+    assert pool_ld(cap_page + INJ_COMPACT_GEN_OFF) == 0 && pool_ld(cap_page + INJ_TOMBSTONES_OFF) == 1
+    assert pool_ld(cap_page + INJ_RING_OFF) == max_ring && pool_ld(cap_page + INJ_CAP_OFF) == INJ_MAX_SLOTS
+    assert std.rt.atomic_load_at<u32>(cap_page + INJ_LOCK_OFF, .Acquire) == 0
+
+    // 7. Full-deque `pool_spill_and_inject_on` grows past `RING_SLOTS + INJ_SLOTS` (5,120) and skips
+    //    compaction when `free + tomb < SPILL_BATCH_MAX + 2`.
+    let sp_page: u64 = ig_page()
+    assert pool_init_slot_on(sp_page, 0)
+    let d0: u64 = page_deque_at(sp_page, 0)
+    let d0_ring: u64 = rt_load_u64(d0, DQ_RING)
+    defer {
+        ig_free_owned_ring(sp_page)
+        if d0_ring != 0 { pool_ring_free(d0_ring, RING_BLOCK_BYTES) }
+        rt_free_host(sp_page)
+    }
+    let want: u64 = RING_SLOTS + INJ_SLOTS + 880
+    for k: u64 in 0..want {
+        let b: u64 = pool_ld(d0 + DQ_BOTTOM)
+        let t: u64 = std.rt.atomic_load_at<u64>(d0 + DQ_TOP, .Acquire)
+        if b - t < RING_SLOTS {
+            let s: u64 = d0_ring + ((b & RING_MASK) << 6)
+            pool_st(s + JOB_CODE, 1 + k); pool_st(s + JOB_LIVE, live); pool_st(s + JOB_PAY, job_pack_pay(0, 1))
+            pool_st(dq_stamp_addr(d0, b), dq_next_push_seq(d0))
+            std.rt.atomic_store_at<u64>(d0 + DQ_BOTTOM, b + 1, .Release)
+        } else {
+            assert pool_spill_and_inject_on(sp_page, d0, live, 1 + k, env, 0, 1)
+        }
+    }
+    let dq_rem: u64 = pool_ld(d0 + DQ_BOTTOM) - std.rt.atomic_load_at<u64>(d0 + DQ_TOP, .Acquire)
+    assert pool_ld(sp_page + INJ_CAP_OFF) == 8192
+    assert dq_rem + pool_inj_live_count_on(sp_page) == want
+    assert !pool_spill_and_inject_on(cap_page, d0, live, 1, env, 0, 1)
+    assert pool_ld(cap_page + INJ_COMPACT_GEN_OFF) == 0 && pool_ld(cap_page + INJ_TOMBSTONES_OFF) == 1
+}
+
+@timeout(ms: 10000)
+test "injector ring: concurrent producers grow 4096 -> 16384 with zero lost or duplicate jobs" {
+    if std.os.target() is .Wasm || std.perf.steps() != 0 { return }
+    let page: u64 = ig_page()
+    let live: u64 = ig_zero(8)
+    let ready: u64 = ig_zero(8)
+    let n_threads: u64 = 4
+    let per_thread: u64 = 2500
+    let total: u64 = n_threads * per_thread
+    let seen: u64 = ig_zero(total)
+    defer {
+        ig_free_owned_ring(page)
+        rt_free_host(seen); rt_free_host(ready); rt_free_host(live); rt_free_host(page)
+    }
+    provide { std.sys.Threads.Live } {
+        let handles: Vec<std.sys.Thread<bool>> = Vec.new_linear<std.sys.Thread<bool>>()
+        let spawned_all = true
+        for tid: u64 in 0..n_threads {
+            let arg = (page, live, ready, tid)
+            match std.sys.Thread.spawn(arg, { move a =>
+                let (pg, lv, rd, id) = a
+                if std.rt.atomic_fetch_add_at<u32>(rd, 1, .AcqRel) + 1 >= 4 { std.rt.wake_all_u32(rd) }
+                loop {
+                    let v = std.rt.atomic_load_at<u32>(rd, .Acquire)
+                    if v >= 4 { break }
+                    std.rt.park_u32_timeout_raw(rd, v, 10_000_000)
+                }
+                let ok = true
+                for k: u64 in 0..2500 {
+                    if !pool_inject_on(pg, lv, id * 2500 + k + 1, 0, 0, 1) { ok = false }
+                }
+                ok
+            }) {
+                .Ok(th) => handles.push_linear(move th),
+                .Err(_) => {
+                    // Unblock any already-spawned threads on a tight host before joining.
+                    std.rt.atomic_store_at<u32>(ready, 4, .Release)
+                    std.rt.wake_all_u32(ready)
+                    spawned_all = false
+                    break
+                },
+            }
+        }
+        let all_ok = true
+        for h in move handles { all_ok = std.sys.Thread.join(move h) && all_ok }
+        assert spawned_all && all_ok
+    }
+    assert std.rt.atomic_load_at<u32>(page + INJ_LOCK_OFF, .Acquire) == 0
+    assert pool_ld(page + INJ_CAP_OFF) == 16_384
+    assert pool_inj_live_count_on(page) == total
+    for _ in 0..total {
+        let j: PoolJob = pool_inj_take_on(page, 0, 0, 0)
+        assert j.code >= 1 && j.code <= total
+        let idx: u64 = j.code - 1
+        assert rt_load_u8(seen, idx) == 0
+        rt_store_u8(seen, idx, 1)
+    }
+    assert pool_inj_live_count_on(page) == 0
+}
+
+@timeout(ms: 15000)
+test "PoolTasks: forking past workers + 5121 blocked tasks does not run inline on producer" {
+    if std.os.target() is .Wasm || std.rt.fibers_active() { return }
+    provide { std.tasks.PoolTasks } {
+        let lim: u64 = std.tasks.Tasks.carrier_limit()
+        if lim < 2 || lim > 512 { return }
+        let gate = std.sync.WaitFlag.new()
+        defer gate.close()
+        let released = std.sync.Atomic.new(0u64)
+        let inline_hits = std.sync.Atomic.new(0u64)
+        let owner_tid: u64 = pool_tid()
+        let min_push: u64 = lim + RING_SLOTS + INJ_SLOTS + 256
+        // Each blocked carrier can hold 1 active job plus up to `INJ_BATCH_MAX` migrated deque jobs.
+        let max_push: u64 = min_push + lim * INJ_BATCH_MAX
+        let root_page: u64 = pool_page()
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(min_push)
+            let pushed: u64 = 0
+            let grew = false
+            while pushed < min_push || (!grew && pushed < max_push) {
+                tasks.push(fork {
+                    if pool_tid() == owner_tid && released.load(.Acquire) == 0 {
+                        let _ = inline_hits.fetch_add(1, .Relaxed)
+                    } else {
+                        let _ = gate.wait_cancel(.None)
+                    }
+                })
+                pushed += 1
+                if pushed >= min_push && !grew && (pushed == min_push || pushed == max_push || (pushed & 63) == 0) {
+                    grew = ig_read_cap(root_page) > INJ_SLOTS
+                }
+            }
+            let hits: u64 = inline_hits.load(.Acquire)
+            released.store(1, .Release)
+            gate.notify_all()
+            for t in move tasks { t.join_ok() }
+            assert hits == 0
+            assert grew
+        }
+    }
+}
+
+test "injector ring: trap during growth unlocks, decrements live once, and keeps ring" {
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    let shm_bytes: u64 = POOL_PAGE_BYTES + 4096
+    let shm: u64 = provide { std.rt.RtSys } {
+        std.rt.RtSys.mmap(0, shm_bytes, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_SHARED | std.rt.MAP_ANON, -1, 0)
+    }
+    assert shm != 0 && shm != std.rt.MAP_FAILED
+    defer { let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(shm, shm_bytes) } }
+    let cpage: u64 = shm
+    let clive: u64 = shm + POOL_PAGE_BYTES
+    let cout: u64 = clive + 64
+    let cenv: u64 = clive + 128
+    let corig: u64 = clive + 256
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let (status, msg) = std.r#test.child_report(|| {
+            pool_st(cpage + POOL_WIDTH_OFF, 2)
+            std.rt.atomic_store_at<u64>(cpage + POOL_SPAWNED_OFF, 2, .Release)
+            let r: u64 = pool_ring_alloc(inj_ring_bytes(INJ_SLOTS))
+            rt_store_u64(corig, 0, r)
+            pool_st(cpage + INJ_RING_OFF, r)
+            pool_st(cpage + INJ_STAMPS_OFF, r + (INJ_SLOTS << 6))
+            pool_st(cpage + INJ_CAP_OFF, INJ_SLOTS)
+            pool_st(cpage + INJ_TAIL_OFF, INJ_SLOTS)
+            std.rt.atomic_store_at<u64>(clive, 2, .SeqCst)
+            let none: (u64, u64, u64) = (0, 0, 0)
+            let trap_hook = rt_job_parts_fn(|| -> () {
+                rt_store_u64(cout, 0, block_fresh((INJ_SLOTS << 1) << 6, 64))
+                tls_set(TLS_JOB_TRAP_CODE, TRAP_ARENA_OUT_OF_MEMORY.to_u64())
+            })
+            let _ = pool_inject_with(cpage, clive, 9999, cenv, 64, 1, none, trap_hook, cout)
+            let _ = std.u64.black_box(trap_hook.1)
+        })?
+        assert (status & 127) == 0 && ((status >> 8) & 255) == 101 && msg.contains("blood trap:")
+        assert rt_load_u64(corig, 0) != 0 && rt_load_u64(cout, 0) != 0
+        assert (std.rt.atomic_load_at<u64>(clive, .Acquire) & LIVE_COUNT) == 1
+        assert std.rt.atomic_load_at<u32>(cpage + INJ_LOCK_OFF, .Acquire) == 0
+        assert pool_ld(cpage + INJ_RING_OFF) == rt_load_u64(corig, 0)
+        assert pool_ld(cpage + INJ_CAP_OFF) == INJ_SLOTS && pool_ld(cpage + INJ_TAIL_OFF) == INJ_SLOTS
+    }
+}

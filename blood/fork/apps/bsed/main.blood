@@ -1,0 +1,518 @@
+/// `bsed`: a `sed` implementation for the C locale in pure Blood. This file parses the command line byte for
+/// byte, joins the `-e`/`-f` scripts into one program, and drives the run: whole-buffer fast plans
+/// first, then the instruction VM, streaming or file by file in place.
+namespace bsed
+
+/// The one release fact: `--version` reads it.
+pub const VERSION_TRIPLE: str = "0.1.0";
+
+/// The `--version` line, derived from [[VERSION_TRIPLE]].
+pub const VERSION: str = "bsed ${VERSION_TRIPLE}";
+
+pub const HELP_TEXT: str = "usage: bsed [OPTION]... [SCRIPT] [FILE]...\nInterpret a script of editing commands for each FILE.\n\n  -n, --quiet, --silent           suppress automatic printing of pattern space\n  -e SCRIPT, --expression=SCRIPT  add SCRIPT to the program\n  -f FILE, --file=FILE            add the script read from FILE to the program\n  -E, -r, --regexp-extended       use extended regular expressions\n  -i[SUFFIX], --in-place[=SUFFIX]  edit files in place, backing up with SUFFIX\n  -s, --separate                  treat each FILE as a separate stream\n  -z, --null-data                 separate lines with NUL bytes\n  -u, --unbuffered                flush output after every line\n  -l N, --line-length=N           wrap the l command at N characters (default 70)\n      --posix                     disable GNU extensions\n      --help                      show this help and exit\n      --version                   show the version and exit\n\nIf no -e or -f is given, the first operand is the script. With no FILE, or\nwhen FILE is -, read standard input.\n"
+
+/// Copies a byte view into a fresh `Bytes` owner.
+priv fn bytes_own(v: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(v.len)
+    out.push_bytes(v)
+    out
+}
+
+/// Decodes a raw argument or option value as UTF-8 text.
+priv fn bytes_to_str(v: [u8]) -> str fails { SedError } {
+    try { std.bytes.to_str(v)? } catch {
+        std.Malformed { .. } => fail make_error("invalid UTF-8 byte sequence in argument"),
+    }
+}
+
+/// Parses a whole unsigned decimal option value as a `u64` (`-l N` / `--line-length=N`),
+/// rejecting empty strings, signs, whitespace, trailing junk, and `u64` overflow with exit code 2.
+priv fn parse_count(v: [u8]) -> u64 fails { SedError } {
+    if v.len == 0u64 {
+        fail make_error("invalid line-length argument: ''")
+    }
+    let n: u64 = 0u64
+    for i in 0..v.len {
+        let b: u8 = v[i]
+        if b < '0' || b > '9' {
+            let shown: str = std.text.from_utf8_lossy(v)
+            fail make_error("invalid line-length argument: '$shown'")
+        }
+        let d: u64 = (b - '0').to_u64()
+        if n > (std.u64.MAX - d) / 10u64 {
+            let shown: str = std.text.from_utf8_lossy(v)
+            fail make_error("line-length argument out of range: '$shown'")
+        }
+        n = n * 10u64 + d
+    }
+    n
+}
+
+/// The index after a `--long` option that takes its value from the following argument.
+priv fn require_next_long(len: u64, i: u64, opt: str) -> u64 fails { SedError } {
+    if i + 1u64 >= len { fail make_error("option '$opt' requires an argument") }
+    i + 2u64
+}
+
+/// The index after a `-x` short option that takes its value from the following argument.
+priv fn require_next_short(len: u64, i: u64, flag: u8) -> u64 fails { SedError } {
+    if i + 1u64 >= len {
+        let ch: str = par_byte_str(flag)
+        fail make_error("option requires an argument -- '$ch'")
+    }
+    i + 2u64
+}
+
+/// Parses one `--long` option at `i` into `cfg`, returning the next argument index.
+priv fn parse_long_option(raw_args: Vec<std.bytes.Bytes>, mut cfg: CliConfig, i: u64) -> u64 fails { SedError } {
+    let v: [u8] = raw_args[i].view_of()
+    let next: u64 = i + 1u64
+    if std.bytes.eq(v, b"--quiet") || std.bytes.eq(v, b"--silent") {
+        cfg.quiet = true
+    } else if std.bytes.eq(v, b"--regexp-extended") {
+        cfg.dialect = .Ere
+    } else if std.bytes.eq(v, b"--separate") {
+        cfg.mode = .Separate
+    } else if std.bytes.eq(v, b"--null-data") {
+        cfg.sep = .Nul
+    } else if std.bytes.eq(v, b"--unbuffered") {
+        cfg.buffering = .Unbuffered
+    } else if std.bytes.eq(v, b"--posix") {
+        cfg.posix = true
+    } else if std.bytes.eq(v, b"--in-place") {
+        cfg.mode = .Separate
+        cfg.in_place = .Some("")
+    } else if std.bytes.starts_with(v, b"--in-place=") {
+        cfg.mode = .Separate
+        cfg.in_place = .Some(bytes_to_str(v[11u64..v.len])?)
+    } else if std.bytes.eq(v, b"--expression") {
+        next = require_next_long(raw_args.len(), i, "--expression")?
+        cfg.scripts.push(ScriptSource.Expr { text: raw_args[i + 1u64].clone() })
+    } else if std.bytes.starts_with(v, b"--expression=") {
+        cfg.scripts.push(ScriptSource.Expr { text: bytes_own(v[13u64..v.len]) })
+    } else if std.bytes.eq(v, b"--file") {
+        next = require_next_long(raw_args.len(), i, "--file")?
+        cfg.scripts.push(ScriptSource.File { path: bytes_to_str(raw_args[i + 1u64].view_of())? })
+    } else if std.bytes.starts_with(v, b"--file=") {
+        cfg.scripts.push(ScriptSource.File { path: bytes_to_str(v[7u64..v.len])? })
+    } else if std.bytes.eq(v, b"--line-length") {
+        next = require_next_long(raw_args.len(), i, "--line-length")?
+        cfg.line_wrap = parse_count(raw_args[i + 1u64].view_of())?
+    } else if std.bytes.starts_with(v, b"--line-length=") {
+        cfg.line_wrap = parse_count(v[14u64..v.len])?
+    } else {
+        let shown: str = std.text.from_utf8_lossy(v)
+        fail make_error("unrecognized option '$shown'")
+    }
+    next
+}
+
+/// Parses one bundled `-abc` option argument at `i` into `cfg`, returning the next argument index.
+/// `-e`, `-f`, `-i` and `-l` take the rest of the bundle as their value, or the next argument.
+priv fn parse_short_bundle(raw_args: Vec<std.bytes.Bytes>, mut cfg: CliConfig, i: u64) -> u64 fails { SedError } {
+    let v: [u8] = raw_args[i].view_of()
+    let next: u64 = i + 1u64
+    let j: u64 = 1u64
+    loop {
+        if j >= v.len { break }
+        let flag: u8 = v[j]
+        if flag == 'n' {
+            cfg.quiet = true
+            j += 1u64
+        } else if flag == 'E' || flag == 'r' {
+            cfg.dialect = .Ere
+            j += 1u64
+        } else if flag == 's' {
+            cfg.mode = .Separate
+            j += 1u64
+        } else if flag == 'z' {
+            cfg.sep = .Nul
+            j += 1u64
+        } else if flag == 'u' {
+            cfg.buffering = .Unbuffered
+            j += 1u64
+        } else if flag == 'e' {
+            if j + 1u64 < v.len {
+                cfg.scripts.push(ScriptSource.Expr { text: bytes_own(v[j + 1u64..v.len]) })
+            } else {
+                next = require_next_short(raw_args.len(), i, 'e')?
+                cfg.scripts.push(ScriptSource.Expr { text: raw_args[i + 1u64].clone() })
+            }
+            break
+        } else if flag == 'f' {
+            if j + 1u64 < v.len {
+                cfg.scripts.push(ScriptSource.File { path: bytes_to_str(v[j + 1u64..v.len])? })
+            } else {
+                next = require_next_short(raw_args.len(), i, 'f')?
+                cfg.scripts.push(ScriptSource.File { path: bytes_to_str(raw_args[i + 1u64].view_of())? })
+            }
+            break
+        } else if flag == 'i' {
+            cfg.mode = .Separate
+            if j + 1u64 < v.len {
+                cfg.in_place = .Some(bytes_to_str(v[j + 1u64..v.len])?)
+            } else {
+                cfg.in_place = .Some("")
+            }
+            break
+        } else if flag == 'l' {
+            if j + 1u64 < v.len {
+                cfg.line_wrap = parse_count(v[j + 1u64..v.len])?
+            } else {
+                next = require_next_short(raw_args.len(), i, 'l')?
+                cfg.line_wrap = parse_count(raw_args[i + 1u64].view_of())?
+            }
+            break
+        } else {
+            let ch: str = par_byte_str(flag)
+            fail make_error("invalid option -- '$ch'")
+        }
+    }
+    next
+}
+
+/// Parses raw OS arguments with getopt's rules: `--` ends the options, a lone `-` is an operand,
+/// bundles chain (`-ne 's/a/b/'`), and `-i` never takes a separate argument as its suffix.
+/// `POSIXLY_CORRECT` in the environment forces `--posix` alongside an explicit `--posix`.
+priv fn parse_cli_raw(raw_args: Vec<std.bytes.Bytes>, env_posix: bool) -> CliOutcome fails { SedError } {
+    let cfg: CliConfig = CliConfig {}
+    let operands: Vec<std.bytes.Bytes> = []
+    let end_opts: bool = false
+    let i: u64 = 0u64
+    while i < raw_args.len() {
+        let v: [u8] = raw_args[i].view_of()
+        if end_opts || v.len == 0u64 || std.bytes.eq(v, b"-") {
+            operands.push(raw_args[i].clone())
+            if env_posix { end_opts = true }
+            i += 1u64
+        } else if std.bytes.eq(v, b"--") {
+            end_opts = true
+            i += 1u64
+        } else if std.bytes.eq(v, b"--help") {
+            return CliOutcome { kind: .Help, cfg }
+        } else if std.bytes.eq(v, b"--version") {
+            return CliOutcome { kind: .Version, cfg }
+        } else if v[0u64] != '-' {
+            operands.push(raw_args[i].clone())
+            if env_posix { end_opts = true }
+            i += 1u64
+        } else if v[1u64] == '-' {
+            i = parse_long_option(raw_args, mut cfg, i)?
+        } else {
+            i = parse_short_bundle(raw_args, mut cfg, i)?
+        }
+    }
+    if cfg.scripts.len() == 0u64 {
+        if operands.len() == 0u64 { fail make_error("no script specified") }
+        cfg.scripts.push(ScriptSource.Expr { text: operands[0u64].clone() })
+        for k in 1..operands.len() {
+            cfg.files.push(bytes_to_str(operands[k].view_of())?)
+        }
+    } else {
+        for k in 0..operands.len() {
+            cfg.files.push(bytes_to_str(operands[k].view_of())?)
+        }
+    }
+    if cfg.in_place is .Some(_) {
+        if cfg.files.len() == 0u64 { fail make_error("no input files") }
+        for k in 0..cfg.files.len() {
+            if cfg.files[k] == "-" { fail make_error("cannot use -i with standard input") }
+        }
+    }
+    if env_posix { cfg.posix = true }
+    CliOutcome { kind: .Run, cfg }
+}
+
+/// The script text of one `-f` source, read whole from a file via `std.sys.Fs` or stdin for `-`.
+priv fn read_script_source(path: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    if path == "-" {
+        return try {
+            std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail make_error_code("couldn't read standard input: ${kind.message()}", 4u8),
+        }
+    }
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    try {
+        std.sys.Fs.read_into(path, mut data)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail make_error_code("couldn't open file $path: ${kind.message()}", 4u8),
+    }
+    data
+}
+
+/// Joined `-e`/`-f` script bytes and the sorted newline boundaries ending non-final sources.
+priv struct LoadedScript {
+    priv bytes: std.bytes.Bytes,
+    priv breaks: Vec<SourceBreak>,
+}
+
+/// Joins every `-e` and `-f` source in command-line order into one script. Between sources, each
+/// expression gets a synthetic trailing newline (an empty `-e ''` still occupies a line, so a
+/// following `#n` stays on line 2), and a non-empty file gets a synthetic newline only when it
+/// does not already end with a physical one. Both boundary kinds are recorded in `breaks`.
+priv fn load_script_bytes(
+    sources: Vec<ScriptSource>,
+) -> LoadedScript needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let breaks: Vec<SourceBreak> = []
+    let total: u64 = sources.len()
+    for idx in 0..total {
+        let more: bool = idx + 1u64 < total
+        match sources[idx] {
+            .Expr { text } => {
+                out.push_bytes(text.view_of())
+                if more {
+                    breaks.push(SourceBreak { pos: out.len(), kind: .Synthetic })
+                    out.push_byte('\n')
+                }
+            },
+            .File { path } => {
+                let data: std.bytes.Bytes = read_script_source(path)?
+                if data.len() > 0u64 {
+                    out.push_bytes(data.view_of())
+                    if more {
+                        if data.byte(data.len() - 1u64) == '\n' {
+                            breaks.push(SourceBreak { pos: out.len() - 1u64, kind: .Physical })
+                        } else {
+                            breaks.push(SourceBreak { pos: out.len(), kind: .Synthetic })
+                            out.push_byte('\n')
+                        }
+                    }
+                }
+            },
+        }
+    }
+    LoadedScript { bytes: move out, breaks: move breaks }
+}
+
+/// Runs the parsed program over `files` on one output writer: the fast whole-buffer plan when it
+/// applies, the instruction VM otherwise (using the caller's shared `w` table when provided).
+priv fn run_single_stream_with(prog: Program, cfg: CliConfig, files: [str], mut out: OutWriter, mut wfiles: WriteFileTable, mut shared: VmSharedState) -> StreamResult needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
+    match run_fast_plan(prog, cfg, files, mut out)? {
+        .Some(res) => {
+            let _ = out.flush()?
+            res
+        },
+        .None => {
+            let res: StreamResult = run_vm_with(prog, cfg, files, mut out, mut wfiles, mut shared)?
+            let _ = out.flush()?
+            res
+        },
+    }
+}
+
+/// Runs the parsed program over `files` on one output writer with its own `w` file table.
+priv fn run_single_stream(prog: Program, cfg: CliConfig, files: [str], mut out: OutWriter) -> StreamResult needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
+    match run_fast_plan(prog, cfg, files, mut out)? {
+        .Some(res) => {
+            let _ = out.flush()?
+            res
+        },
+        .None => {
+            let res: StreamResult = run_vm(prog, cfg, files, mut out)?
+            let _ = out.flush()?
+            res
+        },
+    }
+}
+
+/// Runs one `-i` file into `out` (the writer owning `target`'s temporary descriptor) and settles
+/// the edit. The temporary replaces the original only when every write, temp-file `sync`, `close`,
+/// and shared `w` flush succeeded; any failure before rename drops the temporary and leaves the
+/// original untouched, while a post-rename directory sync failure in `commit` leaves the published
+/// file in place.
+priv fn edit_in_place_target(prog: Program, cfg: CliConfig, file: str, target: InPlaceTarget, move out: OutWriter, mut wfiles: WriteFileTable, mut shared: VmSharedState) -> StreamResult needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
+    let one: [str; 1] = [file.clone()]
+    let run_res: Result<StreamResult, SedError> = try {
+        .Ok(run_single_stream_with(prog, cfg, one, mut out, mut wfiles, mut shared)?)
+    } catch {
+        e => .Err(e),
+    }
+    match run_res {
+        .Err(err) => {
+            out.close_quiet()
+            target.abort()
+            fail err
+        },
+        .Ok(res) => {
+            if res.had_io_error {
+                out.close_quiet()
+                target.abort()
+                return res
+            }
+            let close_err: Option<SedError> = try {
+                out.close()?
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            if close_err is .Some(err) {
+                target.abort()
+                fail err
+            }
+            let wflush_err: Option<SedError> = try {
+                wfiles.flush_all()?
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            if wflush_err is .Some(err) {
+                target.abort()
+                fail err
+            }
+            target.commit()?
+            res
+        },
+    }
+}
+
+/// Edits each input file in place through its own writer over a temporary target, sharing one
+/// [[WriteFileTable]] and [[VmSharedState]] across all input files (matching GNU sed 4.9),
+/// committing each file on success (including explicit `q`/`Q` exits), stopping before later files
+/// on `q`/`Q`, and aborting on any fatal I/O or execution error.
+priv fn run_in_place(prog: Program, cfg: CliConfig, suffix: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
+    let wfiles: WriteFileTable = WriteFileTable.open_all(prog.write_files.view_of(), cfg.buffering)?
+    let shared: VmSharedState = vm_shared_new(prog)
+    let run_res: Result<u8, SedError> = try {
+        let status: u8 = 0u8
+        for i in 0..cfg.files.len() {
+            let file: str = cfg.files[i]
+            if file == "-" { fail make_error("cannot use -i with standard input") }
+            let opened: Option<InPlaceOpen> = try {
+                .Some(InPlaceTarget.begin(file, suffix, cfg.buffering)?)
+            } catch {
+                SedError { msg, code } => {
+                    if code == 4u8 {
+                        fail make_error_code("couldn't edit $file: $msg", code)
+                    }
+                    std.sys.Stdio.eprintln("bsed: can't read $file: $msg")
+                    if status == 0u8 { status = code }
+                    .None
+                },
+            }
+            match opened {
+                .None => (),
+                .Some(open) => {
+                    let InPlaceOpen { target, out } = move open
+                    let res: StreamResult = edit_in_place_target(prog, cfg, file, target, move out, mut wfiles, mut shared)?
+                    if res.had_io_error {
+                        let err_code: u8 = if res.code != 0u8 { res.code } else { 2u8 }
+                        if status == 0u8 { status = err_code }
+                    } else if res.code != 0u8 && status == 0u8 {
+                        status = res.code
+                    }
+                    if res.quit { break }
+                },
+            }
+        }
+        .Ok(status)
+    } catch {
+        e => .Err(e),
+    }
+    match run_res {
+        .Err(err) => {
+            let _closed: bool = try { wfiles.flush_and_close()?; true } catch { SedError { .. } => false }
+            fail err
+        },
+        .Ok(status) => {
+            wfiles.flush_and_close()?
+            status
+        },
+    }
+}
+
+/// Loads, joins, and parses `-e`/`-f` `sources` under `cfg`.
+priv fn parse_script_sources(
+    sources: Vec<ScriptSource>, cfg: CliConfig,
+) -> Program needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    let LoadedScript { bytes, breaks } = load_script_bytes(sources)?
+    parse_program(bytes.view_of(), move breaks, cfg)?
+}
+
+/// Loads and parses the script, then runs it in place or as one stdout stream.
+priv fn run_cli(cfg: CliConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
+    let prog: Program = parse_script_sources(cfg.scripts, cfg)?
+    if cfg.in_place is .Some(suffix) {
+        return run_in_place(prog, cfg, suffix)?
+    }
+    let out: OutWriter = OutWriter.stdout(cfg.buffering)
+    let res: Result<StreamResult, SedError> = try {
+        .Ok(run_single_stream(prog, cfg, cfg.files.view_of(), mut out)?)
+    } catch {
+        e => .Err(e),
+    }
+    out.close_quiet()
+    match res {
+        .Ok(sr) => sr.code,
+        .Err(err) => fail err,
+    }
+}
+
+/// Writes `text` to stdout, treating a closed pipe as a clean exit.
+priv fn write_line(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        0u8
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .BrokenPipe {
+            0u8
+        } else {
+            std.sys.Stdio.eprintln("bsed: write error: ${kind.message()}")
+            4u8
+        },
+    }
+}
+
+/// Real host layer for [[SedHost]]: byte-exact standard error through `std.sys.Stdio` and POSIX
+/// `fchmod` on real OS descriptors (`std.sys.Fs.native_fd`).
+pub layer SystemSedHost: SedHost needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    fn write_err(bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len == 0u64 { return }
+        std.sys.Stdio.write_err_bytes(bytes)?
+    }
+    fn chmod_temp(fd: std.os.Fd, mode: u32) {
+        if !std.os.windows() {
+            if std.sys.Fs.native_fd(fd) is .Some(_) {
+                let _chmod_ok: bool = try { std.os.fchmod(fd.borrow().raw_fd(), mode)?; true } catch { std.os.Errno { .. } => false }
+            }
+        }
+    }
+}
+
+pub fn exec_raw_words_hosted(raw_args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, SedHost } {
+    let env_posix: bool = std.sys.Env.var("POSIXLY_CORRECT") is .Some(_)
+    let outcome: CliOutcome = try { parse_cli_raw(raw_args, env_posix)? } catch {
+        SedError { msg, code } => {
+            std.sys.Stdio.eprintln("bsed: $msg")
+            return code
+        },
+    }
+    match outcome.kind {
+        .Help => write_line(HELP_TEXT),
+        .Version => {
+            let text: str = "$VERSION\n"
+            write_line(text)
+        },
+        .Run => try { run_cli(outcome.cfg)? } catch {
+            SedError { msg, code } => {
+                std.sys.Stdio.eprintln("bsed: $msg")
+                code
+            },
+        },
+    }
+}
+
+priv fn exec_raw_words(raw_args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    provide { SystemSedHost } {
+        exec_raw_words_hosted(raw_args)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc } {
+        std.sys.Process.ignore_sigpipe()
+        let raw_args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+        exec_raw_words(raw_args)
+    }
+}

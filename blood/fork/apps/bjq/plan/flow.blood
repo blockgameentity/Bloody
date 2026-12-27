@@ -1,0 +1,429 @@
+namespace bjq;
+
+/// A product resumes the next operand for each answer, including when
+/// the caller is collecting everything into an array.
+@derive(Copy)
+priv enum Flow { Single, Generator, Product }
+
+priv fn multiple(flow: Vec<Flow>, id: NodeId) -> bool { !(flow[id.raw] is .Single) }
+
+priv fn generated_arg(flow: Vec<Flow>, arg: Option<NodeId>) -> bool {
+    arg is .Some(id) && multiple(flow, id)
+}
+
+priv fn varying_field(flow: Vec<Flow>, e: Entry) -> bool {
+    multiple(flow, e.value) || (e.key is .Expr { node } && multiple(flow, node))
+}
+
+priv fn pattern_multiple(flow: Vec<Flow>, pat: Pattern) -> bool {
+    match pat {
+        .Var { .. } => false,
+        .Array { parts } => {
+            for p in parts {
+                if pattern_multiple(flow, p) { return true }
+            }
+            false
+        },
+        .Object { fields } => {
+            for f in fields {
+                if f.key is .Expr { node } && multiple(flow, node) { return true }
+                if pattern_multiple(flow, f.pat) { return true }
+            }
+            false
+        },
+        // `?//` retries downstream faults on later arms, so keep its continuation live.
+        .Choice => true,
+    }
+}
+
+priv fn math_pair(op: Builtin) -> bool {
+    op is .Pow | .Atan2 | .Hypot | .Fmax | .Fmin | .Fmod | .Jn | .Yn
+        | .Ldexp | .Nextafter | .Nexttoward | .Scalb | .Scalbln
+        | .Copysign | .Drem | .Remainder | .Fdim
+}
+
+priv fn node_flow(node: Node, nodes: Vec<Node>, flow: Vec<Flow>) -> Flow {
+    let many = match node {
+        .FreshLabel | .Identity | .Field | .Index | .Slice | .Literal | .Var | .EnvVar | .Array | .Del => false,
+        .Call { op: .Range, .. } | .Call2 { op: .Range, .. }
+            | .Call3 { op: .Range | .Fma, .. } => return .Product,
+        .Recurse | .Iterate | .Comma | .Foreach | .CallUser | .CallParam | .Call3 | .Call4 => true,
+        .Pipe { left, right } => multiple(flow, left) || multiple(flow, right),
+        .Bind { expr, pattern, body } => multiple(flow, expr) || pattern_multiple(flow, pattern) || multiple(flow, body),
+        .If { cond, then, els } => {
+            if multiple(flow, cond) { return .Product }
+            multiple(flow, then) || multiple(flow, els)
+        },
+        .Binary { op, left, right } => {
+            let varied = multiple(flow, left) || multiple(flow, right)
+            if varied && !(op is .Alt) { return .Product }
+            varied
+        },
+        .Negate { operand } => {
+            if multiple(flow, operand) { return .Product }
+            false
+        },
+        .Regex { call } => {
+            if call.op is .Test | .Split { multiple(flow, call.pattern) || generated_arg(flow, call.flags) }
+            else { true }
+        },
+        .Call { op, arg } => {
+            if op is .Inputs | .Tostream | .Fromstream | .TruncateStream | .Repeat
+                | .Combinations | .Recurse | .RecurseDown
+                | .Paths | .LeafPaths | .Path { return .Generator }
+            if !generated_arg(flow, arg) { return .Single }
+            if op is .Select || is_value_arg_builtin(op) {
+                return .Product
+            }
+            !(op is .First | .Last | .Isempty | .Any | .All | .InStream | .Add | .Map | .MapValues
+                | .MinBy | .MaxBy | .GroupBy | .SortBy | .UniqueBy | .Debug | .Error | .HaltError)
+        },
+        .Call2 { op, a, b } => {
+            if op is .Setpath || math_pair(op) {
+                if multiple(flow, a) || multiple(flow, b) { return .Product }
+                return .Single
+            }
+            if (op is .Limit | .Nth | .Skip) && multiple(flow, a) { return .Product }
+            !(op is .Any | .All | .InStream | .IndexStream)
+        },
+        .DynIndex { target, key, .. } => {
+            if multiple(flow, key) && nodes[target.raw] is .Identity { return .Product }
+            multiple(flow, key) || multiple(flow, target)
+        },
+        .DynSlice { target, from, to, .. } => multiple(flow, target) || generated_arg(flow, from) || generated_arg(flow, to),
+        .Assign { op, rhs, .. } => !(op is .Update) && multiple(flow, rhs),
+        .Reduce { init, .. } => multiple(flow, init),
+        .Try { body, handler } => multiple(flow, body) || generated_arg(flow, handler),
+        .Object { entries } => {
+            for e in entries { if varying_field(flow, e) { return .Product } }
+            false
+        },
+    }
+    if many { .Generator } else { .Single }
+}
+
+/// Most queries have no backwards edges: each node follows its operands
+/// in the arena. A function's own body and its filter arguments can be
+/// forward references. Propagate branching through those edges until no
+/// new node can produce a second output. Single-result recursion then
+/// uses a single call frame, not a suspended product at every level.
+priv fn plan_flow(nodes: Vec<Node>, funcs: Vec<Func>) -> Vec<Flow> {
+    let plan = Vec.with_capacity<Flow>(nodes.len())
+    let filters = Vec.with_capacity<Vec<bool>>(funcs.len())
+    for f in funcs {
+        let flags: Vec<bool> = []
+        for i in 0..f.params.len() { flags.push(false) }
+        filters.push(move flags)
+    }
+    for node in nodes { plan.push(.Single) }
+    loop {
+        let changed = false
+        for i in 0..nodes.len() {
+            let mode = match nodes[i] {
+                .CallParam { func, slot, .. } => if filters[func][slot] { Flow.Generator } else { Flow.Single },
+                .CallUser { func, args, .. } => {
+                    let many = multiple(plan, funcs[func].body)
+                    for j in 0..args.len() {
+                        if !multiple(plan, args[j]) { continue }
+                        if funcs[func].params[j].kind is .Val { many = true }
+                        if !filters[func][j] {
+                            filters[func][j] = true
+                            changed = true
+                        }
+                    }
+                    if many { Flow.Generator } else { Flow.Single }
+                },
+                other => node_flow(other, nodes, plan),
+            }
+            if plan[i] is .Single && !(mode is .Single) { changed = true }
+            plan[i] = mode
+        }
+        if !changed || funcs.len() == 0 { break }
+    }
+    plan
+}
+
+priv fn negate(v: Value) -> Value fails { Fault } {
+    let .Number(n) = v else { fail runtime("${describe(v)} cannot be negated") }
+    negated_number(n.text)
+}
+
+priv fn product_stage(
+    mut ast: Ast, id: NodeId, input: Value, conts: Vec<Cont>, at: u64, stop: Option<u64>, mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if ast.products >= ast.max_depth { fail runtime("recursion limit exceeded") }
+    ast.products += 1
+    let slot = ast.binds.len()
+    defer { truncate_vec_values_iter(mut ast.binds, slot); ast.products -= 1 }
+    if ast.nodes[id.raw] is .Object {
+        record_stage(mut ast, id, 0, ObjAccum.new(), input, conts, at, stop, mut sink)?
+        return
+    }
+    if ast.nodes[id.raw] is .DynIndex { target, key, optional } && ast.nodes[target.raw] is .Identity {
+        if ast.nodes[key.raw] is .EnvVar { levels, slot: var_slot } {
+            let fr = frame_at(ast, levels)
+            if var_slot >= ast.frames[fr].vars.len() { fail runtime("internal: unbound variable") }
+            let hit: Value = try { subscript(input, ast.frames[fr].vars[var_slot])? } catch {
+                err => if optional { return } else { fail err },
+            }
+            eval_pipe_owned_limited(mut ast, conts, at, move hit, stop, mut sink)?
+            return
+        }
+    }
+    // Walk the spine of a strict chain without recursing on each `+ 1`.
+    // The right operands run from the outside in; the continuations apply
+    // them in reverse order to each result from the base.
+    let source = id
+    let steps: Vec<Cont> = []
+    while ast.nodes[source.raw] is .Binary { op, left, right } && !is_short_circuit_op(op)
+        && !multiple(ast.flow, right) {
+        let one = std.buf.new<Value>()
+        eval_into(mut ast, right, input, mut one)?
+        if one.len() == 0 { return }
+        let rhs = ast.binds.len()
+        ast.binds.push(one.pop())
+        steps.push(Cont { id: source, env: ast.cur, kind: .Combine { slot, rhs } })
+        source = left
+    }
+    if steps.len() != 0 {
+        steps.reverse()
+        for j in at..conts.len() { steps.push(conts[j]) }
+        eval_stage_limited(mut ast, source, steps, 0, input, stop, mut sink)?
+        return
+    }
+    let argument = match ast.nodes[id.raw] {
+        .Negate { operand } => operand,
+        .DynIndex { key, .. } => key,
+        .Binary { op, left, right } => if is_short_circuit_op(op) { left } else { right },
+        .If { cond, .. } => cond,
+        .Regex { call } => first_regex_operand(call),
+        .Call { arg: .Some(expr), .. } => expr,
+        .Call2 { op, a, b } => if op is .Limit | .Nth | .Skip | .Range { a } else { b },
+        .Call3 { op, a, c, .. } => if op is .Range { a } else { c },
+        _ => fail runtime("internal: invalid generator operand"),
+    }
+    if !(ast.nodes[id.raw] is .Call { op: .Range, .. } | .Negate) { ast.binds.push(clone_value(input)) }
+    let next = conts_prefix(Cont { id, env: ast.cur, kind: .Argument { slot } }, conts, at)
+    eval_stage_limited(mut ast, argument, next, 0, input, stop, mut sink)?
+}
+
+/// Continue after a right operand (or a condition) succeeds. The original
+/// input is independent of the temporary generator frames active here.
+priv fn apply_argument(
+    mut ast: Ast, id: NodeId, slot: u64, move arg: Value,
+    conts: Vec<Cont>, at: u64, stop: Option<u64>, mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let result: Value = match ast.nodes[id.raw] {
+        .Negate => negate(arg)?,
+        .If { then, els, .. } => {
+            let branch = if truthy(arg) { then } else { els }
+            let v = std.mem.replace(mut ast.binds[slot], Value.Null)
+            let failed: Option<Fault> = try {
+                eval_stage_limited(mut ast, branch, conts, at, v, stop, mut sink)?
+                .None
+            } catch { err => .Some(err) }
+            ast.binds[slot] = move v
+            if failed is .Some(err) { fail err }
+            return
+        },
+        .DynIndex { optional, .. } => {
+            try { subscript(ast.binds[slot], arg)? } catch {
+                err => if optional { return } else { fail err },
+            }
+        },
+        .Binary { op: .And | .Or, right, .. } => {
+            let yes = truthy(arg)
+            if yes == (ast.nodes[id.raw] is .Binary { op: .Or, .. }) { Value.Bool(yes) }
+            else {
+                let v = std.mem.replace(mut ast.binds[slot], Value.Null)
+                let next = conts_prefix(Cont { id, env: ast.cur, kind: .Truth }, conts, at)
+                let failed: Option<Fault> = try {
+                    eval_stage_limited(mut ast, right, next, 0, v, stop, mut sink)?
+                    .None
+                } catch { err => .Some(err) }
+                ast.binds[slot] = move v
+                if failed is .Some(err) { fail err }
+                return
+            }
+        },
+        .Regex { call } => {
+            regex_operand(mut ast, id, call, slot, move arg, conts, at, stop, mut sink)?
+            return
+        },
+        .Call { op: .Range, .. } => {
+            let _ = range_bound(arg)?
+            emit_range(mut ast, num_value(0), arg, num_value(1), conts, at, stop, mut sink)?
+            return
+        },
+        .Call2 { op: .Nth, b, .. } => {
+            let input = std.mem.replace(mut ast.binds[slot], Value.Null)
+            let one = std.buf.new<Value>()
+            let failed: Option<Fault> = try {
+                nth_item(mut ast, arg, b, input, mut one)?
+                .None
+            } catch { err => .Some(err) }
+            ast.binds[slot] = move input
+            if failed is .Some(err) { fail err }
+            if one.len() == 0 { return }
+            one.pop()
+        },
+        .Call2 { op: .Range, b, .. } | .Call3 { b, .. } => {
+            let first = ast.binds.len()
+            ast.binds.push(move arg)
+            defer { truncate_vec_values_iter(mut ast.binds, first) }
+            let kind = ContKind.Second { slot, first }
+            let next = conts_prefix(Cont { id, env: ast.cur, kind }, conts, at)
+            let v = clone_value(ast.binds[slot])
+            eval_stage_limited(mut ast, b, next, 0, v, stop, mut sink)?
+            return
+        },
+        .Call2 { op: .Limit, b, .. } => {
+            let v = std.mem.replace(mut ast.binds[slot], Value.Null)
+            let failed: Option<Fault> = try {
+                take_count(mut ast, arg, b, v, conts, at, stop, mut sink)?
+                .None
+            } catch { err => .Some(err) }
+            ast.binds[slot] = move v
+            if failed is .Some(err) { fail err }
+            return
+        },
+        .Call2 { op: .Skip, b, .. } => {
+            let v = std.mem.replace(mut ast.binds[slot], Value.Null)
+            let failed: Option<Fault> = try {
+                skip_count(mut ast, arg, b, v, conts, at, stop, mut sink)?
+                .None
+            } catch { err => .Some(err) }
+            ast.binds[slot] = move v
+            if failed is .Some(err) { fail err }
+            return
+        },
+        .Call2 { a: left, .. } | .Binary { left, .. } => {
+            let rhs = ast.binds.len()
+            ast.binds.push(move arg)
+            defer { truncate_vec_values_iter(mut ast.binds, rhs) }
+            let v = clone_value(ast.binds[slot])
+            let next = conts_prefix(Cont { id, env: ast.cur, kind: .Combine { slot, rhs } }, conts, at)
+            eval_stage_limited(mut ast, left, next, 0, v, stop, mut sink)?
+            return
+        },
+        .Call { op: .Select, .. } => {
+            if !truthy(arg) { return }
+            let v = std.mem.replace(mut ast.binds[slot], Value.Null)
+            let failed: Option<Fault> = try {
+                eval_pipe_limited(mut ast, conts, at, v, stop, mut sink)?
+                .None
+            } catch { err => .Some(err) }
+            ast.binds[slot] = move v
+            if failed is .Some(err) { fail err }
+            return
+        },
+        .Call { op, .. } => apply_one(op, ast.binds[slot], arg)?,
+        _ => fail runtime("internal: invalid generator continuation"),
+    }
+    eval_pipe_owned_limited(mut ast, conts, at, move result, stop, mut sink)?
+}
+
+/// `range(a;b;c)` nests a, b, c. Native functions like `fma(a;b;c)`
+/// run in the opposite order. Each operand starts only when the preceding
+/// one yields a value, so an empty operand skips the rest entirely.
+priv fn second_argument(
+    mut ast: Ast, id: NodeId, slot: u64, first: u64, move arg: Value,
+    conts: Vec<Cont>, at: u64, stop: Option<u64>, mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if ast.nodes[id.raw] is .Regex { call } {
+        let input = std.mem.replace(mut ast.binds[slot], Value.Null)
+        let prev = std.mem.replace(mut ast.binds[first], Value.Null)
+        let failed: Option<Fault> = try {
+            if match_form(call.op) { regex_run(mut ast, call, input, arg, prev, conts, at, stop, mut sink)? }
+            else { regex_run(mut ast, call, input, prev, arg, conts, at, stop, mut sink)? }
+            .None
+        } catch { err => .Some(err) }
+        ast.binds[first] = move prev
+        ast.binds[slot] = move input
+        if failed is .Some(err) { fail err }
+        return
+    }
+    let .Call3 { op, a, c, .. } = ast.nodes[id.raw] else {
+        let start = clone_value(ast.binds[first])
+        let _ = range_bound(start)?
+        let _ = range_bound(arg)?
+        emit_range(mut ast, start, arg, num_value(1), conts, at, stop, mut sink)?
+        return
+    }
+    let last = if op is .Range { c } else { a }
+    let second = ast.binds.len()
+    ast.binds.push(move arg)
+    defer { truncate_vec_values_iter(mut ast.binds, second) }
+    let kind = ContKind.Third { first, second }
+    let next = conts_prefix(Cont { id, env: ast.cur, kind }, conts, at)
+    let v = std.mem.replace(mut ast.binds[slot], Value.Null)
+    let failed: Option<Fault> = try {
+        eval_stage_limited(mut ast, last, next, 0, v, stop, mut sink)?
+        .None
+    } catch { err => .Some(err) }
+    ast.binds[slot] = move v
+    if failed is .Some(err) { fail err }
+}
+
+priv fn combine_value(
+    mut ast: Ast, id: NodeId, slot: u64, left: Value, rhs: u64,
+) -> Value fails { Fault } {
+    match ast.nodes[id.raw] {
+        .Binary { op, .. } => binary(op, left, ast.binds[rhs])?,
+        .Call2 { op: .Setpath, .. } => {
+            let res = set_path_value(ast.binds[slot], left, ast.binds[rhs])?
+            observe_setpath_depth(mut ast, left, ast.binds[rhs])
+            move res
+        },
+        .Call2 { op, .. } => math_value(op, left, ast.binds[rhs])?,
+        _ => fail runtime("internal: invalid binary continuation"),
+    }
+}
+
+/// Build fixed fields directly. Only a field that can branch needs to
+/// snapshot its prefix while its key or its value runs.
+priv fn record_stage(
+    mut ast: Ast, id: NodeId, start: u64, move row: ObjAccum, input: Value,
+    conts: Vec<Cont>, at: u64, stop: Option<u64>, mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if ast.products >= ast.max_depth { fail runtime("recursion limit exceeded") }
+    ast.products += 1
+    defer { ast.products -= 1 }
+    let .Object { entries } = ast.nodes[id.raw] else { return }
+    for i in start..entries.len() {
+        let e = entries[i]
+        if !varying_field(ast.flow, e) {
+            if !fixed_field(mut ast, e, input, mut row)? { return }
+            continue
+        }
+        let slot = ast.binds.len()
+        ast.binds.push(clone_value(input))
+        ast.binds.push(row.into_value())
+        defer { truncate_vec_values_iter(mut ast.binds, slot) }
+        let key = ContKind.RecordKey { slot, entry: i }
+        match e.key {
+            .Name { text } => record_key(mut ast, id, slot, i, .Str(text.clone()), conts, at, stop, mut sink)?,
+            .Expr { node } => {
+                let next = conts_prefix(Cont { id, env: ast.cur, kind: key }, conts, at)
+                eval_stage_limited(mut ast, node, next, 0, input, stop, mut sink)?
+            },
+        }
+        return
+    }
+    let value = guard_container_depth(mut ast, row.into_value(), 1)?
+    eval_pipe_owned_limited(mut ast, conts, at, move value, stop, mut sink)?
+}
+
+priv fn record_key(
+    mut ast: Ast, id: NodeId, slot: u64, entry: u64, move name: Value,
+    conts: Vec<Cont>, at: u64, stop: Option<u64>, mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let .Object { entries } = ast.nodes[id.raw] else { return }
+    let expr = entries[entry].value
+    let key = ast.binds.len()
+    ast.binds.push(move name)
+    defer { truncate_vec_values_iter(mut ast.binds, key) }
+    let input = clone_value(ast.binds[slot])
+    let next = conts_prefix(Cont { id, env: ast.cur, kind: .RecordValue { slot, entry, key } }, conts, at)
+    eval_stage_limited(mut ast, expr, next, 0, input, stop, mut sink)?
+}

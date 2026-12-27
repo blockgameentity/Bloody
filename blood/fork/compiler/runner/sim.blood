@@ -1,0 +1,311 @@
+/// `blood test` seed spans, case words and replay answers, shared by the VM and native runs in
+/// `selected_test_exec.blood`.
+namespace blood.runner;
+
+/// The seeds one sweep runs, `start` and the `count - 1` after it, never held as a list, so
+/// `--seeds 1000000000` costs no memory before its first seed runs.
+@derive(Copy)
+pub struct SimSpan { pub start: u64, pub count: u64 }
+
+/// Seeds a sweep takes by default, and the most `Auto` keeps on the VM.
+pub const SIM_SEED_PAGE: u64 = 1024
+
+/// How one test's sweep ended, at the first seed that did not pass.
+pub enum SimEnd {
+    Clean
+    /// The test called `std.test.skip` at `seed` with `reason`.
+    Skipped { seed: u64, reason: str }
+    /// The test's own check, or a trap its native run would hit too, failed at `seed` on `draws`.
+    Failed { seed: u64, draws: Vec<u64>, kind: compiler.BirTrapKind, detail: str }
+    /// A fallible test returned its error at `seed` on `draws`; its native run names it.
+    Errored { seed: u64, draws: Vec<u64> }
+    /// The VM could not answer `seed`: a host op, or a spent limit.
+    Gap { seed: u64, what: str }
+    /// A `bt1_` witness no longer fits the test's words (`std.tape.check_exact`): never run, never clamped.
+    Drift { seed: u64, why: str }
+    /// The test takes no `(seed: u64)` first, or a word past it that is not an integer.
+    NoSeed
+}
+
+/// Where a run's words past the seed come from: each seed's fresh tape, a `bt1_` token's draws read
+/// by `std.Tape.replaying_strict` (so a draw past its width, a short or a long tape is a drift), or a
+/// guided candidate's draws read by the forgiving `std.Tape.replaying`, where a branch that reads
+/// more draws extends them from the seeded stream instead of drifting away from the corpus.
+/// `FreshBiased` adds boundary bias for `prop` exploration and `Zeros` probes the all-zero trial once.
+pub enum SimDraws { Fresh, FreshBiased, Zeros, Witness { draws: Vec<u64> }, Guided { draws: Vec<u64> } }
+
+/// One test's sweep: the seeds it ran, the VM steps its passing seeds took, and how it ended.
+pub struct SimRun { pub ran: u64, pub steps: u64, pub end: SimEnd, pub max_draws: u64 = 0 }
+
+/// One test's verdict as `blood sim` prints it; `token` replays a failure.
+@derive(std.Json)
+pub struct SimAnswer { pub name: str, pub engine: str, pub ran: u64, pub steps: u64, pub verdict: str, pub seed: Option<u64> = Option<u64>.None, pub detail: str = "", pub token: str = "" }
+
+/// Whether test `entry` of `m` reaches any VM cooperative fiber op (`std.tasks.fiber_*`, used by
+/// `Tasks.Deterministic` and `SimClock`). Natively those hooks execute inline or as
+/// no-ops, so `TestEngine.Auto` keeps fiber-using tests on the VM regardless of seed count.
+pub fn sim_uses_fibers(m: compiler.BirModule, entry: u32) -> bool {
+    blood.eval.entry_uses_fibers(m, entry)
+}
+
+/// Parsed signature of a seeded simulation test: case-word widths past `seed: u64` and whether the
+/// test receives a trailing harness-owned `mut t: std.Tape`.
+priv struct SimSig { priv widths: Vec<u64>, priv has_tape: bool }
+
+/// The tape width of each report-ABI word test `entry` of `m` reads past its `(seed: u64)`:
+/// `2^bits` for an integer (`u64.MAX` for 64-bit), `2` for `bool`, packed word widths for `[u8; N]`,
+/// plus an optional trailing harness `std.Tape` parameter; None when it takes no `(seed: u64)` first,
+/// has an unsupported parameter type, or exceeds `TEST_CASE_BYTES_MAX_LEN` / `TEST_CASE_MAX_WIDTHS`.
+priv fn sim_test_sig(m: compiler.BirModule, entry: u32) -> Option<SimSig> {
+    if entry.to_u64() >= m.functions.len() { return Option<SimSig>.None }
+    let f = m.functions[entry.to_u64()].function
+    let n = f.params.len()
+    if n == 0 { return Option<SimSig>.None }
+    let widths: Vec<u64> = []
+    let has_tape = false
+    for i: u64 in 0..n {
+        let p = f.params[i]
+        if p.ty.to_u64() >= m.types.len() { return Option<SimSig>.None }
+        if i == n - 1 && i > 0 && blood.eval.tape_struct_def(m, p.ty) is Option.Some && (p.convention is compiler.ParamConvention.Inout || p.convention is compiler.ParamConvention.Read) {
+            has_tape = true
+            continue
+        }
+        if !(p.convention is compiler.ParamConvention.Read) { return Option<SimSig>.None }
+        match m.types[p.ty.to_u64()] {
+            compiler.BirTypeNode.Scalar { scalar } => {
+                if i == 0 {
+                    if !(scalar is compiler.BirScalar.U64) { return Option<SimSig>.None }
+                } else {
+                    let .Some(w) = blood.query.case_scalar_width(scalar) else { return Option<SimSig>.None }
+                    if widths.len() >= blood.query.TEST_CASE_MAX_WIDTHS { return Option<SimSig>.None }
+                    widths.push(w)
+                }
+            }
+            compiler.BirTypeNode.Bool => {
+                if i == 0 || widths.len() >= blood.query.TEST_CASE_MAX_WIDTHS { return Option<SimSig>.None }
+                widths.push(2u64)
+            }
+            compiler.BirTypeNode.Array { elem, len } => {
+                if i == 0 || elem.to_u64() >= m.types.len() { return Option<SimSig>.None }
+                if !(m.types[elem.to_u64()] is compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 }) { return Option<SimSig>.None }
+                if !blood.query.case_push_bytes_widths(mut widths, len) { return Option<SimSig>.None }
+            }
+            _ => return Option<SimSig>.None
+        }
+    }
+    Option.Some { value: SimSig { widths, has_tape } }
+}
+
+/// Seed `seed`'s case words, the seed then one tape draw per width, and the tape handed to the VM:
+/// `Some(tape)` ONLY when `has_tape` is true (identically for both `Fresh` and `Witness`, so
+/// independent guest `std.tape.fresh(s)` tapes are never hijacked in either mode); when `!has_tape`,
+/// a `Witness` must match the case words exactly (`std.tape.check_exact`) with no unread tail.
+priv fn sim_case_words(seed: u64, widths: Vec<u64>, draws: SimDraws, has_tape: bool) -> std.Result<(Vec<u64>, Option<std.Tape>), str> {
+    sim_case_words_of(seed, widths.view_of(), draws, has_tape)
+}
+
+/// `sim_case_words` over a borrowed width slice, for a caller that hands the same widths to every
+/// seed of a ring without allocating a copy per seed.
+priv fn sim_case_words_of(seed: u64, widths: [u64], draws: SimDraws, has_tape: bool) -> std.Result<(Vec<u64>, Option<std.Tape>), str> {
+    let t = match draws {
+        SimDraws.Fresh => std.tape.fresh(seed),
+        SimDraws.FreshBiased => std.tape.fresh_biased(seed),
+        SimDraws.Zeros => std.tape.zeros(),
+        SimDraws.Witness { draws: d } => std.Tape.replaying_strict(d),
+        SimDraws.Guided { draws: d } => std.Tape.replaying(d),
+    }
+    let words: Vec<u64> = [seed]
+    // `SeedRing` encodes a full 64-bit word (2^64) as `std.u64.MAX` (`case_scalar_width`);
+    // `Tape.pick(std.u64.MAX)` treats it as an exclusive bound and flags `std.u64.MAX` as drift.
+    for w in widths { words.push(if w == std.u64.MAX { t.uint_span(0u64, std.u64.MAX) } else { t.pick(w) }) }
+    // Format the recorded drift directly: `check_exact` also reports unread tails that a body
+    // tape still owns when `has_tape` is true, and returns `Option<str>`.
+    if t.bad is .Some(drift) {
+        return .Err(if drift.width == 0 {
+            "witness ended before draw ${drift.at}"
+        } else {
+            "witness draw ${drift.at} does not fit width ${drift.width}"
+        })
+    }
+    if !has_tape {
+        if t.mode is std.tape.TapeMode.StrictReplay {
+            if std.tape.check_exact(t) is .Some(why) { return std.Result.Err { error: why } }
+        }
+        return std.Result.Ok { value: (words, Option<std.Tape>.None) }
+    }
+    std.Result.Ok { value: (words, Option.Some { value: t }) }
+}
+
+/// Why witness `tape` no longer matches the run that read it; None for `Explore` tapes, when it
+/// read the witness exactly, or when there is none.
+priv fn sim_drift(tape: Option<std.Tape>) -> Option<str> {
+    match tape {
+        .Some(t) => if t.mode is std.tape.TapeMode.StrictReplay { std.tape.check_exact(t) } else { Option<str>.None }
+        .None => Option<str>.None
+    }
+}
+
+/// `s` as one copy-pasteable shell word: unchanged when every byte is a plain token byte, else
+/// single-quoted by `std.os.shell_quote`. A `bt1_` token carries its test's name, which may hold
+/// spaces, quotes, `$` or `;`, so an unquoted replay line would split or expand.
+pub fn sim_shell_arg(s: str) -> str {
+    if s.len == 0 { return "''" }
+    for i: u64 in 0..s.len {
+        let b: u8 = s.byte(i)
+        let plain: bool = std.text.is_ascii_alnum(b) || b == 95u8 || b == 46u8 || b == 45u8 || b == 47u8 || b == 58u8
+        if !plain { return std.os.shell_quote(s) }
+    }
+    s.clone()
+}
+
+/// `run` of test `name` as an answer on `engine`; a failure carries the `bt1_` token (seed and
+/// draws) `blood sim --replay` reruns, the same token whichever engine ran it.
+pub fn sim_answer_on(engine: str, name: str, run: SimRun) -> SimAnswer {
+    let a = SimAnswer { name: name.clone(), engine: engine.clone(), ran: run.ran, steps: run.steps, verdict: "clean" }
+    match run.end {
+        SimEnd.Clean => ()
+        .Skipped { seed, reason } => { a.verdict = "skip"; a.seed = .Some(seed); a.detail = reason.clone() }
+        SimEnd.Failed { seed, draws, kind, detail } => { a.verdict = "fail"; a.seed = Option.Some { value: seed }; a.detail = if detail == "" { compiler.trap_name(kind) } else { "${compiler.trap_name(kind)}: $detail" }; a.token = std.tape.replay_token(name, seed, draws) }
+        SimEnd.Errored { seed, draws } => { a.verdict = "error"; a.seed = Option.Some { value: seed }; a.token = std.tape.replay_token(name, seed, draws) }
+        SimEnd.Gap { seed, what } => { a.verdict = "gap"; a.seed = Option.Some { value: seed }; a.detail = what.clone() }
+        SimEnd.Drift { seed, why } => { a.verdict = "drift"; a.seed = Option.Some { value: seed }; a.detail = "the token no longer fits the test: $why" }
+        SimEnd.NoSeed => { a.verdict = "skip"; a.detail = "takes no (seed: u64)" }
+    }
+    a
+}
+
+/// Seeds one native batch spawns at once. A sweep stops at the first seed that does not pass, so a
+/// test that fails at seed 17 spends this many children, never the whole range it was asked for.
+priv const SIM_NATIVE_CHUNK: u64 = 64
+
+/// Why a native sweep refuses a test that reaches VM fibers: natively `fiber_spawn` runs its job inline
+/// and `fiber_sleep`/`fiber_yield` do nothing, so every seed would test one interleaving and no time.
+pub const SIM_NATIVE_FIBER_GAP: str = "the test runs VM fibers (Tasks.Deterministic or SimClock); a native run executes fiber_spawn inline and fiber_sleep as a no-op, so it tests no interleaving: use --engine vm"
+
+priv fn sim_symbol_label(sym: compiler.SymbolName, sh: compiler.SymbolHash, parent_label: Option<str>) -> str {
+    let short = compiler.symbol_hex(sh, 8)
+    match sym {
+        compiler.SymbolName.Public { qualified, inst } => {
+            if qualified.len() > 0 && !qualified.starts_with(compiler.SYM_PREFIX) {
+                match inst {
+                    .Some(_) => "$qualified (instance $short)"
+                    .None => qualified.clone()
+                }
+            } else { "" }
+        }
+        compiler.SymbolName.Private { name, inst, .. } => {
+            if name.len() > 0 {
+                match inst {
+                    .Some(_) => "$name (instance $short)"
+                    .None => name.clone()
+                }
+            } else { "" }
+        }
+        compiler.SymbolName.Lifted { ordinal, inst, .. } => {
+            match parent_label {
+                .Some(value) if value.len() > 0 => match inst {
+                    .Some(_) => "$value (closure $ordinal, instance $short)"
+                    .None => "$value (closure $ordinal)"
+                }
+                Option.Some { .. } | Option.None => "closure $ordinal ($short)"
+            }
+        }
+        compiler.SymbolName.Entry { mode, .. } => {
+            if mode.len() > 0 { "entry.$mode" } else { "fn#$short" }
+        }
+    }
+}
+
+/// Readable symbol names keyed by `SymbolHash` for `prog`'s closed units and constants.
+/// Built lazily only when projecting a failure stack or explicit `--trace`.
+priv fn sim_bundle_fn_names(prog: blood.query.ClosedBundle) -> Map<compiler.SymbolHash, str> {
+    let out = Map.with_capacity<compiler.SymbolHash, str>(prog.units.len() + prog.consts.len())
+    for cu in prog.units {
+        if cu.unit.symbol is .Some(sym) && !(sym is compiler.SymbolName.Lifted { .. }) {
+            let sh = compiler.symbol_hash(sym)
+            let label = sim_symbol_label(sym, sh, Option<str>.None)
+            if label.len() == 0 {
+                if prog.def_rows.lookup(cu.content) is .Some(row) && row.to_u64() < prog.sigs.names.len() {
+                    let fallback = prog.sigs.names[row.to_u64()]
+                    if fallback.len() > 0 && !fallback.starts_with(compiler.SYM_PREFIX) { label = fallback.clone() }
+                }
+            }
+            if label.len() > 0 { out.insert(sh, label) }
+        }
+    }
+    for cu in prog.units {
+        if cu.unit.symbol is .Some(sym) {
+            if sym is compiler.SymbolName.Lifted { parent, .. } {
+                let sh = compiler.symbol_hash(sym)
+                let label = sim_symbol_label(sym, sh, out.lookup(parent))
+                if label.len() > 0 { out.insert(sh, label) }
+            }
+        }
+    }
+    for fc in prog.consts {
+        if fc.baked.symbol is .Some(sym) {
+            let sh = compiler.symbol_hash(sym)
+            let parent_lbl: Option<str> = match sym {
+                compiler.SymbolName.Lifted { parent, .. } => out.lookup(parent)
+                compiler.SymbolName.Public { .. } | compiler.SymbolName.Private { .. } | compiler.SymbolName.Entry { .. } => Option<str>.None
+            }
+            let label = sim_symbol_label(sym, sh, parent_lbl)
+            if label.len() > 0 { out.insert(sh, label) }
+        }
+    }
+    out
+}
+
+/// The symbol a trace frame or history step names for function (or const initializer) `func` of `m`.
+/// Prefers plain names in `m.names`, then `names` (from `ClosedBundle`), then embedded
+/// `sym:<64hex>:<label>` labels via `compiler.symbol_wire_label`, falling back to `fn#<short8>`
+/// for bare `sym:<64hex>` wire names so raw 64-hex hashes are never printed.
+priv fn sim_fn_name_in(m: compiler.BirModule, func: u32, names: Map<compiler.SymbolHash, str>) -> str {
+    let k = func.to_u64()
+    let nf = m.functions.len()
+    let def: u32 = if k < nf {
+        m.functions[k].def
+    } else if k - nf < m.consts.len() {
+        m.consts[k - nf].def
+    } else {
+        return "fn#$func"
+    }
+    let labeled: Option<str> = Option<str>.None
+    let wire_hash: Option<compiler.SymbolHash> = Option<compiler.SymbolHash>.None
+    let raw_other: Option<str> = Option<str>.None
+    for row in m.names {
+        if row.def != def || row.name.len() == 0 { continue }
+        if !row.name.starts_with(compiler.SYM_PREFIX) { return row.name.clone() }
+        if labeled is .None {
+            if compiler.symbol_wire_label(row.name) is .Some(value) && value.len() > 0 {
+                labeled = Option<str>.Some { value: value.clone() }
+            }
+        }
+        if compiler.symbol_from_wire_name(row.name) is .Some(sh) {
+            if wire_hash is .None { wire_hash = Option<compiler.SymbolHash>.Some { value: sh } }
+        } else if raw_other is .None {
+            raw_other = Option<str>.Some { value: row.name.clone() }
+        }
+    }
+    if wire_hash is .Some(sh) {
+        if names.lookup(sh) is .Some(value) && value.len() > 0 { return value.clone() }
+    }
+    let di = def.to_u64()
+    if di < m.refs.len() {
+        if compiler.bir_ref_symbol(m.refs[di]) is .Some(sh) {
+            if names.lookup(sh) is .Some(value) && value.len() > 0 { return value.clone() }
+        }
+    }
+    match labeled {
+        .Some(value) => value.clone()
+        .None => match wire_hash {
+            .Some(sh) => "fn#${compiler.symbol_hex(sh, 8)}"
+            .None => raw_other ?? "fn#$func"
+        }
+    }
+}
+
+/// The symbol a trace frame or history step names for function `func` of `m`.
+priv fn sim_fn_name(m: compiler.BirModule, func: u32) -> str {
+    sim_fn_name_in(m, func, Map.new<compiler.SymbolHash, str>())
+}

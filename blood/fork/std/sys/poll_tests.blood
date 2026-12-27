@@ -1,0 +1,2429 @@
+/// Tests for `std.sys.Poll`: the deterministic `Poll.Test` queue a test drives with no system call,
+/// the arithmetic that turns an interest and a nanosecond timeout into the kernel's shapes, and a
+/// live kernel queue (`Poll.Live`) watched through a real `pipe`.
+namespace std.sys;
+
+/// The two descriptors `pipe(2)` fills: the read end first, the write end second.
+@derive(Copy)
+@repr(C)
+priv struct PollTestFdPair {
+    read_fd: i32,
+    write_fd: i32,
+}
+
+/// A one-byte C buffer: what the live test moves through the pipe.
+@derive(Copy)
+@repr(C)
+priv struct PollTestByte {
+    byte: u8,
+}
+
+/// The C calls the live test makes on a real descriptor pair: `pipe`, one byte each way, `close`.
+@target(os: "linux", os: "macos")
+priv extern service PollTestPipeSys {
+    fn pipe(mut ends: PollTestFdPair) -> i32 fails { std.os.Errno } = "pipe";
+    fn pipe_write(fd: i32, byte: PollTestByte, count: u64) -> i64 fails { std.os.Errno } = "write";
+    fn pipe_read(fd: i32, mut byte: PollTestByte, count: u64) -> i64 fails { std.os.Errno } = "read";
+    fn pipe_close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+}
+
+test "test poll registers, reports what a test says is ready, and refills its list in place" {
+    provide { std.sys.Poll.Test } {
+        let p: std.sys.Poller = std.sys.Poll.open()?;
+        std.sys.Poll.register(mut p, 11, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register(mut p, 12, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Writable))?
+        assert std.sys.test_poll_count(p) == 2
+        assert std.sys.test_poll_registered(p, 11) && std.sys.test_poll_registered(p, 12)
+        assert !std.sys.test_poll_registered(p, 13)
+        assert try { std.sys.Poll.register(mut p, 11, std.sys.Token { raw: 3 }, std.sys.Interest.of(.Readable))?; false } catch {
+            std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Exists),
+        }
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4);
+        let reserved: u64 = std.perf.heap_allocs();
+        let quiet: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(1000000))?
+        assert quiet == 0 && out.len() == 0
+        assert std.perf.heap_allocs() == reserved
+        assert std.sys.test_poll_last_timeout(p) is Option.Some
+        assert std.sys.test_poll_waits(p) == 1
+        std.sys.test_poll_ready(mut p, 12, std.sys.ReadySet.of(.Writable))?
+        let one: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(1000000))?
+        assert one == 1 && out.len() == 1
+        assert out[0].token.raw == 2 && out[0].writable && !out[0].readable && !out[0].hangup && !out[0].error
+        let once: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(1000000))?
+        assert once == 0 && out.len() == 0
+        std.sys.Poll.close(mut p)?
+        assert try { std.sys.Poll.wait(mut p, mut out, Option.None)?; false } catch {
+            std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid),
+        }
+        std.sys.Poll.close(mut p)?
+        caller_open_register_wait()?
+    }
+}
+
+test "test poll modify replaces the token a descriptor reports" {
+    provide { std.sys.Poll.Test } {
+        let p: std.sys.Poller = std.sys.Poll.open()?;
+        std.sys.Poll.register(mut p, 31, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.modify(mut p, 31, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable).with(.Writable))?
+        std.sys.test_poll_ready(mut p, 31, std.sys.ReadySet.of(.Writable))?
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4);
+        let n: u64 = std.sys.Poll.wait(mut p, mut out, Option.None)?
+        assert n == 1 && out[0].token.raw == 2 && out[0].writable
+        assert std.sys.test_poll_last_timeout(p) is Option.None
+        std.sys.Poll.close(mut p)?
+    }
+}
+
+test "test poll reports a hangup and deregister forgets a descriptor twice over" {
+    provide { std.sys.Poll.Test } {
+        let p: std.sys.Poller = std.sys.Poll.open()?;
+        std.sys.Poll.register(mut p, 21, std.sys.Token { raw: 9 }, std.sys.Interest.of(.Readable))?
+        std.sys.test_poll_ready(mut p, 21, std.sys.ReadySet.of(.Readable).with(.Hangup))?
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4);
+        let n: u64 = std.sys.Poll.wait(mut p, mut out, Option.None)?
+        assert n == 1 && out[0].hangup && out[0].readable && out[0].token.raw == 9
+        assert try { std.sys.test_poll_ready(mut p, 22, std.sys.ReadySet.of(.Readable))?; false } catch {
+            std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.NotFound),
+        }
+        std.sys.Poll.deregister(mut p, 21)?
+        std.sys.Poll.deregister(mut p, 21)?
+        assert !std.sys.test_poll_registered(p, 21) && std.sys.test_poll_count(p) == 0
+        assert try { std.sys.Poll.modify(mut p, 21, std.sys.Token { raw: 9 }, std.sys.Interest.of(.Readable))?; false } catch {
+            std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.NotFound),
+        }
+        std.sys.Poll.close(mut p)?
+    }
+}
+
+test "interest bits and a nanosecond timeout become the kernel's shapes" {
+    let read_edge: std.sys.Interest = std.sys.Interest.of(.Readable).with(.Edge)
+    assert read_edge.contains(.Readable) && read_edge.contains(.Edge)
+    assert !read_edge.contains(.Writable) && !std.sys.Interest.empty().contains(.Readable)
+    assert std.sys.epoll_flags(read_edge) == (std.os.EPOLLIN | std.os.EPOLLRDHUP | std.os.EPOLLET)
+    assert std.sys.epoll_flags(std.sys.Interest.of(.Writable)) == std.os.EPOLLOUT
+    assert std.sys.poll_timeout_ms(Option.None) == -1
+    assert std.sys.poll_timeout_ms(Option.Some(0)) == 0
+    assert std.sys.poll_timeout_ms(Option.Some(1000000)) == 1
+    assert std.sys.poll_timeout_ms(Option.Some(1000001)) == 2
+    assert std.sys.poll_timeout_ms(Option.Some(18446744073709551615)) == 2147483647
+    let timespec: std.os.Timespec = std.os.Timespec { sec: 0, nsec: 0 }
+    if std.sys.poll_timespec(Option.Some(2500000000)) is Option.Some(value) {
+        timespec = value
+    }
+    assert timespec.sec == 2 && timespec.nsec == 500000000
+    assert std.sys.poll_timespec(Option.None) is Option.None
+    // Darwin's kevent64 fails EINVAL from 2^31 seconds on, so longer asks cap just below it.
+    for ns in [2147483647999999999u64, 2147483648000000000, std.u64.MAX] {
+        let capped: std.os.Timespec = std.os.Timespec { sec: 0, nsec: 0 }
+        if std.sys.poll_timespec(.Some(ns)) is .Some(value) { capped = value }
+        assert capped.sec == 2147483647 && capped.nsec == 999999999
+    }
+}
+
+test "system poll accepts a u64.MAX timeout and still reports a ready descriptor" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.Poll.Live } {
+        let ends: PollTestFdPair = PollTestFdPair { read_fd: -1, write_fd: -1 }
+        let made: i32 = provide { PollTestPipeSys } { PollTestPipeSys.pipe(mut ends)? }
+        assert made == 0
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        std.sys.Poll.register(mut p, ends.read_fd, std.sys.Token { raw: 9 }, std.sys.Interest.of(.Readable))?
+        let wrote: i64 = provide { PollTestPipeSys } { PollTestPipeSys.pipe_write(ends.write_fd, PollTestByte { byte: 1 }, 1)? }
+        assert wrote == 1
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        assert std.sys.Poll.wait(mut p, mut out, .Some(std.u64.MAX))? == 1
+        assert out[0].token.raw == 9 && out[0].readable
+        assert std.sys.Poll.wait(mut p, mut out, .Some(2147483648000000000))? == 1
+        std.sys.Poll.deregister(mut p, ends.read_fd)?
+        std.sys.Poll.close(mut p)?
+        let a: i32 = provide { PollTestPipeSys } { PollTestPipeSys.pipe_close(ends.write_fd)? }
+        let b: i32 = provide { PollTestPipeSys } { PollTestPipeSys.pipe_close(ends.read_fd)? }
+        assert a == 0 && b == 0
+    }
+}
+
+test "one epoll entry is three words on x86_64 and four with data at word two on arm64" {
+    let small: std.sys.EpollShape = std.sys.EpollShape { stride: 3, data_word: 1 }
+    let packed: std.os.EpollEntry = ep_entry(small, 1, 0x0000_0001_0000_0002)
+    assert packed.words[0] == 1 && packed.words[1] == 2 && packed.words[2] == 1 && packed.words[3] == 0
+    let wide: std.sys.EpollShape = std.sys.EpollShape { stride: 4, data_word: 2 }
+    let padded: std.os.EpollEntry = ep_entry(wide, 1, 0x0000_0001_0000_0002)
+    assert padded.words[0] == 1 && padded.words[1] == 0 && padded.words[2] == 2 && padded.words[3] == 1
+    let readable: std.sys.PollEvent = std.sys.epoll_event_of(77, std.os.EPOLLRDHUP | std.os.EPOLLIN)
+    assert readable.token.raw == 77 && readable.readable && readable.hangup && !readable.writable && !readable.error
+    // An errored descriptor is ready both ways, as `EV_ERROR` reads on Darwin: a read or a write
+    // returns the error at once instead of blocking.
+    let failed: std.sys.PollEvent = std.sys.epoll_event_of(78, std.os.EPOLLERR)
+    assert failed.token.raw == 78 && failed.error && !failed.hangup && failed.readable && failed.writable
+}
+
+test "system poll wakes on a real pipe, times out when it drains, and reports the hangup" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.Poll.Live } {
+        let ends: PollTestFdPair = PollTestFdPair { read_fd: -1, write_fd: -1 }
+        let made: i32 = provide { PollTestPipeSys } { PollTestPipeSys.pipe(mut ends)? }
+        assert made == 0 && ends.read_fd >= 0 && ends.write_fd >= 0
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        std.sys.Poll.register(mut p, ends.read_fd, std.sys.Token { raw: 7 }, std.sys.Interest.of(.Readable))?
+        let byte: PollTestByte = PollTestByte { byte: 120 }
+        let wrote: i64 = provide { PollTestPipeSys } { PollTestPipeSys.pipe_write(ends.write_fd, byte, 1)? }
+        assert wrote == 1
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        let reserved: u64 = std.perf.heap_allocs()
+        let lit: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(2000000000))?
+        assert lit == 1 && out.len() == 1
+        assert std.perf.heap_allocs() == reserved
+        assert out[0].token.raw == 7 && out[0].readable && !out[0].hangup && !out[0].error
+        let drained: PollTestByte = PollTestByte { byte: 0 }
+        let got: i64 = provide { PollTestPipeSys } { PollTestPipeSys.pipe_read(ends.read_fd, mut drained, 1)? }
+        assert got == 1 && drained.byte == 120
+        let started: u64 = std.perf.now_ns()
+        let quiet: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(1000000))?
+        let waited: u64 = std.perf.now_ns() - started
+        assert quiet == 0 && out.len() == 0
+        assert waited >= 500000
+        let shut: i32 = provide { PollTestPipeSys } { PollTestPipeSys.pipe_close(ends.write_fd)? }
+        assert shut == 0
+        let hup: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(2000000000))?
+        assert hup == 1 && out[0].hangup && out[0].token.raw == 7
+        std.sys.Poll.deregister(mut p, ends.read_fd)?
+        std.sys.Poll.close(mut p)?
+        let shut_read: i32 = provide { PollTestPipeSys } { PollTestPipeSys.pipe_close(ends.read_fd)? }
+        assert shut_read == 0
+    }
+}
+
+/// The caller the platform plan needs, checked under `--strict`: it opens a queue through
+/// `std.sys.Poll`, registers a descriptor under its own token, waits into the list it owns, and
+/// closes the queue, with no `provide` and no refused `borrowed_view`.
+priv fn caller_open_register_wait() needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p: std.sys.Poller = std.sys.Poll.open()?
+    std.sys.Poll.register(mut p, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let out: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+    let ready: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(0))?
+    let _ = ready;
+    std.sys.Poll.close(mut p)?
+}
+
+test "darwin_modify_delete_code returns ENOENT only when neither filter existed" {
+    assert std.sys.darwin_modify_delete_code(0, 0) == 0
+    assert std.sys.darwin_modify_delete_code(0, std.os.ENOENT) == 0
+    assert std.sys.darwin_modify_delete_code(std.os.ENOENT, 0) == 0
+    assert std.sys.darwin_modify_delete_code(std.os.ENOENT, std.os.ENOENT) == std.os.ENOENT
+    assert std.sys.darwin_modify_delete_code(std.os.EBADF, std.os.ENOENT) == std.os.EBADF
+    assert std.sys.darwin_modify_delete_code(std.os.ENOENT, std.os.EBADF) == std.os.EBADF
+}
+
+test "system poll modify on unregistered descriptor fails NotFound" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.Poll.Live, PollTestPipeSys } {
+        let ends = PollTestFdPair { read_fd: -1, write_fd: -1 }
+        let _ = PollTestPipeSys.pipe(mut ends)?
+        defer {
+            let _ = try { PollTestPipeSys.pipe_close(ends.read_fd)?; 0i32 } catch { std.os.Errno { .. } => 0i32 };
+            let _ = try { PollTestPipeSys.pipe_close(ends.write_fd)?; 0i32 } catch { std.os.Errno { .. } => 0i32 };
+        }
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError { .. } => false }; }
+        let not_found: bool = try {
+            std.sys.Poll.modify(mut p, ends.read_fd, std.sys.Token { raw: 7 }, std.sys.Interest.of(.Readable))?;
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.NotFound),
+        };
+        assert not_found
+    }
+}
+
+test "system poll close marks poller spent even when close(2) fails EBADF" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.Poll.Live } {
+        let layout: std.os.EpollLayout = std.os.epoll_layout(std.os.host_cpu())
+        let p: std.sys.Poller = std.sys.Poller {
+            fd: 999999,
+            shape: std.sys.EpollShape { stride: layout.stride.to_u8(), data_word: layout.data_at.to_u8() },
+            regs: [],
+            waits: 0,
+            last_timeout: .None,
+        }
+        let first_err: Option<std.sys.IoKind> = try {
+            std.sys.Poll.close(mut p)?;
+            Option.None
+        } catch {
+            std.sys.IoError { kind, .. } => Option.Some(kind),
+        }
+        assert first_err is Option.Some(std.sys.IoKind.Other { code }) && code == std.os.EBADF
+        assert p.fd == std.sys.CLOSED_QUEUE
+        // Second close must be a no-op, not another close(999999).
+        std.sys.Poll.close(mut p)?
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+        let after: Option<std.sys.IoKind> = try {
+            let _ = std.sys.Poll.wait(mut p, mut out, Option.Some(0))?;
+            Option.None
+        } catch {
+            std.sys.IoError { kind, .. } => Option.Some(kind),
+        }
+        assert after is Option.Some(std.sys.IoKind.Invalid)
+    }
+}
+
+/// Helper verifying at compile time that a type satisfies both `Portable` and `Shareable`.
+priv fn assert_portable_shareable<T: ?Discard + std.Portable + std.Shareable>(_x: T) {}
+
+test "KeventBatch64 layout, EVFILT_USER builders, and pwait2 fallback predicates" {
+    assert std.sys.POLL_BATCH == 64
+    assert std.mem.size_of<std.os.Kevent64>() == 48
+    assert std.mem.align_of<std.os.Kevent64>() == 8
+    assert std.mem.size_of<std.os.KeventBatch8>() == 384
+    assert std.mem.size_of<std.os.KeventBatch64>() == 3072
+    assert std.mem.align_of<std.os.KeventBatch64>() == 8
+    assert std.os.EVFILT_USER == -10
+    assert std.os.NOTE_FFNOP == 0u32
+    assert std.os.NOTE_TRIGGER == 16777216u32
+    assert std.os.SYS_EPOLL_PWAIT2 == 441i64
+    assert std.os.LINUX_SIGSET_BYTES == 8i64
+    assert std.os.EFD_CLOEXEC == std.os.O_CLOEXEC
+    assert std.os.EFD_NONBLOCK == std.os.O_NONBLOCK
+    assert std.os.EFD_NONBLOCK_CLOEXEC == (std.os.O_CLOEXEC | std.os.O_NONBLOCK)
+
+    let tok = std.sys.Token { raw: 0x1234_5678_9ABC_DEF0u64 }
+    let reg = std.sys.darwin_wake_register_change(tok)
+    assert reg.filter == std.os.EVFILT_USER
+    assert reg.flags == (std.os.EV_ADD | std.os.EV_CLEAR)
+    assert reg.fflags == std.os.NOTE_FFNOP
+    assert reg.udata == tok.raw
+    let trig = std.sys.darwin_wake_trigger_change(tok)
+    assert trig.filter == std.os.EVFILT_USER
+    assert trig.flags == 0u16
+    assert trig.fflags == std.os.NOTE_TRIGGER
+    assert trig.udata == tok.raw
+    let ev = std.sys.kevent_event_of(trig)
+    assert ev.token == tok && ev.readable && !ev.writable && !ev.hangup && !ev.error
+
+    assert std.sys.is_pwait2_unsupported(std.os.ENOSYS)
+    assert std.sys.is_pwait2_unsupported(std.os.EPERM)
+    assert !std.sys.is_pwait2_unsupported(std.os.EINTR)
+    assert !std.sys.is_pwait2_unsupported(std.os.EINVAL)
+    assert !std.sys.is_pwait2_unsupported(std.os.EBADF)
+    assert std.sys.poll_timeout_ms(Option.Some(1)) == 1
+    assert std.sys.poll_timeout_ms(Option.Some(150000)) == 1
+}
+
+test "a failed kernel wake releases the pending bit and allows another send" {
+    let cell = wake_cell_new_win(WAKE_NO_SOCK, WAKE_NO_SOCK, 42)
+    defer wake_cell_dec(cell)
+    let w = waker_make(cell)
+    defer w.release()
+    w.wake()
+    assert std.rt.atomic_load_at<u64>(cell + WAKE_OFF_STATE, .Acquire) == WAKE_STATE_RETRY
+    w.wake()
+    assert w.signal_count() == 2
+    assert std.rt.atomic_load_at<u64>(cell + WAKE_OFF_STATE, .Acquire) == WAKE_STATE_RETRY
+    // A drain may belong to a later successful wake that raced failure cleanup.
+    assert wake_consume(cell)
+    assert !wake_consume(cell)
+}
+
+test "Poll.Test deterministic waker coalesces, combines with fd events, and seals on close" {
+    provide { std.sys.Poll.Test } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        assert std.sys.test_poll_wake_signals(p) == 0
+        let tok = std.sys.WAKE_TOKEN
+        let w: std.sys.Waker = p.waker(tok)?
+        defer w.release()
+        assert_portable_shareable(w)
+        assert w.token() == tok && !w.is_closed() && w.signal_count() == 0
+
+        // Requesting the same token shares the existing cell; a different token fails Exists.
+        let w_same: std.sys.Waker = p.waker(tok)?
+        defer w_same.release()
+        assert w_same.token() == tok
+        let diff_exists: bool = try {
+            let bad = p.waker(std.sys.Token { raw: 42 })?;
+            bad.release();
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Exists),
+        }
+        assert diff_exists
+
+        // 1000 repeated wakes before wait coalesce into 1 signal and 1 PollEvent with 0 allocs.
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+        let reserved: u64 = std.perf.heap_allocs()
+        for _i in 0..500 {
+            w.wake()
+            w_same.wake()
+        }
+        assert w.signal_count() == 1 && std.sys.test_poll_wake_signals(p) == 1
+        let n1: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(5000000000))?
+        assert n1 == 1 && out.len() == 1
+        assert out[0].token == tok && out[0].readable && !out[0].writable && !out[0].hangup && !out[0].error
+        assert std.perf.heap_allocs() == reserved
+
+        // Next wait sees nothing until another wake.
+        let n2: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(0))?
+        assert n2 == 0 && out.len() == 0
+
+        // Wake combined with a ready mock fd reports both events cleanly.
+        std.sys.Poll.register(mut p, 55, std.sys.Token { raw: 55 }, std.sys.Interest.of(.Readable))?
+        std.sys.test_poll_ready(mut p, 55, std.sys.ReadySet.of(.Readable))?
+        let w_clone: std.sys.Waker = w.share()
+        defer w_clone.release()
+        w_clone.wake()
+        assert w.signal_count() == 2
+        let n3: u64 = std.sys.Poll.wait(mut p, mut out, Option.None)?
+        assert n3 == 2 && out[0].token == tok && out[1].token.raw == 55
+
+        // Closing the poller marks all wakers closed; further wakes are no-ops.
+        std.sys.Poll.close(mut p)?
+        assert w.is_closed() && w_same.is_closed() && w_clone.is_closed()
+        w.wake()
+        assert w.signal_count() == 2
+        let after_close: bool = try {
+            let bad = p.waker(tok)?;
+            bad.release();
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid),
+        }
+        assert after_close
+
+    }
+}
+
+test "system poll coalesces 1000 wakes into 1 kernel signal with zero warm allocations" {
+    provide { std.sys.Poll.Live, std.os.Libc } {
+        let low_before: i32 = if std.os.target_os() == 2u8 {
+            0
+        } else {
+            let probe_before: std.os.Fd = std.os.open("/dev/null", std.os.O_RDONLY, 0u32)?
+            let raw: i32 = probe_before.raw
+            std.os.close(move probe_before)?
+            raw
+        }
+
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        let tok = std.sys.Token { raw: 9001 }
+        let w: std.sys.Waker = p.waker(tok)?
+        defer w.release()
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+
+        // Internal Linux eventfd cannot be tampered with through register/modify/deregister.
+        if std.os.linux() {
+            let efd: i32 = wake_cell_fd(p.wake_cell)
+            assert efd >= 0
+            let mod_refused: bool = try {
+                std.sys.Poll.modify(mut p, efd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?;
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid),
+            }
+            let del_refused: bool = try {
+                std.sys.Poll.deregister(mut p, efd)?;
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid),
+            }
+            assert mod_refused && del_refused
+        }
+
+        let reserved: u64 = std.perf.heap_allocs()
+        for _i in 0..1000 {
+            w.wake()
+        }
+        assert w.signal_count() == 1
+        let n1: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(1000000000))?
+        assert n1 == 1 && out[0].token == tok && out[0].readable && !out[0].writable && !out[0].hangup && !out[0].error
+        let n2: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(0))?
+        assert n2 == 0
+        assert std.perf.heap_allocs() == reserved
+
+        // Second cycle re-arms cleanly.
+        w.wake()
+        w.wake()
+        assert w.signal_count() == 2
+        let n3: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(1000000000))?
+        assert n3 == 1 && out[0].token == tok
+
+        std.sys.Poll.close(mut p)?
+        assert w.is_closed()
+        w.wake()
+        assert w.signal_count() == 2
+
+        // Both epoll/kqueue and eventfd are closed with zero FD leak.
+        let low_after: i32 = if std.os.target_os() == 2u8 {
+            0
+        } else {
+            let probe_after: std.os.Fd = std.os.open("/dev/null", std.os.O_RDONLY, 0u32)?
+            let raw: i32 = probe_after.raw
+            std.os.close(move probe_after)?
+            raw
+        }
+        assert low_after == low_before
+    }
+}
+
+test "system poll cross-thread Waker.wake unblocks 5s Poll.wait in under 5ms" {
+    provide { std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError { .. } => false }; }
+        let w: std.sys.Waker = p.waker(std.sys.WAKE_TOKEN)?
+        defer w.release()
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+
+        // Note: PoolTasks.fork only wakes a parked worker when a second job is queued (`b > t`),
+        // so each blocking `Poll.wait` pairs its waker `fork` with a companion no-op `fork`.
+        // Warm up the pool once so first-thread spawn does not skew wake latency.
+        let warm_ok: bool = false
+        scope {
+            let wt = fork { w.wake() }
+            let wk = fork { () }
+            warm_ok = try {
+                let n = std.sys.Poll.wait(mut p, mut out, Option.Some(5000000000))?;
+                n == 1
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = wk.join()
+            let _ = wt.join()
+        }
+        assert warm_ok
+
+        // Borrowed `w` across `fork` (`Shareable` proof): unblock a 5 s wait in < 5 ms,
+        // verifying release/acquire visibility of `payload` across the Dekker fence.
+        let armed = std.sync.Atomic.new<u32>(0u32)
+        let wake_ts = std.sync.Atomic.new<u64>(0u64)
+        let payload = std.sync.Atomic.new<u64>(0u64)
+        let start_ns: u64 = std.perf.now_ns()
+        let done_ns: u64 = 0u64
+        let got_n: u64 = 0u64
+        scope {
+            let t = fork {
+                loop {
+                    if std.sync.Atomic.load(armed, std.sync.Ordering.Acquire) != 0u32 { break () }
+                }
+                let wait_until: u64 = std.perf.now_ns() + 500000u64
+                loop { if std.perf.now_ns() >= wait_until { break () } }
+                std.sync.Atomic.store(payload, 0xCAFE_BABEu64, std.sync.Ordering.Release)
+                std.sync.Atomic.store(wake_ts, std.perf.now_ns(), std.sync.Ordering.Release)
+                w.wake()
+            }
+            let kick = fork { () }
+            std.sync.Atomic.store(armed, 1u32, std.sync.Ordering.Release)
+            got_n = try {
+                std.sys.Poll.wait(mut p, mut out, Option.Some(5000000000))?
+            } catch {
+                std.sys.IoError { .. } => 0u64,
+            }
+            done_ns = std.perf.now_ns()
+            let _ = kick.join()
+            let _ = t.join()
+        }
+        let t_wake: u64 = std.sync.Atomic.into_inner(move wake_ts)
+        let seen_payload: u64 = std.sync.Atomic.into_inner(move payload)
+        let _ = std.sync.Atomic.into_inner(move armed)
+
+        assert got_n == 1 && out.len() == 1
+        assert out[0].token == std.sys.WAKE_TOKEN && out[0].readable && !out[0].writable
+        assert seen_payload == 0xCAFE_BABEu64
+        let latency_ns: u64 = if done_ns > t_wake { done_ns - t_wake } else { 0u64 }
+        assert latency_ns < 5000000u64
+        assert (done_ns - start_ns) < 1000000000u64
+
+        // Drained cleanly: immediate poll sees 0 events.
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0
+
+        // 4-thread concurrent wake coalescing storm + live close barrier safety.
+        let sig_before: u64 = w.signal_count()
+        let w2: std.sys.Waker = w.share()
+        defer w2.release()
+        scope {
+            let s1 = fork { for _k in 0..250 { w.wake() } }
+            let s2 = fork { for _k in 0..250 { w2.wake() } }
+            let s3 = fork { for _k in 0..250 { w.wake() } }
+            let s4 = fork { for _k in 0..250 { w2.wake() } }
+            let _ = s1.join()
+            let _ = s2.join()
+            let _ = s3.join()
+            let _ = s4.join()
+        }
+        // All 1000 concurrent wakes across 4 threads coalesce into exactly 1 kernel signal!
+        assert w.signal_count() == sig_before + 1u64
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(1000000000))? == 1
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0
+
+        // Now close the Poller concurrently while worker threads hammer `w2.wake()`.
+        let storm_started = std.sync.Atomic.new<u32>(0u32)
+        let close_ok: bool = false
+        scope {
+            let c1 = fork {
+                let _ = std.sync.Atomic.fetch_add(storm_started, 1u32, std.sync.Ordering.AcqRel)
+                for _k in 0..250 { w2.wake() }
+            }
+            let c2 = fork {
+                let _ = std.sync.Atomic.fetch_add(storm_started, 1u32, std.sync.Ordering.AcqRel)
+                for _k in 0..250 { w.wake() }
+            }
+            loop {
+                if std.sync.Atomic.load(storm_started, std.sync.Ordering.Acquire) != 0u32 { break () }
+            }
+            close_ok = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = c1.join()
+            let _ = c2.join()
+        }
+        let _ = std.sync.Atomic.into_inner(move storm_started)
+        assert close_ok && w.is_closed() && w2.is_closed()
+    }
+}
+
+test "system poll delivers more than 8 simultaneous pipe events in one batch" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.Poll.Live, PollTestPipeSys } {
+        let count: u64 = 16
+        let r_fds: Vec<i32> = Vec.with_capacity(count)
+        let w_fds: Vec<i32> = Vec.with_capacity(count)
+        for _i in 0..count {
+            let ends = PollTestFdPair { read_fd: -1, write_fd: -1 }
+            let made: i32 = PollTestPipeSys.pipe(mut ends)?
+            assert made == 0 && ends.read_fd >= 0 && ends.write_fd >= 0
+            r_fds.push(ends.read_fd)
+            w_fds.push(ends.write_fd)
+        }
+        defer {
+            for i in 0..r_fds.len() {
+                let _ = try { PollTestPipeSys.pipe_close(r_fds[i])?; 0i32 } catch { std.os.Errno { .. } => 0i32 };
+                let _ = try { PollTestPipeSys.pipe_close(w_fds[i])?; 0i32 } catch { std.os.Errno { .. } => 0i32 };
+            }
+        }
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError { .. } => false }; }
+        let byte = PollTestByte { byte: 42 }
+        for i in 0..count {
+            std.sys.Poll.register(mut p, r_fds[i], std.sys.Token { raw: i + 1 }, std.sys.Interest.of(.Readable))?
+            let wrote: i64 = PollTestPipeSys.pipe_write(w_fds[i], byte, 1)?
+            assert wrote == 1
+        }
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+        let lit: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(2000000000))?
+        assert lit == count && out.len() == count
+        let seen: [bool; 16] = [false; 16]
+        for i in 0..lit {
+            let tok: u64 = out[i].token.raw
+            assert tok >= 1 && tok <= count && out[i].readable && !seen[tok - 1]
+            seen[tok - 1] = true
+        }
+    }
+}
+
+test "a Linux queue skips epoll_pwait2 on older Bionic even with an interposed global wrapper" {
+    // Older Bionic without epoll_pwait2 anywhere -> WaitMs.
+    assert linux_wait_mode(
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { _ => .Some(0) },
+    ) is .WaitMs
+    // Older Bionic where an app or dependency exports an interposed epoll_pwait2 wrapper in the
+    // global scope, while Bionic's libc.so itself does not -> WaitMs (never raw SYS_epoll_pwait2).
+    assert linux_wait_mode(
+        { _ => 1 },
+        { _ => .Some(0) },
+    ) is .WaitMs
+    // Bionic detected, but libc.so could not be opened -> fail safe to WaitMs.
+    assert linux_wait_mode(
+        { _ => 1 },
+        { _ => .None },
+    ) is .WaitMs
+    // Bionic API 35+: libc.so itself exports epoll_pwait2 -> Pwait2.
+    assert linux_wait_mode(
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { name => if name == "epoll_pwait2" { .Some(1) } else { .Some(0) } },
+    ) is .Pwait2
+    // Non-Bionic Linux (glibc/musl): skips libc.so lookup and probes the kernel.
+    let libc_probes: u64 = 0
+    assert linux_wait_mode(
+        { name => if name == "epoll_pwait2" { 1 } else { 0 } },
+        { _ => libc_probes = libc_probes + 1; .None },
+    ) is .Pwait2
+    assert linux_wait_mode(
+        { _ => 0 },
+        { _ => libc_probes = libc_probes + 1; .None },
+    ) is .Pwait2
+    assert libc_probes == 0
+    if !std.os.linux() {
+        assert linux_symbol("free") == 0
+        assert linux_lib_symbol("libc.so", "free") is .None
+    } else if linux_symbol("free") != 0 {
+        assert linux_symbol("__blood_absent_sym_probe") == 0
+    } else {
+        // Static musl has no dynamic symbol table; tolerate null dlsym and verify Pwait2 fallback.
+        assert linux_lib_symbol("libc.so", "free") is .None
+        assert linux_default_wait_mode() is .Pwait2
+    }
+    // Cached host default stays stable across repeated queries.
+    let first = linux_default_wait_mode()
+    assert linux_default_wait_mode() == first
+}
+
+test "linux_syscall_gate_probeable matches Bionic seccomp floors and ignores global wrappers" {
+    // Non-Bionic Linux (glibc/musl): skips libc.so lookup for every gate.
+    let libc_probes: u64 = 0
+    assert linux_syscall_gate_probeable(.IoUring, { _ => 0 }, { _ => libc_probes += 1; .None })
+    assert linux_syscall_gate_probeable(.Membarrier, { _ => 0 }, { _ => libc_probes += 1; .None })
+    assert linux_syscall_gate_probeable(.Statx, { _ => 0 }, { _ => libc_probes += 1; .None })
+    assert libc_probes == 0
+
+    // Exact Bionic marker symbol triggers gating (API 28 / Android 9 -> all false).
+    assert !linux_syscall_gate_probeable(
+        .IoUring,
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { _ => libc_probes += 1; .Some(1) },
+    )
+    assert libc_probes == 0
+    assert !linux_syscall_gate_probeable(
+        .Membarrier,
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { _ => .Some(0) },
+    )
+    assert !linux_syscall_gate_probeable(
+        .Statx,
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { _ => .Some(0) },
+    )
+
+    // Interposed global wrappers and unloadable libc.so both fail safe to false on Bionic.
+    assert !linux_syscall_gate_probeable(.Membarrier, { _ => 1 }, { _ => .Some(0) })
+    assert !linux_syscall_gate_probeable(.Statx, { _ => 1 }, { _ => .Some(0) })
+    assert !linux_syscall_gate_probeable(.IoUring, { _ => 1 }, { _ => .None })
+    assert !linux_syscall_gate_probeable(.Membarrier, { _ => 1 }, { _ => .None })
+    assert !linux_syscall_gate_probeable(.Statx, { _ => 1 }, { _ => .None })
+
+    // Bionic API 29 (Android 10): LIBC_Q exports android_get_device_api_level (membarrier allowed).
+    assert linux_syscall_gate_probeable(
+        .Membarrier,
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { name => if name == "android_get_device_api_level" { .Some(1) } else { .Some(0) } },
+    )
+    assert !linux_syscall_gate_probeable(
+        .Statx,
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { name => if name == "android_get_device_api_level" { .Some(1) } else { .Some(0) } },
+    )
+
+    // Bionic API 30+ (Android 11+): LIBC_R also exports statx; io_uring stays blocked.
+    assert linux_syscall_gate_probeable(
+        .Membarrier,
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { name => if name == "android_get_device_api_level" || name == "statx" {
+            .Some(1)
+        } else {
+            .Some(0)
+        } },
+    )
+    assert linux_syscall_gate_probeable(
+        .Statx,
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { name => if name == "android_get_device_api_level" || name == "statx" {
+            .Some(1)
+        } else {
+            .Some(0)
+        } },
+    )
+    assert !linux_syscall_gate_probeable(
+        .IoUring,
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { _ => .Some(1) },
+    )
+}
+
+test "system poll supports sub-millisecond timeouts without spinning and preserves WaitMs fallback" {
+    provide { std.sys.Poll.Live } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError { .. } => false }; }
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+
+        // Very short positive timeout (1 ns) returns 0 cleanly without error.
+        let tiny: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(1u64))?
+        assert tiny == 0 && out.len() == 0
+
+        // On Linux >= 5.11 (epoll_pwait2) and Darwin (kevent64 timespec), a 150 us wait finishes
+        // strictly under the old 1 ms floor while genuinely sleeping (not spin-returning at 0 us).
+        let best_ns: u64 = std.u64.MAX
+        for _r in 0..5 {
+            let t0: u64 = std.perf.now_ns()
+            let n: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(150000u64))?
+            let dt: u64 = std.perf.now_ns() - t0
+            assert n == 0 && out.len() == 0
+            assert dt >= 50000u64
+            if dt < best_ns { best_ns = dt }
+        }
+        if !std.os.linux() || p.wait_mode is std.sys.LinuxWaitMode.Pwait2 {
+            assert best_ns < 900000u64
+        }
+
+        // WaitMs fallback rounds positive sub-ms timeouts up to 1 ms instead of spinning at 0 ms.
+        if std.os.linux() {
+            p.wait_mode = std.sys.LinuxWaitMode.WaitMs
+            let t0: u64 = std.perf.now_ns()
+            let n: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(100000u64))?
+            let dt: u64 = std.perf.now_ns() - t0
+            assert n == 0 && dt >= 500000u64
+        }
+    }
+}
+
+test "system poll waker tolerates user fd sharing the same token" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.Poll.Live, PollTestPipeSys } {
+        let ends = PollTestFdPair { read_fd: -1, write_fd: -1 }
+        let _ = PollTestPipeSys.pipe(mut ends)?
+        defer {
+            let _ = try { PollTestPipeSys.pipe_close(ends.read_fd)?; 0i32 } catch { std.os.Errno { .. } => 0i32 };
+            let _ = try { PollTestPipeSys.pipe_close(ends.write_fd)?; 0i32 } catch { std.os.Errno { .. } => 0i32 };
+        }
+        let shared_tok = std.sys.Token { raw: 77 }
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError { .. } => false }; }
+        let w: std.sys.Waker = p.waker(shared_tok)?
+        defer w.release()
+        std.sys.Poll.register(mut p, ends.read_fd, shared_tok, std.sys.Interest.of(.Readable))?
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+
+        // Pipe fires alone under shared_tok: delivered without clobbering the waker.
+        let byte = PollTestByte { byte: 99 }
+        assert PollTestPipeSys.pipe_write(ends.write_fd, byte, 1)? == 1
+        let n1: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(1000000000))?
+        assert n1 == 1 && out[0].token == shared_tok && out[0].readable
+        let drained = PollTestByte { byte: 0 }
+        assert PollTestPipeSys.pipe_read(ends.read_fd, mut drained, 1)? == 1 && drained.byte == 99
+
+        // Now waker fires under shared_tok and drains cleanly.
+        w.wake()
+        let n2: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(1000000000))?
+        assert n2 == 1 && out[0].token == shared_tok && out[0].readable
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0
+
+    }
+}
+
+test "Waker allocation charges STATE_HEAP_ALLOCS and STATE_HEAP_BYTES once per wake cell" {
+    provide { std.sys.Poll.Test } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError { .. } => false }; }
+        let tok = std.sys.Token { raw: 91 }
+        let a0: u64 = std.perf.heap_allocs()
+        let b0: u64 = std.perf.heap_bytes()
+        let w1: std.sys.Waker = p.waker(tok)?
+        defer w1.release()
+        assert std.perf.heap_allocs() == a0 + 1u64
+        assert std.perf.heap_bytes() == b0 + WAKE_CELL_BYTES
+        // Re-fetching with the same token and sharing increment refcount with zero extra heap allocation.
+        let w2: std.sys.Waker = p.waker(tok)?
+        defer w2.release()
+        let w3: std.sys.Waker = w1.share()
+        defer w3.release()
+        assert std.perf.heap_allocs() == a0 + 1u64
+        assert std.perf.heap_bytes() == b0 + WAKE_CELL_BYTES
+    }
+}
+
+test "system poll waker preserves writable and hangup flags on shared token" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.Poll.Live, PollTestPipeSys } {
+        let shared_tok = std.sys.Token { raw: 78 }
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError { .. } => false }; }
+        let w: std.sys.Waker = p.waker(shared_tok)?
+        defer w.release()
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+
+        // 1. Edge-triggered writable pipe registered BEFORE Waker.wake() so the pipe sits ahead of
+        //    eventfd in epoll's ready list: a single wait must deliver BOTH writable: true and the
+        //    readable wake without dropping EPOLLOUT or permanently losing the edge wakeup.
+        {
+            let ends = PollTestFdPair { read_fd: -1, write_fd: -1 }
+            let _ = PollTestPipeSys.pipe(mut ends)?
+            defer {
+                let _ = try { PollTestPipeSys.pipe_close(ends.read_fd)?; 0i32 } catch { std.os.Errno { .. } => 0i32 };
+                let _ = try { PollTestPipeSys.pipe_close(ends.write_fd)?; 0i32 } catch { std.os.Errno { .. } => 0i32 };
+            }
+            std.sys.Poll.register(mut p, ends.write_fd, shared_tok, std.sys.Interest.of(.Writable).with(.Edge))?
+            w.wake()
+            let n: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(1000000000))?
+            let saw_writable: bool = false
+            let saw_wake: bool = false
+            for i in 0..n {
+                assert out[i].token == shared_tok
+                if out[i].writable { saw_writable = true }
+                if out[i].readable && !out[i].writable { saw_wake = true }
+            }
+            assert n == 2 && saw_writable && saw_wake
+            std.sys.Poll.deregister(mut p, ends.write_fd)?
+            assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0
+        }
+
+        // 2. Closed pipe peer (EPOLLHUP / EV_EOF) ready BEFORE Waker.wake() under the same token:
+        //    a single wait must preserve hangup: true and also drain the waker.
+        {
+            let ends = PollTestFdPair { read_fd: -1, write_fd: -1 }
+            let _ = PollTestPipeSys.pipe(mut ends)?
+            let w_closed: bool = false
+            defer {
+                let _ = try { PollTestPipeSys.pipe_close(ends.read_fd)?; 0i32 } catch { std.os.Errno { .. } => 0i32 };
+                if !w_closed {
+                    let _ = try { PollTestPipeSys.pipe_close(ends.write_fd)?; 0i32 } catch { std.os.Errno { .. } => 0i32 };
+                }
+            }
+            std.sys.Poll.register(mut p, ends.read_fd, shared_tok, std.sys.Interest.of(.Readable))?
+            let _ = PollTestPipeSys.pipe_close(ends.write_fd)?
+            w_closed = true
+            w.wake()
+            let n: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(1000000000))?
+            let saw_hangup: bool = false
+            let saw_wake: bool = false
+            for i in 0..n {
+                assert out[i].token == shared_tok
+                if out[i].hangup { saw_hangup = true }
+                if out[i].readable && !out[i].hangup { saw_wake = true }
+            }
+            assert n == 2 && saw_hangup && saw_wake
+            std.sys.Poll.deregister(mut p, ends.read_fd)?
+            assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0
+        }
+
+        // 3. Unread byte AND closed peer (EPOLLIN | EPOLLHUP) ready BEFORE Waker.wake() under the
+        //    same token: a single wait must preserve both readable and hangup without draining eventfd.
+        {
+            let ends = PollTestFdPair { read_fd: -1, write_fd: -1 }
+            let _ = PollTestPipeSys.pipe(mut ends)?
+            let w_closed: bool = false
+            defer {
+                let _ = try { PollTestPipeSys.pipe_close(ends.read_fd)?; 0i32 } catch { std.os.Errno { .. } => 0i32 };
+                if !w_closed {
+                    let _ = try { PollTestPipeSys.pipe_close(ends.write_fd)?; 0i32 } catch { std.os.Errno { .. } => 0i32 };
+                }
+            }
+            let b = PollTestByte { byte: 7 }
+            assert PollTestPipeSys.pipe_write(ends.write_fd, b, 1)? == 1
+            let _ = PollTestPipeSys.pipe_close(ends.write_fd)?
+            w_closed = true
+            std.sys.Poll.register(mut p, ends.read_fd, shared_tok, std.sys.Interest.of(.Readable))?
+            w.wake()
+            let n: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(1000000000))?
+            let saw_in_hup: bool = false
+            let saw_wake: bool = false
+            for i in 0..n {
+                assert out[i].token == shared_tok
+                if out[i].readable && out[i].hangup { saw_in_hup = true }
+                if out[i].readable && !out[i].hangup { saw_wake = true }
+            }
+            assert n == 2 && saw_in_hup && saw_wake
+            std.sys.Poll.deregister(mut p, ends.read_fd)?
+            assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0
+        }
+    }
+}
+
+test "Poll.register_fd, modify_fd, and deregister_fd operate on BorrowedFd without dismantling linear Fd" {
+    // 1. Mock Poll.Test path.
+    provide { std.sys.Poll.Test } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let fake_fd: std.os.Fd = std.os.from_raw(77)
+        defer { let _ = std.os.into_raw(move fake_fd) }
+
+        std.sys.Poll.register_fd(mut p, fake_fd.borrow(), std.sys.Token { raw: 10 }, std.sys.Interest.of(.Readable))?
+        assert std.sys.test_poll_registered(p, 77)
+        std.sys.Poll.modify_fd(mut p, fake_fd.borrow(), std.sys.Token { raw: 20 }, std.sys.Interest.of(.Writable))?
+        std.sys.test_poll_ready(mut p, 77, std.sys.ReadySet.of(.Writable))?
+        let out: Vec<std.sys.PollEvent> = Vec.new()
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 1
+        assert out[0].token == std.sys.Token { raw: 20 } && out[0].writable
+        std.sys.Poll.deregister_fd(mut p, fake_fd.borrow())?
+        std.sys.Poll.deregister_fd(mut p, fake_fd.borrow())?
+        assert !std.sys.test_poll_registered(p, 77)
+    }
+
+    if std.os.target_os() == 2u8 { return }
+    // 2. Live Poll.Live over a real OS pipe with linear std.os.Fd handles.
+    provide { std.os.Libc, std.sys.Poll.Live, PollTestPipeSys } {
+        let ends = PollTestFdPair { read_fd: -1, write_fd: -1 }
+        let _ = PollTestPipeSys.pipe(mut ends)?
+        let rfd: std.os.Fd = std.os.from_raw(ends.read_fd)
+        defer std.os.close_quiet(move rfd)
+        let wfd: std.os.Fd = std.os.from_raw(ends.write_fd)
+        defer std.os.close_quiet(move wfd)
+
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let out: Vec<std.sys.PollEvent> = Vec.new()
+
+        std.sys.Poll.register_fd(mut p, rfd.borrow(), std.sys.Token { raw: 41 }, std.sys.Interest.of(.Readable))?
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0
+
+        let msg = PollTestByte { byte: 99 }
+        assert PollTestPipeSys.pipe_write(wfd.borrow().raw_fd(), msg, 1)? == 1
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(1000000000))? == 1
+        assert out[0].token == std.sys.Token { raw: 41 } && out[0].readable
+
+        std.sys.Poll.modify_fd(mut p, rfd.borrow(), std.sys.Token { raw: 42 }, std.sys.Interest.of(.Readable))?
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(1000000000))? == 1
+        assert out[0].token == std.sys.Token { raw: 42 } && out[0].readable
+
+        provide { Arena } {
+            let drain: [u8] = std.slice.new<u8>(1, 0)
+            assert rfd.borrow().read(mut drain)? == 1 && drain[0] == 99u8
+        }
+        std.sys.Poll.deregister_fd(mut p, rfd.borrow())?
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0
+    }
+}
+
+test "Poll.register_fd, modify_fd, and deregister_fd reject negative BorrowedFd and deregister stops ready events" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.os.Libc, std.sys.Poll.Live, PollTestPipeSys } {
+        let ends = PollTestFdPair { read_fd: -1, write_fd: -1 }
+        let _ = PollTestPipeSys.pipe(mut ends)?
+        let rfd: std.os.Fd = std.os.from_raw(ends.read_fd)
+        defer std.os.close_quiet(move rfd)
+        let wfd: std.os.Fd = std.os.from_raw(ends.write_fd)
+        defer std.os.close_quiet(move wfd)
+
+        let sp: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut sp) }
+        let out: Vec<std.sys.PollEvent> = Vec.new()
+
+        // Negative BorrowedFd fails EBADF across register_fd / modify_fd / deregister_fd.
+        let neg: std.os.Fd = std.os.from_raw(-1)
+        defer { let _ = std.os.into_raw(move neg) }
+        let neg_reg: bool = try {
+            std.sys.Poll.register_fd(mut sp, neg.borrow(), std.sys.Token { raw: 9 }, std.sys.Interest.of(.Readable))?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.EBADF }
+        let neg_mod: bool = try {
+            std.sys.Poll.modify_fd(mut sp, neg.borrow(), std.sys.Token { raw: 9 }, std.sys.Interest.of(.Readable))?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.EBADF }
+        let neg_del: bool = try {
+            std.sys.Poll.deregister_fd(mut sp, neg.borrow())?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.EBADF }
+        assert neg_reg && neg_mod && neg_del
+
+        // Empty interest fails Invalid on register_fd.
+        let empty_reg: bool = try {
+            std.sys.Poll.register_fd(mut sp, rfd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.empty())?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid) }
+        assert empty_reg
+
+        // Register, write a byte so pipe is readable, then deregister without draining: wait sees 0.
+        std.sys.Poll.register_fd(mut sp, rfd.borrow(), std.sys.Token { raw: 55 }, std.sys.Interest.of(.Readable))?
+        let msg = PollTestByte { byte: 7 }
+        assert PollTestPipeSys.pipe_write(wfd.borrow().raw_fd(), msg, 1)? == 1
+        assert std.sys.Poll.wait(mut sp, mut out, Option.Some(1000000000))? == 1
+        assert out[0].token == std.sys.Token { raw: 55 } && out[0].readable
+
+        std.sys.Poll.deregister_fd(mut sp, rfd.borrow())?
+        assert std.sys.Poll.wait(mut sp, mut out, Option.Some(0))? == 0
+
+        // std.os.PollFd.new and std.os.poll_batch_fd construct PollFd / PollBatch from BorrowedFd.
+        let entry: std.os.PollFd = std.os.PollFd.new(rfd.borrow(), std.os.POLLIN)
+        assert entry.fd == rfd.borrow().raw_fd() && entry.events == std.os.POLLIN && entry.revents == 0i16
+        let batch: std.os.PollBatch = std.os.poll_batch_fd(rfd.borrow(), std.os.POLLIN)
+        assert batch.items[0].fd == rfd.borrow().raw_fd() && batch.items[0].events == std.os.POLLIN
+        assert std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), 0i32)? == 1i32
+        assert (batch.items[0].revents & std.os.POLLIN) != 0i16
+
+        let neg_batch: std.os.PollBatch = std.os.poll_batch_fd(neg.borrow(), std.os.POLLIN)
+        assert neg_batch.items[0].fd == -1 && std.os.Libc.poll(mut neg_batch, std.ffi.CNfds.from_u64(1u64), 0i32)? == 0i32
+    }
+}
+
+test "Poll rejects empty interest, negative system fds, and cross-layer close consistently" {
+    // Poll.Test rejects Interest.empty() and Interest.of(.Edge) on register and modify.
+    provide { std.sys.Poll.Test } {
+        let tp: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut tp) }
+        for bad in [std.sys.Interest.empty(), std.sys.Interest.of(.Edge)] {
+            let r_inv: bool = try {
+                std.sys.Poll.register(mut tp, 91, std.sys.Token { raw: 1 }, bad)?
+                false
+            } catch { std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid) }
+            assert r_inv
+        }
+        std.sys.Poll.register(mut tp, 91, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        for bad in [std.sys.Interest.empty(), std.sys.Interest.of(.Edge)] {
+            let m_inv: bool = try {
+                std.sys.Poll.modify(mut tp, 91, std.sys.Token { raw: 2 }, bad)?
+                false
+            } catch { std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid) }
+            assert m_inv
+        }
+        // Poll.Live.close refuses a Poll.Test poller without closing it.
+        let wrong_close: bool = provide { std.sys.Poll.Live } {
+            try { std.sys.Poll.close(mut tp)?; false } catch {
+                std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid)
+            }
+        }
+        assert wrong_close && std.sys.test_poll_registered(tp, 91)
+    }
+
+    if std.os.target_os() == 2u8 { return }
+    // Poll.Live rejects empty interest with Invalid, negative fd with EBADF, and Poll.Test.close.
+    provide { std.sys.Poll.Live, PollTestPipeSys } {
+        let ends = PollTestFdPair { read_fd: -1, write_fd: -1 }
+        let _ = PollTestPipeSys.pipe(mut ends)?
+        defer {
+            let _ = try { PollTestPipeSys.pipe_close(ends.read_fd)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+            let _ = try { PollTestPipeSys.pipe_close(ends.write_fd)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+        }
+        let sp: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut sp) }
+
+        for bad in [std.sys.Interest.empty(), std.sys.Interest.of(.Edge)] {
+            let r_inv: bool = try {
+                std.sys.Poll.register(mut sp, ends.read_fd, std.sys.Token { raw: 1 }, bad)?
+                false
+            } catch { std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid) }
+            assert r_inv
+        }
+        std.sys.Poll.register(mut sp, ends.read_fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        for bad in [std.sys.Interest.empty(), std.sys.Interest.of(.Edge)] {
+            let m_inv: bool = try {
+                std.sys.Poll.modify(mut sp, ends.read_fd, std.sys.Token { raw: 2 }, bad)?
+                false
+            } catch { std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid) }
+            assert m_inv
+        }
+
+        let neg_reg: bool = try {
+            std.sys.Poll.register(mut sp, -1, std.sys.Token { raw: 9 }, std.sys.Interest.of(.Readable))?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.EBADF }
+        let neg_mod: bool = try {
+            std.sys.Poll.modify(mut sp, -1, std.sys.Token { raw: 9 }, std.sys.Interest.of(.Readable))?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.EBADF }
+        let neg_del: bool = try {
+            std.sys.Poll.deregister(mut sp, -1)?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.EBADF }
+        assert neg_reg && neg_mod && neg_del
+
+        let wrong_test_close: bool = provide { std.sys.Poll.Test } {
+            try { std.sys.Poll.close(mut sp)?; false } catch {
+                std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid)
+            }
+        }
+        assert wrong_test_close
+    }
+}
+
+test "WsaPollFd layout, Winsock flags, and timeout rounding match Win64 ABI" {
+    assert std.mem.size_of<std.sys.WsaPollFd>() == 16u64
+    assert std.mem.align_of<std.sys.WsaPollFd>() == 8u64
+    assert std.sys.WSA_POLLRDNORM == 0x0100i16
+    assert std.sys.WSA_POLLWRNORM == 0x0010i16
+    assert std.sys.WSA_POLLERR == 0x0001i16
+    assert std.sys.WSA_POLLHUP == 0x0002i16
+    assert std.sys.WSA_POLLNVAL == 0x0004i16
+
+    // Never POSIX POLLOUT (4): Winsock writable is POLLWRNORM (0x0010).
+    assert std.sys.win_wsa_events(std.sys.Interest.of(.Readable)) == 0x0100i16
+    assert std.sys.win_wsa_events(std.sys.Interest.of(.Writable)) == 0x0010i16
+    assert std.sys.win_wsa_events(std.sys.Interest.of(.Readable).with(.Writable)) == 0x0110i16
+
+    let tok = std.sys.Token { raw: 42u64 }
+    let r = std.sys.win_wsa_event_of(tok, std.sys.WSA_POLLRDNORM)
+    assert r.token == tok && r.readable && !r.writable && !r.hangup && !r.error
+    let w = std.sys.win_wsa_event_of(tok, std.sys.WSA_POLLWRNORM)
+    assert !w.readable && w.writable && !w.hangup && !w.error
+    let h = std.sys.win_wsa_event_of(tok, std.sys.WSA_POLLHUP)
+    assert h.readable && !h.writable && h.hangup && !h.error
+    let e = std.sys.win_wsa_event_of(tok, std.sys.WSA_POLLERR)
+    assert e.readable && e.writable && !e.hangup && e.error
+    let nv = std.sys.win_wsa_event_of(tok, std.sys.WSA_POLLNVAL)
+    assert nv.readable && nv.writable && !nv.hangup && nv.error
+
+    // Timeout conversion: None -> -1, 0 -> 0, sub-ms rounds up to 1, overflow clamps to i32::MAX (never -1).
+    assert std.sys.win_poll_timeout_ms(Option.None) == -1i32
+    assert std.sys.win_poll_timeout_ms(Option.Some(0u64)) == 0i32
+    assert std.sys.win_poll_timeout_ms(Option.Some(1u64)) == 1i32
+    assert std.sys.win_poll_timeout_ms(Option.Some(999_999u64)) == 1i32
+    assert std.sys.win_poll_timeout_ms(Option.Some(1_000_000u64)) == 1i32
+    assert std.sys.win_poll_timeout_ms(Option.Some(1_000_001u64)) == 2i32
+    assert std.sys.win_poll_timeout_ms(Option.Some(0xFFFF_FFFF_FFFF_FFFFu64)) == 2_147_483_647i32
+}
+
+test "win_poll_collect rotates scan cursor past POLL_BATCH and distinguishes wake slot by identity" {
+    let n: u64 = 100u64
+    let fds: Vec<std.sys.WsaPollFd> = Vec.with_capacity(n)
+    let meta: Vec<std.sys.WinPollMeta> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        fds.push(std.sys.WsaPollFd {
+            sock: 1000u64 + i,
+            events: std.sys.WSA_POLLRDNORM,
+            revents: std.sys.WSA_POLLRDNORM,
+            pad: 0u32,
+        });
+        meta.push(std.sys.WinPollMeta {
+            fd: i.to_i32(),
+            slot_gen: 1u32,
+            token: std.sys.Token { raw: i },
+            interest: std.sys.Interest.of(.Readable),
+            is_wake: false,
+        });
+    };
+    let out: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let (cur1, wake1): (u64, bool) = std.sys.win_poll_collect(fds.view_of(), meta.view_of(), 0u64, std.sys.POLL_BATCH, mut out)
+    assert out.len() == std.sys.POLL_BATCH && !wake1 && cur1 == 64u64
+    assert out[0].token.raw == 0u64 && out[63].token.raw == 63u64
+
+    out.clear();
+    let (cur2, wake2): (u64, bool) = std.sys.win_poll_collect(fds.view_of(), meta.view_of(), cur1, std.sys.POLL_BATCH, mut out)
+    assert out.len() == std.sys.POLL_BATCH && !wake2 && cur2 == 28u64
+    assert out[0].token.raw == 64u64 && out[35].token.raw == 99u64 && out[36].token.raw == 0u64 && out[63].token.raw == 27u64
+
+    // User socket sharing WAKE_TOKEN must not set wake_ready; only is_wake slot triggers wake_ready.
+    let shared_tok = std.sys.WAKE_TOKEN
+    let fds2: Vec<std.sys.WsaPollFd> = [
+        std.sys.WsaPollFd { sock: 500u64, events: std.sys.WSA_POLLWRNORM, revents: std.sys.WSA_POLLWRNORM, pad: 0u32 },
+        std.sys.WsaPollFd.new(501u64, std.sys.WSA_POLLRDNORM),
+    ]
+    let meta2: Vec<std.sys.WinPollMeta> = [
+        std.sys.WinPollMeta { fd: 7i32, slot_gen: 1u32, token: shared_tok, interest: std.sys.Interest.of(.Writable), is_wake: false },
+        std.sys.WinPollMeta { fd: -1i32, slot_gen: 0u32, token: shared_tok, interest: std.sys.Interest.of(.Readable), is_wake: true },
+    ]
+    out.clear();
+    let (_, w_user): (u64, bool) = std.sys.win_poll_collect(fds2.view_of(), meta2.view_of(), 0u64, std.sys.POLL_BATCH, mut out)
+    assert !w_user && out.len() == 1u64 && out[0].token == shared_tok && out[0].writable && !out[0].readable
+
+    fds2[1] = std.sys.WsaPollFd { sock: 501u64, events: std.sys.WSA_POLLRDNORM, revents: std.sys.WSA_POLLRDNORM, pad: 0u32 };
+    out.clear();
+    let (_, w_both): (u64, bool) = std.sys.win_poll_collect(fds2.view_of(), meta2.view_of(), 0u64, std.sys.POLL_BATCH, mut out)
+    assert w_both && out.len() == 2u64
+    assert out[0].writable && !out[0].readable
+    assert out[1].readable && !out[1].writable
+}
+
+test "system poll modify with unchanged token and InterestFlag.Edge rearms already-delivered read and write edges" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.Poll.Live, PollTestPipeSys } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError { .. } => false }; }
+        let ends = PollTestFdPair { read_fd: -1, write_fd: -1 }
+        let _ = PollTestPipeSys.pipe(mut ends)?
+        defer {
+            let _ = try { PollTestPipeSys.pipe_close(ends.read_fd)?; 0i32 } catch { std.os.Errno { .. } => 0i32 };
+            let _ = try { PollTestPipeSys.pipe_close(ends.write_fd)?; 0i32 } catch { std.os.Errno { .. } => 0i32 };
+        }
+        let tok_r = std.sys.Token { raw: 91 }
+        let tok_w = std.sys.Token { raw: 92 }
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+        let r_edge = std.sys.Interest.of(.Readable).with(.Edge)
+        let w_edge = std.sys.Interest.of(.Writable).with(.Edge)
+        let rw_edge = std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)
+
+        // Start empty: modifying with InterestFlag.Edge when no byte is queued must not fire a spurious event.
+        std.sys.Poll.register(mut p, ends.read_fd, tok_r, r_edge)?
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0
+        std.sys.Poll.modify(mut p, ends.read_fd, tok_r, r_edge)?
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0
+
+        // Write 2 bytes, read 1 so 1 unread byte stays after the initial edge is consumed.
+        assert PollTestPipeSys.pipe_write(ends.write_fd, PollTestByte { byte: 1 }, 1)? == 1
+        assert PollTestPipeSys.pipe_write(ends.write_fd, PollTestByte { byte: 2 }, 1)? == 1
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(1_000_000_000))? == 1
+        assert out[0].token == tok_r && out[0].readable
+        let drained = PollTestByte { byte: 0 }
+        assert PollTestPipeSys.pipe_read(ends.read_fd, mut drained, 1)? == 1
+        // XNU's pipe read filter may emit one edge when the unread count changes (2 -> 1); consume it.
+        let _ = std.sys.Poll.wait(mut p, mut out, Option.Some(0))?
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0
+
+        // 1. R|Edge -> R|Edge (same token) rearms the unread byte once and preserves EV_CLEAR.
+        std.sys.Poll.modify(mut p, ends.read_fd, tok_r, r_edge)?
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(1_000_000_000))? == 1
+        assert out[0].token == tok_r && out[0].readable
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0
+
+        // 2. R|Edge -> RW|Edge (same token) rearms the kept read edge.
+        std.sys.Poll.modify(mut p, ends.read_fd, tok_r, rw_edge)?
+        let n_rw: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(1_000_000_000))?
+        let saw_r: bool = false
+        for i in 0..n_rw { if out[i].token == tok_r && out[i].readable { saw_r = true } }
+        assert saw_r
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0
+
+        // 2b. RW|Edge -> RW|Edge (same token) rearms the kept read edge too.
+        std.sys.Poll.modify(mut p, ends.read_fd, tok_r, rw_edge)?
+        let n_rwrw: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(1_000_000_000))?
+        let saw_r2: bool = false
+        for i in 0..n_rwrw { if out[i].token == tok_r && out[i].readable { saw_r2 = true } }
+        assert saw_r2
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0
+
+        // 3. RW|Edge -> R|Edge (dropping Writable, same token) still rearms the kept read edge.
+        std.sys.Poll.modify(mut p, ends.read_fd, tok_r, r_edge)?
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(1_000_000_000))? == 1
+        assert out[0].token == tok_r && out[0].readable
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0
+        std.sys.Poll.deregister(mut p, ends.read_fd)?
+
+        // 4. RW|Edge -> RW|Edge and RW|Edge -> W|Edge rearm the kept write edge too.
+        std.sys.Poll.register(mut p, ends.write_fd, tok_w, rw_edge)?
+        let n_w0: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(1_000_000_000))?
+        let saw_w0: bool = false
+        for i in 0..n_w0 { if out[i].token == tok_w && out[i].writable { saw_w0 = true } }
+        assert saw_w0
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0
+        std.sys.Poll.modify(mut p, ends.write_fd, tok_w, rw_edge)?
+        let n_w1: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(1_000_000_000))?
+        let saw_w1: bool = false
+        for i in 0..n_w1 { if out[i].token == tok_w && out[i].writable { saw_w1 = true } }
+        assert saw_w1
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0
+        std.sys.Poll.modify(mut p, ends.write_fd, tok_w, w_edge)?
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(1_000_000_000))? == 1
+        assert out[0].token == tok_w && out[0].writable
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0
+        std.sys.Poll.deregister(mut p, ends.write_fd)?
+    }
+}
+
+/// Which `Tasks` provider [[poll_cancel_round]] cancels through.
+@derive(Copy) priv enum PollCancelVia { Native, Det }
+
+/// Forks a waiter that blocks in a [[std.sys.Poll.Live]] wait (`wait_timers` on a far timer when
+/// `timers`, else `wait` with a 20 s timeout) and cancels the scope 50 ms after the waiter says it
+/// is about to block, through `Tasks.Deterministic` for `PollCancelVia.Det` (which also signals the
+/// wake channel natively). Answers the events reported and how long the wait took.
+priv fn poll_cancel_round(about: std.sync.Atomic<u64>, timers: bool, via: PollCancelVia) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock } {
+    scope {
+        let tok = std.tasks.scope_token()
+        let waiter = fork {
+            try {
+                let p: std.sys.Poller = std.sys.Poll.open()?
+                let heap: std.sys.TimerHeap = std.sys.TimerHeap.new()
+                if timers { heap.set(3, .Some(std.sys.Clock.now() + 20000000000u64)) }
+                let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+                about.store(1u64, std.sync.Ordering.Release)
+                let t0: u64 = std.perf.now_ns()
+                let n: u64 = if timers {
+                    std.sys.Poll.wait_timers(mut p, mut heap, mut out, .None)?
+                } else {
+                    std.sys.Poll.wait(mut p, mut out, Option.Some(20000000000))?
+                }
+                let took: u64 = std.perf.now_ns() - t0
+                std.sys.Poll.close(mut p)?
+                (n + out.len(), took)
+            } catch {
+                std.sys.IoError { .. } => (99u64, 0u64),
+            }
+        }
+        let spins = 0u64
+        while about.load(std.sync.Ordering.Acquire) == 0u64 && spins < 5000u64 {
+            spins = spins + 1u64
+            let _ = tok.wait_timeout(1000000u64)
+        }
+        let _ = tok.wait_timeout(50000000u64)
+        if via is .Det { provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { tok.cancel() } } else { tok.cancel() }
+        match std.tasks.Task.join(move waiter) { .Ok(v) => v, .Err(_) => (98u64, 0u64) }
+    }
+}
+
+// The wait must have blocked (it began before the cancel) and ended well inside the armed wait's
+// one-second scope re-check, so only the native fire's channel signal can have ended it.
+test "a system poll wait ends early with nothing reported when its task scope is cancelled from another thread" {
+    provide { std.sys.Poll.Live, std.sys.Clock = std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let about = std.sync.Atomic.new<u64>(0u64)
+        let res: (u64, u64) = poll_cancel_round(about, false, .Native)
+        let _ = std.sync.Atomic.into_inner(move about)
+        assert res.0 == 0u64
+        assert res.1 >= 30000000u64 && res.1 < 900000000u64
+    }
+}
+
+test "a system poll wait_timers ends early when its task scope is cancelled and fires no timer" {
+    provide { std.sys.Poll.Live, std.sys.Clock = std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let about = std.sync.Atomic.new<u64>(0u64)
+        let res: (u64, u64) = poll_cancel_round(about, true, .Native)
+        let _ = std.sync.Atomic.into_inner(move about)
+        assert res.0 == 0u64
+        assert res.1 >= 30000000u64 && res.1 < 900000000u64
+    }
+}
+
+// A native deterministic fire also signals the armed wait's wake channel, ending it well inside
+// the one-second backstop slice.
+test "a system poll wait in a native scope still ends when Tasks.Deterministic cancels the scope" {
+    provide { std.sys.Poll.Live, std.sys.Clock = std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let about = std.sync.Atomic.new<u64>(0u64)
+        let res: (u64, u64) = poll_cancel_round(about, false, .Det)
+        let _ = std.sync.Atomic.into_inner(move about)
+        assert res.0 == 0u64
+        assert res.1 >= 30000000u64 && res.1 < 900000000u64
+    }
+}
+
+test "a cancellable system poll wait opens one internal wake channel that Poller.waker adopts" {
+    provide { std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError { .. } => false }; }
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        // Outside any scope a wait attaches nothing.
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(1000000))? == 0
+        assert p.wake_cell == 0u64
+        let inside: (u64, u64, bool, u64) = scope {
+            let first: u64 = try { std.sys.Poll.wait(mut p, mut out, Option.Some(1000000))? } catch { std.sys.IoError { .. } => 99u64 }
+            let cell: u64 = p.wake_cell
+            let internal: bool = cell != 0u64 && wake_cell_internal(cell)
+            // A scope already cancelled blocks one short capped wait (throttling a loop that keeps
+            // waiting, never spinning it), and its own wake is never reported.
+            std.tasks.scope_token().cancel()
+            let t0: u64 = std.perf.now_ns()
+            let second: u64 = try { std.sys.Poll.wait(mut p, mut out, .None)? } catch { std.sys.IoError { .. } => 99u64 }
+            let took: u64 = std.perf.now_ns() - t0
+            (first, second, internal && p.wake_cell == cell, took)
+        }
+        assert inside.0 == 0u64 && inside.1 == 0u64 && inside.2
+        assert inside.3 >= 10000000u64 && inside.3 < 1000000000u64
+        // The first Waker adopts the channel under its own token and its wakes are reported.
+        let w: std.sys.Waker = p.waker(std.sys.Token { raw: 7 })?
+        defer w.release()
+        assert !wake_cell_internal(p.wake_cell)
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0
+        w.wake()
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(1000000000))? == 1
+        assert out[0].token == std.sys.Token { raw: 7 } && out[0].readable
+        let again: bool = try { let w2: std.sys.Waker = p.waker(std.sys.WAKE_TOKEN)?; w2.release(); false } catch { std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Exists) }
+        assert again
+    }
+}
+
+test "a cancellation signal on a Waker's channel is drained without reporting the Waker's token" {
+    provide { std.sys.Poll.Live } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError { .. } => false }; }
+        let w: std.sys.Waker = p.waker(std.sys.WAKE_TOKEN)?
+        defer w.release()
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        // A zero-timeout probe drains a cancellation signal and reports nothing.
+        std.rt.poll_cancel_wake(p.wake_cell)
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0
+        // Outside any scope a queued cancellation signal (one an earlier scope's wait left) is
+        // drained without cutting the wait short.
+        std.rt.poll_cancel_wake(p.wake_cell)
+        let t0: u64 = std.perf.now_ns()
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(200000000))? == 0
+        assert std.perf.now_ns() - t0 >= 150000000u64
+        // Drained: the next wait blocks to its timeout instead of returning on the signal.
+        let t1: u64 = std.perf.now_ns()
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(50000000))? == 0
+        assert std.perf.now_ns() - t1 >= 40000000u64
+        // A queued Waker wake is reported however short the timeout.
+        w.wake()
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(1))? == 1
+        assert out[0].token == std.sys.WAKE_TOKEN
+        // A Waker wake that coincides with a cancellation is still reported, once.
+        std.rt.poll_cancel_wake(p.wake_cell)
+        w.wake()
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(1000000000))? == 1
+        assert out[0].token == std.sys.WAKE_TOKEN
+        // A cancellation signal that lands after its Waker wake was reported is not a second event.
+        w.wake()
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(1000000000))? == 1
+        std.rt.poll_cancel_wake(p.wake_cell)
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(50000000))? == 0
+    }
+}
+
+test "system poll refuses the reserved cancellation wake token for a descriptor" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.Poll.Live, PollTestPipeSys } {
+        let ends: PollTestFdPair = PollTestFdPair { read_fd: -1, write_fd: -1 }
+        let made: i32 = PollTestPipeSys.pipe(mut ends)?
+        assert made == 0
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError { .. } => false }; }
+        let refused: bool = try {
+            std.sys.Poll.register(mut p, ends.read_fd, std.sys.WAKE_CHANNEL_TOKEN, std.sys.Interest.of(.Readable))?;
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid),
+        }
+        assert refused
+        std.sys.Poll.register(mut p, ends.read_fd, std.sys.Token { raw: 3 }, std.sys.Interest.of(.Readable))?
+        let moved: bool = try {
+            std.sys.Poll.modify(mut p, ends.read_fd, std.sys.WAKE_CHANNEL_TOKEN, std.sys.Interest.of(.Readable))?;
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid),
+        }
+        assert moved
+        let _ = PollTestPipeSys.pipe_close(ends.write_fd)?
+        let _ = PollTestPipeSys.pipe_close(ends.read_fd)?
+    }
+}
+
+test "a stale cancellation signal left on the channel does not cut short a later live scope's finite wait" {
+    provide { std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError { .. } => false }; }
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        let took: u64 = scope {
+            // The first scoped wait opens the internal channel; then a late signal (as from an
+            // earlier scope's cancellation) is left queued on it.
+            let _ = try { std.sys.Poll.wait(mut p, mut out, Option.Some(1000000))? } catch { std.sys.IoError { .. } => 99u64 }
+            std.rt.poll_cancel_wake(p.wake_cell)
+            let t0: u64 = std.perf.now_ns()
+            let n: u64 = try { std.sys.Poll.wait(mut p, mut out, Option.Some(200000000))? } catch { std.sys.IoError { .. } => 99u64 }
+            if n != 0u64 { 0u64 } else { std.perf.now_ns() - t0 }
+        }
+        assert took >= 150000000u64 && took < 1000000000u64
+    }
+}
+
+priv fn poll_waker_roundtrip(tag: u64) -> bool needs { std.sys.Poll } {
+    try {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let w: std.sys.Waker = p.waker(std.sys.Token { raw: tag })?
+        defer w.release()
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        let quiet: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(0u64))?
+        w.wake()
+        let woken: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(1_000_000_000u64))?
+        quiet == 0u64 && woken == 1u64 && out[0].token.raw == tag && out[0].readable
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn poll_fork_probe(tag: u64) -> bool needs { std.sys.Poll, std.tasks.Tasks } {
+    scope {
+        let t: std.tasks.Task<bool, std.tasks.NoError> = fork { poll_waker_roundtrip(tag) }
+        std.tasks.Task.join<bool, std.tasks.NoError>(move t).ok() ?? false
+    }
+}
+
+priv fn poll_fork_four_wakers(base: u64) -> bool needs { std.sys.Poll, std.tasks.Tasks } {
+    scope {
+        let t0: std.tasks.Task<bool, std.tasks.NoError> = fork { poll_waker_roundtrip(base) }
+        let t1: std.tasks.Task<bool, std.tasks.NoError> = fork { poll_waker_roundtrip(base + 1u64) }
+        let t2: std.tasks.Task<bool, std.tasks.NoError> = fork { poll_waker_roundtrip(base + 2u64) }
+        let t3: std.tasks.Task<bool, std.tasks.NoError> = fork { poll_waker_roundtrip(base + 3u64) }
+        let ok0: bool = std.tasks.Task.join<bool, std.tasks.NoError>(move t0).ok() ?? false
+        let ok1: bool = std.tasks.Task.join<bool, std.tasks.NoError>(move t1).ok() ?? false
+        let ok2: bool = std.tasks.Task.join<bool, std.tasks.NoError>(move t2).ok() ?? false
+        let ok3: bool = std.tasks.Task.join<bool, std.tasks.NoError>(move t3).ok() ?? false
+        ok0 && ok1 && ok2 && ok3
+    }
+}
+
+priv fn poll_test_fd_roundtrip(fd: i32, tag: u64) -> bool needs { std.sys.Poll } {
+    try {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let tok = std.sys.Token { raw: tag }
+        std.sys.Poll.register(mut p, fd, tok, std.sys.Interest.of(.Readable))?
+        std.sys.test_poll_ready(mut p, fd, std.sys.ReadySet.of(.Readable))?
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        let n: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(0u64))?
+        std.sys.Poll.modify(mut p, fd, tok, std.sys.Interest.of(.Writable))?
+        std.sys.Poll.deregister(mut p, fd)?
+        std.sys.Poll.close(mut p)?
+        n == 1u64 && out[0].token.raw == tag && out[0].readable && !std.sys.test_poll_registered(p, fd)
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn poll_sim_fd_roundtrip(tag: u64) -> bool needs { std.sys.Poll, std.sim.NetCtrl } {
+    try {
+        let fd: i32 = std.sim.NetCtrl.socket(.V4, std.sys.SockKind.Stream)?
+        let fd_closed: bool = false
+        defer { if !fd_closed { let _ = try std.sim.NetCtrl.close(fd, 0u64) } }
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let tok = std.sys.Token { raw: tag }
+        std.sys.Poll.register(mut p, fd, tok, std.sys.Interest.of(.Readable))?
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        let quiet: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(0u64))?
+        std.sys.Poll.modify(mut p, fd, tok, std.sys.Interest.of(.Readable).with(.Writable))?
+        std.sys.Poll.deregister(mut p, fd)?
+        std.sys.Poll.close(mut p)?
+        fd_closed = true
+        std.sim.NetCtrl.close(fd, 0u64)?
+        quiet == 0u64 && out.len() == 0u64
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn poll_sys_fd_roundtrip(read_fd: i32, tag: u64) -> bool needs { std.sys.Poll } {
+    try {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let tok = std.sys.Token { raw: tag }
+        std.sys.Poll.register(mut p, read_fd, tok, std.sys.Interest.of(.Readable))?
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        let n: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(1_000_000_000u64))?
+        std.sys.Poll.modify(mut p, read_fd, tok, std.sys.Interest.of(.Readable).with(.Edge))?
+        std.sys.Poll.deregister(mut p, read_fd)?
+        std.sys.Poll.close(mut p)?
+        n == 1u64 && out[0].token.raw == tag && out[0].readable
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn poll_test_make_ready_pipe() -> PollTestFdPair needs { PollTestPipeSys } fails { std.os.Errno } {
+    if std.os.target_os() >= 2u8 { fail std.os.Errno { code: std.os.ENOSYS } }
+    let pair = PollTestFdPair { read_fd: -1, write_fd: -1 }
+    let rc: i32 = PollTestPipeSys.pipe(mut pair)?
+    assert rc == 0i32
+    let ok: bool = false
+    defer { if !ok { poll_test_close_pipe(pair) } }
+    let _ = PollTestPipeSys.pipe_write(pair.write_fd, PollTestByte { byte: 1u8 }, 1u64)?
+    ok = true
+    pair
+}
+
+priv fn poll_test_close_pipe(pair: PollTestFdPair) needs { PollTestPipeSys } {
+    if std.os.target_os() >= 2u8 { return }
+    if pair.write_fd >= 0i32 { let _ = try PollTestPipeSys.pipe_close(pair.write_fd) }
+    if pair.read_fd >= 0i32 { let _ = try PollTestPipeSys.pipe_close(pair.read_fd) }
+}
+
+test "std.sys.Poll and std.sim.NetCtrl are shareable across PoolTasks fork workers" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Poll.Test } {
+        assert poll_fork_probe(100u64)
+        assert poll_fork_four_wakers(110u64)
+        let test_ok: bool = scope {
+            let t0: std.tasks.Task<bool, std.tasks.NoError> = fork { poll_test_fd_roundtrip(10, 101u64) }
+            let t1: std.tasks.Task<bool, std.tasks.NoError> = fork { poll_test_fd_roundtrip(11, 102u64) }
+            let t2: std.tasks.Task<bool, std.tasks.NoError> = fork { poll_test_fd_roundtrip(12, 103u64) }
+            let t3: std.tasks.Task<bool, std.tasks.NoError> = fork { poll_test_fd_roundtrip(13, 104u64) }
+            let ok0: bool = std.tasks.Task.join<bool, std.tasks.NoError>(move t0).ok() ?? false
+            let ok1: bool = std.tasks.Task.join<bool, std.tasks.NoError>(move t1).ok() ?? false
+            let ok2: bool = std.tasks.Task.join<bool, std.tasks.NoError>(move t2).ok() ?? false
+            let ok3: bool = std.tasks.Task.join<bool, std.tasks.NoError>(move t3).ok() ?? false
+            ok0 && ok1 && ok2 && ok3
+        }
+        assert test_ok
+    }
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sim.SimClockStore, std.sim.SimNetStore } {
+        provide { std.sim.SimPoll } {
+            assert poll_fork_probe(200u64)
+            assert poll_fork_four_wakers(210u64)
+            let sim_ok: bool = scope {
+                let t0: std.tasks.Task<bool, std.tasks.NoError> = fork { poll_sim_fd_roundtrip(201u64) }
+                let t1: std.tasks.Task<bool, std.tasks.NoError> = fork { poll_sim_fd_roundtrip(202u64) }
+                let t2: std.tasks.Task<bool, std.tasks.NoError> = fork { poll_sim_fd_roundtrip(203u64) }
+                let t3: std.tasks.Task<bool, std.tasks.NoError> = fork { poll_sim_fd_roundtrip(204u64) }
+                let ok0: bool = std.tasks.Task.join<bool, std.tasks.NoError>(move t0).ok() ?? false
+                let ok1: bool = std.tasks.Task.join<bool, std.tasks.NoError>(move t1).ok() ?? false
+                let ok2: bool = std.tasks.Task.join<bool, std.tasks.NoError>(move t2).ok() ?? false
+                let ok3: bool = std.tasks.Task.join<bool, std.tasks.NoError>(move t3).ok() ?? false
+                ok0 && ok1 && ok2 && ok3
+            }
+            assert sim_ok
+            assert std.sim.NetCtrl.live_pollers().len() == 0u64
+            assert std.sim.NetCtrl.open_socket_count() == 0u64
+        }
+    }
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Poll.Live } {
+        assert poll_fork_probe(300u64)
+        assert poll_fork_four_wakers(310u64)
+        if std.os.target_os() < 2u8 {
+            provide { PollTestPipeSys } {
+                let p0: PollTestFdPair = poll_test_make_ready_pipe()?
+                defer poll_test_close_pipe(p0)
+                let p1: PollTestFdPair = poll_test_make_ready_pipe()?
+                defer poll_test_close_pipe(p1)
+                let p2: PollTestFdPair = poll_test_make_ready_pipe()?
+                defer poll_test_close_pipe(p2)
+                let p3: PollTestFdPair = poll_test_make_ready_pipe()?
+                defer poll_test_close_pipe(p3)
+                let r0: i32 = p0.read_fd
+                let r1: i32 = p1.read_fd
+                let r2: i32 = p2.read_fd
+                let r3: i32 = p3.read_fd
+                let sys_ok: bool = scope {
+                    let t0: std.tasks.Task<bool, std.tasks.NoError> = fork { poll_sys_fd_roundtrip(r0, 301u64) }
+                    let t1: std.tasks.Task<bool, std.tasks.NoError> = fork { poll_sys_fd_roundtrip(r1, 302u64) }
+                    let t2: std.tasks.Task<bool, std.tasks.NoError> = fork { poll_sys_fd_roundtrip(r2, 303u64) }
+                    let t3: std.tasks.Task<bool, std.tasks.NoError> = fork { poll_sys_fd_roundtrip(r3, 304u64) }
+                    let ok0: bool = std.tasks.Task.join<bool, std.tasks.NoError>(move t0).ok() ?? false
+                    let ok1: bool = std.tasks.Task.join<bool, std.tasks.NoError>(move t1).ok() ?? false
+                    let ok2: bool = std.tasks.Task.join<bool, std.tasks.NoError>(move t2).ok() ?? false
+                    let ok3: bool = std.tasks.Task.join<bool, std.tasks.NoError>(move t3).ok() ?? false
+                    ok0 && ok1 && ok2 && ok3
+                }
+                assert sys_ok
+            }
+        }
+    }
+}
+
+test "Poll.Test rejects negative fd with EBADF and WAKE_CHANNEL_TOKEN with Invalid" {
+    provide { std.sys.Poll.Test } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let neg_reg: bool = try {
+            std.sys.Poll.register(mut p, -1, std.sys.Token { raw: 9 }, std.sys.Interest.of(.Readable))?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.EBADF }
+        // fd < 0 takes precedence over empty interest, matching Poll.Live.
+        let neg_empty_reg: bool = try {
+            std.sys.Poll.register(mut p, -1, std.sys.Token { raw: 9 }, std.sys.Interest.empty())?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.EBADF }
+        let neg_mod: bool = try {
+            std.sys.Poll.modify(mut p, -1, std.sys.Token { raw: 9 }, std.sys.Interest.of(.Readable))?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.EBADF }
+        let neg_empty_mod: bool = try {
+            std.sys.Poll.modify(mut p, -1, std.sys.Token { raw: 9 }, std.sys.Interest.empty())?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.EBADF }
+        assert neg_reg && neg_empty_reg && neg_mod && neg_empty_mod
+
+        let wake_reg: bool = try {
+            std.sys.Poll.register(mut p, 7, std.sys.WAKE_CHANNEL_TOKEN, std.sys.Interest.of(.Readable))?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid) }
+        assert wake_reg && std.sys.test_poll_count(p) == 0u64
+
+        std.sys.Poll.register(mut p, 7, std.sys.Token { raw: 3 }, std.sys.Interest.of(.Readable))?
+        let wake_mod: bool = try {
+            std.sys.Poll.modify(mut p, 7, std.sys.WAKE_CHANNEL_TOKEN, std.sys.Interest.of(.Readable))?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid) }
+        assert wake_mod && std.sys.test_poll_registered(p, 7)
+
+        // fd == 0 remains valid.
+        std.sys.Poll.register(mut p, 0, std.sys.Token { raw: 4 }, std.sys.Interest.of(.Readable))?
+        assert std.sys.test_poll_count(p) == 2u64
+    }
+}
+
+test "test_poll_tag round-trips on Poll.Test without registering an fd and rejects closed or system pollers" {
+    provide { std.sys.Poll.Test } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        assert std.sys.test_poll_tag(p) is Option.None
+        std.sys.test_poll_set_tag(mut p, 42u64)?
+        assert std.sys.test_poll_tag(p) is Option.Some(42u64) && std.sys.test_poll_count(p) == 0u64
+        std.sys.test_poll_set_tag(mut p, 0u64)?
+        assert std.sys.test_poll_tag(p) is Option.Some(0u64) && std.sys.test_poll_count(p) == 0u64
+        std.sys.Poll.close(mut p)?
+        assert std.sys.test_poll_tag(p) is Option.None
+        let set_closed: bool = try {
+            std.sys.test_poll_set_tag(mut p, 99u64)?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid) }
+        assert set_closed && std.sys.test_poll_tag(p) is Option.None
+    }
+
+    provide { std.sys.Poll.Live } {
+        let sp: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut sp) }
+        assert std.sys.test_poll_tag(sp) is Option.None
+        let set_sys: bool = try {
+            std.sys.test_poll_set_tag(mut sp, 7u64)?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid) }
+        assert set_sys && std.sys.test_poll_tag(sp) is Option.None
+    }
+}
+
+test "Poller.is_system distinguishes live system queues from mock and closed queues" {
+    let raw_mock: std.sys.Poller = std.sys.test_poller()
+    assert !raw_mock.is_system() && !std.sys.Poller.is_system(raw_mock)
+
+    provide { std.sys.Poll.Test } {
+        let mp: std.sys.Poller = std.sys.Poll.open()?
+        assert !mp.is_system() && !std.sys.Poller.is_system(mp)
+        std.sys.Poll.close(mut mp)?
+        assert !mp.is_system() && !std.sys.Poller.is_system(mp)
+    }
+
+    provide { std.sys.Poll.Live } {
+        let sp: std.sys.Poller = std.sys.Poll.open()?
+        assert sp.is_system() && std.sys.Poller.is_system(sp)
+        std.sys.Poll.close(mut sp)?
+        assert !sp.is_system() && !std.sys.Poller.is_system(sp)
+    }
+}
+
+test "Poller.was_interrupted starts false, reflects interruption, clears on wait/close, and rejects non-mock setter" {
+    provide { std.sys.Poll.Test } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+        assert !p.was_interrupted() && !std.sys.Poller.was_interrupted(p)
+
+        std.sys.test_poll_set_interrupted(mut p, true)?
+        assert p.was_interrupted() && std.sys.Poller.was_interrupted(p)
+        std.sys.test_poll_set_interrupted(mut p, false)?
+        assert !p.was_interrupted()
+
+        // A clean wait clears a previously interrupted flag.
+        std.sys.test_poll_set_interrupted(mut p, true)?
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0u64
+        assert !p.was_interrupted()
+
+        // Closing clears the flag and refuses subsequent mock setter writes.
+        std.sys.test_poll_set_interrupted(mut p, true)?
+        std.sys.Poll.close(mut p)?
+        assert !p.was_interrupted()
+        let set_closed: bool = try {
+            std.sys.test_poll_set_interrupted(mut p, true)?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid) }
+        assert set_closed && !p.was_interrupted()
+    }
+
+    provide { std.sys.Poll.Live } {
+        let sp: std.sys.Poller = std.sys.Poll.open()?
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+        assert !sp.was_interrupted() && !std.sys.Poller.was_interrupted(sp)
+        let set_sys: bool = try {
+            std.sys.test_poll_set_interrupted(mut sp, true)?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid) }
+        assert set_sys && !sp.was_interrupted()
+
+        // Reflects an interrupted wait flag set by the kernel backend and clears on the next clean wait.
+        sp.interrupted = true
+        assert sp.was_interrupted()
+        assert std.sys.Poll.wait(mut sp, mut out, Option.Some(0))? == 0u64
+        assert !sp.was_interrupted()
+
+        // Closing a system poller also clears the interrupted flag.
+        sp.interrupted = true
+        std.sys.Poll.close(mut sp)?
+        assert !sp.was_interrupted()
+    }
+}
+
+test "Poll.wait clears out before validation on Poll.Test and Poll.Live" {
+    let stale: std.sys.PollEvent = std.sys.PollEvent {
+        token: std.sys.Token { raw: 0xDEADu64 },
+        readable: true,
+        writable: true,
+        hangup: false,
+        error: false,
+    }
+
+    provide { std.sys.Poll.Test } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        std.sys.Poll.register(mut p, 10, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        let cap0: u64 = out.cap()
+
+        // Timeout with no ready events clears stale entries while keeping capacity.
+        out.push(stale)
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 0u64
+        assert out.len() == 0u64 && out.cap() == cap0
+
+        // Ready event cleanly replaces stale entries.
+        out.push(stale)
+        std.sys.test_poll_ready(mut p, 10, std.sys.ReadySet.of(.Readable))?
+        assert std.sys.Poll.wait(mut p, mut out, Option.Some(0))? == 1u64
+        assert out.len() == 1u64 && out[0].token.raw == 1u64 && out[0].readable && !out[0].writable
+
+        // System poller rejected by Poll.Test still clears out.
+        let sp: std.sys.Poller = provide { std.sys.Poll.Live } { std.sys.Poll.open()? }
+        defer { let _ = try { provide { std.sys.Poll.Live } { std.sys.Poll.close(mut sp)? }; true } catch { std.sys.IoError { .. } => false } }
+        let sys_err: bool = try {
+            let _ = std.sys.Poll.wait(mut sp, mut out, Option.Some(0))?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid) }
+        assert sys_err && out.len() == 0u64 && out.cap() == cap0
+
+        // Closed mock poller clears out without counting as a served wait.
+        let waits_before: u64 = std.sys.test_poll_waits(p)
+        std.sys.Poll.close(mut p)?
+        out.push(stale)
+        let closed_err: bool = try {
+            let _ = std.sys.Poll.wait(mut p, mut out, Option.Some(0))?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid) }
+        assert closed_err && out.len() == 0u64 && out.cap() == cap0 && std.sys.test_poll_waits(p) == waits_before
+    }
+
+    provide { std.sys.Poll.Live } {
+        let sp: std.sys.Poller = std.sys.Poll.open()?
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        let cap0: u64 = out.cap()
+
+        // Timeout with no ready events clears stale entries while keeping capacity.
+        out.push(stale)
+        assert std.sys.Poll.wait(mut sp, mut out, Option.Some(0))? == 0u64
+        assert out.len() == 0u64 && out.cap() == cap0
+
+        // Mock poller rejected by Poll.Live still clears out.
+        let mp: std.sys.Poller = std.sys.test_poller()
+        out.push(stale)
+        let mock_err: bool = try {
+            let _ = std.sys.Poll.wait(mut mp, mut out, Option.Some(0))?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid) }
+        assert mock_err && out.len() == 0u64 && out.cap() == cap0
+
+        // Closed system poller clears out.
+        std.sys.Poll.close(mut sp)?
+        out.push(stale)
+        let closed_err: bool = try {
+            let _ = std.sys.Poll.wait(mut sp, mut out, Option.Some(0))?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid) }
+        assert closed_err && out.len() == 0u64 && out.cap() == cap0
+
+        // Invalid raw kernel queue descriptor fails EBADF with out cleared.
+        if std.os.linux() || std.os.target() is .MacOs {
+            let layout: std.os.EpollLayout = std.os.epoll_layout(std.os.host_cpu())
+            let bad: std.sys.Poller = std.sys.Poller {
+                fd: 999999,
+                shape: std.sys.EpollShape { stride: layout.stride.to_u8(), data_word: layout.data_at.to_u8() },
+                regs: [],
+                waits: 0,
+                last_timeout: .None,
+            }
+            out.push(stale)
+            let badf_err: bool = try {
+                let _ = std.sys.Poll.wait(mut bad, mut out, Option.Some(0))?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.EBADF,
+            }
+            assert badf_err && out.len() == 0u64 && out.cap() == cap0
+        }
+
+        // Cross-target backend helpers clear out before returning ENOSYS.
+        if !(std.os.target() is .MacOs) {
+            let intr: bool = false
+            let timed: Option<u64> = .None
+            out.push(stale)
+            let nosys: bool = provide { std.os.KqueueSys } {
+                try {
+                    let _ = darwin_wait(-1, 0, mut out, .Some(0), mut intr, mut timed)?
+                    false
+                } catch {
+                    std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.ENOSYS,
+                }
+            }
+            assert nosys && timed is .None && out.len() == 0 && out.cap() == cap0
+        }
+        if !(std.os.target() is .Windows) {
+            out.push(stale)
+            sp.timed_out_ns = .Some(1)
+            let nosys: bool = try {
+                let _ = win_poll_wait(mut sp, mut out, Option.Some(0))?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.ENOSYS,
+            }
+            assert nosys && out.len() == 0u64 && out.cap() == cap0
+            assert sp.timed_out_ns is .None
+        }
+    }
+}
+
+test "POLL_BATCH stays 64 and EpollEvents512 layout holds 512 events" {
+    assert std.sys.POLL_BATCH == 64u64
+    assert LINUX_POLL_BATCH == 512u64
+    assert std.mem.size_of<std.os.EpollEvents512>() == 8192u64
+    assert std.mem.align_of<std.os.EpollEvents512>() == 4u64
+}
+
+test "system poll drains 128 ready pipe descriptors in one Linux epoll batch" {
+    if !std.os.linux() { return }
+    assert std.sys.POLL_BATCH == 64u64
+    provide { std.sys.Poll.Live, PollTestPipeSys } {
+        let count: u64 = 128u64
+        let r_fds: Vec<i32> = Vec.with_capacity(count)
+        let w_fds: Vec<i32> = Vec.with_capacity(count)
+        defer {
+            for i in 0u64..r_fds.len() {
+                let _ = try { PollTestPipeSys.pipe_close(r_fds[i])?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+                let _ = try { PollTestPipeSys.pipe_close(w_fds[i])?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+            }
+        }
+        for _i in 0u64..count {
+            let ends = PollTestFdPair { read_fd: -1, write_fd: -1 }
+            let made: i32 = PollTestPipeSys.pipe(mut ends)?
+            assert made == 0i32 && ends.read_fd >= 0i32 && ends.write_fd >= 0i32
+            r_fds.push(ends.read_fd)
+            w_fds.push(ends.write_fd)
+        }
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError { .. } => false } }
+        let byte = PollTestByte { byte: 42u8 }
+        for i in 0u64..count {
+            std.sys.Poll.register(mut p, r_fds[i], std.sys.Token { raw: i + 1u64 }, std.sys.Interest.of(.Readable))?
+            let wrote: i64 = PollTestPipeSys.pipe_write(w_fds[i], byte, 1u64)?
+            assert wrote == 1i64
+        }
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(count)
+        let lit: u64 = std.sys.Poll.wait(mut p, mut out, Option.Some(2_000_000_000u64))?
+        assert lit == count && out.len() == count
+        let seen: [bool; 128] = [false; 128]
+        for i in 0u64..lit {
+            let tok: u64 = out[i].token.raw
+            assert tok >= 1u64 && tok <= count && out[i].readable && !seen[tok - 1u64]
+            seen[tok - 1u64] = true
+        }
+    }
+}
+
+test "Linux epoll_batch stays compact, reuses one box, restores on error, and frees on close" {
+    let opt_sz = std.mem.size_of<Option<std.Box<std.os.EpollEvents512>>>()
+    let box_sz = std.mem.size_of<std.Box<std.os.EpollEvents512>>()
+    assert opt_sz == std.mem.size_of<Option<std.Box<u64>>>() && opt_sz <= 32u64
+    if box_sz == 8u64 { assert opt_sz == 8u64 }
+    if !std.os.linux() { return }
+    provide { std.sys.Poll.Live, PollTestPipeSys } {
+        let a = PollTestFdPair { read_fd: -1, write_fd: -1 }
+        let b = PollTestFdPair { read_fd: -1, write_fd: -1 }
+        assert PollTestPipeSys.pipe(mut a)? == 0
+        defer {
+            let _ = try PollTestPipeSys.pipe_close(a.read_fd)
+            let _ = try PollTestPipeSys.pipe_close(a.write_fd)
+        }
+        assert PollTestPipeSys.pipe(mut b)? == 0
+        defer {
+            let _ = try PollTestPipeSys.pipe_close(b.read_fd)
+            let _ = try PollTestPipeSys.pipe_close(b.write_fd)
+        }
+        let p = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        assert p.epoll_batch is .Some(_)
+        let rd = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register(mut p, a.read_fd, std.sys.Token { raw: 11 }, rd)?
+        std.sys.Poll.register(mut p, b.read_fd, std.sys.Token { raw: 22 }, rd)?
+        let one = PollTestByte { byte: 7 }
+        assert PollTestPipeSys.pipe_write(a.write_fd, one, 1)? == 1
+        assert PollTestPipeSys.pipe_write(b.write_fd, one, 1)? == 1
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        let allocs = std.perf.heap_allocs()
+        assert std.sys.Poll.wait(mut p, mut out, .Some(1_000_000_000))? == 2
+        assert p.epoll_batch is .Some(_)
+        let sink = PollTestByte { byte: 0 }
+        assert PollTestPipeSys.pipe_read(a.read_fd, mut sink, 1)? == 1
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 1
+        assert out[0].token.raw == 22 && out[0].readable && !out[0].hangup && !out[0].error
+        assert PollTestPipeSys.pipe_read(b.read_fd, mut sink, 1)? == 1
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0
+        assert p.epoll_batch is .Some(_) && std.perf.heap_allocs() == allocs
+        std.sys.Poll.close(mut p)?
+        assert p.epoll_batch is .None
+
+        // A struct-literal poller allocates lazily and restores its batch when epoll fails.
+        let layout = std.os.epoll_layout(std.os.host_cpu())
+        let bad = std.sys.Poller {
+            fd: 999999,
+            shape: std.sys.EpollShape {
+                stride: layout.stride.to_u8(),
+                data_word: layout.data_at.to_u8(),
+            },
+            regs: [],
+            waits: 0,
+            last_timeout: .None,
+        }
+        assert bad.epoll_batch is .None
+        let failed = try {
+            let _ = std.sys.Poll.wait(mut bad, mut out, .Some(0))?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert failed && bad.epoll_batch is .Some(_)
+    }
+}
+
+test "wake_cell_may_suppress turns true on poll_cancel_wake and stays sticky after drain" {
+    let cap = 2_147_483_647_000_000u64
+    assert !wake_cell_may_suppress(0u64)
+    assert poll_unscoped_mode(0u64, .None) is .Plain
+    assert poll_unscoped_mode(0u64, .Some(1u64)) is .Plain
+    assert poll_unscoped_mode(0u64, .Some(cap)) is .Plain
+    assert poll_unscoped_mode(0u64, .Some(cap + 1u64)) is .Plain
+    if std.os.target() is .Wasm { return }
+    provide { std.sys.Poll.Live } {
+        let p = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let w = p.waker(std.sys.WAKE_TOKEN)?
+        defer w.release()
+        let is_win = std.os.target() is .Windows
+        assert wake_cell_may_suppress(p.wake_cell) == is_win
+        assert (poll_unscoped_mode(p.wake_cell, .None) is .Unscoped) == is_win
+        assert (poll_unscoped_mode(p.wake_cell, .Some(1u64)) is .Unscoped) == is_win
+        assert (poll_unscoped_mode(p.wake_cell, .Some(cap)) is .Unscoped) == is_win
+        assert poll_unscoped_mode(p.wake_cell, .Some(cap + 1u64)) is .Unscoped
+        assert poll_unscoped_mode(p.wake_cell, .Some(4_000_000_000_000_000u64)) is .Unscoped
+        assert poll_unscoped_mode(p.wake_cell, .Some(std.u64.MAX)) is .Unscoped
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        w.wake()
+        assert std.sys.Poll.wait(mut p, mut out, .Some(1_000_000_000))? == 1
+        assert out[0].token == std.sys.WAKE_TOKEN
+        assert wake_cell_may_suppress(p.wake_cell) == is_win
+        std.rt.poll_cancel_wake(p.wake_cell)
+        assert wake_cell_may_suppress(p.wake_cell)
+        assert poll_unscoped_mode(p.wake_cell, .None) is .Unscoped
+        assert poll_unscoped_mode(p.wake_cell, .Some(1u64)) is .Unscoped
+        let drained = false
+        for _ in 0..4 {
+            let n = provide { std.os.EpollSys, std.os.KqueueSys } {
+                system_wait(mut p, mut out, .Some(1_000_000_000))?
+            }
+            if p.was_interrupted() { continue }
+            assert n == 0 && out.is_empty() && p.timed_out_ns is .None
+            drained = true
+            break
+        }
+        assert drained
+        let flags = std.rt.atomic_load_at<u32>(p.wake_cell + WAKE_OFF_FLAGS, .Acquire)
+        assert (flags & WAKE_FLAG_CANCEL) == 0u32
+        assert (flags & WAKE_FLAG_CANCEL_SEEN) != 0u32
+        assert wake_cell_may_suppress(p.wake_cell)
+        assert poll_unscoped_mode(p.wake_cell, .None) is .Unscoped
+        assert poll_unscoped_mode(p.wake_cell, .Some(1u64)) is .Unscoped
+    }
+}
+
+test "Interest layout and set operations" {
+    assert std.mem.size_of<std.sys.Interest>() == 1
+    assert std.mem.size_of<std.sys.PollReg>() == 16
+    assert std.mem.size_of<std.sys.WinPollMeta>() == 24
+
+    let empty: std.sys.Interest = std.sys.Interest.empty()
+    assert empty.is_empty()
+    assert !empty.contains(.Readable) && !empty.contains(.Writable) && !empty.contains(.Edge)
+
+    let r: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let w: std.sys.Interest = std.sys.Interest.of(.Writable)
+    let e: std.sys.Interest = std.sys.Interest.of(.Edge)
+    let rw: std.sys.Interest = r.with(.Writable)
+    let we: std.sys.Interest = w.with(.Edge)
+    assert !r.is_empty() && r.with(.Readable) == r && r != w
+    assert rw == r.union(w) && rw == w.union(r)
+    assert rw.contains(.Readable) && rw.contains(.Writable) && !rw.contains(.Edge)
+    assert rw.union(empty) == rw && empty.union(rw) == rw
+
+    let rwe: std.sys.Interest = rw.union(e)
+    let copy: std.sys.Interest = rwe
+    assert copy.contains(.Readable) && copy.contains(.Writable) && copy.contains(.Edge)
+    assert rw.intersection(we) == w && we.intersection(rw) == w
+    assert rwe.intersection(r) == r && r.intersection(e) == empty && rwe.intersection(empty).is_empty()
+}
+
+test "ReadySet layout and set operations" {
+    assert std.mem.size_of<std.sys.ReadySet>() == 1
+
+    let empty: std.sys.ReadySet = std.sys.ReadySet.empty()
+    assert empty.is_empty()
+    assert !empty.contains(.Readable) && !empty.contains(.Writable) && !empty.contains(.Hangup) && !empty.contains(.Failed)
+
+    let r: std.sys.ReadySet = std.sys.ReadySet.of(.Readable)
+    let w: std.sys.ReadySet = std.sys.ReadySet.of(.Writable)
+    let h: std.sys.ReadySet = std.sys.ReadySet.of(.Hangup)
+    let f: std.sys.ReadySet = std.sys.ReadySet.of(.Failed)
+    let rw: std.sys.ReadySet = r.with(.Writable)
+    let wh: std.sys.ReadySet = w.with(.Hangup)
+    let hf: std.sys.ReadySet = h.with(.Failed)
+    assert !r.is_empty() && r.with(.Readable) == r && h != f
+    assert rw == r.union(w) && rw == w.union(r)
+    assert rw.union(empty) == rw && empty.union(hf) == hf
+
+    let all: std.sys.ReadySet = rw.union(hf)
+    let copy: std.sys.ReadySet = all
+    assert copy.contains(.Readable) && copy.contains(.Writable) && copy.contains(.Hangup) && copy.contains(.Failed)
+    assert !hf.contains(.Readable) && !hf.contains(.Writable)
+    assert rw.intersection(wh) == w && wh.intersection(hf) == h
+    assert all.intersection(f) == f && rw.intersection(hf) == empty && all.intersection(empty).is_empty()
+}
+
+test "Poll.Test ReadySet delivers Hangup and Failed and clears with empty" {
+    provide { std.sys.Poll.Test } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        std.sys.Poll.register(mut p, 44, std.sys.Token { raw: 44u64 }, std.sys.Interest.of(.Readable))?
+        let out: std.Vec<std.sys.PollEvent> = []
+        std.sys.test_poll_ready(mut p, 44, std.sys.ReadySet.of(.Hangup))?
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0u64))? == 1
+        assert !out[0].readable && !out[0].writable && out[0].hangup && !out[0].error
+        std.sys.test_poll_ready(mut p, 44, std.sys.ReadySet.of(.Failed))?
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0u64))? == 1
+        assert !out[0].readable && !out[0].writable && !out[0].hangup && out[0].error
+        std.sys.test_poll_ready(mut p, 44, std.sys.ReadySet.of(.Readable))?
+        std.sys.test_poll_ready(mut p, 44, std.sys.ReadySet.empty())?
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0u64))? == 0
+    }
+}
+
+test "Poll.Live wait budget drains on stalled clocks and clamps timeout credit" {
+    // `poll_timeout_finish` clamps to `timeout_ns` (even above `std.i32.MAX` ms), not one slice.
+    let big_cap = 4_000_000_000_000_000u64
+    let big_sum = 5_000_000_000_000_000u64
+    assert poll_timeout_finish(.None, .None) is .None
+    assert poll_timeout_finish(.None, .Some(40)) is .None
+    assert poll_timeout_finish(.Some(50), .None) is .Some(50)
+    assert poll_timeout_finish(.Some(30), .Some(40)) is .Some(30)
+    assert poll_timeout_finish(.Some(50), .Some(40)) is .Some(40)
+    assert poll_timeout_finish(.Some(big_sum), .Some(big_cap)) is .Some(4_000_000_000_000_000)
+
+    // `poll_step_timeout` caps looping steps at `std.i32.MAX` ms and any active rescue slice.
+    assert (poll_step_timeout(.Some(std.u64.MAX), .Plain, 0) ?? 0) == std.u64.MAX
+    assert poll_step_timeout(.Some(std.u64.MAX), .Plain, 5_000) is .Some(5_000)
+    assert poll_step_timeout(.Some(std.u64.MAX), .Unscoped, 0) is .Some(2_147_483_647_000_000)
+    assert poll_step_timeout(.None, .Unscoped, 0) is .None
+    assert poll_step_timeout(.None, .Unscoped, 5_000) is .Some(5_000)
+    assert poll_step_timeout(.Some(50_000), .Live { slice_ns: 20_000 }, 10_000) is .Some(10_000)
+    assert poll_step_timeout(.Some(50_000), .Live { slice_ns: 20_000 }, 0) is .Some(20_000)
+    assert poll_step_timeout(.None, .Plain, std.u64.MAX) is .Some(2_147_483_647_000_000)
+
+    // Stalled non-zero clock, backward reading, and catch-up without double-charging.
+    let t0 = 1_000_000_000u64
+    let b0 = poll_budget_start(.Some(50_000), t0)
+    let b1 = poll_budget_charge(b0, t0, .Some(20_000))
+    assert poll_budget_left(b1) is .Some(30_000)
+    let b_back = poll_budget_charge(b1, t0 - 500, .Some(20_000))
+    assert poll_budget_left(b_back) is .Some(10_000)
+    let b_done = poll_budget_charge(b_back, t0, .Some(10_000))
+    assert poll_budget_left(b_done) is .Some(0)
+    assert poll_timeout_finish(b_done.served, .Some(50_000)) is .Some(50_000)
+    let b_catch = poll_budget_charge(b1, t0 + 25_000, .Some(10_000))
+    assert poll_budget_left(b_catch) is .Some(25_000)
+
+    // Single budget across a lagging clock (+1 ns every 50 slices) drains in exactly 100 slices.
+    let lag = poll_budget_start(.Some(2_000_000), t0)
+    for i in 1u64..101u64 {
+        let reading = t0 + i / 50
+        lag = poll_budget_charge(lag, reading, .Some(20_000))
+    }
+    assert poll_budget_left(lag) is .Some(0)
+    assert poll_timeout_finish(lag.served, .Some(2_000_000)) is .Some(2_000_000)
+
+    // Failed `0` baseline pins sleep-only accounting across `0 -> t0`; `u64.MAX` never overflows.
+    let z0 = poll_budget_start(.Some(10_000), 0)
+    let z1 = poll_budget_charge(z0, t0, .Some(4_000))
+    assert poll_budget_left(z1) is .Some(6_000)
+    assert poll_budget_left(poll_budget_observe(z1)) is .Some(6_000)
+    let mx = poll_budget_charge(poll_budget_start(.Some(std.u64.MAX), 0), std.u64.MAX, .Some(10))
+    assert (poll_budget_left(mx) ?? 0) == std.u64.MAX - 10
+
+    // Early-returning slice plus re-wait clamps accumulated credit to `timeout_ns`.
+    let e0 = poll_budget_start(.Some(10_000), t0)
+    let e1 = poll_budget_charge(e0, t0 + 9_900, .Some(10_000))
+    assert poll_budget_left(e1) is .Some(100)
+    let e2 = poll_budget_charge(e1, t0 + 10_000, .Some(100))
+    assert poll_timeout_finish(e2.served, .Some(10_000)) is .Some(10_000)
+
+    // `poll_budget_step` executes the real bounded nap on the 64th zero-credit stalled return and
+    // credits the completed nap into `served` so outer callers (`wait_any`) cannot multiply it.
+    let nap_cap = std.rt.WAIT_FALLBACK_INIT_NS
+    let p_cur = poll_budget_start(.Some(nap_cap + 500), 0)
+    for _ in 0u32..63u32 {
+        let (stepped, napped) = poll_budget_step(p_cur, .None)
+        assert !napped
+        p_cur = stepped
+    }
+    assert p_cur.served is .None
+    let (p_nap, did_nap) = poll_budget_step(p_cur, .None)
+    assert did_nap
+    assert poll_budget_left(p_nap) is .Some(500)
+    assert (p_nap.served ?? 0) == nap_cap
+
+    // Zero and unbounded budgets never nap past the 64-retry threshold; credit still records.
+    let z_cur = poll_budget_start(.Some(0), 0)
+    let inf_cur = poll_budget_start(.None, 0)
+    for _ in 0u32..65u32 {
+        let (z_next, z_nap) = poll_budget_step(z_cur, .None)
+        assert !z_nap
+        assert poll_budget_left(z_next) is .Some(0)
+        assert z_next.served is .None
+        z_cur = z_next
+        let (inf_next, inf_nap) = poll_budget_step(inf_cur, .None)
+        assert !inf_nap
+        assert poll_budget_left(inf_next) is .None
+        assert inf_next.served is .None
+        inf_cur = inf_next
+    }
+    let (z_step, z_nap) = poll_budget_step(z_cur, .Some(0))
+    assert !z_nap
+    assert poll_budget_left(z_step) is .Some(0)
+    assert z_step.served is .Some(0)
+    let (inf, inf_nap) = poll_budget_step(inf_cur, .Some(25))
+    assert !inf_nap
+    assert poll_budget_left(poll_budget_observe(inf)) is .None
+    assert poll_timeout_finish(inf.served, .None) is .Some(25)
+
+    // Empty-set `system_wait` (covering Windows' empty-set sleep branch) and sleep-only
+    // `system_wait_loop` drain both record exact timeout credit before any wake channel attaches.
+    if !(std.os.target() is .Wasm) {
+        provide { std.sys.Poll.Live } {
+            let p = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut p) }
+            assert p.wake_cell == 0
+            let out: Vec<std.sys.PollEvent> = []
+            let saw_empty = false
+            for _ in 0..4 {
+                let n = provide { std.os.EpollSys, std.os.KqueueSys } {
+                    system_wait(mut p, mut out, .Some(1_000_000))?
+                }
+                if p.was_interrupted() { continue }
+                assert n == 0
+                assert p.timed_out_ns is .Some(1_000_000)
+                saw_empty = true
+                break
+            }
+            assert saw_empty
+
+            let saw_loop = false
+            for _ in 0..4 {
+                let init = poll_budget_start(.Some(2_000_000), 0)
+                let n = provide { std.os.EpollSys, std.os.KqueueSys } {
+                    system_wait_loop(mut p, mut out, .Some(2_000_000), .Unscoped, init)?
+                }
+                if p.was_interrupted() { continue }
+                assert n == 0
+                assert p.timed_out_ns is .Some(2_000_000)
+                saw_loop = true
+                break
+            }
+            assert saw_loop
+        }
+    }
+}
+
+test "Poll.Live records kernel timeout credit only on genuine zero-event waits" {
+    assert poll_served_cap_ns(.None) is .None
+    assert poll_served_cap_ns(.Some(0)) is .Some(0)
+    assert poll_served_cap_ns(.Some(500)) is .Some(500)
+    assert poll_served_cap_ns(.Some(std.u64.MAX)) is .Some(2_147_483_647_000_000)
+
+    assert poll_timeout_add(.None, .None) is .None
+    assert poll_timeout_add(.Some(20), .None) is .Some(20)
+    assert poll_timeout_add(.None, .Some(0)) is .Some(0)
+    assert poll_timeout_add(.Some(20), .Some(30)) is .Some(50)
+    assert poll_timeout_add(.Some(std.u64.MAX), .Some(1)) is .Some(std.u64.MAX)
+
+    provide { std.sys.Poll.Test } {
+        let mp = std.sys.Poll.open()?
+        let out: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut mp, mut out, .Some(1_000_000))? == 0
+        assert mp.timed_out_ns is .None
+        std.sys.Poll.close(mut mp)?
+        assert mp.timed_out_ns is .None
+    }
+
+    if !(std.os.target() is .Wasm) {
+        provide { std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+            let p = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut p) }
+            let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+            // Open the internal cancellation wake channel via one short scoped wait.
+            let setup_ok = scope {
+                try {
+                    let _ = std.sys.Poll.wait(mut p, mut out, .Some(1_000_000))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+            assert setup_ok && p.wake_cell != 0
+            // A stale cancellation signal is drained silently by `system_wait` (returning 0 with no
+            // `EINTR`), so it must not record timeout credit even for a 100 ms finite wait.
+            std.rt.poll_cancel_wake(p.wake_cell)
+            let saw_stale = false
+            for _ in 0..4 {
+                let stale_n = provide { std.os.EpollSys, std.os.KqueueSys } {
+                    system_wait(mut p, mut out, .Some(100_000_000))?
+                }
+                if p.was_interrupted() { continue }
+                assert stale_n == 0 && out.is_empty() && p.timed_out_ns is .None
+                saw_stale = true
+                break
+            }
+            assert saw_stale
+
+            // `poll_clear_wait_status` clears both `interrupted` and `timed_out_ns` on a live
+            // system queue so a wrapper skipping `Poll.Live` cannot inherit either field.
+            p.interrupted = true
+            p.timed_out_ns = .Some(42)
+            poll_clear_wait_status(mut p)
+            assert !p.was_interrupted() && p.timed_out_ns is .None
+
+            // A quiet finite wait records its exact kernel timeout credit, and `close` clears it.
+            let saw_timeout = false
+            for _ in 0..4 {
+                let quiet_n = provide { std.os.EpollSys, std.os.KqueueSys } {
+                    system_wait(mut p, mut out, .Some(1_000_000))?
+                }
+                if p.was_interrupted() { continue }
+                assert quiet_n == 0 && p.timed_out_ns is .Some(1_000_000)
+                saw_timeout = true
+                break
+            }
+            assert saw_timeout
+            std.sys.Poll.close(mut p)?
+            assert p.timed_out_ns is .None
+        }
+    }
+}
+
+test "Darwin zero-timeout Poll.wait delivers combined ready events, hangup, and credit" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Poll.Live, PollTestPipeSys } {
+        let p = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0
+        assert p.timed_out_ns is .Some(0)
+
+        let ends = poll_test_make_ready_pipe()?
+        defer poll_test_close_pipe(ends)
+        let r_int = std.sys.Interest.of(.Readable)
+        let w_int = std.sys.Interest.of(.Writable)
+        std.sys.Poll.register(mut p, ends.read_fd, std.sys.Token { raw: 101 }, r_int)?
+        std.sys.Poll.register(mut p, ends.write_fd, std.sys.Token { raw: 102 }, w_int)?
+        let waker = p.waker(std.sys.Token { raw: 103 })?
+        defer waker.release()
+        waker.wake()
+
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 3
+        assert p.timed_out_ns is .None
+        let mask: u8 = 0
+        for ev in out {
+            if ev.token.raw == 101 && ev.readable { mask = mask | 1 }
+            if ev.token.raw == 102 && ev.writable { mask = mask | 2 }
+            if ev.token.raw == 103 && ev.readable { mask = mask | 4 }
+        }
+        assert mask == 7
+
+        std.sys.Poll.deregister(mut p, ends.write_fd)?
+        assert PollTestPipeSys.pipe_close(ends.write_fd)? == 0
+        ends.write_fd = -1
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 1
+        assert out[0].token.raw == 101
+        assert out[0].hangup
+    }
+}
+
+test "darwin_wait_args sets KEVENT_FLAG_IMMEDIATE only for zero timeout" {
+    let zero = darwin_wait_args(.Some(0))
+    assert zero.flags == DARWIN_KEVENT_FLAG_IMMEDIATE
+    assert zero.timeout is .None
+    for ns in [1u64, 2_500_000_000, std.u64.MAX] {
+        let got = darwin_wait_args(.Some(ns))
+        assert got.flags == 0
+        assert got.timeout is .Some(ts) && std.sys.poll_timespec(.Some(ns)) is .Some(want)
+            && ts.sec == want.sec && ts.nsec == want.nsec
+    }
+    let unbounded = darwin_wait_args(.None)
+    assert unbounded.flags == 0
+    assert unbounded.timeout is .None
+}

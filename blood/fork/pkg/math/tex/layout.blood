@@ -1,0 +1,832 @@
+/// TeXbook Appendix G and OpenType `MATH` v1.0 box-and-glue equation layouter.
+/// All coordinates are baseline-relative and y-up in points: `y = 0.0` is the main
+/// baseline, `height >= 0.0` ascends upward (`+y`), and `depth >= 0.0` descends downward (`-y`).
+namespace math.tex
+
+priv const LAYOUT_MAX_VISITS: u64 = 65_536
+priv const LAYOUT_INIT_CAP: u64 = 16
+
+priv struct LayoutState {
+    priv constants: MathConstants
+    priv base_size: f32
+    priv items: Vec<PlacedItem>
+    priv item_colors: Vec<Option<Color>>
+    priv current_color: Option<Color>
+    priv phantom_depth: u64
+    priv depth: u64
+    priv visits: u64
+    priv min_overlap: f32
+    priv max_items: u64
+    priv max_matrix_cells: u64
+}
+
+@derive(Copy)
+priv struct LayoutBox {
+    priv width: f32
+    priv height: f32
+    priv depth: f32
+    priv italic_correction: f32 = 0.0
+    priv accent_attachment: f32 = 0.0
+    priv is_single_glyph: bool = false
+    priv is_big_op: bool = false
+    priv is_space: bool = false
+    priv is_empty: bool = false
+    priv default_limits: LimitMode = .Auto
+    priv start_item: u64
+    priv end_item: u64
+    priv kind: AtomKind = .Ord
+}
+
+priv struct LayoutRowChild {
+    priv b: LayoutBox
+    priv kind: AtomKind
+    priv font_size: f32
+    priv in_script: bool
+}
+
+/// Lays out a parsed `MathDoc` into baseline-relative y-up display primitives using `metrics`.
+pub fn layout<M: MathMetrics>(doc: MathDoc, options: LayoutOptions, metrics: M, limits: Limits = Limits {}) -> MathBox fails { LayoutError } {
+    if !std.f32.is_finite(options.font_size) || options.font_size <= 0.0 || options.font_size > MAX_FONT_SIZE {
+        fail LayoutError { kind: .InvalidFontSize }
+    }
+    let clamped = limits.clamped()
+    if doc.nodes.len() > clamped.max_nodes || doc.children.len() > clamped.max_list_children || doc.text.len() > clamped.max_input_bytes {
+        fail LayoutError { kind: .LimitExceeded }
+    }
+    if doc.tables.len() > clamped.max_nodes || doc.columns.len() > clamped.max_list_children || doc.row_gaps.len() > clamped.max_list_children || doc.row_rules.len() > clamped.max_list_children {
+        fail LayoutError { kind: .LimitExceeded }
+    }
+    if doc.tag is .Some(tag) {
+        let _ = layout_check_text_span(doc.text, tag.span)?
+    }
+    let constants = MathMetrics.constants(metrics)
+    layout_validate_constants(constants)?
+    let min_overlap = MathMetrics.min_connector_overlap(metrics)
+    layout_check_finite(min_overlap)?
+
+    let init_items: Vec<PlacedItem> = []
+    let state = LayoutState {
+        constants,
+        base_size: options.font_size,
+        items: init_items,
+        item_colors: [],
+        current_color: .None,
+        phantom_depth: 0,
+        depth: 0,
+        visits: 0,
+        min_overlap,
+        max_items: clamped.max_items,
+        max_matrix_cells: clamped.max_matrix_cells,
+    }
+
+    let root_style = StyleState.from_mode(options.mode)
+    let root = layout_node(doc, doc.root, root_style, mut state, metrics)?
+    let axis = state.constants.axis_height * options.font_size
+    layout_check_finite(axis)?
+    let finished_root = layout_finish_box(root)?
+    let width = layout_nonneg(finished_root.width)?
+    let height = layout_nonneg(root.height)?
+    let depth = layout_nonneg(root.depth)?
+    if width > MAX_LOGICAL_DIM || height > MAX_LOGICAL_DIM || depth > MAX_LOGICAL_DIM {
+        fail LayoutError { kind: .LimitExceeded }
+    }
+
+    let LayoutState { items, item_colors, .. } = move state
+    layout_validate_final_items(items)?
+    let out_text: str = doc.text.clone()
+    MathBox { width, height, depth, axis, items, text: out_text, item_colors, tag: doc.tag }
+}
+
+priv fn layout_check_finite(x: f32) fails { LayoutError } {
+    if !std.f32.is_finite(x) {
+        fail LayoutError { kind: .NonFinite }
+    }
+}
+
+priv fn layout_nonneg(x: f32) -> f32 fails { LayoutError } {
+    layout_check_finite(x)?
+    std.f32.max(0.0, x)
+}
+
+priv fn layout_finish_box(b: LayoutBox) -> LayoutBox fails { LayoutError } {
+    if b.is_single_glyph && !b.is_space && b.italic_correction > 0.0 {
+        let w = layout_nonneg(b.width + b.italic_correction)?
+        LayoutBox { width: w, italic_correction: 0.0, ..b }
+    } else {
+        b
+    }
+}
+
+priv fn layout_fmax(a: f32, b: f32) -> f32 fails { LayoutError } {
+    layout_check_finite(a)?
+    layout_check_finite(b)?
+    std.f32.max(a, b)
+}
+
+priv fn layout_fmin(a: f32, b: f32) -> f32 fails { LayoutError } {
+    layout_check_finite(a)?
+    layout_check_finite(b)?
+    std.f32.min(a, b)
+}
+
+/// Computes `clamp(num / denom, 0.0, cap)` for finite `num >= 0.0`, `denom >= 0.0`, `cap >= 1.0`
+/// without overflowing or dividing by zero on tiny/subnormal denominators.
+priv fn layout_clamped_ratio(num: f32, denom: f32, cap: f32) -> f32 {
+    if num <= 0.0 {
+        0.0
+    } else if denom <= 0.0 || num / cap >= denom {
+        cap
+    } else {
+        std.f32.min(cap, num / denom)
+    }
+}
+
+priv fn layout_validate_constants(c: MathConstants) fails { LayoutError } {
+    layout_check_finite(c.script_scale)?
+    layout_check_finite(c.script_script_scale)?
+    if c.script_scale <= 0.0 || c.script_script_scale <= 0.0 {
+        fail LayoutError { kind: .InvalidFontSize }
+    }
+    layout_check_finite(c.delimited_sub_formula_min_height)?
+    layout_check_finite(c.display_operator_min_height)?
+    layout_check_finite(c.math_leading)?
+    layout_check_finite(c.axis_height)?
+    layout_check_finite(c.accent_base_height)?
+    layout_check_finite(c.flattened_accent_base_height)?
+    layout_check_finite(c.subscript_shift_down)?
+    layout_check_finite(c.subscript_top_max)?
+    layout_check_finite(c.subscript_baseline_drop_min)?
+    layout_check_finite(c.superscript_shift_up)?
+    layout_check_finite(c.superscript_shift_up_cramped)?
+    layout_check_finite(c.superscript_bottom_min)?
+    layout_check_finite(c.superscript_baseline_drop_max)?
+    layout_check_finite(c.sub_superscript_gap_min)?
+    layout_check_finite(c.superscript_bottom_max_with_subscript)?
+    layout_check_finite(c.space_after_script)?
+    layout_check_finite(c.upper_limit_gap_min)?
+    layout_check_finite(c.upper_limit_baseline_rise_min)?
+    layout_check_finite(c.lower_limit_gap_min)?
+    layout_check_finite(c.lower_limit_baseline_drop_min)?
+    layout_check_finite(c.fraction_num_shift_up)?
+    layout_check_finite(c.fraction_num_display_shift_up)?
+    layout_check_finite(c.fraction_den_shift_down)?
+    layout_check_finite(c.fraction_den_display_shift_down)?
+    layout_check_finite(c.fraction_num_gap_min)?
+    layout_check_finite(c.fraction_num_display_gap_min)?
+    layout_check_finite(c.fraction_rule_thickness)?
+    layout_check_finite(c.fraction_den_gap_min)?
+    layout_check_finite(c.fraction_den_display_gap_min)?
+    layout_check_finite(c.overbar_vertical_gap)?
+    layout_check_finite(c.overbar_rule_thickness)?
+    layout_check_finite(c.radical_vertical_gap)?
+    layout_check_finite(c.radical_display_vertical_gap)?
+    layout_check_finite(c.radical_rule_thickness)?
+    layout_check_finite(c.radical_extra_ascender)?
+    layout_check_finite(c.radical_kern_before_degree)?
+    layout_check_finite(c.radical_kern_after_degree)?
+    layout_check_finite(c.radical_degree_bottom_raise_percent)?
+}
+
+priv fn layout_validate_glyph_metrics(gm: GlyphMetrics) fails { LayoutError } {
+    layout_check_finite(gm.advance)?
+    layout_check_finite(gm.ascent)?
+    layout_check_finite(gm.descent)?
+    layout_check_finite(gm.italic_correction)?
+    layout_check_finite(gm.accent_attachment)?
+}
+
+priv fn layout_validate_text_metrics(tm: TextMetrics) fails { LayoutError } {
+    layout_check_finite(tm.width)?
+    layout_check_finite(tm.ascent)?
+    layout_check_finite(tm.descent)?
+}
+
+priv fn layout_style_size(style: MathStyle, state: LayoutState) -> f32 fails { LayoutError } {
+    let scale = style_scale(style, state.constants)
+    layout_check_finite(scale)?
+    if scale <= 0.0 {
+        fail LayoutError { kind: .InvalidFontSize }
+    }
+    let sz = state.base_size * scale
+    layout_check_finite(sz)?
+    if sz <= 0.0 {
+        fail LayoutError { kind: .InvalidFontSize }
+    }
+    sz
+}
+
+priv fn layout_empty_box(at: u64, kind: AtomKind, is_space: bool) -> LayoutBox {
+    LayoutBox {
+        width: 0.0,
+        height: 0.0,
+        depth: 0.0,
+        is_space,
+        is_empty: true,
+        start_item: at,
+        end_item: at,
+        kind,
+    }
+}
+
+priv fn layout_space_box(mu: i32, sz: f32, start_item: u64) -> LayoutBox fails { LayoutError } {
+    let w = mu.to_f32() * (sz / 18.0)
+    layout_check_finite(w)?
+    LayoutBox {
+        width: w,
+        height: 0.0,
+        depth: 0.0,
+        is_space: true,
+        is_empty: true,
+        start_item,
+        end_item: start_item,
+    }
+}
+
+priv fn layout_check_item_finite(item: PlacedItem) fails { LayoutError } {
+    match item {
+        .Glyph { x, y, size, .. } => {
+            layout_check_finite(x)?
+            layout_check_finite(y)?
+            layout_check_finite(size)?
+        }
+        .Rule { x, y, width, height } => {
+            layout_check_finite(x)?
+            layout_check_finite(y)?
+            layout_check_finite(width)?
+            layout_check_finite(height)?
+        }
+        .Line { x0, y0, x1, y1, thickness } => {
+            layout_check_finite(x0)?
+            layout_check_finite(y0)?
+            layout_check_finite(x1)?
+            layout_check_finite(y1)?
+            layout_check_finite(thickness)?
+        }
+        .Text { x, y, size, .. } => {
+            layout_check_finite(x)?
+            layout_check_finite(y)?
+            layout_check_finite(size)?
+        }
+    }
+}
+
+priv fn layout_push_item(mut state: LayoutState, item: PlacedItem) fails { LayoutError } {
+    if state.items.len() >= state.max_items {
+        fail LayoutError { kind: .LimitExceeded }
+    }
+    layout_check_item_finite(item)?
+    if state.phantom_depth == 0 {
+        if state.item_colors.len() > 0 {
+            state.item_colors.push(state.current_color)
+        } else if state.current_color is .Some {
+            state.item_colors = Vec.filled(state.items.len(), .None)
+            state.item_colors.push(state.current_color)
+        }
+    }
+    state.items.push(item)
+}
+
+priv fn layout_validate_final_items(items: Vec<PlacedItem>) fails { LayoutError } {
+    for i in 0..items.len() {
+        layout_check_item_finite(items[i])?
+    }
+}
+
+priv fn layout_translate(mut state: LayoutState, start: u64, end: u64, dx: f32, dy: f32) fails { LayoutError } {
+    layout_check_finite(dx)?
+    layout_check_finite(dy)?
+    if start >= end || (dx == 0.0 && dy == 0.0) { return }
+    for i in start..end {
+        let updated = match state.items[i] {
+            .Glyph { x, y, size, codepoint, glyph_id } => PlacedItem.Glyph {
+                x: x + dx,
+                y: y + dy,
+                size,
+                codepoint,
+                glyph_id,
+            }
+            .Rule { x, y, width, height } => PlacedItem.Rule {
+                x: x + dx,
+                y: y + dy,
+                width,
+                height,
+            }
+            .Line { x0, y0, x1, y1, thickness } => PlacedItem.Line {
+                x0: x0 + dx,
+                y0: y0 + dy,
+                x1: x1 + dx,
+                y1: y1 + dy,
+                thickness,
+            }
+            .Text { x, y, size, byte_off, byte_len } => PlacedItem.Text {
+                x: x + dx,
+                y: y + dy,
+                size,
+                byte_off,
+                byte_len,
+            }
+        }
+        state.items[i] = updated
+    }
+}
+
+priv fn layout_read_node(doc: MathDoc, id: NodeId) -> Node fails { LayoutError } {
+    let idx = id.raw.to_u64()
+    if idx >= doc.nodes.len() {
+        fail LayoutError { kind: .InvalidDocument }
+    }
+    doc.nodes[idx]
+}
+
+priv fn layout_check_range(children_len: u64, range: NodeRange) fails { LayoutError } {
+    let start = range.start.to_u64()
+    let len = range.len.to_u64()
+    if start > children_len || children_len - start < len {
+        fail LayoutError { kind: .InvalidDocument }
+    }
+}
+
+priv fn layout_node<M: MathMetrics>(
+    doc: MathDoc,
+    id: NodeId,
+    st: StyleState,
+    mut state: LayoutState,
+    metrics: M,
+) -> LayoutBox fails { LayoutError } {
+    if state.depth >= LAYOUT_MAX_DEPTH || state.visits >= LAYOUT_MAX_VISITS {
+        fail LayoutError { kind: .LimitExceeded }
+    }
+    let node = layout_read_node(doc, id)?
+    state.visits += 1
+    state.depth += 1
+    let res = layout_node_inner(doc, node, st, mut state, metrics)?
+    state.depth -= 1
+    res
+}
+
+priv fn layout_node_inner<M: MathMetrics>(
+    doc: MathDoc,
+    node: Node,
+    st: StyleState,
+    mut state: LayoutState,
+    metrics: M,
+) -> LayoutBox fails { LayoutError } {
+    let sz = layout_style_size(st.style, state)?
+    let start_item = state.items.len()
+    match node {
+        .Empty => layout_empty_box(start_item, .Ord, false)
+        .Space { mu } => layout_space_box(mu, sz, start_item)?
+        .StyleSpace { display_mu, other_mu } => {
+            let mu = if st.is_display() { display_mu } else { other_mu }
+            layout_space_box(mu, sz, start_item)?
+        }
+        .SetStyle | .SetColor => layout_empty_box(start_item, .Ord, true)
+        .Glyph { codepoint, kind, is_big_op, limits } => {
+            if !is_unicode_scalar(codepoint) { fail LayoutError { kind: .InvalidDocument } }
+            layout_glyph(codepoint, kind, is_big_op, limits, st, sz, start_item, mut state, metrics)?
+        }
+        .TextRun { span } => layout_text_run(doc, span, sz, start_item, mut state, metrics)?
+        .Row { items } => layout_list(doc, items, st, .Bare, start_item, mut state, metrics)?
+        .Group { items, kind } => layout_list(doc, items, st, .Group { kind }, start_item, mut state, metrics)?
+        .Scripts { base, sub, sup, limits } => {
+            layout_scripts(doc, base, sub, sup, limits, st, sz, start_item, mut state, metrics)?
+        }
+        .Frac { num, den } => {
+            layout_frac(doc, num, den, .Bar, .Center, st, sz, start_item, mut state, metrics)?
+        }
+        .Binom { num, den } => {
+            let inner = layout_frac(doc, num, den, .Barless, .Center, st, sz, start_item, mut state, metrics)?
+            layout_wrap_delimiters(0x28, 0x29, inner, start_item, sz, mut state, metrics)?
+        }
+        .ContinuedFrac { num, den, align } => {
+            let disp_st = StyleState { style: .Display, cramped: false }
+            let disp_sz = layout_style_size(.Display, state)?
+            layout_frac(doc, num, den, .Continued, align, disp_st, disp_sz, start_item, mut state, metrics)?
+        }
+        .Stack { base, annotation, position, kind } => {
+            layout_stack(doc, base, annotation, position, kind, st, sz, start_item, mut state, metrics)?
+        }
+        .Negate { body } => layout_negate(doc, body, st, sz, start_item, mut state, metrics)?
+        .Sqrt { degree, body } => layout_sqrt(doc, degree, body, st, sz, start_item, mut state, metrics)?
+        .Delimited { left, right, body } => {
+            layout_delimited(doc, left, right, body, st, sz, start_item, mut state, metrics)?
+        }
+        .Middle => fail LayoutError { kind: .InvalidDocument }
+        .SizedDelimiter { codepoint, size, kind } => {
+            if codepoint != 0 && !is_unicode_scalar(codepoint) {
+                fail LayoutError { kind: .InvalidDocument }
+            }
+            let factor: f32 = match size {
+                .Big => 1.2
+                .Large => 1.8
+                .Larger => 2.4
+                .Largest => 3.0
+            }
+            let target_h = factor * sz
+            let axis = state.constants.axis_height * sz
+            layout_check_finite(target_h)?
+            layout_check_finite(axis)?
+            layout_single_delimiter(codepoint, target_h, axis, sz, kind, mut state, metrics)?
+        }
+        .Accent { kind, body } => layout_accent(doc, kind, body, st, sz, start_item, mut state, metrics)?
+        .ExtensibleArrow { direction, above, below } => {
+            layout_extensible_arrow(doc, direction, above, below, st, sz, start_item, mut state, metrics)?
+        }
+        .Phantom { kind, body } => layout_phantom(doc, kind, body, st, start_item, mut state, metrics)?
+        .Boxed { body } => layout_boxed(doc, body, st, sz, start_item, mut state, metrics)?
+        .Cancel { kind, body } => layout_cancel(doc, kind, body, st, sz, start_item, mut state, metrics)?
+        .Color { color: item_color, body } => {
+            let saved_color = state.current_color
+            state.current_color = .Some(item_color)
+            let inner = layout_node(doc, body, st, mut state, metrics)?
+            state.current_color = saved_color
+            inner
+        }
+        .Matrix { kind, rows, cols, cells, table } => {
+            layout_matrix(doc, kind, rows, cols, cells, table, st, sz, start_item, mut state, metrics)?
+        }
+    }
+}
+
+priv fn layout_emit_glyph_box(
+    mut state: LayoutState, cp: u32, glyph_id: u16, draw_sz: f32,
+    width: f32, height: f32, depth: f32, ic: f32, att: f32,
+    is_big_op: bool, default_limits: LimitMode, start_item: u64, kind: AtomKind,
+) -> LayoutBox fails { LayoutError } {
+    layout_check_finite(ic)?
+    layout_check_finite(att)?
+    layout_push_item(mut state, PlacedItem.Glyph { x: 0.0, y: 0.0, size: draw_sz, codepoint: cp, glyph_id })?
+    LayoutBox {
+        width, height, depth, italic_correction: ic, accent_attachment: att,
+        is_single_glyph: true, is_big_op, is_space: false, is_empty: false,
+        default_limits, start_item, end_item: state.items.len(), kind,
+    }
+}
+
+priv fn layout_emit_variant_box(
+    mut state: LayoutState, vgm: GlyphMetrics, cp: u32, glyph_id: u16,
+    draw_sz: f32, h_raw: f32, scale: f32, scaled: bool, is_big_op: bool, start_item: u64,
+) -> LayoutBox fails { LayoutError } {
+    let w = layout_nonneg(vgm.advance * draw_sz)?
+    let h_tot: f32 = if scaled { layout_nonneg(h_raw * scale)? } else { h_raw }
+    let axis_pt = state.constants.axis_height * draw_sz
+    let asc: f32 = if vgm.has_exact_extents {
+        layout_nonneg(vgm.ascent * draw_sz)?
+    } else {
+        layout_fmin(h_tot, layout_nonneg(h_tot * 0.5 + axis_pt)?)?
+    }
+    let desc: f32 = if vgm.has_exact_extents {
+        layout_nonneg(vgm.descent * draw_sz)?
+    } else {
+        layout_nonneg(h_tot - asc)?
+    }
+    let ic = vgm.italic_correction * draw_sz
+    let att = vgm.accent_attachment * draw_sz
+    if scaled { layout_check_finite(draw_sz)? }
+    layout_emit_glyph_box(mut state, cp, glyph_id, draw_sz, w, asc, desc, ic, att, is_big_op, .Auto, start_item, .Ord)?
+}
+
+priv fn layout_glyph<M: MathMetrics>(
+    codepoint: u32,
+    kind: AtomKind,
+    is_big_op: bool,
+    limits: LimitMode,
+    st: StyleState,
+    sz: f32,
+    start_item: u64,
+    mut state: LayoutState,
+    metrics: M,
+) -> LayoutBox fails { LayoutError } {
+    let gm = MathMetrics.glyph_metrics(metrics, codepoint)
+    layout_validate_glyph_metrics(gm)?
+    if is_big_op && st.is_display() {
+        let target_h = state.constants.display_operator_min_height * sz
+        layout_check_finite(target_h)?
+        let stretched = layout_stretchy_vertical(codepoint, gm.glyph_id, target_h, sz, true, mut state, metrics)?
+        let axis = state.constants.axis_height * sz
+        let shift_y = axis - (stretched.height - stretched.depth) * 0.5
+        layout_translate(mut state, stretched.start_item, stretched.end_item, 0.0, shift_y)?
+        let out_h = layout_nonneg(stretched.height + shift_y)?
+        let out_d = layout_nonneg(stretched.depth - shift_y)?
+        return LayoutBox {
+            width: stretched.width,
+            height: out_h,
+            depth: out_d,
+            italic_correction: stretched.italic_correction,
+            accent_attachment: stretched.accent_attachment,
+            is_single_glyph: true,
+            is_big_op: true,
+            default_limits: limits,
+            start_item: stretched.start_item,
+            end_item: stretched.end_item,
+            kind: .Op,
+        }
+    }
+    let w = layout_nonneg(gm.advance * sz)?
+    let h = layout_nonneg(gm.ascent * sz)?
+    let d = layout_nonneg(gm.descent * sz)?
+    layout_emit_glyph_box(mut state, codepoint, gm.glyph_id, sz, w, h, d, gm.italic_correction * sz, gm.accent_attachment * sz, is_big_op, limits, start_item, kind)?
+}
+
+priv fn layout_check_text_span(text: str, span: TextSpan) -> (u64, u64) fails { LayoutError } {
+    let start = span.start.to_u64()
+    let len = span.len.to_u64()
+    let text_len = text.len()
+    if start > text_len || text_len - start < len {
+        fail LayoutError { kind: .InvalidDocument }
+    }
+    let end = start + len
+    if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+        fail LayoutError { kind: .InvalidDocument }
+    }
+    (start, end)
+}
+
+priv fn layout_text_run<M: MathMetrics>(
+    doc: MathDoc,
+    span: TextSpan,
+    sz: f32,
+    start_item: u64,
+    mut state: LayoutState,
+    metrics: M,
+) -> LayoutBox fails { LayoutError } {
+    let (start, end) = layout_check_text_span(doc.text, span)?
+    let len = end - start
+    let tm = MathMetrics.text_metrics(metrics, doc.text[start..end])
+    layout_validate_text_metrics(tm)?
+    let w = layout_nonneg(tm.width * sz)?
+    let h = layout_nonneg(tm.ascent * sz)?
+    let d = layout_nonneg(tm.descent * sz)?
+    layout_push_item(mut state, PlacedItem.Text {
+        x: 0.0,
+        y: 0.0,
+        size: sz,
+        byte_off: span.start,
+        byte_len: span.len,
+    })?
+    LayoutBox {
+        width: w,
+        height: h,
+        depth: d,
+        accent_attachment: w * 0.5,
+        is_empty: len == 0,
+        start_item,
+        end_item: state.items.len(),
+    }
+}
+
+@derive(Copy, Eq)
+priv enum RowMode {
+    Ordinary
+    Delimited
+}
+
+@derive(Copy, Eq)
+priv enum RowPlacement {
+    Bare
+    Group { kind: AtomKind }
+    AlignedCell
+}
+
+@derive(Copy)
+priv struct MiddleSlot {
+    priv index: u64
+    priv codepoint: u32
+    priv color: Option<Color>
+}
+
+priv struct CollectedRow {
+    priv children: Vec<LayoutRowChild>
+    priv middles: Vec<MiddleSlot>
+    priv max_height: f32
+    priv max_depth: f32
+}
+
+priv fn layout_charge_inline_visit(mut state: LayoutState) fails { LayoutError } {
+    if state.depth >= LAYOUT_MAX_DEPTH || state.visits >= LAYOUT_MAX_VISITS {
+        fail LayoutError { kind: .LimitExceeded }
+    }
+    state.visits += 1
+}
+
+priv fn layout_collect_row<M: MathMetrics>(
+    doc: MathDoc,
+    items: NodeRange,
+    st: StyleState,
+    mode: RowMode,
+    mut state: LayoutState,
+    metrics: M,
+) -> CollectedRow fails { LayoutError } {
+    layout_check_range(doc.children.len(), items)?
+    let r_start = items.start.to_u64()
+    let r_len = items.len.to_u64()
+    // Cap initial capacity so deep or cyclic lists do not reserve full child slices before recursing.
+    let init_cap = if r_len < LAYOUT_INIT_CAP { r_len } else { LAYOUT_INIT_CAP }
+    let children: Vec<LayoutRowChild> = Vec.with_capacity(init_cap)
+    let middles: Vec<MiddleSlot> = []
+    let cur_style = st
+    let saved_color = state.current_color
+    let max_height: f32 = 0.0
+    let max_depth: f32 = 0.0
+    for i in 0..r_len {
+        let child_id = doc.children[r_start + i]
+        let child_node = layout_read_node(doc, child_id)?
+        match child_node {
+            .SetStyle { style } => {
+                layout_charge_inline_visit(mut state)?
+                cur_style = StyleState { style, cramped: false }
+            }
+            .SetColor { color: next_color } => {
+                layout_charge_inline_visit(mut state)?
+                state.current_color = .Some(next_color)
+            }
+            .Middle { codepoint } if mode is .Delimited => {
+                layout_charge_inline_visit(mut state)?
+                if codepoint != 0 && !is_unicode_scalar(codepoint) {
+                    fail LayoutError { kind: .InvalidDocument }
+                }
+                let child_sz = layout_style_size(cur_style.style, state)?
+                middles.push(MiddleSlot { index: children.len(), codepoint, color: state.current_color })
+                children.push(LayoutRowChild {
+                    b: layout_empty_box(state.items.len(), .Ord, false),
+                    kind: .Ord,
+                    font_size: child_sz,
+                    in_script: cur_style.is_script(),
+                })
+            }
+            _ => {
+                let child_sz = layout_style_size(cur_style.style, state)?
+                let cb = layout_node(doc, child_id, cur_style, mut state, metrics)?
+                if !cb.is_space {
+                    max_height = layout_fmax(max_height, cb.height)?
+                    max_depth = layout_fmax(max_depth, cb.depth)?
+                }
+                children.push(LayoutRowChild {
+                    b: cb,
+                    kind: cb.kind,
+                    font_size: child_sz,
+                    in_script: cur_style.is_script(),
+                })
+            }
+        }
+    }
+    state.current_color = saved_color
+    CollectedRow { children, middles, max_height, max_depth }
+}
+
+priv fn layout_list<M: MathMetrics>(
+    doc: MathDoc,
+    items: NodeRange,
+    st: StyleState,
+    placement: RowPlacement,
+    start_item: u64,
+    mut state: LayoutState,
+    metrics: M,
+) -> LayoutBox fails { LayoutError } {
+    let collected = layout_collect_row(doc, items, st, .Ordinary, mut state, metrics)?
+    let children = move collected.children
+    layout_place_row_children(mut children, placement, start_item, mut state)?
+}
+
+priv fn layout_place_row_children(
+    mut children: Vec<LayoutRowChild>,
+    placement: RowPlacement,
+    start_item: u64,
+    mut state: LayoutState,
+) -> LayoutBox fails { LayoutError } {
+    let is_group = placement is .Group { .. }
+    let group_kind = match placement {
+        .Group { kind } => kind
+        .Bare | .AlignedCell => AtomKind.Ord
+    }
+    let leading_ord = placement is .AlignedCell
+    layout_demote_bins(mut children, leading_ord)
+
+    let cursor_x: f32 = 0.0
+    let max_h: f32 = 0.0
+    let max_d: f32 = 0.0
+    let has_prev = leading_ord
+    let prev_kind = AtomKind.Ord
+    let atom_count: u64 = 0
+    let all_empty = true
+    let single_b = layout_empty_box(start_item, .Ord, false)
+    let n_children = children.len()
+    let next_ns: u64 = 0
+
+    for i in 0..n_children {
+        let ch_b = children[i].b
+        let ch_kind = children[i].kind
+        let ch_sz = children[i].font_size
+        let ch_in_script = children[i].in_script
+        if ch_b.is_space {
+            cursor_x = cursor_x + ch_b.width
+            layout_check_finite(cursor_x)?
+            continue
+        }
+        if has_prev {
+            let gap_mu = tex_space_mu(prev_kind, ch_kind, ch_in_script)
+            let gap_pt = gap_mu * (ch_sz / 18.0)
+            cursor_x = cursor_x + gap_pt
+            layout_check_finite(cursor_x)?
+        }
+        layout_translate(mut state, ch_b.start_item, ch_b.end_item, cursor_x, 0.0)?
+        cursor_x = cursor_x + ch_b.width
+        layout_check_finite(cursor_x)?
+        // OpenType MATH / Appendix G Rule 17: add italic correction for unscripted glyphs
+        // that are big operators, last in the row, or followed by a non-slanted atom.
+        if ch_b.is_single_glyph && ch_b.italic_correction > 0.0 {
+            let add_ic: bool = if ch_b.is_big_op {
+                true
+            } else {
+                if next_ns <= i {
+                    next_ns = i + 1
+                    while next_ns < n_children && children[next_ns].b.is_space {
+                        next_ns += 1
+                    }
+                }
+                if next_ns < n_children {
+                    let nb = children[next_ns].b
+                    !(nb.is_single_glyph && !nb.is_big_op && nb.italic_correction > 0.0)
+                } else {
+                    true
+                }
+            }
+            if add_ic {
+                cursor_x = cursor_x + ch_b.italic_correction
+                layout_check_finite(cursor_x)?
+            }
+        }
+        max_h = layout_fmax(max_h, ch_b.height)?
+        max_d = layout_fmax(max_d, ch_b.depth)?
+        prev_kind = ch_kind
+        has_prev = true
+        if !ch_b.is_empty || ch_b.start_item != ch_b.end_item || ch_b.width != 0.0 || ch_b.height != 0.0 || ch_b.depth != 0.0 {
+            all_empty = false
+        }
+        if atom_count == 0 {
+            single_b = LayoutBox { kind: ch_kind, ..ch_b }
+        }
+        atom_count += 1
+    }
+
+    let width = layout_nonneg(cursor_x)?
+    let only_one = children.len() == 1 && atom_count == 1
+    let acc_att = if only_one { single_b.accent_attachment } else { width * 0.5 }
+    let out_kind = if is_group {
+        group_kind
+    } else if only_one {
+        single_b.kind
+    } else {
+        AtomKind.Ord
+    }
+    let transparent = !is_group && only_one
+    let out_ic: f32 = if transparent && !(single_b.is_single_glyph && single_b.italic_correction > 0.0) { single_b.italic_correction } else { 0.0 }
+    LayoutBox {
+        width,
+        height: max_h,
+        depth: max_d,
+        italic_correction: out_ic,
+        accent_attachment: acc_att,
+        is_single_glyph: if transparent { single_b.is_single_glyph } else { false },
+        is_big_op: if transparent { single_b.is_big_op } else { false },
+        is_empty: all_empty,
+        default_limits: if transparent { single_b.default_limits } else { LimitMode.Auto },
+        start_item,
+        end_item: state.items.len(),
+        kind: out_kind,
+    }
+}
+
+/// Applies TeXbook Appendix G Rules 5 and 6 (`Bin` -> `Ord` demotion), skipping explicit spaces.
+priv fn layout_demote_bins(mut children: Vec<LayoutRowChild>, leading_ord: bool) {
+    let has_prev = leading_ord
+    let prev_kind = AtomKind.Ord
+    for item in mut children {
+        let ch = item
+        if ch.b.is_space { continue }
+        if (ch.kind is .Bin) && (!has_prev || (prev_kind is .Bin | .Op | .Rel | .Open | .Punct)) {
+            item = LayoutRowChild { kind: .Ord, ..ch }
+            prev_kind = .Ord
+        } else {
+            prev_kind = ch.kind
+        }
+        has_prev = true
+    }
+
+    let has_next = false
+    let next_kind = AtomKind.Ord
+    let rem: u64 = children.len()
+    while rem > 0 {
+        let idx = rem - 1
+        rem = idx
+        let ch = children[idx]
+        if ch.b.is_space { continue }
+        if (ch.kind is .Bin) && (!has_next || (next_kind is .Rel | .Close | .Punct)) {
+            children[idx] = LayoutRowChild { kind: .Ord, ..ch }
+            next_kind = .Ord
+        } else {
+            next_kind = ch.kind
+        }
+        has_next = true
+    }
+}

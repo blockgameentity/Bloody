@@ -1,0 +1,2784 @@
+/// Toolchain installation, listing, default switching, and manifest pinning (`blood toolchain`).
+///
+/// Layout under `~/.blood` (POSIX) or `%LOCALAPPDATA%/Blood` (Windows):
+///   default -> toolchains/v<ver>
+///   bin/blood -> ../default/blood
+///   bin/blood-dev -> ../default/blood-dev
+///   toolchains/v<ver>/{blood, blood-dev, std-store/, ...}
+///
+/// Downloads use `curl` first with `gh release download` fallback (matching `.github/release/seed.sh`
+/// so unaudited `pkg/tls` stays out of `tools/bootstrap-members.txt`). Archives are verified against
+/// `SHA256SUMS.txt` fail-closed via `std.crypto.sha256` before unpacking into a same-volume staging
+/// directory and atomically renaming into `toolchains/v<ver>`. Never modifies `~/.local/bin/blood`.
+namespace blood.drive_core;
+
+pub const TOOLCHAIN_DEFAULT_REPO: str = "anomalyco/blood"
+pub const TOOLCHAIN_REPO_ENV: str = "BLOOD_TOOLCHAIN_REPO"
+pub const TOOLCHAIN_RELEASE_REPO_ALIAS_ENV: str = "BLOOD_RELEASE_REPO"
+pub const TOOLCHAIN_AUTO_ENV: str = "BLOOD_TOOLCHAIN_AUTO"
+pub const TOOLCHAIN_OFFLINE_ENV: str = "BLOOD_OFFLINE"
+
+/// One installed toolchain version discovered under `<tc_root>/toolchains/`.
+@derive(std.Eq, std.Show)
+pub struct ToolchainEntry {
+    version: str
+    is_default: bool
+    is_active: bool
+}
+
+/// Whether `repo` is a valid GitHub `owner/name` slug (no scheme, query, whitespace, or `..`).
+pub fn toolchain_repo_slug_ok(repo: str) -> bool {
+    if repo == "" || repo.len() > 200u64 || repo.contains("..") { return false }
+    let slashes: u64 = 0u64
+    let owner_len: u64 = 0u64
+    let name_len: u64 = 0u64
+    for i in 0..repo.len() {
+        let b = repo.byte(i)
+        if b == '/' {
+            slashes += 1u64
+            continue
+        }
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+        if slashes == 0u64 { owner_len += 1u64 } else { name_len += 1u64 }
+    }
+    slashes == 1u64 && owner_len > 0u64 && name_len > 0u64
+}
+
+priv fn tc_check_repo_slug(repo: str) -> Result<(), str> {
+    if !toolchain_repo_slug_ok(repo) {
+        return Result.Err("invalid toolchain release repository '$repo': expected 'owner/repo'")
+    }
+    Result.Ok(())
+}
+
+/// GitHub `owner/repo` slug used to fetch compiler release archives.
+/// Precedence: `BLOOD_TOOLCHAIN_REPO` > `BLOOD_RELEASE_REPO` > `anomalyco/blood`.
+pub fn toolchain_release_repo() -> Result<str, str> needs { std.os.Libc } {
+    let primary = env_text(TOOLCHAIN_REPO_ENV).trim()
+    let raw = if primary != "" {
+        primary
+    } else {
+        let alias = env_text(TOOLCHAIN_RELEASE_REPO_ALIAS_ENV).trim()
+        if alias != "" { alias } else { TOOLCHAIN_DEFAULT_REPO }
+    }
+    tc_check_repo_slug(raw)?
+    Result.Ok(raw.clone())
+}
+
+/// Release-archive platform suffix for the physical host (`macos-arm64`, `linux-x86_64`, or
+/// `linux-arm64`).
+/// Ignores `BLOOD_NATIVE_TARGET` cross-compilation overrides. Windows archives carry binary
+/// `.blood-proof-mtimes` metadata restored by `tools/install/install.ps1`, so Windows returns an explicit
+/// error pointing there rather than extracting without proof timestamps.
+pub fn toolchain_host_platform() -> Result<str, str> {
+    let os = std.os.target()
+    let cpu = if os is .Windows { Option.Some(windows_host_cpu()) } else { std.os.host_arch_raw() }
+    toolchain_host_platform_for(os, cpu)
+}
+
+priv fn toolchain_host_platform_for(os: std.os.Os, cpu: Option<std.os.CpuArch>) -> Result<str, str> {
+    match (os, cpu) {
+        (.MacOs, .Some(.Aarch64)) => Result.Ok("macos-arm64")
+        (.Linux, .Some(.X86_64)) => Result.Ok("linux-x86_64")
+        (.Linux, .Some(.Aarch64)) => Result.Ok("linux-arm64")
+        (.Windows, _) => Result.Err("automatic install is not yet supported on Windows; use tools/install/install.ps1 with -InstallRoot to preserve .blood-proof-mtimes")
+        _ => Result.Err("no prebuilt Blood toolchain archive for this host platform")
+    }
+}
+
+/// Manual PowerShell command that installs `ver` into the Windows toolchain slot.
+priv fn tc_win_install_command(ver: str) -> str {
+    let slot = "$$env:LOCALAPPDATA\\Blood\\toolchains\\v$ver"
+    "tools/install/install.ps1 -InstallRoot \"$slot\" -Version $ver -NoPathUpdate"
+}
+
+/// Release asset filename for version `ver` (`X.Y.Z`) and `platform`.
+pub fn toolchain_archive_name(ver: str, platform: str) -> str {
+    if platform.starts_with("windows-") {
+        "blood-$ver-$platform.zip"
+    } else {
+        "blood-$ver-$platform.tar.gz"
+    }
+}
+
+priv fn tc_is_hex64(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0..64u64 {
+        if !std.text.is_ascii_hexdigit(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// Extract the unique lowercase 64-hex SHA-256 digest for `archive` from `SHA256SUMS.txt`.
+/// Accepts `<hex>  <name>` and `<hex> *<name>` (ignoring leading `./`, blank lines, and CR).
+/// Fails closed if `archive` is missing, malformed, or listed with conflicting digests.
+pub fn toolchain_parse_sha256sums(text: str, archive: str) -> Result<str, str> {
+    if archive == "" { return Result.Err("archive name must not be empty") }
+    let found: Option<str> = Option.None
+    for raw_line in text.split("\n") {
+        let line = raw_line.trim()
+        if line == "" { continue }
+        if line.len() < 67u64 {
+            return Result.Err("malformed SHA256SUMS.txt line")
+        }
+        let sep0 = line.byte(64u64)
+        let sep1 = line.byte(65u64)
+        if sep0 != ' ' || (sep1 != ' ' && sep1 != '*') {
+            return Result.Err("malformed SHA256SUMS.txt line")
+        }
+        let digest = line[0u64..64u64]
+        if !tc_is_hex64(digest) {
+            return Result.Err("malformed SHA256SUMS.txt line")
+        }
+        let name = line[66u64..line.len()]
+        if name.starts_with("./") { name = name[2u64..name.len()] }
+        if name != archive { continue }
+        let lower = std.text.lower(digest)
+        match found {
+            Option.None => { found = Option.Some(lower) }
+            Option.Some(prev) => if prev != lower {
+                return Result.Err("conflicting SHA-256 entries for '$archive' in SHA256SUMS.txt")
+            }
+        }
+    }
+    match found {
+        Option.Some(d) => Result.Ok(d)
+        Option.None => Result.Err("SHA256SUMS.txt has no entry for '$archive'")
+    }
+}
+
+priv const TC_ARCHIVE_MAX_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+priv const TC_SHA256SUMS_MAX_BYTES: u64 = 1_048_576u64
+priv const TC_ARCHIVE_CHUNK_BYTES: u64 = 65_536u64
+priv const TC_ARCHIVE_SHA_FILE: str = ".archive-sha256"
+priv const TC_SOURCE_REPO_FILE: str = ".source-repo"
+
+priv fn tc_run_exit_code(argv: Vec<str>) -> Option<u32> needs { std.os.Libc } {
+    provide { std.sys.SystemProcess } {
+        let cmd = std.sys.argv_command(argv)
+        try {
+            let out = std.sys.Process.run_status(cmd)?
+            Option.Some(exit_code(out.status))
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+    }
+}
+
+priv fn tc_run_ok(argv: Vec<str>) -> bool needs { std.os.Libc } {
+    match tc_run_exit_code(argv) {
+        Option.Some(code) => code == 0u32,
+        Option.None => false
+    }
+}
+
+priv fn tc_chmod_u_rwx(path: str) needs { std.os.Libc } {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    // "--" ends option parsing before the mode and path so a leading "-" is never an option;
+    // both GNU chmod and macOS BSD chmod accept it in this position.
+    let _ = tc_run_ok(["chmod", "-R", "--", "u+rwX", path.clone()])
+}
+
+priv fn tc_rm_tree_best_effort(path: str) needs { std.os.Libc } {
+    if tc_is_symlink(path) {
+        let _ = provide { std.sys.SystemFs } { (try std.sys.Fs.remove(path)).ok() }
+        return
+    }
+    tc_chmod_u_rwx(path)
+    let _ = provide { std.sys.SystemFs } { (try std.sys.Fs.remove_tree(path)).ok() }
+}
+
+/// Remove an entry bundled inside a staged archive, failing closed when it persists.
+priv fn tc_remove_bundled_entry(path: str) -> Result<(), str> needs { std.os.Libc } {
+    if tc_lstat_checked(path)? is Option.Some(_) {
+        tc_rm_tree_best_effort(path)
+        if tc_lstat_checked(path)? is Option.Some(_) {
+            return Result.Err("failed to remove bundled '$path'")
+        }
+    }
+    Result.Ok(())
+}
+
+/// Common security flags for every toolchain `curl` invocation. `"-q"` MUST stay first so
+/// `curl` ignores user `.curlrc` / `CURL_HOME/.curlrc` files.
+priv fn tc_curl_base_args(allow_http: bool) -> Vec<str> {
+    let args: Vec<str> = ["-q", "--proto", if allow_http { "=http,https" } else { "=https" }]
+    if allow_http {
+        args.push("--proto-redir")
+        args.push("=https")
+    }
+    args.push("--tlsv1.2")
+    args.push("--max-redirs")
+    args.push("5")
+    args
+}
+
+priv enum TcGhStream {
+    Done,
+    Oversized,
+    Failed,
+}
+
+priv fn tc_download_gh_fail(repo: str, tag: str, filename: str) -> str {
+    "could not download '$filename' from release $tag of $repo (tried curl and gh release download)"
+}
+
+priv fn tc_download_curl_fail(repo: str, tag: str, filename: str) -> str {
+    "failed to download '$filename' from release $tag of $repo via curl"
+}
+
+priv fn tc_download_size_fail(repo: str, tag: str, filename: str, max_bytes: u64) -> str {
+    "'$filename' from release $tag of $repo exceeds maximum allowed size ($max_bytes bytes)"
+}
+
+/// Streams the child's stdout into `dest_fd` in bounded chunks, stopping on the first read that
+/// would exceed `max_bytes`. The caller consumes `rc` (abort on Oversized/Failed, close on Done).
+priv fn tc_gh_stream_to_file(mut rc: std.sys.ReadPipeChild, dest_fd: std.os.Fd, max_bytes: u64) -> TcGhStream needs { std.os.Libc, std.sys.Process } {
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(TC_ARCHIVE_CHUNK_BYTES)
+    let total: u64 = 0u64
+    let outcome: TcGhStream = TcGhStream.Done
+    loop {
+        chunk.clear()
+        let read_res: Result<u64, std.sys.IoError> = try std.sys.ReadPipeChild.read_some(mut rc, mut chunk)
+        let n: u64 = match read_res {
+            Result.Ok(n) => n,
+            Result.Err(_) => {
+                outcome = TcGhStream.Failed
+                break
+            }
+        }
+        if n == 0u64 { break }
+        if n > max_bytes || total > max_bytes - n {
+            outcome = TcGhStream.Oversized
+            break
+        }
+        let write_res: Result<(), std.os.Errno> = try std.os.write_all(dest_fd, chunk.view_of())
+        match write_res {
+            Result.Ok(()) => {}
+            Result.Err(_) => {
+                outcome = TcGhStream.Failed
+                break
+            }
+        }
+        total += n
+    }
+    outcome
+}
+
+/// Fallback download through `gh release download --output -`, streaming stdout into `dest`
+/// with a hard `max_bytes` cap so a missing Content-Length cannot bypass the size limit.
+priv fn tc_download_gh_bounded(repo: str, tag: str, filename: str, dest: str, max_bytes: u64) -> Result<str, str> needs { std.os.Libc } {
+    let raw_args: [str; 10] = ["gh", "release", "download", tag.clone(), "-R", repo.clone(), "-p", filename.clone(), "--output", "-"]
+    let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(10u64)
+    for a in move raw_args { argv.push(std.text.into_bytes(move a)) }
+    provide { std.sys.SystemProcess } {
+        let dest_fd: std.os.Fd = try {
+            std.os.open(dest, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow(), 0o600u32)?
+        } catch {
+            std.os.Errno { .. } => {
+                return Result.Err(tc_download_gh_fail(repo, tag, filename))
+            }
+        }
+        let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Inherit,
+            stderr: std.sys.Stream.Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let rc: std.sys.ReadPipeChild = try {
+            std.sys.spawn_stdout_raw(std.sys.RawCommand.new(move argv), opts)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.os.close_quiet(move dest_fd)
+                std.os.unlink_quiet(dest)
+                return Result.Err(tc_download_gh_fail(repo, tag, filename))
+            }
+        }
+        let stream: TcGhStream = tc_gh_stream_to_file(mut rc, dest_fd, max_bytes)
+        match stream {
+            TcGhStream.Oversized => {
+                std.sys.ReadPipeChild.abort(move rc)
+                std.os.close_quiet(move dest_fd)
+                std.os.unlink_quiet(dest)
+                return Result.Err(tc_download_size_fail(repo, tag, filename, max_bytes))
+            }
+            TcGhStream.Failed => {
+                std.sys.ReadPipeChild.abort(move rc)
+                std.os.close_quiet(move dest_fd)
+                std.os.unlink_quiet(dest)
+                return Result.Err(tc_download_gh_fail(repo, tag, filename))
+            }
+            TcGhStream.Done => {}
+        }
+        let close_res: Result<std.sys.Exit, std.sys.IoError> = try std.sys.ReadPipeChild.close(move rc)
+        let exit_ok: bool = match close_res {
+            Result.Ok(exit) => exit_code(exit) == 0u32,
+            Result.Err(_) => false,
+        }
+        if !exit_ok {
+            std.os.close_quiet(move dest_fd)
+            std.os.unlink_quiet(dest)
+            return Result.Err(tc_download_gh_fail(repo, tag, filename))
+        }
+        let st_res: Result<std.sys.Stat, std.os.Errno> = try {
+            let cst = dest_fd.borrow().fstat()?
+            Result.Ok(std.sys.stat_meta(cst))
+        } catch {
+            std.os.Errno { code } => Result.Err(std.os.Errno { code })
+        }
+        let st = match st_res {
+            Result.Ok(st) => st,
+            Result.Err(_) => {
+                std.os.close_quiet(move dest_fd)
+                std.os.unlink_quiet(dest)
+                return Result.Err(tc_download_gh_fail(repo, tag, filename))
+            }
+        }
+        if !(st.kind is std.sys.FileKind.File) {
+            std.os.close_quiet(move dest_fd)
+            std.os.unlink_quiet(dest)
+            return Result.Err(tc_download_gh_fail(repo, tag, filename))
+        }
+        if st.len > max_bytes {
+            std.os.close_quiet(move dest_fd)
+            std.os.unlink_quiet(dest)
+            return Result.Err(tc_download_size_fail(repo, tag, filename, max_bytes))
+        }
+        try {
+            std.os.close(move dest_fd)?
+        } catch {
+            std.os.Errno { .. } => {
+                std.os.unlink_quiet(dest)
+                return Result.Err(tc_download_gh_fail(repo, tag, filename))
+            }
+        }
+        Result.Ok("gh release download $tag -R $repo")
+    }
+}
+
+priv fn tc_download_file(repo: str, tag: str, filename: str, dest_dir: str, max_bytes: u64) -> Result<str, str> needs { std.os.Libc } {
+    let dest = join_root_rel(dest_dir, filename)
+    let url = "https://github.com/$repo/releases/download/$tag/$filename"
+    let argv: Vec<str> = ["curl"]
+    let base = tc_curl_base_args(false)
+    for a in base { argv.push(a.clone()) }
+    argv.push("-fsSL")
+    argv.push("--connect-timeout")
+    argv.push("30")
+    argv.push("--max-time")
+    argv.push("600")
+    argv.push("--max-filesize")
+    argv.push("$max_bytes")
+    argv.push("--retry")
+    argv.push("3")
+    argv.push("--retry-delay")
+    argv.push("2")
+    argv.push("-o")
+    argv.push(dest.clone())
+    argv.push("--")
+    argv.push(url.clone())
+    let curl_code = tc_run_exit_code(argv)
+    if curl_code is Option.Some(0u32) {
+        match tc_lstat_opt(dest) {
+            Option.Some(st) => {
+                if !(st.kind is std.sys.FileKind.File) {
+                    let _ = provide { std.sys.SystemFs } { (try std.sys.Fs.remove(dest)).ok() }
+                    return Result.Err(tc_download_curl_fail(repo, tag, filename))
+                }
+                if st.len > max_bytes {
+                    let _ = provide { std.sys.SystemFs } { (try std.sys.Fs.remove(dest)).ok() }
+                    return Result.Err(tc_download_size_fail(repo, tag, filename, max_bytes))
+                }
+            }
+            Option.None => {
+                return Result.Err(tc_download_curl_fail(repo, tag, filename))
+            }
+        }
+        return Result.Ok(url)
+    }
+    let _ = provide { std.sys.SystemFs } { (try std.sys.Fs.remove(dest)).ok() }
+    if curl_code is Option.Some(63u32) {
+        return Result.Err(tc_download_size_fail(repo, tag, filename, max_bytes))
+    }
+    tc_download_gh_bounded(repo, tag, filename, dest, max_bytes)
+}
+
+priv fn tc_lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.os.Libc } {
+    provide { std.sys.SystemFs } { (try std.sys.Fs.lstat(path)).ok() }
+}
+
+priv fn tc_is_symlink(path: str) -> bool needs { std.os.Libc } {
+    match tc_lstat_opt(path) {
+        Option.Some(st) => st.kind is std.sys.FileKind.Symlink
+        Option.None => false
+    }
+}
+
+priv fn tc_is_dir_nofollow(path: str) -> bool needs { std.os.Libc } {
+    match tc_lstat_opt(path) {
+        Option.Some(st) => st.kind is std.sys.FileKind.Dir
+        Option.None => false
+    }
+}
+
+priv fn tc_is_regular_file_nofollow(path: str) -> bool needs { std.os.Libc } {
+    match tc_lstat_opt(path) {
+        Option.Some(st) => st.kind is std.sys.FileKind.File
+        Option.None => false
+    }
+}
+
+priv fn tc_is_regular_exec(path: str) -> bool needs { std.os.Libc } {
+    let Option.Some(st) = tc_lstat_opt(path) else { return false }
+    st.kind is std.sys.FileKind.File && st.len > 0u64 && (st.mode & 73u16) != 0u16
+}
+
+/// Normalize and validate a toolchain root path for `style` before filesystem checks: parse it
+/// first so bare roots and `..` segments are rejected, then strip repeated trailing separators
+/// and trailing `/.` segments (keeping `\` literal on POSIX and `/` literal on strict verbatim
+/// Windows paths) in one index walk. A bare root prefix with no path segments is rejected.
+priv fn tc_normalize_root_path_for(style: PathStyle, raw: str) -> Result<str, str> {
+    if raw == "" {
+        return Result.Err("toolchain root path must not be empty")
+    }
+    let parts = tc_parse_host_path_for(style, raw, "toolchain root")?
+    if parts.root_prefix != "" && parts.segments.len() == 0u64 {
+        return Result.Err("toolchain root path must not be the filesystem root")
+    }
+    let is_win: bool = style is PathStyle.Windows
+    let split_slash: bool = !is_win || !parts.is_verbatim
+    let split_bs: bool = is_win
+    let end: u64 = raw.len()
+    let min_len: u64 = parts.root_prefix.len()
+    loop {
+        if end > min_len {
+            let last = raw.byte(end - 1u64)
+            if (split_slash && last == '/') || (split_bs && last == '\\') {
+                end -= 1u64
+                continue
+            }
+            if end >= min_len + 2u64 && last == '.' {
+                let prev = raw.byte(end - 2u64)
+                if (split_slash && prev == '/') || (split_bs && prev == '\\') {
+                    end -= 2u64
+                    continue
+                }
+            }
+        }
+        break
+    }
+    Result.Ok(if end == raw.len() { raw.clone() } else { raw[0u64..end].clone() })
+}
+
+/// Normalize and validate a toolchain root path for the running host's path style.
+priv fn tc_normalize_root_path(raw: str) -> Result<str, str> {
+    tc_normalize_root_path_for(host_path_style(), raw)
+}
+
+/// Toolchain directory child joins for an explicit style, routing every root child through
+/// join_root_rel_for so Windows strict verbatim roots keep backslash joins while POSIX and
+/// ordinary Windows roots match toolchain_bin_path.
+priv fn tc_toolchains_dir_for(style: PathStyle, root: str) -> str {
+    join_root_rel_for(root, "toolchains", style)
+}
+
+priv fn tc_version_dir_for(style: PathStyle, root: str, ver: str) -> str {
+    join_root_rel_for(tc_toolchains_dir_for(style, root), "v$ver", style)
+}
+
+priv fn tc_bin_dir_for(style: PathStyle, root: str) -> str {
+    join_root_rel_for(root, "bin", style)
+}
+
+priv fn tc_check_root_not_symlink(clean: str) -> Result<(), str> needs { std.os.Libc } {
+    let root = tc_normalize_root_path(clean)?
+    if tc_is_symlink(root) {
+        return Result.Err("toolchain root '$root' must be a directory, not a symlink")
+    }
+    let tc_dir = tc_toolchains_dir_for(host_path_style(), root)
+    if tc_is_symlink(tc_dir) {
+        return Result.Err("toolchain directory '$tc_dir' must be a directory, not a symlink")
+    }
+    Result.Ok(())
+}
+
+/// Verify with no-follow `lstat` that a real directory stands at `path` without creating it.
+/// Refuses missing entries, symlinks, and non-directory entries with a message naming `label`
+/// and `path` (the fail-closed check for freshly created `0700` temp dirs).
+priv fn tc_require_real_dir(path: str, label: str) -> Result<(), str> needs { std.os.Libc } {
+    let st = try {
+        provide { std.sys.SystemFs } { std.sys.Fs.lstat(path)? }
+    } catch {
+        std.sys.IoError { kind, .. } => return Result.Err("failed to inspect '$path': $kind")
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        if st.kind is std.sys.FileKind.Symlink {
+            return Result.Err("$label '$path' must be a directory, not a symlink")
+        }
+        return Result.Err("$label '$path' must be a directory (${st.kind})")
+    }
+    Result.Ok(())
+}
+
+/// Open or create one component `seg` under `dir` without following a symlink, returning the
+/// opened child descriptor and closing `dir`. A missing component is created and verified as a
+/// real directory via no-follow `fstatat` before descending; symlinks and non-directories fail.
+priv fn tc_walk_dir_one(move dir: std.os.DirFd, seg: str, child_path: str, label: str) -> Result<std.os.DirFd, str> needs { std.os.Libc } {
+    let opened: Result<std.os.DirFd, std.os.Errno> = try {
+        Result.Ok(dir.open_dir_at_nofollow(seg)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(std.os.Errno { code })
+    }
+    match opened {
+        Result.Ok(child) => {
+            std.os.DirFd.close_quiet(move dir)
+            Result.Ok(child)
+        }
+        Result.Err(open_err) => {
+            if open_err.code != std.os.ENOENT {
+                let stat_res: Result<std.sys.CStat, std.os.Errno> = try {
+                    Result.Ok(dir.fstatat(seg, std.os.AT_SYMLINK_NOFOLLOW)?)
+                } catch {
+                    std.os.Errno { code } => Result.Err(std.os.Errno { code })
+                }
+                std.os.DirFd.close_quiet(move dir)
+                match stat_res {
+                    Result.Ok(st) => {
+                        let kind = std.sys.stat_meta(st).kind
+                        if kind is std.sys.FileKind.Symlink {
+                            Result.Err("$label '$child_path' must be a directory, not a symlink")
+                        } else if kind is std.sys.FileKind.Dir {
+                            Result.Err("failed to open '$child_path': errno ${open_err.code}")
+                        } else {
+                            Result.Err("$label '$child_path' must be a directory (${kind})")
+                        }
+                    }
+                    Result.Err(_) => Result.Err("failed to open '$child_path': errno ${open_err.code}")
+                }
+            } else {
+                let made: Result<(), str> = try {
+                    let _ = dir.mkdir_at_bytes(seg, 493u32)?
+                    Result.Ok(())
+                } catch {
+                    std.os.Errno { code } => if code == std.os.EEXIST {
+                        Result.Ok(())
+                    } else {
+                        Result.Err("failed to create '$child_path': errno $code")
+                    }
+                }
+                match made {
+                    Result.Err(msg) => {
+                        std.os.DirFd.close_quiet(move dir)
+                        Result.Err(msg)
+                    }
+                    Result.Ok(_) => {
+                        let stat_res: Result<std.sys.CStat, std.os.Errno> = try {
+                            Result.Ok(dir.fstatat(seg, std.os.AT_SYMLINK_NOFOLLOW)?)
+                        } catch {
+                            std.os.Errno { code } => Result.Err(std.os.Errno { code })
+                        }
+                        match stat_res {
+                            Result.Err(stat_err) => {
+                                std.os.DirFd.close_quiet(move dir)
+                                Result.Err("failed to inspect '$child_path': errno ${stat_err.code}")
+                            }
+                            Result.Ok(st) => {
+                                let kind = std.sys.stat_meta(st).kind
+                                if !(kind is std.sys.FileKind.Dir) {
+                                    std.os.DirFd.close_quiet(move dir)
+                                    if kind is std.sys.FileKind.Symlink {
+                                        return Result.Err("$label '$child_path' must be a directory, not a symlink")
+                                    }
+                                    return Result.Err("$label '$child_path' must be a directory (${kind})")
+                                }
+                                let reopened: Result<std.os.DirFd, std.os.Errno> = try {
+                                    Result.Ok(dir.open_dir_at_nofollow(seg)?)
+                                } catch {
+                                    std.os.Errno { code } => Result.Err(std.os.Errno { code })
+                                }
+                                std.os.DirFd.close_quiet(move dir)
+                                match reopened {
+                                    Result.Ok(child) => Result.Ok(child)
+                                    Result.Err(open_err2) => Result.Err("failed to open '$child_path': errno ${open_err2.code}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Parsed, normalized host path for [[tc_ensure_real_dir]]: `root_prefix` is `/`, a Windows
+/// drive/UNC/rooted/verbatim prefix, or empty for relative paths; `segments` holds only real
+/// names with empty and `.` components dropped and any `..` rejected; `is_drive_rel` marks a
+/// Windows `C:foo` drive-relative path whose segments join without a separator after `:`.
+priv struct TcHostPath {
+    root_prefix: str
+    segments: Vec<str>
+    is_drive_rel: bool
+    is_verbatim: bool
+}
+
+/// Split `rest` by the selected separators, dropping empty and `.` segments and rejecting any
+/// `..` segment so symlink and creation checks run on one canonical component list.
+priv fn tc_split_host_segments(
+    rest: str,
+    split_slash: bool,
+    split_backslash: bool,
+    path: str,
+    label: str,
+) -> Result<Vec<str>, str> {
+    let segments: Vec<str> = []
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i <= rest.len() {
+        let at_end = i == rest.len()
+        let is_sep = !at_end
+            && ((split_slash && rest.byte(i) == '/') || (split_backslash && rest.byte(i) == '\\'))
+        if at_end || is_sep {
+            if i > seg_start {
+                let seg = rest[seg_start..i]
+                if seg == ".." { return Result.Err("$label '$path' must not contain '..'") }
+                if seg != "." { segments.push(seg.clone()) }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    Result.Ok(segments)
+}
+
+/// Normalize and validate `path` for `style` without touching the filesystem. Recognizes
+/// every Windows volume/UNC/verbatim/device prefix via `std.path.parse_win_prefix`, rejects bare
+/// double-separator roots, drops empty and `.` segments, and keeps `/` literal in verbatim
+/// paths while preserving literal trailing separators on roots and verbatim segments.
+priv fn tc_parse_host_path_for(style: PathStyle, path: str, label: str) -> Result<TcHostPath, str> {
+    if style is PathStyle.Windows && path.len() == 2u64
+        && (path.byte(0u64) == '/' || path.byte(0u64) == '\\')
+        && (path.byte(1u64) == '/' || path.byte(1u64) == '\\') {
+        return Result.Err("$label '$path' is not a valid Windows root")
+    }
+    if path == "" {
+        return Result.Err("$label path must not be empty")
+    }
+    let root_prefix: str = ""
+    let rest: str = path.clone()
+    let is_drive_rel: bool = false
+    let is_verbatim: bool = false
+    let split_slash: bool = true
+    let split_backslash: bool = false
+    if style is PathStyle.Posix {
+        if path.starts_with("/") {
+            root_prefix = "/"
+            rest = path[1u64..path.len()].clone()
+        }
+    } else {
+        let pfx = std.path.parse_win_prefix(path)
+        match pfx.kind {
+            std.path.WinPrefixKind.Relative => {}
+            std.path.WinPrefixKind.Rooted
+            | std.path.WinPrefixKind.DriveAbs
+            | std.path.WinPrefixKind.Unc
+            | std.path.WinPrefixKind.Device => {
+                root_prefix = path[0u64..pfx.root_end].clone()
+                rest = path[pfx.root_end..path.len()].clone()
+            }
+            std.path.WinPrefixKind.DriveRel => {
+                root_prefix = path[0u64..pfx.prefix_end].clone()
+                rest = path[pfx.root_end..path.len()].clone()
+                is_drive_rel = true
+            }
+            std.path.WinPrefixKind.Verbatim
+            | std.path.WinPrefixKind.VerbatimDrive
+            | std.path.WinPrefixKind.VerbatimUnc => {
+                root_prefix = path[0u64..pfx.root_end].clone()
+                rest = path[pfx.root_end..path.len()].clone()
+                is_verbatim = true
+            }
+        }
+        split_backslash = true
+        split_slash = !is_verbatim
+    }
+    let segments = tc_split_host_segments(rest, split_slash, split_backslash, path, label)?
+    Result.Ok(TcHostPath { root_prefix: root_prefix, segments: segments, is_drive_rel: is_drive_rel, is_verbatim: is_verbatim })
+}
+
+/// Rebuild the normalized path prefix for the first `count` segments: no trailing separator
+/// except a bare root (`/` or `C:\`), `C:.` when a drive-relative prefix has no segments, and
+/// `.` when a relative prefix has no segments. A verbatim Windows root treats only `\` as an
+/// existing trailing separator before the first segment; later segments always insert `sep`.
+priv fn tc_join_prefix_for(style: PathStyle, root_prefix: str, is_drive_rel: bool, is_verbatim: bool, segments: [str], count: u64) -> str {
+    if is_drive_rel {
+        if count == 0u64 { return "$root_prefix." }
+        let out = root_prefix.clone()
+        for i in 0..count {
+            let seg = segments[i]
+            if i == 0u64 { out = "$out$seg" } else { out = "$out\\$seg" }
+        }
+        return out
+    }
+    if count == 0u64 {
+        if root_prefix == "" { return "." }
+        return root_prefix.clone()
+    }
+    let is_windows: bool = style is PathStyle.Windows
+    let sep = if is_windows { "\\" } else { "/" }
+    let out: str = root_prefix.clone()
+    for i in 0..count {
+        let seg = segments[i]
+        if out == "" {
+            out = seg.clone()
+        } else if i == 0u64 {
+            let last = out.byte(out.len() - 1u64)
+            let ends_sep = if is_windows {
+                if is_verbatim { last == '\\' } else { last == '/' || last == '\\' }
+            } else {
+                last == '/'
+            }
+            if ends_sep {
+                out = "$out$seg"
+            } else {
+                out = "$out$sep$seg"
+            }
+        } else {
+            out = "$out$sep$seg"
+        }
+    }
+    if out == "" { "." } else { out }
+}
+
+/// No-follow `lstat` that distinguishes a missing entry (`Ok(None)`) from other I/O failures
+/// such as `ENOTDIR`, which fail instead of being mistaken for a missing component.
+priv fn tc_lstat_checked(path: str) -> Result<Option<std.sys.Stat>, str> needs { std.os.Libc } {
+    let st = try {
+        provide { std.sys.SystemFs } { std.sys.Fs.lstat(path)? }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                return Result.Ok(Option.None)
+            }
+            return Result.Err("failed to inspect '$path': $kind")
+        }
+    }
+    Result.Ok(Option.Some(st))
+}
+
+/// Find the deepest existing ancestor index for parsed `parts` with no-follow `lstat`.
+/// Refuses symlinks and non-directories at that ancestor and fails when even the anchor root
+/// itself cannot be inspected.
+priv fn tc_find_existing_ancestor(
+    style: PathStyle,
+    root_prefix: str,
+    is_drive_rel: bool,
+    is_verbatim: bool,
+    segments: [str],
+    path: str,
+    label: str,
+) -> Result<u64, str> needs { std.os.Libc } {
+    let k = segments.len()
+    loop {
+        let cur = tc_join_prefix_for(style, root_prefix, is_drive_rel, is_verbatim, segments, k)
+        match tc_lstat_checked(cur)? {
+            Option.None => {
+                if k == 0u64 { return Result.Err("failed to inspect '$cur': NotFound") }
+                k = k - 1u64
+            }
+            Option.Some(st) => {
+                if k == segments.len() {
+                    if st.kind is std.sys.FileKind.Dir {
+                        return Result.Ok(k)
+                    }
+                    tc_require_real_dir(cur, label)?
+                    return Result.Ok(k)
+                }
+                if st.kind is std.sys.FileKind.Symlink {
+                    return Result.Err("refusing to traverse symlink '$cur' while creating $label '$path'")
+                }
+                if !(st.kind is std.sys.FileKind.Dir) {
+                    return Result.Err("$label ancestor '$cur' must be a directory (${st.kind})")
+                }
+                return Result.Ok(k)
+            }
+        }
+    }
+}
+
+/// Open an already-existing real directory without creating any missing component. Uses the
+/// same normalized no-follow ancestor checks as [[tc_ensure_real_dir_fd]] and rejects symlinks
+/// and non-directories; a missing path returns `Ok(None)`.
+priv fn tc_open_existing_real_dir_fd(path: str, label: str) -> Result<Option<std.os.DirFd>, str> needs { std.os.Libc } {
+    let style = host_path_style()
+    let parts = tc_parse_host_path_for(style, path, label)?
+    let k = tc_find_existing_ancestor(style, parts.root_prefix, parts.is_drive_rel, parts.is_verbatim, parts.segments.view_of(), path, label)?
+    if k < parts.segments.len() {
+        return Result.Ok(Option<std.os.DirFd>.None)
+    }
+    let full = tc_join_prefix_for(style, parts.root_prefix, parts.is_drive_rel, parts.is_verbatim, parts.segments.view_of(), k)
+    let open_res: Result<std.os.DirFd, std.os.Errno> = try {
+        Result.Ok(std.os.DirFd.open_dir_nofollow(full)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(std.os.Errno { code })
+    }
+    match open_res {
+        Result.Ok(d) => Result.Ok(Option<std.os.DirFd>.Some(move d)),
+        Result.Err(err) => {
+            if err.code == std.os.ELOOP || err.code == std.os.ENOTDIR {
+                // Darwin reports ENOTDIR rather than ELOOP when O_NOFOLLOW meets a symlink
+                // alongside O_DIRECTORY, so inspect the entry before blaming a non-directory.
+                if tc_is_symlink(full) {
+                    return Result.Err("$label '$full' must be a directory, not a symlink")
+                }
+                if err.code == std.os.ENOTDIR {
+                    return Result.Err("$label '$full' must be a directory")
+                }
+                Result.Err("failed to open '$full': errno ${err.code}")
+            } else if err.code == std.os.ENOENT {
+                Result.Ok(Option<std.os.DirFd>.None)
+            } else {
+                Result.Err("failed to open '$full': errno ${err.code}")
+            }
+        }
+    }
+}
+
+/// Open an already-existing toolchain root without creating it, mapping a missing root to the
+/// same not-installed guidance toolchain_set_default reports for an absent toolchain.
+priv fn tc_open_existing_root_fd(clean: str, ver: str) -> Result<std.os.DirFd, str> needs { std.os.Libc } {
+    match tc_open_existing_real_dir_fd(clean, "toolchain root") {
+        Result.Ok(Option.Some(fd)) => Result.Ok(fd)
+        Result.Ok(Option.None) => Result.Err("toolchain $ver is not installed; run `blood toolchain install $ver`")
+        Result.Err(msg) => Result.Err(msg)
+    }
+}
+
+/// Create `path` and return a pinned no-follow `DirFd` for the real directory. POSIX-only:
+/// opens the deepest existing ancestor with `O_NOFOLLOW | O_DIRECTORY` and creates/verifies any
+/// missing tail component by component through [[tc_walk_dir_one]].
+priv fn tc_ensure_real_dir_fd(path: str, label: str) -> Result<std.os.DirFd, str> needs { std.os.Libc } {
+    let style = host_path_style()
+    let parts = tc_parse_host_path_for(style, path, label)?
+    let k = tc_find_existing_ancestor(style, parts.root_prefix, parts.is_drive_rel, parts.is_verbatim, parts.segments.view_of(), path, label)?
+    let base_path = tc_join_prefix_for(style, parts.root_prefix, parts.is_drive_rel, parts.is_verbatim, parts.segments.view_of(), k)
+    let base_res: Result<std.os.DirFd, std.os.Errno> = try {
+        Result.Ok(std.os.DirFd.open_dir_nofollow(base_path)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(std.os.Errno { code })
+    }
+    let base = match base_res {
+        Result.Ok(d) => d
+        Result.Err(err) => return Result.Err("failed to open '$base_path': errno ${err.code}")
+    }
+    let outcome: Result<std.os.DirFd, str> = loop (
+        cur: std.os.DirFd = move base,
+        idx: u64 = k,
+    ) {
+        if idx >= parts.segments.len() {
+            break Result.Ok(move cur)
+        }
+        let seg = parts.segments[idx]
+        let child_path = tc_join_prefix_for(style, parts.root_prefix, parts.is_drive_rel, parts.is_verbatim, parts.segments.view_of(), idx + 1u64)
+        match tc_walk_dir_one(move cur, seg, child_path, label) {
+            Result.Ok(child) => continue(move child, idx + 1u64),
+            Result.Err(msg) => break Result.Err(msg),
+        }
+    }
+    outcome
+}
+
+/// Create `path` and verify with no-follow checks that a real directory stands there, never
+/// following an intermediate symlink while creating entries. Normalizes and validates every
+/// component up front (rejecting empty paths and any `..` segment), then finds the deepest
+/// existing ancestor with no-follow `lstat`. Refuses symlinks (including dangling) and
+/// non-directories at that deepest existing ancestor, at every newly created component, and at
+/// the final target, and fails when even the anchor root itself cannot be inspected.
+/// A missing tail may sit beneath an already-existing real directory even when an OS/user
+/// ancestor above it is a symlink (macOS `/tmp -> private/tmp`, `/var -> private/var`, and a
+/// symlinked HOME whose `.blood` already exists), which avoids opening execute-only `0111`
+/// ancestors. An already-existing real directory is accepted from the no-follow `lstat` without
+/// reopening it; a missing tail on POSIX is created through [[tc_ensure_real_dir_fd]] (pinning
+/// the deepest existing directory with `O_NOFOLLOW | O_DIRECTORY` and closing the descriptor
+/// here). Windows/Wasm create each missing normalized component and verify it is a real directory.
+priv fn tc_ensure_real_dir(path: str, label: str) -> Result<(), str> needs { std.os.Libc } {
+    let style = host_path_style()
+    let parts = tc_parse_host_path_for(style, path, label)?
+    let k = tc_find_existing_ancestor(style, parts.root_prefix, parts.is_drive_rel, parts.is_verbatim, parts.segments.view_of(), path, label)?
+    if std.os.target() is .Windows || std.os.target() is .Wasm {
+        for idx in k..parts.segments.len() {
+            let cur = tc_join_prefix_for(style, parts.root_prefix, parts.is_drive_rel, parts.is_verbatim, parts.segments.view_of(), idx + 1u64)
+            let made: Result<(), std.sys.IoKind> = try {
+                provide { std.sys.SystemFs } { Result.Ok(std.sys.Fs.create_dir(cur)?) }
+            } catch {
+                std.sys.IoError { kind, .. } => Result.Err(kind)
+            }
+            match made {
+                Result.Ok(_) => {}
+                Result.Err(kind) => if !(kind is std.sys.IoKind.Exists) {
+                    return Result.Err("failed to create '$cur': $kind")
+                }
+            }
+            tc_require_real_dir(cur, label)?
+        }
+        return Result.Ok(())
+    }
+    if k == parts.segments.len() {
+        return Result.Ok(())
+    }
+    let d = tc_ensure_real_dir_fd(path, label)?
+    std.os.DirFd.close_quiet(move d)
+    Result.Ok(())
+}
+
+/// Descriptor-relative `fstatat(2)` with `AT_SYMLINK_NOFOLLOW`, mapping `ENOENT`
+/// to `Ok(None)` and other errors to a path-named message.
+priv fn tc_fstatat_entry(dir: std.os.BorrowedDirFd, name: str, display_path: str) -> Result<Option<std.sys.CStat>, str> needs { std.os.Libc } {
+    let res: Result<std.sys.CStat, std.os.Errno> = try {
+        Result.Ok(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(std.os.Errno { code })
+    }
+    match res {
+        Result.Ok(st) => Result.Ok(Option.Some(st))
+        Result.Err(err) => {
+            if err.code == std.os.ENOENT {
+                return Result.Ok(Option.None)
+            }
+            let kind = std.sys.io_of(err.code, display_path).kind
+            Result.Err("failed to inspect '$display_path': $kind")
+        }
+    }
+}
+
+/// Refuse to replace an existing non-symlink entry `name` under `dir`; absent entries and
+/// symlinks (including dangling ones) are allowed.
+priv fn tc_require_absent_or_symlink_at(dir: std.os.BorrowedDirFd, name: str, display_path: str) -> Result<(), str> needs { std.os.Libc } {
+    if name == "" {
+        return Result.Err("symlink path must not be empty")
+    }
+    match tc_fstatat_entry(dir, name, display_path)? {
+        Option.None => Result.Ok(())
+        Option.Some(st) => {
+            let kind = std.sys.stat_meta(st).kind
+            if kind is std.sys.FileKind.Symlink {
+                Result.Ok(())
+            } else {
+                Result.Err("refusing to overwrite existing non-symlink '$display_path' (${kind})")
+            }
+        }
+    }
+}
+
+/// Read symlink `name` relative to `dir`, returning `None` when it is absent, not a symlink,
+/// too long, or not valid UTF-8.
+priv fn tc_readlink_at_opt(dir: std.os.BorrowedDirFd, name: str) -> Option<str> needs { std.os.Libc } {
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let chunk = buf.slice_mut(0u64, 4096u64)
+    let n: u64 = try {
+        dir.readlinkat(name, mut chunk)?
+    } catch {
+        std.os.Errno { .. } => return Option.None
+    }
+    if n >= 4096u64 { return Option.None }
+    let text: str = try {
+        std.bytes.to_str(buf.view_of()[0u64..n])?
+    } catch {
+        std.Malformed { .. } => return Option.None
+    }
+    Option.Some(text)
+}
+
+/// Open or create `name` under `dir` and acquire its blocking exclusive advisory lock via
+/// `blood.host.StageDir.lock` (`O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW`, mode
+/// `0o600`, regular-file check, and post-lock `AT_SYMLINK_NOFOLLOW` `FileId` re-check).
+/// Unlinked or replaced entries retry up to 4 times; a post-lock symlink swap fails
+/// immediately with `.Symlink`. The returned lock outlives the temporary `StageDir` and must
+/// be released with `blood.host.Lock.release`.
+priv fn tc_acquire_lock_at(
+    dir: std.os.BorrowedDirFd,
+    name: str,
+    display_path: str,
+) -> Result<blood.host.Lock, str> needs { std.os.Libc, std.sys.Fs } {
+    let dup = try { dir.open_dir_at_nofollow(".")? } catch {
+        std.os.Errno { code } => {
+            let kind = std.sys.io_of(code, display_path).kind
+            return .Err("failed to open lock '$display_path': $kind")
+        }
+    }
+    try {
+        let stage = blood.host.StageDir.from_pinned(move dup, "")?
+        defer blood.host.StageDir.close(move stage)
+        .Ok(stage.lock(name, blood.host.Lock.Options {})?)
+    } catch {
+        blood.host.FsError { kind, .. } => .Err(match kind {
+            .NotRegular => "lock '$display_path' is not a regular file"
+            .MissingFileId => "lock '$display_path' has no file id"
+            .IdentityChanged => "failed to acquire lock '$display_path' after 4 attempts"
+            .Symlink => "failed to open lock '$display_path': symlink"
+            .Io(io_kind) => "failed to open lock '$display_path': $io_kind"
+            .NotFound => "failed to open lock '$display_path': not found"
+            .Exists => "failed to open lock '$display_path': already exists"
+            .NotDirectory => "failed to open lock '$display_path': not a directory"
+            .InvalidLeaf => "failed to open lock '$display_path': invalid leaf name"
+            .InsecurePermissions => "failed to open lock '$display_path': insecure permissions"
+            .HardLinked => "failed to open lock '$display_path': hard-linked"
+            .TimedOut => "failed to acquire lock '$display_path': timed out"
+            .TooLarge => "failed to open lock '$display_path': too large"
+            .Unsupported => "failed to open lock '$display_path': unsupported"
+        })
+    }
+}
+
+/// Reject absolute paths, Windows drive-qualified roots, NUL bytes, and `..` segments across
+/// both `/` and `\\` separators (including mixed separators).
+pub fn toolchain_archive_member_safe(raw: str) -> bool {
+    if raw == "" || raw.contains("\0") { return false }
+    let norm = raw.replace("\\", "/")
+    if norm.starts_with("/") { return false }
+    if norm.len() >= 2u64 && norm.byte(1u64) == ':' {
+        let c = norm.byte(0u64)
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { return false }
+    }
+    for seg in norm.split("/") {
+        if seg == ".." { return false }
+    }
+    true
+}
+
+/// Maximum byte size accepted when reading a `std-store.current` slot pointer file.
+priv const STD_STORE_CURRENT_MAX_BYTES: u64 = 512
+
+priv const STD_STORE_MANIFEST_NAME: str = "sysroot.k2"
+priv const STD_STORE_CURRENT_RETRY_MS: [u64; 5] = [5, 15, 30, 60, 120]
+
+/// Symlink and manifest-size policy for probing a `std-store` layout.
+@derive(Copy)
+pub enum StdStoreLinkMode {
+    /// Follow symlinks through `Disk`, matching runtime `std-store` resolution.
+    Follow
+    /// Reject symlinks and require a non-empty regular `sysroot.k2`, for slot verification.
+    NoFollow
+}
+
+/// Outcome of probing a `std-store` directory or `std-store.current` pointer: separates genuine
+/// absence from permission, I/O, and no-follow policy failures so callers fail closed instead of
+/// silently falling back to a lower-priority store.
+pub enum StdStoreProbe {
+    Found { path: str }
+    SameAsLocal
+    Absent
+    Failed { path: str, code: i32 }
+}
+
+/// One `{bin, share/blood}` directory pair searched for a sealed `std-store`.
+pub struct StdStoreRoots {
+    pub bin_dir: str
+    pub share_dir: str
+    /// Optional `share` parent checked without following symlinks in `.NoFollow` mode before
+    /// inspecting `share_dir`, lazily after `bin_dir/std-store.current`.
+    pub share_parent: Option<str> = .None
+}
+
+@derive(Eq)
+priv enum StdStoreCurrentRead {
+    Text { value: str }
+    Absent
+    Failed { path: str, code: i32 }
+}
+
+/// Validate a versioned `std-store` directory leaf read from `std-store.current`:
+/// fail-closed on anything outside `std-store-[A-Za-z0-9._-]+` (len `11..=128`),
+/// forbidding `..` and all path separators / drive prefixes.
+pub fn valid_std_store_leaf(leaf: str) -> bool {
+    let n = leaf.len()
+    if n < 11 || n > 128 || !leaf.starts_with("std-store-") || leaf.contains("..") {
+        return false
+    }
+    for i in 0..n {
+        let b = leaf.byte(i)
+        let ok = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn std_store_is_absent_errno(code: i32) -> bool {
+    code == std.os.ENOENT || code == std.os.ENOTDIR
+}
+
+/// Windows sharing-violation / access-denied codes that can occur transiently while `install.ps1`
+/// atomically replaces `std-store.current` via `File.Replace`.
+priv fn std_store_is_transient_sharing(target_os: u8, code: i32) -> bool {
+    target_os == 2 && (code == std.os.EACCES || code == std.os.EBUSY || code == std.os.EPERM)
+}
+
+/// Decode raw `std-store.current` bytes; empty, oversized, and non-UTF-8 payloads are treated as
+/// `.Absent` in both link modes so slot checks match runtime fallback.
+priv fn decode_std_store_current_bytes(raw: [u8]) -> StdStoreCurrentRead {
+    if raw.len() == 0 || raw.len() > STD_STORE_CURRENT_MAX_BYTES {
+        return .Absent
+    }
+    let decoded = try { std.bytes.to_str(raw)? } catch { std.Malformed => return .Absent }
+    .Text { value: decoded }
+}
+
+priv fn read_std_store_current_follow_once(mut disk: Disk, ptr_path: str) -> StdStoreCurrentRead {
+    // `disk_size` returns 0 for non-regular files (such as directories), preserving `.Follow`
+    // fallback before `disk_read_bounded` reads up to the cap without unbounded allocation.
+    let size: u64 = try {
+        disk_size(mut disk, ptr_path)?
+    } catch {
+        NotFound => return .Absent
+        IoFailed { path, code } => {
+            if std_store_is_absent_errno(code) { return .Absent }
+            return .Failed { path, code }
+        }
+    }
+    if size == 0 || size > STD_STORE_CURRENT_MAX_BYTES {
+        return .Absent
+    }
+    let read: DiskReadBounded = try {
+        disk_read_bounded(mut disk, ptr_path, STD_STORE_CURRENT_MAX_BYTES)?
+    } catch {
+        NotFound => return .Absent
+        IoFailed { path, code } => {
+            if std_store_is_absent_errno(code) { return .Absent }
+            return .Failed { path, code }
+        }
+    }
+    match read {
+        .Ok { bytes } => decode_std_store_current_bytes(bytes.view_of())
+        .TooBig => .Absent
+    }
+}
+
+priv fn read_std_store_current_nofollow_once(
+    ptr_path: str,
+) -> StdStoreCurrentRead needs { std.os.Libc } {
+    let fd = match tc_open_regular_nofollow_bounded(ptr_path, STD_STORE_CURRENT_MAX_BYTES) {
+        .Ok(fd) => fd
+        .Err(.Errno(code)) => {
+            if std_store_is_absent_errno(code) { return .Absent }
+            return .Failed { path: ptr_path.clone(), code }
+        }
+        .Err(.TooLarge | .InvalidUtf8) => return .Absent
+    }
+    defer std.os.close_quiet(move fd)
+    match move tc_read_bounded_utf8(fd.borrow(), STD_STORE_CURRENT_MAX_BYTES) {
+        .Ok(text) => if text == "" { .Absent } else { .Text { value: text } }
+        .Err(err) => match err {
+            .Errno(code) => .Failed { path: ptr_path.clone(), code }
+            .TooLarge | .InvalidUtf8 => .Absent
+        }
+    }
+}
+
+priv fn read_std_store_current_with(
+    target_os: u8,
+    read_once: u64 -> StdStoreCurrentRead,
+    sleep_ms: u64 -> (),
+) -> StdStoreCurrentRead {
+    let max_attempts = STD_STORE_CURRENT_RETRY_MS.len() + 1
+    for attempt in 0..max_attempts {
+        match read_once(attempt) {
+            .Text { value } => return .Text { value }
+            .Absent => return .Absent
+            .Failed { path, code } => {
+                if attempt < STD_STORE_CURRENT_RETRY_MS.len()
+                    && std_store_is_transient_sharing(target_os, code)
+                {
+                    sleep_ms(STD_STORE_CURRENT_RETRY_MS[attempt])
+                    continue
+                }
+                return .Failed { path, code }
+            }
+        }
+    }
+    .Absent
+}
+
+priv fn read_std_store_current_text(
+    mut disk: Disk,
+    ptr_path: str,
+    mode: StdStoreLinkMode,
+) -> StdStoreCurrentRead needs { std.os.Libc } {
+    read_std_store_current_with(
+        std.os.target_os(),
+        { _attempt =>
+            match mode {
+                .Follow => read_std_store_current_follow_once(mut disk, ptr_path)
+                .NoFollow => read_std_store_current_nofollow_once(ptr_path)
+            }
+        },
+        { ms =>
+            provide { std.sys.Clock.Live } {
+                std.sys.Clock.sleep(std.time.nanos(ms * 1_000_000))
+            }
+        },
+    )
+}
+
+/// Probe one `std-store` directory for `sysroot.k2` under `mode`. In `.Follow` mode, resolves
+/// `path` (keeping `path` on traverse-only ancestors) and reports `.SameAsLocal` when it equals
+/// `local`. In `.NoFollow` mode, calls `tc_lstat_checked` once per path and returns `.Failed` on
+/// any non-absence error, symlink, or non-regular or empty `sysroot.k2`.
+pub fn probe_std_store_dir(
+    mut disk: Disk,
+    path: str,
+    mode: StdStoreLinkMode,
+    style: PathStyle,
+    local: Option<str>,
+) -> StdStoreProbe needs { std.os.Libc } {
+    match mode {
+        .Follow => {
+            // A K2 sysroot is identified solely by its manifest; keep the `/` join matching
+            // `k2_std_manifest` so verbatim Windows paths behave identically on probe and load.
+            let manifest = "$path/$STD_STORE_MANIFEST_NAME"
+            let _: () = try {
+                let _ = disk_size(mut disk, manifest)?
+            } catch {
+                NotFound => return .Absent
+                IoFailed { path: err_path, code } => {
+                    if std_store_is_absent_errno(code) { return .Absent }
+                    return .Failed { path: err_path, code }
+                }
+            }
+            // `sysroot.k2` is reachable; keep `path` if `Fs.resolve` fails (e.g. `EACCES` on a
+            // traverse-only ancestor directory) rather than discarding a working store.
+            let canon = provide { std.sys.SystemFs } { std.sys.Fs.resolve(path) ?? path.clone() }
+            if local is .Some(local_path) && canon == local_path {
+                .SameAsLocal
+            } else {
+                .Found { path: canon }
+            }
+        }
+        .NoFollow => {
+            let dir_st = match tc_lstat_checked(path) {
+                .Ok(.Some(st)) => st
+                .Ok(.None) => return .Absent
+                .Err(_) => return .Failed { path: path.clone(), code: std.os.EIO }
+            }
+            if dir_st.kind is .Symlink {
+                return .Failed { path: path.clone(), code: std.os.ELOOP }
+            }
+            if !(dir_st.kind is .Dir) { return .Absent }
+            let manifest = join_root_rel_for(path, STD_STORE_MANIFEST_NAME, style)
+            let sys_st = match tc_lstat_checked(manifest) {
+                .Ok(.Some(st)) => st
+                .Ok(.None) => return .Absent
+                .Err(_) => return .Failed { path: manifest, code: std.os.EIO }
+            }
+            if sys_st.kind is .File && sys_st.len > 0 {
+                .Found { path: path.clone() }
+            } else {
+                .Failed { path: manifest, code: std.os.EINVAL }
+            }
+        }
+    }
+}
+
+priv fn probe_std_store_current(
+    mut disk: Disk,
+    base_dir: str,
+    mode: StdStoreLinkMode,
+    style: PathStyle,
+    local: Option<str>,
+) -> StdStoreProbe needs { std.os.Libc } {
+    let ptr_path = join_root_rel_for(base_dir, "std-store.current", style)
+    let raw = match read_std_store_current_text(mut disk, ptr_path, mode) {
+        .Text { value } => value
+        .Absent => return .Absent
+        .Failed { path, code } => return .Failed { path, code }
+    }
+    let leaf = raw.trim()
+    if !valid_std_store_leaf(leaf) { return .Absent }
+    probe_std_store_dir(mut disk, join_root_rel_for(base_dir, leaf, style), mode, style, local)
+}
+
+/// Inspect an optional directory once without following symlinks: `.Ok(true)` for a real directory,
+/// `.Ok(false)` for a missing or non-directory non-symlink entry, and `.Err(code)` for a symlink or
+/// any non-absence `lstat` error.
+priv fn tc_optional_dir_nofollow(path: str) -> Result<bool, i32> needs { std.os.Libc } {
+    let st = match tc_lstat_checked(path) {
+        .Ok(.Some(st)) => st
+        .Ok(.None) => return .Ok(false)
+        .Err(_) => return .Err(std.os.EIO)
+    }
+    if st.kind is .Dir { return .Ok(true) }
+    if st.kind is .Symlink { return .Err(std.os.ELOOP) }
+    .Ok(false)
+}
+
+/// Check whether `pair.share_dir` may be probed under `mode`, inspecting `share_parent` and
+/// `share_dir` at most once each in `.NoFollow` mode.
+priv fn std_store_share_ready(
+    pair: StdStoreRoots,
+    mode: StdStoreLinkMode,
+) -> Result<bool, (str, i32)> needs { std.os.Libc } {
+    if mode is .Follow { return .Ok(true) }
+    if pair.share_parent is .Some(parent) {
+        match tc_optional_dir_nofollow(parent) {
+            .Ok(true) => ()
+            .Ok(false) => return .Ok(false)
+            .Err(code) => return .Err((parent.clone(), code))
+        }
+    }
+    match tc_optional_dir_nofollow(pair.share_dir) {
+        .Ok(has) => .Ok(has)
+        .Err(code) => .Err((pair.share_dir.clone(), code))
+    }
+}
+
+/// Probe ordered `{bin, share/blood}` root pairs in `std-store` precedence order:
+/// every pair's `std-store.current` pointer (`bin` then `share/blood`), then every pair's generic
+/// `std-store` directory (`bin` then `share/blood`). Stops at the first `.Found` or `.Failed`.
+/// In `.NoFollow` mode, `share_parent` and `share_dir` are checked lazily after
+/// `bin_dir/std-store.current` and at most once per pair.
+pub fn probe_std_store_layout(
+    mut disk: Disk,
+    roots: [StdStoreRoots],
+    mode: StdStoreLinkMode,
+    style: PathStyle,
+    local: Option<str>,
+) -> StdStoreProbe needs { std.os.Libc } {
+    let share_ready: Vec<bool> = []
+    for pair in roots {
+        let bin_res = probe_std_store_current(mut disk, pair.bin_dir, mode, style, local)
+        if bin_res is .Found | .Failed { return bin_res }
+        let ready = match std_store_share_ready(pair, mode) {
+            .Ok(has) => has
+            .Err((path, code)) => return .Failed { path, code }
+        }
+        share_ready.push(ready)
+        if ready {
+            let share_res = probe_std_store_current(mut disk, pair.share_dir, mode, style, local)
+            if share_res is .Found | .Failed { return share_res }
+        }
+    }
+    for i in 0..roots.len() {
+        let pair = roots[i]
+        let bin_store = join_root_rel_for(pair.bin_dir, "std-store", style)
+        let bin_res = probe_std_store_dir(mut disk, bin_store, mode, style, local)
+        if bin_res is .Found | .Failed { return bin_res }
+        if share_ready[i] {
+            let share_store = join_root_rel_for(pair.share_dir, "std-store", style)
+            let share_res = probe_std_store_dir(mut disk, share_store, mode, style, local)
+            if share_res is .Found | .Failed { return share_res }
+        }
+    }
+    .Absent
+}
+
+/// Whether `path` is a non-empty regular file verified without following a trailing symlink.
+priv fn tc_is_nonempty_file_nofollow(path: str) -> bool needs { std.os.Libc } {
+    let .Ok(.Some(st)) = tc_lstat_checked(path) else { return false }
+    let std.sys.Stat { kind, len, .. } = st
+    kind is .File && len > 0
+}
+
+/// Whether a Windows slot at `target_dir` (with verified `win_bin_dir`) holds a complete
+/// `std-store` layout matching `probe_std_store_layout` without following symlinks.
+priv fn tc_win_std_store_complete(
+    target_dir: str,
+    win_bin_dir: str,
+    style: PathStyle,
+) -> bool needs { std.os.Libc } {
+    let share_dir = join_root_rel_for(target_dir, "share", style)
+    let share_blood = join_root_rel_for(share_dir, "blood", style)
+    let disk = system_disk()
+    let roots = [StdStoreRoots {
+        bin_dir: win_bin_dir.clone(),
+        share_dir: share_blood,
+        share_parent: .Some(share_dir),
+    }]
+    probe_std_store_layout(mut disk, roots, .NoFollow, style, .None) is .Found
+}
+
+/// Check `tc_root/toolchains/v<ver>` completeness for an explicit target `os` and `style`.
+priv fn tc_install_complete_for(
+    os: std.os.Os,
+    style: PathStyle,
+    tc_root: str,
+    ver: str,
+) -> bool needs { std.os.Libc } {
+    if tc_root == "" || !pkg_toolchain_version_ok(ver) { return false }
+    let .Ok(clean) = tc_normalize_root_path_for(style, tc_root) else { return false }
+    let tc_dir = tc_toolchains_dir_for(style, clean)
+    let target_dir = tc_version_dir_for(style, clean, ver)
+    if !tc_is_dir_nofollow(clean)
+        || !tc_is_dir_nofollow(tc_dir)
+        || !tc_is_dir_nofollow(target_dir)
+    {
+        return false
+    }
+    if os is .Windows {
+        let win_bin_dir = tc_bin_dir_for(style, target_dir)
+        if !tc_is_dir_nofollow(win_bin_dir) { return false }
+        if !tc_is_nonempty_file_nofollow(join_root_rel_for(win_bin_dir, "blood.exe", style)) {
+            return false
+        }
+        return tc_win_std_store_complete(target_dir, win_bin_dir, style)
+    }
+    if !tc_is_regular_exec(join_root_rel_for(target_dir, "blood", style)) { return false }
+    let disk = system_disk()
+    let store_dir = join_root_rel_for(target_dir, "std-store", style)
+    probe_std_store_dir(mut disk, store_dir, .NoFollow, style, .None) is .Found
+}
+
+/// Whether `tc_root/toolchains/v<ver>` holds a non-empty `blood` binary and a non-empty sealed
+/// `sysroot.k2` (`std-store/sysroot.k2` on POSIX; `bin/blood.exe` plus `{bin,share/blood}`
+/// `std-store.current` or `std-store` on Windows), verified without following symlinks.
+priv fn tc_install_complete(tc_root: str, ver: str) -> bool needs { std.os.Libc } {
+    tc_install_complete_for(std.os.target(), host_path_style(), tc_root, ver)
+}
+
+/// Open flags for no-follow regular-file reads: `O_NONBLOCK` on POSIX keeps a FIFO from
+/// blocking `open(2)` before the regular-file check, while Windows uses `O_NOFOLLOW` alone.
+priv fn tc_regular_open_flags() -> i32 {
+    if std.os.target() is .Windows {
+        std.os.O_RDONLY | std.os.o_nofollow()
+    } else {
+        std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    }
+}
+
+/// Bounded chunk size for a read at `total` bytes against `max_bytes`: full `chunk_bytes`
+/// chunks while budget remains, otherwise one byte past the remaining budget so a file that
+/// grew past the cap is detected without reading beyond `max_bytes + 1` bytes.
+priv fn tc_bounded_read_want(total: u64, max_bytes: u64, chunk_bytes: u64) -> u64 {
+    let remaining: u64 = if total > max_bytes { 0u64 } else { max_bytes - total }
+    if remaining >= chunk_bytes { chunk_bytes } else { remaining + 1u64 }
+}
+
+/// Failure from opening, verifying, or reading a bounded regular UTF-8 file without following a
+/// final symlink, preserving raw `errno` so callers separate absence from I/O or policy errors.
+@derive(Copy)
+priv enum BoundedReadError {
+    Errno { code: i32 }
+    TooLarge
+    InvalidUtf8
+}
+
+priv fn BoundedReadError.format(
+    err: BoundedReadError,
+    path: str,
+    noun: str,
+    max_bytes: u64,
+) -> str {
+    match err {
+        .Errno(code) => "failed to read '$path': ${std.sys.io_of(code, path).kind}"
+        .TooLarge => "$noun '$path' exceeds maximum size of $max_bytes bytes"
+        .InvalidUtf8 => "file '$path' is not valid UTF-8"
+    }
+}
+
+/// Verify open descriptor `fd` names a regular file no larger than `max_bytes`.
+priv fn tc_verify_open_regular_bounded(
+    fd: std.os.BorrowedFd,
+    max_bytes: u64,
+) -> Result<(), BoundedReadError> needs { std.os.Libc } {
+    let st: std.sys.Stat = try {
+        std.sys.stat_meta(fd.fstat()?)
+    } catch {
+        std.os.Errno { code } => return .Err(.Errno(code))
+    }
+    if !(st.kind is .File) {
+        let code = if st.kind is .Dir { std.os.EISDIR } else { std.os.EINVAL }
+        return .Err(.Errno(code))
+    }
+    if st.len > max_bytes { return .Err(.TooLarge) }
+    .Ok(())
+}
+
+/// Open `path` without following a final symlink and verify it is a regular file no larger
+/// than `max_bytes`, closing the descriptor on rejection.
+priv fn tc_open_regular_nofollow_bounded(
+    path: str,
+    max_bytes: u64,
+) -> Result<std.os.Fd, BoundedReadError> needs { std.os.Libc } {
+    let open_res: Result<std.os.Fd, std.os.Errno> = try {
+        .Ok(std.os.open(path, tc_regular_open_flags(), 0)?)
+    } catch {
+        std.os.Errno { code } => .Err(std.os.Errno { code })
+    }
+    let fd = match open_res {
+        .Ok(fd) => fd
+        .Err(err) => return .Err(.Errno(err.code))
+    }
+    match tc_verify_open_regular_bounded(fd.borrow(), max_bytes) {
+        .Ok(_) => .Ok(move fd)
+        .Err(err) => {
+            std.os.close_quiet(move fd)
+            .Err(err)
+        }
+    }
+}
+
+/// Read verified regular descriptor `fd` to EOF within `max_bytes` into UTF-8 text, rejecting
+/// any read past the cap so a growing file fails closed.
+priv fn tc_read_bounded_utf8(
+    fd: std.os.BorrowedFd,
+    max_bytes: u64,
+) -> Result<str, BoundedReadError> needs { std.os.Libc } {
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let capacity: u64 = if max_bytes < 4096u64 { max_bytes } else { 4096u64 }
+    let collected = std.bytes.Bytes.with_capacity(capacity)
+    let total: u64 = 0u64
+    loop {
+        let want: u64 = tc_bounded_read_want(total, max_bytes, 4096u64)
+        let n: u64 = {
+            let chunk = buf.slice_mut(0u64, want)
+            try {
+                fd.read(mut chunk)?
+            } catch {
+                std.os.Errno { code } => return .Err(.Errno(code))
+            }
+        }
+        if n == 0u64 { break }
+        if total > max_bytes || n > max_bytes - total { return .Err(.TooLarge) }
+        total += n
+        collected.push_bytes(buf.view_of()[0u64..n])
+    }
+    let text = try {
+        collected.to_str()?
+    } catch {
+        std.Malformed => return .Err(.InvalidUtf8)
+    }
+    .Ok(text)
+}
+
+/// Whether `name` is one bare leaf under Windows path rules on every host: non-empty, not
+/// `.` or `..`, and free of `/`, backslash, colon, and NUL.
+priv fn tc_bare_leaf_name_ok(name: str) -> bool {
+    let name_bytes = std.bytes.of_str(name)
+    (try std.os.validate_single_leaf_bytes_in(true, name_bytes.view_of())).is_ok()
+}
+
+/// Descriptor-anchored bounded read of bare leaf `name` under `dir`, distinguishing an absent
+/// entry (`Ok(None)`, only `ENOENT`) from a valid regular file (`Ok(Some(text))`) and every
+/// bad leaf name, symlink, non-regular, oversized, or invalid UTF-8 failure (`Err(...)`).
+priv fn tc_read_small_file_at_nofollow_res(dir: std.os.BorrowedDirFd, name: str, max_bytes: u64) -> Result<Option<str>, str> needs { std.os.Libc } {
+    if !tc_bare_leaf_name_ok(name) {
+        let kind = std.sys.io_of(std.os.EINVAL, name).kind
+        return Result.Err("failed to read '$name': $kind")
+    }
+    let name_bytes = std.bytes.of_str(name)
+    let open_res: Result<std.os.Fd, std.os.Errno> = try {
+        Result.Ok(dir.open_at_bytes(name_bytes.view_of(), tc_regular_open_flags(), 0u32)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(std.os.Errno { code })
+    }
+    let fd = match open_res {
+        Result.Ok(fd) => fd
+        Result.Err(err) => {
+            if err.code == std.os.ENOENT { return Result.Ok(Option<str>.None) }
+            let kind = std.sys.io_of(err.code, name).kind
+            return Result.Err("failed to read '$name': $kind")
+        }
+    }
+    defer std.os.close_quiet(move fd)
+    if tc_verify_open_regular_bounded(fd.borrow(), max_bytes) is .Err(err) {
+        return .Err(err.format(name, "file", max_bytes))
+    }
+    match tc_read_bounded_utf8(fd.borrow(), max_bytes) {
+        .Ok(text) => .Ok(.Some(text))
+        .Err(err) => .Err(err.format(name, "file", max_bytes))
+    }
+}
+
+/// Descriptor-anchored bounded read of bare leaf `name` under `dir`: opens without following a
+/// final symlink, verifies a regular file within `max_bytes`, and returns `None` for a missing,
+/// symlinked, oversized, non-regular, or non-UTF-8 entry.
+priv fn tc_read_small_file_at_nofollow(dir: std.os.BorrowedDirFd, name: str, max_bytes: u64) -> Option<str> needs { std.os.Libc } {
+    match tc_read_small_file_at_nofollow_res(dir, name, max_bytes) {
+        Result.Ok(Option.Some(text)) => Option.Some(text),
+        Result.Ok(Option.None) => Option.None,
+        Result.Err(_) => Option.None,
+    }
+}
+
+/// Read a small regular file at `path` without following a final symlink, returning
+/// `Result.Ok(Option.None)` only when `open` fails with `ENOENT` and a path-named error for
+/// every other failure (symlink `ELOOP`, directory, FIFO, oversized, invalid UTF-8). Rejects
+/// non-regular files and bounds both the initial `fstat` length and every read by `max_bytes`
+/// so a growing file cannot bypass the cap.
+priv fn tc_read_small_file_nofollow_opt(path: str, max_bytes: u64) -> Result<Option<str>, str> needs { std.os.Libc } {
+    let fd = match tc_open_regular_nofollow_bounded(path, max_bytes) {
+        .Ok(fd) => fd
+        .Err(err) => {
+            if err is .Errno(code) && code == std.os.ENOENT { return .Ok(.None) }
+            return .Err(err.format(path, "file", max_bytes))
+        }
+    }
+    defer std.os.close_quiet(move fd)
+    match tc_read_bounded_utf8(fd.borrow(), max_bytes) {
+        .Ok(text) => .Ok(.Some(text))
+        .Err(err) => .Err(err.format(path, "file", max_bytes))
+    }
+}
+
+/// Read a small regular file at `path` without following a final symlink. Returns the UTF-8
+/// content or a path-named error, including when the path is absent (`ENOENT`).
+priv fn tc_read_small_file_nofollow(path: str, max_bytes: u64) -> Result<str, str> needs { std.os.Libc } {
+    match tc_read_small_file_nofollow_opt(path, max_bytes) {
+        Result.Ok(Option.Some(text)) => Result.Ok(text)
+        Result.Ok(Option.None) => {
+            let err = std.sys.io_of(std.os.ENOENT, path)
+            Result.Err("failed to read '$path': ${err.kind}")
+        }
+        Result.Err(msg) => Result.Err(msg)
+    }
+}
+
+/// Distinguish an absent archive SHA-256 receipt from a mismatched or unreadable one.
+priv enum TcShaReceipt {
+    Match,
+    Missing,
+    Mismatch,
+}
+
+/// Classify `tc_root/toolchains/v<ver>/.archive-sha256` against `want_hex` by pinning the root
+/// and walking `toolchains` -> `v<ver>` through no-follow directory descriptors before reading
+/// the receipt descriptor-relative: `.Missing` only when the receipt is absent, `.Match` when
+/// its trimmed content equals `want_hex`, and `.Mismatch` for differing content, symlinked
+/// ancestors or receipt, or any other unreadable file.
+priv fn tc_install_check_sha256(tc_root: str, ver: str, want_hex: str) -> TcShaReceipt needs { std.os.Libc } {
+    let Result.Ok(clean) = tc_normalize_root_path(tc_root) else { return TcShaReceipt.Mismatch }
+    if clean == "" { return TcShaReceipt.Mismatch }
+    let ver_name = "v$ver"
+    if !tc_bare_leaf_name_ok(ver_name) { return TcShaReceipt.Mismatch }
+    let root_open: Result<std.os.DirFd, std.os.Errno> = try {
+        Result.Ok(std.os.DirFd.open_dir_nofollow(clean)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(std.os.Errno { code })
+    }
+    let root_fd = match root_open {
+        Result.Ok(fd) => fd
+        Result.Err(_) => return TcShaReceipt.Mismatch
+    }
+    defer std.os.DirFd.close_quiet(move root_fd)
+    let toolchains_open: Result<std.os.DirFd, std.os.Errno> = try {
+        Result.Ok(root_fd.borrow_dir().open_dir_at_nofollow("toolchains")?)
+    } catch {
+        std.os.Errno { code } => Result.Err(std.os.Errno { code })
+    }
+    let toolchains_fd = match toolchains_open {
+        Result.Ok(fd) => fd
+        Result.Err(_) => return TcShaReceipt.Mismatch
+    }
+    defer std.os.DirFd.close_quiet(move toolchains_fd)
+    let ver_open: Result<std.os.DirFd, std.os.Errno> = try {
+        Result.Ok(toolchains_fd.borrow_dir().open_dir_at_nofollow(ver_name)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(std.os.Errno { code })
+    }
+    let ver_fd = match ver_open {
+        Result.Ok(fd) => fd
+        Result.Err(_) => return TcShaReceipt.Mismatch
+    }
+    defer std.os.DirFd.close_quiet(move ver_fd)
+    match tc_read_small_file_at_nofollow_res(ver_fd.borrow_dir(), TC_ARCHIVE_SHA_FILE, 256u64) {
+        Result.Ok(Option.Some(text)) => if text.trim() == want_hex { TcShaReceipt.Match } else { TcShaReceipt.Mismatch }
+        Result.Ok(Option.None) => TcShaReceipt.Missing
+        Result.Err(_) => TcShaReceipt.Mismatch
+    }
+}
+
+/// Map a receipt classification to a distinct refusal so a missing receipt is never reported as
+/// a digest mismatch (and vice versa).
+priv fn tc_install_receipt_ok(clean: str, ver: str, want_hex: str, receipt: TcShaReceipt) -> Result<(), str> {
+    let version_dir = tc_version_dir_for(host_path_style(), clean, ver)
+    match receipt {
+        TcShaReceipt.Match => Result.Ok(())
+        TcShaReceipt.Missing => Result.Err("existing toolchain v$ver at '$version_dir' is missing archive receipt $TC_ARCHIVE_SHA_FILE and does not match verified SHA-256 $want_hex (remove it and retry)")
+        TcShaReceipt.Mismatch => Result.Err("existing toolchain v$ver at '$version_dir' does not match verified SHA-256 $want_hex (remove it and retry)")
+    }
+}
+
+/// Stream `archive_path` from borrowed `src_fd` into borrowed `dst_fd` in bounded chunks while
+/// updating a SHA-256, enforcing `max_bytes` on every read so a growing file cannot bypass the
+/// cap, and mapping read/write errnos to path-named errors.
+priv fn tc_stage_archive_chunks(
+    src_fd: std.os.BorrowedFd,
+    dst_fd: std.os.BorrowedFd,
+    archive_path: str,
+    dest_path: str,
+    max_bytes: u64,
+) -> Result<[u8; 32], str> needs { std.os.Libc } {
+    let hash: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let buf: Vec<u8> = Vec.filled(TC_ARCHIVE_CHUNK_BYTES, 0u8)
+    let total: u64 = 0u64
+    loop {
+        let want: u64 = tc_bounded_read_want(total, max_bytes, TC_ARCHIVE_CHUNK_BYTES)
+        let n: u64 = {
+            let chunk = buf.slice_mut(0u64, want)
+            try {
+                src_fd.read(mut chunk)?
+            } catch {
+                std.os.Errno { code } => {
+                    let err = std.sys.io_of(code, archive_path)
+                    return Result.Err("failed to read '$archive_path': ${err.kind}")
+                }
+            }
+        }
+        if n == 0u64 { break }
+        if total > max_bytes || n > max_bytes - total {
+            return Result.Err("archive '$archive_path' exceeds maximum size of $max_bytes bytes")
+        }
+        total += n
+        let piece = buf.view_of()[0u64..n]
+        hash.update(piece)
+        try {
+            std.os.write_raw_all(dst_fd.raw_fd(), piece)?
+        } catch {
+            std.os.Errno { code } => {
+                let err = std.sys.io_of(code, dest_path)
+                return Result.Err("failed to stage verified archive '$dest_path': ${err.kind}")
+            }
+        }
+    }
+    Result.Ok(hash.finish())
+}
+
+/// Stream `archive_path` (no-follow, non-blocking on POSIX so a FIFO cannot hang) into the new
+/// `O_CREAT | O_EXCL` file `dest_path` in fixed chunks while computing its incremental SHA-256,
+/// enforcing `max_bytes` on both the initial `fstat` length and every subsequent read so a
+/// growing file cannot bypass the cap. Closes the destination descriptor explicitly so a delayed
+/// writeback error (`ENOSPC`/`EIO`/`EDQUOT`) still fails the stage, and removes the partial
+/// destination on any failure; fails closed on non-regular sources, size overflow, write errors,
+/// or digest mismatch.
+priv fn tc_stage_verified_archive(
+    archive_path: str,
+    dest_path: str,
+    expected_hex: str,
+    max_bytes: u64,
+) -> Result<(), str> needs { std.os.Libc } {
+    let src_fd = match tc_open_regular_nofollow_bounded(archive_path, max_bytes) {
+        .Ok(fd) => fd
+        .Err(err) => return .Err(err.format(archive_path, "archive", max_bytes))
+    }
+    defer std.os.close_quiet(move src_fd)
+    let dst_fd: std.os.Fd = try {
+        std.os.open(dest_path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow(), 384u32)?
+    } catch {
+        std.os.Errno { code } => {
+            let err = std.sys.io_of(code, dest_path)
+            return Result.Err("failed to stage verified archive '$dest_path': ${err.kind}")
+        }
+    }
+    let keep = false
+    defer { if !keep { std.os.unlink_quiet(dest_path) } }
+    let digest: [u8; 32] = match tc_stage_archive_chunks(src_fd.borrow(), dst_fd.borrow(), archive_path, dest_path, max_bytes) {
+        Result.Ok(digest) => digest
+        Result.Err(msg) => {
+            std.os.close_quiet(move dst_fd)
+            return Result.Err(msg)
+        }
+    }
+    try {
+        std.os.close(move dst_fd)?
+    } catch {
+        std.os.Errno { code } => {
+            let err = std.sys.io_of(code, dest_path)
+            return Result.Err("failed to stage verified archive '$dest_path': ${err.kind}")
+        }
+    }
+    let actual = std.enc.hex_32(digest)
+    if actual != expected_hex {
+        return Result.Err("SHA-256 mismatch for '${path_basename(archive_path)}': got $actual, expected $expected_hex")
+    }
+    keep = true
+    Result.Ok(())
+}
+
+/// Extract and atomically install an already-downloaded archive into `<tc_root>/toolchains/v<ver>`.
+/// Verifies `SHA256SUMS.txt` strictly before extracting any bytes. Idempotent when already installed.
+/// `source_repo` is a validated `owner/repo` slug written to `.source-repo`, or `""` when
+/// installing a standalone archive with no repository provenance (no `.source-repo` is written).
+pub fn toolchain_install_from_local(
+    tc_root: str,
+    ver: str,
+    platform: str,
+    archive_path: str,
+    sums_text: str,
+    source_repo: str,
+) -> Result<str, str> needs { std.os.Libc } {
+    if !pkg_toolchain_version_ok(ver) {
+        return Result.Err("invalid toolchain version '$ver': expected X.Y.Z (no leading 'v')")
+    }
+    if source_repo != "" {
+        tc_check_repo_slug(source_repo)?
+    }
+    if tc_root == "" {
+        return .Err("cannot determine toolchain directory (HOME/LOCALAPPDATA is unset or invalid)")
+    }
+    let clean = tc_normalize_root_path(tc_root)?
+    tc_check_root_not_symlink(clean)?
+    let style = host_path_style()
+    let tc_dir = tc_toolchains_dir_for(style, clean)
+    let target_dir = tc_version_dir_for(style, clean, ver)
+    let bin_path = toolchain_bin_path(clean, ver)
+    if tc_install_complete(clean, ver) {
+        return Result.Ok(bin_path)
+    }
+    if platform.starts_with("windows-") {
+        return Result.Err("automatic install is not yet supported on Windows; use tools/install/install.ps1 with -InstallRoot to preserve .blood-proof-mtimes")
+    }
+    let archive_name = toolchain_archive_name(ver, platform)
+    let expected = toolchain_parse_sha256sums(sums_text, archive_name)?
+    // Stream the archive once without following a final symlink and verify its SHA-256 into a
+    // private verified copy under the toolchain root (not toolchains/, so a bad archive leaves no
+    // toolchains directory), then hand every tar invocation that copy so a path swap cannot change
+    // what is inspected or extracted.
+    tc_ensure_real_dir(clean, "toolchain root")?
+    tc_check_root_not_symlink(clean)?
+    let verify_dir = try {
+        std.os.temp_dir(clean, ".verify-$ver")?
+    } catch {
+        std.os.Errno { code } => return Result.Err("failed to create verification dir in '$clean': errno $code")
+    }
+    defer tc_rm_tree_best_effort(verify_dir.clone())
+    tc_require_real_dir(verify_dir.clone(), "verification directory")?
+    let verified_archive = join_root_rel(verify_dir, "archive.tar.gz")
+    tc_stage_verified_archive(archive_path, verified_archive, expected, TC_ARCHIVE_MAX_BYTES)?
+    tc_check_root_not_symlink(clean)?
+    tc_ensure_real_dir(tc_dir, "toolchain directory")?
+    tc_check_root_not_symlink(clean)?
+    // Decompress once inside the private verification directory so both `tar` inspections and the
+    // extraction below read the same plain `.tar`. `-n` ignores any stored FNAME header (even under
+    // an ambient `GZIP=-N`), and `-k` keeps the verified `.tar.gz` in place whether `gzip` exits 2
+    // on trailing bytes or 0 without writing the plain `.tar` (or an older `gzip` rejects `-n`/`-k`);
+    // when no valid plain `.tar` is produced, fall back to `tar`'s `-z` flag so callers receive the
+    // same inspection and extraction errors.
+    let plain_tar = join_root_rel(verify_dir, "archive.tar")
+    let is_posix = !(std.os.target() is .Windows)
+    let gzip_archive = if !verified_archive.starts_with("/") && is_posix {
+        "./$verified_archive"
+    } else {
+        verified_archive.clone()
+    }
+    let unpacked = tc_run_ok(["gzip", "-d", "-n", "-k", "--", gzip_archive]) && tc_is_regular_file_nofollow(plain_tar)
+    if unpacked {
+        std.os.unlink_quiet(verified_archive)
+    } else {
+        std.os.unlink_quiet(plain_tar)
+    }
+    let tar_z = if unpacked { "" } else { "z" }
+    let staged_tar = if unpacked { plain_tar } else { verified_archive.clone() }
+    // Prefix relative paths with ./ instead of passing GNU-only --force-local (which bsdtar
+    // rejects on Linux): both GNU tar and bsdtar treat a path with / before any : as local, and ./ or /
+    // also stops a leading - from being parsed as an option.
+    let tar_archive = if !staged_tar.starts_with("/") && is_posix {
+        "./$staged_tar"
+    } else {
+        staged_tar
+    }
+
+    // Inspect member paths (names) and entry types (rejecting symlinks/hard links) before extracting.
+    let list_out = provide { std.sys.SystemProcess } {
+        let cmd = std.sys.command("tar")
+        std.sys.arg(mut cmd, "-t${tar_z}f")
+        std.sys.arg(mut cmd, tar_archive.clone())
+        try {
+            let out = std.sys.Process.run_status(cmd)?
+            if exit_code(out.status) != 0u32 { return Result.Err("failed to inspect '$archive_name'") }
+            out.stdout.clone()
+        } catch {
+            std.sys.IoError { kind, .. } => return Result.Err("failed to inspect '$archive_name': $kind")
+        }
+    }
+    for raw_member in list_out.split("\n") {
+        let m = raw_member.trim()
+        if m == "" { continue }
+        if !toolchain_archive_member_safe(m) {
+            return Result.Err("'$archive_name' contains unsafe member path '$m'")
+        }
+    }
+    let verb_out = provide { std.sys.SystemProcess } {
+        let cmd = std.sys.command("tar")
+        std.sys.arg(mut cmd, "-tv${tar_z}f")
+        std.sys.arg(mut cmd, tar_archive.clone())
+        try {
+            let out = std.sys.Process.run_status(cmd)?
+            if exit_code(out.status) != 0u32 { return Result.Err("failed to inspect '$archive_name' entry types") }
+            out.stdout.clone()
+        } catch {
+            std.sys.IoError { kind, .. } => return Result.Err("failed to inspect '$archive_name' entry types: $kind")
+        }
+    }
+    for raw_line in verb_out.split("\n") {
+        let line = raw_line.trim()
+        if line == "" { continue }
+        let kind_ch = line.byte(0u64)
+        if kind_ch != '-' && kind_ch != 'd' {
+            return Result.Err("'$archive_name' contains a non-regular entry (only files and directories are permitted)")
+        }
+    }
+
+    let stage = try {
+        std.os.temp_dir(tc_dir, ".stage-$ver")?
+    } catch {
+        std.os.Errno { code } => return Result.Err("failed to create staging dir in '$tc_dir': errno $code")
+    }
+    let committed = false
+    defer {
+        if !committed { tc_rm_tree_best_effort(stage.clone()) }
+    }
+    tc_require_real_dir(stage.clone(), "staging directory")?
+
+    let extract_argv: Vec<str> = ["tar", "-x${tar_z}f", tar_archive.clone(), "-C", stage.clone()]
+    if !tc_run_ok(extract_argv) {
+        return Result.Err("failed to extract '$archive_name'")
+    }
+    let stage_blood = join_root_rel(stage, "blood")
+    if !tc_is_regular_file_nofollow(stage_blood) {
+        return Result.Err("'$archive_name' did not unpack a regular blood executable")
+    }
+    let stage_sysroot = join_root_rel(join_root_rel(stage, "std-store"), "sysroot.k2")
+    if !tc_is_regular_file_nofollow(stage_sysroot) {
+        return Result.Err("'$archive_name' did not unpack std-store/sysroot.k2")
+    }
+    if !(std.os.target() is .Windows) {
+        if !tc_run_ok(["chmod", "--", "+x", "$stage_blood"]) {
+            return Result.Err("failed to mark '$stage_blood' executable")
+        }
+        let stage_dev = join_root_rel(stage, "blood-dev")
+        if tc_is_regular_file_nofollow(stage_dev) {
+            if !tc_run_ok(["chmod", "--", "+x", "$stage_dev"]) {
+                return Result.Err("failed to mark '$stage_dev' executable")
+            }
+        }
+        if !tc_run_ok(["chmod", "--", "0755", stage.clone()]) {
+            return Result.Err("failed to set mode 0755 on staging directory '$stage'")
+        }
+    }
+    // Never publish receipt or provenance entries bundled by the archive: strip any existing
+    // entry before writing fresh validated content. `.archive-sha256` is always written;
+    // standalone installs omit only `.source-repo`.
+    let receipt_path = join_root_rel(stage, TC_ARCHIVE_SHA_FILE)
+    tc_remove_bundled_entry(receipt_path)?
+    try {
+        provide { std.sys.SystemFs } { std.sys.Fs.write(receipt_path, std.bytes.of_str("$expected\n"))? }
+    } catch {
+        std.sys.IoError { kind, .. } => return Result.Err("failed to write '$receipt_path': $kind")
+    }
+    let repo_path = join_root_rel(stage, TC_SOURCE_REPO_FILE)
+    tc_remove_bundled_entry(repo_path)?
+    if source_repo != "" {
+        try {
+            provide { std.sys.SystemFs } { std.sys.Fs.write(repo_path, std.bytes.of_str("$source_repo\n"))? }
+        } catch {
+            std.sys.IoError { kind, .. } => return Result.Err("failed to write '$repo_path': $kind")
+        }
+    }
+
+    // Serialize recheck, partial-dir cleanup, and atomic rename per version.
+    let lock_path = join_root_rel(tc_dir, ".install-$ver.lock")
+    let lock_fd = match acquire_lock_file(lock_path) {
+        Result.Ok(fd) => fd
+        Result.Err(msg) => return Result.Err(msg)
+    }
+    defer provide { std.sys.SystemFs } { std.sys.close_quiet(move lock_fd) }
+
+    tc_check_root_not_symlink(clean)?
+    if tc_install_complete(clean, ver) {
+        return Result.Ok(bin_path)
+    }
+    if tc_lstat_opt(target_dir) is Option.Some(st) {
+        if st.kind is std.sys.FileKind.Symlink {
+            let unlink_res = try { provide { std.sys.SystemFs } { std.sys.Fs.remove(target_dir)? } }
+            if unlink_res is Result.Err(std.sys.IoError { kind, .. }) && !(kind is std.sys.IoKind.NotFound) {
+                return Result.Err("failed to remove symlinked toolchain directory '$target_dir': $kind")
+            }
+        } else {
+            tc_rm_tree_best_effort(target_dir)
+        }
+    }
+    try {
+        provide { std.sys.SystemFs } { std.sys.Fs.rename(stage.clone(), target_dir)? }
+        committed = true
+    } catch {
+        std.sys.IoError { kind, .. } => return Result.Err("failed to move toolchain into '$target_dir': $kind")
+    }
+    Result.Ok(bin_path)
+}
+
+/// Download, verify, and atomically install Blood toolchain `ver` from `repo` into `tc_root`.
+/// Returns an already-complete install without touching the network; otherwise fails when
+/// `BLOOD_OFFLINE` is enabled.
+pub fn toolchain_install(tc_root: str, ver: str, repo: str, quiet: bool) -> Result<str, str> needs { std.os.Libc } {
+    toolchain_install_verified(tc_root, ver, repo, Option<str>.None, quiet)
+}
+
+/// Download, verify, and atomically install Blood toolchain `ver` from `repo` into `tc_root`.
+/// When `expected_sha256` is present it must be a 64-hex digest matching both the release
+/// manifest digest and the repository's `SHA256SUMS.txt` before the archive is downloaded.
+/// Fails before downloading when `BLOOD_OFFLINE` is enabled.
+pub fn toolchain_install_verified(
+    tc_root: str,
+    ver: str,
+    repo: str,
+    expected_sha256: Option<str>,
+    quiet: bool,
+) -> Result<str, str> needs { std.os.Libc } {
+    toolchain_install_inner(tc_root, ver, repo, expected_sha256, quiet, "")
+}
+
+priv fn toolchain_install_inner(
+    tc_root: str,
+    ver: str,
+    repo: str,
+    expected_sha256: Option<str>,
+    quiet: bool,
+    pre_notice: str,
+) -> Result<str, str> needs { std.os.Libc } {
+    if !pkg_toolchain_version_ok(ver) {
+        return Result.Err("invalid toolchain version '$ver': expected X.Y.Z (no leading 'v')")
+    }
+    tc_check_repo_slug(repo)?
+    if tc_root == "" {
+        return .Err("cannot determine toolchain directory (HOME/LOCALAPPDATA is unset or invalid)")
+    }
+    let clean = tc_normalize_root_path(tc_root)?
+    tc_check_root_not_symlink(clean)?
+    let want: Option<str> = match expected_sha256 {
+        Option.Some(raw_want) => {
+            if !tc_is_hex64(raw_want) {
+                return Result.Err("invalid expected SHA-256 digest")
+            }
+            Option<str>.Some(std.text.lower(raw_want))
+        }
+        Option.None => Option<str>.None,
+    }
+    let bin_path = toolchain_bin_path(clean, ver)
+    match want.clone() {
+        Option.None => {
+            if tc_install_complete(clean, ver) {
+                return Result.Ok(bin_path)
+            }
+        }
+        Option.Some(_) => {}
+    }
+    if env_switch_on(env_text(TOOLCHAIN_OFFLINE_ENV)) {
+        return Result.Err("cannot install toolchain $ver while offline (BLOOD_OFFLINE=1)")
+    }
+    let platform = toolchain_host_platform()?
+    if !quiet && pre_notice != "" {
+        let _ = try std.os.eprint(pre_notice)
+    }
+    let archive_name = toolchain_archive_name(ver, platform)
+    let tag = "v$ver"
+    if !quiet {
+        let _ = try std.os.eprint("blood: downloading toolchain $ver ($platform) from $repo...\n")
+    }
+    let dl_dir = try {
+        std.os.temp_dir(host_temp_dir(), "blood-tc-dl")?
+    } catch {
+        std.os.Errno { code } => return Result.Err("failed to create temp download dir: errno $code")
+    }
+    defer tc_rm_tree_best_effort(dl_dir.clone())
+    tc_require_real_dir(dl_dir.clone(), "download directory")?
+
+    let _ = tc_download_file(repo, tag, "SHA256SUMS.txt", dl_dir, TC_SHA256SUMS_MAX_BYTES)?
+    let sums_text = tc_read_small_file_nofollow(join_root_rel(dl_dir, "SHA256SUMS.txt"), TC_SHA256SUMS_MAX_BYTES)?
+    match want.clone() {
+        Option.Some(want_hex) => {
+            let from_sums = toolchain_parse_sha256sums(sums_text, archive_name)?
+            if from_sums != want_hex {
+                return Result.Err("SHA-256 mismatch for $archive_name: release manifest has $want_hex, $repo SHA256SUMS.txt has $from_sums")
+            }
+            if tc_install_complete(clean, ver) {
+                let receipt = tc_install_check_sha256(clean, ver, want_hex)
+                tc_install_receipt_ok(clean, ver, want_hex, receipt)?
+                return Result.Ok(bin_path)
+            }
+        }
+        Option.None => {}
+    }
+    let _ = tc_download_file(repo, tag, archive_name, dl_dir, TC_ARCHIVE_MAX_BYTES)?
+    let installed = toolchain_install_from_local(clean, ver, platform, join_root_rel(dl_dir, archive_name), sums_text, repo)?
+    match want {
+        Option.Some(want_hex) => {
+            let receipt = tc_install_check_sha256(clean, ver, want_hex)
+            tc_install_receipt_ok(clean, ver, want_hex, receipt)?
+        }
+        Option.None => {}
+    }
+    Result.Ok(installed)
+}
+
+/// Atomically replace symlink `name` under pinned `dir` with one pointing at `target`:
+/// refuse any existing non-symlink, create a unique `.tc-link*` staging directory inside
+/// `dir`, create `link` -> `target` there with `symlinkat(2)`, and `renameat(2)` it into place.
+/// Cleanup always removes the staged link, closes the staging descriptor, and removes the
+/// staging directory through `dir`, leaving no `.tc-link*` entries behind.
+priv fn tc_swap_symlink_at(dir: std.os.BorrowedDirFd, name: str, target: str, display_path: str) -> Result<(), str> needs { std.os.Libc } {
+    if std.os.target() is .Windows || std.os.target() is .Wasm {
+        return Result.Err("symlink switching is not supported on this platform")
+    }
+    tc_require_absent_or_symlink_at(dir, name, display_path)?
+    let pid: u32 = std.os.current_pid()
+    let nonce: u64 = std.rt.temp_nonce((pid & 0x7fff_ffffu32).to_i32(), "tc-link")
+    let attempt: u64 = 0u64
+    let stage_name: str = ""
+    loop {
+        attempt += 1u64
+        let candidate = ".tc-link-$pid-$nonce-$attempt"
+        let mk_res: Result<(), std.os.Errno> = try {
+            let _ = dir.mkdir_at_bytes(candidate, 0o700u32)?
+            Result.Ok(())
+        } catch {
+            std.os.Errno { code } => Result.Err(std.os.Errno { code })
+        }
+        match mk_res {
+            Result.Ok(_) => {
+                stage_name = candidate
+                break
+            }
+            Result.Err(err) => {
+                if err.code == std.os.EEXIST && attempt < 64u64 {
+                    continue
+                }
+                let kind = std.sys.io_of(err.code, display_path).kind
+                return Result.Err("failed to create temp dir for symlink '$display_path': $kind")
+            }
+        }
+    }
+    let opened: Result<std.os.DirFd, std.os.Errno> = try {
+        Result.Ok(dir.open_dir_at_nofollow(stage_name)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(std.os.Errno { code })
+    }
+    let stage_fd = match opened {
+        Result.Ok(fd) => fd
+        Result.Err(err) => {
+            let _ = try { let _ = dir.unlink_at(stage_name, std.os.AT_REMOVEDIR)?; 0i32 } catch {
+                std.os.Errno { .. } => 0i32
+            }
+            let kind = std.sys.io_of(err.code, display_path).kind
+            return Result.Err("failed to open temp dir for symlink '$display_path': $kind")
+        }
+    }
+    defer {
+        let _ = try { let _ = stage_fd.unlink_at("link", 0)?; 0i32 } catch {
+            std.os.Errno { .. } => 0i32
+        }
+        std.os.DirFd.close_quiet(move stage_fd)
+        let _ = try { let _ = dir.unlink_at(stage_name, std.os.AT_REMOVEDIR)?; 0i32 } catch {
+            std.os.Errno { .. } => 0i32
+        }
+    }
+    let sym_res: Result<(), std.os.Errno> = try {
+        stage_fd.borrow_dir().symlinkat(target, "link")?
+        Result.Ok(())
+    } catch {
+        std.os.Errno { code } => Result.Err(std.os.Errno { code })
+    }
+    match sym_res {
+        Result.Ok(_) => {}
+        Result.Err(err) => {
+            let kind = std.sys.io_of(err.code, display_path).kind
+            return Result.Err("failed to create symlink for '$display_path' -> '$target': $kind")
+        }
+    }
+    let ren_res: Result<(), std.os.Errno> = try {
+        stage_fd.borrow_dir().rename_at_bytes(b"link", dir, name)?
+        Result.Ok(())
+    } catch {
+        std.os.Errno { code } => Result.Err(std.os.Errno { code })
+    }
+    match ren_res {
+        Result.Ok(_) => {}
+        Result.Err(err) => {
+            let kind = std.sys.io_of(err.code, display_path).kind
+            return Result.Err("failed to swap symlink '$display_path' -> '$target': $kind")
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn tc_restore_or_unlink_symlink_at(dir: std.os.BorrowedDirFd, name: str, had_link: bool, prev_target: Option<str>) needs { std.os.Libc } {
+    if !had_link {
+        match tc_fstatat_entry(dir, name, name) {
+            Result.Ok(Option.Some(st)) => {
+                if std.sys.stat_meta(st).kind is std.sys.FileKind.Symlink {
+                    let _ = try { let _ = dir.unlink_at(name, 0)?; 0i32 } catch {
+                        std.os.Errno { .. } => 0i32
+                    }
+                }
+            }
+            Result.Ok(Option.None) => {}
+            Result.Err(_) => {}
+        }
+        return
+    }
+    if prev_target is Option.Some(old) {
+        let _ = tc_swap_symlink_at(dir, name, old, name)
+    }
+}
+
+/// Atomically point `<tc_root>/default` at `toolchains/v<ver>` and ensure `<tc_root>/bin/blood`
+/// (and `blood-dev` when present) symlink through `../default/`. Never touches `~/.local/bin/blood`.
+pub fn toolchain_set_default(tc_root: str, ver: str) -> Result<(), str> needs { std.os.Libc } {
+    toolchain_set_default_with(tc_root, ver, std.os.target())
+}
+
+/// Set the default toolchain using an explicit host platform for the preflight check.
+priv fn toolchain_set_default_with(
+    tc_root: str,
+    ver: str,
+    os: std.os.Os,
+) -> Result<(), str> needs { std.os.Libc } {
+    if !pkg_toolchain_version_ok(ver) {
+        return .Err("invalid toolchain version '$ver': expected X.Y.Z (no leading 'v')")
+    }
+    if os is .Windows | .Wasm {
+        let hint = "use $TOOLCHAIN_ENV=$ver or tools/install/install.ps1"
+        return .Err("blood toolchain default is not yet supported on this platform; $hint")
+    }
+    if tc_root == "" {
+        return .Err("cannot determine toolchain directory (HOME/LOCALAPPDATA is unset or invalid)")
+    }
+    let clean = tc_normalize_root_path(tc_root)?
+    tc_check_root_not_symlink(clean)?
+    if !tc_install_complete(clean, ver) {
+        return Result.Err("toolchain $ver is not installed; run `blood toolchain install $ver`")
+    }
+    let style = host_path_style()
+    let bin_dir = tc_bin_dir_for(style, clean)
+    if tc_is_symlink(bin_dir) {
+        return Result.Err("refusing to write into symlinked bin directory '$bin_dir'")
+    }
+    // Pin the existing real root directory once; never recreate a missing root.
+    let root_fd = tc_open_existing_root_fd(clean, ver)?
+    defer std.os.DirFd.close_quiet(move root_fd)
+    // Serialize concurrent default switches so shims and `default` never interleave.
+    let lock_display = join_root_rel(clean, ".default.lock")
+    let lock = provide { std.sys.SystemFs } {
+        tc_acquire_lock_at(root_fd.borrow_dir(), ".default.lock", lock_display)
+    }?
+    defer provide { std.sys.SystemFs } { blood.host.Lock.release(move lock) }
+    // Inspect the installed version through the pinned root descriptor.
+    let toolchains_dir = tc_toolchains_dir_for(style, clean)
+    let toolchains_open: Result<std.os.DirFd, std.os.Errno> = try {
+        Result.Ok(root_fd.open_dir_at_nofollow("toolchains")?)
+    } catch {
+        std.os.Errno { code } => Result.Err(std.os.Errno { code })
+    }
+    let toolchains_fd = match toolchains_open {
+        Result.Ok(fd) => fd
+        Result.Err(err) => {
+            if err.code == std.os.ELOOP || err.code == std.os.ENOTDIR {
+                match tc_fstatat_entry(root_fd.borrow_dir(), "toolchains", toolchains_dir) {
+                    Result.Ok(Option.Some(cst)) => {
+                        if std.sys.stat_meta(cst).kind is std.sys.FileKind.Symlink {
+                            return Result.Err("toolchain directory '$toolchains_dir' must be a directory, not a symlink")
+                        }
+                    }
+                    Result.Ok(Option.None) => {}
+                    Result.Err(_) => {}
+                }
+            }
+            return Result.Err("toolchain $ver is not installed; run `blood toolchain install $ver`")
+        }
+    }
+    defer std.os.DirFd.close_quiet(move toolchains_fd)
+    let ver_name = "v$ver"
+    let ver_open: Result<std.os.DirFd, std.os.Errno> = try {
+        Result.Ok(toolchains_fd.open_dir_at_nofollow(ver_name)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(std.os.Errno { code })
+    }
+    let ver_fd = match ver_open {
+        Result.Ok(fd) => fd
+        Result.Err(_) => return Result.Err("toolchain $ver is not installed; run `blood toolchain install $ver`")
+    }
+    defer std.os.DirFd.close_quiet(move ver_fd)
+    let version_dir = tc_version_dir_for(style, clean, ver)
+    let blood_rel = join_root_rel(version_dir, "blood")
+    let blood_entry = tc_fstatat_entry(ver_fd.borrow_dir(), "blood", blood_rel)?
+    let blood_ok: bool = match blood_entry {
+        Option.Some(cst) => {
+            let meta = std.sys.stat_meta(cst)
+            meta.kind is std.sys.FileKind.File && meta.len > 0u64 && (meta.mode & 73u16) != 0u16
+        }
+        Option.None => false
+    }
+    if !blood_ok {
+        return Result.Err("toolchain $ver is not installed; run `blood toolchain install $ver`")
+    }
+    let store_open: Result<std.os.DirFd, std.os.Errno> = try {
+        Result.Ok(ver_fd.open_dir_at_nofollow("std-store")?)
+    } catch {
+        std.os.Errno { code } => Result.Err(std.os.Errno { code })
+    }
+    let store_fd = match store_open {
+        Result.Ok(fd) => fd
+        Result.Err(_) => return Result.Err("toolchain $ver is not installed; run `blood toolchain install $ver`")
+    }
+    defer std.os.DirFd.close_quiet(move store_fd)
+    let sysroot_rel = join_root_rel(join_root_rel(version_dir, "std-store"), "sysroot.k2")
+    let sysroot_entry = tc_fstatat_entry(store_fd.borrow_dir(), "sysroot.k2", sysroot_rel)?
+    let sysroot_ok: bool = match sysroot_entry {
+        Option.Some(cst) => {
+            let meta = std.sys.stat_meta(cst)
+            meta.kind is std.sys.FileKind.File && meta.len > 0u64
+        }
+        Option.None => false
+    }
+    if !sysroot_ok {
+        return Result.Err("toolchain $ver is not installed; run `blood toolchain install $ver`")
+    }
+    let dev_rel = join_root_rel(version_dir, "blood-dev")
+    let dev_entry = tc_fstatat_entry(ver_fd.borrow_dir(), "blood-dev", dev_rel)?
+    let has_dev: bool = match dev_entry {
+        Option.Some(cst) => {
+            let meta = std.sys.stat_meta(cst)
+            meta.kind is std.sys.FileKind.File && meta.len > 0u64 && (meta.mode & 73u16) != 0u16
+        }
+        Option.None => false
+    }
+    // Open or create `bin` strictly relative to the pinned root descriptor.
+    let bin_entry = tc_fstatat_entry(root_fd.borrow_dir(), "bin", bin_dir)?
+    match bin_entry {
+        Option.Some(cst) => {
+            let kind = std.sys.stat_meta(cst).kind
+            if kind is std.sys.FileKind.Symlink {
+                return Result.Err("refusing to write into symlinked bin directory '$bin_dir'")
+            }
+            if !(kind is std.sys.FileKind.Dir) {
+                return Result.Err("bin directory '$bin_dir' must be a directory (${kind})")
+            }
+        }
+        Option.None => {
+            let mk_res: Result<(), std.os.Errno> = try {
+                let _ = root_fd.borrow_dir().mkdir_at_bytes(b"bin", 0o755u32)?
+                Result.Ok(())
+            } catch {
+                std.os.Errno { code } => Result.Err(std.os.Errno { code })
+            }
+            match mk_res {
+                Result.Ok(_) => {}
+                Result.Err(err) => if err.code != std.os.EEXIST {
+                    let kind = std.sys.io_of(err.code, bin_dir).kind
+                    return Result.Err("failed to create '$bin_dir': $kind")
+                }
+            }
+        }
+    }
+    let bin_open: Result<std.os.DirFd, std.os.Errno> = try {
+        Result.Ok(root_fd.open_dir_at_nofollow("bin")?)
+    } catch {
+        std.os.Errno { code } => Result.Err(std.os.Errno { code })
+    }
+    let bin_fd = match bin_open {
+        Result.Ok(fd) => fd
+        Result.Err(err) => {
+            let kind = std.sys.io_of(err.code, bin_dir).kind
+            if err.code == std.os.ELOOP || err.code == std.os.ENOTDIR {
+                match tc_fstatat_entry(root_fd.borrow_dir(), "bin", bin_dir) {
+                    Result.Ok(Option.Some(cst)) => {
+                        let entry_kind = std.sys.stat_meta(cst).kind
+                        if entry_kind is std.sys.FileKind.Symlink {
+                            return Result.Err("refusing to write into symlinked bin directory '$bin_dir'")
+                        }
+                        if !(entry_kind is std.sys.FileKind.Dir) {
+                            return Result.Err("bin directory '$bin_dir' must be a directory (${entry_kind})")
+                        }
+                    }
+                    Result.Ok(Option.None) | Result.Err(_) => {
+                        if err.code == std.os.ELOOP {
+                            return Result.Err("refusing to write into symlinked bin directory '$bin_dir'")
+                        }
+                    }
+                }
+            }
+            return Result.Err("failed to open '$bin_dir': $kind")
+        }
+    }
+    defer std.os.DirFd.close_quiet(move bin_fd)
+    let blood_link = join_root_rel(bin_dir, "blood")
+    let dev_link = join_root_rel(bin_dir, "blood-dev")
+    let default_link = join_root_rel(clean, "default")
+    // Refuse any non-symlink swap target, then snapshot existing shims before mutating anything.
+    tc_require_absent_or_symlink_at(bin_fd.borrow_dir(), "blood", blood_link)?
+    if has_dev {
+        tc_require_absent_or_symlink_at(bin_fd.borrow_dir(), "blood-dev", dev_link)?
+    }
+    tc_require_absent_or_symlink_at(root_fd.borrow_dir(), "default", default_link)?
+    let blood_now = tc_fstatat_entry(bin_fd.borrow_dir(), "blood", blood_link)?
+    let had_blood_link: bool = match blood_now {
+        Option.Some(cst) => std.sys.stat_meta(cst).kind is std.sys.FileKind.Symlink
+        Option.None => false
+    }
+    let prev_blood_target: Option<str> = if had_blood_link {
+        match tc_readlink_at_opt(bin_fd.borrow_dir(), "blood") {
+            Option.Some(target) => Option.Some(target)
+            Option.None => return Result.Err("failed to read existing symlink target for '$blood_link' before updating")
+        }
+    } else {
+        Option.None
+    }
+    let dev_now = tc_fstatat_entry(bin_fd.borrow_dir(), "blood-dev", dev_link)?
+    let had_dev_link: bool = match dev_now {
+        Option.Some(cst) => std.sys.stat_meta(cst).kind is std.sys.FileKind.Symlink
+        Option.None => false
+    }
+    let prev_dev_target: Option<str> = if has_dev && had_dev_link {
+        match tc_readlink_at_opt(bin_fd.borrow_dir(), "blood-dev") {
+            Option.Some(target) => Option.Some(target)
+            Option.None => return Result.Err("failed to read existing symlink target for '$dev_link' before updating")
+        }
+    } else {
+        Option.None
+    }
+    // Prepare relative shims before atomically swapping `default` as the single commit point.
+    tc_swap_symlink_at(bin_fd.borrow_dir(), "blood", "../default/blood", blood_link)?
+    if has_dev {
+        if tc_swap_symlink_at(bin_fd.borrow_dir(), "blood-dev", "../default/blood-dev", dev_link) is Result.Err(msg) {
+            tc_restore_or_unlink_symlink_at(bin_fd.borrow_dir(), "blood", had_blood_link, prev_blood_target)
+            return Result.Err(msg)
+        }
+    }
+    if tc_swap_symlink_at(root_fd.borrow_dir(), "default", "toolchains/v$ver", default_link) is Result.Err(msg) {
+        if has_dev {
+            tc_restore_or_unlink_symlink_at(bin_fd.borrow_dir(), "blood-dev", had_dev_link, prev_dev_target)
+        }
+        tc_restore_or_unlink_symlink_at(bin_fd.borrow_dir(), "blood", had_blood_link, prev_blood_target)
+        return Result.Err(msg)
+    }
+    // Remove stale blood-dev shim only after `default` has committed so a failed swap keeps the old one working.
+    if !has_dev && had_dev_link {
+        let stale_now = tc_fstatat_entry(bin_fd.borrow_dir(), "blood-dev", dev_link)?
+        let stale_is_link: bool = match stale_now {
+            Option.Some(cst) => std.sys.stat_meta(cst).kind is std.sys.FileKind.Symlink
+            Option.None => false
+        }
+        if stale_is_link {
+            let rm_res: Result<(), std.os.Errno> = try {
+                let _ = bin_fd.borrow_dir().unlink_at("blood-dev", 0)?
+                Result.Ok(())
+            } catch {
+                std.os.Errno { code } => Result.Err(std.os.Errno { code })
+            }
+            match rm_res {
+                Result.Ok(_) => {}
+                Result.Err(err) => {
+                    let kind = std.sys.io_of(err.code, dev_link).kind
+                    return Result.Err("failed to remove stale '$dev_link': $kind")
+                }
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn tc_ver_lt(a: str, b: str) -> bool {
+    let ap = [p.clone() for p in a.split(".")]
+    let bp = [p.clone() for p in b.split(".")]
+    if ap.len() != 3u64 || bp.len() != 3u64 { return a < b }
+    for i in 0..3u64 {
+        // Segments are ASCII digits with no leading zeroes, so length compares magnitude without overflow.
+        if ap[i].len() != bp[i].len() { return ap[i].len() < bp[i].len() }
+        if ap[i] != bp[i] { return ap[i] < bp[i] }
+    }
+    false
+}
+
+/// List installed toolchains under `<tc_root>/toolchains/` sorted in ascending semver order.
+pub fn toolchain_list(tc_root: str, active_ver: str) -> Result<Vec<ToolchainEntry>, str> needs { std.os.Libc } {
+    if tc_root == "" { return Result.Ok([]) }
+    let clean = tc_normalize_root_path(tc_root)?
+    if !tc_is_dir_nofollow(clean) { return Result.Ok([]) }
+    let style = host_path_style()
+    let default_ver = provide { std.sys.SystemFs } {
+        match (try std.sys.Fs.read_link(join_root_rel(clean, "default"))).ok() {
+            Option.Some(t) => if t.starts_with("toolchains/v") { t[12u64..t.len()].clone() } else { "" }
+            Option.None => ""
+        }
+    }
+    let tc_dir = tc_toolchains_dir_for(style, clean)
+    let entries = provide { std.sys.SystemFs } {
+        (try std.sys.Fs.list(tc_dir)).ok() ?? return Result.Ok([])
+    }
+    let vers: Vec<str> = []
+    for e in entries {
+        if !e.name.starts_with("v") { continue }
+        let ver = e.name[1u64..e.name.len()].clone()
+        if !pkg_toolchain_version_ok(ver) { continue }
+        if tc_install_complete(clean, ver) {
+            vers.push(ver)
+        }
+    }
+    // Insertion sort (small list of installed toolchains).
+    for i in 1..vers.len() {
+        let j = i
+        while j > 0u64 && tc_ver_lt(vers[j], vers[j - 1u64]) {
+            let tmp = vers[j - 1u64].clone()
+            vers[j - 1u64] = vers[j].clone()
+            vers[j] = tmp
+            j -= 1u64
+        }
+    }
+    let out: Vec<ToolchainEntry> = []
+    for v in vers {
+        out.push(ToolchainEntry {
+            version: v.clone(),
+            is_default: v == default_ver,
+            is_active: v == active_ver,
+        })
+    }
+    Result.Ok(out)
+}
+
+/// Reason `toolchain_check_pin` / `toolchain_use` refused a checkout `toolchain` pin.
+@derive(Eq)
+pub struct ToolchainPinError {
+    pub message: str
+}
+
+impl std.Show for ToolchainPinError {
+    fn show(x: Self, mut s: str) { s.push(x.message) }
+}
+
+/// Check whether `toolchain_use` allows pinning `version` on this host without touching any
+/// manifest. Rejects invalid `X.Y.Z` versions, pins older than `OLDEST_CHECKOUT_PIN`, and, on
+/// Windows, versions that are neither running nor installed.
+pub fn toolchain_check_pin(version: str) needs { std.os.Libc } fails { ToolchainPinError } {
+    let os = std.os.target()
+    let tc_root = if os is .Windows { toolchain_root_dir() } else { "" }
+    toolchain_check_pin_with(version, os, host_path_style(), tc_root, blood.BLOOD_VERSION)?
+}
+
+/// Shared pin-eligibility check for `toolchain_check_pin` and `toolchain_use_with`.
+priv fn toolchain_check_pin_with(
+    version: str,
+    os: std.os.Os,
+    style: PathStyle,
+    tc_root: str,
+    current_ver: str,
+) needs { std.os.Libc } fails { ToolchainPinError } {
+    if !pkg_toolchain_version_ok(version) {
+        fail ToolchainPinError {
+            message: "invalid toolchain version '$version': expected X.Y.Z (no leading 'v')",
+        }
+    }
+    if tc_pin_too_old(version) {
+        let head = "toolchain $version is older than the minimum allowed checkout pin"
+        fail ToolchainPinError {
+            message: "$head $OLDEST_CHECKOUT_PIN; choose $OLDEST_CHECKOUT_PIN or newer",
+        }
+    }
+    if os is .Windows && version != current_ver {
+        if tc_root == "" {
+            fail ToolchainPinError {
+                message: "cannot determine toolchain directory (LOCALAPPDATA is unset or invalid)",
+            }
+        }
+        if !tc_install_complete_for(os, style, tc_root, version) {
+            let cmd = tc_win_install_command(version)
+            fail ToolchainPinError {
+                message: "toolchain $version is not installed; install it with `$cmd`",
+            }
+        }
+    }
+}
+
+/// Update `toolchain: "<ver>"` in the enclosing root manifest (`workspace.blood` preferred over
+/// standalone `package.blood`) and write it atomically. Refuses pins older than
+/// `OLDEST_CHECKOUT_PIN` and, on Windows, versions that are neither running nor installed.
+pub fn toolchain_use(start_dir: str, ver: str) -> Result<(str, bool), str> needs { std.os.Libc } {
+    let os = std.os.target()
+    let tc_root = if os is .Windows { toolchain_root_dir() } else { "" }
+    toolchain_use_with(start_dir, ver, os, host_path_style(), tc_root, blood.BLOOD_VERSION)
+}
+
+/// Pin `ver` using explicit host platform, path style, toolchain root, and running version.
+priv fn toolchain_use_with(
+    start_dir: str,
+    ver: str,
+    os: std.os.Os,
+    style: PathStyle,
+    tc_root: str,
+    current_ver: str,
+) -> Result<(str, bool), str> needs { std.os.Libc } {
+    try { toolchain_check_pin_with(ver, os, style, tc_root, current_ver)? } catch {
+        ToolchainPinError { message } => return .Err(message)
+    }
+    let disk = system_disk()
+    let Option.Some(root) = pkg_root_above(mut disk, start_dir) else {
+        return Result.Err("no workspace.blood or package.blood found above '$start_dir'")
+    }
+    // Resolve the enclosing root to an absolute real path before resolving the workspace lock and
+    // manifest paths, so a relative climb (`..`, `../..`) stays anchored.
+    let abs_root = try {
+        provide { std.sys.SystemFs } { std.sys.Fs.resolve(root)? }
+    } catch {
+        std.sys.IoError { kind, .. } => return Result.Err("failed to resolve '$root': $kind")
+    }
+    // Serialize manifest inspection and mutations on the same workspace `pkg-mutation` lock
+    // used by `pkg_with_commit_lock`, so manifest choice and edits happen under one lock.
+    let lock_path = match (try resolve_workspace_lock_path(abs_root, "pkg-mutation")) {
+        .Ok(path) => path
+        .Err(err) => return .Err("failed to resolve workspace commit lock for '$abs_root': ${err.message()}")
+    }
+    let lock_fd = match acquire_lock_file(lock_path) {
+        Result.Ok(fd) => fd
+        Result.Err(msg) => return Result.Err(msg)
+    }
+    defer provide { std.sys.SystemFs } { std.sys.close_quiet(move lock_fd) }
+
+    let chosen = try {
+        let .Some(path) = pkg_root_manifest_path(mut disk, abs_root)? else {
+            return .Err("no workspace.blood or package.blood found in '$abs_root'")
+        }
+        path
+    } catch {
+        WorkspaceFault.Missing { path } | WorkspaceFault.Unreadable { path } | WorkspaceFault.Malformed { path, .. } => {
+            return .Err("failed to inspect '$path'")
+        }
+    }
+
+    let chosen_stat = try {
+        provide { std.sys.SystemFs } { std.sys.Fs.lstat(chosen)? }
+    } catch {
+        std.sys.IoError { kind, .. } => return Result.Err("failed to stat '$chosen': $kind")
+    }
+    if chosen_stat.kind is std.sys.FileKind.Symlink {
+        return Result.Err("refusing to replace symlinked manifest '$chosen'")
+    }
+    if !(chosen_stat.kind is std.sys.FileKind.File) {
+        return Result.Err("refusing to replace non-regular manifest '$chosen' (${chosen_stat.kind})")
+    }
+    let orig_mode: u16 = chosen_stat.mode
+    let orig = try { pkg_file_text(mut disk, chosen)? } catch {
+        WorkspaceFault.Missing { .. } | WorkspaceFault.Unreadable { .. } | WorkspaceFault.Malformed { .. } => {
+            return Result.Err("failed to read '$chosen'")
+        }
+    }
+    let outcome = try { manifest_set_toolchain(orig, ver)? } catch {
+        blood.Rejected { .. } => return Result.Err("$chosen: not a valid Workspace or Package manifest")
+        err => return Result.Err("$chosen: ${pkg_error_plain(err)}")
+    }
+    if !outcome.changed {
+        return Result.Ok((chosen, false))
+    }
+    let _ = try {
+        disk_replace_with_mode(
+            mut disk,
+            chosen,
+            std.bytes.of_str(outcome.text),
+            std.os.Durability.Synced,
+            (orig_mode & 511u16).to_u32(),
+        )?
+    } catch {
+        IoFailed { path, code } => return Result.Err("failed to replace '$path': errno $code")
+    }
+    Result.Ok((chosen, true))
+}
+
+/// How pre-load dispatch handles a missing toolchain version.
+@derive(Copy, std.Eq, std.Show)
+priv enum ToolchainInstallPolicy {
+    Deny
+    Prompt
+    Auto
+}
+
+/// Decide whether pre-load dispatch should deny, prompt for, or automatically download a missing
+/// toolchain based on the caller's `install` mode, `BLOOD_TOOLCHAIN_AUTO`, and `BLOOD_OFFLINE`.
+priv fn toolchain_install_policy(install: ToolchainInstallMode, env_auto: str, env_offline: str) -> ToolchainInstallPolicy {
+    if install is .Deny || env_switch_on(env_offline) { return .Deny }
+    let trimmed = env_auto.trim()
+    if trimmed == "" { return .Prompt }
+    if env_switch_on(trimmed) { return .Auto }
+    .Deny
+}
+
+/// Format `toolchain list` output lines (`*` on active, `(default)` on default).
+pub fn toolchain_format_list(entries: Vec<ToolchainEntry>) -> str {
+    if entries.len() == 0u64 {
+        return "no toolchains installed\n"
+    }
+    let out = ""
+    for e in entries {
+        let mark = if e.is_active { "* " } else { "  " }
+        let suffix = if e.is_default { " (default)" } else { "" }
+        out.push("${mark}${e.version}${suffix}\n")
+    }
+    out
+}
+
+/// Execute `blood toolchain <subcommand> [args...]` (`StorePolicy.NoStore`).
+/// Returns `(output, exit_code)`.
+pub fn toolchain_exec(args: Vec<str>) -> (str, u8) needs { std.os.Libc } {
+    if args.len() == 0u64 {
+        return ("usage: blood toolchain install <ver> | list | default <ver> | use <ver>\n", 2u8)
+    }
+    let sub = args[0u64]
+    let tc_root = toolchain_root_dir()
+    if sub == "list" {
+        if args.len() != 1u64 {
+            return ("blood: `toolchain list` takes no arguments\n", 2u8)
+        }
+        match toolchain_list(tc_root, blood.BLOOD_VERSION) {
+            Result.Ok(entries) => (toolchain_format_list(entries), 0u8)
+            Result.Err(msg) => ("blood: $msg\n", 2u8)
+        }
+    } else if sub == "install" {
+        if args.len() != 2u64 {
+            return ("usage: blood toolchain install <ver>\n", 2u8)
+        }
+        let ver = args[1u64]
+        let repo = match toolchain_release_repo() {
+            Result.Ok(r) => r
+            Result.Err(msg) => return ("blood: $msg\n", 2u8)
+        }
+        match toolchain_install(tc_root, ver, repo, false) {
+            Result.Ok(bin) => {
+                let out = "installed toolchain $ver ($bin)\n"
+                if tc_normalize_root_path(tc_root) is Result.Ok(clean) {
+                    out.push(update_release_docs_lines(clean, ver, host_path_style()))
+                }
+                (out, 0u8)
+            }
+            Result.Err(msg) => ("blood: $msg\n", 2u8)
+        }
+    } else if sub == "default" {
+        if args.len() != 2u64 {
+            return ("usage: blood toolchain default <ver>\n", 2u8)
+        }
+        let ver = args[1u64]
+        match toolchain_set_default(tc_root, ver) {
+            Result.Ok(()) => ("default toolchain set to $ver\n", 0u8)
+            Result.Err(msg) => ("blood: $msg\n", 2u8)
+        }
+    } else if sub == "use" {
+        if args.len() != 2u64 {
+            return ("usage: blood toolchain use <ver>\n", 2u8)
+        }
+        let ver = args[1u64]
+        match toolchain_use(".", ver) {
+            Result.Ok((path, true)) => {
+                let out = "pinned toolchain $ver in $path\n"
+                if tc_root != "" && tc_normalize_root_path(tc_root) is Result.Ok(clean) && tc_check_root_not_symlink(clean) is Result.Ok(()) {
+                    out.push(update_release_docs_lines(clean, ver, host_path_style()))
+                }
+                out.push(update_migrate_hint_for(std.os.target()))
+                out.push(UPDATE_PKG_HINT)
+                (out, 0u8)
+            }
+            Result.Ok((path, false)) => ("toolchain $ver already pinned in $path\n", 0u8)
+            Result.Err(msg) => ("blood: $msg\n", 2u8)
+        }
+    } else {
+        ("blood: unknown toolchain subcommand '$sub' (expected install, list, default, or use)\n", 2u8)
+    }
+}

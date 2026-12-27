@@ -1,0 +1,677 @@
+namespace bench.conc
+
+// (3) 10k custom multi-step workflows (DB -> sleep -> HTTP [+503 retry] -> branch -> lock + commit),
+// comparing an explicit single-thread state machine (sm) over TimerHeap + std.sys.Poll
+// against bounded PoolTasks (tasks) using for_n_unordered + http.Client.Reactor.
+
+pub struct WfResult {
+    pub impl_name: str,
+    pub count: u64,
+    pub started: u64,
+    pub completed: u64,
+    pub cleaned_up: u64,
+    pub failed: u64,
+    pub retries: u64,
+    pub branches: u64,
+    pub peak_waiting: u64,
+    pub peak_http_open: u64,
+    pub wall_ms: u64,
+    pub cancel_delay_us: u64,
+    pub rss_delta_kib: u64,
+    pub rss_kib: u64,
+    pub checksum: u64,
+    pub db_rows_done: u64,
+}
+
+@derive(Copy)
+priv struct WfLedger {
+    committed: u64 = 0u64,
+    checksum: u64 = 0u64,
+}
+
+priv fn wf_open_db() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory([], .Exclusive)?
+    if (try db.exec("CREATE TABLE wf(id INTEGER PRIMARY KEY, state TEXT NOT NULL)")) is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    if (try db.exec("CREATE TABLE audit(id INTEGER PRIMARY KEY, note TEXT NOT NULL)")) is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    move db
+}
+
+priv fn wf_db_exec_direct(mut db: bsqlite.Database, sql: str, id: u64) -> bool needs { std.sys.Fs } {
+    let params: [bsqlite.OwnedVal; 1] = [bsqlite.OwnedVal.Int(id.to_i64())]
+    (try db.exec_params(sql, params)) is .Ok(_)
+}
+
+priv struct DbReq {
+    op: u8,
+    id: u64,
+    reply: std.sync.Sink<bool>,
+}
+
+priv fn wf_db_actor(rx: std.sync.Channel<DbReq>, ready: std.sync.Channel<bool>) needs { std.sys.Fs } {
+    let db = match (try wf_open_db()) {
+        .Ok(d) => move d
+        .Err(_) => {
+            let _ = ready.send(false)
+            return
+        }
+    }
+    defer bsqlite.Database.close(move db)
+    let _ = ready.send(true)
+    loop {
+        let .Ok(req) = (try rx.recv()) else { break }
+        let DbReq { op, id, reply } = move req
+        let sql = if op == 0u8 { "INSERT INTO wf(id, state) VALUES (?, 'started')" }
+            else if op == 1u8 { "INSERT INTO audit(id, note) VALUES (?, 'even')" }
+            else if op == 2u8 { "UPDATE wf SET state='done' WHERE id=?" }
+            else if op == 3u8 { "UPDATE wf SET state='cancelled' WHERE id=?" }
+            else { "UPDATE wf SET state='failed' WHERE id=?" }
+        let ok = wf_db_exec_direct(mut db, sql, id)
+        let _ = reply.send(ok)
+        std.sync.Sink.release<bool>(move reply)
+    }
+}
+
+priv fn wf_db_call(tx: std.sync.Channel<DbReq>, op: u8, id: u64) -> bool {
+    let rch = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release<bool>(move rch)
+    let sink = rch.sink()
+    match tx.send(DbReq { op, id, reply: move sink }) {
+        .Ok(_) => rch.recv() catch { std.sync.ChannelClosed {} => false }
+        .Err(std.sync.SendError.Full { item }) | .Err(std.sync.SendError.Closed { item }) => {
+            let DbReq { reply, .. } = move item
+            std.sync.Sink.release<bool>(move reply)
+            false
+        }
+    }
+}
+
+priv fn wf_ledger_commit(ledger: std.sync.Shared<std.sync.Mutex<WfLedger>>, id: u64, attempts: u64) {
+    let tag = checksum_tag(id, attempts)
+    std.sync.Shared.with_mutex<WfLedger, ()>(ledger, |mut l| {
+        l.committed += 1
+        l.checksum = checksum_add(l.checksum, tag)
+    })
+}
+
+priv fn wf_ledger_snap(ledger: std.sync.Shared<std.sync.Mutex<WfLedger>>) -> (u64, u64) {
+    std.sync.Shared.with_mutex<WfLedger, (u64, u64)>(ledger, |mut l| (l.committed, l.checksum))
+}
+
+@derive(Copy, std.Eq)
+priv enum SmState {
+    Sleeping,
+    HttpConnecting,
+    HttpWriting,
+    HttpReading,
+    RetrySleeping,
+    Done,
+    Cancelled,
+}
+
+priv struct SmWorkflow {
+    state: SmState = SmState.Done,
+    attempts: u64 = 0u64,
+    req_bytes: Vec<u8>,
+    tx_off: u64 = 0u64,
+    rx: std.bytes.Bytes,
+}
+
+priv fn sm_start_http(
+    id: u64,
+    shards: u64,
+    port: u16,
+    mut wfs: Vec<SmWorkflow>,
+    mut fds: Vec<Option<std.os.Fd>>,
+    mut poller: std.sys.Poller,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let shard = id % shards
+    let host = loopback_str(shard)
+    let wire = "GET /wf/$id HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n"
+    wfs[id].req_bytes = std.bytes.of_str(wire)
+    wfs[id].tx_off = 0u64
+    wfs[id].rx.clear()
+    wfs[id].attempts += 1
+
+    match (try std.sys.Net.connect_start(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(loopback_ip(shard)), port))) {
+        .Ok(cs) => {
+            let (fd, connected) = match move cs {
+                std.os.TcpConnectStart.Connected { fd } => (move fd, true)
+                std.os.TcpConnectStart.InProgress { fd } => (move fd, false)
+            }
+            let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[id], .Some(move fd))
+            if move prev is .Some(old) { std.sys.Net.close_quiet(move old) }
+            if connected {
+                wfs[id].state = SmState.HttpWriting
+                let sent = if fds[id] is .Some(ref_fd) { send_slice_nb(ref_fd, wfs[id].req_bytes.view_of()) } else { -2i64 }
+                if sent < -1i64 { return false }
+                let n = if sent > 0i64 { sent.to_u64() } else { 0u64 }
+                wfs[id].tx_off = n
+                let flags: std.sys.Interest = if n >= wfs[id].req_bytes.len() {
+                    wfs[id].state = SmState.HttpReading
+                    std.sys.Interest.of(.Readable)
+                } else {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                }
+                let reg_ok = if fds[id] is .Some(ref_fd) {
+                    (try std.sys.Poll.register_fd(mut poller, ref_fd.borrow(), std.sys.Token { raw: id }, flags)) is .Ok(_)
+                } else { false }
+                if !reg_ok { return false }
+            } else {
+                wfs[id].state = SmState.HttpConnecting
+                let reg_ok = if fds[id] is .Some(ref_fd) {
+                    (try std.sys.Poll.register_fd(mut poller, ref_fd.borrow(), std.sys.Token { raw: id }, std.sys.Interest.of(.Writable))) is .Ok(_)
+                } else { false }
+                if !reg_ok { return false }
+            }
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn sm_close_fd(id: u64, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[id], .None)
+    if move prev is .Some(old) {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, old.borrow())
+        std.sys.Net.close_quiet(move old)
+    }
+}
+
+priv fn run_workflows_sm(
+    count: u64,
+    shards: u64,
+    port: u16,
+    sleep_ms: u64,
+    retry_ms: u64,
+    cancel_at_ms: u64,
+    srv_ctrs: std.sync.Shared<ArenaCounters>,
+) -> WfResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    let rss0 = read_vm_rss_kib()
+    let db = match (try wf_open_db()) {
+        .Ok(d) => move d
+        .Err(_) => return WfResult { impl_name: "sm", count, started: 0, completed: 0, cleaned_up: 0, failed: count, retries: 0, branches: 0, peak_waiting: 0, peak_http_open: 0, wall_ms: 0, cancel_delay_us: 0, rss_delta_kib: 0, rss_kib: 0, checksum: 0, db_rows_done: 0 }
+    }
+    defer bsqlite.Database.close(move db)
+    let ledger = std.sync.Shared.new_mutex<WfLedger>(WfLedger {})
+    defer std.sync.Shared.release_mutex<WfLedger>(move ledger)
+
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return WfResult { impl_name: "sm", count, started: 0, completed: 0, cleaned_up: 0, failed: count, retries: 0, branches: 0, peak_waiting: 0, peak_http_open: 0, wall_ms: 0, cancel_delay_us: 0, rss_delta_kib: 0, rss_kib: 0, checksum: 0, db_rows_done: 0 }
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    let wfs: Vec<SmWorkflow> = []
+    let fds = Vec.new_linear<Option<std.os.Fd>>()
+    let timers = std.sys.TimerHeap.new()
+    let events: Vec<std.sys.PollEvent> = []
+
+    let t0 = std.sys.Clock.now()
+    let cancel_at_ns = if cancel_at_ms > 0 { t0 + cancel_at_ms * 1_000_000u64 } else { 0u64 }
+    let sleep_ns = sleep_ms * 1_000_000u64
+    let retry_ns = retry_ms * 1_000_000u64
+
+    let started = 0u64
+    let completed = 0u64
+    let cleaned_up = 0u64
+    let failed = 0u64
+    let retries = 0u64
+    let branches = 0u64
+    let waiting = 0u64
+    let peak_waiting = 0u64
+    let peak_rss = rss0
+    let cancel_fire_ns = 0u64
+    let cancel_done_ns = 0u64
+
+    // Step 1: start all `count` workflows into DB and arm sleep timers.
+    for i in 0..count {
+        let now = std.sys.Clock.now()
+        if cancel_at_ns > 0 && now >= cancel_at_ns { break }
+        if !wf_db_exec_direct(mut db, "INSERT INTO wf(id, state) VALUES (?, 'started')", i) {
+            failed += 1
+            break
+        }
+        wfs.push(SmWorkflow { state: SmState.Sleeping, req_bytes: [], rx: std.bytes.Bytes.new() })
+        fds.push_linear(.None)
+        timers.set(i, .Some(now + sleep_ns))
+        started += 1
+        waiting += 1
+        if waiting > peak_waiting { peak_waiting = waiting }
+    }
+    let rss_mid = read_vm_rss_kib()
+    if rss_mid > peak_rss { peak_rss = rss_mid }
+
+    let deadline_ns = t0 + 120_000_000_000u64
+    let cancelled = false
+    while waiting > 0 && std.sys.Clock.now() < deadline_ns {
+        let now = std.sys.Clock.now()
+        if cancel_at_ns > 0 && !cancelled && now >= cancel_at_ns {
+            cancelled = true
+            cancel_fire_ns = now
+            for i in 0..wfs.len() {
+                if !(wfs[i].state is SmState.Done || wfs[i].state is SmState.Cancelled) {
+                    timers.set(i, .None)
+                    sm_close_fd(i, mut fds, mut poller)
+                    wfs[i].req_bytes = []
+                    wfs[i].rx = std.bytes.Bytes.new()
+                    wfs[i].state = SmState.Cancelled
+                    if wf_db_exec_direct(mut db, "UPDATE wf SET state='cancelled' WHERE id=?", i) {
+                        cleaned_up += 1
+                    } else {
+                        failed += 1
+                    }
+                    waiting -= 1
+                }
+            }
+            cancel_done_ns = std.sys.Clock.now()
+            break
+        }
+
+        // Fire due sleep/retry timers in batches of 256 so connects drain smoothly.
+        let launched = 0u64
+        while launched < 256u64 {
+            let .Some(id) = timers.pop_due(now) else { break }
+            if id >= wfs.len() { continue }
+            if wfs[id].state is SmState.Sleeping || wfs[id].state is SmState.RetrySleeping {
+                if !sm_start_http(id, shards, port, mut wfs, mut fds, mut poller) {
+                    sm_close_fd(id, mut fds, mut poller)
+                    let _ = wf_db_exec_direct(mut db, "UPDATE wf SET state='failed' WHERE id=?", id)
+                    wfs[id].state = SmState.Done
+                    failed += 1
+                    waiting -= 1
+                }
+                launched += 1
+            }
+        }
+
+        if waiting == 0 { break }
+        events.clear()
+        let wait_ns = if launched >= 256u64 { 0u64 } else { 1_000_000u64 }
+        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))
+        let ev_now = std.sys.Clock.now()
+
+        for k in 0..events.len() {
+            let id = events[k].token.raw
+            if id >= wfs.len() { continue }
+            let st = wfs[id].state
+            if st is SmState.Done || st is SmState.Cancelled || st is SmState.Sleeping || st is SmState.RetrySleeping { continue }
+
+            let err = false
+            if wfs[id].state is SmState.HttpConnecting {
+                let ok = if fds[id] is .Some(ref_fd) { (try std.sys.Net.connect_finish(ref_fd)) is .Ok(_) } else { false }
+                if !ok { err = true } else { wfs[id].state = SmState.HttpWriting }
+            }
+
+            if !err && wfs[id].state is SmState.HttpWriting {
+                let off = wfs[id].tx_off
+                let v = wfs[id].req_bytes.view_of()
+                let sent = if fds[id] is .Some(ref_fd) { send_slice_nb(ref_fd, v[off..v.len()]) } else { -2i64 }
+                if sent < -1i64 {
+                    err = true
+                } else if sent > 0i64 {
+                    wfs[id].tx_off += sent.to_u64()
+                    if wfs[id].tx_off >= v.len() {
+                        wfs[id].state = SmState.HttpReading
+                        wfs[id].req_bytes = []
+                        if !poll_modify_slot(mut poller, fds, id, false) {
+                            err = true
+                        }
+                    }
+                }
+                if !err && wfs[id].state is SmState.HttpWriting {
+                    if poll_modify_slot(mut poller, fds, id, true) {
+                        continue
+                    }
+                    err = true
+                }
+            }
+
+            if !err && wfs[id].state is SmState.HttpReading {
+                let got = if fds[id] is .Some(ref_fd) { recv_nb(ref_fd, mut wfs[id].rx, 256) } else { -2i64 }
+                if got == 0i64 || got < -1i64 {
+                    err = true
+                } else if got > 0i64 {
+                    if find_head_end(wfs[id].rx.view_of()) is .Some(hend) {
+                        let v = wfs[id].rx.view_of()
+                        let is_200 = hend >= 12u64 && v[9] == '2' && v[10] == '0' && v[11] == '0'
+                        let is_503 = hend >= 12u64 && v[9] == '5' && v[10] == '0' && v[11] == '3'
+                        let need_body = if is_503 { 5u64 } else { 2u64 }
+                        if wfs[id].rx.len() >= hend + need_body {
+                            sm_close_fd(id, mut fds, mut poller)
+                            wfs[id].rx = std.bytes.Bytes.new()
+                            if is_503 && wfs[id].attempts < 3u64 {
+                                retries += 1
+                                wfs[id].state = SmState.RetrySleeping
+                                timers.set(id, .Some(ev_now + retry_ns))
+                            } else if is_200 {
+                                // Step 4: branch on even id.
+                                let db_ok = true
+                                if id % 2u64 == 0u64 {
+                                    if wf_db_exec_direct(mut db, "INSERT INTO audit(id, note) VALUES (?, 'even')", id) {
+                                        branches += 1
+                                    } else {
+                                        db_ok = false
+                                    }
+                                }
+                                // Step 5: lock + commit + checksum.
+                                if db_ok && wf_db_exec_direct(mut db, "UPDATE wf SET state='done' WHERE id=?", id) {
+                                    wf_ledger_commit(ledger, id, wfs[id].attempts)
+                                    wfs[id].state = SmState.Done
+                                    completed += 1
+                                    waiting -= 1
+                                } else {
+                                    err = true
+                                }
+                            } else {
+                                err = true
+                            }
+                        }
+                    }
+                }
+            }
+
+            if err {
+                sm_close_fd(id, mut fds, mut poller)
+                wfs[id].req_bytes = []
+                wfs[id].rx = std.bytes.Bytes.new()
+                let _ = wf_db_exec_direct(mut db, "UPDATE wf SET state='failed' WHERE id=?", id)
+                wfs[id].state = SmState.Done
+                failed += 1
+                waiting -= 1
+            }
+        }
+    }
+
+    if waiting > 0 { failed += waiting }
+    let rss_end = read_vm_rss_kib()
+    if rss_end > peak_rss { peak_rss = rss_end }
+    Vec.drain_with<Option<std.os.Fd>>(move fds) { move opt =>
+        if move opt is .Some(old) { std.sys.Net.close_quiet(move old) }
+    }
+    let t1 = std.sys.Clock.now()
+    let (committed, ck) = wf_ledger_snap(ledger)
+    let srv_snap = ctr_snap(srv_ctrs)
+    let cancel_us = if cancel_done_ns > cancel_fire_ns { (cancel_done_ns - cancel_fire_ns) / 1000u64 } else { 0u64 }
+    let delta_kib = if peak_rss > rss0 { peak_rss - rss0 } else { 0u64 }
+    WfResult {
+        impl_name: "sm",
+        count,
+        started,
+        completed,
+        cleaned_up,
+        failed,
+        retries,
+        branches,
+        peak_waiting,
+        peak_http_open: srv_snap.peak,
+        wall_ms: (t1 - t0) / 1_000_000u64,
+        cancel_delay_us: cancel_us,
+        rss_delta_kib: delta_kib,
+        rss_kib: read_vm_hwm_kib(),
+        checksum: ck,
+        db_rows_done: committed,
+    }
+}
+
+priv fn run_workflows_tasks(
+    count: u64,
+    concurrency_in: u64,
+    shards: u64,
+    port: u16,
+    sleep_ms: u64,
+    retry_ms: u64,
+    cancel_at_ms: u64,
+    srv_ctrs: std.sync.Shared<ArenaCounters>,
+) -> WfResult needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks } {
+    let conc = std.num.clamp<u64>(concurrency_in, 1, MAX_TASK_CONCURRENCY)
+    let rss0 = read_vm_rss_kib()
+    let db_ch = std.sync.Channel.unbounded<DbReq>()
+    defer std.sync.Channel.close_drain<DbReq>(move db_ch) { move req =>
+        let DbReq { reply, .. } = move req
+        std.sync.Sink.release<bool>(move reply)
+    }
+    let db_ready = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release<bool>(move db_ready)
+    let ledger = std.sync.Shared.new_mutex<WfLedger>(WfLedger {})
+    defer std.sync.Shared.release_mutex<WfLedger>(move ledger)
+    let ctrs = counters_new()
+    defer std.sync.Shared.release<ArenaCounters>(move ctrs)
+    let started_at = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move started_at)
+    let peak_rss_at = std.sync.Shared.new_atomic<u64>(rss0)
+    defer std.sync.Shared.release_atomic(move peak_rss_at)
+
+    let cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+        .with_max_idle_per_host(0)
+        .with_max_idle_total(0)
+
+    let t0 = std.sys.Clock.now()
+    let cancel_fire_ns = if cancel_at_ms > 0 { t0 + cancel_at_ms * 1_000_000u64 } else { 0u64 }
+    let deadline_d = if cancel_at_ms > 0 { std.time.millis(cancel_at_ms.to_i64()) } else { std.time.seconds(120) }
+
+    scope {
+        let db_task = fork { wf_db_actor(db_ch, db_ready) }
+        let db_ok = db_ready.recv() catch { std.sync.ChannelClosed {} => false }
+        if !db_ok {
+            std.sync.Channel.close(db_ch)
+            db_task.join_ok()
+            return WfResult { impl_name: "tasks", count, started: 0, completed: 0, cleaned_up: 0, failed: count, retries: 0, branches: 0, peak_waiting: 0, peak_http_open: 0, wall_ms: 0, cancel_delay_us: 0, rss_delta_kib: 0, rss_kib: 0, checksum: 0, db_rows_done: 0 }
+        }
+        provide { http.Client.Reactor(cfg) } {
+        let _: Option<()> = try {
+            with_timeout(deadline_d) {
+                std.tasks.for_n_unordered(count, conc) { id =>
+                    if std.tasks.scope_cancelled() { return }
+                    let s_idx = wf_bump_started(started_at)
+                    if s_idx == std.num.min<u64>(count, conc) { wf_sample_rss_max(peak_rss_at, read_vm_rss_kib()) }
+                    if !wf_db_call(db_ch, 0u8, id) {
+                        ctr_add_fail(ctrs, 1)
+                        return
+                    }
+                    let _ = ctr_enter(ctrs)
+                    let finished = false
+                    defer {
+                        ctr_leave(ctrs)
+                        if !finished {
+                            if wf_db_call(db_ch, 3u8, id) {
+                                ctr_add_cleanup(ctrs, std.sys.Clock.now())
+                            } else {
+                                ctr_add_fail(ctrs, 1)
+                            }
+                        }
+                    }
+                    if sleep_ms > 0 {
+                        if (try std.tasks.sleep(std.time.millis(sleep_ms.to_i64()))) is .Err(_) { return }
+                    }
+                    let host = loopback_str(id % shards)
+                    let url = "http://$host:$port/wf/$id"
+                    let attempts = 0u64
+                    let ok = loop {
+                        if std.tasks.scope_cancelled() { break false }
+                        attempts += 1
+                        let resp_opt: Option<http.ClientResponse> = try { http.Client.get(url)? }
+                        let .Some(resp) = resp_opt else { break false }
+                        if resp.status == 200u16 { break true }
+                        if resp.status == 503u16 && attempts < 3u64 {
+                            ctr_add_retry(ctrs)
+                            if retry_ms > 0 {
+                                if (try std.tasks.sleep(std.time.millis(retry_ms.to_i64()))) is .Err(_) { break false }
+                            }
+                            continue
+                        }
+                        break false
+                    }
+                    if !ok {
+                        if !std.tasks.scope_cancelled() {
+                            finished = true
+                            let _ = wf_db_call(db_ch, 4u8, id)
+                            ctr_add_fail(ctrs, 1)
+                        }
+                        return
+                    }
+                    if id % 2u64 == 0u64 {
+                        if wf_db_call(db_ch, 1u8, id) {
+                            ctr_add_branch(ctrs)
+                        } else {
+                            finished = true
+                            let _ = wf_db_call(db_ch, 4u8, id)
+                            ctr_add_fail(ctrs, 1)
+                            return
+                        }
+                    }
+                    if !wf_db_call(db_ch, 2u8, id) {
+                        finished = true
+                        let _ = wf_db_call(db_ch, 4u8, id)
+                        ctr_add_fail(ctrs, 1)
+                        return
+                    }
+                    wf_ledger_commit(ledger, id, attempts)
+                    finished = true
+                    ctr_add_done(ctrs, 1)
+                }
+            }
+        }
+        }
+        wf_sample_rss_max(peak_rss_at, read_vm_rss_kib())
+        std.sync.Channel.close(db_ch)
+        db_task.join_ok()
+    }
+
+    let t1 = std.sys.Clock.now()
+    wf_sample_rss_max(peak_rss_at, read_vm_rss_kib())
+    let peak_rss = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(peak_rss_at, |a| a.load(std.sync.Ordering.Acquire))
+    let snap = ctr_snap(ctrs)
+    let srv_snap = ctr_snap(srv_ctrs)
+    let (committed, ck) = wf_ledger_snap(ledger)
+    let started = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(started_at, |a| a.load(std.sync.Ordering.Acquire))
+    let cancel_us = if cancel_at_ms > 0 && snap.cancel_done_ns > cancel_fire_ns { (snap.cancel_done_ns - cancel_fire_ns) / 1000u64 } else { 0u64 }
+    let delta_kib = if peak_rss > rss0 { peak_rss - rss0 } else { 0u64 }
+    WfResult {
+        impl_name: "tasks",
+        count,
+        started,
+        completed: snap.completed,
+        cleaned_up: snap.cleaned_up,
+        failed: snap.failed,
+        retries: snap.retries,
+        branches: snap.branches,
+        peak_waiting: snap.peak,
+        peak_http_open: srv_snap.peak,
+        wall_ms: (t1 - t0) / 1_000_000u64,
+        cancel_delay_us: cancel_us,
+        rss_delta_kib: delta_kib,
+        rss_kib: read_vm_hwm_kib(),
+        checksum: ck,
+        db_rows_done: committed,
+    }
+}
+
+priv fn wf_bump_started(a: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(a, |at| at.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64)
+}
+
+priv fn wf_sample_rss_max(a: std.sync.Shared<std.sync.Atomic<u64>>, val: u64) {
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(a, |at| atomic_update_max(at, val))
+}
+
+priv fn print_wf_result(r: WfResult, conc: u64, parity: str) needs { std.sys.Stdio } {
+    let bpw = if r.started > 0 { (r.rss_delta_kib * 1024u64) / r.started } else { 0u64 }
+    println("{\"suite\":\"workflows\",\"impl\":\"${r.impl_name}\",\"count\":${r.count},\"concurrency\":$conc,\"started\":${r.started},\"completed\":${r.completed},\"cleaned_up\":${r.cleaned_up},\"failed\":${r.failed},\"retries\":${r.retries},\"branches\":${r.branches},\"peak_waiting\":${r.peak_waiting},\"peak_http_open\":${r.peak_http_open},\"wall_ms\":${r.wall_ms},\"cancel_delay_us\":${r.cancel_delay_us},\"rss_delta_kib\":${r.rss_delta_kib},\"bytes_per_wf\":$bpw,\"rss_kib\":${r.rss_kib},\"checksum\":${r.checksum},\"parity\":\"$parity\"}")
+}
+
+priv fn run_one_wf_with_server(
+    which: str,
+    count: u64,
+    conc: u64,
+    shards_in: u64,
+    sleep_ms: u64,
+    http_delay_ms: u64,
+    retry_ms: u64,
+    cancel_at_ms: u64,
+) -> WfResult needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks } {
+    let shards = std.num.clamp<u64>(shards_in, 1, 16)
+    let srv_ctrs = counters_new()
+    defer std.sync.Shared.release<ArenaCounters>(move srv_ctrs)
+    let seen = std.sync.Shared.new_mutex<Map<u64, u8>>(Map.new())
+    defer std.sync.Shared.release_mutex<Map<u64, u8>>(move seen)
+    let port_ch = std.sync.Channel.new<u16>(1)
+    defer std.sync.Channel.release<u16>(move port_ch)
+
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork {
+            let cs = srv_ctrs.share()
+            defer std.sync.Shared.release<ArenaCounters>(move cs)
+            let ss = seen.share()
+            defer std.sync.Shared.release_mutex<Map<u64, u8>>(move ss)
+            http_server_shard(0, 0u16, HttpMode.Delay, 0, http_delay_ms, true, 180_000, port_ch, cs, ss)
+        })
+        let port = port_ch.recv() catch { std.sync.ChannelClosed {} => 0u16 }
+        if port != 0u16 {
+            for s in 1..shards {
+                tasks.push_linear(fork {
+                    let cs = srv_ctrs.share()
+                    defer std.sync.Shared.release<ArenaCounters>(move cs)
+                    let ss = seen.share()
+                    defer std.sync.Shared.release_mutex<Map<u64, u8>>(move ss)
+                    http_server_shard(s, port, HttpMode.Delay, 0, http_delay_ms, true, 180_000, port_ch, cs, ss)
+                })
+            }
+            while std.sync.Shared.with<ArenaCounters, u64>(srv_ctrs, |st| st.ready_shards.load(std.sync.Ordering.Acquire)) < shards && !ctr_is_stopped(srv_ctrs) {
+                if (try std.tasks.sleep(std.time.millis(1))) is .Err(_) { break }
+            }
+        }
+        let res = if port == 0u16 || ctr_is_stopped(srv_ctrs) {
+            WfResult { impl_name: if which == "tasks" { "tasks" } else { "sm" }, count, started: 0, completed: 0, cleaned_up: 0, failed: std.num.max<u64>(count, 1), retries: 0, branches: 0, peak_waiting: 0, peak_http_open: 0, wall_ms: 0, cancel_delay_us: 0, rss_delta_kib: 0, rss_kib: 0, checksum: 0, db_rows_done: 0 }
+        } else if which == "tasks" {
+            run_workflows_tasks(count, conc, shards, port, sleep_ms, retry_ms, cancel_at_ms, srv_ctrs)
+        } else {
+            run_workflows_sm(count, shards, port, sleep_ms, retry_ms, cancel_at_ms, srv_ctrs)
+        }
+        ctr_stop(srv_ctrs)
+        if port != 0u16 { send_stop_request(port) }
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t => t.join_ok() }
+        res
+    }
+}
+
+pub fn run_workflows_arena(
+    which: str,
+    count: u64,
+    conc: u64,
+    shards: u64,
+    sleep_ms: u64,
+    http_delay_ms: u64,
+    retry_ms: u64,
+    cancel_at_ms: u64,
+) -> (Option<WfResult>, Option<WfResult>) needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if which == "both" {
+        let r_sm = run_one_wf_with_server("sm", count, count, shards, sleep_ms, http_delay_ms, retry_ms, cancel_at_ms)
+        let r_tk = run_one_wf_with_server("tasks", count, conc, shards, sleep_ms, http_delay_ms, retry_ms, cancel_at_ms)
+        let par = if cancel_at_ms > 0 {
+            if r_sm.failed == 0 && r_tk.failed == 0 && r_sm.completed + r_sm.cleaned_up == r_sm.started && r_tk.completed + r_tk.cleaned_up == r_tk.started { "cancel-clean" } else { "cancel-leak" }
+        } else if r_sm.checksum == r_tk.checksum && r_sm.completed == count && r_tk.completed == count {
+            "pass"
+        } else {
+            "fail"
+        }
+        print_wf_result(r_sm, count, par)
+        print_wf_result(r_tk, std.num.clamp<u64>(conc, 1, MAX_TASK_CONCURRENCY), par)
+        (.Some(r_sm), .Some(r_tk))
+    } else if which == "tasks" {
+        let r_tk = run_one_wf_with_server("tasks", count, conc, shards, sleep_ms, http_delay_ms, retry_ms, cancel_at_ms)
+        print_wf_result(r_tk, std.num.clamp<u64>(conc, 1, MAX_TASK_CONCURRENCY), "single")
+        (.None, .Some(r_tk))
+    } else {
+        let r_sm = run_one_wf_with_server("sm", count, count, shards, sleep_ms, http_delay_ms, retry_ms, cancel_at_ms)
+        print_wf_result(r_sm, count, "single")
+        (.Some(r_sm), .None)
+    }
+}

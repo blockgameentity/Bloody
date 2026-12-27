@@ -1,0 +1,632 @@
+/// Loop header guard leaves, `HeaderConj` extraction, latch/postdom checks, wrap-step safety, and step/sum guard bounds.
+namespace blood.prove;
+
+/// Flatten a header's branch condition into the comparison registers it is a conjunction of,
+/// following `Copy`, `BoolNot` and `BitAnd` (Blood lowers `a && b` to `BitAnd` on bools). `sense`
+/// carries an odd negation count; a `BitAnd` under a negated sense is `!a || !b`, not a
+/// conjunction, so it stays one opaque leaf rather than being split unsoundly.
+priv fn vb_guard_leaves(f: compiler.BirFunction, cfg: BirCfg, bi: u64, reg: u32, sense: bool, depth: u32, mut out: Vec<(u32, bool)>) {
+    if depth > 8 || out.len() >= MAX_LOOP_CONJ || bi >= f.blocks.len() || !cfg_single_def(cfg, reg) { return () }
+    if cfg.def_block.get(reg.to_u64()).to_u64() != bi { out.push((reg, sense)); return () }
+    let ii = cfg.def_inst.get(reg.to_u64()).to_u64()
+    if ii >= f.blocks[bi].insts.len() { return () }
+    match f.blocks[bi].insts[ii].op {
+        compiler.BirOp.Copy { src, .. } => vb_guard_leaves(f, cfg, bi, src, sense, depth + 1, mut out)
+        compiler.BirOp.Unary { op: compiler.BirUnaryOp.BoolNot, src, .. } => vb_guard_leaves(f, cfg, bi, src, !sense, depth + 1, mut out)
+        compiler.BirOp.Binary { op: compiler.BirBinOp.BitAnd, lhs, rhs, .. } if sense => {
+            vb_guard_leaves(f, cfg, bi, lhs, sense, depth + 1, mut out)
+            vb_guard_leaves(f, cfg, bi, rhs, sense, depth + 1, mut out)
+        }
+        _ => out.push((reg, sense))
+    }
+}
+
+/// `reg`'s one definition inside `bi` as `lhs op rhs` with `sense` applied, normalised so `op` is
+/// `Lt` or `Le`. `None` unless it is a comparison, so a boolean built any other way never reads as
+/// one.
+priv fn vb_cmp_in_block(f: compiler.BirFunction, cfg: BirCfg, bi: u64, reg: u32, sense: bool) -> Option<(CmpOp, u32, u32, u32)> {
+    if bi >= f.blocks.len() || !cfg_single_def(cfg, reg) { return Option.None }
+    if cfg.def_block.get(reg.to_u64()).to_u64() != bi { return Option.None }
+    let ii = cfg.def_inst.get(reg.to_u64()).to_u64()
+    if ii >= f.blocks[bi].insts.len() { return Option.None }
+    let compiler.BirOp.Binary { operand_ty, op, lhs, rhs, .. } = f.blocks[bi].insts[ii].op else { return Option.None }
+    let Option.Some { value: raw } = vb_cmp_op(op) else { return Option.None }
+    let eff = if sense { raw } else { cmp_flip(raw) }
+    match eff {
+        CmpOp.Lt => Option.Some { value: (CmpOp.Lt, operand_ty, lhs, rhs) }
+        CmpOp.Le => Option.Some { value: (CmpOp.Le, operand_ty, lhs, rhs) }
+        CmpOp.Gt => Option.Some { value: (CmpOp.Lt, operand_ty, rhs, lhs) }
+        CmpOp.Ge => Option.Some { value: (CmpOp.Le, operand_ty, rhs, lhs) }
+        _ => Option.None
+    }
+}
+
+/// The body arm of a loop-shaped header, when the guard is the only door into it: every in-loop
+/// predecessor of `head` is dominated by `head`, exactly one arm reaches a block `head` dominates,
+/// nothing else reachable enters it, and the header writes nothing (so its guard compares the
+/// values the loop carried in). `None` for any shape where a body block could be entered with the
+/// guard false, which is exactly what makes re-asserting that guard as an induction bound sound.
+priv fn vb_header_body(f: compiler.BirFunction, cfg: BirCfg, between: Vec<bool>, head: u64) -> Option<u64> {
+    if head >= f.blocks.len() { return Option.None }
+    let compiler.BirTerminator.Branch { then_bb, else_bb, .. } = f.blocks[head].term else { return Option.None }
+    if then_bb == else_bb { return Option.None }
+    let in_p: Vec<u64> = []
+    for pi: u64 in cfg.pred_off.get(head).to_u64()..cfg.pred_off.get(head + 1).to_u64() {
+        let p = cfg.pred_from.get(pi).to_u64(); if p < between.len() && between[p] { in_p.push(p) }
+    }
+    if in_p.len() == 0 { return Option.None }
+    for p in in_p { if p == head || !cfg_dominates(cfg, head, p) { return Option.None } }
+    let td = for p in in_p { if !cfg_dominates(cfg, then_bb.to_u64(), p) { break false } } else { true }
+    let ed = for p in in_p { if !cfg_dominates(cfg, else_bb.to_u64(), p) { break false } } else { true }
+    if td == ed { return Option.None }
+    let body_bb = if td { then_bb.to_u64() } else { else_bb.to_u64() }
+    if body_bb == head || body_bb >= f.blocks.len() || !cfg_dominates(cfg, head, body_bb) { return Option.None }
+    for qi: u64 in cfg.pred_off.get(body_bb).to_u64()..cfg.pred_off.get(body_bb + 1).to_u64() {
+        let q = cfg.pred_from.get(qi).to_u64()
+        if q < f.blocks.len() && cfg.reachable.get(q) && q != head && !cfg_dominates(cfg, body_bb, q) { return Option.None }
+    }
+    if !vb_block_write_free(f, head) { return Option.None }
+    Option.Some { value: body_bb }
+}
+priv fn vb_block_write_free(f: compiler.BirFunction, bi: u64) -> bool {
+    let wbuf: Vec<u32> = []
+    for inst in f.blocks[bi].insts {
+        if vb_inst_opaque_write(inst) { return false }
+        match inst.ownership {
+            Option.Some { value: compiler.OwnershipOp.Fill { .. } | compiler.OwnershipOp.Replace { .. }
+                | compiler.OwnershipOp.Drop { .. } | compiler.OwnershipOp.Take { .. }
+                | compiler.OwnershipOp.BeginEdit { .. } | compiler.OwnershipOp.CommitEdit { .. } } => return false
+            Option.Some { value: compiler.OwnershipOp.Lend { .. } | compiler.OwnershipOp.Read
+                | compiler.OwnershipOp.Copy | compiler.OwnershipOp.CopyReg | compiler.OwnershipOp.LendValue
+                | compiler.OwnershipOp.End | compiler.OwnershipOp.DropValue | compiler.OwnershipOp.ScopeEnd }
+            | Option.None => ()
+        }
+        wbuf.clear(); compiler.op_push_writes(inst.op, mut wbuf); if wbuf.len() > 0 { return false }
+    }
+    true
+}
+/// Extend `(head, first_bb)` through up to 3 chained single-pred, write-free, exit-branching
+/// blocks (e.g. short-circuit `while a >= 4 && b >= 4` or leading `if !cond { break }`). Every
+/// returned `(gh, gbb, cond, sense)` keeps `gh` write-free from `head` and `gbb` dominating
+/// every in-loop predecessor of `head`.
+priv fn vb_header_guard_chain(f: compiler.BirFunction, cfg: BirCfg, between: Vec<bool>, head: u64, first_bb: u64) -> Vec<(u64, u64, u32, bool)> {
+    let out: Vec<(u64, u64, u32, bool)> = []
+    let nb = f.blocks.len()
+    if head >= nb { return out }
+    let compiler.BirTerminator.Branch { cond: c0, then_bb: t0, .. } = f.blocks[head].term else { return out }
+    out.push((head, first_bb, c0, first_bb == t0.to_u64()))
+    let in_p: Vec<u64> = []
+    let in_p_ready = false
+    let prev = head; let cur = first_bb
+    for _step: u64 in 0..3 {
+        if cur >= nb || cur == head || !vb_is_single_pred(cfg, cur, prev) { break }
+        let compiler.BirTerminator.Branch { cond, then_bb, else_bb, .. } = f.blocks[cur].term else { break }
+        if then_bb == else_bb { break }
+        let tu = then_bb.to_u64(); let eu = else_bb.to_u64()
+        let t_in = tu < between.len() && between[tu]
+        let e_in = eu < between.len() && between[eu]
+        if t_in == e_in { break }
+        let nxt = if t_in { tu } else { eu }
+        if nxt >= nb || nxt == head || nxt == cur || !vb_is_single_pred(cfg, nxt, cur) { break }
+        if !in_p_ready {
+            in_p_ready = true
+            for pi: u64 in cfg.pred_off.get(head).to_u64()..cfg.pred_off.get(head + 1).to_u64() {
+                let pr = cfg.pred_from.get(pi).to_u64()
+                if pr < between.len() && between[pr] { in_p.push(pr) }
+            }
+        }
+        let dom_all = for pr in in_p { if !cfg_dominates(cfg, nxt, pr) { break false } } else { true }
+        if !dom_all || !vb_block_write_free(f, cur) { break }
+        out.push((cur, nxt, cond, nxt == tu))
+        prev = cur; cur = nxt
+    }
+    out
+}
+
+@inline priv fn vb_bare_slot_load_in(f: compiler.BirFunction, cfg: BirCfg, bb: u64, reg: u32) -> Option<u64> {
+    if !cfg_single_def(cfg, reg) || cfg.def_block.get(reg.to_u64()).to_u64() != bb { return Option.None }
+    let ii = cfg.def_inst.get(reg.to_u64()).to_u64()
+    if ii < f.blocks[bb].insts.len() && f.blocks[bb].insts[ii].op is compiler.BirOp.LoadPlace { place, .. } && place.projections.len() == 0 {
+        Option.Some(place.root.to_u64())
+    } else { Option.None }
+}
+
+priv fn vb_cmp_slot_in_block(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, bb: u64, reg: u32, sense: bool) -> Option<(CmpOp, u64, u32)> {
+    let Option.Some { value: (op, operand_ty, ind_r, bnd_r) } = vb_cmp_in_block(f, cfg, bb, reg, sense) else { return Option.None }
+    let Option.Some { value: op_sp } = vb_ty_span(types, operand_ty) else { return Option.None }
+    let Option.Some { value: si } = vb_bare_slot_load_in(f, cfg, bb, ind_r) else { return Option.None }
+    if si >= f.slots.len() { return Option.None }
+    let Option.Some { value: slot_sp } = vb_ty_span(types, f.slots[si].ty) else { return Option.None }
+    if !same_int_family(slot_sp, op_sp) { return Option.None }
+    Option.Some((op, si, bnd_r))
+}
+
+/// The slot a header guard leaf bounds: `slot op bound`, where `slot` is loaded bare in `head` and
+/// `bound` is invariant across the loop. `None` for every other leaf, so a guard on a computed
+/// value never reads as an induction bound.
+priv fn vb_conj_of_leaf(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, head: u64, written: Vec<bool>, mut pool: BirPool, mut j_env: BirEnv, reg: u32, sense: bool, field_hazard: bool) -> Option<HeaderConj> {
+    let Option.Some { value: (op, si, bnd_r) } = vb_cmp_slot_in_block(types, f, cfg, head, reg, sense) else { return Option.None }
+    // A bound written in the header itself has no value in the flow state, and `vb_head_inv_aff`
+    // only reads loads and copies there; a literal guard bound (`i < 4`) is a constant.
+    let ba_o: Option<Aff> = Option.None
+    if vb_const_reg_span_in(types, pool, f, cfg, bnd_r) is Option.Some { value: csp } {
+        let kv = vb_mint(mut pool, mut j_env, Option.Some { value: csp })
+        ba_o = Option.Some { value: Aff { root: kv, offset: 0 } }
+    } else if vb_head_inv_aff(types, f, cfg, head, written, mut pool, mut j_env, bnd_r, field_hazard) is Option.Some { value: ba } {
+        ba_o = Option.Some { value: ba }
+    }
+    let Option.Some { value: ba } = ba_o else { return Option.None }
+    Option.Some { value: HeaderConj { slot: si.to_u32(), bound: ba, op } }
+}
+
+/// Every counter `head`'s guard bounds, one per distinct slot.
+priv fn vb_header_conjs(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, between: Vec<bool>, head: u64, written: Vec<bool>, field_hazard: bool, mut pool: BirPool, mut j_env: BirEnv) -> Vec<HeaderConj> {
+    let out: Vec<HeaderConj> = []
+    if head >= f.blocks.len() { return out }
+    let Option.Some { value: body_bb } = vb_header_body(f, cfg, between, head) else { return out }
+    let chain = vb_header_guard_chain(f, cfg, between, head, body_bb)
+    let leaves: Vec<(u32, bool)> = []
+    // The guard bounds the body only when the body is the arm `cond` selects. A negated guard
+    // (`body_bb == else_bb`) means the body holds `!cond`, which is `!a || !b` for a `BitAnd` and
+    // so not a conjunction; `vb_guard_leaves` keeps that opaque.
+    for (gh, _, cond, sense0) in chain {
+        leaves.clear()
+        vb_guard_leaves(f, cfg, gh, cond, sense0, 0, mut leaves)
+        for (reg, sense) in leaves {
+            let Option.Some { value: c } = vb_conj_of_leaf(types, f, cfg, gh, written, mut pool, mut j_env, reg, sense, field_hazard) else { continue }
+            let seen = false
+            for k: u64 in 0..out.len() { if out[k].slot == c.slot { seen = true } }
+            if !seen { out.push(c) }
+        }
+    }
+    out
+}
+
+/// The per-iteration change of `slot`'s write site(s): each stores `cur + k` or `cur - k` for a
+/// literal `k`, so one iteration adds a value in `[lo, hi]`. `all_checked` says every site's
+/// arithmetic traps on wrap, hence is exact. `None` when any site is not such a step, so a shaped
+/// but unknown increment is never mistaken for a bound.
+priv fn vb_slot_delta(f: compiler.BirFunction, cfg: BirCfg, between: Vec<bool>, head: u64, lw: LoopWrites, slot: u32) -> Option<(i64, i64, bool)> {
+    let su = slot.to_u64()
+    if su >= f.slots.len() || lw.store_cnt[su] == 0 || lw.bad_write[su] || lw.multi_in_blk[su] || lw.step_exit_bad[su] { return Option.None }
+    let write_at = Vec.filled(f.blocks.len(), Option<u64>.None); let srcs: Vec<u32> = []
+    for (rs, rbi, rii, rsrc) in lw.stores { if rs == slot { write_at[rbi] = Option.Some { value: rii }; srcs.push(rsrc) } }
+    if srcs.len() == 0 { return Option.None }
+    let lo: i64 = 0; let hi: i64 = 0; let all_checked = true
+    for i: u64 in 0..srcs.len() {
+        let (d, ck) = match vb_reg_loop_origin(f, cfg, between, head, lw, write_at, slot, srcs[i], 0) {
+            LoopRegOrigin.StepUp { step, checked } => (step, checked)
+            LoopRegOrigin.StepDown { step, checked } => (0i64.wrapping_sub(step), checked)
+            _ => return Option.None
+        }
+        if i == 0 { lo = d; hi = d } else { if d < lo { lo = d }; if d > hi { hi = d } }
+        all_checked = all_checked && ck
+    }
+    Option.Some { value: (lo, hi, all_checked) }
+}
+
+/// Checked `[lo, hi)` edge-index slice for `node` in a CSR offset table of length `nb + 1`.
+/// Kept as file-local `BirCfg` companions until `compiler/prove/bir/cfg.blood` owns shared CSR accessors.
+@inline
+priv fn BirCfg.csr_range(off: buf<u32>, edges_len: u64, node: u64) -> Option<(u64, u64)> {
+    if off.len() <= 1 || node >= off.len() - 1 { return .None }
+    let lo = off.get(node).to_u64()
+    let hi = off.get(node + 1).to_u64()
+    if hi < lo || hi > edges_len { return .None }
+    .Some((lo, hi))
+}
+
+@inline
+priv fn BirCfg.pred_range(cfg: BirCfg, node: u64) -> Option<(u64, u64)> {
+    BirCfg.csr_range(cfg.pred_off, cfg.pred_from.len(), node)
+}
+
+@inline
+priv fn BirCfg.succ_range(cfg: BirCfg, node: u64) -> Option<(u64, u64)> {
+    BirCfg.csr_range(cfg.succ_off, cfg.succ_to.len(), node)
+}
+
+/// Whether every in-loop predecessor of `head` is dominated by `head` and stores `slot` on the way
+/// back: a side-entry predecessor or a path reaching the header without storing `slot` would leave
+/// one iteration out of the step invariant.
+priv fn vb_latch_stores(f: compiler.BirFunction, cfg: BirCfg, between: Vec<bool>, head: u64, slot: u32) -> bool {
+    if head >= f.blocks.len() { return false }
+    let .Some((p0, p1)) = cfg.pred_range(head) else { return false }
+    for pi in p0..p1 {
+        let p = cfg.pred_from.get(pi).to_u64()
+        if p >= between.len() || !between[p] { continue }
+        if p >= f.blocks.len() || !cfg_dominates(cfg, head, p) { return false }
+        let ok = for inst in f.blocks[p].insts {
+            if inst.op is .StorePlace { place, .. } && place.root == slot && place.projections.len() == 0 { break true }
+        } else { false }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Whether every loop-body path from `w` to `head` passes `p`: the post-dominance a clamp rests on.
+priv fn vb_postdom_head(cfg: BirCfg, between: Vec<bool>, head: u64, p: u64, w: u64, mut seen: Vec<bool>) -> bool {
+    if w == p { return true }
+    let .Some((w0, w1)) = cfg.succ_range(w) else { return false }
+    let todo: Vec<u32> = []
+    for si in w0..w1 { todo.push(cfg.succ_to.get(si)) }
+    while todo.len() > 0 {
+        let cur = (todo.pop() ?? break).to_u64()
+        if cur == p { continue }
+        if cur == head { return false }
+        if cur >= between.len() || !between[cur] { continue }
+        if cur >= seen.len() { return false }
+        if seen[cur] { continue }
+        seen[cur] = true
+        let .Some((c0, c1)) = cfg.succ_range(cur) else { return false }
+        for si in c0..c1 { todo.push(cfg.succ_to.get(si)) }
+    }
+    true
+}
+
+/// Whether a loop-body block reachable from `p` before the header writes `slot`, which would make
+/// the clamp at `p` stale by the time the header runs.
+priv fn vb_slot_written_from(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, between: Vec<bool>, head: u64, p: u64, slot: u32, mut seen: Vec<bool>) -> bool {
+    let .Some((p0, p1)) = cfg.succ_range(p) else { return true }
+    let alias_haz = cfg.flags.has_field_alias_hazard
+    let todo: Vec<u32> = []
+    for si in p0..p1 { todo.push(cfg.succ_to.get(si)) }
+    while todo.len() > 0 {
+        let cur = (todo.pop() ?? break).to_u64()
+        if cur == head || cur >= between.len() || !between[cur] { continue }
+        if cur >= seen.len() || cur >= f.blocks.len() { return true }
+        if seen[cur] { continue }
+        seen[cur] = true
+        for inst in f.blocks[cur].insts { if bir_slot_hazard_with(types, f, inst, slot, alias_haz) { return true } }
+        let .Some((c0, c1)) = cfg.succ_range(cur) else { return true }
+        for si in c0..c1 { todo.push(cfg.succ_to.get(si)) }
+    }
+    false
+}
+
+/// The point value of a register bound to one `Const` anywhere in `f`, which is what a hand-written
+/// guard compares against.
+priv fn vb_const_reg_span(f: compiler.BirFunction, cfg: BirCfg, reg: u32) -> Option<Span> {
+    if !cfg_single_def(cfg, reg) { return Option.None }
+    let bi = cfg.def_block.get(reg.to_u64()).to_u64(); let ii = cfg.def_inst.get(reg.to_u64()).to_u64()
+    if bi >= f.blocks.len() || ii >= f.blocks[bi].insts.len() { return Option.None }
+    match f.blocks[bi].insts[ii].op {
+        compiler.BirOp.Const { value: compiler.BirLiteral.Scalar { scalar, bits }, .. } => vb_lit_span(scalar, bits)
+        _ => Option.None
+    }
+}
+
+/// Like [[vb_const_reg_span]], also resolving a baked integer `LoadConstDef` recorded in `pool`.
+priv fn vb_const_reg_span_in(types: Vec<compiler.BirTypeNode>, pool: BirPool, f: compiler.BirFunction, cfg: BirCfg, reg: u32) -> Option<Span> {
+    if vb_const_reg_span(f, cfg, reg) is Option.Some { value: sp } { return Option.Some { value: sp } }
+    if pool.const_vals.len() == 0 || !cfg_single_def(cfg, reg) { return Option.None }
+    let bi = cfg.def_block.get(reg.to_u64()).to_u64(); let ii = cfg.def_inst.get(reg.to_u64()).to_u64()
+    if bi >= f.blocks.len() || ii >= f.blocks[bi].insts.len() { return Option.None }
+    match f.blocks[bi].insts[ii].op {
+        compiler.BirOp.LoadConstDef { dst, def_hash } => match vb_const_def_lit(types, f, pool, dst, def_hash) {
+            Option.Some { value: compiler.BirLiteral.Scalar { scalar, bits } } => vb_lit_span(scalar, bits)
+            _ => Option.None
+        }
+        _ => Option.None
+    }
+}
+
+/// The clamp a loop body puts on `slot` before the latch: a block `p` that post-dominates every
+/// write of `slot`, whose only arm reaching the header is guarded by `slot op X` for a
+/// header-invariant `X`, and which nothing writes the slot after. The last value stored on every
+/// path round the loop is then the clamped one, so `X` bounds the header's view of `slot` — the
+/// `acc*10 + d` decimal step whose multiply needs `acc` already clamped. Returns `(bits, hi)`.
+priv fn vb_prelatch_clamp(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, between: Vec<bool>, head: u64, lw: LoopWrites, written: Vec<bool>, mut pool: BirPool, mut j_env: BirEnv, slot: u32, field_hazard: bool) -> Option<(u8, u64)> {
+    let su = slot.to_u64()
+    if su >= f.slots.len() || lw.store_cnt[su] == 0 || lw.bad_write[su] { return Option.None }
+    let nb = f.blocks.len()
+    let wblks: Vec<u64> = []
+    let wb = Vec.filled(nb, false)
+    for (rs, rbi, _, _) in lw.stores {
+        if rs == slot {
+            if rbi >= nb { return Option.None }
+            if !wb[rbi] { wb[rbi] = true; wblks.push(rbi) }
+        }
+    }
+    if wblks.len() == 0 { return Option.None }
+    let alias_haz = cfg.flags.has_field_alias_hazard
+    for p: u64 in 0..nb {
+        if p == head || p >= between.len() || !between[p] { continue }
+        let compiler.BirTerminator.Branch { cond, then_bb, else_bb, .. } = f.blocks[p].term else { continue }
+        if then_bb == else_bb { continue }
+        // `between` is strictly `dom_between_with`'s reverse predecessor closure to `head`
+        // (from `vb_walk_joined` -> `vb_loop_refine`), so any member already reaches `head`
+        // within `between`.
+        let t_bb = then_bb.to_u64()
+        let e_bb = else_bb.to_u64()
+        let t_reach = t_bb == head || (t_bb < between.len() && between[t_bb])
+        let e_reach = e_bb == head || (e_bb < between.len() && between[e_bb])
+        if t_reach == e_reach { continue }
+        let Option.Some { value: (op, si, bnd_r) } = vb_cmp_slot_in_block(types, f, cfg, p, cond, t_reach) else { continue }
+        if si != su { continue }
+        let p_writes = for inst in f.blocks[p].insts { if bir_slot_hazard_with(types, f, inst, slot, alias_haz) { break true } } else { false }
+        if p_writes { continue }
+        let pd = true
+        for w in wblks { if !vb_postdom_head(cfg, between, head, p, w, mut Vec.filled(nb, false)) { pd = false; break } }
+        if !pd { continue }
+        if vb_slot_written_from(types, f, cfg, between, head, p, slot, mut Vec.filled(nb, false)) { continue }
+        // The limit is read where the clamp is, inside the loop, so a register defined there has no
+        // value at the header — the constant is the only form readable from the loop entry.
+        let sp_o: Option<Span> = vb_const_reg_span_in(types, pool, f, cfg, bnd_r)
+        if sp_o is Option.None {
+            if vb_head_inv_aff(types, f, cfg, head, written, mut pool, mut j_env, bnd_r, field_hazard) is Option.Some { value: ba } { sp_o = FlowFacts.aff_span(j_env.facts, ba) }
+        }
+        let Option.Some { value: sp } = sp_o else { continue }
+        // `sp` bounds the comparison limit `X` (a point `[k, k]` for literals), so `slot < X <= hi`
+        // gives `slot <= hi - 1` whenever `hi > 0`; `hi == 0` cannot hold and must not underflow.
+        match (op, sp) {
+            (CmpOp.Le, Span.Unsigned { bits, lo: _, hi }) => return Option.Some { value: (bits, hi) }
+            (CmpOp.Lt, Span.Unsigned { bits, lo: _, hi }) => if hi > 0 { return Option.Some { value: (bits, hi - 1) } } else { () }
+            _ => ()
+        }
+    }
+    Option.None
+}
+
+priv fn vb_loop_counter(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, between: Vec<bool>, head: u64, written: Vec<bool>, field_hazard: bool, mut pool: BirPool, mut j_env: BirEnv) -> Option<(u64, Aff, bool)> {
+    let Option.Some { value: body_bb } = vb_header_body(f, cfg, between, head) else { return Option.None }
+    let blk = f.blocks[head]
+    let compiler.BirTerminator.Branch { cond, then_bb, .. } = blk.term else { return Option.None }
+    let creg = cond; let sense = body_bb == then_bb.to_u64()
+    for _step: u64 in 0..4 {
+        if !cfg_single_def(cfg, creg) || cfg.def_block.get(creg.to_u64()).to_u64() != head { return Option.None }
+        let ii = cfg.def_inst.get(creg.to_u64()).to_u64()
+        if ii >= blk.insts.len() { return Option.None }
+        match blk.insts[ii].op {
+            compiler.BirOp.Copy { src, .. } => { creg = src }
+            compiler.BirOp.Unary { op: compiler.BirUnaryOp.BoolNot, src, .. } => { creg = src; sense = !sense }
+            _ => break
+        }
+    }
+    let Option.Some { value: (op, si, bnd_r) } = vb_cmp_slot_in_block(types, f, cfg, head, creg, sense) else { return Option.None }
+    let Option.Some { value: ba } = vb_head_inv_aff(types, f, cfg, head, written, mut pool, mut j_env, bnd_r, field_hazard) else { return Option.None }
+    Option.Some { value: (si, ba, op is CmpOp.Le) }
+}
+
+priv fn vb_is_head_slot_load(f: compiler.BirFunction, cfg: BirCfg, head: u64, slot: u32, reg: u32) -> bool {
+    vb_bare_slot_load_in(f, cfg, head, reg) is Option.Some(si) && si == slot.to_u64()
+}
+
+priv fn vb_head_slot_plus_k(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, head: u64, slot: u32, bits: u8, reg: u32) -> Option<u64> {
+    let Option.Some { value: kr } = vb_head_base_plus_slot(types, f, cfg, head, slot, bits, reg) else { return Option.None }
+    match vb_const_reg_span(f, cfg, kr) {
+        Option.Some { value: Span.Unsigned { bits: kb, lo: k, hi: kh } } if kb == bits && k == kh && k >= 1 => Option.Some { value: k }
+        _ => Option.None
+    }
+}
+
+/// Whether the loop header's single-door guard (`leaves` from `vb_header_body`) proves an unsigned
+/// wrapping `slot +/- step` cannot wrap on any iteration that reaches a store to `slot`.
+priv fn vb_wrap_step_safe(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, head: u64, body_bb: u64, leaves: Vec<(u32, bool)>, written: Vec<bool>, lw: LoopWrites, mut pool: BirPool, mut j_env: BirEnv, slot: u32, is_up: bool, step: i64, bits: u8, field_hazard: bool) -> bool {
+    let umax = unsigned_max(bits)
+    if step <= 0 || step.to_u64() > umax || leaves.len() == 0 || !vb_guard_stores_ok(cfg, lw, head, body_bb, slot) { return false }
+    let k = step.to_u64()
+    for (reg, sense) in leaves {
+        let Option.Some((eff, lhs, rhs)) = vb_guard_leaf_cmp(types, f, cfg, head, bits, reg, sense) else { continue }
+        let (dir, bnd_r): (CmpOp, u32) = if vb_is_head_slot_load(f, cfg, head, slot, lhs) {
+            (eff, rhs)
+        } else if vb_is_head_slot_load(f, cfg, head, slot, rhs) {
+            let sw = match eff {
+                CmpOp.Lt => CmpOp.Gt
+                CmpOp.Gt => CmpOp.Lt
+                CmpOp.Le => CmpOp.Ge
+                CmpOp.Ge => CmpOp.Le
+                other => other
+            }
+            (sw, lhs)
+        } else { continue }
+        // For `step == 1`, strict `slot < b` (resp. `slot > b`) on any unsigned `b` (even loop-variant)
+        // proves `slot <= umax - 1` (resp. `slot >= 1`), so `slot +/- 1` cannot wrap.
+        if is_up && dir is CmpOp.Lt && k == 1 { return true }
+        if !is_up && dir is CmpOp.Gt && k == 1 { return true }
+        let bsp: Option<Span> = match vb_const_reg_span(f, cfg, bnd_r) {
+            Option.Some { value: csp } => Option.Some { value: csp }
+            Option.None => match vb_head_inv_aff(types, f, cfg, head, written, mut pool, mut j_env, bnd_r, field_hazard) {
+                Option.Some { value: ba } => FlowFacts.aff_span(j_env.facts, ba)
+                Option.None => Option<Span>.None
+            }
+        }
+        let Option.Some { value: Span.Unsigned { bits: bb, lo: blo, hi: bhi } } = bsp else { continue }
+        if bb != bits { continue }
+        if is_up {
+            match dir {
+                CmpOp.Lt if bhi <= umax - (k - 1) => return true
+                CmpOp.Le if bhi <= umax - k => return true
+                CmpOp.Ne if k == 1 && blo == umax && bhi == umax => return true
+                _ => ()
+            }
+        } else {
+            match dir {
+                CmpOp.Gt if blo >= k - 1 => return true
+                CmpOp.Ge if blo >= k => return true
+                CmpOp.Ne if k == 1 && blo == 0 && bhi == 0 => return true
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+priv fn vb_head_u_binop(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, head: u64, bits: u8, reg: u32, is_sub: bool) -> Option<(u32, u32)> {
+    if !cfg_single_def(cfg, reg) || cfg.def_block.get(reg.to_u64()).to_u64() != head { return Option.None }
+    let ii = cfg.def_inst.get(reg.to_u64()).to_u64()
+    if ii >= f.blocks[head].insts.len() { return Option.None }
+    let compiler.BirOp.Binary { operand_ty, op, lhs, rhs, .. } = f.blocks[head].insts[ii].op else { return Option.None }
+    let op_ok = if is_sub { op is compiler.BirBinOp.IntSubWrap | compiler.BirBinOp.IntSubChecked | compiler.BirBinOp.IntSubNoWrap }
+        else { op is compiler.BirBinOp.IntAddWrap | compiler.BirBinOp.IntAddChecked | compiler.BirBinOp.IntAddNoWrap }
+    if !op_ok || reg.to_u64() >= f.reg_types.len() || f.reg_types[reg.to_u64()] != operand_ty { return Option.None }
+    let Option.Some { value: Span.Unsigned { bits: ob, .. } } = vb_ty_span(types, operand_ty) else { return Option.None }
+    if ob == bits { Option.Some((lhs, rhs)) } else { Option.None }
+}
+
+priv fn vb_head_bound_minus_slot(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, head: u64, slot: u32, bits: u8, reg: u32) -> Option<u32> {
+    let Option.Some((lhs, rhs)) = vb_head_u_binop(types, f, cfg, head, bits, reg, true) else { return Option.None }
+    if vb_is_head_slot_load(f, cfg, head, slot, rhs) { Option.Some { value: lhs } } else { Option.None }
+}
+
+priv fn vb_guard_stores_ok(cfg: BirCfg, lw: LoopWrites, head: u64, body_bb: u64, slot: u32) -> bool {
+    let su = slot.to_u64()
+    if su >= lw.store_cnt.len() || lw.store_cnt[su] == 0 || lw.bad_write[su] || lw.multi_in_blk[su] || lw_once_bad(lw, su) { return false }
+    let any_s = false
+    for (rs, sbi, _, _) in lw.stores {
+        if rs == slot {
+            any_s = true
+            if sbi == head || !cfg_dominates(cfg, body_bb, sbi) { return false }
+        }
+    }
+    any_s
+}
+
+priv fn vb_guard_slot_u_ok(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, slot: u32, bits: u8) -> bool {
+    let su = slot.to_u64()
+    su < f.slots.len() && vb_ty_span(types, f.slots[su].ty) is Option.Some { value: Span.Unsigned { bits: sb, .. } } && sb == bits
+}
+
+priv fn vb_guard_leaf_cmp(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, head: u64, bits: u8, reg: u32, sense: bool) -> Option<(CmpOp, u32, u32)> {
+    if !cfg_single_def(cfg, reg) || cfg.def_block.get(reg.to_u64()).to_u64() != head { return Option.None }
+    let ii = cfg.def_inst.get(reg.to_u64()).to_u64()
+    if ii >= f.blocks[head].insts.len() { return Option.None }
+    let compiler.BirOp.Binary { operand_ty, op, lhs, rhs, .. } = f.blocks[head].insts[ii].op else { return Option.None }
+    let Option.Some { value: raw } = vb_cmp_op(op) else { return Option.None }
+    let Option.Some { value: Span.Unsigned { bits: ob, .. } } = vb_ty_span(types, operand_ty) else { return Option.None }
+    if ob != bits { return Option.None }
+    Option.Some((if sense { raw } else { cmp_flip(raw) }, lhs, rhs))
+}
+
+@derive(Copy)
+priv enum StepGuardForm { PlusK, MinusSlot }
+
+priv struct VbStepGuard {
+    head: u64,
+    body_bb: u64,
+    slot: u32,
+    step: i64,
+    bits: u8,
+    field_hazard: bool,
+    init_val: Option<Aff>,
+    ispan: Span,
+}
+
+/// Inductive header bound `slot <= bound` for an unsigned `StepUp { step }` counter in a
+/// single-door header (`vb_header_body`), guarded either by `(slot + k) <= bound` / `< bound`
+/// (`StepGuardForm.PlusK`, requiring `init <= bound <= umax - k` so `slot + k` stays exact) or
+/// by `(bound - slot) >= k` / `> k` (`StepGuardForm.MinusSlot`, requiring `k < umax` when
+/// strict; assuming `slot <= bound` keeps `bound - slot` exact). Both forms require `step <= k`
+/// (`<= k + 1` when strict) and accept wrapping, checked, and nowrap arithmetic identically so
+/// `Mode.Infer` and `Mode.Check` stay in parity after upgrades.
+priv fn vb_step_guard_bound(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, leaves: Vec<(u32, bool)>, written: Vec<bool>, lw: LoopWrites, mut pool: BirPool, mut j_env: BirEnv, g: VbStepGuard, form: StepGuardForm) -> Option<Aff> {
+    let VbStepGuard { head, body_bb, slot, step, bits, field_hazard, init_val, ispan } = g
+    let is_sub = form is StepGuardForm.MinusSlot
+    let Span.Unsigned { bits: ib, lo: ilo, hi: ihi } = ispan else { return Option.None }
+    if ib != bits { return Option.None }
+    let umax = unsigned_max(bits)
+    if step <= 0 || step.to_u64() > umax || leaves.len() == 0 || !vb_guard_slot_u_ok(types, f, slot, bits) || !vb_guard_stores_ok(cfg, lw, head, body_bb, slot) { return Option.None }
+    let s_u = step.to_u64()
+    for (reg, sense) in leaves {
+        let Option.Some((eff, lhs, rhs)) = vb_guard_leaf_cmp(types, f, cfg, head, bits, reg, sense) else { continue }
+        let (strict, k, bnd_r): (bool, u64, u32) = if is_sub {
+            let (st, br, kr) = if eff is CmpOp.Ge || eff is CmpOp.Gt {
+                let Option.Some { value: br } = vb_head_bound_minus_slot(types, f, cfg, head, slot, bits, lhs) else { continue }
+                (eff is CmpOp.Gt, br, rhs)
+            } else if eff is CmpOp.Le || eff is CmpOp.Lt {
+                let Option.Some { value: br } = vb_head_bound_minus_slot(types, f, cfg, head, slot, bits, rhs) else { continue }
+                (eff is CmpOp.Lt, br, lhs)
+            } else { continue }
+            let Option.Some { value: Span.Unsigned { bits: kb, lo: kv, hi: kh } } = vb_const_reg_span(f, cfg, kr) else { continue }
+            if kb != bits || kv != kh || (st && kv >= umax) { continue }
+            (st, kv, br)
+        } else if eff is CmpOp.Le || eff is CmpOp.Lt {
+            let Option.Some { value: kv } = vb_head_slot_plus_k(types, f, cfg, head, slot, bits, lhs) else { continue }
+            (eff is CmpOp.Lt, kv, rhs)
+        } else if eff is CmpOp.Ge || eff is CmpOp.Gt {
+            let Option.Some { value: kv } = vb_head_slot_plus_k(types, f, cfg, head, slot, bits, rhs) else { continue }
+            (eff is CmpOp.Gt, kv, lhs)
+        } else { continue }
+        if (if strict { s_u - 1 > k } else { s_u > k }) { continue }
+        match vb_const_reg_span(f, cfg, bnd_r) {
+            Option.Some { value: Span.Unsigned { bits: bb, lo: blo, hi: bhi } } if bb == bits && ihi <= blo && (if is_sub { blo == bhi } else { bhi <= umax - k }) => {
+                let kv = vb_mint(mut pool, mut j_env, Option.Some { value: Span.Unsigned { bits: bb, lo: blo, hi: bhi } })
+                return Option.Some { value: Aff { root: kv, offset: 0 } }
+            }
+            Option.Some => continue
+            Option.None => {
+                let Option.Some { value: ba } = vb_head_inv_aff(types, f, cfg, head, written, mut pool, mut j_env, bnd_r, field_hazard) else { continue }
+                let Option.Some { value: Span.Unsigned { bits: bb, hi: bhi, .. } } = FlowFacts.aff_span(j_env.facts, ba) else { continue }
+                if bb != bits || (!is_sub && bhi > umax - k) { continue }
+                if (ilo == 0 && ihi == 0) || (init_val is Option.Some { value: ia } && vb_proves_u_le(mut pool.sc, j_env.facts, ia, ba, BoundKind.Inclusive)) {
+                    return Option.Some { value: ba }
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn vb_head_base_plus_slot(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, head: u64, slot: u32, bits: u8, reg: u32) -> Option<u32> {
+    let Option.Some((lhs, rhs)) = vb_head_u_binop(types, f, cfg, head, bits, reg, false) else { return Option.None }
+    if vb_is_head_slot_load(f, cfg, head, slot, lhs) { Option.Some { value: rhs } }
+    else if vb_is_head_slot_load(f, cfg, head, slot, rhs) { Option.Some { value: lhs } }
+    else { Option.None }
+}
+
+/// Inductive header bound `slot <= rem` (with exact `SubRel { dst: rem, lhs: limit, rhs: base }`)
+/// for an unsigned `StepUp { step: 1 }` counter guarded by `(base + slot) < limit` (or
+/// `limit > (base + slot)`) in a single-door header (`vb_header_body`), where `base` and `limit`
+/// are loop-invariant and `base + init <= limit` holds on entry without wrap. Assuming
+/// `base + slot <= limit` keeps `base + slot <= umax` exact (even for `IntAddWrap`), and entering
+/// the body implies `base + (slot + 1) <= limit <= umax` for the sole per-iteration increment.
+/// Accepts `IntAddWrap`/`IntAddChecked`/`IntAddNoWrap` identically for `Mode.Infer`/`Mode.Check` parity.
+priv fn vb_sum_guard_bound(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, leaves: Vec<(u32, bool)>, written: Vec<bool>, lw: LoopWrites, mut pool: BirPool, mut j_env: BirEnv, g: VbStepGuard) -> Option<Aff> {
+    let VbStepGuard { head, body_bb, slot, step, bits, field_hazard, init_val, ispan } = g
+    if step != 1 || leaves.len() == 0 || j_env.facts.sub_rels.len() >= MAX_SUBREL_SCAN { return Option.None }
+    let Span.Unsigned { bits: ib, lo: ilo, hi: ihi } = ispan else { return Option.None }
+    if ib != bits { return Option.None }
+    let umax = unsigned_max(bits)
+    if !vb_guard_slot_u_ok(types, f, slot, bits) || !vb_guard_stores_ok(cfg, lw, head, body_bb, slot) { return Option.None }
+    for (reg, sense) in leaves {
+        let Option.Some((eff, lhs, rhs)) = vb_guard_leaf_cmp(types, f, cfg, head, bits, reg, sense) else { continue }
+        let (base_r, lim_r): (u32, u32) = if eff is CmpOp.Lt {
+            let Option.Some { value: br } = vb_head_base_plus_slot(types, f, cfg, head, slot, bits, lhs) else { continue }
+            (br, rhs)
+        } else if eff is CmpOp.Gt {
+            let Option.Some { value: br } = vb_head_base_plus_slot(types, f, cfg, head, slot, bits, rhs) else { continue }
+            (br, lhs)
+        } else { continue }
+        let Option.Some { value: base_a } = vb_head_inv_aff(types, f, cfg, head, written, mut pool, mut j_env, base_r, field_hazard) else { continue }
+        let Option.Some { value: lim_a } = vb_head_inv_aff(types, f, cfg, head, written, mut pool, mut j_env, lim_r, field_hazard) else { continue }
+        if base_a.scale != 1 || lim_a.scale != 1 { continue }
+        let Option.Some { value: Span.Unsigned { bits: bb, lo: b_lo, hi: b_hi } } = FlowFacts.aff_span(j_env.facts, base_a) else { continue }
+        let Option.Some { value: Span.Unsigned { bits: lb, lo: l_lo, hi: l_hi } } = FlowFacts.aff_span(j_env.facts, lim_a) else { continue }
+        if bb != bits || lb != bits || l_hi < b_lo { continue }
+        let init_ok = if ilo == ihi {
+            if ilo == 0 {
+                vb_proves_u_le(mut pool.sc, j_env.facts, base_a, lim_a, BoundKind.Inclusive)
+            } else {
+                b_hi <= umax - ilo && ilo <= std.i64.MAX.to_u64()
+                    && match add_i64(base_a.offset, ilo.to_i64()) {
+                        Option.Some { value: off } => vb_proves_u_le(mut pool.sc, j_env.facts, Aff { root: base_a.root, offset: off }, lim_a, BoundKind.Inclusive)
+                        Option.None => false
+                    }
+            }
+        } else if init_val is Option.Some { value: ia } && ia.scale == 1 {
+            if j_env.facts.sub_rels.len() > 0 { vb_stamp(mut pool, mut j_env) }
+            match vb_sub_rel_add_bound(mut pool.sc, j_env.facts, bits, base_a, ia) {
+                Option.Some { value: (ub, slack) } => slack <= 0 && vb_proves_u_le(mut pool.sc, j_env.facts, ub, lim_a, BoundKind.Inclusive)
+                Option.None => false
+            }
+        } else { false }
+        if !init_ok { continue }
+        let rem_lo = if l_lo > b_hi { l_lo - b_hi } else { 0u64 }
+        let rem_hi = l_hi - b_lo
+        if rem_lo > rem_hi { continue }
+        let rem = vb_mint(mut pool, mut j_env, Option.Some { value: Span.Unsigned { bits, lo: rem_lo, hi: rem_hi } })
+        let _ = facts_try_add_sub_rel(mut j_env.facts, SubRel { dst: rem, lhs: lim_a, rhs: base_a })
+        return Option.Some { value: Aff { root: rem, offset: 0 } }
+    }
+    Option.None
+}

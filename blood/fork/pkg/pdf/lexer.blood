@@ -1,0 +1,553 @@
+/// Zero-copy PDF 1.4-1.7 tokenizer and string/name escape decoders.
+namespace pdf
+
+// 0 = regular, 1 = PDF whitespace (NUL HT LF FF CR SP), 2 = delimiter
+priv const CHAR_CLASS: [u8; 256] = [
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 1, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 2, 0, 0, 2, 2, 0, 0, 0, 0, 0, 2,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+@inline(always)
+priv fn is_pdf_ws(b: u8) -> bool {
+    CHAR_CLASS[b.to_u64()] == 1
+}
+
+@inline(always)
+priv fn is_pdf_regular(b: u8) -> bool {
+    CHAR_CLASS[b.to_u64()] == 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Lexer {
+    priv pos: u64,
+    priv end: u64,
+}
+
+pub fn Lexer.new(start: u64, end: u64) -> Lexer {
+    Lexer { pos: start, end }
+}
+
+@derive(Copy, Eq, Show)
+priv enum TokKind {
+    Eof,
+    Int(i64),
+    Real,
+    LitStr { needs_decode: bool },
+    HexStr,
+    Name { has_hash: bool },
+    LBracket,
+    RBracket,
+    LDict,
+    RDict,
+    Kw,
+}
+
+@derive(Copy, Eq, Show)
+priv struct Token {
+    pub kind: TokKind,
+    pub start: u64,
+    pub end: u64,
+    pub tok_start: u64,
+    pub tok_end: u64,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn tok_eq(src: [u8], tok: Token, lit: [u8]) -> bool {
+    let n = tok.end - tok.start
+    if n != lit.len() { return false }
+    if n > 0u64 && src[tok.start] != lit[0u64] { return false }
+    std.bytes.eq(src[tok.start..tok.end], lit)
+}
+
+@cold
+priv fn skip_comment(src: [u8], p: u64, lim: u64) -> u64 {
+    std.bytes.find_byte2(src, p, lim, '\n', '\r')
+}
+
+/// Advances `p0` past PDF whitespace and `%` comments up to `lim` (caller ensures `lim <= src.len()`).
+@inline(always)
+@overflow(wrap)
+priv fn skip_ws_at(src: [u8], p0: u64, lim: u64) -> u64 {
+    let p = p0
+    if p < lim && src[p] == ' ' { p += 1u64 }
+    while p < lim {
+        let b = src[p]
+        if is_pdf_ws(b) { p += 1u64 }
+        else if b == '%' { p = skip_comment(src, p + 1u64, lim) }
+        else { break }
+    }
+    p
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn skip_ws_comments(src: [u8], mut lex: Lexer) {
+    let lim = std.num.min<u64>(lex.end, src.len())
+    lex.pos = skip_ws_at(src, lex.pos, lim)
+}
+
+priv fn peek_token(src: [u8], lex: Lexer) -> Token fails { Error } {
+    let copy = lex
+    next_token(src, mut copy)?
+}
+
+@overflow(wrap)
+priv fn next_token(src: [u8], mut lex: Lexer) -> Token fails { Error } {
+    let lim = std.num.min<u64>(lex.end, src.len())
+    let p = skip_ws_at(src, lex.pos, lim)
+    if p >= lim {
+        lex.pos = p
+        return Token { kind: .Eof, start: p, end: p, tok_start: p, tok_end: p }
+    }
+    errdefer lex.pos = p
+    let b = src[p]
+    if b == '/' { return lex_name(src, p, lim, mut lex) }
+    if (b - 48u8) < 10u8 { return lex_number(src, p, lim, mut lex)? }
+    if b == '[' { lex.pos = p + 1u64; return Token { kind: .LBracket, start: p, end: p + 1u64, tok_start: p, tok_end: p + 1u64 } }
+    if b == ']' { lex.pos = p + 1u64; return Token { kind: .RBracket, start: p, end: p + 1u64, tok_start: p, tok_end: p + 1u64 } }
+    if b == '<' {
+        if p + 1u64 < lim && src[p + 1u64] == '<' {
+            lex.pos = p + 2u64
+            return Token { kind: .LDict, start: p, end: p + 2u64, tok_start: p, tok_end: p + 2u64 }
+        }
+        return lex_hex_str(src, p, lim, mut lex)?
+    }
+    if b == '>' {
+        if p + 1u64 < lim && src[p + 1u64] == '>' {
+            lex.pos = p + 2u64
+            return Token { kind: .RDict, start: p, end: p + 2u64, tok_start: p, tok_end: p + 2u64 }
+        }
+        fail .Syntax { at: p, msg: "unexpected '>'" }
+    }
+    if b == '(' { return lex_lit_str(src, p, lim, mut lex)? }
+    if b == '-' || b == '+' || b == '.' { return lex_number(src, p, lim, mut lex)? }
+    if b == ')' { fail .Syntax { at: p, msg: "unexpected ')'" } }
+    if b == '{' || b == '}' { lex.pos = p + 1u64; return Token { kind: .Kw, start: p, end: p + 1u64, tok_start: p, tok_end: p + 1u64 } }
+    let start = p
+    p += 1u64
+    while p < lim && CHAR_CLASS[src[p].to_u64()] == 0u8 { p += 1u64 }
+    lex.pos = p
+    Token { kind: .Kw, start, end: p, tok_start: start, tok_end: p }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lex_name(src: [u8], start: u64, lim: u64, mut lex: Lexer) -> Token {
+    let p = start + 1u64
+    let has_hash = false
+    while p < lim {
+        let b = src[p]
+        if CHAR_CLASS[b.to_u64()] != 0u8 { break }
+        if b == '#' { has_hash = true }
+        p += 1u64
+    }
+    lex.pos = p
+    Token { kind: .Name { has_hash }, start: start + 1u64, end: p, tok_start: start, tok_end: p }
+}
+
+/// Scans from `p0` to the first `\`, `(`, `)`, `\r`, or `lim` with fused SIMD bitmasks.
+@inline(always)
+@overflow(wrap)
+priv fn find_lit_stop(src: [u8], p0: u64, lim: u64) -> u64 {
+    let p = p0
+    while p + 32u64 <= lim {
+        let v = std.simd.u8x32.load(src, p)
+        let m: u32 = ((v == 92u8) | (v == 40u8) | (v == 41u8) | (v == 13u8)).bitmask()
+        if m != 0u32 { return p + m.trailing_zeros().to_u64() }
+        p += 32u64
+    }
+    if p + 16u64 <= lim {
+        let v = std.simd.u8x16.load(src, p)
+        let m: u32 = ((v == 92u8) | (v == 40u8) | (v == 41u8) | (v == 13u8)).bitmask()
+        if m != 0u32 { return p + m.trailing_zeros().to_u64() }
+        p += 16u64
+    }
+    while p < lim {
+        let b = src[p]
+        if b == 92u8 || b == 40u8 || b == 41u8 || b == 13u8 { return p }
+        p += 1u64
+    }
+    lim
+}
+
+/// Finishes lexing a literal string starting at `start` given its first stop byte at `first`.
+@overflow(wrap)
+priv fn lex_lit_str_from(src: [u8], start: u64, first: u64, lim: u64, mut lex: Lexer) -> Token fails { Error } {
+    let p = first
+    let depth: u64 = 1u64
+    let needs_decode = false
+    while p < lim {
+        let b = src[p]
+        if b == ')' {
+            depth -= 1u64
+            if depth == 0u64 {
+                lex.pos = p + 1u64
+                return Token { kind: .LitStr { needs_decode }, start: start + 1u64, end: p, tok_start: start, tok_end: p + 1u64 }
+            }
+            p += 1u64
+        } else if b == '\\' {
+            needs_decode = true; p += 1u64
+            if p >= lim { fail .UnexpectedEof { at: p } }
+            p += 1u64
+        } else if b == '(' {
+            depth += 1u64
+            if depth > MAX_PAREN_DEPTH { fail .DepthLimitExceeded }
+            p += 1u64
+        } else { needs_decode = true; p += 1u64 }
+        p = find_lit_stop(src, p, lim)
+    }
+    fail .UnexpectedEof { at: lim }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lex_lit_str(src: [u8], start: u64, lim: u64, mut lex: Lexer) -> Token fails { Error } {
+    let first = find_lit_stop(src, start + 1u64, lim)
+    if first < lim && src[first] == ')' {
+        lex.pos = first + 1u64
+        return Token { kind: .LitStr { needs_decode: false }, start: start + 1u64, end: first, tok_start: start, tok_end: first + 1u64 }
+    }
+    lex_lit_str_from(src, start, first, lim, mut lex)?
+}
+
+@overflow(wrap)
+priv fn lex_hex_str(src: [u8], start: u64, lim: u64, mut lex: Lexer) -> Token fails { Error } {
+    let close = std.bytes.find_byte(src, start + 1u64, lim, '>')
+    if close >= lim { fail .UnexpectedEof { at: lim } }
+    lex.pos = close + 1u64
+    Token { kind: .HexStr, start: start + 1u64, end: close, tok_start: start, tok_end: close + 1u64 }
+}
+
+@cold
+priv fn lex_number_slow(src: [u8], start: u64, lim: u64, mut lex: Lexer) -> Token fails { Error } {
+    let p = start
+    let neg = src[p] == '-'
+    if neg || src[p] == '+' { p += 1u64 }
+    let has_dot = false; let digits: u64 = 0u64; let acc: u64 = 0u64; let overflow = false
+    while p < lim {
+        let b = src[p]
+        if b >= '0' && b <= '9' {
+            digits += 1u64
+            if !has_dot && !overflow {
+                let d = (b - '0').to_u64()
+                if acc > 922_337_203_685_477_580u64 || (acc == 922_337_203_685_477_580u64 && d > 8u64) { overflow = true }
+                else { acc = acc * 10u64 + d }
+            }
+            p += 1u64
+        } else if b == '.' && !has_dot { has_dot = true; p += 1u64 }
+        else if CHAR_CLASS[b.to_u64()] != 0u8 { break }
+        else { fail .Syntax { at: p, msg: "malformed number token" } }
+    }
+    if digits == 0u64 { fail .Syntax { at: start, msg: "number has no digits" } }
+    lex.pos = p
+    if has_dot || overflow || (!neg && acc > 9_223_372_036_854_775_807u64) {
+        return Token { kind: .Real, start, end: p, tok_start: start, tok_end: p }
+    }
+    let val: i64 = if neg {
+        if acc == 9_223_372_036_854_775_808u64 { -9_223_372_036_854_775_807i64 - 1i64 } else { 0i64 - acc.to_i64() }
+    } else { acc.to_i64() }
+    Token { kind: .Int(val), start, end: p, tok_start: start, tok_end: p }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lex_number(src: [u8], start: u64, lim: u64, mut lex: Lexer) -> Token fails { Error } {
+    let p = start
+    let neg = src[p] == '-'
+    if neg || src[p] == '+' { p += 1u64 }
+    let dstart = p
+    let safe_end = if lim - p > 18u64 { p + 18u64 } else { lim }
+    let acc: u64 = 0u64
+    while p < safe_end {
+        let d = src[p] - 48u8
+        if d >= 10u8 { break }
+        acc = acc * 10u64 + d.to_u64(); p += 1u64
+    }
+    if p > dstart && (p == lim || CHAR_CLASS[src[p].to_u64()] != 0u8) {
+        lex.pos = p
+        let val: i64 = if neg { 0i64 - acc.to_i64() } else { acc.to_i64() }
+        return Token { kind: .Int(val), start, end: p, tok_start: start, tok_end: p }
+    }
+    if p < lim && src[p] == '.' {
+        let f0 = p + 1u64; p = f0
+        while p < lim && (src[p] - 48u8) < 10u8 { p += 1u64 }
+        if (p > f0 || f0 - 1u64 > dstart) && (p == lim || CHAR_CLASS[src[p].to_u64()] != 0u8) {
+            lex.pos = p
+            return Token { kind: .Real, start, end: p, tok_start: start, tok_end: p }
+        }
+    }
+    lex_number_slow(src, start, lim, mut lex)?
+}
+
+@overflow(wrap)
+priv fn decode_name_into(src: [u8], start: u64, end: u64, mut out: std.bytes.Bytes) fails { Error } {
+    if start > end || end > src.len() { fail .UnexpectedEof { at: end } }
+    let buf: [u8; 64] = [0u8; 64]
+    let wi: u64 = 0u64; let p = start; let last_run: u64 = 24u64
+    while p < end {
+        if last_run >= 24u64 && end - p >= 48u64 {
+            let hit = std.bytes.find_byte(src, p, end, '#')
+            last_run = hit - p
+            if last_run >= 24u64 {
+                if wi > 0u64 { out.push_bytes(buf[..wi]); wi = 0u64 }
+                out.push_bytes(src[p..hit]); p = hit
+                if p >= end { break }
+            }
+        }
+        let scan_lim = p + std.num.min<u64>(end - p, 64u64 - wi)
+        while p < scan_lim {
+            let b = src[p]; if b == '#' { break }
+            buf[wi] = b; wi += 1u64; p += 1u64
+        }
+        if wi == 64u64 { out.push_bytes(buf); wi = 0u64; last_run = 64u64 }
+        if p < end && src[p] == '#' {
+            if p + 2u64 >= end { fail .Syntax { at: p, msg: "incomplete hex escape in name" } }
+            let hi = std.enc.HEX_VALUES[src[p + 1u64].to_u64()]
+            let lo = std.enc.HEX_VALUES[src[p + 2u64].to_u64()]
+            if (hi | lo) >= 16u8 { fail .Syntax { at: p, msg: "invalid hex escape in name" } }
+            let v = (hi << 4u8) | lo
+            if v == 0u8 { fail .Syntax { at: p, msg: "NUL escape forbidden in PDF name" } }
+            buf[wi] = v; wi += 1u64; p += 3u64
+            if wi == 64u64 { out.push_bytes(buf); wi = 0u64 }
+        }
+    }
+    if wi > 0u64 { out.push_bytes(buf[..wi]) }
+}
+
+priv fn decode_lit_str_into(src: [u8], start: u64, end: u64, mut out: std.bytes.Bytes) fails { Error } {
+    decode_lit_into_bounded(src, start, end, mut out, 0xFFFF_FFFF_FFFF_FFFFu64)?
+}
+
+/// Decodes a PDF literal string into `out` without exceeding `max_out` total bytes in `out`.
+@overflow(wrap)
+priv fn decode_lit_into_bounded(src: [u8], start: u64, end: u64, mut out: std.bytes.Bytes, max_out: u64) fails { Error } {
+    if start > end || end > src.len() { fail .UnexpectedEof { at: end } }
+    if out.len() > max_out { fail .LimitExceeded { what: "extracted text size" } }
+    let rem = max_out - out.len()
+    let buf: [u8; 128] = [0u8; 128]
+    let wi: u64 = 0u64; let p = start; let last_run: u64 = 24u64
+    while p < end {
+        if last_run >= 24u64 && end - p >= 32u64 && rem - wi >= 24u64 {
+            let lim = p + std.num.min<u64>(end - p, rem - wi)
+            let hit = std.bytes.find_byte2(src, p, lim, '\\', '\r')
+            last_run = hit - p
+            if last_run >= 24u64 {
+                if wi > 0u64 { out.push_bytes(buf[..wi]); rem -= wi; wi = 0u64 }
+                out.push_bytes(src[p..hit]); rem -= last_run; p = hit
+                if p >= end { break }
+            }
+        }
+        let scan_lim = p + std.num.min<u64>(end - p, std.num.min<u64>(128u64 - wi, rem - wi))
+        while p < scan_lim {
+            let b = src[p]; if b == '\\' || b == '\r' { break }
+            buf[wi] = b; wi += 1u64; p += 1u64
+        }
+        if wi == 128u64 { out.push_bytes(buf); rem -= 128u64; wi = 0u64; last_run = 128u64; continue }
+        if p >= end { break }
+        let b = src[p]
+        let ch: u8 = if b == '\\' {
+            p += 1u64
+            if p >= end { fail .UnexpectedEof { at: p } }
+            let e = src[p]
+            if e == '\r' { p += 1u64; if p < end && src[p] == '\n' { p += 1u64 }; continue }
+            if e == '\n' { p += 1u64; continue }
+            p += 1u64
+            if e == 'n' { '\n' } else if e == 'r' { '\r' } else if e == 't' { '\t' }
+                else if e == 'b' { 8u8 } else if e == 'f' { 12u8 }
+                else if (e - 48u8) < 8u8 {
+                    let v: u32 = (e - 48u8).to_u32()
+                    if p < end && (src[p] - 48u8) < 8u8 {
+                        v = (v << 3u32) | (src[p] - 48u8).to_u32(); p += 1u64
+                        if p < end && (src[p] - 48u8) < 8u8 { v = (v << 3u32) | (src[p] - 48u8).to_u32(); p += 1u64 }
+                    }
+                    (v & 0xFFu32).to_u8()
+                } else { e }
+        } else if b == '\r' {
+            p += 1u64; if p < end && src[p] == '\n' { p += 1u64 }
+            '\n'
+        } else {
+            p += 1u64; b
+        }
+        if wi >= rem { fail .LimitExceeded { what: "extracted text size" } }
+        buf[wi] = ch; wi += 1u64
+        if wi == 128u64 { out.push_bytes(buf); rem -= 128u64; wi = 0u64 }
+    }
+    if wi > 0u64 { out.push_bytes(buf[..wi]) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pdf_dec_nibs32(v: simd<u8, 32>) -> (simd<u8, 32>, simd<u8, 32>) {
+    let d: simd<u8, 32> = v + std.simd.u8x32.splat(208u8)
+    let l: simd<u8, 32> = (d | std.simd.u8x32.splat(32u8)) + std.simd.u8x32.splat(207u8)
+    let err = std.simd.u8x32.min(std.simd.u8x32.sat_sub(d, std.simd.u8x32.splat(9u8)), std.simd.u8x32.sat_sub(l, std.simd.u8x32.splat(5u8)))
+    (std.simd.u8x32.min(d, std.simd.u8x32.sat_add(l, std.simd.u8x32.splat(10u8))), err)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pdf_store_nibs16(n: simd<u8, 32>, hi_m: simd<u8, 32>, lo_m: simd<u8, 32>, mut dst: [u8], at: u64) {
+    let pk = (std.simd.u8x32.swizzle(n, hi_m) << std.simd.u8x32.splat(4u8)) | std.simd.u8x32.swizzle(n, lo_m)
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.u8x32.store(pk, mut t, 0u64)
+    std.bytes.store_u64_le_slice(mut dst, at, std.bytes.load_u64_le(t, 0u64))
+    std.bytes.store_u64_le_slice(mut dst, at + 8u64, std.bytes.load_u64_le(t, 16u64))
+}
+
+/// Decodes PDF hex bytes (ignoring PDF whitespace, allowing odd trailing nibble) into `out`
+/// up to `max_out` total bytes. Shared by hex strings and `ASCIIHexDecode`.
+@overflow(wrap)
+priv fn decode_hex_into_bounded(src: [u8], start: u64, end: u64, mut out: std.bytes.Bytes, max_out: u64, for_stream: bool) fails { Error } {
+    if start > end || end > src.len() { fail .UnexpectedEof { at: end } }
+    let lim_msg: str = if for_stream { "stream decoded size" } else { "extracted text size" }
+    if out.len() > max_out { fail .LimitExceeded { what: lim_msg } }
+    let raw_len = end - start
+    out.reserve(std.num.min<u64>((raw_len >> 1u64) + (raw_len & 1u64), max_out - out.len()))
+    let have_hi = false; let hi_val: u8 = 0u8
+    let p = start
+    while p < end {
+        if !have_hi && end - p >= 32u64 && max_out - out.len() >= 16u64 {
+            let chunk: [u8; 512] = [0u8; 512]
+            let zero = std.simd.u8x32.splat(0u8)
+            let hi_m = std.simd.u8x32.from_array([0, 2, 4, 6, 8, 10, 12, 14, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 2, 4, 6, 8, 10, 12, 14, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80])
+            let lo_m = std.simd.u8x32.from_array([1, 3, 5, 7, 9, 11, 13, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 1, 3, 5, 7, 9, 11, 13, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80])
+            while true {
+                let cn: u64 = 0u64
+                let cap = std.num.min<u64>(max_out - out.len(), 512u64)
+                while true {
+                    while cn + 32u64 <= cap && end - p >= 64u64 {
+                        let (n0, e0) = pdf_dec_nibs32(std.simd.u8x32.load(src, p))
+                        let (n1, e1) = pdf_dec_nibs32(std.simd.u8x32.load(src, p + 32u64))
+                        if ((e0 | e1) != zero).bitmask() != 0u32 { break }
+                        pdf_store_nibs16(n0, hi_m, lo_m, mut chunk, cn)
+                        pdf_store_nibs16(n1, hi_m, lo_m, mut chunk, cn + 16u64)
+                        cn += 32u64; p += 64u64
+                    }
+                    while cn + 16u64 <= cap && end - p >= 32u64 && src[p + 8u64] > 32u8 {
+                        let (n0, e0) = pdf_dec_nibs32(std.simd.u8x32.load(src, p))
+                        if (e0 != zero).bitmask() != 0u32 { break }
+                        pdf_store_nibs16(n0, hi_m, lo_m, mut chunk, cn)
+                        cn += 16u64; p += 32u64
+                    }
+                    while cn + 4u64 <= cap && end - p >= 8u64 && src[p] > 32u8 {
+                        let d0 = std.enc.HEX_VALUES[src[p].to_u64()]; let d1 = std.enc.HEX_VALUES[src[p + 1u64].to_u64()]
+                        let d2 = std.enc.HEX_VALUES[src[p + 2u64].to_u64()]; let d3 = std.enc.HEX_VALUES[src[p + 3u64].to_u64()]
+                        let d4 = std.enc.HEX_VALUES[src[p + 4u64].to_u64()]; let d5 = std.enc.HEX_VALUES[src[p + 5u64].to_u64()]
+                        let d6 = std.enc.HEX_VALUES[src[p + 6u64].to_u64()]; let d7 = std.enc.HEX_VALUES[src[p + 7u64].to_u64()]
+                        if ((d0 | d1 | d2 | d3 | d4 | d5 | d6 | d7) & 0xF0u8) != 0u8 { break }
+                        chunk[cn] = (d0 << 4u8) | d1; chunk[cn + 1u64] = (d2 << 4u8) | d3
+                        chunk[cn + 2u64] = (d4 << 4u8) | d5; chunk[cn + 3u64] = (d6 << 4u8) | d7
+                        cn += 4u64; p += 8u64
+                    }
+                    let pb = p
+                    while p < end && is_pdf_ws(src[p]) { p += 1u64 }
+                    if p == pb || cn + 4u64 > cap || end - p < 8u64 { break }
+                }
+                if cn == 0u64 { break }
+                out.push_bytes(chunk[..cn])
+                if cn + 4u64 <= cap || max_out - out.len() < 16u64 || end - p < 32u64 { break }
+            }
+            if p >= end { break }
+        }
+        let b = src[p]
+        if is_pdf_ws(b) { p += 1u64; continue }
+        let d = std.enc.HEX_VALUES[b.to_u64()]
+        if d == 255u8 { fail .Syntax { at: p, msg: "invalid hex digit in hex string" } }
+        if !have_hi { hi_val = d; have_hi = true }
+        else {
+            if out.len() >= max_out { fail .LimitExceeded { what: lim_msg } }
+            out.push_byte((hi_val << 4u8) | d); have_hi = false
+        }
+        p += 1u64
+    }
+    if have_hi {
+        if out.len() >= max_out { fail .LimitExceeded { what: lim_msg } }
+        out.push_byte(hi_val << 4u8)
+    }
+}
+
+priv fn decode_hex_str_into(src: [u8], start: u64, end: u64, mut out: std.bytes.Bytes) fails { Error } {
+    decode_hex_into_bounded(src, start, end, mut out, 0xFFFF_FFFF_FFFF_FFFFu64, false)?
+}
+/// Fast ASCII decimal float parser for PDF `Td`/`TD`/`Tm` coordinates (no exponent in PDF reals).
+priv fn parse_pdf_real(src: [u8], start: u64, end: u64) -> f64 {
+    if start >= end || end > src.len() { return 0.0 }
+    let p = start
+    let neg = false
+    if src[p] == '-' {
+        neg = true
+        p += 1
+    } else if src[p] == '+' {
+        p += 1
+    }
+    let val: f64 = 0.0
+    while p < end && src[p] >= '0' && src[p] <= '9' {
+        val = val * 10.0 + (src[p] - '0').to_f64()
+        p += 1
+    }
+    if p < end && src[p] == '.' {
+        p += 1
+        let scale: f64 = 0.1
+        while p < end && src[p] >= '0' && src[p] <= '9' {
+            val = val + (src[p] - '0').to_f64() * scale
+            scale = scale * 0.1
+            p += 1
+        }
+    }
+    if neg { 0.0 - val } else { val }
+}
+/// Attempts to match `<gen> R` immediately after a non-negative integer token,
+/// advancing `lex` past `R` and returning `(gen, r_end)` on success.
+@inline(always)
+@overflow(wrap)
+priv fn try_read_ref_tail(src: [u8], mut lex: Lexer) -> Option<(u16, u64)> {
+    let lim = std.num.min<u64>(lex.end, src.len())
+    let p = lex.pos
+    if p < lim && lim - p >= 4u64 && src[p] == ' ' {
+        let g = src[p + 1u64]
+        if g == '0' && src[p + 2u64] == ' ' && src[p + 3u64] == 'R' {
+            let r_end = p + 4u64
+            if r_end == lim || CHAR_CLASS[src[r_end].to_u64()] != 0u8 {
+                lex.pos = r_end
+                return .Some((0u16, r_end))
+            }
+        }
+        if (g - 48u8) >= 10u8 && CHAR_CLASS[g.to_u64()] != 1u8 && g != '%' {
+            return .None
+        }
+    }
+    p = skip_ws_at(src, p, lim)
+    if p >= lim || (src[p] - 48u8) >= 10u8 { return .None }
+    let gen: u64 = 0
+    while p < lim && (src[p] - 48u8) < 10u8 {
+        gen = gen * 10 + (src[p] - '0').to_u64()
+        if gen > 65535 { return .None }
+        p += 1
+    }
+    if p < lim && CHAR_CLASS[src[p].to_u64()] == 0 { return .None }
+    p = skip_ws_at(src, p, lim)
+    if p >= lim || src[p] != 'R' {
+        return .None
+    }
+    let r_end = p + 1
+    if r_end < lim && CHAR_CLASS[src[r_end].to_u64()] == 0 {
+        return .None
+    }
+    lex.pos = r_end
+    .Some((gen.to_u16(), r_end))
+}

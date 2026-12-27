@@ -1,0 +1,543 @@
+/// Plain and rich text line rasterization for `pkg/tui` (ASCII fast path and grapheme trimming).
+namespace tui.engine
+
+/// Horizontal alignment inset for `drawn_w` cells inside `inner_w` cells.
+priv fn align_offset(st: TuiStyle, inner_w: u64, drawn_w: u64) -> u64 {
+    if (st.flags & SFLAG_TEXT_CENTER) != 0 {
+        if inner_w > drawn_w { (inner_w - drawn_w) / 2 } else { 0u64 }
+    } else if (st.flags & SFLAG_TEXT_RIGHT) != 0 {
+        inner_w.saturating_sub(drawn_w)
+    } else {
+        0u64
+    }
+}
+
+/// Scans printable ASCII bytes (`0x20..=0x7e`) in `bytes[pos..se]` (clamped to `lim`).
+/// Leaves a trailing printable ASCII byte right before a non-ASCII byte (`>= 0x80`) inside `lim`
+/// to `cluster_bounded` so combining marks (e.g. `a\u0301`) stay attached across or within spans.
+@overflow(wrap)
+pub fn ascii_run_end(bytes: [u8], pos: u64, se: u64, lim: u64) -> u64 {
+    let cap = if lim > bytes.len() { bytes.len() } else { lim }
+    let end = if se > cap { cap } else { se }
+    let i = pos
+    if end >= 32 {
+        let lo = std.simd.u8x32.splat(0x20u8)
+        let hi = std.simd.u8x32.splat(0x7fu8)
+        let lim32 = end - 32
+        while i <= lim32 {
+            let v = std.simd.u8x32.load(bytes, i)
+            let bad = (v < lo).bitmask() | (v >= hi).bitmask()
+            if bad != 0 {
+                i += bad.to_u64().trailing_zeros()
+                break
+            }
+            i += 32
+        }
+    }
+    while i < end {
+        let b = bytes[i]
+        if b < 0x20 || b > 0x7e { break }
+        i += 1
+    }
+    if i > pos && i < cap && bytes[i] >= 0x80 {
+        i -= 1
+    }
+    i
+}
+
+priv fn needs_align(st: TuiStyle) -> bool {
+    (st.flags & (SFLAG_TEXT_CENTER | SFLAG_TEXT_RIGHT)) != 0
+}
+
+priv fn trim_line(s: str, from_raw: u64, to_raw: u64, inner_w: u64, cut: ui.tokens.Cut, wm: ui.tokens.WidthMethod) -> (ui.tokens.Trim, bool) {
+    let to = if to_raw > s.len() { s.len() } else { to_raw }
+    let from = if from_raw > to { to } else { from_raw }
+    let bytes: [u8] = s
+    if to - from <= inner_w && tui_is_printable_ascii(bytes, from, to) {
+        (ui.tokens.Trim { head: to, tail: to, dots: false }, true)
+    } else {
+        (ui.tokens.trim_with(s, from, to, inner_w, cut, wm), false)
+    }
+}
+/// Paints a single unwrapped line `s[from..to]` trimmed with `st.cut()` and aligned by
+/// `SFLAG_TEXT_CENTER` / `SFLAG_TEXT_RIGHT` inside `inner_w` cells.
+priv fn paint_line(
+    mut g: terminal.Grid,
+    s: str,
+    from: u64,
+    to: u64,
+    st: TuiStyle,
+    ts: terminal.Style,
+    ix: i64,
+    ry: i64,
+    inner_w: u64,
+) {
+    if ry < 0 || inner_w == 0 {
+        ()
+    } else {
+        let wm = g.width_method
+        let (tr, ascii_fit) = trim_line(s, from, to, inner_w, st.cut(), wm)
+        let off_x = if needs_align(st) {
+            let head_w = if ascii_fit { tr.head - from } else { ui.tokens.str_width_range_with(s, from, tr.head, wm, 0u64) }
+            let dots_w = if tr.dots { 1u64 } else { 0u64 }
+            let tail_w = if tr.dots { ui.tokens.str_width_range_with(s, tr.tail, to, wm, 0u64) } else { 0u64 }
+            align_offset(st, inner_w, head_w + dots_w + tail_w)
+        } else {
+            0u64
+        }
+        let x0 = ix + off_x.to_i64()
+        let rem = inner_w.saturating_sub(off_x)
+        let right_edge = x0 + rem.to_i64()
+        let x1 = put_range(mut g, x0, ry, rem, s, from, tr.head, ts)
+        if tr.dots {
+            if x1 >= 0 && x1 < right_edge {
+                terminal.put_char(mut g, x1.to_u64(), ry.to_u64(), std.text.Char(0x2026u32), ts)
+            }
+            let tail_x = x1 + 1
+            if tr.tail < to && tail_x < right_edge {
+                let avail = (right_edge - tail_x).to_u64()
+                let _: i64 = put_range(mut g, tail_x, ry, avail, s, tr.tail, to, ts)
+            }
+        }
+    }
+}
+
+priv fn text_low_sel_attr(theme: tui.Theme, selected: bool) -> u16 {
+    if selected && theme.selected.is_default() && (theme.depth == terminal.ColorDepth.Mono || theme.depth == terminal.ColorDepth.C16) {
+        ui.tokens.ATTR_BOLD | ui.tokens.ATTR_REVERSE
+    } else {
+        0u16
+    }
+}
+
+priv fn paint_text(
+    d: Decl,
+    theme: tui.Theme,
+    mut g: terminal.Grid,
+    idx: u64,
+    st: TuiStyle,
+    eff_bg: u32,
+    ix: i64,
+    iy: i64,
+    inner_w: u64,
+    inner_h: u64,
+) {
+    let off = d.text_off[idx].to_u64()
+    let end0 = off + d.text_len[idx].to_u64()
+    let end = if end0 > d.text.len() { d.text.len() } else { end0 }
+    if off >= end || inner_w == 0 || inner_h == 0 { return }
+    let clip = terminal.clip_rect(g)
+    if clip.is_empty() { return }
+    let clip_top = clip.y.to_i64()
+    let rows_i = g.rows.to_i64()
+    let clip_bot = std.num.min<i64>(clip.bottom().to_i64(), rows_i)
+    let fg = if st.fg != 0 { st.fg } else { theme.text.foreground.raw() }
+    let ts = raw_to_term_style(fg, eff_bg, st.attr)
+    if (st.flags & SFLAG_WRAP) != 0 {
+        let pos = off
+        let row_i = 0u64
+        while pos < end && row_i < inner_h && iy + row_i.to_i64() < clip_bot {
+            let (content_end, para_end) = line_bounds(d.text, pos, end)
+            let cursor = pos
+            let more = true
+            while more && row_i < inner_h && iy + row_i.to_i64() < clip_bot {
+                let ry = iy + row_i.to_i64()
+                if cursor == content_end {
+                    row_i += 1
+                    more = false
+                } else {
+                    let lb = ui.tokens.wrap_break_with(d.text, cursor, content_end, inner_w, g.width_method)
+                    if ry >= clip_top {
+                        let off_x = if needs_align(st) {
+                            let bytes: [u8] = d.text
+                            let drawn_w = if tui_is_printable_ascii(bytes, cursor, lb.end) {
+                                lb.end - cursor
+                            } else {
+                                ui.tokens.str_width_range_with(d.text, cursor, lb.end, g.width_method, 0u64)
+                            }
+                            align_offset(st, inner_w, drawn_w)
+                        } else {
+                            0u64
+                        }
+                        let rem_w = inner_w.saturating_sub(off_x)
+                        let _: i64 = put_range(mut g, ix + off_x.to_i64(), ry, rem_w, d.text, cursor, lb.end, ts)
+                    }
+                    row_i += 1
+                    if lb.next >= content_end || lb.next <= cursor {
+                        more = false
+                    } else {
+                        cursor = lb.next
+                    }
+                }
+            }
+            if para_end < end {
+                pos = para_end + 1
+            } else {
+                pos = end
+            }
+        }
+    } else {
+        let cur = off
+        let row_i = 0u64
+        while cur <= end && row_i < inner_h && iy + row_i.to_i64() < clip_bot {
+            let (le, nl) = line_bounds(d.text, cur, end)
+            let ry = iy + row_i.to_i64()
+            if ry >= clip_top {
+                paint_line(mut g, d.text, cur, le, st, ts, ix, ry, inner_w)
+            }
+            row_i += 1
+            if nl < end {
+                cur = nl + 1
+            } else {
+                cur = end + 1
+            }
+        }
+    }
+}
+
+priv fn rich_span_style(d: Decl, k: u64, base_fg: u32, eff_bg: u32, base_attr: u16) -> terminal.Style {
+    let sp = d.spans[k]
+    let sfg = if sp.fg != 0 { sp.fg } else { base_fg }
+    let sbg = if sp.bg != 0 { sp.bg } else { eff_bg }
+    let sat = if k < d.span_attr.len() { base_attr | d.span_attr[k] } else { base_attr }
+    raw_to_term_style(sfg, sbg, sat)
+}
+
+priv fn rich_style_at(d: Decl, sk0: u64, span_end: u64, base_fg: u32, eff_bg: u32, base_attr: u16, pos: u64) -> (terminal.Style, u64) {
+    let start_k = if sk0 < span_end { sk0 } else { span_end - 1 }
+    let last_k = start_k
+    for k in start_k..span_end {
+        let sp = d.spans[k]
+        let so = sp.off.to_u64()
+        let se = so + sp.len.to_u64()
+        if pos >= so && pos < se { return (rich_span_style(d, k, base_fg, eff_bg, base_attr), k) }
+        if se <= pos { last_k = k }
+    }
+    (rich_span_style(d, last_k, base_fg, eff_bg, base_attr), last_k)
+}
+
+priv fn rich_span_link_range(d: Decl, k: u64) -> (u64, u64) {
+    let lo = 0u64
+    let hi = d.span_links.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let entry = d.span_links[mid]
+        let es = entry.span.to_u64()
+        if es < k {
+            lo = mid + 1
+        } else if es > k {
+            hi = mid
+        } else {
+            let total = d.link_text.len()
+            let off = entry.off.to_u64()
+            let off_cl = if off > total { total } else { off }
+            let len = entry.len.to_u64()
+            let end_cl = if len > total - off_cl { total } else { off_cl + len }
+            return (off_cl, end_cl)
+        }
+    }
+    (0u64, 0u64)
+}
+
+/// Single-entry cache of the resolved OSC 8 slot for the current span within one `paint_rich`
+/// call (`span == std.u64.MAX` when empty). Tracks `link_gen` so a `Grid.links` rollover
+/// invalidates the cached slot; `slot == 0` also caches unlinked or sanitized-empty spans.
+@derive(Copy)
+priv struct RichLinkCache {
+    priv span: u64,
+    priv slot: u64,
+    priv link_gen: u64,
+}
+
+priv fn stamp_rich_link(
+    d: Decl,
+    mut g: terminal.Grid,
+    mut cache: RichLinkCache,
+    k: u64,
+    x0: i64,
+    x1: i64,
+    ry: i64,
+) {
+    if d.span_links.len() == 0 || x1 <= x0 || x1 <= 0 { return }
+    let w = (x1 - x0).to_u64()
+    let clip = terminal.clip_rect(g)
+    if !has_visible_area(x0, ry, w, 1u64, clip, g.cols, g.rows) { return }
+    let vis = shifted_clip(x0, ry, w, 1u64, clip)
+    if vis.is_empty() { return }
+    let slot = if cache.span == k && cache.link_gen == terminal.link_generation(g) {
+        cache.slot
+    } else {
+        let (lo, hi) = rich_span_link_range(d, k)
+        let resolved = if lo < hi { terminal.link_slot(mut g, d.link_text[lo..hi]) } else { 0u64 }
+        cache.span = k
+        cache.slot = resolved
+        cache.link_gen = terminal.link_generation(g)
+        resolved
+    }
+    if slot != 0 {
+        terminal.set_link(mut g, vis.x.to_u64(), vis.y.to_u64(), vis.w.to_u64(), slot)
+    }
+}
+
+@derive(Copy)
+priv struct RichSpanRun {
+    priv sk0: u64,
+    priv span_end: u64,
+    priv base_fg: u32,
+    priv eff_bg: u32,
+    priv base_attr: u16,
+}
+
+@derive(Copy)
+priv struct RichLineRect {
+    priv x: i64,
+    priv ry: i64,
+    priv w: u64,
+    priv lo: u64,
+    priv hi: u64,
+}
+
+priv fn put_rich_range(
+    d: Decl,
+    mut g: terminal.Grid,
+    mut cache: RichLinkCache,
+    run: RichSpanRun,
+    rect: RichLineRect,
+) -> (i64, u64) {
+    if rect.lo >= rect.hi || rect.w == 0 { return (rect.x, run.sk0) }
+    let lim = if rect.hi > d.text.len() { d.text.len() } else { rect.hi }
+    let bytes: [u8] = d.text
+    let right_limit = rect.x + rect.w.to_i64()
+    let x = rect.x
+    let pos = rect.lo
+    let sk = run.sk0
+    while pos < lim && x < right_limit {
+        while sk < run.span_end {
+            let sp0 = d.spans[sk]
+            let so0 = if sp0.off.to_u64() > d.text.len() { d.text.len() } else { sp0.off.to_u64() }
+            let sl0 = sp0.len.to_u64()
+            let se0 = if sl0 > d.text.len() - so0 { d.text.len() } else { so0 + sl0 }
+            if se0 > pos { break }
+            sk += 1
+        }
+        if sk >= run.span_end { break }
+        let sp = d.spans[sk]
+        let so_cl = if sp.off.to_u64() > d.text.len() { d.text.len() } else { sp.off.to_u64() }
+        if so_cl >= lim { break }
+        if pos < so_cl {
+            pos = so_cl
+            continue
+        }
+        let sl = sp.len.to_u64()
+        let se_raw = if sl > d.text.len() - so_cl { d.text.len() } else { so_cl + sl }
+        let se = if se_raw > lim { lim } else { se_raw }
+        let run_end = ascii_run_end(bytes, pos, se, lim)
+        let ascii_run = run_end > pos
+        if !ascii_run {
+            let c0 = std.text.cluster_bounded(d.text, pos, lim)
+            if c0.end <= pos { break }
+            run_end = c0.end
+            // Batch whole clusters staying inside `se`; if a cluster crosses a span boundary, keep it
+            // intact under the style of its starting byte `pos`.
+            while run_end < se {
+                let rb = bytes[run_end]
+                if rb >= 0x20 && rb <= 0x7e && (run_end + 1 >= lim || bytes[run_end + 1] < 0x80) { break }
+                let cn = std.text.cluster_bounded(d.text, run_end, lim)
+                if cn.end <= run_end || cn.end > se { break }
+                run_end = cn.end
+            }
+        }
+        let sts = rich_span_style(d, sk, run.base_fg, run.eff_bg, run.base_attr)
+        let avail = (right_limit - x).to_u64()
+        let draw_end = if ascii_run && run_end - pos > avail { pos + avail } else { run_end }
+        let nx = put_range(mut g, x, rect.ry, avail, d.text, pos, draw_end, sts)
+        if nx > x { stamp_rich_link(d, mut g, mut cache, sk, x, nx, rect.ry) }
+        let want_w = if ascii_run {
+            run_end - pos
+        } else {
+            ui.tokens.str_width_range_with(d.text, pos, run_end, g.width_method, 0u64)
+        }
+        let drew_w = if nx > x { (nx - x).to_u64() } else { 0u64 }
+        if nx > x { x = nx }
+        pos = run_end
+        if want_w > drew_w { break }
+    }
+    (x, sk)
+}
+
+priv fn paint_rich_line(
+    d: Decl,
+    mut g: terminal.Grid,
+    mut cache: RichLinkCache,
+    run: RichSpanRun,
+    st: TuiStyle,
+    rect: RichLineRect,
+    do_trim: bool,
+) -> u64 {
+    if rect.ry < 0 || rect.w == 0 || rect.lo >= rect.hi { return run.sk0 }
+    let wm = g.width_method
+    let from = rect.lo
+    let to_c = if rect.hi > d.text.len() { d.text.len() } else { rect.hi }
+    let (tr, ascii_fit) = if do_trim {
+        trim_line(d.text, from, to_c, rect.w, st.cut(), wm)
+    } else {
+        (ui.tokens.Trim { head: to_c, tail: to_c, dots: false }, false)
+    }
+    let off_x = if needs_align(st) {
+        let bytes: [u8] = d.text
+        let head_w = if ascii_fit || tui_is_printable_ascii(bytes, from, tr.head) {
+            tr.head - from
+        } else {
+            ui.tokens.str_width_range_with(d.text, from, tr.head, wm, 0u64)
+        }
+        let dots_w = if tr.dots { 1u64 } else { 0u64 }
+        let tail_w = if tr.dots { ui.tokens.str_width_range_with(d.text, tr.tail, to_c, wm, 0u64) } else { 0u64 }
+        align_offset(st, rect.w, head_w + dots_w + tail_w)
+    } else {
+        0u64
+    }
+    let x0 = rect.x + off_x.to_i64()
+    let rem = rect.w.saturating_sub(off_x)
+    let right_edge = x0 + rem.to_i64()
+    let (x1, sk1) = put_rich_range(d, mut g, mut cache, run, RichLineRect { x: x0, ry: rect.ry, w: rem, lo: from, hi: tr.head })
+    let sk = sk1
+    if tr.dots {
+        if x1 >= 0 && x1 < right_edge {
+            let dot_pos = if tr.head > from {
+                if tr.head < to_c { tr.head } else { to_c - 1 }
+            } else if tr.tail < to_c {
+                tr.tail
+            } else {
+                from
+            }
+            let (dts, sk_dot) = rich_style_at(d, sk, run.span_end, run.base_fg, run.eff_bg, run.base_attr, dot_pos)
+            sk = sk_dot
+            terminal.put_char(mut g, x1.to_u64(), rect.ry.to_u64(), std.text.Char(0x2026u32), dts)
+            stamp_rich_link(d, mut g, mut cache, sk_dot, x1, x1 + 1, rect.ry)
+        }
+        let tail_x = x1 + 1
+        if tr.tail < to_c && tail_x < right_edge {
+            let avail = (right_edge - tail_x).to_u64()
+            let (_x2, sk2) = put_rich_range(d, mut g, mut cache, RichSpanRun { sk0: sk, span_end: run.span_end, base_fg: run.base_fg, eff_bg: run.eff_bg, base_attr: run.base_attr }, RichLineRect { x: tail_x, ry: rect.ry, w: avail, lo: tr.tail, hi: to_c })
+            sk = sk2
+        }
+    }
+    sk
+}
+
+priv fn paint_rich(
+    d: Decl,
+    theme: tui.Theme,
+    mut g: terminal.Grid,
+    idx: u64,
+    st: TuiStyle,
+    eff_bg: u32,
+    ix: i64,
+    iy: i64,
+    inner_w: u64,
+    inner_h: u64,
+) {
+    let span_start = d.span_off[idx].to_u64()
+    let span_len = d.span_len[idx].to_u64()
+    let total_sp = d.spans.len()
+    let span_end = if span_start > total_sp { total_sp } else if span_len > total_sp - span_start { total_sp } else { span_start + span_len }
+    if span_start >= span_end || inner_w == 0 || inner_h == 0 { return }
+    let clip = terminal.clip_rect(g)
+    if clip.is_empty() { return }
+    let clip_top = clip.y.to_i64()
+    let rows_i = g.rows.to_i64()
+    let clip_bot = std.num.min<i64>(clip.bottom().to_i64(), rows_i)
+    let base_fg = if st.fg != 0 { st.fg } else { theme.text.foreground.raw() }
+    let link_cache = RichLinkCache { span: std.u64.MAX, slot: 0u64, link_gen: 0u64 }
+    let (contig, off, end) = tui_rich_text_span(d, idx)
+    if contig {
+        if off >= end { return }
+        if (st.flags & SFLAG_WRAP) != 0 {
+            let pos = off
+            let row_i = 0u64
+            let sk = span_start
+            while pos < end && row_i < inner_h && iy + row_i.to_i64() < clip_bot {
+                let (content_end, para_end) = line_bounds(d.text, pos, end)
+                let cursor = pos
+                let more = true
+                while more && row_i < inner_h && iy + row_i.to_i64() < clip_bot {
+                    let ry = iy + row_i.to_i64()
+                    if cursor == content_end {
+                        row_i += 1
+                        more = false
+                    } else {
+                        let lb = ui.tokens.wrap_break_with(d.text, cursor, content_end, inner_w, g.width_method)
+                        if ry >= clip_top {
+                            sk = paint_rich_line(d, mut g, mut link_cache, RichSpanRun { sk0: sk, span_end, base_fg, eff_bg, base_attr: st.attr }, st, RichLineRect { x: ix, ry, w: inner_w, lo: cursor, hi: lb.end }, false)
+                        }
+                        row_i += 1
+                        if lb.next >= content_end || lb.next <= cursor { more = false } else { cursor = lb.next }
+                    }
+                }
+                pos = if para_end < end { para_end + 1 } else { end }
+            }
+        } else {
+            let cur = off
+            let row_i = 0u64
+            let sk = span_start
+            while cur <= end && row_i < inner_h && iy + row_i.to_i64() < clip_bot {
+                let (le, nl) = line_bounds(d.text, cur, end)
+                let ry = iy + row_i.to_i64()
+                if ry >= clip_top {
+                    sk = paint_rich_line(d, mut g, mut link_cache, RichSpanRun { sk0: sk, span_end, base_fg, eff_bg, base_attr: st.attr }, st, RichLineRect { x: ix, ry, w: inner_w, lo: cur, hi: le }, true)
+                }
+                row_i += 1
+                cur = if nl < end { nl + 1 } else { end + 1 }
+            }
+        }
+        return
+    }
+    if iy < clip_top || iy >= clip_bot { return }
+    let bytes: [u8] = d.text
+    let off_x = if needs_align(st) {
+        let total_w = 0u64
+        for k in span_start..span_end {
+            let sp = d.spans[k]
+            let so = sp.off.to_u64()
+            let so_cl = if so > d.text.len() { d.text.len() } else { so }
+            let sl = sp.len.to_u64()
+            let se_cl = if sl > d.text.len() - so_cl { d.text.len() } else { so_cl + sl }
+            if so_cl < se_cl {
+                total_w = total_w + (if tui_is_printable_ascii(bytes, so_cl, se_cl) {
+                    se_cl - so_cl
+                } else {
+                    ui.tokens.str_width_range_with(d.text, so_cl, se_cl, g.width_method, 0u64)
+                })
+            }
+        }
+        align_offset(st, inner_w, total_w)
+    } else {
+        0u64
+    }
+    let x = ix + off_x.to_i64()
+    let right_limit = ix + inner_w.to_i64()
+    for k in span_start..span_end {
+        if x >= right_limit { break }
+        let sp = d.spans[k]
+        let so = sp.off.to_u64()
+        let so_cl = if so > d.text.len() { d.text.len() } else { so }
+        let sl = sp.len.to_u64()
+        let se_cl = if sl > d.text.len() - so_cl { d.text.len() } else { so_cl + sl }
+        let sts = rich_span_style(d, k, base_fg, eff_bg, st.attr)
+        let avail = (right_limit - x).to_u64()
+        let ascii_sp = so_cl < se_cl && tui_is_printable_ascii(bytes, so_cl, se_cl)
+        let draw_end = if ascii_sp && se_cl - so_cl > avail { so_cl + avail } else { se_cl }
+        let nx = put_range(mut g, x, iy, avail, d.text, so_cl, draw_end, sts)
+        if nx > x { stamp_rich_link(d, mut g, mut link_cache, k, x, nx, iy) }
+        let want_w = if ascii_sp {
+            se_cl - so_cl
+        } else if so_cl < se_cl {
+            ui.tokens.str_width_range_with(d.text, so_cl, se_cl, g.width_method, 0u64)
+        } else {
+            0u64
+        }
+        let drew_w = if nx > x { (nx - x).to_u64() } else { 0u64 }
+        if nx > x { x = nx }
+        if want_w > drew_w { break }
+    }
+}

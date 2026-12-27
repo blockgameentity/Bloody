@@ -1,0 +1,324 @@
+/// Projection chains, staged temporary reads, and call-site BIR emission for `emit_bir_ops.blood`.
+/// Covers `write_projection_*`, `write_place_needs_stage`, `write_staged_*`, `call_site_*`, `CallTarget`, and `write_call_*`.
+namespace blood.cfg;
+
+/// A register projection. BIR indexes and derefs only places, so plan_emit stages Element and
+/// Deref reads through a slot (write_place_needs_stage) and they never reach here.
+/// Uses `compiler.same_bir_ty` because `View`/`Mut`/`Fn`/`Closure` types are interned unindexed per use.
+priv fn write_projection_step(env: WriteEnv, step: Step, base_ty: u32, base: u32, dst: u32, regs: Vec<u32>) -> compiler.BirOp fails { WriteGap } {
+    if base_ty.to_u64() >= env.module.types.len() || dst.to_u64() >= regs.len() { fail WriteGap.Place }
+    match step {
+        Step.Field { index } | Step.UnionField { index } => {
+            let fty = bir_struct_field_ty(env.module, base_ty, index.to_u64()) ?? fail WriteGap.Place
+            if !compiler.same_bir_ty(env.module, fty, regs[dst.to_u64()]) { fail WriteGap.Place }
+            compiler.BirOp.ExtractField { dst, base_ty, base, field_idx: index.to_u64() }
+        }
+        Step.VariantField { variant, index } => {
+            let compiler.BirTypeNode.Enum { def } = env.module.types[base_ty.to_u64()] else { fail WriteGap.Place }
+            let fty = bir_variant_field_ty(env.module, def, variant, index.to_u64()) ?? fail WriteGap.Place
+            if !compiler.same_bir_ty(env.module, fty, regs[dst.to_u64()]) { fail WriteGap.Place }
+            compiler.BirOp.ExtractEnumField { dst, enum_hash: def, variant_idx: variant, field_idx: index.to_u64(), src: base }
+        }
+        Step.Element | Step.Deref => fail WriteGap.Place
+    }
+}
+
+priv fn write_projection_chain(env: WriteEnv, plan: Plan, oi: OpId, place: Place, dst: u32, regs: Vec<u32>, origin: Option<u32>, mut out: Vec<compiler.BirInst>) fails { WriteGap } {
+    let Root.Temp { temp } = place.root else { fail WriteGap.Place }
+    let src = write_id(temp)
+    if src.to_u64() >= regs.len() || dst.to_u64() >= regs.len() || dst.to_u64() >= plan.temps.flags.len() { fail WriteGap.Expansion }
+    if place.steps.len() == 0 {
+        let copy_src = if plan.temps.flags[dst.to_u64()].kind.own is TempOwn.Owned {
+            compiler.BirValueUse.Acquire { reg: src }
+        } else {
+            compiler.BirValueUse.Inspect { reg: src }
+        }
+        out.push(write_inst(compiler.BirOp.Copy { dst, src }, Option.Some(compiler.OwnershipOp.CopyReg { dst, src: copy_src }), origin))
+        return
+    }
+    if place.steps.len() == 1 {
+        out.push(write_inst(write_projection_step(env, place.steps[0], regs[src.to_u64()], src, dst, regs)?, Option.None, origin))
+        return
+    }
+    let at = blood.Ordinal.index(oi)
+    if at >= env.ops.len() || env.ops[at].regs.len() + 1 != place.steps.len() { fail WriteGap.Place }
+    let cur = src
+    for i in 0..place.steps.len() {
+        let next = if i + 1 == place.steps.len() { dst } else { write_id(env.ops[at].regs[i]) }
+        if next.to_u64() >= regs.len() { fail WriteGap.Expansion }
+        out.push(write_inst(write_projection_step(env, place.steps[i], regs[cur.to_u64()], cur, next, regs)?, Option.None, origin))
+        cur = next
+    }
+}
+
+priv fn write_place_needs_stage(steps: Vec<Step>) -> bool {
+    for i in 0..steps.len() {
+        if steps[i] is Step.Element || steps[i] is Step.Deref { return true }
+    }
+    false
+}
+
+priv fn write_staged_buf_arg(env: WriteEnv, g: Cfg, oi: OpId, arg: Arg) -> Option<(TempId, compiler.BirPlace)> fails { WriteGap } {
+    match arg {
+        Arg.Temp { temp } => {
+            let slot = op_slot(env, oi) ?? fail WriteGap.Expansion
+            Option.Some((temp, compiler.BirPlace { root: slot, projections: [] }))
+        }
+        Arg.Site { site } => {
+            let pi = blood.Ordinal.index(g.use_site(site).place)
+            if g.places.rows[pi].root is Root.Temp { temp } && cfg_defines(env, temp) {
+                let slot = op_slot(env, oi) ?? fail WriteGap.Expansion
+                Option.Some((temp, write_path(env, slot, g.places.rows[pi].steps)?))
+            } else { Option.None }
+        }
+    }
+}
+
+/// Per-store metadata passed to `write_staged_store`.
+priv struct StagedStoreSpec {
+    priv oi: OpId
+    priv step: u64
+    priv slot: u32
+    priv temp: TempId
+    priv src: u32
+    priv owned: bool
+    priv drop_now: bool
+    priv origin: Option<u32>
+}
+
+/// Emit `StorePlace` for a staged temporary, attaching ownership and querying `staged_slot_state`
+/// only when `spec.owned` is true (`spec.drop_now` guarantees the slot is uninitialized on entry).
+priv fn write_staged_store(g: Cfg, plan: Plan, spec: StagedStoreSpec, mut out: Vec<compiler.BirInst>) fails { WriteGap } {
+    let root = compiler.BirPlace { root: spec.slot, projections: [] }
+    let store_own: Option<compiler.OwnershipOp> = if spec.owned {
+        let state = if spec.drop_now { compiler.SlotState.Uninit } else { staged_slot_state(g, plan, spec.oi, spec.slot) }
+        write_staged_store_own_at(plan, spec.oi, spec.step, root.clone(), spec.temp, spec.src, state)?
+    } else { Option.None }
+    out.push(write_inst(compiler.BirOp.StorePlace { place: root, src: spec.src }, move store_own, spec.origin))
+}
+
+priv fn write_staged_drop(slot: u32, origin: Option<u32>, mut out: Vec<compiler.BirInst>) {
+    let root = compiler.BirPlace { root: slot, projections: [] }
+    out.push(write_inst(
+        compiler.BirOp.DropSlot { slot },
+        Option.Some(compiler.OwnershipOp.Drop { access: compiler.BirMem.Root { at: root }, flag: Option.None, reuse: Option.None }),
+        origin,
+    ))
+}
+
+priv fn write_staged_temp_read(env: WriteEnv, g: Cfg, plan: Plan, oi: OpId, temp: TempId, steps: Vec<Step>, dst: u32, origin: Option<u32>, mut out: Vec<compiler.BirInst>) fails { WriteGap } {
+    let slot = op_slot(env, oi) ?? fail WriteGap.Expansion
+    let src = write_id(temp)
+    if src.to_u64() >= plan.temps.flags.len() || dst.to_u64() >= plan.temps.flags.len() { fail WriteGap.Expansion }
+    let place = write_path(env, slot, steps)?
+    let owned = plan.temps.flags[src.to_u64()].kind.storage is TempStorage.Counted && !temp_lends(plan, src)
+    let dst_kind = plan.temps.flags[dst.to_u64()].kind
+    let drop_now = owned && !staged_read_borrows(dst_kind)
+    let access = compiler.BirMem.Root { at: place.clone() }
+    let load_own: Option<compiler.OwnershipOp> = if dst_kind.storage is TempStorage.Counted {
+        match dst_kind.own {
+            TempOwn.Borrowed { loan } => Option.Some(compiler.OwnershipOp.Read { dst, access, loan: blood.Ordinal.index(loan).to_u32() })
+            TempOwn.Plain | TempOwn.Owned | TempOwn.Static => Option.Some(compiler.OwnershipOp.Copy { dst, access })
+        }
+    } else { Option.Some(compiler.OwnershipOp.Copy { dst, access }) }
+    write_staged_store(g, plan, StagedStoreSpec { oi, step: 0u64, slot, temp, src, owned, drop_now, origin }, mut out)?
+    out.push(write_inst(compiler.BirOp.LoadPlace { dst, place }, move load_own, origin))
+    if drop_now { write_staged_drop(slot, origin, mut out) }
+}
+
+priv fn write_staged_find(staged: Vec<StagedArg>, index: u64) -> Option<u32> {
+    for sa in staged { if sa.index == index { break Option.Some(sa.slot) } } else { Option.None }
+}
+
+priv fn call_site_convention_needs_value(ext: Option<ExternCall>, binder: blood.Binder, index: u64) -> bool {
+    match ext {
+        Option.Some(e) => extern_cparam_at(e.sig, index) is Option.Some(cp) && !lower_cparam_needs_place(cp)
+        Option.None => !(binder is blood.Binder.Mut)
+    }
+}
+
+/// Match `compiler.param_abi` and `lower_cparam_needs_place` using a shared `AbiMemo`.
+pub fn call_site_needs_value_in(env: WriteEnv, ext: Option<ExternCall>, place_ty: blood.TyId, binder: blood.Binder, index: u64, mut memo: compiler.AbiMemo) -> bool {
+    if !call_site_convention_needs_value(ext, binder, index) { return false }
+    let idx = blood.Ordinal.index(place_ty)
+    if idx >= env.types.len() { return false }
+    compiler.reads_by_value_in(env.module, mut memo, env.types[idx])
+}
+
+/// Match `compiler.param_abi` and `lower_cparam_needs_place`: an `Arg.Site` whose lowered
+/// BIR type is `reads_by_value` (for example a refined scalar `TyNode.Named`) must be
+/// loaded into a register and passed `ByValue` rather than `ByPlace`.
+pub fn call_site_needs_value(env: WriteEnv, ext: Option<ExternCall>, place_ty: blood.TyId, binder: blood.Binder, index: u64) -> bool {
+    if !call_site_convention_needs_value(ext, binder, index) { return false }
+    let idx = blood.Ordinal.index(place_ty)
+    if idx >= env.types.len() { return false }
+    compiler.reads_by_value(env.module, env.types[idx])
+}
+
+@derive(Copy)
+priv enum CallTarget {
+    Direct
+    Indirect { local: u32, fn_reg: u32 }
+}
+
+priv fn write_call_site_arg(env: WriteEnv, g: Cfg, site: UseId, binder: blood.Binder, convention: compiler.ParamConvention, mut memo: LayoutMemos) -> compiler.BirCallArg fails { WriteGap } {
+    let pid = write_site_place(g, site)?
+    let pi = blood.Ordinal.index(pid)
+    if !(binder is blood.Binder.Mut) && g.places.rows[pi].steps.len() == 0 && g.places.rows[pi].root is Root.Temp { temp } && cfg_defines(env, temp) {
+        let ty = write_type(env, g.places.rows[pi].ty)?
+        if compiler.reads_by_value_lazy(env.module, mut memo.m64, ty) {
+            return compiler.BirCallArg.ByValue { reg: write_id(temp), convention }
+        }
+    }
+    compiler.BirCallArg.ByPlace { place: write_place(env, g, pid)?, convention }
+}
+
+/// Read-only per-call inputs shared between `write_call_insts`, `write_call_fn_insts`, and `write_call_shared`.
+@derive(Copy)
+priv struct CallWriteCtx {
+    priv env: view WriteEnv
+    priv g: view Cfg
+    priv plan: view Plan
+    priv oi: OpId
+    priv dst: u32
+    priv args: view Vec<Arg>
+    priv conventions: view Vec<blood.Binder>
+    priv origin: Option<u32>
+}
+
+priv fn write_call_shared(ctx: CallWriteCtx, target: CallTarget, mut memo: LayoutMemos, mut out: Vec<compiler.BirInst>) fails { WriteGap } {
+    let dst = ctx.dst
+    let origin = ctx.origin
+    let at = blood.Ordinal.index(ctx.oi)
+    let has_row = at < ctx.env.ops.len()
+    let nargs = ctx.args.len()
+    if ctx.conventions.len() != nargs { fail WriteGap.Call }
+    if target is CallTarget.Direct && (!has_row || (ctx.env.ops[at].staged.len() == 0 && ctx.env.ops[at].regs.len() == 0 && ctx.env.ops[at].extern_call is Option.None && ctx.env.ops[at].call_args is .None)) {
+        let callee = ctx.env.call_refs.lookup(ctx.oi) ?? fail WriteGap.Call
+        if callee.to_u64() >= ctx.env.module.refs.len() || compiler.bir_ref_symbol(ctx.env.module.refs[callee.to_u64()]) is Option.None { fail WriteGap.Call }
+        let actuals = Vec.with_capacity<compiler.BirCallArg>(nargs)
+        for i in 0..nargs {
+            let convention = blood.binder_convention(ctx.conventions[i])
+            actuals.push(match ctx.args[i] {
+                Arg.Temp { temp } => compiler.BirCallArg.ByValue { reg: write_id(temp), convention }
+                Arg.Site { site } => write_call_site_arg(ctx.env, ctx.g, site, ctx.conventions[i], convention, mut memo)?
+            })
+        }
+        out.push(write_inst(compiler.BirOp.Call { dst, callee, args: actuals }, Option.None, origin)); return
+    }
+    let staged: Vec<StagedArg> = if has_row { ctx.env.ops[at].staged.clone() } else { [] }
+    let loaded_regs: Vec<TempId> = if has_row { ctx.env.ops[at].regs.clone() } else { [] }
+    let ext: Option<ExternCall> = match target {
+        CallTarget.Direct => if has_row { ctx.env.ops[at].extern_call.clone() } else { Option.None }
+        CallTarget.Indirect => Option.None
+    }
+    let (loaded_idx, drop_slots): ([u64], [u32]) = if has_row && ctx.env.ops[at].call_args is .Some(cp) {
+        (cp.loaded_idx.view_of(), cp.drop_slots.view_of())
+    } else if staged.len() > 0 || loaded_regs.len() > 0 {
+        fail WriteGap.Expansion
+    } else {
+        ([], [])
+    }
+    if loaded_idx.len() != loaded_regs.len() { fail WriteGap.Expansion }
+    let drop_pos: u64 = 0
+    for k in 0..staged.len() {
+        let sa = staged[k]
+        if sa.index >= nargs { fail WriteGap.Expansion }
+        for prev in 0..k { if staged[prev].slot == sa.slot { fail WriteGap.Expansion } }
+        let temp: TempId = match ctx.args[sa.index] {
+            Arg.Temp { temp } => temp
+            Arg.Site { site } => match ctx.g.place_view(write_site_place(ctx.g, site)?).root {
+                Root.Temp { temp } => temp
+                Root.Local | Root.Arena => fail WriteGap.Place
+            }
+        }
+        let src = write_id(temp)
+        let si = src.to_u64()
+        if si >= ctx.plan.temps.flags.len() { fail WriteGap.Expansion }
+        let owned = ctx.plan.temps.flags[si].kind.storage is TempStorage.Counted && !temp_lends(ctx.plan, src)
+        // Keep an owning staging slot alive whenever lowering deferred its drop because the
+        // call may retain a borrow of it; return cleanup drops the `Temp`/`Ordinary` slot on
+        // every exit, and loop re-entry replaces via `staged_slot_state`.
+        let drop_now = if owned {
+            if dst.to_u64() >= ctx.g.temps.rows.len() { fail WriteGap.Expansion }
+            let matched = drop_pos < drop_slots.len() && drop_slots[drop_pos] == sa.slot
+            if matched { drop_pos += 1 }
+            matched
+        } else { false }
+        write_staged_store(ctx.g, ctx.plan, StagedStoreSpec { oi: ctx.oi, step: k, slot: sa.slot, temp, src, owned, drop_now, origin }, mut out)?
+    }
+    if drop_pos != drop_slots.len() { fail WriteGap.Expansion }
+    for li in 0..loaded_idx.len() {
+        let idx = loaded_idx[li]
+        if idx >= nargs { fail WriteGap.Expansion }
+        let Arg.Site { site } = ctx.args[idx] else { fail WriteGap.Shape }
+        let pid = write_site_place(ctx.g, site)?
+        let _ = write_type(ctx.env, ctx.g.places.rows[blood.Ordinal.index(pid)].ty)?
+        let place = match write_staged_find(staged, idx) {
+            Option.Some(slot) => write_path(ctx.env, slot, ctx.g.place_view(pid).steps)?
+            Option.None => write_place(ctx.env, ctx.g, pid)?
+        }
+        let load_dst = write_id(loaded_regs[li])
+        let load_own = Option.Some(compiler.OwnershipOp.Copy { dst: load_dst, access: compiler.BirMem.Root { at: place.clone() } })
+        out.push(write_inst(compiler.BirOp.LoadPlace { dst: load_dst, place }, move load_own, origin))
+    }
+    match target {
+        CallTarget.Indirect { local, fn_reg } => {
+            let fn_place = compiler.BirPlace { root: local, projections: [] }
+            let fn_own = Option.Some(compiler.OwnershipOp.Copy { dst: fn_reg, access: compiler.BirMem.Root { at: fn_place.clone() } })
+            out.push(write_inst(compiler.BirOp.LoadPlace { dst: fn_reg, place: fn_place }, move fn_own, origin))
+        }
+        CallTarget.Direct => ()
+    }
+    let actuals = Vec.with_capacity<compiler.BirCallArg>(nargs)
+    for i in 0..nargs {
+        let convention = blood.binder_convention(ctx.conventions[i])
+        let load_hit: Option<TempId> = for li in 0..loaded_idx.len() { if loaded_idx[li] == i { break Option.Some(loaded_regs[li]) } } else { Option.None }
+        if load_hit is Option.Some(load_reg) {
+            actuals.push(compiler.BirCallArg.ByValue { reg: write_id(load_reg), convention })
+        } else if write_staged_find(staged, i) is Option.Some(slot) {
+            let place = match ctx.args[i] {
+                Arg.Temp => compiler.BirPlace { root: slot, projections: [] }
+                Arg.Site { site } => write_path(ctx.env, slot, ctx.g.place_view(write_site_place(ctx.g, site)?).steps)?
+            }
+            actuals.push(compiler.BirCallArg.ByPlace { place, convention })
+        } else {
+            actuals.push(match ctx.args[i] {
+                Arg.Temp { temp } => compiler.BirCallArg.ByValue { reg: write_id(temp), convention }
+                Arg.Site { site } => write_call_site_arg(ctx.env, ctx.g, site, ctx.conventions[i], convention, mut memo)?
+            })
+        }
+    }
+    let call_op: compiler.BirOp = match target {
+        CallTarget.Indirect { fn_reg, .. } => compiler.BirOp.CallFn { dst, callee: fn_reg, args: actuals }
+        CallTarget.Direct => match ext {
+            Option.Some(ext) => {
+                let errno: Option<u32> = match ext.errno_reg {
+                    Option.Some(value) => Option.Some(write_id(value))
+                    Option.None => Option.None
+                }
+                compiler.BirOp.CCall { dst, errno, sig: ext.sig, args: actuals }
+            }
+            Option.None => {
+                let callee = ctx.env.call_refs.lookup(ctx.oi) ?? fail WriteGap.Call
+                if callee.to_u64() >= ctx.env.module.refs.len() || compiler.bir_ref_symbol(ctx.env.module.refs[callee.to_u64()]) is Option.None { fail WriteGap.Call }
+                compiler.BirOp.Call { dst, callee, args: actuals }
+            }
+        }
+    }
+    out.push(write_inst(move call_op, Option.None, origin))
+    for slot in drop_slots { write_staged_drop(slot, origin, mut out) }
+}
+
+priv fn write_call_insts(ctx: CallWriteCtx, mut memo: LayoutMemos, mut out: Vec<compiler.BirInst>) fails { WriteGap } {
+    if ctx.args.len() != ctx.conventions.len() { fail WriteGap.Call }
+    write_call_shared(ctx, CallTarget.Direct, mut memo, mut out)?
+}
+
+/// Emit an indirect closure/fn-value call (`Callee.Local`): stage/load args, load the callable
+/// pair from `local`, call via `BirOp.CallFn`, then drop any staged temporaries.
+priv fn write_call_fn_insts(ctx: CallWriteCtx, local: u32, mut memo: LayoutMemos, mut out: Vec<compiler.BirInst>) fails { WriteGap } {
+    if ctx.args.len() != ctx.conventions.len() { fail WriteGap.Call }
+    let fn_reg = write_id(op_fn_callee_reg(ctx.env, ctx.oi) ?? fail WriteGap.Expansion)
+    write_call_shared(ctx, CallTarget.Indirect { local, fn_reg }, mut memo, mut out)?
+}

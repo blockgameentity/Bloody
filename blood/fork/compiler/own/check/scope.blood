@@ -1,0 +1,460 @@
+/// Scope-end escape checking (`check_scope_end`), place/catch-root/staging markers,
+/// and reborrow/in-place source predicates (`check_scope_frees`..`check_mark_escaped`) for `check.blood`.
+namespace blood.own;
+
+/// Whether `local` is one of a scope end's `locals` and owns the slot that scope frees. A binding
+/// that only borrows in place (`let s = v.slice(..)`, a `match` arm's borrow of its scrutinee:
+/// `mode_in_place_borrow_locals`) frees nothing a view it hands on reads, but an address of its
+/// own slot (`slot`) dies with it. Any other binding owns its storage, a `StorageMode.Borrowed`
+/// one included: an unmutated bits value holding references (`let a: [view str; 2] = [t, t]`) is
+/// still a stack array the scope frees.
+priv fn check_scope_frees(d: BodyDomains, in_place: Vec<bool>, local: blood.LocalId, locals: Vec<blood.LocalId>, slot: bool) -> bool {
+    let li = blood.Ordinal.index(local)
+    locals.contains(local) && li < d.local_root_cap.len() && d.local_root_cap[li] == RootCap.Owned && (slot || !(li < in_place.len() && in_place[li]))
+}
+/// `check_scope_frees` for the local path `p` roots at, when `p` names that local's own storage:
+/// a path behind a reference (`ls[i]` of a slice binding) or a reference itself (a slice binding
+/// `run = items[a..b]` captured or re-sliced) reaches what the reference lends, which the scope does
+/// not free. A callable's `{ code, env }` pair sits in its own slot, and a `Lend` (`slot`) of a
+/// path not behind a reference takes the slot itself.
+priv fn check_scope_owns(d: BodyDomains, in_place: Vec<bool>, p: OwnPathId, locals: Vec<blood.LocalId>, slot: bool) -> bool {
+    let blood.cfg.Root.Local { local } = d.tree.paths[blood.Ordinal.index(p)].root else { return false }
+    if flow_behind_handle(d, p) || !(slot || !handle_is_ref(path_handle(d, p))) { return false }
+    // An element of a heap container (`xs.items[0]`) sits in that heap, not in the binding's
+    // own slot: an in-place binding (`match e { .Some { value: xs } => xs.items[0] }`) frees
+    // neither, and an owning one frees its heap whatever the address.
+    check_scope_frees(d, in_place, local, locals, slot && !flow_crosses_heap_element(d, p))
+}
+@derive(Copy)
+priv enum LenderPathCheck { PathsOnly, PathsAndLocals { local_len: u64 } }
+
+priv fn check_lender_paths_valid(loans: LoanTable, d: BodyDomains, off: u64, len: u64, mode: LenderPathCheck) -> bool {
+    let pool_len = loans.lender_pool.len()
+    if off > pool_len || len > pool_len - off { return false }
+    let path_len = d.tree.paths.len()
+    for j in 0..len {
+        let ix = blood.Ordinal.index(loans.lender_pool[off + j])
+        if ix >= path_len { return false }
+        if mode is LenderPathCheck.PathsAndLocals { local_len } && d.tree.paths[ix].root is blood.cfg.Root.Local { local } && blood.Ordinal.index(local) >= local_len {
+            return false
+        }
+    }
+    true
+}
+/// Whether `n` loans at word stride `w` fit `words_len` words of `parent_words` (no row past its end).
+priv fn check_parent_words_valid(n: u64, w: u64, words_len: u64) -> bool {
+    n == 0 || (w > 0 && (n - 1) / 64 < w && n <= words_len / w)
+}
+/// Whether loan `li` views storage one of a scope end's `locals` owns: its lenders, or the frame
+/// storage its source names.
+priv fn check_scope_loan(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, in_place: Vec<bool>, loans: LoanTable, live: LiveResult, base: u64, li: u64, locals: Vec<blood.LocalId>) -> bool {
+    let meta = loans.metas[li]
+    // A frame alias tracks which `ScopeFrame` a binding names, not storage it views: like a
+    // `return` (`check_escape_loan`), a scope's end does not judge it.
+    if meta.role is LoanRole.FrameAlias { return false }
+    let lender_off = meta.lender_off.to_u64()
+    let lender_len = meta.lender_len.to_u64()
+    if !check_lender_paths_valid(loans, d, lender_off, lender_len, LenderPathCheck.PathsOnly) { return true }
+    // A read or binding of a value where it sits (`Op.Read | Op.Bind`) mints the value's own place
+    // marker: `let x = v; x` reads `v` once and hands the value on, and moving a binding (including
+    // a closure value `{ let c = || x; c }`) out of its block carries that read with it. It views no
+    // storage the scope frees; what the value itself holds (such as a closure's capture loans on
+    // `Op.Closure`, or an escape-row argument borrow on `Op.Call`) names its own lender and is
+    // checked separately. A view still lent out of that value here is not carried by it
+    // (`check_scope_reborrowed`): the place marker then stands for storage the scope frees.
+    if check_place_marker(g, meta) && !check_scope_reborrowed(g, d, loans, live, mode, in_place, base, li, locals) {
+        let whole_own = true
+        let whole_tree = check_whole_storage_tree_marker(g, d, loans, li)
+        for k in 0..lender_len {
+            let lp = loans.lender_pool[lender_off + k]
+            let ix = blood.Ordinal.index(lp)
+            let hk = path_handle(d, lp)
+            let whole_value = (d.tree.paths[ix].steps.len() == 0 && hk == HandleKind.Storage)
+                || (hk == HandleKind.Callable && !d.tree.paths[ix].has_deref && !d.tree.paths[ix].has_element)
+                || check_callable_place_marker(g, d, loans, li)
+                || (whole_tree && hk == HandleKind.Storage && !d.tree.paths[ix].has_deref && !d.tree.paths[ix].has_element)
+            if !whole_value || !check_scope_owns(d, in_place, lp, locals, false) { whole_own = false; break }
+        }
+        if whole_own { return false }
+    }
+    if !(meta.starts is blood.cfg.Point.BlockEntry) && checked_op_index(g, meta.site) is Option.None { return true }
+    let slot = check_slot_loan(g, d, loans, li)
+    for k in 0..lender_len {
+        if check_scope_owns(d, in_place, loans.lender_pool[lender_off + k], locals, slot) { return true }
+    }
+    // A mut use of t[i].field makes the copied slice t OwnedLending. That
+    // owns the header, not the caller's allocation behind it. Its parents
+    // stay active and are checked independently at this scope end.
+    if !slot && meta.role is LoanRole.Result && meta.source is LoanSource.Reborrow { root: blood.cfg.Root.Local { local } }
+        && lender_len == 1 && flow_behind_handle(d, loans.lender_pool[lender_off]) {
+        let local_idx = blood.Ordinal.index(local)
+        if local_idx < g.locals.rows.len() && !(g.local_of(local).role is blood.LocalRole.LoopSource) {
+            let ty_idx = blood.Ordinal.index(g.local_of(local).ty)
+            if ty_idx < g.types.nodes.len() && g.types.nodes[ty_idx] is blood.TyNode.Slice {
+                let external = false
+                for parent in meta.parents {
+                    let pi = blood.Ordinal.index(parent)
+                    if pi >= loans.metas.len() { external = false; break }
+                    let pmeta = loans.metas[pi]
+                    if pmeta.source is LoanSource.CopiedStrParam { continue }
+                    let poff = pmeta.lender_off.to_u64()
+                    let plen = pmeta.lender_len.to_u64()
+                    if !check_lender_paths_valid(loans, d, poff, plen, LenderPathCheck.PathsOnly) { external = false; break }
+                    if !(pmeta.source is LoanSource.External) || !flow_opaque_loan(d, loans, pi) { external = false; break }
+                    external = true
+                }
+                if external { return false }
+            }
+        }
+    }
+    // `slice_split_at_mut(mut s, mid)` borrows the elements behind `s`, not `s`'s 16-byte header
+    // slot. Passing `s` as `mut` promotes a local slice header to `OwnedLending`, while its real
+    // storage parents (outer slice, `Vec`, array, or arena) stay active and are checked on their own.
+    if !slot && meta.role is LoanRole.Result && meta.source is LoanSource.Reborrow { root: blood.cfg.Root.Local { local } }
+        && lender_len == 1 && meta.parents.len() > 0 {
+        if checked_op_index(g, meta.site) is Option.Some(si)
+            && g.ops.rows[si] is blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.SliceSplitAtMut, .. } {
+            let local_idx = blood.Ordinal.index(local)
+            if local_idx < g.locals.rows.len() && !(g.local_of(local).role is blood.LocalRole.LoopSource) {
+                let lender = loans.lender_pool[lender_off]
+                if path_handle(d, lender) == HandleKind.Slice {
+                    let has_parent = false
+                    let valid = true
+                    for parent in meta.parents {
+                        let pi = blood.Ordinal.index(parent)
+                        if pi >= loans.metas.len() { valid = false; break }
+                        let pmeta = loans.metas[pi]
+                        if pmeta.source is LoanSource.CopiedStrParam { continue }
+                        if !check_lender_paths_valid(loans, d, pmeta.lender_off.to_u64(), pmeta.lender_len.to_u64(), LenderPathCheck.PathsOnly) { valid = false; break }
+                        has_parent = true
+                    }
+                    if valid && has_parent { return false }
+                }
+            }
+        }
+    }
+    // Frame storage the source names: the local's slot, or, reached through a reference, the heap
+    // an owning binding holds. A borrowing binding's reference reaches storage another one owns.
+    match meta.source {
+        LoanSource.FrameLocal { root: blood.cfg.Root.Local { local } } => check_scope_frees(d, in_place, local, locals, slot)
+        LoanSource.LentHeap { root: blood.cfg.Root.Local { local } } | LoanSource.Reborrow { root: blood.cfg.Root.Local { local } } => {
+            let local_idx = blood.Ordinal.index(local)
+            if local_idx >= g.locals.rows.len() || local_idx >= mode.local_storage.len() { true }
+            else { !(mode.local_storage[local_idx] is StorageMode.Borrowed) && check_scope_frees(d, in_place, local, locals, slot) }
+        }
+        LoanSource.SplitHalf => meta.parents.len() == 0
+        _ => false
+    }
+}
+/// `site` as an index into `g.ops.rows`, or `None` when out of range.
+@inline
+priv fn checked_op_index(g: blood.cfg.Cfg, site: blood.cfg.OpId) -> Option<u64> {
+    let oi = blood.Ordinal.index(site)
+    if oi < g.ops.rows.len() { Option.Some(oi) } else { Option.None }
+}
+/// Whether `meta` is a read or binding of a value where it sits (`Op.Read | Op.Bind`): the value's
+/// own place marker, which a moved-out value carries with it (`check_scope_loan`).
+priv fn check_place_marker(g: blood.cfg.Cfg, meta: LoanMeta) -> bool {
+    let Option.Some(si) = checked_op_index(g, meta.site) else { return false }
+    meta.role is LoanRole.Use && meta.kind is blood.LoanKind.View && meta.lender_len > 0
+        && (g.ops.rows[si] is blood.cfg.Op.Read | blood.cfg.Op.Bind)
+}
+/// A direct callable read forwards its environment. A projected marker on a whole
+/// aggregate read does the same for its closure slot (possibly folded at a cut).
+/// An address of the slot, or a read through another handle, still borrows storage.
+priv fn check_callable_place_marker(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, li: u64) -> bool {
+    let meta = loans.metas[li]
+    if meta.lender_len != 1 || !check_place_marker(g, meta) { return false }
+    if !check_lender_paths_valid(loans, d, meta.lender_off.to_u64(), meta.lender_len.to_u64(), LenderPathCheck.PathsOnly) { return false }
+    let lender = loans.lender_pool[meta.lender_off.to_u64()]
+    let ix = blood.Ordinal.index(lender)
+    if d.tree.paths[ix].has_deref || d.tree.paths[ix].has_element { return false }
+    let handle = path_handle(d, lender)
+    handle == HandleKind.Callable || (meta.closure_slot is Option.Some && handle == HandleKind.Storage && path_has_closure(d, lender))
+}
+/// Whether loan `li` is a projected `storage_tree_loans` marker minted by a whole-root
+/// `Op.Read` or `Op.Bind` (`place.steps.len() == 0` on `HandleKind.Storage`): its lender is a
+/// descendant slot for per-field precision, while the originating op forwarded the whole root.
+priv fn check_whole_storage_tree_marker(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, li: u64) -> bool {
+    let meta = loans.metas[li]
+    if meta.lender_len != 1 || !check_place_marker(g, meta) { return false }
+    let Option.Some(oi) = checked_op_index(g, meta.site) else { return false }
+    if oi >= loans.storage_tree_loans.len() || loans.storage_tree_loans[oi].len() == 0 { return false }
+    if !loans.storage_tree_loans[oi].any(|row| blood.Ordinal.index(row.1) == li) { return false }
+    let site = match g.ops.rows[oi] {
+        blood.cfg.Op.Read { site, .. } | blood.cfg.Op.Bind { site, .. } => site
+        _ => return false
+    }
+    let pid = g.uses.rows[blood.Ordinal.index(site)].place
+    if g.places.rows[blood.Ordinal.index(pid)].steps.len() != 0 { return false }
+    path_handle(d, flow_path(g, d, pid)) == HandleKind.Storage
+}
+/// Whether loan `li` is a whole-root direct forwarding place marker (`Op.Read | Op.Bind`,
+/// `steps.len() == 0`, never crossing `Element` or `Deref`, so projected reads such as
+/// `({ p }).a` stay refused like `p.a`), rather than a derived view (`Op.Call`, `Lend`, slice
+/// cut, `BufGet`, `Op.Closure`, or `mut` loan).
+priv fn check_direct_place_marker(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, li: u64) -> bool {
+    let meta = loans.metas[li]
+    if !check_place_marker(g, meta) { return false }
+    if !check_lender_paths_valid(loans, d, meta.lender_off.to_u64(), meta.lender_len.to_u64(), LenderPathCheck.PathsOnly) { return false }
+    if check_whole_storage_tree_marker(g, d, loans, li) {
+        let ix = blood.Ordinal.index(loans.lender_pool[meta.lender_off.to_u64()])
+        return !d.tree.paths[ix].has_element && !d.tree.paths[ix].has_deref
+    }
+    for k in 0..meta.lender_len.to_u64() {
+        let ix = blood.Ordinal.index(loans.lender_pool[meta.lender_off.to_u64() + k])
+        if d.tree.paths[ix].has_element || d.tree.paths[ix].has_deref || d.tree.paths[ix].steps.len() != 0 { return false }
+    }
+    true
+}
+/// Whether `local` is `catch_one`'s synthetic error-gather staging local (`fails.blood:catch_one`
+/// creates it with `new_view_local`, so its `LocalRole` is `User` rather than `PatternRoot`, and
+/// `catch_gather` writes it solely via whole-local `Op.Fill` from `Use.Move` reads of fresh
+/// handler-landing locals).
+priv fn check_is_catch_root(g: blood.cfg.Cfg, local: blood.LocalId) -> bool {
+    let pc = g.header.param_count.to_u64()
+    if blood.Ordinal.index(local) < pc { return false }
+    let row = g.local_of(local)
+    if !(row.role is blood.LocalRole.User) || row.binder != blood.Binder.View { return false }
+    let srcs: Vec<blood.cfg.TempId> = []
+    for oi in 0..g.ops.rows.len() {
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Bind { local: dst, .. } => if dst == local { return false }
+            blood.cfg.Op.Fill { dst, src } => {
+                let dp = g.places.rows[blood.Ordinal.index(dst)]
+                if !(dp.root is blood.cfg.Root.Local { local: dl } && dl == local) { continue }
+                if dp.steps.len() != 0 { return false }
+                srcs.push(src)
+            }
+            _ => ()
+        }
+    }
+    if srcs.len() == 0 { return false }
+    let matched: Vec<bool> = Vec.filled(srcs.len(), false)
+    for oi in 0..g.ops.rows.len() {
+        let blood.cfg.Op.Read { dst, site } = g.ops.rows[oi] else { continue }
+        let u = g.use_site(site)
+        let sp = g.places.rows[blood.Ordinal.index(u.place)]
+        let ok = if u.how == blood.cfg.Use.Move && sp.steps.len() == 0 {
+            match sp.root {
+                blood.cfg.Root.Local { local: sl } => sl != local
+                    && blood.Ordinal.index(sl) >= pc
+                    && g.local_of(sl).role is blood.LocalRole.User
+                    && g.local_of(sl).binder == blood.Binder.View
+                _ => false
+            }
+        } else { false }
+        for si in 0..srcs.len() {
+            if srcs[si] == dst {
+                if !ok { return false }
+                matched[si] = true
+            }
+        }
+    }
+    for ok in matched { if !ok { return false } }
+    true
+}
+/// When `li` is a whole-root `Op.Read` of a staging local in `locals` (`LocalRole.PatternRoot`
+/// for `match`/`is`/destructuring `let`, or `catch_one`'s error-gather local), returns
+/// `(root, dst)` so a projecting `Op.Bind` directly off `dst` into a sibling local of `locals`
+/// stays direct (`check_staging_bind_marker`). User locals (`let p`), `({ p })` temporaries, and
+/// borrowed aliases return `None`.
+priv fn check_staging_switch_read(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, li: u64, locals: Vec<blood.LocalId>) -> Option<(blood.LocalId, blood.cfg.TempId)> {
+    let meta = loans.metas[li]
+    if locals.len() < 2 || meta.lender_len != 1 { return Option.None }
+    if !check_lender_paths_valid(loans, d, meta.lender_off.to_u64(), meta.lender_len.to_u64(), LenderPathCheck.PathsAndLocals { local_len: g.locals.rows.len() }) { return Option.None }
+    let Option.Some(si) = checked_op_index(g, meta.site) else { return Option.None }
+    let blood.cfg.Op.Read { dst, .. } = g.ops.rows[si] else { return Option.None }
+    let ix = blood.Ordinal.index(loans.lender_pool[meta.lender_off.to_u64()])
+    if d.tree.paths[ix].steps.len() != 0 { return Option.None }
+    let blood.cfg.Root.Local { local: root } = d.tree.paths[ix].root else { return Option.None }
+    if !locals.contains(root) { return Option.None }
+    if g.local_of(root).role is blood.LocalRole.PatternRoot || check_is_catch_root(g, root) {
+        Option.Some((root, dst))
+    } else {
+        Option.None
+    }
+}
+/// Whether loan `li` is a projecting `Op.Bind` (never crossing `Element` or `Deref`) directly off
+/// the switch temp `sw` read from `root` into a distinct binding closed by the same `Op.ScopeEnd`
+/// (`locals`).
+priv fn check_staging_bind_marker(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, li: u64, root: blood.LocalId, sw: blood.cfg.TempId, locals: Vec<blood.LocalId>) -> bool {
+    let meta = loans.metas[li]
+    if !check_place_marker(g, meta) { return false }
+    if !check_lender_paths_valid(loans, d, meta.lender_off.to_u64(), meta.lender_len.to_u64(), LenderPathCheck.PathsOnly) { return false }
+    let Option.Some(si) = checked_op_index(g, meta.site) else { return false }
+    let blood.cfg.Op.Bind { local: bound, .. } = g.ops.rows[si] else { return false }
+    if bound == root || !locals.contains(bound) { return false }
+    for k in 0..meta.lender_len.to_u64() {
+        let ix = blood.Ordinal.index(loans.lender_pool[meta.lender_off.to_u64() + k])
+        if d.tree.paths[ix].has_element || d.tree.paths[ix].has_deref { return false }
+        let blood.cfg.Root.Temp { temp } = d.tree.paths[ix].root else { return false }
+        if temp != sw { return false }
+    }
+    true
+}
+/// Whether a loan active and stored at a scope end (`base` in `live.before_op_active`) derives a
+/// view from `li` through a frame loan `check_scope_loan` leaves to its parents
+/// (`check_in_place_source`: an `in_place` binding, any `Root.Temp` expression temporary, or a
+/// `StorageMode.Borrowed` `LentHeap`/`Reborrow` local): a view lent out of the value `li` marks
+/// (`xs.items[0]` of an in-place `xs`, `first({ v })` or `({ s })[0..1]` through a `Root.Temp`)
+/// leaves judging the storage it reads to its parents, `li` among them, so moving the value out
+/// carries no such view along. A chain of whole-root place markers or direct callable
+/// reads (including fields), plus a projecting `Op.Bind` directly off the switch temp read
+/// from the same `ScopeEnd`'s own `PatternRoot` or `catch_one` staging local
+/// (`check_staging_switch_read` / `check_staging_bind_marker`, such as `match` or `try ... catch`
+/// binding a payload on a lent switch temp when a sibling arm re-reads the root for a nested
+/// pattern or `_ => ?` pass-on, then reading that binding into the join slot), derives no view and
+/// keeps `li` live until the outer binding's last use (still refused on frame escape, and still
+/// refused `live_view` if a loop back edge refills the staging slot). Projecting `Op.Bind` under a
+/// user local, `({ p })`, borrowed alias, or `??`/`?` operand stays refused. A view of the owner
+/// itself (a `fork` capture of an owned `tok`) names its lender and is judged on its own.
+priv fn check_scope_reborrowed(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, live: LiveResult, mode: ModeResult, in_place: Vec<bool>, base: u64, li: u64, locals: Vec<blood.LocalId>) -> bool {
+    let n = loans.metas.len()
+    if li >= n { return true }
+    let li_meta = loans.metas[li]
+    if !check_lender_paths_valid(loans, d, li_meta.lender_off.to_u64(), li_meta.lender_len.to_u64(), LenderPathCheck.PathsOnly) { return true }
+    let w = live.loan_stride.to_u64()
+    // `check_scope_end` validates `base`; short or narrow rows are unreachable via `solve_live`
+    // (`ocount * lw`), and direct callers fail closed rather than exempting a place marker.
+    if !check_parent_words_valid(n, w, loans.parent_words.len()) { return true }
+    if live.before_op_active.len() < w || base > live.before_op_active.len() - w { return true }
+    let has_res = live.before_op_reserved.len() >= w && base <= live.before_op_reserved.len() - w
+    let checked_root = false
+    let staging: Option<(blood.LocalId, blood.cfg.TempId)> = Option.None
+    for lj in 0..loans.metas.len() {
+        if lj == li || !own_bit(live.before_op_active, base, lj) || (has_res && own_bit(live.before_op_reserved, base, lj)) { continue }
+        if !own_bit(loans.parent_words, lj * w, li) { continue }
+        let delegated = false
+        let derived = false
+        for k in 0..loans.metas.len() {
+            if k != lj && !own_bit(loans.parent_words, lj * w, k) { continue }
+            if k == li || (k != lj && !own_bit(loans.parent_words, k * w, li)) { continue }
+            let k_meta = loans.metas[k]
+            if !check_lender_paths_valid(loans, d, k_meta.lender_off.to_u64(), k_meta.lender_len.to_u64(), LenderPathCheck.PathsOnly) { return true }
+            let Option.Some(ki) = checked_op_index(g, k_meta.site) else { return true }
+            if !delegated && check_in_place_source(k_meta.source, mode, in_place) { delegated = true }
+            if !derived && !check_direct_place_marker(g, d, loans, k) && !check_callable_place_marker(g, d, loans, k) {
+                if g.ops.rows[ki] is blood.cfg.Op.Bind {
+                    if !checked_root {
+                        checked_root = true
+                        staging = check_staging_switch_read(g, d, loans, li, locals)
+                    }
+                    let staged = match staging {
+                        Option.Some((root, sw)) => check_staging_bind_marker(g, d, loans, k, root, sw, locals)
+                        Option.None => false
+                    }
+                    if !staged { derived = true }
+                } else {
+                    derived = true
+                }
+            }
+            if delegated && derived { return true }
+        }
+    }
+    false
+}
+/// Whether `source` is a frame loan `check_scope_loan` leaves to its parents: any `Root.Temp`
+/// temporary, a binding that only borrows in place (`mode_in_place_borrow_locals`), or a
+/// `LentHeap`/`Reborrow` rooted at a `StorageMode.Borrowed` local (even when not `in_place`).
+priv fn check_in_place_source(source: LoanSource, mode: ModeResult, in_place: Vec<bool>) -> bool {
+    match source {
+        LoanSource.FrameLocal { root: blood.cfg.Root.Temp { .. } } | LoanSource.LentHeap { root: blood.cfg.Root.Temp { .. } } | LoanSource.Reborrow { root: blood.cfg.Root.Temp { .. } } => true
+        LoanSource.FrameLocal { root: blood.cfg.Root.Local { local } } =>
+            blood.Ordinal.index(local) < in_place.len() && in_place[blood.Ordinal.index(local)]
+        LoanSource.LentHeap { root: blood.cfg.Root.Local { local } } | LoanSource.Reborrow { root: blood.cfg.Root.Local { local } } => {
+            let idx = blood.Ordinal.index(local)
+            (idx < in_place.len() && in_place[idx]) || (idx < mode.local_storage.len() && mode.local_storage[idx] is StorageMode.Borrowed)
+        }
+        _ => false
+    }
+}
+/// Marks loan `li` and every loan it reborrows as already refused (`CheckResult.scope_escaped`),
+/// so a later check of the same escape (a `return` of the view) states no second diagnostic.
+priv fn check_mark_escaped(flow: FlowResult, w: u64, li: u64, mut out: CheckResult) {
+    let n = flow.loans.metas.len()
+    if out.scope_escaped.len() < n { out.scope_escaped = Vec.filled(n, false) }
+    if li < out.scope_escaped.len() { out.scope_escaped[li] = true }
+    if li >= n || !check_parent_words_valid(n, w, flow.loans.parent_words.len()) { return }
+    for pi in 0..n {
+        if pi < out.scope_escaped.len() && own_bit(flow.loans.parent_words, li * w, pi) { out.scope_escaped[pi] = true }
+    }
+}
+/// Whether every loan entry, lender span, path/local/place target, parent edge, origin stride,
+/// and `OriginScratch` slot/word backing read when rendering escape `Why` (`check_loan_lender`,
+/// `check_loan_holder_transitive`, `check_escape_why`) is in bounds.
+priv fn check_escape_evidence_valid(g: blood.cfg.Cfg, d: BodyDomains, flow: FlowResult, cur: StateCursor) -> bool {
+    let n = flow.loans.metas.len()
+    let pw = flow.slabs.loan_words_stride.to_u64()
+    if !check_parent_words_valid(n, pw, flow.loans.parent_words.len()) { return false }
+    let ow = cur.origins.word_stride.to_u64()
+    if ow > 0 && n > 0 && (n - 1) / 64 >= ow { return false }
+    if cur.origins.touched.len() > 0 {
+        if ow == 0 || cur.origins.slot_off.len() < d.view_slots.len() { return false }
+        let words_len = cur.origins.words.len()
+        for slot in cur.origins.touched {
+            let si = blood.Ordinal.index(slot)
+            if si >= d.view_slots.len() { return false }
+        }
+        for raw in cur.origins.slot_off {
+            if raw == std.u32.MAX { continue }
+            let so = raw.to_u64()
+            if so > words_len || ow > words_len - so { return false }
+        }
+    }
+    let place_len = g.places.rows.len()
+    let local_len = g.locals.rows.len()
+    for k in 0..n {
+        let meta = flow.loans.metas[k]
+        let off = meta.lender_off.to_u64()
+        let len = meta.lender_len.to_u64()
+        if !check_lender_paths_valid(flow.loans, d, off, len, LenderPathCheck.PathsAndLocals { local_len }) { return false }
+        if meta.direct_parent is Option.Some(p) && p.to_u64() >= n { return false }
+        for p in meta.parents {
+            if blood.Ordinal.index(p) >= n { return false }
+        }
+        if meta.holder is Option.Some(h) {
+            let hi = blood.Ordinal.index(h)
+            if hi >= place_len { return false }
+            if g.places.rows[hi].root is blood.cfg.Root.Local { local } && blood.Ordinal.index(local) >= local_len { return false }
+        }
+    }
+    true
+}
+
+/// A lexical scope's end (`blood.cfg.Op.ScopeEnd`): a loan this scope's locals own that a place
+/// still holds here outlives the storage it reads, so a dangling slice is stored somewhere the
+/// program will use (a returned value, an outer variable, a container's heap, a capture). A use
+/// site only reserved for an op still to run hands the view on before the scope ends and is not
+/// such a store, and an entry loan names a parameter's slot, not this frame's storage. One
+/// diagnostic names the first such loan; every one is marked refused (`check_mark_escaped`).
+priv fn check_scope_end(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, in_place: Vec<bool>, flow: FlowResult, live: LiveResult, cur: StateCursor, id: blood.cfg.OpId, locals: Vec<blood.LocalId>, mut out: CheckResult) {
+    let n = flow.loans.metas.len()
+    if locals.len() == 0 || n == 0 { return }
+    let oi = blood.Ordinal.index(id)
+    let w = live.loan_stride.to_u64()
+    // `solve_live` sizes rows as `ocount * lw`; a short or narrow `before_op_active` row is unreachable today.
+    let .Some(base) = check_live_row_base(live.before_op_active, oi, w) else { return }
+    if (n - 1) / 64 >= w { return }
+    let has_res = check_live_row_base(live.before_op_reserved, oi, w) is .Some
+    let said = false
+    for li in 0..flow.loans.metas.len() {
+        if !own_bit(live.before_op_active, base, li) { continue }
+        if has_res && own_bit(live.before_op_reserved, base, li) { continue }
+        if flow.loans.metas[li].starts is blood.cfg.Point.BlockEntry { continue }
+        if li < out.scope_escaped.len() && out.scope_escaped[li] { continue }
+        if !check_scope_loan(g, d, mode, in_place, flow.loans, live, base, li, locals) { continue }
+        if !said {
+            let why: Why = if check_escape_evidence_valid(g, d, flow, cur) {
+                let lender = check_loan_lender(d, flow.loans, li)
+                let holder = check_loan_holder_transitive(g, d, flow.loans, live, base, cur, li, lender)
+                check_escape_why(g, d, flow, cur, holder, li)
+            } else {
+                Why.Escape { borrow_op: flow.loans.metas[li].site }
+            }
+            out.diags.push(CheckDiag { code: blood.Code.ViewEscapes, site: own_point_site(g, blood.cfg.Point.AfterOp { op: id }), why })
+            said = true
+        }
+        check_mark_escaped(flow, w, li, mut out)
+    }
+}

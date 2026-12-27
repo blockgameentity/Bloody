@@ -1,0 +1,1420 @@
+/// Reusable gRPC server runtime over `http.H2Socket` in streaming mode.
+///
+/// One `ServerConnection<H>` owns one accepted H2Socket (h2c or TLS 1.3 ALPN h2), the
+/// transport's call table and a per-connection handler. The owning accept loop polls each
+/// connection under a short slice deadline; the runtime caps the H2 wait at the earliest call
+/// deadline and never treats a read timeout as a connection failure.
+namespace grpc;
+
+priv const SERVER_MAX_QUEUED_ACTIONS: u64 = 64;
+priv const SERVER_MAX_QUEUED_BYTES: u64 = 8_388_608;
+priv const SERVER_RECV_MAX_MESSAGES: u64 = 64;
+priv const SERVER_RECV_MIN_BYTES: u64 = 16_777_216;
+priv const SERVER_RECV_MULTIPLIER: u64 = 4
+
+/// Per-feed decoded-byte queue budget for a call: `max(16 MiB, 4 * max_recv)`.
+priv fn server_recv_max_bytes(max_recv: u64) -> u64 {
+    std.num.max(SERVER_RECV_MIN_BYTES, max_recv.saturating_mul(SERVER_RECV_MULTIPLIER))
+}
+
+/// One queued response activity inside a call, applied to the H2Socket in order.
+pub enum ServerAction {
+    InitialMetadata { metadata: Metadata }
+    Message { payload: Vec<u8> }
+    Trailers { status: Status, metadata: Metadata }
+}
+
+/// Why a call ended without a server `finish`.
+@derive(Copy, Eq, Show)
+pub enum CancelCause {
+    Reset { code: u32 }
+    DeadlineExceeded
+    ConnectionClosed
+    ProtocolError
+}
+
+/// Per-call handle passed to handler hooks. Handlers queue response metadata/messages/status;
+/// the connection driver frames and sends them after the hook returns.
+pub struct ServerCall {
+    priv stream: u32
+    priv path: str
+    priv request_metadata: Metadata
+    priv encoding: Compression
+    priv response_encoding: Compression
+    priv peer_accepts_gzip: bool
+    priv deadline: Option<u64>
+    priv deframer: Deframer
+    priv request_open: bool
+    priv headers_sent: bool
+    priv initial_queued: bool
+    priv outgoing_closed: bool
+    priv cancel_notified: bool
+    priv actions: Vec<ServerAction>
+    /// Inline single-message fast slot (populated only when `headers_sent && actions.is_empty()`)
+    /// so steady-state streaming replies skip pushing/popping the 88-byte `ServerAction` enum.
+    priv pending_msg: Vec<u8> = []
+    priv has_pending_msg: bool = false
+    priv early_pos: u64 = std.u64.MAX
+    priv queued_bytes: u64
+    priv trailing_metadata: Metadata
+    priv limits: EnvelopeLimits
+}
+
+/// Constructs the runtime-owned call state for one accepted request head.
+pub fn ServerCall.new(
+    stream: u32,
+    move path: str,
+    move request_metadata: Metadata,
+    encoding: Compression,
+    deadline: Option<u64>,
+    limits: EnvelopeLimits,
+    request: RequestState,
+) -> ServerCall {
+    ServerCall {
+        stream,
+        path,
+        request_metadata,
+        encoding,
+        response_encoding: .Identity,
+        peer_accepts_gzip: false,
+        deadline,
+        deframer: Deframer.new(encoding, limits),
+        request_open: request is .Open,
+        headers_sent: false,
+        initial_queued: false,
+        outgoing_closed: false,
+        cancel_notified: false,
+        actions: [],
+        queued_bytes: 0,
+        trailing_metadata: Metadata.new(),
+        limits,
+    }
+}
+
+/// The stream id of this call (unique on its connection).
+@inline(always)
+pub fn ServerCall.id(c: ServerCall) -> u32 { c.stream }
+
+/// Exact request `:path` (for example `/buildlog.v1.BuildLog/GetRun`).
+pub fn ServerCall.path(c: ServerCall) -> str { c.path.clone() }
+
+/// Compares the request `:path` against `expected` without cloning it.
+pub fn ServerCall.path_eq(c: ServerCall, expected: str) -> bool { c.path == expected }
+
+/// Envelope limits this call was created with.
+@inline(always)
+pub fn ServerCall.limits(c: ServerCall) -> EnvelopeLimits { c.limits }
+
+/// Whether no trailing metadata was attached to this call.
+pub fn ServerCall.is_trailing_metadata_empty(c: ServerCall) -> bool { c.trailing_metadata.is_empty() }
+
+/// A copy of the trailing metadata attached to this call.
+pub fn ServerCall.trailing_metadata(c: ServerCall) -> Metadata { c.trailing_metadata.clone() }
+
+/// Request application metadata (repeated text and decoded `-bin` raw bytes).
+pub fn ServerCall.metadata(c: ServerCall) -> Metadata { c.request_metadata.clone() }
+
+/// Negotiated request message encoding.
+@inline(always)
+pub fn ServerCall.encoding(c: ServerCall) -> Compression { c.encoding }
+
+/// Negotiates the response message encoding from the peer's `grpc-accept-encoding`.
+pub fn ServerCall.negotiate_response_encoding(mut c: ServerCall, accepted: AcceptedEncodings) {
+    c.peer_accepts_gzip = accepted is .IdentityOrGzip
+    if !c.headers_sent {
+        c.response_encoding = negotiate_accepts(.Gzip, accepted)
+    }
+}
+
+/// Records the peer's advertised `grpc-accept-encoding` without enabling compression.
+priv fn server_call_set_accepted_encodings(mut c: ServerCall, accepted: AcceptedEncodings) {
+    c.peer_accepts_gzip = accepted is .IdentityOrGzip
+}
+
+/// Whether the peer advertised `gzip` in its request `grpc-accept-encoding` header.
+pub fn ServerCall.peer_accepts_gzip(c: ServerCall) -> bool { c.peer_accepts_gzip }
+
+/// Opts this call's response stream into `gzip` when initial headers have not yet been sent and
+/// the peer advertised `gzip` support. Returns `true` if gzip response encoding is active.
+pub fn ServerCall.enable_gzip_response(mut c: ServerCall) -> bool {
+    if !c.headers_sent && c.peer_accepts_gzip {
+        c.response_encoding = .Gzip
+    }
+    c.response_encoding is .Gzip
+}
+
+/// Negotiated response message encoding (identity until the peer allows gzip).
+@inline(always)
+pub fn ServerCall.response_encoding(c: ServerCall) -> Compression { c.response_encoding }
+
+/// Absolute monotonic-nanosecond deadline derived from `grpc-timeout`, when present.
+@inline(always)
+pub fn ServerCall.deadline_ns(c: ServerCall) -> Option<u64> { c.deadline }
+
+/// Whether the response side has been finished (or the call was closed).
+@inline(always)
+pub fn ServerCall.is_closed(c: ServerCall) -> bool { c.outgoing_closed }
+
+/// Whether the client request side is still open.
+@inline(always)
+pub fn ServerCall.is_request_open(c: ServerCall) -> bool { c.request_open }
+
+/// Whether initial response headers were sent.
+@inline(always)
+pub fn ServerCall.has_sent_headers(c: ServerCall) -> bool { c.headers_sent }
+
+/// Configured maximum inbound message size in bytes for this call.
+@inline(always)
+pub fn ServerCall.max_recv_bytes(c: ServerCall) -> u64 { c.limits.max_recv_message_bytes }
+
+/// Queues non-final initial response headers ahead of any buffered messages. May be called at most
+/// once before initial headers are sent or the call finishes.
+pub fn ServerCall.send_initial_metadata(mut c: ServerCall, move metadata: Metadata) fails { Status } {
+    if c.outgoing_closed { fail Status.cancelled("call is closed") }
+    if c.headers_sent || c.initial_queued { fail Status.internal("initial metadata already sent") }
+    if c.has_pending_msg { server_call_flush_pending(mut c) }
+    if c.actions.len() >= SERVER_MAX_QUEUED_ACTIONS {
+        fail Status.resource_exhausted("server response queue limit exceeded")
+    }
+    c.initial_queued = true
+    // Keep initial metadata at index 0 so draining emits headers before any buffered message.
+    c.actions.push(.InitialMetadata { metadata })
+    let i: u64 = c.actions.len() - 1
+    while i > 0 {
+        c.actions.swap(i - 1, i)
+        i -= 1
+    }
+}
+
+@cold
+priv fn server_call_flush_pending(mut c: ServerCall) {
+    if !c.has_pending_msg { return }
+    let payload: Vec<u8> = move c.pending_msg
+    c.pending_msg = []
+    c.has_pending_msg = false
+    c.actions.push(.Message { payload })
+}
+
+/// Queues one response message; the runtime sends initial headers first if needed, frames the
+/// payload with the 5-byte gRPC envelope and applies flow control on the H2Socket.
+@inline
+pub fn ServerCall.send_message(mut c: ServerCall, move payload: Vec<u8>) fails { Status } {
+    if c.outgoing_closed { fail Status.cancelled("call is closed") }
+    let n: u64 = payload.len()
+    if n > c.limits.max_send_message_bytes {
+        fail Status.resource_exhausted("message exceeds send limit")
+    }
+    let qlen: u64 = c.actions.len() + (if c.has_pending_msg { 1u64 } else { 0u64 })
+    if qlen >= SERVER_MAX_QUEUED_ACTIONS
+        || n > SERVER_MAX_QUEUED_BYTES
+        || c.queued_bytes > SERVER_MAX_QUEUED_BYTES - n {
+        fail Status.resource_exhausted("server response queue limit exceeded")
+    }
+    if qlen == 0u64 && c.headers_sent {
+        c.queued_bytes = n
+        c.pending_msg = move payload
+        c.has_pending_msg = true
+        return
+    }
+    if c.has_pending_msg { server_call_flush_pending(mut c) }
+    c.queued_bytes += n
+    c.actions.push(.Message { payload })
+}
+
+/// Replaces the trailing metadata sent with the final status. Ignored once the response is closed.
+pub fn ServerCall.set_trailing_metadata(mut c: ServerCall, move metadata: Metadata) {
+    if c.outgoing_closed { return }
+    c.trailing_metadata = move metadata
+}
+
+/// Ends the response: Trailers-Only when no headers/bytes were sent, otherwise trailing HEADERS
+/// END_STREAM after queued DATA. Calling finish more than once is a no-op.
+pub fn ServerCall.finish(mut c: ServerCall, status: Status) {
+    if c.outgoing_closed { return }
+    if c.has_pending_msg { server_call_flush_pending(mut c) }
+    let metadata: Metadata = c.trailing_metadata.clone()
+    c.actions.push(.Trailers { status: status.clone(), metadata })
+    c.outgoing_closed = true
+    c.deadline = .None
+}
+
+priv fn ServerCall.mark_request_closed(mut c: ServerCall) {
+    c.request_open = false
+}
+
+priv fn ServerCall.begin_headers(mut c: ServerCall) -> bool {
+    if c.headers_sent { return false }
+    c.headers_sent = true
+    true
+}
+
+priv fn ServerCall.mark_outgoing_closed(mut c: ServerCall) {
+    c.outgoing_closed = true
+    c.deadline = .None
+}
+
+@inline(always)
+priv fn server_call_mark_request_closed(mut c: ServerCall) {
+    c.mark_request_closed()
+}
+
+@inline(always)
+priv fn server_call_begin_headers(mut c: ServerCall) -> bool {
+    c.begin_headers()
+}
+
+@inline(always)
+priv fn server_call_mark_outgoing_closed(mut c: ServerCall) {
+    c.mark_outgoing_closed()
+}
+
+/// Ends the response taking ownership of `status` and the attached trailing metadata without
+/// cloning either, leaving the call's trailing metadata empty. Calling finish more than once is
+/// a no-op.
+@inline(always)
+priv fn server_call_finish_move(mut c: ServerCall, move status: Status) {
+    if c.outgoing_closed { return }
+    if c.has_pending_msg { server_call_flush_pending(mut c) }
+    let metadata: Metadata = move c.trailing_metadata
+    c.trailing_metadata = Metadata.new()
+    c.actions.push(.Trailers { status, metadata })
+    c.outgoing_closed = true
+    c.deadline = .None
+}
+
+pub fn ServerCall.take_actions(mut c: ServerCall) -> Vec<ServerAction> {
+    if c.has_pending_msg { server_call_flush_pending(mut c) }
+    let empty: Vec<ServerAction> = []
+    let taken = move c.actions
+    c.actions = empty
+    c.queued_bytes = 0
+    taken
+}
+
+/// Swaps `c.actions` with a caller-owned reusable empty vector and resets `queued_bytes` to 0.
+@inline(always)
+priv fn server_call_swap_actions(mut c: ServerCall, move reuse: Vec<ServerAction>) -> Vec<ServerAction> {
+    if c.has_pending_msg { server_call_flush_pending(mut c) }
+    let taken = move c.actions
+    c.actions = move reuse
+    c.queued_bytes = 0
+    taken
+}
+
+@inline(always)
+priv fn server_call_actions_len(c: ServerCall) -> u64 {
+    c.actions.len() + (if c.has_pending_msg { 1u64 } else { 0u64 })
+}
+
+/// Pops the sole queued `.Message` action into `out_payload` (retaining `c.actions`'s capacity) and
+/// resets `queued_bytes` to 0. Returns `false` without mutating `c` when `len != 1` or the sole
+/// action is not `.Message`.
+@inline(always)
+priv fn server_call_pop_single_message(mut c: ServerCall, mut out_payload: Vec<u8>) -> bool {
+    if c.has_pending_msg && c.actions.len() == 0u64 {
+        c.has_pending_msg = false
+        c.queued_bytes = 0u64
+        out_payload = move c.pending_msg
+        c.pending_msg = []
+        return true
+    }
+    if c.has_pending_msg || c.actions.len() != 1u64 { return false }
+    if !(c.actions[0] is .Message { .. }) { return false }
+    c.queued_bytes = 0u64
+    let ok: bool = try {
+        let act: ServerAction = c.actions.pop()?
+        match move act {
+            .Message { payload } => {
+                out_payload = move payload
+                true
+            },
+            _ => false,
+        }
+    } catch { std.NotFound { .. } => false }
+    ok
+}
+
+/// True when the call's incremental gRPC deframer holds a partial frame prefix or body.
+@inline(always)
+pub fn ServerCall.has_pending_deframer(c: ServerCall) -> bool {
+    c.deframer.is_pending()
+}
+
+pub fn ServerCall.clear_actions(mut c: ServerCall) {
+    let empty: Vec<ServerAction> = []
+    c.actions = empty
+    c.pending_msg = []
+    c.has_pending_msg = false
+    c.queued_bytes = 0
+}
+
+/// Decodes one request DATA fragment with a 64-message and decoded-byte per-feed queue budget.
+/// The byte budget is `max(16 MiB, 4 * max_recv_message_bytes)`.
+pub fn ServerCall.feed_deframer(mut c: ServerCall, bytes: [u8], mut out: Vec<Vec<u8>>) fails { Status } {
+    let max_bytes = server_recv_max_bytes(c.limits.max_recv_message_bytes)
+    let queue_exceeded: bool = false
+    deframer_feed_bounded(
+        mut c.deframer, bytes, mut out, true,
+        SERVER_RECV_MAX_MESSAGES, max_bytes, SERVER_RECV_MAX_MESSAGES, max_bytes,
+        true, mut queue_exceeded,
+    )?
+}
+
+pub fn ServerCall.finish_deframer(c: ServerCall) -> () fails { Status } {
+    c.deframer.finish()?
+}
+
+priv fn ServerCall.begin_cancel(mut c: ServerCall) -> bool {
+    if c.cancel_notified { return false }
+    c.cancel_notified = true
+    true
+}
+
+priv fn server_call_begin_cancel(mut c: ServerCall) -> bool {
+    c.begin_cancel()
+}
+
+pub fn ServerCall.is_deadline_due(c: ServerCall, now: u64) -> bool {
+    match c.deadline {
+        .Some(at) => now >= at,
+        .None => false,
+    }
+}
+
+/// Incremental server handler hooks. Each hook runs on the owning connection's event loop and
+/// must not block; failures are finalized by the runtime as `Status`.
+pub trait ServerHandler {
+    /// Request headers parsed successfully. Reject unknown methods here.
+    fn start(mut h: Self, mut call: ServerCall) fails { Status };
+    /// One complete request message decoded from the request DATA frames.
+    fn message(mut h: Self, mut call: ServerCall, payload: Vec<u8>) fails { Status };
+    /// The client half-closed the request side cleanly.
+    fn half_close(mut h: Self, mut call: ServerCall) fails { Status };
+    /// The call ended without a server finish (reset, deadline, or connection loss).
+    fn cancel(mut h: Self, mut call: ServerCall, cause: CancelCause);
+}
+
+pub struct ServerConnection<H: ServerHandler> {
+    priv socket: http.H2Socket
+    priv handler: H
+    priv calls: Vec<ServerCall>
+    // Stream-id -> index bijection in `calls`; stays empty until `calls.len()` exceeds
+    // `CHANNEL_INDEX_MIN`, then stays populated until `calls` drains to 0.
+    priv call_index: Map<u32, u64>
+    priv limits: EnvelopeLimits
+    priv closed: bool
+    priv conn_failed: bool
+    priv active_deadlines: u64
+    // Lazy lower bound on all `.Some` deadlines currently stored in `calls`
+    // (`std.u64.MAX` when `active_deadlines == 0`); exact whenever `earliest_exact` is true.
+    priv earliest_deadline: u64
+    priv earliest_exact: bool
+    priv early_pending: u64
+    priv early_ids: Vec<u32>
+}
+
+pub fn ServerConnection.new<H: ServerHandler>(move socket: http.H2Socket, move handler: H) -> ServerConnection<H> {
+    ServerConnection.new_with_limits(move socket, move handler, EnvelopeLimits.default())
+}
+
+pub fn ServerConnection.new_with_limits<H: ServerHandler>(
+    move socket: http.H2Socket,
+    move handler: H,
+    limits: EnvelopeLimits,
+) -> ServerConnection<H> {
+    ServerConnection {
+        socket,
+        handler,
+        calls: [],
+        call_index: Map.new(),
+        limits,
+        closed: false,
+        conn_failed: false,
+        active_deadlines: 0,
+        earliest_deadline: std.u64.MAX,
+        earliest_exact: true,
+        early_pending: 0,
+        early_ids: [],
+    }
+}
+
+pub fn ServerConnection.is_closed<H: ServerHandler>(c: ServerConnection<H>) -> bool {
+    c.closed
+}
+
+/// Releases the H2Socket after `is_closed()` is true (or at shutdown). Any live call is
+/// cancelled with `CancelCause.ConnectionClosed` first so handler cleanup hooks run exactly
+/// once on this explicit close path too.
+pub fn ServerConnection.close<H: ServerHandler>(move c: ServerConnection<H>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ServerConnection { socket, handler, calls, call_index, limits, closed, conn_failed, active_deadlines, earliest_deadline, earliest_exact, early_pending, early_ids } = move c
+    let conn = ServerConnection { socket, handler, calls, call_index, limits, closed, conn_failed, active_deadlines, earliest_deadline, earliest_exact, early_pending, early_ids }
+    conn.disconnect()
+    let ServerConnection { socket, .. } = move conn
+    http.H2Socket.close(move socket)
+}
+
+priv fn ServerConnection.take_call_at<H: ServerHandler>(
+    mut c: ServerConnection<H>,
+    index: u64,
+) -> Option<ServerCall> {
+    try {
+        let call: ServerCall = c.calls.swap_remove(index)?
+        let moved: Option<u32> = if index < c.calls.len() { .Some(c.calls[index].stream) } else { .None }
+        call_index_record_swap_remove(mut c.call_index, call.stream, index, moved)
+        match call.deadline {
+            .Some(d) => {
+                if c.active_deadlines > 0 { c.active_deadlines -= 1 }
+                if c.active_deadlines == 0 {
+                    c.earliest_deadline = std.u64.MAX
+                    c.earliest_exact = true
+                } else if d <= c.earliest_deadline {
+                    c.earliest_exact = false
+                }
+            },
+            .None => (),
+        }
+        if call.early_pos < c.early_ids.len() {
+            let ep: u64 = call.early_pos
+            call.early_pos = std.u64.MAX
+            c.remove_early_at(ep)
+        }
+        if call.outgoing_closed && call.request_open {
+            if c.early_pending > 0 { c.early_pending -= 1 }
+        }
+        .Some(move call)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+priv fn ServerConnection.remove_early_at<H: ServerHandler>(mut c: ServerConnection<H>, ep: u64) {
+    if ep >= c.early_ids.len() { return }
+    try { let _ = c.early_ids.swap_remove(ep)? } catch { NotFound { .. } => return }
+    if ep < c.early_ids.len() {
+        if c.find_call_idx(c.early_ids[ep]) is .Some(mi) {
+            c.calls[mi].early_pos = ep
+        }
+    }
+}
+
+priv fn ServerConnection.find_call_idx<H: ServerHandler>(
+    c: ServerConnection<H>,
+    stream: u32,
+) -> Option<u64> {
+    if c.call_index.len() > 0 {
+        return c.call_index.get_cloned(stream)
+    }
+    for i in 0..c.calls.len() {
+        if c.calls[i].stream == stream {
+            return .Some(i)
+        }
+    }
+    .None
+}
+priv fn ServerConnection.take_call<H: ServerHandler>(
+    mut c: ServerConnection<H>,
+    stream: u32,
+) -> Option<ServerCall> {
+    match c.find_call_idx(stream) {
+        .Some(idx) => c.take_call_at(idx),
+        .None => .None,
+    }
+}
+
+priv fn ServerConnection.retire_call<H: ServerHandler>(mut c: ServerConnection<H>, move call: ServerCall) {
+    let entry: ServerCall = call
+    if entry.request_open || !entry.outgoing_closed {
+        match entry.deadline {
+            .Some(d) => {
+                c.active_deadlines += 1
+                if d <= c.earliest_deadline {
+                    c.earliest_deadline = d
+                    c.earliest_exact = true
+                }
+            },
+            .None => (),
+        }
+        let sid: u32 = entry.stream
+        if entry.outgoing_closed && entry.request_open {
+            c.early_pending += 1
+            entry.early_pos = c.early_ids.len()
+            c.early_ids.push(sid)
+        } else {
+            entry.early_pos = std.u64.MAX
+        }
+        let idx: u64 = c.calls.len()
+        c.calls.push(move entry)
+        let n: u64 = c.calls.len()
+        if c.call_index.len() > 0 {
+            call_index_record_push(mut c.call_index, sid, idx, n)
+        } else if n > CHANNEL_INDEX_MIN {
+            for i in 0..n {
+                c.call_index.insert(c.calls[i].stream, i)
+            }
+            assert c.call_index.len() == n
+        }
+    }
+}
+
+/// Notifies the handler that a live call ended without a server finish at most once.
+priv fn ServerConnection.notify_cancel<H: ServerHandler>(
+    mut c: ServerConnection<H>,
+    mut call: ServerCall,
+    cause: CancelCause,
+) {
+    if !call.begin_cancel() { return }
+    c.handler.cancel(mut call, cause)
+}
+
+/// Releases early-finished calls whose response bytes have fully drained by resetting
+/// the still-open request side with NO_ERROR and dropping their table entry.
+priv fn ServerConnection.cleanup_early_responses<H: ServerHandler>(mut c: ServerConnection<H>) {
+    if c.early_ids.len() == 0 { return }
+    let i: u64 = 0
+    while i < c.early_ids.len() {
+        let sid: u32 = c.early_ids[i]
+        let keep: bool = false
+        let reset_idx: Option<u64> = .None
+        if c.find_call_idx(sid) is .Some(idx) {
+            if c.calls[idx].outgoing_closed && c.calls[idx].request_open {
+                if c.socket.queued_out(sid) == 0 { reset_idx = .Some(idx) } else { keep = true }
+            }
+        }
+        if reset_idx is .Some(idx) {
+            c.socket.reset(sid, http.H2Code.NoError)
+            if c.take_call_at(idx) is .Some(found) {
+                let call = found
+                call.mark_request_closed()
+            }
+        } else if keep {
+            i += 1
+        } else {
+            c.remove_early_at(i)
+        }
+    }
+}
+
+priv fn ServerConnection.mark_closed<H: ServerHandler>(mut c: ServerConnection<H>) {
+    c.closed = true
+}
+
+priv fn server_h2_status(err: http.H2Error) -> Status {
+    match err.code {
+        .Cancel => Status.cancelled("http/2 stream cancelled"),
+        .StreamClosed | .NoError => Status.unavailable("http/2 stream closed"),
+        .RefusedStream => Status.unavailable("http/2 stream refused"),
+        .EnhanceYourCalm => Status.resource_exhausted("http/2 send buffer limit exceeded"),
+        .FlowControl => Status.resource_exhausted("http/2 flow control error"),
+        _ => {
+            let text: str = ""
+            err.show(mut text)
+            Status.internal("http/2 error: ${text}")
+        },
+    }
+}
+
+/// Transport and cancellation sink shared by `ServerConnection` and `ReactorSlot`
+/// when draining queued `ServerAction` items for a call.
+priv trait ServerResponseSink {
+    fn send_headers(mut sink: Self, stream: u32, move headers: Vec<http.H2Field>, end_stream: bool) fails { http.H2Error };
+    fn send_data(mut sink: Self, stream: u32, bytes: [u8], end_stream: bool) fails { http.H2Error };
+    fn send_trailers(mut sink: Self, stream: u32, move trailers: Vec<http.H2Field>) fails { http.H2Error };
+    fn send_grpc_ok_direct(mut sink: Self, stream: u32, payload: [u8]) -> bool fails { http.H2Error };
+    fn send_grpc_data_direct(mut sink: Self, stream: u32, payload: [u8]) -> bool fails { http.H2Error };
+    fn reset_stream(mut sink: Self, stream: u32, code: http.H2Code);
+    fn queued_out(sink: Self, stream: u32) -> u64;
+    fn notify_call_cancel(mut sink: Self, mut call: ServerCall, cause: CancelCause);
+    fn mark_conn_failed(mut sink: Self);
+    fn is_conn_failed(sink: Self) -> bool;
+}
+
+/// Outcome of applying one queued response message action.
+@derive(Copy, Eq)
+priv enum ActionStep {
+    Continue
+    Stopped
+}
+
+impl<H: ServerHandler> ServerResponseSink for ServerConnection<H> {
+    fn send_headers(mut sink: Self, stream: u32, move headers: Vec<http.H2Field>, end_stream: bool) fails { http.H2Error } {
+        sink.socket.send_headers(stream, move headers, end_stream)?
+    }
+    fn send_data(mut sink: Self, stream: u32, bytes: [u8], end_stream: bool) fails { http.H2Error } {
+        sink.socket.send_data(stream, bytes, end_stream)?
+    }
+    fn send_trailers(mut sink: Self, stream: u32, move trailers: Vec<http.H2Field>) fails { http.H2Error } {
+        sink.socket.send_trailers(stream, move trailers)?
+    }
+    fn send_grpc_ok_direct(mut sink: Self, stream: u32, payload: [u8]) -> bool fails { http.H2Error } {
+        sink.socket.send_grpc_ok(stream, payload)?
+    }
+    fn send_grpc_data_direct(mut _sink: Self, _stream: u32, _payload: [u8]) -> bool fails { http.H2Error } {
+        false
+    }
+    fn reset_stream(mut sink: Self, stream: u32, code: http.H2Code) {
+        sink.socket.reset(stream, code)
+    }
+    fn queued_out(sink: Self, stream: u32) -> u64 {
+        sink.socket.queued_out(stream)
+    }
+    fn notify_call_cancel(mut sink: Self, mut call: ServerCall, cause: CancelCause) {
+        sink.notify_cancel(mut call, cause)
+    }
+    fn mark_conn_failed(mut sink: Self) {
+        sink.conn_failed = true
+    }
+    fn is_conn_failed(sink: Self) -> bool {
+        sink.conn_failed
+    }
+}
+
+/// Records a connection-level (`stream == 0`) send error on `sink` and returns true when terminal.
+@inline(always)
+priv fn server_note_send_error<S: ServerResponseSink + ?Discard>(
+    mut sink: S,
+    err: http.H2Error,
+) -> bool {
+    if err.stream == 0 {
+        sink.mark_conn_failed()
+        return true
+    }
+    false
+}
+
+/// Handles a failed `send_continue` after `handler.start` accepted an open request.
+priv fn server_handle_continue_error<S: ServerResponseSink + ?Discard>(
+    mut sink: S,
+    mut call: ServerCall,
+    err: http.H2Error,
+) {
+    if server_note_send_error<S>(mut sink, err) { return }
+    sink.notify_call_cancel(mut call, CancelCause.ProtocolError)
+    call.clear_actions()
+    call.finish(server_h2_status(err))
+}
+
+priv fn server_maybe_reset_early<S: ServerResponseSink + ?Discard>(mut sink: S, mut call: ServerCall) {
+    if sink.is_conn_failed() {
+        if call.outgoing_closed { call.mark_request_closed() }
+        return
+    }
+    if call.outgoing_closed && call.request_open && sink.queued_out(call.stream) == 0 {
+        let sid: u32 = call.stream
+        sink.reset_stream(sid, http.H2Code.NoError)
+        call.mark_request_closed()
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ResponseHeadState {
+    Unsent,
+    Sent,
+}
+
+/// Sends final trailers, retrying once with a minimal status (same code, no message,
+/// details or metadata) if a header-list failure would otherwise leave the peer waiting
+/// without a status; resets the stream when even the minimal status cannot be sent. When an
+/// early response completes while the request side is still open, closes that side with
+/// NO_ERROR only after all queued response bytes have left the transport pending buffer.
+@cold
+priv fn server_send_status_block<S: ServerResponseSink + ?Discard>(
+    mut sink: S,
+    sid: u32,
+    status: Status,
+    move metadata: Metadata,
+    headers_sent: bool,
+) -> bool {
+    let fallback: Status = Status.from_code(status.code)
+    let fields: Vec<http.H2Field> = if headers_sent { response_trailers(status, move metadata) } else { trailers_only_headers(status, move metadata) }
+    let sent: bool = try {
+        if headers_sent { sink.send_trailers(sid, move fields)? } else { sink.send_headers(sid, move fields, true)? }
+        true
+    } catch { err => { let _ = server_note_send_error<S>(mut sink, err); false } }
+    if sent || sink.is_conn_failed() { return sent }
+    let minimal: Vec<http.H2Field> = if headers_sent { response_trailers(fallback, Metadata.new()) } else { trailers_only_headers(fallback, Metadata.new()) }
+    let fallback_sent: bool = try {
+        if headers_sent { sink.send_trailers(sid, move minimal)? } else { sink.send_headers(sid, move minimal, true)? }
+        true
+    } catch { err => { let _ = server_note_send_error<S>(mut sink, err); false } }
+    if !fallback_sent && !sink.is_conn_failed() { sink.reset_stream(sid, http.H2Code.Internal) }
+    fallback_sent
+}
+
+@cold
+priv fn server_send_final<S: ServerResponseSink + ?Discard>(
+    mut sink: S,
+    mut call: ServerCall,
+    status: Status,
+    move metadata: Metadata,
+    headers: ResponseHeadState,
+) {
+    let _ = server_send_status_block<S>(mut sink, call.stream, status, move metadata, headers is .Sent)
+    call.mark_outgoing_closed()
+    server_maybe_reset_early<S>(mut sink, mut call)
+}
+
+@cold
+priv fn server_send_early_error<S: ServerResponseSink + ?Discard>(mut sink: S, stream: u32, status: Status, request: RequestState) {
+    if server_send_status_block<S>(mut sink, stream, status, Metadata.new(), false) && (request is .Open) {
+        sink.reset_stream(stream, http.H2Code.NoError)
+    }
+}
+
+/// RFC 1952 minimum gzip member is 10B header + >=2B deflate block + 8B trailer = 20B, so any
+/// payload <= 20B can never shrink under gzip.
+priv const SERVER_GZIP_MIN_BYTES: u64 = 21
+
+@inline(always)
+priv fn server_send_uncompressed(encoding: Compression, len: u64) -> bool {
+    encoding is .Identity || len < SERVER_GZIP_MIN_BYTES
+}
+
+/// Frames one response payload with the negotiated encoding, bounded by the envelope limits.
+/// A gzip-encoded stream may carry uncompressed frames; when compression expands the payload,
+/// pass through the smaller bounded identity frame.
+priv fn server_frame_response(payload: [u8], encoding: Compression, limits: EnvelopeLimits) -> Vec<u8> fails { Status } {
+    if server_send_uncompressed(encoding, payload.len) { return frame_message(payload, .Identity, limits)? }
+    if payload.len > limits.max_send_message_bytes { fail Status.resource_exhausted("message exceeds send limit") }
+    let zipped: Vec<u8> = std.compress.gzip.compress(payload)
+    if zipped.len() > payload.len {
+        return envelope_wire(payload, 0)?
+    }
+    envelope_wire(zipped.view_of(), 1)?
+}
+
+/// Sends the deferred final trailers for a message framing/send failure, preferring trailing
+/// metadata captured in a queued `.Trailers` action and otherwise reading what remains on `call`.
+@cold
+priv fn server_flush_message_failure<S: ServerResponseSink + ?Discard>(
+    mut sink: S,
+    mut call: ServerCall,
+    mut failed_status: Option<Status>,
+    move trailers_md: Option<Metadata>,
+) {
+    match move failed_status {
+        .Some(status) => {
+            failed_status = .None
+            let headers: ResponseHeadState = if call.has_sent_headers() { .Sent } else { .Unsent }
+            let md: Metadata = match move trailers_md {
+                .Some(metadata) => metadata,
+                .None => call.trailing_metadata(),
+            }
+            server_send_final<S>(mut sink, mut call, status, move md, headers)
+        },
+        .None => {
+            failed_status = .None
+        },
+    }
+}
+
+/// Sends one queued response message and its initial headers when needed. Returns `Stopped` when
+/// a header-send failure already finalized the call or a framing/data failure recorded its status
+/// in `failed_status` for the caller to finalize.
+priv fn server_apply_message_deferred<S: ServerResponseSink + ?Discard>(
+    mut sink: S,
+    mut call: ServerCall,
+    move payload: Vec<u8>,
+    mut failed_status: Option<Status>,
+) -> ActionStep {
+    if !call.has_sent_headers() {
+        let _ = call.begin_headers()
+        let sid: u32 = call.id()
+        let head: Vec<http.H2Field> = response_headers(call.response_encoding(), Metadata.new())
+        let sent: bool = try { sink.send_headers(sid, move head, false)?; true } catch {
+            err => { let _ = server_note_send_error<S>(mut sink, err); false },
+        }
+        if !sent {
+            if sink.is_conn_failed() { return ActionStep.Stopped }
+            sink.notify_call_cancel(mut call, CancelCause.ProtocolError)
+            let request: RequestState = if call.is_request_open() { .Open } else { .HalfClosed }
+            server_send_early_error<S>(mut sink, sid,
+                Status.internal("response headers could not be sent"), request)
+            call.mark_request_closed()
+            call.mark_outgoing_closed()
+            return ActionStep.Stopped
+        }
+    }
+    if server_send_uncompressed(call.response_encoding(), payload.len())
+        && payload.len() <= call.limits().max_send_message_bytes {
+        let sid_fast: u32 = call.id()
+        let direct: bool = try {
+            sink.send_grpc_data_direct(sid_fast, payload.view_of())?
+        } catch { err => { let _ = server_note_send_error<S>(mut sink, err); false } }
+        if sink.is_conn_failed() { return ActionStep.Stopped }
+        if direct { return ActionStep.Continue }
+    }
+    let framed: Option<Vec<u8>> = try {
+        Option.Some(server_frame_response(payload.view_of(), call.response_encoding(), call.limits())?)
+    } catch {
+        status => {
+            sink.notify_call_cancel(mut call, CancelCause.ProtocolError)
+            failed_status = .Some(status)
+            Option.None
+        },
+    }
+    let .Some(bytes) = framed else { return ActionStep.Stopped }
+    let sid: u32 = call.id()
+    let send_error: Option<http.H2Error> = try {
+        sink.send_data(sid, bytes.view_of(), false)?
+        .None
+    } catch { err => .Some(err) }
+    match move send_error {
+        .Some(err) => {
+            if !server_note_send_error<S>(mut sink, err) {
+                sink.notify_call_cancel(mut call, CancelCause.ProtocolError)
+                failed_status = .Some(server_h2_status(err))
+            }
+            ActionStep.Stopped
+        },
+        .None => ActionStep.Continue,
+    }
+}
+
+/// Sends one queued response message and its initial headers when needed, finalizing immediately
+/// on a framing or data-send failure using any trailing metadata still attached to `call`.
+priv fn server_apply_message<S: ServerResponseSink + ?Discard>(
+    mut sink: S,
+    mut call: ServerCall,
+    move payload: Vec<u8>,
+) -> ActionStep {
+    let failed: Option<Status> = .None
+    let step: ActionStep = server_apply_message_deferred<S>(mut sink, mut call, move payload, mut failed)
+    if failed is .Some {
+        server_flush_message_failure<S>(mut sink, mut call, mut failed, .None)
+    }
+    step
+}
+
+/// Applies queued call actions in order across any `ServerResponseSink` driver. A stream-local
+/// send failure closes only this call so siblings keep progressing. A unary identity OK message
+/// followed by bare `Ok` trailers with empty metadata uses `send_grpc_ok_direct`.
+priv fn server_apply_call_actions<S: ServerResponseSink + ?Discard>(
+    mut sink: S,
+    mut call: ServerCall,
+    move reuse: Vec<ServerAction>,
+) {
+    if sink.is_conn_failed() { return }
+    if server_call_actions_len(call) == 0u64 {
+        server_maybe_reset_early<S>(mut sink, mut call)
+        return
+    }
+    if call.has_sent_headers() {
+        let payload: Vec<u8> = []
+        if server_call_pop_single_message(mut call, mut payload) {
+            let _ = server_apply_message<S>(mut sink, mut call, move payload)
+            server_maybe_reset_early<S>(mut sink, mut call)
+            return
+        }
+    }
+    reuse.clear()
+    let actions: Vec<ServerAction> = server_call_swap_actions(mut call, move reuse)
+    let fast_unary: bool = actions.len() == 2
+        && !call.has_sent_headers()
+        && call.response_encoding() is .Identity
+        && call.is_trailing_metadata_empty()
+    let pending: Option<Vec<u8>> = .None
+    let failed_status: Option<Status> = .None
+    let stopped: bool = false
+    for action in move actions {
+        if stopped {
+            if failed_status is .Some {
+                match move action {
+                    .Trailers { metadata, .. } => server_flush_message_failure<S>(mut sink, mut call, mut failed_status, .Some(move metadata)),
+                    _ => (),
+                }
+            }
+            continue
+        }
+        match move action {
+            .InitialMetadata { metadata } => {
+                match move pending {
+                    .Some(payload) => {
+                        if server_apply_message_deferred<S>(mut sink, mut call, move payload, mut failed_status) is .Stopped {
+                            stopped = true
+                        }
+                    },
+                    .None => (),
+                }
+                pending = .None
+                if stopped { continue }
+                if call.has_sent_headers() { continue }
+                let _ = call.begin_headers()
+                let sid: u32 = call.id()
+                let fields: Vec<http.H2Field> = response_headers(call.response_encoding(), move metadata)
+                let sent: bool = try { sink.send_headers(sid, move fields, false)?; true } catch {
+                    err => { let _ = server_note_send_error<S>(mut sink, err); false },
+                }
+                if !sent {
+                    if !sink.is_conn_failed() {
+                        sink.notify_call_cancel(mut call, CancelCause.ProtocolError)
+                        let request: RequestState =
+                            if call.is_request_open() { .Open } else { .HalfClosed }
+                        server_send_early_error<S>(mut sink, sid,
+                            Status.internal("response metadata could not be sent"), request)
+                        call.mark_request_closed()
+                        call.mark_outgoing_closed()
+                    }
+                    stopped = true
+                }
+            },
+            .Message { payload } => {
+                match move pending {
+                    .Some(first) => {
+                        if server_apply_message_deferred<S>(mut sink, mut call, move first, mut failed_status) is .Stopped {
+                            stopped = true
+                        }
+                    },
+                    .None => (),
+                }
+                pending = .None
+                if stopped { continue }
+                if fast_unary && !call.has_sent_headers() {
+                    pending = .Some(move payload)
+                } else {
+                    if server_apply_message_deferred<S>(mut sink, mut call, move payload, mut failed_status) is .Stopped {
+                        stopped = true
+                    }
+                }
+            },
+            .Trailers { status, metadata } => {
+                match move pending {
+                    .Some(payload) => {
+                        pending = .None
+                        let done: bool = false
+                        if !call.has_sent_headers() && call.response_encoding() is .Identity
+                            && call.is_trailing_metadata_empty()
+                            && status.code is .Ok && status.message.len == 0 && status.details_bin is .None
+                            && metadata.is_empty()
+                            && payload.len() <= call.limits().max_send_message_bytes {
+                            let sid: u32 = call.id()
+                            let direct: bool = try {
+                                sink.send_grpc_ok_direct(sid, payload.view_of())?
+                            } catch {
+                                err => { let _ = server_note_send_error<S>(mut sink, err); false },
+                            }
+                            if sink.is_conn_failed() {
+                                stopped = true
+                                done = true
+                            } else if direct {
+                                let _ = call.begin_headers()
+                                call.mark_outgoing_closed()
+                                stopped = true
+                                done = true
+                            }
+                        }
+                        if !done {
+                            let step: ActionStep = server_apply_message_deferred<S>(mut sink, mut call, move payload, mut failed_status)
+                            if failed_status is .Some {
+                                server_flush_message_failure<S>(mut sink, mut call, mut failed_status, .Some(move metadata))
+                            } else if step is .Continue {
+                                let headers: ResponseHeadState = if call.has_sent_headers() { .Sent } else { .Unsent }
+                                server_send_final<S>(mut sink, mut call, status, move metadata, headers)
+                            }
+                            stopped = true
+                        }
+                    },
+                    .None => {
+                        pending = .None
+                        let headers: ResponseHeadState = if call.has_sent_headers() { .Sent } else { .Unsent }
+                        server_send_final<S>(mut sink, mut call, status, move metadata, headers)
+                        stopped = true
+                    },
+                }
+            },
+        }
+    }
+    match move pending {
+        .Some(payload) => {
+            if !stopped {
+                let _ = server_apply_message_deferred<S>(mut sink, mut call, move payload, mut failed_status)
+            }
+        },
+        .None => (),
+    }
+    if failed_status is .Some && !sink.is_conn_failed() {
+        server_flush_message_failure<S>(mut sink, mut call, mut failed_status, .None)
+    }
+    server_maybe_reset_early<S>(mut sink, mut call)
+}
+
+/// Applies queued call actions in order. A stream-local send failure closes only this call;
+/// the connection loop keeps serving siblings. A unary identity OK message followed by `Ok`
+/// trailers with empty metadata goes straight through the direct response writer.
+pub fn ServerConnection.apply_call_actions<H: ServerHandler>(mut c: ServerConnection<H>, mut call: ServerCall) {
+    server_apply_call_actions<ServerConnection<H>>(mut c, mut call, [])
+}
+
+/// Handles one parsed request header block. Unknown paths and parse failures become immediate
+/// Trailers-Only errors; a valid call's `start` hook runs immediately so servers can reply
+/// before the request finishes.
+priv fn ServerConnection.on_headers<H: ServerHandler>(
+    mut c: ServerConnection<H>,
+    stream: u32,
+    headers: Vec<http.H2Field>,
+    end_stream: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let request: RequestState = if end_stream { .HalfClosed } else { .Open }
+    let parsed: Option<RequestHead> = try {
+        Option.Some(parse_request_headers(headers)?)
+    } catch {
+        status => {
+            server_send_early_error<ServerConnection<H>>(mut c, stream, status, request)
+            Option.None
+        },
+    }
+    let .Some(head) = move parsed else { return }
+    let RequestHead { path, encoding, timeout_ns, accepts_gzip, metadata, .. } = move head
+    let now: u64 = match timeout_ns {
+        .Some(_) => std.sys.Clock.now(),
+        .None => 0,
+    }
+    let deadline: Option<u64> = match timeout_ns {
+        .Some(ns) => .Some(now.saturating_add(ns)),
+        .None => .None,
+    }
+    let call = ServerCall.new(
+        stream,
+        move path,
+        move metadata,
+        encoding,
+        deadline,
+        c.limits,
+        request,
+    )
+    let accepted: AcceptedEncodings = if accepts_gzip { .IdentityOrGzip } else { .IdentityOnly }
+    call.negotiate_response_encoding(accepted)
+    if call.is_deadline_due(now) {
+        call.finish(Status.deadline_exceeded("deadline exceeded"))
+        c.apply_call_actions(mut call)
+        c.retire_call(call)
+        return
+    }
+    try {
+        c.handler.start(mut call)?
+    } catch {
+        status => call.finish(status)
+    }
+    if !end_stream && !call.is_closed() && c.socket.expects_continue(stream) {
+        try { c.socket.send_continue(stream)? } catch {
+            err => server_handle_continue_error<ServerConnection<H>>(mut c, mut call, err),
+        }
+    }
+    c.apply_call_actions(mut call)
+    if end_stream && !call.outgoing_closed && !c.conn_failed {
+        try {
+            c.handler.half_close(mut call)?
+        } catch {
+            status => call.finish(status)
+        }
+        c.apply_call_actions(mut call)
+    }
+    c.retire_call(call)
+}
+
+priv fn ServerConnection.on_data<H: ServerHandler>(
+    mut c: ServerConnection<H>,
+    stream: u32,
+    bytes: Vec<u8>,
+    end_stream: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let received: u64 = bytes.len()
+    if !end_stream && received > 0 {
+        try {
+            c.socket.release_stream_capacity(stream, received)?
+        } catch {
+            http.H2Error { code, .. } => {
+                c.socket.reset(stream, code)
+                c.on_reset(stream, code.to_u32())
+                return
+            },
+        }
+    }
+    let .Some(call) = c.take_call(stream) else { return }
+    if call.outgoing_closed {
+        if end_stream { call.mark_request_closed() }
+        c.retire_call(call)
+        return
+    }
+    let payloads: Vec<Vec<u8>> = []
+    let fed: bool = try {
+        call.feed_deframer(bytes.view_of(), mut payloads)?
+        true
+    } catch {
+        status => {
+            call.finish(status)
+            c.notify_cancel(mut call, CancelCause.ProtocolError)
+            false
+        },
+    }
+    if !fed {
+        if end_stream { call.mark_request_closed() }
+        c.apply_call_actions(mut call)
+        c.retire_call(call)
+        return
+    }
+    for payload in move payloads {
+        if call.outgoing_closed { break }
+        try {
+            c.handler.message(mut call, payload)?
+        } catch {
+            status => call.finish(status)
+        }
+        c.apply_call_actions(mut call)
+    }
+    if end_stream { c.finish_request_end(mut call) }
+    c.retire_call(call)
+}
+
+priv fn ServerConnection.finish_request_end<H: ServerHandler>(
+    mut c: ServerConnection<H>,
+    mut call: ServerCall,
+) {
+    call.mark_request_closed()
+    if call.outgoing_closed { return }
+    let finished: bool = try {
+        call.finish_deframer()?
+        true
+    } catch {
+        status => {
+            call.finish(status)
+            c.notify_cancel(mut call, CancelCause.ProtocolError)
+            false
+        },
+    }
+    if finished && !call.outgoing_closed {
+        try {
+            c.handler.half_close(mut call)?
+        } catch {
+            status => call.finish(status)
+        }
+    }
+    c.apply_call_actions(mut call)
+}
+
+priv fn ServerConnection.on_trailers<H: ServerHandler>(
+    mut c: ServerConnection<H>,
+    stream: u32,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(call) = c.take_call(stream) else { return }
+    c.finish_request_end(mut call)
+    c.retire_call(call)
+}
+
+priv fn ServerConnection.on_reset<H: ServerHandler>(
+    mut c: ServerConnection<H>,
+    stream: u32,
+    code: u32,
+) {
+    let taken = c.take_call(stream)
+    match move taken {
+        .None => (),
+        .Some(found) => {
+            let call = found
+            let was_open: bool = !call.outgoing_closed
+            call.clear_actions()
+            call.mark_outgoing_closed()
+            if was_open { c.notify_cancel(mut call, CancelCause.Reset { code }) }
+        },
+    }
+}
+
+priv fn ServerConnection.expire_due<H: ServerHandler>(
+    mut c: ServerConnection<H>,
+    now: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.active_deadlines > 0 && now >= c.earliest_deadline {
+        let next_min: u64 = std.u64.MAX
+        let i: u64 = c.calls.len()
+        while i > 0 {
+            i -= 1
+            if !c.calls[i].is_deadline_due(now) {
+                match c.calls[i].deadline {
+                    .Some(d) => if d < next_min { next_min = d },
+                    .None => (),
+                }
+                continue
+            }
+            let taken = c.take_call_at(i)
+            let call = match move taken {
+                .Some(found) => found,
+                .None => continue,
+            }
+            call.clear_actions()
+            let status: Status = Status.deadline_exceeded("deadline exceeded")
+            call.finish(status)
+            c.notify_cancel(mut call, CancelCause.DeadlineExceeded)
+            c.apply_call_actions(mut call)
+            c.retire_call(call)
+            if c.conn_failed { break }
+        }
+        if !c.conn_failed {
+            c.earliest_deadline = next_min
+            c.earliest_exact = true
+        }
+    }
+    if !c.conn_failed && c.early_pending > 0 { c.cleanup_early_responses() }
+}
+
+priv fn ServerConnection.disconnect<H: ServerHandler>(mut c: ServerConnection<H>) {
+    while c.calls.len() > 0 {
+        let last: u64 = c.calls.len() - 1
+        let taken = c.take_call_at(last)
+        match move taken {
+            .None => (),
+            .Some(found) => {
+                let call = found
+                let was_open: bool = !call.outgoing_closed
+                call.clear_actions()
+                call.mark_outgoing_closed()
+                if was_open { c.notify_cancel(mut call, CancelCause.ConnectionClosed) }
+            },
+        }
+    }
+    c.active_deadlines = 0
+    c.earliest_deadline = std.u64.MAX
+    c.earliest_exact = true
+    c.early_pending = 0
+    c.early_ids.clear()
+    c.mark_closed()
+}
+
+/// Best-effort flush of a queued terminal GOAWAY, then disconnect all live calls.
+priv fn ServerConnection.finish_conn_failure<H: ServerHandler>(
+    mut c: ServerConnection<H>,
+    deadline: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let flush_dl: u64 = if deadline <= now { now.saturating_add(1_000_000) } else { deadline }
+    match (try c.socket.flush(flush_dl)) {
+        .Ok(_) | .Err(_) => c.disconnect(),
+    }
+}
+
+priv fn ServerConnection.handle_event<H: ServerHandler>(
+    mut c: ServerConnection<H>,
+    move event: http.H2StreamEvent,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move event {
+        .Headers { stream, headers, end_stream } => c.on_headers(stream, headers, end_stream),
+        .Data { stream, bytes, end_stream } => c.on_data(stream, bytes, end_stream),
+        .Trailers { stream, .. } => c.on_trailers(stream),
+        .Informational { .. } => (),
+        .Reset { stream, code } => c.on_reset(stream, code),
+        .GoAway { .. } => (),
+    }
+}
+
+priv fn server_poll_deadline<H: ServerHandler>(mut c: ServerConnection<H>, wait_until: u64, now: u64) -> u64 {
+    if c.active_deadlines == 0 {
+        if wait_until < now { return now }
+        return wait_until
+    }
+    if !c.earliest_exact && c.earliest_deadline < wait_until {
+        let next_min: u64 = std.u64.MAX
+        for call in c.calls {
+            match call.deadline {
+                .Some(d) => if d < next_min { next_min = d },
+                .None => (),
+            }
+        }
+        c.earliest_deadline = next_min
+        c.earliest_exact = true
+    }
+    let out: u64 = if c.earliest_deadline < wait_until { c.earliest_deadline } else { wait_until }
+    if out < now { now } else { out }
+}
+
+/// One connection step: expire due calls, flush/read one H2 event or short timeout, dispatch it,
+/// then expire any calls whose deadline passed during the wait. Never throws to the accept loop.
+pub fn ServerConnection.poll<H: ServerHandler>(
+    mut c: ServerConnection<H>,
+    wait_until: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.closed { return }
+    let now: u64 = std.sys.Clock.now()
+    if c.active_deadlines > 0 {
+        c.expire_due(now)
+    } else if c.early_pending > 0 {
+        c.cleanup_early_responses()
+    }
+    if c.conn_failed {
+        c.finish_conn_failure(wait_until)
+        return
+    }
+    if c.closed { return }
+    let planned: u64 = if c.active_deadlines > 0 {
+        server_poll_deadline<H>(mut c, wait_until, now)
+    } else {
+        wait_until
+    }
+    let deadline: u64 = if planned <= now { now + 1_000_000 } else { planned }
+    let outcome: Option<http.H2Poll> = try {
+        Option.Some(c.socket.poll_stream(deadline)?)
+    } catch {
+        http.H2Error { stream, code } => {
+            if stream != 0 {
+                c.on_reset(stream, code.to_u32())
+                if c.active_deadlines > 0 {
+                    let after_stream_error: u64 = std.sys.Clock.now()
+                    c.expire_due(after_stream_error)
+                } else if c.early_pending > 0 {
+                    c.cleanup_early_responses()
+                }
+                if c.conn_failed { c.finish_conn_failure(deadline) }
+                return
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+    let polled = match move outcome {
+        .None => {
+            c.disconnect()
+            return
+        },
+        .Some(value) => value,
+    }
+    match move polled {
+        .Event(event) => {
+            if c.active_deadlines > 0 {
+                let after_poll: u64 = std.sys.Clock.now()
+                c.expire_due(after_poll)
+            } else if c.early_pending > 0 {
+                c.cleanup_early_responses()
+            }
+            if c.conn_failed {
+                c.finish_conn_failure(deadline)
+                return
+            }
+            if c.closed { return }
+            c.handle_event(move event)
+            if c.conn_failed {
+                c.finish_conn_failure(deadline)
+                return
+            }
+        },
+        .Progress => (),
+        .Timeout => (),
+        .Eof => {
+            c.disconnect()
+            return
+        },
+    }
+    if c.active_deadlines > 0 {
+        let after: u64 = std.sys.Clock.now()
+        c.expire_due(after)
+    } else if c.early_pending > 0 {
+        c.cleanup_early_responses()
+    }
+    if c.conn_failed { c.finish_conn_failure(deadline) }
+}
+
+// Namespace-visible forwarders for sibling white-box tests (private inherent methods are file-scoped).
+priv fn server_retire_call<H: ServerHandler>(mut c: ServerConnection<H>, move call: ServerCall) { c.retire_call(call) }
+priv fn server_cleanup_early_responses<H: ServerHandler>(mut c: ServerConnection<H>) { c.cleanup_early_responses() }
+priv fn server_take_call<H: ServerHandler>(mut c: ServerConnection<H>, stream: u32) -> Option<ServerCall> { c.take_call(stream) }
+priv fn server_expire_due<H: ServerHandler>(mut c: ServerConnection<H>, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { c.expire_due(now) }
+priv fn server_disconnect<H: ServerHandler>(mut c: ServerConnection<H>) { c.disconnect() }
+priv fn server_on_reset<H: ServerHandler>(mut c: ServerConnection<H>, stream: u32, code: u32) { c.on_reset(stream, code) }
+priv fn server_on_data<H: ServerHandler>(mut c: ServerConnection<H>, stream: u32, bytes: Vec<u8>, end_stream: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { c.on_data(stream, bytes, end_stream) }

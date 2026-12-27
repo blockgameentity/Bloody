@@ -1,0 +1,657 @@
+/// Execution options (`ConductBuildOptions`), the native link a build's packages declare, and
+/// the emit, native and link faults as the one structured `Fault` a build reports.
+namespace blood.emit;
+
+/// Include the system message only for a recognized errno.
+pub fn io_errno_text(code: i32) -> str {
+    let e = std.os.Errno { code }
+    let why = if e.name() == "" { "" } else { " (${e.message()})" }
+    "I/O errno $code$why"
+}
+
+/// Name the failed operation and its operand, including both paths for a rename.
+pub fn io_fault_text(op: IoOp, code: i32, path: str) -> str {
+    let verb = match op {
+        .Mkdir => "mkdir"
+        .Open => "open"
+        .Read => "read"
+        .Write => "write"
+        .Close => "close"
+        .Replace => "replace"
+        .Rename => "rename"
+        .Remove => "remove"
+        .Verify => "verify"
+    }
+    "${io_errno_text(code)}: $verb $path"
+}
+
+/// Convert an \`EmitFault\` into a structured \`Fault\` for unified reporting.
+pub fn emit_fault_to_fault(err: EmitFault, fallback_item: str) -> blood.drive_core.Fault {
+    match err {
+        EmitFault.InvalidTarget { target } => blood.drive_core.build_fault_word(blood.drive_core.Stage.Lower, fallback_item, "invalid target $target", blood.Code.Emit)
+        EmitFault.Unsupported { item, gap } => blood.drive_core.Fault.unsupported(blood.drive_core.Stage.Lower, item, gap)
+        EmitFault.Malformed { item, at } => blood.drive_core.Fault.malformed(blood.drive_core.Stage.Lower, item, at)
+        EmitFault.BodyGap { item, reason } => blood.drive_core.build_fault_word(blood.drive_core.Stage.Lower, item, reason, blood.Code.Emit)
+        EmitFault.DuplicateUnit { name } => blood.drive_core.build_fault_word(blood.drive_core.Stage.Lower, name, "duplicate unit", blood.Code.Emit)
+        EmitFault.SharedSymbolConflict { unit, reason } => blood.drive_core.build_fault_word(blood.drive_core.Stage.Lower, unit, reason, blood.Code.Emit)
+        EmitFault.ReuseConflict { unit, .. } => blood.drive_core.build_fault_word(blood.drive_core.Stage.Lower, unit, "reuse conflict", blood.Code.Emit)
+        EmitFault.StoreIo { path, code } => blood.drive_core.build_fault_word(blood.drive_core.Stage.Load, path, "store ${io_errno_text(code)}", blood.Code.StoreError)
+        EmitFault.StoreCorrupt { what, at } => blood.drive_core.Fault.malformed(blood.drive_core.Stage.Load, what, at)
+        EmitFault.CcSpawn { at, path, target, host_arch } => {
+            let text = "could not start $path"
+            let word = match blood.drive_core.spawn_failure_hint(at, text, std.os.target(), target, host_arch) {
+                .Some(hint) => "$text; $hint"
+                .None => text
+            }
+            blood.drive_core.build_fault_word(blood.drive_core.Stage.Lower, at, word, blood.Code.Emit)
+        }
+        EmitFault.CcFailed { at, exit, stderr } => blood.drive_core.build_fault_word(blood.drive_core.Stage.Lower, at, "cc exit $exit: $stderr", blood.Code.Emit)
+        EmitFault.Io { op, code, path } => blood.drive_core.build_fault_word(blood.drive_core.Stage.Lower, fallback_item, io_fault_text(op, code, path), blood.Code.Emit)
+    }
+}
+
+/// Convert a `NativeFault`, from compiling a package's C or Objective-C, into a structured `Fault`.
+pub fn native_fault_to_fault(err: NativeFault) -> blood.drive_core.Fault {
+    match err {
+        NativeFault.Spawn { at, path } => blood.drive_core.build_fault_word(blood.drive_core.Stage.Lower, at, "could not start $path", blood.Code.Emit)
+        NativeFault.Cc { at, exit, stderr } => blood.drive_core.build_fault_word(blood.drive_core.Stage.Lower, at, "cc exit $exit: $stderr", blood.Code.Emit)
+        NativeFault.Io { op, code, path } => blood.drive_core.build_fault_word(blood.drive_core.Stage.Lower, "native objects", io_fault_text(op, code, path), blood.Code.Emit)
+    }
+}
+
+/// A package's native source or object that could not be read, as a structured `Fault`.
+pub fn native_io_fault(item: str, why: str, code: blood.Code) -> blood.drive_core.Fault { blood.drive_core.build_fault_word(blood.drive_core.Stage.Lower, item, why, code) }
+
+/// Project a resolved manifest `LinkSpec` into the emitter's `NativeLinkSpec`.
+pub fn native_link_from_spec(move l: blood.drive_core.LinkSpec) -> NativeLinkSpec {
+    NativeLinkSpec {
+        inputs: blood.drive_core.LinkInputs { libs: l.libs, lib_dirs: l.lib_dirs, frameworks: l.frameworks, ld_flags: l.ld_flags, win_res: l.win_res }
+        c_sources: l.c_sources
+        include_dirs: l.include_dirs
+        c_flags: l.c_flags
+        units: l.units
+    }
+}
+
+priv fn wasm_strip_root(path: str, clean_root: str) -> Option<str> {
+    if clean_root == "" || clean_root == "." {
+        if path.starts_with("./") { return Option.Some(path[2u64..path.len].clone()) }
+        if path.starts_with("/") { return Option.None }
+        return Option.Some(path.clone())
+    }
+    let prefix = "$clean_root/"
+    if path.starts_with(prefix) { Option.Some(path[prefix.len..path.len].clone()) } else { Option.None }
+}
+
+priv enum WasmPkgDir { Found(str), Missing, IoError }
+
+priv enum WasmManifestProbe { Found, Missing, IoError }
+
+priv fn wasm_pkg_dir_of(mut disk: blood.drive_core.Disk, clean_root: str, start: str, mut cache: Map<str, WasmPkgDir>) -> WasmPkgDir {
+    if cache.get_cloned(start) is .Some(hit) { return hit }
+    let cur: str = start.clone()
+    let found: WasmPkgDir = loop {
+        let probe: str = if clean_root == "" || clean_root == "." {
+            if cur == "" { "package.blood" } else { "$cur/package.blood" }
+        } else {
+            if cur == "" { "$clean_root/package.blood" } else { "$clean_root/$cur/package.blood" }
+        }
+        let step: WasmManifestProbe = try {
+            let _ = blood.drive_core.disk_size(mut disk, probe)?
+            .Found
+        } catch {
+            NotFound { .. } => .Missing
+            blood.drive_core.IoFailed { .. } => .IoError
+        }
+        match step {
+            .Found => break .Found(move cur)
+            .Missing => {}
+            .IoError => return .IoError
+        }
+        if cur == "" { break .Missing }
+        let next = blood.drive_core.path_parent_dir(cur)
+        if next == cur { break .Missing }
+        cur = next
+    }
+    cache.insert(start.clone(), found.clone())
+    found
+}
+
+/// Match both reached source directories and checkout-prefixed C paths to the nearest
+/// manifest. A package's Blood sources and its C sources need not share a subtree.
+/// When only a subset of `c_sources` is kept, `units` are filtered to those kept sources and
+/// units left without sources are dropped. If manifest probing hits an I/O error other than
+/// `NotFound`, `spec` is returned unfiltered.
+pub fn wasm_filter_sources(mut disk: blood.drive_core.Disk, root: str, reached: Set<str>, move spec: NativeLinkSpec) -> NativeLinkSpec needs { std.os.Libc } {
+    let trimmed = if root.len() > 1 && root.ends_with("/") { root[0..root.len() - 1].clone() } else { root.clone() }
+    let clean_root = blood.drive_core.pkg_root_above(mut disk, trimmed.clone()) ?? trimmed
+    let dir_cache = Map.new<str, WasmPkgDir>()
+    let reached_dirs = Set.new<str>()
+    for dir in reached.items_view() {
+        match wasm_pkg_dir_of(mut disk, clean_root, dir, mut dir_cache) {
+            .Found(pd) => { let _ = reached_dirs.insert(pd) }
+            .Missing => {}
+            .IoError => return spec
+        }
+    }
+    let kept: Vec<str> = []
+    for src in spec.c_sources {
+        let keep: bool = match wasm_strip_root(src, clean_root) {
+            .Some(rel) => match wasm_pkg_dir_of(mut disk, clean_root, blood.drive_core.path_parent_dir(rel), mut dir_cache) {
+                .Found(pd) => reached_dirs.contains(pd)
+                .Missing => true
+                .IoError => return spec
+            }
+            .None => true
+        }
+        if keep { kept.push(src.clone()) }
+    }
+    if kept.len() == spec.c_sources.len() { return spec }
+    if kept.len() == 0u64 { return NativeLinkSpec { inputs: move spec.inputs } }
+    if spec.units.len() == 0u64 {
+        return NativeLinkSpec {
+            inputs: move spec.inputs,
+            c_sources: kept,
+            include_dirs: move spec.include_dirs,
+            c_flags: move spec.c_flags,
+            units: [],
+        }
+    }
+    let kept_set = Set.with_capacity<str>(kept.len())
+    for src in kept { let _ = kept_set.insert(src.clone()) }
+    let units: Vec<blood.drive_core.NativeUnitGroup> = Vec.with_capacity(spec.units.len())
+    for u in move spec.units {
+        let sources: Vec<str> = []
+        for s in move u.sources {
+            if kept_set.contains(s) { sources.push(s) }
+        }
+        if sources.len() > 0u64 {
+            units.push(blood.drive_core.NativeUnitGroup {
+                pkg: move u.pkg,
+                sources,
+                include_dirs: move u.include_dirs,
+                c_flags: move u.c_flags,
+                name: move u.name,
+                root: move u.root,
+                is_external: u.is_external,
+            })
+        }
+    }
+    NativeLinkSpec {
+        inputs: move spec.inputs,
+        c_sources: kept,
+        include_dirs: move spec.include_dirs,
+        c_flags: move spec.c_flags,
+        units,
+    }
+}
+
+/// Convert a \`LinkFault\` into a structured \`Fault\` for unified reporting.
+pub fn link_fault_to_fault(err: blood.drive_core.LinkFault) -> blood.drive_core.Fault {
+    match err {
+        blood.drive_core.LinkFault.Spawn { at, path } => blood.drive_core.build_fault_word(blood.drive_core.Stage.Lower, at, "could not start $path", blood.Code.Emit)
+        blood.drive_core.LinkFault.Cc { at, exit, stderr } => blood.drive_core.build_fault_word(blood.drive_core.Stage.Lower, at, "link exit $exit: $stderr", blood.Code.Emit)
+    }
+}
+
+/// Link one native test and convert every package-link failure to its structured test fault.
+/// `host_cache_access` defaults to `.ReadOnly`; callers sharing a pruned `host_cache` must hold
+/// the shared `objs/` reader lease across compile, link, and `dsymutil`.
+pub fn link_native_test_package(
+    plan: blood.drive_core.LinkPlan, spec: NativeLinkSpec, objs_dir: str, cc_path: str,
+    cc: CcIdentity, mut disk: blood.drive_core.Disk, test_name: str,
+    host_cache: Option<str> = .None, host_cache_access: HostCacheAccess = .ReadOnly,
+) -> (blood.drive_core.LinkReceipt, u64) needs { std.os.Libc } fails { blood.drive_core.Fault } {
+    let (receipt, spawned, _) = link_test_package_with_mode(
+        plan, spec, objs_dir, cc_path, cc, mut disk, test_name, .Skip,
+        host_cache, host_cache_access,
+    )?
+    (receipt, spawned)
+}
+
+/// Execution options for `conduct_build_program`.
+pub struct ConductBuildOptions {
+    symbols: bool = false
+    kind: blood.drive_core.LinkKind = blood.drive_core.LinkKind.Executable
+    state_abi: Option<compiler.StateAbiHash> = Option.None
+    target: str = ""
+    cc_path: str = "cc"
+    objs_dir: str = ""
+    jobs: u64 = 8
+    /// Host `.o` cache the build may reuse/publish; the CLI resolves it from `BLOOD_OBJ_CACHE`.
+    host_cache: Option<str> = Option<str>.None
+    /// Whether this build may publish into `host_cache` or `BLOOD_DEV_PROVISION`.
+    host_cache_access: HostCacheAccess = HostCacheAccess.ReadWrite
+    /// The native code and libraries the entry's packages declare, linked through `link_package`.
+    link: NativeLinkSpec = NativeLinkSpec {}
+    /// Validated package declarations, including those sliced out of a test.
+    test_link_context: blood.Hash = blood.zero_hash()
+    /// Checkout root used to map package `c_sources` back to owning packages on wasm32 builds.
+    root: str = ""
+    locate: compiler.LocateMode = compiler.LocateMode.Off
+    branch: str = ""
+    /// The absolute directory the build's source paths are relative to (`build_comp_dir`), which a
+    /// `--symbols` build names as every compile unit's `DW_AT_comp_dir`; "" without `--symbols`.
+    comp_dir: str = ""
+    /// Optional C11 `.h` output path for `--cdylib` and `--staticlib` builds.
+    emit_header: Option<str> = Option<str>.None
+    /// The closed `@export` C symbol names a `--cdylib` link allowlists; empty falls back.
+    export_symbols: Vec<str> = []
+    /// `--rt-prefix` for a `--cdylib` / `--staticlib` link and its header; "" keeps `blood_*`.
+    rt_prefix: str = ""
+    /// An explicit direct-backend choice for this build. K2 selected tests set their own
+    /// Auto resolution here; every legacy caller leaves it unset and reads the environment.
+    dev_backend: Option<DevBackend> = Option<DevBackend>.None
+    /// Refuse LLVM fallback on direct dev builds (mirrors `BLOOD_DEV_STRICT=1` / `--no-fallback`).
+    strict: bool = false
+    /// Active sanitizer for IR/C compilation, linking, and cache isolation.
+    sanitizer: compiler.Sanitizer = compiler.Sanitizer.None
+    /// Optional verified Layer 1 development runtime directory (bundled `std-store` or private cache).
+    std_dev_runtime: Option<blood.dev.Layer1Ref> = Option<blood.dev.Layer1Ref>.None
+}
+
+priv fn cdylib_norm_rel(path: str) -> str {
+    let cur = path.clone()
+    while cur.starts_with("./") { cur = cur[2u64..cur.len].clone() }
+    while cur.len > 1u64 && cur.ends_with("/") { cur = cur[0u64..(cur.len - 1u64)].clone() }
+    if cur == "." { "" } else { cur }
+}
+
+pub fn cdylib_is_test_file(path: str) -> bool {
+    blood.drive_core.is_test_file_path(cdylib_norm_rel(path), .IncludeFixtures)
+}
+
+priv fn cd_purpose_digest(purpose: blood.drive_core.EmitPurpose) -> blood.Hash {
+    let b: u8 = match purpose { blood.drive_core.EmitPurpose.Release => 1u8, blood.drive_core.EmitPurpose.Test => 2u8, blood.drive_core.EmitPurpose.Dev => 3u8 }
+    let bs: Vec<u8> = [b]
+    blood.digest("b2.drive.purpose.v2", bs.view_of())
+}
+
+/// What a unit's source coordinates name: trap sites start at the item's first (doc) line,
+/// while `Lines { dir }` asks for its own first line under compile directory `dir` for DWARF.
+@derive(Eq, bind.Pack)
+pub enum SourceRequest {
+    Traps
+    Lines { dir: str },
+}
+
+/// The base line a unit's source names under `request`: trap sites keep the item's doc start;
+/// line tables move past the item's doc comment to its own first line.
+pub fn source_line(request: SourceRequest, base_line: u32, body: [u8], docs_len: u32) -> u32 {
+    match request {
+        SourceRequest.Traps => base_line,
+        SourceRequest.Lines { .. } => emit_item_line(body, docs_len, base_line.to_u64()).to_u32(),
+    }
+}
+
+/// The absolute directory a `--symbols` build's source paths are relative to: the checkout
+/// `root` with links followed, or the working directory for a build with no checkout on disk.
+/// It is never empty: Apple's `ld` writes a debug map entry (`N_OSO`) only for a compile unit that
+/// states a `DW_AT_comp_dir`, so a unit without one would link with no line table at all.
+pub fn build_comp_dir(root: str) -> str needs { std.os.Libc } {
+    let at: str = if root == "" { "." } else { root.clone() }
+    try { provide { std.sys.SystemFs } { std.sys.Fs.resolve(at)? } } catch { std.sys.IoError { .. } => at }
+}
+
+/// Whether a `--symbols` build for `target` writes DWARF line tables: every Mach-O and ELF image.
+/// A PE image carries CodeView in a `.pdb` and a WebAssembly module its own name section, neither
+/// of which this emitter writes, so both keep their located trap sites and symbol names only.
+pub fn build_line_tables_target(target: str) -> bool {
+    match (try blood.drive_core.Target.parse_or_host(target)).ok() {
+        Option.Some(t) => t.is_elf() || t.is_apple()
+        Option.None => false
+    }
+}
+
+/// The `DW_AT_comp_dir` for units served from a sealed `std-store`, which has no `std/` source
+/// checkout under the user's project root. ELF omits `DW_AT_comp_dir` (`""`) so standalone
+/// `std` compile units emit canonical `std/...` paths instead of `<user-project-root>/std/...`;
+/// Apple Mach-O uses `"."` so Apple's `ld` still writes an `N_OSO` debug map entry and
+/// `dsymutil`/`atos` preserve `std` line tables.
+pub fn sealed_std_comp_dir(target: str) -> str {
+    match (try blood.drive_core.Target.parse_or_host(target)).ok() {
+        .Some(t) if t.is_apple() => "."
+        _ => ""
+    }
+}
+
+/// Rewrites `request` for a unit served from a sealed `std-store`: trap requests stay `.Traps`,
+/// while line-table requests replace the user project's `comp_dir` with [[sealed_std_comp_dir]]
+/// for standalone sealed `std` compile units (DWARF v4 inline paths inside a user compile unit
+/// may still resolve against the caller's `DW_AT_comp_dir` outside Blood's profiler).
+pub fn sealed_std_source_request(request: SourceRequest, target: str) -> SourceRequest {
+    match request {
+        .Traps => .Traps,
+        .Lines { .. } => .Lines { dir: sealed_std_comp_dir(target) },
+    }
+}
+
+/// Convert `SourceMap.expr_spans` to 1-based `(line, col)` in O(body + exprs log lines).
+pub fn emit_sourcemap_expr_locs(body: [u8], smap: blood.ingest.SourceMap, base_line: u64, base_col: u64) -> Vec<compiler.SourceLineCol> {
+    if smap.expr_spans.len() == 0 { return [] }
+    let starts: Vec<u64> = [0u64]
+    for i in 0..body.len { if body[i] == 10u8 { starts.push(i + 1u64) } }
+    let out: Vec<compiler.SourceLineCol> = Vec.with_capacity(smap.expr_spans.len())
+    for es in smap.expr_spans {
+        if es.len == 0u32 { out.push(compiler.SourceLineCol { line: 0u32, col: 0u32 }); continue }
+        let off: u64 = if es.rel_lo.to_u64() > body.len { body.len } else { es.rel_lo.to_u64() }
+        let lo: u64 = 0u64; let hi: u64 = starts.len()
+        while lo + 1u64 < hi { let mid = lo + (hi - lo) / 2u64; if starts[mid] <= off { lo = mid } else { hi = mid } }
+        let rc: u64 = off - starts[lo] + 1u64
+        if off > starts[lo] && off < body.len && body[off - 1u64] == 13u8 && body[off] == 10u8 { rc = rc - 1u64 }
+        out.push(compiler.SourceLineCol { line: (base_line + lo).to_u32(), col: (if lo == 0u64 { base_col + (rc - 1u64) } else { rc }).to_u32() })
+    }
+    out
+}
+
+/// The 1-based line an item itself starts on: `body` opens at `base_line` with the item's
+/// `docs_len` bytes of doc comments, so the item sits one line further for each line of docs.
+pub fn emit_item_line(body: [u8], docs_len: u32, base_line: u64) -> u64 {
+    let end: u64 = if docs_len.to_u64() > body.len { body.len } else { docs_len.to_u64() }
+    let line = base_line
+    for i in 0..end { if body[i] == 10u8 { line = line + 1u64 } }
+    line
+}
+
+priv const EMIT_SHARD_SOURCE_DOMAIN: str = "b2.shard.sources.v1"
+priv const EMIT_SHARD_SOURCE_CV: [u32; 8] = std.hash.derive_key_cv_short(EMIT_SHARD_SOURCE_DOMAIN)
+priv const EMIT_SHARD_STREAM_FLUSH: u64 = 4096u64
+
+@inline
+priv fn emit_stream_flush(mut buf: Vec<u8>, mut hasher: std.hash.Blake3) {
+    if buf.len() >= EMIT_SHARD_STREAM_FLUSH {
+        hasher.update(buf.view_of())
+        buf.clear()
+    }
+}
+
+/// Pack `fu`'s `Option<compiler.UnitSource>` using `bind.Pack`'s `0u8` / `1u8` tag layout without
+/// cloning. When `has_sources` is true, borrows directly from `sources` (matching an eager
+/// `fu.source = sources.lookup(fu.source_base ?? fu.id)` pass); otherwise packs `fu.source` as already attached.
+@inline
+priv fn emit_pack_unit_source(
+    fu: DirectFnUnit,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    has_sources: bool,
+    mut buf: Vec<u8>,
+) {
+    if has_sources {
+        match sources.get_view(fu.source_base ?? fu.id) {
+            Option.Some(src) => {
+                buf.push(1u8)
+                bind.Pack.pack(src, mut buf.items)
+            }
+            Option.None => buf.push(0u8)
+        }
+    } else {
+        bind.Pack.pack(fu.source, mut buf.items)
+    }
+}
+
+priv fn emit_attach_leaf_pool_all(mut rlp: ReleaseLeafPlan, sources: Map<blood.link.UnitId, compiler.UnitSource>) {
+    for k in 0u64..rlp.leaf_pool.len() {
+        if rlp.leaf_pool[k].source is Option.None {
+            rlp.leaf_pool[k].source = sources.lookup(rlp.leaf_pool[k].source_base ?? rlp.leaf_pool[k].id)
+        }
+    }
+}
+
+/// Populate `source` on every remaining unattached unit in `inp.fn_units` and
+/// `release_leaves.leaf_pool` before a cold or bypassed emit. Callers passing a non-empty
+/// `sources` map start with `source == Option.None` on every unit so entries already attached
+/// during a partial attempt are reused without re-cloning.
+priv fn emit_attach_all_sources(
+    mut inp: DirectEmitInput,
+    mut release_leaves: Option<ReleaseLeafPlan>,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+) {
+    if sources.len() == 0u64 { return }
+    inp.fn_units.for_each_mut(|_node: blood.query.CloseNode, mut fu: DirectFnUnit| -> () {
+        if fu.source is Option.None { fu.source = sources.lookup(fu.source_base ?? fu.id) }
+    })
+    let taken = std.mem.replace<Option<ReleaseLeafPlan>>(mut release_leaves, Option.None)
+    if taken is Option.Some(rlp) {
+        emit_attach_leaf_pool_all(mut rlp, sources)
+        release_leaves = Option.Some(move rlp)
+    }
+}
+
+/// Stream-hash `sp`'s `spec_digest` with its member and release-leaf names and sources
+/// (`b2.shard.sources.v1`) into the reused scratch `buf` and `hasher`. Leaves non-`FnShard` and
+/// empty `FnShard` digests untouched. Fails if a non-empty `FnShard` names a member missing from
+/// `fn_units` or a release-leaf index outside `leaf_pool`.
+priv fn emit_fold_shard_source_digest(
+    sp: ShardSpec,
+    fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
+    rl: Option<ReleaseLeafPlan>,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    has_sources: bool,
+    mut buf: Vec<u8>,
+    mut hasher: std.hash.Blake3,
+) -> blood.Hash fails { EmitFault } {
+    let ShardKind.FnShard { bucket } = sp.kind else { return sp.spec_digest }
+    if sp.members.len() == 0u64 { return sp.spec_digest }
+    buf.clear()
+    hasher.reset()
+    bind.Pack.pack(sp.spec_digest, mut buf.items)
+    for m in sp.members {
+        let Option.Some(fu) = fn_units.get_view(m) else {
+            fail EmitFault.BodyGap { item: "shard_${bucket.label()}", reason: "no fn unit for member" }
+        }
+        bind.Pack.pack(fu.fname, mut buf.items)
+        emit_pack_unit_source(fu, sources, has_sources, mut buf)
+        emit_stream_flush(mut buf, mut hasher)
+    }
+    if rl is Option.Some(rlp) {
+        if rlp.leaf_idxs_by_bucket.get_view(bucket) is Option.Some(idxs) {
+            for ii in 0u64..idxs.len() {
+                let k = idxs[ii].to_u64()
+                if k >= rlp.leaf_pool.len() { fail EmitFault.Malformed { item: "emit_direct", at: k } }
+                let lfu = rlp.leaf_pool[k]
+                bind.Pack.pack(lfu.fname, mut buf.items)
+                emit_pack_unit_source(lfu, sources, has_sources, mut buf)
+                emit_stream_flush(mut buf, mut hasher)
+            }
+        }
+    }
+    if buf.len() > 0u64 { hasher.update(buf.view_of()) }
+    blood.hash_from_bytes(hasher.finish())
+}
+
+priv fn emit_fold_shard_source_digests_range(
+    shards: Vec<ShardSpec>,
+    span: ChunkSpan,
+    fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
+    rl: Option<ReleaseLeafPlan>,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    has_sources: bool,
+) -> Vec<blood.Hash> fails { EmitFault } {
+    let out: Vec<blood.Hash> = Vec.with_capacity(span.end.to_u64() - span.start.to_u64())
+    let buf: Vec<u8> = Vec.with_capacity_u8(EMIT_SHARD_STREAM_FLUSH + 256u64)
+    let hasher = std.hash.Blake3.derive_key_from_cv(EMIT_SHARD_SOURCE_CV)
+    for k in span.start.to_u64()..span.end.to_u64() {
+        out.push(emit_fold_shard_source_digest(shards[k], fn_units, rl, sources, has_sources, mut buf, mut hasher)?)
+    }
+    out
+}
+
+/// Update every shard's `spec_digest` in place via [[emit_fold_shard_source_digest]] without
+/// cloning `ShardSpec.members` or `UnitSource` entries. Runs member-weighted spans across
+/// `PoolTasks` from two shards and two workers, committing all digests only after every span
+/// succeeds (preserving `shards` unchanged on failure, lowest-index span fault first).
+priv fn emit_fold_shard_sources(
+    mut shards: Vec<ShardSpec>,
+    fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
+    rl: Option<ReleaseLeafPlan>,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    workers: u64,
+) fails { EmitFault } {
+    let n = shards.len()
+    if n == 0u64 { return }
+    let has_sources = sources.len() > 0u64
+    let w_n: u64 = if workers > CHUNK_JOBS_MAX { CHUNK_JOBS_MAX } else { workers }
+    if n == 1u64 || w_n <= 1u64 {
+        let digests = emit_fold_shard_source_digests_range(shards, ChunkSpan { worker: 0u32, start: 0u32, end: n.to_u32() }, fn_units, rl, sources, has_sources)?
+        for k in 0u64..n { shards[k].spec_digest = digests[k] }
+        return
+    }
+    let weights: Vec<u64> = Vec.with_capacity(n)
+    for sp in shards { weights.push(sp.members.len() + 1u64) }
+    let spans = balance_spans(weights, w_n)
+    let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Result<Vec<blood.Hash>, EmitFault> {
+            try { .Ok(emit_fold_shard_source_digests_range(shards, span, fn_units, rl, sources, has_sources)?) } catch { f => .Err(f) }
+        })
+    }
+    let digests: Vec<blood.Hash> = Vec.with_capacity(n)
+    for part in move parts {
+        match move part {
+            Result.Ok(items) => { for d in items { digests.push(d) } }
+            Result.Err(err) => fail err
+        }
+    }
+    for k in 0u64..n { shards[k].spec_digest = digests[k] }
+}
+
+/// Set each unit's source in place: no key snapshot, and `fn_units` keeps its `prog.units` entry
+/// order (a remove-and-reinsert pass would swap entries around). The planner builds every unit
+/// without a source, so an empty `sources` has nothing to set.
+priv fn emit_attach_fn_sources(mut inp: DirectEmitInput, sources: Map<blood.link.UnitId, compiler.UnitSource>) {
+    if sources.len() == 0u64 { return }
+    inp.fn_units.for_each_mut(|_node: blood.query.CloseNode, mut fu: DirectFnUnit| -> () {
+        fu.source = sources.lookup(fu.source_base ?? fu.id)
+    })
+}
+
+/// K2's emit helper with canonical nominal labels for `t_<Label>_<32hex>` type-glue symbols and
+/// `sanitizer`: isolates `UnitEmitterId`, bypasses in-process `libLLVM` to Clang when enabled,
+/// threads `sanitizer` into shard emission and cache keys, and delegates to
+/// `emit_with_sources_for_build`.
+pub fn emit_with_sources_sanitized(
+    move prog: blood.query.ClosedBundle, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind,
+    cc_path: str, objs_dir: str, receipts: ObjectReceipts, emitter: compiler.UnitEmitterId,
+    host_cache: Option<str>, host_cache_access: HostCacheAccess, sources: Map<blood.link.UnitId, compiler.UnitSource>, locate: compiler.LocateMode,
+    cold_oracle: bool, nominal_labels: Map<blood.link.LayoutId, str>, sanitizer: compiler.Sanitizer
+) -> (DirectEmitResult, CcIdentity) needs { std.os.Libc } fails { EmitFault } {
+    emit_with_sources_for_build(move prog, purpose, kind, cc_path, objs_dir, receipts, emitter, host_cache, host_cache_access, sources, locate, cold_oracle, nominal_labels, sanitizer, blood.drive_core.BuildKnobs {}, Option<str>.None)?
+}
+
+/// `emit_with_sources_sanitized` with explicit `blood build` `--lto`, `--pgo`, and `--opt` overrides.
+pub fn emit_with_sources_for_build(
+    move prog: blood.query.ClosedBundle, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind,
+    cc_path: str, objs_dir: str, receipts: ObjectReceipts, emitter: compiler.UnitEmitterId,
+    host_cache: Option<str>, host_cache_access: HostCacheAccess, sources: Map<blood.link.UnitId, compiler.UnitSource>, locate: compiler.LocateMode,
+    cold_oracle: bool, nominal_labels: Map<blood.link.LayoutId, str>, sanitizer: compiler.Sanitizer, knobs: blood.drive_core.BuildKnobs,
+    move backing_objs: Option<str>
+) -> (DirectEmitResult, CcIdentity) needs { std.os.Libc } fails { EmitFault } {
+    emit_with_sources_for_build_archived(move prog, purpose, kind, cc_path, objs_dir, receipts, emitter, host_cache, host_cache_access, sources, locate, cold_oracle, nominal_labels, [], sanitizer, knobs, move backing_objs, Option<StdArchiveRef>.None)?
+}
+
+/// `emit_with_sources_for_build` with an optional precompiled `std` static archive root and
+/// `row_key`. When `std_archive` verifies and matches at least one unblocked `std` unit, matching
+/// units are dropped from `plan.shards` / `inp.fn_units` (retained read-only in
+/// `inp.foreign_leaf_units` for release-leaf mirroring and `GlobalBufFacts`) and the archive path
+/// is returned on `DirectEmitResult.std_archive`. `stage_roots_emit()` in
+/// `compiler/emit/stage_cone.blood` binds `blood.emit.emit_with_sources_for_build_archived` as an
+/// emit stage root.
+pub fn emit_with_sources_for_build_archived(
+    move prog: blood.query.ClosedBundle, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind,
+    cc_path: str, objs_dir: str, receipts: ObjectReceipts, emitter: compiler.UnitEmitterId,
+    host_cache: Option<str>, host_cache_access: HostCacheAccess, sources: Map<blood.link.UnitId, compiler.UnitSource>, locate: compiler.LocateMode,
+    cold_oracle: bool, nominal_labels: Map<blood.link.LayoutId, str>, move debug_labels: Vec<(blood.link.LayoutId, str)>, sanitizer: compiler.Sanitizer, knobs: blood.drive_core.BuildKnobs,
+    move backing_objs: Option<str>, move std_archive: Option<StdArchiveRef>
+) -> (DirectEmitResult, CcIdentity) needs { std.os.Libc } fails { EmitFault } {
+    let t_probe = std.rt.monotonic_ns()
+    let const_trap_none = prog.const_trap is blood.query.ConstTrap.None
+    let cc = cc_identity_from_digest(emit_cc_digest_for_build(cc_path, prog.target, purpose, kind, sanitizer, knobs)?)
+    let eff_emitter = compiler.unit_emitter_id_sanitizer(emitter, sanitizer)
+    let objs_fd: std.os.DirFd = emit_ensure_real_dir(objs_dir)?
+    defer std.os.DirFd.close_quiet(move objs_fd)
+    let t_scan = std.rt.monotonic_ns()
+    let (plan, inp, scan) = emit_build_direct_input_scanned_labeled_for(move prog, purpose, cc_path, cc.clone(), objs_dir, eff_emitter, emit_width(), host_cache, !emit_receipt_oracle(cold_oracle), nominal_labels, !(host_cache_access is HostCacheAccess.ReadOnly), locate is compiler.LocateMode.Strip)?
+    let t_plan_end = std.rt.monotonic_ns()
+    inp.host_cache_access = host_cache_access
+    if !debug_labels.is_empty() {
+        // A rename can preserve the canonical glue label and the layout.
+        // Include the differing source names in symbol-bearing object keys.
+        let names = blood.digest("b2.shard.debug-labels.v1", blood_core.packed(debug_labels).view_of())
+        for shard in mut plan.shards {
+            if shard.kind is .FnShard {
+                shard.spec_digest = blood.digest("b2.shard.debug-labels.v1", blood_core.packed((shard.spec_digest, names)).view_of())
+            }
+        }
+        inp.table.debug_labels = move debug_labels
+    }
+    inp.backing_objs = move backing_objs
+    inp.cold_oracle = cold_oracle
+    inp.locate = locate
+    inp.sanitizer = sanitizer
+    let std_archive_path: Option<str> = match std_archive {
+        Option.Some(aref) => if cc.trust is .Verified { std_archive_try_apply_with_sources(mut plan, mut inp, aref, purpose, kind, const_trap_none, cc, sources) } else { Option<str>.None }
+        Option.None => Option<str>.None
+    }
+    if purpose is blood.drive_core.EmitPurpose.Release {
+        inp.leaf_plan = Option.Some { value: emit_direct_plan_release_leaves_cached(plan, mut inp)? }
+    }
+    inp.foreign_leaf_units = []
+    emit_fold_shard_sources(mut plan.shards, inp.fn_units, inp.leaf_plan, sources, inp.workers)?
+    let t_leaves_end = std.rt.monotonic_ns()
+    let res = emit_closed_shards_in_place(move plan, mut inp, receipts, sources)?
+    res.std_archive = std_archive_path
+    res.breakdown.probe_ns += blood.drive_core.profile_since_ns(t_probe, t_scan)
+    res.breakdown.scan_ns += scan.ns
+    res.breakdown.scan_hits += scan.hits
+    res.breakdown.scan_misses += scan.misses
+    res.breakdown.plan_ns += blood.drive_core.profile_since_ns(scan.ns, blood.drive_core.profile_since_ns(t_scan, t_plan_end))
+    res.breakdown.leaves_ns += blood.drive_core.profile_since_ns(t_plan_end, t_leaves_end)
+    emit_trace_breakdown(res, t_probe)
+    (res, cc)
+}
+
+/// Emit a K2 closed program at `-O3` release with canonical nominal labels for
+/// `t_<Label>_<32hex>` type-glue symbols. With `remarks` it compiles under the clang remarks
+/// identity and writes optimization records beside each object, bypassing receipts. `locate`
+/// selects DWARF line-table emission (`Off` tag `0`, `Lines` tag `1`, `Full` tag `2`, or
+/// `Profile` tag `3`, which isolates `UnitEmitterId` and bypasses receipts).
+pub fn emit_receipt_profiled_labeled(
+    move prog: blood.query.ClosedBundle, cc_path: str, objs_dir: str, receipts: ObjectReceipts,
+    emitter: compiler.UnitEmitterId, sources: Map<blood.link.UnitId, compiler.UnitSource>, remarks: bool,
+    locate: compiler.LocateMode, nominal_labels: Map<blood.link.LayoutId, str>
+) -> ProfiledEmit needs { std.os.Libc } fails { EmitFault } {
+    let purpose = blood.drive_core.EmitPurpose.Release
+    let profiling = locate is compiler.LocateMode.Profile
+    let eff_emitter = if profiling { compiler.unit_emitter_id_profile(emitter) } else { emitter }
+    let cc = if remarks || profiling {
+        emit_cc_profile_identity(cc_identity_from_digest(emit_cc_digest_clang(cc_path, prog.target, purpose)?))
+    } else { cc_identity_from_digest(emit_cc_digest(cc_path, prog.target, purpose)?) }
+    let (plan, inp, _, fn_rows) = emit_build_direct_input_labeled(move prog, purpose, cc_path, cc.clone(), objs_dir, eff_emitter, emit_width(), Option<str>.None, nominal_labels)?
+    emit_attach_fn_sources(mut inp, sources)
+    inp.remarks = remarks
+    let objs_fd: std.os.DirFd = emit_ensure_real_dir(objs_dir)?
+    defer std.os.DirFd.close_quiet(move objs_fd)
+    inp.locate = locate
+    inp.leaf_plan = Option.Some { value: emit_direct_plan_release_leaves_cached(plan, mut inp)? }
+    let empty_sources = Map.new<blood.link.UnitId, compiler.UnitSource>()
+    emit_fold_shard_sources(mut plan.shards, inp.fn_units, inp.leaf_plan, empty_sources, inp.workers)?
+    let rt_by_name: Vec<(str, blood.link.UnitId)> = [(e.name.clone(), e.id) for e in inp.table.rt_by_name]
+    // Route through the fixed public stage root `emit_closed_shards` so release compiler builds
+    // keep `stage_roots_emit()` populated while `emit_with_sources_for_build_archived` skips clones.
+    let result = emit_closed_shards(plan, mut inp, receipts)?
+    ProfiledEmit { result, cc, fn_rows, rt_by_name }
+}
+
+/// The `BLOOD_TEST_PROFILE=1` phase line for one K2 emit: its breakdown and miss causes on stderr,
+/// for a driver that does not fold `DirectEmitResult.breakdown` into its profile.
+priv fn emit_trace_breakdown(res: DirectEmitResult, started: u64) needs { std.os.Libc } {
+    let e = res.breakdown
+    blood.drive_core.test_phase_trace("emit_receipt hits=${res.hits} misses=${res.misses} compiled=${res.compiled} cc_ms=${blood.drive_core.profile_ms(res.cc_ns)} ${blood.drive_core.emit_profile_line(e)}", started)
+}
+
+/// One `blood profile` emission and what its scan attributes findings with: each function row's
+/// shard and memo, and the runtime helpers by name.
+pub struct ProfiledEmit {
+    result: DirectEmitResult
+    cc: CcIdentity
+    fn_rows: Vec<CachedFnRow>
+    rt_by_name: Vec<(str, blood.link.UnitId)>
+}

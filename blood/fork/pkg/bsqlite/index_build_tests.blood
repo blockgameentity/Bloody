@@ -1,0 +1,1197 @@
+/// Differential and edge-case tests for in-memory index builds, page-level
+/// index clearing, and multi-term / REAL `compare_split`.
+namespace bsqlite
+
+priv fn read_index_records(dir: str, db: str, table_name: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let p = lp_open(db, dir, 16)?
+    defer Pager.close(move p)
+    let cat = read_catalog(mut p, .Committed)?
+    let .Some(ti) = cat.schema.table_index(table_name) else { fail Error.NotFound }
+    let tree = cat.tables[ti].secondaries[0]
+    let spec = cat.trees[tree.raw]
+    let c = open_cursor(p, spec, .Committed, .Asc)
+    let d = decode_new()
+    let out: Vec<Vec<u8>> = []
+    let at = first(mut p, spec, mut c)?
+    while at is .Some(pos) {
+        let data = payload_at(mut p, spec, c, pos)?
+        load_payload(mut p, .Committed, data, mut d.bytes)?
+        out.push(d.bytes.view_of().to_vec())
+        at = advance(mut p, spec, mut c, mut d)?
+    }
+    out
+}
+
+priv fn assert_index_build_parity(dir: str, name: str, seed: str, ddl: str) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let fast_db = "$dir/${name}_fast.db"
+    let slow_db = "$dir/${name}_slow.db"
+    let _ = b8_run(dir, fast_db, seed)?
+    let _ = b8_run(dir, slow_db, seed)?
+    let _ = b8_run(dir, fast_db, "PRAGMA bsqlite_fast_paths = 1; $ddl")?
+    let _ = b8_run(dir, slow_db, "PRAGMA bsqlite_fast_paths = 0; $ddl")?
+    let fast_recs = read_index_records(dir, fast_db, "t")?
+    let slow_recs = read_index_records(dir, slow_db, "t")?
+    assert fast_recs.len() == slow_recs.len()
+    for i in 0..fast_recs.len() {
+        assert fast_recs[i].view_of().eq(slow_recs[i].view_of())
+    }
+    let fast_bytes = try { std.sys.Fs.read(fast_db)? } catch { _ => fail Error.Io }
+    let slow_bytes = try { std.sys.Fs.read(slow_db)? } catch { _ => fail Error.Io }
+    assert fast_bytes.view_of().eq(slow_bytes.view_of())
+    if b8_has_stock() {
+        assert b8_stock(fast_db, "PRAGMA integrity_check")? == "ok\n"
+    }
+}
+
+priv fn index_takes_general_fast_path(dir: str, db: str, mem_cap: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let p = lp_open(db, dir, 16)?
+    defer Pager.close(move p)
+    let cat = read_catalog(mut p, .Committed)?
+    let .Some(ti) = cat.schema.table_index("t") else { fail Error.NotFound }
+    let tree = cat.tables[ti].secondaries[0]
+    scan_int_keys(mut p, cat, ti, tree, mem_cap)? is .TryGeneral &&
+        collect_index_keys(mut p, cat, ti, tree, mem_cap)? is .Some(_)
+}
+
+priv fn index_takes_int_fast_path(dir: str, db: str, mem_cap: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let p = lp_open(db, dir, 16)?
+    defer Pager.close(move p)
+    let cat = read_catalog(mut p, .Committed)?
+    let .Some(ti) = cat.schema.table_index("t") else { fail Error.NotFound }
+    let tree = cat.tables[ti].secondaries[0]
+    scan_int_keys(mut p, cat, ti, tree, mem_cap)? is .Ready(_)
+}
+
+priv fn mixed_index_seed() -> str {
+    let vals: Vec<str> = [
+        "NULL",
+        "NULL",
+        "-9223372036854775808",
+        "9223372036854775807",
+        "-9223372036854775808.0",
+        "9223372036854774784.0",
+        "9223372036854775808.0",
+        "-9007199254740993",
+        "-9007199254740992",
+        "-9007199254740992.0",
+        "9007199254740992",
+        "9007199254740992.0",
+        "9007199254740993",
+        "-0.0",
+        "0.0",
+        "0",
+        "1",
+        "-1",
+        "1.5",
+        "-1e999",
+        "1e999",
+        "''",
+        "'   '",
+        "'a'",
+        "'A'",
+        "'a '",
+        "'a   '",
+        "'A  '",
+        "'a\t'",
+        "'a b'",
+        "CAST(X'6100' AS TEXT)",
+        "CAST(X'61007A' AS TEXT)",
+        "CAST(X'410061' AS TEXT)",
+        "CAST(X'6101' AS TEXT)",
+        "CAST(X'00' AS TEXT)",
+        "'βeta'",
+        "'Βeta'",
+        "X''",
+        "X'00'",
+        "X'61'",
+        "X'6100'",
+        "X'6120'",
+        "X'FF'",
+    ]
+    let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b, c, d, pad TEXT); BEGIN;"
+    let n = vals.len()
+    for i in 0..(n * 2) {
+        let id = ((i * 37) % (n * 2)).to_i64() - 20
+        let va = vals[(i * 13) % n]
+        let vb = vals[(i * 7 + 3) % n]
+        let vc = vals[(i * 11 + 5) % n]
+        let vd = (i % 5).to_i64()
+        sql.push(" INSERT INTO t VALUES($id, $va, $vb, $vc, $vd, '{\"pad\":\"unindexed-$i\"}');")
+    }
+    // Add > 64 rows sharing a > 40B prefix (hits MSD_MAX_DEPTH fallback).
+    let prefix = "shared_prefix_0123456789_abcdefghijklmnopqrstuv_"
+    for i in 0..80u64 {
+        let id = 1000 + ((i * 29) % 80).to_i64()
+        let tag = if i % 2 == 0 { "Ab" } else { "aB" }
+        let tail = if i % 3 == 0 { "   " } else { "" }
+        let k = (i * 17) % 25
+        sql.push(" INSERT INTO t VALUES($id, '$prefix$tag$k$tail', '$tag$k$tail', $k, ${i % 4}, '{\"p\":$i}');")
+    }
+    // Add 140 rows diverging inside bytes 5..40 with two 70-row NOCASE sub-buckets
+    // to exercise recursive MSD radix splitting across BINARY, NOCASE, RTRIM, and DESC.
+    let mid_prefix = "msd_p01234_"
+    for i in 0..140u64 {
+        let id = 2000 + ((i * 29) % 140).to_i64()
+        let grp = if i % 4 == 0 { "AA___" } else if i % 4 == 2 { "aa___" } else if i % 4 == 1 { "BB___" } else { "bb___" }
+        let tail = if i % 3 == 0 { "   " } else { "" }
+        let k = (i * 17) % 25
+        sql.push(" INSERT INTO t VALUES($id, '$mid_prefix$grp$k$tail', '$grp$k$tail', $k, ${i % 4}, '{\"m\":$i}');")
+    }
+    // Add >= 64 TEXT and >= 64 BLOB keys of >= 58 bytes (2-byte serial varint >= 128)
+    // sharing a 10-byte prefix so both encoding and chunk40_0's page_varint path run.
+    let long_suffix = "_01234567890123456789012345678901234567890123456789"
+    for i in 0..70u64 {
+        let tid = 3000 + ((i * 29) % 70).to_i64()
+        let bid = 4000 + ((i * 29) % 70).to_i64()
+        let tag = if i % 2 == 0 { "Cc" } else { "cC" }
+        let tail = if i % 3 == 0 { "   " } else { "" }
+        let k = (i * 17) % 25
+        sql.push(" INSERT INTO t VALUES($tid, 'long_txt__$tag$k$long_suffix$tail', '$tag$k', $k, ${i % 4}, '{\"t\":$i}');")
+        sql.push(" INSERT INTO t VALUES($bid, CAST('long_blb__$k$long_suffix' AS BLOB), '$tag$k', $k, ${i % 4}, '{\"b\":$i}');")
+    }
+    sql.push(" COMMIT;")
+    sql
+}
+
+test "in-memory index build matches fallback byte for byte across mixed types, collations, and composites" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-ix-parity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let seed = mixed_index_seed()
+        let cases: Vec<(str, str)> = [
+            ("a_asc", "CREATE INDEX ix ON t(a);"),
+            ("a_desc", "CREATE INDEX ix ON t(a DESC);"),
+            ("a_nc_asc", "CREATE INDEX ix ON t(a COLLATE NOCASE);"),
+            ("a_nc_desc", "CREATE INDEX ix ON t(a COLLATE NOCASE DESC);"),
+            ("a_rt_asc", "CREATE INDEX ix ON t(a COLLATE RTRIM);"),
+            ("a_rt_desc", "CREATE INDEX ix ON t(a COLLATE RTRIM DESC);"),
+            ("ab_desc", "CREATE INDEX ix ON t(a, b DESC);"),
+            ("ad_b", "CREATE INDEX ix ON t(a DESC, b COLLATE NOCASE);"),
+            ("abc", "CREATE INDEX ix ON t(a COLLATE RTRIM, b DESC, c);"),
+            ("abcd", "CREATE INDEX ix ON t(d, a COLLATE NOCASE, b DESC, c);"),
+            ("dup_col", "CREATE INDEX ix ON t(a COLLATE NOCASE, a DESC);"),
+            ("a_id", "CREATE UNIQUE INDEX ix ON t(a, id);"),
+            ("id_desc_a", "CREATE INDEX ix ON t(id DESC, a);"),
+        ]
+        for (name, ddl) in cases {
+            assert_index_build_parity(dir, name, seed, ddl)?
+            assert index_takes_general_fast_path(dir, "$dir/${name}_fast.db", BK_INT_KEY_MEM)?
+        }
+    }
+}
+
+test "in-memory index build normalizes stored NaN and non-canonical integer serials" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-ix-nan")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let base = "$dir/base.db"
+        let _ = b8_run(dir, base, "CREATE TABLE t(id INTEGER PRIMARY KEY, x); INSERT INTO t VALUES(1, 1.5), (2, -0.0), (3, NULL), (4, 42), (5, 1);")?
+        // Replace row 1's 1.5 (0x3ff8000000000000) with a stored IEEE-754 quiet NaN (0x7ff8000000000001),
+        // and row 4's [3, 0, 1, 42] with a non-canonical serial-1 zero [3, 0, 1, 0].
+        let raw = try { std.sys.Fs.read(base)? } catch { _ => fail Error.Io }
+        let needle: [u8; 8] = [0x3fu8, 0xf8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let int_needle: [u8; 4] = [3u8, 0u8, 1u8, 42u8]
+        let patched_nan = false
+        let patched_int = false
+        for i in 4096..=(raw.len() - 4) {
+            if !patched_nan && i + 8 <= raw.len() && raw.view_of()[i..(i + 8)].eq(needle[0..8]) {
+                raw[i] = 0x7fu8
+                raw[i + 1] = 0xf8u8
+                raw[i + 7] = 0x01u8
+                patched_nan = true
+            }
+            if !patched_int && raw.view_of()[i..(i + 4)].eq(int_needle[0..4]) {
+                raw[i + 3] = 0u8
+                patched_int = true
+            }
+        }
+        assert patched_nan && patched_int
+        let fast_db = "$dir/fast.db"
+        let slow_db = "$dir/slow.db"
+        try { std.sys.Fs.write(fast_db, raw)? } catch { _ => fail Error.Io }
+        try { std.sys.Fs.write(slow_db, raw)? } catch { _ => fail Error.Io }
+        let _ = b8_run(dir, fast_db, "PRAGMA bsqlite_fast_paths = 1; CREATE INDEX ix ON t(x DESC);")?
+        let _ = b8_run(dir, slow_db, "PRAGMA bsqlite_fast_paths = 0; CREATE INDEX ix ON t(x DESC);")?
+        assert index_takes_general_fast_path(dir, fast_db, BK_INT_KEY_MEM)?
+        let fast_recs = read_index_records(dir, fast_db, "t")?
+        let slow_recs = read_index_records(dir, slow_db, "t")?
+        assert fast_recs.len() == 5 && slow_recs.len() == 5
+        for i in 0..5u64 {
+            assert fast_recs[i].view_of().eq(slow_recs[i].view_of())
+        }
+        // Non-canonical serial-1 zero must canonicalize to serial 8 (row 4, after -0.0 row 2),
+        // and stored NaN must canonicalize to serial 0 (NULL), placed last under DESC.
+        assert fast_recs[2][1] == 8u8
+        assert fast_recs[3][1] == 0u8 && fast_recs[4][1] == 0u8
+        if b8_has_stock() {
+            assert b8_stock(fast_db, "PRAGMA integrity_check")? == "ok\n"
+        }
+    }
+}
+
+test "wide-span integer index build sorts low-bit ties in memory and matches fallback" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-ix-wide")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let seed = "CREATE TABLE t(id INTEGER PRIMARY KEY, w INT, pad TEXT); BEGIN;"
+        let vals: Vec<str> = [
+            "NULL",
+            "-9223372036854775808",
+            "-9223372036854775807",
+            "-9223372036854775806",
+            "9223372036854775805",
+            "9223372036854775806",
+            "9223372036854775807",
+            "0",
+            "1",
+            "2",
+            "1048575",
+            "1048576",
+            "-1",
+            "-1048576",
+        ]
+        for i in 0..200u64 {
+            let v = vals[(i * 5) % vals.len()]
+            seed.push(" INSERT INTO t VALUES(${i + 1}, $v, 'p$i');")
+        }
+        seed.push(" COMMIT;")
+        assert_index_build_parity(dir, "wide_asc", seed, "CREATE INDEX ix ON t(w);")?
+        assert_index_build_parity(dir, "wide_desc", seed, "CREATE INDEX ix ON t(w DESC);")?
+        let (_, took) = b8i_index(dir, "$dir/wide_asc_fast.db")?
+        assert took
+    }
+}
+
+test "in-memory index build handles ALTER TABLE defaults, overflow rows, and memory cap fallback" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-ix-fallback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        // Short records with NULL default take the fast path.
+        let null_dflt = "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT); INSERT INTO t VALUES(2, 'b'), (1, 'a'); ALTER TABLE t ADD COLUMN b TEXT; INSERT INTO t VALUES(3, 'c', 'x'), (4, 'a', NULL);"
+        assert_index_build_parity(dir, "null_dflt", null_dflt, "CREATE INDEX ix ON t(b, a);")?
+        assert index_takes_general_fast_path(dir, "$dir/null_dflt_fast.db", BK_INT_KEY_MEM)?
+
+        // Short records with non-NULL default on an indexed column fall back cleanly.
+        let lit_dflt = "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT); INSERT INTO t VALUES(2, 'b'), (1, 'a'); ALTER TABLE t ADD COLUMN b TEXT DEFAULT 'mid'; INSERT INTO t VALUES(3, 'c', 'aaa'), (4, 'd', 'zzz');"
+        assert_index_build_parity(dir, "lit_dflt", lit_dflt, "CREATE INDEX ix ON t(b, a);")?
+        assert !index_takes_general_fast_path(dir, "$dir/lit_dflt_fast.db", BK_INT_KEY_MEM)?
+
+        // Unindexed non-NULL literal default still uses the fast path.
+        assert_index_build_parity(dir, "unidx_dflt", lit_dflt, "CREATE INDEX ix ON t(a);")?
+        assert index_takes_general_fast_path(dir, "$dir/unidx_dflt_fast.db", BK_INT_KEY_MEM)?
+
+        // Unindexed non-constant expression default reads NULL on short rows and keeps the fast path.
+        let expr_dflt = "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, e INT DEFAULT (1 + 2)); INSERT INTO t(id, a) VALUES(2, 'b'), (1, 'a');"
+        assert_index_build_parity(dir, "expr_dflt", expr_dflt, "CREATE INDEX ix ON t(a);")?
+        assert index_takes_general_fast_path(dir, "$dir/expr_dflt_fast.db", BK_INT_KEY_MEM)?
+
+        // Unfolded constant expression default (dflt_short_unsupported) on any column falls back cleanly.
+        let cast_dflt = "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, e INT DEFAULT (CAST(1 AS INT))); INSERT INTO t(id, a) VALUES(2, 'b'), (1, 'a');"
+        assert_index_build_parity(dir, "cast_dflt", cast_dflt, "CREATE INDEX ix ON t(a);")?
+        assert !index_takes_general_fast_path(dir, "$dir/cast_dflt_fast.db", BK_INT_KEY_MEM)?
+
+        // Overflow/spilled row falls back cleanly and matches byte for byte.
+        let big = b8_long()
+        let spill = "CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT, pad TEXT); INSERT INTO t VALUES(1, 'z', 'ok'), (2, 'a', '$big$big'), (3, 'm', 'ok');"
+        assert_index_build_parity(dir, "spill", spill, "CREATE INDEX ix ON t(k);")?
+        assert !index_takes_general_fast_path(dir, "$dir/spill_fast.db", BK_INT_KEY_MEM)?
+
+        // WITHOUT ROWID, partial, and generated-column indexes fall back cleanly.
+        let wr = "CREATE TABLE t(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID; INSERT INTO t VALUES('b', 2), ('a', 1), ('c', 2);"
+        assert_index_build_parity(dir, "without_rowid", wr, "CREATE INDEX ix ON t(v, k);")?
+        assert !index_takes_general_fast_path(dir, "$dir/without_rowid_fast.db", BK_INT_KEY_MEM)?
+
+        let part = "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, keep INT); INSERT INTO t VALUES(1, 'z', 1), (2, 'a', 0), (3, 'm', 1);"
+        assert_index_build_parity(dir, "partial", part, "CREATE INDEX ix ON t(a) WHERE keep = 1;")?
+        assert !index_takes_general_fast_path(dir, "$dir/partial_fast.db", BK_INT_KEY_MEM)?
+
+        let gen = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, s INT GENERATED ALWAYS AS (a * 2) STORED, v INT AS (a + 1) VIRTUAL); INSERT INTO t(id, a) VALUES(1, 5), (2, 2), (3, 9);"
+        assert_index_build_parity(dir, "generated", gen, "CREATE INDEX ix ON t(v, s);")?
+        assert !index_takes_general_fast_path(dir, "$dir/generated_fast.db", BK_INT_KEY_MEM)?
+
+        // Tight memory cap returns .None without touching the database.
+        assert !index_takes_general_fast_path(dir, "$dir/null_dflt_fast.db", 64)?
+        assert !index_takes_general_fast_path(dir, "$dir/null_dflt_fast.db", 120)?
+    }
+}
+
+test "in-memory index build enforces exact radix-scratch budget boundaries on unordered keys" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-ix-budget")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        // General IndexKeys: 80 unordered TEXT rows, exact = sum(rec_len) + 48 * 80.
+        let txt_db = "$dir/txt.db"
+        let txt_sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT); BEGIN;"
+        for i in 0..80u64 {
+            let v = (i * 37) % 80
+            txt_sql.push(" INSERT INTO t VALUES(${i + 1}, 'key_$v');")
+        }
+        txt_sql.push(" COMMIT; CREATE INDEX ix ON t(k);")
+        let _ = b8_run(dir, txt_db, txt_sql)?
+        let recs = read_index_records(dir, txt_db, "t")?
+        assert recs.len() == 80 && INDEX_KEY_ROW_BYTES == 48
+        let txt_exact = 0u64
+        for r in recs { txt_exact += r.len() + INDEX_KEY_ROW_BYTES }
+        assert index_takes_general_fast_path(dir, txt_db, txt_exact)?
+        assert !index_takes_general_fast_path(dir, txt_db, txt_exact - 1)?
+        // Excluding the 8 B/row sort_u64 scratch must spill.
+        assert !index_takes_general_fast_path(dir, txt_db, txt_exact - 8 * 80)?
+
+        // Narrow and wide IntKeys: 95 unordered non-NULL ints + 5 NULLs (i % 20 == 0).
+        let narrow_db = "$dir/narrow.db"
+        let wide_db = "$dir/wide.db"
+        let narrow_sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); BEGIN;"
+        let wide_sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); BEGIN;"
+        for i in 0..100u64 {
+            let id = i + 1
+            if i % 20 == 0 {
+                narrow_sql.push(" INSERT INTO t VALUES($id, NULL);")
+                wide_sql.push(" INSERT INTO t VALUES($id, NULL);")
+            } else {
+                let nv = ((i * 37) % 100).to_i64() - 50
+                let wv = if i == 1 { -9223372036854775807 - 1 } else if i == 2 { 9223372036854775807 } else { nv * 1000000000000 }
+                narrow_sql.push(" INSERT INTO t VALUES($id, $nv);")
+                wide_sql.push(" INSERT INTO t VALUES($id, $wv);")
+            }
+        }
+        narrow_sql.push(" COMMIT; CREATE INDEX ix ON t(v);")
+        wide_sql.push(" COMMIT; CREATE INDEX ix ON t(v);")
+        let _ = b8_run(dir, narrow_db, narrow_sql)?
+        let _ = b8_run(dir, wide_db, wide_sql)?
+
+        assert INT_KEY_NARROW_ROW_BYTES == 24 && INT_KEY_WIDE_ROW_BYTES == 32 && INT_KEY_NULL_ROW_BYTES == 8
+        let narrow_exact = 95u64 * INT_KEY_NARROW_ROW_BYTES + 5u64 * INT_KEY_NULL_ROW_BYTES
+        assert index_takes_int_fast_path(dir, narrow_db, narrow_exact)?
+        assert !index_takes_int_fast_path(dir, narrow_db, narrow_exact - 1)?
+
+        let wide_exact = 95u64 * INT_KEY_WIDE_ROW_BYTES + 5u64 * INT_KEY_NULL_ROW_BYTES
+        assert index_takes_int_fast_path(dir, wide_db, wide_exact)?
+        assert !index_takes_int_fast_path(dir, wide_db, wide_exact - 1)?
+        // Excluding the 8 B/row sort_u64 scratch (24 B/row) must spill on wide span.
+        assert !index_takes_int_fast_path(dir, wide_db, narrow_exact)?
+    }
+}
+
+test "in-memory UNIQUE index build allows repeated NULLs and keeps SAVEPOINT live on conflict" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("""
+            CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INT, w INT);
+            INSERT INTO t VALUES
+                (1, 'Alpha', 1, -9223372036854775808),
+                (2, 'alpha', 1, 9223372036854775807),
+                (3, 'same', NULL, NULL),
+                (4, 'same', NULL, NULL),
+                (5, NULL, NULL, 9223372036854775807),
+                (6, NULL, NULL, 7),
+                (7, 'pad', 2, 8),
+                (8, 'pad   ', 2, 9);
+            CREATE TABLE u(id INTEGER PRIMARY KEY, x, z);
+            INSERT INTO u VALUES
+                (1, 1, -0.0),
+                (2, 1.0, 0.0),
+                (3, NULL, NULL),
+                (4, NULL, NULL);
+            """)?
+        let s = write_session("/db", "/")?
+        defer close_session(move s)
+        let out = Output.memory()
+        defer out.release()
+
+        let _ = execute_one(mut s, "BEGIN", false, mut out)?
+        let _ = execute_one(mut s, "SAVEPOINT sp", false, mut out)?
+        // NOCASE conflict on ('Alpha', 1) vs ('alpha', 1).
+        let bad_nc = try execute_one(mut s, "CREATE UNIQUE INDEX u1 ON t(a COLLATE NOCASE, b)", false, mut out)
+        assert bad_nc is .Err(.Constraint) && s.pager.err_ext == EXT_CONSTRAINT_UNIQUE && !(s.pager.phase is .Poisoned) && in_transaction(s.pager)
+        // RTRIM conflict on ('pad', 2) vs ('pad   ', 2).
+        let bad_rt = try execute_one(mut s, "CREATE UNIQUE INDEX u2 ON t(a COLLATE RTRIM, b)", false, mut out)
+        assert bad_rt is .Err(.Constraint) && s.pager.err_ext == EXT_CONSTRAINT_UNIQUE && !(s.pager.phase is .Poisoned) && in_transaction(s.pager)
+        // Wide-span INT conflict on INT64_MAX.
+        let bad_w = try execute_one(mut s, "CREATE UNIQUE INDEX u3 ON t(w)", false, mut out)
+        assert bad_w is .Err(.Constraint) && s.pager.err_ext == EXT_CONSTRAINT_UNIQUE && !(s.pager.phase is .Poisoned) && in_transaction(s.pager)
+        // Mixed INT vs REAL conflict on 1 vs 1.0 (untyped column preserves storage classes).
+        let bad_ir = try execute_one(mut s, "CREATE UNIQUE INDEX u4 ON u(x)", false, mut out)
+        assert bad_ir is .Err(.Constraint) && s.pager.err_ext == EXT_CONSTRAINT_UNIQUE && !(s.pager.phase is .Poisoned) && in_transaction(s.pager)
+        // Signed-zero REAL conflict on -0.0 vs 0.0.
+        let bad_z = try execute_one(mut s, "CREATE UNIQUE INDEX u5 ON u(z)", false, mut out)
+        assert bad_z is .Err(.Constraint) && s.pager.err_ext == EXT_CONSTRAINT_UNIQUE && !(s.pager.phase is .Poisoned) && in_transaction(s.pager)
+
+        let _ = execute_one(mut s, "ROLLBACK TO sp", false, mut out)?
+        // BINARY (a, b) succeeds because repeated ('same', NULL) and (NULL, NULL) contain NULL.
+        let _ = execute_one(mut s, "CREATE UNIQUE INDEX u_ok ON t(a, b)", false, mut out)?
+        let _ = execute_one(mut s, "UPDATE t SET w = 42 WHERE id = 5", false, mut out)?
+        let _ = execute_one(mut s, "CREATE UNIQUE INDEX u_w ON t(w DESC)", false, mut out)?
+        let _ = execute_one(mut s, "UPDATE u SET x = 2.0, z = 1.0 WHERE id = 2", false, mut out)?
+        let _ = execute_one(mut s, "CREATE UNIQUE INDEX u_ir ON u(x)", false, mut out)?
+        let _ = execute_one(mut s, "CREATE UNIQUE INDEX u_z ON u(z)", false, mut out)?
+        let _ = execute_one(mut s, "RELEASE sp", false, mut out)?
+        let _ = execute_one(mut s, "COMMIT", false, mut out)?
+
+        out.buf.clear()
+        let _ = execute_one(mut s, "SELECT name FROM sqlite_schema WHERE type='index' ORDER BY name", false, mut out)?
+        assert std.text.from_utf8_slice(out.buf.view_of())? == "u_ir\nu_ok\nu_w\nu_z\n"
+    }
+}
+
+test "REINDEX and DROP INDEX clear multi-level overflow indexes and honor ROLLBACK and SAVEPOINT" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-reindex-ov")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let db = "$dir/ov.db"
+        let pad = ""
+        for _ in 0..70u64 { pad.push("0123456789") }
+        let seed = "PRAGMA page_size = 512; CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT); BEGIN;"
+        for i in 0..90u64 {
+            let n = (i * 41) % 90
+            seed.push(" INSERT INTO t VALUES(${i + 1}, 'k_${n}_$pad');")
+        }
+        seed.push(" COMMIT; CREATE INDEX ix ON t(k);")
+        let _ = b8_run(dir, db, seed)?
+        let before_recs = read_index_records(dir, db, "t")?
+        assert before_recs.len() == 90
+
+        // Confirm the index is multi-level (interior root).
+        let root_is_branch = {
+            let p = lp_open(db, dir, 16)?
+            defer Pager.close(move p)
+            let cat = read_catalog(mut p, .Committed)?
+            let .Some(ti) = cat.schema.table_index("t") else { fail Error.NotFound }
+            let spec = cat.trees[cat.tables[ti].secondaries[0].raw]
+            tr_node(mut p, spec, .Committed, spec.root)?.kind is .IndexBranch
+        }
+        assert root_is_branch
+
+        // ROLLBACK and SAVEPOINT ROLLBACK TO restore the index cleanly.
+        let _ = b8_run(dir, db, "BEGIN; REINDEX ix; ROLLBACK;")?
+        let _ = b8_run(dir, db, "BEGIN; SAVEPOINT sp; REINDEX ix; ROLLBACK TO sp; RELEASE sp; COMMIT;")?
+        let _ = b8_run(dir, db, "BEGIN; SAVEPOINT sp; DROP INDEX ix; ROLLBACK TO sp; RELEASE sp; COMMIT;")?
+        let after_rb = read_index_records(dir, db, "t")?
+        assert after_rb.len() == before_recs.len()
+        for i in 0..before_recs.len() {
+            assert after_rb[i].view_of().eq(before_recs[i].view_of())
+        }
+
+        // Committed REINDEX preserves every record and passes integrity_check.
+        let _ = b8_run(dir, db, "REINDEX ix;")?
+        let after_re = read_index_records(dir, db, "t")?
+        assert after_re.len() == before_recs.len()
+        for i in 0..before_recs.len() {
+            assert after_re[i].view_of().eq(before_recs[i].view_of())
+        }
+        if b8_has_stock() {
+            assert b8_stock(db, "PRAGMA integrity_check")? == "ok\n"
+        }
+
+        // Empty index REINDEX and DROP INDEX reclaim pages cleanly.
+        let _ = b8_run(dir, db, "DROP INDEX ix; CREATE TABLE e(x TEXT); CREATE INDEX ie ON e(x); REINDEX ie; DROP INDEX ie;")?
+        if b8_has_stock() {
+            assert b8_stock(db, "PRAGMA integrity_check")? == "ok\n"
+        }
+        let free_cnt = b8_run(dir, db, "PRAGMA freelist_count;")?
+        assert free_cnt != "0\n"
+    }
+}
+
+/// Populate a 512-byte interior index page at `base` with 1 cell at offset 504
+/// (4B left child + 1B len=3 + 3B record `[3, 8, 9]`).
+priv fn write_one_cell_branch(mut img: Vec<u8>, base: u64, left_child: u32, right_child: u32) {
+    img.put_u16_be(base + 3, 1u16)
+    img.put_u16_be(base + 5, 504u16)
+    img.put_u32_be(base + 8, right_child)
+    img.put_u16_be(base + 12, 504u16)
+    img.put_u32_be(base + 504, left_child)
+    img[base + 508] = 3u8
+    img[base + 509] = 3u8
+    img[base + 510] = 8u8
+    img[base + 511] = 9u8
+}
+
+/// Populate a 512-byte leaf index page at `base` with 1 cell at offset 508
+/// (1B len=3 + 3B record `[3, 8, 8]`).
+priv fn write_one_cell_leaf(mut img: Vec<u8>, base: u64) {
+    img.put_u16_be(base + 3, 1u16)
+    img.put_u16_be(base + 5, 508u16)
+    img.put_u16_be(base + 8, 508u16)
+    img[base + 508] = 3u8
+    img[base + 509] = 3u8
+    img[base + 510] = 8u8
+    img[base + 511] = 8u8
+}
+
+/// Build a 512-byte 3-page image whose page 2 is a 1-cell interior index node
+/// pointing to `left_child` and `right_child`, and page 3 is a 1-cell index leaf.
+priv fn make_branch_index_image(left_child: u32, right_child: u32) -> Vec<u8> fails { Error } {
+    let img = tt_image(512, 0, [PAGE_INTERIOR_INDEX, PAGE_LEAF_INDEX], 0)?
+    write_one_cell_branch(mut img, 512, left_child, right_child)
+    write_one_cell_leaf(mut img, 1024)
+    img
+}
+
+priv fn assert_clear_rejects(name: str, img: [u8]) needs { std.sys.Fs } fails { Error } {
+    let p = tt_open("", name, img, 4)?
+    defer Pager.close(move p)
+    let spec = tt_index(2)
+    begin(mut p, .Explicit)?
+    let before_free = header(p).freelist_pages
+    let res = try clear_tree_cells(mut p, spec)
+    assert res is .Err(.Corrupt)
+    assert !(p.phase is .Poisoned)
+    assert header(p).freelist_pages == before_free
+    assert p.work.bits.chunks.len() == 0 && p.work.bits.blocks.len() == 0
+    abort(mut p)?
+}
+
+test "clear_tree_cells rejects cyclic, duplicate, and out-of-bounds links without mutating" {
+    provide { std.sys.MemFs } {
+        let bad_links: Vec<(str, u32, u32)> = [
+            ("self-left", 2u32, 3u32),
+            ("self-right", 3u32, 2u32),
+            ("dup-child", 3u32, 3u32),
+            ("page-zero", 0u32, 3u32),
+            ("page-one", 1u32, 3u32),
+            ("oob-child", 3u32, 99u32),
+        ]
+        for (name, left, right) in bad_links {
+            let img = make_branch_index_image(left, right)?
+            assert_clear_rejects(name, img.view_of())?
+        }
+
+        // Two-hop branch cycle (2 -> 3 -> 2) with distinct sibling leaves 4 and 5.
+        let hop = tt_image(512, 0, [PAGE_INTERIOR_INDEX, PAGE_INTERIOR_INDEX, PAGE_LEAF_INDEX, PAGE_LEAF_INDEX], 0)?
+        write_one_cell_branch(mut hop, 512, 3u32, 4u32)
+        write_one_cell_branch(mut hop, 1024, 2u32, 5u32)
+        write_one_cell_leaf(mut hop, 1536)
+        write_one_cell_leaf(mut hop, 2048)
+        assert_clear_rejects("two-hop-cycle", hop.view_of())?
+
+        // Two-page overflow chain self-cycle (3 -> 3) on a 512-byte index leaf.
+        let img = tt_image(512, 0, [PAGE_LEAF_INDEX, PAGE_LEAF_INDEX, PAGE_LEAF_INDEX], 0)?
+        let total = 700u64
+        let local = local_extent(img.view_of()[512..1024], 0, total, 512, .Index)?
+        let cell_len = 2 + local + 4
+        let off = 512 - cell_len
+        let p2 = 512u64
+        img.put_u16_be(p2 + 3, 1u16)
+        img.put_u16_be(p2 + 5, off.to_u16())
+        img.put_u16_be(p2 + 8, off.to_u16())
+        // Varint 700 = (5 << 7) | 60 -> [0x85, 0x3c].
+        img[p2 + off] = 0x85u8
+        img[p2 + off + 1] = 0x3cu8
+        img.put_u32_be(p2 + off + 2 + local, 3u32)
+        // Page 3 is an overflow page pointing to itself (3 -> 3).
+        img.put_u32_be(1024, 3u32)
+        assert_clear_rejects("ov-cycle", img.view_of())?
+
+        // Two leaf cells sharing the same single-page overflow chain (page 3).
+        let shared = tt_image(512, 0, [PAGE_LEAF_INDEX, PAGE_LEAF_INDEX, PAGE_LEAF_INDEX], 0)?
+        let stotal = 200u64
+        let slocal = local_extent(shared.view_of()[512..1024], 0, stotal, 512, .Index)?
+        let slen = 2 + slocal + 4
+        let off0 = 512 - slen
+        let off1 = off0 - slen
+        shared.put_u16_be(p2 + 3, 2u16)
+        shared.put_u16_be(p2 + 5, off1.to_u16())
+        shared.put_u16_be(p2 + 8, off0.to_u16())
+        shared.put_u16_be(p2 + 10, off1.to_u16())
+        // Varint 200 = (1 << 7) | 72 -> [0x81, 0x48].
+        for co in [off0, off1] {
+            shared[p2 + co] = 0x81u8
+            shared[p2 + co + 1] = 0x48u8
+            shared.put_u32_be(p2 + co + 2 + slocal, 3u32)
+        }
+        shared.put_u32_be(1024, 0u32)
+        assert_clear_rejects("ov-shared", shared.view_of())?
+
+        // Header freelist_trunk aliasing root, overflow, or invalid pages fails in phase 1 without poisoning.
+        img.put_u32_be(1024, 4u32)
+        img.put_u32_be(1536, 0u32)
+        img.put_u32_be(36, 1u32)
+        for (name, trunk) in [("trunk-root-ov", 2u32), ("trunk-ov-head", 3u32), ("trunk-ov-tail", 4u32), ("trunk-p1", 1u32), ("trunk-oob", 99u32)] {
+            img.put_u32_be(32, trunk)
+            assert_clear_rejects(name, img.view_of())?
+        }
+        // Single-page empty and non-empty leaves (no free_page call) must reject aliased or invalid freelist_trunk.
+        let leaf_only = tt_image(512, 0, [PAGE_LEAF_INDEX, PAGE_LEAF_INDEX], 0)?
+        leaf_only.put_u32_be(36, 1u32)
+        leaf_only.put_u32_be(1024, 0u32)
+        leaf_only.put_u32_be(1028, 0u32)
+        for (name, trunk) in [("trunk-root-empty", 2u32), ("trunk-p1-empty", 1u32), ("trunk-oob-empty", 99u32)] {
+            leaf_only.put_u32_be(32, trunk)
+            assert_clear_rejects(name, leaf_only.view_of())?
+        }
+        // Disjoint freelist_trunk (page 3, 0 leaves) remains accepted for both empty and non-empty leaves.
+        for (tag, fill) in [("trunk-disjoint-empty", false), ("trunk-disjoint", true)] {
+            if fill {
+                write_one_cell_leaf(mut leaf_only, 512)
+                leaf_only.put_u32_be(32, 2u32)
+                assert_clear_rejects("trunk-root-leaf", leaf_only.view_of())?
+            }
+            leaf_only.put_u32_be(32, 3u32)
+            let ok_p = tt_open("", tag, leaf_only.view_of(), 4)?
+            defer Pager.close(move ok_p)
+            begin(mut ok_p, .Explicit)?
+            let _ = clear_tree_cells(mut ok_p, tt_index(2))?
+            assert header(ok_p).freelist_trunk == 3u32
+            assert header(ok_p).freelist_pages == 1u32
+            abort(mut ok_p)?
+        }
+        // Valid branch 2 -> (3, 4) rejects freelist_trunk aliasing child leaf 3.
+        let br = tt_image(512, 0, [PAGE_INTERIOR_INDEX, PAGE_LEAF_INDEX, PAGE_LEAF_INDEX], 0)?
+        write_one_cell_branch(mut br, 512, 3u32, 4u32)
+        write_one_cell_leaf(mut br, 1024)
+        write_one_cell_leaf(mut br, 1536)
+        br.put_u32_be(32, 3u32)
+        br.put_u32_be(36, 1u32)
+        assert_clear_rejects("trunk-child", br.view_of())?
+        // Schema root and corrupt rowid-tree links fail in phase 1 without poisoning.
+        let rimg = tt_image(512, 0, [PAGE_INTERIOR_TABLE, PAGE_LEAF_TABLE], 0)?
+        // 1-cell interior table page 2: left=3, rowid=1, right=3 (duplicate child).
+        rimg.put_u16_be(512 + 3, 1u16)
+        rimg.put_u16_be(512 + 5, 507u16)
+        rimg.put_u32_be(512 + 8, 3u32)
+        rimg.put_u16_be(512 + 12, 507u16)
+        rimg.put_u32_be(512 + 507, 3u32)
+        rimg[512 + 511] = 1u8
+        // 1-cell leaf table page 3: len=2, rowid=1, record=[2, 0].
+        rimg.put_u16_be(1024 + 3, 1u16)
+        rimg.put_u16_be(1024 + 5, 508u16)
+        rimg.put_u16_be(1024 + 8, 508u16)
+        rimg[1024 + 508] = 2u8
+        rimg[1024 + 509] = 1u8
+        rimg[1024 + 510] = 2u8
+        rimg[1024 + 511] = 0u8
+        let rp = tt_open("", "rowid-dup", rimg.view_of(), 4)?
+        defer Pager.close(move rp)
+        begin(mut rp, .Explicit)?
+        assert (try clear_tree_cells(mut rp, tt_schema())) is .Err(.Corrupt)
+        assert (try clear_tree_cells(mut rp, tt_table(2))) is .Err(.Corrupt)
+        assert !(rp.phase is .Poisoned)
+        assert header(rp).freelist_pages == 0u32
+        abort(mut rp)?
+    }
+}
+
+test "compare_split matches slow reference for 3 to 8 terms, REAL edge values, and malformed tails" {
+    let qnan = std.f64.from_bits(0x7ff8_0000_0000_0001u64)
+    let nnan = std.f64.from_bits(0xfff8_0000_0000_0001u64)
+    let snan = std.f64.from_bits(0x7ff0_0000_0000_0001u64)
+    let ninf = std.f64.from_bits(0xfff0_0000_0000_0000u64)
+    let pinf = std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+    let nzero = std.f64.from_bits(0x8000_0000_0000_0000u64)
+    let pzero = 0.0
+    let sub = std.f64.from_bits(1u64)
+    let reals: Vec<std.bytes.Bytes> = [
+        w9_encode_vals([.Null])?,
+        w9_encode_vals([.Real(qnan)])?,
+        w9_encode_vals([.Real(nnan)])?,
+        w9_encode_vals([.Real(snan)])?,
+        w9_encode_vals([.Real(ninf)])?,
+        w9_encode_vals([.Real(-1.5)])?,
+        w9_encode_vals([.Real(nzero)])?,
+        w9_encode_vals([.Real(pzero)])?,
+        w9_encode_vals([.Int(0)])?,
+        w9_encode_vals([.Real(sub)])?,
+        w9_encode_vals([.Real(1.5)])?,
+        w9_encode_vals([.Int(9007199254740992)])?,
+        w9_encode_vals([.Real(9007199254740992.0)])?,
+        w9_encode_vals([.Int(9007199254740993)])?,
+        w9_encode_vals([.Real(pinf)])?,
+    ]
+    let r_asc = w9_rec_spec([SortTerm { field: 0, coll: .Binary, direction: .Asc }], 1)
+    let r_desc = w9_rec_spec([SortTerm { field: 0, coll: .Binary, direction: .Desc }], 1)
+    for i in 0..reals.len() {
+        for j in 0..reals.len() {
+            w9_assert_cmp_parity(r_asc, reals[i].view_of(), reals[j].view_of(), 1)
+            w9_assert_cmp_parity(r_desc, reals[i].view_of(), reals[j].view_of(), 1)
+        }
+    }
+
+    // 3..=8 sequential terms with mixed directions, collations, REALs, and trailing columns.
+    let terms8: Vec<SortTerm> = [
+        SortTerm { field: 0, coll: .Binary, direction: .Asc },
+        SortTerm { field: 1, coll: .NoCase, direction: .Desc },
+        SortTerm { field: 2, coll: .Binary, direction: .Asc },
+        SortTerm { field: 3, coll: .RTrim, direction: .Desc },
+        SortTerm { field: 4, coll: .Binary, direction: .Asc },
+        SortTerm { field: 5, coll: .Binary, direction: .Desc },
+        SortTerm { field: 6, coll: .Binary, direction: .Asc },
+        SortTerm { field: 7, coll: .Binary, direction: .Asc },
+    ]
+    let spec8 = w9_rec_spec(terms8.view_of(), 10)
+    let base = w9_encode_vals([
+        .Int(10), .Text(b"Ab".to_vec()), .Real(nzero), .Text(b"x  ".to_vec()),
+        .Int(1), .Real(qnan), .Blob(b"k".to_vec()), .Int(7), .Int(99),
+    ])?
+    let same = w9_encode_vals([
+        .Int(10), .Text(b"ab".to_vec()), .Real(pzero), .Text(b"x".to_vec()),
+        .Int(1), .Null, .Blob(b"k".to_vec()), .Int(7), .Int(42),
+    ])?
+    let diff_last = w9_encode_vals([
+        .Int(10), .Text(b"ab".to_vec()), .Real(pzero), .Text(b"x".to_vec()),
+        .Int(1), .Real(nnan), .Blob(b"k".to_vec()), .Int(8),
+    ])?
+    let diff_mid = w9_encode_vals([
+        .Int(10), .Text(b"ab".to_vec()), .Real(1.0), .Text(b"x".to_vec()),
+        .Int(1), .Real(ninf), .Blob(b"k".to_vec()), .Int(0),
+    ])?
+    for t in [3u32, 4u32, 5u32, 6u32, 7u32, 8u32] {
+        w9_assert_cmp_parity(spec8, base.view_of(), same.view_of(), t)
+        w9_assert_cmp_parity(spec8, base.view_of(), diff_last.view_of(), t)
+        w9_assert_cmp_parity(spec8, diff_last.view_of(), base.view_of(), t)
+        w9_assert_cmp_parity(spec8, base.view_of(), diff_mid.view_of(), t)
+        w9_assert_cmp_parity(spec8, diff_mid.view_of(), base.view_of(), t)
+    }
+
+    // Malformed 3-term records, including when term 0 already differs.
+    let spec3 = w9_rec_spec([
+        SortTerm { field: 0, coll: .Binary, direction: .Asc },
+        SortTerm { field: 1, coll: .Binary, direction: .Asc },
+        SortTerm { field: 2, coll: .Binary, direction: .Asc },
+    ], 4)
+    let good = w9_encode_vals([.Int(5), .Int(0), .Int(1)])?
+    let bads: Vec<std.bytes.Bytes> = [
+        // Reserved serial 10 in term 2 while term 0 (0 vs 5) already differs.
+        w9_raw_rec([4u8, 8u8, 8u8, 10u8]),
+        // Reserved serial 11 in trailing column 3 while term 0 differs.
+        w9_raw_rec([5u8, 8u8, 8u8, 8u8, 11u8]),
+        // Truncated body for term 2 (serial 1 expects 1 byte, 0 present).
+        w9_raw_rec([4u8, 8u8, 8u8, 1u8]),
+        // Extra trailing byte after valid 3-term body.
+        w9_raw_rec([4u8, 8u8, 8u8, 8u8, 0u8]),
+        // Header shorter than 1 + terms.
+        w9_raw_rec([3u8, 8u8, 8u8]),
+        // Header claims more bytes than record length.
+        w9_raw_rec([9u8, 8u8, 8u8, 8u8]),
+    ]
+    for bad in bads {
+        w9_assert_cmp_parity(spec3, bad.view_of(), good.view_of(), 3)
+        w9_assert_cmp_parity(spec3, good.view_of(), bad.view_of(), 3)
+    }
+}
+
+test "IndexKeyOrder propagates compare_split errors instead of returning Equal" {
+    let trees = [tt_index(2)]
+    // Three 3-byte records: valid (0, 0), truncated term 0 (serial 1, 0 body bytes -> Corrupt), reserved serial 10 (-> Unsupported).
+    let arena: [u8; 9] = [3u8, 8u8, 8u8, 3u8, 1u8, 8u8, 3u8, 8u8, 10u8]
+    let spans = [
+        std.bytes.Span { off: 0, len: 3 },
+        std.bytes.Span { off: 3, len: 3 },
+        std.bytes.Span { off: 6, len: 3 },
+    ]
+    let ctx = IndexKeyOrder { arena: arena[0..9], spans: spans[0..3], trees: trees[0..1], tree_idx: 0, key_terms: 2 }
+    // cmp_term0_body on the already-sorted probe and inside sort_packed_run.
+    let opts1 = RadixSortOptions { desc0: false, coll0: .Binary, single: true, ords_nd: true }
+    let s1: Vec<IntSortSlot> = [
+        IntSortSlot { sort_key: 1, ord: 0, idx: 0, null_rank: 1 },
+        IntSortSlot { sort_key: 1, ord: 1, idx: 1, null_rank: 1 },
+    ]
+    assert (try sort_radix_entries(ctx, opts1, mut s1)) is .Err(.Corrupt)
+    let s2: Vec<IntSortSlot> = [
+        IntSortSlot { sort_key: 2, ord: 0, idx: 0, null_rank: 1 },
+        IntSortSlot { sort_key: 1, ord: 1, idx: 0, null_rank: 1 },
+        IntSortSlot { sort_key: 1, ord: 2, idx: 1, null_rank: 1 },
+    ]
+    assert (try sort_radix_entries(ctx, opts1, mut s2)) is .Err(.Corrupt)
+    // cmp_tail (null_rank 0 skips cmp_term0_body and enters cmp_tail directly).
+    let opts2 = RadixSortOptions { desc0: false, coll0: .Binary, single: false, ords_nd: true }
+    let s3: Vec<IntSortSlot> = [
+        IntSortSlot { sort_key: 0, ord: 0, idx: 0, null_rank: 0 },
+        IntSortSlot { sort_key: 0, ord: 1, idx: 2, null_rank: 0 },
+    ]
+    assert (try sort_radix_entries(ctx, opts2, mut s3)) is .Err(.Unsupported)
+}
+
+test "clear_tree_cells, unconditional DELETE, and DROP TABLE clear rowid trees at page level" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-clear-tree")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/clear.db"
+        {
+            let db = Database.open_writer(path, dir)?
+            defer Database.close(move db)
+            // Multi-page rowid table with AUTOINCREMENT and overflow blobs.
+            let ddl = "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, k INT, b BLOB);"
+            let _ = db.exec(ddl)?
+            let _ = db.exec("BEGIN")?
+            let big = OwnedVal.blob(Vec.filled(5000, 0x41u8))
+            for i in 1i64..1001 {
+                if i <= 5 {
+                    let ins = "INSERT INTO t(k, b) VALUES(?1, ?2)"
+                    let _ = db.exec_params(ins, [.Int(i), big.clone()])?
+                } else {
+                    let _ = db.exec_params("INSERT INTO t(k, b) VALUES(?1, X'0102')", [.Int(i)])?
+                }
+            }
+            let _ = db.exec("COMMIT")?
+            // SAVEPOINT + ROLLBACK TO restores all rows and overflow payloads.
+            let _ = db.exec("BEGIN; SAVEPOINT sp")?
+            let req0 = db.session.pager.requests
+            let _ = db.exec("DELETE FROM t")?
+            let del_reqs = db.session.pager.requests - req0
+            // Page-level clear touches each page a couple of times, far below 1000 row seeks.
+            assert del_reqs < 300
+            assert db.changes() == 1000
+            assert b10e_read_i64(mut db, "SELECT count(*) FROM t")? == 0
+            let _ = db.exec("ROLLBACK TO sp; RELEASE sp; COMMIT")?
+            assert b10e_read_i64(mut db, "SELECT count(*) FROM t")? == 1000
+            assert b10e_read_i64(mut db, "SELECT length(b) FROM t WHERE id = 1")? == 5000
+
+            // Committed unconditional DELETE keeps sqlite_sequence and updates total_changes().
+            let tc0 = db.total_changes()
+            let _ = db.exec("DELETE FROM t")?
+            assert db.changes() == 1000
+            assert db.total_changes() == tc0 + 1000
+            let _ = db.exec("DELETE FROM t")?
+            assert db.changes() == 0
+            assert b10e_read_i64(mut db, "SELECT seq FROM sqlite_sequence WHERE name='t'")? == 1000
+            // Unconditional DELETE on sqlite_sequence invalidates a warm autoincrement cache.
+            let _ = db.exec("BEGIN; INSERT INTO t(k, b) VALUES(1, X'aa')")?
+            assert b10e_read_i64(mut db, "SELECT id FROM t")? == 1001
+            assert db.session.pager.edits.seq.complete
+            let _ = db.exec("DELETE FROM t; DELETE FROM sqlite_sequence;")?
+            assert !db.session.pager.edits.seq.complete
+            let _ = db.exec("INSERT INTO t(k, b) VALUES(2, X'bb'); COMMIT")?
+            assert b10e_read_i64(mut db, "SELECT id FROM t")? == 1
+
+            // Multi-page DROP TABLE clears at page level and removes sqlite_sequence row.
+            let _ = db.exec("BEGIN")?
+            for i in 2i64..1001 {
+                let _ = db.exec_params("INSERT INTO t(k, b) VALUES(?1, X'0102')", [.Int(i)])?
+            }
+            let _ = db.exec("COMMIT")?
+            let dreq0 = db.session.pager.requests
+            let _ = db.exec("DROP TABLE t")?
+            assert db.session.pager.requests - dreq0 < 300
+            let seq_q = "SELECT count(*) FROM sqlite_sequence WHERE name='t'"
+            assert b10e_read_i64(mut db, seq_q)? == 0
+
+            // Trusted secondary index clears at page level alongside the primary tree.
+            let _ = db.exec("CREATE TABLE ti(id INTEGER PRIMARY KEY, k INT);")?
+            let _ = db.exec("CREATE INDEX ti_k ON ti(k); BEGIN")?
+            for i in 1i64..401 {
+                let _ = db.exec_params("INSERT INTO ti VALUES(?1, ?2)", [.Int(i), .Int(i % 17)])?
+            }
+            let _ = db.exec("COMMIT")?
+            db.session.facts.trusted = true
+            let ireq0 = db.session.pager.requests
+            let _ = db.exec("DELETE FROM ti")?
+            assert db.session.pager.requests - ireq0 < 200
+            db.session.facts.trusted = false
+            assert db.changes() == 400
+            let ti_q = "SELECT count(*) FROM ti INDEXED BY ti_k WHERE k >= 0"
+            assert b10e_read_i64(mut db, ti_q)? == 0
+
+            // Multi-page WITHOUT ROWID counts both interior and leaf index cells accurately.
+            let _ = db.exec("CREATE TABLE wr(k INT PRIMARY KEY, v TEXT) WITHOUT ROWID; BEGIN")?
+            let pad = OwnedVal.text("0123456789abcdef0123456789abcdef0123456789abcdef")
+            for i in 0i64..300 {
+                let _ = db.exec_params("INSERT INTO wr VALUES(?1, ?2)", [.Int(i), pad.clone()])?
+            }
+            let _ = db.exec("COMMIT")?
+            let _ = db.exec("DELETE FROM wr")?
+            assert db.changes() == 300
+            assert b10e_read_i64(mut db, "SELECT count(*) FROM wr")? == 0
+
+            // Filtered DELETE on plain rowid table, RETURNING, triggers, and FKs stay exact.
+            let _ = db.exec("CREATE TABLE p(id INTEGER PRIMARY KEY, v INT); BEGIN")?
+            for i in 1i64..51 {
+                let _ = db.exec_params("INSERT INTO p VALUES(?1, ?2)", [.Int(i), .Int(i * 2)])?
+            }
+            let _ = db.exec("COMMIT")?
+            let _ = db.exec("DELETE FROM p WHERE id <= 25")?
+            assert db.changes() == 25
+            assert b10e_read_i64(mut db, "SELECT count(*) FROM p")? == 25
+            assert b10e_read_i64(mut db, "SELECT min(id) FROM p")? == 26
+            let _ = db.exec("DELETE FROM p WHERE id = 26")?
+            assert db.changes() == 1
+            let _ = db.exec("DELETE FROM p WHERE id = 999")?
+            assert db.changes() == 0
+            let ret = db.exec("DELETE FROM p RETURNING id")?
+            assert ret.rows == 24
+
+            let _ = db.exec("CREATE TABLE tr_t(id INTEGER PRIMARY KEY); CREATE TABLE log(x INT)")?
+            let tr_b = "CREATE TRIGGER tb BEFORE DELETE ON tr_t "
+            tr_b.push("BEGIN INSERT INTO log VALUES(OLD.id); END")
+            let tr_a = "CREATE TRIGGER ta AFTER DELETE ON tr_t "
+            tr_a.push("BEGIN INSERT INTO log VALUES(-OLD.id); END")
+            let _ = db.exec(tr_b)?
+            let _ = db.exec(tr_a)?
+            let _ = db.exec("INSERT INTO tr_t VALUES(1),(2); DELETE FROM tr_t")?
+            assert b10e_read_i64(mut db, "SELECT count(*) FROM log")? == 4
+
+            let _ = db.exec("PRAGMA foreign_keys = ON")?
+            let _ = db.exec("CREATE TABLE par(id INTEGER PRIMARY KEY)")?
+            let fk_c = "CREATE TABLE ch_c(id INT, pid INT REFERENCES par(id) ON DELETE CASCADE)"
+            let fk_n = "CREATE TABLE ch_n(id INT, pid INT REFERENCES par(id) ON DELETE SET NULL)"
+            let _ = db.exec(fk_c)?
+            let _ = db.exec(fk_n)?
+            let _ = db.exec("INSERT INTO par VALUES(1),(2); INSERT INTO ch_c VALUES(1,1)")?
+            let _ = db.exec("INSERT INTO ch_n VALUES(1,2); DELETE FROM par")?
+            assert b10e_read_i64(mut db, "SELECT count(*) FROM ch_c")? == 0
+            assert b10e_read_i64(mut db, "SELECT count(*) FROM ch_n WHERE pid IS NULL")? == 1
+            let fk_r = "CREATE TABLE ch_r(id INT, pid INT REFERENCES par(id) ON DELETE RESTRICT)"
+            let _ = db.exec(fk_r)?
+            let _ = db.exec("INSERT INTO par VALUES(3); INSERT INTO ch_r VALUES(1,3)")?
+            assert (try db.exec("DELETE FROM par")) is .Err(.Constraint)
+            assert b10e_read_i64(mut db, "SELECT count(*) FROM par")? == 1
+        }
+        if b8_has_stock() {
+            assert b8_stock(path, "PRAGMA integrity_check;")? == "ok\n"
+        }
+    }
+}
+
+/// Replace every non-overlapping occurrence of `needle` with equal-length
+/// `replacement` in `path`, returning the replacement count.
+priv fn rewrite_file_bytes(
+    path: str, needle: [u8], replacement: [u8],
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    assert !needle.is_empty()
+    assert needle.len() == replacement.len()
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError => fail Error.Io }
+    let n = needle.len()
+    let hits: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let at = std.bytes.find(raw.view_of(), i, raw.len(), needle)
+        if at == raw.len() { break }
+        for k in 0..n { raw[at + k] = replacement[k] }
+        hits += 1
+        i = at + n
+    }
+    try { std.sys.Fs.write(path, raw)? } catch { std.sys.IoError => fail Error.Io }
+    hits
+}
+
+/// Execute `sql` through a trusted writer so tests can invoke REINDEX on a
+/// database whose key bytes were rewritten out of order on disk.
+priv fn exec_trusted_sql(path: str, sql: str) needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_rw_trusted(path)?
+    defer Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+test "REINDEX rebuilds WITHOUT ROWID primary trees by target and collation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-reindex-wr")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let seed = "CREATE TABLE t(id TEXT PRIMARY KEY, v TEXT COLLATE NOCASE) WITHOUT ROWID;"
+        seed.push(" CREATE INDEX ix ON t(v);")
+        seed.push(" INSERT INTO t VALUES('bbbb','x'),('mmmm','y'),('zzzz','z');")
+        // REINDEX NOCASE also matches t via its stored auxiliary column v.
+        let stmts = [
+            "REINDEX", "REINDEX t", "REINDEX BINARY", "REINDEX NOCASE",
+            "REINDEX sqlite_autoindex_t_1",
+        ]
+        for i in 0..stmts.len() {
+            let db = "$dir/bin_$i.db"
+            let _ = b8_run(dir, db, seed)?
+            assert rewrite_file_bytes(db, b"mmmm", b"aaaa")? == 2
+            assert b8_run(dir, db, "PRAGMA integrity_check")? != "ok\n"
+            exec_trusted_sql(db, stmts[i])?
+            assert b8_run(dir, db, "PRAGMA integrity_check")? == "ok\n"
+            assert b8_run(dir, db, "SELECT v FROM t WHERE id = 'aaaa'")? == "y\n"
+            let rw = Database.open_rw(db)?
+            Database.close(move rw)
+            if b8_has_stock() {
+                assert b8_stock(db, "PRAGMA integrity_check")? == "ok\n"
+            }
+        }
+
+        // Targeting only the secondary index leaves the clustered primary tree untouched.
+        let sec_only = "$dir/sec_only.db"
+        let _ = b8_run(dir, sec_only, seed)?
+        assert rewrite_file_bytes(sec_only, b"mmmm", b"aaaa")? == 2
+        exec_trusted_sql(sec_only, "REINDEX ix")?
+        assert b8_run(dir, sec_only, "PRAGMA integrity_check")? != "ok\n"
+
+        // A UNIQUE column before PRIMARY KEY shifts the synthetic autoindex ordinal to 2.
+        let ord_db = "$dir/ord.db"
+        let ord_sql = "CREATE TABLE t(v TEXT UNIQUE, id TEXT PRIMARY KEY) WITHOUT ROWID;"
+        ord_sql.push(" INSERT INTO t VALUES('x','bbbb'),('y','mmmm'),('z','zzzz');")
+        let _ = b8_run(dir, ord_db, ord_sql)?
+        assert rewrite_file_bytes(ord_db, b"mmmm", b"aaaa")? == 2
+        exec_trusted_sql(ord_db, "REINDEX sqlite_autoindex_t_2")?
+        assert b8_run(dir, ord_db, "PRAGMA integrity_check")? == "ok\n"
+
+        // Collation REINDEX matches NOCASE on both the clustered PK and secondary PK tail.
+        // 'CCCC' sorts before 'bbbb' under BINARY but between 'bbbb' and 'dddd' under NOCASE.
+        let nc_db = "$dir/nc.db"
+        let nc_sql = "CREATE TABLE t(id TEXT COLLATE NOCASE PRIMARY KEY, v INT) WITHOUT ROWID;"
+        nc_sql.push(" CREATE INDEX ix ON t(v);")
+        nc_sql.push(" INSERT INTO t VALUES('bbbb',1),('dddd',1),('mmmm',1),('zzzz',1);")
+        let _ = b8_run(dir, nc_db, nc_sql)?
+        assert rewrite_file_bytes(nc_db, b"mmmm", b"CCCC")? == 2
+        let before_rtrim = std.sys.Fs.read(nc_db)?
+        exec_trusted_sql(nc_db, "REINDEX RTRIM")?
+        assert std.sys.Fs.read(nc_db)?.view_of().eq(before_rtrim.view_of())
+        exec_trusted_sql(nc_db, "REINDEX NOCASE")?
+        assert b8_run(dir, nc_db, "PRAGMA integrity_check")? == "ok\n"
+        assert b8_run(dir, nc_db, "SELECT id FROM t")? == "bbbb\nCCCC\ndddd\nzzzz\n"
+        assert b8_run(dir, nc_db, "SELECT id FROM t INDEXED BY ix")? == "bbbb\nCCCC\ndddd\nzzzz\n"
+        if b8_has_stock() {
+            assert b8_stock(nc_db, "PRAGMA integrity_check")? == "ok\n"
+        }
+
+        // Virtual columns are excluded; all-NOCASE clustered tables skip REINDEX BINARY;
+        // rowid secondary indexes match REINDEX BINARY via their trailing rowid locator.
+        let virt_db = "$dir/virt.db"
+        let virt_sql = "CREATE TABLE t(id TEXT PRIMARY KEY,"
+        virt_sql.push(" g TEXT COLLATE NOCASE GENERATED ALWAYS AS (id) VIRTUAL) WITHOUT ROWID;")
+        virt_sql.push(" INSERT INTO t VALUES('bbbb'),('mmmm'),('zzzz');")
+        let _ = b8_run(dir, virt_db, virt_sql)?
+        assert rewrite_file_bytes(virt_db, b"mmmm", b"aaaa")? == 1
+        let before_virt = std.sys.Fs.read(virt_db)?
+        exec_trusted_sql(virt_db, "REINDEX NOCASE")?
+        assert std.sys.Fs.read(virt_db)?.view_of().eq(before_virt.view_of())
+
+        let all_nc = "$dir/all_nc.db"
+        let all_nc_sql = "CREATE TABLE t(id TEXT COLLATE NOCASE PRIMARY KEY,"
+        all_nc_sql.push(" v TEXT COLLATE NOCASE) WITHOUT ROWID;")
+        all_nc_sql.push(" INSERT INTO t VALUES('bbbb','x'),('mmmm','y'),('zzzz','z');")
+        let _ = b8_run(dir, all_nc, all_nc_sql)?
+        assert rewrite_file_bytes(all_nc, b"mmmm", b"aaaa")? == 1
+        let before_all_nc = std.sys.Fs.read(all_nc)?
+        exec_trusted_sql(all_nc, "REINDEX BINARY")?
+        assert std.sys.Fs.read(all_nc)?.view_of().eq(before_all_nc.view_of())
+
+        let rid_db = "$dir/rid_bin.db"
+        let rid_sql = "CREATE TABLE r(a TEXT COLLATE NOCASE); CREATE INDEX ri ON r(a);"
+        rid_sql.push(" INSERT INTO r VALUES('bbbb'),('mmmm'),('zzzz');")
+        let _ = b8_run(dir, rid_db, rid_sql)?
+        assert rewrite_file_bytes(rid_db, b"mmmm", b"aaaa")? == 2
+        exec_trusted_sql(rid_db, "REINDEX BINARY")?
+        assert b8_run(dir, rid_db, "PRAGMA integrity_check")? == "ok\n"
+
+        // Qualified main.nocase targets the table named nocase, not the NOCASE collation.
+        let qual_db = "$dir/qual.db"
+        let qual_sql = "CREATE TABLE nocase(id TEXT PRIMARY KEY) WITHOUT ROWID;"
+        qual_sql.push(" CREATE TABLE b(id TEXT COLLATE NOCASE PRIMARY KEY) WITHOUT ROWID;")
+        qual_sql.push(" INSERT INTO nocase VALUES('bbbb'),('mmmm'),('zzzz');")
+        qual_sql.push(" INSERT INTO b VALUES('bbbb'),('nnnn'),('zzzz');")
+        let _ = b8_run(dir, qual_db, qual_sql)?
+        assert rewrite_file_bytes(qual_db, b"mmmm", b"aaaa")? == 1
+        assert rewrite_file_bytes(qual_db, b"nnnn", b"aaaa")? == 1
+        exec_trusted_sql(qual_db, "REINDEX main.nocase")?
+        assert b8_run(dir, qual_db, "SELECT id FROM nocase WHERE id = 'aaaa'")? == "aaaa\n"
+        assert b8_run(dir, qual_db, "SELECT id FROM b WHERE id = 'aaaa'")? == ""
+        exec_trusted_sql(qual_db, "REINDEX nocase")?
+        assert b8_run(dir, qual_db, "SELECT id FROM b WHERE id = 'aaaa'")? == "aaaa\n"
+        assert b8_run(dir, qual_db, "PRAGMA integrity_check")? == "ok\n"
+
+        // DESC primary key, short records from ADD COLUMN, and an empty WITHOUT ROWID table.
+        let desc_db = "$dir/desc.db"
+        let desc_sql = "CREATE TABLE t(id TEXT PRIMARY KEY DESC, v INT) WITHOUT ROWID;"
+        desc_sql.push(" INSERT INTO t VALUES('bbbb',1),('mmmm',2),('zzzz',3);")
+        desc_sql.push(" ALTER TABLE t ADD COLUMN w TEXT DEFAULT 'dflt';")
+        desc_sql.push(" CREATE TABLE empty_wr(k TEXT PRIMARY KEY) WITHOUT ROWID;")
+        let _ = b8_run(dir, desc_db, desc_sql)?
+        assert rewrite_file_bytes(desc_db, b"mmmm", b"aaaa")? == 1
+        exec_trusted_sql(desc_db, "REINDEX")?
+        assert b8_run(dir, desc_db, "PRAGMA integrity_check")? == "ok\n"
+        assert b8_run(dir, desc_db, "SELECT v, w FROM t WHERE id = 'aaaa'")? == "2\tdflt\n"
+        if b8_has_stock() {
+            assert b8_stock(desc_db, "PRAGMA integrity_check")? == "ok\n"
+        }
+    }
+}
+
+test "REINDEX on WITHOUT ROWID rejects duplicate PK and rolls back only the statement" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-reindex-wr-dup")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/dup.db"
+        let seed = "CREATE TABLE t(id TEXT PRIMARY KEY, v INT) WITHOUT ROWID;"
+        seed.push(" CREATE TABLE log(x INT);")
+        seed.push(" INSERT INTO t VALUES('bbbb',1),('mmmm',2),('zzzz',3);")
+        let _ = b8_run(dir, path, seed)?
+        assert rewrite_file_bytes(path, b"mmmm", b"bbbb")? == 1
+        {
+            let db = Database.open_rw_trusted(path)?
+            defer Database.close(move db)
+            assert (try db.exec("REINDEX")) is .Err(.Constraint)
+            assert db.session.pager.err_ext == EXT_CONSTRAINT_PRIMARYKEY
+            assert b10e_read_i64(mut db, "SELECT count(*) FROM t")? == 3
+            let _ = db.exec("BEGIN; INSERT INTO log VALUES(42);")?
+            assert (try db.exec("REINDEX t")) is .Err(.Constraint)
+            assert db.session.pager.err_ext == EXT_CONSTRAINT_PRIMARYKEY
+            let _ = db.exec("COMMIT;")?
+            assert b10e_read_i64(mut db, "SELECT x FROM log")? == 42
+            assert b10e_read_i64(mut db, "SELECT count(*) FROM t")? == 3
+        }
+    }
+}
+
+test "REINDEX rebuilds spilling multi-level WITHOUT ROWID overflow tree and honors ROLLBACK" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-reindex-wr-spill")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/spill.db"
+        let pad = ""
+        for _ in 0..70 { pad.push("0123456789") }
+        // 120 * ~700 B exceeds BK_SORT_MEM (64 KiB) so the sorter spills before clearing.
+        let seed = "PRAGMA page_size = 512;"
+        seed.push(" CREATE TABLE t(id TEXT PRIMARY KEY, body TEXT) WITHOUT ROWID; BEGIN;")
+        for i in 100..220 {
+            seed.push(" INSERT INTO t VALUES('k_$i', '$pad');")
+        }
+        seed.push(" COMMIT;")
+        let _ = b8_run(dir, path, seed)?
+        assert rewrite_file_bytes(path, b"k_160", b"k_050")? == 1
+        assert b8_run(dir, path, "PRAGMA integrity_check")? != "ok\n"
+        exec_trusted_sql(path, "BEGIN; REINDEX t; ROLLBACK;")?
+        assert b8_run(dir, path, "PRAGMA integrity_check")? != "ok\n"
+        exec_trusted_sql(path, "REINDEX t;")?
+        assert b8_run(dir, path, "PRAGMA integrity_check")? == "ok\n"
+        assert b8_run(dir, path, "SELECT count(*) FROM t")? == "120\n"
+        assert b8_run(dir, path, "SELECT length(body) FROM t WHERE id = 'k_050'")? == "700\n"
+        if b8_has_stock() {
+            assert b8_stock(path, "PRAGMA integrity_check")? == "ok\n"
+        }
+    }
+}
+
+test "rebuild_clustered_tree rejects duplicate-child DAG before scanning into sorter" {
+    provide { std.sys.MemFs } {
+        // 12 chained 1-cell branches sharing both children would expand to 8191
+        // visited cells (> 2048 sorter spill threshold) if scanned before validation.
+        let kinds: Vec<u8> = []
+        for _ in 0..12 { kinds.push(PAGE_INTERIOR_INDEX) }
+        kinds.push(PAGE_LEAF_INDEX)
+        let img = tt_image(512, 0, kinds.view_of(), 0)?
+        for k in 0..12u64 {
+            let child = (k + 3).to_u32()
+            write_one_cell_branch(mut img, (k + 1) * 512, child, child)
+        }
+        write_one_cell_leaf(mut img, 13 * 512)
+        let p = tt_open("", "wr-dag", img.view_of(), 4)?
+        defer Pager.close(move p)
+        let cat = read_catalog(mut p, .Current)?
+        let id = TreeId { raw: cat.trees.len().to_u32() }
+        cat.trees.push(TreeSpec {
+            id, root: pg(2), kind: .Clustered(TableId { raw: 0 }),
+            slots: [.Column(ColumnId { raw: 0 }), .Column(ColumnId { raw: 1 })],
+            order: [SortTerm { field: 0, coll: .Binary, direction: .Asc }],
+            unique: .Terms(1),
+        })
+        let tmp = tree_work()
+        begin(mut p, .Explicit)?
+        assert (try rebuild_clustered_tree(mut p, cat, id, mut tmp)) is .Err(.Corrupt)
+        assert !(p.phase is .Poisoned)
+        assert p.work.spool_top == 0
+        assert p.work.bits.chunks.is_empty()
+        assert p.work.bits.blocks.is_empty()
+        abort(mut p)?
+    }
+}

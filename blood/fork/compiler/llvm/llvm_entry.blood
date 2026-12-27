@@ -1,0 +1,208 @@
+/// The `@main` entry wrapper: CLI argument parsing for a reporting entry, the
+/// arena, the call, printing or settling the result, and the exits an uncaught failure takes.
+/// The exit an uncaught failure takes is the wrapper's whole contract, stated once here: every
+/// stream is flushed first (`fflush` of them all), then stdout is redirected onto stderr
+/// (`dup2`) so the error name and the failure trace land on stderr, and the process ends in
+/// `_exit(1)` — stdio is flushed by hand on that path and no atexit cleanup runs; drops
+/// already happened during the unwind and the trace reports their count. Checked at the IR level
+/// in `compiler/llvm/llvm_unit_entry_tests.blood` and `compiler/llvm/llvm_unit_rt_tests.blood`.
+namespace compiler;
+
+/// The entries `EntryAbi::check` refuses: a reporting entry parses only scalar and `bool`
+/// arguments, and a program takes none and returns `()` or `u8`, its exit code.
+/// The result enum's `variants[0].fields[0]` is in range because `verify_fn` already checked
+/// the fails shape (`VerifyRule.FailsShape`); link verifies every body before it checks an entry.
+pub fn check_entry(m: BirModule, f: BirFunction, abi: EntryAbi) fails { BodyGap } {
+    match abi {
+        EntryAbi.Library => ()
+        EntryAbi.Report => for i in 0..f.params.len() {
+            match m.types[f.params[i].ty.to_u64()] {
+                BirTypeNode.Bool | BirTypeNode.Scalar { scalar: _ } => ()
+                BirTypeNode.Unit | BirTypeNode.Struct { .. } | BirTypeNode.Enum { .. } | BirTypeNode.Tuple { .. } | BirTypeNode.Array { .. } | BirTypeNode.Slice { .. } | BirTypeNode.Str | BirTypeNode.Buf { .. } | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. } | BirTypeNode.Simd { .. } | BirTypeNode.View { .. } | BirTypeNode.Mut { .. } | BirTypeNode.RuntimeCell { .. } => fail BodyGap { reason: "report parameter: a reporting entry takes bool and scalar parameters; found ${check_entry_ty_name(m, f.params[i].ty)}" }
+            }
+        }
+        EntryAbi.Program => {
+            if f.params.len() > 0 { fail BodyGap { reason: "program parameters: a program's entry takes none (a reporting entry takes bool and scalar parameters); found ${f.params.len()}" } }
+            let ret: u32 = match f.fails { .Some(value) => value.variants[0].fields[0].ty, .None => f.return_type }
+            match m.types[ret.to_u64()] {
+                BirTypeNode.Unit => ()
+                BirTypeNode.Scalar { scalar } => if !(scalar is BirScalar.U8) { fail BodyGap { reason: "program result: a program's entry returns () or u8, its exit code; found ${check_entry_ty_name(m, ret)}" } }
+                BirTypeNode.Bool | BirTypeNode.Struct { .. } | BirTypeNode.Enum { .. } | BirTypeNode.Tuple { .. } | BirTypeNode.Array { .. } | BirTypeNode.Slice { .. } | BirTypeNode.Str | BirTypeNode.Buf { .. } | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. } | BirTypeNode.Simd { .. } | BirTypeNode.View { .. } | BirTypeNode.Mut { .. } | BirTypeNode.RuntimeCell { .. } => fail BodyGap { reason: "program result: a program's entry returns () or u8, its exit code; found ${check_entry_ty_name(m, ret)}" }
+            }
+        }
+    }
+}
+
+/// The one word a `check_entry` refusal names the found shape by, so the correction it states
+/// is concrete: the scalar's own spelling, and the kind word for everything else.
+pub fn check_entry_ty_name(m: BirModule, ty: u32) -> str {
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Unit => "()"
+        BirTypeNode.Bool => "bool"
+        BirTypeNode.Str => "str"
+        BirTypeNode.Scalar { scalar } => scalar_spelling(scalar)
+        BirTypeNode.Struct { def: _ } => "a struct"
+        BirTypeNode.Enum { def: _ } => "an enum"
+        BirTypeNode.Tuple { items: _ } => "a tuple"
+        BirTypeNode.Array { elem: _, len: _ } => "an array"
+        BirTypeNode.Simd { lane: _, width: _ } => "a simd vector"
+        BirTypeNode.Buf { elem: _ } => "a buf"
+        BirTypeNode.Fn { params: _, ret: _ } | BirTypeNode.Closure { params: _, ret: _ } => "a function"
+        BirTypeNode.Slice { elem: _ } => "a slice"
+        BirTypeNode.View { elem: _ } => "a view"
+        BirTypeNode.Mut { elem: _ } => "a mut view"
+        BirTypeNode.RuntimeCell { .. } => "a runtime cell"
+    }
+}
+
+// Ending a program on a result enum: split the entry's or a C callback's
+// result, and the cold exit that prints an uncaught error and its trace, then exits 1.
+
+/// `%fs_tag`, the variant index (variant payload offsets are computed per arm in `result_field_ptr`). Returns
+/// the tagged enum when it has one; a shared-niche result (`fails -> str`,
+/// [[compiler.shared_niche_layout]]) keeps every variant's field at `res` itself.
+pub fn push_result_tag(mut out: str, m: BirModule, mut memo: EmitMemo, res: str, def: u32) -> Option<TaggedEnum> fails { BodyGap } {
+    let l = body_layout(m, mut memo.abi, def)?
+    let tag = llvm_scalar(l.tag)
+    let al = scalar_layout(l.tag).align
+    let tagged = tagged_enum(m, mut memo, def)
+    match tagged {
+        .Some(value) => {
+            let ety = enum_type_name(value)
+            out.push("  %fs_tagp = getelementptr inbounds $ety, ptr $res, i64 0, i32 0\n  %fs_tag = load $tag, ptr %fs_tagp, align $al\n")
+        }
+        .None => if l.encoding is EnumEncoding.Niche { push_niche_result_tag(mut out, m, mut memo.abi, l, res, def)? } else { out.push("  %fs_tag = load $tag, ptr $res, align $al\n") }
+    }
+    tagged
+}
+
+/// A niche result's `%fs_tag` ([[compiler.push_niche_tag_text]]).
+pub fn push_niche_result_tag(mut out: str, m: BirModule, mut memo: AbiMemo, l: EnumLayout, res: str, def: u32) fails { BodyGap } {
+    let e = m.enums[body_enum_row(memo, def)?]
+    push_niche_tag_text(mut out, niche_tag(l, enum_tag_scalar(e), e.variants.len())?, res, "fs", "%fs_tag")
+}
+
+/// What reading a niche result's variant index needs with no type in hand, as an entry reads it:
+/// the niche word's offset and scalar, the index's scalar, and the value each variant but the
+/// dataful one stores there ([[compiler.encoded_unit]]; `values[dataful]` is unused).
+pub struct NicheTag { offset: u64, raw: BirScalar, logical: BirScalar, dataful: u32, values: Vec<u64> }
+
+pub fn niche_tag(l: EnumLayout, logical: BirScalar, count: u64) -> NicheTag fails { BodyGap } {
+    let EnumEncoding.Niche { niche } = l.encoding else { fail BodyGap { reason: "expected a niche result" } }
+    if count < 2 || niche.unit_count.to_u64() + 1 != count || niche.dataful_variant.to_u64() >= count { fail BodyGap { reason: "a niche result's variant count disagrees with its layout" } }
+    NicheTag { offset: niche.offset, raw: l.tag, logical, dataful: niche.dataful_variant, values: [encoded_unit(l, i.to_u32()) ?? 0 for i in 0..count] }
+}
+
+/// `dst` = the variant index of the niche value at `ptr`: the niche word, each other variant's
+/// value tested in turn as [[compiler.push_niche_tag]] does, temporaries `%<p>_..` and the last
+/// select named `dst`. Each test is `eq`, so a niche at 0 or in a gap never reads a payload as a unit.
+pub fn push_niche_tag_text(mut out: str, t: NicheTag, ptr: str, p: str, dst: str) {
+    let raw = llvm_scalar(t.raw)
+    let logical = llvm_scalar(t.logical)
+    let count = t.values.len()
+    let dv = t.dataful.to_u64()
+    out.push("  %${p}_np = getelementptr inbounds i8, ptr $ptr, i64 ${t.offset}\n  %${p}_nw = load $raw, ptr %${p}_np, align ${scalar_layout(t.raw).align}\n")
+    let cur: str = "$dv"
+    let last: u64 = if dv == count - 1 { count - 2 } else { count - 1 }
+    for i in 0..last {
+        if i != dv {
+            let name: str = "%${p}_t$i"
+            out.push("  %${p}_c$i = icmp eq $raw %${p}_nw, ${t.values[i]}\n  $name = select i1 %${p}_c$i, $logical $i, $logical $cur\n")
+            cur = name
+        }
+    }
+    out.push("  %${p}_c$last = icmp eq $raw %${p}_nw, ${t.values[last]}\n  $dst = select i1 %${p}_c$last, $logical $last, $logical $cur\n")
+}
+
+pub fn result_field_ptr(mut out: str, m: BirModule, mut memo: AbiMemo, res: str, v: u64, payload: Option<TaggedEnum>) -> str fails { BodyGap } {
+    match payload {
+        .None => res.clone()
+        .Some(value) => {
+            let voff = require_variant_payload_offset(m, mut memo, value.def, v.to_u32())?
+            let fslot = variant_field_slot(m, mut memo, value.def, v.to_u32(), 0)
+            out.push("  %fs_p$v = getelementptr inbounds i8, ptr $res, i64 $voff\n  %fs_f$v = getelementptr inbounds ${enum_variant_type_name(value, v.to_u32())}, ptr %fs_p$v, i64 0, i32 ${fslot}\n")
+            "%fs_f$v"
+        }
+    }
+}
+
+priv const PRINT_LABEL_FMT: str = "%s"
+
+priv fn fail_exit_error_name(error_names: Vec<str>, variant: u64) -> str {
+    let idx = variant - 1
+    if idx < error_names.len() && error_names[idx].len() != 0 {
+        error_names[idx].clone()
+    } else {
+        "unknown"
+    }
+}
+
+/// Interns the `%s` format string and each error type's display name for [[push_fail_exit]].
+priv fn collect_fail_exit_strings(result: BirEnumDef, error_names: Vec<str>, mut pool: StaticStrings) {
+    if result.variants.len() <= 1 { return }
+    pool_intern(mut pool, "@.pfmt_", PRINT_LABEL_FMT)
+    for v in 1..result.variants.len() {
+        pool_intern(mut pool, "@.perr_", fail_exit_error_name(error_names, v))
+    }
+}
+
+/// The cold exit for an uncaught error: print only the error type's name (never its payload
+/// fields), then drop it. The owner the error moved in is a value like any other, dropped after
+/// its report and before the exit, through the same guard and glue the success path uses for the
+/// entry's result.
+/// A fail exit's linkage comes from `memo.mode`: `LlvmEmitMode.Unit` emits `hidden` so other
+/// units' callers can declare the symbol, while `LlvmEmitMode.Module` keeps `internal`.
+priv fn push_fail_exit(mut out: str, m: BirModule, mut memo: EmitMemo, mut glue: Vec<u32>, pool: StaticStrings, result: BirEnumDef, error_names: Vec<str>) fails { BodyGap } {
+    let def = result.def
+    let tag = llvm_scalar(match memo_enum_row(memo.abi, def) { .Some(at) => enum_tag_scalar(m.enums[at.to_u64()]), .None => enum_tag_scalar(result) })
+    let fe_sym = memo_fail_exit_symbol(m, memo, def)?
+    let linkage: str = match memo.mode { LlvmEmitMode.Unit => "hidden", LlvmEmitMode.Module => "internal" }
+    out.push("define $linkage void ${fe_sym}(ptr %res) cold noreturn noinline #0 {\nentry:\n")
+    let payload = push_result_tag(mut out, m, mut memo, "%res", def)?
+    out.push("  %fs_fl = call i32 @fflush(ptr null)\n")
+    if memo_is_windows(memo) {
+        out.push("  %fs_dup = call i32 @_dup2(i32 2, i32 1)\n  %fs_herr = call ptr @GetStdHandle(i32 -12)\n  %fs_sh = call i32 @SetStdHandle(i32 -11, ptr %fs_herr)\n")
+    } else {
+        out.push("  %fs_dup = call i32 @dup2(i32 2, i32 1)\n")
+    }
+    out.push("  %fs_hd = call i32 (ptr, ...) @printf(ptr nonnull @.fail_head)\n  switch ")
+    out.push(tag)
+    out.push(" %fs_tag, label %fs_report [\n")
+    for v in 1..result.variants.len() {
+        out.push("    ")
+        out.push(tag)
+        out.push(" ")
+        out.push_u64(v)
+        out.push(", label %fs_err_")
+        out.push_u64(v)
+        out.push("\n")
+    }
+    out.push("  ]\n")
+    let glue_idx = GlueInternIndex {}
+    for v in 1..result.variants.len() {
+        push_ir_label_id(mut out, "fs_err_", v)
+        let fmt_sym = pool_sym(pool, PRINT_LABEL_FMT)?
+        let name_sym = pool_sym(pool, fail_exit_error_name(error_names, v))?
+        out.push("  %fs_nm$v = call i32 (ptr, ...) @printf(ptr nonnull $fmt_sym, ptr nonnull $name_sym)\n")
+        let fty: u32 = result.variants[v].fields[0].ty
+        if owns_buf(m, fty, mut memo.abi) {
+            let p = result_field_ptr(mut out, m, mut memo.abi, "%res", v, payload)?
+            let gid = intern_glue_indexed(mut glue, mut glue_idx, m, mut memo.abi, fty)
+            let tag = memo_glue_tag(m, memo, gid, fty)?
+            out.push("  call void @__blood_drop_${tag}(ptr nonnull $p)\n")
+        }
+        out.push("  br label %fs_report\n")
+    }
+    out.push("fs_report:\n  call void @__blood_fail_report() #1\n  unreachable\n}\n\n")
+}
+
+priv fn pool_intern(mut p: StaticStrings, prefix: str, text: str) {
+    let _ = str_pool_intern_row(mut p.texts, mut p.syms, mut p.rows, prefix, text)
+}
+
+priv fn pool_sym(p: StaticStrings, text: str) -> str fails { BodyGap } {
+    match str_pool_row(p.texts, p.rows, text) {
+        .Some(at) => p.syms[at].clone()
+        .None => fail BodyGap { reason: "uninterned print label" }
+    }
+}

@@ -1,0 +1,754 @@
+namespace blood.ingest;
+
+/// A sealed open-address table. The hash only chooses the start of a probe;
+/// the entire key decides equality. Loading a table copies two byte slabs,
+/// not one allocation, hash or insertion per declaration. Slots carry byte
+/// ranges, not machine pointers, and 0 length means vacant.
+@derive(bind.Pack)
+pub struct FrozenLookup<K, V> {
+    priv slots: Vec<u8> = []
+    priv rows: Vec<u8> = []
+}
+
+/// An empty table, for a field default outside `blood.ingest`, where a literal cannot name its fields.
+pub fn FrozenLookup.empty<K, V>() -> FrozenLookup<K, V> { FrozenLookup {} }
+
+/// Fixed 16-byte wire layout of one `FrozenLookup` slot:
+/// `+0` 8-byte LE key hash (`u64`), `+8` 4-byte LE row offset (`u32`),
+/// `+12` 4-byte LE row length (`u32`; `0` means vacant).
+priv const FROZEN_SLOT_BYTES: u64 = 16u64
+priv const FROZEN_SLOT_HASH_OFF: u64 = 0u64
+priv const FROZEN_SLOT_OFF_OFF: u64 = 8u64
+priv const FROZEN_SLOT_LEN_OFF: u64 = 12u64
+
+/// Inline `bind.Pack` record cost of `FrozenLookup` (`1` struct + `2 * 5` `Vec<u8>` slabs = `11`).
+priv const FROZEN_LOOKUP_PACK_COST: u64 = 11u64
+
+@derive(Copy)
+priv struct FrozenSlot {
+    hash: u64
+    off: u32
+    len: u32
+}
+
+@inline
+priv fn frozen_slot_decode(slots: [u8], pos: u64) -> FrozenSlot {
+    FrozenSlot {
+        hash: std.bytes.load_u64_le(slots, pos + FROZEN_SLOT_HASH_OFF),
+        off: std.bytes.load_u32_le(slots, pos + FROZEN_SLOT_OFF_OFF),
+        len: std.bytes.load_u32_le(slots, pos + FROZEN_SLOT_LEN_OFF),
+    }
+}
+
+@inline
+priv fn frozen_slot_decode_read_view(rv: std.rt.ReadView, pos: u64) -> Option<FrozenSlot> {
+    let raw: [u8; 16] = [0u8; 16]
+    if !rv.read_into(pos, mut raw) { return .None }
+    .Some(frozen_slot_decode(raw, 0u64))
+}
+
+@inline
+priv fn frozen_slot_encode(mut slots: buf<u8>, pos: u64, slot: FrozenSlot) {
+    std.bytes.store_u64_le(mut slots, pos + FROZEN_SLOT_HASH_OFF, slot.hash)
+    std.bytes.store_u32_le(mut slots, pos + FROZEN_SLOT_OFF_OFF, slot.off)
+    std.bytes.store_u32_le(mut slots, pos + FROZEN_SLOT_LEN_OFF, slot.len)
+}
+
+/// Cap speculative row-slab pre-reservation so skewed leading buckets never over-allocate.
+priv const FREEZE_RESERVE_MAX_PER_ROW: u64 = 512u64
+priv const FREEZE_RESERVE_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+struct FrozenLookupBuilder {
+    n: u64
+    size: u64
+    sample: u64
+    seen: u64 = 0u64
+    slots: Vec<u8>
+    rows: Vec<u8>
+}
+
+fn frozen_lookup_builder(n: u64) -> FrozenLookupBuilder {
+    let size = n * 2 + 1
+    // The first rows' mean packed width sizes the rest, so the row slab grows once, not by doubling.
+    FrozenLookupBuilder { n, size, sample: std.num.min<u64>(n, 32u64), slots: Vec.filled(size * FROZEN_SLOT_BYTES, 0u8), rows: [] }
+}
+
+priv fn frozen_lookup_maybe_reserve(mut b: FrozenLookupBuilder) {
+    if b.seen == b.sample && b.n > b.sample {
+        let rem = b.n - b.sample
+        let per = std.num.min<u64>((b.rows.len() + b.sample - 1u64) / b.sample + 8u64, FREEZE_RESERVE_MAX_PER_ROW)
+        let max_per = FREEZE_RESERVE_MAX_BYTES / rem
+        let add = if per > max_per { FREEZE_RESERVE_MAX_BYTES } else { per * rem }
+        if add > 0u64 { b.rows.reserve(add) }
+    }
+}
+
+fn FrozenLookupBuilder.insert<K: Eq + std.Hash + bind.Pack, V: bind.Pack>(mut b: FrozenLookupBuilder, key: K, value: V) {
+    let h = std.Hash.hash(key)
+    let at = b.rows.len()
+    bind.Pack.pack(key, mut b.rows.items)
+    bind.Pack.pack(value, mut b.rows.items)
+    frozen_lookup_claim(mut b, h, at)
+    frozen_lookup_maybe_reserve(mut b)
+}
+
+/// Inserts `key` and streams its packed value directly into `b.rows` via `write_value`,
+/// producing the same slot and row bytes as `FrozenLookupBuilder.insert` without materializing
+/// an intermediate owned value.
+priv fn frozen_lookup_insert_with<K: Eq + std.Hash + bind.Pack>(mut b: FrozenLookupBuilder, key: K, write_value: |mut buf<u8>| -> ()) {
+    let h = std.Hash.hash(key)
+    let at = b.rows.len()
+    bind.Pack.pack(key, mut b.rows.items)
+    write_value(mut b.rows.items)
+    frozen_lookup_claim(mut b, h, at)
+    frozen_lookup_maybe_reserve(mut b)
+}
+
+/// Appends `row`, already packed as `insert` packs a `(key, value)` whose key hashes to `h`, so a
+/// caller that packs rows elsewhere (on other threads) writes the slabs `insert` would. The caller
+/// reserves `rows` itself.
+priv fn frozen_lookup_insert_packed(mut b: FrozenLookupBuilder, h: u64, row: [u8]) {
+    let at = b.rows.len()
+    b.rows.push_bytes(row)
+    frozen_lookup_claim(mut b, h, at)
+}
+
+/// Points the first vacant slot probed from `h` at the row `rows[at..]` just appended.
+priv fn frozen_lookup_claim(mut b: FrozenLookupBuilder, h: u64, at: u64) {
+    let size = b.size
+    assert size > 0u64 && b.seen < size
+    let slot = h % size
+    for _ in 0..size {
+        let off = slot * FROZEN_SLOT_BYTES
+        if frozen_slot_decode(b.slots, off).len == 0u32 {
+            frozen_slot_encode(mut b.slots.items, off, FrozenSlot {
+                hash: h,
+                off: at.to_u32(),
+                len: (b.rows.len() - at).to_u32(),
+            })
+            b.seen += 1u64
+            return
+        }
+        slot += 1u64
+        if slot == size { slot = 0u64 }
+    }
+    assert false
+}
+
+fn frozen_lookup_finish<K, V>(move b: FrozenLookupBuilder) -> FrozenLookup<K, V> {
+    FrozenLookup { slots: b.slots, rows: b.rows }
+}
+
+fn frozen_lookup_bytes<K, V>(t: FrozenLookup<K, V>) -> u64 {
+    t.slots.len() + t.rows.len()
+}
+
+pub fn freeze_lookup<K: Eq + std.Hash + bind.Pack, V: bind.Pack>(table: Map<K, V>) -> FrozenLookup<K, V> {
+    let n = table.len()
+    let b = frozen_lookup_builder(n)
+    for i in 0..n {
+        b.insert<K, V>(table.keys.get(i), table.values.get(i))
+    }
+    frozen_lookup_finish<K, V>(move b)
+}
+
+/// Byte spans `[lo, hi)` of a `FrozenLookup`'s `slots` and `rows` slabs inside an enclosing buffer.
+@derive(Copy, Eq)
+pub struct FrozenLookupSpan {
+    slots_lo: u64 = 0u64
+    slots_hi: u64 = 0u64
+    rows_lo: u64 = 0u64
+    rows_hi: u64 = 0u64
+}
+
+/// Byte length of the `slots` slab referenced by `s`.
+pub fn FrozenLookupSpan.slots_len(s: FrozenLookupSpan) -> u64 { s.slots_hi - s.slots_lo }
+
+/// Byte length of the `rows` slab referenced by `s`.
+pub fn FrozenLookupSpan.rows_len(s: FrozenLookupSpan) -> u64 { s.rows_hi - s.rows_lo }
+
+/// Skip a packed `FrozenLookup` inside a `total_len`-byte payload without allocating or copying
+/// its two byte slabs, matching `@derive(bind.Pack)` framing, depth, and
+/// `FROZEN_LOOKUP_PACK_COST`. `read_len` decodes each slab's packed byte count at `r.at` and
+/// advances `r.at`.
+priv fn frozen_lookup_skip_with(
+    mut r: bind.Reader,
+    total_len: u64,
+    read_len: |mut bind.Reader| -> Option<u64>,
+) -> FrozenLookupSpan fails { std.Malformed } {
+    bind.enter_record(mut r, FROZEN_LOOKUP_PACK_COST)?
+    defer bind.leave(mut r)
+    let spans: [(u64, u64); 2] = [(0u64, 0u64); 2]
+    for i in 0u64..2u64 {
+        bind.enter(mut r)?
+        defer bind.leave(mut r)
+        let .Some(count) = read_len(mut r) else { fail std.Malformed { at: r.at } }
+        bind.charge(mut r, if count == 0u64 { 1u64 } else { count })?
+        let lo = r.at
+        if lo > total_len || count > total_len - lo {
+            r.at = total_len
+            fail std.Malformed { at: total_len }
+        }
+        r.at = lo + count
+        spans[i] = (lo, lo + count)
+    }
+    FrozenLookupSpan {
+        slots_lo: spans[0].0,
+        slots_hi: spans[0].1,
+        rows_lo: spans[1].0,
+        rows_hi: spans[1].1,
+    }
+}
+
+/// Skip a packed `FrozenLookup` in `bytes` without allocating or copying its two byte slabs.
+pub fn frozen_lookup_skip(bytes: [u8], mut r: bind.Reader) -> FrozenLookupSpan fails { std.Malformed } {
+    frozen_lookup_skip_with(mut r, bytes.len, |mut lr| {
+        (try bind.Pack.unpack<u64>(bytes, mut lr)).ok()
+    })?
+}
+
+/// True when `t` can hold at least one occupied row (vacant slots have `len == 0`, so every valid
+/// occupied slot requires non-empty `slots` and non-empty `rows`).
+@inline
+priv fn frozen_lookup_has_rows<K, V>(t: FrozenLookup<K, V>) -> bool {
+    t.slots.len() > 0u64 && t.rows.len() > 0u64
+}
+
+/// Linear-probe cursor over a `FrozenLookup` slot slab for a precomputed key hash.
+@derive(Copy)
+priv struct FrozenProbe {
+    slot: u64
+    rem: u64
+    size: u64
+    hash: u64
+}
+
+@inline
+priv fn frozen_probe_start(slots: [u8], hash: u64) -> FrozenProbe {
+    let size = slots.len / FROZEN_SLOT_BYTES
+    if size == 0u64 { return FrozenProbe { slot: 0u64, rem: 0u64, size: 0u64, hash } }
+    FrozenProbe { slot: hash % size, rem: size, size, hash }
+}
+
+/// Advance `p` to the next occupied slot matching `p.hash`, returning its `[lo, hi)` span in
+/// `rows`. Stops permanently on a vacant slot, full wrap, or out-of-bounds row span.
+@inline
+priv fn frozen_probe_next_row(
+    mut p: FrozenProbe,
+    slots: [u8],
+    rows: [u8],
+) -> Option<(u64, u64)> {
+    while p.rem > 0u64 {
+        let entry = frozen_slot_decode(slots, p.slot * FROZEN_SLOT_BYTES)
+        p.rem -= 1u64
+        p.slot += 1u64
+        if p.slot == p.size { p.slot = 0u64 }
+        if entry.len == 0u32 {
+            p.rem = 0u64
+            return .None
+        }
+        if entry.hash == p.hash {
+            let lo = entry.off.to_u64()
+            let hi = lo + entry.len.to_u64()
+            if hi > rows.len {
+                p.rem = 0u64
+                return .None
+            }
+            return .Some((lo, hi))
+        }
+    }
+    .None
+}
+
+/// Probe a packed open-address `FrozenLookup` directly over borrowed `slots` and `rows` slices.
+pub fn frozen_lookup_probe_slices<K: Eq + std.Hash + bind.Pack, V: bind.Pack>(slots: [u8], rows: [u8], key: K) -> Option<V> {
+    if slots.len < FROZEN_SLOT_BYTES || rows.len == 0u64 { return .None }
+    let p = frozen_probe_start(slots, std.Hash.hash(key))
+    while frozen_probe_next_row(mut p, slots, rows) is .Some((lo, hi)) {
+        let (held, value) = blood_core.unpacked<(K, V)>(rows[lo..hi]) ?? return .None
+        if held == key { return .Some(move value) }
+    }
+    .None
+}
+
+/// Maximum chunk size (bytes) accepted by [[ChunkAuth]]; matches BLAKE3's 8-wide SIMD lane width
+/// (8 × 1 KiB chunks) so every full-chunk verification stays on the aligned vectorized fast path
+/// with a small stack scratch buffer and ~0.4% digest-table overhead.
+pub const CHUNK_AUTH_MAX_BYTES: u64 = 8192u64
+
+/// Domain-separated 32-byte BLAKE3 digest of `chunk` bound to its zero-based chunk `index`.
+/// Hashing `chunk` first keeps full power-of-two chunks aligned on BLAKE3's SIMD fast path;
+/// appending the fixed 8-byte little-endian `index` prevents cross-chunk swapping and ambiguity.
+pub fn chunk_digest_with(mut hasher: std.hash.Blake3, chunk: [u8], index: u64) -> [u8; 32] {
+    hasher.reset()
+    hasher.update(chunk)
+    let tag: [u8; 8] = [
+        (index & 0xffu64).to_u8(),
+        ((index >> 8u64) & 0xffu64).to_u8(),
+        ((index >> 16u64) & 0xffu64).to_u8(),
+        ((index >> 24u64) & 0xffu64).to_u8(),
+        ((index >> 32u64) & 0xffu64).to_u8(),
+        ((index >> 40u64) & 0xffu64).to_u8(),
+        ((index >> 48u64) & 0xffu64).to_u8(),
+        ((index >> 56u64) & 0xffu64).to_u8(),
+    ]
+    hasher.update(tag)
+    hasher.finish()
+}
+
+/// Byte-wise fixed-loop comparison of `expected` against `table[at..at + 32]`.
+pub fn digest_eq_32(expected: [u8; 32], table: [u8], at: u64) -> bool {
+    if at > table.len || table.len - at < 32u64 { return false }
+    let diff = 0u8
+    for i in 0u64..32u64 {
+        diff = diff | (expected[i] ^ table[at + i])
+    }
+    diff == 0u8
+}
+
+/// Wait-free lazy per-chunk BLAKE3 verifier over `[data_lo, data_hi)` of an immutable
+/// `std.rt.ReadView`. Expected chunk digests are held in an owned buffer already authenticated by
+/// the enclosing frame header/trailer; each chunk is verified lazily on first read via a stack
+/// scratch copy (racing tasks may idempotently verify the same chunk before publishing its bit),
+/// and any mismatch or invalid read permanently latches `corrupt`.
+pub struct ChunkAuth {
+    priv domain: str
+    priv data_lo: u64
+    priv data_hi: u64
+    priv chunk_size: u64
+    priv digests: std.bytes.Bytes
+    priv verified: Vec<std.sync.Atomic<u64>>
+    priv corrupt: std.sync.Atomic<bool>
+}
+
+/// Inactive placeholder verifier (no chunks checked; `is_corrupt` stays `false`) used by owned
+/// or already-authenticated `FrozenCheckoutIndex` values so the verifier stays flat without
+/// wrapping an interior-mutable field inside an enum.
+pub fn ChunkAuth.empty() -> ChunkAuth {
+    ChunkAuth {
+        domain: "",
+        data_lo: 0u64,
+        data_hi: 0u64,
+        chunk_size: 0u64,
+        digests: std.bytes.Bytes.new(),
+        verified: [],
+        corrupt: std.sync.Atomic.new<bool>(false),
+    }
+}
+
+/// Whether `a` actively verifies chunks against an authenticated digest table.
+pub fn ChunkAuth.is_active(a: ChunkAuth) -> bool {
+    a.chunk_size != 0u64
+}
+
+/// Construct a [[ChunkAuth]] covering `[data_lo, data_hi)` with `chunk_size`-byte chunks.
+/// Returns `.None` if bounds are invalid, `chunk_size` is outside `1..=CHUNK_AUTH_MAX_BYTES`,
+/// or `digests` does not hold exact 32-byte digests for every chunk in the range.
+pub fn ChunkAuth.new(domain: str, data_lo: u64, data_hi: u64, chunk_size: u64, move digests: std.bytes.Bytes) -> Option<ChunkAuth> {
+    if chunk_size == 0u64 || chunk_size > CHUNK_AUTH_MAX_BYTES || data_lo >= data_hi { return .None }
+    let span = data_hi - data_lo
+    let chunk_count = (span - 1u64) / chunk_size + 1u64
+    if chunk_count > std.u64.MAX / 32u64 || digests.len() != chunk_count * 32u64 { return .None }
+    let words = (chunk_count - 1u64) / 64u64 + 1u64
+    let verified: Vec<std.sync.Atomic<u64>> = Vec.with_capacity<std.sync.Atomic<u64>>(words)
+    for _ in 0u64..words {
+        verified.push(std.sync.Atomic.new<u64>(0u64))
+    }
+    .Some(ChunkAuth {
+        domain: domain.clone(),
+        data_lo,
+        data_hi,
+        chunk_size,
+        digests: move digests,
+        verified: move verified,
+        corrupt: std.sync.Atomic.new<bool>(false),
+    })
+}
+
+/// Lower byte bound of the authenticated range in the backing `ReadView`.
+fn ChunkAuth.data_lo(a: ChunkAuth) -> u64 { a.data_lo }
+
+/// Exclusive upper byte bound of the authenticated range in the backing `ReadView`.
+fn ChunkAuth.data_hi(a: ChunkAuth) -> u64 { a.data_hi }
+
+/// Whether any previous verification against `a` detected corruption or an invalid read.
+pub fn ChunkAuth.is_corrupt(a: ChunkAuth) -> bool {
+    a.corrupt.load(std.sync.Ordering.Acquire)
+}
+
+@cold
+priv fn chunk_auth_verify_slow(a: ChunkAuth, rv: std.rt.ReadView, first: u64, last: u64) -> bool {
+    let hasher = std.hash.Blake3.derive_key(a.domain)
+    let dv = a.digests.view_of()
+    let bits = a.verified.view_of()
+    let scratch: [u8; 8192] = [0u8; 8192]
+    for c in first..last + 1u64 {
+        let word = c >> 6u64
+        let bit = 1u64 << (c & 63u64)
+        if (bits[word].load(std.sync.Ordering.Acquire) & bit) != 0u64 { continue }
+        let c_lo = a.data_lo + c * a.chunk_size
+        let c_len = std.num.min<u64>(a.data_hi - c_lo, a.chunk_size)
+        if !rv.read_into(c_lo, mut scratch[0u64..c_len]) {
+            a.corrupt.store(true, std.sync.Ordering.Release)
+            return false
+        }
+        let got = chunk_digest_with(mut hasher, scratch[0u64..c_len], c)
+        if !digest_eq_32(got, dv, c * 32u64) {
+            a.corrupt.store(true, std.sync.Ordering.Release)
+            return false
+        }
+        let _ = bits[word].fetch_or(bit, std.sync.Ordering.Release)
+    }
+    true
+}
+
+/// Verify every chunk of `rv` intersecting `[off, off + len)`. Once verified, subsequent calls
+/// hitting the same chunks are wait-free atomic bit tests with zero allocation or copying.
+pub fn ChunkAuth.verify_range(a: ChunkAuth, rv: std.rt.ReadView, off: u64, len: u64) -> bool {
+    if a.chunk_size == 0u64 { return true }
+    if a.corrupt.load(std.sync.Ordering.Acquire) { return false }
+    if off < a.data_lo || off > a.data_hi || len > a.data_hi - off {
+        a.corrupt.store(true, std.sync.Ordering.Release)
+        return false
+    }
+    if len == 0u64 { return true }
+    let rel = off - a.data_lo
+    let first = rel / a.chunk_size
+    let last = (rel + len - 1u64) / a.chunk_size
+    let bits = a.verified.view_of()
+    if first == last {
+        if (bits[first >> 6u64].load(std.sync.Ordering.Acquire) & (1u64 << (first & 63u64))) != 0u64 {
+            return true
+        }
+    } else {
+        let all = for c in first..last + 1u64 {
+            if (bits[c >> 6u64].load(std.sync.Ordering.Acquire) & (1u64 << (c & 63u64))) == 0u64 { break false }
+        } else { true }
+        if all { return true }
+    }
+    chunk_auth_verify_slow(a, rv, first, last)
+}
+
+priv fn frozen_lookup_probe_read_view<K: Eq + std.Hash + bind.Pack, V: bind.Pack>(rv: std.rt.ReadView, span: FrozenLookupSpan, auth: ChunkAuth, key: K) -> Option<V> {
+    if span.slots_lo > span.slots_hi || span.rows_lo > span.rows_hi { return .None }
+    let rv_len = rv.len()
+    assert span.slots_hi <= rv_len && span.rows_hi <= rv_len
+    let size = (span.slots_hi - span.slots_lo) / FROZEN_SLOT_BYTES
+    if size == 0u64 { return .None }
+    let rows_len = span.rows_hi - span.rows_lo
+    let h = std.Hash.hash(key)
+    let slot = h % size
+    for _ in 0..size {
+        let at = span.slots_lo + slot * FROZEN_SLOT_BYTES
+        if !auth.verify_range(rv, at, FROZEN_SLOT_BYTES) { return .None }
+        let .Some(entry) = frozen_slot_decode_read_view(rv, at) else {
+            if auth.is_active() { auth.corrupt.store(true, std.sync.Ordering.Release) }
+            return .None
+        }
+        if entry.len == 0u32 { return .None }
+        if entry.hash == h {
+            let lo = entry.off.to_u64()
+            let len = entry.len.to_u64()
+            if len > bind.MAX_PACK_BYTES || lo + len > rows_len { return .None }
+            if !auth.verify_range(rv, span.rows_lo + lo, len) { return .None }
+            let row_buf = Vec.filled<u8>(len, 0u8)
+            let ok = {
+                let dst: [u8] = row_buf.items.slice_u8_mut(0u64, len)
+                rv.read_into(span.rows_lo + lo, mut dst)
+            }
+            if !ok {
+                if auth.is_active() { auth.corrupt.store(true, std.sync.Ordering.Release) }
+                return .None
+            }
+            let (held, value) = blood_core.unpacked<(K, V)>(row_buf.view_of()) ?? return .None
+            if held == key { return .Some(move value) }
+        }
+        slot += 1u64
+        if slot == size { slot = 0u64 }
+    }
+    .None
+}
+
+/// Probe a packed `FrozenLookup` span inside an OS-mapped `ReadView` or in-memory `Bytes` backing,
+/// authenticating touched mapped chunks through `auth` when active.
+priv fn frozen_lookup_probe_backing_verified<K: Eq + std.Hash + bind.Pack, V: bind.Pack>(backing: std.MmapTableBacking, span: FrozenLookupSpan, auth: ChunkAuth, key: K) -> Option<V> {
+    match backing {
+        .Mapped { rv } => frozen_lookup_probe_read_view<K, V>(rv, span, auth, key)
+        .Mem { bytes } => {
+            if auth.is_active() {
+                auth.corrupt.store(true, std.sync.Ordering.Release)
+                return .None
+            }
+            let view = bytes.view_of()
+            if span.slots_lo > span.slots_hi || span.slots_hi > view.len || span.rows_lo > span.rows_hi || span.rows_hi > view.len {
+                return .None
+            }
+            frozen_lookup_probe_slices<K, V>(view[span.slots_lo..span.slots_hi], view[span.rows_lo..span.rows_hi], key)
+        }
+    }
+}
+
+pub fn FrozenLookup.probe<K: Eq + std.Hash + bind.Pack, V: bind.Pack>(t: FrozenLookup<K, V>, key: K) -> Option<V> {
+    frozen_lookup_probe_slices<K, V>(t.slots.view_of(), t.rows.view_of(), key)
+}
+
+/// Decode every occupied `(key, value)` entry stored in `t` in slot order.
+/// Returns `.None` if `t`'s slot/row bounds, vacant-slot zeros, span disjointness, stored key hash,
+/// open-address probe chain, or duplicate keys are malformed.
+pub fn FrozenLookup.entries<K: Eq + std.Hash + bind.Pack, V: bind.Pack>(t: FrozenLookup<K, V>) -> Option<Vec<(K, V)>> {
+    let slots = t.slots.view_of()
+    let rows = t.rows.view_of()
+    if slots.len == 0u64 { return if rows.len == 0u64 { .Some([]) } else { .None } }
+    if slots.len % FROZEN_SLOT_BYTES != 0u64 { return .None }
+    let size = slots.len / FROZEN_SLOT_BYTES
+    let spans: Vec<(u64, u64)> = []
+    for slot in 0u64..size {
+        let entry = frozen_slot_decode(slots, slot * FROZEN_SLOT_BYTES)
+        if entry.len == 0u32 {
+            if entry.off != 0u32 || entry.hash != 0u64 { return .None }
+            continue
+        }
+        let lo = entry.off.to_u64()
+        let len = entry.len.to_u64()
+        if len > bind.MAX_PACK_BYTES || lo > rows.len || len > rows.len - lo { return .None }
+        spans.push((lo, lo + len))
+    }
+    if spans.len() == 0u64 {
+        return if rows.len == 0u64 { .Some([]) } else { .None }
+    }
+    spans.sort_unstable()
+    let prev_hi: u64 = 0u64
+    for sp in spans {
+        if sp.0 != prev_hi { return .None }
+        prev_hi = sp.1
+    }
+    if prev_hi != rows.len { return .None }
+    let out: Vec<(K, V)> = Vec.with_capacity(spans.len())
+    let slot_to_out: Vec<Option<u64>> = Vec.filled(size, .None)
+    for slot in 0u64..size {
+        let entry = frozen_slot_decode(slots, slot * FROZEN_SLOT_BYTES)
+        if entry.len == 0u32 { continue }
+        let lo = entry.off.to_u64()
+        let len = entry.len.to_u64()
+        let pair = blood_core.unpacked<(K, V)>(rows[lo..lo + len]) ?? return .None
+        let h = std.Hash.hash(pair.0)
+        if h != entry.hash { return .None }
+        let p = h % size
+        while p != slot {
+            let pe = frozen_slot_decode(slots, p * FROZEN_SLOT_BYTES)
+            if pe.len == 0u32 { return .None }
+            if pe.hash == h {
+                if slot_to_out[p] is .Some(oi) {
+                    if out[oi].0 == pair.0 { return .None }
+                } else {
+                    let plo = pe.off.to_u64()
+                    let plen = pe.len.to_u64()
+                    let (prev_k, _) = blood_core.unpacked<(K, V)>(rows[plo..plo + plen]) ?? return .None
+                    if prev_k == pair.0 { return .None }
+                }
+            }
+            p += 1u64
+            if p == size { p = 0u64 }
+        }
+        slot_to_out[slot] = .Some(out.len())
+        out.push(move pair)
+    }
+    .Some(move out)
+}
+
+/// The immutable side of R1. The overlay owns all files of its packages,
+/// while `privs` keeps frozen sibling-visible `(ns, name) -> (unit_path, lineage)` buckets
+/// (omitting file-only private companions, which stay in `keys` for exact own-file lookup, and
+/// checking package and trust in `NameIndex.lookup_priv_pkg`) so expanding frozen `trait_outputs`
+/// resolves same-package sibling privates identically to ordinary staging. Public names, exact M1
+/// keys and even nonce-minted lineages must still be disjoint.
+@derive(bind.Pack)
+pub struct FrozenNames {
+    keys: FrozenLookup<BindKey, Lineage> = FrozenLookup {}
+    ordinals: FrozenLookup<Lineage, u64> = FrozenLookup {}
+    exports: FrozenLookup<str, bool> = FrozenLookup {}
+    members: FrozenLookup<str, Vec<str>> = FrozenLookup {}
+    privs: FrozenLookup<CatalogName, Vec<(str, Lineage)>> = FrozenLookup {}
+    trait_outputs: Vec<(Lineage, TraitDeriveOutputs)> = []
+}
+
+/// Freeze `keys` and `ordinals` into a deterministic, packable `FrozenNames`, omitting
+/// `file_only` private keys from the sibling-lookup `privs` table while retaining them in
+/// `keys` and `ordinals` so exact own-file probes and disjointness checks remain intact without
+/// changing the packed `FrozenNames` layout. Non-empty public `extra_exports` (such as
+/// `BindKey.Impl` store names) enter `exports` only, leaving `members` unchanged.
+pub fn freeze_names(
+    keys: Map<BindKey, Lineage>,
+    ordinals: Map<Lineage, u64>,
+    file_only: Set<BindKey>,
+    extra_exports: Vec<str> = Vec.new(),
+) -> FrozenNames {
+    // Count the public and private names first, so the maps take their room in one allocation.
+    let exported = 0u64
+    let nested = 0u64
+    let priv_count = 0u64
+    for k in keys.keys_view() {
+        match k {
+            .Item { scope: .Public, ns, .. } => {
+                exported = exported + 1u64
+                if ns != "" { nested = nested + 1u64 }
+            }
+            .Item { scope: .Private { .. }, .. } => {
+                if file_only.len() == 0 || !file_only.contains(k) { priv_count = priv_count + 1u64 }
+            }
+            .Impl { .. } => ()
+        }
+    }
+    let exports: Map<str, bool> = Map.with_capacity<str, bool>(exported + extra_exports.len())
+    let members: Map<str, Vec<str>> = Map.with_capacity<str, Vec<str>>(nested)
+    let privs: Map<CatalogName, Vec<(str, Lineage)>> = Map.with_capacity<CatalogName, Vec<(str, Lineage)>>(priv_count)
+    for i in 0..keys.len() {
+        match keys.keys.get(i) {
+            .Item { scope: .Public, ns, name } => {
+                let full = blood.declared_join(ns, name)
+                exports.insert(full.clone(), true)
+                // Keep even a currently unowned namespace. A project can supply
+                // the owner. Verification belongs to the combined name universe.
+                if ns != "" { members.push_entry<str, str>(name.clone(), full) }
+            }
+            .Item { scope: .Private { unit_path }, ns, name } => {
+                if file_only.len() == 0 || !file_only.contains(keys.keys.get(i)) {
+                    let ck = CatalogName { ns: ns.clone(), name: name.clone() }
+                    privs.push_entry<CatalogName, (str, Lineage)>(move ck, (unit_path.clone(), keys.values.get(i)))
+                }
+            }
+            .Impl { .. } => ()
+        }
+    }
+    for name in extra_exports {
+        if name != "" && !vis_is_private(name) { exports.insert_str_view(name, true) }
+    }
+    for i in 0..privs.len() {
+        if privs.values.get(i).len() > 1u64 {
+            privs.with_value_mut(i, |mut xs| {
+                xs.sort_unstable()
+            })
+        }
+    }
+    FrozenNames {
+        keys: freeze_lookup(keys),
+        ordinals: freeze_lookup(ordinals),
+        exports: freeze_lookup(exports),
+        members: freeze_lookup(members),
+        privs: if privs.len() == 0u64 { FrozenLookup {} } else { freeze_lookup(privs) },
+    }
+}
+
+/// Whether any non-empty `owner.member` child name hits a frozen public export.
+priv fn FrozenNames.any_member_exported(base: FrozenNames, owner: str, members: [str]) -> bool {
+    for member in members {
+        if member != "" && base.exports.probe("${owner}.${member}") is .Some { return true }
+    }
+    false
+}
+
+/// A possible shadow or nonce conflict goes to the complete importer;
+/// it owns all collision diagnostics and the fallback lineage allocator.
+/// `FrozenNames` omits `service_ops` and `reserved_members`, so any non-private
+/// declaration whose immediate parent prefix or member child hits `base.exports`
+/// (including synthetic `@derive` companions in `local.entries`) also falls back.
+fn FrozenNames.disjoint(base: FrozenNames, infos: Vec<M1FileInfo>, local: NameIndex) -> bool {
+    if base.keys.slots.len() == 0 && base.exports.slots.len() == 0 { return true }
+    for info in infos {
+        for d in info.decls {
+            if d.store_name == "" { continue }
+            let s = d.store_name
+            if base.exports.probe(s) is .Some || base.keys.probe(d.key) is .Some { return false }
+            if vis_is_private(s) { continue }
+            let dot = ing_last_dot(s)
+            if dot > 0 && dot < s.len() && base.exports.probe(s[0..dot]) is .Some { return false }
+            if d.extra is .Some(ei) {
+                let ex = info.extras[ei.to_u64()]
+                if ex.service_ops is .Some(ops) && base.any_member_exported(s, ops.view_of()) {
+                    return false
+                }
+                if ex.reserved_members.len() > 0
+                    && base.any_member_exported(s, ex.reserved_members.view_of()) { return false }
+            }
+        }
+    }
+    for k in local.entries.keys_view() {
+        if k is .Item { scope: .Public, ns, .. } && ns != "" && base.exports.probe(ns) is .Some {
+            return false
+        }
+    }
+    for lin in local.used_lineages.items_view() {
+        if base.ordinals.probe(lin) is .Some { return false }
+    }
+    true
+}
+
+/// Decode each occupied slot of `t` and report `true` if the table is malformed or any stored
+/// private owner path (not already in `by_file` or `seen`) changes package or trust across `pkgs`.
+priv fn frozen_privs_any_reclassified(
+    t: FrozenLookup<CatalogName, Vec<(str, Lineage)>>,
+    by_file: Map<str, Vec<BindKey>>,
+    mut seen: Set<str>,
+    before_pkgs: Vec<blood.PkgMeta>,
+    after_pkgs: Vec<blood.PkgMeta>,
+) -> bool {
+    let nbytes = t.slots.len()
+    if nbytes == 0 { return t.rows.len() > 0 }
+    if nbytes % FROZEN_SLOT_BYTES != 0 { return true }
+    let size = nbytes / FROZEN_SLOT_BYTES
+    let row_len = t.rows.len()
+    let rows = t.rows.view_of()
+    let occupied: u64 = 0
+    for slot in 0..size {
+        let at = slot * FROZEN_SLOT_BYTES
+        let entry = frozen_slot_decode(t.slots, at)
+        if entry.len == 0u32 { continue }
+        occupied += 1
+        let lo = entry.off.to_u64()
+        let len = entry.len.to_u64()
+        if lo + len > row_len { return true }
+        let (_, cands) = blood_core.unpacked<(CatalogName, Vec<(str, Lineage)>)>(rows[lo..lo + len]) ?? return true
+        for cand in cands {
+            if by_file.index_of_str_opt(cand.0) is .Some(_) || !seen.insert_str_view(cand.0) { continue }
+            if sv3_file_reclassified(cand.0, before_pkgs, after_pkgs) { return true }
+        }
+    }
+    occupied == 0 && row_len > 0
+}
+
+/// Only suffixes actually mentioned in this capture need frozen buckets.
+fn add_frozen_dots(ix: NameIndex, infos: Vec<M1FileInfo>, mut dots: DotIndex) {
+    if ix.frozen.members.slots.len() == 0 { return }
+    let keep_resolved = dots.pre_sorted && dots.resolved.len() == dots.by_member.len()
+    if !keep_resolved { dots.resolved.clear() }
+    let seen: Set<str> = []
+    for info in infos {
+        for m in info.refs.dot_members {
+            if m.len == 0u64 || !seen.insert_str_view(m) { continue }
+            let .Some(bucket) = ix.frozen.members.probe(m) else { continue }
+            let pos = dots.by_member.ensure_str<Vec<str>>(m, [])
+            if keep_resolved && pos == dots.resolved.len() { dots.resolved.push([]) }
+            for full in move bucket {
+                if full.len <= m.len { continue }
+                let dot = full.len - m.len - 1u64
+                if dot == 0u64 || full.byte(dot) != '.' || !full.ends_with(m) { continue }
+                let (ok, olin) = bd_dot_owner_info(ix, full[0u64..dot])
+                if ok {
+                    if keep_resolved {
+                        let d = ing_last_dot(full)
+                        let (ol, ol_lin) = if d == dot { (dot.to_u32(), olin) }
+                            else if d < full.len { (d.to_u32(), bd_hit_public_opt(ix, full[0u64..d])) }
+                            else { (0u32, Option<Lineage>.None) }
+                        dots.resolved[pos].push(DotResolved { name: full.clone(), lineage: bd_hit_public_opt(ix, full), owner_len: ol, owner_lineage: ol_lin })
+                    }
+                    dots.by_member.push_at<str, str>(pos, move full)
+                }
+            }
+            if keep_resolved {
+                bd_sort_resolved_bucket(mut dots.by_member, mut dots.resolved, pos)
+            } else {
+                dots.by_member.with_value_mut(pos, |mut xs| { xs.sort(); xs.dedup() })
+            }
+        }
+    }
+}

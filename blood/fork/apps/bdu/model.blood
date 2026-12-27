@@ -1,0 +1,332 @@
+/// Flat arena tree for `bdu`: exact 32-byte `Node` records, CSR contiguous children,
+/// directory-only `DirMeta`, packed single-`Bytes` `NameSlab`, and deterministic sorting.
+namespace bdu
+
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy) pub struct NodeId { raw: u32 }
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy) pub struct HardlinkId { raw: u32 }
+@derive(std.Eq, std.Show, Copy) pub struct NameOff { raw: u32 }
+pub const ROOT_ID: NodeId = NodeId { raw: 0u32 }
+
+@derive(std.Eq, std.Show, Copy) pub enum EntryKind { File, Dir, Symlink, Other }
+@derive(std.Eq, std.Show, Copy) pub enum ExcludeKind { None, Pattern, OtherFs, KernFs, Firmlink, CacheTag, Cycle }
+@derive(std.Eq, std.Show, Copy) pub enum SortKey { Size, Apparent, Name, Count }
+@derive(std.Eq, std.Show, Copy) pub enum SortOrder { Desc, Asc }
+
+pub const SCAN_PENDING: u8 = 0u8
+pub const SCAN_SCANNING: u8 = 1u8
+pub const SCAN_DONE: u8 = 2u8
+pub const FLAG_READ_ERR: u16 = 0x0020u16
+pub const FLAG_HARDLINK: u16 = 0x0040u16
+pub const FLAG_DATALESS: u16 = 0x0100u16
+pub const FLAG_COMPRESSED: u16 = 0x0400u16
+pub const FLAG_DELETED: u16 = 0x1000u16
+
+@derive(std.Eq, std.Show, Copy) pub struct ItemFlags { bits: u16 }
+
+pub fn pack_flags(kind: EntryKind, excl: ExcludeKind, extra: u16) -> ItemFlags {
+    let k: u16 = match kind { EntryKind.File => 0u16, EntryKind.Dir => 1u16, EntryKind.Symlink => 2u16, EntryKind.Other => 3u16 }
+    let e: u16 = match excl { ExcludeKind.None => 0u16, ExcludeKind.Pattern => 1u16, ExcludeKind.OtherFs => 2u16, ExcludeKind.KernFs => 3u16, ExcludeKind.Firmlink => 4u16, ExcludeKind.CacheTag => 5u16, ExcludeKind.Cycle => 6u16 }
+    ItemFlags { bits: k | (e << 2u16) | (extra & 0xFFE0u16) }
+}
+@inline pub fn ItemFlags.kind(f: ItemFlags) -> EntryKind {
+    let k: u16 = f.bits & 3u16
+    if k == 0u16 { EntryKind.File } else if k == 1u16 { EntryKind.Dir } else if k == 2u16 { EntryKind.Symlink } else { EntryKind.Other }
+}
+@inline pub fn ItemFlags.exclude(f: ItemFlags) -> ExcludeKind {
+    let e: u16 = (f.bits >> 2u16) & 7u16
+    if e == 0u16 { ExcludeKind.None } else if e == 1u16 { ExcludeKind.Pattern } else if e == 2u16 { ExcludeKind.OtherFs } else if e == 3u16 { ExcludeKind.KernFs }
+    else if e == 4u16 { ExcludeKind.Firmlink } else if e == 5u16 { ExcludeKind.CacheTag } else if e == 6u16 { ExcludeKind.Cycle } else { ExcludeKind.None }
+}
+@inline pub fn ItemFlags.has(f: ItemFlags, bit: u16) -> bool { (f.bits & bit) != 0u16 }
+@inline pub fn ItemFlags.with(f: ItemFlags, bit: u16) -> ItemFlags { ItemFlags { bits: f.bits | bit } }
+
+@derive(Copy)
+pub struct Node { dsize: u64, asize: u64, parent: NodeId, aux: u32, name_off: NameOff, name_len: u16, flags: ItemFlags }
+@derive(Copy)
+pub struct DirMeta { node: NodeId, child_start: u32, child_len: u32, hl_stamp: u32, items: u64, mtime: i64, own_dsize: u64, own_asize: u64, dev_idx: u32, scan_state: u8, ino: u64 = 0u64 }
+pub struct ScanErrDiag { path: str, code: i32 }
+pub struct NameSlab { bytes: std.bytes.Bytes }
+
+pub fn NameSlab.new() -> NameSlab { NameSlab { bytes: std.bytes.Bytes.with_capacity(4096u64) } }
+@inline pub fn NameSlab.empty() -> NameSlab { NameSlab { bytes: std.bytes.Bytes.new() } }
+pub fn NameSlab.push_bytes(mut slab: NameSlab, raw: [u8]) -> (NameOff, u16) {
+    let off: u32 = slab.bytes.len().to_u32()
+    let take: u64 = if raw.len <= 65535u64 { raw.len } else if std.bytes.is_valid_utf8(raw) { clamp_utf8_prefix(raw, 65535u64) } else { 65535u64 }
+    slab.bytes.push_bytes(raw[0..take]); (NameOff { raw: off }, take.to_u16())
+}
+pub fn NameSlab.push_str(mut slab: NameSlab, s: str) -> (NameOff, u16) {
+    let off: u32 = slab.bytes.len().to_u32()
+    let take: u64 = if s.len <= 65535u64 { s.len } else { std.text.floor_char_boundary(s, 65535u64) }
+    slab.bytes.push_str(s[0..take]); (NameOff { raw: off }, take.to_u16())
+}
+pub fn NameSlab.get(slab: NameSlab, off: NameOff, len: u16) -> str {
+    let from: u64 = off.raw.to_u64(); bytes_to_str_lossy(slab.bytes, from, from + len.to_u64())
+}
+@inline pub fn prefix8_be(s: [u8]) -> u64 {
+    let n: u64 = s.len
+    if n >= 8u64 { return std.bytes.load_u64_be(s, 0u64) }
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n { w = w | (s[i].to_u64() << ((7u64 - i) * 8u64)); i += 1u64 }
+    w
+}
+@inline pub fn cmp_byte_slices(a: [u8], b: [u8]) -> std.Ordering {
+    let common: u64 = if a.len < b.len { a.len } else { b.len }
+    let i: u64 = 0u64
+    while i + 8u64 <= common {
+        let wa: u64 = std.bytes.load_u64_be(a, i)
+        let wb: u64 = std.bytes.load_u64_be(b, i)
+        if wa != wb { return if wa < wb { std.Ordering.Less } else { std.Ordering.Greater } }
+        i += 8u64
+    }
+    while i < common {
+        if a[i] != b[i] { return if a[i] < b[i] { std.Ordering.Less } else { std.Ordering.Greater } }
+        i += 1u64
+    }
+    a.len.cmp(b.len)
+}
+@inline pub fn NameSlab.cmp_at(slab: NameSlab, a_off: NameOff, a_len: u16, b_off: NameOff, b_len: u16) -> std.Ordering {
+    if a_off.raw == b_off.raw && a_len == b_len { return std.Ordering.Equal }
+    let ao: u64 = a_off.raw.to_u64(); let bo: u64 = b_off.raw.to_u64()
+    cmp_byte_slices(slab.bytes.view_range(ao, ao + a_len.to_u64()), slab.bytes.view_range(bo, bo + b_len.to_u64()))
+}
+pub fn NameSlab.push_into(slab: NameSlab, off: NameOff, len: u16, mut out: std.bytes.Bytes) {
+    { let from: u64 = off.raw.to_u64(); out.push_bytes(slab.bytes.view_range(from, from + len.to_u64())) }
+}
+pub fn NameSlab.push_json_raw_into(slab: NameSlab, off: NameOff, len: u16, mut out: std.bytes.Bytes) {
+    { let from: u64 = off.raw.to_u64(); push_json_raw_bytes(mut out, slab.bytes.view_range(from, from + len.to_u64())) }
+}
+pub fn NameSlab.contains_ci_at(slab: NameSlab, off: NameOff, len: u16, needle: str) -> bool {
+    if needle.len == 0u64 { return true }
+    let hlen: u64 = len.to_u64()
+    if needle.len > hlen { return false }
+    {
+        let raw: [u8] = slab.bytes.view_of(); let base: u64 = off.raw.to_u64()
+        for i in 0..(hlen - needle.len + 1u64) {
+            let ok: bool = for j in 0..needle.len { if std.text.ascii_lower(raw[base + i + j]) != std.text.ascii_lower(needle.byte(j)) { break false } } else { true }
+            if ok { return true }
+        }
+        false
+    }
+}
+
+pub fn clamp_mtime_u32(mtime: i64) -> u32 {
+    if mtime <= 0i64 { 0u32 } else if mtime.to_u64() > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { mtime.to_u32() }
+}
+
+pub struct Tree {
+    root_path: str, root_raw: std.bytes.Bytes = std.bytes.Bytes.new(), follow_root: bool = false, root_ino: u64 = 0u64,
+    nodes: Vec<Node>, children: Vec<NodeId>, dirs: Vec<DirMeta>, names: NameSlab,
+    diag_errors: Vec<ScanErrDiag> = [], devs: Vec<u64>, dev_index: std.Map<u64, u32> = std.Map.new(), hl: HardlinkTable, hl_epoch: u32, count_links: bool = false,
+    /// The scan followed symlinks, so a file's identity is `(dev, ino)` even when `nlink == 1`.
+    deref: bool = false,
+    /// Multi-operand scans record every non-directory entry's identity, so a later operand can be
+    /// deduplicated against what an earlier one already paid for (GNU `du`'s one-inode-one-count).
+    track_inodes: bool = false,
+    inodes: Vec<TrackedInode> = [],
+    file_count: u64, symlink_count: u64 = 0u64, dir_count: u64, error_count: u64, excluded_count: u64,
+}
+
+pub fn Tree.new(root_path: str, root_name: str, root_dev: u64, own_dsize: u64, own_asize: u64, mtime: i64) -> Tree {
+    let names: NameSlab = NameSlab.new()
+    let (name_off, name_len) = names.push_str(root_name)
+    let nodes: Vec<Node> = Vec.with_capacity(256u64)
+    nodes.push(Node { dsize: own_dsize, asize: own_asize, parent: ROOT_ID, aux: 0u32, name_off, name_len, flags: pack_flags(EntryKind.Dir, ExcludeKind.None, 0u16) })
+    let dirs: Vec<DirMeta> = Vec.with_capacity(64u64)
+    dirs.push(DirMeta { node: ROOT_ID, child_start: 0u32, child_len: 0u32, hl_stamp: 0u32, items: 0u64, mtime, own_dsize, own_asize, dev_idx: 0u32, scan_state: SCAN_PENDING })
+    Tree {
+        root_path: root_path.clone(), root_raw: std.bytes.Bytes.new(), follow_root: false, nodes, children: Vec.with_capacity(256u64), dirs, names,
+        diag_errors: [], devs: [root_dev], hl: HardlinkTable.new(), hl_epoch: 0u32,
+        file_count: 0u64, symlink_count: 0u64, dir_count: 1u64, error_count: 0u64, excluded_count: 0u64,
+    }
+}
+/// Replaces the root node's name with the exact bytes the filesystem returned, and keeps them as
+/// `root_raw`, so `-o` and `--json` name a non-UTF-8 root by its bytes instead of a lossy U+FFFD
+/// rendering. `root_path` stays the UTF-8 rendering every `str` layer reads.
+pub fn Tree.set_root_raw(mut t: Tree, raw: [u8]) {
+    if raw.len == 0u64 { return }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len)
+    bytes.push_bytes(raw)
+    t.root_raw = move bytes
+    let (off, len) = t.names.push_bytes(raw)
+    t.nodes[0].name_off = off
+    t.nodes[0].name_len = len
+}
+/// Interns a filesystem device id into `t.devs` and returns its 32-bit arena index.
+/// Scans linearly up to 16 distinct devices to avoid allocating for typical single-filesystem
+/// scans, then promotes into `t.dev_index` for O(1) amortized lookups.
+pub fn Tree.intern_dev(mut t: Tree, dev: u64) -> u32 {
+    if t.dev_index.is_empty() {
+        for i in 0..t.devs.len() { if t.devs[i] == dev { return i.to_u32() } }
+        if t.devs.len() < 16u64 {
+            let idx: u32 = t.devs.len().to_u32()
+            t.devs.push(dev)
+            return idx
+        }
+        for i in 0..t.devs.len() { t.dev_index.insert(t.devs[i], i.to_u32()) }
+    } else if t.dev_index.get_cloned(dev) is .Some(idx) {
+        return idx
+    }
+    let idx: u32 = t.devs.len().to_u32()
+    t.devs.push(dev)
+    t.dev_index.insert(dev, idx)
+    idx
+}
+pub fn Tree.name_of(t: Tree, id: NodeId) -> str { let n: Node = t.nodes[id.raw.to_u64()]; t.names.get(n.name_off, n.name_len) }
+pub fn Tree.push_root_raw_into(t: Tree, mut out: std.bytes.Bytes) { if t.root_raw.len() > 0u64 { out.push_bytes(t.root_raw.view_of()) } else { out.push_str(t.root_path) } }
+pub fn Tree.push_raw_leaf_into(t: Tree, id: NodeId, mut out: std.bytes.Bytes) { t.push_name_into(id, mut out) }
+pub fn Tree.push_name_into(t: Tree, id: NodeId, mut out: std.bytes.Bytes) { let n: Node = t.nodes[id.raw.to_u64()]; t.names.push_into(n.name_off, n.name_len, mut out) }
+@inline pub fn Tree.kind_of(t: Tree, id: NodeId) -> EntryKind { t.nodes[id.raw.to_u64()].flags.kind() }
+@inline pub fn Tree.is_dir(t: Tree, id: NodeId) -> bool { t.kind_of(id) is EntryKind.Dir }
+@inline pub fn Tree.is_deleted(t: Tree, id: NodeId) -> bool { t.nodes[id.raw.to_u64()].flags.has(FLAG_DELETED) }
+@inline pub fn Tree.items_of(t: Tree, id: NodeId) -> u64 { if t.is_dir(id) { t.dirs[t.nodes[id.raw.to_u64()].aux.to_u64()].items } else { 1u64 } }
+@inline pub fn Tree.bytes_of(t: Tree, id: NodeId, apparent: bool) -> u64 { let n: Node = t.nodes[id.raw.to_u64()]; if apparent { n.asize } else { n.dsize } }
+
+pub fn Tree.single_child_dir(t: Tree, id: NodeId) -> Option<NodeId> {
+    if !t.is_dir(id) { return .None }
+    let dm: DirMeta = t.dirs[t.nodes[id.raw.to_u64()].aux.to_u64()]
+    let cs: u64 = dm.child_start.to_u64()
+    let only_dir: Option<NodeId> = .None
+    for i in cs..(cs + dm.child_len.to_u64()) {
+        let cid: NodeId = t.children[i]
+        let cn: Node = t.nodes[cid.raw.to_u64()]
+        if cn.flags.has(FLAG_DELETED) || !(cn.flags.exclude() is ExcludeKind.None) { continue }
+        if !(cn.flags.kind() is EntryKind.Dir) || (only_dir is .Some(_)) { return .None }
+        only_dir = .Some(cid)
+    }
+    only_dir
+}
+
+/// Root-to-`id` path. Ancestors up to 64 deep collect in a 256 B stack array (no heap); only deeper
+/// chains spill the remaining ancestors into a `Vec`.
+pub fn Tree.push_path_into(t: Tree, id: NodeId, mut out: std.bytes.Bytes) {
+    t.push_root_raw_into(mut out)
+    if id == ROOT_ID { return }
+    push_path_sep_if_needed(mut out)
+    t.push_rel_path_into(id, mut out)
+}
+
+/// Relative path below `ROOT_ID` without the shared root prefix (for deterministic tie-breaks).
+pub fn Tree.push_rel_path_into(t: Tree, id: NodeId, mut out: std.bytes.Bytes) {
+    if id == ROOT_ID { return }
+    let leaf_n: Node = t.nodes[id.raw.to_u64()]
+    if leaf_n.parent == ROOT_ID { t.names.push_into(leaf_n.name_off, leaf_n.name_len, mut out); return }
+    let stack: [u32; 64] = [0u32; 64]
+    let depth: u64 = 0u64; let cur: NodeId = id
+    while cur != ROOT_ID && depth < 64u64 { stack[depth] = cur.raw; depth += 1u64; cur = t.nodes[cur.raw.to_u64()].parent }
+    let sep: u8 = dir_trail_sep(std.os.target_os())
+    let first: bool = true
+    if cur != ROOT_ID {
+        let overflow: Vec<NodeId> = []
+        while cur != ROOT_ID { overflow.push(cur); cur = t.nodes[cur.raw.to_u64()].parent }
+        out.reserve((64u64 + overflow.len()) * 16u64)
+        let k: u64 = overflow.len()
+        while k > 0u64 {
+            k -= 1u64
+            if !first { out.push_byte(sep) }
+            first = false
+            t.push_name_into(overflow[k], mut out)
+        }
+    } else {
+        out.reserve(depth * 16u64)
+    }
+    let k: u64 = depth
+    while k > 0u64 {
+        k -= 1u64
+        if !first { out.push_byte(sep) }
+        first = false
+        t.push_name_into(NodeId { raw: stack[k] }, mut out)
+    }
+}
+
+pub fn Tree.path_of(t: Tree, id: NodeId) -> str {
+    if id == ROOT_ID { return t.root_path.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(t.root_path.len + 64u64)
+    t.push_path_into(id, mut out); bytes_to_str_lossy(out, 0u64, out.len())
+}
+
+priv fn cmp_nodes_inner(t: Tree, a: NodeId, b: NodeId, key: SortKey, order: SortOrder, dirs_first: bool) -> std.Ordering {
+    let ai: u64 = a.raw.to_u64(); let bi: u64 = b.raw.to_u64()
+    let na: Node = t.nodes[ai]; let nb: Node = t.nodes[bi]
+    if dirs_first {
+        let ad: bool = na.flags.kind() is EntryKind.Dir; let bd: bool = nb.flags.kind() is EntryKind.Dir
+        if ad != bd { return if ad { std.Ordering.Less } else { std.Ordering.Greater } }
+    }
+    let asc: bool = order is SortOrder.Asc
+    let primary: std.Ordering = match key {
+        SortKey.Size => if asc { na.dsize.cmp(nb.dsize) } else { nb.dsize.cmp(na.dsize) },
+        SortKey.Apparent => if asc { na.asize.cmp(nb.asize) } else { nb.asize.cmp(na.asize) },
+        SortKey.Count => if asc { t.items_of(a).cmp(t.items_of(b)) } else { t.items_of(b).cmp(t.items_of(a)) },
+        SortKey.Name => if asc { t.names.cmp_at(na.name_off, na.name_len, nb.name_off, nb.name_len) } else { t.names.cmp_at(nb.name_off, nb.name_len, na.name_off, na.name_len) },
+    }
+    if !(primary is std.Ordering.Equal) { return primary }
+    let nc: std.Ordering = t.names.cmp_at(na.name_off, na.name_len, nb.name_off, nb.name_len)
+    if !(nc is std.Ordering.Equal) { return nc }
+    ai.cmp(bi)
+}
+@derive(Copy)
+priv struct NodeSortKey { priv pri: u64, priv pfx: u64, priv id: NodeId }
+
+priv fn sort_node_key_runs(t: Tree, mut ks: Vec<NodeSortKey>, key: SortKey, order: SortOrder) {
+    let n: u64 = ks.len()
+    let asc: bool = order is SortOrder.Asc
+    let lo: u64 = 0u64
+    while lo < n {
+        let p0: u64 = ks[lo].pri
+        let hi: u64 = lo + 1u64
+        while hi < n && ks[hi].pri == p0 { hi += 1u64 }
+        let rlen: u64 = hi - lo
+        if rlen > 1u64 {
+            if rlen >= 64u64 && !(key is SortKey.Name) {
+                { let sl: [NodeSortKey] = ks.slice_mut(lo, hi); sl.sort_by_key(|k: NodeSortKey| -> u64 { k.pfx }) }
+                let ql: u64 = lo
+                while ql < hi {
+                    let f0: u64 = ks[ql].pfx
+                    let qh: u64 = ql + 1u64
+                    while qh < hi && ks[qh].pfx == f0 { qh += 1u64 }
+                    if qh - ql > 1u64 {
+                        let sl: [NodeSortKey] = ks.slice_mut(ql, qh)
+                        sl.sort_unstable_by(|a: NodeSortKey, b: NodeSortKey| -> std.Ordering { cmp_nodes_inner(t, a.id, b.id, key, order, false) })
+                    }
+                    ql = qh
+                }
+            } else {
+                let sl: [NodeSortKey] = ks.slice_mut(lo, hi)
+                sl.sort_unstable_by(|a: NodeSortKey, b: NodeSortKey| -> std.Ordering {
+                    if a.pfx != b.pfx { return if (a.pfx < b.pfx) != ((key is SortKey.Name) && !asc) { std.Ordering.Less } else { std.Ordering.Greater } }
+                    cmp_nodes_inner(t, a.id, b.id, key, order, false)
+                })
+            }
+        }
+        lo = hi
+    }
+}
+
+pub fn Tree.sort_ids(t: Tree, mut ids: Vec<NodeId>, key: SortKey, order: SortOrder, dirs_first: bool) {
+    let n: u64 = ids.len()
+    if n < 2u64 { return }
+    if n >= 64u64 && !dirs_first {
+        let asc: bool = order is SortOrder.Asc
+        let nb: [u8] = t.names.bytes.view_of()
+        let ks: Vec<NodeSortKey> = Vec.with_capacity(n)
+        for i in 0..n {
+            let id: NodeId = ids[i]
+            let nd: Node = t.nodes[id.raw.to_u64()]
+            let no: u64 = nd.name_off.raw.to_u64()
+            let pfx: u64 = prefix8_be(nb[no..(no + nd.name_len.to_u64())])
+            let raw_p: u64 = match key {
+                SortKey.Size => nd.dsize,
+                SortKey.Apparent => nd.asize,
+                SortKey.Count => t.items_of(id),
+                SortKey.Name => pfx,
+            }
+            let pri: u64 = if asc { raw_p } else { std.u64.MAX - raw_p }
+            ks.push(NodeSortKey { pri, pfx, id })
+        }
+        ks.sort_by_key(|k: NodeSortKey| -> u64 { k.pri })
+        sort_node_key_runs(t, mut ks, key, order)
+        for i in 0..n { ids[i] = ks[i].id }
+        return
+    }
+    ids.sort_unstable_by(|a: NodeId, b: NodeId| -> std.Ordering { cmp_nodes_inner(t, a, b, key, order, dirs_first) })
+}

@@ -1,0 +1,673 @@
+/// Span-preserving editor for `package.blood` manifests.
+///
+/// Parses the manifest through `blood.parse_data_expr` and replaces only the narrow byte slice
+/// owned by the inserted, updated, or removed `Dep { .. }` entry. Every byte outside the edited
+/// span (comments, blank lines, field ordering, indentation, and LF/CRLF endings) stays identical.
+namespace blood.drive_core;
+
+/// Which dependency list field on `Package { .. }` a manifest edit targets.
+@derive(Copy, Eq)
+pub enum DepListField {
+    Deps
+    TestDeps
+}
+
+/// The result of a span-preserving edit to a `package.blood` file.
+/// When `changed` is `false`, `text` is byte-identical to the input source.
+@derive(Eq)
+pub struct ManifestEditOutcome {
+    text: str
+    changed: bool
+}
+
+@derive(Copy)
+priv struct MeSpan { priv raw: blood.TextSpan }
+
+priv fn MeSpan.lo(s: MeSpan) -> u64 { s.raw.lo.to_u64() }
+priv fn MeSpan.hi(s: MeSpan) -> u64 { s.raw.hi.to_u64() }
+
+@derive(Copy)
+priv struct MeLineEnd { priv before_eol: u64, priv after_eol: u64, priv has_comment: bool }
+
+priv struct MeDepItem { priv name: str, priv span: MeSpan }
+
+priv struct MePackage {
+    priv pkg: MeSpan
+    priv open_brace: u64
+    priv field_vals: Vec<MeSpan>
+    priv field_start: Option<u64>
+    priv target_list: Option<MeSpan>
+    priv target_items: Vec<MeDepItem>
+    priv other_items: Vec<MeDepItem>
+}
+
+priv fn me_field_name(field: DepListField) -> str {
+    match field { DepListField.Deps => "deps", DepListField.TestDeps => "test_deps" }
+}
+
+priv fn me_span_bounds(src: str, sp: blood.TextSpan, field: str) -> MeSpan fails { ManifestError } {
+    let lo = sp.lo.to_u64()
+    let hi = sp.hi.to_u64()
+    if lo > hi || hi > src.len() || !std.text.is_char_boundary(src, lo) || !std.text.is_char_boundary(src, hi) {
+        fail ManifestError.WrongShape { at: sp, field: field.clone(), want: "valid UTF-8 byte span" }
+    }
+    MeSpan { raw: sp }
+}
+
+priv fn me_push_str_field(mut parts: Vec<str>, key: str, value: str) {
+    if value != "" { parts.push("${key}: ${blood.print.quoted_item(value)}") }
+}
+
+priv fn me_check_dep_spec(dep: DepSpec, at: blood.TextSpan) fails { ManifestError } {
+    if dep.name == "" {
+        fail ManifestError.WrongShape { at, field: "name", want: "a non-empty dependency name" }
+    }
+    match dep.source {
+        DepSource.Workspace | DepSource.Blood => ()
+        DepSource.Path { path } => if path == "" {
+            fail ManifestError.WrongShape { at, field: "path", want: "a non-empty local path for a Path dependency" }
+        }
+        DepSource.Git { url, .. } => if url == "" {
+            fail ManifestError.WrongShape { at, field: "url", want: "a non-empty url for a Git dependency" }
+        }
+    }
+}
+
+priv fn me_source_eq(a: DepSource, b: DepSource) -> bool {
+    match (a, b) {
+        (DepSource.Workspace, DepSource.Workspace) => true
+        (DepSource.Blood, DepSource.Blood) => true
+        (DepSource.Path { path: pa }, DepSource.Path { path: pb }) => pa == pb
+        (DepSource.Git { url: ua, rev: ra, tag: ta, branch: ba, version: va, hash: ha, path: pa },
+         DepSource.Git { url: ub, rev: rb, tag: tb, branch: bb, version: vb, hash: hb, path: pb }) =>
+            ua == ub && ra == rb && ta == tb && ba == bb && va == vb && ha == hb && pa == pb
+        _ => false
+    }
+}
+
+priv fn me_dep_eq(a: DepSpec, b: DepSpec) -> bool {
+    if a.name != b.name || a.allow_ffi != b.allow_ffi || !me_source_eq(a.source, b.source) {
+        return false
+    }
+    lock_caps_merge(a.caps, []) == lock_caps_merge(b.caps, [])
+        && lock_names_sorted(a.allow_callbacks) == lock_names_sorted(b.allow_callbacks)
+}
+
+/// Render `dep` as one canonical single-line `Dep { .. }` entry.
+/// Empty and default fields are omitted, and `caps` and `allow_callbacks` are sorted and
+/// deduplicated so repeated upserts render byte-identically.
+pub fn manifest_render_dep(dep: DepSpec) -> str {
+    let parts: Vec<str> = ["name: ${blood.print.quoted_item(dep.name)}"]
+    match dep.source {
+        DepSource.Workspace => ()
+        DepSource.Blood => parts.push("source: .Blood")
+        DepSource.Path { path } => {
+            let sp: Vec<str> = []
+            me_push_str_field(mut sp, "path", path)
+            parts.push("source: .Path { ${std.text.join(sp, ", ")} }")
+        }
+        DepSource.Git { url, rev, tag, branch, version, hash, path } => {
+            let sp: Vec<str> = []
+            me_push_str_field(mut sp, "url", url)
+            me_push_str_field(mut sp, "version", version)
+            me_push_str_field(mut sp, "rev", rev)
+            me_push_str_field(mut sp, "tag", tag)
+            me_push_str_field(mut sp, "branch", branch)
+            me_push_str_field(mut sp, "hash", hash)
+            me_push_str_field(mut sp, "path", path)
+            parts.push("source: .Git { ${std.text.join(sp, ", ")} }")
+        }
+    }
+    if dep.caps.len() > 0 { parts.push("caps: ${lock_caps_text(lock_caps_merge(dep.caps, []))}") }
+    if dep.allow_ffi { parts.push("allow_ffi: true") }
+    if dep.allow_callbacks.len() > 0 {
+        let quoted: Vec<str> = [blood.print.quoted_item(cb) for cb in lock_names_sorted(dep.allow_callbacks)]
+        parts.push("allow_callbacks: [${std.text.join(quoted, ", ")}]")
+    }
+    "Dep { ${std.text.join(parts, ", ")} }"
+}
+
+priv fn me_skip_trivia(src: str, start: u64, limit: u64) -> u64 {
+    let bs: [u8] = src
+    let i: u64 = start
+    while i < limit {
+        let b = bs[i]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { i += 1 }
+        else if b == '/' && i + 1 < limit && bs[i + 1] == '/' {
+            i += 2
+            while i < limit && bs[i] != '\n' { i += 1 }
+        } else { break }
+    }
+    i
+}
+
+priv fn me_skip_hspace(src: str, start: u64, limit: u64) -> u64 {
+    let bs: [u8] = src
+    let i: u64 = start
+    while i < limit && (bs[i] == ' ' || bs[i] == '\t') { i += 1 }
+    i
+}
+
+priv fn me_has_newline(src: str, start: u64, limit: u64) -> bool {
+    let bs: [u8] = src
+    for i in start..limit { if bs[i] == '\n' { return true } }
+    false
+}
+
+/// Whether `src[start..limit]` (an inter-AST trivia gap outside string literals) holds a `//`
+/// comment.
+priv fn me_has_comment(src: str, start: u64, limit: u64) -> bool {
+    let bs: [u8] = src
+    let i: u64 = start
+    while i < limit {
+        let b = bs[i]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ',' { i += 1 }
+        else { return b == '/' && i + 1 < limit && bs[i + 1] == '/' }
+    }
+    false
+}
+
+priv fn me_find_comma(src: str, start: u64, limit: u64) -> Option<u64> {
+    let i = me_skip_trivia(src, start, limit)
+    if i < limit && src.byte(i) == ',' { .Some(i) } else { .None }
+}
+
+priv fn me_eol(src: str) -> str {
+    let bs: [u8] = src
+    for i in 0..bs.len {
+        if bs[i] == '\n' { return if i > 0 && bs[i - 1] == '\r' { "\r\n" } else { "\n" } }
+    }
+    "\n"
+}
+
+priv fn me_line_start(src: str, pos: u64) -> u64 {
+    let bs: [u8] = src
+    let i: u64 = pos
+    while i > 0 && bs[i - 1] != '\n' { i -= 1 }
+    i
+}
+
+priv fn me_only_hspace_before(src: str, pos: u64) -> bool {
+    me_skip_hspace(src, me_line_start(src, pos), pos) == pos
+}
+
+priv fn me_line_indent(src: str, pos: u64) -> str {
+    let ls = me_line_start(src, pos)
+    src[ls..me_skip_hspace(src, ls, src.len())].clone()
+}
+
+/// If only horizontal space, at most one `,`, and an optional trailing `//` comment precede the
+/// line break after `after_item` (within `limit`), return the line-break boundaries and whether a
+/// trailing comment appeared.
+priv fn me_own_line_end(src: str, after_item: u64, limit: u64) -> Option<MeLineEnd> {
+    let bs: [u8] = src
+    let p = me_skip_hspace(src, after_item, limit)
+    if p < limit && bs[p] == ',' { p = me_skip_hspace(src, p + 1u64, limit) }
+    let has_comment = false
+    if p + 1u64 < limit && bs[p] == '/' && bs[p + 1u64] == '/' {
+        has_comment = true
+        p += 2u64
+        while p < limit && bs[p] != '\n' { p += 1u64 }
+    } else if p < limit && bs[p] == '\r' { p += 1u64 }
+    if p < limit && bs[p] == '\n' {
+        let before_eol = if p > after_item && bs[p - 1u64] == '\r' { p - 1u64 } else { p }
+        .Some(MeLineEnd { before_eol, after_eol: p + 1u64, has_comment })
+    } else { .None }
+}
+
+priv fn me_splice2(src: str, lo1: u64, hi1: u64, r1: str, lo2: u64, hi2: u64, r2: str, at: blood.TextSpan, field: str) -> str fails { ManifestError } {
+    let n = src.len()
+    if lo1 > hi1 || hi1 > lo2 || lo2 > hi2 || hi2 > n
+        || !std.text.is_char_boundary(src, lo1) || !std.text.is_char_boundary(src, hi1)
+        || !std.text.is_char_boundary(src, lo2) || !std.text.is_char_boundary(src, hi2) {
+        fail ManifestError.WrongShape { at, field: field.clone(), want: "valid UTF-8 byte spans" }
+    }
+    let out = std.text.with_capacity(n - (hi1 - lo1) - (hi2 - lo2) + r1.len() + r2.len())
+    if lo1 > 0 { out.push(src[0..lo1]) }
+    if r1.len() > 0 { out.push(r1) }
+    if lo2 > hi1 { out.push(src[hi1..lo2]) }
+    if r2.len() > 0 { out.push(r2) }
+    if hi2 < n { out.push(src[hi2..n]) }
+    out
+}
+
+priv fn me_splice(src: str, lo: u64, hi: u64, repl: str, at: blood.TextSpan, field: str) -> str fails { ManifestError } {
+    me_splice2(src, lo, hi, repl, hi, hi, "", at, field)?
+}
+
+priv fn me_inspect_dep_list(src: str, tree: blood.Surface, list_id: blood.SurfaceExprId, list_name: str, existing: Set<str>) -> (MeSpan, Vec<MeDepItem>) fails { ManifestError } {
+    let le = tree.exprs[list_id.index()]
+    let ls = me_span_bounds(src, le.span, list_name)?
+    if ls.hi() == 0u64 || ls.hi() < ls.lo() + 2u64 || src.byte(ls.lo()) != '[' || src.byte(ls.hi() - 1u64) != ']' {
+        fail ManifestError.WrongShape { at: le.span, field: list_name.clone(), want: "a bracketed list of Dep" }
+    }
+    let item_ids: Vec<blood.SurfaceExprId> = match le.kind {
+        blood.SurfaceExprKind.List { items } => items.clone()
+        _ => fail ManifestError.WrongShape { at: le.span, field: list_name.clone(), want: "a bracketed list of Dep" }
+    }
+    let items: Vec<MeDepItem> = []
+    let seen = Set.new<str>()
+    let item_prev = ls.lo() + 1u64
+    for it in item_ids {
+        let ie = tree.exprs[it.index()]
+        let ispan = me_span_bounds(src, ie.span, list_name)?
+        let parsed = pkg_dep(tree, it, .Some(list_name.clone()))?
+        if ispan.hi() == 0u64 || ispan.lo() < item_prev || ispan.hi() > ls.hi() - 1u64 || ispan.hi() <= ispan.lo() || src.byte(ispan.hi() - 1u64) != '}' {
+            fail ManifestError.WrongShape { at: ie.span, field: list_name.clone(), want: "a Dep entry" }
+        }
+        if !seen.insert_str_view(parsed.name) {
+            fail ManifestError.DuplicateKey { at: ie.span, field: list_name.clone(), key: parsed.name }
+        }
+        if existing.contains_str(parsed.name) {
+            fail ManifestError.WrongShape {
+                at: ie.span,
+                field: list_name.clone(),
+                want: "dependency '${parsed.name}' is already in deps (deps are also available to tests); remove it from test_deps",
+            }
+        }
+        items.push(MeDepItem { name: parsed.name, span: ispan })
+        item_prev = ispan.hi()
+    }
+    (ls, items)
+}
+
+/// Inspect a parsed `Package { .. }` expression, validate both `deps` and `test_deps` (refusing
+/// duplicates within either list or overlap across them, matching `pkg_package`), and locate the
+/// target dependency list.
+priv fn me_inspect(src: str, tree: blood.Surface, root: blood.SurfaceExprId, field: str) -> MePackage fails { ManifestError } {
+    let root_expr = tree.exprs[root.index()]
+    let pkg = me_span_bounds(src, root_expr.span, "Package")?
+    let (tag, fields) = pkg_tag(tree, root, "Package")?
+    if tag != "Package" { fail ManifestError.ExpectedTag { at: root_expr.span, want: "Package" } }
+    let _ = pkg_need(tree, root, fields, "Package", "name")?
+    let head_hi: u64 = match root_expr.kind {
+        blood.SurfaceExprKind.Construct { head, .. } => me_span_bounds(src, tree.exprs[head.index()].span, "Package")?.hi()
+        _ => fail ManifestError.ExpectedTag { at: root_expr.span, want: "Package" }
+    }
+    if pkg.hi() == 0u64 || pkg.hi() > src.len() || pkg.hi() < head_hi + 2u64 || src.byte(pkg.hi() - 1u64) != '}' {
+        fail ManifestError.WrongShape { at: root_expr.span, field: "Package", want: "a braced Package literal" }
+    }
+    let close_brace = pkg.hi() - 1u64
+    let open_brace = me_skip_trivia(src, head_hi, close_brace)
+    if open_brace >= close_brace || src.byte(open_brace) != '{' {
+        fail ManifestError.WrongShape { at: root_expr.span, field: "Package", want: "a braced Package literal" }
+    }
+    let field_vals: Vec<MeSpan> = []
+    let seen_fields = Set.new<str>()
+    let prev_hi = open_brace + 1u64
+    let deps_id: Option<blood.SurfaceExprId> = .None
+    let test_deps_id: Option<blood.SurfaceExprId> = .None
+    let field_start: Option<u64> = .None
+    for f in fields {
+        let vs = me_span_bounds(src, tree.exprs[f.value.index()].span, f.name)?
+        if !seen_fields.insert_str_view(f.name) {
+            fail ManifestError.DuplicateKey { at: vs.raw, field: "Package", key: f.name.clone() }
+        }
+        if vs.lo() < prev_hi || vs.hi() > close_brace {
+            fail ManifestError.WrongShape { at: vs.raw, field: f.name.clone(), want: "ordered Package field spans" }
+        }
+        let name_at = me_skip_trivia(src, prev_hi, vs.lo())
+        let f_start = if name_at < vs.lo() { name_at } else { vs.lo() }
+        if f.name == "deps" { deps_id = .Some(f.value) }
+        if f.name == "test_deps" { test_deps_id = .Some(f.value) }
+        if f.name == field { field_start = .Some(f_start) }
+        field_vals.push(vs)
+        let np = me_skip_trivia(src, vs.hi(), close_brace)
+        prev_hi = if np < close_brace && src.byte(np) == ',' { np + 1u64 } else { vs.hi() }
+    }
+    let target_list: Option<MeSpan> = .None
+    let target_items: Vec<MeDepItem> = []
+    let other_items: Vec<MeDepItem> = []
+    let dep_names = Set.new<str>()
+    if deps_id is .Some(did) {
+        let (ls, items) = me_inspect_dep_list(src, tree, did, "deps", dep_names)?
+        for i in 0..items.len() { let _ = dep_names.insert_str_view(items[i].name) }
+        if field == "deps" {
+            target_list = .Some(ls)
+            target_items = items
+        } else {
+            other_items = items
+        }
+    }
+    if test_deps_id is .Some(tid) {
+        let (ls, items) = me_inspect_dep_list(src, tree, tid, "test_deps", dep_names)?
+        if field == "test_deps" {
+            target_list = .Some(ls)
+            target_items = items
+        } else {
+            other_items = items
+        }
+    }
+    MePackage { pkg, open_brace, field_vals, field_start, target_list, target_items, other_items }
+}
+
+priv fn me_parse_and_validate(src: str, fname: str) -> MePackage fails { blood.Rejected, ManifestError } {
+    let (tree, root) = blood.parse_data_expr(src)?
+    let info = me_inspect(src, tree, root, fname)?
+    let _ = pkg_decode(src)?
+    info
+}
+
+priv fn me_find_dep(items: Vec<MeDepItem>, name: str) -> Option<u64> {
+    for i in 0..items.len() { if items[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn me_comma_style(src: str, spans: Vec<MeSpan>, close: u64) -> (bool, Option<u64>) {
+    let n = spans.len()
+    if n == 0 { return (false, .None) }
+    let tc = me_find_comma(src, spans[n - 1].hi(), close)
+    if tc is .Some(_) { return (true, tc) }
+    for i in 0..(n - 1) {
+        if me_find_comma(src, spans[i].hi(), spans[i + 1].lo()) is .Some(_) { return (true, .None) }
+    }
+    (false, .None)
+}
+
+priv fn me_indent_step(src: str, pkg_lo: u64, field_indent: str) -> str {
+    let base = me_line_indent(src, pkg_lo)
+    if field_indent.len() > base.len() && field_indent.starts_with(base) {
+        field_indent[base.len()..field_indent.len()].clone()
+    } else { "    " }
+}
+
+priv fn me_detect_field_indent(src: str, info: MePackage) -> str {
+    if info.field_vals.len() > 0 {
+        let lo = info.field_vals[0].lo()
+        let np = me_skip_trivia(src, info.open_brace + 1, lo)
+        let anchor = if np < lo { np } else { lo }
+        if me_only_hspace_before(src, anchor) { return me_line_indent(src, anchor) }
+    }
+    "${me_line_indent(src, info.pkg.lo())}    "
+}
+
+/// Append `entry` to a non-empty braced or bracketed container `container`, preserving inline vs
+/// multi-line layout, existing comma style, and comments.
+priv fn me_append_container(src: str, container: MeSpan, spans: Vec<MeSpan>, entry: str, item_indent: str, close_indent: str, eol: str, field: str) -> str fails { ManifestError } {
+    let close = container.hi() - 1
+    let last_hi = spans[spans.len() - 1].hi()
+    let (any_comma, tc) = me_comma_style(src, spans, close)
+    if !me_has_newline(src, container.lo(), container.hi()) {
+        return match tc {
+            .Some(cp) => me_splice(src, cp, cp + 1, ", ${entry},", container.raw, field)?
+            .None => me_splice(src, last_hi, last_hi, ", ${entry}", container.raw, field)?
+        }
+    }
+    let has_tc = tc is .Some(_)
+    let need_comma = !has_tc && any_comma
+    let suffix = if has_tc { "," } else { "" }
+    let (lo2, hi2, r2) = if me_only_hspace_before(src, close) {
+        let ins = me_line_start(src, close)
+        (ins, ins, "${item_indent}${entry}${suffix}${eol}")
+    } else {
+        let after = match tc { .Some(cp) => cp + 1, .None => last_hi }
+        (after, close, "${eol}${item_indent}${entry}${suffix}${eol}${close_indent}")
+    }
+    if need_comma { me_splice2(src, last_hi, last_hi, ",", lo2, hi2, r2, container.raw, field)? }
+    else { me_splice(src, lo2, hi2, r2, container.raw, field)? }
+}
+
+priv fn me_remove_from_list(src: str, ls: MeSpan, items: Vec<MeDepItem>, idx: u64, eol: str, field: str) -> str fails { ManifestError } {
+    let n = items.len()
+    let item = items[idx].span
+    let close = ls.hi() - 1u64
+    let next_bound = if idx + 1u64 < n { items[idx + 1u64].span.lo() } else { close }
+    let after_comma = me_find_comma(src, item.hi(), next_bound)
+    let before_comma: Option<u64> = if idx > 0 { me_find_comma(src, items[idx - 1u64].span.hi(), item.lo()) } else { .None }
+    let starts_line = me_only_hspace_before(src, item.lo())
+    let owns_end = me_own_line_end(src, item.hi(), next_bound)
+    let owns_line = me_has_newline(src, ls.lo(), ls.hi()) && starts_line && (owns_end is .Some(_))
+    let line_lo = me_line_start(src, item.lo())
+    let del_lo = if starts_line { line_lo } else { item.lo() }
+    if n == 1u64 {
+        let has_before = me_has_comment(src, ls.lo() + 1u64, line_lo)
+        let has_after = match owns_end {
+            .Some(le) => me_has_comment(src, le.after_eol, close)
+            .None => match after_comma {
+                .Some(cp) => me_has_comment(src, cp + 1u64, close)
+                .None => me_has_comment(src, item.hi(), close)
+            }
+        }
+        if has_before || has_after {
+            if owns_end is .Some(le) {
+                if starts_line {
+                    if after_comma is .Some(cp) {
+                        if cp >= le.after_eol {
+                            return me_splice2(src, line_lo, le.after_eol, "", cp, cp + 1u64, "", ls.raw, field)?
+                        }
+                    }
+                    return me_splice(src, line_lo, le.after_eol, "", ls.raw, field)?
+                }
+                if after_comma is .Some(cp) {
+                    if cp >= le.after_eol {
+                        return me_splice2(src, ls.lo() + 1u64, le.after_eol, eol, cp, cp + 1u64, "", ls.raw, field)?
+                    }
+                }
+                return me_splice(src, ls.lo() + 1u64, le.after_eol, eol, ls.raw, field)?
+            }
+            let stop = match after_comma { .Some(cp) => cp + 1u64, .None => item.hi() }
+            return me_splice(src, del_lo, me_skip_hspace(src, stop, close), "", ls.raw, field)?
+        }
+        return me_splice(src, ls.lo(), ls.hi(), "[]", ls.raw, field)?
+    }
+    if owns_line {
+        let .Some(le) = owns_end else { return src.clone() }
+        if after_comma is .Some(cp) {
+            if cp >= le.after_eol {
+                return me_splice2(src, line_lo, le.after_eol, "", cp, me_skip_hspace(src, cp + 1u64, next_bound), "", ls.raw, field)?
+            }
+        }
+        if idx + 1u64 == n {
+            if after_comma is .None {
+                if before_comma is .Some(cp) {
+                    return me_splice2(src, cp, cp + 1u64, "", line_lo, le.after_eol, "", ls.raw, field)?
+                }
+            }
+        }
+        return me_splice(src, line_lo, le.after_eol, "", ls.raw, field)?
+    }
+    if owns_end is .Some(le) {
+        if after_comma is .Some(cp) {
+            if cp >= le.after_eol {
+                let hi = if le.has_comment { le.before_eol } else { item.hi() }
+                let lo = match before_comma {
+                    .Some(cp_prev) => if !me_has_comment(src, cp_prev + 1u64, item.lo()) { cp_prev + 1u64 } else { del_lo }
+                    .None => del_lo
+                }
+                return me_splice2(src, lo, hi, "", cp, me_skip_hspace(src, cp + 1u64, next_bound), "", ls.raw, field)?
+            }
+        }
+    }
+    let inline_comment_end: Option<u64> = match owns_end {
+        .Some(le) => if le.has_comment {
+            match after_comma {
+                .Some(cp) => if cp < le.before_eol { .Some(le.before_eol) } else { .None }
+                .None => .Some(le.before_eol)
+            }
+        } else { .None }
+        .None => .None
+    }
+    if idx + 1u64 < n {
+        if inline_comment_end is .Some(cend) {
+            if !starts_line {
+                if before_comma is .Some(cp_prev) {
+                    if !me_has_comment(src, cp_prev + 1u64, item.lo()) {
+                        return me_splice(src, cp_prev + 1u64, cend, "", ls.raw, field)?
+                    }
+                }
+            }
+            return me_splice(src, item.lo(), cend, "", ls.raw, field)?
+        }
+        let stop = match after_comma { .Some(cp) => cp + 1u64, .None => item.hi() }
+        return me_splice(src, item.lo(), me_skip_hspace(src, stop, next_bound), "", ls.raw, field)?
+    }
+    match (after_comma, before_comma) {
+        (.Some(cp), .Some(cp_prev)) => {
+            let lo = if me_has_comment(src, cp_prev + 1u64, item.lo()) { del_lo } else { cp_prev + 1u64 }
+            let hi = match inline_comment_end { .Some(cend) => cend, .None => cp + 1u64 }
+            me_splice(src, lo, hi, "", ls.raw, field)?
+        }
+        (.Some(cp), .None) => {
+            let hi = match inline_comment_end { .Some(cend) => cend, .None => cp + 1u64 }
+            me_splice(src, del_lo, hi, "", ls.raw, field)?
+        }
+        (.None, .Some(cp_prev)) => {
+            let hi = match inline_comment_end { .Some(cend) => cend, .None => item.hi() }
+            if me_has_comment(src, cp_prev + 1u64, item.lo()) {
+                me_splice2(src, cp_prev, cp_prev + 1u64, "", del_lo, hi, "", ls.raw, field)?
+            } else { me_splice(src, cp_prev, hi, "", ls.raw, field)? }
+        }
+        (.None, .None) => {
+            let hi = match inline_comment_end { .Some(cend) => cend, .None => item.hi() }
+            me_splice(src, del_lo, hi, "", ls.raw, field)?
+        }
+    }
+}
+
+/// Insert or replace `dep` (matched by `dep.name`) in `field` of `src`.
+/// Returns `changed: false` with byte-identical `text` when the matching entry already equals
+/// `manifest_render_dep(dep)`. Validates the full manifest (both `deps` and `test_deps`,
+/// refusing the same dependency name in both lists) and verifies that `dep` round-trips through
+/// `pkg_dep` without changing its source variant or fields, including on no-op paths.
+pub fn manifest_upsert_dep(src: str, dep: DepSpec, field: DepListField) -> ManifestEditOutcome fails { blood.Rejected, ManifestError } {
+    let fname = me_field_name(field)
+    let info = me_parse_and_validate(src, fname)?
+    me_check_dep_spec(dep, info.pkg.raw)?
+    let rendered = manifest_render_dep(dep)
+    let (dtree, droot) = blood.parse_data_expr(rendered)?
+    let decoded = pkg_dep(dtree, droot, .Some(fname.clone()))?
+    if !me_dep_eq(dep, decoded) {
+        fail ManifestError.WrongShape { at: info.pkg.raw, field: fname.clone(), want: "a Dep that round-trips without altering its source or fields" }
+    }
+    if me_find_dep(info.other_items, dep.name) is .Some(_) {
+        let want = match field {
+            DepListField.TestDeps => "dependency '${dep.name}' is already in deps (deps are also available to tests); remove it from test_deps"
+            DepListField.Deps => "dependency '${dep.name}' is already in test_deps; remove it from test_deps first"
+        }
+        fail ManifestError.WrongShape { at: info.pkg.raw, field: fname.clone(), want }
+    }
+    if me_find_dep(info.target_items, dep.name) is .Some(idx) {
+        let cur = info.target_items[idx].span
+        if src[cur.lo()..cur.hi()] == rendered { return ManifestEditOutcome { text: src.clone(), changed: false } }
+        let out = me_splice(src, cur.lo(), cur.hi(), rendered, cur.raw, fname)?
+        let _ = me_parse_and_validate(out, fname)?
+        return ManifestEditOutcome { text: out, changed: true }
+    }
+    let eol = me_eol(src)
+    let field_indent = match info.field_start {
+        .Some(fs) => if me_only_hspace_before(src, fs) { me_line_indent(src, fs) } else { me_detect_field_indent(src, info) }
+        .None => me_detect_field_indent(src, info)
+    }
+    let out = match info.target_list {
+        .Some(ls) => if info.target_items.len() == 0 {
+            if !me_has_newline(src, ls.lo(), ls.hi()) {
+                me_splice(src, ls.lo(), ls.hi(), "[${rendered}]", ls.raw, fname)?
+            } else {
+                let close = ls.hi() - 1u64
+                let ind = "${field_indent}${me_indent_step(src, info.pkg.lo(), field_indent)}"
+                let ins = if me_only_hspace_before(src, close) { me_line_start(src, close) } else { close }
+                me_splice(src, ins, ins, "${ind}${rendered}${eol}", ls.raw, fname)?
+            }
+        } else {
+            let last_lo = info.target_items[info.target_items.len() - 1u64].span.lo()
+            let first_lo = info.target_items[0].span.lo()
+            let ind = if me_only_hspace_before(src, last_lo) { me_line_indent(src, last_lo) }
+                else if me_only_hspace_before(src, first_lo) { me_line_indent(src, first_lo) }
+                else { "${field_indent}${me_indent_step(src, info.pkg.lo(), field_indent)}" }
+            let spans: Vec<MeSpan> = [it.span for it in info.target_items]
+            me_append_container(src, ls, spans, rendered, ind, field_indent, eol, fname)?
+        }
+        .None => me_append_container(src, info.pkg, info.field_vals, "${fname}: [${rendered}]", field_indent, me_line_indent(src, info.pkg.lo()), eol, fname)?
+    }
+    let _ = me_parse_and_validate(out, fname)?
+    ManifestEditOutcome { text: out, changed: true }
+}
+
+/// Set or update the top-level `toolchain: "X.Y.Z"` field on a `Workspace { .. }` or
+/// `Package { .. }` manifest while preserving all surrounding formatting, comments, and line
+/// endings. Returns `changed: false` with byte-identical `text` when `toolchain` already equals
+/// `ver`. Validates `ver` and the full manifest schema before and after editing.
+pub fn manifest_set_toolchain(src: str, ver: str) -> ManifestEditOutcome fails { blood.Rejected, ManifestError } {
+    if !pkg_toolchain_version_ok(ver) {
+        fail ManifestError.WrongShape {
+            at: blood.TextSpan { lo: 0u32, hi: 0u32 },
+            field: "toolchain",
+            want: "a version pin like \"0.0.16\" (X.Y.Z, no leading 'v')",
+        }
+    }
+    let (tree, root) = blood.parse_data_expr(src)?
+    let root_expr = tree.exprs[root.index()]
+    let container = me_span_bounds(src, root_expr.span, "manifest")?
+    let (tag, fields) = pkg_tag(tree, root, "Workspace or Package")?
+    if tag != "Workspace" && tag != "Package" {
+        fail ManifestError.ExpectedTag { at: root_expr.span, want: "Workspace or Package" }
+    }
+    if tag == "Workspace" { let _ = pkg_workspace_decode(src)? } else { let _ = pkg_decode(src)? }
+    let rendered = blood.print.quoted_item(ver)
+    let head_hi: u64 = match root_expr.kind {
+        blood.SurfaceExprKind.Construct { head, .. } => me_span_bounds(src, tree.exprs[head.index()].span, tag)?.hi()
+        _ => fail ManifestError.ExpectedTag { at: root_expr.span, want: tag.clone() }
+    }
+    let close_brace = container.hi() - 1u64
+    let open_brace = me_skip_trivia(src, head_hi, close_brace)
+    if open_brace >= close_brace || src.byte(open_brace) != '{' {
+        fail ManifestError.WrongShape { at: root_expr.span, field: tag.clone(), want: "a braced literal" }
+    }
+    let field_vals: Vec<MeSpan> = []
+    for f in fields {
+        let vs = me_span_bounds(src, tree.exprs[f.value.index()].span, f.name)?
+        if f.name == "toolchain" {
+            let cur_val = pkg_text(tree, f.value, "toolchain")?
+            if cur_val == ver { return ManifestEditOutcome { text: src.clone(), changed: false } }
+            let out = me_splice(src, vs.lo(), vs.hi(), rendered, vs.raw, "toolchain")?
+            if tag == "Workspace" { let _ = pkg_workspace_decode(out)? } else { let _ = pkg_decode(out)? }
+            return ManifestEditOutcome { text: out, changed: true }
+        }
+        field_vals.push(vs)
+    }
+    let eol = me_eol(src)
+    let base_indent = me_line_indent(src, container.lo())
+    let entry = "toolchain: ${rendered}"
+    let out = if field_vals.len() == 0u64 {
+        if !me_has_newline(src, container.lo(), container.hi()) {
+            me_splice(src, open_brace + 1u64, close_brace, " ${entry} ", container.raw, "toolchain")?
+        } else {
+            let ins = if me_only_hspace_before(src, close_brace) { me_line_start(src, close_brace) } else { close_brace }
+            me_splice(src, ins, ins, "${base_indent}    ${entry}${eol}", container.raw, "toolchain")?
+        }
+    } else {
+        let first_lo = field_vals[0u64].lo()
+        let np = me_skip_trivia(src, open_brace + 1u64, first_lo)
+        let anchor = if np < first_lo { np } else { first_lo }
+        let field_indent = if me_only_hspace_before(src, anchor) { me_line_indent(src, anchor) } else { "${base_indent}    " }
+        me_append_container(src, container, field_vals, entry, field_indent, base_indent, eol, "toolchain")?
+    }
+    if tag == "Workspace" { let _ = pkg_workspace_decode(out)? } else { let _ = pkg_decode(out)? }
+    ManifestEditOutcome { text: out, changed: true }
+}
+
+/// Remove the `Dep` named `name` from `field` of `src`.
+/// Returns `changed: false` with byte-identical `text` when `field` or `name` is absent.
+/// Validates the full manifest (both `deps` and `test_deps`) and rejects empty `name` before
+/// returning, including on no-op paths.
+pub fn manifest_remove_dep(src: str, name: str, field: DepListField) -> ManifestEditOutcome fails { blood.Rejected, ManifestError } {
+    let fname = me_field_name(field)
+    let info = me_parse_and_validate(src, fname)?
+    if name == "" {
+        fail ManifestError.WrongShape { at: info.pkg.raw, field: "name", want: "a non-empty dependency name" }
+    }
+    let .Some(ls) = info.target_list else { return ManifestEditOutcome { text: src.clone(), changed: false } }
+    let .Some(idx) = me_find_dep(info.target_items, name) else { return ManifestEditOutcome { text: src.clone(), changed: false } }
+    let out = me_remove_from_list(src, ls, info.target_items, idx, me_eol(src), fname)?
+    let _ = me_parse_and_validate(out, fname)?
+    ManifestEditOutcome { text: out, changed: true }
+}
+
+/// Parse a manifest capability word (accepting an optional leading `.') through `PKG_CAPS`.
+pub fn manifest_parse_cap(word: str) -> Result<Cap, str> {
+    let clean = if word.starts_with(".") { word[1u64..word.len()] } else { word }
+    match pkg_cap_of(clean) {
+        Option.Some(c) => Result<Cap, str>.Ok(c)
+        Option.None => Result<Cap, str>.Err(pkg_unknown_word_plain("caps", clean))
+    }
+}

@@ -1,0 +1,1038 @@
+/// Local-companion closure solver: tags lowercase-leading dotted companions whose owner type
+/// exists in the same file and lexical namespace, including mutually-dependent cycles broken by
+/// deterministic sink-first batch solving (`BatchSolver`).
+namespace blood;
+
+/// Work counters for the local-companion solver.
+priv struct CompanionStats {
+    priv tarjan_calls: u64 = 0u64
+    priv tarjan_nodes: u64 = 0u64
+    priv probe_steps: u64 = 0u64
+    priv verify_steps: u64 = 0u64
+    priv min_steps: u64 = 0u64
+    priv dirty_reentries: u64 = 0u64
+    priv zero_guess_batches: u64 = 0u64
+    priv fwd_peels: u64 = 0u64
+    priv budget_stops: u64 = 0u64
+    priv rollbacks_zero: u64 = 0u64
+    priv rollbacks_one: u64 = 0u64
+    priv rollbacks_multi: u64 = 0u64
+    priv multi_item_forces: u64 = 0u64
+}
+
+@derive(Copy)
+priv struct TrialMark {
+    priv done: u64
+    priv loc: u64
+    priv typ: u64
+    priv sup: u64
+}
+
+/// Dense deterministic batch solver over remaining pending items (0..m, sorted by lex/name) and
+/// owner keys (m..m+k).
+priv struct BatchSolver {
+    // Graph topology.
+    priv m: u64
+    priv k: u64
+    priv vn: u64
+    priv thresh: u64
+    priv total: u64
+    priv orig_pend: Vec<u64>
+    priv item_idx: Vec<u64>
+    priv owner_kid: Vec<u64>
+    priv abs_kid: Vec<u64>
+    priv loc_kid: Vec<u64>
+    priv grp_lo: Vec<u64>
+    priv grp_hi: Vec<u64>
+    priv fwd: Vec<Vec<u64>>
+    priv rev: Vec<Vec<u64>>
+    priv wt: Vec<u64>
+    // Solver state.
+    priv done: Vec<bool>
+    priv is_loc: Vec<bool>
+    priv is_type: Vec<bool>
+    priv sup_cnt: Vec<u64>
+    priv rem_p: u64
+    // Drain queues.
+    priv type_q: Vec<u64> = []
+    priv zero_q: Vec<u64> = []
+    // Undo log.
+    priv u_done: Vec<u64> = []
+    priv u_loc: Vec<u64> = []
+    priv u_type: Vec<u64> = []
+    priv u_sup: Vec<u64> = []
+    priv recording: bool = false
+    // Tarjan scratch.
+    priv sub_tag: Vec<u64> = []
+    priv tag: u64 = 0u64
+    priv disc: Vec<u64> = []
+    priv low: Vec<u64> = []
+    priv on_stk: Vec<bool> = []
+    // Batch and exposure stamps.
+    priv in_u: Vec<u64> = []
+    priv u_stamp: u64 = 0u64
+    priv retire_cp: Vec<u64> = []
+    priv batch_active: bool = false
+    priv cur_cp: u64 = 0u64
+    priv exp_fwd: Vec<u64> = []
+    priv exp_rev: Vec<u64> = []
+    priv ef_queued: Vec<bool> = []
+    priv er_queued: Vec<bool> = []
+    // BFS and verification scratch.
+    priv vis: Vec<u64> = []
+    priv vis_stamp: u64 = 0u64
+    priv act: Vec<u64> = []
+    priv act_stamp: u64 = 0u64
+    priv rf: Vec<u64> = []
+    priv rf_stamp: u64 = 0u64
+    priv rr: Vec<u64> = []
+    priv rr_stamp: u64 = 0u64
+    // Stats.
+    priv stats: CompanionStats = CompanionStats {}
+}
+
+/// Incremental closure state: O(n + m) on acyclic graphs; O(m) graph traversal after O(L log m)
+/// dense construction on constant-weight components and on simple disjoint or chained cycles
+/// resolved in at most one forced guess (`companion_solve_batch` defers the `0..m` `u_pend` scan
+/// until a second forced guess); O(m^(3/2) + L log m) overall on arbitrary overlapping or
+/// multi-guess components (both sub-threshold SCCs in `companion_solve_small` and heavy batches).
+priv struct CompanionWork {
+    priv cand_item: Vec<u64>
+    priv cand_waiters: Map<str, Vec<u64>>
+    priv pend_item: Vec<u64>
+    priv pend_dot: Vec<u64>
+    priv pend_abs: Vec<str>
+    priv pend_loc: Vec<str>
+    priv pend_waiters: Map<str, Vec<u64>>
+    priv sup_count: Map<str, u64>
+    priv pend_of_item: Vec<u64>
+    priv done: Vec<bool>
+    priv resolved_abs: Vec<bool>
+    priv zero_q: Vec<u64>
+    priv type_q: Vec<str>
+    priv types: Set<str>
+    priv rem_count: u64
+}
+
+/// Queue `key` as a newly known type once, cloning it for the drain queue on first insert.
+priv fn companion_add_type(mut w: CompanionWork, key: str) {
+    if w.types.insert_str_view(key) { w.type_q.push(key.clone()) }
+}
+
+/// Increment the remaining supply count for `key`.
+priv fn companion_supply_inc(mut counts: Map<str, u64>, key: str) {
+    let i = counts.ensure_str(key, 0u64)
+    let vals: [u64] = counts.values_view_mut()
+    vals[i] = vals[i] + 1u64
+}
+
+/// Decrement the supply count for `key`, returning whether it just reached zero.
+priv fn companion_supply_dec(mut counts: Map<str, u64>, key: str) -> bool {
+    let i = counts.ensure_str(key, 0u64)
+    let vals: [u64] = counts.values_view_mut()
+    let cur = vals[i]
+    if cur == 0u64 {
+        false
+    } else if cur == 1u64 {
+        vals[i] = 0u64
+        true
+    } else {
+        vals[i] = cur - 1u64
+        false
+    }
+}
+
+/// Schedule each waiting pending item for `key` that is not yet done.
+priv fn companion_wake(mut w: CompanionWork, key: str) {
+    if w.pend_waiters.lookup_str(key) is Option.Some(waiters) {
+        for q in waiters {
+            if !w.done[q] { w.zero_q.push(q) }
+        }
+    }
+}
+
+/// Mark pending item `p` done and release its absolute/local supplies, waking waiters at zero.
+priv fn companion_retire(mut w: CompanionWork, p: u64) {
+    if w.done[p] { return }
+    w.done[p] = true
+    w.rem_count -= 1u64
+    let abs = w.pend_abs[p].clone()
+    if companion_supply_dec(mut w.sup_count, abs) { companion_wake(mut w, abs) }
+    let loc = w.pend_loc[p].clone()
+    if loc != abs && companion_supply_dec(mut w.sup_count, loc) { companion_wake(mut w, loc) }
+}
+
+/// Mark every unresolved candidate waiting on queued types as a local companion and propagate.
+priv fn companion_drain_types(mut tree: Surface, mut work: CompanionWork) {
+    loop {
+        let key = work.type_q.pop() ?? break
+        if work.cand_waiters.lookup_str(key) is Option.Some(waiters) {
+            for k in waiters {
+                let idx = work.cand_item[k]
+                if tree.items[idx].local_companion || work.resolved_abs[idx] { continue }
+                tree.items[idx].local_companion = true
+                let p = work.pend_of_item[idx]
+                if p != u64.MAX {
+                    let loc = work.pend_loc[p].clone()
+                    companion_retire(mut work, p)
+                    companion_add_type(mut work, loc)
+                }
+            }
+        }
+    }
+}
+
+/// Release a batch of zero-supply pending items as resolved absolute names, returning whether any ran.
+priv fn companion_release_batch(mut work: CompanionWork) -> bool {
+    let batch: Vec<u64> = std.mem.take(mut work.zero_q)
+    let added = false
+    for p in batch {
+        if work.done[p] { continue }
+        work.resolved_abs[work.pend_item[p]] = true
+        let abs = work.pend_abs[p].clone()
+        companion_retire(mut work, p)
+        companion_add_type(mut work, abs)
+        added = true
+    }
+    added
+}
+
+/// Whether item `a` sorts before item `b` by lexical namespace, then written name.
+priv fn companion_item_less(tree: Surface, a: u64, b: u64) -> bool {
+    let ia = tree.items[a]
+    let ib = tree.items[b]
+    let la = if ia.ns != "" { ia.ns } else { tree.ns }
+    let lb = if ib.ns != "" { ib.ns } else { tree.ns }
+    if la != lb { la.cmp(lb) is Ordering.Less } else { ia.name.cmp(ib.name) is Ordering.Less }
+}
+
+/// Whether items `a` and `b` share both lexical namespace and written name.
+priv fn companion_item_same(tree: Surface, a: u64, b: u64) -> bool {
+    let ia = tree.items[a]
+    let ib = tree.items[b]
+    let la = if ia.ns != "" { ia.ns } else { tree.ns }
+    let lb = if ib.ns != "" { ib.ns } else { tree.ns }
+    la == lb && ia.name == ib.name
+}
+
+/// The `$lex.$owner` key of pending item `idx` split at its last dot.
+priv fn companion_dense_key(tree: Surface, idx: u64, dot: u64) -> str {
+    let it = tree.items[idx]
+    let lex = if it.ns != "" { it.ns } else { tree.ns }
+    let owner = it.name[0..dot]
+    "$lex.$owner"
+}
+
+/// Binary-search `key` in sorted `keys`, returning its index or `u64.MAX` when absent.
+priv fn companion_key_find(keys: Vec<str>, key: str) -> u64 {
+    let lo: u64 = 0u64
+    let hi = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = keys[mid].cmp(key)
+        if c is Ordering.Less {
+            lo = mid + 1u64
+        } else if c is Ordering.Equal { return mid } else { hi = mid }
+    }
+    u64.MAX
+}
+
+/// Build the dense `BatchSolver` over live pending items sorted by namespace/name and owner keys.
+priv fn companion_dense_build(tree: Surface, work: CompanionWork) -> BatchSolver {
+    let old: Vec<u64> = []
+    for p in 0..work.pend_item.len() {
+        if !work.done[p] { old.push(p) }
+    }
+    old.sort_by(|a: u64, b: u64| -> Ordering {
+        let ia = work.pend_item[a]
+        let ib = work.pend_item[b]
+        if companion_item_less(tree, ia, ib) {
+            Ordering.Less
+        } else if companion_item_less(tree, ib, ia) {
+            Ordering.Greater
+        } else { a.cmp(b) }
+    })
+    let m = old.len()
+    let item_idx: Vec<u64> = Vec.with_capacity<u64>(m)
+    for p in 0..m { item_idx.push(work.pend_item[old[p]]) }
+    let grp_lo: Vec<u64> = Vec.filled(m, 0u64)
+    let grp_hi: Vec<u64> = Vec.filled(m, 0u64)
+    let g0: u64 = 0u64
+    while g0 < m {
+        let g1: u64 = g0 + 1u64
+        while g1 < m && companion_item_same(tree, item_idx[g0], item_idx[g1]) { g1 += 1u64 }
+        for q in g0..g1 {
+            grp_lo[q] = g0
+            grp_hi[q] = g1
+        }
+        g0 = g1
+    }
+    let raw: Vec<str> = []
+    for p in 0..m {
+        let op = old[p]
+        raw.push(companion_dense_key(tree, work.pend_item[op], work.pend_dot[op]))
+    }
+    raw.sort_by(|a: str, b: str| -> Ordering { a.cmp(b) })
+    raw.dedup()
+    let k = raw.len()
+    let keys: Vec<str> = raw
+    let vn = m + k
+    let owner_kid: Vec<u64> = Vec.with_capacity<u64>(m)
+    let abs_kid: Vec<u64> = Vec.with_capacity<u64>(m)
+    let loc_kid: Vec<u64> = Vec.with_capacity<u64>(m)
+    for p in 0..m {
+        let op = old[p]
+        owner_kid.push(companion_key_find(keys, companion_dense_key(tree, work.pend_item[op], work.pend_dot[op])))
+        abs_kid.push(companion_key_find(keys, work.pend_abs[op]))
+        loc_kid.push(companion_key_find(keys, work.pend_loc[op]))
+    }
+    let fwd: Vec<Vec<u64>> = Vec.filled(vn, Vec.new<u64>())
+    let rev: Vec<Vec<u64>> = Vec.filled(vn, Vec.new<u64>())
+    for p in 0..m {
+        let o = owner_kid[p]
+        fwd[p].push(m + o)
+        rev[m + o].push(p)
+        let a = abs_kid[p]
+        if a < k {
+            fwd[m + a].push(p)
+            rev[p].push(m + a)
+        }
+        let l = loc_kid[p]
+        if l < k && l != a {
+            fwd[m + l].push(p)
+            rev[p].push(m + l)
+        }
+    }
+    let sup_cnt: Vec<u64> = Vec.filled(k, 0u64)
+    for q in 0..k { sup_cnt[q] = fwd[m + q].len() }
+    let wt: Vec<u64> = Vec.with_capacity<u64>(vn)
+    let total = 0u64
+    for v in 0..vn {
+        let w = 1u64 + fwd[v].len() + rev[v].len()
+        wt.push(w)
+        total += w
+    }
+    let r = std.u64.isqrt(total)
+    let thresh = if r * r < total { r + 1u64 } else { r }
+    if thresh == 0u64 { thresh = 1u64 }
+    let s = BatchSolver {
+        m: m,
+        k: k,
+        vn: vn,
+        thresh: thresh,
+        total: total,
+        orig_pend: old,
+        item_idx: item_idx,
+        owner_kid: owner_kid,
+        abs_kid: abs_kid,
+        loc_kid: loc_kid,
+        grp_lo: grp_lo,
+        grp_hi: grp_hi,
+        fwd: fwd,
+        rev: rev,
+        wt: wt,
+        done: Vec.filled(m, false),
+        is_loc: Vec.filled(m, false),
+        is_type: Vec.filled(k, false),
+        sup_cnt: sup_cnt,
+        rem_p: m,
+    }
+    s.sub_tag = Vec.filled(vn, 0u64)
+    s.disc = Vec.filled(vn, 0u64)
+    s.low = Vec.filled(vn, 0u64)
+    s.on_stk = Vec.filled(vn, false)
+    s.in_u = Vec.filled(vn, 0u64)
+    s.retire_cp = Vec.filled(vn, 0u64)
+    s.ef_queued = Vec.filled(vn, false)
+    s.er_queued = Vec.filled(vn, false)
+    s.vis = Vec.filled(vn, 0u64)
+    s.act = Vec.filled(vn, 0u64)
+    s.rf = Vec.filled(vn, 0u64)
+    s.rr = Vec.filled(vn, 0u64)
+    for p in 0..m {
+        if s.sup_cnt[s.owner_kid[p]] == 0u64 { s.zero_q.push(p) }
+    }
+    s
+}
+
+/// Whether vertex `v` is still live: an undone item, or an untyped key with positive supply.
+priv fn companion_solver_live(s: BatchSolver, v: u64) -> bool {
+    if v < s.m {
+        !s.done[v]
+    } else {
+        let k = v - s.m
+        !s.is_type[k] && s.sup_cnt[k] > 0u64
+    }
+}
+
+/// Queue batch members adjacent to newly dropped vertex `v` for bounded-forward/backward exposure.
+priv fn companion_expose(mut s: BatchSolver, v: u64) {
+    let n = s.rev[v].len()
+    for i in 0..n {
+        let u = s.rev[v][i]
+        if s.in_u[u] == s.u_stamp && !s.ef_queued[u] {
+            s.ef_queued[u] = true
+            s.exp_fwd.push(u)
+        }
+    }
+    let d = s.fwd[v].len()
+    for i in 0..d {
+        let w = s.fwd[v][i]
+        if s.in_u[w] == s.u_stamp && !s.er_queued[w] {
+            s.er_queued[w] = true
+            s.exp_rev.push(w)
+        }
+    }
+}
+
+/// Drop vertex `v` from the active batch, checkpointing its retirement and exposing neighbors.
+priv fn companion_drop_u(mut s: BatchSolver, v: u64) {
+    if !s.batch_active || s.in_u[v] != s.u_stamp { return }
+    s.in_u[v] = 0u64
+    s.retire_cp[v] = s.cur_cp
+    companion_expose(mut s, v)
+}
+
+/// Decrement one key's supply after a retirement, exposing its zero-supply dependents.
+priv fn companion_retire_key(mut s: BatchSolver, kid: u64) {
+    s.sup_cnt[kid] -= 1u64
+    if s.recording { s.u_sup.push(kid) }
+    if s.sup_cnt[kid] == 0u64 {
+        companion_drop_u(mut s, s.m + kid)
+        let n = s.rev[s.m + kid].len()
+        for i in 0..n { s.zero_q.push(s.rev[s.m + kid][i]) }
+    }
+}
+
+/// Retire pending item `p`, decrementing its absolute/local supplies and queuing zero-supply dependents.
+priv fn companion_solver_retire(mut s: BatchSolver, p: u64) {
+    if s.done[p] { return }
+    s.done[p] = true
+    s.rem_p -= 1u64
+    if s.recording { s.u_done.push(p) }
+    companion_drop_u(mut s, p)
+    let a = s.abs_kid[p]
+    if a < s.k { companion_retire_key(mut s, a) }
+    let l = s.loc_kid[p]
+    if l < s.k && l != a { companion_retire_key(mut s, l) }
+}
+
+/// Mark owner key `k` typed, recording undo when needed and queuing it for type draining.
+priv fn companion_add_key(mut s: BatchSolver, k: u64) {
+    if k >= s.k || s.is_type[k] { return }
+    s.is_type[k] = true
+    if s.recording { s.u_type.push(k) }
+    companion_drop_u(mut s, s.m + k)
+    s.type_q.push(k)
+}
+
+/// Drain typed owner keys and zero-supply batches to fixpoint, retiring items as they type.
+priv fn companion_drain(mut s: BatchSolver) {
+    loop {
+        loop {
+            let k = s.type_q.pop() ?? break
+            let n = s.rev[s.m + k].len()
+            for i in 0..n {
+                let p = s.rev[s.m + k][i]
+                if s.done[p] { continue }
+                if !s.is_loc[p] {
+                    s.is_loc[p] = true
+                    if s.recording { s.u_loc.push(p) }
+                }
+                companion_solver_retire(mut s, p)
+                companion_add_key(mut s, s.loc_kid[p])
+            }
+        }
+        if s.zero_q.len() == 0u64 { break }
+        let batch: Vec<u64> = std.mem.take(mut s.zero_q)
+        for p in batch {
+            if s.done[p] { continue }
+            companion_solver_retire(mut s, p)
+            companion_add_key(mut s, s.abs_kid[p])
+        }
+    }
+}
+
+/// Force every live item in `p0`'s duplicate-name group to retire as absolute, then drain types.
+priv fn companion_force_group(mut s: BatchSolver, p0: u64) {
+    let lo = s.grp_lo[p0]
+    let hi = s.grp_hi[p0]
+    let forced = 0u64
+    for p in lo..hi {
+        if s.done[p] { continue }
+        forced += 1u64
+        companion_solver_retire(mut s, p)
+        companion_add_key(mut s, s.abs_kid[p])
+    }
+    if s.batch_active && forced >= 2u64 { s.stats.multi_item_forces += 1u64 }
+    companion_drain(mut s)
+}
+
+/// Tarjan strongly-connected components over `nodes`, counting live items in work stats.
+priv fn companion_sub_tarjan(mut s: BatchSolver, nodes: Vec<u64>) -> Vec<Vec<u64>> {
+    let lp = 0u64
+    for v in nodes {
+        if v < s.m && !s.done[v] { lp += 1u64 }
+    }
+    s.stats.tarjan_calls += 1u64
+    s.stats.tarjan_nodes += lp
+    s.tag += 1u64
+    let tag = s.tag
+    for v in nodes {
+        s.sub_tag[v] = tag
+        s.disc[v] = 0u64
+        s.low[v] = 0u64
+        s.on_stk[v] = false
+    }
+    let stack: Vec<u64> = []
+    let frames: Vec<(u64, u64)> = []
+    let sccs: Vec<Vec<u64>> = []
+    let next = 1u64
+    for start in nodes {
+        if s.sub_tag[start] != tag || s.disc[start] != 0u64 { continue }
+        s.disc[start] = next
+        s.low[start] = next
+        next += 1u64
+        s.on_stk[start] = true
+        stack.push(start)
+        frames.push((start, 0u64))
+        while frames.len() > 0u64 {
+            let top = frames.len() - 1u64
+            let (v, ei) = frames[top]
+            let deg = s.fwd[v].len()
+            if ei < deg {
+                frames[top] = (v, ei + 1u64)
+                let w = s.fwd[v][ei]
+                if s.sub_tag[w] != tag { continue }
+                if s.disc[w] == 0u64 {
+                    s.disc[w] = next
+                    s.low[w] = next
+                    next += 1u64
+                    s.on_stk[w] = true
+                    stack.push(w)
+                    frames.push((w, 0u64))
+                } else if s.on_stk[w] && s.disc[w] < s.low[v] { s.low[v] = s.disc[w] }
+            } else {
+                let _ = frames.pop() ?? (0u64, 0u64)
+                if s.low[v] == s.disc[v] {
+                    let comp: Vec<u64> = []
+                    loop {
+                        let w = stack.pop() ?? break
+                        s.on_stk[w] = false
+                        comp.push(w)
+                        if w == v { break }
+                    }
+                    sccs.push(move comp)
+                }
+                if frames.len() > 0u64 {
+                    let p = frames[frames.len() - 1u64].0
+                    if s.low[v] < s.low[p] { s.low[p] = s.low[v] }
+                }
+            }
+        }
+    }
+    sccs
+}
+
+/// Iteratively solve a small component using an explicit stack `stk`, forcing groups;
+/// `fresh0` marks a freshly computed SCC.
+priv fn companion_solve_small(mut s: BatchSolver, move sub: Vec<u64>, fresh0: bool) {
+    let stk: Vec<(Vec<u64>, bool)> = [(move sub, fresh0)]
+    loop {
+        let (comp, fresh) = stk.pop() ?? break
+        let live: Vec<u64> = []
+        let lp = 0u64
+        let min_p = s.m
+        for v in comp {
+            if companion_solver_live(s, v) {
+                live.push(v)
+                if v < s.m {
+                    lp += 1u64
+                    if v < min_p { min_p = v }
+                }
+            }
+        }
+        s.stats.min_steps += live.len()
+        if lp == 0u64 { continue }
+        if fresh && live.len() != comp.len() { fresh = false }
+        if lp == 1u64 || fresh {
+            companion_force_group(mut s, min_p)
+            if lp > 1u64 { stk.push((live, false)) }
+        } else {
+            let sccs = companion_sub_tarjan(mut s, live)
+            while sccs.len() > 0u64 {
+                let c = sccs.pop() ?? break
+                stk.push((c, true))
+            }
+        }
+    }
+}
+
+/// Bounded BFS from `start` over batch members within the weight threshold, charging probe work.
+priv fn companion_bounded_reach(
+    mut s: BatchSolver,
+    start: u64,
+    is_fwd: bool,
+    mut work: u64,
+) -> Option<(Vec<u64>, u64)> {
+    if s.in_u[start] != s.u_stamp { return Option.None }
+    if s.wt[start] >= s.thresh {
+        work += 1u64
+        s.stats.probe_steps += 1u64
+        return Option.None
+    }
+    s.vis_stamp += 1u64
+    let vs = s.vis_stamp
+    s.vis[start] = vs
+    let q: Vec<u64> = [start]
+    let acc = s.wt[start]
+    let qi = 0u64
+    while qi < q.len() {
+        let u = q[qi]
+        qi += 1u64
+        let deg = if is_fwd { s.fwd[u].len() } else { s.rev[u].len() }
+        for i in 0..deg {
+            let w = if is_fwd { s.fwd[u][i] } else { s.rev[u][i] }
+            work += 1u64
+            s.stats.probe_steps += 1u64
+            if s.in_u[w] != s.u_stamp || s.vis[w] == vs { continue }
+            if acc + s.wt[w] >= s.thresh { return Option.None }
+            s.vis[w] = vs
+            acc += s.wt[w]
+            q.push(w)
+        }
+    }
+    Option.Some((q, acc))
+}
+
+/// Verify the retired batch's backward and forward closures cover every active vertex.
+/// Requires `g_count > 0` (the caller guards `if g_count > 0u64` before indexing
+/// `undo_pos[bk]`). Returns `Option.Some(0u64)` when the final checkpoint bucket
+/// `buckets[g_count]` is empty; otherwise walks suffixes `buckets[b..=g_count]` downward and
+/// returns `Option.Some(k)` for the earliest failing 0-based checkpoint index `k` in
+/// `0..g_count`, or `Option.None` when every suffix is strongly connected.
+priv fn companion_verify_batch(mut s: BatchSolver, u_list: Vec<u64>, g_count: u64) -> Option<u64> {
+    let buckets: Vec<Vec<u64>> = Vec.filled(g_count + 1u64, Vec.new<u64>())
+    for v in u_list {
+        let cp = s.retire_cp[v]
+        if cp >= 1u64 && cp <= g_count { buckets[cp].push(v) }
+    }
+    if buckets[g_count].len() == 0u64 { return Option.Some(0u64) }
+    let root = buckets[g_count][0]
+    s.act_stamp += 1u64
+    let ast = s.act_stamp
+    s.rf_stamp += 1u64
+    let rst = s.rf_stamp
+    s.rr_stamp += 1u64
+    let rrt = s.rr_stamp
+    let act_cnt = 0u64
+    let rf_cnt = 0u64
+    let rr_cnt = 0u64
+    let fq: Vec<u64> = []
+    let rq: Vec<u64> = []
+    let fh = 0u64
+    let rh = 0u64
+    let bad: Option<u64> = Option.None
+    let step = 0u64
+    while step < g_count {
+        let b = g_count - step
+        let k = b - 1u64
+        for v in buckets[b] {
+            s.act[v] = ast
+            act_cnt += 1u64
+        }
+        if step == 0u64 {
+            s.rf[root] = rst
+            rf_cnt += 1u64
+            fq.push(root)
+            s.rr[root] = rrt
+            rr_cnt += 1u64
+            rq.push(root)
+        } else {
+            for v in buckets[b] {
+                if s.rf[v] != rst {
+                    let d = s.rev[v].len()
+                    let found = false
+                    let i = 0u64
+                    while i < d && !found {
+                        s.stats.verify_steps += 1u64
+                        if s.rf[s.rev[v][i]] == rst { found = true }
+                        i += 1u64
+                    }
+                    if found {
+                        s.rf[v] = rst
+                        rf_cnt += 1u64
+                        fq.push(v)
+                    }
+                }
+                if s.rr[v] != rrt {
+                    let d = s.fwd[v].len()
+                    let found = false
+                    let i = 0u64
+                    while i < d && !found {
+                        s.stats.verify_steps += 1u64
+                        if s.rr[s.fwd[v][i]] == rrt { found = true }
+                        i += 1u64
+                    }
+                    if found {
+                        s.rr[v] = rrt
+                        rr_cnt += 1u64
+                        rq.push(v)
+                    }
+                }
+            }
+        }
+        while fh < fq.len() {
+            let u = fq[fh]
+            fh += 1u64
+            let d = s.fwd[u].len()
+            for i in 0..d {
+                let w = s.fwd[u][i]
+                s.stats.verify_steps += 1u64
+                if s.act[w] == ast && s.rf[w] != rst {
+                    s.rf[w] = rst
+                    rf_cnt += 1u64
+                    fq.push(w)
+                }
+            }
+        }
+        while rh < rq.len() {
+            let u = rq[rh]
+            rh += 1u64
+            let d = s.rev[u].len()
+            for i in 0..d {
+                let w = s.rev[u][i]
+                s.stats.verify_steps += 1u64
+                if s.act[w] == ast && s.rr[w] != rrt {
+                    s.rr[w] = rrt
+                    rr_cnt += 1u64
+                    rq.push(w)
+                }
+            }
+        }
+        if rf_cnt != act_cnt || rr_cnt != act_cnt { bad = Option.Some(k) }
+        step += 1u64
+    }
+    bad
+}
+
+/// Roll solver mutations back to `m`, restoring `done`, `is_loc`, `is_type`, and `sup_cnt`
+/// from `TrialMark` and unconditionally discarding `zero_q` and `type_q` (which
+/// `companion_drain` already emptied before `undo_pos.push`).
+priv fn companion_unwind(mut s: BatchSolver, m: TrialMark) {
+    while s.u_done.len() > m.done {
+        let p = s.u_done.pop() ?? break
+        s.done[p] = false
+        s.rem_p += 1u64
+    }
+    while s.u_loc.len() > m.loc {
+        let p = s.u_loc.pop() ?? break
+        s.is_loc[p] = false
+    }
+    while s.u_type.len() > m.typ {
+        let k = s.u_type.pop() ?? break
+        s.is_type[k] = false
+    }
+    while s.u_sup.len() > m.sup {
+        let k = s.u_sup.pop() ?? break
+        s.sup_cnt[k] += 1u64
+    }
+    let _ = std.mem.take(mut s.zero_q)
+    let _ = std.mem.take(mut s.type_q)
+}
+
+/// Clear the undo log after a verified batch and stop recording.
+priv fn companion_commit(mut s: BatchSolver) {
+    let _ = std.mem.take(mut s.u_done)
+    let _ = std.mem.take(mut s.u_loc)
+    let _ = std.mem.take(mut s.u_type)
+    let _ = std.mem.take(mut s.u_sup)
+    s.recording = false
+}
+
+/// Solve a heavy component batch: bounded reach probes, forced groups, verified unwind, and re-queued SCCs.
+priv fn companion_solve_batch(
+    mut s: BatchSolver,
+    comp: Vec<u64>,
+    u_list: Vec<u64>,
+    mut jobs: Vec<Vec<u64>>,
+) {
+    s.u_stamp += 1u64
+    let ust = s.u_stamp
+    for v in u_list {
+        s.in_u[v] = ust
+        s.retire_cp[v] = 0u64
+    }
+    let _ = std.mem.take(mut s.exp_fwd)
+    let _ = std.mem.take(mut s.exp_rev)
+    s.batch_active = true
+    s.cur_cp = 0u64
+    s.recording = true
+    let u_pend: Vec<u64> = []
+    let u_pend_ready = false
+    if u_list.len() < comp.len() {
+        s.stats.dirty_reentries += 1u64
+        for v in comp {
+            if s.in_u[v] != ust { companion_expose(mut s, v) }
+        }
+    }
+    let undo_pos: Vec<TrialMark> = []
+    let min_cur = 0u64
+    let work = 0u64
+    while work < s.total {
+        if s.exp_fwd.len() > 0u64 {
+            let u = s.exp_fwd.pop() ?? break
+            s.ef_queued[u] = false
+            if companion_bounded_reach(mut s, u, true, mut work) is Option.Some((w_set, w_wt)) {
+                s.stats.fwd_peels += 1u64
+                for i in 0..w_set.len() { companion_drop_u(mut s, w_set[i]) }
+                work += w_wt * w_wt
+                companion_solve_small(mut s, move w_set, false)
+            }
+            continue
+        }
+        if s.exp_rev.len() > 0u64 {
+            let v = s.exp_rev.pop() ?? break
+            s.er_queued[v] = false
+            if companion_bounded_reach(mut s, v, false, mut work) is Option.Some((w_set, _)) {
+                for i in 0..w_set.len() { companion_drop_u(mut s, w_set[i]) }
+            }
+            continue
+        }
+        let p0 = s.m
+        if !u_pend_ready {
+            for v in u_list {
+                if v < s.m && s.in_u[v] == ust && v < p0 { p0 = v }
+            }
+            s.stats.min_steps += u_list.len()
+            if p0 == s.m { break }
+            if s.cur_cp > 0u64 {
+                for p in (p0 + 1u64)..s.m {
+                    if s.in_u[p] == ust { u_pend.push(p) }
+                }
+                s.stats.min_steps += s.m - (p0 + 1u64)
+                u_pend_ready = true
+            }
+        } else {
+            while min_cur < u_pend.len() && s.in_u[u_pend[min_cur]] != ust {
+                min_cur += 1u64
+                s.stats.min_steps += 1u64
+            }
+            if min_cur >= u_pend.len() { break }
+            p0 = u_pend[min_cur]
+        }
+        undo_pos.push(TrialMark { done: s.u_done.len(), loc: s.u_loc.len(), typ: s.u_type.len(), sup: s.u_sup.len() })
+        s.cur_cp += 1u64
+        companion_force_group(mut s, p0)
+        work += 1u64
+    }
+    let g_count = s.cur_cp
+    if work >= s.total {
+        let live_u = false
+        for v in u_list {
+            if s.in_u[v] == ust { live_u = true }
+        }
+        if live_u { s.stats.budget_stops += 1u64 }
+    }
+    if g_count == 0u64 { s.stats.zero_guess_batches += 1u64 }
+    for v in u_list {
+        if s.in_u[v] == ust {
+            s.in_u[v] = 0u64
+            s.retire_cp[v] = g_count
+        }
+    }
+    for i in 0..s.exp_fwd.len() { s.ef_queued[s.exp_fwd[i]] = false }
+    for i in 0..s.exp_rev.len() { s.er_queued[s.exp_rev[i]] = false }
+    let _ = std.mem.take(mut s.exp_fwd)
+    let _ = std.mem.take(mut s.exp_rev)
+    s.batch_active = false
+    if g_count > 0u64 {
+        if companion_verify_batch(mut s, u_list, g_count) is Option.Some(bk) {
+            if bk == 0u64 {
+                s.stats.rollbacks_zero += 1u64
+            } else if bk == 1u64 {
+                s.stats.rollbacks_one += 1u64
+            } else {
+                s.stats.rollbacks_multi += 1u64
+            }
+            companion_unwind(mut s, undo_pos[bk])
+        }
+    }
+    companion_commit(mut s)
+    let rem: Vec<u64> = []
+    let has_p = false
+    for v in u_list {
+        if companion_solver_live(s, v) {
+            rem.push(v)
+            if v < s.m { has_p = true }
+        }
+    }
+    if has_p {
+        let sccs = companion_sub_tarjan(mut s, rem)
+        while sccs.len() > 0u64 {
+            let c = sccs.pop() ?? break
+            jobs.push(c)
+        }
+    }
+}
+
+/// Drain easy closures, then solve remaining strongly-connected components in batch order.
+priv fn companion_solve(mut s: BatchSolver) {
+    companion_drain(mut s)
+    if s.rem_p == 0u64 { return }
+    let all: Vec<u64> = []
+    for v in 0..s.vn {
+        if companion_solver_live(s, v) { all.push(v) }
+    }
+    let jobs: Vec<Vec<u64>> = []
+    let sccs = companion_sub_tarjan(mut s, all)
+    while sccs.len() > 0u64 {
+        let c = sccs.pop() ?? break
+        jobs.push(c)
+    }
+    while jobs.len() > 0u64 {
+        let comp = jobs.pop() ?? break
+        let live: Vec<u64> = []
+        let lp = 0u64
+        let cw = 0u64
+        for v in comp {
+            if companion_solver_live(s, v) {
+                live.push(v)
+                if v < s.m { lp += 1u64 }
+                cw += s.wt[v]
+            }
+        }
+        if lp == 0u64 { continue }
+        let keep_fresh = live.len() == comp.len()
+        if cw < s.thresh {
+            companion_solve_small(mut s, move live, keep_fresh)
+        } else { companion_solve_batch(mut s, comp, live, mut jobs) }
+    }
+}
+
+/// Compute the local-companion closure from scratch, resetting prior tags so repeated runs are
+/// idempotent, and return the solver's work counters.
+priv fn mark_local_companions_stats(mut tree: Surface) -> CompanionStats {
+    let n = tree.items.len()
+    for i in 0..n { tree.items[i].local_companion = false }
+    let cand_item: Vec<u64> = []
+    let cand_waiters: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    for i in 0..n {
+        if lower_companion_dot(tree.items[i], tree.ns) is Option.Some(dot) {
+            let it = tree.items[i]
+            let lex = if it.ns != "" { it.ns } else { tree.ns }
+            let owner = it.name[0..dot]
+            let key = "$lex.$owner"
+            let k = cand_item.len()
+            let wi = cand_waiters.ensure_str(key, Vec.new<u64>())
+            cand_waiters.push_at(wi, k)
+            cand_item.push(i)
+        }
+    }
+    if cand_item.len() == 0 {
+        return CompanionStats {}
+    }
+    let types: Set<str> = Set.new<str>()
+    let type_q: Vec<str> = []
+    let pend_item: Vec<u64> = []
+    let pend_dot: Vec<u64> = []
+    let pend_abs: Vec<str> = []
+    let pend_loc: Vec<str> = []
+    let pend_owner_key: Vec<str> = []
+    for i in 0..n {
+        let it = tree.items[i]
+        if !is_indexed_owner_decl(it) { continue }
+        let lex = if it.ns != "" { it.ns } else { tree.ns }
+        if last_dot_index(it.name) is Option.None {
+            if lex != "" {
+                let joined = declared_join(lex, it.name)
+                if !types.contains_str(joined) {
+                    type_q.push(joined.clone())
+                    let _ = types.insert(move joined)
+                }
+            }
+        } else if lower_companion_dot(it, tree.ns) is Option.Some(dot) {
+            pend_item.push(i)
+            pend_dot.push(dot)
+            pend_abs.push(it.name.clone())
+            pend_loc.push(declared_join(lex, it.name))
+            let owner = it.name[0..dot]
+            pend_owner_key.push("$lex.$owner")
+        } else {
+            let full = declared_full(it, lex, it.name)
+            if !types.contains_str(full) {
+                type_q.push(full.clone())
+                let _ = types.insert(move full)
+            }
+        }
+    }
+    if types.len() == 0 && pend_item.len() == 0 {
+        return CompanionStats {}
+    }
+    let pend_waiters: Map<str, Vec<u64>> = Map.with_capacity<str, Vec<u64>>(pend_item.len())
+    let sup_count: Map<str, u64> = Map.with_capacity<str, u64>(pend_item.len() * 2u64)
+    let done: Vec<bool> = Vec.filled(pend_item.len(), false)
+    let rem_count = pend_item.len()
+    for p in 0..pend_item.len() {
+        let wi = pend_waiters.ensure_str(pend_owner_key[p], Vec.new<u64>())
+        pend_waiters.push_at(wi, p)
+        companion_supply_inc(mut sup_count, pend_abs[p])
+        if pend_loc[p] != pend_abs[p] { companion_supply_inc(mut sup_count, pend_loc[p]) }
+    }
+    let zero_q: Vec<u64> = []
+    for p in 0..pend_item.len() {
+        if (sup_count.lookup_str(pend_owner_key[p]) ?? 0u64) == 0u64 { zero_q.push(p) }
+    }
+    let pend_of_item: Vec<u64> = Vec.filled(n, u64.MAX)
+    for p in 0..pend_item.len() { pend_of_item[pend_item[p]] = p }
+    let resolved_abs: Vec<bool> = Vec.filled(n, false)
+    let work = CompanionWork {
+        cand_item,
+        cand_waiters,
+        pend_item,
+        pend_dot,
+        pend_abs,
+        pend_loc,
+        pend_waiters,
+        sup_count,
+        pend_of_item,
+        done,
+        resolved_abs,
+        zero_q,
+        type_q,
+        types,
+        rem_count,
+    }
+    loop {
+        companion_drain_types(mut tree, mut work)
+        if work.rem_count == 0u64 { break }
+        if companion_release_batch(mut work) { continue }
+        break
+    }
+    if work.rem_count == 0u64 {
+        return CompanionStats {}
+    }
+    let s = companion_dense_build(tree, work)
+    companion_solve(mut s)
+    for p in 0..s.m {
+        let op = s.orig_pend[p]
+        let idx = s.item_idx[p]
+        if s.is_loc[p] {
+            tree.items[idx].local_companion = true
+            let loc = work.pend_loc[op].clone()
+            companion_add_type(mut work, loc)
+        } else {
+            work.resolved_abs[idx] = true
+            let abs = work.pend_abs[op].clone()
+            companion_add_type(mut work, abs)
+        }
+    }
+    companion_drain_types(mut tree, mut work)
+    s.stats
+}
+
+/// Run the local-companion closure and return its Tarjan call/node counters.
+priv fn mark_local_companions_work(mut tree: Surface) -> (u64, u64) {
+    let st = mark_local_companions_stats(mut tree)
+    (st.tarjan_calls, st.tarjan_nodes)
+}

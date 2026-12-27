@@ -1,0 +1,737 @@
+/// Unknown-name `did you mean` suggestions with zero-allocation candidate filtering,
+/// per-scope result caching, and a lazy exact + recursive two-half one-edit index
+/// (implemented in `near_bound_index.blood`).
+namespace blood.resolve
+
+/// Maximum suggestions returned in one `did you mean` message.
+priv const NEAR_MAX_SHOWN: u64 = 3
+
+/// The shortest name a typo is looked for in.
+priv const NEAR_MIN_LEN: u64 = 3
+
+/// Distinct cache misses before promoting a large candidate slice to `NearBoundIndex`
+/// (the index is built on the `NEAR_INDEX_MIN_MISSES + 1`-th distinct miss).
+priv const NEAR_INDEX_MIN_MISSES: u64 = 4
+
+/// Minimum unfiltered candidate keys before building `NearBoundIndex`.
+priv const NEAR_INDEX_MIN_KEYS: u64 = 64
+
+/// Upper bound matching `std.Map`'s `MAP_MAX_LOAD` (strictly below `std.u32.MAX`), so neither
+/// intrusive `u32` bucket sentinels nor `Map` capacity limits can be reached.
+priv const NEAR_MAX_INDEX_KEYS: u64 = 0xE000_0000
+
+/// Whether the failing site is code of `std` or the compiler. A suggestion there can be in `std.rt`,
+/// and a typo can mean any name of `std`.
+@derive(Copy)
+priv enum NearStdRt { Allow, Hide }
+
+/// Whether every query against a `NearBoundCache` shares one file path or may vary per query.
+@derive(Copy)
+priv enum NearCacheScope { FixedPath, PerQuery }
+
+/// Whether `~priv:` keys have already been bucketed into `NearBoundCache.priv_by_path`.
+@derive(Copy)
+priv enum PrivScan { Pending, Done }
+
+/// How a bound name is near the written one, best first. Types share many member names (`new`,
+/// `Live`, `min`), so the written type decides; a function that isn't in the written namespace is
+/// mostly in another one.
+@derive(Copy, Eq, Ord)
+priv enum NearMatchKind {
+    /// A typo of a member of the written type: `std.Map.keys` for `std.Map.key`.
+    Member
+    /// The written last segment under another parent: `std.mem.swap` for `std.swap`.
+    Exact
+    /// A typo in the written namespace: `std.tasks.sleep` for `std.tasks.slep`.
+    Sibling
+    /// A typo under another parent: `app.geo.area` for `aera`.
+    Near
+    Empty
+}
+
+/// Per-file or per-batch cache and lazy `NearBoundIndex` over a fixed candidate key slice.
+/// Shared by resolver `Session`s and cold `UnboundName` enrichment so both reuse the same
+/// threshold, caching, and indexing rules.
+pub struct NearBoundCache {
+    priv scope: NearCacheScope = .PerQuery
+    priv priv_scan: PrivScan = .Pending
+    priv misses: u64 = 0
+    /// The answer for each name asked, by its `NearStdRt`. Under `PerQuery` it leaves out `~priv:`
+    /// bindings; under `FixedPath` those of the file are in it.
+    priv cache_hide: Map<str, Vec<str>> = Map.new()
+    priv cache_allow: Map<str, Vec<str>> = Map.new()
+    priv priv_by_path: Map<str, Vec<u32>> = Map.new()
+    priv index: Option<Box<NearBoundIndex>> = .None
+}
+
+/// Create a `NearBoundCache` whose queries may come from different file paths.
+/// Non-private keys are cached and indexed across queries; any `~priv:` keys are bucketed by
+/// decoded owner path so only the querying file's own private keys are inspected.
+pub fn NearBoundCache.new() -> NearBoundCache {
+    NearBoundCache {}
+}
+
+/// Create a `NearBoundCache` scoped to a single file path (resolver `Session`).
+priv fn near_bound_cache_fixed() -> NearBoundCache {
+    NearBoundCache { scope: .FixedPath }
+}
+
+/// The accumulator behind every `did you mean` hint: the written name's leaf and parent, and the
+/// bound spellings of the best `NearMatchKind` so far. One implementation serves the resolver's
+/// `near_bound` and cold M2 `UnboundName` enrichment, so realm and scope rules cannot drift.
+pub struct NearBound {
+    priv name: str
+    priv leaf: str
+    priv parent: str = ""
+    priv path: str
+    priv std_rt: NearStdRt
+    priv retired: str = ""
+    /// Whether [[blood.foreign_name]] has the answer. No `std` name is then suggested beside it.
+    priv foreign: bool = false
+    priv kind: NearMatchKind = .Empty
+    priv found: Vec<str> = []
+}
+
+pub fn near_bound_new(
+    name: str,
+    path: str,
+    ns: str,
+    trust: Option<blood.PackageTrust>,
+    bind_ns: str,
+) -> NearBound {
+    let leaf = name[near_last_dot_start(name)..name.len()].clone()
+    // A built-in type's companions live in `std`: `u64.MAX` is `std.u64.MAX`.
+    let written = near_parent(name).to_owned()
+    let parent = match prelude_companion_ns(written) { .Some(companions) => "std.$companions", .None => written }
+    let retired = retired_std_replacement(name)
+    let std_rt: NearStdRt = if in_std_realm_trusted(ns, bind_ns, path, trust) {
+        .Allow
+    } else {
+        .Hide
+    }
+    let foreign = blood.foreign_name(name) != ""
+    NearBound { name: name.clone(), leaf, parent, path: path.clone(), std_rt, retired, foreign }
+}
+
+/// Exact `std` paths with one known answer, checked ahead of leaf and edit-distance matching so
+/// the hint never names an unrelated spelling: names from older releases, and `log`, which is
+/// `ln` here.
+priv fn retired_std_replacement(name: str) -> str {
+    match name {
+        "std.sys.Time" | "std.sys.Zone" | "std.sys.Sleep" => "std.sys.Clock"
+        "std.sys.SystemCaps" => "std.sys.Caps.Live"
+        "std.sys.SystemClock" => "std.sys.Clock.Live"
+        "std.sys.SystemDns" => "std.sys.Dns.Live"
+        "std.sys.SystemHostTelemetry" => "std.sys.HostTelemetry.Live"
+        "std.sys.SystemNet" => "std.sys.Net.Live"
+        "std.sys.SystemPoll" => "std.sys.Poll.Live"
+        "std.sys.SystemRandom" => "std.sys.Random.Live"
+        "std.sys.SystemSignals" => "std.sys.Signals.Live"
+        "std.sys.SystemTlsRoots" => "std.sys.TlsRoots.Live"
+        "std.sys.SystemTty" => "std.sys.Tty.Live"
+        "std.sys.SystemUnix" => "std.sys.Unix.Live"
+        "std.f32.log" | "f32.log" => "std.f32.ln"
+        "std.f64.log" | "f64.log" => "std.f64.ln"
+        _ => ""
+    }
+}
+
+pub fn near_bound_offer(mut acc: NearBound, key: str) {
+    if acc.name == "" || acc.retired != "" { return }
+    if blood.ingest.vis_is_private(key) {
+        let .Some((start, colon)) = split_private_key(key) else { return }
+        offer_private_key(mut acc, key, start, colon)
+    } else if near_leaf_matches(acc, key[near_label_leaf_start(key)..key.len()]) {
+        offer_matched_label(mut acc, key, 0)
+    }
+}
+
+/// Whether `leaf` is `acc.leaf`, or a typo of it while a typo can still win.
+@inline
+priv fn near_leaf_matches(acc: NearBound, leaf: str) -> bool {
+    leaf == acc.leaf || (!near_skips_near(acc) && within_one_edit(leaf, acc.leaf))
+}
+
+/// Whether `acc` already holds an exact-leaf match that no one-edit candidate can outrank: only a
+/// member of the written type can.
+@inline
+priv fn near_skips_near(acc: NearBound) -> bool {
+    acc.kind is .Exact && !near_is_type(acc.parent)
+}
+
+/// Check an already-split `~priv:` key against `acc` using its `(start, colon)` offsets.
+priv fn offer_private_key(mut acc: NearBound, key: str, start: u64, colon: u64) {
+    let label_from = colon + 1
+    let label = key[label_from..key.len()]
+    if !near_leaf_matches(acc, label[near_label_leaf_start(label)..label.len()]) { return }
+    if !near_encoded_path_matches(acc.path, key[start..colon]) { return }
+    offer_matched_label(mut acc, key, label_from)
+}
+
+/// How `display` is near `acc.name`. Its last segment is `acc.leaf` or a typo of it.
+priv fn near_kind(acc: NearBound, display: str) -> NearMatchKind {
+    let at_home = acc.parent != "" && near_parent(display) == acc.parent
+    if at_home && near_is_type(acc.parent) {
+        .Member
+    } else if display[near_last_dot_start(display)..display.len()] == acc.leaf {
+        .Exact
+    } else if at_home {
+        .Sibling
+    } else {
+        .Near
+    }
+}
+
+/// Add `display` unless `acc` holds a better kind.
+priv fn record_display(mut acc: NearBound, move display: str, kind: NearMatchKind) {
+    if kind > acc.kind { return }
+    if kind < acc.kind {
+        acc.kind = kind
+        acc.found = []
+    }
+    acc.found.push(move display)
+}
+
+/// Whether a typo of `acc.name` can be `display`, which has another parent. Names in `std` are
+/// written in full, so one counts only if it's in the prelude, and only for a name without a dot. A
+/// name written under `std` never means one outside. In `std` and the compiler, any name counts.
+priv fn near_may_mean(acc: NearBound, display: str) -> bool {
+    if acc.std_rt is .Allow { return true }
+    if is_ns_or_child(acc.parent, "std") { return false }
+    if !is_ns_or_child(display, "std") { return true }
+    let leaf = display[near_last_dot_start(display)..display.len()]
+    acc.parent == "" && near_prelude_item(leaf) is .Some(item) && item == display
+}
+
+/// The item that the prelude calls `short`: `std.Vec` for `Vec`.
+priv fn near_prelude_item(short: str) -> Option<str> {
+    for (name, item) in PRELUDE_ITEMS { if name == short { return .Some(item.clone()) } }
+    .None
+}
+
+/// Record `key[label_from..]`, whose leaf matched and which is in scope, if `acc.name` can mean it.
+priv fn offer_matched_label(mut acc: NearBound, key: str, label_from: u64) {
+    let display = near_display_name_from_slice(key, label_from)
+    if display == "" || display == acc.name { return }
+    if acc.std_rt is .Hide && is_std_rt_path(display, "") { return }
+    if acc.foreign && is_ns_or_child(display, "std") { return }
+    let kind = near_kind(acc, display)
+    if kind is .Near && !near_may_mean(acc, display) { return }
+    record_display(mut acc, move display, kind)
+}
+
+/// Offer a suggestion already accepted by an earlier pass (a same-file `priv` or a permitted
+/// `std.rt` hint). The order of `NearMatchKind` never depends on the other matches, so what one pass
+/// shows is all the next one needs of it.
+pub fn near_bound_offer_display(mut acc: NearBound, display: str) {
+    if display == "" || display == acc.name || acc.retired != "" { return }
+    let kind = near_kind(acc, display)
+    record_display(mut acc, display.clone(), kind)
+}
+
+pub fn near_bound_finish(move acc: NearBound) -> str {
+    if acc.retired != "" { return acc.retired }
+    std.text.join(near_shown(move acc), " or ")
+}
+
+pub fn near_bound_message(name: str, near: str) -> str {
+    "${name} is not bound; did you mean ${near}?"
+}
+
+/// The bound keys a refused name most plausibly meant: those of the best `NearMatchKind`, at most
+/// three, by `near_order` (`blood.demo.Unsupported` names `blood.Unsupported`, and `Unsuported` still
+/// does). `""` when nothing is near.
+pub fn near_bound(c: Ctx, name: str) -> str {
+    if name == "" || c.hints is .Skip { return "" }
+    let retired = retired_std_replacement(name)
+    if retired != "" { return retired }
+    let acc = near_bound_new(name, c.path, c.ns, c.trust, c.self_key.bind_ns)
+    for key in c.names.bindings.keys_view() {
+        near_bound_offer(mut acc, key)
+    }
+    near_bound_finish(acc)
+}
+
+/// Cached `near_bound` using `c.near_cache` across items in the same resolver `Session`.
+priv fn near_bound_mut(mut c: Ctx, name: str) -> str {
+    if name == "" || c.hints is .Skip { return "" }
+    let retired = retired_std_replacement(name)
+    if retired != "" { return retired }
+    let slot = std.mem.take(mut c.near_cache)
+    let boxed = match move slot {
+        .Some(b) => move b
+        .None => Box.new(near_bound_cache_fixed())
+    }
+    let cache = boxed.take()
+    let acc = near_bound_new(name, c.path, c.ns, c.trust, c.self_key.bind_ns)
+    cache.offer(c.names.bindings.keys_view(), mut acc, { _ => true })
+    boxed.set(move cache)
+    c.near_cache = .Some(move boxed)
+    near_bound_finish(acc)
+}
+
+/// The refusal of `name` when `hint` allows a local and the first segment is one typo away from one,
+/// innermost first. That local or parameter is then the only suggestion, and its level is the third
+/// argument, which [[unbound_means_local]] reads. A dotted name keeps its other segments
+/// (`pont.width` means `point.width`) unless it starts at a namespace or a built-in type.
+priv fn unbound_near_local(c: Ctx, hint: LookupHint, at: blood.TextSpan, name: str) -> Option<blood.Rejected> {
+    if c.hints is .Skip { return .None }
+    let .SuggestLocal { scope } = hint else { return .None }
+    let dot = for i in 0..name.len() { if name.byte(i) == '.' { break i } } else { name.len() }
+    let head = name[0..dot].clone()
+    let local = loop (cur: u32 = scope.top) {
+        if cur == LEX_NONE { return .None }
+        let idx = cur.to_u64()
+        if near_local_name(c.lex_names[idx], head) { break idx }
+        continue(c.lex_parents[idx])
+    }
+    if dot < name.len() && (prelude_companion_ns(head) is .Some || namespace_prefix_exists(c, head)) {
+        return .None
+    }
+    let word = c.lex_names[local]
+    let escape = if blood.word_names_value(blood.token_word_kind(word, 0, word.len())) { "" } else { "r#" }
+    let rest = blood.print.escape_path(name[dot..name.len()].clone())
+    let meant = "$escape$word$rest"
+    .Some(blood.Rejected { diags: [blood.Diag { code: .UnboundName, site: span_site(at), args: [
+        .Word { text: name.clone() },
+        .Word { text: near_bound_message(name, meant) },
+        .Num { n: c.lex_levels[local].to_u64() },
+    ] }] })
+}
+
+/// Tag `UnboundName` diagnostics from a written type position with a trailing
+/// `DiagArg.WrittenType` marker so hint rendering needs no source re-parse.
+priv fn mark_written_type(move diags: Vec<blood.Diag>) -> Vec<blood.Diag> {
+    for i in 0..diags.len() {
+        if diags[i].code is .UnboundName && !diags[i].args.any({ a => a is .WrittenType }) {
+            diags[i].args.push(.WrittenType)
+        }
+    }
+    diags
+}
+
+/// Payload argument count of `d`, excluding a trailing `DiagArg.WrittenType` marker.
+pub fn unbound_arg_len(d: blood.Diag) -> u64 {
+    let n = d.args.len()
+    if n > 0 && d.args[n - 1] is .WrittenType { n - 1 } else { n }
+}
+
+/// Whether the unknown name `d` refuses is taken for a misspelled local or parameter, so that no
+/// other suggestion belongs beside it.
+pub fn unbound_means_local(d: blood.Diag) -> bool {
+    d.code is .UnboundName && unbound_arg_len(d) == 3 && d.args[2] is .Num
+}
+
+/// Whether an `UnboundName` diagnostic came from a general name lookup or a `provide` layer.
+@derive(Copy, Eq)
+pub enum UnboundHint.Kind {
+    Name
+    Layer
+}
+
+/// Parsed payload of one `Code.UnboundName` diagnostic, shared by cold ingest enrichment and
+/// bundled migration rename hints (distinct from `UnboundHints`, which toggles suggestion
+/// collection during resolution).
+@derive(Eq)
+pub struct UnboundHint {
+    pub missed: str
+    pub kind: UnboundHint.Kind = .Name
+    pub has_dollar_note: bool = false
+    pub means_local: bool = false
+    pub written_type: bool = false
+    pub suggestions: Vec<str> = []
+}
+
+/// Words already present in a `did you mean` hint shaped like `sample` (built by calling
+/// `near_bound_message` or `unknown_layer_message` with `"x"`, so `sample` ends in `"x?"`), or
+/// `.None` when `text` differs so enrichment never rewrites an unrelated second argument.
+priv fn split_near_hint(text: str, sample: str) -> Option<Vec<str>> {
+    if sample.len() < 2 { return .None }
+    let base = sample[0..sample.len() - 2]
+    if text.len() < base.len() + 1 || !text.starts_with(base) || !text.ends_with("?") {
+        return .None
+    }
+    let mid = text[base.len()..text.len() - 1].clone()
+    let words: Vec<str> = []
+    if !mid.is_empty() {
+        for part in std.text.split(mid, " or ") {
+            if !part.is_empty() { words.push(part.clone()) }
+        }
+    }
+    .Some(words)
+}
+
+/// Parse a `Code.UnboundName` diagnostic whose optional second argument is a standard
+/// `near_bound_message`, `unknown_layer_message`, and/or trailing `bare_dollar_note`. Returns
+/// `.None` for other codes, unexpected argument shapes, or custom second arguments (such as
+/// visibility messages or already-applied migration hints).
+pub fn UnboundHint.parse(diag: blood.Diag) -> Option<UnboundHint> {
+    if !(diag.code is .UnboundName) { return .None }
+    let alen = unbound_arg_len(diag)
+    let written_type = alen < diag.args.len()
+    let means_local = unbound_means_local(diag)
+    if alen == 0 || (alen > 2 && !means_local) { return .None }
+    let .Word { text: missed_ref } = diag.args[0] else { return .None }
+    let missed = missed_ref.clone()
+    if alen == 1 { return .Some(UnboundHint { missed, written_type }) }
+    let .Word { text: raw } = diag.args[1] else { return .None }
+    let note = bare_dollar_note(missed)
+    if raw == note {
+        return .Some(UnboundHint { missed, has_dollar_note: true, means_local, written_type })
+    }
+    // Strip any trailing bare-dollar note before matching (defensive for unknown-layer hints,
+    // which the resolver only emits on `provide` paths).
+    let note_suffix = "; ${note}"
+    let has_dollar_note = raw.ends_with(note_suffix)
+    let hint = if has_dollar_note { raw[0..raw.len() - note_suffix.len()] } else { raw[0..raw.len()] }
+    if hint == unknown_layer_message(missed, "") {
+        return .Some(UnboundHint {
+            missed, kind: .Layer, has_dollar_note, means_local, written_type,
+        })
+    }
+    if split_near_hint(hint, near_bound_message(missed, "x")) is .Some(suggestions) {
+        return .Some(UnboundHint {
+            missed, kind: .Name, has_dollar_note, means_local, written_type, suggestions,
+        })
+    }
+    if split_near_hint(hint, unknown_layer_message(missed, "x")) is .Some(suggestions) {
+        return .Some(UnboundHint {
+            missed, kind: .Layer, has_dollar_note, means_local, written_type, suggestions,
+        })
+    }
+    .None
+}
+
+/// Replace `diag`'s trailing hint word with `body`, preserving any bare-`$` interpolation note
+/// and trailing `DiagArg.WrittenType` marker. Calls `diag.args.truncate(1)`, which clears any
+/// trailing `means_local` marker arg (leaving only `args[0]` plus any `WrittenType` marker when
+/// `body` is empty and `!hint.has_dollar_note`).
+pub fn UnboundHint.apply(hint: UnboundHint, mut diag: blood.Diag, body: str) {
+    if diag.args.len() == 0 { return }
+    diag.args.truncate(1)
+    if body == "" {
+        if hint.has_dollar_note {
+            diag.args.push(.Word { text: bare_dollar_note(hint.missed) })
+        }
+    } else {
+        let text = if hint.has_dollar_note {
+            "${body}; ${bare_dollar_note(hint.missed)}"
+        } else {
+            body.clone()
+        }
+        diag.args.push(.Word { text })
+    }
+    if hint.written_type { diag.args.push(.WrittenType) }
+}
+
+/// Whether `written` is one typo away from `local`. Both must start with a capital letter or
+/// neither, so `Point` never means `point`.
+priv fn near_local_name(local: str, written: str) -> bool {
+    within_one_edit(local, written)
+        && std.text.is_ascii_upper(local.byte(0)) == std.text.is_ascii_upper(written.byte(0))
+}
+
+/// Offer all keys matching `include(ki)` from `keys` into `acc`, reusing cached results and
+/// building a lazy `NearBoundIndex` once distinct `(std_rt, name)` misses exceed
+/// `NEAR_INDEX_MIN_MISSES` and unfiltered `keys.len()` is at least `NEAR_INDEX_MIN_KEYS`.
+/// Callers must keep `keys`, the set admitted by `include`, and (for `FixedPath`) `acc.path`
+/// invariant for one cache instance.
+pub fn NearBoundCache.offer(
+    mut cache: NearBoundCache,
+    keys: [str],
+    mut acc: NearBound,
+    include: u64 -> bool,
+) {
+    if acc.name == "" || acc.retired != "" { return }
+    if keys.len() >= NEAR_MAX_INDEX_KEYS {
+        for ki in 0..keys.len() {
+            if include(ki) { near_bound_offer(mut acc, keys[ki]) }
+        }
+        return
+    }
+    if cache.apply(acc.std_rt, acc.name, mut acc) {
+        if cache.scope is .PerQuery {
+            offer_priv_for_path(cache.priv_by_path, keys, acc.path, mut acc)
+        }
+        return
+    }
+    let sub_path = if cache.scope is .FixedPath { acc.path.clone() } else { "" }
+    let sub = NearBound {
+        name: acc.name.clone(),
+        leaf: acc.leaf.clone(),
+        parent: acc.parent.clone(),
+        path: sub_path,
+        std_rt: acc.std_rt,
+        foreign: acc.foreign,
+    }
+    if cache.index is .None
+        && cache.misses >= NEAR_INDEX_MIN_MISSES
+        && keys.len() >= NEAR_INDEX_MIN_KEYS
+    {
+        let idx = near_bound_index_build(
+            keys, cache.scope, acc.path, cache.priv_scan, mut cache.priv_by_path, include,
+        )
+        cache.priv_scan = .Done
+        cache.index = .Some(Box.new(move idx))
+    }
+    cache.misses += 1
+    let idx_slot = std.mem.take(mut cache.index)
+    match move idx_slot {
+        .Some(boxed) => {
+            let b = move boxed
+            let idx = b.take()
+            near_bound_index_offer(mut idx, keys, mut sub)
+            b.set(move idx)
+            cache.index = .Some(move b)
+            if cache.scope is .PerQuery {
+                offer_priv_for_path(cache.priv_by_path, keys, acc.path, mut acc)
+            }
+        }
+        .None => {
+            let record_priv = cache.scope is .PerQuery && cache.priv_scan is .Pending
+            for ki in 0..keys.len() {
+                if !include(ki) { continue }
+                let key = keys[ki]
+                if cache.scope is .PerQuery && blood.ingest.vis_is_private(key) {
+                    let .Some((start, colon)) = split_private_key(key) else { continue }
+                    if record_priv {
+                        near_record_priv_key(mut cache.priv_by_path, key, start, colon, ki.to_u32())
+                    }
+                    offer_private_key(mut acc, key, start, colon)
+                } else {
+                    near_bound_offer(mut sub, key)
+                }
+            }
+            if record_priv { cache.priv_scan = .Done }
+        }
+    }
+    let entry = near_shown(move sub)
+    merge_cached(entry, mut acc)
+    cache.store(acc.std_rt, acc.name, move entry)
+}
+
+/// Record a `~priv:` key index under its decoded owner path using a single map probe.
+priv fn near_record_priv_key(
+    mut priv_by_path: Map<str, Vec<u32>>,
+    key: str,
+    start: u64,
+    colon: u64,
+    ki: u32,
+) {
+    let owner = blood.ingest.vis_unit_path(key[start..colon].clone())
+    let pos = priv_by_path.ensure(move owner, [])
+    let vals = priv_by_path.values_view_mut()
+    vals[pos].push(ki)
+}
+
+/// Offer all recorded `~priv:` keys owned by `path` into `acc`.
+priv fn offer_priv_for_path(
+    priv_by_path: Map<str, Vec<u32>>,
+    keys: [str],
+    path: str,
+    mut acc: NearBound,
+) {
+    if priv_by_path.len() == 0 { return }
+    if priv_by_path.get_view_str(path) is .Some(bucket) {
+        for ki in bucket.view_of() { near_bound_offer(mut acc, keys[ki.to_u64()]) }
+    }
+}
+
+/// Merge a cached answer into `acc`.
+priv fn merge_cached(entry: Vec<str>, mut acc: NearBound) {
+    for w in entry { near_bound_offer_display(mut acc, w) }
+}
+
+/// Look up `(std_rt, name)` in `cache`, merging the hit into `acc` when present.
+priv fn NearBoundCache.apply(
+    cache: NearBoundCache,
+    std_rt: NearStdRt,
+    name: str,
+    mut acc: NearBound,
+) -> bool {
+    let hit = match std_rt {
+        .Hide => cache.cache_hide.get_view_str(name)
+        .Allow => cache.cache_allow.get_view_str(name)
+    }
+    if hit is .Some(entry) {
+        merge_cached(entry, mut acc)
+        true
+    } else {
+        false
+    }
+}
+
+/// Store the answer `entry` under `(std_rt, name)`.
+priv fn NearBoundCache.store(
+    mut cache: NearBoundCache,
+    std_rt: NearStdRt,
+    name: str,
+    move entry: Vec<str>,
+) {
+    match std_rt {
+        .Hide => cache.cache_hide.insert_str_view(name, move entry)
+        .Allow => cache.cache_allow.insert_str_view(name, move entry)
+    }
+}
+
+/// The names of `acc` to show: at most `NEAR_MAX_SHOWN`, by `near_order`.
+priv fn near_shown(move acc: NearBound) -> Vec<str> {
+    let shown = move acc.found
+    shown.sort_by(near_order)
+    shown.dedup()
+    if shown.len() > NEAR_MAX_SHOWN { shown.truncate(NEAR_MAX_SHOWN) }
+    shown
+}
+
+/// The order of suggestions: a namespace's names before a type's, then by spelling. A name without
+/// its parent more often means the function `std.mem.swap` than the method `std.Vec.swap`.
+priv fn near_order(a: str, b: str) -> Ordering {
+    near_is_type(near_parent(a)).cmp(near_is_type(near_parent(b))).then(a.cmp(b))
+}
+
+/// Whether `parent` is a type: `std.Vec`, `std.f64`, `std.buf`. `std.text`, `std.slice` and
+/// `std.bytes` hold the methods of a type too, but they are where its functions live.
+priv fn near_is_type(parent: str) -> bool {
+    if dot_builtin_owner(parent) is .Some(head) { return !(head is .Text || head is .Slice || head is .Bytes) }
+    let at = near_last_dot_start(parent)
+    at < parent.len() && std.text.is_ascii_upper(parent.byte(at))
+}
+
+/// The spelling a suggestion shows for `key[from..]`: an `unqual_key`'s `"$ns\n$short"` as
+/// `"$ns.$short"` (or the short name alone at the top level), replacing only the first newline.
+priv fn near_display_name_from_slice(key: str, from: u64) -> str {
+    let label = key[from..key.len()]
+    match (try std.text.find(label, "\n")).ok() {
+        .Some(nl) => {
+            let ns = label[0..nl]
+            let short = label[nl + 1..label.len()]
+            if ns == "" { short.clone() } else { "$ns.$short" }
+        }
+        .None => label.clone()
+    }
+}
+
+/// The spelling a suggestion shows for `label`, formatted like `near_display_name_from_slice`.
+priv fn near_display_name_from_label(label: str) -> str {
+    near_display_name_from_slice(label, 0)
+}
+
+/// The spelling a suggestion shows for `key`: a private key's display label, and an
+/// `unqual_key`'s `"$ns\n$short"` as `"$ns.$short"` (or the short name alone at the top level),
+/// so no newline and no encoded key reaches a `did you mean` line.
+priv fn near_display_name(key: str) -> str {
+    near_display_name_from_label(blood.ingest.vis_label(key))
+}
+
+/// Everything before the last `.` in `full`, or `""` when undotted.
+priv fn near_parent(full: str) -> view str {
+    let at = near_last_dot_start(full)
+    full[0..if at > 0 { at - 1 } else { 0 }]
+}
+
+/// Byte offset after the last `.` in `full`, or `0` when undotted.
+priv fn near_last_dot_start(full: str) -> u64 {
+    let i = full.len()
+    while i > 0 {
+        i -= 1
+        if full.byte(i) == '.' { return i + 1 }
+    }
+    0
+}
+
+/// Byte offset in `label` where the leaf of `near_display_name_from_label(label)` begins.
+/// Matches `near_last_dot_start` after replacing only the first `\n` with `.` (or dropping a
+/// leading `\n`). ASCII `.` and `\n` never appear inside multi-byte UTF-8 sequences, so the
+/// returned offset is always a valid UTF-8 boundary.
+priv fn near_label_leaf_start(label: str) -> u64 {
+    let n = label.len()
+    let i = n
+    let saw_nl = false
+    let last_dot = n
+    while i > 0 {
+        i -= 1
+        let b = label.byte(i)
+        if b == '.' {
+            last_dot = i
+            break
+        }
+        if b == '\n' { saw_nl = true }
+    }
+    if !saw_nl {
+        return if last_dot < n { last_dot + 1 } else { 0 }
+    }
+    let first_nl = for j in 0..n {
+        if label.byte(j) == '\n' { break j }
+    } else { n }
+    if last_dot < n && last_dot > first_nl { last_dot + 1 } else { first_nl + 1 }
+}
+
+/// Split a `~priv:<encoded>:<label>` key into `(owner_from, colon)`, or `.None` if malformed.
+@inline
+priv fn split_private_key(key: str) -> Option<(u64, u64)> {
+    let bytes: [u8] = key
+    blood.ingest.vis_bytes_split(bytes, 0, key.len())
+}
+
+/// Whether an already-split `~priv:` key's encoded owner path matches `path` without cloning
+/// when no percent escape is present.
+priv fn near_encoded_path_matches(path: str, encoded: str) -> bool {
+    if !encoded.contains("%") { return encoded == path }
+    blood.ingest.vis_unit_path(encoded.clone()) == path
+}
+
+/// Whether `key` may be suggested while resolving a file at `path`: a private key only in its
+/// own file, without cloning `key` when the encoded path contains no percent escape.
+priv fn near_in_scope_path(path: str, key: str) -> bool {
+    if !blood.ingest.vis_is_private(key) { return true }
+    let .Some((start, colon)) = split_private_key(key) else { return false }
+    near_encoded_path_matches(path, key[start..colon])
+}
+
+/// Whether `a` and `b` differ by one typo: insert, delete, substitute, or swap two neighbours.
+/// A name under `NEAR_MIN_LEN` never does: one letter is then half of it or more. Nor is another
+/// first letter in another case a typo: `round` is a function and `Bound` a type.
+priv fn within_one_edit(a: str, b: str) -> bool {
+    if a == b { return false }
+    let alen = a.len()
+    let blen = b.len()
+    if alen < NEAR_MIN_LEN || blen < NEAR_MIN_LEN { return false }
+    if alen == blen {
+        let first: Option<u64> = for i in 0..alen {
+            if a.byte(i) != b.byte(i) { break .Some(i) }
+        } else { .None }
+        let .Some(f) = first else { return false }
+        if tail_eq(a, f + 1, b, f + 1) {
+            let (x, y) = (a.byte(f), b.byte(f))
+            return f > 0
+                || std.text.is_ascii_upper(x) == std.text.is_ascii_upper(y)
+                || std.text.ascii_lower(x) == std.text.ascii_lower(y)
+        }
+        f + 1 < alen
+            && a.byte(f) == b.byte(f + 1)
+            && a.byte(f + 1) == b.byte(f)
+            && tail_eq(a, f + 2, b, f + 2)
+    } else if alen == blen + 1 {
+        let first: Option<u64> = for i in 0..blen {
+            if a.byte(i) != b.byte(i) { break .Some(i) }
+        } else { .None }
+        match first {
+            .None => true
+            .Some(f) => tail_eq(a, f + 1, b, f)
+        }
+    } else if blen == alen + 1 {
+        within_one_edit(b, a)
+    } else {
+        false
+    }
+}
+
+/// Whether `a[ai..]` and `b[bi..]` hold the same bytes.
+priv fn tail_eq(a: str, ai: u64, b: str, bi: u64) -> bool {
+    let rem = a.len() - ai
+    if rem != b.len() - bi { return false }
+    for k in 0..rem {
+        if a.byte(ai + k) != b.byte(bi + k) { return false }
+    }
+    true
+}

@@ -1,0 +1,964 @@
+/// Bounded-memory streaming driver: BOM handling, header setup, and feeding chunks into the
+/// active command's `csv.StreamReader` sink.
+namespace bcsv
+
+/// Column-dependent sinks are built only once the reader has decided the
+/// first record. In particular, `count` never allocates spans or a row buffer.
+priv enum ActiveSink {
+    AwaitHeader { cmd: Cmd },
+    Count { rows: u64, cols: u64 },
+    Stats { stats: StatsSink, cols: u64 },
+    Select { sink: SelectSink },
+    Filter { sink: FilterSink },
+    Slice { sink: SliceSink },
+    ToTsv { sink: TsvSink },
+    ToJson { sink: JsonSink },
+    Dump { sink: DumpSink },
+    Finished,
+}
+
+priv struct StreamState {
+    o: Opts
+    opts: csv.Options
+    reader: csv.StreamReader
+    bom_done: bool
+    bom_skipped: u64
+    bom_buf: [u8; 3]
+    bom_len: u64
+    fast_rows: u64
+    fast_bytes: u64
+    jkind: u8 = 0u8
+    sink: ActiveSink
+}
+
+priv fn slice_sink_for(o: Opts, opts: csv.Options) -> SliceSink {
+    slice_sink(opts, o.start ?? 0, o.len, record_out(o.comment))
+}
+
+priv fn stream_new(move o: Opts) -> StreamState fails { Fault } {
+    let Action.Run { cmd } = o.action else { fail Fault.Usage { msg: "missing command (try 'bcsv --help')" } }
+    let opts = opts_of(o)
+    let sink: ActiveSink = match cmd {
+        .Dump => .Dump(dump_sink()),
+        .ToTsv => .ToTsv(tsv_sink(opts, o.comment)),
+        .Slice if !o.headers => .Slice(slice_sink_for(o, opts)),
+        .ToJson if !o.headers => .ToJson(json_sink()),
+        .Index => fail Fault.Usage { msg: "'index' requires a regular input file (cannot index stdin)" },
+        .Count | .Headers | .Stats | .Select | .Filter | .Slice | .ToJson => .AwaitHeader(cmd),
+    }
+    StreamState {
+        o: move o,
+        opts,
+        reader: csv.StreamReader.with_capacity(opts, 4096),
+        bom_done: false,
+        bom_skipped: 0,
+        bom_buf: [0u8; 3],
+        bom_len: 0,
+        fast_rows: 0u64,
+        fast_bytes: 0u64,
+        sink: move sink,
+    }
+}
+
+priv fn header_stats(o: Opts, opts: csv.Options, data: [u8], spans: Vec<csv.FieldSpan>, width: u64) -> StatsSink fails { Fault } {
+    let target = resolve_col(o.args[0], data, spans, .Some(width), o.headers, opts)?
+    let stats = StatsSink { target, quote: opts.quote, values: Moments {} }
+    if !o.headers && target < spans.len() {
+        let sp = spans[target]
+        if sp.quoting is .Escaped {
+            let scratch = std.bytes.Bytes.new()
+            csv.unescape_into(data, opts, sp.start, sp.end, mut scratch)
+            stats.values.add(scratch.view_of())
+        } else {
+            stats.values.add(sp.slice(data))
+        }
+    }
+    stats
+}
+
+priv fn header_filter(o: Opts, opts: csv.Options, data: [u8], spans: Vec<csv.FieldSpan>, width: u64, has_row: bool) -> FilterSink
+    needs { std.sys.Stdio } fails { Fault, std.sys.IoError }
+{
+    let op: FilterOp = o.filter_op ?? fail Fault.Usage { msg: "'filter' requires COL OP VAL (e.g. bcsv filter col '==' val [FILE])" }
+    let col = resolve_col(o.args[0], data, spans, .Some(width), o.headers, opts)?
+    let s = filter_sink(opts, o.comment, col, op, o.args[2])
+    if has_row && (o.headers || row_matches_hint(data, spans, col, opts, op, s.flt_val, s.flt_hint, s.flt_num, mut s.scratch)) {
+        write_row_for(mut s.out, data, spans, opts, opts)
+        s.out.check()?
+    }
+    s
+}
+
+priv fn emit_headers(data: [u8], spans: Vec<csv.FieldSpan>, opts: csv.Options) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = Out.new()
+    let scratch = std.bytes.Bytes.new()
+    for i in 0..spans.len() {
+        out.push_u64(i + 1)
+        out.push_byte('\t')
+        write_header_span(mut out, data, spans[i], opts, mut scratch)
+        out.push_byte('\n')
+        out.check()?
+    }
+    out.flush()?
+}
+
+priv fn stream_setup_header(mut st: StreamState) -> bool needs { std.sys.Stdio } fails { Fault, csv.Error, std.sys.IoError } {
+    let .AwaitHeader(cmd) = st.sink else { return true }
+    if st.o.comment is .Some(marker) {
+        if !st.reader.skip_comments(marker) { return false }
+    }
+    let header_line = st.reader.line()
+    let spans: Vec<csv.FieldSpan> = []
+    let step = try {
+        if cmd is .Count {
+            let noop = csv.NoopSink {}
+            st.reader.scan_row(mut noop)?
+        } else {
+            st.reader.next_row(mut spans)?
+        }
+    } catch {
+        e => fail e.shifted(st.bom_skipped),
+    }
+    let width: u64 = match step {
+        .NeedMore => return false,
+        .Eof => 0,
+        .Row(row) => row.fields,
+    }
+    let has_row = step is .Row { .. }
+    let data = st.reader.buffer()
+    let opts = st.opts
+    st.sink = match cmd {
+        .Count => .Count { rows: if has_row && !st.o.headers { 1 } else { 0 }, cols: width },
+        .Stats => .Stats { stats: header_stats(st.o, opts, data, spans, width)?, cols: spans.len() },
+        .Headers => {
+            emit_headers(data, spans, opts)?
+            ActiveSink.Finished
+        },
+        .Select => {
+            let cols = resolve_cols(st.o.args[0], data, spans, .Some(width), st.o.headers, opts)?
+            let s = select_sink(opts, st.o.comment, move cols)
+            if has_row { write_selected(mut s.out, data, spans, s.cols, opts)? }
+            ActiveSink.Select(move s)
+        },
+        .Filter => .Filter(header_filter(st.o, opts, data, spans, width, has_row)?),
+        .Slice => {
+            let s = slice_sink_for(st.o, opts)
+            if has_row {
+                write_row_for(mut s.out, data, spans, opts, opts)
+                s.out.check()?
+            }
+            ActiveSink.Slice(move s)
+        },
+        .ToJson => {
+            let s = json_sink()
+            if has_row {
+                s.jhdr = json_header_build(data, spans, opts)
+                s.jhdr.err_line = s.jhdr.err_line + header_line - 1
+            }
+            s.cur_line = st.reader.line()
+            ActiveSink.ToJson(move s)
+        },
+        .Index | .Dump | .ToTsv => .Finished,
+    }
+    true
+}
+
+/// With comments, pull one record at a time so only the parser decides where a
+/// record starts. Otherwise feed the whole slice, or drain the reader on an empty slice.
+@derive(Copy)
+priv enum ReadMode { Pull, Chunk }
+
+priv fn consume<S: csv.FieldSink>(mut reader: csv.StreamReader, slice: [u8], mode: ReadMode, mut sink: S) -> u64 fails { csv.Error } {
+    if mode is .Pull {
+        return match reader.scan_row(mut sink)? {
+            .Row { .. } => 1,
+            .NeedMore | .Eof => 0,
+        }
+    }
+    reader.feed_sink(slice, mut sink)?.rows
+}
+
+priv fn project_quoted<S: csv.QuotedSink + csv.PlainSink + csv.FieldSink>(mut reader: csv.StreamReader, slice: [u8], mode: ReadMode, mut sink: S) -> u64 fails { csv.Error } {
+    if mode is .Pull { return consume(mut reader, slice, mode, mut sink)? }
+    reader.feed_projected(slice, mut sink)?.rows
+}
+
+@inline
+priv fn shift_csv_err(e: csv.Error, line_off: u64, byte_off: u64) -> csv.Error {
+    if line_off == 0u64 && byte_off == 0u64 { return e }
+    match e {
+        .UnclosedQuote { line, offset } => .UnclosedQuote { line: line + line_off, offset: offset + byte_off },
+        .BareQuote { line, offset } => .BareQuote { line: line + line_off, offset: offset + byte_off },
+        .TrailingAfterQuote { line, offset } => .TrailingAfterQuote { line: line + line_off, offset: offset + byte_off },
+        .FieldTooLarge { line, offset } => .FieldTooLarge { line: line + line_off, offset: offset + byte_off },
+        .TooManyFields { line, offset } => .TooManyFields { line: line + line_off, offset: offset + byte_off },
+    }
+}
+
+/// Return the longest LF-terminated prefix `end <= data.len` of `data` when every complete line
+/// is guaranteed within `opts.max_field_bytes` and `opts.max_fields_per_row`, or `0` otherwise.
+@overflow(wrap)
+priv fn plain_chunk_end(data: [u8], opts: csv.Options) -> u64 {
+    let n = data.len
+    if n == 0u64 { return 0u64 }
+    let d = opts.delimiter
+    let q = opts.quote
+    if d == q || d == 10u8 || d == 13u8 || q == 10u8 || q == 13u8 { return 0u64 }
+    let limit = if opts.max_fields_per_row < opts.max_field_bytes { opts.max_fields_per_row } else { opts.max_field_bytes }
+    if n > limit { return 0u64 }
+    if data[n - 1u64] == 10u8 { return n }
+    let end = n
+    while end >= 64u64 {
+        let mask = std.bytes.mask64(data, end - 64u64, 10u8)
+        if mask != 0u64 { return end - mask.leading_zeros() }
+        end -= 64u64
+    }
+    while end > 0u64 && data[end - 1u64] != 10u8 { end -= 1u64 }
+    end
+}
+
+@derive(Copy)
+priv struct PlainScanRes {
+    kind: u8
+    rows: u64
+}
+
+/// Classify a complete LF-terminated prefix `data[0..end]` in one `2x u8x32` pass:
+/// `0` = contains quote or bare CR, `1` = pure LF-only, `2` = CRLF-only (every CR precedes LF).
+/// Also returns the exact LF (row) count when `kind != 0`.
+@overflow(wrap)
+priv fn scan_plain_kind(data: [u8], end: u64, quote: u8) -> PlainScanRes {
+    let at: u64 = 0u64
+    let rows: u64 = 0u64
+    let has_cr: bool = false
+    let vq = std.simd.u8x32.splat(quote)
+    let vcr = std.simd.u8x32.splat(13u8)
+    let vnl = std.simd.u8x32.splat(10u8)
+    while end - at >= 64u64 {
+        let w = data[at..at + 64u64]
+        let v0 = std.simd.u8x32.load(w, 0u64)
+        let v1 = std.simd.u8x32.load(w, 32u64)
+        if ((v0 == vq) | (v1 == vq)).bitmask() != 0u32 { return PlainScanRes { kind: 0u8, rows: 0u64 } }
+        let lf_m = (v0 == vnl).bitmask().to_u64() | ((v1 == vnl).bitmask().to_u64() << 32u64)
+        rows += lf_m.popcount()
+        let cr0 = (v0 == vcr).bitmask()
+        let cr1 = (v1 == vcr).bitmask()
+        if (cr0 | cr1) != 0u32 {
+            has_cr = true
+            if !crlf_mask_ok(data, end, at + 64u64, cr0, cr1, lf_m) { return PlainScanRes { kind: 0u8, rows: 0u64 } }
+        }
+        at += 64u64
+    }
+    while at < end {
+        let b = data[at]
+        if b == quote { return PlainScanRes { kind: 0u8, rows: 0u64 } }
+        if b == 10u8 { rows += 1u64 }
+        else if b == 13u8 {
+            has_cr = true
+            if at + 1u64 >= end || data[at + 1u64] != 10u8 {
+                return PlainScanRes { kind: 0u8, rows: 0u64 }
+            }
+        }
+        at += 1u64
+    }
+    PlainScanRes { kind: if has_cr { 2u8 } else { 1u8 }, rows }
+}
+
+/// Ensure `out` holds at least `min_free` spare bytes (growing to at least `OUT_CAP` when empty
+/// or growing so streaming writes flush in ~64 KiB batches).
+@inline
+priv fn out_ensure_batch(mut out: Out, min_free: u64) {
+    let cap = out.b.len()
+    let cur = out.len
+    if cap >= cur && cap - cur >= min_free { return }
+    let want = if min_free < OUT_CAP && cur == 0u64 { OUT_CAP } else { min_free }
+    out.ensure(want)
+}
+
+/// Dispatch one chunk batch of plain JSON object or array emission into `s.out`.
+@inline(always)
+priv fn emit_json_step(is_obj: bool, emit_empty: bool, slice: [u8], at: u64, end: u64, delim: u8, strip_cr: bool, mut s: JsonSink) -> JsonPlainStep {
+    if is_obj { emit_json_plain_obj_into(slice, at, end, delim, strip_cr, s.jhdr.qbuf.view_of(), s.jhdr.qoffs.view_of(), s.jhdr.ncols, mut s.out) }
+    else { emit_json_plain_arr_into(slice, at, end, delim, strip_cr, emit_empty, mut s.out) }
+}
+
+/// Emit a plain (LF or CRLF-only) ASCII or pre-validated UTF-8 prefix `slice[0..end]` for `JsonSink`.
+/// When `wide` (header > 1 KiB), flushes `s.out` mid-chunk to stay strictly bounded; otherwise
+/// grows `s.out` and flushes once at the end of the chunk (matching exact `Out.check()` boundaries
+/// even if a later chunk fails). Returns bytes consumed.
+priv fn drive_json_plain(mut s: JsonSink, slice: [u8], end: u64, delim: u8, strip_cr: bool, mut fast_rows: u64) -> u64
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let at: u64 = 0u64
+    let is_obj: bool = s.jhdr.shape is .Object && s.jhdr.ncols > 0u64
+    if s.jhdr.shape is .Object && s.jhdr.ncols == 0u64 { return 0u64 }
+    let emit_empty: bool = s.blank is .Emit
+    let wide: bool = is_obj && s.jhdr.buf.len() > 1024u64
+    let min_batch: u64 = if is_obj {
+        let ov = s.jhdr.row_overhead + 512u64
+        if ov > OUT_CAP { ov } else { OUT_CAP }
+    } else { OUT_CAP }
+    while at < end {
+        if wide && s.out.len >= OUT_FLUSH { s.out.flush()? }
+        out_ensure_batch(mut s.out, if s.out.len == 0u64 { min_batch } else { OUT_CAP })
+        let step = emit_json_step(is_obj, emit_empty, slice, at, end, delim, strip_cr, mut s)
+        s.out.len = step.pos
+        fast_rows += step.rows
+        if step.hit_extra {
+            if wide { s.out.check()? }
+            return step.next
+        }
+        if step.next == at {
+            if wide { s.out.flush()? }
+            let nl = std.bytes.find_byte(slice, at, end, 10u8)
+            let rlen = nl - at
+            let exact = if is_obj { rlen + s.jhdr.row_overhead + 128u64 } else { rlen * 3u64 + 128u64 }
+            let rem_est = (end - at) * 2u64 + OUT_CAP
+            let grow_by = if !wide && rem_est > exact { rem_est } else { exact }
+            s.out.ensure(grow_by)
+            let step2 = emit_json_step(is_obj, emit_empty, slice, at, end, delim, strip_cr, mut s)
+            s.out.len = step2.pos
+            fast_rows += step2.rows
+            if step2.hit_extra || step2.next == at {
+                if wide { s.out.check()? }
+                return step2.next
+            }
+            at = step2.next
+        } else {
+            at = step.next
+        }
+        if at < end && !wide {
+            s.out.ensure((end - at) * 3u64 + 128u64)
+        } else if wide && s.out.len >= OUT_FLUSH {
+            s.out.flush()?
+        }
+    }
+    s.out.check()?
+    at
+}
+
+priv fn emit_plain_slice(mut out: Out, slice: [u8], cf: u64, ct: u64, kind: u8) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if ct <= cf { return }
+    if kind == 1u8 {
+        if out.len == 0u64 && ct - cf >= OUT_FLUSH { std.sys.Stdio.write_out(slice[cf..ct])?; return }
+        out.append(slice, cf, ct - cf)
+    } else {
+        append_plain_crlf_mapped(mut out, slice, cf, ct, 0u8, 0u8)
+    }
+    out.check()?
+}
+
+priv fn feed_slice_plain(mut s: SliceSink, slice: [u8], end: u64, kind: u8, rows: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let past_end = match s.len { .Some(n) => s.rows >= s.start && s.rows - s.start >= n, .None => false }
+    if !past_end && (s.rows >= s.start || rows > s.start - s.rows) {
+        let skip: u64 = if s.rows < s.start { s.start - s.rows } else { 0u64 }
+        let take: Option<u64> = match s.len {
+            .None => .None,
+            .Some(n) => { let a = if s.rows > s.start { s.rows - s.start } else { 0u64 }; .Some(if a < n { n - a } else { 0u64 }) },
+        }
+        let whole = skip == 0u64 && match take { .None => true, .Some(n) => rows <= n }
+        let (cf, ct) = if whole { (0u64, end) } else { let sp = scan_slice_plain_lf(slice, end, skip, take); (sp.copy_from, sp.copy_to) }
+        emit_plain_slice(mut s.out, slice, cf, ct, kind)?
+    }
+    s.rows += rows; s.in_win = in_window(s.rows, s.start, s.len)
+}
+
+priv fn try_json_fast_plain(mut s: JsonSink, slice: [u8], end: u64, opts: csv.Options, mut fast_rows: u64, mut jkind: u8) -> u64
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    if s.has_err || s.jhdr.has_err || opts.quote != 34u8 { return 0u64 }
+    let kind = scan_json_chunk(slice, end, 34u8)
+    if kind == 2u8 || kind == 3u8 {
+        return drive_json_plain(mut s, slice, end, opts.delimiter, kind == 3u8, mut fast_rows)?
+    }
+    if (kind == 4u8 || kind == 5u8) && opts.delimiter < 128u8 && std.bytes.is_valid_utf8(slice[0u64..end]) {
+        return drive_json_plain(mut s, slice, end, opts.delimiter, kind == 5u8, mut fast_rows)?
+    }
+    if end == slice.len {
+        if kind == 1u8 { jkind = 1u8 }
+        else if kind == 6u8 && opts.delimiter < 128u8 && std.bytes.is_valid_utf8(slice) { jkind = 1u8 }
+    }
+    0u64
+}
+
+priv fn drive_select_plain(mut s: SelectSink, slice: [u8], end: u64, strip_cr: bool, mut fast_rows: u64) -> u64
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let at: u64 = 0u64
+    let delim = s.opts.delimiter
+    let q = s.opts.quote
+    let ordered = s.ordered_unique
+    let wide: bool = s.cols.len() > 64u64
+    while at < end {
+        if wide && s.out.len >= OUT_FLUSH { s.out.flush()? }
+        out_ensure_batch(mut s.out, OUT_CAP)
+        let step: SelectPlainStep = if ordered {
+            emit_select_plain_ordered_into(slice, at, end, delim, q, strip_cr, s.cols.view_of(), mut s.out)
+        } else {
+            emit_select_plain_reordered_into(slice, at, end, delim, strip_cr, s.uniq.view_of(), s.remap.view_of(), mut s.slots, mut s.out)
+        }
+        s.out.len = step.pos
+        fast_rows += step.rows
+        if step.next == at {
+            if wide { s.out.flush()? }
+            if ordered {
+                let nl = std.bytes.find_byte(slice, at, end, 10u8)
+                let exact = (nl - at) + s.cols.len() + 64u64
+                s.out.ensure(if !wide && end - at + OUT_CAP > exact { end - at + OUT_CAP } else { exact })
+                let step2 = emit_select_plain_ordered_into(slice, at, end, delim, q, strip_cr, s.cols.view_of(), mut s.out)
+                s.out.len = step2.pos
+                fast_rows += step2.rows
+                if step2.next == at { return at }
+                at = step2.next
+            } else {
+                return at
+            }
+        } else {
+            at = step.next
+        }
+        if at < end && !wide {
+            s.out.ensure((end - at) * 2u64 + 128u64)
+        } else if wide && s.out.len >= OUT_FLUSH {
+            s.out.flush()?
+        }
+    }
+    s.out.check()?
+    at
+}
+
+/// Fast-path a quote-free LF-terminated prefix when there is no buffered carry and no `--comment`.
+/// Returns the number of bytes consumed from `slice` (and advances `st.fast_bytes` / `st.fast_rows`).
+priv fn stream_try_fast_plain(mut st: StreamState, slice: [u8]) -> u64
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let end = plain_chunk_end(slice, st.opts)
+    if end == 0u64 { return 0u64 }
+    let active = move st.sink
+    st.sink = .Finished
+    let consumed: u64 = 0u64
+    let added_rows: u64 = 0u64
+    match move active {
+        .Count { rows, cols } => { st.sink = .Count { rows, cols } },
+        .Stats { stats, cols } => {
+            let loc = stats
+            let sr = stats_plain_lf_chunk(slice, end, st.opts.delimiter, st.opts.quote, loc.target, mut loc.values)
+            if sr.ok {
+                consumed = end
+                added_rows = sr.rows
+                st.sink = .Stats { stats: loc, cols }
+            } else {
+                st.sink = .Stats { stats, cols }
+            }
+        },
+        .Select(s) => {
+            let ps = scan_plain_kind(slice, end, st.opts.quote)
+            if ps.kind != 0u8 {
+                consumed = drive_select_plain(mut s, slice, end, ps.kind == 2u8, mut added_rows)?
+            }
+            st.sink = .Select(move s)
+        },
+        .Slice(s) => {
+            let ps = scan_plain_kind(slice, end, st.opts.quote)
+            if ps.kind != 0u8 {
+                feed_slice_plain(mut s, slice, end, ps.kind, ps.rows)?
+                consumed = end
+                added_rows = ps.rows
+            }
+            st.sink = .Slice(move s)
+        },
+        .ToTsv(s) => {
+            if st.opts.quote == s.out_opts.quote {
+                if st.opts.delimiter != 9u8 {
+                    if emit_tsv_plain_lf(slice, end, st.opts.delimiter, st.opts.quote, mut s.out) is .Some(rows) {
+                        s.out.check()?
+                        consumed = end
+                        added_rows = rows
+                    } else {
+                        let ps = scan_plain_kind(slice, end, st.opts.quote)
+                        if ps.kind == 2u8 && std.bytes.find_byte(slice, 0u64, end, 9u8) == end {
+                            append_plain_crlf_mapped(mut s.out, slice, 0u64, end, st.opts.delimiter, 9u8)
+                            s.out.check()?
+                            consumed = end
+                            added_rows = ps.rows
+                        }
+                    }
+                } else {
+                    let ps = scan_plain_kind(slice, end, st.opts.quote)
+                    if ps.kind != 0u8 {
+                        emit_plain_slice(mut s.out, slice, 0u64, end, ps.kind)?
+                        consumed = end; added_rows = ps.rows
+                    }
+                }
+            }
+            st.sink = .ToTsv(move s)
+        },
+        .ToJson(s) => { consumed = try_json_fast_plain(mut s, slice, end, st.opts, mut added_rows, mut st.jkind)?; st.sink = .ToJson(move s) },
+        .Dump(s) => { consumed = try_json_fast_plain(mut s.inner, slice, end, st.opts, mut added_rows, mut st.jkind)?; st.sink = .Dump(move s) },
+        .Filter(s) => {
+            let ps = scan_plain_kind(slice, end, st.opts.quote)
+            if ps.kind != 0u8 {
+                filter_plain_chunk(slice, end, st.opts, ps.kind == 2u8, s.flt_col, s.flt_op, s.flt_val, s.flt_num, s.empty_matches, mut s.out)
+                s.out.check()?
+                consumed = end
+                added_rows = ps.rows
+            }
+            st.sink = .Filter(move s)
+        },
+        .AwaitHeader(c) => { st.sink = .AwaitHeader(c) },
+        .Finished => (),
+    }
+    st.fast_bytes += consumed
+    st.fast_rows += added_rows
+    consumed
+}
+
+priv fn slice_step(mut reader: csv.StreamReader, opts: csv.Options, slice: [u8], mode: ReadMode, mut s: SliceSink, mut fast_bytes: u64, mut fast_rows: u64, bom_skipped: u64) -> u64 fails { csv.Error } {
+    let loff = fast_rows
+    let boff = fast_bytes + bom_skipped
+    if mode is .Chunk && slice.len > 0u64 {
+        // Validate complete chunks outside the window with the SIMD counter.
+        let past_end = match s.len {
+            .Some(n) => s.rows >= s.start && s.rows - s.start >= n,
+            .None => false,
+        }
+        let before = s.rows < s.start && reader.buffered_bytes() + slice.len <= s.start - s.rows
+        if past_end || before {
+            let n = try { reader.feed_count(slice)? } catch { e => fail shift_csv_err(e, loff, boff) }
+            s.rows = s.rows + n
+            s.in_win = in_window(s.rows, s.start, s.len)
+            return n
+        }
+        // Quoted chunks before the window whose exact row count fits before `s.start`.
+        if s.rows < s.start && reader.buffered_bytes() == 0u64 {
+            let base_off = reader.consumed_bytes() + boff
+            let cnt = try { csv.count_rows_prefix(slice, 0u64, reader.line(), opts, false)? } catch {
+                e => fail shift_csv_err(e, loff, base_off),
+            }
+            if cnt.consumed > 0u64 && cnt.rows <= s.start - s.rows {
+                s.rows += cnt.rows
+                s.in_win = in_window(s.rows, s.start, s.len)
+                fast_bytes += cnt.consumed
+                fast_rows += cnt.rows
+                if cnt.consumed == slice.len { return cnt.rows }
+                let tail = try { consume(mut reader, slice[cnt.consumed..slice.len], mode, mut s)? } catch {
+                    e => fail shift_csv_err(e, fast_rows, fast_bytes + bom_skipped),
+                }
+                return cnt.rows + tail
+            }
+        }
+    }
+    try { project_quoted(mut reader, slice, mode, mut s)? } catch { e => fail shift_csv_err(e, loff, boff) }
+}
+
+@inline
+priv fn parsed_rows(result: Result<u64, csv.Error>, line_off: u64, byte_off: u64) -> u64 fails { csv.Error } {
+    match result {
+        .Ok(n) => n,
+        .Err(e) => fail shift_csv_err(e, line_off, byte_off),
+    }
+}
+
+/// Move the payload through the step: a pattern binding on a borrowed enum
+/// would mutate a detached copy. A failed step terminates the stream.
+priv fn prep_json_sink(reader: csv.StreamReader, o: Opts, opts: csv.Options, slice: [u8], mode: ReadMode, jkind: u8, mut s: JsonSink) {
+    if o.comment is .Some(_) { s.cur_line = reader.line() }
+    let buffered = reader.buffered_bytes()
+    if jkind == 1u8 && mode is .Chunk && buffered == 0u64 {
+        s.text = .Ascii
+        s.chunk_utf8_ok = false
+        return
+    }
+    let clean = buffered == 0u64 || (mode is .Chunk && buffered <= IN_CHUNK && json_ascii(reader.buffer()))
+    s.text = if mode is .Chunk && opts.quote == 34u8 && clean && json_ascii(slice) { .Ascii } else { .General }
+    s.chunk_utf8_ok = if s.text is .General && mode is .Chunk && buffered == 0u64 && opts.delimiter < 128u8 && opts.quote < 128u8 {
+        std.bytes.is_valid_utf8(slice)
+    } else { false }
+}
+
+priv fn finish_json_step(result: Result<u64, csv.Error>, loff: u64, boff: u64, mut s: JsonSink) -> u64
+    needs { std.sys.Stdio } fails { BadUtf8, csv.Error, std.sys.IoError }
+{
+    s.chunk_utf8_ok = false
+    if s.has_err { fail BadUtf8.Invalid { line: s.err_line + loff, at: s.err_at } }
+    let n = parsed_rows(result, loff, boff)?
+    s.out.check()?
+    n
+}
+
+priv fn stream_step(mut st: StreamState, slice: [u8], mode: ReadMode) -> u64
+    needs { std.sys.Stdio } fails { BadUtf8, csv.Error, std.sys.IoError }
+{
+    let active = move st.sink
+    st.sink = .Finished
+    let n: u64 = 0u64
+    let loff: u64 = st.fast_rows
+    let boff: u64 = st.fast_bytes + st.bom_skipped
+    match move active {
+        .Count { rows, cols } => {
+            if mode is .Chunk {
+                if slice.len >= 128u64 && slice[slice.len - 2u64] == 13u8 && slice[slice.len - 1u64] == 10u8 && st.reader.buffered_bytes() == 0u64 {
+                    let end = plain_chunk_end(slice, st.opts)
+                    if end == slice.len {
+                        let ps = scan_plain_kind(slice, end, st.opts.quote)
+                        if ps.kind != 0u8 {
+                            st.fast_bytes += end
+                            st.fast_rows += ps.rows
+                            n = ps.rows
+                            st.sink = .Count { rows: rows + n, cols }
+                            return n
+                        }
+                    }
+                }
+                n = parsed_rows(try st.reader.feed_count(slice), loff, boff)?
+            } else {
+                let noop = csv.NoopSink {}
+                n = parsed_rows(try consume(mut st.reader, slice, mode, mut noop), loff, boff)?
+            }
+            st.sink = .Count { rows: rows + n, cols }
+        },
+        .Stats { stats, cols } => {
+            n = parsed_rows(try project_quoted(mut st.reader, slice, mode, mut stats), loff, boff)?
+            st.sink = .Stats { stats, cols }
+        },
+        .Select(s) => {
+            n = parsed_rows(try project_quoted(mut st.reader, slice, mode, mut s), loff, boff)?
+            s.out.check()?
+            st.sink = .Select(move s)
+        },
+        .Filter(s) => {
+            n = parsed_rows(try project_quoted(mut st.reader, slice, mode, mut s), loff, boff)?
+            s.out.check()?
+            st.sink = .Filter(move s)
+        },
+        .Slice(s) => {
+            n = slice_step(mut st.reader, st.opts, slice, mode, mut s, mut st.fast_bytes, mut st.fast_rows, st.bom_skipped)?
+            s.out.check()?
+            st.sink = .Slice(move s)
+        },
+        .ToTsv(s) => {
+            s.chunk_has_tab = if mode is .Chunk {
+                std.bytes.find_byte(slice, 0u64, slice.len, 9u8) < slice.len || (st.reader.buffered_bytes() > 0u64 && std.bytes.find_byte(st.reader.buffer(), 0u64, st.reader.buffer().len, 9u8) < st.reader.buffer().len)
+            } else { true }
+            n = parsed_rows(try project_quoted(mut st.reader, slice, mode, mut s), loff, boff)?
+            s.chunk_has_tab = true
+            s.out.check()?
+            st.sink = .ToTsv(move s)
+        },
+        // A completed field's UTF-8 error precedes a later CSV error in the same chunk.
+        .ToJson(s) => {
+            prep_json_sink(st.reader, st.o, st.opts, slice, mode, st.jkind, mut s)
+            n = finish_json_step(try project_quoted(mut st.reader, slice, mode, mut s), loff, boff, mut s)?
+            st.sink = .ToJson(move s)
+        },
+        .Dump(s) => {
+            prep_json_sink(st.reader, st.o, st.opts, slice, mode, st.jkind, mut s.inner)
+            n = finish_json_step(try project_quoted(mut st.reader, slice, mode, mut s), loff, boff, mut s.inner)?
+            st.sink = .Dump(move s)
+        },
+        .AwaitHeader(_) | .Finished => (),
+    }
+    n
+}
+
+priv fn stream_feed_body(mut st: StreamState, slice: [u8]) needs { std.sys.Stdio } fails { BadUtf8, csv.Error, std.sys.IoError } {
+    let rem: [u8] = slice
+    let try_fast: bool = slice.len >= 128u64 && st.o.comment is .None && st.reader.buffered_bytes() == 0u64 && !(st.sink is .Count { .. } || st.sink is .AwaitHeader(_) || st.sink is .Finished)
+    if try_fast {
+        st.jkind = 0u8
+        let done = stream_try_fast_plain(mut st, slice)?
+        if done == slice.len { return }
+        if done > 0u64 { rem = slice[done..slice.len]; st.jkind = 0u8 }
+    } else if st.jkind != 0u8 { st.jkind = 0u8 }
+    // Wide keys or repeated columns can expand one chunk to gigabytes.
+    // Check output between records in that case.
+    let wide = match st.sink {
+        .ToJson(s) => s.jhdr.buf.len() > 1024,
+        .Select(s) => s.cols.len() > 64,
+        _ => false,
+    }
+    let mode = ReadMode.Chunk
+    if st.o.comment is .Some(_) || wide {
+        if rem.len > 0 { st.reader.feed(rem) }
+        mode = .Pull
+    }
+    loop {
+        if st.o.comment is .Some(marker) {
+            if !st.reader.skip_comments(marker) { break }
+        }
+        let n = stream_step(mut st, rem, mode)?
+        if mode is .Chunk || n == 0 { break }
+    }
+}
+
+priv fn stream_feed_post_bom(mut st: StreamState, slice: [u8]) -> bool needs { std.sys.Stdio } fails { Fault, BadUtf8, csv.Error, std.sys.IoError, std.Malformed } {
+    if slice.len == 0u64 { return false }
+    if st.sink is .AwaitHeader(_) {
+        // The first physical LF usually ends the header. If it falls in
+        // quotes, append the remainder and let the same reader decide again.
+        let stop = std.bytes.find_byte(slice, 0, slice.len, '\n')
+        let end = if stop == slice.len { stop } else { stop + 1 }
+        st.reader.feed(slice[0..end])
+        if !stream_setup_header(mut st)? {
+            if end == slice.len { return false }
+            st.reader.feed(slice[end..slice.len])
+            end = slice.len
+            if !stream_setup_header(mut st)? { return false }
+        }
+        if st.sink is .Finished { return true }
+        stream_feed_body(mut st, slice[end..slice.len])?
+        return false
+    }
+    stream_feed_body(mut st, slice)?
+    false
+}
+
+/// Feed one input chunk (arbitrary size, 64 KiB in production) into `st`. Returns `true` when the
+/// command finished early (e.g. `headers` after row 1).
+priv fn stream_feed(mut st: StreamState, chunk: [u8]) -> bool needs { std.sys.Stdio } fails { Fault, BadUtf8, csv.Error, std.sys.IoError, std.Malformed } {
+    if st.sink is .Finished { return true }
+    if chunk.len == 0u64 { return false }
+    if !st.bom_done {
+        if !st.o.bom || (st.bom_len == 0 && chunk[0] != 0xef) {
+            st.bom_done = true
+        } else if st.bom_len == 0u64 && chunk.len >= 3u64 {
+            let skip: u64 = bom_start(st.o, chunk)
+            st.bom_skipped = skip
+            st.bom_done = true
+            if skip >= chunk.len { return false }
+            return stream_feed_post_bom(mut st, chunk[skip..chunk.len])?
+        } else {
+            let need: u64 = 3u64 - st.bom_len
+            let take: u64 = if chunk.len < need { chunk.len } else { need }
+            for i in 0..take {
+                st.bom_buf[st.bom_len + i] = chunk[i]
+            }
+            st.bom_len += take
+            if st.bom_len < 3u64 {
+                return false
+            }
+            let saved: [u8; 3] = st.bom_buf
+            st.bom_len = 0u64
+            let skip: u64 = bom_start(st.o, saved[0..3])
+            st.bom_skipped = skip
+            st.bom_done = true
+            if skip == 0u64 {
+                if stream_feed_post_bom(mut st, saved[0..3])? {
+                    return true
+                }
+            }
+            if take < chunk.len {
+                return stream_feed_post_bom(mut st, chunk[take..chunk.len])?
+            }
+            return false
+        }
+    }
+    stream_feed_post_bom(mut st, chunk)?
+}
+
+/// Mark EOF on `st`, flushing any pending `< 3`-byte BOM probe and trailing non-newline record.
+priv fn stream_eof(mut st: StreamState) needs { std.sys.Stdio } fails { Fault, BadUtf8, csv.Error, std.sys.IoError, std.Malformed } {
+    if st.sink is .Finished { return }
+    if !st.bom_done {
+        st.bom_done = true
+        if st.bom_len > 0u64 {
+            let saved: [u8; 3] = st.bom_buf
+            let n: u64 = st.bom_len
+            st.bom_len = 0u64
+            let skip: u64 = bom_start(st.o, saved[0..n])
+            st.bom_skipped = skip
+            if skip < n {
+                if st.sink is .AwaitHeader(_) {
+                    st.reader.feed(saved[skip..n])
+                } else {
+                    stream_feed_body(mut st, saved[skip..n])?
+                }
+            }
+        }
+    }
+    st.reader.finish()
+    if st.sink is .AwaitHeader(_) {
+        let _ = stream_setup_header(mut st)?
+        if st.sink is .Finished { return }
+    }
+    stream_feed_body(mut st, "")?
+}
+
+priv fn stream_finish(mut st: StreamState) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let active = move st.sink
+    st.sink = .Finished
+    match move active {
+        .Count { rows, cols } => {
+            let out = Out.empty()
+            out.push_u64(rows)
+            out.push_byte('\t')
+            out.push_u64(cols)
+            out.push_byte('\n')
+            out.flush()?
+        },
+        .Stats { stats, .. } => std.sys.Stdio.write_out(stats.values.render())?,
+        .Select(s) => { let out = move s.out; out.flush()? },
+        .Filter(s) => { let out = move s.out; out.flush()? },
+        .Slice(s) => { let out = move s.out; out.flush()? },
+        .ToTsv(s) => { let out = move s.out; out.flush()? },
+        .ToJson(s) => { let out = move s.out; out.flush()? },
+        .Dump(s) => { let out = move s.inner.out; out.flush()? },
+        .AwaitHeader(_) | .Finished => (),
+    }
+}
+
+@derive(Copy)
+priv struct Summary {
+    priv rows: u64
+    priv values: Moments
+}
+
+@derive(Copy)
+priv struct Stripe {
+    priv start: u64 = 0
+    priv end: u64 = 0
+}
+
+/// A worker reads only its byte range on the existing descriptor. Its last
+/// byte must complete a record without EOF, except at the actual file end.
+priv const MIN_PARALLEL_STRIPE: u64 = 65536u64
+
+priv fn reduce_stripe(raw: i32, stripe: Stripe, len: u64, opts: csv.Options, cmd: Cmd, target: u64) -> Option<Summary> needs { std.os.Libc } {
+    let reader = csv.StreamReader.with_capacity(opts, 0)
+    let stats = StatsSink { target, quote: opts.quote, values: Moments {} }
+    let buf = std.bytes.Bytes.with_capacity(IN_CHUNK)
+    let rows: u64 = 0
+    let at = stripe.start
+    while at < stripe.end {
+        let left = stripe.end - at
+        let room = IN_CHUNK - buf.len()
+        let n = if left < room { left } else { room }
+        let got = buf.read_at(raw, at, n) ?? return .None
+        if got != n { return .None }
+        at += n
+        let end = if at == stripe.end { buf.len() } else { csv.chunk_cut(buf.view_of()) }
+        let data = buf.view_range(0, end)
+        if cmd is .Count {
+            rows += reader.feed_count(data) ?? return .None
+        } else {
+            let _ = reader.feed_projected(data, mut stats) ?? return .None
+        }
+        buf.consume(end)
+    }
+    if reader.buffered_bytes() != 0 {
+        if stripe.end != len { return .None }
+        if cmd is .Count {
+            rows += reader.finish_count() ?? return .None
+        } else {
+            let _ = reader.finish_sink(mut stats) ?? return .None
+        }
+    }
+    .Some(Summary { rows, values: stats.values })
+}
+
+/// Reduce every stripe in parallel, then merge in stripe order so the
+/// floating-point merge order stays identical to the file. Only the
+/// shareable pread binding crosses into the workers, never the Fs layer.
+priv fn reduce_stripes(raw: i32, stripes: [Stripe], len: u64, opts: csv.Options, cmd: Cmd, target: u64, mut total: Summary) -> bool needs { std.tasks.Tasks, std.os.Libc } {
+    let parts = std.tasks.par_map(stripes, |s: Stripe| -> Option<Summary> { reduce_stripe(raw, s, len, opts, cmd, target) })
+    for part in parts {
+        let .Some(value) = part else { return false }
+        total.rows += value.rows
+        total.values.merge(value.values)
+    }
+    true
+}
+
+/// Prefer a physical LF followed by a complete row of the expected width.
+/// This is only a scheduling hint. The previous worker must still prove the
+/// cut, including on permissive input, ragged records and multiline fields.
+priv fn likely_cut(data: [u8], opts: csv.Options, width: u64) -> Option<u64> {
+    let first: Option<u64> = .None
+    let at: u64 = 0
+    let noop = csv.NoopSink {}
+    let strict = opts
+    strict.strict_quotes = true
+    for _i in 0..16 {
+        let nl = std.bytes.find_byte(data, at, data.len, '\n')
+        if nl == data.len { break }
+        at = nl + 1
+        if first is .None {
+            if std.bytes.find_byte(data, 0, data.len, opts.quote) == data.len { return .Some(at) }
+            first = .Some(at)
+        }
+        let reader = csv.StreamReader.with_capacity(strict, 0)
+        reader.feed(data[at..data.len])
+        let row = reader.scan_row(mut noop) ?? continue
+        if row is .Row(r) && r.fields == width { return .Some(at) }
+    }
+    first
+}
+
+/// Sample `jobs` tentative stripe boundaries across `start..len` using `likely_cut`.
+priv fn sample_stripes(fd: std.os.Fd, start: u64, len: u64, jobs: u64, opts: csv.Options, width: u64) -> Option<Vec<Stripe>> needs { std.sys.Fs } {
+    let slots = Vec.filled<Stripe>(jobs, Stripe {})
+    let step = (len - start) / jobs
+    let lookahead = MIN_PARALLEL_STRIPE / 4u64
+    let sample = std.bytes.Bytes.with_capacity(lookahead)
+    let next = start
+    for i in 0..jobs {
+        let end = len
+        if i + 1u64 < jobs {
+            let pos = start + (i + 1u64) * step
+            sample.clear()
+            let _ = std.sys.Fs.read_at(fd, pos, lookahead, mut sample) ?? return .None
+            let cut = likely_cut(sample.view_of(), opts, width) ?? return .None
+            end = pos + cut
+        }
+        slots[i] = Stripe { start: next, end }
+        next = end
+    }
+    .Some(slots)
+}
+
+/// Only a system filesystem supplies a host descriptor to worker threads.
+/// Simulated inputs, small files and non-seekable streams use normal reads.
+service FileJobs {
+    fn reduce(fd: std.os.Fd, mut st: StreamState) -> bool;
+    fn index_parallel(fd: std.os.Fd, opts: csv.Options, data_start: u64, cols_count: u64, jobs: u64, stride: u64, mut offsets: Vec<u64>) -> ParallelIndex;
+    fn stamp(fd: std.os.Fd) -> Option<SourceStamp>;
+}
+
+layer SystemJobs: FileJobs needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc } {
+    fn reduce(fd: std.os.Fd, mut st: StreamState) -> bool {
+        reduce_file(fd, mut st)
+    }
+    fn index_parallel(fd: std.os.Fd, opts: csv.Options, data_start: u64, cols_count: u64, jobs: u64, stride: u64, mut offsets: Vec<u64>) -> ParallelIndex {
+        build_index_parallel(fd, opts, data_start, cols_count, jobs, stride, mut offsets)
+    }
+    fn stamp(fd: std.os.Fd) -> Option<SourceStamp> {
+        source_stamp(fd)
+    }
+}
+
+priv fn reduce_file(fd: std.os.Fd, mut st: StreamState) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc } {
+    let meta = std.sys.Fs.stat_fd(fd) ?? return false
+    let jobs = st.o.jobs
+    let start = st.reader.consumed_bytes() + st.fast_bytes + st.bom_skipped
+    if !(meta.kind is .File) || meta.len <= start || meta.len - start < jobs * MIN_PARALLEL_STRIPE { return false }
+    let (width, cmd, target, total) = match st.sink {
+        .Count { rows, cols } => (cols, Cmd.Count, 0u64, Summary { rows, values: Moments {} }),
+        .Stats { stats, cols } => (cols, Cmd.Stats, stats.target, Summary { rows: 0, values: stats.values }),
+        _ => return false,
+    }
+    let slots = match try_indexed_stripes(fd, st.o, start, meta.len, jobs) {
+        .Some(idx_slots) => idx_slots,
+        .None => sample_stripes(fd, start, meta.len, jobs, st.opts, width) ?? return false,
+    }
+    let raw = fd.borrow().raw_fd()
+    if !reduce_stripes(raw, slots.view_of(), meta.len, st.opts, cmd, target, mut total) { return false }
+    let after = std.sys.Fs.stat_fd(fd) ?? return false
+    if after != meta { return false }
+    // Commit only after every stripe and the final file stamp agree. On
+    // failure the serial reader still owns exactly its pre-split state.
+    st.sink = if cmd is .Count {
+        .Count { rows: total.rows, cols: width }
+    } else {
+        .Stats { stats: StatsSink { target, quote: st.opts.quote, values: total.values }, cols: width }
+    }
+    true
+}

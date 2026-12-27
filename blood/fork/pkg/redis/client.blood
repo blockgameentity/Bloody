@@ -1,0 +1,744 @@
+/// Linear Redis client connection (`Client`) with RESP2/RESP3 handshake, bounded out-of-band push
+/// queue, reusable I/O buffers, and fast-path framing.
+namespace redis
+
+priv const TX_INIT_CAP: u64 = 512
+priv const RX_INIT_CAP: u64 = 4096
+priv const READ_CHUNK_SINGLE: u64 = 8192
+priv const READ_CHUNK_PIPE: u64 = 16_384
+priv const COMPACT_THRESHOLD: u64 = 8192
+priv const MAX_QUEUED_PUSH_BYTES: u64 = 16_777_216u64
+
+/// Linear Redis client connection. Must be closed with [[Client.close]].
+pub linear struct Client {
+    priv transport: Transport,
+    priv tx: std.bytes.Bytes,
+    priv rx: std.bytes.Bytes,
+    priv rx_pos: u64,
+    priv decoder: Decoder,
+    priv tape: RespTape,
+    priv pushes: std.VecDeque<Vec<Value>>,
+    priv push_bytes: std.VecDeque<u64>,
+    priv max_queued_pushes: u64,
+    priv queued_push_bytes: u64,
+    priv dropped_pushes: u64,
+    priv protocol: Protocol,
+    priv server_version: str,
+    priv client_id: i64,
+    priv read_timeout_ms: u64,
+    priv write_timeout_ms: u64,
+    priv max_pipeline_rx_bytes: u64,
+    priv closed: bool,
+}
+
+/// True once the connection has suffered a fatal I/O, timeout, or framing error and cannot be reused.
+pub fn Client.is_closed(c: Client) -> bool { c.closed }
+
+/// Active wire protocol (`Protocol.Resp2` or `Protocol.Resp3`).
+pub fn Client.protocol(c: Client) -> Protocol { c.protocol }
+
+/// Server version reported by `HELLO 3` (empty when connected in RESP2 mode).
+pub fn Client.server_version(c: Client) -> str { c.server_version.clone() }
+
+/// Server-assigned client connection ID reported by `HELLO 3` (`0` in RESP2 mode).
+pub fn Client.client_id(c: Client) -> i64 { c.client_id }
+
+/// Number of buffered out-of-band RESP3 push frames awaiting consumption.
+pub fn Client.queued_pushes(c: Client) -> u64 { c.pushes.len() }
+
+/// Number of out-of-band RESP3 push frames dropped because the queue count or byte limit was reached.
+pub fn Client.dropped_pushes(c: Client) -> u64 { c.dropped_pushes }
+
+/// Pops the oldest queued out-of-band RESP3 push frame without performing I/O.
+pub fn Client.pop_push(mut c: Client) -> Option<Vec<Value>> {
+    push_inbox_pop(mut c)
+}
+
+/// Closes the underlying TCP/TLS socket cleanly.
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll } {
+    let Client {
+        transport,
+        tx: _,
+        rx: _,
+        rx_pos: _,
+        decoder: _,
+        tape: _,
+        pushes: _,
+        push_bytes: _,
+        max_queued_pushes: _,
+        queued_push_bytes: _,
+        dropped_pushes: _,
+        protocol: _,
+        server_version: _,
+        client_id: _,
+        read_timeout_ms: _,
+        write_timeout_ms: _,
+        max_pipeline_rx_bytes: _,
+        closed,
+    } = move c
+    transport_close(move transport, closed)
+}
+
+@derive(Copy)
+priv enum ValueMeasureKind {
+    Array,
+    Set,
+    Push,
+}
+
+@derive(Copy)
+priv enum ValueMeasureFrame {
+    Items { kind: ValueMeasureKind, count: u64 },
+    Map { pairs: u64 },
+    Attributed { count: u64 },
+    Wrapped { pairs: u64 },
+}
+
+priv enum ValueMeasureTodo {
+    Node(Value),
+    Wrapped(AttributedValue),
+    Close(ValueMeasureFrame),
+}
+
+priv enum ValueMeasureDone {
+    Node(Value),
+    Wrapped(AttributedValue),
+}
+
+priv fn measure_open_items(kind: ValueMeasureKind, move items: Vec<Value>, mut todo: Vec<ValueMeasureTodo>) {
+    let frame: ValueMeasureFrame = .Items { kind, count: items.len() }
+    todo.push(.Close(frame))
+    while items.try_pop() is .Some(item) {
+        todo.push(.Node(move item))
+    }
+}
+
+priv fn measure_open_map(move entries: Vec<MapEntry>, mut todo: Vec<ValueMeasureTodo>) {
+    todo.push(.Close(.Map { pairs: entries.len() }))
+    while entries.try_pop() is .Some(entry) {
+        todo.push(.Node(move entry.value))
+        todo.push(.Node(move entry.key))
+    }
+}
+
+priv fn measure_open_attributed(move wrapped: Vec<AttributedValue>, mut todo: Vec<ValueMeasureTodo>) {
+    todo.push(.Close(.Attributed { count: wrapped.len() }))
+    while wrapped.try_pop() is .Some(item) {
+        todo.push(.Wrapped(move item))
+    }
+}
+
+priv fn measure_close_items(kind: ValueMeasureKind, count: u64, mut done: Vec<ValueMeasureDone>) {
+    let items: Vec<Value> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let .Some(.Node(item)) = done.try_pop() else { break }
+        items.push(move item)
+    }
+    items.reverse()
+    match kind {
+        .Array => done.push(.Node(.Array(move items))),
+        .Set => done.push(.Node(.Set(move items))),
+        .Push => done.push(.Node(.Push(move items))),
+    }
+}
+
+priv fn measure_close_map(pairs: u64, mut done: Vec<ValueMeasureDone>) {
+    let entries: Vec<MapEntry> = Vec.with_capacity(pairs)
+    for _ in 0..pairs {
+        let .Some(.Node(value)) = done.try_pop() else { break }
+        let .Some(.Node(key)) = done.try_pop() else { break }
+        entries.push(MapEntry { key: move key, value: move value })
+    }
+    entries.reverse()
+    done.push(.Node(.Map(move entries)))
+}
+
+priv fn measure_close_attributed(count: u64, mut done: Vec<ValueMeasureDone>) {
+    let wrapped: Vec<AttributedValue> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let .Some(.Wrapped(item)) = done.try_pop() else { break }
+        wrapped.push(move item)
+    }
+    wrapped.reverse()
+    done.push(.Node(.Attributed(move wrapped)))
+}
+
+priv fn measure_close_wrapped(pairs: u64, mut done: Vec<ValueMeasureDone>) {
+    let attrs: Vec<MapEntry> = Vec.with_capacity(pairs)
+    for _ in 0..pairs {
+        let .Some(.Node(value)) = done.try_pop() else { break }
+        let .Some(.Node(key)) = done.try_pop() else { break }
+        attrs.push(MapEntry { key: move key, value: move value })
+    }
+    attrs.reverse()
+    let .Some(.Node(value)) = done.try_pop() else { return }
+    done.push(.Wrapped(AttributedValue { attrs: move attrs, value: move value }))
+}
+
+/// Consumes a value once, computing its materialized footprint with an explicit close-marker
+/// stack, and returns the rebuilt value for queueing. Every node and pair is visited exactly once.
+priv fn measure_value_bytes(move root: Value) -> (Value, u64) {
+    let todo: Vec<ValueMeasureTodo> = [.Node(move root)]
+    let done: Vec<ValueMeasureDone> = []
+    let total: u64 = 0u64
+    while todo.try_pop() is .Some(step) {
+        match move step {
+            .Node(value) => {
+                total = total.saturating_add(32u64)
+                match move value {
+                    .SimpleString(s) => {
+                        total = total.saturating_add(s.len())
+                        done.push(.Node(.SimpleString(move s)))
+                    }
+                    .BigNumber(s) => {
+                        total = total.saturating_add(s.len())
+                        done.push(.Node(.BigNumber(move s)))
+                    }
+                    .SimpleError(err) => {
+                        total = total.saturating_add(err.raw.len())
+                        done.push(.Node(.SimpleError(move err)))
+                    }
+                    .BulkError(err) => {
+                        total = total.saturating_add(err.raw.len())
+                        done.push(.Node(.BulkError(move err)))
+                    }
+                    .Bulk(bytes) => {
+                        total = total.saturating_add(bytes.len())
+                        done.push(.Node(.Bulk(move bytes)))
+                    }
+                    .Verbatim(text) => {
+                        total = total.saturating_add(text.raw_bytes().len())
+                        done.push(.Node(.Verbatim(move text)))
+                    }
+                    .Array(items) => {
+                        if items.len() == 0 {
+                            done.push(.Node(.Array(move items)))
+                        } else {
+                            measure_open_items(.Array, move items, mut todo)
+                        }
+                    }
+                    .Set(items) => {
+                        if items.len() == 0 {
+                            done.push(.Node(.Set(move items)))
+                        } else {
+                            measure_open_items(.Set, move items, mut todo)
+                        }
+                    }
+                    .Push(items) => {
+                        if items.len() == 0 {
+                            done.push(.Node(.Push(move items)))
+                        } else {
+                            measure_open_items(.Push, move items, mut todo)
+                        }
+                    }
+                    .Map(entries) => {
+                        for _ in 0..entries.len() {
+                            total = total.saturating_add(64u64)
+                        }
+                        if entries.len() == 0 {
+                            done.push(.Node(.Map(move entries)))
+                        } else {
+                            measure_open_map(move entries, mut todo)
+                        }
+                    }
+                    .Attributed(wrapped) => {
+                        if wrapped.len() == 0 {
+                            done.push(.Node(.Attributed(move wrapped)))
+                        } else {
+                            measure_open_attributed(move wrapped, mut todo)
+                        }
+                    }
+                    other => done.push(.Node(move other)),
+                }
+            }
+            .Wrapped(wrapped) => {
+                let AttributedValue { attrs, value } = move wrapped
+                for _ in 0..attrs.len() {
+                    total = total.saturating_add(64u64)
+                }
+                todo.push(.Close(.Wrapped { pairs: attrs.len() }))
+                while attrs.try_pop() is .Some(attr) {
+                    todo.push(.Node(move attr.value))
+                    todo.push(.Node(move attr.key))
+                }
+                todo.push(.Node(move value))
+            }
+            .Close(frame) => {
+                match frame {
+                    .Items { kind, count } => measure_close_items(kind, count, mut done),
+                    .Map { pairs } => measure_close_map(pairs, mut done),
+                    .Attributed { count } => measure_close_attributed(count, mut done),
+                    .Wrapped { pairs } => measure_close_wrapped(pairs, mut done),
+                }
+            }
+        }
+    }
+    let .Some(.Node(rebuilt)) = done.try_pop() else { return (.Null, total) }
+    (rebuilt, total)
+}
+
+priv fn estimate_push_bytes(move items: Vec<Value>) -> (Vec<Value>, u64) {
+    let (measured, total) = measure_value_bytes(.Push(move items))
+    if measured is .Push(push_items) {
+        return (push_items, total)
+    }
+    ([], total)
+}
+priv fn push_inbox_pop(mut c: Client) -> Option<Vec<Value>> {
+    let .Some(old_bytes) = c.push_bytes.pop_front() else { return .None }
+    let out: Option<Vec<Value>> = c.pushes.pop_front()
+    if out is .Some(_) {
+        c.queued_push_bytes -= old_bytes
+    }
+    out
+}
+
+priv fn push_inbox_record(mut c: Client, move items: Vec<Value>) {
+    let (measured_items, entry_bytes) = estimate_push_bytes(move items)
+    if c.max_queued_pushes == 0 || entry_bytes > MAX_QUEUED_PUSH_BYTES {
+        c.dropped_pushes += 1
+        return
+    }
+    while c.pushes.len() >= c.max_queued_pushes ||
+          c.queued_push_bytes.saturating_add(entry_bytes) > MAX_QUEUED_PUSH_BYTES {
+        let _ = push_inbox_pop(mut c)
+        c.dropped_pushes += 1
+    }
+    c.queued_push_bytes += entry_bytes
+    c.push_bytes.push_back(entry_bytes)
+    c.pushes.push_back(move measured_items)
+}
+
+priv fn client_ensure_open(c: Client) fails { Error } {
+    if c.closed { fail Error.Closed }
+}
+
+priv fn client_tape_value(mut c: Client, idx: u64) -> Value fails { Error } {
+    c.tape.to_value(idx) catch {
+        err => {
+            if err is .Protocol(_) { c.closed = true }
+            fail err
+        }
+    }
+}
+
+priv fn client_tape_str(mut c: Client, idx: u64) -> str fails { Error } {
+    c.tape.str_of(idx) catch {
+        err => {
+            if err is .Protocol(_) { c.closed = true }
+            fail err
+        }
+    }
+}
+
+priv fn client_compact_rx(mut c: Client) {
+    if c.rx_pos == 0 { return }
+    if c.rx_pos >= c.rx.len() {
+        c.rx.clear()
+        c.rx_pos = 0
+    } else if c.rx_pos >= COMPACT_THRESHOLD {
+        c.rx.consume(c.rx_pos)
+        c.rx_pos = 0
+    }
+}
+
+priv fn client_compact_rx_all(mut c: Client) {
+    if c.rx_pos == 0 { return }
+    if c.rx_pos >= c.rx.len() {
+        c.rx.clear()
+    } else {
+        c.rx.consume(c.rx_pos)
+    }
+    c.rx_pos = 0
+}
+
+priv fn client_read_more_sized(mut c: Client, max_bytes: u64, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_compact_rx(mut c)
+    let got = try {
+        transport_read_some(mut c.transport, mut c.rx, max_bytes, deadline_ns)?
+    } catch {
+        err => {
+            c.closed = true
+            fail err
+        }
+    }
+    if got == 0 {
+        c.closed = true
+        fail Error.Protocol(.UnexpectedEof)
+    }
+}
+
+priv fn client_read_more(mut c: Client, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    client_read_more_sized(mut c, READ_CHUNK_SINGLE, deadline_ns)?
+}
+
+priv fn client_flush_tx(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline_ns = compute_deadline_ns(c.write_timeout_ms)
+    let res: Result<(), Error> = try {
+        transport_write_all(mut c.transport, c.tx.view_of(), deadline_ns)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    c.tx.clear()
+    if res is .Err(err) {
+        c.closed = true
+        fail err
+    }
+}
+
+priv fn client_flush_tx_deadline(mut c: Client, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let res: Result<(), Error> = try {
+        transport_write_all(mut c.transport, c.tx.view_of(), deadline_ns)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    c.tx.zeroize()
+    if res is .Err(err) {
+        c.closed = true
+        fail err
+    }
+}
+
+/// Decodes one raw RESP frame into `c.tape` (including Push or Attribute frames) under `deadline_ns`.
+priv fn client_read_frame_tape(mut c: Client, deadline_ns: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.tape.clear()
+    while true {
+        if c.rx_pos < c.rx.len() {
+            let pos = c.rx_pos
+            let step = try {
+                c.decoder.decode_tape(c.rx.view_of(), mut pos, mut c.tape)?
+            } catch {
+                err => {
+                    c.closed = true
+                    fail err
+                }
+            }
+            c.rx_pos = pos
+            if c.rx_pos >= c.rx.len() {
+                c.rx.clear()
+                c.rx_pos = 0
+            }
+            match step {
+                .Complete(root) => return root,
+                .NeedMore => (),
+            }
+        }
+        client_read_more(mut c, deadline_ns)?
+    }
+    0
+}
+
+/// Reads the next non-Push reply frame into `c.tape`, routing any out-of-band RESP3 `Push` frames
+/// into `c.pushes`, and returning the root node index in `c.tape` (with any outer `Attribute`
+/// unwrapped to its inner value node index).
+priv fn client_read_reply_tape(mut c: Client, deadline_ns: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    while true {
+        let root = client_read_frame_tape(mut c, deadline_ns)?
+        let inner = tape_unwrap_attr(c.tape, root)
+        if c.tape.node(inner).kind() is .Push {
+            let val = client_tape_value(mut c, inner)?
+            if val is .Push(items) {
+                push_inbox_record(mut c, move items)
+            }
+            continue
+        }
+        return inner
+    }
+    0
+}
+
+@inline
+priv fn tape_unwrap_attr(t: RespTape, idx: u64) -> u64 {
+    let cur = idx
+    while t.node(cur).kind() is .Attribute {
+        let pairs = t.node(cur).a()
+        let child = cur + 1
+        for _ in 0..pairs {
+            child = t.next_sibling(child)
+            child = t.next_sibling(child)
+        }
+        cur = child
+    }
+    cur
+}
+
+/// Reads the next non-Push reply as an owned [[Value]] (preserving any `Attributed` wrapper).
+priv fn client_read_reply_value(mut c: Client, deadline_ns: u64) -> Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    while true {
+        let root = client_read_frame_tape(mut c, deadline_ns)?
+        let inner = tape_unwrap_attr(c.tape, root)
+        if c.tape.node(inner).kind() is .Push {
+            let val = client_tape_value(mut c, inner)?
+            if val is .Push(items) {
+                push_inbox_record(mut c, move items)
+            }
+            continue
+        }
+        return client_tape_value(mut c, root)?
+    }
+    .Null
+}
+
+/// Reads the next out-of-band RESP3 Push frame (returning immediately if one is already queued,
+/// or waiting for incoming server frames in Pub/Sub mode).
+pub fn Client.next_push(mut c: Client) -> Vec<Value> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if push_inbox_pop(mut c) is .Some(items) {
+        return items
+    }
+    client_ensure_open(c)?
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    let root = client_read_frame_tape(mut c, deadline_ns)?
+    let inner = tape_unwrap_attr(c.tape, root)
+    let val = client_tape_value(mut c, inner)?
+    match move val {
+        .Push(items) => items,
+        .Array(items) => items,
+        .SimpleError(e) => fail Error.Server(move e),
+        .BulkError(e) => fail Error.Server(move e),
+        other => fail Error.TypeMismatch { expected: "push_or_array", got: other.type_name() },
+    }
+}
+
+priv fn make_client_raw(move transport: Transport, config: Config) -> Client {
+    Client {
+        transport,
+        tx: std.bytes.Bytes.with_capacity(TX_INIT_CAP),
+        rx: std.bytes.Bytes.with_capacity(RX_INIT_CAP),
+        rx_pos: 0,
+        decoder: Decoder.with_limits(config.limits),
+        tape: RespTape.new(),
+        pushes: std.VecDeque.new<Vec<Value>>(),
+        push_bytes: std.VecDeque.new<u64>(),
+        max_queued_pushes: config.max_queued_pushes,
+        queued_push_bytes: 0,
+        dropped_pushes: 0,
+        protocol: config.protocol,
+        server_version: "",
+        client_id: 0,
+        read_timeout_ms: config.read_timeout_ms,
+        write_timeout_ms: config.write_timeout_ms,
+        max_pipeline_rx_bytes: config.max_pipeline_rx_bytes,
+        closed: false,
+    }
+}
+
+priv fn parse_server_name_for_tls(config: Config) -> Option<tls.ServerName> fails { Error } {
+    if config.tls is .Disable { return .None }
+    let name: tls.ServerName = try { tls.ServerName.parse(config.host)? } catch {
+        err => fail Error.Tls(std.text.show(err))
+    }
+    if config.tls is .VerifyFull && !(name is .Dns) {
+        fail Error.Config("tls=verify-full requires a DNS hostname, not an IP literal")
+    }
+    .Some(move name)
+}
+
+priv fn run_handshake(mut c: Client, config: Config, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if config.protocol is .Resp3 {
+        defer c.tx.zeroize()
+        let argc: u64 = 2u64
+        if config.password.len() > 0 { argc += 3u64 }
+        if config.client_name.len() > 0 { argc += 2u64 }
+        // Reserve the complete frame before copying credentials: a bulk header is at most
+        // 1 + 20 + 2 bytes, with another 2 bytes after its payload.
+        let hello_cap: u64 = 23u64 + 30u64 + 26u64
+        if config.password.len() > 0 {
+            let username_len: u64 = if config.username.len() > 0 { config.username.len() } else { 7u64 }
+            hello_cap += 29u64 + 25u64 + username_len + 25u64 + config.password.len()
+        }
+        if config.client_name.len() > 0 {
+            hello_cap += 32u64 + 25u64 + config.client_name.len()
+        }
+        c.tx.clear()
+        c.tx.reserve(hello_cap)
+        let hello_tx_cap: u64 = c.tx.cap()
+        assert hello_tx_cap >= hello_cap
+        encode_array_header(mut c.tx, argc)
+        encode_bulk_bytes(mut c.tx, "HELLO")
+        encode_bulk_bytes(mut c.tx, "3")
+        if config.password.len() > 0 {
+            encode_bulk_bytes(mut c.tx, "AUTH")
+            if config.username.len() > 0 {
+                encode_bulk_str(mut c.tx, config.username)
+            } else {
+                encode_bulk_bytes(mut c.tx, "default")
+            }
+            encode_bulk_str(mut c.tx, config.password)
+        }
+        if config.client_name.len() > 0 {
+            encode_bulk_bytes(mut c.tx, "SETNAME")
+            encode_bulk_str(mut c.tx, config.client_name)
+        }
+        assert c.tx.cap() == hello_tx_cap
+        client_flush_tx_deadline(mut c, deadline_ns)?
+        let reply = client_read_reply_value(mut c, deadline_ns)?
+        let entries = reply.into_map()?
+        for entry in move entries {
+            let MapEntry { key: kv, value: vv } = move entry
+            let k_res: Result<str, Error> = try { .Ok(kv.into_str()?) } catch { err => .Err(err) }
+            match move k_res {
+                .Err(err) => {
+                    if err is .Protocol(_) {
+                        c.closed = true
+                        fail err
+                    }
+                }
+                .Ok(k) => {
+                    if k == "version" {
+                        let v_res: Result<str, Error> = try { .Ok(vv.into_str()?) } catch { err => .Err(err) }
+                        match move v_res {
+                            .Ok(v) => c.server_version = v,
+                            .Err(err) => {
+                                if err is .Protocol(_) {
+                                    c.closed = true
+                                    fail err
+                                }
+                            }
+                        }
+                    } else if k == "id" {
+                        let id_res: Result<i64, Error> = try { .Ok(vv.into_i64()?) } catch { err => .Err(err) }
+                        if id_res is .Ok(id) { c.client_id = id }
+                    }
+                }
+            }
+        }
+    } else {
+        if config.password.len() > 0 {
+            defer c.tx.zeroize()
+            let pbs: [u8] = config.password
+            let auth_cap: u64 = 23u64 + 29u64 + 25u64 + config.password.len()
+            if config.username.len() > 0 { auth_cap += 25u64 + config.username.len() }
+            c.tx.clear()
+            c.tx.reserve(auth_cap)
+            let auth_tx_cap: u64 = c.tx.cap()
+            assert auth_tx_cap >= auth_cap
+            if config.username.len() > 0 {
+                let ubs: [u8] = config.username
+                encode_cmd3(mut c.tx, "AUTH", ubs, pbs)
+            } else {
+                encode_cmd2(mut c.tx, "AUTH", pbs)
+            }
+            assert c.tx.cap() == auth_tx_cap
+            client_flush_tx_deadline(mut c, deadline_ns)?
+            let _ = client_read_reply_value(mut c, deadline_ns)?.check_error()?
+        }
+        if config.client_name.len() > 0 {
+            let nbs: [u8] = config.client_name
+            encode_cmd3(mut c.tx, "CLIENT", "SETNAME", nbs)
+            client_flush_tx_deadline(mut c, deadline_ns)?
+            let _ = client_read_reply_value(mut c, deadline_ns)?.check_error()?
+        }
+    }
+    if config.db != 0 {
+        c.tx.clear()
+        encode_array_header(mut c.tx, 2)
+        encode_bulk_bytes(mut c.tx, "SELECT")
+        encode_bulk_u64(mut c.tx, config.db.to_u64())
+        client_flush_tx_deadline(mut c, deadline_ns)?
+        let _ = client_read_reply_value(mut c, deadline_ns)?.check_error()?
+    }
+}
+
+/// Connects to a Redis server using `config` and system TLS trust roots (when TLS is enabled).
+pub fn Client.connect(config: Config) -> Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error }
+{
+    validate_config(config)?
+    let name = parse_server_name_for_tls(config)?
+    let deadline_ns = compute_deadline_ns(config.connect_timeout_ms)
+    let tcp = dial_tcp_deadline(config.host, config.port, deadline_ns)?
+    let tr: Transport = match move name {
+        .None => .Plain(move tcp),
+        .Some(sname) => {
+            let roots_res: Result<tls.TrustStore, Error> = try {
+                .Ok(try { tls.TrustStore.system()? } catch { err => fail Error.Tls(std.text.show(err)) })
+            } catch { err => .Err(err) }
+            let roots = match move roots_res {
+                .Ok(r) => r,
+                .Err(err) => { tcp.close(); fail err }
+            }
+            if config.tls is .VerifyFull && roots.len() == 0 {
+                tcp.close()
+                fail Error.Tls("system trust store is empty")
+            }
+            .Tls(upgrade_tls(move tcp, move sname, move roots, deadline_ns)?)
+        },
+    }
+    let client = make_client_raw(move tr, config)
+    let hs: Result<(), Error> = try {
+        run_handshake(mut client, config, deadline_ns)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    if hs is .Err(err) {
+        client.close()
+        fail err
+    }
+    client
+}
+
+/// Connects to a Redis server using a `redis://` or `rediss://` URI.
+pub fn Client.connect_url(url: str) -> Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error }
+{
+    let cfg = Config.from_url(url)?
+    Client.connect(cfg)?
+}
+
+/// Connects to a Redis server using `config` and an explicit `tls.TrustStore`.
+pub fn Client.connect_with_roots(config: Config, move roots: tls.TrustStore) -> Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    validate_config(config)?
+    let name = parse_server_name_for_tls(config)?
+    let deadline_ns = compute_deadline_ns(config.connect_timeout_ms)
+    let tcp = dial_tcp_deadline(config.host, config.port, deadline_ns)?
+    let tr: Transport = match move name {
+        .None => .Plain(move tcp),
+        .Some(sname) => {
+            if roots.len() == 0 {
+                tcp.close()
+                fail Error.Tls("trust store is empty")
+            }
+            .Tls(upgrade_tls(move tcp, move sname, move roots, deadline_ns)?)
+        },
+    }
+    let client = make_client_raw(move tr, config)
+    let hs: Result<(), Error> = try {
+        run_handshake(mut client, config, deadline_ns)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    if hs is .Err(err) {
+        client.close()
+        fail err
+    }
+    client
+}
+
+/// Wraps an already-connected socket descriptor (`std.os.Fd`) and runs the Redis startup handshake
+/// (useful for `std.sim.SimNet` tests and custom transports).
+pub fn Client.connect_with_fd(config: Config, move fd: std.os.Fd) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let val_res: Result<(), Error> = try { validate_config(config)?; .Ok(()) } catch { err => .Err(err) }
+    if val_res is .Err(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail err
+    }
+    if !(config.tls is .Disable) {
+        std.sys.Net.close_quiet(move fd)
+        fail Error.Config("connect_with_fd does not upgrade TLS; use connect_with_roots")
+    }
+    let deadline_ns = compute_deadline_ns(config.connect_timeout_ms)
+    let client = make_client_raw(.Plain(TcpTransport.new(move fd)), config)
+    let hs: Result<(), Error> = try {
+        run_handshake(mut client, config, deadline_ns)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    if hs is .Err(err) {
+        client.close()
+        fail err
+    }
+    client
+}

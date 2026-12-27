@@ -1,0 +1,911 @@
+/// Standalone static Linux x86-64 ELF64 (`ET_EXEC`) publisher for self-contained
+/// `BLOOD_DEV_BACKEND=x64 BLOOD_DEV_STANDALONE=1` builds. Emits the executable
+/// directly in memory using `pkg/binfmt` and the already-lowered `DevUnit`s,
+/// without spawning Clang, LLVM, an external linker, or the resident worker.
+namespace blood.dev_x64;
+
+const STANDALONE_BASE_VADDR: u64 = 0x40_0000
+const STANDALONE_PAGE_SIZE: u64 = 0x1000
+priv const ELF64_PHDR_BYTES: u64 = 56
+const STANDALONE_PHDR_COUNT: u64 = 3
+const STANDALONE_MIN_RO_ALIGN: u64 = 16 // align_up(64 + 3 * 56, 16) == 240
+const STANDALONE_START_BYTES: u64 = 23
+const STANDALONE_TRAP_BYTES: u64 = 41
+priv const STANDALONE_MAX_BYTES: u64 = 0x4000_0000 // 1 GiB
+const STANDALONE_CONST_DOMAIN: str = "blood.x64.const.v1"
+
+const PT_GNU_STACK: u32 = 0x6474_e551
+const PF_W: u32 = 2
+const PF_R: u32 = 4
+
+/// Target of an 8-byte little-endian `Abs64` relocation inside a `StandaloneConst`.
+@derive(bind.Pack)
+pub enum StandaloneConstTarget {
+    Const(str)
+    Function(blood.dev.Entry)
+    Local(u64)
+}
+
+/// One 8-byte `Abs64` relocation inside a `StandaloneConst` blob.
+@derive(bind.Pack)
+pub struct StandaloneConstReloc {
+    at: u64
+    target: StandaloneConstTarget
+    addend: i64 = 0
+}
+
+/// Read-only constant blob emitted into `.rodata` by `standalone_elf_with_consts`.
+/// When `zeroed` is true, `bytes` and `relocs` must be empty and `size` gives the
+/// zero-filled byte length. When `zeroed` is false, `size` must be 0 or equal `bytes.len()`.
+@derive(bind.Pack)
+pub struct StandaloneConst {
+    name: str
+    align: u64 = 1u64
+    size: u64 = 0u64
+    bytes: Vec<u8> = []
+    zeroed: bool = false
+    relocs: Vec<StandaloneConstReloc> = []
+}
+
+@derive(Copy, Eq)
+priv enum GotTarget { Function(u64), Trap(u64), Const(u64) }
+
+/// True when `align` is a power of two within one 4 KiB ELF page (`1..=4096`).
+pub fn standalone_const_align_ok(align: u64) -> bool {
+    align >= 1u64 && align <= STANDALONE_PAGE_SIZE && (align & (align - 1u64)) == 0u64
+}
+
+/// Deterministic sentinel stored in `Image.provider` when no `.so` provider is built.
+pub fn standalone_provider() -> blood.Hash {
+    blood.digest("blood.x64.standalone.v1", b"standalone")
+}
+
+/// If `sym` is a built-in trap runtime hook that the standalone ELF stub can serve
+/// directly (writing a message to stderr and exiting 101 via `exit_group`), return
+/// its short trap name; otherwise `None`.
+pub fn standalone_trap_name(sym: str) -> Option<str> {
+    match compiler.trap_hook(sym) {
+        .Some(row) => .Some(row.name)
+        .None => .None
+    }
+}
+
+priv fn elf_align_up(v: u64, a: u64) -> u64 {
+    if a <= 1 { return v }
+    (v + a - 1) / a * a
+}
+
+priv fn pad_bytes(mut buf: std.bytes.Bytes, count: u64, fill: u8) {
+    if count == 0u64 { return }
+    buf.resize(buf.len() + count, fill)
+}
+
+priv fn push_phdr(mut out: binfmt.ByteSink, p_type: u32, p_flags: u32, p_offset: u64, p_vaddr: u64, p_filesz: u64, p_align: u64) {
+    dyn_push_phdr(mut out, p_type, p_flags, p_offset, p_vaddr, p_filesz, p_filesz, p_align)
+}
+
+priv fn push_shdr(mut out: binfmt.ByteSink, name: u32, sh_type: u32, flags: u64, addr: u64, offset: u64, size: u64, addralign: u64, entsize: u64) {
+    dyn_push_shdr(mut out, DynShdrSpec { name: name, sh_type: sh_type, flags: flags, addr: addr, offset: offset, size: size, link: 0u32, info: 0u32, addralign: addralign, entsize: entsize })
+}
+
+/// `_start`: align stack per SysV AMD64, call `entry`, then `exit_group(al)`.
+priv fn push_start_stub(mut text: std.bytes.Bytes, start_vaddr: u64, entry_vaddr: u64) fails { blood.dev.Fallback } {
+    // xor ebp, ebp
+    text.push_byte(0x31u8); text.push_byte(0xedu8)
+    // and rsp, -16
+    text.push_byte(0x48u8); text.push_byte(0x83u8); text.push_byte(0xe4u8); text.push_byte(0xf0u8)
+    // call rel32 (next RIP is start_vaddr + 11)
+    text.push_byte(0xe8u8)
+    text.push_u32_le(rel32(entry_vaddr, start_vaddr + 11u64)?)
+    // movzx edi, al
+    text.push_byte(0x0fu8); text.push_byte(0xb6u8); text.push_byte(0xf8u8)
+    // mov eax, 231 (SYS_exit_group)
+    text.push_byte(0xb8u8); text.push_u32_le(231u32)
+    // syscall; ud2
+    text.push_byte(0x0fu8); text.push_byte(0x05u8)
+    text.push_byte(0x0fu8); text.push_byte(0x0bu8)
+}
+
+/// Noreturn trap stub: `write(2, msg, msg_len); exit_group(101); ud2`.
+priv fn push_trap_stub(mut text: std.bytes.Bytes, msg_vaddr: u64, msg_len: u32) {
+    // mov eax, 1 (SYS_write)
+    text.push_byte(0xb8u8); text.push_u32_le(1u32)
+    // mov edi, 2 (stderr)
+    text.push_byte(0xbfu8); text.push_u32_le(2u32)
+    // movabs rsi, msg_vaddr
+    text.push_byte(0x48u8); text.push_byte(0xbeu8); text.push_u64_le(msg_vaddr)
+    // mov edx, msg_len
+    text.push_byte(0xbau8); text.push_u32_le(msg_len)
+    // syscall
+    text.push_byte(0x0fu8); text.push_byte(0x05u8)
+    // mov edi, 101
+    text.push_byte(0xbfu8); text.push_u32_le(101u32)
+    // mov eax, 231 (SYS_exit_group)
+    text.push_byte(0xb8u8); text.push_u32_le(231u32)
+    // syscall; ud2
+    text.push_byte(0x0fu8); text.push_byte(0x05u8)
+    text.push_byte(0x0fu8); text.push_byte(0x0bu8)
+}
+
+priv fn got_key_for(target: blood.dev.Target) -> str fails { blood.dev.Fallback } {
+    match target {
+        .Function(entry) => "fn:${entry.slot}"
+        .Import { name, .. } => "imp:$name"
+        .Local { .. } => fail decline("standalone x64: local Slot32 relocation")
+    }
+}
+
+priv fn unit_seg_len(u: blood.dev.DevUnit, seg: blood.dev.Segment) -> u64 {
+    match seg { .Code => u.code.len(), .Rodata => u.rodata.len(), .Data => u.data.len() }
+}
+
+@derive(Copy, Eq)
+priv struct DynRela {
+    priv offset: u64
+    priv sym: u64
+    priv kind: u64
+    priv addend: i64
+}
+
+priv fn elf_push_ehdr(total: u64, e_type: u16, entry: u64, shoff: u64, phentsize: u64, phnum: u64, shnum: u64, shstrndx: u16) -> binfmt.ByteSink {
+    let out = binfmt.ByteSink.with_capacity(total)
+    out.push_u8(0x7fu8); out.push_u8(0x45u8); out.push_u8(0x4cu8); out.push_u8(0x46u8)
+    out.push_u8(binfmt.ELF_CLASS64)
+    out.push_u8(binfmt.ELF_DATA_2LSB)
+    out.push_u8(binfmt.ELF_VERSION_CURRENT)
+    out.push_u8(0u8)
+    out.zeros(8u64)
+    out.push_u16_le(e_type)
+    out.push_u16_le(binfmt.EM_X86_64)
+    out.push_u32_le(1u32)
+    out.push_u64_le(entry)
+    out.push_u64_le(binfmt.ELF64_EHDR_LEN)
+    out.push_u64_le(shoff)
+    out.push_u32_le(0u32)
+    out.push_u16_le(binfmt.ELF64_EHDR_LEN.to_u16())
+    out.push_u16_le(phentsize.to_u16())
+    out.push_u16_le(phnum.to_u16())
+    out.push_u16_le(compiler.ELF_SHDR_BYTES.to_u16())
+    out.push_u16_le(shnum.to_u16())
+    out.push_u16_le(shstrndx)
+    out
+}
+
+priv fn dyn_push_phdr(
+    mut out: binfmt.ByteSink,
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+) {
+    out.push_u32_le(p_type)
+    out.push_u32_le(p_flags)
+    out.push_u64_le(p_offset)
+    out.push_u64_le(p_vaddr)
+    out.push_u64_le(p_vaddr)
+    out.push_u64_le(p_filesz)
+    out.push_u64_le(p_memsz)
+    out.push_u64_le(p_align)
+}
+
+@derive(Copy)
+priv struct DynShdrSpec {
+    priv name: u32
+    priv sh_type: u32
+    priv flags: u64
+    priv addr: u64
+    priv offset: u64
+    priv size: u64
+    priv link: u32
+    priv info: u32
+    priv addralign: u64
+    priv entsize: u64
+}
+
+/// Writes one 64-byte `Elf64_Shdr`.
+priv fn dyn_push_shdr(mut out: binfmt.ByteSink, s: DynShdrSpec) {
+    out.push_u32_le(s.name)
+    out.push_u32_le(s.sh_type)
+    out.push_u64_le(s.flags)
+    out.push_u64_le(s.addr)
+    out.push_u64_le(s.offset)
+    out.push_u64_le(s.size)
+    out.push_u32_le(s.link)
+    out.push_u32_le(s.info)
+    out.push_u64_le(s.addralign)
+    out.push_u64_le(s.entsize)
+}
+
+priv fn dyn_push_dyn(mut out: binfmt.ByteSink, tag: i64, val: u64) {
+    out.push_u64_le(tag.to_u64())
+    out.push_u64_le(val)
+}
+
+priv fn dyn_push_sym(mut out: binfmt.ByteSink, st_name: u32, st_info: u8) {
+    out.push_u32_le(st_name)
+    out.push_u8(st_info)
+    out.push_u8(0u8) // STV_DEFAULT
+    out.push_u16_le(0u16) // SHN_UNDEF
+    out.push_u64_le(0u64) // st_value
+    out.push_u64_le(0u64) // st_size
+}
+
+priv fn dyn_push_rela(mut out: binfmt.ByteSink, r: DynRela) {
+    out.push_u64_le(r.offset)
+    out.push_u64_le((r.sym << 32u64) | r.kind)
+    out.push_u64_le(r.addend.to_u64())
+}
+
+/// Standard SysV ELF symbol hash function.
+fn elf_sysv_hash(bytes: [u8]) -> u32 {
+    let h: u32 = 0u32
+    for b in bytes {
+        h = (h << 4u32).wrapping_add(b.to_u32())
+        let g = h & 0xf000_0000u32
+        if g != 0u32 { h = h ^ (g >> 24u32) }
+        h = h & ~g
+    }
+    h
+}
+
+/// `_start` (32 bytes): preserve original `%rsp` and `%rdx` (`rtld_fini`), load
+/// `&user_main` into `%rdx` and `ret_u8` into `%ecx`, 16-byte-align `%rsp`, and
+/// `call qword ptr [rip + blood_dev_start_main@GOTPCREL]` (leaving `%rsp % 16 == 8`
+/// inside the callee), followed by `ud2`.
+priv fn dyn_push_start_stub(
+    mut text: std.bytes.Bytes,
+    start_vaddr: u64,
+    entry_vaddr: u64,
+    start_main_got_vaddr: u64,
+    ret_u8: bool,
+) fails { blood.dev.Fallback } {
+    // 0..2: xor ebp, ebp
+    text.push_byte(0x31u8); text.push_byte(0xedu8)
+    // 2..5: mov rdi, rsp
+    text.push_byte(0x48u8); text.push_byte(0x89u8); text.push_byte(0xe7u8)
+    // 5..8: mov rsi, rdx
+    text.push_byte(0x48u8); text.push_byte(0x89u8); text.push_byte(0xd6u8)
+    // 8..15: lea rdx, [rip + disp32] (next RIP is start_vaddr + 15)
+    text.push_byte(0x48u8); text.push_byte(0x8du8); text.push_byte(0x15u8)
+    text.push_u32_le(rel32(entry_vaddr, start_vaddr + 15u64)?)
+    // 15..20: mov ecx, imm32 (0 or 1)
+    text.push_byte(0xb9u8)
+    text.push_u32_le(if ret_u8 { 1u32 } else { 0u32 })
+    // 20..24: and rsp, -16
+    text.push_byte(0x48u8); text.push_byte(0x83u8); text.push_byte(0xe4u8); text.push_byte(0xf0u8)
+    // 24..30: call qword ptr [rip + disp32] (next RIP is start_vaddr + 30)
+    text.push_byte(0xffu8); text.push_byte(0x15u8)
+    text.push_u32_le(rel32(start_main_got_vaddr, start_vaddr + 30u64)?)
+    // 30..32: ud2
+    text.push_byte(0x0fu8); text.push_byte(0x0bu8)
+}
+
+/// 6-byte indirect jump stub for `Call32` targeting an external dynamic symbol.
+priv fn dyn_push_call_stub(mut text: std.bytes.Bytes, stub_vaddr: u64, got_vaddr: u64) fails { blood.dev.Fallback } {
+    // jmp qword ptr [rip + disp32] (next RIP is stub_vaddr + 6)
+    text.push_byte(0xffu8); text.push_byte(0x25u8)
+    text.push_u32_le(rel32(got_vaddr, stub_vaddr + 6u64)?)
+}
+
+/// Core C/POSIX symbols guaranteed to be exported by `libc.so.6` / musl, which
+/// `libblood_rt_dev-<digest>.so` always links via `DT_NEEDED`. Any other `.System`
+/// import declines cleanly so the caller falls back to the thin-shim or LLVM path.
+priv const DYNAMIC_LIBC_SYMS: [str; 22] = [
+    "__errno_location",
+    "_exit",
+    "abort",
+    "calloc",
+    "clock_gettime",
+    "close",
+    "exit",
+    "fflush",
+    "free",
+    "getenv",
+    "malloc",
+    "memchr",
+    "memcmp",
+    "memcpy",
+    "memmove",
+    "memset",
+    "puts",
+    "read",
+    "realloc",
+    "strlen",
+    "syscall",
+    "write",
+]
+
+priv fn dynamic_libc_sym_ok(name: str) -> bool {
+    for sym in DYNAMIC_LIBC_SYMS {
+        if sym == name { return true }
+    }
+    false
+}
+
+priv fn dyn_cstr_ok(s: str) -> bool {
+    s != "" && !s.contains("\0") && !s.contains("\n") && !s.contains("\r")
+}
+
+/// Resolve an external import without cloning its symbol name. Returns `Some(idx)` into
+/// `exports.values_view()` for `.Runtime` imports and `None` when `name` itself is the resolved
+/// `.System` symbol.
+priv fn dyn_resolve_ext(provider: blood.dev.Provider, name: str, exports: Map<str, str>) -> Option<u64> fails { blood.dev.Fallback } {
+    match provider {
+        .Runtime => {
+            let idx = exports.index_of_opt(name) ?? fail decline("dynamic x64: unsupported runtime import $name")
+            if !dyn_cstr_ok(exports.values_view()[idx]) { fail decline("dynamic x64: invalid runtime export $name") }
+            .Some(idx)
+        }
+        .System => {
+            if !dynamic_libc_sym_ok(name) {
+                fail decline("dynamic x64: unsupported system import $name")
+            }
+            if !dyn_cstr_ok(name) { fail decline("dynamic x64: invalid system import $name") }
+            .None
+        }
+    }
+}
+
+priv fn dyn_addend_i64(val: u64, what: str) -> i64 fails { blood.dev.Fallback } {
+    if val > 0x7fff_ffff_ffff_ffffu64 {
+        fail decline("dynamic x64: $what addend overflow")
+    }
+    val.to_i64()
+}
+
+priv fn dyn_add(a: u64, b: u64, what: str) -> u64 fails { blood.dev.Fallback } {
+    if a > STANDALONE_MAX_BYTES || b > STANDALONE_MAX_BYTES || b > STANDALONE_MAX_BYTES - a {
+        fail decline("dynamic x64: $what too large")
+    }
+    a + b
+}
+
+priv fn dyn_align_up(v: u64, a: u64, what: str) -> u64 fails { blood.dev.Fallback } {
+    if a <= 1u64 { return v }
+    let rem = v % a
+    if rem == 0u64 { return v }
+    dyn_add(v, a - rem, what)?
+}
+
+/// Validated const/unit index plan for one standalone ELF image.
+priv struct StandalonePlan {
+    priv ordered: Vec<u64>
+    priv const_index: Map<str, u64>
+    priv const_lens: Vec<u64>
+    priv max_ro_align: u64
+    priv trap_index: Map<str, u64>
+    priv trap_names: Vec<str>
+    priv got_index: Map<str, u64>
+    priv got_targets: Vec<GotTarget>
+}
+
+/// Validate constant names, reject duplicates, and sort indices by name, returning
+/// `(ordered, const_index)` where `ordered[ci]` is the original index into `consts` and
+/// `const_index` maps each name to its sorted index `ci`. Refusal messages start with `prefix`,
+/// and names where `collides` returns true fail with
+/// `"$prefix: const collides with $collision_kind $nm"`.
+priv fn index_sorted_consts(
+    consts: Vec<StandaloneConst>,
+    prefix: str,
+    collision_kind: str,
+    collides: str -> bool,
+) -> (Vec<u64>, Map<str, u64>) fails { blood.dev.Fallback } {
+    let n_consts = consts.len()
+    let ordered: Vec<u64> = Vec.with_capacity(n_consts)
+    let const_index = Map.with_capacity<str, u64>(n_consts)
+    for i in 0u64..n_consts {
+        let nm = consts[i].name
+        if nm.is_empty() { fail decline("$prefix: empty const name") }
+        if collides(nm) { fail decline("$prefix: const collides with $collision_kind $nm") }
+        let before = const_index.len()
+        const_index.insert_str_view(nm, i)
+        if const_index.len() == before { fail decline("$prefix: duplicate const $nm") }
+        ordered.push(i)
+    }
+    if n_consts > 1u64 {
+        ordered.sort_unstable_by { a, b => consts[a].name.cmp(consts[b].name) }
+        for ci in 0u64..n_consts {
+            const_index.insert_str_view(consts[ordered[ci]].name, ci)
+        }
+    }
+    (ordered, const_index)
+}
+
+/// Validate one `StandaloneConst`'s alignment, byte length, and sorted non-overlapping `Abs64`
+/// relocations against `units` and `const_index`, returning its resolved byte length.
+priv fn validate_const(
+    c: StandaloneConst, units: Vec<blood.dev.DevUnit>, const_index: Map<str, u64>, prefix: str,
+) -> u64 fails { blood.dev.Fallback } {
+    let nm = c.name
+    if !standalone_const_align_ok(c.align) {
+        fail decline("$prefix: invalid const alignment ${c.align} for $nm")
+    }
+    let clen: u64 = if c.zeroed {
+        if c.bytes.len() != 0u64 { fail decline("$prefix: zeroed const $nm must have empty bytes") }
+        if c.relocs.len() != 0u64 {
+            fail decline("$prefix: zeroed const $nm cannot carry relocations")
+        }
+        c.size
+    } else {
+        if c.size != 0u64 && c.size != c.bytes.len() {
+            fail decline("$prefix: const size mismatch for $nm")
+        }
+        c.bytes.len()
+    }
+    if clen > STANDALONE_MAX_BYTES { fail decline("$prefix: const $nm too large") }
+    let prev_end: u64 = 0u64
+    for r in c.relocs {
+        if r.at < prev_end || r.at > clen || 8u64 > clen - r.at {
+            fail decline("$prefix: invalid or overlapping const relocation in $nm")
+        }
+        prev_end = r.at + 8u64
+        match r.target {
+            .Const(target_name) => if !const_index.contains(target_name) {
+                fail decline("$prefix: const $nm references unknown symbol $target_name")
+            }
+            .Function(entry) => {
+                let ti = entry.slot.to_u64()
+                if ti >= units.len() || units[ti].entry != entry {
+                    fail decline("$prefix: const $nm references unknown function or ABI mismatch")
+                }
+            }
+            .Local(offset) => if offset > clen {
+                fail decline("$prefix: const $nm local relocation out of range")
+            }
+        }
+    }
+    clen
+}
+
+priv fn standalone_plan(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, entry_slot: u32) -> StandalonePlan fails { blood.dev.Fallback } {
+    let n = units.len()
+    if n == 0 || entry_slot.to_u64() >= n { fail decline("standalone x64: invalid entry slot") }
+
+    // Pass 1a: index and validate read-only const blobs in deterministic name order.
+    let (ordered, const_index) = index_sorted_consts(
+        consts,
+        "standalone x64",
+        "trap hook",
+        { nm => standalone_trap_name(nm) is .Some(_) },
+    )?
+
+    // Pass 1b: validate units, collect referenced trap stubs and GOT slots deterministically.
+    let trap_index = Map.new<str, u64>()
+    let trap_names: Vec<str> = []
+    let got_index = Map.new<str, u64>()
+    let got_targets: Vec<GotTarget> = []
+    for i in 0..n {
+        let u = units[i]
+        if u.entry.slot.to_u64() != i || u.code.len() == 0 {
+            fail decline("standalone x64: misplaced or empty unit $i")
+        }
+        if u.data.len() != 0 {
+            fail decline("standalone x64: writable data segment unsupported")
+        }
+        for r in u.relocs {
+            if r.segment is .Data { fail decline("standalone x64: data relocation unsupported") }
+            let width: u64 = if r.kind is .Abs64 { 8u64 } else { 4u64 }
+            let limit = unit_seg_len(u, r.segment)
+            if r.at > limit || width > limit - r.at { fail decline("standalone x64: relocation outside segment") }
+            if r.kind is .Slot32 && (r.addend != -4 || r.target is .Local) {
+                fail decline("standalone x64: invalid Slot32 relocation")
+            }
+            if r.kind is .Call32 && r.addend != -4 {
+                fail decline("standalone x64: invalid Call32 addend")
+            }
+            match r.target {
+                .Local { segment, offset } => {
+                    if segment is .Data || offset > unit_seg_len(u, segment) {
+                        fail decline("standalone x64: local relocation out of range")
+                    }
+                }
+                .Function(entry) => {
+                    let ti = entry.slot.to_u64()
+                    if ti >= n || units[ti].entry != entry {
+                        fail decline("standalone x64: unknown callee slot or ABI mismatch")
+                    }
+                    if r.kind is .Slot32 {
+                        let key = got_key_for(r.target)?
+                        if !got_index.contains(key) {
+                            got_index.insert(key, got_targets.len())
+                            got_targets.push(.Function(ti))
+                        }
+                    }
+                }
+                .Import { provider, name } => {
+                    if !(provider is .Runtime) { fail decline("standalone x64: unsupported import $name") }
+                    if const_index.lookup(name) is .Some(cid) {
+                        if r.kind is .Call32 {
+                            fail decline("standalone x64: invalid Call32 targeting const $name")
+                        }
+                        if r.kind is .Slot32 {
+                            let key = got_key_for(r.target)?
+                            if !got_index.contains(key) {
+                                got_index.insert(key, got_targets.len())
+                                got_targets.push(.Const(cid))
+                            }
+                        }
+                    } else {
+                        let short = standalone_trap_name(name) ?? fail decline("standalone x64: unsupported import $name")
+                        let tid = match trap_index.lookup(name) {
+                            .Some(existing) => existing
+                            .None => {
+                                let next = trap_names.len()
+                                trap_index.insert(name.clone(), next)
+                                trap_names.push(short)
+                                next
+                            }
+                        }
+                        if r.kind is .Slot32 {
+                            let key = got_key_for(r.target)?
+                            if !got_index.contains(key) {
+                                got_index.insert(key, got_targets.len())
+                                got_targets.push(.Trap(tid))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 1c: validate const alignments, sizes, and sorted non-overlapping Abs64 relocations.
+    let const_lens: Vec<u64> = Vec.with_capacity(ordered.len())
+    let max_ro_align: u64 = STANDALONE_MIN_RO_ALIGN
+    for ci in 0..ordered.len() {
+        let c = consts[ordered[ci]]
+        const_lens.push(validate_const(c, units, const_index, "standalone x64")?)
+        if c.align > max_ro_align { max_ro_align = c.align }
+    }
+    StandalonePlan {
+        ordered: ordered,
+        const_index: const_index,
+        const_lens: const_lens,
+        max_ro_align: max_ro_align,
+        trap_index: trap_index,
+        trap_names: trap_names,
+        got_index: got_index,
+        got_targets: got_targets,
+    }
+}
+
+/// Exact read-only and text layout for one standalone ELF image.
+priv struct StandaloneLayout {
+    priv ro_start: u64
+    priv max_ro_align: u64
+    priv ro_offs: Vec<u64>
+    priv ro_vaddrs: Vec<u64>
+    priv const_offs: Vec<u64>
+    priv const_vaddrs: Vec<u64>
+    priv trap_msgs: Vec<str>
+    priv trap_msg_offs: Vec<u64>
+    priv trap_msg_vaddrs: Vec<u64>
+    priv ro_data_end: u64
+    priv got_rel: u64
+    priv got_bytes: u64
+    priv ro_buf_len: u64
+    priv ro_seg_size: u64
+    priv text_off: u64
+    priv text_vaddr: u64
+    priv code_offs: Vec<u64>
+    priv code_vaddrs: Vec<u64>
+    priv trap_code_offs: Vec<u64>
+    priv trap_code_vaddrs: Vec<u64>
+    priv text_seg_size: u64
+}
+
+priv fn standalone_layout(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, plan: StandalonePlan) -> StandaloneLayout fails { blood.dev.Fallback } {
+    let n = units.len()
+    let max_ro_align = plan.max_ro_align
+    // Pass 2: lay out read-only segment (headers + .rodata + consts + trap strings + .got) and .text.
+    // Align ro_start to max_ro_align (<= 4096) so every aligned const has an aligned vaddr and file offset.
+    let hdr_bytes = binfmt.ELF64_EHDR_LEN + STANDALONE_PHDR_COUNT * ELF64_PHDR_BYTES
+    let ro_start = elf_align_up(hdr_bytes, max_ro_align)
+    let ro_cursor: u64 = 0u64
+    let ro_offs: Vec<u64> = Vec.with_capacity(n)
+    let ro_vaddrs: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ulen = units[i].rodata.len()
+        if ulen != 0u64 { ro_cursor = elf_align_up(ro_cursor, 16u64) }
+        if ro_cursor > STANDALONE_MAX_BYTES || ulen > STANDALONE_MAX_BYTES - ro_cursor {
+            fail decline("standalone x64: rodata too large")
+        }
+        ro_offs.push(ro_cursor)
+        ro_vaddrs.push(STANDALONE_BASE_VADDR + ro_start + ro_cursor)
+        ro_cursor += ulen
+    }
+    let const_offs: Vec<u64> = Vec.with_capacity(plan.ordered.len())
+    let const_vaddrs: Vec<u64> = Vec.with_capacity(plan.ordered.len())
+    for ci in 0..plan.ordered.len() {
+        let c = consts[plan.ordered[ci]]
+        let clen = plan.const_lens[ci]
+        ro_cursor = elf_align_up(ro_cursor, c.align)
+        if ro_cursor > STANDALONE_MAX_BYTES || clen > STANDALONE_MAX_BYTES - ro_cursor {
+            fail decline("standalone x64: rodata too large")
+        }
+        const_offs.push(ro_cursor)
+        const_vaddrs.push(STANDALONE_BASE_VADDR + ro_start + ro_cursor)
+        ro_cursor += clen
+    }
+    let trap_msgs: Vec<str> = []
+    let trap_msg_offs: Vec<u64> = Vec.with_capacity(plan.trap_names.len())
+    let trap_msg_vaddrs: Vec<u64> = Vec.with_capacity(plan.trap_names.len())
+    for t in 0..plan.trap_names.len() {
+        let msg = "blood trap: ${plan.trap_names[t]}\n"
+        if msg.len > STANDALONE_MAX_BYTES - ro_cursor { fail decline("standalone x64: rodata too large") }
+        trap_msg_offs.push(ro_cursor)
+        trap_msg_vaddrs.push(STANDALONE_BASE_VADDR + ro_start + ro_cursor)
+        ro_cursor += msg.len
+        trap_msgs.push(msg)
+    }
+    let ro_data_end = ro_cursor
+    let got_rel = elf_align_up(ro_cursor, 8u64)
+    if plan.got_targets.len() > STANDALONE_MAX_BYTES / 8u64 {
+        fail decline("standalone x64: read-only segment too large")
+    }
+    let got_bytes = plan.got_targets.len() * 8u64
+    if got_rel > STANDALONE_MAX_BYTES || got_bytes > STANDALONE_MAX_BYTES - got_rel {
+        fail decline("standalone x64: read-only segment too large")
+    }
+    let ro_buf_len = got_rel + got_bytes
+    if ro_start > STANDALONE_MAX_BYTES - ro_buf_len {
+        fail decline("standalone x64: read-only segment too large")
+    }
+    let ro_seg_size = ro_start + ro_buf_len
+
+    let text_off = elf_align_up(ro_seg_size, STANDALONE_PAGE_SIZE)
+    let text_vaddr = STANDALONE_BASE_VADDR + text_off
+    let text_cursor = STANDALONE_START_BYTES
+    let code_offs: Vec<u64> = Vec.with_capacity(n)
+    let code_vaddrs: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ulen = units[i].code.len()
+        text_cursor = elf_align_up(text_cursor, 16u64)
+        if text_cursor > STANDALONE_MAX_BYTES || ulen > STANDALONE_MAX_BYTES - text_cursor {
+            fail decline("standalone x64: text too large")
+        }
+        code_offs.push(text_cursor)
+        code_vaddrs.push(text_vaddr + text_cursor)
+        text_cursor += ulen
+    }
+    let trap_code_offs: Vec<u64> = Vec.with_capacity(plan.trap_names.len())
+    let trap_code_vaddrs: Vec<u64> = Vec.with_capacity(plan.trap_names.len())
+    for _ in 0..plan.trap_names.len() {
+        text_cursor = elf_align_up(text_cursor, 16u64)
+        if text_cursor > STANDALONE_MAX_BYTES || STANDALONE_TRAP_BYTES > STANDALONE_MAX_BYTES - text_cursor {
+            fail decline("standalone x64: text too large")
+        }
+        trap_code_offs.push(text_cursor)
+        trap_code_vaddrs.push(text_vaddr + text_cursor)
+        text_cursor += STANDALONE_TRAP_BYTES
+    }
+    let text_seg_size = text_cursor
+    StandaloneLayout {
+        ro_start: ro_start,
+        max_ro_align: max_ro_align,
+        ro_offs: ro_offs,
+        ro_vaddrs: ro_vaddrs,
+        const_offs: const_offs,
+        const_vaddrs: const_vaddrs,
+        trap_msgs: trap_msgs,
+        trap_msg_offs: trap_msg_offs,
+        trap_msg_vaddrs: trap_msg_vaddrs,
+        ro_data_end: ro_data_end,
+        got_rel: got_rel,
+        got_bytes: got_bytes,
+        ro_buf_len: ro_buf_len,
+        ro_seg_size: ro_seg_size,
+        text_off: text_off,
+        text_vaddr: text_vaddr,
+        code_offs: code_offs,
+        code_vaddrs: code_vaddrs,
+        trap_code_offs: trap_code_offs,
+        trap_code_vaddrs: trap_code_vaddrs,
+        text_seg_size: text_seg_size,
+    }
+}
+
+priv fn standalone_fill_sections(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, plan: StandalonePlan, layout: StandaloneLayout, entry_slot: u32) -> (std.bytes.Bytes, std.bytes.Bytes) fails { blood.dev.Fallback } {
+    let n = units.len()
+    // Pass 3: populate section buffers, GOT slots, and apply relocations.
+    let ro_buf = std.bytes.Bytes.with_capacity(layout.ro_buf_len)
+    for i in 0..n {
+        if units[i].rodata.len() != 0 {
+            pad_bytes(mut ro_buf, layout.ro_offs[i] - ro_buf.len(), 0u8)
+            ro_buf.push_bytes(units[i].rodata.view_of())
+        }
+    }
+    for ci in 0..plan.ordered.len() {
+        let c = consts[plan.ordered[ci]]
+        let clen = plan.const_lens[ci]
+        pad_bytes(mut ro_buf, layout.const_offs[ci] - ro_buf.len(), 0u8)
+        if c.zeroed {
+            pad_bytes(mut ro_buf, clen, 0u8)
+        } else if clen != 0u64 {
+            ro_buf.push_bytes(c.bytes.view_of())
+        }
+    }
+    for t in 0..layout.trap_msgs.len() {
+        pad_bytes(mut ro_buf, layout.trap_msg_offs[t] - ro_buf.len(), 0u8)
+        ro_buf.push_bytes(std.bytes.of_str(layout.trap_msgs[t]))
+    }
+    pad_bytes(mut ro_buf, layout.got_rel - ro_buf.len(), 0u8)
+    for g in 0..plan.got_targets.len() {
+        let addr = match plan.got_targets[g] {
+            .Function(ti) => layout.code_vaddrs[ti]
+            .Trap(tid) => layout.trap_code_vaddrs[tid]
+            .Const(cid) => layout.const_vaddrs[cid]
+        }
+        ro_buf.push_u64_le(addr)
+    }
+
+    let text_buf = std.bytes.Bytes.with_capacity(layout.text_seg_size)
+    push_start_stub(mut text_buf, layout.text_vaddr, layout.code_vaddrs[entry_slot.to_u64()])?
+    for i in 0..n {
+        pad_bytes(mut text_buf, layout.code_offs[i] - text_buf.len(), 0xccu8)
+        text_buf.push_bytes(units[i].code.view_of())
+    }
+    for t in 0..plan.trap_names.len() {
+        pad_bytes(mut text_buf, layout.trap_code_offs[t] - text_buf.len(), 0xccu8)
+        push_trap_stub(mut text_buf, layout.trap_msg_vaddrs[t], layout.trap_msgs[t].len.to_u32())
+    }
+
+    let occupied = Set.new<u64>()
+    for i in 0..n {
+        let u = units[i]
+        for r in u.relocs {
+            let width: u64 = if r.kind is .Abs64 { 8u64 } else { 4u64 }
+            let is_code = r.segment is .Code
+            let seg_vaddr = if is_code { layout.code_vaddrs[i] } else { layout.ro_vaddrs[i] }
+            let seg_off = if is_code { layout.code_offs[i] } else { layout.ro_offs[i] }
+            let patch_vaddr = seg_vaddr + r.at
+            for j in 0..width {
+                if !occupied.insert(patch_vaddr + j) {
+                    fail decline("standalone x64: overlapping relocations")
+                }
+            }
+            let target_vaddr: u64 = if r.kind is .Slot32 {
+                let gidx = plan.got_index.lookup(got_key_for(r.target)?) ?? fail decline("standalone x64: missing GOT slot")
+                STANDALONE_BASE_VADDR + layout.ro_start + layout.got_rel + gidx * 8u64
+            } else {
+                match r.target {
+                    .Local { segment, offset } => (if segment is .Code { layout.code_vaddrs[i] } else { layout.ro_vaddrs[i] }) + offset
+                    .Function(entry) => layout.code_vaddrs[entry.slot.to_u64()]
+                    .Import { name, .. } => {
+                        if plan.const_index.lookup(name) is .Some(cid) {
+                            layout.const_vaddrs[cid]
+                        } else {
+                            let tid = plan.trap_index.lookup(name) ?? fail decline("standalone x64: missing trap stub $name")
+                            layout.trap_code_vaddrs[tid]
+                        }
+                    }
+                }
+            }
+            let value = adjusted(target_vaddr, r.addend)?
+            let buf_at = seg_off + r.at
+            if r.kind is .Abs64 {
+                if is_code { text_buf.put_u64_le(buf_at, value) } else { ro_buf.put_u64_le(buf_at, value) }
+            } else {
+                let disp = rel32(value, patch_vaddr)?
+                if is_code { text_buf.put_u32_le(buf_at, disp) } else { ro_buf.put_u32_le(buf_at, disp) }
+            }
+        }
+    }
+    for ci in 0..plan.ordered.len() {
+        let c = consts[plan.ordered[ci]]
+        let seg_off = layout.const_offs[ci]
+        for r in c.relocs {
+            let target_vaddr: u64 = match r.target {
+                .Const(target_name) => {
+                    let tid = plan.const_index.lookup(target_name) ?? fail decline("standalone x64: missing const $target_name")
+                    layout.const_vaddrs[tid]
+                }
+                .Function(entry) => layout.code_vaddrs[entry.slot.to_u64()]
+                .Local(offset) => layout.const_vaddrs[ci] + offset
+            }
+            let value = adjusted(target_vaddr, r.addend)?
+            ro_buf.put_u64_le(seg_off + r.at, value)
+        }
+    }
+    (ro_buf, text_buf)
+}
+
+priv fn standalone_emit_image(layout: StandaloneLayout, ro_buf: std.bytes.Bytes, text_buf: std.bytes.Bytes) -> Vec<u8> {
+    // Pass 4: emit ELF64 header, program headers, segments, .shstrtab, and section headers.
+    let shstr = binfmt.ByteSink.new()
+    shstr.push_u8(0u8)
+    let n_ro = shstr.len().to_u32(); shstr.push_bytes(b".rodata"); shstr.push_u8(0u8)
+    let n_got = shstr.len().to_u32(); shstr.push_bytes(b".got"); shstr.push_u8(0u8)
+    let n_text = shstr.len().to_u32(); shstr.push_bytes(b".text"); shstr.push_u8(0u8)
+    let n_shstr = shstr.len().to_u32(); shstr.push_bytes(b".shstrtab"); shstr.push_u8(0u8)
+
+    let shstr_off = layout.text_off + layout.text_seg_size
+    let shoff = elf_align_up(shstr_off + shstr.len(), 8u64)
+    let total = shoff + 5u64 * compiler.ELF_SHDR_BYTES
+    let out = elf_push_ehdr(
+        total, binfmt.ET_EXEC, layout.text_vaddr, shoff,
+        ELF64_PHDR_BYTES, STANDALONE_PHDR_COUNT, 5u64, 4u16,
+    )
+
+    push_phdr(mut out, binfmt.PT_LOAD, PF_R, 0u64, STANDALONE_BASE_VADDR, layout.ro_seg_size, STANDALONE_PAGE_SIZE)
+    push_phdr(
+        mut out, binfmt.PT_LOAD, PF_R | binfmt.PF_X,
+        layout.text_off, layout.text_vaddr, layout.text_seg_size, STANDALONE_PAGE_SIZE,
+    )
+    push_phdr(mut out, PT_GNU_STACK, PF_R | PF_W, 0u64, 0u64, 0u64, 16u64)
+
+    out.zeros(layout.ro_start - out.len())
+    out.push_bytes(ro_buf.view_of())
+    out.zeros(layout.text_off - out.len())
+    out.push_bytes(text_buf.view_of())
+    out.push_bytes(shstr.view())
+    out.zeros(shoff - out.len())
+
+    push_shdr(mut out, 0u32, 0u32, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    push_shdr(mut out, n_ro, compiler.SHT_PROGBITS, compiler.SHF_ALLOC, STANDALONE_BASE_VADDR + layout.ro_start, layout.ro_start, layout.ro_data_end, layout.max_ro_align, 0u64)
+    push_shdr(mut out, n_got, compiler.SHT_PROGBITS, compiler.SHF_ALLOC, STANDALONE_BASE_VADDR + layout.ro_start + layout.got_rel, layout.ro_start + layout.got_rel, layout.got_bytes, 8u64, 8u64)
+    push_shdr(mut out, n_text, compiler.SHT_PROGBITS, compiler.SHF_ALLOC | compiler.SHF_EXECINSTR, layout.text_vaddr, layout.text_off, layout.text_seg_size, 16u64, 0u64)
+    push_shdr(mut out, n_shstr, compiler.SHT_STRTAB, 0u64, 0u64, shstr_off, shstr.len(), 1u64, 0u64)
+
+    out.into_vec()
+}
+
+/// Encode `units` alongside read-only `consts` (ordered deterministically by `name`)
+/// as a static W^X Linux x86-64 ELF64 executable entering `units[entry_slot]`.
+pub fn standalone_elf_with_consts(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, entry_slot: u32) -> Vec<u8> fails { blood.dev.Fallback } {
+    let plan = standalone_plan(units, consts, entry_slot)?
+    let layout = standalone_layout(units, consts, plan)?
+    let (ro_buf, text_buf) = standalone_fill_sections(units, consts, plan, layout, entry_slot)?
+    standalone_emit_image(layout, ro_buf, text_buf)
+}
+
+/// Stage each `StandaloneConst` as a content-addressed `.const` file under the
+/// verified `0700` directory `root` and return their BLAKE3 digests in order.
+pub fn stage_consts(root: str, consts: Vec<StandaloneConst>) -> Vec<blood.Hash> needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if consts.len() == 0u64 { return [] }
+    check_private_dir(root)?
+    let ids: Vec<blood.Hash> = Vec.with_capacity(consts.len())
+    provide { std.sys.SystemFs } {
+        for c in consts {
+            let raw = blood.dev.encode(c)
+            if raw.len() > blood.dev.MAX_PACKET_BYTES {
+                fail decline("standalone x64: const ${c.name} exceeds staging limit")
+            }
+            let id = blood.digest(STANDALONE_CONST_DOMAIN, raw.view_of())
+            let path = "$root/${id.hex()}.const"
+            std.sys.Fs.write_atomic(path, raw.view_of()) ?? fail decline("write const ${c.name}")
+            ids.push(id)
+        }
+    }
+    ids
+}
+
+priv fn read_const(dir: std.os.DirFd, id: blood.Hash) -> StandaloneConst needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let hex = id.hex()
+    let name = "$hex.const"
+    let fd: std.os.Fd = blood.dev.open_regular_at(dir, name, true)?
+    defer std.os.close_quiet(move fd)
+    let st = fd.fstat() ?? fail decline("stat const $hex")
+    let sz = std.sys.stat_size(st)
+    if sz < 0i64 || sz.to_u64() > blood.dev.MAX_PACKET_BYTES { fail decline("const $hex exceeds staging limit") }
+    let out = std.bytes.Bytes.with_capacity(sz.to_u64())
+    let buf = std.bytes.Bytes.zeroed(65536u64)
+    let raw_fd = fd.borrow().raw_fd()
+    loop {
+        let chunk = buf.slice_mut(0u64, 65536u64)
+        let n: u64 = 0u64
+        match (try std.sys.read_raw(raw_fd, mut chunk)) {
+            .Ok(k) => n = k
+            .Err(std.os.Errno { code }) => if code == std.os.EINTR { continue } else { fail decline("read const $hex") }
+        }
+        if n == 0u64 { break }
+        if n > blood.dev.MAX_PACKET_BYTES - out.len() { fail decline("const $hex exceeds staging limit") }
+        out.push_bytes(buf.view_of()[0u64..n])
+    }
+    let bytes = out.into_vec()
+    if blood.digest(STANDALONE_CONST_DOMAIN, bytes.view_of()) != id { fail decline("invalid const $hex") }
+    blood.dev.decode<StandaloneConst>(bytes.view_of())?
+}

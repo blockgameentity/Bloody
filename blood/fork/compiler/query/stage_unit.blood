@@ -1,0 +1,799 @@
+namespace blood.query;
+
+/// Reaching a unit and projecting it have different inputs. The two modes
+/// are distinct products of the same instance: budgets can reach a body
+/// from a different root, including through an indirect call.
+pub fn DevKey.instance(key: DevKey) -> blood_core.Product {
+    blood_core.Product { subject: .Member(key.id), phase: .Instance, specialization: key.specialization }
+}
+
+fn DevKey.projection(key: DevKey, counted: bool) -> blood_core.Product {
+    let phase: blood_core.Phase = if counted { .CountedUnit } else { .Unit }
+    blood_core.Product { phase, ..key.instance() }
+}
+
+/// Only nominal applications appearing in the public call interface travel
+/// to readers. A type used inside the body is not a dependency of its callers.
+@derive(bind.Pack)
+struct UnitAbi {
+    abi: blood.link.CalleeAbi
+    label: str
+    layouts: Vec<blood.link.CanonInstKey> = []
+    callback_results: Vec<blood.link.NominalLayout> = []
+}
+
+/// What the unit stage needs from an instance beyond its `CheckedUnit`. It never holds the
+/// decoded function: `unit_decoded` rebuilds that from the compact `CheckedUnit`, so the
+/// instance stores one copy of each body.
+@derive(bind.Pack)
+struct UnitBody {
+    memo: blood.Hash
+    spec: Option<blood.Hash> = .None
+    name: blood_core.DefName
+    /// The process use `prepare_unit` proved for a Release body. A direct image takes the use
+    /// that binding its runtime markers finds instead.
+    process: blood.link.ProcessUse
+    needs_bits: u64
+    flags: UnitFlags
+    edges: Vec<CalleeEdge> = []
+    constants: Vec<blood.ingest.Lineage>
+    layouts: Vec<blood.link.CanonInstKey>
+    plan: Option<TestCasePlan>
+    /// The `CHECKED_UNIT_DOMAIN` digest of the Release `CheckedUnit` bytes `prepare_unit` read
+    /// `memo`, `constants`, `process`, `c_symbols` and `release_verify` from (after checking
+    /// `refs.len() == unit.refs.len()`). `unit_project` trusts them only for the same bytes.
+    /// Zero on a direct image.
+    checked_digest: blood.Hash
+    /// A Release body's `unit_c_symbols`, which `unit_finish` leaves unchanged off a direct image.
+    c_symbols: Vec<str>
+    /// Sorted unique direct extern calls, kept separate from address references until the link target is known.
+    c_calls: Vec<str> = []
+    /// Whether a Release body's `release_verifies` holds.
+    release_verify: bool
+    /// Source-owning definition name when the unit's CFG belongs to a different definition than
+    /// the dispatch `key.id` (e.g. a derived impl inheriting a trait's default body).
+    priv source_name: Option<blood_core.DefName> = .None
+}
+
+/// Domain of the digest that binds a Release `UnitBody` and unit stamp to its `CheckedUnit` bytes.
+const CHECKED_UNIT_DOMAIN: str = "b2.query.checked-unit.v1"
+
+/// The body and step graph use content ids until the unit observes the
+/// corresponding ABI or baked constant. Resolving a recursive name needs
+/// no observation of another body, even for lifted and generic instances.
+/// `code` holds the content ids of the unit's callees.
+fn unit_refs(lu: blood.link.LinkUnit, mut code: Set<blood.Hash>, mut constants: Vec<blood.ingest.Lineage>, collect_constants: bool) -> Vec<Option<blood.link.DefRef>> {
+    let _ = code.insert(lu.id)
+    let refs: Vec<Option<blood.link.DefRef>> = Vec.with_capacity(lu.refs.len())
+    for i in 0..lu.refs.len() {
+        let .Some(hash) = lu.refs[i] else { refs.push(.None); continue }
+        if lu.unit.refs[i] is .QuoteDef { refs.push(blood.link.quote_def_ref(hash)); continue }
+        if !(lu.unit.refs[i] is .ResultOf || lu.unit.refs[i] is .CallbackResult) && blood.ingest.slot_handle_lineage(hash) is .Some(lin) {
+            if collect_constants { constants.push(lin) }
+            let _ = code.insert(hash)
+            refs.push(.Some(.Unit { id: blood.link.unit_id_content(hash) }))
+            continue
+        }
+        if code.contains(hash) { refs.push(.Some(.Unit { id: blood.link.unit_id_content(hash) })) }
+        else { refs.push(.Some(.Layout { id: blood.link.layout_id_content(hash) })) }
+    }
+    refs
+}
+
+/// Only `rt_marker_of` `CCall`s and `PerfCounter.NowNs` consult the runtime table in
+/// `blood.link.finish_decoded`. Skip building `by_name` when neither appears.
+fn has_rt_rewrite(f: compiler.BirFunction) -> bool {
+    for block in f.blocks {
+        for inst in block.insts {
+            if inst.op is .CCall { sig, .. } && blood.link.rt_marker_of(sig) is .Some { return true }
+            if inst.op is compiler.BirOp.PerfCounter { counter, .. } && counter is compiler.PerfCounter.NowNs { return true }
+        }
+    }
+    false
+}
+
+/// A direct image binds the body's runtime markers to the target's runtime units. A Release body
+/// keeps its decoded form with the process use `prepare_unit` proved.
+fn unit_finish(move f: compiler.BirFunction, move types: Vec<compiler.BirTypeNode>, move refs: Vec<Option<blood.link.DefRef>>, runtime: Vec<RuntimeRoot>, dev_image: bool, process: blood.link.ProcessUse) -> blood.link.DecodedClosed fails { compiler.BodyGap } {
+    if !dev_image { return blood.link.DecodedClosed { function: f, types, refs, process } }
+    let by_name = if runtime.len() != 0 && has_rt_rewrite(f) {
+        let m = Map.with_capacity<str, blood.link.UnitId>(runtime.len())
+        for rt in runtime { m.insert(rt.name.clone(), blood.link.unit_id_content(close_identity(rt.id))) }
+        m
+    } else { Map.new<str, blood.link.UnitId>() }
+    blood.link.finish_decoded(move f, move types, move refs, by_name)
+        ?? fail compiler.BodyGap { reason: "unresolved runtime marker" }
+}
+
+/// Whether a unit is one of the target's runtime roots, and the tier flags each matching root
+/// adds. A plain unit's memo is its own definition's identity (`inst_hash_canonical` of a blank
+/// key), so comparing ids answers without packing and hashing every root per instance; a
+/// specialization keeps the identity comparison against its memo.
+fn unit_runtime_flags(key: DevKey, memo: blood.Hash, runtime: Vec<RuntimeRoot>) -> (bool, u8) {
+    let root = false
+    let flags = 0u8
+    let plain = key.specialization is .None
+    for rt in runtime {
+        let hit = if plain { rt.id == key.id } else { close_identity(rt.id) == memo }
+        if !hit { continue }
+        root = true
+        flags = flags | runtime_tier(rt.name).flags()
+    }
+    (root, flags)
+}
+
+/// The instance's `CheckedUnit` bytes as the `LinkUnit` `prepare_unit` read, and its refs
+/// under the content ids of its calls. The body stays packed.
+fn unit_linked(raw_bytes: [u8], calls: Vec<UnitCall>, memo: blood.Hash) -> (blood.link.LinkUnit, Vec<Option<blood.link.DefRef>>) fails { blood_core.ReadFault } {
+    let raw = decode_instance_body(raw_bytes)?
+    if raw.id != memo || raw.refs.len() != raw.unit.refs.len() { fail blood_core.ReadFault.Inconsistent }
+    let lu = blood.link.LinkUnit { id: raw.id, unit: move raw.unit, refs: move raw.refs }
+    let code = Set.with_capacity<blood.Hash>(calls.len() + 1u64)
+    for call in calls { let _ = code.insert(call.id) }
+    let constants: Vec<blood.ingest.Lineage> = []
+    let refs = unit_refs(lu, mut code, mut constants, false)
+    (move lu, move refs)
+}
+
+/// Rebuild the body `prepare_unit` finished from the same inputs: the instance's `CheckedUnit`
+/// bytes, the content ids of its calls and the target's runtime units, which `InstanceTarget`
+/// copies from `CloseTarget`.
+fn unit_decoded(raw_bytes: [u8], calls: Vec<UnitCall>, memo: blood.Hash, process: blood.link.ProcessUse, target: CloseTarget) -> (blood.link.DecodedClosed, Vec<blood.link.NominalLayout>) fails { blood_core.ReadFault, blood.Unsupported, std.Malformed, compiler.BodyGap } {
+    let (lu, refs) = unit_linked(raw_bytes, calls, memo)?
+    let cbs = blood.link.unit_callback_results(lu.unit, lu.refs)?
+    let f = blood.link.decode_unit_body(lu)?
+    let dec = unit_finish(move f, move lu.unit.types, move refs, target.runtime, target.dev_image, process)?
+    (move dec, move cbs)
+}
+
+/// Bind each local unit ref still named by content id to the id its interface read gave it.
+fn unit_bind_refs(mut refs: Vec<Option<blood.link.DefRef>>, ids: Map<blood.Hash, blood.link.UnitId>) fails { compiler.BodyGap } {
+    for i in 0..refs.len() {
+        if refs[i] is .Some(.Unit { id: .Content { hash } }) {
+            let uid = ids.get_cloned(hash) ?? fail compiler.BodyGap { reason: "unbound local reference" }
+            refs[i] = .Some(.Unit { id: uid })
+        }
+    }
+}
+
+priv fn vm_string_allocator(id: blood.link.UnitId, f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>) -> bool {
+    id is .Symbol { sym } && blood.eval.vm_string_allocator(sym, f, types)
+}
+
+/// Finish the instance while its local signatures and solved frame are in
+/// hand. In particular validate the complete dispatch ABI, including owned
+/// returns, before accepting a test root. `planned` holds the `BirFunction` `raw.unit.body` packs when
+/// `stage_inst` either planned it or already decoded it from `raw.unit.body`, read in place of decoding those bytes again.
+priv fn prepare_unit(
+    key: DevKey,
+    name: blood_core.DefName,
+    qualified: str,
+    move source: Option<(blood_core.DefId, blood_core.DefName)>,
+    move raw: InstanceBody,
+    calls: Vec<blood.link.QueuedCallee>,
+    move sigs: blood.Sigs,
+    target: InstanceTarget,
+    bits: u8,
+    move planned: Option<compiler.BirFunction>,
+    checked_digest: blood.Hash,
+    mut out: Vec<blood_core.Output>,
+) -> UnitBody fails { blood.Unsupported, std.Malformed, compiler.BodyGap } {
+    let (source_id, source_name): (blood_core.DefId, Option<blood_core.DefName>) = match move source {
+        .Some((sid, sname)) => (sid, .Some(move sname))
+        .None => (key.id, .None)
+    }
+    let symbol = close_symbol(key, qualified, raw.spec ?? raw.id)
+    let id = blood.link.unit_id_name(symbol)
+    let lu = blood.link.LinkUnit { id: raw.id, unit: move raw.unit, refs: move raw.refs }
+    let f = blood.link.unit_body_or_decode(lu, move planned)?
+    let constants: Vec<blood.ingest.Lineage> = []
+    let code = Set.with_capacity<blood.Hash>(calls.len() + 1)
+    for call in calls { let _ = code.insert(call.id) }
+    let refs = unit_refs(lu, mut code, mut constants, true)
+    let abi = blood.link.callee_abi_of(id, f, refs, lu.unit.types)?
+    let failure = blood.link.failure_set_of(f, refs, lu.unit.types)?
+    let plan: Option<TestCasePlan> = .None
+    let flags = bits
+    if vm_string_allocator(id, f, lu.unit.types) { flags = flags | UNIT_FLAG_VM_STRING_ALLOC }
+    let src_sub: blood.DefSubject = .Definition { hi: source_id.hi, lo: source_id.lo }
+    for i in 0..sigs.lineages.len() {
+        if sigs.lineages[i] != src_sub { continue }
+        flags = flags | inst_row_tier(sigs, i).flags()
+        if key.specialization is .None && { let row_sig = sigs.sig_view(i); row_sig.node is .Test } {
+            close_normalize(mut sigs)
+            let dc = blood.link.dispatch_decoded_case(lu.unit, lu.unit.body, f, lu.refs, sigs, blood.link.dispatch_sig_rows(sigs))?
+            plan = .Some(case_plan_from_dispatch_args(dc.args))
+        }
+        break
+    }
+    if raw.origin is .Instance { key: app } {
+        for row in blood.link.inst_rows_batch(sigs, app.defs)? {
+            flags = flags | inst_row_tier(sigs, row).flags()
+        }
+    }
+    // A forwarded call skipped providers whose host authority still reaches this unit.
+    if lu.unit.forwarded_caps != 0 { flags = flags | UNIT_FLAG_PROCESS }
+    let (runtime_root, rt_flags) = unit_runtime_flags(key, lu.id, target.runtime)
+    flags = flags | rt_flags
+    let needs_bits = blood.link.direct_type_bits(lu.unit.types)
+    let process = blood.link.ProcessUse.Absent
+    let has_state_get = false
+    let has_ccall = false
+    let c_calls: Vec<str> = []
+    for block in f.blocks {
+        // Interrupt exits and InterruptTake read/write host TLS interrupt state even when deterministic.
+        if block.term is .Interrupt { .. } { flags = flags | UNIT_FLAG_PROCESS }
+        for inst in block.insts {
+            // A C call's UTF-8 checks read layouts and callee ABIs not yet in hand here, so the open
+            // walk over-approximates them; `unit_runtime` then reads that helper's interface.
+            needs_bits = needs_bits | blood.link.rt_op_bits(inst.op) | blood.link.rt_op_utf8_bits_open(lu.unit.types, f, inst.op)
+            if blood.link.rt_op_reads_host(inst.op) && !((bits & UNIT_FLAG_RUN_DEPENDENT) != 0 && inst.op is .PerfCounter { counter: .Steps, .. }) {
+                flags = flags | UNIT_FLAG_PROCESS
+            }
+            if inst.op is .InterruptTake { .. } { flags = flags | UNIT_FLAG_PROCESS }
+            if inst.op is .TypeSize | .TargetOs | .TargetLinux { flags = flags | UNIT_FLAG_TARGET_ABI }
+            if inst.op is .RtStateGet { has_state_get = true }
+            if inst.op is .CCall { sig, .. } {
+                if blood.link.rt_marker_of(sig) is .Some { process = .Used } else {
+                    has_ccall = true
+                    if sig.kind is .Plain { c_calls.push(sig.symbol.clone()) }
+                }
+            }
+        }
+    }
+    if !target.dev_image && process is .Absent && has_state_get && blood.link.rt_fn_state_get_reads_process(f, []) {
+        process = .Used
+    }
+    if !runtime_root && has_ccall { flags = flags | UNIT_FLAG_CCALL }
+    let c_symbols: Vec<str> = if target.dev_image { [] } else { unit_c_symbols(f) }
+    let release_verify = !target.dev_image && release_verifies(f)
+    if target.dev_image { abi.body_nocapture = blood.link.decoded_nocapture(f, move lu.unit.types.clone()) }
+    let cb_noms = blood.link.unit_callback_results(lu.unit, lu.refs)?
+    let decoded = unit_finish(move f, move lu.unit.types, move refs, target.runtime, target.dev_image, process)?
+    let steps = blood.link.unit_edges_of(blood.link.unit_id_content(lu.id), decoded.function, decoded.refs)?
+    if symbol_is_rt_step_uncounted(symbol) { steps.mark_uncounted_body() }
+    let interface = UnitAbi { abi, label: compiler.symbol_fn_label(symbol) }
+    let has_iface_defs = interface.abi.defs.len() != 0 || (failure is .Some(fs) && fs.defs.len() != 0)
+    if has_iface_defs && cb_noms.len() == 0 {
+        for nominal in raw.nominals {
+            let layout = blood.link.layout_id_content(blood.link.inst_hash_canonical(nominal))
+            if interface.abi.defs.contains(layout) || (failure is .Some(fs) && fs.defs.contains(layout)) {
+                interface.layouts.push(nominal.clone())
+            }
+        }
+    } else if has_iface_defs {
+        let iface_layouts = Set.new<blood.link.LayoutId>()
+        for d in interface.abi.defs { let _ = iface_layouts.insert(d) }
+        if failure is .Some(fs) { for d in fs.defs { let _ = iface_layouts.insert(d) } }
+        let kept = Vec.filled(cb_noms.len(), false)
+        let added = true
+        while added {
+            added = false
+            for ci in 0..cb_noms.len() {
+                if kept[ci] { continue }
+                let cid = blood.link.nominal_layout_id(cb_noms[ci])
+                if !iface_layouts.contains(cid) { continue }
+                kept[ci] = true
+                added = true
+                if cb_noms[ci] is blood.link.NominalLayout.Enum { defs, .. } {
+                    for d in defs { let _ = iface_layouts.insert(d) }
+                }
+                interface.callback_results.push(cb_noms[ci].clone())
+            }
+        }
+        for nominal in raw.nominals {
+            let layout = blood.link.layout_id_content(blood.link.inst_hash_canonical(nominal))
+            if iface_layouts.contains(layout) {
+                interface.layouts.push(nominal.clone())
+            }
+        }
+    }
+    let body = UnitBody {
+        memo: lu.id, spec: raw.spec, name: name.clone(), process, constants, needs_bits,
+        flags: UnitFlags { bits: flags }, layouts: move raw.nominals, plan, checked_digest, c_symbols, c_calls: close_sort_strs_owned(move c_calls), release_verify,
+        source_name,
+    }
+    out.reserve(3u64)
+    out.push(blood_core.Output { facet: .Abi, answer: .Ready(blood_core.packed(interface)) })
+    out.push(blood_core.Output { facet: .Failure, answer: .Ready(blood_core.packed(failure)) })
+    out.push(blood_core.Output { facet: .StepEdges, answer: .Ready(blood_core.packed(steps)) })
+    body
+}
+
+fn close_options(target: CloseTarget) -> blood.link.UnitDirectOptions {
+    blood.link.UnitDirectOptions {
+        target: target.triple.clone(), located: target.options.located, unchecked_bounds: target.options.unchecked_bounds,
+        recoverable_handles: target.options.recoverable_handles
+    }
+}
+
+/// Builds and verifies one projected unit's direct `UnitInput` without packing it.
+priv fn unit_verified_dev_input<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood.link.UnitId, dec: blood.link.DecodedClosed, steps: compiler.StepCount, target: CloseTarget, counted: bool, move env: blood.link.DirectEmitEnv) -> compiler.UnitInput fails { std.Malformed, compiler.BodyGap } {
+    let input = FrontReads.direct_unit(mut ctx, id, dec, steps, close_options(target), move env)?
+    // A counted unit's own hoisted declaration claims nothing. Its callees are cleared only
+    // when the resolved global step cone names them (dev_clear_step_cone_input), so a MakeFn
+    // target outside the cone keeps its proved CalleeAbi effect.
+    if counted { input.decl_attrs = "" }
+    compiler.verify_unit_input(input)?
+    compiler.check_unit_input_nopad_layouts(input)?
+    input
+}
+
+/// The packed, verified direct `UnitInput` of one projected unit.
+priv fn unit_dev_input<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood.link.UnitId, dec: blood.link.DecodedClosed, steps: compiler.StepCount, target: CloseTarget, counted: bool, move env: blood.link.DirectEmitEnv) -> Vec<u8> fails { std.Malformed, compiler.BodyGap } {
+    blood_core.packed(unit_verified_dev_input(mut ctx, id, dec, steps, target, counted, move env)?)
+}
+
+/// One env table in its insertion order, which the unit's own reads fix.
+fn pack_env_table<K: bind.Pack, V: bind.Pack>(m: Map<K, V>, mut out: Vec<u8>) {
+    let keys = m.keys_view()
+    let values = m.values_view()
+    bind.Pack.pack(keys.len(), mut out.items)
+    for i in 0..keys.len() {
+        bind.Pack.pack(keys[i], mut out.items)
+        bind.Pack.pack(values[i], mut out.items)
+    }
+}
+
+/// Process, target and counting fields shared by both Release unit stamps right after their ref
+/// binding. Off a direct image `unit_finish` keeps the decoded function and types as `CheckedUnit`
+/// packs them, so neither stamp binds the decoded body.
+priv fn pack_release_stamp_meta(process: blood.link.ProcessUse, target: CloseTarget, counted: bool, mut out: Vec<u8>) {
+    bind.Pack.pack(process, mut out.items)
+    bind.Pack.pack(target.triple, mut out.items)
+    bind.Pack.pack(target.options, mut out.items)
+    bind.Pack.pack(counted, mut out.items)
+}
+
+/// A Release (`!dev_image`) unit's stamp: every value its direct `UnitInput` is a function of
+/// (`FrontReads.direct_unit` adds only the triple's constant runtime table), in one buffer. It
+/// moves whenever that input could, so the links, test cones and artifacts keyed on it stay
+/// exact without lowering, verifying or storing an input no Release reader opens. This one binds
+/// the unit's whole emit env, which a unit that uses the process or verifies its input builds.
+/// A Release input's step mode is always `StepCount.Off`.
+fn release_unit_stamp(id: blood.link.UnitId, checked: blood.Hash, refs: Vec<Option<blood.link.DefRef>>, process: blood.link.ProcessUse, target: CloseTarget, counted: bool, env: blood.link.DirectEmitEnv) -> blood.Hash {
+    let out: Vec<u8> = Vec.with_capacity_u8(256u64)
+    bind.Pack.pack(id, mut out.items)
+    bind.Pack.pack(checked, mut out.items)
+    bind.Pack.pack(refs, mut out.items)
+    pack_release_stamp_meta(process, target, counted, mut out)
+    pack_env_table(env.callee_by_id, mut out)
+    pack_env_table(env.failure_by_id, mut out)
+    pack_env_table(env.nominal_by_id, mut out)
+    pack_env_table(env.const_by_id, mut out)
+    pack_env_table(env.rt_by_name, mut out)
+    pack_env_table(env.label_by_id, mut out)
+    pack_env_table(env.nominal_label_by_id, mut out)
+    blood.digest("b2.query.release-unit.v2", out.view_of())
+}
+
+/// [[release_unit_stamp]] for a `stamp_only` unit, whose `scope.env` holds only its own interface
+/// and its runtime names. In place of decoded `refs` and the tables it never fills, the stamp
+/// binds what they are a pure function of: `checked` (fixing `raw.id`, `raw.unit.refs` and
+/// `raw.refs`), `id` (self), each `call.id` in `calls` with its bound `UnitId`, and each constant
+/// slot handle in `constants` (`sig_identity`, the exact inverse of `slot_handle_lineage`) with
+/// its bound `UnitId`, plus each interface's packed `.Abi` and `.Failure` digests in read order
+/// (a failure's result enum included), each constant's slice digest, and its nominal closure.
+fn release_unit_stamp_only(
+    id: blood.link.UnitId,
+    checked: blood.Hash,
+    calls: [UnitCall],
+    constants: [blood.ingest.Lineage],
+    process: blood.link.ProcessUse,
+    target: CloseTarget,
+    counted: bool,
+    scope: UnitScope,
+) -> blood.Hash fails { compiler.BodyGap } {
+    let cap = 256u64
+        + (calls.len() + constants.len()) * 80u64
+        + (scope.abi_stamps.len() + scope.fail_stamps.len() + scope.const_stamps.len()) * 40u64
+    let out: Vec<u8> = Vec.with_capacity_u8(cap)
+    bind.Pack.pack(id, mut out.items)
+    bind.Pack.pack(checked, mut out.items)
+    bind.Pack.pack(calls.len(), mut out.items)
+    for call in calls {
+        let uid = scope.ids.get_cloned(call.id) ?? fail compiler.BodyGap { reason: "unbound local reference" }
+        bind.Pack.pack(call.id, mut out.items)
+        bind.Pack.pack(uid, mut out.items)
+    }
+    bind.Pack.pack(constants.len(), mut out.items)
+    for lin in constants {
+        let handle = sig_identity(as_id(lin))
+        let uid = scope.ids.get_cloned(handle) ?? fail compiler.BodyGap { reason: "unbound local reference" }
+        bind.Pack.pack(handle, mut out.items)
+        bind.Pack.pack(uid, mut out.items)
+    }
+    pack_release_stamp_meta(process, target, counted, mut out)
+    bind.Pack.pack(scope.abi_stamps, mut out.items)
+    bind.Pack.pack(scope.fail_stamps, mut out.items)
+    bind.Pack.pack(scope.const_stamps, mut out.items)
+    bind.Pack.pack(scope.nominal_stamp, mut out.items)
+    pack_env_table(scope.env.rt_by_name, mut out)
+    blood.digest("blood.query.release-unit.v4", out.view_of())
+}
+
+/// The input checks a user can fail (`compiler.verify_unit_input`): an `@export` signature,
+/// target features, and conflicting inline or cold marks. A Release unit still lowers and
+/// verifies its input for these.
+fn release_verifies(f: compiler.BirFunction) -> bool {
+    f.export_name is .Some || f.target_features != 0u16 || (f.always_inline && f.inline_hint) || ((f.always_inline || f.inline_hint) && f.cold) || (f.inline_never && (f.always_inline || f.inline_hint || f.cold))
+}
+
+/// The directory contains witnesses only. Unit bodies are addressed by
+/// their product, never by position in a particular root's breadth-first walk.
+@derive(bind.Pack)
+struct UnitRecord {
+    row: DevRow
+    summary: UnitSummary
+    data: Vec<(blood.ingest.Lineage, UnitSummary)>
+    plan: Option<TestCasePlan>
+    c_symbols: Vec<str> = []
+    c_calls: Vec<str> = []
+}
+
+/// Sorted unique C symbol names taken by address (`@c_symbol`, `FfiKind.Address`) in `f`.
+fn unit_c_symbols(f: compiler.BirFunction) -> Vec<str> {
+    let out: Vec<str> = []
+    for bi in 0..f.blocks.len() {
+        let insts = f.blocks[bi].insts
+        for ii in 0..insts.len() {
+            if insts[ii].op is compiler.BirOp.CCall { sig, .. } && sig.kind is compiler.FfiKind.Address {
+                out.push(sig.symbol.clone())
+            }
+        }
+    }
+    close_sort_strs(out)
+}
+
+struct UnitScope {
+    env: blood.link.DirectEmitEnv = blood.link.DirectEmitEnv {}
+    ids: Map<blood.Hash, blood.link.UnitId> = Map.new()
+    layouts: Vec<blood.link.CanonInstKey> = []
+    data: Vec<(blood.ingest.Lineage, UnitSummary)> = []
+    needs_bits: u64 = 0
+    /// A Release unit that neither uses the process nor verifies its input reads only its stamp
+    /// off `env` ([[release_unit_stamp_only]]), so `env` keeps only its own interface and its
+    /// runtime names, and the digests below stand in for the rest.
+    stamp_only: bool = false
+    priv has_nopad: bool = false
+    abi_stamps: Vec<blood.Hash> = []
+    fail_stamps: Vec<blood.Hash> = []
+    const_stamps: Vec<blood.Hash> = []
+    nominal_stamp: blood.Hash = blood.zero_hash()
+}
+
+@derive(Copy)
+priv enum UnitStampMode { AllowStampOnly, Full }
+
+/// `is_self`: the unit's own interface, which its `DevRow` signature reads off `scope.env` even
+/// when `stamp_only`.
+fn read_interface<R: blood_core.Reads + FrontReads>(mut ctx: R, mut scope: UnitScope, call: UnitCall, labeled: bool, is_self: bool) -> blood.link.UnitId fails { blood_core.ReadFault } {
+    if scope.ids.get_cloned(call.id) is .Some(id) { return id }
+    let p = call.key.instance()
+    // Ask both `.Abi` and `.Failure` before failing so a cold replay admits both facets together.
+    let waiting: Option<blood_core.ReadFault> = .None
+    let abi_bytes: Vec<u8> = []
+    let fail_bytes: Vec<u8> = []
+    try { abi_bytes = required(mut ctx, .Output(output_key(p, .Abi)))? } catch {
+        fault => record_need(mut ctx, mut waiting, fault)?
+    }
+    try { fail_bytes = required(mut ctx, .Output(output_key(p, .Failure)))? } catch {
+        fault => record_need(mut ctx, mut waiting, fault)?
+    }
+    if waiting is .Some(fault) { fail fault }
+    let face = decode_answer<UnitAbi>(abi_bytes)?
+    let failure = decode_answer<Option<blood.link.FailureSet>>(fail_bytes)?
+    let id = face.abi.id
+    scope.ids.insert(call.id, id)
+    scope.layouts.append_move(move face.layouts)
+    scope.needs_bits = scope.needs_bits | blood.link.direct_type_bits(face.abi.types)
+    if failure is .Some(fs) { scope.needs_bits = scope.needs_bits | blood.link.direct_type_bits(fs.types) }
+    for cb in face.callback_results {
+        if cb is blood.link.NominalLayout.Enum { types, .. } {
+            scope.needs_bits = scope.needs_bits | blood.link.direct_type_bits(types)
+        }
+    }
+    if scope.stamp_only {
+        scope.abi_stamps.push(blood.digest("b2.query.unit-abi.v1", abi_bytes.view_of()))
+        scope.fail_stamps.push(blood.digest("b2.query.unit-failure.v1", fail_bytes.view_of()))
+        if !is_self { return id }
+    } else {
+        for cb in face.callback_results {
+            if !blood.link.direct_env_register_callback_nominal(mut scope.env.nominal_by_id, cb) {
+                fail blood_core.ReadFault.Inconsistent
+            }
+        }
+    }
+    if labeled { scope.env.label_by_id.insert(id, move face.label) }
+    scope.env.callee_by_id.insert(id, move face.abi)
+    match move failure {
+        .Some(fs) => {
+            blood.link.direct_env_register_failure_nominal(mut scope.env.nominal_by_id, fs)
+            scope.env.failure_by_id.insert(id, move fs)
+        }
+        .None => ()
+    }
+    id
+}
+
+/// Demand one nominal layout row via `record_need` so a blocked row halts immediately instead
+/// of hiding behind an earlier miss.
+fn unit_layout_row<R: blood_core.Reads + FrontReads>(mut ctx: R, mut rows: SigsView, subject: blood.DefSubject, mut waiting: Option<blood_core.ReadFault>) fails { blood_core.ReadFault } {
+    let .Some(lin) = inst_lineage(subject) else { return }
+    try { let _ = SigsView.row(mut rows, mut ctx, as_id(lin))? } catch {
+        fault => record_need(mut ctx, mut waiting, fault)?
+    }
+}
+
+/// Ask for every constant, nominal layout row, and reachable signature hop before failing.
+fn unit_layouts_gather<R: blood_core.Reads + FrontReads>(mut ctx: R, mut view_rows: SigsView, layouts: Vec<blood.link.CanonInstKey>, constants: Vec<blood.ingest.Lineage>, mut baked: Vec<blood.Baked>) fails { blood_core.ReadFault } {
+    let seen = Set.with_capacity<blood_core.DefId>(constants.len())
+    let waiting: Option<blood_core.ReadFault> = .None
+    for lin in constants {
+        try { let _ = close_const(mut ctx, mut view_rows, mut seen, mut baked, as_id(lin), false)? } catch {
+            fault => record_need(mut ctx, mut waiting, fault)?
+        }
+    }
+    for key in layouts {
+        unit_layout_row(mut ctx, mut view_rows, key.def, mut waiting)?
+        for dep in key.defs { unit_layout_row(mut ctx, mut view_rows, dep, mut waiting)? }
+    }
+    try { SigsView.complete(mut view_rows, mut ctx)? } catch {
+        fault => record_need(mut ctx, mut waiting, fault)?
+    }
+    if waiting is .Some(fault) { fail fault }
+}
+
+/// Complete precisely the declarations named by this body, its imported
+/// ABIs and its constants. Recursive nominal families close in one row space.
+fn unit_layouts<R: blood_core.Reads + FrontReads>(mut ctx: R, mut scope: UnitScope, constants: Vec<blood.ingest.Lineage>) fails { blood_core.ReadFault, blood.Unsupported, compiler.BodyGap } {
+    if scope.layouts.len() == 0 && constants.len() == 0 { return }
+    let view_rows = SigsView { dispatch_names: false }
+    let baked: Vec<blood.Baked> = Vec.with_capacity(constants.len())
+    unit_layouts_gather(mut ctx, mut view_rows, scope.layouts, constants, mut baked)?
+    let sigs = SigsView.finish(move view_rows)
+    close_normalize(mut sigs)
+    if scope.stamp_only {
+        // Concrete `@repr(C, nopad)` declarations are already validated by `Check` (with
+        // `link_bir_named` and LLVM emission as backstops), so only generic `@repr(C, nopad)`
+        // structs exit `stamp_only` to verify their monomorphized `UnitInput`.
+        for i in 0..sigs.sig_count() {
+            let sig = sigs.sig_view(i)
+            if sig.generics.len() > 0 && blood.sig_is_nopad_struct(sig) {
+                scope.has_nopad = true
+                return
+            }
+        }
+    }
+    let rows = blood.link.hash_rows(sigs.defs)
+    let layouts: Vec<blood.link.LayoutId> = []
+    scope.data.reserve(baked.len())
+    let bytes: Vec<u8> = Vec.with_capacity_u8(64u64)
+    let slice_bytes: Vec<u8> = []
+    for data in baked {
+        bytes.clear()
+        let lin = blood.ingest.slot_handle_lineage(data.def) ?? fail compiler.BodyGap { reason: "no constant owner" }
+        let row = rows.get_cloned(data.def) ?? fail compiler.BodyGap { reason: "unbound constant" }
+        let symbol = data.symbol ?? fail compiler.BodyGap { reason: "unnamed constant" }
+        let id = blood.link.unit_id_name(symbol)
+        let slice = blood.link.const_slice_from_baked(id, data, row.to_u64(), sigs)?
+        scope.needs_bits = scope.needs_bits | blood.link.direct_type_bits(slice.types)
+        for layout in slice.defs { layouts.push(layout) }
+        if scope.stamp_only {
+            slice_bytes.clear()
+            bind.Pack.pack(slice, mut slice_bytes.items)
+            scope.const_stamps.push(blood.digest("b2.query.unit-const.v1", slice_bytes.view_of()))
+        } else { scope.env.const_by_id.insert(id, move slice) }
+        scope.ids.insert(data.def, id)
+        bind.Pack.pack(data.nodes, mut bytes.items)
+        bind.Pack.pack(data.root, mut bytes.items)
+        bind.Pack.pack(data.ty, mut bytes.items)
+        bind.Pack.pack(data.refs, mut bytes.items)
+        scope.data.push((lin, UnitSummary {
+            id, bucket: unit_bucket(id), unit_digest: blood.digest("b2.query.baked.v1", bytes)
+            abi: .None, failure: .None, flags: UnitFlags { bits: 0u8 }
+            callees: [], consts: [], layouts: []
+        }))
+    }
+    if scope.stamp_only {
+        let (bits, stamp) = blood.link.nominal_closure_stamp(layouts, scope.layouts, mut sigs, mut rows, .AllowWithProof)?
+        scope.needs_bits = scope.needs_bits | bits
+        scope.nominal_stamp = stamp
+        return
+    }
+    let noms = blood.link.nominal_closure_mut(layouts, scope.layouts, mut sigs, mut rows, .AllowWithProof)?
+    scope.env.nominal_by_id.reserve(noms.len())
+    for nom in move noms {
+        scope.needs_bits = scope.needs_bits | blood.link.rt_nominal_box_bits(nom)
+        match nom {
+            .Struct { repr: .C { nopad: true }, types, .. } => {
+                scope.has_nopad = true
+                scope.needs_bits = scope.needs_bits | blood.link.direct_type_bits(types)
+            }
+            .Struct { types, .. } | .Enum { types, .. } => scope.needs_bits = scope.needs_bits | blood.link.direct_type_bits(types)
+        }
+        let nid = blood.link.nominal_layout_id(nom)
+        scope.env.nominal_by_id.insert(nid, move nom)
+    }
+}
+
+/// An implicit runtime call has the same ABI dependency as a written call.
+/// Glue may itself import a buffer or string type. Close those bits before
+/// handing the local environment to the shared direct linker.
+fn unit_runtime<R: blood_core.Reads + FrontReads>(mut ctx: R, mut scope: UnitScope, target: CloseTarget) fails { blood_core.ReadFault } {
+    let done: u64 = 0
+    let waiting: Option<blood_core.ReadFault> = .None
+    while done != scope.needs_bits {
+        let needs_bits = scope.needs_bits & ~done
+        done = scope.needs_bits
+        for rt in target.runtime {
+            let need = blood.link.rt_need_of(rt.name) ?? continue
+            if (blood.link.rt_need_bit(need) & needs_bits) == 0 { continue }
+            let call = UnitCall.root(rt.id)
+            let id = try { read_interface(mut ctx, mut scope, call, target.dev_image, false)? } catch {
+                fault => { record_need(mut ctx, mut waiting, fault)?; continue }
+            }
+            scope.env.rt_by_name.insert(rt.name.clone(), id)
+        }
+    }
+    if waiting is .Some(fault) { fail fault }
+}
+
+fn unit_project<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_core.Product, key: DevKey, target: CloseTarget, move body: UnitBody) -> Vec<blood_core.Output> fails { blood_core.ReadFault, blood.Unsupported, std.Malformed, compiler.BodyGap } {
+    unit_project_with(mut ctx, product, key, target, move body, .AllowStampOnly)?
+}
+
+priv fn unit_project_with<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_core.Product, key: DevKey, target: CloseTarget, move body: UnitBody, mode: UnitStampMode) -> Vec<blood_core.Output> fails { blood_core.ReadFault, blood.Unsupported, std.Malformed, compiler.BodyGap } {
+    let inst = key.instance()
+    let calls = instance_calls(mut ctx, inst)?
+    let call_cap = calls.len() + 1u64
+    // Only a direct image, a unit that uses the process, a unit touching a generic `@repr(C, nopad)`
+    // struct, or one that verifies its input reads `scope.env` past its own interface.
+    let stamp_only = mode is .AllowStampOnly && !target.dev_image && !body.release_verify && body.process is .Absent
+    let scope = UnitScope {
+        env: blood.link.DirectEmitEnv {
+            callee_by_id: Map.with_capacity(if stamp_only { 1u64 } else { call_cap })
+            label_by_id: if target.dev_image { Map.with_capacity(call_cap) } else { Map.new() }
+        }
+        ids: Map.with_capacity(call_cap + body.constants.len())
+        needs_bits: body.needs_bits
+        stamp_only
+    }
+    // Interfaces, known constants/layouts, active runtime roots, and the own `CheckedUnit` are
+    // independent demands; gather the whole row before failing so a cold unit settles in one
+    // retry, while halting immediately on `Inconsistent` or a blocked row.
+    let waiting: Option<blood_core.ReadFault> = .None
+    let self_id: Option<blood.link.UnitId> = .None
+    try { self_id = .Some(read_interface(mut ctx, mut scope, UnitCall { id: body.memo, key }, target.dev_image, true)?) } catch {
+        fault => record_need(mut ctx, mut waiting, fault)?
+    }
+    for call in calls {
+        try { let _ = read_interface(mut ctx, mut scope, call, target.dev_image, false)? } catch {
+            fault => record_need(mut ctx, mut waiting, fault)?
+        }
+    }
+    let layouts: Vec<blood.ingest.Lineage> = if waiting is .None {
+        let ls: Vec<blood.ingest.Lineage> = Vec.with_capacity(body.layouts.len())
+        for nom in body.layouts { if inst_lineage(nom.def) is .Some(lin) { ls.push(lin) } }
+        ls
+    } else { [] }
+    let own_layouts = std.mem.take(mut body.layouts)
+    let own_layouts_start = scope.layouts.len()
+    if own_layouts_start == 0 { scope.layouts = move own_layouts }
+    else { scope.layouts.append_move(move own_layouts) }
+    if waiting is .None {
+        try { unit_layouts(mut ctx, mut scope, body.constants)? } catch {
+            blood_core.ReadFault.Need(p) => record_need(mut ctx, mut waiting, .Need(p))?
+            blood_core.ReadFault.Inconsistent => fail blood_core.ReadFault.Inconsistent
+            blood_core.ReadFault.Unavailable => record_need(mut ctx, mut waiting, .Unavailable)?
+            other => fail other
+        }
+        if waiting is .None && stamp_only && scope.has_nopad {
+            body.layouts = if own_layouts_start == 0 {
+                move scope.layouts
+            } else {
+                [scope.layouts[i].clone() for i in own_layouts_start..scope.layouts.len()]
+            }
+            return unit_project_with(mut ctx, product, key, target, move body, .Full)?
+        }
+    } else if scope.layouts.len() != 0 || body.constants.len() != 0 {
+        let probe_rows = SigsView { dispatch_names: false }
+        let probe_baked: Vec<blood.Baked> = []
+        try { unit_layouts_gather(mut ctx, mut probe_rows, scope.layouts, body.constants, mut probe_baked)? } catch {
+            fault => record_need(mut ctx, mut waiting, fault)?
+        }
+    }
+    try { unit_runtime(mut ctx, mut scope, target)? } catch {
+        fault => record_need(mut ctx, mut waiting, fault)?
+    }
+    let checked_bytes: Vec<u8> = []
+    try { checked_bytes = required(mut ctx, .Output(output_key(inst, .CheckedUnit)))? } catch {
+        fault => record_need(mut ctx, mut waiting, fault)?
+    }
+    if waiting is .Some(fault) { fail fault }
+    let id = self_id ?? fail blood_core.ReadFault.Inconsistent
+    let counted = product.phase is .CountedUnit
+    let signature = {
+        let abi = scope.env.callee_by_id.get_view(id) ?? fail blood_core.ReadFault.Inconsistent
+        blood.link.physical_signature(abi, scope.env.failure_by_id.get_cloned(id))
+    }
+    // Only a direct image opens a unit's input. Release emission closes from the checked bodies
+    // and verifies every unit it lowers, so a Release unit stamps its inputs and answers an empty
+    // `DevInput` that `dev_input` refuses.
+    let bytes: Vec<u8> = []
+    let process = body.process
+    let c_symbols: Vec<str> = []
+    let checked_digest = if target.dev_image { blood.zero_hash() } else { blood.digest(CHECKED_UNIT_DOMAIN, checked_bytes.view_of()) }
+    // `body` speaks for the decoded function only when it was read from these exact bytes.
+    let stamp = if stamp_only && checked_digest == body.checked_digest {
+        // Nothing here reads the decoded body: `checked_digest` binds `CheckedUnit`, `body.memo`,
+        // `body.constants` and ref-count parity, so skip `unit_linked` and bind them directly.
+        if checked_bytes.len() > QUERY_UNPACK_LIMIT { fail blood_core.ReadFault.Inconsistent }
+        c_symbols = move body.c_symbols
+        release_unit_stamp_only(id, checked_digest, calls.view_of(), body.constants.view_of(), process, target, counted, scope)?
+    } else {
+        let (dec, own_cbs) = unit_decoded(checked_bytes.view_of(), calls, body.memo, process, target)?
+        for cb in own_cbs {
+            if !blood.link.direct_env_register_callback_nominal(mut scope.env.nominal_by_id, cb) {
+                fail blood_core.ReadFault.Inconsistent
+            }
+        }
+        if !target.dev_image && checked_digest != body.checked_digest { fail blood_core.ReadFault.Inconsistent }
+        unit_bind_refs(mut dec.refs, scope.ids)?
+        // `prepare_unit` has not loaded baked constants yet, so `RtStateGet` on a `LoadConstDef` slot
+        // fails closed there. Refine once `unit_layouts` and `unit_runtime` have populated `scope.env`.
+        if dec.process is .Used {
+            dec.process = blood.link.rt_refine_process_use(dec.function, dec.refs.view_of(), scope.env.const_by_id, scope.env.rt_by_name)
+        }
+        process = dec.process
+        c_symbols = unit_c_symbols(dec.function)
+        if target.dev_image {
+            let steps = blood.link.step_count_flag(dec, counted)
+            bytes = unit_dev_input(mut ctx, id, dec, steps, target, counted, move scope.env)?
+            blood.digest(DEV_UNIT_DOMAIN, bytes.view_of())
+        } else {
+            let lite = release_unit_stamp(id, checked_digest, dec.refs, dec.process, target, counted, scope.env)
+            if release_verifies(dec.function) || scope.has_nopad {
+                let _ = unit_verified_dev_input(mut ctx, id, dec, compiler.StepCount.Off, target, counted, move scope.env)?
+            }
+            lite
+        }
+    }
+    let digest = unit_stamp_digest(stamp, body.flags)
+    // No link reader needs the ABI or failure payload: `signature` and the unit stamp already
+    // cover both, and a unit is told from a baked constant by its `DevRow`.
+    let summary = summary_with_digest(id, digest, .None, .None, body.flags, body.edges, body.constants, layouts)
+    let owner = if target.dev_image {
+        let symbol = close_symbol(key, qualified_name(mut ctx, body.name)?, body.spec ?? body.memo)
+        compiler.wire_blame_text(.Some(compiler.symbol_wire_name(symbol)), blood.link.unit_id_sym(id)?)
+    } else {
+        match body.source_name {
+            .Some(sn) => display_name(sn)
+            .None => display_name(body.name)
+        }
+    }
+    let row_name = body.source_name ?? move body.name
+    let row = DevRow {
+        id, key, name: move row_name, owner, memo: body.memo, stamp, signature,
+        process: process is .Used, counted, step_impure: counted,
+    }
+    let c_calls = if target.ffi_packages.len() != 0 { move body.c_calls } else { [] }
+    let record = UnitRecord { row, summary, data: move scope.data, plan: move body.plan, c_symbols, c_calls }
+    [
+        blood_core.Output { facet: .DevRow, answer: .Ready(blood_core.packed(record)) }
+        blood_core.Output { facet: .DevInput, answer: .Ready(move bytes) }
+    ]
+}
+
+pub fn stage_unit<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_core.Product) -> Vec<blood_core.Output> from {} fails { blood_core.ReadFault } {
+    let key = close_key(product)?
+    let target = close_target(mut ctx)?
+    let body = decode_answer<UnitBody>(required(mut ctx, .Output(output_key(key.instance(), .Body)))?)?
+    let label = display_name(body.name)
+    try { unit_project(mut ctx, product, key, target, move body)? } catch {
+        compiler.BodyGap { reason } => close_refused(label, reason)
+        std.Malformed { .. } => close_refused(label, "malformed BIR")
+        blood.Unsupported { feature, site, rule } => [inst_failed(label, inst_unsupported(blood.Unsupported { feature, site, rule }))]
+        _ => ?
+    }
+}

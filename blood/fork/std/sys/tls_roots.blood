@@ -1,0 +1,229 @@
+/// Host TLS root certificate store access (`std.sys.TlsRoots`), its machine layer
+/// (`std.sys.TlsRoots.Live`), and `std.sys.RootSource`. Keeps OS root discovery behind a
+/// capability-checked `std.sys` service so `pkg/tls` (`TrustStore.system`) is OS-agnostic and
+/// deterministically fakeable on every target (including Windows).
+namespace std;
+
+/// Raw trust roots returned by [[std.sys.TlsRoots.system_roots]]: either a PEM bundle read from a
+/// POSIX system CA file or directory, or canonically ordered DER-encoded X.509 certificates from a
+/// native OS trust store (Windows CryptoAPI `"ROOT"` or the macOS Keychain). `ca_only` asks
+/// `pkg/tls` to keep only
+/// self-signed CA certificates, since a Keychain or Windows `"ROOT"` entry can sit on a self-signed leaf.
+/// `denied` holds the DER of every certificate the OS explicitly distrusts (the Windows
+/// `"Disallowed"` stores, or a macOS trust-settings `Deny`), canonically ordered: `pkg/tls`
+/// refuses each one wherever it appears on a path, leaf and intermediates included, not only as a root.
+pub enum std.sys.RootSource {
+    Pem { bytes: std.bytes.Bytes },
+    Der { certs: Vec<Vec<u8>>, ca_only: bool = false, denied: Vec<Vec<u8>> = [] },
+}
+
+impl std.Eq for std.sys.RootSource {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (std.sys.RootSource.Pem { bytes: x }, std.sys.RootSource.Pem { bytes: y }) =>
+                std.bytes.eq(x.view_of(), y.view_of()),
+            (std.sys.RootSource.Der { certs: x, ca_only: ca_a, denied: dx }, std.sys.RootSource.Der { certs: y, ca_only: ca_b, denied: dy }) =>
+                x == y && ca_a == ca_b && dx == dy,
+            _ => false,
+        }
+    }
+}
+
+/// Host TLS trust anchor lookup. Production code wires `std.sys.TlsRoots.Live` (included in
+/// `std.sys.Host`); tests wire `std.sys.TlsRoots.Empty` or `std.sys.TlsRoots.Test`.
+pub shareable service std.sys.TlsRoots default std.sys.TlsRoots.Live {
+    /// Loads the machine's trusted root certificates as PEM bytes or DER blobs.
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError };
+}
+
+/// Standard POSIX CA bundle locations, tried in order: Debian/Ubuntu/Gentoo/Arch, Fedora/RHEL 6,
+/// openSUSE, OpenELEC, Fedora/RHEL 7+ / CentOS / Arch `p11-kit` extracted bundle, Alpine/OpenBSD,
+/// and FreeBSD (`ca_root_nss`).
+priv const POSIX_TLS_ROOT_PATHS: [str; 7] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/tls/cacert.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+    "/usr/local/share/certs/ca-root-nss.crt",
+];
+
+/// Android system CA certificate directories, tried after `POSIX_TLS_ROOT_PATHS`: Android 14+
+/// Conscrypt APEX first, then the legacy system `cacerts` directory.
+priv const POSIX_TLS_ROOT_DIRS: [str; 2] = [
+    "/apex/com.android.conscrypt/cacerts",
+    "/system/etc/security/cacerts",
+];
+
+/// Maximum candidate certificate entries accepted from one POSIX CA directory before failing
+/// closed with `IoKind.Invalid`.
+priv const MAX_TLS_ROOT_DIR_FILES: u64 = 4096u64;
+
+/// Maximum total PEM bytes (including inserted newline separators) accumulated from one POSIX CA
+/// directory before failing closed with `IoKind.Invalid` (16 MiB).
+priv const MAX_TLS_ROOT_DIR_BYTES: u64 = 16_777_216u64;
+
+/// Whether `kind` signals a missing candidate path rather than a read failure (such as `Denied`,
+/// `IsDir`, or `EIO`) that should surface when no later POSIX CA bundle is readable.
+priv fn tls_roots_is_absent(kind: std.sys.IoKind) -> bool {
+    match kind {
+        std.sys.IoKind.NotFound => true,
+        std.sys.IoKind.NotDir => true,
+        _ => false,
+    }
+}
+
+/// Reads regular-file and symlink-to-regular-file entries from `dir` in sorted lexicographic name
+/// order into `pem`, skipping `.`, `..`, subdirectories, other non-file entries, entries that
+/// disappear or resolve to a directory, and empty files. Inserts a single `\n` between non-empty
+/// files when the preceding bytes do not already end with `\n`. Fails closed with `IoKind.Invalid`
+/// (clearing `pem`) if candidate count exceeds `max_files` or accumulated bytes exceed
+/// `max_bytes`; returns `true` when at least one non-empty byte was read.
+priv fn posix_tls_roots_dir_with_limits(
+    dir: str,
+    max_files: u64,
+    max_bytes: u64,
+    mut pem: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    pem.clear()
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+    let names: Vec<str> = Vec.new<str>()
+    for entry in entries {
+        if entry.name.is_empty() || entry.name == "." || entry.name == ".." { continue }
+        let name_bytes: [u8] = entry.name
+        if std.bytes.find_byte_opt(name_bytes, 47u8) is Option.Some(_) {
+            pem.clear()
+            fail std.sys.io(std.sys.IoKind.Invalid, dir)
+        }
+        if !(entry.kind is std.sys.FileKind.File | std.sys.FileKind.Symlink) { continue }
+        if names.len() >= max_files {
+            pem.clear()
+            fail std.sys.io(std.sys.IoKind.Invalid, dir)
+        }
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    for name in names {
+        let entry_path: str = std.path.join(dir, name)
+        let sep: u64 = if pem.len() > 0u64 && pem.byte(pem.len() - 1u64) != 10u8 { 1u64 } else { 0u64 }
+        let rem: u64 = max_bytes - pem.len()
+        let file_budget: u64 = if rem >= sep { rem - sep } else { 0u64 }
+        let chunk: Option<std.bytes.Bytes> = try {
+            Option.Some(std.sys.Fs.read_regular_bounded(entry_path, file_budget)?)
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if tls_roots_is_absent(kind) || (kind is std.sys.IoKind.IsDir) {
+                    Option.None
+                } else {
+                    pem.clear()
+                    fail std.sys.io(kind, path)
+                }
+            },
+        }
+        let Option.Some(data) = chunk else { continue }
+        let n: u64 = data.len()
+        if n == 0u64 { continue }
+        if n > file_budget {
+            pem.clear()
+            fail std.sys.io(std.sys.IoKind.Invalid, entry_path)
+        }
+        if sep == 1u64 {
+            pem.push_byte(10u8)
+        }
+        pem.push_bytes(data.view_of())
+    }
+    pem.len() > 0u64
+}
+
+/// Reads CA certificate files from `dir` into `pem` under `MAX_TLS_ROOT_DIR_FILES` and
+/// `MAX_TLS_ROOT_DIR_BYTES`. Returns `true` when at least one non-empty file was appended, or
+/// `false` when `dir` contained no readable non-empty certificate files.
+priv fn posix_tls_roots_dir(dir: str, mut pem: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    posix_tls_roots_dir_with_limits(dir, MAX_TLS_ROOT_DIR_FILES, MAX_TLS_ROOT_DIR_BYTES, mut pem)?
+}
+
+/// Probes `POSIX_TLS_ROOT_PATHS` in order through `std.sys.Fs` and returns the first readable
+/// non-empty PEM bundle, then falls back to `POSIX_TLS_ROOT_DIRS` (up to `MAX_TLS_ROOT_DIR_FILES`
+/// entries and `MAX_TLS_ROOT_DIR_BYTES` total bytes per directory in sorted name order).
+/// Fails closed immediately on any non-absence error while reading a candidate directory so a
+/// failing higher-priority directory (such as Android 14+ Conscrypt APEX) cannot downgrade to a
+/// lower-priority one (such as `/system/etc/security/cacerts`). If every candidate is absent or
+/// empty, surfaces the first non-absence file error if any, or fails `NotFound` for the last
+/// candidate directory.
+priv fn posix_tls_roots() -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pem: std.bytes.Bytes = std.bytes.Bytes.new()
+    let has_first_err: bool = false
+    let first_kind: std.sys.IoKind = std.sys.IoKind.NotFound
+    let first_path: str = ""
+    for i in 0u64..POSIX_TLS_ROOT_PATHS.len {
+        pem.clear()
+        let ok: bool = try {
+            std.sys.Fs.read_into(POSIX_TLS_ROOT_PATHS[i], mut pem)?
+            pem.len() > 0
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if !has_first_err && !tls_roots_is_absent(kind) {
+                    has_first_err = true
+                    first_kind = kind
+                    first_path = path.clone()
+                }
+                false
+            },
+        }
+        if ok { return pem }
+    }
+    for i in 0u64..POSIX_TLS_ROOT_DIRS.len {
+        pem.clear()
+        let ok: bool = try {
+            posix_tls_roots_dir(POSIX_TLS_ROOT_DIRS[i], mut pem)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                // Fail closed on non-absence directory errors so Android 14+ Conscrypt APEX
+                // failures (cap overflow, Denied, EIO, ELOOP) never silently downgrade to
+                // stale pre-Mainline roots in /system/etc/security/cacerts.
+                if !tls_roots_is_absent(kind) {
+                    if has_first_err {
+                        fail std.sys.io(first_kind, first_path)
+                    } else {
+                        fail std.sys.io(kind, path)
+                    }
+                }
+                false
+            },
+        }
+        if ok { return pem }
+    }
+    if has_first_err {
+        fail std.sys.io(first_kind, first_path)
+    }
+    fail std.sys.io(std.sys.IoKind.NotFound, POSIX_TLS_ROOT_DIRS[POSIX_TLS_ROOT_DIRS.len - 1u64])
+}
+
+/// Machine TLS trust roots: Keychain trust settings via the `std`-private `darwin_system_trust_roots`
+/// on macOS, CryptoAPI `"ROOT"` store via `std.sys.win_system_trust_roots` on Windows, and on other
+/// POSIX hosts the first readable non-empty file in `POSIX_TLS_ROOT_PATHS`, falling back to
+/// `POSIX_TLS_ROOT_DIRS` (Android system CA directories).
+///
+/// `SSL_CERT_FILE` / `SSL_CERT_DIR` are intentionally not read here because `std.sys.EnvSys` is
+/// non-`shareable` and `std.sys.TlsRoots.Live` runs inside `fork` workers. Callers needing an
+/// override read those variables before `fork` (or through `std.sys.Env.Snapshot`, which serves
+/// the immutable startup environment snapshot) and pass `std.sys.RootSource.Pem` or layer
+/// `std.sys.TlsRoots`.
+pub layer std.sys.TlsRoots.Live: std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        if std.os.target() is .MacOs {
+            return darwin_system_trust_roots()?
+        }
+        if std.os.target() is .Windows {
+            let src: std.sys.RootSource = provide { std.sys.SystemFs } {
+                std.sys.win_system_trust_roots()?
+            }
+            return src
+        }
+        let pem: std.bytes.Bytes = provide { std.sys.SystemFs } {
+            posix_tls_roots()?
+        }
+        std.sys.RootSource.Pem { bytes: pem }
+    }
+}

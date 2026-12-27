@@ -1,0 +1,664 @@
+/// Pure-Blood Git LFS v1 pointer matching and `.gitattributes` `filter=lfs` lookup for
+/// index-to-worktree comparisons (`needs { std.sys.Fs }`, zero FFI, zero shell-outs).
+namespace git.diff
+
+/// Maximum `.gitattributes` or `<common_dir>/info/attributes` file size (4 MiB, matching
+/// `git.status`'s ignore-file bound).
+priv const MAX_ATTR_BYTES: u64 = 4_194_304
+
+/// Approximate ceiling on retained per-directory `filter` rules in one
+/// [[git.internal.WorktreeCheck]] (excludes `Vec` spare capacity and the single `info/attributes`
+/// rule set, bounded by `MAX_ATTR_BYTES`). An active ancestor chain exceeding this budget fails
+/// closed with `git.Error.ObjectTooLarge`.
+priv const MAX_RETAINED_ATTR_BYTES: u64 = 16_777_216
+
+/// Maximum logical `.gitattributes` line length accepted by Git (`ATTR_MAX_LINE_LENGTH - 1`),
+/// excluding the leading UTF-8 BOM on line 1 and the LF or CRLF terminator.
+priv const MAX_ATTR_LINE_BYTES: u64 = 2047
+
+/// Streaming read chunk size when SHA-256 hashing a smudged Git LFS working-tree file (64 KiB).
+priv const LFS_HASH_CHUNK: u64 = 65_536
+
+/// Largest message length accepted by `std.crypto.Sha256` (`2^61 - 1` bytes, FIPS 180-4).
+priv const MAX_SHA256_BYTES: u64 = 0x1FFF_FFFF_FFFF_FFFF
+
+/// Fixed leading bytes of a canonical Git LFS v1 pointer (54 bytes).
+priv const LFS_POINTER_PREFIX: str = "version https://git-lfs.github.com/spec/v1\noid sha256:"
+
+/// Fixed separator between the 64-byte lowercase SHA-256 hex digest and decimal size (6 bytes).
+priv const LFS_POINTER_SIZE_TAG: str = "\nsize "
+
+/// Shortest canonical extension-free Git LFS v1 pointer (`size 1\n`: 54 + 64 + 6 + 1 + 1).
+priv const MIN_LFS_POINTER_BYTES: u64 = 126
+
+/// Longest canonical extension-free Git LFS v1 pointer (`size 9223372036854775807\n`: 19 digits).
+priv const MAX_LFS_POINTER_BYTES: u64 = 144
+
+/// Effective `filter` attribute state for one `.gitattributes` rule.
+@derive(Copy)
+priv enum FilterAttr {
+    Lfs
+    /// Any setting that overrides `filter=lfs`: `-filter`, `!filter`, bare `filter`, or another value.
+    Other
+}
+
+/// Whether reading an attributes file follows a trailing symbolic link.
+@derive(Copy)
+priv enum AttrLinks {
+    Follow
+    NoFollow
+}
+
+/// Outcome of checking a stat-dirty regular file against a tracked Git LFS pointer.
+@derive(Copy)
+priv enum LfsMatch {
+    /// Path is not `filter=lfs`, or the index entry is not a canonical Git LFS v1 pointer.
+    NotLfs
+    /// Working-tree bytes match either the pointer blob itself or its declared `(size, sha256)`.
+    Clean
+    /// Working-tree bytes differ from both the pointer blob and its declared `(size, sha256)`.
+    Modified
+}
+
+/// Outcome of comparing an open working-tree file against a verified [[LfsPointer]].
+@derive(Copy)
+priv enum LfsFileCheck {
+    Clean
+    Modified
+    /// Smudged payload meets or exceeds `std.crypto.Sha256`'s `2^61`-byte trap boundary.
+    TooLarge
+}
+
+/// One parsed `filter` rule indexing into its owning [[FilterRuleSet]]'s `patterns` byte slab.
+/// `pat_off` fits in `u32` because attribute files are capped at `MAX_ATTR_BYTES` (4 MiB);
+/// `pat_len` fits in `u16` because logical lines are capped at `MAX_ATTR_LINE_BYTES` (2047).
+@derive(Copy)
+priv struct FilterRule {
+    priv pat_off: u32
+    priv pat_len: u16
+    priv anchored: bool
+    priv attr: FilterAttr
+}
+
+/// Parsed `filter` rules from one `.gitattributes` or `info/attributes` file, backed by a single
+/// contiguous raw-byte pattern slab (zero per-rule heap allocations, non-UTF-8 safe).
+priv struct FilterRuleSet {
+    priv patterns: Vec<u8> = []
+    priv rules: Vec<FilterRule> = []
+}
+
+/// Canonical extension-free Git LFS v1 pointer decoded from an index blob (`size >= 1`).
+@derive(Copy)
+priv struct LfsPointer {
+    priv oid: git.Oid
+    priv size: u64
+}
+
+/// Per-call, lazily loaded `filter` rules from `<common_dir>/info/attributes` and `.gitattributes`.
+priv struct FilterAttrs {
+    priv root: str = ""
+    priv common_dir: str = ""
+    priv info_loaded: bool = false
+    priv info_rules: FilterRuleSet = FilterRuleSet {}
+    priv dirs: std.BTreeMap<str, FilterRuleSet> = std.BTreeMap.new()
+    priv retained_bytes: u64 = 0
+    priv max_retained_bytes: u64 = MAX_RETAINED_ATTR_BYTES
+}
+
+priv fn new_filter_attrs(root: str, common_dir: str) -> FilterAttrs {
+    FilterAttrs { root: root.clone(), common_dir: common_dir.clone() }
+}
+
+/// Per-call repository state shared by index-to-worktree checks (`core.filemode`, lazy object
+/// store, and lazy `.gitattributes` `filter` rules). Package-internal for `git.diff` and
+/// `git.status`; not public API.
+pub struct git.internal.WorktreeCheck {
+    priv file_mode: git.internal.FileMode
+    priv repo: Option<git.Repo>
+    priv store: Option<git.object.Store>
+    priv attrs: FilterAttrs
+}
+
+/// Builds a repository-aware [[git.internal.WorktreeCheck]], reusing `store` when provided or
+/// opening it lazily on the first stat-dirty `filter=lfs` file. Package-internal; not public API.
+pub fn git.internal.WorktreeCheck.new(
+    repo: git.Repo,
+    file_mode: git.internal.FileMode,
+    move store: Option<git.object.Store>,
+) -> git.internal.WorktreeCheck {
+    let owned_repo = git.Repo {
+        root: repo.root.clone(),
+        git_dir: repo.git_dir.clone(),
+        common_dir: repo.common_dir.clone(),
+        prefix: "",
+        bare: repo.bare,
+    }
+    let attrs = new_filter_attrs(repo.root, repo.common_dir)
+    git.internal.WorktreeCheck {
+        file_mode,
+        repo: .Some(owned_repo),
+        store,
+        attrs,
+    }
+}
+
+/// Builds a repo-less [[git.internal.WorktreeCheck]] for [[check_worktree_entry_at]].
+/// Package-internal; not public API.
+pub fn git.internal.WorktreeCheck.standalone() -> git.internal.WorktreeCheck {
+    git.internal.WorktreeCheck {
+        file_mode: git.internal.default_file_mode(),
+        repo: .None,
+        store: .None,
+        attrs: new_filter_attrs("", ""),
+    }
+}
+
+priv fn git.internal.WorktreeCheck.is_lfs(
+    mut check: git.internal.WorktreeCheck, rel: [u8],
+) -> bool needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if check.repo is .None { return false }
+    is_lfs_filtered(mut check.attrs, rel)?
+}
+
+/// Checks whether a stat-dirty regular file at `abs_path` (repo-relative raw path `rel`,
+/// `lstat` length `st_len`) is governed by a canonical Git LFS v1 pointer at `expected`, and if so
+/// whether its working-tree content matches without loading the whole file into memory.
+priv fn check_lfs_worktree(
+    mut check: git.internal.WorktreeCheck,
+    rel: [u8],
+    abs_path: str,
+    st_len: u64,
+    expected: git.Oid,
+) -> LfsMatch needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    // Callers build `abs_path: str` with lossy UTF-8 decoding, so skip LFS matching when `rel` is
+    // not valid UTF-8 to avoid matching a distinct literal `U+FFFD` file as clean.
+    if !std.bytes.is_valid_utf8(rel) { return .NotLfs }
+    if !check.is_lfs(rel)? { return .NotLfs }
+    let .Some((ptr, ptr_bytes)) = check.read_lfs_pointer(expected)? else {
+        return .NotLfs
+    }
+    // O(1) reject when disk length matches neither the smudged payload nor the pointer blob itself.
+    if st_len != ptr.size && st_len != ptr_bytes.len() {
+        return .Modified
+    }
+    match compare_lfs_file(abs_path, ptr, ptr_bytes.view_of())? {
+        .Clean => .Clean,
+        .Modified => .Modified,
+        .TooLarge => fail .ObjectTooLarge { size: ptr.size },
+    }
+}
+
+/// Parses the exact canonical byte form emitted by `git-lfs clean` for a non-empty,
+/// extension-free file:
+/// `version https://git-lfs.github.com/spec/v1\noid sha256:<64-lower-hex>\nsize <1..=i64::MAX>\n`.
+///
+/// Rejects `size 0` because `git-lfs clean` emits an empty 0-byte Git blob for empty files rather
+/// than a `size 0` pointer, and rejects non-canonical encodings (CRLF, missing trailing LF,
+/// leading zeros, uppercase hex, reordered keys, or `ext-*` lines) because `git-lfs clean` would
+/// emit a different blob OID for them.
+priv fn parse_lfs_pointer(data: [u8]) -> Option<LfsPointer> {
+    let n = data.len()
+    if n < MIN_LFS_POINTER_BYTES || n > MAX_LFS_POINTER_BYTES { return .None }
+    if data[n - 1] != '\n' { return .None }
+    let prefix: [u8] = LFS_POINTER_PREFIX
+    let tag: [u8] = LFS_POINTER_SIZE_TAG
+    if !std.bytes.starts_with(data, prefix) { return .None }
+    let hex_start = prefix.len()
+    let hex_end = hex_start + 64
+    let tag_end = hex_end + tag.len()
+    if !std.bytes.eq(data[hex_end..tag_end], tag) { return .None }
+    let hex = data[hex_start..hex_end]
+    for i in 0..hex.len() {
+        if !std.enc.is_lower_hex_byte(hex[i]) { return .None }
+    }
+    let digits = data[tag_end..n - 1]
+    if digits[0] < '1' || digits[0] > '9' { return .None }
+    let at: u64 = 0
+    let size = try {
+        std.bytes.parse_u64(digits, 10, mut at)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if at != digits.len() || size > std.sys.MAX_FILE_LEN { return .None }
+    let .Some(oid) = git.Oid.try_from_hex(hex) else { return .None }
+    .Some(LfsPointer { oid, size })
+}
+
+/// Reads `oid` from `store` only when its header names a blob within canonical LFS pointer bounds.
+/// Missing or oversized objects return `.None` so callers fall back to raw blob comparison; corrupt
+/// objects and I/O errors propagate.
+priv fn read_lfs_pointer_from(
+    mut store: git.object.Store, oid: git.Oid,
+) -> Option<(LfsPointer, Vec<u8>)> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let hdr = try {
+        store.read_header(oid)?
+    } catch {
+        git.Error.ObjectNotFound => return .None,
+        git.Error.ObjectTooLarge { .. } => return .None,
+        _ => ?,
+    }
+    if !(hdr.kind is .Blob) || hdr.size < MIN_LFS_POINTER_BYTES || hdr.size > MAX_LFS_POINTER_BYTES {
+        return .None
+    }
+    let raw = try {
+        store.read_blob(oid)?
+    } catch {
+        git.Error.ObjectNotFound => return .None,
+        _ => ?,
+    }
+    let .Some(ptr) = parse_lfs_pointer(raw.view_of()) else { return .None }
+    // `Store.read_blob` does not verify content-address identity; reject a misfiled pointer blob
+    // so a valid pointer stored under another OID cannot mask working-tree edits.
+    if git.Oid.hash_object(oid.format(), .Blob, raw.view_of()) != oid {
+        fail .ChecksumMismatch
+    }
+    .Some((ptr, raw))
+}
+
+/// Opens `check.store` lazily if needed and probes `oid` as a canonical Git LFS v1 pointer.
+priv fn git.internal.WorktreeCheck.read_lfs_pointer(
+    mut check: git.internal.WorktreeCheck, oid: git.Oid,
+) -> Option<(LfsPointer, Vec<u8>)> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let store = match std.mem.replace(mut check.store, .None) {
+        .Some(existing) => existing,
+        .None => {
+            let .Some(repo) = check.repo else { return .None }
+            git.object.Store.open(repo)?
+        },
+    }
+    let parsed = read_lfs_pointer_from(mut store, oid)?
+    check.store = .Some(move store)
+    parsed
+}
+
+/// Opens `abs_path` without following a trailing symlink or blocking on a FIFO, then verifies that
+/// its bytes match `ptr_bytes` (unsmudged) or `ptr`'s `(size, sha256)` (smudged).
+priv fn compare_lfs_file(
+    abs_path: str, ptr: LfsPointer, ptr_bytes: [u8],
+) -> LfsFileCheck needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(abs_path, .ReadNonBlockNoFollow) catch {
+        e => fail e.with_path(abs_path),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        compare_lfs_fd(fd, ptr, ptr_bytes)?
+    } catch {
+        e => fail e.with_path(abs_path),
+    }
+}
+
+priv fn compare_lfs_fd(
+    fd: std.os.Fd, ptr: LfsPointer, ptr_bytes: [u8],
+) -> LfsFileCheck needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd_st = std.sys.Fs.stat_fd(fd)?
+    if !(fd_st.kind is .File) {
+        let kind: std.sys.IoKind = if fd_st.kind is .Dir { .IsDir } else { .Invalid }
+        fail std.sys.io(kind, "")
+    }
+    let fd_len = fd_st.len
+    let want_ptr = fd_len == ptr_bytes.len()
+    let want_raw = fd_len == ptr.size
+    if !want_ptr && !want_raw { return .Modified }
+
+    if fd_len <= MAX_LFS_POINTER_BYTES {
+        let want = fd_len + 1
+        let buf = std.bytes.Bytes.with_capacity(want)
+        let got: u64 = 0
+        while got < want {
+            let n = std.sys.Fs.read_at(fd, got, want - got, mut buf)?
+            if n == 0 { break }
+            if n > want - got { return .Modified }
+            got += n
+        }
+        if buf.len() != fd_len { return .Modified }
+        let data = buf.view_of()
+        if std.bytes.eq(data, ptr_bytes) { return .Clean }
+        // `git-lfs clean` passes a distinct valid pointer through unchanged instead of wrapping it.
+        if !want_raw || parse_lfs_pointer(data) is .Some(_) { return .Modified }
+        return if git.Oid.from_sha256(std.crypto.sha256(data)) == ptr.oid { .Clean } else { .Modified }
+    }
+
+    if ptr.size > MAX_SHA256_BYTES { return .TooLarge }
+    let hasher = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(LFS_HASH_CHUNK)
+    let offset: u64 = 0
+    while offset < ptr.size {
+        let rem = ptr.size - offset
+        let step = if rem < LFS_HASH_CHUNK { rem } else { LFS_HASH_CHUNK }
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd, offset, step, mut buf)?
+        if n == 0 || n > rem { return .Modified }
+        hasher.update(buf.view_of())
+        offset += n
+    }
+    // `ptr.size <= MAX_SHA256_BYTES < std.sys.MAX_FILE_LEN`, so a 1-byte probe is always in range.
+    buf.clear()
+    if std.sys.Fs.read_at(fd, ptr.size, 1, mut buf)? != 0 { return .Modified }
+    if git.Oid.from_sha256(hasher.finish()) == ptr.oid { .Clean } else { .Modified }
+}
+
+/// Evaluates whether `rel` (repo-relative, `'/'`-separated) resolves to `filter=lfs` using
+/// `gitattributes(5)` precedence: `<common_dir>/info/attributes` (highest), then `.gitattributes`
+/// from the file's own directory up to `root`. Matching is case-sensitive (`core.ignorecase` is
+/// not read, matching `git.status`), and global/system attribute files, `[attr]` macros, and
+/// index-only `.gitattributes` are not evaluated.
+priv fn is_lfs_filtered(
+    mut attrs: FilterAttrs, rel: [u8],
+) -> bool needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let leaf_start = match std.bytes.rfind_byte(rel, '/') { .Some(i) => i + 1, .None => 0 }
+    let leaf = rel[leaf_start..rel.len()]
+
+    if !attrs.info_loaded {
+        let flavor = std.path.host_flavor()
+        let info_dir = std.path.join_in(flavor, attrs.common_dir, "info")
+        let info_path = std.path.join_in(flavor, info_dir, "attributes")
+        attrs.info_rules = load_filter_rules(info_path, .Follow)?
+        attrs.info_loaded = true
+    }
+    if match_filter_rules(attrs.info_rules, rel, leaf) is .Some(attr) {
+        return attr is .Lfs
+    }
+
+    let has_parent = leaf_start > 0
+    let dir_end = if has_parent { leaf_start - 1 } else { 0 }
+    let active_dir = if has_parent { rel[0..dir_end] } else { rel[0..0] }
+    loop {
+        let rel_dir = if has_parent { rel[0..dir_end] } else { rel[0..0] }
+        let sub_rel = if has_parent { rel[dir_end + 1..rel.len()] } else { rel }
+        if match_dir_filter_rules(mut attrs, active_dir, rel_dir, sub_rel, leaf)? is .Some(attr) {
+            return attr is .Lfs
+        }
+        if !has_parent { break }
+        match std.bytes.rfind_byte(rel_dir, '/') {
+            .Some(slash) => dir_end = slash,
+            .None => has_parent = false,
+        }
+    }
+    false
+}
+
+/// Joins `<root>/<rel_dir>/.gitattributes` under `flavor`, converting interior `'/'` separators in
+/// `rel_dir` to `'\\'` on Windows so verbatim `\\?\` roots (`\\?\C:\...`, `\\?\Volume{...}`,
+/// `\\?\UNC\...`) never receive literal `'/'` bytes that `CreateFileW` rejects.
+priv fn dir_attr_path_in(flavor: std.path.PathFlavor, root: str, rel_dir: str) -> str {
+    let dir_path = if rel_dir.is_empty() {
+        root.clone()
+    } else if flavor is .Windows {
+        let win_rel = std.text.replace_ascii_byte(rel_dir, '/', '\\')
+        std.path.join_in(flavor, root, win_rel)
+    } else {
+        std.path.join_in(flavor, root, rel_dir)
+    }
+    std.path.join_in(flavor, dir_path, ".gitattributes")
+}
+
+/// Loads (if not yet retained) and matches `<root>/<rel_dir>/.gitattributes`. Non-UTF-8 directory
+/// segments are skipped rather than lossy-decoded so they cannot alias a literal `U+FFFD` directory.
+priv fn match_dir_filter_rules(
+    mut attrs: FilterAttrs, active_dir: [u8], rel_dir_bytes: [u8], sub_rel: [u8], leaf: [u8],
+) -> Option<FilterAttr> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let rel_dir = try {
+        std.bytes.to_str(rel_dir_bytes)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if attrs.dirs.get_view(rel_dir) is .Some(rules) {
+        return match_filter_rules(rules, sub_rel, leaf)
+    }
+    let attr_path = dir_attr_path_in(std.path.host_flavor(), attrs.root, rel_dir)
+    let rules = load_filter_rules(attr_path, .NoFollow)?
+    let hit = match_filter_rules(rules, sub_rel, leaf)
+    retain_dir_filter_rules(mut attrs, active_dir, move rel_dir, move rules)?
+    hit
+}
+
+/// Retains `rules` for absent key `rel_dir` within `attrs.max_retained_bytes`, evicting only
+/// entries outside `active_dir`'s ancestor stack first. Fails closed with
+/// `git.Error.ObjectTooLarge` when `rel_dir` alone or the active ancestor chain exceeds the budget,
+/// bounding both retained memory and repeated re-reads of uncached ancestors.
+priv fn retain_dir_filter_rules(
+    mut attrs: FilterAttrs, active_dir: [u8], move rel_dir: str, move rules: FilterRuleSet,
+) fails { git.Error } {
+    let cost = filter_rules_cost(rel_dir.len(), rules)
+    if cost > attrs.max_retained_bytes {
+        fail .ObjectTooLarge { size: cost }
+    }
+    if cost > attrs.max_retained_bytes.saturating_sub(attrs.retained_bytes) {
+        evict_non_ancestors(mut attrs, active_dir)
+    }
+    if cost > attrs.max_retained_bytes.saturating_sub(attrs.retained_bytes) {
+        fail .ObjectTooLarge { size: attrs.retained_bytes.saturating_add(cost) }
+    }
+    attrs.dirs.insert(move rel_dir, move rules)
+    attrs.retained_bytes += cost
+}
+
+/// Evicts every cached directory that is not `active_dir` or one of its `'/'`-bounded ancestors
+/// in one full scan of the cached keys, cloning only non-ancestor keys for removal.
+priv fn evict_non_ancestors(mut attrs: FilterAttrs, active_dir: [u8]) {
+    let stale: Vec<str> = []
+    attrs.dirs.for_each { k, _ =>
+        if !is_dir_ancestor_or_eq(k, active_dir) { stale.push(k.clone()) }
+    }
+    for k in stale {
+        if attrs.dirs.remove(k) is .Some(evicted) {
+            let freed = filter_rules_cost(k.len(), evicted)
+            attrs.retained_bytes = attrs.retained_bytes.saturating_sub(freed)
+        }
+    }
+}
+
+/// Whether `dir` is `active_dir` itself or a `'/'`-bounded ancestor directory of `active_dir`
+/// (`""` is the repository root and is an ancestor of every directory).
+@inline
+priv fn is_dir_ancestor_or_eq(dir: [u8], active_dir: [u8]) -> bool {
+    let dn = dir.len()
+    if dn == 0 { return true }
+    let an = active_dir.len()
+    if dn > an { return false }
+    if dn < an && active_dir[dn] != '/' { return false }
+    std.bytes.eq(dir, active_dir[0..dn])
+}
+
+/// Approximate retained byte footprint of one cached directory entry (excluding `Vec` spare
+/// capacity). Because every parsed rule line consumes at least 8 bytes beyond its pattern
+/// (`" filter\n"`, or 7 bytes at EOF without a trailing newline) and `FilterRule` is compact,
+/// every accepted file (`<= MAX_ATTR_BYTES`) fits inside `MAX_RETAINED_ATTR_BYTES`.
+priv fn filter_rules_cost(key_len: u64, set: FilterRuleSet) -> u64 {
+    let rule_bytes = set.rules.len().saturating_mul(std.mem.size_of<FilterRule>())
+    key_len
+        .saturating_add(std.mem.size_of<FilterRuleSet>())
+        .saturating_add(64)
+        .saturating_add(set.patterns.len())
+        .saturating_add(rule_bytes)
+}
+
+/// Evaluates `set` from last to first so the last matching line in a file wins.
+priv fn match_filter_rules(set: FilterRuleSet, sub_rel: [u8], leaf: [u8]) -> Option<FilterAttr> {
+    let slab = set.patterns.view_of()
+    let i = set.rules.len()
+    while i > 0 {
+        i -= 1
+        let rule = set.rules[i]
+        let off = rule.pat_off.to_u64()
+        let pat = slab[off..off + rule.pat_len.to_u64()]
+        let target = if rule.anchored { sub_rel } else { leaf }
+        if walk.glob_at_plain_bytes(pat, target, .Sensitive, .MultiStar) {
+            return .Some(rule.attr)
+        }
+    }
+    .None
+}
+
+/// Reads and parses `filter` rules from `path`, ignoring absent, directory, non-regular,
+/// oversized, and `ELOOP` entries (trailing symlinks under `NoFollow`, symlink loops under
+/// `Follow`), while propagating permission and I/O errors.
+priv fn load_filter_rules(
+    path: str, links: AttrLinks,
+) -> FilterRuleSet needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = try {
+        match links {
+            .Follow => std.sys.Fs.read_regular_bounded(path, MAX_ATTR_BYTES)?,
+            .NoFollow => std.sys.Fs.read_regular_bounded_nofollow(path, MAX_ATTR_BYTES)?,
+        }
+    } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir | .IsDir | .Invalid, .. } => return FilterRuleSet {},
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ELOOP => return FilterRuleSet {},
+        _ => ?,
+    }
+    parse_filter_rules(raw.view_of())
+}
+
+/// Parses all lines in a `.gitattributes` buffer that assign, unset, or unspecify `filter`,
+/// skipping a single leading UTF-8 BOM (line 1 only) and ignoring logical lines longer than
+/// `MAX_ATTR_LINE_BYTES` (excluding LF or CRLF), matching Git.
+priv fn parse_filter_rules(raw: [u8]) -> FilterRuleSet {
+    let out = FilterRuleSet {}
+    let n = raw.len()
+    let pos: u64 = if n >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF { 3 } else { 0 }
+    while pos < n {
+        let nl = std.bytes.find_byte(raw, pos, n, '\n')
+        let end = if nl < n && nl > pos && raw[nl - 1] == '\r' { nl - 1 } else { nl }
+        if end - pos <= MAX_ATTR_LINE_BYTES {
+            parse_filter_line(raw[pos..end], mut out)
+        }
+        pos = if nl < n { nl + 1 } else { n }
+    }
+    out
+}
+
+/// Matches Git's attribute-file whitespace separators: space, tab, LF, and CR (not VT or FF).
+@inline
+priv fn is_git_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// Parses one `.gitattributes` line into `out`, skipping blank/comment/macro/invalid lines,
+/// forbidden negative (`!...`) or trailing-slash patterns, and lines that do not touch `filter`.
+priv fn parse_filter_line(line: [u8], mut out: FilterRuleSet) {
+    let n = line.len()
+    if std.bytes.find_byte(line, 0, n, 0) < n { return }
+    let i: u64 = 0
+    while i < n && is_git_space(line[i]) { i += 1 }
+    if i >= n || line[i] == '#' { return }
+
+    if line[i] == '"' {
+        let .Some((unquoted, after)) = unquote_c_pattern(line, i) else { return }
+        let .Some(attr) = parse_filter_tokens(line, after) else { return }
+        push_filter_rule(mut out, unquoted.view_of(), attr)
+        return
+    }
+    let pat_start = i
+    while i < n && !is_git_space(line[i]) { i += 1 }
+    let .Some(attr) = parse_filter_tokens(line, i) else { return }
+    push_filter_rule(mut out, line[pat_start..i], attr)
+}
+
+/// Validates a `gitattributes(5)` pattern and appends its raw bytes to `out` for matching via
+/// `walk.glob_at_plain_bytes` (literal braces, non-UTF-8 bytes, and `.MultiStar` globstars).
+priv fn push_filter_rule(mut out: FilterRuleSet, pat: [u8], attr: FilterAttr) {
+    let n = pat.len()
+    if n == 0 || pat[0] == '!' || pat[n - 1] == '/' { return }
+    // Checked after unquoting so quoted `"[attr]name"` macro lines are skipped too; bare `[attr]`
+    // (length 6) remains a character-class pattern, matching Git.
+    if n > 6 && std.bytes.starts_with(pat, b"[attr]") { return }
+    let lead_slash = pat[0] == '/'
+    let body = if lead_slash { pat[1..n] } else { pat }
+    let off = out.patterns.len()
+    let len = body.len()
+    if len > MAX_ATTR_LINE_BYTES || off > MAX_ATTR_BYTES || len > MAX_ATTR_BYTES - off { return }
+    let anchored = lead_slash || std.bytes.find_byte(body, 0, len, '/') < len
+    out.patterns.push_bytes(body)
+    out.rules.push(FilterRule { pat_off: off.to_u32(), pat_len: len.to_u16(), anchored, attr })
+}
+
+/// Decodes a Git C-style double-quoted pattern starting at `line[start] == '"'`, returning the
+/// decoded bytes and the index immediately after the closing `'"'`. Rejects NUL bytes and unknown
+/// or truncated escapes.
+priv fn unquote_c_pattern(line: [u8], start: u64) -> Option<(std.bytes.Bytes, u64)> {
+    let n = line.len()
+    let out = std.bytes.Bytes.new()
+    let i = start + 1
+    while i < n {
+        let b = line[i]
+        if b == '"' { return .Some((out, i + 1)) }
+        if b != '\\' {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= n { return .None }
+        let esc = line[i]
+        if esc >= '0' && esc <= '3' {
+            if n - i < 3 { return .None }
+            let d1 = line[i + 1]
+            let d2 = line[i + 2]
+            if d1 < '0' || d1 > '7' || d2 < '0' || d2 > '7' { return .None }
+            let val = ((esc - '0') << 6) | ((d1 - '0') << 3) | (d2 - '0')
+            if val == 0 { return .None }
+            out.push_byte(val)
+            i += 3
+            continue
+        }
+        let decoded: u8 = match esc {
+            'a' => 0x07,
+            'b' => 0x08,
+            'f' => 0x0C,
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'v' => 0x0B,
+            '\\' => '\\',
+            '"' => '"',
+            _ => return .None,
+        }
+        out.push_byte(decoded)
+        i += 1
+    }
+    .None
+}
+
+/// Scans the whitespace-separated attribute tokens of a `.gitattributes` line (last `filter` token
+/// wins). Discards the whole line if any token has an invalid attribute name, matching Git.
+priv fn parse_filter_tokens(line: [u8], start: u64) -> Option<FilterAttr> {
+    let n = line.len()
+    let i = start
+    let result: Option<FilterAttr> = .None
+    while i < n {
+        while i < n && is_git_space(line[i]) { i += 1 }
+        if i >= n { break }
+        let tok_start = i
+        while i < n && !is_git_space(line[i]) { i += 1 }
+        let tok = line[tok_start..i]
+        let negated = tok[0] == '-' || tok[0] == '!'
+        let rest = if negated { tok[1..tok.len()] } else { tok }
+        let eq = std.bytes.find_byte(rest, 0, rest.len(), '=')
+        let name = rest[0..eq]
+        if !is_valid_attr_name(name) { return .None }
+        if std.bytes.eq(name, b"filter") {
+            if !negated && eq < rest.len() && std.bytes.eq(rest[eq + 1..rest.len()], b"lfs") {
+                result = .Some(.Lfs)
+            } else {
+                result = .Some(.Other)
+            }
+        }
+    }
+    result
+}
+
+/// Matches Git's `attr_name_valid`: non-empty, does not start with `'-'` or reserved
+/// `"builtin_"`, and contains only ASCII `[A-Za-z0-9._-]`.
+priv fn is_valid_attr_name(name: [u8]) -> bool {
+    if name.len() == 0 || name[0] == '-' || std.bytes.starts_with(name, b"builtin_") {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name[i]
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_') {
+            return false
+        }
+    }
+    true
+}

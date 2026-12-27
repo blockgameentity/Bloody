@@ -1,0 +1,1056 @@
+/// Typed string/value cloning, reserved-buffer scanning, and typed buffer fills.
+namespace blood.eval
+
+priv const STR_CLONE_ANY_TY: u32 = std.u32.MAX
+
+/// Clone cost of one value. `kept_str_bytes` holds direct unreserved (`cap == 0` or borrowed)
+/// heap `Val.Str` child bytes past `SSO_MAX_LEN`: folded into `str_bytes` (0 native allocs)
+/// only when the enclosing cell is rebuilt (`changed == true`), and not propagated through
+/// `heap_str_clone_add` (it stays `0` there and on `heap_str_clone_finish_buf_cost`).
+@derive(Copy)
+priv struct StrCloneCost {
+    priv changed: bool = false,
+    priv height: u32 = 0,
+    priv str_bytes: u64 = 0,
+    priv kept_str_bytes: u64 = 0,
+    priv cell_bytes: u64 = 0,
+    priv self_bytes: u64 = 0,
+    priv native_allocs: u64 = 0,
+    priv copies: u64 = 0,
+    priv cells: u64 = 0,
+}
+
+@derive(Copy)
+priv enum StrStorage { Host, Heap { id: CellId, start: u64 } }
+@derive(Copy)
+priv struct CloneSrc { priv cells: u64, priv bytes: u64 }
+@derive(Copy)
+priv enum WalkVal { Skip, Str { len: u64, cap: u64, storage: StrStorage }, Cell { id: CellId } }
+
+@derive(Copy)
+priv enum CloneNodeKind { Skip, Record, Enum, Buf, Bytes, Box }
+
+priv enum CloneSource {
+    Prefix { bank: u64, len: u64 },
+    PlainBuf { cell: u64, len: u64 },
+    Record { cell: u64, len: u64 },
+    Enum { cell: u64, len: u64 },
+    /// Materialized child snapshot from `heap_open_walk_source` (Diff snapshots or View cells) or `heap_clone_node` (older buffer versions and skipped nodes as `.Owned([])`).
+    Owned { items: Vec<Val> },
+}
+
+@derive(Copy)
+priv enum CloneBufKind { Exact, Owned }
+
+@derive(Copy)
+priv struct CloneNode {
+    priv kind: CloneNodeKind = .Skip,
+    priv len: u64 = 0,
+    priv buf_kind: CloneBufKind = .Exact,
+    priv is_rc: bool = false,
+    priv variant: u32 = 0,
+    priv erow: Option<u64> = .None,
+}
+priv struct CloneCostFrame {
+    priv id: CellId = CellId { raw: 0 },
+    priv key: u64 = 0,
+    priv kind: CloneNodeKind = .Skip,
+    priv len: u64 = 0,
+    priv ty: u32 = 0,
+    priv buf_kind: CloneBufKind = .Exact,
+    priv is_rc: bool = false,
+    priv variant: u32 = 0,
+    priv erow: Option<u64> = .None,
+    priv source: CloneSource,
+    priv idx: u64 = 0,
+    priv acc: StrCloneCost = StrCloneCost {},
+    priv kept: u64 = 0,
+    priv leaf_str: u64 = 0,
+    priv child_depth: u64 = 0,
+}
+priv struct CloneApplyFrame {
+    priv id: CellId = CellId { raw: 0 },
+    priv kind: CloneNodeKind = .Skip,
+    priv len: u64 = 0,
+    priv ty: u32 = 0,
+    priv buf_kind: CloneBufKind = .Exact,
+    priv is_rc: bool = false,
+    priv variant: u32 = 0,
+    priv erow: Option<u64> = .None,
+    priv source: CloneSource,
+    priv results: Vec<Val> = [],
+    priv idx: u64 = 0,
+    priv changed: bool = false,
+    priv self_bytes: u64 = 0,
+}
+
+priv fn heap_walk_val_of(v: Val) -> WalkVal {
+    match v {
+        .Str { s, cap, .. } => .Str { len: s.len(), cap, storage: .Host },
+        .StrRef { id, start, len, cap, .. } => .Str { len, cap, storage: .Heap { id, start } },
+        .Cell(id) => .Cell(id),
+        _ => .Skip,
+    }
+}
+
+priv fn heap_walk_source_val(h: Heap, src: CloneSource, i: u64) -> WalkVal {
+    match src {
+        .Prefix { bank, len } => if i < len && i < h.banks[bank].len() { heap_walk_val_of(h.banks[bank][i]) } else { .Skip },
+        .PlainBuf { cell, len } => match h.cells[cell] {
+            .Plain(.Buf(items)) => if i < len && i < items.len() { heap_walk_val_of(items[i]) } else { .Skip },
+            _ => .Skip,
+        },
+        .Record { cell, len } => match h.cells[cell] {
+            .Plain(.Record(fields)) => if i < len && i < fields.len() { heap_walk_val_of(fields[i]) } else { .Skip },
+            _ => .Skip,
+        },
+        .Enum { cell, len } => match h.cells[cell] {
+            .Plain(.Enum { fields, .. }) => if i < len && i < fields.len() { heap_walk_val_of(fields[i]) } else { .Skip },
+            _ => .Skip,
+        },
+        .Owned(items) => if i < items.len() { heap_walk_val_of(items[i]) } else { .Skip },
+    }
+}
+
+priv fn heap_take_source_val(h: Heap, src: CloneSource, i: u64) -> Val {
+    match src {
+        .Prefix { bank, len } => if i < len && i < h.banks[bank].len() { h.banks[bank][i].clone() } else { .Unit },
+        .PlainBuf { cell, len } => match h.cells[cell] {
+            .Plain(.Buf(items)) => if i < len && i < items.len() { items[i].clone() } else { .Unit },
+            _ => .Unit,
+        },
+        .Record { cell, len } => match h.cells[cell] {
+            .Plain(.Record(fields)) => if i < len && i < fields.len() { fields[i].clone() } else { .Unit },
+            _ => .Unit,
+        },
+        .Enum { cell, len } => match h.cells[cell] {
+            .Plain(.Enum { fields, .. }) => if i < len && i < fields.len() { fields[i].clone() } else { .Unit },
+            _ => .Unit,
+        },
+        .Owned(items) => if i < items.len() { items[i].clone() } else { .Unit },
+    }
+}
+
+priv fn heap_clone_child_ty(m: compiler.BirModule, kind: CloneNodeKind, ty: u32, erow: Option<u64>, variant: u32, i: u64) -> u32 {
+    match kind {
+        .Buf => heap_buf_elem_ty(m, ty),
+        .Record => heap_record_field_ty(m, ty, i),
+        .Enum => heap_enum_field_ty(m, erow, variant, i),
+        .Box => heap_record_box_elem(m, ty) ?? STR_CLONE_ANY_TY,
+        .Skip | .Bytes => STR_CLONE_ANY_TY,
+    }
+}
+
+/// Opens a cell's child source by borrow for the current newest version, or materializes an
+/// `Owned` snapshot only for a `Diff` or `HeapEntry.View` that cannot be read by index.
+priv fn heap_open_walk_source(h: Heap, id: CellId, newest: CellId) -> (CloneNodeKind, u64, u32, Option<CloneSource>) fails { Gap } {
+    let _ = heap_check_id(h, id)?
+    let _ = heap_check_id(h, newest)?
+    if id.raw == newest.raw {
+        match h.cells[newest.raw.to_u64()] {
+            .Plain(cell) => match cell {
+                .Record(fields) => {
+                    let len = fields.len()
+                    return (.Record, len, 0, .Some(.Record { cell: newest.raw.to_u64(), len }))
+                }
+                .Enum { variant, fields } => {
+                    let len = fields.len()
+                    return (.Enum, len, variant, .Some(.Enum { cell: newest.raw.to_u64(), len }))
+                }
+                .Buf(items) => {
+                    let len = items.len()
+                    return (.Buf, len, 0, .Some(.PlainBuf { cell: newest.raw.to_u64(), len }))
+                }
+                .Bytes(bytes) => return (.Bytes, bytes.len(), 0, .None),
+                .Closure | .StackClosure => return (.Skip, 0, 0, .None),
+            },
+            .Prefix { bank, kind } => {
+                let (bk, len) = heap_prefix_checked_len(h, bank, kind)?
+                return (.Buf, len, 0, .Some(.Prefix { bank: bk, len }))
+            }
+            .Bytes { bank, len } => {
+                let _ = heap_bytes_checked_len(h, bank, len)?
+                return (.Bytes, len, 0, .None)
+            }
+            .View | .Diff => (),
+        }
+    }
+    if h.cells[newest.raw.to_u64()] is .View { base, .. } { let _ = heap_newest_checked(h, base)? }
+    heap_copy_readable(h, id)?
+    let cell = heap_get(h, id)?
+    match cell {
+        .Record(fields) => {
+            let len = fields.len()
+            (.Record, len, 0, .Some(.Owned(fields)))
+        }
+        .Enum { variant, fields } => {
+            let len = fields.len()
+            (.Enum, len, variant, .Some(.Owned(fields)))
+        }
+        .Buf(items) => {
+            let len = items.len()
+            (.Buf, len, 0, .Some(.Owned(items)))
+        }
+        .Bytes(bytes) => (.Bytes, bytes.len(), 0, .None),
+        .Closure | .StackClosure => (.Skip, 0, 0, .None),
+    }
+}
+
+priv fn heap_ty_is_borrowed(m: compiler.BirModule, ty: u32) -> bool {
+    ty != STR_CLONE_ANY_TY && ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is .View | .Mut | .Slice
+}
+
+priv fn heap_ty_no_str(m: compiler.BirModule, ty: u32) -> bool {
+    if ty == STR_CLONE_ANY_TY || ty.to_u64() >= m.types.len() { return false }
+    m.types[ty.to_u64()] is .Unit | .Bool | .Scalar | .Simd | .View | .Mut | .Slice | .Fn | .Closure | .RuntimeCell
+}
+
+priv fn heap_record_is_union(m: compiler.BirModule, ty: u32) -> bool {
+    ty != STR_CLONE_ANY_TY && ty.to_u64() < m.types.len() && match m.types[ty.to_u64()] {
+        .Struct(def) => compiler.struct_is_union(m, def)
+        _ => false
+    }
+}
+
+priv fn heap_record_box_elem(m: compiler.BirModule, ty: u32) -> Option<u32> {
+    if ty == STR_CLONE_ANY_TY || ty.to_u64() >= m.types.len() { return .None }
+    let .Struct(def) = m.types[ty.to_u64()] else { return .None }
+    for s in m.structs {
+        if s.def == def {
+            if s.repr is .Union { return .None }
+            return compiler.std_box_fields_elem(s.fields, s.field_ranges, m.types)
+        }
+    }
+    .None
+}
+
+priv fn heap_box_slot_id(h: Heap, id: CellId) -> Option<CellId> fails { Gap } {
+    let (newest, _) = heap_newest_checked(h, id)?
+    match h.cells[newest.raw.to_u64()] {
+        .Plain(.Record(fields)) if fields.len() == 1 => match fields[0] {
+            .Cell(slot_id) => .Some(slot_id)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// Validates a `buf<u8>` (or `std.Box<u8>` slot) for cloning and returns `(slot_bytes, copies)`.
+priv fn heap_clone_u8_plan(h: Heap, id: CellId) -> (u64, u64) fails { Gap } {
+    let len0 = heap_buf_len(h, .Cell(id))?
+    if len0 == 0 { return (EMPTY_BUF_BYTES, 0) }
+    if len0 > SEQ_MAX_BYTES { fail Gap { what: "byte buffer clone materialization limit" } }
+    seq_validate_u8_buf_readable(h, id, len0)?
+    (buf_u8_clone_caps(len0).0, 1)
+}
+
+/// Materializes a cloned `buf<u8>` (or `std.Box<u8>` slot), stamping `empty_cap` on empty slots
+/// (`0` for `buf<u8>`, `1` for `std.Box<u8>` so refilling an emptied box reuses its slot).
+priv fn heap_clone_u8_apply(mut h: Heap, id: CellId, empty_cap: u64, billed: u64) -> Val fails { Gap } {
+    let len0 = heap_buf_len(h, .Cell(id))?
+    if len0 == 0 { return heap_put_bytes_cap(mut h, [], 0, empty_cap, billed) }
+    let (alloc_cap, native_cap) = buf_u8_clone_caps(len0)
+    let bytes = seq_copy_u8_buf_backing(h, id, len0, alloc_cap)?
+    heap_put_bytes_cap(mut h, move bytes, len0, native_cap, billed)
+}
+
+priv fn heap_record_field_ty(m: compiler.BirModule, ty: u32, idx: u64) -> u32 {
+    if ty == STR_CLONE_ANY_TY || ty.to_u64() >= m.types.len() { return STR_CLONE_ANY_TY }
+    match m.types[ty.to_u64()] {
+        .Array { elem, .. } => elem
+        .Tuple(items) => if idx < items.len() { items[idx] } else { STR_CLONE_ANY_TY }
+        .Struct(def) => {
+            for s in m.structs {
+                if s.def == def { return if idx < s.fields.len() { s.fields[idx].ty } else { STR_CLONE_ANY_TY } }
+            }
+            STR_CLONE_ANY_TY
+        }
+        _ => STR_CLONE_ANY_TY
+    }
+}
+
+priv fn heap_enum_variant_info(m: compiler.BirModule, ty: u32, variant: u32) -> (bool, Option<u64>) {
+    if ty == STR_CLONE_ANY_TY || ty.to_u64() >= m.types.len() { return (false, .None) }
+    match m.types[ty.to_u64()] {
+        .Enum(def) => {
+            for i in 0..m.enums.len() {
+                if m.enums[i].def == def {
+                    let is_rc = variant.to_u64() < m.enums[i].variants.len() && compiler.is_cell(m.enums[i], m, variant)
+                    return (is_rc, .Some(i))
+                }
+            }
+            (false, .None)
+        }
+        _ => (false, .None)
+    }
+}
+
+priv fn heap_enum_field_ty(m: compiler.BirModule, row: Option<u64>, variant: u32, idx: u64) -> u32 {
+    let .Some(ri) = row else { return STR_CLONE_ANY_TY }
+    let vi = variant.to_u64()
+    if vi >= m.enums[ri].variants.len() || idx >= m.enums[ri].variants[vi].fields.len() { return STR_CLONE_ANY_TY }
+    m.enums[ri].variants[vi].fields[idx].ty
+}
+
+priv fn heap_buf_elem_ty(m: compiler.BirModule, ty: u32) -> u32 {
+    if ty == STR_CLONE_ANY_TY || ty.to_u64() >= m.types.len() { return STR_CLONE_ANY_TY }
+    match m.types[ty.to_u64()] {
+        .Buf(elem) | .Array { elem, .. } => elem
+        _ => STR_CLONE_ANY_TY
+    }
+}
+
+/// Whether `ty` is a known owned `buf<T>`. Unlike `heap_ty_is_owned_buf`, unknown or out-of-range
+/// `STR_CLONE_ANY_TY` stays `false` so untyped fallback walks keep the inline nesting limit.
+priv fn heap_ty_is_typed_buf(m: compiler.BirModule, ty: u32) -> bool {
+    ty != STR_CLONE_ANY_TY && ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is .Buf
+}
+
+/// Shared inline nesting-depth step for `heap_clone_cost_enter` and `heap_reserved_classify`.
+/// Resets to `0` across heap-indirected edges (boxed `is_cell` enum variants, `std.Box<T>`, and
+/// typed owned `buf<T>`, where `recurses_into` is false); `visiting` and `SEQ_MAX_ITEMS` still
+/// bound cycles and materialized cells.
+priv fn heap_clone_child_depth(
+    m: compiler.BirModule,
+    kind: CloneNodeKind,
+    ty: u32,
+    is_rc: bool,
+    depth: u64,
+) -> u64 {
+    let resets = (kind is .Enum && is_rc) || kind is .Box || (kind is .Buf && heap_ty_is_typed_buf(m, ty))
+    if resets { 0 } else { depth + 1 }
+}
+
+priv fn heap_ty_is_owned_buf(m: compiler.BirModule, ty: u32) -> bool {
+    ty == STR_CLONE_ANY_TY || ty.to_u64() >= m.types.len() || m.types[ty.to_u64()] is .Buf
+}
+
+priv fn heap_str_clone_add(a: StrCloneCost, b: StrCloneCost) -> StrCloneCost {
+    let bh = if b.height < std.u32.MAX { b.height + 1 } else { b.height }
+    StrCloneCost {
+        changed: a.changed || b.changed,
+        str_bytes: seq_cap_add(a.str_bytes, b.str_bytes),
+        cell_bytes: seq_cap_add(a.cell_bytes, b.cell_bytes),
+        native_allocs: seq_cap_add(a.native_allocs, b.native_allocs),
+        copies: seq_cap_add(a.copies, b.copies),
+        height: if bh > a.height { bh } else { a.height },
+        cells: seq_cap_add(a.cells, b.cells),
+    }
+}
+
+priv fn heap_str_clone_finish_buf_cost(out: StrCloneCost, buf_kind: CloneBufKind, len: u64) -> StrCloneCost {
+    if !out.changed { return out }
+    StrCloneCost {
+        changed: true,
+        str_bytes: out.str_bytes,
+        cell_bytes: seq_cap_add(out.cell_bytes, seq_cap_mul(8, len)),
+        native_allocs: if buf_kind is .Owned { seq_cap_add(out.native_allocs, 1) } else { out.native_allocs },
+        copies: if buf_kind is .Owned { seq_cap_add(out.copies, 1) } else { out.copies },
+        height: out.height,
+        cells: out.cells,
+    }
+}
+
+priv fn heap_str_clone_finish_buf(mut h: Heap, buf_kind: CloneBufKind, move out: Vec<Val>, billed: u64) -> Val {
+    let n = out.len()
+    let (buf, bank) = heap_push_bank(mut h, move out, billed)
+    h.caps[bank.raw.to_u64()] = .Some(if buf_kind is .Owned { std.rt.buf_cap(n) } else { n })
+    buf
+}
+
+priv fn heap_clone_check_str_src(h: Heap, id: CellId, start: u64, len: u64, src: CloneSrc) fails { Gap } {
+    let k = id.raw.to_u64()
+    if k >= src.cells || k >= h.cells.len() { fail Gap { what: "cell ${id.raw} outside heap" } }
+    if h.cells[k] is .Bytes { bank, .. } && bank.to_u64() >= src.bytes {
+        fail Gap { what: "missing byte bank" }
+    }
+    let _ = heap_str_ref_bank(h, id, start, len)?
+}
+
+priv fn heap_clone_leaf_cost(
+    m: compiler.BirModule,
+    h: Heap,
+    wv: WalkVal,
+    ty: u32,
+    mode: u8,
+) -> Option<StrCloneCost> fails { Gap } {
+    match wv {
+        .Cell => .None
+        .Str { len, cap, storage } => {
+            if storage is .Heap { id, start } { let _ = heap_str_ref_bank(h, id, start, len)? }
+            let want_str = (mode & BC_CLONE_STR) != 0
+            if !want_str || cap == 0 || heap_ty_is_borrowed(m, ty) {
+                .Some(StrCloneCost { kept_str_bytes: if storage is .Host && len > compiler.SSO_MAX_LEN { str_usable_cap(len) } else { 0 } })
+            } else if len <= compiler.SSO_MAX_LEN {
+                .Some(StrCloneCost { changed: true })
+            } else {
+                let cells: u64 = if storage is .Heap { .. } { 1 } else { 0 }
+                .Some(StrCloneCost { changed: true, str_bytes: str_usable_cap(len), native_allocs: 1, cells })
+            }
+        }
+        .Skip => .Some(StrCloneCost {})
+    }
+}
+
+priv fn heap_clone_leaf_apply(
+    m: compiler.BirModule,
+    mut h: Heap,
+    move v: Val,
+    ty: u32,
+    mode: u8,
+    src: CloneSrc,
+) -> (Val, bool) fails { Gap } {
+    match move v {
+        .Unit => (.Unit, false)
+        .Bool(b) => (.Bool(b), false)
+        .Bits(bits) => (.Bits(bits), false)
+        .Fn(func) => (.Fn(func), false)
+        .Str { s, meta, cap } => {
+            let want_str = (mode & BC_CLONE_STR) != 0
+            let ch = want_str && cap != 0 && !heap_ty_is_borrowed(m, ty)
+            let ncap = if !ch { cap } else if s.len() <= compiler.SSO_MAX_LEN { 0 } else { str_usable_cap(s.len()) }
+            (.Str { s, meta, cap: ncap }, ch)
+        }
+        .StrRef { id, meta, start, len, cap } => {
+            heap_clone_check_str_src(h, id, start, len, src)?
+            let want_str = (mode & BC_CLONE_STR) != 0
+            if !want_str || cap == 0 || heap_ty_is_borrowed(m, ty) {
+                (.StrRef { id, meta, start, len, cap }, false)
+            } else if len <= compiler.SSO_MAX_LEN {
+                let s = heap_str_ref_to_owned(h, id, start, len)?
+                (.Str { s, meta, cap: 0 }, true)
+            } else {
+                let ncap = str_usable_cap(len)
+                (heap_str_ref_clone_owned(mut h, id, meta, start, len, ncap)?, true)
+            }
+        }
+        .Cell(id) => (.Cell(id), false)
+    }
+}
+
+priv fn heap_clone_node(m: compiler.BirModule, h: Heap, id: CellId, ty: u32, mode: u8) -> (CloneNode, CloneSource) fails { Gap } {
+    let (newest, _) = heap_newest_checked(h, id)?
+    let buf_kind: CloneBufKind = if heap_ty_is_owned_buf(m, ty) { .Owned } else { .Exact }
+    match h.cells[newest.raw.to_u64()] {
+        .Prefix { bank, kind } => {
+            let (bk, _) = heap_prefix_checked_len(h, bank, kind)?
+            if kind is .Fixed(len) {
+                if buf_kind is .Owned && heap_is_static_buf(h, id)? { return (CloneNode {}, .Owned([])) }
+                if id.raw == newest.raw {
+                    (CloneNode { kind: .Buf, len, buf_kind }, .Prefix { bank: bk, len })
+                } else {
+                    heap_copy_readable(h, id)?
+                    match heap_get(h, id)? {
+                        .Buf(items) => {
+                            let len = items.len()
+                            (CloneNode { kind: .Buf, len, buf_kind }, .Owned(items))
+                        }
+                        _ => (CloneNode {}, .Owned([])),
+                    }
+                }
+            } else { (CloneNode {}, .Owned([])) }
+        }
+        .Plain(cell) => match cell {
+            .Record(fields) => {
+                if heap_record_is_union(m, ty) { return (CloneNode {}, .Owned([])) }
+                if (mode & BC_CLONE_BOX) != 0 && fields.len() == 1 && fields[0] is .Cell(slot_id) && heap_record_box_elem(m, ty) is .Some {
+                    let (snew, _) = heap_newest_checked(h, slot_id)?
+                    let (skind, slen, _, ssrc) = heap_open_walk_source(h, slot_id, snew)?
+                    if skind is .Buf && ssrc is .Some(src) {
+                        return (CloneNode { kind: .Box, len: slen }, src)
+                    }
+                }
+                let len = fields.len()
+                (CloneNode { kind: .Record, len }, .Record { cell: newest.raw.to_u64(), len })
+            }
+            .Enum { variant, fields } => {
+                let (is_cell, erow) = heap_enum_variant_info(m, ty, variant)
+                let is_rc = is_cell && (mode & BC_CLONE_CELL) != 0
+                let len = fields.len()
+                (CloneNode { kind: .Enum, len, is_rc, variant, erow }, .Enum { cell: newest.raw.to_u64(), len })
+            }
+            .Buf(items) => {
+                if buf_kind is .Owned && heap_is_static_buf(h, id)? { return (CloneNode {}, .Owned([])) }
+                if id.raw == newest.raw {
+                    let len = items.len()
+                    (CloneNode { kind: .Buf, len, buf_kind }, .PlainBuf { cell: newest.raw.to_u64(), len })
+                } else {
+                    heap_copy_readable(h, id)?
+                    match heap_get(h, id)? {
+                        .Buf(items) => {
+                            let len = items.len()
+                            (CloneNode { kind: .Buf, len, buf_kind }, .Owned(items))
+                        }
+                        _ => (CloneNode {}, .Owned([])),
+                    }
+                }
+            }
+            .Bytes | .Closure | .StackClosure => (CloneNode {}, .Owned([]))
+        }
+        .Bytes { bank, len } => {
+            let _ = heap_bytes_checked_len(h, bank, len)?
+            (CloneNode {}, .Owned([]))
+        }
+        .View | .Diff => (CloneNode {}, .Owned([]))
+    }
+}
+
+priv fn heap_clone_cost_enter(m: compiler.BirModule, h: Heap, wv: WalkVal, ty: u32, depth: u64, mode: u8, mut stack: Vec<CloneCostFrame>, mut visiting: Set<u32>, mut memo: Map<u64, StrCloneCost>) -> Option<StrCloneCost> fails { Gap } {
+    if depth > 64 { fail Gap { what: "value clone nesting limit" } }
+    if heap_clone_leaf_cost(m, h, wv, ty, mode)? is .Some(c) { return .Some(c) }
+    let .Cell(id) = wv else { return .Some(StrCloneCost {}) }
+    if heap_ty_no_str(m, ty) {
+        let key0 = (id.raw.to_u64() << 32) | ty.to_u64()
+        let zero0 = StrCloneCost {}
+        memo.insert(key0, zero0)
+        return .Some(zero0)
+    }
+    let key = (id.raw.to_u64() << 32) | ty.to_u64()
+    if visiting.contains(id.raw) { fail Gap { what: "cyclic value in clone" } }
+    if memo.get_cloned(key) is .Some(cached) {
+        if cached.height.to_u64() > 64 - depth { fail Gap { what: "value clone nesting limit" } }
+        return .Some(cached)
+    }
+    let _ = heap_check_id(h, id)?
+    if seq_ty_is_owned_u8_buf(m, ty) {
+        let out0 = StrCloneCost {}
+        if (mode & BC_CLONE_U8_BUF) != 0 && heap_cap(h, .Cell(id))? is .Some(cap) && cap > 0 {
+            let (slot_b, copies) = heap_clone_u8_plan(h, id)?
+            out0 = StrCloneCost { changed: true, cell_bytes: slot_b, self_bytes: slot_b, native_allocs: copies, copies, cells: 1 }
+        }
+        memo.insert(key, out0)
+        return .Some(out0)
+    }
+    if (mode & BC_CLONE_BOX) != 0 && heap_record_box_elem(m, ty) is .Some(elem_ty) && seq_ty_is_u8(m, elem_ty) {
+        if heap_box_slot_id(h, id)? is .Some(slot_id) {
+            let (slot_b, copies) = heap_clone_u8_plan(h, slot_id)?
+            let total_b = seq_cap_add(heap_cell_bytes(1), slot_b)
+            let out_b = StrCloneCost { changed: true, cell_bytes: total_b, self_bytes: total_b, native_allocs: 1, copies, cells: 2 }
+            memo.insert(key, out_b)
+            return .Some(out_b)
+        }
+    }
+    if (mode & BC_CLONE_STR) == 0 && (ty == STR_CLONE_ANY_TY || ty.to_u64() >= m.types.len()) {
+        let zero1 = StrCloneCost {}
+        memo.insert(key, zero1)
+        return .Some(zero1)
+    }
+    let (node, source) = heap_clone_node(m, h, id, ty, mode)?
+    if node.kind is .Skip {
+        let zero2 = StrCloneCost {}
+        memo.insert(key, zero2)
+        return .Some(zero2)
+    }
+    let _ = visiting.insert(id.raw)
+    let nkind = node.kind
+    let nlen = node.len
+    let nbuf = node.buf_kind
+    let nrc = node.is_rc
+    let nvar = node.variant
+    let child_depth = heap_clone_child_depth(m, nkind, ty, nrc, depth)
+    stack.push(CloneCostFrame { id, key, kind: nkind, len: nlen, ty, buf_kind: nbuf, is_rc: nrc, variant: nvar, erow: node.erow, source, idx: 0, acc: StrCloneCost {}, kept: 0, child_depth })
+    .None
+}
+
+priv fn heap_str_clone_cost(m: compiler.BirModule, h: Heap, v: Val, ty: u32, depth: u64, mode: u8, mut memo: Map<u64, StrCloneCost>) -> StrCloneCost fails { Gap } {
+    let stack: Vec<CloneCostFrame> = []
+    let visiting: Set<u32> = Set.new()
+    let first = heap_clone_cost_enter(m, h, heap_walk_val_of(v), ty, depth, mode, mut stack, mut visiting, mut memo)?
+    if first is .Some(c) { return c }
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        if stack[top].idx < stack[top].len {
+            let ci = stack[top].idx
+            stack[top].idx = ci + 1
+            let wv = heap_walk_source_val(h, stack[top].source, ci)
+            let cty = heap_clone_child_ty(m, stack[top].kind, stack[top].ty, stack[top].erow, stack[top].variant, ci)
+            let cdepth = stack[top].child_depth
+            let res = heap_clone_cost_enter(m, h, wv, cty, cdepth, mode, mut stack, mut visiting, mut memo)?
+            if res is .Some(cost) {
+                let ti = stack.len() - 1
+                stack[ti].acc = heap_str_clone_add(stack[ti].acc, cost)
+                stack[ti].kept = seq_cap_add(stack[ti].kept, cost.kept_str_bytes)
+                if wv is .Str { storage: .Host, .. } && cost.str_bytes > 0 {
+                    stack[ti].leaf_str = seq_cap_add(stack[ti].leaf_str, cost.str_bytes)
+                }
+            }
+        } else {
+            let frame = stack.pop() ?? break
+            let nchild = frame.len
+            let own_str = seq_cap_add(frame.kept, frame.leaf_str)
+            let out0 = frame.acc
+            let out1 = if frame.kind is .Buf {
+                let b = heap_str_clone_finish_buf_cost(out0, frame.buf_kind, nchild)
+                if b.changed {
+                    b.str_bytes = seq_cap_add(b.str_bytes, frame.kept)
+                    b.self_bytes = seq_cap_add(seq_cap_mul(8, nchild), own_str)
+                    b.cells = seq_cap_add(b.cells, 1)
+                }
+                b
+            } else if frame.kind is .Record {
+                let r = out0
+                if r.changed {
+                    let cb = heap_cell_bytes(nchild)
+                    r.cell_bytes = seq_cap_add(r.cell_bytes, cb)
+                    r.str_bytes = seq_cap_add(r.str_bytes, frame.kept)
+                    r.self_bytes = seq_cap_add(cb, own_str)
+                    r.cells = seq_cap_add(r.cells, 1)
+                }
+                r
+            } else if frame.kind is .Enum {
+                let e = out0
+                if frame.is_rc {
+                    e.changed = true
+                    e.native_allocs = seq_cap_add(e.native_allocs, 1)
+                }
+                if e.changed {
+                    let cb = heap_cell_bytes(nchild)
+                    e.cell_bytes = seq_cap_add(e.cell_bytes, cb)
+                    e.str_bytes = seq_cap_add(e.str_bytes, frame.kept)
+                    e.self_bytes = seq_cap_add(cb, own_str)
+                    e.cells = seq_cap_add(e.cells, 1)
+                }
+                e
+            } else if frame.kind is .Box {
+                let b = out0
+                let cb = seq_cap_add(heap_cell_bytes(1), buf_host_bytes(nchild, seq_cap_mul(8, nchild)))
+                b.changed = true
+                b.cell_bytes = seq_cap_add(b.cell_bytes, cb)
+                b.str_bytes = seq_cap_add(b.str_bytes, frame.kept)
+                b.self_bytes = seq_cap_add(cb, own_str)
+                b.native_allocs = seq_cap_add(b.native_allocs, 1)
+                if nchild > 0 { b.copies = seq_cap_add(b.copies, 1) }
+                b.cells = seq_cap_add(b.cells, 2)
+                b
+            } else { out0 }
+            // `depth + 1 >= 1`, so `child_depth == 0` iff this frame reset the inline depth limit.
+            if frame.child_depth == 0 { out1.height = 0 }
+            memo.insert(frame.key, out1)
+            let _ = visiting.remove(frame.id.raw)
+            if stack.len() > 0 {
+                let ti = stack.len() - 1
+                stack[ti].acc = heap_str_clone_add(stack[ti].acc, out1)
+                stack[ti].kept = seq_cap_add(stack[ti].kept, out1.kept_str_bytes)
+            } else { return out1 }
+        }
+    }
+    StrCloneCost {}
+}
+
+priv fn heap_clone_apply_enter(m: compiler.BirModule, mut h: Heap, wv: WalkVal, ty: u32, mode: u8, cm: Map<u64, StrCloneCost>, mut stack: Vec<CloneApplyFrame>) -> Option<(Val, bool)> fails { Gap } {
+    let .Cell(id) = wv else { fail Gap { what: "expected heap cell for clone apply" } }
+    let key = (id.raw.to_u64() << 32) | ty.to_u64()
+    let .Some(cc) = cm.get_cloned(key) else { fail Gap { what: "missing clone plan entry" } }
+    if !cc.changed { return .Some((.Cell(id), false)) }
+    if (mode & BC_CLONE_U8_BUF) != 0 && seq_ty_is_owned_u8_buf(m, ty) {
+        return .Some((heap_clone_u8_apply(mut h, id, 0, cc.self_bytes)?, true))
+    }
+    if (mode & BC_CLONE_BOX) != 0 && heap_record_box_elem(m, ty) is .Some(elem_ty) && seq_ty_is_u8(m, elem_ty) {
+        if heap_box_slot_id(h, id)? is .Some(slot_id) {
+            let rec_b = heap_cell_bytes(1)
+            let slot_b = if cc.self_bytes >= rec_b { cc.self_bytes - rec_b } else { 0 }
+            let slot = heap_clone_u8_apply(mut h, slot_id, 1, slot_b)?
+            return .Some((heap_entry(mut h, .Plain(.Record([slot])), rec_b), true))
+        }
+    }
+    let (node, source) = heap_clone_node(m, h, id, ty, mode)?
+    if node.kind is .Skip { return .Some((.Cell(id), false)) }
+    let nkind = node.kind
+    let nlen = node.len
+    let nbuf = node.buf_kind
+    let nrc = node.is_rc
+    let nvar = node.variant
+    stack.push(CloneApplyFrame { id, kind: nkind, len: nlen, ty, buf_kind: nbuf, is_rc: nrc, variant: nvar, erow: node.erow, source, results: Vec.with_capacity(nlen), idx: 0, changed: (nkind is .Enum && nrc) || nkind is .Box, self_bytes: cc.self_bytes })
+    .None
+}
+
+priv fn heap_str_clone_apply(
+    m: compiler.BirModule,
+    mut h: Heap,
+    v: Val,
+    ty: u32,
+    mode: u8,
+    cm: Map<u64, StrCloneCost>,
+    src: CloneSrc,
+) -> Val fails { Gap } {
+    let stack: Vec<CloneApplyFrame> = []
+    let first: Option<(Val, bool)> = if v is .Cell(id) {
+        heap_clone_apply_enter(m, mut h, .Cell(id), ty, mode, cm, mut stack)?
+    } else {
+        .Some(heap_clone_leaf_apply(m, mut h, move v.clone(), ty, mode, src)?)
+    }
+    if first is .Some(res) { return res.0 }
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        if stack[top].idx < stack[top].len {
+            let ci = stack[top].idx
+            stack[top].idx = ci + 1
+            let wv = heap_walk_source_val(h, stack[top].source, ci)
+            let cty = heap_clone_child_ty(m, stack[top].kind, stack[top].ty, stack[top].erow, stack[top].variant, ci)
+            let res: Option<(Val, bool)> = if wv is .Cell {
+                heap_clone_apply_enter(m, mut h, wv, cty, mode, cm, mut stack)?
+            } else {
+                let cv = heap_take_source_val(h, stack[top].source, ci)
+                .Some(heap_clone_leaf_apply(m, mut h, move cv, cty, mode, src)?)
+            }
+            if res is .Some(item) {
+                let ti = stack.len() - 1
+                if item.1 { stack[ti].changed = true }
+                stack[ti].results.push(move item.0)
+            }
+        } else {
+            let popped = stack.pop() ?? break
+            let CloneApplyFrame { id: fid, kind: fkind, len: _, ty: _, buf_kind: fbuf, is_rc: _, variant: fvar, erow: _, source: _, results: fresults, idx: _, changed: fchanged, self_bytes: fself } = move popped
+            let outv: (Val, bool) = if fkind is .Record {
+                if fchanged {
+                    (heap_entry(mut h, .Plain(.Record(fresults)), fself), true)
+                } else { (.Cell(fid), false) }
+            } else if fkind is .Enum {
+                if fchanged {
+                    (heap_entry(mut h, .Plain(.Enum { variant: fvar, fields: fresults }), fself), true)
+                } else { (.Cell(fid), false) }
+            } else if fkind is .Buf {
+                if fchanged {
+                    (heap_str_clone_finish_buf(mut h, fbuf, move fresults, fself), true)
+                } else { (.Cell(fid), false) }
+            } else if fkind is .Box {
+                let rec_b = heap_cell_bytes(1)
+                let slot_b = if fself >= rec_b { fself - rec_b } else { 0 }
+                let slot = heap_str_clone_finish_buf(mut h, .Owned, move fresults, slot_b)
+                (heap_entry(mut h, .Plain(.Record([slot])), rec_b), true)
+            } else { (.Cell(fid), false) }
+            if stack.len() > 0 {
+                let ti = stack.len() - 1
+                if outv.1 { stack[ti].changed = true }
+                stack[ti].results.push(move outv.0)
+            } else { return outv.0 }
+        }
+    }
+    v.clone()
+}
+
+/// Runs one atomic cost, budget-reserve, and apply pass cloning cell `id` at `ty` under `mode`
+/// (`BC_CLONE_*` bits), rolling back heap and clock if `heap_str_clone_apply` fails after
+/// reserving. Shared by `heap_str_clone_val`, `eval_clone_owned_val`, and `eval_clone_const_cells`.
+priv fn heap_clone_cell_mode(m: compiler.BirModule, mut h: Heap, id: CellId, ty: u32, mode: u8, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    let cm: Map<u64, StrCloneCost> = Map.new()
+    let cost = heap_str_clone_cost(m, h, .Cell(id), ty, 0, mode, mut cm)?
+    if !cost.changed { return .Cell(id) }
+    if cost.cells > SEQ_MAX_ITEMS { fail Gap { what: "value clone materialization limit" } }
+    let hb = seq_cap_add(cost.cell_bytes, cost.str_bytes)
+    bank_check_copy(h, cost.copies)?
+    let hmk = heap_mark(h)
+    let cmk = eval_clock_mark(clk)
+    errdefer {
+        heap_rollback(mut h, hmk)
+        eval_clock_restore(mut clk, move cmk)
+    }
+    if hb > 0 || cost.native_allocs > 0 {
+        heap_reserve(mut clk, f, Spend { host_bytes: hb, native_allocs: cost.native_allocs })?
+    }
+    let src = CloneSrc { cells: hmk.cells, bytes: hmk.bytes }
+    let out = heap_str_clone_apply(m, mut h, .Cell(id), ty, mode, cm, src)?
+    bank_copied_n(mut h, cost.copies)
+    out
+}
+
+/// Mirrors native `glue_retain` / `std.rt.str_clone_val` for owned reserved-capacity `Val.Str`
+/// values (bare or nested inside owned inline aggregates and buffers). Copy-on-change only
+/// (`BC_CLONE_STR`, plus `BC_CLONE_CELL` when `h.has_enum_cell`; never `BC_CLONE_U8_BUF`):
+/// a changed non-`u8` `buf<T>` rebuilds through `heap_str_clone_finish_buf`, billing `8 * len`
+/// host bytes, 1 native alloc, and 1 buffer copy, and stamping `std.rt.buf_cap(n)` capacity;
+/// `buf<u8>` values (`HeapEntry.Bytes` / `Cell.Bytes`) are left unchanged here and cloned with
+/// `buf_u8_clone_caps` by `eval_clone_owned_val` in `interp_seq.blood`. Boxed
+/// recursive-enum cells (`is_cell`) are deep-copied (1 native alloc each, 0 buffer copies).
+/// Reserves copy/spend caps atomically before creating cells.
+priv fn heap_str_clone_val(m: compiler.BirModule, mut h: Heap, move v: Val, ty: u32, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    match move v {
+        .Str { s, meta, cap } => {
+            if cap == 0 || heap_ty_is_borrowed(m, ty) { .Str { s, meta, cap } }
+            else if s.len() <= compiler.SSO_MAX_LEN { .Str { s, meta, cap: 0 } }
+            else {
+                let ncap = str_usable_cap(s.len())
+                heap_reserve(mut clk, f, Spend { host_bytes: ncap, native_allocs: 1 })?
+                .Str { s, meta, cap: ncap }
+            }
+        }
+        .StrRef { id, meta, start, len, cap } => {
+            if cap == 0 || heap_ty_is_borrowed(m, ty) { .StrRef { id, meta, start, len, cap } }
+            else if len <= compiler.SSO_MAX_LEN {
+                let s = heap_str_ref_to_owned(h, id, start, len)?
+                .Str { s, meta, cap: 0 }
+            } else {
+                let _ = heap_str_ref_bank(h, id, start, len)?
+                if !heap_byte_tables_aligned(h) { fail Gap { what: "missing byte bank" } }
+                let ncap = str_usable_cap(len)
+                heap_reserve(mut clk, f, Spend { host_bytes: ncap, native_allocs: 1 })?
+                heap_str_ref_clone_owned(mut h, id, meta, start, len, ncap)?
+            }
+        }
+        .Cell(id) => {
+            if (!h.has_reserved_str && !h.has_enum_cell) || heap_ty_no_str(m, ty) { return .Cell(id) }
+            let mode = BC_CLONE_STR | (if h.has_enum_cell { BC_CLONE_CELL } else { 0 })
+            heap_clone_cell_mode(m, mut h, id, ty, mode, mut clk, f)?
+        }
+        other => other
+    }
+}
+
+priv fn heap_clone_array_repeat(m: compiler.BirModule, mut h: Heap, len: u64, item: Val, elem_ty: u32, mode: u8, limit_what: str, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    let cm: Map<u64, StrCloneCost> = Map.new()
+    let cost = heap_str_clone_cost(m, h, item, elem_ty, 0, mode, mut cm)?
+    if !cost.changed { return heap_alloc_record_fill(mut h, len, item, limit_what, mut clk, f)? }
+    if seq_cap_mul(cost.cells, len) > SEQ_MAX_ITEMS { fail Gap { what: limit_what.clone() } }
+    let extra_allocs = seq_cap_mul(cost.native_allocs, len)
+    let extra_copies = seq_cap_mul(cost.copies, len)
+    let per_bytes = seq_cap_add(cost.cell_bytes, cost.str_bytes)
+    let extra_bytes = seq_cap_mul(per_bytes, len)
+    bank_check_copy(h, extra_copies)?
+    let cell_hb = heap_cell_bytes(len)
+    let host_bytes = seq_cap_add(cell_hb, extra_bytes)
+    let item_str = val_host_str_bytes(item)
+    heap_check_str_tables(h, if len > 0 { item_str } else { 0 })?
+    let hmk = heap_mark(h)
+    let cmk = eval_clock_mark(clk)
+    errdefer {
+        heap_rollback(mut h, hmk)
+        eval_clock_restore(mut clk, move cmk)
+    }
+    heap_reserve(mut clk, f, Spend { host_bytes, native_allocs: extra_allocs })?
+    let src = CloneSrc { cells: hmk.cells, bytes: hmk.bytes }
+    let fields: Vec<Val> = Vec.with_capacity(len)
+    for _i in 0..len {
+        let cv = heap_str_clone_apply(m, mut h, item, elem_ty, mode, cm, src)?
+        heap_note_val(mut h, cv)
+        fields.push(move cv)
+    }
+    let promoted = if len > 0 && item_str > 0 { heap_promote_strs(mut h, mut fields) } else { 0 }
+    bank_copied_n(mut h, extra_copies)
+    let outer_billed = if item is .Cell | .StrRef { cell_hb } else { std.u64.saturating_sub(host_bytes, promoted) }
+    heap_entry(mut h, .Plain(.Record(fields)), outer_billed)
+}
+
+@derive(Copy)
+priv enum StrCapTrim { Keep, Trim }
+
+priv struct ReservedNode {
+    priv kind: CloneNodeKind,
+    priv len: u64,
+    priv ty: u32,
+    priv owned_buf: Option<BufElemKind>,
+    priv is_rc: bool,
+    priv variant: u32,
+    priv erow: Option<u64>,
+    priv trim: StrCapTrim,
+    priv child_depth: u64,
+    priv source: CloneSource,
+}
+
+priv enum ReservedEntry {
+    Static,
+    Skip,
+    Bytes { len: u64, owned: bool },
+    Push(ReservedNode),
+}
+
+/// Shared node classifier for `seq_slot_enter` and `heap_clone_reserved_enter` so `BufFilled`
+/// costing and materialization share one static-skip, trim, and nesting-depth rule.
+priv fn heap_reserved_classify(m: compiler.BirModule, h: Heap, id: CellId, ty: u32, trim: StrCapTrim, depth: u64, mut diff_cache: Map<u32, bool>) -> ReservedEntry fails { Gap } {
+    let (newest, _) = heap_newest_checked(h, id)?
+    let can_trim = trim is .Trim && !heap_ty_no_str(m, ty)
+    let ty_owned = heap_ty_is_owned_buf(m, ty)
+    if can_trim && ty_owned {
+        if heap_is_static_buf_cell_cached(h, id, mut diff_cache)? { return .Static }
+        // Non-empty static byte buffers (sealed const or cap == 0) also stay shared without
+        // cloning or replaying a Diff chain. len == 0 stays .Bytes (native_cap = 0, pinned by
+        // budget_tests). heap_is_static_buf_cell stays Buf-only for its existing callers.
+        if h.cells[newest.raw.to_u64()] is .Bytes | .Plain(.Bytes) && heap_is_static_buf(h, id)? {
+            let blen = match h.cells[id.raw.to_u64()] {
+                .Plain(.Bytes(bytes)) => bytes.len()
+                .Bytes { bank, len } => heap_bytes_checked_len(h, bank, len)?.1
+                .Diff { len, .. } => len
+                .Plain | .Prefix | .View => 0
+            }
+            if blen > 0 { return .Static }
+        }
+    }
+    let trim_kids: StrCapTrim = if can_trim && !(h.cells[newest.raw.to_u64()] is .View) { .Trim } else { .Keep }
+    let (kind, len, variant, src_opt) = heap_open_walk_source(h, id, newest)?
+    if kind is .Bytes { return .Bytes { len, owned: trim_kids is .Trim && ty_owned } }
+    if kind is .Skip { return .Skip }
+    let .Some(source) = src_opt else { fail Gap { what: "missing walk source" } }
+    match kind {
+        .Record => {
+            let tk: StrCapTrim = if trim_kids is .Trim && !heap_record_is_union(m, ty) { .Trim } else { .Keep }
+            .Push(ReservedNode { kind: .Record, len, ty: if tk is .Trim { ty } else { STR_CLONE_ANY_TY }, owned_buf: .None, is_rc: false, variant: 0, erow: .None, trim: tk, child_depth: depth + 1, source })
+        }
+        .Enum => {
+            let (is_rc, erow) = if trim_kids is .Trim { heap_enum_variant_info(m, ty, variant) } else { (false, Option<u64>.None) }
+            let child_depth = heap_clone_child_depth(m, .Enum, ty, is_rc, depth)
+            .Push(ReservedNode { kind: .Enum, len, ty, owned_buf: .None, is_rc, variant, erow, trim: trim_kids, child_depth, source })
+        }
+        .Buf => {
+            let owned_buf: Option<BufElemKind> = if !ty_owned { .None } else if seq_ty_is_owned_u8_buf(m, ty) { .Some(.Byte) } else { .Some(.Value) }
+            let nty = if trim_kids is .Trim { ty } else { STR_CLONE_ANY_TY }
+            let child_depth = heap_clone_child_depth(m, .Buf, nty, false, depth)
+            .Push(ReservedNode {
+                kind: .Buf, len, ty: nty, owned_buf, is_rc: false, variant: 0, erow: .None,
+                trim: trim_kids, child_depth, source,
+            })
+        }
+        .Bytes | .Skip | .Box => .Skip
+    }
+}
+
+priv struct ReservedFrame {
+    priv id: CellId = CellId { raw: 0 },
+    priv kind: CloneNodeKind = .Skip,
+    priv len: u64 = 0,
+    priv ty: u32 = 0,
+    priv owned_buf: Option<BufElemKind> = .None,
+    priv variant: u32 = 0,
+    priv erow: Option<u64> = .None,
+    priv trim: StrCapTrim = .Keep,
+    priv child_depth: u64 = 0,
+    priv source: CloneSource,
+    priv results: Vec<Val> = [],
+    priv idx: u64 = 0,
+    priv own_bytes: u64 = 0,
+}
+
+priv fn heap_clone_reserved_enter(m: compiler.BirModule, mut h: Heap, wv: WalkVal, ty: u32, trim: StrCapTrim, depth: u64, mut diff_cache: Map<u32, bool>, mut stack: Vec<ReservedFrame>, mut visiting: Set<u32>) -> Option<Val> fails { Gap } {
+    if depth > 64 { fail Gap { what: "buf_filled element nesting limit" } }
+    let .Cell(id) = wv else { fail Gap { what: "expected heap cell for reserved clone" } }
+    if visiting.contains(id.raw) { fail Gap { what: "cyclic value in clone" } }
+    match heap_reserved_classify(m, h, id, ty, trim, depth, mut diff_cache)? {
+        .Static | .Skip => .Some(.Cell(id))
+        .Bytes => {
+            let .Bytes(bytes) = heap_get(h, id)? else { fail Gap { what: "expected bytes cell" } }
+            let n = bytes.len()
+            let native_cap = if n == 0 { 0 } else { buf_u8_native_cap(n) }
+            .Some(heap_put_bytes_cap(mut h, move bytes, n, native_cap, seq_slot_node_bytes(.Bytes, n)))
+        }
+        .Push(node) => {
+            let ReservedNode { kind, len, ty: nty, owned_buf, variant, erow, trim: ntrim, child_depth, source, .. } = move node
+            let _ = visiting.insert(id.raw)
+            stack.push(ReservedFrame { id, kind, len, ty: nty, owned_buf, variant, erow, trim: ntrim, child_depth, source, results: Vec.with_capacity(len), idx: 0, own_bytes: seq_slot_node_bytes(kind, len) })
+            .None
+        }
+    }
+}
+
+priv fn heap_clone_reserved_in(
+    m: compiler.BirModule,
+    mut h: Heap,
+    v: Val,
+    ty: u32,
+    trim: StrCapTrim,
+    depth: u64,
+    src: CloneSrc,
+    mut diff_cache: Map<u32, bool>,
+) -> Val fails { Gap } {
+    let stack: Vec<ReservedFrame> = []
+    let visiting: Set<u32> = Set.new()
+    let first: Option<Val> = if v is .Cell(id) {
+        heap_clone_reserved_enter(m, mut h, .Cell(id), ty, trim, depth, mut diff_cache, mut stack, mut visiting)?
+    } else {
+        .Some(heap_clone_leaf_apply(m, mut h, move v.clone(), ty, if trim is .Trim { BC_CLONE_STR } else { 0 }, src)?.0)
+    }
+    if first is .Some(out) { return out }
+    // Applying a clone only appends cells, banks, and byte banks to `h`, so CloneSource indices stay valid.
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        if stack[top].idx < stack[top].len {
+            let ci = stack[top].idx
+            stack[top].idx = ci + 1
+            let wv = heap_walk_source_val(h, stack[top].source, ci)
+            let cty = heap_clone_child_ty(m, stack[top].kind, stack[top].ty, stack[top].erow, stack[top].variant, ci)
+            let ctrim = stack[top].trim
+            let cdepth = stack[top].child_depth
+            let res: Option<Val> = if wv is .Cell {
+                heap_clone_reserved_enter(m, mut h, wv, cty, ctrim, cdepth, mut diff_cache, mut stack, mut visiting)?
+            } else {
+                if wv is .Str { len: slen, cap: scap, storage: .Host } {
+                    let sc = seq_slot_str_cost(m, slen, scap, .Host, cty, ctrim)
+                    stack[top].own_bytes = seq_cap_add(stack[top].own_bytes, sc.bytes)
+                }
+                let cv = heap_take_source_val(h, stack[top].source, ci)
+                .Some(heap_clone_leaf_apply(m, mut h, move cv, cty, if ctrim is .Trim { BC_CLONE_STR } else { 0 }, src)?.0)
+            }
+            if res is .Some(val) {
+                let ti = stack.len() - 1
+                stack[ti].results.push(move val)
+            }
+        } else {
+            let popped = stack.pop() ?? break
+            let ReservedFrame { id: rid, kind: rkind, owned_buf: rowned_buf, variant: rvariant, results: rresults, own_bytes: rown, .. } = move popped
+            let outv = if rkind is .Record {
+                heap_entry(mut h, .Plain(.Record(rresults)), rown)
+            } else if rkind is .Enum {
+                heap_entry(mut h, .Plain(.Enum { variant: rvariant, fields: rresults }), rown)
+            } else {
+                let (out, bank) = heap_push_bank(mut h, move rresults, rown)
+                let n = h.banks[bank.raw.to_u64()].len()
+                let cap = if n == 0 { 0 } else {
+                    match rowned_buf {
+                        .Some(.Byte) => buf_u8_native_cap(n),
+                        .Some(.Value) => std.rt.buf_cap(n),
+                        .None => n,
+                    }
+                }
+                h.caps[bank.raw.to_u64()] = .Some(cap)
+                out
+            }
+            let _ = visiting.remove(rid.raw)
+            if stack.len() > 0 {
+                let ti = stack.len() - 1
+                stack[ti].results.push(move outv)
+            } else { return outv }
+        }
+    }
+    v.clone()
+}
+
+priv fn heap_fill_buf_typed(m: compiler.BirModule, mut h: Heap, elem: BufElemKind, item: Val, elem_ty: u32, n: u64, slot_bytes: u64, slot_allocs: u64, mut clk: EvalClock, f: EvalFrame, slot_copies: u64 = 0) -> Val fails { Trap, Gap } {
+    if elem is .Byte {
+        if n > SEQ_MAX_BYTES { fail Gap { what: "buf_filled byte materialization limit" } }
+        let b = seq_byte(item)?
+        if n == 0 { return heap_reserve_empty_bytes(mut h, mut clk, f)? }
+        heap_reserve(mut clk, f, Spend { host_bytes: n, native_allocs: 1 })?
+        heap_put_bytes(mut h, move Vec.filled(n, b), n, n)
+    } else {
+        if n > SEQ_MAX_ITEMS { fail Gap { what: "buf_filled element materialization limit" } }
+        if n == 0 { return heap_reserve_empty_buf(mut h, mut clk, f)? }
+        bank_check_copy(h, slot_copies)?
+        let base_bytes = seq_cap_mul(8, n)
+        let host_bytes = seq_cap_add(base_bytes, slot_bytes)
+        let item_str = val_host_str_bytes(item)
+        heap_check_str_tables(h, item_str)?
+        let hmk = heap_mark(h)
+        let cmk = eval_clock_mark(clk)
+        errdefer {
+            heap_rollback(mut h, hmk)
+            eval_clock_restore(mut clk, move cmk)
+        }
+        heap_reserve(mut clk, f, Spend { host_bytes, native_allocs: seq_cap_add(1, slot_allocs) })?
+        let share_host = item_str > 0 && (val_str_cap(item) == 0 || heap_ty_is_borrowed(m, elem_ty)) && slot_bytes >= item_str
+        let (items, promoted): (Vec<Val>, u64) = if share_host {
+            let (pv, nb) = heap_promote_str(mut h, item)
+            (Vec.filled(n, pv), nb)
+        } else {
+            let src = CloneSrc { cells: hmk.cells, bytes: hmk.bytes }
+            let diff_cache: Map<u32, bool> = Map.new()
+            let built: Vec<Val> = [heap_clone_reserved_in(m, mut h, item, elem_ty, .Trim, 0, src, mut diff_cache)? for _i in 0..n]
+            let nb = if item_str > 0 && slot_bytes >= seq_cap_mul(item_str, n) {
+                heap_promote_strs(mut h, mut built)
+            } else { 0 }
+            (built, nb)
+        }
+        bank_copied_n(mut h, slot_copies)
+        heap_note_val(mut h, items[0])
+        let outer_billed = if item is .Cell | .StrRef { base_bytes } else { std.u64.saturating_sub(host_bytes, promoted) }
+        let (buf, bank) = heap_push_bank(mut h, move items, outer_billed)
+        h.caps[bank.raw.to_u64()] = .Some(n)
+        buf
+    }
+}

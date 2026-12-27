@@ -1,0 +1,217 @@
+/// W3C Trace Context and Baggage `http.ClientHeaders` propagation tests.
+namespace otel.http
+
+priv fn repeat_byte_str(byte: u8, count: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count)
+    for _ in 0..count {
+        out.push_byte(byte)
+    }
+    out.into_str() ?? ""
+}
+
+test "w3c trace context and baggage inject and extract through http ClientHeaders" {
+    let ts: otel.TraceState = otel.TraceState.empty()
+    ts.insert("vendor", "abc123")?
+    let ctx: otel.TraceContext = otel.TraceContext {
+        span: std.log.SpanContext {
+            trace_id: std.log.TraceId.from_u64s(0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00).get()?,
+            span_id: std.log.SpanId.from_u64(0x0102_0304_0506_0708).get()?,
+            flags: otel.TRACE_FLAG_SAMPLED | otel.TRACE_FLAG_RANDOM,
+            is_remote: false,
+        },
+        trace_state: move ts,
+    }
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    inject_trace_context(ctx, mut headers)?
+    let got: otel.TraceContext = extract_trace_context(headers).get()?
+    assert got.span.trace_id == ctx.span.trace_id
+    assert got.span.span_id == ctx.span.span_id
+    assert got.span.flags == (otel.TRACE_FLAG_SAMPLED | otel.TRACE_FLAG_RANDOM)
+    assert got.span.is_remote
+    assert got.trace_state.get("vendor") == .Some("abc123")
+
+    // Multi-header tracestate merges in order, and future-version flags mask to L1 sampled bit.
+    let multi: http.ClientHeaders = http.ClientHeaders.new()
+    multi.append("traceparent", "01-112233445566778899aabbccddee0011-0102030405060708-03-ext")?
+    multi.append("tracestate", "a=1")?
+    multi.append("tracestate", "b=2")?
+    let got_multi: otel.TraceContext = extract_trace_context(multi).get()?
+    assert got_multi.span.flags == otel.TRACE_FLAG_SAMPLED
+    assert got_multi.trace_state.to_header() == "a=1,b=2"
+
+    // Baggage with percent-encoding and properties
+    let bag: otel.Baggage = otel.Baggage.empty()
+    bag.insert("user.id", "alice smith")?
+    bag.insert_with_properties("region", "eu,west", [
+        otel.BaggageProperty { key: "ttl", value: .Some("60") },
+        otel.BaggageProperty { key: "flag", value: .None },
+    ])?
+    inject_baggage(bag, mut headers)?
+    let got_bag: otel.Baggage = extract_baggage(headers)
+    assert got_bag.len() == 2u64
+    assert got_bag.get("user.id") == .Some("alice smith")
+    assert got_bag.get("region") == .Some("eu,west")
+    assert got_bag.entries()[1u64].properties.len() == 2u64
+
+    // Empty baggage is a no-op on inject.
+    let empty_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    inject_baggage(otel.Baggage.empty(), mut empty_hdrs)?
+    assert !empty_hdrs.contains("baggage")
+}
+
+test "inject_trace_context handles tracestate longer than 256 bytes via heap path" {
+    let ts: otel.TraceState = otel.TraceState.empty()
+    let v1: str = repeat_byte_str('a', 150u64)
+    let v2: str = repeat_byte_str('b', 150u64)
+    ts.insert("k1", v1)?
+    ts.insert("k2", v2)?
+    assert ts.wire_len() > 256u64
+    let ctx: otel.TraceContext = otel.TraceContext {
+        span: std.log.SpanContext {
+            trace_id: std.log.TraceId.from_u64s(0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00).get()?,
+            span_id: std.log.SpanId.from_u64(0x0102_0304_0506_0708).get()?,
+            flags: otel.TRACE_FLAG_SAMPLED,
+            is_remote: false,
+        },
+        trace_state: move ts,
+    }
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    inject_trace_context(ctx, mut headers)?
+    let got: otel.TraceContext = extract_trace_context(headers).get()?
+    assert got.trace_state.get("k1") == .Some(v1)
+    assert got.trace_state.get("k2") == .Some(v2)
+    assert got.trace_state.wire_len() == ctx.trace_state.wire_len()
+}
+
+test "extract_baggage merges multiple headers and enforces cumulative raw byte cap" {
+    let multi: http.ClientHeaders = http.ClientHeaders.new()
+    multi.append("baggage", "a=1,b=two%20words")?
+    multi.append("Baggage", "b=override,c=3")?
+    let combined: otel.Baggage = extract_baggage(multi)
+    assert combined.len() == 3u64
+    assert combined.get("a") == .Some("1")
+    assert combined.get("b") == .Some("override")
+    assert combined.get("c") == .Some("3")
+
+    // A single oversized non-comma segment in the first header exhausts the budget.
+    let big: str = repeat_byte_str(' ', 9000u64)
+    let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    hdrs.append("baggage", big)?
+    hdrs.append("baggage", "k=v")?
+    let none: otel.Baggage = extract_baggage(hdrs)
+    assert none.len() == 0u64
+
+    // Two headers with OWS segments and members summing past 8192 raw bytes.
+    let pad: str = repeat_byte_str(' ', 4096u64)
+    let h1: str = "${pad},a=1"
+    let h2: str = "${pad},b=2"
+    let hdrs2: http.ClientHeaders = http.ClientHeaders.new()
+    hdrs2.append("baggage", h1)?
+    hdrs2.append("Baggage", h2)?
+    let merged: otel.Baggage = extract_baggage(hdrs2)
+    assert merged.len() == 1u64
+    assert merged.get("a") == .Some("1")
+    assert merged.get("b") is .None
+
+    // Empty headers still contribute an implicit ',' separator toward BAGGAGE_MAX_BYTES (8192).
+    let v8190: str = repeat_byte_str('a', 8190u64)
+    let v8189: str = repeat_byte_str('a', 8189u64)
+    let exact_single: http.ClientHeaders = http.ClientHeaders.new()
+    exact_single.append("baggage", "k=${v8190}")?
+    assert extract_baggage(exact_single).len() == 1u64
+
+    let empty_first_over: http.ClientHeaders = http.ClientHeaders.new()
+    empty_first_over.append("baggage", "")?
+    empty_first_over.append("baggage", "k=${v8190}")?
+    assert extract_baggage(empty_first_over).len() == 0u64
+
+    let empty_first_fit: http.ClientHeaders = http.ClientHeaders.new()
+    empty_first_fit.append("baggage", "")?
+    empty_first_fit.append("baggage", "k=${v8189}")?
+    assert extract_baggage(empty_first_fit).len() == 1u64
+
+    let two_empty_over: http.ClientHeaders = http.ClientHeaders.new()
+    two_empty_over.append("baggage", "")?
+    two_empty_over.append("baggage", "")?
+    two_empty_over.append("baggage", "k=${v8189}")?
+    assert extract_baggage(two_empty_over).len() == 0u64
+
+    let v8185: str = repeat_byte_str('a', 8185u64)
+    let v8186: str = repeat_byte_str('a', 8186u64)
+    let empty_mid_fit: http.ClientHeaders = http.ClientHeaders.new()
+    empty_mid_fit.append("baggage", "a=1")?
+    empty_mid_fit.append("baggage", "")?
+    empty_mid_fit.append("baggage", "k=${v8185}")?
+    assert extract_baggage(empty_mid_fit).len() == 2u64
+
+    let empty_mid_over: http.ClientHeaders = http.ClientHeaders.new()
+    empty_mid_over.append("baggage", "a=1")?
+    empty_mid_over.append("baggage", "")?
+    empty_mid_over.append("baggage", "k=${v8186}")?
+    let mid_bag: otel.Baggage = extract_baggage(empty_mid_over)
+    assert mid_bag.len() == 1u64 && mid_bag.get("a") == .Some("1")
+}
+
+test "extract_trace_context rejects duplicate traceparent headers" {
+    let tp1: str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let tp2: str = "00-112233445566778899aabbccddee0011-0102030405060708-01"
+
+    let single: http.ClientHeaders = http.ClientHeaders.new()
+    single.append("TraceParent", tp1)?
+    single.append("tracestate", "vendor=ok")?
+    assert extract_trace_context(single) is .Some
+
+    let dup_diff: http.ClientHeaders = http.ClientHeaders.new()
+    dup_diff.append("traceparent", tp1)?
+    dup_diff.append("traceparent", tp2)?
+    dup_diff.append("tracestate", "vendor=ok")?
+    assert extract_trace_context(dup_diff) is .None
+
+    let dup_same: http.ClientHeaders = http.ClientHeaders.new()
+    dup_same.append("traceparent", tp1)?
+    dup_same.append("TRACEPARENT", tp1)?
+    assert extract_trace_context(dup_same) is .None
+
+    let dup_bad_second: http.ClientHeaders = http.ClientHeaders.new()
+    dup_bad_second.append("traceparent", tp1)?
+    dup_bad_second.append("traceparent", "not-a-traceparent")?
+    assert extract_trace_context(dup_bad_second) is .None
+
+    let dup_bad_first: http.ClientHeaders = http.ClientHeaders.new()
+    dup_bad_first.append("traceparent", "not-a-traceparent")?
+    dup_bad_first.append("traceparent", tp1)?
+    assert extract_trace_context(dup_bad_first) is .None
+
+    let empty: http.ClientHeaders = http.ClientHeaders.new()
+    empty.append("tracestate", "vendor=only")?
+    assert extract_trace_context(empty) is .None
+}
+
+test "baggage ClientHeaders round-trips percent escapes and lossy invalid UTF-8" {
+    let bag: otel.Baggage = otel.Baggage.empty()
+    bag.insert("bare", "%")?
+    bag.insert("pct", "50%")?
+    bag.insert("esc", "a%2Fb")?
+    bag.insert("dbl", "100%25")?
+    bag.insert("sp", "%20")?
+    bag.insert("mix", "a b%c")?
+
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    inject_baggage(bag, mut headers)?
+    let got: otel.Baggage = extract_baggage(headers)
+    assert got.len() == 6u64
+    assert got.get("bare") == .Some("%")
+    assert got.get("pct") == .Some("50%")
+    assert got.get("esc") == .Some("a%2Fb")
+    assert got.get("dbl") == .Some("100%25")
+    assert got.get("sp") == .Some("%20")
+    assert got.get("mix") == .Some("a b%c")
+
+    let cafe_lossy: str = "caf\u{FFFD}"
+    let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    hdrs.append("baggage", "place=caf%E9,region=eu")?
+    let extracted: otel.Baggage = extract_baggage(hdrs)
+    assert extracted.len() == 2u64
+    assert extracted.get("place") == .Some(cafe_lossy)
+    assert extracted.to_header() == "place=caf%EF%BF%BD,region=eu"
+}

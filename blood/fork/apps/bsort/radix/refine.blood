@@ -1,0 +1,450 @@
+/// Equal-key bucket refinement (plain, post-key, version, and general fallback).
+namespace bsort
+
+/// Refines a tied plain-byte bucket (either whole-line plain sort or last-resort tie-break)
+/// inline without calling `rdx_pack`/`rdx_text`. Loops over shared interior 8-byte words
+/// directly and stops immediately when all rows match length and are exhausted.
+@overflow(wrap)
+priv fn rdx_refine_plain(data: [u8], mut rows: [LineRec], mut tmp: [LineRec], skip: u64, cfg: PlainRefineCfg) {
+    let n = rows.len()
+    if n < 2 { return }
+    let reverse: bool = cfg.reverse
+    if n == 2 {
+        if rdx_cmp_plain_from(data, rows[0], rows[1], skip, reverse) is .Greater {
+            let t = rows[0]
+            rows[0] = rows[1]
+            rows[1] = t
+        }
+        return
+    }
+    if n <= 3u64 {
+        rdx_insertion_plain(data, mut rows, skip, reverse)
+        return
+    }
+    if cfg.check_eq && rdx_plain_all_eq(data, rows, skip) { return }
+    let rev_mask: u64 = if reverse { std.u64.MAX } else { 0u64 }
+    let no_nul: bool = cfg.no_nul
+    let child_cfg = PlainRefineCfg { reverse, no_nul, check_eq: true }
+    let offset: u64 = skip
+    while offset < 96u64 {
+        let st: RepackStats = rdx_repack_plain_word(data, mut rows, offset, rev_mask)
+        if st.min_k == st.max_k {
+            if st.max_len <= offset + 8u64 {
+                if st.min_len == st.max_len { return }
+                break
+            }
+            offset += 8u64
+            continue
+        }
+        if !st.sorted_k {
+            if n <= RDX_LEAF {
+                rdx_insertion(mut rows)
+            } else {
+                rdx_msd_minmax(mut rows, mut tmp, st.min_k, st.max_k)
+            }
+        }
+        let next_skip: u64 = offset + 8u64
+        if n >= 16u64 && next_skip < 96u64 {
+            let g_lo: [u64; 128] = [0u64; 128]
+            let g_hi: [u64; 128] = [0u64; 128]
+            let gn: u64 = 0u64
+            let g_rows: u64 = 0u64
+            let i: u64 = 1u64
+            while i < n {
+                if rows[i].key != rows[i - 1u64].key { i += 1u64; continue }
+                let lo: u64 = i - 1u64
+                let key: u64 = rows[i].key
+                i += 1u64
+                while i < n && rows[i].key == key { i += 1u64 }
+                let raw: u64 = key ^ rev_mask
+                if !(no_nul && (raw & 0xFFu64) == 0u64) {
+                    let cnt: u64 = i - lo
+                    if cnt <= 64u64 {
+                        if gn == 128u64 || g_rows + cnt > 256u64 {
+                            rdx_ties_flush_plain(data, mut rows, mut tmp, next_skip, child_cfg, g_lo, g_hi, gn)
+                            gn = 0u64
+                            g_rows = 0u64
+                        }
+                        g_lo[gn] = lo
+                        g_hi[gn] = i
+                        gn += 1u64
+                        g_rows += cnt
+                    } else {
+                        rdx_refine_plain(data, mut rows[lo..i], mut tmp[lo..i], next_skip, child_cfg)
+                    }
+                }
+                i += 1u64
+            }
+            if gn > 0u64 {
+                rdx_ties_flush_plain(data, mut rows, mut tmp, next_skip, child_cfg, g_lo, g_hi, gn)
+            }
+            return
+        }
+        let i: u64 = 1u64
+        while i < n {
+            if rows[i].key != rows[i - 1].key {
+                i += 1u64
+                continue
+            }
+            let lo: u64 = i - 1u64
+            let key: u64 = rows[i].key
+            i += 1u64
+            while i < n && rows[i].key == key { i += 1u64 }
+            let raw: u64 = key ^ rev_mask
+            if !(no_nul && (raw & 0xFFu64) == 0u64) {
+                rdx_refine_plain(data, mut rows[lo..i], mut tmp[lo..i], next_skip, child_cfg)
+            }
+            i += 1u64
+        }
+        return
+    }
+    std.slice.sort_unstable_by(mut rows, |a: LineRec, b: LineRec| -> Ordering {
+        let ord: Ordering = rdx_cmp_plain_from(data, a, b, offset, reverse)
+        if ord is .Equal { a.off.cmp(b.off) } else { ord }
+    })
+}
+
+/// Resolves a bucket whose current key `plan` is already proven equal across all rows in `rows`.
+/// Advances straight to the next `-k` key, returns immediately when `-s`/`-u` preserves input order,
+/// or falls through to whole-line last-resort radix sorting without re-extracting any key.
+@overflow(wrap)
+priv fn rdx_refine_after_key(data: [u8], mut rows: [LineRec], mut tmp: [LineRec], plan: Primary, opts: Options, mut filter_buf: std.bytes.Bytes) {
+    let n = rows.len()
+    if n < 2 { return }
+    if !plan.whole && plan.index + 1 < opts.keys.len() {
+        let next_idx: u64 = plan.index + 1
+        if n < 4u64 || plan.index >= 7 {
+            if n == 2 {
+                if cmp_lines_from(data, rows[0], rows[1], opts, next_idx) is .Greater {
+                    let t = rows[0]
+                    rows[0] = rows[1]
+                    rows[1] = t
+                }
+                return
+            }
+            std.slice.sort_unstable_by(mut rows, |a: LineRec, b: LineRec| -> Ordering {
+                cmp_lines_from(data, a, b, opts, next_idx)
+            })
+            return
+        }
+        let next_peek = rdx_plan(opts, next_idx)
+        let next_fast: bool = (next_peek.sep is .Some(_) && next_peek.sep_field
+            && (next_peek.spec.flags.mode is .Numeric || (next_peek.spec.flags.mode is .Byte && !types_has_text_mods(next_peek.spec.flags))))
+            || (key_simple_blank_field(next_peek.spec, next_peek.sep) && next_peek.spec.flags.mode is .Byte && !types_has_text_mods(next_peek.spec.flags))
+        if n <= RDX_LEAF && !next_fast {
+            std.slice.sort_unstable_by(mut rows, |a: LineRec, b: LineRec| -> Ordering {
+                cmp_lines_from(data, a, b, opts, next_idx)
+            })
+            return
+        }
+        let next = rdx_plan(opts, next_idx)
+        next.no_nul = plan.no_nul
+        let rev_mask: u64 = if next.spec.flags.reverse { std.u64.MAX } else { 0u64 }
+        let (sep_field, sep): (bool, u8) = match next.sep {
+            .Some(s) => (next.sep_field, s),
+            .None => (false, 0u8),
+        }
+        let sep_num: bool = sep_field && next.spec.flags.mode is .Numeric
+        let sep_byte: bool = sep_field && next.spec.flags.mode is .Byte && !types_has_text_mods(next.spec.flags)
+        let field: u64 = next.spec.start_field
+        let min_k: u64 = std.u64.MAX
+        let max_k: u64 = 0u64
+        let sorted_k: bool = true
+        let prev_k: u64 = 0u64
+        if sep_num {
+            let st: RepackStats = rdx_repack_sep_num(data, mut rows, field, sep, rev_mask)
+            min_k = st.min_k
+            max_k = st.max_k
+            sorted_k = st.sorted_k
+        } else if sep_byte {
+            let st: RepackStats = rdx_repack_sep_byte(data, mut rows, field, sep, 0u64, rev_mask)
+            min_k = st.min_k
+            max_k = st.max_k
+            sorted_k = st.sorted_k
+        } else {
+            for i in 0..n {
+                let r = rows[i]
+                let off: u64 = r.off.to_u64()
+                let len: u64 = r.len.to_u64()
+                let s = rdx_span(data[off..off + len], next)
+                let k: u64 = rdx_pack(s, next.spec.flags, next.seed, 0u64, mut filter_buf)
+                rows[i].key = k
+                if k < min_k { min_k = k }
+                if k > max_k { max_k = k }
+                if i > 0 && k < prev_k { sorted_k = false }
+                prev_k = k
+            }
+        }
+        if min_k == max_k {
+            if rdx_key_exact(min_k, next) {
+                rdx_refine_after_key(data, mut rows, mut tmp, next, opts, mut filter_buf)
+            } else {
+                rdx_refine(data, mut rows, mut tmp, next, opts, 8u64, mut filter_buf)
+            }
+            return
+        }
+        if !sorted_k {
+            rdx_msd_minmax(mut rows, mut tmp, min_k, max_k)
+        }
+        rdx_ties(data, mut rows, mut tmp, next, opts, 8u64, mut filter_buf)
+        return
+    }
+    if opts.stable || opts.unique || plan.plain { return }
+    let lr_skip: u64 = if plan.tie_month && plan.no_nul { 7u64 } else { 0u64 }
+    rdx_refine_plain(data, mut rows, mut tmp, lr_skip, PlainRefineCfg { reverse: opts.global.reverse, no_nul: plan.no_nul, check_eq: true })
+}
+
+/// Outlined anchored whole-line `-V` repack at `offset` (keeps `rdx_refine` register pressure
+/// and stack spills out of the hot version loop, caches `<= 8`-byte anchor word once, and tiles
+/// 128-row prefetch loads when `n > 4`). Returns `(stats, any_more)`.
+@overflow(wrap)
+priv fn rdx_repack_version_raw(data: [u8], mut rows: [LineRec], offset: u64, rev_mask: u64) -> (RepackStats, bool) {
+    let n: u64 = rows.len()
+    let dn: u64 = data.len()
+    let empty_st = RepackStats { min_k: std.u64.MAX, max_k: 0u64, min_len: 0u64, max_len: 0u64, sorted_k: true }
+    if n == 0u64 { return (empty_st, false) }
+    let r0: LineRec = rows[0u64]
+    let o0: u64 = r0.off.to_u64()
+    let l0: u64 = r0.len.to_u64()
+    if o0 > dn || l0 > dn - o0 { return (empty_st, false) }
+    let (anc_i, anc_pos): (u64, u64) = if n >= 3u64 { rdx_version_anchor(data[o0..o0 + l0], offset) } else { (0u64, 0u64) }
+    let anc_last: u8 = if anc_i > 0u64 { data[o0 + anc_i - 1u64] } else { 0u8 }
+    let anc_dot: bool = anc_i > 0u64 && anc_last == '.'
+    let anc_dig: bool = anc_i > 0u64 && key_is_digit(anc_last)
+    let has8: bool = dn >= 8u64
+    let safe8: u64 = if has8 { dn - 8u64 } else { 0u64 }
+    let fast_anc: bool = anc_i > 0u64 && anc_i <= 8u64 && has8 && o0 <= safe8
+    let anc_mask: u64 = if anc_i == 8u64 { std.u64.MAX } else if anc_i > 0u64 && anc_i < 8u64 { (1u64 << (anc_i * 8u64)) - 1u64 } else { 0u64 }
+    let anc_w0: u64 = if fast_anc { std.bytes.load_u64_le(data, o0) & anc_mask } else { 0u64 }
+    let fast_anc16: bool = anc_i > 8u64 && anc_i <= 16u64 && dn >= 16u64 && o0 <= dn - 16u64
+    let anc_tail: u64 = if fast_anc16 { anc_i - 8u64 } else { 0u64 }
+    let anc16_a: u64 = if fast_anc16 { std.bytes.load_u64_le(data, o0) } else { 0u64 }
+    let anc16_b: u64 = if fast_anc16 { std.bytes.load_u64_le(data, o0 + anc_tail) } else { 0u64 }
+    let min_k: u64 = std.u64.MAX
+    let max_k: u64 = 0u64
+    let any_more: bool = false
+    let sorted_k: bool = true
+    let prev_k: u64 = 0u64
+    let tile_base: u64 = 0u64
+    while tile_base < n {
+        let tile_end: u64 = rdx_min(n, tile_base + 128u64)
+        if n > 4u64 {
+            for i in tile_base..tile_end {
+                let r: LineRec = rows[i]
+                let off: u64 = r.off.to_u64()
+                rows[i].key = if r.len > 0u32 && off < dn { data[off].to_u64() } else { 0u64 }
+            }
+        }
+        for i in tile_base..tile_end {
+            let r: LineRec = rows[i]
+            let off: u64 = r.off.to_u64()
+            let rlen: u64 = r.len.to_u64()
+            if off > dn || rlen > dn - off { continue }
+            let eq_anc: bool = if anc_i == 0u64 || rlen < anc_i {
+                false
+            } else if fast_anc && off <= safe8 {
+                (std.bytes.load_u64_le(data, off) & anc_mask) == anc_w0
+            } else if fast_anc16 && off <= dn - 16u64 {
+                std.bytes.load_u64_le(data, off) == anc16_a && std.bytes.load_u64_le(data, off + anc_tail) == anc16_b
+            } else {
+                rdx_eq_anchor(data, o0, off, anc_i)
+            }
+            let use_anc: bool = eq_anc
+                && (!anc_dot || rlen == anc_i || RDX_VER_CODE[data[off + anc_i].to_u64()] == 0u8 || RDX_VER_CODE[data[off + anc_i].to_u64()] >= 128u8)
+                && (!anc_dig || rlen == anc_i || !key_is_digit(data[off + anc_i]))
+            let (raw, more) = if use_anc {
+                rdx_version_ext_from(data[off..off + rlen], offset, anc_i, anc_pos)
+            } else {
+                rdx_version_ext(data[off..off + rlen], offset)
+            }
+            if more { any_more = true }
+            let k: u64 = raw ^ rev_mask
+            rows[i].key = k
+            if k < min_k { min_k = k }
+            if k > max_k { max_k = k }
+            if i > 0u64 && k < prev_k { sorted_k = false }
+            prev_k = k
+        }
+        tile_base = tile_end
+    }
+    (RepackStats { min_k, max_k, min_len: 0u64, max_len: 0u64, sorted_k }, any_more)
+}
+
+priv fn rdx_repack_step(
+    data: [u8], mut rows: [LineRec], plan: Primary, offset: u64, mut filter_buf: std.bytes.Bytes,
+) -> (RepackStats, bool) {
+    let flags = plan.spec.flags
+    let has_mods: bool = types_has_text_mods(flags)
+    let plain_byte: bool = flags.mode is .Byte && !has_mods
+    let is_ver: bool = flags.mode is .Version
+    let rev_mask: u64 = if flags.reverse { std.u64.MAX } else { 0u64 }
+    let is_blank_plain: bool = key_simple_blank_field(plan.spec, plan.sep) && plain_byte
+    let is_whole_blank: bool = plan.whole && flags.mode is .Byte && flags.ignore_blanks_start && !flags.dictionary && !flags.ignore_nonprinting
+    let is_whole_fold: bool = plan.whole && flags.mode is .Byte && !flags.ignore_blanks_start && flags.ignore_case && !flags.dictionary && !flags.ignore_nonprinting
+    if plain_byte {
+        if plan.sep is .Some(sep) && plan.sep_field {
+            return (rdx_repack_sep_byte(data, mut rows, plan.spec.start_field, sep, offset, rev_mask), false)
+        }
+        if is_blank_plain {
+            return (rdx_repack_blank_byte(data, mut rows, plan.spec.start_field, flags.ignore_blanks_start, offset, rev_mask), false)
+        }
+        if is_whole_blank {
+            return (rdx_repack_blank_lead(data, mut rows, offset, rev_mask, false), false)
+        }
+    } else if !is_ver {
+        if is_whole_fold { return (rdx_repack_fold(data, mut rows, offset, rev_mask), false) }
+        if is_whole_blank { return (rdx_repack_blank_lead(data, mut rows, offset, rev_mask, true), false) }
+    } else if plan.whole && !flags.ignore_blanks_start && !has_mods {
+        return rdx_repack_version_raw(data, mut rows, offset, rev_mask)
+    }
+    let min_k: u64 = std.u64.MAX
+    let max_k: u64 = 0u64
+    let min_len: u64 = std.u64.MAX
+    let max_len: u64 = 0u64
+    let sorted_k: bool = true
+    let any_more: bool = false
+    let prev_k: u64 = 0u64
+    for i in 0..rows.len() {
+        let raw: u64 = if plain_byte {
+            let r = rows[i]
+            let off: u64 = r.off.to_u64()
+            let len: u64 = r.len.to_u64()
+            let s: [u8] = rdx_span(data[off..off + len], plan)
+            let slen: u64 = s.len()
+            if slen < min_len { min_len = slen }
+            if slen > max_len { max_len = slen }
+            if offset < slen { rdx_bytes(s[offset..slen]) } else { 0u64 }
+        } else {
+            let s = rdx_span(rdx_line(data, rows[i]), plan)
+            if is_ver {
+                let (vr, more) = if has_mods {
+                    let _ = cmp_transform_into(s, flags, mut filter_buf)
+                    rdx_version_ext(filter_buf.view_of(), offset)
+                } else {
+                    rdx_version_ext(s, offset)
+                }
+                if more { any_more = true }
+                vr
+            } else {
+                if s.len() > max_len { max_len = s.len() }
+                rdx_text(s, flags, offset)
+            }
+        }
+        let k: u64 = raw ^ rev_mask
+        rows[i].key = k
+        if k < min_k { min_k = k }
+        if k > max_k { max_k = k }
+        if i > 0 && k < prev_k { sorted_k = false }
+        prev_k = k
+    }
+    (RepackStats { min_k, max_k, min_len, max_len, sorted_k }, any_more)
+}
+/// Revisit only actual collisions. Repack long byte or version prefixes
+/// within the tied interval; the exact comparator settles short runs,
+/// arbitrarily long common prefixes, secondary keys, and stability.
+priv fn rdx_refine(data: [u8], mut rows: [LineRec], mut tmp: [LineRec], plan: Primary, opts: Options, skip: u64, mut filter_buf: std.bytes.Bytes) {
+    if plan.plain {
+        rdx_refine_plain(data, mut rows, mut tmp, skip, PlainRefineCfg { reverse: plan.spec.flags.reverse, no_nul: plan.no_nul, check_eq: true })
+        return
+    }
+    let n = rows.len()
+    if n < 2u64 { return }
+    let flags = plan.spec.flags
+    let is_sep_plain: bool = plan.sep is .Some(_) && plan.sep_field && flags.mode is .Byte && !types_has_text_mods(flags)
+    let is_blank_plain: bool = key_simple_blank_field(plan.spec, plan.sep) && flags.mode is .Byte && !types_has_text_mods(flags)
+    let is_whole_blank: bool = plan.whole && flags.mode is .Byte && flags.ignore_blanks_start && !flags.dictionary && !flags.ignore_nonprinting
+    let is_whole_fold: bool = plan.whole && flags.mode is .Byte && !flags.ignore_blanks_start && flags.ignore_case && !flags.dictionary && !flags.ignore_nonprinting
+    let rev_mask0: u64 = if flags.reverse { std.u64.MAX } else { 0u64 }
+    if n <= 3u64 && (is_sep_plain || is_blank_plain || is_whole_blank || is_whole_fold) {
+        let st2: RepackStats = if plan.sep is .Some(sep2) && is_sep_plain {
+            rdx_repack_sep_byte(data, mut rows, plan.spec.start_field, sep2, skip, rev_mask0)
+        } else if is_blank_plain {
+            rdx_repack_blank_byte(data, mut rows, plan.spec.start_field, flags.ignore_blanks_start, skip, rev_mask0)
+        } else if is_whole_blank {
+            rdx_repack_blank_lead(data, mut rows, skip, rev_mask0, flags.ignore_case)
+        } else {
+            rdx_repack_fold(data, mut rows, skip, rev_mask0)
+        }
+        if st2.min_k < st2.max_k {
+            if !st2.sorted_k {
+                if n == 2u64 {
+                    let t = rows[0u64]; rows[0u64] = rows[1u64]; rows[1u64] = t
+                } else {
+                    rdx_sort3_into(rows[0u64], rows[1u64], rows[2u64], mut rows, 0u64)
+                }
+            }
+            if n == 2u64 { return }
+            if rows[0u64].key == rows[1u64].key {
+                if cmp_lines_from(data, rows[0u64], rows[1u64], opts, plan.index) is .Greater {
+                    let t = rows[0u64]; rows[0u64] = rows[1u64]; rows[1u64] = t
+                }
+            } else if rows[1u64].key == rows[2u64].key {
+                if cmp_lines_from(data, rows[1u64], rows[2u64], opts, plan.index) is .Greater {
+                    let t = rows[1u64]; rows[1u64] = rows[2u64]; rows[2u64] = t
+                }
+            }
+            return
+        }
+    }
+    if n == 2u64 {
+        if cmp_lines_from(data, rows[0u64], rows[1u64], opts, plan.index) is .Greater {
+            let t = rows[0u64]
+            rows[0u64] = rows[1u64]
+            rows[1u64] = t
+        }
+        return
+    }
+    let can_fast_repack: bool = is_sep_plain || is_blank_plain || is_whole_blank || is_whole_fold || flags.mode is .Version
+    if n > RDX_LEAF || !can_fast_repack {
+        if plan.sep is .Some(sep0) && is_sep_plain {
+            if rdx_ordered_sep_byte(data, rows, plan, opts, skip, sep0) { return }
+        } else if is_blank_plain {
+            if rdx_ordered_blank_byte(data, rows, plan, opts, skip) { return }
+        } else if rdx_ordered(data, rows, plan, opts) {
+            return
+        }
+    }
+    if n >= 4u64 && (n > RDX_LEAF || can_fast_repack) {
+        if !is_sep_plain && !is_blank_plain && !plan.whole && plan.index < 7 && plan.index + 1 < opts.keys.len() && rdx_uniform(data, rows, plan) {
+            rdx_refine_after_key(data, mut rows, mut tmp, plan, opts, mut filter_buf)
+            return
+        }
+        let plain_byte: bool = flags.mode is .Byte && !types_has_text_mods(flags)
+        let is_ver: bool = flags.mode is .Version
+        if (flags.mode is .Byte) || is_ver {
+            let offset: u64 = skip
+            while offset < 96u64 {
+                let (st, any_more) = rdx_repack_step(data, mut rows, plan, offset, mut filter_buf)
+                if st.min_k == st.max_k {
+                    if plain_byte {
+                        if st.max_len <= offset + 8u64 {
+                            if st.min_len == st.max_len {
+                                rdx_refine_after_key(data, mut rows, mut tmp, plan, opts, mut filter_buf)
+                                return
+                            }
+                            break
+                        }
+                    } else if !is_ver {
+                        if rdx_key_exact(st.min_k, plan) {
+                            rdx_refine_after_key(data, mut rows, mut tmp, plan, opts, mut filter_buf)
+                            return
+                        }
+                        if st.max_len <= offset + 8u64 { break }
+                    } else if !any_more {
+                        break
+                    }
+                    offset += 8u64
+                    continue
+                }
+                if !st.sorted_k {
+                    if n <= RDX_KEY_LEAF { rdx_insertion(mut rows) } else { rdx_msd_minmax(mut rows, mut tmp, st.min_k, st.max_k) }
+                }
+                rdx_ties(data, mut rows, mut tmp, plan, opts, offset + 8u64, mut filter_buf)
+                return
+            }
+        }
+    }
+    std.slice.sort_unstable_by(mut rows, |a: LineRec, b: LineRec| -> Ordering {
+        cmp_lines_from(data, a, b, opts, plan.index)
+    })
+}

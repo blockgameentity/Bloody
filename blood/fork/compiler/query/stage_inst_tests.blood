@@ -1,0 +1,2180 @@
+namespace blood.query
+
+/// Checks the dependent bake from inside it: `B`'s acyclic cone links `A` as a baked row and
+/// drops `A`'s thunk, then answers through the shipped stage.
+@derive(Copy)
+struct DepBakeStage {}
+
+impl blood_core.Stage<WaveRecorder> for DepBakeStage {
+    fn produce(stage: Self, mut ctx: WaveRecorder, product: blood_core.Product) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+        let a = blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }
+        let b = blood_core.DefId { hi: IMAGE_WRITER, lo: 2 }
+        if product == member_product(b, .Bake) {
+            let target = close_target(mut ctx)?
+            let cone = try { close_walk_baking(mut ctx, b, target)? } catch {
+                blood_core.ReadFault.Need(p) => fail blood_core.ReadFault.Need(p)
+                blood_core.ReadFault.Unavailable => fail blood_core.ReadFault.Unavailable
+                blood_core.ReadFault.Inconsistent => fail blood_core.ReadFault.Inconsistent
+                InstLimit.Budget | InstLimit.ProviderCycle => {
+                    fail blood_core.ReadFault.Inconsistent
+                }
+            }
+            assert !cone.cyclic && cone.bakes == [a] && cone.constants.len() == 0
+            bake_deps(mut ctx, mut cone)?
+            assert cone.bakes.len() == 0 && cone.constants.len() == 1 && cone.constants[0].def == sig_identity(a)
+            assert cone.units[0].id == close_identity(b)
+            let thunk = for u in cone.units { if u.id == close_identity(a) { break true } } else { false }
+            assert !thunk
+        }
+        blood_core.Stage.produce(QueryStage<WaveRecorder> {}, mut ctx, product)?
+    }
+}
+
+/// The scalar a ready bake answer holds.
+fn dep_bake_bits(answer: blood_core.Answer) -> u64 fails { blood_core.ReadFault, NotFound } {
+    let .Ready(bytes) = answer else { fail NotFound {} }
+    let baked = decode_answer<BakedWire>(bytes)?
+    let .Scalar { bits, .. } = baked.nodes[baked.root.to_u64()] else { fail NotFound {} }
+    bits
+}
+
+test "a bake links a non-literal const it reads as that const's own settled bake" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let a = blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }
+            let b = blood_core.DefId { hi: IMAGE_WRITER, lo: 2 }
+            let src = "const A: u64 = helper() + 1\nconst B: u64 = A + 1\nfn helper() -> u64 { 41 }\n"
+            // The shipped stage, asked only for `B`, settles `A`'s own bake first.
+            let ev = run_query(real_owner(src)?, QueryStage<WaveRecorder> {}, image_request(b, .Bake), .WhenClean)?
+            assert ev.result.issues.len() == 0
+            let found: Vec<u64> = [0, 0]
+            for entry in ev.result.answers {
+                if entry.product == member_product(a, .Bake) { found[0] = dep_bake_bits(entry.outputs[0].answer)? }
+                if entry.product == member_product(b, .Bake) { found[1] = dep_bake_bits(entry.outputs[0].answer)? }
+            }
+            assert found == [42, 43]
+            let white = image_request(b, .Bake)
+            white.cache_dir = "/cache-white"
+            std.sys.Fs.make_dir_all("/cache-white")?
+            let seen = run_query(blood.store_v2.recover_tip("/store")?, DepBakeStage {}, white, .WhenClean)?
+            assert seen.result.issues.len() == 0
+        }
+    }
+}
+
+test "a large byte literal bakes with the right contents after a same-length edit" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let id = blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }
+            let request = image_request(id, .Bake)
+            // One literal op per byte used to push the access unit past 16 MiB.
+            // Both tail values already occur, so only the last operand changes.
+            let middle = std.text.repeat("x", 699_997)
+            for tail in ["a", "b"] {
+                let src = "const DATA: [u8; 700000] = b\"ab$middle$tail\""
+                let ev = run_query(real_owner(src)?, QueryStage<WaveRecorder> {}, request, .WhenClean)?
+                assert ev.result.issues.len() == 0
+                let found = false
+                for entry in ev.result.answers {
+                    if entry.product != member_product(id, .Bake) { continue }
+                    let .Ready(bytes) = entry.outputs[0].answer else { fail NotFound {} }
+                    let baked = decode_answer<BakedWire>(bytes)?
+                    let .Array { items } = baked.nodes[baked.root.to_u64()] else { fail NotFound {} }
+                    assert items.len() == 700_000
+                    assert baked.nodes[items[2].to_u64()] is .Scalar { scalar: .U8, bits: 120 }
+                    assert baked.nodes[items[699_999].to_u64()] is .Scalar { scalar: .U8, bits } && bits == tail.byte(0).to_u64()
+                    found = true
+                }
+                assert found
+            }
+        }
+    }
+}
+
+test "a const cycle bakes in one VM run and never rings two bakes" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let a = blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }
+            let b = blood_core.DefId { hi: IMAGE_WRITER, lo: 2 }
+            let src = "const A: u64 = B + 1\nconst B: u64 = A + 1\n"
+            let ev = run_query(real_owner(src)?, QueryStage<WaveRecorder> {}, image_request(a, .Bake), .WhenClean)?
+            let failed = false
+            for entry in ev.result.answers {
+                assert entry.product != member_product(b, .Bake)
+                if entry.product == member_product(a, .Bake) && entry.outputs[0].answer is .Failed(raw) {
+                    let fault = blood_core.unpacked<blood.drive_core.Fault>(raw.view_of())?
+                    let .Rejected { diags } = fault.why else { assert false; return }
+                    assert diags.len() == 1 && diags[0].code is blood.Code.InvalidConstExpression
+                    assert diags[0].args.len() == 1 && diags[0].args[0] is .Word { text } && text.contains("const cycle")
+                    failed = true
+                }
+            }
+            assert failed
+        }
+    }
+}
+
+test "a trapping const initializer fails with InvalidConstExpression instead of DeriveAttr" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let bad = blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }
+            let src = "const BAD: u64 = boom(0u64)\nfn boom(n: u64) -> u64 { 1u64 / n }\n"
+            let ev = run_query(real_owner(src)?, QueryStage<WaveRecorder> {}, image_request(bad, .Bake), .WhenClean)?
+            let checked = false
+            for entry in ev.result.answers {
+                if entry.product == member_product(bad, .Bake) && entry.outputs[0].answer is .Failed(raw) {
+                    let fault = blood_core.unpacked<blood.drive_core.Fault>(raw.view_of())?
+                    let .Rejected { diags } = fault.why else { assert false; return }
+                    assert diags.len() == 1 && diags[0].code is blood.Code.InvalidConstExpression
+                    assert diags[0].args.len() == 1 && diags[0].args[0] is .Word { text } && text == compiler.trap_name(.DivisionByZero)
+                    checked = true
+                }
+            }
+            assert checked
+        }
+    }
+}
+
+/// Checks a SIMD-holding dependency from inside the bake that reads it: the acyclic cone keeps it
+/// staged beside the reader, since the VM cannot read a baked SIMD node back.
+@derive(Copy)
+struct SimdDepStage { reader: blood_core.DefId, dep: blood_core.DefId }
+
+impl blood_core.Stage<WaveRecorder> for SimdDepStage {
+    fn produce(stage: Self, mut ctx: WaveRecorder, product: blood_core.Product) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+        if product == member_product(stage.reader, .Bake) {
+            let target = close_target(mut ctx)?
+            let cone = try { close_walk_baking(mut ctx, stage.reader, target)? } catch {
+                blood_core.ReadFault.Need(p) => fail blood_core.ReadFault.Need(p)
+                blood_core.ReadFault.Unavailable => fail blood_core.ReadFault.Unavailable
+                blood_core.ReadFault.Inconsistent => fail blood_core.ReadFault.Inconsistent
+                InstLimit.Budget | InstLimit.ProviderCycle => {
+                    fail blood_core.ReadFault.Inconsistent
+                }
+            }
+            assert !cone.cyclic && cone.bakes == [stage.dep]
+            bake_deps(mut ctx, mut cone)?
+            assert cone.bakes == [stage.dep] && cone.constants.len() == 0
+            let thunk = for u in cone.units { if u.id == close_identity(stage.dep) { break true } } else { false }
+            assert thunk
+        }
+        blood_core.Stage.produce(QueryStage<WaveRecorder> {}, mut ctx, product)?
+    }
+}
+
+/// The std and app sources ingested into a fresh store, with the app's catalog by label.
+fn simd_dep_owner(app_src: str) -> (blood.store_v2.Session, Map<str, blood_core.DefId>) needs { std.sys.Fs, std.sys.Process } fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault } {
+    std.sys.Fs.make_dir_all("/cache")?
+    let cuts = blood.store_v2.Cuts {}
+    blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+    let owner = blood.store_v2.recover_tip("/store")?
+    let std_pkg = blood.PkgMeta { id: blood.PackageId.of_root("std"), root: "std", entry: "", trust: .Std, allow_ffi: false }
+    let app_pkg = blood.PkgMeta { id: blood.PackageId.of_root("app"), root: "app", entry: "", trust: .User, allow_ffi: false }
+    let names = Map.new<blood.PackageId, str>()
+    names.insert(std_pkg.id, "std")
+    names.insert(app_pkg.id, "app")
+    let std_src = "namespace std;\npub fn std.splat16(x: u8) -> simd<u8, 16> = @intrinsic(\"simd_splat\")\npub fn std.sto16(v: simd<u8, 16>) -> [u8; 16] = @intrinsic(\"simd_to_array\")\n"
+    let delta = blood.ingest.IngestDelta {
+        pkgs: [std_pkg, app_pkg]
+        ops: [
+            .Upsert { unit: blood.ingest.SourceUnit { path: "std/simd.blood", batch: "std", text: std_src } }
+            .Upsert { unit: blood.ingest.SourceUnit { path: "app/main.blood", batch: "app", text: app_src.clone() } }
+        ]
+    }
+    let registry: Vec<blood.drive.V2Decl> = []
+    let sites = blood.drive.ImportSites {}
+    let edits = blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, names, mut registry, mut sites)?
+    let _ = ingest_k2(mut owner, move edits)?
+    let ids = Map.new<str, blood_core.DefId>()
+    for e in owner.admit_catalog()? {
+        if e.name.pkg == "app" { ids.insert(e.name.label.clone(), e.id) }
+    }
+    (move owner, ids)
+}
+
+/// The byte lanes a ready `[u8; 16]` bake answer holds.
+fn simd_dep_lanes(answer: blood_core.Answer) -> Vec<u64> fails { blood_core.ReadFault, NotFound } {
+    let .Ready(bytes) = answer else { fail NotFound {} }
+    let baked = decode_answer<BakedWire>(bytes)?
+    let .Array { items } = baked.nodes[baked.root.to_u64()] else { fail NotFound {} }
+    let out: Vec<u64> = []
+    for i in items {
+        let .Scalar { bits, .. } = baked.nodes[i.to_u64()] else { fail NotFound {} }
+        out.push(bits)
+    }
+    out
+}
+
+test "a bake reading a SIMD const, bare or in a struct field, runs that const staged beside it" {
+    let app = "namespace app;\nconst A: simd<u8, 16> = std.splat16(7u8)\nconst B: [u8; 16] = std.sto16(A)\nstruct W { v: simd<u8, 16> }\nconst C: W = W { v: std.splat16(9u8) }\nconst D: [u8; 16] = std.sto16(C.v)\n"
+    for (reader, dep, lane) in [("B", "A", 7u64), ("D", "C", 9u64)] {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs, std.sys.Process.Test } {
+                let (owner, ids) = simd_dep_owner(app)?
+                let r = ids.get_cloned(reader) ?? fail NotFound {}
+                let d = ids.get_cloned(dep) ?? fail NotFound {}
+                let ev = run_query(move owner, SimdDepStage { reader: r, dep: d }, image_request(r, .Bake), .WhenClean)?
+                assert ev.result.issues.len() == 0
+                let lanes: Vec<u64> = for entry in ev.result.answers {
+                    if entry.product == member_product(r, .Bake) { break simd_dep_lanes(entry.outputs[0].answer)? }
+                } else { [] }
+                assert lanes == Vec.filled(16, lane)
+            }
+        }
+    }
+}
+
+/// Every non-print runtime helper bound to one stand-in function: a whole table, so a link over it
+/// finds every implicit need bound and the shipped bake may answer directly.
+fn direct_bake_runtime(fake: blood_core.DefId) -> Vec<RuntimeRoot> {
+    [RuntimeRoot { name: n.clone(), id: fake } for n in blood.link.rt_roots()]
+}
+
+fn direct_bake_request(id: blood_core.DefId, fake: blood_core.DefId, cache: str) -> QueryRequest {
+    let request = image_request(id, .Bake)
+    request.cache_dir = cache.clone()
+    let target = CloseTarget { triple: "aarch64-apple-darwin", dev_image: true, runtime: direct_bake_runtime(fake) }
+    request.parameters.insert(close_target_key(), blood_core.packed(target))
+    request
+}
+
+/// Checks the direct bake against the VM from inside the bake: it answers exactly when `direct`
+/// says, and its bytes are the very bytes `bake_vm` answers whenever the VM answers (always, when
+/// `vm`).
+@derive(Copy)
+struct DirectBakeStage { id: blood_core.DefId, direct: bool, vm: bool }
+
+impl blood_core.Stage<WaveRecorder> for DirectBakeStage {
+    fn produce(stage: Self, mut ctx: WaveRecorder, product: blood_core.Product) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+        if product == member_product(stage.id, .Bake) {
+            let host = host_triple(mut ctx)?
+            let row = inst_contract(mut ctx, stage.id)?
+            let label = inst_label(mut ctx, stage.id)?
+            let .Const { ty, .. } = row.sig.node else { fail blood_core.ReadFault.Inconsistent }
+            let target = CloseTarget { triple: move host.triple, runtime: runtime_target(mut ctx)? }
+            let rt_kind = bake_runtime_kind(bake_runtime_names(target.runtime))
+            assert rt_kind is .Whole
+            let direct = bake_direct_at(mut ctx, stage.id, row, ty, target.triple)?
+            let vm = bake_vm(mut ctx, row, ty, label, target, rt_kind)?
+            assert (direct is .Some(_)) == stage.direct
+            if stage.vm { assert vm[0].answer is .Ready(_) }
+            if direct is .Some(wire) && vm[0].answer is .Ready(bytes) {
+                assert blood_core.packed(wire) == bytes
+            }
+        }
+        blood_core.Stage.produce(QueryStage<WaveRecorder> {}, mut ctx, product)?
+    }
+}
+
+/// The root node a ready bake answer holds.
+fn direct_bake_root(answer: blood_core.Answer) -> compiler.BirConstNode fails { blood_core.ReadFault, NotFound } {
+    let .Ready(bytes) = answer else { fail NotFound {} }
+    let baked = decode_answer<BakedWire>(bytes)?
+    baked.nodes.swap_remove(baked.root.to_u64()) ?? fail NotFound {}
+}
+
+test "a literal const bakes directly to the VM's own bytes, and a call or a repeat falls back to the VM" {
+    // (initializer, takes the direct bake, the VM answers it with no runtime). A `[x; n]` repeat
+    // carries its length guard (`lower_repeat_checks`): a branch and a trap block, so the VM runs it.
+    let cases: Vec<(str, bool, bool)> = [
+        ("(u64, bool, ()) = (7, true, ())", true, true),
+        ("[u16; 3] = [1, 2, 3]", true, true),
+        ("[u8; 4] = [9u8; 4]", false, true),
+        ("(f64, [i32; 2]) = (1.5, [3, 4])", true, true),
+        ("u64 = helper() + 1", false, true),
+    ]
+    for (init, direct, vm) in cases {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs, std.sys.Process.Test } {
+                std.sys.Fs.make_dir_all("/cache")?
+                std.sys.Fs.make_dir_all("/cache-white")?
+                let cuts = blood.store_v2.Cuts {}
+                blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+                let id = blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }
+                let fake = blood_core.DefId { hi: IMAGE_WRITER, lo: 2 }
+                let src = "const C: $init\nfn fake() -> u64 { 0 }\nfn helper() -> u64 { 41 }\n"
+                // The shipped stage: a runtime-free direct answer walks no runtime root.
+                let ev = run_query(real_owner(src)?, QueryStage<WaveRecorder> {}, direct_bake_request(id, fake, "/cache"), .WhenClean)?
+                assert ev.result.issues.len() == 0
+                let root: Option<compiler.BirConstNode> = .None
+                for entry in ev.result.answers {
+                    if direct { assert entry.product != member_product(fake, .Instance) }
+                    if entry.product == member_product(id, .Bake) { root = .Some(direct_bake_root(entry.outputs[0].answer)?) }
+                }
+                let .Some(node) = root else { fail NotFound {} }
+                match node {
+                    .Tuple { items } => { assert items.len() == 2 || items.len() == 3 }
+                    .Array { items } => { assert items.len() == 3 || items.len() == 4 }
+                    .Scalar { bits, .. } => { assert bits == 42 }
+                    _ => fail NotFound {}
+                }
+                let seen = run_query(blood.store_v2.recover_tip("/store")?, DirectBakeStage { id, direct, vm }, direct_bake_request(id, fake, "/cache-white"), .WhenClean)?
+                assert seen.result.issues.len() == 0
+            }
+        }
+    }
+}
+
+test "a struct, an enum and an array of structs bake directly to the VM's own bytes" {
+    // (initializer, decls, field or item count of the root aggregate). The nominals are plain,
+    // so `bake_direct_nominals` vouches for them and the VM answers too.
+    let cases: Vec<(str, str, u64)> = [
+        ("Pair = Pair { a: 7, b: \"x\" }", "struct Pair { a: u64, b: str }\n", 2),
+        ("Mode = Mode.Off", "enum Mode { Off, On { level: u64 } }\n", 0),
+        ("Mode = Mode.On { level: 3 }", "enum Mode { Off, On { level: u64 } }\n", 1),
+        ("[Pair; 2] = [Pair { a: 1, b: \"p\" }, Pair { a: 2, b: \"q\" }]", "struct Pair { a: u64, b: str }\n", 2),
+    ]
+    for (init, decls, arity) in cases {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs, std.sys.Process.Test } {
+                std.sys.Fs.make_dir_all("/cache")?
+                std.sys.Fs.make_dir_all("/cache-white")?
+                let cuts = blood.store_v2.Cuts {}
+                blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+                // Look up `C` and `fake` from the catalog rather than assuming `DefId.lo` order:
+                // ingestion assigns ids by sorted `DefName`, so `Mode`/`Pair` sorts before `fake`.
+                let src = "const C: $init\nfn fake() -> u64 { 0 }\n$decls"
+                let owner = real_owner(src)?
+                let cid: Option<blood_core.DefId> = .None
+                let fid: Option<blood_core.DefId> = .None
+                for e in owner.admit_catalog()? {
+                    if e.name.label == "C" { cid = .Some(e.id) }
+                    else if e.name.label == "fake" { fid = .Some(e.id) }
+                }
+                let id = cid ?? fail NotFound {}
+                let fake = fid ?? fail NotFound {}
+                let ev = run_query(move owner, QueryStage<WaveRecorder> {}, direct_bake_request(id, fake, "/cache"), .WhenClean)?
+                if ev.result.issues.len() != 0 {
+                    let fault = decode_answer<blood.drive_core.Fault>(ev.result.issues[0].fault)?
+                    assert "ev($init): ${blood.diag.render_fault(fault, .Compact)}" == ""
+                }
+                let root: Option<compiler.BirConstNode> = .None
+                let runtime = false
+                for entry in ev.result.answers {
+                    if entry.product == member_product(fake, .Instance) { runtime = true }
+                    if entry.product == member_product(id, .Bake) { root = .Some(direct_bake_root(entry.outputs[0].answer)?) }
+                }
+                assert !runtime
+                let .Some(node) = root else { fail NotFound {} }
+                match node {
+                    .Struct { fields, .. } | .Enum { fields, .. } => { assert fields.len() == arity }
+                    .Array { items } => { assert items.len() == arity }
+                    _ => fail NotFound {}
+                }
+                let seen = run_query(blood.store_v2.recover_tip("/store")?, DirectBakeStage { id, direct: true, vm: true }, direct_bake_request(id, fake, "/cache-white"), .WhenClean)?
+                if seen.result.issues.len() != 0 {
+                    let fault = decode_answer<blood.drive_core.Fault>(seen.result.issues[0].fault)?
+                    assert "seen($init): ${blood.diag.render_fault(fault, .Compact)}" == ""
+                }
+            }
+        }
+    }
+}
+
+/// Whether `bake_direct_nominals` vouches for a const whose signature reaches `reached` alone.
+priv fn bake_direct_lone(move reached: blood.Sig) -> bool {
+    let own = lean_tier_sig(1u64, blood.SigNode.Const { origin: blood.NominalOrigin { a: 5u64, b: 7u64 }, ty: blood.TY_ZERO })
+    bake_direct_nominals(lean_tier_env([own, reached], [[.Some(1u32)], []]), 0u64)
+}
+
+test "a direct bake vouches only for plain, non-generic nominals its signature reaches" {
+    let origin = blood.NominalOrigin { a: 5u64, b: 7u64 }
+    assert bake_direct_lone(lean_tier_sig(2u64, blood.SigNode.Struct { origin, fields: [], ownership: .Affine }))
+    assert bake_direct_lone(lean_tier_sig(3u64, blood.SigNode.Enum { origin, variants: [], ownership: .Copy }))
+    // A linear, `@interior_mut`, union or `@lang` struct, a linear enum, a generic or any other
+    // row leaves the bake to the VM, which refuses or lays it out itself.
+    assert !bake_direct_lone(lean_tier_sig(4u64, blood.SigNode.Struct { origin, fields: [], ownership: .Linear }))
+    assert !bake_direct_lone(lean_tier_sig(4u64, blood.SigNode.Struct { origin, fields: [], ownership: .Affine, interior_mut: true }))
+    assert !bake_direct_lone(lean_tier_sig(4u64, blood.SigNode.Struct { origin, fields: [], ownership: .Copy, repr: .Union }))
+    assert !bake_direct_lone(lean_tier_sig(4u64, blood.SigNode.Struct { origin, fields: [], ownership: .Affine, lang: "tape" }))
+    assert !bake_direct_lone(lean_tier_sig(4u64, blood.SigNode.Enum { origin, variants: [], ownership: .Linear }))
+    assert !bake_direct_lone(lean_tier_sig(4u64, blood.SigNode.Bundle))
+    let generic = lean_tier_sig(5u64, blood.SigNode.Struct { origin, fields: [], ownership: .Affine })
+    generic.generics = [blood.SigGeneric { bounds: [] }]
+    assert !bake_direct_lone(move generic)
+}
+
+/// An initializer body `here` whose unit names `refs`, resolved to `ids`.
+priv fn bake_direct_body(here: blood.Hash, move refs: Vec<blood.UnitRef>, move ids: Vec<Option<blood.Hash>>) -> InstanceBody {
+    InstanceBody { id: here, unit: blood.Unit { hash: here, strings: [], types: [], refs, body: [], type_args: [] }, refs: ids, origin: .Plain, nominals: [] }
+}
+
+test "a direct bake reads only its own unit and reached layout slots resolved to their rows" {
+    // Row 0 is the const, row 1 a plain `Pair` struct its signature reaches through slot 0.
+    let origin = blood.NominalOrigin { a: 5u64, b: 7u64 }
+    let own = lean_tier_sig(1u64, blood.SigNode.Const { origin, ty: blood.TY_ZERO })
+    let pair_row = lean_tier_sig(2u64, blood.SigNode.Struct { origin, fields: [], ownership: .Affine })
+    let env = lean_tier_env([own, pair_row], [[.Some(1u32)], []])
+    let none = blood.Sigs.empty()
+    let here = blood.Hash { a: 9u64, b: 0u64, c: 0u64, d: 0u64 }
+    let pair = blood.DefSubject.id(env.lineages[1])
+    let reached: Vec<Option<u32>> = [.Some(1u32)]
+    let body_only: Vec<Option<u32>> = [.None]
+    let to_const: Vec<Option<u32>> = [.Some(0u32)]
+    let unreached: Vec<Option<u32>> = []
+    let refs: Vec<blood.UnitRef> = [blood.UnitRef.Here, blood.UnitRef.Slot { slot: blood.SlotPath { slots: [0u16] }, type_args: [], evidence: [] }]
+    let ids: Vec<Option<blood.Hash>> = [.Some(here), .Some(pair)]
+    let direct = bake_direct_body(here, refs.clone(), ids)
+    // `Here` names no row; the `Pair` slot names row 1.
+    assert bake_direct_refs(direct, env, reached) is .Some(rows) && rows.len() == 2 && rows[0] is .None && rows[1] is .Some(r) && r == 1u64
+    assert bake_direct_refs(direct, env, body_only) is .None && bake_direct_refs(direct, env, unreached) is .None && bake_direct_refs(direct, env, to_const) is .None
+    // The `Pair` slot must resolve to the reached row's own identity: an unresolved ref, the row's
+    // signature hash or a self ref resolved elsewhere leaves the bake to the VM.
+    let unresolved: Vec<Option<blood.Hash>> = [.Some(here), .None]
+    let sig_hash: Vec<Option<blood.Hash>> = [.Some(here), .Some(env.defs[1])]
+    let moved_here: Vec<Option<blood.Hash>> = [.Some(pair), .Some(pair)]
+    let short: Vec<Option<blood.Hash>> = [.Some(here)]
+    assert bake_direct_refs(bake_direct_body(here, refs.clone(), unresolved), env, reached) is .None
+    assert bake_direct_refs(bake_direct_body(here, refs.clone(), sig_hash), env, reached) is .None
+    assert bake_direct_refs(bake_direct_body(here, refs.clone(), moved_here), env, reached) is .None
+    assert bake_direct_refs(bake_direct_body(here, refs, short), env, reached) is .None
+    // A layout slot with evidence, a hop, a member or any other ref is refused outright.
+    let ids_one: Vec<Option<blood.Hash>> = [.Some(pair)]
+    let evidence: Vec<blood.UnitRef> = [blood.UnitRef.Slot { slot: blood.SlotPath { slots: [0u16] }, type_args: [], evidence: [0u32] }]
+    let hop: Vec<blood.UnitRef> = [blood.UnitRef.Slot { slot: blood.SlotPath { slots: [0u16, 0u16] }, type_args: [], evidence: [] }]
+    let member: Vec<blood.UnitRef> = [blood.UnitRef.Member { index: 0u32, type_args: [], evidence: [] }]
+    let closure: Vec<blood.UnitRef> = [blood.UnitRef.Closure { index: 0u32 }]
+    let cb_res: Vec<blood.UnitRef> = [blood.UnitRef.CallbackResult { fields: [0u32, 0u32] }]
+    assert bake_direct_refs(bake_direct_body(here, evidence, ids_one.clone()), env, reached) is .None
+    assert bake_direct_refs(bake_direct_body(here, hop, ids_one.clone()), env, reached) is .None
+    assert bake_direct_refs(bake_direct_body(here, member, ids_one.clone()), env, reached) is .None
+    assert bake_direct_refs(bake_direct_body(here, closure, ids_one.clone()), env, reached) is .None
+    assert bake_direct_refs(bake_direct_body(here, cb_res, ids_one), env, reached) is .None
+    // An unnamed const's unit names itself alone.
+    let self_refs: Vec<blood.UnitRef> = [blood.UnitRef.Here]
+    let self_ids: Vec<Option<blood.Hash>> = [.Some(here)]
+    assert bake_direct_refs(bake_direct_body(here, self_refs, self_ids), none, unreached) is .Some(own_rows) && own_rows.len() == 1 && own_rows[0] is .None
+    let no_refs: Vec<blood.UnitRef> = []
+    let no_ids: Vec<Option<blood.Hash>> = []
+    assert bake_direct_refs(bake_direct_body(here, no_refs, no_ids), none, unreached) is .Some(empty_rows) && empty_rows.len() == 0
+}
+
+/// A one-block initializer running `ops` and returning register `ret`. Register `i` has unit type
+/// `i` of `bake_direct_nominal_types`.
+priv fn bake_direct_fn(ops: Vec<compiler.BirOp>, ret: u32) -> compiler.BirFunction {
+    let insts: Vec<compiler.BirInst> = []
+    for op in ops { insts.push(compiler.BirInst { op: op.clone(), origin: Option.None, body_start: 0, body_len: 0 }) }
+    let regs: Vec<u32> = [0u32, 1u32, 2u32, 3u32, 4u32]
+    compiler.BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: ret, slots: [], reg_types: regs,
+        blocks: [compiler.BirBlock { id: 0, label: "entry", insts, term: compiler.BirTerminator.Return { value: ret, origin: Option.None }, loop_origin: Option.None }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+}
+
+/// The unit types of `bake_direct_fn`'s registers: `u64`, `S` (ref 1), `E` (ref 2), a struct named
+/// by `E`'s ref and an enum named by `S`'s ref.
+priv fn bake_direct_nominal_types() -> Vec<compiler.BirTypeNode> {
+    let types: Vec<compiler.BirTypeNode> = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 }, compiler.BirTypeNode.Struct { def: 1u32 },
+        compiler.BirTypeNode.Enum { def: 2u32 }, compiler.BirTypeNode.Struct { def: 2u32 }, compiler.BirTypeNode.Enum { def: 1u32 },
+    ]
+    types
+}
+
+/// Whether `bake_direct_val` builds a value for `ops` returning `ret`, over layout rows `ref_rows` of `env`.
+priv fn bake_direct_builds(ops: Vec<compiler.BirOp>, ret: u32, env: blood.Sigs, ref_rows: Vec<Option<u64>>) -> bool {
+    let heap = blood.eval.heap_new()
+    bake_direct_val(bake_direct_fn(ops, ret), env, ref_rows, bake_direct_nominal_types(), mut heap) is .Some(_)
+}
+
+test "a direct bake builds a struct or enum only as the layout row its ref names, into a register of that type" {
+    // Row 0 is the const, row 1 `struct S { x: u64 }`, row 2 `enum E { A, B { x: u64 } }`; unit ref 0 is
+    // `Here`, ref 1 the `S` slot and ref 2 the `E` slot.
+    let origin = blood.NominalOrigin { a: 5u64, b: 7u64 }
+    let x = blood.SigField { name: "x", ty: blood.TY_ZERO, has_default: false, private: false }
+    let variants: Vec<blood.SigVariant> = [blood.SigVariant { name: "A", fields: [] }, blood.SigVariant { name: "B", fields: [x.clone()] }]
+    let own = lean_tier_sig(1u64, blood.SigNode.Const { origin, ty: blood.TY_ZERO })
+    let s = lean_tier_sig(2u64, blood.SigNode.Struct { origin, fields: [x], ownership: .Copy })
+    let e = lean_tier_sig(3u64, blood.SigNode.Enum { origin, variants, ownership: .Copy })
+    let env = lean_tier_env([own, s, e], [[.Some(1u32), .Some(2u32)], [], []])
+    let ref_rows: Vec<Option<u64>> = [.None, .Some(1u64), .Some(2u64)]
+    let seven = compiler.BirOp.Const { dst: 0u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U64, bits: 7u64 } }
+    let make_s: Vec<compiler.BirOp> = [seven.clone(), compiler.BirOp.MakeStruct { dst: 1u32, struct_hash: 1u32, fields: [0u32] }]
+    let make_e: Vec<compiler.BirOp> = [seven.clone(), compiler.BirOp.MakeEnum { dst: 2u32, enum_hash: 2u32, variant_idx: 1u32, fields: [0u32] }]
+    assert bake_direct_builds(make_s.clone(), 1u32, env, ref_rows)
+    assert bake_direct_builds(make_e, 2u32, env, ref_rows)
+    // An unnamed const keeps no rows, so the same struct leaves the bake to the VM.
+    let no_rows: Vec<Option<u64>> = []
+    let lone: Vec<compiler.BirOp> = [seven.clone()]
+    assert bake_direct_builds(lone, 0u32, blood.Sigs.empty(), no_rows)
+    assert !bake_direct_builds(make_s, 1u32, blood.Sigs.empty(), no_rows)
+    // A struct of `E`'s ref, into a register typed `S` or typed as a struct of `E`'s ref.
+    let s_of_e: Vec<compiler.BirOp> = [seven.clone(), compiler.BirOp.MakeStruct { dst: 1u32, struct_hash: 2u32, fields: [0u32] }]
+    let struct_e: Vec<compiler.BirOp> = [seven.clone(), compiler.BirOp.MakeStruct { dst: 3u32, struct_hash: 2u32, fields: [0u32] }]
+    assert !bake_direct_builds(s_of_e, 1u32, env, ref_rows) && !bake_direct_builds(struct_e, 3u32, env, ref_rows)
+    // An enum of `S`'s ref, into a register typed `E` or typed as an enum of `S`'s ref.
+    let e_of_s: Vec<compiler.BirOp> = [compiler.BirOp.MakeEnum { dst: 2u32, enum_hash: 1u32, variant_idx: 0u32, fields: [] }]
+    let enum_s: Vec<compiler.BirOp> = [compiler.BirOp.MakeEnum { dst: 4u32, enum_hash: 1u32, variant_idx: 0u32, fields: [] }]
+    assert !bake_direct_builds(e_of_s, 2u32, env, ref_rows) && !bake_direct_builds(enum_s, 4u32, env, ref_rows)
+    // A wrong field count or an out-of-range variant refuses even when the result is never read.
+    let wide_s: Vec<compiler.BirOp> = [seven.clone(), compiler.BirOp.MakeStruct { dst: 1u32, struct_hash: 1u32, fields: [0u32, 0u32] }]
+    let short_s: Vec<compiler.BirOp> = [seven.clone(), compiler.BirOp.MakeStruct { dst: 1u32, struct_hash: 1u32, fields: [] }]
+    let no_variant: Vec<compiler.BirOp> = [seven.clone(), compiler.BirOp.MakeEnum { dst: 2u32, enum_hash: 2u32, variant_idx: 2u32, fields: [] }]
+    let short_b: Vec<compiler.BirOp> = [seven.clone(), compiler.BirOp.MakeEnum { dst: 2u32, enum_hash: 2u32, variant_idx: 1u32, fields: [] }]
+    assert !bake_direct_builds(wide_s, 0u32, env, ref_rows) && !bake_direct_builds(short_s, 0u32, env, ref_rows)
+    assert !bake_direct_builds(no_variant, 0u32, env, ref_rows) && !bake_direct_builds(short_b, 0u32, env, ref_rows)
+    // A ref with no row, `Here` included, builds no struct.
+    let here_s: Vec<compiler.BirOp> = [compiler.BirOp.MakeStruct { dst: 1u32, struct_hash: 0u32, fields: [] }]
+    assert !bake_direct_builds(here_s, 1u32, env, ref_rows)
+}
+
+/// Checks `bake_cone_needs` from inside a bake: a second pass over the same cone answers from the
+/// kept per-unit needs, a unit's types raise their needs, and a kept answer, `Some` or `None`, is
+/// honored without decoding the unit again.
+@derive(Copy)
+struct ConeNeedsStage { id: blood_core.DefId }
+
+impl blood_core.Stage<WaveRecorder> for ConeNeedsStage {
+    fn produce(stage: Self, mut ctx: WaveRecorder, product: blood_core.Product) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+        if product == member_product(stage.id, .Bake) {
+            let target = close_target(mut ctx)?
+            let cone = try { bake_walk(mut ctx, stage.id, target)? } catch {
+                blood_core.ReadFault.Need(p) => fail blood_core.ReadFault.Need(p)
+                blood_core.ReadFault.Unavailable => fail blood_core.ReadFault.Unavailable
+                blood_core.ReadFault.Inconsistent => fail blood_core.ReadFault.Inconsistent
+                InstLimit.Budget | InstLimit.ProviderCycle => {
+                    fail blood_core.ReadFault.Inconsistent
+                }
+            }
+            assert cone.units.len() > 0
+            let kept = Map.new<blood.Hash, Option<u64>>()
+            let .Some(first) = bake_cone_needs(cone, mut kept) else { fail blood_core.ReadFault.Inconsistent }
+            assert kept.len() > 0 && kept.len() <= cone.units.len()
+            for u in cone.units { assert kept.lookup(u.id) is .Some(.Some(_)) }
+            let .Some(again) = bake_cone_needs(cone, mut kept) else { fail blood_core.ReadFault.Inconsistent }
+            let fresh = Map.new<blood.Hash, Option<u64>>()
+            let .Some(cold) = bake_cone_needs(cone, mut fresh) else { fail blood_core.ReadFault.Inconsistent }
+            assert again == first && cold == first
+            // A type alone raises its need: unit 0 typed `str` asks the string glue the cone lacked.
+            assert (first & blood.link.rt_need_bit(blood.link.RtNeed.StrGlue)) == 0u64
+            cone.units[0].unit.types.push(compiler.BirTypeNode.Str)
+            let typed = Map.new<blood.Hash, Option<u64>>()
+            let .Some(with_str) = bake_cone_needs(cone, mut typed) else { fail blood_core.ReadFault.Inconsistent }
+            assert with_str == (first | blood.link.rt_str_flush_bits())
+            // A kept need answers without decoding: with unit 0's body emptied, a cold walk refuses,
+            // and the kept walk answers exactly the kept need, widened by a bit no unit raises.
+            cone.units[0].unit.body = []
+            let corrupt = Map.new<blood.Hash, Option<u64>>()
+            assert bake_cone_needs(cone, mut corrupt) is .None
+            let cell = blood.link.rt_need_bit(blood.link.RtNeed.CellGlue)
+            assert (with_str & cell) == 0u64
+            let .Some(.Some(own0)) = kept.lookup(cone.units[0].id) else { fail blood_core.ReadFault.Inconsistent }
+            kept.insert(cone.units[0].id, Option<u64>.Some { value: own0 | cell })
+            let .Some(hit) = bake_cone_needs(cone, mut kept) else { fail blood_core.ReadFault.Inconsistent }
+            assert hit == (first | cell)
+            kept.insert(cone.units[0].id, Option<u64>.None)
+            assert bake_cone_needs(cone, mut kept) is .None
+        }
+        blood_core.Stage.produce(QueryStage<WaveRecorder> {}, mut ctx, product)?
+    }
+}
+
+test "a cone's needs decode each unit once and answer the same from the kept per-unit needs" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let a = blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }
+            let src = "const A: u64 = helper() + 1\nfn helper() -> u64 { 41 }\n"
+            let ev = run_query(real_owner(src)?, ConeNeedsStage { id: a }, image_request(a, .Bake), .WhenClean)?
+            assert ev.result.issues.len() == 0
+            let bits: u64 = 0
+            for entry in ev.result.answers {
+                if entry.product == member_product(a, .Bake) { bits = dep_bake_bits(entry.outputs[0].answer)? }
+            }
+            assert bits == 42
+        }
+    }
+}
+
+test "a narrowed bake runtime keeps only the roots its needs name, in table order" {
+    let fake = blood_core.DefId { hi: 1, lo: 2 }
+    let whole = direct_bake_runtime(fake)
+    assert bake_runtime_whole(bake_runtime_names(whole))
+    let strs = bake_runtime_for(whole, blood.link.rt_str_flush_bits())
+    assert [r.name.clone() for r in strs] == ["std.rt.buf_flush", "std.rt.str_free_val", "std.rt.str_clone_val"]
+    assert bake_runtime_for(whole, 0u64).len() == 0
+    let short = bake_runtime_for(whole, ~blood.link.rt_need_bit(blood.link.RtNeed.Args))
+    assert short.len() + 1 == whole.len() && (bake_runtime_names(short) is .Some(_)) && !bake_runtime_whole(bake_runtime_names(short))
+    let twice = bake_runtime_for(whole, std.u64.MAX)
+    twice.push(RuntimeRoot { name: "std.rt.buf_flush", id: fake })
+    assert (bake_runtime_names(twice) is .None) && !bake_runtime_whole(bake_runtime_names(twice))
+    assert bake_bir_type_bits([compiler.BirTypeNode.Str]) == blood.link.rt_str_flush_bits()
+    assert bake_bir_type_bits([compiler.BirTypeNode.Bool, compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 }]) == 0u64
+}
+
+test "bake_bir_type_bits gives Enum the conservative buf_flush override and keeps Buf, Fn and RuntimeCell exact" {
+    assert blood.link.rt_linked_type_bits(compiler.BirTypeNode.Enum { def: 0u32 }) == 0u64
+    assert bake_bir_type_bits([compiler.BirTypeNode.Enum { def: 0u32 }]) == blood.link.rt_buf_flush_bits()
+    assert bake_bir_type_bits([compiler.BirTypeNode.Buf { elem: 0u32 }]) == blood.link.rt_buf_flush_bits()
+    assert bake_bir_type_bits([compiler.BirTypeNode.Fn { params: [], ret: 0u32 }]) == blood.link.rt_buf_flush_bits()
+    let bufglue = blood.link.rt_need_bit(blood.link.RtNeed.BufGlue)
+    let cellglue = blood.link.rt_need_bit(blood.link.RtNeed.CellGlue)
+    assert bake_bir_type_bits([compiler.BirTypeNode.RuntimeCell { kind: compiler.RuntimeCellKind.Shared, elem: 0u32 }]) == 0u64
+    assert bake_bir_type_bits([compiler.BirTypeNode.RuntimeCell { kind: compiler.RuntimeCellKind.Channel, elem: 0u32 }]) == bufglue
+    assert bake_bir_type_bits([compiler.BirTypeNode.RuntimeCell { kind: compiler.RuntimeCellKind.Sink, elem: 0u32 }]) == bufglue
+    assert bake_bir_type_bits([compiler.BirTypeNode.RuntimeCell { kind: compiler.RuntimeCellKind.SlabArena, elem: 0u32 }]) == cellglue
+}
+
+test "one validated runtime-name set per bake attempt holds each root once and refuses a malformed table" {
+    let fake = blood_core.DefId { hi: 1, lo: 2 }
+    let whole = direct_bake_runtime(fake)
+    let names = bake_runtime_names(whole) ?? fail NotFound {}
+    assert names.len() == whole.len()
+    for r in whole { assert names.contains(r.name) }
+    let none: Vec<RuntimeRoot> = []
+    assert (bake_runtime_names(none) is .None) && !bake_runtime_whole(bake_runtime_names(none))
+    let unknown: Vec<RuntimeRoot> = [RuntimeRoot { name: "std.rt.not_a_helper", id: fake }]
+    assert (bake_runtime_names(unknown) is .None) && !bake_runtime_whole(bake_runtime_names(unknown))
+    assert bake_runtime_kind(bake_runtime_names(whole)) is .Whole
+    let partial = bake_runtime_for(whole, ~blood.link.rt_str_flush_bits())
+    assert bake_runtime_kind(bake_runtime_names(partial)) is .Partial
+    assert bake_runtime_kind(bake_runtime_names(unknown)) is .Invalid
+}
+
+test "bake_vm omits implicit runtime roots when whole and falls back for partial, site_here and now_ns" {
+    // (is_std, body, is_whole, want_ready, want_hit): whole-catalog string consts skip `fake` and
+    // match `FullBakeStage`; a partial catalog missing string glue, `site_here` (function-index
+    // token), and `now_ns` (`rt_args` clock rewrite) fall back to `fake` and match `FullBakeStage`.
+    let str_fn = "pub fn fake() -> u64 { 0 }\nfn helper() -> str { \"hello\" }\n"
+    let site_src = "pub fn dbg(move x: u64, site: u64) -> u64 { let _ = x; site }\npub fn dbg_site() -> u64 = @intrinsic(\"site_here\");\npub const C: u64 = dbg(7u64, dbg_site());\npub fn fake() -> u64 { 0 }\n"
+    let now_src = "priv fn raw_now() -> u64 = @intrinsic(\"now_ns\");\nfn wrap_now() -> u64 { raw_now() }\npub const C: u64 = wrap_now();\npub fn fake() -> u64 { 0 }\n"
+    let cases: Vec<(bool, str, bool, bool, bool)> = [
+        (false, "const C: str = helper()\n$str_fn", true, true, false),
+        (false, "const C: (str, u64) = (helper(), 7)\n$str_fn", true, true, false),
+        (false, "const C: str = helper()\n$str_fn", false, false, true),
+        (true, site_src, true, true, true),
+        (true, now_src, true, true, true),
+    ]
+    for (is_std, body, is_whole, want_ready, want_hit) in cases {
+        let pkg: BakeProbePkg = if is_std { .Std } else { .App }
+        let rt_mode: BakeProbeRuntime = if is_whole { .Whole } else { .PartialNoStr }
+        let got = run_bake_probe(pkg, body, rt_mode, .Shipped)?
+        let full = run_bake_probe(pkg, body, rt_mode, .Full)?
+        assert got.ready == want_ready && full.ready == want_ready
+        assert got.hit_fake == want_hit
+        assert got.answer == full.answer
+    }
+}
+
+test "a specialized child request is packed once: its memo and parameter bytes match a fresh encoding" {
+    let owner = blood_core.DefId { hi: 7u64, lo: 1u64 }
+    let callee = blood_core.DefId { hi: 7u64, lo: 2u64 }
+    // An op makes the key a specialization, so the child carries a request parameter.
+    let key = blood.link.key_blank(blood.DefSubject.Definition { hi: callee.hi, lo: callee.lo }, Option<u32>.Some { value: 0u32 })
+    let call = blood.link.QueuedCallee { key: key.clone(), id: blood.link.inst_hash_canonical(key) }
+    let lifted: Vec<InstCallbackEntry> = []
+    let parameters: Vec<(blood_core.InputKey, Vec<u8>)> = []
+    let made = child_instance(owner, blood.Hash { a: 1u64, b: 0u64, c: 0u64, d: 0u64 }, 0u8, lifted, call, mut parameters)?
+    let req = InstRequest { key: key.clone() }
+    let fresh = blood_core.packed(req)
+    // The digest before packing once: the same domain over a second, independent encoding.
+    let prior = blood_core.digest(INSTANCE_DOMAIN, fresh.view_of())
+    let .Some(memo) = made.key.specialization else { fail NotFound {} }
+    assert made.id == call.id && made.key.id == callee && memo == prior && inst_memo_of(fresh.view_of()) == prior
+    assert parameters.len() == 1 && parameters[0].1 == fresh && parameters[0].0 == inst_key(.Member(callee), prior)
+    assert inst_memo_of(parameters[0].1.view_of()) == prior
+}
+
+/// Checks `bake_deps` on a cone that reads no other const, from inside its bake: the early return
+/// leaves the walked cone exactly as it was.
+@derive(Copy)
+struct NoDepBakeStage { id: blood_core.DefId }
+
+impl blood_core.Stage<WaveRecorder> for NoDepBakeStage {
+    fn produce(stage: Self, mut ctx: WaveRecorder, product: blood_core.Product) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+        if product == member_product(stage.id, .Bake) {
+            let target = close_target(mut ctx)?
+            let cone = try { close_walk_baking(mut ctx, stage.id, target)? } catch {
+                blood_core.ReadFault.Need(p) => fail blood_core.ReadFault.Need(p)
+                blood_core.ReadFault.Unavailable => fail blood_core.ReadFault.Unavailable
+                blood_core.ReadFault.Inconsistent => fail blood_core.ReadFault.Inconsistent
+                InstLimit.Budget | InstLimit.ProviderCycle => {
+                    fail blood_core.ReadFault.Inconsistent
+                }
+            }
+            assert !cone.cyclic && cone.bakes.len() == 0
+            let units: Vec<blood.Hash> = [u.id for u in cone.units]
+            let constants = cone.constants.len()
+            bake_deps(mut ctx, mut cone)?
+            assert cone.bakes.len() == 0 && cone.constants.len() == constants
+            let after: Vec<blood.Hash> = [u.id for u in cone.units]
+            assert after == units
+        }
+        blood_core.Stage.produce(QueryStage<WaveRecorder> {}, mut ctx, product)?
+    }
+}
+
+test "a bake whose cone reads no other const leaves bake_deps with the cone unchanged" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let a = blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }
+            let src = "const A: u64 = helper() + 1\nfn helper() -> u64 { 41 }\n"
+            let ev = run_query(real_owner(src)?, NoDepBakeStage { id: a }, image_request(a, .Bake), .WhenClean)?
+            assert ev.result.issues.len() == 0
+            let bits: u64 = 0
+            for entry in ev.result.answers {
+                if entry.product == member_product(a, .Bake) { bits = dep_bake_bits(entry.outputs[0].answer)? }
+            }
+            assert bits == 42
+        }
+    }
+}
+
+/// A signature row with no generics or types around `node`.
+priv fn lean_tier_sig(seed: u64, move node: blood.SigNode) -> blood.Sig {
+    blood.Sig { hash: blood.Hash { a: seed, b: 0u64, c: 0u64, d: 0u64 }, generics: [], types: blood.Types { nodes: [] }, node }
+}
+
+/// A row table over `sigs`, one definition per row.
+priv fn lean_tier_env(move sigs: Vec<blood.Sig>, move edges: Vec<Vec<Option<u32>>>) -> blood.Sigs {
+    let n = sigs.len()
+    blood.Sigs {
+        lineages: [blood.DefSubject.Definition { hi: 7u64, lo: i } for i: u64 in 0..n]
+        slot: []
+        defs: [blood.Hash { a: 7u64, b: i, c: 0u64, d: 0u64 } for i: u64 in 0..n]
+        sigs: move sigs, edges: move edges
+    }
+}
+
+test "a lean table settles a tier only when its walk reaches every needed service, and then answers as the complete table" {
+    let needs_fn = lean_tier_sig(1u64, blood.SigNode.Fn {
+        params: [], ret: blood.TY_ZERO, needs: [blood.SlotPath { slots: [0u16] }], fails: []
+        has_requires: false, intrinsic: .None, inline: false, budget: .None, from: []
+    })
+    let svc = lean_tier_sig(2u64, blood.SigNode.Service { origin: blood.NominalOrigin { a: 1u64, b: 2u64 }, ops: [], foreign: false })
+    let hop = lean_tier_sig(3u64, blood.SigNode.Bundle)
+    // The complete table appends a hop after the rows the lean table already holds.
+    let lean = lean_tier_env([needs_fn.clone(), svc.clone()], [[.Some(1u32)], []])
+    let complete = lean_tier_env([needs_fn.clone(), svc, hop], [[.Some(1u32)], [], []])
+    assert inst_row_tier_settled(lean, 0u64)
+    assert inst_row_tier(lean, 0u64) == inst_row_tier(complete, 0u64) && inst_row_tier(complete, 0u64) == TestTier.Pure
+    // Without the service row the walk stops short and reads host-effectful: not settled.
+    let short = lean_tier_env([needs_fn], [[.None]])
+    assert !inst_row_tier_settled(short, 0u64) && inst_row_tier(short, 0u64) == TestTier.HostEffectful
+    // A signature that decides its own tier walks nothing, so any table settles it.
+    let ffi = lean_tier_sig(4u64, blood.SigNode.Service { origin: blood.NominalOrigin { a: 1u64, b: 2u64 }, ops: [], foreign: true })
+    assert inst_row_tier_settled(lean_tier_env([ffi.clone()], [[]]), 0u64)
+    assert !inst_row_tier_settled(lean_tier_env([], []), 0u64)
+    // Synthetic SigNode.Impl.op_needs still governs inst_row_tier until op_needs is retired.
+    let p0 = blood.SlotPath { slots: [0u16] }
+    let p1 = blood.SlotPath { slots: [1u16] }
+    let pure_svc = lean_tier_sig(5u64, blood.SigNode.Service { origin: blood.NominalOrigin { a: 1u64, b: 2u64 }, ops: [], foreign: false })
+    let impl_empty = lean_tier_sig(6u64, blood.SigNode.Impl { target: p0.clone(), args: [], self_ty: blood.TY_ZERO, ops: [0u32], op_needs: [] })
+    let impl_one = lean_tier_sig(7u64, blood.SigNode.Impl { target: p0.clone(), args: [], self_ty: blood.TY_ZERO, ops: [0u32], op_needs: [blood.SigOpNeeds { needs: [p0.clone()] }] })
+    let impl_two = lean_tier_sig(8u64, blood.SigNode.Impl { target: p0.clone(), args: [], self_ty: blood.TY_ZERO, ops: [0u32, 1u32], op_needs: [blood.SigOpNeeds { needs: [p0] }, blood.SigOpNeeds { needs: [p1] }] })
+    assert inst_row_tier_settled(lean_tier_env([impl_empty], [[]]), 0u64)
+    assert inst_row_tier(lean_tier_env([impl_one.clone(), pure_svc.clone()], [[.Some(1u32)], []]), 0u64) == TestTier.Pure
+    assert inst_row_tier_settled(lean_tier_env([impl_one.clone(), pure_svc.clone()], [[.Some(1u32)], []]), 0u64)
+    assert inst_row_tier(lean_tier_env([impl_one.clone(), ffi.clone()], [[.Some(1u32)], []]), 0u64) == TestTier.HostEffectful
+    assert inst_row_tier_settled(lean_tier_env([impl_one.clone(), ffi.clone()], [[.Some(1u32)], []]), 0u64)
+    assert !inst_row_tier_settled(lean_tier_env([impl_one], [[.None]]), 0u64)
+    assert inst_row_tier(lean_tier_env([impl_two, pure_svc, ffi], [[.Some(1u32), .Some(2u32)], [], []]), 0u64) == TestTier.HostEffectful
+}
+
+/// Splice `svc_label` into op 0's `services` on `impl_label`'s `EditOp.CreateDef` below resolve,
+/// keeping `t_trait_need_*` and `Val_for_NeedTag` coverage alive until `op_needs` is retired.
+priv fn patch_impl_need_edit(mut edits: Vec<blood_core.EditOp>, impl_label: str, svc_label: str) fails { std.NotFound, blood_core.ReadFault, QueryFault, blood.drive_core.Corrupt, blood.Unsupported } {
+    let svc_draft = for e in edits {
+        if e is .CreateDef { birth: .Fresh(d), name, .. } && blood.ingest.vis_label(display_name(name)) == svc_label { break d }
+    } else { fail std.NotFound {} }
+    let idx = for i in 0..edits.len() {
+        if edits[i] is .CreateDef { name, .. } && blood.ingest.vis_label(display_name(name)) == impl_label { break i }
+    } else { fail std.NotFound {} }
+    let .CreateDef { birth, name, body } = edits[idx].clone() else { fail std.NotFound {} }
+    let bytes = body.form.view_of()
+    let (end, buckets) = blood.store_v2.form_buckets(bytes) ?? fail std.NotFound {}
+    let size = std.bytes.load_u32_le(bytes, end - 4).to_u64()
+    let cut = end - 4 - size
+    let vis: Visibility = if (bytes[0] & FORM_FLAG_PRIVATE) != 0 { .Private } else { .Public }
+    let batch: FormBatch = if (bytes[0] & FORM_FLAG_TEST_BATCH) != 0 { .Test } else { .Ordinary }
+    let trust = decode_answer<blood.PackageTrust>([bytes[0] & FORM_REALM_MASK])?
+    let form = blood.ingest.slot_form_decode_view(bytes[1..cut]) ?? fail std.NotFound {}
+    let sidecar = decode_answer<FormSidecar>(bytes[cut..end - 4])?
+    let sf_idx = std.u64.MAX
+    let next: u64 = 0
+    let targets: Vec<blood.ingest.Target> = []
+    let orig_targets: Vec<DraftSlot> = []
+    for j in 0..sidecar.kinds.len() {
+        targets.push(.Follow { lineage: as_lineage(blood_core.DefId { hi: 1u64, lo: j + 1u64 }) })
+        match sidecar.kinds[j] {
+            .Follow => {
+                if next >= body.slots.len() { fail std.NotFound {} }
+                let dt = body.slots[next]
+                if dt is .Local(did) && did == svc_draft { sf_idx = j }
+                orig_targets.push(.Follow(dt))
+                next += 1
+            }
+            .Pinned(h) => orig_targets.push(.Pinned(h))
+        }
+    }
+    if sf_idx == std.u64.MAX { fail std.NotFound {} }
+    let draft = blood.ingest.hydrate_slot_draft(move form, targets)?
+    let d = draft.def
+    let dummy_ref = for k in 0..d.refs.len() {
+        if d.refs[k] is blood.DefRef.External { slot } && slot.to_u64() == sf_idx { break std.meta.Def { id: k } }
+    } else { fail std.NotFound {} }
+    let sl = d.slots[sf_idx]
+    sl.iface = true
+    d.slots[sf_idx] = sl
+    let blood.DefKind.Impl { type_params, target, args, self_type, ops, derive_site } = d.kind else { fail std.NotFound {} }
+    let new_ops = ops.clone()
+    let op0 = new_ops[0].clone()
+    op0.func.services.push(dummy_ref)
+    new_ops[0] = op0
+    d.kind = blood.DefKind.Impl { type_params: type_params.clone(), target, args: args.clone(), self_type, ops: new_ops, derive_site: derive_site.clone() }
+    let sealed = blood.ingest.seal_bound_draft(blood.Draft { def: d, open: draft.open, dots: draft.dots })?
+    let new_slots: Vec<blood_core.DraftTarget> = []
+    let new_kinds: Vec<SlotKind> = []
+    for t in sealed.targets {
+        let .Follow { lineage } = t else { fail std.NotFound {} }
+        let orig_j = as_id(lineage).lo - 1u64
+        match orig_targets[orig_j] {
+            .Follow(dt) => { new_slots.push(dt); new_kinds.push(.Follow) }
+            .Pinned(h) => new_kinds.push(.Pinned(h))
+        }
+    }
+    sidecar.kinds = new_kinds
+    let payload = encode_form(vis, trust, batch, sealed.slot_form, sidecar)?
+    let new_form = try { blood.store_v2.indexed_form(move payload, move buckets)? }
+        catch { conflict => fail QueryFault.Conflict(conflict) }
+    edits[idx] = .CreateDef { birth, name, body: blood_core.DefDraft { form: new_form, slots: new_slots } }
+}
+
+test "stage_inst: pure and sandboxed service layers stay cacheable while host, atomic, and foreign stay HostEffectful" {
+    assert inst_bir_op_nondet(compiler.BirOp.MonotonicNs { dst: 0 })
+    assert inst_bir_op_nondet(compiler.BirOp.RtStateGet { dst: 0, slot: 1 })
+    assert inst_bir_op_nondet(compiler.BirOp.CurrentTid { dst: 0 })
+    assert !inst_bir_op_nondet(compiler.BirOp.Copy { dst: 0, src: 1 })
+    assert !inst_bir_op_nondet(compiler.BirOp.Call { dst: 0, callee: 0, args: [] })
+    assert !inst_bir_op_nondet(compiler.BirOp.TestCheck { site: 0, ok: 1 })
+    assert inst_bir_op_nondet(compiler.BirOp.BufPushWithinCap { dst: 0u32, enum_hash: 0u32, place: compiler.BirPlace { root: 0u32, projections: [] }, elem: 1u32 })
+    assert !blood.intrinsics.row_at(blood.intrinsics.IntrinsicId.BufPushWithinCap).deterministic
+    assert blood.link.rt_op_reads_host(compiler.BirOp.BufPushWithinCap { dst: 0u32, enum_hash: 0u32, place: compiler.BirPlace { root: 0u32, projections: [] }, elem: 1u32 })
+    // Matches existing `ROW_RT_ALLOC.deterministic == true` in `compiler/ir/intrinsics.blood`.
+    assert !inst_bir_op_nondet(compiler.BirOp.RtAlloc { dst: 0, size: 1 })
+
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache-tier")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store-tier", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let owner = blood.store_v2.recover_tip("/store-tier")?
+            let all_caps = blood.Cap.Unsafe.bit() | blood.Cap.Clock.bit() | blood.Cap.Env.bit() | blood.Cap.Fs.bit() | blood.Cap.Ffi.bit()
+            let meta = blood.PkgMeta {
+                id: blood.PackageId.of_root("std")
+                trust: .Std
+                allow_ffi: true
+                is_root: true
+                is_external: false
+                caps: all_caps
+                test_caps: all_caps
+                root: "std"
+                entry: ""
+            }
+            let names = Map.new<blood.PackageId, str>()
+            names.insert(meta.id, "std")
+            let asserts_src = "namespace std;\npub service std.r#test.Asserts { fn check(site: u64, ok: bool); }\npub layer std.r#test.RecordAsserts: std.r#test.Asserts { fn check(site: u64, ok: bool) = @intrinsic(\"test_check\"); }\n"
+            let src = "namespace std.sys;\npub service Clock { fn now() -> u64; }\npub layer std.sys.Clock.Live: Clock { fn now() -> u64 = @intrinsic(\"monotonic_ns\"); }\npub service Env { fn tag() -> u64; }\npub service Fs { fn exists() -> u64; fn poke() -> u64; }\npub extern service HostExt { fn c_ping() -> u64 = \"c_ping\"; }\npub layer SystemEnv: Env { fn tag() -> u64 { provide { HostExt } { HostExt.c_ping() } } }\npub layer SystemFs: Fs { @inline fn exists() -> u64 { 1u64 } fn poke() -> u64 { provide { HostExt } { HostExt.c_ping() } } }\n@interior_mut\npub struct UnusedCell { v: u64 }\npub service Dummy { fn get() -> i64; }\npub layer DummyL: Dummy { fn get() -> i64 { 1i64 } }\npub layer ConstDummy(n: i64): Dummy { fn get() -> i64 { n } }\npub layer FakeClock: Clock { fn now() -> u64 { 42u64 } }\npub layer BadDummy: Dummy { fn get() -> i64 { if now_counter() == 0u64 { 0i64 } else { 1i64 } } }\npub layer CopyBadDummy(n: i64): Dummy { fn get() -> i64 { if now_counter() == 0u64 { n } else { 1i64 } } }\npub layer UnusedCellDummy: Dummy { let c: UnusedCell = UnusedCell { v: 0u64 }; fn get() -> i64 { 1i64 } }\npub service DefSvc { fn get() -> i64 { 1i64 } }\npub layer InheritDummy: DefSvc {}\npub layer InheritCellDummy: DefSvc { let c: UnusedCell = UnusedCell { v: 0u64 }; }\npub service BadDefSvc { fn get() -> i64 { if now_counter() == 0u64 { 0i64 } else { 1i64 } } }\npub layer InheritBadDummy: BadDefSvc {}\npub layer RelayPlain: Dummy needs { Dummy } { let extra: u64 = 9u64; .. }\npub layer RelayCell: Dummy needs { Dummy } { let c: UnusedCell = UnusedCell { v: 0u64 }; .. }\npub layer RelayClockPlain: Clock needs { Clock } { let extra: u64 = 9u64; .. }\npub service Around { fn apply(body: || -> u64) -> u64; }\npub layer AroundPlain: Around { let inc: u64 = 1u64; @inline fn apply(body: || -> u64) -> u64 { body() + inc } }\npub layer AroundCell: Around { let c: UnusedCell = UnusedCell { v: 0u64 }; @inline fn apply(body: || -> u64) -> u64 { body() + 1u64 } }\npub layer RelayAroundPlain: Around needs { Around } { let extra: u64 = 9u64; .. }\npub layer RelayAroundCell: Around needs { Around } { let c: UnusedCell = UnusedCell { v: 0u64 }; .. }\npub trait Val { fn val(x: Self) -> i64; }\npub struct PureTag {}\nimpl Val for PureTag { fn val(x: Self) -> i64 { let _ = x; 1i64 } }\npub struct DummyTag {}\nimpl Val for DummyTag { fn val(x: Self) -> i64 { let _ = x; provide { DummyL } { Dummy.get() } } }\npub struct BadTag {}\nimpl Val for BadTag { fn val(x: Self) -> i64 { let _ = x; if now_counter() == 0u64 { 0i64 } else { 1i64 } } }\npub struct NeedTag {}\nimpl Val for NeedTag { fn val(x: Self) -> i64 { let _ = x; Dummy.get() } }\npub layer HostDummy: Dummy { fn get() -> i64 { if (provide { SystemEnv } { Env.tag() }) == 0u64 { 0i64 } else { 1i64 } } }\npub layer ExtDummy: Dummy { fn get() -> i64 { if (provide { HostExt } { HostExt.c_ping() }) == 0u64 { 0i64 } else { 1i64 } } }\npub layer StateDummy: Dummy { fn get() -> i64 { if rget(0u8) == 0u64 { 0i64 } else { 1i64 } } }\npriv fn now_counter() -> u64 = @intrinsic(\"now_ns\");\npriv fn rget(slot: u8) -> u64 = @intrinsic(\"rt_state_get\");\npriv fn perf_allocs() -> u64 = @intrinsic(\"heap_allocs\");\nfn read_dummy() -> i64 needs { Dummy } { Dummy.get() }\nfn read_dummy_outer() -> i64 needs { Dummy } { read_dummy() }\nfn read_dummy_mid() -> i64 { provide { DummyL } { read_dummy() } }\nfn read_clock() -> u64 needs { Clock } { Clock.now() }\nfn read_val<T: Val>(x: T) -> i64 { Val.val(x) }\nfn wrap_copy_bad() -> i64 { provide { CopyBadDummy(7i64) } { Dummy.get() } }\nfn wrap_state_bad() -> i64 { provide { StateDummy } { Dummy.get() } }\nfn call_dummy_direct() -> i64 { provide { DummyL } { Dummy.get() } }\nfn call_inherit_dummy() -> i64 { provide { InheritDummy } { DefSvc.get() } }\nfn call_inherit_bad() -> i64 { provide { InheritBadDummy } { BadDefSvc.get() } }\nfn call_relay_plain() -> i64 { provide { DummyL } { provide { RelayPlain } { Dummy.get() } } }\nfn call_relay_cell() -> i64 { provide { DummyL } { provide { RelayCell } { Dummy.get() } } }\nfn call_splice_plain() -> u64 { provide { AroundPlain } { Around.apply(|| -> u64 { 2u64 }) } }\nfn call_splice_cell() -> u64 { provide { AroundCell } { Around.apply(|| -> u64 { 2u64 }) } }\nfn call_pure_trait() -> i64 { Val.val(PureTag {}) }\nfn call_dummy_trait() -> i64 { Val.val(DummyTag {}) }\nfn call_bad_trait() -> i64 { Val.val(BadTag {}) }\ntest \"t_dummy_inline\" { provide { DummyL } { let _ = Dummy.get(); () } }\ntest \"t_dummy_direct\" { let _ = call_dummy_direct(); () }\ntest \"t_inherit_dummy\" { let _ = call_inherit_dummy(); () }\ntest \"t_inherit_bad\" { let _ = call_inherit_bad(); () }\ntest \"t_relay_plain\" { let _ = call_relay_plain(); () }\ntest \"t_relay_plain_helper\" { provide { DummyL } { provide { RelayPlain } { let _ = read_dummy(); () } } }\ntest \"t_relay_plain_clock\" { provide { FakeClock } { provide { DummyL } { provide { RelayPlain } { let _ = Dummy.get(); let _ = Clock.now(); () } } } }\ntest \"t_relay_clock_plain\" { provide { FakeClock } { provide { RelayClockPlain } { let _ = Clock.now(); () } } }\ntest \"t_relay_cell\" { let _ = call_relay_cell(); () }\ntest \"t_relay_cell_helper\" { provide { DummyL } { provide { RelayCell } { let _ = read_dummy(); () } } }\ntest \"t_splice_plain\" { let _ = call_splice_plain(); () }\ntest \"t_splice_plain_clock\" { provide { FakeClock } { provide { AroundPlain } { let _ = Around.apply(|| -> u64 { Clock.now() }); () } } }\ntest \"t_splice_cell\" { let _ = call_splice_cell(); () }\ntest \"t_splice_relay_plain\" { provide { AroundPlain } { provide { RelayAroundPlain } { let _ = Around.apply(|| -> u64 { 2u64 }); () } } }\ntest \"t_splice_relay_outer_cell\" { provide { AroundPlain } { provide { RelayAroundCell } { let _ = Around.apply(|| -> u64 { 2u64 }); () } } }\ntest \"t_splice_relay_inner_cell\" { provide { AroundCell } { provide { RelayAroundPlain } { let _ = Around.apply(|| -> u64 { 2u64 }); () } } }\ntest \"t_trait_pure\" { let _ = call_pure_trait(); () }\ntest \"t_trait_dummy\" { let _ = call_dummy_trait(); () }\ntest \"t_trait_bad\" { let _ = call_bad_trait(); () }\ntest \"t_trait_gen_pure\" { let _ = read_val(PureTag {}); () }\ntest \"t_trait_gen_bad\" { let _ = read_val(BadTag {}); () }\ntest \"t_trait_need_dummy\" { provide { DummyL } { let _ = Val.val(NeedTag {}); () } }\ntest \"t_trait_need_bad\" { provide { BadDummy } { let _ = Val.val(NeedTag {}); () } }\ntest \"t_dummy_helper\" { provide { DummyL } { let _ = read_dummy(); () } }\ntest \"t_dummy_2deep\" { provide { DummyL } { let _ = read_dummy_outer(); () } }\ntest \"t_dummy_mid\" { let _ = read_dummy_mid(); () }\ntest \"t_dummy_state\" { provide { ConstDummy(7i64) } { let _ = Dummy.get(); () } }\ntest \"t_dummy_assert\" { provide { DummyL } { assert read_dummy() == 1i64 } }\ntest \"t_fake_clock_direct\" { provide { FakeClock } { let _ = Clock.now(); () } }\ntest \"t_fake_clock_helper\" { provide { FakeClock } { let _ = read_clock(); () } }\ntest \"t_fake_clock_assert\" { provide { FakeClock } { assert read_clock() == 42u64 } }\ntest \"t_sys_clock_direct\" { provide { std.sys.Clock.Live } { let _ = Clock.now(); () } }\ntest \"t_sys_clock_helper\" { provide { std.sys.Clock.Live } { let _ = read_clock(); () } }\ntest \"t_sys_env_direct\" { provide { SystemEnv } { let _ = Env.tag(); () } }\ntest \"t_sys_fs_inline\" { provide { SystemFs } { let _ = Fs.exists(); () } }\ntest \"t_bad_dummy_direct\" { provide { BadDummy } { let _ = Dummy.get(); () } }\ntest \"t_bad_dummy_helper\" { provide { BadDummy } { let _ = read_dummy(); () } }\ntest \"t_copy_bad_wrap\" { let _ = wrap_copy_bad(); () }\ntest \"t_state_bad_wrap\" { let _ = wrap_state_bad(); () }\ntest \"t_unused_cell_direct\" { provide { UnusedCellDummy } { let _ = Dummy.get(); () } }\ntest \"t_unused_cell_helper\" { provide { UnusedCellDummy } { let _ = read_dummy(); () } }\ntest \"t_inherit_cell\" { provide { InheritCellDummy } { let _ = DefSvc.get(); () } }\ntest \"t_host_dummy_helper\" { provide { HostDummy } { let _ = read_dummy(); () } }\ntest \"t_ext_dummy_helper\" { provide { ExtDummy } { let _ = read_dummy(); () } }\ntest \"t_state_dummy_helper\" { provide { StateDummy } { let _ = read_dummy(); () } }\ntest \"t_extern_direct\" { provide { HostExt } { let _ = HostExt.c_ping(); () } }\ntest \"t_perf_mixed\" { provide { DummyL } { let _ = Dummy.get(); let _ = perf_allocs(); () } }\n"
+            let delta = blood.ingest.IngestDelta {
+                pkgs: [meta.clone()]
+                ops: [
+                    .Upsert { unit: blood.ingest.SourceUnit { path: "std/asserts.blood", batch: "std", text: asserts_src } }
+                    .Upsert { unit: blood.ingest.SourceUnit { path: "std/tierprobe.blood", batch: "std", text: src } }
+                ]
+            }
+            let registry: Vec<blood.drive.V2Decl> = []
+            let sites = blood.drive.ImportSites {}
+            let edits = blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, names, mut registry, mut sites)?
+            patch_impl_need_edit(mut edits, "std.sys.Val_for_NeedTag", "std.sys.Dummy")?
+            let _ = ingest_k2(mut owner, move edits)?
+            let by_name = Map.new<str, blood_core.DefId>()
+            for entry in owner.admit_catalog()? {
+                by_name.insert(blood.ingest.vis_label(display_name(entry.name)), entry.id)
+            }
+            let cases: Vec<(str, TestTier)> = [
+                ("std.sys.t_dummy_inline", TestTier.Pure),
+                ("std.sys.t_dummy_direct", TestTier.Pure),
+                ("std.sys.t_inherit_dummy", TestTier.Pure),
+                ("std.sys.t_inherit_bad", TestTier.HostEffectful),
+                ("std.sys.t_relay_plain", TestTier.Pure),
+                ("std.sys.t_relay_plain_helper", TestTier.Pure),
+                ("std.sys.t_relay_plain_clock", TestTier.Sandboxed),
+                // `RelayClockPlain` declares `needs { Clock }`, so `sn_layer_ambient_caps` sets `Cap.Clock`.
+                ("std.sys.t_relay_clock_plain", TestTier.HostEffectful),
+                ("std.sys.t_relay_cell", TestTier.HostEffectful),
+                ("std.sys.t_relay_cell_helper", TestTier.HostEffectful),
+                ("std.sys.t_splice_plain", TestTier.Pure),
+                ("std.sys.t_splice_plain_clock", TestTier.Sandboxed),
+                ("std.sys.t_splice_cell", TestTier.HostEffectful),
+                ("std.sys.t_splice_relay_plain", TestTier.Pure),
+                ("std.sys.t_splice_relay_outer_cell", TestTier.HostEffectful),
+                ("std.sys.t_splice_relay_inner_cell", TestTier.HostEffectful),
+                ("std.sys.t_trait_pure", TestTier.Pure),
+                ("std.sys.t_trait_dummy", TestTier.Pure),
+                ("std.sys.t_trait_bad", TestTier.HostEffectful),
+                ("std.sys.t_trait_gen_pure", TestTier.Pure),
+                ("std.sys.t_trait_gen_bad", TestTier.HostEffectful),
+                ("std.sys.t_trait_need_dummy", TestTier.Pure),
+                ("std.sys.t_trait_need_bad", TestTier.HostEffectful),
+                ("std.sys.t_dummy_helper", TestTier.Pure),
+                ("std.sys.t_dummy_2deep", TestTier.Pure),
+                ("std.sys.t_dummy_mid", TestTier.Pure),
+                ("std.sys.t_dummy_state", TestTier.Pure),
+                ("std.sys.t_dummy_assert", TestTier.Pure),
+                ("std.sys.t_fake_clock_direct", TestTier.Sandboxed),
+                ("std.sys.t_fake_clock_helper", TestTier.Sandboxed),
+                ("std.sys.t_fake_clock_assert", TestTier.Sandboxed),
+                ("std.sys.t_sys_clock_direct", TestTier.HostEffectful),
+                ("std.sys.t_sys_clock_helper", TestTier.HostEffectful),
+                ("std.sys.t_sys_env_direct", TestTier.HostEffectful),
+                ("std.sys.t_sys_fs_inline", TestTier.HostEffectful),
+                ("std.sys.t_bad_dummy_direct", TestTier.HostEffectful),
+                ("std.sys.t_bad_dummy_helper", TestTier.HostEffectful),
+                ("std.sys.t_copy_bad_wrap", TestTier.HostEffectful),
+                ("std.sys.t_state_bad_wrap", TestTier.HostEffectful),
+                ("std.sys.t_unused_cell_direct", TestTier.HostEffectful),
+                ("std.sys.t_unused_cell_helper", TestTier.HostEffectful),
+                ("std.sys.t_inherit_cell", TestTier.HostEffectful),
+                ("std.sys.t_host_dummy_helper", TestTier.HostEffectful),
+                ("std.sys.t_ext_dummy_helper", TestTier.HostEffectful),
+                ("std.sys.t_state_dummy_helper", TestTier.HostEffectful),
+                ("std.sys.t_extern_direct", TestTier.HostEffectful),
+                ("std.sys.t_perf_mixed", TestTier.HostEffectful),
+            ]
+            let roots: Vec<blood_core.Product> = []
+            for (tname, _) in cases {
+                let tid = by_name.get_cloned(tname) ?? fail std.NotFound {}
+                roots.push(member_product(tid, .Test))
+            }
+            let req = cutoff_request()
+            req.cache_dir = "/cache-tier"
+            req.scope = .Roots(roots)
+            req.index = .Selection
+            req.workers = 1
+            req.copy_answers = false
+            req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "x86_64-unknown-linux-gnu", dev_image: false }))
+            req.parameters.insert(pkg_meta_key("std"), blood_core.packed(meta))
+            let cs = QuerySession.check(move owner, req)?
+            assert cs.is_clean()
+            for (tname, want) in cases {
+                let tid = by_name.get_cloned(tname) ?? fail std.NotFound {}
+                let link = cs.selected_link(member_product(tid, .Test))?
+                assert link.cones.len() == 1 && link.cones[0].tier == want
+            }
+            let det_cases: Vec<(str, bool)> = [
+                ("std.sys.DummyL", true),
+                ("std.sys.InheritDummy", true),
+                ("std.sys.InheritBadDummy", false),
+                ("std.sys.FakeClock", true),
+                ("std.sys.BadDummy", false),
+                ("std.sys.StateDummy", false),
+                ("std.sys.CopyBadDummy", false),
+                ("std.sys.Val_for_PureTag", true),
+                ("std.sys.Val_for_DummyTag", true),
+                ("std.sys.Val_for_BadTag", false),
+                ("std.sys.Val_for_NeedTag", false),
+                ("std.sys.call_dummy_direct", true),
+                ("std.sys.t_dummy_inline", true),
+                ("std.sys.t_dummy_direct", true),
+                ("std.sys.call_inherit_dummy", true),
+                ("std.sys.call_inherit_bad", false),
+                ("std.sys.call_relay_plain", true),
+                ("std.sys.call_relay_cell", false),
+                ("std.sys.DefSvc", true),
+                ("std.sys.BadDefSvc", false),
+                ("std.sys.call_splice_plain", true),
+                ("std.sys.call_splice_cell", false),
+                ("std.sys.t_splice_relay_plain", true),
+                ("std.sys.t_splice_relay_outer_cell", false),
+                ("std.sys.t_splice_relay_inner_cell", false),
+                ("std.sys.call_pure_trait", true),
+                ("std.sys.call_dummy_trait", true),
+                ("std.sys.call_bad_trait", false),
+                ("std.sys.read_val", false),
+                ("std.sys.t_bad_dummy_direct", false),
+                ("std.sys.wrap_state_bad", false),
+                ("std.sys.wrap_copy_bad", false),
+                ("std.sys.t_unused_cell_direct", false),
+                ("std.sys.read_dummy", false),
+            ]
+            for (dname, want_det) in det_cases {
+                let did = by_name.get_cloned(dname) ?? fail std.NotFound {}
+                let raw = cs.output(member_product(did, .Access), .ControlFlowLoan)? ?? fail std.NotFound {}
+                let facts = decode_answer<BodyFactsSig>(raw)?.sig ?? fail std.NotFound {}
+                assert facts.deterministic == want_det
+            }
+        }
+    }
+}
+
+test "stage_inst: strict plain-state rejects Vec/affine/raw pointers and inspects Callee.Slot splice evidence" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache-plain")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store-plain", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let owner = blood.store_v2.recover_tip("/store-plain")?
+            let all_caps = blood.Cap.Unsafe.bit() | blood.Cap.Clock.bit() | blood.Cap.Env.bit() | blood.Cap.Fs.bit() | blood.Cap.Ffi.bit()
+            let meta = blood.PkgMeta {
+                id: blood.PackageId.of_root("std")
+                trust: .Std
+                allow_ffi: true
+                is_root: true
+                is_external: false
+                caps: all_caps
+                test_caps: all_caps
+                root: "std"
+                entry: ""
+            }
+            let names = Map.new<blood.PackageId, str>()
+            names.insert(meta.id, "std")
+            let asserts_src = "namespace std;\npub service std.r#test.Asserts { fn check(site: u64, ok: bool); }\npub layer std.r#test.RecordAsserts: std.r#test.Asserts { fn check(site: u64, ok: bool) = @intrinsic(\"test_check\"); }\n"
+            let core_src = "namespace std;\npub trait Copy {}\npub fn std.buf.new<T>() -> buf<T> = @intrinsic(\"buf_new\");\npub struct Vec<T> { items: buf<T> }\n@derive(Copy)\npub enum Option<T> { None, Some { value: T } }\n@derive(Copy)\npub enum Result<T, E> { Ok { value: T }, Err { error: E } }\n@derive(Copy)\npub struct std.SharedRwHandle { priv slot: u64, priv gen: u64 }\npub fn std.SharedRwHandle.empty() -> std.SharedRwHandle { std.SharedRwHandle { slot: 0u64, gen: 0u64 } }\n@derive(Copy)\npub struct std.os.DirPin { priv slot: u32, priv gen: u32 }\n@derive(Copy)\npub struct std.tasks.TaskCell { priv addr: u64 }\n@derive(Copy)\npub struct std.sync.WaitSource { priv raw: u64 }\n"
+            let ffi_src = "namespace std.ffi;\n@derive(Copy)\n@repr(transparent)\npub struct Ptr<T> { priv addr: u64 }\n@derive(Copy)\n@repr(transparent)\npub struct MutPtr<T> { priv addr: u64 }\n@derive(Copy)\n@repr(transparent)\npub struct CFn<F> { priv addr: u64 }\n@derive(Copy)\n@repr(transparent)\npub struct Ctx { priv ffi_ctx: u64 }\n@derive(Copy)\npub enum CStr { priv Raw { addr: u64 } }\npub fn Ptr.null<T>() -> Ptr<T> { Ptr { addr: 0u64 } }\npub fn MutPtr.null<T>() -> MutPtr<T> { MutPtr { addr: 0u64 } }\npub fn CFn.null<F>() -> CFn<F> { CFn { addr: 0u64 } }\npub fn Ctx.null() -> Ctx { Ctx { ffi_ctx: 0u64 } }\npub fn CStr.empty() -> CStr { CStr.Raw { addr: 0u64 } }\n"
+            let src = "namespace std.sys;\npub service Clock { fn now() -> u64; }\npub layer FakeClock: Clock { fn now() -> u64 { 42u64 } }\npub service Dummy { fn get() -> i64; }\npub service DefSvc { fn get() -> i64 { 1i64 } }\n@interior_mut\npub struct UnusedCell { v: u64 }\n@derive(Copy)\npub struct PlainCopy { x: u64 }\n@derive(Copy)\npub struct PairCopy { a: PlainCopy, b: PlainCopy }\npub struct AffineWrap { x: u64 }\n@derive(Copy)\npub struct PtrHolder { p: std.ffi.Ptr<u8> }\npub layer DummyL: Dummy { fn get() -> i64 { 1i64 } }\npub layer CopyDummy: Dummy { let s: PlainCopy = PlainCopy { x: 7u64 }; fn get() -> i64 { 1i64 } }\npub layer PairDummy: Dummy { let p: PairCopy = PairCopy { a: PlainCopy { x: 1u64 }, b: PlainCopy { x: 2u64 } }; fn get() -> i64 { 1i64 } }\npub layer OptU64Dummy: Dummy { let o: std.Option<u64> = std.Option<u64>.Some { value: 3u64 }; fn get() -> i64 { 1i64 } }\npub layer UnusedCellDummy: Dummy { let c: UnusedCell = UnusedCell { v: 0u64 }; fn get() -> i64 { 1i64 } }\npub layer VecDummy: Dummy { let v: std.Vec<u64> = std.Vec<u64> { items: std.buf.new<u64>() }; fn get() -> i64 { 1i64 } }\npub layer StrDummy: Dummy { let s: str = \"hi\"; fn get() -> i64 { 1i64 } }\npub layer AffineDummy: Dummy { let a: AffineWrap = AffineWrap { x: 1u64 }; fn get() -> i64 { 1i64 } }\npub layer PtrDummy: Dummy { let p: std.ffi.Ptr<u8> = std.ffi.Ptr.null<u8>(); fn get() -> i64 { 1i64 } }\npub layer MutPtrDummy: Dummy { let p: std.ffi.MutPtr<u8> = std.ffi.MutPtr.null<u8>(); fn get() -> i64 { 1i64 } }\npub layer OptPtrDummy: Dummy { let p: std.Option<std.ffi.Ptr<u8>> = std.Option<std.ffi.Ptr<u8>>.None; fn get() -> i64 { 1i64 } }\npub layer ResPtrDummy: Dummy { let r: std.Result<u64, std.ffi.MutPtr<u8>> = std.Result<u64, std.ffi.MutPtr<u8>>.Ok { value: 0u64 }; fn get() -> i64 { 1i64 } }\npub layer WrapPtrDummy: Dummy { let h: PtrHolder = PtrHolder { p: std.ffi.Ptr.null<u8>() }; fn get() -> i64 { 1i64 } }\npub layer TuplePtrDummy(t: (u64, std.ffi.Ptr<u8>)): Dummy { fn get() -> i64 { 1i64 } }\npub layer ArrPtrDummy: Dummy { let a: [std.ffi.MutPtr<u8>; 1] = [std.ffi.MutPtr.null<u8>()]; fn get() -> i64 { 1i64 } }\npub layer CfnDummy: Dummy { let f: std.ffi.CFn<u64> = std.ffi.CFn.null<u64>(); fn get() -> i64 { 1i64 } }\npub layer CtxDummy: Dummy { let c: std.ffi.Ctx = std.ffi.Ctx.null(); fn get() -> i64 { 1i64 } }\npub layer CStrDummy: Dummy { let c: std.ffi.CStr = std.ffi.CStr.empty(); fn get() -> i64 { 1i64 } }\npub layer InheritPtrDummy: DefSvc { let p: std.ffi.Ptr<u8> = std.ffi.Ptr.null<u8>(); }\n@derive(Copy)\npub struct std.sys.WinWatchCell { priv addr: u64 }\npub layer RwHandleDummy: Dummy { let h: std.SharedRwHandle = std.SharedRwHandle.empty(); fn get() -> i64 { 1i64 } }\npub layer OptRwHandleDummy: Dummy { let h: std.Option<std.SharedRwHandle> = std.Option<std.SharedRwHandle>.None; fn get() -> i64 { 1i64 } }\npub layer OptWinWatchCellDummy: Dummy { let h: std.Option<std.sys.WinWatchCell> = std.Option<std.sys.WinWatchCell>.None; fn get() -> i64 { 1i64 } }\npub layer OptTaskCellDummy: Dummy { let h: std.Option<std.tasks.TaskCell> = std.Option<std.tasks.TaskCell>.None; fn get() -> i64 { 1i64 } }\npub layer OptWaitSourceDummy: Dummy { let h: std.Option<std.sync.WaitSource> = std.Option<std.sync.WaitSource>.None; fn get() -> i64 { 1i64 } }\npub layer OptDirPinDummy: Dummy { let h: std.Option<std.os.DirPin> = std.Option<std.os.DirPin>.None; fn get() -> i64 { 1i64 } }\nfn read_dummy() -> i64 needs { Dummy } { Dummy.get() }\nfn call_copy() -> i64 { provide { CopyDummy } { Dummy.get() } }\nfn call_vec() -> i64 { provide { VecDummy } { Dummy.get() } }\nfn call_affine() -> i64 { provide { AffineDummy } { Dummy.get() } }\nfn call_ptr() -> i64 { provide { PtrDummy } { Dummy.get() } }\nfn call_opt_ptr() -> i64 { provide { OptPtrDummy } { Dummy.get() } }\nfn call_rw_handle() -> i64 { provide { RwHandleDummy } { Dummy.get() } }\nfn call_win_watch_cell() -> i64 { provide { OptWinWatchCellDummy } { Dummy.get() } }\n@inline fn run_plain_cb(body: || -> u64) -> u64 { body() }\n@inline fn run_copy_cb<T: std.Copy>(x: T, body: || -> u64) -> u64 { let _ = x; body() }\n@inline fn run_with_dummy(body: || -> u64) -> u64 needs { Dummy } { body() }\n@inline fn run_with_dummy_nested(body: || -> u64) -> u64 needs { Dummy } { let v = body(); run_with_dummy(|| -> u64 { v }) }\nfn wrap_slot_plain() -> u64 { provide { CopyDummy } { run_with_dummy(|| -> u64 { 2u64 }) } }\nfn wrap_slot_cell() -> u64 { provide { UnusedCellDummy } { run_with_dummy(|| -> u64 { 2u64 }) } }\nfn wrap_slot_ptr() -> u64 { provide { PtrDummy } { run_with_dummy(|| -> u64 { 2u64 }) } }\nfn fwd_slot_dummy() -> u64 needs { Dummy } { run_with_dummy(|| -> u64 { 2u64 }) }\ntest \"t_copy\" { provide { CopyDummy } { let _ = Dummy.get(); () } }\ntest \"t_copy_helper\" { provide { CopyDummy } { let _ = read_dummy(); () } }\ntest \"t_pair\" { provide { PairDummy } { let _ = Dummy.get(); () } }\ntest \"t_opt_u64\" { provide { OptU64Dummy } { let _ = Dummy.get(); () } }\ntest \"t_vec\" { provide { VecDummy } { let _ = Dummy.get(); () } }\ntest \"t_vec_helper\" { provide { VecDummy } { let _ = read_dummy(); () } }\ntest \"t_str\" { provide { StrDummy } { let _ = Dummy.get(); () } }\ntest \"t_affine\" { provide { AffineDummy } { let _ = Dummy.get(); () } }\ntest \"t_affine_helper\" { provide { AffineDummy } { let _ = read_dummy(); () } }\ntest \"t_ptr\" { provide { PtrDummy } { let _ = Dummy.get(); () } }\ntest \"t_ptr_helper\" { provide { PtrDummy } { let _ = read_dummy(); () } }\ntest \"t_mut_ptr\" { provide { MutPtrDummy } { let _ = Dummy.get(); () } }\ntest \"t_opt_ptr\" { provide { OptPtrDummy } { let _ = Dummy.get(); () } }\ntest \"t_res_ptr\" { provide { ResPtrDummy } { let _ = Dummy.get(); () } }\ntest \"t_wrap_ptr\" { provide { WrapPtrDummy } { let _ = Dummy.get(); () } }\ntest \"t_tuple_ptr\" { provide { TuplePtrDummy((1u64, std.ffi.Ptr.null<u8>())) } { let _ = Dummy.get(); () } }\ntest \"t_arr_ptr\" { provide { ArrPtrDummy } { let _ = Dummy.get(); () } }\ntest \"t_cfn\" { provide { CfnDummy } { let _ = Dummy.get(); () } }\ntest \"t_ctx\" { provide { CtxDummy } { let _ = Dummy.get(); () } }\ntest \"t_cstr\" { provide { CStrDummy } { let _ = Dummy.get(); () } }\ntest \"t_inherit_ptr\" { provide { InheritPtrDummy } { let _ = DefSvc.get(); () } }\ntest \"t_slot_no_ev\" { let _ = run_plain_cb(|| -> u64 { 2u64 }); () }\ntest \"t_slot_copy_bound\" { let _ = run_copy_cb(7u64, || -> u64 { 2u64 }); () }\ntest \"t_slot_plain\" { provide { DummyL } { let _ = run_with_dummy(|| -> u64 { 2u64 }); () } }\ntest \"t_slot_plain_copy\" { let _ = wrap_slot_plain(); () }\ntest \"t_slot_plain_clock\" { provide { FakeClock } { provide { CopyDummy } { let _ = run_with_dummy(|| -> u64 { Clock.now() }); () } } }\ntest \"t_slot_cell\" { provide { UnusedCellDummy } { let _ = run_with_dummy(|| -> u64 { 2u64 }); () } }\ntest \"t_slot_cell_wrap\" { let _ = wrap_slot_cell(); () }\ntest \"t_slot_ptr_wrap\" { let _ = wrap_slot_ptr(); () }\ntest \"t_slot_vec\" { provide { VecDummy } { let _ = run_with_dummy(|| -> u64 { 2u64 }); () } }\ntest \"t_slot_affine\" { provide { AffineDummy } { let _ = run_with_dummy(|| -> u64 { 2u64 }); () } }\ntest \"t_slot_fwd_plain\" { provide { DummyL } { let _ = fwd_slot_dummy(); () } }\ntest \"t_slot_fwd_cell\" { provide { UnusedCellDummy } { let _ = fwd_slot_dummy(); () } }\ntest \"t_slot_nested_plain\" { provide { DummyL } { let _ = run_with_dummy_nested(|| -> u64 { 2u64 }); () } }\ntest \"t_slot_nested_cell\" { provide { UnusedCellDummy } { let _ = run_with_dummy_nested(|| -> u64 { 2u64 }); () } }\ntest \"t_rw_handle\" { provide { RwHandleDummy } { let _ = Dummy.get(); () } }\ntest \"t_opt_rw_handle\" { provide { OptRwHandleDummy } { let _ = Dummy.get(); () } }\ntest \"t_opt_win_watch_cell\" { provide { OptWinWatchCellDummy } { let _ = Dummy.get(); () } }\ntest \"t_opt_task_cell\" { provide { OptTaskCellDummy } { let _ = Dummy.get(); () } }\ntest \"t_opt_wait_source\" { provide { OptWaitSourceDummy } { let _ = Dummy.get(); () } }\ntest \"t_opt_dir_pin\" { provide { OptDirPinDummy } { let _ = Dummy.get(); () } }\ntest \"t_slot_rw_handle\" { provide { RwHandleDummy } { let _ = run_with_dummy(|| -> u64 { 2u64 }); () } }\ntest \"t_slot_win_watch_cell\" { provide { OptWinWatchCellDummy } { let _ = run_with_dummy(|| -> u64 { 2u64 }); () } }\n"
+            let delta = blood.ingest.IngestDelta {
+                pkgs: [meta.clone()]
+                ops: [
+                    .Upsert { unit: blood.ingest.SourceUnit { path: "std/asserts.blood", batch: "std", text: asserts_src } }
+                    .Upsert { unit: blood.ingest.SourceUnit { path: "std/core.blood", batch: "std", text: core_src } }
+                    .Upsert { unit: blood.ingest.SourceUnit { path: "std/ffi.blood", batch: "std", text: ffi_src } }
+                    .Upsert { unit: blood.ingest.SourceUnit { path: "std/tierprobe.blood", batch: "std", text: src } }
+                ]
+            }
+            let registry: Vec<blood.drive.V2Decl> = []
+            let sites = blood.drive.ImportSites {}
+            let edits = blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, names, mut registry, mut sites)?
+            let _ = ingest_k2(mut owner, move edits)?
+            let by_name = Map.new<str, blood_core.DefId>()
+            for entry in owner.admit_catalog()? {
+                by_name.insert(blood.ingest.vis_label(display_name(entry.name)), entry.id)
+            }
+            let cases: Vec<(str, TestTier)> = [
+                ("std.sys.t_copy", TestTier.Pure),
+                ("std.sys.t_copy_helper", TestTier.Pure),
+                ("std.sys.t_pair", TestTier.Pure),
+                ("std.sys.t_opt_u64", TestTier.Pure),
+                ("std.sys.t_vec", TestTier.HostEffectful),
+                ("std.sys.t_vec_helper", TestTier.HostEffectful),
+                ("std.sys.t_str", TestTier.HostEffectful),
+                ("std.sys.t_affine", TestTier.HostEffectful),
+                ("std.sys.t_affine_helper", TestTier.HostEffectful),
+                ("std.sys.t_ptr", TestTier.HostEffectful),
+                ("std.sys.t_ptr_helper", TestTier.HostEffectful),
+                ("std.sys.t_mut_ptr", TestTier.HostEffectful),
+                ("std.sys.t_opt_ptr", TestTier.HostEffectful),
+                ("std.sys.t_res_ptr", TestTier.HostEffectful),
+                ("std.sys.t_wrap_ptr", TestTier.HostEffectful),
+                ("std.sys.t_tuple_ptr", TestTier.HostEffectful),
+                ("std.sys.t_arr_ptr", TestTier.HostEffectful),
+                ("std.sys.t_cfn", TestTier.HostEffectful),
+                ("std.sys.t_ctx", TestTier.HostEffectful),
+                ("std.sys.t_cstr", TestTier.HostEffectful),
+                ("std.sys.t_inherit_ptr", TestTier.HostEffectful),
+                ("std.sys.t_slot_no_ev", TestTier.Pure),
+                ("std.sys.t_slot_copy_bound", TestTier.Pure),
+                ("std.sys.t_slot_plain", TestTier.Pure),
+                ("std.sys.t_slot_plain_copy", TestTier.Pure),
+                ("std.sys.t_slot_plain_clock", TestTier.Sandboxed),
+                ("std.sys.t_slot_cell", TestTier.HostEffectful),
+                ("std.sys.t_slot_cell_wrap", TestTier.HostEffectful),
+                ("std.sys.t_slot_ptr_wrap", TestTier.HostEffectful),
+                ("std.sys.t_slot_vec", TestTier.HostEffectful),
+                ("std.sys.t_slot_affine", TestTier.HostEffectful),
+                ("std.sys.t_slot_fwd_plain", TestTier.Pure),
+                ("std.sys.t_slot_fwd_cell", TestTier.HostEffectful),
+                ("std.sys.t_slot_nested_plain", TestTier.Pure),
+                ("std.sys.t_slot_nested_cell", TestTier.HostEffectful),
+                ("std.sys.t_rw_handle", TestTier.HostEffectful),
+                ("std.sys.t_opt_rw_handle", TestTier.HostEffectful),
+                ("std.sys.t_opt_win_watch_cell", TestTier.HostEffectful),
+                ("std.sys.t_opt_task_cell", TestTier.HostEffectful),
+                ("std.sys.t_opt_wait_source", TestTier.HostEffectful),
+                ("std.sys.t_opt_dir_pin", TestTier.HostEffectful),
+                ("std.sys.t_slot_rw_handle", TestTier.HostEffectful),
+                ("std.sys.t_slot_win_watch_cell", TestTier.HostEffectful),
+            ]
+            let roots: Vec<blood_core.Product> = []
+            for (tname, _) in cases {
+                let tid = by_name.get_cloned(tname) ?? fail std.NotFound {}
+                roots.push(member_product(tid, .Test))
+            }
+            for fn_name in ["std.sys.call_copy", "std.sys.call_vec", "std.sys.call_affine", "std.sys.call_ptr", "std.sys.call_opt_ptr", "std.sys.call_rw_handle", "std.sys.call_win_watch_cell"] {
+                let fid = by_name.get_cloned(fn_name) ?? fail std.NotFound {}
+                roots.push(member_product(fid, .Access))
+            }
+            let req = cutoff_request()
+            req.cache_dir = "/cache-plain"
+            req.scope = .Roots(roots)
+            req.index = .Selection
+            req.workers = 1
+            req.copy_answers = false
+            req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "x86_64-unknown-linux-gnu", dev_image: false }))
+            req.parameters.insert(pkg_meta_key("std"), blood_core.packed(meta))
+            let cs = QuerySession.check(move owner, req)?
+            assert cs.is_clean()
+            for (tname, want) in cases {
+                let tid = by_name.get_cloned(tname) ?? fail std.NotFound {}
+                let link = cs.selected_link(member_product(tid, .Test))?
+                assert link.cones.len() == 1 && link.cones[0].tier == want
+            }
+            let det_cases: Vec<(str, bool)> = [
+                ("std.sys.call_copy", true),
+                ("std.sys.call_vec", false),
+                ("std.sys.call_affine", false),
+                ("std.sys.call_ptr", false),
+                ("std.sys.call_opt_ptr", false),
+                ("std.sys.call_rw_handle", false),
+                ("std.sys.call_win_watch_cell", false),
+                ("std.sys.wrap_slot_plain", true),
+                ("std.sys.wrap_slot_cell", false),
+                ("std.sys.wrap_slot_ptr", false),
+                ("std.sys.fwd_slot_dummy", false),
+            ]
+            for (dname, want_det) in det_cases {
+                let did = by_name.get_cloned(dname) ?? fail std.NotFound {}
+                let raw = cs.output(member_product(did, .Access), .ControlFlowLoan)? ?? fail std.NotFound {}
+                let facts = decode_answer<BodyFactsSig>(raw)?.sig ?? fail std.NotFound {}
+                assert facts.deterministic == want_det
+            }
+        }
+    }
+}
+
+test "physical_signature packs borrowed CalleeAbi fields identically to a cloned normalized CalleeAbi" {
+    let id = blood.link.UnitId.Content { hash: blood.Hash { a: 11u64, b: 22u64, c: 33u64, d: 44u64 } }
+    let lay = blood.link.LayoutId { hash: blood.Hash { a: 55u64, b: 66u64, c: 77u64, d: 88u64 } }
+    let abi = blood.link.CalleeAbi {
+        id
+        params: [compiler.BirFnParam { ty: 0u32, convention: compiler.ParamConvention.Read }]
+        return_type: 1u32
+        caller_site: true
+        types: [compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 }, compiler.BirTypeNode.Bool]
+        defs: [lay]
+        body_nocapture: true
+        cold: true
+        memory: compiler.FnMemory.Reads
+        willreturn: true
+    }
+    let physical = blood.link.CalleeAbi {
+        body_nocapture: false, cold: false, memory: compiler.FnMemory.Impure, willreturn: false
+        ..abi.clone()
+    }
+    let base: Vec<u8> = []
+    bind.Pack.pack(abi.id, mut base.items)
+    bind.Pack.pack(physical, mut base.items)
+    let none_f: Option<blood.link.FailureSet> = .None
+    let b_none = base.clone()
+    bind.Pack.pack(none_f, mut b_none.items)
+    assert blood.link.physical_signature(abi, none_f) == blood.digest("b2.arm64.signature.v2", b_none.view_of())
+    let some_f: Option<blood.link.FailureSet> = .Some(blood.link.FailureSet {
+        result_layout: lay, ok_type: 1u32, error_types: [0u32]
+        group: [lay], types: [compiler.BirTypeNode.Bool], defs: [lay]
+    })
+    bind.Pack.pack(some_f, mut base.items)
+    assert blood.link.physical_signature(abi, some_f) == blood.digest("b2.arm64.signature.v2", base.view_of())
+}
+
+test "decode_answer rejects noncanonical and trailing bytes for InstRequest" {
+    let callee = blood_core.DefId { hi: 7u64, lo: 2u64 }
+    let key = blood.link.key_blank(blood.DefSubject.Definition { hi: callee.hi, lo: callee.lo }, .Some(0u32))
+    let raw = blood_core.packed(InstRequest { key })
+    assert (try decode_answer<InstRequest>(raw.view_of())) is .Ok(_)
+    let trailing = raw.clone()
+    trailing.push(0u8)
+    assert (try decode_answer<InstRequest>(trailing.view_of())) is .Err(.Inconsistent)
+    assert raw[0] == 0u8
+    let overlong: Vec<u8> = [0x80u8, 0x00u8]
+    for i in 1..raw.len() { overlong.push(raw[i]) }
+    assert (try decode_answer<InstRequest>(overlong.view_of())) is .Err(.Inconsistent)
+}
+
+test "decode_answer accepts payloads above bind.MAX_PACK_BYTES and rejects oversized headers" {
+    {
+        let big = Vec.filled<u8>(bind.MAX_PACK_BYTES + 1, 0x5Au8)
+        let packed_big = blood_core.packed(big)
+        assert packed_big.len() > bind.MAX_PACK_BYTES
+        assert (try blood_core.unpacked<Vec<u8>>(packed_big.view_of())) is .Err(_)
+        let got = decode_answer<Vec<u8>>(packed_big.view_of())?
+        assert got.len() == bind.MAX_PACK_BYTES + 1
+        assert got[0] == 0x5Au8
+        assert got[bind.MAX_PACK_BYTES] == 0x5Au8
+    }
+
+    {
+        let z = blood.zero_hash()
+        let big_form = blood.ingest.SlotForm {
+            stem: z, iface_stem: z, canon: Vec.filled<u8>(bind.MAX_PACK_BYTES, 0x3Cu8),
+            uses: [], slots: [],
+        }
+        let big_core = CheckCore {
+            types: .Header { sig_hash: z },
+            law: .Some(LawBody { form: move big_form, targets: [] }),
+        }
+        let packed_core = blood_core.packed(big_core)
+        assert packed_core.len() > bind.MAX_PACK_BYTES
+        assert (try blood_core.unpacked<CheckCore>(packed_core.view_of())) is .Err(_)
+        let got_core = decode_answer<CheckCore>(packed_core.view_of())?
+        assert got_core.law is .Some(law) && law.form.canon.len() == bind.MAX_PACK_BYTES
+    }
+
+    let small = blood_core.packed<Vec<u8>>([1u8, 2u8, 3u8])
+    assert (try blood_core.unpacked_within<Vec<u8>>(small.view_of(), small.len())) is .Ok(_)
+    assert (try blood_core.unpacked_within<Vec<u8>>(small.view_of(), small.len() - 1)) is .Err(_)
+
+    // Truncated length headers declaring > QUERY_UNPACK_LIMIT fail closed without over-allocating.
+    let over_limit = blood_core.packed(QUERY_UNPACK_LIMIT + 1)
+    assert (try decode_answer<Vec<u8>>(over_limit.view_of())) is .Err(.Inconsistent)
+    assert (try decode_answer<str>(over_limit.view_of())) is .Err(.Inconsistent)
+    let max_len = blood_core.packed(std.u64.MAX)
+    assert (try decode_answer<Vec<u8>>(max_len.view_of())) is .Err(.Inconsistent)
+    assert (try decode_answer<str>(max_len.view_of())) is .Err(.Inconsistent)
+}
+
+/// Runs the shipped stage and, for a lifted callback's instance, checks that its attempt neither
+/// read nor demanded its parent's sealed body: the request carries the callback's graph and rows,
+/// so the instance answers the same whether that `.CheckedUnit` is present or absent.
+@derive(Copy)
+struct LiftedReadStage {}
+
+impl blood_core.Stage<WaveRecorder> for LiftedReadStage {
+    fn produce(stage: Self, mut ctx: WaveRecorder, product: blood_core.Product) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+        let outs = blood_core.Stage.produce(QueryStage<WaveRecorder> {}, mut ctx, product)?
+        if !(product.phase is .Instance) || product.specialization is .None { return outs }
+        let .Member(id) = product.subject else { return outs }
+        let parent_body = blood_core.Selector.Output(output_key(member_product(id, .Access), .CheckedUnit))
+        for out in outs.view_of() {
+            if out.facet != .CheckedUnit { continue }
+            let .Ready(bytes) = out.answer else { continue }
+            let body = decode_answer<InstanceBody>(bytes.view_of())?
+            if !(body.origin is .Lifted { .. }) { continue }
+            for read in ctx.reads { assert read.selector != parent_body }
+            for d in ctx.demands { assert d != parent_body }
+        }
+        outs
+    }
+}
+
+/// How many instances in `answers` solved a lifted callback.
+fn lifted_instances(answers: Vec<ProductAnswer>) -> u64 fails { blood_core.ReadFault } {
+    let n: u64 = 0
+    for entry in answers {
+        if !(entry.product.phase is .Instance) { continue }
+        for out in entry.outputs {
+            if out.facet != .CheckedUnit { continue }
+            let .Ready(bytes) = out.answer else { continue }
+            if decode_answer<InstanceBody>(bytes.view_of())?.origin is .Lifted { .. } { n += 1 }
+        }
+    }
+    n
+}
+
+test "stage_inst: a lifted callback's instance reads none of its parent's sealed body" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let main = blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }
+            let request = image_request(main, .Link)
+            request.copy_answers = true
+            let src = "fn main() -> u64 { visit() }\nfn run_fn(x: u64, f: |u64| -> u64) -> u64 { f(x) }\nfn visit() -> u64 { run_fn(1, |y: u64| -> u64 { y + 3 }) }"
+            let ev = run_query(real_owner(src)?, LiftedReadStage {}, request, .WhenClean)?
+            assert ev.result.issues.len() == 0
+            assert lifted_instances(ev.result.answers)? != 0
+        }
+    }
+}
+
+priv fn sit_unit_row(id: blood_core.DefId) -> FrontSigRow {
+    let row = spine_row(as_lineage(id), .Test { params: [] })
+    row.sig.types = blood.Types { nodes: [blood.TyNode.Unit] }
+    row
+}
+
+priv fn sit_dep_cone(move ids: Vec<blood_core.DefId>) -> CloseCone {
+    let sigs = blood.Sigs.empty()
+    for id in ids.view_of() {
+        let lin = as_lineage(id)
+        let row = sit_unit_row(id)
+        sigs.lineages.push(blood.DefSubject.Definition { hi: lin.hi, lo: lin.lo })
+        sigs.defs.push(row.def_hash)
+        sigs.sigs.push(row.sig)
+        sigs.edges.push([])
+    }
+    CloseCone { sigs, bakes: move ids }
+}
+
+@derive(Copy)
+priv struct SitBlockedNeedStage {
+    mode: u8
+    hi: u64
+}
+
+impl blood_core.Stage<WaveRecorder> for SitBlockedNeedStage {
+    fn produce(s: Self, mut ctx: WaveRecorder, _product: blood_core.Product) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+        let own = blood_core.DefId { hi: s.hi, lo: 1 }
+        let a = blood_core.DefId { hi: s.hi, lo: 2 }
+        let b = blood_core.DefId { hi: s.hi, lo: 3 }
+        let c = blood_core.DefId { hi: s.hi, lo: 4 }
+        let want: Vec<blood_core.Selector> = if s.mode == 1u8 {
+            [.Output(output_key(member_product(a, .Bake), .BakedValue))]
+        } else {
+            [.Output(output_key(member_product(a, .Contract), .Signature))]
+        }
+        try {
+            if s.mode == 0u8 {
+                let cone = CloseCone { bakes: [a, b, c] }
+                let _ = bake_run(mut ctx, sit_unit_row(own), blood.Ordinal.of(0), "own", "x86_64-unknown-linux-gnu", cone)?
+            } else if s.mode == 1u8 {
+                let cone = sit_dep_cone(move [a, b, c])
+                bake_deps(mut ctx, mut cone)?
+            } else {
+                let key = blood.link.key_blank(blood.DefSubject.Definition { hi: a.hi, lo: a.lo }, .None)
+                key.defs = [blood.DefSubject.Definition { hi: b.hi, lo: b.lo }, blood.DefSubject.Definition { hi: c.hi, lo: c.lo }]
+                let _ = inst_env(mut ctx, a, key, [], false)?
+            }
+            ctx.invalid = true
+            []
+        } catch {
+            blood_core.ReadFault.Unavailable => {
+                if ctx.demands != want { ctx.invalid = true }
+                fail blood_core.ReadFault.Unavailable
+            }
+            fault => {
+                ctx.invalid = true
+                fail fault
+            }
+        }
+    }
+}
+
+test "stage_inst: bake_run, bake_deps, and inst_env route batching faults through record_need" {
+    let snap = blood_core.SnapshotId { root: blood_core.digest("w112.stage_inst.need", b"0") }
+    let own = blood_core.DefId { hi: 112, lo: 1 }
+    let d1 = blood_core.DefId { hi: 112, lo: 2 }
+    let d2 = blood_core.DefId { hi: 112, lo: 3 }
+    let d3 = blood_core.DefId { hi: 112, lo: 4 }
+    let prod = member_product(own, .Bake)
+    let want_c1 = blood_core.Selector.Output(output_key(member_product(d1, .Contract), .Signature))
+    let want_c2 = blood_core.Selector.Output(output_key(member_product(d2, .Contract), .Signature))
+
+    // bake_run preserves the first Need while still demanding later dependent consts.
+    let r_two = WaveRecorder.new(snap, prod)
+    assert (try bake_run(mut r_two, sit_unit_row(own), blood.Ordinal.of(0), "own", "x86_64-unknown-linux-gnu", CloseCone { bakes: [d1, d2] })) is .Err(.Need(p_two)) && p_two == member_product(d1, .Contract)
+    assert r_two.demands == [want_c1, want_c2]
+
+    // bake_run propagates a later Inconsistent immediately after an earlier Need without probing d3.
+    let r_ni = WaveRecorder.new(snap, prod)
+    r_ni.outputs.insert(output_key(member_product(d2, .Contract), .Signature), .None)
+    assert (try bake_run(mut r_ni, sit_unit_row(own), blood.Ordinal.of(0), "own", "x86_64-unknown-linux-gnu", CloseCone { bakes: [d1, d2, d3] })) is .Err(.Inconsistent)
+    assert r_ni.demands == [want_c1]
+
+    // bake_run propagates an earlier Inconsistent immediately without being overwritten by a later Need.
+    let r_in = WaveRecorder.new(snap, prod)
+    r_in.outputs.insert(output_key(member_product(d1, .Contract), .Signature), .None)
+    assert (try bake_run(mut r_in, sit_unit_row(own), blood.Ordinal.of(0), "own", "x86_64-unknown-linux-gnu", CloseCone { bakes: [d1, d2] })) is .Err(.Inconsistent)
+    assert r_in.demands.len() == 0
+
+    // bake_deps preserves the first Need and stops immediately on a later Inconsistent.
+    let want_b1 = blood_core.Selector.Output(output_key(member_product(d1, .Bake), .BakedValue))
+    let want_b2 = blood_core.Selector.Output(output_key(member_product(d2, .Bake), .BakedValue))
+    let bd_two = WaveRecorder.new(snap, prod)
+    let c_two = sit_dep_cone(move [d1, d2])
+    assert (try bake_deps(mut bd_two, mut c_two)) is .Err(.Need(p_bd)) && p_bd == member_product(d1, .Bake)
+    assert bd_two.demands == [want_b1, want_b2]
+
+    let bd_ni = WaveRecorder.new(snap, prod)
+    bd_ni.outputs.insert(output_key(member_product(d2, .Bake), .BakedValue), .None)
+    let c_ni = sit_dep_cone(move [d1, d2, d3])
+    assert (try bake_deps(mut bd_ni, mut c_ni)) is .Err(.Inconsistent)
+    assert bd_ni.demands == [want_b1]
+
+    // Blocked settled row after an earlier Need halts immediately without probing settled-absent d3.
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 112, "instneed", mut cuts)?
+            let owner = blood.store_v2.recover_tip("/store")?
+            let req = cutoff_request()
+
+            let w_run = Wave { domains: req.domains, parameters: Map.new(), reconcile: false }
+            w_run.computed.insert(member_product(d2, .Contract), [blood_core.Output { facet: .Diagnostics, answer: .Rejected([9u8]) }])
+            w_run.computed.insert(member_product(d3, .Contract), [])
+            let fr_run = ReadyFrontier {}
+            let res_run = frontier_batch(mut owner, mut w_run, mut fr_run, SitBlockedNeedStage { mode: 0u8, hi: 112 }, [Claim { product: prod, gap: .None }], [], 1)?
+            assert res_run.slots[0] is .Some(Ticket { answer: .Blocked(b_run), .. }) && b_run == [9u8]
+
+            let w_dep = Wave { domains: req.domains, parameters: Map.new(), reconcile: false }
+            w_dep.computed.insert(member_product(d2, .Bake), [blood_core.Output { facet: .Diagnostics, answer: .Rejected([8u8]) }])
+            w_dep.computed.insert(member_product(d3, .Bake), [])
+            let fr_dep = ReadyFrontier {}
+            let res_dep = frontier_batch(mut owner, mut w_dep, mut fr_dep, SitBlockedNeedStage { mode: 1u8, hi: 112 }, [Claim { product: prod, gap: .None }], [], 1)?
+            assert res_dep.slots[0] is .Some(Ticket { answer: .Blocked(b_dep), .. }) && b_dep == [8u8]
+
+            let w_env = Wave { domains: req.domains, parameters: Map.new(), reconcile: false }
+            w_env.computed.insert(member_product(d2, .Contract), [blood_core.Output { facet: .Diagnostics, answer: .Rejected([7u8]) }])
+            w_env.computed.insert(member_product(d3, .Contract), [])
+            let fr_env = ReadyFrontier {}
+            let res_env = frontier_batch(mut owner, mut w_env, mut fr_env, SitBlockedNeedStage { mode: 2u8, hi: 112 }, [Claim { product: member_product(own, .Instance), gap: .None }], [], 1)?
+            assert res_env.slots[0] is .Some(Ticket { answer: .Blocked(b_env), .. }) && b_env == [7u8]
+        }
+    }
+}
+
+test "stage_inst: try_crypto AES/GHASH/SHA-512/SHA-1 ops stay TestTier.Pure matching SHA-256" {
+    let p = compiler.BirPlace { root: 0u32, projections: [] }
+    assert !inst_bir_op_nondet(compiler.BirOp.CryptoSha256Blocks { state: p.clone(), blocks: 0u32, bounds: .Checked })
+    assert !inst_bir_op_nondet(compiler.BirOp.CryptoAesCtrXor { dst_ok: 0u32, dst: p.clone(), rk: 1u32, iv_ctr: 2u32, src: 3u32, bounds: .Checked })
+    assert !inst_bir_op_nondet(compiler.BirOp.CryptoGhashBlocks { dst_ok: 0u32, tag: p.clone(), h: 1u32, blocks: 2u32, bounds: .Checked })
+    assert !inst_bir_op_nondet(compiler.BirOp.CryptoSha512Blocks { dst_ok: 0u32, state: p.clone(), blocks: 1u32, bounds: .Checked })
+    assert !inst_bir_op_nondet(compiler.BirOp.CryptoSha1Blocks { dst_ok: 0u32, state: p.clone(), blocks: 1u32, bounds: .Checked })
+    assert inst_bir_op_nondet(compiler.BirOp.CpuHas { dst: 0u32, mask: 1u32 })
+    assert inst_bir_op_nondet(.VolatileLoad { dst: 0, addr: 1, width: .U32 })
+    assert inst_bir_op_nondet(.VolatileStore { addr: 0, val: 1, width: .U32 })
+    assert inst_bir_op_nondet(compiler.BirOp.AtomicAddr { dst: 0u32, place: p })
+    assert inst_bir_op_nondet(compiler.BirOp.MonotonicNs { dst: 0u32 })
+    assert inst_bir_op_nondet(compiler.BirOp.CurrentTid { dst: 0u32 })
+
+    for op in ["crypto_sha256_blocks", "try_crypto_aes_ctr_xor", "try_crypto_ghash_blocks", "try_crypto_sha512_blocks", "try_crypto_sha1_blocks"] {
+        assert inst_op_tier(op) == TestTier.Pure
+    }
+    assert inst_op_tier("cpu_has") == TestTier.HostEffectful
+    assert inst_op_tier("volatile_load_at") == .HostEffectful && inst_op_tier("volatile_store_at") == .HostEffectful
+    assert inst_op_tier("target_os") == TestTier.TargetPure
+    assert inst_op_tier("now_ns") == TestTier.HostEffectful
+    assert inst_op_tier("atomic_addr") == TestTier.HostEffectful
+    assert inst_op_tier("buf_push_within_cap") == TestTier.HostEffectful
+
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache-crypto-tier")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store-crypto-tier", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let owner = blood.store_v2.recover_tip("/store-crypto-tier")?
+            let all_caps = blood.Cap.Unsafe.bit() | blood.Cap.Clock.bit() | blood.Cap.Env.bit() | blood.Cap.Fs.bit() | blood.Cap.Ffi.bit()
+            let meta = blood.PkgMeta {
+                id: blood.PackageId.of_root("std")
+                trust: .Std
+                allow_ffi: false
+                is_root: true
+                is_external: false
+                caps: all_caps
+                test_caps: all_caps
+                root: "std"
+                entry: ""
+            }
+            let names = Map.new<blood.PackageId, str>()
+            names.insert(meta.id, "std")
+            let asserts_src = "namespace std;\npub service std.r#test.Asserts { fn check(site: u64, ok: bool); }\npub layer std.r#test.RecordAsserts: std.r#test.Asserts { fn check(site: u64, ok: bool) = @intrinsic(\"test_check\"); }\n"
+            let src = "namespace std.crypto;\npriv fn raw_sha256(mut s: [u32], b: [u8]) = @intrinsic(\"crypto_sha256_blocks\");\npriv fn raw_aes(mut d: [u8], rk: [u8], iv: [u8], s: [u8]) -> bool = @intrinsic(\"try_crypto_aes_ctr_xor\");\npriv fn raw_ghash(mut t: [u8], h: [u8], b: [u8]) -> bool = @intrinsic(\"try_crypto_ghash_blocks\");\npriv fn raw_sha512(mut s: [u64], b: [u8]) -> bool = @intrinsic(\"try_crypto_sha512_blocks\");\npriv fn raw_sha1(mut s: [u32], b: [u8]) -> bool = @intrinsic(\"try_crypto_sha1_blocks\");\npriv fn raw_now() -> u64 = @intrinsic(\"now_ns\");\npriv fn raw_os() -> u8 = @intrinsic(\"target_os\");\npub service Svc { fn get() -> u64; }\npub layer PureSvc: Svc { fn get() -> u64 { 1u64 } }\npub layer HostSvc: Svc { fn get() -> u64 { raw_now() } }\npub fn run_sha256(mut s: [u32], b: [u8]) { raw_sha256(mut s, b) }\npub fn run_aes(mut d: [u8], rk: [u8], iv: [u8], s: [u8]) -> bool { raw_aes(mut d, rk, iv, s) }\npub fn run_ghash(mut t: [u8], h: [u8], b: [u8]) -> bool { raw_ghash(mut t, h, b) }\npub fn run_sha512(mut s: [u64], b: [u8]) -> bool { raw_sha512(mut s, b) }\npub fn run_sha1(mut s: [u32], b: [u8]) -> bool { raw_sha1(mut s, b) }\npub fn run_now() -> u64 { raw_now() }\npub fn mixed_aes(mut d: [u8], rk: [u8], iv: [u8], s: [u8]) -> u64 needs { Svc } { let _ = raw_aes(mut d, rk, iv, s); Svc.get() }\npub fn mixed_ghash(mut t: [u8], h: [u8], b: [u8]) -> u64 needs { Svc } { let _ = raw_ghash(mut t, h, b); Svc.get() }\npub fn mixed_sha512(mut s: [u64], b: [u8]) -> u64 needs { Svc } { let _ = raw_sha512(mut s, b); Svc.get() }\npub fn mixed_sha1(mut s: [u32], b: [u8]) -> u64 needs { Svc } { let _ = raw_sha1(mut s, b); Svc.get() }\ntest \"t_sha256\" { let s: [u32; 8] = [0u32; 8]; let b: [u8; 64] = [0u8; 64]; run_sha256(mut s, b) }\ntest \"t_aes\" { let d: [u8; 16] = [0u8; 16]; let rk: [u8; 176] = [0u8; 176]; let iv: [u8; 16] = [0u8; 16]; let s: [u8; 16] = [0u8; 16]; let _ = run_aes(mut d, rk, iv, s); () }\ntest \"t_ghash\" { let t: [u8; 16] = [0u8; 16]; let h: [u8; 16] = [0u8; 16]; let b: [u8; 16] = [0u8; 16]; let _ = run_ghash(mut t, h, b); () }\ntest \"t_sha512\" { let s: [u64; 8] = [0u64; 8]; let b: [u8; 128] = [0u8; 128]; let _ = run_sha512(mut s, b); () }\ntest \"t_sha1\" { let s: [u32; 5] = [0u32; 5]; let b: [u8; 64] = [0u8; 64]; let _ = run_sha1(mut s, b); () }\ntest \"t_mixed_aes_pure\" { provide { PureSvc } { let d: [u8; 16] = [0u8; 16]; let rk: [u8; 176] = [0u8; 176]; let iv: [u8; 16] = [0u8; 16]; let s: [u8; 16] = [0u8; 16]; let _ = mixed_aes(mut d, rk, iv, s); () } }\ntest \"t_mixed_ghash_pure\" { provide { PureSvc } { let t: [u8; 16] = [0u8; 16]; let h: [u8; 16] = [0u8; 16]; let b: [u8; 16] = [0u8; 16]; let _ = mixed_ghash(mut t, h, b); () } }\ntest \"t_mixed_sha512_pure\" { provide { PureSvc } { let s: [u64; 8] = [0u64; 8]; let b: [u8; 128] = [0u8; 128]; let _ = mixed_sha512(mut s, b); () } }\ntest \"t_mixed_sha1_pure\" { provide { PureSvc } { let s: [u32; 5] = [0u32; 5]; let b: [u8; 64] = [0u8; 64]; let _ = mixed_sha1(mut s, b); () } }\ntest \"t_mixed_aes_host\" { provide { HostSvc } { let d: [u8; 16] = [0u8; 16]; let rk: [u8; 176] = [0u8; 176]; let iv: [u8; 16] = [0u8; 16]; let s: [u8; 16] = [0u8; 16]; let _ = mixed_aes(mut d, rk, iv, s); () } }\ntest \"t_now\" { let _ = run_now(); () }\ntest \"t_target_os\" { let _ = raw_os(); () }\n"
+            let delta = blood.ingest.IngestDelta {
+                pkgs: [meta.clone()]
+                ops: [
+                    .Upsert { unit: blood.ingest.SourceUnit { path: "std/asserts.blood", batch: "std", text: asserts_src } }
+                    .Upsert { unit: blood.ingest.SourceUnit { path: "std/cryptoprobe.blood", batch: "std", text: src } }
+                ]
+            }
+            let registry: Vec<blood.drive.V2Decl> = []
+            let sites = blood.drive.ImportSites {}
+            let edits = blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, names, mut registry, mut sites)?
+            let _ = ingest_k2(mut owner, move edits)?
+            let by_name = Map.new<str, blood_core.DefId>()
+            for entry in owner.admit_catalog()? {
+                by_name.insert(blood.ingest.vis_label(display_name(entry.name)), entry.id)
+            }
+            let cases: Vec<(str, TestTier)> = [
+                ("std.crypto.t_sha256", TestTier.Pure),
+                ("std.crypto.t_aes", TestTier.Pure),
+                ("std.crypto.t_ghash", TestTier.Pure),
+                ("std.crypto.t_sha512", TestTier.Pure),
+                ("std.crypto.t_sha1", TestTier.Pure),
+                ("std.crypto.t_mixed_aes_pure", TestTier.Pure),
+                ("std.crypto.t_mixed_ghash_pure", TestTier.Pure),
+                ("std.crypto.t_mixed_sha512_pure", TestTier.Pure),
+                ("std.crypto.t_mixed_sha1_pure", TestTier.Pure),
+                ("std.crypto.t_mixed_aes_host", TestTier.HostEffectful),
+                ("std.crypto.t_now", TestTier.HostEffectful),
+                ("std.crypto.t_target_os", TestTier.TargetPure),
+            ]
+            let roots: Vec<blood_core.Product> = []
+            for (tname, _) in cases {
+                let tid = by_name.get_cloned(tname) ?? fail std.NotFound {}
+                roots.push(member_product(tid, .Test))
+            }
+            let det_cases: Vec<(str, bool, bool)> = [
+                ("std.crypto.run_sha256", true, true),
+                ("std.crypto.run_aes", true, true),
+                ("std.crypto.run_ghash", true, true),
+                ("std.crypto.run_sha512", true, true),
+                ("std.crypto.run_sha1", true, true),
+                ("std.crypto.run_now", false, false),
+                ("std.crypto.mixed_aes", false, false),
+            ]
+            for (dname, _, _) in det_cases {
+                let did = by_name.get_cloned(dname) ?? fail std.NotFound {}
+                roots.push(member_product(did, .Access))
+            }
+            let req = cutoff_request()
+            req.cache_dir = "/cache-crypto-tier"
+            req.scope = .Roots(roots)
+            req.index = .Selection
+            req.workers = 1
+            req.copy_answers = false
+            req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "x86_64-unknown-linux-gnu", dev_image: false }))
+            req.parameters.insert(pkg_meta_key("std"), blood_core.packed(meta))
+            let cs = QuerySession.check(move owner, req)?
+            assert cs.is_clean()
+            for (tname, want) in cases {
+                let tid = by_name.get_cloned(tname) ?? fail std.NotFound {}
+                let link = cs.selected_link(member_product(tid, .Test))?
+                assert link.cones.len() == 1 && link.cones[0].tier == want
+            }
+            for (dname, want_det, want_ws) in det_cases {
+                let did = by_name.get_cloned(dname) ?? fail std.NotFound {}
+                let raw = cs.output(member_product(did, .Access), .ControlFlowLoan)? ?? fail std.NotFound {}
+                let facts = decode_answer<BodyFactsSig>(raw)?.sig ?? fail std.NotFound {}
+                assert facts.deterministic == want_det && facts.worker_sync == want_ws
+            }
+        }
+    }
+}
+
+priv fn si_host_mask_run(
+    tag: str,
+    trust: blood.PackageTrust,
+    src: str,
+    test_names: Vec<str>,
+    access_names: Vec<str>,
+) -> (QuerySession, Map<str, blood_core.DefId>) needs { std.sys.Fs, std.sys.Process } fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault, std.NotFound } {
+    let store = "/store-hm-${tag}"
+    let cache = "/cache-hm-${tag}"
+    std.sys.Fs.make_dir_all(cache)?
+    let cuts = blood.store_v2.Cuts {}
+    blood.store_v2.initialize(store, IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+    let owner = blood.store_v2.recover_tip(store)?
+    let all_caps = blood.Cap.Unsafe.bit() | blood.Cap.Clock.bit() | blood.Cap.Env.bit() | blood.Cap.Fs.bit() | blood.Cap.Ffi.bit()
+    let std_pkg = blood.PkgMeta {
+        id: blood.PackageId.of_root("std")
+        trust: .Std
+        allow_ffi: true
+        is_root: true
+        is_external: false
+        caps: all_caps
+        test_caps: all_caps
+        root: "std"
+        entry: ""
+    }
+    let std_q = blood.PkgMeta { trust, ..std_pkg.clone() }
+    let names = Map.new<blood.PackageId, str>()
+    names.insert(std_pkg.id, "std")
+    let asserts_src = """
+namespace std;
+pub service std.r#test.Asserts { fn check(site: u64, ok: bool); }
+pub layer std.r#test.RecordAsserts: std.r#test.Asserts { fn check(site: u64, ok: bool) = @intrinsic("test_check"); }
+"""
+    let delta = blood.ingest.IngestDelta {
+        pkgs: [std_pkg]
+        ops: [
+            .Upsert { unit: blood.ingest.SourceUnit { path: "std/asserts.blood", batch: "std", text: asserts_src } }
+            .Upsert { unit: blood.ingest.SourceUnit { path: "std/hm.blood", batch: "std", text: src.clone() } }
+        ]
+    }
+    let registry: Vec<blood.drive.V2Decl> = []
+    let sites = blood.drive.ImportSites {}
+    let edits = blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, names, mut registry, mut sites)?
+    let _ = ingest_k2(mut owner, move edits)?
+    let by_name = Map.new<str, blood_core.DefId>()
+    for entry in owner.admit_catalog()? {
+        by_name.insert(blood.ingest.vis_label(display_name(entry.name)), entry.id)
+    }
+    let roots: Vec<blood_core.Product> = []
+    for tn in test_names {
+        let tid = by_name.get_cloned(tn) ?? fail std.NotFound {}
+        roots.push(member_product(tid, .Test))
+    }
+    for an in access_names {
+        let aid = by_name.get_cloned(an) ?? fail std.NotFound {}
+        roots.push(member_product(aid, .Access))
+    }
+    let req = cutoff_request()
+    req.cache_dir = cache
+    req.scope = .Roots(roots)
+    req.index = .Selection
+    req.workers = 1
+    req.copy_answers = false
+    req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "x86_64-unknown-linux-gnu", dev_image: false }))
+    req.parameters.insert(pkg_meta_key("std"), blood_core.packed(std_q))
+    let cs = QuerySession.check(move owner, req)?
+    (cs, by_name)
+}
+
+priv fn si_host_mask_spec_flags(mut cs: QuerySession, link: LinkInputs, def_id: blood_core.DefId) -> Vec<u8> needs { std.sys.Fs } fails { QueryFault, blood_core.ReadFault, std.NotFound } {
+    let out: Vec<u8> = []
+    for row in link.units {
+        if row.key.id == def_id && row.key.specialization is .Some(_) {
+            let raw = cs.output(row.key.instance(), .Body)? ?? fail std.NotFound {}
+            let body = decode_answer<UnitBody>(raw)?
+            out.push(body.flags.bits)
+        }
+    }
+    out
+}
+
+priv fn si_host_mask_direct_solve(
+    label: str,
+    trust: blood.PackageTrust,
+    move node: blood.SigNode,
+    own: Option<u32>,
+    callee_reach: u32,
+) -> u32 fails { blood_core.ReadFault, ConductFault } {
+    let snap = blood_core.SnapshotId { root: blood_core.digest("si.host_mask.direct", b"0") }
+    let self_id = blood_core.DefId { hi: 821u64, lo: 1u64 }
+    let callee_id = blood_core.DefId { hi: 821u64, lo: 2u64 }
+    let u64_types = blood.Types { nodes: [.Int { signed: false, bits: 64 }] }
+    let own_sig = blood.Sig { hash: blood.Hash { a: 1u64, b: 0u64, c: 0u64, d: 0u64 }, generics: [], types: u64_types.clone(), node }
+    let callee_sig = blood.Sig {
+        hash: blood.Hash { a: 2u64, b: 0u64, c: 0u64, d: 0u64 }
+        generics: []
+        types: u64_types.clone()
+        node: blood.SigNode.Fn {
+            params: [], ret: blood.TY_ZERO, needs: [], fails: []
+            has_requires: false, intrinsic: .None, inline: false, budget: .None, from: []
+        }
+    }
+    let cfg = blood.cfg.Cfg { types: u64_types, entry: blood.Ordinal.of(0) }
+    let t0: blood.cfg.TempId = blood.Ordinal.of(0)
+    let o0: blood.cfg.OpId = blood.Ordinal.of(0)
+    blood.Column.append(mut cfg.temps, blood.TY_ZERO)
+    blood.Column.append(mut cfg.ops, blood.cfg.Op.Call { dst: t0, callee: blood.Callee.Slot { slot: 0u16 }, args: [], type_args: [], evidence: [], conventions: [] })
+    blood.Column.append(mut cfg.blocks, blood.cfg.Block { ops: [o0], term: .Return { value: t0 }, loop_head: .None })
+    let env = blood.Sigs {
+        lineages: [
+            blood.DefSubject.Definition { hi: self_id.hi, lo: self_id.lo }
+            blood.DefSubject.Definition { hi: callee_id.hi, lo: callee_id.lo }
+        ]
+        slot: [1u32]
+        defs: [
+            blood.Hash { a: 11u64, b: 0u64, c: 0u64, d: 0u64 }
+            blood.Hash { a: 12u64, b: 0u64, c: 0u64, d: 0u64 }
+        ]
+        sigs: [own_sig, callee_sig]
+        edges: [[], []]
+    }
+    let rec = WaveRecorder.new(snap, member_product(self_id, .Instance))
+    rec.inputs.insert(
+        blood.store_v2.member(self_id, .Binding),
+        blood.store_v2.InputValue { bytes: .Some(blood_core.packed(blood_core.DefName { pkg: "std", ns: "std.rt", label: label.clone() })), stability: .Sealed },
+    )
+    rec.inputs.insert(
+        blood.store_v2.member(callee_id, .Binding),
+        blood.store_v2.InputValue { bytes: .Some(blood_core.packed(blood_core.DefName { pkg: "std", ns: "std.rt", label: "impure_callee" })), stability: .Sealed },
+    )
+    let meta = blood.PkgMeta {
+        id: blood.PackageId.of_root("std"), root: "std", entry: "", trust
+        allow_ffi: true, is_root: false, is_external: false, caps: 0u32, test_caps: 0u32
+    }
+    rec.pinned.insert(pkg_meta_key("std"), blood_core.packed(meta))
+    let cfacts = blood.FactsSig {
+        hash: blood.zero_hash(), reads: [], changes: [], origins: [[]]
+        total: true, deterministic: true, worker_sync: true, transient: [], lent_only: []
+        result_origins: [[]], host_reach: callee_reach
+    }
+    cfacts.hash = blood.own.sig_hash(cfacts)
+    rec.outputs.insert(
+        output_key(member_product(callee_id, .Access), .ControlFlowLoan),
+        .Some(.Ready(blood_core.packed(BodyFactsSig { sig: .Some(cfacts) }))),
+    )
+    let solved = inst_solve(mut rec, blood.link.InstanceInput { cfg, env, args: [] }, own)?
+    solved.host_reach
+}
+
+test "stage_inst: inst_solve masks host_reach for vouched std runtime boundaries only" {
+    let src = """
+namespace std.sys;
+pub extern service HostExt { fn c_ping() -> u64 = "c_ping"; }
+pub service Dummy { fn get() -> u64; fn poke() -> u64; }
+pub layer HostDummy: Dummy { fn get() -> u64 { 1u64 } fn poke() -> u64 { provide { HostExt } { HostExt.c_ping() } } }
+pub service Fs { fn exists() -> u64; }
+pub layer PureFs: Fs { fn exists() -> u64 { 1u64 } }
+pub layer SystemFs: Fs { fn exists() -> u64 { provide { HostExt } { HostExt.c_ping() } } }
+pub fn set_file_mode(fd: u64) -> u64 needs { Fs } { Fs.exists() + provide { HostDummy } { Dummy.get() } + fd }
+
+namespace std.rt;
+pub fn check_ok(ok: bool) needs { std.r#test.Asserts } { std.r#test.Asserts.check(0u64, ok) }
+pub fn hot_slot_reserve<T>(x: T) -> u64 { let _ = x; provide { std.sys.HostDummy } { std.sys.Dummy.get() } }
+pub fn arena_alloc<T>(n: u64, x: T) -> u64 {
+    if n == 0u64 { provide { std.sys.HostDummy } { std.sys.Dummy.get() } }
+    else { arena_alloc(n - 1u64, x) }
+}
+pub fn other_rt_gen<T>(x: T) -> u64 { let _ = x; provide { std.sys.HostDummy } { std.sys.Dummy.get() } }
+
+test "t_gen_boundary" { let _ = hot_slot_reserve(1u64); () }
+test "t_rec_boundary" { let _ = arena_alloc(0u64, 1u64); () }
+test "t_needs_boundary_pure" { provide { std.sys.PureFs } { let _ = std.sys.set_file_mode(0u64); () } }
+test "t_needs_boundary_host" { provide { std.sys.SystemFs } { let _ = std.sys.set_file_mode(0u64); () } }
+test "t_non_boundary" { let _ = other_rt_gen(1u64); () }
+test "slab_reset" { let v = provide { std.sys.HostDummy } { std.sys.Dummy.get() }; check_ok(v == 1u64) }
+"""
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let tnames: Vec<str> = [
+                "std.rt.t_gen_boundary",
+                "std.rt.t_rec_boundary",
+                "std.rt.t_needs_boundary_pure",
+                "std.rt.t_needs_boundary_host",
+                "std.rt.t_non_boundary",
+                "std.rt.slab_reset",
+            ]
+            let anames: Vec<str> = [
+                "std.rt.hot_slot_reserve",
+                "std.rt.arena_alloc",
+                "std.sys.set_file_mode",
+                "std.rt.slab_reset",
+            ]
+            let (cs, by_name) = si_host_mask_run("std", .Std, src, tnames, anames)?
+            defer cs.close()
+            if !cs.is_clean() {
+                let fault = decode_answer<blood.drive_core.Fault>(cs.result.issues[0].fault)?
+                assert "std: ${blood.diag.render_fault(fault, .Compact)}" == ""
+            }
+            for an in anames {
+                let aid = by_name.get_cloned(an) ?? fail std.NotFound {}
+                let raw = cs.output(member_product(aid, .Access), .CheckedUnit)? ?? fail std.NotFound {}
+                let au = decode_answer<AccessUnit>(raw)?
+                assert au is .Solved(BodyMemberSealed { kind: .Template { .. }, .. })
+            }
+            let spec_cases: Vec<(str, str, u8, TestTier)> = [
+                ("std.rt.t_gen_boundary", "std.rt.hot_slot_reserve", 0u8, TestTier.Pure),
+                ("std.rt.t_rec_boundary", "std.rt.arena_alloc", 0u8, TestTier.Pure),
+                ("std.rt.t_needs_boundary_pure", "std.sys.set_file_mode", 0u8, TestTier.Sandboxed),
+                ("std.rt.t_non_boundary", "std.rt.other_rt_gen", UNIT_FLAG_PROCESS, TestTier.HostEffectful),
+            ]
+            for (tn, dn, want_proc, want_tier) in spec_cases {
+                let did = by_name.get_cloned(dn) ?? fail std.NotFound {}
+                let link = cs.selected_link(member_product(by_name.get_cloned(tn) ?? fail std.NotFound {}, .Test))?
+                let flags = si_host_mask_spec_flags(mut cs, link, did)?
+                assert flags.len() == 1 && (flags[0] & UNIT_FLAG_PROCESS) == want_proc
+                assert link.cones.len() == 1 && link.cones[0].tier == want_tier
+            }
+            for tn in ["std.rt.t_needs_boundary_host", "std.rt.slab_reset"] {
+                let link = cs.selected_link(member_product(by_name.get_cloned(tn) ?? fail std.NotFound {}, .Test))?
+                assert link.cones.len() == 1 && link.cones[0].tier == TestTier.HostEffectful
+            }
+            let (cs_u, by_u) = si_host_mask_run("user", .User, src, ["std.rt.t_gen_boundary", "std.rt.t_rec_boundary", "std.rt.t_needs_boundary_pure"], [])?
+            defer cs_u.close()
+            assert cs_u.is_clean()
+            for tn in ["std.rt.t_gen_boundary", "std.rt.t_rec_boundary", "std.rt.t_needs_boundary_pure"] {
+                let link = cs_u.selected_link(member_product(by_u.get_cloned(tn) ?? fail std.NotFound {}, .Test))?
+                assert link.cones.len() == 1 && link.cones[0].tier == TestTier.HostEffectful
+            }
+        }
+    }
+
+    // Direct `inst_solve` checks for lifted callbacks (`own == .None`), non-`Fn` owners (`.Layer`),
+    // private bindings, unvouched `std`, and out-of-bounds `own` indices.
+    let ffi = blood.Cap.Ffi.bit()
+    let fn_node = blood.SigNode.Fn {
+        params: [], ret: blood.TY_ZERO, needs: [], fails: []
+        has_requires: false, intrinsic: .None, inline: false, budget: .None, from: []
+    }
+    let layer_node = blood.SigNode.Layer { services: [], self_ty: .None, params: [], needs: [] }
+    let priv_lbl = blood.ingest.vis_private_key("std/hm.blood", "hot_slot_reserve")
+    assert si_host_mask_direct_solve("hot_slot_reserve", .Std, fn_node.clone(), .Some(0u32), ffi)? == 0u32
+    assert si_host_mask_direct_solve("hot_slot_reserve", .User, fn_node.clone(), .Some(0u32), ffi)? == ffi
+    assert si_host_mask_direct_solve(priv_lbl, .Std, fn_node.clone(), .Some(0u32), ffi)? == ffi
+    assert si_host_mask_direct_solve("hot_slot_reserve", .Std, fn_node.clone(), .None, ffi)? == ffi
+    assert si_host_mask_direct_solve("hot_slot_reserve", .Std, move layer_node, .Some(0u32), ffi)? == ffi
+    let bad_own = try { let _ = si_host_mask_direct_solve("hot_slot_reserve", .Std, move fn_node, .Some(99u32), ffi)?; false }
+        catch { blood_core.ReadFault.Inconsistent => true, other => fail other }
+    assert bad_own
+}
+
+/// A single-block probe function running `ops` over `reg_types` and terminating in `term`.
+priv fn si_nondet_probe_fn(move reg_types: Vec<u32>, move ops: Vec<compiler.BirOp>, term: compiler.BirTerminator, return_type: u32) -> compiler.BirFunction {
+    let insts: Vec<compiler.BirInst> = []
+    for op in move ops { insts.push(compiler.BirInst { op: move op, origin: Option.None, body_start: 0, body_len: 0 }) }
+    let flags = compiler.RcFlags { needs_zero: false, borrowed: false }
+    let own = compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes: [] }
+    let counted = compiler.FnOwnership {
+        regs: Vec.filled(reg_types.len(), flags),
+        slots: [],
+        blocks: [compiler.BlockOwnership { dead_on_entry: [], entry: [], insts: Vec.filled(insts.len(), own) }]
+    }
+    let b = compiler.BirBlock { id: 0, label: "entry", insts, term: term.clone(), loop_origin: Option.None }
+    compiler.BirFunction {
+        counted: Option.Some(counted), def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type, slots: [], reg_types, blocks: [b], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: []
+    }
+}
+
+/// A single-unit `LinkUnit` carrying `body` over unit types `Unit` and `Bool`, with its one ref naming `id`.
+priv fn si_nondet_probe_lu(id: blood.Hash, move strings: Vec<str>, move body: Vec<u8>) -> blood.link.LinkUnit {
+    let refs: Vec<Option<blood.Hash>> = [Option.Some(id)]
+    blood.link.LinkUnit {
+        id,
+        unit: blood.Unit {
+            hash: id,
+            strings,
+            types: [compiler.BirTypeNode.Unit, compiler.BirTypeNode.Bool],
+            refs: [blood.UnitRef.Here],
+            body,
+            type_args: [],
+        },
+        refs,
+    }
+}
+
+test "a host read overrides VM steps and raw memory in the same unit" {
+    let ret = compiler.BirTerminator.Return { value: 0, origin: .None }
+    let ops: Vec<compiler.BirOp> = [.PerfCounter { dst: 0, counter: .Steps }, .RtLoadU64 { dst: 1, base: 0, off: 0 }]
+    let guarded = inst_fn_tier(si_nondet_probe_fn([0, 0], ops.clone(), ret, 0))
+    assert guarded is .RunDependent && !guarded.cacheable()
+    assert guarded.worst(.HostEffectful) is .HostEffectful
+    assert TestTier.from_flags(guarded.flags() | UNIT_FLAG_CCALL) is .HostEffectful
+    ops.push(.MonotonicNs { dst: 2 })
+    assert inst_fn_tier(si_nondet_probe_fn([0, 0, 0], ops, ret, 0)) is .HostEffectful
+
+    let place = compiler.BirPlace { root: 0, projections: [] }
+    let slice_ops: Vec<compiler.BirOp> = [
+        .RtSliceFromParts { dst: 1, elem_ty: 0, place, data: 0, len: 0 },
+    ]
+    assert inst_fn_tier(si_nondet_probe_fn([0, 0], slice_ops.clone(), ret, 0)) is .RunDependent
+    slice_ops.push(.MonotonicNs { dst: 2 })
+    assert inst_fn_tier(si_nondet_probe_fn([0, 0, 0], slice_ops, ret, 0)) is .HostEffectful
+
+    let buf_ops: Vec<compiler.BirOp> = [
+        .RtBufFromParts { dst: 1, elem_ty: 0, elem_size: 1, data: 0, len: 0, cap: 0 },
+    ]
+    assert inst_fn_tier(si_nondet_probe_fn([0, 0], buf_ops.clone(), ret, 0)) is .RunDependent
+    buf_ops.push(.MonotonicNs { dst: 2 })
+    assert inst_fn_tier(si_nondet_probe_fn([0, 0, 0], buf_ops, ret, 0)) is .HostEffectful
+}
+
+/// Run `stage_inst` on a nondeterministic concrete `() -> ()` unit and return `(body.flags.bits, calls.len())`.
+priv fn si_run_dependent_gate_probe(
+    pkg: str,
+    std_trust: Option<blood.PackageTrust>,
+    with_call: bool,
+    move ops: Vec<compiler.BirOp>,
+) -> (u8, u64) fails { blood_core.ReadFault, std.Malformed, blood.Unsupported, std.NotFound } {
+    let snap = blood_core.SnapshotId { root: blood_core.digest("si.run_dependent.gate", b"0") }
+    let self_id = blood_core.DefId { hi: 822u64, lo: 1u64 }
+    let callee_id = blood_core.DefId { hi: 822u64, lo: 2u64 }
+    let self_subj = blood.DefSubject.Definition { hi: self_id.hi, lo: self_id.lo }
+    let inst_id = blood.link.inst_hash_canonical(blood.link.key_blank(self_subj, .None))
+    let unit_types = blood.Types { nodes: [.Unit] }
+    let fn_node = blood.SigNode.Fn {
+        params: [], ret: blood.TY_ZERO, needs: [], fails: []
+        has_requires: false, intrinsic: .None, inline: false, budget: .None, from: []
+    }
+    let self_hash = blood.Hash { a: 21u64, b: 0u64, c: 0u64, d: 0u64 }
+    let callee_hash = blood.Hash { a: 22u64, b: 0u64, c: 0u64, d: 0u64 }
+    let self_row = FrontSigRow {
+        lin: as_lineage(self_id), def_hash: self_hash
+        sig: blood.Sig { hash: blood.Hash { a: 1u64, b: 0u64, c: 0u64, d: 0u64 }, generics: [], types: unit_types.clone(), node: fn_node.clone() }
+        edges: [], impl_entry: .None
+    }
+    let ret = compiler.BirTerminator.Return { value: 0, origin: .None }
+    let f = si_nondet_probe_fn([0u32, 1u32, 1u32], move ops, ret, 0u32)
+    f.slots = [compiler.BirSlot { id: 0u32, name: "s", ty: 0u32, kind: .Local }]
+    if f.counted is .Some(c) {
+        let next = c.clone()
+        next.slots = [compiler.RcFlags { needs_zero: false, borrowed: false }]
+        next.blocks[0].entry = [.Init]
+        f.counted = .Some(next)
+    }
+    let strings: Vec<str> = []
+    let idx = Map.new<str, u64>()
+    let body_bytes = blood.link.write_function_indexed(f, mut strings, mut idx, compiler.WIRE_VERSION)?
+    let urefs: Vec<blood.UnitRef> = [blood.UnitRef.Here]
+    let slot_lineages: Vec<Option<blood.ingest.Lineage>> = []
+    if with_call {
+        urefs.push(blood.UnitRef.Slot { slot: blood.SlotPath { slots: [0u16] }, type_args: [], evidence: [] })
+        slot_lineages.push(.Some(as_lineage(callee_id)))
+    }
+    let unit = blood.Unit {
+        hash: inst_id, strings,
+        types: [compiler.BirTypeNode.Unit, compiler.BirTypeNode.Scalar { scalar: .U64 }],
+        refs: urefs, body: body_bytes, type_args: [],
+    }
+    let facts = blood.FactsSig {
+        hash: blood.zero_hash(), reads: [], changes: [], origins: [[]]
+        total: true, deterministic: false, worker_sync: true, transient: [], lent_only: []
+        result_origins: [[]], host_reach: 0u32
+    }
+    facts.hash = blood.own.sig_hash(facts)
+    let member = BodyMemberSealed {
+        lin: as_lineage(self_id), def_hash: self_hash
+        kind: .Concrete { cfg: blood.cfg.Cfg { entry: blood.Ordinal.of(0) }, slot_lineages, unit }
+        facts_sig: BodyFactsSig { sig: .Some(facts) }
+    }
+    let rec = WaveRecorder.new(snap, member_product(self_id, .Instance))
+    rec.inputs.insert(
+        blood.store_v2.member(self_id, .Binding),
+        blood.store_v2.InputValue { bytes: .Some(blood_core.packed(blood_core.DefName { pkg: pkg.clone(), ns: pkg.clone(), label: "probe" })), stability: .Sealed },
+    )
+    rec.outputs.insert(
+        output_key(member_product(self_id, .Contract), .Signature),
+        .Some(.Ready(blood_core.packed(SigShellRow { row: self_row }))),
+    )
+    rec.outputs.insert(
+        output_key(member_product(self_id, .Access), .CheckedUnit),
+        .Some(.Ready(blood_core.packed(AccessUnit.Solved(member)))),
+    )
+    if with_call {
+        let callee_row = FrontSigRow {
+            lin: as_lineage(callee_id), def_hash: callee_hash
+            sig: blood.Sig { hash: blood.Hash { a: 2u64, b: 0u64, c: 0u64, d: 0u64 }, generics: [], types: unit_types, node: fn_node }
+            edges: [], impl_entry: .None
+        }
+        rec.inputs.insert(
+            blood.store_v2.member(callee_id, .Binding),
+            blood.store_v2.InputValue { bytes: .Some(blood_core.packed(blood_core.DefName { pkg: pkg.clone(), ns: pkg.clone(), label: "callee" })), stability: .Sealed },
+        )
+        rec.outputs.insert(
+            output_key(member_product(callee_id, .Contract), .Signature),
+            .Some(.Ready(blood_core.packed(SigShellRow { row: callee_row }))),
+        )
+    }
+    rec.pinned.insert(instance_target_key(), blood_core.packed(InstanceTarget { runtime: [], dev_image: false }))
+    match std_trust {
+        .Some(trust) => {
+            let meta = blood.PkgMeta {
+                id: blood.PackageId.of_root("std"), root: "std", entry: "", trust
+                allow_ffi: true, is_root: false, is_external: false, caps: 0u32, test_caps: 0u32
+            }
+            rec.pinned.insert(pkg_meta_key("std"), blood_core.packed(meta))
+        }
+        .None => {
+            rec.inputs.insert(pkg_meta_key("std"), blood.store_v2.InputValue { bytes: .None, stability: .Sealed })
+        }
+    }
+    let outs = stage_inst(mut rec, member_product(self_id, .Instance))?
+    let bits: Option<u8> = .None
+    let n_calls: Option<u64> = .None
+    for o in outs {
+        match o.facet {
+            .Body => if o.answer is .Ready(bytes) { bits = .Some(decode_answer<UnitBody>(bytes.view_of())?.flags.bits) }
+            .Calls => if o.answer is .Ready(bytes) { n_calls = .Some(decode_answer<Vec<UnitCall>>(bytes.view_of())?.len()) }
+            _ => {}
+        }
+    }
+    (bits ?? fail std.NotFound {}, n_calls ?? fail std.NotFound {})
+}
+
+test "stage_inst gates RunDependent on trusted std and keeps unproved pure std leaves host-effectful" {
+    let unit_ok = compiler.BirOp.Const { dst: 0, value: compiler.BirLiteral.Unit }
+    let steps_ops: Vec<compiler.BirOp> = [compiler.BirOp.PerfCounter { dst: 1, counter: .Steps }, unit_ok.clone()]
+    let raw_ops: Vec<compiler.BirOp> = [compiler.BirOp.RtLoadU64 { dst: 2, base: 1, off: 1 }, unit_ok.clone()]
+    let slice_ops: Vec<compiler.BirOp> = [
+        .RtSliceFromParts {
+            dst: 2, elem_ty: 1,
+            place: compiler.BirPlace { root: 0, projections: [] },
+            data: 1, len: 1,
+        },
+        unit_ok.clone(),
+    ]
+    let buf_ops: Vec<compiler.BirOp> = [
+        .RtBufFromParts { dst: 2, elem_ty: 1, elem_size: 1, data: 1, len: 1, cap: 1 },
+        unit_ok.clone(),
+    ]
+    let pure_ops: Vec<compiler.BirOp> = [unit_ok]
+
+    // Trusted std leaves (and callers) carrying Steps or raw-mem stay RunDependent without UNIT_FLAG_PROCESS.
+    for with_call in [false, true] {
+        let want_calls: u64 = if with_call { 1u64 } else { 0u64 }
+        for ops in [steps_ops.clone(), raw_ops.clone(), slice_ops.clone(), buf_ops.clone()] {
+            let (ok_bits, ok_calls) = si_run_dependent_gate_probe("std", .Some(.Std), with_call, ops.clone())?
+            assert ok_calls == want_calls && (ok_bits & UNIT_FLAG_RUN_DEPENDENT) != 0u8 && (ok_bits & UNIT_FLAG_PROCESS) == 0u8
+            assert TestTier.from_flags(ok_bits) is .RunDependent
+
+            // Untrusted `std` (User), missing `std` metadata, and non-`std` packages all downgrade to UNIT_FLAG_PROCESS
+            // without setting UNIT_FLAG_RUN_DEPENDENT (both as leaves and when `scan_calls.len() > 0`).
+            for (pkg, trust) in [("std", Option<blood.PackageTrust>.Some(.User)), ("std", .Some(.Compiler)), ("std", .None), ("app", .Some(.Std))] {
+                let (bad_bits, bad_calls) = si_run_dependent_gate_probe(pkg, trust, with_call, ops.clone())?
+                assert bad_calls == want_calls && (bad_bits & UNIT_FLAG_PROCESS) != 0u8 && (bad_bits & UNIT_FLAG_RUN_DEPENDENT) == 0u8
+                assert TestTier.from_flags(bad_bits) is .HostEffectful
+            }
+        }
+    }
+
+    // A nondeterministic trusted std leaf with a locally Pure body has no visible reason, so it stays UNIT_FLAG_PROCESS;
+    // when it calls a child (`scan_calls.len() > 0`), the child contributes its own tier on close.
+    let (leaf_bits, leaf_calls) = si_run_dependent_gate_probe("std", .Some(.Std), false, pure_ops.clone())?
+    assert leaf_calls == 0u64 && (leaf_bits & UNIT_FLAG_PROCESS) != 0u8 && (leaf_bits & UNIT_FLAG_RUN_DEPENDENT) == 0u8
+    let (call_bits, call_calls) = si_run_dependent_gate_probe("std", .Some(.Std), true, pure_ops)?
+    assert call_calls == 1u64 && (call_bits & UNIT_FLAG_PROCESS) == 0u8 && (call_bits & UNIT_FLAG_RUN_DEPENDENT) == 0u8
+    assert TestTier.from_flags(call_bits) is .Pure
+}
+
+test "inst_unit_tier reuses planned or decoded BirFunction and fails closed on corrupt body" {
+    let id = blood.Hash { a: 9101u64, b: 0u64, c: 0u64, d: 0u64 }
+    let det_ops: Vec<compiler.BirOp> = [compiler.BirOp.Const { dst: 0, value: compiler.BirLiteral.Unit }]
+    let det_fn = si_nondet_probe_fn([0u32], det_ops.clone(), compiler.BirTerminator.Return { value: 0, origin: Option.None }, 0u32)
+    let nondet_fn = si_nondet_probe_fn([0u32], det_ops, compiler.BirTerminator.Interrupt { origin: Option.None }, 0u32)
+
+    let (nondet_a, held_a) = inst_unit_tier(si_nondet_probe_lu(id, [], [0xffu8]), Option.Some(det_fn.clone()))
+    assert nondet_a is .Pure && held_a is .Some(_)
+
+    let (nondet_b, held_b) = inst_unit_tier(si_nondet_probe_lu(id, [], [0xffu8]), Option.Some(nondet_fn.clone()))
+    assert nondet_b is .HostEffectful && held_b is .Some(_)
+
+    let det_strings: Vec<str> = []
+    let det_idx = Map.new<str, u64>()
+    let det_body = blood.link.write_function_indexed(det_fn, mut det_strings, mut det_idx, compiler.WIRE_VERSION)?
+    let (nondet_c, held_c) = inst_unit_tier(si_nondet_probe_lu(id, move det_strings, move det_body), Option.None)
+    let .Some(decoded_det) = held_c else { fail std.NotFound {} }
+    assert nondet_c is .Pure && decoded_det.blocks.len() == det_fn.blocks.len() && decoded_det.blocks[0].insts.len() == det_fn.blocks[0].insts.len()
+
+    let nondet_strings: Vec<str> = []
+    let nondet_idx = Map.new<str, u64>()
+    let nondet_body = blood.link.write_function_indexed(nondet_fn, mut nondet_strings, mut nondet_idx, compiler.WIRE_VERSION)?
+    let (nondet_d, held_d) = inst_unit_tier(si_nondet_probe_lu(id, move nondet_strings, move nondet_body), Option.None)
+    let .Some(decoded_nondet) = held_d else { fail std.NotFound {} }
+    assert nondet_d is .HostEffectful && decoded_nondet.blocks.len() == nondet_fn.blocks.len() && decoded_nondet.blocks[0].term is compiler.BirTerminator.Interrupt
+
+    let (nondet_e, held_e) = inst_unit_tier(si_nondet_probe_lu(id, [], [0xffu8]), Option.None)
+    assert nondet_e is .HostEffectful && held_e is .None
+}
+
+priv fn si_collect_closed_unit_fingerprints(prog: ClosedBundle) -> (Vec<(str, blood.link.UnitId, Option<blood.Hash>)>, Set<blood.Hash>) fails { std.NotFound } {
+    let rows: Vec<(str, blood.link.UnitId, Option<blood.Hash>)> = Vec.with_capacity(prog.units.len())
+    let contents = Set.with_capacity<blood.Hash>(prog.units.len())
+    for cu in prog.units {
+        let sym = cu.unit.symbol ?? fail std.NotFound {}
+        rows.push((compiler.symbol_wire_name(sym), cu.id, cu.unit.inst_digest))
+        let _ = contents.insert(cu.content)
+    }
+    rows.sort_unstable_by(|a: (str, blood.link.UnitId, Option<blood.Hash>), b: (str, blood.link.UnitId, Option<blood.Hash>)| -> std.Ordering {
+        a.0.cmp(b.0)
+    })
+    (rows, contents)
+}
+
+priv fn si_close_in_store(store_dir: str, cache_dir: str, writer: u64, src: str) -> (Vec<(str, blood.link.UnitId, Option<blood.Hash>)>, Set<blood.Hash>) needs { std.sys.Fs, std.sys.Process } fails { blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault, QueryFault, std.NotFound } {
+    std.sys.Fs.make_dir_all(cache_dir)?
+    let cuts = blood.store_v2.Cuts {}
+    blood.store_v2.initialize(store_dir, writer, IMAGE_BRANCH, mut cuts)?
+    let owner = blood.store_v2.recover_tip(store_dir)?
+    let app_pkg = blood.PkgMeta {
+        id: blood.PackageId.of_root("app")
+        trust: .User
+        allow_ffi: false
+        is_root: true
+        is_external: false
+        caps: 0u32
+        test_caps: 0u32
+        root: "app"
+        entry: ""
+    }
+    let names = Map.new<blood.PackageId, str>()
+    names.insert(app_pkg.id, "app")
+    let file = blood.ingest.SourceUnit { path: "app/main.blood", batch: "app", text: src.clone() }
+    let registry: Vec<blood.drive.V2Decl> = []
+    let sites = blood.drive.ImportSites {}
+    let delta = blood.ingest.IngestDelta { pkgs: [app_pkg.clone()], ops: [.Upsert { unit: file }] }
+    let edits = blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, names, mut registry, mut sites)?
+    let _ = ingest_k2(mut owner, move edits)?
+    let main_id: Option<blood_core.DefId> = .None
+    for entry in owner.admit_catalog()? {
+        if entry.name.label == "main" { main_id = .Some(entry.id); break }
+    }
+    let root = member_product(main_id ?? fail std.NotFound {}, .Link)
+    let req = cutoff_request()
+    req.cache_dir = cache_dir.clone()
+    req.scope = .Workspace([root])
+    req.workers = 1
+    req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "x86_64-unknown-linux-gnu", dev_image: true }))
+    req.parameters.insert(pkg_meta_key("app"), blood_core.packed(app_pkg))
+    let cs = QuerySession.check(move owner, req)?
+    defer cs.close()
+    assert cs.is_clean()
+    let prog = cs.closed(root)?
+    si_collect_closed_unit_fingerprints(prog)?
+}
+
+test "stage_inst: specialized symbols and shard inst digests stay identical when earlier declarations shift store DefIds" {
+    let base_body = """
+struct MyStruct { a: u8, b: u64 }
+struct Wrap<T> { inner: T, tag: u8 }
+trait Score { fn score(x: Self) -> u8 }
+impl Score for MyStruct { fn score(x: MyStruct) -> u8 { x.a } }
+fn two<X>(x: X) -> u8 { let _ = x; 2u8 }
+fn call_u8(x: u8, f: |u8| -> u8) -> u8 { f(x) }
+@overflow(wrap)
+fn apply_wrap<T: Score>(move w: Wrap<T>, f: |u8| -> u8) -> u8 {
+    call_u8(f(Score.score(w.inner)), |z: u8| -> u8 { z + 1u8 }) + w.tag
+}
+@overflow(wrap)
+fn main() -> u8 {
+    let s = MyStruct { a: 3u8, b: 10u64 }
+    let w = Wrap { inner: MyStruct { a: 4u8, b: 20u64 }, tag: 5u8 }
+    two(1u8) + two(s) + apply_wrap(move w, |x: u8| -> u8 { x + 2u8 })
+}
+"""
+    let src_plain = "namespace app;\n$base_body"
+    let src_shifted = "namespace app;\nstruct AaaUnused { x: u64 }\nfn a0_unused() -> u8 { 0u8 }\nfn a1_unused() -> u8 { 1u8 }\n$base_body"
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let (rows_a, contents_a) = si_close_in_store("/store_a", "/cache_a", 7u64, src_plain)?
+            let (rows_b, contents_b) = si_close_in_store("/store_b", "/cache_b", 19u64, src_shifted)?
+            // Store-local `DefId`s and writer ids differ, so internal content ids shift...
+            assert contents_a != contents_b
+            // ...while every linked unit symbol, `UnitId`, and `inst_digest` is identical!
+            assert rows_a.len() == rows_b.len() && rows_a.len() >= 6u64
+            let saw_two = 0u64
+            for i in 0u64..rows_a.len() {
+                assert rows_a[i].0 == rows_b[i].0
+                assert rows_a[i].1 == rows_b[i].1
+                assert rows_a[i].2 == rows_b[i].2
+                if rows_a[i].0.starts_with("app:app.two#") { saw_two += 1u64 }
+            }
+            assert saw_two == 2u64
+        }
+    }
+}
+
+test "tape push_hex runs in the VM for short and long slices" (seed: u64, mut t: std.Tape) {
+    let short = ""
+    std.enc.push_hex(mut short, [0xdeu8, 0xadu8, 0xbeu8, 0xefu8], 4)
+    assert short == "deadbeef"
+    let n = 12 + t.pick(40)
+    let raw: Vec<u8> = [t.pick(256).to_u8() for _ in 0..n]
+    let long = "0x"
+    std.enc.push_hex(mut long, raw.view_of(), n)
+    assert long == "0x${std.enc.hex_str(raw.view_of())}"
+}
+
+// Uses `std.Tape` (not `prop` + `std.Gen`) to cover the non-prop `plan_vm_only` taped VM path.
+test "tape into_bytes runs in the VM for empty, short, and heap str" (seed: u64, mut t: std.Tape) {
+    assert "".into_bytes().is_empty()
+    let sso = ""
+    sso.push("ok")
+    assert sso.into_bytes().view_of().eq(b"ok")
+    assert "012345678901234567890123456789".into_bytes().len() == 30
+    let n = 24 + t.pick(40)
+    let want = std.text.repeat("a", n)
+    let b = std.text.repeat("a", n).into_bytes()
+    assert b.len() == n
+    assert b.into_str()? == want
+}

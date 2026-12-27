@@ -1,0 +1,308 @@
+/// WAL sector-mark constants/helpers, in-memory torn-tail detection, and `wal_scan_*`.
+namespace kv;
+
+/// The device sector the WAL is laid out in, counted in file offsets. A crash that loses a write
+/// loses whole sectors (they read back as zeros), or cuts the file short; it never flips a bit.
+priv const WAL_SECTOR: u64 = 512u64
+/// The byte every written sector after the first starts with. Its four set bits mean no single
+/// flipped bit can turn it into the zero a lost sector reads as.
+priv const WAL_SECTOR_MARK: u8 = 0xa5u8
+/// Frame bytes in the first sector, after the 32-byte segment header (which starts with `B2W2`).
+priv const WAL_HEAD_BYTES: u64 = 480u64
+/// Frame bytes in every later sector, after its mark.
+priv const WAL_SECTOR_BYTES: u64 = 511u64
+
+// Offsets below are "slice" offsets: 0 is file offset `WAL_SEG_HEADER_LEN`, where the frames
+// start. Frame offsets count frame bytes only; slice offsets count the marks too.
+
+/// The slice offset just past `n` frame bytes: the file length (less the segment header) once
+/// they are all written. A sector start holds no mark until a byte follows it.
+priv fn wal_phys_end(n: u64) -> u64 {
+    if n <= WAL_HEAD_BYTES { return n }
+    let m: u64 = n - WAL_HEAD_BYTES
+    let part: u64 = m % WAL_SECTOR_BYTES
+    WAL_HEAD_BYTES + (m / WAL_SECTOR_BYTES) * WAL_SECTOR + (if part == 0u64 { 0u64 } else { 1u64 + part })
+}
+
+/// The slice offset of frame byte `n`.
+priv fn wal_phys_at(n: u64) -> u64 {
+    if n < WAL_HEAD_BYTES { return n }
+    let m: u64 = n - WAL_HEAD_BYTES
+    WAL_HEAD_BYTES + (m / WAL_SECTOR_BYTES) * WAL_SECTOR + 1u64 + m % WAL_SECTOR_BYTES
+}
+
+/// The slice offset where the sector holding slice offset `p` starts (its mark, past the first).
+@inline
+priv fn wal_sector_start(p: u64) -> u64 {
+    if p < WAL_HEAD_BYTES { 0u64 } else { WAL_HEAD_BYTES + ((p - WAL_HEAD_BYTES) / WAL_SECTOR) * WAL_SECTOR }
+}
+
+/// The slice offset where the sector after the one holding `p` starts.
+@inline
+priv fn wal_sector_end(p: u64) -> u64 {
+    if p < WAL_HEAD_BYTES { WAL_HEAD_BYTES } else { wal_sector_start(p) + WAL_SECTOR }
+}
+
+/// Appends `frame` at slice offset `at` into `out` as the file holds it: a [[WAL_SECTOR_MARK]]
+/// goes before the first frame byte of every sector after the first, so a written sector is never
+/// all zero however many zeros a value holds.
+priv fn wal_mark_append(frame: [u8], at: u64, mut out: std.bytes.Bytes) {
+    ensure_cap(mut out, out.len() + frame.len + frame.len / WAL_SECTOR_BYTES + 2u64)
+    let p: u64 = at
+    let i: u64 = 0u64
+    while i < frame.len {
+        if p >= WAL_HEAD_BYTES && (p - WAL_HEAD_BYTES) % WAL_SECTOR == 0u64 {
+            out.push_byte(WAL_SECTOR_MARK)
+            p += 1u64
+        }
+        let room: u64 = wal_sector_end(p) - p
+        let take: u64 = if frame.len - i < room { frame.len - i } else { room }
+        out.push_bytes(frame[i..i + take])
+        i += take
+        p += take
+    }
+}
+
+/// Lays out `frame`, appended at slice offset `at`, replacing `out`'s contents.
+priv fn wal_mark_into(frame: [u8], at: u64, mut out: std.bytes.Bytes) { out.clear(); wal_mark_append(frame, at, mut out) }
+
+@inline
+priv fn wal_stage_frame(frame: [u8], at: u64, plain: bool, mut out: std.bytes.Bytes) {
+    if plain { out.push_bytes(frame) } else { wal_mark_append(frame, at, mut out) }
+}
+
+/// Whether `n` frame bytes appended at slice offset `at` land with no mark among them.
+@inline
+priv fn wal_needs_no_marks(at: u64, n: u64) -> bool {
+    if at >= WAL_HEAD_BYTES && (at - WAL_HEAD_BYTES) % WAL_SECTOR == 0u64 { return n == 0u64 }
+    n <= wal_sector_end(at) - at
+}
+
+/// The frame bytes of `phys` (a WAL file after its segment header) with the sector marks taken
+/// out. A mark is [[WAL_SECTOR_MARK]] in a written sector and zero in a lost one; any other byte
+/// there is damage, refused as `Corrupt`.
+priv fn wal_unmark(phys: [u8]) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(phys.len)
+    let s: u64 = if phys.len < WAL_HEAD_BYTES { phys.len } else { WAL_HEAD_BYTES }
+    out.push_bytes(phys[0u64..s])
+    while s < phys.len {
+        let mark: u8 = phys[s]
+        if mark != WAL_SECTOR_MARK && mark != 0u8 { fail Error.Corrupt }
+        let end: u64 = if phys.len - s < WAL_SECTOR { phys.len } else { s + WAL_SECTOR }
+        out.push_bytes(phys[s + 1u64..end])
+        s = end
+    }
+    Vec<u8> { items: std.bytes.Bytes.into_buf(move out) }
+}
+
+/// Where the run of zeros that ends the file starts, at or after slice offset `ps`.
+priv fn wal_zero_suffix(phys: [u8], ps: u64) -> u64 {
+    let z: u64 = phys.len
+    while z > ps && phys[z - 1u64] == 0u8 { z -= 1u64 }
+    z
+}
+
+/// Number of frame bytes whose physical slice offsets lie strictly before `p` (`wal_phys_at(i) < p`
+/// iff `i < wal_logical_before(p)`).
+priv fn wal_logical_before(p: u64) -> u64 {
+    if p <= WAL_HEAD_BYTES { return p }
+    let rem: u64 = p - WAL_HEAD_BYTES
+    let r: u64 = rem % WAL_SECTOR
+    WAL_HEAD_BYTES + (rem / WAL_SECTOR) * WAL_SECTOR_BYTES + (if r == 0u64 { 0u64 } else { r - 1u64 })
+}
+
+/// Whether header byte `i` of a frame a writer would append at `seq` may hold `b`. Only the
+/// magic, version, checksum code, flags, top `body_len` cap bits, and `base_seq` are fixed.
+priv fn wal_header_byte_ok(i: u64, b: u8, seq: u64) -> bool {
+    if i < 4u64 { return b == WAL_MAGIC[i] }
+    if i == 4u64 || i == 5u64 { return b.to_u64() == ((WAL_VERSION.to_u64() >> ((i - 4u64) * 8u64)) & 0xffu64) }
+    if i == 6u64 { return b <= 1u8 }
+    if i == 7u64 { return b <= WAL_FLAG_SYNCED }
+    if i == 15u64 { return b <= 0x3fu8 }
+    if i >= 16u64 && i < 24u64 { return b.to_u64() == ((seq >> ((i - 16u64) * 8u64)) & 0xffu64) }
+    true
+}
+
+/// Checks every written operation header in `body[body_off..)` (bytes before `logical_zs`) against
+/// the frame header's declared `body_len` and `op_count`, using the same verifier as streaming.
+priv fn wal_body_prefix_ok(body: [u8], body_off: u64, declared_body_len: u64, op_count: u32, logical_zs: u64, mut work: WalScanWork) -> bool {
+    let lim: u64 = if logical_zs < body.len { logical_zs } else { body.len }
+    let written_end: u64 = if lim > body_off {
+        let w: u64 = lim - body_off
+        if declared_body_len < w { declared_body_len } else { w }
+    } else { 0u64 }
+    let start: u64 = if body_off < body.len { body_off } else { body.len }
+    let v: WalBodyPrefix = wal_body_prefix_new(declared_body_len, op_count)
+    wal_body_prefix_feed(mut v, body[start..start + written_end])
+    work.tail_steps += v.steps
+    v.fail_at is .None
+}
+
+/// Whether a whole frame header at frame offset `at` with `body_len` body bytes and a `tlen`-byte
+/// tag is a torn tail: the frame runs past the `rel_avail` bytes starting at frame offset `at`, or
+/// its end lost its trailing sector or whole tag to the zeros ending the physical slice at offset `zs`.
+priv fn wal_whole_tail_is_torn(rel_avail: u64, at: u64, body_len: u64, tlen: u64, zs: u64) -> bool {
+    if !fits_to(rel_avail, WAL_HEADER_LEN, body_len) { return true }
+    let rel_tag: u64 = WAL_HEADER_LEN + body_len
+    if !fits_to(rel_avail, rel_tag, tlen) { return true }
+    let tag_off: u64 = at + rel_tag
+    let end: u64 = tag_off + tlen
+    let last_sec: u64 = wal_sector_start(wal_phys_end(end) - 1u64)
+    zs <= wal_phys_at(tag_off) || (last_sec >= WAL_HEAD_BYTES && zs <= last_sec)
+}
+
+/// What the header of the frame expected at frame offset `at` (base_seq `seq`) shows of it.
+@derive(Copy)
+priv enum WalTailHead {
+    /// Not a header this log would write next: a stray byte, a foreign or impossible header, a wrong seq.
+    Bad,
+    /// Every written byte present is what the next header holds, and only trailing zeros / EOF follow it.
+    Cut,
+    /// A whole header whose own CRC and length/sequence invariants hold.
+    Whole { csum: ChecksumKind, body_len: u64, op_count: u32 },
+}
+
+priv fn wal_tail_head(body: [u8], at: u64, seq: u64, logical_zs: u64, mut work: WalScanWork) -> WalTailHead {
+    work.header_probes += 1u64
+    let h_end: u64 = if body.len - at < WAL_HEADER_LEN { body.len } else { at + WAL_HEADER_LEN }
+    let written: u64 = if logical_zs < h_end {
+        if logical_zs < at { at } else { logical_zs }
+    } else { h_end }
+    for k: u64 in at..written {
+        if !wal_header_byte_ok(k - at, body[k], seq) { return WalTailHead.Bad }
+    }
+    if written > at + 16u64 {
+        let bl: u64 = std.bytes.load_u64_le(body, at + 8u64)
+        if bl < WAL_OP_HDR_LEN || bl > WAL_MAX_BODY_LEN { return WalTailHead.Bad }
+    }
+    if written >= at + 28u64 {
+        let bl: u64 = std.bytes.load_u64_le(body, at + 8u64)
+        let bseq: u64 = std.bytes.load_u64_le(body, at + 16u64)
+        let ops: u32 = std.bytes.load_u32_le(body, at + 24u64)
+        if bseq != seq || !wal_header_fields_ok(bl, bseq, ops) { return WalTailHead.Bad }
+    }
+    if fits_to(body.len, at, WAL_HEADER_LEN) && wal_header_crc_ok(body, at) {
+        match wal_decode_header_at(body, at) {
+            .Some(hdr) => {
+                if hdr.base_seq != seq { return WalTailHead.Bad }
+                return WalTailHead.Whole { csum: hdr.csum, body_len: hdr.body_len, op_count: hdr.op_count }
+            }
+            .None => {
+                if written >= at + 28u64 { return WalTailHead.Bad }
+            }
+        }
+    }
+    if written < at + WAL_HEADER_LEN { return WalTailHead.Cut }
+    WalTailHead.Bad
+}
+
+/// Whether the bytes after the last whole frame are what a crash leaves behind. `phys` is the file
+/// after its segment header, `body` its frame bytes ([[wal_unmark]]), and the tail starts at frame
+/// offset `at`, where the frame with base_seq `seq` would go. A crash cuts an append short or loses
+/// trailing sectors of it (leaving zeros to the end of the file), never an interior hole followed
+/// by non-zero bytes, so the tail is torn exactly when:
+/// - it is all zero, or
+/// - every sector touching the written prefix `[ps, zs)` past the first carries [[WAL_SECTOR_MARK]]
+///   (no lost or unmarked sector is followed by any non-zero byte), and
+/// - either the header is cut short by trailing zeros / EOF with every written byte matching the
+///   expected next frame, or the header is whole with a valid CRC and plausible lengths, every
+///   written op header in the body prefix is consistent with `body_len` and `op_count`, and the
+///   frame runs past EOF or lost its trailing sector or whole tag to the zeros ending the file.
+/// Anything else (any non-zero byte after a lost sector, an impossible or inconsistent header, a
+/// flipped bit in a written frame whatever zeros its value holds, a stray byte, a foreign header, a
+/// wrong sequence) is damage: recovery refuses it as `Corrupt` with the file untouched.
+priv fn wal_tail_is_torn(phys: [u8], body: [u8], at: u64, seq: u64, mut work: WalScanWork) -> bool {
+    let ps: u64 = wal_phys_end(at)
+    if ps >= phys.len { return true }
+    let zs: u64 = wal_zero_suffix(phys, ps)
+    work.tail_steps += phys.len - zs
+    if zs == ps { return true }
+    if seq == 0u64 || seq > MAX_SEQ { return false }
+    let s: u64 = if ps <= WAL_HEAD_BYTES { WAL_HEAD_BYTES } else { wal_sector_start(ps) }
+    while s < zs {
+        work.tail_steps += 1u64
+        if phys[s] != WAL_SECTOR_MARK { return false }
+        s += WAL_SECTOR
+    }
+    let logical_zs: u64 = wal_logical_before(zs)
+    match wal_tail_head(body, at, seq, logical_zs, mut work) {
+        WalTailHead.Bad => false
+        WalTailHead.Cut => true
+        WalTailHead.Whole { csum, body_len, op_count } => {
+            let body_off: u64 = at + WAL_HEADER_LEN
+            if !wal_body_prefix_ok(body, body_off, body_len, op_count, logical_zs, mut work) { return false }
+            wal_whole_tail_is_torn(if body.len >= at { body.len - at } else { 0u64 }, at, body_len, wal_tag_len(csum), zs)
+        }
+    }
+}
+
+priv fn wal_scan_and_collect_counted(phys: [u8], min_seq: u64, mut work: WalScanWork) -> (WalScan, Vec<WalFrame>, Vec<u8>) fails { Error } {
+    if phys.len == 0u64 {
+        return (WalScan { valid_end: 0u64, last_seq: min_seq, frame_count: 0u64, had_torn_tail: false }, Vec.new<WalFrame>(), Vec.new<u8>())
+    }
+    let body: Vec<u8> = wal_unmark(phys)?
+    let out: Vec<WalFrame> = Vec.with_capacity<WalFrame>(body.len() / 256u64 + 8u64)
+    let (at, last_seq) = wal_scan_frames(phys, body.view_of(), min_seq, mut out, mut work)?
+    let valid_end: u64 = wal_phys_end(at)
+    (WalScan { valid_end, last_seq, frame_count: out.len(), had_torn_tail: valid_end < phys.len }, out, body)
+}
+
+/// Single-pass WAL scan of `phys` (the file after its segment header) answering the validated
+/// summary, the frame descriptors, and the frame bytes they index (sector marks taken out), so
+/// replay never checksums a frame twice. `valid_end` is a slice offset in `phys`. The bytes after
+/// the last whole frame are cut off only when [[wal_tail_is_torn]] says a crash left them; any
+/// other unreadable tail fails `Corrupt`. Deciding from the first bad frame and the frame chain
+/// after it keeps the scan linear however many forged headers follow.
+priv fn wal_scan_and_collect(phys: [u8], min_seq: u64) -> (WalScan, Vec<WalFrame>, Vec<u8>) fails { Error } {
+    let work: WalScanWork = WalScanWork { header_probes: 0u64, bytes_hashed: 0u64, tail_steps: 0u64 }
+    wal_scan_and_collect_counted(phys, min_seq, mut work)?
+}
+
+/// Whether every sector frame bytes `[at, end)` touch past the first carries [[WAL_SECTOR_MARK]].
+/// [[wal_unmark]] also passes the zero mark of a lost sector, so a frame whose checksum holds over a
+/// sector that reads zero (a lost sector inside a zero-filled value, or a mark flipped to zero) is
+/// not whole: the scan stops before it and [[wal_tail_is_torn]] judges it.
+priv fn wal_frame_marked(phys: [u8], at: u64, end: u64) -> bool {
+    let stop: u64 = wal_phys_end(end)
+    let p: u64 = wal_sector_start(wal_phys_at(at))
+    while p < stop {
+        if p >= WAL_HEAD_BYTES && phys[p] != WAL_SECTOR_MARK { return false }
+        p = wal_sector_end(p)
+    }
+    true
+}
+
+/// Walks the whole, marked frames from the start of `bytes` (the frame bytes of `phys`), checking
+/// the sequence chain, then judges what follows the last one. Answers its end and the last seq.
+priv fn wal_scan_frames(phys: [u8], bytes: [u8], min_seq: u64, mut out: Vec<WalFrame>, mut work: WalScanWork) -> (u64, u64) fails { Error } {
+    let at: u64 = 0u64
+    let last_seq: u64 = min_seq
+    let has_prev: bool = false
+    let prev_end_seq: u64 = 0u64
+    loop {
+        match wal_frame_at_counted(bytes, at, mut work) {
+            .Some(f) => {
+                if !wal_frame_marked(phys, at, f.end) { break }
+                if f.op_count == 0u32 || f.base_seq == 0u64 || f.base_seq > MAX_SEQ
+                    || f.op_count.to_u64() - 1u64 > MAX_SEQ - f.base_seq {
+                    fail Error.Corrupt
+                }
+                if !has_prev && f.base_seq <= min_seq {
+                    fail Error.Corrupt
+                }
+                if has_prev && f.base_seq != prev_end_seq + 1u64 {
+                    fail Error.Corrupt
+                }
+                let end_seq: u64 = f.base_seq + f.op_count.to_u64() - 1u64
+                prev_end_seq = end_seq
+                has_prev = true
+                if end_seq > last_seq { last_seq = end_seq }
+                out.push(f)
+                at = f.end
+            }
+            .None => break
+        }
+    }
+    if wal_phys_end(at) < phys.len && !wal_tail_is_torn(phys, bytes, at, sat_add_u64(last_seq, 1u64), mut work) { fail Error.Corrupt }
+    (at, last_seq)
+}

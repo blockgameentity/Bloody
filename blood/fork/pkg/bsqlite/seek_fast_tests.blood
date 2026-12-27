@@ -1,0 +1,2650 @@
+namespace bsqlite
+
+priv fn seek_borrowed_rowid(mut p: Pager, root: u32, target: i64) -> Option<BorrowedRow> needs { std.sys.Fs } fails { Error } {
+    let (ticket, found, _) = seek_landing(mut p, root, target)?
+    let .Some(cell) = found else { return .None }
+    .Some(BorrowedRow { ticket, cell })
+}
+
+/// None means overflow. Copy out the landing page before calling load_row,
+/// which may evict it while walking the chain.
+priv fn local_record(p: Pager, hit: BorrowedRow) -> Option<[u8]> from { p } fails { Error } {
+    let page = page_view(p, hit.ticket)?
+    let c = hit.cell
+    if c.local != c.total { return .None }
+    if !span_ok(page, c.payload_off, c.total) { fail Error.Corrupt }
+    .Some(page[c.payload_off..(c.payload_off + c.total)])
+}
+
+priv fn seek_image() -> Vec<u8> fails { Error } {
+    let db = numbered_pages(8)?
+    // Two adjacent table cells with rowids 1,2 and integer constants 1,0.
+    let head = b"\x0d\x00\x00\x00\x02\x01\xf8\x00\x01\xf8\x01\xfc"
+    let cells = b"\x02\x01\x02\x09\x02\x02\x02\x08"
+    for i in 0..head.len { db[512 + i] = head[i] }
+    for i in 0..cells.len { db[1016 + i] = cells[i] }
+    db
+}
+
+test "borrowed seek rejects overlapping pointers, nonmonotone keys and cyclic freeblocks before publishing a proof" {
+    provide { std.sys.MemFs } {
+        for damage in 0..3 {
+            let db = seek_image()?
+            if damage == 0 { db[523] = 248 }
+            if damage == 1 { db[1017] = 3 }
+            if damage == 2 {
+                h_put_be16(mut db, 517, 496)
+                h_put_be16(mut db, 513, 500)
+                h_put_be16(mut db, 1012, 500)
+                h_put_be16(mut db, 1014, 4)
+            }
+            std.sys.Fs.write("/bad", db)?
+            let p = test_pager("/bad", 4)?
+            defer Pager.close(move p)
+            for key in [1i64, 2] {
+                assert try { let _ = seek_borrowed_rowid(mut p, 2, key)?; false } catch { e => e is .Corrupt }
+            }
+        }
+    }
+}
+
+test "stack decoder matches record_prefix on unprojected trailing fields and validates projected bounds" {
+    for reserved in [10u8, 11] {
+        let row = [3u8, 9, reserved]
+        assert decode_local_col(row, 0, .Integer, .Null)? is .Int(v) && v == 1
+        assert try { let _ = decode_local_col(row, 1, .Integer, .Null)?; false } catch { e => e is .Unsupported }
+    }
+    assert try { let _ = decode_local_col(b"\x02\x01", 0, .Integer, .Null)?; false } catch { e => e is .Corrupt }
+    assert try { let _ = decode_local_col(b"\x02\x09\x00", 0, .Integer, .Null)?; false } catch { e => e is .Corrupt }
+    assert try { let _ = decode_local_col(b"\x02\x80\x01", 0, .Integer, .Null)?; false } catch { e => e is .Truncated }
+}
+
+test "borrowed seek rejects interior child page 1 on right, first-cell and interpolated descents" {
+    provide { std.sys.MemFs } {
+        // Page 2 = interior table page with 3 separators (keys 10, 20, 30), all children = 1 (corrupt!).
+        let db = numbered_pages(8)?
+        // Header: kind 0x05, free 0, count 3, cell_start 496 (0x01f0), frag 0, right_child 1, ptrs 496, 501, 506
+        let ihdr = b"\x05\x00\x00\x00\x03\x01\xf0\x00\x00\x00\x00\x01\x01\xf0\x01\xf5\x01\xfa"
+        for i in 0..ihdr.len { db[512 + i] = ihdr[i] }
+        let icells = b"\x00\x00\x00\x01\x0a\x00\x00\x00\x01\x14\x00\x00\x00\x01\x1e"
+        for i in 0..icells.len { db[512 + 496 + i] = icells[i] }
+        std.sys.Fs.write("/bad_tree", db)?
+        let p = test_pager("/bad_tree", 4)?
+        defer Pager.close(move p)
+        // First-cell (5 <= 10), interpolated middle (15 in (10,20]), and right-child (40 > 30) all reject child page 1.
+        for key in [5i64, 15, 40] {
+            assert try { let _ = seek_local_rowid(mut p, 2, key)?; false } catch { e => e is .Corrupt }
+        }
+    }
+}
+
+test "stack decoder uses ALTER defaults only for absent fields and applies REAL affinity to signed integer serials" {
+    let old = b"\x03\x00\x02\xff\x7f"
+    assert decode_local_col(old, 0, .Integer, .Int(42))? is .Null
+    assert decode_local_col(old, 1, .Real, .Null)? is .Real(v) && v == -129.0
+    assert decode_local_col(old, 2, .Integer, .Int(42))? is .Int(n) && n == 42
+}
+
+test "borrowed leaf expires on eviction and slot reuse, even when the same row comes back" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/db", seek_image()?)?
+        let p = test_pager("/db", 4)?
+        defer Pager.close(move p)
+        let .Some(old) = seek_borrowed_rowid(mut p, 2, 1)? else { fail Error.Corrupt }
+        let .Some(row) = local_record(p, old)? else { fail Error.Corrupt }
+        assert decode_local_col(row, 0, .Integer, .Null)? is .Int(n) && n == 1
+        evict(mut p, old.ticket.slot)?
+        let .Some(fresh) = seek_borrowed_rowid(mut p, 2, 2)? else { fail Error.Corrupt }
+        assert fresh.ticket.slot == old.ticket.slot
+        assert try { let _ = local_record(p, old)?; false } catch { e => e is .Corrupt }
+        assert local_record(p, fresh)? is .Some
+        assert seek_local_rowid(mut p, 2, 3)? is .Missing
+        let .Local(payload) = seek_local_rowid(mut p, 2, 2)? else { fail Error.Corrupt }
+        assert decode_local_col(payload, 0, .Integer, .Null)? is .Int(v) && v == 0
+    }
+}
+
+test "patch_page retires the layout and borrowed record before a private page is read again" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/db", seek_image()?)?
+        let p = test_pager("/db", 4)?
+        defer Pager.close(move p)
+        let t = fetch(mut p, pg(2), .Current, .Seek)?
+        p.phase = .Editing
+        p.edits.live = .Some(p.snap.head)
+        p.proof = .Closed(p.lease.id, p.snap.id)
+        let version = VersionId { raw: 1 }
+        let copy = fork_frame(mut p, t, version)?
+        assert seek_layout(mut p.pool, copy)?.header.count == 2
+        assert proven_layout(p.pool, copy.tag) is .None
+        patch_page(mut p, WriteTicket { frame: copy, version }, .Fill(11, 1, 248))?
+        let .Some(updated) = resident(p.pool, copy.tag) else { fail Error.Corrupt }
+        assert stale_ticket(p, copy)
+        assert p.pool.frames[updated.slot.raw] is .Some(f) && f.layout is .Unchecked
+        assert try { let _ = seek_layout(mut p.pool, updated)?; false } catch { e => e is .Corrupt }
+    }
+}
+
+test "sparse rowids include both i64 endpoints and overflow hands the owned leaf to the existing reader" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/db", test_bytes(FIXTURE_BASIC))?
+        let p = test_pager("/db", 4)?
+        defer Pager.close(move p)
+        let schema = load_schema(mut p)?
+        let root = schema.tables[0].root
+        for key in [std.i64.MIN, -3, 1, 2, 8, 9, std.i64.MAX] {
+            let .Some(hit) = seek_borrowed_rowid(mut p, root, key)? else { fail Error.Corrupt }
+            assert hit.cell.rowid == key
+        }
+        assert seek_borrowed_rowid(mut p, root, 0)? is .None
+        let .Overflow(hit) = seek_local_rowid(mut p, root, 7)? else { fail Error.Corrupt }
+        assert local_record(p, hit)? is .None
+        let q = parse_select("SELECT length(b) FROM t")?
+        let page = std.bytes.Bytes.new()
+        page.push_bytes(page_view(p, hit.ticket)?)
+        let bytes = std.bytes.Bytes.new()
+        let rec = Rec { types: [], offs: [], body: 0 }
+        let tbl = schema.tables[0]
+        let tref = TableRef { cols: tbl.cols.view_of(), root: tbl.root, without_rowid: tbl.without_rowid, rowid_alias: tbl.rowid_alias, }
+        bind_query(mut q, tref)?
+        q.resident = resident_slots(q, tref)
+        let tail = load_row(mut p, page.view_range(0, usable(p)), hit.cell, q, mut rec, mut bytes)?
+        assert tail.over && rec_val(bytes.view_of(), rec, 1)? is .Text { len, .. } && len == 2000
+    }
+}
+
+test "a cached main leaf cannot hide a poisoned pager or consume a wrapping request counter" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/db", seek_image()?)?
+        let p = test_pager("/db", 4)?
+        defer Pager.close(move p)
+        assert seek_borrowed_rowid(mut p, 2, 1)? is .Some
+        p.requests = std.u64.MAX
+        assert try { let _ = seek_borrowed_rowid(mut p, 2, 1)?; false } catch { e => e is .ResourceLimit }
+        p.phase = .Poisoned
+        assert try { let _ = seek_borrowed_rowid(mut p, 2, 1)?; false } catch { e => e is .Io }
+    }
+}
+
+test "a committed leaf keeps its proof across eviction while a new main generation is proven again" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/db", seek_image()?)?
+        let p = test_pager("/db", 4)?
+        defer Pager.close(move p)
+        let .Some(first) = seek_borrowed_rowid(mut p, 2, 1)? else { fail Error.Corrupt }
+        let tag = first.ticket.tag
+        let .Some(known) = proven_layout(p.pool, tag) else { fail Error.Corrupt }
+        assert known.header.count == 2 && known.low == 1 && known.high == 2
+        evict(mut p, first.ticket.slot)?
+        assert resident(p.pool, tag) is .None && proven_layout(p.pool, tag) is .Some
+        let .Some(again) = seek_borrowed_rowid(mut p, 2, 2)? else { fail Error.Corrupt }
+        assert again.ticket.tag == tag && stale_ticket(p, first.ticket)
+        assert p.pool.frames[again.ticket.slot.raw] is .Some(f) && f.layout is .Table(_, l) && l == known
+        // Nonmonotone keys under a later main epoch: that tag has no proof.
+        let fd = std.sys.Fs.open("/db", .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        write_exact(fd, 1017, b"\x03")?
+        p.snap.main_epoch = tick(mut p.clock)?
+        let next = Tag { page: tag.page, version: .Main(p.snap.main_epoch) }
+        for key in [1i64, 2] {
+            assert try { let _ = seek_borrowed_rowid(mut p, 2, key)?; false } catch { e => e is .Corrupt }
+        }
+        assert proven_layout(p.pool, next) is .None && proven_layout(p.pool, tag) is .Some
+        let .Some(old) = resident(p.pool, tag) else { fail Error.Corrupt }
+        assert seek_layout(mut p.pool, old)? == known
+    }
+}
+
+priv fn ix_rows(mut db: Database, sql: str, params: [OwnedVal]) -> str needs { std.sys.Fs } fails { Error } {
+    fs_prepared(mut db, sql, params)?
+}
+
+priv fn ix_exec_param(mut db: Database, sql: str, params: [OwnedVal]) needs { std.sys.Fs } fails { Error } {
+    let st = db.prepare(sql)?
+    let run = try {
+        for i in 0..params.len { st.bind((i + 1).to_u32(), params[i].clone())? }
+        if st.step(mut db)? != .Done { fail Error.Corrupt }
+    }
+    checked_finish(move st, mut db)?
+    if run is .Err(e) { fail e }
+}
+
+test "index: WITHOUT ROWID clustered seek, composite PK, hints, overflow and tiny pool" {
+    provide { std.sys.MemFs } {
+        let big = "z"
+        for _ in 0..600u64 { big.push("x") }
+        {
+            let db = Database.open_writer("/wr_idx.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; CREATE TABLE wr1(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID; CREATE TABLE wr_nc(k TEXT COLLATE NOCASE PRIMARY KEY, v INT) WITHOUT ROWID; CREATE TABLE wr_comp(a INT, b TEXT COLLATE NOCASE, c INT, v TEXT, PRIMARY KEY(a ASC, b DESC, c ASC)) WITHOUT ROWID; CREATE INDEX i_wrc ON wr_comp(c); CREATE TABLE wr_desc(k INT PRIMARY KEY DESC, v INT) WITHOUT ROWID;")?
+            let _ = db.exec("BEGIN; INSERT INTO wr1 VALUES('a',1),('b',2),('k001',10),('k002',20),('k003',30),('$big',99); INSERT INTO wr_nc VALUES('Alpha',1),('beta',2),('Zebra',3),('@tag',4),(x'6162',5),(x'4142',6); INSERT INTO wr_desc VALUES(-10,1),(0,2),(5,3),(10,4),(20,5); COMMIT;")?
+            for i in 10..90u64 {
+                let _ = db.exec("INSERT INTO wr1 VALUES('m$i', $i)")?
+            }
+            for a in [1i64, 2] {
+                for b in ["a", "b", "c", "D"] {
+                    for c in [1i64, 2, 3] {
+                        let _ = db.exec("INSERT INTO wr_comp VALUES($a, '$b', $c, '$a:$b:$c')")?
+                    }
+                }
+            }
+            // Plan selection: clustered PK is used for eq/range; NOT INDEXED stays PrimaryIndex.
+            assert db.query("SELECT v FROM wr1 WHERE k = 'k002'")?.outcome.plan is .IndexEq
+            assert db.query("SELECT v FROM wr1 WHERE k BETWEEN 'k001' AND 'k003'")?.outcome.plan is .IndexRange
+            assert db.query("SELECT v FROM wr1 NOT INDEXED WHERE k = 'k002'")?.outcome.plan is .PrimaryIndex
+            assert db.query("SELECT v FROM wr1 INDEXED BY sqlite_autoindex_wr1_1 WHERE k = 'k002'")?.outcome.plan is .IndexEq
+            assert db.query("SELECT v FROM wr_comp WHERE a = 1 AND b = 'B' AND c = 2")?.outcome.plan is .IndexEq
+            assert db.query("SELECT v FROM wr_comp WHERE a = 1 AND b BETWEEN 'a' AND 'c'")?.outcome.plan is .IndexRange
+
+            // Parameterized lookups, rebinding across text/null/NaN, and overflow key.
+            db.session.pager.fast_paths = false
+            let st_sel = db.prepare("SELECT v FROM wr1 WHERE k = ?1")?
+            assert st_sel.plan.body is .Select
+            checked_finish(move st_sel, mut db)?
+            db.session.pager.fast_paths = true
+            let st = db.prepare("SELECT v FROM wr1 WHERE k = ?1")?
+            let run = try {
+                assert st.plan.body is .Point
+                st.bind(1, .Text(own_bytes(b"k002")))?
+                assert st.step(mut db)? == .Row && test_integer(st, 0)? == 20 && st.step(mut db)? == .Done
+                st.reset(mut db)?
+                st.bind(1, .Text(own_bytes(b"missing")))?
+                assert st.step(mut db)? == .Done
+                st.reset(mut db)?
+                st.bind(1, .Null)?
+                assert st.step(mut db)? == .Done
+                st.reset(mut db)?
+                st.bind(1, .Real(0.0 / 0.0))?
+                assert st.step(mut db)? == .Done
+                st.reset(mut db)?
+                st.bind(1, .Text(std.bytes.of_str(big)))?
+                assert st.step(mut db)? == .Row && test_integer(st, 0)? == 99 && st.step(mut db)? == .Done
+            }
+            checked_finish(move st, mut db)?
+            if run is .Err(e) { fail e }
+
+            // Residual filter after clustered full-PK equality still filters non-matching row.
+            assert ix_rows(mut db, "SELECT v FROM wr1 WHERE k = 'k002' AND v = 999", [])? == ""
+            assert ix_rows(mut db, "SELECT v FROM wr_nc WHERE k = ?1", [.Text(own_bytes(b"ALPHA"))])? == "1\n"
+            assert ix_rows(mut db, "SELECT v FROM wr_nc WHERE k LIKE 'a%' ORDER BY v", [])? == "1\n5\n6\n"
+            assert ix_rows(mut db, "SELECT v FROM wr_desc WHERE k BETWEEN 0 AND 10 ORDER BY k", [])? == "2\n3\n4\n"
+            assert ix_rows(mut db, "SELECT v FROM wr_comp WHERE a = ?1 AND b BETWEEN ?2 AND ?3 ORDER BY v", [.Int(2), .Text(own_bytes(b"a")), .Text(own_bytes(b"c"))])? ==
+                ix_rows(mut db, "SELECT v FROM wr_comp NOT INDEXED WHERE a = 2 AND b BETWEEN 'a' AND 'c' ORDER BY v", [])?
+
+        }
+        // Tiny 4-frame pool parity on multi-page WITHOUT ROWID tree.
+        for sql in [
+            "SELECT v FROM wr1 WHERE k = 'm55'",
+            "SELECT v FROM wr1 WHERE k BETWEEN 'm20' AND 'm30' ORDER BY v",
+            "SELECT v FROM wr1 WHERE k = '$big'",
+        ] {
+            assert b7_pager_sql("/wr_idx.db", 4, sql)? == b7_pager_sql("/wr_idx.db", 0, sql)?
+        }
+    }
+}
+
+test "index: composite narrowing covers ASC, DESC, NULLs, scoring, 5 columns and bound params" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/comp_idx.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT COLLATE NOCASE, v TEXT); CREATE INDEX ia ON t(a); CREATE INDEX iabc ON t(a, b, c); CREATE INDEX iabd ON t(a ASC, b DESC); CREATE INDEX iadd ON t(a DESC, b DESC);")?
+        let _ = db.exec("CREATE TABLE t5(id INTEGER PRIMARY KEY, c1 INT, c2 INT, c3 INT, c4 INT, c5 INT); CREATE INDEX i5 ON t5(c1, c2, c3, c4, c5);")?
+        let _ = db.exec("CREATE TABLE tp(id INTEGER PRIMARY KEY, k INT, v INT); CREATE INDEX ip ON tp(k) WHERE v > 0; INSERT INTO tp VALUES(1,1,1),(2,1,0),(3,1,-2),(4,2,5);")?
+        let rid = 1i64
+        for a in [-1i64, 1, 2, 3] {
+            for b in [-1i64, 5, 10, 15, 20] {
+                for c in ["N", "a1", "A2", "b1", "ab_x"] {
+                    let av = if a < 0 { "NULL" } else { "$a" }
+                    let bv = if b < 0 { "NULL" } else { "$b" }
+                    let cv = if c == "N" { "NULL" } else { "'$c'" }
+                    let _ = db.exec("INSERT INTO t VALUES($rid, $av, $bv, $cv, 'r$rid')")?
+                    rid += 1
+                }
+            }
+        }
+        let _ = db.exec("INSERT INTO t VALUES(900, 1, 10, x'6133', 'blob');")?
+        for i in 1..25i64 {
+            let _ = db.exec("INSERT INTO t5 VALUES($i, $i % 2, ($i / 2) % 2, ($i / 4) % 2, ($i / 8) % 2, $i)")?
+        }
+
+        // Scoring prefers iabc (eq + range or 2-eq) over single-column ia even though ia is first.
+        fresh_catalog(mut db.session)?
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let s = cat.schema.clone()
+        let tbl = s.tables[0]
+        let tref = TableRef { cols: tbl.cols.view_of(), root: tbl.root, without_rowid: tbl.without_rowid, rowid_alias: tbl.rowid_alias }
+        let q_rng = parse_select("SELECT id FROM t WHERE a = 1 AND b BETWEEN 10 AND 15")?
+        bind_query(mut q_rng, tref)?
+        assert choose_index(s, q_rng, tref)? is .Some(p_rng) && p_rng.root == s.indexes[1].root
+        let q_eq2 = parse_select("SELECT id FROM t WHERE a = 1 AND b = 10")?
+        bind_query(mut q_eq2, tref)?
+        assert choose_index(s, q_eq2, tref)? is .Some(p_eq2) && p_eq2.root == s.indexes[1].root
+
+        // Exact parity across hints, ASC/DESC, NULLs, empty bounds, one-sided bounds, missing leading column.
+        let preds = [
+            "a = 1 AND b = 10",
+            "a = 1 AND b BETWEEN 10 AND 15",
+            "a = 1 AND b > 5 AND b < 20",
+            "a = 1 AND b >= 20 AND b <= 5",
+            "a = 1 AND b <= 10",
+            "a = 1 AND b >= 15",
+            "a = 1 AND b > 5 AND b > 10 AND b < 20 AND b <= 15",
+            "a = 1 AND b = 10 AND c LIKE 'a%'",
+            "a = 1 AND b = 10 AND c LIKE 'ab%'",
+            "a = 1 AND b = 10 AND c = 'A1'",
+            "b = 10",
+            "a <= 2",
+            "a >= 2",
+        ]
+        for pred in preds {
+            let base = ix_rows(mut db, "SELECT id FROM t NOT INDEXED WHERE $pred ORDER BY id", [])?
+            for hint in ["", "INDEXED BY iabc", "INDEXED BY iabd", "INDEXED BY iadd", "INDEXED BY ia"] {
+                assert ix_rows(mut db, "SELECT id FROM t $hint WHERE $pred ORDER BY id", [])? == base
+            }
+        }
+        // 5-column composite (4 eq + 1 range).
+        assert ix_rows(mut db, "SELECT id FROM t5 WHERE c1 = 1 AND c2 = 0 AND c3 = 1 AND c4 = 0 AND c5 BETWEEN 1 AND 25 ORDER BY id", [])? ==
+            ix_rows(mut db, "SELECT id FROM t5 NOT INDEXED WHERE c1 = 1 AND c2 = 0 AND c3 = 1 AND c4 = 0 AND c5 BETWEEN 1 AND 25 ORDER BY id", [])?
+
+        // Parameterized edge cases: repeated param, conflicting bounds, rowid+index, residual filter, projected param, NULLs.
+        let st_r = db.prepare("SELECT id FROM t WHERE a = ?1 AND b BETWEEN ?2 AND ?3")?
+        assert st_r.plan.body is .Select(pl) && pl.view().query.filter is .None && pl.view().range.count == 1
+        checked_finish(move st_r, mut db)?
+
+        assert ix_rows(mut db, "SELECT id FROM t WHERE a = ?1 AND b = ?1 ORDER BY id", [.Int(1)])? == ""
+        assert ix_rows(mut db, "SELECT id FROM t WHERE a = ?1 AND a = ?2 ORDER BY id", [.Int(1), .Int(2)])? == ""
+        assert ix_rows(mut db, "SELECT id FROM t WHERE a = ?1 AND a = 1 ORDER BY id", [.Int(2)])? == ""
+        assert ix_rows(mut db, "SELECT id FROM t WHERE a = ?1 AND b BETWEEN ?2 AND ?3 ORDER BY id", [.Int(1), .Null, .Int(15)])? == ""
+        assert ix_rows(mut db, "SELECT id FROM t WHERE a = ?1 AND b BETWEEN ?2 AND ?3 ORDER BY id", [.Int(1), .Int(10), .Null])? == ""
+        assert ix_rows(mut db, "SELECT id FROM t WHERE a = ?1 AND b BETWEEN ?2 AND ?3 ORDER BY id", [.Null, .Int(10), .Int(15)])? == ""
+        assert ix_rows(mut db, "SELECT id FROM t WHERE a = ?1 AND b = 10 AND c LIKE 'a%' ORDER BY id", [.Int(1)])? ==
+            ix_rows(mut db, "SELECT id FROM t NOT INDEXED WHERE a = 1 AND b = 10 AND c LIKE 'a%' ORDER BY id", [])?
+        assert ix_rows(mut db, "SELECT id FROM t WHERE id >= ?1 AND id <= ?2 AND a = ?3 ORDER BY id", [.Int(1), .Int(1), .Int(1)])? == ""
+        assert ix_rows(mut db, "SELECT id FROM t WHERE a BETWEEN ?1 AND ?2 AND a > ?3 ORDER BY id", [.Int(1), .Int(3), .Int(2)])? ==
+            ix_rows(mut db, "SELECT id FROM t NOT INDEXED WHERE a BETWEEN 1 AND 3 AND a > 2 ORDER BY id", [])?
+        assert ix_rows(mut db, "SELECT ?2, id FROM t WHERE a = ?1 AND b = 10 AND c = 'a1' ORDER BY id", [.Int(1), .Text(own_bytes(b"tag"))])? ==
+            ix_rows(mut db, "SELECT 'tag', id FROM t NOT INDEXED WHERE a = 1 AND b = 10 AND c = 'a1' ORDER BY id", [])?
+        assert ix_rows(mut db, "SELECT id FROM t WHERE a = ?1 AND v = 'r40' ORDER BY id", [.Int(2)])? ==
+            ix_rows(mut db, "SELECT id FROM t NOT INDEXED WHERE a = 2 AND v = 'r40' ORDER BY id", [])?
+        // Partial index must never drop excluded rows.
+        assert ix_rows(mut db, "SELECT id FROM tp WHERE k = 1 ORDER BY id", [])? == "1\n2\n3\n"
+        assert ix_rows(mut db, "SELECT id FROM tp WHERE k = ?1 ORDER BY id", [.Int(1)])? == "1\n2\n3\n"
+    }
+}
+
+test "index: LIKE prefix narrowing covers ASCII 1..127, UTF-8, BLOBs, DESC, concat bounds and concurrency" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/like_idx.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE); CREATE INDEX i_asc ON t(x); CREATE INDEX i_desc ON t(x DESC); CREATE TABLE tb(id INTEGER PRIMARY KEY, x TEXT); CREATE INDEX ib ON tb(x); CREATE TABLE ti(id INTEGER PRIMARY KEY, x INT); CREATE INDEX ii ON ti(x COLLATE NOCASE); CREATE TABLE tr(id INTEGER PRIMARY KEY, x TEXT COLLATE RTRIM); CREATE INDEX ir ON tr(x);")?
+        let _ = db.exec("BEGIN;")?
+        let rid = 1i64
+        for c in 1u8..0x80u8 {
+            ix_exec_param(mut db, "INSERT INTO t VALUES(?1, ?2)", [.Int(rid), .Text([c])])?
+            rid += 1
+            ix_exec_param(mut db, "INSERT INTO t VALUES(?1, ?2)", [.Int(rid), .Text([c, 0x41u8])])?
+            rid += 1
+            ix_exec_param(mut db, "INSERT INTO t VALUES(?1, ?2)", [.Int(rid), .Text([c, 0x7fu8])])?
+            rid += 1
+        }
+        for extra in [
+            OwnedVal.Text([]), OwnedVal.Text([0u8]), OwnedVal.Text([0x61u8, 0u8, 0x62u8]),
+            OwnedVal.Text(std.bytes.of_str("é")), OwnedVal.Text(std.bytes.of_str("É")),
+            OwnedVal.Text(std.bytes.of_str("café")), OwnedVal.Text(std.bytes.of_str("prefix042_mid_xyz")),
+            OwnedVal.Text(std.bytes.of_str("PREFIX042_end")), OwnedVal.Text(std.bytes.of_str("prefix043")),
+            OwnedVal.Blob(own_bytes(b"a")), OwnedVal.Blob(own_bytes(b"ab")), OwnedVal.Blob(own_bytes(b"AB")),
+            OwnedVal.Blob(own_bytes(b"[")), OwnedVal.Blob(own_bytes(b"z")), OwnedVal.Blob(own_bytes(b"Z")),
+            OwnedVal.Blob(own_bytes(b"prefix042_b")), OwnedVal.Blob([0xc2u8, 0x61u8]),
+            OwnedVal.Null, OwnedVal.Int(123), OwnedVal.Real(12.5),
+        ] {
+            ix_exec_param(mut db, "INSERT INTO t VALUES(?1, ?2)", [.Int(rid), extra.clone()])?
+            rid += 1
+        }
+        let _ = db.exec("INSERT INTO tb VALUES(1,'alpha'),(2,'ALPHA'),(3,'beta'); INSERT INTO ti VALUES(1,1),(2,12),(3,20),(4,'12x'); INSERT INTO tr VALUES(1,'a'),(2,'a '),(3,'ab'),(4,'b'); COMMIT;")?
+
+        // Verify plan eligibility.
+        assert db.query("SELECT id FROM t WHERE x LIKE 'prefix042%'")?.outcome.plan is .IndexRange
+        assert db.query("SELECT id FROM t WHERE x LIKE 'prefix042%xyz%'")?.outcome.plan is .IndexRange
+        assert db.query("SELECT id FROM t WHERE x LIKE '%'")?.outcome.plan is .TableScan
+        assert db.query("SELECT id FROM t WHERE x LIKE '_a'")?.outcome.plan is .TableScan
+        assert db.query("SELECT id FROM t WHERE x LIKE 'a!%' ESCAPE '!'")?.outcome.plan is .TableScan
+        assert db.query("SELECT id FROM t WHERE x NOT LIKE 'a%'")?.outcome.plan is .TableScan
+        assert db.query("SELECT id FROM tb WHERE x LIKE 'a%'")?.outcome.plan is .TableScan
+        assert db.query("SELECT id FROM ti WHERE x LIKE '1%'")?.outcome.plan is .TableScan
+
+        // Every ASCII byte 0x01..0x7f (including @, A, Z, [, `, a, z, {, ~, 0x7f) matches NOT INDEXED on ASC & DESC.
+        for c in 1u8..0x80u8 {
+            if c == '%' || c == '_' { continue }
+            let pat = OwnedVal.Text([c, '%'])
+            let expected = ix_rows(mut db, "SELECT id FROM t NOT INDEXED WHERE x LIKE ?1 ORDER BY id", [pat.clone()])?
+            assert ix_rows(mut db, "SELECT id FROM t INDEXED BY i_asc WHERE x LIKE ?1 ORDER BY id", [pat.clone()])? == expected
+            assert ix_rows(mut db, "SELECT id FROM t INDEXED BY i_desc WHERE x LIKE ?1 ORDER BY id", [pat.clone()])? == expected
+            assert ix_rows(mut db, "SELECT id FROM t WHERE x LIKE ?1 ORDER BY id", [pat])? == expected
+        }
+        // Combined LIKE + range + UTF-8 + non-TEXT affinity.
+        for sql in [
+            "SELECT id FROM t WHERE x LIKE 'a%' AND x >= 'ab'",
+            "SELECT id FROM t WHERE x LIKE 'a%' AND x <= 'ab'",
+            "SELECT id FROM t WHERE x LIKE 'a%' AND x > 'b'",
+            "SELECT id FROM t WHERE x LIKE 'a%' AND x = 'ab'",
+            "SELECT id FROM t WHERE x LIKE 'prefix042%xyz%'",
+            "SELECT id FROM t WHERE x LIKE 'é%'",
+            "SELECT id FROM t WHERE x LIKE 'café%'",
+            "SELECT id FROM t WHERE x LIKE '1%'",
+        ] {
+            let ref_sql = sql.replace("FROM t WHERE", "FROM t NOT INDEXED WHERE")
+            assert ix_rows(mut db, "$sql ORDER BY id", [])? == ix_rows(mut db, "$ref_sql ORDER BY id", [])?
+            let desc_sql = sql.replace("FROM t WHERE", "FROM t INDEXED BY i_desc WHERE")
+            assert ix_rows(mut db, "$desc_sql ORDER BY id", [])? == ix_rows(mut db, "$ref_sql ORDER BY id", [])?
+        }
+        assert ix_rows(mut db, "SELECT id FROM ti WHERE x LIKE '1%' ORDER BY id", [])? == "1\n2\n4\n"
+
+        // Concat bounds in BETWEEN and binary comparisons (BINARY, NOCASE, RTRIM, DESC).
+        assert db.query("SELECT id FROM t WHERE x BETWEEN 'prefix' AND ('prefix' || '~')")?.outcome.plan is .IndexRange
+        assert ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN ?1 AND (?1 || '~') ORDER BY id", [.Text(own_bytes(b"prefix"))])? ==
+            ix_rows(mut db, "SELECT id FROM t NOT INDEXED WHERE x BETWEEN 'prefix' AND 'prefix~' ORDER BY id", [])?
+        assert ix_rows(mut db, "SELECT id FROM t INDEXED BY i_desc WHERE x BETWEEN ?1 AND (?1 || '~') ORDER BY id", [.Text(own_bytes(b"prefix"))])? ==
+            ix_rows(mut db, "SELECT id FROM t NOT INDEXED WHERE x BETWEEN 'prefix' AND 'prefix~' ORDER BY id", [])?
+        assert ix_rows(mut db, "SELECT id FROM t WHERE (?1 || '043') >= x AND x >= ?1 ORDER BY id", [.Text(own_bytes(b"prefix"))])? ==
+            ix_rows(mut db, "SELECT id FROM t NOT INDEXED WHERE x BETWEEN 'prefix' AND 'prefix043' ORDER BY id", [])?
+        assert ix_rows(mut db, "SELECT id FROM tr WHERE x BETWEEN 'a' AND ('a' || '  ') ORDER BY id", [])? == "1\n2\n"
+        assert ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN 'a' AND ('a' || NULL) ORDER BY id", [])? == ""
+
+        // Concurrent mutation while stepping a borrowed 2-phase LIKE scan.
+        let st = db.prepare("SELECT id FROM t INDEXED BY i_asc WHERE x LIKE 'prefix042%'")?
+        let seen = 0i64
+        let run = try {
+            assert st.step(mut db)? == .Row
+            seen += 1
+            for k in 5000..5030i64 {
+                let _ = db.exec("INSERT INTO t VALUES($k, 'zzzz_pad_$k')")?
+            }
+            while st.step(mut db)? == .Row { seen += 1 }
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+        assert seen == 3
+    }
+}
+
+test "index: BETWEEN with parenthesized scalar, concat, COLLATE, NULL and row-value bounds" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/btw_paren.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE); CREATE INDEX ix ON t(x); INSERT INTO t VALUES(1,'pre'),(2,'prefix'),(3,'prefix042'),(4,'prefix~'),(5,'prefix~~'),(6,'z'),(7,NULL),(8,'a'),(9,'a '),(10,'ab'); CREATE TABLE tn(id INTEGER PRIMARY KEY, n INT); CREATE INDEX inx ON tn(n); INSERT INTO tn VALUES(1,1),(2,2),(3,3),(4,4),(5,NULL); CREATE TABLE tr(id INTEGER PRIMARY KEY, a INT, b TEXT); INSERT INTO tr VALUES(1,1,'a'),(2,1,'b'),(3,1,'c'),(4,2,'a'),(5,3,'z');")?
+
+        // Parenthesized and unparenthesized concat bounds keep IndexRange narrowing.
+        assert db.query("SELECT id FROM t WHERE x BETWEEN 'prefix' AND ('prefix' || '~')")?.outcome.plan is .IndexRange
+        assert ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN 'prefix' AND ('prefix' || '~') ORDER BY id", [])? == "2\n3\n4\n"
+        assert ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN 'prefix' AND 'prefix' || '~' ORDER BY id", [])? == "2\n3\n4\n"
+        assert ix_rows(mut db, "SELECT id FROM t WHERE (x) BETWEEN ('pre' || 'fix') AND (('prefix' || '~')) ORDER BY id", [])? == "2\n3\n4\n"
+        assert ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN 'prefix' AND ('pre' || 'fix' || '~') ORDER BY id", [])? == "2\n3\n4\n"
+        assert ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN ?1 AND (?1 || '~') ORDER BY id", [.Text(own_bytes(b"prefix"))])? == "2\n3\n4\n"
+        assert ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN 'a' AND ('a' || NULL) ORDER BY id", [])? == ""
+        assert ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN ('a' || NULL) AND 'z' ORDER BY id", [])? == ""
+        assert ix_rows(mut db, "SELECT id FROM t WHERE x NOT BETWEEN 'prefix' AND ('prefix' || '~') ORDER BY id", [])? == "1\n5\n6\n8\n9\n10\n"
+        assert ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN 'prefix' AND ('prefix' || (0 + 42)) ORDER BY id", [])? == "2\n3\n"
+
+        // Parenthesized arithmetic, precedence with || / + / AND / OR, COLLATE, and NULL.
+        assert ix_rows(mut db, "SELECT id FROM tn WHERE n BETWEEN 1 AND (1 + 2) ORDER BY id", [])? == "1\n2\n3\n"
+        assert ix_rows(mut db, "SELECT id FROM tn WHERE n NOT BETWEEN 1 AND (1 + 2) ORDER BY id", [])? == "4\n"
+        assert ix_rows(mut db, "SELECT id FROM tn WHERE n BETWEEN (0 + 1) AND (1 + 2) AND n > 1 ORDER BY id", [])? == "2\n3\n"
+        assert ix_rows(mut db, "SELECT id FROM tn WHERE n BETWEEN 1 AND (1 + 1) OR n = 4 ORDER BY id", [])? == "1\n2\n4\n"
+        assert ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN 'A' COLLATE BINARY AND ('b' || 'c') ORDER BY id", [])? == "8\n9\n10\n"
+        assert ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND ('a' || 'b') ORDER BY id", [])? == "8\n9\n10\n"
+        assert ix_rows(mut db, "SELECT (2 BETWEEN 1 AND 1 + 2), (2 BETWEEN 0 AND 2 = 2), ((2 BETWEEN 0 AND 2) = 1), (1 BETWEEN 0 AND 1 AND 0), (1 BETWEEN 0 AND 1 OR 0)", [])? == "1\t0\t1\t0\t1\n"
+        assert ix_rows(mut db, "SELECT ('B' BETWEEN 'a' COLLATE NOCASE AND ('b' || 'c')), ('B' BETWEEN ('a' || '') COLLATE BINARY AND ('b' || 'c')), ('a' BETWEEN ('a' || '') COLLATE NOCASE AND ('A' || '~')), ('B' BETWEEN 'a' AND ('b' || '~') COLLATE NOCASE)", [])? == "1\t0\t0\t0\n"
+        assert ix_rows(mut db, "SELECT COALESCE(NULL BETWEEN 'a' AND ('a' || 'b'), -1), COALESCE('a' BETWEEN 'a' AND ('a' || NULL), -1), ('b' NOT BETWEEN 'c' AND ('a' || NULL))", [])? == "-1\t-1\t1\n"
+
+        // Row-value BETWEEN remains intact alongside parenthesized concat elements.
+        assert ix_rows(mut db, "SELECT (1, 2) BETWEEN (1, 2) AND (3, 4), (1, 2) BETWEEN (1, 3) AND (3, 4), (1, 2) NOT BETWEEN (1, 3) AND (3, 4)", [])? == "1\t0\t1\n"
+        assert ix_rows(mut db, "SELECT id FROM tr WHERE (a, b) BETWEEN (1, ('a' || '')) AND (1, ('b' || '~')) ORDER BY id", [])? == "1\n2\n"
+        assert ix_rows(mut db, "SELECT id FROM tr WHERE (a, b) NOT BETWEEN (1, 'b') AND (2, ('a' || '')) ORDER BY id", [])? == "1\n5\n"
+
+        // Fallible and unbounded concat bounds remain fail-closed with Unsupported.
+        assert (try db.query("SELECT id FROM t WHERE x BETWEEN 'a' AND ('a' || json('!'))")) is .Err(.Unsupported)
+        assert (try db.query("SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND ('a' || json('!'))")) is .Err(.Unsupported)
+        assert (try db.query("SELECT id FROM t WHERE x BETWEEN 'a' AND (x || '~')")) is .Err(.Unsupported)
+        assert (try db.query("SELECT id FROM t WHERE x BETWEEN 'a' AND (zeroblob(100000000) || '~')")) is .Err(.Unsupported)
+    }
+}
+
+test "index: BETWEEN concat enforces shared per-row scratch budget and clause boundaries" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/btw_budget.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE); CREATE INDEX ix ON t(x); INSERT INTO t VALUES(1,'pre'),(2,'prefix'),(3,'prefix042'),(4,'prefix~'),(5,'prefix~~'),(6,'z'),(7,NULL),(8,'a'),(9,'a '),(10,'ab'); CREATE TABLE tr(id INTEGER PRIMARY KEY, a INT, b TEXT); INSERT INTO tr VALUES(1,1,'a'),(2,1,'b'),(3,2,'c'); CREATE TABLE tu(id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE, v INT); CREATE INDEX ixu ON tu(x); INSERT INTO tu VALUES(1,'pre',1),(2,'prefix',2),(3,'prefix~',3),(4,'z',4); CREATE TABLE te(id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE, v INT); CREATE INDEX ixe ON te(x); CREATE TABLE tv(id INTEGER PRIMARY KEY, x TEXT, g TEXT GENERATED ALWAYS AS (zeroblob(67108864)) VIRTUAL);")?
+
+        let prefix = OwnedVal.Text(own_bytes(b"prefix"))
+        let big5 = OwnedVal.Text(Vec.filled(5_242_880, 97u8))
+        let big8 = OwnedVal.Text(Vec.filled(8_388_608, 97u8))
+        let big10 = OwnedVal.Text(Vec.filled(10_485_760, 97u8))
+        let big16 = OwnedVal.Text(Vec.filled(16_777_216, 97u8))
+
+        let tiny_a = OwnedVal.Text(own_bytes(b"a"))
+        let big8_over = OwnedVal.Text(Vec.filled(8_388_609, 97u8))
+
+        // Over-budget bound parameter and exact MAX_BUFFERED_RECORD / 4 boundary fail closed at execution.
+        assert (try ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN 'a' AND (?1 || ?1)", [big10.clone()])) is .Err(.Unsupported)
+        assert (try ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN ?1 AND (?1 || '~')", [big16.clone()])) is .Err(.Unsupported)
+
+        // Constant-operand prepared BETWEEN retains its budget check after operand resolution.
+        assert (try ix_rows(mut db, "SELECT count(*) FROM t WHERE 'a' BETWEEN 'a' AND (?1 || ?1)", [big10.clone()])) is .Err(.Unsupported)
+        assert (try ix_rows(mut db, "SELECT count(*) FROM t WHERE 'a' BETWEEN 'a' AND (?1 || ?1)", [big8_over])) is .Err(.Unsupported)
+        assert (try ix_rows(mut db, "SELECT count(*) FROM t WHERE 'a' BETWEEN 'a' AND (?1 || ?1 || ?1 || ?1)", [big10.clone()])) is .Err(.Unsupported)
+        assert (try ix_rows(mut db, "SELECT count(*) FROM t WHERE 'a' BETWEEN 'a' AND ((?1 || ?1) || (?1 || ?1))", [big10.clone()])) is .Err(.Unsupported)
+        assert (try ix_rows(mut db, "SELECT count(*) FROM tr WHERE (1, 'a') BETWEEN (1, 'a') AND (1, (?1 || ?1))", [big10.clone()])) is .Err(.Unsupported)
+        assert ix_rows(mut db, "SELECT count(*) FROM t WHERE 'a' BETWEEN 'a' AND (?1 || ?1)", [tiny_a])? == "10\n"
+
+        // Nested and sibling budget-reset bypasses and tmp-saturating siblings fail closed.
+        assert (try ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN 'a' AND (((?1 || ?1) + 0) || ((?1 || ?1) + 0))", [big5.clone()])) is .Err(.Unsupported)
+        assert (try ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN 'a' AND (((?1 || ?1) + 0) || ((?1 || ?1) + 0) || ((?1 || ?1) + 0) || ((?1 || ?1) + 0))", [big8])) is .Err(.Unsupported)
+        assert (try ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN 'a' AND ((?1 || ?1) + (?1 || ?1))", [big5.clone()])) is .Err(.Unsupported)
+        assert (try ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN 'a' AND ('a' || 'b') AND (?1 || ?1) IS NOT NULL", [big10.clone()])) is .Err(.Unsupported)
+        assert (try ix_rows(mut db, "SELECT id FROM tr WHERE (a, (?1 || ?1)) BETWEEN (1, ('a' || '')) AND (1, ('b' || '~'))", [big10.clone()])) is .Err(.Unsupported)
+        assert (try ix_rows(mut db, "SELECT id FROM tr WHERE (a, (?1 || ?1)) BETWEEN (1, (?1 || ?1)) AND (2, 'z')", [big5])) is .Err(.Unsupported)
+        assert (try db.query("SELECT id FROM t WHERE zeroblob(67108864) IS NOT NULL AND x BETWEEN 'a' AND ('a' || 'b')")) is .Err(.Unsupported)
+        assert (try db.query("SELECT id FROM tv WHERE g IS NOT NULL AND x BETWEEN 'a' AND ('a' || 'b')")) is .Err(.Unsupported)
+        assert (try db.query("SELECT id FROM tv WHERE g = 'z' AND x BETWEEN 'a' AND ('a' || 'b')")) is .Err(.Unsupported)
+
+        // Clauses where tmp is not freshly cleared (HAVING, SELECT, ORDER BY, shared alias CASE, dirty ON) stay fail-closed.
+        assert (try db.query("SELECT x FROM t GROUP BY x HAVING x BETWEEN 'a' AND ('a' || 'b')")) is .Err(.Unsupported)
+        assert (try db.query("SELECT zeroblob(67108864), CASE WHEN x BETWEEN 'a' AND ('a' || 'b') THEN 1 END FROM t")) is .Err(.Unsupported)
+        assert (try db.query("SELECT CASE WHEN x BETWEEN 'a' AND ('a' || 'b') THEN 1 END AS k, zeroblob(67108864) FROM t WHERE k")) is .Err(.Unsupported)
+        assert (try db.query("SELECT id FROM t ORDER BY CASE WHEN x BETWEEN 'a' AND ('a' || 'b') THEN 1 ELSE 0 END")) is .Err(.Unsupported)
+        assert (try db.query("SELECT t.id FROM t JOIN t AS t2 ON zeroblob(67108864) IS NOT NULL WHERE t.x BETWEEN 'a' AND ('a' || 'b')")) is .Err(.Unsupported)
+        for bad_sql in [
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (?1 || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND ((SELECT ?1) || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND ((SELECT (SELECT ?1)) || 'b')",
+            "WITH c AS (SELECT ?1 AS s) SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND ((SELECT s FROM c) || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (EXISTS (SELECT 1 FROM t WHERE x = ?1) || 'b')",
+            "SELECT id FROM tr WHERE (a, b) BETWEEN (1, 'a' COLLATE NOCASE) AND (1, ((SELECT ?1) || 'b'))",
+            "UPDATE tu SET v = 1 WHERE x BETWEEN 'a' COLLATE NOCASE AND ((SELECT ?1) || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (-(id = (SELECT ?1)) || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (-((SELECT ?1) = id) || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (-(rowid = (SELECT ?1)) || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (-(id = (SELECT 1)) || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (-(id < (SELECT ?1)) || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (-(id <= (SELECT ?1)) || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (-(id > (SELECT ?1)) || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (-(id >= (SELECT ?1)) || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (-(id != (SELECT 1)) || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (-(id IS (SELECT ?1)) || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (-(id IS NOT (SELECT ?1)) || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (-(id = EXISTS (SELECT 1 FROM t WHERE x = ?1)) || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (-(id = ((SELECT 1, 2) = (SELECT ?1, 2))) || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (NOT (id = (SELECT ?1)) || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (+(id = (SELECT ?1)) || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (-(id = ?1) || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (CAST((id = (SELECT ?1)) AS TEXT) || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (COALESCE(id = (SELECT ?1), 0) || 'b')",
+            "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (CASE WHEN id = (SELECT ?1) THEN 'a' ELSE 'b' END || 'b')",
+            "SELECT id FROM tr WHERE (a, b) BETWEEN (1, 'a' COLLATE NOCASE) AND (1, (-(id = (SELECT ?1)) || 'b'))",
+            "UPDATE tu SET v = 1 WHERE x BETWEEN 'a' COLLATE NOCASE AND (-(id = (SELECT ?1)) || 'b')",
+            "DELETE FROM tu WHERE x BETWEEN 'a' COLLATE NOCASE AND (-(id = (SELECT ?1)) || 'b')",
+        ] {
+            assert match (try db.prepare(bad_sql)) {
+                .Ok(st) => { checked_finish(move st, mut db)?; false }
+                .Err(e) => e is .Unsupported,
+            }
+        }
+        assert ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND ('a' || 'b') ORDER BY id", [])? == "8\n9\n10\n"
+        assert ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND (-(id = 1) || 'b') ORDER BY id", [])? == ""
+        assert ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN 'a' COLLATE NOCASE AND ('a' || -(id = 1)) ORDER BY id", [])? == "8\n9\n"
+
+        // speedtest1 170 aggregate shape keeps IndexRange and matches NOT INDEXED.
+        assert db.query_params("SELECT count(*), avg(id) FROM t WHERE x BETWEEN ?1 AND (?1 || '~')", [prefix.clone()])?.outcome.plan is .IndexRange
+        assert ix_rows(mut db, "SELECT count(*), avg(id) FROM t WHERE x BETWEEN ?1 AND (?1 || '~')", [prefix.clone()])? ==
+            ix_rows(mut db, "SELECT count(*), avg(id) FROM t NOT INDEXED WHERE x BETWEEN ?1 AND (?1 || '~')", [prefix.clone()])?
+
+        // Scalar subqueries in BETWEEN, CASE inside WHERE, and clean JOIN ON match SQLite 3.55.0.
+        assert ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN (SELECT 'prefix') AND ((SELECT 'prefix') || '~') ORDER BY id", [])? == "2\n3\n4\n"
+        assert ix_rows(mut db, "SELECT id FROM t WHERE x BETWEEN 'prefix' AND ('prefix' || (SELECT '~')) ORDER BY id", [])? == "2\n3\n4\n"
+        assert ix_rows(mut db, "SELECT id FROM t WHERE CASE WHEN x BETWEEN 'prefix' AND ('prefix' || '~') THEN 1 ELSE 0 END ORDER BY id", [])? == "2\n3\n4\n"
+        assert ix_rows(mut db, "SELECT t.id FROM t JOIN t AS t2 ON t.id = t2.id AND t.x BETWEEN 'prefix' AND ('prefix' || '~') ORDER BY t.id", [])? == "2\n3\n4\n"
+
+        // UPDATE on non-empty and empty tables (and over-budget rejection on non-empty), plus INSERT ... SELECT and DELETE.
+        ix_exec_param(mut db, "UPDATE tu SET v = v + 10 WHERE x BETWEEN ?1 AND (?1 || '~')", [prefix.clone()])?
+        assert ix_rows(mut db, "SELECT id, v FROM tu ORDER BY id", [])? == "1\t1\n2\t12\n3\t13\n4\t4\n"
+        assert (try ix_exec_param(mut db, "UPDATE tu SET v = v + 10 WHERE x BETWEEN ?1 AND (?1 || '~')", [big16])) is .Err(.Unsupported)
+        assert (try ix_exec_param(mut db, "UPDATE tu SET v = (SELECT 99) WHERE x BETWEEN 'a' AND (?1 || ?1)", [big10.clone()])) is .Err(.Unsupported)
+        assert (try ix_exec_param(mut db, "UPDATE tu SET v = (SELECT 99) WHERE 'a' BETWEEN 'a' AND (?1 || ?1)", [big10.clone()])) is .Err(.Unsupported)
+        assert (try ix_exec_param(mut db, "UPDATE tu SET v = 1 WHERE 'a' BETWEEN 'a' AND (?1 || ?1)", [big10.clone()])) is .Err(.Unsupported)
+        assert ix_rows(mut db, "SELECT id, v FROM tu ORDER BY id", [])? == "1\t1\n2\t12\n3\t13\n4\t4\n"
+        ix_exec_param(mut db, "UPDATE te SET v = 1 WHERE x BETWEEN ?1 AND (?1 || '~')", [prefix.clone()])?
+        ix_exec_param(mut db, "UPDATE te SET v = (SELECT 99) WHERE x BETWEEN 'a' AND (?1 || ?1)", [big10])?
+        ix_exec_param(mut db, "INSERT INTO te(id, x, v) SELECT id, x, v FROM tu WHERE x BETWEEN ?1 AND (?1 || '~')", [prefix.clone()])?
+        assert ix_rows(mut db, "SELECT id FROM te ORDER BY id", [])? == "2\n3\n"
+        ix_exec_param(mut db, "DELETE FROM tu WHERE x BETWEEN ?1 AND (?1 || '~')", [prefix])?
+        assert ix_rows(mut db, "SELECT id FROM tu ORDER BY id", [])? == "1\n4\n"
+
+        // Empty lifted IN and correlated row-scalar subquery stay strictly fail-closed on OP_CONCAT.
+        assert (try db.exec("DELETE FROM te")) is .Ok
+        assert (try db.query("SELECT ('a' || 'b') IN (SELECT t.x FROM te) FROM t")) is .Err(.Unsupported)
+        assert (try db.query("SELECT 1 FROM t WHERE (1, 2) = (SELECT ('a' || 'b'), ('c' || 'd') FROM tr WHERE tr.a = t.id LIMIT 1)")) is .Err(.Unsupported)
+    }
+}
+
+test "scalar: fast like_match matches SQLite semantics on SIMD boundaries, NUL, UTF-8 and limits" {
+    assert like_match(b"", b"", b"")?
+    assert !like_match(b"a", b"", b"")?
+    assert like_match(b"", b"%", b"")?
+    assert like_match(b"", b"%%%", b"")?
+    assert like_match(b"abc", b"ABC", b"")?
+    assert like_match(b"abc", b"A%", b"")?
+    assert like_match(b"abc", b"%C", b"")?
+    assert like_match(b"abc", b"%B%", b"")?
+    assert !like_match(b"abc", b"ab", b"")?
+    assert !like_match(b"ab", b"abc", b"")?
+    // Non-letter ASCII fold boundaries must not conflate.
+    assert !like_match(b"@", b"`", b"")?
+    assert !like_match(b"[", b"{", b"")?
+    assert !like_match(b"@", b"A", b"")?
+    assert like_match(b"@[`{", b"@[`{", b"")?
+    // Non-ASCII does not fold; `_` skips one UTF-8 scalar.
+    assert like_match("café", "%fé%", b"")?
+    assert !like_match("cafÉ", "%fé%", b"")?
+    assert like_match("aéb", b"a_b", b"")?
+    assert like_match("a🦊b", b"a_b", b"")?
+    assert !like_match("a🦊b", b"a____b", b"")?
+    // SIMD boundary offsets (0, 15, 16, 31, 32, 63, end) and >32-byte needle.
+    let long_pat = std.bytes.Bytes.new()
+    long_pat.push_byte('%')
+    for i in 0..40u64 { long_pat.push_byte((97u64 + (i % 26)).to_u8()) }
+    long_pat.push_byte('%')
+    for pos in [0u64, 15, 16, 31, 32, 63] {
+        let hay = std.bytes.Bytes.new()
+        for _ in 0..pos { hay.push_byte('Z') }
+        for i in 0..40u64 { hay.push_byte((65u64 + (i % 26)).to_u8()) }
+        for _ in 0..20u64 { hay.push_byte('9') }
+        assert like_match(hay.view_of(), long_pat.view_of(), b"")?
+        hay.set(pos + 20, '0')
+        assert !like_match(hay.view_of(), long_pat.view_of(), b"")?
+    }
+    // Single-byte and 2-byte contains (alpha + non-alpha) across SIMD boundary.
+    let pad80 = std.bytes.Bytes.new()
+    for _ in 0..80u64 { pad80.push_byte('.') }
+    assert !like_match(pad80.view_of(), b"%q%", b"")?
+    assert !like_match(pad80.view_of(), b"%7%", b"")?
+    pad80.set(67, 'Q')
+    assert like_match(pad80.view_of(), b"%q%", b"")?
+    pad80.set(68, '7')
+    assert like_match(pad80.view_of(), b"%q7%", b"")?
+    // Embedded NUL via eval_like / SQL and 50,000-byte pattern limit even on byte-0 mismatch.
+    let ok_pat = std.bytes.Bytes.new()
+    for _ in 0..50_000u64 { ok_pat.push_byte('a') }
+    assert !like_match(b"b", ok_pat.view_of(), b"")?
+    ok_pat.push_byte('a')
+    assert try { let _ = like_match(b"b", ok_pat.view_of(), b"")?; false } catch { e => e is .ResourceLimit }
+    // Escape and truncated UTF-8.
+    assert like_match(b"a%b_c", b"a!%b!_c", b"!")?
+    assert !like_match(b"axbyc", b"a!%b!_c", b"!")?
+    assert like_match([0xc2u8, 0x61u8], b"%a%", b"")?
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/like_nul.db", "")?
+        defer Database.close(move db)
+        assert ix_rows(mut db, "SELECT x'610062' LIKE 'a', x'610062' LIKE 'a%', x'610062' LIKE '%b%', x'610062' LIKE '%a'", [])? == "1\t1\t0\t1\n"
+    }
+}
+
+test "index: two-phase LIKE keeps range filters and disjoint TEXT/BLOB bounds" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/like_bounds.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE); CREATE INDEX ix ON t(x); CREATE INDEX ixd ON t(x DESC); INSERT INTO t VALUES(1,'ab'),(2,X'4142'),(3,X'6162'),(4,'ac'),(5,X'6262'),(6,X''),(7,X'00'),(8,NULL),(9,'a'),(10,'a9'),(11,'b');")?
+        let _ = db.exec("CREATE TABLE twr(x TEXT COLLATE NOCASE PRIMARY KEY, id INT) WITHOUT ROWID; INSERT INTO twr VALUES('ab',1),(X'4142',2),(X'6162',3),('ac',4),(X'6262',5),(X'',6),(X'00',7),('a',9),('a9',10),('b',11);")?
+        let _ = db.exec("CREATE TABLE tm(id INTEGER PRIMARY KEY, a INT, b TEXT COLLATE NOCASE); CREATE INDEX im ON tm(a, b); INSERT INTO tm VALUES(1,1,'a'),(2,1,X'41'),(3,1,'a4'),(4,1,'a9'),(5,1,X'61'),(6,2,'a');")?
+
+        // Parameterized range and BETWEEN combined with LIKE on a table containing BLOBs.
+        for hint in ["", "INDEXED BY ix", "INDEXED BY ixd"] {
+            for hi in ["b", "0", "a5"] {
+                let expected = ix_rows(mut db, "SELECT id FROM t NOT INDEXED WHERE x < ?1 AND x LIKE 'a%' ORDER BY id", [.Text(std.bytes.of_str(hi))])?
+                assert ix_rows(mut db, "SELECT id FROM t $hint WHERE x < ?1 AND x LIKE 'a%' ORDER BY id", [.Text(std.bytes.of_str(hi))])? == expected
+            }
+            for param in [OwnedVal.Int(1), OwnedVal.Blob(own_bytes(b"\x50")), OwnedVal.Blob(own_bytes(b"\x62")), OwnedVal.Blob(own_bytes(b"\x00"))] {
+                let expected = ix_rows(mut db, "SELECT id FROM t NOT INDEXED WHERE x < ?1 AND x LIKE 'a%' ORDER BY id", [param.clone()])?
+                assert ix_rows(mut db, "SELECT id FROM t $hint WHERE x < ?1 AND x LIKE 'a%' ORDER BY id", [param.clone()])? == expected
+                let exp_cnt = ix_rows(mut db, "SELECT count(*) FROM t NOT INDEXED WHERE x < ?1 AND x LIKE 'a%'", [param.clone()])?
+                assert ix_rows(mut db, "SELECT count(*) FROM t $hint WHERE x < ?1 AND x LIKE 'a%'", [param.clone()])? == exp_cnt
+            }
+            for (lo, hi) in [
+                (OwnedVal.Text(own_bytes(b"a")), OwnedVal.Text(own_bytes(b"b"))),
+                (OwnedVal.Text(own_bytes(b"z")), OwnedVal.Text(own_bytes(b"a"))),
+                (OwnedVal.Text(own_bytes(b"a")), OwnedVal.Blob(own_bytes(b"\x62"))),
+                (OwnedVal.Blob(own_bytes(b"\x40")), OwnedVal.Blob(own_bytes(b"\x62"))),
+            ] {
+                let expected = ix_rows(mut db, "SELECT id FROM t NOT INDEXED WHERE x BETWEEN ?1 AND ?2 AND x LIKE 'a%' ORDER BY id", [lo.clone(), hi.clone()])?
+                assert ix_rows(mut db, "SELECT id FROM t $hint WHERE x BETWEEN ?1 AND ?2 AND x LIKE 'a%' ORDER BY id", [lo.clone(), hi.clone()])? == expected
+                let exp_cnt = ix_rows(mut db, "SELECT count(*) FROM t NOT INDEXED WHERE x BETWEEN ?1 AND ?2 AND x LIKE 'a%'", [lo.clone(), hi.clone()])?
+                assert ix_rows(mut db, "SELECT count(*) FROM t $hint WHERE x BETWEEN ?1 AND ?2 AND x LIKE 'a%'", [lo.clone(), hi.clone()])? == exp_cnt
+            }
+            let exp_gt = ix_rows(mut db, "SELECT id FROM t NOT INDEXED WHERE x > ?1 AND x LIKE 'a%' ORDER BY id", [.Blob(own_bytes(b"\x60"))])?
+            assert exp_gt == "3\n"
+            assert ix_rows(mut db, "SELECT id FROM t $hint WHERE x > ?1 AND x LIKE 'a%' ORDER BY id", [.Blob(own_bytes(b"\x60"))])? == exp_gt
+
+            // Literal BLOB upper bounds must never overlap TEXT and BLOB passes.
+            for pred in [
+                "x < X'62' AND x LIKE 'a%'",
+                "x <= X'61' AND x LIKE 'a%'",
+                "x < X'50' AND x LIKE 'a%'",
+                "x BETWEEN 'a' AND X'62' AND x LIKE 'a%'",
+                "x >= X'41' AND x <= X'62' AND x LIKE 'a%'",
+                "x > X'60' AND x LIKE 'a%'",
+                "x < 'a5' AND x LIKE 'a%'",
+            ] {
+                let exp_ids = ix_rows(mut db, "SELECT id FROM t NOT INDEXED WHERE $pred ORDER BY id", [])?
+                let exp_cnt = ix_rows(mut db, "SELECT count(*) FROM t NOT INDEXED WHERE $pred", [])?
+                assert ix_rows(mut db, "SELECT id FROM t $hint WHERE $pred ORDER BY id", [])? == exp_ids
+                assert ix_rows(mut db, "SELECT count(*) FROM t $hint WHERE $pred", [])? == exp_cnt
+            }
+        }
+
+        // Same checks on WITHOUT ROWID clustered primary key.
+        for pred in [
+            "x < X'62' AND x LIKE 'a%'",
+            "x BETWEEN 'a' AND X'62' AND x LIKE 'a%'",
+            "x >= X'41' AND x <= X'62' AND x LIKE 'a%'",
+            "x > X'60' AND x LIKE 'a%'",
+        ] {
+            let exp_ids = ix_rows(mut db, "SELECT id FROM twr NOT INDEXED WHERE $pred ORDER BY id", [])?
+            let exp_cnt = ix_rows(mut db, "SELECT count(*) FROM twr NOT INDEXED WHERE $pred", [])?
+            assert ix_rows(mut db, "SELECT id FROM twr WHERE $pred ORDER BY id", [])? == exp_ids
+            assert ix_rows(mut db, "SELECT count(*) FROM twr WHERE $pred", [])? == exp_cnt
+        }
+        assert ix_rows(mut db, "SELECT id FROM twr WHERE x < ?1 AND x LIKE 'a%' ORDER BY id", [.Blob(own_bytes(b"\x50"))])? ==
+            ix_rows(mut db, "SELECT id FROM twr NOT INDEXED WHERE x < ?1 AND x LIKE 'a%' ORDER BY id", [.Blob(own_bytes(b"\x50"))])?
+        assert ix_rows(mut db, "SELECT id FROM twr WHERE x BETWEEN ?1 AND ?2 AND x LIKE 'a%' ORDER BY id", [.Text(own_bytes(b"z")), .Text(own_bytes(b"a"))])? == ""
+        assert ix_rows(mut db, "SELECT id FROM twr WHERE x > ?1 AND x LIKE 'a%' ORDER BY id", [.Blob(own_bytes(b"\x60"))])? == "3\n"
+
+        // Composite equality parameter with literal range and LIKE on second column.
+        assert ix_rows(mut db, "SELECT id FROM tm WHERE a = ?1 AND b LIKE 'a%' AND b < 'a5' ORDER BY id", [.Int(1)])? == "1\n3\n"
+        assert ix_rows(mut db, "SELECT id FROM tm WHERE a = ?1 AND b < 'b' AND b LIKE 'a%' ORDER BY id", [.Int(1)])? == "1\n3\n4\n"
+        assert ix_rows(mut db, "SELECT count(*) FROM tm WHERE a = ?1 AND b < X'62' AND b LIKE 'a%'", [.Int(1)])? == "5\n"
+        assert ix_rows(mut db, "SELECT count(*) FROM tm WHERE a = ?1 AND b BETWEEN 'a' AND X'62' AND b LIKE 'a%'", [.Int(1)])? == "5\n"
+
+        // Direct plan_for_phase clamp on open, BLOB, and unresolved Param upper bounds (ASC and DESC).
+        for desc in [false, true] {
+            let text_phase: u8 = if desc { 1u8 } else { 0u8 }
+            let spec_base = CompositeSpec {
+                has_range: true,
+                like_byte: 'a',
+                range_key: IndexKey { column: 0, coll: .NoCase, desc },
+                range_aff: .Text,
+                range_lo: .Some(KeyEdge { value: .Lit(.LitText { off: 0, len: 1 }), inclusive: true }),
+            }
+            for hi in [
+                Option<KeyEdge>.None,
+                Option<KeyEdge>.Some(KeyEdge { value: .Lit(.LitBlob { off: 0, len: 1 }), inclusive: false }),
+                Option<KeyEdge>.Some(KeyEdge { value: .BlobByte(0x62), inclusive: false }),
+                Option<KeyEdge>.Some(KeyEdge { value: .Param(0), inclusive: false }),
+            ] {
+                let sp = spec_base
+                sp.range_hi = hi
+                let eff = plan_for_phase(IndexPlan { root: 2, arity: 1, access: .Composite(sp) }, text_phase)
+                let .Composite(es) = eff.access else { fail Error.Corrupt }
+                assert es.range_hi is .Some(edge) && !edge.inclusive && edge.value is .BlobByte(bb) && bb == 0
+            }
+        }
+
+        // Direct like_match keeps consistent raw-byte NUL handling across fast and general paths.
+        assert !like_match(b"a\x00b", b"a", b"")?
+        assert !like_match(b"a\x00b", b"a_", b"")?
+        assert like_match(b"a\x00b", b"a_b", b"")?
+        assert like_match(b"a\x00b", b"%b", b"")?
+        assert like_match(b"a\x00b", b"a\x00b", b"")?
+
+        // Exceed probe cap (256) with enough pages so physical scan sorts and checks duplicate rowids.
+        let big_db = Database.open_writer("/like_many_blob.db", "")?
+        defer Database.close(move big_db)
+        let _ = big_db.exec("PRAGMA page_size=512; CREATE TABLE tb(id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE, pad TEXT); CREATE INDEX ixb ON tb(x); CREATE INDEX ixbd ON tb(x DESC);")?
+        let pad = ""
+        for _ in 0..420u64 { pad.push("p") }
+        let _ = big_db.exec("BEGIN;")?
+        for i in 0..300u64 {
+            let b0: u8 = if i < 150 { 0x41u8 } else { 0x61u8 }
+            let hi_n: u8 = ((i >> 8) & 0xff).to_u8()
+            let lo_n: u8 = (i & 0xff).to_u8()
+            let blob: [u8; 3] = [b0, hi_n, lo_n]
+            ix_exec_param(mut big_db, "INSERT INTO tb VALUES(?1, ?2, ?3)", [.Int((i + 1).to_i64()), .Blob(own_bytes(blob)), .Text(std.bytes.of_str(pad))])?
+        }
+        for i in 0..20u64 {
+            ix_exec_param(mut big_db, "INSERT INTO tb VALUES(?1, ?2, ?3)", [.Int((400 + i).to_i64()), .Text(std.bytes.of_str("a$i")), .Text(std.bytes.of_str(pad))])?
+        }
+        for i in 0..200u64 {
+            ix_exec_param(mut big_db, "INSERT INTO tb VALUES(?1, 'zzzz', ?2)", [.Int((500 + i).to_i64()), .Text(std.bytes.of_str(pad))])?
+        }
+        let _ = big_db.exec("COMMIT;")?
+        for hint in ["", "INDEXED BY ixb", "INDEXED BY ixbd"] {
+            assert ix_rows(mut big_db, "SELECT count(*) FROM tb $hint WHERE x < X'62' AND x LIKE 'a%'", [])? == "320\n"
+            assert ix_rows(mut big_db, "SELECT count(*) FROM tb $hint WHERE x < ?1 AND x LIKE 'a%'", [.Blob(own_bytes(b"\x50"))])? == "170\n"
+        }
+    }
+}
+
+test "index: exhausted LIMIT cursor returns Done after same-connection index mutation" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/limit_mut.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE); CREATE INDEX ix ON t(x);")?
+        let _ = db.exec("INSERT INTO t VALUES(1,'ab'),(2,'ab'),(3,'ab'),(4,'ac');")?
+
+        // LIMIT 1 with bound parameter and literal, deleting/inserting/updating between row and Done.
+        for use_param in [true, false] {
+            let sql = if use_param { "SELECT id FROM t WHERE x = ?1 LIMIT 1" } else { "SELECT id FROM t WHERE x = 'ab' LIMIT 1" }
+            for mode in 0..3i64 {
+                let _ = db.exec("DELETE FROM t; INSERT INTO t VALUES(1,'ab'),(2,'ab'),(3,'ab'),(4,'ac');")?
+                let st = db.prepare(sql)?
+                let run = try {
+                    if use_param { st.bind(1, .Text(own_bytes(b"ab")))? }
+                    assert st.step(mut db)? == .Row && test_integer(st, 0)? == 1
+                    if mode == 0 {
+                        let _ = db.exec("DELETE FROM t WHERE id = 1")?
+                    } else if mode == 1 {
+                        let _ = db.exec("INSERT INTO t VALUES(5,'ab'),(6,'aa')")?
+                    } else {
+                        let _ = db.exec("UPDATE t SET x = 'zz' WHERE id = 1")?
+                    }
+                    assert st.step(mut db)? == .Done
+                }
+                checked_finish(move st, mut db)?
+                if run is .Err(e) { fail e }
+            }
+        }
+
+        // LIMIT 2 mutating after both row 1 (reposition) and row 2 (exhausted -> Done).
+        let _ = db.exec("DELETE FROM t; INSERT INTO t VALUES(1,'ab'),(2,'ab'),(3,'ab'),(4,'ac');")?
+        let st2 = db.prepare("SELECT id FROM t WHERE x = ?1 LIMIT 2")?
+        let run2 = try {
+            st2.bind(1, .Text(own_bytes(b"ab")))?
+            assert st2.step(mut db)? == .Row && test_integer(st2, 0)? == 1
+            let _ = db.exec("DELETE FROM t WHERE id = 1")?
+            assert st2.step(mut db)? == .Row && test_integer(st2, 0)? == 2
+            let _ = db.exec("DELETE FROM t WHERE id = 2")?
+            assert st2.step(mut db)? == .Done
+        }
+        checked_finish(move st2, mut db)?
+        if run2 is .Err(e) { fail e }
+
+        // LIMIT 0 returns Done cleanly on both parameterized and literal index plans.
+        for use_param in [false, true] {
+            let sql = if use_param { "SELECT id FROM t WHERE x = ?1 LIMIT 0" } else { "SELECT id FROM t WHERE x = 'ab' LIMIT 0" }
+            let st0 = db.prepare(sql)?
+            let run0 = try {
+                if use_param { st0.bind(1, .Text(own_bytes(b"ab")))? }
+                assert st0.step(mut db)? == .Done
+            }
+            checked_finish(move st0, mut db)?
+            if run0 is .Err(e) { fail e }
+        }
+    }
+}
+
+test "schema formats 1-3 normalize WITHOUT ROWID and secondary index directions" {
+    provide { std.sys.MemFs } {
+        // Build physically ascending [1, 2, 3] trees, then rewrite "ASC " -> "DESC"
+        // in sqlite_schema (same byte width) and set header schema_format to 1..3.
+        {
+            let db = Database.open_writer("/wr_fmt.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; CREATE TABLE w(k INT PRIMARY KEY ASC , v INT, x INT, UNIQUE(v ASC )) WITHOUT ROWID; CREATE INDEX ix_x ON w(x ASC ); INSERT INTO w VALUES(1,10,100),(2,20,200),(3,30,300);")?
+            assert db.query("SELECT k FROM w WHERE k = 3")?.outcome.plan is .IndexEq
+        }
+        {
+            let db = Database.open_writer("/wr_uasc.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; CREATE TABLE w(k INT PRIMARY KEY, v INT UNIQUE) WITHOUT ROWID; INSERT INTO w VALUES(1,10),(2,20),(3,30);")?
+        }
+        let desc_base: Vec<u8> = std.sys.Fs.read("/wr_fmt.db")?
+        let patched: u64 = 0
+        let i: u64 = 0
+        while i + 4 <= 512 {
+            if desc_base[i] == 'A' && desc_base[i + 1] == 'S' && desc_base[i + 2] == 'C' && desc_base[i + 3] == ' ' {
+                desc_base[i] = 'D'
+                desc_base[i + 1] = 'E'
+                desc_base[i + 2] = 'S'
+                desc_base[i + 3] = 'C'
+                patched += 1
+            }
+            i += 1
+        }
+        assert patched == 3
+        let uasc_base: Vec<u8> = std.sys.Fs.read("/wr_uasc.db")?
+        for fmt in [1u8, 2u8, 3u8] {
+            let img: Vec<u8> = desc_base.clone()
+            img[47] = fmt
+            let db = Database.open_memory(img.view_of(), .Reader)?
+            defer Database.close(move db)
+            for want in [1i64, 2, 3] {
+                let r = db.query("SELECT k FROM w WHERE k = ${want}")?
+                assert r.outcome.plan is .IndexEq
+                assert r.rows.len() == 1 && r.rows[0].vals[0] is .Int(v) && v == want
+                let rv = db.query("SELECT k FROM w WHERE v = ${want * 10}")?
+                assert rv.rows.len() == 1 && rv.rows[0].vals[0] is .Int(v) && v == want
+                let rx = db.query("SELECT k FROM w WHERE x = ${want * 100}")?
+                assert rx.rows.len() == 1 && rx.rows[0].vals[0] is .Int(v) && v == want
+            }
+            let st = db.prepare("SELECT k FROM w WHERE k = ?1")?
+            let run = try {
+                st.bind(1, .Int(3))?
+                assert st.step(mut db)? == .Row && test_integer(st, 0)? == 3
+                assert st.step(mut db)? == .Done
+            }
+            checked_finish(move st, mut db)?
+            if run is .Err(e) { fail e }
+
+            let uimg: Vec<u8> = uasc_base.clone()
+            uimg[47] = fmt
+            let udb = Database.open_memory(uimg.view_of(), .Reader)?
+            defer Database.close(move udb)
+            let uv = udb.query("SELECT k FROM w WHERE v = 30")?
+            assert uv.rows.len() == 1 && uv.rows[0].vals[0] is .Int(v) && v == 3
+            let ust = udb.prepare("SELECT k FROM w WHERE v = ?1")?
+            let urun = try {
+                ust.bind(1, .Int(30))?
+                assert ust.step(mut udb)? == .Row && test_integer(ust, 0)? == 3
+                assert ust.step(mut udb)? == .Done
+            }
+            checked_finish(move ust, mut udb)?
+            if urun is .Err(e) { fail e }
+        }
+    }
+}
+
+test "index cursor budget resets across same-extent page reuse" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/wr_reuse.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE w(k INT PRIMARY KEY, pad BLOB) WITHOUT ROWID;")?
+        let _ = db.exec("BEGIN;")?
+        let k: i64 = 100
+        let total: i64 = 0
+        while k <= 5000 {
+            let _ = db.exec("INSERT INTO w VALUES(${k}, zeroblob(20));")?
+            k += 10
+            total += 1
+        }
+        let _ = db.exec("COMMIT;")?
+
+        let _ = db.exec("BEGIN IMMEDIATE;")?
+        let st = db.prepare("SELECT k FROM w WHERE k >= 0")?
+        let run = try {
+            let seen: i64 = 0
+            let last: i64 = -1
+            let mutated: bool = false
+            let rem_before: u64 = 0
+            let rem_after: u64 = 0
+            let last_rem: u64 = 0
+            let added: i64 = 0
+            while st.step(mut db)? == .Row {
+                let cur: i64 = test_integer(st, 0)?
+                assert cur > last
+                last = cur
+                seen += 1
+                if mutated { last_rem = db.session.frame[0].ordered[0].remaining }
+                if !mutated && cur >= 2500 && db.session.frame[0].ordered[0].frames.len() >= 3 {
+                    let pages_before: u64 = page_count(db.session.pager)
+                    rem_before = db.session.frame[0].ordered[0].remaining
+                    // Free one leaf per earlier subtree, then split leaves ahead reusing
+                    // those pages while keeping page_count and the parked path unchanged.
+                    for base in [200i64, 1100, 2000] {
+                        let _ = db.exec("DELETE FROM w WHERE k BETWEEN ${base} AND ${base + 70};")?
+                    }
+                    let freed: u32 = header(db.session.pager).freelist_pages
+                    assert freed >= 3 && page_count(db.session.pager) == pages_before
+                    let ik: i64 = 4501
+                    while ik <= 4990 {
+                        if ik % 10 != 0 {
+                            let _ = db.exec("INSERT INTO w VALUES(${ik}, zeroblob(20));")?
+                            added += 1
+                            if header(db.session.pager).freelist_pages == 0 { break }
+                        }
+                        ik += 1
+                    }
+                    assert header(db.session.pager).freelist_pages == 0
+                    assert page_count(db.session.pager) == pages_before
+                    assert index_frames_current(mut db.session.pager, db.session.frame[0].ordered[0].frames.view_of())
+                    assert st.step(mut db)? == .Row
+                    let nxt: i64 = test_integer(st, 0)?
+                    assert nxt > last
+                    last = nxt
+                    seen += 1
+                    rem_after = db.session.frame[0].ordered[0].remaining
+                    last_rem = rem_after
+                    assert rem_after == pages_before
+                    mutated = true
+                }
+            }
+            // Deleted rows sit behind the cursor; all original plus newly inserted rows are seen,
+            // and the remaining scan consumed strictly more descents than rem_before.
+            assert mutated && seen == total + added
+            assert rem_after - last_rem > rem_before
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+        let _ = db.exec("COMMIT;")?
+
+        let p = test_pager("/wr_reuse.db", 8)?
+        defer Pager.close(move p)
+        let ic: IndexCursor = IndexCursor.open(p, 2, .None)
+        let orig: u64 = reachable_pages(p)
+        assert ic.remaining == orig && orig > 0
+        ic.remaining = 1
+        ic.refresh_budget(p)
+        assert ic.remaining == orig
+    }
+}
+
+test "clustered prefix assembly separates comparison demand from resume key and LIKE edge parity" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/wr_ovf.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE w(k INT PRIMARY KEY, v BLOB) WITHOUT ROWID;")?
+        let _ = db.exec("INSERT INTO w VALUES(1, zeroblob(4000)),(2, zeroblob(4000)),(3, zeroblob(4000)),(4, zeroblob(4000));")?
+        assert db.query("SELECT k FROM w WHERE k = 3")?.outcome.plan is .IndexEq
+        assert ix_rows(mut db, "SELECT k FROM w WHERE k = 3", [])? == "3\n"
+        assert ix_rows(mut db, "SELECT k FROM w WHERE k = ?1", [.Int(3)])? == "3\n"
+        // Reposition a clustered cursor across overflowing rows using the saved key prefix.
+        let st = db.prepare("SELECT k FROM w WHERE k >= ?1")?
+        let run = try {
+            st.bind(1, .Int(1))?
+            assert st.step(mut db)? == .Row && test_integer(st, 0)? == 1
+            let _ = db.exec("DELETE FROM w WHERE k = 2")?
+            assert st.step(mut db)? == .Row && test_integer(st, 0)? == 3
+            let _ = db.exec("INSERT INTO w VALUES(5, zeroblob(4000))")?
+            assert st.step(mut db)? == .Row && test_integer(st, 0)? == 4
+            assert st.step(mut db)? == .Row && test_integer(st, 0)? == 5
+            assert st.step(mut db)? == .Done
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+
+        // Composite PK with overflowing unconstrained suffix: comparison reads only k;
+        // resume key is saved only when the full PK prefix fits inside cap.
+        let _ = db.exec("CREATE TABLE c(k INT, v BLOB, PRIMARY KEY(k, v)) WITHOUT ROWID;")?
+        let _ = db.exec("INSERT INTO c VALUES(1, zeroblob(4000)),(3, zeroblob(4000)),(3, zeroblob(4001)),(3, x'01'),(5, zeroblob(4000));")?
+        assert db.query("SELECT k FROM c WHERE k = 3 LIMIT 1")?.outcome.plan is .IndexEq
+        assert ix_rows(mut db, "SELECT k FROM c WHERE k = 3 LIMIT 1", [])? == "3\n"
+        assert ix_rows(mut db, "SELECT k FROM c WHERE k = ?1 LIMIT 1", [.Int(3)])? == "3\n"
+        let cs = db.prepare("SELECT k FROM c WHERE k = 3")?
+        let crun = try {
+            assert cs.step(mut db)? == .Row && test_integer(cs, 0)? == 3
+            db.session.frame[0].cap = 64
+            assert cs.step(mut db)? == .Row && test_integer(cs, 0)? == 3
+            assert db.session.frame[0].idx_key.len() == 0
+            assert cs.step(mut db)? == .Row && test_integer(cs, 0)? == 3
+            assert cs.step(mut db)? == .Done
+        }
+        checked_finish(move cs, mut db)?
+        if crun is .Err(e) { fail e }
+
+        // Invalidating the parked page after skipping an over-cap resume key yields Busy.
+        let cb = db.prepare("SELECT k FROM c WHERE k = 3")?
+        let cbrun = try {
+            assert cb.step(mut db)? == .Row && test_integer(cb, 0)? == 3
+            db.session.frame[0].cap = 64
+            assert cb.step(mut db)? == .Row && test_integer(cb, 0)? == 3
+            assert db.session.frame[0].idx_key.len() == 0
+            let _ = db.exec("DELETE FROM c WHERE k = 3 AND length(v) = 4001")?
+            assert (try cb.step(mut db)) is .Err(.Busy)
+        }
+        assert (try checked_finish(move cb, mut db)) is .Err(.Busy)
+        if cbrun is .Err(e) { fail e }
+
+        // LIKE pattern length before NUL trim, ESCAPE validation before NULL short-circuit,
+        // and SQLite UTF-8 decoding on malformed sequences.
+        assert (try db.query("SELECT '' LIKE zeroblob(50001)")) is .Err(.ResourceLimit)
+        assert (try db.query("SELECT like(zeroblob(50001), '')")) is .Err(.ResourceLimit)
+        assert (try db.query("SELECT '' LIKE zeroblob(50001) ESCAPE '!'")) is .Err(.ResourceLimit)
+        assert (try db.query("SELECT NULL LIKE zeroblob(50001)")) is .Err(.ResourceLimit)
+        assert (try db.query("SELECT NULL NOT LIKE zeroblob(50001)")) is .Err(.ResourceLimit)
+        assert (try db.query("SELECT like(zeroblob(50001), '', NULL)")) is .Err(.ResourceLimit)
+        assert (try db.query("SELECT like(zeroblob(50001), NULL, NULL)")) is .Err(.ResourceLimit)
+        assert (try db.query("SELECT like(zeroblob(50001), NULL, 'xx')")) is .Err(.ResourceLimit)
+        assert db.query("SELECT NULL LIKE zeroblob(50000)")?.rows[0].vals[0] is .Null
+        assert ix_rows(mut db, "SELECT '' LIKE zeroblob(50000)", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT '%a' LIKE '!%a' ESCAPE x'210078'", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT like('!%a', '%a', x'210078')", [])? == "1\n"
+        assert db.query("SELECT 'a' LIKE 'a' ESCAPE NULL")?.rows[0].vals[0] is .Null
+        assert db.query("SELECT NULL LIKE 'a' ESCAPE x'210078'")?.rows[0].vals[0] is .Null
+        assert (try db.query("SELECT 'a' LIKE 'a' ESCAPE x'00'")) is .Err(.Unsupported)
+        assert (try db.query("SELECT like('a', 'a', x'00')")) is .Err(.Unsupported)
+        assert (try db.query("SELECT 'a' LIKE 'a' ESCAPE x'C261'")) is .Err(.Unsupported)
+        assert (try db.query("SELECT NULL LIKE 'a' ESCAPE x'00'")) is .Err(.Unsupported)
+        assert (try db.query("SELECT NULL NOT LIKE 'a' ESCAPE x'00'")) is .Err(.Unsupported)
+        assert (try db.query("SELECT 'a' LIKE NULL ESCAPE x'00'")) is .Err(.Unsupported)
+        assert (try db.query("SELECT NULL LIKE NULL ESCAPE 'xx'")) is .Err(.Unsupported)
+        assert ix_rows(mut db, "SELECT x'C261' LIKE '_a'", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT x'C2C3A9' LIKE '%é%'", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT x'C2C3A980' LIKE '_é%'", [])? == "0\n"
+        assert ix_rows(mut db, "SELECT x'C2C3A980' LIKE '%é%'", [])? == "0\n"
+        assert ix_rows(mut db, "SELECT x'6180' LIKE 'a%'", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT x'6180' LIKE '%a%'", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT x'C3A980' LIKE 'é%'", [])? == "0\n"
+        assert ix_rows(mut db, "SELECT x'61C3A980' LIKE '%aé%'", [])? == "0\n"
+        assert ix_rows(mut db, "SELECT x'C3A980' LIKE 'é_'", [])? == "0\n"
+        assert ix_rows(mut db, "SELECT x'C3A980' LIKE x'E3A980'", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT x'E083A9' LIKE 'é'", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT x'C2' LIKE x'C3'", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT '%' LIKE x'C325' ESCAPE x'C2'", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT '%' LIKE x'C3A98025' ESCAPE 'é'", [])? == "0\n"
+        assert ix_rows(mut db, "SELECT x'EFBFBE' LIKE x'EFBFBD'", [])? == "0\n"
+        assert ix_rows(mut db, "SELECT x'EFBFBF' LIKE x'EFBFBD'", [])? == "0\n"
+        assert ix_rows(mut db, "SELECT x'EFBFBE' LIKE x'EFBFBF'", [])? == "0\n"
+        assert ix_rows(mut db, "SELECT '%' LIKE x'EFBFBE25' ESCAPE x'EFBFBF'", [])? == "0\n"
+        assert ix_rows(mut db, "SELECT '%' LIKE x'EFBFBE25' ESCAPE x'EFBFBD'", [])? == "0\n"
+
+        // Progressive composite-PK comparison during cursor repositioning after mutation:
+        // when the leading key resolves order, an over-cap trailing key blob is not assembled.
+        let _ = db.exec("CREATE TABLE cp(k INT, v BLOB, PRIMARY KEY(k, v)) WITHOUT ROWID;")?
+        let _ = db.exec("INSERT INTO cp VALUES(1, x'01'),(3, zeroblob(4000));")?
+        let cps = db.prepare("SELECT k FROM cp WHERE k >= 1 LIMIT 2")?
+        let cprun = try {
+            assert cps.step(mut db)? == .Row && test_integer(cps, 0)? == 1
+            assert cps.reading.len() == 1 && cps.reading[0].cursor.ordered[0].frames.len() > 0
+            cps.reading[0].cursor.cap = 64
+            cps.reading[0].cursor.tmp.clear()
+            let _ = db.exec("INSERT INTO cp VALUES(0, x'00')")?
+            assert !index_frames_current(mut db.session.pager, cps.reading[0].cursor.ordered[0].frames.view_of())
+            assert cps.step(mut db)? == .Row && test_integer(cps, 0)? == 3
+            assert cps.reading[0].cursor.tmp.len() == 0
+            assert cps.step(mut db)? == .Done
+        }
+        checked_finish(move cps, mut db)?
+        if cprun is .Err(e) { fail e }
+
+        // Overflowing leading PK column resolves order without assembling an over-cap suffix.
+        let _ = db.exec("CREATE TABLE co(k TEXT, v BLOB, PRIMARY KEY(k, v)) WITHOUT ROWID;")?
+        let _ = db.exec("INSERT INTO co VALUES('1'||hex(zeroblob(100)), x'01'),('3'||hex(zeroblob(100)), zeroblob(4000));")?
+        let cos = db.prepare("SELECT length(k) FROM co WHERE k >= '1' LIMIT 2")?
+        let corun = try {
+            assert cos.step(mut db)? == .Row && test_integer(cos, 0)? == 201
+            assert cos.reading.len() == 1 && cos.reading[0].cursor.ordered[0].frames.len() > 0
+            cos.reading[0].cursor.cap = 512
+            cos.reading[0].cursor.tmp.clear()
+            let _ = db.exec("INSERT INTO co VALUES('0', x'00')")?
+            assert !index_frames_current(mut db.session.pager, cos.reading[0].cursor.ordered[0].frames.view_of())
+            assert cos.step(mut db)? == .Row && test_integer(cos, 0)? == 201
+            assert cos.reading[0].cursor.tmp.len() < 512
+            assert cos.step(mut db)? == .Done
+        }
+        checked_finish(move cos, mut db)?
+        if corun is .Err(e) { fail e }
+
+        // Leading-key tie against an over-cap trailing key suffix during repositioning yields Busy.
+        let _ = db.exec("CREATE TABLE ct(k INT, v BLOB, PRIMARY KEY(k, v)) WITHOUT ROWID;")?
+        let _ = db.exec("INSERT INTO ct VALUES(3, x''),(3, zeroblob(4000));")?
+        let cts = db.prepare("SELECT k FROM ct WHERE k >= 3 LIMIT 2")?
+        let ctrun = try {
+            assert cts.step(mut db)? == .Row && test_integer(cts, 0)? == 3
+            assert cts.reading.len() == 1 && cts.reading[0].cursor.ordered[0].frames.len() > 0
+            cts.reading[0].cursor.cap = 64
+            let _ = db.exec("INSERT INTO ct VALUES(0, x'00')")?
+            assert !index_frames_current(mut db.session.pager, cts.reading[0].cursor.ordered[0].frames.view_of())
+            assert (try cts.step(mut db)) is .Err(.Busy)
+            assert db.session.pager.err_primary == ABI_BUSY
+        }
+        assert (try checked_finish(move cts, mut db)) is .Err(.Busy)
+        if ctrun is .Err(e) { fail e }
+
+        // Fast path for valid non-ASCII UTF-8 LIKE patterns plus malformed/noncharacter edges.
+        assert ix_rows(mut db, "SELECT like('%'||hex(zeroblob(500))||'é', hex(zeroblob(1250))||'é')", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT like('%'||hex(zeroblob(500))||'é', hex(zeroblob(1250))||'x')", [])? == "0\n"
+        assert ix_rows(mut db, "SELECT like(hex(zeroblob(500))||'é%', hex(zeroblob(500))||'é'||hex(zeroblob(500)))", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT like('%'||hex(zeroblob(500))||'é%', hex(zeroblob(600))||'é'||hex(zeroblob(600)))", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT x'80' || hex(zeroblob(1250)) || 'é' LIKE '%' || hex(zeroblob(500)) || 'é'", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT x'C3A9' LIKE x'C389'", [])? == "0\n"
+        assert ix_rows(mut db, "SELECT x'C2C3A9' LIKE '%é'", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT x'C3A980' LIKE '%é'", [])? == "0\n"
+        assert ix_rows(mut db, "SELECT x'C3A980' LIKE 'é%'", [])? == "0\n"
+        assert ix_rows(mut db, "SELECT x'E083A9' LIKE '%é'", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT x'EFBFBE' LIKE '%'||x'EFBFBF'", [])? == "0\n"
+        assert ix_rows(mut db, "SELECT x'EFBFBE' LIKE '%'||x'EFBFBE'", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT x'E080AF' LIKE '%/'", [])? == "0\n"
+        assert ix_rows(mut db, "SELECT x'EFBFBD808080808080' LIKE x'EFBFBD'", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT x'C3A9808080808083A9' LIKE x'C3A9'", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT x'C3A96180' LIKE 'éa%'", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT x'C3A9C2' LIKE 'é%'", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT x'C3A90080' LIKE 'é'", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT x'6100C3A9' LIKE '%é'", [])? == "0\n"
+        assert ix_rows(mut db, "SELECT x'C2' LIKE '%'||x'EFBFBD'", [])? == "1\n"
+    }
+}
+
+test "index: cmp_text_fast SWAR and scalar boundaries match compare_text" {
+    let edges: Vec<u8> = [0x00u8, 0x01u8, 0x20u8, 0x40u8, 0x41u8, 0x5au8, 0x5bu8, 0x61u8, 0x7au8, 0x7fu8, 0x80u8, 0x81u8, 0xc1u8, 0xe1u8, 0xffu8]
+    for coll in [Collation.Binary, Collation.NoCase, Collation.RTrim] {
+        for len in [0u64, 1u64, 7u64, 8u64, 9u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64] {
+            let a: Vec<u8> = []
+            let b: Vec<u8> = []
+            for k in 0..len {
+                let ch: u8 = if (k & 1) == 0 { 0x41u8 + (k % 26).to_u8() } else { 0x61u8 + (k % 26).to_u8() }
+                a.push(ch)
+                b.push(if (k & 1) == 0 { ch + 32u8 } else { ch - 32u8 })
+            }
+            assert cmp_text_fast(a.view_of(), b.view_of(), coll_tag(coll)) == compare_text(a.view_of(), b.view_of(), coll)
+            if len > 0 {
+                for pos in [0u64, len / 2, len - 1] {
+                    let saved = a[pos]
+                    let saved_b = b[pos]
+                    for ea in edges {
+                        a[pos] = ea
+                        for eb in edges {
+                            b[pos] = eb
+                            assert cmp_text_fast(a.view_of(), b.view_of(), coll_tag(coll)) == compare_text(a.view_of(), b.view_of(), coll)
+                        }
+                    }
+                    a[pos] = saved
+                    b[pos] = saved_b
+                }
+            }
+        }
+        for pair in [
+            (own_bytes(b"A\x00Z00000"), own_bytes(b"a\x00X00000")),
+            (own_bytes(b"A\x00Z00000"), own_bytes(b"a\x00X000009")),
+            (own_bytes(b"keyuser_000001"), own_bytes(b"KEYUSER_000001")),
+            (own_bytes(b"keyuser_000001"), own_bytes(b"KEYUSER_000002")),
+            (own_bytes(b"keyuser_000001  "), own_bytes(b"keyuser_000001")),
+            (own_bytes(b"a\x80\x00bcdef"), own_bytes(b"A\x80\x00XYZ12")),
+        ] {
+            let (sa, sb) = pair
+            assert cmp_text_fast(sa.view_of(), sb.view_of(), coll_tag(coll)) == compare_text(sa.view_of(), sb.view_of(), coll)
+        }
+    }
+}
+
+test "index: scalar access_col_order matches interval_order across types and serials" {
+    let lits: [u8] = b"alpha042beta"
+    let payload: [u8] = [
+        0x7fu8, 0xf8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x40u8, 0x24u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x0au8,
+        0x41u8, 0x4cu8, 0x50u8, 0x48u8, 0x41u8,
+        0x61u8, 0x6cu8, 0x70u8, 0x68u8, 0x61u8,
+        0x41u8, 0x00u8,
+    ]
+    let samples: Vec<(u64, u64)> = [
+        (0u64, 0u64),
+        (8u64, 0u64),
+        (9u64, 0u64),
+        (2u64, 16u64),
+        (7u64, 0u64),
+        (7u64, 8u64),
+        (23u64, 18u64),
+        (23u64, 23u64),
+        (22u64, 18u64),
+        (17u64, 28u64),
+        (16u64, 28u64),
+        (12u64, 0u64),
+        (13u64, 0u64),
+    ]
+    for desc in [false, true] {
+        for coll in [Collation.Binary, Collation.NoCase] {
+            let key = IndexKey { column: 0, coll, desc }
+            for aff in [Affinity.None, Affinity.Integer, Affinity.Real, Affinity.Text] {
+                let cases: Vec<IndexAccess> = [
+                    .All,
+                    .Bounded(key, aff, Bounds { lo: .Some(Edge { value: .Int(10), inclusive: true }), hi: .None, equal: true }),
+                    .Bounded(key, aff, Bounds { lo: .Some(Edge { value: .LitText { off: 0, len: 5 }, inclusive: true }), hi: .None, equal: true }),
+                    .Bounded(key, aff, Bounds { lo: .None, hi: .None, equal: true }),
+                    .Bounded(key, aff, Bounds { lo: .Some(Edge { value: .Int(1), inclusive: false }), hi: .Some(Edge { value: .Int(10), inclusive: true }), equal: false }),
+                    .Bounded(key, aff, Bounds { lo: .None, hi: .Some(Edge { value: .Int(10), inclusive: false }), equal: false }),
+                    .Bounded(key, aff, Bounds { lo: .Some(Edge { value: .LitText { off: 0, len: 5 }, inclusive: true }), hi: .Some(Edge { value: .LitText { off: 8, len: 4 }, inclusive: false }), equal: false }),
+                    .Composite(CompositeSpec {
+                        eq_count: 4,
+                        has_range: true,
+                        eq_keys: [key, key, key, key],
+                        eq_affs: [aff, aff, aff, aff],
+                        eq_vals: [.Lit(.Int(10)), .Lit(.LitText { off: 0, len: 5 }), .Lit(.Int(0)), .Lit(.Real(10.0))],
+                        range_key: key,
+                        range_aff: aff,
+                        range_lo: .Some(KeyEdge { value: .Lit(.LitText { off: 0, len: 5 }), inclusive: true }),
+                        range_hi: .Some(KeyEdge { value: .BlobByte(0), inclusive: false }),
+                    }),
+                    .Composite(CompositeSpec {
+                        eq_count: 0,
+                        has_range: true,
+                        range_key: key,
+                        range_aff: aff,
+                        range_lo: .Some(KeyEdge { value: .Lit(.LitText { off: 0, len: 5 }), inclusive: true }),
+                        range_hi: .Some(KeyEdge { value: .PlusByte { off: 0, len: 4, last: 0x62u8 }, inclusive: false }),
+                    }),
+                    .Composite(CompositeSpec {
+                        eq_count: 0,
+                        has_range: true,
+                        range_key: key,
+                        range_aff: aff,
+                        range_lo: .Some(KeyEdge { value: .Lit(.LitText { off: 0, len: 5 }), inclusive: true }),
+                        range_hi: .Some(KeyEdge { value: .Concat { a_off: 0, a_len: 5, b_off: 5, b_len: 3 }, inclusive: true }),
+                    }),
+                    .Composite(CompositeSpec {
+                        eq_count: 0,
+                        has_range: true,
+                        range_key: key,
+                        range_aff: aff,
+                        range_lo: .Some(KeyEdge { value: .BlobByte(0x41u8), inclusive: true }),
+                        range_hi: .Some(KeyEdge { value: .BlobByte(0x62u8), inclusive: false }),
+                    }),
+                ]
+                for ci in 0..cases.len() {
+                    let acc = cases[ci]
+                    let cols = access_cols(acc)
+                    let max_c = if cols == 0 { 1u64 } else { cols }
+                    for col in 0..max_c {
+                        for (ser, off) in samples {
+                            let got = access_col_order(payload, ser, off, col, acc, lits)?
+                            let want = access_col_order_slow(payload, ser, off, col, acc, lits)?
+                            assert got == want
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let key = IndexKey { column: 0, coll: .Binary, desc: false }
+    let eq_none = IndexAccess.Bounded(key, .Integer, Bounds { lo: .None, hi: .None, equal: true })
+    let eq_int = IndexAccess.Bounded(key, .Integer, Bounds { lo: .Some(Edge { value: .Int(1), inclusive: true }), hi: .None, equal: true })
+    assert (try access_col_order(payload, 10u64, 0u64, 0u64, eq_none, lits)) is .Err(.Unsupported)
+    assert (try access_col_order(payload, 11u64, 0u64, 0u64, eq_int, lits)) is .Err(.Unsupported)
+}
+
+test "index: cursor park and reopen recycle owned buffer and preserve LIKE phase parity" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/cur_park.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE, pad TEXT); CREATE INDEX ia ON t(x); CREATE INDEX id ON t(x DESC);")?
+        let _ = db.exec("CREATE TABLE twr(a INT, b TEXT, c INT, d TEXT, e INT, PRIMARY KEY(a, b, c, d)) WITHOUT ROWID;")?
+        let _ = db.exec("BEGIN;")?
+        for i in 0..120i64 {
+            let tag = if i < 100 { "aaa_" } else { "zzz_" }
+            let rid = i + 1
+            let x = std.bytes.of_str(tag)
+            let p = std.bytes.of_str("payload_")
+            let b0 = i % 5
+            let bk = std.bytes.of_str("k_")
+            let dk = std.bytes.of_str("s_")
+            ix_exec_param(mut db, "INSERT INTO t VALUES(?1, ?2 || ?3, ?4 || ?3)", [.Int(rid), .Text(move x), .Int(i), .Text(move p)])?
+            ix_exec_param(mut db, "INSERT INTO twr VALUES(?1, ?2 || ?3, ?4, ?5 || ?6, ?7)",
+                          [.Int(i % 3), .Text(move bk), .Int(b0), .Int(i % 7), .Text(move dk), .Int(i), .Int(i * 2)])?
+        }
+        let _ = db.exec("INSERT INTO t VALUES(200, NULL, 'n'),(201, '', 'e'),(202, X'4131', 'b1'),(203, X'7a31', 'b2'); COMMIT;")?
+
+        // Reuse one prepared statement across 4-column composite PK hits and misses (park + reopen).
+        let st = db.prepare("SELECT e FROM twr WHERE a = ?1 AND b = ?2 AND c = ?3 AND d = ?4")?
+        let run = try {
+            for i in 0..40i64 {
+                let m = i % 5
+                let b1 = "k_$m"
+                let d1 = "s_$i"
+                st.bind(1, .Int(i % 3))?
+                st.bind(2, .Text(std.bytes.of_str(b1)))?
+                st.bind(3, .Int(i % 7))?
+                st.bind(4, .Text(std.bytes.of_str(d1)))?
+                assert st.step(mut db)? == .Row && test_integer(st, 0)? == i * 2
+                assert st.step(mut db)? == .Done
+                st.reset(mut db)?
+            }
+            st.bind(1, .Int(0))?
+            st.bind(2, .Text(own_bytes(b"k_0")))?
+            st.bind(3, .Int(0))?
+            st.bind(4, .Text(own_bytes(b"missing")))?
+            assert st.step(mut db)? == .Done
+            st.reset(mut db)?
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+
+        // Direct IndexCursor.park / reopen cycle on owned and borrowed cursors plus double-park.
+        let p = test_pager("/cur_park.db", 16)?
+        defer Pager.close(move p)
+        let s = load_schema(mut p)?
+        let root = s.indexes[0].root
+        let ic = IndexCursor.open(p, root, .None)
+        assert ic.next(mut p, b"")? is .Some
+        assert ic.frames.len() > 0 && ic.frames[ic.frames.len() - 1].bytes.cap() > 0
+        ic.park()
+        assert ic.frames.len() == 0 && !ic.has_seek && ic.spare.cap() > 0
+        let saved_cap = ic.spare.cap()
+        ic.park()
+        assert ic.frames.len() == 0 && !ic.has_seek && ic.spare.cap() == saved_cap
+        ic.reopen(p, root, .Some(IndexPlan { root, arity: 1, access: .All }), true, 0)
+        assert ic.has_seek && ic.borrowed
+        assert ic.next(mut p, b"")? is .Some
+        assert !ic.has_seek
+        while ic.next(mut p, b"")? is .Some {}
+        assert ic.frames.len() == 0
+        ic.park()
+
+        // LIKE phase-1 skip on EOF never drops matching TEXT/BLOB rows in ASC or DESC.
+        for hint in ["", "INDEXED BY ia", "INDEXED BY id"] {
+            for pat in ["aaa%", "zzz%", "nomatch%", "a%"] {
+                let want = ix_rows(mut db, "SELECT id FROM t NOT INDEXED WHERE x LIKE '$pat' ORDER BY id", [])?
+                assert ix_rows(mut db, "SELECT id FROM t $hint WHERE x LIKE '$pat' ORDER BY id", [])? == want
+            }
+        }
+        let _ = db.exec("CREATE TABLE to_end(id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE); CREATE INDEX iea ON to_end(x); CREATE INDEX ied ON to_end(x DESC); INSERT INTO to_end VALUES(1,'m1'),(2,'m2'),(3,'z9');")?
+        assert ix_rows(mut db, "SELECT count(*) FROM to_end INDEXED BY iea WHERE x LIKE 'z%'", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT count(*) FROM to_end INDEXED BY ied WHERE x LIKE 'z%'", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT count(*) FROM to_end INDEXED BY iea WHERE x LIKE 'z%' AND x >= X'50'", [])? == "0\n"
+    }
+}
+
+priv fn ix_insert_raw(path: str, table: str, move row: WriteRow) needs { std.sys.Fs } fails { Error } {
+    let s = write_session(path, "")?
+    defer close_session(move s)
+    begin(mut s.pager, .Explicit)?
+    {
+        let .Some(cat) = s.catalog else { fail Error.Corrupt }
+        let ti = TableId { raw: (cat.schema.table_index(table) ?? 999).to_u32() }
+        let set = IndexSet.Selected(cat.tables[ti.raw].secondaries.view_of())
+        let edit = RowChange.Insert(move row)
+        assert check_change(mut s.pager, cat, ti, set, s.facts, edit, .Abort, mut s.work)? is .Apply
+        apply_checked(mut s.pager, cat, ti, set, mut s.facts, edit, mut s.work, mut s.tree)?
+        reset_work(mut s.pager.work, mut s.work)
+    }
+    commit_session(mut s)?
+}
+
+priv fn ix_make_key(len: u64, fill: u8, diff_pos: u64, diff_byte: u8) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        b.push(if i == diff_pos { diff_byte } else { fill })
+    }
+    b
+}
+
+test "index fast seek: WITHOUT ROWID TEXT lengths 0..=64, high-bit UTF-8, NUL, prefix, and overflow" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/idx_fast_wr_txt.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=4096; CREATE TABLE wr(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;")?
+        let _ = db.exec("BEGIN;")?
+        // Lengths 0..=64 crossing 4/8/16/24/32/57/64 byte boundaries.
+        for len in 0..65u64 {
+            let k = ix_make_key(len, 'm', 999, 0)
+            ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, ?2)", [.Text(move k), .Int(len.to_i64())])?
+        }
+        // Differing at byte 0, 7, 8, 15, 16, final byte for 20-byte and 32-byte keys.
+        for pos in [0u64, 7, 8, 15, 16, 19] {
+            let k = ix_make_key(20, 'm', pos, 'n')
+            ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, ?2)", [.Text(move k), .Int(1000 + pos.to_i64())])?
+        }
+        for pos in [0u64, 7, 8, 15, 16, 23, 24, 31] {
+            let k = ix_make_key(32, 'm', pos, 'p')
+            ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, ?2)", [.Text(move k), .Int(2000 + pos.to_i64())])?
+        }
+        // Prefix-equal and high-bit unsigned bytes (0x7f < 0x80 < 0xff) and embedded NUL.
+        let _ = db.exec("INSERT INTO wr VALUES('a', 3001), ('ab', 3002), ('abcdefgh', 3003), ('abcdefghi', 3004), ('key_00001234', 3005), ('key_00001234a', 3006);")?
+        let b7f = own_bytes(b"\x7f")
+        let b80 = own_bytes(b"\x80")
+        let bff = own_bytes(b"\xff")
+        let b7f8 = ix_make_key(8, 'a', 7, 0x7fu8)
+        let b808 = ix_make_key(8, 'a', 7, 0x80u8)
+        let bff8 = ix_make_key(8, 'a', 7, 0xffu8)
+        // High-bit comparisons at byte 0 of 4-7 B (load_u32_be MSB) and 8+ B (load_u64_be MSB) keys.
+        let b7f5_0 = ix_make_key(5, 'a', 0, 0x7fu8)
+        let b805_0 = ix_make_key(5, 'a', 0, 0x80u8)
+        let bff5_0 = ix_make_key(5, 'a', 0, 0xffu8)
+        let b7f8_0 = ix_make_key(8, 'b', 0, 0x7fu8)
+        let b808_0 = ix_make_key(8, 'b', 0, 0x80u8)
+        let bff8_0 = ix_make_key(8, 'b', 0, 0xffu8)
+        let b7f12_0 = ix_make_key(12, 'c', 0, 0x7fu8)
+        let b8012_0 = ix_make_key(12, 'c', 0, 0x80u8)
+        let bff12_0 = ix_make_key(12, 'c', 0, 0xffu8)
+        let bnul1 = own_bytes(b"xy\x00a")
+        let bnul2 = own_bytes(b"xy\x00b")
+        let bnul3 = own_bytes(b"xy\x00\x00")
+        ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, 3010)", [.Text(move b7f)])?
+        ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, 3011)", [.Text(move b80)])?
+        ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, 3012)", [.Text(move bff)])?
+        ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, 3013)", [.Text(move b7f8)])?
+        ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, 3014)", [.Text(move b808)])?
+        ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, 3015)", [.Text(move bff8)])?
+        ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, 3020)", [.Text(move b7f5_0)])?
+        ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, 3021)", [.Text(move b805_0)])?
+        ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, 3022)", [.Text(move bff5_0)])?
+        ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, 3023)", [.Text(move b7f8_0)])?
+        ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, 3024)", [.Text(move b808_0)])?
+        ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, 3025)", [.Text(move bff8_0)])?
+        ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, 3026)", [.Text(move b7f12_0)])?
+        ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, 3027)", [.Text(move b8012_0)])?
+        ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, 3028)", [.Text(move bff12_0)])?
+        ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, 3016)", [.Text(move bnul1)])?
+        ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, 3017)", [.Text(move bnul2)])?
+        ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, 3018)", [.Text(move bnul3)])?
+        // Overflow key > 4096 B spanning multiple overflow pages.
+        let big_a = ix_make_key(4500, 'q', 4499, '1')
+        let big_b = ix_make_key(4500, 'q', 4499, '2')
+        ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, 4001)", [.Text(move big_a)])?
+        ix_exec_param(mut db, "INSERT INTO wr VALUES(?1, 4002)", [.Text(move big_b)])?
+        let _ = db.exec("COMMIT;")?
+
+        for len in 0..65u64 {
+            let k1 = ix_make_key(len, 'm', 999, 0)
+            let lv = len.to_i64()
+            assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move k1)])? == "$lv\n"
+            let km = ix_make_key(len, 'm', 999, 0)
+            km.push('!')
+            assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move km)])? == ""
+        }
+        for pos in [0u64, 7, 8, 15, 16, 19] {
+            let k = ix_make_key(20, 'm', pos, 'n')
+            let pv = 1000 + pos.to_i64()
+            assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move k)])? == "$pv\n"
+            let km = ix_make_key(20, 'm', pos, 'o')
+            assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move km)])? == ""
+        }
+        for pos in [0u64, 7, 8, 15, 16, 23, 24, 31] {
+            let k = ix_make_key(32, 'm', pos, 'p')
+            let pv = 2000 + pos.to_i64()
+            assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move k)])? == "$pv\n"
+        }
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ''", [])? == "0\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = 'a'", [])? == "3001\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = 'ab'", [])? == "3002\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = 'abc'", [])? == ""
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = 'abcdefgh'", [])? == "3003\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = 'abcdefghi'", [])? == "3004\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = 'key_00001234'", [])? == "3005\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = 'key_00001234a'", [])? == "3006\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = 'key_00001235'", [])? == ""
+        let q7f = own_bytes(b"\x7f")
+        let q80 = own_bytes(b"\x80")
+        let qff = own_bytes(b"\xff")
+        let q7f2 = own_bytes(b"\x7f")
+        let qff2 = own_bytes(b"\xff")
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move q7f)])? == "3010\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move q80)])? == "3011\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move qff)])? == "3012\n"
+        // Byte-0 0x7f/0x80/0xff keys across 1 B, 5 B (4-7 B), 8 B, and 12 B (8+ B) sort strictly unsigned.
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k >= ?1 AND k <= ?2 ORDER BY k", [.Text(move q7f2), .Text(move qff2)])? == "3010\n3020\n3023\n3026\n3011\n3021\n3024\n3027\n3012\n"
+        let q7f5 = ix_make_key(5, 'a', 0, 0x7fu8)
+        let q805 = ix_make_key(5, 'a', 0, 0x80u8)
+        let qff5 = ix_make_key(5, 'a', 0, 0xffu8)
+        let q7f8_0 = ix_make_key(8, 'b', 0, 0x7fu8)
+        let q808_0 = ix_make_key(8, 'b', 0, 0x80u8)
+        let qff8_0 = ix_make_key(8, 'b', 0, 0xffu8)
+        let q7f12_0 = ix_make_key(12, 'c', 0, 0x7fu8)
+        let q8012_0 = ix_make_key(12, 'c', 0, 0x80u8)
+        let qff12_0 = ix_make_key(12, 'c', 0, 0xffu8)
+        let q815_miss = ix_make_key(5, 'a', 0, 0x81u8)
+        let q8112_miss = ix_make_key(12, 'c', 0, 0x81u8)
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move q7f5)])? == "3020\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move q805)])? == "3021\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move qff5)])? == "3022\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move q7f8_0)])? == "3023\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move q808_0)])? == "3024\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move qff8_0)])? == "3025\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move q7f12_0)])? == "3026\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move q8012_0)])? == "3027\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move qff12_0)])? == "3028\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move q815_miss)])? == ""
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move q8112_miss)])? == ""
+        let qff_lo = own_bytes(b"\xff")
+        let qff_hi = ix_make_key(12, 'c', 0, 0xffu8)
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k >= ?1 AND k <= ?2 ORDER BY k", [.Text(move qff_lo), .Text(move qff_hi)])? == "3012\n3022\n3025\n3028\n"
+        let q808 = ix_make_key(8, 'a', 7, 0x80u8)
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move q808)])? == "3014\n"
+        let qn1 = own_bytes(b"xy\x00a")
+        let qn2 = own_bytes(b"xy\x00b")
+        let qn3 = own_bytes(b"xy\x00\x00")
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move qn1)])? == "3016\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move qn2)])? == "3017\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move qn3)])? == "3018\n"
+        let qb1 = ix_make_key(4500, 'q', 4499, '1')
+        let qb2 = ix_make_key(4500, 'q', 4499, '2')
+        let qbm = ix_make_key(4500, 'q', 4499, '3')
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move qb1)])? == "4001\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move qb2)])? == "4002\n"
+        assert ix_rows(mut db, "SELECT v FROM wr WHERE k = ?1", [.Text(move qbm)])? == ""
+    }
+}
+
+test "index fast seek: INT/NUMERIC boundaries, cross-class keys, NULL UNIQUE, NOCASE/RTRIM/DESC" {
+    provide { std.sys.MemFs } {
+        let p = "/idx_fast_num.db"
+        {
+            let db = Database.open_writer(p, "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE wri(k INTEGER PRIMARY KEY, v INT) WITHOUT ROWID;")?
+            let _ = db.exec("CREATE TABLE wrn(k NUMERIC PRIMARY KEY, v INT) WITHOUT ROWID;")?
+            let _ = db.exec("CREATE TABLE ui(id INTEGER PRIMARY KEY, k INT UNIQUE, v INT);")?
+            let _ = db.exec("CREATE TABLE ut(id INTEGER PRIMARY KEY, k TEXT UNIQUE, v INT);")?
+            let _ = db.exec("CREATE TABLE un(id INTEGER PRIMARY KEY, k TEXT UNIQUE, v INT);")?
+            let _ = db.exec("CREATE TABLE unc(id INTEGER PRIMARY KEY, k TEXT COLLATE NOCASE UNIQUE, v INT);")?
+            let _ = db.exec("CREATE TABLE urt(id INTEGER PRIMARY KEY, k TEXT COLLATE RTRIM UNIQUE, v INT);")?
+            let _ = db.exec("CREATE TABLE ud(id INTEGER PRIMARY KEY, k INT); CREATE UNIQUE INDEX iud ON ud(k DESC);")?
+            let _ = db.exec("BEGIN;")?
+            let vals: Vec<i64> = [
+                -9223372036854775807 - 1, -140737488355329, -140737488355328,
+                -2147483649, -2147483648, -8388609, -8388608, -32769, -32768,
+                -129, -128, -1, 0, 1, 12, 127, 128, 32767, 32768,
+                8388607, 8388608, 2147483647, 2147483648, 140737488355327,
+                140737488355328, 9223372036854775807,
+            ]
+            for i in 0..vals.len() {
+                let x = vals[i]
+                let tag = i.to_i64() + 1
+                ix_exec_param(mut db, "INSERT INTO wri VALUES(?1, ?2)", [.Int(x), .Int(tag)])?
+                ix_exec_param(mut db, "INSERT INTO wrn VALUES(?1, ?2)", [.Int(x), .Int(tag)])?
+                ix_exec_param(mut db, "INSERT INTO ud VALUES(?1, ?2)", [.Int(tag), .Int(x)])?
+            }
+            let _ = db.exec("INSERT INTO wrn VALUES(12.5, 901), (-0.5, 902), (9223372036854775808.0, 903);")?
+            let _ = db.exec("INSERT INTO ui VALUES(1, 12, 10), (2, 13, 20);")?
+            let _ = db.exec("INSERT INTO ut VALUES(1, '12', 10), (2, 'alpha', 20);")?
+            let _ = db.exec("INSERT INTO un VALUES(1, NULL, 1), (2, NULL, 2), (3, NULL, 3), (4, 'a', 4);")?
+            let _ = db.exec("INSERT INTO unc VALUES(1, 'Key_00001234', 11), (2, 'MiXeD_Long_Key_12345', 22), (3, 'short', 33);")?
+            let nc_n1 = own_bytes(b"ab\x00x")
+            let nc_n2 = own_bytes(b"ab\x00xy")
+            ix_exec_param(mut db, "INSERT INTO unc VALUES(4, ?1, 44)", [.Text(move nc_n1)])?
+            ix_exec_param(mut db, "INSERT INTO unc VALUES(5, ?1, 55)", [.Text(move nc_n2)])?
+            let _ = db.exec("INSERT INTO urt VALUES(1, 'pad', 77), (2, 'other', 88);")?
+            let _ = db.exec("COMMIT;")?
+        }
+        // Coexisting raw TEXT '12' / INT 12 in UNIQUE indexes (must not trigger premature 1-row stop).
+        ix_insert_raw(p, "ui", WriteRow { id: 3, vals: [.Int(3), .Text(own_bytes(b"12")), .Int(30)] })?
+        ix_insert_raw(p, "ut", WriteRow { id: 3, vals: [.Int(3), .Int(12), .Int(30)] })?
+        {
+            let db = Database.open_writer(p, "")?
+            defer Database.close(move db)
+            assert ix_rows(mut db, "SELECT v FROM wri WHERE k = -9223372036854775808", [])? == "1\n"
+            assert ix_rows(mut db, "SELECT v FROM wri WHERE k = 9223372036854775807", [])? == "26\n"
+            assert ix_rows(mut db, "SELECT v FROM wri WHERE k = 0", [])? == "13\n"
+            assert ix_rows(mut db, "SELECT v FROM wri WHERE k = -0.0", [])? == "13\n"
+            assert ix_rows(mut db, "SELECT v FROM wri WHERE k = 12.0", [])? == "15\n"
+            assert ix_rows(mut db, "SELECT v FROM wri WHERE k = -8388608", [])? == "7\n"
+            assert ix_rows(mut db, "SELECT v FROM wri WHERE k = 8388607", [])? == "20\n"
+            assert ix_rows(mut db, "SELECT v FROM wri WHERE k = 140737488355327", [])? == "24\n"
+            assert ix_rows(mut db, "SELECT v FROM wri WHERE k = 140737488355328", [])? == "25\n"
+            assert ix_rows(mut db, "SELECT v FROM wri WHERE k = 42", [])? == ""
+            assert ix_rows(mut db, "SELECT v FROM wri WHERE k = ?1", [.Real(std.f64.NAN)])? == ""
+            assert ix_rows(mut db, "SELECT v FROM wrn WHERE k = ?1", [.Real(std.f64.NAN)])? == ""
+            assert ix_rows(mut db, "SELECT v FROM wrn WHERE k = 9223372036854775808.0", [])? == "903\n"
+            assert ix_rows(mut db, "SELECT v FROM wrn WHERE k = 9223372036854775807", [])? == "26\n"
+            assert ix_rows(mut db, "SELECT v FROM wrn WHERE k = 12.5", [])? == "901\n"
+            assert ix_rows(mut db, "SELECT id FROM ud WHERE k = -9223372036854775808", [])? == "1\n"
+            assert ix_rows(mut db, "SELECT id FROM ud WHERE k = 9223372036854775807", [])? == "26\n"
+            assert ix_rows(mut db, "SELECT id FROM ud WHERE k = 12", [])? == "15\n"
+            assert ix_rows(mut db, "SELECT id FROM ud WHERE k = 999", [])? == ""
+            assert ix_rows(mut db, "SELECT v FROM un WHERE k IS NULL ORDER BY v", [])? == "1\n2\n3\n"
+            assert ix_rows(mut db, "SELECT v FROM un WHERE k = NULL", [])? == ""
+            assert ix_rows(mut db, "SELECT v FROM un WHERE k = 'a'", [])? == "4\n"
+            // Delete 13 so TEXT '12' sits directly adjacent to INT 12 in ui's UNIQUE index.
+            let _ = db.exec("DELETE FROM ui WHERE id = 2;")?
+            assert ix_rows(mut db, "SELECT v FROM ui WHERE k = 12 ORDER BY v", [])? == "10\n30\n"
+            assert ix_rows(mut db, "SELECT v FROM ut WHERE k = '12' ORDER BY v", [])? == "10\n30\n"
+            assert ix_rows(mut db, "SELECT v FROM ut WHERE k = 'alpha'", [])? == "20\n"
+            assert ix_rows(mut db, "SELECT v FROM unc WHERE k = 'key_00001234'", [])? == "11\n"
+            assert ix_rows(mut db, "SELECT v FROM unc WHERE k = 'KEY_00001234'", [])? == "11\n"
+            assert ix_rows(mut db, "SELECT v FROM unc WHERE k = 'key_00001235'", [])? == ""
+            assert ix_rows(mut db, "SELECT v FROM unc WHERE k = 'mixed_long_key_12345'", [])? == "22\n"
+            assert ix_rows(mut db, "SELECT v FROM unc WHERE k = 'SHORT'", [])? == "33\n"
+            let qnc = own_bytes(b"AB\x00Z")
+            let qnc_want = ix_rows(mut db, "SELECT v FROM unc NOT INDEXED WHERE k = ?1", [.Text(own_bytes(b"AB\x00Z"))])?
+            assert ix_rows(mut db, "SELECT v FROM unc WHERE k = ?1", [.Text(move qnc)])? == qnc_want
+            assert ix_rows(mut db, "SELECT v FROM urt WHERE k = 'pad   '", [])? == "77\n"
+            assert ix_rows(mut db, "SELECT v FROM urt WHERE k = 'pad'", [])? == "77\n"
+            assert ix_rows(mut db, "SELECT v FROM urt WHERE k = 'pa'", [])? == ""
+        }
+    }
+}
+
+test "index fast seek: composite multi-leaf range, ALTER TABLE ADD COLUMN, eviction, and corrupt index" {
+    provide { std.sys.MemFs } {
+        let p = "/idx_fast_comp.db"
+        {
+            let db = Database.open_writer(p, "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; PRAGMA cache_size=-50;")?
+            let _ = db.exec("CREATE TABLE c(id INTEGER PRIMARY KEY, a INT, b INT, v INT);")?
+            let _ = db.exec("CREATE INDEX ic_ab ON c(a, b);")?
+            let _ = db.exec("CREATE INDEX ic_da ON c(a DESC, b ASC);")?
+            let _ = db.exec("BEGIN;")?
+            for i in 0..600i64 {
+                ix_exec_param(mut db, "INSERT INTO c VALUES(?1, ?2, ?3, ?4)", [.Int(i + 1), .Int(1), .Int(i), .Int(i * 3)])?
+            }
+            for i in 0..100i64 {
+                ix_exec_param(mut db, "INSERT INTO c VALUES(?1, ?2, ?3, ?4)", [.Int(1000 + i), .Int(2), .Int(i), .Int(i)])?
+                ix_exec_param(mut db, "INSERT INTO c VALUES(?1, ?2, ?3, ?4)", [.Int(2000 + i), .Int(0), .Int(i), .Int(i)])?
+            }
+            let _ = db.exec("CREATE TABLE wra(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;")?
+            let _ = db.exec("INSERT INTO wra VALUES('old1', 10), ('old2', 20);")?
+            let _ = db.exec("ALTER TABLE wra ADD COLUMN extra TEXT DEFAULT 'def';")?
+            let _ = db.exec("INSERT INTO wra VALUES('new1', 30, 'custom');")?
+            let _ = db.exec("CREATE TABLE ov(id INTEGER PRIMARY KEY, k TEXT); CREATE INDEX iov ON ov(k);")?
+            for i in 0..16u64 {
+                let ok = ix_make_key(1200, 'x', 1199, (0x61u8 + i.to_u8()))
+                ix_exec_param(mut db, "INSERT INTO ov VALUES(?1, ?2)", [.Int(i.to_i64() + 1), .Text(move ok)])?
+            }
+            let _ = db.exec("COMMIT;")?
+        }
+        {
+            let db = Database.open_writer(p, "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA cache_size=-50;")?
+            for hint in ["INDEXED BY ic_ab", "INDEXED BY ic_da"] {
+                assert ix_rows(mut db, "SELECT count(*), sum(v) FROM c $hint WHERE a = 1 AND b = 333", [])? == "1\t999\n"
+                assert ix_rows(mut db, "SELECT count(*) FROM c $hint WHERE a = 1", [])? == "600\n"
+                assert ix_rows(mut db, "SELECT count(*) FROM c $hint WHERE a = 1 AND b BETWEEN 50 AND 549", [])? == "500\n"
+                assert ix_rows(mut db, "SELECT count(*) FROM c $hint WHERE a = 1 AND b > 50 AND b < 549", [])? == "498\n"
+                assert ix_rows(mut db, "SELECT count(*) FROM c $hint WHERE a = 1 AND b > 600", [])? == "0\n"
+                assert ix_rows(mut db, "SELECT count(*) FROM c $hint WHERE a = 1 AND b < 0", [])? == "0\n"
+                assert ix_rows(mut db, "SELECT count(*) FROM c $hint WHERE a = 99", [])? == "0\n"
+            }
+            assert ix_rows(mut db, "SELECT v, extra FROM wra WHERE k = 'old1'", [])? == "10\tdef\n"
+            assert ix_rows(mut db, "SELECT v, extra FROM wra WHERE k = 'old2'", [])? == "20\tdef\n"
+            assert ix_rows(mut db, "SELECT v, extra FROM wra WHERE k = 'new1'", [])? == "30\tcustom\n"
+            assert ix_rows(mut db, "SELECT v, extra FROM wra WHERE k = 'miss'", [])? == ""
+            for i in 0..16u64 {
+                let q = ix_make_key(1200, 'x', 1199, (0x61u8 + i.to_u8()))
+                let want = i.to_i64() + 1
+                assert ix_rows(mut db, "SELECT id FROM ov WHERE k = ?1", [.Text(move q)])? == "$want\n"
+            }
+            let qm = ix_make_key(1200, 'x', 1199, 'z')
+            assert ix_rows(mut db, "SELECT id FROM ov WHERE k = ?1", [.Text(move qm)])? == ""
+        }
+        // Corrupt index cell (0-length payload) still returns Corrupt.
+        let bad = numbered_pages(4)?
+        let hdr = b"\x0a\x00\x00\x00\x01\x01\xfc\x00\x01\xfc"
+        for i in 0..hdr.len { bad[512 + i] = hdr[i] }
+        bad[512 + 508] = 0
+        std.sys.Fs.write("/bad_idx0.db", bad)?
+        {
+            let pg = test_pager("/bad_idx0.db", 4)?
+            defer Pager.close(move pg)
+            let edge = Edge { value: .Int(5), inclusive: true }
+            let plan = IndexPlan {
+                root: 2, arity: 1,
+                access: .Bounded(IndexKey { column: 0, coll: .Binary, desc: false }, .Integer, Bounds { lo: .Some(edge), hi: .Some(edge), equal: true }),
+            }
+            let ic = IndexCursor.open_borrowed(pg, 2, .Some(plan))
+            assert try { let _ = ic.next(mut pg, b"")?; false } catch { e => e is .Corrupt }
+        }
+        // Corrupt Greater cell (payload len 4, hdr=3, t0=1 (int 99 > 5), t1=13 (TEXT rowid = Corrupt!), body 0x63).
+        let bad2 = numbered_pages(4)?
+        let hdr2 = b"\x0a\x00\x00\x00\x01\x01\xfb\x00\x01\xfb"
+        for i in 0..hdr2.len { bad2[512 + i] = hdr2[i] }
+        let cell2 = b"\x04\x03\x01\x0d\x63"
+        for i in 0..cell2.len { bad2[512 + 507 + i] = cell2[i] }
+        std.sys.Fs.write("/bad_idx1.db", bad2)?
+        {
+            let pg = test_pager("/bad_idx1.db", 4)?
+            defer Pager.close(move pg)
+            let edge = Edge { value: .Int(5), inclusive: true }
+            let plan = IndexPlan {
+                root: 2, arity: 1,
+                access: .Bounded(IndexKey { column: 0, coll: .Binary, desc: false }, .Integer, Bounds { lo: .Some(edge), hi: .Some(edge), equal: true }),
+            }
+            let ic = IndexCursor.open_borrowed(pg, 2, .Some(plan))
+            let slot = ic.next(mut pg, b"")?
+            assert slot is .Some(0)
+            let tgt: Vec<OwnedVal> = []
+            assert try { let _ = ic.entry(mut pg, 0, plan, b"", [], mut tgt)?; false } catch { e => e is .Corrupt }
+        }
+        // Corrupt truncated varint at end of leaf page returns Truncated.
+        let bad3 = numbered_pages(4)?
+        let hdr3 = b"\x0a\x00\x00\x00\x01\x01\xfc\x00\x01\xfc"
+        for i in 0..hdr3.len { bad3[512 + i] = hdr3[i] }
+        bad3[512 + 508] = 0x81
+        bad3[512 + 509] = 0x81
+        bad3[512 + 510] = 0x81
+        bad3[512 + 511] = 0x81
+        std.sys.Fs.write("/bad_idx2.db", bad3)?
+        {
+            let pg = test_pager("/bad_idx2.db", 4)?
+            defer Pager.close(move pg)
+            let edge = Edge { value: .Int(5), inclusive: true }
+            let plan = IndexPlan {
+                root: 2, arity: 1,
+                access: .Bounded(IndexKey { column: 0, coll: .Binary, desc: false }, .Integer, Bounds { lo: .Some(edge), hi: .Some(edge), equal: true }),
+            }
+            let ic = IndexCursor.open_borrowed(pg, 2, .Some(plan))
+            assert try { let _ = ic.next(mut pg, b"")?; false } catch { e => e is .Truncated }
+        }
+    }
+}
+
+test "index fast seek: unique mutation rewind preserves replacement row" {
+    provide { std.sys.MemFs } {
+        let p = "/idx_fast_mut_rewind.db"
+        let db = Database.open_writer(p, "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE ut(id INTEGER PRIMARY KEY, k TEXT UNIQUE, v INT);")?
+        let _ = db.exec("CREATE TABLE ui(id INTEGER PRIMARY KEY, k INT UNIQUE, v INT);")?
+        let _ = db.exec("CREATE TABLE ub(id INTEGER PRIMARY KEY, k UNIQUE, v INT);")?
+        let _ = db.exec("CREATE TABLE unc(id INTEGER PRIMARY KEY, k TEXT COLLATE NOCASE UNIQUE, v INT);")?
+        let _ = db.exec("CREATE TABLE wr(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;")?
+
+        // TEXT UNIQUE: literal and bound parameter, interleaved DELETE + INSERT with higher rowid.
+        for use_param in [false, true] {
+            let _ = db.exec("DELETE FROM ut; INSERT INTO ut VALUES(2, 'alpha', 20);")?
+            let sql = if use_param { "SELECT id, v FROM ut WHERE k = ?1" } else { "SELECT id, v FROM ut WHERE k = 'alpha'" }
+            let st = db.prepare(sql)?
+            let run = try {
+                if use_param { st.bind(1, .Text(own_bytes(b"alpha")))? }
+                assert st.step(mut db)? == .Row
+                assert test_integer(st, 0)? == 2 && test_integer(st, 1)? == 20
+                let _ = db.exec("DELETE FROM ut WHERE id = 2; INSERT INTO ut VALUES(99, 'alpha', 999);")?
+                assert st.step(mut db)? == .Row
+                assert test_integer(st, 0)? == 99 && test_integer(st, 1)? == 999
+                assert st.step(mut db)? == .Done
+            }
+            checked_finish(move st, mut db)?
+            if run is .Err(e) { fail e }
+        }
+
+        // TEXT UNIQUE without interleaved mutation still terminates cleanly after 1 row.
+        {
+            let st = db.prepare("SELECT id, v FROM ut WHERE k = 'alpha'")?
+            let run = try {
+                assert st.step(mut db)? == .Row
+                assert test_integer(st, 0)? == 99 && test_integer(st, 1)? == 999
+                assert st.step(mut db)? == .Done
+            }
+            checked_finish(move st, mut db)?
+            if run is .Err(e) { fail e }
+        }
+
+        // INT UNIQUE with greater adjacent integer key (triggers peek_next_int_gt exhaust).
+        {
+            let _ = db.exec("INSERT INTO ui VALUES(2, 10, 20), (3, 20, 30);")?
+            let st = db.prepare("SELECT id, v FROM ui WHERE k = 10")?
+            let run = try {
+                assert st.step(mut db)? == .Row
+                assert test_integer(st, 0)? == 2 && test_integer(st, 1)? == 20
+                let _ = db.exec("DELETE FROM ui WHERE id = 2; INSERT INTO ui VALUES(99, 10, 999);")?
+                assert st.step(mut db)? == .Row
+                assert test_integer(st, 0)? == 99 && test_integer(st, 1)? == 999
+                assert st.step(mut db)? == .Done
+            }
+            checked_finish(move st, mut db)?
+            if run is .Err(e) { fail e }
+        }
+
+        // NONE/BLOB affinity INT UNIQUE (exhaust without adjacent integer key).
+        {
+            let _ = db.exec("INSERT INTO ub VALUES(2, 10, 20);")?
+            let st = db.prepare("SELECT id, v FROM ub WHERE k = 10")?
+            let run = try {
+                assert st.step(mut db)? == .Row
+                assert test_integer(st, 0)? == 2 && test_integer(st, 1)? == 20
+                let _ = db.exec("DELETE FROM ub WHERE id = 2; INSERT INTO ub VALUES(99, 10, 999);")?
+                assert st.step(mut db)? == .Row
+                assert test_integer(st, 0)? == 99 && test_integer(st, 1)? == 999
+                assert st.step(mut db)? == .Done
+            }
+            checked_finish(move st, mut db)?
+            if run is .Err(e) { fail e }
+        }
+
+        // NOCASE UNIQUE interleaved replacement with higher rowid.
+        {
+            let _ = db.exec("INSERT INTO unc VALUES(2, 'Alpha', 20);")?
+            let st = db.prepare("SELECT id, v FROM unc WHERE k = 'alpha'")?
+            let run = try {
+                assert st.step(mut db)? == .Row
+                assert test_integer(st, 0)? == 2 && test_integer(st, 1)? == 20
+                let _ = db.exec("DELETE FROM unc WHERE id = 2; INSERT INTO unc VALUES(99, 'ALPHA', 999);")?
+                assert st.step(mut db)? == .Row
+                assert test_integer(st, 0)? == 99 && test_integer(st, 1)? == 999
+                assert st.step(mut db)? == .Done
+            }
+            checked_finish(move st, mut db)?
+            if run is .Err(e) { fail e }
+        }
+
+        // WITHOUT ROWID: identical primary key ('alpha') is not strictly greater, so step 2 is Done.
+        {
+            let _ = db.exec("INSERT INTO wr VALUES('alpha', 20);")?
+            let st = db.prepare("SELECT v FROM wr WHERE k = 'alpha'")?
+            let run = try {
+                assert st.step(mut db)? == .Row && test_integer(st, 0)? == 20
+                let _ = db.exec("DELETE FROM wr WHERE k = 'alpha'; INSERT INTO wr VALUES('alpha', 999);")?
+                assert st.step(mut db)? == .Done
+            }
+            checked_finish(move st, mut db)?
+            if run is .Err(e) { fail e }
+        }
+
+        // Add a valid successor so 'alpha' is not at end-of-leaf and enables unique exhaustion.
+        let _ = db.exec("INSERT INTO ut VALUES(100, 'beta', 1000);")?
+        // Direct IndexCursor rewind on both owned (finish_leaf_owned) and borrowed unique cursor.
+        let pg = test_pager(p, 16)?
+        defer Pager.close(move pg)
+        let sc = load_schema(mut pg)?
+        let ut_root = 0u32
+        for idx in 0..sc.indexes.len() {
+            if sc.indexes[idx].table == "ut" { ut_root = sc.indexes[idx].root }
+        }
+        assert ut_root != 0
+        for borrowed in [false, true] {
+            let edge = Edge { value: .LitText { off: 0, len: 5 }, inclusive: true }
+            let plan = IndexPlan {
+                root: ut_root, unique_eq: true, arity: 1,
+                access: .Bounded(IndexKey { column: 0, coll: .Binary, desc: false }, .Text, Bounds { lo: .Some(edge), hi: .Some(edge), equal: true }),
+            }
+            let ic = if borrowed { IndexCursor.open_borrowed(pg, ut_root, .Some(plan)) } else { IndexCursor.open(pg, ut_root, .Some(plan)) }
+            let .Some(i) = ic.next(mut pg, b"alpha")? else { fail Error.Corrupt }
+            assert ic.exhausted
+            let d = ic.frames.len() - 1
+            ic.frames[d].at = i
+            ic.frames[d].child_next = false
+            let .Some(i2) = ic.next(mut pg, b"alpha")? else { fail Error.Corrupt }
+            assert i2 == i
+            assert !ic.exhausted
+            ic.park()
+        }
+        // NOCASE unique cursor never sets exhausted (early 1-row termination is strictly BINARY).
+        let unc_root = 0u32
+        for idx in 0..sc.indexes.len() {
+            if sc.indexes[idx].table == "unc" { unc_root = sc.indexes[idx].root }
+        }
+        assert unc_root != 0
+        {
+            let edge = Edge { value: .LitText { off: 0, len: 5 }, inclusive: true }
+            let plan = IndexPlan {
+                root: unc_root, unique_eq: true, arity: 1,
+                access: .Bounded(IndexKey { column: 0, coll: .NoCase, desc: false }, .Text, Bounds { lo: .Some(edge), hi: .Some(edge), equal: true }),
+            }
+            let ic = IndexCursor.open_borrowed(pg, unc_root, .Some(plan))
+            assert ic.next(mut pg, b"alpha")? is .Some
+            assert !ic.exhausted
+            ic.park()
+        }
+    }
+}
+
+test "index fast seek: TEXT COLLATE RTRIM with INT bounds preserves collation" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/idx_fast_rtrim_int.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT COLLATE RTRIM);")?
+        let _ = db.exec("CREATE INDEX ik ON t(k DESC);")?
+        let _ = db.exec("INSERT INTO t VALUES(1, '12   ');")?
+        // DESC equality & range with literal and bound integer.
+        assert ix_rows(mut db, "SELECT id FROM t INDEXED BY ik WHERE k = 12", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT id FROM t INDEXED BY ik WHERE k = ?1", [.Int(12)])? == "1\n"
+        assert ix_rows(mut db, "SELECT id FROM t INDEXED BY ik WHERE k <= 12", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT id FROM t INDEXED BY ik WHERE k <= ?1", [.Int(12)])? == "1\n"
+        assert ix_rows(mut db, "SELECT id FROM t INDEXED BY ik WHERE k >= 12", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT id FROM t INDEXED BY ik WHERE k < 12", [])? == ""
+        assert ix_rows(mut db, "SELECT id FROM t INDEXED BY ik WHERE k > 12", [])? == ""
+
+        // ASC range must not raise Error.Corrupt or return '12   ' for k > 12.
+        let _ = db.exec("CREATE INDEX ik_asc ON t(k);")?
+        let _ = db.exec("INSERT INTO t VALUES(2, '13');")?
+        assert ix_rows(mut db, "SELECT id FROM t INDEXED BY ik_asc WHERE k > 12", [])? == "2\n"
+        assert ix_rows(mut db, "SELECT id FROM t INDEXED BY ik_asc WHERE k > ?1", [.Int(12)])? == "2\n"
+        assert ix_rows(mut db, "SELECT id FROM t INDEXED BY ik_asc WHERE k = 12", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT id FROM t INDEXED BY ik_asc WHERE k >= 12 ORDER BY id", [])? == "1\n2\n"
+
+        // Composite (a TEXT COLLATE RTRIM DESC, b INT) eq-key RTRIM and (a INT, b TEXT COLLATE RTRIM) range-key RTRIM.
+        let _ = db.exec("CREATE TABLE tc(id INTEGER PRIMARY KEY, a TEXT COLLATE RTRIM, b INT);")?
+        let _ = db.exec("CREATE INDEX ikc ON tc(a DESC, b);")?
+        let _ = db.exec("INSERT INTO tc VALUES(1, '12   ', 0), (2, '12   ', 1), (3, '12   ', 5), (4, '13', 2);")?
+        assert ix_rows(mut db, "SELECT id FROM tc INDEXED BY ikc WHERE a = 12 AND b >= 1 ORDER BY id", [])? == "2\n3\n"
+        assert ix_rows(mut db, "SELECT id FROM tc INDEXED BY ikc WHERE a = ?1 AND b >= ?2 ORDER BY id", [.Int(12), .Int(1)])? == "2\n3\n"
+        assert ix_rows(mut db, "SELECT id FROM tc INDEXED BY ikc WHERE a = 12 ORDER BY id", [])? == "1\n2\n3\n"
+
+        let _ = db.exec("CREATE TABLE tc2(id INTEGER PRIMARY KEY, a INT, b TEXT COLLATE RTRIM);")?
+        let _ = db.exec("CREATE INDEX ikc2 ON tc2(a, b);")?
+        let _ = db.exec("INSERT INTO tc2 VALUES(1, 7, '12   '), (2, 7, '13');")?
+        assert ix_rows(mut db, "SELECT id FROM tc2 INDEXED BY ikc2 WHERE a = 7 AND b > 12", [])? == "2\n"
+        assert ix_rows(mut db, "SELECT id FROM tc2 INDEXED BY ikc2 WHERE a = 7 AND b = 12", [])? == "1\n"
+        assert ix_rows(mut db, "SELECT id FROM tc2 INDEXED BY ikc2 WHERE a = ?1 AND b > ?2", [.Int(7), .Int(12)])? == "2\n"
+    }
+}
+
+priv fn ix_write_leaf1(path: str, c0: [u8]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let raw = numbered_pages(4)?
+    for z in 0..16u64 { raw[512 + z] = 0 }
+    let off0: u64 = 512 - c0.len
+    raw[512 + 0] = 0x0a
+    raw[512 + 4] = 1
+    raw[512 + 5] = (off0 >> 8).to_u8()
+    raw[512 + 6] = (off0 & 0xff).to_u8()
+    raw[512 + 8] = (off0 >> 8).to_u8()
+    raw[512 + 9] = (off0 & 0xff).to_u8()
+    for i in 0..c0.len { raw[512 + off0 + i] = c0[i] }
+    std.sys.Fs.write(path, raw)?
+}
+
+priv fn ix_write_leaf2(path: str, c0: [u8], c1: [u8]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let raw = numbered_pages(4)?
+    for z in 0..16u64 { raw[512 + z] = 0 }
+    let off0: u64 = 512 - c0.len
+    let off1: u64 = off0 - c1.len
+    raw[512 + 0] = 0x0a
+    raw[512 + 4] = 2
+    raw[512 + 5] = (off1 >> 8).to_u8()
+    raw[512 + 6] = (off1 & 0xff).to_u8()
+    raw[512 + 8] = (off0 >> 8).to_u8()
+    raw[512 + 9] = (off0 & 0xff).to_u8()
+    raw[512 + 10] = (off1 >> 8).to_u8()
+    raw[512 + 11] = (off1 & 0xff).to_u8()
+    for i in 0..c0.len { raw[512 + off0 + i] = c0[i] }
+    for i in 0..c1.len { raw[512 + off1 + i] = c1[i] }
+    std.sys.Fs.write(path, raw)?
+}
+
+priv fn ix_write_leaf3(path: str, c0: [u8], c1: [u8], c2: [u8]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let raw = numbered_pages(4)?
+    for z in 0..16u64 { raw[512 + z] = 0 }
+    let off0: u64 = 512 - c0.len
+    let off1: u64 = off0 - c1.len
+    let off2: u64 = off1 - c2.len
+    raw[512 + 0] = 0x0a
+    raw[512 + 4] = 3
+    raw[512 + 5] = (off2 >> 8).to_u8()
+    raw[512 + 6] = (off2 & 0xff).to_u8()
+    raw[512 + 8] = (off0 >> 8).to_u8()
+    raw[512 + 9] = (off0 & 0xff).to_u8()
+    raw[512 + 10] = (off1 >> 8).to_u8()
+    raw[512 + 11] = (off1 & 0xff).to_u8()
+    raw[512 + 12] = (off2 >> 8).to_u8()
+    raw[512 + 13] = (off2 & 0xff).to_u8()
+    for i in 0..c0.len { raw[512 + off0 + i] = c0[i] }
+    for i in 0..c1.len { raw[512 + off1 + i] = c1[i] }
+    for i in 0..c2.len { raw[512 + off2 + i] = c2[i] }
+    std.sys.Fs.write(path, raw)?
+}
+
+priv fn ix_write_two_leaf(path: str, div_cell: [u8], left_cell: [u8], right_cell: [u8]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let raw = numbered_pages(4)?
+    for z in 0..16u64 {
+        raw[512 + z] = 0
+        raw[1024 + z] = 0
+        raw[1536 + z] = 0
+    }
+    let doff: u64 = 512 - (4 + div_cell.len)
+    raw[512 + 0] = 0x02
+    raw[512 + 4] = 1
+    raw[512 + 5] = (doff >> 8).to_u8()
+    raw[512 + 6] = (doff & 0xff).to_u8()
+    raw[512 + 11] = 4
+    raw[512 + 12] = (doff >> 8).to_u8()
+    raw[512 + 13] = (doff & 0xff).to_u8()
+    raw[512 + doff + 3] = 3
+    for i in 0..div_cell.len { raw[512 + doff + 4 + i] = div_cell[i] }
+    let loff: u64 = 512 - left_cell.len
+    raw[1024 + 0] = 0x0a
+    raw[1024 + 4] = 1
+    raw[1024 + 5] = (loff >> 8).to_u8()
+    raw[1024 + 6] = (loff & 0xff).to_u8()
+    raw[1024 + 8] = (loff >> 8).to_u8()
+    raw[1024 + 9] = (loff & 0xff).to_u8()
+    for i in 0..left_cell.len { raw[1024 + loff + i] = left_cell[i] }
+    let roff: u64 = 512 - right_cell.len
+    raw[1536 + 0] = 0x0a
+    raw[1536 + 4] = 1
+    raw[1536 + 5] = (roff >> 8).to_u8()
+    raw[1536 + 6] = (roff & 0xff).to_u8()
+    raw[1536 + 8] = (roff >> 8).to_u8()
+    raw[1536 + 9] = (roff & 0xff).to_u8()
+    for i in 0..right_cell.len { raw[1536 + roff + i] = right_cell[i] }
+    std.sys.Fs.write(path, raw)?
+}
+
+priv fn ix_step_int_reseek(path: str, fp: i64, insert_sql: str, use_param: bool) -> (i64, i64) needs { std.sys.Fs } fails { Error } {
+    {
+        let db = Database.open_writer(path, "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA bsqlite_fast_paths=$fp; CREATE TABLE t(id INTEGER PRIMARY KEY, k INT UNIQUE);")?
+    }
+    ix_insert_raw(path, "t", WriteRow { id: 1, vals: [.Int(1), .Text(own_bytes(b"12"))] })?
+    ix_insert_raw(path, "t", WriteRow { id: 2, vals: [.Int(2), .Text(own_bytes(b"12.0"))] })?
+    let db = Database.open_writer(path, "")?
+    defer Database.close(move db)
+    let _ = db.exec("PRAGMA bsqlite_fast_paths=$fp;")?
+    let sql = if use_param { "SELECT id FROM t WHERE k = ?1" } else { "SELECT id FROM t WHERE k = 12" }
+    let st = db.prepare(sql)?
+    let r1 = 0i64
+    let r2 = 0i64
+    let run = try {
+        if use_param { st.bind(1, .Int(12))? }
+        if st.step(mut db)? != .Row { fail Error.Corrupt }
+        r1 = test_integer(st, 0)?
+        let _ = db.exec(insert_sql)?
+        if st.step(mut db)? != .Row { fail Error.Corrupt }
+        r2 = test_integer(st, 0)?
+        if st.step(mut db)? != .Done { fail Error.Corrupt }
+    }
+    checked_finish(move st, mut db)?
+    if run is .Err(e) { fail e }
+    (r1, r2)
+}
+
+test "index fast seek: mutation re-seek preserves numeric-affinity TEXT keys" {
+    provide { std.sys.MemFs } {
+        // Case A: [13, 14, 15, '12', '12.0'] (previously dropped '12.0' via early_miss).
+        let ins_a = "INSERT INTO t VALUES(3, 13), (4, 14), (5, 15);"
+        let a_base = ix_step_int_reseek("/reseek_a_0.db", 0, ins_a, false)?
+        let a_fast = ix_step_int_reseek("/reseek_a_1.db", 1, ins_a, false)?
+        let a_param = ix_step_int_reseek("/reseek_a_p.db", 1, ins_a, true)?
+        assert a_base.0 == 1 && a_base.1 == 2
+        assert a_fast.0 == a_base.0 && a_fast.1 == a_base.1
+        assert a_param.0 == a_base.0 && a_param.1 == a_base.1
+
+        // Case B: [12, 13, 14, '12', '12.0'] (previously dropped '12.0' via peek_next_int_gt exhaust).
+        let ins_b = "INSERT INTO t VALUES(3, 12), (4, 13), (5, 14);"
+        let b_base = ix_step_int_reseek("/reseek_b_0.db", 0, ins_b, false)?
+        let b_fast = ix_step_int_reseek("/reseek_b_1.db", 1, ins_b, false)?
+        let b_param = ix_step_int_reseek("/reseek_b_p.db", 1, ins_b, true)?
+        assert b_base.0 == 1 && b_base.1 == 2
+        assert b_fast.0 == b_base.0 && b_fast.1 == b_base.1
+        assert b_param.0 == b_base.0 && b_param.1 == b_base.1
+
+        // Verify no_shortcut lifecycle on open/advance_phase/reopen/park.
+        ix_write_leaf1("/reseek_flag.db", b"\x04\x03\x0f\x09\x61")?
+        let pg = test_pager("/reseek_flag.db", 4)?
+        defer Pager.close(move pg)
+        let ic = IndexCursor.open_borrowed(pg, 2, .None)
+        assert !ic.no_shortcut
+        ic.no_shortcut = true
+        let sp = CompositeSpec { eq_count: 0, has_range: true, like_byte: 'a' }
+        let like_plan = IndexPlan { root: 2, arity: 1, access: .Composite(sp) }
+        assert ic.advance_phase(pg, like_plan)
+        assert ic.phase == 1 && ic.no_shortcut
+        ic.reopen(pg, 2, .None, true, 0)
+        assert !ic.no_shortcut
+        ic.no_shortcut = true
+        ic.park()
+        assert !ic.no_shortcut
+    }
+}
+
+test "index fast seek: unique termination validates successor and end-of-leaf" {
+    provide { std.sys.MemFs } {
+        let tgt: Vec<OwnedVal> = []
+
+        // 1. BINARY TEXT UNIQUE leaf: ('a', rowid 1), ('b', invalid TEXT rowid 0x0d).
+        ix_write_leaf2("/bad_succ_tb.db", b"\x04\x03\x0f\x09\x61", b"\x04\x03\x0f\x0d\x62")?
+        {
+            let pg = test_pager("/bad_succ_tb.db", 4)?
+            defer Pager.close(move pg)
+            let edge = Edge { value: .LitText { off: 0, len: 1 }, inclusive: true }
+            let plan = IndexPlan {
+                root: 2, unique_eq: true, arity: 1,
+                access: .Bounded(IndexKey { column: 0, coll: .Binary, desc: false }, .Text, Bounds { lo: .Some(edge), hi: .Some(edge), equal: true }),
+            }
+            for borrowed in [false, true] {
+                let ic = if borrowed { IndexCursor.open_borrowed(pg, 2, .Some(plan)) } else { IndexCursor.open(pg, 2, .Some(plan)) }
+                let s0 = ic.next(mut pg, b"a")?
+                assert (s0 is .Some(0)) && !ic.exhausted
+                let (o0, r0) = ic.entry(mut pg, 0, plan, b"a", [], mut tgt)?
+                assert (o0 is .Equal) && r0 is .Some(1)
+                let s1 = ic.next(mut pg, b"a")?
+                assert s1 is .Some(1)
+                assert try { let _ = ic.entry(mut pg, 1, plan, b"a", [], mut tgt)?; false } catch { e => e is .Corrupt }
+            }
+        }
+
+        // 2. BINARY TEXT UNIQUE DESC with malformed successor ('b', 1), ('a', TEXT rowid).
+        ix_write_leaf2("/bad_succ_tbd.db", b"\x04\x03\x0f\x09\x62", b"\x04\x03\x0f\x0d\x61")?
+        {
+            let pg = test_pager("/bad_succ_tbd.db", 4)?
+            defer Pager.close(move pg)
+            let edge = Edge { value: .LitText { off: 0, len: 1 }, inclusive: true }
+            let plan = IndexPlan {
+                root: 2, unique_eq: true, arity: 1,
+                access: .Bounded(IndexKey { column: 0, coll: .Binary, desc: true }, .Text, Bounds { lo: .Some(edge), hi: .Some(edge), equal: true }),
+            }
+            let ic = IndexCursor.open_borrowed(pg, 2, .Some(plan))
+            assert (ic.next(mut pg, b"b")? is .Some(0)) && !ic.exhausted
+            assert ic.next(mut pg, b"b")? is .Some(1)
+            assert try { let _ = ic.entry(mut pg, 1, plan, b"b", [], mut tgt)?; false } catch { e => e is .Corrupt }
+        }
+
+        // 3. BINARY TEXT UNIQUE duplicate ('a', 1), ('a', 2) and valid ('a', 1), ('b', 2).
+        ix_write_leaf2("/dup_succ_tb.db", b"\x04\x03\x0f\x09\x61", b"\x05\x03\x0f\x01\x61\x02")?
+        ix_write_leaf2("/ok_succ_tb.db", b"\x04\x03\x0f\x09\x61", b"\x05\x03\x0f\x01\x62\x02")?
+        {
+            let edge = Edge { value: .LitText { off: 0, len: 1 }, inclusive: true }
+            let plan = IndexPlan {
+                root: 2, unique_eq: true, arity: 1,
+                access: .Bounded(IndexKey { column: 0, coll: .Binary, desc: false }, .Text, Bounds { lo: .Some(edge), hi: .Some(edge), equal: true }),
+            }
+            let pg_dup = test_pager("/dup_succ_tb.db", 4)?
+            defer Pager.close(move pg_dup)
+            let ic_dup = IndexCursor.open_borrowed(pg_dup, 2, .Some(plan))
+            assert (ic_dup.next(mut pg_dup, b"a")? is .Some(0)) && !ic_dup.exhausted
+            assert ic_dup.next(mut pg_dup, b"a")? is .Some(1)
+            let (od, rd) = ic_dup.entry(mut pg_dup, 1, plan, b"a", [], mut tgt)?
+            assert (od is .Equal) && rd is .Some(2)
+
+            let pg_ok = test_pager("/ok_succ_tb.db", 4)?
+            defer Pager.close(move pg_ok)
+            let ic_ok = IndexCursor.open_borrowed(pg_ok, 2, .Some(plan))
+            assert (ic_ok.next(mut pg_ok, b"a")? is .Some(0)) && ic_ok.exhausted
+            assert ic_ok.next(mut pg_ok, b"a")? is .None
+        }
+
+        // 4. Read-only Database.open full SQL probe with malformed successor ('b', invalid TEXT rowid).
+        {
+            let ro_p = "/ro_bad_succ_sql.db"
+            {
+                let w = Database.open_writer(ro_p, "")?
+                defer Database.close(move w)
+                let _ = w.exec("PRAGMA page_size=4096; PRAGMA journal_mode=DELETE; CREATE TABLE ut(id INTEGER PRIMARY KEY, k TEXT UNIQUE); INSERT INTO ut VALUES(1, 'a'), (2, 'b');")?
+            }
+            let bytes = std.sys.Fs.read(ro_p)?
+            let patched = 0u64
+            let needle = b"\x05\x03\x0f\x01\x62\x02"
+            let mut_pos = 4096u64
+            while mut_pos + needle.len <= bytes.len() {
+                if bytes[mut_pos] == needle[0] && bytes[mut_pos + 1] == needle[1] && bytes[mut_pos + 2] == needle[2] &&
+                   bytes[mut_pos + 3] == needle[3] && bytes[mut_pos + 4] == needle[4] && bytes[mut_pos + 5] == needle[5] {
+                    bytes[mut_pos] = 0x04
+                    bytes[mut_pos + 3] = 0x0d
+                    patched += 1
+                }
+                mut_pos += 1
+            }
+            assert patched == 1
+            std.sys.Fs.write(ro_p, bytes)?
+            let ro = Database.open(ro_p)?
+            defer Database.close(move ro)
+            let st = ro.prepare("SELECT id FROM ut WHERE k = 'a'")?
+            let run = try {
+                assert st.step(mut ro)? == .Row && test_integer(st, 0)? == 1
+                assert try { let _ = st.step(mut ro)?; false } catch { e => e is .Corrupt }
+            }
+            let fin = try checked_finish(move st, mut ro)
+            assert fin is .Ok || fin is .Err(.Corrupt)
+            if run is .Err(e) { fail e }
+        }
+
+        // 5. INT UNIQUE across Integer, Numeric, Blob, None: malformed, duplicate, valid, end-of-leaf.
+        ix_write_leaf2("/bad_succ_int.db", b"\x04\x03\x01\x09\x0a", b"\x04\x03\x01\x0d\x14")?
+        ix_write_leaf2("/dup_succ_int.db", b"\x04\x03\x01\x09\x0a", b"\x05\x03\x01\x01\x0a\x02")?
+        ix_write_leaf2("/ok_succ_int.db", b"\x04\x03\x01\x09\x0a", b"\x05\x03\x01\x01\x14\x02")?
+        ix_write_leaf1("/eol_succ_int.db", b"\x04\x03\x01\x09\x0a")?
+        {
+            let pg_bad = test_pager("/bad_succ_int.db", 4)?
+            defer Pager.close(move pg_bad)
+            let pg_dup = test_pager("/dup_succ_int.db", 4)?
+            defer Pager.close(move pg_dup)
+            let pg_ok = test_pager("/ok_succ_int.db", 4)?
+            defer Pager.close(move pg_ok)
+            let pg_eol = test_pager("/eol_succ_int.db", 4)?
+            defer Pager.close(move pg_eol)
+            let edge = Edge { value: .Int(10), inclusive: true }
+            for aff in [Affinity.Integer, Affinity.Numeric, Affinity.Blob, Affinity.None] {
+                let plan = IndexPlan {
+                    root: 2, unique_eq: true, arity: 1,
+                    access: .Bounded(IndexKey { column: 0, coll: .Binary, desc: false }, aff, Bounds { lo: .Some(edge), hi: .Some(edge), equal: true }),
+                }
+                let ib = IndexCursor.open_borrowed(pg_bad, 2, .Some(plan))
+                assert (ib.next(mut pg_bad, b"")? is .Some(0)) && !ib.exhausted
+                assert ib.next(mut pg_bad, b"")? is .Some(1)
+                assert try { let _ = ib.entry(mut pg_bad, 1, plan, b"", [], mut tgt)?; false } catch { e => e is .Corrupt }
+
+                let idup = IndexCursor.open_borrowed(pg_dup, 2, .Some(plan))
+                assert (idup.next(mut pg_dup, b"")? is .Some(0)) && !idup.exhausted
+                assert idup.next(mut pg_dup, b"")? is .Some(1)
+                let (od, rd) = idup.entry(mut pg_dup, 1, plan, b"", [], mut tgt)?
+                assert (od is .Equal) && rd is .Some(2)
+
+                let iok = IndexCursor.open_borrowed(pg_ok, 2, .Some(plan))
+                assert (iok.next(mut pg_ok, b"")? is .Some(0)) && iok.exhausted
+                assert iok.next(mut pg_ok, b"")? is .None
+
+                let ieol = IndexCursor.open_borrowed(pg_eol, 2, .Some(plan))
+                assert (ieol.next(mut pg_eol, b"")? is .Some(0)) && !ieol.exhausted
+                assert ieol.next(mut pg_eol, b"")? is .None
+            }
+        }
+
+        // 6. Clustered (WITHOUT ROWID) arity=1 TEXT and INT successor validation.
+        // Use 3 cells so binary search lands on slot 1 ('a' / 10) without probing malformed slot 2.
+        ix_write_leaf3("/bad_succ_ct.db", b"\x03\x02\x0f\x30", b"\x03\x02\x0f\x61", b"\x04\x02\x0f\x62\x00")?
+        ix_write_leaf2("/ok_succ_ct.db", b"\x03\x02\x0f\x61", b"\x03\x02\x0f\x62")?
+        ix_write_leaf2("/ok_succ_ct2.db", b"\x04\x03\x0f\x09\x61", b"\x04\x03\x0f\x09\x62")?
+        ix_write_leaf3("/bad_succ_ci.db", b"\x03\x02\x01\x01", b"\x03\x02\x01\x0a", b"\x04\x02\x01\x14\x00")?
+        ix_write_leaf2("/ok_succ_ci.db", b"\x03\x02\x01\x0a", b"\x03\x02\x01\x14")?
+        {
+            let et = Edge { value: .LitText { off: 0, len: 1 }, inclusive: true }
+            let pt = IndexPlan {
+                tail: .Clustered(0), root: 2, unique_eq: true, arity: 1,
+                access: .Bounded(IndexKey { column: 0, coll: .Binary, desc: false }, .Text, Bounds { lo: .Some(et), hi: .Some(et), equal: true }),
+            }
+            let p1 = test_pager("/bad_succ_ct.db", 4)?
+            defer Pager.close(move p1)
+            let c1 = IndexCursor.open_borrowed(p1, 2, .Some(pt))
+            assert (c1.next(mut p1, b"a")? is .Some(1)) && !c1.exhausted
+            assert c1.next(mut p1, b"a")? is .Some(2)
+            assert try { let _ = c1.entry(mut p1, 2, pt, b"a", [], mut tgt)?; false } catch { e => e is .Corrupt }
+
+            let p2 = test_pager("/ok_succ_ct.db", 4)?
+            defer Pager.close(move p2)
+            let c2 = IndexCursor.open_borrowed(p2, 2, .Some(pt))
+            assert (c2.next(mut p2, b"a")? is .Some(0)) && c2.exhausted
+
+            let p3 = test_pager("/ok_succ_ct2.db", 4)?
+            defer Pager.close(move p3)
+            let c3 = IndexCursor.open_borrowed(p3, 2, .Some(pt))
+            assert (c3.next(mut p3, b"a")? is .Some(0)) && c3.exhausted
+
+            let ei = Edge { value: .Int(10), inclusive: true }
+            let pi = IndexPlan {
+                tail: .Clustered(0), root: 2, unique_eq: true, arity: 1,
+                access: .Bounded(IndexKey { column: 0, coll: .Binary, desc: false }, .Integer, Bounds { lo: .Some(ei), hi: .Some(ei), equal: true }),
+            }
+            let p4 = test_pager("/bad_succ_ci.db", 4)?
+            defer Pager.close(move p4)
+            let c4 = IndexCursor.open_borrowed(p4, 2, .Some(pi))
+            assert (c4.next(mut p4, b"")? is .Some(1)) && !c4.exhausted
+            assert c4.next(mut p4, b"")? is .Some(2)
+            assert try { let _ = c4.entry(mut p4, 2, pi, b"", [], mut tgt)?; false } catch { e => e is .Corrupt }
+
+            let p5 = test_pager("/ok_succ_ci.db", 4)?
+            defer Pager.close(move p5)
+            let c5 = IndexCursor.open_borrowed(p5, 2, .Some(pi))
+            assert (c5.next(mut p5, b"")? is .Some(0)) && c5.exhausted
+        }
+
+        // 7. End-of-leaf (at + 1 == h.count) 2-leaf B-tree: valid divider, malformed divider, malformed right leaf.
+        ix_write_two_leaf("/eol2_ok.db", b"\x05\x03\x0f\x01\x6d\x02", b"\x04\x03\x0f\x09\x61", b"\x05\x03\x0f\x01\x7a\x03")?
+        ix_write_two_leaf("/eol2_bad_div.db", b"\x04\x03\x0f\x0d\x6d", b"\x04\x03\x0f\x09\x61", b"\x05\x03\x0f\x01\x7a\x03")?
+        ix_write_two_leaf("/eol2_bad_right.db", b"\x05\x03\x0f\x01\x61\x02", b"\x04\x03\x0f\x09\x61", b"\x04\x03\x0f\x0d\x7a")?
+        {
+            let edge = Edge { value: .LitText { off: 0, len: 1 }, inclusive: true }
+            let plan = IndexPlan {
+                root: 2, unique_eq: true, arity: 1,
+                access: .Bounded(IndexKey { column: 0, coll: .Binary, desc: false }, .Text, Bounds { lo: .Some(edge), hi: .Some(edge), equal: true }),
+            }
+            let pok = test_pager("/eol2_ok.db", 4)?
+            defer Pager.close(move pok)
+            let cok = IndexCursor.open_borrowed(pok, 2, .Some(plan))
+            assert (cok.next(mut pok, b"a")? is .Some(0)) && !cok.exhausted
+            let s_div = cok.next(mut pok, b"a")?
+            assert s_div is .Some(0)
+            let (od, _) = cok.entry(mut pok, 0, plan, b"a", [], mut tgt)?
+            assert od is .Greater
+
+            let pbd = test_pager("/eol2_bad_div.db", 4)?
+            defer Pager.close(move pbd)
+            let cbd = IndexCursor.open_borrowed(pbd, 2, .Some(plan))
+            assert (cbd.next(mut pbd, b"a")? is .Some(0)) && !cbd.exhausted
+            assert cbd.next(mut pbd, b"a")? is .Some(0)
+            assert try { let _ = cbd.entry(mut pbd, 0, plan, b"a", [], mut tgt)?; false } catch { e => e is .Corrupt }
+
+            let pbr = test_pager("/eol2_bad_right.db", 4)?
+            defer Pager.close(move pbr)
+            let cbr = IndexCursor.open_borrowed(pbr, 2, .Some(plan))
+            assert (cbr.next(mut pbr, b"a")? is .Some(0)) && !cbr.exhausted
+            assert cbr.next(mut pbr, b"a")? is .Some(0)
+            let (or1, rr1) = cbr.entry(mut pbr, 0, plan, b"a", [], mut tgt)?
+            assert (or1 is .Equal) && rr1 is .Some(2)
+            assert cbr.next(mut pbr, b"a")? is .Some(0)
+            assert try { let _ = cbr.entry(mut pbr, 0, plan, b"a", [], mut tgt)?; false } catch { e => e is .Corrupt }
+        }
+    }
+}
+
+priv fn ix_check_param_reuse(mut db: Database, mut st: Statement, val: OwnedVal, want: str) needs { std.sys.Fs } fails { Error } {
+    st.reset(mut db)?
+    st.clear_bindings()?
+    st.bind(1, val)?
+    let out = ""
+    while st.step(mut db)? == .Row {
+        let id = test_integer(st, 0)?
+        out.push("$id\n")
+    }
+    assert out == want
+}
+
+test "index fast seek: unforced parameterized queries and rebuild_seek_plan columns" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/idx_fast_param_unforced.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE ti(id INTEGER PRIMARY KEY, k INT UNIQUE); CREATE TABLE tr(id INTEGER PRIMARY KEY, k REAL); CREATE INDEX ir ON tr(k); CREATE TABLE tt(id INTEGER PRIMARY KEY, k TEXT COLLATE RTRIM); CREATE INDEX it ON tt(k); CREATE TABLE ttd(id INTEGER PRIMARY KEY, k TEXT COLLATE RTRIM); CREATE INDEX itd ON ttd(k DESC); CREATE TABLE tb(id INTEGER PRIMARY KEY, k TEXT UNIQUE);")?
+        let _ = db.exec("INSERT INTO ti VALUES(1, 0), (2, 12), (3, -5);")?
+        let _ = db.exec("INSERT INTO tr VALUES(1, 0.0), (2, -0.0), (3, 1.5);")?
+        let _ = db.exec("INSERT INTO tt VALUES(1, '12   '), (2, 'abc'), (3, '13');")?
+        let _ = db.exec("INSERT INTO ttd VALUES(1, '12   '), (2, 'abc'), (3, '13');")?
+        let _ = db.exec("INSERT INTO tb VALUES(1, 'alpha'), (2, 'beta');")?
+
+        // Unforced SELECT (no INDEXED BY) exercises plan_param_index + bind_index_plan 1-param fast path.
+        {
+            let st = db.prepare("SELECT id FROM ti WHERE k = ?1")?
+            let run = try {
+                ix_check_param_reuse(mut db, mut st, .Null, "")?
+                ix_check_param_reuse(mut db, mut st, .Real(std.f64.NAN), "")?
+                ix_check_param_reuse(mut db, mut st, .Real(-0.0), "1\n")?
+                ix_check_param_reuse(mut db, mut st, .Real(0.0), "1\n")?
+                ix_check_param_reuse(mut db, mut st, .Int(0), "1\n")?
+                ix_check_param_reuse(mut db, mut st, .Int(12), "2\n")?
+                ix_check_param_reuse(mut db, mut st, .Int(99), "")?
+                ix_check_param_reuse(mut db, mut st, .Text(own_bytes(b"12")), "2\n")?
+                ix_check_param_reuse(mut db, mut st, .Blob(own_bytes(b"\x01")), "")?
+            }
+            checked_finish(move st, mut db)?
+            if run is .Err(e) { fail e }
+        }
+        {
+            let st = db.prepare("SELECT id FROM tr WHERE k = ?1")?
+            let run = try {
+                ix_check_param_reuse(mut db, mut st, .Null, "")?
+                ix_check_param_reuse(mut db, mut st, .Real(std.f64.NAN), "")?
+                let want_z = ix_rows(mut db, "SELECT id FROM tr NOT INDEXED WHERE k = ?1 ORDER BY id", [.Real(-0.0)])?
+                ix_check_param_reuse(mut db, mut st, .Real(-0.0), want_z)?
+                ix_check_param_reuse(mut db, mut st, .Int(0), want_z)?
+                ix_check_param_reuse(mut db, mut st, .Real(1.5), "3\n")?
+            }
+            checked_finish(move st, mut db)?
+            if run is .Err(e) { fail e }
+        }
+        {
+            let st = db.prepare("SELECT id FROM tt WHERE k = ?1")?
+            let run = try {
+                ix_check_param_reuse(mut db, mut st, .Null, "")?
+                ix_check_param_reuse(mut db, mut st, .Real(std.f64.NAN), "")?
+                ix_check_param_reuse(mut db, mut st, .Int(12), "1\n")?
+                ix_check_param_reuse(mut db, mut st, .Text(own_bytes(b"12")), "1\n")?
+                ix_check_param_reuse(mut db, mut st, .Text(own_bytes(b"12     ")), "1\n")?
+                ix_check_param_reuse(mut db, mut st, .Text(own_bytes(b"abc   ")), "2\n")?
+                ix_check_param_reuse(mut db, mut st, .Text(own_bytes(b"14")), "")?
+            }
+            checked_finish(move st, mut db)?
+            if run is .Err(e) { fail e }
+        }
+        {
+            let st = db.prepare("SELECT id FROM ttd WHERE k = ?1")?
+            let run = try {
+                ix_check_param_reuse(mut db, mut st, .Null, "")?
+                ix_check_param_reuse(mut db, mut st, .Real(std.f64.NAN), "")?
+                ix_check_param_reuse(mut db, mut st, .Int(12), "1\n")?
+                ix_check_param_reuse(mut db, mut st, .Text(own_bytes(b"12  ")), "1\n")?
+            }
+            checked_finish(move st, mut db)?
+            if run is .Err(e) { fail e }
+        }
+        {
+            let st = db.prepare("SELECT id FROM tb WHERE k = ?1")?
+            let run = try {
+                ix_check_param_reuse(mut db, mut st, .Text(own_bytes(b"alpha")), "1\n")?
+                ix_check_param_reuse(mut db, mut st, .Null, "")?
+                ix_check_param_reuse(mut db, mut st, .Real(std.f64.NAN), "")?
+                ix_check_param_reuse(mut db, mut st, .Text(own_bytes(b"beta")), "2\n")?
+                ix_check_param_reuse(mut db, mut st, .Int(1), "")?
+            }
+            checked_finish(move st, mut db)?
+            if run is .Err(e) { fail e }
+        }
+
+        // Verify store_seek_plan + rebuild_seek_plan preserve original column IDs across modes 1..=5.
+        ix_write_leaf1("/col_rt.db", b"\x04\x03\x0f\x09\x61")?
+        let pg = test_pager("/col_rt.db", 4)?
+        defer Pager.close(move pg)
+        let ic = IndexCursor.open_borrowed(pg, 2, .None)
+        let et = Edge { value: .LitText { off: 0, len: 3 }, inclusive: true }
+        let p1 = IndexPlan { root: 2, arity: 1, access: .Bounded(IndexKey { column: 7, coll: .Binary, desc: false }, .Text, Bounds { lo: .Some(et), hi: .Some(et), equal: true }) }
+        store_seek_plan(mut ic, p1)
+        assert ic.seek_mode == 1u8
+        assert match rebuild_seek_plan(ic).access { .Bounded(k, _, _) => k.column == 7, _ => false }
+
+        let p2 = IndexPlan { root: 2, arity: 1, access: .Bounded(IndexKey { column: 9, coll: .NoCase, desc: true }, .Text, Bounds { lo: .Some(et), hi: .Some(et), equal: true }) }
+        store_seek_plan(mut ic, p2)
+        assert ic.seek_mode == 2u8
+        assert match rebuild_seek_plan(ic).access { .Bounded(k, _, _) => k.column == 9 && k.desc, _ => false }
+
+        let ei = Edge { value: .Int(42), inclusive: true }
+        let p3 = IndexPlan { root: 2, arity: 1, access: .Bounded(IndexKey { column: 5, coll: .Binary, desc: false }, .Integer, Bounds { lo: .Some(ei), hi: .Some(ei), equal: true }) }
+        store_seek_plan(mut ic, p3)
+        assert ic.seek_mode == 3u8
+        assert match rebuild_seek_plan(ic).access { .Bounded(k, _, _) => k.column == 5, _ => false }
+
+        let p4 = IndexPlan { root: 2, arity: 1, access: .Bounded(IndexKey { column: 6, coll: .Binary, desc: false }, .Integer, Bounds { lo: .Some(ei), hi: .None, equal: false }) }
+        store_seek_plan(mut ic, p4)
+        assert ic.seek_mode == 4u8
+        assert match rebuild_seek_plan(ic).access { .Bounded(k, _, _) => k.column == 6, _ => false }
+
+        let sp0 = CompositeSpec { eq_count: 1, has_range: false }
+        sp0.eq_keys[0] = IndexKey { column: 13, coll: .Binary, desc: false }
+        sp0.eq_affs[0] = .Integer
+        sp0.eq_vals[0] = .Lit(.Int(10))
+        let p5a = IndexPlan { root: 2, arity: 2, access: .Composite(sp0) }
+        store_seek_plan(mut ic, p5a)
+        assert ic.seek_mode == 5u8
+        assert match rebuild_seek_plan(ic).access {
+            .Composite(rs) => rs.eq_keys[0].column == 13 && !rs.has_range,
+            _ => false,
+        }
+
+        let sp = CompositeSpec { eq_count: 1, has_range: true }
+        sp.eq_keys[0] = IndexKey { column: 7, coll: .Binary, desc: false }
+        sp.eq_affs[0] = .Integer
+        sp.eq_vals[0] = .Lit(.Int(10))
+        sp.range_key = IndexKey { column: 11, coll: .Binary, desc: true }
+        sp.range_aff = .Integer
+        sp.range_lo = .Some(KeyEdge { value: .Lit(.Int(1)), inclusive: true })
+        let p5 = IndexPlan { root: 2, arity: 2, access: .Composite(sp) }
+        store_seek_plan(mut ic, p5)
+        assert ic.seek_mode == 5u8
+        assert match rebuild_seek_plan(ic).access {
+            .Composite(rs) => rs.eq_keys[0].column == 7 && rs.has_range && rs.range_key.column == 11 && rs.range_key.desc,
+            _ => false,
+        }
+    }
+}
+
+priv fn check_table_child_target(page: [u8], layout: PageLayout, hpack: u64, low: i64, high: i64, target: i64) -> bool fails { Error } {
+    let init = RowRange { lo: std.i64.MIN, hi: std.i64.MAX }
+    let fast_bounds = init
+    let want_bounds = init
+    let want = table_child_fallback(page, layout, low, high, target, mut want_bounds)?
+    let got = table_child_fast(page, hpack, low, high, target, mut fast_bounds)
+    if got == 0u32 {
+        assert fast_bounds.lo == init.lo
+        assert fast_bounds.hi == init.hi
+        return false
+    }
+    assert got == want
+    assert fast_bounds.lo == want_bounds.lo
+    assert fast_bounds.hi == want_bounds.hi
+    true
+}
+
+priv fn check_table_child_parity(keys: [i64], extra: [i64]) -> u64 fails { Error } {
+    let (page, content) = w9_build_branch(1024, keys)
+    let count = keys.len()
+    let layout = PageLayout { kind: PAGE_INTERIOR_TABLE, first: 12u64, count, content }
+    let hpack = 12u64 | (count << 16u64) | (content << 32u64)
+    let low = keys[0]
+    let high = keys[count - 1]
+    let hits = 0u64
+    for key in keys {
+        for target in [key - 1, key, key + 1] {
+            if check_table_child_target(page.view_of(), layout, hpack, low, high, target)? {
+                hits += 1
+            }
+        }
+    }
+    for target in extra {
+        if check_table_child_target(page.view_of(), layout, hpack, low, high, target)? {
+            hits += 1
+        }
+    }
+    hits
+}
+
+priv fn check_near_probe_corruption(keys: [i64], slot: u64, target: i64) {
+    let usable = 1024u64
+    let count = keys.len()
+    let low = keys[0]
+    let high = keys[count - 1]
+    let sentinel = RowRange { lo: -77, hi: 99_999 }
+    let (page, content) = w9_build_branch(usable, keys)
+    let hpack = 12u64 | (count << 16u64) | (content << 32u64)
+    let clean_bounds = sentinel
+    assert table_child_fast(page.view_of(), hpack, low, high, target, mut clean_bounds) >= 2u32
+    page.put_u16_be(12 + 2 * slot, (content - 1).to_u16())
+    let corrupt_bounds = sentinel
+    assert table_child_fast(page.view_of(), hpack, low, high, target, mut corrupt_bounds) == 1u32
+    assert corrupt_bounds.lo == sentinel.lo
+    assert corrupt_bounds.hi == sentinel.hi
+    page.put_u16_be(12 + 2 * slot, (usable - 7).to_u16())
+    let tail_bounds = sentinel
+    assert table_child_fast(page.view_of(), hpack, low, high, target, mut tail_bounds) == 0u32
+    assert tail_bounds.lo == sentinel.lo
+    assert tail_bounds.hi == sentinel.hi
+}
+
+test "table_child_fast matches fallback on drifted, skewed, wide, and small pages and preserves bounds on invalid probes" {
+    // Piecewise-linear left drift (interpolation overshoots right, exercising the hi - 2 probe).
+    let left_drift: Vec<i64> = Vec.new()
+    let v = 100i64
+    for k in 0u64..32u64 {
+        left_drift.push(v)
+        v += if k < 10 { 220 } else { 120 }
+    }
+    assert check_table_child_parity(left_drift.view_of(), [90, 1050, 5000])? >= 90
+
+    // Piecewise-linear right drift (interpolation undershoots left, exercising the lo + 1 probe).
+    let right_drift: Vec<i64> = Vec.new()
+    v = 100
+    for k in 0u64..32u64 {
+        right_drift.push(v)
+        v += if k < 10 { 120 } else { 220 }
+    }
+    assert check_table_child_parity(right_drift.view_of(), [90, 5000])? >= 90
+
+    // Bimodal gap exercises both far-miss bisection and near-edge misses.
+    let bimodal: Vec<i64> = Vec.new()
+    for k in 0i64..32i64 {
+        let base = if k < 16 { 0i64 } else { 10_000_000i64 }
+        bimodal.push(base + 100 * (k + 1))
+    }
+    assert check_table_child_parity(bimodal.view_of(), [5_000_000])? >= 90
+
+    // Negative low and negative targets exercise wrapping unsigned distance across zero.
+    let neg_low: Vec<i64> = Vec.new()
+    neg_low.push(-1000)
+    for k in 1i64..16i64 {
+        neg_low.push(100 * k)
+    }
+    assert check_table_child_parity(neg_low.view_of(), [-999, -500, -100, -1, 0])? >= 45
+
+    // Span wider than 0xffff_ffff skips interpolation and enters binary search at the midpoint.
+    let wide: Vec<i64> = Vec.new()
+    wide.push(1)
+    for k in 1i64..15i64 {
+        wide.push(100 * k)
+    }
+    wide.push(5_000_000_000)
+    assert check_table_child_parity(wide.view_of(), [2_000_000_000])? >= 40
+
+    // Small pages cover count == 1, empty remaining intervals, and hi - lo <= 4.
+    let small_left = [100i64, 500, 600, 700, 800, 900, 1000]
+    let small_right = [100i64, 200, 300, 400, 500, 600, 2000]
+    for n in 1u64..=7u64 {
+        assert check_table_child_parity(small_left[0..n], [])? >= n
+        assert check_table_child_parity(small_right[0..n], [])? >= n
+    }
+
+    // Corrupt (below content) and near-end (> usable - 8) pointers at the chosen near-probe
+    // slot (slot 4 for left_drift at 1199, slot 5 for right_drift at 461) leave bounds untouched.
+    check_near_probe_corruption(left_drift.view_of(), 4, 1199)
+    check_near_probe_corruption(right_drift.view_of(), 5, 461)
+}

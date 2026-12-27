@@ -1,0 +1,1201 @@
+/// Tests for Darwin /usr/bin compiler-shim classification and resolution.
+namespace blood.emit
+
+/// Nonexistent compiler path under `dir/no-such-dir` preserving `cc_path`'s invoked basename so
+/// warm-cache tests keep the same `argv0:` driver identity without allowing a spawn.
+priv fn absent_cc_path(dir: str, cc_path: str) -> str {
+    let base = c_driver_basename(cc_path, blood.drive_core.host_path_style()) ?? "clang"
+    blood.drive_core.path_join_sep("$dir/no-such-dir", base)
+}
+
+priv fn shim_test_temp_root() -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let tmp = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? ""
+    let parent = if tmp != "" { tmp } else { "/tmp" }
+    let raw = std.os.temp_dir(parent, "blood-darwin-shim")?
+    (try { provide { std.sys.SystemFs } { std.sys.Fs.resolve(raw)? } }).ok() ?? raw
+}
+
+priv fn shim_test_hardlink(src: str, dst: str) -> bool needs { std.os.Libc } {
+    provide { std.sys.SystemProcess } {
+        let cmd = std.sys.command("ln")
+        std.sys.arg(mut cmd, src)
+        std.sys.arg(mut cmd, dst)
+        try {
+            let out = std.sys.Process.run_status(cmd)?
+            blood.drive_core.exit_code(out.status) == 0
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+priv fn shim_test_read_text(path: str) -> str needs { std.os.Libc } fails { NotFound, blood.drive_core.IoFailed, std.Malformed } {
+    let disk = blood.drive_core.system_disk()
+    std.text.from_utf8(blood.drive_core.disk_read(mut disk, path)?)?
+}
+
+priv fn shim_test_write_bytes(path: str, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.replace_file(path, bytes, .RenameOnly)?
+}
+
+priv fn shim_test_canon(path: str) -> Option<str> needs { std.os.Libc } {
+    (try { provide { std.sys.SystemFs } { std.sys.Fs.resolve(path)? } }).ok()
+}
+
+/// Exact `native_job_key` and `native_dep_cache_path` framing for a test plan, so a test can
+/// rebuild an older domain's key and receipt path without spawning.
+priv fn shim_test_framed_native_ids(
+    plan: NativePlan,
+    objs_dir: str,
+    src_path: str,
+    src_bytes: [u8],
+    flags: Vec<str>,
+    hdr: blood.Hash,
+    c_drv: str,
+    obj_domain: str,
+    dep_domain: str,
+) -> (blood.Hash, str) needs { std.os.Libc } {
+    let env_inc = np_env_inc()
+    let km = std.bytes.Bytes.new()
+    native_push_identity_fields(mut km, plan.cc, c_drv, plan.target_flag, flags)
+    if plan.include_dirs.len() > 0u64 {
+        native_field(mut km, "incdirs:${plan.include_dirs.len()}")
+        for d in plan.include_dirs { native_field(mut km, d) }
+    }
+    if env_inc.len() > 0u64 {
+        native_field(mut km, "incenv:${env_inc.len()}")
+        for (ename, eval_bytes) in env_inc {
+            native_field(mut km, ename)
+            native_field_bytes(mut km, eval_bytes.view_of())
+        }
+    }
+    if src_path != "" { native_field(mut km, "srcpath:$src_path") }
+    native_field_bytes(mut km, src_bytes)
+    native_field(mut km, hdr.hex())
+    let key = blood.digest(obj_domain, km.view_of())
+    let dm = std.bytes.Bytes.new()
+    native_push_identity_fields(mut dm, plan.cc, c_drv, plan.target_flag, flags)
+    for d in plan.include_dirs { native_field(mut dm, d) }
+    provide { std.sys.SystemEnv } {
+        for name in NATIVE_INCLUDE_ENV {
+            match std.sys.Env.var_bytes(name) {
+                .Some(value) => { dm.push_byte(1); native_field_bytes(mut dm, value.view_of()) }
+                .None => dm.push_byte(0)
+            }
+        }
+    }
+    native_field(mut dm, src_path); native_field_bytes(mut dm, src_bytes)
+    let dep = "$objs_dir/c${blood.digest(dep_domain, dm.view_of()).hex()}.d"
+    (key, dep)
+}
+
+priv fn shim_test_run_shell(script: str, arg: str) -> u32 needs { std.os.Libc } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, "sh")
+    std.sys.arg(mut cmd, arg)
+    let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+    blood.drive_core.exit_code(out.status)
+}
+
+priv fn shim_test_xcrun_find(tool: str) -> Option<str> needs { std.os.Libc } {
+    let out: std.sys.BytesOutput = provide { std.sys.SystemProcess } {
+        try {
+            let cmd = std.sys.command("/usr/bin/xcrun")
+            cmd.timeout_ns = blood.drive_core.CLANG_PROBE_TIMEOUT_NS
+            std.sys.arg(mut cmd, "--find")
+            std.sys.arg(mut cmd, tool)
+            std.sys.run_bytes(cmd, DARWIN_XCRUN_MAX_BYTES)?
+        } catch { std.sys.IoError { .. } => return .None }
+    }
+    if out.truncated || blood.drive_core.exit_code(out.status) != 0 { return .None }
+    let .Some(raw) = (try std.bytes.to_str(out.stdout.view_of())).ok() else { return .None }
+    let .Some(found) = cc_single_line_tool_path(raw) else { return .None }
+    if !found.starts_with("/") { return .None }
+    .Some(found)
+}
+
+priv fn shim_test_darwin_lookup(res: Option<str>) -> CcLookup {
+    match res {
+        .Some(p) => .Resolved(p.clone())
+        .None => .Rejected
+    }
+}
+
+priv fn shim_test_assert_matches_xcrun(exp: str) needs { std.os.Libc } {
+    let .Some(exp_canon) = shim_test_canon(exp) else {
+        assert false
+        return
+    }
+    let .Some(exp_fid) = np_file_id_follow(exp) else {
+        assert false
+        return
+    }
+    match np_resolve_cc_no_xcrun("/usr/bin/clang") {
+        .Some(p) => {
+            assert classify_darwin_shim_in(p, "/usr/bin") is .NotShim
+            assert p == exp_canon
+            assert np_file_id_follow(p) == .Some(exp_fid)
+        }
+        .None => assert false
+    }
+}
+
+/// Quote `s` as a C string literal, escaping `\`, `"`, and non-printable/non-ASCII bytes as
+/// fixed 3-digit octal escapes so paths with quotes, backslashes, or control bytes stay exact.
+priv fn shim_test_c_quote(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len() + 2u64)
+    out.push("\"")
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            out.push("\\\\")
+        } else if b == '"' {
+            out.push("\\\"")
+        } else if b >= 0x20u8 && b <= 0x7eu8 {
+            out.push(s[i..(i + 1u64)])
+        } else {
+            let d0 = (b >> 6u8) & 7u8
+            let d1 = (b >> 3u8) & 7u8
+            let d2 = b & 7u8
+            out.push("\\$d0$d1$d2")
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn shim_test_build_wrapper(host_cc: str, src_path: str, out_path: str, real_cc: str) needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let q_real_cc = shim_test_c_quote(real_cc)
+    let src = "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\nint main(int argc, char **argv) {\n    const char *tc = getenv(\"TOOLCHAINS\");\n    const char *flag = \"-DSEL_VAL=1\";\n    if (tc && strcmp(tc, \"b\") == 0) flag = \"-DSEL_VAL=2\";\n    char **nargv = malloc(sizeof(char *) * (argc + 2));\n    if (!nargv) return 127;\n    nargv[0] = (char *)\"clang\";\n    nargv[1] = (char *)flag;\n    for (int i = 1; i < argc; i++) nargv[i + 1] = argv[i];\n    nargv[argc + 1] = NULL;\n    execv($q_real_cc, nargv);\n    return 127;\n}\n"
+    cc_test_write_script(src_path, src, false)?
+    let out: std.sys.Output = provide { std.sys.SystemProcess } {
+        let cmd = std.sys.command(host_cc)
+        std.sys.arg(mut cmd, "-O0")
+        std.sys.arg(mut cmd, src_path)
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, out_path)
+        std.sys.Process.run_status(cmd)?
+    }
+    assert blood.drive_core.exit_code(out.status) == 0
+}
+
+test "darwin shim: classification canonicalizes symlinks, dot-segments, and hardlinks by invoked basename" {
+    if !(std.os.target() is .Linux || std.os.target() is .MacOs) { return }
+    provide { std.os.Libc } {
+        assert std.os.shell_quote("/a'b c/$$d") == "'/a'\\''b c/$$d'"
+        assert shim_test_c_quote("/a\"b\\c\nd") == "\"/a\\\"b\\\\c\\012d\""
+        let root = shim_test_temp_root()?
+        defer { std.os.remove_all(root) ?? () }
+        let shim_dir = "$root/shim"
+        let other_dir = "$root/other"
+        let real_dir = "$root/real"
+        let alias_dir = "$root/alias"
+        let from_ld_dir = "$alias_dir/from-ld"
+        let xcode_usr_bin = "$root/Xcode.app/Contents/Developer/usr/bin"
+        let clt_usr_bin = "$root/CommandLineTools/usr/bin"
+        std.os.mkdir_all(shim_dir)?
+        std.os.mkdir_all(other_dir)?
+        std.os.mkdir_all(real_dir)?
+        std.os.mkdir_all(alias_dir)?
+        std.os.mkdir_all(from_ld_dir)?
+        std.os.mkdir_all(xcode_usr_bin)?
+        std.os.mkdir_all(clt_usr_bin)?
+        let shim_clang = "$shim_dir/clang"
+        let shim_gcc = "$shim_dir/gcc"
+        let shim_gxx = "$shim_dir/g++"
+        let real_clang = "$real_dir/clang"
+        let real_gcc = "$real_dir/gcc"
+        let xcode_gcc = "$xcode_usr_bin/gcc"
+        let clt_gcc = "$clt_usr_bin/gcc"
+        cc_test_write_script(shim_clang, "#!/bin/sh\nexit 0\n", true)?
+        cc_test_write_script(shim_gcc, "#!/bin/sh\nexit 0\n", true)?
+        cc_test_write_script(shim_gxx, "#!/bin/sh\nexit 0\n", true)?
+        cc_test_write_script(real_clang, "#!/bin/sh\nexit 0\n", true)?
+        cc_test_write_script(real_gcc, "#!/bin/sh\nexit 0\n", true)?
+        cc_test_write_script(xcode_gcc, "#!/bin/sh\nexit 0\n", true)?
+        cc_test_write_script(clt_gcc, "#!/bin/sh\nexit 0\n", true)?
+        assert shim_test_hardlink(shim_clang, "$shim_dir/ld")
+        assert shim_test_hardlink(shim_clang, "$other_dir/clang")
+        assert shim_test_hardlink(shim_clang, "$other_dir/cc")
+        cc_test_symlink(alias_dir, "clang", shim_clang)?
+        cc_test_symlink(alias_dir, "cc", shim_clang)?
+        cc_test_symlink(alias_dir, "clang++", shim_clang)?
+        cc_test_symlink(alias_dir, "c++", shim_clang)?
+        cc_test_symlink(alias_dir, "gcc", shim_clang)?
+        cc_test_symlink(alias_dir, "g++", shim_clang)?
+        cc_test_symlink(alias_dir, "my-clang", shim_clang)?
+        cc_test_symlink(alias_dir, "foo\\clang", shim_clang)?
+        cc_test_symlink(from_ld_dir, "clang", "$shim_dir/ld")?
+        cc_test_symlink(alias_dir, "dangling", "$root/missing")?
+        cc_test_symlink(alias_dir, "real-cc", real_clang)?
+        cc_test_symlink(xcode_usr_bin, "g++", "gcc")?
+        cc_test_symlink(clt_usr_bin, "g++", "gcc")?
+        cc_test_symlink(alias_dir, "xcode-gcc", xcode_gcc)?
+        assert classify_darwin_shim_in("$alias_dir/clang", shim_dir) == .Compiler("clang")
+        assert classify_darwin_shim_in("$alias_dir/cc", shim_dir) == .Compiler("cc")
+        assert classify_darwin_shim_in("$alias_dir/clang++", shim_dir) == .Compiler("clang++")
+        assert classify_darwin_shim_in("$alias_dir/c++", shim_dir) == .Compiler("c++")
+        assert classify_darwin_shim_in("$alias_dir/gcc", shim_dir) == .Rejected
+        assert classify_darwin_shim_in("$alias_dir/g++", shim_dir) == .Rejected
+        assert classify_darwin_shim_in("$alias_dir/my-clang", shim_dir) == .Rejected
+        assert classify_darwin_shim_in("$alias_dir/foo\\clang", shim_dir) == .Rejected
+        assert classify_darwin_shim_in("$from_ld_dir/clang", shim_dir) == .Compiler("clang")
+        assert classify_darwin_shim_in("$alias_dir/dangling", shim_dir) == .Rejected
+        assert classify_darwin_shim_in("$alias_dir/real-cc", shim_dir) == .NotShim(real_clang)
+        assert classify_darwin_shim_in("$shim_dir/./clang", shim_dir) == .Compiler("clang")
+        assert classify_darwin_shim_in("$shim_dir//clang", shim_dir) == .Compiler("clang")
+        assert classify_darwin_shim_in("$shim_gcc", shim_dir) == .Rejected
+        assert classify_darwin_shim_in("$shim_gxx", shim_dir) == .Rejected
+        assert classify_darwin_shim_in(xcode_gcc, shim_dir) == .Rejected
+        assert classify_darwin_shim_in("$xcode_usr_bin/g++", shim_dir) == .Rejected
+        assert classify_darwin_shim_in("$alias_dir/xcode-gcc", shim_dir) == .Rejected
+        assert classify_darwin_shim_in(clt_gcc, shim_dir) == .Rejected
+        assert classify_darwin_shim_in("$clt_usr_bin/g++", shim_dir) == .Rejected
+        assert classify_darwin_shim_in("$real_dir/gcc", shim_dir) == .NotShim("$real_dir/gcc")
+        let ci_xcode_bin = "$root/ci-case/Xcode.app/contents/developer/Usr/Bin"
+        let ci_clt_bin = "$root/ci-case/commandlinetools/usr/BIN"
+        let ci_shim_dir = "$root/ci-case/SHIM"
+        let ci_shim2_dir = "$root/ci-case2/SHIM"
+        std.os.mkdir_all(ci_xcode_bin)?
+        std.os.mkdir_all(ci_clt_bin)?
+        std.os.mkdir_all(ci_shim_dir)?
+        std.os.mkdir_all(ci_shim2_dir)?
+        cc_test_write_script("$ci_xcode_bin/GCC", "#!/bin/sh\nexit 0\n", true)?
+        cc_test_symlink(ci_xcode_bin, "G++", "GCC")?
+        cc_test_symlink(alias_dir, "xcode-ci-gcc", "$ci_xcode_bin/GCC")?
+        cc_test_write_script("$ci_clt_bin/Gcc", "#!/bin/sh\nexit 0\n", true)?
+        cc_test_symlink(ci_clt_bin, "g++", "Gcc")?
+        cc_test_write_script("$ci_shim_dir/clang", "#!/bin/sh\n# ci shim\nexit 0\n", true)?
+        cc_test_write_script("$ci_shim_dir/GCC", "#!/bin/sh\n# ci gcc\nexit 0\n", true)?
+        cc_test_write_script("$ci_shim2_dir/CLANG", "#!/bin/sh\n# ci upper\nexit 0\n", true)?
+        let ci_real_dir = "$root/ci-case/real"
+        std.os.mkdir_all(ci_real_dir)?
+        cc_test_write_script("$ci_real_dir/GCC", "#!/bin/sh\nexit 0\n", true)?
+        assert classify_darwin_shim_in("$ci_xcode_bin/GCC", shim_dir) == .Rejected
+        assert classify_darwin_shim_in("$ci_xcode_bin/G++", shim_dir) == .Rejected
+        assert classify_darwin_shim_in("$alias_dir/xcode-ci-gcc", shim_dir) == .Rejected
+        assert classify_darwin_shim_in("$ci_clt_bin/Gcc", shim_dir) == .Rejected
+        assert classify_darwin_shim_in("$ci_clt_bin/g++", shim_dir) == .Rejected
+        assert resolve_darwin_cc_in("$ci_xcode_bin/GCC", shim_dir, .None, .None) is .None
+        assert resolve_darwin_cc_in("$ci_clt_bin/Gcc", shim_dir, .None, .None) is .None
+        assert classify_darwin_shim_in("$ci_shim_dir/GCC", "$root/ci-case/shim") == .Rejected
+        assert classify_darwin_shim_in("$ci_shim_dir/clang", "$root/ci-case/shim") == .Compiler("clang")
+        assert classify_darwin_shim_in("$ci_shim2_dir/CLANG", "$root/ci-case2/shim") == .Rejected
+        assert classify_darwin_shim_in("$ci_real_dir/GCC", shim_dir) == .NotShim("$ci_real_dir/GCC")
+        assert classify_darwin_shim_in("$other_dir/clang", shim_dir) == .Compiler("clang")
+        assert classify_darwin_shim_in("$other_dir/cc", shim_dir) == .Compiler("cc")
+        assert classify_darwin_shim_in("$shim_dir/ld", shim_dir) == .Rejected
+        assert classify_darwin_shim_in("$shim_dir/clang/", shim_dir) == .Rejected
+        assert classify_darwin_shim_in("", shim_dir) == .Rejected
+    }
+}
+
+test "darwin shim: xcrun resolver dispatches on invoked basename, preserves non-shim spelling, and fails closed" {
+    if !(std.os.target() is .Linux || std.os.target() is .MacOs) { return }
+    provide { std.os.Libc } {
+        let root = shim_test_temp_root()?
+        defer { std.os.remove_all(root) ?? () }
+        defer { let _ = (try shim_test_run_shell("/bin/rm -rf \"$$1\"", root)).ok() }
+        let shim_dir = "$root/shim"
+        let alias_dir = "$root/alias"
+        let real_dir = "$root/real"
+        let bin_dir = "$root/bin"
+        let spaced_dir = "$root/spaced dir"
+        let noexec_dir = "$root/noexec"
+        let xcode_usr_bin = "$root/Xcode.app/Contents/Developer/usr/bin"
+        std.os.mkdir_all(shim_dir)?
+        std.os.mkdir_all(alias_dir)?
+        std.os.mkdir_all(real_dir)?
+        std.os.mkdir_all(bin_dir)?
+        std.os.mkdir_all(spaced_dir)?
+        std.os.mkdir_all(noexec_dir)?
+        std.os.mkdir_all(xcode_usr_bin)?
+        let shim_clang = "$shim_dir/clang"
+        let shim_gcc = "$shim_dir/gcc"
+        let real_clang = "$real_dir/clang"
+        let real_cc = "$real_dir/cc"
+        let spaced_clang = "$spaced_dir/clang"
+        let noexec_clang = "$noexec_dir/clang"
+        let xcode_gcc = "$xcode_usr_bin/gcc"
+        cc_test_write_script(shim_clang, "#!/bin/sh\nexit 0\n", true)?
+        cc_test_write_script(shim_gcc, "#!/bin/sh\nexit 0\n", true)?
+        cc_test_write_script(real_clang, "#!/bin/sh\nexit 0\n", true)?
+        cc_test_write_script(real_cc, "#!/bin/sh\nexit 0\n", true)?
+        cc_test_write_script(spaced_clang, "#!/bin/sh\nexit 0\n", true)?
+        cc_test_write_script(noexec_clang, "#!/bin/sh\nexit 0\n", false)?
+        cc_test_write_script(xcode_gcc, "#!/bin/sh\nexit 0\n", true)?
+        cc_test_symlink(alias_dir, "clang", shim_clang)?
+        cc_test_symlink(alias_dir, "cc", shim_clang)?
+        cc_test_symlink(alias_dir, "gcc", shim_clang)?
+        cc_test_symlink(alias_dir, "g++", shim_clang)?
+        cc_test_symlink(alias_dir, "my-clang", shim_clang)?
+        cc_test_symlink(alias_dir, "real-cc", real_clang)?
+        let xcrun_bin = "$bin_dir/xcrun"
+        let xcrun_fail_bin = "$bin_dir/xcrun-fail"
+        let log = "$root/xcrun.log"
+        let out = "$root/xcrun.out"
+        let q_log = std.os.shell_quote(log)
+        let q_out = std.os.shell_quote(out)
+        cc_test_write_script(log, "", false)?
+        let script = "#!/bin/sh\nprintf '%s\\n' \"$$*\" >> $q_log\ncat -- $q_out\n"
+        cc_test_write_script(xcrun_bin, script, true)?
+        let fail_script = "#!/bin/sh\nprintf '%s\\n' \"$$*\" >> $q_log\ncat -- $q_out\nexit 3\n"
+        cc_test_write_script(xcrun_fail_bin, fail_script, true)?
+        let alias_cc = "$alias_dir/cc"
+        let dotted_clang = "$shim_dir/./clang"
+        cc_test_write_script(out, "$real_cc\n", false)?
+        assert cc_resolve_darwin_shim_in(alias_cc, shim_dir, xcrun_bin) == .Some(real_cc)
+        assert shim_test_read_text(log)? == "--find cc\n"
+        cc_test_write_script(log, "", false)?
+        cc_test_write_script(out, "$real_clang\n", false)?
+        assert cc_resolve_darwin_shim_in(dotted_clang, shim_dir, xcrun_bin) == .Some(real_clang.clone())
+        assert shim_test_read_text(log)? == "--find clang\n"
+        cc_test_write_script(out, "$real_clang\r\n", false)?
+        assert cc_resolve_darwin_shim_in(dotted_clang, shim_dir, xcrun_bin) == .Some(real_clang.clone())
+        cc_test_write_script(out, "$spaced_clang\n", false)?
+        assert cc_resolve_darwin_shim_in(dotted_clang, shim_dir, xcrun_bin) == .Some(spaced_clang)
+        cc_test_write_script(out, " $real_clang\n", false)?
+        assert cc_resolve_darwin_shim_in(dotted_clang, shim_dir, xcrun_bin) is .None
+        cc_test_write_script(out, "\n", false)?
+        assert cc_resolve_darwin_shim_in(dotted_clang, shim_dir, xcrun_bin) is .None
+        cc_test_write_script(out, "$real_clang\n$real_clang\n", false)?
+        assert cc_resolve_darwin_shim_in(dotted_clang, shim_dir, xcrun_bin) is .None
+        cc_test_write_script(out, "$real_clang\rx\n", false)?
+        assert cc_resolve_darwin_shim_in(dotted_clang, shim_dir, xcrun_bin) is .None
+        cc_test_write_script(out, "real/clang\n", false)?
+        assert cc_resolve_darwin_shim_in(dotted_clang, shim_dir, xcrun_bin) is .None
+        cc_test_write_script(out, "$noexec_clang\n", false)?
+        assert cc_resolve_darwin_shim_in(dotted_clang, shim_dir, xcrun_bin) is .None
+        cc_test_write_script(out, "$root/missing-dir/clang\n", false)?
+        assert cc_resolve_darwin_shim_in(dotted_clang, shim_dir, xcrun_bin) is .None
+        cc_test_write_script(out, "$real_clang\n", false)?
+        assert cc_resolve_darwin_shim_in(dotted_clang, shim_dir, xcrun_fail_bin) is .None
+        assert cc_resolve_darwin_shim_in(dotted_clang, shim_dir, "$root/no-such-xcrun") is .None
+        let bad_utf8 = std.bytes.of_str("$real_clang")
+        bad_utf8.push(0xffu8)
+        bad_utf8.push(10u8)
+        shim_test_write_bytes(out, bad_utf8.view_of())?
+        assert cc_resolve_darwin_shim_in(dotted_clang, shim_dir, xcrun_bin) is .None
+        let nul_out = std.bytes.of_str("$real_clang")
+        nul_out.push(0u8)
+        nul_out.push(10u8)
+        shim_test_write_bytes(out, nul_out.view_of())?
+        assert cc_resolve_darwin_shim_in(dotted_clang, shim_dir, xcrun_bin) is .None
+        if std.os.linux() {
+            let mk_bad = "d1=\"$$1/bad$$(printf '\\377')\"\nd2=\"$$1/bad$$(printf '\\357\\277\\275')\"\nmkdir -p \"$$d1\" \"$$d2\"\nprintf '#!/bin/sh\\nexit 0\\n' > \"$$d1/clang\"\nprintf '#!/bin/sh\\nexit 1\\n' > \"$$d2/clang\"\nchmod 755 \"$$d1/clang\" \"$$d2/clang\"\n"
+            assert shim_test_run_shell(mk_bad, root)? == 0
+            let lossy = std.bytes.of_str("$root/bad")
+            lossy.push(0xffu8)
+            for b in std.bytes.of_str("/clang\n") { lossy.push(b) }
+            shim_test_write_bytes(out, lossy.view_of())?
+            assert cc_resolve_darwin_shim_in(dotted_clang, shim_dir, xcrun_bin) is .None
+        }
+        let big = std.bytes.of_str("$real_clang")
+        for _ in 0u64..70000u64 { big.push(97u8) }
+        big.push(10u8)
+        shim_test_write_bytes(out, big.view_of())?
+        assert cc_resolve_darwin_shim_in(dotted_clang, shim_dir, xcrun_bin) is .None
+        cc_test_write_script(out, "$shim_clang\n", false)?
+        assert cc_resolve_darwin_shim_in(dotted_clang, shim_dir, xcrun_bin) is .None
+        cc_test_write_script(out, "$shim_gcc\n", false)?
+        assert cc_resolve_darwin_shim_in(dotted_clang, shim_dir, xcrun_bin) is .None
+        cc_test_write_script(out, "$xcode_gcc\n", false)?
+        assert cc_resolve_darwin_shim_in(dotted_clang, shim_dir, xcrun_bin) is .None
+        cc_test_write_script(out, "$alias_dir/clang\n", false)?
+        assert cc_resolve_darwin_shim_in(dotted_clang, shim_dir, xcrun_bin) is .None
+        cc_test_write_script(out, "$real_clang\n", false)?
+        cc_test_write_script(log, "", false)?
+        assert cc_resolve_darwin_shim_in("$alias_dir/real-cc", shim_dir, xcrun_bin) == .Some("$alias_dir/real-cc")
+        assert shim_test_read_text(log)? == ""
+        assert cc_resolve_darwin_shim_in("$real_dir/./clang", shim_dir, xcrun_bin) == .Some("$real_dir/./clang")
+        assert shim_test_read_text(log)? == ""
+        assert cc_resolve_darwin_shim_in("$alias_dir/my-clang", shim_dir, xcrun_bin) is .None
+        assert shim_test_read_text(log)? == ""
+        assert cc_resolve_darwin_shim_in("$alias_dir/gcc", shim_dir, xcrun_bin) is .None
+        assert shim_test_read_text(log)? == ""
+        assert cc_resolve_darwin_shim_in("$alias_dir/g++", shim_dir, xcrun_bin) is .None
+        assert shim_test_read_text(log)? == ""
+        assert cc_resolve_darwin_shim_in(xcode_gcc, shim_dir, xcrun_bin) is .None
+        assert shim_test_read_text(log)? == ""
+        assert cc_resolve_path_in("C:\\Program Files\\LLVM\\bin\\clang.exe", "", [], .Windows) == .Some("C:\\Program Files\\LLVM\\bin\\clang.exe")
+    }
+}
+
+test "darwin shim: no-xcrun resolver stops at present xcode_select_link" {
+    if !(std.os.target() is .Linux || std.os.target() is .MacOs) { return }
+    provide { std.os.Libc } {
+        let root = shim_test_temp_root()?
+        defer { std.os.remove_all(root) ?? () }
+        let shim = "$root/shim"
+        let xcode = "$root/Xcode.app/Contents/Developer"
+        let clt = "$root/CommandLineTools"
+        let sel_dev = "$root/sel-dev"
+        let sel_app = "$root/Sel.app"
+        let tc = "Toolchains/XcodeDefault.xctoolchain/usr/bin"
+        for d in [
+            shim.clone(), "$xcode/$tc", "$clt/usr/bin", "$sel_dev/usr/bin",
+            "$sel_dev/Contents/Developer/$tc", "$sel_app/Contents/Developer/$tc",
+            "$root/sel-empty", "$root/sel-noexec/$tc", "$root/sel-noexec/usr/bin",
+        ] { std.os.mkdir_all(d)? }
+        let ok = "#!/bin/sh\nexit 0\n"
+        let xcode_cc = "$xcode/$tc/clang"
+        let clt_cc = "$clt/usr/bin/clang"
+        let sel_cc = "$sel_dev/usr/bin/clang"
+        let app_cc = "$sel_app/Contents/Developer/$tc/clang"
+        for bin in [
+            "$shim/clang", xcode_cc.clone(), clt_cc.clone(), sel_cc.clone(), app_cc.clone(),
+            "$sel_dev/Contents/Developer/$tc/clang", "$root/sel-noexec/usr/bin/clang",
+        ] { cc_test_write_script(bin, ok, true)? }
+        cc_test_write_script("$root/sel-noexec/$tc/clang", ok, false)?
+
+        // Absent xcode_select_link falls back to Xcode.app, then CommandLineTools.
+        let roots = DarwinSelectRoots {
+            select_link: "$root/sel-absent", xcode_dev: xcode.clone(), clt_dev: clt,
+        }
+        assert resolve_darwin_shim_tool_in("clang", shim, "", roots) == .Some(xcode_cc)
+        roots.xcode_dev = "$root/no-xc"
+        assert resolve_darwin_shim_tool_in("clang", shim, "", roots) == .Some(clt_cc)
+        roots.xcode_dev = xcode
+
+        // Present broken links and unexpanded .app bundle roots never fall through or expand.
+        cc_test_write_script("$root/sel-file", "not a dir\n", false)?
+        for (name, target) in [
+            ("sel-dangling", "$root/missing"), ("sel-loop", "$root/sel-loop"),
+            ("sel-incomplete", "$root/sel-empty"), ("sel-badexec", "$root/sel-noexec"),
+            ("sel-bundle", sel_app.clone()), ("sel-valid", sel_dev),
+            ("sel-xcode", "$sel_app/Contents/Developer"),
+        ] { cc_test_symlink(root, name, target)? }
+        for link in [
+            "sel-dangling", "sel-loop", "sel-file", "sel-incomplete", "sel-badexec", "sel-bundle",
+        ] {
+            roots.select_link = "$root/$link"
+            assert resolve_darwin_shim_tool_in("clang", shim, "", roots) is .None
+        }
+
+        // Direct slots win (ignoring nested Contents/Developer); DEVELOPER_DIR still expands .app.
+        roots.select_link = "$root/sel-valid"
+        assert resolve_darwin_shim_tool_in("clang", shim, "", roots) == .Some(sel_cc)
+        roots.select_link = "$root/sel-xcode"
+        assert resolve_darwin_shim_tool_in("clang", shim, "", roots) == .Some(app_cc.clone())
+        roots.select_link = "$root/sel-dangling"
+        assert resolve_darwin_shim_tool_in("clang", shim, sel_app, roots) == .Some(app_cc)
+    }
+}
+
+test "darwin shim: no-xcrun resolver handles aliases, TOOLCHAINS, DEVELOPER_DIR, and fails closed" {
+    if !(std.os.target() is .Linux || std.os.target() is .MacOs) { return }
+    provide { std.os.Libc } {
+        let root = shim_test_temp_root()?
+        defer { std.os.remove_all(root) ?? () }
+        let shim_dir = "$root/shim"
+        let alias_dir = "$root/alias"
+        let real_dir = "$root/real"
+        let dev_a = "$root/dev_a"
+        let dev_b = "$root/dev_b"
+        let dev_shim = "$root/dev_shim"
+        let dev_empty = "$root/dev_empty"
+        let dev_noexec = "$root/dev_noexec"
+        let dev_loop = "$root/dev_loop"
+        let dev_noexec_fall = "$root/dev_noexec_fall"
+        let dev_dangling = "$root/dev_dangling"
+        let dev_fall = "$root/dev_fall"
+        let dev_a_bin = "$dev_a/Toolchains/XcodeDefault.xctoolchain/usr/bin"
+        let dev_a_usr_bin = "$dev_a/usr/bin"
+        let dev_b_bin = "$dev_b/usr/bin"
+        let dev_shim_bin = "$dev_shim/usr/bin"
+        let dev_noexec_bin = "$dev_noexec/usr/bin"
+        let dev_loop_tc_bin = "$dev_loop/Toolchains/XcodeDefault.xctoolchain/usr/bin"
+        let dev_loop_usr_bin = "$dev_loop/usr/bin"
+        let dev_noexec_fall_tc_bin = "$dev_noexec_fall/Toolchains/XcodeDefault.xctoolchain/usr/bin"
+        let dev_noexec_fall_usr_bin = "$dev_noexec_fall/usr/bin"
+        let dev_dangling_tc_bin = "$dev_dangling/Toolchains/XcodeDefault.xctoolchain/usr/bin"
+        let dev_dangling_usr_bin = "$dev_dangling/usr/bin"
+        let dev_fall_usr_bin = "$dev_fall/usr/bin"
+        let xcode_usr_bin = "$root/Xcode.app/Contents/Developer/usr/bin"
+        std.os.mkdir_all(shim_dir)?
+        std.os.mkdir_all(alias_dir)?
+        std.os.mkdir_all(real_dir)?
+        std.os.mkdir_all(dev_a_bin)?
+        std.os.mkdir_all(dev_a_usr_bin)?
+        std.os.mkdir_all(dev_b_bin)?
+        std.os.mkdir_all(dev_shim_bin)?
+        std.os.mkdir_all(dev_empty)?
+        std.os.mkdir_all(dev_noexec_bin)?
+        std.os.mkdir_all(dev_loop_tc_bin)?
+        std.os.mkdir_all(dev_loop_usr_bin)?
+        std.os.mkdir_all(dev_noexec_fall_tc_bin)?
+        std.os.mkdir_all(dev_noexec_fall_usr_bin)?
+        std.os.mkdir_all(dev_dangling_tc_bin)?
+        std.os.mkdir_all(dev_dangling_usr_bin)?
+        std.os.mkdir_all(dev_fall_usr_bin)?
+        std.os.mkdir_all(xcode_usr_bin)?
+        let shim_clang = "$shim_dir/clang"
+        let real_clang = "$real_dir/clang"
+        let dev_a_clang = "$dev_a_bin/clang"
+        let dev_a_gcc = "$dev_a_usr_bin/gcc"
+        let xcode_gcc = "$xcode_usr_bin/gcc"
+        let dev_b_clang = "$dev_b_bin/clang"
+        let dev_noexec_clang = "$dev_noexec_bin/clang"
+        let dev_loop_usr_clang = "$dev_loop_usr_bin/clang"
+        let dev_noexec_fall_usr_clang = "$dev_noexec_fall_usr_bin/clang"
+        let dev_dangling_usr_clang = "$dev_dangling_usr_bin/clang"
+        let dev_fall_clang = "$dev_fall_usr_bin/clang"
+        cc_test_write_script(shim_clang, "#!/bin/sh\nexit 0\n", true)?
+        cc_test_write_script(real_clang, "#!/bin/sh\nexit 0\n", true)?
+        cc_test_write_script(dev_a_clang, "#!/bin/sh\nexit 0\n", true)?
+        cc_test_write_script(dev_a_gcc, "#!/bin/sh\nexec ${std.os.shell_quote(dev_a_clang)} \"$$@\"\n", true)?
+        cc_test_write_script(xcode_gcc, "#!/bin/sh\nexec ${std.os.shell_quote(dev_a_clang)} \"$$@\"\n", true)?
+        cc_test_write_script(dev_b_clang, "#!/bin/sh\nexit 0\n", true)?
+        cc_test_write_script(dev_noexec_clang, "#!/bin/sh\nexit 0\n", false)?
+        cc_test_write_script(dev_loop_usr_clang, "#!/bin/sh\nexit 0\n", true)?
+        cc_test_write_script(dev_noexec_fall_usr_clang, "#!/bin/sh\nexit 0\n", true)?
+        cc_test_write_script("$dev_noexec_fall_tc_bin/clang", "#!/bin/sh\nexit 0\n", false)?
+        cc_test_write_script(dev_dangling_usr_clang, "#!/bin/sh\nexit 0\n", true)?
+        cc_test_write_script(dev_fall_clang, "#!/bin/sh\nexit 0\n", true)?
+        cc_test_symlink(dev_a_bin, "cc", "clang")?
+        cc_test_symlink(dev_a_usr_bin, "g++", "gcc")?
+        cc_test_symlink(xcode_usr_bin, "g++", "gcc")?
+        cc_test_symlink(alias_dir, "clang", shim_clang)?
+        cc_test_symlink(alias_dir, "cc", shim_clang)?
+        cc_test_symlink(alias_dir, "gcc", shim_clang)?
+        cc_test_symlink(alias_dir, "g++", shim_clang)?
+        cc_test_symlink(alias_dir, "my-clang", shim_clang)?
+        cc_test_symlink(alias_dir, "real-cc", real_clang)?
+        cc_test_symlink(dev_shim_bin, "clang", shim_clang)?
+        cc_test_symlink(dev_loop_tc_bin, "clang", shim_clang)?
+        cc_test_symlink(dev_dangling_tc_bin, "clang", "$root/missing-target")?
+        let dev_a_opt: Option<std.bytes.Bytes> = .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(dev_a)))
+        let dev_b_opt: Option<std.bytes.Bytes> = .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(dev_b)))
+        let dev_shim_opt: Option<std.bytes.Bytes> = .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(dev_shim)))
+        let dev_empty_opt: Option<std.bytes.Bytes> = .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(dev_empty)))
+        let dev_noexec_opt: Option<std.bytes.Bytes> = .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(dev_noexec)))
+        let dev_loop_opt: Option<std.bytes.Bytes> = .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(dev_loop)))
+        let dev_noexec_fall_opt: Option<std.bytes.Bytes> = .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(dev_noexec_fall)))
+        let dev_dangling_opt: Option<std.bytes.Bytes> = .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(dev_dangling)))
+        let dev_fall_opt: Option<std.bytes.Bytes> = .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(dev_fall)))
+        let alias_clang = "$alias_dir/clang"
+        let dotted_clang = "$shim_dir/./clang"
+        let alias_cc = "$alias_dir/cc"
+        let alias_gcc = "$alias_dir/gcc"
+        let alias_my = "$alias_dir/my-clang"
+        let alias_real = "$alias_dir/real-cc"
+        assert resolve_darwin_cc_in(alias_clang, shim_dir, dev_a_opt, .None) == .Some(dev_a_clang.clone())
+        assert resolve_darwin_cc_in(dotted_clang, shim_dir, dev_a_opt, .None) == .Some(dev_a_clang.clone())
+        assert resolve_darwin_cc_in(alias_clang, shim_dir, dev_b_opt, .None) == .Some(dev_b_clang)
+        assert resolve_darwin_cc_in(alias_cc, shim_dir, dev_a_opt, .None) == .Some(dev_a_clang.clone())
+        assert resolve_darwin_cc_in(alias_cc, shim_dir, dev_b_opt, .None) is .None
+        assert resolve_darwin_cc_in(alias_gcc, shim_dir, dev_a_opt, .None) is .None
+        assert resolve_darwin_cc_in("$alias_dir/g++", shim_dir, dev_a_opt, .None) is .None
+        assert resolve_darwin_cc_in(xcode_gcc, shim_dir, dev_a_opt, .None) is .None
+        assert resolve_darwin_cc_in("$xcode_usr_bin/g++", shim_dir, dev_a_opt, .None) is .None
+        assert resolve_darwin_cc_in(alias_my, shim_dir, dev_a_opt, .None) is .None
+        assert resolve_darwin_cc_in(alias_real, shim_dir, dev_a_opt, .Some(std.bytes.Bytes.from_vec(std.bytes.of_str("com.example.tc")))) == .Some(real_clang)
+        assert resolve_darwin_cc_in(alias_clang, shim_dir, dev_a_opt, .Some(std.bytes.Bytes.from_vec(std.bytes.of_str("")))) == .Some(dev_a_clang.clone())
+        assert resolve_darwin_cc_in(alias_clang, shim_dir, dev_a_opt, .Some(std.bytes.Bytes.from_vec(std.bytes.of_str("com.example.tc")))) is .None
+        assert resolve_darwin_cc_in(alias_clang, shim_dir, dev_a_opt, .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(" ")))) is .None
+        let invalid_opt: Option<std.bytes.Bytes> = .Some(std.bytes.Bytes.from_vec([0xffu8]))
+        assert resolve_darwin_cc_in(alias_clang, shim_dir, dev_a_opt, invalid_opt) is .None
+        assert resolve_darwin_cc_in(alias_clang, shim_dir, invalid_opt, .None) is .None
+        assert resolve_darwin_cc_in(alias_clang, shim_dir, .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(" $dev_a"))), .None) is .None
+        assert resolve_darwin_cc_in(alias_clang, shim_dir, .Some(std.bytes.Bytes.from_vec(std.bytes.of_str("$dev_a "))), .None) is .None
+        assert resolve_darwin_cc_in(alias_clang, shim_dir, .Some(std.bytes.Bytes.from_vec(std.bytes.of_str("$dev_a\\x"))), .None) is .None
+        assert resolve_darwin_cc_in(alias_clang, shim_dir, dev_shim_opt, .None) is .None
+        assert resolve_darwin_cc_in(alias_clang, shim_dir, dev_empty_opt, .None) is .None
+        assert resolve_darwin_cc_in(alias_clang, shim_dir, dev_noexec_opt, .None) is .None
+        assert resolve_darwin_cc_in(alias_clang, shim_dir, dev_loop_opt, .None) is .None
+        assert resolve_darwin_cc_in(alias_clang, shim_dir, dev_noexec_fall_opt, .None) is .None
+        assert resolve_darwin_cc_in(alias_clang, shim_dir, dev_dangling_opt, .None) is .None
+        assert resolve_darwin_cc_in(alias_clang, shim_dir, dev_fall_opt, .None) == .Some(dev_fall_clang)
+        let tc_cache = "$root/tc-cache"
+        std.os.mkdir_all(tc_cache)?
+        let .Some(gcc_h1) = tool_content(tc_cache, dev_a_gcc, "gcc") else {
+            assert false
+            return
+        }
+        let .Some(clang_h1) = tool_content(tc_cache, dev_a_clang, "clang") else {
+            assert false
+            return
+        }
+        let fwd_llvm_cc = CcIdentity { version: "libllvm-21\nblake3:3333", target: blood.drive_core.host_target().triple(), flags: [], backend: .LibLlvm }
+        let fwd_clang_cc = CcIdentity { version: "clang-21\nblake3:${clang_h1.hex()}", target: blood.drive_core.host_target().triple(), flags: [], backend: .Clang }
+        let fwd_plan_ll = NativePlan { objs_dir: "$root/objs-fwd", cc_path: alias_gcc.clone(), cc: fwd_llvm_cc }
+        let fwd_plan_cl = NativePlan { objs_dir: "$root/objs-fwd", cc_path: alias_gcc.clone(), cc: fwd_clang_cc }
+        let fwd_lk1 = shim_test_darwin_lookup(resolve_darwin_cc_in(alias_gcc, shim_dir, dev_a_opt, .None))
+        let fwd_lk1_cl = shim_test_darwin_lookup(resolve_darwin_cc_in(alias_gcc, shim_dir, dev_a_opt, .None))
+        assert fwd_lk1 is .Rejected
+        assert c_driver_id_from_lookup(fwd_plan_ll, fwd_lk1).trust is .Unverified
+        assert c_driver_id_from_lookup(fwd_plan_cl, fwd_lk1_cl).trust is .Unverified
+        cc_test_write_script(dev_a_clang, "#!/bin/sh\n# downstream-clang-v2-changed\nexit 0\n", true)?
+        let .Some(gcc_h2) = tool_content(tc_cache, dev_a_gcc, "gcc") else {
+            assert false
+            return
+        }
+        let .Some(clang_h2) = tool_content(tc_cache, dev_a_clang, "clang") else {
+            assert false
+            return
+        }
+        assert gcc_h1.eq(gcc_h2)
+        assert !clang_h1.eq(clang_h2)
+        let fwd_lk2 = shim_test_darwin_lookup(resolve_darwin_cc_in(alias_gcc, shim_dir, dev_a_opt, .None))
+        assert fwd_lk2 is .Rejected
+        assert c_driver_id_from_lookup(fwd_plan_ll, fwd_lk2).trust is .Unverified
+        assert resolve_darwin_cc_in(xcode_gcc, shim_dir, dev_a_opt, .None) is .None
+        assert resolve_darwin_cc_in(alias_clang, shim_dir, dev_a_opt, .None) == .Some(dev_a_clang)
+        if std.os.macos() {
+            let expected_clang = shim_test_xcrun_find("clang")
+            if expected_clang is .Some(exp) {
+                let usr_links = "$root/usr-links"
+                std.os.mkdir_all(usr_links)?
+                cc_test_symlink(usr_links, "clang", "/usr/bin/clang")?
+                cc_test_symlink(usr_links, "my-clang", "/usr/bin/clang")?
+                assert cc_resolve_darwin_shim("/usr/bin/clang") == .Some(exp.clone())
+                assert cc_resolve_darwin_shim("/usr/bin/./clang") == .Some(exp.clone())
+                assert cc_resolve_darwin_shim("$usr_links/clang") == .Some(exp)
+                assert cc_resolve_darwin_shim("$usr_links/my-clang") is .None
+                assert cc_resolve_darwin_shim("/usr/bin/gcc") is .None
+                assert cc_resolve_darwin_shim("/usr/bin/g++") is .None
+                let expected_cxx = shim_test_xcrun_find("clang++")
+                if expected_cxx is .Some(cxx) {
+                    assert cc_resolve_darwin_shim("/usr/bin/clang++") == .Some(cxx)
+                }
+                {
+                    let saved_dev = provide { std.sys.SystemEnv } { std.sys.Env.var("DEVELOPER_DIR") }
+                    let saved_tc = provide { std.sys.SystemEnv } { std.sys.Env.var("TOOLCHAINS") }
+                    defer { cc_test_restore_env("DEVELOPER_DIR", saved_dev) }
+                    defer { cc_test_restore_env("TOOLCHAINS", saved_tc) }
+                    blood.drive_core.host_unsetenv("DEVELOPER_DIR")
+                    blood.drive_core.host_unsetenv("TOOLCHAINS")
+                    assert provide { std.sys.SystemEnv } { std.sys.Env.var_bytes("DEVELOPER_DIR") } is .None
+                    assert provide { std.sys.SystemEnv } { std.sys.Env.var_bytes("TOOLCHAINS") } is .None
+                    if shim_test_xcrun_find("clang") is .Some(exp_unset) {
+                        shim_test_assert_matches_xcrun(exp_unset)
+                    }
+                    assert np_resolve_cc_no_xcrun("/usr/bin/gcc") is .None
+                    assert np_resolve_cc_no_xcrun("/usr/bin/g++") is .None
+                    assert np_resolve_cc_no_xcrun("/USR/BIN/GCC") is .None
+                    assert np_resolve_cc_no_xcrun("/usr/bin/CLANG") is .None
+                    assert np_resolve_cc_no_xcrun("/u\u{017f}r/bin/gcc") is .None
+                    for ci_wrap in [
+                        "/Library/Developer/commandlinetools/usr/bin/gcc",
+                        "/Library/Developer/commandlinetools/usr/bin/GCC",
+                        "/Applications/Xcode.app/Contents/developer/usr/bin/gcc",
+                        "/Applications/Xcode.app/contents/developer/usr/bin/G++",
+                        "/Library/Developer/CommandLineTools/u\u{017f}r/bin/gcc",
+                        "/Applications/Xcode.app/Content\u{017f}/developer/usr/bin/G++",
+                    ] {
+                        if (try { std.os.exists(ci_wrap)? } catch { std.os.Errno { .. } => false }) {
+                            assert resolve_cc_no_xcrun_status(ci_wrap) is .Rejected
+                            assert cc_resolve_darwin_shim(ci_wrap) is .None
+                        }
+                    }
+                    blood.drive_core.host_setenv("DEVELOPER_DIR", "")
+                    blood.drive_core.host_setenv("TOOLCHAINS", "")
+                    match provide { std.sys.SystemEnv } { std.sys.Env.var_bytes("DEVELOPER_DIR") } {
+                        .Some(b) => assert b.len() == 0u64
+                        .None => assert false
+                    }
+                    match provide { std.sys.SystemEnv } { std.sys.Env.var_bytes("TOOLCHAINS") } {
+                        .Some(b) => assert b.len() == 0u64
+                        .None => assert false
+                    }
+                    if shim_test_xcrun_find("clang") is .Some(exp_empty) {
+                        shim_test_assert_matches_xcrun(exp_empty)
+                    }
+                    blood.drive_core.host_unsetenv("DEVELOPER_DIR")
+                    blood.drive_core.host_setenv("TOOLCHAINS", "a")
+                    assert np_resolve_cc_no_xcrun("/usr/bin/clang") is .None
+                    blood.drive_core.host_setenv("TOOLCHAINS", "b")
+                    assert np_resolve_cc_no_xcrun("/usr/bin/clang") is .None
+                    let tc_src = "$root/tc_case.c"
+                    cc_test_write_script(tc_src, "int tc_case(void) { return 1; }\n", false)?
+                    let tc_cc = CcIdentity { version: "libllvm-21\nblake3:1111", target: blood.drive_core.host_target().triple(), flags: [], backend: .LibLlvm }
+                    let disk = blood.drive_core.system_disk()
+                    blood.drive_core.host_setenv("TOOLCHAINS", "toolchain-a")
+                    let plan_tc_a = NativePlan.for_spec(NativeLinkSpec { c_sources: [tc_src.clone()] }, "$root/objs-tc", "/usr/bin/clang", tc_cc, "", .Test)
+                    let (tc_jobs_a, _) = native_jobs_with_stats(plan_tc_a, mut disk, false)?
+                    assert tc_jobs_a[0].force
+                    assert tc_jobs_a[0].uncertain
+                    assert !std.os.exists(tc_jobs_a[0].dep_cache)?
+                    blood.drive_core.host_setenv("TOOLCHAINS", "toolchain-b")
+                    let plan_tc_b = NativePlan.for_spec(NativeLinkSpec { c_sources: [tc_src.clone()] }, "$root/objs-tc", "/usr/bin/clang", tc_cc, "", .Test)
+                    let (tc_jobs_b, _) = native_jobs_with_stats(plan_tc_b, mut disk, false)?
+                    assert tc_jobs_b[0].force
+                    assert tc_jobs_b[0].uncertain
+                    assert !std.os.exists(tc_jobs_b[0].dep_cache)?
+                }
+            } else {
+                assert cc_resolve_darwin_shim("/usr/bin/clang") is .None
+            }
+        } else {
+            assert resolve_darwin_cc_in(alias_clang, shim_dir, .None, .None) is .None
+            let empty_dev_opt: Option<std.bytes.Bytes> = .Some(std.bytes.Bytes.from_vec(std.bytes.of_str("")))
+            assert resolve_darwin_cc_in(alias_clang, shim_dir, empty_dev_opt, .None) is .None
+        }
+    }
+}
+
+test "darwin shim: unverified driver identity never caches native objects" {
+    if !(std.os.target() is .Linux || std.os.target() is .MacOs) { return }
+    provide { std.os.Libc } {
+        let host_triple = blood.drive_core.host_target().triple()
+        let root = shim_test_temp_root()?
+        defer { std.os.remove_all(root) ?? () }
+        let cache_root = "$root/cache-root"
+        let tc_cache = "$cache_root/toolchain"
+        std.os.mkdir(cache_root, 0o700)?
+        std.os.mkdir(tc_cache, 0o700)?
+        let saved_cache = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_CACHE_DIR") }
+        defer { cc_test_restore_env("BLOOD_CACHE_DIR", saved_cache) }
+        let saved_no_cfg = provide { std.sys.SystemEnv } { std.sys.Env.var("CLANG_NO_DEFAULT_CONFIG") }
+        defer { cc_test_restore_env("CLANG_NO_DEFAULT_CONFIG", saved_no_cfg) }
+        blood.drive_core.host_unsetenv("CLANG_NO_DEFAULT_CONFIG")
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", cache_root)
+        assert emit_toolchain_cache_dir() == tc_cache
+        std.os.mkdir_all("$root/src")?
+        let src_path = "$root/src/uncached.c"
+        cc_test_write_script(src_path, "int uncached(void) { return 1; }\n", false)?
+        let cc_hash = CcIdentity { version: "clang 21\nblake3:1111", target: host_triple.clone(), flags: [], backend: .Clang }
+        let cc_llvm = CcIdentity { version: "libllvm-21\nblake3:1111", target: host_triple.clone(), flags: [], backend: .LibLlvm }
+        let plan_rej_llvm = NativePlan { objs_dir: "$root/objs-rej", cc_path: "/usr/bin/no-such-cc", cc: cc_llvm.clone() }
+        assert c_driver_id_from_lookup(plan_rej_llvm, .Rejected) == CDriverId { id: "missing:/usr/bin/no-such-cc", trust: .Unverified }
+        let plan_rej_clang = NativePlan { objs_dir: "$root/objs-rej", cc_path: "/usr/bin/no-such-cc", cc: cc_hash.clone() }
+        assert c_driver_id_from_lookup(plan_rej_clang, .Rejected) == CDriverId { id: "missing:/usr/bin/no-such-cc", trust: .Unverified }
+        let plan_absent_llvm = NativePlan { objs_dir: "$root/objs-absent", cc_path: "$root/no-such-clang", cc: cc_llvm.clone() }
+        assert c_driver_id_from_lookup(plan_absent_llvm, .Absent) == CDriverId { id: "missing:$root/no-such-clang", trust: .Unverified }
+        let plan_absent_clang = NativePlan { objs_dir: "$root/objs-absent", cc_path: "$root/no-such-clang", cc: cc_hash.clone() }
+        assert c_driver_id_from_lookup(plan_absent_clang, .Absent) == CDriverId { id: "cfg:absent:argv0:no-such-clang", trust: .Verified }
+        let disk = blood.drive_core.system_disk()
+        let unc_objs = "$root/objs-unc"
+        let unc_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: [src_path.clone()] }, unc_objs, "$root/no-such-cc", cc_llvm, "", .Test)
+        let (u_jobs1, u_spawned1) = native_jobs_with_stats(unc_plan, mut disk, false)?
+        assert u_jobs1.len() == 1u64
+        assert u_jobs1[0].force
+        assert u_jobs1[0].uncertain
+        assert u_spawned1 == 0u64
+        assert !std.os.exists(u_jobs1[0].dep_cache)?
+        let (u_jobs2, u_spawned2) = native_jobs_with_stats(unc_plan, mut disk, false)?
+        assert u_jobs2[0].force
+        assert u_jobs2[0].uncertain
+        assert u_spawned2 == 0u64
+        let host_cc = blood.drive_core.cc_program()
+        let .Some(real_cc_raw) = cc_resolve_path(host_cc) else {
+            assert false
+            return
+        }
+        let .Some(real_cc) = shim_test_canon(real_cc_raw) else {
+            assert false
+            return
+        }
+        let ver_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: [src_path.clone()] }, "$root/objs-ver", real_cc, cc_llvm, "", .Test)
+        let (v_jobs, v_spawned) = native_jobs_with_stats(ver_plan, mut disk, true)?
+        assert v_jobs.len() == 1u64
+        assert v_spawned == 1u64
+        assert std.os.exists(v_jobs[0].dep_cache)?
+        let receipt_text = shim_test_read_text(v_jobs[0].dep_cache)?
+        cc_test_write_script(u_jobs1[0].dep_cache, receipt_text, false)?
+        let (u_jobs3, u_spawned3) = native_jobs_with_stats(unc_plan, mut disk, false)?
+        assert u_jobs3[0].key.eq(u_jobs1[0].key)
+        assert u_jobs3[0].force
+        assert u_jobs3[0].uncertain
+        assert u_spawned3 == 0u64
+        cc_test_symlink(root, "dangling-clang", "$root/does-not-exist")?
+        std.os.mkdir_all("$root/dir-clang")?
+        cc_test_write_script("$root/empty-clang", "", false)?
+        assert resolve_cc_no_xcrun_status("$root/dangling-clang") is .Rejected
+        assert resolve_cc_no_xcrun_status("$root/dir-clang") is .Rejected
+        assert resolve_cc_no_xcrun_status("$root/empty-clang") is .Rejected
+        assert resolve_cc_no_xcrun_status("$root/no-such-dir/clang/") is .Rejected
+        assert resolve_cc_no_xcrun_status("") is .Rejected
+        assert resolve_cc_no_xcrun_status(".") is .Rejected
+        assert resolve_cc_no_xcrun_status("$root/no-such-dir/clang") is .Absent
+        assert resolve_cc_no_xcrun_status("$root/no-such-clang") is .Absent
+        cc_test_write_script("$root/empty-exec-clang", "", true)?
+        assert resolve_cc_no_xcrun_status("$root/empty-exec-clang") is .Rejected
+        let rej_dangling_plan = NativePlan { objs_dir: "$root/objs-rej", cc_path: "$root/dangling-clang", cc: cc_hash.clone() }
+        let rej_dangling_id = c_driver_id_status(rej_dangling_plan, disk)
+        assert rej_dangling_id.trust is .Unverified
+        let rej_dir_plan = NativePlan { objs_dir: "$root/objs-rej", cc_path: "$root/dir-clang", cc: cc_hash.clone() }
+        let rej_dir_id = c_driver_id_status(rej_dir_plan, disk)
+        assert rej_dir_id.trust is .Unverified
+        let rej_empty_plan = NativePlan { objs_dir: "$root/objs-rej", cc_path: "$root/empty-clang", cc: cc_hash.clone() }
+        let rej_empty_id = c_driver_id_status(rej_empty_plan, disk)
+        assert rej_empty_id.trust is .Unverified
+        let absent_ok_plan = NativePlan { objs_dir: "$root/objs-rej", cc_path: "$root/no-such-dir/clang", cc: cc_hash.clone() }
+        let absent_ok_id = c_driver_id_status(absent_ok_plan, disk)
+        assert absent_ok_id.trust is .Verified
+        assert absent_ok_id.id == "cfg:absent:argv0:clang"
+        let dang_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: [src_path.clone()] }, "$root/objs-dang", "$root/dangling-clang", cc_hash, "", .Test)
+        let (dang_jobs1, dang_spawned1) = native_jobs_with_stats(dang_plan, mut disk, false)?
+        assert dang_jobs1.len() == 1u64
+        assert dang_jobs1[0].force
+        assert dang_jobs1[0].uncertain
+        assert dang_spawned1 == 0u64
+        assert !std.os.exists(dang_jobs1[0].dep_cache)?
+        cc_test_write_script(dang_jobs1[0].dep_cache, receipt_text, false)?
+        let (dang_jobs2, dang_spawned2) = native_jobs_with_stats(dang_plan, mut disk, false)?
+        assert dang_jobs2[0].force
+        assert dang_jobs2[0].uncertain
+        assert dang_jobs2[0].key.eq(dang_jobs1[0].key)
+        assert dang_spawned2 == 0u64
+        {
+            let saved_path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") }
+            defer { cc_test_restore_env("PATH", saved_path) }
+            std.os.mkdir_all("$root/dangling-bin")?
+            cc_test_symlink("$root/dangling-bin", "dangling-only-cc", "$root/does-not-exist")?
+            blood.drive_core.host_setenv("PATH", "$root/dangling-bin")
+            assert resolve_cc_no_xcrun_status("dangling-only-cc") is .Rejected
+            assert resolve_cc_no_xcrun_status("truly-absent-cc") is .Rejected
+        }
+        {
+            std.os.mkdir_all("$root/dev/usr/bin")?
+            cc_test_write_script("$root/dev/usr/bin/clang", "#!/bin/sh\nexit 0\n", true)?
+            cc_test_write_script("$root/dev/usr/bin/ld", "#!/bin/sh\nexit 0\n", true)?
+            let saved_dev = provide { std.sys.SystemEnv } { std.sys.Env.var("DEVELOPER_DIR") }
+            defer { cc_test_restore_env("DEVELOPER_DIR", saved_dev) }
+            blood.drive_core.host_setenv("DEVELOPER_DIR", "$root/dev")
+            let hb_ok = std.bytes.Bytes.new()
+            assert lp_hash_darwin_tools(tc_cache, "$root/dev/usr/bin/clang", "ld", mut hb_ok)
+            blood.drive_core.host_setenv("DEVELOPER_DIR", "  $root/dev  ")
+            assert darwin_developer_dir() is .None
+            let hb_bad = std.bytes.Bytes.new()
+            assert !lp_hash_darwin_tools(tc_cache, "$root/dev/usr/bin/clang", "ld", mut hb_bad)
+        }
+        let .Some(abs_real_cc) = np_resolve_cc_no_xcrun(real_cc) else {
+            assert false
+            return
+        }
+        let q_abs_real_cc = std.os.shell_quote(abs_real_cc)
+        std.os.mkdir_all("$root/shadow-a")?
+        std.os.mkdir_all("$root/shadow-b")?
+        cc_test_write_script("$root/shadow-a/clang", "#!/bin/sh\n# decoy\nexit 99\n", false)?
+        cc_test_write_script("$root/shadow-b/clang", "#!/bin/sh\n# v1\nexec $q_abs_real_cc -DSEL_VAL=11 \"$$@\"\n", true)?
+        let .Some(canon_b) = shim_test_canon("$root/shadow-b/clang") else {
+            assert false
+            return
+        }
+        {
+            assert resolve_cc_no_xcrun_status("$root/shadow-a/clang") is .Rejected
+            let saved_shadow_path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") }
+            defer { cc_test_restore_env("PATH", saved_shadow_path) }
+            blood.drive_core.host_setenv("PATH", "$root/shadow-a")
+            assert resolve_cc_no_xcrun_status("clang") is .Rejected
+            blood.drive_core.host_setenv("PATH", "$root/shadow-a:$root/shadow-b:/usr/bin:/bin")
+            match resolve_cc_no_xcrun_status("clang") {
+                .Resolved(got_b) => assert got_b == canon_b
+                .Absent => assert false
+                .Rejected => assert false
+            }
+            cc_test_write_script("$root/shadow.c", "int shadow_val(void) { return SEL_VAL; }\n", false)?
+            let sh_cc = CcIdentity { version: "libllvm-21\nblake3:2222", target: host_triple.clone(), flags: [], backend: .LibLlvm }
+            let sh_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$root/shadow.c"] }, "$root/shadow-objs", "clang", sh_cc, "", .Test)
+            let sh_id1 = c_driver_id_status(sh_plan, disk)
+            assert sh_id1.trust is .Verified
+            let (sh_j1, sh_p1) = native_jobs_with_stats(sh_plan, mut disk, true)?
+            assert sh_j1.len() == 1u64
+            assert sh_p1 == 1u64
+            assert !sh_j1[0].force
+            assert !sh_j1[0].uncertain
+            let sh_r1 = emit_native_objs(sh_plan, mut disk)?
+            assert sh_r1.spawned == 1u64
+            let sh_obj1 = blood.drive_core.disk_read(mut disk, sh_r1.objects[0])?
+            cc_test_write_script("$root/shadow-b/clang", "#!/bin/sh\n# v2-updated-driver-bytes\nexec $q_abs_real_cc -DSEL_VAL=22 \"$$@\"\n", true)?
+            let sh_id2 = c_driver_id_status(sh_plan, disk)
+            assert sh_id2.trust is .Verified
+            assert sh_id2.id != sh_id1.id
+            let (sh_j2, sh_p2) = native_jobs_with_stats(sh_plan, mut disk, true)?
+            assert sh_j2.len() == 1u64
+            assert sh_p2 == 1u64
+            assert !sh_j2[0].key.eq(sh_j1[0].key)
+            let sh_r2 = emit_native_objs(sh_plan, mut disk)?
+            assert sh_r2.spawned == 1u64
+            let sh_obj2 = blood.drive_core.disk_read(mut disk, sh_r2.objects[0])?
+            assert !std.bytes.eq(sh_obj1.view_of(), sh_obj2.view_of())
+            assert parse_posix_path_env(.None) is .None
+            assert parse_posix_path_env(.Some(std.bytes.Bytes.from_vec([0xffu8]))) is .None
+            assert parse_posix_path_env(.Some(std.bytes.Bytes.from_vec(std.bytes.of_str("/usr/bin:/bin")))) == .Some("/usr/bin:/bin")
+            let cwd_bin = "$root/cwd-bin"
+            std.os.mkdir_all(cwd_bin)?
+            cc_test_write_script("$cwd_bin/clang", "#!/bin/sh\n# cwd-v1\nexec $q_abs_real_cc -DSEL_VAL=33 \"$$@\"\n", true)?
+            let saved_cwd = provide { std.sys.FsSys } { std.sys.cwd()? }
+            defer { let _ = try { provide { DiPosixCwd } { DiPosixCwd.chdir(saved_cwd)? } } }
+            provide { DiPosixCwd } { let _ = DiPosixCwd.chdir(cwd_bin)? }
+            blood.drive_core.host_setenv("PATH", "$root/shadow-a::$root/shadow-b:/usr/bin:/bin")
+            assert resolve_cc_no_xcrun_status("clang") is .Rejected
+            assert c_driver_id_status(sh_plan, disk).trust is .Unverified
+            match resolve_cc_no_xcrun_status("$root/shadow-b/clang") {
+                .Resolved(got_exp) => assert got_exp == canon_b
+                .Absent => assert false
+                .Rejected => assert false
+            }
+            let (cwd_j1, _) = native_jobs_with_stats(sh_plan, mut disk, true)?
+            assert cwd_j1.len() == 1u64
+            assert cwd_j1[0].force
+            assert cwd_j1[0].uncertain
+            let cwd_r1 = emit_native_objs(sh_plan, mut disk)?
+            assert cwd_r1.spawned == 1u64
+            let cwd_obj1 = blood.drive_core.disk_read(mut disk, cwd_r1.objects[0])?
+            assert !std.bytes.eq(cwd_obj1.view_of(), sh_obj2.view_of())
+            cc_test_write_script("$cwd_bin/clang", "#!/bin/sh\n# cwd-v2-changed\nexec $q_abs_real_cc -DSEL_VAL=44 \"$$@\"\n", true)?
+            let cwd_r2 = emit_native_objs(sh_plan, mut disk)?
+            assert cwd_r2.spawned == 1u64
+            let cwd_obj2 = blood.drive_core.disk_read(mut disk, cwd_r2.objects[0])?
+            assert !std.bytes.eq(cwd_obj1.view_of(), cwd_obj2.view_of())
+            assert !std.bytes.eq(cwd_obj2.view_of(), sh_obj2.view_of())
+            for bad_path in [":$root/shadow-b", "$root/shadow-b:", ":", ""] {
+                blood.drive_core.host_setenv("PATH", bad_path)
+                assert resolve_cc_no_xcrun_status("clang") is .Rejected
+            }
+            blood.drive_core.host_unsetenv("PATH")
+            assert resolve_cc_no_xcrun_status("clang") is .Rejected
+            match resolve_cc_no_xcrun_status("$root/shadow-b/clang") {
+                .Resolved(got_unset) => assert got_unset == canon_b
+                .Absent => assert false
+                .Rejected => assert false
+            }
+        }
+        let wrap_src = "$root/wrap.c"
+        let wrapper = "$root/cc-wrapper"
+        shim_test_build_wrapper(real_cc, wrap_src, wrapper, real_cc)?
+        let wrap_fd = std.os.open(wrapper, std.os.O_RDONLY, 0u32)?
+        defer { std.os.close_quiet(move wrap_fd) }
+        std.os.fchmod(wrap_fd.raw, 0o111u32)?
+        if tool_content(tc_cache, wrapper, "clang") is .None {
+            let sel_src = "$root/sel.c"
+            cc_test_write_script(sel_src, "int sel(void) { return SEL_VAL; }\n", false)?
+            let sel_objs = "$root/wrap-objs"
+            let sel_cc = CcIdentity { version: "libllvm-21\nblake3:1111", target: host_triple.clone(), flags: [], backend: .LibLlvm }
+            let plan_sel = NativePlan.for_spec(NativeLinkSpec { c_sources: [sel_src.clone()] }, sel_objs, wrapper, sel_cc, "", .Test)
+            let sel_drv = c_driver_id_status(plan_sel, disk)
+            assert sel_drv.trust is .Unverified
+            // On macOS, `std.os.physical_path` opens `O_RDONLY` for `F_GETPATH`, so a `0o111` binary
+            // fails closed at lookup as `.Rejected` (`missing:`); Linux fails at hashing (`unreadable:`).
+            if std.os.macos() {
+                assert sel_drv.id.starts_with("missing:")
+            } else {
+                assert sel_drv.id.starts_with("unreadable:")
+            }
+            let saved_tc = provide { std.sys.SystemEnv } { std.sys.Env.var("TOOLCHAINS") }
+            defer { cc_test_restore_env("TOOLCHAINS", saved_tc) }
+            blood.drive_core.host_setenv("TOOLCHAINS", "a")
+            let (sel_ja, sel_pa) = native_jobs_with_stats(plan_sel, mut disk, true)?
+            assert sel_ja.len() == 1u64
+            assert sel_ja[0].force
+            assert sel_ja[0].uncertain
+            assert sel_pa == 1u64
+            assert !std.os.exists(sel_ja[0].dep_cache)?
+            let sel_ra = emit_native_objs(plan_sel, mut disk)?
+            assert sel_ra.spawned == 1u64
+            assert !std.os.exists(sel_ja[0].dep_cache)?
+            let sel_obj_a = sel_ra.objects[0].clone()
+            let obj_a_before = blood.drive_core.disk_read(mut disk, sel_obj_a)?
+            blood.drive_core.host_setenv("TOOLCHAINS", "b")
+            let (sel_jb, sel_pb) = native_jobs_with_stats(plan_sel, mut disk, true)?
+            assert sel_jb.len() == 1u64
+            assert sel_jb[0].force
+            assert sel_jb[0].uncertain
+            assert sel_pb == 1u64
+            assert !std.os.exists(sel_jb[0].dep_cache)?
+            let sel_rb = emit_native_objs(plan_sel, mut disk)?
+            assert sel_rb.spawned == 1u64
+            assert !std.os.exists(sel_jb[0].dep_cache)?
+            assert sel_ja[0].obj != sel_jb[0].obj
+            let sel_obj_b = sel_rb.objects[0].clone()
+            assert sel_obj_a != sel_obj_b
+            let sel_name_a = std.path.file_name(sel_obj_a)?
+            let sel_name_b = std.path.file_name(sel_obj_b)?
+            assert sel_name_a.len() == 67u64
+            assert sel_name_a.starts_with("c")
+            assert sel_name_a.ends_with(".o")
+            assert sel_name_b.len() == 67u64
+            assert sel_name_b.starts_with("c")
+            assert sel_name_b.ends_with(".o")
+            let obj_b = blood.drive_core.disk_read(mut disk, sel_obj_b)?
+            let obj_a_after = blood.drive_core.disk_read(mut disk, sel_obj_a)?
+            assert std.bytes.eq(obj_a_before.view_of(), obj_a_after.view_of())
+            assert !std.bytes.eq(obj_a_after.view_of(), obj_b.view_of())
+            assert !std.os.exists("$sel_obj_a.rcpt")?
+            assert !std.os.exists("$sel_obj_b.rcpt")?
+            let sel_ver_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: [sel_src.clone()], c_flags: ["-DSEL_VAL=1"] }, "$root/wrap-ver", real_cc, sel_cc, "", .Test)
+            let (sel_vj, sel_vp) = native_jobs_with_stats(sel_ver_plan, mut disk, true)?
+            assert sel_vj.len() == 1u64
+            assert sel_vp == 1u64
+            let (_, sel_vp_warm) = native_jobs_with_stats(sel_ver_plan, mut disk, true)?
+            assert sel_vp_warm == 0u64
+            let sel_receipt = shim_test_read_text(sel_vj[0].dep_cache)?
+            cc_test_write_script(sel_jb[0].dep_cache, sel_receipt, false)?
+            let (sel_jc, sel_pc) = native_jobs_with_stats(plan_sel, mut disk, true)?
+            assert sel_pc == 1u64
+            assert sel_jc[0].force
+            assert sel_jc[0].uncertain
+        }
+    }
+}
+
+test "darwin shim: C and C++ aliases of one compiler binary keep distinct driver identities and objects" {
+    if !(std.os.target() is .Linux || std.os.target() is .MacOs) { return }
+    assert c_driver_basename("clang", .Posix) == .Some("clang")
+    assert c_driver_basename("/usr/bin/clang", .Posix) == .Some("clang")
+    assert c_driver_basename("my\\clang++", .Posix) == .Some("my\\clang++")
+    assert c_driver_basename("/usr/bin/clang++-git", .Posix) == .Some("clang++-git")
+    assert c_driver_basename("/usr/bin/clang++.exe", .Posix) == .Some("clang++.exe")
+    assert c_driver_basename("/usr/bin/clang/", .Posix) is .None
+    assert c_driver_basename("", .Posix) is .None
+    assert c_driver_basename(".", .Posix) is .None
+    assert c_driver_basename("..", .Posix) is .None
+    assert c_driver_basename("C:\\LLVM\\bin\\CLANG++.EXE", .Windows) == .Some("CLANG++.EXE")
+    assert c_driver_basename("C:\\LLVM\\bin\\clang-cl.exe", .Windows) == .Some("clang-cl.exe")
+    assert c_driver_basename("C:\\LLVM\\bin\\", .Windows) is .None
+    assert c_driver_basename("", .Windows) is .None
+    assert c_driver_basename(".", .Windows) is .None
+    assert c_driver_basename("..", .Windows) is .None
+    assert c_driver_basename("C:\\.", .Windows) is .None
+    assert c_driver_basename("C:", .Windows) is .None
+    provide { std.os.Libc } {
+        let host_cc = blood.drive_core.cc_program()
+        if !blood.drive_core.link_cc_is_clang(host_cc) { return }
+        let .Some(real_clang_raw) = cc_resolve_path(host_cc) else {
+            assert false
+            return
+        }
+        let .Some(real_clang) = shim_test_canon(real_clang_raw) else {
+            assert false
+            return
+        }
+        let root = shim_test_temp_root()?
+        defer { std.os.remove_all(root) ?? () }
+        let cache_root = "$root/cache-root"
+        let tc_cache = "$cache_root/toolchain"
+        std.os.mkdir(cache_root, 0o700)?
+        std.os.mkdir(tc_cache, 0o700)?
+        let saved_cache = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_CACHE_DIR") }
+        defer { cc_test_restore_env("BLOOD_CACHE_DIR", saved_cache) }
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", cache_root)
+        assert emit_toolchain_cache_dir() == tc_cache
+        let alias_dir = "$root/aliases"
+        let saved_cfg_disabled = provide { std.sys.SystemEnv } { std.sys.Env.var("CLANG_NO_DEFAULT_CONFIG") }
+        defer { cc_test_restore_env("CLANG_NO_DEFAULT_CONFIG", saved_cfg_disabled) }
+        blood.drive_core.host_setenv("CLANG_NO_DEFAULT_CONFIG", "1")
+        std.os.mkdir_all(alias_dir)?
+        cc_test_symlink(alias_dir, "clang", real_clang)?
+        cc_test_symlink(alias_dir, "clang++", real_clang)?
+        cc_test_symlink(alias_dir, "clang++-git", real_clang)?
+        cc_test_symlink(alias_dir, "clang++.exe", real_clang)?
+        let alias_c = "$root/aliases/clang"
+        let alias_cxx = "$root/aliases/clang++"
+        let alias_cxx_git = "$root/aliases/clang++-git"
+        let alias_cxx_exe = "$root/aliases/clang++.exe"
+        let cc = probe_cc(alias_c, .Test)?
+        let cc_cxx = probe_cc(alias_cxx, .Test)?
+        assert cc_cxx.version == cc.version
+        let disk = blood.drive_core.system_disk()
+        let mode_src = "$root/mode.c"
+        let mode_body = "#ifdef __cplusplus\nextern \"C\" int mode_val(void) { return 2; }\n#else\nint mode_val(void) { return 1; }\n#endif\n"
+        cc_test_write_script(mode_src, mode_body, false)?
+        let objs_mode = "$root/objs-mode"
+        let plan_c = NativePlan.for_spec(NativeLinkSpec { c_sources: [mode_src.clone()] }, objs_mode, alias_c, cc, "", .Test)
+        let plan_cxx = NativePlan.for_spec(NativeLinkSpec { c_sources: [mode_src.clone()] }, objs_mode, alias_cxx, cc, "", .Test)
+        let plan_cgit = NativePlan.for_spec(NativeLinkSpec { c_sources: [mode_src.clone()] }, objs_mode, alias_cxx_git, cc, "", .Test)
+        let plan_cexe = NativePlan.for_spec(NativeLinkSpec { c_sources: [mode_src.clone()] }, objs_mode, alias_cxx_exe, cc, "", .Test)
+        let (jc, pc) = native_jobs_with_stats(plan_c, mut disk, true)?
+        let (jcxx, pcxx) = native_jobs_with_stats(plan_cxx, mut disk, true)?
+        let (jgit, pcgit) = native_jobs_with_stats(plan_cgit, mut disk, true)?
+        let (jexe, pcexe) = native_jobs_with_stats(plan_cexe, mut disk, true)?
+        assert pc == 1u64
+        assert pcxx == 1u64
+        assert pcgit == 1u64
+        assert pcexe == 1u64
+        assert !jc[0].key.eq(jcxx[0].key)
+        assert !jc[0].key.eq(jgit[0].key)
+        assert !jc[0].key.eq(jexe[0].key)
+        assert !jcxx[0].key.eq(jgit[0].key)
+        assert !jcxx[0].key.eq(jexe[0].key)
+        assert !jgit[0].key.eq(jexe[0].key)
+        assert jc[0].dep_cache != jcxx[0].dep_cache
+        assert jc[0].dep_cache != jgit[0].dep_cache
+        assert jc[0].dep_cache != jexe[0].dep_cache
+        assert jcxx[0].dep_cache != jgit[0].dep_cache
+        assert jcxx[0].dep_cache != jexe[0].dep_cache
+        assert jgit[0].dep_cache != jexe[0].dep_cache
+        assert jc[0].obj != jcxx[0].obj
+        assert jc[0].obj != jgit[0].obj
+        assert jc[0].obj != jexe[0].obj
+        assert jcxx[0].obj != jgit[0].obj
+        assert jcxx[0].obj != jexe[0].obj
+        assert jgit[0].obj != jexe[0].obj
+        let rc = emit_native_objs(plan_c, mut disk)?
+        assert rc.spawned == 1u64
+        let rcxx = emit_native_objs(plan_cxx, mut disk)?
+        assert rcxx.spawned == 1u64
+        let rcgit = emit_native_objs(plan_cgit, mut disk)?
+        assert rcgit.spawned == 1u64
+        let rcxx_warm = emit_native_objs(plan_cxx, mut disk)?
+        assert rcxx_warm.spawned == 0u64
+        let jc_obj = jc[0].obj.clone()
+        let jcxx_obj = jcxx[0].obj.clone()
+        let jgit_obj = jgit[0].obj.clone()
+        let obj_c = blood.drive_core.disk_read(mut disk, jc_obj)?
+        let obj_cxx = blood.drive_core.disk_read(mut disk, jcxx_obj)?
+        let obj_cxx_git = blood.drive_core.disk_read(mut disk, jgit_obj)?
+        assert !std.bytes.eq(obj_c.view_of(), obj_cxx.view_of())
+        assert !std.bytes.eq(obj_c.view_of(), obj_cxx_git.view_of())
+        let .Some(ch) = tool_content(tc_cache, real_clang, "clang") else {
+            assert false
+            return
+        }
+        assert c_driver_id_for(cc, alias_c, ch) == .Some("argv0:clang")
+        assert np_c_driver_id(plan_cxx, disk) == "cfg:disabled:argv0:clang++"
+        // A POSIX symlink basename containing `:cfg:disabled` must not collide with disabled mode.
+        let colon_alias = "$root/clang:cfg:disabled"
+        std.os.symlink(real_clang, colon_alias)?
+        let colon_plan = NativePlan { objs_dir: "$root/objs-colon", cc_path: colon_alias, cc: cc.clone() }
+        let disabled_c_id = np_c_driver_id(plan_c, disk)
+        blood.drive_core.host_unsetenv("CLANG_NO_DEFAULT_CONFIG")
+        let colon_id = c_driver_id_status(colon_plan, disk)
+        blood.drive_core.host_setenv("CLANG_NO_DEFAULT_CONFIG", "1")
+        assert colon_id.id != disabled_c_id
+        let hex = ch.hex()
+        let llvm_cc = CcIdentity { version: "libllvm-21\nblake3:1111", target: cc.target.clone(), flags: cc.flags.clone(), backend: .LibLlvm }
+        let ll_id_c = c_driver_id_for(llvm_cc, alias_c, ch)
+        let ll_id_cxx = c_driver_id_for(llvm_cc, alias_cxx, ch)
+        assert ll_id_c == .Some("$hex:argv0:clang")
+        assert ll_id_cxx == .Some("$hex:argv0:clang++")
+        assert ll_id_c != ll_id_cxx
+        let leg_dir = "$root/objs-legacy"
+        std.os.mkdir_all(leg_dir)?
+        let leg_src_path = jc[0].src.clone()
+        let leg_src_bytes = blood.drive_core.disk_read(mut disk, leg_src_path)?
+        let leg_memo = NativeProbeMemo.new()
+        let (leg_hdr, _) = np_headers_digest(mut disk, mut leg_memo, [leg_src_path.clone()], [], false, Set.new())?
+        let (cur_key, cur_dep) = shim_test_framed_native_ids(plan_c, leg_dir, leg_src_path, leg_src_bytes.view_of(), jc[0].flags, leg_hdr, "cfg:disabled:argv0:clang", "blood.native.obj.v6", "blood.native.dep.v7")
+        assert cur_key.eq(jc[0].key)
+        let (legacy_key, legacy_dep) = shim_test_framed_native_ids(plan_c, leg_dir, leg_src_path, leg_src_bytes.view_of(), jc[0].flags, leg_hdr, "", "blood.native.obj.v2", "blood.native.dep.v4")
+        let (legacy_v2_key, legacy_v4_dep) = shim_test_framed_native_ids(plan_c, leg_dir, leg_src_path, leg_src_bytes.view_of(), jc[0].flags, leg_hdr, "argv0:clang", "blood.native.obj.v2", "blood.native.dep.v4")
+        let legacy_obj = native_obj_path(leg_dir, legacy_key)
+        shim_test_write_bytes(legacy_obj, obj_cxx.view_of())?
+        assert native_write_obj_receipt(legacy_obj, legacy_key, obj_cxx.view_of())
+        let legacy_v2_obj = native_obj_path(leg_dir, legacy_v2_key)
+        shim_test_write_bytes(legacy_v2_obj, obj_cxx.view_of())?
+        assert native_write_obj_receipt(legacy_v2_obj, legacy_v2_key, obj_cxx.view_of())
+        let jcxx_receipt = shim_test_read_text(jcxx[0].dep_cache)?
+        cc_test_write_script(legacy_dep, jcxx_receipt, false)?
+        cc_test_write_script(legacy_v4_dep, jcxx_receipt, false)?
+        assert !legacy_key.eq(jc[0].key)
+        assert !legacy_v2_key.eq(jc[0].key)
+        let plan_leg = NativePlan.for_spec(NativeLinkSpec { c_sources: [mode_src.clone()] }, leg_dir, alias_c, cc, "", .Test)
+        let (jc_leg, pc_leg) = native_jobs_with_stats(plan_leg, mut disk, true)?
+        assert cur_dep == jc_leg[0].dep_cache
+        assert pc_leg == 1u64
+        assert legacy_dep != jc_leg[0].dep_cache
+        assert legacy_v4_dep != jc_leg[0].dep_cache
+        let r_leg = emit_native_objs(plan_leg, mut disk)?
+        assert r_leg.spawned == 1u64
+        assert r_leg.objects[0] != legacy_obj
+        assert r_leg.objects[0] != legacy_v2_obj
+        let leg_obj_path = r_leg.objects[0].clone()
+        let obj_leg = blood.drive_core.disk_read(mut disk, leg_obj_path)?
+        assert std.bytes.eq(obj_leg.view_of(), obj_c.view_of())
+        assert !std.bytes.eq(obj_leg.view_of(), obj_cxx.view_of())
+    }
+}

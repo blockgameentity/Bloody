@@ -1,0 +1,671 @@
+/// Paired ABBA `--against` duels, honest unpaired `--compare` judging (Decision #124), host
+/// load-average gating (M2), and `--warmup` / `--allow-exit` / `--no-checksum` helpers.
+/// Reuses `std.perf.stats` (bootstrap verdict, spread summary, pure ABBA schedule) and
+/// `std.perf.ratio_ci_95` directly with no duplicated statistical implementation.
+namespace blood.drive;
+
+/// Default discarded warmup iterations before timed measurement runs.
+pub const PROFILE_DEFAULT_WARMUP: u64 = 1u64
+/// Upper bound on `--runs` to prevent overflow or unbounded schedule allocation.
+pub const PROFILE_MAX_RUNS: u64 = 100_000u64
+/// Upper bound on `--warmup` to prevent overflow or unbounded schedule allocation.
+pub const PROFILE_MAX_WARMUP: u64 = 100_000u64
+/// Hint printed when `--compare` lands in `NOISE`.
+pub const PROFILE_NOISE_HINT: str = "pass --against ./old-bin for live ABBA pairing"
+
+/// Splits an `--against` command line into argv tokens without invoking a shell
+/// (supports `'...'`, `"..."`, and `\` escapes). Rejects embedded NUL bytes and empty `argv[0]`.
+pub fn profile_split_argv(raw: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_tok = false
+    let q: u8 = 0u8
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 0u8 { return .Err("NUL byte in --against command") }
+        if q == 0u8 {
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+                if in_tok {
+                    out.push((try (cur).to_str()).ok() ?? "")
+                    cur = std.bytes.Bytes.new()
+                    in_tok = false
+                }
+            } else if b == '\'' || b == '"' {
+                q = b
+                in_tok = true
+            } else if b == '\\' {
+                if i + 1u64 >= raw.len() {
+                    return .Err("trailing backslash in --against command")
+                }
+                i += 1u64
+                let esc = raw.byte(i)
+                if esc == 0u8 { return .Err("NUL byte in --against command") }
+                cur.push_byte(esc)
+                in_tok = true
+            } else {
+                cur.push_byte(b)
+                in_tok = true
+            }
+        } else if q == '\'' {
+            if b == '\'' { q = 0u8 } else { cur.push_byte(b) }
+        } else if b == '"' {
+            q = 0u8
+        } else if b == '\\' && i + 1u64 < raw.len() {
+            let nx = raw.byte(i + 1u64)
+            if nx == 0u8 { return .Err("NUL byte in --against command") }
+            if nx == '"' || nx == '\\' || nx == '$' || nx == '`' {
+                i += 1u64
+                cur.push_byte(nx)
+            } else {
+                cur.push_byte(b)
+            }
+        } else {
+            cur.push_byte(b)
+        }
+        i += 1u64
+    }
+    if q != 0u8 { return .Err("unterminated quote in --against command") }
+    if in_tok { out.push((try (cur).to_str()).ok() ?? "") }
+    if out.len() == 0u64 {
+        .Err("empty --against command")
+    } else if out[0] == "" {
+        .Err("empty executable in --against command")
+    } else {
+        .Ok(out)
+    }
+}
+
+/// Resolves rival arguments from `--against` tokens and trailing program arguments (`-- ARGS`).
+/// When `--against` names a bare executable with no inline arguments, forwards `args`; when
+/// `--against` already carries inline arguments, preserves them verbatim.
+fn prof_rival_args(rival_argv: Vec<str>, args: Vec<str>) -> Vec<str> {
+    if rival_argv.len() > 1 {
+        [rival_argv[i].clone() for i in 1..rival_argv.len()]
+    } else {
+        args.clone()
+    }
+}
+
+/// Parses a comma-separated `--allow-exit` list of exit codes (`0..=255`, deduplicated in order).
+pub fn profile_parse_allow_exit(raw: str) -> Result<Vec<u8>, str> {
+    let out: Vec<u8> = []
+    for part in raw.split(",") {
+        let t = part.trim()
+        if t == "" { return .Err("empty exit code in --allow-exit") }
+        let n = std.num.parse_u64(t) ?? 256u64
+        if n > 255u64 { return .Err("exit code must be 0..=255 in --allow-exit") }
+        let code = n.to_u8()
+        let seen = for prev in out { if prev == code { break true } } else { false }
+        if !seen { out.push(code) }
+    }
+    if out.len() == 0u64 {
+        .Err("empty --allow-exit list")
+    } else {
+        .Ok(out)
+    }
+}
+
+/// Whether exit code `code` is permitted (`allow_exit` empty means only `0`).
+pub fn profile_exit_allowed(code: u8, allow_exit: Vec<u8>) -> bool {
+    if allow_exit.len() == 0u64 { return code == 0u8 }
+    for allowed in allow_exit { if allowed == code { return true } }
+    false
+}
+
+priv fn prof_status_allowed(status: std.sys.Exit, allow_exit: Vec<u8>) -> bool {
+    match status {
+        std.sys.Exit.Code { code } => profile_exit_allowed(code, allow_exit)
+        _ => false
+    }
+}
+
+/// Rounds a programmatic duel request to an even pair count of at least [[PROFILE_DUEL_MIN_RUNS]];
+/// clamps `std.u64.MAX` to the largest even `u64` without overflowing. The CLI rejects an odd or
+/// short `--runs` instead of silently changing it.
+pub fn profile_duel_runs(runs_req: u64) -> u64 {
+    let n = if runs_req < PROFILE_DUEL_MIN_RUNS { PROFILE_DUEL_MIN_RUNS } else { runs_req }
+    if n == std.u64.MAX { return n - 1u64 }
+    if (n & 1u64) == 1u64 { n + 1u64 } else { n }
+}
+
+/// Evaluates the M2 quiet-host `loadavg` gate:
+/// - `busy` (`tuple.0`): `true` when `load1 > 0.5 * cpu_count` or when `load1` is non-finite/negative
+///   (fails closed to refuse wall-only claims).
+/// - `elevated` (`tuple.1`): `true` when `load1 > 0.5` or invalid (always logged in JSON).
+/// - `detail` (`tuple.2`): human-readable `load1/cpu_count` diagnostic.
+pub fn profile_load_gate(loadavg_1m: Option<f64>, cpu_count: Option<u32>) -> (bool, bool, str) {
+    match loadavg_1m {
+        .Some(l1) => {
+            if !std.f64.is_finite(l1) || l1 < 0.0 {
+                return (true, true, "invalid host loadavg")
+            }
+            let elevated = l1 > 0.5
+            let cpus: u32 = match cpu_count { .Some(c) if c > 0u32 => c, _ => 1u32 }
+            let limit = 0.5 * cpus.to_f64()
+            let busy = l1 > limit
+            let detail = if busy {
+                "host load ${prof_fmt_f64(l1, 2u8)}/${cpus} > 0.5x threshold (${prof_fmt_f64(limit, 2u8)})"
+            } else {
+                "load ${prof_fmt_f64(l1, 2u8)}/${cpus}"
+            }
+            (busy, elevated, detail)
+        }
+        .None => (false, false, "")
+    }
+}
+
+priv fn prof_sample_host_load() -> (Option<f64>, Option<u32>, bool) needs { std.os.Libc } {
+    let load1: Option<f64> = std.perf.host_loadavg_1m()
+    let raw_cpus: u64 = std.os.cpu_count()
+    let clamped: u64 = if raw_cpus == 0u64 { 1u64 } else if raw_cpus > std.u32.MAX.to_u64() { std.u32.MAX.to_u64() } else { raw_cpus }
+    let cpus: Option<u32> = .Some(clamped.to_u32())
+    let (_, elevated, _) = profile_load_gate(load1, cpus)
+    (load1, cpus, elevated)
+}
+
+/// Computes `(mad_pct, iqr_pct)` from raw wall samples via `std.perf.stats.summarize_spread_ns`,
+/// falling back to pre-recorded percentages when `samples` is empty.
+priv fn prof_spread_pct(samples: Vec<u64>, fallback_mad: Option<f64>, fallback_iqr: Option<f64>) -> (Option<f64>, Option<f64>) {
+    if samples.len() == 0u64 { return (fallback_mad, fallback_iqr) }
+    match std.perf.stats.summarize_spread_ns(samples.view_of()) {
+        .Some(sp) => (Option.Some(sp.relative_mad * 100.0), Option.Some(sp.relative_iqr * 100.0))
+        .None => (fallback_mad, fallback_iqr)
+    }
+}
+
+priv fn prof_inconclusive_label(r: std.perf.stats.InconclusiveReason) -> str {
+    match r {
+        std.perf.stats.InconclusiveReason.InsufficientSamples => "too few pairs"
+        std.perf.stats.InconclusiveReason.InvalidSamples => "invalid pairs"
+        std.perf.stats.InconclusiveReason.OverlappingCi => "CI overlaps 1.0"
+        std.perf.stats.InconclusiveReason.BelowThreshold => "below practical effect"
+        std.perf.stats.InconclusiveReason.Noisy => "noisy host"
+        std.perf.stats.InconclusiveReason.Bimodal => "bimodal pairs"
+    }
+}
+
+/// Formats `NOISE` as `NOISE / INCONCLUSIVE (<reason>)` for human-readable output.
+priv fn prof_render_verdict(verdict: str, reason: str) -> str {
+    if verdict == "NOISE" {
+        if reason == "" { "NOISE / INCONCLUSIVE" } else { "NOISE / INCONCLUSIVE ($reason)" }
+    } else if reason == "" {
+        verdict.clone()
+    } else {
+        "$verdict ($reason)"
+    }
+}
+
+priv fn prof_ratio_opt(rival: Option<u64>, blood: Option<u64>) -> Option<f64> {
+    match (rival, blood) {
+        (.Some(r), .Some(b)) if b > 0u64 => .Some(r.to_f64() / b.to_f64())
+        _ => .None
+    }
+}
+
+priv fn prof_bin_sizes_file(p: str) -> Option<ProfBinSizes> needs { std.os.Libc } {
+    match prof_read_file(p) {
+        .Some(b) => {
+            let v = b.view_of()
+            if prof_is_elf64(v) || prof_is_macho64(v) {
+                .Some(profile_binary_sizes(v))
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn prof_rival_sizes(cmd0: str) -> Option<ProfBinSizes> needs { std.os.Libc } {
+    let os = std.os.target_os()
+    if cmd0.contains("/") || (os == 2u8 && cmd0.contains("\\")) { return prof_bin_sizes_file(cmd0) }
+    let path_env = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    for dir in std.text.split(path_env, blood.drive_core.host_path_sep_for(os)) {
+        if dir == "" { continue }
+        if prof_bin_sizes_file("$dir/$cmd0") is .Some(value) { return .Some(value) }
+        if os == 2u8 && !std.text.eq_ignore_ascii_case(if cmd0.len() >= 4u64 { cmd0[(cmd0.len() - 4u64)..cmd0.len()] } else { "" }, ".exe") {
+            if prof_bin_sizes_file("$dir/$cmd0.exe") is .Some(value) { return .Some(value) }
+        }
+    }
+    .None
+}
+
+priv fn prof_duel_side(s: ProfileSummary, stripped_opt: Option<u64>, ck: Option<u64>) -> ProfileDuelSide {
+    ProfileDuelSide {
+        run_results: s.run_results.clone(),
+        wall_ns: s.wall_ns,
+        wall_ms: s.wall_ms,
+        rss_bytes: s.rss_bytes,
+        minor_faults: s.minor_faults,
+        stripped_bytes: stripped_opt,
+        checksum: ck,
+        insns: s.insns,
+        cycles: s.cycles,
+        ipc: s.ipc,
+        branch_misses: s.branch_misses,
+        l1d_misses: s.l1d_misses,
+        dtlb_misses: s.dtlb_misses,
+        fe_stall_pct: s.fe_stall_pct,
+        be_stall_pct: s.be_stall_pct,
+        stlf: s.stlf,
+        user_ns: s.user_ns,
+        sys_ns: s.sys_ns,
+        wall_samples: s.wall_samples.clone(),
+        mad_pct: s.mad_pct,
+        iqr_pct: s.iqr_pct,
+    }
+}
+
+/// Computes `rival / blood` ratios, ABBA pair win/loss counts, and a verdict from
+/// [[std.perf.stats.analyze]] plus the M2 `loadavg` gate for wall-only runs.
+pub fn profile_judge_duel_with(
+    rival_cmd: str,
+    b_walls: Vec<u64>,
+    r_walls: Vec<u64>,
+    blood: ProfileDuelSide,
+    rival: ProfileDuelSide,
+    allow_exit: Vec<u8>,
+    no_checksum: bool,
+    loadavg_1m: Option<f64>,
+    cpu_count: Option<u32>,
+    warmup: u64,
+) -> (ProfileDuel, u8) {
+    let pairs = if b_walls.len() < r_walls.len() { b_walls.len() } else { r_walls.len() }
+    let bw: u64 = 0u64
+    let rw: u64 = 0u64
+    let ti: u64 = 0u64
+    for i in 0..pairs {
+        if b_walls[i] < r_walls[i] { bw += 1u64 }
+        else if r_walls[i] < b_walls[i] { rw += 1u64 }
+        else { ti += 1u64 }
+    }
+    let failure: Option<ProfileFailure> = if pairs == 0u64 || blood.run_results.len() != pairs || rival.run_results.len() != pairs || b_walls.len() != r_walls.len() {
+        .Some(ProfileFailure { verdict: "FAILED_RUN", reason: "incomplete paired run results" })
+    } else if prof_run_failure_with(blood.run_results, blood.checksum, "Blood", allow_exit, no_checksum) is .Some(f) {
+        .Some(f.clone())
+    } else if !no_checksum && rival.checksum != rival.run_results[0].checksum {
+        .Some(ProfileFailure { verdict: "CHECKSUM_MISMATCH", reason: "rival checksum mismatch" })
+    } else if prof_run_failure_with(rival.run_results, blood.checksum, "rival", allow_exit, no_checksum) is .Some(f) {
+        .Some(f.clone())
+    } else {
+        for i in 0..pairs {
+            if blood.run_results[i].exit_code != rival.run_results[i].exit_code {
+                break .Some(ProfileFailure { verdict: "FAILED_RUN", reason: "rival run ${i + 1}: exit code differs from Blood" })
+            }
+        } else { .None }
+    }
+    let checksum_status = prof_checksum_status_with(failure, blood.checksum, no_checksum)
+    let ck_ok = checksum_status == "verified"
+    let wr = if blood.wall_ns > 0u64 { rival.wall_ns.to_f64() / blood.wall_ns.to_f64() } else { 1.0 }
+    let ir = prof_ratio_opt(rival.insns, blood.insns)
+    let cr = prof_ratio_opt(rival.cycles, blood.cycles)
+    let rr = prof_ratio_opt(rival.rss_bytes, blood.rss_bytes)
+    let sr = prof_ratio_opt(rival.stripped_bytes, blood.stripped_bytes)
+    let (load_busy, load_elevated, load_detail) = profile_load_gate(loadavg_1m, cpu_count)
+    let base = ProfileDuel {
+        rival_cmd: rival_cmd.clone(),
+        runs: pairs,
+        schedule: "ABBA",
+        verdict: "NOISE",
+        checksum_status,
+        checksum_ok: ck_ok,
+        blood_wins: bw,
+        rival_wins: rw,
+        ties: ti,
+        wall_ratio: wr,
+        insns_ratio: ir,
+        cycles_ratio: cr,
+        rss_ratio: rr,
+        size_ratio: sr,
+        blood: blood.clone(),
+        rival: rival.clone(),
+        warmup,
+        loadavg_1m,
+        cpu_count,
+        load_elevated,
+    }
+    if failure is .Some(f) {
+        return (ProfileDuel { verdict: f.verdict.clone(), reason: f.reason.clone(), ..base }, 3u8)
+    }
+    if !no_checksum && !ck_ok {
+        return (ProfileDuel { verdict: "NOISE", reason: "missing checksums", ..base }, 0u8)
+    }
+    let samples: Vec<std.perf.stats.Sample> = Vec.with_capacity<std.perf.stats.Sample>(pairs)
+    for i in 0..pairs {
+        samples.push(std.perf.stats.Sample { candidate_ns: b_walls[i], baseline_ns: r_walls[i] })
+    }
+    let cfg = std.perf.stats.VerdictConfig.default()
+    let judged = std.perf.stats.analyze(samples.view_of(), cfg)
+    let (ci_lo, ci_hi) = std.perf.stats.PerfVerdict.ci(judged)
+    let has_pmu = blood.insns is Option.Some && rival.insns is Option.Some
+    let effect_factor = 1.0 + cfg.min_effect_permille.to_f64() / 1000.0
+    let insns_higher: bool = match (blood.insns, rival.insns) {
+        (.Some(bi), .Some(ri)) if ri > 0u64 => bi.to_f64() > ri.to_f64() * effect_factor
+        _ => false
+    }
+    let insns_lower: bool = match (blood.insns, rival.insns) {
+        (.Some(bi), .Some(ri)) if bi > 0u64 => ri.to_f64() > bi.to_f64() * effect_factor
+        _ => false
+    }
+    let (verdict, reason): (str, str) = match judged {
+        std.perf.stats.PerfVerdict.Faster { .. } => {
+            if !has_pmu {
+                if load_busy { ("NOISE", "wall-only (no PMU insns); $load_detail") }
+                else { ("FASTER", "wall-only (no PMU insns)") }
+            } else if insns_higher {
+                if load_busy { ("NOISE", "insns rose; wall delta unverified ($load_detail)") }
+                else { ("MIXED", "wall faster but insns rose") }
+            } else if load_busy && !insns_lower {
+                ("NOISE", "wall-only delta (insns steady); $load_detail")
+            } else {
+                ("FASTER", "")
+            }
+        }
+        std.perf.stats.PerfVerdict.Slower { .. } => {
+            if !has_pmu {
+                if load_busy { ("NOISE", "wall-only (no PMU insns); $load_detail") }
+                else { ("SLOWER", "wall-only (no PMU insns)") }
+            } else if insns_lower {
+                if load_busy { ("NOISE", "insns fell; wall delta unverified ($load_detail)") }
+                else { ("MIXED", "wall slower but insns fell") }
+            } else if load_busy && !insns_higher {
+                ("NOISE", "wall-only delta (insns steady); $load_detail")
+            } else {
+                ("SLOWER", "")
+            }
+        }
+        std.perf.stats.PerfVerdict.Inconclusive { reason: r, .. } => {
+            let lbl = prof_inconclusive_label(r)
+            if !has_pmu { ("NOISE", "wall-only (no PMU insns); $lbl") } else { ("NOISE", lbl) }
+        }
+    }
+    (ProfileDuel { verdict, wall_ratio: std.perf.stats.PerfVerdict.ratio(judged), ci_lo, ci_hi, reason, ..base }, 0u8)
+}
+
+/// Runs a paired ABBA duel between `bin` and `rival_argv` using [[std.perf.stats.build_abba_schedule]].
+priv fn prof_run_duel(
+    bin: str,
+    args: Vec<str>,
+    rival_raw: str,
+    rival_argv: Vec<str>,
+    entry: str,
+    runs_req: u64,
+    warmup: u64,
+    bytes: u64,
+    sizes: ProfBinSizes,
+    rdir: str,
+    allow_exit: Vec<u8>,
+    no_checksum: bool,
+) -> (ProfileSummary, Option<u64>, ProfileDuel, u8) needs { std.os.Libc } fails { ProfRunError } {
+    let n = profile_duel_runs(runs_req)
+    let rbin = rival_argv[0].clone()
+    let rargs = prof_rival_args(rival_argv, args)
+    let warm_sched = std.perf.stats.build_abba_schedule(2u64, warmup)
+    for slot in warm_sched {
+        if slot.index == 0u64 {
+            let _ = prof_run_core_one(bin, args, prof_stdio_null(), [])?
+        } else {
+            let _ = prof_run_core_one(rbin, rargs, prof_stdio_null(), [])?
+        }
+    }
+    let bacc = prof_run_acc()
+    let racc = prof_run_acc()
+    let bio = ProfStdio { stdout_path: "$rdir/stdout.txt", stderr_path: "$rdir/stderr.txt" }
+    let rerr = "$rdir/rival_stderr.txt"
+    let rio = ProfStdio { stdout_path: "$rdir/rival_stdout.txt", stderr_path: rerr.clone() }
+    let rival_disallowed_err = ""
+    let rival_nonzero_err = ""
+    let timed_sched = std.perf.stats.build_abba_schedule(2u64, n)
+    for slot in timed_sched {
+        if slot.index == 0u64 {
+            prof_measure(mut bacc, bin, args, bio, [], entry, no_checksum)?
+        } else {
+            try { prof_measure(mut racc, rbin, rargs, rio, [], entry, no_checksum)? } catch {
+                ProfRunError.OutputTooLarge { limit, .. } => fail ProfRunError.OutputTooLarge { stream: ProfCaptureStream.RivalStdout, limit }
+                ProfRunError.Os { code } => fail ProfRunError.Os { code }
+            }
+            let last = racc.run_results[racc.run_results.len() - 1]
+            let nonzero = !(last.exit_code is .Some(0)) || last.signal is .Some
+            if nonzero && (rival_disallowed_err == "" || rival_nonzero_err == "") {
+                let disallowed = match last.exit_code {
+                    .Some(code) => last.signal is .Some || !profile_exit_allowed(code, allow_exit)
+                    .None => true
+                }
+                if (disallowed && rival_disallowed_err == "") || rival_nonzero_err == "" {
+                    let snip = prof_read_stderr_snippet(rerr)
+                    if snip != "" {
+                        if rival_nonzero_err == "" { rival_nonzero_err = snip.clone() }
+                        if disallowed && rival_disallowed_err == "" { rival_disallowed_err = snip }
+                    }
+                }
+            }
+        }
+    }
+    let (load1, cpus, _) = prof_sample_host_load()
+    let (bmem, baux) = prof_run_extra_banks(bin, args, allow_exit)
+    let (rmem, raux) = prof_run_extra_banks(rbin, rargs, allow_exit)
+    let bmeta = bacc.first
+    let rmeta = racc.first
+    let bwalls = bacc.walls.clone()
+    let rwalls = racc.walls.clone()
+    let bsum = prof_build_summary(n, warmup, bytes, sizes, bacc, bmem, baux, bmeta, load1, cpus)
+    let rsz_o = prof_rival_sizes(rbin)
+    let rsum = prof_build_summary(n, warmup, bytes, rsz_o ?? ProfBinSizes { binary_bytes: 0, text_bytes: 0, stripped_bytes: 0 }, racc, rmem, raux, rmeta, load1, cpus)
+    let bside = prof_duel_side(bsum.clone(), if sizes.stripped_bytes > 0u64 { Option.Some(sizes.stripped_bytes) } else { Option.None }, bmeta.checksum)
+    let rside = prof_duel_side(rsum, match rsz_o { .Some(s) => Option.Some(s.stripped_bytes), .None => Option.None }, rmeta.checksum)
+    let (duel0, dcode) = profile_judge_duel_with(rival_raw, bwalls, rwalls, bside, rside, allow_exit, no_checksum, load1, cpus, warmup)
+    let rival_err = if rival_disallowed_err != "" { rival_disallowed_err } else { rival_nonzero_err }
+    let duel = if duel0.verdict == "FAILED_RUN" && duel0.reason.starts_with("rival ") && rival_err != "" {
+        let reason = "${duel0.reason}; stderr: $rival_err"
+        ProfileDuel { reason, ..duel0 }
+    } else {
+        duel0
+    }
+    (bsum, bmeta.checksum, duel, dcode)
+}
+
+priv fn prof_spread_noise_detail(
+    base_mad: Option<f64>,
+    cur_mad: Option<f64>,
+    base_iqr: Option<f64>,
+    cur_iqr: Option<f64>,
+    mad_gate: f64,
+    iqr_gate: f64,
+) -> str {
+    let parts: Vec<str> = []
+    if cur_mad is .Some(m) && m > mad_gate { parts.push("cur MAD ${prof_fmt_f64(m, 1u8)}% > ${prof_fmt_f64(mad_gate, 0u8)}%") }
+    if base_mad is .Some(m) && m > mad_gate { parts.push("base MAD ${prof_fmt_f64(m, 1u8)}% > ${prof_fmt_f64(mad_gate, 0u8)}%") }
+    if cur_iqr is .Some(q) && q > iqr_gate { parts.push("cur IQR ${prof_fmt_f64(q, 1u8)}% > ${prof_fmt_f64(iqr_gate, 0u8)}%") }
+    if base_iqr is .Some(q) && q > iqr_gate { parts.push("base IQR ${prof_fmt_f64(q, 1u8)}% > ${prof_fmt_f64(iqr_gate, 0u8)}%") }
+    std.text.join(parts, ", ")
+}
+
+priv fn prof_has_zero_u64(xs: Vec<u64>) -> bool {
+    for x in xs { if x == 0u64 { return true } }
+    false
+}
+
+/// Honest unpaired `--compare` judge (Decision #124 & M2):
+/// - Exit `3` on invalid/incompatible receipts, failed runs, or checksum mismatch (unless the
+///   caller explicitly passed `no_checksum`).
+/// - Exit `2` on deterministic regressions: `buffer_copies`, `heap_allocs`, or `insns` (when PMU
+///   exists), including `MIXED` when `insns` regressed alongside clean `cycles`/wall improvement.
+/// - Wall time and cycles are advisory (`exit 0`) and gated on quiet spread and `loadavg`; wall
+///   claims require positive raw samples (`0` -> `NOISE`), `std.perf.ratio_ci_95` clearing the 2%
+///   practical-effect band, `std.perf.stats` MAD/IQR gates, and quiet `loadavg`.
+/// - Emits `FASTER`, `SLOWER`, `NOISE` (rendered `NOISE / INCONCLUSIVE (<reason>)`), or `MIXED`
+///   (only when `insns` and `cycles`/wall diverge), plus the precondition failure verdicts.
+pub fn profile_judge_compare_with(
+    base_tag: str,
+    base: ProfileReceipt,
+    cur: ProfileReceipt,
+    no_checksum: bool,
+) -> (ProfileCompare, u8) {
+    let failure = prof_compare_failure_with(base_tag, base, cur, no_checksum)
+    let checksum_status = prof_checksum_status_with(failure, base.checksum, no_checksum)
+    let ck_ok = checksum_status == "verified"
+    let d_ins = prof_pct_opt(cur.insns, base.insns)
+    let d_cyc = prof_pct_opt(cur.cycles, base.cycles)
+    let d_br = prof_pct_opt(cur.branch_misses, base.branch_misses)
+    let d_wall = prof_pct_opt(Option.Some(cur.wall_ns), Option.Some(base.wall_ns))
+    let d_wall_ms = (cur.wall_ns.to_f64() - base.wall_ns.to_f64()) / 1_000_000.0
+    let d_ipc: Option<f64> = match (cur.ipc, base.ipc) {
+        (.Some(a), .Some(b)) => .Some(a - b)
+        _ => .None
+    }
+    let d_sz = prof_diff_i64(cur.size_bytes, base.size_bytes)
+    let want_alloc_src: Option<str> = .Some(PROFILE_ALLOC_SOURCE_STATS_V1)
+    let alloc_comparable = base.alloc_source == want_alloc_src && cur.alloc_source == want_alloc_src
+    let d_alloc: Option<i64> = if alloc_comparable {
+        match (cur.heap_allocs, base.heap_allocs) {
+            (.Some(a), .Some(b)) => .Some(prof_diff_i64(a, b))
+            _ => .None
+        }
+    } else { .None }
+    let cfg = std.perf.stats.VerdictConfig.default()
+    let mad_gate = cfg.max_relative_mad * 100.0
+    let iqr_gate = cfg.max_relative_iqr * 100.0
+    let effect = cfg.min_effect_permille.to_f64() / 1000.0
+    let effect_pct = cfg.min_effect_permille.to_f64() / 10.0
+    let wall_has_zero = prof_has_zero_u64(base.wall_samples) || prof_has_zero_u64(cur.wall_samples)
+    let (base_mad, base_iqr): (Option<f64>, Option<f64>) = if wall_has_zero {
+        (Option.None, Option.None)
+    } else {
+        prof_spread_pct(base.wall_samples, base.mad_pct, base.iqr_pct)
+    }
+    let (cur_mad, cur_iqr): (Option<f64>, Option<f64>) = if wall_has_zero {
+        (Option.None, Option.None)
+    } else {
+        prof_spread_pct(cur.wall_samples, cur.mad_pct, cur.iqr_pct)
+    }
+    let spread_detail = prof_spread_noise_detail(base_mad, cur_mad, base_iqr, cur_iqr, mad_gate, iqr_gate)
+    let spread_noisy = spread_detail != ""
+    let (base_busy, _, base_ld) = profile_load_gate(base.loadavg_1m, base.cpu_count)
+    let (cur_busy, cur_elev, cur_ld) = profile_load_gate(cur.loadavg_1m, cur.cpu_count)
+    let load_busy = cur_busy || base_busy
+    let load_detail = if cur_busy && base_busy {
+        "baseline & current ${cur_ld} (baseline: ${base_ld})"
+    } else if base_busy {
+        "baseline ${base_ld}"
+    } else {
+        cur_ld
+    }
+    let wall_has_samples = cur.wall_samples.len() > 0u64 && base.wall_samples.len() > 0u64
+    let wall_enough = cur.wall_samples.len() >= cfg.min_samples && base.wall_samples.len() >= cfg.min_samples
+    let ci_opt: Option<std.perf.RatioCi> = if wall_has_samples && !wall_has_zero {
+        std.perf.ratio_ci_95(cur.wall_samples.view_of(), 1u64, base.wall_samples.view_of(), 1u64, 1.0)
+    } else {
+        .None
+    }
+    let (ci_lo, ci_hi): (Option<f64>, Option<f64>) = match ci_opt {
+        .Some(ci) => (Option.Some(ci.ci_lo), Option.Some(ci.ci_hi))
+        .None => (Option.None, Option.None)
+    }
+    // `ratio_ci_95` is oriented as `cur / base`, so `< 1.0` is faster and `> 1.0` is slower.
+    let wall_ci_faster = wall_enough && match ci_opt {
+        .Some(ci) => ci.ci_hi < 1.0 && ci.ci_hi <= 1.0 / (1.0 + effect)
+        .None => false
+    }
+    let wall_ci_slower = wall_enough && match ci_opt {
+        .Some(ci) => ci.ci_lo > 1.0 && ci.ci_lo >= 1.0 + effect
+        .None => false
+    }
+    let (verdict, note, code): (str, str, u8) = if failure is .Some(f) {
+        (f.verdict.clone(), f.reason.clone(), 3u8)
+    } else if !no_checksum && !ck_ok {
+        ("NOISE", "missing checksums", 0u8)
+    } else if alloc_comparable && prof_det_grew(cur.buffer_copies, base.buffer_copies, 0.5) {
+        ("SLOWER", "buffer_copies grew", 2u8)
+    } else if alloc_comparable && prof_det_grew(cur.heap_allocs, base.heap_allocs, 1.0) {
+        ("SLOWER", "heap_allocs grew", 2u8)
+    } else if d_ins is .Some(di) {
+        let cyc_faster = !wall_has_zero && !spread_noisy && !load_busy && d_cyc is .Some(dc) && dc <= -effect_pct
+        let cyc_slower = !wall_has_zero && !spread_noisy && !load_busy && d_cyc is .Some(dc) && dc > 3.0
+        let wall_faster = !spread_noisy && !load_busy && wall_ci_faster
+        let wall_slower = !spread_noisy && !load_busy && wall_ci_slower
+        if di > effect_pct {
+            if cyc_faster || wall_faster {
+                ("MIXED", "insns regressed while cycles/wall improved (advisory)", 2u8)
+            } else {
+                ("SLOWER", "insns regressed", 2u8)
+            }
+        } else if di <= -effect_pct {
+            if cyc_slower || wall_slower {
+                let why = if (d_ipc ?? 0.0) < 0.0 {
+                    "insns improved but cycles/wall rose (ipc drop; advisory)"
+                } else {
+                    "insns improved but cycles/wall rose (advisory)"
+                }
+                ("MIXED", why, 0u8)
+            } else {
+                ("FASTER", "insns improved", 0u8)
+            }
+        } else if d_alloc is .Some(da) && da < 0i64 && !cyc_slower {
+            ("FASTER", "heap_allocs reduced", 0u8)
+        } else if cyc_slower {
+            ("SLOWER", "cycles regressed (advisory; insns steady)", 0u8)
+        } else if cyc_faster && !wall_slower {
+            ("FASTER", "cycles improved (advisory)", 0u8)
+        } else if wall_has_zero {
+            ("NOISE", "invalid zero wall sample", 0u8)
+        } else if spread_noisy {
+            ("NOISE", "high wall spread ($spread_detail)", 0u8)
+        } else if load_busy {
+            ("NOISE", load_detail.clone(), 0u8)
+        } else if wall_ci_faster {
+            ("FASTER", "wall improved (95% CI clears 2%; advisory)", 0u8)
+        } else if wall_ci_slower {
+            ("SLOWER", "wall regressed (95% CI exceeds 2%; advisory)", 0u8)
+        } else {
+            ("NOISE", "within noise (no decisive win or regression)", 0u8)
+        }
+    } else if wall_has_zero {
+        ("NOISE", "wall-only (no PMU insns); invalid zero wall sample", 0u8)
+    } else if spread_noisy {
+        ("NOISE", "wall-only (no PMU insns); high spread ($spread_detail)", 0u8)
+    } else if load_busy {
+        ("NOISE", "wall-only (no PMU insns); $load_detail", 0u8)
+    } else if !wall_has_samples || ci_opt is .None {
+        ("NOISE", "wall-only (no PMU insns); no raw wall samples for CI", 0u8)
+    } else if !wall_enough {
+        ("NOISE", "wall-only (no PMU insns); too few wall samples (need >= ${cfg.min_samples})", 0u8)
+    } else if wall_ci_faster {
+        ("FASTER", "wall-only (no PMU insns); 95% CI clears 2%", 0u8)
+    } else if wall_ci_slower {
+        ("SLOWER", "wall-only (no PMU insns); 95% CI exceeds 2% (advisory)", 0u8)
+    } else {
+        ("NOISE", "wall-only (no PMU insns); 95% CI overlaps 1.0 or below 2% effect", 0u8)
+    }
+    let base_has_alloc = base.heap_allocs is Option.Some || base.heap_bytes is Option.Some || base.buffer_copies is Option.Some
+    let cur_has_alloc = cur.heap_allocs is Option.Some || cur.heap_bytes is Option.Some || cur.buffer_copies is Option.Some
+    let final_note = if failure is .None && !alloc_comparable && base_has_alloc && cur_has_alloc {
+        "$note; alloc counters skipped (incompatible provenance)"
+    } else { note.clone() }
+    let hint: Option<str> = if verdict == "NOISE" && note != "missing checksums" { .Some(PROFILE_NOISE_HINT) } else { .None }
+    (ProfileCompare {
+        base_tag: base_tag.clone(),
+        verdict,
+        note: final_note,
+        d_insns_pct: d_ins,
+        d_cycles_pct: d_cyc,
+        d_ipc,
+        d_branch_misses_pct: d_br,
+        d_wall_pct: d_wall,
+        d_wall_ms,
+        d_size_bytes: d_sz,
+        d_heap_allocs: d_alloc,
+        checksum_status,
+        checksum_ok: ck_ok,
+        ratio_ci_lo: ci_lo,
+        ratio_ci_hi: ci_hi,
+        base_mad_pct: base_mad,
+        cur_mad_pct: cur_mad,
+        base_iqr_pct: base_iqr,
+        cur_iqr_pct: cur_iqr,
+        loadavg_1m: cur.loadavg_1m,
+        cpu_count: cur.cpu_count,
+        load_elevated: cur_elev,
+        hint,
+    }, code)
+}

@@ -1,0 +1,2550 @@
+/// Blood's BLAKE3 implementation in `std.hash` is EARLY PRE-ALPHA and UNAUDITED.
+/// Do not use it in production. APIs will change.
+///
+/// std.hash: BLAKE3, byte-equal to the spec's reference implementation
+/// (github.com/BLAKE3-team/BLAKE3, `reference_impl/reference_impl.rs`). One function, `compress_core`,
+/// mixes a 64-byte block into a chaining value. A chunk is 1,024 bytes compressed block by block,
+/// and chunks are the leaves of a binary tree whose parents compress their two children's
+/// chaining values. Flags in the compression say what each call is, and the root's output can be
+/// any length.
+///
+/// `mix_rows` dispatches single-block rounds (shared by `mix_cv_x4`, `mix_block`, and `blake3_tag`)
+/// to `mix_rows_x4` (seven straight-line 4-row `simd<u32, 4>` rounds) on native targets and to
+/// `mix_rows_scalar` (`i32.rotr` without per-round lane-insert shuffle chains) on `wasm32`, while
+/// `derive_key_cv_short` calls `mix_rows_x4` directly so compile-time key derivation stays `TargetOs`-free.
+/// `compress_4chunks_x4_into` and `merge_gstack4_top` run 4 chunks or 4 parent merges in parallel
+/// on explicit `simd<u32, 4>` vectors with contiguous 16-byte `simd_load` + 4x4 canonical
+/// transposes and byte-shuffle 16/8-bit rotates; on `wasm32` (128-bit SIMD) this keeps the entire
+/// 4-wide leaf + parent pipeline up to 4 MB (`GSTACK4_BATCHES`) in `v128` registers so the 16-
+/// and 8-wide kernels prune away in wasm builds. On native targets, `compress_8chunks_into`,
+/// `compress_16chunks_into`, and `merge_gstack_top` run explicit 8-wide `simd<u32, 8>` kernels
+/// with 8x8 butterfly transposes, `std.simd.u32x8.rotate_right` for the 16-bit rotate, and a
+/// byte-shuffle 8-bit rotate, merging parents 16-wide in
+/// place up to 4 MB (`GSTACK_BATCHES`) without intermediate zero-initialized scratch. Both
+/// `compress_16chunks_into` and `merge_gstack_top` run the two-batch explicit `simd<u32, 8>`
+/// kernels directly on every target. One-shot
+/// `blake3`, `blake3_keyed`, `blake3_derive_key` and `blake3_derive_key_from_cv` skip the 1.9 KB
+/// streaming state for `<= 1 KB`
+/// inputs; unkeyed `blake3` also skips it for exact batch multiples up to 4 MB.
+namespace std.hash;
+
+/// Bytes in a block, the unit `compress_core` mixes.
+priv const BLOCK_LEN: u64 = 64;
+/// Blocks in a 1,024-byte chunk.
+priv const CHUNK_BLOCKS: u64 = 16;
+/// Bytes in a 1,024-byte chunk.
+priv const CHUNK_LEN: u64 = 1_024; // = CHUNK_BLOCKS * BLOCK_LEN
+/// Bytes in one BLAKE3 chunk (1,024), the unit for [[std.hash.blake3_chunk_cv]] and
+/// [[std.hash.blake3_subtree_cv]].
+pub const std.hash.BLAKE3_CHUNK_LEN: u64 = 1_024; // = CHUNK_LEN
+// The two batch stacks share one budget table each. The batch exponent is a literal, and the
+// two parent-stack depths (`GSTACK_DEPTH`, `GSTACK4_DEPTH`) are also written as literals (pinned
+// by test against `*_LOG2 + 1`, matching `CHUNK_LEN`) so they fold into `SigConstValue` for the
+// BIR prover.
+/// log2 of the 16-chunk batches one 16-wide parent stack holds (2^8 * 16 chunks = 4 MB).
+priv const GSTACK_LOG2: u64 = 8;
+/// The four chunk bits one 16-chunk batch adds to a subtree shift (log2 of 16).
+priv const GSTACK_BATCH_SHIFT: u64 = 4;
+priv const GSTACK_BATCHES: u64 = 1u64 << GSTACK_LOG2;
+priv const GSTACK_CHUNKS: u64 = GSTACK_BATCHES << GSTACK_BATCH_SHIFT;
+priv const GSTACK_SHIFT: u64 = GSTACK_LOG2 + GSTACK_BATCH_SHIFT;
+/// Parent-stack levels a full native stack uses (the `9` in `[[[u32; 16]; 8]; 9]`).
+priv const GSTACK_DEPTH: u64 = 9; // = GSTACK_LOG2 + 1
+/// The two chunk bits one 4-chunk batch adds to a subtree shift (log2 of 4).
+priv const GSTACK4_BATCH_SHIFT: u64 = 2;
+/// The wasm32 4-wide stack covers the same 4 MB tree, so its batch exponent follows the native
+/// budget instead of restating 4,096 chunks: 2^10 four-chunk batches.
+priv const GSTACK4_LOG2: u64 = GSTACK_LOG2 + GSTACK_BATCH_SHIFT - GSTACK4_BATCH_SHIFT;
+priv const GSTACK4_BATCHES: u64 = 1u64 << GSTACK4_LOG2;
+priv const GSTACK4_CHUNKS: u64 = GSTACK4_BATCHES << GSTACK4_BATCH_SHIFT;
+priv const GSTACK4_SHIFT: u64 = GSTACK4_LOG2 + GSTACK4_BATCH_SHIFT;
+/// Parent-stack levels a full wasm32 stack uses (the `11` in `[[simd<u32, 4>; 8]; 11]`).
+priv const GSTACK4_DEPTH: u64 = 11; // = GSTACK4_LOG2 + 1
+
+/// The domain flags, one bit each, that say what a compression is.
+priv const CHUNK_START: u32 = 1;
+priv const CHUNK_END: u32 = 2;
+priv const PARENT: u32 = 4;
+priv const ROOT: u32 = 8;
+priv const KEYED_HASH: u32 = 16;
+priv const DERIVE_KEY_CONTEXT: u32 = 32;
+priv const DERIVE_KEY_MATERIAL: u32 = 64;
+
+/// The initial chaining value, and the key of the plain hash: SHA-256's IV.
+priv const IV: [u32; 8] = [
+    0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
+];
+
+/// Four parallel BLAKE3 quarter-rounds across the four `simd<u32, 4>` state rows.
+/// Uses `u32x4.rotate_right` directly (no `target_os` check) so comptime `derive_key_cv_short` stays pure.
+@inline(always)
+@overflow(wrap)
+priv fn g4_mix(
+    mut a: simd<u32, 4>, mut b: simd<u32, 4>, mut c: simd<u32, 4>, mut d: simd<u32, 4>,
+    x: simd<u32, 4>, y: simd<u32, 4>,
+) {
+    a = (a + x) + b
+    d = std.simd.u32x4.rotate_right(d ^ a, 16u32)
+    c = c + d
+    b = std.simd.u32x4.rotate_right(b ^ c, 12u32)
+    a = (a + y) + b
+    d = std.simd.u32x4.rotate_right(d ^ a, 8u32)
+    c = c + d
+    b = std.simd.u32x4.rotate_right(b ^ c, 7u32)
+}
+
+@inline(always)
+priv fn rot_lanes_l1(v: simd<u32, 4>) -> simd<u32, 4> {
+    let a: [u32; 4] = std.simd.u32x4.to_array(v)
+    std.simd.u32x4.from_array([a[1], a[2], a[3], a[0]])
+}
+
+@inline(always)
+priv fn rot_lanes_l2(v: simd<u32, 4>) -> simd<u32, 4> {
+    let a: [u32; 4] = std.simd.u32x4.to_array(v)
+    std.simd.u32x4.from_array([a[2], a[3], a[0], a[1]])
+}
+
+@inline(always)
+priv fn rot_lanes_l3(v: simd<u32, 4>) -> simd<u32, 4> {
+    let a: [u32; 4] = std.simd.u32x4.to_array(v)
+    std.simd.u32x4.from_array([a[3], a[0], a[1], a[2]])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_round(
+    mut r0: simd<u32, 4>, mut r1: simd<u32, 4>, mut r2: simd<u32, 4>, mut r3: simd<u32, 4>,
+    m0: u32, m1: u32, m2: u32, m3: u32, m4: u32, m5: u32, m6: u32, m7: u32,
+    m8: u32, m9: u32, m10: u32, m11: u32, m12: u32, m13: u32, m14: u32, m15: u32,
+) {
+    g4_mix(mut r0, mut r1, mut r2, mut r3,
+        std.simd.u32x4.from_array([m0, m2, m4, m6]),
+        std.simd.u32x4.from_array([m1, m3, m5, m7]))
+    r1 = rot_lanes_l1(r1); r2 = rot_lanes_l2(r2); r3 = rot_lanes_l3(r3)
+    g4_mix(mut r0, mut r1, mut r2, mut r3,
+        std.simd.u32x4.from_array([m8, m10, m12, m14]),
+        std.simd.u32x4.from_array([m9, m11, m13, m15]))
+    r1 = rot_lanes_l3(r1); r2 = rot_lanes_l2(r2); r3 = rot_lanes_l1(r3)
+}
+
+priv const INITIAL_0: u32 = IV[0]
+priv const INITIAL_1: u32 = IV[1]
+priv const INITIAL_2: u32 = IV[2]
+priv const INITIAL_3: u32 = IV[3]
+
+/// One scalar BLAKE3 quarter-round. Computes `(a + x) + b` and `(a + y) + b` so message addition
+/// overlaps with `b`'s previous rotate off the critical dependency path.
+@inline(always)
+@overflow(wrap)
+priv fn g_scalar(mut a: u32, mut b: u32, mut c: u32, mut d: u32, x: u32, y: u32) {
+    a = (a + x) + b
+    d = (d ^ a).rotate_right(16u32)
+    c = c + d
+    b = (b ^ c).rotate_right(12u32)
+    a = (a + y) + b
+    d = (d ^ a).rotate_right(8u32)
+    c = c + d
+    b = (b ^ c).rotate_right(7u32)
+}
+
+/// One scalar BLAKE3 round (4 columns + 4 diagonals) over the 16 state words.
+@inline(always)
+@overflow(wrap)
+priv fn round_scalar(
+    mut v0: u32, mut v1: u32, mut v2: u32, mut v3: u32,
+    mut v4: u32, mut v5: u32, mut v6: u32, mut v7: u32,
+    mut v8: u32, mut v9: u32, mut v10: u32, mut v11: u32,
+    mut v12: u32, mut v13: u32, mut v14: u32, mut v15: u32,
+    m0: u32, m1: u32, m2: u32, m3: u32, m4: u32, m5: u32, m6: u32, m7: u32,
+    m8: u32, m9: u32, m10: u32, m11: u32, m12: u32, m13: u32, m14: u32, m15: u32,
+) {
+    g_scalar(mut v0, mut v4, mut v8, mut v12, m0, m1)
+    g_scalar(mut v1, mut v5, mut v9, mut v13, m2, m3)
+    g_scalar(mut v2, mut v6, mut v10, mut v14, m4, m5)
+    g_scalar(mut v3, mut v7, mut v11, mut v15, m6, m7)
+    g_scalar(mut v0, mut v5, mut v10, mut v15, m8, m9)
+    g_scalar(mut v1, mut v6, mut v11, mut v12, m10, m11)
+    g_scalar(mut v2, mut v7, mut v8, mut v13, m12, m13)
+    g_scalar(mut v3, mut v4, mut v9, mut v14, m14, m15)
+}
+
+/// Scalar single-block BLAKE3 rounds for `wasm32`, where WebAssembly `i32.rotr` avoids the
+/// per-half-round scalar-to-SIMD lane insertions and `i8x16.shuffle` chains of [[mix_rows_x4]].
+@overflow(wrap)
+priv fn mix_rows_scalar(
+    cv0: simd<u32, 4>, cv1: simd<u32, 4>,
+    mv0: simd<u32, 4>, mv1: simd<u32, 4>, mv2: simd<u32, 4>, mv3: simd<u32, 4>,
+    c_lo: u32, c_hi: u32, block_len: u32, flags: u32,
+) -> [simd<u32, 4>; 4] {
+    let m0: [u32; 4] = std.simd.u32x4.to_array(mv0)
+    let m1: [u32; 4] = std.simd.u32x4.to_array(mv1)
+    let m2: [u32; 4] = std.simd.u32x4.to_array(mv2)
+    let m3: [u32; 4] = std.simd.u32x4.to_array(mv3)
+    let a: [u32; 4] = std.simd.u32x4.to_array(cv0)
+    let b: [u32; 4] = std.simd.u32x4.to_array(cv1)
+    let v0: u32 = a[0]; let v1: u32 = a[1]; let v2: u32 = a[2]; let v3: u32 = a[3]
+    let v4: u32 = b[0]; let v5: u32 = b[1]; let v6: u32 = b[2]; let v7: u32 = b[3]
+    let v8: u32 = INITIAL_0; let v9: u32 = INITIAL_1; let v10: u32 = INITIAL_2; let v11: u32 = INITIAL_3
+    let v12: u32 = c_lo; let v13: u32 = c_hi; let v14: u32 = block_len; let v15: u32 = flags
+    round_scalar(mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7, mut v8, mut v9, mut v10, mut v11, mut v12, mut v13, mut v14, mut v15,
+        m0[0], m0[1], m0[2], m0[3], m1[0], m1[1], m1[2], m1[3], m2[0], m2[1], m2[2], m2[3], m3[0], m3[1], m3[2], m3[3])
+    round_scalar(mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7, mut v8, mut v9, mut v10, mut v11, mut v12, mut v13, mut v14, mut v15,
+        m0[2], m1[2], m0[3], m2[2], m1[3], m0[0], m1[0], m3[1], m0[1], m2[3], m3[0], m1[1], m2[1], m3[2], m3[3], m2[0])
+    round_scalar(mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7, mut v8, mut v9, mut v10, mut v11, mut v12, mut v13, mut v14, mut v15,
+        m0[3], m1[0], m2[2], m3[0], m3[1], m0[2], m1[3], m3[2], m1[2], m1[1], m2[1], m0[0], m2[3], m3[3], m2[0], m0[1])
+    round_scalar(mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7, mut v8, mut v9, mut v10, mut v11, mut v12, mut v13, mut v14, mut v15,
+        m2[2], m1[3], m3[0], m2[1], m3[2], m0[3], m3[1], m3[3], m1[0], m0[0], m2[3], m0[2], m1[1], m2[0], m0[1], m1[2])
+    round_scalar(mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7, mut v8, mut v9, mut v10, mut v11, mut v12, mut v13, mut v14, mut v15,
+        m3[0], m3[1], m2[1], m2[3], m3[3], m2[2], m3[2], m2[0], m1[3], m0[2], m1[1], m0[3], m0[0], m0[1], m1[2], m1[0])
+    round_scalar(mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7, mut v8, mut v9, mut v10, mut v11, mut v12, mut v13, mut v14, mut v15,
+        m2[1], m3[2], m2[3], m1[1], m2[0], m3[0], m3[3], m0[1], m3[1], m0[3], m0[0], m2[2], m0[2], m1[2], m1[0], m1[3])
+    round_scalar(mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7, mut v8, mut v9, mut v10, mut v11, mut v12, mut v13, mut v14, mut v15,
+        m2[3], m3[3], m1[1], m0[0], m0[1], m2[1], m2[0], m1[2], m3[2], m2[2], m0[2], m3[0], m0[3], m1[0], m1[3], m3[1]);
+    [std.simd.u32x4.from_array([v0, v1, v2, v3]), std.simd.u32x4.from_array([v4, v5, v6, v7]),
+     std.simd.u32x4.from_array([v8, v9, v10, v11]), std.simd.u32x4.from_array([v12, v13, v14, v15])]
+}
+
+/// Seven straight-line 4-row `simd<u32, 4>` BLAKE3 rounds (target-independent; kept `TargetOs`-free
+/// for compile-time [[derive_key_cv_short]]).
+/// Wrapping addition is defined by BLAKE3 modular 32-bit arithmetic.
+@inline(always)
+@overflow(wrap)
+priv fn mix_rows_x4(
+    cv0: simd<u32, 4>, cv1: simd<u32, 4>,
+    mv0: simd<u32, 4>, mv1: simd<u32, 4>, mv2: simd<u32, 4>, mv3: simd<u32, 4>,
+    c_lo: u32, c_hi: u32, block_len: u32, flags: u32,
+) -> [simd<u32, 4>; 4] {
+    let m0: [u32; 4] = std.simd.u32x4.to_array(mv0)
+    let m1: [u32; 4] = std.simd.u32x4.to_array(mv1)
+    let m2: [u32; 4] = std.simd.u32x4.to_array(mv2)
+    let m3: [u32; 4] = std.simd.u32x4.to_array(mv3)
+    let r0: simd<u32, 4> = cv0
+    let r1: simd<u32, 4> = cv1
+    let r2: simd<u32, 4> = std.simd.u32x4.from_array([INITIAL_0, INITIAL_1, INITIAL_2, INITIAL_3])
+    let r3: simd<u32, 4> = std.simd.u32x4.from_array([c_lo, c_hi, block_len, flags])
+    mix_round(mut r0, mut r1, mut r2, mut r3, m0[0], m0[1], m0[2], m0[3], m1[0], m1[1], m1[2], m1[3], m2[0], m2[1], m2[2], m2[3], m3[0], m3[1], m3[2], m3[3])
+    mix_round(mut r0, mut r1, mut r2, mut r3, m0[2], m1[2], m0[3], m2[2], m1[3], m0[0], m1[0], m3[1], m0[1], m2[3], m3[0], m1[1], m2[1], m3[2], m3[3], m2[0])
+    mix_round(mut r0, mut r1, mut r2, mut r3, m0[3], m1[0], m2[2], m3[0], m3[1], m0[2], m1[3], m3[2], m1[2], m1[1], m2[1], m0[0], m2[3], m3[3], m2[0], m0[1])
+    mix_round(mut r0, mut r1, mut r2, mut r3, m2[2], m1[3], m3[0], m2[1], m3[2], m0[3], m3[1], m3[3], m1[0], m0[0], m2[3], m0[2], m1[1], m2[0], m0[1], m1[2])
+    mix_round(mut r0, mut r1, mut r2, mut r3, m3[0], m3[1], m2[1], m2[3], m3[3], m2[2], m3[2], m2[0], m1[3], m0[2], m1[1], m0[3], m0[0], m0[1], m1[2], m1[0])
+    mix_round(mut r0, mut r1, mut r2, mut r3, m2[1], m3[2], m2[3], m1[1], m2[0], m3[0], m3[3], m0[1], m3[1], m0[3], m0[0], m2[2], m0[2], m1[2], m1[0], m1[3])
+    mix_round(mut r0, mut r1, mut r2, mut r3, m2[3], m3[3], m1[1], m0[0], m0[1], m2[1], m2[0], m1[2], m3[2], m2[2], m0[2], m3[0], m0[3], m1[0], m1[3], m3[1]);
+    [r0, r1, r2, r3]
+}
+
+/// Seven straight-line single-block BLAKE3 rounds, dispatching to [[mix_rows_scalar]] on `wasm32`
+/// and [[mix_rows_x4]] on native targets (folded at BIR time by `prune_target_blocks`).
+@inline(always)
+@overflow(wrap)
+priv fn mix_rows(
+    cv0: simd<u32, 4>, cv1: simd<u32, 4>,
+    mv0: simd<u32, 4>, mv1: simd<u32, 4>, mv2: simd<u32, 4>, mv3: simd<u32, 4>,
+    c_lo: u32, c_hi: u32, block_len: u32, flags: u32,
+) -> [simd<u32, 4>; 4] {
+    if std.os.target_os() == 3u8 {
+        return mix_rows_scalar(cv0, cv1, mv0, mv1, mv2, mv3, c_lo, c_hi, block_len, flags)
+    }
+    mix_rows_x4(cv0, cv1, mv0, mv1, mv2, mv3, c_lo, c_hi, block_len, flags)
+}
+
+/// Seven straight-line 4-row `simd<u32, 4>` BLAKE3 rounds returning the 8-word chaining value.
+@inline(always)
+@overflow(wrap)
+priv fn mix_cv_x4(
+    cv0: simd<u32, 4>, cv1: simd<u32, 4>,
+    mv0: simd<u32, 4>, mv1: simd<u32, 4>, mv2: simd<u32, 4>, mv3: simd<u32, 4>,
+    c_lo: u32, c_hi: u32, block_len: u32, flags: u32,
+) -> [simd<u32, 4>; 2] {
+    let r: [simd<u32, 4>; 4] = mix_rows(cv0, cv1, mv0, mv1, mv2, mv3, c_lo, c_hi, block_len, flags);
+    [r[0] ^ r[2], r[1] ^ r[3]]
+}
+
+@inline(always)
+priv fn cv_x4_to_words(cv: [simd<u32, 4>; 2]) -> [u32; 8] {
+    let o0: [u32; 4] = std.simd.u32x4.to_array(cv[0])
+    let o1: [u32; 4] = std.simd.u32x4.to_array(cv[1]);
+    [o0[0], o0[1], o0[2], o0[3], o1[0], o1[1], o1[2], o1[3]]
+}
+
+/// Seven straight-line 4-row `simd<u32, 4>` BLAKE3 rounds over one 64-byte block.
+@overflow(wrap)
+priv fn mix_block(cv: [u32; 8], m: [u32; 16], c_lo: u32, c_hi: u32, block_len: u32, flags: u32) -> [u32; 16] {
+    let cv0: simd<u32, 4> = std.simd.u32x4.load_slice(cv, 0)
+    let cv1: simd<u32, 4> = std.simd.u32x4.load_slice(cv, 4)
+    let r: [simd<u32, 4>; 4] = mix_rows(
+        cv0, cv1,
+        std.simd.u32x4.load_slice(m, 0), std.simd.u32x4.load_slice(m, 4),
+        std.simd.u32x4.load_slice(m, 8), std.simd.u32x4.load_slice(m, 12),
+        c_lo, c_hi, block_len, flags)
+    let o0: [u32; 4] = std.simd.u32x4.to_array(r[0] ^ r[2])
+    let o1: [u32; 4] = std.simd.u32x4.to_array(r[1] ^ r[3])
+    let o2: [u32; 4] = std.simd.u32x4.to_array(r[2] ^ cv0)
+    let o3: [u32; 4] = std.simd.u32x4.to_array(r[3] ^ cv1);
+    [
+        o0[0], o0[1], o0[2], o0[3], o1[0], o1[1], o1[2], o1[3],
+        o2[0], o2[1], o2[2], o2[3], o3[0], o3[1], o3[2], o3[3],
+    ]
+}
+
+/// Byte-aligned 16-bit lane rotate right on `simd<u32, 4>` via an explicit constant byte
+/// permutation (`shufflevector`): lowers to `vpshufb` on AVX2, `pshuflw`/`pshufhw` on SSE2/SSSE3,
+/// and `i8x16.shuffle` on wasm32 SIMD without invoking `simd_swizzle` (whose `SimdIsa.Generic`
+/// fallback is a 16-way lane sweep).
+@inline(always)
+priv fn rot16_x4(v: simd<u32, 4>) -> simd<u32, 4> {
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.u32x4.store(v, mut tmp, 0u64)
+    let b: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load(tmp, 0u64))
+    let r: simd<u8, 16> = std.simd.u8x16.from_array([
+        b[2], b[3], b[0], b[1], b[6], b[7], b[4], b[5],
+        b[10], b[11], b[8], b[9], b[14], b[15], b[12], b[13],
+    ])
+    std.simd.u8x16.store(r, mut tmp, 0u64)
+    std.simd.u32x4.load(tmp, 0u64)
+}
+
+/// Byte-aligned 8-bit lane rotate right on `simd<u32, 4>` via an explicit constant byte
+/// permutation (`shufflevector`): lowers to `vpshufb`/`pshufb` on AVX2/SSSE3, shift-or on SSE2,
+/// and `i8x16.shuffle` on wasm32 SIMD without invoking `simd_swizzle`.
+@inline(always)
+priv fn rot8_x4(v: simd<u32, 4>) -> simd<u32, 4> {
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.u32x4.store(v, mut tmp, 0u64)
+    let b: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load(tmp, 0u64))
+    let r: simd<u8, 16> = std.simd.u8x16.from_array([
+        b[1], b[2], b[3], b[0], b[5], b[6], b[7], b[4],
+        b[9], b[10], b[11], b[8], b[13], b[14], b[15], b[12],
+    ])
+    std.simd.u8x16.store(r, mut tmp, 0u64)
+    std.simd.u32x4.load(tmp, 0u64)
+}
+
+/// Interleaves 64-bit halves of `(a, b)` into canonical `zip1.2d` (`0..7,16..23`) and
+/// `zip2.2d` (`8..15,24..31`) Wasm shuffles via `u8x16.alignr` (folds to 2 `i8x16.shuffle`).
+@inline
+priv fn zip64_pair_in(a: simd<u32, 4>, b: simd<u32, 4>, mut dst: [u8]) -> [simd<u32, 4>; 2]
+    requires dst.len >= 32 {
+    std.simd.u32x4.store(a, mut dst, 0)
+    std.simd.u32x4.store(b, mut dst, 16)
+    let ba: simd<u8, 16> = std.simd.u8x16.load(dst, 0)
+    let bb: simd<u8, 16> = std.simd.u8x16.load(dst, 16)
+    let a_swap: simd<u8, 16> = std.simd.u8x16.alignr(ba, ba, 8u32)
+    let b_swap: simd<u8, 16> = std.simd.u8x16.alignr(bb, bb, 8u32)
+    let lo: simd<u8, 16> = std.simd.u8x16.alignr(a_swap, bb, 8u32)
+    let hi: simd<u8, 16> = std.simd.u8x16.alignr(ba, b_swap, 8u32)
+    std.simd.u8x16.store(lo, mut dst, 0)
+    std.simd.u8x16.store(hi, mut dst, 16);
+    [std.simd.u32x4.load(dst, 0), std.simd.u32x4.load(dst, 16)]
+}
+
+@inline
+priv fn zip64_pair(a: simd<u32, 4>, b: simd<u32, 4>) -> [simd<u32, 4>; 2] {
+    let buf: [u8; 32] = [0u8; 32]
+    zip64_pair_in(a, b, mut buf)
+}
+
+/// 4x4 matrix transpose of four `simd<u32, 4>` vectors in 8 canonical `i8x16.shuffle`s:
+/// 4x `zip1.4s`/`zip2.4s` followed by 4x `zip1.2d`/`zip2.2d`.
+@inline
+priv fn transpose_u32x4(
+    r0: simd<u32, 4>, r1: simd<u32, 4>, r2: simd<u32, 4>, r3: simd<u32, 4>,
+) -> [simd<u32, 4>; 4] {
+    let a0: [u32; 4] = std.simd.u32x4.to_array(r0)
+    let a1: [u32; 4] = std.simd.u32x4.to_array(r1)
+    let a2: [u32; 4] = std.simd.u32x4.to_array(r2)
+    let a3: [u32; 4] = std.simd.u32x4.to_array(r3)
+    let t0: simd<u32, 4> = std.simd.u32x4.from_array([a0[0], a1[0], a0[1], a1[1]])
+    let t1: simd<u32, 4> = std.simd.u32x4.from_array([a0[2], a1[2], a0[3], a1[3]])
+    let t2: simd<u32, 4> = std.simd.u32x4.from_array([a2[0], a3[0], a2[1], a3[1]])
+    let t3: simd<u32, 4> = std.simd.u32x4.from_array([a2[2], a3[2], a2[3], a3[3]])
+    let z0: [simd<u32, 4>; 2] = zip64_pair(t0, t2)
+    let z1: [simd<u32, 4>; 2] = zip64_pair(t1, t3);
+    [z0[0], z0[1], z1[0], z1[1]]
+}
+
+/// One 4-wide SIMD BLAKE3 quarter-round. Computes `(a + x) + b` and `(a + y) + b` so the
+/// message addition overlaps with `b`'s previous rotate off the critical dependency path.
+@inline(always)
+@overflow(wrap)
+priv fn g4(
+    mut a: simd<u32, 4>, mut b: simd<u32, 4>, mut c: simd<u32, 4>, mut d: simd<u32, 4>,
+    x: simd<u32, 4>, y: simd<u32, 4>,
+) {
+    a = (a + x) + b
+    d = rot16_x4(d ^ a)
+    c = c + d
+    let bc1: simd<u32, 4> = b ^ c
+    b = (bc1 >> std.simd.u32x4.splat(12u32)) | (bc1 << std.simd.u32x4.splat(20u32))
+    a = (a + y) + b
+    d = rot8_x4(d ^ a)
+    c = c + d
+    let bc2: simd<u32, 4> = b ^ c
+    b = (bc2 >> std.simd.u32x4.splat(7u32)) | (bc2 << std.simd.u32x4.splat(25u32))
+}
+
+/// One full 4-wide `simd<u32, 4>` BLAKE3 round (4 columns + 4 diagonals).
+@inline(always)
+@overflow(wrap)
+priv fn round_x4(
+    mut v0: simd<u32, 4>, mut v1: simd<u32, 4>, mut v2: simd<u32, 4>, mut v3: simd<u32, 4>,
+    mut v4: simd<u32, 4>, mut v5: simd<u32, 4>, mut v6: simd<u32, 4>, mut v7: simd<u32, 4>,
+    mut v8: simd<u32, 4>, mut v9: simd<u32, 4>, mut v10: simd<u32, 4>, mut v11: simd<u32, 4>,
+    mut v12: simd<u32, 4>, mut v13: simd<u32, 4>, mut v14: simd<u32, 4>, mut v15: simd<u32, 4>,
+    m0: simd<u32, 4>, m1: simd<u32, 4>, m2: simd<u32, 4>, m3: simd<u32, 4>,
+    m4: simd<u32, 4>, m5: simd<u32, 4>, m6: simd<u32, 4>, m7: simd<u32, 4>,
+    m8: simd<u32, 4>, m9: simd<u32, 4>, m10: simd<u32, 4>, m11: simd<u32, 4>,
+    m12: simd<u32, 4>, m13: simd<u32, 4>, m14: simd<u32, 4>, m15: simd<u32, 4>,
+) {
+    g4(mut v0, mut v4, mut v8, mut v12, m0, m1)
+    g4(mut v1, mut v5, mut v9, mut v13, m2, m3)
+    g4(mut v2, mut v6, mut v10, mut v14, m4, m5)
+    g4(mut v3, mut v7, mut v11, mut v15, m6, m7)
+    g4(mut v0, mut v5, mut v10, mut v15, m8, m9)
+    g4(mut v1, mut v6, mut v11, mut v12, m10, m11)
+    g4(mut v2, mut v7, mut v8, mut v13, m12, m13)
+    g4(mut v3, mut v4, mut v9, mut v14, m14, m15)
+}
+
+/// Seven straight-line 4-wide `simd<u32, 4>` BLAKE3 rounds returning the 8 updated CV vectors.
+@inline(always)
+@overflow(wrap)
+priv fn mix_block_x4(
+    cv: [simd<u32, 4>; 8], m: [simd<u32, 4>; 16],
+    c_lo: simd<u32, 4>, c_hi: simd<u32, 4>, bf: simd<u32, 4>,
+) -> [simd<u32, 4>; 8] {
+    let v0: simd<u32, 4> = cv[0]; let v1: simd<u32, 4> = cv[1]
+    let v2: simd<u32, 4> = cv[2]; let v3: simd<u32, 4> = cv[3]
+    let v4: simd<u32, 4> = cv[4]; let v5: simd<u32, 4> = cv[5]
+    let v6: simd<u32, 4> = cv[6]; let v7: simd<u32, 4> = cv[7]
+    let v8: simd<u32, 4> = std.simd.u32x4.splat(0x6a09_e667u32)
+    let v9: simd<u32, 4> = std.simd.u32x4.splat(0xbb67_ae85u32)
+    let v10: simd<u32, 4> = std.simd.u32x4.splat(0x3c6e_f372u32)
+    let v11: simd<u32, 4> = std.simd.u32x4.splat(0xa54f_f53au32)
+    let v12: simd<u32, 4> = c_lo
+    let v13: simd<u32, 4> = c_hi
+    let v14: simd<u32, 4> = std.simd.u32x4.splat(64u32)
+    let v15: simd<u32, 4> = bf
+    round_x4(mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7, mut v8, mut v9, mut v10, mut v11, mut v12, mut v13, mut v14, mut v15, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15])
+    round_x4(mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7, mut v8, mut v9, mut v10, mut v11, mut v12, mut v13, mut v14, mut v15, m[2], m[6], m[3], m[10], m[7], m[0], m[4], m[13], m[1], m[11], m[12], m[5], m[9], m[14], m[15], m[8])
+    round_x4(mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7, mut v8, mut v9, mut v10, mut v11, mut v12, mut v13, mut v14, mut v15, m[3], m[4], m[10], m[12], m[13], m[2], m[7], m[14], m[6], m[5], m[9], m[0], m[11], m[15], m[8], m[1])
+    round_x4(mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7, mut v8, mut v9, mut v10, mut v11, mut v12, mut v13, mut v14, mut v15, m[10], m[7], m[12], m[9], m[14], m[3], m[13], m[15], m[4], m[0], m[11], m[2], m[5], m[8], m[1], m[6])
+    round_x4(mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7, mut v8, mut v9, mut v10, mut v11, mut v12, mut v13, mut v14, mut v15, m[12], m[13], m[9], m[11], m[15], m[10], m[14], m[8], m[7], m[2], m[5], m[3], m[0], m[1], m[6], m[4])
+    round_x4(mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7, mut v8, mut v9, mut v10, mut v11, mut v12, mut v13, mut v14, mut v15, m[9], m[14], m[11], m[5], m[8], m[12], m[15], m[1], m[13], m[3], m[0], m[10], m[2], m[6], m[4], m[7])
+    round_x4(mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7, mut v8, mut v9, mut v10, mut v11, mut v12, mut v13, mut v14, mut v15, m[11], m[15], m[5], m[0], m[1], m[9], m[8], m[6], m[14], m[10], m[2], m[12], m[3], m[4], m[7], m[13]);
+    [v0 ^ v8, v1 ^ v9, v2 ^ v10, v3 ^ v11, v4 ^ v12, v5 ^ v13, v6 ^ v14, v7 ^ v15]
+}
+
+@overflow(wrap)
+priv fn compress_core(cv: [u32; 8], m: [u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 16] {
+    mix_block(cv, m, counter.to_u32(), (counter >> 32).to_u32(), block_len, flags)
+}
+
+/// Single-block compression returning the 8-word chaining value directly without upper-half XORs.
+@overflow(wrap)
+priv fn compress_cv(cv: [u32; 8], m: [u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 8] {
+    cv_x4_to_words(mix_cv_x4(
+        std.simd.u32x4.load_slice(cv, 0), std.simd.u32x4.load_slice(cv, 4),
+        std.simd.u32x4.load_slice(m, 0), std.simd.u32x4.load_slice(m, 4),
+        std.simd.u32x4.load_slice(m, 8), std.simd.u32x4.load_slice(m, 12),
+        counter.to_u32(), (counter >> 32).to_u32(), block_len, flags))
+}
+
+/// Loop-free overlapping copy of `count <= 64` bytes using 128-bit `xmm`/scalar transfers.
+/// Wrapping arithmetic is non-wrapping here: `requires` bounds every offset and subtraction.
+@inline(always)
+@overflow(wrap)
+priv fn copy_short_bytes(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64, count: u64)
+    requires count <= BLOCK_LEN
+        && src_off <= src.len && count <= src.len - src_off
+        && dst_off <= dst.len && count <= dst.len - dst_off {
+    if count >= 32u64 {
+        std.simd.u8x16.store(std.simd.u8x16.load(src, src_off), mut dst, dst_off)
+        std.simd.u8x16.store(std.simd.u8x16.load(src, src_off + 16u64), mut dst, dst_off + 16u64)
+        std.simd.u8x16.store(std.simd.u8x16.load(src, src_off + count - 32u64), mut dst, dst_off + count - 32u64)
+        std.simd.u8x16.store(std.simd.u8x16.load(src, src_off + count - 16u64), mut dst, dst_off + count - 16u64)
+    } else if count >= 16u64 {
+        std.simd.u8x16.store(std.simd.u8x16.load(src, src_off), mut dst, dst_off)
+        std.simd.u8x16.store(std.simd.u8x16.load(src, src_off + count - 16u64), mut dst, dst_off + count - 16u64)
+    } else if count >= 8u64 {
+        std.bytes.store_u64_le_slice(mut dst, dst_off, std.bytes.load_u64_le(src, src_off))
+        std.bytes.store_u64_le_slice(mut dst, dst_off + count - 8u64, std.bytes.load_u64_le(src, src_off + count - 8u64))
+    } else if count >= 4u64 {
+        std.bytes.store_u32_le_slice(mut dst, dst_off, std.bytes.load_u32_le(src, src_off))
+        std.bytes.store_u32_le_slice(mut dst, dst_off + count - 4u64, std.bytes.load_u32_le(src, src_off + count - 4u64))
+    } else if count > 0u64 {
+        dst[dst_off] = src[src_off]
+        dst[dst_off + (count >> 1u64)] = src[src_off + (count >> 1u64)]
+        dst[dst_off + count - 1u64] = src[src_off + count - 1u64]
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn words_to_bytes32(w: [u32; 8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    std.simd.u32x4.store(std.simd.u32x4.load_slice(w, 0), mut out, 0)
+    std.simd.u32x4.store(std.simd.u32x4.load_slice(w, 4), mut out, 16)
+    out
+}
+
+/// The key's eight little-endian words.
+@inline
+priv fn key_words(key: [u8; 32]) -> [u32; 8] {
+    [
+        std.bytes.load_u32_le(key, 0), std.bytes.load_u32_le(key, 4),
+        std.bytes.load_u32_le(key, 8), std.bytes.load_u32_le(key, 12),
+        std.bytes.load_u32_le(key, 16), std.bytes.load_u32_le(key, 20),
+        std.bytes.load_u32_le(key, 24), std.bytes.load_u32_le(key, 28),
+    ]
+}
+
+/// The sixteen words of the block at `bytes[at..at + 64]`, coalesced by LLVM to two vector loads.
+@inline
+@overflow(wrap)
+priv fn load_block(bytes: [u8], at: u64) -> [u32; 16]
+    requires at <= bytes.len && BLOCK_LEN <= bytes.len - at {
+    let w: [u8] = bytes[at..at + BLOCK_LEN];
+    [
+        std.bytes.load_u32_le(w, 0), std.bytes.load_u32_le(w, 4), std.bytes.load_u32_le(w, 8), std.bytes.load_u32_le(w, 12),
+        std.bytes.load_u32_le(w, 16), std.bytes.load_u32_le(w, 20), std.bytes.load_u32_le(w, 24), std.bytes.load_u32_le(w, 28),
+        std.bytes.load_u32_le(w, 32), std.bytes.load_u32_le(w, 36), std.bytes.load_u32_le(w, 40), std.bytes.load_u32_le(w, 44),
+        std.bytes.load_u32_le(w, 48), std.bytes.load_u32_le(w, 52), std.bytes.load_u32_le(w, 56), std.bytes.load_u32_le(w, 60),
+    ]
+}
+
+/// Loads `count <= 64` bytes from `bytes[at..at + count]` into sixteen zero-padded little-endian words.
+@inline
+@overflow(wrap)
+priv fn load_partial_block(bytes: [u8], at: u64, count: u64) -> [u32; 16]
+    requires count <= BLOCK_LEN && at <= bytes.len && count <= bytes.len - at {
+    if count == BLOCK_LEN { return load_block(bytes, at) }
+    let buf: [u8; 64] = [0u8; 64]
+    copy_short_bytes(mut buf, 0u64, bytes, at, count)
+    load_block(buf, 0u64)
+}
+
+/// Compresses one complete 1,024-byte non-root chunk into its chaining value.
+@overflow(wrap)
+priv fn compress_chunk(key: [u32; 8], bytes: [u8], at: u64, counter: u64, flags: u32) -> [u32; 8]
+    requires at <= bytes.len && CHUNK_LEN <= bytes.len - at {
+    let win: [u8] = bytes[at..at + CHUNK_LEN]
+    let cv: [simd<u32, 4>; 2] = [std.simd.u32x4.load_slice(key, 0), std.simd.u32x4.load_slice(key, 4)]
+    let c_lo: u32 = counter.to_u32()
+    let c_hi: u32 = (counter >> 32).to_u32()
+    let b: u64 = 0u64
+    while b < CHUNK_BLOCKS {
+        let p: u64 = b << 6u64
+        let bf: u32 = flags | (if b == 0u64 { CHUNK_START } else { 0u32 }) | (if b == CHUNK_BLOCKS - 1u64 { CHUNK_END } else { 0u32 })
+        cv = mix_cv_x4(
+            cv[0], cv[1],
+            std.simd.u32x4.load(win, p), std.simd.u32x4.load(win, p + 16u64),
+            std.simd.u32x4.load(win, p + 32u64), std.simd.u32x4.load(win, p + 48u64),
+            c_lo, c_hi, 64u32, bf)
+        b += 1u64
+    }
+    let res: [u32; 8] = cv_x4_to_words(cv)
+    if blake3_is_keyed(flags) { blake3_wipe_x4(mut cv) }
+    res
+}
+
+@inline
+@overflow(wrap)
+priv fn counters_lo_x4(counter: u64) -> simd<u32, 4> {
+    let c0: u32 = counter.to_u32()
+    std.simd.u32x4.from_array([c0, c0 + 1, c0 + 2, c0 + 3])
+}
+
+@inline
+@overflow(wrap)
+priv fn counters_hi_x4(counter: u64) -> simd<u32, 4> {
+    let hi0: u32 = (counter >> 32).to_u32()
+    if (counter & 0xffff_ffffu64) <= 0xffff_fffcu64 {
+        std.simd.u32x4.splat(hi0)
+    } else {
+        std.simd.u32x4.from_array([
+            hi0, ((counter + 1) >> 32).to_u32(), ((counter + 2) >> 32).to_u32(), ((counter + 3) >> 32).to_u32(),
+        ])
+    }
+}
+
+@inline
+priv fn splat_key_x4(key: [u32; 8]) -> [simd<u32, 4>; 8] {
+    [
+        std.simd.u32x4.splat(key[0]), std.simd.u32x4.splat(key[1]),
+        std.simd.u32x4.splat(key[2]), std.simd.u32x4.splat(key[3]),
+        std.simd.u32x4.splat(key[4]), std.simd.u32x4.splat(key[5]),
+        std.simd.u32x4.splat(key[6]), std.simd.u32x4.splat(key[7]),
+    ]
+}
+
+/// Compresses the first `nblocks` blocks of four consecutive 1,024-byte chunks in parallel using
+/// explicit `simd<u32, 4>` vectors (wrapping counters and rounds per BLAKE3).
+@overflow(wrap)
+priv fn compress_4chunks_x4_blocks(mut out: [simd<u32, 4>; 8], kv: [simd<u32, 4>; 8], bytes: [u8], at: u64, counter: u64, flags: u32, nblocks: u64)
+    requires at <= bytes.len && 4 * CHUNK_LEN <= bytes.len - at && nblocks <= CHUNK_BLOCKS {
+    let win: [u8] = bytes[at..at + 4 * CHUNK_LEN]
+    let cv: [simd<u32, 4>; 8] = kv
+    let c_lo: simd<u32, 4> = counters_lo_x4(counter)
+    let c_hi: simd<u32, 4> = counters_hi_x4(counter)
+    for b in 0..nblocks {
+        let p: u64 = b << 6
+        let bf: u32 = flags | (if b == 0 { CHUNK_START } else { 0 }) | (if b == CHUNK_BLOCKS - 1 { CHUNK_END } else { 0 })
+        let q0: [simd<u32, 4>; 4] = transpose_u32x4(std.simd.u32x4.load(win, p), std.simd.u32x4.load(win, p + 1024), std.simd.u32x4.load(win, p + 2048), std.simd.u32x4.load(win, p + 3072))
+        let q1: [simd<u32, 4>; 4] = transpose_u32x4(std.simd.u32x4.load(win, p + 16), std.simd.u32x4.load(win, p + 1040), std.simd.u32x4.load(win, p + 2064), std.simd.u32x4.load(win, p + 3088))
+        let q2: [simd<u32, 4>; 4] = transpose_u32x4(std.simd.u32x4.load(win, p + 32), std.simd.u32x4.load(win, p + 1056), std.simd.u32x4.load(win, p + 2080), std.simd.u32x4.load(win, p + 3104))
+        let q3: [simd<u32, 4>; 4] = transpose_u32x4(std.simd.u32x4.load(win, p + 48), std.simd.u32x4.load(win, p + 1072), std.simd.u32x4.load(win, p + 2096), std.simd.u32x4.load(win, p + 3120))
+        cv = mix_block_x4(
+            cv,
+            [q0[0], q0[1], q0[2], q0[3], q1[0], q1[1], q1[2], q1[3],
+             q2[0], q2[1], q2[2], q2[3], q3[0], q3[1], q3[2], q3[3]],
+            c_lo, c_hi, std.simd.u32x4.splat(bf))
+    }
+    out = cv
+    if blake3_is_keyed(flags) { blake3_wipe_x4(mut cv) }
+}
+
+/// Compresses four consecutive 1,024-byte non-root chunks in parallel using explicit
+/// `simd<u32, 4>` vectors (mapping 1:1 to Wasm `v128` registers), writing the 8 transposed
+/// chaining-value vectors directly into `out`.
+@inline
+@overflow(wrap)
+priv fn compress_4chunks_x4_into(mut out: [simd<u32, 4>; 8], kv: [simd<u32, 4>; 8], bytes: [u8], at: u64, counter: u64, flags: u32)
+    requires at <= bytes.len && 4 * CHUNK_LEN <= bytes.len - at {
+    compress_4chunks_x4_blocks(mut out, kv, bytes, at, counter, flags, CHUNK_BLOCKS)
+}
+
+/// Splats `key` in place, compresses four consecutive 1,024-byte non-root chunks directly into
+/// `out`, and wipes the splatted key when `flags` is keyed; the caller owns and wipes `out`.
+@inline
+priv fn compress_4chunks_x4_key_into(
+    mut out: [simd<u32, 4>; 8], key: [u32; 8], bytes: [u8], at: u64, counter: u64, flags: u32,
+) requires at <= bytes.len() && 4 * CHUNK_LEN <= bytes.len() - at {
+    let kv: [simd<u32, 4>; 8] = [std.simd.u32x4.splat(0); 8]
+    for i in 0..8 { kv[i] = std.simd.u32x4.splat(key[i]) }
+    compress_4chunks_x4_into(mut out, kv, bytes, at, counter, flags)
+    if blake3_is_keyed(flags) { blake3_wipe_x4(mut kv) }
+}
+
+/// Unpacks the four chaining values from a transposed 4-wide CV group into chunk-major order.
+@inline
+priv fn unpack_cv4(cv: [simd<u32, 4>; 8]) -> [[u32; 8]; 4] {
+    let lo: [simd<u32, 4>; 4] = transpose_u32x4(cv[0], cv[1], cv[2], cv[3])
+    let hi: [simd<u32, 4>; 4] = transpose_u32x4(cv[4], cv[5], cv[6], cv[7])
+    let l0: [u32; 4] = std.simd.u32x4.to_array(lo[0]); let h0: [u32; 4] = std.simd.u32x4.to_array(hi[0])
+    let l1: [u32; 4] = std.simd.u32x4.to_array(lo[1]); let h1: [u32; 4] = std.simd.u32x4.to_array(hi[1])
+    let l2: [u32; 4] = std.simd.u32x4.to_array(lo[2]); let h2: [u32; 4] = std.simd.u32x4.to_array(hi[2])
+    let l3: [u32; 4] = std.simd.u32x4.to_array(lo[3]); let h3: [u32; 4] = std.simd.u32x4.to_array(hi[3]);
+    [
+        [l0[0], l0[1], l0[2], l0[3], h0[0], h0[1], h0[2], h0[3]],
+        [l1[0], l1[1], l1[2], l1[3], h1[0], h1[1], h1[2], h1[3]],
+        [l2[0], l2[1], l2[2], l2[3], h2[0], h2[1], h2[2], h2[3]],
+        [l3[0], l3[1], l3[2], l3[3], h3[0], h3[1], h3[2], h3[3]],
+    ]
+}
+
+/// Compresses four consecutive 1,024-byte non-root chunks in parallel and unpacks the four
+/// chaining values into chunk-major order, wiping the transposed scratch when `flags` is keyed.
+@overflow(wrap)
+priv fn compress_4chunks(key: [u32; 8], bytes: [u8], at: u64, counter: u64, flags: u32) -> [[u32; 8]; 4]
+    requires at <= bytes.len && 4 * CHUNK_LEN <= bytes.len - at {
+    let cv: [simd<u32, 4>; 8] = [std.simd.u32x4.splat(0); 8]
+    compress_4chunks_x4_key_into(mut cv, key, bytes, at, counter, flags)
+    let out = unpack_cv4(cv)
+    blake3_wipe_x4_if_keyed(mut cv, flags)
+    out
+}
+
+/// Merges `gstack[left_idx]` (`0..3`) and `gstack[left_idx + 1]` (`4..7`) in place into
+/// `gstack[left_idx]` using one 4-wide `simd<u32, 4>` parent compression (`uzp1`/`uzp2` lane
+/// deinterleave + 7 vectorized rounds). The `11` is [[GSTACK4_DEPTH]]: Blood requires a literal
+/// array size.
+@overflow(wrap)
+priv fn merge_gstack4_top(kv: [simd<u32, 4>; 8], mut gstack: [[simd<u32, 4>; 8]; 11], left_idx: u64, flags: u32)
+    requires left_idx < GSTACK4_DEPTH - 1 {
+    let m: [simd<u32, 4>; 16] = [std.simd.u32x4.splat(0u32); 16]
+    for wi in 0..8 {
+        let l: [u32; 4] = std.simd.u32x4.to_array(gstack[left_idx][wi])
+        let r: [u32; 4] = std.simd.u32x4.to_array(gstack[left_idx + 1][wi])
+        m[wi] = std.simd.u32x4.from_array([l[0], l[2], r[0], r[2]])
+        m[wi + 8] = std.simd.u32x4.from_array([l[1], l[3], r[1], r[3]])
+    }
+    let z: simd<u32, 4> = std.simd.u32x4.splat(0u32)
+    gstack[left_idx] = mix_block_x4(kv, m, z, z, std.simd.u32x4.splat(flags | PARENT))
+    if blake3_is_keyed(flags) { blake3_wipe_x4(mut m) }
+}
+
+/// Writes the top parent `Blake3Output` of four transposed equal-sized subtree CVs directly into
+/// `out` so no extra key-bearing `Blake3Output` is staged across the scratch wipe; the caller
+/// owns and wipes `out`.
+priv fn collapse4_output_into(
+    g: [simd<u32, 4>; 8], key: [u32; 8], flags: u32, mut out: Blake3Output,
+) {
+    let cvs: [[u32; 8]; 4] = unpack_cv4(g)
+    let p0: [u32; 8] = parent_cv(cvs[0], cvs[1], key, flags)
+    let p1: [u32; 8] = parent_cv(cvs[2], cvs[3], key, flags)
+    for i in 0..8 {
+        out.cv[i] = key[i]
+        out.block[i] = p0[i]
+        out.block[i + 8] = p1[i]
+    }
+    out.counter = 0
+    out.block_len = BLOCK_LEN.to_u32()
+    out.flags = PARENT | flags
+    if blake3_is_keyed(flags) {
+        for i in 0..4 { blake3_wipe_words(mut cvs[i]) }
+        blake3_wipe_words(mut p0)
+        blake3_wipe_words(mut p1)
+    }
+}
+
+/// Reduces four transposed equal-sized subtree CVs down to the top parent `Blake3Output`.
+priv fn collapse4_to_output(g: [simd<u32, 4>; 8], key: [u32; 8], flags: u32) -> Blake3Output {
+    let out: Blake3Output = empty_output()
+    collapse4_output_into(g, key, flags, mut out)
+    out
+}
+
+priv fn collapse4_to_cv(g: [simd<u32, 4>; 8], key: [u32; 8], flags: u32) -> [u32; 8] {
+    let o: Blake3Output = empty_output()
+    collapse4_output_into(g, key, flags, mut o)
+    let cv: [u32; 8] = chaining_value(o)
+    blake3_wipe_output_if_keyed(mut o, flags)
+    cv
+}
+
+@inline
+priv fn zip32_pair_x8(a: simd<u32, 8>, b: simd<u32, 8>) -> [simd<u32, 8>; 2] {
+    let x: [u32; 8] = std.simd.u32x8.to_array(a)
+    let y: [u32; 8] = std.simd.u32x8.to_array(b);
+    [
+        std.simd.u32x8.from_array([x[0], y[0], x[1], y[1], x[4], y[4], x[5], y[5]]),
+        std.simd.u32x8.from_array([x[2], y[2], x[3], y[3], x[6], y[6], x[7], y[7]]),
+    ]
+}
+
+@inline
+priv fn zip64_pair_x8(a: simd<u32, 8>, b: simd<u32, 8>) -> [simd<u32, 8>; 2] {
+    let x: [u32; 8] = std.simd.u32x8.to_array(a)
+    let y: [u32; 8] = std.simd.u32x8.to_array(b);
+    [
+        std.simd.u32x8.from_array([x[0], x[1], y[0], y[1], x[4], x[5], y[4], y[5]]),
+        std.simd.u32x8.from_array([x[2], x[3], y[2], y[3], x[6], x[7], y[6], y[7]]),
+    ]
+}
+
+@inline
+priv fn perm128_pair_x8(a: simd<u32, 8>, b: simd<u32, 8>) -> [simd<u32, 8>; 2] {
+    let x: [u32; 8] = std.simd.u32x8.to_array(a)
+    let y: [u32; 8] = std.simd.u32x8.to_array(b);
+    [
+        std.simd.u32x8.from_array([x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]]),
+        std.simd.u32x8.from_array([x[4], x[5], x[6], x[7], y[4], y[5], y[6], y[7]]),
+    ]
+}
+
+@inline
+priv fn transpose_u32x8(
+    r0: simd<u32, 8>, r1: simd<u32, 8>, r2: simd<u32, 8>, r3: simd<u32, 8>,
+    r4: simd<u32, 8>, r5: simd<u32, 8>, r6: simd<u32, 8>, r7: simd<u32, 8>,
+) -> [simd<u32, 8>; 8] {
+    let a: [simd<u32, 8>; 2] = zip32_pair_x8(r0, r1)
+    let b: [simd<u32, 8>; 2] = zip32_pair_x8(r2, r3)
+    let c: [simd<u32, 8>; 2] = zip32_pair_x8(r4, r5)
+    let d: [simd<u32, 8>; 2] = zip32_pair_x8(r6, r7);
+    let u0: [simd<u32, 8>; 2] = zip64_pair_x8(a[0], b[0])
+    let u1: [simd<u32, 8>; 2] = zip64_pair_x8(a[1], b[1])
+    let u2: [simd<u32, 8>; 2] = zip64_pair_x8(c[0], d[0])
+    let u3: [simd<u32, 8>; 2] = zip64_pair_x8(c[1], d[1]);
+    let p0: [simd<u32, 8>; 2] = perm128_pair_x8(u0[0], u2[0])
+    let p1: [simd<u32, 8>; 2] = perm128_pair_x8(u0[1], u2[1])
+    let p2: [simd<u32, 8>; 2] = perm128_pair_x8(u1[0], u3[0])
+    let p3: [simd<u32, 8>; 2] = perm128_pair_x8(u1[1], u3[1]);
+    [p0[0], p1[0], p2[0], p3[0], p0[1], p1[1], p2[1], p3[1]]
+}
+
+@inline
+priv fn splat_key_x8(key: [u32; 8]) -> [simd<u32, 8>; 8] {
+    [
+        std.simd.u32x8.splat(key[0]), std.simd.u32x8.splat(key[1]),
+        std.simd.u32x8.splat(key[2]), std.simd.u32x8.splat(key[3]),
+        std.simd.u32x8.splat(key[4]), std.simd.u32x8.splat(key[5]),
+        std.simd.u32x8.splat(key[6]), std.simd.u32x8.splat(key[7]),
+    ]
+}
+
+/// BLAKE3 8-wide quarter-round. The byte-aligned 16-bit rotate uses
+/// `std.simd.u32x8.rotate_right`, while the 8-bit rotate uses an explicit inline constant byte
+/// permutation (`shufflevector`) rather than `u8x32.swizzle` (whose `SimdIsa.Generic` fallback
+/// is a 32-way lane sweep) or a separate helper (which would exceed inlining depth inside
+/// `merge_gstack_half -> mix_block_x8 -> round_x8 -> g8` and emit 112 `call` + `vzeroupper`
+/// sequences on AVX2).
+@inline(always)
+@overflow(wrap)
+priv fn g8(
+    mut a: simd<u32, 8>, mut b: simd<u32, 8>, mut c: simd<u32, 8>, mut d: simd<u32, 8>,
+    x: simd<u32, 8>, y: simd<u32, 8>, mut buf: [u8],
+) requires buf.len >= 32 {
+    a = (a + x) + b
+    d = std.simd.u32x8.rotate_right(d ^ a, 16u32)
+    c = c + d
+    let bc1: simd<u32, 8> = b ^ c
+    b = (bc1 >> std.simd.u32x8.splat(12u32)) | (bc1 << std.simd.u32x8.splat(20u32))
+    a = (a + y) + b
+    std.simd.u32x8.store(d ^ a, mut buf, 0u64)
+    let b8: [u8; 32] = std.simd.u8x32.to_array(std.simd.u8x32.load(buf, 0u64))
+    let r8: simd<u8, 32> = std.simd.u8x32.from_array([
+        b8[1], b8[2], b8[3], b8[0], b8[5], b8[6], b8[7], b8[4],
+        b8[9], b8[10], b8[11], b8[8], b8[13], b8[14], b8[15], b8[12],
+        b8[17], b8[18], b8[19], b8[16], b8[21], b8[22], b8[23], b8[20],
+        b8[25], b8[26], b8[27], b8[24], b8[29], b8[30], b8[31], b8[28],
+    ])
+    std.simd.u8x32.store(r8, mut buf, 0u64)
+    d = std.simd.u32x8.load(buf, 0u64)
+    c = c + d
+    let bc2: simd<u32, 8> = b ^ c
+    b = (bc2 >> std.simd.u32x8.splat(7u32)) | (bc2 << std.simd.u32x8.splat(25u32))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn round_x8(
+    mut v0: simd<u32, 8>, mut v1: simd<u32, 8>, mut v2: simd<u32, 8>, mut v3: simd<u32, 8>,
+    mut v4: simd<u32, 8>, mut v5: simd<u32, 8>, mut v6: simd<u32, 8>, mut v7: simd<u32, 8>,
+    mut v8: simd<u32, 8>, mut v9: simd<u32, 8>, mut v10: simd<u32, 8>, mut v11: simd<u32, 8>,
+    mut v12: simd<u32, 8>, mut v13: simd<u32, 8>, mut v14: simd<u32, 8>, mut v15: simd<u32, 8>,
+    m0: simd<u32, 8>, m1: simd<u32, 8>, m2: simd<u32, 8>, m3: simd<u32, 8>,
+    m4: simd<u32, 8>, m5: simd<u32, 8>, m6: simd<u32, 8>, m7: simd<u32, 8>,
+    m8: simd<u32, 8>, m9: simd<u32, 8>, m10: simd<u32, 8>, m11: simd<u32, 8>,
+    m12: simd<u32, 8>, m13: simd<u32, 8>, m14: simd<u32, 8>, m15: simd<u32, 8>,
+    mut buf: [u8],
+) requires buf.len >= 32 {
+    g8(mut v0, mut v4, mut v8, mut v12, m0, m1, mut buf)
+    g8(mut v1, mut v5, mut v9, mut v13, m2, m3, mut buf)
+    g8(mut v2, mut v6, mut v10, mut v14, m4, m5, mut buf)
+    g8(mut v3, mut v7, mut v11, mut v15, m6, m7, mut buf)
+    g8(mut v0, mut v5, mut v10, mut v15, m8, m9, mut buf)
+    g8(mut v1, mut v6, mut v11, mut v12, m10, m11, mut buf)
+    g8(mut v2, mut v7, mut v8, mut v13, m12, m13, mut buf)
+    g8(mut v3, mut v4, mut v9, mut v14, m14, m15, mut buf)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_block_x8(
+    cv: [simd<u32, 8>; 8],
+    m0: simd<u32, 8>, m1: simd<u32, 8>, m2: simd<u32, 8>, m3: simd<u32, 8>,
+    m4: simd<u32, 8>, m5: simd<u32, 8>, m6: simd<u32, 8>, m7: simd<u32, 8>,
+    m8: simd<u32, 8>, m9: simd<u32, 8>, m10: simd<u32, 8>, m11: simd<u32, 8>,
+    m12: simd<u32, 8>, m13: simd<u32, 8>, m14: simd<u32, 8>, m15: simd<u32, 8>,
+    c_lo: simd<u32, 8>, c_hi: simd<u32, 8>, bf: simd<u32, 8>,
+) -> [simd<u32, 8>; 8] {
+    let buf: [u8; 32] = [0u8; 32]
+    let v0: simd<u32, 8> = cv[0]; let v1: simd<u32, 8> = cv[1]
+    let v2: simd<u32, 8> = cv[2]; let v3: simd<u32, 8> = cv[3]
+    let v4: simd<u32, 8> = cv[4]; let v5: simd<u32, 8> = cv[5]
+    let v6: simd<u32, 8> = cv[6]; let v7: simd<u32, 8> = cv[7]
+    let v8: simd<u32, 8> = std.simd.u32x8.splat(INITIAL_0)
+    let v9: simd<u32, 8> = std.simd.u32x8.splat(INITIAL_1)
+    let v10: simd<u32, 8> = std.simd.u32x8.splat(INITIAL_2)
+    let v11: simd<u32, 8> = std.simd.u32x8.splat(INITIAL_3)
+    let v12: simd<u32, 8> = c_lo
+    let v13: simd<u32, 8> = c_hi
+    let v14: simd<u32, 8> = std.simd.u32x8.splat(64u32)
+    let v15: simd<u32, 8> = bf
+    round_x8(mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7, mut v8, mut v9, mut v10, mut v11, mut v12, mut v13, mut v14, mut v15, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15, mut buf)
+    round_x8(mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7, mut v8, mut v9, mut v10, mut v11, mut v12, mut v13, mut v14, mut v15, m2, m6, m3, m10, m7, m0, m4, m13, m1, m11, m12, m5, m9, m14, m15, m8, mut buf)
+    round_x8(mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7, mut v8, mut v9, mut v10, mut v11, mut v12, mut v13, mut v14, mut v15, m3, m4, m10, m12, m13, m2, m7, m14, m6, m5, m9, m0, m11, m15, m8, m1, mut buf)
+    round_x8(mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7, mut v8, mut v9, mut v10, mut v11, mut v12, mut v13, mut v14, mut v15, m10, m7, m12, m9, m14, m3, m13, m15, m4, m0, m11, m2, m5, m8, m1, m6, mut buf)
+    round_x8(mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7, mut v8, mut v9, mut v10, mut v11, mut v12, mut v13, mut v14, mut v15, m12, m13, m9, m11, m15, m10, m14, m8, m7, m2, m5, m3, m0, m1, m6, m4, mut buf)
+    round_x8(mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7, mut v8, mut v9, mut v10, mut v11, mut v12, mut v13, mut v14, mut v15, m9, m14, m11, m5, m8, m12, m15, m1, m13, m3, m0, m10, m2, m6, m4, m7, mut buf)
+    round_x8(mut v0, mut v1, mut v2, mut v3, mut v4, mut v5, mut v6, mut v7, mut v8, mut v9, mut v10, mut v11, mut v12, mut v13, mut v14, mut v15, m11, m15, m5, m0, m1, m9, m8, m6, m14, m10, m2, m12, m3, m4, m7, m13, mut buf);
+    [v0 ^ v8, v1 ^ v9, v2 ^ v10, v3 ^ v11, v4 ^ v12, v5 ^ v13, v6 ^ v14, v7 ^ v15]
+}
+
+@overflow(wrap)
+priv fn compress_8chunks_x8_blocks(
+    key: [u32; 8], bytes: [u8], at: u64, counter: u64, flags: u32, nblocks: u64,
+) -> [simd<u32, 8>; 8]
+    requires at <= bytes.len && 8 * CHUNK_LEN <= bytes.len - at && nblocks <= CHUNK_BLOCKS {
+    let win: [u8] = bytes[at..at + 8 * CHUNK_LEN]
+    let cv: [simd<u32, 8>; 8] = splat_key_x8(key)
+    let c0: u32 = counter.to_u32()
+    let c_lo: simd<u32, 8> = std.simd.u32x8.from_array([c0, c0 + 1, c0 + 2, c0 + 3, c0 + 4, c0 + 5, c0 + 6, c0 + 7])
+    let hi0: u32 = (counter >> 32).to_u32()
+    let c_hi: simd<u32, 8> = if (counter & 0xffff_ffffu64) <= 0xffff_fff8u64 {
+        std.simd.u32x8.splat(hi0)
+    } else {
+        std.simd.u32x8.from_array([
+            hi0, ((counter + 1) >> 32).to_u32(), ((counter + 2) >> 32).to_u32(), ((counter + 3) >> 32).to_u32(),
+            ((counter + 4) >> 32).to_u32(), ((counter + 5) >> 32).to_u32(), ((counter + 6) >> 32).to_u32(), ((counter + 7) >> 32).to_u32(),
+        ])
+    }
+    for b in 0..nblocks {
+        let p: u64 = b << 6
+        let bf: u32 = flags | (if b == 0 { CHUNK_START } else { 0 }) | (if b == CHUNK_BLOCKS - 1 { CHUNK_END } else { 0 })
+        let ml: [simd<u32, 8>; 8] = transpose_u32x8(
+            std.simd.u32x8.load(win, p),        std.simd.u32x8.load(win, p + 1024),
+            std.simd.u32x8.load(win, p + 2048), std.simd.u32x8.load(win, p + 3072),
+            std.simd.u32x8.load(win, p + 4096), std.simd.u32x8.load(win, p + 5120),
+            std.simd.u32x8.load(win, p + 6144), std.simd.u32x8.load(win, p + 7168),
+        )
+        let q: u64 = p + 32
+        let mh: [simd<u32, 8>; 8] = transpose_u32x8(
+            std.simd.u32x8.load(win, q),        std.simd.u32x8.load(win, q + 1024),
+            std.simd.u32x8.load(win, q + 2048), std.simd.u32x8.load(win, q + 3072),
+            std.simd.u32x8.load(win, q + 4096), std.simd.u32x8.load(win, q + 5120),
+            std.simd.u32x8.load(win, q + 6144), std.simd.u32x8.load(win, q + 7168),
+        )
+        cv = mix_block_x8(
+            cv,
+            ml[0], ml[1], ml[2], ml[3], ml[4], ml[5], ml[6], ml[7],
+            mh[0], mh[1], mh[2], mh[3], mh[4], mh[5], mh[6], mh[7],
+            c_lo, c_hi, std.simd.u32x8.splat(bf))
+    }
+    cv
+}
+
+/// Compresses eight consecutive 1,024-byte non-root chunks in parallel using explicit `simd<u32, 8>`
+/// vectors with 8x8 butterfly transposes, writing the eight chaining values directly into `out`.
+@overflow(wrap)
+priv fn compress_8chunks_into(mut out: [[u32; 8]; 8], key: [u32; 8], bytes: [u8], at: u64, counter: u64, flags: u32)
+    requires at <= bytes.len && 8 * CHUNK_LEN <= bytes.len - at {
+    let cv: [simd<u32, 8>; 8] = compress_8chunks_x8_blocks(key, bytes, at, counter, flags, CHUNK_BLOCKS)
+    for wi in 0..8 {
+        out[wi] = std.simd.u32x8.to_array(cv[wi])
+    }
+    if blake3_is_keyed(flags) { blake3_wipe_x8(mut cv) }
+}
+
+/// Compresses sixteen consecutive 1,024-byte non-root chunks in parallel, running the two-batch
+/// explicit `simd<u32, 8>` kernel (`compress_8chunks_x8_blocks` on `at` and `at + 8 * CHUNK_LEN`)
+/// directly on every target and writing the `[[u32; 16]; 8]` transposed result layout.
+@overflow(wrap)
+priv fn compress_16chunks_into(mut out: [[u32; 16]; 8], key: [u32; 8], bytes: [u8], at: u64, counter: u64, flags: u32)
+    requires at <= bytes.len && 16 * CHUNK_LEN <= bytes.len - at {
+    let lo: [simd<u32, 8>; 8] = compress_8chunks_x8_blocks(key, bytes, at, counter, flags, CHUNK_BLOCKS)
+    let hi: [simd<u32, 8>; 8] = compress_8chunks_x8_blocks(key, bytes, at + 8 * CHUNK_LEN, counter + 8, flags, CHUNK_BLOCKS)
+    for wi in 0..8 {
+        let a: [u32; 8] = std.simd.u32x8.to_array(lo[wi])
+        let b: [u32; 8] = std.simd.u32x8.to_array(hi[wi])
+        out[wi] = [
+            a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]
+    }
+    if blake3_is_keyed(flags) { blake3_wipe_x8(mut lo); blake3_wipe_x8(mut hi) }
+}
+
+@overflow(wrap)
+priv fn merge_gstack_half(kv: [simd<u32, 8>; 8], src: [[u32; 16]; 8], pf: simd<u32, 8>) -> [simd<u32, 8>; 8] {
+    let z: simd<u32, 8> = std.simd.u32x8.splat(0u32)
+    mix_block_x8(
+        kv,
+        std.simd.u32x8.from_array([src[0][0], src[0][2], src[0][4], src[0][6], src[0][8], src[0][10], src[0][12], src[0][14]]),
+        std.simd.u32x8.from_array([src[1][0], src[1][2], src[1][4], src[1][6], src[1][8], src[1][10], src[1][12], src[1][14]]),
+        std.simd.u32x8.from_array([src[2][0], src[2][2], src[2][4], src[2][6], src[2][8], src[2][10], src[2][12], src[2][14]]),
+        std.simd.u32x8.from_array([src[3][0], src[3][2], src[3][4], src[3][6], src[3][8], src[3][10], src[3][12], src[3][14]]),
+        std.simd.u32x8.from_array([src[4][0], src[4][2], src[4][4], src[4][6], src[4][8], src[4][10], src[4][12], src[4][14]]),
+        std.simd.u32x8.from_array([src[5][0], src[5][2], src[5][4], src[5][6], src[5][8], src[5][10], src[5][12], src[5][14]]),
+        std.simd.u32x8.from_array([src[6][0], src[6][2], src[6][4], src[6][6], src[6][8], src[6][10], src[6][12], src[6][14]]),
+        std.simd.u32x8.from_array([src[7][0], src[7][2], src[7][4], src[7][6], src[7][8], src[7][10], src[7][12], src[7][14]]),
+        std.simd.u32x8.from_array([src[0][1], src[0][3], src[0][5], src[0][7], src[0][9], src[0][11], src[0][13], src[0][15]]),
+        std.simd.u32x8.from_array([src[1][1], src[1][3], src[1][5], src[1][7], src[1][9], src[1][11], src[1][13], src[1][15]]),
+        std.simd.u32x8.from_array([src[2][1], src[2][3], src[2][5], src[2][7], src[2][9], src[2][11], src[2][13], src[2][15]]),
+        std.simd.u32x8.from_array([src[3][1], src[3][3], src[3][5], src[3][7], src[3][9], src[3][11], src[3][13], src[3][15]]),
+        std.simd.u32x8.from_array([src[4][1], src[4][3], src[4][5], src[4][7], src[4][9], src[4][11], src[4][13], src[4][15]]),
+        std.simd.u32x8.from_array([src[5][1], src[5][3], src[5][5], src[5][7], src[5][9], src[5][11], src[5][13], src[5][15]]),
+        std.simd.u32x8.from_array([src[6][1], src[6][3], src[6][5], src[6][7], src[6][9], src[6][11], src[6][13], src[6][15]]),
+        std.simd.u32x8.from_array([src[7][1], src[7][3], src[7][5], src[7][7], src[7][9], src[7][11], src[7][13], src[7][15]]),
+        z, z, pf)
+}
+
+/// Merges `gstack[left_idx]` (`0..15`) and `gstack[left_idx + 1]` (`16..31`) in place into
+/// `gstack[left_idx]` using two 8-wide `simd<u32, 8>` parent compressions (`merge_gstack_half`
+/// over `splat_key_x8`), run directly on every target. The `9` is [[GSTACK_DEPTH]]: Blood
+/// requires a literal array size.
+@overflow(wrap)
+priv fn merge_gstack_top(key: [u32; 8], mut gstack: [[[u32; 16]; 8]; 9], left_idx: u64, flags: u32)
+    requires left_idx < GSTACK_DEPTH - 1 {
+    let kv: [simd<u32, 8>; 8] = splat_key_x8(key)
+    let pf: simd<u32, 8> = std.simd.u32x8.splat(flags | PARENT)
+    let lo: [simd<u32, 8>; 8] = merge_gstack_half(kv, gstack[left_idx], pf)
+    let hi: [simd<u32, 8>; 8] = merge_gstack_half(kv, gstack[left_idx + 1], pf)
+    for wi in 0..8 {
+        let a: [u32; 8] = std.simd.u32x8.to_array(lo[wi])
+        let b: [u32; 8] = std.simd.u32x8.to_array(hi[wi])
+        gstack[left_idx][wi] = [
+            a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]
+    }
+    if blake3_is_keyed(flags) { blake3_wipe_x8(mut kv); blake3_wipe_x8(mut lo); blake3_wipe_x8(mut hi) }
+}
+
+/// Unpacks one lane (`0..8`) from a transposed 8-wide CV group.
+@inline
+priv fn extract_cv8_lane(g: [[u32; 8]; 8], k: u64) -> [u32; 8] requires k < 8 {
+    [g[0][k], g[1][k], g[2][k], g[3][k], g[4][k], g[5][k], g[6][k], g[7][k]]
+}
+
+/// Unpacks one lane (`0..16`) from a transposed 16-wide CV group.
+@inline
+priv fn extract_cv16_lane(g: [[u32; 16]; 8], k: u64) -> [u32; 8] requires k < 16 {
+    [g[0][k], g[1][k], g[2][k], g[3][k], g[4][k], g[5][k], g[6][k], g[7][k]]
+}
+
+/// Writes the top parent `Blake3Output` of eight transposed equal-sized subtree CVs directly into
+/// `out` (4-wide SIMD first level, then `collapse4_output_into`); the caller owns and wipes `out`.
+@overflow(wrap)
+priv fn collapse8_output_into(
+    g: [[u32; 8]; 8], key: [u32; 8], flags: u32, mut out: Blake3Output,
+) {
+    let z: simd<u32, 4> = std.simd.u32x4.splat(0u32)
+    let kv: [simd<u32, 4>; 8] = [z; 8]
+    let m: [simd<u32, 4>; 16] = [z; 16]
+    for wi in 0..8 {
+        kv[wi] = std.simd.u32x4.splat(key[wi])
+        m[wi] = std.simd.u32x4.from_array([g[wi][0], g[wi][2], g[wi][4], g[wi][6]])
+        m[wi + 8] = std.simd.u32x4.from_array([g[wi][1], g[wi][3], g[wi][5], g[wi][7]])
+    }
+    let p: [simd<u32, 4>; 8] = mix_block_x4(kv, m, z, z, std.simd.u32x4.splat(flags | PARENT))
+    collapse4_output_into(p, key, flags, mut out)
+    if blake3_is_keyed(flags) {
+        blake3_wipe_x4(mut kv)
+        blake3_wipe_x4(mut m)
+        blake3_wipe_x4(mut p)
+    }
+}
+
+/// Reduces eight transposed equal-sized subtree CVs down to the top parent `Blake3Output`.
+priv fn collapse8_to_output(g: [[u32; 8]; 8], key: [u32; 8], flags: u32) -> Blake3Output {
+    let out: Blake3Output = empty_output()
+    collapse8_output_into(g, key, flags, mut out)
+    out
+}
+
+priv fn collapse8_to_cv(g: [[u32; 8]; 8], key: [u32; 8], flags: u32) -> [u32; 8] {
+    let o: Blake3Output = empty_output()
+    collapse8_output_into(g, key, flags, mut o)
+    let cv: [u32; 8] = chaining_value(o)
+    blake3_wipe_output_if_keyed(mut o, flags)
+    cv
+}
+
+/// Writes the top parent `Blake3Output` of sixteen transposed equal-sized subtree CVs directly
+/// into `out` (8-wide SIMD first level via `merge_gstack_half`, then `collapse8_output_into`);
+/// the caller owns and wipes `out`.
+@overflow(wrap)
+priv fn collapse16_output_into(
+    g: [[u32; 16]; 8], key: [u32; 8], flags: u32, mut out: Blake3Output,
+) {
+    let kv: [simd<u32, 8>; 8] = splat_key_x8(key)
+    let p: [simd<u32, 8>; 8] = merge_gstack_half(kv, g, std.simd.u32x8.splat(flags | PARENT))
+    let pcv: [[u32; 8]; 8] = [[0u32; 8]; 8]
+    for wi in 0..8 { pcv[wi] = std.simd.u32x8.to_array(p[wi]) }
+    collapse8_output_into(pcv, key, flags, mut out)
+    if blake3_is_keyed(flags) {
+        blake3_wipe_x8(mut kv)
+        blake3_wipe_x8(mut p)
+        blake3_wipe_g8(mut pcv)
+    }
+}
+
+/// Reduces sixteen transposed equal-sized subtree CVs down to the top parent `Blake3Output`.
+priv fn collapse16_to_output(g: [[u32; 16]; 8], key: [u32; 8], flags: u32) -> Blake3Output {
+    let out: Blake3Output = empty_output()
+    collapse16_output_into(g, key, flags, mut out)
+    out
+}
+
+priv fn collapse16_to_cv(g: [[u32; 16]; 8], key: [u32; 8], flags: u32) -> [u32; 8] {
+    let o: Blake3Output = empty_output()
+    collapse16_output_into(g, key, flags, mut o)
+    let cv: [u32; 8] = chaining_value(o)
+    blake3_wipe_output_if_keyed(mut o, flags)
+    cv
+}
+
+/// A chunk or parent node just before it is compressed: its chaining value, or with `ROOT`
+/// set, any number of output bytes (the reference implementation's `Output`).
+@derive(Copy)
+priv struct Blake3Output { cv: [u32; 8], block: [u32; 16], counter: u64, block_len: u32, flags: u32 }
+
+priv fn chaining_value(o: Blake3Output) -> [u32; 8] {
+    compress_cv(o.cv, o.block, o.counter, o.block_len, o.flags)
+}
+
+/// Fills `out` with root output: the root compressed once per 64 bytes, at counter 0, 1, 2 ...
+priv fn root_bytes(o: Blake3Output, mut out: [u8]) {
+    for t in 0..(out.len + BLOCK_LEN - 1) / BLOCK_LEN {
+        let words: [u32; 16] = compress_core(o.cv, o.block, t, o.block_len, o.flags | ROOT)
+        let base: u64 = t * BLOCK_LEN
+        let end: u64 = if out.len - base < BLOCK_LEN { out.len - base } else { BLOCK_LEN }
+        let full: u64 = end >> 2
+        for j in 0..full {
+            std.bytes.store_u32_le_slice(mut out, base + (j << 2), words[j])
+        }
+        for i in (full << 2)..end {
+            out[base + i] = ((words[i >> 2] >> (8 * (i & 3)).to_u32()) & 255).to_u8()
+        }
+        if blake3_is_keyed(o.flags) { blake3_wipe_words16(mut words) }
+    }
+}
+
+/// A parent node: its two children's chaining values as the block, under the key.
+priv fn parent_output(left: [u32; 8], right: [u32; 8], key: [u32; 8], flags: u32) -> Blake3Output {
+    let block: [u32; 16] = [
+        left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7],
+        right[0], right[1], right[2], right[3], right[4], right[5], right[6], right[7],
+    ]
+    Blake3Output { cv: key, block, counter: 0, block_len: BLOCK_LEN.to_u32(), flags: PARENT | flags }
+}
+
+priv fn parent_cv(left: [u32; 8], right: [u32; 8], key: [u32; 8], flags: u32) -> [u32; 8] {
+    let m: [u32; 16] = [
+        left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7],
+        right[0], right[1], right[2], right[3], right[4], right[5], right[6], right[7],
+    ]
+    let out: [u32; 8] = compress_cv(key, m, 0, BLOCK_LEN.to_u32(), PARENT | flags)
+    if blake3_is_keyed(flags) { blake3_wipe_words16(mut m) }
+    out
+}
+
+/// A BLAKE3 hash in progress. `update` adds input any number of times; `finish` and
+/// `finish_into` read the hash of everything added so far and leave the hasher as it was.
+///
+/// The current chunk is `cv` after `blocks` compressed blocks, and `block[0..block_len]` waits
+/// for the next block. A full block is compressed only once more input follows it, since the
+/// last block of all is the root's. `stack[0..depth]` holds the chaining values of the complete
+/// subtrees to the left: 54 of them hold 2^54 chunks, the 2^64 bytes the counter can count.
+@derive(Copy)
+pub struct std.hash.Blake3 {
+    priv key: [u32; 8],
+    priv flags: u32,
+    priv cv: [u32; 8],
+    priv block: [u8; 64],
+    priv block_len: u64,
+    priv blocks: u64,
+    priv chunks: u64,
+    priv stack: [[u32; 8]; 54],
+    priv depth: u64,
+}
+
+priv fn hasher(key: [u32; 8], flags: u32) -> std.hash.Blake3 {
+    std.hash.Blake3 {
+        key,
+        flags,
+        cv: key,
+        block: [0; 64],
+        block_len: 0,
+        blocks: 0,
+        chunks: 0,
+        stack: [[0; 8]; 54],
+        depth: 0,
+    }
+}
+
+/// The plain hash function.
+pub fn std.hash.Blake3.new() -> std.hash.Blake3 {
+    hasher(IV, 0)
+}
+
+/// The keyed hash function: a MAC or a PRF under a 32-byte key.
+pub fn std.hash.Blake3.keyed(key: [u8; 32]) -> std.hash.Blake3 {
+    hasher(key_words(key), KEYED_HASH)
+}
+
+@cold
+priv fn derive_key_cv_long(context: [u8]) -> [u32; 8] {
+    let h: std.hash.Blake3 = hasher(IV, DERIVE_KEY_CONTEXT)
+    defer h.volatile_zero()
+    h.update(context)
+    let o: Blake3Output = empty_output()
+    defer blake3_wipe_output(mut o)
+    root_into(h, mut o)
+    compress_cv(o.cv, o.block, 0, o.block_len, o.flags | ROOT)
+}
+
+/// Single-block (`context.len <= 64`) BLAKE3 derive-key chaining value. Kept separate from
+/// [[derive_key_cv]] so compile-time constants such as `std.hot.BOX_DOMAIN` stay pure without
+/// pulling in `std.os.target_os` checks from `compress_cv` or the multi-block `Blake3` path.
+pub fn derive_key_cv_short(context: [u8]) -> [u32; 8]
+    requires context.len <= BLOCK_LEN {
+    let m: [u32; 16] = load_partial_block(context, 0, context.len)
+    let r: [simd<u32, 4>; 4] = mix_rows_x4(
+        std.simd.u32x4.load_slice(IV, 0), std.simd.u32x4.load_slice(IV, 4),
+        std.simd.u32x4.load_slice(m, 0), std.simd.u32x4.load_slice(m, 4),
+        std.simd.u32x4.load_slice(m, 8), std.simd.u32x4.load_slice(m, 12),
+        0u32, 0u32, context.len.to_u32(), DERIVE_KEY_CONTEXT | CHUNK_START | CHUNK_END | ROOT)
+    cv_x4_to_words([r[0] ^ r[2], r[1] ^ r[3]])
+}
+
+fn derive_key_cv(context: [u8]) -> [u32; 8] {
+    if context.len <= BLOCK_LEN {
+        compress_cv(IV, load_partial_block(context, 0, context.len), 0, context.len.to_u32(), DERIVE_KEY_CONTEXT | CHUNK_START | CHUNK_END | ROOT)
+    } else {
+        derive_key_cv_long(context)
+    }
+}
+
+/// The key derivation function. The context should be hardcoded, globally unique and
+/// application-specific, such as `"blood 2026-11-09 def hash"`; the key material goes in through
+/// `update`.
+pub fn std.hash.Blake3.derive_key(context: str) -> std.hash.Blake3 {
+    hasher(derive_key_cv(context), DERIVE_KEY_MATERIAL)
+}
+
+/// A `derive_key` hasher initialized from a precomputed 8-word context chaining value (such as one
+/// folded at compile time with [[std.hash.derive_key_cv_short]]). Uses BLAKE3's
+/// `DERIVE_KEY_MATERIAL` flag; for a keyed MAC under a 32-byte key, use [[std.hash.Blake3.keyed]].
+@inline
+pub fn std.hash.Blake3.derive_key_from_cv(cv: [u32; 8]) -> std.hash.Blake3 {
+    hasher(cv, DERIVE_KEY_MATERIAL)
+}
+
+/// Resets `h` to its initial empty state (preserving its plain, keyed, or `derive_key` mode)
+/// without re-running key derivation or zeroing the unused subtree stack.
+@inline
+pub fn std.hash.Blake3.reset(mut h: std.hash.Blake3) {
+    h.cv = h.key
+    h.block_len = 0
+    h.blocks = 0
+    h.chunks = 0
+    h.depth = 0
+}
+
+/// Overwrites every secret-bearing buffer of `h` (`block`, `key`, `cv`, and all 54 `stack` slots
+/// past `depth`) with zeros in place via [[std.mem.volatile_zero]] and
+/// [[std.mem.volatile_zero_slice]] so the optimizer cannot eliminate those wipes as dead stores,
+/// and resets the scalar metadata fields (`flags`, `block_len`, `blocks`, `chunks`, `depth`) to
+/// zero (matching `std.crypto.Blake2b.wipe`; those plain scalar stores are not volatile). Uses
+/// only deterministic intrinsics so callers keep their cacheable test tier.
+///
+/// This is not [[std.hash.Blake3.reset]]: it clears `key` and `flags` too, leaving `h` scrubbed
+/// rather than re-initialized. Construct a new `Blake3` to hash again; calling `volatile_zero`
+/// more than once is safe. One-shot `blake3_keyed`, `blake3_derive_key`, and
+/// `blake3_derive_key_from_cv` wipe their local `Blake3`/key state before returning (best-effort
+/// for CPU registers and backend spill slots).
+pub fn std.hash.Blake3.volatile_zero(mut h: std.hash.Blake3) {
+    std.mem.volatile_zero(mut h.block)
+    blake3_wipe_words(mut h.key)
+    blake3_wipe_words(mut h.cv)
+    for s in 0..54 {
+        blake3_wipe_words(mut h.stack[s])
+    }
+    h.flags = 0u32
+    h.block_len = 0u64
+    h.blocks = 0u64
+    h.chunks = 0u64
+    h.depth = 0u64
+}
+
+priv fn start_flag(blocks: u64) -> u32 {
+    if blocks == 0 { CHUNK_START } else { 0 }
+}
+
+/// Pushes one completed chunk's chaining value onto the tree stack, merging every completed
+/// power-of-two subtree.
+priv fn push_cv(mut h: std.hash.Blake3, cv_in: [u32; 8]) {
+    let cv: [u32; 8] = cv_in
+    h.chunks = h.chunks + 1
+    for i in 0..h.chunks.trailing_zeros() {
+        h.depth = h.depth - 1
+        cv = parent_cv(h.stack[h.depth], cv, h.key, h.flags)
+    }
+    assert h.depth < 54
+    h.stack[h.depth] = cv
+    h.depth = h.depth + 1
+    if blake3_is_keyed(h.flags) { blake3_wipe_words(mut cv) }
+}
+
+/// Pushes a complete `2^shift`-chunk subtree CV when `h.chunks` is aligned to `2^shift`.
+priv fn push_subtree_cv(mut h: std.hash.Blake3, cv_in: [u32; 8], shift: u64) {
+    let cv: [u32; 8] = cv_in
+    h.chunks = h.chunks + (1u64 << shift)
+    let merges: u64 = (h.chunks >> shift).trailing_zeros()
+    for i in 0..merges {
+        h.depth = h.depth - 1
+        cv = parent_cv(h.stack[h.depth], cv, h.key, h.flags)
+    }
+    h.stack[h.depth] = cv
+    h.depth = h.depth + 1
+    if blake3_is_keyed(h.flags) { blake3_wipe_words(mut cv) }
+}
+
+/// Pushes the non-root chaining value `cv` of a complete `2^shift`-chunk subtree onto `h`.
+/// `h` must be aligned to a `2^shift`-chunk boundary with no buffered partial block or chunk,
+/// and at least one trailing byte must follow via [[std.hash.Blake3.update]] before
+/// [[std.hash.Blake3.finish]] so the final chunk carries `ROOT` rather than hashing an extra
+/// trailing empty chunk.
+pub fn std.hash.Blake3.push_subtree_cv(mut h: std.hash.Blake3, cv: [u32; 8], shift: u64)
+    requires h.blocks == 0 && h.block_len == 0 && shift < 54
+        && (h.chunks & ((1u64 << shift) - 1u64)) == 0
+        && h.chunks < (1u64 << 54) - (1u64 << shift) {
+    std.hash.push_subtree_cv(mut h, cv, shift)
+}
+
+/// Flushes a transposed 16-wide parent stack (`batch` <= `max_batches = 2^(subtree_shift - 4)`,
+/// `gdepth == popcount(batch)`) into `h.stack` when `h.chunks` is aligned to `2^subtree_shift`.
+priv fn flush_gstack(mut h: std.hash.Blake3, gstack: [[[u32; 16]; 8]; 9], gdepth: u64, batch: u64, max_batches: u64, subtree_shift: u64)
+    requires gdepth <= GSTACK_DEPTH && h.depth <= 54 && gdepth <= 54 - h.depth {
+    if batch == max_batches {
+        push_subtree_cv(mut h, collapse16_to_cv(gstack[0], h.key, h.flags), subtree_shift)
+    } else if gdepth > 0 {
+        let base: u64 = h.depth
+        // Re-link `gdepth <= 54 - base` to the local copy so the prover eliminates `h.stack[base + i]`.
+        assert gdepth <= 54 - base
+        for i in 0..gdepth {
+            h.stack[base + i] = collapse16_to_cv(gstack[i], h.key, h.flags)
+        }
+        h.depth = base + gdepth
+        h.chunks = h.chunks + (batch << 4)
+    }
+}
+
+/// Collapses a non-empty transposed 16-wide parent stack into the root `Blake3Output`.
+@overflow(wrap)
+priv fn finalize_gstack(gstack: [[[u32; 16]; 8]; 9], gdepth: u64, key: [u32; 8], flags: u32) -> Blake3Output
+    requires gdepth >= 1 && gdepth <= GSTACK_DEPTH {
+    let top: u64 = gdepth - 1
+    let o: Blake3Output = collapse16_to_output(gstack[top], key, flags)
+    for i in 0..top {
+        o = parent_output(collapse16_to_cv(gstack[top - 1 - i], key, flags), chaining_value(o), key, flags)
+    }
+    o
+}
+
+/// Flushes a wasm32 transposed 4-wide parent stack into `h.stack`.
+priv fn flush_gstack4(mut h: std.hash.Blake3, gstack: [[simd<u32, 4>; 8]; 11], gdepth: u64, batch: u64, max_batches: u64, subtree_shift: u64)
+    requires gdepth <= GSTACK4_DEPTH && h.depth <= 54 && gdepth <= 54 - h.depth {
+    if batch == max_batches {
+        push_subtree_cv(mut h, collapse4_to_cv(gstack[0], h.key, h.flags), subtree_shift)
+    } else if gdepth > 0 {
+        let base: u64 = h.depth
+        // Re-link `gdepth <= 54 - base` to the local copy so the prover eliminates `h.stack[base + i]`.
+        assert gdepth <= 54 - base
+        for i in 0..gdepth {
+            h.stack[base + i] = collapse4_to_cv(gstack[i], h.key, h.flags)
+        }
+        h.depth = base + gdepth
+        h.chunks = h.chunks + (batch << 2)
+    }
+}
+
+/// Collapses a non-empty wasm32 transposed 4-wide parent stack into the root `Blake3Output`.
+@overflow(wrap)
+priv fn finalize_gstack4(gstack: [[simd<u32, 4>; 8]; 11], gdepth: u64, key: [u32; 8], flags: u32) -> Blake3Output
+    requires gdepth >= 1 && gdepth <= GSTACK4_DEPTH {
+    let top: u64 = gdepth - 1
+    let o: Blake3Output = collapse4_to_output(gstack[top], key, flags)
+    for i in 0..top {
+        o = parent_output(collapse4_to_cv(gstack[top - 1 - i], key, flags), chaining_value(o), key, flags)
+    }
+    o
+}
+
+/// Compresses up to `max_batches` (a power of two in `2..=1024`, i.e. `8 KB..4 MB`) of 4-chunk
+/// batches starting at a `2^subtree_shift`-chunk-aligned `h.chunks`, merging parents 4-wide in
+/// place on wasm32. Stops with >= 1 byte left for root.
+@overflow(wrap)
+priv fn update_aligned_pow2_x4(mut h: std.hash.Blake3, bytes: [u8], at_in: u64, max_batches: u64, subtree_shift: u64) -> u64
+    requires max_batches <= GSTACK4_BATCHES {
+    let len: u64 = bytes.len
+    let at: u64 = at_in
+    let kv: [simd<u32, 4>; 8] = splat_key_x4(h.key)
+    let gstack: [[simd<u32, 4>; 8]; 11] = [[std.simd.u32x4.splat(0u32); 8]; 11]
+    let gdepth: u64 = 0
+    let batch: u64 = 0
+    loop () {
+        if batch == max_batches || len - at <= 4 * CHUNK_LEN { break }
+        compress_4chunks_x4_into(mut gstack[gdepth], kv, bytes, at, h.chunks + (batch << 2), h.flags)
+        at = at + 4 * CHUNK_LEN
+        batch = batch + 1
+        gdepth = gdepth + 1
+        for _ in 0..batch.trailing_zeros() {
+            gdepth = gdepth - 1
+            merge_gstack4_top(kv, mut gstack, gdepth - 1, h.flags)
+        }
+        continue()
+    }
+    flush_gstack4(mut h, gstack, gdepth, batch, max_batches, subtree_shift)
+    if h.flags != 0u32 { blake3_wipe_x4(mut kv); for s in 0..gstack.len { blake3_wipe_x4(mut gstack[s]) } }
+    at
+}
+
+/// Compresses up to `max_batches` (a power of two in `2..=256`, i.e. `32 KB..4 MB`) of 16-chunk
+/// batches starting at a `2^subtree_shift`-chunk-aligned `h.chunks`, merging parents 16-wide in
+/// place and flushing all non-root subtrees into `h.stack`. Stops with >= 1 byte left for root.
+@overflow(wrap)
+priv fn update_aligned_pow2(mut h: std.hash.Blake3, bytes: [u8], at_in: u64, max_batches: u64, subtree_shift: u64) -> u64
+    requires max_batches <= GSTACK_BATCHES {
+    let len: u64 = bytes.len
+    let at: u64 = at_in
+    let gstack: [[[u32; 16]; 8]; 9] = [[[0u32; 16]; 8]; 9]
+    let gdepth: u64 = 0
+    let batch: u64 = 0
+    loop () {
+        if batch == max_batches || len - at <= 16 * CHUNK_LEN { break }
+        compress_16chunks_into(mut gstack[gdepth], h.key, bytes, at, h.chunks + (batch << 4), h.flags)
+        at = at + 16 * CHUNK_LEN
+        batch = batch + 1
+        gdepth = gdepth + 1
+        for _ in 0..batch.trailing_zeros() {
+            gdepth = gdepth - 1
+            merge_gstack_top(h.key, mut gstack, gdepth - 1, h.flags)
+        }
+        continue()
+    }
+    flush_gstack(mut h, gstack, gdepth, batch, max_batches, subtree_shift)
+    if h.flags != 0u32 { for s in 0..gstack.len { blake3_wipe_g16(mut gstack[s]) } }
+    at
+}
+
+/// Ends the current chunk, whose chaining value `h.cv` now is.
+priv fn end_chunk(mut h: std.hash.Blake3) {
+    let cv: [u32; 8] = h.cv
+    push_cv(mut h, cv)
+    h.cv = h.key
+    h.blocks = 0
+    if blake3_is_keyed(h.flags) { blake3_wipe_words(mut cv) }
+}
+
+/// Compresses a 64-byte block at `bytes[at..at + 64]` directly into `h.cv` without an
+/// intermediate 64-byte stack copy.
+@overflow(wrap)
+priv fn absorb_block_at(mut h: std.hash.Blake3, bytes: [u8], at: u64)
+    requires at <= bytes.len && BLOCK_LEN <= bytes.len - at {
+    let last: bool = h.blocks + 1 == CHUNK_BLOCKS
+    let flags: u32 = h.flags | start_flag(h.blocks) | if last { CHUNK_END } else { 0 }
+    let cv: [simd<u32, 4>; 2] = mix_cv_x4(
+        std.simd.u32x4.load_slice(h.cv, 0), std.simd.u32x4.load_slice(h.cv, 4),
+        std.simd.u32x4.load(bytes, at), std.simd.u32x4.load(bytes, at + 16u64),
+        std.simd.u32x4.load(bytes, at + 32u64), std.simd.u32x4.load(bytes, at + 48u64),
+        h.chunks.to_u32(), (h.chunks >> 32).to_u32(), 64u32, flags)
+    h.cv = cv_x4_to_words(cv)
+    if blake3_is_keyed(h.flags) { blake3_wipe_x4(mut cv) }
+    if last {
+        end_chunk(mut h)
+    } else {
+        h.blocks = h.blocks + 1
+    }
+}
+
+/// Flushes a full waiting block when more input follows it.
+@inline
+priv fn flush_waiting_block(mut h: std.hash.Blake3) {
+    if h.block_len == BLOCK_LEN {
+        absorb_block_at(mut h, h.block, 0u64)
+        h.block_len = 0
+    }
+}
+
+/// Copies `count` bytes from `bytes[at..at + count]` into `h.block` via loop-free overlapping loads.
+@inline(always)
+priv fn fill_waiting_block(mut h: std.hash.Blake3, bytes: [u8], at: u64, count: u64)
+    requires at <= bytes.len && count <= bytes.len - at && h.block_len <= BLOCK_LEN && count <= BLOCK_LEN - h.block_len {
+    copy_short_bytes(mut h.block, h.block_len, bytes, at, count)
+    h.block_len = h.block_len + count
+}
+
+/// Finishes an in-progress waiting block and current partial chunk from the start of `bytes`,
+/// returning the byte offset reached.
+priv fn finish_partial_chunk(mut h: std.hash.Blake3, bytes: [u8]) -> u64 {
+    let at: u64 = 0
+    let len: u64 = bytes.len
+    flush_waiting_block(mut h)
+    if h.block_len > 0 {
+        let need: u64 = BLOCK_LEN - h.block_len
+        let take: u64 = if len < need { len } else { need }
+        fill_waiting_block(mut h, bytes, 0, take)
+        at = take
+        if at == len {
+            return at
+        }
+        flush_waiting_block(mut h)
+    }
+    loop () {
+        if h.blocks == 0 || len - at <= BLOCK_LEN {
+            break
+        }
+        absorb_block_at(mut h, bytes, at)
+        at = at + BLOCK_LEN
+        continue()
+    }
+    at
+}
+
+/// Adds `bytes`: on wasm32 every >= 4-chunk batch goes through the 128-bit `compress_4chunks`;
+/// elsewhere 16-chunk, 8-chunk and 4-chunk parallel batches (with 16-wide transposed parent merges
+/// for any power-of-two batch alignment); then single chunks, then whole blocks; only the tail
+/// (under 64 bytes) is copied into `h.block`.
+pub fn std.hash.Blake3.update(mut h: std.hash.Blake3, bytes: [u8]) {
+    let len: u64 = bytes.len
+    if len == 0 { return }
+    let blen: u64 = h.block_len
+    if blen <= BLOCK_LEN && len <= BLOCK_LEN - blen {
+        copy_short_bytes(mut h.block, blen, bytes, 0u64, len)
+        h.block_len = blen + len
+        return
+    }
+    let at: u64 = if h.block_len > 0 || h.blocks > 0 { finish_partial_chunk(mut h, bytes) } else { 0 }
+    if at == len { return }
+    if std.os.target_os() == 3u8 {
+        // wasm32 SIMD is 128-bit: keep leaf and parent batches 4-wide in `simd<u32, 4>`
+        // registers (`gstack4`) so aligned streams merge parents 4-wide in place and the
+        // 16- and 8-wide kernels prune away completely.
+        loop () {
+            if len - at <= 4 * CHUNK_LEN { break }
+            if (h.chunks & 3) == 0 {
+                let tz: u64 = (h.chunks >> 2).trailing_zeros()
+                let shift_b: u64 = if tz >= GSTACK4_LOG2 { GSTACK4_LOG2 } else { tz }
+                if shift_b >= 1 && len - at > 8 * CHUNK_LEN {
+                    at = update_aligned_pow2_x4(mut h, bytes, at, 1u64 << shift_b, 2 + shift_b)
+                } else {
+                    let g: [simd<u32, 4>; 8] = [std.simd.u32x4.splat(0); 8]
+                    compress_4chunks_x4_key_into(mut g, h.key, bytes, at, h.chunks, h.flags)
+                    push_subtree_cv(mut h, collapse4_to_cv(g, h.key, h.flags), 2)
+                    if h.flags != 0u32 { blake3_wipe_x4(mut g) }
+                    at = at + 4 * CHUNK_LEN
+                }
+            } else {
+                let cvs: [[u32; 8]; 4] = compress_4chunks(h.key, bytes, at, h.chunks, h.flags)
+                for k in 0..4 { push_cv(mut h, cvs[k]); }
+                if h.flags != 0u32 { for k in 0..4 { blake3_wipe_words(mut cvs[k]) } }
+                at = at + 4 * CHUNK_LEN
+            }
+            continue()
+        }
+    } else {
+        loop () {
+            if len - at <= 16 * CHUNK_LEN { break }
+            if (h.chunks & 15) == 0 {
+                let tz: u64 = (h.chunks >> 4).trailing_zeros()
+                let shift_b: u64 = if tz >= GSTACK_LOG2 { GSTACK_LOG2 } else { tz }
+                if shift_b >= 1 && len - at > 32 * CHUNK_LEN {
+                    at = update_aligned_pow2(mut h, bytes, at, 1u64 << shift_b, 4 + shift_b)
+                } else {
+                    let g: [[u32; 16]; 8] = [[0u32; 16]; 8]
+                    compress_16chunks_into(mut g, h.key, bytes, at, h.chunks, h.flags)
+                    push_subtree_cv(mut h, collapse16_to_cv(g, h.key, h.flags), 4)
+                    if h.flags != 0u32 { blake3_wipe_g16(mut g) }
+                    at = at + 16 * CHUNK_LEN
+                }
+            } else if (h.chunks & 7) == 0 {
+                let g8: [[u32; 8]; 8] = [[0u32; 8]; 8]
+                compress_8chunks_into(mut g8, h.key, bytes, at, h.chunks, h.flags)
+                push_subtree_cv(mut h, collapse8_to_cv(g8, h.key, h.flags), 3)
+                if h.flags != 0u32 { blake3_wipe_g8(mut g8) }
+                at = at + 8 * CHUNK_LEN
+            } else {
+                let g: [[u32; 16]; 8] = [[0u32; 16]; 8]
+                compress_16chunks_into(mut g, h.key, bytes, at, h.chunks, h.flags)
+                for k in 0..16 { push_cv(mut h, extract_cv16_lane(g, k)); }
+                if h.flags != 0u32 { blake3_wipe_g16(mut g) }
+                at = at + 16 * CHUNK_LEN
+            }
+            continue()
+        }
+        if len - at > 8 * CHUNK_LEN {
+            let g8: [[u32; 8]; 8] = [[0u32; 8]; 8]
+            compress_8chunks_into(mut g8, h.key, bytes, at, h.chunks, h.flags)
+            if (h.chunks & 7) == 0 {
+                push_subtree_cv(mut h, collapse8_to_cv(g8, h.key, h.flags), 3)
+            } else {
+                for k in 0..8 { push_cv(mut h, extract_cv8_lane(g8, k)); }
+            }
+            if h.flags != 0u32 { blake3_wipe_g8(mut g8) }
+            at = at + 8 * CHUNK_LEN
+        }
+        if len - at == 8 * CHUNK_LEN {
+            let cv15: [simd<u32, 8>; 8] = compress_8chunks_x8_blocks(h.key, bytes, at, h.chunks, h.flags, CHUNK_BLOCKS - 1)
+            for k in 0..7 {
+                let c: [u32; 8] = [
+                    std.simd.u32x8.lane(cv15[0], k), std.simd.u32x8.lane(cv15[1], k),
+                    std.simd.u32x8.lane(cv15[2], k), std.simd.u32x8.lane(cv15[3], k),
+                    std.simd.u32x8.lane(cv15[4], k), std.simd.u32x8.lane(cv15[5], k),
+                    std.simd.u32x8.lane(cv15[6], k), std.simd.u32x8.lane(cv15[7], k),
+                ]
+                let o: u64 = at + (k << 10) + (CHUNK_BLOCKS - 1) * BLOCK_LEN
+                push_cv(mut h, compress_cv(c, load_block(bytes, o), h.chunks, BLOCK_LEN.to_u32(), h.flags | CHUNK_END))
+                if h.flags != 0u32 { blake3_wipe_words(mut c) }
+            }
+            h.cv = [
+                std.simd.u32x8.lane(cv15[0], 7), std.simd.u32x8.lane(cv15[1], 7),
+                std.simd.u32x8.lane(cv15[2], 7), std.simd.u32x8.lane(cv15[3], 7),
+                std.simd.u32x8.lane(cv15[4], 7), std.simd.u32x8.lane(cv15[5], 7),
+                std.simd.u32x8.lane(cv15[6], 7), std.simd.u32x8.lane(cv15[7], 7),
+            ]
+            if h.flags != 0u32 { blake3_wipe_x8(mut cv15) }
+            h.blocks = CHUNK_BLOCKS - 1
+            at = len - BLOCK_LEN
+        } else if len - at > 4 * CHUNK_LEN {
+            let cvs: [[u32; 8]; 4] = compress_4chunks(h.key, bytes, at, h.chunks, h.flags)
+            for k in 0..4 { push_cv(mut h, cvs[k]); }
+            if h.flags != 0u32 { for k in 0..4 { blake3_wipe_words(mut cvs[k]) } }
+            at = at + 4 * CHUNK_LEN
+        } else if len - at == 4 * CHUNK_LEN {
+            let kv: [simd<u32, 4>; 8] = splat_key_x4(h.key)
+            let cv15: [simd<u32, 4>; 8] = [std.simd.u32x4.splat(0u32); 8]
+            compress_4chunks_x4_blocks(mut cv15, kv, bytes, at, h.chunks, h.flags, CHUNK_BLOCKS - 1)
+            let cvs: [[u32; 8]; 4] = unpack_cv4(cv15)
+            for k in 0..3 {
+                let o: u64 = at + (k << 10) + (CHUNK_BLOCKS - 1) * BLOCK_LEN
+                push_cv(mut h, compress_cv(cvs[k], load_block(bytes, o), h.chunks, BLOCK_LEN.to_u32(), h.flags | CHUNK_END))
+            }
+            h.cv = cvs[3]
+            if h.flags != 0u32 {
+                blake3_wipe_x4(mut kv); blake3_wipe_x4(mut cv15)
+                for k in 0..4 { blake3_wipe_words(mut cvs[k]) }
+            }
+            h.blocks = CHUNK_BLOCKS - 1
+            at = len - BLOCK_LEN
+        }
+    }
+    loop () {
+        if len - at <= CHUNK_LEN { break }
+        push_cv(mut h, compress_chunk(h.key, bytes, at, h.chunks, h.flags))
+        at = at + CHUNK_LEN
+        continue()
+    }
+    loop () {
+        if len - at <= BLOCK_LEN { break }
+        absorb_block_at(mut h, bytes, at)
+        at = at + BLOCK_LEN
+        continue()
+    }
+    if at < len { flush_waiting_block(mut h); fill_waiting_block(mut h, bytes, at, len - at); }
+}
+
+priv fn empty_output() -> Blake3Output {
+    Blake3Output { cv: [0u32; 8], block: [0u32; 16], counter: 0u64, block_len: 0u32, flags: 0u32 }
+}
+
+/// Writes the root output directly into `o` (the current chunk, then the parents along the
+/// tree's right edge) word-by-word so no extra `Blake3Output` or key-bearing copy is staged
+/// on `root_into`'s stack frame; the caller owns and wipes `o`.
+priv fn root_into(h: std.hash.Blake3, mut o: Blake3Output) {
+    for i in 0..8 {
+        o.cv[i] = h.cv[i]
+    }
+    let blen: u64 = if h.block_len > 64u64 { 64u64 } else { h.block_len }
+    let full: u64 = blen >> 2u64
+    for i in 0u64..full {
+        o.block[i] = std.bytes.load_u32_le(h.block, i << 2u64)
+    }
+    let next_w: u64 = full
+    let rem: u64 = blen & 3u64
+    if rem > 0u64 {
+        let base: u64 = full << 2u64
+        let w: u32 = h.block[base].to_u32()
+        if rem > 1u64 { w = w | (h.block[base + 1u64].to_u32() << 8u32) }
+        if rem > 2u64 { w = w | (h.block[base + 2u64].to_u32() << 16u32) }
+        o.block[full] = w
+        next_w = full + 1u64
+    }
+    for i in next_w..16u64 {
+        o.block[i] = 0u32
+    }
+    o.counter = h.chunks
+    o.block_len = h.block_len.to_u32()
+    o.flags = h.flags | start_flag(h.blocks) | CHUNK_END
+    for i in 0..h.depth {
+        let right: [u32; 8] = chaining_value(o)
+        let left_idx: u64 = h.depth - 1 - i
+        for j in 0..8 {
+            o.cv[j] = h.key[j]
+            o.block[j] = h.stack[left_idx][j]
+            o.block[j + 8] = right[j]
+        }
+        o.counter = 0u64
+        o.block_len = BLOCK_LEN.to_u32()
+        o.flags = h.flags | PARENT
+        if blake3_is_keyed(h.flags) { blake3_wipe_words(mut right) }
+    }
+}
+
+pub fn std.hash.Blake3.finish(h: std.hash.Blake3) -> [u8; 32] {
+    let o: Blake3Output = empty_output()
+    defer blake3_wipe_output(mut o)
+    root_into(h, mut o)
+    words_to_bytes32(compress_cv(o.cv, o.block, 0, o.block_len, o.flags | ROOT))
+}
+
+/// Extended output: fills all of `out`, whose first 32 bytes are `finish`'s.
+pub fn std.hash.Blake3.finish_into(h: std.hash.Blake3, mut out: [u8]) {
+    let o: Blake3Output = empty_output()
+    defer blake3_wipe_output(mut o)
+    root_into(h, mut o)
+    root_bytes(o, mut out)
+}
+
+@overflow(wrap)
+priv fn hash_multi_chunk(key: [u32; 8], flags: u32, bytes: [u8]) -> [u8; 32] {
+    let len: u64 = bytes.len
+    if len > CHUNK_LEN && len <= 2 * CHUNK_LEN {
+        let c0: [u32; 8] = compress_chunk(key, bytes, 0, 0, flags)
+        let c1: [u32; 8] = compress_partial_chunk(key, flags, bytes[CHUNK_LEN..len], 1, 0)
+        return words_to_bytes32(parent_cv(c0, c1, key, flags | ROOT))
+    }
+    if len == 4 * CHUNK_LEN {
+        let cvs: [[u32; 8]; 4] = compress_4chunks(key, bytes, 0, 0, flags)
+        let o: Blake3Output = parent_output(parent_cv(cvs[0], cvs[1], key, flags), parent_cv(cvs[2], cvs[3], key, flags), key, flags)
+        return words_to_bytes32(compress_cv(o.cv, o.block, 0, o.block_len, o.flags | ROOT))
+    }
+    if std.os.target_os() == 3u8 {
+        if len < 4 * CHUNK_LEN {
+            let h: std.hash.Blake3 = hasher(key, flags)
+            h.update(bytes)
+            return h.finish()
+        }
+        let kv: [simd<u32, 4>; 8] = splat_key_x4(key)
+        let gstack: [[simd<u32, 4>; 8]; 11] = [[std.simd.u32x4.splat(0u32); 8]; 11]
+        let gdepth: u64 = 0
+        let batch: u64 = 0
+        let at: u64 = 0
+        if len <= GSTACK4_CHUNKS * CHUNK_LEN && (len & (4 * CHUNK_LEN - 1)) == 0 {
+            loop () {
+                if at == len { break }
+                compress_4chunks_x4_into(mut gstack[gdepth], kv, bytes, at, batch << 2, flags)
+                at = at + 4 * CHUNK_LEN
+                batch = batch + 1
+                gdepth = gdepth + 1
+                for _ in 0..batch.trailing_zeros() {
+                    gdepth = gdepth - 1
+                    merge_gstack4_top(kv, mut gstack, gdepth - 1, flags)
+                }
+                continue()
+            }
+            let o: Blake3Output = finalize_gstack4(gstack, gdepth, key, flags)
+            return words_to_bytes32(compress_cv(o.cv, o.block, 0, o.block_len, o.flags | ROOT))
+        }
+        let h: std.hash.Blake3 = hasher(key, flags)
+        loop () {
+            if len - at < 4 * CHUNK_LEN { break }
+            if batch == GSTACK4_BATCHES {
+                push_subtree_cv(mut h, collapse4_to_cv(gstack[0], key, flags), GSTACK4_SHIFT)
+                batch = 0
+                gdepth = 0
+            }
+            compress_4chunks_x4_into(mut gstack[gdepth], kv, bytes, at, h.chunks + (batch << 2), flags)
+            at = at + 4 * CHUNK_LEN
+            batch = batch + 1
+            gdepth = gdepth + 1
+            for _ in 0..batch.trailing_zeros() {
+                gdepth = gdepth - 1
+                merge_gstack4_top(kv, mut gstack, gdepth - 1, flags)
+            }
+            continue()
+        }
+        if at == len {
+            let o: Blake3Output = finalize_gstack4(gstack, gdepth, key, flags)
+            for i in 0..h.depth {
+                o = parent_output(h.stack[h.depth - 1 - i], chaining_value(o), key, flags)
+            }
+            return words_to_bytes32(compress_cv(o.cv, o.block, 0, o.block_len, o.flags | ROOT))
+        }
+        flush_gstack4(mut h, gstack, gdepth, batch, GSTACK4_BATCHES, GSTACK4_SHIFT)
+        h.update(bytes[at..len])
+        return h.finish()
+    }
+    if len == 8 * CHUNK_LEN {
+        let g: [[u32; 8]; 8] = [[0u32; 8]; 8]
+        compress_8chunks_into(mut g, key, bytes, 0, 0, flags)
+        let o: Blake3Output = collapse8_to_output(g, key, flags)
+        return words_to_bytes32(compress_cv(o.cv, o.block, 0, o.block_len, o.flags | ROOT))
+    }
+    if len == 16 * CHUNK_LEN {
+        let g: [[u32; 16]; 8] = [[0u32; 16]; 8]
+        compress_16chunks_into(mut g, key, bytes, 0, 0, flags)
+        let o: Blake3Output = collapse16_to_output(g, key, flags)
+        return words_to_bytes32(compress_cv(o.cv, o.block, 0, o.block_len, o.flags | ROOT))
+    }
+    if len < 16 * CHUNK_LEN {
+        let h: std.hash.Blake3 = hasher(key, flags)
+        h.update(bytes)
+        return h.finish()
+    }
+    let gstack: [[[u32; 16]; 8]; 9] = [[[0u32; 16]; 8]; 9]
+    let gdepth: u64 = 0
+    let batch: u64 = 0
+    let at: u64 = 0
+    if len <= GSTACK_CHUNKS * CHUNK_LEN && (len & (16 * CHUNK_LEN - 1)) == 0 {
+        loop () {
+            if at == len { break }
+            compress_16chunks_into(mut gstack[gdepth], key, bytes, at, batch << 4, flags)
+            at = at + 16 * CHUNK_LEN
+            batch = batch + 1
+            gdepth = gdepth + 1
+            for _ in 0..batch.trailing_zeros() {
+                gdepth = gdepth - 1
+                merge_gstack_top(key, mut gstack, gdepth - 1, flags)
+            }
+            continue()
+        }
+        let o: Blake3Output = finalize_gstack(gstack, gdepth, key, flags)
+        return words_to_bytes32(compress_cv(o.cv, o.block, 0, o.block_len, o.flags | ROOT))
+    }
+    let h: std.hash.Blake3 = hasher(key, flags)
+    loop () {
+        if len - at < 16 * CHUNK_LEN { break }
+        if batch == GSTACK_BATCHES {
+            push_subtree_cv(mut h, collapse16_to_cv(gstack[0], key, flags), GSTACK_SHIFT)
+            batch = 0
+            gdepth = 0
+        }
+        compress_16chunks_into(mut gstack[gdepth], key, bytes, at, h.chunks + (batch << 4), flags)
+        at = at + 16 * CHUNK_LEN
+        batch = batch + 1
+        gdepth = gdepth + 1
+        for _ in 0..batch.trailing_zeros() {
+            gdepth = gdepth - 1
+            merge_gstack_top(key, mut gstack, gdepth - 1, flags)
+        }
+        continue()
+    }
+    if at == len {
+        let o: Blake3Output = finalize_gstack(gstack, gdepth, key, flags)
+        for i in 0..h.depth {
+            o = parent_output(h.stack[h.depth - 1 - i], chaining_value(o), key, flags)
+        }
+        return words_to_bytes32(compress_cv(o.cv, o.block, 0, o.block_len, o.flags | ROOT))
+    }
+    flush_gstack(mut h, gstack, gdepth, batch, GSTACK_BATCHES, GSTACK_SHIFT)
+    if len - at == 8 * CHUNK_LEN {
+        let g8: [[u32; 8]; 8] = [[0u32; 8]; 8]
+        compress_8chunks_into(mut g8, key, bytes, at, h.chunks, flags)
+        let o: Blake3Output = collapse8_to_output(g8, key, flags)
+        for i in 0..h.depth { o = parent_output(h.stack[h.depth - 1 - i], chaining_value(o), key, flags); }
+        return words_to_bytes32(compress_cv(o.cv, o.block, 0, o.block_len, o.flags | ROOT))
+    }
+    if len - at == 4 * CHUNK_LEN {
+        let cvs: [[u32; 8]; 4] = compress_4chunks(key, bytes, at, h.chunks, flags)
+        let o: Blake3Output = parent_output(parent_cv(cvs[0], cvs[1], key, flags), parent_cv(cvs[2], cvs[3], key, flags), key, flags)
+        for i in 0..h.depth { o = parent_output(h.stack[h.depth - 1 - i], chaining_value(o), key, flags); }
+        return words_to_bytes32(compress_cv(o.cv, o.block, 0, o.block_len, o.flags | ROOT))
+    }
+    h.update(bytes[at..len])
+    h.finish()
+}
+
+/// Loads `count <= 64` bytes from `bytes[at..at + count]` into a zero-padded 4x`u32x4` block and
+/// compresses it into `cv`, keeping state in 128-bit vectors with zero `ymm` round-trips.
+@inline(always)
+@overflow(wrap)
+priv fn mix_partial_x4(
+    cv: [simd<u32, 4>; 2], bytes: [u8], at: u64, count: u64, c_lo: u32, c_hi: u32, flags: u32,
+) -> [simd<u32, 4>; 2]
+    requires count <= BLOCK_LEN && at <= bytes.len && count <= bytes.len - at {
+    let z: simd<u32, 4> = std.simd.u32x4.splat(0u32)
+    let mv0: simd<u32, 4> = z; let mv1: simd<u32, 4> = z; let mv2: simd<u32, 4> = z; let mv3: simd<u32, 4> = z
+    let buf: [u8; 64] = [0u8; 64]
+    if count == BLOCK_LEN {
+        mv0 = std.simd.u32x4.load(bytes, at); mv1 = std.simd.u32x4.load(bytes, at + 16u64)
+        mv2 = std.simd.u32x4.load(bytes, at + 32u64); mv3 = std.simd.u32x4.load(bytes, at + 48u64)
+    } else if count > 0u64 {
+        copy_short_bytes(mut buf, 0u64, bytes, at, count)
+        mv0 = std.simd.u32x4.load(buf, 0u64); mv1 = std.simd.u32x4.load(buf, 16u64)
+        mv2 = std.simd.u32x4.load(buf, 32u64); mv3 = std.simd.u32x4.load(buf, 48u64)
+        if blake3_is_keyed(flags) { std.mem.volatile_zero(mut buf) }
+    }
+    mix_cv_x4(cv[0], cv[1], mv0, mv1, mv2, mv3, c_lo, c_hi, count.to_u32(), flags)
+}
+
+/// Compresses one `0..=1,024`-byte chunk at `counter`, OR-ing `end_flag` (`0` or `ROOT`) into its
+/// final block. Shared by one-shot `hash_single_chunk` and `blake3_chunk_cv`.
+@overflow(wrap)
+priv fn compress_partial_chunk(key: [u32; 8], flags: u32, bytes: [u8], counter: u64, end_flag: u32) -> [u32; 8]
+    requires bytes.len <= CHUNK_LEN {
+    let len: u64 = bytes.len
+    let c_lo: u32 = counter.to_u32()
+    let c_hi: u32 = (counter >> 32).to_u32()
+    let cv: [simd<u32, 4>; 2] = [std.simd.u32x4.load_slice(key, 0), std.simd.u32x4.load_slice(key, 4)]
+    if len <= BLOCK_LEN {
+        let res_v: [simd<u32, 4>; 2] = mix_partial_x4(cv, bytes, 0u64, len, c_lo, c_hi, flags | CHUNK_START | CHUNK_END | end_flag)
+        let res: [u32; 8] = cv_x4_to_words(res_v)
+        if blake3_is_keyed(flags) { blake3_wipe_x4(mut cv); blake3_wipe_x4(mut res_v) }
+        return res
+    }
+    let at: u64 = 0u64
+    let bf: u32 = flags | CHUNK_START
+    while len - at > BLOCK_LEN {
+        cv = mix_cv_x4(
+            cv[0], cv[1],
+            std.simd.u32x4.load(bytes, at), std.simd.u32x4.load(bytes, at + 16u64),
+            std.simd.u32x4.load(bytes, at + 32u64), std.simd.u32x4.load(bytes, at + 48u64),
+            c_lo, c_hi, 64u32, bf)
+        bf = flags
+        at += BLOCK_LEN
+    }
+    let rem: u64 = len - at
+    let res_v: [simd<u32, 4>; 2] = mix_partial_x4(cv, bytes, at, rem, c_lo, c_hi, flags | CHUNK_END | end_flag)
+    let res: [u32; 8] = cv_x4_to_words(res_v)
+    if blake3_is_keyed(flags) { blake3_wipe_x4(mut cv); blake3_wipe_x4(mut res_v) }
+    res
+}
+
+@overflow(wrap)
+priv fn hash_single_chunk(key: [u32; 8], flags: u32, bytes: [u8]) -> [u8; 32]
+    requires bytes.len <= CHUNK_LEN {
+    words_to_bytes32(compress_partial_chunk(key, flags, bytes, 0, ROOT))
+}
+
+/// Reduces a complete power-of-two subtree (`8 <= n_chunks <= GSTACK4_CHUNKS`) on `wasm32`
+/// starting at `counter` using the 4-wide `simd<u32, 4>` pipeline.
+@overflow(wrap)
+priv fn subtree_cv_x4_span(key: [u32; 8], flags: u32, bytes: [u8], at_in: u64, n_chunks: u64, counter: u64) -> [u32; 8]
+    requires n_chunks >= 8 && n_chunks <= GSTACK4_CHUNKS && at_in <= bytes.len && n_chunks * CHUNK_LEN <= bytes.len - at_in {
+    let kv: [simd<u32, 4>; 8] = splat_key_x4(key)
+    let gstack: [[simd<u32, 4>; 8]; 11] = [[std.simd.u32x4.splat(0u32); 8]; 11]
+    let gdepth: u64 = 0
+    let batch: u64 = 0
+    let at: u64 = at_in
+    let batches: u64 = n_chunks >> 2
+    loop () {
+        if batch == batches { break }
+        compress_4chunks_x4_into(mut gstack[gdepth], kv, bytes, at, counter + (batch << 2), flags)
+        at = at + 4 * CHUNK_LEN
+        batch = batch + 1
+        gdepth = gdepth + 1
+        for _ in 0..batch.trailing_zeros() {
+            gdepth = gdepth - 1
+            merge_gstack4_top(kv, mut gstack, gdepth - 1, flags)
+        }
+        continue()
+    }
+    collapse4_to_cv(gstack[0], key, flags)
+}
+
+/// Reduces a complete power-of-two subtree (`32 <= n_chunks <= GSTACK_CHUNKS`) on native targets
+/// starting at `counter` using the 16-wide `simd<u32, 8>` leaf and parent pipeline.
+@overflow(wrap)
+priv fn subtree_cv_x16_span(key: [u32; 8], flags: u32, bytes: [u8], at_in: u64, n_chunks: u64, counter: u64) -> [u32; 8]
+    requires n_chunks >= 32 && n_chunks <= GSTACK_CHUNKS && at_in <= bytes.len && n_chunks * CHUNK_LEN <= bytes.len - at_in {
+    let gstack: [[[u32; 16]; 8]; 9] = [[[0u32; 16]; 8]; 9]
+    let gdepth: u64 = 0
+    let batch: u64 = 0
+    let at: u64 = at_in
+    let batches: u64 = n_chunks >> 4
+    loop () {
+        if batch == batches { break }
+        compress_16chunks_into(mut gstack[gdepth], key, bytes, at, counter + (batch << 4), flags)
+        at = at + 16 * CHUNK_LEN
+        batch = batch + 1
+        gdepth = gdepth + 1
+        for _ in 0..batch.trailing_zeros() {
+            gdepth = gdepth - 1
+            merge_gstack_top(key, mut gstack, gdepth - 1, flags)
+        }
+        continue()
+    }
+    collapse16_to_cv(gstack[0], key, flags)
+}
+
+@overflow(wrap)
+priv fn subtree_cv(key: [u32; 8], flags: u32, bytes: [u8], counter: u64) -> [u32; 8]
+    requires bytes.len >= CHUNK_LEN && (bytes.len & (CHUNK_LEN - 1)) == 0 {
+    let len: u64 = bytes.len
+    let n_chunks: u64 = len >> 10
+    if n_chunks == 1 { return compress_chunk(key, bytes, 0, counter, flags) }
+    if n_chunks == 2 {
+        return parent_cv(
+            compress_chunk(key, bytes, 0, counter, flags),
+            compress_chunk(key, bytes, CHUNK_LEN, counter + 1, flags),
+            key, flags)
+    }
+    if n_chunks == 4 {
+        let g: [simd<u32, 4>; 8] = [std.simd.u32x4.splat(0); 8]
+        compress_4chunks_x4_key_into(mut g, key, bytes, 0, counter, flags)
+        let cv: [u32; 8] = collapse4_to_cv(g, key, flags)
+        blake3_wipe_x4_if_keyed(mut g, flags)
+        return cv
+    }
+    if std.os.target_os() == 3u8 {
+        if n_chunks <= GSTACK4_CHUNKS { return subtree_cv_x4_span(key, flags, bytes, 0, n_chunks, counter) }
+        let span_bytes: u64 = GSTACK4_CHUNKS * CHUNK_LEN
+        let stack: [[u32; 8]; 54] = [[0u32; 8]; 54]
+        let depth: u64 = 0
+        let done: u64 = 0
+        let at: u64 = 0
+        loop () {
+            if at == len { break }
+            let cv: [u32; 8] = subtree_cv_x4_span(key, flags, bytes, at, GSTACK4_CHUNKS, counter + (done << GSTACK4_SHIFT))
+            done = done + 1
+            for _ in 0..done.trailing_zeros() {
+                depth = depth - 1
+                cv = parent_cv(stack[depth], cv, key, flags)
+            }
+            stack[depth] = cv
+            depth = depth + 1
+            at = at + span_bytes
+            continue()
+        }
+        return stack[0]
+    }
+    if n_chunks == 8 {
+        let g: [[u32; 8]; 8] = [[0u32; 8]; 8]
+        compress_8chunks_into(mut g, key, bytes, 0, counter, flags)
+        return collapse8_to_cv(g, key, flags)
+    }
+    if n_chunks == 16 {
+        let g: [[u32; 16]; 8] = [[0u32; 16]; 8]
+        compress_16chunks_into(mut g, key, bytes, 0, counter, flags)
+        return collapse16_to_cv(g, key, flags)
+    }
+    if n_chunks <= GSTACK_CHUNKS { return subtree_cv_x16_span(key, flags, bytes, 0, n_chunks, counter) }
+    let span_bytes: u64 = GSTACK_CHUNKS * CHUNK_LEN
+    let stack: [[u32; 8]; 54] = [[0u32; 8]; 54]
+    let depth: u64 = 0
+    let done: u64 = 0
+    let at: u64 = 0
+    loop () {
+        if at == len { break }
+        let cv: [u32; 8] = subtree_cv_x16_span(key, flags, bytes, at, GSTACK_CHUNKS, counter + (done << GSTACK_SHIFT))
+        done = done + 1
+        for _ in 0..done.trailing_zeros() {
+            depth = depth - 1
+            cv = parent_cv(stack[depth], cv, key, flags)
+        }
+        stack[depth] = cv
+        depth = depth + 1
+        at = at + span_bytes
+        continue()
+    }
+    stack[0]
+}
+
+/// Non-root chaining value of a single plain BLAKE3 chunk (`0..=BLAKE3_CHUNK_LEN` bytes) at
+/// chunk index `counter`. For a single-chunk message that is itself the root, call
+/// [[std.hash.blake3]] instead so the final block carries `ROOT`.
+pub fn std.hash.blake3_chunk_cv(bytes: [u8], counter: u64) -> [u32; 8]
+    requires bytes.len <= BLAKE3_CHUNK_LEN {
+    if bytes.len == CHUNK_LEN {
+        compress_chunk(IV, bytes, 0, counter, 0)
+    } else {
+        compress_partial_chunk(IV, 0, bytes, counter, 0)
+    }
+}
+
+/// Non-root chaining value of a complete plain BLAKE3 subtree of `2^k` full 1,024-byte chunks
+/// starting at chunk index `counter` (aligned to `2^k`), using the native SIMD kernels (or 4-wide
+/// SIMD on `wasm32`). For a partial or empty chunk, call [[std.hash.blake3_chunk_cv]].
+pub fn std.hash.blake3_subtree_cv(bytes: [u8], counter: u64) -> [u32; 8]
+    requires bytes.len >= BLAKE3_CHUNK_LEN
+        && (bytes.len & (BLAKE3_CHUNK_LEN - 1u64)) == 0u64
+        && ((bytes.len >> 10u64) & ((bytes.len >> 10u64) - 1u64)) == 0u64
+        && (counter & ((bytes.len >> 10u64) - 1u64)) == 0u64 {
+    subtree_cv(IV, 0, bytes, counter)
+}
+
+/// Non-root parent chaining value merging two sibling plain BLAKE3 subtree chaining values.
+pub fn std.hash.blake3_parent_cv(left: [u32; 8], right: [u32; 8]) -> [u32; 8] {
+    parent_cv(left, right, IV, 0)
+}
+
+/// Final 32-byte plain BLAKE3 root digest for a tree whose two top-level subtrees have chaining
+/// values `left` and `right` (applies `PARENT | ROOT`). For single-chunk inputs
+/// (`<= BLAKE3_CHUNK_LEN` bytes), call [[std.hash.blake3]] instead.
+pub fn std.hash.blake3_parent_root(left: [u32; 8], right: [u32; 8]) -> [u8; 32] {
+    let o: Blake3Output = parent_output(left, right, IV, 0)
+    words_to_bytes32(compress_cv(o.cv, o.block, 0, o.block_len, o.flags | ROOT))
+}
+
+pub fn std.hash.blake3(bytes: [u8]) -> [u8; 32] {
+    if bytes.len <= CHUNK_LEN { hash_single_chunk(IV, 0, bytes) } else { hash_multi_chunk(IV, 0, bytes) }
+}
+
+/// Whether `flags` carries a keyed or derive-key domain bit (excludes structural flags such as
+/// `CHUNK_START`, `CHUNK_END`, `PARENT`, and `ROOT`, so unkeyed `Blake3` skips scratch wipes).
+@inline(always)
+priv fn blake3_is_keyed(flags: u32) -> bool {
+    (flags & (KEYED_HASH | DERIVE_KEY_CONTEXT | DERIVE_KEY_MATERIAL)) != 0u32
+}
+
+@inline
+priv fn blake3_wipe_words(mut k: [u32; 8]) { std.mem.volatile_zero_slice(mut k) }
+
+/// Wipes a 16-word buffer in place via volatile memset so LLVM cannot DSE any element.
+@inline
+priv fn blake3_wipe_words16(mut k: [u32; 16]) { std.mem.volatile_zero_slice(mut k) }
+priv fn blake3_wipe_g8(mut g: [[u32; 8]; 8]) { for i in 0..8 { blake3_wipe_words(mut g[i]) } }
+priv fn blake3_wipe_g16(mut g: [[u32; 16]; 8]) { for i in 0..8 { blake3_wipe_words16(mut g[i]) } }
+/// Opaque zero-and-indexed-read wipe for power-of-two `simd<u32, 4>` scratch slices (matching
+/// `std/crypto/aes.blood`; `simd` types do not implement `std.mem.Zeroable`). Uses a bitmask
+/// instead of `%` so no integer division instruction is emitted.
+@inline(always)
+priv fn blake3_wipe_x4(mut v: [simd<u32, 4>]) requires v.len > 0u64 && (v.len & (v.len - 1u64)) == 0u64 {
+    let mask: u64 = v.len - 1u64
+    let z = std.simd.u32x4.splat(0u32.black_box()); let seen = z
+    for item in mut v { item = z }
+    for i in 0u64..v.len { seen = seen | v[i.black_box() & mask] }
+    let _ = std.simd.u32x4.reduce_add(seen).black_box()
+}
+priv fn blake3_wipe_x8(mut v: [simd<u32, 8>; 8]) {
+    let z = std.simd.u32x8.splat(0u32.black_box()); let seen = z
+    for i in 0u64..8u64 { v[i] = z }
+    for i in 0u64..8u64 { seen = seen | v[i.black_box() & 7u64] }
+    let _ = std.simd.u32x8.reduce_add(seen).black_box()
+}
+
+/// Wipes a local `Blake3Output`'s chaining value (which holds `key` on parent roots) and block
+/// buffer in place via volatile memset so LLVM cannot DSE the wipe.
+priv fn blake3_wipe_output(mut o: Blake3Output) {
+    blake3_wipe_words(mut o.cv)
+    blake3_wipe_words16(mut o.block)
+}
+
+/// Wipes `v` when `flags` is keyed, keeping callers branch-free before returning a sibling value
+/// so return-slot homing places that value directly in `%__sret`.
+@inline(always)
+priv fn blake3_wipe_x4_if_keyed(mut v: [simd<u32, 4>; 8], flags: u32) {
+    if blake3_is_keyed(flags) { blake3_wipe_x4(mut v) }
+}
+
+/// Wipes `o` when `flags` is keyed, keeping callers branch-free before returning a sibling value
+/// so return-slot homing places that value directly in `%__sret`.
+@inline(always)
+priv fn blake3_wipe_output_if_keyed(mut o: Blake3Output, flags: u32) {
+    if blake3_is_keyed(flags) { blake3_wipe_output(mut o) }
+}
+
+/// Wiped multi-chunk one-shot for `blake3_keyed`, `blake3_derive_key`, and
+/// `blake3_derive_key_from_cv` so 2-chunk (`1025..=2048` B)
+/// and exact 4/8/16-chunk inputs use the fast/SIMD paths while wiping local chaining values, blocks,
+/// groups, and outputs in place (by-value callee arguments remain best-effort, matching `Blake3.volatile_zero`).
+@overflow(wrap)
+priv fn hash_multi_chunk_keyed(key: [u32; 8], flags: u32, bytes: [u8]) -> [u8; 32] {
+    let len: u64 = bytes.len
+    if len > CHUNK_LEN && len <= 2 * CHUNK_LEN {
+        let c0: [u32; 8] = compress_chunk(key, bytes, 0, 0, flags)
+        let c1: [u32; 8] = compress_partial_chunk(key, flags, bytes[CHUNK_LEN..len], 1, 0)
+        let m: [u32; 16] = [
+            c0[0], c0[1], c0[2], c0[3], c0[4], c0[5], c0[6], c0[7],
+            c1[0], c1[1], c1[2], c1[3], c1[4], c1[5], c1[6], c1[7],
+        ]
+        defer blake3_wipe_words16(mut m)
+        let out: [u8; 32] = words_to_bytes32(compress_cv(key, m, 0, BLOCK_LEN.to_u32(), flags | PARENT | ROOT))
+        blake3_wipe_words(mut c0); blake3_wipe_words(mut c1)
+        return out
+    }
+    if len == 4 * CHUNK_LEN {
+        let cvs: [[u32; 8]; 4] = compress_4chunks(key, bytes, 0, 0, flags)
+        let p0: [u32; 8] = parent_cv(cvs[0], cvs[1], key, flags)
+        let p1: [u32; 8] = parent_cv(cvs[2], cvs[3], key, flags)
+        let o: Blake3Output = parent_output(p0, p1, key, flags)
+        let out: [u8; 32] = words_to_bytes32(compress_cv(o.cv, o.block, 0, o.block_len, o.flags | ROOT))
+        for i in 0..4 { blake3_wipe_words(mut cvs[i]) }
+        blake3_wipe_words(mut p0); blake3_wipe_words(mut p1); blake3_wipe_output(mut o)
+        return out
+    }
+    if std.os.target_os() != 3u8 {
+        if len == 8 * CHUNK_LEN {
+            let g: [[u32; 8]; 8] = [[0u32; 8]; 8]
+            compress_8chunks_into(mut g, key, bytes, 0, 0, flags)
+            let o: Blake3Output = empty_output()
+            collapse8_output_into(g, key, flags, mut o)
+            let out: [u8; 32] = words_to_bytes32(compress_cv(o.cv, o.block, 0, o.block_len, o.flags | ROOT))
+            blake3_wipe_g8(mut g)
+            blake3_wipe_output(mut o)
+            return out
+        }
+        if len == 16 * CHUNK_LEN {
+            let g: [[u32; 16]; 8] = [[0u32; 16]; 8]
+            compress_16chunks_into(mut g, key, bytes, 0, 0, flags)
+            let o: Blake3Output = empty_output()
+            collapse16_output_into(g, key, flags, mut o)
+            let out: [u8; 32] = words_to_bytes32(compress_cv(o.cv, o.block, 0, o.block_len, o.flags | ROOT))
+            blake3_wipe_g16(mut g)
+            blake3_wipe_output(mut o)
+            return out
+        }
+    }
+    let h: std.hash.Blake3 = hasher(key, flags)
+    defer h.volatile_zero()
+    h.update(bytes)
+    h.finish()
+}
+
+pub fn std.hash.blake3_keyed(key: [u8; 32], bytes: [u8]) -> [u8; 32] {
+    let k: [u32; 8] = key_words(key)
+    defer blake3_wipe_words(mut k)
+    if bytes.len <= CHUNK_LEN {
+        hash_single_chunk(k, KEYED_HASH, bytes)
+    } else {
+        hash_multi_chunk_keyed(k, KEYED_HASH, bytes)
+    }
+}
+
+/// First two words of the derived key for four little-endian input words.
+/// Keep fixed-size identities in registers. A known domain and type can
+/// reduce the whole derivation to a pair of constants in the caller.
+@inline(always)
+fn std.hash.blake3_tag(key: [u32; 8], a: u64, b: u64, c: u64, e: u64) -> (u64, u64) {
+    let z: simd<u32, 4> = std.simd.u32x4.splat(0)
+    let r: [simd<u32, 4>; 4] = mix_rows(
+        std.simd.u32x4.load_slice(key, 0), std.simd.u32x4.load_slice(key, 4),
+        std.simd.u32x4.from_array([a.to_u32(), (a >> 32).to_u32(), b.to_u32(), (b >> 32).to_u32()]),
+        std.simd.u32x4.from_array([c.to_u32(), (c >> 32).to_u32(), e.to_u32(), (e >> 32).to_u32()]),
+        z, z, 0, 0, 32, DERIVE_KEY_MATERIAL | CHUNK_START | CHUNK_END | ROOT)
+    let out: [u32; 4] = std.simd.u32x4.to_array(r[0] ^ r[2])
+    (out[0].to_u64() | (out[1].to_u64() << 32), out[2].to_u64() | (out[3].to_u64() << 32))
+}
+
+/// A 32-byte key derived from `material` using a precomputed 8-word context chaining value (such
+/// as one folded at compile time with [[std.hash.derive_key_cv_short]]), without initializing a
+/// streaming `Blake3` for single-chunk inputs. Uses BLAKE3's `DERIVE_KEY_MATERIAL` flag; for a
+/// keyed MAC under a 32-byte key, use [[std.hash.blake3_keyed]].
+@inline
+pub fn std.hash.blake3_derive_key_from_cv(cv: [u32; 8], material: [u8]) -> [u8; 32] {
+    if material.len <= CHUNK_LEN {
+        hash_single_chunk(cv, DERIVE_KEY_MATERIAL, material)
+    } else {
+        hash_multi_chunk_keyed(cv, DERIVE_KEY_MATERIAL, material)
+    }
+}
+
+/// A 32-byte key derived from `material` for `context` (see `Blake3.derive_key`).
+pub fn std.hash.blake3_derive_key(context: str, material: [u8]) -> [u8; 32] {
+    let k: [u32; 8] = derive_key_cv(context)
+    defer blake3_wipe_words(mut k)
+    std.hash.blake3_derive_key_from_cv(k, material)
+}
+
+// --- XXH64 (RFC 8878 §3.1.1 / Yann Collet xxHash64) ---
+
+priv const XXH64_P1: u64 = 11400714785074694791;
+priv const XXH64_P2: u64 = 14029467366897019727;
+priv const XXH64_P3: u64 = 1609587929392839161;
+priv const XXH64_P4: u64 = 9650029242287828579;
+priv const XXH64_P5: u64 = 2870177450012600261;
+
+@inline
+@overflow(wrap)
+priv fn xxh64_round(acc: u64, value: u64) -> u64 {
+    (acc + value * XXH64_P2).rotate_left(31) * XXH64_P1
+}
+
+/// Consumes full 32-byte XXH64 stripes and returns bytes processed.
+/// Kept as a single 32-byte loop (avoiding a manual 256-byte unroll, which causes LLVM's SLP
+/// vectorizer on AVX2 to emulate 64-bit multiply with `vpmuludq` and 64-bit rotate with
+/// shifts instead of scalar `imul`/`rorx`).
+@inline
+@overflow(wrap)
+priv fn xxh64_stripes(data: [u8], mut a: u64, mut b: u64, mut c: u64, mut d: u64) -> u64 {
+    let n: u64 = data.len
+    let at: u64 = 0
+    if n >= 32 {
+        let end32: u64 = n - 32
+        while at <= end32 {
+            a = xxh64_round(a, std.bytes.load_u64_le(data, at)); b = xxh64_round(b, std.bytes.load_u64_le(data, at + 8))
+            c = xxh64_round(c, std.bytes.load_u64_le(data, at + 16)); d = xxh64_round(d, std.bytes.load_u64_le(data, at + 24))
+            at += 32
+        }
+    }
+    at
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn xxh64_merge(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    let s: u64 = a.rotate_left(1) + b.rotate_left(7) + c.rotate_left(12) + d.rotate_left(18)
+    s = (s ^ xxh64_round(0, a)) * XXH64_P1 + XXH64_P4
+    s = (s ^ xxh64_round(0, b)) * XXH64_P1 + XXH64_P4
+    s = (s ^ xxh64_round(0, c)) * XXH64_P1 + XXH64_P4
+    (s ^ xxh64_round(0, d)) * XXH64_P1 + XXH64_P4
+}
+
+@inline(always) @overflow(wrap) priv fn xxh64_tail_u64(h: u64, v: u64) -> u64 { (h ^ xxh64_round(0, v)).rotate_left(27) * XXH64_P1 + XXH64_P4 }
+@inline(always) @overflow(wrap) priv fn xxh64_tail_u8(h: u64, b: u8) -> u64 { (h ^ (b.to_u64() * XXH64_P5)).rotate_left(11) * XXH64_P1 }
+
+@inline(always)
+@overflow(wrap)
+priv fn xxh64_avalanche(h_in: u64) -> u64 {
+    let h: u64 = (h_in ^ (h_in >> 33)) * XXH64_P2
+    h = (h ^ (h >> 29)) * XXH64_P3
+    h ^ (h >> 32)
+}
+
+/// Finalizes a `0..=31`-byte trailing slice `tail[at_in..end]` and total length into merged state `h_in`.
+/// All callers (`xxh64`, `xxh64_long`, `Xxh64.finish`) maintain `end - at_in < 32`, keeping the
+/// argument count at 5 so LLVM does not spill stripe accumulators into `vpmuludq` emulation.
+@inline(always)
+@overflow(wrap)
+priv fn xxh64_finish_tail(tail: [u8], at_in: u64, end: u64, total: u64, h_in: u64) -> u64
+    requires at_in <= end && end <= tail.len && end - at_in < 32 {
+    let h: u64 = h_in + total
+    let at: u64 = at_in
+    if at < end {
+        if end - at >= 16 {
+            h = xxh64_tail_u64(h, std.bytes.load_u64_le(tail, at))
+            h = xxh64_tail_u64(h, std.bytes.load_u64_le(tail, at + 8))
+            at += 16
+        }
+        if end - at >= 8 { h = xxh64_tail_u64(h, std.bytes.load_u64_le(tail, at)); at += 8 }
+        if end - at >= 4 { h = (h ^ (std.bytes.load_u32_le(tail, at).to_u64() * XXH64_P1)).rotate_left(23) * XXH64_P2 + XXH64_P3; at += 4 }
+        if at < end { h = xxh64_tail_u8(h, tail[at]); at += 1 }
+        if at < end { h = xxh64_tail_u8(h, tail[at]); at += 1 }
+        if at < end { h = xxh64_tail_u8(h, tail[at]) }
+    }
+    xxh64_avalanche(h)
+}
+
+/// Streaming 64-bit xxHash (`XXH64`). `update` absorbs arbitrary byte slices; `finish`
+/// returns the digest of everything added so far without consuming the hasher.
+// Interleave `a..d` with scalar metadata so LLVM's SLP vectorizer does not emit 256-bit
+// `vpmuludq` emulation for contiguous 4x`u64` lane loads/stores in `Xxh64.update`.
+@derive(Copy)
+pub struct std.hash.Xxh64 {
+    priv a: u64,
+    priv seed: u64,
+    priv b: u64,
+    priv total: u64,
+    priv c: u64,
+    priv fill: u64,
+    priv d: u64,
+    priv buf: [u8; 32],
+}
+
+@inline
+@overflow(wrap)
+pub fn std.hash.Xxh64.new(seed: u64) -> std.hash.Xxh64 {
+    std.hash.Xxh64 {
+        a: seed + XXH64_P1 + XXH64_P2,
+        b: seed + XXH64_P2,
+        c: seed,
+        d: seed - XXH64_P1,
+        seed,
+        total: 0,
+        buf: [0; 32],
+        fill: 0,
+    }
+}
+
+@overflow(wrap)
+pub fn std.hash.Xxh64.update(mut h: std.hash.Xxh64, data: [u8]) {
+    let len: u64 = data.len
+    if len == 0 { return }
+    h.total += len
+    let fill: u64 = h.fill
+    if fill > 0 && fill < 32 {
+        let room: u64 = 32 - fill
+        if len < room {
+            copy_short_bytes(mut h.buf, fill, data, 0, len)
+            h.fill = fill + len
+            return
+        }
+    }
+    // Load the four lanes into local scalars so LLVM keeps scalar `imul`/`rorx` instead of
+    // SLP-vectorizing struct field loads/stores into AVX2 `vpmuludq` emulation.
+    let a: u64 = h.a; let b: u64 = h.b; let c: u64 = h.c; let d: u64 = h.d
+    let at: u64 = 0
+    if fill > 0 && fill < 32 {
+        let room: u64 = 32 - fill
+        copy_short_bytes(mut h.buf, fill, data, 0, room)
+        a = xxh64_round(a, std.bytes.load_u64_le(h.buf, 0))
+        b = xxh64_round(b, std.bytes.load_u64_le(h.buf, 8))
+        c = xxh64_round(c, std.bytes.load_u64_le(h.buf, 16))
+        d = xxh64_round(d, std.bytes.load_u64_le(h.buf, 24))
+        at = room
+    }
+    if len - at >= 32 {
+        at += xxh64_stripes(data[at..len], mut a, mut b, mut c, mut d)
+    }
+    h.a = a; h.b = b; h.c = c; h.d = d
+    let tail: u64 = len - at
+    if tail > 0 { copy_short_bytes(mut h.buf, 0, data, at, tail) }
+    h.fill = tail
+}
+
+@inline
+@overflow(wrap)
+pub fn std.hash.Xxh64.finish(h: std.hash.Xxh64) -> u64 {
+    let acc: u64 = if h.total >= 32 { xxh64_merge(h.a, h.b, h.c, h.d) } else { h.seed + XXH64_P5 }
+    xxh64_finish_tail(h.buf, 0, h.fill, h.total, acc)
+}
+
+/// Kept out of line so one-shot [[std.hash.xxh64]] on `< 32`-byte inputs stays a zero-frame leaf
+/// and tail-calls directly here for `>= 32` bytes.
+@inline(never)
+@overflow(wrap)
+priv fn xxh64_long(data: [u8], seed: u64) -> u64 requires data.len >= 32 {
+    let a: u64 = seed + XXH64_P1 + XXH64_P2
+    let b: u64 = seed + XXH64_P2
+    let c: u64 = seed
+    let d: u64 = seed - XXH64_P1
+    let used: u64 = xxh64_stripes(data, mut a, mut b, mut c, mut d)
+    xxh64_finish_tail(data, used, data.len, data.len, xxh64_merge(a, b, c, d))
+}
+
+/// One-shot 64-bit xxHash (`XXH64`) over `data` with `seed`.
+@overflow(wrap)
+pub fn std.hash.xxh64(data: [u8], seed: u64) -> u64 {
+    let n: u64 = data.len
+    if n >= 32 { return xxh64_long(data, seed) }
+    xxh64_finish_tail(data, 0, n, n, seed + XXH64_P5)
+}
+
+// --- CRC-32C (Castagnoli, RFC 3720 / RFC 4960) ---
+
+priv const CRC32C_POLY: u32 = 0x82f6_3b78u32
+/// Slicing-by-16 Castagnoli CRC-32C tables (16 KiB): `CRC32C_T[k][n]` is the remainder of byte
+/// `n` after `8 * (k + 1)` shift-and-xor steps of `CRC32C_POLY`.
+priv const CRC32C_T: [[u32; 256]; 16] = crc32c_tables()
+/// Byte-slice tables advancing a CRC-32C state by 64 zero bytes (`M^512`, 4 KiB).
+priv const CRC32C_SHIFT64: [[u32; 256]; 4] = crc32c_make_shift(9u64)
+/// Byte-slice tables advancing a CRC-32C state by 1,024 zero bytes (`M^8192`, 4 KiB).
+priv const CRC32C_SHIFT1024: [[u32; 256]; 4] = crc32c_make_shift(13u64)
+
+priv fn crc32c_tables() -> [[u32; 256]; 16] {
+    let all: [[u32; 256]; 16] = [[0u32; 256]; 16]
+    let base: [u32; 256] = [0u32; 256]
+    for n in 0u64..256u64 {
+        let c: u32 = n.to_u32()
+        for _ in 0u64..8u64 {
+            c = if (c & 1u32) != 0u32 { (c >> 1) ^ CRC32C_POLY } else { c >> 1 }
+        }
+        base[n] = c
+    }
+    all[0] = base
+    for k in 1u64..16u64 {
+        let prev_row: [u32; 256] = all[k - 1u64]
+        let row: [u32; 256] = [0u32; 256]
+        for n in 0u64..256u64 {
+            let prev: u32 = prev_row[n]
+            row[n] = (prev >> 8) ^ base[(prev & 0xffu32).to_u64()]
+        }
+        all[k] = row
+    }
+    all
+}
+
+priv fn crc32c_gf2_mul_vec(mat: [u32; 32], vec: u32) -> u32 {
+    let sum: u32 = 0u32
+    let v: u32 = vec
+    for i in 0u64..32u64 {
+        if v == 0u32 { break }
+        if (v & 1u32) != 0u32 { sum ^= mat[i] }
+        v >>= 1u32
+    }
+    sum
+}
+
+/// Precomputed byte-slice lookup table for advancing a CRC-32C state by `2^sq_steps` zero bits.
+priv fn crc32c_make_shift(sq_steps: u64) -> [[u32; 256]; 4] {
+    let m: [u32; 32] = [0u32; 32]
+    m[0] = CRC32C_POLY
+    for i in 1u64..32u64 { m[i] = 1u32 << (i - 1u64).to_u32() }
+    for _ in 0u64..sq_steps {
+        let sq: [u32; 32] = [0u32; 32]
+        for i in 0u64..32u64 { sq[i] = crc32c_gf2_mul_vec(m, m[i]) }
+        m = sq
+    }
+    let tbl: [[u32; 256]; 4] = [[0u32; 256]; 4]
+    for k in 0u64..4u64 {
+        let t: [u32; 256] = [0u32; 256]
+        for b in 0u64..8u64 {
+            let bit: u64 = 1u64 << b
+            let col: u32 = m[k * 8u64 + b]
+            for v in 0u64..bit { t[v | bit] = t[v] ^ col }
+        }
+        tbl[k] = t
+    }
+    tbl
+}
+
+/// Applies a precomputed 4x256 zero-extension table to `c`; helpers below use `@overflow(wrap)`
+/// strictly for bitwise/modular CRC-32C ops and slice offsets bounded by `requires`/loop guards.
+@inline(always)
+@overflow(wrap)
+priv fn crc32c_shift(tbl: [[u32; 256]; 4], c: u32) -> u32 {
+    (tbl[0][(c & 255u32).to_u64()] ^ tbl[1][((c >> 8) & 255u32).to_u64()])
+        ^ (tbl[2][((c >> 16) & 255u32).to_u64()] ^ tbl[3][(c >> 24).to_u64()])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn crc32c_step8_at(c: u32, d: [u8], i: u64) -> u32
+    requires i <= d.len && 8u64 <= d.len - i {
+    let w: u32 = std.bytes.load_u32_le(d, i) ^ c
+    ((CRC32C_T[7][(w & 255u32).to_u64()] ^ CRC32C_T[6][((w >> 8) & 255u32).to_u64()])
+        ^ (CRC32C_T[5][((w >> 16) & 255u32).to_u64()] ^ CRC32C_T[4][(w >> 24).to_u64()]))
+        ^ ((CRC32C_T[3][d[i + 4u64].to_u64()] ^ CRC32C_T[2][d[i + 5u64].to_u64()])
+            ^ (CRC32C_T[1][d[i + 6u64].to_u64()] ^ CRC32C_T[0][d[i + 7u64].to_u64()]))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn crc32c_step16(c: u32, d: [u8], i: u64) -> u32
+    requires i <= d.len && 16u64 <= d.len - i {
+    let w: u32 = std.bytes.load_u32_le(d, i) ^ c
+    CRC32C_T[15][(w & 255u32).to_u64()] ^ CRC32C_T[14][((w >> 8) & 255u32).to_u64()]
+        ^ CRC32C_T[13][((w >> 16) & 255u32).to_u64()] ^ CRC32C_T[12][(w >> 24).to_u64()]
+        ^ CRC32C_T[11][d[i + 4u64].to_u64()] ^ CRC32C_T[10][d[i + 5u64].to_u64()]
+        ^ CRC32C_T[9][d[i + 6u64].to_u64()] ^ CRC32C_T[8][d[i + 7u64].to_u64()]
+        ^ CRC32C_T[7][d[i + 8u64].to_u64()] ^ CRC32C_T[6][d[i + 9u64].to_u64()]
+        ^ CRC32C_T[5][d[i + 10u64].to_u64()] ^ CRC32C_T[4][d[i + 11u64].to_u64()]
+        ^ CRC32C_T[3][d[i + 12u64].to_u64()] ^ CRC32C_T[2][d[i + 13u64].to_u64()]
+        ^ CRC32C_T[1][d[i + 14u64].to_u64()] ^ CRC32C_T[0][d[i + 15u64].to_u64()]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn crc32c_4x_lanes(c0_in: u32, d: [u8], at: u64, lane: u64, shift_tbl: [[u32; 256]; 4]) -> u32
+    requires lane <= 1024u64 && (lane & 7u64) == 0u64 && at <= d.len && lane * 4u64 <= d.len - at {
+    let s0: [u8] = d[at..at + lane]; let s1: [u8] = d[at + lane..at + lane * 2u64]
+    let s2: [u8] = d[at + lane * 2u64..at + lane * 3u64]; let s3: [u8] = d[at + lane * 3u64..at + lane * 4u64]
+    let c0: u32 = c0_in; let c1: u32 = 0u32; let c2: u32 = 0u32; let c3: u32 = 0u32
+    let k: u64 = 0u64
+    while k < lane {
+        c0 = crc32c_step8_at(c0, s0, k); c1 = crc32c_step8_at(c1, s1, k)
+        c2 = crc32c_step8_at(c2, s2, k); c3 = crc32c_step8_at(c3, s3, k)
+        k += 8u64
+    }
+    let r1: u32 = c1 ^ crc32c_shift(shift_tbl, c0)
+    c3 ^ crc32c_shift(shift_tbl, c2 ^ crc32c_shift(shift_tbl, r1))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn crc32c_tail(c_in: u32, d: [u8], i_in: u64) -> u32 requires i_in <= d.len {
+    let c: u32 = c_in; let n: u64 = d.len; let i: u64 = i_in
+    while n - i >= 16u64 { c = crc32c_step16(c, d, i); i += 16u64 }
+    if n - i >= 8u64 { c = crc32c_step8_at(c, d, i); i += 8u64 }
+    if n - i >= 4u64 {
+        let w: u32 = std.bytes.load_u32_le(d, i) ^ c
+        c = CRC32C_T[3][(w & 255u32).to_u64()] ^ CRC32C_T[2][((w >> 8) & 255u32).to_u64()]
+            ^ CRC32C_T[1][((w >> 16) & 255u32).to_u64()] ^ CRC32C_T[0][(w >> 24).to_u64()]
+        i += 4u64
+    }
+    if i < n { c = CRC32C_T[0][((c ^ d[i].to_u32()) & 0xffu32).to_u64()] ^ (c >> 8); i += 1u64 }
+    if i < n { c = CRC32C_T[0][((c ^ d[i].to_u32()) & 0xffu32).to_u64()] ^ (c >> 8); i += 1u64 }
+    if i < n { c = CRC32C_T[0][((c ^ d[i].to_u32()) & 0xffu32).to_u64()] ^ (c >> 8) }
+    c ^ 0xffff_ffffu32
+}
+
+@overflow(wrap)
+priv fn crc32c_long(crc: u32, d: [u8]) -> u32 {
+    let c: u32 = crc ^ 0xffff_ffffu32; let n: u64 = d.len; let i: u64 = 0u64
+    while n - i >= 4096u64 { c = crc32c_4x_lanes(c, d, i, 1024u64, CRC32C_SHIFT1024); i += 4096u64 }
+    while n - i >= 256u64 { c = crc32c_4x_lanes(c, d, i, 64u64, CRC32C_SHIFT64); i += 256u64 }
+    crc32c_tail(c, d, i)
+}
+
+/// CRC-32C (Castagnoli, reflected polynomial `0x82f6_3b78`, initial `0xffff_ffff`, final XOR
+/// `0xffff_ffff`) used by SCTP and iSCSI (RFC 3720 / RFC 4960): `crc32c("123456789")` is
+/// `0xe306_9283`.
+@inline
+pub fn std.hash.crc32c(d: [u8]) -> u32 {
+    std.hash.crc32c_from(0, d)
+}
+
+/// Continues a CRC-32C checksum via 4-way parallel slicing-by-8 (`4x1024` and `4x64`),
+/// slicing-by-16, and a straight-line 0..15-byte tail: `crc32c_from(crc32c(a), b)` is `crc32c`
+/// of `a` followed by `b`, matching [[std.hash.crc32_from]]. Pure Blood, zero heap allocations.
+@overflow(wrap)
+pub fn std.hash.crc32c_from(crc: u32, d: [u8]) -> u32 {
+    let n: u64 = d.len()
+    if n == 0u64 { return crc }
+    if n >= 256u64 { return crc32c_long(crc, d) }
+    crc32c_tail(crc ^ 0xffff_ffffu32, d, 0u64)
+}

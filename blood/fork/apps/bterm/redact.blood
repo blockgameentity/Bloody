@@ -1,0 +1,432 @@
+/// Stdio output helpers, auth-header zeroization, fail-closed URL redaction, and HTTP/WebSocket
+/// error formatting for `bterm` (`namespace bterm`).
+namespace bterm
+
+priv fn dm_zeroize_auth(move auth_header: Option<str>) {
+    match move auth_header {
+        .Some(v) => std.text.zeroize(mut v),
+        .None => (),
+    }
+}
+
+priv fn dm_write_stderr(text: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_err_bytes(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn dm_write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn dm_report_io(label: str, err: std.sys.IoError) needs { std.Log } {
+    let msg: str = std.text.show(err)
+    std.Log.log(.Warn, "bterm", label, [.Str("error", msg)])
+}
+
+priv fn dm_is_scheme_char(b: u8, first: bool) -> bool {
+    let alpha: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+    if first || alpha {
+        return alpha
+    }
+    (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
+}
+
+priv fn dm_is_safe_url_part_byte(b: u8) -> bool {
+    b > 0x20u8 && b != 0x7Fu8 && b != '"' && b != '\'' && b != '\\' && b != '<' && b != '>'
+}
+
+priv fn dm_is_url_end_byte(b: u8) -> bool {
+    // Only stop on ASCII whitespace/control or angle/double quotes; RFC 3986 brackets, sub-delims,
+    // and backslashes remain inside the token so IPv6, bracketed queries, and userinfo cannot leak.
+    b <= 0x20u8 || b == 0x7Fu8 || b == '"' || b == '<' || b == '>'
+}
+
+priv fn dm_is_url_lead_byte(b: u8) -> bool {
+    b <= 0x20u8 || b == 0x7Fu8 || b == '"' || b == '\'' || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == '<' || b == '>' || b == '=' || b == ':' || b == ',' || b == ';'
+}
+
+priv const DM_MAILTO_LEN: u64 = 7
+
+priv fn dm_has_mailto_prefix(text: str, i: u64, n: u64) -> bool {
+    if i + DM_MAILTO_LEN > n {
+        return false
+    }
+    (text.byte(i) | 0x20u8) == 'm'
+        && (text.byte(i + 1u64) | 0x20u8) == 'a'
+        && (text.byte(i + 2u64) | 0x20u8) == 'i'
+        && (text.byte(i + 3u64) | 0x20u8) == 'l'
+        && (text.byte(i + 4u64) | 0x20u8) == 't'
+        && (text.byte(i + 5u64) | 0x20u8) == 'o'
+        && text.byte(i + 6u64) == ':'
+}
+
+priv fn dm_double_slash_has_auth_hint(text: str, pos: u64, n: u64) -> bool {
+    let p: u64 = pos + 2u64
+    while p < n {
+        let b: u8 = text.byte(p)
+        if b == '/' || b == '?' || b == '#' || dm_is_url_end_byte(b) {
+            return false
+        }
+        if b == '@' || b == ':' {
+            return true
+        }
+        p += 1u64
+    }
+    false
+}
+
+@derive(Copy)
+priv enum DoubleSlashMatch {
+    Any,
+    AuthHint,
+}
+
+/// Returns the recognized prefix length when `pos` starts a scheme-relative `//` (`2`) or
+/// `mailto:` (`DM_MAILTO_LEN`) token under `slash`.
+priv fn dm_schemeless_or_mailto_len(
+    text: str,
+    pos: u64,
+    n: u64,
+    slash: DoubleSlashMatch,
+) -> Option<u64> {
+    if pos + 1 < n && text.byte(pos) == '/' && text.byte(pos + 1) == '/' {
+        let matched = match slash {
+            .Any => true,
+            .AuthHint => dm_double_slash_has_auth_hint(text, pos, n),
+        }
+        return if matched { .Some(2) } else { .None }
+    }
+    if dm_has_mailto_prefix(text, pos, n) {
+        return .Some(DM_MAILTO_LEN)
+    }
+    .None
+}
+
+/// Returns true when `pos` starts an embedded `//`, `mailto:`, or `scheme://` token.
+/// `no_scheme_before` memoizes the furthest failed scheme scan so callers remain O(n).
+/// With `DoubleSlashMatch.AuthHint` (mid-path without a preceding lead delimiter), benign
+/// repeated slashes such as `https://a.example//foo` are ignored unless the segment holds `@` or `:`.
+priv fn dm_url_starts_at(
+    text: str,
+    pos: u64,
+    n: u64,
+    mut no_scheme_before: u64,
+    slash: DoubleSlashMatch,
+) -> bool {
+    if dm_schemeless_or_mailto_len(text, pos, n, slash) is .Some(_) {
+        return true
+    }
+    if pos < n && pos >= no_scheme_before {
+        let b0: u8 = text.byte(pos)
+        if dm_is_scheme_char(b0, true) {
+            let p: u64 = pos + 1u64
+            while p < n && dm_is_scheme_char(text.byte(p), false) {
+                p += 1u64
+            }
+            if p + 2u64 < n && text.byte(p) == ':' && text.byte(p + 1u64) == '/' && text.byte(p + 2u64) == '/' {
+                return true
+            }
+            no_scheme_before = p
+        }
+    }
+    false
+}
+
+priv fn dm_is_safe_host_port(raw: str, start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    let i: u64 = start
+    if raw.byte(i) == '[' {
+        i += 1u64
+        let inner: u64 = i
+        while i < end && raw.byte(i) != ']' {
+            if !dm_is_safe_url_part_byte(raw.byte(i)) {
+                return false
+            }
+            i += 1u64
+        }
+        if i == inner || i >= end {
+            return false
+        }
+        let lit: str = raw[inner..i].clone()
+        if !(http.parse_ip(lit) is .Some(http.Ip.V6 { .. })) {
+            return false
+        }
+        i += 1u64
+    } else {
+        while i < end && raw.byte(i) != ':' {
+            let b: u8 = raw.byte(i)
+            if !dm_is_safe_url_part_byte(b) || b == '[' || b == ']' {
+                return false
+            }
+            i += 1u64
+        }
+        if i == start {
+            return false
+        }
+    }
+    if i == end {
+        return true
+    }
+    if raw.byte(i) != ':' {
+        return false
+    }
+    i += 1u64
+    let port_len: u64 = end - i
+    if port_len == 0u64 || port_len > 5u64 || raw.byte(i) == '0' {
+        return false
+    }
+    let port: u64 = 0u64
+    while i < end {
+        let b: u8 = raw.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        port = port * 10u64 + (b - '0').to_u64()
+        i += 1u64
+    }
+    port <= 65_535u64
+}
+
+/// Fail-closed URL redactor for logs: accepts `scheme://[userinfo@]host[:port][/path][?q][#f]`,
+/// strips up to the final `@` in the authority (terminated only by `/`, `?`, or `#`) plus any
+/// query and fragment, and returns `"<redacted>"` for malformed, schemeless, scheme-relative, or
+/// opaque (e.g. `mailto:`) inputs.
+priv fn dm_redact_url(raw: str) -> str {
+    let n: u64 = raw.len()
+    let si: u64 = 0u64
+    while si < n && dm_is_scheme_char(raw.byte(si), si == 0u64) {
+        si += 1u64
+    }
+    if si == 0u64 || si + 2u64 >= n || raw.byte(si) != ':' || raw.byte(si + 1u64) != '/' || raw.byte(si + 2u64) != '/' {
+        return "<redacted>"
+    }
+    let auth_start: u64 = si + 3u64
+    let auth_end: u64 = auth_start
+    let last_at: Option<u64> = .None
+    while auth_end < n {
+        let b: u8 = raw.byte(auth_end)
+        if b == '/' || b == '?' || b == '#' {
+            break
+        }
+        if b == '@' {
+            last_at = .Some(auth_end)
+        }
+        auth_end += 1u64
+    }
+    let host_start: u64 = match last_at {
+        .Some(at) => at + 1u64,
+        .None => auth_start,
+    }
+    if !dm_is_safe_host_port(raw, host_start, auth_end) {
+        return "<redacted>"
+    }
+    let path_end: u64 = auth_end
+    let no_scheme_before: u64 = 0u64
+    while path_end < n {
+        let b: u8 = raw.byte(path_end)
+        if b == '?' || b == '#' {
+            break
+        }
+        if !dm_is_safe_url_part_byte(b) {
+            return "<redacted>"
+        }
+        if dm_url_starts_at(raw, path_end, n, mut no_scheme_before, .AuthHint) {
+            return "<redacted>"
+        }
+        path_end += 1u64
+    }
+    if host_start == auth_start && path_end == n {
+        return raw.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(auth_start + (path_end - host_start))
+    out.push_str(raw[0u64..auth_start])
+    out.push_str(raw[host_start..path_end])
+    out.into_str_lossy()
+}
+
+/// Redacts embedded `scheme://...`, scheme-relative `//...`, and `mailto:...` tokens inside a
+/// formatted diagnostic string using fail-closed `dm_redact_url`.
+priv fn dm_redact_urls(text: str) -> str {
+    let n: u64 = text.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let emit_from: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let at_lead: bool = i == emit_from || dm_is_url_lead_byte(text.byte(i - 1u64))
+        let matched: Option<(u64, u64)> = if i + 2 < n && text.byte(i) == ':' && text.byte(i + 1) == '/' && text.byte(i + 2) == '/' {
+            let start = i
+            while start > emit_from && dm_is_scheme_char(text.byte(start - 1), false) {
+                start -= 1
+            }
+            while start < i && !dm_is_scheme_char(text.byte(start), true) {
+                start += 1
+            }
+            if start < i { .Some((start, i + 3)) } else { .None }
+        } else if dm_schemeless_or_mailto_len(text, i, n, if at_lead { .Any } else { .AuthHint }) is .Some(plen) {
+            .Some((i, i + plen))
+        } else {
+            .None
+        }
+        if matched is .Some((start, prefix_end)) {
+            let end = prefix_end
+            // Keep valid RFC 3986 userinfo up through the last '@' inside a scheme:// authority
+            // intact so `dm_redact_url` strips it as a unit instead of splitting before '@'.
+            let auth_last_at: Option<u64> = if i > start {
+                let ap: u64 = i + 3u64
+                let found: Option<u64> = .None
+                while ap < n {
+                    let ab: u8 = text.byte(ap)
+                    if ab == '/' || ab == '?' || ab == '#' || dm_is_url_end_byte(ab) {
+                        break
+                    }
+                    if ab == '@' {
+                        found = .Some(ap)
+                    }
+                    ap += 1u64
+                }
+                found
+            } else {
+                .None
+            }
+            let in_query_or_fragment: bool = false
+            let no_scheme_next: u64 = 0u64
+            let no_scheme_cur: u64 = 0u64
+            while end < n {
+                let b: u8 = text.byte(end)
+                if dm_is_url_end_byte(b) {
+                    break
+                }
+                if b == '?' || b == '#' {
+                    in_query_or_fragment = true
+                }
+                let in_userinfo: bool = match auth_last_at {
+                    .Some(at) => end <= at,
+                    .None => false,
+                }
+                if !in_query_or_fragment && !in_userinfo {
+                    if dm_is_url_lead_byte(b) && dm_url_starts_at(text, end + 1, n, mut no_scheme_next, .Any) {
+                        break
+                    }
+                    if dm_url_starts_at(text, end, n, mut no_scheme_cur, .AuthHint) {
+                        break
+                    }
+                }
+                end += 1u64
+            }
+            if emit_from == 0u64 {
+                out = std.bytes.Bytes.with_capacity(n)
+            }
+            out.push_str(text[emit_from..start])
+            let tok: str = text[start..end].clone()
+            out.push_str(dm_redact_url(tok))
+            emit_from = end
+            i = end
+            continue
+        }
+        i += 1u64
+    }
+    if emit_from == 0u64 {
+        return text.clone()
+    }
+    out.push_str(text[emit_from..n])
+    out.into_str_lossy()
+}
+
+priv fn dm_format_fetch_error(move err: http.FetchError) -> str {
+    let sanitized: http.FetchError = match move err {
+        .BadUrl(url) => .BadUrl(dm_redact_url(url)),
+        .Insecure(url) => .Insecure(dm_redact_url(url)),
+        .BadRedirect(_) => .BadRedirect("<redacted>"),
+        other => other,
+    }
+    dm_redact_urls(std.text.show(sanitized))
+}
+
+priv fn dm_format_ws_error(move err: http.WsConnError) -> str {
+    match move err {
+        .Protocol(pe) => {
+            let sanitized: http.WsError = match move pe {
+                .BadUrl(url) => .BadUrl(dm_redact_url(url)),
+                other => other,
+            }
+            dm_redact_urls(std.text.show(sanitized))
+        }
+        .Transport(te) => dm_format_fetch_error(move te),
+    }
+}
+
+priv fn dm_format_client_error(move err: http.ClientError) -> str {
+    // Format the already-redacted URL before scrubbing the suffix so trailing `:` delimiters
+    // on pathless URLs (e.g. `https://ex.com: HTTP 500`) are not re-parsed as part of the host.
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    match move err {
+        .Request { method, url, kind } => {
+            out.push_str(http.method_name(method))
+            out.push_byte(' ')
+            out.push_str(dm_redact_url(url))
+            out.push_str(": ")
+            match move kind {
+                .InvalidUrl(_) => out.push_str("invalid url"),
+                .InvalidHeader(_) => out.push_str("invalid header"),
+                .BadRedirect(_) => out.push_str("bad redirect"),
+                .Downgrade(target) => {
+                    out.push_str("https redirect to http: ")
+                    out.push_str(dm_redact_url(target))
+                }
+                other => out.push_str(dm_redact_urls(std.text.show(other))),
+            }
+        }
+        .Response { method, url, status, kind, .. } => {
+            out.push_str(http.method_name(method))
+            out.push_byte(' ')
+            out.push_str(dm_redact_url(url))
+            out.push_str(": HTTP ")
+            out.push_u64(status.to_u64())
+            match move kind {
+                .Status => {
+                    let reason: str = http.reason(status)
+                    if reason.len() > 0u64 {
+                        out.push_byte(' ')
+                        out.push_str(reason)
+                    }
+                }
+                .BodyTooLarge { seen, max } => {
+                    out.push_str(": body of ")
+                    out.push_u64(seen)
+                    out.push_str(" bytes over ")
+                    out.push_u64(max)
+                }
+                .Decode(detail) => {
+                    out.push_str(": decode: ")
+                    out.push_str(dm_redact_urls(detail))
+                }
+                .Malformed(detail) => {
+                    out.push_str(": malformed: ")
+                    out.push_str(dm_redact_urls(detail))
+                }
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn dm_report_ws(label: str, move err: http.WsConnError) needs { std.Log } {
+    let msg: str = dm_format_ws_error(move err)
+    std.Log.log(.Warn, "bterm", label, [.Str("error", msg)])
+}
+
+priv fn dm_report_client(label: str, move err: http.ClientError) needs { std.Log } {
+    let msg: str = dm_format_client_error(move err)
+    std.Log.log(.Warn, "bterm", label, [.Str("error", msg)])
+}

@@ -1,0 +1,1927 @@
+/// Work-stealing parallel directory traversal for `bfd` over `pkg/walk/par_walk.blood`
+/// (`walk.StealShared`, `walk.StealWorker`, `walk.DirJob`, `walk.compute_fd_plan`), with zero-slab
+/// `DirCursor` streaming under `-I`/`-u`, generation-tagged refcounted `walk.DigBank` ignore snapshot
+/// recycling + 2-slot per-worker cache, `-L` ancestor `(dev, ino)` cycle avoidance, and 64 KiB
+/// per-worker output buffering flushed through one mutex with zero interleaved lines.
+namespace bfd
+
+priv const PAR_DENT_CHUNK: u64 = 32_768
+priv const SCRATCH_RETAIN_CAP: u64 = 131_072
+/// Maximum directories scanned inline on thread 0 before waking sibling workers (unless the
+/// breadth-first frontier already reached `PAR_FANOUT_THRESHOLD`). Small trees finish with zero
+/// thread creation or futex traffic; larger trees reach full fanout within a few directories.
+priv const PAR_INLINE_DIR_BUDGET: u64 = 64u64
+priv const PAR_FANOUT_THRESHOLD: u64 = 24u64
+
+priv enum ParDiag {
+    ReadErr(str),
+    DepthCap(str),
+    /// `-L` found a symlinked directory that names one of its own ancestors: it is never printed
+    /// and never entered, and `--show-errors` says why, as `fd` does.
+    Loop(str),
+}
+
+@derive(Copy)
+priv struct DevIno {
+    dev: u64,
+    ino: u64,
+}
+
+@derive(Copy)
+priv enum OutMode {
+    Stdout,
+    Capture,
+}
+
+priv struct ParOut {
+    mode: OutMode,
+    captured: std.bytes.Bytes,
+    found: bool,
+    count: u64,
+    /// `--max-results`'s cap (`0` for none) and the tickets left under it. Every worker draws one
+    /// ticket per record at this one mutex, so `N` stays a global cap while the walk stays
+    /// parallel; a per-worker count would print up to `workers × N`.
+    limit: u64,
+    remaining: u64,
+    epipe: bool,
+    io_err: Option<std.sys.IoError>,
+}
+
+priv struct ParRunOutcome {
+    captured: std.bytes.Bytes,
+    diags: Vec<ParDiag>,
+    found: bool,
+    count: u64,
+    epipe: bool,
+    /// The effective worker count (`1` for the sorted single-worker DFS; above one the queue
+    /// fans out across threads). `--max-results` never lowers it.
+    workers: u64,
+    /// Ignore snapshots still owned when the run ended: `0` on a run that consumed every job.
+    dig_live: u64,
+}
+
+priv struct ParRoot {
+    base_dir_sep: std.bytes.Bytes,
+    shown_prefix: std.bytes.Bytes,
+    /// `-p`'s subject prefix: this root resolved against the current directory once, with a
+    /// trailing separator. Empty when no `-p` search asked.
+    abs_prefix: std.bytes.Bytes,
+    root_ig: walk.RootIgnore,
+    root_anc: Vec<DevIno>,
+}
+
+/// One worker's records before they reach the shared writer: a [[Sink]] holds the bytes and the
+/// counts, and [[flush_par_buf]] publishes them.
+priv struct ParWorkerBuf {
+    sink: Sink,
+    diags: Vec<ParDiag>,
+}
+
+priv struct ParWorkerScratch {
+    dent_buf: std.bytes.Bytes,
+    dent_eof: std.bytes.Bytes,
+    dir_spans: Vec<u64>,
+    names: std.bytes.Bytes,
+    items: Vec<walk.RawDirItem>,
+    kept_items: Vec<walk.RawDirItem>,
+    child_jobs: Vec<walk.DirJob>,
+    dir_disp: std.bytes.Bytes,
+    /// `-p`'s absolute subject and the record it prints, both rebuilt in place per entry.
+    path_buf: std.bytes.Bytes,
+    disp_buf: std.bytes.Bytes,
+    match_buf: std.bytes.Bytes,
+    /// `-p`'s absolute subject for a root that is a single file (a walk's entries use the root's
+    /// prefix instead), rebuilt in place.
+    abs_buf: std.bytes.Bytes,
+    empty_buf: std.bytes.Bytes,
+    ig_scratch: walk.EntryScratch,
+    cached_dig_id0: u64,
+    cached_dig0: walk.DirIgnore,
+    cached_dig_id1: u64,
+    cached_dig1: walk.DirIgnore,
+    cache_turn: bool,
+    st: std.sys.CStat,
+}
+
+priv fn ParWorkerBuf.new(opts: Options) -> ParWorkerBuf {
+    ParWorkerBuf { sink: Sink.new_parallel(opts), diags: [] }
+}
+
+priv fn ParWorkerScratch.new() -> ParWorkerScratch {
+    ParWorkerScratch {
+        dent_buf: std.bytes.Bytes.new(),
+        dent_eof: std.bytes.Bytes.new(),
+        dir_spans: [],
+        names: std.bytes.Bytes.new(),
+        items: [],
+        kept_items: [],
+        child_jobs: [],
+        dir_disp: std.bytes.Bytes.with_capacity(256),
+        path_buf: std.bytes.Bytes.new(),
+        disp_buf: std.bytes.Bytes.new(),
+        match_buf: std.bytes.Bytes.new(),
+        abs_buf: std.bytes.Bytes.new(),
+        empty_buf: std.bytes.Bytes.new(),
+        ig_scratch: walk.EntryScratch.new(),
+        cached_dig_id0: 0u64,
+        cached_dig0: walk.DirIgnore.root(false),
+        cached_dig_id1: 0u64,
+        cached_dig1: walk.DirIgnore.root(false),
+        cache_turn: false,
+        st: std.sys.zero_stat(),
+    }
+}
+
+@inline
+priv fn shrink_par_scratch(mut ws: ParWorkerScratch) {
+    if ws.dent_buf.cap() > SCRATCH_RETAIN_CAP { ws.dent_buf = std.bytes.Bytes.new() }
+    if ws.names.cap() > SCRATCH_RETAIN_CAP { ws.names = std.bytes.Bytes.new() }
+    if ws.match_buf.cap() > SCRATCH_RETAIN_CAP { ws.match_buf = std.bytes.Bytes.new() }
+    if ws.disp_buf.cap() > SCRATCH_RETAIN_CAP { ws.disp_buf = std.bytes.Bytes.new() }
+    if ws.abs_buf.cap() > SCRATCH_RETAIN_CAP { ws.abs_buf = std.bytes.Bytes.new() }
+    if ws.dir_disp.cap() > SCRATCH_RETAIN_CAP { ws.dir_disp = std.bytes.Bytes.new() }
+    if ws.path_buf.cap() > SCRATCH_RETAIN_CAP { ws.path_buf = std.bytes.Bytes.new() }
+    if ws.items.len() > 4096 { ws.items = [] }
+    if ws.kept_items.len() > 4096 { ws.kept_items = [] }
+    if ws.dir_spans.len() > 4096 { ws.dir_spans = [] }
+    if ws.dent_eof.cap() > SCRATCH_RETAIN_CAP { ws.dent_eof = std.bytes.Bytes.new() }
+}
+
+/// The auto worker count macOS stops at. APFS serializes metadata work, so a 16-core Mac spends
+/// more time contending for the filesystem than it gains workers past this; Linux keeps every
+/// core up to `walk.MAX_WORKERS`.
+priv const DARWIN_AUTO_WORKERS_CAP: u64 = 8u64
+
+/// The cap a bare `-j 0` count stops at on this host: `DARWIN_AUTO_WORKERS_CAP` on macOS, the
+/// walker's own `MAX_WORKERS` (which also bounds `RLIMIT_NOFILE` pinning) everywhere else.
+priv fn auto_worker_cap() -> u64 {
+    if std.os.macos() { DARWIN_AUTO_WORKERS_CAP } else { walk.MAX_WORKERS }
+}
+
+/// The worker count a bare `-j 0` asks for: every CPU, up to [[auto_worker_cap]]. An explicit
+/// `-j N` never passes through here, so it is honored as written on every host.
+priv fn auto_workers(cpus: u64) -> u64 {
+    let cap: u64 = auto_worker_cap()
+    if cpus < 1u64 {
+        1u64
+    } else if cpus > cap {
+        cap
+    } else {
+        cpus
+    }
+}
+
+/// The plan `-j` asks for: `0` is [[auto_workers]], an explicit `N` is `N` exactly (the walker
+/// still bounds it by `MAX_WORKERS` and the descriptor budget, never by a host's auto cap).
+priv fn resolve_par_plan(requested: u64) -> walk.FdPlan needs { std.os.Libc } {
+    if requested == 1 {
+        return walk.FdPlan { workers: 1, pin_budget: 0 }
+    }
+    let req: u64 = if requested == 0 { auto_workers(std.os.cpu_count()) } else { requested }
+    walk.compute_fd_plan(req)
+}
+
+priv fn report_par_diags(diags: Vec<ParDiag>) needs { std.sys.Stdio } {
+    for d in diags {
+        match d {
+            ParDiag.ReadErr(p) => std.sys.Stdio.eprintln("bfd: $p could not be read"),
+            ParDiag.DepthCap(p) => std.sys.Stdio.eprintln("bfd: $p: maximum search depth (${walk.MAX_DEPTH}) exceeded"),
+            ParDiag.Loop(p) => std.sys.Stdio.eprintln("bfd: File system loop found: $p points to an ancestor"),
+        }
+    }
+}
+
+priv fn drain_str_diags(mut errs: Vec<str>, mut diags: Vec<ParDiag>) {
+    let rev: Vec<str> = []
+    while errs.len() > 0 {
+        match (try errs.pop()) {
+            .Ok(e) => rev.push(move e),
+            .Err(NotFound {}) => break,
+        }
+    }
+    while rev.len() > 0 {
+        match (try rev.pop()) {
+            .Ok(e) => diags.push(ParDiag.ReadErr(move e)),
+            .Err(NotFound {}) => break,
+        }
+    }
+}
+
+priv fn drain_diags(mut src: Vec<ParDiag>, mut dst: Vec<ParDiag>) {
+    let rev: Vec<ParDiag> = []
+    while src.len() > 0 {
+        match (try src.pop()) {
+            .Ok(d) => rev.push(move d),
+            .Err(NotFound {}) => break,
+        }
+    }
+    while rev.len() > 0 {
+        match (try rev.pop()) {
+            .Ok(d) => dst.push(move d),
+            .Err(NotFound {}) => break,
+        }
+    }
+}
+
+/// Appends the flavor's trailing separator (`'/'` on POSIX, `'\\'` on Windows) unless `raw` is
+/// empty, already ends with a separator, or is a bare Windows drive-relative prefix (`C:`).
+priv fn ensure_trailing_slash_in(flavor: std.path.PathFlavor, raw: [u8]) -> std.bytes.Bytes {
+    if raw.len == 0 || std.path.is_sep_in(flavor, raw[raw.len - 1]) || is_bare_win_drive_in(flavor, raw) {
+        return bytes_from_slice(raw)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len + 1)
+    out.push_bytes(raw)
+    out.push_byte(sep_byte_in(flavor))
+    out
+}
+
+priv fn compute_shown_prefix_in(
+    flavor: std.path.PathFlavor, raw_root: [u8], cwd: str, keep_cwd_pfx: bool,
+) -> (std.bytes.Bytes, std.bytes.Bytes) {
+    let base_sep: std.bytes.Bytes = ensure_trailing_slash_in(flavor, raw_root)
+    let bv: [u8] = base_sep.view_of()
+    if cwd.len > 0 {
+        let resolved: std.bytes.Bytes = resolve_abs_bytes_in(flavor, cwd, bv)
+        let abs_pfx: std.bytes.Bytes = ensure_trailing_slash_in(flavor, resolved.view_of())
+        return (base_sep, abs_pfx)
+    }
+    if keep_cwd_pfx || !has_dotslash_in(flavor, bv) {
+        return (base_sep.clone(), base_sep)
+    }
+    let stripped: std.bytes.Bytes = bytes_from_slice(strip_cwd_display(bv))
+    (base_sep, stripped)
+}
+
+priv fn compute_shown_prefix(raw_root: [u8], cwd: str, keep_cwd_pfx: bool) -> (std.bytes.Bytes, std.bytes.Bytes) {
+    compute_shown_prefix_in(std.path.host_flavor(), raw_root, cwd, keep_cwd_pfx)
+}
+
+priv fn make_bfd_root_job(raw_root: [u8], root_idx: u64) -> walk.DirJob {
+    let pc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_root.len + 1)
+    pc.push_bytes(raw_root)
+    let end: u32 = pc.len().to_u32()
+    pc.push_byte(0u8)
+    walk.DirJob {
+        ticket: 0u32,
+        parent_ticket: 0u32,
+        entry_ord: 0u32,
+        depth: 0u32,
+        parent_pin: .None,
+        known_dev: root_idx,
+        pre_own_dsize: 0u64,
+        path_cstr: pc,
+        leaf_off: end,
+        rel_off: end,
+        need_own_stat: false,
+        follow_self: true,
+    }
+}
+
+priv fn format_raw_child_path(base_dir_sep: [u8], dir_rel: [u8], leaf: [u8]) -> str {
+    let extra: u64 = if dir_rel.len > 0 { dir_rel.len + 1 } else { 0 }
+    let sep: u8 = sep_byte_in(std.path.host_flavor())
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base_dir_sep.len + extra + leaf.len)
+    b.push_bytes(base_dir_sep)
+    if dir_rel.len > 0 {
+        b.push_bytes(dir_rel)
+        b.push_byte(sep)
+    }
+    b.push_bytes(leaf)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+@inline
+priv fn fill_dir_disp(shown_prefix: [u8], dir_rel: [u8], mut dir_disp: std.bytes.Bytes) {
+    dir_disp.clear()
+    dir_disp.push_bytes(shown_prefix)
+    if dir_rel.len > 0 {
+        dir_disp.push_bytes(dir_rel)
+        dir_disp.push_byte(sep_byte_in(std.path.host_flavor()))
+    }
+}
+
+priv fn dir_self_dev_ino(dir: std.os.DirFd) -> Option<DevIno> needs { std.os.Libc } {
+    try {
+        let st: std.sys.CStat = dir.borrow().fstat()?
+        .Some(DevIno { dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st) })
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+priv fn child_target_dev_ino(
+    dir: std.os.DirFd, buf: std.bytes.Bytes, off: u64, len: u64, mut st: std.sys.CStat,
+) -> Option<DevIno> needs { std.os.Libc } {
+    try {
+        dir.fstatat_in(buf, off, len, mut st, 0i32)?
+        .Some(DevIno { dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st) })
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+/// The `st_dev` of the directory open as `dir`, `--one-file-system`'s reference point.
+priv fn dir_dev_of(dir: std.os.DirFd) -> Option<u64> needs { std.os.Libc } {
+    match dir_self_dev_ino(dir) {
+        .Some(id) => .Some(id.dev),
+        .None => .None,
+    }
+}
+
+/// Whether `--one-file-system` makes `names[off..off + len]` a mount boundary: a child directory
+/// whose `st_dev` differs from the directory that would open it is never entered (the same skip
+/// `bgrep` makes in `ade58e421`). `-L` stats the link's target, the directory the walk would
+/// enter; a child that cannot be stated is not skipped here, so opening it reports the error.
+priv fn child_crosses_mount(
+    dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64, follow: bool, parent_dev: u64,
+) -> bool needs { std.os.Libc } {
+    let flags: i32 = if follow { 0i32 } else { std.os.AT_SYMLINK_NOFOLLOW }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    try {
+        dir.fstatat_in(names, off, len, mut st, flags)?
+        std.sys.stat_dev(st) != parent_dev
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+@inline
+priv fn anc_contains(anc: [DevIno], needle: DevIno) -> bool {
+    for a in anc {
+        if a.dev == needle.dev && a.ino == needle.ino { return true }
+    }
+    false
+}
+
+/// Whether a directory whose own identity is known may descend: an unknown identity (a failed
+/// `fstatat`) and any strict ancestor are refused, so the check fails closed, never open.
+priv fn anc_may_descend(known: bool, id: DevIno, strict: [DevIno]) -> bool {
+    known && !anc_contains(strict, id)
+}
+
+/// Releases the ignore snapshots that queued jobs a cancel or early stop abandoned still hold, so
+/// a run cut short by `--max-results` or `EPIPE` strands none of them for the rest of the walk.
+priv fn release_job_vec_digs(dig_mx: std.sync.Mutex<walk.DigBank>, jobs: [walk.DirJob]) {
+    let any: bool = false
+    for j in jobs {
+        if j.pre_own_dsize != 0u64 { any = true; break }
+    }
+    if !any { return }
+    dig_mx.with(|mut bank: walk.DigBank| {
+        for j in jobs {
+            if j.pre_own_dsize != 0u64 {
+                walk.bank_dec_one(mut bank, j.pre_own_dsize)
+            }
+        }
+    })
+}
+
+@inline
+priv fn ensure_cached_dig(
+    dig_mx: std.sync.Mutex<walk.DigBank>,
+    dig_id: u64,
+    mut ws: ParWorkerScratch,
+) -> bool {
+    if ws.cached_dig_id0 == dig_id { return false }
+    if ws.cached_dig_id1 == dig_id { return true }
+    let snap: walk.DirIgnore = dig_mx.with(|mut bank: walk.DigBank| -> walk.DirIgnore {
+        bank.snapshot(dig_id)
+    })
+    if !ws.cache_turn {
+        ws.cached_dig0 = move snap
+        ws.cached_dig_id0 = dig_id
+        ws.cache_turn = true
+        false
+    } else {
+        ws.cached_dig1 = move snap
+        ws.cached_dig_id1 = dig_id
+        ws.cache_turn = false
+        true
+    }
+}
+
+priv fn check_and_extend_anc(
+    anc_mx: std.sync.Mutex<Vec<Vec<DevIno>>>,
+    root_anc: [DevIno],
+    anc_id: u32,
+    cid: DevIno,
+    want_child: bool,
+) -> (bool, u32) {
+    if anc_id == 0u32 {
+        if anc_contains(root_anc, cid) { return (true, 0u32) }
+        if !want_child { return (false, 0u32) }
+        let id: u32 = anc_mx.with(|mut tbl: Vec<Vec<DevIno>>| -> u32 {
+            let next: Vec<DevIno> = Vec.with_capacity(root_anc.len + 1)
+            for a in root_anc { next.push(a) }
+            next.push(cid)
+            tbl.push(move next)
+            tbl.len().to_u32()
+        })
+        return (false, id)
+    }
+    let idx: u64 = anc_id.to_u64() - 1
+    anc_mx.with(|mut tbl: Vec<Vec<DevIno>>| -> (bool, u32) {
+        if anc_contains(tbl[idx].view_of(), cid) {
+            return (true, 0u32)
+        }
+        if !want_child {
+            return (false, 0u32)
+        }
+        let next: Vec<DevIno> = Vec.with_capacity(tbl[idx].len() + 1)
+        for a in tbl[idx] { next.push(a) }
+        next.push(cid)
+        tbl.push(move next)
+        (false, tbl.len().to_u32())
+    })
+}
+
+/// The opened `dir`'s own `(dev, ino)` checked against its strict ancestors: a directory swapped
+/// for a symlink to an ancestor between the pre-open `fstatat` and the `openat` is caught here,
+/// because this reads the descriptor actually opened. Returns `.None` on a cycle (or a failed
+/// `fstatat`, failing closed), else the ancestor-chain id naming this directory, reusing
+/// `cur_anc_id` when its chain already ends in the opened identity.
+priv fn opened_dir_ancestor(
+    anc_mx: std.sync.Mutex<Vec<Vec<DevIno>>>,
+    root_anc: [DevIno],
+    cur_anc_id: u32,
+    parent_anc_id: u32,
+    dir: std.os.DirFd,
+) -> Option<u32> needs { std.os.Libc } {
+    let self_id: DevIno = match dir_self_dev_ino(dir) {
+        .Some(id) => id,
+        .None => return .None,
+    }
+    let strict_ok: bool = if parent_anc_id == 0u32 {
+        anc_may_descend(true, self_id, root_anc)
+    } else {
+        anc_mx.with(|mut tbl: Vec<Vec<DevIno>>| -> bool {
+            anc_may_descend(true, self_id, tbl[parent_anc_id.to_u64() - 1u64].view_of())
+        })
+    }
+    if !strict_ok { return .None }
+    if cur_anc_id != 0u32 {
+        let reuse: bool = anc_mx.with(|mut tbl: Vec<Vec<DevIno>>| -> bool {
+            let chain: [DevIno] = tbl[cur_anc_id.to_u64() - 1u64].view_of()
+            chain.len > 0u64 && chain[chain.len - 1u64].dev == self_id.dev && chain[chain.len - 1u64].ino == self_id.ino
+        })
+        if reuse { return .Some(cur_anc_id) }
+    }
+    let next_id: u32 = anc_mx.with(|mut tbl: Vec<Vec<DevIno>>| -> u32 {
+        let next: Vec<DevIno> = if parent_anc_id == 0u32 {
+            Vec.with_capacity(root_anc.len + 1u64)
+        } else {
+            Vec.with_capacity(tbl[parent_anc_id.to_u64() - 1u64].len() + 1u64)
+        }
+        if parent_anc_id == 0u32 {
+            for a in root_anc { next.push(a) }
+        } else {
+            for a in tbl[parent_anc_id.to_u64() - 1u64] { next.push(a) }
+        }
+        next.push(self_id)
+        tbl.push(move next)
+        tbl.len().to_u32()
+    })
+    .Some(next_id)
+}
+
+priv fn empty_entry_in_dir(
+    dir: std.os.DirFd, leaf: [u8], kind: std.sys.FileKind, follow: bool, mut buf: std.bytes.Bytes,
+) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    if kind is std.sys.FileKind.Dir {
+        let sub: std.os.DirFd = if follow {
+            dir.open_dir_at_bytes(leaf)?
+        } else {
+            dir.open_dir_at_nofollow_bytes(leaf)?
+        }
+        defer std.os.DirFd.close_quiet(move sub)
+        if buf.len() < EMPTY_DIR_CHUNK { buf = std.bytes.Bytes.zeroed(EMPTY_DIR_CHUNK) }
+        let cur: std.os.DirCursor = std.os.DirCursor.new()
+        cur.next(sub, mut buf, EMPTY_DIR_CHUNK)? is .None
+    } else if kind is std.sys.FileKind.File {
+        let flags: i32 = if follow { 0i32 } else { std.os.AT_SYMLINK_NOFOLLOW }
+        std.sys.stat_meta(dir.fstatat_bytes(leaf, flags)?).len == 0
+    } else {
+        false
+    }
+}
+
+priv fn write_par_out(mut po: ParOut, view: [u8]) -> bool needs { std.sys.Stdio } {
+    match po.mode {
+        OutMode.Capture => { po.captured.push_bytes(view); true },
+        OutMode.Stdout => try {
+            let ok: bool = std.sys.Stdio.write_out_or_broken_pipe(view)?
+            if !ok { po.epipe = true }
+            ok
+        } catch {
+            std.sys.IoError { kind, path } => {
+                po.io_err = .Some(std.sys.IoError { kind, path }.with_path("<stdout>"))
+                false
+            },
+        },
+    }
+}
+
+/// Hands this worker's buffer to the shared writer, counting the records it held; `false` once the
+/// writer saw `EPIPE` or a write error, which stops the run.
+priv fn flush_par_buf(
+    mut wb: ParWorkerBuf,
+    out_mx: std.sync.Mutex<ParOut>,
+    stop: std.sync.Atomic<u32>,
+) -> bool needs { std.sys.Stdio } {
+    if !sink_has_pending(wb.sink) && wb.sink.count == 0 { return true }
+    let cnt: u64 = wb.sink.count
+    wb.sink.count = 0
+    let bview: [u8] = wb.sink.buf.view_of()
+    let sview: [u8] = if wb.sink.stage_len > 0u64 { wb.sink.stage.slice_u8(0u64, wb.sink.stage_len) } else { b"" }
+    let keep_going: bool = out_mx.with(|mut po: ParOut| -> bool {
+        if cnt > 0 {
+            po.found = true
+            po.count += cnt
+        }
+        if po.epipe || (po.io_err is .Some(_)) { return false }
+        let ok: bool = true
+        if bview.len > 0u64 { ok = write_par_out(mut po, bview) }
+        if ok && sview.len > 0u64 { ok = write_par_out(mut po, sview) }
+        ok
+    })
+    wb.sink.buf.clear()
+    wb.sink.stage_len = 0u64
+    if !keep_going {
+        stop.store(1u32, std.sync.Ordering.Release)
+    }
+    keep_going
+}
+
+/// Appends one formatted record for this worker and publishes it when quiet, the shared result cap
+/// or a full buffer says so. An uncapped search (the common case) takes no lock per result at all:
+/// the worker formats into its own 64 KiB buffer and the shared writer only sees it when the buffer
+/// fills or the worker exits. A capped one reserves its ticket here, under the same mutex that owns
+/// the writer, before the record is formatted: exactly `--max-results` records are ever produced,
+/// whichever workers get there first, and the worker that draws the last ticket ends the walk.
+@inline
+pub fn ParWorkerBuf.emit(
+    mut wb: ParWorkerBuf,
+    prefix: [u8],
+    body: [u8],
+    lo: u64,
+    hi: u64,
+    dir: bool,
+    out_mx: std.sync.Mutex<ParOut>,
+    stop: std.sync.Atomic<u32>,
+) needs { std.sys.Stdio } {
+    // A quiet worker (or one already stopped) has nothing left to print, so it draws no ticket.
+    if wb.sink.stop { return }
+    if !wb.sink.shared {
+        wb.sink.record(prefix, body, lo, hi, dir)
+        if wb.sink.due() {
+            let _ = flush_par_buf(mut wb, out_mx, stop)
+        }
+        return
+    }
+    let (took, last): (bool, bool) = out_mx.with(|mut po: ParOut| -> (bool, bool) {
+        if po.limit == 0u64 { return (true, false) }
+        if po.remaining == 0u64 { return (false, false) }
+        po.remaining -= 1u64
+        (true, po.remaining == 0u64)
+    })
+    if !took {
+        stop.store(1u32, std.sync.Ordering.Release)
+        return
+    }
+    wb.sink.record(prefix, body, lo, hi, dir)
+    if last {
+        stop.store(1u32, std.sync.Ordering.Release)
+        let _ = flush_par_buf(mut wb, out_mx, stop)
+        return
+    }
+    if wb.sink.stop {
+        stop.store(1u32, std.sync.Ordering.Release)
+        let _ = flush_par_buf(mut wb, out_mx, stop)
+        return
+    }
+    if wb.sink.due() {
+        let _ = flush_par_buf(mut wb, out_mx, stop)
+    }
+}
+
+
+priv fn consider_file_root(
+    opts: Options,
+    pat: Pattern,
+    want_mask: u16,
+    cwd: str,
+    keep_cwd_pfx: bool,
+    raw_root: [u8],
+    kind: std.sys.FileKind,
+    mut match_buf: std.bytes.Bytes,
+    mut abs_buf: std.bytes.Bytes,
+    mut wb: ParWorkerBuf,
+    out_mx: std.sync.Mutex<ParOut>,
+    stop: std.sync.Atomic<u32>,
+) needs { std.os.Libc, std.sys.Stdio } {
+    if !root_depth_ok(opts) { return }
+    let leaf: [u8] = walk.leaf_of_bytes(raw_root)
+    let gate: EntryGate = filter_entry(want_mask, kind, leaf, opts)
+    if gate is EntryGate.Drop { return }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let is_dir: bool = kind is std.sys.FileKind.Dir
+    // The record's bytes and the text `-p` matches, decided before any probe.
+    let owned: std.bytes.Bytes = std.bytes.Bytes.new()
+    let body: [u8] = raw_root
+    if opts.absolute {
+        owned = resolve_abs_bytes_in(flavor, cwd, raw_root)
+        body = owned.view_of()
+    } else if !(keep_cwd_pfx || !has_dotslash(raw_root)) {
+        body = strip_cwd_display(raw_root)
+    }
+    let span: Span = Span { lo: 0, hi: 0 }
+    if pat.reach is .Path && !pat.is_empty() {
+        fill_abs_subject_in(flavor, cwd, raw_root, mut abs_buf)
+        let subject: [u8] = abs_buf.view_of()
+        match pattern_span_in(flavor, pat, subject, leaf, mut match_buf) {
+            .Some(sp) => span = span_in_printed(sp, subject.len, body),
+            .None => return,
+        }
+    } else {
+        match pattern_span_in(flavor, pat, body, leaf, mut match_buf) {
+            .Some(sp) => span = sp,
+            .None => return,
+        }
+    }
+    if gate is EntryGate.Probe { needs } {
+        match probe_entry_path(raw_root, needs, kind, true, opts) {
+            .Pass => (),
+            .Reject => return,
+            .ReadErr => {
+                wb.diags.push(ParDiag.ReadErr(std.text.from_utf8_lossy(raw_root)))
+                return
+            },
+        }
+    }
+    ParWorkerBuf.emit(mut wb, b"", body, span.lo, span.hi, is_dir, out_mx, stop)
+}
+
+/// One entry inside an open directory: the one filter, then the pattern, then the probes it asked
+/// for, then the one emitter. `-p` builds the absolute subject (`abs_prefix` + this entry's
+/// relative path) in `path_buf` and the printed record in `disp_buf`; every other reach matches the
+/// leaf, so no join is needed. `ws.dir_disp` already holds the printed directory. Returns whether
+/// the entry passed every filter and the pattern, which is what `--prune` reads to decide whether a
+/// matched directory may be entered (so a directory the pattern never selects is always entered).
+priv fn consider_dir_entry(
+    opts: Options,
+    pat: Pattern,
+    want_mask: u16,
+    dir: std.os.DirFd,
+    base_dir_sep: [u8],
+    abs_prefix: [u8],
+    dir_rel: [u8],
+    leaf: [u8],
+    kind: std.sys.FileKind,
+    will_descend: bool,
+    meta: walk.BulkMeta,
+    mut ws: ParWorkerScratch,
+    mut wb: ParWorkerBuf,
+    out_mx: std.sync.Mutex<ParOut>,
+    stop: std.sync.Atomic<u32>,
+) -> bool needs { std.os.Libc, std.sys.Stdio } {
+    let gate: EntryGate = filter_entry(want_mask, kind, leaf, opts)
+    if gate is EntryGate.Drop { return false }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let is_dir: bool = kind is std.sys.FileKind.Dir
+    // A result at the top of a stripped relative root that begins with a dash keeps its "./" so
+    // the printed path never reads as a flag, exactly as fd's stripped_path does.
+    let dash_guard: bool = ws.dir_disp.len() == 0 && leaf.len > 0 && leaf[0] == '-'
+    let prefix: [u8] = ws.dir_disp.view_of()
+    let body: [u8] = leaf
+    let span: Span = Span { lo: 0, hi: 0 }
+    if pat.reach is .Path && !pat.is_empty() {
+        // `fd -p` matches the absolute path: the root's prefix, resolved once at startup, plus this
+        // entry's relative path.
+        ws.path_buf.clear()
+        ws.path_buf.push_bytes(abs_prefix)
+        if dir_rel.len > 0 {
+            ws.path_buf.push_bytes(dir_rel)
+            ws.path_buf.push_byte(sep_byte_in(flavor))
+        }
+        ws.path_buf.push_bytes(leaf)
+        ws.disp_buf.clear()
+        if dash_guard { ws.disp_buf.push_str("./") }
+        ws.disp_buf.push_bytes(ws.dir_disp.view_of())
+        ws.disp_buf.push_bytes(leaf)
+        match pattern_span_in(flavor, pat, ws.path_buf.view_of(), leaf, mut ws.match_buf) {
+            .Some(sp) => {
+                prefix = b""
+                body = ws.disp_buf.view_of()
+                // The subject and the record share their relative tail, so the span maps by that
+                // tail and a match inside the record's own root prefix stays visible.
+                span = span_in_printed(sp, ws.path_buf.len(), body)
+            },
+            .None => return false,
+        }
+    } else {
+        match pattern_span_in(flavor, pat, leaf, leaf, mut ws.match_buf) {
+            .Some(sp) => span = sp,
+            .None => return false,
+        }
+        if dash_guard { prefix = b"./" }
+    }
+    if gate is EntryGate.Probe { needs } {
+        match probe_entry_in_dir(dir, leaf, needs, kind, opts.follow, meta, opts, mut ws.empty_buf) {
+            .Pass => (),
+            .Reject => return false,
+            .ReadErr => {
+                if !will_descend {
+                    wb.diags.push(ParDiag.ReadErr(format_raw_child_path(base_dir_sep, dir_rel, leaf)))
+                }
+                return false
+            },
+        }
+    }
+    ParWorkerBuf.emit(mut wb, prefix, body, span.lo, span.hi, is_dir, out_mx, stop)
+    true
+}
+priv fn filter_ignored_items(
+    items: [walk.RawDirItem],
+    names: [u8],
+    dir_rel: [u8],
+    excludes: [walk.Glob],
+    excl: ExcludeFilter,
+    root_ig: walk.RootIgnore,
+    cur_dig: walk.DirIgnore,
+    show_hidden: bool,
+    mut scratch: walk.EntryScratch,
+    mut kept: Vec<walk.RawDirItem>,
+) {
+    kept.clear()
+    let has_excl: bool = excludes.len > 0
+    let any_ig: bool = root_ig.has_any_rules() || cur_dig.has_rules()
+    for it in items {
+        let off: u64 = it.off.to_u64()
+        let len: u64 = it.len.to_u64()
+        let leaf: [u8] = names[off..off + len]
+        let is_hidden: bool = (leaf.len > 0 && leaf[0] == '.') || it.hidden
+        if is_hidden && !show_hidden && !any_ig { continue }
+        let is_dir: bool = it.kind is std.sys.FileKind.Dir
+        if has_excl && dent_excl_matches(excl, excludes, dir_rel, leaf, is_dir, mut scratch) { continue }
+        if any_ig {
+            scratch.reset()
+            let verdict: Option<bool> = root_ig.entry_verdict(cur_dig, dir_rel, leaf, if is_dir { .Dir } else { .File }, mut scratch)
+            if is_hidden && !show_hidden && !walk.hidden_allowed(false, verdict) { continue }
+            if verdict is .Some(true) { continue }
+        }
+        kept.push(it)
+    }
+}
+
+priv fn emit_and_queue_slab_items(
+    opts: Options,
+    pat: Pattern,
+    ext: ExtFilter,
+    want_mask: u16,
+    use_kept: bool,
+    files_pre_filtered: bool,
+    dir: std.os.DirFd,
+    job: walk.DirJob,
+    rmeta: ParRoot,
+    dir_rel: [u8],
+    child_dig_id: u64,
+    anc_mx: std.sync.Mutex<Vec<Vec<DevIno>>>,
+    mut ws: ParWorkerScratch,
+    mut wb: ParWorkerBuf,
+    out_mx: std.sync.Mutex<ParOut>,
+    stop: std.sync.Atomic<u32>,
+) needs { std.os.Libc, std.sys.Stdio } {
+    let entry_depth: u64 = job.depth.to_u64() + 1
+    let descend_depth_ok: bool = depth_lt(entry_depth, opts.max_depth)
+    let emit_depth_ok: bool = entry_depth >= opts.min_depth && depth_le(entry_depth, opts.max_depth)
+    if !emit_depth_ok && !descend_depth_ok { return }
+    let drop_hidden: bool = !use_kept && !opts.hidden
+    let fast_leaf: bool = opts.ignore_contain.len() == 0u64
+        && !opts.one_file_system
+        && !opts.follow
+        && !opts.prune
+        && !wants_bulk_meta(want_mask, opts)
+        && !(pat.reach is .Path)
+        && entry_depth < walk.MAX_DEPTH
+        && !wb.sink.shared
+        && (wb.sink.plain || wb.sink.color_only)
+    if fast_leaf {
+        if stop.load(std.sync.Ordering.Relaxed) != 0u32 { return }
+        let names_v: [u8] = ws.names.view_of()
+        let n_items: u64 = if use_kept { ws.kept_items.len() } else { ws.items.len() }
+        let job_ticket: u32 = job.ticket
+        let job_dev: u64 = job.known_dev
+        if !emit_depth_ok {
+            for i in 0u64..n_items {
+                let it: walk.RawDirItem = if use_kept { ws.kept_items[i] } else { ws.items[i] }
+                if !(it.kind is std.sys.FileKind.Dir) { continue }
+                let off: u64 = it.off.to_u64()
+                let len: u64 = it.len.to_u64()
+                if drop_hidden && (it.hidden || (len > 0u64 && names_v[off] == '.')) { continue }
+                ws.child_jobs.push(walk.DirJob.child(
+                    job, job_ticket, 0u32, names_v[off..off + len], job_dev, child_dig_id, false,
+                ))
+            }
+            return
+        }
+        fill_dir_disp(rmeta.shown_prefix.view_of(), dir_rel, mut ws.dir_disp)
+        let disp_v: [u8] = ws.dir_disp.view_of()
+        let idx: u64 = 0u64
+        let need_big: u64 = 0u64
+        while idx < n_items {
+            if (wb.sink.due() || need_big > 0u64) && sink_has_pending(wb.sink) && !flush_par_buf(mut wb, out_mx, stop) { break }
+            let batch_start: u64 = idx
+            let bflags: SlabBatchFlags = SlabBatchFlags { drop_hidden, descend_ok: descend_depth_ok, files_pre_filtered }
+            let (next_idx, next_need, saw_dir) = if use_kept {
+                write_slab_batch(
+                    ws.kept_items.view_of(), names_v, idx, disp_v, bflags,
+                    want_mask, ext, pat, mut wb.sink, need_big,
+                )
+            } else {
+                write_slab_batch(
+                    ws.items.view_of(), names_v, idx, disp_v, bflags,
+                    want_mask, ext, pat, mut wb.sink, need_big,
+                )
+            }
+            if saw_dir {
+                for k in batch_start..next_idx {
+                    let it: walk.RawDirItem = if use_kept { ws.kept_items[k] } else { ws.items[k] }
+                    if !(it.kind is std.sys.FileKind.Dir) { continue }
+                    let off: u64 = it.off.to_u64()
+                    let len: u64 = it.len.to_u64()
+                    if drop_hidden && (it.hidden || (len > 0u64 && names_v[off] == '.')) { continue }
+                    ws.child_jobs.push(walk.DirJob.child(
+                        job, job_ticket, 0u32, names_v[off..off + len], job_dev, child_dig_id, false,
+                    ))
+                }
+            }
+            idx = next_idx
+            need_big = next_need
+        }
+        if wb.sink.due() { let _ = flush_par_buf(mut wb, out_mx, stop) }
+        return
+    }
+    fill_dir_disp(rmeta.shown_prefix.view_of(), dir_rel, mut ws.dir_disp)
+    // `--one-file-system` compares every child directory with this one's own `st_dev`; without
+    // the flag nothing is stat'ed, so the ordinary walk stays `lstat`-free.
+    let parent_dev: Option<u64> = if opts.one_file_system { dir_dev_of(dir) } else { .None }
+    let n_kept: u64 = if use_kept { ws.kept_items.len() } else { ws.items.len() }
+    for i in 0..n_kept {
+        if stop.load(std.sync.Ordering.Relaxed) != 0u32 { break }
+        let it: walk.RawDirItem = if use_kept { ws.kept_items[i] } else { ws.items[i] }
+        let off: u64 = it.off.to_u64()
+        let len: u64 = it.len.to_u64()
+        if drop_hidden && (it.hidden || (len > 0u64 && ws.names.byte(off) == '.')) { continue }
+        let is_dir: bool = it.kind is std.sys.FileKind.Dir
+        if is_dir && opts.ignore_contain.len() > 0 {
+            let leaf_c: [u8] = ws.names.view_range(off, off + len)
+            if child_contains(dir, leaf_c, opts.ignore_contain) { continue }
+        }
+        let child_anc_id: u32 = job.ticket
+        if opts.follow && is_dir {
+            if child_target_dev_ino(dir, ws.names, off, len, mut ws.st) is .Some(cid) {
+                let want_child_anc: bool = descend_depth_ok && entry_depth < walk.MAX_DEPTH
+                let (is_cyc, next_anc) = check_and_extend_anc(
+                    anc_mx, rmeta.root_anc.view_of(), job.ticket, cid, want_child_anc,
+                )
+                if is_cyc {
+                    wb.diags.push(ParDiag.Loop(format_raw_child_path(
+                        rmeta.base_dir_sep.view_of(), dir_rel, ws.names.view_range(off, off + len),
+                    )))
+                    continue
+                }
+                child_anc_id = next_anc
+            }
+        }
+        let will_descend: bool = false
+        if is_dir && descend_depth_ok {
+            let leaf_d: [u8] = ws.names.view_range(off, off + len)
+            if entry_depth < walk.MAX_DEPTH {
+                will_descend = true
+            } else {
+                wb.diags.push(ParDiag.DepthCap(format_raw_child_path(rmeta.base_dir_sep.view_of(), dir_rel, leaf_d)))
+            }
+        }
+        let emitted: bool = false
+        if emit_depth_ok {
+            let leaf_e: [u8] = ws.names.view_range(off, off + len)
+            emitted = consider_dir_entry(
+                opts, pat, want_mask, dir, rmeta.base_dir_sep.view_of(), rmeta.abs_prefix.view_of(),
+                dir_rel, leaf_e, it.kind, will_descend, it.meta, mut ws, mut wb, out_mx, stop,
+            )
+        }
+        if will_descend && !(opts.prune && emitted) {
+            let crosses: bool = match parent_dev {
+                .Some(pd) => child_crosses_mount(dir, ws.names, off, len, opts.follow, pd),
+                .None => false,
+            }
+            if !crosses {
+                let leaf_j: [u8] = ws.names.view_range(off, off + len)
+                ws.child_jobs.push(walk.DirJob.child(
+                    job, child_anc_id, 0u32, leaf_j, job.known_dev, child_dig_id, false,
+                ))
+            }
+        }
+    }
+}
+
+priv fn drain_linux_par_chunk(
+    dir: std.os.DirFd, filled: u64, job: walk.DirJob, dir_rel: [u8], cfg: DentBatchCfg, scfg: DentStatCfg,
+    ext: ExtFilter, excl: ExcludeFilter, excludes: [walk.Glob], pat: Pattern, root_ig: walk.RootIgnore, cur_dig: walk.DirIgnore,
+    mut ws: ParWorkerScratch, mut wb: ParWorkerBuf, out_mx: std.sync.Mutex<ParOut>, stop: std.sync.Atomic<u32>,
+) -> bool needs { std.os.Libc, std.sys.Stdio } {
+    let at: u64 = 0u64
+    let need_big: u64 = 0u64
+    let ok: bool = true
+    ws.dir_spans.clear()
+    let dent_v: [u8] = ws.dent_buf.view_range(0u64, filled)
+    let disp_v: [u8] = ws.dir_disp.view_of()
+    while at < filled {
+        if (wb.sink.due() || need_big > 0u64) && sink_has_pending(wb.sink) && !flush_par_buf(mut wb, out_mx, stop) { break }
+        let (next_at, next_need, batch_ok) = write_linux_dent_batch(
+            dir, ws.dent_buf, dent_v, at, filled, disp_v, dir_rel, cfg, scfg,
+            ext, excl, excludes, pat, root_ig, cur_dig, mut ws.abs_buf,
+            mut ws.ig_scratch, mut ws.st, mut wb.sink, mut ws.dir_spans, need_big,
+        )
+        at = next_at
+        need_big = next_need
+        if !batch_ok { ok = false; break }
+    }
+    if ok && stop.load(std.sync.Ordering.Relaxed) == 0u32 {
+        let jt: u32 = job.ticket
+        let jd: u64 = job.known_dev
+        for i in 0u64..ws.dir_spans.len() {
+            let sp: u64 = ws.dir_spans[i]
+            let off: u64 = sp >> 32u64
+            let len: u64 = sp & 0xffff_ffffu64
+            ws.child_jobs.push(walk.DirJob.child(job, jt, 0u32, dent_v[off..off + len], jd, 0u64, false))
+        }
+        if wb.sink.due() { let _ = flush_par_buf(mut wb, out_mx, stop) }
+    }
+    ok
+}
+
+/// Fast zero-slab streaming `DirCursor` pass used when `opts.no_ignore` (`-I` / `-u`) and
+/// `!sort_entries`: streams directly from kernel `dent_buf` into `wb.out` and `ws.child_jobs`.
+priv fn scan_open_dir_fast_no_ignore(
+    opts: Options,
+    pat: Pattern,
+    ext: ExtFilter,
+    excl: ExcludeFilter,
+    want_mask: u16,
+    dir: std.os.DirFd,
+    job: walk.DirJob,
+    rmeta: ParRoot,
+    anc_mx: std.sync.Mutex<Vec<Vec<DevIno>>>,
+    mut ws: ParWorkerScratch,
+    mut wb: ParWorkerBuf,
+    out_mx: std.sync.Mutex<ParOut>,
+    stop: std.sync.Atomic<u32>,
+) needs { std.os.Libc, std.sys.Stdio } {
+    ws.child_jobs.clear()
+    let flen: u64 = job.full_len()
+    let ro: u64 = job.rel_off.to_u64()
+    let dir_rel: [u8] = if flen > ro { job.path_cstr.view_range(ro, flen) } else { b"" }
+    let entry_depth: u64 = job.depth.to_u64() + 1
+    let descend_depth_ok: bool = depth_lt(entry_depth, opts.max_depth)
+    let emit_depth_ok: bool = entry_depth >= opts.min_depth && depth_le(entry_depth, opts.max_depth)
+    let has_excl: bool = opts.excludes.len() > 0
+    let lcfg_opt: Option<(DentBatchCfg, DentStatCfg)> = try_linux_cfg(
+        opts, want_mask, pat, wb.sink, entry_depth, emit_depth_ok, descend_depth_ok,
+        true, rmeta.abs_prefix.view_of(), dir_rel, mut ws.abs_buf,
+    )
+    if (lcfg_opt is .None) || (match lcfg_opt { .Some((c, _)) => c.emit_ok, .None => false }) {
+        fill_dir_disp(rmeta.shown_prefix.view_of(), dir_rel, mut ws.dir_disp)
+    }
+    let fast_leaf: bool = !has_excl && opts.ignore_contain.len() == 0u64 && !opts.one_file_system
+        && !opts.follow && !opts.prune && !wants_bulk_meta(want_mask, opts)
+        && !(pat.reach is .Path) && (wb.sink.plain || wb.sink.color_only) && !wb.sink.shared && entry_depth < walk.MAX_DEPTH
+    let parent_dev: Option<u64> = if (lcfg_opt is .None) && opts.one_file_system { dir_dev_of(dir) } else { .None }
+    let show_hidden: bool = opts.hidden
+    let cur: std.os.DirCursor = std.os.DirCursor.new()
+    let list_ok: bool = try {
+        if lcfg_opt is .Some((cfg, scfg)) {
+            let empty_dig: walk.DirIgnore = walk.DirIgnore.root(false)
+            let excl_v: [walk.Glob] = opts.excludes.view_of()
+            while cur.read_chunk(dir, mut ws.dent_buf, PAR_DENT_CHUNK)? {
+                if stop.load(std.sync.Ordering.Relaxed) != 0u32 { break }
+                if !drain_linux_par_chunk(dir, cur.chunk_bytes(), job, dir_rel, cfg, scfg, ext, excl, excl_v, pat, rmeta.root_ig, empty_dig, mut ws, mut wb, out_mx, stop) {
+                    fail std.os.Errno { code: std.os.EINVAL }
+                }
+                if stop.load(std.sync.Ordering.Relaxed) != 0u32 { break }
+            }
+        } else if fast_leaf {
+            let disp_v: [u8] = ws.dir_disp.view_of()
+            while cur.read_chunk(dir, mut ws.dent_buf, PAR_DENT_CHUNK)? {
+                if stop.load(std.sync.Ordering.Relaxed) != 0u32 { break }
+                let dent_v: [u8] = ws.dent_buf.view_of()
+                let pend: (bool, u64, u64, u16) = (false, 0u64, 0u64, 0u16)
+                let need_big: u64 = 0u64; let done: bool = false
+                ws.dir_spans.clear()
+                while !done {
+                    if (wb.sink.due() || need_big > 0u64) && sink_has_pending(wb.sink) && !flush_par_buf(mut wb, out_mx, stop) { break }
+                    let (d, nb, ok) = write_cursor_dent_batch(
+                        dir, mut cur, ws.dent_buf, dent_v, disp_v, show_hidden, emit_depth_ok, descend_depth_ok,
+                        want_mask, ext, pat, mut ws.st, mut wb.sink, mut ws.dir_spans, mut pend, need_big,
+                    )
+                    done = d; need_big = nb
+                    if !ok { fail std.os.Errno { code: std.os.EINVAL } }
+                }
+                for i in 0u64..ws.dir_spans.len() {
+                    let sp: u64 = ws.dir_spans[i]; let off: u64 = sp >> 32u64
+                    ws.child_jobs.push(walk.DirJob.child(job, job.ticket, 0u32, dent_v[off..off + (sp & 0xffff_ffffu64)], job.known_dev, 0u64, false))
+                }
+                if wb.sink.due() && !flush_par_buf(mut wb, out_mx, stop) { break }
+                if stop.load(std.sync.Ordering.Relaxed) != 0u32 { break }
+            }
+        } else {
+            let shared_stop: bool = wb.sink.shared
+            while cur.read_chunk(dir, mut ws.dent_buf, PAR_DENT_CHUNK)? {
+                let dent_v: [u8] = ws.dent_buf.view_of()
+                while cur.next_in_chunk(ws.dent_buf)? is .Some(ent) {
+                    if shared_stop && stop.load(std.sync.Ordering.Relaxed) != 0u32 { break }
+                    if !show_hidden && (ent.hidden || dent_v[ent.name_off] == '.') { continue }
+                    let kind: std.sys.FileKind = walk.resolve_dirent_kind(dir, ws.dent_buf, ent, mut ws.st)
+                    if opts.follow && (kind is std.sys.FileKind.Symlink) {
+                        let ok_f: bool = try {
+                            dir.fstatat_in(ws.dent_buf, ent.name_off, ent.name_len, mut ws.st, 0i32)?
+                            true
+                        } catch {
+                            std.os.Errno { .. } => false,
+                        }
+                        if ok_f { kind = std.sys.stat_meta(ws.st).kind }
+                    }
+                    let is_dir: bool = kind is std.sys.FileKind.Dir
+                    let leaf: [u8] = dent_v[ent.name_off..ent.name_off + ent.name_len]
+                    if is_dir && opts.ignore_contain.len() > 0 {
+                        if child_contains(dir, leaf, opts.ignore_contain) { continue }
+                    }
+                    if has_excl {
+                        ws.ig_scratch.reset()
+                        if walk.exclude_verdict_entry(opts.excludes.view_of(), dir_rel, leaf, if is_dir { .Dir } else { .File }, mut ws.ig_scratch) is .Some(true) {
+                            continue
+                        }
+                    }
+                    let child_anc_id: u32 = job.ticket
+                    if opts.follow && is_dir {
+                        if child_target_dev_ino(dir, ws.dent_buf, ent.name_off, ent.name_len, mut ws.st) is .Some(cid) {
+                            let want_child_anc: bool = descend_depth_ok && entry_depth < walk.MAX_DEPTH
+                            let (is_cyc, next_anc) = check_and_extend_anc(
+                                anc_mx, rmeta.root_anc.view_of(), job.ticket, cid, want_child_anc,
+                            )
+                            if is_cyc {
+                                wb.diags.push(ParDiag.Loop(format_raw_child_path(
+                                    rmeta.base_dir_sep.view_of(), dir_rel, leaf,
+                                )))
+                                continue
+                            }
+                            child_anc_id = next_anc
+                        }
+                    }
+                    let will_descend: bool = false
+                    if is_dir && descend_depth_ok {
+                        if entry_depth < walk.MAX_DEPTH {
+                            will_descend = true
+                        } else {
+                            wb.diags.push(ParDiag.DepthCap(format_raw_child_path(rmeta.base_dir_sep.view_of(), dir_rel, leaf)))
+                        }
+                    }
+                    let emitted: bool = false
+                    if emit_depth_ok {
+                        emitted = consider_dir_entry(
+                            opts, pat, want_mask, dir, rmeta.base_dir_sep.view_of(), rmeta.abs_prefix.view_of(),
+                            dir_rel, leaf, kind, will_descend, walk.BulkMeta.none(), mut ws, mut wb, out_mx, stop,
+                        )
+                    }
+                    if will_descend && !(opts.prune && emitted) {
+                        let crosses: bool = match parent_dev {
+                            .Some(pd) => child_crosses_mount(dir, ws.dent_buf, ent.name_off, ent.name_len, opts.follow, pd),
+                            .None => false,
+                        }
+                        if !crosses {
+                            ws.child_jobs.push(walk.DirJob.child(
+                                job, child_anc_id, 0u32, leaf, job.known_dev, 0u64, false,
+                            ))
+                        }
+                    }
+                }
+                if stop.load(std.sync.Ordering.Relaxed) != 0u32 { break }
+            }
+        }
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !list_ok {
+        ws.child_jobs.clear()
+        wb.diags.push(ParDiag.ReadErr(std.text.from_utf8_lossy(job.path_cstr.view_range(0, flen))))
+    }
+    shrink_par_scratch(mut ws)
+}
+
+priv fn extend_par_dig(
+    opts: Options, dir: std.os.DirFd, disp_dir: [u8], dir_rel: [u8], dm: walk.DirMeta,
+    in_repo: bool, dig_id: u64, dig_mx: std.sync.Mutex<walk.DigBank>, mut ws: ParWorkerScratch, mut wb: ParWorkerBuf,
+) -> (walk.DirIgnore, bool) needs { std.os.Libc } {
+    let local_dig: walk.DirIgnore = if dig_id == 0 { walk.DirIgnore.root(in_repo) }
+        else if ensure_cached_dig(dig_mx, dig_id, mut ws) { ws.cached_dig1.clone_state() }
+        else { ws.cached_dig0.clone_state() }
+    let ig_errs: Vec<str> = []
+    let changed: bool = walk.extend_dir_ignore_with_tool(mut local_dig, dir, disp_dir, dir_rel, dm, ignore_policy(opts), walk.ToolIgnore.FdIgnore, mut ig_errs)
+    drain_str_diags(mut ig_errs, mut wb.diags)
+    (move local_dig, changed)
+}
+
+/// Scans open non-root directory `dir` (`job.depth >= 1`) with full ignore-stack or sorted support.
+priv fn scan_open_subdir(
+    opts: Options,
+    pat: Pattern,
+    ext: ExtFilter,
+    excl: ExcludeFilter,
+    want_mask: u16,
+    sort_entries: bool,
+    dir: std.os.DirFd,
+    mut job: walk.DirJob,
+    rmeta: ParRoot,
+    dig_mx: std.sync.Mutex<walk.DigBank>,
+    anc_mx: std.sync.Mutex<Vec<Vec<DevIno>>>,
+    mut ws: ParWorkerScratch,
+    mut wb: ParWorkerBuf,
+    out_mx: std.sync.Mutex<ParOut>,
+    stop: std.sync.Atomic<u32>,
+) needs { std.os.Libc, std.sys.Stdio, walk.DarwinBulkSys } {
+    if opts.follow {
+        match opened_dir_ancestor(anc_mx, rmeta.root_anc.view_of(), job.ticket, job.parent_ticket, dir) {
+            .Some(id) => { job.ticket = id },
+            .None => {
+                walk.release_dig(dig_mx, job.pre_own_dsize)
+                ws.child_jobs.clear()
+                return
+            },
+        }
+    }
+    // A custom ignore file can drop a rule per directory, so it keeps the full slab scan below
+    // even under `-I`; only a run with no custom rules may take the no-ignore fast path.
+    if opts.no_ignore && !sort_entries && opts.custom_ignores.len() == 0 {
+        scan_open_dir_fast_no_ignore(opts, pat, ext, excl, want_mask, dir, job, rmeta, anc_mx, mut ws, mut wb, out_mx, stop)
+        return
+    }
+    ws.child_jobs.clear()
+    let flen: u64 = job.full_len()
+    let ro: u64 = job.rel_off.to_u64()
+    let disp_dir: [u8] = job.path_cstr.view_range(0, flen)
+    let dir_rel: [u8] = if flen > ro { job.path_cstr.view_range(ro, flen) } else { b"" }
+    let entry_depth: u64 = job.depth.to_u64() + 1u64
+    let emit_depth_ok: bool = entry_depth >= opts.min_depth && depth_le(entry_depth, opts.max_depth)
+    let drop_files: bool = !emit_depth_ok || (want_mask != 0u16 && (want_mask & (WANT_FILE | WANT_EXEC | WANT_EMPTY)) == 0u16)
+    let can_pre_pat: bool = !pat.is_empty() && !(pat.reach is .Path) && !wb.sink.color_only
+    let files_pre_filtered: bool = drop_files || ext.active || can_pre_pat
+    let lcfg: walk.RawListConfig = walk.RawListConfig {
+        scan_ignore_dots: !opts.no_ignore,
+        sort_entries,
+        // A custom `--ignore-file` can whitelist a dot-entry with `!`, so hidden entries are
+        // dropped here only when no custom rule could re-include them.
+        drop_hidden: opts.no_ignore && !opts.hidden && opts.custom_ignores.len() == 0,
+        nul_terminate: opts.follow || opts.one_file_system,
+        filter_files: files_pre_filtered,
+        follow: opts.follow,
+        want_meta: wants_bulk_meta(want_mask, opts),
+    }
+    let dig_id: u64 = job.pre_own_dsize
+    let dm: walk.DirMeta = walk.DirMeta { local_git: .None, has_gitignore: false, has_ignore: false, has_rgignore: false, has_fdignore: false }
+    let single_filled: u64 = 0u64; let loaded_mode: u8 = 0u8
+    let l_cfg: DentBatchCfg = DentBatchCfg { show_hidden: opts.hidden, descend_ok: false, emit_ok: false, has_ig: false, want_color: false, stat_flags: 0u8, p_mode: 0u8, p_folded: false, kinds: want_mask, p_tail_off: 0u64 }
+    let l_scfg: DentStatCfg = DentStatCfg { win: window_of(opts), size_min: 0u64, size_max: std.u64.MAX, owner: opts.owner }
+    if !sort_entries {
+        if try_linux_cfg(opts, want_mask, pat, wb.sink, entry_depth, emit_depth_ok, depth_lt(entry_depth, opts.max_depth), true, rmeta.abs_prefix.view_of(), dir_rel, mut ws.abs_buf) is .Some((cfg, scfg)) {
+            let (rok, status, filled1) = linux_read_dir_or_slab(dir, PAR_DENT_CHUNK, !opts.no_ignore, drop_files || !cfg.emit_ok, ext, can_pre_pat, pat, mut ws.dent_buf, mut ws.dent_eof, mut dm, mut ws.st, mut ws.names, mut ws.items)
+            if !rok { walk.release_dig(dig_mx, dig_id); wb.diags.push(ParDiag.ReadErr(std.text.from_utf8_lossy(disp_dir))); shrink_par_scratch(mut ws); return }
+            if status == 0u8 { walk.release_dig(dig_mx, dig_id); return }
+            loaded_mode = status; single_filled = filled1; l_cfg = cfg; l_scfg = scfg
+        }
+    }
+    if loaded_mode == 0u8 {
+        let dm_res: Result<walk.DirMeta, i32> = try {
+            .Ok(walk.list_dir_raw(dir, lcfg, |leaf: [u8]| -> bool {
+                if drop_files { return false }
+                if ext.active && !ExtFilter.matches(ext, leaf) { return false }
+                if can_pre_pat && !pat.matches_leaf(leaf) { return false }
+                true
+            }, mut ws.dent_buf, mut ws.names, mut ws.items)?)
+        } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+        dm = match dm_res {
+            .Ok(d) => d,
+            .Err(_) => {
+                walk.release_dig(dig_mx, dig_id)
+                wb.diags.push(ParDiag.ReadErr(std.text.from_utf8_lossy(disp_dir)))
+                shrink_par_scratch(mut ws)
+                return
+            },
+        }
+    }
+    let new_dig_opt: Option<walk.DirIgnore> = .None
+    if loaded_mode == 1u8 || loaded_mode == 2u8 {
+        let root_has: bool = rmeta.root_ig.has_any_rules()
+        let has_dir: bool = loaded_mode == 2u8
+        if !has_dir { l_cfg.descend_ok = false }
+        let excl_v: [walk.Glob] = opts.excludes.view_of()
+        let ok: bool = true
+        let active: bool = (l_cfg.emit_ok || has_dir) && (has_dir || l_cfg.kinds != WANT_DIR)
+        if active && l_cfg.emit_ok { fill_dir_disp(rmeta.shown_prefix.view_of(), dir_rel, mut ws.dir_disp) }
+        if !opts.no_ignore && ((dm.local_git is .Some(_)) || dm.has_gitignore || dm.has_ignore || dm.has_fdignore) {
+            let (local_dig, changed) = extend_par_dig(opts, dir, disp_dir, dir_rel, dm, rmeta.root_ig.in_repo, dig_id, dig_mx, mut ws, mut wb)
+            if active {
+                l_cfg.has_ig = root_has || local_dig.has_rules()
+                ok = drain_linux_par_chunk(dir, single_filled, job, dir_rel, l_cfg, l_scfg, ext, excl, excl_v, pat, rmeta.root_ig, local_dig, mut ws, mut wb, out_mx, stop)
+            }
+            if changed { new_dig_opt = .Some(move local_dig) }
+        } else if active {
+            if opts.no_ignore || dig_id == 0 {
+                l_cfg.has_ig = root_has
+                ok = drain_linux_par_chunk(dir, single_filled, job, dir_rel, l_cfg, l_scfg, ext, excl, excl_v, pat, rmeta.root_ig, walk.DirIgnore.root(!opts.no_ignore && rmeta.root_ig.in_repo), mut ws, mut wb, out_mx, stop)
+            } else {
+                let cur_dig: walk.DirIgnore = if ensure_cached_dig(dig_mx, dig_id, mut ws) { ws.cached_dig1 } else { ws.cached_dig0 }
+                l_cfg.has_ig = root_has || cur_dig.has_rules()
+                ok = drain_linux_par_chunk(dir, single_filled, job, dir_rel, l_cfg, l_scfg, ext, excl, excl_v, pat, rmeta.root_ig, cur_dig, mut ws, mut wb, out_mx, stop)
+            }
+        }
+        if !ok { ws.child_jobs.clear(); wb.diags.push(ParDiag.ReadErr(std.text.from_utf8_lossy(disp_dir))) }
+    } else {
+        let base_rules: bool = opts.excludes.len() > 0u64 || rmeta.root_ig.has_any_rules()
+        let use_kept: bool = false
+        if opts.no_ignore {
+            if base_rules {
+                use_kept = true
+                filter_ignored_items(
+                    ws.items.view_of(), ws.names.view_of(), dir_rel, opts.excludes.view_of(), excl,
+                    rmeta.root_ig, walk.DirIgnore.root(false), opts.hidden,
+                    mut ws.ig_scratch, mut ws.kept_items,
+                )
+            }
+        } else {
+            let has_local_ig: bool = (dm.local_git is .Some(_)) || dm.has_gitignore || dm.has_ignore || dm.has_fdignore
+            if has_local_ig {
+                let (local_dig, changed) = extend_par_dig(opts, dir, disp_dir, dir_rel, dm, rmeta.root_ig.in_repo, dig_id, dig_mx, mut ws, mut wb)
+                if base_rules || local_dig.has_rules() {
+                    use_kept = true
+                    filter_ignored_items(
+                        ws.items.view_of(), ws.names.view_of(), dir_rel, opts.excludes.view_of(), excl,
+                        rmeta.root_ig, local_dig, opts.hidden,
+                        mut ws.ig_scratch, mut ws.kept_items,
+                    )
+                }
+                if changed {
+                    new_dig_opt = .Some(move local_dig)
+                }
+            } else if dig_id == 0 {
+                if base_rules {
+                    use_kept = true
+                    filter_ignored_items(
+                        ws.items.view_of(), ws.names.view_of(), dir_rel, opts.excludes.view_of(), excl,
+                        rmeta.root_ig, walk.DirIgnore.root(rmeta.root_ig.in_repo), opts.hidden,
+                        mut ws.ig_scratch, mut ws.kept_items,
+                    )
+                }
+            } else if ensure_cached_dig(dig_mx, dig_id, mut ws) {
+                if base_rules || ws.cached_dig1.has_rules() {
+                    use_kept = true
+                    filter_ignored_items(
+                        ws.items.view_of(), ws.names.view_of(), dir_rel, opts.excludes.view_of(), excl,
+                        rmeta.root_ig, ws.cached_dig1, opts.hidden,
+                        mut ws.ig_scratch, mut ws.kept_items,
+                    )
+                }
+            } else if base_rules || ws.cached_dig0.has_rules() {
+                use_kept = true
+                filter_ignored_items(
+                    ws.items.view_of(), ws.names.view_of(), dir_rel, opts.excludes.view_of(), excl,
+                    rmeta.root_ig, ws.cached_dig0, opts.hidden,
+                    mut ws.ig_scratch, mut ws.kept_items,
+                )
+            }
+        }
+        emit_and_queue_slab_items(
+            opts, pat, ext, want_mask, use_kept, files_pre_filtered, dir, job, rmeta, dir_rel, 0u64,
+            anc_mx, mut ws, mut wb, out_mx, stop,
+        )
+    }
+    let n_children: u64 = ws.child_jobs.len()
+    let child_dig_id: u64 = match move new_dig_opt {
+        .Some(nd) => {
+            if n_children > 0u64 {
+                walk.publish_and_release_dig(dig_mx, move nd, n_children, dig_id)
+            } else {
+                walk.release_dig(dig_mx, dig_id)
+                0u64
+            }
+        },
+        .None => {
+            if dig_id != 0u64 {
+                if n_children == 0u64 {
+                    walk.release_dig(dig_mx, dig_id)
+                } else if n_children > 1u64 {
+                    walk.retain_dig(dig_mx, dig_id, n_children - 1u64)
+                }
+            }
+            dig_id
+        },
+    }
+    if child_dig_id != 0u64 {
+        for ci in 0..n_children {
+            ws.child_jobs[ci].pre_own_dsize = child_dig_id
+        }
+    }
+    shrink_par_scratch(mut ws)
+}
+
+priv fn open_active_dir(
+    move active: walk.ActiveDirJob,
+    pins: std.os.DirPinPool,
+    cwd: str,
+    follow: bool,
+) -> (walk.DirJob, Result<std.os.DirFd, i32>) needs { std.os.Libc } {
+    let walk.ActiveDirJob { job: job_in, parent_dir } = move active
+    let job: walk.DirJob = move job_in
+    match move parent_dir {
+        .Some(pdir) => {
+            let loff: u64 = job.leaf_off.to_u64()
+            let nlen: u64 = job.leaf_len()
+            let res: Result<std.os.DirFd, i32> = try {
+                if follow {
+                    .Ok(pdir.open_dir_at_in(job.path_cstr, loff, nlen)?)
+                } else {
+                    .Ok(pdir.open_dir_at_nofollow_in(job.path_cstr, loff, nlen)?)
+                }
+            } catch {
+                std.os.Errno { code } => .Err(code),
+            }
+            std.os.DirFd.close_quiet(move pdir)
+            match move res {
+                .Ok(dir) => {
+                    walk.detach_job_pin(mut job, pins)
+                    return (job, .Ok(dir))
+                },
+                .Err(code) => if code != std.os.EMFILE {
+                    walk.detach_job_pin(mut job, pins)
+                    return (job, .Err(code))
+                },
+            }
+        },
+        .None => (),
+    }
+    if !follow {
+        if job.parent_pin is .Some(pin) {
+            job.parent_pin = .None
+            let loff: u64 = job.leaf_off.to_u64()
+            let nlen: u64 = job.leaf_len()
+            let res: Result<std.os.DirFd, i32> = try {
+                .Ok(pins.open_dir_at_nofollow_in(pin, job.path_cstr, loff, nlen)?)
+            } catch {
+                std.os.Errno { code } => .Err(code),
+            }
+            pins.release(pin)
+            match move res {
+                .Ok(dir) => return (job, .Ok(dir)),
+                .Err(code) => if code != std.os.EMFILE {
+                    return (job, .Err(code))
+                },
+            }
+        }
+    } else {
+        walk.detach_job_pin(mut job, pins)
+    }
+    let flen: u64 = job.full_len()
+    let res: Result<std.os.DirFd, i32> = try {
+        .Ok(open_cstr_dir_fast(job.path_cstr, flen, cwd, job.follow_self || follow)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    (job, res)
+}
+
+/// Opens a NUL-terminated `DirJob.path_cstr` directly via `openat(AT_FDCWD, ...)` on POSIX when
+/// safely below `PATH_MAX`, skipping `openat_slice_raw`'s 256-byte stack copy.
+@inline
+priv fn open_cstr_dir_fast(
+    path_cstr: std.bytes.Bytes, flen: u64, cwd: str, follow: bool,
+) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let os: std.os.Os = std.os.target()
+    if !(os is .Windows) && flen > 0u64 && flen < (if os is .Linux { 3500u64 } else { 900u64 }) {
+        let at: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+        defer { let _: i32 = std.os.DirFd.into_raw(move at) }
+        if follow {
+            return at.open_dir_at_in(path_cstr, 0u64, flen)?
+        }
+        return at.open_dir_at_nofollow_in(path_cstr, 0u64, flen)?
+    }
+    open_walk_dir_bytes(path_cstr.view_range(0u64, flen), cwd, follow)?
+}
+
+priv fn run_par_worker(
+    opts: Options,
+    pat: Pattern,
+    ext: ExtFilter,
+    excl: ExcludeFilter,
+    want_mask: u16,
+    pin_budget: u32,
+    cwd: str,
+    roots: [ParRoot],
+    sh: (std.sync.Channel<walk.DirJob>, std.sync.Atomic<u64>, std.sync.Atomic<u32>, std.sync.Atomic<u32>, walk.StealConfig),
+    dig_mx: std.sync.Mutex<walk.DigBank>,
+    anc_mx: std.sync.Mutex<Vec<Vec<DevIno>>>,
+    out_mx: std.sync.Mutex<ParOut>,
+    stop: std.sync.Atomic<u32>,
+    move ws_in: ParWorkerScratch,
+    move wb_in: ParWorkerBuf,
+) -> Vec<ParDiag> needs { std.os.Libc, std.sys.Stdio, walk.DarwinBulkSys } {
+    let eff_pin_budget: u32 = if opts.follow { 0u32 } else { pin_budget }
+    let w: walk.StealWorker = walk.StealWorker.new(eff_pin_budget)
+    let ws: ParWorkerScratch = move ws_in
+    let wb: ParWorkerBuf = move wb_in
+    let final_active: Option<walk.ActiveDirJob> = loop (cur_active: Option<walk.ActiveDirJob> = .None) {
+        if stop.load(std.sync.Ordering.Relaxed) != 0u32 {
+            sh.0.close()
+            break move cur_active
+        }
+        let next_opt: Option<walk.ActiveDirJob> = w.next_job(sh, move cur_active, || { () })
+        let active: walk.ActiveDirJob = match move next_opt {
+            .Some(a) => move a,
+            .None => break .None,
+        }
+        if stop.load(std.sync.Ordering.Relaxed) != 0u32 {
+            sh.0.close()
+            break .Some(active)
+        }
+        let (job, open_res) = open_active_dir(move active, w.pins, cwd, opts.follow)
+        match move open_res {
+            .Err(_) => {
+                walk.release_dig(dig_mx, job.pre_own_dsize)
+                let flen: u64 = job.full_len()
+                wb.diags.push(ParDiag.ReadErr(std.text.from_utf8_lossy(job.path_cstr.view_range(0, flen))))
+                if walk.StealWorker.finish_failed_dir(sh) { break .None }
+                continue(.None)
+            },
+            .Ok(dir) => {
+                let rmeta: ParRoot = roots[job.known_dev]
+                scan_open_subdir(
+                    opts, pat, ext, excl, want_mask, false, dir, mut job, rmeta,
+                    dig_mx, anc_mx, mut ws, mut wb, out_mx, stop,
+                )
+                if stop.load(std.sync.Ordering.Relaxed) != 0u32 {
+                    release_job_vec_digs(dig_mx, ws.child_jobs.view_of())
+                    ws.child_jobs.clear()
+                    std.os.DirFd.close_quiet(move dir)
+                    sh.0.close()
+                    break .None
+                }
+                let (done, next_act) = w.dispatch_children(sh, job.depth, move dir, mut ws.child_jobs)
+                if done { break move next_act }
+                continue(move next_act)
+            },
+        }
+    }
+    let _ = flush_par_buf(mut wb, out_mx, stop)
+    // Whatever this worker did not open is dropped here: its own stack and active job may still hold
+    // ignore snapshots, so release them before the bank is torn down.
+    let leftover: Vec<walk.DirJob> = walk.StealWorker.close(move w, move final_active)
+    release_job_vec_digs(dig_mx, leftover.view_of())
+    wb.diags
+}
+
+priv fn append_jobs_in_order(mut src: Vec<walk.DirJob>, mut dst: Vec<walk.DirJob>) {
+    let rev: Vec<walk.DirJob> = []
+    while src.len() > 0 { match (try src.pop()) { .Ok(cj) => rev.push(move cj), .Err(NotFound {}) => break } }
+    while rev.len() > 0 { match (try rev.pop()) { .Ok(cj) => dst.push(move cj), .Err(NotFound {}) => break } }
+}
+
+priv fn prepare_and_scan_root_dir(
+    opts: Options,
+    pat: Pattern,
+    ext: ExtFilter,
+    excl: ExcludeFilter,
+    want_mask: u16,
+    sort_entries: bool,
+    cwd: str,
+    keep_cwd_pfx: bool,
+    global_ignore: Option<str>,
+    raw_root: [u8],
+    root_idx: u64,
+    pre_fd: i32,
+    anc_mx: std.sync.Mutex<Vec<Vec<DevIno>>>,
+    mut par_roots: Vec<ParRoot>,
+    mut seeds: Vec<walk.DirJob>,
+    mut ws: ParWorkerScratch,
+    mut wb: ParWorkerBuf,
+    out_mx: std.sync.Mutex<ParOut>,
+    stop: std.sync.Atomic<u32>,
+) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, walk.DarwinBulkSys } {
+    let dir_res: Result<std.os.DirFd, i32> = if pre_fd >= 0i32 {
+        .Ok(std.os.DirFd.from_raw(pre_fd))
+    } else {
+        try {
+            .Ok(open_walk_dir_bytes(raw_root, cwd, true)?)
+        } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+    }
+    let root_dir: std.os.DirFd = match move dir_res {
+        .Ok(d) => move d,
+        .Err(_) => {
+            wb.diags.push(ParDiag.ReadErr(std.text.from_utf8_lossy(raw_root)))
+            return
+        },
+    }
+    defer std.os.DirFd.close_quiet(move root_dir)
+    // `--ignore-contain`: a root holding the named entry is not searched at all, as fd's own
+    // directory filter refuses it before the root entry is emitted.
+    if opts.ignore_contain.len() > 0 && dir_contains(root_dir, opts.ignore_contain) { return }
+    // `-a` is what prints an absolute record; `-p` only matches one, so its search keeps the
+    // prefix the walk itself carries.
+    let print_cwd: str = if opts.absolute { cwd } else { "" }
+    let (base_dir_sep, shown_prefix) = shown_prefix_for(opts, raw_root, print_cwd, keep_cwd_pfx)
+    // `-p`'s subject prefix, resolved once for this root: the root against the current directory,
+    // then a separator, so every entry's subject is that prefix plus its relative path.
+    let abs_prefix: std.bytes.Bytes = if pat.reach is .Path {
+        let pre: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_root.len + cwd.len + 2)
+        fill_abs_subject_in(std.path.host_flavor(), cwd, raw_root, mut pre)
+        ensure_trailing_slash_in(std.path.host_flavor(), pre.view_of())
+    } else {
+        std.bytes.Bytes.new()
+    }
+    let root_anc: Vec<DevIno> = if opts.follow {
+        match dir_self_dev_ino(root_dir) {
+            .Some(id) => [id],
+            .None => [],
+        }
+    } else {
+        []
+    }
+    let rjob: walk.DirJob = make_bfd_root_job(raw_root, root_idx)
+    if opts.no_ignore && !sort_entries && opts.custom_ignores.len() == 0 {
+        let rmeta_fast: ParRoot = ParRoot {
+            base_dir_sep,
+            shown_prefix,
+            abs_prefix,
+            root_ig: walk.RootIgnore.empty(),
+            root_anc,
+        }
+        scan_open_dir_fast_no_ignore(
+            opts, pat, ext, excl, want_mask, root_dir, rjob, rmeta_fast,
+            anc_mx, mut ws, mut wb, out_mx, stop,
+        )
+        par_roots.push(move rmeta_fast)
+        append_jobs_in_order(mut ws.child_jobs, mut seeds)
+        return
+    }
+    let lcfg: walk.RawListConfig = walk.RawListConfig {
+        scan_ignore_dots: !opts.no_ignore,
+        sort_entries,
+        // A custom `--ignore-file` can whitelist a dot-entry with `!`, so hidden entries are
+        // dropped here only when no custom rule could re-include them.
+        drop_hidden: opts.no_ignore && !opts.hidden && opts.custom_ignores.len() == 0,
+        nul_terminate: opts.follow || opts.one_file_system,
+        follow: opts.follow,
+        want_meta: wants_bulk_meta(want_mask, opts),
+    }
+    let dm_res: Result<walk.DirMeta, i32> = try {
+        .Ok(walk.list_dir_raw(root_dir, lcfg, |_leaf: [u8]| -> bool { true }, mut ws.dent_buf, mut ws.names, mut ws.items)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    let dm: walk.DirMeta = match dm_res {
+        .Ok(d) => d,
+        .Err(_) => {
+            wb.diags.push(ParDiag.ReadErr(std.text.from_utf8_lossy(raw_root)))
+            return
+        },
+    }
+    let root_ig: walk.RootIgnore = if opts.no_ignore && opts.custom_ignores.len() == 0 {
+        walk.RootIgnore.empty()
+    } else {
+        let ig_errs: Vec<str> = []
+        let rig: walk.RootIgnore = root_ignore_for(
+            opts, raw_root, cwd, root_dir, dm, global_ignore, mut ig_errs,
+        )
+        drain_str_diags(mut ig_errs, mut wb.diags)
+        rig
+    }
+    let rmeta: ParRoot = ParRoot {
+        base_dir_sep,
+        shown_prefix,
+        abs_prefix,
+        root_ig,
+        root_anc,
+    }
+    let use_kept: bool = opts.excludes.len() > 0u64 || rmeta.root_ig.has_any_rules()
+    if use_kept {
+        let init_dig: walk.DirIgnore = walk.DirIgnore.root(rmeta.root_ig.in_repo)
+        filter_ignored_items(
+            ws.items.view_of(), ws.names.view_of(), b"", opts.excludes.view_of(), excl,
+            rmeta.root_ig, init_dig, opts.hidden,
+            mut ws.ig_scratch, mut ws.kept_items,
+        )
+    }
+    ws.child_jobs.clear()
+    emit_and_queue_slab_items(
+        opts, pat, ext, want_mask, use_kept, false, root_dir, rjob, rmeta, b"", 0u64,
+        anc_mx, mut ws, mut wb, out_mx, stop,
+    )
+    par_roots.push(move rmeta)
+    append_jobs_in_order(mut ws.child_jobs, mut seeds)
+    shrink_par_scratch(mut ws)
+}
+
+/// Opens a queued job's directory. Queue jobs come from a scan, never from a stealing worker, so
+/// they carry no parent pin: this is [[open_active_dir]]'s fallback with no pool to borrow.
+priv fn open_job_dir(job: walk.DirJob, cwd: str, follow: bool) -> Result<std.os.DirFd, i32> needs { std.os.Libc } {
+    let flen: u64 = job.full_len()
+    try {
+        .Ok(open_cstr_dir_fast(job.path_cstr, flen, cwd, job.follow_self || follow)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+}
+
+/// Opens one queued directory, scans it through the one scan/emit core, and pushes its child jobs
+/// onto `dst`, deepest first (the scan's first child ends up on top, so `dst.pop()` visits `a -> z`);
+/// a failed open is reported into `wb`. This is the one traversal step behind the depth-first queue
+/// and the wrapper peel, so neither repeats open/scan/close.
+priv fn open_and_scan(
+    opts: Options,
+    pat: Pattern,
+    ext: ExtFilter,
+    excl: ExcludeFilter,
+    want_mask: u16,
+    sort_entries: bool,
+    cwd: str,
+    move next_job: walk.DirJob,
+    par_roots: [ParRoot],
+    dig_mx: std.sync.Mutex<walk.DigBank>,
+    anc_mx: std.sync.Mutex<Vec<Vec<DevIno>>>,
+    mut ws: ParWorkerScratch,
+    mut wb: ParWorkerBuf,
+    out_mx: std.sync.Mutex<ParOut>,
+    stop: std.sync.Atomic<u32>,
+    mut dst: Vec<walk.DirJob>,
+) needs { std.os.Libc, std.sys.Stdio, walk.DarwinBulkSys } {
+    let open_res: Result<std.os.DirFd, i32> = open_job_dir(next_job, cwd, opts.follow)
+    let job: walk.DirJob = next_job
+    match move open_res {
+        .Err(_) => {
+            walk.release_dig(dig_mx, job.pre_own_dsize)
+            let flen: u64 = job.full_len()
+            wb.diags.push(ParDiag.ReadErr(std.text.from_utf8_lossy(job.path_cstr.view_range(0, flen))))
+        },
+        .Ok(dir) => {
+            let rmeta: ParRoot = par_roots[job.known_dev]
+            scan_open_subdir(
+                opts, pat, ext, excl, want_mask, sort_entries, dir, mut job, rmeta,
+                dig_mx, anc_mx, mut ws, mut wb, out_mx, stop,
+            )
+            std.os.DirFd.close_quiet(move dir)
+            while ws.child_jobs.len() > 0 {
+                match (try ws.child_jobs.pop()) {
+                    .Ok(cj) => dst.push(move cj),
+                    .Err(NotFound {}) => break,
+                }
+            }
+        },
+    }
+}
+priv fn par_search_run_fds(
+    opts: Options,
+    pat: Pattern,
+    plan: walk.FdPlan,
+    mode: OutMode,
+    mut pre_fds: Vec<i32>,
+) -> ParRunOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } fails { std.sys.IoError } {
+    defer close_raw_fds(mut pre_fds)
+    // `-a` prints, `-p` matches an absolute path, and Windows needs `cwd` to resolve relative
+    // paths past `MAX_PATH`; one resolution of `.` serves all three.
+    let cwd: str = if opts.absolute || opts.reach is .Path || std.os.windows() {
+        std.sys.Fs.resolve(".")?
+    } else {
+        ""
+    }
+    let want_mask: u16 = build_want_mask(opts.wants)
+    let ext: ExtFilter = ExtFilter.new(opts.exts, opts.raw_exts)
+    let excl: ExcludeFilter = excl_filter_new(opts.excludes)
+    let keep_cwd_pfx: bool = keeps_cwd_prefix(opts)
+    let global_ignore: Option<str> = if reads_global_ignore(opts) {
+        walk.resolve_global_ignore_env()
+    } else {
+        .None
+    }
+    // `--max-results` no longer serializes the walk: the cap is one shared ticket counter in
+    // `ParOut`, so `-j 8 --max-results N` stays parallel while `-j 1` keeps its sorted order.
+    let eff_workers: u64 = if plan.workers <= 1 { 1 } else { plan.workers }
+    let sort_entries: bool = eff_workers == 1
+    let out_mx: std.sync.Mutex<ParOut> = std.sync.Mutex.new(ParOut {
+        mode,
+        captured: std.bytes.Bytes.new(),
+        found: false,
+        count: 0,
+        limit: opts.max_results,
+        remaining: opts.max_results,
+        epipe: false,
+        io_err: .None,
+    })
+    let dig_mx: std.sync.Mutex<walk.DigBank> = std.sync.Mutex.new(walk.DigBank.new())
+    let anc_mx: std.sync.Mutex<Vec<Vec<DevIno>>> = std.sync.Mutex.new([])
+    let stop: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+
+    let raw_roots: Vec<std.bytes.Bytes> = []
+    if opts.raw_roots.len() > 0 {
+        for r in opts.raw_roots { raw_roots.push(r.clone()) }
+    } else {
+        for s in opts.roots { raw_roots.push(bytes_from_slice(s)) }
+    }
+
+    let par_roots: Vec<ParRoot> = []
+    let seeds: Vec<walk.DirJob> = []
+    let ws0: ParWorkerScratch = ParWorkerScratch.new()
+    let wb0: ParWorkerBuf = ParWorkerBuf.new(opts)
+
+    for ri in 0..raw_roots.len() {
+        if stop.load(std.sync.Ordering.Relaxed) != 0u32 { break }
+        let rv: [u8] = raw_roots[ri].view_of()
+        let pfd: i32 = if ri < pre_fds.len() { pre_fds[ri] } else { -1i32 }
+        if pfd >= 0i32 {
+            pre_fds[ri] = -1i32
+            if opts.max_depth == .Some(0) {
+                std.os.DirFd.close_quiet(std.os.DirFd.from_raw(pfd))
+            } else {
+                let r_idx: u64 = par_roots.len()
+                prepare_and_scan_root_dir(
+                    opts, pat, ext, excl, want_mask, sort_entries, cwd, keep_cwd_pfx,
+                    global_ignore, rv, r_idx, pfd, anc_mx, mut par_roots, mut seeds,
+                    mut ws0, mut wb0, out_mx, stop,
+                )
+            }
+            continue
+        }
+        let st_res: Result<std.sys.Stat, bool> = try {
+            .Ok(stat_walk_root_bytes(rv, cwd)?)
+        } catch {
+            std.sys.IoError { .. } => .Err(false),
+        }
+        match st_res {
+            .Err(_) => wb0.diags.push(ParDiag.ReadErr(std.text.from_utf8_lossy(rv))),
+            .Ok(st) => {
+                if st.kind is std.sys.FileKind.Dir {
+                    if !(opts.max_depth == .Some(0)) {
+                        let r_idx: u64 = par_roots.len()
+                        prepare_and_scan_root_dir(
+                            opts, pat, ext, excl, want_mask, sort_entries, cwd, keep_cwd_pfx,
+                            global_ignore, rv, r_idx, -1i32, anc_mx, mut par_roots, mut seeds,
+                            mut ws0, mut wb0, out_mx, stop,
+                        )
+                    }
+                } else if !(st.kind is std.sys.FileKind.Other) {
+                    consider_file_root(
+                        opts, pat, want_mask, cwd, keep_cwd_pfx, rv, st.kind,
+                        mut ws0.match_buf, mut ws0.abs_buf, mut wb0, out_mx, stop,
+                    )
+                }
+            },
+        }
+    }
+
+    let roots_view: [ParRoot] = par_roots.view_of()
+    let final_diags: Vec<ParDiag> = []
+    if eff_workers == 1 {
+        let dfs_stack: Vec<walk.DirJob> = []
+        while seeds.len() > 0 {
+            match (try seeds.pop()) {
+                .Ok(sj) => dfs_stack.push(move sj),
+                .Err(NotFound {}) => break,
+            }
+        }
+        while dfs_stack.len() > 0 && stop.load(std.sync.Ordering.Relaxed) == 0u32 {
+            let next_job: walk.DirJob = match (try dfs_stack.pop()) {
+                .Ok(j) => move j,
+                .Err(NotFound {}) => break,
+            }
+            open_and_scan(
+                opts, pat, ext, excl, want_mask, sort_entries, cwd, move next_job, roots_view,
+                dig_mx, anc_mx, mut ws0, mut wb0, out_mx, stop, mut dfs_stack,
+            )
+        }
+        // An early stop leaves the rest of the depth-first stack queued; each job owns one count on
+        // the snapshot its parent published, so release them before the pool goes.
+        release_job_vec_digs(dig_mx, dfs_stack.view_of())
+        dfs_stack.clear()
+        let _ = flush_par_buf(mut wb0, out_mx, stop)
+        drain_diags(mut wb0.diags, mut final_diags)
+    } else {
+        // Bounded breadth-first probe on Thread 0 before waking sibling workers: single-child
+        // wrapper chains peel unconditionally, and small trees finish without spawning threads or
+        // hitting futexes while larger trees expand a balanced frontier and immediately fan out.
+        if !opts.follow && seeds.len() > 0u64 && seeds.len() < PAR_FANOUT_THRESHOLD && stop.load(std.sync.Ordering.Relaxed) == 0u32 {
+            let q_front: Vec<walk.DirJob> = move seeds
+            let q_back: Vec<walk.DirJob> = []
+            let probed: u64 = 0u64
+            while stop.load(std.sync.Ordering.Relaxed) == 0u32 {
+                let rem_n: u64 = q_front.len() + q_back.len()
+                if rem_n == 0u64 { break }
+                if rem_n > 1u64 && (probed >= PAR_INLINE_DIR_BUDGET || rem_n >= PAR_FANOUT_THRESHOLD) { break }
+                if q_front.len() == 0u64 {
+                    q_front = move q_back
+                    q_back = []
+                }
+                let next_job: walk.DirJob = match (try q_front.pop()) {
+                    .Ok(j) => move j,
+                    .Err(NotFound {}) => break,
+                }
+                open_and_scan(
+                    opts, pat, ext, excl, want_mask, false, cwd, move next_job, roots_view,
+                    dig_mx, anc_mx, mut ws0, mut wb0, out_mx, stop, mut q_back,
+                )
+                if rem_n > 1u64 { probed += 1u64 }
+            }
+            // Append remaining shallower q_front entries onto q_back in O(q_front.len()) so
+            // StealShared.new (which pops from the back) hands shallow subtrees to workers first
+            // without reallocating or copying a wide q_back frontier.
+            while q_front.len() > 0u64 {
+                match (try q_front.pop()) {
+                    .Ok(fj) => q_back.push(move fj),
+                    .Err(NotFound {}) => break,
+                }
+            }
+            seeds = move q_back
+        }
+
+        if seeds.len() > 0 && stop.load(std.sync.Ordering.Relaxed) == 0u32 {
+            drain_diags(mut wb0.diags, mut final_diags)
+            let sh = walk.StealShared.new(mut seeds, 0u32, eff_workers, 0u64)
+            scope {
+                let rest_t: std.tasks.Task<Vec<Vec<ParDiag>>, std.tasks.NoError> = fork {
+                    std.tasks.run_workers<Vec<ParDiag>>(eff_workers - 1u64, |_k: u64| -> Vec<ParDiag> {
+                        run_par_worker(
+                            opts, pat, ext, excl, want_mask, plan.pin_budget, cwd, roots_view,
+                            sh, dig_mx, anc_mx, out_mx, stop, ParWorkerScratch.new(), ParWorkerBuf.new(opts),
+                        )
+                    })
+                }
+                let d0: Vec<ParDiag> = run_par_worker(
+                    opts, pat, ext, excl, want_mask, plan.pin_budget, cwd, roots_view,
+                    sh, dig_mx, anc_mx, out_mx, stop, move ws0, move wb0,
+                )
+                drain_diags(mut d0, mut final_diags)
+                for wd_in in move std.tasks.Task.join_ok<Vec<Vec<ParDiag>>>(move rest_t) {
+                    let wd: Vec<ParDiag> = move wd_in
+                    drain_diags(mut wd, mut final_diags)
+                }
+            }
+            let (_final_tk, rem) = walk.StealShared.finish(move sh)
+            release_job_vec_digs(dig_mx, rem.view_of())
+        } else {
+            // The probe stopped on a cancel with seeds still queued (or finished empty); either way
+            // nothing may outlive the bank.
+            release_job_vec_digs(dig_mx, seeds.view_of())
+            seeds.clear()
+            let _ = flush_par_buf(mut wb0, out_mx, stop)
+            drain_diags(mut wb0.diags, mut final_diags)
+        }
+    }
+
+    let _ = std.sync.Atomic.into_inner<u32>(move stop)
+    let dig_bank: walk.DigBank = std.sync.Mutex.into_inner(move dig_mx)
+    // Snapshots still owned when the run ends: `0` after a complete walk and after a cancel, since
+    // every abandoned queue is released above; a nonzero value is a leak.
+    let dig_live: u64 = walk.DigBank.live_slots(dig_bank)
+    let _anc_tbl: Vec<Vec<DevIno>> = std.sync.Mutex.into_inner(move anc_mx)
+    let final_out: ParOut = std.sync.Mutex.into_inner(move out_mx)
+    if final_out.io_err is .Some(err) {
+        fail err
+    }
+    ParRunOutcome {
+        captured: final_out.captured,
+        diags: final_diags,
+        found: final_out.found,
+        count: final_out.count,
+        epipe: final_out.epipe,
+        workers: eff_workers,
+        dig_live,
+    }
+}
+
+priv fn par_search_run(
+    opts: Options,
+    pat: Pattern,
+    plan: walk.FdPlan,
+    mode: OutMode,
+) -> ParRunOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } fails { std.sys.IoError } {
+    let empty: Vec<i32> = []
+    par_search_run_fds(opts, pat, plan, mode, mut empty)?
+}
+
+priv fn par_search_capture(
+    opts: Options,
+    pat: Pattern,
+    plan: walk.FdPlan,
+) -> ParRunOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } fails { std.sys.IoError } {
+    par_search_run(opts, pat, plan, OutMode.Capture)?
+}

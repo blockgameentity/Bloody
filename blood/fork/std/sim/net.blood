@@ -1,0 +1,3019 @@
+/// std.sim.SimNet & std.sim.SimPoll: deterministic in-memory `std.sys.Net` and virtual-clock
+/// `std.sys.Poll` with zero OS sockets and zero syscalls. Fault injection (short writes/reads,
+/// transient `EAGAIN`, chunk delivery delay/jitter, `ECONNRESET`/`EPIPE`, packet drops, and
+/// asymmetric/symmetric endpoint partitions) is driven by the shared `std.Tape` via [[TapeCtrl]]
+/// and virtual monotonic time via [[ClockCtrl]].
+namespace std.sim;
+
+/// First synthetic descriptor allocated by `SimNet` (distinct from stdio 0..2 and `SimFs` 3..).
+priv const SIMNET_FD_BASE: i32 = 100;
+/// First ephemeral port assigned deterministically when `listen`/`connect` uses port `0`.
+pub const SIMNET_EPHEMERAL_BASE: u16 = 49152;
+/// Loopback IPv4 address (`127.0.0.1`) in host byte order.
+pub const SIMNET_LOOPBACK: u32 = 0x7f000001;
+/// Loopback IPv6 address (`::1`).
+pub const SIMNET_LOOPBACK_V6: std.sys.Ipv6Addr = std.sys.Ipv6Addr { hi: 0u64, lo: 1u64 };
+/// Sentinel fd used to verify a mock `Poller` is still open without mutating it.
+priv const SIMNET_PROBE_FD: i32 = -999999;
+
+/// One IPv4 endpoint (`addr == 0` matches any address; `port == 0` matches any port).
+@derive(std.Eq, std.Show, Copy)
+pub struct Endpoint {
+    addr: u32,
+    port: u16,
+}
+
+/// Wildcard endpoint matching every address and port.
+pub fn Endpoint.any() -> Endpoint { Endpoint { addr: 0, port: 0 } }
+
+/// Endpoint matching any port on host `addr`.
+pub fn Endpoint.host(addr: u32) -> Endpoint { Endpoint { addr, port: 0 } }
+
+/// Exact `(addr, port)` endpoint.
+pub fn Endpoint.of(addr: u32, port: u16) -> Endpoint { Endpoint { addr, port } }
+
+/// Loopback (`127.0.0.1`) endpoint on `port` (`0` matches any loopback port).
+pub fn Endpoint.loopback(port: u16) -> Endpoint { Endpoint { addr: SIMNET_LOOPBACK, port } }
+
+/// One directional partition rule blocking traffic from `from` to `to`.
+@derive(std.Eq, std.Show, Copy)
+pub struct Partition {
+    from: Endpoint,
+    to: Endpoint,
+}
+
+/// Tape-driven fault injection knobs for `SimNet`. Choice `0` on `std.Tape` always selects the
+/// healthy path so shrinking removes unnecessary faults.
+///
+/// `drop_one_in` applies only to UDP datagrams (`send_to` and connected datagram sends); it is
+/// ignored on TCP streams so it never removes bytes from the middle of a stream. Use `reset_one_in`,
+/// `eagain_one_in`, `short_io`, or `base_delay_ns`/`max_jitter_ns` to fault TCP streams.
+@derive(std.Eq, std.Show, Copy)
+pub struct NetFaults {
+    short_io: bool = false,
+    eagain_one_in: u64 = 0,
+    reset_one_in: u64 = 0,
+    base_delay_ns: u64 = 0,
+    max_jitter_ns: u64 = 0,
+    drop_one_in: u64 = 0,
+    connect_timeout_one_in: u64 = 0,
+}
+
+/// Clean network with zero injected faults and immediate zero-delay delivery.
+pub fn NetFaults.none() -> NetFaults { NetFaults {} }
+
+/// Pre-drawn fault choices for one socket operation (drawn via [[TapeCtrl]] before locking
+/// `NetState`, so mutexes are never nested). `drop_chunk` applies only to UDP datagrams and is
+/// ignored on TCP streams.
+@derive(Copy)
+pub struct NetDecision {
+    short_limit: u64 = 0,
+    inject_eagain: bool = false,
+    inject_reset: bool = false,
+    drop_chunk: bool = false,
+    delay_ns: u64 = 0,
+}
+
+priv enum InFlightKind {
+    Data { bytes: Vec<u8> },
+    Datagram { bytes: Vec<u8>, from_wildcard: bool = false },
+    DatagramV6 { src_addr: std.sys.Ipv6Addr, src_scope_id: u32, bytes: Vec<u8>, from_wildcard: bool = false },
+    Eof,
+    Reset,
+    ConnectComplete,
+}
+
+priv struct SimDatagram {
+    src_addr: u32,
+    src_port: u16,
+    from_wildcard: bool = false,
+    bytes: Vec<u8>,
+}
+
+priv struct SimDgram {
+    addr: u32,
+    port: u16,
+    peer: Option<std.sys.SocketAddr> = .None,
+    rx_queue: std.VecDeque<SimDatagram>,
+}
+
+priv struct SimDatagramV6 {
+    src_addr: std.sys.Ipv6Addr,
+    src_port: u16,
+    src_scope_id: u32,
+    from_wildcard: bool = false,
+    bytes: Vec<u8>,
+}
+
+priv struct SimDgramV6 {
+    addr: std.sys.Ipv6Addr,
+    port: u16,
+    scope_id: u32,
+    peer: Option<std.sys.SocketAddr> = .None,
+    rx_queue: std.VecDeque<SimDatagramV6>,
+}
+
+@derive(Copy)
+priv struct SimPeer {
+    fd: i32,
+    gen: u64,
+}
+
+priv struct InFlightChunk {
+    dst_fd: i32,
+    dst_gen: u64,
+    src_addr: u32,
+    src_port: u16,
+    dst_addr: u32,
+    dst_port: u16,
+    deliver_at_ns: u64,
+    seq: u64,
+    is_v6: bool = false,
+    kind: InFlightKind,
+}
+
+priv struct SimListen {
+    addr: u32,
+    port: u16,
+    backlog_cap: u64,
+    pending: std.VecDeque<SimPeer>,
+}
+
+priv struct SimListenV6 {
+    addr: std.sys.Ipv6Addr,
+    scope_id: u32,
+    port: u16,
+    backlog_cap: u64,
+    pending: std.VecDeque<SimPeer>,
+}
+
+priv struct SimConn {
+    local_addr: u32,
+    local_port: u16,
+    peer_addr: u32,
+    peer_port: u16,
+    peer: Option<SimPeer>,
+    rx: std.bytes.Bytes,
+    rx_pos: u64 = 0,
+    peer_eof: bool,
+    write_shut: bool,
+    reset: bool,
+    last_tx_deliver_ns: u64,
+    connect_pending: bool = false,
+    connect_err: i32 = 0,
+    is_v6: bool = false,
+    local_addr_v6: std.sys.Ipv6Addr = std.sys.Ipv6Addr { hi: 0u64, lo: 0u64 },
+    local_scope_v6: u32 = 0u32,
+    peer_addr_v6: std.sys.Ipv6Addr = std.sys.Ipv6Addr { hi: 0u64, lo: 0u64 },
+    peer_scope_v6: u32 = 0u32,
+}
+
+priv enum SimSockRole {
+    Unbound { kind: std.sys.SockKind },
+    UnboundV6 { kind: std.sys.SockKind },
+    Listening { state: SimListen },
+    ListeningV6 { state: SimListenV6 },
+    Connected { conn: SimConn },
+    Datagram { dgram: SimDgram },
+    DatagramV6 { dgram: SimDgramV6 },
+}
+
+priv struct SimSocket {
+    gen: u64,
+    role: SimSockRole,
+    nonblocking: bool,
+    // Counts inbound readable arrivals (stream data, datagrams, pending accepts) only.
+    priv read_rev: u64,
+}
+
+/// One `SimPoll` registration. `gen` captures the live `SimSocket` generation at registration
+/// time, or `None` when no socket occupied `fd` (such as a synthetic or `SimFs` descriptor),
+/// keeping unbacked registrations distinct from closed socket generations.
+@derive(Copy)
+priv struct SimPollReg {
+    poller_id: u64,
+    fd: i32,
+    gen: Option<u64>,
+}
+
+@derive(Copy)
+priv struct EdgeMark {
+    poller_id: u64,
+    fd: i32,
+    gen: u64,
+    ready: std.sys.ReadySet,
+    priv read_rev: u64,
+}
+
+/// Complete in-memory state of one simulated IPv4 network.
+pub struct NetState {
+    priv sockets: Vec<Option<SimSocket>>,
+    priv first_free: u64 = 0,
+    priv in_flight: Vec<InFlightChunk>,
+    priv min_deliver_at_ns: u64 = std.u64.MAX,
+    priv partitions: Vec<Partition>,
+    priv poll_regs: Vec<SimPollReg>,
+    priv edge_marks: Vec<EdgeMark>,
+    priv live_pollers: Vec<u64>,
+    priv next_ephemeral: u16,
+    priv next_ephemeral_v6: u16,
+    priv next_udp_ephemeral: u16,
+    priv next_udp_v6_ephemeral: u16,
+    priv next_seq: u64,
+    priv next_gen: u64,
+    priv next_poller_id: u64,
+    priv faults: NetFaults,
+}
+
+priv fn simnet_empty() -> NetState {
+    NetState {
+        sockets: [],
+        in_flight: [],
+        partitions: [],
+        poll_regs: [],
+        edge_marks: [],
+        live_pollers: [],
+        next_ephemeral: SIMNET_EPHEMERAL_BASE,
+        next_ephemeral_v6: SIMNET_EPHEMERAL_BASE,
+        next_udp_ephemeral: SIMNET_EPHEMERAL_BASE,
+        next_udp_v6_ephemeral: SIMNET_EPHEMERAL_BASE,
+        next_seq: 0,
+        next_gen: 1,
+        next_poller_id: 1,
+        faults: NetFaults.none(),
+    }
+}
+
+priv fn simnet_unwrap_io<T: ?Discard>(move r: Result<T, std.sys.IoError>) -> T fails { std.sys.IoError } {
+    match move r { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn simnet_badf() -> std.sys.IoError {
+    std.sys.io_of(std.os.EBADF, "")
+}
+
+priv fn simnet_slot(fd: i32, len: u64) -> Option<u64> {
+    if fd < SIMNET_FD_BASE { return .None }
+    let idx: u64 = (fd - SIMNET_FD_BASE).to_u64();
+    if idx < len { .Some(idx) } else { .None }
+}
+
+priv fn simnet_take_slot(mut st: NetState, idx: u64) -> Option<SimSocket> {
+    st.sockets.push(.None);
+    let last: u64 = st.sockets.len() - 1;
+    st.sockets.swap(idx, last);
+    try { st.sockets.pop()? } catch { NotFound {} => .None }
+}
+
+priv fn simnet_slot_matches(st: NetState, fd: i32, gen: u64) -> bool {
+    let .Some(idx) = simnet_slot(fd, st.sockets.len()) else { return false };
+    if st.sockets[idx] is .Some(s) { s.gen == gen } else { false }
+}
+
+fn simnet_slot_gen(st: NetState, fd: i32) -> Option<u64> {
+    let .Some(idx) = simnet_slot(fd, st.sockets.len()) else { return .None };
+    if st.sockets[idx] is .Some(s) { .Some(s.gen) } else { .None }
+}
+
+priv fn simnet_alloc_slot(mut st: NetState, move role: SimSockRole, nonblocking: bool) -> (i32, u64) {
+    let gen: u64 = st.next_gen;
+    st.next_gen += 1;
+    let sock: SimSocket = SimSocket { gen, role: move role, nonblocking, read_rev: 0 }
+    let start: u64 = if st.first_free < st.sockets.len() { st.first_free } else { st.sockets.len() };
+    for i in start..st.sockets.len() {
+        if st.sockets[i] is .None {
+            st.sockets[i] = .Some(move sock);
+            st.first_free = i + 1;
+            return (SIMNET_FD_BASE + i.to_i32(), gen)
+        }
+    }
+    let idx: u64 = st.sockets.len();
+    st.sockets.push(.Some(move sock));
+    st.first_free = idx + 1;
+    (SIMNET_FD_BASE + idx.to_i32(), gen)
+}
+
+priv fn simnet_ep_matches(rule: Endpoint, addr: u32, port: u16) -> bool {
+    (rule.addr == 0 || rule.addr == addr) && (rule.port == 0 || rule.port == port)
+}
+
+priv fn simnet_is_partitioned(st: NetState, src_addr: u32, src_port: u16, dst_addr: u32, dst_port: u16) -> bool {
+    for p in st.partitions {
+        if simnet_ep_matches(p.from, src_addr, src_port) && simnet_ep_matches(p.to, dst_addr, dst_port) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn simnet_pair_partitioned(st: NetState, a_addr: u32, a_port: u16, b_addr: u32, b_port: u16) -> bool {
+    simnet_is_partitioned(st, a_addr, a_port, b_addr, b_port)
+        || simnet_is_partitioned(st, b_addr, b_port, a_addr, a_port)
+}
+
+priv fn simnet_addr_conflict(a: u32, b: u32) -> bool {
+    a == 0 || b == 0 || a == b
+}
+
+priv enum SimBindTarget {
+    TcpV4 { addr: u32 },
+    UdpV4 { addr: u32 },
+    TcpV6 { addr: std.sys.Ipv6Addr, scope_id: u32 },
+    UdpV6 { addr: std.sys.Ipv6Addr, scope_id: u32 },
+}
+
+priv fn simnet_target_in_use(st: NetState, target: SimBindTarget, port: u16) -> bool {
+    for i in 0..st.sockets.len() {
+        let .Some(s) = st.sockets[i] else { continue }
+        let clash: bool = match target {
+            .TcpV4 { addr } => match s.role {
+                .Listening { state } => state.port == port && simnet_addr_conflict(state.addr, addr),
+                .Connected { conn } => !conn.is_v6 && conn.local_port == port && simnet_addr_conflict(conn.local_addr, addr),
+                .Unbound { .. } | .UnboundV6 { .. } | .ListeningV6 { .. } | .Datagram { .. } | .DatagramV6 { .. } => false,
+            },
+            .UdpV4 { addr } => s.role is .Datagram { dgram } && dgram.port == port && simnet_addr_conflict(dgram.addr, addr),
+            .TcpV6 { addr, scope_id } => match s.role {
+                .ListeningV6 { state } => state.port == port && simnet_addr_v6_conflict(state.addr, state.scope_id, addr, scope_id),
+                .Connected { conn } => conn.is_v6 && conn.local_port == port && simnet_addr_v6_conflict(conn.local_addr_v6, conn.local_scope_v6, addr, scope_id),
+                .Unbound { .. } | .UnboundV6 { .. } | .Listening { .. } | .Datagram { .. } | .DatagramV6 { .. } => false,
+            },
+            .UdpV6 { addr, scope_id } => s.role is .DatagramV6 { dgram } && dgram.port == port && simnet_addr_v6_conflict(dgram.addr, dgram.scope_id, addr, scope_id),
+        }
+        if clash { return true }
+    }
+    false
+}
+
+priv fn simnet_alloc_ephemeral_target(mut st: NetState, target: SimBindTarget) -> u16 fails { std.sys.IoError } {
+    let span: u64 = 65536 - SIMNET_EPHEMERAL_BASE.to_u64()
+    for _ in 0..span {
+        let p: u16 = match target {
+            .TcpV4 { .. } => st.next_ephemeral,
+            .UdpV4 { .. } => st.next_udp_ephemeral,
+            .TcpV6 { .. } => st.next_ephemeral_v6,
+            .UdpV6 { .. } => st.next_udp_v6_ephemeral,
+        }
+        let next: u16 = if p == 65535 { SIMNET_EPHEMERAL_BASE } else { p + 1 }
+        match target {
+            .TcpV4 { .. } => st.next_ephemeral = next,
+            .UdpV4 { .. } => st.next_udp_ephemeral = next,
+            .TcpV6 { .. } => st.next_ephemeral_v6 = next,
+            .UdpV6 { .. } => st.next_udp_v6_ephemeral = next,
+        }
+        if !simnet_target_in_use(st, target, p) { return p }
+    }
+    fail std.sys.io_of(std.os.EADDRINUSE, "")
+}
+
+priv fn simnet_bind_or_alloc_port(mut st: NetState, target: SimBindTarget, port: u16) -> u16 fails { std.sys.IoError } {
+    if port == 0u16 { return simnet_alloc_ephemeral_target(mut st, target)? }
+    if simnet_target_in_use(st, target, port) { fail std.sys.io_of(std.os.EADDRINUSE, "") }
+    port
+}
+
+priv fn simnet_addr_v6_is_unspec(a: std.sys.Ipv6Addr) -> bool {
+    a.hi == 0u64 && a.lo == 0u64
+}
+
+priv fn simnet_addr_v6_conflict(a: std.sys.Ipv6Addr, a_scope: u32, b: std.sys.Ipv6Addr, b_scope: u32) -> bool {
+    simnet_addr_v6_is_unspec(a) || simnet_addr_v6_is_unspec(b) || (a == b && a_scope == b_scope)
+}
+
+/// Finds the exact-match socket slot for `(target, port)`, falling back to the first wildcard slot.
+priv fn simnet_find_target_slot(st: NetState, target: SimBindTarget, port: u16) -> Option<u64> {
+    let wild: Option<u64> = .None
+    for i in 0..st.sockets.len() {
+        let .Some(s) = st.sockets[i] else { continue }
+        let kind: u8 = match target {
+            .TcpV4 { addr } => if s.role is .Listening { state } && state.port == port {
+                if state.addr == addr { 2u8 } else if state.addr == 0 { 1u8 } else { 0u8 }
+            } else { 0u8 },
+            .UdpV4 { addr } => if s.role is .Datagram { dgram } && dgram.port == port {
+                if dgram.addr == addr { 2u8 } else if dgram.addr == 0 { 1u8 } else { 0u8 }
+            } else { 0u8 },
+            .TcpV6 { addr, scope_id } => if s.role is .ListeningV6 { state } && state.port == port {
+                if state.addr == addr && state.scope_id == scope_id { 2u8 } else if simnet_addr_v6_is_unspec(state.addr) { 1u8 } else { 0u8 }
+            } else { 0u8 },
+            .UdpV6 { addr, scope_id } => if s.role is .DatagramV6 { dgram } && dgram.port == port {
+                if dgram.addr == addr && dgram.scope_id == scope_id { 2u8 } else if simnet_addr_v6_is_unspec(dgram.addr) { 1u8 } else { 0u8 }
+            } else { 0u8 },
+        }
+        if kind == 2u8 { return .Some(i) }
+        if kind == 1u8 && wild is .None { wild = .Some(i) }
+    }
+    wild
+}
+
+priv fn simnet_find_udp_fd(st: NetState, target: SimBindTarget, port: u16) -> Option<(i32, u64)> {
+    let .Some(i) = simnet_find_target_slot(st, target, port) else { return .None }
+    let .Some(s) = st.sockets[i] else { return .None }
+    .Some((SIMNET_FD_BASE + i.to_i32(), s.gen))
+}
+
+priv fn simnet_v4_client_addr(addr: u32) -> u32 {
+    if addr == 0u32 { SIMNET_LOOPBACK } else { addr }
+}
+
+priv fn simnet_local_addr_for(addr: std.sys.SocketAddr, port: u16) -> std.sys.SocketAddr {
+    match addr {
+        .V4 { ip, .. } => std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(simnet_v4_client_addr(ip.bits())), port),
+        .V6 { ip, scope_id, .. } => {
+            let (la, ls) = simnet_v6_client_endpoint(ip, scope_id)
+            std.sys.SocketAddr.v6_scoped(la, port, ls)
+        },
+    }
+}
+
+/// Single-host model: `simnet_local_addr_for` maps `0`/`::` to loopback and doubles as the source
+/// a specific-bound peer's replies come from; wildcard-bound senders (`from_wildcard`) match any
+/// connected peer on the same family and port (and any IPv6 scope, matching `simnet_find_target_slot`).
+priv fn simnet_dgram_accepts_peer(peer: std.sys.SocketAddr, src: std.sys.SocketAddr, from_wildcard: bool) -> bool {
+    let expected: std.sys.SocketAddr = simnet_local_addr_for(peer, peer.port())
+    if from_wildcard {
+        src.family() == expected.family() && src.port() == expected.port()
+    } else {
+        src == expected
+    }
+}
+
+priv fn simnet_dgram_deliver_src(
+    peer: Option<std.sys.SocketAddr>,
+    src: std.sys.SocketAddr,
+    from_wildcard: bool,
+) -> Option<std.sys.SocketAddr> {
+    match peer {
+        .None => .Some(src),
+        .Some(p) => if simnet_dgram_accepts_peer(p, src, from_wildcard) {
+            .Some(if from_wildcard { simnet_local_addr_for(p, p.port()) } else { src })
+        } else {
+            .None
+        },
+    }
+}
+
+priv fn simnet_role_deliver(
+    move role: SimSockRole,
+    src_addr: u32,
+    src_port: u16,
+    move kind: InFlightKind,
+    mut read_rev: u64,
+) -> SimSockRole {
+    match role {
+        .Connected { conn } => {
+            if !conn.reset {
+                match kind {
+                    .Data { bytes } => {
+                        if bytes.len() > 0 { read_rev += 1 }
+                        conn.rx.push_bytes(bytes.view_of())
+                    }
+                    .Eof => { conn.peer_eof = true }
+                    .Reset => { conn.reset = true }
+                    .Datagram | .DatagramV6 | .ConnectComplete => ()
+                }
+            }
+            .Connected { conn }
+        }
+        .Datagram { dgram } => {
+            if kind is .Datagram { bytes, from_wildcard } {
+                let src: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(src_addr), src_port)
+                if simnet_dgram_deliver_src(dgram.peer, src, from_wildcard) is .Some(.V4 { ip, port }) {
+                    dgram.rx_queue.push_back(SimDatagram { src_addr: ip.bits(), src_port: port, from_wildcard, bytes });
+                    read_rev += 1
+                }
+            }
+            .Datagram { dgram }
+        }
+        .DatagramV6 { dgram } => {
+            if kind is .DatagramV6 { src_addr: sa6, src_scope_id, bytes, from_wildcard } {
+                let src: std.sys.SocketAddr = std.sys.SocketAddr.v6_scoped(sa6, src_port, src_scope_id)
+                if simnet_dgram_deliver_src(dgram.peer, src, from_wildcard) is .Some(.V6 { ip, port, scope_id }) {
+                    dgram.rx_queue.push_back(SimDatagramV6 { src_addr: ip, src_port: port, src_scope_id: scope_id, from_wildcard, bytes });
+                    read_rev += 1
+                }
+            }
+            .DatagramV6 { dgram }
+        }
+        .Listening { state } => .Listening { state },
+        .ListeningV6 { state } => .ListeningV6 { state },
+        .Unbound { kind: sk } => .Unbound { kind: sk },
+        .UnboundV6 { kind: sk } => .UnboundV6 { kind: sk },
+    }
+}
+
+priv fn simnet_role_detach(
+    move role: SimSockRole, from: SimPeer, reset_peer: bool,
+) -> SimSockRole {
+    match role {
+        .Connected { conn } => {
+            if conn.peer is .Some(cur) && cur.fd == from.fd && cur.gen == from.gen {
+                conn.peer = .None;
+                if reset_peer { conn.reset = true }
+            }
+            .Connected { conn }
+        }
+        .Listening { state } => .Listening { state },
+        .ListeningV6 { state } => .ListeningV6 { state },
+        .Datagram { dgram } => .Datagram { dgram },
+        .DatagramV6 { dgram } => .DatagramV6 { dgram },
+        .Unbound { kind } => .Unbound { kind },
+        .UnboundV6 { kind } => .UnboundV6 { kind },
+    }
+}
+
+priv fn simnet_reset_plan(mut conn: SimConn, now_ns: u64, delay_ns: u64, immediate: bool) -> SendPlan {
+    let .Some(p) = conn.peer else { return simnet_empty_plan() };
+    let deliver_at: u64 = if immediate {
+        0
+    } else {
+        let base_at = now_ns.saturating_add(delay_ns)
+        let at: u64 = if base_at < conn.last_tx_deliver_ns { conn.last_tx_deliver_ns } else { base_at };
+        conn.last_tx_deliver_ns = at;
+        at
+    };
+    SendPlan {
+        dst_fd: p.fd,
+        dst_gen: p.gen,
+        src_addr: conn.local_addr,
+        src_port: conn.local_port,
+        dst_addr: conn.peer_addr,
+        dst_port: conn.peer_port,
+        deliver_at,
+        moved: 0,
+        is_v6: conn.is_v6,
+    }
+}
+
+priv fn simnet_role_reset(move role: SimSockRole, mut plan: SendPlan) -> SimSockRole {
+    match role {
+        .Connected { conn } => {
+            if !conn.reset {
+                conn.reset = true;
+                plan = simnet_reset_plan(mut conn, 0, 0, true);
+            }
+            .Connected { conn }
+        }
+        .Listening { state } => .Listening { state },
+        .ListeningV6 { state } => .ListeningV6 { state },
+        .Datagram { dgram } => .Datagram { dgram },
+        .DatagramV6 { dgram } => .DatagramV6 { dgram },
+        .Unbound { kind } => .Unbound { kind },
+        .UnboundV6 { kind } => .UnboundV6 { kind },
+    }
+}
+
+priv fn simnet_role_push_pending(
+    move role: SimSockRole, server: SimPeer, mut read_rev: u64,
+) -> SimSockRole {
+    match role {
+        .Listening { state } => {
+            state.pending.push_back(server)
+            read_rev += 1
+            .Listening { state }
+        }
+        .ListeningV6 { state } => {
+            state.pending.push_back(server)
+            read_rev += 1
+            .ListeningV6 { state }
+        }
+        .Connected { conn } => .Connected { conn },
+        .Datagram { dgram } => .Datagram { dgram },
+        .DatagramV6 { dgram } => .DatagramV6 { dgram },
+        .Unbound { kind } => .Unbound { kind },
+        .UnboundV6 { kind } => .UnboundV6 { kind },
+    }
+}
+
+priv fn simnet_role_accept(
+    move role: SimSockRole,
+    sock_nb: bool,
+    nonblocking_client: bool,
+    inject_eagain: bool,
+    mut accepted: Option<SimPeer>,
+    mut err: Option<std.sys.IoError>,
+) -> SimSockRole {
+    match role {
+        .Listening { state } => {
+            if inject_eagain && (sock_nb || nonblocking_client) {
+                err = .Some(std.sys.io_of(std.os.EAGAIN, ""))
+            } else if state.pending.len() == 0 {
+                err = .Some(std.sys.io_of(std.os.EAGAIN, ""))
+            } else {
+                accepted = state.pending.pop_front()
+            }
+            .Listening { state }
+        }
+        .ListeningV6 { state } => {
+            if inject_eagain && (sock_nb || nonblocking_client) {
+                err = .Some(std.sys.io_of(std.os.EAGAIN, ""))
+            } else if state.pending.len() == 0 {
+                err = .Some(std.sys.io_of(std.os.EAGAIN, ""))
+            } else {
+                accepted = state.pending.pop_front()
+            }
+            .ListeningV6 { state }
+        }
+        .Connected { conn } => { err = .Some(std.sys.io(std.sys.IoKind.Invalid, "")); .Connected { conn } }
+        .Datagram { dgram } => { err = .Some(std.sys.io(std.sys.IoKind.Invalid, "")); .Datagram { dgram } }
+        .DatagramV6 { dgram } => { err = .Some(std.sys.io(std.sys.IoKind.Invalid, "")); .DatagramV6 { dgram } }
+        .Unbound { kind } => { err = .Some(std.sys.io(std.sys.IoKind.Invalid, "")); .Unbound { kind } }
+        .UnboundV6 { kind } => { err = .Some(std.sys.io(std.sys.IoKind.Invalid, "")); .UnboundV6 { kind } }
+    }
+}
+
+@derive(Copy)
+priv struct SendPlan {
+    dst_fd: i32,
+    dst_gen: u64,
+    src_addr: u32,
+    src_port: u16,
+    dst_addr: u32,
+    dst_port: u16,
+    deliver_at: u64,
+    moved: u64,
+    is_v6: bool = false,
+}
+
+priv fn simnet_tx_plan(mut conn: SimConn, now_ns: u64, delay_ns: u64, moved: u64, mut plan: SendPlan) {
+    if conn.peer is .Some(p) {
+        let base_at = now_ns.saturating_add(delay_ns)
+        let deliver_at: u64 = if base_at < conn.last_tx_deliver_ns { conn.last_tx_deliver_ns } else { base_at };
+        conn.last_tx_deliver_ns = deliver_at;
+        plan = SendPlan {
+            dst_fd: p.fd,
+            dst_gen: p.gen,
+            src_addr: conn.local_addr,
+            src_port: conn.local_port,
+            dst_addr: conn.peer_addr,
+            dst_port: conn.peer_port,
+            deliver_at,
+            moved,
+            is_v6: conn.is_v6,
+        }
+    }
+}
+
+priv fn simnet_check_conn_err(
+    mut conn: SimConn,
+    now_ns: u64,
+    dec: NetDecision,
+    mut plan: SendPlan,
+    mut err: Option<std.sys.IoError>,
+) -> bool {
+    if conn.reset || dec.inject_reset {
+        if !conn.reset {
+            conn.reset = true;
+            plan = simnet_reset_plan(mut conn, now_ns, dec.delay_ns, false);
+        }
+        err = .Some(std.sys.io_of(std.os.ECONNRESET, ""));
+        true
+    } else if conn.connect_pending {
+        err = .Some(std.sys.io_of(std.os.EAGAIN, ""));
+        true
+    } else if conn.connect_err != 0 {
+        err = .Some(std.sys.io_of(conn.connect_err, ""));
+        true
+    } else {
+        false
+    }
+}
+
+priv fn simnet_role_send(
+    move role: SimSockRole,
+    sock_nb: bool,
+    avail: u64,
+    now_ns: u64,
+    dec: NetDecision,
+    mut plan: SendPlan,
+    mut err: Option<std.sys.IoError>,
+) -> SimSockRole {
+    match role {
+        .Connected { conn } => {
+            if simnet_check_conn_err(mut conn, now_ns, dec, mut plan, mut err) {
+                ()
+            } else if conn.write_shut || conn.peer is .None {
+                err = .Some(std.sys.io(std.sys.IoKind.BrokenPipe, ""))
+            } else if dec.inject_eagain && sock_nb {
+                err = .Some(std.sys.io_of(std.os.EAGAIN, ""))
+            } else if avail > 0 {
+                let take: u64 = if dec.short_limit > 0 && dec.short_limit < avail { dec.short_limit } else { avail };
+                simnet_tx_plan(mut conn, now_ns, dec.delay_ns, take, mut plan)
+            }
+            .Connected { conn }
+        }
+        other => { err = .Some(std.sys.io(std.sys.IoKind.Invalid, "")); move other }
+    }
+}
+
+priv fn simnet_role_recv(
+    move role: SimSockRole,
+    sock_nb: bool,
+    max_len: u64,
+    now_ns: u64,
+    dec: NetDecision,
+    mut out: Vec<u8>,
+    mut plan: SendPlan,
+    mut err: Option<std.sys.IoError>,
+) -> SimSockRole {
+    match role {
+        .Connected { conn } => {
+            if simnet_check_conn_err(mut conn, now_ns, dec, mut plan, mut err) || max_len == 0 {
+                ()
+            } else {
+                let avail: u64 = conn.rx.len() - conn.rx_pos;
+                if avail == 0 {
+                    if !conn.peer_eof {
+                        err = .Some(std.sys.io_of(std.os.EAGAIN, ""))
+                    }
+                } else if dec.inject_eagain && sock_nb {
+                    err = .Some(std.sys.io_of(std.os.EAGAIN, ""))
+                } else {
+                    let want: u64 = if avail < max_len { avail } else { max_len };
+                    if dec.short_limit > 0 && dec.short_limit < want { want = dec.short_limit }
+                    out.push_bytes(conn.rx.view_range(conn.rx_pos, conn.rx_pos + want));
+                    conn.rx_pos += want;
+                    let rlen: u64 = conn.rx.len();
+                    if conn.rx_pos >= rlen {
+                        conn.rx.clear();
+                        conn.rx_pos = 0u64
+                    } else if conn.rx_pos >= (rlen >> 1u64) {
+                        conn.rx.consume(conn.rx_pos);
+                        conn.rx_pos = 0u64
+                    }
+                }
+            }
+            .Connected { conn }
+        }
+        other => { err = .Some(std.sys.io(std.sys.IoKind.Invalid, "")); move other }
+    }
+}
+
+priv fn simnet_role_shutdown(
+    move role: SimSockRole,
+    now_ns: u64,
+    delay_ns: u64,
+    mut plan: SendPlan,
+    mut err: Option<std.sys.IoError>,
+) -> SimSockRole {
+    match role {
+        .Connected { conn } => {
+            if !conn.write_shut {
+                conn.write_shut = true;
+                simnet_tx_plan(mut conn, now_ns, delay_ns, 1, mut plan)
+            }
+            .Connected { conn }
+        }
+        other => { err = .Some(std.sys.io(std.sys.IoKind.Invalid, "")); move other }
+    }
+}
+
+/// Delivers all in-flight chunks whose `deliver_at_ns <= now_ns` in FIFO sequence order.
+priv fn simnet_deliver_due(mut st: NetState, now_ns: u64) {
+    if st.in_flight.len() == 0 || now_ns < st.min_deliver_at_ns { return }
+    let keep: Vec<InFlightChunk> = [];
+    let due: Vec<InFlightChunk> = [];
+    let next_min: u64 = std.u64.MAX;
+    let old: Vec<InFlightChunk> = move st.in_flight;
+    st.in_flight = [];
+    for chunk in move old {
+        if chunk.deliver_at_ns <= now_ns {
+            due.push(move chunk)
+        } else {
+            if chunk.deliver_at_ns < next_min { next_min = chunk.deliver_at_ns }
+            keep.push(move chunk)
+        }
+    }
+    st.in_flight = move keep;
+    st.min_deliver_at_ns = next_min;
+    for chunk in move due {
+        if !chunk.is_v6
+            && !(chunk.kind is .DatagramV6)
+            && !(chunk.kind is .ConnectComplete)
+            && simnet_is_partitioned(st, chunk.src_addr, chunk.src_port, chunk.dst_addr, chunk.dst_port)
+        {
+            continue
+        }
+        if !simnet_slot_matches(st, chunk.dst_fd, chunk.dst_gen) { continue }
+        if chunk.kind is .ConnectComplete {
+            simnet_finish_pending_connect(mut st, chunk.dst_fd, chunk.dst_gen, now_ns);
+            continue
+        }
+        let .Some(idx) = simnet_slot(chunk.dst_fd, st.sockets.len()) else { continue };
+        let taken: Option<SimSocket> = simnet_take_slot(mut st, idx);
+        if taken is .Some(SimSocket { gen, role, nonblocking, read_rev }) {
+            let next_read_rev = read_rev
+            let next_role = simnet_role_deliver(
+                move role, chunk.src_addr, chunk.src_port, move chunk.kind, mut next_read_rev,
+            )
+            let updated = SimSocket {
+                gen, role: move next_role, nonblocking, read_rev: next_read_rev,
+            }
+            st.sockets[idx] = .Some(move updated)
+        }
+    }
+}
+
+priv fn simnet_next_delivery(st: NetState) -> Option<u64> {
+    let best: Option<u64> = .None;
+    for i in 0..st.in_flight.len() {
+        if !simnet_slot_matches(st, st.in_flight[i].dst_fd, st.in_flight[i].dst_gen) { continue }
+        let t: u64 = st.in_flight[i].deliver_at_ns;
+        best = match best {
+            .None => .Some(t),
+            .Some(cur) => if t < cur { .Some(t) } else { .Some(cur) },
+        }
+    }
+    best
+}
+
+priv fn simnet_socket_op(mut st: NetState, family: std.sys.IpFamily, kind: std.sys.SockKind) -> i32 {
+    let role: SimSockRole = match family {
+        .V4 => .Unbound { kind },
+        .V6 => .UnboundV6 { kind },
+    }
+    let (fd, _): (i32, u64) = simnet_alloc_slot(mut st, move role, false);
+    fd
+}
+
+priv fn simnet_listen_op(mut st: NetState, addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> i32 fails { std.sys.IoError } {
+    if !options.reuse_addr || options.reuse_port {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    if options.v6_only is .Some(flag) && (!addr.is_v6() || !flag) {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    let cap: u64 = if options.backlog <= 0 { 128u64 } else { options.backlog.to_u64() }
+    let role: SimSockRole = match addr {
+        .V4 { ip, port } => {
+            let bits: u32 = ip.bits()
+            let bound_port: u16 = simnet_bind_or_alloc_port(mut st, .TcpV4 { addr: bits }, port)?
+            .Listening { state: SimListen { addr: bits, port: bound_port, backlog_cap: cap, pending: std.VecDeque.new<SimPeer>() } }
+        },
+        .V6 { ip, port, scope_id } => {
+            let bound_port: u16 = simnet_bind_or_alloc_port(mut st, .TcpV6 { addr: ip, scope_id }, port)?
+            .ListeningV6 { state: SimListenV6 { addr: ip, scope_id, port: bound_port, backlog_cap: cap, pending: std.VecDeque.new<SimPeer>() } }
+        },
+    }
+    let (fd, _): (i32, u64) = simnet_alloc_slot(mut st, move role, false)
+    fd
+}
+
+priv fn simnet_accept_op(
+    mut st: NetState,
+    listener: i32,
+    nonblocking_client: bool,
+    now_ns: u64,
+    inject_eagain: bool,
+) -> i32 fails { std.sys.IoError } {
+    simnet_deliver_due(mut st, now_ns);
+    let .Some(idx) = simnet_slot(listener, st.sockets.len()) else { fail simnet_badf() };
+    let .Some(SimSocket { gen, role, nonblocking, read_rev }) = simnet_take_slot(mut st, idx) else {
+        fail simnet_badf()
+    }
+    let accepted: Option<SimPeer> = .None
+    let err: Option<std.sys.IoError> = .None
+    let next_role = simnet_role_accept(
+        move role, nonblocking, nonblocking_client, inject_eagain, mut accepted, mut err,
+    )
+    st.sockets[idx] = .Some(SimSocket { gen, role: move next_role, nonblocking, read_rev })
+    if err is .Some(e) { fail e }
+    let .Some(acc) = accepted else { fail std.sys.io_of(std.os.EAGAIN, "") };
+    if !simnet_slot_matches(st, acc.fd, acc.gen) { fail simnet_badf() }
+    if nonblocking_client { simnet_set_nonblocking_op(mut st, acc.fd, true)? }
+    acc.fd
+}
+
+priv fn simnet_listener_slot_has_room(st: NetState, found: Option<u64>, is_v6: bool) -> Option<u64> {
+    let .Some(lidx) = found else { return .None }
+    let full: bool = if st.sockets[lidx] is .Some(ls) {
+        if is_v6 {
+            if ls.role is .ListeningV6 { state } { state.pending.len() >= state.backlog_cap } else { true }
+        } else {
+            if ls.role is .Listening { state } { state.pending.len() >= state.backlog_cap } else { true }
+        }
+    } else {
+        true
+    }
+    if full { .None } else { .Some(lidx) }
+}
+
+priv fn simnet_listener_with_room(st: NetState, addr: u32, port: u16) -> Option<u64> {
+    simnet_listener_slot_has_room(st, simnet_find_target_slot(st, .TcpV4 { addr }, port), false)
+}
+
+priv fn simnet_conn_v4(
+    local_addr: u32, local_port: u16, peer_addr: u32, peer_port: u16,
+    peer: Option<SimPeer>, now_ns: u64, connect_pending: bool,
+) -> SimConn {
+    SimConn {
+        local_addr, local_port, peer_addr, peer_port, peer,
+        rx: std.bytes.Bytes.new(),
+        peer_eof: false, write_shut: false, reset: false,
+        last_tx_deliver_ns: now_ns, connect_pending,
+    }
+}
+
+priv fn simnet_conn_v6(
+    local_addr_v6: std.sys.Ipv6Addr, local_scope_v6: u32, local_port: u16,
+    peer_addr_v6: std.sys.Ipv6Addr, peer_scope_v6: u32, peer_port: u16,
+    peer: Option<SimPeer>, now_ns: u64, connect_pending: bool,
+) -> SimConn {
+    SimConn {
+        local_addr: 0u32, local_port, peer_addr: 0u32, peer_port, peer,
+        rx: std.bytes.Bytes.new(),
+        peer_eof: false, write_shut: false, reset: false,
+        last_tx_deliver_ns: now_ns, connect_pending,
+        is_v6: true, local_addr_v6, local_scope_v6, peer_addr_v6, peer_scope_v6,
+    }
+}
+
+priv fn simnet_pair_server_conn(
+    mut st: NetState,
+    client_fd: i32,
+    move server_conn: SimConn,
+    lidx: u64,
+) {
+    let (server_fd, server_gen): (i32, u64) = simnet_alloc_slot(mut st, .Connected { conn: move server_conn }, false)
+    let server_peer: SimPeer = SimPeer { fd: server_fd, gen: server_gen }
+    if simnet_slot(client_fd, st.sockets.len()) is .Some(cidx) {
+        if simnet_take_slot(mut st, cidx) is .Some(SimSocket { gen, role, nonblocking, read_rev }) {
+            let next_role: SimSockRole = match move role {
+                .Connected { conn } => {
+                    conn.peer = .Some(server_peer)
+                    conn.connect_pending = false
+                    conn.connect_err = 0
+                    .Connected { conn: move conn }
+                }
+                other => move other,
+            }
+            let updated = SimSocket { gen, role: move next_role, nonblocking, read_rev }
+            st.sockets[cidx] = .Some(move updated)
+        }
+    }
+    if simnet_take_slot(mut st, lidx) is .Some(SimSocket { gen, role, nonblocking, read_rev }) {
+        let next_read_rev = read_rev
+        let next_role = simnet_role_push_pending(move role, server_peer, mut next_read_rev)
+        let updated = SimSocket { gen, role: move next_role, nonblocking, read_rev: next_read_rev }
+        st.sockets[lidx] = .Some(move updated)
+    }
+}
+
+priv fn simnet_v6_client_endpoint(addr: std.sys.Ipv6Addr, scope_id: u32) -> (std.sys.Ipv6Addr, u32) {
+    if simnet_addr_v6_is_unspec(addr) { (SIMNET_LOOPBACK_V6, 0u32) } else { (addr, scope_id) }
+}
+
+priv fn simnet_pair_with_listener(
+    mut st: NetState,
+    client_fd: i32,
+    client_gen: u64,
+    local_addr: u32,
+    local_port: u16,
+    peer_addr: u32,
+    peer_port: u16,
+    lidx: u64,
+    now_ns: u64,
+) {
+    let conn = simnet_conn_v4(peer_addr, peer_port, local_addr, local_port, .Some(SimPeer { fd: client_fd, gen: client_gen }), now_ns, false)
+    simnet_pair_server_conn(mut st, client_fd, move conn, lidx)
+}
+priv fn simnet_connect_v4_preflight(
+    mut st: NetState,
+    addr: u32,
+    port: u16,
+    force_timeout: bool,
+) -> (u32, u16, u64) fails { std.sys.IoError } {
+    let client_addr: u32 = simnet_v4_client_addr(addr)
+    if force_timeout || simnet_pair_partitioned(st, client_addr, 0, addr, port) {
+        fail std.sys.io(std.sys.IoKind.TimedOut, "")
+    }
+    let .Some(lidx) = simnet_find_target_slot(st, .TcpV4 { addr }, port) else {
+        if st.partitions.len() > 0 {
+            let saved: u16 = st.next_ephemeral
+            let probe: Option<u16> = try { .Some(simnet_alloc_ephemeral_target(mut st, .TcpV4 { addr: client_addr })?) } catch { std.sys.IoError { .. } => .None }
+            if probe is .Some(p) && simnet_pair_partitioned(st, client_addr, p, addr, port) {
+                fail std.sys.io(std.sys.IoKind.TimedOut, "")
+            }
+            st.next_ephemeral = saved
+        }
+        fail std.sys.io_of(std.os.ECONNREFUSED, "")
+    }
+    let client_port: u16 = simnet_alloc_ephemeral_target(mut st, .TcpV4 { addr: client_addr })?
+    if simnet_pair_partitioned(st, client_addr, client_port, addr, port) {
+        fail std.sys.io(std.sys.IoKind.TimedOut, "")
+    }
+    let backlog_full: bool = if st.sockets[lidx] is .Some(ls) {
+        if ls.role is .Listening { state } { state.pending.len() >= state.backlog_cap } else { true }
+    } else {
+        true
+    }
+    if backlog_full { fail std.sys.io_of(std.os.ECONNREFUSED, "") }
+    (client_addr, client_port, lidx)
+}
+
+priv fn simnet_connect_with_mode(
+    mut st: NetState,
+    addr: std.sys.SocketAddr,
+    now_ns: u64,
+    force_timeout: bool,
+    client_nonblocking: bool,
+) -> i32 fails { std.sys.IoError } {
+    simnet_deliver_due(mut st, now_ns)
+    match addr {
+        .V4 { ip, port } => {
+            let peer_addr: u32 = ip.bits()
+            let (client_addr, client_port, lidx): (u32, u16, u64) = simnet_connect_v4_preflight(mut st, peer_addr, port, force_timeout)?
+            let (client_fd, client_gen): (i32, u64) = simnet_alloc_slot(
+                mut st,
+                .Connected { conn: simnet_conn_v4(client_addr, client_port, peer_addr, port, .None, now_ns, false) },
+                client_nonblocking,
+            )
+            simnet_pair_with_listener(
+                mut st, client_fd, client_gen, client_addr, client_port,
+                peer_addr, port, lidx, now_ns,
+            )
+            client_fd
+        },
+        .V6 { ip, port, scope_id } => {
+            let (client_addr, client_scope, client_port, lidx): (std.sys.Ipv6Addr, u32, u16, u64) = simnet_connect_v6_preflight(mut st, ip, port, scope_id, force_timeout)?
+            let (client_fd, client_gen): (i32, u64) = simnet_alloc_slot(
+                mut st,
+                .Connected { conn: simnet_conn_v6(client_addr, client_scope, client_port, ip, scope_id, port, .None, now_ns, false) },
+                client_nonblocking,
+            )
+            simnet_pair_with_listener_v6(
+                mut st, client_fd, client_gen, client_addr, client_scope,
+                client_port, ip, scope_id, port, lidx, now_ns,
+            )
+            client_fd
+        },
+    }
+}
+
+priv fn simnet_connect_op(
+    mut st: NetState,
+    addr: std.sys.SocketAddr,
+    now_ns: u64,
+    force_timeout: bool,
+) -> i32 fails { std.sys.IoError } {
+    simnet_connect_with_mode(mut st, addr, now_ns, force_timeout, false)?
+}
+
+priv fn simnet_connect_start_op(
+    mut st: NetState,
+    addr: std.sys.SocketAddr,
+    now_ns: u64,
+    force_timeout: bool,
+    delay_ns: u64,
+) -> (i32, bool) fails { std.sys.IoError } {
+    simnet_deliver_due(mut st, now_ns)
+    if force_timeout { fail std.sys.io(std.sys.IoKind.TimedOut, "") }
+    let deliver_at = now_ns.saturating_add(delay_ns)
+    if delay_ns == 0u64 || deliver_at <= now_ns {
+        let fd: i32 = simnet_connect_with_mode(mut st, addr, now_ns, false, true)?
+        return (fd, true)
+    }
+    match addr {
+        .V4 { ip, port } => {
+            let peer_addr: u32 = ip.bits()
+            let client_addr: u32 = simnet_v4_client_addr(peer_addr)
+            let client_port: u16 = simnet_alloc_ephemeral_target(mut st, .TcpV4 { addr: client_addr })?
+            let conn: SimConn = simnet_conn_v4(client_addr, client_port, peer_addr, port, .None, now_ns, true)
+            let (client_fd, client_gen): (i32, u64) = simnet_alloc_slot(mut st, .Connected { conn: move conn }, true)
+            simnet_enqueue_or_deliver(mut st, client_fd, client_gen, client_addr, client_port, peer_addr, port, deliver_at, now_ns, .ConnectComplete)
+            (client_fd, false)
+        },
+        .V6 { ip, port, scope_id } => {
+            let (client_addr, client_scope) = simnet_v6_client_endpoint(ip, scope_id)
+            let client_port: u16 = simnet_alloc_ephemeral_target(mut st, .TcpV6 { addr: client_addr, scope_id: client_scope })?
+            let conn: SimConn = simnet_conn_v6(client_addr, client_scope, client_port, ip, scope_id, port, .None, now_ns, true)
+            let (client_fd, client_gen): (i32, u64) = simnet_alloc_slot(mut st, .Connected { conn: move conn }, true)
+            simnet_enqueue_or_deliver_tagged(mut st, client_fd, client_gen, 0u32, client_port, 0u32, port, deliver_at, now_ns, true, .ConnectComplete)
+            (client_fd, false)
+        },
+    }
+}
+
+priv fn simnet_fail_pending_connect(mut st: NetState, cidx: u64, errno: i32) {
+    if simnet_take_slot(mut st, cidx) is .Some(SimSocket { gen, role, nonblocking, read_rev }) {
+        let next_role: SimSockRole = match move role {
+            .Connected { conn } => {
+                conn.connect_pending = false;
+                conn.connect_err = errno;
+                .Connected { conn: move conn }
+            }
+            other => move other,
+        };
+        st.sockets[cidx] = .Some(SimSocket { gen, role: move next_role, nonblocking, read_rev })
+    }
+}
+
+priv fn simnet_finish_pending_connect(mut st: NetState, client_fd: i32, client_gen: u64, now_ns: u64) {
+    let .Some(cidx) = simnet_slot(client_fd, st.sockets.len()) else { return };
+    let pending: bool = false;
+    let is_v6: bool = false;
+    let local_addr: u32 = 0;
+    let local_port: u16 = 0;
+    let peer_addr: u32 = 0;
+    let peer_port: u16 = 0;
+    let local_addr_v6: std.sys.Ipv6Addr = SIMNET_LOOPBACK_V6;
+    let local_scope_v6: u32 = 0u32;
+    let peer_addr_v6: std.sys.Ipv6Addr = SIMNET_LOOPBACK_V6;
+    let peer_scope_v6: u32 = 0u32;
+    if st.sockets[cidx] is .Some(sock) {
+        if sock.gen == client_gen {
+            if sock.role is .Connected { conn } {
+                if conn.connect_pending && !conn.reset {
+                    pending = true;
+                    is_v6 = conn.is_v6;
+                    local_addr = conn.local_addr;
+                    local_port = conn.local_port;
+                    peer_addr = conn.peer_addr;
+                    peer_port = conn.peer_port;
+                    local_addr_v6 = conn.local_addr_v6;
+                    local_scope_v6 = conn.local_scope_v6;
+                    peer_addr_v6 = conn.peer_addr_v6;
+                    peer_scope_v6 = conn.peer_scope_v6
+                }
+            }
+        }
+    }
+    if !pending { return }
+    if !is_v6 && simnet_pair_partitioned(st, local_addr, local_port, peer_addr, peer_port) {
+        simnet_fail_pending_connect(mut st, cidx, std.os.ETIMEDOUT);
+        return
+    }
+    let found: Option<u64> = if is_v6 {
+        simnet_listener_v6_with_room(st, peer_addr_v6, peer_scope_v6, peer_port)
+    } else {
+        simnet_listener_with_room(st, peer_addr, peer_port)
+    };
+    let .Some(lidx) = found else {
+        simnet_fail_pending_connect(mut st, cidx, std.os.ECONNREFUSED);
+        return
+    };
+    if is_v6 {
+        simnet_pair_with_listener_v6(
+            mut st, client_fd, client_gen, local_addr_v6, local_scope_v6,
+            local_port, peer_addr_v6, peer_scope_v6, peer_port, lidx, now_ns,
+        )
+    } else {
+        simnet_pair_with_listener(
+            mut st, client_fd, client_gen, local_addr, local_port,
+            peer_addr, peer_port, lidx, now_ns,
+        )
+    }
+}
+
+priv fn simnet_connect_finish_op(mut st: NetState, fd: i32, now_ns: u64) fails { std.sys.IoError } {
+    simnet_deliver_due(mut st, now_ns);
+    let .Some(idx) = simnet_slot(fd, st.sockets.len()) else { fail simnet_badf() };
+    let .Some(SimSocket { gen, role, nonblocking, read_rev }) = simnet_take_slot(mut st, idx) else {
+        fail simnet_badf()
+    }
+    let err: Option<std.sys.IoError> = .None
+    let next_role: SimSockRole = match move role {
+        .Connected { conn } => {
+            if conn.reset {
+                err = .Some(std.sys.io_of(std.os.ECONNRESET, ""))
+            } else if conn.connect_pending {
+                err = .Some(std.sys.io_of(std.os.EINPROGRESS, ""))
+            } else if conn.connect_err != 0 {
+                let code: i32 = conn.connect_err;
+                conn.connect_err = 0;
+                err = .Some(std.sys.io_of(code, ""))
+            }
+            .Connected { conn: move conn }
+        }
+        .Listening { state } => { err = .Some(std.sys.io_of(std.os.EINVAL, "")); .Listening { state: move state } }
+        .ListeningV6 { state } => { err = .Some(std.sys.io_of(std.os.EINVAL, "")); .ListeningV6 { state: move state } }
+        .Datagram { dgram } => { err = .Some(std.sys.io_of(std.os.EINVAL, "")); .Datagram { dgram: move dgram } }
+        .DatagramV6 { dgram } => { err = .Some(std.sys.io_of(std.os.EINVAL, "")); .DatagramV6 { dgram: move dgram } }
+        .Unbound { kind } => { err = .Some(std.sys.io_of(std.os.EINVAL, "")); .Unbound { kind } }
+        .UnboundV6 { kind } => { err = .Some(std.sys.io_of(std.os.EINVAL, "")); .UnboundV6 { kind } }
+    };
+    st.sockets[idx] = .Some(SimSocket { gen, role: move next_role, nonblocking, read_rev })
+    if err is .Some(e) { fail e }
+}
+
+priv fn simnet_set_nonblocking_op(mut st: NetState, fd: i32, on: bool) fails { std.sys.IoError } {
+    let .Some(idx) = simnet_slot(fd, st.sockets.len()) else { fail simnet_badf() };
+    let .Some(sock) = simnet_take_slot(mut st, idx) else { fail simnet_badf() };
+    sock.nonblocking = on;
+    st.sockets[idx] = .Some(move sock)
+}
+
+priv fn simnet_is_nonblocking_op(st: NetState, fd: i32) -> bool {
+    let .Some(idx) = simnet_slot(fd, st.sockets.len()) else { return false };
+    if st.sockets[idx] is .Some(sock) { sock.nonblocking } else { false }
+}
+
+/// True when `role` is an unconnected socket bound to the opposite address family.
+/// Excludes `.Connected`, which callers report as `Invalid` (`bind`/`send_to`) or `EISCONN`.
+priv fn simnet_role_is_other_family(role: SimSockRole, want_v6: bool) -> bool {
+    if want_v6 {
+        role is .Unbound | .Datagram | .Listening
+    } else {
+        role is .UnboundV6 | .DatagramV6 | .ListeningV6
+    }
+}
+
+priv fn simnet_local_port_op(st: NetState, fd: i32) -> u16 fails { std.sys.IoError } {
+    let .Some(idx) = simnet_slot(fd, st.sockets.len()) else { fail simnet_badf() };
+    let .Some(sock) = st.sockets[idx] else { fail simnet_badf() };
+    match sock.role {
+        .Unbound { .. } | .UnboundV6 { .. } => 0,
+        .Listening { state } => state.port,
+        .ListeningV6 { state } => state.port,
+        .Connected { conn } => conn.local_port,
+        .Datagram { dgram } => dgram.port,
+        .DatagramV6 { dgram } => dgram.port,
+    }
+}
+
+priv fn simnet_bind_dgram_core(
+    mut st: NetState, fd: i32, port: u16, is_v6: bool,
+    addr4: u32, addr6: std.sys.Ipv6Addr, scope6: u32,
+) fails { std.sys.IoError } {
+    let .Some(idx) = simnet_slot(fd, st.sockets.len()) else { fail simnet_badf() }
+    let .Some(SimSocket { gen, role, nonblocking, read_rev }) = simnet_take_slot(mut st, idx) else {
+        fail simnet_badf()
+    }
+    if simnet_role_is_other_family(role, is_v6) {
+        st.sockets[idx] = .Some(SimSocket { gen, role: move role, nonblocking, read_rev })
+        fail std.sys.io_of(std.os.EAFNOSUPPORT, "")
+    }
+    let is_unbound_dgram: bool = if is_v6 {
+        role is .UnboundV6 { kind: std.sys.SockKind.Datagram }
+    } else {
+        role is .Unbound { kind: std.sys.SockKind.Datagram }
+    }
+    if !is_unbound_dgram {
+        st.sockets[idx] = .Some(SimSocket { gen, role: move role, nonblocking, read_rev })
+        fail std.sys.io(std.sys.IoKind.Invalid, "")
+    }
+    let bound_port: u16 = try {
+        let target: SimBindTarget = if is_v6 { .UdpV6 { addr: addr6, scope_id: scope6 } } else { .UdpV4 { addr: addr4 } }
+        simnet_bind_or_alloc_port(mut st, target, port)?
+    } catch {
+        e => {
+            st.sockets[idx] = .Some(SimSocket { gen, role: move role, nonblocking, read_rev })
+            fail e
+        },
+    }
+    let next_role: SimSockRole = if is_v6 {
+        .DatagramV6 { dgram: SimDgramV6 { addr: addr6, port: bound_port, scope_id: scope6, rx_queue: std.VecDeque.new<SimDatagramV6>() } }
+    } else {
+        .Datagram { dgram: SimDgram { addr: addr4, port: bound_port, rx_queue: std.VecDeque.new<SimDatagram>() } }
+    }
+    st.sockets[idx] = .Some(SimSocket { gen, role: move next_role, nonblocking, read_rev })
+}
+
+priv fn simnet_bind_op(mut st: NetState, fd: i32, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+    match addr {
+        .V4 { ip, port } => simnet_bind_dgram_core(mut st, fd, port, false, ip.bits(), std.sys.Ipv6Addr.UNSPECIFIED, 0u32)?,
+        .V6 { ip, port, scope_id } => simnet_bind_dgram_core(mut st, fd, port, true, 0u32, ip, scope_id)?,
+    }
+}
+priv fn simnet_role_prepare_send_to_target(
+    move role: SimSockRole,
+    local: SimBindTarget,
+    ephemeral_port: u16,
+    mut src_addr4: u32,
+    mut src_addr6: std.sys.Ipv6Addr,
+    mut src_scope: u32,
+    mut src_port: u16,
+    mut from_wildcard: bool,
+    mut ok: bool,
+) -> SimSockRole {
+    match move role {
+        .Unbound { kind } => match local {
+            .UdpV4 { addr } | .TcpV4 { addr } => if kind == std.sys.SockKind.Datagram && ephemeral_port != 0u16 {
+                src_addr4 = addr; src_port = ephemeral_port; ok = true
+                .Datagram { dgram: SimDgram { addr, port: ephemeral_port, rx_queue: std.VecDeque.new<SimDatagram>() } }
+            } else { .Unbound { kind } },
+            _ => .Unbound { kind },
+        },
+        .Datagram { dgram } => {
+            match local {
+                .UdpV4 { addr } | .TcpV4 { addr } => {
+                    if dgram.addr == 0u32 { src_addr4 = addr; from_wildcard = true } else { src_addr4 = dgram.addr }
+                    src_port = dgram.port; ok = true
+                },
+                _ => (),
+            }
+            .Datagram { dgram }
+        },
+        .UnboundV6 { kind } => match local {
+            .UdpV6 { addr, scope_id } | .TcpV6 { addr, scope_id } => if kind == std.sys.SockKind.Datagram && ephemeral_port != 0u16 {
+                src_addr6 = addr; src_scope = scope_id; src_port = ephemeral_port; ok = true
+                .DatagramV6 { dgram: SimDgramV6 { addr, port: ephemeral_port, scope_id, rx_queue: std.VecDeque.new<SimDatagramV6>() } }
+            } else { .UnboundV6 { kind } },
+            _ => .UnboundV6 { kind },
+        },
+        .DatagramV6 { dgram } => {
+            match local {
+                .UdpV6 { addr, scope_id } | .TcpV6 { addr, scope_id } => {
+                    if simnet_addr_v6_is_unspec(dgram.addr) { src_addr6 = addr; src_scope = scope_id; from_wildcard = true } else { src_addr6 = dgram.addr; src_scope = dgram.scope_id }
+                    src_port = dgram.port; ok = true
+                },
+                _ => (),
+            }
+            .DatagramV6 { dgram }
+        },
+        .Listening { state } => .Listening { state },
+        .ListeningV6 { state } => .ListeningV6 { state },
+        .Connected { conn } => .Connected { conn },
+    }
+}
+
+priv fn simnet_dgram_copy(bytes: Vec<u8>, max_len: u64, fit: DgramRecvFit, dec: NetDecision, mut out: Vec<u8>, mut err: Option<std.sys.IoError>) -> Option<u64> {
+    if bytes.len() > max_len && fit is .Strict {
+        err = .Some(std.sys.io_of(std.os.EMSGSIZE, ""))
+        return .None
+    }
+    // A short read keeps the datagram it removed, cut to the cap it drew.
+    let whole: u64 = if bytes.len() > max_len { max_len } else { bytes.len() }
+    let read: u64 = if dec.short_limit > 0u64 && dec.short_limit < whole { dec.short_limit } else { whole }
+    if read > 0 { out.push_bytes(bytes.view_of()[0..read]) }
+    .Some(read)
+}
+
+priv fn simnet_dgram_precheck(qlen: u64, sock_nb: bool, dec: NetDecision, mut err: Option<std.sys.IoError>) -> bool {
+    if dec.inject_reset { err = .Some(std.sys.io_of(std.os.ECONNRESET, "")); return false }
+    if qlen == 0 || (dec.inject_eagain && sock_nb) { err = .Some(std.sys.io_of(std.os.EAGAIN, "")); return false }
+    true
+}
+
+priv fn simnet_unbound_dgram_err(kind: std.sys.SockKind) -> std.sys.IoError {
+    if kind == std.sys.SockKind.Datagram { std.sys.io_of(std.os.EAGAIN, "") } else { std.sys.io(std.sys.IoKind.Invalid, "") }
+}
+
+priv fn simnet_role_recv_dgram(
+    move role: SimSockRole,
+    sock_nb: bool,
+    max_len: u64,
+    fit: DgramRecvFit,
+    dec: NetDecision,
+    mut info: std.sys.DatagramInfo,
+    mut out: Vec<u8>,
+    mut err: Option<std.sys.IoError>,
+) -> SimSockRole {
+    match role {
+        .Datagram { dgram } => {
+            if simnet_dgram_precheck(dgram.rx_queue.len(), sock_nb, dec, mut err) {
+                if dgram.rx_queue.pop_front() is .Some(pkt) {
+                    if simnet_dgram_copy(pkt.bytes, max_len, fit, dec, mut out, mut err) is .Some(read) {
+                        info = std.sys.DatagramInfo {
+                            addr: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(pkt.src_addr), pkt.src_port),
+                            len: read,
+                        }
+                    }
+                } else { err = .Some(std.sys.io_of(std.os.EAGAIN, "")) }
+            }
+            .Datagram { dgram }
+        }
+        .DatagramV6 { dgram } => {
+            if simnet_dgram_precheck(dgram.rx_queue.len(), sock_nb, dec, mut err) {
+                if dgram.rx_queue.pop_front() is .Some(pkt) {
+                    if simnet_dgram_copy(pkt.bytes, max_len, fit, dec, mut out, mut err) is .Some(read) {
+                        info = std.sys.DatagramInfo {
+                            addr: std.sys.SocketAddr.v6_scoped(pkt.src_addr, pkt.src_port, pkt.src_scope_id),
+                            len: read,
+                        }
+                    }
+                } else { err = .Some(std.sys.io_of(std.os.EAGAIN, "")) }
+            }
+            .DatagramV6 { dgram }
+        }
+        .Unbound { kind } => { err = .Some(simnet_unbound_dgram_err(kind)); .Unbound { kind } }
+        .UnboundV6 { kind } => { err = .Some(simnet_unbound_dgram_err(kind)); .UnboundV6 { kind } }
+        .Listening { state } => { err = .Some(std.sys.io(std.sys.IoKind.Invalid, "")); .Listening { state } }
+        .ListeningV6 { state } => { err = .Some(std.sys.io(std.sys.IoKind.Invalid, "")); .ListeningV6 { state } }
+        .Connected { conn } => { err = .Some(std.sys.io(std.sys.IoKind.Invalid, "")); .Connected { conn } }
+    }
+}
+
+priv fn simnet_recv_from_core(
+    mut st: NetState,
+    fd: i32,
+    max_len: u64,
+    fit: DgramRecvFit,
+    now_ns: u64,
+    dec: NetDecision,
+    mut info: std.sys.DatagramInfo,
+) -> Vec<u8> fails { std.sys.IoError } {
+    simnet_deliver_due(mut st, now_ns)
+    let .Some(idx) = simnet_slot(fd, st.sockets.len()) else { fail simnet_badf() }
+    let .Some(SimSocket { gen, role, nonblocking, read_rev }) = simnet_take_slot(mut st, idx) else {
+        fail simnet_badf()
+    }
+    let out: Vec<u8> = []
+    let err: Option<std.sys.IoError> = .None
+    let next_role = simnet_role_recv_dgram(
+        move role, nonblocking, max_len, fit, dec, mut info, mut out, mut err,
+    )
+    st.sockets[idx] = .Some(SimSocket { gen, role: move next_role, nonblocking, read_rev })
+    if err is .Some(e) { fail e }
+    out
+}
+
+priv fn simnet_send_to_check(mut st: NetState, fd: i32, len: u64, now_ns: u64, is_v6: bool) -> (u64, bool) fails { std.sys.IoError } {
+    simnet_deliver_due(mut st, now_ns)
+    let max_len: u64 = if is_v6 { 65527u64 } else { 65507u64 }
+    if len > max_len { fail std.sys.io_of(std.os.EMSGSIZE, "") }
+    let .Some(idx) = simnet_slot(fd, st.sockets.len()) else { fail simnet_badf() }
+    let .Some(s) = st.sockets[idx] else { fail simnet_badf() }
+    if simnet_role_is_other_family(s.role, is_v6) { fail std.sys.io_of(std.os.EAFNOSUPPORT, "") }
+    let needs_ephemeral: bool = if is_v6 {
+        s.role is .UnboundV6 { kind: std.sys.SockKind.Datagram }
+    } else {
+        s.role is .Unbound { kind: std.sys.SockKind.Datagram }
+    }
+    (idx, needs_ephemeral)
+}
+
+priv fn simnet_send_to_dispatch(
+    mut st: NetState, ok_role: bool, nonblocking: bool, dec: NetDecision,
+    bytes: Vec<u8>, drop_wire: bool, target: Option<(i32, u64)>,
+    src: std.sys.SocketAddr, from_wildcard: bool, dst_addr4: u32, dst_port: u16,
+    now_ns: u64,
+) -> u64 fails { std.sys.IoError } {
+    if !ok_role { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    if dec.inject_reset { fail std.sys.io_of(std.os.ECONNRESET, "") }
+    if dec.inject_eagain && nonblocking { fail std.sys.io_of(std.os.EAGAIN, "") }
+    // A short datagram write posts only the cap it drew and reports it: the receiver gets a
+    // shorter datagram, never a silently truncated report of the whole one.
+    let whole: u64 = bytes.len()
+    let sent_len: u64 = if dec.short_limit > 0u64 && dec.short_limit < whole { dec.short_limit } else { whole }
+    if !drop_wire {
+        if target is .Some((dst_fd, dst_gen)) {
+            let posted: Vec<u8> = if sent_len < whole {
+                std.slice.to_vec(bytes.view_of()[0..sent_len])
+            } else {
+                bytes.clone()
+            }
+            let deliver_at = now_ns.saturating_add(dec.delay_ns)
+            let (src_addr4, src_port, kind): (u32, u16, InFlightKind) = match src {
+                .V4 { ip, port } => (ip.bits(), port, .Datagram { bytes: move posted, from_wildcard }),
+                .V6 { ip, port, scope_id } => (0u32, port, .DatagramV6 { src_addr: ip, src_scope_id: scope_id, bytes: move posted, from_wildcard }),
+            }
+            simnet_enqueue_or_deliver(mut st, dst_fd, dst_gen, src_addr4, src_port, dst_addr4, dst_port, deliver_at, now_ns, move kind)
+        }
+    }
+    sent_len
+}
+
+priv fn simnet_send_to_target(
+    mut st: NetState, fd: i32, dest: SimBindTarget, port: u16, bytes: Vec<u8>, now_ns: u64, dec: NetDecision,
+) -> u64 fails { std.sys.IoError } {
+    let is_v6: bool = dest is .UdpV6 { .. } | .TcpV6 { .. }
+    let (idx, needs_ephemeral) = simnet_send_to_check(mut st, fd, bytes.len(), now_ns, is_v6)?
+    let local: SimBindTarget = match dest {
+        .UdpV4 { addr } | .TcpV4 { addr } => .UdpV4 { addr: simnet_v4_client_addr(addr) },
+        .UdpV6 { addr, scope_id } | .TcpV6 { addr, scope_id } => {
+            let (la, ls) = simnet_v6_client_endpoint(addr, scope_id)
+            .UdpV6 { addr: la, scope_id: ls }
+        },
+    }
+    let ephemeral_port: u16 = if needs_ephemeral { simnet_alloc_ephemeral_target(mut st, local)? } else { 0u16 }
+    let .Some(SimSocket { gen, role, nonblocking, read_rev }) = simnet_take_slot(mut st, idx) else {
+        fail simnet_badf()
+    }
+    let src4: u32 = 0
+    let src6 = SIMNET_LOOPBACK_V6
+    let src_scope: u32 = 0
+    let src_port: u16 = 0
+    let from_wildcard = false
+    let ok_role = false
+    let next_role = simnet_role_prepare_send_to_target(
+        move role, local, ephemeral_port, mut src4, mut src6, mut src_scope,
+        mut src_port, mut from_wildcard, mut ok_role,
+    )
+    st.sockets[idx] = .Some(SimSocket { gen, role: move next_role, nonblocking, read_rev })
+    let dst4: u32 = match dest { .UdpV4 { addr } | .TcpV4 { addr } => addr, _ => 0u32 }
+    let drop_wire: bool = dec.drop_chunk || (!is_v6 && simnet_is_partitioned(st, src4, src_port, dst4, port))
+    let target: Option<(i32, u64)> = if !drop_wire { simnet_find_udp_fd(st, dest, port) } else { .None }
+    let src: std.sys.SocketAddr = if is_v6 {
+        std.sys.SocketAddr.v6_scoped(src6, src_port, src_scope)
+    } else {
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(src4), src_port)
+    }
+    simnet_send_to_dispatch(mut st, ok_role, nonblocking, dec, bytes, drop_wire, target, src, from_wildcard, dst4, port, now_ns)?
+}
+
+@derive(Copy)
+priv enum DgramRecvFit {
+    Strict,
+    Truncate,
+}
+
+priv fn simnet_send_to_op(mut st: NetState, fd: i32, addr: std.sys.SocketAddr, bytes: Vec<u8>, now_ns: u64, dec: NetDecision) -> u64 fails { std.sys.IoError } {
+    match addr {
+        .V4 { ip, port } => simnet_send_to_target(mut st, fd, .UdpV4 { addr: ip.bits() }, port, bytes, now_ns, dec)?,
+        .V6 { ip, port, scope_id } => simnet_send_to_target(mut st, fd, .UdpV6 { addr: ip, scope_id }, port, bytes, now_ns, dec)?,
+    }
+}
+
+priv fn simnet_recv_from_inner(
+    mut st: NetState,
+    fd: i32,
+    max_len: u64,
+    fit: DgramRecvFit,
+    now_ns: u64,
+    dec: NetDecision,
+) -> (std.sys.DatagramInfo, Vec<u8>) fails { std.sys.IoError } {
+    let info: std.sys.DatagramInfo = std.sys.DatagramInfo { addr: std.sys.SocketAddr.unspecified(0u16), len: 0u64 }
+    let out = simnet_recv_from_core(mut st, fd, max_len, fit, now_ns, dec, mut info)?
+    (info, out)
+}
+
+priv fn simnet_recv_from_op(mut st: NetState, fd: i32, max_len: u64, now_ns: u64, dec: NetDecision) -> (std.sys.DatagramInfo, Vec<u8>) fails { std.sys.IoError } {
+    simnet_recv_from_inner(mut st, fd, max_len, .Strict, now_ns, dec)?
+}
+
+priv fn simnet_listener_v6_with_room(st: NetState, addr: std.sys.Ipv6Addr, scope_id: u32, port: u16) -> Option<u64> {
+    simnet_listener_slot_has_room(st, simnet_find_target_slot(st, .TcpV6 { addr, scope_id }, port), true)
+}
+
+priv fn simnet_pair_with_listener_v6(
+    mut st: NetState,
+    client_fd: i32,
+    client_gen: u64,
+    local_addr: std.sys.Ipv6Addr,
+    local_scope: u32,
+    local_port: u16,
+    peer_addr: std.sys.Ipv6Addr,
+    peer_scope: u32,
+    peer_port: u16,
+    lidx: u64,
+    now_ns: u64,
+) {
+    let conn = simnet_conn_v6(peer_addr, peer_scope, peer_port, local_addr, local_scope, local_port, .Some(SimPeer { fd: client_fd, gen: client_gen }), now_ns, false)
+    simnet_pair_server_conn(mut st, client_fd, move conn, lidx)
+}
+
+priv fn simnet_connect_v6_preflight(
+    mut st: NetState,
+    addr: std.sys.Ipv6Addr,
+    port: u16,
+    scope_id: u32,
+    force_timeout: bool,
+) -> (std.sys.Ipv6Addr, u32, u16, u64) fails { std.sys.IoError } {
+    if force_timeout {
+        fail std.sys.io(std.sys.IoKind.TimedOut, "")
+    }
+    let .Some(lidx) = simnet_listener_v6_with_room(st, addr, scope_id, port) else {
+        fail std.sys.io_of(std.os.ECONNREFUSED, "")
+    }
+    let (client_addr, client_scope) = simnet_v6_client_endpoint(addr, scope_id)
+    let client_port: u16 = simnet_alloc_ephemeral_target(mut st, .TcpV6 { addr: client_addr, scope_id: client_scope })?
+    (client_addr, client_scope, client_port, lidx)
+}
+
+@derive(Copy)
+priv enum ConnectFdRequest {
+    UnboundDgramV4 { peer_addr: u32, peer_port: u16 },
+    UnboundDgramV6 { peer_addr: std.sys.Ipv6Addr, peer_scope: u32, peer_port: u16 },
+    BoundDgramV4 { peer: std.sys.SocketAddr },
+    BoundDgramV6 { peer: std.sys.SocketAddr },
+    UnboundStreamV4 { peer_addr: u32, peer_port: u16 },
+    UnboundStreamV6 { peer_addr: std.sys.Ipv6Addr, peer_scope: u32, peer_port: u16 },
+}
+
+@derive(Copy)
+priv enum ConnectFdMode {
+    UnboundDgramV4 { local_addr: u32, local_port: u16, peer: std.sys.SocketAddr },
+    UnboundDgramV6 { local_addr: std.sys.Ipv6Addr, local_scope: u32, local_port: u16, peer: std.sys.SocketAddr },
+    BoundDgramV4 { peer: std.sys.SocketAddr },
+    BoundDgramV6 { peer: std.sys.SocketAddr },
+    UnboundStreamV4 { local_addr: u32, local_port: u16, peer_addr: u32, peer_port: u16, listener_idx: u64 },
+    UnboundStreamV6 { local_addr: std.sys.Ipv6Addr, local_scope: u32, local_port: u16, peer_addr: std.sys.Ipv6Addr, peer_scope: u32, peer_port: u16, listener_idx: u64 },
+}
+
+priv fn simnet_role_connect_request(role: view SimSockRole, addr: std.sys.SocketAddr) -> ConnectFdRequest fails { std.sys.IoError } {
+    match addr {
+        .V4 { ip, port } => match role {
+            .Unbound { kind: std.sys.SockKind.Datagram } => .UnboundDgramV4 { peer_addr: ip.bits(), peer_port: port },
+            .Unbound { kind: std.sys.SockKind.Stream } => .UnboundStreamV4 { peer_addr: ip.bits(), peer_port: port },
+            .Datagram { .. } => .BoundDgramV4 { peer: addr },
+            .Listening { .. } => fail std.sys.io(std.sys.IoKind.Invalid, ""),
+            .Connected { conn } => if !conn.is_v6 { fail std.sys.io_of(std.os.EISCONN, "") } else { fail std.sys.io_of(std.os.EAFNOSUPPORT, "") },
+            .UnboundV6 { .. } | .DatagramV6 { .. } | .ListeningV6 { .. } => fail std.sys.io_of(std.os.EAFNOSUPPORT, ""),
+        },
+        .V6 { ip, port, scope_id } => match role {
+            .UnboundV6 { kind: std.sys.SockKind.Datagram } => .UnboundDgramV6 { peer_addr: ip, peer_scope: scope_id, peer_port: port },
+            .UnboundV6 { kind: std.sys.SockKind.Stream } => .UnboundStreamV6 { peer_addr: ip, peer_scope: scope_id, peer_port: port },
+            .DatagramV6 { .. } => .BoundDgramV6 { peer: addr },
+            .ListeningV6 { .. } => fail std.sys.io(std.sys.IoKind.Invalid, ""),
+            .Connected { conn } => if conn.is_v6 { fail std.sys.io_of(std.os.EISCONN, "") } else { fail std.sys.io_of(std.os.EAFNOSUPPORT, "") },
+            .Unbound { .. } | .Datagram { .. } | .Listening { .. } => fail std.sys.io_of(std.os.EAFNOSUPPORT, ""),
+        },
+    }
+}
+
+priv fn simnet_prepare_connect_fd(
+    mut st: NetState,
+    idx: u64,
+    addr: std.sys.SocketAddr,
+    force_timeout: bool,
+) -> ConnectFdMode fails { std.sys.IoError } {
+    let req: ConnectFdRequest = if st.sockets[idx] is .Some(s) {
+        simnet_role_connect_request(s.role, addr)?
+    } else {
+        fail simnet_badf()
+    }
+    match req {
+        .UnboundDgramV4 { peer_addr, peer_port } => {
+            let local_addr: u32 = simnet_v4_client_addr(peer_addr)
+            let local_port: u16 = simnet_alloc_ephemeral_target(mut st, .UdpV4 { addr: local_addr })?
+            let peer: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(peer_addr), peer_port)
+            .UnboundDgramV4 { local_addr, local_port, peer }
+        },
+        .UnboundDgramV6 { peer_addr, peer_scope, peer_port } => {
+            let (local_addr, local_scope) = simnet_v6_client_endpoint(peer_addr, peer_scope)
+            let local_port: u16 = simnet_alloc_ephemeral_target(mut st, .UdpV6 { addr: local_addr, scope_id: local_scope })?
+            let peer: std.sys.SocketAddr = std.sys.SocketAddr.v6_scoped(peer_addr, peer_port, peer_scope)
+            .UnboundDgramV6 { local_addr, local_scope, local_port, peer }
+        },
+        .BoundDgramV4 { peer } => .BoundDgramV4 { peer },
+        .BoundDgramV6 { peer } => .BoundDgramV6 { peer },
+        .UnboundStreamV4 { peer_addr, peer_port } => {
+            let (local_addr, local_port, listener_idx): (u32, u16, u64) = simnet_connect_v4_preflight(mut st, peer_addr, peer_port, force_timeout)?
+            .UnboundStreamV4 { local_addr, local_port, peer_addr, peer_port, listener_idx }
+        },
+        .UnboundStreamV6 { peer_addr, peer_scope, peer_port } => {
+            let (local_addr, local_scope, local_port, listener_idx): (std.sys.Ipv6Addr, u32, u16, u64) = simnet_connect_v6_preflight(mut st, peer_addr, peer_port, peer_scope, force_timeout)?
+            .UnboundStreamV6 { local_addr, local_scope, local_port, peer_addr, peer_scope, peer_port, listener_idx }
+        },
+    }
+}
+
+priv fn simnet_apply_connect_fd_role(
+    move role: SimSockRole,
+    mode: ConnectFdMode,
+    now_ns: u64,
+    mut mismatch: bool,
+) -> SimSockRole {
+    match mode {
+        .UnboundDgramV4 { local_addr, local_port, peer } => match move role {
+            .Unbound { kind: std.sys.SockKind.Datagram } => .Datagram {
+                dgram: SimDgram { addr: local_addr, port: local_port, peer: .Some(peer), rx_queue: std.VecDeque.new<SimDatagram>() },
+            },
+            other => { mismatch = true; move other },
+        },
+        .UnboundDgramV6 { local_addr, local_scope, local_port, peer } => match move role {
+            .UnboundV6 { kind: std.sys.SockKind.Datagram } => .DatagramV6 {
+                dgram: SimDgramV6 { addr: local_addr, port: local_port, scope_id: local_scope, peer: .Some(peer), rx_queue: std.VecDeque.new<SimDatagramV6>() },
+            },
+            other => { mismatch = true; move other },
+        },
+        .UnboundStreamV4 { local_addr, local_port, peer_addr, peer_port, .. } => match move role {
+            .Unbound { kind: std.sys.SockKind.Stream } => .Connected {
+                conn: simnet_conn_v4(local_addr, local_port, peer_addr, peer_port, .None, now_ns, false),
+            },
+            other => { mismatch = true; move other },
+        },
+        .UnboundStreamV6 { local_addr, local_scope, local_port, peer_addr, peer_scope, peer_port, .. } => match move role {
+            .UnboundV6 { kind: std.sys.SockKind.Stream } => .Connected {
+                conn: simnet_conn_v6(local_addr, local_scope, local_port, peer_addr, peer_scope, peer_port, .None, now_ns, false),
+            },
+            other => { mismatch = true; move other },
+        },
+        .BoundDgramV4 { peer } => match move role {
+            .Datagram { dgram } => {
+                let filtered: std.VecDeque<SimDatagram> = std.VecDeque.new<SimDatagram>()
+                let old_len: u64 = dgram.rx_queue.len()
+                for _ in 0u64..old_len {
+                    if dgram.rx_queue.pop_front() is .Some(pkt) {
+                        let src: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(pkt.src_addr), pkt.src_port)
+                        if simnet_dgram_deliver_src(.Some(peer), src, pkt.from_wildcard) is .Some(.V4 { ip, port }) {
+                            pkt.src_addr = ip.bits()
+                            pkt.src_port = port
+                            filtered.push_back(move pkt)
+                        }
+                    }
+                }
+                dgram.peer = .Some(peer)
+                dgram.rx_queue = move filtered
+                .Datagram { dgram: move dgram }
+            },
+            other => { mismatch = true; move other },
+        },
+        .BoundDgramV6 { peer } => match move role {
+            .DatagramV6 { dgram } => {
+                let filtered: std.VecDeque<SimDatagramV6> = std.VecDeque.new<SimDatagramV6>()
+                let old_len: u64 = dgram.rx_queue.len()
+                for _ in 0u64..old_len {
+                    if dgram.rx_queue.pop_front() is .Some(pkt) {
+                        let src: std.sys.SocketAddr = std.sys.SocketAddr.v6_scoped(pkt.src_addr, pkt.src_port, pkt.src_scope_id)
+                        if simnet_dgram_deliver_src(.Some(peer), src, pkt.from_wildcard) is .Some(.V6 { ip, port, scope_id }) {
+                            pkt.src_addr = ip
+                            pkt.src_port = port
+                            pkt.src_scope_id = scope_id
+                            filtered.push_back(move pkt)
+                        }
+                    }
+                }
+                dgram.peer = .Some(peer)
+                dgram.rx_queue = move filtered
+                .DatagramV6 { dgram: move dgram }
+            },
+            other => { mismatch = true; move other },
+        },
+    }
+}
+
+priv fn simnet_connect_fd_op(
+    mut st: NetState,
+    fd: i32,
+    addr: std.sys.SocketAddr,
+    now_ns: u64,
+    force_timeout: bool,
+) fails { std.sys.IoError } {
+    simnet_deliver_due(mut st, now_ns)
+    let .Some(idx) = simnet_slot(fd, st.sockets.len()) else { fail simnet_badf() }
+    // Validate role and run preflight before taking the slot. Error paths leave the slot untouched;
+    // for IPv4 streams, `simnet_connect_v4_preflight` may advance `next_ephemeral` before a
+    // port-specific partition check fails `TimedOut`, matching `Net.connect`.
+    let mode: ConnectFdMode = simnet_prepare_connect_fd(mut st, idx, addr, force_timeout)?
+    let .Some(SimSocket { gen, role, nonblocking, read_rev }) = simnet_take_slot(mut st, idx) else {
+        fail simnet_badf()
+    }
+    let mismatch = false
+    let next_role = simnet_apply_connect_fd_role(move role, mode, now_ns, mut mismatch)
+    if mismatch {
+        st.sockets[idx] = .Some(SimSocket { gen, role: move next_role, nonblocking, read_rev })
+        fail std.sys.io(std.sys.IoKind.Invalid, "simnet connect_fd role mismatch")
+    }
+    st.sockets[idx] = .Some(SimSocket { gen, role: move next_role, nonblocking, read_rev })
+    match mode {
+        .UnboundStreamV4 { local_addr, local_port, peer_addr, peer_port, listener_idx } =>
+            simnet_pair_with_listener(
+                mut st, fd, gen, local_addr, local_port, peer_addr, peer_port, listener_idx, now_ns,
+            ),
+        .UnboundStreamV6 {
+            local_addr, local_scope, local_port, peer_addr, peer_scope, peer_port, listener_idx,
+        } => simnet_pair_with_listener_v6(
+            mut st, fd, gen, local_addr, local_scope, local_port,
+            peer_addr, peer_scope, peer_port, listener_idx, now_ns,
+        ),
+        .UnboundDgramV4 { .. } | .UnboundDgramV6 { .. } | .BoundDgramV4 { .. } | .BoundDgramV6 { .. } => (),
+    }
+}
+priv fn simnet_is_connected_dgram_op(st: NetState, fd: i32) -> bool {
+    let .Some(idx) = simnet_slot(fd, st.sockets.len()) else { return false }
+    if st.sockets[idx] is .Some(s) {
+        match s.role {
+            .Datagram { dgram } => dgram.peer is .Some,
+            .DatagramV6 { dgram } => dgram.peer is .Some,
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+priv fn simnet_is_unbound_stream_op(st: NetState, fd: i32, family: std.sys.IpFamily) -> bool {
+    let .Some(idx) = simnet_slot(fd, st.sockets.len()) else { return false }
+    if st.sockets[idx] is .Some(s) {
+        match family {
+            .V4 => s.role is .Unbound { kind: std.sys.SockKind.Stream },
+            .V6 => s.role is .UnboundV6 { kind: std.sys.SockKind.Stream },
+        }
+    } else {
+        false
+    }
+}
+
+priv fn simnet_enqueue_or_deliver_tagged(
+    mut st: NetState,
+    dst_fd: i32,
+    dst_gen: u64,
+    src_addr: u32,
+    src_port: u16,
+    dst_addr: u32,
+    dst_port: u16,
+    deliver_at_ns: u64,
+    now_ns: u64,
+    is_v6: bool,
+    move kind: InFlightKind,
+) {
+    let seq: u64 = st.next_seq;
+    st.next_seq += 1;
+    if deliver_at_ns < st.min_deliver_at_ns { st.min_deliver_at_ns = deliver_at_ns }
+    st.in_flight.push(InFlightChunk {
+        dst_fd, dst_gen, src_addr, src_port, dst_addr, dst_port, deliver_at_ns, seq, is_v6, kind: move kind,
+    });
+    if deliver_at_ns <= now_ns { simnet_deliver_due(mut st, now_ns) }
+}
+
+priv fn simnet_enqueue_or_deliver(
+    mut st: NetState,
+    dst_fd: i32,
+    dst_gen: u64,
+    src_addr: u32,
+    src_port: u16,
+    dst_addr: u32,
+    dst_port: u16,
+    deliver_at_ns: u64,
+    now_ns: u64,
+    move kind: InFlightKind,
+) {
+    simnet_enqueue_or_deliver_tagged(
+        mut st, dst_fd, dst_gen, src_addr, src_port, dst_addr, dst_port, deliver_at_ns, now_ns, false, move kind,
+    )
+}
+
+priv fn simnet_deliver_data_now(mut st: NetState, dst_fd: i32, dst_gen: u64, data: [u8]) {
+    if !simnet_slot_matches(st, dst_fd, dst_gen) { return }
+    let .Some(idx) = simnet_slot(dst_fd, st.sockets.len()) else { return };
+    let taken: Option<SimSocket> = simnet_take_slot(mut st, idx);
+    match move taken {
+        .None => ()
+        .Some(sock) => {
+            let SimSocket { gen, role, nonblocking, read_rev } = move sock
+            let next_read_rev = read_rev
+            let next_role: SimSockRole = match move role {
+                .Connected { conn } => {
+                    if !conn.reset {
+                        conn.rx.push_bytes(data)
+                        if data.len() > 0 { next_read_rev += 1 }
+                    }
+                    .Connected { conn: move conn }
+                }
+                .Listening { state } => .Listening { state: move state },
+                .ListeningV6 { state } => .ListeningV6 { state: move state },
+                .Datagram { dgram } => .Datagram { dgram: move dgram },
+                .DatagramV6 { dgram } => .DatagramV6 { dgram: move dgram },
+                .Unbound { kind } => .Unbound { kind },
+                .UnboundV6 { kind } => .UnboundV6 { kind },
+            }
+            let updated = SimSocket {
+                gen, role: move next_role, nonblocking, read_rev: next_read_rev,
+            }
+            st.sockets[idx] = .Some(move updated)
+        }
+    }
+}
+
+priv fn simnet_empty_plan() -> SendPlan {
+    SendPlan { dst_fd: -1, dst_gen: 0, src_addr: 0, src_port: 0, dst_addr: 0, dst_port: 0, deliver_at: 0, moved: 0 }
+}
+
+priv fn simnet_emit_reset(mut st: NetState, plan: SendPlan, now_ns: u64) {
+    if plan.dst_fd < 0
+        || !simnet_slot_matches(st, plan.dst_fd, plan.dst_gen)
+        || (!plan.is_v6 && simnet_is_partitioned(st, plan.src_addr, plan.src_port, plan.dst_addr, plan.dst_port))
+    {
+        return
+    }
+    simnet_enqueue_or_deliver_tagged(
+        mut st,
+        plan.dst_fd,
+        plan.dst_gen,
+        plan.src_addr,
+        plan.src_port,
+        plan.dst_addr,
+        plan.dst_port,
+        plan.deliver_at,
+        now_ns,
+        plan.is_v6,
+        .Reset,
+    )
+}
+
+priv fn simnet_send_chunk_op(
+    mut st: NetState,
+    fd: i32,
+    bytes: Vec<u8>,
+    now_ns: u64,
+    dec: NetDecision,
+) -> u64 fails { std.sys.IoError } {
+    simnet_deliver_due(mut st, now_ns);
+    let .Some(idx) = simnet_slot(fd, st.sockets.len()) else { fail simnet_badf() };
+    let dgram_peer: Option<std.sys.SocketAddr> = if st.sockets[idx] is .Some(s) {
+        match s.role {
+            .Datagram { dgram } => dgram.peer,
+            .DatagramV6 { dgram } => dgram.peer,
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+    if dgram_peer is .Some(p) {
+        if bytes.len() == 0u64 {
+            return 0u64
+        }
+        let dgram_dec: NetDecision = NetDecision {
+            short_limit: 0u64,
+            inject_eagain: dec.inject_eagain,
+            inject_reset: dec.inject_reset,
+            drop_chunk: dec.drop_chunk,
+            delay_ns: dec.delay_ns,
+        }
+        return simnet_send_to_op(mut st, fd, p, bytes, now_ns, dgram_dec)?
+    }
+    let .Some(SimSocket { gen, role, nonblocking, read_rev }) = simnet_take_slot(mut st, idx) else {
+        fail simnet_badf()
+    }
+    let plan = simnet_empty_plan()
+    let err: Option<std.sys.IoError> = .None
+    let next_role = simnet_role_send(
+        move role, nonblocking, bytes.len(), now_ns, dec, mut plan, mut err,
+    )
+    st.sockets[idx] = .Some(SimSocket { gen, role: move next_role, nonblocking, read_rev })
+    if err is .Some(e) {
+        simnet_emit_reset(mut st, plan, now_ns);
+        fail e
+    }
+    let drop_wire = !plan.is_v6
+        && simnet_is_partitioned(st, plan.src_addr, plan.src_port, plan.dst_addr, plan.dst_port)
+    if plan.moved > 0 && !drop_wire && plan.dst_fd >= 0 {
+        if plan.deliver_at <= now_ns {
+            // `simnet_deliver_due` already drained every chunk <= `now_ns` above, and
+            // `plan.deliver_at` is clamped to `conn.last_tx_deliver_ns`, so a due chunk
+            // can copy straight from the borrowed buffer without cloning or touching `in_flight`.
+            st.next_seq += 1;
+            simnet_deliver_data_now(mut st, plan.dst_fd, plan.dst_gen, bytes.view_of()[0..plan.moved])
+        } else {
+            let payload: Vec<u8> = if plan.moved == bytes.len() { bytes.clone() } else { bytes.slice(0, plan.moved) };
+            simnet_enqueue_or_deliver_tagged(
+                mut st,
+                plan.dst_fd,
+                plan.dst_gen,
+                plan.src_addr,
+                plan.src_port,
+                plan.dst_addr,
+                plan.dst_port,
+                plan.deliver_at,
+                now_ns,
+                plan.is_v6,
+                .Data { bytes: move payload },
+            )
+        }
+    }
+    plan.moved
+}
+
+priv fn simnet_recv_chunk_op(
+    mut st: NetState,
+    fd: i32,
+    max_len: u64,
+    now_ns: u64,
+    dec: NetDecision,
+) -> Vec<u8> fails { std.sys.IoError } {
+    simnet_deliver_due(mut st, now_ns);
+    let .Some(idx) = simnet_slot(fd, st.sockets.len()) else { fail simnet_badf() };
+    let is_conn_dgram: bool = if st.sockets[idx] is .Some(s) {
+        match s.role {
+            .Datagram { dgram } => dgram.peer is .Some,
+            .DatagramV6 { dgram } => dgram.peer is .Some,
+            _ => false,
+        }
+    } else {
+        false
+    }
+    if is_conn_dgram {
+        let (_, data): (std.sys.DatagramInfo, Vec<u8>) = simnet_recv_from_inner(mut st, fd, max_len, .Truncate, now_ns, dec)?
+        return data
+    }
+    let .Some(SimSocket { gen, role, nonblocking, read_rev }) = simnet_take_slot(mut st, idx) else {
+        fail simnet_badf()
+    }
+    let out: Vec<u8> = []
+    let plan = simnet_empty_plan()
+    let err: Option<std.sys.IoError> = .None
+    let next_role = simnet_role_recv(
+        move role, nonblocking, max_len, now_ns, dec, mut out, mut plan, mut err,
+    )
+    st.sockets[idx] = .Some(SimSocket { gen, role: move next_role, nonblocking, read_rev })
+    if err is .Some(e) {
+        simnet_emit_reset(mut st, plan, now_ns);
+        fail e
+    }
+    out
+}
+
+priv fn simnet_readable_op(mut st: NetState, fd: i32, now_ns: u64) -> u64 fails { std.sys.IoError } {
+    simnet_deliver_due(mut st, now_ns);
+    let .Some(idx) = simnet_slot(fd, st.sockets.len()) else { fail simnet_badf() };
+    let .Some(sock) = st.sockets[idx] else { fail simnet_badf() };
+    match sock.role {
+        .Connected { conn } => conn.rx.len() - conn.rx_pos,
+        .Listening { state } => state.pending.len(),
+        .ListeningV6 { state } => state.pending.len(),
+        .Datagram { dgram } => if dgram.rx_queue.front() is .Some(f) { f.bytes.len() } else { 0u64 },
+        .DatagramV6 { dgram } => if dgram.rx_queue.front() is .Some(f) { f.bytes.len() } else { 0u64 },
+        .Unbound { .. } | .UnboundV6 { .. } => 0,
+    }
+}
+
+priv fn simnet_shutdown_write_op(mut st: NetState, fd: i32, now_ns: u64, delay_ns: u64) fails { std.sys.IoError } {
+    simnet_deliver_due(mut st, now_ns);
+    let .Some(idx) = simnet_slot(fd, st.sockets.len()) else { fail simnet_badf() };
+    let .Some(SimSocket { gen, role, nonblocking, read_rev }) = simnet_take_slot(mut st, idx) else {
+        fail simnet_badf()
+    }
+    let plan = simnet_empty_plan()
+    let err: Option<std.sys.IoError> = .None
+    let next_role = simnet_role_shutdown(move role, now_ns, delay_ns, mut plan, mut err)
+    st.sockets[idx] = .Some(SimSocket { gen, role: move next_role, nonblocking, read_rev })
+    if err is .Some(e) { fail e }
+    if plan.dst_fd >= 0
+        && (plan.is_v6 || !simnet_is_partitioned(st, plan.src_addr, plan.src_port, plan.dst_addr, plan.dst_port))
+    {
+        simnet_enqueue_or_deliver_tagged(
+            mut st,
+            plan.dst_fd,
+            plan.dst_gen,
+            plan.src_addr,
+            plan.src_port,
+            plan.dst_addr,
+            plan.dst_port,
+            plan.deliver_at,
+            now_ns,
+            plan.is_v6,
+            .Eof,
+        )
+    }
+}
+
+priv fn simnet_detach_peer(mut st: NetState, peer: SimPeer, from: SimPeer, reset_peer: bool) {
+    if !simnet_slot_matches(st, peer.fd, peer.gen) { return }
+    let .Some(pidx) = simnet_slot(peer.fd, st.sockets.len()) else { return };
+    if simnet_take_slot(mut st, pidx) is .Some(SimSocket { gen, role, nonblocking, read_rev }) {
+        let next_role = simnet_role_detach(move role, from, reset_peer)
+        st.sockets[pidx] = .Some(SimSocket { gen, role: move next_role, nonblocking, read_rev })
+    }
+}
+
+priv fn simnet_close_pending_peers(mut st: NetState, pending: std.VecDeque<SimPeer>) {
+    for pi in 0u64..pending.len() {
+        if pending.get(pi) is .Some(p) {
+            if simnet_slot_matches(st, p.fd, p.gen) {
+                if simnet_slot(p.fd, st.sockets.len()) is .Some(pidx) {
+                    if simnet_take_slot(mut st, pidx) is .Some(ps) {
+                        simnet_untrack_closed_fd_op(mut st, p.fd, ps.gen)
+                        if ps.role is .Connected { conn } {
+                            if conn.peer is .Some(cp) { simnet_detach_peer(mut st, cp, p, true) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn simnet_close_op(mut st: NetState, fd: i32, now_ns: u64) fails { std.sys.IoError } {
+    simnet_deliver_due(mut st, now_ns);
+    let .Some(idx) = simnet_slot(fd, st.sockets.len()) else { fail simnet_badf() };
+    let .Some(sock) = simnet_take_slot(mut st, idx) else { fail simnet_badf() };
+    simnet_untrack_closed_fd_op(mut st, fd, sock.gen);
+    match sock.role {
+        .Unbound { .. } | .UnboundV6 { .. } | .Datagram { .. } | .DatagramV6 { .. } => ()
+        .Listening { state } => simnet_close_pending_peers(mut st, state.pending),
+        .ListeningV6 { state } => simnet_close_pending_peers(mut st, state.pending),
+        .Connected { conn } => {
+            if conn.peer is .Some(p) {
+                let self_peer: SimPeer = SimPeer { fd, gen: sock.gen };
+                simnet_detach_peer(mut st, p, self_peer, false);
+                let partitioned: bool = !conn.is_v6
+                    && simnet_is_partitioned(st, conn.local_addr, conn.local_port, conn.peer_addr, conn.peer_port);
+                if !conn.write_shut && !conn.reset && !partitioned {
+                    let deliver_at: u64 = if conn.last_tx_deliver_ns > now_ns {
+                        conn.last_tx_deliver_ns
+                    } else {
+                        now_ns
+                    };
+                    simnet_enqueue_or_deliver_tagged(
+                        mut st,
+                        p.fd,
+                        p.gen,
+                        conn.local_addr,
+                        conn.local_port,
+                        conn.peer_addr,
+                        conn.peer_port,
+                        deliver_at,
+                        now_ns,
+                        conn.is_v6,
+                        .Eof,
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv fn simnet_reset_socket_op(mut st: NetState, fd: i32) fails { std.sys.IoError } {
+    let .Some(idx) = simnet_slot(fd, st.sockets.len()) else { fail simnet_badf() };
+    let .Some(SimSocket { gen, role, nonblocking, read_rev }) = simnet_take_slot(mut st, idx) else {
+        fail simnet_badf()
+    }
+    let plan = simnet_empty_plan()
+    let next_role = simnet_role_reset(move role, mut plan)
+    st.sockets[idx] = .Some(SimSocket { gen, role: move next_role, nonblocking, read_rev })
+    simnet_emit_reset(mut st, plan, 0)
+}
+
+priv fn simnet_alloc_poller_id_op(mut st: NetState) -> u64 {
+    let pid: u64 = st.next_poller_id;
+    st.next_poller_id += 1;
+    st.live_pollers.push(pid);
+    pid
+}
+
+priv fn simnet_close_poller_op(mut st: NetState, poller_id: u64) {
+    let keep_pollers: Vec<u64> = [];
+    for pid in st.live_pollers {
+        if pid != poller_id { keep_pollers.push(pid) }
+    }
+    st.live_pollers = move keep_pollers;
+    let keep_regs: Vec<SimPollReg> = [];
+    for r in st.poll_regs {
+        if r.poller_id != poller_id { keep_regs.push(r) }
+    }
+    st.poll_regs = move keep_regs;
+    let keep_marks: Vec<EdgeMark> = [];
+    for m in st.edge_marks {
+        if m.poller_id != poller_id { keep_marks.push(m) }
+    }
+    st.edge_marks = move keep_marks
+}
+
+priv fn simnet_find_poll_reg(st: NetState, poller_id: u64, fd: i32) -> Option<SimPollReg> {
+    for r in st.poll_regs {
+        if r.poller_id == poller_id && r.fd == fd { return .Some(r) }
+    }
+    .None
+}
+
+fn simnet_track_poll_reg_op(mut st: NetState, poller_id: u64, fd: i32) {
+    let gen: Option<u64> = simnet_slot_gen(st, fd);
+    for i in 0..st.poll_regs.len() {
+        if st.poll_regs[i].poller_id == poller_id && st.poll_regs[i].fd == fd {
+            st.poll_regs[i] = SimPollReg { poller_id, fd, gen };
+            return
+        }
+    }
+    st.poll_regs.push(SimPollReg { poller_id, fd, gen })
+}
+
+fn simnet_untrack_poll_reg_op(mut st: NetState, poller_id: u64, fd: i32) {
+    let keep: Vec<SimPollReg> = [];
+    for r in st.poll_regs {
+        if !(r.poller_id == poller_id && r.fd == fd) { keep.push(r) }
+    }
+    st.poll_regs = move keep
+}
+
+fn simnet_has_poll_reg_op(st: NetState, poller_id: u64, fd: i32) -> bool {
+    match simnet_find_poll_reg(st, poller_id, fd) {
+        .Some(reg) => match reg.gen {
+            .Some(gen) => simnet_slot_matches(st, fd, gen),
+            .None => true,
+        },
+        .None => false,
+    }
+}
+
+fn simnet_poll_fds_op(st: NetState, poller_id: u64) -> Vec<i32> {
+    let out: Vec<i32> = [];
+    for i in 0..st.poll_regs.len() {
+        let r: SimPollReg = st.poll_regs[i];
+        if r.poller_id == poller_id {
+            if r.gen is .Some(gen) {
+                if simnet_slot_matches(st, r.fd, gen) {
+                    out.push(r.fd)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn simnet_untrack_closed_fd_op(mut st: NetState, fd: i32, closed_gen: u64) {
+    if simnet_slot(fd, st.sockets.len()) is .Some(idx) && idx < st.first_free {
+        st.first_free = idx;
+    }
+    if st.poll_regs.len() > 0 {
+        let keep_regs: Vec<SimPollReg> = [];
+        for r in st.poll_regs {
+            let same_gen: bool = match r.gen {
+                .Some(gen) => gen == closed_gen,
+                .None => false,
+            };
+            if !(r.fd == fd && same_gen) { keep_regs.push(r) }
+        }
+        st.poll_regs = move keep_regs;
+    }
+    if st.edge_marks.len() > 0 {
+        let keep_marks: Vec<EdgeMark> = [];
+        for m in st.edge_marks {
+            if !(m.fd == fd && m.gen == closed_gen) { keep_marks.push(m) }
+        }
+        st.edge_marks = move keep_marks;
+    }
+    if st.in_flight.len() > 0 {
+        let keep_flight: Vec<InFlightChunk> = [];
+        let next_min: u64 = std.u64.MAX;
+        let old: Vec<InFlightChunk> = move st.in_flight;
+        st.in_flight = [];
+        for chunk in move old {
+            if !(chunk.dst_fd == fd && chunk.dst_gen == closed_gen) {
+                if chunk.deliver_at_ns < next_min { next_min = chunk.deliver_at_ns }
+                keep_flight.push(move chunk)
+            }
+        }
+        st.in_flight = move keep_flight;
+        st.min_deliver_at_ns = next_min
+    }
+}
+
+priv fn simnet_untrack_edge_op(mut st: NetState, poller_id: u64, fd: i32) {
+    let keep: Vec<EdgeMark> = [];
+    for m in st.edge_marks {
+        if !(m.poller_id == poller_id && m.fd == fd) { keep.push(m) }
+    }
+    st.edge_marks = move keep
+}
+
+priv fn simnet_raw_ready(st: NetState, fd: i32, interest: std.sys.Interest) -> (std.sys.ReadySet, u64, u64) {
+    let .Some(idx) = simnet_slot(fd, st.sockets.len()) else { return (std.sys.ReadySet.empty(), 0u64, 0u64) };
+    let .Some(sock) = st.sockets[idx] else { return (std.sys.ReadySet.empty(), 0u64, 0u64) };
+    let ready: std.sys.ReadySet = std.sys.ReadySet.empty();
+    match sock.role {
+        .Unbound { .. } | .UnboundV6 { .. } => ()
+        .Datagram { dgram } => {
+            if interest.contains(.Readable) && dgram.rx_queue.len() > 0 { ready = ready.with(.Readable) }
+            if interest.contains(.Writable) { ready = ready.with(.Writable) }
+        }
+        .DatagramV6 { dgram } => {
+            if interest.contains(.Readable) && dgram.rx_queue.len() > 0 { ready = ready.with(.Readable) }
+            if interest.contains(.Writable) { ready = ready.with(.Writable) }
+        }
+        .Listening { state } => {
+            if interest.contains(.Readable) && state.pending.len() > 0 { ready = ready.with(.Readable) }
+        }
+        .ListeningV6 { state } => {
+            if interest.contains(.Readable) && state.pending.len() > 0 { ready = ready.with(.Readable) }
+        }
+        .Connected { conn } => {
+            if conn.reset {
+                ready = ready.with(.Failed).with(.Hangup);
+                if interest.contains(.Readable) { ready = ready.with(.Readable) }
+                if conn.connect_pending && interest.contains(.Writable) { ready = ready.with(.Writable) }
+            } else if conn.connect_pending {
+                ()
+            } else if conn.connect_err != 0 {
+                ready = ready.with(.Failed).with(.Hangup);
+                if interest.contains(.Writable) { ready = ready.with(.Writable) }
+            } else {
+                let eof_now: bool = conn.peer_eof;
+                if interest.contains(.Readable) && (conn.rx.len() > conn.rx_pos || eof_now) { ready = ready.with(.Readable) }
+                if eof_now { ready = ready.with(.Hangup) }
+                if interest.contains(.Writable) && !conn.write_shut && conn.peer is .Some { ready = ready.with(.Writable) }
+            }
+        }
+    }
+    (ready, sock.read_rev, sock.gen)
+}
+
+priv fn simnet_poll_ready_op(
+    mut st: NetState,
+    poller_id: u64,
+    fd: i32,
+    interest: std.sys.Interest,
+    consume_edge: bool,
+) -> std.sys.ReadySet {
+    let .Some(reg) = simnet_find_poll_reg(st, poller_id, fd) else { return std.sys.ReadySet.empty() };
+    let .Some(reg_gen) = reg.gen else { return std.sys.ReadySet.empty() };
+    let (ready, read_rev, gen) = simnet_raw_ready(st, fd, interest)
+    if gen != reg_gen { return std.sys.ReadySet.empty() }
+    if !interest.contains(.Edge) { return ready }
+    let prev_idx: Option<u64> = .None
+    for i in 0..st.edge_marks.len() {
+        if st.edge_marks[i].poller_id == poller_id && st.edge_marks[i].fd == fd {
+            prev_idx = .Some(i)
+            break
+        }
+    }
+    let changed = match prev_idx {
+        .None => !ready.is_empty(),
+        .Some(i) => {
+            let prev = st.edge_marks[i]
+            let gained = prev.ready.union(ready) != prev.ready
+            let new_read = ready.contains(.Readable) && prev.read_rev != read_rev
+            !ready.is_empty() && (prev.gen != gen || gained || new_read)
+        }
+    }
+    if consume_edge {
+        let mark = EdgeMark { poller_id, fd, gen, ready, read_rev }
+        match prev_idx {
+            .None => st.edge_marks.push(mark),
+            .Some(i) => st.edge_marks[i] = mark,
+        }
+    }
+    if changed { ready } else { std.sys.ReadySet.empty() }
+}
+
+priv fn simnet_add_partition(mut st: NetState, from: Endpoint, to: Endpoint) {
+    let rule: Partition = Partition { from, to };
+    for p in st.partitions { if p == rule { return } }
+    st.partitions.push(rule)
+}
+
+priv fn simnet_remove_partition(mut st: NetState, from: Endpoint, to: Endpoint) {
+    let rule: Partition = Partition { from, to };
+    let keep: Vec<Partition> = [];
+    for p in st.partitions { if p != rule { keep.push(p) } }
+    st.partitions = move keep
+}
+
+/// Control & state service for an in-memory simulated IPv4/IPv6 network.
+pub shareable service NetCtrl {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> i32 fails { std.sys.IoError };
+    /// Implementations own `options` validation and must fail `std.os.ENOTSUP` for options they do
+    /// not model, matching [[std.sys.Net.listen]].
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> i32 fails { std.sys.IoError };
+    fn accept(listener: i32, nonblocking_client: bool, now_ns: u64, inject_eagain: bool) -> i32 fails { std.sys.IoError };
+    fn connect(addr: std.sys.SocketAddr, now_ns: u64, force_timeout: bool) -> i32 fails { std.sys.IoError };
+    fn connect_start(_addr: std.sys.SocketAddr, _now_ns: u64, _force_timeout: bool, _delay_ns: u64) -> (i32, bool) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn connect_finish(_fd: i32, _now_ns: u64) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn set_nonblocking(fd: i32, on: bool) fails { std.sys.IoError };
+    fn is_nonblocking(fd: i32) -> bool;
+    fn local_port(fd: i32) -> u16 fails { std.sys.IoError };
+    fn send_chunk(fd: i32, bytes: Vec<u8>, now_ns: u64, dec: NetDecision) -> u64 fails { std.sys.IoError };
+    fn recv_chunk(fd: i32, max_len: u64, now_ns: u64, dec: NetDecision) -> Vec<u8> fails { std.sys.IoError };
+    fn readable(fd: i32, now_ns: u64) -> u64 fails { std.sys.IoError };
+    fn shutdown_write(fd: i32, now_ns: u64, delay_ns: u64) fails { std.sys.IoError };
+    fn bind(fd: i32, addr: std.sys.SocketAddr) fails { std.sys.IoError };
+    fn send_to(fd: i32, addr: std.sys.SocketAddr, bytes: Vec<u8>, now_ns: u64, dec: NetDecision) -> u64 fails { std.sys.IoError };
+    fn recv_from(fd: i32, max_len: u64, now_ns: u64, dec: NetDecision) -> (std.sys.DatagramInfo, Vec<u8>) fails { std.sys.IoError };
+    fn connect_fd(_fd: i32, _addr: std.sys.SocketAddr, _now_ns: u64, _force_timeout: bool) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn is_connected_dgram(_fd: i32) -> bool { false }
+    fn is_unbound_stream(_fd: i32, _family: std.sys.IpFamily) -> bool { false }
+    fn close(fd: i32, now_ns: u64) fails { std.sys.IoError };
+    fn deliver_due(now_ns: u64);
+    fn next_delivery_ns() -> Option<u64>;
+    fn alloc_poller_id() -> u64;
+    fn live_pollers() -> Vec<u64>;
+    fn close_poller(poller_id: u64);
+    fn track_poll_reg(poller_id: u64, fd: i32);
+    fn untrack_poll_reg(poller_id: u64, fd: i32);
+    fn has_poll_reg(poller_id: u64, fd: i32) -> bool;
+    fn untrack_edge(poller_id: u64, fd: i32);
+    fn poll_fds(poller_id: u64) -> Vec<i32>;
+    fn poll_ready(poller_id: u64, fd: i32, interest: std.sys.Interest, consume_edge: bool) -> std.sys.ReadySet;
+    fn faults() -> NetFaults;
+    fn set_faults(f: NetFaults);
+    fn partition(from: Endpoint, to: Endpoint);
+    fn partition_both(a: Endpoint, b: Endpoint);
+    fn heal(from: Endpoint, to: Endpoint);
+    fn heal_both(a: Endpoint, b: Endpoint);
+    fn heal_all();
+    fn is_partitioned(src_addr: u32, src_port: u16, dst_addr: u32, dst_port: u16) -> bool;
+    fn reset_socket(fd: i32) fails { std.sys.IoError };
+    fn open_socket_count() -> u64;
+    fn in_flight_count() -> u64;
+    fn partition_count() -> u64;
+    fn reset();
+}
+
+/// Fresh per-`provide` stateful store backing [[NetCtrl]].
+pub layer SimNetStore(): NetCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<NetState>> =
+        std.sync.Shared.new_mutex<NetState>(simnet_empty());
+
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> i32 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<NetState, i32>(state, |mut st: NetState| -> i32 {
+            simnet_socket_op(mut st, family, kind)
+        })
+    }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> i32 fails { std.sys.IoError } {
+        simnet_unwrap_io<i32>(std.sync.Shared.with_mutex<NetState, Result<i32, std.sys.IoError>>(state, |mut st: NetState| -> Result<i32, std.sys.IoError> { try { .Ok(simnet_listen_op(mut st, addr, options)?) } catch { e => .Err(e) } }))?
+    }
+    fn accept(listener: i32, nonblocking_client: bool, now_ns: u64, inject_eagain: bool) -> i32 fails { std.sys.IoError } {
+        simnet_unwrap_io<i32>(std.sync.Shared.with_mutex<NetState, Result<i32, std.sys.IoError>>(state, |mut st: NetState| -> Result<i32, std.sys.IoError> { try { .Ok(simnet_accept_op(mut st, listener, nonblocking_client, now_ns, inject_eagain)?) } catch { e => .Err(e) } }))?
+    }
+    fn connect(addr: std.sys.SocketAddr, now_ns: u64, force_timeout: bool) -> i32 fails { std.sys.IoError } {
+        simnet_unwrap_io<i32>(std.sync.Shared.with_mutex<NetState, Result<i32, std.sys.IoError>>(state, |mut st: NetState| -> Result<i32, std.sys.IoError> { try { .Ok(simnet_connect_op(mut st, addr, now_ns, force_timeout)?) } catch { e => .Err(e) } }))?
+    }
+    fn connect_start(addr: std.sys.SocketAddr, now_ns: u64, force_timeout: bool, delay_ns: u64) -> (i32, bool) fails { std.sys.IoError } {
+        simnet_unwrap_io<(i32, bool)>(std.sync.Shared.with_mutex<NetState, Result<(i32, bool), std.sys.IoError>>(state, |mut st: NetState| -> Result<(i32, bool), std.sys.IoError> { try { .Ok(simnet_connect_start_op(mut st, addr, now_ns, force_timeout, delay_ns)?) } catch { e => .Err(e) } }))?
+    }
+    fn connect_finish(fd: i32, now_ns: u64) fails { std.sys.IoError } {
+        simnet_unwrap_io<()>(std.sync.Shared.with_mutex<NetState, Result<(), std.sys.IoError>>(state, |mut st: NetState| -> Result<(), std.sys.IoError> { try { simnet_connect_finish_op(mut st, fd, now_ns)?; .Ok(()) } catch { e => .Err(e) } }))?
+    }
+    fn set_nonblocking(fd: i32, on: bool) fails { std.sys.IoError } {
+        simnet_unwrap_io<()>(std.sync.Shared.with_mutex<NetState, Result<(), std.sys.IoError>>(state, |mut st: NetState| -> Result<(), std.sys.IoError> { try { simnet_set_nonblocking_op(mut st, fd, on)?; .Ok(()) } catch { e => .Err(e) } }))?
+    }
+    fn is_nonblocking(fd: i32) -> bool {
+        std.sync.Shared.with_mutex<NetState, bool>(state, |mut st: NetState| -> bool {
+            simnet_is_nonblocking_op(st, fd)
+        })
+    }
+    fn local_port(fd: i32) -> u16 fails { std.sys.IoError } {
+        simnet_unwrap_io<u16>(std.sync.Shared.with_mutex<NetState, Result<u16, std.sys.IoError>>(state, |mut st: NetState| -> Result<u16, std.sys.IoError> { try { .Ok(simnet_local_port_op(st, fd)?) } catch { e => .Err(e) } }))?
+    }
+    fn send_chunk(fd: i32, bytes: Vec<u8>, now_ns: u64, dec: NetDecision) -> u64 fails { std.sys.IoError } {
+        simnet_unwrap_io<u64>(std.sync.Shared.with_mutex<NetState, Result<u64, std.sys.IoError>>(state, |mut st: NetState| -> Result<u64, std.sys.IoError> { try { .Ok(simnet_send_chunk_op(mut st, fd, bytes, now_ns, dec)?) } catch { e => .Err(e) } }))?
+    }
+    fn recv_chunk(fd: i32, max_len: u64, now_ns: u64, dec: NetDecision) -> Vec<u8> fails { std.sys.IoError } {
+        simnet_unwrap_io<Vec<u8>>(std.sync.Shared.with_mutex<NetState, Result<Vec<u8>, std.sys.IoError>>(state, |mut st: NetState| -> Result<Vec<u8>, std.sys.IoError> { try { .Ok(simnet_recv_chunk_op(mut st, fd, max_len, now_ns, dec)?) } catch { e => .Err(e) } }))?
+    }
+    fn readable(fd: i32, now_ns: u64) -> u64 fails { std.sys.IoError } {
+        simnet_unwrap_io<u64>(std.sync.Shared.with_mutex<NetState, Result<u64, std.sys.IoError>>(state, |mut st: NetState| -> Result<u64, std.sys.IoError> { try { .Ok(simnet_readable_op(mut st, fd, now_ns)?) } catch { e => .Err(e) } }))?
+    }
+    fn shutdown_write(fd: i32, now_ns: u64, delay_ns: u64) fails { std.sys.IoError } {
+        simnet_unwrap_io<()>(std.sync.Shared.with_mutex<NetState, Result<(), std.sys.IoError>>(state, |mut st: NetState| -> Result<(), std.sys.IoError> { try { simnet_shutdown_write_op(mut st, fd, now_ns, delay_ns)?; .Ok(()) } catch { e => .Err(e) } }))?
+    }
+    fn bind(fd: i32, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        simnet_unwrap_io<()>(std.sync.Shared.with_mutex<NetState, Result<(), std.sys.IoError>>(state, |mut st: NetState| -> Result<(), std.sys.IoError> { try { simnet_bind_op(mut st, fd, addr)?; .Ok(()) } catch { e => .Err(e) } }))?
+    }
+    fn send_to(fd: i32, addr: std.sys.SocketAddr, bytes: Vec<u8>, now_ns: u64, dec: NetDecision) -> u64 fails { std.sys.IoError } {
+        simnet_unwrap_io<u64>(std.sync.Shared.with_mutex<NetState, Result<u64, std.sys.IoError>>(state, |mut st: NetState| -> Result<u64, std.sys.IoError> { try { .Ok(simnet_send_to_op(mut st, fd, addr, bytes, now_ns, dec)?) } catch { e => .Err(e) } }))?
+    }
+    fn recv_from(fd: i32, max_len: u64, now_ns: u64, dec: NetDecision) -> (std.sys.DatagramInfo, Vec<u8>) fails { std.sys.IoError } {
+        simnet_unwrap_io<(std.sys.DatagramInfo, Vec<u8>)>(std.sync.Shared.with_mutex<NetState, Result<(std.sys.DatagramInfo, Vec<u8>), std.sys.IoError>>(state, |mut st: NetState| -> Result<(std.sys.DatagramInfo, Vec<u8>), std.sys.IoError> { try { .Ok(simnet_recv_from_op(mut st, fd, max_len, now_ns, dec)?) } catch { e => .Err(e) } }))?
+    }
+    fn connect_fd(fd: i32, addr: std.sys.SocketAddr, now_ns: u64, force_timeout: bool) fails { std.sys.IoError } {
+        simnet_unwrap_io<()>(std.sync.Shared.with_mutex<NetState, Result<(), std.sys.IoError>>(state, |mut st: NetState| -> Result<(), std.sys.IoError> { try { simnet_connect_fd_op(mut st, fd, addr, now_ns, force_timeout)?; .Ok(()) } catch { e => .Err(e) } }))?
+    }
+    fn is_connected_dgram(fd: i32) -> bool {
+        std.sync.Shared.with_mutex<NetState, bool>(state, |mut st: NetState| -> bool {
+            simnet_is_connected_dgram_op(st, fd)
+        })
+    }
+    fn is_unbound_stream(fd: i32, family: std.sys.IpFamily) -> bool {
+        std.sync.Shared.with_mutex<NetState, bool>(state, |mut st: NetState| -> bool {
+            simnet_is_unbound_stream_op(st, fd, family)
+        })
+    }
+    fn close(fd: i32, now_ns: u64) fails { std.sys.IoError } {
+        simnet_unwrap_io<()>(std.sync.Shared.with_mutex<NetState, Result<(), std.sys.IoError>>(state, |mut st: NetState| -> Result<(), std.sys.IoError> { try { simnet_close_op(mut st, fd, now_ns)?; .Ok(()) } catch { e => .Err(e) } }))?
+    }
+    fn deliver_due(now_ns: u64) {
+        std.sync.Shared.with_mutex<NetState, ()>(state, |mut st: NetState| {
+            simnet_deliver_due(mut st, now_ns)
+        })
+    }
+    fn next_delivery_ns() -> Option<u64> {
+        std.sync.Shared.with_mutex<NetState, Option<u64>>(state, |mut st: NetState| -> Option<u64> {
+            simnet_next_delivery(st)
+        })
+    }
+    fn alloc_poller_id() -> u64 {
+        std.sync.Shared.with_mutex<NetState, u64>(state, |mut st: NetState| -> u64 {
+            simnet_alloc_poller_id_op(mut st)
+        })
+    }
+    fn live_pollers() -> Vec<u64> {
+        let out: Vec<u64> = [];
+        std.sync.Shared.with_mutex<NetState, ()>(state, |mut st: NetState| {
+            out = st.live_pollers.clone()
+        });
+        out
+    }
+    fn close_poller(poller_id: u64) {
+        std.sync.Shared.with_mutex<NetState, ()>(state, |mut st: NetState| {
+            simnet_close_poller_op(mut st, poller_id)
+        })
+    }
+    fn track_poll_reg(poller_id: u64, fd: i32) {
+        std.sync.Shared.with_mutex<NetState, ()>(state, |mut st: NetState| {
+            simnet_track_poll_reg_op(mut st, poller_id, fd)
+        })
+    }
+    fn untrack_poll_reg(poller_id: u64, fd: i32) {
+        std.sync.Shared.with_mutex<NetState, ()>(state, |mut st: NetState| {
+            simnet_untrack_poll_reg_op(mut st, poller_id, fd)
+        })
+    }
+    fn has_poll_reg(poller_id: u64, fd: i32) -> bool {
+        std.sync.Shared.with_mutex<NetState, bool>(state, |mut st: NetState| -> bool {
+            simnet_has_poll_reg_op(st, poller_id, fd)
+        })
+    }
+    fn untrack_edge(poller_id: u64, fd: i32) {
+        std.sync.Shared.with_mutex<NetState, ()>(state, |mut st: NetState| {
+            simnet_untrack_edge_op(mut st, poller_id, fd)
+        })
+    }
+    fn poll_fds(poller_id: u64) -> Vec<i32> {
+        let out: Vec<i32> = [];
+        std.sync.Shared.with_mutex<NetState, ()>(state, |mut st: NetState| {
+            out = simnet_poll_fds_op(st, poller_id)
+        });
+        out
+    }
+    fn poll_ready(poller_id: u64, fd: i32, interest: std.sys.Interest, consume_edge: bool) -> std.sys.ReadySet {
+        std.sync.Shared.with_mutex<NetState, std.sys.ReadySet>(state, |mut st: NetState| -> std.sys.ReadySet {
+            simnet_poll_ready_op(mut st, poller_id, fd, interest, consume_edge)
+        })
+    }
+    fn faults() -> NetFaults {
+        std.sync.Shared.with_mutex<NetState, NetFaults>(state, |mut st: NetState| -> NetFaults {
+            st.faults
+        })
+    }
+    fn set_faults(f: NetFaults) {
+        std.sync.Shared.with_mutex<NetState, ()>(state, |mut st: NetState| {
+            st.faults = f
+        })
+    }
+    fn partition(from: Endpoint, to: Endpoint) {
+        std.sync.Shared.with_mutex<NetState, ()>(state, |mut st: NetState| {
+            simnet_add_partition(mut st, from, to)
+        })
+    }
+    fn partition_both(a: Endpoint, b: Endpoint) {
+        std.sync.Shared.with_mutex<NetState, ()>(state, |mut st: NetState| {
+            simnet_add_partition(mut st, a, b);
+            simnet_add_partition(mut st, b, a)
+        })
+    }
+    fn heal(from: Endpoint, to: Endpoint) {
+        std.sync.Shared.with_mutex<NetState, ()>(state, |mut st: NetState| {
+            simnet_remove_partition(mut st, from, to)
+        })
+    }
+    fn heal_both(a: Endpoint, b: Endpoint) {
+        std.sync.Shared.with_mutex<NetState, ()>(state, |mut st: NetState| {
+            simnet_remove_partition(mut st, a, b);
+            simnet_remove_partition(mut st, b, a)
+        })
+    }
+    fn heal_all() {
+        std.sync.Shared.with_mutex<NetState, ()>(state, |mut st: NetState| {
+            st.partitions.truncate(0)
+        })
+    }
+    fn is_partitioned(src_addr: u32, src_port: u16, dst_addr: u32, dst_port: u16) -> bool {
+        std.sync.Shared.with_mutex<NetState, bool>(state, |mut st: NetState| -> bool {
+            simnet_is_partitioned(st, src_addr, src_port, dst_addr, dst_port)
+        })
+    }
+    fn reset_socket(fd: i32) fails { std.sys.IoError } {
+        simnet_unwrap_io<()>(std.sync.Shared.with_mutex<NetState, Result<(), std.sys.IoError>>(state, |mut st: NetState| -> Result<(), std.sys.IoError> { try { simnet_reset_socket_op(mut st, fd)?; .Ok(()) } catch { e => .Err(e) } }))?
+    }
+    fn open_socket_count() -> u64 {
+        std.sync.Shared.with_mutex<NetState, u64>(state, |mut st: NetState| -> u64 {
+            let n: u64 = 0;
+            for i in 0..st.sockets.len() { if st.sockets[i] is .Some { n += 1 } }
+            n
+        })
+    }
+    fn in_flight_count() -> u64 {
+        std.sync.Shared.with_mutex<NetState, u64>(state, |mut st: NetState| -> u64 {
+            st.in_flight.len()
+        })
+    }
+    fn partition_count() -> u64 {
+        std.sync.Shared.with_mutex<NetState, u64>(state, |mut st: NetState| -> u64 {
+            st.partitions.len()
+        })
+    }
+    fn reset() {
+        std.sync.Shared.with_mutex<NetState, ()>(state, |mut st: NetState| {
+            let next_gen: u64 = st.next_gen;
+            let next_poller_id: u64 = st.next_poller_id;
+            st = simnet_empty();
+            st.next_gen = next_gen;
+            st.next_poller_id = next_poller_id
+        })
+    }
+}
+
+/// Evaluates a 1-in-`one_in` fault trigger from [[TapeCtrl]]: `0` never fires, `1` always fires,
+/// and for `one_in >= 2` choice `0` stays healthy while choice `1` fires (so shrinking to `0`
+/// eliminates unnecessary faults).
+priv fn simnet_roll(one_in: u64) -> bool needs { TapeCtrl } {
+    if one_in == 0 {
+        false
+    } else if one_in == 1 {
+        let _ = TapeCtrl.pick(1);
+        true
+    } else {
+        TapeCtrl.pick(one_in) == 1
+    }
+}
+
+/// Draws a tape-driven partial transfer cap in `1..=avail` (choice `0` moves all `avail` bytes).
+priv fn simnet_short_cap(avail: u64) -> u64 needs { TapeCtrl } {
+    if avail <= 1 { return avail }
+    let mode: u64 = TapeCtrl.pick(4);
+    if mode == 0 {
+        avail
+    } else if mode == 1 {
+        1
+    } else if mode == 2 {
+        let half: u64 = avail / 2;
+        if half == 0 { 1 } else { half }
+    } else {
+        1 + TapeCtrl.pick(avail)
+    }
+}
+
+priv fn simnet_draw_delay(f: NetFaults) -> u64 needs { TapeCtrl } {
+    let jitter: u64 = if f.max_jitter_ns == 0 {
+        0
+    } else if f.max_jitter_ns == std.u64.MAX {
+        TapeCtrl.uint_span(0u64, std.u64.MAX)
+    } else {
+        TapeCtrl.pick(f.max_jitter_ns + 1)
+    }
+    f.base_delay_ns.saturating_add(jitter)
+}
+
+priv fn simnet_draw_send_decision(f: NetFaults, avail: u64, allow_eagain: bool) -> NetDecision needs { TapeCtrl } {
+    let inject_reset: bool = simnet_roll(f.reset_one_in);
+    let inject_eagain: bool = if allow_eagain { simnet_roll(f.eagain_one_in) } else { false };
+    let drop_chunk: bool = simnet_roll(f.drop_one_in);
+    let short_limit: u64 = if f.short_io && avail > 1 { simnet_short_cap(avail) } else { 0 };
+    let delay_ns: u64 = simnet_draw_delay(f);
+    NetDecision { short_limit, inject_eagain, inject_reset, drop_chunk, delay_ns }
+}
+
+priv fn simnet_draw_recv_decision(f: NetFaults, avail: u64, nonblocking: bool) -> NetDecision needs { TapeCtrl } {
+    let inject_reset: bool = simnet_roll(f.reset_one_in);
+    let inject_eagain: bool = if nonblocking && avail > 0 { simnet_roll(f.eagain_one_in) } else { false };
+    let short_limit: u64 = if f.short_io && avail > 1 { simnet_short_cap(avail) } else { 0 };
+    NetDecision { short_limit, inject_eagain, inject_reset, drop_chunk: false, delay_ns: 0 }
+}
+
+priv fn simnet_timespec_ns(ts: std.os.Timespec) -> u64 {
+    if ts.sec < 0 { return 0 }
+    let s: u64 = ts.sec.to_u64();
+    let ns: u64 = if ts.nsec < 0 { 0 } else { ts.nsec.to_u64() };
+    s.saturating_mul(1_000_000_000).saturating_add(ns)
+}
+
+/// Tape-driven partition toggle between `a` and `b`: when `flip_one_in > 0` and the tape rolls a
+/// flip, installs a symmetric partition if healed or heals it if partitioned. Returns whether `a`
+/// and `b` are partitioned afterward.
+pub fn tape_partition_step(a: Endpoint, b: Endpoint, flip_one_in: u64) -> bool needs { NetCtrl, TapeCtrl } {
+    let was: bool = NetCtrl.is_partitioned(a.addr, a.port, b.addr, b.port);
+    if simnet_roll(flip_one_in) {
+        if was { NetCtrl.heal_both(a, b); false } else { NetCtrl.partition_both(a, b); true }
+    } else {
+        was
+    }
+}
+
+/// Sends one non-empty payload through the simulated transport with the same fault decision
+/// `SimNet.send_from` draws; used by `send_vectored2`.
+priv fn simnet_send_payload(fd: std.os.Fd, bytes: [u8]) -> u64 needs { NetCtrl, ClockCtrl, TapeCtrl } fails { std.sys.IoError } {
+    let now: u64 = ClockCtrl.peek_ns();
+    let f: NetFaults = NetCtrl.faults();
+    let nb: bool = NetCtrl.is_nonblocking(fd.raw);
+    let dec: NetDecision = simnet_draw_send_decision(f, bytes.len(), nb);
+    let chunk: Vec<u8> = std.slice.to_vec(bytes);
+    NetCtrl.send_chunk(fd.raw, chunk, now, dec)?
+}
+
+/// Pure in-memory `std.sys.Net` layer over [[NetCtrl]], [[ClockCtrl]], and [[TapeCtrl]].
+pub layer SimNet: std.sys.Net needs { NetCtrl, ClockCtrl, TapeCtrl } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        std.os.from_raw(NetCtrl.socket(family, kind)?)
+    }
+    /// Supports `reuse_addr: true`, `reuse_port: false`, `v6_only: Some(true)` on IPv6 (matching
+    /// its family-isolated wildcard listeners), and `backlog` (values `<= 0` clamp to `128`). Any
+    /// other flag combination fails `std.os.ENOTSUP` inside [[NetCtrl.listen]] before changing
+    /// state, advancing ephemeral ports, or drawing from the tape.
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        let raw: i32 = try { NetCtrl.listen(addr, options)? } catch { e => fail e.with_path(addr.text()) };
+        std.os.from_raw(raw)
+    }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let now: u64 = ClockCtrl.peek_ns();
+        let f: NetFaults = NetCtrl.faults();
+        let eagain: bool = if NetCtrl.is_nonblocking(listener.raw) { simnet_roll(f.eagain_one_in) } else { false };
+        std.os.from_raw(NetCtrl.accept(listener.raw, false, now, eagain)?)
+    }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let now: u64 = ClockCtrl.peek_ns();
+        let f: NetFaults = NetCtrl.faults();
+        let eagain: bool = simnet_roll(f.eagain_one_in);
+        std.os.from_raw(NetCtrl.accept(listener.raw, true, now, eagain)?)
+    }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let now: u64 = ClockCtrl.peek_ns();
+        let f: NetFaults = NetCtrl.faults();
+        let force_to: bool = simnet_roll(f.connect_timeout_one_in);
+        try {
+            std.os.from_raw(NetCtrl.connect(addr, now, force_to)?)
+        } catch {
+            e => {
+                if e.kind == std.sys.IoKind.TimedOut {
+                    if timeout is Option.Some(ts) {
+                        ClockCtrl.advance(simnet_timespec_ns(ts));
+                        NetCtrl.deliver_due(ClockCtrl.peek_ns())
+                    }
+                }
+                fail e.with_path(addr.text())
+            }
+        }
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let now: u64 = ClockCtrl.peek_ns();
+        let f: NetFaults = NetCtrl.faults();
+        let force_to: bool = simnet_roll(f.connect_timeout_one_in);
+        let delay_ns: u64 = simnet_draw_delay(f);
+        let (raw, connected): (i32, bool) = try {
+            NetCtrl.connect_start(addr, now, force_to, delay_ns)?
+        } catch {
+            e => fail e.with_path(addr.text()),
+        };
+        let fd: std.os.Fd = std.os.from_raw(raw);
+        if connected {
+            std.os.TcpConnectStart.Connected { fd: move fd }
+        } else {
+            std.os.TcpConnectStart.InProgress { fd: move fd }
+        }
+    }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        let now: u64 = ClockCtrl.peek_ns();
+        NetCtrl.connect_finish(fd.raw, now)?
+    }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        NetCtrl.set_nonblocking(fd.raw, on)?
+    }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } {
+        NetCtrl.local_port(fd.raw)?
+    }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len() == 0 { return }
+        if NetCtrl.is_connected_dgram(fd.raw) {
+            let now: u64 = ClockCtrl.peek_ns()
+            let f: NetFaults = NetCtrl.faults()
+            let dec: NetDecision = simnet_draw_send_decision(f, 0u64, false)
+            let _ = NetCtrl.send_chunk(fd.raw, std.slice.to_vec(bytes), now, dec)?
+            return
+        }
+        let all: Vec<u8> = std.slice.to_vec(bytes);
+        let at: u64 = 0;
+        while at < all.len() {
+            let now: u64 = ClockCtrl.peek_ns();
+            let f: NetFaults = NetCtrl.faults();
+            let left: u64 = all.len() - at;
+            let dec: NetDecision = simnet_draw_send_decision(f, left, false);
+            let take: u64 = if dec.short_limit > 0 && dec.short_limit < left { dec.short_limit } else { left };
+            let slice: Vec<u8> = all.slice(at, at + take);
+            let sent: u64 = NetCtrl.send_chunk(fd.raw, slice, now, dec)?;
+            // `Net.send` writes every byte: a simulated layer that advances none of a non-empty
+            // write would otherwise truncate the message and still answer success.
+            if sent == 0 { fail std.sys.io_of(std.os.EIO, "") }
+            at += sent
+        }
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let end: u64 = tx.len();
+        if from > end { fail std.sys.io(.Invalid, "") }
+        if from == end { return 0 }
+        let now: u64 = ClockCtrl.peek_ns();
+        let f: NetFaults = NetCtrl.faults();
+        let nb: bool = NetCtrl.is_nonblocking(fd.raw);
+        let avail: u64 = end - from;
+        let dec: NetDecision = simnet_draw_send_decision(f, avail, nb);
+        let chunk: Vec<u8> = std.slice.to_vec(tx.view_of()[from..end]);
+        NetCtrl.send_chunk(fd.raw, chunk, now, dec)?
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        let total: u64 = a.len + b.len;
+        if total == 0u64 { return 0 }
+        let all: Vec<u8> = Vec.with_capacity(total);
+        all.push_bytes(a);
+        all.push_bytes(b);
+        simnet_send_payload(fd, all.view_of())?
+    }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } {
+        Option.None
+    }
+    fn native_fd(_fd: std.os.Fd) -> std.Option<std.sys.NativeSocketFd> { std.Option.None }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        simnet_recv_into(fd, mut into, max_bytes)?
+    }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        NetCtrl.readable(fd.raw, ClockCtrl.peek_ns())?
+    }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } {
+        let now: u64 = ClockCtrl.peek_ns();
+        let f: NetFaults = NetCtrl.faults();
+        let delay_ns: u64 = simnet_draw_delay(f);
+        NetCtrl.shutdown_write(fd.raw, now, delay_ns)?
+    }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        try { NetCtrl.bind(fd.raw, addr)? } catch { e => fail e.with_path(addr.text()) }
+    }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let now: u64 = ClockCtrl.peek_ns();
+        let f: NetFaults = NetCtrl.faults();
+        let nb: bool = NetCtrl.is_nonblocking(fd.raw);
+        // The datagram path draws the same fault decision a stream write does, so `short_io`,
+        // `reset`, `drop` and delay mean the same thing on both: a datagram post is one unit.
+        let dec: NetDecision = simnet_draw_send_decision(f, bytes.len(), nb);
+        NetCtrl.send_to(fd.raw, addr, std.slice.to_vec(bytes), now, dec)?
+    }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        let now: u64 = ClockCtrl.peek_ns();
+        let f: NetFaults = NetCtrl.faults();
+        let nb: bool = NetCtrl.is_nonblocking(fd.raw);
+        // The readable bound is the caller's buffer: a short read truncates the datagram that is
+        // there, exactly as `short_io` caps a stream read.
+        let dec: NetDecision = simnet_draw_recv_decision(f, max, nb);
+        let (info, payload): (std.sys.DatagramInfo, Vec<u8>) = NetCtrl.recv_from(fd.raw, max, now, dec)?;
+        if payload.len() > 0 { into.push_bytes(payload.view_of()) }
+        info
+    }
+    fn connect_fd(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        let now: u64 = ClockCtrl.peek_ns()
+        let force_to: bool = if NetCtrl.is_unbound_stream(fd.raw, addr.family()) {
+            simnet_roll(NetCtrl.faults().connect_timeout_one_in)
+        } else {
+            false
+        }
+        NetCtrl.connect_fd(fd.raw, addr, now, force_to)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw: i32 = std.os.into_raw(move fd);
+        NetCtrl.close(raw, ClockCtrl.peek_ns())?
+    }
+}
+
+/// Opens a connected loopback TCP `(client, server)` socket pair on an ephemeral `127.0.0.1` port
+/// using the active `std.sys.Net`, closing the temporary listener before returning.
+pub fn SimNet.pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move client)
+    let server: std.os.Fd = std.sys.Net.accept(listener)?
+    (client, server)
+}
+
+priv fn simnet_recv_into(
+    fd: std.os.Fd,
+    mut into: std.bytes.Bytes,
+    max_len: u64,
+) -> u64 needs { NetCtrl, ClockCtrl, TapeCtrl } fails { std.sys.IoError } {
+    if max_len == 0 { return 0 }
+    let now: u64 = ClockCtrl.peek_ns();
+    let avail: u64 = NetCtrl.readable(fd.raw, now)?;
+    let bound: u64 = if avail < max_len { avail } else { max_len };
+    let f: NetFaults = NetCtrl.faults();
+    let nb: bool = NetCtrl.is_nonblocking(fd.raw);
+    let dec: NetDecision = simnet_draw_recv_decision(f, bound, nb);
+    let got: Vec<u8> = NetCtrl.recv_chunk(fd.raw, max_len, now, dec)?;
+    let n: u64 = got.len();
+    if n > 0 { into.push_bytes(got.view_of()) }
+    n
+}
+
+priv fn simpoll_find_id(p: std.sys.Poller) -> Option<u64> needs { NetCtrl } {
+    let .Some(tag) = std.sys.test_poll_tag(p) else { return .None };
+    for pid in NetCtrl.live_pollers() {
+        if pid == tag { return .Some(pid) }
+    }
+    .None
+}
+
+priv fn simpoll_ensure_id(mut p: std.sys.Poller) -> u64 needs { NetCtrl } fails { std.sys.IoError } {
+    if simpoll_find_id(p) is .Some(pid) { return pid }
+    let pid: u64 = NetCtrl.alloc_poller_id();
+    std.sys.test_poll_set_tag(mut p, pid)?;
+    pid
+}
+
+fn simpoll_has_rw(interest: std.sys.Interest) -> bool {
+    interest.contains(.Readable) || interest.contains(.Writable)
+}
+
+fn simpoll_drop_stale(mut p: std.sys.Poller, pid: Option<u64>, fd: i32) needs { NetCtrl } fails { std.sys.IoError } {
+    if fd >= SIMNET_FD_BASE && std.sys.test_poll_registered(p, fd) {
+        let live: bool = match pid {
+            .Some(id) => NetCtrl.has_poll_reg(id, fd),
+            .None => false,
+        };
+        if !live {
+            provide { std.sys.Poll.Test } { std.sys.Poll.deregister(mut p, fd)? }
+        }
+    }
+}
+
+priv fn simpoll_mark_ready(mut p: std.sys.Poller, poller_id: u64) -> u64 needs { NetCtrl } fails { std.sys.IoError } {
+    let fds: Vec<i32> = NetCtrl.poll_fds(poller_id);
+    let ready: u64 = 0;
+    for fd in fds {
+        if std.sys.test_poll_interest(p, fd) is .Some(interest) {
+            let ready_set: std.sys.ReadySet = NetCtrl.poll_ready(poller_id, fd, interest, true);
+            if !ready_set.is_empty() {
+                std.sys.test_poll_ready(mut p, fd, ready_set)?;
+                ready += 1
+            }
+        }
+    }
+    ready
+}
+
+/// Virtual-clock `std.sys.Poll` over [[NetCtrl]] and [[ClockCtrl]]. Delegates handle storage and
+/// cross-thread `Waker` delivery to `std.sys.Poll.Test` while evaluating live `SimNet` readiness and
+/// advancing virtual time directly to the next in-flight packet arrival or timeout deadline without
+/// sleeping.
+pub layer SimPoll: std.sys.Poll needs { NetCtrl, ClockCtrl } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        let p: std.sys.Poller = provide { std.sys.Poll.Test } { std.sys.Poll.open()? };
+        let _ = simpoll_ensure_id(mut p)?;
+        p
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.deregister(mut p, SIMNET_PROBE_FD)? };
+        if fd < 0 { fail std.sys.io_of(std.os.EBADF, "") }
+        if !simpoll_has_rw(interest) { fail std.sys.io_of(std.os.EINVAL, "") }
+        let pid: u64 = simpoll_ensure_id(mut p)?;
+        simpoll_drop_stale(mut p, Option.Some(pid), fd)?;
+        provide { std.sys.Poll.Test } { std.sys.Poll.register(mut p, fd, token, interest)? };
+        NetCtrl.track_poll_reg(pid, fd);
+        NetCtrl.untrack_edge(pid, fd)
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.deregister(mut p, SIMNET_PROBE_FD)? };
+        if fd < 0 { fail std.sys.io_of(std.os.EBADF, "") }
+        if !simpoll_has_rw(interest) { fail std.sys.io_of(std.os.EINVAL, "") }
+        let pid: Option<u64> = simpoll_find_id(p);
+        simpoll_drop_stale(mut p, pid, fd)?;
+        provide { std.sys.Poll.Test } { std.sys.Poll.modify(mut p, fd, token, interest)? };
+        if pid is .Some(id) {
+            NetCtrl.untrack_edge(id, fd)
+        }
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.deregister(mut p, fd)? };
+        if simpoll_find_id(p) is .Some(pid) {
+            NetCtrl.untrack_poll_reg(pid, fd);
+            NetCtrl.untrack_edge(pid, fd)
+        }
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        out.clear();
+        provide { std.sys.Poll.Test } { std.sys.Poll.deregister(mut p, SIMNET_PROBE_FD)? };
+        let pid: u64 = simpoll_ensure_id(mut p)?;
+        let start: u64 = ClockCtrl.peek_ns();
+        NetCtrl.deliver_due(start);
+        if simpoll_mark_ready(mut p, pid)? > 0 {
+            return provide { std.sys.Poll.Test } { std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
+        }
+        if std.sys.test_poll_wake_signals(p) > 0 {
+            let woken: u64 = provide { std.sys.Poll.Test } { std.sys.Poll.wait(mut p, mut out, timeout_ns)? };
+            if woken > 0 { return woken }
+        }
+        let deadline: Option<u64> = match timeout_ns {
+            .Some(dt) => .Some(start.saturating_add(dt)),
+            .None => .None,
+        };
+        loop {
+            let cur: u64 = ClockCtrl.peek_ns();
+            if NetCtrl.next_delivery_ns() is .Some(t_ev) {
+                let within: bool = match deadline {
+                    .Some(dl) => t_ev <= dl,
+                    .None => true,
+                };
+                if within {
+                    if t_ev > cur { ClockCtrl.set_mono(t_ev) }
+                    NetCtrl.deliver_due(ClockCtrl.peek_ns());
+                    if simpoll_mark_ready(mut p, pid)? > 0 {
+                        return provide { std.sys.Poll.Test } { std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
+                    }
+                    if t_ev <= cur { break }
+                    continue
+                }
+            }
+            break
+        }
+        if deadline is .Some(dl) {
+            if dl > ClockCtrl.peek_ns() { ClockCtrl.set_mono(dl) }
+            NetCtrl.deliver_due(ClockCtrl.peek_ns());
+            let _ = simpoll_mark_ready(mut p, pid)?;
+        }
+        provide { std.sys.Poll.Test } { std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        let pid: Option<u64> = simpoll_find_id(p);
+        provide { std.sys.Poll.Test } { std.sys.Poll.close(mut p)? };
+        if pid is .Some(id) { NetCtrl.close_poller(id) }
+    }
+}
+
+/// Focused bundle for network + virtual-clock + poll tests (`Clock`, `Net`, `Poll`). Provide it
+/// after `SimTapeStore`, `SimClockStore` and `SimNetStore`. It has no DNS: add `std.sys.Dns.Memory`
+/// and fill it through `std.sys.DnsTable`.
+pub layer NetEnv = {
+    SimClock,
+    SimNet,
+    SimPoll,
+}

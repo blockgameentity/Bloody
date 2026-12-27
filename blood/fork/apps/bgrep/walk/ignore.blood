@@ -1,0 +1,802 @@
+/// `bgrep`-specific path display formatting and thin wrappers over `pkg/walk`'s raw-dirent
+/// directory listing (`walk.list_dir_raw`), hierarchical ignore state (`walk.RootIgnore` /
+/// `walk.DirIgnore`), and zero-alloc glob filters (`walk.exclude_verdict_entry` / `walk.allowed_entry`).
+namespace bgrep
+
+/// Whether walked paths strip a leading `./` emitted by an implicit `.` root.
+@derive(Copy)
+pub enum RootPrefix { Keep, StripDot }
+
+@derive(Copy)
+pub struct ListCfg { has_excludes: bool, sort_entries: bool }
+
+/// Device + inode pair for `-L` / `--follow` ancestor symlink-loop detection.
+@derive(Copy)
+pub struct DevIno { dev: u64, ino: u64 }
+
+@inline
+pub fn dir_dev_ino(dir: std.os.DirFd) -> Option<DevIno> needs { std.os.Libc } {
+    try {
+        let st: std.sys.CStat = dir.borrow().fstat()?
+        .Some(DevIno { dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st) })
+    } catch { std.os.Errno { .. } => .None }
+}
+
+/// Whether `--one-file-system` (`rg -x`) makes `names[off..off + len]` a mount boundary: a
+/// child directory whose `st_dev` differs from its parent's is never descended into.
+/// Comparing a child with its own parent is the same skip `rg` makes against the walk root,
+/// because a walk that never enters a crossing subdirectory can never reach anything below it.
+/// `-L` stats the link's target (the directory the walk would enter); every other entry is
+/// already a real directory. An unreadable child is not skipped here: opening it reports the error.
+pub fn one_fs_crosses(opts: Options, dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64) -> bool needs { std.os.Libc } {
+    if !opts.one_file_system { return false }
+    let parent_dev: u64 = 0u64
+    if dir_dev_ino(dir) is .Some { value: id } { parent_dev = id.dev } else { return false }
+    let flags: i32 = if opts.follow { 0i32 } else { std.os.AT_SYMLINK_NOFOLLOW }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    try { dir.fstatat_in(names, off, len, mut st, flags)? } catch { std.os.Errno { .. } => return false }
+    std.sys.stat_dev(st) != parent_dev
+}
+
+@inline
+pub fn clone_dev_inos(anc: [DevIno]) -> Vec<DevIno> {
+    if anc.len == 0 { return [] }
+    let out: Vec<DevIno> = Vec.with_capacity(anc.len)
+    for a in anc { out.push(a) }
+    out
+}
+
+@inline
+pub fn ancestors_contain(anc: [DevIno], id: DevIno) -> bool {
+    for a in anc {
+        if a.dev == id.dev && a.ino == id.ino { return true }
+    }
+    false
+}
+
+@inline
+pub fn can_descend_depth(opts: Options, cur_depth: u64) -> bool {
+    match opts.max_depth {
+        .Some(md) => cur_depth + 1 < md,
+        .None => true,
+    }
+}
+
+@inline
+pub fn gitignore_policy(opts: Options) -> walk.GitIgnorePolicy {
+    if opts.no_ignore_vcs { .Never }
+    else if opts.no_require_git { .Always }
+    else { .RepoOnly }
+}
+
+/// Whether the walk treats the root as inside a git repository (`--no-require-git` forces it,
+/// so `.gitignore` rules apply outside a repo just like `rg --no-require-git`).
+/// Translates `bgrep`'s per-source ignore switches into `pkg/walk`'s [[walk.IgnoreOptions]], so
+/// every walker (`seq_walk`, `par_walk`, `unsorted_walk`, `--files`, `--sort modified`) reads
+/// .ignore/.rgignore, .git/info/exclude, the global gitignore, and --ignore-file rules the way
+/// `rg` does. One conversion states each flag once for all walk paths.
+pub fn ignore_opts(opts: Options) -> walk.IgnoreOptions {
+    walk.IgnoreOptions {
+        no_ignore_dot: opts.no_ignore_dot,
+        no_ignore_global: opts.no_ignore_global,
+        no_ignore_exclude: opts.no_ignore_exclude,
+        no_ignore_files: opts.no_ignore_files,
+        ignore_file_case_insensitive: opts.ignore_file_case_insensitive,
+    }
+}
+
+@inline
+pub fn ignore_in_repo(opts: Options, root_in_repo: bool) -> bool {
+    root_in_repo || (opts.no_require_git && !opts.no_ignore_vcs)
+}
+
+/// An empty root ignore state that still carries the `--ignore-file` switches: rules named by
+/// `--ignore-file` outlive `--no-ignore` and `--no-ignore-parent` (only `--no-ignore-files`
+/// drops them), and they keep `--ignore-file-case-insensitive`.
+pub fn empty_root_ignore(opts: Options) -> walk.RootIgnore {
+    walk.RootIgnore {
+        root: walk.Ignore.empty(), global: walk.Ignore.empty(), custom: walk.Ignore.empty(), in_repo: false,
+        custom_on: !opts.no_ignore_files, custom_fold: opts.ignore_file_case_insensitive,
+    }
+}
+
+/// Builds a root's ignore state, honouring `--no-ignore-parent` by keeping only the root
+/// directory's own rules (the ancestor half lives in the discarded `RootIgnore.root`).
+pub fn build_root_ignore_scoped(
+    root_path: [u8], root_dir: std.os.DirFd, dots: walk.DirMeta, global_ignore: Option<str>,
+    opts: Options, mut errors: Vec<str>,
+) -> walk.RootIgnore needs { std.sys.Fs, std.os.Libc } {
+    if opts.no_ignore { return empty_root_ignore(opts) }
+    let full: walk.RootIgnore = walk.build_root_ignore_options(root_path, root_dir, dots, gitignore_policy(opts), global_ignore, ignore_opts(opts), mut errors)
+    if !opts.no_ignore_parent { return full }
+    walk.RootIgnore {
+        root: walk.Ignore.empty(), global: full.global, custom: full.custom, in_repo: full.in_repo,
+        custom_on: full.custom_on, custom_fold: full.custom_fold,
+    }
+}
+
+/// The root `DirIgnore`: under `--no-ignore-parent` it carries the root directory's own ignore
+/// rules (loaded here instead of from the discarded ancestor chain), else it starts empty.
+pub fn root_dir_ignore(
+    root_dir: std.os.DirFd, root_path: [u8], dots: walk.DirMeta, opts: Options, in_repo: bool, mut errors: Vec<str>,
+) -> walk.DirIgnore needs { std.os.Libc } {
+    let dig: walk.DirIgnore = walk.DirIgnore.root(in_repo)
+    if opts.no_ignore || !opts.no_ignore_parent { return dig }
+    let _ = dig.extend_in_dir_options(root_dir, root_path, b"", dots, gitignore_policy(opts), ignore_opts(opts), mut errors)
+    dig
+}
+
+/// Returns `true` if the walked entry `names[off..off+len]` strictly exceeds `--max-filesize`.
+@inline
+pub fn file_exceeds_max_size(dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64, opts: Options) -> bool needs { std.os.Libc } {
+    let max_sz: u64 = match opts.max_filesize { .Some(v) => v, .None => return false }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let flags: i32 = if opts.follow { 0i32 } else { std.os.AT_SYMLINK_NOFOLLOW }
+    let ok: bool = try { dir.fstatat_in(names, off, len, mut st, flags)?; true } catch { std.os.Errno { .. } => false }
+    if !ok { return false }
+    let sz: i64 = std.sys.stat_size(st)
+    sz > 0i64 && sz.to_u64() > max_sz
+}
+
+/// Returns the `errno` for a broken symlink encountered under `-L` / `--follow`.
+pub fn broken_symlink_errno(dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64) -> i32 needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    try { dir.fstatat_in(names, off, len, mut st, 0i32)?; std.os.ENOENT } catch { std.os.Errno { code } => code }
+}
+
+/// Formats a symlink loop warning message matching `rg -L`.
+pub fn fmt_loop_msg(path: [u8]) -> str {
+    let p: str = path_lossy(path)
+    "bgrep: File system loop found: $p points to an ancestor"
+}
+
+/// Formats a walk error (preserving pre-formatted `bgrep: ...` diagnostics).
+pub fn fmt_walk_err(bad: str) -> str {
+    if bad.starts_with("bgrep: ") { bad.clone() } else { "bgrep: $bad: could not be read" }
+}
+
+/// Resolves raw unreadable ignore-file paths reported by `pkg/walk` into OS `errno` messages.
+pub fn resolve_walk_errors(mut errs: Vec<str>) needs { std.os.Libc } {
+    for err in mut errs {
+        let bad: str = err
+        if !bad.starts_with("bgrep: ") {
+            match (try std.os.open(bad, std.os.O_RDONLY, 0)) {
+                .Ok(fd) => std.os.close_quiet(move fd),
+                .Err(std.os.Errno { code }) => { err = fmt_errno_msg(bad, code) },
+            }
+        }
+    }
+}
+
+/// Loads extra `--ignore-file` paths into `root_ig.custom` in CLI order. `root_prefix` is the
+/// walked root's path relative to the cwd (empty for `.` or the cwd itself, via
+/// [[glob_prefix_for]]), so a leading `/` pattern anchors where `ripgrep` anchors it: for
+/// `--ignore-file ig sub`, `/sub/x.txt` matches and `/x.txt` does not.
+pub fn load_custom_ignore_files(mut root_ig: walk.RootIgnore, opts: Options, root_prefix: str) needs { std.os.Libc, std.sys.Stdio } {
+    if opts.no_ignore_files || (opts.ignore_files.len() == 0 && opts.raw_ignore_files.len() == 0) { return }
+    let use_raw: bool = opts.raw_ignore_files.len() == opts.ignore_files.len()
+    let count: u64 = if use_raw { opts.raw_ignore_files.len() } else { opts.ignore_files.len() }
+    for idx in 0..count {
+        let os_p: std.path.OsPath = if use_raw { opts.raw_ignore_files[idx].clone() } else { std.path.OsPath.from_str(opts.ignore_files[idx]) }
+        let res: Result<Option<std.bytes.Bytes>, i32> = try {
+            .Ok(walk.read_ignore_path_bytes(os_p.view_of())?)
+        } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+        match res {
+            .Ok(.Some(data)) => root_ig.add_custom_ignore_bytes(root_prefix, data.view_of()),
+            .Ok(.None) => (),
+            .Err(code) => if !opts.no_messages { std.sys.Stdio.eprintln(fmt_errno_msg(os_p.display_safe(), code)) },
+        }
+    }
+}
+
+/// Canonical path separator byte under `flavor` (`'/'` on POSIX, `'\\'` on Windows).
+@inline
+pub fn path_sep_for(flavor: std.path.PathFlavor) -> u8 {
+    match flavor {
+        .Posix => '/',
+        .Windows => '\\',
+    }
+}
+
+/// Whether appending a child segment onto `prefix` requires inserting a separator under `flavor`:
+/// skips empty strings, bare Windows drive prefixes (`C:`), and existing trailing separators.
+@inline
+pub fn needs_path_sep_in(flavor: std.path.PathFlavor, prefix: [u8]) -> bool {
+    let n: u64 = prefix.len
+    if n == 0 { return false }
+    if (flavor is .Windows) && n == 2 && std.text.is_ascii_alpha(prefix[0]) && prefix[1] == ':' {
+        return false
+    }
+    !std.path.is_sep_in(flavor, prefix[n - 1])
+}
+
+/// NUL-terminated copy of raw path bytes, for the descriptor-relative walkers.
+pub fn make_cstr_bytes(s: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len + 1u64)
+    out.push_bytes(s); out.push_byte(0u8); out
+}
+
+/// Owned copy of raw path bytes (`std.bytes.Bytes` from a borrowed slice).
+pub fn path_bytes(b: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
+    out.push_bytes(b)
+    out
+}
+
+/// \`p\` as diagnostic text: paths themselves stay bytes end to end, so only messages decode.
+pub fn path_lossy(p: [u8]) -> str { std.text.from_utf8_lossy(p) }
+
+/// Lexicographic byte order, the order \`rg --sort path\` and path tie-breaks use.
+pub fn path_cmp(a: [u8], b: [u8]) -> std.Ordering {
+    let n: u64 = if a.len < b.len { a.len } else { b.len }
+    let i: u64 = 0
+    while i < n {
+        let x: u8 = a[i]
+        let y: u8 = b[i]
+        if x != y { return if x < y { std.Ordering.Less } else { std.Ordering.Greater } }
+        i += 1
+    }
+    a.len.cmp(b.len)
+}
+
+/// Appends \`source\` to \`out\`, rewriting every \`from\` byte to \`to\`: a byte splice that never
+/// decodes UTF-8, so a name like \`a\xffb\` crosses over with its raw 0xFF intact.
+priv fn push_replaced(mut out: std.bytes.Bytes, source: [u8], from: u8, to: u8) {
+    let run_start: u64 = 0
+    for i in 0..source.len {
+        if source[i] == from {
+            if i > run_start { out.push_bytes(source[run_start..i]) }
+            out.push_byte(to)
+            run_start = i + 1
+        }
+    }
+    if run_start < source.len { out.push_bytes(source[run_start..source.len]) }
+}
+
+pub fn join_rel_bytes_in(flavor: std.path.PathFlavor, parent: [u8], leaf: [u8]) -> std.bytes.Bytes {
+    if parent.len == 0 { return path_bytes(leaf) }
+    if leaf.len == 0 { return path_bytes(parent) }
+    let need_sep: bool = needs_path_sep_in(flavor, parent)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(parent.len + leaf.len + (if need_sep { 1 } else { 0 }))
+    out.push_bytes(parent)
+    if need_sep { out.push_byte(path_sep_for(flavor)) }
+    out.push_bytes(leaf); out
+}
+
+pub fn join_rel_bytes(parent: [u8], leaf: [u8]) -> std.bytes.Bytes {
+    join_rel_bytes_in(std.path.host_flavor(), parent, leaf)
+}
+
+priv fn join_rel_paths_in(flavor: std.path.PathFlavor, parent: [u8], leaf: [u8]) -> str {
+    let b: std.bytes.Bytes = join_rel_bytes_in(flavor, parent, leaf)
+    path_lossy(b.view_of())
+}
+
+pub fn join_root_rel_bytes_in(flavor: std.path.PathFlavor, root: [u8], rel: [u8]) -> std.bytes.Bytes {
+    if rel.len == 0 { return path_bytes(root) }
+    if root.len == 0 { return path_bytes(rel) }
+    let need_sep: bool = needs_path_sep_in(flavor, root)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(root.len + rel.len + (if need_sep { 1 } else { 0 }))
+    out.push_bytes(root)
+    if need_sep { out.push_byte(path_sep_for(flavor)) }
+    out.push_bytes(rel); out
+}
+
+pub fn join_root_rel_bytes(root: [u8], rel: [u8]) -> std.bytes.Bytes {
+    join_root_rel_bytes_in(std.path.host_flavor(), root, rel)
+}
+
+pub fn join_root_rel_in(flavor: std.path.PathFlavor, root: [u8], rel: [u8]) -> str {
+    let b: std.bytes.Bytes = join_root_rel_bytes_in(flavor, root, rel)
+    path_lossy(b.view_of())
+}
+
+pub fn join_root_rel(root: [u8], rel: [u8]) -> str { join_root_rel_in(std.path.host_flavor(), root, rel) }
+
+pub fn make_shown_prefix_bytes_in(root: [u8], prefix_mode: RootPrefix, flavor: std.path.PathFlavor) -> std.bytes.Bytes {
+    if (prefix_mode is .StripDot) && std.bytes.eq(root, b".") { return std.bytes.Bytes.new() }
+    if !needs_path_sep_in(flavor, root) { return path_bytes(root) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(root.len + 1)
+    out.push_bytes(root); out.push_byte(path_sep_for(flavor)); out
+}
+
+@inline
+pub fn make_shown_prefix_bytes(root: [u8], prefix_mode: RootPrefix) -> std.bytes.Bytes {
+    make_shown_prefix_bytes_in(root, prefix_mode, std.path.host_flavor())
+}
+
+pub fn format_shown_leaf_bytes_in(shown_prefix: [u8], parent_rel: [u8], leaf: [u8], need_path: bool, flavor: std.path.PathFlavor) -> std.bytes.Bytes {
+    if !need_path { return std.bytes.Bytes.new() }
+    let sep: u8 = path_sep_for(flavor)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(shown_prefix.len + parent_rel.len + leaf.len + 1)
+    out.push_bytes(shown_prefix)
+    if parent_rel.len > 0 {
+        if flavor is .Windows {
+            push_replaced(mut out, parent_rel, '/', sep)
+        } else {
+            out.push_bytes(parent_rel)
+        }
+        if needs_path_sep_in(flavor, parent_rel) { out.push_byte(sep) }
+    }
+    out.push_bytes(leaf); out
+}
+
+@inline
+pub fn format_shown_leaf(shown_prefix: [u8], parent_rel: [u8], leaf: [u8], need_path: bool) -> std.bytes.Bytes {
+    format_shown_leaf_bytes_in(shown_prefix, parent_rel, leaf, need_path, std.path.host_flavor())
+}
+
+/// Formats the directory prefix of a shown path (`shown_prefix + parent_rel + sep`) into reusable
+/// `out` so each leaf in the same directory only truncates and appends its own filename.
+pub fn format_shown_dir_into(mut out: std.bytes.Bytes, shown_prefix: [u8], parent_rel: [u8]) {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let sep: u8 = path_sep_for(flavor)
+    out.clear()
+    out.push_bytes(shown_prefix)
+    if parent_rel.len > 0 {
+        if flavor is .Windows {
+            push_replaced(mut out, parent_rel, '/', sep)
+        } else {
+            out.push_bytes(parent_rel)
+        }
+        if needs_path_sep_in(flavor, parent_rel) { out.push_byte(sep) }
+    }
+}
+
+priv fn current_cwd() -> Option<str> needs { std.os.Libc } {
+    provide { std.sys.FsSys } {
+        match (try std.sys.cwd()) {
+            .Ok(dir) => .Some(dir),
+            .Err(_) => .None,
+        }
+    }
+}
+
+@inline
+priv fn is_win_tail_sep(verbatim: bool, b: u8) -> bool {
+    if verbatim { b == '\\' } else { std.path.is_sep_in(.Windows, b) }
+}
+
+@inline
+priv fn win_trim_floor(p: std.path.WinPrefix) -> u64 {
+    match p.kind {
+        .DriveAbs | .VerbatimDrive | .Rooted => p.root_end,
+        .Unc | .VerbatimUnc | .Verbatim | .Device | .DriveRel => p.prefix_end,
+        .Relative => 0,
+    }
+}
+
+priv fn win_ci_eq_range(a: str, alo: u64, ahi: u64, b: str, blo: u64, bhi: u64, fold_seps: bool) -> bool {
+    let n: u64 = ahi - alo
+    if n != bhi - blo { return false }
+    for i in 0..n {
+        let ca: u8 = a.byte(alo + i)
+        let cb: u8 = b.byte(blo + i)
+        if fold_seps && std.path.is_sep_in(.Windows, ca) && std.path.is_sep_in(.Windows, cb) {
+            continue
+        }
+        if std.text.ascii_upper(ca) != std.text.ascii_upper(cb) { return false }
+    }
+    true
+}
+
+priv fn win_same_volume(s: str, sp: std.path.WinPrefix, c: str, cp: std.path.WinPrefix) -> bool {
+    match sp.kind {
+        .DriveAbs | .VerbatimDrive => match cp.kind {
+            .DriveAbs | .VerbatimDrive => sp.drive == cp.drive,
+            _ => false,
+        },
+        .Unc => match cp.kind {
+            .Unc => win_ci_eq_range(s, 2, sp.prefix_end, c, 2, cp.prefix_end, true),
+            .VerbatimUnc => win_ci_eq_range(s, 2, sp.prefix_end, c, 8, cp.prefix_end, true),
+            _ => false,
+        },
+        .VerbatimUnc => match cp.kind {
+            .VerbatimUnc => win_ci_eq_range(s, 8, sp.prefix_end, c, 8, cp.prefix_end, false),
+            .Unc => win_ci_eq_range(s, 8, sp.prefix_end, c, 2, cp.prefix_end, true),
+            _ => false,
+        },
+        .Rooted => cp.kind is .Rooted,
+        .Verbatim => (cp.kind is .Verbatim) && win_ci_eq_range(s, 4, sp.prefix_end, c, 4, cp.prefix_end, false),
+        .Device => (cp.kind is .Device) && win_ci_eq_range(s, 2, sp.prefix_end, c, 2, cp.prefix_end, true),
+        .Relative | .DriveRel => false,
+    }
+}
+
+priv fn win_strip_tail_prefix(
+    s: str, s_lo: u64, s_hi: u64, s_verb: bool,
+    c: str, c_lo: u64, c_hi: u64, c_verb: bool,
+) -> Option<u64> {
+    if c_lo >= c_hi { return .Some(s_lo) }
+    let si: u64 = s_lo
+    let ci: u64 = c_lo
+    while ci < c_hi {
+        if si >= s_hi { return .None }
+        let c_start: u64 = ci
+        while ci < c_hi && !is_win_tail_sep(c_verb, c.byte(ci)) { ci += 1 }
+        let s_start: u64 = si
+        while si < s_hi && !is_win_tail_sep(s_verb, s.byte(si)) { si += 1 }
+        let clen: u64 = ci - c_start
+        let slen: u64 = si - s_start
+        if clen != slen { return .None }
+        for k in 0..clen {
+            if std.text.ascii_upper(s.byte(s_start + k)) != std.text.ascii_upper(c.byte(c_start + k)) {
+                return .None
+            }
+        }
+        while ci < c_hi && is_win_tail_sep(c_verb, c.byte(ci)) { ci += 1 }
+        while si < s_hi && is_win_tail_sep(s_verb, s.byte(si)) { si += 1 }
+    }
+    .Some(si)
+}
+
+/// Converts a Windows relative slice `s[lo..hi]` into `'/'`-separated form for `BaseKind.Ancestor`
+/// and glob matching, collapsing any repeated separator runs.
+priv fn win_rel_to_posix(s: str, lo: u64, hi: u64) -> str {
+    if hi <= lo { return "" }
+    let out: str = std.text.with_capacity(hi - lo)
+    let run_start: u64 = lo
+    let i: u64 = lo
+    while i < hi {
+        if !std.path.is_sep_in(.Windows, s.byte(i)) { i += 1; continue }
+        if i > run_start { out.push(s[run_start..i]) }
+        while i < hi && std.path.is_sep_in(.Windows, s.byte(i)) { i += 1 }
+        std.text.push_byte(mut out, '/')
+        run_start = i
+    }
+    if run_start < hi { out.push(s[run_start..hi]) }
+    out
+}
+
+/// Rewrites `'\\'` to `'/'` across `s[0..hi]` without collapsing leading UNC `//`.
+priv fn win_slashed_prefix(s: str, hi: u64) -> str {
+    let out: str = std.text.with_capacity(hi)
+    let run_start: u64 = 0
+    for i in 0..hi {
+        if s.byte(i) == '\\' {
+            if i > run_start { out.push(s[run_start..i]) }
+            std.text.push_byte(mut out, '/')
+            run_start = i + 1
+        }
+    }
+    if run_start < hi { out.push(s[run_start..hi]) }
+    out
+}
+
+/// Computes the cwd-relative glob / `--ignore-file` anchor prefix for `shown_prefix` under `flavor`.
+/// Under `PathFlavor.Windows`, drive letters and UNC volume names compare ASCII case-insensitively,
+/// `'/'` and `'\\'` match interchangeably, `./` and `.\` runs are stripped, and output is
+/// `'/'`-separated so `BaseKind.Ancestor` rules match exact gitignore syntax. Under
+/// `PathFlavor.Posix`, literal `'\\'` bytes in filenames are preserved untouched.
+pub fn glob_prefix_with_cwd_in(shown_prefix: str, cwd: str, flavor: std.path.PathFlavor) -> str {
+    match flavor {
+        .Posix => {
+            if std.path.is_abs_in(.Posix, shown_prefix) {
+                let shi: u64 = shown_prefix.len
+                while shi > 1 && shown_prefix.byte(shi - 1) == '/' { shi -= 1 }
+                let s: str = shown_prefix[0..shi]
+                if std.path.is_abs_in(.Posix, cwd) {
+                    let chi: u64 = cwd.len
+                    while chi > 1 && cwd.byte(chi - 1) == '/' { chi -= 1 }
+                    let c: str = cwd[0..chi]
+                    if s == c { return "" }
+                    if c == "/" {
+                        let rlo: u64 = 1
+                        while rlo < s.len && s.byte(rlo) == '/' { rlo += 1 }
+                        return if rlo < s.len { s[rlo..s.len].clone() } else { "" }
+                    }
+                    if s.len > c.len && s.starts_with(c) && s.byte(c.len) == '/' {
+                        let rlo: u64 = c.len + 1
+                        while rlo < s.len && s.byte(rlo) == '/' { rlo += 1 }
+                        return if rlo < s.len { s[rlo..s.len].clone() } else { "" }
+                    }
+                }
+                return s.clone()
+            }
+            let lo: u64 = 0
+            while lo + 2 <= shown_prefix.len && shown_prefix.byte(lo) == '.' && shown_prefix.byte(lo + 1) == '/' {
+                lo += 2
+                while lo < shown_prefix.len && shown_prefix.byte(lo) == '/' { lo += 1 }
+            }
+            let hi: u64 = shown_prefix.len
+            while hi > lo && shown_prefix.byte(hi - 1) == '/' { hi -= 1 }
+            if hi <= lo || (hi - lo == 1 && shown_prefix.byte(lo) == '.') { "" } else { shown_prefix[lo..hi].clone() }
+        },
+        .Windows => {
+            let sp: std.path.WinPrefix = std.path.parse_win_prefix(shown_prefix)
+            if std.path.is_abs_in(.Windows, shown_prefix) {
+                let s_verb: bool = std.path.win_kind_seps_literal(sp.kind)
+                let s_floor: u64 = win_trim_floor(sp)
+                let shi: u64 = shown_prefix.len
+                while shi > s_floor && is_win_tail_sep(s_verb, shown_prefix.byte(shi - 1)) { shi -= 1 }
+                if std.path.is_abs_in(.Windows, cwd) {
+                    let cp: std.path.WinPrefix = std.path.parse_win_prefix(cwd)
+                    if win_same_volume(shown_prefix, sp, cwd, cp) {
+                        let c_verb: bool = std.path.win_kind_seps_literal(cp.kind)
+                        let c_floor: u64 = win_trim_floor(cp)
+                        let chi: u64 = cwd.len
+                        while chi > c_floor && is_win_tail_sep(c_verb, cwd.byte(chi - 1)) { chi -= 1 }
+                        let s_lo: u64 = sp.root_end
+                        while s_lo < shi && is_win_tail_sep(s_verb, shown_prefix.byte(s_lo)) { s_lo += 1 }
+                        let c_lo: u64 = cp.root_end
+                        while c_lo < chi && is_win_tail_sep(c_verb, cwd.byte(c_lo)) { c_lo += 1 }
+                        if win_strip_tail_prefix(shown_prefix, s_lo, shi, s_verb, cwd, c_lo, chi, c_verb) is .Some(rem_lo) {
+                            return win_rel_to_posix(shown_prefix, rem_lo, shi)
+                        }
+                    }
+                }
+                return win_slashed_prefix(shown_prefix, shi)
+            }
+            if sp.kind is .DriveRel {
+                let hi: u64 = shown_prefix.len
+                while hi > 2 && std.path.is_sep_in(.Windows, shown_prefix.byte(hi - 1)) { hi -= 1 }
+                if hi <= 2 { return shown_prefix[0..hi].clone() }
+                let out: str = std.text.with_capacity(hi)
+                out.push(shown_prefix[0..2])
+                out.push(win_rel_to_posix(shown_prefix, 2, hi))
+                return out
+            }
+            let lo: u64 = 0
+            while lo + 2 <= shown_prefix.len && shown_prefix.byte(lo) == '.' && std.path.is_sep_in(.Windows, shown_prefix.byte(lo + 1)) {
+                lo += 2
+                while lo < shown_prefix.len && std.path.is_sep_in(.Windows, shown_prefix.byte(lo)) { lo += 1 }
+            }
+            let hi: u64 = shown_prefix.len
+            while hi > lo && std.path.is_sep_in(.Windows, shown_prefix.byte(hi - 1)) { hi -= 1 }
+            if hi <= lo || (hi - lo == 1 && shown_prefix.byte(lo) == '.') { "" } else { win_rel_to_posix(shown_prefix, lo, hi) }
+        },
+    }
+}
+
+pub fn glob_prefix_with_cwd(shown_prefix: str, cwd: str) -> str {
+    glob_prefix_with_cwd_in(shown_prefix, cwd, std.path.host_flavor())
+}
+
+pub fn glob_prefix_for(shown_prefix: str) -> str needs { std.os.Libc } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let cwd: str = if std.path.is_abs_in(flavor, shown_prefix) { current_cwd() ?? "" } else { "" }
+    glob_prefix_with_cwd_in(shown_prefix, cwd, flavor)
+}
+
+/// Byte-exact twin of [[glob_prefix_with_cwd_in]]: preserves arbitrary POSIX directory bytes
+/// without `U+FFFD` replacement so `-g` globs never alias non-UTF-8 directories to `U+FFFD` siblings.
+pub fn glob_prefix_bytes_with_cwd_in(shown_prefix: [u8], cwd: [u8], flavor: std.path.PathFlavor) -> std.bytes.Bytes {
+    match flavor {
+        .Posix => {
+            if shown_prefix.len > 0 && shown_prefix[0] == '/' {
+                let shi: u64 = shown_prefix.len
+                while shi > 1 && shown_prefix[shi - 1] == '/' { shi -= 1 }
+                let s: [u8] = shown_prefix[0..shi]
+                if cwd.len > 0 && cwd[0] == '/' {
+                    let chi: u64 = cwd.len
+                    while chi > 1 && cwd[chi - 1] == '/' { chi -= 1 }
+                    let c: [u8] = cwd[0..chi]
+                    if std.bytes.eq(s, c) { return std.bytes.Bytes.new() }
+                    if std.bytes.eq(c, b"/") {
+                        let rlo: u64 = 1
+                        while rlo < s.len && s[rlo] == '/' { rlo += 1 }
+                        return if rlo < s.len { path_bytes(s[rlo..s.len]) } else { std.bytes.Bytes.new() }
+                    }
+                    if s.len > c.len && std.bytes.eq(s[0..c.len], c) && s[c.len] == '/' {
+                        let rlo: u64 = c.len + 1
+                        while rlo < s.len && s[rlo] == '/' { rlo += 1 }
+                        return if rlo < s.len { path_bytes(s[rlo..s.len]) } else { std.bytes.Bytes.new() }
+                    }
+                }
+                return path_bytes(s)
+            }
+            let lo: u64 = 0
+            while lo + 2 <= shown_prefix.len && shown_prefix[lo] == '.' && shown_prefix[lo + 1] == '/' {
+                lo += 2
+                while lo < shown_prefix.len && shown_prefix[lo] == '/' { lo += 1 }
+            }
+            let hi: u64 = shown_prefix.len
+            while hi > lo && shown_prefix[hi - 1] == '/' { hi -= 1 }
+            if hi <= lo || (hi - lo == 1 && shown_prefix[lo] == '.') { std.bytes.Bytes.new() } else { path_bytes(shown_prefix[lo..hi]) }
+        },
+        .Windows => {
+            let win_s: str = glob_prefix_with_cwd_in(path_lossy(shown_prefix), path_lossy(cwd), .Windows)
+            path_bytes(std.bytes.of_str(win_s))
+        },
+    }
+}
+
+pub fn glob_prefix_bytes_with_cwd(shown_prefix: [u8], cwd: [u8]) -> std.bytes.Bytes {
+    glob_prefix_bytes_with_cwd_in(shown_prefix, cwd, std.path.host_flavor())
+}
+
+pub fn glob_prefix_bytes_for(shown_prefix: [u8]) -> std.bytes.Bytes needs { std.os.Libc } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let is_abs: bool = match flavor {
+        .Posix => shown_prefix.len > 0 && shown_prefix[0] == '/',
+        .Windows => std.path.is_abs_in(.Windows, path_lossy(shown_prefix)),
+    }
+    let cwd: str = if is_abs { current_cwd() ?? "" } else { "" }
+    glob_prefix_bytes_with_cwd_in(shown_prefix, std.bytes.of_str(cwd), flavor)
+}
+
+priv fn make_glob_parent(glob_prefix: str, parent_rel: [u8]) -> str {
+    if glob_prefix.len == 0 { path_lossy(parent_rel) }
+    else if parent_rel.len == 0 { glob_prefix.clone() }
+    else { join_rel_paths_in(.Posix, glob_prefix, parent_rel) }
+}
+
+/// Byte-exact glob parent joiner: operates in `[u8]` space without lossy `U+FFFD` conversion.
+pub fn make_glob_parent_bytes(glob_prefix: [u8], parent_rel: [u8]) -> std.bytes.Bytes {
+    if glob_prefix.len == 0 { path_bytes(parent_rel) }
+    else if parent_rel.len == 0 { path_bytes(glob_prefix) }
+    else { join_rel_bytes_in(.Posix, glob_prefix, parent_rel) }
+}
+
+/// Whether `bgrep_list_dir_raw` discards hidden entries directly during `list_dir_raw`.
+/// Ignore files can re-include a dot-entry with a `!` rule, so raw listing drops hidden entries
+/// only when no ignore source can whitelist them.
+@inline
+pub fn raw_list_drops_hidden(opts: Options, has_excludes: bool) -> bool {
+    !opts.hidden && !has_excludes && opts.no_ignore && opts.ignore_files.len() == 0
+}
+
+/// Lists `dir` via `pkg/walk.list_dir_raw` with `bgrep`'s hidden/`-t`/`-T` pre-filters.
+pub fn bgrep_list_dir_raw(
+    dir: std.os.DirFd, opts: Options, lcfg: ListCfg,
+    mut dent_buf: std.bytes.Bytes, mut names: std.bytes.Bytes, mut spans: Vec<walk.RawDirItem>,
+) -> walk.DirMeta needs { std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno } {
+    let has_pos_glob: bool = walk.has_positive_glob(opts.globs.view_of())
+    let pos_type: bool = opts.types.has_inc && !has_pos_glob
+    let has_type: bool = (opts.types.has_inc || opts.types.has_exc) && !has_pos_glob
+    let drop_hidden: bool = raw_list_drops_hidden(opts, lcfg.has_excludes)
+    let cfg: walk.RawListConfig = walk.RawListConfig {
+        scan_ignore_dots: !opts.no_ignore, sort_entries: lcfg.sort_entries, files_and_dirs_only: true,
+        drop_hidden: drop_hidden && !pos_type,
+        drop_hidden_dirs: drop_hidden,
+        nul_terminate: true, filter_files: has_type, follow: opts.follow,
+    }
+    let meta: walk.DirMeta = walk.list_dir_raw(dir, cfg, |leaf: [u8]| -> bool { type_filter_allows_bytes(opts.types, leaf) }, mut dent_buf, mut names, mut spans)?
+    if lcfg.sort_entries && (opts.sort_mode is SortMode.PathRev) && spans.len() > 1 {
+        let n: u64 = spans.len()
+        let half: u64 = n / 2
+        for i in 0..half {
+            let tmp: walk.RawDirItem = spans[i]
+            spans[i] = spans[n - 1 - i]
+            spans[n - 1 - i] = tmp
+        }
+    }
+    meta
+}
+
+/// Returns `true` if raw dirent `leaf` under `parent_rel` should be kept (handling hidden, `-g`,
+/// `-t`/`-T`, and `pkg/walk` hierarchical ignore) with zero per-entry string allocations.
+pub fn keep_dir_entry(
+    opts: Options, excludes: [walk.Glob], root_ig: walk.RootIgnore, dig: walk.DirIgnore,
+    glob_parent: [u8], parent_rel: [u8], leaf: [u8], item: walk.RawDirItem,
+    mut ig_scratch: walk.EntryScratch, mut glob_scratch: walk.EntryScratch,
+) -> bool {
+    let has_pos_glob: bool = opts.globs.len() > 0 && walk.has_positive_glob(opts.globs.view_of())
+    keep_dir_entry_with(opts, excludes, root_ig, dig, glob_parent, parent_rel, leaf, item, has_pos_glob, mut ig_scratch, mut glob_scratch)
+}
+
+/// [[keep_dir_entry]] with `has_pos_glob` precomputed once per walk/directory.
+pub fn keep_dir_entry_with(
+    opts: Options, excludes: [walk.Glob], root_ig: walk.RootIgnore, dig: walk.DirIgnore,
+    glob_parent: [u8], parent_rel: [u8], leaf: [u8], item: walk.RawDirItem, has_pos_glob: bool,
+    mut ig_scratch: walk.EntryScratch, mut glob_scratch: walk.EntryScratch,
+) -> bool {
+    let is_dir: bool = item.kind is std.sys.FileKind.Dir
+    let is_hidden: bool = item.hidden || (leaf.len > 0 && leaf[0] == '.')
+    let no_globs: bool = is_dir || opts.globs.len() == 0
+    let has_type: bool = !is_dir && (opts.types.has_inc || opts.types.has_exc) && !has_pos_glob
+    if has_type && !type_filter_allows_bytes(opts.types, leaf) { return false }
+    let pos_type: bool = !is_dir && opts.types.has_inc && !has_pos_glob
+    let check_ig: bool = !opts.no_ignore || root_ig.custom.has_any_rules()
+    if excludes.len == 0 && no_globs && !pos_type && (!check_ig || (!root_ig.root.has_any_rules() && !root_ig.custom.has_any_rules() && !dig.has_rules() && (!dig.in_repo || !root_ig.global.has_any_rules()))) {
+        return !is_hidden || opts.hidden
+    }
+    glob_scratch.reset()
+    let whitelisted: bool = false
+    if excludes.len > 0 {
+        match walk.exclude_verdict_entry(excludes, glob_parent, leaf, if is_dir { .Dir } else { .File }, mut glob_scratch) {
+            .Some(true) => return false,
+            .Some(false) => { whitelisted = true },
+            .None => (),
+        }
+    }
+    let verdict: Option<bool> = Option.None
+    if !whitelisted && check_ig {
+        ig_scratch.reset()
+        verdict = root_ig.entry_verdict(dig, parent_rel, leaf, if is_dir { .Dir } else { .File }, mut ig_scratch)
+    }
+    if is_hidden && !opts.hidden && !pos_type && !walk.hidden_allowed(whitelisted, verdict) { return false }
+    if !whitelisted && verdict is Option.Some(true) { return false }
+    no_globs || walk.allowed_entry(opts.globs.view_of(), glob_parent, leaf, .File, mut glob_scratch)
+}
+/// Opens `path` by raw bytes with `flags | O_CLOEXEC`, the lossless twin of `std.os.open`.
+pub fn open_bytes(path: [u8], flags: i32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let res: Result<std.os.Fd, i32> = try {
+        Result.Ok(cwd.open_at_bytes(path, flags | std.os.O_CLOEXEC, 0u32)?)
+    } catch { std.os.Errno { code } => Result.Err(code) }
+    let _: i32 = std.os.DirFd.into_raw(move cwd)
+    match res {
+        Result.Ok(fd) => fd,
+        Result.Err(code) => fail std.os.Errno { code },
+    }
+}
+
+/// Opens `path` read-only by raw bytes (`O_RDONLY | O_CLOEXEC`).
+pub fn open_read_bytes(path: [u8]) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    open_bytes(path, std.os.O_RDONLY)?
+}
+
+/// `fstatat(AT_FDCWD, path)` over raw bytes; `flags` is `0` (follow) or
+/// `AT_SYMLINK_NOFOLLOW`. Windows keeps its UTF-16 path API through a lossy decode.
+pub fn stat_at_bytes(path: [u8], flags: i32) -> std.sys.CStat needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target_os() == 2u8 {
+        let st: std.sys.CStat = std.sys.zero_stat()
+        std.sys.win_stat(std.text.from_utf8_lossy(path), mut st)?
+        return st
+    }
+    let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let res: Result<std.sys.CStat, i32> = try {
+        Result.Ok(cwd.fstatat_bytes(path, flags)?)
+    } catch { std.os.Errno { code } => Result.Err(code) }
+    let _: i32 = std.os.DirFd.into_raw(move cwd)
+    match res {
+        Result.Ok(s) => s,
+        Result.Err(code) => fail std.os.Errno { code },
+    }
+}
+
+/// `st_mode` of `path`, following symlinks exactly as `stat(2)` does.
+pub fn stat_root_mode_bytes(path: [u8]) -> u16 needs { std.os.Libc } fails { std.os.Errno } {
+    let st: std.sys.CStat = stat_at_bytes(path, 0i32)?
+    std.sys.stat_mode(st)
+}
+
+/// `(dev, ino)` of `path` without following a final symlink, or `None` when it cannot be read.
+pub fn path_dev_ino_bytes(path: [u8]) -> Option<DevIno> needs { std.os.Libc } {
+    try {
+        let st: std.sys.CStat = stat_at_bytes(path, std.os.AT_SYMLINK_NOFOLLOW)?
+        .Some(DevIno { dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st) })
+    } catch { std.os.Errno { .. } => .None }
+}
+
+/// Parent directory of raw path `p`, or `None` at a root or a lone relative component.
+/// POSIX decides the boundary on the exact bytes (so non-UTF-8 ancestor names stay intact);
+/// Windows keeps its UTF-16 path API through the same lossy decode [[stat_at_bytes]] uses.
+pub fn parent_path_bytes(p: [u8]) -> Option<std.bytes.Bytes> {
+    if std.os.target_os() == 2u8 {
+        let flavor: std.path.PathFlavor = std.path.host_flavor()
+        try {
+            .Some(path_bytes(std.path.parent_in(flavor, path_lossy(p))?))
+        } catch { NotFound {} => .None }
+    } else {
+        let end: u64 = p.len
+        while end > 0 && p[end - 1u64] == 47u8 { end -= 1u64 }
+        if end == 0 { return .None }
+        let i: u64 = end
+        while i > 0 && p[i - 1u64] != 47u8 { i -= 1u64 }
+        if i == 0 { return .None }
+        let hi: u64 = i
+        while hi > 1u64 && p[hi - 1u64] == 47u8 { hi -= 1u64 }
+        .Some(path_bytes(p[0..hi]))
+    }
+}
+
+/// Whether raw path `p` is absolute/rooted, decided on the exact bytes on POSIX.
+pub fn path_is_abs_bytes(p: [u8]) -> bool {
+    if std.os.target_os() == 2u8 {
+        std.path.is_abs_in(std.path.host_flavor(), path_lossy(p))
+    } else {
+        p.len > 0 && p[0u64] == 47u8
+    }
+}
+
+/// The working directory as canonical raw bytes, or `None` when it cannot be resolved
+/// (a non-UTF-8 cwd fails [[std.sys.Fs.resolve]]'s decode).
+pub fn cwd_path_bytes() -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    try {
+        .Some(path_bytes(std.sys.Fs.resolve(".")?))
+    } catch { std.sys.IoError { .. } => .None }
+}

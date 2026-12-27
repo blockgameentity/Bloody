@@ -1,0 +1,406 @@
+namespace blood.check;
+
+/// Once shape has been checked, discharge each nominal's obligations in the full impl
+/// environment. The resulting lookup/evidence dependencies belong to this Core only.
+priv fn check_ty_wf_sig(env: Env, mut s: State, sig: blood.Sig, slot: blood.SlotPath, args: Vec<blood.TyId>, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    if !blood.sig_is_data(sig.node) { call_linear_args(env, mut s, sig.generics, args, at)? }
+    let _ = bound_evidence(env, mut s, sig, slot, args_subst(args), at)?
+}
+
+pub fn check_ty_wf(env: Env, mut s: State, n: blood.TyNode, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    if n is blood.TyNode.Named { slot, args } && args.len() != 0 {
+        for a in args { sig_ty_forbid_closure_at(env.sigs, s.b.g.types, a, at)? }
+        check_ty_wf_sig(env, mut s, nominal_sig_view(env, slot, at)?, slot, args, at)?
+    }
+}
+
+pub fn sig_has_bounds(sig: blood.Sig) -> bool {
+    for g in sig.generics { if g.bounds.len() != 0 { return true } }
+    false
+}
+
+/// A conservative, allocation-free screen before building the impl closure. A signed
+/// declaration names itself or one direct interface slot (sig_wf_arity). The actual
+/// check walks declaration roots only, so an inferred default never becomes a bound.
+pub fn header_local_bounds(sig: blood.Sig) -> bool {
+    if sig.node is .Impl || sig_has_bounds(sig) { return true }
+    if !blood.sig_is_data(sig.node) {
+        for g in sig.generics {
+            if g.default is .Some && !g.linear { return true }
+        }
+    }
+    for n in sig.types.nodes {
+        if n is .Named { slot, args } && args.len() != 0 && slot.slots.len() > 1 { return true }
+    }
+    false
+}
+
+pub fn header_bound_slot(n: blood.TyNode) -> Option<u64> {
+    if n is .Named { slot, args } && args.len() != 0 && slot.slots.len() == 1 {
+        return .Some(slot.slots[0].to_u64())
+    }
+    .None
+}
+
+/// Whether a signature declares a field default (struct/enum) or a parameter default (`Fn` / `Trait` op).
+/// Its defining item then checks each default (`stage_default`) in its own home.
+pub fn sig_has_field_defaults(sig: blood.Sig) -> bool {
+    match sig.node {
+        .Struct { fields, .. } => { for f in fields { if f.has_default { return true } } }
+        .Enum { variants, .. } => { for v in variants { for f in v.fields { if f.has_default { return true } } } }
+        .Fn { defaults, .. } => { if defaults.len() != 0 { return true } }
+        .Trait { ops, .. } => { for op in ops { if op.defaults.len() != 0 { return true } } }
+        _ => ()
+    }
+    false
+}
+
+/// Outcome of `check_header_only_bounds`, keeping `sigs` on both arms so callers can resolve
+/// witness `impl` lineages on success or attach package-ownership metadata on rejection without
+/// reading row package metadata on the passing path.
+pub enum HeaderBounds {
+    Accepted { witness_rows: Vec<u32>, sigs: blood.Sigs }
+    Rejected { diags: Vec<blood.Diag>, sigs: blood.Sigs }
+}
+
+/// Maximum closure or capture-snapshot nesting depth walked before failing closed to all impl rows.
+priv const WITNESS_SCAN_DEPTH: u64 = 64
+
+/// Whether `witness_impl_rows_into` visited every nested closure and capture snapshot.
+@derive(Copy, Eq)
+priv enum WitnessScan { Complete, Overflow }
+
+/// Resolve one witness `SlotPath` against `sigs` and append its `SigNode.Impl` row once. Skips
+/// structural marker-trait grants (`SigNode.Trait`), service `Layer` rows, self-paths, and
+/// forwarded markers; fails closed with `Malformed` on an unresolvable path.
+priv fn impl_slot_row_into(
+    slot: blood.SlotPath,
+    sigs: blood.Sigs,
+    mut seen: Set<u32>,
+    mut out: Vec<u32>,
+) fails { blood.Unsupported } {
+    if slot.forwarded || slot.slots.len() == 0 { return }
+    let .Some(row) = blood.row_at(sigs, slot) else { fail missing(.Whole, .Malformed) }
+    let row_index = row.to_u64()
+    if row_index >= sigs.sig_count() { fail missing(.Whole, .Malformed) }
+    if !(sigs.sig_view(row_index).node is .Impl) { return }
+    if seen.insert(row) { out.push(row) }
+}
+
+/// Append each distinct `SigNode.Impl` row chosen by a committed `ImplLookup` into `out`.
+priv fn lookup_impl_rows_into(
+    lookups: [blood.ImplLookup],
+    sigs: blood.Sigs,
+    mut seen: Set<u32>,
+    mut out: Vec<u32>,
+) fails { blood.Unsupported } {
+    for lookup in lookups {
+        let .Some(slot) = lookup.chosen else { continue }
+        impl_slot_row_into(slot, sigs, mut seen, mut out)?
+    }
+}
+
+/// Append each distinct `SigNode.Impl` row referenced by `evidence` into `out` in discovery order.
+priv fn evidence_impl_rows_into(
+    evidence: [blood.Evidence],
+    sigs: blood.Sigs,
+    mut seen: Set<u32>,
+    mut out: Vec<u32>,
+) fails { blood.Unsupported } {
+    for entry in evidence {
+        let .Impl { slot, .. } = entry else { continue }
+        impl_slot_row_into(slot, sigs, mut seen, mut out)?
+    }
+}
+
+/// Collect every distinct `SigNode.Impl` row referenced by `cfg`'s evidence tables, including
+/// nested closures and capture snapshots, up to `WITNESS_SCAN_DEPTH`.
+priv fn witness_impl_rows_into(
+    cfg: blood.cfg.Cfg,
+    sigs: blood.Sigs,
+    mut seen: Set<u32>,
+    mut out: Vec<u32>,
+) -> WitnessScan fails { blood.Unsupported } {
+    witness_impl_rows_depth_into(cfg, sigs, WITNESS_SCAN_DEPTH, mut seen, mut out)?
+}
+
+priv fn witness_impl_rows_depth_into(
+    cfg: blood.cfg.Cfg,
+    sigs: blood.Sigs,
+    fuel: u64,
+    mut seen: Set<u32>,
+    mut out: Vec<u32>,
+) -> WitnessScan fails { blood.Unsupported } {
+    evidence_impl_rows_into(cfg.evidence.view_of(), sigs, mut seen, mut out)?
+    if cfg.closures.rows.len() == 0 && cfg.capture_facts.len() == 0 { return .Complete }
+    if fuel == 0u64 { return .Overflow }
+    for closure in cfg.closures.rows {
+        if witness_impl_rows_depth_into(closure.body, sigs, fuel - 1u64, mut seen, mut out)? is .Overflow {
+            return .Overflow
+        }
+    }
+    for snapshot in cfg.capture_facts {
+        if witness_impl_rows_depth_into(snapshot.body, sigs, fuel - 1u64, mut seen, mut out)? is .Overflow {
+            return .Overflow
+        }
+    }
+    .Complete
+}
+
+/// Fail-closed fallback when closure or snapshot nesting exceeds `WITNESS_SCAN_DEPTH`: include
+/// every `SigNode.Impl` row present in `sigs`.
+priv fn all_impl_rows_into(sigs: blood.Sigs, mut seen: Set<u32>, mut out: Vec<u32>) {
+    for r in 0..sigs.sig_count() {
+        let row = r.to_u32()
+        if sigs.sig_view(r).node is .Impl && seen.insert(row) {
+            out.push(row)
+        }
+    }
+}
+
+/// Collect every witness `SigNode.Impl` row for a checked definition before `compact_closing_cfg`
+/// rewrites slot indices: committed `ImplLookup.chosen` entries (including selections whose caller
+/// returned early before emitting `Evidence.Impl`) plus `Evidence.Impl` rows (covering explicit
+/// impl calls that bypass `select_impl` and nested closures).
+priv fn checked_witness_rows_into(
+    sigs: blood.Sigs,
+    main_lookups: [blood.ImplLookup],
+    cfg: blood.cfg.Cfg,
+    ops: OpBodies,
+    mut seen: Set<u32>,
+    mut out: Vec<u32>,
+) fails { blood.Unsupported } {
+    lookup_impl_rows_into(main_lookups, sigs, mut seen, mut out)?
+    for op_lookups in ops.lookups {
+        lookup_impl_rows_into(op_lookups.view_of(), sigs, mut seen, mut out)?
+    }
+    lookup_impl_rows_into(ops.step_lookups.view_of(), sigs, mut seen, mut out)?
+    let scan = witness_impl_rows_into(cfg, sigs, mut seen, mut out)?
+    for op in ops.cfgs {
+        if witness_impl_rows_into(op, sigs, mut seen, mut out)? is .Overflow {
+            scan = .Overflow
+        }
+    }
+    if ops.step_cfg is .Some(step) {
+        if witness_impl_rows_into(step, sigs, mut seen, mut out)? is .Overflow {
+            scan = .Overflow
+        }
+    }
+    if scan is .Overflow {
+        all_impl_rows_into(sigs, mut seen, mut out)
+    }
+}
+
+/// Check bounds on a header-only item without reading row package metadata on the passing path.
+/// Returns `HeaderBounds` carrying `sigs` so callers resolve witness `impl` rows on success or
+/// attach package-ownership metadata only on failure.
+pub fn check_header_only_bounds(
+    move d: blood.Def,
+    move sigs: blood.Sigs,
+    own: blood.Sig,
+    subject: blood.Hash,
+) -> HeaderBounds fails { blood.Unsupported } {
+    let subject_kind = subject_kind_of(d.kind)
+    let env = Env { d, sigs, own: own.clone(), subject: .Some(subject), subject_kind }
+    let s = state_for(env)
+    let checked: Result<Vec<u32>, Vec<blood.Diag>> = try {
+        check_header_bounds(env, mut s)?
+        let seen = Set.new<u32>()
+        let witness_rows: Vec<u32> = []
+        lookup_impl_rows_into(s.impl_lookups.view_of(), env.sigs, mut seen, mut witness_rows)?
+        evidence_impl_rows_into(s.b.g.evidence.view_of(), env.sigs, mut seen, mut witness_rows)?
+        .Ok(witness_rows)
+    } catch {
+        blood.Rejected { diags } => .Err(move diags)
+        _ => ?
+    }
+    match move checked {
+        .Ok(witness_rows) => .Accepted { witness_rows, sigs: move env.sigs }
+        .Err(diags) => .Rejected { diags, sigs: move env.sigs }
+    }
+}
+
+/// Headers require declared bounds. Leave body evidence to Access, which can infer them.
+/// Each impl's `inner` points to earlier rows, so one pass also checks nested obligations.
+priv fn check_evidence_crossing(env: Env, s: State, from: u64) fails { blood.Rejected, blood.Unsupported } {
+    let at = blood.Site.Whole
+    let checks: Vec<(u64, blood.TyId, blood.own.CrossingQ)> = []
+    for i in from..s.b.g.evidence.len() {
+        let .Impl { slot, args, .. } = s.b.g.evidence[i] else { continue }
+        let marker = blood.crossing_trait_sig(nominal_sig_view(env, slot, at)?)
+        let .Some(kind) = marker else { continue }
+        if args.len() != 1 { fail missing(at, blood.Construct.Malformed) }
+        let q = match kind {
+            .Portable => blood.own.CrossingQ.Portable
+            .Shareable => blood.own.CrossingQ.Shareable
+            .Both | .ServiceShareable | .ServiceStateless | .CallbackShareable | .CallbackDetached => fail missing(at, .Malformed)
+        }
+        checks.push((i, args[0], q))
+    }
+    if checks.len() == 0 { return }
+    let subject = env.subject ?? env.own.hash
+    let ctx = header_crossing_ctx(env, s.b.g.types, subject)?
+    let memo = blood.own.type_memo_new()
+    let bounds: Vec<blood.SlotBound> = []
+    for (ei, ty, q) in checks {
+        bounds.clear()
+        if !blood.own.collect_crossing(ctx, mut memo, ty, q, 0, mut bounds)? {
+            if s.b.g.evidence[ei] is .Impl { slot, .. } {
+                fail trait_miss(env, s.b.g.types, slot, ty, at)
+            }
+            fail missing(at, blood.Construct.Malformed)
+        }
+        for b in bounds {
+            if (b.kind.needs_portable() && !call_param_marker(env, b.slot, .Portable, at)?) ||
+                (b.kind.needs_shareable() && !call_param_marker(env, b.slot, .Shareable, at)?) {
+                if s.b.g.evidence[ei] is .Impl { slot, .. } {
+                    fail trait_miss(env, s.b.g.types, slot, ty, at)
+                }
+                fail missing(at, blood.Construct.Malformed)
+            }
+        }
+    }
+}
+
+/// Whether `ty` can satisfy the structural crossing marker `q` (`Portable` or `Shareable`) in
+/// `env`, without emitting diagnostics or mutating state. In function/test/impl bodies, `Check`
+/// defers generic-parameter crossing bounds to `Access` (`evidence_depth_tr`), so leftover `bounds`
+/// are enforced only on data declarations.
+pub fn check_type_crossing(env: Env, types: blood.Types, ty: blood.TyId, q: blood.own.CrossingQ, at: blood.Site) -> bool fails { blood.Unsupported } {
+    let subject = env.subject ?? env.own.hash
+    let ctx = header_crossing_ctx(env, types, subject)?
+    let memo = blood.own.type_memo_new()
+    let bounds: Vec<blood.SlotBound> = []
+    if !blood.own.collect_crossing(ctx, mut memo, ty, q, 0, mut bounds)? { return false }
+    if !blood.sig_is_data(env.own.node) { return true }
+    for b in bounds {
+        if (b.kind.needs_portable() && !call_param_marker(env, b.slot, .Portable, at)?) ||
+            (b.kind.needs_shareable() && !call_param_marker(env, b.slot, .Shareable, at)?) {
+            return false
+        }
+    }
+    true
+}
+
+/// An empty path means self inside a signature, but the crossing walk starts
+/// in a body table. Give only the imported roots a slot; inside the new row
+/// the original signature's empty paths already resolve back to that row.
+priv fn header_crossing_ctx(env: Env, types: blood.Types, subject: blood.Hash) -> blood.own.TypeCtx fails { blood.Unsupported } {
+    let ctx = blood.own.type_ctx_new(subject, types.clone(), env.sigs.clone(), [])
+    let self_slot: Option<blood.SlotPath> = .None
+    let n = ctx.types.nodes.len()
+    for i in 0..n {
+        let is_self = match ctx.types.nodes[i] {
+            .Named { slot, .. } | .Variant { slot, .. } => !slot.forwarded && slot.slots.len() == 0
+            _ => false
+        }
+        if !is_self { continue }
+        let s = header_self_slot(env, subject, mut ctx.env, mut self_slot)?
+        let prev = std.mem.replace(mut ctx.types.nodes[i], blood.TyNode.Unit)
+        ctx.types.nodes[i] = match move prev {
+            .Named { args, .. } => blood.TyNode.Named { slot: s, args }
+            .Variant { variant, .. } => blood.TyNode.Variant { slot: s, variant }
+            other => other
+        }
+    }
+    ctx
+}
+
+priv fn header_self_slot(env: Env, subject: blood.Hash, mut sigs: blood.Sigs, mut cached: Option<blood.SlotPath>) -> blood.SlotPath fails { blood.Unsupported } {
+    if cached is .Some(slot) { return slot.clone() }
+    let k = sigs.slot.len()
+    if k > std.u16.MAX.to_u64() || k < env.d.slots.len() { fail missing(blood.Site.Whole, blood.Construct.Malformed) }
+    let edges: Vec<Option<u32>> = []
+    for j in 0..env.d.slots.len() {
+        let row = sigs.slot[j]
+        edges.push(if row == std.u32.MAX { .None } else { .Some(row) })
+    }
+    let row = blood.Sigs.push_instance(mut sigs, subject, env.own, edges)
+    sigs.slot.push(row)
+    let slot = blood.SlotPath { slots: [k.to_u16()] }
+    cached = .Some(slot.clone())
+    slot
+}
+
+priv fn check_header_bound_sig(env: Env, mut s: State, sig: blood.Sig, slot: blood.SlotPath, args: Vec<blood.TyId>, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    if sig_has_bounds(sig) {
+        let actual: Vec<blood.TyId> = [import_ty(env, mut s, env.own.types, blood.SlotPath { slots: [] }, arg, at)? for arg in args]
+        let _ = bound_evidence(env, mut s, sig, slot, args_subst(actual), at)?
+    }
+    // Split default: data headers (`struct`/`enum`/`type`) impose no implicit `Discard`
+    // bound; explicit bounds (e.g. `Shared<T: Discard>`) run through `bound_evidence` above.
+    if !blood.sig_is_data(sig.node) {
+        let cut = ty_cut(s)
+        defer { ty_cut_back(mut s, cut) }
+        let actual: Vec<blood.TyId> = [import_ty(env, mut s, env.own.types, blood.SlotPath { slots: [] }, arg, at)? for arg in args]
+        call_linear_args(env, mut s, sig.generics, actual, at)?
+    }
+}
+
+/// Signature and Core ids are not interchangeable: import the arguments of a bounded name
+/// before proving it. Do not import unrelated types or instantiate the nominal's fields.
+pub fn check_header_bounds(env: Env, mut s: State) fails { blood.Rejected, blood.Unsupported } {
+    let from = s.b.g.evidence.len()
+    let at = blood.Site.Whole
+    for g in env.own.generics {
+        for b in g.bounds { check_bound_is_trait(env, b.target, .Decl(.Header))? }
+    }
+    for id in sig_wf_names(env.own.types, sig_wf_roots(env.d, env.sigs, env.own.node, env.own.generics, [], []))? {
+        if env.own.types.nodes[blood.Ordinal.index(id)] is blood.TyNode.Named { slot, args } {
+            if args.len() == 0 { continue }
+            check_header_bound_sig(env, mut s, nominal_sig_view(env, slot, at)?, slot, args, at)?
+        }
+    }
+    if env.own.node is blood.SigNode.Impl { target, args } { header_trait_args(env, mut s, target, args, at)? }
+    for g in env.own.generics { for b in g.bounds { header_trait_args(env, mut s, b.target, b.args, at)? } }
+    check_header_generic_defaults(env, mut s, at)?
+    check_evidence_crossing(env, s, from)?
+}
+
+priv fn check_header_generic_defaults(env: Env, mut s: State, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    let is_data = blood.sig_is_data(env.own.node)
+    let is_trait = env.own.node is blood.SigNode.Trait
+    let self_prefix = blood.SlotPath { slots: [] }
+    for g in env.own.generics {
+        let .Some(dty) = g.default else { continue }
+        if !sig_ty_is_closed(env.own.types, dty, is_trait) { continue }
+        let def_ty = import_ty(env, mut s, env.own.types, self_prefix, dty, at)?
+        if !is_data && !g.linear {
+            call_linear_args(env, mut s, [blood.SigGeneric { bounds: [], linear: false }], [def_ty], at)?
+        }
+        for b in g.bounds {
+            let closed_args = for a in b.args {
+                if !sig_ty_is_closed(env.own.types, a, is_trait) { break false }
+            } else { true }
+            if !closed_args { continue }
+            let tr = rebase(env, self_prefix, b.target, at)?
+            let want: Vec<blood.TyId> = [import_ty(env, mut s, env.own.types, self_prefix, a, at)? for a in b.args]
+            let _ = evidence_depth(env, mut s, tr, want, def_ty, .None, at, 0)?
+        }
+    }
+}
+
+/// Reject a generic bound whose settled contract is not a trait. Runs in `Check` rather than
+/// `Contract` because contract signing replaces unsettled recursive peers with `SigNode.Test`
+/// (`sig_identity_row`), which would deadlock mutually recursive traits, oscillate on odd cycles
+/// of non-trait bounds, and hide real `test` declarations.
+priv fn check_bound_is_trait(env: Env, target: blood.SlotPath, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    if target.forwarded || target.slots.len() > 1 { fail missing(at, .Malformed) }
+    let sig = nominal_sig_view(env, target, at)?
+    if sig.node is .Trait { return }
+    let name = if target.slots.len() == 0 { "" } else { sn_row_name(env.sigs, row_of(env, target, at)?) }
+    fail not_a_trait_node(sig.node, name, "a type bound", at, .Settled)?
+}
+
+/// Strict: the arguments a header hands a trait (`impl Tr<A> for S`, a bound `U: Tr<A>`)
+/// instantiate `Tr` as a written `F<A>` instantiates `F`, so only its `<linear T>` takes a
+/// linear `A`. `sig_wf_roots` lists these arguments for the names inside them, never against
+/// the trait's own parameters.
+priv fn header_trait_args(env: Env, mut s: State, target: blood.SlotPath, args: Vec<blood.TyId>, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    if args.len() == 0 { return }
+    let sig = nominal_sig_view(env, target, at)?
+    let cut = ty_cut(s)
+    defer { ty_cut_back(mut s, cut) }
+    let actual: Vec<blood.TyId> = [import_ty(env, mut s, env.own.types, blood.SlotPath { slots: [] }, arg, at)? for arg in args]
+    call_linear_args(env, mut s, sig.generics, actual, at)?
+}

@@ -1,0 +1,469 @@
+/// Sanitizer-partitioned shard compilation (`emit_compile_partitioned`), partial-rebuild
+/// completion (`emit_receipt_finish_partial`), and cold emission (`emit_receipt_cold`) for `direct/receipt.blood`.
+namespace blood.emit;
+
+/// Whether `kind` must compile without `-fsanitize=*` during sanitized builds so LLVM cannot
+/// inject TSan atomic/func-entry hooks or ASan module ctors into runtime or entry code.
+priv fn emit_shard_uses_plain_cc(kind: ShardKind) -> bool {
+    kind is ShardKind.RtShard || kind is ShardKind.EntryShard
+}
+
+priv fn emit_merge_compile_runs(move a: CompileObjectsResult, b: CompileObjectsResult) -> CompileObjectsResult {
+    let cc_start_ns: u64 = if a.compiled == 0u64 { b.cc_start_ns }
+        else if b.compiled == 0u64 { a.cc_start_ns }
+        else if a.cc_start_ns <= b.cc_start_ns { a.cc_start_ns } else { b.cc_start_ns }
+    let obj_digests = a.obj_digests
+    let dk = b.obj_digests.keys_view()
+    let dv = b.obj_digests.values_view()
+    for i in 0..dk.len { obj_digests.insert(dk[i].clone(), dv[i]) }
+    let backing_paths = a.backing_paths
+    let bk = b.backing_paths.keys_view()
+    let bv = b.backing_paths.values_view()
+    for i in 0..bk.len { backing_paths.insert(bk[i].clone(), bv[i].clone()) }
+    let host_paths = a.host_paths
+    let hk = b.host_paths.keys_view()
+    let hv = b.host_paths.values_view()
+    for i in 0..hk.len { host_paths.insert(hk[i].clone(), hv[i].clone()) }
+    CompileObjectsResult {
+        compiled: a.compiled + b.compiled,
+        cc_start_ns,
+        cc_ns: a.cc_ns + b.cc_ns,
+        reused: a.reused + b.reused,
+        local_hits: a.local_hits + b.local_hits,
+        backing_hits: a.backing_hits + b.backing_hits,
+        host_hits: a.host_hits + b.host_hits,
+        host_misses: a.host_misses + b.host_misses,
+        staged_dir: a.staged_dir,
+        obj_digests,
+        backing_paths,
+        host_paths,
+        pgo: emit_pgo_report_merge(a.pgo, b.pgo),
+    }
+}
+
+/// Compile `plan.units` (parallel to `kinds`) into `scratch`, returning `plan` with its units
+/// restored in original order. When `sanitized` is true, `RtShard` and `EntryShard` compile and
+/// key under `plain_cc` (no `-fsanitize=*`); all other shards compile and key under `cfg.cc`.
+/// Mixed sanitized plans move units into the two temporary partitions and back instead of cloning
+/// each `EmittedUnit`.
+priv fn emit_compile_partitioned(
+    move plan: EmitPlan,
+    kinds: Vec<ShardKind>,
+    cfg: EmitConfig,
+    plain_cc: CcIdentity,
+    sanitized: bool,
+    scratch: str,
+    backing_objs: Option<str>,
+    host_publish: HostPublish = .FromConfig,
+) -> (EmitPlan, CompileObjectsResult) needs { std.os.Libc } fails { EmitFault } {
+    let n = plan.units.len()
+    if n == 0u64 { return (move plan, CompileObjectsResult { compiled: 0u64 }) }
+    if !sanitized {
+        let run = compile_objects_backed(plan, cfg, scratch, false, backing_objs, host_publish)?
+        return (move plan, move run)
+    }
+    let plain_n: u64 = 0u64
+    for i: u64 in 0..n {
+        if emit_shard_uses_plain_cc(kinds[i]) { plain_n += 1u64 }
+    }
+    // Sanitized builds always bypass portable backing objects (including their plain rt/entry units).
+    if plain_n == 0u64 {
+        let run = compile_objects_backed(plan, cfg, scratch, false, Option.None, host_publish)?
+        return (move plan, move run)
+    }
+    // List every `EmitConfig` field (including defaulted fields) explicitly here because there is no `..cfg.clone()` spread.
+    let plain_cfg = EmitConfig {
+        purpose: cfg.purpose,
+        emitter: cfg.emitter.clone(),
+        cc: plain_cc.clone(),
+        cc_path: cfg.cc_path.clone(),
+        host_cache: cfg.host_cache.clone(),
+        host_cache_access: cfg.host_cache_access,
+        remarks: cfg.remarks,
+    }
+    if plain_n == n {
+        let run = compile_objects_backed(
+            plan, plain_cfg, scratch, false, Option.None, host_publish,
+        )?
+        return (move plan, move run)
+    }
+    let EmitPlan { target, units, hits, renders } = move plan
+    let plain_units: Vec<EmittedUnit> = Vec.with_capacity(plain_n)
+    let san_units: Vec<EmittedUnit> = Vec.with_capacity(n - plain_n)
+    let i: u64 = 0u64
+    for u in move units {
+        if emit_shard_uses_plain_cc(kinds[i]) {
+            plain_units.push(move u)
+        } else {
+            san_units.push(move u)
+        }
+        i += 1u64
+    }
+    let plain_plan = EmitPlan { target: move target, units: move plain_units, hits: 0u64, renders: 0u64 }
+    let plain_run = compile_objects_backed(
+        plain_plan, plain_cfg, scratch, false, Option.None, host_publish,
+    )?
+    let EmitPlan { target: san_target, units: plain_done, .. } = move plain_plan
+    let san_plan = EmitPlan { target: move san_target, units: move san_units, hits, renders }
+    let san_run = compile_objects_backed(
+        san_plan, cfg, scratch, false, Option.None, host_publish,
+    )?
+    let EmitPlan { target: out_target, units: san_done, .. } = move san_plan
+    let restored: Vec<EmittedUnit> = Vec.with_capacity(n)
+    let k = n
+    while k > 0u64 {
+        k -= 1u64
+        let u = try {
+            if emit_shard_uses_plain_cc(kinds[k]) { plain_done.pop()? } else { san_done.pop()? }
+        } catch {
+            std.NotFound { .. } => fail EmitFault.BodyGap { item: "shards", reason: "partitioned compile unit count mismatch" }
+        }
+        restored.push(move u)
+    }
+    restored.reverse()
+    let out_plan = EmitPlan { target: move out_target, units: move restored, hits, renders }
+    (move out_plan, emit_merge_compile_runs(move san_run, plain_run))
+}
+
+/// Ensure `receipts` exists, publish each built shard's content-addressed glue bundle, and drop
+/// `built` and `verified_glue` before returning so hoisted glue is freed ahead of native
+/// compilation.
+priv fn emit_receipt_publish_built_glue(
+    receipts: ObjectReceipts,
+    objs_dir: str,
+    host_pub_dir: str,
+    move built: Vec<DirectBuiltShard>,
+    move presealed: Option<SealedBuiltGlue>,
+    move verified_glue: Map<blood.Hash, str>,
+    workers: u64,
+) -> (Vec<Option<blood.Hash>>, Set<blood.Hash>, Set<blood.Hash>) needs { std.os.Libc } {
+    let _ = receipts.ensure_dir()
+    let host_rcpts: Option<ObjectReceipts> = if host_pub_dir != "" && built.len() > 0u64 {
+        emit_host_receipts_ensure(host_pub_dir, objs_dir)
+    } else {
+        .None
+    }
+    let written_glue = Set.new<blood.Hash>()
+    let (glue_keys, host_written_glue) = match move presealed {
+        .Some(sb) => emit_receipt_publish_sealed_glue(
+            receipts, move sb, mut written_glue, mut verified_glue, host_rcpts,
+        )
+        .None => emit_receipt_publish_glue(
+            receipts, mut built, mut written_glue, mut verified_glue, workers, host_rcpts,
+        )
+    }
+    (glue_keys, written_glue, host_written_glue)
+}
+
+/// Whether every cold-built shard's glue refs are in step and match `cold_refs` by digest. Cold
+/// pooling accepts distinct digests that render to identical text (keeping the first), whereas
+/// partial merging treats that as a conflict, so skip saving a `.glueset` on any disagreement.
+priv fn emit_cold_glue_refs_agree(built: [DirectBuiltShard], cold_refs: Map<str, blood.Hash>) -> bool {
+    for shard in built {
+        if !obj_shard_glue_in_step(shard.glue_refs.view_of(), shard.glue_defs.view_of()) {
+            return false
+        }
+        for r in shard.glue_refs {
+            let prev = cold_refs.get_view(r.sym) ?? return false
+            if !prev.eq(r.def) { return false }
+        }
+    }
+    true
+}
+
+/// Build the workspace-local `.glueset` memo for a cold build once every function shard's `.k2g`
+/// key is confirmed in `written_glue`.
+priv fn emit_cold_glue_set_pending(
+    folded: ShardPlan,
+    spec_of: [Option<blood.Hash>],
+    built_at: Map<ShardBucket, u64>,
+    glue_keys: [Option<blood.Hash>],
+    written_glue: Set<blood.Hash>,
+    emitter: compiler.UnitEmitterId,
+    locate: compiler.LocateMode,
+) -> Option<PendingGlueSet> {
+    if spec_of.len() != folded.shards.len() { return .None }
+    if !emit_receipt_all_glue_landed(glue_keys, written_glue) { return .None }
+    let slots: Vec<Option<blood.Hash>> = Vec.filled(EMIT_GLUE_SHARD_COUNT.to_u64(), .None)
+    let blobs: Vec<blood.Hash> = []
+    for i in 0..folded.shards.len() {
+        match folded.shards[i].kind {
+            .FnShard { bucket } => {
+                let at = built_at.lookup(bucket) ?? return .None
+                if at >= glue_keys.len() { return .None }
+                if glue_keys[at] is .Some(key) {
+                    if !written_glue.contains(key) { return .None }
+                    blobs.push(key)
+                }
+            }
+            .GlueShard { bucket } => {
+                let digest = spec_of[i] ?? return .None
+                if !emit_receipt_glue_set_put_slot(mut slots, bucket, digest) { return .None }
+            }
+            _ => ()
+        }
+    }
+    if blobs.len() == 0 { return .None }
+    let buckets = emit_receipt_glue_set_from_slots(slots.view_of()) ?? return .None
+    let key = emit_receipt_glue_set_key_for(folded.target, emitter, locate, blobs.view_of())
+    .Some(PendingGlueSet { key, buckets })
+}
+
+priv fn emit_receipt_finish_partial(
+    move work: ReceiptPartialWork,
+    receipts: ObjectReceipts,
+    scope: blood.Hash,
+    plain_cc: CcIdentity,
+    sanitized: bool,
+    mut bd: blood.drive_core.EmitProfile,
+) -> DirectEmitResult needs { std.os.Libc } fails { EmitFault } {
+    let t_publish = std.rt.monotonic_ns()
+    let ReceiptPartialWork {
+        target, objs_dir, cc, cfg, keep_ir, workers, n, hits_count, renders,
+        missed_units, missed_idx, missed_kinds, missed_digests, answered, built, built_at, verified_glue,
+        host_pub_cache, host_fence_dir, seed_fence_dir, host_corrupt,
+        backing_objs, hit_pgo_notes, presealed_glue, pending_glue_set, touch_host,
+    } = move work
+    let n_missed = missed_units.len()
+    let pid: i32 = std.os.current_pid().to_i32()
+    let nonce: u64 = std.rt.temp_nonce(pid, "objrcpt")
+    let scratch = "$objs_dir/scratch-${pid.to_i64()}-$nonce"
+    emit_make_dir(scratch)?
+    // Every way out of this build releases the scratch directory: a compile fault, a raced
+    // receipt, a fence refusal or the ordinary answer all leave no multi-MB `.o` set inside
+    // `$db`.
+    defer { std.os.remove_all(scratch) ?? () }
+    // Glue bundles and objects both land before any receipt that names them: a crash or compile
+    // fault between them costs one recompile, never a link against bytes or glue no receipt
+    // describes. One `mkdir_all` covers every receipt and bundle; each distinct bundle lands once.
+    let host_pub_dir: str = if !cfg.remarks && !cc_is_profile(cc)
+        && cfg.host_cache_access is HostCacheAccess.ReadWrite {
+        match std.mem.replace<Option<str>>(mut host_pub_cache, Option<str>.None) {
+            Option.Some { value: d } => d
+            Option.None => ""
+        }
+    } else { "" }
+    let (glue_keys, written_glue, host_written_glue) = emit_receipt_publish_built_glue(
+        receipts, objs_dir, host_pub_dir, move built, move presealed_glue, move verified_glue, workers,
+    )
+    let save_glue_set: Option<PendingGlueSet> = if emit_receipt_all_glue_landed(glue_keys.view_of(), written_glue) {
+        move pending_glue_set
+    } else { .None }
+    let partial = EmitPlan { target: target.clone(), units: move missed_units, hits: hits_count, renders }
+    if emit_trim_before_compile(n_missed, cfg, plain_cc, sanitized) { let _ = std.rt.trim_heap() }
+    let host_publish: HostPublish = if host_pub_dir != "" {
+        let replace: HostReplace = if host_corrupt { .ForceReplace } else { .KeepIdentical }
+        .To { dir: host_pub_dir.clone(), replace }
+    } else {
+        .Disabled
+    }
+    let (partial_out, run) = emit_compile_partitioned(
+        move partial, missed_kinds, cfg, plain_cc, sanitized, scratch, backing_objs, host_publish,
+    )?
+    let plan_units: Vec<EmittedUnit> = move partial_out.units
+    let released_ir = emit_receipt_release_ir(mut plan_units, keep_ir, workers)
+    bd.ir_bytes += released_ir
+    emit_maybe_trim_after_release(n_missed, keep_ir, released_ir)
+    // Each receipt binds the digest the compile computed or one hash of the moved bytes.
+    let specs: Vec<Option<blood.Hash>> = [Option.Some { value: d } for d in missed_digests]
+    let (missed_objs, missed_stubs, host_pending, pub_pgo_notes) = emit_receipt_publish_batch(
+        receipts, scratch, objs_dir, scope,
+        ReceiptPublishPolicy { cc, plain_cc, workers, sanitized, keep_evidence: true, remarks: false },
+        ReceiptPublishBatch {
+            units: plan_units, kinds: missed_kinds, specs, obj_digests: run.obj_digests,
+            backing_paths: run.backing_paths, host_paths: run.host_paths,
+        },
+        ReceiptPublishGlue { built_at, glue_keys, written_glue, host_written_glue },
+        host_pub_dir != "",
+    )?
+    if save_glue_set is .Some(memo) {
+        let _ = obj_receipt_publish_glue_set(receipts, memo.key, memo.buckets.view_of())
+    }
+    let t_fence = std.rt.monotonic_ns()
+    // The publish interval holds writing the IR, the native compile and the object and receipt
+    // writes; the compile itself stays charged to `Clang` / `LibLlvm`.
+    bd.publish_ns += blood.drive_core.profile_since_ns(run.cc_ns, blood.drive_core.profile_since_ns(t_publish, t_fence))
+    let rk = n_missed
+    while rk > 0u64 {
+        rk -= 1u64
+        try { answered[missed_idx[rk]] = Option.Some { value: (missed_stubs.pop()?, missed_objs.pop()?) } } catch { std.NotFound { .. } => fail EmitFault.BodyGap { item: "shards", reason: "missing answered shard receipt" } }
+    }
+    let Option.Some { value: (objects, all_receipts) } = emit_receipt_drain_answered(move answered) else {
+        fail EmitFault.BodyGap { item: "shards", reason: "missing answered shard receipt" }
+    }
+    // Post-compile fence: the lowering corpus was already released before compiling, so a hit or
+    // published object concurrently truncated, replaced or symlinked during compile fails closed
+    // instead of linking against a half-published set.
+    emit_receipt_fence_or_fail(objs_dir, all_receipts, objects, host_fence_dir, seed_fence_dir)?
+    bd.fence_ns += blood.drive_core.profile_since_ns(t_fence, std.rt.monotonic_ns())
+    emit_receipt_touch_host_objs(host_fence_dir, all_receipts, objects, touch_host)
+    if host_pub_dir != "" && host_pending.len() > 0u64 {
+        let t_host = std.rt.monotonic_ns()
+        emit_receipt_publish_host(
+            objs_dir, host_pub_dir, scope, cc_is_pgo_use(cc), move host_pending,
+        )
+        bd.publish_ns += blood.drive_core.profile_since_ns(t_host, std.rt.monotonic_ns())
+    }
+    emit_charge_obj_counts(mut bd, run)
+    DirectEmitResult {
+        plan: EmitPlan { target, renders, units: plan_units, hits: hits_count },
+        objects, hits: hits_count, misses: n_missed, compiled: run.compiled,
+        cc_start_ns: run.cc_start_ns, cc_ns: run.cc_ns, leaves: Option<LeafRecipe>.None, breakdown: bd,
+        pgo: emit_pgo_report_from_notes(move hit_pgo_notes, move pub_pgo_notes),
+    }
+}
+/// The spec digest a cold shard's receipt binds: a glue bucket's key from `glue_specs` (`None` when
+/// the bucket has none), every other shard's own folded digest.
+priv fn emit_receipt_cold_spec(kind: ShardKind, spec_digest: blood.Hash, glue_specs: Map<u8, (blood.Hash, Vec<ParGlueRef>)>) -> Option<blood.Hash> {
+    let ShardKind.GlueShard { bucket } = kind else { return Option.Some { value: spec_digest } }
+    let Option.Some { value: glue } = glue_specs.get_view(bucket) else { return Option.None }
+    Option.Some { value: glue.0 }
+}
+
+/// Key every cold shard's receipt spec from `cold_glue` and drop `cold_glue` plus the temporary
+/// bucket-spec map before returning, so pooled glue does not stay live across glue sealing or
+/// native compilation.
+priv fn emit_receipt_cold_specs(
+    folded: ShardPlan,
+    move cold_glue: DirectColdGlue,
+    emitter: compiler.UnitEmitterId,
+    locate: compiler.LocateMode,
+) -> Vec<Option<blood.Hash>> {
+    // `emit_direct_cold_plan` already pooled every built shard's glue (keyed by `ParGlueRef.def`,
+    // first key per symbol in `built` order), so the buckets are keyed from that one pool.
+    let glue_specs = emit_receipt_glue_specs(folded.shards, cold_glue.refs, cold_glue.pool.defs, cold_glue.pool.types, cold_glue.pool.decls, cold_glue.pool.attrs, folded.target, emitter, locate)
+    [emit_receipt_cold_spec(s.kind, s.spec_digest, glue_specs) for s in folded.shards]
+}
+
+/// Cold half of `emit_closed_shards`: assemble every shard in a private scratch directory (reusing
+/// `inp.host_cache` only when `keep_evidence` is true so oracle/remarks/profile runs stay isolated),
+/// compile it, publish each object into the CAS object directory (allowing Windows receipt fallback
+/// only when `keep_evidence` is true) and only then its receipt.
+priv fn emit_receipt_cold(folded: ShardPlan, mut inp: DirectEmitInput, receipts: ObjectReceipts, scope: blood.Hash, keep_evidence: bool, plain_cc: CcIdentity, sanitized: bool, host_corrupt: bool) -> DirectEmitResult needs { std.os.Libc } fails { EmitFault } {
+    let locate = inp.locate
+    let remarks = inp.remarks
+    // Remarks are clang-only, so the identity switches backend; its flags must switch too, or a
+    // remarks object lands on the clean in-process object's name and replaces it. The same holds
+    // for a profile-located shard. The profile identity keeps those names disjoint from a clean
+    // build's, so neither file is ever replaced by the other.
+    let cc = if remarks || locate is compiler.LocateMode.Profile { emit_cc_profile_identity(inp.cc) } else { inp.cc.clone() }
+    let rt_cc = if remarks || locate is compiler.LocateMode.Profile { emit_cc_profile_identity(plain_cc) } else { plain_cc.clone() }
+    let emitter = inp.table.emitter.clone()
+    let objs_dir = inp.objs_dir.clone()
+    let cc_path = inp.cc_path.clone()
+    let purpose = inp.purpose
+    let pid: i32 = std.os.current_pid().to_i32()
+    let nonce: u64 = std.rt.temp_nonce(pid, "objrcpt")
+    let scratch = "$objs_dir/scratch-${pid.to_i64()}-$nonce"
+    emit_make_dir(scratch)?
+    // A cold build may fail anywhere after this point (a render gap, a compile fault, an
+    // unwritable object directory); the scratch set is always released on the way out.
+    defer { std.os.remove_all(scratch) ?? () }
+    let eff_cold_host = if keep_evidence && !remarks && !cc_is_profile(cc) { emit_receipt_host_cache_real(inp.host_cache, objs_dir) } else { Option<str>.None }
+    let blobs_only = receipts.host_lookup is .BlobsOnly
+    let cold_host_cache: Option<str> = if host_corrupt || blobs_only {
+        .None
+    } else { eff_cold_host.clone() }
+    let cold_host_pub: Option<str> = if inp.host_cache_access is .ReadWrite && !blobs_only {
+        eff_cold_host.clone()
+    } else {
+        .None
+    }
+    let cold_host_fence = eff_cold_host
+    let cold_backing = if keep_evidence && !sanitized { emit_receipt_host_cache(inp.backing_objs, objs_dir) } else { Option<str>.None }
+    let cfg = EmitConfig { purpose, emitter: emitter.clone(), cc: cc.clone(), cc_path, host_cache: cold_host_cache, host_cache_access: inp.host_cache_access, remarks }
+    let keep_ir = inp.keep_ir
+    let t_ir = std.rt.monotonic_ns()
+    // Reuse `inp` in place instead of cloning all function units and the frozen emit table, then
+    // drop remaining `pending`/`const_units`/unit payloads before invoking `compile_objects_backed`.
+    inp.objs_dir = scratch.clone()
+    inp.host_cache = Option<str>.None
+    inp.backing_objs = Option<str>.None
+    let rendered_and_built = emit_direct_cold_plan(folded, mut inp, false)?
+    emit_release_direct_input(mut inp)
+    let t_publish = std.rt.monotonic_ns()
+    let (rendered, built, cold_glue) = rendered_and_built
+    let n_built = built.len()
+    let n = rendered.units.len()
+    // `skip_empty_glue` is false above, so `rendered.units` must stay aligned 1:1 with `folded.shards`.
+    let n_shards = folded.shards.len()
+    if n != n_shards {
+        fail EmitFault.BodyGap { item: "shards", reason: "cold plan rendered $n units for $n_shards shards" }
+    }
+    let kinds: Vec<ShardKind> = [s.kind for s in folded.shards]
+    let workers = inp.workers
+    let cold_memo_ok = keep_evidence && !remarks && !cc_is_profile(cc) && receipts.dir != ""
+        && emit_shards_have_glue(folded.shards)
+        && emit_cold_glue_refs_agree(built.view_of(), cold_glue.refs)
+    let spec_of = emit_receipt_cold_specs(folded, move cold_glue, emitter, locate)
+    let built_at = Map.with_capacity<ShardBucket, u64>(n_built)
+    for i in 0..n_built { built_at.insert(built[i].bucket, i) }
+    // Every distinct glue bundle lands once before any receipt that names it; profile/remarks runs
+    // keep no ordinary evidence, so they write no bundle.
+    let host_pub_dir: str = match std.mem.replace<Option<str>>(mut cold_host_pub, .None) {
+        Option.Some { value: d } => d
+        Option.None => ""
+    }
+    let (glue_keys, written_glue, host_written_glue) = if keep_evidence {
+        emit_receipt_publish_built_glue(
+            receipts, objs_dir, host_pub_dir, move built, .None, Map.new(), workers,
+        )
+    } else {
+        let _dead = move built
+        (
+            Vec.filled<Option<blood.Hash>>(n_built, .None),
+            Set.new<blood.Hash>(),
+            Set.new<blood.Hash>(),
+        )
+    }
+    let cold_glue_set: Option<PendingGlueSet> = if cold_memo_ok {
+        emit_cold_glue_set_pending(
+            folded, spec_of.view_of(), built_at, glue_keys.view_of(), written_glue, emitter, locate,
+        )
+    } else { .None }
+    if emit_trim_before_compile(n, cfg, rt_cc, sanitized) { let _ = std.rt.trim_heap() }
+    let host_publish: HostPublish = if host_pub_dir != "" {
+        let replace: HostReplace = if host_corrupt { .ForceReplace } else { .KeepIdentical }
+        .To { dir: host_pub_dir.clone(), replace }
+    } else {
+        .Disabled
+    }
+    let (rendered_out, run) = emit_compile_partitioned(
+        move rendered, kinds, cfg, rt_cc, sanitized, scratch, cold_backing, host_publish,
+    )?
+    // Linking and receipt publishing read objects, never IR: tally and release IR right after compile.
+    let ir_bytes = emit_receipt_release_ir(mut rendered_out.units, keep_ir, workers)
+    emit_maybe_trim_after_release(n, keep_ir, ir_bytes)
+    let (objects, fence_receipts, host_pending, pub_pgo_notes) = emit_receipt_publish_batch(
+        receipts, scratch, objs_dir, scope,
+        ReceiptPublishPolicy { cc, plain_cc: rt_cc, workers, sanitized, keep_evidence, remarks },
+        ReceiptPublishBatch {
+            units: rendered_out.units, kinds, specs: spec_of, obj_digests: run.obj_digests,
+            backing_paths: run.backing_paths, host_paths: run.host_paths,
+        },
+        ReceiptPublishGlue { built_at, glue_keys, written_glue, host_written_glue },
+        host_pub_dir != "",
+    )?
+    if cold_glue_set is .Some(memo) {
+        let _ = obj_receipt_publish_glue_set(receipts, memo.key, memo.buckets.view_of())
+    }
+    let t_fence = std.rt.monotonic_ns()
+    let publish_ns = blood.drive_core.profile_since_ns(run.cc_ns, blood.drive_core.profile_since_ns(t_publish, t_fence))
+    emit_receipt_fence_or_fail(objs_dir, fence_receipts, objects, cold_host_fence, .None)?
+    let fence_ns = blood.drive_core.profile_since_ns(t_fence, std.rt.monotonic_ns())
+    let publish_ns_total = if host_pub_dir != "" && host_pending.len() > 0u64 {
+        let t_host = std.rt.monotonic_ns()
+        emit_receipt_publish_host(
+            objs_dir, host_pub_dir, scope, cc_is_pgo_use(cc), move host_pending,
+        )
+        publish_ns + blood.drive_core.profile_since_ns(t_host, std.rt.monotonic_ns())
+    } else { publish_ns }
+    let bd = blood.drive_core.EmitProfile {
+        ir_ns: blood.drive_core.profile_since_ns(t_ir, t_publish),
+        publish_ns: publish_ns_total,
+        fence_ns,
+        ir_bytes,
+    }
+    emit_charge_obj_counts(mut bd, run)
+    DirectEmitResult { plan: rendered_out, objects, hits: 0u64, misses: n, compiled: run.compiled, cc_start_ns: run.cc_start_ns, cc_ns: run.cc_ns, leaves: Option<LeafRecipe>.None, breakdown: bd, pgo: emit_pgo_report_from_notes([], move pub_pgo_notes) }
+}

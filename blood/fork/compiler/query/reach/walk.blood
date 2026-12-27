@@ -1,0 +1,950 @@
+namespace blood.query
+
+/// The ordinal ceiling and library boundary belong to the *accepted* seal,
+/// even after a selection wave advances the reader to the candidate pin.
+pub struct ReachSeal {
+    priv pin: CacheStamp
+    priv domains: StageDomains
+    priv ceiling: u32
+    priv prefix: ReachPrefix
+    priv durable: Set<str> = Set.new()
+    priv lifted: bool
+    priv scope: ReachScope
+}
+
+@derive(Copy)
+priv enum ReachScope { Workspace, Default, Bare }
+
+@derive(Copy)
+pub struct ReachPrefix { priv members: u64 = 0, priv intern_len: u32 = 0 }
+
+pub fn ReachPrefix.contains(prefix: ReachPrefix, id: blood_core.DefId) -> bool {
+    id.hi == LIBRARY_WRITER && id.lo != 0 && id.lo <= prefix.members
+}
+
+pub fn ReachSeal.skips_roots(s: ReachSeal) -> bool {
+    s.scope is .Default && s.durable.len() != 0
+}
+
+pub fn ReachSeal.excludes_durable(s: ReachSeal) -> bool { s.lifted || s.skips_roots() }
+
+pub fn ReachSeal.probe(s: ReachSeal, p: blood_core.Product) -> blood_core.Probe {
+    blood_core.Probe { product: p, domain: s.domains.at(p.phase) }
+}
+
+priv fn reach_accepted_pin(owner: blood.store_v2.Session) -> CacheStamp fails { ReachMiss } {
+    let pin = CacheStamp.of(owner)
+    if owner.owner().generation.value == 0 || owner.owner() != pin.fence { fail .Miss }
+    if owner.view().version(pin.fence.head) != .Some(pin.snapshot) { fail .Miss }
+    pin
+}
+
+priv fn reach_check_pin(owner: blood.store_v2.Session, pin: CacheStamp) needs { std.sys.Fs } fails { ReachMiss } {
+    if CacheStamp.of(owner) != pin || !(owner.current_on_disk() ?? false) { fail .Miss }
+}
+
+priv fn reach_check_seeds(seeds: Set<blood_core.DefId>, runtime: Set<blood_core.DefId>) fails { ReachMiss } {
+    for id in seeds.items_view() { if runtime.contains(id) { fail .Miss } }
+}
+
+/// With no shared question, engine_attach requires exact seal coverage. Try
+/// workspace, default, then workspace without a durability tier, in that order.
+priv fn reach_open_workspace_cache(
+    pin: CacheStamp, rq: QueryRequest
+) -> (Cache, ReachScope) needs { std.sys.Fs } fails { ReachMiss } {
+    if rq.mode is .Cold || rq.cache_dir == "" || !rq.ban.permits(rq.ban, rq.domains.check.space) { fail .Miss }
+    let seal = read_seal(rq.cache_dir) ?? fail .Miss
+    if seal.bad != 0 || seal.pending != 0 || seal.pin != pin { fail .Miss }
+    let request = QueryRequest {
+        scope: .Workspace([]), index: .BranchGreen, mode: .Incremental,
+        catalog: .None, checkout: .None, parameters: strip_group_parameters(rq.parameters), ..rq.clone()
+    }
+    for scope in [ReachScope.Workspace, ReachScope.Default, ReachScope.Bare] {
+        match scope {
+            .Workspace => ()
+            .Default => request.scope = .Default(rq.durable.clone())
+            .Bare => { request.scope = .Workspace([]); request.durable = [] }
+        }
+        let cache = engine_attach(pin, request, .Some((seal, .None))) ?? continue
+        cache.read_only = true
+        return (move cache, scope)
+    }
+    fail .Miss
+}
+
+priv fn reach_seal(cache: Cache, scope: ReachScope, rq: QueryRequest) -> ReachSeal fails { ReachMiss } {
+    let prefix = if cache.image is .Some(image) && image.prefix is .Some(p) {
+        ReachPrefix { members: p.members.to_u64(), intern_len: p.intern_len }
+    } else { ReachPrefix {} }
+    let seal = ReachSeal {
+        pin: cache.pin, domains: rq.domains, ceiling: cache.ordinals.prefix,
+        prefix, lifted: cache.library != 0, scope,
+    }
+    if !(scope is .Bare) {
+        for pkg in rq.durable {
+            let raw = rq.parameters.get_view(pkg_meta_key(pkg)) ?? fail .Miss
+            let meta = decode_answer<blood.PkgMeta>(raw.view_of()) ?? fail .Miss
+            if !(meta.trust is .Std) { fail .Miss }
+            let _ = seal.durable.insert(pkg.clone())
+        }
+    }
+    if seal.lifted && seal.durable.len() == 0 { fail .Miss }
+    seal
+}
+
+priv fn reach_seal_digest(cache: Cache) -> blood_core.ContentDigest fails { ReachMiss } {
+    let parent = cache.parent ?? fail .Miss
+    blood_core.digest("b2.query.reach.ws-seal.v1", blood_core.packed(parent))
+}
+
+/// A certified prefix covers every durable entry, and only durable entries.
+priv fn ReachSeal.certifies(s: ReachSeal, entries: [blood_core.DefEntry]) -> bool {
+    if !s.lifted || s.prefix.members == 0 { return false }
+    for e in entries {
+        let durable = s.durable.contains(e.name.pkg)
+        if durable != s.prefix.contains(e.id) || (e.id.hi == LIBRARY_WRITER && !durable) { return false }
+    }
+    true
+}
+
+/// Borrow the catalog in declaration order. One index serves both name and
+/// content lookups, with no copy of the strings in either snapshot.
+pub struct ReachMembers {
+    priv pin: CacheStamp
+    priv rows: [blood_core.DefEntry]
+    priv by_id: Map<blood_core.DefId, u64>
+}
+
+pub fn ReachMembers.index(pin: CacheStamp, rows: [blood_core.DefEntry]) -> ReachMembers {
+    let by_id = Map.with_capacity<blood_core.DefId, u64>(rows.len())
+    for i in 0..rows.len() { by_id.insert(rows[i].id, i) }
+    ReachMembers { pin, rows, by_id }
+}
+
+/// Keep the index across cache reads. The entry itself stays in the catalog.
+@inline
+pub fn ReachMembers.find(m: ReachMembers, id: blood_core.DefId) -> u64 fails { ReachMiss } {
+    m.by_id.get_cloned(id) ?? fail .Miss
+}
+
+pub fn ReachMembers.durable(
+    m: ReachMembers, seal: ReachSeal, id: blood_core.DefId,
+) -> bool fails { ReachMiss } {
+    let row = m.find(id)?
+    seal.durable.contains(m.rows[row].name.pkg)
+}
+
+pub fn ReachMembers.local_row(
+    m: ReachMembers, seal: ReachSeal, id: blood_core.DefId,
+) -> u64 fails { ReachMiss } {
+    let at = m.find(id)?
+    if seal.durable.contains(m.rows[at].name.pkg) { fail .Miss }
+    at
+}
+
+/// A seed can exist on only one side of a rename or deletion.
+pub fn ReachMembers.check_local(
+    m: ReachMembers, seal: ReachSeal, ids: Set<blood_core.DefId>,
+) fails { ReachMiss } {
+    if !seal.excludes_durable() { return }
+    for id in ids.items_view() {
+        let row = m.find(id) ?? continue
+        if seal.durable.contains(m.rows[row].name.pkg) { fail .Miss }
+    }
+}
+
+priv fn reach_snapshot(
+    mut owner: blood.store_v2.Session, seal: ReachSeal, pin: CacheStamp
+) -> blood_core.SnapshotView needs { std.sys.Fs } fails { ReachMiss } {
+    let snap = pin_delta(mut owner, .Some(seal.pin.fence.head)) ?? fail .Miss
+    if snap.fence != pin.fence || !(snap.delta is .Changes { base, .. } && base == seal.pin.fence.head) { fail .Miss }
+    snap
+}
+
+/// The selection and the durable-root proof both need actual dependency
+/// traces. A replayed product alone supplies no planner row.
+priv fn reach_wave(
+    mut cache: Cache, mut owner: blood.store_v2.Session, rq: QueryRequest,
+    index: IndexKind, move roots: Vec<blood_core.Product>, move snap: blood_core.SnapshotView
+) -> Wave needs { std.sys.Fs } fails { ReachMiss } {
+    let request = QueryRequest {
+        scope: .Roots(move roots), index, mode: .Incremental, durable: [], proofs: .None,
+        collect_dependencies: true, copy_answers: false, ..rq.clone()
+    }
+    let wave = run_wave(mut cache, mut owner, QueryStage<WaveRecorder> {}, request, .ReadOnly, move snap) ?? fail .Miss
+    if wave.pending.len() != 0 { fail .Miss }
+    wave
+}
+
+priv fn reach_checks(cache: Cache, start: u64, fallback: u64) -> u64 {
+    if cache.stats.checks >= start { cache.stats.checks - start } else { fallback }
+}
+
+/// Only Check and its mandatory Contract/Expand inputs are eager. A workspace
+/// Access root or a surviving demand-only memo must prove liveness separately.
+@derive(Copy)
+priv enum ReachPhase { Eager, Deferred, Ignored, Unsupported }
+
+@inline
+priv fn reach_phase(phase: blood_core.Phase) -> ReachPhase {
+    match phase {
+        .Check | .Contract | .Expand => .Eager
+        .Access | .Instance | .Bake | .Behavior | .Emit => .Deferred
+        .Link | .Test | .Unit | .CountedUnit => .Ignored
+        .Members | .Verify => .Unsupported
+    }
+}
+
+priv fn reach_ordinal(mut cache: Cache, p: blood_core.Product, ceiling: u32) -> u32 needs { std.sys.Fs } fails { ReachMiss } {
+    let ord = cache.ordinals.find(task_subject(p.subject, p.specialization)) ?? fail .Miss
+    if ord == 0 || ord > ceiling { fail .Miss }
+    ord
+}
+
+@inline
+priv fn reach_task(ord: u32, phase: blood_core.Phase) -> u64 {
+    (ord.to_u64() << 4) | phase_code(phase)
+}
+
+priv fn reach_slot(mut cache: Cache, probe: blood_core.Probe) -> (u64, u64) needs { std.sys.Fs } fails { ReachMiss } {
+    let slot = read_memo_slot(mut cache, probe) ?? fail .Miss
+    slot ?? fail .Miss
+}
+
+@inline
+priv fn reach_complete(memo: Memo) -> bool { memo.reads.len() != 0 && memo.outputs.len() != 0 }
+
+/// Upper bound on non-ring reachability BFS queues (`reach_pure_reads` and
+/// `reach_task_live_from_check`), decoupled from `REPLAY_RING_LIMIT` so
+/// widening cached peer-ring replay does not widen unrelated walks.
+priv const REACH_QUEUE_LIMIT: u64 = 4096
+
+@derive(Copy)
+priv enum ReachRing { Required, IfPresent }
+
+/// A peer requires a complete SCC, including the referenced facet at every
+/// peer site. A group on a sibling phase merely requires checking for a link,
+/// returning an empty slice when unlinked.
+priv fn reach_validate_ring(
+    mut cache: Cache, task: u64, seal: ReachSeal, policy: ReachRing
+) -> Vec<u64> needs { std.sys.Fs } fails { ReachMiss } {
+    let ring: Vec<u64> = []
+    let inside = Map.new<u64, u64>()
+    let cursor = task
+    loop {
+        if inside.contains(cursor) || ring.len() >= REPLAY_RING_LIMIT { fail .Miss }
+        let link = link_of(mut cache, cursor) ?? fail .Miss
+        let .Some(held) = link else {
+            if policy is .IfPresent && ring.len() == 0 { return [] }
+            fail .Miss
+        }
+        inside.insert(cursor, ring.len())
+        ring.push(cursor)
+        cursor = held.next
+        if cursor == task { break }
+    }
+    if ring.len() < 2 { fail .Miss }
+    let slots: Vec<(u64, u64)> = Vec.with_capacity(ring.len())
+    for t in ring {
+        let p = task_product(mut cache, t) ?? fail .Miss
+        let (at, i) = reach_slot(mut cache, seal.probe(p))?
+        let memo = cache.rows[at].memos[i]
+        if memo.peers.len() == 0 || !reach_complete(memo) { fail .Miss }
+        slots.push((at, i))
+    }
+    let checked = Set.new<Peer>()
+    for (at, i) in slots {
+        for peer in cache.rows[at].memos[i].peers {
+            if !checked.insert(peer) { continue }
+            let idx = inside.get_cloned(peer.task.to_u64()) ?? fail .Miss
+            let (row, slot) = slots[idx]
+            if memo_presence(cache.rows[row].memos[slot], peer.facet) is .Absent { fail .Miss }
+        }
+    }
+    ring
+}
+
+/// Validate and emit `task`'s peer ring at most once per walk. Unlinked
+/// `.IfPresent` tasks stay out of `seen_rings` so a later `.Required` check
+/// still misses.
+priv fn reach_collect_ring(
+    mut cache: Cache, task: u64, seal: ReachSeal, policy: ReachRing,
+    mut seen_rings: Set<u64>, mut out: Vec<u64>,
+) needs { std.sys.Fs } fails { ReachMiss } {
+    if seen_rings.contains(task) { return }
+    let ring = reach_validate_ring(mut cache, task, seal, policy)?
+    for t in ring {
+        let _ = seen_rings.insert(t)
+        if t != task { out.push(t) }
+    }
+}
+
+/// Readers can observe either presence. Collect the sites before loading any
+/// reader pages, which may relocate the row we are scanning.
+priv fn reach_sites(cache: Cache, memo: Memo, task: u64, mut sites: Vec<Node>) {
+    for o in memo.outputs {
+        sites.push(.Output { task: task.to_u32(), facet: o.facet, seen: .Present(o.blob.digest) })
+    }
+    if cache.ordinals.missing.get_view(task.to_u32()) is .Some(missing) {
+        for facet in missing.view_of() { sites.push(.Output { task: task.to_u32(), facet, seen: .Absent }) }
+    }
+}
+
+priv fn reach_readers(mut cache: Cache, site: Node, mut out: Vec<u64>) needs { std.sys.Fs } fails { ReachMiss } {
+    let found = readers(mut cache, site) ?? fail .Miss
+    out.append_copy(found)
+}
+
+priv fn reach_drain_tasks(mut src: Vec<u64>, mut dst: Set<u64>) {
+    for t in src { let _ = dst.insert(t) }
+    src.clear()
+}
+
+priv fn reach_collect_ord_sites(
+    mut cache: Cache, ord: u32, seal: ReachSeal,
+    mut out: Vec<u64>, mut rings: Vec<(u64, ReachRing)>,
+) needs { std.sys.Fs } fails { ReachMiss } {
+    if ord == 0 || ord > seal.ceiling { return }
+    let at = ensure_row(mut cache, ord) ?? fail .Miss
+    let sites: Vec<Node> = []
+    let ring_start = rings.len()
+    let grouped = cache.rows[at].groups.len() != 0
+    for m in cache.rows[at].memos {
+        let phase = m.probe.product.phase
+        if reach_phase(phase) is .Ignored || m.probe.domain != seal.domains.at(phase) { continue }
+        let task = reach_task(ord, phase)
+        reach_sites(cache, m, task, mut sites)
+        if m.peers.len() != 0 { rings.push((task, .Required)) }
+        else if grouped { rings.push((task, .IfPresent)) }
+    }
+    for group in cache.rows[at].groups {
+        if task_ordinal(group.task) != ord { fail .Miss }
+        let phase = task_phase(group.task) ?? fail .Miss
+        if reach_phase(phase) is .Ignored { continue }
+        let seen = for i in ring_start..rings.len() {
+            if rings[i].0 == group.task { break true }
+        } else { false }
+        if !seen { rings.push((group.task, .Required)) }
+    }
+    for site in sites { reach_readers(mut cache, site, mut out)? }
+}
+
+priv fn reach_collect_member_sites(
+    mut cache: Cache, seal: ReachSeal, id: blood_core.DefId,
+    mut out: Vec<u64>, mut rings: Vec<(u64, ReachRing)>,
+) needs { std.sys.Fs } fails { ReachMiss } {
+    let ord = cache.ordinals.find(task_subject(.Member(id), .None)) ?? fail .Miss
+    reach_collect_ord_sites(mut cache, ord, seal, mut out, mut rings)?
+    // Each page load may grow the interner.
+    if cache.ordinals.instances.get_cloned(id) is .Some(instances) {
+        for inst in instances {
+            reach_collect_ord_sites(mut cache, inst, seal, mut out, mut rings)?
+        }
+    }
+}
+
+priv fn reach_member_readers(
+    mut cache: Cache, seal: ReachSeal, id: blood_core.DefId,
+    mut seen_rings: Set<u64>, mut out: Vec<u64>,
+) needs { std.sys.Fs } fails { ReachMiss } {
+    let rings: Vec<(u64, ReachRing)> = []
+    reach_collect_member_sites(mut cache, seal, id, mut out, mut rings)?
+    for (task, policy) in rings {
+        reach_collect_ring(mut cache, task, seal, policy, mut seen_rings, mut out)?
+    }
+}
+
+/// Liveness and invalidation follow a single task, never its sibling phases.
+priv fn reach_collect_task_readers(
+    mut cache: Cache, task: u64, seal: ReachSeal,
+    mut seen_rings: Set<u64>, mut out: Vec<u64>,
+) needs { std.sys.Fs } fails { ReachMiss } {
+    let ord = task_ordinal(task)
+    if ord == 0 { fail .Miss }
+    let phase = task_phase(task) ?? fail .Miss
+    let at = ensure_row(mut cache, ord) ?? fail .Miss
+    let sites: Vec<Node> = []
+    let grouped = cache.rows[at].groups.len() != 0
+    let found = false
+    let peers = false
+    for m in cache.rows[at].memos {
+        if m.probe.product.phase != phase || m.probe.domain != seal.domains.at(phase) { continue }
+        reach_sites(cache, m, task, mut sites)
+        found = true
+        if m.peers.len() != 0 { peers = true }
+    }
+    if !found { fail .Miss }
+    for site in sites { reach_readers(mut cache, site, mut out)? }
+    if peers { reach_collect_ring(mut cache, task, seal, .Required, mut seen_rings, mut out)? }
+    else if grouped {
+        reach_collect_ring(mut cache, task, seal, .IfPresent, mut seen_rings, mut out)?
+    }
+}
+
+/// A negative answer is proved only after the entire reverse cone closes.
+/// A broken link or a lifted boundary is a miss, never a negative answer.
+/// Callers pass a `.Deferred` `start` task.
+priv fn reach_task_live_from_check(
+    mut cache: Cache, seal: ReachSeal, members: ReachMembers, start: u64, mut dead: Set<u64>
+) -> bool needs { std.sys.Fs } fails { ReachMiss } {
+    if dead.contains(start) { return false }
+    let queue = Set.new<u64>()
+    let seen_rings = Set.new<u64>()
+    let _ = queue.insert(start)
+    let next: Vec<u64> = []
+    let at: u64 = 0
+    while at < queue.len() {
+        let task = queue.items_view()[at]
+        at += 1
+        let p = task_product(mut cache, task) ?? fail .Miss
+        if p.subject is .Member(id) {
+            let row = members.find(id)?
+            if seal.lifted && seal.durable.contains(members.rows[row].name.pkg) { fail .Miss }
+        }
+        next.clear()
+        reach_collect_task_readers(mut cache, task, seal, mut seen_rings, mut next)?
+        for r in next {
+            if dead.contains(r) || queue.contains(r) { continue }
+            let reader = task_product(mut cache, r) ?? fail .Miss
+            let phase = reach_phase(reader.phase)
+            if phase is .Ignored { continue }
+            if reader.subject is .Member(id) && !members.by_id.contains(id) { fail .Miss }
+            if phase is .Eager { return true }
+            if !(phase is .Deferred) { fail .Miss }
+            if queue.insert(r) && queue.len() > REACH_QUEUE_LIMIT { fail .Miss }
+        }
+    }
+    for t in queue.items_view() { let _ = dead.insert(t) }
+    false
+}
+
+priv fn reach_provider_kind(phase: blood_core.Phase, key: blood_core.OutputKey) -> Option<(blood_core.DefId, CachedReachKind)> {
+    let dep = QuerySession.member_id(key.provider)?
+    if phase is .Check && key.facet is .Effects | .TypedCore { .Some((dep, .Contract)) }
+    else if phase is .Expand | .Behavior { .Some((dep, .Derive)) }
+    else if key.facet is .BakedValue | .EmbeddedBody | .ControlFlowLoan { .Some((dep, .Transitive)) }
+    else { .None }
+}
+
+priv fn reach_output_edges(out: blood_core.Output, mut out_edges: Vec<(blood_core.DefId, CachedReachKind)>) fails { ReachMiss } {
+    let .Ready(raw) = out.answer else { return }
+    if out.facet is .TypedCore {
+        let core = blood_core.unpacked_within<CheckCore>(raw, QUERY_UNPACK_LIMIT) ?? fail .Miss
+        if core.types is .Checked { slot_lineages, .. } {
+            for slot in slot_lineages {
+                if slot is .Some(lin) { out_edges.push((as_id(lin), .Transitive)) }
+            }
+        }
+    } else if out.facet is .Generated {
+        let body = blood_core.unpacked_within<blood_core.DefContent>(raw, QUERY_UNPACK_LIMIT) ?? fail .Miss
+        for dep in body.slots { out_edges.push((dep, .Derive)) }
+    } else if out.facet is .Calls {
+        let calls = blood_core.unpacked_within<Vec<UnitCall>>(raw, QUERY_UNPACK_LIMIT) ?? fail .Miss
+        for call in calls { out_edges.push((call.key.id, .Transitive)) }
+    }
+}
+
+priv fn reach_output_evidence(rows: [blood_core.Output]) -> Vec<(blood_core.DefId, CachedReachKind)> fails { ReachMiss } {
+    let out: Vec<(blood_core.DefId, CachedReachKind)> = []
+    for row in rows { reach_output_edges(row, mut out)? }
+    out
+}
+
+priv fn reach_providers(
+    phase: blood_core.Phase, peers: [blood_core.OutputKey], reads: [blood_core.Read]
+) -> Vec<(blood_core.DefId, CachedReachKind)> {
+    let out: Vec<(blood_core.DefId, CachedReachKind)> = []
+    for peer in peers {
+        if reach_provider_kind(phase, peer) is .Some(pair) { out.push(pair) }
+    }
+    for read in reads {
+        if read.selector is .Output(key) && reach_provider_kind(phase, key) is .Some(pair) { out.push(pair) }
+    }
+    out
+}
+
+@derive(Copy)
+priv enum ReachProjection { Reader, Project }
+
+/// A project graph needs a complete memo. Reverse readers use only the
+/// observations and facets present at their exact probe.
+priv fn reach_cached_product(
+    mut cache: Cache, seal: ReachSeal, product: blood_core.Product, projection: ReachProjection
+) -> (CachedProductEvidence, DecodedDependencies) needs { std.sys.Fs } fails { ReachMiss } {
+    let saved = read_memo(mut cache, seal.probe(product)) ?? fail .Miss
+    let memo = saved ?? fail .Miss
+    if projection is .Project && !reach_complete(memo) { fail .Miss }
+    let deps = decode_dependencies(mut cache, memo) ?? fail .Miss
+    let evidence: Vec<(blood_core.DefId, CachedReachKind)> = []
+    for o in memo.outputs {
+        if !(o.facet is .TypedCore | .Generated | .Calls) { continue }
+        let out = read_blob_nocache(mut cache, output_key(product, o.facet), o.blob) ?? fail .Miss
+        reach_output_edges(out, mut evidence)?
+    }
+    let providers = reach_providers(product.phase, deps.peers, deps.reads)
+    (CachedProductEvidence { product, evidence, providers }, move deps)
+}
+
+priv enum ReachTask {
+    Ignored
+    Eager { caller: blood_core.DefId, row: CachedProductEvidence }
+    Deferred { caller: blood_core.DefId, row: CachedProductEvidence }
+}
+
+/// Decode a task once across both pins. Keep provider and output edges
+/// separate: a candidate with diagnostics cannot claim a complete trace.
+priv struct ReachTasks {
+    priv inspected: Map<u64, ReachTask> = Map.new()
+    priv dead: Set<u64> = Set.new()
+    /// Validated peer rings indexed once by intra-ring target `DefId` so
+    /// `reach_follow_readers` visits only ring members mentioning `dep`.
+    priv ring_of: Map<u64, u64> = Map.new()
+    priv ring_readers: Vec<Map<blood_core.DefId, Vec<u64>>> = []
+}
+
+priv fn reach_inspect_task(
+    mut cache: Cache, seal: ReachSeal, base: ReachMembers, task: u64
+) -> ReachTask needs { std.sys.Fs } fails { ReachMiss } {
+    let p = task_product(mut cache, task) ?? fail .Miss
+    let phase = reach_phase(p.phase)
+    if phase is .Ignored { return .Ignored }
+    let .Member(caller) = p.subject else { return .Ignored }
+    if !base.by_id.contains(caller) { fail .Miss }
+    let (row, _) = reach_cached_product(mut cache, seal, p, .Reader)?
+    match phase {
+        .Eager => .Eager { caller, row }
+        .Deferred => .Deferred { caller, row }
+        .Ignored | .Unsupported => fail .Miss
+    }
+}
+
+pub struct ReachSlots { priv callers: Map<blood_core.DefId, Vec<blood_core.DefId>> = Map.new() }
+
+pub fn ReachSlots.add(
+    mut slots: ReachSlots, caller: blood_core.DefId, targets: [blood_core.DefId],
+) {
+    for dep in targets {
+        if dep != caller { slots.callers.push_entry<blood_core.DefId, blood_core.DefId>(dep, caller) }
+    }
+}
+
+/// Project ordinary evidence straight into each planner's edge type. Only
+/// the paired walk can also emit candidate changes and prelude shadows.
+priv trait ReachEdge {
+    fn evidence(caller: blood_core.DefId, dependency: blood_core.DefId, kind: CachedReachKind) -> Self from {}
+}
+
+impl ReachEdge for CachedReachEdge {
+    fn evidence(caller: blood_core.DefId, dependency: blood_core.DefId, kind: CachedReachKind) -> Self {
+        CachedReachEdge { caller, dependency, kind }
+    }
+}
+
+impl ReachEdge for CachedDirtyEdge {
+    fn evidence(caller: blood_core.DefId, dependency: blood_core.DefId, kind: CachedReachKind) -> Self {
+        CachedDirtyEdge { caller, dependency, kind: .Evidence(kind) }
+    }
+}
+
+/// `visited` is also the FIFO: Set preserves insertion order. The strongest
+/// eager evidence is local to the current dependency.
+pub struct ReachWalk<E> {
+    priv visited: Set<blood_core.DefId>
+    priv strongest: Map<blood_core.DefId, CachedReachKind> = Map.new()
+    priv edges: Vec<E> = []
+}
+
+@inline
+priv fn ReachWalk.covers<E>(w: ReachWalk<E>, caller: blood_core.DefId, kind: CachedReachKind) -> bool {
+    w.strongest.get_cloned(caller) is .Some(old) && old.cmp(kind) is .Greater | .Equal
+}
+
+@inline
+pub fn ReachWalk.follow<E: ReachEdge>(
+    mut w: ReachWalk<E>, caller: blood_core.DefId, dep: blood_core.DefId, kind: CachedReachKind
+) {
+    w.edges.push(ReachEdge.evidence(caller, dep, kind))
+    if !w.covers(caller, kind) { w.strongest.insert(caller, kind) }
+    let _ = w.visited.insert(caller)
+}
+
+priv enum ReachPass { Clean, Before, After(ReachOverlay) }
+
+priv fn ReachPass.replaced(pass: ReachPass, caller: blood_core.DefId, p: blood_core.Product) -> bool {
+    pass is .After(now) && (now.wave.produced.contains(p) || now.changes.removed.contains(caller))
+}
+
+priv fn ReachPass.includes_providers(pass: ReachPass) -> bool {
+    !(pass is .After(now) && now.wave.coverage is .Gaps)
+}
+
+priv fn reach_follow_slots<E: ReachEdge>(pass: ReachPass, slots: ReachSlots, dep: blood_core.DefId, mut walk: ReachWalk<E>) {
+    if slots.callers.get_view(dep) is .Some(callers) {
+        for caller in callers.view_of() {
+            if pass is .After(now) && (now.changes.removed.contains(caller) || now.changes.modified.contains(caller)) {
+                continue
+            }
+            walk.follow(caller, dep, .Transitive)
+        }
+    }
+    if pass is .After(now) && now.extra.callers.get_view(dep) is .Some(fresh) {
+        for caller in fresh.view_of() { walk.follow(caller, dep, .Transitive) }
+    }
+}
+
+@derive(Copy)
+priv enum ReachProof { Verified, Unverified }
+
+priv fn reach_follow_edges<E: ReachEdge>(
+    edges: [(blood_core.DefId, CachedReachKind)], proof: ReachProof,
+    caller: blood_core.DefId, dep: blood_core.DefId, mut walk: ReachWalk<E>
+) fails { ReachMiss } {
+    for (target, kind) in edges {
+        if target != dep { continue }
+        if proof is .Unverified { fail .Miss }
+        walk.follow(caller, dep, kind)
+    }
+}
+
+priv fn reach_adds_edge<E>(
+    walk: ReachWalk<E>, caller: blood_core.DefId, dep: blood_core.DefId, edges: [(blood_core.DefId, CachedReachKind)]
+) -> bool {
+    for (target, kind) in edges {
+        if target == dep && !walk.covers(caller, kind) { return true }
+    }
+    false
+}
+
+/// Preserve encounter order: the clean graph projects providers first,
+/// while both sides of a dirty selection project outputs first.
+priv fn reach_follow_eager<E: ReachEdge>(
+    tasks: ReachTasks, candidates: [u64], dep: blood_core.DefId, pass: ReachPass, mut walk: ReachWalk<E>
+) fails { ReachMiss } {
+    for task in candidates {
+        let .Some(.Eager { caller, row }) = tasks.inspected.get_view(task) else { continue }
+        if caller == dep || pass.replaced(caller, row.product) { continue }
+        let proof = if pass is .After(now) && now.wave.unverified(row.product) {
+            ReachProof.Unverified
+        } else { ReachProof.Verified }
+        if pass is .Clean { reach_follow_edges(row.providers, proof, caller, dep, mut walk)? }
+        reach_follow_edges(row.evidence, proof, caller, dep, mut walk)?
+        if !(pass is .Clean) && pass.includes_providers() {
+            reach_follow_edges(row.providers, proof, caller, dep, mut walk)?
+        }
+    }
+}
+
+/// A deferred memo can be ignored only if its edges are already covered
+/// by eager readers or the whole task is proved dead from Check roots.
+/// An affected but unverified deferred task (such as a stale `Access` memo
+/// after its `Check` root drops a call) cannot be live in the candidate
+/// `.Selection` wave unless it entered `wave.computed`, was replayed
+/// (checked by `reach_check_replays`), or was reachable from an eager reader
+/// in the accepted base. Keep `LIBRARY_WRITER` unverified tasks fail-closed
+/// because `std_summary` can answer genesis reads outside `wave.computed`.
+priv fn reach_check_deferred<E>(
+    mut cache: Cache, seal: ReachSeal, base: ReachMembers, mut tasks: ReachTasks,
+    candidates: [u64], dep: blood_core.DefId, pass: ReachPass, walk: ReachWalk<E>
+) needs { std.sys.Fs } fails { ReachMiss } {
+    let checked = Set.new<u64>()
+    for task in candidates {
+        let .Some(.Deferred { caller, row }) = tasks.inspected.get_view(task) else { continue }
+        if caller == dep || !checked.insert(task) || pass.replaced(caller, row.product) { continue }
+        if !reach_adds_edge(walk, caller, dep, row.evidence) &&
+            !(pass.includes_providers() && reach_adds_edge(walk, caller, dep, row.providers)) { continue }
+        if pass is .After(now) && (now.wave.computed.contains(row.product) ||
+            (now.wave.unverified(row.product) && caller.hi == LIBRARY_WRITER)) { fail .Miss }
+        if reach_task_live_from_check(mut cache, seal, base, task, mut tasks.dead)? { fail .Miss }
+    }
+}
+
+priv fn reach_index_ring_edges(
+    edges: [(blood_core.DefId, CachedReachKind)], caller: blood_core.DefId, task: u64,
+    ring_defs: Set<blood_core.DefId>, mut seen_deps: Set<blood_core.DefId>,
+    mut by_dep: Map<blood_core.DefId, Vec<u64>>,
+) {
+    for (target, _) in edges {
+        if target != caller && ring_defs.contains(target) && seen_deps.insert(target) {
+            by_dep.push_entry<blood_core.DefId, u64>(target, task)
+        }
+    }
+}
+
+/// Validate, inspect, and index `task`'s peer ring once per `ReachTasks`,
+/// returning its slot in `tasks.ring_readers` (`.None` if unlinked under
+/// `.IfPresent`). Shared across `.Before` and `.After` because both inspect
+/// the immutable accepted-base cache.
+priv fn reach_index_ring(
+    mut cache: Cache, seal: ReachSeal, base: ReachMembers, mut tasks: ReachTasks,
+    task: u64, policy: ReachRing,
+) -> Option<u64> needs { std.sys.Fs } fails { ReachMiss } {
+    if tasks.ring_of.get_cloned(task) is .Some(id) { return .Some(id) }
+    let members = reach_validate_ring(mut cache, task, seal, policy)?
+    if members.len() == 0 { return .None }
+    let ring_defs = Set.with_capacity<blood_core.DefId>(members.len())
+    for t in members {
+        if !tasks.inspected.contains(t) {
+            let row = reach_inspect_task(mut cache, seal, base, t)?
+            tasks.inspected.insert(t, move row)
+        }
+        match tasks.inspected.get_view(t) {
+            .Some(.Eager { caller, .. }) | .Some(.Deferred { caller, .. }) => {
+                let _ = ring_defs.insert(caller)
+            }
+            _ => ()
+        }
+    }
+    let by_dep = Map.with_capacity<blood_core.DefId, Vec<u64>>(ring_defs.len())
+    let seen_deps = Set.new<blood_core.DefId>()
+    for t in members {
+        match tasks.inspected.get_view(t) {
+            .Some(.Eager { caller, row }) | .Some(.Deferred { caller, row }) => {
+                if seen_deps.len() > 64 { seen_deps = Set.new() } else { seen_deps.clear() }
+                reach_index_ring_edges(
+                    row.evidence, caller, t, ring_defs, mut seen_deps, mut by_dep,
+                )
+                reach_index_ring_edges(
+                    row.providers, caller, t, ring_defs, mut seen_deps, mut by_dep,
+                )
+            }
+            _ => ()
+        }
+    }
+    let ring_id = tasks.ring_readers.len()
+    for t in members { tasks.ring_of.insert(t, ring_id) }
+    tasks.ring_readers.push(move by_dep)
+    .Some(ring_id)
+}
+
+priv fn reach_follow_readers<E: ReachEdge>(
+    mut cache: Cache, seal: ReachSeal, base: ReachMembers, mut tasks: ReachTasks,
+    dep: blood_core.DefId, pass: ReachPass, mut walk: ReachWalk<E>
+) needs { std.sys.Fs } fails { ReachMiss } {
+    let candidates: Vec<u64> = []
+    let rings: Vec<(u64, ReachRing)> = []
+    reach_collect_member_sites(mut cache, seal, dep, mut candidates, mut rings)?
+    let emitted = Set.new<u64>()
+    for (task, policy) in rings {
+        let .Some(ring_id) =
+            reach_index_ring(mut cache, seal, base, mut tasks, task, policy)? else { continue }
+        if rings.len() > 1 && !emitted.insert(ring_id) { continue }
+        if tasks.ring_readers[ring_id].get_view(dep) is .Some(hits) {
+            for t in hits.view_of() { candidates.push(t) }
+        }
+    }
+    reach_readers(mut cache, .Input(blood.store_v2.member(dep, .Binding)), mut candidates)?
+    reach_readers(mut cache, .Input(blood.store_v2.member(dep, .Form)), mut candidates)?
+    for task in candidates {
+        if tasks.inspected.contains(task) { continue }
+        let row = reach_inspect_task(mut cache, seal, base, task)?
+        tasks.inspected.insert(task, move row)
+    }
+    reach_follow_eager(tasks, candidates, dep, pass, mut walk)?
+    reach_check_deferred(mut cache, seal, base, mut tasks, candidates, dep, pass, walk)?
+}
+
+priv fn reach_clean(
+    mut owner: blood.store_v2.Session, rq: QueryRequest, entries: [blood_core.DefEntry],
+    seeds: Set<blood_core.DefId>, runtime: Set<blood_core.DefId>
+) -> CachedReachResult needs { std.sys.Fs } fails { ReachMiss } {
+    reach_check_seeds(seeds, runtime)?
+    let pin = reach_accepted_pin(owner)?
+    let (cache, scope) = reach_open_workspace_cache(pin, rq)?
+    defer cache.close()
+    let seal = reach_seal(cache, scope, rq)?
+    let certified = seal.certifies(entries)
+    let members = ReachMembers.index(pin, entries)
+    members.check_local(seal, seeds)?
+    let slots = ReachSlots { callers: Map.with_capacity(entries.len()) }
+    {
+        let local_ids: Vec<blood_core.DefId> = Vec.with_capacity(entries.len())
+        let keys: Vec<blood_core.InputKey> = Vec.with_capacity(entries.len())
+        for e in entries {
+            // The sealed prefix was bound in isolation, with no local slot targets.
+            if seal.lifted && seal.prefix.contains(e.id) && seal.durable.contains(e.name.pkg) { continue }
+            local_ids.push(e.id)
+            keys.push(blood.store_v2.member(e.id, .Form))
+        }
+        reach_admit_form_keys(mut owner, pin.fence, move keys)?
+        let slot_buf: Vec<blood_core.DefId> = []
+        for id in local_ids.view_of() {
+            if !fetch_def_slots_into(mut owner, pin.fence, id, mut slot_buf) { fail .Miss }
+            slots.add(id, slot_buf.view_of())
+        }
+    }
+    let tasks = ReachTasks {}
+    let pass = ReachPass.Clean
+    let walk = ReachWalk<CachedReachEdge> { visited: seeds.clone() }
+    let at: u64 = 0
+    while at < walk.visited.len() {
+        let dep = walk.visited.items_view()[at]
+        at += 1
+        if runtime.contains(dep) { fail .Miss }
+        if seal.excludes_durable() {
+            let row = members.local_row(seal, dep)?
+            if seal.skips_roots() {
+                reach_check_candidate(mut cache, mut owner, seal, members, members.rows[row], certified)?
+            }
+        }
+        walk.strongest.clear()
+        reach_follow_slots(pass, slots, dep, mut walk)
+        reach_follow_readers(mut cache, seal, members, mut tasks, dep, pass, mut walk)?
+    }
+    let checked = if seal.skips_roots() {
+        reach_check_unvisited(mut cache, mut owner, seal, members, rq, move walk.visited)?
+    } else { 0u64 }
+    reach_check_pin(owner, pin)?
+    CachedReachResult { edges: move walk.edges, checked }
+}
+
+/// A project-created specialization of a library member cannot be collapsed
+/// onto the member's id. Its ordinal must itself belong to the prefix.
+priv fn reach_is_prefix_product(
+    mut cache: Cache, prefix: ReachPrefix, product: blood_core.Product
+) -> bool needs { std.sys.Fs } fails { ReachMiss } {
+    if product.subject is .Member(id) && product.specialization is .None && prefix.contains(id) { return true }
+    let ord = cache.ordinals.find(task_subject(product.subject, product.specialization)) ?? fail .Miss
+    let inside = ord != 0 && ord <= prefix.intern_len
+    if !inside && product.subject is .Member(id) && id.hi == LIBRARY_WRITER { fail .Miss }
+    inside
+}
+
+priv struct ReachProjectRow { priv at: u64, priv children: Vec<blood_core.Product> }
+priv struct ReachProject {
+    priv rows: Vec<CachedProductEvidence> = []
+    priv index: Map<blood_core.Product, ReachProjectRow> = Map.new()
+}
+
+priv fn reach_children(peers: [blood_core.OutputKey], reads: [blood_core.Read], mut queue: Set<blood_core.Product>) {
+    for peer in peers { let _ = queue.insert(peer.provider) }
+    for r in reads {
+        if r.selector is .Output(k) { let _ = queue.insert(k.provider) }
+    }
+}
+
+priv fn reach_project_before(
+    mut cache: Cache, mut base: blood.store_v2.Session, seal: ReachSeal, entries: [blood_core.DefEntry]
+) -> ReachProject needs { std.sys.Fs } fails { ReachMiss } {
+    let before = ReachProject {}
+    let queue = Set.new<blood_core.Product>()
+    for e in entries {
+        if e.id.hi != LIBRARY_WRITER { let _ = queue.insert(member_product(e.id, .Check)) }
+    }
+    let at: u64 = 0
+    while at < queue.len() {
+        let p = queue.items_view()[at]
+        at += 1
+        if reach_is_prefix_product(mut cache, seal.prefix, p)? { continue }
+        let (row, deps) = reach_cached_product(mut cache, seal, p, .Project)?
+        let children = Set.new<blood_core.Product>()
+        reach_children(deps.peers, deps.reads, mut children)
+        for k in deps.inputs {
+            if !(k.kind is .Candidates) { continue }
+            let cell = fetch_input(mut base, seal.pin.fence, k) ?? fail .Miss
+            row.candidates.push((k, cell.bytes is .None))
+        }
+        for child in children.items_view() { let _ = queue.insert(child) }
+        before.index.insert(p, ReachProjectRow { at: before.rows.len(), children: children.items() })
+        before.rows.push(move row)
+    }
+    before
+}
+
+@derive(Copy)
+priv enum ReachCoverage { Complete, Gaps }
+
+/// Only fresh products carry planner rows. Keep the original set of
+/// computed products for replay validation, then narrow the trace in place.
+priv fn reach_trace(
+    mut wave: Wave, mut owner: blood.store_v2.Session, computed: [blood_core.Product], coverage: ReachCoverage
+) -> Option<PlannerTrace> needs { std.sys.Fs } fails { ReachMiss } {
+    for p in computed {
+        if !wave.produced.contains(p) { let _ = wave.computed.remove(p) }
+    }
+    if coverage is .Gaps { .None } else {
+        let trace = take_dependencies(mut wave, mut owner) ?? fail .Miss
+        .Some(move trace)
+    }
+}
+
+priv fn reach_project_fresh(
+    p: blood_core.Product, pin: CacheStamp, seal: ReachSeal, wave: Wave,
+    trace: Option<PlannerTrace>, mut queue: Set<blood_core.Product>
+) -> CachedProductEvidence fails { ReachMiss } {
+    let rows = wave.computed.get_view(p) ?? fail .Miss
+    let row = CachedProductEvidence { product: p, evidence: reach_output_evidence(rows.view_of())? }
+    if trace is .Some(complete) {
+        let entry = complete.dependencies(pin, seal.probe(p)) ?? fail .Miss
+        reach_children(entry.peers, entry.key.reads, mut queue)
+        row.providers = reach_providers(p.phase, entry.peers, entry.key.reads)
+        for r in entry.key.reads {
+            if r.selector is .Input(k) && k.kind is .Candidates { row.candidates.push((k, r.seen is .Absent)) }
+        }
+    }
+    row
+}
+
+priv fn reach_project_after(
+    mut cache: Cache, mut owner: blood.store_v2.Session, seal: ReachSeal, pin: CacheStamp,
+    before: ReachProject, mut wave: Wave
+) -> Vec<CachedProductEvidence> needs { std.sys.Fs } fails { ReachMiss } {
+    let queue = Set.with_capacity<blood_core.Product>(wave.computed.len())
+    for p in wave.computed.keys_view() {
+        let inside = reach_is_prefix_product(mut cache, seal.prefix, p)?
+        if wave.produced.contains(p) {
+            if inside { fail .Miss }
+        } else if !inside && !before.index.contains(p) { fail .Miss }
+        let _ = queue.insert(p)
+    }
+    let coverage = if wave.issues.len() == 0 { ReachCoverage.Complete } else { ReachCoverage.Gaps }
+    let trace = reach_trace(mut wave, mut owner, queue.items_view(), coverage)?
+    let rows: Vec<CachedProductEvidence> = []
+    let at: u64 = 0
+    while at < queue.len() {
+        let p = queue.items_view()[at]
+        at += 1
+        let inside = reach_is_prefix_product(mut cache, seal.prefix, p)?
+        if wave.produced.contains(p) {
+            if inside { fail .Miss }
+            rows.push(reach_project_fresh(p, pin, seal, wave, trace, mut queue)?)
+            continue
+        }
+        if inside { continue }
+        let .Some(saved) = before.index.get_view(p) else { fail .Miss }
+        let .Some(row) = before.rows.get_view(saved.at) else { fail .Miss }
+        if trace is .Some { rows.push(row.to_owned()) }
+        else { rows.push(CachedProductEvidence { product: p, evidence: row.evidence.clone() }) }
+        for child in saved.children { let _ = queue.insert(child) }
+    }
+    rows
+}
+
+priv fn reach_project_delta(
+    mut base: blood.store_v2.Session, mut owner: blood.store_v2.Session, rq: QueryRequest,
+    base_entries: [blood_core.DefEntry], now_entries: [blood_core.DefEntry],
+    seeds: Set<blood_core.DefId>, runtime: Set<blood_core.DefId>
+) -> CachedReachDelta needs { std.sys.Fs } fails { ReachMiss } {
+    if rq.mode is .Cold || rq.cache_dir == "" || rq.upstream is .None { fail .Miss }
+    for id in runtime.items_view() { if id.hi != LIBRARY_WRITER { fail .Miss } }
+    for id in seeds.items_view() { if runtime.contains(id) || id.hi == LIBRARY_WRITER { fail .Miss } }
+    let accepted = reach_accepted_pin(base)?
+    if owner.owner() != accepted.fence { fail .Miss }
+    let (cache, scope) = reach_open_workspace_cache(accepted, rq)?
+    defer cache.close()
+    let seal = reach_seal(cache, scope, rq)?
+    if !seal.certifies(base_entries) || !seal.certifies(now_entries) { fail .Miss }
+    let pin = CacheStamp.of(owner)
+    let snapshot = reach_snapshot(mut owner, seal, pin)?
+    if (library_changed(mut cache, mut owner, rq, snapshot) ?? true) { fail .Miss }
+    let before = reach_project_before(mut cache, mut base, seal, base_entries)?
+    let roots = [member_product(e.id, .Check) for e in now_entries if e.id.hi != LIBRARY_WRITER]
+    cache.pin = pin
+    let start = cache.stats.checks
+    let wave = reach_wave(mut cache, mut owner, rq, .Selection, move roots, move snapshot)?
+    if wave.gap is .Some || CacheStamp.of(owner) != pin { fail .Miss }
+    let now = reach_project_after(mut cache, mut owner, seal, pin, before, mut wave)?
+    reach_check_pin(owner, pin)?
+    if CacheStamp.of(base) != accepted { fail .Miss }
+    let checks = reach_checks(cache, start, wave.produced.len())
+    CachedReachDelta { before: move before.rows, now, issues: move wave.issues, checks }
+}

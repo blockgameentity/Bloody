@@ -1,0 +1,825 @@
+/// A snapshot is a small, immutable list of content addresses, never a
+/// path to a mutable program. Different edits can execute out of order.
+namespace blood.dev_x64;
+
+/// Test dispatch order is not the dense JIT slot order. None means the
+/// selected root is an LLVM companion, even if its callees enter JIT code.
+@derive(bind.Pack)
+pub enum RootPlan { Program(bool), Tests(Vec<Option<u32>>) }
+
+@derive(bind.Pack)
+pub struct Image {
+    root: str
+    provider: blood.Hash
+    bodies: Vec<blood.Hash> = []
+    roots: RootPlan
+}
+
+/// Verify without creating that `path` is a real `0700` directory (not a symlink) owned by the
+/// current effective UID.
+pub fn check_private_dir(path: str) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let dir: std.os.DirFd = blood.dev.open_private_dir(path)?
+    std.os.DirFd.close_quiet(move dir)
+}
+
+pub fn cache_root(cache: str) -> str needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if std.os.target_os() > 1u8 { fail decline("POSIX provider cache required") }
+    // Strip trailing slashes so `lstat` in `ensure_private_dir` never follows a symlink leaf.
+    let leaf = blood.dev.strip_trailing_slashes(cache)
+    provide { std.sys.SystemFs } {
+        let parent: str = std.path.parent(leaf) ?? ""
+        if parent.len > 0u64 {
+            std.sys.Fs.make_dir_all(parent) ?? fail decline("create provider cache")
+        }
+        let _ = blood.dev.ensure_private_dir(leaf)?
+        std.sys.Fs.resolve(leaf) ?? fail decline("resolve provider cache")
+    }
+}
+
+pub const FILE_DOMAIN: str = "blood.x64.file.v1"
+pub const UNIT_DOMAIN: str = "blood.x64.unit.v1"
+pub const UNITS_MANIFEST_DOMAIN: str = "blood.x64.units-manifest.v1"
+const DLOPEN_FD_MAX_TRIES: u64 = 1024u64
+const PROVIDER_MAX_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+const UNITS_MANIFEST_HEADER_BYTES: u64 = 40u64
+const UNITS_MANIFEST_ROW_BYTES: u64 = 96u64
+const UNITS_MANIFEST_MAX_BYTES: u64 = UNITS_MANIFEST_HEADER_BYTES + MAX_SLOTS * UNITS_MANIFEST_ROW_BYTES
+priv const UNIT_DOMAIN_CV: [u32; 8] = std.hash.derive_key_cv_short(UNIT_DOMAIN)
+priv const UNIT_NAME_LEN: u64 = 69u64
+priv const UNIT_READ_BUF_BYTES: u64 = 65536u64
+priv const UNITS_PER_WORKER_MIN: u64 = 64u64
+priv const UNITS_MANIFEST_MAX_WORKERS: u64 = 16u64
+
+priv fn hash_cmp(x: blood.Hash, y: blood.Hash) -> std.Ordering {
+    if blood.hash_before(x, y) { return .Less }
+    if blood.hash_before(y, x) { return .Greater }
+    .Equal
+}
+
+/// A timestamp is settled before the cutoff only when a later rewrite cannot reuse the same
+/// timestamp; a whole-second cutoff must leave a full second of margin.
+priv fn unit_stamp_before(sec: i64, nsec: i64, cut_sec: i64, cut_nsec: i64) -> bool {
+    if nsec < 0i64 || nsec >= 1_000_000_000i64 { return false }
+    if nsec == 0i64 {
+        cut_sec > std.i64.MIN && sec < cut_sec - 1i64
+    } else {
+        sec < cut_sec || (sec == cut_sec && nsec < cut_nsec)
+    }
+}
+
+/// Write the 70-byte NUL-terminated unit name `<64 lower-case hex>.unit` into `buf`.
+priv fn write_unit_hex_name(body: blood.Hash, mut buf: std.bytes.Bytes) {
+    let bytes = blood.hash_to_bytes(body)
+    for i in 0..32u64 {
+        let b = bytes[i].to_u64()
+        buf.set(i * 2u64, std.enc.hex_digit_lower(b >> 4u64))
+        buf.set(i * 2u64 + 1u64, std.enc.hex_digit_lower(b & 15u64))
+    }
+    buf.set(64u64, '.')
+    buf.set(65u64, 'u')
+    buf.set(66u64, 'n')
+    buf.set(67u64, 'i')
+    buf.set(68u64, 't')
+    buf.set(UNIT_NAME_LEN, 0u8)
+}
+
+priv fn is_valid_units_manifest_name(name: str) -> bool {
+    if name.len != 70u64 || !name.ends_with(".units") { return false }
+    let hex = name[0u64..64u64].clone()
+    let digest = blood.Hash.from_hex(hex) ?? return false
+    digest.hex() == hex
+}
+
+priv fn is_private_regular_stat(st: std.sys.CStat, want_uid: u32) -> bool {
+    if std.sys.stat_uid(st) != want_uid { return false }
+    let smode = std.sys.stat_mode(st)
+    (smode & 0xf000u16) == 0x8000u16 && (smode & blood.dev.GROUP_OTHER_WRITE_MASK) == 0u16
+}
+
+priv fn stat_same_meta(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    let am = std.sys.stat_mtime(a)
+    let bm = std.sys.stat_mtime(b)
+    let ac = std.sys.stat_ctime(a)
+    let bc = std.sys.stat_ctime(b)
+    stat_same_inode(a, b)
+        && std.sys.stat_mode(a) == std.sys.stat_mode(b)
+        && std.sys.stat_uid(a) == std.sys.stat_uid(b)
+        && std.sys.stat_size(a) == std.sys.stat_size(b)
+        && am.sec == bm.sec && am.nsec == bm.nsec
+        && ac.sec == bc.sec && ac.nsec == bc.nsec
+}
+
+@cold
+priv fn unit_decline(prefix: str, body: blood.Hash) -> blood.dev.Fallback {
+    decline("$prefix${body.hex()}.unit")
+}
+
+/// Verify one `.unit` file under `dir`: open it without following symlinks, check ownership,
+/// regular-file privacy, and size `1..=max_bytes` (rejecting empty or oversized units),
+/// stream-hash it under `UNIT_DOMAIN` using `hasher` (initialized with `UNIT_DOMAIN_CV`), and
+/// re-check its directory entry metadata with `AT_SYMLINK_NOFOLLOW` while `fd` stays open.
+/// Holding `fd` open pins `(dev, ino)` against reuse, so a matching `(dev, ino)` confirms the
+/// directory entry still refers to `fd`'s inode at the final lookup, and `stat_same_meta` confirms
+/// the observed metadata matches the initial `fstat` (it does not rule out a transient swap and
+/// restore or a modification that leaves metadata unchanged). `name_buf` must already hold the
+/// NUL-terminated hex unit name from `write_unit_hex_name`,
+/// and `rbuf` must hold at least `UNIT_READ_BUF_BYTES` bytes. Returns the verified final `CStat`.
+priv fn verify_unit_at(
+    dir: std.os.BorrowedDirFd,
+    name_buf: std.bytes.Bytes,
+    body: blood.Hash,
+    want_uid: u32,
+    max_bytes: u64,
+    mut rbuf: std.bytes.Bytes,
+    mut hasher: std.hash.Blake3,
+) -> std.sys.CStat needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let (fd, st1) = blood.dev.open_regular_at_bytes(dir, name_buf.view_of()[0u64..UNIT_NAME_LEN], .Some(want_uid))?
+    defer std.os.close_quiet(move fd)
+    let size_i = std.sys.stat_size(st1)
+    if size_i < 0 { fail unit_decline("unit size out of bounds: ", body) }
+    if size_i == 0 { fail unit_decline("unit is empty: ", body) }
+    if size_i.to_u64() > max_bytes { fail unit_decline("unit exceeds maximum size: ", body) }
+    let size = size_i.to_u64()
+    hasher.reset()
+    let raw = fd.borrow().raw_fd()
+    let total: u64 = 0u64
+    loop {
+        let chunk = rbuf.slice_mut(0u64, UNIT_READ_BUF_BYTES)
+        let n = std.sys.read_raw(raw, mut chunk) ?? fail unit_decline("read ", body)
+        if n == 0u64 { break }
+        if n > size || total > size - n { fail unit_decline("unit grew: ", body) }
+        hasher.update(rbuf.view_of()[0u64..n])
+        total += n
+        // A short read reaching `size` already reached EOF on this regular file; any growth past
+        // `size` (including after a spurious short read) fails the post-read stat check below.
+        if total == size && n < UNIT_READ_BUF_BYTES { break }
+    }
+    if total != size { fail unit_decline("unit short: ", body) }
+    if blood.hash_from_bytes(hasher.finish()) != body { fail unit_decline("unit digest mismatch: ", body) }
+    let lst2: std.sys.CStat = std.sys.zero_stat()
+    let lst_ok: bool = try {
+        dir.fstatat_in(name_buf, 0u64, UNIT_NAME_LEN, mut lst2, std.os.AT_SYMLINK_NOFOLLOW)?
+        true
+    } catch { std.os.Errno => false }
+    if !lst_ok || !stat_same_inode(st1, lst2) { fail unit_decline("unit replaced during read: ", body) }
+    if !stat_same_meta(st1, lst2) { fail unit_decline("unit changed during read: ", body) }
+    lst2
+}
+
+/// Append a 96-byte settled-metadata manifest row for `body` from its verified final stat `st`.
+priv fn append_unit_row(body: blood.Hash, st: std.sys.CStat, cut_sec: i64, cut_nsec: i64, mut out: Vec<u8>) {
+    let mt = std.sys.stat_mtime(st)
+    let ct = std.sys.stat_ctime(st)
+    let settled = unit_stamp_before(mt.sec, mt.nsec, cut_sec, cut_nsec)
+        && unit_stamp_before(ct.sec, ct.nsec, cut_sec, cut_nsec)
+    out.push_u64_le(body.a)
+    out.push_u64_le(body.b)
+    out.push_u64_le(body.c)
+    out.push_u64_le(body.d)
+    out.push_u64_le(std.sys.stat_dev(st))
+    out.push_u64_le(std.sys.stat_ino(st))
+    out.push_u64_le(std.sys.stat_size(st).to_u64())
+    out.push_u64_le(mt.sec.to_u64())
+    out.push_u64_le(mt.nsec.to_u64())
+    out.push_u64_le(ct.sec.to_u64())
+    out.push_u64_le(ct.nsec.to_u64())
+    out.push_u32_le(std.sys.stat_mode(st).to_u32())
+    let flag: u8 = if settled { 1u8 } else { 0u8 }
+    out.push(flag)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+}
+
+/// Verify `bodies[lo..hi]` beneath `dir` and append their 96-byte manifest rows in order to `out`.
+priv fn stage_unit_rows_into(
+    dir: std.os.BorrowedDirFd,
+    bodies: [blood.Hash],
+    lo: u64,
+    hi: u64,
+    want_uid: u32,
+    cut_sec: i64,
+    cut_nsec: i64,
+    mut out: Vec<u8>,
+) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let name_buf = std.bytes.Bytes.zeroed(UNIT_NAME_LEN + 1u64)
+    let rbuf = std.bytes.Bytes.zeroed(UNIT_READ_BUF_BYTES)
+    let hasher = std.hash.Blake3.derive_key_from_cv(UNIT_DOMAIN_CV)
+    for i in lo..hi {
+        let body = bodies[i]
+        write_unit_hex_name(body, mut name_buf)
+        let st = verify_unit_at(dir, name_buf, body, want_uid, blood.dev.MAX_PACKET_BYTES, mut rbuf, mut hasher)?
+        append_unit_row(body, st, cut_sec, cut_nsec, mut out)
+    }
+}
+
+priv fn units_manifest_workers(count: u64, pool_width: u64) -> u64 {
+    let by_count = count / UNITS_PER_WORKER_MIN
+    if by_count <= 1u64 || pool_width <= 1u64 { return 1u64 }
+    let capped = if pool_width > UNITS_MANIFEST_MAX_WORKERS { UNITS_MANIFEST_MAX_WORKERS } else { pool_width }
+    if by_count < capped { by_count } else { capped }
+}
+
+/// Publish a sealed companion manifest under `out_domain` listing every unique `.unit` body of
+/// a provider-backed `dev_x64` image, sorted by body hash. Every `.unit` must be
+/// `1..=blood.dev.MAX_PACKET_BYTES` (empty or oversized units are rejected). Pins `root` to the
+/// opened directory inode across lock acquisition and publishes the manifest (requested mode
+/// `0600`, masked by `umask`) through that descriptor via `openat` and `renameat`. Returns
+/// `(name, out_domain digest)`.
+pub fn stage_units_manifest(root: str, bodies: Vec<blood.Hash>, cut_sec: i64, cut_nsec: i64, out_domain: str) -> Option<(str, blood.Hash)> needs { std.os.Libc } {
+    if bodies.len() == 0u64 || bodies.len() > MAX_SLOTS { return .None }
+    let seen = Set.with_capacity<blood.Hash>(bodies.len())
+    let unique: Vec<blood.Hash> = Vec.with_capacity(bodies.len())
+    for body in bodies {
+        if seen.insert(body) { unique.push(body) }
+    }
+    unique.sort_by(|a: blood.Hash, b: blood.Hash| -> std.Ordering { hash_cmp(a, b) })
+    try {
+        let dir: std.os.DirFd = blood.dev.open_private_dir(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let want_uid = blood.dev.checked_worker_uid()?
+        let count = unique.len()
+        let out: Vec<u8> = Vec.with_capacity_u8(UNITS_MANIFEST_HEADER_BYTES + count * UNITS_MANIFEST_ROW_BYTES)
+        let magic = blood.digest(UNITS_MANIFEST_DOMAIN, b"header")
+        out.push_u64_le(magic.a)
+        out.push_u64_le(magic.b)
+        out.push_u64_le(magic.c)
+        out.push_u64_le(magic.d)
+        out.push_u64_le(count)
+        let bdir = dir.borrow_dir()
+        let bodies_view = unique.view_of()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let workers = if units_manifest_workers(count, UNITS_MANIFEST_MAX_WORKERS) <= 1u64 {
+                1u64
+            } else {
+                units_manifest_workers(count, std.tasks.Tasks.width())
+            }
+            if workers <= 1u64 {
+                stage_unit_rows_into(bdir, bodies_view, 0u64, count, want_uid, cut_sec, cut_nsec, mut out)?
+            } else {
+                let base = count / workers
+                let rem = count % workers
+                let chunks = std.tasks.run_workers(workers, { (k: u64) -> Option<Vec<u8>> =>
+                    let lo = k * base + (if k < rem { k } else { rem })
+                    let hi = lo + base + (if k < rem { 1u64 } else { 0u64 })
+                    let chunk: Vec<u8> = Vec.with_capacity_u8((hi - lo) * UNITS_MANIFEST_ROW_BYTES)
+                    let ok: bool = try {
+                        stage_unit_rows_into(bdir, bodies_view, lo, hi, want_uid, cut_sec, cut_nsec, mut chunk)?
+                        true
+                    } catch { blood.dev.Fallback => false }
+                    if ok { .Some(move chunk) } else { .None }
+                })
+                for part in chunks {
+                    let .Some(rows) = part else { return .None }
+                    out.push_bytes(rows.view_of())
+                }
+            }
+        }
+        let manifest_id = blood.digest(UNITS_MANIFEST_DOMAIN, out.view_of())
+        let out_digest = blood.digest(out_domain, out.view_of())
+        let name = "${manifest_id.hex()}.units"
+        if !verify_file_domain_at(dir, root, name.clone(), UNITS_MANIFEST_DOMAIN, manifest_id) {
+            provide { std.sys.SystemFs } {
+                let lock = lock_provider_pinned(root, dir)?
+                defer blood.host.Lock.release(move lock)
+                if !verify_file_domain_at(dir, root, name, UNITS_MANIFEST_DOMAIN, manifest_id) {
+                    blood.host.write_atomic_at(dir, name, out.view_of())
+                        ?? fail decline("write units manifest")
+                }
+            }
+        }
+        .Some((name, out_digest))
+    } catch { blood.dev.Fallback { .. } => .None }
+}
+
+/// Re-verify a sealed `.units` manifest under `out_domain`: exact header/count, sorted unique
+/// body rows, settled-row metadata against the live filesystem, and `UNIT_DOMAIN` re-hashing for
+/// unsettled rows. Rejects rows whose recorded unit size is `0` or exceeds
+/// `blood.dev.MAX_PACKET_BYTES`.
+pub fn verify_units_manifest(root: str, name: str, out_domain: str, want_out_digest: blood.Hash) -> bool needs { std.os.Libc } {
+    if !is_valid_units_manifest_name(name) { return false }
+    try {
+        let dir: std.os.DirFd = blood.dev.open_private_dir(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let want_uid = blood.dev.checked_worker_uid()?
+        let fd: std.os.Fd = blood.dev.open_regular_at(dir, name.clone(), true)?
+        defer std.os.close_quiet(move fd)
+        let st = fd.fstat() ?? return false
+        if !is_private_regular_stat(st, want_uid) { return false }
+        let size_i = std.sys.stat_size(st)
+        if size_i < 0 { return false }
+        let size = size_i.to_u64()
+        if size < UNITS_MANIFEST_HEADER_BYTES || size > UNITS_MANIFEST_MAX_BYTES { return false }
+        let raw = std.bytes.Bytes.zeroed(size)
+        let raw_fd = fd.borrow().raw_fd()
+        let total: u64 = 0u64
+        while total < size {
+            let chunk = raw.slice_mut(total, size)
+            let n = std.sys.read_raw(raw_fd, mut chunk) ?? return false
+            if n == 0u64 { return false }
+            total += n
+        }
+        let extra = std.bytes.Bytes.zeroed(1u64)
+        let n_extra = std.sys.read_raw(raw_fd, mut extra.slice_mut(0u64, 1u64)) ?? return false
+        if n_extra != 0u64 { return false }
+        let st_after = fd.fstat() ?? return false
+        if !stat_same_meta(st, st_after) { return false }
+        let path_buf = std.bytes.Bytes.zeroed(71u64)
+        for i in 0..70u64 { path_buf.set(i, name.byte(i)) }
+        let lst_after: std.sys.CStat = std.sys.zero_stat()
+        let lst_ok: bool = try {
+            dir.fstatat_in(path_buf, 0u64, 70u64, mut lst_after, std.os.AT_SYMLINK_NOFOLLOW)?
+            true
+        } catch { std.os.Errno { .. } => false }
+        if !lst_ok || !stat_same_meta(st, lst_after) { return false }
+        let bytes = raw.view_of()
+        if blood.digest(out_domain, bytes) != want_out_digest { return false }
+        if blood.digest(UNITS_MANIFEST_DOMAIN, bytes).hex() != name[0u64..64u64] { return false }
+        let magic = blood.digest(UNITS_MANIFEST_DOMAIN, b"header")
+        let magic_bytes = blood.hash_to_bytes(magic)
+        for i in 0..32u64 {
+            if bytes[i] != magic_bytes[i] { return false }
+        }
+        let count = std.bytes.load_u64_le(bytes, 32u64)
+        if count < 1u64 || count > MAX_SLOTS { return false }
+        if size != UNITS_MANIFEST_HEADER_BYTES + count * UNITS_MANIFEST_ROW_BYTES { return false }
+        let name_buf = std.bytes.Bytes.zeroed(UNIT_NAME_LEN + 1u64)
+        let rbuf = std.bytes.Bytes.new()
+        let hasher = std.hash.Blake3.derive_key_from_cv(UNIT_DOMAIN_CV)
+        let bdir = dir.borrow_dir()
+        let prev = blood.zero_hash()
+        let have_prev: bool = false
+        for i in 0u64..count {
+            let off = UNITS_MANIFEST_HEADER_BYTES + i * UNITS_MANIFEST_ROW_BYTES
+            let body = blood.Hash {
+                a: std.bytes.load_u64_le(bytes, off),
+                b: std.bytes.load_u64_le(bytes, off + 8u64),
+                c: std.bytes.load_u64_le(bytes, off + 16u64),
+                d: std.bytes.load_u64_le(bytes, off + 24u64),
+            }
+            if have_prev && !blood.hash_before(prev, body) { return false }
+            prev = body
+            have_prev = true
+            let dev = std.bytes.load_u64_le(bytes, off + 32u64)
+            let ino = std.bytes.load_u64_le(bytes, off + 40u64)
+            let usize = std.bytes.load_u64_le(bytes, off + 48u64)
+            if usize == 0u64 || usize > blood.dev.MAX_PACKET_BYTES { return false }
+            let m_sec = std.bytes.load_u64_le(bytes, off + 56u64).to_i64()
+            let m_nsec = std.bytes.load_u64_le(bytes, off + 64u64).to_i64()
+            let c_sec = std.bytes.load_u64_le(bytes, off + 72u64).to_i64()
+            let c_nsec = std.bytes.load_u64_le(bytes, off + 80u64).to_i64()
+            let mode = std.bytes.load_u32_le(bytes, off + 88u64)
+            let flags = bytes[off + 92u64]
+            if bytes[off + 93u64] != 0u8 || bytes[off + 94u64] != 0u8 || bytes[off + 95u64] != 0u8 { return false }
+            if flags != 0u8 && flags != 1u8 { return false }
+            write_unit_hex_name(body, mut name_buf)
+            let ust: std.sys.CStat = std.sys.zero_stat()
+            let fstat_ok: bool = try {
+                dir.fstatat_in(name_buf, 0u64, UNIT_NAME_LEN, mut ust, std.os.AT_SYMLINK_NOFOLLOW)?
+                true
+            } catch { std.os.Errno { .. } => false }
+            if !fstat_ok { return false }
+            if !is_private_regular_stat(ust, want_uid) { return false }
+            if flags == 1u8 {
+                let smode = std.sys.stat_mode(ust)
+                let usize_i = std.sys.stat_size(ust)
+                if usize_i < 0i64 || usize_i.to_u64() != usize { return false }
+                if smode.to_u32() != mode { return false }
+                if std.sys.stat_dev(ust) != dev || std.sys.stat_ino(ust) != ino { return false }
+                let mt = std.sys.stat_mtime(ust)
+                let ct = std.sys.stat_ctime(ust)
+                if mt.sec != m_sec || mt.nsec != m_nsec || ct.sec != c_sec || ct.nsec != c_nsec { return false }
+            } else {
+                if rbuf.len() == 0u64 { rbuf = std.bytes.Bytes.zeroed(UNIT_READ_BUF_BYTES) }
+                let ok: bool = try {
+                    let _ = verify_unit_at(bdir, name_buf, body, want_uid, blood.dev.MAX_PACKET_BYTES, mut rbuf, mut hasher)?
+                    true
+                } catch { blood.dev.Fallback => false }
+                if !ok { return false }
+            }
+        }
+        true
+    } catch { blood.dev.Fallback { .. } => false }
+}
+
+/// Only files for this edit. The publication point (a launcher or an RPC)
+/// comes after the complete snapshot has been accepted by the supervisor.
+/// Existing verified `.unit` files are never renamed over, preserving `(ino, ctime)`. Pins
+/// `image.root` to the opened directory inode across lock acquisition and writes new units
+/// (requested mode `0600`, masked by `umask`) through that descriptor via `openat` and
+/// `renameat`. Units that are empty or larger than `blood.dev.MAX_PACKET_BYTES` are rejected
+/// before any write.
+pub fn stage(mut image: Image, units: Vec<blood.dev.DevUnit>) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    stage_with_limit(mut image, units, blood.dev.MAX_PACKET_BYTES)?
+}
+
+priv fn stage_with_limit(mut image: Image, units: Vec<blood.dev.DevUnit>, max_unit_bytes: u64) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let dir: std.os.DirFd = blood.dev.open_private_dir(image.root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let pending: Vec<(u64, str, blood.Hash, Vec<u8>)> = []
+    let next_len = image.bodies.len()
+    let planned: Vec<(u64, blood.Hash)> = Vec.with_capacity(units.len())
+    for u in units {
+        let slot = u.entry.slot.to_u64()
+        if slot > next_len || slot >= MAX_SLOTS { fail decline("noncontiguous edit") }
+        let raw = blood.dev.encode(u)
+        if raw.len() == 0u64 { fail decline("unit $slot is empty") }
+        if raw.len() > max_unit_bytes { fail decline("unit $slot exceeds maximum size") }
+        let id = blood.digest(UNIT_DOMAIN, raw.view_of())
+        let name = "${id.hex()}.unit"
+        if !verify_file_domain_at(dir, image.root, name.clone(), UNIT_DOMAIN, id) {
+            pending.push((slot, name, id, raw))
+        }
+        planned.push((slot, id))
+        if slot == next_len { next_len += 1u64 }
+    }
+    if pending.len() > 0u64 {
+        provide { std.sys.SystemFs } {
+            let lock = lock_provider_pinned(image.root, dir)?
+            defer blood.host.Lock.release(move lock)
+            for item in pending {
+                let (slot, name, id, raw) = item
+                if verify_file_domain_at(dir, image.root, name, UNIT_DOMAIN, id) { continue }
+                blood.host.write_atomic_at(dir, name, raw.view_of())
+                    ?? fail decline("write unit $slot")
+            }
+        }
+    }
+    for pair in planned {
+        let (slot, id) = pair
+        if slot == image.bodies.len() { image.bodies.push(id) } else { image.bodies[slot] = id }
+    }
+}
+
+/// Encode and atomically publish `image`'s launcher at `path`, returning its BLAKE3 digest under
+/// `domain` computed directly from the emitted bytes before rename (no pathname TOCTOU).
+pub fn publish_launcher_digest(path: str, image: Image, domain: str) -> blood.Hash needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if !std.os.linux() { fail decline("Linux launcher") }
+    let exe = host_exe()?
+    let header = "#!$exe $RUN_FLAG\n"
+    if header.len >= 256 || exe.contains(" ") || exe.contains("\t") || exe.contains("\n") { fail decline("unsupported interpreter path") }
+    let raw = blood.dev.encode(image)
+    let id = blood.digest("blood.x64.snapshot.v2", raw.view_of())
+    let bytes = std.bytes.of_str(header)
+    bytes.reserve_u8(32u64 + raw.len())
+    bytes.push_bytes(blood.hash_to_bytes(id))
+    bytes.push_bytes(raw.view_of())
+    let digest = blood.digest(domain, bytes.view_of())
+    write_executable(path, bytes.view_of())?
+    digest
+}
+
+/// Encode and atomically publish a standalone static ELF64 at `path`, returning `(Ack, digest)`
+/// under `domain` computed directly from the emitted bytes before rename (no pathname TOCTOU).
+pub fn publish_standalone_digest(image: Image, entry_slot: u32, const_ids: Vec<blood.Hash>, path: str, domain: str) -> (Ack, blood.Hash) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if !std.os.linux() { fail decline("standalone x64: requires Linux") }
+    if path == "" { fail decline("standalone x64: empty output path") }
+    let dir: std.os.DirFd = blood.dev.open_private_dir(image.root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let units: Vec<blood.dev.DevUnit> = Vec.with_capacity(image.bodies.len())
+    for i in 0..image.bodies.len() { units.push(read_unit_from_dir(dir, image.bodies[i], i)?) }
+    let consts: Vec<StandaloneConst> = Vec.with_capacity(const_ids.len())
+    for id in const_ids { consts.push(read_const(dir, id)?) }
+    let bytes = standalone_elf_with_consts(units, consts, entry_slot)?
+    let total = bytes.len()
+    let digest = blood.digest(domain, bytes.view_of())
+    write_executable(path, bytes.view_of())?
+    (Ack { pid: 0u32, stats: PatchStats { changed: image.bodies.len(), added: 0u64, overflow: 0u64, bytes: total } }, digest)
+}
+
+/// Open `root/name` as a verified UID-owned regular file (`O_NOFOLLOW | O_NONBLOCK`) inside a
+/// verified `0700` `root`, require its BLAKE3 digest under `want_domain` to equal `want`, and
+/// return its BLAKE3 digest under `out_domain` computed in a single pass on the same descriptor.
+/// Rejects files larger than `PROVIDER_MAX_BYTES` before reading and if they grow during hashing.
+pub fn verified_file_output_digest(root: str, name: str, want_domain: str, want: blood.Hash, out_domain: str) -> Option<blood.Hash> needs { std.os.Libc } {
+    verified_file_output_digest_bounded(root, name, PROVIDER_MAX_BYTES, want_domain, want, out_domain)
+}
+
+priv fn verified_file_output_digest_bounded(root: str, name: str, max_bytes: u64, want_domain: str, want: blood.Hash, out_domain: str) -> Option<blood.Hash> needs { std.os.Libc } {
+    try {
+        let dir: std.os.DirFd = blood.dev.open_private_dir(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let fd: std.os.Fd = blood.dev.open_regular_at(dir, name, true)?
+        defer std.os.close_quiet(move fd)
+        verified_fd_output_digest(fd, "$root/$name", max_bytes, true, want_domain, want, out_domain)?
+    } catch { blood.dev.Fallback { .. } => .None }
+}
+
+/// Stream-hash an opened regular file descriptor under `want_domain` and `out_domain` in one
+/// pass, rejecting files larger than `max_bytes`, empty files when `!allow_empty`, growth past
+/// the initial `fstat` size, short reads, or a `want_domain` digest mismatch.
+priv fn verified_fd_output_digest(
+    fd: std.os.Fd,
+    label: str,
+    max_bytes: u64,
+    allow_empty: bool,
+    want_domain: str,
+    want: blood.Hash,
+    out_domain: str,
+) -> Option<blood.Hash> needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let st = fd.fstat() ?? fail decline("stat $label")
+    let size_i = std.sys.stat_size(st)
+    if size_i < 0 || (!allow_empty && size_i == 0) || size_i.to_u64() > max_bytes { return .None }
+    let size = size_i.to_u64()
+    let h_want = std.hash.Blake3.derive_key(want_domain)
+    let h_out = std.hash.Blake3.derive_key(out_domain)
+    let buf = std.bytes.Bytes.zeroed(65536u64)
+    let raw = fd.borrow().raw_fd()
+    let total: u64 = 0u64
+    loop {
+        let chunk = buf.slice_mut(0u64, 65536u64)
+        let n = std.sys.read_raw(raw, mut chunk) ?? fail decline("read $label")
+        if n == 0u64 { break }
+        if n > size || total > size - n { return .None }
+        let slice = buf.view_of()[0u64..n]
+        h_want.update(slice)
+        h_out.update(slice)
+        total += n
+    }
+    if total != size { return .None }
+    if blood.hash_from_bytes(h_want.finish()) != want { return .None }
+    .Some(blood.hash_from_bytes(h_out.finish()))
+}
+
+struct Worker {
+    arena: Arena
+    entry: u64
+    /// The provider's `@blood_dev_plt` word. Each stubbed inbound edge loads it, so one aligned
+    /// release store moves every direct entry to a new generation at once.
+    table: u64
+    root: str
+    provider: blood.Hash
+    installed: Vec<blood.Hash> = []
+    layer1_handle: u64 = 0u64
+}
+
+fn hash_fd_domain(fd: std.os.Fd, path: str, domain: str) -> blood.Hash needs { std.os.Libc } fails { blood.dev.Fallback } {
+    blood.dev.hash_fd_bounded(fd, path, .Some(domain.clone()), PROVIDER_MAX_BYTES)?
+}
+
+/// Load an already-verified provider descriptor through `/proc/self/fd` on a descriptor number
+/// glibc is not holding in any loaded `link_map` (`l_name` or `l_libname`). Reserving each
+/// candidate slot with the open directory descriptor before probing `RTLD_NOLOAD` skips both
+/// live and `DF_1_NODELETE`-pinned collisions without adding probe names to `l_libname`, while
+/// `dup3` atomically swaps `raw` into the reserved slot so glibc always opens the verified inode.
+priv fn dlopen_verified(dir_raw: i32, raw: i32) -> u64 needs { std.os.Libc, JitSys } fails { blood.dev.Fallback } {
+    if !std.os.linux() { return 0u64 }
+    let cand: i32 = 3i32
+    for _ in 0u64..DLOPEN_FD_MAX_TRIES {
+        let slot: i32 = std.os.Libc.fcntl(dir_raw, F_DUPFD_CLOEXEC, cand) ?? fail decline("reserve provider descriptor")
+        let fd_path = "/proc/self/fd/$slot"
+        let existing = JitSys.dlopen(fd_path, RTLD_NOW | RTLD_NOLOAD)
+        if existing != 0u64 {
+            let _ = JitSys.dlclose(existing)
+            std.sys.close_raw(slot)
+            if slot == 2147483647i32 { break }
+            cand = slot + 1i32
+            continue
+        }
+        let dup_ok = false
+        loop {
+            match (try JitSys.dup3(raw, slot, std.os.O_CLOEXEC)) {
+                .Ok(_) => { dup_ok = true; break }
+                .Err(std.os.Errno { code }) => if code != std.os.EINTR { break }
+            }
+        }
+        if !dup_ok {
+            std.sys.close_raw(slot)
+            fail decline("duplicate provider descriptor")
+        }
+        let handle = JitSys.dlopen(fd_path, RTLD_NOW)
+        std.sys.close_raw(slot)
+        return handle
+    }
+    0u64
+}
+
+priv fn open_and_verify_provider_fd(dir: std.os.DirFd, root: str, provider: blood.Hash) -> (std.os.Fd, Option<Layer1Binding>) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let name = "${provider.hex()}.so"
+    let lib = "$root/$name"
+    let fd: std.os.Fd = blood.dev.open_regular_at(dir, name, true)?
+    errdefer std.os.close_quiet(move fd)
+    let binding: Option<Layer1Binding> = {
+        let so_bytes = read_regular_fd_bounded(fd, lib, PROVIDER_MAX_BYTES)?
+        if blood.digest(FILE_DOMAIN, so_bytes.view_of()) != provider { fail decline("provider content changed") }
+        provider_elf_layer1_binding(so_bytes.view_of())?
+    }
+    (move fd, binding)
+}
+
+priv fn verify_layer1_fd(fd: std.os.Fd, binding: Layer1Binding) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let l1_bytes = read_regular_fd_bounded(fd, "${binding.dir}/${binding.lib_name}", blood.dev.LAYER1_MAX_LIB_BYTES)?
+    if blood.digest(FILE_DOMAIN, l1_bytes.view_of()) != binding.lib_digest {
+        fail decline("layer 1 runtime content changed")
+    }
+    if elf64_layer1_soname(l1_bytes.view_of()) != .Some(binding.lib_name.clone()) {
+        fail decline("layer 1 runtime SONAME mismatch")
+    }
+}
+
+/// Verify the provider `.so` and, when it is a thin shim, its bound Layer 1 runtime digest and
+/// `DT_SONAME` before spawning a new resident worker.
+fn verify_provider_layer1(root: str, provider: blood.Hash) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let dir: std.os.DirFd = blood.dev.open_private_dir(root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let (fd, binding_opt) = open_and_verify_provider_fd(dir, root, provider)?
+    std.os.close_quiet(move fd)
+    let .Some(binding) = binding_opt else { return }
+    let l1_dfd: std.os.DirFd = open_layer1_dir_checked(binding.dir, binding.require_private)?
+    defer std.os.DirFd.close_quiet(move l1_dfd)
+    let l1_fd: std.os.Fd = blood.dev.open_regular_at(l1_dfd, binding.lib_name, binding.require_private)?
+    defer std.os.close_quiet(move l1_fd)
+    verify_layer1_fd(l1_fd, binding)?
+}
+
+/// Open, verify, and preload the pinned Layer 1 `.so` descriptor via `/proc/self/fd` before
+/// `dlopen`ing the thin shim, so the dynamic loader binds `DT_NEEDED` directly to the verified
+/// inode by `DT_SONAME` without re-opening the path or honoring search-path overrides.
+priv fn open_and_dlopen_verified_layer1(binding: Layer1Binding) -> u64 needs { std.os.Libc, JitSys } fails { blood.dev.Fallback } {
+    if !std.os.linux() { fail decline("requires Linux x86-64") }
+    let l1_dfd: std.os.DirFd = open_layer1_dir_checked(binding.dir, binding.require_private)?
+    defer std.os.DirFd.close_quiet(move l1_dfd)
+    let l1_fd: std.os.Fd = blood.dev.open_regular_at(l1_dfd, binding.lib_name, binding.require_private)?
+    defer std.os.close_quiet(move l1_fd)
+    verify_layer1_fd(l1_fd, binding)?
+    let existing = JitSys.dlopen(binding.lib_name, RTLD_NOW | RTLD_NOLOAD)
+    let handle = match (try dlopen_verified(l1_dfd.raw_fd(), l1_fd.borrow().raw_fd())) {
+        .Ok(h) => h
+        .Err(e) => {
+            if existing != 0u64 { let _ = JitSys.dlclose(existing) }
+            fail e
+        }
+    }
+    if handle == 0u64 {
+        if existing != 0u64 { let _ = JitSys.dlclose(existing) }
+        fail decline("load layer 1 runtime ${binding.lib_name}")
+    }
+    if existing != 0u64 {
+        let same = existing == handle
+        let _ = JitSys.dlclose(existing)
+        if !same {
+            let _ = JitSys.dlclose(handle)
+            fail decline("layer 1 SONAME already bound to another library")
+        }
+    } else {
+        let probe = JitSys.dlopen(binding.lib_name, RTLD_NOW | RTLD_NOLOAD)
+        if probe != 0u64 { let _ = JitSys.dlclose(probe) }
+        if probe != handle {
+            let _ = JitSys.dlclose(handle)
+            fail decline("layer 1 SONAME did not bind to verified file")
+        }
+    }
+    handle
+}
+
+fn start(root: str, provider: blood.Hash) -> Worker needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if !std.os.linux() || !supported() { fail decline("requires Linux x86-64") }
+    let lib = "$root/${provider.hex()}.so"
+    let dir: std.os.DirFd = blood.dev.open_private_dir(root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let (fd, binding_opt) = open_and_verify_provider_fd(dir, root, provider)?
+    defer std.os.close_quiet(move fd)
+    let raw = fd.borrow().raw_fd()
+    let dir_raw = dir.raw_fd()
+    provide { JitSys } {
+        let layer1_handle: u64 = match binding_opt {
+            .Some(binding) => open_and_dlopen_verified_layer1(binding)?
+            .None => 0u64
+        }
+        errdefer { if layer1_handle != 0u64 { let _ = JitSys.dlclose(layer1_handle) } }
+        let runtime = dlopen_verified(dir_raw, raw)?
+        if runtime == 0u64 { fail decline("load provider $lib") }
+        let entry = JitSys.symbol(runtime, "blood_dev_entry")
+        let table = JitSys.symbol(runtime, "blood_dev_plt")
+        if entry == 0u64 || table == 0u64 || table % 8u64 != 0u64 {
+            let _ = JitSys.dlclose(runtime)
+            fail decline("incomplete provider")
+        }
+        let arena = try { open_arena(runtime)? } catch { e => { let _ = JitSys.dlclose(runtime); fail e } }
+        std.rt.atomic_store_at<u64>(table, arena.base, .Release)
+        Worker { arena, entry, table, root: root.clone(), provider, layer1_handle }
+    }
+}
+
+fn stop(worker: Worker) {
+    if std.os.linux() {
+        provide { JitSys } {
+            let _ = JitSys.dlclose(worker.arena.runtime)
+            if worker.layer1_handle != 0u64 { let _ = JitSys.dlclose(worker.layer1_handle) }
+        }
+    }
+    close_arena(worker.arena)
+}
+
+priv fn decode_unit_bytes(raw: [u8], id: blood.Hash, i: u64) -> blood.dev.DevUnit fails { blood.dev.Fallback } {
+    if blood.digest(UNIT_DOMAIN, raw) != id { fail decline("invalid unit $i") }
+    let unit = blood.dev.decode<blood.dev.DevUnit>(raw)?
+    if unit.entry.slot.to_u64() != i { fail decline("misplaced unit $i") }
+    unit
+}
+
+/// Read and validate unit body `id` for slot `i` from an already-pinned `0700` `DirFd`.
+/// The file, the digest, and the slot must agree before any byte is installed.
+priv fn read_unit_from_dir(dir: std.os.DirFd, id: blood.Hash, i: u64) -> blood.dev.DevUnit needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let name = "${id.hex()}.unit"
+    let fd: std.os.Fd = blood.dev.open_regular_at(dir, name, true)?
+    defer std.os.close_quiet(move fd)
+    let raw = read_regular_fd_bounded(fd, name, blood.dev.MAX_PACKET_BYTES)?
+    decode_unit_bytes(raw.view_of(), id, i)?
+}
+
+/// Collect an `install_observed` result into `InstallFault` so callers distinguish refillable
+/// cage exhaustion from snapshot refusals by type rather than by error text.
+fn install_checked(mut arena: Arena, units: Vec<blood.dev.DevUnit>, traced: Set<u32>) -> Result<PatchStats, InstallFault> {
+    try { .Ok(install_observed(mut arena, units, traced)?) } catch {
+        CapacityKind.Arena => .Err(.Capacity(.Arena))
+        CapacityKind.Got => .Err(.Capacity(.Got))
+        blood.dev.Fallback { reason } => .Err(.Fallback { reason })
+    }
+}
+
+/// A refillable cage at its limit maps to `Option.None` so `prepare` retries from a fresh cage.
+/// Any other refusal propagates unchanged rather than hiding the offered snapshot's own fault.
+fn retry_install_fault(move fault: InstallFault) -> Option<PatchStats> fails { blood.dev.Fallback } {
+    match move fault {
+        .Capacity(_) => .None
+        .Fallback { reason } => fail blood.dev.Fallback { reason }
+    }
+}
+
+/// A different layout is a whole snapshot, never a delta: relocate all readers against exactly
+/// its entries before switching the provider PLT. A failed build of the new generation closes
+/// the fresh cage and leaves the old mapping and installed digests exactly as they were.
+fn replace_generation(mut worker: Worker, image: Image, traced: Set<u32>) -> PatchStats needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let dir: std.os.DirFd = blood.dev.open_private_dir(image.root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let units: Vec<blood.dev.DevUnit> = Vec.with_capacity(image.bodies.len())
+    for i in 0..image.bodies.len() { units.push(read_unit_from_dir(dir, image.bodies[i], i)?) }
+    let fresh = open_arena(worker.arena.runtime)?
+    let stats = match install_checked(mut fresh, units, traced) {
+        .Ok(stats) => stats
+        .Err(fault) => { close_arena(fresh); fail InstallFault.into_fallback(move fault) }
+    }
+    let old = worker.arena
+    std.rt.atomic_store_at<u64>(worker.table, fresh.base, .Release)
+    close_arena(old)
+    worker.arena = fresh
+    worker.installed = image.bodies.clone()
+    stats
+}
+
+/// No code generation and no fixups for unchanged units, including a
+/// second run of the same snapshot. Decode and check before installation.
+/// An edit that moves a slot's identity or ABI, a snapshot that deletes slots, or an incremental
+/// install the live arena cannot hold replaces the whole generation instead of patching in place.
+/// Both the shrink and the ABI checks bail before decoding a slot twice.
+fn prepare(mut worker: Worker, image: Image) -> PatchStats needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if image.root != worker.root || image.provider != worker.provider { fail decline("provider changed") }
+    if image.bodies.len() == 0 || image.bodies.len() > MAX_SLOTS { fail decline("invalid image extent") }
+    let traced = Set.new<u32>()
+    if image.roots is .Tests(roots) {
+        for root in roots {
+            if root is .Some(slot) {
+                if slot.to_u64() >= image.bodies.len() { fail decline("test root outside image") }
+                let _ = traced.insert(slot)
+            }
+        }
+    }
+    // A snapshot that deletes slots moves every address after the cut, so it is a generation
+    // swap before any unit is decoded.
+    if image.bodies.len() < worker.installed.len() { return replace_generation(mut worker, image, traced)? }
+    let pending: Vec<u64> = Vec.with_capacity(image.bodies.len())
+    for i in 0..image.bodies.len() {
+        let id = image.bodies[i]
+        if i < worker.installed.len() && worker.installed[i] == id
+            && (worker.arena.layout.slots[i].prefix != 0) == traced.contains(i.to_u32()) { continue }
+        pending.push(i)
+    }
+    let units: Vec<blood.dev.DevUnit> = []
+    if pending.len() > 0u64 {
+        // Open the pinned `0700` directory only when at least one body must be decoded.
+        let dir: std.os.DirFd = blood.dev.open_private_dir(image.root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        for i in pending {
+            let id = image.bodies[i]
+            let unit = read_unit_from_dir(dir, id, i)?
+            // An ABI move at one slot relocates the whole generation; stop here so
+            // `replace_generation` decodes the remaining slots exactly once.
+            if i < worker.arena.layout.slots.len() && worker.arena.layout.slots[i].entry != unit.entry {
+                return replace_generation(mut worker, image, traced)?
+            }
+            units.push(unit)
+        }
+    }
+    // `install_observed` publishes nothing until every relocation succeeded, so a refusal here
+    // leaves the live arena untouched and the generation swap below is still safe to try.
+    let installed: Option<PatchStats> = match install_checked(mut worker.arena, units, traced) {
+        .Ok(stats) => .Some(stats)
+        .Err(fault) => retry_install_fault(move fault)?
+    }
+    if installed is .Some(stats) {
+        worker.installed = image.bodies.clone()
+        return stats
+    }
+    replace_generation(mut worker, image, traced)?
+}

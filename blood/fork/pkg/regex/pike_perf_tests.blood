@@ -1,0 +1,631 @@
+/// Focused tests for `CountedRun` single-set sequences, single-byte SIMD scanning,
+/// and linear-time PikeVM / `Matcher` equivalence across `is_match`, `find`, `captures`,
+/// `find_all`, scratch reuse, Unicode/anchors, and compile budgets.
+namespace regex
+
+priv fn pp_rep(unit: str, n: u64) -> str {
+    let out: str = ""
+    for _i in 0..n { out.push(unit) }
+    out
+}
+
+priv fn pp_opt_seq(n: u64) -> str {
+    "${pp_rep("a?", n)}${pp_rep("a", n)}"
+}
+
+priv fn pp_noncap_seq(n: u64) -> str {
+    "(?:a?){${n}}a{${n}}"
+}
+
+priv fn pp_cap_seq(n: u64) -> str {
+    "(a?){${n}}a{${n}}"
+}
+
+priv fn pp_compile_rt(pat: str) -> Matcher fails { Refused } {
+    Matcher.compile(pat, CompileOptions { budget: BudgetMode.Runtime })?
+}
+
+priv fn pp_fmt_spans(xs: buf<Span>) -> str {
+    let out: str = ""
+    for i in 0..xs.len() {
+        if i > 0u64 { out.push(",") }
+        let sp: Span = xs.get(i)
+        out.push("${sp.lo}-${sp.hi}")
+    }
+    out
+}
+
+priv fn pp_replace_byte(s: str, idx: u64, ch: u8) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(s)
+    let raw: [u8] = b.view_of()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(raw[0..idx])
+    out.push_byte(ch)
+    if idx + 1u64 < raw.len { out.push_bytes(raw[(idx + 1u64)..raw.len]) }
+    out
+}
+
+test "pike_perf: a?^n a^n and (a?){n}a{n} match and non-match semantics" {
+    let ns: Vec<u64> = [1, 5, 8, 15, 16, 25, 30, 64, 70]
+    for n in ns {
+        let exact: str = pp_rep("a", n)
+        let short_b: str = "${pp_rep("a", n - 1u64)}b"
+        let dbl: str = pp_rep("a", n * 2u64)
+        let over: str = pp_rep("a", n * 2u64 + 1u64)
+        let embed: str = "xx${exact}yy${dbl}zz"
+        let pats: Vec<str> = [pp_opt_seq(n), pp_noncap_seq(n), pp_cap_seq(n)]
+        for pat in pats {
+            let m: Matcher = pp_compile_rt(pat)?
+            assert m.matches(exact)
+            assert m.matches(dbl)
+            assert !m.matches("")
+            assert !m.matches(short_b)
+            assert !m.matches(over)
+            assert is_match(m, exact)
+            assert !is_match(m, short_b)
+            assert find(m, exact) is .Some(Span { lo: 0, hi }) && hi == n
+            assert find(m, dbl) is .Some(Span { lo: 0, hi }) && hi == n * 2u64
+            assert find(m, over) is .Some(Span { lo: 0, hi }) && hi == n * 2u64
+            assert find(m, short_b) is .None
+            assert find_at(m, exact, 1u64) is .None
+            assert find_at(m, over, 1u64) is .Some(Span { lo: 1, hi }) && hi == n * 2u64 + 1u64
+            assert pp_fmt_spans(find_all(m, embed)) == "2-${2u64 + n},${4u64 + n}-${4u64 + 3u64 * n}"
+
+            let sc: Scratch = m.scratch()
+            let out: buf<Span> = std.buf.new<Span>()
+            m.find_all_bytes_into_scratch(embed, mut sc, mut out)
+            assert pp_fmt_spans(out) == "2-${2u64 + n},${4u64 + n}-${4u64 + 3u64 * n}"
+            assert m.is_match_bytes_at_scratch(exact, 0u64, mut sc)
+            assert !m.is_match_bytes_at_scratch(short_b, 0u64, mut sc)
+            assert m.find_bytes_at_scratch(over, 1u64, mut sc) is .Some(Span { lo: 1, hi }) && hi == n * 2u64 + 1u64
+
+            let vm: Pike = pike_from_parsed(parse_runtime(pat)?)?
+            let w: PikeWork = vm.work()
+            assert find_first_bytes(vm, mut w, exact, 0u64) is .Some(Span { lo: 0, hi }) && hi == n
+            assert find_first_bytes(vm, mut w, short_b, 0u64) is .None
+            assert pp_fmt_spans(find_all_first_bytes(vm, mut w, embed)) == "2-${2u64 + n},${4u64 + n}-${4u64 + 3u64 * n}"
+        }
+    }
+}
+
+test "pike_perf: single-byte CountedRun SIMD boundaries and sparse dual-probe skip" {
+    let widths: Vec<u64> = [1, 2, 7, 8, 15, 16, 17, 25, 31, 32, 33, 48, 63, 64, 65, 100]
+    let pad_l: str = pp_rep("x", 97u64)
+    let pad_r: str = pp_rep("y", 41u64)
+    for n in widths {
+        let pat: str = if n >= 8u64 { pp_opt_seq(n) } else if n == 1u64 { "a+" } else { "a{${n},16}" }
+        let m: Matcher = pp_compile_rt(pat)?
+        assert m.prog.run is .Some(CountedRun { min, single: 97, .. }) && min == n
+        if n == 1u64 {
+            assert m.prog.run is .Some(CountedRun { min, max, single: 97, .. }) && min == 1u64 && max == std.u64.MAX
+        }
+        let run: str = pp_rep("a", n)
+        assert find(m, run) is .Some(Span { lo: 0, hi }) && hi == n
+        // Every single-byte corruption inside `0..n` breaks the match (including near-miss endpoints).
+        let probes: Vec<u64> = [0, n / 2u64, n - 1u64]
+        if n > 1u64 { probes.push(1u64); probes.push(n - 2u64) }
+        if n > 16u64 { probes.push(15u64); probes.push(16u64); probes.push(n - 16u64) }
+        if n > 32u64 { probes.push(31u64); probes.push(32u64); probes.push(n - 32u64) }
+        for idx in probes {
+            let bad: std.bytes.Bytes = pp_replace_byte(run, idx, 'b')
+            assert find_bytes(m, bad.view_of()) is .None
+        }
+        // Embedded after long sparse prefix + near-miss (`a` at both ends, `b` in middle).
+        if n >= 3u64 {
+            let near: std.bytes.Bytes = pp_replace_byte(run, n / 2u64, 'b')
+            let hay: std.bytes.Bytes = std.bytes.Bytes.new()
+            hay.push_str(pad_l)
+            hay.push_bytes(near.view_of())
+            hay.push_str(pp_rep("z", 19u64))
+            hay.push_str(run)
+            hay.push_str(pad_r)
+            let want_lo: u64 = pad_l.len + n + 19u64
+            let want_hi: u64 = want_lo + n
+            assert find_bytes(m, hay.view_of()) is .Some(Span { lo, hi }) && lo == want_lo && hi == want_hi
+        }
+        // Tail boundary just short of `need + 31` after a mismatch.
+        let tail_hay: str = "z${pp_rep("q", 35u64)}${run}w"
+        assert find(m, tail_hay) is .Some(Span { lo: 36, hi }) && hi == 36u64 + n
+    }
+    let mplus: Matcher = pp_compile_rt("a+")?
+    assert mplus.prog.run is .Some(CountedRun { min: 1, max, single: 97, .. }) && max == std.u64.MAX && find(mplus, "aaaa") is .Some(Span { lo: 0, hi: 4 })
+    // Verify capture-free `a?^25 a^25` lowers to `CountedRun` with single-byte tag `'a'`.
+    let m25: Matcher = pp_compile_rt(pp_opt_seq(25u64))?
+    assert m25.prog.run is .Some(CountedRun { min: 25, max: 50, single: 97, .. })
+    // Verify fixed literal `a*16` and raw byte `(?-u)\xff{16}` also match accurately.
+    let m16: Matcher = pp_compile_rt(pp_rep("a", 16u64))?
+    assert find(m16, "${pad_l}${pp_rep("a", 16u64)}${pad_r}") is .Some(Span { lo: 97, hi: 113 })
+    let mff: Matcher = Matcher.compile("\\xff{16}", CompileOptions { unicode: false, budget: BudgetMode.Runtime })?
+    assert mff.prog.run is .Some(CountedRun { single: 255, .. })
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _i in 0..40 { raw.push_byte(0xfe) }
+    for _i in 0..16 { raw.push_byte(0xff) }
+    assert find_bytes(mff, raw.view_of()) is .Some(Span { lo: 40, hi: 56 })
+    // Capture-free non-single set uses `CountedRun` without single-byte tag (`single == 256`).
+    let mab: Matcher = pp_compile_rt("${pp_rep("[ab]?", 16u64)}${pp_rep("[ab]", 16u64)}")?
+    assert mab.prog.run is .Some(CountedRun { min: 16, max: 32, single: 256, .. })
+    assert find(mab, "zz${pp_rep("ab", 10u64)}zz") is .Some(Span { lo: 2, hi: 22 })
+}
+
+test "pike_perf: anchors, captures, empty matches, and epsilon cycles" {
+    // Anchored single-set sequences must keep anchor semantics.
+    let ma: Matcher = pp_compile_rt("^${pp_opt_seq(25u64)}")?
+    assert !ma.matches("baaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert find(ma, "baaaaaaaaaaaaaaaaaaaaaaaaa") is .None
+    assert find(ma, pp_rep("a", 25u64)) is .Some(Span { lo: 0, hi: 25 })
+    let me: Matcher = pp_compile_rt("${pp_opt_seq(25u64)}$$")?
+    assert find(me, "${pp_rep("a", 25u64)}b") is .None
+    assert find(me, "b${pp_rep("a", 25u64)}") is .Some(Span { lo: 1, hi: 26 })
+
+    // Overlapping leftmost-first captures.
+    let ov: Matcher = Matcher.compile("(a|ab)(c|bc)", CompileOptions {})?
+    let ovc: Vec<Captures> = ov.captures_all("abc")
+    assert ovc.len() == 1u64
+    assert ovc[0].group(0) is .Some((0, 3))
+    assert ovc[0].group(1) is .Some((0, 1))
+    assert ovc[0].group(2) is .Some((1, 3))
+
+    let c3: Matcher = Matcher.compile("(a?){3}(a{3})", CompileOptions {})?
+    let c3_4: Vec<Captures> = c3.captures_all("aaaa")
+    assert c3_4[0].group(0) is .Some((0, 4))
+    assert c3_4[0].group(1) is .Some((1, 1))
+    assert c3_4[0].group(2) is .Some((1, 4))
+    let c3_6: Vec<Captures> = c3.captures_all("aaaaaa")
+    assert c3_6[0].group(1) is .Some((2, 3))
+    assert c3_6[0].group(2) is .Some((3, 6))
+
+    let c64: Matcher = pp_compile_rt("((a?){64})(a{64})")?
+    let c64_h: str = "!aa${pp_rep("a", 64u64)}"
+    let c64_m: Vec<Captures> = c64.captures_all(c64_h)
+    assert c64_m[0].group(1) is .Some((1, 3))
+    assert c64_m[0].group(2) is .Some((3, 3))
+    assert c64_m[0].group(3) is .Some((3, 67))
+
+    // Empty matches and adjacent-empty suppression.
+    let m_star: Matcher = Matcher.compile("a*", CompileOptions {})?
+    assert pp_fmt_spans(find_all(m_star, "aba")) == "0-1,2-3"
+    assert pp_fmt_spans(find_all(m_star, "")) == "0-0"
+
+    // Alternation epsilon cycles and neighboring pathological patterns.
+    let cyc1: Matcher = Matcher.compile("(a*)*b", CompileOptions {})?
+    assert find(cyc1, "${pp_rep("a", 25u64)}b") is .Some(Span { lo: 0, hi: 26 })
+    assert find(cyc1, pp_rep("a", 25u64)) is .None
+    let cyc2: Matcher = Matcher.compile("(a|)*", CompileOptions {})?
+    assert find(cyc2, "aa") is .Some(Span { lo: 0, hi: 2 })
+    let cyc3: Matcher = Matcher.compile("(|a)*", CompileOptions {})?
+    assert find(cyc3, "aa") is .Some(Span { lo: 0, hi: 2 })
+    let cyc3_vm: Pike = pike_unicode("(|a)*")?
+    let cyc3_w: PikeWork = cyc3_vm.work()
+    assert find_first_bytes(cyc3_vm, mut cyc3_w, "aa", 0u64) is .Some(Span { lo: 0, hi: 0 })
+    let cyc4: Matcher = Matcher.compile("(a|aa)+b", CompileOptions {})?
+    assert find(cyc4, "${pp_rep("a", 25u64)}b") is .Some(Span { lo: 0, hi: 26 })
+    assert find(cyc4, pp_rep("a", 25u64)) is .None
+    let nfa20: Matcher = pp_compile_rt("(a|b)*a(a|b){20}")?
+    assert find(nfa20, pp_rep("a", 25u64)) is .Some(Span { lo: 0, hi: 25 })
+    assert find(nfa20, "${pp_rep("b", 25u64)}") is .None
+}
+
+test "pike_perf: unicode, multiline, word boundaries, scratch reuse, and budgets" {
+    let ml: Matcher = Matcher.compile("(?m)^a+$$", CompileOptions {})?
+    assert pp_fmt_spans(find_all(ml, "aa\nbb\na\n")) == "0-2,6-7"
+
+    let wb: Matcher = Matcher.compile("\\b${pp_opt_seq(16u64)}\\b", CompileOptions {})?
+    assert find(wb, " ${pp_rep("a", 16u64)} ") is .Some(Span { lo: 1, hi: 17 })
+    assert find(wb, "x${pp_rep("a", 16u64)}x") is .None
+
+    // Unicode case-fold `k` includes U+212A (non-ASCII), so it must keep scalar matching.
+    let mk: Matcher = pp_compile_rt("${pp_rep("(?i)k", 16u64)}")?
+    assert mk.matches("${pp_rep("kK", 7u64)}KK")
+    // Mid-UTF-8-scalar `find_at` skips continuation bytes safely on ASCII single-byte runs.
+    let m16: Matcher = pp_compile_rt(pp_opt_seq(16u64))?
+    let u_hay: str = "é${pp_rep("a", 16u64)}"
+    assert find_at(m16, u_hay, 1u64) is .Some(Span { lo: 2, hi: 18 })
+
+    // Reusable Scratch and PikeWork across alternating matchers (small and large).
+    let sc: Scratch = Scratch.new()
+    let out: buf<Span> = std.buf.new<Span>()
+    let m_pike: Matcher = pp_compile_rt("(a|b)*a(a|b){12}")?
+    for _r in 0..8 {
+        out.clear()
+        m16.find_all_bytes_into_scratch("x${pp_rep("a", 16u64)}y", mut sc, mut out)
+        assert pp_fmt_spans(out) == "1-17"
+        out.clear()
+        m_pike.find_all_bytes_into_scratch(pp_rep("a", 20u64), mut sc, mut out)
+        assert pp_fmt_spans(out) == "0-20"
+        out.clear()
+        ml.find_all_bytes_into_scratch("a\nb\naa", mut sc, mut out)
+        assert pp_fmt_spans(out) == "0-1,4-6"
+    }
+
+    // ConstBounded budget still refuses giant patterns while Runtime accepts them.
+    let huge: str = "${pp_rep("a?", 5000u64)}${pp_rep("a", 5000u64)}"
+    let const_err: bool = try {
+        let _ = Matcher.compile(huge, CompileOptions { budget: BudgetMode.ConstBounded })?
+        false
+    } catch { Refused { .. } => true }
+    assert const_err
+}
+
+test "pike_perf: run_skip_pair boundaries, lanes, byte extremes, captured cutoff, and single_lead" {
+    // Exact `starts` boundaries for `run_skip_pair` (`need = 4`, `d.len = starts + 3`).
+    let s31: buf<u8> = std.buf.filled<u8>(34u64, 'x')
+    assert run_skip_pair('a', s31.slice(0, s31.len()), 0u64, 4u64) == 0u64
+    let s32: buf<u8> = std.buf.filled<u8>(35u64, 'x')
+    assert run_skip_pair('a', s32.slice(0, s32.len()), 0u64, 4u64) == 32u64
+    s32.set(31u64, 'a'); s32.set(34u64, 'a')
+    assert run_skip_pair('a', s32.slice(0, s32.len()), 0u64, 4u64) == 31u64
+    let s127: buf<u8> = std.buf.filled<u8>(130u64, 'x')
+    assert run_skip_pair('a', s127.slice(0, s127.len()), 0u64, 4u64) == 96u64
+    s127.set(126u64, 'a'); s127.set(129u64, 'a')
+    assert run_skip_pair('a', s127.slice(0, s127.len()), 0u64, 4u64) == 96u64
+    let s127b: buf<u8> = std.buf.filled<u8>(130u64, 'x')
+    s127b.set(95u64, 'a'); s127b.set(98u64, 'a')
+    assert run_skip_pair('a', s127b.slice(0, s127b.len()), 0u64, 4u64) == 95u64
+    let s128: buf<u8> = std.buf.filled<u8>(131u64, 'x')
+    assert run_skip_pair('a', s128.slice(0, s128.len()), 0u64, 4u64) == 128u64
+    s128.set(127u64, 'a'); s128.set(130u64, 'a')
+    assert run_skip_pair('a', s128.slice(0, s128.len()), 0u64, 4u64) == 127u64
+
+    // Gate fires on `s1` decoys while `s2` misses across all four SIMD lanes.
+    let decoys: buf<u8> = std.buf.filled<u8>(260u64, 'x')
+    for pos in [5u64, 40u64, 70u64, 110u64] { decoys.set(pos, 'a') }
+    assert run_skip_pair('a', decoys.slice(0, decoys.len()), 0u64, 5u64) == 256u64
+    decoys.set(140u64, 'a'); decoys.set(144u64, 'a')
+    assert run_skip_pair('a', decoys.slice(0, decoys.len()), 0u64, 5u64) == 140u64
+
+    // Exercises `c0..c3` lanes with `s1`-only decoys ahead of the true pair.
+    let positions: Vec<u64> = [0, 17, 31, 32, 45, 63, 64, 81, 95, 96, 113, 127]
+    for pos in positions {
+        let lanes: buf<u8> = std.buf.filled<u8>(163u64, 'x')
+        if pos >= 10u64 { lanes.set(2u64, 'a') }
+        if pos >= 70u64 { lanes.set(38u64, 'a') }
+        lanes.set(pos, 'a')
+        lanes.set(pos + 3u64, 'a')
+        assert run_skip_pair('a', lanes.slice(0, lanes.len()), 0u64, 4u64) == pos
+    }
+    let from7: buf<u8> = std.buf.filled<u8>(163u64, 'x')
+    from7.set(0u64, 'a'); from7.set(3u64, 'a')
+    from7.set(77u64, 'a'); from7.set(80u64, 'a')
+    assert run_skip_pair('a', from7.slice(0, from7.len()), 7u64, 4u64) == 77u64
+
+    // Byte extremes across `run_skip_pair`, `CountedRun` tagging, and `find_bytes`.
+    for (ch, fill, pat) in [(0u8, 1u8, "\\x00{16}"), (127u8, 126u8, "\\x7f{16}"), (128u8, 129u8, "\\x80{16}"), (255u8, 254u8, "\\xff{16}")] {
+        let skip: buf<u8> = std.buf.filled<u8>(163u64, fill)
+        skip.set(100u64, ch); skip.set(103u64, ch)
+        assert run_skip_pair(ch, skip.slice(0, skip.len()), 0u64, 4u64) == 100u64
+        let mx: Matcher = Matcher.compile(pat, CompileOptions { unicode: false, budget: BudgetMode.Runtime })?
+        assert mx.prog.run is .Some(CountedRun { single, .. }) && single == ch.to_u16()
+        let raw: buf<u8> = std.buf.filled<u8>(60u64, fill)
+        for i in 40u64..56u64 { raw.set(i, ch) }
+        assert find_bytes(mx, raw.slice(0, raw.len())) is .Some(Span { lo: 40, hi: 56 })
+    }
+
+    // Captured variable-length sequence lowers to `CountedRun` and keeps exact group spans.
+    let c25: Matcher = pp_compile_rt("(a?){25}(a{25})")?
+    assert c25.prog.run is .Some(CountedRun { min: 25, max: 50, single: 97, .. })
+    let c25_25: Vec<Captures> = c25.captures_all("!${pp_rep("a", 25u64)}!")
+    assert c25_25.len() == 1u64
+    assert c25_25[0].group(1) is .Some((1, 1)) && c25_25[0].group(2) is .Some((1, 26))
+    let c25_49: Vec<Captures> = c25.captures_all("!${pp_rep("a", 49u64)}!")
+    assert c25_49.len() == 1u64
+    assert c25_49[0].group(1) is .Some((25, 25)) && c25_49[0].group(2) is .Some((25, 50))
+    let c25_50: Vec<Captures> = c25.captures_all("!${pp_rep("a", 50u64)}!")
+    assert c25_50.len() == 1u64
+    assert c25_50[0].group(1) is .Some((25, 26)) && c25_50[0].group(2) is .Some((26, 51))
+
+    // Unbounded `max == u64.MAX` with `required >= 8` lowers; `required < 8` stays on the DFA/PikeVM.
+    let mu8: Matcher = pp_compile_rt("a*a{8}")?
+    assert mu8.prog.run is .Some(CountedRun { min: 8, max, single: 97, .. }) && max == std.u64.MAX
+    let mu7: Matcher = pp_compile_rt("a*a{7}")?
+    assert mu7.prog.run is .None
+
+    // Cached `single_lead` avoids rescanning `fwd.direct` on every `find_all`.
+    let opts_u: CompileOptions = CompileOptions { budget: BudgetMode.Runtime }
+    let opts_a: CompileOptions = CompileOptions { unicode: false, budget: BudgetMode.Runtime }
+    let m_tag: Matcher = Matcher.compile("<[^>]{1,20}>", opts_u)?
+    assert m_tag.single_lead is .Exact { byte: 60 }
+    let m_fold: Matcher = Matcher.compile("[aA][^>]{1,20}>", opts_u)?
+    assert (m_fold.lead is .None) && (m_fold.single_lead is .Fold { lower: 97 })
+    let fold_out: buf<Span> = std.buf.new<Span>()
+    m_fold.find_all_bytes_into("x a1> A2> b3>", mut fold_out)
+    assert pp_fmt_spans(fold_out) == "2-5,6-9"
+    let m_fold_skip: Matcher = Matcher.compile("[aA][0-9]+", opts_a)?
+    assert (m_fold_skip.lead is LeadSkip.Fold { full: false, .. }) && (m_fold_skip.single_lead is .None)
+    let m_ab: Matcher = Matcher.compile("[ab][0-9]+", opts_a)?
+    assert m_ab.single_lead is .None
+    let m_hash: Matcher = Matcher.compile("#[0-9a-fA-F]{6}", opts_u)?
+    assert m_hash.single_lead is .Exact { byte: 35 }
+    let m_anch: Matcher = Matcher.compile("^<[a-z]+>", opts_u)?
+    assert m_anch.single_lead is .None
+
+    // Dead DFA yields `SingleLead.Empty`; `find_all_lead_byte_into` bails with `d.len + 1`.
+    let dead_fwd: Dfa = match_no_dfa()
+    dead_fwd.direct = std.buf.filled<u16>(512u64, DDEAD_ENTRY)
+    dead_fwd.accepts = std.buf.filled<u64>(2u64, 0u64)
+    let dead_next: buf<u16> = std.buf.filled<u16>(m_tag.next.len(), 0u16)
+    let empty_lead: SingleLead = match_single_lead(
+        m_tag.alphabet, dead_fwd, m_tag.accepts, m_tag.inv, dead_next,
+        m_tag.stride, m_tag.word_start, m_tag.has_uni_nwb,
+    )
+    assert empty_lead is .Empty
+    m_tag.single_lead = SingleLead.Empty
+    let abc: [u8] = b"abc"
+    let empty_out: buf<Span> = std.buf.new<Span>()
+    assert find_all_lead_byte_into(m_tag, abc, mut empty_out) == 4u64
+    assert empty_out.len() == 0u64
+}
+
+priv fn pp_assert_onepass_parity(pat: str, hay: str) fails { Refused } {
+    let p: Pike = pike_unicode(pat)?
+    let nslots: u64 = (p.prog.captures + 1u64) * 2u64
+    let w: PikeWork = p.work()
+    let want: bool = pike_exec(p.prog, p.alphabet, mut w, hay, 0u64, nslots, .None, true, false)
+    let slots: [u64; 16] = [PIKE_UNSET; 16]
+    if pike_try_onepass_slots(p.prog, p.alphabet, hay, 0u64, nslots, mut slots) {
+        assert want
+        for s in 0u64..nslots { assert slots[s] == w.best_slots.get(s) }
+    }
+    if p.prog.anchored {
+        let w2: PikeWork = pike_work_empty()
+        let got: Option<Captures> = captures(p, mut w2, hay)
+        if want {
+            let .Some(c) = got else {
+                assert false
+                return
+            }
+            for s in 0u64..nslots { assert cap_slot(c, s) == w.best_slots.get(s) }
+            assert find_first_bytes(p, mut w2, hay, 0u64) is .Some(Span { lo, hi })
+                && lo == w.best_slots.get(0) && hi == w.best_slots.get(1)
+        } else {
+            assert got is .None
+            assert find_first_bytes(p, mut w2, hay, 0u64) is .None
+        }
+    }
+}
+
+test "pike_perf: SaveNode compaction, raw-byte captures, and 200-group alternation" {
+    let pa: Pike = pike_unicode("(a)*")?
+    assert pa.prog.run is .None
+    let wa: PikeWork = pa.work()
+    let a10k: str = pp_rep("a", 10000u64)
+    assert pike_exec(pa.prog, pa.alphabet, mut wa, a10k, 0u64, 4u64, .None, false, false)
+    assert wa.scratch.len() >= 4u64
+    assert wa.best_slots.get(0) == 0u64 && wa.best_slots.get(1) == 10000u64
+    assert wa.best_slots.get(2) == 9999u64 && wa.best_slots.get(3) == 10000u64
+    // Warm reuse across compaction (and a subsequent smaller search) performs zero heap allocations.
+    let a5k_warm: str = pp_rep("a", 5000u64)
+    let alloc0: u64 = std.perf.heap_allocs()
+    let c_warm: Option<Captures> = captures(pa, mut wa, a10k)
+    let c_small: Option<Captures> = captures(pa, mut wa, a5k_warm)
+    assert std.perf.heap_allocs() == alloc0
+    assert c_warm is .Some(cw) && cw.group(1) is .Some((9999, 10000))
+    assert c_small is .Some(cs0) && cs0.group(1) is .Some((4999, 5000))
+
+    // Shared prefix stays shared during compaction (never expands past `n` or below `save_limit`).
+    let sp_pat: str = "^${pp_rep("()", 200u64)}a*(a)[ab]{300}"
+    let psp: Pike = pike_from_parsed(parse_runtime(sp_pat)?)?
+    let wsp: PikeWork = psp.work()
+    let sp_hay: str = "${a5k_warm}${pp_rep("b", 300u64)}"
+    assert pike_exec(psp.prog, psp.alphabet, mut wsp, sp_hay, 0u64, (psp.prog.captures + 1u64) * 2u64, .None, false, false)
+    assert wsp.gc_mark.len() >= PIKE_SAVE_INIT_LIMIT
+    assert wsp.saves.len() < PIKE_SAVE_INIT_LIMIT && wsp.save_limit == PIKE_SAVE_INIT_LIMIT
+    let csp: Captures = pike_pack_captures(psp.prog, wsp, (psp.prog.captures + 1u64) * 2u64)
+    assert csp.group(0) is .Some((0, 5300)) && csp.group(1) is .Some((0, 0))
+    assert csp.group(200) is .Some((0, 0)) && csp.group(201) is .Some((4999, 5000))
+
+    // `save_limit` reserves two byte-step closures below `PIKE_CAP_NONE`, stays monotonic, and is `> kept`.
+    let cmax: u64 = PIKE_CAP_NONE.to_u64()
+    for nops in [0u64, 65541u64, PIKE_RUNTIME_MAX_OPS] {
+        let smax: u64 = cmax - 2u64 * (nops + 1u64)
+        assert pike_step_save_reserve(nops) == 2u64 * (nops + 1u64)
+        let pts: [u64; 9] = [0u64, 2048u64, 2049u64, smax / 4u64, smax / 4u64 + 1u64, smax - 1u64, smax, cmax - 1u64, cmax]
+        let prev_lim: u64 = 0u64
+        for k in pts {
+            let lim: u64 = pike_next_save_limit(k, nops)
+            assert lim > k && lim >= prev_lim
+            if k < smax { assert lim <= smax }
+            prev_lim = lim
+        }
+        assert pike_next_save_limit(0u64, nops) == PIKE_SAVE_INIT_LIMIT
+        assert pike_next_save_limit(1073741821u64, nops) <= smax
+        assert pike_next_save_limit(cmax, nops) == cmax + 1u64
+    }
+
+    // The `byte_empty_wb` interior probe runs a second closure before `pike_finish_step`:
+    // a nullable byte-empty-boundary pattern can emit more than `nops + 1` saves in one step.
+    let pbed: Pike = pike_from_parsed(parse_runtime("${pp_rep("()", 20u64)}(?:[^a]|(?-u:\\B))")?)?
+    let wbed: PikeWork = pbed.work()
+    let bed_hay: [u8; 3] = ['a', 0xc3, 0xa9]
+    assert pike_exec(pbed.prog, pbed.alphabet, mut wbed, bed_hay, 0u64, (pbed.prog.captures + 1u64) * 2u64, .None, false, false)
+    let bed_nops: u64 = pbed.prog.ops.len()
+    assert wbed.saves.len() > bed_nops + 1u64 && wbed.saves.len() <= 2u64 * (bed_nops + 1u64)
+
+    let pab: Pike = pike_unicode("((a)|(b))*")?
+    let wab: PikeWork = pab.work()
+    let ab10k: str = pp_rep("ab", 5000u64)
+    let .Some(cab) = captures(pab, mut wab, ab10k) else {
+        assert false
+        return
+    }
+    assert cab.group(0) is .Some((0, 10000)) && cab.group(1) is .Some((9999, 10000))
+    assert cab.group(2) is .Some((9998, 9999)) && cab.group(3) is .Some((9999, 10000))
+
+    // Shared prefix `(x)`: early `best_cap` survives >9,000 saves on a failing higher-priority branch,
+    // and is replaced when the higher-priority branch succeeds.
+    let psh: Pike = pike_unicode("^(x)(?:(a)+z|(a)b?)")?
+    let wsh: PikeWork = psh.work()
+    let a5k: str = pp_rep("a", 5000u64)
+    assert pike_exec(psh.prog, psh.alphabet, mut wsh, "x${a5k}y", 0u64, 8u64, .None, false, false)
+    assert wsh.scratch.len() >= 8u64
+    for s in 0u64..8u64 { assert wsh.scratch.get(s) == PIKE_UNSET }
+    let cf: Captures = pike_pack_captures(psh.prog, wsh, 8u64)
+    assert cf.group(0) is .Some((0, 2)) && cf.group(1) is .Some((0, 1))
+    assert cf.group(2) is .None && cf.group(3) is .Some((1, 2))
+    assert pike_exec(psh.prog, psh.alphabet, mut wsh, "x${a5k}z", 0u64, 8u64, .None, false, false)
+    let cs: Captures = pike_pack_captures(psh.prog, wsh, 8u64)
+    assert cs.group(0) is .Some((0, 5002)) && cs.group(1) is .Some((0, 1))
+    assert cs.group(2) is .Some((5000, 5001)) && cs.group(3) is .None
+
+    // Raw-byte mode and >64-class Unicode pattern with captures.
+    let praw: Pike = pike_from_parsed(parse_runtime_bytes("(?-u)(\\w+)\\xff(.)")?)?
+    assert praw.prog.raw_bytes
+    let wraw: PikeWork = praw.work()
+    let .Some(cr) = captures_bytes(praw, mut wraw, b"  hi\xff!z", 0u64) else {
+        assert false
+        return
+    }
+    assert cr.group(0) is .Some((2, 6)) && cr.group(1) is .Some((2, 4)) && cr.group(2) is .Some((5, 6))
+    let seq: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#%-_=:"
+    let pbig: Pike = pike_unicode("(${seq})(é)")?
+    assert pbig.prog.raw_bytes
+    let wbig: PikeWork = pbig.work()
+    let .Some(cb) = captures(pbig, mut wbig, "x${seq}éy") else {
+        assert false
+        return
+    }
+    assert cb.group(1) is .Some((1, 71)) && cb.group(2) is .Some((71, 73))
+
+    // 200-group alternation (nslots = 402).
+    let alt: str = ""
+    for i in 0u64..200u64 {
+        if i > 0u64 { alt.push("|") }
+        alt.push("(k${i}x)")
+    }
+    let p200: Pike = pike_from_parsed(parse_runtime(alt)?)?
+    let w200: PikeWork = pike_work_empty()
+    let .Some(c200) = captures(p200, mut w200, "zz k173x yy") else {
+        assert false
+        return
+    }
+    assert c200.len() == 201u64 && c200.group(0) is .Some((3, 8))
+    assert c200.group(174) is .Some((3, 8)) && c200.group(1) is .None && c200.group(200) is .None
+}
+
+test "pike_perf: speculative onepass parity with pike_exec" {
+    let log_pat: str = "^(\\S+) - - \\[(.*?)\\] \"(.*?)\" (\\d+) (\\d+)$"
+    let log_p: Pike = pike_unicode(log_pat)?
+    let log_slots: [u64; 16] = [PIKE_UNSET; 16]
+    let log_utf8: str = "10.0.0.1 - - [25/Dec/2026:01:02:03] \"GET /café/日本 HTTP/1.1\" 200 1234"
+    assert pike_try_onepass_slots(log_p.prog, log_p.alphabet, log_utf8, 0u64, 12u64, mut log_slots)
+    let log_hays: Vec<str> = [
+        "127.0.0.1 - - [01/Jan/2026] \"GET /index.html\" 200 42",
+        log_utf8,
+        "127.0.0.1 - - [fake] [real] \"GET /a\" 200 9",
+        "127.0.0.1 - - [01/Jan/2026] \"GET /a\" nope 9",
+    ]
+    for h in log_hays { pp_assert_onepass_parity(log_pat, h)? }
+
+    let md_pat: str = "^([^/]+?) - ([^/]+?) \\[([a-z0-9]+)\\]\\.md$"
+    pp_assert_onepass_parity(md_pat, "Weekly summary - Alice Bob [ab12].md")?
+    pp_assert_onepass_parity(md_pat, "a - b - c [x9].md")?
+    pp_assert_onepass_parity(md_pat, "no/slash - b [x9].md")?
+
+    let q_pat: str = "\"(.*?)\" (\\d+)"
+    for h in ["\"hi\" 42", "\"a\" \"b\" 7", "\"x\" nope"] { pp_assert_onepass_parity(q_pat, h)? }
+    for pat in ["(a??)(a)", "(a?)(a)", "(a|ab)", "(ab|a)"] {
+        for h in ["", "a", "aa", "ab"] { pp_assert_onepass_parity(pat, h)? }
+    }
+    for pat in ["(|a)*", "(a*)*", "(?:b*a?|(a*))+", "(a|)*b"] {
+        for h in ["", "a", "aa", "b", "ab"] { pp_assert_onepass_parity(pat, h)? }
+    }
+    for h in ["hello world", "café!", " ! "] { pp_assert_onepass_parity("\\b(\\w+?)\\b", h)? }
+    for h in ["aaab", "aaac", "ab"] { pp_assert_onepass_parity("a+?(?!b)", h)? }
+    let pg: Pike = pike_unicode("^.*needle")?
+    let g_slots: [u64; 16] = [PIKE_UNSET; 16]
+    assert !pike_try_onepass_slots(pg.prog, pg.alphabet, "xxneedle", 0u64, 2u64, mut g_slots)
+    pp_assert_onepass_parity("^.*needle", "xxneedle")?
+}
+
+/// Direct `pike_exec` span (nslots = 2) bypassing onepass, DFA pre-scan, and unanchored windows.
+priv fn pp_exec_span(prog: PikeProg, alpha: Alphabet, d: [u8]) -> Option<Span> {
+    let w: PikeWork = pike_work_for(prog)
+    if !pike_exec(prog, alpha, mut w, d, 0u64, 2u64, .None, false, false) { return .None }
+    .Some(Span { lo: w.best_slots.get(0), hi: w.best_slots.get(1) })
+}
+
+test "pike_perf: anchored dotstar accel miss break and skip gates" {
+    // Anchored ak 2/3 misses stop on the first accel visit instead of stepping the whole haystack.
+    let p2: Pike = pike_unicode("^a.*?Z")?
+    let p3: Pike = pike_unicode("^(?s)a.*?Z")?
+    assert p2.prog.accel_kind == 2u8 && p3.prog.accel_kind == 3u8
+    let big: str = "a${pp_rep("b", 2047u64)}"
+    let w2: PikeWork = p2.work()
+    assert find_first_bytes(p2, mut w2, big, 0u64) is .None && w2.gen < 16u32
+    let w3: PikeWork = p3.work()
+    assert find_first_bytes(p3, mut w3, big, 0u64) is .None && w3.gen < 16u32
+    let nlmiss: str = "a${pp_rep("b", 1024u64)}\nZ"
+    let wn: PikeWork = p2.work()
+    assert find_first_bytes(p2, mut wn, nlmiss, 0u64) is .None && wn.gen < 16u32
+    // nslots = 0 still breaks early on a miss and matches a valid scalar prefix.
+    let w0: PikeWork = p2.work()
+    assert !pike_exec(p2.prog, p2.alphabet, mut w0, big, 0u64, 0u64, .None, false, false) && w0.gen < 16u32
+    assert pike_exec(p2.prog, p2.alphabet, mut w0, b"a\xc3\xa9Z", 0u64, 0u64, .None, false, false)
+    // Drive short inputs straight through pike_exec_kind's ak 2/3 branch (no onepass, DFA, or window).
+    let m_nl: Matcher = Matcher.compile("^a.*?\\n", CompileOptions {})?
+    let m_xny: Matcher = Matcher.compile("^a.*?x\\ny", CompileOptions {})?
+    let m2: Matcher = Matcher.compile("^a.*?Z", CompileOptions {})?
+    let m3: Matcher = Matcher.compile("^(?s)a.*?Z", CompileOptions {})?
+    let m_alt: Matcher = Matcher.compile("a.*?Z|b", CompileOptions {})?
+    assert m_nl.prog.accel_kind == 2u8 && m_xny.prog.accel_kind == 2u8 && m2.prog.accel_kind == 2u8
+    assert m3.prog.accel_kind == 3u8 && m_alt.prog.accel_kind == 2u8 && !m_alt.anchored
+    assert pp_exec_span(m_nl.prog, m_nl.alphabet, b"abc\n") is .Some(Span { lo: 0, hi: 4 })
+    assert pp_exec_span(m_nl.prog, m_nl.alphabet, b"abc") is .None
+    assert pp_exec_span(m_xny.prog, m_xny.alphabet, b"ax\ny") is .Some(Span { lo: 0, hi: 4 })
+    assert pp_exec_span(m_xny.prog, m_xny.alphabet, b"a\nx\ny") is .None
+    assert pp_exec_span(m2.prog, m2.alphabet, b"a\xc3\xa9Z") is .Some(Span { lo: 0, hi: 4 })
+    assert pp_exec_span(m2.prog, m2.alphabet, b"a\xffZ") is .None
+    assert pp_exec_span(m3.prog, m3.alphabet, b"a\n\xc3\xa9Z") is .Some(Span { lo: 0, hi: 5 })
+    assert pp_exec_span(m_alt.prog, m_alt.alphabet, b"axxxb") is .Some(Span { lo: 4, hi: 5 })
+    assert pp_exec_span(m_alt.prog, m_alt.alphabet, b"a\nZb") is .Some(Span { lo: 3, hi: 4 })
+    // Skip gate: ak 2/3 fire only with nslots <= 2 on long haystacks, while ak >= 4 works for any nslots.
+    assert !pike_accel_active(m2.prog, 512u64, 0u64, .LeftmostFirst)
+    assert pike_accel_active(m2.prog, 513u64, 0u64, .LeftmostFirst)
+    assert pike_accel_active(m2.prog, 513u64, 2u64, .LeftmostFirst)
+    assert !pike_accel_active(m2.prog, 513u64, 4u64, .LeftmostFirst)
+    assert !pike_accel_active(m2.prog, 513u64, 0u64, .LeftmostLongest)
+    assert !lazy_skip_anc_dfa(m2, 512u64, 0u64, .LeftmostFirst)
+    assert lazy_skip_anc_dfa(m2, 513u64, 0u64, .LeftmostFirst)
+    let m_long: Matcher = Matcher.compile("^a.*?Z", CompileOptions { longest: true })?
+    assert m_long.longest && m_long.prog.longest && !lazy_skip_anc_dfa(m_long, 513u64, 0u64, .LeftmostFirst)
+    let lh: str = "a${pp_rep("b", 600u64)}ZZ"
+    assert find_bytes(m_long, lh) is .Some(Span { lo: 0, hi: 603 })
+    assert is_match_bytes(m_long, lh) && !is_match_bytes(m_long, "a${pp_rep("b", 600u64)}")
+    let m_cap: Matcher = Matcher.compile("^(a).*?Z", CompileOptions {})?
+    assert m_cap.prog.accel_kind == 2u8 && m_cap.prog.captures == 1u64
+    assert !lazy_skip_anc_dfa(m_cap, 513u64, 4u64, .LeftmostFirst)
+    let cc: Option<Captures> = m_cap.captures("a${pp_rep("b", 600u64)}Z")
+    assert cc is .Some(c) && c.group(0) is .Some((0, 602)) && c.group(1) is .Some((0, 1))
+    assert m_cap.captures("a${pp_rep("b", 600u64)}") is .None
+    let m_ak6: Matcher = Matcher.compile("^a.*?Z[0-9]", CompileOptions {})?
+    assert m_ak6.prog.accel_kind == 6u8 && pike_accel_active(m_ak6.prog, 513u64, 4u64, .LeftmostFirst)
+    assert !pike_accel_active(m_ak6.prog, 513u64, 4u64, .LeftmostLongest)
+    // pike_prev_pair equals (pike_prev_cls, pike_prev_dl), and 'c' and stray 0x80 take distinct classes.
+    let alpha: Alphabet = pike_unicode("c")?.alphabet
+    let alpha_ill: Alphabet = pike_from_parsed(parse_runtime_lossy("c")?)?.alphabet
+    assert !alpha.raw_ill && alpha_ill.raw_ill
+    let ab: [u8] = b"ab"
+    let c3a9: [u8] = b"\xc3\xa9"
+    let abc80: [u8] = b"abc\x80"
+    let (p0c, p0d) = pike_prev_pair(alpha, ab, 0u64)
+    assert p0c == PIKE_CLS_NONE && p0d == PIKE_CLS_NONE
+    let (p1c, p1d) = pike_prev_pair(alpha, ab, 1u64)
+    assert p1c == pike_prev_cls(alpha, ab, 1u64)
+        && p1d == pike_prev_dl(alpha, ab, 1u64) && p1c != PIKE_CLS_NONE
+    for pos in [1u64, 2u64] {
+        let (ac, ad) = pike_prev_pair(alpha, c3a9, pos)
+        assert ac == pike_prev_cls(alpha, c3a9, pos) && ad == pike_prev_dl(alpha, c3a9, pos)
+    }
+    let (mc, md) = pike_prev_pair(alpha, c3a9, 1u64)
+    assert mc == PIKE_CLS_NONE && md == PIKE_CLS_NONE
+    let (mc2, md2) = pike_prev_pair(alpha, c3a9, 2u64)
+    assert mc2 != PIKE_CLS_NONE && md2 == mc2
+    let (imc, imd) = pike_prev_pair(alpha_ill, c3a9, 1u64)
+    assert imc == PIKE_CLS_NONE && imd == PIKE_CLS_NONE
+    let (xc, xd) = pike_prev_pair(alpha, abc80, 4u64)
+    assert xc == PIKE_CLS_NONE && xd == pike_prev_dl(alpha, abc80, 4u64) && xd != PIKE_CLS_NONE
+    let (ic, id) = pike_prev_pair(alpha_ill, abc80, 4u64)
+    assert ic == id && ic == pike_prev_cls(alpha_ill, abc80, 4u64) && ic != PIKE_CLS_NONE
+    let cch: u8 = 'c'
+    assert ic != alpha_ill.ascii[cch.to_u64()].to_u64()
+}

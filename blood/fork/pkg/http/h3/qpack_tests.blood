@@ -1,0 +1,665 @@
+/// RFC 9204 QPACK & RFC 7541 Appendix B Huffman protocol vector and malformed-input tests.
+namespace http.h3
+
+priv fn h3_test_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+}
+
+test "Huffman codec round-trips all 256 byte values and RFC 7541 vectors and rejects EOS/bad padding" {
+    let all = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..256u64 {
+        all.push_byte(i.to_u8())
+    }
+    let enc = std.bytes.Bytes.new()
+    let enc_n = huffman_encode(all.view_of(), mut enc)
+    assert enc_n == huffman_encoded_len(all.view_of())
+    let dec = std.bytes.Bytes.new()
+    let dec_n = huffman_decode(enc.view_of(), mut dec)?
+    assert dec_n == 256u64
+    assert dec.view_of().eq(all.view_of())
+
+    // RFC 7541 C.4.1 "www.example.com" -> f1e3c2e5f23a6ba0ab90f4ff
+    let host_enc = std.bytes.Bytes.new()
+    let _ = huffman_encode(b"www.example.com", mut host_enc)
+    assert host_enc.view_of().eq(b"\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff")
+    let host_dec = std.bytes.Bytes.new()
+    let _ = huffman_decode(host_enc.view_of(), mut host_dec)?
+    assert host_dec.view_of().eq(b"www.example.com")
+
+    // EOS (30 one bits = ff ff ff fc) MUST fail
+    let bad = std.bytes.Bytes.new()
+    assert (try huffman_decode(b"\xff\xff\xff\xff", mut bad)) is .Err(.QpackDecompression { .. })
+
+    // Invalid zero-bit trailing padding (1-byte 0x00 = '0' (5 bits 00000) + 000 padding instead of 111) MUST fail
+    assert (try huffman_decode(b"\x00", mut bad)) is .Err(.QpackDecompression { .. })
+}
+
+test "RFC 9204 Appendix B.1 literal field line with name reference vector" {
+    // RFC 9204 B.1: :path: /index.html -> 00 00 51 0b 2f 69 6e 64 65 78 2e 68 74 6d 6c
+    let dec = QpackDecoder.new(0u64, 0u64, 65_536u64, 128u64)
+    let wire = b"\x00\x00\x51\x0b/index.html"
+    let res = dec.decode_section(wire)?
+    match res {
+        .Decoded { headers, required_insert_count } => {
+            assert required_insert_count == 0u64
+            assert headers.len() == 1u64
+            assert headers[0u64].named(":path")
+            assert headers[0u64].value == "/index.html"
+        }
+        .Blocked { .. } => assert false
+    }
+}
+
+test "RFC 9204 Appendix B.2 dynamic table insertion, blocked stream, and Section Acknowledgement" {
+    // Encoder inserts ":authority: www.example.com" (index 0) and ":path: /sample/path" (index 1)
+    let dec = QpackDecoder.new(4096u64, 16u64, 65_536u64, 128u64)
+
+    // First try decoding section referencing RIC=2 BEFORE encoder stream arrives -> MUST block!
+    // RFC 9204 B.2 header block: RIC=2 (encoded=3), DeltaBase=0 (S=0 -> Base=2),
+    // Indexed dynamic rel 1 (abs 0 -> :authority) = 0x81, Indexed dynamic rel 0 (abs 1 -> :path) = 0x80
+    let section = b"\x03\x00\x81\x80"
+    let blocked = dec.decode_section(section)?
+    assert blocked is .Blocked { required_insert_count: 2u64 }
+
+    // Now feed encoder stream 1 byte at a time to verify incremental reassembly!
+    let enc_stream = std.bytes.Bytes.new()
+    // Set Dynamic Table Capacity = 220 (001xxxxx -> 0x3f 0xbd 0x01)
+    encode_prefix_int(220u64, 5u8, 0x20u8, mut enc_stream)
+    // Insert With Name Ref (static 0 = :authority, "www.example.com")
+    encode_prefix_int(0u64, 6u8, 0xc0u8, mut enc_stream)
+    encode_qpack_string(b"www.example.com", 7u8, 0x00u8, false, mut enc_stream)
+    // Insert With Name Ref (static 1 = :path, "/sample/path")
+    encode_prefix_int(1u64, 6u8, 0xc0u8, mut enc_stream)
+    encode_qpack_string(b"/sample/path", 7u8, 0x00u8, false, mut enc_stream)
+
+    let ev = enc_stream.view_of()
+    let advanced = false
+    for i in 0u64..ev.len() {
+        if dec.feed_encoder_stream(ev[i..i + 1u64])? {
+            advanced = true
+        }
+    }
+    assert advanced && dec.insert_count() == 2u64
+
+    // Retry blocked section -> MUST succeed!
+    let unblocked = dec.decode_section(section)?
+    match unblocked {
+        .Decoded { headers, required_insert_count } => {
+            assert required_insert_count == 2u64
+            assert headers.len() == 2u64
+            assert headers[0u64].named(":authority") && headers[0u64].value == "www.example.com"
+            assert headers[1u64].named(":path") && headers[1u64].value == "/sample/path"
+        }
+        .Blocked { .. } => assert false
+    }
+}
+
+test "QPACK encoder/decoder full dynamic round-trip with post-base refs, sensitive fields, and acks" {
+    let enc = QpackEncoder.with_key(h3_test_key(), 4096u64, 16u64, true)
+    let dec = QpackDecoder.new(4096u64, 16u64, 65_536u64, 128u64)
+    let enc_stream = std.bytes.Bytes.new()
+    let dec_stream = std.bytes.Bytes.new()
+
+    enc.configure(4096u64, 16u64, 4096u64, 16u64, mut enc_stream)?
+
+    let headers: Vec<Header> = [
+        Header.new(":method", "POST"),
+        Header.new(":scheme", "https"),
+        Header.new(":authority", "api.blood-lang.example:8443"),
+        Header.new(":path", "/v1/bench/item"),
+        Header.new("content-type", "application/json"),
+        Header.new("x-custom-trace", "trace-abcdef-0123456789"),
+        Header.sensitive("authorization", "Bearer top-secret-token"),
+    ]
+    let wire1 = std.bytes.Bytes.new()
+    enc.encode_section(0u64, headers, mut wire1, mut enc_stream)?
+
+    let _ = dec.feed_encoder_stream(enc_stream.view_of())?
+    enc_stream.clear()
+    let d1 = dec.decode_section(wire1.view_of())?
+    match d1 {
+        .Decoded { headers: got, required_insert_count } => {
+            assert required_insert_count > 0u64
+            assert got.len() == headers.len()
+            for i in 0u64..headers.len() {
+                assert got[i] == headers[i]
+            }
+            dec.emit_section_ack(0u64, required_insert_count, mut dec_stream)
+        }
+        .Blocked { .. } => assert false
+    }
+
+    // Feed Section Ack back to encoder and verify Known Received Count advances
+    enc.feed_decoder_stream(dec_stream.view_of())?
+    assert enc.known_received_count() == enc.insert_count()
+
+    // Second identical request should compress dramatically smaller using dynamic table!
+    let wire2 = std.bytes.Bytes.new()
+    enc.encode_section(4u64, headers, mut wire2, mut enc_stream)?
+    assert enc_stream.len() == 0u64
+    let d2 = dec.decode_section(wire2.view_of())?
+    match d2 {
+        .Decoded { headers: got2, .. } => {
+            assert got2.len() == headers.len()
+            assert got2[5u64].value == "trace-abcdef-0123456789"
+            assert got2[6u64].sensitive
+        }
+        .Blocked { .. } => assert false
+    }
+}
+
+test "QPACK decoder rejects malformed RIC, capacity overflow, zero increment, and oversized sections" {
+    // Non-zero RIC when max_table_capacity == 0
+    let d0 = QpackDecoder.new(0u64, 0u64, 65_536u64, 128u64)
+    assert (try d0.decode_section(b"\x01\x00")) is .Err(.QpackDecompression { .. })
+
+    // Dynamic capacity instruction exceeding advertised max
+    let cap_bad = std.bytes.Bytes.new()
+    encode_prefix_int(8192u64, 5u8, 0x20u8, mut cap_bad)
+    assert (try d0.feed_encoder_stream(cap_bad.view_of())) is .Err(.QpackEncoderStream { .. })
+
+    // Insert Count Increment of 0 on decoder stream -> QPACK_DECODER_STREAM_ERROR
+    let enc = QpackEncoder.with_key(h3_test_key(), 4096u64, 16u64, false)
+    assert (try enc.feed_decoder_stream(b"\x00")) is .Err(.QpackDecoderStream { .. })
+
+    // Section Ack for unknown stream -> QPACK_DECODER_STREAM_ERROR
+    assert (try enc.feed_decoder_stream(b"\x80")) is .Err(.QpackDecoderStream { .. })
+
+    // Oversized field section rejected with FieldSectionTooLarge
+    let dsmall = QpackDecoder.new(0u64, 0u64, 64u64, 128u64)
+    let enc0 = QpackEncoder.with_key(h3_test_key(), 0u64, 0u64, false)
+    let w = std.bytes.Bytes.new()
+    let es = std.bytes.Bytes.new()
+    enc0.encode_section(0u64, [
+        Header.new(":method", "GET"),
+        Header.new(":scheme", "https"),
+        Header.new(":path", "/this-is-a-longer-path-that-exceeds-64-bytes-with-overhead"),
+    ], mut w, mut es)?
+    assert (try dsmall.decode_section(w.view_of())) is .Err(.FieldSectionTooLarge { .. })
+}
+test "RFC 9204 Appendix B.3 speculative insert and B.4 duplicate, post-base, and negative delta base" {
+    let dec = QpackDecoder.new(4096u64, 16u64, 65_536u64, 128u64)
+    let dec_stream = std.bytes.Bytes.new()
+
+    // Setup B.2 inserts (abs 0: :authority=www.example.com, abs 1: :path=/sample/path) + B.3 speculative insert (abs 2: custom-key=custom-value)
+    let enc_stream = std.bytes.Bytes.new()
+    encode_prefix_int(220u64, 5u8, 0x20u8, mut enc_stream)
+    encode_prefix_int(0u64, 6u8, 0xc0u8, mut enc_stream)
+    encode_qpack_string(b"www.example.com", 7u8, 0x00u8, false, mut enc_stream)
+    encode_prefix_int(1u64, 6u8, 0xc0u8, mut enc_stream)
+    encode_qpack_string(b"/sample/path", 7u8, 0x00u8, false, mut enc_stream)
+    // RFC 9204 B.3 exact wire bytes: Insert With Literal Name "custom-key": "custom-value"
+    let b3_insert = b"\x4acustom-key\x0ccustom-value"
+    enc_stream.push_bytes(b3_insert)
+    assert dec.feed_encoder_stream(enc_stream.view_of())?
+    assert dec.insert_count() == 3u64
+
+    // Speculative insert emits Insert Count Increment = 3 (0x03)
+    dec.emit_insert_count_increment(mut dec_stream)
+    assert dec_stream.view_of().eq(b"\x03")
+
+    // RFC 9204 B.4: Duplicate rel 2 (abs 0 -> abs 3: :authority=www.example.com) + Insert dynamic name ref rel 1 (abs 2 "custom-key") with "custom-value2" (abs 4)
+    let b4_enc = std.bytes.Bytes.new()
+    b4_enc.push_byte(0x02u8) // Duplicate(2) -> abs 3
+    encode_prefix_int(1u64, 6u8, 0x80u8, mut b4_enc) // Insert With Dynamic Name Ref rel=1 (abs 2 = custom-key) -> abs 4
+    encode_qpack_string(b"custom-value2", 7u8, 0x00u8, false, mut b4_enc)
+    assert dec.feed_encoder_stream(b4_enc.view_of())?
+    assert dec.insert_count() == 5u64
+
+    // Decode field section with RIC=5 (encoded=6), Sign=1 DeltaBase=1 -> Base = 5 - 1 - 1 = 3:
+    //   - Pre-base dynamic literal with name ref rel=0 (abs 2 = custom-key), val="override" -> 0x40 + str
+    //   - Post-base indexed pb=0 (abs 3 = :authority=www.example.com) -> 0x10
+    //   - Post-base literal with name ref pb=1 (abs 4 = custom-key), val="postval" -> 0x01 + str
+    let sec = std.bytes.Bytes.new()
+    encode_prefix_int(6u64, 8u8, 0x00u8, mut sec)
+    encode_prefix_int(1u64, 7u8, 0x80u8, mut sec) // Sign=1, DeltaBase=1 -> Base=3
+    sec.push_byte(0x40u8) // pre-base dynamic name ref rel=0 (abs 2)
+    encode_qpack_string(b"override", 7u8, 0x00u8, false, mut sec)
+    sec.push_byte(0x10u8) // post-base indexed pb=0 (abs 3)
+    sec.push_byte(0x01u8) // post-base literal with name ref pb=1 (abs 4)
+    encode_qpack_string(b"postval", 7u8, 0x00u8, false, mut sec)
+
+    let decoded = dec.decode_section(sec.view_of())?
+    match decoded {
+        .Decoded { headers, required_insert_count } => {
+            assert required_insert_count == 5u64
+            assert headers.len() == 3u64
+            assert headers[0u64] == Header.new("custom-key", "override")
+            assert headers[1u64] == Header.new(":authority", "www.example.com")
+            assert headers[2u64] == Header.new("custom-key", "postval")
+        }
+        .Blocked { .. } => assert false
+    }
+}
+
+test "RFC 9204 §4.5.1.1 RIC wrap-around, self-evicting duplicate, safe eviction, and zero-RIC prefix" {
+    // Small max_table_capacity = 128 -> MaxEntries = 4, FullRange = 8 (wraps after 8 inserts!)
+    let enc = QpackEncoder.with_key(h3_test_key(), 128u64, 4u64, false)
+    let dec = QpackDecoder.new(128u64, 4u64, 65_536u64, 128u64)
+    let es = std.bytes.Bytes.new()
+    let ds = std.bytes.Bytes.new()
+    enc.configure(128u64, 4u64, 128u64, 4u64, mut es)?
+    let _ = dec.feed_encoder_stream(es.view_of())?
+    es.clear()
+
+    // Drive 12 distinct single-header requests with SectionAck so insert_count wraps past 2*MaxEntries=8
+    for i in 0u64..12u64 {
+        let sid = i * 4u64
+        let wire = std.bytes.Bytes.new()
+        let hdrs: Vec<Header> = [Header.new("x-k", "val-$i")]
+        enc.encode_section(sid, hdrs, mut wire, mut es)?
+        let _ = dec.feed_encoder_stream(es.view_of())?
+        es.clear()
+        let r = dec.decode_section(wire.view_of())?
+        match r {
+            .Decoded { headers, required_insert_count } => {
+                assert required_insert_count == i + 1u64
+                assert headers.len() == 1u64 && headers[0u64].value == "val-$i"
+                dec.emit_section_ack(sid, required_insert_count, mut ds)
+            }
+            .Blocked { .. } => assert false
+        }
+        enc.feed_decoder_stream(ds.view_of())?
+        ds.clear()
+    }
+    assert enc.insert_count() == 12u64 && dec.insert_count() == 12u64
+
+    // Static-only section while dynamic table has insert_count == 12 MUST emit exact 0x00 0x00 prefix (RFC 9204 §4.5.1.2)
+    let static_wire = std.bytes.Bytes.new()
+    enc.encode_section(48u64, [Header.new(":method", "GET"), Header.new(":path", "/")], mut static_wire, mut es)?
+    assert static_wire.len() >= 2u64
+    assert static_wire.view_of()[0u64] == 0x00u8 && static_wire.view_of()[1u64] == 0x00u8
+    let sr = dec.decode_section(static_wire.view_of())?
+    assert sr is .Decoded { required_insert_count: 0u64, .. }
+
+    // RFC 9204 §3.2.2 self-evicting Duplicate: table cap 128, fill 1 entry of 100 bytes, duplicate it (evicts old entry 0!)
+    let d_ev = QpackDecoder.new(128u64, 4u64, 65_536u64, 128u64)
+    let ev_stream = std.bytes.Bytes.new()
+    encode_prefix_int(128u64, 5u8, 0x20u8, mut ev_stream)
+    // Entry size = 4 + 64 + 32 = 100 bytes (two entries = 200 > 128, so duplicating entry 0 evicts entry 0!)
+    let v64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    encode_qpack_string(b"x-64", 5u8, 0x40u8, false, mut ev_stream)
+    encode_qpack_string(v64, 7u8, 0x00u8, false, mut ev_stream)
+    ev_stream.push_byte(0x00u8) // Duplicate(0) -> evicts abs 0 while copying it into abs 1!
+    assert d_ev.feed_encoder_stream(ev_stream.view_of())?
+    assert d_ev.insert_count() == 2u64
+    // Section referencing abs 1 (RIC=2 -> encoded=3, DeltaBase=0, rel=0 -> 0x80)
+    let dup_sec = b"\x03\x00\x80"
+    let dr = d_ev.decode_section(dup_sec)?
+    match dr {
+        .Decoded { headers, required_insert_count } => {
+            assert required_insert_count == 2u64
+            assert headers.len() == 1u64 && headers[0u64] == Header.new("x-64", v64)
+        }
+        .Blocked { .. } => assert false
+    }
+
+    // Invalid Huffman on encoder stream MUST report QpackEncoderStream (0x0201), not QpackDecompression
+    let bad_enc = b"\xc0\x84\xff\xff\xff\xff"
+    assert (try d_ev.feed_encoder_stream(bad_enc)) is .Err(.QpackEncoderStream { .. })
+}
+
+test "QPACK encoder stream rejects inserts at zero capacity and bounds strings by table capacity" {
+    // max_capacity == 0 rejects 1-byte inserts immediately with QPACK_ENCODER_STREAM_ERROR
+    let d0 = QpackDecoder.new(0u64, 0u64, 65_536u64, 128u64)
+    assert (try d0.feed_encoder_stream(b"\x40")) is .Err(.QpackEncoderStream { .. })
+    assert (try d0.feed_encoder_stream(b"\x80")) is .Err(.QpackEncoderStream { .. })
+
+    // SetDynamicTableCapacity(128) + Insert With Literal Name "a": "b" in the SAME chunk succeeds
+    let d = QpackDecoder.new(128u64, 4u64, 65_536u64, 128u64)
+    assert d.feed_encoder_stream(b"\x3f\x61\x41a\x01b")?
+    assert d.insert_count() == 1u64
+
+    // Oversized length prefix (97 > 128 - 32) fails immediately before payload arrives
+    assert (try d.feed_encoder_stream(b"\x5f\x42")) is .Err(.QpackEncoderStream { .. })
+
+    // 1-byte trickled Insert With Literal Name succeeds and leaves the reassembly buffer empty
+    let d2 = QpackDecoder.new(128u64, 4u64, 65_536u64, 128u64)
+    let es = std.bytes.Bytes.new()
+    encode_prefix_int(128u64, 5u8, 0x20u8, mut es)
+    encode_qpack_string(b"a", 5u8, 0x40u8, false, mut es)
+    encode_qpack_string(b"b", 7u8, 0x00u8, false, mut es)
+    let ev = es.view_of()
+    let advanced = false
+    for i in 0u64..ev.len() {
+        if d2.feed_encoder_stream(ev[i..i + 1u64])? {
+            advanced = true
+        }
+    }
+    assert advanced && d2.insert_count() == 1u64
+    assert d2.enc_buf.len() == 0u64
+
+    // Expanding Huffman insert at capacity 39: static :path (idx 1) + Huffman "/~" (3 encoded -> 2 decoded)
+    // yields 32 + 5 + 2 = 39 bytes and must succeed (encoded bound 8 >= 3, decoded 2 <= 2).
+    assert QPACK_STATIC_NAME[1u64] == ":path"
+    let dh = QpackDecoder.new(39u64, 4u64, 65_536u64, 128u64)
+    assert dh.feed_encoder_stream(b"\x3f\x08\xc1\x83\x63\xff\xbf")?
+    assert dh.insert_count() == 1u64
+    let hwire = dh.decode_section(b"\x02\x00\x80")?
+    match hwire {
+        .Decoded { headers: hgot, .. } => {
+            assert hgot.len() == 1u64 && hgot[0u64].named(":path") && hgot[0u64].value == "/~"
+        }
+        .Blocked { .. } => assert false,
+    }
+
+    // Oversized H=1 length prefix (9 > max_encoded(2, huffman) == 8) rejected before payload arrives
+    let dh_bad = QpackDecoder.new(39u64, 4u64, 65_536u64, 128u64)
+    assert (try dh_bad.feed_encoder_stream(b"\x3f\x08\xc1\x89")) is .Err(.QpackEncoderStream { .. })
+
+    // Literal "a" + raw value length 2 at capacity 34: 32 + 1 + 2 = 35 > 34, rejected before value arrives
+    let d34 = QpackDecoder.new(34u64, 4u64, 65_536u64, 128u64)
+    assert (try d34.feed_encoder_stream(b"\x3f\x03\x41a\x02")) is .Err(.QpackEncoderStream { .. })
+
+    // Invalid static and dynamic name indices rejected immediately without waiting for value payload
+    let d_bad_idx = QpackDecoder.new(128u64, 4u64, 65_536u64, 128u64)
+    assert (try d_bad_idx.feed_encoder_stream(b"\x3f\x61\xff\x24")) is .Err(.QpackEncoderStream { .. })
+    let d_bad_dyn = QpackDecoder.new(128u64, 4u64, 65_536u64, 128u64)
+    assert (try d_bad_dyn.feed_encoder_stream(b"\x3f\x61\x80")) is .Err(.QpackEncoderStream { .. })
+
+    // Partial-chunk boundary: one complete insert plus 2 bytes of the next instruction stays buffered
+    let d3 = QpackDecoder.new(128u64, 4u64, 65_536u64, 128u64)
+    assert d3.feed_encoder_stream(b"\x3f\x61\x41a\x01b\x41c")?
+    assert d3.insert_count() == 1u64
+    assert d3.enc_buf.len() == 2u64
+    assert d3.feed_encoder_stream(b"\x02dd")?
+    assert d3.insert_count() == 2u64
+    assert d3.enc_buf.len() == 0u64
+}
+
+test "QPACK encoder never evicts entries referenced by the same field section" {
+    let enc = QpackEncoder.with_key(h3_test_key(), 128u64, 4u64, false)
+    let dec = QpackDecoder.new(128u64, 4u64, 65_536u64, 128u64)
+    let es = std.bytes.Bytes.new()
+    enc.configure(128u64, 4u64, 128u64, 4u64, mut es)?
+    let _ = dec.feed_encoder_stream(es.view_of())?
+    es.clear()
+
+    // Pre-insert and acknowledge x-one so known_received_count >= 1 with empty stream_refs,
+    // isolating the current section's min_abs barrier rather than clamping on known_received_count == 0.
+    let pre_wire = std.bytes.Bytes.new()
+    enc.encode_section(0u64, [Header.new("x-one", "aaaaaaaaaaaaaaaa")], mut pre_wire, mut es)?
+    let _ = dec.feed_encoder_stream(es.view_of())?
+    es.clear()
+    let ds = std.bytes.Bytes.new()
+    let pre_res = dec.decode_section(pre_wire.view_of())?
+    match pre_res {
+        .Decoded { headers: pre_got, required_insert_count } => {
+            assert pre_got.len() == 1u64 && pre_got[0u64] == Header.new("x-one", "aaaaaaaaaaaaaaaa")
+            dec.emit_section_ack(0u64, required_insert_count, mut ds)
+        }
+        .Blocked { .. } => assert false,
+    }
+    enc.feed_decoder_stream(ds.view_of())?
+    ds.clear()
+    assert enc.known_received_count() >= 1u64
+
+    let headers: Vec<Header> = [
+        Header.new("x-one", "aaaaaaaaaaaaaaaa"),
+        Header.new("x-two", "bbbbbbbbbbbbbbbb"),
+        Header.new("x-three", "cccccccccccccccc"),
+    ]
+    let wire = std.bytes.Bytes.new()
+    enc.encode_section(0u64, headers, mut wire, mut es)?
+    let _ = dec.feed_encoder_stream(es.view_of())?
+    let r = dec.decode_section(wire.view_of())?
+    match r {
+        .Decoded { headers: got, .. } => {
+            assert got.len() == 3u64
+            for i in 0u64..3u64 {
+                assert got[i] == headers[i]
+            }
+        }
+        .Blocked { .. } => assert false,
+    }
+}
+
+test "QPACK encoder keeps Required Insert Count within max_entries while decoder lags" {
+    let enc = QpackEncoder.with_key(h3_test_key(), 72u64, 1u64, false)
+    let dec = QpackDecoder.new(72u64, 1u64, 65_536u64, 128u64)
+    let es = std.bytes.Bytes.new()
+    let ds = std.bytes.Bytes.new()
+    enc.configure(72u64, 1u64, 72u64, 1u64, mut es)?
+    es.clear()
+
+    let w0 = std.bytes.Bytes.new()
+    enc.encode_section(0u64, [Header.new("a", "1")], mut w0, mut es)?
+    let w4 = std.bytes.Bytes.new()
+    enc.encode_section(4u64, [Header.new("a", "2")], mut w4, mut es)?
+    dec.emit_stream_cancel(0u64, mut ds)
+    enc.feed_decoder_stream(ds.view_of())?
+    ds.clear()
+    let w8 = std.bytes.Bytes.new()
+    enc.encode_section(8u64, [Header.new("a", "3")], mut w8, mut es)?
+
+    assert dec.insert_count() == 0u64
+    let d8 = dec.decode_section(w8.view_of())?
+    match d8 {
+        .Decoded { headers, required_insert_count } => {
+            assert required_insert_count == 0u64
+            assert headers.len() == 1u64 && headers[0u64] == Header.new("a", "3")
+        }
+        .Blocked { .. } => assert false,
+    }
+}
+
+test "QPACK encoder ignores unknown cancellations and caps tracked streams" {
+    let enc0 = QpackEncoder.with_key(h3_test_key(), 4096u64, 16u64, false)
+    let cancel_unknown = std.bytes.Bytes.new()
+    encode_prefix_int(1234u64, 6u8, 0x40u8, mut cancel_unknown)
+    enc0.feed_decoder_stream(cancel_unknown.view_of())?
+    assert enc0.insert_count() == 0u64
+
+    let enc = QpackEncoder.with_key(h3_test_key(), 65_536u64, 2048u64, false)
+    let es = std.bytes.Bytes.new()
+    enc.configure(65_536u64, 2048u64, 65_536u64, 2048u64, mut es)?
+    let w = std.bytes.Bytes.new()
+    for i in 0u64..1024u64 {
+        let hdrs: Vec<Header> = [Header.new("x-s", "v-$i")]
+        enc.encode_section(i * 4u64, hdrs, mut w, mut es)?
+    }
+    es.clear()
+    let fallback = std.bytes.Bytes.new()
+    enc.encode_section(4096u64, [Header.new("x-cap", "value")], mut fallback, mut es)?
+    assert es.len() == 0u64
+    assert fallback.view_of()[0u64] == 0x00u8 && fallback.view_of()[1u64] == 0x00u8
+
+    let dec = QpackDecoder.new(65_536u64, 16u64, 65_536u64, 128u64)
+    let r = dec.decode_section(fallback.view_of())?
+    match r {
+        .Decoded { headers, required_insert_count } => {
+            assert required_insert_count == 0u64
+            assert headers.len() == 1u64 && headers[0u64] == Header.new("x-cap", "value")
+        }
+        .Blocked { .. } => assert false,
+    }
+}
+
+test "QPACK encoder configure clamps or refuses shrinking below pinned entries" {
+    let enc = QpackEncoder.with_key(h3_test_key(), 0u64, 16u64, false)
+    let dec = QpackDecoder.new(4096u64, 16u64, 65_536u64, 128u64)
+    let es = std.bytes.Bytes.new()
+    enc.configure(4096u64, 16u64, 4096u64, 16u64, mut es)?
+    let _ = dec.feed_encoder_stream(es.view_of())?
+    es.clear()
+
+    let headers: Vec<Header> = [Header.new("x-pin", "pinned-value")]
+    let wire = std.bytes.Bytes.new()
+    enc.encode_section(0u64, headers, mut wire, mut es)?
+    let _ = dec.feed_encoder_stream(es.view_of())?
+    es.clear()
+
+    // Entry size is 5 + 12 + 32 = 49 bytes, pinned by the unacknowledged section at KRC 0
+    enc.configure(4096u64, 16u64, 32u64, 16u64, mut es)?
+    assert es.len() > 0u64
+    let _ = dec.feed_encoder_stream(es.view_of())?
+    es.clear()
+
+    assert (try enc.configure(32u64, 16u64, 32u64, 16u64, mut es)) is .Err(.InvalidArgument { .. })
+    assert es.len() == 0u64
+
+    assert dec.insert_count() == 1u64
+    let r = dec.decode_section(wire.view_of())?
+    match r {
+        .Decoded { headers: got, required_insert_count } => {
+            assert required_insert_count == 1u64
+            assert got.len() == 1u64 && got[0u64] == headers[0u64]
+        }
+        .Blocked { .. } => assert false,
+    }
+}
+
+test "QPACK Huffman length bounds are exact inverses and reject post-decode expansion" {
+    assert qpack_min_decoded_len(0u64, true) == 0u64
+    assert qpack_min_decoded_len(1u64, true) == 1u64
+    assert qpack_min_decoded_len(4u64, true) == 1u64
+    assert qpack_min_decoded_len(5u64, true) == 2u64
+    assert qpack_min_decoded_len(8u64, true) == 2u64
+    assert qpack_min_decoded_len(9u64, true) == 3u64
+    assert qpack_min_decoded_len(12u64, true) == 3u64
+    assert qpack_min_decoded_len(13u64, true) == 4u64
+    assert qpack_min_decoded_len(30u64, true) == 8u64
+    assert qpack_min_decoded_len(31u64, true) == 9u64
+    let bnd = (std.u64.MAX - 22u64) / 8u64
+    assert qpack_min_decoded_len(bnd, true) == 614_891_469_123_651_720u64
+    assert qpack_min_decoded_len(bnd + 1u64, true) == 614_891_469_123_651_720u64
+    assert qpack_min_decoded_len(bnd + 2u64, true) == 614_891_469_123_651_721u64
+    assert qpack_min_decoded_len(std.u64.MAX - 16u64, true) == 4_919_131_752_989_213_760u64
+    assert qpack_min_decoded_len(std.u64.MAX, true) == 4_919_131_752_989_213_764u64
+    assert qpack_min_decoded_len(std.u64.MAX, false) == std.u64.MAX
+    for k in 1u64..7u64 {
+        let max_enc = qpack_max_encoded_len(k, true)
+        assert qpack_min_decoded_len(max_enc, true) == k
+        assert qpack_min_decoded_len(max_enc + 1u64, true) == k + 1u64
+    }
+
+    // Field "a": "00000000" Huffman-encodes to 5 bytes: upfront bound 1 + 2 + 32 = 35 <= 38,
+    // but decoded size 1 + 8 + 32 = 41 > 38 is rejected after Huffman decoding.
+    assert 1u64 + qpack_min_decoded_len(5u64, true) + QPACK_ENTRY_OVERHEAD == 35u64
+    assert 1u64 + 8u64 + QPACK_ENTRY_OVERHEAD == 41u64
+    let dec = QpackDecoder.new(0u64, 0u64, 38u64, 128u64)
+    let section = std.bytes.Bytes.new()
+    encode_prefix_int(0u64, 8u8, 0x00u8, mut section)
+    encode_prefix_int(0u64, 7u8, 0x00u8, mut section)
+    encode_qpack_string(b"a", 3u8, 0x20u8, false, mut section)
+    encode_qpack_string(b"00000000", 7u8, 0x00u8, true, mut section)
+    assert section.len() == 10u64
+    assert (try dec.decode_section(section.view_of())) is .Err(.FieldSectionTooLarge { size: 41u64, limit: 38u64 })
+
+    // Encoder stream insert with literal name "a" and Huffman value "00000000" at capacity 38:
+    // upfront min_decoded(5) == 2 fits max_str 6 after the 1-byte name, but decoded 1 + 8 > 6.
+    let enc = QpackDecoder.new(38u64, 4u64, 65_536u64, 128u64)
+    let es = std.bytes.Bytes.new()
+    encode_prefix_int(38u64, 5u8, 0x20u8, mut es)
+    encode_qpack_string(b"a", 5u8, 0x40u8, false, mut es)
+    encode_qpack_string(b"00000000", 7u8, 0x00u8, true, mut es)
+    assert (try enc.feed_encoder_stream(es.view_of())) is .Err(.QpackEncoderStream { .. })
+}
+
+test "Huffman decode appends to existing output and leaves it untouched on failure" {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"pre:")
+
+    // Short encoded input appends after existing bytes and reports only the appended count.
+    let short_enc = std.bytes.Bytes.new()
+    let _ = huffman_encode(b"www.example.com", mut short_enc)
+    assert (try huffman_decode(short_enc.view_of(), mut out)) is .Ok(15u64)
+    assert out.view_of().eq(b"pre:www.example.com")
+
+    // Long encoded input (> 40 bytes): 64 '.' symbols are 6 bits each, so 48 bytes.
+    let long_plain = std.bytes.Bytes.new()
+    for _ in 0u64..64u64 { long_plain.push_byte(46u8) }
+    let long_enc = std.bytes.Bytes.new()
+    let _ = huffman_encode(long_plain.view_of(), mut long_enc)
+    assert long_enc.len() == 48u64
+    out.clear()
+    out.push_bytes(b"pre:")
+    assert (try huffman_decode(long_enc.view_of(), mut out)) is .Ok(64u64)
+    let expected = std.bytes.Bytes.new()
+    expected.push_bytes(b"pre:")
+    expected.push_bytes(long_plain.view_of())
+    assert out.view_of().eq(expected.view_of())
+
+    // Empty input writes nothing and preserves existing bytes.
+    let empty = std.bytes.Bytes.new()
+    assert (try huffman_decode(empty.view_of(), mut out)) is .Ok(0u64)
+    assert out.view_of().eq(expected.view_of())
+
+    // Short failures: EOS and bad trailing padding both leave the buffer unchanged.
+    assert (try huffman_decode(b"\xff\xff\xff\xff", mut out)) is .Err(.QpackDecompression { .. })
+    assert out.view_of().eq(expected.view_of())
+    assert (try huffman_decode(b"\x00", mut out)) is .Err(.QpackDecompression { .. })
+    assert out.view_of().eq(expected.view_of())
+
+    // Long failures (> 40 bytes): 48 valid encoded bytes plus EOS or bad padding.
+    let long_bad = std.bytes.Bytes.new()
+    long_bad.push_bytes(long_enc.view_of())
+    long_bad.push_bytes(b"\xff\xff\xff\xff")
+    assert (try huffman_decode(long_bad.view_of(), mut out)) is .Err(.QpackDecompression { .. })
+    assert out.view_of().eq(expected.view_of())
+    long_bad.clear()
+    long_bad.push_bytes(long_enc.view_of())
+    long_bad.push_byte(0u8)
+    assert (try huffman_decode(long_bad.view_of(), mut out)) is .Err(.QpackDecompression { .. })
+    assert out.view_of().eq(expected.view_of())
+}
+
+test "QpackEncoder.with_key tracks high stream IDs" {
+    let sids: Vec<u64> = [
+        0x1000_0000_0000_0000u64,
+        0x1aaa_aaaa_aaaa_aaa8u64,
+        0x2aaa_aaaa_aaaa_aaa8u64,
+        0x3000_0000_0000_0004u64,
+        0x3555_5555_5555_5554u64,
+        0x3aaa_aaaa_aaaa_aaa8u64,
+        0x3fff_ffff_ffff_ffd8u64,
+        0x3fff_ffff_ffff_ffe0u64,
+        0x3fff_ffff_ffff_fff4u64,
+        0x3fff_ffff_ffff_fffcu64,
+    ]
+    let high_sid = 0x3fff_ffff_ffff_fffcu64
+    let enc_hi = QpackEncoder.with_key(std.crypto.SipKey.from_bytes([0xffu8; 16]), 65_536u64, 32u64, false)
+    let es_hi = std.bytes.Bytes.new()
+    enc_hi.configure(65_536u64, 32u64, 65_536u64, 32u64, mut es_hi)?
+    es_hi.clear()
+    let wire_hi = std.bytes.Bytes.new()
+    for i in 0u64..sids.len() {
+        enc_hi.encode_section(sids[i], [Header.new("x-high", "high-stream-value")], mut wire_hi, mut es_hi)?
+    }
+    assert enc_hi.stream_refs.len() == 10u64
+    for i in 0u64..sids.len() {
+        assert enc_hi.stream_refs.contains(sids[i])
+    }
+    assert es_hi.len() > 0u64
+    assert enc_hi.insert_count() == 1u64
+    for i in 0u64..5u64 {
+        let cancel_hi = std.bytes.Bytes.new()
+        encode_prefix_int(sids[i], 6u8, 0x40u8, mut cancel_hi)
+        enc_hi.feed_decoder_stream(cancel_hi.view_of())?
+    }
+    assert enc_hi.stream_refs.len() == 5u64
+    for i in 0u64..sids.len() {
+        if i < 5u64 {
+            assert !enc_hi.stream_refs.contains(sids[i])
+        } else {
+            assert enc_hi.stream_refs.contains(sids[i])
+        }
+    }
+    for i in 0u64..5u64 {
+        enc_hi.encode_section(sids[i], [Header.new("x-high", "high-stream-value")], mut wire_hi, mut es_hi)?
+    }
+    assert enc_hi.stream_refs.len() == 10u64
+    for i in 0u64..sids.len() {
+        assert enc_hi.stream_refs.contains(sids[i])
+    }
+    for i in 0u64..sids.len() {
+        let cancel_hi = std.bytes.Bytes.new()
+        encode_prefix_int(sids[i], 6u8, 0x40u8, mut cancel_hi)
+        enc_hi.feed_decoder_stream(cancel_hi.view_of())?
+    }
+    // A duplicate cancellation on the now-untracked highest stream ID is ignored.
+    let cancel_dup = std.bytes.Bytes.new()
+    encode_prefix_int(high_sid, 6u8, 0x40u8, mut cancel_dup)
+    enc_hi.feed_decoder_stream(cancel_dup.view_of())?
+    assert enc_hi.stream_refs.len() == 0u64
+}

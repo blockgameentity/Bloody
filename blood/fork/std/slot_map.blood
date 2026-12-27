@@ -1,0 +1,229 @@
+/// Dense storage with stable, generation-checked keys (`SlotMap<T>`).
+///
+/// [[SlotMap.insert]] picks the key, so finding a value is two array reads instead of a hash and a
+/// probe. A key goes stale when its value is removed and never matches the value that later takes
+/// the same slot: hold one across ticks, or hand its [[SlotMap.Key.raw]] word to `epoll` or a timer,
+/// and a late answer finds nothing rather than a stranger. Values stay contiguous, so walking them
+/// costs what walking a `Vec` costs; a removal moves the last value into the gap, which changes the
+/// walk order and no key.
+///
+/// Use [[std.arena.Arena]] when nothing is ever removed, and [[std.Map]] when the caller already has
+/// a key.
+namespace std
+
+/// Ends the free list, and is never a slot: a map holds at most `NO_SLOT` slots.
+priv const NO_SLOT: u32 = std.u32.MAX
+
+/// Names one value of one [[SlotMap]] for as long as that value stays in it. The element type only
+/// stops keys of different maps from mixing by accident: two `SlotMap<T>` of the same `T` hand out
+/// equal keys, so keep each key with its map.
+@derive(Copy)
+pub struct SlotMap.Key<T> {
+    /// Generation in the high half, slot in the low half. Every key's generation is odd.
+    priv word: u64,
+}
+
+// Written out because the derives would ask `T: Discard`, and a key of a `linear` value is still a
+// plain word.
+impl<T: ?Discard> std.Eq for SlotMap.Key<T> {
+    @inline fn eq(a: Self, b: Self) -> bool { a.word == b.word }
+}
+impl<T: ?Discard> std.Hash for SlotMap.Key<T> {
+    @inline fn hash(k: Self) -> u64 { k.word.hash() }
+}
+/// Prints the [[SlotMap.Key.raw]] word.
+impl<T: ?Discard> std.Show for SlotMap.Key<T> {
+    fn show(k: Self, mut s: str) { std.Show.show(k.word, mut s) }
+}
+
+/// This key as one word, for a poll token or a timer payload. Never zero.
+@inline
+pub fn SlotMap.Key.raw<T: ?Discard>(k: SlotMap.Key<T>) -> u64 { k.word }
+
+/// The key [[SlotMap.Key.raw]] came from, or `None` for a word no map ever hands out. Words are easy
+/// to guess and a guessed one can name a live value, so a word from a peer is input, not permission.
+@inline
+pub fn SlotMap.Key.from_raw<T: ?Discard>(raw: u64) -> Option<SlotMap.Key<T>> {
+    if (raw >> 32) & 1 == 1 && raw & 0xffff_ffff != NO_SLOT.to_u64() { .Some(SlotMap.Key<T> { word: raw }) } else { .None }
+}
+
+@inline
+priv fn SlotMap.Key.slot<T: ?Discard>(k: SlotMap.Key<T>) -> u64 { k.word & 0xffff_ffff }
+
+/// Odd `gen`: occupied, and `at` indexes the dense columns. Even `gen`: free, and `at` is the next
+/// free slot. Each insertion and each removal adds one, so a key matches its own occupancy only.
+@derive(Copy)
+priv struct SlotMap.Slot {
+    priv gen: u32,
+    priv at: u32,
+}
+
+/// Values of type `T` under keys the map assigns. Every operation but [[SlotMap.clear]] and
+/// [[SlotMap.retain]] is O(1) (insertion amortized), and a map that shrinks and refills allocates
+/// nothing.
+pub struct SlotMap<T> {
+    priv values: buf<T>,
+    /// The key of each value, in the same order.
+    priv keys: Vec<SlotMap.Key<T>>,
+    priv slots: Vec<SlotMap.Slot>,
+    priv free: u32,
+}
+
+/// Creates an empty map without allocating.
+pub fn SlotMap.new<T: ?Discard>() -> SlotMap<T> { SlotMap<T> { values: std.buf.new<T>(), keys: [], slots: [], free: NO_SLOT } }
+
+/// Creates an empty map with room for `cap` values.
+pub fn SlotMap.with_capacity<T: ?Discard>(cap: u64) -> SlotMap<T> {
+    let values = std.buf.new<T>()
+    values.reserve(cap)
+    SlotMap<T> { values: move values, keys: Vec.with_capacity(cap), slots: Vec.with_capacity(cap), free: NO_SLOT }
+}
+
+/// Number of values stored in `m`.
+@inline
+pub fn SlotMap.len<T: ?Discard>(m: SlotMap<T>) -> u64 { m.keys.len() }
+
+/// Whether `m` holds no values.
+@inline
+pub fn SlotMap.is_empty<T: ?Discard>(m: SlotMap<T>) -> bool { m.keys.len() == 0 }
+
+/// Opens a slot for the value about to land at the end of the dense columns, and records its key.
+@inline
+priv fn SlotMap.claim<T: ?Discard>(mut m: SlotMap<T>) -> SlotMap.Key<T> {
+    let at = m.keys.len().to_u32()
+    let slot = m.free
+    let gen: u32 = 1
+    if slot == NO_SLOT {
+        assert m.slots.len() < NO_SLOT.to_u64()
+        slot = m.slots.len().to_u32()
+        m.slots.push(SlotMap.Slot { gen, at })
+    } else {
+        let s = m.slots[slot.to_u64()]
+        gen = s.gen + 1
+        m.free = s.at
+        m.slots[slot.to_u64()] = SlotMap.Slot { gen, at }
+    }
+    let key = SlotMap.Key<T> { word: gen.to_u64() << 32 | slot.to_u64() }
+    m.keys.push(key)
+    key
+}
+
+/// Stores `value` and returns the key that finds it until it is removed.
+///
+/// Traps past `u32.MAX` slots.
+@inline
+pub fn SlotMap.insert<T: ?Discard>(mut m: SlotMap<T>, move value: T) -> SlotMap.Key<T> {
+    let key = m.claim()
+    m.values.push(move value)
+    key
+}
+
+/// Where `key`'s value sits in [[SlotMap.values_view]], or `None` when `key` is stale. The position
+/// holds until the next removal, which is long enough to read a column kept beside the map.
+@inline
+pub fn SlotMap.index_of<T: ?Discard>(m: SlotMap<T>, key: SlotMap.Key<T>) -> Option<u64> {
+    let i = key.slot()
+    if i >= m.slots.len() { return .None }
+    let s = m.slots[i]
+    if s.gen.to_u64() == key.word >> 32 { .Some(s.at.to_u64()) } else { .None }
+}
+
+/// Whether `key` still names a value in `m`.
+@inline
+pub fn SlotMap.contains<T: ?Discard>(m: SlotMap<T>, key: SlotMap.Key<T>) -> bool { m.index_of(key) is .Some(_) }
+
+/// Borrows `key`'s value in place, or `None` when `key` is stale.
+@inline
+pub fn SlotMap.get_view<T: ?Discard>(m: SlotMap<T>, key: SlotMap.Key<T>) -> Option<view T> {
+    match m.index_of(key) {
+        .Some(at) => .Some(m.values[at])
+        .None => .None
+    }
+}
+
+/// Updates `key`'s value in place; fails `NotFound` when `key` is stale. Pairs with
+/// [[SlotMap.get_view]], as [[std.arena.Arena.update]].
+pub fn SlotMap.update<T: ?Discard>(mut m: SlotMap<T>, key: SlotMap.Key<T>, f: |mut T| -> () fails E) fails { NotFound, E } {
+    let .Some(at) = m.index_of(key) else { fail NotFound {} }
+    f(mut m.values[at])?
+}
+
+/// Closes the slot of the value at `at` and moves the last key into the gap; the caller moves the
+/// last value the same way. A slot whose generation wraps stays out of the free list for good.
+@inline
+priv fn SlotMap.release<T: ?Discard>(mut m: SlotMap<T>, at: u64) {
+    let slot = m.keys[at].slot()
+    let gen = m.slots[slot].gen.wrapping_add(1)
+    let next = m.free
+    if gen != 0 { m.free = slot.to_u32() }
+    m.slots[slot] = SlotMap.Slot { gen, at: next }
+    let last = m.keys.len() - 1
+    if at != last {
+        let moved = m.keys[last]
+        m.keys[at] = moved
+        m.slots[moved.slot()].at = at.to_u32()
+    }
+    m.keys.truncate(last)
+}
+
+/// Takes the value at `at` out and moves the last value into the gap, as [[SlotMap.release]] did to
+/// the keys.
+@inline
+priv fn SlotMap.take_last_into<T: ?Discard>(mut m: SlotMap<T>, at: u64) -> T {
+    let last = m.values.len() - 1
+    if at != last { m.values.swap(at, last) }
+    m.values.pop()
+}
+
+/// Takes `key`'s value out, or answers `None` when `key` is stale. The last value moves into the
+/// gap.
+@inline
+pub fn SlotMap.remove<T: ?Discard>(mut m: SlotMap<T>, key: SlotMap.Key<T>) -> Option<T> {
+    match m.index_of(key) {
+        .Some(at) => {
+            m.release(at)
+            .Some(m.take_last_into(at))
+        }
+        .None => .None
+    }
+}
+
+/// Every value, contiguous, in no promised order.
+@inline
+pub fn SlotMap.values_view<T: ?Discard>(m: SlotMap<T>) -> [T] { m.values.slice(0, m.values.len()) }
+
+/// Every value for changing in place, in the order of [[SlotMap.values_view]].
+@inline
+pub fn SlotMap.values_mut<T>(mut m: SlotMap<T>) -> [T] {
+    let n = m.values.len()
+    m.values.slice_mut(0, n)
+}
+
+/// The key of each value in [[SlotMap.values_view]], in the same order.
+@inline
+pub fn SlotMap.keys_view<T: ?Discard>(m: SlotMap<T>) -> [SlotMap.Key<T>] { m.keys.view_of() }
+
+/// Removes every value `keep` answers `false` for. Each value is asked once; when `keep` fails, the
+/// values already refused are gone and the rest stay.
+pub fn SlotMap.retain<T>(mut m: SlotMap<T>, keep: |T| -> bool fails E) fails E {
+    let at: u64 = 0
+    while at < m.values.len() {
+        if keep(m.values[at])? { at += 1 } else {
+            m.release(at)
+            let _ = m.take_last_into(at)
+        }
+    }
+}
+
+/// Removes every value and keeps the memory. Keys handed out before stay stale.
+pub fn SlotMap.clear<T>(mut m: SlotMap<T>) {
+    while m.keys.len() > 0 { m.release(m.keys.len() - 1) }
+    m.values.clear()
+}
+
+/// Ends the map and hands over its values, in the order of [[SlotMap.values_view]]. This is how a map
+/// of `linear` values ends.
+pub fn SlotMap.into_values<T: ?Discard>(move m: SlotMap<T>) -> Vec<T> {
+    let SlotMap { values, .. } = move m
+    Vec<T> { items: move values }
+}

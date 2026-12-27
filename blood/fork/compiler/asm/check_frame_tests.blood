@@ -1,0 +1,654 @@
+/// Negative and positive unit tests for `check_stack_slots`.
+namespace compiler
+
+priv fn cft_counts(f: BirFunction) -> FnOwnership {
+    let blocks: Vec<BlockOwnership> = []
+    for b in f.blocks {
+        let rows = BlockOwnership { dead_on_entry: [], entry: [], insts: [] }
+        for _ in b.insts {
+            rows.insts.push(InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] })
+        }
+        blocks.push(rows)
+    }
+    let c = FnOwnership { regs: [], slots: [], blocks }
+    for _ in f.reg_types { c.regs.push(RcFlags { borrowed: false, needs_zero: false }) }
+    c
+}
+
+priv fn cft_sig(on: LlvmTarget) -> NativeSig {
+    NativeSig { on, ret: NativeShape {} }
+}
+
+priv fn cft_code(m: BirModule, on: LlvmTarget) -> NativeCode {
+    NativeCode { on, memo: abi_memo(m) }
+}
+
+priv fn cft_ok(got: Option<FrameRefusal>) -> bool {
+    got is .None
+}
+
+priv fn cft_is(got: Option<FrameRefusal>, want: FrameRefusal) -> bool {
+    match got {
+        .Some(r) => r == want
+        .None => false
+    }
+}
+
+test "check_stack_slots accepts valid colored reuse and rejects bounds, align, and count mutations" {
+    let m = xt_base()
+    // r0 = 1; r1 = 2; r2 = add(r1, r1); return r2 (r0 is dead before r1/r2 are used)
+    let f = xt_fn(0, .None, [], 1, [], [1, 1, 1], [xt_res([
+        xt_const(0, .U64, 1),
+        xt_const(1, .U64, 2),
+        xt_inst(BirOp.Binary { dst: 2, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 1, rhs: 1 }),
+    ], 2)])
+    let sig = cft_sig(.X86_64Linux)
+    let c = cft_code(m, .X86_64Linux)
+    let frame = c.frame(m, f, sig, .None)?
+    let memo = abi_memo(m)
+    assert cft_ok(check_stack_slots(m, mut memo, f, sig, .None, frame, true))
+
+    // Unaligned frame size
+    let bad_align = c.frame(m, f, sig, .None)?
+    bad_align.bytes += 8u64
+    assert cft_is(check_stack_slots(m, mut memo, f, sig, .None, bad_align, true), .UnalignedFrame)
+
+    // Frame too large (x64 1 MiB cap vs arm64 16 MiB cap)
+    let bad_big = c.frame(m, f, sig, .None)?
+    bad_big.bytes = 1048576u64 + 16u64
+    assert cft_is(check_stack_slots(m, mut memo, f, sig, .None, bad_big, true), .FrameTooLarge)
+    assert cft_ok(check_stack_slots(m, mut memo, f, sig, .None, bad_big, false))
+    bad_big.bytes = 0x100_0000u64
+    assert cft_is(check_stack_slots(m, mut memo, f, sig, .None, bad_big, false), .FrameTooLarge)
+
+    // Cell count mismatch
+    let bad_cnt = c.frame(m, f, sig, .None)?
+    let _ = try bad_cnt.homes.cells.pop()
+    assert cft_is(check_stack_slots(m, mut memo, f, sig, .None, bad_cnt, true), .CountMismatch)
+
+    // Cell misaligned (u64 needs 8-byte alignment)
+    let bad_cm = c.frame(m, f, sig, .None)?
+    bad_cm.bytes = 64u64
+    bad_cm.homes.cells[0].depth = 12u64
+    assert cft_is(check_stack_slots(m, mut memo, f, sig, .None, bad_cm, true), .CellMisaligned)
+
+    // Cell out of bounds (depth > frame.bytes and depth < extent)
+    let bad_oob = c.frame(m, f, sig, .None)?
+    bad_oob.homes.cells[0].depth = bad_oob.bytes + 8u64
+    assert cft_is(check_stack_slots(m, mut memo, f, sig, .None, bad_oob, true), .CellOutOfBounds)
+    bad_oob.homes.cells[0].depth = 0u64
+    assert cft_is(check_stack_slots(m, mut memo, f, sig, .None, bad_oob, true), .CellOutOfBounds)
+
+    // Invalid cell size / non-pow2 align / missing required cell
+    let bad_sz = c.frame(m, f, sig, .None)?
+    bad_sz.homes.cells[0].size = 4u64
+    assert cft_is(check_stack_slots(m, mut memo, f, sig, .None, bad_sz, true), .InvalidCell)
+    let bad_a = c.frame(m, f, sig, .None)?
+    bad_a.homes.cells[0].align = 12u64
+    assert cft_is(check_stack_slots(m, mut memo, f, sig, .None, bad_a, true), .InvalidCell)
+    // Arbitrarily stronger alignment or huge overflowing size is also refused without trapping
+    bad_a.homes.cells[0].align = 32u64
+    assert cft_is(check_stack_slots(m, mut memo, f, sig, .None, bad_a, true), .InvalidCell)
+    bad_a.homes.cells[0].size = std.u64.MAX
+    assert cft_is(check_stack_slots(m, mut memo, f, sig, .None, bad_a, true), .InvalidCell)
+    // Uncounted frame with unexpected nonzero `saved` is refused
+    let bad_sav = c.frame(m, f, sig, .None)?
+    bad_sav.saved = -64i32
+    assert cft_is(check_stack_slots(m, mut memo, f, sig, .None, bad_sav, true), .UnexpectedFixedRegion)
+    let bad_miss = c.frame(m, f, sig, .None)?
+    bad_miss.homes.cells[1] = NativeHome { depth: 0u64, size: 0u64, align: 1u64 }
+    assert cft_is(check_stack_slots(m, mut memo, f, sig, .None, bad_miss, true), .MissingCell)
+}
+
+test "check_stack_slots rejects live overlaps across instructions, closed intervals, and fixed regions" {
+    let m = xt_base()
+    // r0 = 1; r1 = 2; r2 = add(r0, r1); return r2
+    let f = xt_fn(0, .None, [], 1, [], [1, 1, 1], [xt_res([
+        xt_const(0, .U64, 1),
+        xt_const(1, .U64, 2),
+        xt_inst(BirOp.Binary { dst: 2, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 0, rhs: 1 }),
+    ], 2)])
+    f.counted = .Some(xt_counts(f))
+    let sig = cft_sig(.X86_64Linux)
+    let c = cft_code(m, .X86_64Linux)
+    let memo = abi_memo(m)
+
+    // Simultaneously live r0 and r1 sharing one slot
+    let ov = c.frame(m, f, sig, .None)?
+    assert cft_ok(check_stack_slots(m, mut memo, f, sig, .None, ov, true))
+    ov.homes.cells[1].depth = ov.homes.cells[0].depth
+    assert cft_is(check_stack_slots(m, mut memo, f, sig, .None, ov, true), .LiveOverlap(0u64, 1u64))
+
+    // Closed-interval overlap: r1 read and r2 defined in the same `add` instruction
+    let ci = c.frame(m, f, sig, .None)?
+    ci.homes.cells[2].depth = ci.homes.cells[1].depth
+    assert cft_is(check_stack_slots(m, mut memo, f, sig, .None, ci, true), .LiveOverlap(1u64, 2u64))
+
+    // Fixed-region violations: positive sret, misaligned saved, fixed-cell overlap, missing saved
+    let sig_sret = NativeSig { on: .X86_64Linux, ret: NativeShape { sret: true } }
+    let fs = c.frame(m, f, sig_sret, .None)?
+    assert cft_ok(check_stack_slots(m, mut memo, f, sig_sret, .None, fs, true))
+    let fs_pos = c.frame(m, f, sig_sret, .None)?
+    fs_pos.sret = 8i32
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_sret, .None, fs_pos, true), .FixedOutOfBounds)
+    let fs_mis = c.frame(m, f, sig_sret, .None)?
+    fs_mis.bytes += 16u64
+    fs_mis.saved -= 8i32
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_sret, .None, fs_mis, true), .FixedMisaligned)
+    let fs_ov = c.frame(m, f, sig_sret, .None)?
+    fs_ov.homes.cells[0].depth = (-fs_ov.sret).to_u64()
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_sret, .None, fs_ov, true), .FixedCellOverlap)
+    let fs_miss = c.frame(m, f, sig_sret, .None)?
+    fs_miss.saved = 0i32
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_sret, .None, fs_miss, true), .MissingFixedRegion)
+}
+
+test "a scalar array initializer shares its local only at the last use" {
+    let m = xt_base()
+    m.types.push(.Array { elem: 1, len: 1024 })
+    let f = xt_fn(0, .None, [], 1, [xt_slot(0, "values", 3, .Local)], [1, 3], [xt_res([
+        xt_const(0, .U64, 7),
+        xt_inst(.MakeArrayRepeat { dst: 1, elem_ty: 1, len: 1024, elem: 0 }),
+        xt_store(0, 1),
+    ], 0)])
+    let sig = cft_sig(.Aarch64MacOs)
+    let c = cft_code(m, sig.on)
+    let frame = c.frame(m, f, sig, .None)?
+    assert frame.bytes == 8208
+    assert frame.homes.cells[1].depth == frame.homes.cells[2].depth
+
+    frame.homes.cells[2].depth += 8
+    assert cft_is(check_stack_slots(m, mut c.memo, f, sig, .None, frame, false), .LiveOverlap(1, 2))
+    frame.homes.cells[2].depth -= 8
+    f.slots[0].guarded = true
+    let pinned = c.frame(m, f, sig, .None)?
+    assert pinned.homes.cells[1].depth != pinned.homes.cells[2].depth
+    f.slots[0].guarded = false
+    f.blocks[0].insts.push(xt_store(0, 1))
+    assert cft_is(check_stack_slots(m, mut c.memo, f, sig, .None, frame, false), .LiveOverlap(1, 2))
+    let distinct = c.frame(m, f, sig, .None)?
+    assert distinct.homes.cells[1].depth != distinct.homes.cells[2].depth
+    f.reg_types.push(0)
+    let lend = frt_unit(2)
+    lend.ownership = .Some(.LendValue { loan: 0, src: 1, parent: .None })
+    f.blocks[0].insts[2] = lend
+    let lent = c.frame(m, f, sig, .None)?
+    assert lent.homes.cells[1].depth != lent.homes.cells[3].depth
+}
+
+test "a counted array fill keeps the shared bytes live until the local's last read" {
+    let m = xt_base()
+    m.types.push(.Array { elem: 1, len: 1024 })
+    let store = xt_store(0, 1)
+    store.ownership = .Some(.Fill { access: .Root { at: frt_place(0) }, src: .Consume { reg: 1 } })
+    let f = xt_fn(0, .None, [], 1, [xt_slot(0, "values", 3, .Local)], [1, 3, 3, 3], [xt_res([
+        xt_const(0, .U64, 7),
+        xt_inst(.MakeArrayRepeat { dst: 1, elem_ty: 1, len: 1024, elem: 0 }),
+        store,
+        xt_inst(.MakeArrayRepeat { dst: 2, elem_ty: 1, len: 1024, elem: 0 }),
+        xt_load(3, 0),
+    ], 0)])
+    let sig = cft_sig(.Aarch64MacOs)
+    let c = cft_code(m, sig.on)
+    let sites = NativeProgram { owner: "fill" }
+    let program = Option<NativeProgram>.Some(sites.clone())
+    let own = frt_counts(f)
+    own.blocks[0].insts[2].dead_uses.push(1)
+    f.counted = .Some(own.clone())
+    let frame = c.frame(m, f, sig, program)?
+    assert frame.homes.cells[1].depth == frame.homes.cells[4].depth
+    assert frame.homes.cells[2].depth >= frame.homes.cells[4].depth + 8192
+    let syms: Vec<AsmSymbol> = []
+    let entries: Vec<Label> = []
+    let defs: Vec<u32> = []
+    let b = NativeBody { m, f, sites, frame, syms, entries, defs, dev: true }
+    let states = own.blocks[0].entry.clone()
+    c.ii = 2
+    c.counted(b, own, mut states, f.blocks[0].insts[2])?
+    assert c.a.bytes.len() == 0
+
+    frame.homes.cells[2].depth = frame.homes.cells[4].depth + 8
+    assert cft_is(check_stack_slots(m, mut c.memo, f, sig, program, frame, false), .LiveOverlap(2, 4))
+    own.regs[1].needs_zero = true
+    f.counted = .Some(own)
+    let zeroed = c.frame(m, f, sig, program)?
+    assert zeroed.homes.cells[1].depth != zeroed.homes.cells[4].depth
+    f.counted = .Some(frt_counts(f))
+    f.blocks[0].insts[2].ownership = .Some(.Replace { access: .Root { at: frt_place(0) }, src: .Consume { reg: 1 } })
+    let replaced = c.frame(m, f, sig, program)?
+    assert replaced.homes.cells[1].depth != replaced.homes.cells[4].depth
+}
+
+test "check_stack_slots catches pinned overlap, loop back-edge live overlap, and over-16 slack" {
+    let m = xt_base()
+    // Param p (slot 0, pinned) and reg r0 (unpinned) must never share bytes.
+    let param = BirParam { name: "p", slot: 0, ty: 1, convention: .Read }
+    let fp = xt_fn(0, .None, [param], 1, [xt_slot(0, "p", 1, .ParamValue)], [1], [xt_res([xt_const(0, .U64, 5)], 0)])
+    let sig_p = NativeSig { on: .X86_64Linux, ret: NativeShape {}, args: [NativeArg { ty: 1, shape: NativeShape {} }] }
+    let c = cft_code(m, .X86_64Linux)
+    let memo = abi_memo(m)
+    let frame_p = c.frame(m, fp, sig_p, .None)?
+    assert cft_ok(check_stack_slots(m, mut memo, fp, sig_p, .None, frame_p, true))
+    frame_p.homes.cells[0].depth = frame_p.homes.cells[1].depth
+    assert cft_is(check_stack_slots(m, mut memo, fp, sig_p, .None, frame_p, true), .PinnedOverlap)
+
+    // Mutated indirect flag rejected
+    let frame_ind = c.frame(m, fp, sig_p, .None)?
+    frame_ind.indirect[0] = true
+    assert cft_is(check_stack_slots(m, mut memo, fp, sig_p, .None, frame_ind, true), .CountMismatch)
+
+    // Loop back-edge: b0 defines r0; b1 uses r0, defines r1, branches back to b1 or exits b2 returning r0.
+    // r0 is live across the entire loop so r1 cannot reuse r0's slot.
+    let b0 = xt_res([xt_const(0, .U64, 1)], 0)
+    b0.term = .Jump(1)
+    let b1 = xt_res([
+        xt_const(1, .U64, 2),
+        xt_inst(BirOp.Binary { dst: 2, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 0, rhs: 1 }),
+        xt_const(3, .U64, 0),
+    ], 0)
+    b1.id = 1
+    b1.term = BirTerminator.Switch { discr: 3, discr_ty: BirScalar.U64, cases: [BirSwitchCase { case: 0, block: 2 }], default_bb: 1 }
+    let b2 = xt_res([], 0)
+    b2.id = 2
+    let fl = xt_fn(0, .None, [], 1, [], [1, 1, 1, 1], [b0, b1, b2])
+    fl.counted = .Some(cft_counts(fl))
+    let sig0 = cft_sig(.X86_64Linux)
+    let frame_l = c.frame(m, fl, sig0, .None)?
+    assert cft_ok(check_stack_slots(m, mut memo, fl, sig0, .None, frame_l, true))
+    frame_l.homes.cells[1].depth = frame_l.homes.cells[0].depth
+    assert cft_is(check_stack_slots(m, mut memo, fl, sig0, .None, frame_l, true), .LiveOverlap(0u64, 1u64))
+
+    // Non-parameter local with mutated indirect = true is refused.
+    let floc = xt_fn(0, .None, [], 1, [xt_slot(0, "loc", 1, .Local)], [1], [xt_res([xt_const(0, .U64, 0)], 0)])
+    let fr_loc = c.frame(m, floc, sig0, .None)?
+    fr_loc.indirect[0] = true
+    assert cft_is(check_stack_slots(m, mut memo, floc, sig0, .None, fr_loc, true), .CountMismatch)
+
+    // Real canonical over-16 alignment slack overlap (32-byte aligned 32-byte struct => extent 48).
+    let a32_def = 9001u32
+    m.structs.push(BirStructDef { def: a32_def, fields: [BirField { name: "x", ty: 1 }], field_ranges: [.None], align: 32 })
+    let a32_ty = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Struct { def: a32_def })
+    let memo2 = abi_memo(m)
+    let c2 = cft_code(m, .X86_64Linux)
+    let s_a = xt_slot(0, "a", a32_ty, .Local)
+    s_a.guarded = true
+    let fa = xt_fn(0, .None, [], 1, [s_a], [1], [xt_res([xt_const(0, .U64, 0)], 0)])
+    let frame_slack = c2.frame(m, fa, sig0, .None)?
+    assert cft_ok(check_stack_slots(m, mut memo2, fa, sig0, .None, frame_slack, true))
+    frame_slack.bytes = 128u64
+    frame_slack.guard[0] = -128i32
+    frame_slack.homes.cells[1].depth = 48u64
+    frame_slack.homes.cells[0].depth = 16u64
+    assert cft_is(check_stack_slots(m, mut memo2, fa, sig0, .None, frame_slack, true), .PinnedOverlap)
+    frame_slack.homes.cells[0].depth = 56u64
+    assert cft_ok(check_stack_slots(m, mut memo2, fa, sig0, .None, frame_slack, true))
+    frame_slack.homes.cells[1].depth = 56u64
+    frame_slack.homes.cells[0].depth = 64u64
+    assert cft_is(check_stack_slots(m, mut memo2, fa, sig0, .None, frame_slack, true), .CellMisaligned)
+}
+
+test "check_stack_slots rejects duplicate synchronous capture snapshot index (b492)" {
+    let m = xt_base()
+    let buf_ty = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Buf { elem: 1 })
+    let fn_ty = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Closure { params: [], ret: 1 })
+    // Callee taking two read-borrowed buf<u64> captures
+    let cp0 = BirParam { name: "a", slot: 0, ty: buf_ty, convention: .Read }
+    let cp1 = BirParam { name: "b", slot: 1, ty: buf_ty, convention: .Read }
+    let callee = xt_fn(1, .None, [cp0, cp1], 1, [
+        xt_slot(0, "a", buf_ty, .ParamValue),
+        xt_slot(1, "b", buf_ty, .ParamValue),
+    ], [1], [xt_res([xt_const(0, .U64, 0)], 0)])
+    m.functions.push(BirFunctionEntry { def: 1, function: callee })
+
+    // Caller with r0, r1 (owned buf<u64>), r2 (closure capturing both), r3 (ret u64)
+    let caller = xt_fn(0, .None, [], 1, [], [buf_ty, buf_ty, fn_ty, 1], [xt_res([
+        xt_inst(BirOp.MakeStackFn {
+            dst: 2,
+            code: 1,
+            captures: [
+                BirCallArg.ByValue { reg: 0, convention: .Read },
+                BirCallArg.ByValue { reg: 1, convention: .Read },
+            ],
+        }),
+        xt_const(3, .U64, 0),
+    ], 3)])
+    caller.counted = .Some(cft_counts(caller))
+    let sig = cft_sig(.X86_64Linux)
+    let c = cft_code(m, .X86_64Linux)
+    let memo = abi_memo(m)
+    let frame = c.frame(m, caller, sig, .None)?
+    assert frame.snapshots.len() == 2
+    assert cft_ok(check_stack_slots(m, mut memo, caller, sig, .None, frame, true))
+
+    // Mutate second capture to alias snapshot index 0 and drop snapshot 1 -> must fail!
+    let bad = c.frame(m, caller, sig, .None)?
+    let env = bad.env.get(2) ?? return assert false
+    env.fields[1].snap = .Some(0u64)
+    bad.env.insert(2, move env)
+    let _ = try bad.snapshots.pop()
+    assert cft_is(check_stack_slots(m, mut memo, caller, sig, .None, bad, true), .FixedOverlap)
+}
+
+test "check_stack_slots exits overlap scan past 65536-edge cap and preserves pinned/live checks (b493)" {
+    let m = xt_base()
+    // 400 sequential u64 regs -> 400*399/2 = 79,800 overlapping pairs (> 65,536 cap).
+    // Last two regs (398, 399) are used simultaneously by r400 = r398 + r399.
+    let reg_tys: Vec<u32> = []
+    let insts: Vec<BirInst> = []
+    for i in 0..400 {
+        reg_tys.push(1)
+        insts.push(xt_const(i.to_u32(), .U64, i))
+    }
+    reg_tys.push(1)
+    insts.push(xt_inst(BirOp.Binary { dst: 400, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 398, rhs: 399 }))
+    let param = BirParam { name: "p", slot: 0, ty: 1, convention: .Read }
+    let f = xt_fn(0, .None, [param], 1, [xt_slot(0, "p", 1, .ParamValue)], move reg_tys, [xt_res(move insts, 400)])
+    let sig = NativeSig { on: .X86_64Linux, ret: NativeShape {}, args: [NativeArg { ty: 1, shape: NativeShape {} }] }
+    let c = cft_code(m, .X86_64Linux)
+    let memo = abi_memo(m)
+
+    let frame = c.frame(m, f, sig, .None)?
+    assert cft_ok(check_stack_slots(m, mut memo, f, sig, .None, frame, true))
+
+    // Put all 399 non-overlapping regs (0..399) at depth 16, r399 at 24, r400 at 32, pinned p at 8.
+    let dense = c.frame(m, f, sig, .None)?
+    dense.bytes = 64u64
+    for i in 0..399 { dense.homes.cells[i].depth = 16u64 }
+    dense.homes.cells[399].depth = 24u64
+    dense.homes.cells[400].depth = 32u64
+    dense.homes.cells[401].depth = 8u64
+    assert cft_ok(check_stack_slots(m, mut memo, f, sig, .None, dense, true))
+
+    // Live overlap past the 65,536-edge cap must still be caught by the bitset fallback!
+    dense.homes.cells[399].depth = 16u64
+    assert cft_is(check_stack_slots(m, mut memo, f, sig, .None, dense, true), .LiveOverlap(398u64, 399u64))
+
+    // Pinned overlap past the 65,536-edge cap must still be caught by the O(N) sweep!
+    dense.homes.cells[399].depth = 24u64
+    dense.homes.cells[401].depth = 16u64
+    assert cft_is(check_stack_slots(m, mut memo, f, sig, .None, dense, true), .PinnedOverlap)
+}
+
+test "check_stack_slots validates callee-saved masks, offsets, alignment, bounds, and overlap" {
+    let m = xt_base()
+    let f = xt_fn(0, .None, [], 1, [], [1], [xt_res([xt_const(0, .U64, 7)], 0)])
+    let sig_x = cft_sig(.X86_64Linux)
+    let sig_a = cft_sig(.Aarch64Linux)
+    let cx = cft_code(m, .X86_64Linux)
+    let ca = cft_code(m, .Aarch64Linux)
+    let memo = abi_memo(m)
+
+    // Valid masks: zero, full x64, sparse x64, full ARM64, GP-only ARM64, FP-only ARM64.
+    let fx0 = cx.frame_with_callee(m, f, sig_x, .None, 0u16, 0u16)?
+    assert fx0.callee_gp == 0u16 && fx0.callee_fp == 0u16 && fx0.callee_gp_off == 0i32 && fx0.callee_fp_off == 0i32
+    assert cft_ok(check_stack_slots(m, mut memo, f, sig_x, .None, fx0, true))
+
+    let fx_all = cx.frame_with_callee(m, f, sig_x, .None, CALLEE_GP_X64_MASK, 0u16)?
+    assert fx_all.callee_gp_off < 0i32 && fx_all.callee_gp_off % 8i32 == 0i32 && fx_all.callee_fp_off == 0i32
+    assert cft_ok(check_stack_slots(m, mut memo, f, sig_x, .None, fx_all, true))
+
+    let fx_sparse = cx.frame_with_callee(m, f, sig_x, .None, 0x0015u16, 0u16)?
+    assert fx_sparse.bytes == 32u64
+    assert cft_ok(check_stack_slots(m, mut memo, f, sig_x, .None, fx_sparse, true))
+
+    let fa_all = ca.frame_with_callee(m, f, sig_a, .None, CALLEE_GP_ARM64_MASK, CALLEE_FP_ARM64_MASK)?
+    assert fa_all.callee_gp_off < 0i32 && fa_all.callee_fp_off < 0i32
+    assert cft_ok(check_stack_slots(m, mut memo, f, sig_a, .None, fa_all, false))
+    let fa_gp = ca.frame_with_callee(m, f, sig_a, .None, 0x0201u16, 0u16)?
+    assert fa_gp.callee_fp_off == 0i32
+    assert cft_ok(check_stack_slots(m, mut memo, f, sig_a, .None, fa_gp, false))
+    let fa_fp = ca.frame_with_callee(m, f, sig_a, .None, 0u16, 0x0081u16)?
+    assert fa_fp.callee_gp_off == 0i32
+    assert cft_ok(check_stack_slots(m, mut memo, f, sig_a, .None, fa_fp, false))
+
+    // Guarded 1-byte local plus sret and counted saved area: callee-save stays 8-byte aligned and disjoint.
+    let sg = xt_slot(0, "g", 1, .Local)
+    sg.guarded = true
+    let fg = xt_fn(0, .None, [], 1, [sg], [1], [xt_res([xt_const(0, .U64, 1)], 0)])
+    let fg_own = cft_counts(fg)
+    fg_own.slots.push(RcFlags { borrowed: false, needs_zero: false })
+    fg_own.blocks[0].entry.push(SlotState.Uninit)
+    fg.counted = .Some(fg_own)
+    let sig_sret = NativeSig { on: .Aarch64Linux, ret: NativeShape { sret: true } }
+    let fg_ok = ca.frame_with_callee(m, fg, sig_sret, .None, 0x0003u16, 0x0005u16)?
+    assert fg_ok.callee_gp_off % 8i32 == 0i32 && fg_ok.callee_fp_off % 8i32 == 0i32
+    assert cft_ok(check_stack_slots(m, mut memo, fg, sig_sret, .None, fg_ok, false))
+
+    // build_frame_with_callee and frame_with_callee reject forbidden bits with InvalidFrame.
+    assert (try cx.build_frame_with_callee(m, f, sig_x, .None, true, 0x0020u16, 0u16)) is .Err(.Frame(.InvalidFrame))
+    assert (try cx.frame_with_callee(m, f, sig_x, .None, 0u16, 0x0001u16)) is .Err(.Frame(.InvalidFrame))
+    assert (try ca.build_frame_with_callee(m, f, sig_a, .None, false, 0x0400u16, 0u16)) is .Err(.Frame(.InvalidFrame))
+    assert (try ca.frame_with_callee(m, f, sig_a, .None, 0u16, 0x0100u16)) is .Err(.Frame(.InvalidFrame))
+
+    // Forbidden GP/FP bits rejected by check_stack_slots.
+    let bad_mask = cx.frame(m, f, sig_x, .None)?
+    bad_mask.callee_gp = 0x0020u16
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_x, .None, bad_mask, true), .InvalidCalleeSave)
+    bad_mask.callee_gp = 0u16
+    bad_mask.callee_fp = 0x0001u16
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_x, .None, bad_mask, true), .InvalidCalleeSave)
+    bad_mask.callee_fp = 0u16
+    bad_mask.callee_gp = 0x0400u16
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_a, .None, bad_mask, false), .InvalidCalleeSave)
+    bad_mask.callee_gp = 0u16
+    bad_mask.callee_fp = 0x0100u16
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_a, .None, bad_mask, false), .InvalidCalleeSave)
+    // Valid ARM64 frame with callee_fp != 0 rejected when checked as x86-64.
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_x, .None, fa_all, true), .InvalidCalleeSave)
+
+    // Non-zero offset when mask is 0.
+    let bad_unexp = cx.frame(m, f, sig_x, .None)?
+    bad_unexp.bytes = 64u64
+    bad_unexp.callee_gp_off = -16i32
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_x, .None, bad_unexp, true), .UnexpectedFixedRegion)
+    bad_unexp.callee_gp_off = 0i32
+    bad_unexp.callee_fp_off = -24i32
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_a, .None, bad_unexp, false), .UnexpectedFixedRegion)
+
+    // Zero offset when mask is non-zero.
+    let bad_miss = ca.frame_with_callee(m, f, sig_a, .None, 0x0001u16, 0x0001u16)?
+    bad_miss.callee_gp_off = 0i32
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_a, .None, bad_miss, false), .MissingFixedRegion)
+    bad_miss.callee_gp_off = -16i32
+    bad_miss.callee_fp_off = 0i32
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_a, .None, bad_miss, false), .MissingFixedRegion)
+
+    // Out-of-bounds offsets (positive, deeper than frame.bytes, too shallow for count, i32.MIN).
+    let bad_oob = cx.frame_with_callee(m, f, sig_x, .None, 0x0003u16, 0u16)?
+    bad_oob.bytes = 64u64
+    bad_oob.callee_gp_off = 8i32
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_x, .None, bad_oob, true), .FixedOutOfBounds)
+    bad_oob.callee_gp_off = -72i32
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_x, .None, bad_oob, true), .FixedOutOfBounds)
+    bad_oob.callee_gp_off = -8i32
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_x, .None, bad_oob, true), .FixedOutOfBounds)
+    bad_oob.callee_gp_off = -2147483647i32 - 1i32
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_x, .None, bad_oob, true), .FixedOutOfBounds)
+
+    // Misaligned offsets.
+    let bad_mis = ca.frame_with_callee(m, f, sig_a, .None, 0x0001u16, 0x0001u16)?
+    bad_mis.bytes = 64u64
+    bad_mis.callee_gp_off = -20i32
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_a, .None, bad_mis, false), .FixedMisaligned)
+    bad_mis.callee_gp_off = -16i32
+    bad_mis.callee_fp_off = -28i32
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_a, .None, bad_mis, false), .FixedMisaligned)
+
+    // Overlap with cell, between callee_gp and callee_fp, and with sret.
+    let bad_cov = cx.frame_with_callee(m, f, sig_x, .None, 0x0001u16, 0u16)?
+    bad_cov.callee_gp_off = -bad_cov.homes.cells[0].depth.to_i32()
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_x, .None, bad_cov, true), .FixedCellOverlap)
+
+    let bad_fov = ca.frame_with_callee(m, f, sig_a, .None, 0x0003u16, 0x0001u16)?
+    bad_fov.bytes = 64u64
+    bad_fov.callee_gp_off = -32i32
+    bad_fov.callee_fp_off = -24i32
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_a, .None, bad_fov, false), .FixedOverlap)
+
+    let bad_sret = ca.frame_with_callee(m, f, sig_sret, .None, 0x0001u16, 0u16)?
+    bad_sret.callee_gp_off = bad_sret.sret
+    assert cft_is(check_stack_slots(m, mut memo, f, sig_sret, .None, bad_sret, false), .FixedOverlap)
+}
+
+test "active_set tracks nonempty words across load, insert, remove, and swap-remove" {
+    let active = active_set_new(6u64)
+    assert active.nonempty.len() == 0u64
+    active_set_insert(mut active, 0u64)
+    active_set_insert(mut active, 129u64)
+    active_set_insert(mut active, 320u64)
+    assert active.nonempty.len() == 3u64
+    assert active.nonempty[0] == 0u64 && active.nonempty[1] == 2u64 && active.nonempty[2] == 5u64
+    assert active.pos[0] == 0u64 && active.pos[2] == 1u64 && active.pos[5] == 2u64
+    assert active.pos[1] == std.u64.MAX
+    active_set_insert(mut active, 1u64)
+    assert active_set_has(active, 0u64) && active_set_has(active, 1u64)
+    assert active.nonempty.len() == 3u64
+    active_set_remove(mut active, 0u64)
+    assert !active_set_has(active, 0u64) && active_set_has(active, 1u64)
+    assert active.nonempty.len() == 3u64 && active.nonempty[0] == 0u64 && active.pos[0] == 0u64
+    active_set_remove(mut active, 1u64)
+    assert !active_set_has(active, 1u64)
+    assert active.nonempty.len() == 2u64
+    assert active.nonempty[0] == 5u64 && active.nonempty[1] == 2u64
+    assert active.pos[0] == std.u64.MAX && active.pos[5] == 0u64 && active.pos[2] == 1u64
+
+    let bits = Vec.filled(12u64, 0u64)
+    bits[3] = 3u64
+    bits[5] = 1u64
+    active_set_load(mut active, bits, 3u64, 6u64)
+    assert active.nonempty.len() == 2u64
+    assert active.nonempty[0] == 0u64 && active.nonempty[1] == 2u64
+    assert active.pos[0] == 0u64 && active.pos[2] == 1u64
+    assert active.pos[5] == std.u64.MAX && active.pos[4] == std.u64.MAX
+    active_set_remove(mut active, 0u64)
+    active_set_remove(mut active, 1u64)
+    active_set_remove(mut active, 128u64)
+    assert active.nonempty.len() == 0u64
+    assert active.pos[0] == std.u64.MAX && active.pos[2] == std.u64.MAX
+}
+
+test "cf_check_conflict returns the lowest live overlap after swap-remove reorders nonempty words" {
+    let active = active_set_new(6u64)
+    active_set_insert(mut active, 0u64)
+    active_set_insert(mut active, 128u64)
+    active_set_insert(mut active, 320u64)
+    active_set_remove(mut active, 0u64)
+    active_set_insert(mut active, 0u64)
+    active_set_insert(mut active, 1u64)
+    assert active.nonempty.len() == 3u64
+    assert active.nonempty[0] == 5u64 && active.nonempty[1] == 2u64 && active.nonempty[2] == 0u64
+    let span_of = Vec.filled(400u64, FrameSpan { lo: 0u64, hi: 0u64, id: 0u64, pinned: false })
+    let live = FrameSpan { lo: 16u64, hi: 24u64, id: 0u64, pinned: false }
+    span_of[1] = live
+    span_of[128] = live
+    span_of[200] = live
+    span_of[320] = live
+    let overlaps: Vec<Vec<u64>> = []
+    assert cft_is(cf_check_conflict(200u64, active, overlaps, false, span_of), .LiveOverlap(1u64, 200u64))
+}
+
+test "check_stack_slots scans 370 shared-home temps past 65536 overlap pairs" {
+    let m = xt_base()
+    let reg_tys: Vec<u32> = []
+    let insts: Vec<BirInst> = []
+    for i in 0..370 {
+        reg_tys.push(1)
+        insts.push(xt_const(i.to_u32(), .U64, i))
+    }
+    let f = xt_fn(0, .None, [], 1, [], move reg_tys, [xt_res(move insts, 369)])
+    let sig = cft_sig(.X86_64Linux)
+    let c = cft_code(m, .X86_64Linux)
+    let memo = abi_memo(m)
+    let frame = c.frame(m, f, sig, .None)?
+    frame.bytes = 32u64
+    for i in 0..370 { frame.homes.cells[i].depth = 16u64 }
+    assert cft_ok(check_stack_slots(m, mut memo, f, sig, .None, frame, true))
+
+    let reg_tys2: Vec<u32> = []
+    let insts2: Vec<BirInst> = []
+    for i in 0..369 {
+        reg_tys2.push(1)
+        insts2.push(xt_const(i.to_u32(), .U64, i))
+    }
+    reg_tys2.push(1)
+    insts2.push(xt_inst(BirOp.Binary { dst: 369, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 0, rhs: 368 }))
+    let f2 = xt_fn(0, .None, [], 1, [], move reg_tys2, [xt_res(move insts2, 369)])
+    let frame2 = c.frame(m, f2, sig, .None)?
+    frame2.bytes = 32u64
+    for i in 0..370 { frame2.homes.cells[i].depth = 16u64 }
+    assert cft_is(check_stack_slots(m, mut memo, f2, sig, .None, frame2, true), .LiveOverlap(0u64, 369u64))
+}
+
+test "check_stack_slots accepts a shared-cell multi-block function with empty live_out blocks" {
+    let m = xt_base()
+    let b0 = xt_res([xt_const(0, .U64, 1)], 0)
+    b0.term = .Jump(1)
+    let b1 = xt_res([xt_const(1, .U64, 2)], 1)
+    b1.id = 1
+    let f = xt_fn(0, .None, [], 1, [], [1, 1], [b0, b1])
+    let sig = cft_sig(.X86_64Linux)
+    let c = cft_code(m, .X86_64Linux)
+    let memo = abi_memo(m)
+    let frame = c.frame(m, f, sig, .None)?
+    frame.bytes = 32u64
+    frame.homes.cells[0].depth = 16u64
+    frame.homes.cells[1].depth = 16u64
+    assert cft_ok(check_stack_slots(m, mut memo, f, sig, .None, frame, true))
+}
+
+test "check_stack_slots validates snapshot scratch region for chained and unchained captures (b2017)" {
+    let m = xt_base()
+    let buf_ty = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Buf { elem: 1 })
+    let fn_ty = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Closure { params: [], ret: 0 })
+    let cp = BirParam { name: "buf", slot: 0, ty: buf_ty, convention: .Read }
+    let callee = xt_fn(1, .None, [cp], 0, [xt_slot(0, "buf", buf_ty, .ParamValue)], [0], [
+        xt_res([xt_inst(BirOp.Const { dst: 0, value: BirLiteral.Unit })], 0),
+    ])
+    m.functions.push(BirFunctionEntry { def: 1, function: callee })
+    let caller = xt_fn(0, .None, [], 1, [], [buf_ty, fn_ty, 1], [xt_res([
+        xt_inst(BirOp.MakeStackFn { dst: 1, code: 1, captures: [xt_byval(0)] }),
+        xt_const(2, .U64, 0),
+    ], 2)])
+    caller.counted = .Some(cft_counts(caller))
+    let sig = cft_sig(.X86_64Linux)
+    let c = cft_code(m, .X86_64Linux)
+    let memo = abi_memo(m)
+
+    // Chained (task packet) snapshots require a disjoint, aligned scratch word.
+    let packet_sites = NativeProgram { owner: "packet" }
+    packet_sites.glue.insert(3, "probe")
+    packet_sites.thunks.insert(1, .Adapter("probe_thunk"))
+    packet_sites.packets.insert(1)
+    let packet = c.frame(m, caller, sig, .Some(packet_sites.clone()))?
+    assert packet.snapshots.len() == 1 && packet.snapshots[0].chain
+    assert cft_ok(check_stack_slots(m, mut memo, caller, sig, .Some(packet_sites.clone()), packet, true))
+
+    let missing = c.frame(m, caller, sig, .Some(packet_sites.clone()))?
+    missing.snapshots[0].scratch = 0i32
+    assert cft_is(check_stack_slots(m, mut memo, caller, sig, .Some(packet_sites.clone()), missing, true), .MissingFixedRegion)
+
+    let overlap = c.frame(m, caller, sig, .Some(packet_sites.clone()))?
+    overlap.snapshots[0].scratch = overlap.snapshots[0].head
+    assert cft_is(check_stack_slots(m, mut memo, caller, sig, .Some(packet_sites.clone()), overlap, true), .FixedOverlap)
+
+    let misaligned = c.frame(m, caller, sig, .Some(packet_sites.clone()))?
+    misaligned.snapshots[0].scratch = misaligned.snapshots[0].head + 4i32
+    assert cft_is(check_stack_slots(m, mut memo, caller, sig, .Some(packet_sites), misaligned, true), .FixedMisaligned)
+
+    // Unchained (synchronous) snapshots must not carry a scratch region.
+    let sync_sites = NativeProgram { owner: "sync" }
+    sync_sites.glue.insert(3, "probe")
+    sync_sites.thunks.insert(1, .Adapter("probe_thunk"))
+    let sync = c.frame(m, caller, sig, .Some(sync_sites.clone()))?
+    assert sync.snapshots.len() == 1 && !sync.snapshots[0].chain && sync.snapshots[0].scratch == 0i32
+    assert cft_ok(check_stack_slots(m, mut memo, caller, sig, .Some(sync_sites.clone()), sync, true))
+
+    let stray = c.frame(m, caller, sig, .Some(sync_sites.clone()))?
+    stray.snapshots[0].scratch = -8i32
+    assert cft_is(check_stack_slots(m, mut memo, caller, sig, .Some(sync_sites), stray, true), .UnexpectedFixedRegion)
+}

@@ -1,0 +1,1039 @@
+/// Bit reader refill, Kraft checks, fixed/dynamic Huffman table construction, and header decoding.
+namespace std.compress.deflate
+
+/// Zero-padded EOF refill kept out of line so every inline refill site stays compact.
+@cold
+@overflow(wrap)
+priv fn refill_tail(input: [u8], mut bits: Bits) {
+    if bits.count >= 56 { return }
+    let rem = input.len() - bits.at
+    let want = (63 - bits.count) >> 3
+    let take = if rem < want { rem } else { want }
+    if take == 0 { return }
+    let pad = [0u8; 8]
+    for i in 0..take { pad[i] = input[bits.at + i] }
+    bits.buffer |= std.bytes.load_u64_le(pad, 0) << (bits.count & 63)
+    bits.at += take
+    bits.count += take << 3
+}
+
+/// The low `count` bits are live. A word load can also see part of the next
+/// byte; advance only by whole bytes so the next refill ORs the same bits.
+/// At EOF the unused high bits are zero, never credited as input.
+@inline
+@overflow(wrap)
+priv fn refill(input: [u8], mut bits: Bits) {
+    if input.len() - bits.at >= 8 {
+        bits.buffer |= std.bytes.load_u64_le(input, bits.at) << (bits.count & 63)
+        bits.at += (63 ^ (bits.count & 63)) >> 3
+        bits.count |= 56
+    } else {
+        refill_tail(input, mut bits)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn read_bits(input: [u8], mut bits: Bits, count: u64) -> u64 fails { Error } {
+    if bits.count < count {
+        refill(input, mut bits)
+        if bits.count < count { fail Error.Truncated }
+    }
+    let value = bits.buffer & ((1u64 << count) - 1)
+    bits.buffer >>= count
+    bits.count -= count
+    value
+}
+
+/// Discard padding, not whole bytes prefetched from the next block or member.
+priv fn byte_position(bits: Bits) -> u64 { bits.at - (bits.count >> 3) }
+
+// Maximum root table width for whole-stream decoding (4096 main, 1024 back entries).
+priv const MAX_MOST: u64 = 12
+priv const MAX_MAIN_SIZE: u64 = 1 << MAX_MOST
+priv const MAX_BACK_SIZE: u64 = 1 << (MAX_MOST - 2)
+priv const MAX_COMBINED_SIZE: u64 = MAX_MAIN_SIZE + MAX_BACK_SIZE
+// Sentinel value in `totals` indicating EOB, reserved symbol, unassigned slot, or code wider than root.
+priv const NUMBER_TAG: u64 = 128
+
+// Return codes from `decode_span_soa` signaling lazy tail population of `lit_code` or `dist_code`.
+priv const NEED_LIT_TAIL: u64 = 1_000
+priv const NEED_DIST_TAIL: u64 = 1_001
+
+// Dummy back-copy distance for literal steps. With `before = 63`, `(word >> 63) & low`
+// adds 0 or 1, giving a distance of 64 or 65; since every literal step has `count >= 1`
+// and the fast loop requires `used >= STEP_AWAY`, `pos + count - dist >= 0` always holds,
+// and the 32-byte load stays one full cache line behind the preceding step's store.
+priv const STEP_AWAY: u64 = 64
+// Wider dummy back-copy distance for 12-bit tables to stay clear of the store queue on long streams.
+priv const STEP_AWAY_12: u64 = 128
+priv const FAST_IN_SLACK: u64 = 8
+priv const FAST_OUT_SLACK: u64 = 328
+priv const COPY_SLACK: u64 = 64
+// Minimum output offset for steady-state decoding without per-match distance-vs-pos checks.
+// Since Step.base and Step.low are u16, base + (word & low) <= 131_070 < 131_072.
+priv const FAST_STEADY_POS: u64 = 131_072
+
+// Incremental Adler-32 stride for zlib streams so checksummed bytes stay L2-resident on large outputs.
+priv const ADLER_SLICE: u64 = 65_536
+
+// 8-byte step entry paired with a 1-byte `totals` lane:
+// - `totals[i] < 128`:  in `main`, unified 1-literal (`count = 1, run = 0`), 2-literal
+//   (`count = 2, run = 0`), or fused non-overlapping short match (`count = 0, run = 3..=32`).
+//   In `back` / code-length tables, `totals[i] = width + extra` and `count = symbol`.
+// - `totals[i] == 128`: sentinel (EOB, reserved/unassigned, or code longer than table width).
+// - `totals[i] > 128`:  in `main`, split match (`totals[i] - 128 = len_bits + len_extra`).
+@derive(Copy)
+priv struct Step {
+    priv low: u16,
+    priv base: u16,
+    priv before: u8,
+    priv count: u8,
+    priv run: u8,
+    priv pad: u8,
+}
+
+@inline
+priv fn make_step(low: u64, base: u64, before: u64, count: u64, run: u64) -> Step {
+    Step { low: low.to_u16(), base: base.to_u16(), before: before.to_u8(), count: count.to_u8(), run: run.to_u8(), pad: 0 }
+}
+
+priv fn deflate_grow_u8(mut b: buf<u8>, used: u64, new_cap: u64) = @intrinsic("buf_grow_u8")
+
+@derive(Copy)
+enum Alphabet { CodeLengths, Literals, Distances }
+
+/// True when a non-oversubscribed 15-bit Kraft sum `acc_used` is valid for `alphabet`: complete,
+/// a lone 1-bit code for literals/distances, or empty for distances.
+@inline
+priv fn kraft_is_valid(acc_used: u32, count1: u32, alphabet: Alphabet) -> bool {
+    acc_used == 32_768u32
+        || (!(alphabet is .CodeLengths) && acc_used == 16_384u32 && count1 == 1u32)
+        || (alphabet is .Distances && acc_used == 0u32)
+}
+
+/// Count non-zero code lengths (`0..=15`) and validate canonical 15-bit Kraft balance for
+/// `alphabet`. Shared by streaming gzip decoding in `std.compress.gzip`; fails with
+/// `Error.Malformed` when `lengths` exceeds 288 symbols, contains a length above 15,
+/// oversubscribes the 15-bit space, or violates `alphabet`'s completeness rule.
+@inline
+fn kraft_counts(lengths: [u8], alphabet: Alphabet) -> ([u16; 16], u32, u64) fails { Error } {
+    if lengths.len() > 288u64 { fail Error.Malformed }
+    let counts: [u16; 16] = [0u16; 16]
+    for len in lengths {
+        if len > 15u8 { fail Error.Malformed }
+        counts[len.to_u64()] += 1u16
+    }
+    counts[0] = 0u16
+    let used: u32 = 0u32
+    let max_len: u64 = 0u64
+    let acc_used: u32 = 0u32
+    for i in 1..16u64 {
+        let c: u32 = counts[i].to_u32()
+        if c != 0u32 {
+            used += c
+            max_len = i
+            acc_used += c << (15u64 - i).to_u32()
+            if acc_used > 32_768u32 { fail Error.Malformed }
+        }
+    }
+    if !kraft_is_valid(acc_used, counts[1].to_u32(), alphabet) { fail Error.Malformed }
+    (counts, used, max_len)
+}
+
+/// Canonical Huffman description with cumulative 15-bit code-space thresholds and pre-reversed
+/// codewords, used both for doubling table fill and for the out-of-line slow fallback `code_find`.
+priv struct Code {
+    priv used: [u32; 16],
+    priv first: [u16; 17],
+    priv sorted: [u16; 1024],
+    priv words: [u16; 288],
+    priv max_len: u8,
+}
+
+priv fn code_empty() -> Code {
+    Code { used: [0u32; 16], first: [0u16; 17], sorted: [0u16; 1024], words: [0u16; 288], max_len: 0u8 }
+}
+
+@inline
+priv fn code_is_lone(code: Code) -> bool { code.used[15] == 16_384u32 && code.used[1] == 16_384u32 }
+
+@inline
+priv fn code_is_empty(code: Code) -> bool { code.used[15] == 0u32 }
+
+/// Populate `code` from `lengths` (at most 288 symbols, each `0..=15`). Returns `false` if any
+/// length exceeds 15 or the Kraft sum oversubscribes the 15-bit code space.
+@overflow(wrap)
+priv fn code_set(lengths: [u8], mut code: Code) -> bool {
+    let n = lengths.len()
+    if n > 288 { return false }
+    let counts = [0u32; 16]
+    let max_len: u64 = 0
+    for s in 0..n {
+        let w = lengths[s].to_u64()
+        if w > 15 { return false }
+        if w != 0 {
+            counts[w] += 1
+            if w > max_len { max_len = w }
+        }
+    }
+    code.used[0] = 0u32
+    code.first[0] = 0u16
+    code.first[1] = 0u16
+    let offsets = [0u32; 16]
+    let acc_used: u32 = 0u32
+    let acc_sym: u32 = 0u32
+    for len in 1..16u64 {
+        let c = counts[len]
+        acc_used += c << (15 - len).to_u32()
+        if acc_used > 32_768u32 { return false }
+        code.used[len] = acc_used
+        offsets[len] = acc_sym
+        acc_sym += c
+        code.first[len + 1] = acc_sym.to_u16()
+    }
+    for s in 0..n {
+        let w = lengths[s].to_u64() & 15u64
+        if w != 0u64 {
+            let idx = offsets[w].to_u64()
+            if idx < 288u64 {
+                code.sorted[idx] = s.to_u16()
+                offsets[w] = (idx + 1u64).to_u32()
+            }
+        }
+    }
+    let ml_cap = if max_len > 15u64 { 15u64 } else { max_len }
+    for len in 1..(ml_cap + 1u64) {
+        let lo = code.first[len].to_u64()
+        let hi = code.first[len + 1u64].to_u64()
+        if lo < hi && hi <= 288u64 {
+            let fwd: u32 = code.used[(len - 1u64) & 15u64] >> (15u64 - len).to_u32()
+            for k in lo..hi {
+                code.words[k] = reverse_bits(fwd, len).to_u16()
+                fwd += 1u32
+            }
+        }
+    }
+    code.max_len = max_len.to_u8()
+    true
+}
+
+/// Out-of-line canonical decode for codes wider than the root table, EOB, and unassigned slots.
+/// Returns `len | (symbol << 8)` on a hit, or `0` if the low 15 bits fall outside the assigned space.
+@cold
+@overflow(wrap)
+priv fn code_find(code: Code, word: u64) -> u64 {
+    let c: u32 = reverse_bits(word.to_u32(), 15)
+    if c >= code.used[15] { return 0u64 }
+    let len: u64 = 15u64
+    while len > 1u64 && c < code.used[len - 1] { len -= 1u64 }
+    let rank: u64 = ((c - code.used[len - 1]) >> (15u64 - len).to_u32()).to_u64()
+    let sym: u64 = code.sorted[code.first[len].to_u64() + rank].to_u64()
+    len | (sym << 8)
+}
+
+/// Validate canonical Kraft balance and populate `code.used`, `code.first`, `code.sorted`, and
+/// `code.words` only for lengths `1..=min(max_len, root_bits)`. Callers populate lengths strictly
+/// above `root_bits` lazily via `code_fill_tail` only if a slow fallback lookup actually needs one.
+/// Returns `0` if malformed (oversubscribed, incomplete, or disallowed empty), `1` if complete
+/// (all symbols have length `<= root_bits`), or `2` if valid with tail symbols `> root_bits`.
+@overflow(wrap)
+priv fn code_set_root(lengths: [u8], root_bits: u64, allow_empty: bool, mut code: Code) -> u8 {
+    let n = lengths.len()
+    if n > 288u64 || root_bits > 15u64 { return 0u8 }
+    let counts = [0u32; 16]
+    if n < 8u64 {
+        for s in 0..n {
+            counts[lengths[s].to_u64() & 15u64] += 1u32
+        }
+    } else {
+        let s: u64 = 0u64
+        let n8 = n - 8u64
+        while s <= n8 {
+            let w64 = std.bytes.load_u64_le(lengths, s)
+            if w64 != 0u64 {
+                counts[w64 & 15u64] += 1u32
+                counts[(w64 >> 8u64) & 15u64] += 1u32
+                counts[(w64 >> 16u64) & 15u64] += 1u32
+                counts[(w64 >> 24u64) & 15u64] += 1u32
+                counts[(w64 >> 32u64) & 15u64] += 1u32
+                counts[(w64 >> 40u64) & 15u64] += 1u32
+                counts[(w64 >> 48u64) & 15u64] += 1u32
+                counts[(w64 >> 56u64) & 15u64] += 1u32
+            }
+            s += 8u64
+        }
+        while s < n {
+            counts[lengths[s].to_u64() & 15u64] += 1u32
+            s += 1u64
+        }
+    }
+    code.used[0] = 0u32
+    code.first[0] = 0u16
+    code.first[1] = 0u16
+    // Route unused (w == 0) and tail (w > root_bits) symbols into the scratch half [512..800)
+    // upfront so the scatter loop stays branchless without a masked backfill loop.
+    let offsets = [512u32; 16]
+    let acc_used: u32 = 0u32
+    let acc_sym: u32 = 0u32
+    let max_len: u64 = 0u64
+    for len in 1..16u64 {
+        let c = counts[len]
+        if c != 0u32 { max_len = len }
+        acc_used += c << (15u64 - len).to_u32()
+        if acc_used > 32_768u32 { return 0u8 }
+        code.used[len] = acc_used
+        if len <= root_bits { offsets[len] = acc_sym }
+        acc_sym += c
+        code.first[len + 1u64] = acc_sym.to_u16()
+    }
+    if !kraft_is_valid(acc_used, counts[1], if allow_empty { .Distances } else { .Literals }) { return 0u8 }
+    code.max_len = max_len.to_u8()
+    let cap = if max_len < root_bits { max_len } else { root_bits }
+    if cap > 0u64 {
+        let sym: u64 = 0u64
+        if n > 32u64 {
+            let n8 = n - 8u64
+            while sym <= n8 {
+                let w64 = std.bytes.load_u64_le(lengths, sym)
+                if w64 != 0u64 {
+                    let w0 = w64 & 15u64; let i0 = offsets[w0].to_u64() & 1023u64; code.sorted[i0] = sym.to_u16(); offsets[w0] = (i0 + 1u64).to_u32()
+                    let w1 = (w64 >> 8u64) & 15u64; let i1 = offsets[w1].to_u64() & 1023u64; code.sorted[i1] = (sym + 1u64).to_u16(); offsets[w1] = (i1 + 1u64).to_u32()
+                    let w2 = (w64 >> 16u64) & 15u64; let i2 = offsets[w2].to_u64() & 1023u64; code.sorted[i2] = (sym + 2u64).to_u16(); offsets[w2] = (i2 + 1u64).to_u32()
+                    let w3 = (w64 >> 24u64) & 15u64; let i3 = offsets[w3].to_u64() & 1023u64; code.sorted[i3] = (sym + 3u64).to_u16(); offsets[w3] = (i3 + 1u64).to_u32()
+                    let w4 = (w64 >> 32u64) & 15u64; let i4 = offsets[w4].to_u64() & 1023u64; code.sorted[i4] = (sym + 4u64).to_u16(); offsets[w4] = (i4 + 1u64).to_u32()
+                    let w5 = (w64 >> 40u64) & 15u64; let i5 = offsets[w5].to_u64() & 1023u64; code.sorted[i5] = (sym + 5u64).to_u16(); offsets[w5] = (i5 + 1u64).to_u32()
+                    let w6 = (w64 >> 48u64) & 15u64; let i6 = offsets[w6].to_u64() & 1023u64; code.sorted[i6] = (sym + 6u64).to_u16(); offsets[w6] = (i6 + 1u64).to_u32()
+                    let w7 = (w64 >> 56u64) & 15u64; let i7 = offsets[w7].to_u64() & 1023u64; code.sorted[i7] = (sym + 7u64).to_u16(); offsets[w7] = (i7 + 1u64).to_u32()
+                }
+                sym += 8u64
+            }
+        }
+        while sym < n {
+            let w = lengths[sym].to_u64() & 15u64
+            let idx = offsets[w].to_u64() & 1023u64
+            code.sorted[idx] = sym.to_u16()
+            offsets[w] = (idx + 1u64).to_u32()
+            sym += 1u64
+        }
+        for len in 1..(cap + 1u64) {
+            let lo = code.first[len].to_u64()
+            let hi = code.first[len + 1u64].to_u64()
+            if lo < hi && hi <= 288u64 {
+                let fwd: u32 = code.used[(len - 1u64) & 15u64] >> (15u64 - len).to_u32()
+                if len <= 8u64 {
+                    let sh = (8u64 - len).to_u32()
+                    for k in lo..hi {
+                        code.words[k] = (REV8[(fwd & 255u32).to_u64()].to_u32() >> sh).to_u16()
+                        fwd += 1u32
+                    }
+                } else {
+                    for k in lo..hi {
+                        code.words[k] = reverse_bits(fwd, len).to_u16()
+                        fwd += 1u32
+                    }
+                }
+            }
+        }
+    }
+    if max_len <= root_bits { 1u8 } else { 2u8 }
+}
+
+/// Populates `code.sorted` only (not `code.words`, which `code_find` never reads) for symbols
+/// with length strictly greater than `root_bits`.
+@cold
+@overflow(wrap)
+priv fn code_fill_tail(lengths: [u8], root_bits: u64, mut code: Code) {
+    let n = lengths.len()
+    let ml = code.max_len.to_u64()
+    if n > 288u64 || ml <= root_bits || ml > 15u64 { return }
+    let offsets = [0u32; 16]
+    for len in (root_bits + 1u64)..(ml + 1u64) {
+        offsets[len] = code.first[len].to_u32()
+    }
+    for s in 0..n {
+        let w = lengths[s].to_u64() & 15u64
+        if w > root_bits && w <= ml {
+            let idx = offsets[w].to_u64()
+            if idx < 288u64 {
+                code.sorted[idx] = s.to_u16()
+                offsets[w] = (idx + 1u64).to_u32()
+            }
+        }
+    }
+}
+/// Fill a single-alphabet `(totals, steps)` table of width `bits` (`0..=10`) by doubling copy.
+/// Only `totals[0]` is initialized to `NUMBER_TAG`; unassigned and reserved (`>= max_sym`) slots
+/// inherit `NUMBER_TAG` through inline doubling without clearing the whole array.
+priv fn fill_number_table(
+    code: Code, bits: u64, max_sym: u64, bases: [u16], extras: [u8],
+    mut totals: [u8], mut steps: [Step],
+) {
+    if bits > 10u64 || bases.len() < max_sym || extras.len() < max_sym { return }
+    let tmask: u64 = (1u64 << bits) - 1u64
+    if tmask >= 4096u64 || totals.len() > (1u64 << 60) || steps.len() > (1u64 << 60) || totals.len() <= tmask || steps.len() <= tmask { return }
+    totals[0] = NUMBER_TAG.to_u8()
+    let size: u64 = 1u64
+    let ml = code.max_len.to_u64()
+    for len in 1..(bits + 1u64) {
+        // Keep the doubling ladder inline so `prove` preserves slice lengths and avoids a call.
+        if size == 0u64 || size > 2_048u64 || totals.len() < size * 2u64 || steps.len() < size * 2u64 { return }
+        if size == 1u64 {
+            totals[1] = totals[0]
+            steps[1] = steps[0]
+        } else if size == 2u64 {
+            std.bytes.store_u16_le_slice(mut totals, 2u64, std.bytes.load_u16_le(totals, 0u64))
+            steps[2] = steps[0]; steps[3] = steps[1]
+        } else if size == 4u64 {
+            std.bytes.store_u32_le_slice(mut totals, 4u64, std.bytes.load_u32_le(totals, 0u64))
+            steps[4] = steps[0]; steps[5] = steps[1]; steps[6] = steps[2]; steps[7] = steps[3]
+        } else if size == 8u64 {
+            std.bytes.store_u64_le_slice(mut totals, 8u64, std.bytes.load_u64_le(totals, 0u64))
+            steps[8] = steps[0]; steps[9] = steps[1]; steps[10] = steps[2]; steps[11] = steps[3]
+            steps[12] = steps[4]; steps[13] = steps[5]; steps[14] = steps[6]; steps[15] = steps[7]
+        } else if size == 16u64 {
+            std.simd.u8x16.store(std.simd.u8x16.load(totals, 0u64), mut totals, 16u64)
+            let wi: u64 = 0u64
+            while wi < 16u64 {
+                steps[16u64 + wi] = steps[wi]; steps[17u64 + wi] = steps[wi + 1u64]
+                steps[18u64 + wi] = steps[wi + 2u64]; steps[19u64 + wi] = steps[wi + 3u64]
+                wi += 4u64
+            }
+        } else if size >= 32u64 {
+            let wi: u64 = 0u64
+            let lim_t = size - 32u64
+            while wi <= lim_t {
+                let q0 = std.bytes.load_u64_le(totals, wi)
+                let q1 = std.bytes.load_u64_le(totals, wi + 8u64)
+                let q2 = std.bytes.load_u64_le(totals, wi + 16u64)
+                let q3 = std.bytes.load_u64_le(totals, wi + 24u64)
+                std.bytes.store_u64_le_slice(mut totals, size + wi, q0)
+                std.bytes.store_u64_le_slice(mut totals, size + wi + 8u64, q1)
+                std.bytes.store_u64_le_slice(mut totals, size + wi + 16u64, q2)
+                std.bytes.store_u64_le_slice(mut totals, size + wi + 24u64, q3)
+                wi += 32u64
+            }
+            let lim_s = size - 16u64
+            let wj: u64 = 0u64
+            while wj <= lim_s {
+                let a0 = steps[wj]; let a1 = steps[wj + 1u64]; let a2 = steps[wj + 2u64]; let a3 = steps[wj + 3u64]
+                let a4 = steps[wj + 4u64]; let a5 = steps[wj + 5u64]; let a6 = steps[wj + 6u64]; let a7 = steps[wj + 7u64]
+                let b0 = steps[wj + 8u64]; let b1 = steps[wj + 9u64]; let b2 = steps[wj + 10u64]; let b3 = steps[wj + 11u64]
+                let b4 = steps[wj + 12u64]; let b5 = steps[wj + 13u64]; let b6 = steps[wj + 14u64]; let b7 = steps[wj + 15u64]
+                steps[size + wj] = a0; steps[size + wj + 1u64] = a1; steps[size + wj + 2u64] = a2; steps[size + wj + 3u64] = a3
+                steps[size + wj + 4u64] = a4; steps[size + wj + 5u64] = a5; steps[size + wj + 6u64] = a6; steps[size + wj + 7u64] = a7
+                steps[size + wj + 8u64] = b0; steps[size + wj + 9u64] = b1; steps[size + wj + 10u64] = b2; steps[size + wj + 11u64] = b3
+                steps[size + wj + 12u64] = b4; steps[size + wj + 13u64] = b5; steps[size + wj + 14u64] = b6; steps[size + wj + 15u64] = b7
+                wj += 16u64
+            }
+        }
+        size <<= 1u64
+        if len <= ml {
+            let lo = code.first[len].to_u64()
+            let hi = code.first[len + 1u64].to_u64()
+            if lo < hi && hi <= 288u64 {
+                for k in lo..hi {
+                    let sym = code.sorted[k].to_u64()
+                    if sym < max_sym {
+                        let at = code.words[k].to_u64() & tmask
+                        let ex = extras[sym].to_u64() & 15u64
+                        totals[at] = (len + ex).to_u8()
+                        steps[at] = make_step((1u64 << ex) - 1u64, bases[sym].to_u64(), len, sym, 0u64)
+                    }
+                }
+            }
+        }
+    }
+}
+/// Fill the `main` SoA-split `(totals, steps)` table of width `bits` (`2..=12`) via doubling copy,
+/// fusing pairs of short literals (`w1 + w2 <= bits`) and non-overlapping short matches
+/// (`lw + lex + dw <= bits`, `run <= 32`, `dbase >= run`, max distance `<= max_window`).
+/// EOB (256), reserved symbols (286/287), unassigned slots, and codes wider than `bits` retain
+/// `NUMBER_TAG` and dispatch to `code_find`.
+@overflow(wrap)
+priv fn fill_main_table(
+    lit_code: Code, dist_code: Code, bits: u64, max_window: u64,
+    mut totals: [u8], mut steps: [Step],
+) {
+    if bits > 12u64 { return }
+    let tmask: u64 = (1u64 << bits) - 1u64
+    if tmask >= 4096u64 || totals.len() > (1u64 << 60) || steps.len() > (1u64 << 60) || totals.len() <= tmask || steps.len() <= tmask { return }
+    totals[0] = NUMBER_TAG.to_u8()
+    // Collect valid window-bounded distance symbols grouped by codeword width `1..=bits`.
+    let sd_first = [0u8; 16]
+    let sd_rev = [0u16; 32]
+    let sd_ex = [0u8; 32]
+    let sd_mask = [0u16; 32]
+    let sd_base = [0u16; 32]
+    let sd_n: u64 = 0
+    let dml = dist_code.max_len.to_u64()
+    if !code_is_empty(dist_code) {
+        let dcap = if dml < bits { dml } else { bits }
+        for dw in 1..(dcap + 1) {
+            sd_first[dw] = sd_n.to_u8()
+            let lo = dist_code.first[dw].to_u64()
+            let hi = dist_code.first[dw + 1].to_u64()
+            if hi > 288u64 { continue }
+            for k in lo..hi {
+                let sym = dist_code.sorted[k].to_u64()
+                if sym <= 29 {
+                    let dbase = DIST_BASE[sym].to_u64()
+                    let dex = DIST_EXTRA[sym].to_u64()
+                    if dbase + ((1u64 << dex) - 1) <= max_window && sd_n < 32u64 {
+                        sd_rev[sd_n] = dist_code.words[k]
+                        sd_ex[sd_n] = dex.to_u8()
+                        sd_mask[sd_n] = ((1u64 << dex) - 1u64).to_u16()
+                        sd_base[sd_n] = dbase.to_u16()
+                        sd_n += 1
+                    }
+                }
+            }
+            sd_first[dw + 1] = sd_n.to_u8()
+        }
+        let sdn_b = sd_n.to_u8()
+        for dw in 1..14u64 { if dw > dcap { sd_first[dw] = sdn_b } }
+    }
+
+    // Track short literals by width `sl_first[w]..sl_first[w+1]` and short match length symbols (`<= 32`).
+    let sl_first = [0u16; 16]
+    let sl_rev = [0u16; 256]
+    let sl_b = [0u8; 256]
+    let sl_n: u64 = 0
+    let min_lit: u64 = bits + 1
+
+    let sm_rev = [0u16; 16]
+    let sm_lw = [0u8; 16]
+    let sm_lex = [0u8; 16]
+    let sm_lbase = [0u8; 16]
+    let sm_n: u64 = 0
+
+    let lml = lit_code.max_len.to_u64()
+    let away: u64 = if bits == 12u64 { STEP_AWAY_12 } else { STEP_AWAY }
+    let size: u64 = 1
+    for len in 1..(bits + 1) {
+        // Keep the doubling ladder inline so `prove` preserves slice lengths and avoids a call.
+        if size == 0u64 || size > 2_048u64 || totals.len() < size * 2u64 || steps.len() < size * 2u64 { return }
+        if size == 1u64 {
+            totals[1] = totals[0]
+            steps[1] = steps[0]
+        } else if size == 2u64 {
+            std.bytes.store_u16_le_slice(mut totals, 2u64, std.bytes.load_u16_le(totals, 0u64))
+            steps[2] = steps[0]; steps[3] = steps[1]
+        } else if size == 4u64 {
+            std.bytes.store_u32_le_slice(mut totals, 4u64, std.bytes.load_u32_le(totals, 0u64))
+            steps[4] = steps[0]; steps[5] = steps[1]; steps[6] = steps[2]; steps[7] = steps[3]
+        } else if size == 8u64 {
+            std.bytes.store_u64_le_slice(mut totals, 8u64, std.bytes.load_u64_le(totals, 0u64))
+            steps[8] = steps[0]; steps[9] = steps[1]; steps[10] = steps[2]; steps[11] = steps[3]
+            steps[12] = steps[4]; steps[13] = steps[5]; steps[14] = steps[6]; steps[15] = steps[7]
+        } else if size == 16u64 {
+            std.simd.u8x16.store(std.simd.u8x16.load(totals, 0u64), mut totals, 16u64)
+            let wi: u64 = 0u64
+            while wi < 16u64 {
+                steps[16u64 + wi] = steps[wi]; steps[17u64 + wi] = steps[wi + 1u64]
+                steps[18u64 + wi] = steps[wi + 2u64]; steps[19u64 + wi] = steps[wi + 3u64]
+                wi += 4u64
+            }
+        } else if size >= 32u64 {
+            let wi: u64 = 0u64
+            let lim_t = size - 32u64
+            while wi <= lim_t {
+                let q0 = std.bytes.load_u64_le(totals, wi)
+                let q1 = std.bytes.load_u64_le(totals, wi + 8u64)
+                let q2 = std.bytes.load_u64_le(totals, wi + 16u64)
+                let q3 = std.bytes.load_u64_le(totals, wi + 24u64)
+                std.bytes.store_u64_le_slice(mut totals, size + wi, q0)
+                std.bytes.store_u64_le_slice(mut totals, size + wi + 8u64, q1)
+                std.bytes.store_u64_le_slice(mut totals, size + wi + 16u64, q2)
+                std.bytes.store_u64_le_slice(mut totals, size + wi + 24u64, q3)
+                wi += 32u64
+            }
+            let lim_s = size - 8u64
+            let wj: u64 = 0u64
+            while wj <= lim_s {
+                let a0 = steps[wj]; let a1 = steps[wj + 1u64]; let a2 = steps[wj + 2u64]; let a3 = steps[wj + 3u64]
+                let a4 = steps[wj + 4u64]; let a5 = steps[wj + 5u64]; let a6 = steps[wj + 6u64]; let a7 = steps[wj + 7u64]
+                steps[size + wj] = a0; steps[size + wj + 1u64] = a1; steps[size + wj + 2u64] = a2; steps[size + wj + 3u64] = a3
+                steps[size + wj + 4u64] = a4; steps[size + wj + 5u64] = a5; steps[size + wj + 6u64] = a6; steps[size + wj + 7u64] = a7
+                wj += 8u64
+            }
+        }
+        size <<= 1
+
+        // 1. Place single symbols of exact length `len`.
+        sl_first[len] = sl_n.to_u16()
+        if len <= lml {
+            let lo = lit_code.first[len].to_u64()
+            let hi = lit_code.first[len + 1].to_u64()
+            if lo < hi && hi <= 288u64 {
+            let k: u64 = lo
+            let tv1: u8 = len.to_u8()
+            // `lit_code.sorted[lo..hi]` is ascending, so all literals (`< 256`) precede EOB/lengths.
+            if lit_code.sorted[k].to_u64() < 256u64 {
+                if len < min_lit { min_lit = len }
+                if len + min_lit <= bits {
+                    while k < hi {
+                        let sym = lit_code.sorted[k].to_u64()
+                        if sym >= 256u64 { break }
+                        let rev = lit_code.words[k].to_u64()
+                        if sl_n < 256u64 {
+                            sl_rev[sl_n] = rev.to_u16()
+                            sl_b[sl_n] = sym.to_u8()
+                            sl_n += 1
+                        }
+                        let ra = rev & tmask; totals[ra] = tv1
+                        steps[ra] = make_step(sym, away, 63, 1, 0)
+                        k += 1u64
+                    }
+                } else {
+                    while k < hi {
+                        let sym = lit_code.sorted[k].to_u64()
+                        if sym >= 256u64 { break }
+                        let ra = lit_code.words[k].to_u64() & tmask
+                        totals[ra] = tv1
+                        steps[ra] = make_step(sym, away, 63, 1, 0)
+                        k += 1u64
+                    }
+                }
+            }
+            while k < hi {
+                let sym = lit_code.sorted[k].to_u64()
+                if sym >= 257u64 && sym <= 285u64 {
+                    let rev = lit_code.words[k].to_u64()
+                    let li = sym - 257
+                    let lbase = LENGTH_BASE[li].to_u64()
+                    let lex = LENGTH_EXTRA[li].to_u64()
+                    let ra = rev & tmask; totals[ra] = (NUMBER_TAG + len + lex).to_u8()
+                    steps[ra] = make_step((1u64 << lex) - 1, lbase, len, 0, 0)
+                    if sd_n > 0 && lbase <= 32 && len + lex < bits && sm_n < 16u64 {
+                        sm_rev[sm_n] = rev.to_u16()
+                        sm_lw[sm_n] = len.to_u8()
+                        sm_lex[sm_n] = lex.to_u8()
+                        sm_lbase[sm_n] = lbase.to_u8()
+                        sm_n += 1
+                    }
+                }
+                k += 1u64
+            }
+            }
+        }
+        sl_first[len + 1] = sl_n.to_u16()
+
+        // 2. Place fused 2-literal entries with `w1 + w2 == len`.
+        if min_lit * 2 <= len {
+            let hi_w = len - min_lit
+            for w1 in min_lit..(hi_w + 1) {
+                let w2 = len - w1
+                let a0 = sl_first[w1 & 15u64].to_u64()
+                let a1 = sl_first[(w1 + 1u64) & 15u64].to_u64()
+                let b0 = sl_first[w2 & 15u64].to_u64()
+                let b1 = sl_first[(w2 + 1u64) & 15u64].to_u64()
+                if a0 >= a1 || b0 >= b1 || a1 > 256u64 || b1 > 256u64 { continue }
+                let tv = len.to_u8()
+                let sh = w1 & 15u64
+                for j in b0..b1 {
+                    let r2 = sl_rev[j].to_u64() << sh
+                    let c2 = sl_b[j].to_u64() << 8u64
+                    for i in a0..a1 {
+                        let at = (r2 | sl_rev[i].to_u64()) & tmask
+                        totals[at] = tv
+                        steps[at] = make_step(sl_b[i].to_u64() | c2, away, 63u64, 2u64, 0u64)
+                    }
+                }
+            }
+        }
+
+        // 3. Place fused non-overlapping short matches with `lw + lex + dw == len`.
+        if sm_n > 0 && sm_n <= 16u64 {
+            for mi in 0..sm_n {
+                let lw = sm_lw[mi].to_u64()
+                let lex = sm_lex[mi].to_u64()
+                let after_len = lw + lex
+                if after_len >= len { continue }
+                let dw = len - after_len
+                let d0 = sd_first[dw & 15u64].to_u64()
+                let d1 = sd_first[(dw + 1u64) & 15u64].to_u64()
+                if d0 >= d1 || d1 > 32u64 { continue }
+                let lrev = sm_rev[mi].to_u64()
+                let lbase = sm_lbase[mi].to_u64()
+                let d_lo = d0
+                while d_lo < d1 && sd_base[d_lo].to_u64() < lbase { d_lo += 1u64 }
+                if d_lo >= d1 { continue }
+                if lex == 0u64 {
+                    for di in d_lo..d1 {
+                        let dbase = sd_base[di].to_u64()
+                        let at = (lrev | (sd_rev[di].to_u64() << after_len)) & tmask
+                        totals[at] = (len + sd_ex[di].to_u64()).to_u8()
+                        steps[at] = make_step(sd_mask[di].to_u64(), dbase, len, 0, lbase)
+                    }
+                } else {
+                    for e in 0..(1u64 << lex) {
+                        let mlen = lbase + e
+                        if mlen > 32u64 { break }
+                        while d_lo < d1 && sd_base[d_lo].to_u64() < mlen { d_lo += 1u64 }
+                        if d_lo >= d1 { break }
+                        let base_rev = lrev | (e << lw)
+                        for di in d_lo..d1 {
+                            let dbase = sd_base[di].to_u64()
+                            let at = (base_rev | (sd_rev[di].to_u64() << after_len)) & tmask
+                            totals[at] = (len + sd_ex[di].to_u64()).to_u8()
+                            steps[at] = make_step(sd_mask[di].to_u64(), dbase, len, 0, mlen)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn fixed_lit_lengths() -> [u8; 288] {
+    let lit = [8u8; 288]
+    for i in 144..256 { lit[i] = 9 }
+    for i in 256..280 { lit[i] = 7 }
+    lit
+}
+
+priv fn build_fixed_totals_9() -> [u8; 544] {
+    let lit = fixed_lit_lengths()
+    let totals = [128u8; 544]
+    let next = code_starts(code_counts(lit))
+    for sym in 0..288u64 {
+        let w = lit[sym].to_u64()
+        let c = next[w]; next[w] += 1
+        let tv: u8 = if sym < 256 { w.to_u8() }
+            else if sym == 256 || sym >= 286 { 128u8 }
+            else { (128 + w + LENGTH_EXTRA[sym - 257].to_u64()).to_u8() }
+        let at = reverse_bits(c, w).to_u64()
+        let step = 1u64 << w
+        while at < 512 { totals[at] = tv; at += step }
+    }
+    for sym in 0..30u64 {
+        let at = reverse_bits(sym.to_u32(), 5).to_u64()
+        totals[512 + at] = (5 + DIST_EXTRA[sym].to_u64()).to_u8()
+    }
+    totals
+}
+
+priv fn build_fixed_steps_9() -> [Step; 544] {
+    let lit = fixed_lit_lengths()
+    let steps = [make_step(0, 0, 0, 0, 0); 544]
+    let next = code_starts(code_counts(lit))
+    for sym in 0..288u64 {
+        let w = lit[sym].to_u64()
+        let c = next[w]; next[w] += 1
+        let sv = if sym < 256 { make_step(sym, STEP_AWAY, 63, 1, 0) }
+            else if sym == 256 || sym >= 286 { make_step(0, 0, 0, 0, 0) }
+            else {
+                let i = sym - 257
+                make_step((1u64 << LENGTH_EXTRA[i].to_u64()) - 1, LENGTH_BASE[i].to_u64(), w, 0, 0)
+            }
+        let at = reverse_bits(c, w).to_u64()
+        let step = 1u64 << w
+        while at < 512 { steps[at] = sv; at += step }
+    }
+    for sym in 0..30u64 {
+        let at = reverse_bits(sym.to_u32(), 5).to_u64()
+        let ex = DIST_EXTRA[sym].to_u64()
+        steps[512 + at] = make_step((1u64 << ex) - 1, DIST_BASE[sym].to_u64(), 5, sym, 0)
+    }
+    steps
+}
+
+priv fn build_fixed_lit_code() -> Code {
+    let c = code_empty()
+    let _ = code_set(fixed_lit_lengths(), mut c)
+    c
+}
+
+priv fn build_fixed_dist_code() -> Code {
+    let c = code_empty()
+    let d = [5u8; 32]
+    let _ = code_set(d, mut c)
+    c
+}
+
+// Sentinel entry for unassigned or longer-than-root codes in compact tiny-stream lookup tables.
+priv const COMPACT_NONE: u16 = 0xffffu16
+// Maximum root table widths for compact unfused tiny-stream dynamic decode (512 B lit + 128 B dist).
+priv const COMPACT_LIT_BITS: u64 = 8u64
+priv const COMPACT_DIST_BITS: u64 = 6u64
+// Streams whose `min(input.len(), options.max_out)` is at most this threshold use the compact
+// unfused `u16` tables instead of building the fused `Step` LUTs.
+priv const TINY_INFLATE_MAX: u64 = 384u64
+
+priv struct CompactMeta {
+    priv used: [u32; 16],
+    priv first: [u16; 17],
+    priv max_len: u8,
+    priv tail_ready: bool,
+}
+
+priv fn compact_meta_empty() -> CompactMeta {
+    CompactMeta { used: [0u32; 16], first: [0u16; 17], max_len: 0u8, tail_ready: false }
+}
+
+@inline
+priv fn compact_is_lone(m: CompactMeta) -> bool {
+    m.used[15] == 16_384u32 && m.used[1] == 16_384u32
+}
+
+priv fn build_fixed_lit_9() -> [u16; 512] {
+    let lit = fixed_lit_lengths()
+    let tbl = [COMPACT_NONE; 512]
+    let next = code_starts(code_counts(lit))
+    for sym in 0..288u64 {
+        let w = lit[sym].to_u64()
+        let c = next[w]; next[w] += 1u32
+        let entry = ((sym << 4u64) | w).to_u16()
+        let at = reverse_bits(c, w).to_u64()
+        let step = 1u64 << w
+        while at < 512u64 { tbl[at] = entry; at += step }
+    }
+    tbl
+}
+
+priv fn build_fixed_dist_5() -> [u16; 32] {
+    let tbl = [COMPACT_NONE; 32]
+    for sym in 0..32u64 {
+        let at = reverse_bits(sym.to_u32(), 5u64).to_u64()
+        tbl[at] = ((sym << 4u64) | 5u64).to_u16()
+    }
+    tbl
+}
+
+priv const FIXED_TOTALS_9: [u8; 544] = build_fixed_totals_9()
+priv const FIXED_STEPS_9: [Step; 544] = build_fixed_steps_9()
+priv const FIXED_LIT_9: [u16; 512] = build_fixed_lit_9()
+priv const FIXED_DIST_5: [u16; 32] = build_fixed_dist_5()
+priv const FIXED_LIT_CODE: Code = build_fixed_lit_code()
+priv const FIXED_DIST_CODE: Code = build_fixed_dist_code()
+// Run-length descriptor tables for dynamic block code-length decoding (symbols 0..=18).
+priv const RUN_EXTRAS: [u8; 19] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7]
+
+/// Choose maximum root table width from the whole-stream compressed input length.
+@inline
+priv fn pick_most(stream_len: u64) -> u64 {
+    if stream_len < 500u64 { 9u64 }
+    else if stream_len < 1_500u64 { 10u64 }
+    else if stream_len < 4_000u64 { 11u64 }
+    else { MAX_MOST }
+}
+
+/// Clamp per-block `(main_bits, back_bits)` using the EOB codeword length so short dynamic
+/// blocks avoid filling a full 4096-entry table. `eob_len` must be `>= 1`.
+@inline
+@overflow(wrap)
+priv fn block_bits(eob_len: u64, most: u64) -> (u64, u64) {
+    let raw = if eob_len > 1 { eob_len - 1 } else { 0 }
+    let cap = if most > 2 { most - 2 } else { 0 }
+    let back_bits = if raw < cap { raw } else { cap }
+    (back_bits + 2, back_bits)
+}
+
+/// Reads one dynamic Huffman block's 14-bit header and code lengths using a direct 128-entry
+/// stack precode table (`w | (tb << 3) | (ex << 7) | (sym << 10)`), bypassing `code_set`.
+@overflow(wrap)
+priv fn read_dynamic_lengths(
+    input: [u8], mut bits: Bits, mut lengths: [u8],
+) -> (u64, u64) fails { Error } {
+    if lengths.len() < 328u64 { fail Error.Malformed }
+    if bits.count < 14u64 {
+        refill(input, mut bits)
+        if bits.count < 14u64 { fail Error.Truncated }
+    }
+    let w = bits.buffer
+    let hlit = (w & 31u64) + 257u64
+    let hdist = ((w >> 5u64) & 31u64) + 1u64
+    if hlit > 286u64 || hdist > 30u64 { fail Error.Malformed }
+    let hclen = ((w >> 10u64) & 15u64) + 4u64
+    bits.buffer = w >> 14u64
+    bits.count -= 14u64
+
+    let code_lengths = [0u8; 32]
+    let cl_counts = [0u32; 8]
+    let need_cl = hclen * 3u64
+    if bits.count < 54u64 { refill(input, mut bits) }
+    if bits.count >= need_cl {
+        let bw = bits.buffer
+        for i in 0..hclen {
+            let cw = bw & 7u64
+            code_lengths[CL_ORDER[i].to_u64() & 31u64] = cw.to_u8()
+            cl_counts[cw] += 1u32
+            bw >>= 3u64
+        }
+        bits.buffer = bw
+        bits.count -= need_cl
+    } else if bits.count >= 54u64 && hclen == 19u64 {
+        let bw = bits.buffer
+        for i in 0..18u64 {
+            let cw = bw & 7u64
+            code_lengths[CL_ORDER[i].to_u64() & 31u64] = cw.to_u8()
+            cl_counts[cw] += 1u32
+            bw >>= 3u64
+        }
+        bits.buffer = bw
+        bits.count -= 54u64
+        if bits.count < 3u64 {
+            refill(input, mut bits)
+            if bits.count < 3u64 { fail Error.Truncated }
+        }
+        let cw = bits.buffer & 7u64
+        code_lengths[CL_ORDER[18].to_u64() & 31u64] = cw.to_u8()
+        cl_counts[cw] += 1u32
+        bits.buffer >>= 3u64
+        bits.count -= 3u64
+    } else {
+        for i in 0..hclen {
+            if bits.count < 3u64 {
+                refill(input, mut bits)
+                if bits.count < 3u64 { fail Error.Truncated }
+            }
+            let cw = bits.buffer & 7u64
+            code_lengths[CL_ORDER[i].to_u64() & 31u64] = cw.to_u8()
+            cl_counts[cw] += 1u32
+            bits.buffer >>= 3u64
+            bits.count -= 3u64
+        }
+    }
+    let next = [0u32; 8]
+    let left: i32 = 1i32
+    let code_acc: u32 = 0u32
+    let max_cl: u64 = 1u64
+    for len in 1..8u64 {
+        next[len] = code_acc
+        let c = cl_counts[len]
+        if c != 0u32 { max_cl = len }
+        left = left * 2i32 - c.to_i32()
+        if left < 0i32 { fail Error.Malformed }
+        code_acc = (code_acc + c) << 1u32
+    }
+    if left != 0i32 { fail Error.Malformed }
+
+    let cl_size: u64 = 1u64 << max_cl
+    let cl_mask: u64 = cl_size - 1u64
+    let cl_tbl = [0u16; 128]
+    for sym in 0..19u64 {
+        let cw = code_lengths[sym].to_u64() & 7u64
+        if cw == 0u64 { continue }
+        let c = next[cw]
+        next[cw] = c + 1u32
+        let ex = RUN_EXTRAS[sym].to_u64()
+        let tb = cw + ex
+        let entry = (tb | (cw << 4u64) | (ex << 7u64) | (sym << 10u64)).to_u16()
+        let at = REV8[(c & 127u32).to_u64()].to_u64() >> (8u64 - cw)
+        let step = 1u64 << cw
+        while at < cl_size {
+            cl_tbl[at] = entry
+            at += step
+        }
+    }
+
+    let zv = std.simd.u8x32.splat(0u8)
+    let z: u64 = 0u64
+    while z <= 288u64 {
+        std.simd.u8x32.store(zv, mut lengths, z)
+        z += 32u64
+    }
+    std.bytes.store_u64_le_slice(mut lengths, 320u64, 0u64)
+
+    let total = hlit + hdist
+    let n: u64 = 0u64
+    let last: u64 = 0u64
+    let in_len = input.len()
+    if in_len >= 8u64 {
+        let in_safe = in_len - 8u64
+        let at = bits.at
+        let buffer = bits.buffer
+        let count = bits.count
+        while n < total && at <= in_safe {
+            if count < 35u64 {
+                buffer |= std.bytes.load_u64_le(input, at) << (count & 63u64)
+                at += (63u64 ^ (count & 63u64)) >> 3u64
+                count |= 56u64
+            }
+            let entry = cl_tbl[buffer & cl_mask].to_u64()
+            let tb = entry & 15u64
+            let sym = entry >> 10u64
+            if sym <= 15u64 {
+                buffer >>= tb; count -= tb; lengths[n] = sym.to_u8(); last = sym; n += 1u64
+                if n < total {
+                    let e2 = cl_tbl[buffer & cl_mask].to_u64()
+                    let s2 = e2 >> 10u64
+                    if s2 <= 15u64 {
+                        let tb2 = e2 & 15u64
+                        buffer >>= tb2; count -= tb2; lengths[n] = s2.to_u8(); last = s2; n += 1u64
+                        if n < total {
+                            let e3 = cl_tbl[buffer & cl_mask].to_u64()
+                            let s3 = e3 >> 10u64
+                            if s3 <= 15u64 {
+                                let tb3 = e3 & 15u64
+                                buffer >>= tb3; count -= tb3; lengths[n] = s3.to_u8(); last = s3; n += 1u64
+                                if n < total {
+                                    let e4 = cl_tbl[buffer & cl_mask].to_u64()
+                                    let s4 = e4 >> 10u64
+                                    if s4 <= 15u64 {
+                                        let tb4 = e4 & 15u64
+                                        buffer >>= tb4; count -= tb4; lengths[n] = s4.to_u8(); last = s4; n += 1u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let cw = (entry >> 4u64) & 7u64
+                let ex = (entry >> 7u64) & 7u64
+                let base: u64 = if sym == 18u64 { 11u64 } else { 3u64 }
+                let rep = base + ((buffer >> cw) & ((1u64 << ex) - 1u64))
+                buffer >>= tb
+                count -= tb
+                if rep > total - n { fail Error.Malformed }
+                if sym == 16u64 {
+                    if n == 0u64 { fail Error.Malformed }
+                    std.bytes.store_u64_le_slice(mut lengths, n, last * 0x0101_0101_0101_0101u64)
+                } else {
+                    std.bytes.store_u64_le_slice(mut lengths, n, 0u64)
+                    last = 0u64
+                }
+                n += rep
+            }
+        }
+        bits = Bits { at, buffer, count }
+    }
+    while n < total {
+        if bits.count < 14u64 { refill(input, mut bits) }
+        let entry = cl_tbl[bits.buffer & cl_mask].to_u64()
+        let tb = entry & 15u64
+        if tb > bits.count { fail Error.Truncated }
+        let sym = entry >> 10u64
+        if sym <= 15u64 {
+            bits.buffer >>= tb
+            bits.count -= tb
+            lengths[n] = sym.to_u8()
+            last = sym
+            n += 1u64
+        } else {
+            let cw = (entry >> 4u64) & 7u64
+            let ex = (entry >> 7u64) & 7u64
+            let base: u64 = if sym == 18u64 { 11u64 } else { 3u64 }
+            let rep = base + ((bits.buffer >> cw) & ((1u64 << ex) - 1u64))
+            bits.buffer >>= tb
+            bits.count -= tb
+            if rep > total - n { fail Error.Malformed }
+            if sym == 16u64 {
+                if n == 0u64 { fail Error.Malformed }
+                std.bytes.store_u64_le_slice(mut lengths, n, last * 0x0101_0101_0101_0101u64)
+            } else {
+                std.bytes.store_u64_le_slice(mut lengths, n, 0u64)
+                last = 0u64
+            }
+            n += rep
+        }
+    }
+    if lengths[256] == 0u8 { fail Error.Malformed }
+    (hlit, total)
+}
+pub const LENGTH_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+pub const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+pub const DIST_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+pub const DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]

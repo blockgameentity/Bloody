@@ -1,0 +1,927 @@
+/// Read-only attribute stripping, POSIX-semantics unlink and rename, hardlink, and
+/// `rmdir` handle/path helpers for `pal_win_fs.blood`.
+namespace std;
+
+/// Win32 removal operation shared by single-handle `unlink` and `rmdir` paths.
+@derive(Copy)
+priv enum WinMutateOp {
+    DeleteFile,
+    RemoveDir,
+}
+
+/// Retries a path mutation via `attempt_op` (`None` on success, `Some(gle)` on failure) across 7
+/// attempts with `WIN_BACKOFF_MS` backoff on transient `ERROR_SHARING_VIOLATION` /
+/// `ERROR_ACCESS_DENIED`, invoking `strip_ro` on `ERROR_ACCESS_DENIED`. When `strip_ro` succeeds
+/// on the final attempt (`attempt == 6`), performs one explicit final retry instead of exiting
+/// with a stale `ERROR_ACCESS_DENIED`.
+priv fn win_retry_readonly_loop(
+    attempt_op: || -> Option<u32>,
+    strip_ro: || -> bool,
+    sleep_ms: |u64| -> (),
+) -> Option<u32> {
+    let last_gle: u32 = 0u32
+    for attempt in 0u64..7u64 {
+        let gle: u32 = match attempt_op() {
+            Option.None => return Option.None,
+            Option.Some(code) => code,
+        }
+        last_gle = gle
+        if gle == WIN_ERR_ACCESS_DENIED && strip_ro() {
+            if attempt == 6u64 {
+                return attempt_op()
+            }
+            continue
+        }
+        if (gle == WIN_ERR_SHARING_VIOLATION || gle == WIN_ERR_ACCESS_DENIED) && attempt < 6u64 {
+            sleep_ms(WIN_BACKOFF_MS[attempt])
+            continue
+        }
+        break ()
+    }
+    Option.Some(last_gle)
+}
+
+/// Verifies the trailing NUL unit of an encoded wide path *after* a Win32 call so the caller's
+/// `stk` / `heap` backing storage remains live for the duration of the raw-pointer call.
+priv fn win_wide_keep_alive_nul(enc: std.sys.WinWideEncoded, stk: std.sys.WinWideScratch, heap: [u16]) -> bool {
+    match enc.storage {
+        std.sys.WinWideStorage.Stack => enc.len < std.sys.WIN_WIDE_SCRATCH_CAP && stk.units[enc.len] == 0u16,
+        std.sys.WinWideStorage.Heap => enc.len < heap.len && heap[enc.len] == 0u16,
+    }
+}
+
+/// Which filesystem entry kinds may have `FILE_ATTRIBUTE_READONLY` stripped on retry.
+@derive(Copy, Eq)
+priv enum ReadonlyStripScope {
+    NonDirectoryOnly,
+    AllowDirectory,
+}
+
+/// Whether `attrs` and `nlink` permit clearing `FILE_ATTRIBUTE_READONLY` under `scope`:
+/// requires `nlink == 1` (refusing multi-linked files whose shared attributes would affect
+/// sibling hard links, as well as `nlink == 0` when unlinked or unavailable), and under
+/// `.NonDirectoryOnly` refuses directories while allowing single-link file reparse points
+/// (handles are opened with `OPEN_REPARSE_POINT`, modifying only the reparse point itself).
+priv fn win_can_clear_readonly(attrs: u32, nlink: u32, scope: ReadonlyStripScope) -> bool {
+    if (attrs & WIN_ATTR_READONLY) == 0 || nlink != 1 { return false }
+    if scope is .NonDirectoryOnly && (attrs & WIN_ATTR_DIRECTORY) != 0 { return false }
+    true
+}
+
+/// Sets `file_attributes` on already-open handle `h` via `FileBasicInfo` without changing
+/// timestamps. Returns `true` on success.
+priv fn win_set_handle_attrs(h: u64, file_attributes: u32) -> bool {
+    if std.os.target() is .Windows {
+        let basic = std.sys.WinFileBasicInfo {
+            creation_time: 0,
+            last_access_time: 0,
+            last_write_time: 0,
+            change_time: 0,
+            file_attributes,
+            _pad: 0,
+        }
+        let ptr = std.rt.win_opt_ptr(win_basic_info_addr(basic))
+        let sok = provide { WinFsSys } {
+            WinFsSys.set_file_information_by_handle(
+                h, WIN_FILE_INFO_BASIC, ptr, WIN_FBI_SIZE.to_u32(),
+            )
+        }
+        sok != 0
+    } else {
+        false
+    }
+}
+
+/// Clears `FILE_ATTRIBUTE_READONLY` directly on the already-open handle `h` via `@repr(C)`
+/// [[std.sys.WinFileBasicInfo]] when [[win_can_clear_readonly]] holds. Never re-resolves a
+/// pathname (preventing TOCTOU swaps) and never clears `READONLY` unless `nlink == 1`.
+priv fn win_clear_readonly_handle(
+    h: u64,
+    attrs: u32,
+    nlink: u32,
+    scope: ReadonlyStripScope,
+) -> bool {
+    if !win_can_clear_readonly(attrs, nlink, scope) { return false }
+    let next = attrs & ~WIN_ATTR_READONLY
+    let final_attrs = if next == 0 { WIN_ATTR_NORMAL } else { next }
+    win_set_handle_attrs(h, final_attrs)
+}
+
+/// Outcome of [[win_strip_readonly_wide]], carrying the cleared entry's verified `FileId` so a
+/// failed caller can restore `FILE_ATTRIBUTE_READONLY` without altering a swapped-in entry.
+@derive(Copy)
+priv enum WinStrippedReadonly {
+    Unchanged,
+    Cleared { id: std.sys.FileId },
+}
+
+/// Strips `FILE_ATTRIBUTE_READONLY` on `path_ptr` if permitted by `scope`, single-link
+/// (`nlink == 1`), and backed by a `FileIdInfo` identity, performing every check and the
+/// `FileBasicInfo` update on the same opened handle without re-resolving the pathname. Fails
+/// closed with `.Unchanged` when `FileIdInfo` is unavailable so callers never clear an attribute
+/// they cannot safely restore to the same object.
+priv fn win_strip_readonly_wide(path_ptr: u64, scope: ReadonlyStripScope) -> WinStrippedReadonly {
+    if std.os.target() is .Windows {
+        let h: u64 = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.create_file_w(
+                std.rt.win_opt_ptr(path_ptr),
+                WIN_FILE_READ_ATTRIBUTES | WIN_FILE_WRITE_ATTRIBUTES,
+                std.sys.WIN_SHARE_ALL,
+                .None,
+                WIN_OPEN_EXISTING,
+                WIN_FLAG_OPEN_REPARSE_POINT | WIN_FLAG_BACKUP_SEMANTICS,
+                0,
+            )
+        }
+        if h == std.os.WIN_INVALID_HANDLE { return .Unchanged }
+        let info: std.sys.WinByHandleFileInfo = win_zero_bhfi()
+        let iok: i32 = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.get_file_information_by_handle(h, mut info)
+        }
+        let out: WinStrippedReadonly =
+            if iok != 0 && win_can_clear_readonly(info.attrs, info.nlink, scope) {
+                if win_query_file_id_info(h) is .Some(id)
+                    && win_clear_readonly_handle(h, info.attrs, info.nlink, scope)
+                {
+                    .Cleared(id)
+                } else {
+                    .Unchanged
+                }
+            } else {
+                .Unchanged
+            }
+        let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+        out
+    } else {
+        .Unchanged
+    }
+}
+
+/// Best-effort restoration of `FILE_ATTRIBUTE_READONLY` on already-open handle `h` when `scope`
+/// permits, preserving all other current attributes and leaving timestamps untouched.
+priv fn win_restore_readonly_handle(h: u64, scope: ReadonlyStripScope) {
+    if std.os.target() is .Windows {
+        let cur = win_zero_bhfi()
+        let ok = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.get_file_information_by_handle(h, mut cur)
+        }
+        if ok == 0 || (cur.attrs & WIN_ATTR_READONLY) != 0 { return }
+        if scope is .NonDirectoryOnly && (cur.attrs & WIN_ATTR_DIRECTORY) != 0 { return }
+        let restore = (cur.attrs & ~WIN_ATTR_NORMAL) | WIN_ATTR_READONLY
+        let _ = win_set_handle_attrs(h, restore)
+    }
+}
+
+/// Best-effort restoration of `FILE_ATTRIBUTE_READONLY` on `path_ptr` without following reparse
+/// points, skipping the update unless the entry's `FileId` is available and equals `expected_id`.
+priv fn win_restore_readonly_wide(
+    path_ptr: u64,
+    expected_id: std.sys.FileId,
+    scope: ReadonlyStripScope,
+) {
+    if std.os.target() is .Windows {
+        let (h, _) = win_rename_open_nofollow(
+            path_ptr, WIN_FILE_READ_ATTRIBUTES | WIN_FILE_WRITE_ATTRIBUTES,
+        )
+        if h == std.os.WIN_INVALID_HANDLE { return }
+        defer win_rename_close(h)
+        let .Some(got) = win_query_file_id_info(h) else { return }
+        if got != expected_id { return }
+        win_restore_readonly_handle(h, scope)
+    }
+}
+
+/// Attempts `SetFileInformationByHandle(FileDispositionInfoEx, DELETE | POSIX_SEMANTICS)` on `h`,
+/// using Arena-allocated buffers (zero heap allocation). Returns `.None` on success or `.Some(gle)`
+/// with the failing Win32 error code.
+priv fn win_try_posix_disposition(h: u64) -> Option<u32> {
+    if std.os.target() is .Windows {
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(WIN_FDIX_SIZE, 0u8)
+            let flags = WIN_DISP_DELETE | WIN_DISP_POSIX | WIN_DISP_IGNORE_RO
+            std.bytes.store_u32_le_slice(mut buf, WIN_FDIX_OFF_FLAGS, flags)
+            let ok1 = provide { WinFsSys } {
+                WinFsSys.set_file_information_by_handle(
+                    h, WIN_FILE_INFO_DISPOSITION_EX,
+                    std.rt.win_opt_ptr(win_fs_u8_ptr(buf)), WIN_FDIX_SIZE.to_u32(),
+                )
+            }
+            if ok1 != 0 { return .None }
+            let gle = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            if gle == WIN_ERR_INVALID_PARAMETER {
+                let plain = WIN_DISP_DELETE | WIN_DISP_POSIX
+                std.bytes.store_u32_le_slice(mut buf, WIN_FDIX_OFF_FLAGS, plain)
+                let ok2 = provide { WinFsSys } {
+                    WinFsSys.set_file_information_by_handle(
+                        h, WIN_FILE_INFO_DISPOSITION_EX,
+                        std.rt.win_opt_ptr(win_fs_u8_ptr(buf)), WIN_FDIX_SIZE.to_u32(),
+                    )
+                }
+                if ok2 != 0 { return .None }
+                let gle2 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+                return .Some(gle2)
+            }
+            .Some(gle)
+        }
+    } else {
+        .Some(0)
+    }
+}
+
+/// Attempts legacy `SetFileInformationByHandle(FileDispositionInfo, TRUE)` on `h`. Returns `.None`
+/// on success or `.Some(gle)` with the failing Win32 error code.
+priv fn win_set_legacy_disposition(h: u64) -> Option<u32> {
+    if std.os.target() is .Windows {
+        provide { std.mem.Arena } {
+            let disp = std.slice.new<u8>(WIN_FDI_SIZE, 1)
+            let ok = provide { WinFsSys } {
+                WinFsSys.set_file_information_by_handle(
+                    h, WIN_FILE_INFO_DISPOSITION,
+                    std.rt.win_opt_ptr(win_fs_u8_ptr(disp)), WIN_FDI_SIZE.to_u32(),
+                )
+            }
+            if ok != 0 {
+                .None
+            } else {
+                let gle = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+                .Some(gle)
+            }
+        }
+    } else {
+        .Some(0)
+    }
+}
+
+/// Deletes an already-open handle `h` directly via `FileDispositionInfoEx`, falling back to
+/// `FileDispositionInfo` on that SAME handle (never re-resolving any pathname) with bounded
+/// retries on transient `ERROR_SHARING_VIOLATION` / `ERROR_ACCESS_DENIED`. Clears
+/// `FILE_ATTRIBUTE_READONLY` (when permitted by `scope` and refreshed `nlink == 1`) only after
+/// disposition returns `ERROR_ACCESS_DENIED`, and performs a best-effort restore of only the
+/// `READONLY` bit against refreshed attributes if deletion still fails.
+priv fn win_delete_open_handle(h: u64, scope: ReadonlyStripScope) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let stripped = false
+        let failed = win_retry_readonly_loop(
+            { =>
+                match win_try_posix_disposition(h) {
+                    .None => .None,
+                    .Some(gle) => if gle == WIN_ERR_DIR_NOT_EMPTY {
+                        .Some(gle)
+                    } else {
+                        win_set_legacy_disposition(h)
+                    },
+                }
+            },
+            { =>
+                if stripped {
+                    false
+                } else if std.os.target() is .Windows {
+                    let cur = win_zero_bhfi()
+                    let ok = provide { std.rt.WinKernelSys } {
+                        std.rt.WinKernelSys.get_file_information_by_handle(h, mut cur)
+                    }
+                    if ok != 0 && win_clear_readonly_handle(h, cur.attrs, cur.nlink, scope) {
+                        stripped = true
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            },
+            { ms => provide { std.os.Libc } { std.sys.win_sleep_ns(ms * 1_000_000) } },
+        )
+        if failed is .Some(gle) {
+            if stripped {
+                win_restore_readonly_handle(h, scope)
+            }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Whether open no-follow handle `h` with `attrs` is a real directory rather than a non-directory
+/// or name-surrogate reparse point (symlink or junction). Fails closed when a directory reparse
+/// point's tag cannot be read.
+priv fn win_is_real_dir_handle(h: u64, attrs: u32) -> bool fails { std.os.Errno } {
+    if (attrs & WIN_ATTR_DIRECTORY) == 0 {
+        return false
+    }
+    if (attrs & WIN_ATTR_REPARSE_POINT) == 0 {
+        return true
+    }
+    let tag = win_query_reparse_tag_strict(h)?
+    !std.sys.win_is_symlink_or_junction(attrs, tag)
+}
+
+/// Rejects non-directories and name-surrogate reparse points (symlinks and junctions) with
+/// `ENOTDIR` on an already-open no-follow handle.
+priv fn win_require_real_dir_handle(h: u64, attrs: u32) fails { std.os.Errno } {
+    if !win_is_real_dir_handle(h, attrs)? {
+        fail std.os.Errno { code: std.os.ENOTDIR }
+    }
+}
+
+/// Classifies an already-open no-follow handle `h` for `op` and deletes it on that same handle
+/// before closing `h`. Fails closed when metadata or a directory reparse tag cannot be queried,
+/// and never clears `FILE_ATTRIBUTE_READONLY` before confirming `op` matches the entry kind.
+priv fn win_delete_checked_handle(h: u64, op: WinMutateOp) fails { std.os.Errno } {
+    defer win_rename_close(h)
+    if std.os.target() is .Windows {
+        let info = win_zero_bhfi()
+        let iok = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.get_file_information_by_handle(h, mut info)
+        }
+        if iok == 0 {
+            let gle = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+        let scope: ReadonlyStripScope = match op {
+            .RemoveDir => {
+                win_require_real_dir_handle(h, info.attrs)?
+                .AllowDirectory
+            },
+            .DeleteFile => {
+                if win_is_real_dir_handle(h, info.attrs)? {
+                    fail std.os.Errno { code: std.os.EISDIR }
+                }
+                if (info.attrs & WIN_ATTR_DIRECTORY) != 0 {
+                    .AllowDirectory
+                } else {
+                    .NonDirectoryOnly
+                }
+            },
+        }
+        win_delete_open_handle(h, scope)?
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Opens `path_ptr` without following a final reparse point for single-handle deletion. Falls back
+/// without `FILE_WRITE_ATTRIBUTES` on `ERROR_ACCESS_DENIED` when the caller holds only `DELETE` and
+/// `FILE_READ_ATTRIBUTES`.
+priv fn win_open_delete_nofollow(path_ptr: u64) -> (u64, u32) {
+    let base = WIN_DELETE | WIN_FILE_READ_ATTRIBUTES
+    let (h, gle) = win_rename_open_nofollow(path_ptr, base | WIN_FILE_WRITE_ATTRIBUTES)
+    if h == std.os.WIN_INVALID_HANDLE && gle == WIN_ERR_ACCESS_DENIED {
+        return win_rename_open_nofollow(path_ptr, base)
+    }
+    (h, gle)
+}
+
+/// Next action after `win_open_delete_nofollow` returns `ERROR_ACCESS_DENIED` or
+/// `ERROR_SHARING_VIOLATION`.
+@derive(Copy)
+priv enum WinDeleteProbe {
+    Reject(i32),
+    DeleteFileFallback,
+    RetryOpen,
+}
+
+/// Inspects `path_ptr` without `DELETE` access after a denied or sharing-locked open so kind
+/// mismatches fail promptly and `DeleteFile` calls denied `FILE_READ_ATTRIBUTES` (including when
+/// `GetFileAttributesExW` is also denied) can attempt a single `DeleteFileW`. `RemoveDir` never
+/// falls back to `DeleteFileW` or `RemoveDirectoryW`.
+priv fn win_probe_denied_remove(path_ptr: u64, op: WinMutateOp, gle: u32) -> WinDeleteProbe {
+    let (h_ro, _) = win_rename_open_nofollow(path_ptr, WIN_FILE_READ_ATTRIBUTES)
+    if h_ro != std.os.WIN_INVALID_HANDLE {
+        defer win_rename_close(h_ro)
+        let meta = match (try win_rename_query_meta(h_ro)) {
+            .Ok(v) => v,
+            .Err => return .RetryOpen,
+        }
+        let is_real_dir = meta.kind is .Dir
+        return match op {
+            .RemoveDir => if is_real_dir { .RetryOpen } else { .Reject(std.os.ENOTDIR) },
+            .DeleteFile => if is_real_dir { .Reject(std.os.EISDIR) } else { .RetryOpen },
+        }
+    }
+    match win_rename_attr_kind(path_ptr) {
+        .Some(.Dir) => if op is .DeleteFile { .Reject(std.os.EISDIR) } else { .RetryOpen },
+        .Some(.File) | .Some(.ReparseNonDir) => match op {
+            .RemoveDir => .Reject(std.os.ENOTDIR),
+            .DeleteFile => if gle == WIN_ERR_ACCESS_DENIED {
+                .DeleteFileFallback
+            } else {
+                .RetryOpen
+            },
+        },
+        .None => if op is .DeleteFile && gle == WIN_ERR_ACCESS_DENIED {
+            .DeleteFileFallback
+        } else {
+            .RetryOpen
+        },
+    }
+}
+
+/// Removes `path_ptr` via a single `OPEN_REPARSE_POINT` handle with bounded `WIN_BACKOFF_MS`
+/// retries on transient `ERROR_SHARING_VIOLATION` and `ERROR_ACCESS_DENIED`.
+priv fn win_remove_ptr(path_ptr: u64, op: WinMutateOp) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let backoff: u64 = 0
+        loop {
+            let (h, gle) = win_open_delete_nofollow(path_ptr)
+            if h != std.os.WIN_INVALID_HANDLE {
+                win_delete_checked_handle(h, op)?
+                return
+            }
+            if gle != WIN_ERR_ACCESS_DENIED && gle != WIN_ERR_SHARING_VIOLATION {
+                fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+            }
+            let last_gle = gle
+            match win_probe_denied_remove(path_ptr, op, gle) {
+                .Reject(code) => fail std.os.Errno { code },
+                .DeleteFileFallback => {
+                    // DeleteFileW opens with FILE_NON_DIRECTORY_FILE and does not strip
+                    // FILE_ATTRIBUTE_READONLY, so directories and directory reparse points remain
+                    // protected even across a concurrent swap.
+                    let ok = provide { WinFsSys } {
+                        WinFsSys.delete_file_w(std.rt.win_opt_ptr(path_ptr))
+                    }
+                    if ok != 0 { return }
+                    let dgle = provide { std.rt.WinKernelSys } {
+                        std.rt.WinKernelSys.get_last_error()
+                    }
+                    if dgle != WIN_ERR_ACCESS_DENIED && dgle != WIN_ERR_SHARING_VIOLATION {
+                        fail std.os.Errno { code: std.sys.win32_error_to_errno(dgle) }
+                    }
+                    last_gle = dgle
+                },
+                .RetryOpen => (),
+            }
+            if !win_rename_backoff_step(mut backoff) {
+                fail std.os.Errno { code: std.sys.win32_error_to_errno(last_gle) }
+            }
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Unlinks a file, symlink, or directory junction on Windows via a single `OPEN_REPARSE_POINT`
+/// handle using `FileDispositionInfoEx(DELETE | POSIX_SEMANTICS)` (with `FileDispositionInfo`
+/// fallback on the same handle and one `DeleteFileW` attempt per retry when
+/// `FILE_READ_ATTRIBUTES` is denied, which only removes non-directories). Rejects real
+/// directories, including non-surrogate directory reparse points, with `EISDIR` when readable,
+/// and never deletes them when unreadable.
+priv fn win_unlink_ptr(path_ptr: u64) fails { std.os.Errno } {
+    win_remove_ptr(path_ptr, .DeleteFile)?
+}
+
+priv fn win_unlink_wide_vec(wide: Vec<u16>) fails { std.os.Errno } {
+    if wide.len() == 0u64 { fail std.os.Errno { code: std.os.EINVAL } }
+    let err_code: i32 = try {
+        win_unlink_ptr(win_fs_u16_ptr(wide.view_of()))?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if wide[wide.len() - 1u64] != 0u16 { fail std.os.Errno { code: std.os.EINVAL } }
+    if err_code != 0 { fail std.os.Errno { code: err_code } }
+}
+
+/// Removes an empty real directory (including non-surrogate directory reparse points) on Windows
+/// via a single `OPEN_REPARSE_POINT` handle. Rejects non-directories and name-surrogate reparse
+/// points (symlinks and junctions) with `ENOTDIR`, and fails closed when `FILE_READ_ATTRIBUTES` is
+/// denied because the entry kind cannot be verified on the handle.
+priv fn win_rmdir_ptr(path_ptr: u64) fails { std.os.Errno } {
+    win_remove_ptr(path_ptr, .RemoveDir)?
+}
+
+priv fn win_rmdir_wide_vec(wide: Vec<u16>) fails { std.os.Errno } {
+    if wide.len() == 0u64 { fail std.os.Errno { code: std.os.EINVAL } }
+    let err_code: i32 = try {
+        win_rmdir_ptr(win_fs_u16_ptr(wide.view_of()))?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if wide[wide.len() - 1u64] != 0u16 { fail std.os.Errno { code: std.os.EINVAL } }
+    if err_code != 0 { fail std.os.Errno { code: err_code } }
+}
+
+/// Unlinks `path` on Windows using caller-owned `WinWideScratch` (zero heap allocs `<= 271` units).
+/// Fails `ENOENT` on empty input and `EINVAL` on embedded NULs, roots, incomplete prefixes, exact
+/// `.`/`..` leaves, or non-verbatim paths with any non-`.` / non-`..` component ending in ASCII
+/// `'.'` or `' '` or `':'` past the prefix.
+pub fn std.rt.win_unlink(path: str) fails { std.os.Errno } {
+    win_require_remove_path(path)?
+    let stk: std.sys.WinWideScratch = std.sys.WinWideScratch { units: [0u16; 272] }
+    let heap: Vec<u16> = Vec.new()
+    let enc: std.sys.WinWideEncoded = win_encode_path_errno(path, mut stk, mut heap)?
+    let path_ptr: u64 = match enc.storage {
+        std.sys.WinWideStorage.Stack => win_wide_scratch_addr(stk),
+        std.sys.WinWideStorage.Heap => win_fs_u16_ptr(heap.view_of()),
+    }
+    let err_code: i32 = try {
+        win_unlink_ptr(path_ptr)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if !win_wide_keep_alive_nul(enc, stk, heap.view_of()) { fail std.os.Errno { code: std.os.EINVAL } }
+    if err_code != 0 { fail std.os.Errno { code: err_code } }
+}
+
+/// Handle-relative `unlinkat` on Windows: opens the child strictly relative to `raw_dir`'s kernel
+/// handle via `NtCreateFile(RootDirectory, FILE_OPEN_REPARSE_POINT)` and deletes THAT opened
+/// handle via `FileDispositionInfoEx` (never re-resolving pathnames, immune to CVE-2022-21658).
+/// Standalone paths (`WinRelBase.Standalone`) ignore `raw_dir` (matching POSIX `unlinkat`) and
+/// delegate straight to `win_unlink` / `win_rmdir`. Fails `EINVAL` on drive-relative paths against
+/// a directory descriptor or when `rel_bytes` has no final component (roots, `.`, `..`, `sub\.`,
+/// `sub\..`), keeps clean relative `NtCreateFile` opens literal, and enforces the same `EINVAL`
+/// guard as `win_unlink` on fallback paths.
+pub fn std.rt.win_unlink_at(raw_dir: i32, rel_bytes: [u8], flags: i32) fails { std.os.Errno } {
+    if rel_bytes.len == 0u64 { fail std.os.Errno { code: std.os.ENOENT } }
+    let rel: str = win_rel_bytes_to_str(rel_bytes)?
+    let remove_dir: bool = (flags & std.os.AT_REMOVEDIR) != 0
+    let rel_base = win_classify_rel_base(rel)
+    if raw_dir == std.os.AT_FDCWD || rel_base is .Standalone {
+        return if remove_dir { std.rt.win_rmdir(rel)? } else { std.rt.win_unlink(rel)? }
+    }
+    if rel_base is .DriveRel {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    if std.path.file_name_view_in(.Windows, rel) is .None {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    if std.os.target() is .Windows && std.sys.win_nt_rel_wide(rel) is .Some(nt_rel) {
+        let (trimmed_len, trail) = win_rename_trim_trailing_sep(nt_rel.view_of(), nt_rel.len())
+        let requires_dir = trail is .Present
+        if requires_dir && !remove_dir {
+            win_nt_probe_trailing_dir(raw_dir, nt_rel.view_of(), trimmed_len)?
+            fail std.os.Errno { code: std.os.EISDIR }
+        }
+        let opts: u32 = NT_OPT_OPEN_REPARSE_POINT | NT_OPT_OPEN_FOR_BACKUP_INTENT | NT_OPT_SYNCHRONOUS_IO_NONALERT
+        if remove_dir {
+            opts = opts | NT_OPT_DIRECTORY_FILE
+        }
+        let access: u32 = WIN_DELETE | WIN_FILE_READ_ATTRIBUTES | WIN_FILE_WRITE_ATTRIBUTES | WIN_SYNCHRONIZE
+        let h: u64 = {
+            let pin: WinFdPin = win_fd_pin(raw_dir)?
+            defer win_fd_unpin(move pin)
+            if !(pin.kind is std.os.WinFdKind.Dir) {
+                fail std.os.Errno { code: std.os.ENOTDIR }
+            }
+            win_nt_open_relative(pin.handle, nt_rel, access, NT_FILE_OPEN, opts)?
+        }
+        let op: WinMutateOp = if remove_dir { .RemoveDir } else { .DeleteFile }
+        win_delete_checked_handle(h, op)?
+        return
+    }
+    win_require_remove_path(rel)?
+    let wide: Vec<u16> = win_resolve_at_wide_path(raw_dir, rel_bytes)?
+    let (trimmed_len, trail) = win_rename_trim_trailing_sep(wide.view_of(), wide.len())
+    if trail is .Present {
+        if !remove_dir {
+            win_wide_probe_trailing_dir(wide.view_of(), trimmed_len)?
+            fail std.os.Errno { code: std.os.EISDIR }
+        }
+        wide.truncate(trimmed_len)
+        wide.push(0)
+    }
+    if remove_dir {
+        win_rmdir_wide_vec(wide)?
+    } else {
+        win_unlink_wide_vec(wide)?
+    }
+}
+
+/// Returns `true` when `rel` is a non-empty single path component with no separators, colons,
+/// NUL bytes, `.`, or `..`.
+priv fn win_single_leaf_bytes_ok(rel: [u8]) -> bool {
+    if rel.len == 0u64 { return false }
+    if rel.len == 1u64 && rel[0] == 46u8 { return false }
+    if rel.len == 2u64 && rel[0] == 46u8 && rel[1] == 46u8 { return false }
+    for i in 0u64..rel.len {
+        let b: u8 = rel[i]
+        if b == 0u8 || b == 47u8 || b == 58u8 || b == 92u8 { return false }
+    }
+    true
+}
+
+/// Returns the number of 8-byte-aligned `u64` words required for a Win64 `FILE_RENAME_INFORMATION`
+/// buffer holding `units` UTF-16LE code units plus a trailing NUL `WCHAR` (always at least `3`
+/// words = `24` bytes = `sizeof(FILE_RENAME_INFORMATION)` for `units >= 1`).
+priv fn win_rename_info_words(units: u64) -> u64 {
+    ((WIN_FRI_OFF_NAME + (units * 2u64) + 2u64) + 7u64) / 8u64
+}
+
+/// Packs a Win64 `FILE_RENAME_INFORMATION` struct into zero-initialized little-endian `u64` words
+/// `buf` (`buf.len >= win_rename_info_words(units)`): `ReplaceIfExists = FALSE` (bytes `0..8`
+/// zero), `RootDirectory = root_handle`, `FileNameLength = units * 2` (excluding trailing NUL),
+/// and `name_units[0..units]` starting at byte offset `20`.
+priv fn win_pack_rename_info_into(mut buf: [u64], root_handle: u64, name_units: [u16], units: u64) {
+    buf[WIN_FRI_OFF_FLAGS >> 3u64] = 0u64
+    buf[WIN_FRI_OFF_ROOT >> 3u64] = root_handle
+    buf[WIN_FRI_OFF_NAME_LEN >> 3u64] = units * 2u64
+    for i in 0u64..units {
+        let off: u64 = WIN_FRI_OFF_NAME + (i * 2u64)
+        let word_idx: u64 = off >> 3u64
+        let shift: u64 = (off & 7u64) << 3u64
+        buf[word_idx] = buf[word_idx] | (name_units[i].to_u64() << shift)
+    }
+}
+
+/// Handle-relative, non-replacing same-directory rename on Windows.
+/// Opens `old_rel` strictly relative to `raw_dir`'s pinned kernel directory handle via
+/// `NtCreateFile(RootDirectory, FILE_OPEN_REPARSE_POINT)` (never following symlinks or junctions)
+/// and renames it to `new_rel` via `NtSetInformationFile(FileRenameInformation)` with
+/// `ReplaceIfExists = FALSE` and `RootDirectory = pin.handle`. Concurrent `FILE_SHARE_DELETE`
+/// renames of `raw_dir` or any ancestor cannot redirect the rename, and an existing sibling fails
+/// with `EEXIST`. Both names must be strict single path components (no `/`, `\`, `:`, NUL,
+/// `.`, or `..`). Fails `ENOSYS` on non-Windows targets or if `NtSetInformationFile` is absent.
+pub fn std.rt.win_rename_at_noreplace(raw_dir: i32, old_rel: [u8], new_rel: [u8]) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        if raw_dir == std.os.AT_FDCWD {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        if !win_single_leaf_bytes_ok(old_rel) || !win_single_leaf_bytes_ok(new_rel) {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        let old_str: str = win_rel_bytes_to_str(old_rel)?
+        let new_str: str = win_rel_bytes_to_str(new_rel)?
+        let .Some(old_nt) = std.sys.win_nt_rel_wide(old_str) else {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        let .Some(new_nt) = std.sys.win_nt_rel_wide(new_str) else {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        if old_nt.len() == 0u64 {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        let units: u64 = new_nt.len()
+        while units > 0u64 && new_nt[units - 1u64] == 0u16 {
+            units -= 1u64
+        }
+        if units == 0u64 {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        let name_bytes: u64 = units * 2u64
+        if name_bytes > 65534u64 {
+            fail std.os.Errno { code: std.os.ENAMETOOLONG }
+        }
+        let word_count: u64 = win_rename_info_words(units)
+        let buf_bytes: u64 = word_count * 8u64
+        let pin: WinFdPin = win_fd_pin(raw_dir)?
+        defer win_fd_unpin(move pin)
+        if !(pin.kind is std.os.WinFdKind.Dir) {
+            fail std.os.Errno { code: std.os.ENOTDIR }
+        }
+        let root_handle: u64 = pin.handle
+        let open_opts = NT_OPT_OPEN_REPARSE_POINT
+            | NT_OPT_OPEN_FOR_BACKUP_INTENT
+            | NT_OPT_SYNCHRONOUS_IO_NONALERT
+        let h: u64 = win_nt_open_relative(
+            root_handle,
+            old_nt,
+            WIN_DELETE | WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE,
+            NT_FILE_OPEN,
+            open_opts,
+        )?
+        // NTFS unlinks the source entry even with ReplaceIfExists = FALSE when new_rel is another
+        // hardlink to the same file; reject an existing sibling before NtSetInformationFile.
+        let src_meta = match (try win_rename_query_meta(h)) {
+            .Ok(m) => m,
+            .Err(e) => {
+                win_rename_close(h)
+                fail e
+            },
+        }
+        if !(src_meta.kind is .Dir) && src_meta.nlink != 1 {
+            let dst_open = try win_nt_open_relative(
+                root_handle,
+                new_nt,
+                WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE,
+                NT_FILE_OPEN,
+                open_opts,
+            )
+            match dst_open {
+                .Ok(h_new) => {
+                    win_rename_close(h_new)
+                    win_rename_close(h)
+                    fail std.os.Errno { code: std.os.EEXIST }
+                },
+                .Err(std.os.Errno { code }) => {
+                    if code != std.os.ENOENT {
+                        win_rename_close(h)
+                        fail std.os.Errno { code }
+                    }
+                },
+            }
+        }
+        let (set_info_fp, rtl_fp): (u64, u64) = std.rt.win_nt_set_info_resolve()
+        let err_code: i32 = if set_info_fp == 0u64 {
+            std.os.ENOSYS
+        } else {
+            provide { std.mem.Arena } {
+                let iosb: [u64] = std.slice.new<u64>(WIN_IOSB_SIZE >> 3u64, 0u64)
+                let buf: [u64] = std.slice.new<u64>(word_count, 0u64)
+                win_pack_rename_info_into(mut buf, root_handle, new_nt.view_of(), units)
+                // `h` is opened with `SYNCHRONIZE | FILE_SYNCHRONOUS_IO_NONALERT`, so
+                // `NtSetInformationFile` completes synchronously with the final `NTSTATUS`.
+                let status: u32 = provide { WinNtSys } {
+                    WinNtSys.nt_set_information_file(
+                        set_info_fp,
+                        h,
+                        win_fs_u64_ptr(iosb),
+                        win_fs_u64_ptr(buf),
+                        buf_bytes.to_u32(),
+                        NT_FILE_RENAME_INFORMATION,
+                    )
+                }
+                if (status & 0x8000_0000u32) == 0u32 {
+                    0
+                } else {
+                    win_nt_err(status, rtl_fp)
+                }
+            }
+        }
+        let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+        if err_code != 0 {
+            fail std.os.Errno { code: err_code }
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Trims non-root trailing separators in place inside an encoded `WinWideScratch` / `Vec<u16>`.
+priv fn win_rename_trim_encoded(
+    enc: std.sys.WinWideEncoded,
+    mut stk: std.sys.WinWideScratch,
+    mut heap: Vec<u16>,
+) -> (std.sys.WinWideEncoded, WinTrailingSep) {
+    let std.sys.WinWideEncoded { storage, len: raw_len } = enc
+    match storage {
+        .Stack => {
+            let (trimmed, sep) = win_rename_trim_trailing_sep(stk.units, raw_len)
+            if sep is .Present { stk.units[trimmed] = 0 }
+            (std.sys.WinWideEncoded { storage: .Stack, len: trimmed }, sep)
+        },
+        .Heap => {
+            let (trimmed, sep) = win_rename_trim_trailing_sep(heap.view_of(), raw_len)
+            if sep is .Present {
+                heap.truncate(trimmed)
+                heap.push(0)
+            }
+            (std.sys.WinWideEncoded { storage: .Heap, len: trimmed }, sep)
+        },
+    }
+}
+
+/// Atomically renames `from` over `to` on Windows with POSIX `rename(2)` checks: rejects terminal
+/// `.`/`..` leaves with `EINVAL`, directory-over-non-directory and trailing separators on
+/// non-directories with `ENOTDIR`, and non-directory-over-directory with `EISDIR`; treats distinct
+/// hardlinks to the same file as a no-op while preserving same-entry case-only renames (failing
+/// closed with `EIO` when `FileIdInfo` is unavailable and both entries have `nlink != 1`).
+/// Opens `from` with `DELETE | FILE_READ_ATTRIBUTES` (retrying transient open errors with the
+/// shared `1, 2, 4, 8, 16, 32 ms` backoff and inspecting metadata on the opened handle), runs
+/// `FileRenameInfoEx` with `FILE_RENAME_POSIX_SEMANTICS`, and falls back to classic
+/// `FileRenameInfo` on the same retained source handle (with `ReplaceIfExists = FALSE` for
+/// directories) only when `FileRenameInfoEx` is unsupported. Fails closed if `from` cannot be
+/// opened with `DELETE` or `FileRenameInfo` is also unsupported, never re-resolving `from` for a
+/// replacing rename. Because Win32 has no kernel flag to
+/// make same-file hardlink rename a no-op, a concurrent `CreateHardLinkW` racing between the
+/// preflight query and the rename syscall cannot be excluded in user space.
+/// Uses dual caller-owned `WinWideScratch` buffers (zero heap allocs for path encoding when
+/// `<= 271` units; `FileRenameInfoEx` uses a scratch arena and multi-link checks may allocate).
+pub fn std.rt.win_rename(from: str, to: str) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let from_stk: std.sys.WinWideScratch = std.sys.WinWideScratch { units: [0u16; 272] }
+        let from_heap: Vec<u16> = Vec.new()
+        let from_raw = win_encode_path_errno(from, mut from_stk, mut from_heap)?
+        let (from_enc, from_sep) = win_rename_trim_encoded(from_raw, mut from_stk, mut from_heap)
+        let to_stk: std.sys.WinWideScratch = std.sys.WinWideScratch { units: [0u16; 272] }
+        let to_heap: Vec<u16> = Vec.new()
+        let to_raw = win_encode_path_errno(to, mut to_stk, mut to_heap)?
+        let (to_enc, to_sep) = win_rename_trim_encoded(to_raw, mut to_stk, mut to_heap)
+        let std.sys.WinWideEncoded { storage: from_st, len: fl } = from_enc
+        let std.sys.WinWideEncoded { storage: to_st, len: tl } = to_enc
+        let from_ptr: u64 = match from_st {
+            .Stack => win_wide_scratch_addr(from_stk),
+            .Heap => win_fs_u16_ptr(from_heap.view_of()),
+        }
+        let to_ptr: u64 = match to_st {
+            .Stack => win_wide_scratch_addr(to_stk),
+            .Heap => win_fs_u16_ptr(to_heap.view_of()),
+        }
+        let err_code: i32 = match (from_st, to_st) {
+            (.Stack, .Stack) => win_rename_wide(
+                from_ptr, from_stk.units[0..fl], from_sep, to_ptr, to_stk.units[0..tl], to_sep,
+            ),
+            (.Stack, .Heap) => win_rename_wide(
+                from_ptr, from_stk.units[0..fl], from_sep,
+                to_ptr, to_heap.view_of()[0..tl], to_sep,
+            ),
+            (.Heap, .Stack) => win_rename_wide(
+                from_ptr, from_heap.view_of()[0..fl], from_sep,
+                to_ptr, to_stk.units[0..tl], to_sep,
+            ),
+            (.Heap, .Heap) => win_rename_wide(
+                from_ptr, from_heap.view_of()[0..fl], from_sep,
+                to_ptr, to_heap.view_of()[0..tl], to_sep,
+            ),
+        }
+        let from_nul_ok: bool = win_wide_keep_alive_nul(from_enc, from_stk, from_heap.view_of())
+        let to_nul_ok: bool = win_wide_keep_alive_nul(to_enc, to_stk, to_heap.view_of())
+        if !from_nul_ok || !to_nul_ok { fail std.os.Errno { code: std.os.EINVAL } }
+        if err_code != 0 {
+            fail std.os.Errno { code: err_code }
+        }
+    } else {
+        if from.len == 0u64 || to.len == 0u64 { fail std.os.Errno { code: std.os.ENOENT } }
+        if std.text.find_byte_in(from, 0u64, from.len, 0u8) < from.len
+            || std.text.find_byte_in(to, 0u64, to.len, 0u8) < to.len
+        {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Hard-links existing `from` to new path `to` via `CreateHardLinkW(to, from, NULL)`.
+/// Uses dual caller-owned `WinWideScratch` buffers (zero heap allocs for paths `<= 271` units).
+pub fn std.rt.win_link(from: str, to: str) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let from_stk: std.sys.WinWideScratch = std.sys.WinWideScratch { units: [0u16; 272] }
+        let from_heap: Vec<u16> = Vec.new()
+        let from_enc: std.sys.WinWideEncoded = win_encode_path_errno(from, mut from_stk, mut from_heap)?
+        let to_stk: std.sys.WinWideScratch = std.sys.WinWideScratch { units: [0u16; 272] }
+        let to_heap: Vec<u16> = Vec.new()
+        let to_enc: std.sys.WinWideEncoded = win_encode_path_errno(to, mut to_stk, mut to_heap)?
+        let from_ptr: u64 = match from_enc.storage {
+            std.sys.WinWideStorage.Stack => win_wide_scratch_addr(from_stk),
+            std.sys.WinWideStorage.Heap => win_fs_u16_ptr(from_heap.view_of()),
+        }
+        let to_ptr: u64 = match to_enc.storage {
+            std.sys.WinWideStorage.Stack => win_wide_scratch_addr(to_stk),
+            std.sys.WinWideStorage.Heap => win_fs_u16_ptr(to_heap.view_of()),
+        }
+        let ok: i32 = provide { WinFsSys } {
+            WinFsSys.create_hard_link_w(std.rt.win_opt_ptr(to_ptr), std.rt.win_opt_ptr(from_ptr), Option.None)
+        }
+        let gle: u32 = if ok == 0 {
+            provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        } else {
+            0u32
+        }
+        let from_nul_ok: bool = win_wide_keep_alive_nul(from_enc, from_stk, from_heap.view_of())
+        let to_nul_ok: bool = win_wide_keep_alive_nul(to_enc, to_stk, to_heap.view_of())
+        if !from_nul_ok || !to_nul_ok { fail std.os.Errno { code: std.os.EINVAL } }
+        if ok == 0 {
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+    } else {
+        if from.len == 0u64 || to.len == 0u64 { fail std.os.Errno { code: std.os.ENOENT } }
+        if std.text.find_byte_in(from, 0u64, from.len, 0u8) < from.len
+            || std.text.find_byte_in(to, 0u64, to.len, 0u8) < to.len
+        {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Hard-links `(old_dir, old_rel)` to `(new_dir, new_rel)` via `CreateHardLinkW`.
+pub fn std.rt.win_link_at(old_dir: i32, old_rel: [u8], new_dir: i32, new_rel: [u8]) fails { std.os.Errno } {
+    if old_rel.len == 0u64 || new_rel.len == 0u64 { fail std.os.Errno { code: std.os.ENOENT } }
+    let old_w: Vec<u16> = win_resolve_at_wide_path(old_dir, old_rel)?
+    let new_w: Vec<u16> = win_resolve_at_wide_path(new_dir, new_rel)?
+    if std.os.target() is .Windows {
+        // CreateHardLinkW opens the source with FILE_OPEN_REPARSE_POINT and no FILE_DIRECTORY_FILE,
+        // and strips a trailing backslash on the destination instead of failing.
+        let (old_trimmed, old_trail) = win_rename_trim_trailing_sep(old_w.view_of(), old_w.len())
+        if old_trail is .Present {
+            win_wide_probe_trailing_dir(old_w.view_of(), old_trimmed)?
+            fail std.os.Errno { code: std.os.EPERM }
+        }
+        let (new_trimmed, new_trail) = win_rename_trim_trailing_sep(new_w.view_of(), new_w.len())
+        if new_trail is .Present {
+            win_wide_probe_trailing_dir(new_w.view_of(), new_trimmed)?
+            fail std.os.Errno { code: std.os.EEXIST }
+        }
+        let ok: i32 = provide { WinFsSys } {
+            WinFsSys.create_hard_link_w(std.rt.win_opt_ptr(win_fs_u16_ptr(new_w.view_of())), std.rt.win_opt_ptr(win_fs_u16_ptr(old_w.view_of())), Option.None)
+        }
+        let gle: u32 = if ok == 0 {
+            provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        } else {
+            0u32
+        }
+        if (old_w.len() > 0u64 && old_w[old_w.len() - 1u64] != 0u16)
+            || (new_w.len() > 0u64 && new_w[new_w.len() - 1u64] != 0u16)
+        {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        if ok == 0 {
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}

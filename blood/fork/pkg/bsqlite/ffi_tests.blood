@@ -1,0 +1,2037 @@
+namespace bsqlite
+
+// The C entry points are library roots. Exercise their checked dispatchers
+// directly here; a root supplies the platform layer and output pointers.
+priv fn abi_integer(value: OwnedVal) -> i64 {
+    match value {
+        .Int(i) => i,
+        .Null => 0,
+        _ => abi_integer_slow(value),
+    }
+}
+
+priv fn api_open() -> u64 needs { std.sys.Fs } fails { Error } {
+    let handle = 0u64
+    if abi_open_volume([], ABI_WRITER, mut handle) != ABI_OK || handle == 0 { fail Error.Io }
+    handle
+}
+
+priv fn api_prepare(db: u64, sql: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+    let st = 0u64
+    let none: [u8; 0] = []
+    if call_parent(db, .Prepare, sql, mut none, mut st) != ABI_OK || st == 0 { fail Error.Sql { at: 0 } }
+    st
+}
+
+priv fn api_exec(db: u64, sql: [u8]) -> i32 needs { std.sys.Fs } {
+    let ignored = 0u64
+    let none: [u8; 0] = []
+    call_parent(db, .Exec, sql, mut none, mut ignored)
+}
+
+test "ABI typed slots enforce nonblocking claims, parent ownership, and one-way retirement" {
+    provide { std.sys.MemFs } {
+        let a = api_open()?
+        let b = api_open()?
+        assert a != b
+        let s = api_prepare(a, b"SELECT ?1")?
+        let t = api_prepare(a, b"SELECT 1")?
+        assert s != a && s != t
+        assert abi_bind(a, 1, .Null) == ABI_MISUSE
+        assert close_handle(s) == ABI_MISUSE && close_handle(a) == ABI_BUSY
+        assert call_child(a, .Step) == ABI_MISUSE && call_child(0, .Step) == ABI_MISUSE
+        let child = match claim_child(s) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+        let blocked = abi_bind(s, 1, .Int(7)) == ABI_BUSY && call_child(s, .Step) == ABI_BUSY && call_child(s, .Finish) == ABI_BUSY
+        put_child(move child)
+        assert blocked
+        let parent = match claim_db(a) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+        let busy = call_child(s, .Step) == ABI_BUSY && call_child(s, .Finish) == ABI_BUSY && close_handle(a) == ABI_BUSY
+        put_db(move parent)
+        assert busy && abi_bind(s, 1, .Int(7)) == ABI_OK
+        assert call_child(s, .Step) == ABI_ROW
+        assert call_child(t, .Step) == ABI_ROW && api_exec(a, b"BEGIN") == ABI_BUSY
+        assert call_child(t, .Reset) == ABI_OK && call_child(t, .Step) == ABI_ROW
+        assert call_child(t, .Finish) == ABI_OK && close_handle(a) == ABI_BUSY
+        assert api_exec(a, b"BEGIN") == ABI_BUSY
+        assert call_child(s, .Step) == ABI_DONE && call_child(s, .Finish) == ABI_OK
+        let next = api_prepare(a, b"SELECT 3")?
+        assert next != s && call_child(s, .Reset) == ABI_MISUSE
+        assert call_child(next, .Finish) == ABI_OK && close_handle(a) == ABI_OK
+        assert close_handle(a) == ABI_MISUSE && close_handle(b) == ABI_OK
+    }
+}
+
+test "ABI error is per handle, persists across sizes, and failed finalize consumes the child" {
+    provide { std.sys.MemFs } {
+        let db = api_open()?
+        let st = api_prepare(db, b"SELECT abs(?1)")?
+        let n = 7u64
+        let out: [u8; 4] = [55, 55, 55, 55]
+        assert abi_bind(st, 2, .Null) == ABI_RANGE
+        assert read_diagnostic(st, mut out, mut n) == ABI_OK && n == 18 && out[0] == 'i'
+        assert read_diagnostic(st, mut out, mut n) == ABI_OK && n == 18
+        assert read_diagnostic(db, mut out, mut n) == ABI_OK && n == 12 && out[0] == 'n'
+        assert abi_bind(st, 1, .Int(std.i64.MIN)) == ABI_OK
+        assert call_child(st, .Step) == abi_code(.IntegerOverflow)
+        assert read_diagnostic(db, mut out, mut n) == ABI_OK && n == 16 && out[0] == 'i'
+        assert call_child(st, .Finish) == abi_code(.IntegerOverflow)
+        assert read_diagnostic(st, mut out, mut n) == ABI_MISUSE && n == 0
+        assert read_diagnostic(db, mut out, mut n) == ABI_OK && n == 16
+        assert api_exec(db, b"SELECT 1") == ABI_OK
+        assert read_diagnostic(db, mut out, mut n) == ABI_OK && n == 12
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+test "ABI mounted WAL survives calls and exports only committed images, not private changes" {
+    provide { std.sys.MemFs } {
+        let db = api_open()?
+        let out: [u8; 3] = [1, 2, 3]
+        let n = 99u64
+        assert call_parent(db, .Export, [], mut out, mut n) == ABI_OK && n == 0 && out[0] == 1
+        assert api_exec(db, b"PRAGMA journal_mode=WAL; CREATE TABLE t(v); BEGIN; INSERT INTO t VALUES('before')") == ABI_OK
+        assert call_parent(db, .Export, [], mut out, mut n) == abi_code(.Transaction) && n == 0
+        assert api_exec(db, b"COMMIT") == ABI_OK
+        let st = api_prepare(db, b"UPDATE t SET v=?1 RETURNING v")?
+        assert abi_bind(st, 1, .Text(b"A\0B")) == ABI_OK
+        assert call_child(st, .Step) == ABI_ROW
+        assert call_parent(db, .Export, [], mut out, mut n) == ABI_BUSY && n == 0
+        assert abi_column_bytes(st, 0, false, mut out, mut n) == ABI_OK && n == 3 && out[1] == 0
+        assert call_child(st, .Finish) == ABI_OK
+        assert call_parent(db, .Export, [], mut out, mut n) == ABI_OK && n == 8192 && out[0] == 'S'
+        let bytes: Vec<u8> = Vec.filled(n, 0u8)
+        assert call_parent(db, .Export, [], mut bytes, mut n) == ABI_OK && n == 8192
+        assert close_handle(db) == ABI_OK
+        assert abi_open_volume(bytes.view_of(), ABI_READER, mut n) == ABI_OK && n != 0
+        let reader = n
+        assert api_exec(reader, b"BEGIN; SAVEPOINT s1; ROLLBACK TO s1; RELEASE s1; COMMIT") == ABI_OK
+        assert api_exec(reader, b"BEGIN IMMEDIATE") == abi_code(.Transaction)
+        assert api_exec(reader, b"BEGIN EXCLUSIVE") == abi_code(.Transaction)
+        let read = api_prepare(reader, b"SELECT v FROM t")?
+        assert call_child(read, .Step) == ABI_ROW
+        assert abi_column_bytes(read, 0, false, mut out, mut n) == ABI_OK && n == 3
+        assert out[0] == 'A' && out[1] == 0 && out[2] == 'B'
+        assert call_child(read, .Finish) == ABI_OK && close_handle(reader) == ABI_OK
+    }
+}
+
+test "ABI numerical getters preserve the signed double prefix independently of integer affinity" {
+    assert std.f64.to_bits(abi_double_prefix(b"-0")) == 0x8000000000000000
+    assert std.f64.to_bits(abi_double_prefix(b" -0e")) == 0x8000000000000000
+    assert std.f64.to_bits(abi_double_prefix(b"-")) == 0
+    assert abi_double_prefix(b"  +.25e2z") == 25.0
+    assert abi_double_prefix(b"1e+") == 1.0
+    assert abi_double_prefix(b"123e-2") == 1.23
+}
+
+test "ABI rowid type mismatches survive step and reset but do not poison the statement" {
+    provide { std.sys.MemFs } {
+        let db = api_open()?
+        assert api_exec(db, b"CREATE TABLE t(i INTEGER PRIMARY KEY,v INT UNIQUE); INSERT INTO t VALUES(1,10),(NULL,20)") == ABI_OK
+        assert api_exec(db, b"INSERT OR IGNORE INTO t VALUES(1.5,30)") == -20
+        assert api_exec(db, b"INSERT INTO t VALUES(3,20)") == -19
+        let st = api_prepare(db, b"UPDATE OR IGNORE t SET rowid=?1 WHERE i=1 RETURNING i")?
+        assert abi_bind(st, 1, .Null) == ABI_OK
+        assert call_child(st, .Step) == -20
+        assert call_child(st, .Reset) == -20
+        assert abi_bind(st, 1, .Text(b"42")) == ABI_OK
+        assert call_child(st, .Step) == ABI_ROW
+        assert call_child(st, .Step) == ABI_DONE
+        // Reset on a completed statement still claims the parent and clears diagnostics.
+        assert api_exec(db, b"SELECT missing_col") == -12
+        let n = 0u64
+        let out: [u8; 4] = [0, 0, 0, 0]
+        assert read_diagnostic(db, mut out, mut n) == ABI_OK && n != 12
+        let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+        let reset_busy = call_child(st, .Reset) == ABI_BUSY && call_child(st, .Step) == ABI_BUSY
+        put_db(move held)
+        assert reset_busy
+        assert call_child(st, .Step) == ABI_DONE
+        assert read_diagnostic(db, mut out, mut n) == ABI_OK && n == 12 && out[0] == 'n'
+        assert api_exec(db, b"SELECT missing_col") == -12
+        assert call_child(st, .Reset) == ABI_OK
+        assert read_diagnostic(db, mut out, mut n) == ABI_OK && n == 12 && out[0] == 'n'
+        assert call_child(st, .Finish) == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+priv fn api_open_native(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let db = abi_open(path, ABI_WRITER)?
+    let handle = 0u64
+    if publish_db(move db, mut handle) != ABI_OK || handle == 0 { fail Error.Io }
+    handle
+}
+
+priv fn api_idle(db: u64) -> bool {
+    let parent = match claim_db(db) { .Ok(c) => move c, .Err(_) => return false }
+    let idle = parent.data[0].db.active_serial == 0 && !parent.data[0].db.session.pager.read_lock_held
+    put_db(move parent)
+    idle
+}
+
+test "ABI reset of a parked point hit or singleton leaves the connection idle with no read mark" {
+    provide { std.sys.MemFs } {
+        let seed = Database.open_writer("/db", "/")?
+        let seeded = try { let _ = seed.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1,10),(2,20)")? }
+        Database.close(move seed)
+        if seeded is .Err(e) { fail e }
+        let db = api_open_native("/db")?
+        let point = api_prepare(db, b"SELECT v FROM t WHERE k=?1")?
+        let single = api_prepare(db, b"SELECT ?1")?
+        for k in [1i64, 2i64] {
+            assert abi_bind(point, 1, .Int(k)) == ABI_OK && call_child(point, .Step) == ABI_ROW
+            assert !api_idle(db)
+            assert call_child(point, .Reset) == ABI_OK && api_idle(db)
+            assert abi_bind(single, 1, .Int(k)) == ABI_OK && call_child(single, .Step) == ABI_ROW
+            assert call_child(single, .Reset) == ABI_OK && api_idle(db)
+        }
+        // Inside a transaction the reset leaves the transaction to COMMIT.
+        assert api_exec(db, b"BEGIN") == ABI_OK
+        assert abi_bind(point, 1, .Int(2)) == ABI_OK && call_child(point, .Step) == ABI_ROW
+        assert call_child(point, .Reset) == ABI_OK
+        assert api_exec(db, b"COMMIT") == ABI_OK && api_idle(db)
+        assert call_child(point, .Finish) == ABI_OK && call_child(single, .Finish) == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+priv fn api_int(st: u64, column: u32) -> i64 fails { Error } {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+    let got: Result<i64, Error> = try { abi_integer(child.data[0].stmt.column(column)?) }
+    put_child(move child)
+    match got { .Ok(v) => v, .Err(e) => fail e }
+}
+
+test "ABI reset of a parked point projection leaves the connection idle with no read mark, in DELETE and WAL files" {
+    for mode in ["DELETE", "WAL"] {
+        provide { std.sys.MemFs } {
+            let seed = Database.open_writer("/db", "/")?
+            let seeded = try { let _ = seed.exec("PRAGMA journal_mode=${mode}; CREATE TABLE t(k INTEGER PRIMARY KEY, v INT, w INT); INSERT INTO t VALUES(1,10,100),(2,20,200)")? }
+            Database.close(move seed)
+            if seeded is .Err(e) { fail e }
+            let db = api_open_native("/db")?
+            let wide = api_prepare(db, b"SELECT v, w, k FROM t WHERE k=?1")?
+            for tx in [false, true] {
+                if tx { assert api_exec(db, b"BEGIN") == ABI_OK }
+                for k in [1i64, 2i64, 3i64] {
+                    assert abi_bind(wide, 1, .Int(k)) == ABI_OK
+                    if k == 3 {
+                        assert call_child(wide, .Step) == ABI_DONE && call_child(wide, .Reset) == ABI_OK && (api_idle(db) || tx)
+                        continue
+                    }
+                    assert call_child(wide, .Step) == ABI_ROW && !api_idle(db)
+                    assert api_int(wide, 0)? == k * 10 && api_int(wide, 1)? == k * 100 && api_int(wide, 2)? == k
+                    assert call_child(wide, .Reset) == ABI_OK && (api_idle(db) || tx)
+                    // A second step ends the row; reset after it is the completed one.
+                    assert call_child(wide, .Step) == ABI_ROW && call_child(wide, .Step) == ABI_DONE
+                    assert call_child(wide, .Reset) == ABI_OK && (api_idle(db) || tx)
+                }
+                if tx { assert api_exec(db, b"COMMIT") == ABI_OK && api_idle(db) }
+            }
+            assert call_child(wide, .Finish) == ABI_OK
+            assert close_handle(db) == ABI_OK
+        }
+    }
+}
+
+test "ABI scalar bind_int64 and column getters track retained bytes and diagnostic state" {
+    provide { std.sys.MemFs } {
+        let db = api_open()?
+        let st = api_prepare(db, b"SELECT ?1, 2.75, NULL, '91'")?
+        assert abi_bind_int64(0, 1, 5) == ABI_MISUSE
+        assert abi_bind_int64(st, 0, 5) == ABI_RANGE && abi_bind_int64(st, 2, 5) == ABI_RANGE
+        assert abi_bind(st, 1, .Text(b"hello world")) == ABI_OK
+        let held = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+        let before = held.data[0].stmt.retained
+        put_child(move held)
+        assert before == 11
+        assert abi_bind_int64(st, 1, -123456789) == ABI_OK
+        let after_held = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+        let after = after_held.data[0].stmt.retained
+        let diag_ok = after_held.data[0].last is .Good
+        put_child(move after_held)
+        assert after == 0 && diag_ok
+        assert call_child(st, .Step) == ABI_ROW
+        assert abi_bind_int64(st, 1, 9) == ABI_MISUSE
+        let iv = 0i64
+        let fv = 0.0
+        let kv = 0u32
+        assert c_bs_column_int64(st, 0, mut iv) == ABI_OK && iv == -123456789
+        assert c_bs_column_int64(st, 1, mut iv) == ABI_OK && iv == 2
+        assert c_bs_column_int64(st, 2, mut iv) == ABI_OK && iv == 0
+        assert c_bs_column_int64(st, 3, mut iv) == ABI_OK && iv == 91
+        assert c_bs_column_int64(st, 4, mut iv) == ABI_RANGE && iv == 0
+        assert c_bs_column_type(st, 0, mut kv) == ABI_OK && kv == 1
+        assert c_bs_column_type(st, 2, mut kv) == ABI_OK && kv == 5
+        assert c_bs_column_double(st, 1, mut fv) == ABI_OK && fv == 2.75
+        assert c_bs_column_double(st, 0, mut fv) == ABI_OK && fv == -123456789.0
+        let clear_busy = c_bs_clear_bindings(st) == ABI_MISUSE
+        assert clear_busy && call_child(st, .Reset) == ABI_OK && c_bs_clear_bindings(st) == ABI_OK
+        assert call_child(st, .Step) == ABI_ROW && c_bs_column_type(st, 0, mut kv) == ABI_OK && kv == 5
+        assert call_child(st, .Finish) == ABI_OK && close_handle(db) == ABI_OK
+    }
+}
+
+test "ABI scalar getters preserve range-before-liveness precedence and resident single-row finish" {
+    provide { std.sys.MemFs } {
+        let db = api_open()?
+        assert api_exec(db, b"CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 77)") == ABI_OK
+        let pt = api_prepare(db, b"SELECT v FROM t WHERE id = ?1")?
+        let sg = api_prepare(db, b"SELECT ?1")?
+        let iv = 9i64
+        let fv = 9.0
+        let kv = 9u32
+        // Before step: in-range column is MISUSE, out-of-range is RANGE; output resets to zero.
+        assert c_bs_column_int64(pt, 0, mut iv) == ABI_MISUSE && iv == 0
+        assert c_bs_column_int64(pt, 1, mut iv) == ABI_RANGE && iv == 0
+        assert c_bs_column_type(pt, 1, mut kv) == ABI_RANGE && kv == 0
+        assert c_bs_column_double(pt, 1, mut fv) == ABI_RANGE && fv == 0.0
+        // SingleRow and BoundRow complete on second step via resident fast path and clear diagnostics.
+        assert abi_bind_int64(pt, 1, 1) == ABI_OK && call_child(pt, .Step) == ABI_ROW
+        assert c_bs_column_int64(pt, 0, mut iv) == ABI_OK && iv == 77
+        assert c_bs_column_int64(pt, 1, mut iv) == ABI_RANGE && iv == 0
+        assert call_child(pt, .Step) == ABI_DONE && api_idle(db)
+        assert call_child(pt, .Step) == ABI_DONE && call_child(pt, .Reset) == ABI_OK
+        assert abi_bind_int64(sg, 1, -42) == ABI_OK && call_child(sg, .Step) == ABI_ROW
+        assert c_bs_column_int64(sg, 0, mut iv) == ABI_OK && iv == -42
+        assert call_child(sg, .Step) == ABI_DONE && api_idle(db)
+        assert call_child(sg, .Reset) == ABI_OK
+        // Poison parent: RANGE still precedes IO on out-of-range parameter/column, IO on in-range.
+        let parent = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+        parent.data[0].db.session.pager.phase = .Poisoned
+        signal_poison(mut parent.data[0].db)
+        put_db(move parent)
+        assert abi_bind_int64(pt, 0, 1) == ABI_RANGE
+        assert abi_bind_int64(pt, 1, 1) == abi_code(.Io)
+        assert c_bs_column_int64(pt, 1, mut iv) == ABI_RANGE && iv == 0
+        assert c_bs_column_int64(pt, 0, mut iv) == abi_code(.Io) && iv == 0
+        assert call_child(pt, .Finish) == abi_code(.Io)
+        assert call_child(sg, .Finish) == abi_code(.Io)
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+test "ABI drain_rows streams Flat, Stored, and FastRange batches while keeping reader active until step DONE" {
+    provide { std.sys.MemFs } {
+        let db = api_open()?
+        assert api_exec(db, b"CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, s TEXT, b BLOB, r REAL)") == ABI_OK
+        assert api_exec(db, b"BEGIN") == ABI_OK
+        for i in 1..201u64 {
+            let k = i.to_i64()
+            let rev = 201 - k
+            let sql = if i == 5 {
+                "INSERT INTO t VALUES($k, $rev, '', x'', -0.0)"
+            } else if i == 10 {
+                "INSERT INTO t VALUES($k, NULL, 'row_010', x'000102', 0.25)"
+            } else if i == 15 {
+                "INSERT INTO t VALUES($k, $rev, 'long_payload_exceeding_tiny_buffer_0123456789', x'ff00fe', 1.0e308)"
+            } else {
+                "INSERT INTO t VALUES($k, $rev, 'item_$i', x'abcd', 1.5)"
+            }
+            let sql_b = std.bytes.of_str(sql)
+            assert api_exec(db, sql_b.view_of()) == ABI_OK
+        }
+        assert api_exec(db, b"COMMIT") == ABI_OK
+
+        // Invalid/idle/wrong-ncol checks
+        let tags = [0u8; 64]
+        let vals = [0u64; 64]
+        let empty: [u8; 0] = []
+        let bytes = [0u8; 32]
+        let out_rows = 9u32
+        let out_bytes = 9u32
+        let out_status = -1i32
+        assert c_bs_drain_rows(0, 1, 8, 0, mut tags, mut vals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_MISUSE
+        // Update row 10 to non-NULL sort key or order by (201 - id) column `v` after storing key in separate column
+        assert api_exec(db, b"CREATE TABLE t_ord(k INT, id INT, v INT, s TEXT, b BLOB, r REAL); INSERT INTO t_ord SELECT id, id, v, s, b, r FROM t") == ABI_OK
+        let st_flat = api_prepare(db, b"SELECT k, v, s, b, r FROM t_ord ORDER BY k")?
+        assert c_bs_drain_rows(st_flat, 5, 8, 0, mut tags, mut vals, mut bytes, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 0 && out_status == DRAIN_INELIGIBLE
+        // Step row 1 and row 2 normally, then wrong ncol -> ineligible
+        assert call_child(st_flat, .Step) == ABI_ROW
+        assert call_child(st_flat, .Step) == ABI_ROW
+        assert c_bs_drain_rows(st_flat, 3, 8, 0, mut tags, mut vals, mut bytes, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 0 && out_status == DRAIN_INELIGIBLE
+        // Empty bytes slice triggers DRAIN_NEED_BYTES on text row without advancing cursor
+        assert c_bs_drain_rows(st_flat, 5, 8, 0, mut tags, mut vals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 0 && out_status == DRAIN_NEED_BYTES
+        // Drain rows 3..200 using tiny 32-byte text buffer to exercise partial batches + oversized row 15 fallback
+        let expected_id = 3i64
+        let saw_oversized = false
+        let saw_eof_hint = false
+        while expected_id <= 200 {
+            let rc = c_bs_drain_rows(st_flat, 5, 8, 0, mut tags, mut vals, mut bytes, mut out_rows, mut out_bytes, mut out_status)
+            assert rc == ABI_OK
+            if out_rows == 0 {
+                assert out_status == DRAIN_FALLBACK_KEEP
+                assert expected_id == 15 || expected_id == 200
+                if expected_id == 15 { saw_oversized = true }
+                assert call_child(st_flat, .Step) == ABI_ROW
+                let idv = 0i64
+                assert c_bs_column_int64(st_flat, 0, mut idv) == ABI_OK && idv == expected_id
+                expected_id += 1
+            } else {
+                for r in 0..out_rows.to_u64() {
+                    let base = r * 5
+                    assert tags[base] == ABI_INTEGER.to_u8() && vals[base].to_i64() == expected_id
+                    if expected_id == 5 {
+                        assert tags[base + 2] == ABI_TEXT.to_u8() && vals[base + 2] == 0u64
+                        assert tags[base + 3] == ABI_BLOB.to_u8() && vals[base + 3] == 0u64
+                        assert tags[base + 4] == ABI_FLOAT.to_u8() && vals[base + 4] == 0x8000_0000_0000_0000u64
+                    } else if expected_id == 10 {
+                        assert tags[base + 1] == ABI_NULL.to_u8() && vals[base + 1] == 0u64
+                        let boff = vals[base + 3] >> 32
+                        let blen = vals[base + 3] & 0xffff_ffffu64
+                        assert blen == 3 && bytes[boff] == 0 && bytes[boff + 1] == 1 && bytes[boff + 2] == 2 && bytes[boff + 3] == 0
+                    } else {
+                        assert tags[base + 1] == ABI_INTEGER.to_u8() && vals[base + 1].to_i64() == 201 - expected_id
+                    }
+                    expected_id += 1
+                }
+                if out_status == DRAIN_ROWS_STEP_NEXT { saw_eof_hint = true }
+            }
+        }
+        assert saw_oversized && saw_eof_hint
+        // Reader MUST still be active (busy) until step returns DONE
+        assert api_exec(db, b"BEGIN") == ABI_BUSY
+        assert api_exec(db, b"CREATE TABLE blocked_while_busy(x INT)") == ABI_BUSY
+        assert call_child(st_flat, .Step) == ABI_DONE
+        assert call_child(st_flat, .Reset) == ABI_OK
+        assert call_child(st_flat, .Finish) == ABI_OK
+
+        let rtags = [0u8; 258]
+        let rvals = [0u64; 258]
+
+        // Stored cursor (GROUP BY)
+        let st_grp = api_prepare(db, b"SELECT id % 20, count(*) FROM t GROUP BY id % 20 ORDER BY id % 20")?
+        assert call_child(st_grp, .Step) == ABI_ROW
+        assert call_child(st_grp, .Step) == ABI_ROW
+        assert c_bs_drain_rows(st_grp, 2, 32, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 18 && out_status == DRAIN_ROWS_STEP_NEXT
+        assert call_child(st_grp, .Step) == ABI_DONE
+        assert call_child(st_grp, .Finish) == ABI_OK
+
+        // Real format/parse helpers match abi_bytes / abi_double_prefix (including NaN/Inf)
+        let fbuf = [0u8; 64]
+        let fneed = 0u64
+        assert c_bs_format_real(0x8000_0000_0000_0000u64, mut fbuf, mut fneed) == ABI_OK && fneed == 3 && fbuf[0] == '0' && fbuf[1] == '.' && fbuf[2] == '0'
+        assert c_bs_format_real(0x7ff0_0000_0000_0000u64, mut fbuf, mut fneed) == ABI_OK && fneed > 0
+        assert c_bs_format_real(0x7ff8_0000_0000_0000u64, mut fbuf, mut fneed) == ABI_OK
+        let fout = 0.0
+        assert c_bs_parse_real(b"  -0e", mut fout) == ABI_OK && fout.to_bits() == 0x8000_0000_0000_0000u64
+        assert c_bs_parse_real(b"123.5abc", mut fout) == ABI_OK && fout == 123.5
+        assert c_bs_parse_real(b"1e999", mut fout) == ABI_OK && fout.to_bits() == 0x7ff0_0000_0000_0000u64
+        assert c_bs_parse_real(b"NaN", mut fout) == ABI_OK && fout == 0.0
+
+        // Poisoning mid-batch across Flat and Stored on memory DB
+        let p_flat = api_prepare(db, b"SELECT k, v FROM t_ord ORDER BY k")?
+        let p_grp = api_prepare(db, b"SELECT id % 20, count(*) FROM t GROUP BY id % 20 ORDER BY id % 20")?
+        assert call_child(p_flat, .Step) == ABI_ROW && call_child(p_flat, .Step) == ABI_ROW
+        assert c_bs_drain_rows(p_flat, 2, 16, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK && out_rows > 0
+        assert call_child(p_grp, .Step) == ABI_ROW && call_child(p_grp, .Step) == ABI_ROW
+        assert c_bs_drain_rows(p_grp, 2, 8, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK && out_rows > 0
+        let parent_m = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+        parent_m.data[0].db.session.pager.phase = .Poisoned
+        signal_poison(mut parent_m.data[0].db)
+        put_db(move parent_m)
+        assert c_bs_drain_rows(p_flat, 0, 0, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_IO
+        assert c_bs_drain_rows(p_grp, 0, 0, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_IO
+        assert call_child(p_flat, .Finish) == ABI_IO
+        assert call_child(p_grp, .Finish) == ABI_IO
+        assert close_handle(db) == ABI_OK
+
+        // FastRange 2-col integer drain on warmed 4096-byte WAL DB (MemFs) so leaves are Pooled
+        let wdb = api_open_native("/ffi_drain_wal.db")?
+        assert api_exec(wdb, b"PRAGMA bsqlite_fast_paths=1; PRAGMA page_size=4096; PRAGMA journal_mode=WAL;") == ABI_OK
+        assert api_exec(wdb, b"CREATE TABLE b(id INTEGER PRIMARY KEY, v INT);") == ABI_OK
+        assert api_exec(wdb, b"BEGIN;") == ABI_OK
+        let ins = api_prepare(wdb, b"INSERT INTO b VALUES(?1, ?2)")?
+        for i in 1i64..321i64 {
+            assert abi_bind_int64(ins, 1, i) == ABI_OK
+            if i == 10 {
+                assert abi_bind(ins, 2, .Null) == ABI_OK
+            } else {
+                assert abi_bind_int64(ins, 2, i * 13 - 5) == ABI_OK
+            }
+            assert call_child(ins, .Step) == ABI_DONE
+            assert call_child(ins, .Reset) == ABI_OK
+        }
+        assert call_child(ins, .Finish) == ABI_OK
+        assert api_exec(wdb, b"COMMIT;") == ABI_OK
+
+        assert api_exec(wdb, b"BEGIN;") == ABI_OK
+        // Warm leaves into pool via strided PK probe
+        let pk = api_prepare(wdb, b"SELECT v FROM b WHERE id = ?1")?
+        let pid = 1i64
+        while pid <= 320 {
+            assert abi_bind_int64(pk, 1, pid) == ABI_OK
+            assert call_child(pk, .Step) == ABI_ROW
+            assert call_child(pk, .Reset) == ABI_OK
+            pid += 50
+        }
+        assert call_child(pk, .Finish) == ABI_OK
+
+        // Full 320-row drain (crosses NULL at 10 + RANGE_BUF_CAP=128 + leaf boundary) with deferred advance
+        let st_rng = api_prepare(wdb, b"SELECT id, v FROM b WHERE id BETWEEN 1 AND 320")?
+        assert provide { FixedClockLayer } { step_child_live(st_rng) } == ABI_ROW
+        assert provide { FixedClockLayer } { step_child_live(st_rng) } == ABI_ROW
+        let next_id = 3i64
+        let pending_adv = 0u32
+        let rng_batches = 0u32
+        let saw_b0 = false
+        let saw_b1 = false
+        while next_id <= 320 {
+            // max_rows = 64 exercises both DB-claimed B1 refill and lock-free B0 continuation
+            let rc = c_bs_drain_rows(st_rng, 2, 64, pending_adv, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status)
+            assert rc == ABI_OK && out_bytes == 0
+            pending_adv = 0u32
+            if out_rows == 0 {
+                assert call_child(st_rng, .Step) == ABI_ROW
+                let idv = 0i64
+                assert c_bs_column_int64(st_rng, 0, mut idv) == ABI_OK && idv == next_id
+                next_id += 1
+            } else {
+                rng_batches += 1
+                let is_b1 = out_status == DRAIN_RANGE_B1 || out_status == DRAIN_RANGE_B1_STEP_NEXT
+                if is_b1 { saw_b1 = true } else { saw_b0 = true }
+                let rb_base = if is_b1 { 1u32 } else { 0u32 }
+                for r in 0..out_rows.to_u64() {
+                    let base = r * 2
+                    assert rtags[base] == ABI_INTEGER.to_u8() && rvals[base].to_i64() == next_id
+                    if next_id == 10 {
+                        assert rtags[base + 1] == ABI_NULL.to_u8()
+                    } else {
+                        assert rtags[base + 1] == ABI_INTEGER.to_u8() && rvals[base + 1].to_i64() == next_id * 13 - 5
+                    }
+                    next_id += 1
+                }
+                pending_adv = out_rows - rb_base
+                if out_status == DRAIN_RANGE_ROWS_STEP_NEXT || out_status == DRAIN_RANGE_B1_STEP_NEXT {
+                    if pending_adv > 0 {
+                        assert c_bs_drain_rows(st_rng, 2, 0, pending_adv, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+                        pending_adv = 0u32
+                    }
+                    if next_id <= 320 {
+                        assert call_child(st_rng, .Step) == ABI_ROW
+                        let idv = 0i64
+                        assert c_bs_column_int64(st_rng, 0, mut idv) == ABI_OK && idv == next_id
+                        next_id += 1
+                    }
+                }
+            }
+        }
+        assert rng_batches >= 2u32
+        let mask = (if saw_b0 { 1u32 } else { 0u32 }) | (if saw_b1 { 2u32 } else { 0u32 })
+        assert mask == 3u32
+        if pending_adv > 0 {
+            assert c_bs_drain_rows(st_rng, 2, 0, pending_adv, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        }
+        assert call_child(st_rng, .Step) == ABI_DONE
+        assert call_child(st_rng, .Finish) == ABI_OK
+        assert api_exec(wdb, b"COMMIT;") == ABI_OK
+
+        // FastRange partial consume + interleaved INSERT/DELETE/UPDATE sees all mutations immediately
+        assert api_exec(wdb, b"CREATE TABLE t_dml(id INTEGER PRIMARY KEY, v INT);") == ABI_OK
+        assert api_exec(wdb, b"BEGIN;") == ABI_OK
+        let ins2 = api_prepare(wdb, b"INSERT INTO t_dml VALUES(?1, ?2)")?
+        for i in 1i64..201i64 {
+            if i != 12 {
+                assert abi_bind_int64(ins2, 1, i) == ABI_OK
+                assert abi_bind_int64(ins2, 2, i * 10) == ABI_OK
+                assert call_child(ins2, .Step) == ABI_DONE
+                assert call_child(ins2, .Reset) == ABI_OK
+            }
+        }
+        assert call_child(ins2, .Finish) == ABI_OK
+        assert api_exec(wdb, b"COMMIT;") == ABI_OK
+        assert api_exec(wdb, b"BEGIN;") == ABI_OK
+        let pk2 = api_prepare(wdb, b"SELECT v FROM t_dml WHERE id = 1")?
+        assert call_child(pk2, .Step) == ABI_ROW
+        assert call_child(pk2, .Finish) == ABI_OK
+
+        let st_dml = api_prepare(wdb, b"SELECT id, v FROM t_dml WHERE id BETWEEN 1 AND 200")?
+        // Step until interior FastRange row buffer populates (rows 1..2 sit within 8B of page end)
+        let dml_cur = 0i64
+        let dml_filled = false
+        while dml_cur < 6 {
+            dml_cur += 1
+            assert provide { FixedClockLayer } { step_child_live(st_dml) } == ABI_ROW
+            let c0 = match claim_child(st_dml) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+            let rl = c0.data[0].stmt.rb_len
+            put_child(move c0)
+            if rl != 0 { dml_filled = true; break }
+        }
+        assert dml_filled == true
+        assert c_bs_drain_rows(st_dml, 2, 64, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        let got_rows = out_rows
+        let dml_base = if out_status == DRAIN_RANGE_B1 || out_status == DRAIN_RANGE_B1_STEP_NEXT { 1u32 } else { 0u32 }
+        assert dml_base == 0u32 && got_rows > 10u32
+        assert rvals[0].to_i64() == dml_cur + 1
+        // Verify rb_pos has NOT been eagerly advanced yet
+        let chk = match claim_child(st_dml) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let (rp0, rl0) = (chk.data[0].stmt.rb_pos, chk.data[0].stmt.rb_len)
+        put_child(move chk)
+        assert rp0 == 0u32 && rl0 >= got_rows - dml_base
+        // Reject over-advance beyond buffered count
+        assert c_bs_drain_rows(st_dml, 2, 0, rl0 + 5, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_MISUSE
+        // Consume only row 0 of batch (id = 3), then mutate future rows 12 (insert), 15 (delete), 20 (update)
+        assert api_exec(wdb, b"INSERT INTO t_dml VALUES(12, 1200); DELETE FROM t_dml WHERE id = 15; UPDATE t_dml SET v = 20000 WHERE id = 20;") == ABI_OK
+        let rc_adv = c_bs_drain_rows(st_dml, 2, 0, 1u32 - dml_base, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status)
+        assert rc_adv == ABI_OK
+        let saw_12 = false
+        let saw_15 = false
+        let saw_20_val = 0i64
+        let prev_k = dml_cur + 1
+        while call_child(st_dml, .Step) == ABI_ROW {
+            let k = 0i64
+            let v = 0i64
+            assert c_bs_column_int64(st_dml, 0, mut k) == ABI_OK
+            assert c_bs_column_int64(st_dml, 1, mut v) == ABI_OK
+            assert k > prev_k
+            if k == 12 { assert v == 1200; saw_12 = true }
+            if k == 15 { saw_15 = true }
+            if k == 20 { saw_20_val = v }
+            prev_k = k
+        }
+        assert saw_12 == true
+        assert saw_15 == false
+        assert saw_20_val == 20000
+        assert prev_k == 200
+        assert call_child(st_dml, .Finish) == ABI_OK
+        assert api_exec(wdb, b"COMMIT;") == ABI_OK
+
+        // Poisoning mid-batch on FastRange (warmed WAL DB)
+        assert api_exec(wdb, b"BEGIN;") == ABI_OK
+        let pk3 = api_prepare(wdb, b"SELECT v FROM t_dml WHERE id = 1")?
+        assert call_child(pk3, .Step) == ABI_ROW
+        assert call_child(pk3, .Finish) == ABI_OK
+        let p_rng = api_prepare(wdb, b"SELECT id, v FROM t_dml WHERE id BETWEEN 5 AND 200")?
+        assert provide { FixedClockLayer } { step_child_live(p_rng) } == ABI_ROW
+        assert provide { FixedClockLayer } { step_child_live(p_rng) } == ABI_ROW
+        assert c_bs_drain_rows(p_rng, 2, 16, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK && out_rows > 0
+        // Probe while healthy returns ABI_OK without disturbing FastRange gate
+        assert c_bs_drain_rows(p_rng, 0, 0, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        let parent_w = match claim_db(wdb) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+        parent_w.data[0].db.session.pager.phase = .Poisoned
+        signal_poison(mut parent_w.data[0].db)
+        put_db(move parent_w)
+        assert c_bs_drain_rows(p_rng, 0, 0, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_IO
+        assert c_bs_drain_rows(p_rng, 2, 0, 1, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_IO
+        assert call_child(p_rng, .Finish) == ABI_IO
+        assert close_handle(wdb) == ABI_OK
+    }
+}
+
+test "ABI drain_rows leaves rb_pos and cursors untouched when parent claim returns ABI_BUSY" {
+    provide { std.sys.MemFs } {
+        let wdb = api_open_native("/ffi_drain_busy.db")?
+        assert api_exec(wdb, b"PRAGMA bsqlite_fast_paths=1; PRAGMA page_size=4096; PRAGMA journal_mode=WAL;") == ABI_OK
+        assert api_exec(wdb, b"CREATE TABLE b(id INTEGER PRIMARY KEY, v INT);") == ABI_OK
+        assert api_exec(wdb, b"BEGIN;") == ABI_OK
+        let ins = api_prepare(wdb, b"INSERT INTO b VALUES(?1, ?2)")?
+        for i in 1i64..261i64 {
+            assert abi_bind_int64(ins, 1, i) == ABI_OK
+            assert abi_bind_int64(ins, 2, i * 11) == ABI_OK
+            assert call_child(ins, .Step) == ABI_DONE
+            assert call_child(ins, .Reset) == ABI_OK
+        }
+        assert call_child(ins, .Finish) == ABI_OK
+        assert api_exec(wdb, b"COMMIT;") == ABI_OK
+        assert api_exec(wdb, b"BEGIN;") == ABI_OK
+        let pk = api_prepare(wdb, b"SELECT v FROM b WHERE id = ?1")?
+        let pid = 1i64
+        while pid <= 260 {
+            assert abi_bind_int64(pk, 1, pid) == ABI_OK
+            assert call_child(pk, .Step) == ABI_ROW
+            assert call_child(pk, .Reset) == ABI_OK
+            pid += 50
+        }
+        assert call_child(pk, .Finish) == ABI_OK
+
+        let rtags = [0u8; 258]
+        let rvals = [0u64; 258]
+        let empty: [u8; 0] = []
+        let out_rows = 0u32
+        let out_bytes = 0u32
+        let out_status = 0i32
+
+        // Warmed FastRange B0 buffer: held parent must not consume advance=1 on ABI_BUSY.
+        let st1 = api_prepare(wdb, b"SELECT id, v FROM b WHERE id BETWEEN 1 AND 260")?
+        let cur1 = 0i64
+        let rl1 = 0u32
+        while cur1 < 6 {
+            cur1 += 1
+            assert provide { FixedClockLayer } { step_child_live(st1) } == ABI_ROW
+            let c0 = match claim_child(st1) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+            rl1 = c0.data[0].stmt.rb_len
+            let rp1 = c0.data[0].stmt.rb_pos
+            put_child(move c0)
+            if rl1 > 10u32 && rp1 == 0u32 { break }
+        }
+        assert rl1 > 10u32
+        assert c_bs_drain_rows(st1, 2, 1, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 1u32 && rvals[0].to_i64() == cur1 + 1
+        let held1 = match claim_db(wdb) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+        let busy_drain = c_bs_drain_rows(st1, 2, 1, 1, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status)
+        let busy_rows = out_rows
+        let busy_probe = c_bs_drain_rows(st1, 0, 0, 1, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status)
+        let rp_after_busy = match claim_child(st1) {
+            .Ok(c) => {
+                let r = c.data[0].stmt.rb_pos
+                put_child(move c)
+                r
+            }
+            .Err(_) => 999u32,
+        }
+        put_db(move held1)
+        assert busy_drain == ABI_BUSY && busy_rows == 0u32
+        assert busy_probe == ABI_BUSY
+        assert rp_after_busy == 0u32
+        // Retry identical call after releasing parent: exact next row, zero skipped rows.
+        assert c_bs_drain_rows(st1, 2, 1, 1, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 1u32 && rvals[0].to_i64() == cur1 + 2
+        assert call_child(st1, .Finish) == ABI_OK
+
+        // End-of-B0 refill (advance == rb_len): held parent must leave rb_pos=0.
+        let st2 = api_prepare(wdb, b"SELECT id, v FROM b WHERE id BETWEEN 1 AND 260")?
+        let cur2 = 0i64
+        let rl2 = 0u32
+        while cur2 < 6 {
+            cur2 += 1
+            assert provide { FixedClockLayer } { step_child_live(st2) } == ABI_ROW
+            let c0 = match claim_child(st2) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+            rl2 = c0.data[0].stmt.rb_len
+            let rp2 = c0.data[0].stmt.rb_pos
+            put_child(move c0)
+            if rl2 > 10u32 && rp2 == 0u32 { break }
+        }
+        assert rl2 > 10u32 && rl2 <= 128u32
+        assert c_bs_drain_rows(st2, 2, rl2, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == rl2
+        let last_b0 = rvals[(rl2 - 1u32).to_u64() * 2].to_i64()
+        let held2 = match claim_db(wdb) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+        let busy_refill = c_bs_drain_rows(st2, 2, 4, rl2, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status)
+        let rp2_after = match claim_child(st2) {
+            .Ok(c) => {
+                let r = c.data[0].stmt.rb_pos
+                put_child(move c)
+                r
+            }
+            .Err(_) => 999u32,
+        }
+        put_db(move held2)
+        assert busy_refill == ABI_BUSY && rp2_after == 0u32
+        assert c_bs_drain_rows(st2, 2, 4, rl2, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows >= 1u32 && rvals[0].to_i64() == last_b0 + 1
+        assert call_child(st2, .Finish) == ABI_OK
+
+        // Held parent on Flat and Stored materialized cursors must not advance cursor.
+        let st_f = api_prepare(wdb, b"SELECT v, id FROM b WHERE id <= 10 ORDER BY v")?
+        let st_s = api_prepare(wdb, b"SELECT id % 10, count(*) FROM b WHERE id <= 10 GROUP BY id % 10 ORDER BY id % 10")?
+        assert call_child(st_f, .Step) == ABI_ROW && call_child(st_f, .Step) == ABI_ROW
+        assert call_child(st_s, .Step) == ABI_ROW && call_child(st_s, .Step) == ABI_ROW
+        let held3 = match claim_db(wdb) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+        let bf = c_bs_drain_rows(st_f, 2, 4, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status)
+        let bs = c_bs_drain_rows(st_s, 2, 4, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status)
+        put_db(move held3)
+        assert bf == ABI_BUSY && bs == ABI_BUSY
+        assert c_bs_drain_rows(st_f, 2, 4, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 4u32 && rvals[1].to_i64() == 3
+        assert c_bs_drain_rows(st_s, 2, 4, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 4u32 && rvals[0].to_i64() == 2
+        assert call_child(st_f, .Finish) == ABI_OK
+        assert call_child(st_s, .Finish) == ABI_OK
+        assert api_exec(wdb, b"COMMIT;") == ABI_OK
+        assert close_handle(wdb) == ABI_OK
+    }
+}
+
+test "ABI drain_rows probe reports DRAIN_STALE for Flat and Stored after implicit rollback" {
+    provide { std.sys.MemFs } {
+        let db = api_open()?
+        assert api_exec(db, b"CREATE TABLE g(k INTEGER PRIMARY KEY); INSERT INTO g VALUES(1);") == ABI_OK
+        assert api_exec(db, b"BEGIN; CREATE TABLE sc(id INTEGER PRIMARY KEY, k INT, v INT); INSERT INTO sc VALUES(1,1,10),(2,2,20),(3,3,30),(4,4,40),(5,5,50),(6,6,60);") == ABI_OK
+
+        let rtags = [0u8; 64]
+        let rvals = [0u64; 64]
+        let empty: [u8; 0] = []
+        let out_rows = 0u32
+        let out_bytes = 0u32
+        let out_status = 0i32
+
+        let st_flat = api_prepare(db, b"SELECT k, v FROM sc ORDER BY k")?
+        let st_stored = api_prepare(db, b"SELECT id % 20, count(*) FROM sc GROUP BY id % 20 ORDER BY id % 20")?
+        assert call_child(st_flat, .Step) == ABI_ROW && call_child(st_flat, .Step) == ABI_ROW
+        assert call_child(st_stored, .Step) == ABI_ROW && call_child(st_stored, .Step) == ABI_ROW
+
+        // Confirm cursor variants before draining.
+        let cf0 = match claim_child(st_flat) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let is_flat = cf0.data[0].stmt.reading.len() == 1 && cf0.data[0].stmt.reading[0].cursor.resume is .Flat
+        put_child(move cf0)
+        assert is_flat
+        let cs0 = match claim_child(st_stored) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let is_stored = cs0.data[0].stmt.reading.len() == 1 && cs0.data[0].stmt.reading[0].cursor.resume is .Stored
+        put_child(move cs0)
+        assert is_stored
+
+        // Flat leaves row 6 undrained so c.resume stays .Flat; Stored pops all 4 and stays .Stored.
+        assert c_bs_drain_rows(st_flat, 2, 32, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 3u32 && out_status == DRAIN_ROWS_STEP_NEXT
+        let cf1 = match claim_child(st_flat) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let still_flat = cf1.data[0].stmt.reading.len() == 1 && cf1.data[0].stmt.reading[0].cursor.resume is .Flat
+        put_child(move cf1)
+        assert still_flat
+
+        assert c_bs_drain_rows(st_stored, 2, 32, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 4u32 && out_status == DRAIN_ROWS_STEP_NEXT
+        let cs1 = match claim_child(st_stored) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let still_stored = cs1.data[0].stmt.reading.len() == 1 && cs1.data[0].stmt.reading[0].cursor.resume is .Stored
+        put_child(move cs1)
+        assert still_stored
+
+        // Healthy probes report ABI_OK + DRAIN_INELIGIBLE.
+        assert c_bs_drain_rows(st_flat, 0, 0, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_status == DRAIN_INELIGIBLE
+        assert c_bs_drain_rows(st_stored, 0, 0, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_status == DRAIN_INELIGIBLE
+
+        // Implicit rollback drops sc without poisoning the pager.
+        assert api_exec(db, b"INSERT OR ROLLBACK INTO g VALUES(1)") == abi_code(.Constraint)
+
+        // Probes report ABI_OK + DRAIN_STALE (not ABI_IO).
+        assert c_bs_drain_rows(st_flat, 0, 0, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_status == DRAIN_STALE && out_rows == 0u32 && out_bytes == 0u32
+        assert c_bs_drain_rows(st_stored, 0, 0, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_status == DRAIN_STALE && out_rows == 0u32 && out_bytes == 0u32
+
+        // Stepping falls through to exact baseline ABI_BUSY failure and reset semantics.
+        assert call_child(st_flat, .Step) == ABI_BUSY
+        assert call_child(st_stored, .Step) == ABI_BUSY
+        assert call_child(st_flat, .Reset) == ABI_BUSY
+        assert call_child(st_stored, .Reset) == ABI_BUSY
+        assert call_child(st_flat, .Finish) == ABI_OK
+        assert call_child(st_stored, .Finish) == ABI_OK
+
+        let chk = api_prepare(db, b"SELECT count(*) FROM g")?
+        assert call_child(chk, .Step) == ABI_ROW
+        let cnt = 0i64
+        assert c_bs_column_int64(chk, 0, mut cnt) == ABI_OK && cnt == 1
+        assert call_child(chk, .Finish) == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+priv fn bas_push_u16(mut b: Vec<u8>, v: u32) {
+    b.push((v & 0xffu32).to_u8())
+    b.push(((v >> 8) & 0xffu32).to_u8())
+}
+
+priv fn bas_push_u32(mut b: Vec<u8>, v: u32) {
+    b.push((v & 0xffu32).to_u8())
+    b.push(((v >> 8) & 0xffu32).to_u8())
+    b.push(((v >> 16) & 0xffu32).to_u8())
+    b.push(((v >> 24) & 0xffu32).to_u8())
+}
+
+priv fn bas_push_u64(mut b: Vec<u8>, v: u64) {
+    bas_push_u32(mut b, (v & 0xffff_ffffu64).to_u32())
+    bas_push_u32(mut b, ((v >> 32) & 0xffff_ffffu64).to_u32())
+}
+
+priv fn bas_rec_i64(mut b: Vec<u8>, idx: u32, v: i64) {
+    bas_push_u16(mut b, idx)
+    b.push(ABI_INTEGER.to_u8())
+    b.push(0u8)
+    bas_push_u32(mut b, 8u32)
+    bas_push_u64(mut b, v.to_u64())
+}
+
+priv fn bas_rec_f64(mut b: Vec<u8>, idx: u32, bits: u64) {
+    bas_push_u16(mut b, idx)
+    b.push(ABI_FLOAT.to_u8())
+    b.push(0u8)
+    bas_push_u32(mut b, 8u32)
+    bas_push_u64(mut b, bits)
+}
+
+priv fn bas_rec_null(mut b: Vec<u8>, idx: u32) {
+    bas_push_u16(mut b, idx)
+    b.push(ABI_NULL.to_u8())
+    b.push(0u8)
+    bas_push_u32(mut b, 0u32)
+}
+
+priv fn bas_rec_bytes(mut b: Vec<u8>, idx: u32, tag: u32, data: [u8]) {
+    bas_push_u16(mut b, idx)
+    b.push(tag.to_u8())
+    b.push(0u8)
+    bas_push_u32(mut b, data.len.to_u32())
+    b.push_bytes(data)
+}
+
+test "ffi bind_and_step validates framing and fuses reset bind step" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let db = 0u64
+        assert abi_open_volume([], ABI_WRITER, mut db) == ABI_OK
+        assert api_exec(db, b"CREATE TABLE bs(id INTEGER PRIMARY KEY, a, b, c, d)") == ABI_OK
+        let ins = api_prepare(db, b"INSERT INTO bs VALUES(?1, ?2, ?3, ?4, ?5)")?
+        let out = 99u32
+        let empty: [u8; 0] = []
+
+        // Invalid handles and flags.
+        assert bind_and_step_child(0u64, 0u32, empty, mut out) == ABI_MISUSE && out == 0u32
+        assert bind_and_step_child(db, 0u32, empty, mut out) == ABI_MISUSE && out == 0u32
+        assert bind_and_step_child(ins, 4u32, empty, mut out) == ABI_MISUSE && out == 0u32
+        assert bind_and_step_child(ins, 0xffff_ffffu32, empty, mut out) == ABI_MISUSE && out == 0u32
+
+        // Malformed wire buffers must return ABI_MISUSE with out == 0 and no mutation.
+        let bad_short: [u8; 3] = [1u8, 0u8, 5u8]
+        assert bind_and_step_child(ins, 0u32, bad_short, mut out) == ABI_MISUSE && out == 0u32
+        let bad_pad: [u8; 8] = [1u8, 0u8, 5u8, 1u8, 0u8, 0u8, 0u8, 0u8]
+        assert bind_and_step_child(ins, 0u32, bad_pad, mut out) == ABI_MISUSE && out == 0u32
+        let bad_tag: [u8; 8] = [1u8, 0u8, 9u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert bind_and_step_child(ins, 0u32, bad_tag, mut out) == ABI_MISUSE && out == 0u32
+        let bad_null_len: [u8; 8] = [1u8, 0u8, 5u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+        assert bind_and_step_child(ins, 0u32, bad_null_len, mut out) == ABI_MISUSE && out == 0u32
+        let bad_int_len: [u8; 12] = [1u8, 0u8, 1u8, 0u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert bind_and_step_child(ins, 0u32, bad_int_len, mut out) == ABI_MISUSE && out == 0u32
+        let bad_int_trunc: [u8; 12] = [1u8, 0u8, 1u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert bind_and_step_child(ins, 0u32, bad_int_trunc, mut out) == ABI_MISUSE && out == 0u32
+        let bad_text_trunc: [u8; 10] = [1u8, 0u8, 3u8, 0u8, 5u8, 0u8, 0u8, 0u8, 65u8, 66u8]
+        assert bind_and_step_child(ins, 0u32, bad_text_trunc, mut out) == ABI_MISUSE && out == 0u32
+        let bad_text_ovf: [u8; 8] = [1u8, 0u8, 3u8, 0u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8]
+        assert bind_and_step_child(ins, 0u32, bad_text_ovf, mut out) == ABI_MISUSE && out == 0u32
+
+        // Valid 1st record followed by malformed 2nd record does not apply 1st record.
+        let mut_partial = Vec<u8>.new()
+        bas_rec_i64(mut mut_partial, 1u32, 777i64)
+        mut_partial.push(2u8)
+        assert bind_and_step_child(ins, 0u32, mut_partial.view_of(), mut out) == ABI_MISUSE && out == 0u32
+
+        // Valid all-5-type batch + NaN -> NULL + bind+step returns ABI_DONE + CLEAN_DONE.
+        let buf = Vec<u8>.new()
+        let blob_in: [u8; 2] = [1u8, 2u8]
+        bas_rec_i64(mut buf, 1u32, 1i64)
+        bas_rec_f64(mut buf, 2u32, 0x400a_0000_0000_0000u64) // 3.25
+        bas_rec_bytes(mut buf, 3u32, ABI_TEXT, b"hi")
+        bas_rec_bytes(mut buf, 4u32, ABI_BLOB, blob_in)
+        bas_rec_f64(mut buf, 5u32, 0x7ff8_0000_0000_0000u64) // NaN -> NULL
+        assert bind_and_step_child(ins, BAS_FLAG_STEP, buf.view_of(), mut out) == ABI_DONE
+        assert (out & BAS_OUT_APPLIED_MASK) == 5u32
+        assert (out & BAS_OUT_CLEAN_DONE) != 0u32
+        assert (out & BAS_OUT_RESET_DONE) == 0u32
+
+        // Unreset DONE without RESET_FIRST rejects bind with ABI_MISUSE.
+        let b2 = Vec<u8>.new()
+        bas_rec_i64(mut b2, 1u32, 2i64)
+        assert bind_and_step_child(ins, 0u32, b2.view_of(), mut out) == ABI_MISUSE && out == 0u32
+
+        // RESET_FIRST + STEP inserts row 2 in one call.
+        bas_rec_null(mut b2, 2u32)
+        bas_rec_bytes(mut b2, 3u32, ABI_TEXT, empty)
+        bas_rec_bytes(mut b2, 4u32, ABI_BLOB, empty)
+        bas_rec_null(mut b2, 5u32)
+        assert bind_and_step_child(ins, BAS_FLAG_RESET_FIRST | BAS_FLAG_STEP, b2.view_of(), mut out) == ABI_DONE
+        assert (out & BAS_OUT_APPLIED_MASK) == 5u32
+        assert (out & BAS_OUT_RESET_DONE) != 0u32
+        assert (out & BAS_OUT_CLEAN_DONE) != 0u32
+
+        // Partial ABI_RANGE error reports exact applied prefix and RESET_DONE.
+        let br = Vec<u8>.new()
+        bas_rec_i64(mut br, 1u32, 3i64)
+        bas_rec_i64(mut br, 9u32, 99i64)
+        assert bind_and_step_child(ins, BAS_FLAG_RESET_FIRST, br.view_of(), mut out) == ABI_RANGE
+        assert (out & BAS_OUT_APPLIED_MASK) == 1u32
+        assert (out & BAS_OUT_RESET_DONE) != 0u32
+
+        // Constraint failure during step reports applied count.
+        let bc = Vec<u8>.new()
+        bas_rec_i64(mut bc, 1u32, 1i64)
+        assert bind_and_step_child(ins, BAS_FLAG_STEP, bc.view_of(), mut out) == ABI_CONSTRAINT
+        assert (out & BAS_OUT_APPLIED_MASK) == 1u32
+        // RESET_FIRST after failed step reports ABI_CONSTRAINT with out == 0 and clears state.
+        assert bind_and_step_child(ins, BAS_FLAG_RESET_FIRST, empty, mut out) == ABI_CONSTRAINT && out == 0u32
+
+        // Point-select never emits a deferred-reset clean flag on ABI_ROW, and still fuses reset+bind+step.
+        let sel = api_prepare(db, b"SELECT a, c, d FROM bs WHERE id = ?1")?
+        let ps = Vec<u8>.new()
+        bas_rec_i64(mut ps, 1u32, 1i64)
+        assert bind_and_step_child(sel, BAS_FLAG_STEP, ps.view_of(), mut out) == ABI_ROW
+        assert out == 1u32
+        let k4 = 0u32
+        assert c_bs_column_type(sel, 2, mut k4) == ABI_OK && k4 == ABI_NULL
+        let ps2 = Vec<u8>.new()
+        bas_rec_i64(mut ps2, 1u32, 2i64)
+        assert bind_and_step_child(sel, BAS_FLAG_RESET_FIRST | BAS_FLAG_STEP, ps2.view_of(), mut out) == ABI_ROW
+        assert out == (BAS_OUT_RESET_DONE | 1u32)
+        assert call_child(sel, .Finish) == ABI_OK
+
+        // 16-byte batches that are NOT a single INT/FLOAT must pass validation and apply.
+        let ins2 = api_prepare(db, b"INSERT INTO bs(id, a, b) VALUES(?1, ?2, ?3)")?
+        let b16_id = Vec<u8>.new()
+        bas_rec_i64(mut b16_id, 1u32, 10i64)
+        assert bind_and_step_child(ins2, 0u32, b16_id.view_of(), mut out) == ABI_OK && out == 1u32
+        let b16_txt = Vec<u8>.new()
+        bas_rec_bytes(mut b16_txt, 2u32, ABI_TEXT, b"abcdefgh")
+        assert b16_txt.len() == 16u64
+        assert bind_and_step_child(ins2, 0u32, b16_txt.view_of(), mut out) == ABI_OK && out == 1u32
+        let b16_blob = Vec<u8>.new()
+        let blob8: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        bas_rec_bytes(mut b16_blob, 3u32, ABI_BLOB, blob8)
+        assert b16_blob.len() == 16u64
+        assert bind_and_step_child(ins2, BAS_FLAG_STEP, b16_blob.view_of(), mut out) == ABI_DONE
+        assert (out & BAS_OUT_APPLIED_MASK) == 1u32 && (out & BAS_OUT_CLEAN_DONE) != 0u32
+
+        // NULL + NULL (8 + 8 = 16 bytes)
+        let b16_id11 = Vec<u8>.new()
+        bas_rec_i64(mut b16_id11, 1u32, 11i64)
+        assert bind_and_step_child(ins2, BAS_FLAG_RESET_FIRST, b16_id11.view_of(), mut out) == ABI_OK
+        assert out == (BAS_OUT_RESET_DONE | 1u32)
+        let b16_nn = Vec<u8>.new()
+        bas_rec_null(mut b16_nn, 2u32)
+        bas_rec_null(mut b16_nn, 3u32)
+        assert b16_nn.len() == 16u64
+        assert bind_and_step_child(ins2, BAS_FLAG_STEP, b16_nn.view_of(), mut out) == ABI_DONE
+        assert (out & BAS_OUT_APPLIED_MASK) == 2u32
+
+        // NULL + "" TEXT (8 + 8 = 16 bytes)
+        let b16_id12 = Vec<u8>.new()
+        bas_rec_i64(mut b16_id12, 1u32, 12i64)
+        assert bind_and_step_child(ins2, BAS_FLAG_RESET_FIRST, b16_id12.view_of(), mut out) == ABI_OK
+        let b16_ne = Vec<u8>.new()
+        bas_rec_null(mut b16_ne, 2u32)
+        bas_rec_bytes(mut b16_ne, 3u32, ABI_TEXT, empty)
+        assert b16_ne.len() == 16u64
+        assert bind_and_step_child(ins2, BAS_FLAG_STEP, b16_ne.view_of(), mut out) == ABI_DONE
+        assert (out & BAS_OUT_APPLIED_MASK) == 2u32
+
+        // "" TEXT + "" BLOB (8 + 8 = 16 bytes)
+        let b16_id13 = Vec<u8>.new()
+        bas_rec_i64(mut b16_id13, 1u32, 13i64)
+        assert bind_and_step_child(ins2, BAS_FLAG_RESET_FIRST, b16_id13.view_of(), mut out) == ABI_OK
+        let b16_ee = Vec<u8>.new()
+        bas_rec_bytes(mut b16_ee, 2u32, ABI_TEXT, empty)
+        bas_rec_bytes(mut b16_ee, 3u32, ABI_BLOB, empty)
+        assert b16_ee.len() == 16u64
+        assert bind_and_step_child(ins2, BAS_FLAG_STEP, b16_ee.view_of(), mut out) == ABI_DONE
+        assert (out & BAS_OUT_APPLIED_MASK) == 2u32
+
+        // Invalid 16-byte batches (bad tag, nonzero pad, wrong null len, truncated text) still fail.
+        let bad16_tag: [u8; 16] = [1u8, 0u8, 9u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert bind_and_step_child(ins2, BAS_FLAG_RESET_FIRST, bad16_tag, mut out) == ABI_MISUSE && out == 0u32
+        let bad16_pad: [u8; 16] = [1u8, 0u8, 3u8, 1u8, 8u8, 0u8, 0u8, 0u8, 65u8, 65u8, 65u8, 65u8, 65u8, 65u8, 65u8, 65u8]
+        assert bind_and_step_child(ins2, BAS_FLAG_RESET_FIRST, bad16_pad, mut out) == ABI_MISUSE && out == 0u32
+        let bad16_nlen: [u8; 16] = [1u8, 0u8, 5u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert bind_and_step_child(ins2, BAS_FLAG_RESET_FIRST, bad16_nlen, mut out) == ABI_MISUSE && out == 0u32
+        let bad16_tlen: [u8; 16] = [1u8, 0u8, 3u8, 0u8, 9u8, 0u8, 0u8, 0u8, 65u8, 65u8, 65u8, 65u8, 65u8, 65u8, 65u8, 65u8]
+        assert bind_and_step_child(ins2, BAS_FLAG_RESET_FIRST, bad16_tlen, mut out) == ABI_MISUSE && out == 0u32
+
+        // Verify stored types and lengths for rows 10..13.
+        let vsel = api_prepare(db, b"SELECT a, b, length(a), length(b) FROM bs WHERE id = ?1")?
+        let t0 = 0u32; let t1 = 0u32
+        let l0 = 0i64; let l1 = 0i64
+        let q = Vec<u8>.new()
+        bas_rec_i64(mut q, 1u32, 10i64)
+        assert bind_and_step_child(vsel, BAS_FLAG_STEP, q.view_of(), mut out) == ABI_ROW
+        assert c_bs_column_type(vsel, 0, mut t0) == ABI_OK && t0 == ABI_TEXT
+        assert c_bs_column_type(vsel, 1, mut t1) == ABI_OK && t1 == ABI_BLOB
+        assert c_bs_column_int64(vsel, 2, mut l0) == ABI_OK && l0 == 8i64
+        assert c_bs_column_int64(vsel, 3, mut l1) == ABI_OK && l1 == 8i64
+        let q11 = Vec<u8>.new(); bas_rec_i64(mut q11, 1u32, 11i64)
+        assert bind_and_step_child(vsel, BAS_FLAG_RESET_FIRST | BAS_FLAG_STEP, q11.view_of(), mut out) == ABI_ROW
+        assert c_bs_column_type(vsel, 0, mut t0) == ABI_OK && t0 == ABI_NULL
+        assert c_bs_column_type(vsel, 1, mut t1) == ABI_OK && t1 == ABI_NULL
+        let q12 = Vec<u8>.new(); bas_rec_i64(mut q12, 1u32, 12i64)
+        assert bind_and_step_child(vsel, BAS_FLAG_RESET_FIRST | BAS_FLAG_STEP, q12.view_of(), mut out) == ABI_ROW
+        assert c_bs_column_type(vsel, 0, mut t0) == ABI_OK && t0 == ABI_NULL
+        assert c_bs_column_type(vsel, 1, mut t1) == ABI_OK && t1 == ABI_TEXT
+        assert c_bs_column_int64(vsel, 3, mut l1) == ABI_OK && l1 == 0i64
+        let q13 = Vec<u8>.new(); bas_rec_i64(mut q13, 1u32, 13i64)
+        assert bind_and_step_child(vsel, BAS_FLAG_RESET_FIRST | BAS_FLAG_STEP, q13.view_of(), mut out) == ABI_ROW
+        assert c_bs_column_type(vsel, 0, mut t0) == ABI_OK && t0 == ABI_TEXT
+        assert c_bs_column_type(vsel, 1, mut t1) == ABI_OK && t1 == ABI_BLOB
+        assert c_bs_column_int64(vsel, 2, mut l0) == ABI_OK && l0 == 0i64
+        assert c_bs_column_int64(vsel, 3, mut l1) == ABI_OK && l1 == 0i64
+
+        // BAS_OUT_REBOUND fires once on the first step after DDL rebind, then clears.
+        let rstep = BAS_FLAG_RESET_FIRST | BAS_FLAG_STEP
+        assert call_child(vsel, .Reset) == ABI_OK
+        assert api_exec(db, b"ALTER TABLE bs ADD COLUMN e INTEGER DEFAULT 42") == ABI_OK
+        assert bind_and_step_child(vsel, rstep, q.view_of(), mut out) == ABI_ROW
+        assert (out & BAS_OUT_REBOUND) != 0
+        assert bind_and_step_child(vsel, rstep, q.view_of(), mut out) == ABI_ROW
+        assert (out & BAS_OUT_REBOUND) == 0
+
+        assert call_child(vsel, .Finish) == ABI_OK
+
+        // BAS_OUT_REBOUND also fires once when the step fails after rebind, then clears.
+        assert api_exec(db, b"CREATE TABLE bs_rf(id INTEGER PRIMARY KEY, a TEXT); INSERT INTO bs_rf VALUES(10, 'x')") == ABI_OK
+        let rf = api_prepare(db, b"INSERT INTO bs_rf(id) VALUES(?1) RETURNING *")?
+        assert api_exec(db, b"ALTER TABLE bs_rf ADD COLUMN b INT; BEGIN") == ABI_OK
+        assert bind_and_step_child(rf, BAS_FLAG_STEP, q.view_of(), mut out) == ABI_CONSTRAINT
+        assert (out & BAS_OUT_REBOUND) != 0
+        assert call_child(rf, .Reset) == ABI_CONSTRAINT
+        assert bind_and_step_child(rf, BAS_FLAG_STEP, q.view_of(), mut out) == ABI_CONSTRAINT
+        assert (out & BAS_OUT_REBOUND) == 0
+        assert call_child(rf, .Finish) == ABI_CONSTRAINT
+        assert api_exec(db, b"ROLLBACK") == ABI_OK
+
+        // PRAGMA bsqlite_fast_paths = 0 clears BAS_OUT_CLEAN_DONE on subsequent DONE steps.
+        assert api_exec(db, b"PRAGMA bsqlite_fast_paths = 0") == ABI_OK
+        let q14 = Vec<u8>.new(); bas_rec_i64(mut q14, 1u32, 14i64)
+        assert bind_and_step_child(ins2, BAS_FLAG_RESET_FIRST | BAS_FLAG_STEP, q14.view_of(), mut out) == ABI_DONE
+        assert (out & BAS_OUT_CLEAN_DONE) == 0u32
+        assert call_child(ins2, .Finish) == ABI_OK
+        assert call_child(ins, .Finish) == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+priv fn fill_pattern(len: u64, seed: u64) -> Vec<u8> {
+    let out = Vec<u8>.with_capacity(len)
+    for i in 0..len {
+        let b: u8 = if i % 17 == 5 {
+            0u8
+        } else if i % 13 == 3 {
+            (0x80u64 + ((i + seed) & 0x7fu64)).to_u8()
+        } else {
+            (1u64 + ((i * 31u64 + seed * 17u64) % 126u64)).to_u8()
+        }
+        out.push(b)
+    }
+    out
+}
+
+priv fn check_pattern(buf: [u8], off: u64, len: u64, seed: u64) {
+    assert off <= buf.len && len <= buf.len - off
+    for i in 0..len {
+        let want: u8 = if i % 17 == 5 {
+            0u8
+        } else if i % 13 == 3 {
+            (0x80u64 + ((i + seed) & 0x7fu64)).to_u8()
+        } else {
+            (1u64 + ((i * 31u64 + seed * 17u64) % 126u64)).to_u8()
+        }
+        assert buf[off + i] == want
+    }
+}
+
+test "ABI copy_bytes_exact and try_write_owned_row honor exact boundaries 0..65 and large sizes" {
+    provide { std.sys.MemFs } {
+        let canary = 0xa5u8
+        let guard: Vec<u8> = Vec.filled(256u64, canary)
+        // Every length 1..=65: exact fit leaves canary intact immediately after dst[bp + n].
+        for n in 1..66u64 {
+            let src = fill_pattern(n, n + 7u64)
+            let need = n + 1u64
+            // cap = need - 1: must return false and leave canary bytes untouched.
+            for k in 0..256u64 { guard[k] = canary }
+            let tags = [0u8; 4]
+            let vals = [0u64; 4]
+            let row = Vec<OwnedVal>.new()
+            row.push(.Text(move src))
+            let bp = 0u64
+            let s_short = guard.slice_mut(0u64, need - 1u64)
+            assert !try_write_owned_row(row.view_of(), 0, mut tags, mut vals, mut s_short, mut bp)
+            assert bp == 0u64
+            for k in (need - 1u64)..256u64 { assert guard[k] == canary }
+            // cap = need: exact fit, NUL at n, canary untouched at need..256.
+            for k in 0..256u64 { guard[k] = canary }
+            bp = 0u64
+            let s_exact = guard.slice_mut(0u64, need)
+            assert try_write_owned_row(row.view_of(), 0, mut tags, mut vals, mut s_exact, mut bp)
+            assert bp == need
+            assert tags[0] == ABI_TEXT.to_u8()
+            assert vals[0] == n
+            check_pattern(guard.view_of(), 0, n, n + 7u64)
+            assert guard[n] == 0u8
+            for k in need..256u64 { assert guard[k] == canary }
+            // Empty text/blob at bp == cap succeeds with packed == 0 and touches no byte past cap.
+            let erow = Vec<OwnedVal>.new()
+            erow.push(.Text(Vec<u8>.new()))
+            erow.push(.Blob(Vec<u8>.new()))
+            let s_exact2 = guard.slice_mut(0u64, need)
+            assert try_write_owned_row(erow.view_of(), 1, mut tags, mut vals, mut s_exact2, mut bp)
+            assert bp == need && tags[1] == ABI_TEXT.to_u8() && vals[1] == 0u64
+            assert tags[2] == ABI_BLOB.to_u8() && vals[2] == 0u64
+            assert guard[need] == canary
+            // cap = need + 1: exact fit with trailing byte untouched.
+            for k in 0..256u64 { guard[k] = canary }
+            bp = 0u64
+            let s_plus = guard.slice_mut(0u64, need + 1u64)
+            assert try_write_owned_row(row.view_of(), 0, mut tags, mut vals, mut s_plus, mut bp)
+            assert bp == need && guard[n] == 0u8 && guard[need] == canary
+        }
+        // Large lengths crossing 128/256/2048/4096/65536/131072 boundaries.
+        let big_lens = [127u64, 128u64, 129u64, 255u64, 256u64, 2047u64, 2048u64, 4095u64, 4096u64, 65536u64, 131072u64]
+        let scratch: Vec<u8> = Vec.filled(131080u64, canary)
+        for li in 0..big_lens.len {
+            let n = big_lens[li]
+            let src = fill_pattern(n, 1000u64 + li)
+            let need = n + 1u64
+            let tags = [0u8; 2]
+            let vals = [0u64; 2]
+            let row = Vec<OwnedVal>.new()
+            row.push(.Blob(move src))
+            scratch[need] = canary
+            let bp = 0u64
+            let b_exact = scratch.slice_mut(0u64, need)
+            assert try_write_owned_row(row.view_of(), 0, mut tags, mut vals, mut b_exact, mut bp)
+            assert bp == need && tags[0] == ABI_BLOB.to_u8() && vals[0] == n
+            check_pattern(scratch.view_of(), 0, n, 1000u64 + li)
+            assert scratch[n] == 0u8 && scratch[need] == canary
+            // cap = need - 1 fails cleanly.
+            scratch[need - 1u64] = canary
+            bp = 0u64
+            let b_short = scratch.slice_mut(0u64, need - 1u64)
+            assert !try_write_owned_row(row.view_of(), 0, mut tags, mut vals, mut b_short, mut bp)
+            assert bp == 0u64 && scratch[need - 1u64] == canary
+        }
+        // Out-of-bounds dst / byte_pos returns false cleanly.
+        let t2 = [0u8; 2]
+        let v2 = [0u64; 2]
+        let r3 = Vec<OwnedVal>.new()
+        r3.push(.Null); r3.push(.Int(1)); r3.push(.Int(2))
+        let bp_bad = 0u64
+        let g16 = guard.slice_mut(0u64, 16u64)
+        assert !try_write_owned_row(r3.view_of(), 0, mut t2, mut v2, mut g16, mut bp_bad)
+        let r1 = Vec<OwnedVal>.new()
+        r1.push(.Int(7))
+        bp_bad = 99u64
+        let g16b = guard.slice_mut(0u64, 16u64)
+        assert !try_write_owned_row(r1.view_of(), 0, mut t2, mut v2, mut g16b, mut bp_bad)
+    }
+}
+
+test "ABI drain_rows w==2 fast path, fallback shapes, and clean DONE single-row step" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let db = 0u64
+        assert abi_open_volume([], ABI_WRITER, mut db) == ABI_OK
+        assert api_exec(db, b"CREATE TABLE w2(k INT, a, b)") == ABI_OK
+        assert api_exec(db, b"INSERT INTO w2 VALUES(1, 'r1', 10)") == ABI_OK
+        assert api_exec(db, b"INSERT INTO w2 VALUES(2, 'r2', 20)") == ABI_OK
+        assert api_exec(db, b"INSERT INTO w2 VALUES(3, 'short', 30)") == ABI_OK
+        assert api_exec(db, b"INSERT INTO w2 VALUES(4, '', 40)") == ABI_OK
+        assert api_exec(db, b"INSERT INTO w2 VALUES(5, '0123456789abcdef0123456789', 50)") == ABI_OK
+        assert api_exec(db, b"INSERT INTO w2 VALUES(6, 'text_with_null_col', NULL)") == ABI_OK
+        assert api_exec(db, b"INSERT INTO w2 VALUES(7, 'text_with_text_col', 'rhs')") == ABI_OK
+        assert api_exec(db, b"INSERT INTO w2 VALUES(8, x'deadbeef', 80)") == ABI_OK
+        assert api_exec(db, b"INSERT INTO w2 VALUES(9, NULL, 90)") == ABI_OK
+        assert api_exec(db, b"INSERT INTO w2 VALUES(10, 100, 'int_text')") == ABI_OK
+        assert api_exec(db, b"INSERT INTO w2 VALUES(11, '0123456789abcdef0123456789abcdef0123456789', 110)") == ABI_OK
+        assert api_exec(db, b"INSERT INTO w2 VALUES(12, 'tail', 120)") == ABI_OK
+
+        let st = api_prepare(db, b"SELECT a, b FROM w2 ORDER BY k")?
+        assert call_child(st, .Step) == ABI_ROW
+        assert call_child(st, .Step) == ABI_ROW
+        let tags = [0u8; 32]
+        let vals = [0u64; 32]
+        let buf = [0u8; 4096]
+        let out_rows = 0u32
+        let out_bytes = 0u32
+        let out_status = 0i32
+        assert c_bs_drain_rows(st, 2, 16, 0, mut tags, mut vals, mut buf, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 9u32 && out_status == DRAIN_ROWS_STEP_NEXT
+        // Row 3: ('short', 30)
+        assert tags[0] == ABI_TEXT.to_u8() && (vals[0] & 0xffff_ffffu64) == 5u64
+        assert tags[1] == ABI_INTEGER.to_u8() && vals[1] == 30u64
+        // Row 4: ('', 40)
+        assert tags[2] == ABI_TEXT.to_u8() && vals[2] == 0u64
+        assert tags[3] == ABI_INTEGER.to_u8() && vals[3] == 40u64
+        // Row 6: ('text_with_null_col', NULL)
+        assert tags[6] == ABI_TEXT.to_u8() && (vals[6] & 0xffff_ffffu64) == 18u64
+        assert tags[7] == ABI_NULL.to_u8() && vals[7] == 0u64
+        // Row 7: ('text_with_text_col', 'rhs')
+        assert tags[8] == ABI_TEXT.to_u8() && tags[9] == ABI_TEXT.to_u8()
+        // Row 8: (blob, 80)
+        assert tags[10] == ABI_BLOB.to_u8() && tags[11] == ABI_INTEGER.to_u8() && vals[11] == 80u64
+        // Row 9: (NULL, 90)
+        assert tags[12] == ABI_NULL.to_u8() && tags[13] == ABI_INTEGER.to_u8() && vals[13] == 90u64
+        // Row 10: (100, 'int_text')
+        assert tags[14] == ABI_INTEGER.to_u8() && vals[14] == 100u64 && tags[15] == ABI_TEXT.to_u8()
+        // Row 11: 42-byte text (33..64 path)
+        assert tags[16] == ABI_TEXT.to_u8() && (vals[16] & 0xffff_ffffu64) == 42u64
+        assert tags[17] == ABI_INTEGER.to_u8() && vals[17] == 110u64
+        // Final row 12 via step, then clean DONE via bind_and_step_child empty binds.
+        assert call_child(st, .Step) == ABI_ROW
+        let empty: [u8; 0] = []
+        let out = 0u32
+        assert bind_and_step_child(st, BAS_FLAG_STEP, empty, mut out) == ABI_DONE
+        assert (out & BAS_OUT_APPLIED_MASK) == 0u32 && (out & BAS_OUT_RESET_DONE) == 0u32
+        assert (out & BAS_OUT_CLEAN_DONE) != 0u32
+        assert call_child(st, .Finish) == ABI_OK
+
+        // Verify w==2 exact buffer-cap boundary with canary in drain_flat_cursor.
+        let canary = 0x5au8
+        let st2 = api_prepare(db, b"SELECT a, b FROM w2 ORDER BY k")?
+        assert call_child(st2, .Step) == ABI_ROW
+        assert call_child(st2, .Step) == ABI_ROW
+        // Row 3 is 'short' (5 + 1 = 6 bytes).
+        let tiny: Vec<u8> = Vec.filled(32u64, canary)
+        let t5 = tiny.slice_mut(0u64, 5u64)
+        assert c_bs_drain_rows(st2, 2, 16, 0, mut tags, mut vals, mut t5, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 0u32 && out_status == DRAIN_FALLBACK_KEEP && tiny[5] == canary
+        let t6 = tiny.slice_mut(0u64, 6u64)
+        assert c_bs_drain_rows(st2, 2, 16, 0, mut tags, mut vals, mut t6, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        // Row 3 ('short', 6 B) and Row 4 ('', 0 B) both fit in 6 bytes!
+        assert out_rows == 2u32 && out_bytes == 6u32 && tiny[5] == 0u8 && tiny[6] == canary
+        assert call_child(st2, .Finish) == ABI_OK
+
+        // Verify single-row SELECT fast bind_and_step (n==16 i64, overwrite text->i64, idx==0 error, f64, column getters).
+        assert api_exec(db, b"CREATE TABLE kv(id INTEGER PRIMARY KEY, x, y)") == ABI_OK
+        assert api_exec(db, b"INSERT INTO kv VALUES(1, 42, -0.0)") == ABI_OK
+        assert api_exec(db, b"INSERT INTO kv VALUES(2, NULL, '12.5')") == ABI_OK
+        assert api_exec(db, b"INSERT INTO kv VALUES(3, '99', 1.0e308)") == ABI_OK
+        let q = api_prepare(db, b"SELECT x, y FROM kv WHERE id = ?1")?
+        // Overwrite a text binding with i64 on the n==16 fast path.
+        let bt = Vec<u8>.new(); bas_rec_bytes(mut bt, 1u32, ABI_TEXT, b"hello")
+        assert bind_and_step_child(q, 0u32, bt.view_of(), mut out) == ABI_OK && out == 1u32
+        let bi = Vec<u8>.new(); bas_rec_i64(mut bi, 1u32, 1i64)
+        assert bind_and_step_child(q, BAS_FLAG_STEP, bi.view_of(), mut out) == ABI_ROW && out == 1u32
+        let ty = 0u32; let iv = 0i64; let dv = 0.0f64
+        assert c_bs_column_type(q, 0, mut ty) == ABI_OK && ty == ABI_INTEGER
+        assert c_bs_column_int64(q, 0, mut iv) == ABI_OK && iv == 42i64
+        assert c_bs_column_double(q, 1, mut dv) == ABI_OK && dv.to_bits() == 0x8000_0000_0000_0000u64
+        assert bind_and_step_child(q, BAS_FLAG_STEP, empty, mut out) == ABI_DONE && (out & BAS_OUT_CLEAN_DONE) != 0u32
+        // Row 2 via fused reset+bind+step.
+        let bi2 = Vec<u8>.new(); bas_rec_i64(mut bi2, 1u32, 2i64)
+        assert bind_and_step_child(q, BAS_FLAG_RESET_FIRST | BAS_FLAG_STEP, bi2.view_of(), mut out) == ABI_ROW
+        assert (out & BAS_OUT_RESET_DONE) != 0u32 && (out & BAS_OUT_APPLIED_MASK) == 1u32
+        assert c_bs_column_type(q, 0, mut ty) == ABI_OK && ty == ABI_NULL
+        assert c_bs_column_int64(q, 0, mut iv) == ABI_OK && iv == 0i64
+        assert c_bs_column_double(q, 1, mut dv) == ABI_OK && dv == 12.5f64
+        // Row 3: text->int64 slow path.
+        let bi3 = Vec<u8>.new(); bas_rec_i64(mut bi3, 1u32, 3i64)
+        assert bind_and_step_child(q, BAS_FLAG_RESET_FIRST | BAS_FLAG_STEP, bi3.view_of(), mut out) == ABI_ROW
+        assert c_bs_column_int64(q, 0, mut iv) == ABI_OK && iv == 99i64
+        // Single f64 n==16 and invalid idx==0 on n==16 fast path.
+        let bf = Vec<u8>.new(); bas_rec_f64(mut bf, 1u32, 1.0f64.to_bits())
+        assert bind_and_step_child(q, BAS_FLAG_RESET_FIRST | BAS_FLAG_STEP, bf.view_of(), mut out) == ABI_ROW
+        let b0 = Vec<u8>.new(); bas_rec_i64(mut b0, 0u32, 1i64)
+        assert bind_and_step_child(q, BAS_FLAG_RESET_FIRST, b0.view_of(), mut out) == ABI_RANGE
+        assert call_child(q, .Finish) == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}
+test "bind_and_step_child single text reuse and multi-i64 partial error counts" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let db = 0u64
+        assert abi_open_volume([], ABI_WRITER, mut db) == ABI_OK
+        let qt = api_prepare(db, b"SELECT ?1, length(?1)")?
+        let out = 0u32
+        let iv = 0i64
+        let payloads: [[u8]; 4] = [b"", b"12345678", b"longer_string_reusing_binding_slot_012345", b"ok"]
+        for pi in 0u64..4u64 {
+            let b = Vec<u8>.new(); bas_rec_bytes(mut b, 1u32, ABI_TEXT, payloads[pi])
+            assert bind_and_step_child(qt, BAS_FLAG_RESET_FIRST | BAS_FLAG_STEP, b.view_of(), mut out) == ABI_ROW
+            assert (out & BAS_OUT_APPLIED_MASK) == 1u32
+            assert c_bs_column_int64(qt, 1, mut iv) == ABI_OK && iv == payloads[pi].len().to_i64()
+        }
+        assert call_child(qt, .Finish) == ABI_OK
+
+        let q4 = api_prepare(db, b"SELECT ?1 + ?2 + ?3 + ?4")?
+        let bt = Vec<u8>.new(); bas_rec_bytes(mut bt, 2u32, ABI_TEXT, b"old")
+        assert bind_and_step_child(q4, BAS_FLAG_RESET_FIRST, bt.view_of(), mut out) == ABI_OK
+        let b4 = Vec<u8>.new()
+        bas_rec_i64(mut b4, 1u32, 10i64); bas_rec_i64(mut b4, 2u32, 20i64)
+        bas_rec_i64(mut b4, 3u32, 30i64); bas_rec_i64(mut b4, 4u32, 40i64)
+        assert bind_and_step_child(q4, BAS_FLAG_RESET_FIRST | BAS_FLAG_STEP, b4.view_of(), mut out) == ABI_ROW
+        assert (out & BAS_OUT_APPLIED_MASK) == 4u32
+        assert c_bs_column_int64(q4, 0, mut iv) == ABI_OK && iv == 100i64
+
+        let b2 = Vec<u8>.new()
+        bas_rec_i64(mut b2, 1u32, 1i64); bas_rec_i64(mut b2, 3u32, 3i64)
+        assert bind_and_step_child(q4, BAS_FLAG_RESET_FIRST | BAS_FLAG_STEP, b2.view_of(), mut out) == ABI_ROW
+        assert (out & BAS_OUT_APPLIED_MASK) == 2u32
+        assert c_bs_column_int64(q4, 0, mut iv) == ABI_OK && iv == 64i64
+
+        let b3e = Vec<u8>.new()
+        bas_rec_i64(mut b3e, 1u32, 5i64); bas_rec_i64(mut b3e, 2u32, 6i64); bas_rec_i64(mut b3e, 0u32, 7i64)
+        assert bind_and_step_child(q4, BAS_FLAG_RESET_FIRST, b3e.view_of(), mut out) == ABI_RANGE
+        assert (out & BAS_OUT_APPLIED_MASK) == 2u32
+
+        let b4e = Vec<u8>.new()
+        bas_rec_i64(mut b4e, 1u32, 8i64); bas_rec_i64(mut b4e, 99u32, 9i64)
+        bas_rec_i64(mut b4e, 3u32, 10i64); bas_rec_i64(mut b4e, 4u32, 11i64)
+        assert bind_and_step_child(q4, BAS_FLAG_RESET_FIRST, b4e.view_of(), mut out) == ABI_RANGE
+        assert (out & BAS_OUT_APPLIED_MASK) == 1u32
+        assert call_child(q4, .Finish) == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+test "OrderInt2 buffers .Flat 2-col int rows, refills, handles LIMIT/non-int/sibling/drain/DDL/reset" {
+    provide { std.sys.MemFs } {
+        let db = api_open()?
+        assert api_exec(db, b"CREATE TABLE oi(k INTEGER, v INTEGER);") == ABI_OK
+        assert api_exec(db, b"BEGIN;") == ABI_OK
+        let ins = api_prepare(db, b"INSERT INTO oi VALUES(?1, ?2)")?
+        let k = 300i64
+        while k >= 1 {
+            assert abi_bind_int64(ins, 1, k) == ABI_OK
+            assert abi_bind_int64(ins, 2, k * 10 - 1000) == ABI_OK
+            assert call_child(ins, .Step) == ABI_DONE
+            assert call_child(ins, .Reset) == ABI_OK
+            k -= 1
+        }
+        assert call_child(ins, .Finish) == ABI_OK
+        assert api_exec(db, b"COMMIT;") == ABI_OK
+
+        // Multi-refill SELECT k, v FROM oi ORDER BY k (all 300 rows).
+        let st = api_prepare(db, b"SELECT k, v FROM oi ORDER BY k")?
+        assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+        let k1 = 0i64
+        let v1 = 0i64
+        assert c_bs_column_int64(st, 0, mut k1) == ABI_OK && k1 == 1i64
+        assert c_bs_column_int64(st, 1, mut v1) == ABI_OK && v1 == -990i64
+        let c1 = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let flat1 = c1.data[0].stmt.state is .Pull && c1.data[0].stmt.reading.len() == 1 &&
+            c1.data[0].stmt.reading[0].cursor.resume is .Flat
+        put_child(move c1)
+        assert flat1
+
+        assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+        let k2 = 0i64
+        let v2 = 0i64
+        assert c_bs_column_int64(st, 0, mut k2) == ABI_OK && k2 == 2i64
+        assert c_bs_column_int64(st, 1, mut v2) == ABI_OK && v2 == -980i64
+        let c2 = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let is_order2 = c2.data[0].stmt.rb_kind is .OrderInt2 &&
+            c2.data[0].stmt.rb_len.to_u64() == RANGE_BUF_CAP && c2.data[0].stmt.rb_pos == 0u32
+        put_child(move c2)
+        assert is_order2
+
+        let expected = 3i64
+        let rows_seen = 2i64
+        while expected <= 300 {
+            assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+            let kk = 0i64
+            let vv = 0i64
+            assert c_bs_column_int64(st, 0, mut kk) == ABI_OK
+            assert c_bs_column_int64(st, 1, mut vv) == ABI_OK
+            assert kk == expected && vv == expected * 10 - 1000
+            rows_seen += 1
+            expected += 1
+        }
+        assert provide { FixedClockLayer } { step_child_live(st) } == ABI_DONE
+        assert rows_seen == 300
+        assert call_child(st, .Finish) == ABI_OK
+
+        // Unbounded ORDER BY filtered to 1, 2, 3, 5 rows (genuine .Flat cursors).
+        let lim_sqls: [[u8]; 4] = [
+            b"SELECT k, v FROM oi WHERE k <= 1 ORDER BY k",
+            b"SELECT k, v FROM oi WHERE k <= 2 ORDER BY k",
+            b"SELECT k, v FROM oi WHERE k <= 3 ORDER BY k",
+            b"SELECT k, v FROM oi WHERE k <= 5 ORDER BY k",
+        ]
+        let lim_vals: [i64; 4] = [1i64, 2i64, 3i64, 5i64]
+        for li in 0u64..4u64 {
+            let lst = api_prepare(db, lim_sqls[li])?
+            let lim = lim_vals[li]
+            let got = 0i64
+            while got < lim {
+                assert provide { FixedClockLayer } { step_child_live(lst) } == ABI_ROW
+                let kk = 0i64
+                let vv = 0i64
+                assert c_bs_column_int64(lst, 0, mut kk) == ABI_OK
+                assert c_bs_column_int64(lst, 1, mut vv) == ABI_OK
+                assert kk == got + 1i64 && vv == kk * 10 - 1000
+                got += 1
+                if li == 3u64 && got == 2i64 {
+                    let lc = match claim_child(lst) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+                    let lim5_ok = lc.data[0].stmt.rb_kind is .OrderInt2 &&
+                        lc.data[0].stmt.rb_len == 2u32 && lc.data[0].stmt.rb_pos == 0u32
+                    put_child(move lc)
+                    assert lim5_ok
+                }
+                if li == 3u64 && got == 4i64 {
+                    let lc4 = match claim_child(lst) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+                    let lim5_tail = lc4.data[0].stmt.rb_kind is .OrderInt2 &&
+                        lc4.data[0].stmt.rb_len == 2u32 && lc4.data[0].stmt.rb_pos == 2u32
+                    put_child(move lc4)
+                    assert lim5_tail
+                }
+            }
+            assert provide { FixedClockLayer } { step_child_live(lst) } == ABI_DONE
+            assert got == lim
+            assert call_child(lst, .Finish) == ABI_OK
+        }
+
+        // Parity: LIMIT <= FAST_TOPK_MAX stays on fast_topk's .Stored path.
+        let lim5p = api_prepare(db, b"SELECT k, v FROM oi ORDER BY k LIMIT 5")?
+        let lim5p_got = 0i64
+        while lim5p_got < 5i64 {
+            assert provide { FixedClockLayer } { step_child_live(lim5p) } == ABI_ROW
+            let l5k = 0i64
+            let l5v = 0i64
+            assert c_bs_column_int64(lim5p, 0, mut l5k) == ABI_OK
+            assert c_bs_column_int64(lim5p, 1, mut l5v) == ABI_OK
+            assert l5k == lim5p_got + 1i64 && l5v == l5k * 10 - 1000
+            if lim5p_got == 0i64 {
+                let l5c = match claim_child(lim5p) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+                let l5_stored = l5c.data[0].stmt.reading.len() == 1 &&
+                    l5c.data[0].stmt.reading[0].cursor.resume is .Stored
+                put_child(move l5c)
+                assert l5_stored
+            }
+            lim5p_got += 1
+        }
+        assert provide { FixedClockLayer } { step_child_live(lim5p) } == ABI_DONE
+        assert call_child(lim5p, .Finish) == ABI_OK
+
+        // Direct remaining cap below end - pos: buffer stops before remaining == 0.
+        let rq = api_prepare(db, b"SELECT k, v FROM oi WHERE k <= 10 ORDER BY k")?
+        assert provide { FixedClockLayer } { step_child_live(rq) } == ABI_ROW
+        let rq1k = 0i64
+        let rq1v = 0i64
+        assert c_bs_column_int64(rq, 0, mut rq1k) == ABI_OK && rq1k == 1i64
+        assert c_bs_column_int64(rq, 1, mut rq1v) == ABI_OK && rq1v == -990i64
+        let rqc = match claim_child(rq) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let rq_flat = rqc.data[0].stmt.reading.len() == 1 &&
+            rqc.data[0].stmt.reading[0].cursor.resume is .Flat &&
+            rqc.data[0].stmt.reading[0].cursor.order_rows.end - rqc.data[0].stmt.reading[0].cursor.order_rows.pos == 9u64
+        rqc.data[0].stmt.reading[0].cursor.remaining = 4u64
+        put_child(move rqc)
+        assert rq_flat
+        assert provide { FixedClockLayer } { step_child_live(rq) } == ABI_ROW
+        let rq2k = 0i64
+        let rq2v = 0i64
+        assert c_bs_column_int64(rq, 0, mut rq2k) == ABI_OK && rq2k == 2i64
+        assert c_bs_column_int64(rq, 1, mut rq2v) == ABI_OK && rq2v == -980i64
+        let rqc2 = match claim_child(rq) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let rq_buf = rqc2.data[0].stmt.rb_kind is .OrderInt2 &&
+            rqc2.data[0].stmt.rb_len == 2u32 && rqc2.data[0].stmt.rb_pos == 0u32
+        put_child(move rqc2)
+        assert rq_buf
+        let rq_next = 3i64
+        while rq_next <= 5i64 {
+            assert provide { FixedClockLayer } { step_child_live(rq) } == ABI_ROW
+            let rqk = 0i64
+            let rqv = 0i64
+            assert c_bs_column_int64(rq, 0, mut rqk) == ABI_OK
+            assert c_bs_column_int64(rq, 1, mut rqv) == ABI_OK
+            assert rqk == rq_next && rqv == rqk * 10 - 1000
+            rq_next += 1
+        }
+        assert provide { FixedClockLayer } { step_child_live(rq) } == ABI_DONE
+        assert call_child(rq, .Finish) == ABI_OK
+
+        // Non-integer bail mid-stream.
+        assert api_exec(db, b"CREATE TABLE oim(k INTEGER, v INTEGER); INSERT INTO oim VALUES (1,10),(2,20),(3,30),(4,NULL),(5,50),(6,60),(7,70),(8,8.5),(9,90);") == ABI_OK
+        let oim = api_prepare(db, b"SELECT k, v FROM oim ORDER BY k")?
+        assert provide { FixedClockLayer } { step_child_live(oim) } == ABI_ROW
+        let ok1 = 0i64
+        let ov1 = 0i64
+        assert c_bs_column_int64(oim, 0, mut ok1) == ABI_OK && ok1 == 1i64
+        assert c_bs_column_int64(oim, 1, mut ov1) == ABI_OK && ov1 == 10i64
+        assert provide { FixedClockLayer } { step_child_live(oim) } == ABI_ROW
+        let ok2 = 0i64
+        let ov2 = 0i64
+        assert c_bs_column_int64(oim, 0, mut ok2) == ABI_OK && ok2 == 2i64
+        assert c_bs_column_int64(oim, 1, mut ov2) == ABI_OK && ov2 == 20i64
+        let oc2 = match claim_child(oim) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let oim_bail = oc2.data[0].stmt.rb_kind is .OrderInt2 &&
+            oc2.data[0].stmt.rb_len == 1u32 && oc2.data[0].stmt.rb_pos == 0u32
+        put_child(move oc2)
+        assert oim_bail
+
+        let oim_rows = 2i64
+        while oim_rows < 9 {
+            assert provide { FixedClockLayer } { step_child_live(oim) } == ABI_ROW
+            let kk = 0i64
+            assert c_bs_column_int64(oim, 0, mut kk) == ABI_OK
+            assert kk == oim_rows + 1i64
+            let ty = 0u32
+            assert c_bs_column_type(oim, 1, mut ty) == ABI_OK
+            if kk == 4i64 {
+                assert ty == ABI_NULL
+            } else if kk == 8i64 {
+                assert ty == ABI_FLOAT
+                let dv = 0.0f64
+                assert c_bs_column_double(oim, 1, mut dv) == ABI_OK && dv == 8.5f64
+            } else {
+                assert ty == ABI_INTEGER
+                let vv = 0i64
+                assert c_bs_column_int64(oim, 1, mut vv) == ABI_OK && vv == kk * 10
+            }
+            oim_rows += 1
+        }
+        assert provide { FixedClockLayer } { step_child_live(oim) } == ABI_DONE
+        assert oim_rows == 9
+        assert call_child(oim, .Finish) == ABI_OK
+
+        // Mid-batch sibling SELECT, partial consumption, and mixed c_bs_drain_rows.
+        let st10 = api_prepare(db, b"SELECT k, v FROM oi WHERE k <= 10 ORDER BY k")?
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_ROW
+        let kk1 = 0i64
+        let vv1 = 0i64
+        assert c_bs_column_int64(st10, 0, mut kk1) == ABI_OK && kk1 == 1i64
+        assert c_bs_column_int64(st10, 1, mut vv1) == ABI_OK && vv1 == -990i64
+        let st10c = match claim_child(st10) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let st10_flat = st10c.data[0].stmt.reading.len() == 1 &&
+            st10c.data[0].stmt.reading[0].cursor.resume is .Flat &&
+            st10c.data[0].stmt.reading[0].cursor.order_rows.end - st10c.data[0].stmt.reading[0].cursor.order_rows.pos == 9u64
+        put_child(move st10c)
+        assert st10_flat
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_ROW
+        let kk2 = 0i64
+        let vv2 = 0i64
+        assert c_bs_column_int64(st10, 0, mut kk2) == ABI_OK && kk2 == 2i64
+        assert c_bs_column_int64(st10, 1, mut vv2) == ABI_OK && vv2 == -980i64
+        let b2 = match claim_child(st10) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let b2_ok = b2.data[0].stmt.rb_kind is .OrderInt2 &&
+            b2.data[0].stmt.rb_len == 7u32 && b2.data[0].stmt.rb_pos == 0u32
+        put_child(move b2)
+        assert b2_ok
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_ROW
+        let kk3 = 0i64
+        let vv3 = 0i64
+        assert c_bs_column_int64(st10, 0, mut kk3) == ABI_OK && kk3 == 3i64
+        assert c_bs_column_int64(st10, 1, mut vv3) == ABI_OK && vv3 == -970i64
+        let b3 = match claim_child(st10) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let b3_ok = b3.data[0].stmt.rb_kind is .OrderInt2 &&
+            b3.data[0].stmt.rb_len == 7u32 && b3.data[0].stmt.rb_pos == 1u32
+        put_child(move b3)
+        assert b3_ok
+
+        let sib = api_prepare(db, b"SELECT count(*) FROM oi")?
+        assert provide { FixedClockLayer } { step_child_live(sib) } == ABI_ROW
+        let cnt = 0i64
+        assert c_bs_column_int64(sib, 0, mut cnt) == ABI_OK && cnt == 300i64
+        assert provide { FixedClockLayer } { step_child_live(sib) } == ABI_DONE
+        assert call_child(sib, .Finish) == ABI_OK
+
+        // Range sibling stays parked on row 1 (holding s.frame) across st10's flush.
+        let sib_range = api_prepare(db, b"SELECT k, v FROM oi WHERE rowid >= 1 AND rowid <= 2")?
+        assert provide { FixedClockLayer } { step_child_live(sib_range) } == ABI_ROW
+        let srk1 = 0i64
+        let srv1 = 0i64
+        assert c_bs_column_int64(sib_range, 0, mut srk1) == ABI_OK && srk1 == 300i64
+        assert c_bs_column_int64(sib_range, 1, mut srv1) == ABI_OK && srv1 == 2000i64
+
+        let rtags = [0u8; 64]
+        let rvals = [0u64; 64]
+        let empty: [u8; 0] = []
+        let out_rows = 0u32
+        let out_bytes = 0u32
+        let out_status = 0i32
+
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_ROW
+        let kk4 = 0i64
+        let vv4 = 0i64
+        assert c_bs_column_int64(st10, 0, mut kk4) == ABI_OK && kk4 == 4i64
+        assert c_bs_column_int64(st10, 1, mut vv4) == ABI_OK && vv4 == -960i64
+
+        assert provide { FixedClockLayer } { step_child_live(sib_range) } == ABI_ROW
+        let srk2 = 0i64
+        let srv2 = 0i64
+        assert c_bs_column_int64(sib_range, 0, mut srk2) == ABI_OK && srk2 == 299i64
+        assert c_bs_column_int64(sib_range, 1, mut srv2) == ABI_OK && srv2 == 1990i64
+        assert provide { FixedClockLayer } { step_child_live(sib_range) } == ABI_DONE
+        assert call_child(sib_range, .Finish) == ABI_OK
+
+        // sib_range's step/finish bumped the gate: row 5 flushes and refills rows 6..9.
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_ROW
+        let kk5a = 0i64
+        let vv5a = 0i64
+        assert c_bs_column_int64(st10, 0, mut kk5a) == ABI_OK && kk5a == 5i64
+        assert c_bs_column_int64(st10, 1, mut vv5a) == ABI_OK && vv5a == -950i64
+        let bs5a = match claim_child(st10) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let bs5a_ok = bs5a.data[0].stmt.rb_kind is .OrderInt2 &&
+            bs5a.data[0].stmt.rb_len == 4u32 && bs5a.data[0].stmt.rb_pos == 0u32
+        put_child(move bs5a)
+        assert bs5a_ok
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_ROW
+        let kk6a = 0i64
+        let vv6a = 0i64
+        assert c_bs_column_int64(st10, 0, mut kk6a) == ABI_OK && kk6a == 6i64
+        assert c_bs_column_int64(st10, 1, mut vv6a) == ABI_OK && vv6a == -940i64
+        let bs6a = match claim_child(st10) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let bs6a_ok = bs6a.data[0].stmt.rb_kind is .OrderInt2 &&
+            bs6a.data[0].stmt.rb_len == 4u32 && bs6a.data[0].stmt.rb_pos == 1u32
+        put_child(move bs6a)
+        assert bs6a_ok
+        // drain_child consumes OrderInt2 lock-free (DB_KEY held) with deferred advance.
+        {
+            let dt = match std.hot.try_box_ticket<Vec<AbiConnection>>(db, DB_KEY) { .Busy => fail Error.Busy, .Invalid => fail Error.Usage, .Claimed(t) => move t }
+            let (dlease, ddata) = std.hot.box_open(move dt)
+            defer std.hot.box_restore(move dlease, move ddata)
+            assert c_bs_drain_rows(st10, 2, 32, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        }
+        assert out_rows == 3u32 && out_status == DRAIN_RANGE_ROWS_STEP_NEXT && out_bytes == 0u32
+        let bs6d = match claim_child(st10) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let bs6d_ok = bs6d.data[0].stmt.rb_kind is .OrderInt2 &&
+            bs6d.data[0].stmt.rb_len == 4u32 && bs6d.data[0].stmt.rb_pos == 1u32
+        put_child(move bs6d)
+        assert bs6d_ok
+        for r in 0u64..3u64 {
+            let base = r * 2
+            let want_k = r.to_i64() + 7i64
+            assert rtags[base] == ABI_INTEGER.to_u8() && rvals[base].to_i64() == want_k
+            assert rtags[base + 1] == ABI_INTEGER.to_u8() && rvals[base + 1].to_i64() == want_k * 10 - 1000
+        }
+        assert c_bs_drain_rows(st10, 2, 0, 3, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_ROW
+        let kk10 = 0i64
+        let vv10 = 0i64
+        assert c_bs_column_int64(st10, 0, mut kk10) == ABI_OK && kk10 == 10i64
+        assert c_bs_column_int64(st10, 1, mut vv10) == ABI_OK && vv10 == -900i64
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_DONE
+
+        // Mid-batch advance > 0 with max_rows > 0 skips rows 4 and 5, drains 6..9.
+        assert call_child(st10, .Reset) == ABI_OK
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_ROW
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_ROW
+        let a2r2 = match claim_child(st10) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let a2r2_ok = a2r2.data[0].stmt.rb_kind is .OrderInt2 &&
+            a2r2.data[0].stmt.rb_len == 7u32 && a2r2.data[0].stmt.rb_pos == 0u32
+        put_child(move a2r2)
+        assert a2r2_ok
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_ROW
+        let a2r3 = match claim_child(st10) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let a2r3_ok = a2r3.data[0].stmt.rb_kind is .OrderInt2 &&
+            a2r3.data[0].stmt.rb_len == 7u32 && a2r3.data[0].stmt.rb_pos == 1u32
+        put_child(move a2r3)
+        assert a2r3_ok
+        {
+            let dt = match std.hot.try_box_ticket<Vec<AbiConnection>>(db, DB_KEY) { .Busy => fail Error.Busy, .Invalid => fail Error.Usage, .Claimed(t) => move t }
+            let (dlease, ddata) = std.hot.box_open(move dt)
+            defer std.hot.box_restore(move dlease, move ddata)
+            assert c_bs_drain_rows(st10, 2, 32, 2, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        }
+        assert out_rows == 4u32 && out_status == DRAIN_RANGE_ROWS_STEP_NEXT && out_bytes == 0u32
+        for r in 0u64..4u64 {
+            let base = r * 2
+            let want_k = r.to_i64() + 6i64
+            assert rtags[base] == ABI_INTEGER.to_u8() && rvals[base].to_i64() == want_k
+            assert rtags[base + 1] == ABI_INTEGER.to_u8() && rvals[base + 1].to_i64() == want_k * 10 - 1000
+        }
+        let a2pos = match claim_child(st10) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let a2pos_ok = a2pos.data[0].stmt.rb_kind is .OrderInt2 &&
+            a2pos.data[0].stmt.rb_len == 7u32 && a2pos.data[0].stmt.rb_pos == 3u32
+        put_child(move a2pos)
+        assert a2pos_ok
+        assert c_bs_drain_rows(st10, 2, 0, 4, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_ROW
+        let kk10b = 0i64
+        let vv10b = 0i64
+        assert c_bs_column_int64(st10, 0, mut kk10b) == ABI_OK && kk10b == 10i64
+        assert c_bs_column_int64(st10, 1, mut vv10b) == ABI_OK && vv10b == -900i64
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_DONE
+
+        // Mid-batch advance > 0 into c_bs_drain_rows with max_rows == 0.
+        assert call_child(st10, .Reset) == ABI_OK
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_ROW
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_ROW
+        let r6a = match claim_child(st10) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let r6a_ok = r6a.data[0].stmt.rb_kind is .OrderInt2 &&
+            r6a.data[0].stmt.rb_len == 7u32 && r6a.data[0].stmt.rb_pos == 0u32
+        put_child(move r6a)
+        assert r6a_ok
+        assert c_bs_drain_rows(st10, 2, 0, 2, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_ROW
+        let kk5 = 0i64
+        let vv5 = 0i64
+        assert c_bs_column_int64(st10, 0, mut kk5) == ABI_OK && kk5 == 5i64
+        assert c_bs_column_int64(st10, 1, mut vv5) == ABI_OK && vv5 == -950i64
+        assert call_child(st10, .Reset) == ABI_OK
+        let r6b = match claim_child(st10) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let r6b_ok = r6b.data[0].stmt.rb_len == 0u32 && r6b.data[0].stmt.rb_pos == 0u32
+        put_child(move r6b)
+        assert r6b_ok
+
+        // bind_and_step_child pops OrderInt2 lock-free (DB_KEY held) without flushing, and
+        // partial vs. tail drain_child calls return DRAIN_RANGE_ROWS then DRAIN_RANGE_ROWS_STEP_NEXT.
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_ROW
+        let bsk1 = 0i64
+        assert c_bs_column_int64(st10, 0, mut bsk1) == ABI_OK && bsk1 == 1i64
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_ROW
+        let bsk2 = 0i64
+        assert c_bs_column_int64(st10, 0, mut bsk2) == ABI_OK && bsk2 == 2i64
+        let bsr2 = match claim_child(st10) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let bsr2_ok = bsr2.data[0].stmt.rb_kind is .OrderInt2 &&
+            bsr2.data[0].stmt.rb_len == 7u32 && bsr2.data[0].stmt.rb_pos == 0u32
+        put_child(move bsr2)
+        assert bsr2_ok
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_ROW
+        let bsk3 = 0i64
+        assert c_bs_column_int64(st10, 0, mut bsk3) == ABI_OK && bsk3 == 3i64
+        let bsr3 = match claim_child(st10) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let bsr3_ok = bsr3.data[0].stmt.rb_kind is .OrderInt2 &&
+            bsr3.data[0].stmt.rb_len == 7u32 && bsr3.data[0].stmt.rb_pos == 1u32
+        put_child(move bsr3)
+        assert bsr3_ok
+        let bout = 0u32
+        {
+            let dt = match std.hot.try_box_ticket<Vec<AbiConnection>>(db, DB_KEY) { .Busy => fail Error.Busy, .Invalid => fail Error.Usage, .Claimed(t) => move t }
+            let (dlease, ddata) = std.hot.box_open(move dt)
+            defer std.hot.box_restore(move dlease, move ddata)
+            assert provide { FixedClockLayer } { bind_and_step_child(st10, BAS_FLAG_STEP, empty, mut bout) } == ABI_ROW
+        }
+        let bsk4 = 0i64
+        let bsv4 = 0i64
+        assert c_bs_column_int64(st10, 0, mut bsk4) == ABI_OK && bsk4 == 4i64
+        assert c_bs_column_int64(st10, 1, mut bsv4) == ABI_OK && bsv4 == -960i64
+        assert bout == 0u32
+        let bsr4 = match claim_child(st10) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let bsr4_ok = bsr4.data[0].stmt.rb_kind is .OrderInt2 &&
+            bsr4.data[0].stmt.rb_len == 7u32 && bsr4.data[0].stmt.rb_pos == 2u32
+        put_child(move bsr4)
+        assert bsr4_ok
+        {
+            let dt = match std.hot.try_box_ticket<Vec<AbiConnection>>(db, DB_KEY) { .Busy => fail Error.Busy, .Invalid => fail Error.Usage, .Claimed(t) => move t }
+            let (dlease, ddata) = std.hot.box_open(move dt)
+            defer std.hot.box_restore(move dlease, move ddata)
+            assert c_bs_drain_rows(st10, 2, 2, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+            assert out_rows == 2u32 && out_status == DRAIN_RANGE_ROWS && out_bytes == 0u32
+            assert rvals[0].to_i64() == 5i64 && rvals[1].to_i64() == -950i64
+            assert rvals[2].to_i64() == 6i64 && rvals[3].to_i64() == -940i64
+            assert c_bs_drain_rows(st10, 2, 32, 2, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+            assert out_rows == 3u32 && out_status == DRAIN_RANGE_ROWS_STEP_NEXT && out_bytes == 0u32
+            assert rvals[0].to_i64() == 7i64 && rvals[2].to_i64() == 8i64 && rvals[4].to_i64() == 9i64
+        }
+        assert call_child(st10, .Reset) == ABI_OK
+
+        // Mid-batch reader lock stays active: autocommit DDL gets ABI_BUSY and
+        // st10 still resumes at the exact next buffered row after the gate bump.
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_ROW
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_ROW
+        let r7 = match claim_child(st10) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let r7_ok = r7.data[0].stmt.rb_kind is .OrderInt2 &&
+            r7.data[0].stmt.rb_len == 7u32 && r7.data[0].stmt.rb_pos == 0u32
+        put_child(move r7)
+        assert r7_ok
+        assert api_exec(db, b"CREATE TABLE oi_ddl(x INTEGER)") == ABI_BUSY
+        assert provide { FixedClockLayer } { step_child_live(st10) } == ABI_ROW
+        let r7k = 0i64
+        let r7v = 0i64
+        assert c_bs_column_int64(st10, 0, mut r7k) == ABI_OK && r7k == 3i64
+        assert c_bs_column_int64(st10, 1, mut r7v) == ABI_OK && r7v == -970i64
+        assert call_child(st10, .Finish) == ABI_OK
+
+        // Mid-batch implicit rollback of DDL invalidates the OrderInt2 buffer:
+        // probe reports DRAIN_STALE and the next step/reset returns ABI_BUSY.
+        assert api_exec(db, b"CREATE TABLE oi_g(k INTEGER PRIMARY KEY); INSERT INTO oi_g VALUES(1);") == ABI_OK
+        assert api_exec(db, b"BEGIN; CREATE TABLE oi_sc(k INT, v INT); INSERT INTO oi_sc VALUES(1,10),(2,20),(3,30),(4,40),(5,50),(6,60);") == ABI_OK
+        let sc = api_prepare(db, b"SELECT k, v FROM oi_sc ORDER BY k")?
+        assert provide { FixedClockLayer } { step_child_live(sc) } == ABI_ROW
+        assert provide { FixedClockLayer } { step_child_live(sc) } == ABI_ROW
+        assert provide { FixedClockLayer } { step_child_live(sc) } == ABI_ROW
+        let r8 = match claim_child(sc) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        let r8_ok = r8.data[0].stmt.rb_kind is .OrderInt2 &&
+            r8.data[0].stmt.rb_len == 3u32 && r8.data[0].stmt.rb_pos == 1u32
+        put_child(move r8)
+        assert r8_ok
+        assert api_exec(db, b"INSERT OR ROLLBACK INTO oi_g VALUES(1)") == abi_code(.Constraint)
+        assert c_bs_drain_rows(sc, 0, 0, 0, mut rtags, mut rvals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_status == DRAIN_STALE && out_rows == 0u32 && out_bytes == 0u32
+        assert provide { FixedClockLayer } { step_child_live(sc) } == ABI_BUSY
+        assert call_child(sc, .Reset) == ABI_BUSY
+        assert call_child(sc, .Finish) == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+priv fn ord_hex_push(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let hex = b"0123456789abcdef"
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(hex[(b >> 4).to_u64()])
+        out.push_byte(hex[(b & 0x0fu8).to_u64()])
+    }
+}
+
+priv fn ord_cells_tsv(db: u64, sql: [u8]) -> str needs { std.sys.Fs } fails { Error } {
+    let st = api_prepare(db, sql)?
+    let out = std.bytes.Bytes.new()
+    let buf = [0u8; 128]
+    let kind = 0u32
+    let needed = 0u64
+    while true {
+        let rc = call_child(st, .Step)
+        if rc == ABI_DONE { break }
+        if rc != ABI_ROW { fail Error.Io }
+        let ncol = 0u32
+        assert abi_count(st, false, mut ncol) == ABI_OK
+        for c in 0..ncol.to_u64() {
+            if c > 0 { out.push_byte('\t') }
+            assert abi_column_fetch(st, c.to_u32(), 0u32, mut kind, mut buf, mut needed) == ABI_OK
+            if kind == ABI_NULL {
+                out.push_byte('N')
+            } else if kind == ABI_INTEGER {
+                out.push_byte('I')
+                assert needed <= 128u64
+                out.push_bytes(buf[0..needed])
+            } else if kind == ABI_FLOAT {
+                out.push_byte('R')
+                assert needed <= 128u64
+                out.push_bytes(buf[0..needed])
+            } else if kind == ABI_TEXT {
+                out.push_byte('T')
+                assert needed <= 128u64
+                ord_hex_push(mut out, buf[0..needed])
+            } else {
+                out.push_byte('B')
+                assert needed <= 128u64
+                ord_hex_push(mut out, buf[0..needed])
+            }
+        }
+        out.push_byte('\n')
+    }
+    assert call_child(st, .Finish) == ABI_OK
+    out.to_str() ?? "bad"
+}
+
+priv fn ord_live_arena_len(st: u64) -> u64 {
+    let c = match claim_child(st) { .Ok(held) => move held, .Err(_) => return 0 }
+    let n = if c.data[0].stmt.reading.len() == 1 {
+        c.data[0].stmt.reading[0].cursor.order_rows.arena.len()
+    } else { 0u64 }
+    put_child(move c)
+    n
+}
+
+priv fn ord_w4_drain_batches(st: u64) {
+    let tags = [0u8; 16]
+    let vals = [0u64; 16]
+    let bytes = [0u8; 6]
+    let out_rows = 0u32
+    let out_bytes = 0u32
+    let out_status = 0i32
+    let batch = 0u64
+    while batch < 3u64 {
+        assert drain_child(st, 4, 16, 0, mut tags, mut vals, mut bytes, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 1u32
+        let eid = if batch == 0u64 { 5i64 } else if batch == 1u64 { 6i64 } else { 1i64 }
+        let ev = if batch == 0u64 { 50i64 } else if batch == 1u64 { 60i64 } else { 10i64 }
+        assert tags[0] == ABI_INTEGER.to_u8() && vals[0].to_i64() == eid
+        assert tags[1] == ABI_TEXT.to_u8() && tags[2] == ABI_TEXT.to_u8()
+        assert tags[3] == ABI_INTEGER.to_u8() && vals[3].to_i64() == ev
+        if batch == 0u64 {
+            assert out_bytes == 6u32 && out_status == DRAIN_ROWS
+            assert (vals[1] & 0xffff_ffffu64) == 2u64 && (vals[1] >> 32) == 0u64
+            assert bytes[0] == 'a' && bytes[1] == 'a' && bytes[2] == 0u8
+            assert (vals[2] & 0xffff_ffffu64) == 2u64 && (vals[2] >> 32) == 3u64
+            assert bytes[3] == 'n' && bytes[4] == '5' && bytes[5] == 0u8
+        } else if batch == 1u64 {
+            assert out_bytes == 6u32 && out_status == DRAIN_ROWS
+            assert bytes[0] == 'a' && bytes[1] == 'b' && bytes[2] == 0u8
+            assert bytes[3] == 'n' && bytes[4] == '6' && bytes[5] == 0u8
+        } else {
+            assert out_bytes == 5u32 && out_status == DRAIN_ROWS_STEP_NEXT
+            assert (vals[1] & 0xffff_ffffu64) == 1u64 && (vals[1] >> 32) == 0u64
+            assert bytes[0] == 'b' && bytes[1] == 0u8
+            assert (vals[2] & 0xffff_ffffu64) == 2u64 && (vals[2] >> 32) == 2u64
+            assert bytes[2] == 'n' && bytes[3] == '1' && bytes[4] == 0u8
+        }
+        batch += 1
+    }
+}
+
+test "order_rows arena covers mixed types, collations, drain rollover, offset, and reset" {
+    provide { std.sys.MemFs } {
+        let db = api_open()?
+        assert api_exec(db, b"CREATE TABLE oc(id INTEGER PRIMARY KEY, name, payload, b, r REAL, score INTEGER); INSERT INTO oc VALUES(1,NULL,NULL,NULL,NULL,NULL),(2,'',X'',X'',NULL,20),(3,CAST(X'c3a96c616e' AS TEXT),X'610062',X'610062',2.5,10),(4,'beta  ','text',X'ff00',-1.5,30),(5,'Alpha',NULL,NULL,0.5,10),(6,'beta',X'',X'',NULL,40),(7,'alpha',X'610062',X'610062',NULL,20),(8,'zeta',NULL,X'',NULL,5);") == ABI_OK
+        assert api_exec(db, b"CREATE TABLE mx(id INTEGER PRIMARY KEY, g INT, v); INSERT INTO mx VALUES(1,0,NULL),(2,0,5),(3,0,-2),(4,0,2.5),(5,0,-1.5),(6,0,'10'),(7,0,'abc'),(8,0,X''),(9,0,X'ff'),(10,0,X'610062');") == ABI_OK
+        assert api_exec(db, b"CREATE TABLE od(id INTEGER PRIMARY KEY, name TEXT, note TEXT, v INT); INSERT INTO od VALUES(1,'b','n1',10),(2,'a','n2',20),(3,'','n3',30),(4,'c','n4',40),(5,'aa','n5',50),(6,'ab','n6',60);") == ABI_OK
+
+        // is_int unbounded ORDER BY projecting TEXT/BLOB/REAL/NULL cells.
+        assert ord_cells_tsv(db, b"SELECT id, name, payload, b, r FROM oc ORDER BY score")? ==
+            "I1\tN\tN\tN\tN\nI8\tT7a657461\tN\tB\tN\nI3\tTc3a96c616e\tB610062\tB610062\tR2.5\nI5\tT416c706861\tN\tN\tR0.5\nI2\tT\tB\tB\tN\nI7\tT616c706861\tB610062\tB610062\tN\nI4\tT626574612020\tT74657874\tBff00\tR-1.5\nI6\tT62657461\tB\tB\tN\n"
+
+        // is_all_any BINARY, NOCASE + DESC tiebreak, and RTRIM collations.
+        assert ord_cells_tsv(db, b"SELECT id, name, score, payload, b, r FROM oc ORDER BY name")? ==
+            "I1\tN\tN\tN\tN\tN\nI2\tT\tI20\tB\tB\tN\nI5\tT416c706861\tI10\tN\tN\tR0.5\nI7\tT616c706861\tI20\tB610062\tB610062\tN\nI6\tT62657461\tI40\tB\tB\tN\nI4\tT626574612020\tI30\tT74657874\tBff00\tR-1.5\nI8\tT7a657461\tI5\tN\tB\tN\nI3\tTc3a96c616e\tI10\tB610062\tB610062\tR2.5\n"
+        assert ord_cells_tsv(db, b"SELECT id, name, score FROM oc ORDER BY name COLLATE NOCASE, score DESC")? ==
+            "I1\tN\tN\nI2\tT\tI20\nI7\tT616c706861\tI20\nI5\tT416c706861\tI10\nI6\tT62657461\tI40\nI4\tT626574612020\tI30\nI8\tT7a657461\tI5\nI3\tTc3a96c616e\tI10\n"
+        assert ord_cells_tsv(db, b"SELECT id, name FROM oc ORDER BY name COLLATE RTRIM")? ==
+            "I1\tN\nI2\tT\nI5\tT416c706861\nI7\tT616c706861\nI4\tT626574612020\nI6\tT62657461\nI8\tT7a657461\nI3\tTc3a96c616e\n"
+
+        // LIMIT -1 OFFSET skips rows with TEXT cells through the flat materializer.
+        assert ord_cells_tsv(db, b"SELECT id, name FROM oc ORDER BY name LIMIT -1 OFFSET 3")? ==
+            "I7\tT616c706861\nI6\tT62657461\nI4\tT626574612020\nI8\tT7a657461\nI3\tTc3a96c616e\n"
+
+        // Mixed storage classes in a tied second ORDER BY column exercise compare_order_cell fallback.
+        assert ord_cells_tsv(db, b"SELECT id, g, v FROM mx ORDER BY g, v")? ==
+            "I1\tI0\tN\nI3\tI0\tI-2\nI5\tI0\tR-1.5\nI4\tI0\tR2.5\nI2\tI0\tI5\nI6\tI0\tT3130\nI7\tI0\tT616263\nI8\tI0\tB\nI10\tI0\tB610062\nI9\tI0\tBff\n"
+
+        // w == 2 (Text, Int) drain fast path, arena liveness, reset clear, and replay.
+        let st_w2 = api_prepare(db, b"SELECT name, v FROM od ORDER BY v")?
+        let iv = 0i64
+        let tbuf = [0u8; 8]
+        let tneed = 0u64
+        assert call_child(st_w2, .Step) == ABI_ROW
+        assert c_bs_column_int64(st_w2, 1, mut iv) == ABI_OK && iv == 10i64
+        assert c_bs_column_text(st_w2, 0, mut tbuf, mut tneed) == ABI_OK && tneed == 1u64 && tbuf[0] == 'b'
+        assert call_child(st_w2, .Step) == ABI_ROW
+        assert c_bs_column_int64(st_w2, 1, mut iv) == ABI_OK && iv == 20i64
+        let tags = [0u8; 64]
+        let vals = [0u64; 64]
+        let bytes = [0u8; 32]
+        let out_rows = 0u32
+        let out_bytes = 0u32
+        let out_status = 0i32
+        assert c_bs_drain_rows(st_w2, 2, 16, 0, mut tags, mut vals, mut bytes, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 3u32 && out_bytes == 5u32 && out_status == DRAIN_ROWS_STEP_NEXT
+        assert tags[0] == ABI_TEXT.to_u8() && vals[0] == 0u64
+        assert tags[1] == ABI_INTEGER.to_u8() && vals[1] == 30u64
+        assert tags[2] == ABI_TEXT.to_u8() && (vals[2] & 0xffff_ffffu64) == 1u64 && (vals[2] >> 32) == 0u64 && bytes[0] == 'c'
+        assert tags[3] == ABI_INTEGER.to_u8() && vals[3] == 40u64
+        assert tags[4] == ABI_TEXT.to_u8() && (vals[4] & 0xffff_ffffu64) == 2u64 && (vals[4] >> 32) == 2u64
+        assert bytes[2] == 'a' && bytes[3] == 'a' && bytes[4] == 0u8
+        assert tags[5] == ABI_INTEGER.to_u8() && vals[5] == 50u64
+        assert ord_live_arena_len(st_w2) > 0
+        assert call_child(st_w2, .Step) == ABI_ROW
+        assert c_bs_column_int64(st_w2, 1, mut iv) == ABI_OK && iv == 60i64
+        assert call_child(st_w2, .Step) == ABI_DONE
+        assert call_child(st_w2, .Reset) == ABI_OK
+        assert ord_live_arena_len(st_w2) == 0
+        assert call_child(st_w2, .Step) == ABI_ROW
+        assert c_bs_column_int64(st_w2, 1, mut iv) == ABI_OK && iv == 10i64
+        assert call_child(st_w2, .Step) == ABI_ROW
+        assert c_bs_column_int64(st_w2, 1, mut iv) == ABI_OK && iv == 20i64
+        assert c_bs_drain_rows(st_w2, 2, 16, 0, mut tags, mut vals, mut bytes, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 3u32 && out_bytes == 5u32 && out_status == DRAIN_ROWS_STEP_NEXT
+        assert tags[4] == ABI_TEXT.to_u8() && (vals[4] & 0xffff_ffffu64) == 2u64 && (vals[4] >> 32) == 2u64
+        assert tags[5] == ABI_INTEGER.to_u8() && vals[5] == 50u64
+        assert bytes[2] == 'a' && bytes[3] == 'a' && bytes[4] == 0u8
+        assert call_child(st_w2, .Step) == ABI_ROW
+        assert c_bs_column_int64(st_w2, 1, mut iv) == ABI_OK && iv == 60i64
+        assert call_child(st_w2, .Step) == ABI_DONE
+        assert call_child(st_w2, .Finish) == ABI_OK
+
+        // IntOnly unbounded order (`ORDER BY v`): sorted slots then deliver_flat, stepped to EOF.
+        let st_io = api_prepare(db, b"SELECT id, v FROM od ORDER BY v")?
+        for want in [10i64, 20i64, 30i64, 40i64, 50i64, 60i64] {
+            assert call_child(st_io, .Step) == ABI_ROW
+            assert c_bs_column_int64(st_io, 1, mut iv) == ABI_OK && iv == want
+        }
+        assert call_child(st_io, .Step) == ABI_DONE
+        assert call_child(st_io, .Finish) == ABI_OK
+
+        // w == 4 with a 6-byte buffer forces one-row batches and rollover; reset replays identically.
+        let st_w4 = api_prepare(db, b"SELECT id, name, note, v FROM od ORDER BY name")?
+        assert call_child(st_w4, .Step) == ABI_ROW
+        assert c_bs_column_int64(st_w4, 0, mut iv) == ABI_OK && iv == 3i64
+        assert call_child(st_w4, .Step) == ABI_ROW
+        assert c_bs_column_int64(st_w4, 0, mut iv) == ABI_OK && iv == 2i64
+        ord_w4_drain_batches(st_w4)
+        assert ord_live_arena_len(st_w4) > 0
+        assert call_child(st_w4, .Reset) == ABI_OK
+        assert ord_live_arena_len(st_w4) == 0
+        assert call_child(st_w4, .Step) == ABI_ROW
+        assert c_bs_column_int64(st_w4, 0, mut iv) == ABI_OK && iv == 3i64
+        assert call_child(st_w4, .Step) == ABI_ROW
+        assert c_bs_column_int64(st_w4, 0, mut iv) == ABI_OK && iv == 2i64
+        ord_w4_drain_batches(st_w4)
+        assert call_child(st_w4, .Step) == ABI_ROW
+        assert c_bs_column_int64(st_w4, 0, mut iv) == ABI_OK && iv == 4i64
+        let cneed = 0u64
+        let cbuf = [0u8; 8]
+        assert c_bs_column_text(st_w4, 1, mut cbuf, mut cneed) == ABI_OK && cneed == 1u64 && cbuf[0] == 'c'
+        assert call_child(st_w4, .Step) == ABI_DONE
+        assert call_child(st_w4, .Finish) == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}

@@ -1,0 +1,1118 @@
+namespace bench.conc
+
+pub const HTTP_LISTENER_TOK: u64 = 0xffff_ffffu64
+
+@derive(Copy, std.Eq)
+pub enum HttpMode {
+    Barrier,
+    Active,
+    Reconnect,
+    Delay,
+}
+
+pub fn parse_http_mode(s: str) -> Option<HttpMode> {
+    if s == "barrier" { .Some(HttpMode.Barrier) }
+    else if s == "active" { .Some(HttpMode.Active) }
+    else if s == "reconnect" { .Some(HttpMode.Reconnect) }
+    else if s == "delay" { .Some(HttpMode.Delay) }
+    else { .None }
+}
+
+pub fn http_mode_name(m: HttpMode) -> str {
+    match m {
+        HttpMode.Barrier => "barrier"
+        HttpMode.Active => "active"
+        HttpMode.Reconnect => "reconnect"
+        HttpMode.Delay => "delay"
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum SrvPhase {
+    Free,
+    Reading,
+    Held,
+    Delayed,
+    Writing,
+}
+
+priv struct SrvConn {
+    priv rx: Vec<u8>,
+    priv tx_off: u16 = 0u16,
+    priv phase: SrvPhase = SrvPhase.Free,
+    priv resp_kind: u8 = 0u8, // 0=200 close, 1=200 keep-alive, 2=503 close, 3=200 internal stop
+    priv counted: bool = false,
+}
+
+priv fn consume_vec_prefix(mut buf: Vec<u8>, count: u64) {
+    let n = buf.len()
+    if count >= n {
+        if buf.cap() > 0u64 { buf = [] }
+        return
+    }
+    let rem = n - count
+    buf.copy_within(0u64, count, rem)
+    buf.truncate(rem)
+}
+
+priv fn srv_close_slot(
+    slot: u64,
+    mut fds: Vec<Option<std.os.Fd>>,
+    mut conns: Vec<SrvConn>,
+    mut free: Vec<u32>,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+    ctrs: std.sync.Shared<ArenaCounters>,
+    mut local_rx: u64,
+    mut local_tx: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    timers.set(slot, .None)
+    if conns[slot].counted {
+        ctr_leave(ctrs)
+        conns[slot].counted = false
+    }
+    let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
+    if move prev is .Some(cfd) {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, cfd.borrow())
+        std.sys.Net.close_quiet(move cfd)
+    }
+    if conns[slot].rx.cap() > 0u64 { conns[slot].rx = [] }
+    conns[slot].phase = SrvPhase.Free
+    conns[slot].tx_off = 0u16
+    if slot <= std.u32.MAX_U64 { free.push(slot.to_u32()) }
+    if local_rx >= 65_536u64 || local_tx >= 65_536u64 {
+        ctr_add_bytes(ctrs, local_rx, local_tx)
+        local_rx = 0u64
+        local_tx = 0u64
+    }
+}
+
+priv fn srv_resp_slice(kind: u8, r_close: [u8], r_ka: [u8], r_503: [u8]) -> [u8] {
+    if kind == 1u8 { r_ka } else if kind == 2u8 { r_503 } else { r_close }
+}
+
+priv fn srv_start_write(
+    slot: u64,
+    kind: u8,
+    mut fds: Vec<Option<std.os.Fd>>,
+    mut conns: Vec<SrvConn>,
+    mut free: Vec<u32>,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+    ctrs: std.sync.Shared<ArenaCounters>,
+    r_close: [u8],
+    r_ka: [u8],
+    r_503: [u8],
+    mut local_rx: u64,
+    mut local_tx: u64,
+    mut local_done: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    conns[slot].resp_kind = kind
+    conns[slot].tx_off = 0u16
+    conns[slot].phase = SrvPhase.Writing
+    let wire = srv_resp_slice(kind, r_close, r_ka, r_503)
+    let sent = if fds[slot] is .Some(ref_fd) { send_slice_nb(ref_fd, wire) } else { -2i64 }
+    if sent < -1i64 {
+        if kind != 3u8 { ctr_add_fail(ctrs, 1) }
+        srv_close_slot(slot, mut fds, mut conns, mut free, mut poller, mut timers, ctrs, mut local_rx, mut local_tx)
+        return
+    }
+    let n = if sent > 0i64 { sent.to_u64() } else { 0u64 }
+    local_tx += n
+    if n >= wire.len() {
+        if kind != 3u8 { local_done += 1 }
+        if local_done >= 256u64 {
+            ctr_add_done(ctrs, local_done)
+            local_done = 0u64
+        }
+        if kind == 1u8 {
+            conns[slot].phase = SrvPhase.Reading
+            conns[slot].tx_off = 0u16
+            if conns[slot].counted {
+                ctr_leave(ctrs)
+                conns[slot].counted = false
+            }
+            if !poll_modify_slot(mut poller, fds, slot, false) {
+                srv_close_slot(slot, mut fds, mut conns, mut free, mut poller, mut timers, ctrs, mut local_rx, mut local_tx)
+            }
+        } else {
+            srv_close_slot(slot, mut fds, mut conns, mut free, mut poller, mut timers, ctrs, mut local_rx, mut local_tx)
+        }
+    } else {
+        conns[slot].tx_off = n.to_u16()
+        if !poll_modify_slot(mut poller, fds, slot, true) {
+            if kind != 3u8 { ctr_add_fail(ctrs, 1) }
+            srv_close_slot(slot, mut fds, mut conns, mut free, mut poller, mut timers, ctrs, mut local_rx, mut local_tx)
+        }
+    }
+}
+
+/// Runs one HTTP server shard on `127.0.0.(shard+1):port`.
+pub fn http_server_shard(
+    shard: u64,
+    port: u16,
+    mode: HttpMode,
+    target: u64,
+    delay_ms: u64,
+    retry_503: bool,
+    timeout_ms: u64,
+    port_ch: std.sync.Channel<u16>,
+    ctrs: std.sync.Shared<ArenaCounters>,
+    seen_503: std.sync.Shared<std.sync.Mutex<Map<u64, u8>>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(loopback_ip(shard)), port), std.sys.ListenOptions { backlog: 4096 }) catch {
+        std.sys.IoError { .. } => {
+            if shard == 0 { let _ = port_ch.send(0u16) }
+            ctr_add_fail(ctrs, 1)
+            ctr_stop(ctrs)
+            return
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let bound_port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => port }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => {
+            if shard == 0 { let _ = port_ch.send(0u16) }
+            ctr_add_fail(ctrs, 1)
+            ctr_stop(ctrs)
+            return
+        }
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    if (try std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: HTTP_LISTENER_TOK }, std.sys.Interest.of(.Readable))) is .Err(_) {
+        if shard == 0 { let _ = port_ch.send(0u16) }
+        ctr_add_fail(ctrs, 1)
+        ctr_stop(ctrs)
+        return
+    }
+    let r_close_buf = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+    let r_ka_buf = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+    let r_503_buf = std.bytes.of_str("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 5\r\nConnection: close\r\n\r\nretry")
+    let r_close = r_close_buf.view_of()
+    let r_ka = r_ka_buf.view_of()
+    let r_503 = r_503_buf.view_of()
+    let max_tx = std.u16.MAX.to_u64()
+    if r_close.len() > max_tx || r_ka.len() > max_tx || r_503.len() > max_tx {
+        if shard == 0 { let _ = port_ch.send(0u16) }
+        ctr_add_fail(ctrs, 1)
+        ctr_stop(ctrs)
+        return
+    }
+    let _ = ctr_mark_ready(ctrs)
+    if shard == 0 { let _ = port_ch.send(bound_port) }
+
+    let fds = Vec.new_linear<Option<std.os.Fd>>()
+    let conns: Vec<SrvConn> = []
+    let free: Vec<u32> = []
+    let held: Vec<u32> = []
+    let timers = std.sys.TimerHeap.new()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let rx_tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    let flushed_barrier = false
+    let prev_full = false
+    let local_rx = 0u64
+    let local_tx = 0u64
+    let local_done = 0u64
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = if timeout_ms > 0 { start_ns + timeout_ms * 1_000_000u64 } else { 0u64 }
+
+    while !ctr_is_stopped(ctrs) {
+        let now = std.sys.Clock.now()
+        if deadline_ns > 0 && now >= deadline_ns {
+            ctr_stop(ctrs)
+            break
+        }
+
+        // Accept up to 512 pending sockets per tick (skipping up to 64 transient aborted handshakes).
+        let acc_n = 0u64
+        let acc_retries = 0u64
+        while acc_n < 512u64 {
+            let cfd = match (try std.sys.Net.accept_nonblocking(listener)) {
+                .Ok(fd) => move fd
+                .Err(err) => {
+                    if is_would_block(err) { break }
+                    if is_transient_accept(err) {
+                        acc_retries += 1
+                        if acc_retries >= 64u64 { break }
+                        continue
+                    }
+                    ctr_add_fail(ctrs, 1)
+                    ctr_stop(ctrs)
+                    break
+                }
+            }
+            let slot = match (try free.pop()) {
+                .Ok(raw_idx) => {
+                    let idx = raw_idx.to_u64()
+                    let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[idx], .Some(move cfd))
+                    if move prev is .Some(old) { std.sys.Net.close_quiet(move old) }
+                    conns[idx].phase = SrvPhase.Reading
+                    conns[idx].rx.clear()
+                    conns[idx].tx_off = 0u16
+                    conns[idx].counted = false
+                    idx
+                }
+                .Err(_) => {
+                    let idx = fds.len_linear()
+                    fds.push_linear(.Some(move cfd))
+                    conns.push(SrvConn { rx: [], phase: SrvPhase.Reading })
+                    idx
+                }
+            }
+            let reg_ok = if fds[slot] is .Some(ref_fd) {
+                (try std.sys.Poll.register_fd(mut poller, ref_fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))) is .Ok(_)
+            } else { false }
+            if !reg_ok {
+                ctr_add_fail(ctrs, 1)
+                srv_close_slot(slot, mut fds, mut conns, mut free, mut poller, mut timers, ctrs, mut local_rx, mut local_tx)
+                break
+            }
+            acc_n += 1
+        }
+
+        // Release barrier-held requests once target is reached.
+        if !flushed_barrier && (mode is HttpMode.Barrier || mode is HttpMode.Active) && ctr_is_released(ctrs) {
+            flushed_barrier = true
+            let kind = if mode is HttpMode.Active { 1u8 } else { 0u8 }
+            for hi in 0..held.len() {
+                let hs = held[hi].to_u64()
+                if conns[hs].phase is SrvPhase.Held {
+                    srv_start_write(hs, kind, mut fds, mut conns, mut free, mut poller, mut timers, ctrs, r_close, r_ka, r_503, mut local_rx, mut local_tx, mut local_done)
+                }
+            }
+            held.clear()
+        }
+
+        // Fire due delay timers.
+        while timers.pop_due(now) is .Some(ds) {
+            if ds < conns.len() && conns[ds].phase is SrvPhase.Delayed {
+                let kind = conns[ds].resp_kind
+                srv_start_write(ds, kind, mut fds, mut conns, mut free, mut poller, mut timers, ctrs, r_close, r_ka, r_503, mut local_rx, mut local_tx, mut local_done)
+            }
+        }
+
+        events.clear()
+        let wait_ns = if acc_n >= 512u64 || prev_full { 0u64 } else { 1_000_000u64 }
+        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))
+        let ev_len = events.len()
+        prev_full = ev_len >= std.sys.POLL_BATCH
+        if ev_len == 0u64 { continue }
+        let ev_now = std.sys.Clock.now()
+
+        for k in 0..ev_len {
+            let slot = events[k].token.raw
+            if slot == HTTP_LISTENER_TOK { continue }
+            if slot >= conns.len() || conns[slot].phase is SrvPhase.Free { continue }
+
+            if conns[slot].phase is SrvPhase.Writing {
+                let wire = srv_resp_slice(conns[slot].resp_kind, r_close, r_ka, r_503)
+                let off = conns[slot].tx_off.to_u64()
+                let sent = if fds[slot] is .Some(ref_fd) { send_slice_nb(ref_fd, wire[off..wire.len()]) } else { -2i64 }
+                if sent < -1i64 {
+                    if conns[slot].resp_kind != 3u8 { ctr_add_fail(ctrs, 1) }
+                    srv_close_slot(slot, mut fds, mut conns, mut free, mut poller, mut timers, ctrs, mut local_rx, mut local_tx)
+                    continue
+                }
+                if sent > 0i64 {
+                    let n = sent.to_u64()
+                    local_tx += n
+                    let next_off = off + n
+                    if next_off >= wire.len() {
+                        if conns[slot].resp_kind != 3u8 { local_done += 1 }
+                        if local_done >= 256u64 { ctr_add_done(ctrs, local_done); local_done = 0u64 }
+                        if conns[slot].resp_kind == 1u8 {
+                            conns[slot].phase = SrvPhase.Reading
+                            conns[slot].tx_off = 0u16
+                            if conns[slot].counted { ctr_leave(ctrs); conns[slot].counted = false }
+                            if !poll_modify_slot(mut poller, fds, slot, false) {
+                                srv_close_slot(slot, mut fds, mut conns, mut free, mut poller, mut timers, ctrs, mut local_rx, mut local_tx)
+                            }
+                        } else {
+                            srv_close_slot(slot, mut fds, mut conns, mut free, mut poller, mut timers, ctrs, mut local_rx, mut local_tx)
+                        }
+                    } else {
+                        conns[slot].tx_off = next_off.to_u16()
+                    }
+                }
+                continue
+            }
+
+            rx_tmp.clear()
+            let got = if fds[slot] is .Some(ref_fd) { recv_nb(ref_fd, mut rx_tmp, 512) } else { -2i64 }
+            if got == 0i64 || got < -1i64 {
+                srv_close_slot(slot, mut fds, mut conns, mut free, mut poller, mut timers, ctrs, mut local_rx, mut local_tx)
+                continue
+            }
+            if got < 0i64 { continue }
+            local_rx += got.to_u64()
+            let v = rx_tmp.view_of()
+            if !(conns[slot].phase is SrvPhase.Reading) {
+                conns[slot].rx.push_bytes(v)
+                continue
+            }
+            let req_kind = if conns[slot].rx.len() == 0u64 {
+                let .Some(hend) = find_head_end(v) else {
+                    conns[slot].rx.push_bytes(v)
+                    continue
+                }
+                let rk = classify_http_get(v[0u64..hend])
+                if v.len() > hend {
+                    conns[slot].rx.push_bytes(v[hend..v.len()])
+                }
+                rk
+            } else {
+                conns[slot].rx.push_bytes(v)
+                let .Some(hend) = find_head_end(conns[slot].rx.view_of()) else { continue }
+                let rk = classify_http_get(conns[slot].rx.view_range(0u64, hend))
+                consume_vec_prefix(mut conns[slot].rx, hend)
+                rk
+            }
+
+            if req_kind is HttpReqKind.Stop {
+                ctr_stop(ctrs)
+                srv_start_write(slot, 3u8, mut fds, mut conns, mut free, mut poller, mut timers, ctrs, r_close, r_ka, r_503, mut local_rx, mut local_tx, mut local_done)
+                break
+            }
+
+            let cur = ctr_enter(ctrs)
+            conns[slot].counted = true
+
+            match mode {
+                HttpMode.Barrier => {
+                    if cur >= target { ctr_release(ctrs) }
+                    if ctr_is_released(ctrs) {
+                        srv_start_write(slot, 0u8, mut fds, mut conns, mut free, mut poller, mut timers, ctrs, r_close, r_ka, r_503, mut local_rx, mut local_tx, mut local_done)
+                    } else {
+                        conns[slot].phase = SrvPhase.Held
+                        held.push(slot.to_u32())
+                    }
+                }
+                HttpMode.Active => {
+                    if target == 0 || cur >= target { ctr_release(ctrs) }
+                    if ctr_is_released(ctrs) {
+                        srv_start_write(slot, 1u8, mut fds, mut conns, mut free, mut poller, mut timers, ctrs, r_close, r_ka, r_503, mut local_rx, mut local_tx, mut local_done)
+                    } else {
+                        conns[slot].phase = SrvPhase.Held
+                        held.push(slot.to_u32())
+                    }
+                }
+                HttpMode.Reconnect => {
+                    srv_start_write(slot, 0u8, mut fds, mut conns, mut free, mut poller, mut timers, ctrs, r_close, r_ka, r_503, mut local_rx, mut local_tx, mut local_done)
+                }
+                HttpMode.Delay => {
+                    let kind = 0u8
+                    if retry_503 && req_kind is HttpReqKind.Workflow(wf_id) {
+                        if wf_id % 10u64 == 0u64 {
+                            let first = srv_mark_first_503(seen_503, wf_id)
+                            if first { kind = 2u8 }
+                        }
+                    }
+                    if delay_ms == 0 {
+                        srv_start_write(slot, kind, mut fds, mut conns, mut free, mut poller, mut timers, ctrs, r_close, r_ka, r_503, mut local_rx, mut local_tx, mut local_done)
+                    } else {
+                        conns[slot].phase = SrvPhase.Delayed
+                        conns[slot].resp_kind = kind
+                        timers.set(slot, .Some(ev_now + delay_ms * 1_000_000u64))
+                    }
+                }
+            }
+        }
+    }
+
+    if local_done > 0 { ctr_add_done(ctrs, local_done) }
+    if local_rx > 0 || local_tx > 0 { ctr_add_bytes(ctrs, local_rx, local_tx) }
+    Vec.drain_with<Option<std.os.Fd>>(move fds) { move opt =>
+        if move opt is .Some(cfd) { std.sys.Net.close_quiet(move cfd) }
+    }
+}
+
+priv fn srv_mark_first_503(seen: std.sync.Shared<std.sync.Mutex<Map<u64, u8>>>, id: u64) -> bool {
+    std.sync.Shared.with_mutex<Map<u64, u8>, bool>(seen, |mut m| {
+        if m.contains(id) { false } else { m.insert(id, 1u8); true }
+    })
+}
+
+/// Runs the multi-shard HTTP server and prints one `READY` line + one final JSON summary line.
+pub fn run_http_server(
+    port: u16,
+    shards_in: u64,
+    mode: HttpMode,
+    target: u64,
+    delay_ms: u64,
+    retry_503: bool,
+    timeout_ms: u64,
+    ready_file: str,
+) -> CounterSnap needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let shards = std.num.clamp<u64>(shards_in, 1, 63)
+    let ctrs = counters_new()
+    defer std.sync.Shared.release<ArenaCounters>(move ctrs)
+    let seen = std.sync.Shared.new_mutex<Map<u64, u8>>(Map.new())
+    defer std.sync.Shared.release_mutex<Map<u64, u8>>(move seen)
+    let port_ch = std.sync.Channel.new<u16>(1)
+    defer std.sync.Channel.release<u16>(move port_ch)
+    let cg0 = read_cgroup_cpu_stat()
+
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork {
+            let cs = ctrs.share()
+            defer std.sync.Shared.release<ArenaCounters>(move cs)
+            let ss = seen.share()
+            defer std.sync.Shared.release_mutex<Map<u64, u8>>(move ss)
+            http_server_shard(0, port, mode, target, delay_ms, retry_503, timeout_ms, port_ch, cs, ss)
+        })
+        let actual_port = port_ch.recv() catch { std.sync.ChannelClosed {} => 0u16 }
+        if actual_port != 0u16 {
+            for s in 1..shards {
+                tasks.push_linear(fork {
+                    let cs = ctrs.share()
+                    defer std.sync.Shared.release<ArenaCounters>(move cs)
+                    let ss = seen.share()
+                    defer std.sync.Shared.release_mutex<Map<u64, u8>>(move ss)
+                    http_server_shard(s, actual_port, mode, target, delay_ms, retry_503, timeout_ms, port_ch, cs, ss)
+                })
+            }
+            wait_shards_ready(ctrs, shards, 0u64)
+            if !ctr_is_stopped(ctrs) {
+                let ready_line = "READY port=$actual_port shards=$shards"
+                if ready_file.len() > 0 {
+                    let _ = try std.sys.Fs.write_atomic(ready_file, std.bytes.of_str("$ready_line\n").view_of())
+                }
+                println(ready_line)
+            }
+        }
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t => t.join_ok() }
+    }
+    let snap = ctr_snap(ctrs)
+    let cg1 = read_cgroup_cpu_stat()
+    let thr_us = if cg1.2 > cg0.2 { cg1.2 - cg0.2 } else { 0 }
+    let met = if snap.released { "true" } else { "false" }
+    println("{\"suite\":\"http\",\"role\":\"server\",\"mode\":\"${http_mode_name(mode)}\",\"target\":$target,\"shards\":$shards,\"peak_open\":${snap.peak},\"barrier_met\":$met,\"completed\":${snap.completed},\"failed\":${snap.failed},\"bytes_rx\":${snap.bytes_rx},\"bytes_tx\":${snap.bytes_tx},\"rss_kib\":${read_vm_hwm_kib()},\"cpu_ms\":${read_cpu_ms()},\"cgroup_throttled_us\":$thr_us}")
+    snap
+}
+
+@derive(Copy, std.Eq)
+priv enum CliPhase {
+    Connecting,
+    Writing,
+    Reading,
+    Done,
+}
+
+priv struct CliConn {
+    priv rx: Vec<u8>,
+    priv req_start_ns: u64 = 0u64,
+    priv id: u64 = 0u64,
+    priv rounds_left: u32 = 1u32,
+    priv tx_off: u16 = 0u16,
+    priv phase: CliPhase = CliPhase.Done,
+}
+
+/// Raw `std.sys.Poll` + HTTP/1.1 client shard (scales cleanly to 100k+ concurrent connections).
+priv fn http_client_poll_shard(
+    shard: u64,
+    shards: u64,
+    port: u16,
+    mode: HttpMode,
+    conc: u64,
+    total_reqs: u64,
+    rounds: u64,
+    timeout_ms: u64,
+    ctrs: std.sync.Shared<ArenaCounters>,
+    lats_out: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if conc == 0 || total_reqs == 0 {
+        let _ = ctr_mark_ready(ctrs)
+        return
+    }
+    let ip = loopback_ip(shard)
+    let host = loopback_str(shard)
+    let ka = mode is HttpMode.Active
+    let conn_hdr = if ka { "keep-alive" } else { "close" }
+    let req_buf = std.bytes.of_str("GET /b HTTP/1.1\r\nHost: $host\r\nConnection: $conn_hdr\r\n\r\n")
+    let req_wire = req_buf.view_of()
+    if req_wire.len() > std.u16.MAX.to_u64() || (ka && rounds > std.u32.MAX_U64) {
+        let _ = ctr_mark_ready(ctrs)
+        ctr_add_fail(ctrs, total_reqs)
+        return
+    }
+
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = if timeout_ms > 0 { start_ns + timeout_ms * 1_000_000u64 } else { 0u64 }
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => {
+            let _ = ctr_mark_ready(ctrs)
+            ctr_add_fail(ctrs, total_reqs)
+            return
+        }
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    let ready = ctr_mark_ready(ctrs)
+    if ready < shards {
+        wait_shards_ready(ctrs, shards, deadline_ns)
+    }
+    if ctr_is_stopped(ctrs) {
+        ctr_add_fail(ctrs, total_reqs)
+        return
+    }
+
+    let slot_cap = std.num.min<u64>(conc, total_reqs)
+    let fds = Vec.with_capacity<Option<std.os.Fd>>(slot_cap)
+    let conns: Vec<CliConn> = Vec.with_capacity(slot_cap)
+    let free: Vec<u32> = []
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let rx_tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    let local_lats: Vec<u64> = []
+    let lat_total = if ka { total_reqs * rounds } else { total_reqs }
+    let lat_stride = std.num.max<u64>(lat_total / 4096u64, 1u64)
+    let init_rounds = if ka { rounds.to_u32() } else { 1u32 }
+
+    let started = 0u64
+    let active = 0u64
+    let prev_full = false
+    let local_done = 0u64
+    let local_fail = 0u64
+    let local_ck = 0u64
+    let local_rx = 0u64
+    let local_tx = 0u64
+    let req_seq = 0u64
+
+    while !ctr_is_stopped(ctrs) && (started < total_reqs || active > 0) && (deadline_ns == 0 || std.sys.Clock.now() < deadline_ns) {
+        // Open up to 256 new connections per tick up to `conc`.
+        let batch = 0u64
+        let now = std.sys.Clock.now()
+        while started < total_reqs && active < conc && batch < 256u64 {
+            let gid = shard + started * shards
+            started += 1
+            batch += 1
+            match (try std.sys.Net.connect_start(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), port))) {
+                .Ok(cs) => {
+                    let (fd, connected) = match move cs {
+                        std.os.TcpConnectStart.Connected { fd } => (move fd, true)
+                        std.os.TcpConnectStart.InProgress { fd } => (move fd, false)
+                    }
+                    let slot = match (try free.pop()) {
+                        .Ok(raw_idx) => {
+                            let idx = raw_idx.to_u64()
+                            let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[idx], .Some(move fd))
+                            if move prev is .Some(old) { std.sys.Net.close_quiet(move old) }
+                            conns[idx].rx.clear()
+                            conns[idx].tx_off = 0u16
+                            conns[idx].rounds_left = init_rounds
+                            conns[idx].req_start_ns = now
+                            conns[idx].id = gid
+                            idx
+                        }
+                        .Err(_) => {
+                            let idx = fds.len_linear()
+                            fds.push_linear(.Some(move fd))
+                            conns.push(CliConn { rx: [], req_start_ns: now, id: gid, rounds_left: init_rounds })
+                            idx
+                        }
+                    }
+                    active += 1
+                    let _ = ctr_enter(ctrs)
+                    if connected {
+                        conns[slot].phase = CliPhase.Writing
+                        let sent = if fds[slot] is .Some(ref_fd) { send_slice_nb(ref_fd, req_wire) } else { -2i64 }
+                        if sent < -1i64 {
+                            local_fail += 1
+                            ctr_leave(ctrs)
+                            active -= 1
+                            let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
+                            if move prev is .Some(old) { std.sys.Net.close_quiet(move old) }
+                            conns[slot].phase = CliPhase.Done
+                            if started < total_reqs && slot <= std.u32.MAX_U64 { free.push(slot.to_u32()) }
+                        } else {
+                            let n = if sent > 0i64 { sent.to_u64() } else { 0u64 }
+                            local_tx += n
+                            let flags: std.sys.Interest = if n >= req_wire.len() {
+                                conns[slot].phase = CliPhase.Reading
+                                std.sys.Interest.of(.Readable)
+                            } else {
+                                conns[slot].tx_off = n.to_u16()
+                                std.sys.Interest.of(.Readable).with(.Writable)
+                            }
+                            let reg_ok = if fds[slot] is .Some(ref_fd) {
+                                (try std.sys.Poll.register_fd(mut poller, ref_fd.borrow(), std.sys.Token { raw: slot }, flags)) is .Ok(_)
+                            } else { false }
+                            if !reg_ok {
+                                local_fail += 1
+                                ctr_leave(ctrs)
+                                active -= 1
+                                let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
+                                if move prev is .Some(old) { std.sys.Net.close_quiet(move old) }
+                                conns[slot].phase = CliPhase.Done
+                                if started < total_reqs && slot <= std.u32.MAX_U64 { free.push(slot.to_u32()) }
+                            }
+                        }
+                    } else {
+                        conns[slot].phase = CliPhase.Connecting
+                        let reg_ok = if fds[slot] is .Some(ref_fd) {
+                            (try std.sys.Poll.register_fd(mut poller, ref_fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Writable))) is .Ok(_)
+                        } else { false }
+                        if !reg_ok {
+                            local_fail += 1
+                            ctr_leave(ctrs)
+                            active -= 1
+                            let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
+                            if move prev is .Some(old) { std.sys.Net.close_quiet(move old) }
+                            conns[slot].phase = CliPhase.Done
+                            if started < total_reqs && slot <= std.u32.MAX_U64 { free.push(slot.to_u32()) }
+                        }
+                    }
+                }
+                .Err(_) => {
+                    local_fail += 1
+                }
+            }
+        }
+
+        if active == 0 && started >= total_reqs { break }
+        let drain = 0u64
+        loop {
+            events.clear()
+            let wait_ns = if drain > 0u64 || prev_full || (started < total_reqs && active < conc) { 0u64 } else { 1_000_000u64 }
+            let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))
+            let ev_len = events.len()
+            prev_full = ev_len >= std.sys.POLL_BATCH
+            if ev_len == 0u64 { break }
+            let ev_now = std.sys.Clock.now()
+
+            for k in 0..ev_len {
+                let slot = events[k].token.raw
+                if slot >= conns.len() || conns[slot].phase is CliPhase.Done { continue }
+                let ev_read = events[k].readable || events[k].hangup || events[k].error
+
+                let close_err = false
+                if conns[slot].phase is CliPhase.Connecting {
+                    let ok = if fds[slot] is .Some(ref_fd) { (try std.sys.Net.connect_finish(ref_fd)) is .Ok(_) } else { false }
+                    if !ok {
+                        close_err = true
+                    } else {
+                        conns[slot].phase = CliPhase.Writing
+                        conns[slot].tx_off = 0u16
+                    }
+                }
+
+                if !close_err && conns[slot].phase is CliPhase.Writing {
+                    let off = conns[slot].tx_off.to_u64()
+                    let sent = if fds[slot] is .Some(ref_fd) { send_slice_nb(ref_fd, req_wire[off..req_wire.len()]) } else { -2i64 }
+                    if sent < -1i64 {
+                        close_err = true
+                    } else if sent > 0i64 {
+                        let n = sent.to_u64()
+                        local_tx += n
+                        let next_off = off + n
+                        if next_off >= req_wire.len() {
+                            conns[slot].phase = CliPhase.Reading
+                            if !poll_modify_slot(mut poller, fds, slot, false) {
+                                close_err = true
+                            }
+                        } else {
+                            conns[slot].tx_off = next_off.to_u16()
+                        }
+                    }
+                    if !close_err && conns[slot].phase is CliPhase.Writing {
+                        if poll_modify_slot(mut poller, fds, slot, true) {
+                            continue
+                        }
+                        close_err = true
+                    }
+                }
+
+                if !close_err && ev_read && conns[slot].phase is CliPhase.Reading {
+                    rx_tmp.clear()
+                    let got = if fds[slot] is .Some(ref_fd) { recv_nb(ref_fd, mut rx_tmp, 512) } else { -2i64 }
+                    let resp_ok: Option<bool> = if got == 0i64 || got < -1i64 {
+                        close_err = true
+                        .None
+                    } else if got > 0i64 {
+                        local_rx += got.to_u64()
+                        if conns[slot].rx.len() == 0u64 {
+                            let v = rx_tmp.view_of()
+                            if find_head_end(v) is .Some(hend) {
+                                let total_len = hend + 2u64
+                                if v.len() >= total_len {
+                                    let is_200 = hend >= 12u64 && v[9] == '2' && v[10] == '0' && v[11] == '0'
+                                    let body_ok = v[hend] == 'o' && v[hend + 1] == 'k'
+                                    let ok = is_200 && body_ok
+                                    if ok && v.len() > total_len {
+                                        conns[slot].rx.push_bytes(v[total_len..v.len()])
+                                    }
+                                    .Some(ok)
+                                } else {
+                                    conns[slot].rx.push_bytes(v)
+                                    .None
+                                }
+                            } else {
+                                conns[slot].rx.push_bytes(v)
+                                .None
+                            }
+                        } else {
+                            conns[slot].rx.push_bytes(rx_tmp.view_of())
+                            if find_head_end(conns[slot].rx.view_of()) is .Some(hend) {
+                                let total_len = hend + 2u64
+                                if conns[slot].rx.len() >= total_len {
+                                    let v = conns[slot].rx.view_of()
+                                    let is_200 = hend >= 12u64 && v[9] == '2' && v[10] == '0' && v[11] == '0'
+                                    let body_ok = v[hend] == 'o' && v[hend + 1] == 'k'
+                                    consume_vec_prefix(mut conns[slot].rx, total_len)
+                                    .Some(is_200 && body_ok)
+                                } else {
+                                    .None
+                                }
+                            } else {
+                                .None
+                            }
+                        }
+                    } else {
+                        .None
+                    }
+                    match resp_ok {
+                        .Some(true) => {
+                            local_done += 1
+                            local_ck = checksum_add(local_ck, checksum_tag(conns[slot].id, conns[slot].rounds_left.to_u64()))
+                            if req_seq % lat_stride == 0u64 && local_lats.len() < 4096u64 {
+                                let dt_us = if ev_now > conns[slot].req_start_ns { (ev_now - conns[slot].req_start_ns) / 1000u64 } else { 0u64 }
+                                local_lats.push(dt_us)
+                            }
+                            req_seq += 1
+                            conns[slot].rounds_left -= 1u32
+                            if conns[slot].rounds_left > 0u32 {
+                                conns[slot].req_start_ns = ev_now
+                                conns[slot].tx_off = 0u16
+                                conns[slot].phase = CliPhase.Writing
+                                let sent = if fds[slot] is .Some(ref_fd) { send_slice_nb(ref_fd, req_wire) } else { -2i64 }
+                                if sent < -1i64 {
+                                    close_err = true
+                                } else {
+                                    let n = if sent > 0i64 { sent.to_u64() } else { 0u64 }
+                                    local_tx += n
+                                    if n >= req_wire.len() {
+                                        conns[slot].phase = CliPhase.Reading
+                                    } else {
+                                        conns[slot].tx_off = n.to_u16()
+                                        if !poll_modify_slot(mut poller, fds, slot, true) {
+                                            close_err = true
+                                        }
+                                    }
+                                }
+                            } else {
+                                ctr_leave(ctrs)
+                                active -= 1
+                                let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
+                                if move prev is .Some(old) {
+                                    let _ = try std.sys.Poll.deregister_fd(mut poller, old.borrow())
+                                    std.sys.Net.close_quiet(move old)
+                                }
+                                if conns[slot].rx.cap() > 0u64 { conns[slot].rx = [] }
+                                conns[slot].phase = CliPhase.Done
+                                if started < total_reqs && slot <= std.u32.MAX_U64 { free.push(slot.to_u32()) }
+                            }
+                        }
+                        .Some(false) => {
+                            close_err = true
+                        }
+                        .None => ()
+                    }
+                }
+
+                if close_err {
+                    local_fail += 1
+                    ctr_leave(ctrs)
+                    active -= 1
+                    let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
+                    if move prev is .Some(old) {
+                        let _ = try std.sys.Poll.deregister_fd(mut poller, old.borrow())
+                        std.sys.Net.close_quiet(move old)
+                    }
+                    if conns[slot].rx.cap() > 0u64 { conns[slot].rx = [] }
+                    conns[slot].phase = CliPhase.Done
+                    if started < total_reqs && slot <= std.u32.MAX_U64 { free.push(slot.to_u32()) }
+                }
+            }
+            drain += 1u64
+            if !prev_full || drain >= 16u64 || ctr_is_stopped(ctrs) || (active == 0 && started >= total_reqs) { break }
+        }
+    }
+
+    if active > 0 { local_fail += active }
+    if started < total_reqs { local_fail += total_reqs - started }
+    ctr_add_done(ctrs, local_done)
+    ctr_add_fail(ctrs, local_fail)
+    ctr_add_bytes(ctrs, local_rx, local_tx)
+    ctr_add_checksum(ctrs, local_ck)
+    std.sync.Shared.with_mutex<Vec<u64>, ()>(lats_out, |mut all_l| {
+        for i in 0..local_lats.len() { all_l.push(local_lats[i]) }
+    })
+    Vec.drain_with<Option<std.os.Fd>>(move fds) { move opt =>
+        if move opt is .Some(cfd) { std.sys.Net.close_quiet(move cfd) }
+    }
+}
+
+/// First-party `http.ClientReactorCore` client shard (barrier & reconnect modes).
+priv fn http_client_core_shard(
+    shard: u64,
+    shards: u64,
+    port: u16,
+    conc: u64,
+    total_reqs: u64,
+    timeout_ms: u64,
+    ctrs: std.sync.Shared<ArenaCounters>,
+    lats_out: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if conc == 0 || total_reqs == 0 { return }
+    let host = loopback_str(shard)
+    let url = "http://$host:$port/b"
+    let addrs: Vec<str> = [host]
+    let cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+        .with_max_idle_per_host(0)
+        .with_max_idle_total(0)
+    let core = http.ClientReactorCore.open(cfg) catch { std.sys.IoError { .. } => { ctr_add_fail(ctrs, total_reqs); return } }
+    defer http.ClientReactorCore.shutdown(move core)
+    let req_timeout = http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }
+
+    let bodies = Vec.new_linear<Option<http.BodyHandle>>()
+    let req_starts: Vec<u64> = []
+    let req_ids: Vec<u64> = []
+    let req_gen: Vec<u32> = []
+    let req_active: Vec<bool> = []
+    let body_len: Vec<u8> = []
+    let body_ok: Vec<bool> = []
+    let local_lats: Vec<u64> = []
+    let lat_stride = std.num.max<u64>(total_reqs / 4096u64, 1u64)
+    let started = 0u64
+    let active = 0u64
+    let local_done = 0u64
+    let local_fail = 0u64
+    let local_ck = 0u64
+    let deadline_ns = if timeout_ms > 0 { std.sys.Clock.now() + timeout_ms * 1_000_000u64 } else { 0u64 }
+
+    while (started < total_reqs || active > 0) && (deadline_ns == 0 || std.sys.Clock.now() < deadline_ns) {
+        let batch = 0u64
+        let now = std.sys.Clock.now()
+        while started < total_reqs && active < conc && batch < 256u64 && !core.has_events() {
+            let gid = shard + started * shards
+            started += 1
+            batch += 1
+            let req = http.ClientRequest.get(url).with_timeout(req_timeout)
+            match (try cfg.prepare_request(move req, .None, addrs)) {
+                .Ok(prep) => {
+                    let t = core.submit_open(move prep, now)
+                    // Slotless immediate rejection returns gen == 0; queued OpenFailed(0, 0) is ignored.
+                    if t.gen == 0u32 {
+                        local_fail += 1
+                        break
+                    }
+                    let si = t.slot.to_u64()
+                    while bodies.len_linear() <= si {
+                        bodies.push_linear(.None)
+                        req_starts.push(0u64)
+                        req_ids.push(0u64)
+                        req_gen.push(0u32)
+                        req_active.push(false)
+                        body_len.push(0u8)
+                        body_ok.push(true)
+                    }
+                    req_starts[si] = now
+                    req_ids[si] = gid
+                    req_gen[si] = t.gen
+                    req_active[si] = true
+                    body_len[si] = 0u8
+                    body_ok[si] = true
+                    active += 1
+                    let _ = ctr_enter(ctrs)
+                    // Drain synchronously queued OpenFailed/Opened before a subsequent submit_open can reuse t.slot.
+                    if core.has_events() { break }
+                }
+                .Err(_) => { local_fail += 1 }
+            }
+        }
+
+        let evs = core.take_events()
+        let had = evs.len_linear() > 0
+        Vec.drain_with<http.ReactorEvent>(move evs) { move ev =>
+            let ev_now = std.sys.Clock.now()
+            match ev {
+                http.ReactorEvent.Opened { slot, gen, response } => {
+                    let (status, _, body) = http.OpenedResponse.into_parts(move response)
+                    let si = slot.to_u64()
+                    if !(si < req_active.len() && req_active[si] && req_gen[si] == gen) {
+                        let _ = core.submit_close(move body, true, ev_now)
+                    } else if status == 200u16 {
+                        match core.submit_read(body, 256, ev_now) {
+                            .Ok(_) => {
+                                let prev = std.mem.replace<Option<http.BodyHandle>>(mut bodies[si], .Some(move body))
+                                if move prev is .Some(old) { let _ = core.submit_close(move old, true, ev_now) }
+                            }
+                            .Err(_) => {
+                                let _ = core.submit_close(move body, true, ev_now)
+                                req_active[si] = false
+                                local_fail += 1
+                                if active > 0 { active -= 1; ctr_leave(ctrs) }
+                            }
+                        }
+                    } else {
+                        let _ = core.submit_close(move body, true, ev_now)
+                        req_active[si] = false
+                        local_fail += 1
+                        if active > 0 { active -= 1; ctr_leave(ctrs) }
+                    }
+                }
+                http.ReactorEvent.OpenFailed { slot, gen, err: _, retryable_stale: _ } => {
+                    let si = slot.to_u64()
+                    if si < req_active.len() && req_active[si] && req_gen[si] == gen {
+                        req_active[si] = false
+                        local_fail += 1
+                        if active > 0 { active -= 1; ctr_leave(ctrs) }
+                    }
+                }
+                http.ReactorEvent.ReadDone { slot, gen, chunk } => {
+                    let si = slot.to_u64()
+                    if si < req_active.len() && req_active[si] && req_gen[si] == gen {
+                        for bi in 0..chunk.data.len() {
+                            let bl = body_len[si]
+                            if bl == 0u8 {
+                                if chunk.data[bi] != 111u8 { body_ok[si] = false }
+                                body_len[si] = 1u8
+                            } else if bl == 1u8 {
+                                if chunk.data[bi] != 107u8 { body_ok[si] = false }
+                                body_len[si] = 2u8
+                            } else {
+                                body_ok[si] = false
+                                body_len[si] = 3u8
+                            }
+                        }
+                        if chunk.done {
+                            let prev = std.mem.replace<Option<http.BodyHandle>>(mut bodies[si], .None)
+                            if move prev is .Some(old) { let _ = core.submit_close(move old, true, ev_now) }
+                            req_active[si] = false
+                            if body_len[si] == 2u8 && body_ok[si] {
+                                local_done += 1
+                                local_ck = checksum_add(local_ck, checksum_tag(req_ids[si], 1u64))
+                                if local_done % lat_stride == 0u64 && local_lats.len() < 4096u64 {
+                                    let dt_us = if ev_now > req_starts[si] { (ev_now - req_starts[si]) / 1000u64 } else { 0u64 }
+                                    local_lats.push(dt_us)
+                                }
+                            } else {
+                                local_fail += 1
+                            }
+                            if active > 0 { active -= 1; ctr_leave(ctrs) }
+                        } else {
+                            let prev = std.mem.replace<Option<http.BodyHandle>>(mut bodies[si], .None)
+                            if move prev is .Some(body) {
+                                match core.submit_read(body, 256, ev_now) {
+                                    .Ok(_) => {
+                                        let r = std.mem.replace<Option<http.BodyHandle>>(mut bodies[si], .Some(move body))
+                                        if move r is .Some(old) { let _ = core.submit_close(move old, true, ev_now) }
+                                    }
+                                    .Err(_) => {
+                                        let _ = core.submit_close(move body, true, ev_now)
+                                        req_active[si] = false
+                                        local_fail += 1
+                                        if active > 0 { active -= 1; ctr_leave(ctrs) }
+                                    }
+                                }
+                            } else {
+                                req_active[si] = false
+                                local_fail += 1
+                                if active > 0 { active -= 1; ctr_leave(ctrs) }
+                            }
+                        }
+                    }
+                }
+                http.ReactorEvent.ReadFailed { slot, gen, err: _ } => {
+                    let si = slot.to_u64()
+                    if si < req_active.len() && req_active[si] && req_gen[si] == gen {
+                        let prev = std.mem.replace<Option<http.BodyHandle>>(mut bodies[si], .None)
+                        if move prev is .Some(old) { let _ = core.submit_close(move old, true, ev_now) }
+                        req_active[si] = false
+                        local_fail += 1
+                        if active > 0 { active -= 1; ctr_leave(ctrs) }
+                    }
+                }
+                http.ReactorEvent.Closed { .. } => ()
+            }
+        }
+        if (active > 0 || started < total_reqs) && !core.has_events() {
+            let wait_ns = if (started < total_reqs && active < conc) || had { 0u64 } else { 1_000_000u64 }
+            if (try core.poll_once(.Some(wait_ns))) is .Err(_) { break }
+        }
+    }
+
+    Vec.drain_with<Option<http.BodyHandle>>(move bodies) { move opt =>
+        if move opt is .Some(h) { let _ = core.submit_close(move h, true, std.sys.Clock.now()) }
+    }
+    if active > 0 { local_fail += active }
+    if started < total_reqs { local_fail += total_reqs - started }
+    ctr_add_done(ctrs, local_done)
+    ctr_add_fail(ctrs, local_fail)
+    ctr_add_checksum(ctrs, local_ck)
+    std.sync.Shared.with_mutex<Vec<u64>, ()>(lats_out, |mut all_l| {
+        for i in 0..local_lats.len() { all_l.push(local_lats[i]) }
+    })
+}
+
+pub fn run_http_client(
+    port: u16,
+    shards_in: u64,
+    mode: HttpMode,
+    target: u64,
+    total_in: u64,
+    rounds_in: u64,
+    driver: str,
+    timeout_ms: u64,
+) -> CounterSnap needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let shards = std.num.clamp<u64>(shards_in, 1, 63)
+    let rounds = std.num.max<u64>(rounds_in, 1)
+    let total = if mode is HttpMode.Reconnect && total_in > target { total_in } else { target }
+    let use_core = driver == "core" && !(mode is HttpMode.Active)
+    let ctrs = counters_new()
+    defer std.sync.Shared.release<ArenaCounters>(move ctrs)
+    let lats = std.sync.Shared.new_mutex<Vec<u64>>([])
+    defer std.sync.Shared.release_mutex<Vec<u64>>(move lats)
+    let cg0 = read_cgroup_cpu_stat()
+    let t0 = std.sys.Clock.now()
+
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for s in 0..shards {
+            let sc = shard_share(target, shards, s)
+            let st = shard_share(total, shards, s)
+            tasks.push_linear(fork {
+                let cs = ctrs.share()
+                defer std.sync.Shared.release<ArenaCounters>(move cs)
+                let ls = lats.share()
+                defer std.sync.Shared.release_mutex<Vec<u64>>(move ls)
+                if use_core {
+                    http_client_core_shard(s, shards, port, sc, st, timeout_ms, cs, ls)
+                } else {
+                    http_client_poll_shard(s, shards, port, mode, sc, st, rounds, timeout_ms, cs, ls)
+                }
+            })
+        }
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t => t.join_ok() }
+    }
+
+    let t1 = std.sys.Clock.now()
+    let wall_ns = if t1 > t0 { t1 - t0 } else { 1u64 }
+    let wall_ms = wall_ns / 1_000_000u64
+    let (p50, p99) = std.sync.Shared.with_mutex<Vec<u64>, (u64, u64)>(lats, |mut v| {
+        v.sort_u64()
+        let sl = v.view_of()
+        (pct_sorted(sl, 50, 100), pct_sorted(sl, 99, 100))
+    })
+    let snap = ctr_snap(ctrs)
+    let cg1 = read_cgroup_cpu_stat()
+    let thr_us = if cg1.2 > cg0.2 { cg1.2 - cg0.2 } else { 0 }
+    let rps = (snap.completed.to_f64() * 1e9 / wall_ns.to_f64()).to_u64()
+    let drv_name = if use_core { "core" } else { "poll" }
+    let bpc_json = if use_core { "null" } else if total > 0 { "${(snap.bytes_rx + snap.bytes_tx) / total}" } else { "0" }
+    println("{\"suite\":\"http\",\"role\":\"client\",\"mode\":\"${http_mode_name(mode)}\",\"driver\":\"$drv_name\",\"target\":$target,\"total\":$total,\"rounds\":$rounds,\"shards\":$shards,\"peak_open\":${snap.peak},\"completed\":${snap.completed},\"failed\":${snap.failed},\"wall_ms\":$wall_ms,\"rps\":$rps,\"p50_us\":$p50,\"p99_us\":$p99,\"bytes_per_conn\":$bpc_json,\"checksum\":${snap.checksum},\"rss_kib\":${read_vm_hwm_kib()},\"cpu_ms\":${read_cpu_ms()},\"cgroup_throttled_us\":$thr_us}")
+    snap
+}

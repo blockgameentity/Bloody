@@ -1,0 +1,369 @@
+/// Tests for `std.sys.TimerHeap` and `std.sys.Poll.wait_timers`: edge cases, ordering of thousands
+/// of timers, heap invariants after seeded churn against a plain model, zero warm allocations,
+/// and timers firing through `Poll.Test` with a stepped clock and through `std.sim`'s virtual-clock
+/// `SimPoll`.
+namespace std.sys;
+
+/// Whether `h` is a well-formed indexed 4-ary heap: every entry fires no earlier than its parent,
+/// every entry's slot points back at it, and no other slot claims a position.
+fn timer_heap_valid(h: std.sys.TimerHeap) -> bool {
+    let n: u64 = h.heap.len()
+    for i in 0..n {
+        let e: TimerEntry = h.heap[i]
+        if e.slot.to_u64() >= h.pos.len() || h.pos[e.slot.to_u64()].to_u64() != i { return false }
+        if i > 0 && timer_before(e, h.heap[(i - 1) / 4]) { return false }
+    }
+    let armed: u64 = 0
+    for s in 0..h.pos.len() {
+        if h.pos[s] < TIMER_FIRED { armed += 1 }
+    }
+    armed == n
+}
+
+/// The next value of a xorshift64 stream: deterministic, no overflow traps.
+fn timer_test_next(x: u64) -> u64 {
+    let a: u64 = x ^ (x << 13)
+    let b: u64 = a ^ (a >> 7)
+    b ^ (b << 17)
+}
+
+/// Pops every timer due by `now`, in firing order.
+fn timer_test_drain(mut h: std.sys.TimerHeap, now: u64) -> Vec<u64> {
+    let order: Vec<u64> = []
+    while h.pop_due(now) is .Some(slot) {
+        order.push(slot)
+    }
+    order
+}
+
+/// The slot a plain scan of `model` says fires first: the earliest deadline, then the lowest slot.
+fn timer_test_first(model: Vec<Option<u64>>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for s in 0..model.len() {
+        if model[s] is .Some(due) {
+            if best is .Some(b) {
+                if model[b] is .Some(low) {
+                    if due < low { best = .Some(s) }
+                }
+            } else {
+                best = .Some(s)
+            }
+        }
+    }
+    best
+}
+
+/// Whether `h` is a valid heap holding exactly `model`'s deadlines, with `model`'s earliest next.
+fn timer_test_agrees(h: std.sys.TimerHeap, model: Vec<Option<u64>>) -> bool {
+    if !timer_heap_valid(h) { return false }
+    let armed: u64 = 0
+    for s in 0..model.len() {
+        if h.due_of(s) != model[s] { return false }
+        if model[s] is .Some(_) { armed += 1 }
+    }
+    let first: Option<u64> = timer_test_first(model)
+    let least: Option<u64> = if first is .Some(s) { model[s] } else { .None }
+    h.len() == armed && h.next() == least
+}
+
+test "an empty timer heap has nothing next, nothing due, and ignores cancels" {
+    let h: std.sys.TimerHeap = std.sys.TimerHeap.new()
+    assert h.next() is .None && h.len() == 0
+    assert h.pop_due(0) is .None && h.pop_due(std.u64.MAX) is .None
+    assert h.due_of(0) is .None && h.due_of(1000000) is .None
+    h.set(7, .None)
+    h.set(4000000000, .None)
+    assert h.len() == 0 && h.pos.len() == 0 && timer_heap_valid(h)
+}
+
+test "one timer is next, not due early, due at its deadline, then gone" {
+    let h: std.sys.TimerHeap = std.sys.TimerHeap.new()
+    h.set(3, .Some(500))
+    assert h.len() == 1 && h.next() == .Some(500)
+    assert h.due_of(3) == .Some(500) && h.due_of(2) is .None
+    assert h.pop_due(499) is .None && h.len() == 1
+    assert h.pop_due(500) == .Some(3)
+    assert h.len() == 0 && h.next() is .None && h.due_of(3) is .None
+    assert timer_heap_valid(h)
+}
+
+test "2048 timers armed in scrambled order fire in (deadline, slot) order" {
+    let h: std.sys.TimerHeap = std.sys.TimerHeap.new()
+    let dues: Vec<u64> = []
+    let x: u64 = 0x9e37_79b9_7f4a_7c15u64
+    for s in 0..2048 {
+        x = timer_test_next(x)
+        let due: u64 = x % 600
+        dues.push(due)
+        h.set(s, .Some(due))
+    }
+    assert h.len() == 2048 && timer_heap_valid(h)
+    let least: u64 = loop (s: u64 = 0, low: u64 = std.u64.MAX) {
+        if s == 2048 { break low }
+        continue(s + 1, if dues[s] < low { dues[s] } else { low })
+    }
+    assert h.next() == .Some(least)
+    let order: Vec<u64> = timer_test_drain(mut h, std.u64.MAX)
+    assert order.len() == 2048 && h.len() == 0
+    for i in 1..order.len() {
+        let a: u64 = order[i - 1]
+        let b: u64 = order[i]
+        assert dues[a] < dues[b] || (dues[a] == dues[b] && a < b)
+    }
+}
+
+test "rescheduling earlier, later, and to the same deadline moves only that slot" {
+    let h: std.sys.TimerHeap = std.sys.TimerHeap.new()
+    for s in 0..20 {
+        h.set(s, .Some(100 + s * 10))
+    }
+    h.set(19, .Some(5))
+    assert h.next() == .Some(5) && timer_heap_valid(h)
+    h.set(19, .Some(5))
+    assert h.len() == 20 && timer_heap_valid(h)
+    h.set(19, .Some(1000))
+    h.set(0, .Some(999))
+    assert h.next() == .Some(110) && timer_heap_valid(h)
+    assert h.due_of(0) == .Some(999) && h.due_of(19) == .Some(1000)
+    let order: Vec<u64> = timer_test_drain(mut h, std.u64.MAX)
+    assert order.len() == 20 && order[0] == 1 && order[17] == 18 && order[18] == 0 && order[19] == 19
+}
+
+test "cancelling the head, a middle entry, a leaf, a stale slot and a missing slot" {
+    let h: std.sys.TimerHeap = std.sys.TimerHeap.new()
+    for s in 0..40 {
+        h.set(s, .Some(1000 + s))
+    }
+    h.set(0, .None)
+    assert h.next() == .Some(1001) && timer_heap_valid(h)
+    h.set(3, .None)
+    h.set(39, .None)
+    assert h.len() == 37 && timer_heap_valid(h)
+    h.set(3, .None)
+    h.set(0, .None)
+    h.set(500, .None)
+    assert h.len() == 37 && h.pos.len() == 40 && timer_heap_valid(h)
+    let order: Vec<u64> = timer_test_drain(mut h, std.u64.MAX)
+    assert order.len() == 37 && order[0] == 1 && order[1] == 2 && order[2] == 4 && order[36] == 38
+    h.set(3, .Some(7))
+    assert h.pop_due(7) == .Some(3)
+}
+
+test "duplicate deadlines fire lowest slot first whatever order they were armed in" {
+    let h: std.sys.TimerHeap = std.sys.TimerHeap.new()
+    let arm: Vec<u64> = [9, 2, 31, 0, 17, 5, 30, 1, 12]
+    for i in 0..arm.len() {
+        h.set(arm[i], .Some(250))
+    }
+    h.set(40, .Some(249))
+    assert timer_heap_valid(h)
+    let order: Vec<u64> = timer_test_drain(mut h, 250)
+    assert order == [40, 0, 1, 2, 5, 9, 12, 17, 30, 31]
+}
+
+test "a 0 deadline is due at once and a u64.MAX deadline only at u64.MAX" {
+    let h: std.sys.TimerHeap = std.sys.TimerHeap.new()
+    h.set(1, .Some(std.u64.MAX))
+    h.set(2, .Some(0))
+    assert h.next() == .Some(0)
+    assert h.pop_due(0) == .Some(2)
+    assert h.pop_due(std.u64.MAX - 1) is .None
+    assert h.next() == .Some(std.u64.MAX)
+    assert h.pop_due(std.u64.MAX) == .Some(1) && h.len() == 0
+}
+
+test "seeded churn keeps the heap valid and pops exactly what a plain model predicts" {
+    let h: std.sys.TimerHeap = std.sys.TimerHeap.new()
+    let model: Vec<Option<u64>> = []
+    let slots: u64 = 300
+    for _ in 0..slots {
+        model.push(.None)
+    }
+    let x: u64 = 0x2545_f491_4f6c_dd1du64
+    for step in 0..6000 {
+        x = timer_test_next(x)
+        let slot: u64 = x % slots
+        let roll: u64 = (x >> 20) % 10
+        if roll < 6 {
+            let due: u64 = if roll == 0 { std.u64.MAX } else { (x >> 32) % 5000 }
+            h.set(slot, .Some(due))
+            model[slot] = .Some(due)
+        } else if roll < 9 {
+            h.set(slot, .None)
+            model[slot] = .None
+        } else {
+            let now: u64 = (x >> 32) % 5000
+            let first: Option<u64> = timer_test_first(model)
+            let want: Option<u64> = if first is .Some(s) && model[s] is .Some(due) && due <= now { .Some(s) } else { .None }
+            assert h.pop_due(now) == want
+            if want is .Some(s) { model[s] = .None }
+        }
+        if step % 97 == 0 { assert timer_test_agrees(h, model) }
+    }
+    assert timer_test_agrees(h, model)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rearm_1000_timers_zero_alloc(mut h: std.sys.TimerHeap) -> u64 {
+    for s in 0..1000 {
+        h.set(s, .Some(s * 7 % 1000))
+    }
+    for s in 0..500 {
+        h.set(s * 2, .Some(5000 - s))
+    }
+    for s in 0..250 {
+        h.set(s * 4 + 1, .None)
+    }
+    let popped: u64 = 0u64
+    while h.pop_due(std.u64.MAX) is .Some(_) { popped += 1u64 }
+    popped
+}
+
+test "re-arming 1000 timers on a warm heap allocates nothing" {
+    let h: std.sys.TimerHeap = std.sys.TimerHeap.new()
+    for s in 0..1000 {
+        h.set(s, .Some(1000 - s))
+    }
+    while h.pop_due(std.u64.MAX) is .Some(_) {}
+    assert rearm_1000_timers_zero_alloc(mut h) == 750u64
+}
+
+test "timer tokens carry their slot and no other token reads as a timer" {
+    assert std.sys.timer_token(0).timer_slot() == .Some(0)
+    assert std.sys.timer_token(123456).timer_slot() == .Some(123456)
+    assert std.sys.timer_token(std.sys.TIMER_SLOTS - 1).timer_slot() == .Some(std.sys.TIMER_SLOTS - 1)
+    assert std.sys.WAKE_TOKEN.timer_slot() is .None
+    assert (std.sys.Token { raw: 5 }).timer_slot() is .None
+    assert (std.sys.Token { raw: std.sys.TIMER_TOKEN_TAG | 0xffff_ffffu64 }).timer_slot() is .None
+    assert std.sys.timer_token(9) != std.sys.Token { raw: 9 }
+}
+
+test "wait_timers bounds a Poll.Test wait by the next deadline and fires due timers after fd events" {
+    provide { std.sys.Poll.Test, std.sys.Clock.Test } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        std.sys.Poll.register(mut p, 11, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let timers: std.sys.TimerHeap = std.sys.TimerHeap.new()
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+
+        // No timers: the caller's timeout passes through untouched.
+        assert std.sys.Poll.wait_timers(mut p, mut timers, mut out, .None)? == 0
+        assert std.sys.test_poll_last_timeout(p) is .None
+
+        timers.set(3, .Some(5_000_000))
+        timers.set(1, .Some(2_000_000))
+        assert std.sys.Poll.wait_timers(mut p, mut timers, mut out, .None)? == 0
+        assert std.sys.test_poll_last_timeout(p) == .Some(2_000_000)
+        assert std.sys.Poll.wait_timers(mut p, mut timers, mut out, .Some(500))? == 0
+        assert std.sys.test_poll_last_timeout(p) == .Some(500)
+
+        // A zero-timeout poll and a descriptor ready before any deadline leave the timers armed.
+        assert std.sys.Poll.wait_timers(mut p, mut timers, mut out, .Some(0))? == 0
+        assert std.sys.test_poll_last_timeout(p) == .Some(0) && timers.len() == 2
+        std.sys.Clock.Test.advance(std.time.nanos(1_999_999))
+        std.sys.test_poll_ready(mut p, 11, std.sys.ReadySet.of(.Readable))?
+        assert std.sys.Poll.wait_timers(mut p, mut timers, mut out, .None)? == 1
+        assert std.sys.test_poll_last_timeout(p) == .Some(1)
+        assert out[0].token.raw == 1 && out[0].readable && timers.len() == 2
+
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        std.sys.test_poll_ready(mut p, 11, std.sys.ReadySet.of(.Readable))?
+        assert std.sys.Poll.wait_timers(mut p, mut timers, mut out, .Some(10_000_000))? == 2
+        assert std.sys.test_poll_last_timeout(p) == .Some(0)
+        assert out[0].token.raw == 1 && out[0].readable
+        assert out[1].token.timer_slot() == .Some(1)
+        assert !out[1].readable && !out[1].writable && !out[1].hangup && !out[1].error
+        assert timers.len() == 1 && timers.next() == .Some(5_000_000)
+        assert timers.take_fired(1) && !timers.take_fired(1) && !timers.take_fired(3)
+
+        std.sys.Clock.Test.advance(std.time.nanos(1_000_000_000))
+        timers.set(7, .Some(5_000_000))
+        assert std.sys.Poll.wait_timers(mut p, mut timers, mut out, .None)? == 2
+        assert out[0].token.timer_slot() == .Some(3)
+        assert out[1].token.timer_slot() == .Some(7)
+        assert timers.len() == 0
+        std.sys.Poll.close(mut p)?
+    }
+}
+
+test "a timer event queued behind a descriptor event that cancels, re-arms or reuses its slot is stale" {
+    provide { std.sys.Poll.Test, std.sys.Clock.Test } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        std.sys.Poll.register(mut p, 11, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let timers: std.sys.TimerHeap = std.sys.TimerHeap.new()
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+        for s in 0..4 {
+            timers.set(s, .Some(100))
+        }
+        std.sys.Clock.Test.advance(std.time.nanos(100))
+        std.sys.test_poll_ready(mut p, 11, std.sys.ReadySet.of(.Readable))?
+        assert std.sys.Poll.wait_timers(mut p, mut timers, mut out, .None)? == 5
+        assert out[0].token.raw == 1 && timers.len() == 0
+        for i in 1..5 {
+            assert out[i].token.timer_slot() == .Some(i - 1)
+            assert timers.due_of(i - 1) is .None
+        }
+        // The descriptor event's handler, dispatched first, touches three of the four slots.
+        timers.set(0, .None)
+        timers.set(1, .Some(500))
+        timers.set(2, .None)
+        timers.set(2, .Some(900))
+        timers.set(2, .None)
+        // Only the untouched slot's queued firing is live, and only once.
+        let live: Vec<u64> = []
+        for i in 1..5 {
+            if out[i].token.timer_slot() is .Some(slot) && timers.take_fired(slot) { live.push(slot) }
+        }
+        assert live == [3] && !timers.take_fired(3)
+        assert timers.len() == 1 && timers.due_of(1) == .Some(500) && timer_heap_valid(timers)
+        // A re-armed slot fires afresh on a later wait.
+        std.sys.Clock.Test.advance(std.time.nanos(400))
+        assert std.sys.Poll.wait_timers(mut p, mut timers, mut out, .None)? == 1
+        assert out[0].token.timer_slot() == .Some(1) && timers.take_fired(1)
+        std.sys.Poll.close(mut p)?
+    }
+}
+
+test "pop_due and set leave no fired mark, so take_fired is false outside wait_timers" {
+    let h: std.sys.TimerHeap = std.sys.TimerHeap.new()
+    assert !h.take_fired(0) && !h.take_fired(std.sys.TIMER_SLOTS - 1)
+    h.set(4, .Some(10))
+    assert !h.take_fired(4)
+    assert h.pop_due(10) == .Some(4) && !h.take_fired(4)
+    assert h.pos.len() == 5 && timer_heap_valid(h)
+}
+
+test "wait_timers under Poll.Live survives a u64.MAX deadline with a descriptor ready" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.Poll.Live, std.sys.Clock.Live } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        let w: std.sys.Waker = p.waker(std.sys.WAKE_TOKEN)?
+        defer w.release()
+        let timers: std.sys.TimerHeap = std.sys.TimerHeap.new()
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        timers.set(0, .Some(std.u64.MAX))
+        w.wake()
+        assert std.sys.Poll.wait_timers(mut p, mut timers, mut out, .None)? == 1
+        assert out[0].token == std.sys.WAKE_TOKEN && timers.len() == 1
+        std.sys.Poll.close(mut p)?
+    }
+}
+
+test "wait_timers under SimPoll sleeps the virtual clock to each exact deadline" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        let timers: std.sys.TimerHeap = std.sys.TimerHeap.new()
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        timers.set(2, .Some(30_000_000))
+        timers.set(0, .Some(7_500_000))
+        timers.set(1, .Some(30_000_000))
+        assert std.sys.Poll.wait_timers(mut p, mut timers, mut out, .None)? == 1
+        assert std.sys.Clock.now() == 7_500_000 && out[0].token.timer_slot() == .Some(0)
+        assert std.sys.Poll.wait_timers(mut p, mut timers, mut out, .Some(1_000_000))? == 0
+        assert std.sys.Clock.now() == 8_500_000
+        assert std.sys.Poll.wait_timers(mut p, mut timers, mut out, .None)? == 2
+        assert std.sys.Clock.now() == 30_000_000
+        assert out[0].token.timer_slot() == .Some(1)
+        assert out[1].token.timer_slot() == .Some(2)
+        std.sys.Poll.close(mut p)?
+    }
+}

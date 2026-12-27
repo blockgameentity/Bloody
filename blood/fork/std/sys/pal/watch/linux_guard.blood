@@ -1,0 +1,932 @@
+/// Linux `epoll` sentinel guard, `/proc/self/fdinfo` scanning, file-id pinning, and handoff helpers.
+namespace std.sys;
+
+priv enum GuardFdInfo {
+    Matched,
+    Mismatch,
+    Unavailable,
+}
+
+priv fn linux_fdinfo_number(line: [u8], field: [u8], radix: u8) -> Option<u64> requires radix >= 2u8 && radix <= 36u8 {
+    let pos: u64 = std.bytes.find(line, 0u64, line.len, field)
+    if pos >= line.len || line.len - pos < field.len { return .None }
+    let at: u64 = pos + field.len
+    while at < line.len && (line[at] == ' ' || line[at] == '\t') { at += 1u64 }
+    let start: u64 = at
+    let val: u64 = try {
+        std.bytes.parse_u64(line, radix, mut at)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None,
+    }
+    if at == start { return .None }
+    if at < line.len && line[at] != ' ' && line[at] != '\t' && line[at] != '\r' { return .None }
+    .Some(val)
+}
+
+priv fn linux_fdinfo_has_entry(info: [u8], fd: i32, tag: u64) -> bool {
+    let want_fd: u64 = fd.to_u32().to_u64()
+    let at: u64 = 0u64
+    while at < info.len {
+        let start: u64 = at
+        let end: u64 = std.bytes.next_line(info, mut at)
+        let line: [u8] = info[start..end]
+        if !std.bytes.starts_with(line, b"tfd:") { continue }
+        let .Some(got_fd) = linux_fdinfo_number(line, b"tfd:", 10u8) else { continue }
+        if got_fd != want_fd { continue }
+        let .Some(got_tag) = linux_fdinfo_number(line, b" data:", 16u8) else { continue }
+        if got_tag == tag { return true }
+    }
+    false
+}
+
+/// Converts Linux userspace `stat.st_dev` (`new_encode_dev`) to kernel `inode->i_sb->s_dev`
+/// (`MKDEV(major, minor) = (major << 20) | minor`) printed as `sdev:%x` in `/proc/self/fdinfo`.
+/// Returns `None` if `st_dev` does not fit in Linux's 32-bit `new_encode_dev` layout.
+priv fn linux_st_dev_to_sdev(st_dev: u64) -> Option<u64> {
+    if (st_dev >> 32) != 0u64 { return .None }
+    let major: u64 = (st_dev & 0x000F_FF00u64) >> 8
+    let minor: u64 = (st_dev & 0x0000_00FFu64) | ((st_dev >> 12) & 0x000F_FF00u64)
+    .Some((major << 20) | minor)
+}
+
+priv fn linux_fdinfo_line_matches_watch(line: [u8], want_wd: u64, want_ino: u64, want_sdev: u64) -> bool {
+    if !std.bytes.starts_with(line, b"inotify ") { return false }
+    let .Some(got_wd) = linux_fdinfo_number(line, b" wd:", 16u8) else { return false }
+    if got_wd != want_wd { return false }
+    let .Some(got_ino) = linux_fdinfo_number(line, b" ino:", 16u8) else { return false }
+    if got_ino != want_ino { return false }
+    let .Some(got_sdev) = linux_fdinfo_number(line, b" sdev:", 16u8) else { return false }
+    got_sdev == want_sdev
+}
+
+priv fn linux_scan_ifd_fdinfo_in(
+    pfd: std.os.BorrowedFd,
+    want_wd: u64,
+    want_ino: u64,
+    want_sdev: u64,
+    cap: u64,
+    max_line: u64,
+) -> std.sys.LinuxWatchLive needs { std.os.Libc, std.mem.Arena }
+    requires cap > max_line && max_line > 0u64
+{
+    let buf: [u8] = std.slice.new<u8>(cap, 0u8)
+    let len: u64 = 0u64
+    loop {
+        let n: u64 = try {
+            pfd.read(mut buf[len..cap])?
+        } catch {
+            std.os.Errno { .. } => return std.sys.LinuxWatchLive.Unavailable,
+        }
+        if n == 0u64 {
+            if len > max_line { return std.sys.LinuxWatchLive.Unavailable }
+            if len > 0u64 {
+                let end: u64 = if buf[len - 1u64] == 13u8 { len - 1u64 } else { len }
+                if linux_fdinfo_line_matches_watch(buf[0u64..end], want_wd, want_ino, want_sdev) {
+                    return std.sys.LinuxWatchLive.Live
+                }
+            }
+            return std.sys.LinuxWatchLive.Missing
+        }
+        if n > cap - len { return std.sys.LinuxWatchLive.Unavailable }
+        len += n
+        let pos: u64 = 0u64
+        while pos < len {
+            let nl: u64 = std.bytes.find_byte(buf, pos, len, 10u8)
+            if nl < len {
+                if nl - pos > max_line { return std.sys.LinuxWatchLive.Unavailable }
+                let end: u64 = if nl > pos && buf[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+                if linux_fdinfo_line_matches_watch(buf[pos..end], want_wd, want_ino, want_sdev) {
+                    return std.sys.LinuxWatchLive.Live
+                }
+                pos = nl + 1u64
+            } else {
+                break
+            }
+        }
+        let rem: u64 = len - pos
+        if rem > max_line { return std.sys.LinuxWatchLive.Unavailable }
+        if pos > 0u64 && rem > 0u64 {
+            let k: u64 = 0u64
+            while k < rem {
+                buf[k] = buf[pos + k]
+                k += 1u64
+            }
+        }
+        len = rem
+    }
+}
+
+priv fn linux_guard_check_fdinfo(guard_ep: i32, fd: i32, tag: u64) -> GuardFdInfo needs { std.os.Libc, std.mem.Arena } {
+    let fpath: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+    linux_fmt_proc_path(b"/proc/self/fdinfo/", guard_ep, mut fpath)
+    let pfd: std.os.Fd = try {
+        std.os.open_bytes(fpath.view_of(), std.os.O_RDONLY, 0u32)?
+    } catch {
+        std.os.Errno { .. } => return GuardFdInfo.Unavailable,
+    }
+    defer std.os.close_quiet(move pfd)
+    // A guard epoll only ever registers at most two targets (~220 bytes); anything past 2 KiB is
+    // an unrelated descriptor.
+    let cap: u64 = 2048u64
+    let buf: [u8] = std.slice.new<u8>(cap, 0u8)
+    let total: u64 = 0u64
+    loop {
+        if total >= cap { return GuardFdInfo.Mismatch }
+        let n: u64 = try {
+            pfd.borrow().read(mut buf[total..cap])?
+        } catch {
+            std.os.Errno { .. } => return GuardFdInfo.Unavailable,
+        }
+        if n == 0u64 { break }
+        if n > cap - total { return GuardFdInfo.Mismatch }
+        total += n
+    }
+    if linux_fdinfo_has_entry(buf[0u64..total], fd, tag) {
+        GuardFdInfo.Matched
+    } else {
+        GuardFdInfo.Mismatch
+    }
+}
+
+/// Opens a private `epoll` sentinel registering `ifd` (under `token`) and `ep` (under
+/// `token ^ 1`) so later ownership checks verify the exact open file descriptions.
+pub fn std.sys.pal_watch_linux_guard_open(ifd: i32, ep: i32) -> std.sys.LinuxWatchGuard needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.target() is .Linux && std.sys.allows_native_watch() {
+        if ifd < 0i32 || ep < 0i32 {
+            fail std.sys.io_of(std.os.EBADF, "epoll_ctl")
+        }
+        let token: u64 = std.rt.temp_nonce(std.os.current_pid().to_i32(), "watch-guard") | 2u64
+        provide { LinuxInotifySys } {
+            let guard_ep: i32 = try {
+                LinuxInotifySys.epoll_create1(std.os.EPOLL_CLOEXEC)?
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, "epoll_create1"),
+            }
+            let ev_ifd: std.os.EpollEntry = linux_make_epoll_entry(0u32, token)
+            try {
+                let _ = LinuxInotifySys.epoll_ctl(guard_ep, std.os.EPOLL_CTL_ADD, ifd, ev_ifd)?;
+                ()
+            } catch {
+                std.os.Errno { code } => {
+                    let _ = try { LinuxInotifySys.close(guard_ep)? } catch { std.os.Errno { .. } => 0i32 }
+                    fail std.sys.io_of(code, "epoll_ctl")
+                },
+            }
+            let ev_ep: std.os.EpollEntry = linux_make_epoll_entry(0u32, token ^ 1u64)
+            try {
+                let _ = LinuxInotifySys.epoll_ctl(guard_ep, std.os.EPOLL_CTL_ADD, ep, ev_ep)?;
+                ()
+            } catch {
+                std.os.Errno { code } => {
+                    let _ = try { LinuxInotifySys.close(guard_ep)? } catch { std.os.Errno { .. } => 0i32 }
+                    fail std.sys.io_of(code, "epoll_ctl")
+                },
+            }
+            std.sys.LinuxWatchGuard { fd: guard_ep, token }
+        }
+    } else {
+        fail std.sys.io_of(std.os.ENOSYS, "epoll_create1")
+    }
+}
+
+/// Whether `fd` still refers to the exact open file description registered in `guard_ep` under
+/// `tag`. Reads `/proc/self/fdinfo/<guard_ep>` first when available so a replaced `guard_ep` is
+/// never mutated, then confirms with `epoll_ctl(EPOLL_CTL_MOD)` against the kernel's
+/// `(struct file *, fd)` entry (which also catches `dup` + `close` + reuse and works without
+/// `/proc`).
+pub fn std.sys.pal_watch_linux_guard_owns(guard_ep: i32, fd: i32, tag: u64) -> bool needs { std.sys.Fs } {
+    if guard_ep < 0i32 || fd < 0i32 || guard_ep == fd || tag == 0u64 { return false }
+    if std.os.target() is .Linux && std.sys.allows_native_watch() {
+        let info: GuardFdInfo = provide { std.os.Libc, std.mem.Arena } {
+            linux_guard_check_fdinfo(guard_ep, fd, tag)
+        }
+        if info is GuardFdInfo.Mismatch { return false }
+        provide { LinuxInotifySys } {
+            let ev: std.os.EpollEntry = linux_make_epoll_entry(0u32, tag)
+            try {
+                let _ = LinuxInotifySys.epoll_ctl(guard_ep, std.os.EPOLL_CTL_MOD, fd, ev)?;
+                true
+            } catch {
+                std.os.Errno { .. } => false,
+            }
+        }
+    } else {
+        false
+    }
+}
+
+/// Whether `code` proves the watched path is absent or replaced by a non-directory or symlink.
+/// Every other errno leaves displacement unproven.
+priv fn linux_errno_is_displaced(code: i32) -> bool {
+    code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.ELOOP
+}
+
+priv fn linux_handoff_err_kind(code: i32) -> std.sys.LinuxWatchHandoffKind {
+    if linux_errno_is_displaced(code) {
+        std.sys.LinuxWatchHandoffKind.Displaced
+    } else {
+        std.sys.LinuxWatchHandoffKind.Ambiguous
+    }
+}
+
+priv fn linux_add_init_err_kind(code: i32) -> std.sys.LinuxWatchAddKind {
+    if linux_errno_is_displaced(code) {
+        std.sys.LinuxWatchAddKind.Displaced
+    } else {
+        std.sys.LinuxWatchAddKind.Failed
+    }
+}
+
+/// Classifies a non-`EEXIST` error during post-`EEXIST` pinning (opening the directory descriptor
+/// or re-probing with `IN_MASK_CREATE`) before any watch-modifying syscall runs.
+priv fn linux_add_pin_err_kind(code: i32) -> std.sys.LinuxWatchAddKind {
+    if linux_errno_is_displaced(code) {
+        std.sys.LinuxWatchAddKind.Displaced
+    } else {
+        std.sys.LinuxWatchAddKind.PinFailed
+    }
+}
+
+/// Classifies an error from a post-`EEXIST` lookup issued without `IN_MASK_CREATE`.
+priv fn linux_add_after_eexist_err_kind(code: i32) -> std.sys.LinuxWatchAddKind {
+    if linux_errno_is_displaced(code) {
+        std.sys.LinuxWatchAddKind.Displaced
+    } else {
+        std.sys.LinuxWatchAddKind.Ambiguous
+    }
+}
+
+priv fn linux_proc_err_unavailable(code: i32) -> bool {
+    code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.EACCES || code == std.os.EPERM
+}
+
+priv fn linux_trimmed_dir_len(path: [u8]) -> u64 {
+    let open_len: u64 = path.len
+    while open_len > 1u64 && path[open_len - 1u64] == 47u8 {
+        open_len -= 1u64
+    }
+    open_len
+}
+
+priv fn linux_cstat_file_id(st: std.sys.CStat) -> Option<(u64, u64)> {
+    let ino: u64 = std.sys.stat_ino(st)
+    if ino == 0u64 { return .None }
+    .Some((std.sys.stat_dev(st), ino))
+}
+
+priv fn linux_fstat_errno(raw_fd: i32) -> Result<std.sys.CStat, i32> needs { std.os.Libc } {
+    if raw_fd < 0i32 { return Result.Err(std.os.EBADF) }
+    if std.os.target() is .Linux {
+        loop {
+            let st: std.sys.CStat = std.sys.zero_stat()
+            let res: Result<std.sys.CStat, i32> = try {
+                let _ = std.os.Libc.fstat(raw_fd, mut st)?;
+                Result.Ok(st)
+            } catch {
+                std.os.Errno { code } => Result.Err(code),
+            }
+            match res {
+                .Ok(s) => return Result.Ok(s),
+                .Err(code) => {
+                    if code != std.os.EINTR { return Result.Err(code) }
+                },
+            }
+        }
+    } else {
+        Result.Err(std.os.ENOSYS)
+    }
+}
+
+priv fn linux_fstat_file_id(raw_fd: i32) -> Option<(u64, u64)> needs { std.os.Libc } {
+    match linux_fstat_errno(raw_fd) {
+        .Ok(st) => linux_cstat_file_id(st),
+        .Err(_) => .None,
+    }
+}
+
+priv fn linux_cstat_matches_dir_id(st: std.sys.CStat, expected: std.sys.FileId) -> bool {
+    if expected.high != 0u64 || expected.low == 0u64 { return false }
+    if (std.sys.stat_mode(st) & PAL_POSIX_S_IFMT) != PAL_POSIX_S_IFDIR { return false }
+    match linux_cstat_file_id(st) {
+        .Some((dev, ino)) => dev == expected.dev && ino == expected.low,
+        .None => false,
+    }
+}
+
+priv fn linux_path_file_id(path: [u8], follow_dir: bool) -> Option<(u64, u64)> needs { std.os.Libc } {
+    try {
+        let st: std.sys.CStat = if follow_dir {
+            std.os.stat_bytes(path)?
+        } else {
+            std.os.lstat_bytes(path)?
+        }
+        linux_cstat_file_id(st)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+priv enum ProcFdWatch {
+    Done { res: std.sys.LinuxWatchAdd },
+    ProcUnavailable,
+}
+
+priv fn linux_add_watch_proc_fd_err(code: i32) -> ProcFdWatch {
+    if linux_proc_err_unavailable(code) {
+        ProcFdWatch.ProcUnavailable
+    } else {
+        ProcFdWatch.Done { res: std.sys.LinuxWatchAdd { wd: -1i32, kind: std.sys.LinuxWatchAddKind.PinFailed } }
+    }
+}
+
+priv fn linux_add_watch_if_id_finish(proc_res: ProcFdWatch) -> std.sys.LinuxWatchAdd {
+    match proc_res {
+        ProcFdWatch.Done { res } => res,
+        ProcFdWatch.ProcUnavailable => std.sys.LinuxWatchAdd { wd: -1i32, kind: std.sys.LinuxWatchAddKind.PinFailed },
+    }
+}
+
+priv fn linux_add_watch_proc_fd_in(
+    ifd: i32,
+    raw_fd: i32,
+    mask: u32,
+    mut proc_buf: std.bytes.Bytes,
+) -> ProcFdWatch needs { std.mem.Arena, std.sys.Fs } {
+    let failed: std.sys.LinuxWatchAdd = std.sys.LinuxWatchAdd { wd: -1i32, kind: std.sys.LinuxWatchAddKind.Failed }
+    if ifd < 0i32 || raw_fd < 0i32 { return ProcFdWatch.Done { res: failed } }
+    if std.os.target() is .Linux {
+        let base_mask: u32 = mask & (PAL_LINUX_IN_MASK_CREATE ^ 0xFFFF_FFFFu32)
+        let pinned_mask: u32 = base_mask & (PAL_LINUX_IN_DONT_FOLLOW ^ 0xFFFF_FFFFu32)
+        linux_fmt_proc_fd(raw_fd, mut proc_buf)
+        let proc_cpath: std.ffi.CStr = try {
+            std.ffi.CStr.from_bytes(proc_buf.view_of())?
+        } catch {
+            std.Malformed { .. } => return ProcFdWatch.Done { res: failed },
+        }
+        provide { LinuxInotifySys } {
+            let second: Result<i32, i32> = try {
+                Result.Ok(LinuxInotifySys.add_watch(ifd, proc_cpath, pinned_mask | PAL_LINUX_IN_MASK_CREATE)?)
+            } catch {
+                std.os.Errno { code } => Result.Err(code),
+            }
+            match second {
+                .Ok(wd) => {
+                    if wd >= 0i32 {
+                        ProcFdWatch.Done { res: std.sys.LinuxWatchAdd { wd, kind: std.sys.LinuxWatchAddKind.Created } }
+                    } else {
+                        ProcFdWatch.Done { res: failed }
+                    }
+                },
+                .Err(code) => {
+                    if code != std.os.EEXIST {
+                        linux_add_watch_proc_fd_err(code)
+                    } else {
+                        let wd: i32 = try {
+                            LinuxInotifySys.add_watch(ifd, proc_cpath, pinned_mask)?
+                        } catch {
+                            std.os.Errno { .. } => -1i32,
+                        }
+                        if wd >= 0i32 {
+                            ProcFdWatch.Done { res: std.sys.LinuxWatchAdd { wd, kind: std.sys.LinuxWatchAddKind.Existing } }
+                        } else {
+                            ProcFdWatch.Done { res: std.sys.LinuxWatchAdd { wd: -1i32, kind: std.sys.LinuxWatchAddKind.Ambiguous } }
+                        }
+                    }
+                },
+            }
+        }
+    } else {
+        ProcFdWatch.Done { res: failed }
+    }
+}
+
+priv fn linux_add_watch_proc_fd(
+    ifd: i32,
+    raw_fd: i32,
+    mask: u32,
+    mut proc_buf: std.bytes.Bytes,
+) -> std.sys.LinuxWatchAdd needs { std.mem.Arena, std.sys.Fs } {
+    match linux_add_watch_proc_fd_in(ifd, raw_fd, mask, mut proc_buf) {
+        ProcFdWatch.Done { res } => res,
+        ProcFdWatch.ProcUnavailable => std.sys.LinuxWatchAdd { wd: -1i32, kind: std.sys.LinuxWatchAddKind.Ambiguous },
+    }
+}
+
+priv fn linux_add_watch_unpinned_fallback(
+    ifd: i32,
+    trimmed: [u8],
+    raw_fd: i32,
+    mask: u32,
+) -> std.sys.LinuxWatchAdd needs { std.mem.Arena, std.os.Libc, std.sys.Fs } {
+    let failed: std.sys.LinuxWatchAdd = std.sys.LinuxWatchAdd { wd: -1i32, kind: std.sys.LinuxWatchAddKind.Failed }
+    let pin_failed: std.sys.LinuxWatchAdd = std.sys.LinuxWatchAdd { wd: -1i32, kind: std.sys.LinuxWatchAddKind.PinFailed }
+    let ambiguous: std.sys.LinuxWatchAdd = std.sys.LinuxWatchAdd { wd: -1i32, kind: std.sys.LinuxWatchAddKind.Ambiguous }
+    if std.os.target() is .Linux {
+        let follow_dir: bool = (mask & PAL_LINUX_IN_DONT_FOLLOW) == 0u32
+        let base_mask: u32 = mask & (PAL_LINUX_IN_MASK_CREATE ^ 0xFFFF_FFFFu32)
+        let .Some((dev_before, ino_before)) = linux_fstat_file_id(raw_fd) else { return pin_failed }
+        let cpath: std.ffi.CStr = try {
+            std.ffi.CStr.from_bytes(trimmed)?
+        } catch {
+            std.Malformed { .. } => return failed,
+        }
+        let wd: i32 = -1i32
+        provide { LinuxInotifySys } {
+            let recheck: Result<i32, i32> = try {
+                Result.Ok(LinuxInotifySys.add_watch(ifd, cpath, base_mask | PAL_LINUX_IN_MASK_CREATE)?)
+            } catch {
+                std.os.Errno { code } => Result.Err(code),
+            }
+            match recheck {
+                .Ok(new_wd) => {
+                    if new_wd >= 0i32 {
+                        return std.sys.LinuxWatchAdd { wd: new_wd, kind: std.sys.LinuxWatchAddKind.Created }
+                    }
+                    return failed
+                },
+                .Err(code) => {
+                    if code != std.os.EEXIST {
+                        return std.sys.LinuxWatchAdd { wd: -1i32, kind: linux_add_pin_err_kind(code) }
+                    }
+                },
+            }
+            let lookup: Result<i32, i32> = try {
+                Result.Ok(LinuxInotifySys.add_watch(ifd, cpath, base_mask)?)
+            } catch {
+                std.os.Errno { code } => Result.Err(code),
+            }
+            match lookup {
+                .Ok(found_wd) => { wd = found_wd },
+                .Err(code) => {
+                    return std.sys.LinuxWatchAdd { wd: -1i32, kind: linux_add_after_eexist_err_kind(code) }
+                },
+            }
+        }
+        if wd < 0i32 { return failed }
+        let .Some((dev_after, ino_after)) = linux_path_file_id(trimmed, follow_dir) else { return ambiguous }
+        if dev_after == dev_before && ino_after == ino_before {
+            std.sys.LinuxWatchAdd { wd, kind: std.sys.LinuxWatchAddKind.ExistingUnpinned }
+        } else {
+            ambiguous
+        }
+    } else {
+        failed
+    }
+}
+
+priv fn linux_add_watch_checked_in(
+    ifd: i32,
+    path: [u8],
+    mask: u32,
+    allow_proc: bool,
+    mut proc_buf: std.bytes.Bytes,
+) -> std.sys.LinuxWatchAdd needs { std.mem.Arena, std.sys.Fs } {
+    let failed: std.sys.LinuxWatchAdd = std.sys.LinuxWatchAdd { wd: -1i32, kind: std.sys.LinuxWatchAddKind.Failed }
+    if std.os.target() is .Linux {
+        let cpath: std.ffi.CStr = try {
+            std.ffi.CStr.from_bytes(path)?
+        } catch {
+            std.Malformed { .. } => return failed,
+        }
+        let first: Result<i32, i32> = provide { LinuxInotifySys } {
+            try {
+                Result.Ok(LinuxInotifySys.add_watch(ifd, cpath, mask | PAL_LINUX_IN_MASK_CREATE)?)
+            } catch {
+                std.os.Errno { code } => Result.Err(code),
+            }
+        }
+        match first {
+            .Ok(wd) => {
+                if wd >= 0i32 {
+                    return std.sys.LinuxWatchAdd { wd, kind: std.sys.LinuxWatchAddKind.Created }
+                }
+                return failed
+            },
+            .Err(code) => {
+                if code != std.os.EEXIST {
+                    return std.sys.LinuxWatchAdd { wd: -1i32, kind: linux_add_init_err_kind(code) }
+                }
+            },
+        }
+        // Only reached when `IN_MASK_CREATE` reported `EEXIST`. Pin the directory inode via an
+        // open descriptor (trimming trailing `/` when `len > 1` so `O_NOFOLLOW` does not follow a
+        // symlinked leaf) so `evict_inode` cannot retire the watch between probe and lookup.
+        let open_len: u64 = linux_trimmed_dir_len(path)
+        let follow_dir: bool = (mask & PAL_LINUX_IN_DONT_FOLLOW) == 0u32
+        provide { std.os.Libc } {
+            let dfd: std.os.DirFd = try {
+                if follow_dir {
+                    std.os.DirFd.open_dir_bytes(path[0u64..open_len])?
+                } else {
+                    std.os.DirFd.open_dir_nofollow_bytes(path[0u64..open_len])?
+                }
+            } catch {
+                std.os.Errno { code } => {
+                    return std.sys.LinuxWatchAdd { wd: -1i32, kind: linux_add_pin_err_kind(code) }
+                },
+            }
+            defer std.os.DirFd.close_quiet(move dfd)
+            let raw_fd: i32 = dfd.raw_fd()
+            if raw_fd < 0i32 { return failed }
+            if allow_proc {
+                match linux_add_watch_proc_fd_in(ifd, raw_fd, mask, mut proc_buf) {
+                    ProcFdWatch.Done { res } => return res,
+                    ProcFdWatch.ProcUnavailable => (),
+                }
+            }
+            linux_add_watch_unpinned_fallback(ifd, path[0u64..open_len], raw_fd, mask)
+        }
+    } else {
+        failed
+    }
+}
+
+priv fn linux_handoff_watch_in(
+    old_ifd: i32,
+    new_ifd: i32,
+    path: [u8],
+    mask: u32,
+    expected_wd: i32,
+    mut proc_buf: std.bytes.Bytes,
+) -> std.sys.LinuxWatchHandoff needs { std.mem.Arena, std.sys.Fs } {
+    let displaced: std.sys.LinuxWatchHandoff = std.sys.LinuxWatchHandoff {
+        wd: -1i32,
+        pin_fd: -1i32,
+        kind: std.sys.LinuxWatchHandoffKind.Displaced,
+    }
+    let ambiguous: std.sys.LinuxWatchHandoff = std.sys.LinuxWatchHandoff {
+        wd: -1i32,
+        pin_fd: -1i32,
+        kind: std.sys.LinuxWatchHandoffKind.Ambiguous,
+    }
+    if old_ifd < 0i32 || new_ifd < 0i32 || expected_wd < 0i32 { return ambiguous }
+    if std.os.target() is .Linux {
+        let cpath: std.ffi.CStr = try {
+            std.ffi.CStr.from_bytes(path)?
+        } catch {
+            std.Malformed { .. } => return displaced,
+        }
+        let first: Result<i32, i32> = provide { LinuxInotifySys } {
+            try {
+                Result.Ok(LinuxInotifySys.add_watch(old_ifd, cpath, mask | PAL_LINUX_IN_MASK_CREATE)?)
+            } catch {
+                std.os.Errno { code } => Result.Err(code),
+            }
+        }
+        match first {
+            .Ok(wd) => {
+                if wd >= 0i32 { std.sys.pal_watch_linux_rm_watch(old_ifd, wd) }
+                return displaced
+            },
+            .Err(code) => {
+                if code != std.os.EEXIST {
+                    return std.sys.LinuxWatchHandoff {
+                        wd: -1i32,
+                        pin_fd: -1i32,
+                        kind: linux_handoff_err_kind(code),
+                    }
+                }
+            },
+        }
+        let open_len: u64 = linux_trimmed_dir_len(path)
+        let follow_dir: bool = (mask & PAL_LINUX_IN_DONT_FOLLOW) == 0u32
+        let open_res: Result<i32, i32> = provide { std.os.Libc } {
+            try {
+                let dfd: std.os.DirFd = if follow_dir {
+                    std.os.DirFd.open_dir_bytes(path[0u64..open_len])?
+                } else {
+                    std.os.DirFd.open_dir_nofollow_bytes(path[0u64..open_len])?
+                }
+                Result.Ok(std.os.DirFd.into_raw(move dfd))
+            } catch {
+                std.os.Errno { code } => Result.Err(code),
+            }
+        }
+        let raw_fd: i32 = match open_res {
+            .Ok(fd) => fd,
+            .Err(code) => {
+                return std.sys.LinuxWatchHandoff {
+                    wd: -1i32,
+                    pin_fd: -1i32,
+                    kind: linux_handoff_err_kind(code),
+                }
+            },
+        }
+        if raw_fd < 0i32 { return ambiguous }
+        let old_res: std.sys.LinuxWatchAdd = linux_add_watch_proc_fd(old_ifd, raw_fd, mask, mut proc_buf)
+        match old_res.kind {
+            std.sys.LinuxWatchAddKind.Existing => {
+                if old_res.wd != expected_wd {
+                    std.sys.pal_watch_linux_close(raw_fd, -1i32)
+                    return displaced
+                }
+            },
+            std.sys.LinuxWatchAddKind.Created => {
+                if old_res.wd >= 0i32 { std.sys.pal_watch_linux_rm_watch(old_ifd, old_res.wd) }
+                std.sys.pal_watch_linux_close(raw_fd, -1i32)
+                return displaced
+            },
+            std.sys.LinuxWatchAddKind.ExistingUnpinned | std.sys.LinuxWatchAddKind.Ambiguous | std.sys.LinuxWatchAddKind.PinFailed | std.sys.LinuxWatchAddKind.Displaced | std.sys.LinuxWatchAddKind.Failed => {
+                std.sys.pal_watch_linux_close(raw_fd, -1i32)
+                return ambiguous
+            },
+        }
+        let new_res: std.sys.LinuxWatchAdd = linux_add_watch_proc_fd(new_ifd, raw_fd, mask, mut proc_buf)
+        match new_res.kind {
+            std.sys.LinuxWatchAddKind.Created | std.sys.LinuxWatchAddKind.Existing => {
+                std.sys.pal_watch_linux_close(raw_fd, -1i32)
+                if new_res.wd >= 0i32 {
+                    std.sys.LinuxWatchHandoff {
+                        wd: new_res.wd,
+                        pin_fd: -1i32,
+                        kind: std.sys.LinuxWatchHandoffKind.Transferred,
+                    }
+                } else {
+                    ambiguous
+                }
+            },
+            std.sys.LinuxWatchAddKind.ExistingUnpinned | std.sys.LinuxWatchAddKind.Ambiguous | std.sys.LinuxWatchAddKind.PinFailed | std.sys.LinuxWatchAddKind.Displaced | std.sys.LinuxWatchAddKind.Failed => {
+                std.sys.LinuxWatchHandoff {
+                    wd: -1i32,
+                    pin_fd: raw_fd,
+                    kind: std.sys.LinuxWatchHandoffKind.Pinned,
+                }
+            },
+        }
+    } else {
+        ambiguous
+    }
+}
+
+/// Verifies on a pinned directory descriptor that `old_ifd` still watches `path`'s inode under
+/// `expected_wd` and installs (or looks up) the matching watch on `new_ifd` while holding that
+/// same descriptor open so a concurrent rename cannot bind a replacement directory.
+pub fn std.sys.pal_watch_linux_handoff_watch(
+    old_ifd: i32,
+    new_ifd: i32,
+    path: [u8],
+    mask: u32,
+    expected_wd: i32,
+) -> std.sys.LinuxWatchHandoff needs { std.sys.Fs } {
+    if std.os.target() is .Linux && std.sys.allows_native_watch() {
+        let proc_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        provide { std.mem.Arena } {
+            linux_handoff_watch_in(old_ifd, new_ifd, path, mask, expected_wd, mut proc_buf)
+        }
+    } else {
+        std.sys.LinuxWatchHandoff {
+            wd: -1i32,
+            pin_fd: -1i32,
+            kind: std.sys.LinuxWatchHandoffKind.Ambiguous,
+        }
+    }
+}
+
+/// Adds or looks up one Linux `inotify` directory watch on an already-open directory descriptor
+/// `dir_fd` via `/proc/self/fd/<dir_fd>`.
+pub fn std.sys.pal_watch_linux_add_watch_fd(
+    ifd: i32,
+    dir_fd: i32,
+    mask: u32,
+) -> std.sys.LinuxWatchAdd needs { std.sys.Fs } {
+    if std.os.target() is .Linux && std.sys.allows_native_watch() {
+        let proc_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        provide { std.mem.Arena } {
+            linux_add_watch_proc_fd(ifd, dir_fd, mask, mut proc_buf)
+        }
+    } else {
+        std.sys.LinuxWatchAdd { wd: -1i32, kind: std.sys.LinuxWatchAddKind.Failed }
+    }
+}
+
+/// Opens `path` with `O_PATH | O_DIRECTORY | O_CLOEXEC` (plus `O_NOFOLLOW` when `follow` is
+/// `false`) and verifies via `fstat` that it is a live (`st_nlink > 0`) directory matching
+/// `expected`. On Linux, `O_PATH` succeeds on `chmod 000` directories when ancestors are
+/// searchable, keeping the kernel `struct inode` alive so `(st_dev, st_ino)` cannot be recycled
+/// while a root watch is unbound.
+pub fn std.sys.pal_watch_linux_pin_if_id(
+    path: [u8],
+    expected: std.sys.FileId,
+    follow: bool,
+) -> std.sys.LinuxPinResult needs { std.sys.Fs } {
+    if std.os.target() is .Linux && std.sys.allows_native_watch() {
+        if expected.high != 0u64 || expected.low == 0u64 {
+            return std.sys.LinuxPinResult.Unavailable
+        }
+        let open_len: u64 = linux_trimmed_dir_len(path)
+        let flags: i32 = if follow {
+            PAL_LINUX_O_PATH | std.os.o_directory()
+        } else {
+            PAL_LINUX_O_PATH | std.os.o_directory() | std.os.o_nofollow()
+        }
+        provide { std.os.Libc } {
+            let fd: std.os.Fd = try {
+                std.os.open_bytes(path[0u64..open_len], flags, 0u32)?
+            } catch {
+                std.os.Errno { code } => {
+                    if linux_errno_is_displaced(code) {
+                        return std.sys.LinuxPinResult.Displaced
+                    }
+                    return std.sys.LinuxPinResult.Unavailable
+                },
+            }
+            let stat_res: Result<std.sys.CStat, i32> = try {
+                Result.Ok(fd.fstat()?)
+            } catch {
+                std.os.Errno { code } => Result.Err(code),
+            }
+            match stat_res {
+                .Ok(st) => {
+                    if !linux_cstat_matches_dir_id(st, expected) || std.sys.stat_nlink(st) == 0u64 {
+                        std.os.close_quiet(move fd)
+                        std.sys.LinuxPinResult.Displaced
+                    } else {
+                        let raw: i32 = std.os.into_raw(move fd)
+                        if raw < 0i32 {
+                            std.sys.LinuxPinResult.Unavailable
+                        } else {
+                            std.sys.LinuxPinResult.Pinned { fd: raw }
+                        }
+                    }
+                },
+                .Err(_) => {
+                    std.os.close_quiet(move fd)
+                    std.sys.LinuxPinResult.Unavailable
+                },
+            }
+        }
+    } else {
+        std.sys.LinuxPinResult.Unavailable
+    }
+}
+
+/// Whether `pin_fd` still refers to a live (`st_nlink > 0`) directory matching `expected`.
+/// Retries `EINTR` on `fstat`; returns `false` on any other `fstat` error (including `ESTALE`
+/// or `EIO`), non-directory, identity mismatch, or `st_nlink == 0`.
+pub fn std.sys.pal_watch_linux_pin_is_live(pin_fd: i32, expected: std.sys.FileId) -> bool needs { std.sys.Fs } {
+    if pin_fd < 0i32 { return false }
+    if std.os.target() is .Linux && std.sys.allows_native_watch() {
+        provide { std.os.Libc } {
+            match linux_fstat_errno(pin_fd) {
+                .Ok(st) => linux_cstat_matches_dir_id(st, expected) && std.sys.stat_nlink(st) > 0u64,
+                .Err(_) => false,
+            }
+        }
+    } else {
+        false
+    }
+}
+
+/// Unconditionally closes an exclusively owned directory pin descriptor `pin_fd` (no-op when
+/// negative), matching owned `pin_fds` cleanup so `fstat` failures such as `ESTALE` or `EIO`
+/// can never leak the descriptor. Callers must clear their stored slot so `pin_fd` is never
+/// closed twice. On Linux `close(2)` releases the descriptor even on `EINTR`, and
+/// [[std.sys.pal_watch_linux_close]] invokes `close` once without retrying.
+pub fn std.sys.pal_watch_linux_pin_close(pin_fd: i32) needs { std.sys.Fs } {
+    if pin_fd < 0i32 { return }
+    std.sys.pal_watch_linux_close(pin_fd, -1i32)
+}
+
+/// Checks read-only via `/proc/self/fdinfo/<ifd>` whether `ifd` still holds watch descriptor
+/// `wd` for `pin_fd`'s directory inode (`(s_dev, st_ino)`), streaming in a fixed 8 KiB buffer
+/// without truncating large watch tables. Stats `pin_fd` before opening `fdinfo` so a caller
+/// holding `pin_fd` open proves `wd`'s original inode remained live past `pin_fd`'s open.
+/// Filesystems whose `stat.st_dev` differs from `inode->i_sb->s_dev` (such as separate btrfs
+/// subvolumes) fail closed with `Missing` rather than matching by `st_ino` alone.
+pub fn std.sys.pal_watch_linux_ifd_has_watch(
+    ifd: i32,
+    wd: i32,
+    pin_fd: i32,
+    allow_proc: bool,
+) -> std.sys.LinuxWatchLive needs { std.sys.Fs } {
+    if ifd < 0i32 || wd < 0i32 || pin_fd < 0i32 || !allow_proc {
+        return std.sys.LinuxWatchLive.Unavailable
+    }
+    if std.os.target() is .Linux && std.sys.allows_native_watch() {
+        provide { std.os.Libc, std.mem.Arena } {
+            let st: std.sys.CStat = match linux_fstat_errno(pin_fd) {
+                .Ok(s) => s,
+                .Err(_) => return std.sys.LinuxWatchLive.Unavailable,
+            }
+            if (std.sys.stat_mode(st) & PAL_POSIX_S_IFMT) != PAL_POSIX_S_IFDIR {
+                return std.sys.LinuxWatchLive.Unavailable
+            }
+            let .Some((st_dev, st_ino)) = linux_cstat_file_id(st) else {
+                return std.sys.LinuxWatchLive.Unavailable
+            }
+            let .Some(want_sdev) = linux_st_dev_to_sdev(st_dev) else {
+                return std.sys.LinuxWatchLive.Unavailable
+            }
+            let fpath: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+            linux_fmt_proc_path(b"/proc/self/fdinfo/", ifd, mut fpath)
+            let pfd: std.os.Fd = try {
+                std.os.open_bytes(fpath.view_of(), std.os.O_RDONLY, 0u32)?
+            } catch {
+                std.os.Errno { .. } => return std.sys.LinuxWatchLive.Unavailable,
+            }
+            defer std.os.close_quiet(move pfd)
+            linux_scan_ifd_fdinfo_in(pfd.borrow(), wd.to_u32().to_u64(), st_ino, want_sdev, 8192u64, 4096u64)
+        }
+    } else {
+        std.sys.LinuxWatchLive.Unavailable
+    }
+}
+
+/// Opens `path` as a directory descriptor, confirms its `fstat` identity matches `expected`, and
+/// installs or looks up a Linux `inotify` watch on that pinned inode via `/proc/self/fd/<fd>`.
+/// Returns `Displaced` on `ENOENT`/`ENOTDIR`/`ELOOP` or an identity mismatch, `Failed` on other
+/// `open` errors, and `PinFailed` without calling pathname-based `inotify_add_watch` when
+/// `allow_proc` is `false` or `/proc/self/fd` is unavailable (preventing an `A -> B -> A` ancestor
+/// swap from binding a different inode under `expected`'s identity).
+pub fn std.sys.pal_watch_linux_add_watch_if_id(
+    ifd: i32,
+    path: [u8],
+    mask: u32,
+    expected: std.sys.FileId,
+    allow_proc: bool,
+) -> std.sys.LinuxWatchAdd needs { std.sys.Fs } {
+    let failed: std.sys.LinuxWatchAdd = std.sys.LinuxWatchAdd { wd: -1i32, kind: std.sys.LinuxWatchAddKind.Failed }
+    if std.os.target() is .Linux && std.sys.allows_native_watch() {
+        if ifd < 0i32 || expected.high != 0u64 || expected.low == 0u64 { return failed }
+        let open_len: u64 = linux_trimmed_dir_len(path)
+        let follow_dir: bool = (mask & PAL_LINUX_IN_DONT_FOLLOW) == 0u32
+        provide { std.mem.Arena, std.os.Libc } {
+            let dfd: std.os.DirFd = try {
+                if follow_dir {
+                    std.os.DirFd.open_dir_bytes(path[0u64..open_len])?
+                } else {
+                    std.os.DirFd.open_dir_nofollow_bytes(path[0u64..open_len])?
+                }
+            } catch {
+                std.os.Errno { code } => {
+                    return std.sys.LinuxWatchAdd { wd: -1i32, kind: linux_add_init_err_kind(code) }
+                },
+            }
+            defer std.os.DirFd.close_quiet(move dfd)
+            let raw_fd: i32 = dfd.raw_fd()
+            if raw_fd < 0i32 { return failed }
+            let .Some((dev, ino)) = linux_fstat_file_id(raw_fd) else { return failed }
+            if dev != expected.dev || ino != expected.low {
+                return std.sys.LinuxWatchAdd { wd: -1i32, kind: std.sys.LinuxWatchAddKind.Displaced }
+            }
+            if allow_proc {
+                let proc_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                linux_add_watch_if_id_finish(linux_add_watch_proc_fd_in(ifd, raw_fd, mask, mut proc_buf))
+            } else {
+                linux_add_watch_if_id_finish(ProcFdWatch.ProcUnavailable)
+            }
+        }
+    } else {
+        failed
+    }
+}
+
+/// Adds or looks up one Linux `inotify` directory watch for raw OS `path` bytes, distinguishing a
+/// newly created watch (`Created`) from a verified existing watch on the same pinned inode
+/// (`Existing`), a pre-mutation post-`EEXIST` pin failure (`PinFailed`), an unverifiable
+/// post-lookup probe (`Ambiguous`), proven displacement (`Displaced`), or another failure
+/// (`Failed`). Requires Linux 4.18+ for `IN_MASK_CREATE`.
+pub fn std.sys.pal_watch_linux_add_watch_checked(ifd: i32, path: [u8], mask: u32) -> std.sys.LinuxWatchAdd needs { std.sys.Fs } {
+    if std.os.target() is .Linux && std.sys.allows_native_watch() {
+        let proc_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        provide { std.mem.Arena } {
+            linux_add_watch_checked_in(ifd, path, mask, true, mut proc_buf)
+        }
+    } else {
+        std.sys.LinuxWatchAdd { wd: -1i32, kind: std.sys.LinuxWatchAddKind.Failed }
+    }
+}
+
+/// Like [[std.sys.pal_watch_linux_add_watch_checked]], bypassing `/proc/self/fd` to exercise the
+/// pinned-descriptor `(st_dev, st_ino)` fallback directly.
+pub fn std.sys.pal_watch_linux_add_watch_checked_unproc(ifd: i32, path: [u8], mask: u32) -> std.sys.LinuxWatchAdd needs { std.sys.Fs } {
+    if std.os.target() is .Linux && std.sys.allows_native_watch() {
+        let proc_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        provide { std.mem.Arena } {
+            linux_add_watch_checked_in(ifd, path, mask, false, mut proc_buf)
+        }
+    } else {
+        std.sys.LinuxWatchAdd { wd: -1i32, kind: std.sys.LinuxWatchAddKind.Failed }
+    }
+}
+
+/// Batch variant of [[std.sys.pal_watch_linux_add_watch_checked]] inside a single `Arena` frame.
+/// Runs `IN_MASK_CREATE` and any `EEXIST` pinned-fd verification strictly in index order per entry
+/// so causal ordering of `Created` and `Existing` outcomes is preserved.
+pub fn std.sys.pal_watch_linux_add_watch_batch_checked(
+    ifd: i32,
+    paths: Vec<std.bytes.Bytes>,
+    mask: u32,
+    mut out: Vec<std.sys.LinuxWatchAdd>,
+) needs { std.sys.Fs } {
+    out.clear()
+    if std.os.target() is .Linux && std.sys.allows_native_watch() {
+        let proc_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        provide { std.mem.Arena } {
+            for i in 0u64..paths.len() {
+                out.push(linux_add_watch_checked_in(ifd, paths[i].view_of(), mask, true, mut proc_buf))
+            }
+        }
+    }
+}

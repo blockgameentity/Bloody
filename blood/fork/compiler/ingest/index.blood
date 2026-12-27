@@ -1,0 +1,1189 @@
+/// `NameIndex` / `IndexDiff`: O(|delta|) incremental
+/// indexing without per-file map clones, structured `BindKey` + `Impl` identity, and
+/// own-file-first unique sibling private lookup.
+namespace blood.ingest;
+
+priv fn ix_generic_index(generics: Vec<blood.SurfaceGeneric>, name: str) -> Option<u64> {
+    for i in 0..generics.len() {
+        if generics[i].name == name { break Option<u64>.Some(i) }
+    } else {
+        Option<u64>.None
+    }
+}
+
+/// Whether `name` is a builtin type that names the same type in every namespace.
+priv fn ix_builtin_name(name: str) -> bool {
+    blood.type_scalar(name) is Option.Some || name == "str" || name == "bool"
+}
+
+/// Per-node share of `blood.codec.MAX_SCOPE_WORK` for one `ImplTypeKey` tree (at most 1,024 nodes
+/// and 64 KiB of normalized path bytes plus generic-lookup steps per `trait_key` or `head_key`).
+priv const IMPL_KEY_NODE_COST: u64 = 64
+
+priv fn ix_charge(mut budget: u64, cost: u64) -> bool {
+    if cost > budget { budget = 0; return false }
+    budget -= cost
+    true
+}
+
+/// Charge `count` child `ImplTypeKey` slots before allocating or iterating, without overflowing.
+priv fn ix_charge_nodes(mut budget: u64, count: u64) -> bool {
+    if count > budget / IMPL_KEY_NODE_COST { budget = 0; return false }
+    budget -= count * IMPL_KEY_NODE_COST
+    true
+}
+
+/// Charge normalized `ns.len + leaf.len` before `ing_split_qualified` clones `name` or `lex`, so
+/// bare `Row` and qualified `p.Row` consume identical budget in `namespace p`.
+priv fn ix_charge_nominal(lex: str, name: str, mut budget: u64) -> bool {
+    // Whether or not `name` contains `.`, normalized `ns.len + leaf.len >= name.len - 1`.
+    if name.len > 0 && name.len - 1 > budget { budget = 0; return false }
+    let dot = ing_last_dot(name)
+    let (ns_len, leaf_len) = if dot < name.len {
+        (if dot == 0 { lex.len } else { dot }, name.len - dot - 1)
+    } else {
+        (lex.len, name.len)
+    }
+    ix_charge(mut budget, ns_len) && ix_charge(mut budget, leaf_len)
+}
+
+priv fn ix_impl_type_list(
+    s: blood.Surface,
+    lex: str,
+    generics: Vec<blood.SurfaceGeneric>,
+    self_ty: Option<blood.SurfaceTyId>,
+    ids: Vec<blood.SurfaceTyId>,
+    depth: u64,
+    mut budget: u64,
+) -> Option<Vec<ImplTypeKey>> {
+    if !ix_charge_nodes(mut budget, ids.len()) { return .None }
+    let out: Vec<ImplTypeKey> = Vec.with_capacity(ids.len())
+    for id in ids {
+        out.push(ix_impl_type_key(s, lex, generics, self_ty, id, depth, mut budget))
+    }
+    .Some(move out)
+}
+
+priv fn ix_impl_nominal_tree(
+    s: blood.Surface,
+    lex: str,
+    generics: Vec<blood.SurfaceGeneric>,
+    self_ty: Option<blood.SurfaceTyId>,
+    name: str,
+    args: Vec<blood.SurfaceTyId>,
+    child_depth: u64,
+    mut budget: u64,
+) -> ImplTypeKey {
+    if !ix_charge_nominal(lex, name, mut budget) { return ImplTypeKey.Unknown }
+    let .Some(keys) = ix_impl_type_list(s, lex, generics, self_ty, args, child_depth, mut budget)
+        else { return ImplTypeKey.Unknown }
+    let (ns, leaf) = ing_split_qualified(name)
+    ImplTypeKey.Path { ns: if ns == "" { lex.clone() } else { ns }, name: leaf, args: keys }
+}
+
+/// The `ImplTypeKey` of the type written at `ty` (whose own node slot the caller has already
+/// charged): an unqualified non-builtin path takes `lex`, a generic takes its written position, and
+/// bare `Self` expands once to `self_ty` at zero redirect cost (matching `blood.resolve.ty` and
+/// keeping `Tr<Self>` identical to `Tr<ForTy>` even at the budget boundary). Out-of-range ids,
+/// depth >= 16, unbound/parameterized `Self`, and exhausted `budget` answer `Unknown`.
+priv fn ix_impl_type_key(
+    s: blood.Surface,
+    lex: str,
+    generics: Vec<blood.SurfaceGeneric>,
+    self_ty: Option<blood.SurfaceTyId>,
+    ty: blood.SurfaceTyId,
+    depth: u64,
+    mut budget: u64,
+) -> ImplTypeKey {
+    if depth >= 16 || ty.index() >= s.types.len() { return ImplTypeKey.Unknown }
+    let next = depth + 1
+    match s.types[ty.index()].kind {
+        blood.SurfaceTypeKind.Unit => ImplTypeKey.Unit
+        blood.SurfaceTypeKind.Path { name, args } => {
+            if name == "Self" {
+                if self_ty is .Some(for_ty) && args.len() == 0 {
+                    return ix_impl_type_key(s, lex, generics, .None, for_ty, depth, mut budget)
+                }
+                return ImplTypeKey.Unknown
+            }
+            if !ix_charge(mut budget, generics.len()) { return ImplTypeKey.Unknown }
+            if ix_generic_index(generics, name) is .Some(i) {
+                return if args.len() == 0 { ImplTypeKey.Param { index: i } }
+                else { ImplTypeKey.Unknown }
+            }
+            if ix_builtin_name(name) {
+                return if args.len() == 0 { ImplTypeKey.Prim { name: name.clone() } }
+                else { ImplTypeKey.Unknown }
+            }
+            ix_impl_nominal_tree(s, lex, generics, self_ty, name, args, next, mut budget)
+        }
+        blood.SurfaceTypeKind.Slice { elem } => {
+            if !ix_charge_nodes(mut budget, 1) { return ImplTypeKey.Unknown }
+            ImplTypeKey.Slice {
+                elem: ix_impl_type_key(s, lex, generics, self_ty, elem, next, mut budget)
+            }
+        }
+        blood.SurfaceTypeKind.Buf { elem } => {
+            if !ix_charge_nodes(mut budget, 1) { return ImplTypeKey.Unknown }
+            ImplTypeKey.Buf {
+                elem: ix_impl_type_key(s, lex, generics, self_ty, elem, next, mut budget)
+            }
+        }
+        blood.SurfaceTypeKind.Array { elem, len } => {
+            if !ix_charge_nodes(mut budget, 1) { return ImplTypeKey.Unknown }
+            ImplTypeKey.Array {
+                elem: ix_impl_type_key(s, lex, generics, self_ty, elem, next, mut budget), len
+            }
+        }
+        blood.SurfaceTypeKind.Tuple { items } => {
+            let .Some(keys) = ix_impl_type_list(s, lex, generics, self_ty, items, next, mut budget)
+                else { return ImplTypeKey.Unknown }
+            ImplTypeKey.Tuple { items: keys }
+        }
+        blood.SurfaceTypeKind.Fn { params, ret } => {
+            if !ix_charge_nodes(mut budget, 1) || !ix_charge_nodes(mut budget, params.len()) {
+                return ImplTypeKey.Unknown
+            }
+            let ps: Vec<ImplTypeKey> = Vec.with_capacity(params.len())
+            for p in params {
+                ps.push(ix_impl_type_key(s, lex, generics, self_ty, p.ty, next, mut budget))
+            }
+            let rk = ix_impl_ret_key(s, lex, generics, self_ty, ret, next, mut budget)
+            ImplTypeKey.Fn { params: ps, ret: rk }
+        }
+        blood.SurfaceTypeKind.Closure { params, ret, .. } => {
+            if !ix_charge_nodes(mut budget, 1) || !ix_charge_nodes(mut budget, params.len()) {
+                return ImplTypeKey.Unknown
+            }
+            let ps: Vec<ImplTypeKey> = Vec.with_capacity(params.len())
+            for p in params {
+                ps.push(ix_impl_type_key(s, lex, generics, self_ty, p.ty, next, mut budget))
+            }
+            let rk = ix_impl_ret_key(s, lex, generics, self_ty, ret, next, mut budget)
+            ImplTypeKey.Closure { params: ps, ret: rk }
+        }
+        blood.SurfaceTypeKind.Simd { lane, width } => ImplTypeKey.Simd { lane: blood.print.scalar_terminal(lane), width }
+        blood.SurfaceTypeKind.View { elem } => {
+            if !ix_charge_nodes(mut budget, 1) { return ImplTypeKey.Unknown }
+            ImplTypeKey.View {
+                elem: ix_impl_type_key(s, lex, generics, self_ty, elem, next, mut budget)
+            }
+        }
+        blood.SurfaceTypeKind.Splice { .. } => ImplTypeKey.Splice
+        blood.SurfaceTypeKind.Any { .. } => ImplTypeKey.Unknown
+    }
+}
+
+priv fn ix_impl_ret_key(
+    s: blood.Surface,
+    lex: str,
+    generics: Vec<blood.SurfaceGeneric>,
+    self_ty: Option<blood.SurfaceTyId>,
+    ret: Option<blood.SurfaceTyId>,
+    depth: u64,
+    mut budget: u64,
+) -> ImplTypeKey {
+    match ret {
+        Option.Some(ty) => ix_impl_type_key(s, lex, generics, self_ty, ty, depth, mut budget)
+        Option.None => ImplTypeKey.Unit
+    }
+}
+
+/// The `ImplTypeKey` of an `impl` trait head: matching `blood.resolve`'s `item_bound`, the outer
+/// path skips `Self`, enclosing type parameters, and built-in primitive names, while its type
+/// arguments remain ordinary types with `Self` bound to `for_ty`.
+priv fn ix_impl_trait_key(
+    s: blood.Surface,
+    lex: str,
+    generics: Vec<blood.SurfaceGeneric>,
+    ty: blood.SurfaceTyId,
+    for_ty: blood.SurfaceTyId,
+    mut budget: u64,
+) -> ImplTypeKey {
+    if ty.index() >= s.types.len() { return ImplTypeKey.Unknown }
+    match s.types[ty.index()].kind {
+        blood.SurfaceTypeKind.Path { name, args } => {
+            ix_impl_nominal_tree(s, lex, generics, .Some(for_ty), name, args, 1, mut budget)
+        }
+        _ => ix_impl_type_key(s, lex, generics, .None, ty, 0, mut budget)
+    }
+}
+
+pub fn impl_bind_key(s: blood.Surface, lex: str, generics: Vec<blood.SurfaceGeneric>, trait_ty: blood.SurfaceTyId, for_ty: blood.SurfaceTyId) -> BindKey {
+    let trait_budget = blood.codec.MAX_SCOPE_WORK - IMPL_KEY_NODE_COST
+    let head_budget = blood.codec.MAX_SCOPE_WORK - IMPL_KEY_NODE_COST
+    BindKey.Impl {
+        trait_key: ix_impl_trait_key(s, lex, generics, trait_ty, for_ty, mut trait_budget)
+        head_key: ix_impl_type_key(s, lex, generics, .None, for_ty, 0, mut head_budget)
+    }
+}
+
+/// The normalized written head, independent of whether it will bind by
+/// that head or by marker. For example `p.T` and `T` coincide inside `p`.
+pub fn surface_impl_key(s: blood.Surface, it: blood.SurfaceItem) -> Option<BindKey> {
+    match it.kind {
+        blood.SurfaceItemKind.Impl { generics, trait_ty, for_ty, .. }
+        | blood.SurfaceItemKind.DerivedImpl { generics, trait_ty, for_ty } => {
+            let lex = if it.ns != "" { it.ns.clone() } else { s.ns.clone() }
+            .Some(impl_bind_key(s, lex, generics, trait_ty, for_ty))
+        }
+        _ => .None
+    }
+}
+
+/// Named items and public impl heads. `fb_item_key` takes private impls and derive
+/// stubs from their store markers before reaching this fallback.
+priv fn item_bind_key(s: blood.Surface, file: str, it: blood.SurfaceItem) -> Option<BindKey> {
+    if it.name == "" { return surface_impl_key(s, it) }
+    let lex = if it.ns != "" { it.ns.clone() } else { s.ns.clone() }
+    let (bind_ns, short) = blood.declared_binding(it, lex, it.name)
+    let scope: VisScope = if it.private_item { VisScope.Private { unit_path: file.clone() } } else { VisScope.Public }
+    .Some(BindKey.Item { scope, ns: bind_ns, name: short })
+}
+
+/// Convert a store binding name into its structured `BindKey`: a public `"ns.name"` splits into
+/// `(ns, name)`, a private key (`priv_binding_name`) also answers its unit's path (`vis_parts`).
+pub fn bind_key_of_store_name(store_name: str) -> BindKey {
+    match vis_parts(store_name) {
+        Option.Some((file, full)) => {
+            let (ns, short) = ing_split_qualified(full)
+            BindKey.Item { scope: VisScope.Private { unit_path: file }, ns, name: short }
+        }
+        Option.None => {
+            if vis_is_private(store_name) {
+                return BindKey.Item { scope: VisScope.Private { unit_path: "" }, ns: "", name: "" }
+            }
+            let (ns, short) = ing_split_qualified(store_name)
+            BindKey.Item { scope: VisScope.Public, ns, name: short }
+        }
+    }
+}
+
+/// The store binding name of `key`, the inverse of `bind_key_of_store_name`; an impl has none of its own.
+priv fn bind_store_name(key: BindKey) -> Option<str> {
+    match key {
+        BindKey.Item { scope: VisScope.Public, ns, name } => Option<str>.Some(blood.declared_join(ns, name))
+        BindKey.Item { scope: VisScope.Private { unit_path: file }, ns, name } => Option<str>.Some(vis_private_key(file, blood.declared_join(ns, name)))
+        BindKey.Impl { .. } => Option<str>.None
+    }
+}
+
+priv fn ix_priv_short_key(pkgs: view Vec<blood.PkgMeta>, key: BindKey) -> Option<(NsShortKey, str)> {
+    match key {
+        BindKey.Item { scope: VisScope.Private { unit_path: file }, ns, name } => {
+            Option<(NsShortKey, str)>.Some((NsShortKey { pkg: pkg_id_of_path(pkgs, file), ns: ns.clone(), short: name.clone() }, file.clone()))
+        }
+        _ => Option<(NsShortKey, str)>.None
+    }
+}
+
+priv fn cmp_priv_owner(a: PrivOwner, b: PrivOwner) -> Ordering {
+    let c = a.file.cmp(b.file)
+    if !(c is .Equal) { c } else { a.lineage.cmp(b.lineage) }
+}
+
+priv fn cmp_ns_short_key(a: NsShortKey, b: NsShortKey) -> Ordering {
+    if a.pkg.hi != b.pkg.hi { return a.pkg.hi.cmp(b.pkg.hi) }
+    if a.pkg.lo != b.pkg.lo { return a.pkg.lo.cmp(b.pkg.lo) }
+    let c = a.ns.cmp(b.ns)
+    if !(c is .Equal) { c } else { a.short.cmp(b.short) }
+}
+
+/// One retained declaration violating external-package namespace ownership.
+priv struct IxExternalNsHit {
+    file: str
+    ns: str
+    name: str
+    span: blood.TextSpan
+    diag: blood.Diag
+}
+
+priv fn cmp_external_ns_hit(a: IxExternalNsHit, b: IxExternalNsHit) -> Ordering {
+    let cf = a.file.cmp(b.file)
+    if !(cf is .Equal) { return cf }
+    let cn = a.ns.cmp(b.ns)
+    if !(cn is .Equal) { return cn }
+    a.name.cmp(b.name)
+}
+
+/// Scan already-indexed declarations for retained items whose namespace lies outside
+/// their external package's declared name or retained non-external items whose namespace overlaps
+/// a fetched package's name, emitting one fault per hit in `(file, ns, name)` order.
+priv fn ix_check_retained_external_ns(ix: NameIndex, staged: Set<str>, mut faults: Vec<LocatedFault>) {
+    let span = blood.TextSpan { lo: 0, hi: 0 }
+    let has_staged = staged.len() > 0
+    let keys = ix.entries.keys_view()
+    let vals = ix.entries.values_view()
+    let hits: Vec<IxExternalNsHit> = Vec.new<IxExternalNsHit>()
+    for i in 0..keys.len() {
+        let entry_key = keys[i]
+        let BindKey.Item { ns, name, .. } = entry_key else { continue }
+        let file = UnitOrigin.path(vals[i].owner)
+        if file != "" && has_staged && staged.contains_str(file) { continue }
+        let Option.Some(pkg_name) = external_pkg_name(ix.pkgs, file) else {
+            if local_taken_ns_diag(ix.pkgs, entry_key, "", span) is .Some(diag) {
+                hits.push(IxExternalNsHit { file: file.clone(), ns: ns.clone(), name: name.clone(), span, diag })
+            }
+            continue
+        }
+        if external_foreign_ns_diag(pkg_name, entry_key, "", span) is .Some(diag) {
+            hits.push(IxExternalNsHit { file: file.clone(), ns: ns.clone(), name: name.clone(), span, diag })
+        }
+    }
+    if hits.len() == 0 { return }
+    hits.sort_unstable_by(cmp_external_ns_hit)
+    for h in move hits {
+        faults.push(LocatedFault { path: h.file, span: h.span, diags: [h.diag] })
+    }
+}
+
+priv fn ix_has_new_external_name(before_pkgs: view Vec<blood.PkgMeta>, after_pkgs: view Vec<blood.PkgMeta>) -> bool {
+    for i in 0..after_pkgs.len() {
+        if !after_pkgs[i].is_external || after_pkgs[i].name == "" { continue }
+        let name = after_pkgs[i].name
+        let existed = for j in 0..before_pkgs.len() {
+            if before_pkgs[j].is_external && before_pkgs[j].name == name { break true }
+        } else { false }
+        if !existed { return true }
+    }
+    false
+}
+
+/// True when `ix.entries` retains an unstaged declaration whose external-package validity cannot
+/// be verified from `NameIndex` alone after `before_pkgs -> after_pkgs`: an external `BindKey.Impl`
+/// whose external package name changed or became external, a non-external `BindKey.Impl` when a
+/// new external package name is introduced or its file left an external package, or a
+/// `BindKey.Item` whose bare name newly matches an external package head from another package
+/// (since `NameIndex` does not store whether an item is a function).
+priv fn ix_has_reclassified_external_impl(
+    ix: NameIndex,
+    staged: Set<str>,
+    before_pkgs: view Vec<blood.PkgMeta>,
+    after_pkgs: view Vec<blood.PkgMeta>,
+) -> bool {
+    let has_staged = staged.len() > 0
+    let keys = ix.entries.keys_view()
+    let vals = ix.entries.values_view()
+    let new_ext_name = ix_has_new_external_name(before_pkgs, after_pkgs)
+    for i in 0..keys.len() {
+        let file = UnitOrigin.path(vals[i].owner)
+        if file != "" && has_staged && staged.contains_str(file) { continue }
+        let aslot = dir_pkg_slot(after_pkgs, file)
+        let bslot = dir_pkg_slot(before_pkgs, file)
+        match keys[i] {
+            BindKey.Impl { .. } => {
+                if aslot == 0 || !after_pkgs[aslot - 1].is_external {
+                    if new_ext_name || (bslot != 0 && before_pkgs[bslot - 1].is_external) { return true }
+                    continue
+                }
+                let same_ext = bslot != 0 && before_pkgs[bslot - 1].is_external
+                    && before_pkgs[bslot - 1].name == after_pkgs[aslot - 1].name
+                if !same_ext { return true }
+            }
+            BindKey.Item { name, .. } => {
+                if !new_ext_name && (bslot == 0 || !before_pkgs[bslot - 1].is_external) { continue }
+                if external_head_clash_match(after_pkgs, aslot, name) is Option.Some
+                    && external_head_clash_match(before_pkgs, bslot, name) is Option.None
+                {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Update `ix.pkgs` and re-key `ix.privs` only when the package table actually changed,
+/// recomputing each owner's trust under the new table. Collisions among unstaged owners keep the
+/// smallest `(file, lineage)` and emit `DuplicateDefinition` faults in deterministic key and owner
+/// order; staged owners yield to any unstaged owner, and multiple staged owners with no unstaged
+/// owner leave the slot empty so M1 either re-seeds the survivor or mints a fresh lineage.
+priv fn ix_set_pkgs(mut ix: NameIndex, move pkgs: Vec<blood.PkgMeta>, staged: Set<str>, mut faults: Vec<LocatedFault>) {
+    if sv3_same_pkgs(ix.pkgs, pkgs) { return }
+    ix.pkgs = pkgs
+    if ix.entries.len() > 0 && pkgs_any_external(ix.pkgs) {
+        ix_check_retained_external_ns(ix, staged, mut faults)
+    }
+    let cap = ix.privs.len()
+    if cap == 0 { return }
+    let old_privs = std.mem.replace<Map<NsShortKey, PrivOwner>>(mut ix.privs, Map.with_capacity<NsShortKey, PrivOwner>(cap))
+    let has_staged = staged.len() > 0
+    let collisions: Map<NsShortKey, Vec<PrivOwner>> = Map.new()
+    for i in 0..old_privs.keys.len() {
+        let old_k = old_privs.keys.get(i)
+        let owner = old_privs.values.get(i)
+        let pk = NsShortKey { pkg: pkg_id_of_path(ix.pkgs, owner.file), ns: old_k.ns.clone(), short: old_k.short.clone() }
+        let trust = sv3_owner_trust(ix.pkgs, owner.file)
+        let next = PrivOwner { file: owner.file.clone(), lineage: owner.lineage, trust, file_only: owner.file_only }
+        match ix.privs.index_of_opt(pk) {
+            .None => ix.privs.insert(move pk, move next)
+            .Some(slot) => {
+                let cur = ix.privs.values.get(slot)
+                if cur.file == next.file && cur.lineage == next.lineage { continue }
+                match collisions.index_of_opt(pk) {
+                    .Some(ci) => collisions.push_at<NsShortKey, PrivOwner>(ci, move next)
+                    .None => collisions.insert(move pk, [cur.clone(), move next])
+                }
+            }
+        }
+    }
+    if collisions.len() == 0 { return }
+    let order = index_range(collisions.len())
+    order.sort_unstable_by(|a: u64, b: u64| -> Ordering {
+        cmp_ns_short_key(collisions.keys.get(a), collisions.keys.get(b))
+    })
+    let span = blood.TextSpan { lo: 0, hi: 0 }
+    for ci in order {
+        let pk = collisions.keys.get(ci)
+        let keep: Vec<PrivOwner> = []
+        for entry in collisions.values.get(ci) {
+            if !(has_staged && staged.contains_str(entry.file)) { keep.push(entry.clone()) }
+        }
+        if keep.len() == 0 {
+            let _ = ix.privs.remove(pk)
+            continue
+        }
+        keep.sort_unstable_by(cmp_priv_owner)
+        ix.privs.insert(pk.clone(), keep[0].clone())
+        if keep.len() > 1 {
+            let label = blood.declared_join(pk.ns, pk.short)
+            for j in 1..keep.len() {
+                let dup = keep[j]
+                if dup.file == keep[j - 1].file && dup.lineage == keep[j - 1].lineage { continue }
+                faults.push(duplicate_declaration(dup.file, span, label, keep[0].file))
+            }
+        }
+    }
+}
+
+priv fn ix_record_change(mut diff: IndexDiff, mut seen: Set<BindKey>, key: BindKey) {
+    if seen.insert(key.clone()) { diff.changed.push(key.clone()) }
+}
+
+priv fn ix_priv_add_pkg_vis(mut ix: NameIndex, pkg: blood.PackageId, file: str, ns: str, short: str, lineage: Lineage, trust: Option<blood.PackageTrust>, file_only: bool) {
+    let pk = NsShortKey { pkg, ns: ns.clone(), short: short.clone() }
+    ix.privs.insert(pk, PrivOwner { file: file.clone(), lineage, trust, file_only })
+}
+
+priv fn ix_priv_add_pkg(mut ix: NameIndex, pkg: blood.PackageId, file: str, ns: str, short: str, lineage: Lineage, trust: Option<blood.PackageTrust>) {
+    ix_priv_add_pkg_vis(mut ix, pkg, file, ns, short, lineage, trust, false)
+}
+
+priv fn ix_priv_set_file_only(mut ix: NameIndex, pkg: blood.PackageId, file: str, ns: str, short: str, file_only: bool) -> bool {
+    let pk = NsShortKey { pkg, ns: ns.clone(), short: short.clone() }
+    let update: Option<(Lineage, Option<blood.PackageTrust>)> = match ix.privs.get_view(pk) {
+        .Some(owner) if owner.file == file && owner.file_only != file_only => .Some((owner.lineage, owner.trust))
+        _ => .None
+    }
+    if update is .Some((lineage, trust)) {
+        ix.privs.insert(pk, PrivOwner { file: file.clone(), lineage, trust, file_only })
+        true
+    } else { false }
+}
+
+priv fn ix_priv_add(mut ix: NameIndex, key: BindKey, lineage: Lineage, trust: Option<blood.PackageTrust>) {
+    if key is BindKey.Item { scope: VisScope.Private { unit_path: file }, ns, name } {
+        ix_priv_add_pkg(mut ix, pkg_id_of_path(ix.pkgs, file), file, ns, name, lineage, trust)
+    }
+}
+
+priv fn ix_priv_remove(mut ix: NameIndex, key: BindKey) {
+    let Option.Some((pk, file)) = ix_priv_short_key(ix.pkgs, key) else { return }
+    if ix.privs.get_view(pk) is .Some(owner) && owner.file == file { let _ = ix.privs.remove(pk) }
+}
+
+priv fn ix_mint_lineage(mut ix: NameIndex, key: BindKey) -> Lineage {
+    loop (n: u64 = 0) {
+        let cand = BindKey.lineage(key, n)
+        if ix.used_lineages.insert(cand) { break cand }
+        continue(n + 1)
+    }
+}
+
+priv fn ix_vec_drop_key(mut keys: Vec<BindKey>, key: BindKey) {
+    keys.retain(|k| k != key)
+}
+
+/// Drop every occurrence of `key` from `m[file]` in place without changing `m`'s slot order when
+/// the list stays non-empty; remove `file` when its list becomes empty (or was already empty).
+/// `NameIndex.seed` inserts pathless entries into `by_file[""]` while `seed_binding` and
+/// `adopt_binding_key` do not, so removal treats `""` as a normal key and drops it cleanly
+/// whenever present.
+priv fn ix_file_map_drop_key(mut m: Map<str, Vec<BindKey>>, file: str, key: BindKey) {
+    if m.len() == 0 { return }
+    let Option.Some(fi) = m.index_of_str_opt(file) else { return }
+    if m.values.get(fi).len() > 0 {
+        m.with_value_mut(fi, |mut keys| { ix_vec_drop_key(mut keys, key) })
+    }
+    if m.values.get(fi).len() == 0 { let _ = m.remove(file) }
+}
+
+priv fn ix_file_drop_key(mut ix: NameIndex, file: str, key: BindKey) {
+    ix_file_map_drop_key(mut ix.by_file, file, key)
+}
+
+/// Drop `lin` from `owner_homes` and `owner_seeds` (always visiting both) without altering
+/// `type_owners`. Returns `true` if `lin` was present in either map.
+priv fn ix_forget_owner_cache(mut ix: NameIndex, lin: Lineage) -> bool {
+    let dropped_home = ix.owner_homes.len() > 0 && ix.owner_homes.remove(lin) is .Some
+    let dropped_seed = ix.owner_seeds.len() > 0 && ix.owner_seeds.remove(lin) is .Some
+    dropped_home || dropped_seed
+}
+
+/// Drop `lin` from `type_owners`, `owner_homes`, and `owner_seeds` (in that order, always visiting
+/// all three). Returns `true` if `lin` was present in any of the three tables.
+priv fn ix_forget_owner_lineage(mut ix: NameIndex, lin: Lineage) -> bool {
+    let dropped_type = ix.type_owners.len() > 0 && ix.type_owners.remove(lin)
+    let dropped_cache = ix_forget_owner_cache(mut ix, lin)
+    dropped_type || dropped_cache
+}
+
+/// Drop `key`'s binding-scoped side tables (`priv_fold_lex`, `priv_fold_deps`, and `privs`)
+/// without touching `entries`, `by_file`, or lineage-scoped tables. Used directly by
+/// `adopt_binding_key` (where `lineage` transfers to the new key) and as the key-scoped half of
+/// `ix_drop_key_side_tables`.
+priv fn ix_drop_key_binding_side_tables(mut ix: NameIndex, key: BindKey) {
+    sv3_clear_priv_fold_track(mut ix, key)
+    ix_priv_remove(mut ix, key)
+}
+
+/// Drop every immediately evicted `NameIndex` side table for `(key, lineage)` without touching
+/// `entries` or `by_file`, in order: `used_lineages`, `trait_attr_roles`, `service_ops`, `reserved_members`, `test_lineages`, owner-lineage tables
+/// (`type_owners`, `owner_homes`, `owner_seeds`), `priv_fold_lex`/`priv_fold_deps`, and `privs`.
+///
+/// Eviction classification for all 26 `NameIndex` fields:
+/// - Primary / immutable / config (managed outside side-table eviction): `frozen`, `pkgs`,
+///   `entries`, `by_file`, `restage`.
+/// - Key-scoped, evicted immediately (here via `ix_drop_key_binding_side_tables`):
+///   `priv_fold_lex`, `priv_fold_deps`, `privs`.
+/// - Lineage-scoped, evicted immediately when `lineage` retires (here; skipped by
+///   `adopt_binding_key`): `used_lineages`, `trait_attr_roles`, `type_owners`, `service_ops`, `reserved_members`, `test_lineages`, `owner_homes`, `owner_seeds` (callers
+///   that must keep `type_owners`, such as `sv3_fold_and_stage_records`, use
+///   `ix_forget_owner_cache` instead).
+/// - Key-scoped, deferred to `sv3_refresh_expand_leaf_digests` (`sv3_prune_digests`):
+///   `expand_leaf_digests`, `derive_target_digests` (retained across removals and M1 so
+///   `sv3_check_partial_invalidation` can compare prior digests for re-upserted or moved keys).
+/// - Lineage-scoped, deferred to `sv3_admit_m1` (`sv3_drop_staged_trait_outputs` /
+///   `prune_trait_outputs`): `trait_outputs` (retained across cross-file moves and so frozen
+///   entries survive and diff against `before_trait_outputs`).
+/// - File-scoped (evicted by `ix_drop_file_side_tables` on `RemoveFile`, or per-phase in
+///   `stage_v3.blood`): `synth_by_file`, `std_external_derives`, `derive_shadow_by_file`,
+///   `derive_shadow_pub`, `derive_shadow_priv`, `derive_shadow_own_priv`, `op_derive_by_file`.
+priv fn ix_drop_key_side_tables(mut ix: NameIndex, key: BindKey, lineage: Lineage) {
+    let _ = ix.used_lineages.remove(lineage)
+    if ix.trait_attr_roles.len() > 0 { let _ = ix.trait_attr_roles.remove(lineage) }
+    if ix.service_ops.len() > 0 { let _ = ix.service_ops.remove(lineage) }
+    if ix.reserved_members.len() > 0 { let _ = ix.reserved_members.remove(lineage) }
+    if ix.test_lineages.len() > 0 { let _ = ix.test_lineages.remove(lineage) }
+    let _ = ix_forget_owner_lineage(mut ix, lineage)
+    ix_drop_key_binding_side_tables(mut ix, key)
+}
+
+/// Drop a removed file's file-scoped side tables (`synth_by_file`, `std_external_derives`,
+/// `derive_shadow_{by_file,pub,priv,own_priv}`, and `op_derive_by_file`).
+///
+/// Call only when `file` itself is being removed (`ix_apply_remove_file`), not merely when
+/// `by_file[file]` hits zero mid-stage during `adopt_binding_key`, `index_drop_file_keys`, or
+/// `drop_file_synth_keys` (where `sv3_check_partial_invalidation` may still read prior shadows).
+priv fn ix_drop_file_side_tables(mut ix: NameIndex, file: str) {
+    if ix.synth_by_file.len() > 0 { let _ = ix.synth_by_file.remove(file) }
+    if ix.std_external_derives.len() > 0 { let _ = ix.std_external_derives.remove(file) }
+    if ix.derive_shadow_by_file.len() > 0 { drop_derive_shadow_file(mut ix, file) }
+    if ix.op_derive_by_file.len() > 0 { let _ = ix.op_derive_by_file.remove(file) }
+}
+
+/// Remove `key` from `entries` and its immediately evicted side tables (`ix_drop_key_side_tables`)
+/// without touching `by_file` when it exists and is owned by `file` (or `file == ""`), recording
+/// it in `diff` and returning its owner path.
+priv fn ix_remove_key_entry(mut ix: NameIndex, key: BindKey, file: str, mut diff: IndexDiff, mut seen: Set<BindKey>) -> Option<str> {
+    let Option.Some(entry) = ix.entries.lookup(key) else { return Option<str>.None }
+    let NameEntry { lineage, owner } = entry
+    let owner_path = UnitOrigin.path(owner)
+    if file != "" && owner_path != file { return Option<str>.None }
+    let _ = ix.entries.remove(key)
+    ix_drop_key_side_tables(mut ix, key, lineage)
+    ix_record_change(mut diff, mut seen, key)
+    Option<str>.Some(owner_path)
+}
+
+priv fn ix_remove_key_for_file(mut ix: NameIndex, key: BindKey, file: str, mut diff: IndexDiff, mut seen: Set<BindKey>) {
+    let Option.Some(owner_path) = ix_remove_key_entry(mut ix, key, file, mut diff, mut seen) else { return }
+    ix_file_drop_key(mut ix, owner_path, key)
+}
+
+priv fn ix_apply_remove_file(mut ix: NameIndex, path: str, mut diff: IndexDiff, mut seen: Set<BindKey>) {
+    if path == "" { return }
+    if ix.by_file.remove(path) is Option.Some(keys) {
+        for k in keys { let _ = ix_remove_key_entry(mut ix, k, path, mut diff, mut seen) }
+    }
+    ix_drop_file_side_tables(mut ix, path)
+}
+
+/// Drop `keys` of `file` from `ix` (`file` scopes conflict sites) in a single O(|prior| + |keys|)
+/// pass over `by_file[file]`: the prune half of an `Upsert`, so an edit that deletes or renames an
+/// item inside a file that still exists leaves no stale binding.
+priv fn index_drop_file_keys(mut ix: NameIndex, file: str, keys: Vec<BindKey>, mut diff: IndexDiff, mut seen: Set<BindKey>) {
+    if keys.len() == 0 { return }
+    if file == "" {
+        for k in keys { ix_remove_key_for_file(mut ix, k, "", mut diff, mut seen) }
+        return
+    }
+    let Option.Some(prior) = ix.by_file.remove(file) else {
+        for k in keys { let _ = ix_remove_key_entry(mut ix, k, file, mut diff, mut seen) }
+        return
+    }
+    let dropped: Set<BindKey> = Set.with_capacity<BindKey>(keys.len())
+    for k in keys {
+        if ix_remove_key_entry(mut ix, k, file, mut diff, mut seen) is Option.Some {
+            let _ = dropped.insert(k.clone())
+        }
+    }
+    if dropped.len() == 0 {
+        ix.by_file.insert(file.clone(), prior)
+        return
+    }
+    ix_file_drop_set(mut ix, file, move prior, dropped)
+}
+
+priv fn ix_file_drop_set(mut ix: NameIndex, file: str, move prior: Vec<BindKey>, dropped: Set<BindKey>) {
+    prior.retain(|k| !dropped.contains(k))
+    if prior.len() > 0 { ix.by_file.insert(file.clone(), prior) }
+}
+
+/// Prune each owner file's `by_file` list once for keys already removed from `ix.entries`.
+priv fn ix_drop_grouped_by_file(mut ix: NameIndex, by_owner: Map<str, Vec<BindKey>>) {
+    for i in 0..by_owner.len() {
+        let file = by_owner.keys.get(i)
+        let keys = by_owner.values.get(i)
+        if keys.len() == 1u64 {
+            ix_file_drop_key(mut ix, file, keys[0])
+            continue
+        }
+        let .Some(prior) = ix.by_file.remove(file) else { continue }
+        let dropped: Set<BindKey> = Set.with_capacity<BindKey>(keys.len())
+        for k in keys { let _ = dropped.insert(k.clone()) }
+        ix_file_drop_set(mut ix, file, move prior, dropped)
+    }
+}
+
+/// Apply the explicit removals of `delta` (`RemoveKey -> RemoveFile` order) onto `base`,
+/// returning the updated `NameIndex` and exact `IndexDiff`. `Upsert` units are applied by
+/// `stage_v3` straight from M1 infos, so a delta here holds only removals. Takes `base` over,
+/// so applying a delta to a 30k-entry index clones no map. Multiple `RemoveKey` ops for the same
+/// file filter its `by_file` list once while keeping `delta.ops` order in `diff.changed`.
+priv fn index_apply_removals(move base: NameIndex, delta: IngestDelta) -> (NameIndex, IndexDiff) {
+    let ix = base
+    let diff = IndexDiff {}
+    let seen: Set<BindKey> = Set.new<BindKey>()
+    let rem_count = 0u64
+    let first_rem = 0u64
+    for i in 0..delta.ops.len() {
+        if delta.ops[i] is DeltaOp.RemoveKey { .. } {
+            if rem_count == 0u64 { first_rem = i }
+            rem_count += 1u64
+            if rem_count > 1u64 { break }
+        }
+    }
+    if rem_count == 1u64 {
+        if delta.ops[first_rem] is DeltaOp.RemoveKey { key } {
+            ix_remove_key_for_file(mut ix, key, "", mut diff, mut seen)
+        }
+    } else if rem_count > 1u64 {
+        let by_owner: Map<str, Vec<BindKey>> = Map.new<str, Vec<BindKey>>()
+        for i in first_rem..delta.ops.len() {
+            if delta.ops[i] is DeltaOp.RemoveKey { key } {
+                let .Some(owner_path) = ix_remove_key_entry(mut ix, key, "", mut diff, mut seen) else { continue }
+                let fi = by_owner.ensure_str<Vec<BindKey>>(owner_path, Vec.new<BindKey>())
+                by_owner.push_at<str, BindKey>(fi, key.clone())
+            }
+        }
+        ix_drop_grouped_by_file(mut ix, by_owner)
+    }
+    for op in delta.ops {
+        if op is DeltaOp.RemoveFile { path } { ix_apply_remove_file(mut ix, path, mut diff, mut seen) }
+    }
+    (ix, diff)
+}
+
+/// Seed one already-known binding into `ix` in O(1),
+/// preserving its existing `Lineage`. A key with no entry is in no file's `by_file` list (every
+/// removal drops it there), so it is pushed directly instead of scanning each file's binding
+/// list, which made seeding a 30k-row view quadratic in each file's binding count.
+priv fn seed_binding(mut ix: NameIndex, key: BindKey, lineage: Lineage, origin: UnitOrigin, trust: Option<blood.PackageTrust>) {
+    let before = ix.entries.keys.len()
+    let _ = ix.entries.ensure(key.clone(), NameEntry { lineage, owner: origin.clone() })
+    if ix.entries.keys.len() == before { return }
+    let _ = ix.used_lineages.insert(lineage)
+    ix_priv_add(mut ix, key, lineage, trust)
+    let file = UnitOrigin.path(origin)
+    if file != "" {
+        let fi = ix.by_file.ensure_str<Vec<BindKey>>(file, Vec.new<BindKey>())
+        ix.by_file.push_at<str, BindKey>(fi, key.clone())
+    }
+}
+
+/// Fast-path `seed_binding` when the caller already cached `file`'s package id, origin, and `by_file` slot.
+priv fn seed_binding_cached(
+    mut ix: NameIndex,
+    move key: BindKey,
+    lineage: Lineage,
+    origin: UnitOrigin,
+    trust: Option<blood.PackageTrust>,
+    pkg: blood.PackageId,
+    file_slot: Option<u64>,
+) {
+    let before = ix.entries.keys.len()
+    let _ = ix.entries.ensure(key.clone(), NameEntry { lineage, owner: origin.clone() })
+    if ix.entries.keys.len() == before { return }
+    let _ = ix.used_lineages.insert(lineage)
+    if key is BindKey.Item { scope: VisScope.Private { unit_path: file }, ns, name } {
+        ix_priv_add_pkg(mut ix, pkg, file, ns, name, lineage, trust)
+    }
+    if file_slot is Option.Some(fi) {
+        ix.by_file.push_at<str, BindKey>(fi, move key)
+    }
+}
+
+/// Re-key the entry `from` holds to the declared `to`, keeping its `Lineage` and owner: a test's
+/// leaf is its whole name text, so reading a store name back invents a namespace the declaration
+/// never had (`blood.cfg.R1` + `5 works` for `blood.cfg` + `R1.5 works`). Re-keying reuses the row the
+/// branch holds instead of minting a second id for it.
+priv fn adopt_binding_key(
+    mut ix: NameIndex,
+    from: BindKey,
+    to: BindKey,
+    file: str,
+    staged: Set<str>,
+    allow_vis_flip: bool,
+    trust: Option<blood.PackageTrust>,
+) -> Option<NameEntry> {
+    if from == to || ix.entries.contains(to) { return Option<NameEntry>.None }
+    let Option.Some(entry) = ix.entries.lookup(from) else { return Option<NameEntry>.None }
+    let owner_path = UnitOrigin.path(entry.owner)
+    if owner_path != "" && owner_path != file && !staged.contains(owner_path) {
+        return Option<NameEntry>.None
+    }
+    let from_priv = from is BindKey.Item { scope: VisScope.Private { .. }, .. }
+    let to_priv = to is BindKey.Item { scope: VisScope.Private { .. }, .. }
+    if from_priv != to_priv && (!allow_vis_flip || owner_path != file) {
+        return Option<NameEntry>.None
+    }
+    if from_priv && to_priv && owner_path != "" && owner_path != file && pkg_id_of_path(ix.pkgs, owner_path) != pkg_id_of_path(ix.pkgs, file) {
+        return Option<NameEntry>.None
+    }
+    let _ = ix.entries.remove(from)
+    ix_drop_key_binding_side_tables(mut ix, from)
+    ix_file_drop_key(mut ix, owner_path, from)
+    seed_binding(mut ix, to, entry.lineage, entry.owner, trust)
+    Option<NameEntry>.Some(entry)
+}
+
+@inline
+@overflow(wrap)
+priv fn ix_fnv_mix(h: u64, part: u64) -> u64 {
+    (h ^ part) * std.hash.FNV_PRIME
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_item_with_scope(h_scope: u64, ns: str, name: str) -> u64 {
+    let h = ix_fnv_mix(std.hash.FNV_BASIS, 0u64)
+    let h = ix_fnv_mix(h, h_scope)
+    let h = ix_fnv_mix(h, std.Hash.hash(ns))
+    ix_fnv_mix(h, std.Hash.hash(name))
+}
+
+/// Hash matching `@derive(std.Hash)` for `BindKey.Item { scope: VisScope.Public, ns, name }`.
+@inline
+@overflow(wrap)
+priv fn ix_hash_public_item(ns: str, name: str) -> u64 {
+    hash_item_with_scope(ix_fnv_mix(std.hash.FNV_BASIS, 0u64), ns, name)
+}
+
+/// Hash matching `@derive(std.Hash)` for
+/// `BindKey.Item { scope: VisScope.Private { unit_path }, ns, name }`.
+@inline
+@overflow(wrap)
+priv fn hash_private_item(unit_path: str, ns: str, name: str) -> u64 {
+    let h_scope = ix_fnv_mix(ix_fnv_mix(std.hash.FNV_BASIS, 1u64), std.Hash.hash(unit_path))
+    hash_item_with_scope(h_scope, ns, name)
+}
+
+/// Hash matching `@derive(std.Hash)` for `CatalogName { ns, name }`.
+@inline
+@overflow(wrap)
+priv fn hash_catalog_name(ns: str, name: str) -> u64 {
+    let h = ix_fnv_mix(std.hash.FNV_BASIS, std.Hash.hash(ns))
+    ix_fnv_mix(h, std.Hash.hash(name))
+}
+
+/// Hash matching `@derive(std.Hash)` for `NsShortKey { pkg, ns, short }`.
+@inline
+@overflow(wrap)
+priv fn ix_hash_ns_short(pkg: blood.PackageId, ns: str, short: str) -> u64 {
+    let h = ix_fnv_mix(std.hash.FNV_BASIS, std.Hash.hash(pkg))
+    let h = ix_fnv_mix(h, std.Hash.hash(ns))
+    ix_fnv_mix(h, std.Hash.hash(short))
+}
+
+/// Probe `t` for a public `BindKey.Item` using a precomputed `ix_hash_public_item` hash,
+/// unpacking only slots whose 64-bit hash matches so misses never allocate.
+priv fn frozen_probe_public_item(
+    t: FrozenLookup<BindKey, Lineage>,
+    h: u64,
+    ns: str,
+    short: str,
+) -> Option<Lineage> {
+    let slots = t.slots.view_of()
+    let rows = t.rows.view_of()
+    let p = frozen_probe_start(slots, h)
+    while frozen_probe_next_row(mut p, slots, rows) is .Some((lo, hi)) {
+        let (held, lineage) = blood_core.unpacked<(BindKey, Lineage)>(rows[lo..hi]) ?? return .None
+        if held is .Item { scope: .Public, ns: kns, name: kn } && kns == ns && kn == short {
+            return .Some(lineage)
+        }
+    }
+    .None
+}
+
+/// Probe `t` for an own-file private `BindKey.Item` without cloning `file`, `ns`, or `short` on
+/// misses.
+priv fn frozen_probe_private_item(
+    t: FrozenLookup<BindKey, Lineage>,
+    file: str,
+    ns: str,
+    short: str,
+) -> Option<Lineage> {
+    let slots = t.slots.view_of()
+    let rows = t.rows.view_of()
+    let p = frozen_probe_start(slots, hash_private_item(file, ns, short))
+    while frozen_probe_next_row(mut p, slots, rows) is .Some((lo, hi)) {
+        let (held, lineage) = blood_core.unpacked<(BindKey, Lineage)>(rows[lo..hi]) ?? return .None
+        if held is .Item { scope: .Private { unit_path }, ns: kns, name: kn }
+            && unit_path == file && kns == ns && kn == short
+        {
+            return .Some(lineage)
+        }
+    }
+    .None
+}
+
+/// Probe `t` for `CatalogName { ns, name: short }` without cloning `ns` or `short` on misses.
+priv fn frozen_probe_catalog_privs(
+    t: FrozenLookup<CatalogName, Vec<(str, Lineage)>>,
+    ns: str,
+    short: str,
+) -> Option<Vec<(str, Lineage)>> {
+    let slots = t.slots.view_of()
+    let rows = t.rows.view_of()
+    let p = frozen_probe_start(slots, hash_catalog_name(ns, short))
+    while frozen_probe_next_row(mut p, slots, rows) is .Some((lo, hi)) {
+        let (held, cands) = blood_core.unpacked<(CatalogName, Vec<(str, Lineage)>)>(rows[lo..hi])
+            ?? return .None
+        if held.ns == ns && held.name == short { return .Some(move cands) }
+    }
+    .None
+}
+
+/// Whether the caller has already verified `pkg == pkg_id_of_path(ix.pkgs, file)`.
+@derive(Copy)
+priv enum FilePkgMatch {
+    Verified
+    Check
+}
+
+/// Probe `ix.frozen.{keys, privs}` for a private binding after live `ix.privs` missed.
+priv fn lookup_frozen_priv_pkg(
+    ix: NameIndex,
+    file: str,
+    pkg: blood.PackageId,
+    pkg_match: FilePkgMatch,
+    ns: str,
+    short: str,
+    trust: Option<blood.PackageTrust>,
+) -> ProbeHit {
+    if frozen_lookup_has_rows(ix.frozen.keys) && file != "" {
+        if frozen_probe_private_item(ix.frozen.keys, file, ns, short) is .Some(lineage) {
+            if pkg_match is .Verified || pkg_id_of_path(ix.pkgs, file) == pkg {
+                return .Hit { lineage }
+            }
+        }
+    }
+    if !frozen_lookup_has_rows(ix.frozen.privs) { return .Missing }
+    let .Some(cands) = frozen_probe_catalog_privs(ix.frozen.privs, ns, short) else {
+        return .Missing
+    }
+    // One owner per package, matching `lookup_priv_over`: skip other packages, and treat
+    // the highest-index same-package candidate as final so a denied owner never falls through.
+    let i = cands.len()
+    while i > 0u64 {
+        i -= 1u64
+        let cand = cands[i]
+        if pkg_id_of_path(ix.pkgs, cand.0) != pkg { continue }
+        let owner_trust = sv3_owner_trust(ix.pkgs, cand.0)
+        let gate = ix_priv_gate(cand.0, cand.1, owner_trust, false, false, file, ns, short, trust)
+        return ix_probe_priv_hit(gate) ?? .Missing
+    }
+    .Missing
+}
+
+@inline
+@overflow(wrap)
+priv fn ix_find_public_item(entries: Map<BindKey, NameEntry>, h: u64, ns: str, short: str) -> Option<u64> {
+    (try entries.find(h, |k: BindKey| -> bool {
+        k is BindKey.Item { scope: VisScope.Public, ns: kns, name: kn } && kns == ns && kn == short
+    })).ok()
+}
+
+@inline
+@overflow(wrap)
+priv fn ix_find_priv_item(privs: Map<NsShortKey, PrivOwner>, h: u64, pkg: blood.PackageId, ns: str, short: str) -> Option<u64> {
+    (try privs.find(h, |k: NsShortKey| -> bool {
+        k.pkg == pkg && k.ns == ns && k.short == short
+    })).ok()
+}
+
+@derive(Copy)
+priv enum PublicHit {
+    Live { index: u64, lineage: Lineage }
+    Frozen { lineage: Lineage }
+}
+
+/// Exact live-then-frozen lookup for `BindKey.Item { scope: VisScope.Public, ns, name: short }`
+/// without trying `blood.testing_alias` and without cloning on the live-table path.
+priv fn find_public_slot_exact(ix: NameIndex, ns: str, short: str) -> Option<PublicHit> {
+    let h = ix_hash_public_item(ns, short)
+    if ix_find_public_item(ix.entries, h, ns, short) is .Some(i) {
+        return .Some(.Live { index: i, lineage: ix.entries.values_view()[i].lineage })
+    }
+    if frozen_lookup_has_rows(ix.frozen.keys) {
+        if frozen_probe_public_item(ix.frozen.keys, h, ns, short) is .Some(lineage) {
+            return .Some(.Frozen { lineage })
+        }
+    }
+    .None
+}
+
+/// Look up `BindKey.Item { scope: VisScope.Public, ns, name: short }` in `ix` without cloning
+/// `ns` or `short` on the common live-table hit/miss path.
+priv fn find_public_slot(ix: NameIndex, ns: str, short: str) -> Option<PublicHit> {
+    if find_public_slot_exact(ix, ns, short) is .Some(hit) { return .Some(hit) }
+    if ix_may_be_testing_alias(ns, short) {
+        let .Some((ans, ashort)) = testing_alias_parts(ns, short) else { return .None }
+        return find_public_slot_exact(ix, ans, ashort)
+    }
+    .None
+}
+
+priv fn ix_lookup_public_parts(ix: NameIndex, ns: str, short: str) -> ProbeHit {
+    match find_public_slot(ix, ns, short) {
+        .Some(.Live { lineage, .. }) | .Some(.Frozen { lineage }) => .Hit { lineage }
+        .None => .Missing
+    }
+}
+
+/// Split `full` at its last dot and look up the public binding via `ix_lookup_public_parts`.
+priv fn ix_lookup_public(ix: NameIndex, full: str) -> ProbeHit {
+    let i = ing_last_dot(full)
+    if i < full.len { ix_lookup_public_parts(ix, full[0u64..i], full[i + 1u64..full.len]) }
+    else { ix_lookup_public_parts(ix, "", full) }
+}
+
+/// Look up a private binding in `ix.privs` without cloning `ns` or `short`.
+priv fn ix_probe_priv_parts(ix: NameIndex, pkg: blood.PackageId, ns: str, short: str, file: str, trust: Option<blood.PackageTrust>, include_file_only: bool) -> PrivProbe {
+    let h = ix_hash_ns_short(pkg, ns, short)
+    let .Some(i) = ix_find_priv_item(ix.privs, h, pkg, ns, short) else { return .Absent }
+    let owner = ix.privs.values_view()[i]
+    ix_priv_gate(owner.file, owner.lineage, owner.trust, owner.file_only, include_file_only, file, ns, short, trust)
+}
+
+/// Look up an exact `BindKey` in `ix` in O(1).
+priv fn lookup_key(ix: NameIndex, key: BindKey) -> ProbeHit {
+    match ix.entries.index_of_opt(key) {
+        Option.Some(i) => {
+            let NameEntry { lineage, .. } = ix.entries.values.get(i)
+            ProbeHit.Hit { lineage }
+        }
+        Option.None => if ix.frozen.keys.probe(key) is .Some(lineage) { .Hit { lineage } } else { lookup_key_alias(ix, key) }
+    }
+}
+
+/// Dual-accept: a public `std.test.*` / `std.testing.*` name answers under both spellings
+/// while the two namespaces are one definition (`blood.testing_alias`).
+/// Only a public miss pays the retry; a hit is the same one-entry probe as before.
+/// True iff `blood.declared_join(ns, name)` can start with `"std.test."` or `"std.testing."`.
+@inline
+priv fn ix_may_be_testing_alias(ns: str, name: str) -> bool {
+    if ns.len == 0u64 {
+        return name.len >= 9u64 && name.byte(0u64) == 's' && (name.starts_with("std.test.") || name.starts_with("std.testing."))
+    }
+    if ns.len < 3u64 || ns.byte(0u64) != 's' { return false }
+    if ns.len == 3u64 {
+        return ns == "std" && name.len >= 5u64 && (name.starts_with("test.") || name.starts_with("testing."))
+    }
+    if ns.len < 8u64 { return false }
+    if ns.len == 8u64 { return ns == "std.test" }
+    if ns.len == 11u64 { return ns == "std.testing" || ns.starts_with("std.test.") }
+    ns.starts_with("std.test.") || ns.starts_with("std.testing.")
+}
+
+priv fn testing_alias_parts(ns: str, name: str) -> Option<(str, str)> {
+    if !ix_may_be_testing_alias(ns, name) { return .None }
+    let full: str = blood.declared_join(ns, name)
+    let Option.Some(alias) = blood.testing_alias(full) else { return .None }
+    .Some(ing_split_qualified(alias))
+}
+
+priv fn lookup_key_alias(ix: NameIndex, key: BindKey) -> ProbeHit {
+    let BindKey.Item { scope: VisScope.Public, ns, name } = key else { return ProbeHit.Missing }
+    let .Some((ans, ashort)) = testing_alias_parts(ns, name) else { return ProbeHit.Missing }
+    let alt = BindKey.Item { scope: VisScope.Public, ns: ans, name: ashort }
+    match ix.entries.index_of_opt(alt) {
+        Option.Some(i) => {
+            let NameEntry { lineage, .. } = ix.entries.values.get(i)
+            ProbeHit.Hit { lineage }
+        }
+        Option.None => if ix.frozen.keys.probe(alt) is .Some(lineage) { .Hit { lineage } } else { .Missing }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum PrivProbe {
+    Found { lineage: Lineage }
+    Denied
+    Absent
+}
+
+/// Single private-visibility gate for a same-package candidate: returns `Found` for the owning
+/// file or a kin sibling (when not blocked by `file_only`), and `Denied` otherwise.
+priv fn ix_priv_gate(
+    owner_file: str,
+    owner_lineage: Lineage,
+    owner_trust: Option<blood.PackageTrust>,
+    file_only: bool,
+    include_file_only: bool,
+    file: str,
+    ns: str,
+    short: str,
+    trust: Option<blood.PackageTrust>,
+) -> PrivProbe {
+    if owner_file == file { return .Found { lineage: owner_lineage } }
+    if file_only && !include_file_only { return .Denied }
+    if ix_priv_kin(file, owner_file, blood.declared_join(ns, short), trust, owner_trust) {
+        .Found { lineage: owner_lineage }
+    } else { .Denied }
+}
+
+priv fn ix_probe_priv_hit(p: PrivProbe) -> Option<ProbeHit> {
+    match p {
+        .Found { lineage } => .Some(.Hit { lineage })
+        .Denied => .Some(.Missing)
+        .Absent => .None
+    }
+}
+
+priv fn ix_probe_priv_owner(owner_file: str, owner_lineage: Lineage, owner_trust: Option<blood.PackageTrust>, file: str, ns: str, short: str, trust: Option<blood.PackageTrust>) -> ProbeHit {
+    ix_probe_priv_hit(ix_priv_gate(owner_file, owner_lineage, owner_trust, false, true, file, ns, short, trust)) ?? .Missing
+}
+
+/// R1 admits one owner per package and declaration. An existing `ix.privs` owner is final:
+/// `Found` when access is allowed, `Denied` when blocked by `file_only` (unless `include_file_only`)
+/// or trust realm, and `Absent` only when no owner is recorded in `ix.privs`.
+priv fn ix_probe_priv(ix: NameIndex, pk: NsShortKey, file: str, trust: Option<blood.PackageTrust>, include_file_only: bool) -> PrivProbe {
+    let .Some(owner) = ix.privs.get_view(pk) else { return .Absent }
+    ix_priv_gate(owner.file, owner.lineage, owner.trust, owner.file_only, include_file_only, file, pk.ns, pk.short, trust)
+}
+
+/// Law S1: a sibling's `priv` is in reach only from a file of its own trust realm (`realm_def_trusted`),
+/// so an application file that writes `namespace blood.x;` or `namespace std.sys;` never reaches a
+/// compiler or std `priv fn` (TEAR-H4-1). Each side keeps its own trust: `file_trust` is the
+/// caller's, `owner_trust` the trust stored with the owner's binding, so neither overwrites the
+/// other (which turned a `User` caller into `false == false => true`, and a `User`-trusted
+/// `compiler/` spoof into a real compiler sibling).
+priv fn ix_priv_kin(file: str, owner: str, home: str, file_trust: Option<blood.PackageTrust>, owner_trust: Option<blood.PackageTrust>) -> bool {
+    blood.resolve.realm_bridges(blood.resolve.realm_def_trusted(file, home, file_trust)) == blood.resolve.realm_bridges(blood.resolve.realm_def_trusted(owner, home, owner_trust))
+}
+
+/// Whether `ix_lookup_other_priv_owner` searches all sibling `priv` owners or only `file_only`
+/// rows (which exist solely in live `ix.privs`, never in `ix.frozen.privs`).
+@derive(Copy)
+priv enum PrivOwnerScope { Any, FileOnly }
+
+/// Look up a same-package `priv` item owned by another file for `(ns, short)` in `ix` (live
+/// `ix.privs`, then `ix.frozen.privs` when `scope` is `.Any`), matching R1 single-owner precedence
+/// and trust-realm isolation (`ix_priv_kin`). Excludes the caller's own file, test/prop lineages,
+/// and cross-realm owners so diagnostic hints never leak private items across packages or realms.
+priv fn ix_lookup_other_priv_owner(
+    ix: NameIndex,
+    file: str,
+    pkg: blood.PackageId,
+    ns: str,
+    short: str,
+    trust: Option<blood.PackageTrust>,
+    scope: PrivOwnerScope,
+) -> Option<PrivOwner> {
+    if ix.privs.len() > 0u64 {
+        let h = ix_hash_ns_short(pkg, ns, short)
+        if ix_find_priv_item(ix.privs, h, pkg, ns, short) is Option.Some(i) {
+            let owner = ix.privs.values_view()[i]
+            if scope is .FileOnly && !owner.file_only { return Option.None }
+            if ix.test_lineages.contains(owner.lineage) { return Option.None }
+            if file != "" && owner.file == file { return Option.None }
+            if !ix_priv_kin(file, owner.file, blood.declared_join(ns, short), trust, owner.trust) {
+                return Option.None
+            }
+            return Option.Some(PrivOwner {
+                file: owner.file.clone(),
+                lineage: owner.lineage,
+                trust: owner.trust,
+                file_only: owner.file_only,
+            })
+        }
+    }
+    if scope is .FileOnly || ix.frozen.privs.slots.len() == 0u64 { return Option.None }
+    let .Some(cands) = ix.frozen.privs.probe(CatalogName { ns: ns.clone(), name: short.clone() }) else {
+        return Option.None
+    }
+    let i = cands.len()
+    while i > 0u64 {
+        i -= 1u64
+        let cand = cands[i]
+        if pkg_id_of_path(ix.pkgs, cand.0) != pkg { continue }
+        if ix.test_lineages.contains(cand.1) { return Option.None }
+        if file != "" && cand.0 == file { return Option.None }
+        let owner_trust = sv3_owner_trust(ix.pkgs, cand.0)
+        if !ix_priv_kin(file, cand.0, blood.declared_join(ns, short), trust, owner_trust) {
+            return Option.None
+        }
+        return Option.Some(PrivOwner { file: cand.0.clone(), lineage: cand.1, trust: owner_trust, file_only: false })
+    }
+    Option.None
+}
+
+/// What the M2 binder asks of the names it binds against: one key and the sibling `priv` owner of `pk`.
+pub trait NameLookup {
+    fn hit(n: Self, key: BindKey) -> ProbeHit
+    fn hit_public(n: Self, full: str) -> ProbeHit
+    fn hit_public_parts(n: Self, ns: str, short: str) -> ProbeHit
+    fn fast_miss(n: Self) -> bool
+    fn lookup_priv_pkg(n: Self, file: str, pkg: blood.PackageId, ns: str, short: str, trust: Option<blood.PackageTrust>) -> ProbeHit
+    fn pkg_id(n: Self, file: str) -> blood.PackageId
+}
+
+impl NameLookup for NameIndex {
+    fn hit(n: Self, key: BindKey) -> ProbeHit { lookup_key(n, key) }
+    fn hit_public(n: Self, full: str) -> ProbeHit {
+        ix_lookup_public(n, full)
+    }
+    fn hit_public_parts(n: Self, ns: str, short: str) -> ProbeHit {
+        ix_lookup_public_parts(n, ns, short)
+    }
+    fn fast_miss(n: Self) -> bool { let _ = n; true }
+    fn lookup_priv_pkg(n: Self, file: str, pkg: blood.PackageId, ns: str, short: str, trust: Option<blood.PackageTrust>) -> ProbeHit {
+        if n.privs.len() > 0 {
+            if ix_probe_priv_hit(ix_probe_priv_parts(n, pkg, ns, short, file, trust, false)) is .Some(hit) { return hit }
+        }
+        lookup_frozen_priv_pkg(n, file, pkg, .Check, ns, short, trust)
+    }
+    fn pkg_id(n: Self, file: str) -> blood.PackageId { pkg_id_of_path(n.pkgs, file) }
+}

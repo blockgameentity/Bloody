@@ -1,0 +1,361 @@
+namespace csv
+
+@cold
+@overflow(wrap)
+priv fn count_newlines(data: [u8], from: u64, to: u64) -> u64 {
+    let n: u64 = 0; let i = from
+    while i < to {
+        let ch = data[i]
+        if ch == '\n' || (ch == '\r' && (i + 1 >= to || data[i + 1] != '\n')) { n += 1 }
+        i += 1
+    }
+    n
+}
+
+priv fn line_of(data: [u8], from: u64, to: u64, base: u64) -> u64 { base + count_newlines(data, from, to) }
+
+/// `o` with line tracking forced on. Exact-error scans then report absolute 1-based lines and
+/// byte offsets straight from `scan_row`, so no caller shifts (and double-shifts) them again.
+@inline(always)
+priv fn exact_line_opts(o: Options) -> Options {
+    Options {
+        delimiter: o.delimiter,
+        quote: o.quote,
+        strict_quotes: o.strict_quotes,
+        max_field_bytes: o.max_field_bytes,
+        max_fields_per_row: o.max_fields_per_row,
+        track_lines: true,
+    }
+}
+
+/// Absolute 1-based line at byte `at`, whether or not the caller asked for line tracking.
+priv fn line_at(data: [u8], start_at: u64, start_line: u64, at: u64) -> u64 {
+    if start_at == at { start_line } else { line_of(data, start_at, at, start_line) }
+}
+
+priv fn shift_err_line(e: Error, delta: u64) -> Error {
+    if delta == 0 { return e }
+    match e {
+        Error.UnclosedQuote { line, offset } => Error.UnclosedQuote { line: line + delta, offset },
+        Error.BareQuote { line, offset } => Error.BareQuote { line: line + delta, offset },
+        Error.TrailingAfterQuote { line, offset } => Error.TrailingAfterQuote { line: line + delta, offset },
+        Error.FieldTooLarge { line, offset } => Error.FieldTooLarge { line: line + delta, offset },
+        Error.TooManyFields { line, offset } => Error.TooManyFields { line: line + delta, offset },
+    }
+}
+
+/// Translate a relative parse error to the input's 1-based byte coordinates.
+pub fn Error.shifted(e: Error, delta: u64) -> Error {
+    if delta == 0 { return e }
+    match e {
+        Error.UnclosedQuote { line, offset } => Error.UnclosedQuote { line, offset: offset + delta },
+        Error.BareQuote { line, offset } => Error.BareQuote { line, offset: offset + delta },
+        Error.TrailingAfterQuote { line, offset } => Error.TrailingAfterQuote { line, offset: offset + delta },
+        Error.FieldTooLarge { line, offset } => Error.FieldTooLarge { line, offset: offset + delta },
+        Error.TooManyFields { line, offset } => Error.TooManyFields { line, offset: offset + delta },
+    }
+}
+@inline(always)
+@overflow(wrap)
+priv fn skip_cr(data: [u8], at: u64) -> u64 { if at + 1 < data.len && data[at + 1] == '\n' { at + 2 } else { at + 1 } }
+
+@inline(always)
+priv fn can_probe(o: Options) -> bool {
+    let d = o.delimiter
+    let q = o.quote
+    d != q && d != '\n' && d != '\r' && q != '\n' && q != '\r' && o.max_fields_per_row > 0
+}
+
+@inline(always)
+priv fn is_bad_opts(data_len: u64, o: Options) -> bool {
+    !can_probe(o) || o.max_field_bytes < 64 || o.max_fields_per_row < 65 || data_len < 64
+}
+
+@inline(always)
+priv fn row_is_complete(data: [u8], next: u64, o: Options, eof: bool) -> bool {
+    if eof { return true }
+    if next < data.len { return true }
+    next == data.len && data.len > 0 && data[data.len - 1] == '\n'
+        && o.delimiter != '\n' && o.quote != '\n'
+}
+
+/// One plain (unquoted) field's run from `from`, which may still spend `remaining` bytes of
+/// `max_field_bytes`: the byte that ends the field, and, under `strict_quotes`, the first bare
+/// quote before it (`end` itself when there is none). The plain-field rule, its cap and its
+/// strict check live here once for the cold row walker and the streaming probe.
+@inline(always)
+@overflow(wrap)
+priv fn plain_run(data: [u8], from: u64, remaining: u64, o: Options) -> (u64, u64) {
+    let lim = data.len
+    let cap_end = if lim > from && lim - from > remaining { from + remaining + 1 } else { lim }
+    let d = o.delimiter
+    let end = from
+    let fast_lim = if cap_end > from && cap_end - from > 16 { from + 16 } else { cap_end }
+    while end < fast_lim {
+        let b = data[end]
+        if b == d || b == '\n' || b == '\r' { break }
+        end += 1
+    }
+    if end == fast_lim && end < cap_end {
+        end = std.bytes.find_byte3(data, end, cap_end, d, '\n', '\r')
+    }
+    let quote = if o.strict_quotes {
+        let quote_end = if end - from > remaining { from + remaining } else { end }
+        let found = std.bytes.find_byte(data, from, quote_end, o.quote)
+        if found < quote_end { found } else { end }
+    } else { end }
+    (end, quote)
+}
+
+/// Exact LF / bare-CR / CRLF line count inside `mask` of a 64-byte window (2x `u8x32`) via popcount.
+@inline(always)
+@overflow(wrap)
+priv fn block_breaks_32(v0: simd<u8, 32>, v1: simd<u8, 32>, mask: u64, data: [u8], base: u64) -> u64 {
+    let lf = (v0 == '\n').bitmask().to_u64() | ((v1 == '\n').bitmask().to_u64() << 32)
+    let cr = (v0 == '\r').bitmask().to_u64() | ((v1 == '\r').bitmask().to_u64() << 32)
+    let crm = cr & mask
+    let lf_next = if (crm >> 63) != 0 && base < data.len && data.len - base > 64 && data[base + 64] == '\n' { 1u64 << 63 } else { 0 }
+    ((lf & mask) | (crm & ~((lf >> 1) | lf_next))).popcount()
+}
+
+/// The record grammar consumes one field at a time. Only a chunk boundary
+/// suspends it: no span or borrowed slice survives a feed or compaction.
+@derive(Copy)
+priv enum RecordPhase { Start, Plain, Quoted, AfterQuote, Separator, AfterCr }
+
+@derive(Copy)
+priv struct RecordState {
+    priv phase: RecordPhase
+    priv spent: u64
+    priv fields: u64
+}
+
+@inline(always)
+priv fn record_start(fields: u64) -> RecordState {
+    RecordState { phase: .Start, spent: 0, fields }
+}
+
+@derive(Copy)
+priv enum RecordEvent {
+    More
+    Invalid { error: Error, at: u64 }
+    Field { start: u64, end: u64, quoting: Quoting, lines: u64 }
+    End { next: u64, lines: u64 }
+}
+
+@overflow(wrap)
+priv fn quoted_run_64(data: [u8], from: u64, remaining: u64, quote: u8) -> (u64, Quoting, u64, bool) {
+    let lim64 = data.len - 64
+    let at = from
+    let lines: u64 = 0
+    let kind = Quoting.Quoted
+    while at <= lim64 && at - from <= remaining {
+        let w = data[at..at + 64]
+        let v0 = std.simd.u8x32.load(w, 0)
+        let v1 = std.simd.u8x32.load(w, 32)
+        let m0 = ((v0 == quote) | (v0 == '\n') | (v0 == '\r')).bitmask()
+        let m1 = ((v1 == quote) | (v1 == '\n') | (v1 == '\r')).bitmask()
+        if (m0 | m1) == 0 {
+            at += 64
+            continue
+        }
+        let q = (v0 == quote).bitmask().to_u64() | ((v1 == quote).bitmask().to_u64() << 32)
+        let parity = prefix_xor_carry(q, 0)
+        let past = parity & ~q
+        let n = if past != 0 { past.trailing_zeros() - 1 } else { 64 - (parity >> 63) }
+        let inside = n.mask_below()
+        if (q & inside) != 0 { kind = .Escaped }
+        lines += block_breaks_32(v0, v1, inside, data, at)
+        at += n
+        if past != 0 { return (at, kind, lines, true) }
+    }
+    (at, kind, lines, false)
+}
+
+/// Find the first unmatched quote. An odd quote at lane 63 belongs to
+/// the next run until its following byte decides whether it is doubled.
+/// The closing quote itself never spends a byte of the field allowance.
+@inline(always)
+@overflow(wrap)
+priv fn quoted_run(data: [u8], from: u64, remaining: u64, quote: u8) -> (u64, Quoting, u64) {
+    let len = data.len
+    if from >= len { return (from, .Quoted, 0) }
+    let at = from
+    let lines: u64 = 0
+    let kind = Quoting.Quoted
+    if len - at >= 64 {
+        let (na, nk, nl, closed) = quoted_run_64(data, at, remaining, quote)
+        if closed || na - from > remaining || na >= len { return (na, nk, nl) }
+        at = na; kind = nk; lines = nl
+    }
+    if len - at >= 16 {
+        let lim16 = len - 16
+        while at <= lim16 {
+            let v16 = std.simd.u8x16.load(data, at)
+            if ((v16 == quote) | (v16 == '\n') | (v16 == '\r')).bitmask() != 0 { break }
+            at += 16
+        }
+    }
+    while at < len {
+        let ch = data[at]
+        if ch == quote {
+            if at + 1 < len && data[at + 1] == quote {
+                kind = .Escaped
+                at += 2
+            } else {
+                return (at, kind, lines)
+            }
+        } else {
+            if ch == '\n' || (ch == '\r' && (at + 1 >= len || data[at + 1] != '\n')) {
+                lines += 1
+            }
+            at += 1
+        }
+    }
+    (at, kind, lines)
+}
+
+/// In a probe, "at" is the shortest prefix that proves a boundary or
+/// error. The contiguous replay supplies exact spans and error locations.
+@overflow(wrap)
+priv fn record_event(data: [u8], from: u64, line: u64, o: Options, eof: bool, mut st: RecordState) -> RecordEvent {
+    let i = from
+    let limit = o.max_field_bytes
+    let kind = Quoting.Plain
+    let lines: u64 = 0
+    if st.phase is .AfterCr {
+        if i == data.len { return .More }
+        return .End { next: i + 1, lines: 1 }
+    }
+    if st.phase is .Separator {
+        if i == data.len { return .End { next: i, lines: 0 } }
+        if data[i] == o.delimiter {
+            i += 1
+            st.phase = .Start
+            st.spent = 0
+        }
+    }
+    if st.phase is .Start && i < data.len && st.fields == 0 {
+        let b = data[i]
+        if (b == '\n' || b == '\r') && b != o.delimiter && b != o.quote { st.phase = .Separator }
+    }
+    if st.phase is .Separator {
+        if data[i] == '\r' {
+            if !eof {
+                if i + 1 == data.len {
+                    st.phase = .AfterCr
+                    return .More
+                }
+                // Include one lookahead byte. Replay leaves it for the next record on bare CR.
+                return .End { next: i + 2, lines: 1 }
+            }
+            return .End { next: skip_cr(data, i), lines: 1 }
+        }
+        return .End { next: i + 1, lines: 1 }
+    }
+    let start = i
+    if st.fields >= o.max_fields_per_row {
+        return .Invalid { error: Error.TooManyFields { line, offset: i + 1 }, at: i }
+    }
+    if st.phase is .Start {
+        if i == data.len && !eof { return .More }
+        if i < data.len && data[i] == o.quote {
+            st.phase = .Quoted
+            i += 1
+        } else {
+            st.phase = .Plain
+        }
+    }
+    let large = Error.FieldTooLarge { line, offset: start + 1 }
+    if st.phase is .AfterQuote {
+        if i == data.len { return .More }
+        if data[i] == o.quote {
+            if limit - st.spent < 2 { return .Invalid { error: large, at: i + 1 } }
+            st.spent += 2
+            st.phase = .Quoted
+            i += 1
+        }
+    }
+    if st.phase is .Quoted {
+        let remaining = limit - st.spent
+        let (close, quoting, extra) = quoted_run(data, i, remaining, o.quote)
+        if close - i > remaining {
+            // A quote at the limit is legal until its mate proves it is payload.
+            let over = i + remaining
+            let cut = if data[over] == o.quote && over + 1 < data.len { over + 2 } else { over + 1 }
+            return .Invalid { error: large, at: cut }
+        }
+        st.spent += close - i
+        if close == data.len {
+            if !eof { return .More }
+            return .Invalid { error: Error.UnclosedQuote { line, offset: start + 1 }, at: close }
+        }
+        kind = quoting
+        lines = extra
+        i = close + 1
+        st.phase = .AfterQuote
+        if i == data.len && !eof { return .More }
+    }
+    if st.phase is .AfterQuote && i < data.len {
+        let b = data[i]
+        if b != o.delimiter && b != '\n' && b != '\r' {
+            if o.strict_quotes {
+                return .Invalid { error: Error.TrailingAfterQuote { line: line + lines, offset: i + 1 }, at: i + 1 }
+            }
+            // Lenient trailing text turns the entire field, outer quotes included, into plain bytes.
+            if limit - st.spent < 2 { return .Invalid { error: large, at: i + 1 } }
+            st.spent += 2
+            st.phase = .Plain
+            kind = .Plain
+        }
+    }
+    if st.phase is .Plain {
+        let remaining = limit - st.spent
+        let (stop, bare) = plain_run(data, i, remaining, o)
+        if bare < stop { return .Invalid { error: Error.BareQuote { line, offset: bare + 1 }, at: bare + 1 } }
+        if stop - i > remaining { return .Invalid { error: large, at: i + remaining + 1 } }
+        st.spent += stop - i
+        i = stop
+        if i == data.len && !eof { return .More }
+    }
+    st.fields += 1
+    st.phase = .Separator
+    .Field { start, end: i, quoting: kind, lines }
+}
+
+/// The same events drive the incremental probe and the exact tail of the
+/// SIMD scan. The probe never invokes a sink or rescans a previous chunk.
+priv fn probe_record(data: [u8], from: u64, o: Options, mut st: RecordState) -> Option<u64> {
+    let at = from
+    loop {
+        match record_event(data, at, 0, o, false, mut st) {
+            .More => return .None,
+            .Invalid { at: cut, .. } => return .Some(cut),
+            .Field { end, .. } => at = end,
+            .End { next, .. } => return .Some(next),
+        }
+    }
+}
+
+@cold
+priv fn finish_one_cold_row<S: FieldSink>(data: [u8], p: u64, fields: u64, line: u64, o: Options, mut sink: S, unesc: Unescape, mut scratch: [u8], mut overflow: std.bytes.Bytes) -> Row fails { Error } {
+    let st = record_start(fields)
+    let at = p
+    let current = line
+    loop {
+        match record_event(data, at, current, o, true, mut st) {
+            .More => fail Error.UnclosedQuote { line: current, offset: at + 1 },
+            .Invalid { error, .. } => fail error,
+            .Field { start, end, quoting, lines } => {
+                if quoting is .Plain {
+                    emit_raw(mut sink, data, o, start, end, .Plain)
+                } else {
+                    emit_quoted(mut sink, data, o, start + 1, end - 1, quoting, unesc, mut scratch, mut overflow)
+                }
+                current += lines
+                at = end
+            },
+            .End { next, lines } => return Row { next, fields: st.fields, line: current + lines },
+        }
+    }
+}

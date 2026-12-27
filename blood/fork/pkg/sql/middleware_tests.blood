@@ -1,0 +1,1644 @@
+/// Unit tests for `pkg/sql/middleware.blood`, `pkg/sql/retry.blood`, and `pkg/sql/recorder.blood`:
+/// `Recorder`, `ReadOnly`, `QueryBudget`, `SlowLog`, `is_retryable`, and `tx_retry`/`tx_retry_write`/`tx_retry_with`.
+namespace sql.tests
+
+priv struct MwClockState {
+    priv readings: Vec<u64>,
+    priv at: u64,
+    priv last: u64,
+}
+
+priv service MwClockCtrl {
+    fn push_ns(ns: u64)
+}
+
+priv layer MwClock: std.sys.Clock, MwClockCtrl {
+    let state: std.sync.Mutex<MwClockState> = std.sync.Mutex.new<MwClockState>(MwClockState {
+        readings: Vec.new<u64>(),
+        at: 0u64,
+        last: 0u64,
+    })
+
+    fn now() -> u64 {
+        state.with(|mut st: MwClockState| -> u64 {
+            if st.at < st.readings.len() {
+                let v: u64 = st.readings[st.at]
+                st.at += 1u64
+                st.last = v
+                v
+            } else {
+                st.last
+            }
+        })
+    }
+
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: 0i64 }
+    }
+
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        0i64
+    }
+
+    fn sleep(_d: std.time.Duration) {}
+
+    fn push_ns(ns: u64) {
+        state.with(|mut st: MwClockState| -> () { st.readings.push(ns) })
+    }
+}
+
+@derive(Eq, Show)
+priv enum MwLogVal {
+    Str(str),
+    Uint(u64),
+    Other,
+}
+
+@derive(Eq, Show)
+priv struct MwLogField {
+    priv key: str,
+    priv value: MwLogVal,
+}
+
+@derive(Eq, Show)
+priv struct MwLogEntry {
+    priv level: std.log.Level,
+    priv target: str,
+    priv has_ctx: bool,
+    priv msg: str,
+    priv fields: Vec<MwLogField>,
+}
+
+priv struct MwLogState {
+    priv enabled: bool,
+    priv entries: Vec<MwLogEntry>,
+    priv checks: u64,
+    priv warn_slow_checks: u64,
+}
+
+priv service MwLogBufCtrl {
+    fn set_enabled(on: bool)
+    fn drain() -> Vec<MwLogEntry>
+    fn drain_checks() -> (u64, u64)
+}
+
+priv layer MwLogBuf: std.Log, MwLogBufCtrl {
+    let state: std.sync.Mutex<MwLogState> = std.sync.Mutex.new<MwLogState>(MwLogState {
+        enabled: true,
+        entries: Vec.new<MwLogEntry>(),
+        checks: 0u64,
+        warn_slow_checks: 0u64,
+    })
+
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        state.with(|mut st: MwLogState| -> bool {
+            st.checks += 1u64
+            if level is .Warn && target == "sql.slow" {
+                st.warn_slow_checks += 1u64
+            }
+            st.enabled
+        })
+    }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let out: Vec<MwLogField> = Vec.with_capacity<MwLogField>(fields.len())
+        for i in 0u64..fields.len() {
+            let item: MwLogField = match fields[i] {
+                .Str(k, v) => MwLogField { key: k.to_owned(), value: MwLogVal.Str(v.to_owned()) },
+                .Uint(k, v) => MwLogField { key: k.to_owned(), value: MwLogVal.Uint(v) },
+                .Int(k, _) => MwLogField { key: k.to_owned(), value: MwLogVal.Other },
+                .Float(k, _) => MwLogField { key: k.to_owned(), value: MwLogVal.Other },
+                .Bool(k, _) => MwLogField { key: k.to_owned(), value: MwLogVal.Other },
+            }
+            out.push(move item)
+        }
+        let entry: MwLogEntry = MwLogEntry {
+            level,
+            target: target.clone(),
+            has_ctx: ctx is Option.Some,
+            msg: msg.clone(),
+            fields: move out,
+        }
+        state.with(|mut st: MwLogState| -> () { st.entries.push(entry.clone()) })
+    }
+
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        Option.None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+
+    fn set_enabled(on: bool) {
+        state.with(|mut st: MwLogState| -> () { st.enabled = on })
+    }
+
+    fn drain() -> Vec<MwLogEntry> {
+        state.with(|mut st: MwLogState| -> Vec<MwLogEntry> {
+            let out: Vec<MwLogEntry> = st.entries.clone()
+            st.entries.clear()
+            out
+        })
+    }
+
+    fn drain_checks() -> (u64, u64) {
+        state.with(|mut st: MwLogState| -> (u64, u64) {
+            let checks: u64 = st.checks
+            let warn_slow_checks: u64 = st.warn_slow_checks
+            st.checks = 0u64
+            st.warn_slow_checks = 0u64
+            (checks, warn_slow_checks)
+        })
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum MwAppErr {
+    Domain,
+}
+
+priv fn mw_sample_rows(col: str, v: sql.Val) -> sql.Rows {
+    let cols: Vec<str> = Vec.new<str>()
+    cols.push(col.clone())
+    let vals: Vec<sql.Val> = Vec.new<sql.Val>()
+    vals.push(v.clone())
+    let items: Vec<sql.Record> = Vec.new<sql.Record>()
+    items.push(sql.Record { vals })
+    sql.Rows { columns: cols, items }
+}
+
+priv fn mw_pure_insert(tag: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("INSERT INTO t(tag) VALUES (?)", [sql.text(tag)])?
+}
+
+priv fn mw_inner_retry_helper() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_retry(3u64, |mut sp: sql.Tx| -> Result<i64, sql.Error> {
+        let sp_id: u64 = sp.id()
+        try {
+            provide { sql.InTx(sp_id) } {
+                sql.exec("INSERT INTO nested VALUES (1)", [])?
+            }
+        }
+    })?
+}
+
+priv fn mw_budget_retry_helper() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_retry(4u64, |mut tx: sql.Tx| -> Result<i64, sql.Error> {
+        try tx.exec(sql.frag("UPDATE t SET x = 1"))
+    })?
+}
+
+priv fn mw_sp_noop() needs { sql.Db } fails { sql.Error } {
+    sql.savepoint() { () }?
+}
+
+priv fn mw_sp_const_7() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.savepoint() { 7i64 }?
+}
+
+priv fn mw_sp_over_budget() needs { sql.Db, sql.QueryBudgetCtrl } fails { sql.Error } {
+    sql.savepoint() {
+        let _ = sql.exec("UPDATE t SET x = 1", [])?
+        assert sql.QueryBudgetCtrl.used() == 1u64
+        let _ = sql.exec("UPDATE t SET x = 2", [])?
+        ()
+    }?
+}
+
+priv fn mw_sp_ro_write_rejected() -> bool needs { sql.Db } fails { sql.Error } {
+    try {
+        sql.savepoint() {
+            let _ = sql.exec("UPDATE t SET x = 1", [])?
+            ()
+        }?
+        false
+    } catch {
+        sql.Error.Usage => true,
+        e => fail e,
+    }
+}
+
+priv fn mw_budget_run_outer_tx() needs { sql.Db, sql.QueryBudgetCtrl } fails { sql.Error } {
+    sql.tx(|mut outer: sql.Tx| -> () {
+        mw_budget_in_tx_savepoint_probe(outer.id())?
+    })?
+}
+
+priv fn mw_budget_in_tx_savepoint_probe(oid: u64) needs { sql.Db, sql.QueryBudgetCtrl } fails { sql.Error } {
+    let (u0, over_budget, u1, r1) = provide { sql.InTx(oid) } {
+        mw_sp_noop()?
+        let u0: u64 = sql.QueryBudgetCtrl.used()
+        let over_budget: bool = try {
+            mw_sp_over_budget()?
+            false
+        } catch {
+            sql.Error.Usage => true,
+            e => fail e,
+        }
+        let u1: u64 = sql.QueryBudgetCtrl.used()
+        let r1: u64 = sql.QueryBudgetCtrl.remaining()
+        mw_sp_noop()?
+        (u0, over_budget, u1, r1)
+    }
+    assert u0 == 0u64
+    assert over_budget
+    assert u1 == 1u64
+    assert r1 == 0u64
+}
+
+priv fn mw_ro_in_tx_savepoint_probe(oid: u64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let (value, rejected) = provide { sql.InTx(oid) } {
+        let value: i64 = mw_sp_const_7()?
+        let rejected: bool = mw_sp_ro_write_rejected()?
+        (value, rejected)
+    }
+    assert rejected
+    value
+}
+
+priv fn mw_raw_savepoint_in_tx_rejected(mode: sql.TxMode) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(mode, |mut tx: sql.Tx| -> bool {
+        let tx_id: u64 = tx.id()
+        let via_tx: bool = (try tx.exec(sql.frag("SAVEPOINT sp_1").with_prepare(sql.PrepareMode.Never))).err() == Option.Some(sql.Error.Usage)
+        let via_in_tx: bool = provide { sql.InTx(tx_id) } {
+            (try sql.exec("SAVEPOINT sp_1", [])).err() == Option.Some(sql.Error.Usage)
+        }
+        via_tx && via_in_tx
+    })?
+}
+
+priv fn mw_budget1_raw_savepoint_charges_once() needs { sql.Db, sql.QueryBudgetCtrl } fails { sql.Error } {
+    let (u1, rejected2, u2) = sql.tx_with(sql.TxMode.Deferred, |mut tx: sql.Tx| -> (u64, bool, u64) {
+        let tx_id: u64 = tx.id()
+        provide { sql.InTx(tx_id) } {
+            let _ = sql.exec("SAVEPOINT sp_1", [])?
+            let u1: u64 = sql.QueryBudgetCtrl.used()
+            let rejected2: bool = (try sql.exec("SAVEPOINT sp_2", [])).err() == Option.Some(sql.Error.Usage)
+            let u2: u64 = sql.QueryBudgetCtrl.used()
+            (u1, rejected2, u2)
+        }
+    })?
+    assert u1 == 1u64
+    assert rejected2
+    assert u2 == 1u64
+}
+
+priv fn mw_assert_inexact_savepoint_rejected(include_query_charge: bool) needs { sql.Db } {
+    assert (try sql.Db.run(sql.TxScope.In(1u64), sql.BatchKind.Exec, "SAVEPOINT sp_1", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.Db.run(sql.TxScope.In(1u64), sql.BatchKind.Exec, "RELEASE SAVEPOINT sp_1", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.Db.run(sql.TxScope.In(1u64), sql.BatchKind.Exec, "ROLLBACK TO SAVEPOINT sp_1", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.Db.run(sql.TxScope.In(1u64), sql.BatchKind.Exec, "SAVEPOINT sp_0", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.Db.run(sql.TxScope.In(1u64), sql.BatchKind.Exec, "SAVEPOINT sp_01", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.Db.run(sql.TxScope.In(1u64), sql.BatchKind.Exec, "SAVEPOINT sp_18446744073709551616", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.Db.run(sql.TxScope.In(1u64), sql.BatchKind.Exec, "SAVEPOINT sp_1; DROP TABLE x", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.Db.run(sql.TxScope.In(1u64), sql.BatchKind.Exec, "SAVEPOINT sp_", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.Db.run(sql.TxScope.In(1u64), sql.BatchKind.Exec, "SAVEPOINT sp_1a", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.Db.run(sql.TxScope.In(1u64), sql.BatchKind.Exec, "SAVEPOINT sp_1 ", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.Db.run(sql.TxScope.In(1u64), sql.BatchKind.Exec, "SAVEPOINT user_sp", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.Db.run(sql.TxScope.In(1u64), sql.BatchKind.Exec, "RELEASE SAVEPOINT sp_1 -- c", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.Db.run(sql.TxScope.In(1u64), sql.BatchKind.Exec, "ROLLBACK TO SAVEPOINT sp_1 ", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.Db.run(sql.TxScope.In(1u64), sql.BatchKind.Exec, "SAVEPOINT sp_1", [sql.Val.Int(1i64)], 0u64)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.Db.run(sql.TxScope.In(1u64), sql.BatchKind.Exec, "SAVEPOINT sp_1", [], 1u64)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.Db.run(sql.TxScope.In(1u64), sql.BatchKind.Returning, "SAVEPOINT sp_1", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.Db.run_batch(sql.TxScope.In(1u64), [
+        sql.BatchOp { kind: sql.BatchKind.Exec, sql: "SAVEPOINT sp_1", params: [] },
+    ])).err() == Option.Some(sql.Error.Usage)
+    if include_query_charge {
+        assert (try sql.Db.run(sql.TxScope.In(1u64), sql.BatchKind.Query, "SAVEPOINT sp_1", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+    }
+    assert (try sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, "SAVEPOINT sp_1", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, "RELEASE SAVEPOINT sp_1", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+    assert (try sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, "ROLLBACK TO SAVEPOINT sp_1", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+}
+
+priv fn mw_slow_retry_helper() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_retry(2u64, |mut tx: sql.Tx| -> Result<i64, sql.Error> {
+        try tx.exec(sql.frag("UPDATE slow_retry SET n = 1"))
+    })?
+}
+
+priv fn assert_slow_record(entry: MwLogEntry, want_op: str, want_sql: str, want_ms: u64, want_ns: u64) {
+    assert entry.level is .Warn
+    assert entry.target == "sql.slow"
+    assert !entry.has_ctx
+    assert entry.msg == "slow query"
+    assert entry.fields.len() == 4u64
+    assert entry.fields[0u64].key == "op"
+    assert match entry.fields[0u64].value {
+        .Str(v) => v == want_op,
+        _ => false,
+    }
+    assert entry.fields[1u64].key == "sql"
+    assert match entry.fields[1u64].value {
+        .Str(v) => v == want_sql,
+        _ => false,
+    }
+    assert entry.fields[2u64].key == "elapsed_ms"
+    assert match entry.fields[2u64].value {
+        .Uint(v) => v == want_ms,
+        _ => false,
+    }
+    assert entry.fields[3u64].key == "elapsed_ns"
+    assert match entry.fields[3u64].value {
+        .Uint(v) => v == want_ns,
+        _ => false,
+    }
+}
+
+priv fn mw_db_query(s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, s, params, 0u64)? {
+        sql.BatchOut.Rows { rows } => move rows,
+        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
+    }
+}
+
+priv fn mw_db_exec(s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, s, params, 0u64)? {
+        sql.BatchOut.Exec { changes } => changes,
+        sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
+    }
+}
+
+priv fn mw_db_returning(s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Returning, s, params, 0u64)? {
+        sql.BatchOut.Rows { rows } => move rows,
+        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
+    }
+}
+
+priv fn mw_db_tx_query(tx_id: u64, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.In(tx_id), sql.BatchKind.Query, s, params, 0u64)? {
+        sql.BatchOut.Rows { rows } => move rows,
+        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
+    }
+}
+
+priv fn mw_db_tx_exec(tx_id: u64, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.In(tx_id), sql.BatchKind.Exec, s, params, 0u64)? {
+        sql.BatchOut.Exec { changes } => changes,
+        sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
+    }
+}
+
+priv fn mw_db_tx_returning(tx_id: u64, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.In(tx_id), sql.BatchKind.Returning, s, params, 0u64)? {
+        sql.BatchOut.Rows { rows } => move rows,
+        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
+    }
+}
+
+@derive(Eq, Show)
+priv struct MwSpyStmt {
+    priv kind: sql.BatchKind,
+    priv sql: str,
+    priv stmt_id: u64,
+}
+
+priv struct MwSpyState {
+    priv batch_calls: u64,
+    priv batch_sizes: Vec<u64>,
+    priv single_calls: u64,
+    priv stmts: Vec<MwSpyStmt>,
+    priv batch_err: Option<sql.Error>,
+}
+
+priv service MwSpyCtrl {
+    fn set_batch_err(err: Option<sql.Error>)
+    fn batch_calls() -> u64
+    fn batch_sizes() -> Vec<u64>
+    fn single_calls() -> u64
+    fn stmts() -> Vec<MwSpyStmt>
+    fn reset()
+}
+
+priv fn mw_spy_new_state() -> std.sync.Mutex<MwSpyState> {
+    std.sync.Mutex.new<MwSpyState>(MwSpyState {
+        batch_calls: 0u64,
+        batch_sizes: Vec.new<u64>(),
+        single_calls: 0u64,
+        stmts: Vec.new<MwSpyStmt>(),
+        batch_err: Option.None,
+    })
+}
+
+priv layer MwSpyDb: sql.Db, MwSpyCtrl {
+    let state: std.sync.Mutex<MwSpyState> = mw_spy_new_state()
+
+    fn dialect() -> sql.Dialect { sql.Dialect.Sqlite }
+
+    fn run(_tx: sql.TxScope, kind: sql.BatchKind, s: str, _params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        state.with(|mut st: MwSpyState| -> () {
+            st.single_calls += 1u64
+            st.stmts.push(MwSpyStmt { kind, sql: s.clone(), stmt_id })
+        })
+        match kind {
+            sql.BatchKind.Exec => sql.BatchOut.Exec { changes: 17i64 },
+            sql.BatchKind.Query | sql.BatchKind.Returning => sql.BatchOut.Rows {
+                rows: mw_sample_rows("stmt", sql.int(stmt_id.to_i64())),
+            },
+        }
+    }
+
+    fn exec_script(_s: str) fails { sql.Error } {
+        state.with(|mut st: MwSpyState| -> () { st.single_calls += 1u64 })
+    }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { 1u64 }
+
+    fn commit(_tx_id: u64) fails { sql.Error } {}
+
+    fn rollback(_tx_id: u64) fails { sql.Error } {}
+
+    fn run_batch(_tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        let n: u64 = ops.len()
+        let err: Option<sql.Error> = state.with(|mut st: MwSpyState| -> Option<sql.Error> {
+            st.batch_calls += 1u64
+            st.batch_sizes.push(n)
+            st.batch_err
+        })
+        match err {
+            Option.Some(e) => fail e,
+            Option.None => (),
+        }
+        let out: Vec<sql.BatchOut> = Vec.with_capacity<sql.BatchOut>(n)
+        for i in 0u64..n {
+            let item: sql.BatchOut = match ops[i].kind {
+                sql.BatchKind.Exec => sql.BatchOut.Exec { changes: i.to_i64() + 1i64 },
+                sql.BatchKind.Query | sql.BatchKind.Returning => sql.BatchOut.Rows {
+                    rows: mw_sample_rows("idx", sql.int(i.to_i64())),
+                },
+            }
+            out.push(move item)
+        }
+        out
+    }
+
+    fn set_batch_err(err: Option<sql.Error>) {
+        state.with(|mut st: MwSpyState| -> () { st.batch_err = err })
+    }
+
+    fn batch_calls() -> u64 {
+        state.with(|mut st: MwSpyState| -> u64 { st.batch_calls })
+    }
+
+    fn batch_sizes() -> Vec<u64> {
+        state.with(|mut st: MwSpyState| -> Vec<u64> { st.batch_sizes.clone() })
+    }
+
+    fn single_calls() -> u64 {
+        state.with(|mut st: MwSpyState| -> u64 { st.single_calls })
+    }
+
+    fn stmts() -> Vec<MwSpyStmt> {
+        state.with(|mut st: MwSpyState| -> Vec<MwSpyStmt> { st.stmts.clone() })
+    }
+
+    fn reset() {
+        state.with(|mut st: MwSpyState| -> () {
+            st.batch_calls = 0u64
+            st.batch_sizes.clear()
+            st.single_calls = 0u64
+            st.stmts.clear()
+            st.batch_err = Option.None
+        })
+    }
+}
+
+test "mw_recorder_captures_all_ops_params_and_queued_responses" {
+    provide { sql.Recorder(sql.Dialect.Sqlite) } {
+        let r1 = mw_sample_rows("n", sql.int(7i64))
+        let r2 = mw_sample_rows("id", sql.int(42i64))
+        sql.RecorderCtrl.push_rows(r1)
+        sql.RecorderCtrl.push_rows(r2)
+        sql.RecorderCtrl.push_rows_err(sql.Error.NotFound)
+        sql.RecorderCtrl.push_exec(3i64)
+        sql.RecorderCtrl.push_exec_err(sql.Error.Constraint)
+        sql.RecorderCtrl.push_script_ok()
+        sql.RecorderCtrl.push_script_err(sql.Error.Syntax { at: 4u64 })
+        sql.RecorderCtrl.push_begin(99u64)
+        sql.RecorderCtrl.push_commit_ok()
+        sql.RecorderCtrl.push_commit_err(sql.Error.Busy)
+        sql.RecorderCtrl.push_rollback_ok()
+        sql.RecorderCtrl.push_rollback_err(sql.Error.Transaction)
+
+        assert sql.Db.dialect() == sql.Dialect.Sqlite
+        assert mw_db_query("SELECT ?", [sql.int(7i64), sql.text("hi")])? == r1
+        assert mw_db_exec("UPDATE t SET x = ?", [sql.bool(true)])? == 3i64
+        sql.Db.exec_script("CREATE TABLE t(x INT)")?
+        assert (try sql.Db.exec_script("BAD")).err() == Option.Some(sql.Error.Syntax { at: 4u64 })
+        assert mw_db_returning("INSERT INTO t VALUES (?) RETURNING id", [sql.null()])? == r2
+
+        let tx_id: u64 = sql.Db.begin(sql.TxMode.Immediate)?
+        assert tx_id == 99u64
+        assert (try mw_db_tx_query(tx_id, "SELECT 1", [])).err() == Option.Some(sql.Error.NotFound)
+        assert (try mw_db_tx_exec(tx_id, "DELETE FROM t", [])).err() == Option.Some(sql.Error.Constraint)
+        let def_rows: sql.Rows = mw_db_tx_returning(tx_id, "UPDATE t RETURNING 1", [])?
+        assert def_rows.is_empty()
+        sql.Db.commit(tx_id)?
+        assert (try sql.Db.commit(tx_id)).err() == Option.Some(sql.Error.Busy)
+        sql.Db.rollback(tx_id)?
+        assert (try sql.Db.rollback(tx_id)).err() == Option.Some(sql.Error.Transaction)
+
+        // Default monotonic tx_id once begin queue is drained.
+        let tx2: u64 = sql.Db.begin(sql.TxMode.Deferred)?
+        let tx3: u64 = sql.Db.begin(sql.TxMode.ReadOnly)?
+        assert tx2 == 1u64
+        assert tx3 == 2u64
+        assert mw_db_exec("NOOP", [])? == 0i64
+
+        assert sql.RecorderCtrl.call_count() == 17u64
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert calls[0u64] == sql.RecordedCall.Dialect
+        assert calls[1u64] == sql.RecordedCall.Query {
+            sql: "SELECT ?",
+            params: [sql.int(7i64), sql.text("hi")],
+        }
+        assert calls[2u64] == sql.RecordedCall.Exec {
+            sql: "UPDATE t SET x = ?",
+            params: [sql.bool(true)],
+        }
+        assert calls[3u64] == sql.RecordedCall.ExecScript { sql: "CREATE TABLE t(x INT)" }
+        assert calls[5u64] == sql.RecordedCall.Returning {
+            sql: "INSERT INTO t VALUES (?) RETURNING id",
+            params: [sql.null()],
+        }
+        assert calls[6u64] == sql.RecordedCall.Begin { mode: sql.TxMode.Immediate }
+        assert calls[7u64] == sql.RecordedCall.TxQuery { tx_id: 99u64, sql: "SELECT 1", params: [] }
+        assert calls[8u64] == sql.RecordedCall.TxExec { tx_id: 99u64, sql: "DELETE FROM t", params: [] }
+        assert calls[9u64] == sql.RecordedCall.TxReturning { tx_id: 99u64, sql: "UPDATE t RETURNING 1", params: [] }
+        assert calls[10u64] == sql.RecordedCall.Commit { tx_id: 99u64 }
+        assert calls[12u64] == sql.RecordedCall.Rollback { tx_id: 99u64 }
+
+        sql.RecorderCtrl.clear_calls()
+        assert sql.RecorderCtrl.call_count() == 0u64
+        assert sql.Db.begin(sql.TxMode.Deferred)? == 3u64
+
+        sql.RecorderCtrl.push_exec(55i64)
+        sql.RecorderCtrl.reset()
+        assert sql.RecorderCtrl.call_count() == 0u64
+        assert mw_db_exec("AFTER_RESET", [])? == 0i64
+        assert sql.Db.begin(sql.TxMode.Deferred)? == 1u64
+    }
+}
+
+test "mw_read_only_allows_reads_and_rejects_writes_without_touching_inner_db" {
+    provide { sql.Recorder(sql.Dialect.Postgres) } {
+        provide { sql.ReadOnly } {
+            assert (try sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, "DELETE FROM t", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+            assert (try sql.Db.exec_script("DROP TABLE t")).err() == Option.Some(sql.Error.Usage)
+            assert (try sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Returning, "INSERT INTO t RETURNING id", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+            assert (try sql.Db.begin(sql.TxMode.Deferred)).err() == Option.Some(sql.Error.Usage)
+            assert (try sql.Db.begin(sql.TxMode.Immediate)).err() == Option.Some(sql.Error.Usage)
+            assert (try sql.Db.begin(sql.TxMode.Exclusive)).err() == Option.Some(sql.Error.Usage)
+            assert (try sql.Db.run(sql.TxScope.In(1u64), sql.BatchKind.Exec, "UPDATE t SET x = 1", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+            assert (try sql.Db.run(sql.TxScope.In(1u64), sql.BatchKind.Returning, "DELETE FROM t RETURNING id", [], 0u64)).err() == Option.Some(sql.Error.Usage)
+            assert (try sql.Db.run_batch(sql.TxScope.Auto, [
+                sql.BatchOp { kind: sql.BatchKind.Query, sql: "SELECT 1", params: [] },
+                sql.BatchOp { kind: sql.BatchKind.Exec, sql: "DELETE FROM t", params: [] },
+            ])).err() == Option.Some(sql.Error.Usage)
+            assert (try sql.Db.run_batch(sql.TxScope.Auto, [
+                sql.BatchOp { kind: sql.BatchKind.Returning, sql: "INSERT INTO t RETURNING 1", params: [] },
+            ])).err() == Option.Some(sql.Error.Usage)
+
+            // Zero calls reached the inner Recorder for rejected operations.
+            assert sql.RecorderCtrl.call_count() == 0u64
+
+            // Allowed operations forward through unchanged.
+            assert sql.Db.dialect() == sql.Dialect.Postgres
+            let _ = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, "SELECT 1", [], 0u64)?
+            let tx_id: u64 = sql.Db.begin(sql.TxMode.ReadOnly)?
+            let _ = sql.Db.run(sql.TxScope.In(tx_id), sql.BatchKind.Query, "SELECT 2", [sql.int(2i64)], 0u64)?
+            sql.Db.commit(tx_id)?
+            let tx2: u64 = sql.Db.begin(sql.TxMode.ReadOnly)?
+            sql.Db.rollback(tx2)?
+            let _ = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, "SELECT 3", [], 7u64)?
+            let _ = sql.Db.run_batch(sql.TxScope.Auto, [
+                sql.BatchOp { kind: sql.BatchKind.Query, sql: "SELECT 4", params: [] },
+            ])?
+        }
+        assert sql.RecorderCtrl.call_count() == 9u64
+        let calls = sql.RecorderCtrl.calls()
+        assert calls[2u64] == sql.RecordedCall.Begin { mode: sql.TxMode.ReadOnly }
+        assert calls[4u64] == sql.RecordedCall.Commit { tx_id: 1u64 }
+        assert calls[6u64] == sql.RecordedCall.Rollback { tx_id: 2u64 }
+        assert calls[7u64] == sql.RecordedCall.Query { sql: "SELECT 3", params: [] }
+        assert calls[8u64] == sql.RecordedCall.Query { sql: "SELECT 4", params: [] }
+    }
+
+    // ReadOnly forwards stmt_id on Query in both Auto and In scopes.
+    provide { MwSpyDb } {
+        provide { sql.ReadOnly } {
+            match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, "SELECT stmt_auto", [], 77u64)? {
+                sql.BatchOut.Rows { rows } => assert rows == mw_sample_rows("stmt", sql.int(77i64)),
+                sql.BatchOut.Exec { .. } => assert false,
+            }
+            match sql.Db.run(sql.TxScope.In(1u64), sql.BatchKind.Query, "SELECT stmt_tx", [], 88u64)? {
+                sql.BatchOut.Rows { rows } => assert rows == mw_sample_rows("stmt", sql.int(88i64)),
+                sql.BatchOut.Exec { .. } => assert false,
+            }
+        }
+        assert MwSpyCtrl.stmts() == [
+            MwSpyStmt { kind: sql.BatchKind.Query, sql: "SELECT stmt_auto", stmt_id: 77u64 },
+            MwSpyStmt { kind: sql.BatchKind.Query, sql: "SELECT stmt_tx", stmt_id: 88u64 },
+        ]
+    }
+}
+
+test "mw_query_budget_caps_statements_and_allows_tx_lifecycle" {
+    provide { sql.Recorder(sql.Dialect.Sqlite) } {
+        // Budget of 3 allows 3 counted statements, rejects 4th without calling inner Db.
+        provide { sql.QueryBudget(3u64) } {
+            assert sql.QueryBudgetCtrl.limit() == 3u64
+            assert sql.QueryBudgetCtrl.used() == 0u64
+            assert sql.QueryBudgetCtrl.remaining() == 3u64
+
+            // Uncounted lifecycle and metadata ops do not consume budget.
+            let _ = sql.Db.dialect()
+            let tx_id: u64 = sql.Db.begin(sql.TxMode.Deferred)?
+            assert sql.QueryBudgetCtrl.used() == 0u64
+
+            let _ = mw_db_query("SELECT 1", [])?
+            let _ = mw_db_tx_exec(tx_id, "UPDATE t SET x = 1", [])?
+            sql.Db.exec_script("SELECT 2")?
+            assert sql.QueryBudgetCtrl.used() == 3u64
+            assert sql.QueryBudgetCtrl.remaining() == 0u64
+
+            assert sql.RecorderCtrl.call_count() == 5u64
+            assert (try mw_db_query("SELECT 3", [])).err() == Option.Some(sql.Error.Usage)
+            assert (try mw_db_exec("INSERT INTO t VALUES (1)", [])).err() == Option.Some(sql.Error.Usage)
+            assert (try mw_db_returning("INSERT INTO t RETURNING 1", [])).err() == Option.Some(sql.Error.Usage)
+            assert (try mw_db_tx_query(tx_id, "SELECT 4", [])).err() == Option.Some(sql.Error.Usage)
+            assert (try mw_db_tx_returning(tx_id, "DELETE FROM t RETURNING 1", [])).err() == Option.Some(sql.Error.Usage)
+            assert sql.RecorderCtrl.call_count() == 5u64
+            assert sql.QueryBudgetCtrl.used() == 3u64
+
+            // Rollback and commit still succeed after hitting the budget.
+            sql.Db.rollback(tx_id)?
+            sql.Db.commit(tx_id)?
+            assert sql.RecorderCtrl.call_count() == 7u64
+        }
+
+        // Failed outer query still consumes one budget slot.
+        sql.RecorderCtrl.clear_calls()
+        sql.RecorderCtrl.push_rows_err(sql.Error.NotFound)
+        provide { sql.QueryBudget(1u64) } {
+            assert (try mw_db_query("SELECT missing", [])).err() == Option.Some(sql.Error.NotFound)
+            assert sql.QueryBudgetCtrl.used() == 1u64
+            assert (try mw_db_query("SELECT over", [])).err() == Option.Some(sql.Error.Usage)
+            assert sql.RecorderCtrl.call_count() == 1u64
+        }
+
+        // run_batch reserves ops.len() atomically; each run charges 1.
+        sql.RecorderCtrl.clear_calls()
+        provide { sql.QueryBudget(3u64) } {
+            let _ = mw_db_exec("E1", [])?
+            let _ = mw_db_query("Q1", [])?
+            assert sql.QueryBudgetCtrl.remaining() == 1u64
+            assert (try sql.Db.run_batch(sql.TxScope.Auto, [
+                sql.BatchOp { kind: sql.BatchKind.Query, sql: "B1", params: [] },
+                sql.BatchOp { kind: sql.BatchKind.Query, sql: "B2", params: [] },
+            ])).err() == Option.Some(sql.Error.Usage)
+            assert sql.QueryBudgetCtrl.used() == 2u64
+            assert sql.RecorderCtrl.call_count() == 2u64
+            let _ = sql.Db.run_batch(sql.TxScope.Auto, [
+                sql.BatchOp { kind: sql.BatchKind.Query, sql: "B3", params: [] },
+            ])?
+            assert sql.QueryBudgetCtrl.used() == 3u64
+            let empty = sql.Db.run_batch(sql.TxScope.Auto, [])?
+            assert empty.len() == 0u64
+        }
+
+        // Budget of 0 rejects the very first counted statement with zero inner calls.
+        sql.RecorderCtrl.clear_calls()
+        provide { sql.QueryBudget(0u64) } {
+            assert sql.QueryBudgetCtrl.limit() == 0u64
+            assert sql.QueryBudgetCtrl.remaining() == 0u64
+            assert (try mw_db_query("SELECT 1", [])).err() == Option.Some(sql.Error.Usage)
+            assert sql.RecorderCtrl.call_count() == 0u64
+            assert sql.QueryBudgetCtrl.used() == 0u64
+        }
+    }
+}
+
+test "mw_slow_log_reports_at_or_above_threshold_including_errors" {
+    provide { MwClock, MwLogBuf, sql.Recorder(sql.Dialect.Sqlite) } {
+        // 1) Fast query: 9_999_999 ns (9 ms) < 10 ms -> not logged.
+        MwClockCtrl.push_ns(1_000_000u64)
+        MwClockCtrl.push_ns(10_999_999u64)
+        // 2) Exact boundary exec: 10_000_000 ns (10 ms) >= 10 ms -> logged.
+        MwClockCtrl.push_ns(20_000_000u64)
+        MwClockCtrl.push_ns(30_000_000u64)
+        // 3) Failing tx_query: 25_500_000 ns (25 ms) >= 10 ms -> logged and error preserved.
+        MwClockCtrl.push_ns(100_000_000u64)
+        MwClockCtrl.push_ns(125_500_000u64)
+        // 4) Non-monotonic clock (end < start): clamped to 0 -> not logged.
+        MwClockCtrl.push_ns(500_000_000u64)
+        MwClockCtrl.push_ns(100_000_000u64)
+
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: [], items: [] })
+        sql.RecorderCtrl.push_rows_err(sql.Error.Timeout)
+
+        provide { sql.SlowLog(10u64) } {
+            // Unmeasured lifecycle calls do not consume clock ticks.
+            let _ = sql.Db.dialect()
+            let tx_id: u64 = sql.Db.begin(sql.TxMode.Deferred)?
+
+            let _ = mw_db_query("SELECT fast", [])?
+            // Non-empty params must never be logged (no `params` key or secret value).
+            let _ = mw_db_exec("UPDATE slow SET x = 1", [sql.text("secret-value")])?
+            assert (try mw_db_tx_query(tx_id, "SELECT fail_slow", [])).err() == Option.Some(sql.Error.Timeout)
+            let _ = mw_db_returning("INSERT INTO rewound RETURNING 1", [])?
+
+            sql.Db.commit(tx_id)?
+        }
+
+        let got: Vec<MwLogEntry> = MwLogBufCtrl.drain()
+        assert got.len() == 2u64
+        assert_slow_record(got[0u64].clone(), "exec", "UPDATE slow SET x = 1", 10u64, 10_000_000u64)
+        assert_slow_record(got[1u64].clone(), "tx_query", "SELECT fail_slow", 25u64, 25_500_000u64)
+        // No field key is `params` and no field carries the bound secret value.
+        for i in 0u64..got[0u64].fields.len() {
+            assert got[0u64].fields[i].key != "params"
+            assert match got[0u64].fields[i].value {
+                .Str(v) => v != "secret-value",
+                _ => true,
+            }
+        }
+    }
+}
+
+test "mw_is_retryable_matches_busy_and_timeout_only" {
+    assert sql.is_retryable(sql.Error.Busy)
+    assert sql.is_retryable(sql.Error.Timeout)
+    assert !sql.is_retryable(sql.Error.Connection)
+    assert !sql.is_retryable(sql.Error.UniqueViolation)
+    assert !sql.is_retryable(sql.Error.ForeignKeyViolation)
+    assert !sql.is_retryable(sql.Error.Constraint)
+    assert !sql.is_retryable(sql.Error.Syntax { at: 0u64 })
+    assert !sql.is_retryable(sql.Error.NotFound)
+    assert !sql.is_retryable(sql.Error.Decode)
+    assert !sql.is_retryable(sql.Error.Transaction)
+    assert !sql.is_retryable(sql.Error.MigrationMismatch { version: 1i64 })
+    assert !sql.is_retryable(sql.Error.Usage)
+    assert !sql.is_retryable(sql.Error.Internal)
+}
+
+test "mw_tx_retry_succeeds_first_try_and_works_with_in_tx" {
+    provide { sql.Recorder(sql.Dialect.Sqlite) } {
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_exec(2i64)
+
+        let total: i64 = sql.tx_retry(3u64, |mut tx: sql.Tx| -> Result<i64, sql.Error> {
+            let tx_id: u64 = tx.id()
+            try {
+                let a: i64 = tx.exec(sql.frag("INSERT INTO a VALUES (1)"))?
+                let b: i64 = provide { sql.InTx(tx_id) } { mw_pure_insert("via_in_tx")? }
+                a + b
+            }
+        })?
+        assert total == 3i64
+
+        let calls = sql.RecorderCtrl.calls()
+        assert calls.len() == 5u64
+        assert calls[0u64] == sql.RecordedCall.Begin { mode: sql.TxMode.Deferred }
+        assert calls[1u64] == sql.RecordedCall.Dialect
+        assert calls[2u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "INSERT INTO a VALUES (1)", params: [] }
+        assert calls[3u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "INSERT INTO t(tag) VALUES (?)", params: [sql.text("via_in_tx")] }
+        assert calls[4u64] == sql.RecordedCall.Commit { tx_id: 1u64 }
+    }
+}
+
+test "mw_tx_retry_recovers_after_two_busy_failures" {
+    provide { sql.Recorder(sql.Dialect.Sqlite) } {
+        sql.RecorderCtrl.push_exec_err(sql.Error.Busy)
+        sql.RecorderCtrl.push_exec_err(sql.Error.Busy)
+        sql.RecorderCtrl.push_exec(10i64)
+
+        let tries: u64 = 0u64
+        let out: i64 = sql.tx_retry(3u64, |mut tx: sql.Tx| -> Result<i64, sql.Error> {
+            tries += 1u64
+            try tx.exec(sql.frag("UPDATE counters SET n = n + 1"))
+        })?
+        assert out == 10i64
+        assert tries == 3u64
+
+        let calls = sql.RecorderCtrl.calls()
+        assert calls.len() == 12u64
+        assert calls[0u64] == sql.RecordedCall.Begin { mode: sql.TxMode.Deferred }
+        assert calls[1u64] == sql.RecordedCall.Dialect
+        assert calls[3u64] == sql.RecordedCall.Rollback { tx_id: 1u64 }
+        assert calls[4u64] == sql.RecordedCall.Begin { mode: sql.TxMode.Deferred }
+        assert calls[7u64] == sql.RecordedCall.Rollback { tx_id: 2u64 }
+        assert calls[8u64] == sql.RecordedCall.Begin { mode: sql.TxMode.Deferred }
+        assert calls[11u64] == sql.RecordedCall.Commit { tx_id: 3u64 }
+    }
+}
+
+test "mw_tx_retry_exhaustion_non_retryable_zero_attempts_and_begin_commit_busy" {
+    provide { sql.Recorder(sql.Dialect.Sqlite) } {
+        // attempts == 0 fails Usage with zero Db calls.
+        let z_tries: u64 = 0u64
+        assert (try sql.tx_retry(0u64, |mut _tx: sql.Tx| -> Result<i64, sql.Error> {
+            z_tries += 1u64
+            Result.Ok(1i64)
+        })).err() == Option.Some(sql.Error.Usage)
+        assert (try sql.tx_retry_write(0u64, |mut _tx: sql.Tx| -> Result<i64, sql.Error> {
+            z_tries += 1u64
+            Result.Ok(1i64)
+        })).err() == Option.Some(sql.Error.Usage)
+        assert (try sql.tx_retry_with(sql.TxMode.Exclusive, 0u64, |mut _tx: sql.Tx| -> Result<i64, sql.Error> {
+            z_tries += 1u64
+            Result.Ok(1i64)
+        })).err() == Option.Some(sql.Error.Usage)
+        assert z_tries == 0u64
+        assert sql.RecorderCtrl.call_count() == 0u64
+
+        // Exhausting attempts on Busy then Timeout returns Timeout after exact rollback count.
+        sql.RecorderCtrl.push_exec_err(sql.Error.Busy)
+        sql.RecorderCtrl.push_exec_err(sql.Error.Timeout)
+        let e_tries: u64 = 0u64
+        assert (try sql.tx_retry(2u64, |mut tx: sql.Tx| -> Result<i64, sql.Error> {
+            e_tries += 1u64
+            try tx.exec(sql.frag("UPDATE t SET x = 1"))
+        })).err() == Option.Some(sql.Error.Timeout)
+        assert e_tries == 2u64
+        let e_calls = sql.RecorderCtrl.calls()
+        assert e_calls.len() == 8u64
+        assert e_calls[3u64] == sql.RecordedCall.Rollback { tx_id: 1u64 }
+        assert e_calls[7u64] == sql.RecordedCall.Rollback { tx_id: 2u64 }
+
+        // Non-retryable Constraint fails immediately on attempt 1 with rollback.
+        sql.RecorderCtrl.reset()
+        sql.RecorderCtrl.push_exec_err(sql.Error.Constraint)
+        let c_tries: u64 = 0u64
+        assert (try sql.tx_retry(5u64, |mut tx: sql.Tx| -> Result<i64, sql.Error> {
+            c_tries += 1u64
+            try tx.exec(sql.frag("INSERT INTO uniq VALUES (1)"))
+        })).err() == Option.Some(sql.Error.Constraint)
+        assert c_tries == 1u64
+        assert sql.RecorderCtrl.calls()[3u64] == sql.RecordedCall.Rollback { tx_id: 1u64 }
+
+        // Non-sql.Error caller error rolls back and propagates immediately without retrying.
+        sql.RecorderCtrl.reset()
+        let d_tries: u64 = 0u64
+        let saw_domain: bool = try {
+            let _ = sql.tx_retry(5u64, |mut _tx: sql.Tx| -> Result<i64, sql.Error> {
+                d_tries += 1u64
+                fail MwAppErr.Domain
+            })?
+            false
+        } catch {
+            MwAppErr.Domain => true,
+            _ => ?,
+        }
+        assert saw_domain
+        assert d_tries == 1u64
+        assert sql.RecorderCtrl.calls()[1u64] == sql.RecordedCall.Rollback { tx_id: 1u64 }
+
+        // tx_retry_write uses Immediate mode and retries Busy on begin (no bogus rollback) and commit.
+        sql.RecorderCtrl.reset()
+        sql.RecorderCtrl.push_begin_err(sql.Error.Busy)
+        sql.RecorderCtrl.push_commit_err(sql.Error.Busy)
+        sql.RecorderCtrl.push_commit_ok()
+        let w_tries: u64 = 0u64
+        let w_out: str = sql.tx_retry_write(3u64, |mut _tx: sql.Tx| -> Result<str, sql.Error> {
+            w_tries += 1u64
+            Result.Ok("committed")
+        })?
+        assert w_out == "committed"
+        assert w_tries == 2u64
+        let w_calls = sql.RecorderCtrl.calls()
+        assert w_calls[0u64] == sql.RecordedCall.Begin { mode: sql.TxMode.Immediate }
+        assert w_calls[1u64] == sql.RecordedCall.Begin { mode: sql.TxMode.Immediate }
+        assert w_calls[2u64] == sql.RecordedCall.Commit { tx_id: 1u64 }
+        assert w_calls[3u64] == sql.RecordedCall.Rollback { tx_id: 1u64 }
+        assert w_calls[4u64] == sql.RecordedCall.Begin { mode: sql.TxMode.Immediate }
+        assert w_calls[5u64] == sql.RecordedCall.Commit { tx_id: 2u64 }
+
+        // attempts == 1 does not retry or roll back when begin returns Busy.
+        sql.RecorderCtrl.reset()
+        sql.RecorderCtrl.push_begin_err(sql.Error.Busy)
+        let one_tries: u64 = 0u64
+        assert (try sql.tx_retry(1u64, |mut _tx: sql.Tx| -> Result<i64, sql.Error> {
+            one_tries += 1u64
+            Result.Ok(1i64)
+        })).err() == Option.Some(sql.Error.Busy)
+        assert one_tries == 0u64
+        assert sql.RecorderCtrl.calls() == [sql.RecordedCall.Begin { mode: sql.TxMode.Deferred }]
+    }
+}
+
+test "mw_tx_retry_with_mode_nested_savepoint_and_budget_composition" {
+    provide { sql.Recorder(sql.Dialect.Sqlite) } {
+        // Explicit ReadOnly mode composes with ReadOnly middleware.
+        provide { sql.ReadOnly } {
+            let v: i64 = sql.tx_retry_with(sql.TxMode.ReadOnly, 2u64, |mut _tx: sql.Tx| -> Result<i64, sql.Error> {
+                try {
+                    let _ = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, "SELECT 1", [], 0u64)?
+                    5i64
+                }
+            })?
+            assert v == 5i64
+        }
+        assert sql.RecorderCtrl.calls()[0u64] == sql.RecordedCall.Begin { mode: sql.TxMode.ReadOnly }
+
+        // Nested tx_retry inside InTx retries via savepoints.
+        sql.RecorderCtrl.reset()
+        sql.RecorderCtrl.push_exec(0i64)
+        sql.RecorderCtrl.push_exec_err(sql.Error.Busy)
+        sql.RecorderCtrl.push_exec(0i64)
+        sql.RecorderCtrl.push_exec(0i64)
+        sql.RecorderCtrl.push_exec(0i64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_exec(0i64)
+
+        let n: i64 = sql.tx_write(|mut outer: sql.Tx| -> i64 {
+            let oid: u64 = outer.id()
+            provide { sql.InTx(oid) } {
+                mw_inner_retry_helper()?
+            }
+        })?
+        assert n == 1i64
+
+        // If savepoint rollback fails and poisons InTx, the next begin fails Transaction
+        // immediately without retrying further.
+        sql.RecorderCtrl.reset()
+        sql.RecorderCtrl.push_exec(0i64)
+        sql.RecorderCtrl.push_exec_err(sql.Error.Busy)
+        sql.RecorderCtrl.push_exec_err(sql.Error.Busy)
+        let poisoned_err = (try sql.tx_write(|mut outer: sql.Tx| -> i64 {
+            let oid: u64 = outer.id()
+            provide { sql.InTx(oid) } {
+                mw_inner_retry_helper()?
+            }
+        })).err()
+        assert poisoned_err == Option.Some(sql.Error.Transaction)
+
+        // QueryBudget caps across retries and still lets defer rollback execute cleanly.
+        sql.RecorderCtrl.reset()
+        sql.RecorderCtrl.push_exec_err(sql.Error.Busy)
+        provide { sql.QueryBudget(1u64) } {
+            assert (try mw_budget_retry_helper()).err() == Option.Some(sql.Error.Usage)
+            assert sql.QueryBudgetCtrl.used() == 1u64
+        }
+        let b_calls = sql.RecorderCtrl.calls()
+        assert b_calls.len() == 7u64
+        assert b_calls[1u64] == sql.RecordedCall.Dialect
+        assert b_calls[3u64] == sql.RecordedCall.Rollback { tx_id: 1u64 }
+        assert b_calls[4u64] == sql.RecordedCall.Begin { mode: sql.TxMode.Deferred }
+        assert b_calls[5u64] == sql.RecordedCall.Dialect
+        assert b_calls[6u64] == sql.RecordedCall.Rollback { tx_id: 2u64 }
+    }
+}
+
+test "mw_slow_log_composes_with_tx_retry_and_extreme_thresholds" {
+    provide { MwClock, MwLogBuf, sql.Recorder(sql.Dialect.Sqlite) } {
+        MwClockCtrl.push_ns(0u64)
+        MwClockCtrl.push_ns(5_000_000u64)
+        MwClockCtrl.push_ns(10_000_000u64)
+        MwClockCtrl.push_ns(25_000_000u64)
+        sql.RecorderCtrl.push_exec_err(sql.Error.Busy)
+        sql.RecorderCtrl.push_exec(1i64)
+
+        provide { sql.SlowLog(10u64) } {
+            assert mw_slow_retry_helper()? == 1i64
+        }
+
+        let got: Vec<MwLogEntry> = MwLogBufCtrl.drain()
+        assert got.len() == 1u64
+        assert_slow_record(got[0u64].clone(), "tx_exec", "UPDATE slow_retry SET n = 1", 15u64, 15_000_000u64)
+
+        // threshold_ms == u64::MAX does not overflow; threshold_ms == 0 logs even 0 ns.
+        MwClockCtrl.push_ns(100u64)
+        MwClockCtrl.push_ns(200_000_000u64)
+        provide { sql.SlowLog(std.u64.MAX) } {
+            let _ = mw_db_query("SELECT huge_threshold", [])?
+        }
+        assert MwLogBufCtrl.drain().len() == 0u64
+
+        MwClockCtrl.push_ns(500u64)
+        MwClockCtrl.push_ns(500u64)
+        provide { sql.SlowLog(0u64) } {
+            let _ = sql.Db.exec_script("SELECT zero_threshold")?
+        }
+        let zero: Vec<MwLogEntry> = MwLogBufCtrl.drain()
+        assert zero.len() == 1u64
+        assert_slow_record(zero[0u64].clone(), "exec_script", "SELECT zero_threshold", 0u64, 0u64)
+
+        // Db.run and run_batch do not bypass SlowLog.
+        MwClockCtrl.push_ns(0u64)
+        MwClockCtrl.push_ns(2_000_000u64)
+        MwClockCtrl.push_ns(0u64)
+        MwClockCtrl.push_ns(3_000_000u64)
+        provide { sql.SlowLog(1u64) } {
+            let _ = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, "ES", [], 1u64)?
+            let _ = sql.Db.run_batch(sql.TxScope.Auto, [
+                sql.BatchOp { kind: sql.BatchKind.Query, sql: "BQ", params: [] },
+            ])?
+        }
+        let batch_slow: Vec<MwLogEntry> = MwLogBufCtrl.drain()
+        assert batch_slow.len() == 2u64
+        assert_slow_record(batch_slow[0u64].clone(), "exec", "ES", 2u64, 2_000_000u64)
+        assert_slow_record(batch_slow[1u64].clone(), "batch", "batch(1)", 3u64, 3_000_000u64)
+    }
+}
+
+test "mw_slow_log_forwards_run_batch_once_handles_empty_errors_and_stmts" {
+    provide { MwClock, MwLogBuf, MwSpyDb } {
+        // 1) Multi-op batch under threshold (9_999_999 ns < 10 ms): 1 outer run_batch, 0 singles, skipped.
+        MwClockCtrl.push_ns(0u64)
+        MwClockCtrl.push_ns(9_999_999u64)
+        // 2) Multi-op batch over threshold (12_345_678 ns >= 10 ms): 1 outer run_batch, logged as batch(3).
+        MwClockCtrl.push_ns(20_000_000u64)
+        MwClockCtrl.push_ns(32_345_678u64)
+        // 3) Empty batch succeeding at threshold (10_000_000 ns): forwarded once, logged as batch(0).
+        MwClockCtrl.push_ns(50_000_000u64)
+        MwClockCtrl.push_ns(60_000_000u64)
+        // 4) Non-monotonic clock on batch (end < start): clamped to 0, skipped.
+        MwClockCtrl.push_ns(90_000_000u64)
+        MwClockCtrl.push_ns(40_000_000u64)
+
+        provide { sql.SlowLog(10u64) } {
+            let fast_out = sql.Db.run_batch(sql.TxScope.Auto, [
+                sql.BatchOp { kind: sql.BatchKind.Exec, sql: "INSERT 1", params: [] },
+                sql.BatchOp { kind: sql.BatchKind.Query, sql: "SELECT 1", params: [] },
+            ])?
+            assert fast_out.len() == 2u64
+            assert fast_out[0u64] == sql.BatchOut.Exec { changes: 1i64 }
+            assert fast_out[1u64] == sql.BatchOut.Rows { rows: mw_sample_rows("idx", sql.int(1i64)) }
+
+            let slow_out = sql.Db.run_batch(sql.TxScope.Auto, [
+                sql.BatchOp { kind: sql.BatchKind.Exec, sql: "BEGIN", params: [] },
+                sql.BatchOp { kind: sql.BatchKind.Exec, sql: "INSERT 2", params: [] },
+                sql.BatchOp { kind: sql.BatchKind.Returning, sql: "SELECT last_insert_rowid()", params: [] },
+            ])?
+            assert slow_out.len() == 3u64
+            assert slow_out[1u64] == sql.BatchOut.Exec { changes: 2i64 }
+            assert slow_out[2u64] == sql.BatchOut.Rows { rows: mw_sample_rows("idx", sql.int(2i64)) }
+
+            let empty_out = sql.Db.run_batch(sql.TxScope.Auto, [])?
+            assert empty_out.len() == 0u64
+
+            let _ = sql.Db.run_batch(sql.TxScope.Auto, [
+                sql.BatchOp { kind: sql.BatchKind.Query, sql: "SELECT rewind", params: [] },
+            ])?
+        }
+
+        assert MwSpyCtrl.batch_calls() == 4u64
+        assert MwSpyCtrl.batch_sizes() == [2u64, 3u64, 0u64, 1u64]
+        assert MwSpyCtrl.single_calls() == 0u64
+        let first: Vec<MwLogEntry> = MwLogBufCtrl.drain()
+        assert first.len() == 2u64
+        assert_slow_record(first[0u64].clone(), "batch", "batch(3)", 12u64, 12_345_678u64)
+        assert_slow_record(first[1u64].clone(), "batch", "batch(0)", 10u64, 10_000_000u64)
+
+        // Empty and non-empty failing batches propagate exact errors (including poisoned Transaction)
+        // and still emit batch records when over threshold.
+        MwSpyCtrl.reset()
+        MwClockCtrl.push_ns(0u64)
+        MwClockCtrl.push_ns(15_000_000u64)
+        MwClockCtrl.push_ns(20_000_000u64)
+        MwClockCtrl.push_ns(41_000_000u64)
+        provide { sql.SlowLog(10u64) } {
+            MwSpyCtrl.set_batch_err(Option.Some(sql.Error.Transaction))
+            assert (try sql.Db.run_batch(sql.TxScope.Auto, [])).err() == Option.Some(sql.Error.Transaction)
+
+            MwSpyCtrl.set_batch_err(Option.Some(sql.Error.Busy))
+            assert (try sql.Db.run_batch(sql.TxScope.Auto, [
+                sql.BatchOp { kind: sql.BatchKind.Exec, sql: "UPDATE a", params: [] },
+                sql.BatchOp { kind: sql.BatchKind.Exec, sql: "UPDATE b", params: [] },
+            ])).err() == Option.Some(sql.Error.Busy)
+        }
+        assert MwSpyCtrl.batch_calls() == 2u64
+        assert MwSpyCtrl.batch_sizes() == [0u64, 2u64]
+        assert MwSpyCtrl.single_calls() == 0u64
+        let failed: Vec<MwLogEntry> = MwLogBufCtrl.drain()
+        assert failed.len() == 2u64
+        assert_slow_record(failed[0u64].clone(), "batch", "batch(0)", 15u64, 15_000_000u64)
+        assert_slow_record(failed[1u64].clone(), "batch", "batch(2)", 21u64, 21_000_000u64)
+
+        // QueryBudget forwards run_batch([]) to a poisoned outer Db (even with budget 0) without charging.
+        MwSpyCtrl.reset()
+        MwSpyCtrl.set_batch_err(Option.Some(sql.Error.Transaction))
+        provide { sql.QueryBudget(0u64) } {
+            assert (try sql.Db.run_batch(sql.TxScope.Auto, [])).err() == Option.Some(sql.Error.Transaction)
+            assert sql.QueryBudgetCtrl.used() == 0u64
+        }
+        assert MwSpyCtrl.batch_calls() == 1u64
+        assert MwSpyCtrl.batch_sizes() == [0u64]
+
+        // SlowLog preserves exact kind and stmt_id on Db.run.
+        MwSpyCtrl.reset()
+        MwClockCtrl.push_ns(0u64)
+        MwClockCtrl.push_ns(11_000_000u64)
+        MwClockCtrl.push_ns(20_000_000u64)
+        MwClockCtrl.push_ns(33_000_000u64)
+        provide { sql.SlowLog(10u64) } {
+            match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, "EXEC_STMT", [], 42u64)? {
+                sql.BatchOut.Exec { changes } => assert changes == 17i64,
+                sql.BatchOut.Rows { .. } => assert false,
+            }
+            match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, "QUERY_STMT", [], 99u64)? {
+                sql.BatchOut.Rows { rows } => assert rows == mw_sample_rows("stmt", sql.int(99i64)),
+                sql.BatchOut.Exec { .. } => assert false,
+            }
+        }
+        assert MwSpyCtrl.stmts() == [
+            MwSpyStmt { kind: sql.BatchKind.Exec, sql: "EXEC_STMT", stmt_id: 42u64 },
+            MwSpyStmt { kind: sql.BatchKind.Query, sql: "QUERY_STMT", stmt_id: 99u64 },
+        ]
+        let stmt_recs: Vec<MwLogEntry> = MwLogBufCtrl.drain()
+        assert stmt_recs.len() == 2u64
+        assert_slow_record(stmt_recs[0u64].clone(), "exec", "EXEC_STMT", 11u64, 11_000_000u64)
+        assert_slow_record(stmt_recs[1u64].clone(), "query", "QUERY_STMT", 13u64, 13_000_000u64)
+    }
+}
+
+test "mw_slow_log_preserves_batch_preflight_over_budget_and_read_only" {
+    provide { MwClock, MwLogBuf, MwSpyDb } {
+        // SlowLog wrapping QueryBudget(1) rejects a 2-op batch with 0 outer calls.
+        MwClockCtrl.push_ns(0u64)
+        MwClockCtrl.push_ns(10_000_000u64)
+        provide { sql.QueryBudget(1u64) } {
+            provide { sql.SlowLog(10u64) } {
+                assert (try sql.Db.run_batch(sql.TxScope.Auto, [
+                    sql.BatchOp { kind: sql.BatchKind.Query, sql: "SELECT 1", params: [] },
+                    sql.BatchOp { kind: sql.BatchKind.Query, sql: "SELECT 2", params: [] },
+                ])).err() == Option.Some(sql.Error.Usage)
+            }
+            assert sql.QueryBudgetCtrl.used() == 0u64
+        }
+        assert MwSpyCtrl.batch_calls() == 0u64
+        assert MwSpyCtrl.single_calls() == 0u64
+        let pre: Vec<MwLogEntry> = MwLogBufCtrl.drain()
+        assert pre.len() == 1u64
+        assert_slow_record(pre[0u64].clone(), "batch", "batch(2)", 10u64, 10_000_000u64)
+
+        // SlowLog wrapping ReadOnly rejects a mixed [Query, Exec] batch with 0 outer calls.
+        MwClockCtrl.push_ns(0u64)
+        MwClockCtrl.push_ns(1_000_000u64)
+        provide { sql.ReadOnly } {
+            provide { sql.SlowLog(10u64) } {
+                assert (try sql.Db.run_batch(sql.TxScope.Auto, [
+                    sql.BatchOp { kind: sql.BatchKind.Query, sql: "SELECT 1", params: [] },
+                    sql.BatchOp { kind: sql.BatchKind.Exec, sql: "DELETE FROM t", params: [] },
+                ])).err() == Option.Some(sql.Error.Usage)
+            }
+        }
+        assert MwSpyCtrl.batch_calls() == 0u64
+        assert MwSpyCtrl.single_calls() == 0u64
+        assert MwLogBufCtrl.drain().len() == 0u64
+    }
+}
+
+test "mw_slow_log_reports_returning_op_names" {
+    provide { MwClock, MwLogBuf, sql.Recorder(sql.Dialect.Sqlite) } {
+        MwClockCtrl.push_ns(0u64)
+        MwClockCtrl.push_ns(12_000_000u64)
+        MwClockCtrl.push_ns(20_000_000u64)
+        MwClockCtrl.push_ns(33_000_000u64)
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: [], items: [] })
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: [], items: [] })
+
+        provide { sql.SlowLog(10u64) } {
+            let tx_id: u64 = sql.Db.begin(sql.TxMode.Deferred)?
+            let _ = mw_db_returning("INSERT INTO ret VALUES (1) RETURNING id", [])?
+            let _ = mw_db_tx_returning(tx_id, "UPDATE ret SET x = 1 RETURNING x", [])?
+            sql.Db.commit(tx_id)?
+        }
+
+        let got: Vec<MwLogEntry> = MwLogBufCtrl.drain()
+        assert got.len() == 2u64
+        assert_slow_record(got[0u64].clone(), "returning", "INSERT INTO ret VALUES (1) RETURNING id", 12u64, 12_000_000u64)
+        assert_slow_record(got[1u64].clone(), "tx_returning", "UPDATE ret SET x = 1 RETURNING x", 13u64, 13_000_000u64)
+    }
+}
+
+test "mw_slow_log_works_under_std_log_null_without_capture_layer" {
+    provide { MwClock, std.Log.Null, sql.Recorder(sql.Dialect.Sqlite) } {
+        MwClockCtrl.push_ns(0u64)
+        MwClockCtrl.push_ns(20_000_000u64)
+        MwClockCtrl.push_ns(30_000_000u64)
+        MwClockCtrl.push_ns(60_000_000u64)
+        sql.RecorderCtrl.push_rows(mw_sample_rows("null_layer", sql.int(7i64)))
+        sql.RecorderCtrl.push_exec(5i64)
+
+        provide { sql.SlowLog(10u64) } {
+            let rows = mw_db_query("SELECT null_layer", [])?
+            assert rows == mw_sample_rows("null_layer", sql.int(7i64))
+            let outs = sql.Db.run_batch(sql.TxScope.Auto, [
+                sql.BatchOp { kind: sql.BatchKind.Exec, sql: "UPDATE null_layer", params: [] },
+            ])?
+            assert outs.len() == 1u64
+            assert outs[0u64] == sql.BatchOut.Exec { changes: 5i64 }
+        }
+    }
+}
+
+test "mw_slow_log_disabled_skips_emit_for_single_and_batch" {
+    provide { MwClock, MwLogBuf, sql.Recorder(sql.Dialect.Sqlite) } {
+        MwLogBufCtrl.set_enabled(false)
+        MwClockCtrl.push_ns(0u64)
+        MwClockCtrl.push_ns(20_000_000u64)
+        MwClockCtrl.push_ns(30_000_000u64)
+        MwClockCtrl.push_ns(60_000_000u64)
+        // Heap-allocation comparison batches: slow disabled, then below threshold (9 ms < 10 ms).
+        MwClockCtrl.push_ns(0u64)
+        MwClockCtrl.push_ns(20_000_000u64)
+        MwClockCtrl.push_ns(20_000_000u64)
+        MwClockCtrl.push_ns(29_000_000u64)
+        sql.RecorderCtrl.push_rows(mw_sample_rows("disabled", sql.int(1i64)))
+        sql.RecorderCtrl.push_exec(2i64)
+
+        provide { sql.SlowLog(10u64) } {
+            let rows = mw_db_query("SELECT disabled", [])?
+            assert rows == mw_sample_rows("disabled", sql.int(1i64))
+            let outs = sql.Db.run_batch(sql.TxScope.Auto, [
+                sql.BatchOp { kind: sql.BatchKind.Exec, sql: "UPDATE disabled", params: [] },
+            ])?
+            assert outs.len() == 1u64
+            assert outs[0u64] == sql.BatchOut.Exec { changes: 2i64 }
+        }
+
+        assert MwLogBufCtrl.drain().len() == 0u64
+        let (c_tot, c_match) = MwLogBufCtrl.drain_checks()
+        assert c_tot == 2u64 && c_match == 2u64
+
+        sql.RecorderCtrl.push_exec(3i64)
+        sql.RecorderCtrl.push_exec(4i64)
+        let alloc_ops: Vec<sql.BatchOp> = Vec.with_capacity<sql.BatchOp>(1u64)
+        alloc_ops.push(sql.BatchOp { kind: sql.BatchKind.Exec, sql: "UPDATE alloc", params: [] })
+        sql.RecorderCtrl.clear_calls()
+        provide { sql.SlowLog(10u64) } {
+            let a0: u64 = std.perf.heap_allocs()
+            let slow_outs = sql.Db.run_batch(sql.TxScope.Auto, alloc_ops.view_of())?
+            let a1: u64 = std.perf.heap_allocs()
+            let below_outs = sql.Db.run_batch(sql.TxScope.Auto, alloc_ops.view_of())?
+            let a2: u64 = std.perf.heap_allocs()
+            assert slow_outs.len() == 1u64
+            assert slow_outs[0u64] == sql.BatchOut.Exec { changes: 3i64 }
+            assert below_outs.len() == 1u64
+            assert below_outs[0u64] == sql.BatchOut.Exec { changes: 4i64 }
+            assert a1 - a0 == a2 - a1
+        }
+        let (c2_tot, c2_match) = MwLogBufCtrl.drain_checks()
+        assert c2_tot == 1u64 && c2_match == 1u64
+        assert MwLogBufCtrl.drain().len() == 0u64
+    }
+}
+
+test "mw_query_budget_outside_in_tx_leaves_savepoints_uncharged_and_unpoisoned" {
+    provide { sql.Recorder(sql.Dialect.Sqlite) } {
+        provide { sql.QueryBudget(1u64) } {
+            mw_budget_run_outer_tx()?
+            assert sql.QueryBudgetCtrl.used() == 1u64
+        }
+        let calls = sql.RecorderCtrl.calls()
+        assert calls.len() == 10u64
+        assert calls[0u64] == sql.RecordedCall.Begin { mode: sql.TxMode.Deferred }
+        assert calls[1u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "SAVEPOINT sp_1", params: [] }
+        assert calls[2u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "RELEASE SAVEPOINT sp_1", params: [] }
+        assert calls[3u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "SAVEPOINT sp_2", params: [] }
+        assert calls[4u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "UPDATE t SET x = 1", params: [] }
+        assert calls[5u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "ROLLBACK TO SAVEPOINT sp_2", params: [] }
+        assert calls[6u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "RELEASE SAVEPOINT sp_2", params: [] }
+        assert calls[7u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "SAVEPOINT sp_3", params: [] }
+        assert calls[8u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "RELEASE SAVEPOINT sp_3", params: [] }
+        assert calls[9u64] == sql.RecordedCall.Commit { tx_id: 1u64 }
+    }
+}
+
+test "mw_read_only_and_budget_allow_only_exact_in_tx_savepoint_ops" {
+    provide { sql.Recorder(sql.Dialect.Sqlite) } {
+        provide { sql.ReadOnly } {
+            let out: i64 = sql.tx_with(sql.TxMode.ReadOnly, |mut outer: sql.Tx| -> i64 {
+                mw_ro_in_tx_savepoint_probe(outer.id())?
+            })?
+            assert out == 7i64
+            let calls = sql.RecorderCtrl.calls()
+            assert calls.len() == 7u64
+            assert calls[0u64] == sql.RecordedCall.Begin { mode: sql.TxMode.ReadOnly }
+            assert calls[1u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "SAVEPOINT sp_1", params: [] }
+            assert calls[2u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "RELEASE SAVEPOINT sp_1", params: [] }
+            assert calls[3u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "SAVEPOINT sp_2", params: [] }
+            assert calls[4u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "ROLLBACK TO SAVEPOINT sp_2", params: [] }
+            assert calls[5u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "RELEASE SAVEPOINT sp_2", params: [] }
+            assert calls[6u64] == sql.RecordedCall.Commit { tx_id: 1u64 }
+
+            sql.RecorderCtrl.clear_calls()
+            mw_assert_inexact_savepoint_rejected(false)
+            assert sql.RecorderCtrl.call_count() == 0u64
+
+            // Raw SAVEPOINT SQL through Tx.exec and InTx's sql.exec is rejected like any Exec.
+            sql.RecorderCtrl.clear_calls()
+            assert mw_raw_savepoint_in_tx_rejected(sql.TxMode.ReadOnly)?
+            let raw_calls = sql.RecorderCtrl.calls()
+            assert raw_calls.len() == 3u64
+            assert raw_calls[0u64] == sql.RecordedCall.Begin { mode: sql.TxMode.ReadOnly }
+            assert raw_calls[1u64] == sql.RecordedCall.Dialect
+            assert raw_calls[2u64] == sql.RecordedCall.Commit { tx_id: 2u64 }
+        }
+
+        // Reversed order: Recorder -> InTx(t) -> ReadOnly -> InTx(h1).
+        sql.RecorderCtrl.reset()
+        let t: u64 = sql.Db.begin(sql.TxMode.ReadOnly)?
+        assert t == 1u64
+        provide { sql.InTx(t) } {
+            provide { sql.ReadOnly } {
+                let h1: u64 = sql.Db.begin(sql.TxMode.ReadOnly)?
+                assert (try mw_sp_noop()).err() == Option.Some(sql.Error.Usage)
+                provide { sql.InTx(h1) } {
+                    let h2: u64 = sql.Db.begin(sql.TxMode.ReadOnly)?
+                    sql.Db.commit(h2)?
+                }
+                sql.Db.commit(h1)?
+            }
+        }
+        sql.Db.commit(t)?
+        let rev_calls = sql.RecorderCtrl.calls()
+        assert rev_calls.len() == 6u64
+        assert rev_calls[0u64] == sql.RecordedCall.Begin { mode: sql.TxMode.ReadOnly }
+        assert rev_calls[1u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "SAVEPOINT sp_1", params: [] }
+        assert rev_calls[2u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "SAVEPOINT sp_2", params: [] }
+        assert rev_calls[3u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "RELEASE SAVEPOINT sp_2", params: [] }
+        assert rev_calls[4u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "RELEASE SAVEPOINT sp_1", params: [] }
+        assert rev_calls[5u64] == sql.RecordedCall.Commit { tx_id: 1u64 }
+
+        // Normal order: Recorder -> ReadOnly -> InTx(t) -> InTx(h1) works cleanly.
+        sql.RecorderCtrl.reset()
+        provide { sql.ReadOnly } {
+            let t2: u64 = sql.Db.begin(sql.TxMode.ReadOnly)?
+            provide { sql.InTx(t2) } {
+                let h1: u64 = sql.Db.begin(sql.TxMode.ReadOnly)?
+                let nested: i64 = provide { sql.InTx(h1) } {
+                    mw_sp_const_7()?
+                }
+                assert nested == 7i64
+                sql.Db.commit(h1)?
+            }
+            sql.Db.commit(t2)?
+        }
+        let ok_calls = sql.RecorderCtrl.calls()
+        assert ok_calls.len() == 6u64
+        assert ok_calls[0u64] == sql.RecordedCall.Begin { mode: sql.TxMode.ReadOnly }
+        assert ok_calls[1u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "SAVEPOINT sp_1", params: [] }
+        assert ok_calls[2u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "SAVEPOINT sp_2", params: [] }
+        assert ok_calls[3u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "RELEASE SAVEPOINT sp_2", params: [] }
+        assert ok_calls[4u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "RELEASE SAVEPOINT sp_1", params: [] }
+        assert ok_calls[5u64] == sql.RecordedCall.Commit { tx_id: 1u64 }
+
+        sql.RecorderCtrl.reset()
+        provide { sql.QueryBudget(0u64) } {
+            mw_assert_inexact_savepoint_rejected(true)
+            assert sql.QueryBudgetCtrl.used() == 0u64
+            assert sql.RecorderCtrl.call_count() == 0u64
+
+            sql.RecorderCtrl.clear_calls()
+            assert mw_raw_savepoint_in_tx_rejected(sql.TxMode.Deferred)?
+            assert sql.QueryBudgetCtrl.used() == 0u64
+            let raw_calls = sql.RecorderCtrl.calls()
+            assert raw_calls.len() == 3u64
+            assert raw_calls[0u64] == sql.RecordedCall.Begin { mode: sql.TxMode.Deferred }
+            assert raw_calls[1u64] == sql.RecordedCall.Dialect
+            assert raw_calls[2u64] == sql.RecordedCall.Commit { tx_id: 1u64 }
+        }
+
+        sql.RecorderCtrl.reset()
+        provide { sql.QueryBudget(1u64) } {
+            mw_budget1_raw_savepoint_charges_once()?
+            assert sql.QueryBudgetCtrl.used() == 1u64
+        }
+        let budget_calls = sql.RecorderCtrl.calls()
+        assert budget_calls.len() == 3u64
+        assert budget_calls[0u64] == sql.RecordedCall.Begin { mode: sql.TxMode.Deferred }
+        assert budget_calls[1u64] == sql.RecordedCall.TxExec { tx_id: 1u64, sql: "SAVEPOINT sp_1", params: [] }
+        assert budget_calls[2u64] == sql.RecordedCall.Commit { tx_id: 1u64 }
+    }
+}
+test "mw_direct_run_savepoint_is_gated_by_readonly_budget_and_in_tx" {
+    provide { sql.Recorder(sql.Dialect.Sqlite) } {
+        let t: u64 = sql.Db.begin(sql.TxMode.ReadOnly)?
+        sql.RecorderCtrl.clear_calls()
+
+        // seq == 0 is rejected by the default Db.run_savepoint before touching Recorder.
+        assert (try sql.Db.run_savepoint(t, sql.SavepointOp.Save, 0u64)).err() == Option.Some(sql.Error.Usage)
+        assert sql.RecorderCtrl.call_count() == 0u64
+
+        // ReadOnly rejects direct Db.run_savepoint for every SavepointOp without touching Recorder.
+        provide { sql.ReadOnly } {
+            for op in [sql.SavepointOp.Save, sql.SavepointOp.Release, sql.SavepointOp.Rollback] {
+                assert (try sql.Db.run_savepoint(t, op, 1u64)).err() == Option.Some(sql.Error.Usage)
+            }
+            assert sql.RecorderCtrl.call_count() == 0u64
+        }
+
+        // QueryBudget(0) rejects direct Db.run_savepoint; QueryBudget(1) charges exactly 1 slot.
+        provide { sql.QueryBudget(0u64) } {
+            assert (try sql.Db.run_savepoint(t, sql.SavepointOp.Save, 1u64)).err() == Option.Some(sql.Error.Usage)
+            assert sql.QueryBudgetCtrl.used() == 0u64
+            assert sql.RecorderCtrl.call_count() == 0u64
+        }
+        provide { sql.QueryBudget(1u64) } {
+            sql.Db.run_savepoint(t, sql.SavepointOp.Save, 1u64)?
+            assert sql.QueryBudgetCtrl.used() == 1u64
+            assert (try sql.Db.run_savepoint(t, sql.SavepointOp.Release, 1u64)).err() == Option.Some(sql.Error.Usage)
+            assert sql.QueryBudgetCtrl.used() == 1u64
+        }
+        assert sql.RecorderCtrl.call_count() == 1u64
+
+        // InTx checks scope/poison first, rejects seq == 0 and live managed savepoints (sp_1),
+        // and forwards directly to the enclosing Db.run_savepoint (keeping outer ReadOnly/QueryBudget
+        // gating and nested InTx guards intact).
+        sql.RecorderCtrl.clear_calls()
+        provide { sql.InTx(t) } {
+            let h1: u64 = sql.Db.begin(sql.TxMode.ReadOnly)?
+            sql.RecorderCtrl.clear_calls()
+            assert (try sql.Db.run_savepoint(h1, sql.SavepointOp.Save, 0u64)).err() == Option.Some(sql.Error.Usage)
+            assert (try sql.Db.run_savepoint(h1, sql.SavepointOp.Rollback, 1u64)).err() == Option.Some(sql.Error.Usage)
+            assert (try sql.Db.run_savepoint(9999u64, sql.SavepointOp.Rollback, 99u64)).err() == Option.Some(sql.Error.Transaction)
+            assert (try sql.Db.run_savepoint(9999u64, sql.SavepointOp.Save, 0u64)).err() == Option.Some(sql.Error.Transaction)
+            assert sql.RecorderCtrl.call_count() == 0u64
+            provide { sql.ReadOnly } {
+                assert (try sql.Db.run_savepoint(h1, sql.SavepointOp.Rollback, 99u64)).err() == Option.Some(sql.Error.Usage)
+                assert sql.RecorderCtrl.call_count() == 0u64
+            }
+            // Nested InTx still cannot target the outer InTx's live sp_1 via direct run_savepoint.
+            provide { sql.InTx(h1) } {
+                assert (try sql.Db.run_savepoint(h1, sql.SavepointOp.Rollback, 1u64)).err() == Option.Some(sql.Error.Usage)
+            }
+            assert sql.RecorderCtrl.call_count() == 0u64
+            // Positive control: an unowned sp_99 outside ReadOnly forwards through Db.run_savepoint onto t.
+            sql.Db.run_savepoint(h1, sql.SavepointOp.Rollback, 99u64)?
+            let sp_calls = sql.RecorderCtrl.calls()
+            assert sp_calls.len() >= 1u64
+            assert sp_calls[sp_calls.len() - 1u64] == sql.RecordedCall.TxExec { tx_id: t, sql: "ROLLBACK TO SAVEPOINT sp_99", params: [] }
+            sql.Db.commit(h1)?
+        }
+        // Outer QueryBudget wraps InTx: seq == 0 / live sp_1 fail before charging; sp_99 charges 1 slot.
+        provide { sql.QueryBudget(1u64) } {
+            provide { sql.InTx(t) } {
+                let h1: u64 = sql.Db.begin(sql.TxMode.ReadOnly)?
+                assert sql.QueryBudgetCtrl.used() == 0u64
+                assert (try sql.Db.run_savepoint(h1, sql.SavepointOp.Save, 0u64)).err() == Option.Some(sql.Error.Usage)
+                assert (try sql.Db.run_savepoint(h1, sql.SavepointOp.Rollback, 1u64)).err() == Option.Some(sql.Error.Usage)
+                assert sql.QueryBudgetCtrl.used() == 0u64
+                sql.Db.run_savepoint(h1, sql.SavepointOp.Rollback, 99u64)?
+                assert sql.QueryBudgetCtrl.used() == 1u64
+                sql.Db.commit(h1)?
+            }
+        }
+        sql.Db.commit(t)?
+
+        // On a poisoned InTx, run_savepoint reports Error.Transaction even when seq == 0 or seq is live.
+        let tp: u64 = sql.Db.begin(sql.TxMode.ReadOnly)?
+        provide { sql.InTx(tp) } {
+            let p1: u64 = sql.Db.begin(sql.TxMode.ReadOnly)?
+            let _p2: u64 = sql.Db.begin(sql.TxMode.ReadOnly)?
+            assert (try sql.Db.rollback(p1)).err() == Option.Some(sql.Error.Transaction)
+            sql.RecorderCtrl.clear_calls()
+            assert (try sql.Db.run_savepoint(tp, sql.SavepointOp.Save, 0u64)).err() == Option.Some(sql.Error.Transaction)
+            assert (try sql.Db.run_savepoint(tp, sql.SavepointOp.Rollback, 1u64)).err() == Option.Some(sql.Error.Transaction)
+            assert (try sql.Db.run_savepoint(tp, sql.SavepointOp.Rollback, 99u64)).err() == Option.Some(sql.Error.Transaction)
+            assert sql.RecorderCtrl.call_count() == 0u64
+        }
+    }
+}
+test "mw_slow_log_times_direct_run_savepoint_and_skips_in_tx_savepoint" {
+    provide { MwClock, MwLogBuf, sql.Recorder(sql.Dialect.Sqlite) } {
+        let t: u64 = sql.Db.begin(sql.TxMode.ReadOnly)?
+        sql.RecorderCtrl.clear_calls()
+        MwClockCtrl.push_ns(10_000_000u64)
+        MwClockCtrl.push_ns(25_000_000u64)
+        MwClockCtrl.push_ns(50_000_000u64)
+        MwClockCtrl.push_ns(55_000_000u64)
+        provide { sql.SlowLog(10u64) } {
+            // seq == 0 fails Usage without reading the clock, logging, or calling Recorder.
+            assert (try sql.Db.run_savepoint(t, sql.SavepointOp.Save, 0u64)).err() == Option.Some(sql.Error.Usage)
+            assert sql.RecorderCtrl.call_count() == 0u64
+            // InTx's private in_tx_savepoint forwards without reading the clock or logging.
+            provide { sql.InTx(t) } {
+                let sp: u64 = sql.Db.begin(sql.TxMode.ReadOnly)?
+                sql.Db.commit(sp)?
+            }
+            assert MwLogBufCtrl.drain().len() == 0u64
+            // Over-threshold direct run_savepoint consumes the first (10ms, 25ms) pair (proving
+            // neither seq == 0 nor InTx read the clock) and emits op="tx_exec".
+            sql.Db.run_savepoint(t, sql.SavepointOp.Save, 3u64)?
+            // Under-threshold direct run_savepoint consumes (50ms, 55ms) and emits nothing.
+            sql.Db.run_savepoint(t, sql.SavepointOp.Release, 3u64)?
+        }
+        let logs: Vec<MwLogEntry> = MwLogBufCtrl.drain()
+        assert logs.len() == 1u64
+        assert_slow_record(logs[0u64].clone(), "tx_exec", "SAVEPOINT sp_3", 15u64, 15_000_000u64)
+        sql.Db.commit(t)?
+    }
+}
+
+test "middleware and InTx enforce begin_with_foreign_keys contract" {
+    // ReadOnly rejects without calling the outer Db.
+    provide { sql.Recorder(.Sqlite) } {
+        provide { sql.ReadOnly } {
+            assert (try sql.Db.begin_with_foreign_keys(.Off)).err() == .Some(.Usage)
+            assert (try sql.Db.begin_with_foreign_keys(.On)).err() == .Some(.Usage)
+        }
+        assert sql.RecorderCtrl.call_count() == 0
+        // QueryBudget forwards uncharged (even at limit 0).
+        provide { sql.QueryBudget(0) } {
+            let (tx_id, prior) = sql.Db.begin_with_foreign_keys(.Off)?
+            assert prior == .On
+            assert sql.QueryBudgetCtrl.used() == 0
+            sql.Db.rollback(tx_id)?
+        }
+    }
+    // SlowLog forwards without reading the clock or emitting a log record.
+    provide { MwClock, MwLogBuf, sql.Recorder(.Sqlite) } {
+        MwClockCtrl.push_ns(10_000_000)
+        MwClockCtrl.push_ns(25_000_000)
+        provide { sql.SlowLog(0) } {
+            let (tx_id, prior) = sql.Db.begin_with_foreign_keys(.Off)?
+            assert prior == .On
+            sql.Db.commit(tx_id)?
+            assert MwLogBufCtrl.drain().len() == 0
+            // Consuming the first (10ms, 25ms) pair proves begin_with_foreign_keys read no clock.
+            sql.Db.exec_script("SELECT 1")?
+        }
+        let logs = MwLogBufCtrl.drain()
+        assert logs.len() == 1
+        assert_slow_record(logs[0].clone(), "exec_script", "SELECT 1", 15, 15_000_000)
+    }
+    // InTx rejects non-SQLite with Usage, mismatch with Transaction (without poisoning),
+    // opens a savepoint when prior == mode, and rejects with Transaction once poisoned.
+    provide { sql.Recorder(.Postgres) } {
+        let outer = sql.Db.begin(.Deferred)?
+        sql.RecorderCtrl.clear_calls()
+        provide { sql.InTx(outer) } {
+            assert (try sql.Db.begin_with_foreign_keys(.Off)).err() == .Some(.Usage)
+        }
+        // Rejected at the dialect check without delegating to outer begin_with_foreign_keys.
+        assert sql.RecorderCtrl.calls() == [.Dialect]
+        sql.Db.commit(outer)?
+    }
+    provide { sql.Recorder(.Sqlite) } {
+        let outer = sql.Db.begin(.Immediate)?
+        sql.RecorderCtrl.clear_calls()
+        sql.RecorderCtrl.push_rows(make_rows(["foreign_keys"], [make_rec([sql.int(1)])]))
+        sql.RecorderCtrl.push_rows(make_rows(["foreign_keys"], [make_rec([sql.int(1)])]))
+        provide { sql.InTx(outer) } {
+            assert (try sql.Db.begin_with_foreign_keys(.Off)).err() == .Some(.Transaction)
+            let (sp, prior) = sql.Db.begin_with_foreign_keys(.On)?
+            assert prior == .On
+            sql.Db.commit(sp)?
+            assert sql.RecorderCtrl.calls() == [
+                .Dialect,
+                .TxQuery { tx_id: outer, sql: "PRAGMA foreign_keys", params: [] },
+                .Dialect,
+                .TxQuery { tx_id: outer, sql: "PRAGMA foreign_keys", params: [] },
+                .TxExec { tx_id: outer, sql: "SAVEPOINT sp_1", params: [] },
+                .TxExec { tx_id: outer, sql: "RELEASE SAVEPOINT sp_1", params: [] },
+            ]
+            // Poison InTx via failed savepoint rollback; poison check runs before dialect/probe.
+            let sp2 = sql.Db.begin(.Deferred)?
+            sql.RecorderCtrl.push_exec_err(.Connection)
+            assert (try sql.Db.rollback(sp2)).err() == .Some(.Connection)
+            let before = sql.RecorderCtrl.call_count()
+            assert (try sql.Db.begin_with_foreign_keys(.On)).err() == .Some(.Transaction)
+            assert sql.RecorderCtrl.call_count() == before
+        }
+    }
+    // Nested InTx under outer QueryBudget/SlowLog charges and times only the PRAGMA probe on the
+    // enclosing transaction, keeping managed savepoint sequence numbers distinct.
+    provide { MwClock, MwLogBuf, sql.Recorder(.Sqlite) } {
+        let outer = sql.Db.begin(.Immediate)?
+        sql.RecorderCtrl.clear_calls()
+        sql.RecorderCtrl.push_rows(make_rows(["foreign_keys"], [make_rec([sql.int(1)])]))
+        MwClockCtrl.push_ns(10_000_000)
+        MwClockCtrl.push_ns(25_000_000)
+        provide { sql.QueryBudget(1) } {
+            provide { sql.SlowLog(0) } {
+                provide { sql.InTx(outer) } {
+                    let sp1 = sql.Db.begin(.Deferred)?
+                    provide { sql.InTx(sp1) } {
+                        let (sp2, prior) = sql.Db.begin_with_foreign_keys(.On)?
+                        assert prior == .On
+                        sql.Db.commit(sp2)?
+                    }
+                    sql.Db.commit(sp1)?
+                }
+            }
+            assert sql.QueryBudgetCtrl.used() == 1
+        }
+        let logs = MwLogBufCtrl.drain()
+        assert logs.len() == 1
+        assert_slow_record(logs[0].clone(), "tx_query", "PRAGMA foreign_keys", 15, 15_000_000)
+        assert sql.RecorderCtrl.calls() == [
+            .TxExec { tx_id: outer, sql: "SAVEPOINT sp_1", params: [] },
+            .Dialect,
+            .TxQuery { tx_id: outer, sql: "PRAGMA foreign_keys", params: [] },
+            .TxExec { tx_id: outer, sql: "SAVEPOINT sp_2", params: [] },
+            .TxExec { tx_id: outer, sql: "RELEASE SAVEPOINT sp_2", params: [] },
+            .TxExec { tx_id: outer, sql: "RELEASE SAVEPOINT sp_1", params: [] },
+        ]
+        sql.Db.commit(outer)?
+    }
+}

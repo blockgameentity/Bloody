@@ -1,0 +1,678 @@
+/// Persistent rotating ring of recent `blood test` runs under `<db>/test-runs/`.
+/// Passing runs store only a compact summary; failing runs store identity, verdict, detail,
+/// `bt1_` replay token (when present), and bounded stdout/stderr. Writes are atomic,
+/// serialized with an advisory `run.lock`, pinned to a `DirFd` on POSIX to avoid symlink
+/// TOCTOU races, and best-effort so `--frozen`, missing directories, or read-only stores
+/// never fail a test run.
+namespace blood.drive;
+
+pub const TEST_RUN_LOG_SCHEMA: u64 = 1u64
+pub const TEST_RUN_LOG_LEAF: str = "test-runs"
+pub const TEST_RUN_LOG_KEEP: u64 = 5u64
+pub const TEST_RUN_LOG_OUTPUT_CAP: u64 = 262_144u64
+pub const TEST_RUN_LOG_DETAIL_CAP: u64 = 65_536u64
+pub const TEST_RUN_LOG_MAX_BYTES: u64 = 16_777_216u64
+/// Aggregate decoded-draw cap across all replay tokens read from one saved run log (8 MiB of `u64`).
+priv const TEST_RUN_LOG_MAX_REPLAY_DRAWS: u64 = 1_048_576
+
+priv const TEST_RUN_LOG_LOCK: str = "run.lock"
+priv const TEST_RUN_LOG_READ_RETRIES: u64 = 3u64
+
+priv const TEST_RUN_LOG_PREFIX: str = "run-"
+priv const TEST_RUN_LOG_SUFFIX: str = ".json"
+priv const TEST_RUN_LOG_OMITTED: str = "[omitted: run log exceeded byte cap]"
+
+@derive(std.Eq, std.Json)
+pub struct TestRunFailure {
+    name: str, id: str = "", verdict: str, engine: str = "", detail: str = "",
+    seed: Option<u64> = Option.None, replay_token: str = "", rerun: str = "",
+    stdout: str = "", stderr: str = "", stdout_truncated: bool = false, stderr_truncated: bool = false
+}
+
+@derive(std.Eq, std.Json)
+pub struct TestRunLog {
+    schema_version: u64 = 0u64, seq: u64 = 0u64, timestamp: str = "",
+    /// Full 256-bit `SnapshotId.root` hex when `evaluated == head`; empty for uncommitted runs.
+    pub head: str = "",
+    mode: str = "default", scope: str = "workspace", engine: str = "auto",
+    filter: str = "", failed_only: bool = false, ok: bool = false, exit_code: u8 = 2u8,
+    picked: u64 = 0u64, executed: u64 = 0u64, cached: u64 = 0u64, passed: u64 = 0u64,
+    failed: u64 = 0u64, skipped: u64 = 0u64, refused: u64 = 0u64, omitted: u64 = 0u64,
+    failures: Vec<TestRunFailure> = [], refusals: Vec<K2Notice> = []
+}
+
+pub enum TestRunLoad { Found { log: TestRunLog }, Missing, Invalid { why: str } }
+@derive(std.Eq)
+pub struct TestRunReplay {
+    token: str
+    engine: str = ""
+}
+
+pub enum FailedTargetsOutcome {
+    /// `head` is the authorizing committed `SnapshotId.root` hex when IDs are kept, else `""`.
+    Targets { targets: Vec<K2ExactTarget>, replays: Map<str, TestRunReplay> = Map.new(), head: str = "" },
+    Done { rendered: blood.diag.Rendered },
+}
+
+@derive(std.Json)
+priv struct TestRunNoFailuresJson { priv schema_version: u64 = 1u64, priv ok: bool = true, priv failed: u64 = 0u64, priv refused: u64 = 0u64, priv message: str }
+
+@derive(Eq, Ord)
+priv struct TestRunSlot { priv seq: u64, priv name: str }
+
+priv enum TestRunAttempt { Done { load: TestRunLoad }, Retry }
+
+@derive(Copy, Eq)
+priv enum TestRunIdTrust { Keep, NameOnly }
+
+/// Package-private seam invoked right before opening the selected newest slot so tests can
+/// deterministically simulate concurrent rotation without keeping removal code in the reader.
+priv service TestRunReadHook {
+    fn before_open(dir: str, name: str);
+}
+
+priv layer NoTestRunReadHook: TestRunReadHook {
+    fn before_open(dir: str, name: str) { let _ = dir; let _ = name }
+}
+
+/// Ring directory for store `db` under `flavor`'s host path rules, or `None` when `db` is empty.
+pub fn test_run_log_dir_in(flavor: std.path.PathFlavor, db: str) -> Option<str> {
+    if db == "" { return Option<str>.None }
+    Option<str>.Some(std.path.join_in(flavor, db, TEST_RUN_LOG_LEAF))
+}
+
+/// Ring directory for store `db` (e.g. `.blood/store-main/test-runs`), or `None` when `db` is empty.
+pub fn test_run_log_dir(db: str) -> Option<str> {
+    test_run_log_dir_in(std.path.host_flavor(), db)
+}
+
+/// Truncate `text` at a UTF-8 scalar boundary at or before `limit` bytes, appending a marker.
+pub fn test_run_log_cap(text: str, limit: u64) -> (str, bool) {
+    if text.len() <= limit { return (text.clone(), false) }
+    let cut = std.text.floor_char_boundary(text, limit)
+    let dropped = text.len() - cut
+    let head = text[0u64..cut].clone()
+    ("$head\n... [truncated $dropped bytes]", true)
+}
+
+priv fn test_run_log_file_name(seq: u64) -> str {
+    let digits = "$seq"
+    let pad = if digits.len() < 6u64 { std.text.repeat("0", 6u64 - digits.len()) } else { "" }
+    "${TEST_RUN_LOG_PREFIX}${pad}${digits}${TEST_RUN_LOG_SUFFIX}"
+}
+
+priv fn test_run_log_parse_digits(body: str) -> Option<u64> {
+    if body.len() == 0u64 { return Option<u64>.None }
+    for i in 0u64..body.len() {
+        let b = body.byte(i)
+        if b < '0' || b > '9' { return Option<u64>.None }
+    }
+    try { Option<u64>.Some(std.num.parse_u64(body)?) } catch {
+        std.Malformed { .. } => Option<u64>.None
+        std.Overflow { .. } => Option<u64>.None
+    }
+}
+
+priv fn test_run_log_parse_seq(name: str) -> Option<u64> {
+    let p_len = TEST_RUN_LOG_PREFIX.len()
+    let s_len = TEST_RUN_LOG_SUFFIX.len()
+    if !name.starts_with(TEST_RUN_LOG_PREFIX) || !name.ends_with(TEST_RUN_LOG_SUFFIX) || name.len() < p_len + s_len + 1u64 {
+        return Option<u64>.None
+    }
+    test_run_log_parse_digits(name[p_len..name.len() - s_len])
+}
+
+/// Parse a `K2Choice.id` formatted as `"<hi>:<lo>"` decimal words into `blood_core.DefId`.
+priv fn test_run_log_parse_def_id(id: str) -> Option<blood_core.DefId> {
+    if id.len() == 0u64 { return Option<blood_core.DefId>.None }
+    let sep: Option<u64> = for i in 0u64..id.len() {
+        if id.byte(i) == ':' { break Option<u64>.Some(i) }
+    } else { Option<u64>.None }
+    let .Some(at) = sep else { return Option<blood_core.DefId>.None }
+    let .Some(hi) = test_run_log_parse_digits(id[0u64..at]) else { return Option<blood_core.DefId>.None }
+    let .Some(lo) = test_run_log_parse_digits(id[at + 1u64..id.len()]) else { return Option<blood_core.DefId>.None }
+    Option<blood_core.DefId>.Some(blood_core.DefId { hi, lo })
+}
+
+priv fn test_run_log_partition_slots(move entries: Vec<std.sys.DirEntry>) -> (Vec<TestRunSlot>, Option<u64>) {
+    let regular: Vec<TestRunSlot> = []
+    let max_seq: Option<u64> = Option<u64>.None
+    for entry in move entries {
+        let .Some(seq) = test_run_log_parse_seq(entry.name) else { continue }
+        match max_seq {
+            .None => { max_seq = Option<u64>.Some(seq) }
+            .Some(cur) => if seq > cur { max_seq = Option<u64>.Some(seq) }
+        }
+        if entry.kind is std.sys.FileKind.File {
+            regular.push(TestRunSlot { seq, name: move entry.name })
+        }
+    }
+    regular.sort()
+    (regular, max_seq)
+}
+
+priv fn test_run_log_all_slots(move entries: Vec<std.sys.DirEntry>) -> Vec<TestRunSlot> {
+    let out: Vec<TestRunSlot> = []
+    for entry in move entries {
+        if test_run_log_parse_seq(entry.name) is .Some(seq) {
+            out.push(TestRunSlot { seq, name: move entry.name })
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn test_run_log_next_seq(max_seq: Option<u64>) -> Option<u64> {
+    match max_seq {
+        .None => Option<u64>.Some(1u64)
+        .Some(prev) => {
+            if prev == std.u64.MAX { Option<u64>.None } else { Option<u64>.Some(prev + 1u64) }
+        }
+    }
+}
+
+/// Split `dir` into `(parent, leaf)` using the host path flavor (mapping an empty parent to
+/// `"."`), or `.None` when `dir` has no parent or final leaf component (such as a root path).
+priv fn test_run_log_split_parent_leaf(dir: str) -> Option<(str, str)> {
+    let flavor = std.path.host_flavor()
+    let .Some(raw_parent) = (try std.path.parent_in(flavor, dir)).ok() else { return .None }
+    let .Some(leaf) = (try std.path.file_name_in(flavor, dir)).ok() else { return .None }
+    let parent = if raw_parent == "" { "." } else { raw_parent }
+    .Some((parent, leaf))
+}
+
+/// Open (or create) `dir` via `blood.host.StageDir`, refusing symlinks on both its parent and
+/// final leaf (stripping trailing slashes and `/.` so `sym_db/./test-runs` is rejected).
+priv fn test_run_log_open_stage(dir: str, create: blood.host.StageDir.Create) -> blood.host.StageDir needs { std.sys.Fs } fails { blood.host.FsError } {
+    let opts = blood.host.StageDir.OpenOptions { create }
+    if dir == "" { return blood.host.StageDir.open(dir, opts)? }
+    let flavor = std.path.host_flavor()
+    let clean_dir = k2_strip_trailing_dot_segs(flavor, dir)
+    let .Some((raw_parent, leaf)) = test_run_log_split_parent_leaf(clean_dir) else {
+        return blood.host.StageDir.open(clean_dir, opts)?
+    }
+    let parent = k2_strip_trailing_dot_segs(flavor, raw_parent)
+    let pdir = blood.host.StageDir.open(parent, opts)?
+    defer blood.host.StageDir.close(move pdir)
+    pdir.open_child(leaf, opts)?
+}
+
+// Retained for `witnesses.blood` and `timings_tests.blood` until their `StageDir` migration.
+/// Open an existing `dir` pinned via `O_DIRECTORY | O_NOFOLLOW` on both its parent and final leaf
+/// (stripping trailing slashes and `/.` so `sym/` and `sym/.` are rejected), creating nothing.
+priv fn test_run_log_open_dir_existing(dir: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    if dir == "" { fail std.os.Errno { code: std.os.ENOENT } }
+    let flavor = std.path.host_flavor()
+    let clean_dir = k2_strip_trailing_dot_segs(flavor, dir)
+    let .Some((raw_parent, leaf)) = test_run_log_split_parent_leaf(clean_dir) else {
+        let dfd = std.os.DirFd.open_dir_nofollow(clean_dir)?
+        return move dfd
+    }
+    let parent = k2_strip_trailing_dot_segs(flavor, raw_parent)
+    let pfd = std.os.DirFd.open_dir_nofollow(parent)?
+    defer std.os.DirFd.close_quiet(move pfd)
+    let dfd = pfd.open_dir_at_nofollow(leaf)?
+    move dfd
+}
+
+priv fn test_run_log_read_fd_bounded(fd: std.os.Fd, limit: u64) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let st = try { std.sys.stat_meta(fd.borrow().fstat()?) } catch {
+        std.os.Errno { .. } => return Option<Vec<u8>>.None
+    }
+    if !(st.kind is std.sys.FileKind.File) || st.len > limit { return Option<Vec<u8>>.None }
+    let cap: u64 = if st.len < 65_536u64 { st.len + 1u64 } else { 65_536u64 }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    loop {
+        let n = try { buf.read_from_fd(fd, 8192u64)? } catch {
+            std.os.Errno { .. } => return Option<Vec<u8>>.None
+        }
+        if n == 0u64 { break }
+        if buf.len() > limit { return Option<Vec<u8>>.None }
+    }
+    Option<Vec<u8>>.Some(buf.into_vec())
+}
+
+priv fn test_run_log_decode_slot(raw: Vec<u8>) -> TestRunLoad {
+    let text = try { raw.to_str()? } catch { std.Malformed { .. } => return TestRunLoad.Invalid { why: "invalid UTF-8" } }
+    let log = try { std.json.decode<TestRunLog>(text)? } catch { std.json.Bad { .. } => return TestRunLoad.Invalid { why: "malformed JSON" } }
+    if log.schema_version != TEST_RUN_LOG_SCHEMA {
+        return TestRunLoad.Invalid { why: "unsupported schema version ${log.schema_version}" }
+    }
+    TestRunLoad.Found { log }
+}
+
+priv fn test_run_log_replay_token(o: blood.runner.TestObservation) -> str {
+    if o.reduced.starts_with("bt1_") { return o.reduced.clone() }
+    if o.original.starts_with("bt1_") { return o.original.clone() }
+    ""
+}
+
+priv fn test_run_log_is_empty(r: K2Receipt) -> bool {
+    r.picked == 0u64 && r.executed == 0u64 && r.cached == 0u64 && r.failed == 0u64
+}
+
+/// Skip recording on `--frozen`, `--list`, empty passing runs that picked no tests, and
+/// `--failed` reruns narrowed by `-k`, hitting refusals, or stopped early by `-x`/`--fail-fast`
+/// (preserving the prior failure list). Rejected and refusal-only runs are recorded as
+/// tombstones so a later `blood test --failed` cannot exit 0 from an older passing log.
+priv fn test_run_log_should_record(frozen: bool, listing: bool, failed_only: bool, filter: str, r: K2Receipt) -> bool {
+    if frozen || listing || r.listing { return false }
+    let empty = test_run_log_is_empty(r)
+    let refused = r.refused > 0u64 || r.refusals.len() > 0u64
+    let clean = r.ok && r.exit_code == 0u8
+    if empty && !refused && clean { return false }
+    if failed_only && (filter != "" || refused || r.stopped || (empty && !clean)) { return false }
+    true
+}
+
+/// Project a reduced `K2Receipt` into a compact `TestRunLog` (passing choices are omitted).
+priv fn test_run_log_from_receipt(r: K2Receipt, timestamp: str, failed_only: bool, filter: str) -> TestRunLog {
+    let mode: str = match r.source { K2Input.Default => "default", K2Input.Seeds => "seeds", K2Input.Replay => "replay", K2Input.Search => "search" }
+    let scope: str = match r.scope { K2Scope.Workspace => "workspace", K2Scope.Local => "local", K2Scope.Reaching => "reaching", K2Scope.Declarations => "declarations", K2Scope.Edited => "edited" }
+    let failures: Vec<TestRunFailure> = []
+    for c in r.choices {
+        if c.refusal is Option.Some || !(c.engine is Option.Some) || !(c.tier is Option.Some) || c.cases == 0u64 { continue }
+        let .Some(o) = c.observation else { continue }
+        let verdict_opt: Option<str> = match o.stop {
+            blood.runner.TestStop.Failed => Option<str>.Some("fail")
+            blood.runner.TestStop.Timeout => Option<str>.Some("timeout")
+            blood.runner.TestStop.Crash => Option<str>.Some("crash")
+            blood.runner.TestStop.Complete => Option<str>.None
+            .Skipped => .None
+            blood.runner.TestStop.Gap => Option<str>.None
+            blood.runner.TestStop.Drift => Option<str>.None
+        }
+        let .Some(verdict) = verdict_opt else { continue }
+        let (detail, _) = test_run_log_cap(o.detail, TEST_RUN_LOG_DETAIL_CAP)
+        let (stdout, stdout_truncated) = test_run_log_cap(o.stdout, TEST_RUN_LOG_OUTPUT_CAP)
+        let (stderr, stderr_truncated) = test_run_log_cap(o.stderr, TEST_RUN_LOG_OUTPUT_CAP)
+        failures.push(TestRunFailure {
+            name: c.name.clone(), id: c.id.clone(), verdict, engine: k2_engine_name(o.engine),
+            detail, seed: o.seed, replay_token: test_run_log_replay_token(o), rerun: o.rerun.clone(),
+            stdout, stderr, stdout_truncated, stderr_truncated,
+        })
+    }
+    let refusals: Vec<K2Notice> = []
+    for n in r.refusals {
+        let (why, _) = test_run_log_cap(n.why, TEST_RUN_LOG_DETAIL_CAP)
+        refusals.push(K2Notice { name: n.name.clone(), why })
+    }
+    let head = if r.head != "" && r.evaluated == r.head { r.head.clone() } else { "" }
+    let refused = if r.refused >= r.refusals.len() { r.refused } else { r.refusals.len() }
+    TestRunLog {
+        schema_version: TEST_RUN_LOG_SCHEMA, seq: 0u64, timestamp: timestamp.clone(), head,
+        mode, scope, engine: k2_engine_name(r.requested_engine), filter: filter.clone(), failed_only,
+        ok: r.ok, exit_code: r.exit_code, picked: r.picked, executed: r.executed, cached: r.cached,
+        passed: r.passed, failed: r.failed, skipped: r.skipped, refused, omitted: r.omitted,
+        failures, refusals,
+    }
+}
+
+/// Encode `log` within `limit` bytes, shedding stdout/stderr then long details/refusals if needed
+/// so the failed-test list stays intact for `--failed`.
+pub fn test_run_log_encode_with_limit(log: TestRunLog, limit: u64) -> Option<Vec<u8>> {
+    let full = std.bytes.of_str("${std.json.encode<TestRunLog>(log)}\n")
+    if full.len() <= limit { return Option<Vec<u8>>.Some(full) }
+    let no_out: Vec<TestRunFailure> = []
+    for f in log.failures {
+        no_out.push(TestRunFailure {
+            stdout: if f.stdout != "" { TEST_RUN_LOG_OMITTED } else { "" },
+            stderr: if f.stderr != "" { TEST_RUN_LOG_OMITTED } else { "" },
+            stdout_truncated: f.stdout_truncated || f.stdout != "",
+            stderr_truncated: f.stderr_truncated || f.stderr != "",
+            ..f.clone()
+        })
+    }
+    let slim_log = TestRunLog { failures: no_out.clone(), ..log.clone() }
+    let slim = std.bytes.of_str("${std.json.encode<TestRunLog>(slim_log)}\n")
+    if slim.len() <= limit { return Option<Vec<u8>>.Some(slim) }
+    let minimal: Vec<TestRunFailure> = []
+    for f in no_out {
+        let (short_detail, _) = test_run_log_cap(f.detail, 256u64)
+        minimal.push(TestRunFailure { detail: short_detail, ..f.clone() })
+    }
+    let min_log = TestRunLog { failures: minimal, refusals: [], ..log.clone() }
+    let min_bytes = std.bytes.of_str("${std.json.encode<TestRunLog>(min_log)}\n")
+    if min_bytes.len() <= limit { Option<Vec<u8>>.Some(min_bytes) } else { Option<Vec<u8>>.None }
+}
+
+priv fn test_run_log_save_in(move dir: blood.host.StageDir, log: TestRunLog, non_blocking: bool) -> bool needs { std.sys.Fs } {
+    defer blood.host.StageDir.close(move dir)
+    let lock_opts = blood.host.Lock.Options {}
+    let lock = if non_blocking {
+        let got = try { dir.try_lock(TEST_RUN_LOG_LOCK, lock_opts)? } catch { blood.host.FsError { .. } => return false }
+        let .Some(lk) = move got else { return false }
+        move lk
+    } else {
+        try { dir.lock(TEST_RUN_LOG_LOCK, lock_opts)? } catch { blood.host.FsError { .. } => return false }
+    }
+    defer blood.host.Lock.release(move lock)
+    let entries = try { dir.list()? } catch { blood.host.FsError { .. } => return false }
+    let (regular, max_seq) = test_run_log_partition_slots(move entries)
+    let .Some(next_seq) = test_run_log_next_seq(max_seq) else { return false }
+    let entry = TestRunLog { schema_version: TEST_RUN_LOG_SCHEMA, seq: next_seq, ..log.clone() }
+    let .Some(bytes) = test_run_log_encode_with_limit(entry, TEST_RUN_LOG_MAX_BYTES) else { return false }
+    let file_name = test_run_log_file_name(next_seq)
+    let wrote = (try dir.write(file_name, bytes.view_of(), blood.host.StageDir.WriteOptions {})).is_ok()
+    if !wrote { return false }
+    regular.push(TestRunSlot { seq: next_seq, name: file_name })
+    if regular.len() > TEST_RUN_LOG_KEEP {
+        let drop_count = regular.len() - TEST_RUN_LOG_KEEP
+        for i in 0u64..drop_count {
+            dir.remove_file(regular[i].name) ?? ()
+        }
+    }
+    true
+}
+
+priv fn test_run_log_save_locked(dir: str, log: TestRunLog, non_blocking: bool) -> bool needs { std.sys.Fs } {
+    if dir == "" { return false }
+    let sdir = try { test_run_log_open_stage(dir, .CreateMissing)? } catch { blood.host.FsError { .. } => return false }
+    test_run_log_save_in(move sdir, log, non_blocking)
+}
+
+/// Atomically save `log` as the next `run-<seq>.json` in `dir`, then prune oldest beyond
+/// `TEST_RUN_LOG_KEEP`. Returns `false` silently on any error without deleting existing runs.
+pub fn test_run_log_save(dir: str, log: TestRunLog) -> bool needs { std.os.Libc, std.sys.Fs } {
+    test_run_log_save_locked(dir, log, false)
+}
+
+priv fn test_run_log_read_attempt(dir: str) -> TestRunAttempt needs { std.sys.Fs, TestRunReadHook } {
+    let sdir = try { test_run_log_open_stage(dir, .Existing)? } catch {
+        err => {
+            if err.kind is .NotFound { return TestRunAttempt.Done { load: TestRunLoad.Missing } }
+            return TestRunAttempt.Done { load: TestRunLoad.Invalid { why: "not a directory" } }
+        }
+    }
+    defer blood.host.StageDir.close(move sdir)
+    let entries = try { sdir.list()? } catch {
+        err => {
+            if err.kind is .NotFound { return TestRunAttempt.Done { load: TestRunLoad.Missing } }
+            return TestRunAttempt.Done { load: TestRunLoad.Invalid { why: "cannot list log directory" } }
+        }
+    }
+    let slots = test_run_log_all_slots(move entries)
+    if slots.len() == 0u64 { return TestRunAttempt.Done { load: TestRunLoad.Missing } }
+    let newest = slots[slots.len() - 1u64].name.clone()
+    TestRunReadHook.before_open(dir, newest)
+    match (try sdir.read_bounded(newest, TEST_RUN_LOG_MAX_BYTES)) {
+        .Ok(raw) => TestRunAttempt.Done { load: test_run_log_decode_slot(raw) },
+        .Err(err) => {
+            if err.kind is .NotFound { TestRunAttempt.Retry }
+            else { TestRunAttempt.Done { load: TestRunLoad.Invalid { why: "cannot read regular log file" } } }
+        }
+    }
+}
+
+priv fn test_run_log_read_latest_hooked(dir: str) -> TestRunLoad needs { std.os.Libc, std.sys.Fs, TestRunReadHook } {
+    if dir == "" { return TestRunLoad.Missing }
+    let attempt = 0u64
+    while attempt <= TEST_RUN_LOG_READ_RETRIES {
+        let step = test_run_log_read_attempt(dir)
+        match step {
+            TestRunAttempt.Done { load } => return load
+            TestRunAttempt.Retry => { attempt += 1u64 }
+        }
+    }
+    TestRunLoad.Invalid { why: "log file rotated during read" }
+}
+
+/// Load the newest `run-<seq>.json` in `dir` without following symlinks or mutating disk,
+/// retrying briefly when the newest slot disappears due to concurrent rotation.
+pub fn test_run_log_read_latest(dir: str) -> TestRunLoad needs { std.os.Libc, std.sys.Fs } {
+    provide { NoTestRunReadHook } { test_run_log_read_latest_hooked(dir) }
+}
+
+/// Canonical lookup/deduplication key for a recorded failure (`id` when present, else `name`).
+pub fn test_run_log_failure_key(id: str, name: str) -> str {
+    if id != "" { "id:$id" } else { "name:$name" }
+}
+
+/// Drop recorded `DefId`s and deduplicate by name so `k2_exact_targets` resolves strictly by exact
+/// name after a store change. Id-only entries stay as empty targets so they are refused, not lost.
+priv fn test_run_log_strip_target_ids(targets: Vec<K2ExactTarget>) -> Vec<K2ExactTarget> {
+    let seen = Set.new<str>()
+    let out: Vec<K2ExactTarget> = []
+    for et in targets {
+        if seen.insert(et.name.clone()) {
+            out.push(K2ExactTarget { name: et.name.clone(), id: "" })
+        }
+    }
+    out
+}
+
+/// Deduplicated failed test identities (`id` + exact `name`) from `log`, in recorded order.
+pub fn test_run_log_failed_entries(log: TestRunLog) -> Vec<K2ExactTarget> {
+    let seen = Set.new<str>()
+    let out: Vec<K2ExactTarget> = []
+    for f in log.failures {
+        if f.id == "" && f.name == "" { continue }
+        let key = test_run_log_failure_key(f.id, f.name)
+        if seen.insert(key) {
+            out.push(K2ExactTarget { name: f.name.clone(), id: f.id.clone() })
+        }
+    }
+    out
+}
+
+priv enum BudgetedReplay {
+    Decoded(std.tape.Replay)
+    Invalid
+    Exhausted
+}
+
+/// Decodes one saved `bt1_` token against `remaining`, charging every valid token's expanded draw
+/// count (including mismatched-suite tokens) so repeated compact `z<k>` rows cannot churn memory.
+/// Rejected tokens fail inside `std.tape.decode_token` before allocating draws.
+priv fn test_run_log_decode_replay_budgeted(token: str, mut remaining: u64) -> BudgetedReplay {
+    if remaining == 0 { return .Exhausted }
+    let decoded: Option<std.tape.Replay> = try std.tape.decode_token(token)
+    let .Some(w) = decoded else { return .Invalid }
+    let count = w.draws.len()
+    if count > remaining {
+        remaining = 0
+        return .Exhausted
+    }
+    remaining -= count
+    .Decoded(move w)
+}
+
+priv fn test_run_log_failed_replays_with(log: TestRunLog, trust: TestRunIdTrust) -> Map<str, TestRunReplay> {
+    let out = Map.new<str, TestRunReplay>()
+    let remaining: u64 = TEST_RUN_LOG_MAX_REPLAY_DRAWS
+    for f in log.failures {
+        if f.name == "" || f.replay_token == "" { continue }
+        let key = match trust {
+            .Keep => test_run_log_failure_key(f.id, f.name)
+            .NameOnly => test_run_log_failure_key("", f.name)
+        }
+        if out.contains(key) { continue }
+        match test_run_log_decode_replay_budgeted(f.replay_token, mut remaining) {
+            .Exhausted => break
+            .Invalid => continue
+            .Decoded(w) => {
+                if w.suite != f.name { continue }
+                out.insert(move key, TestRunReplay { token: f.replay_token.clone(), engine: f.engine.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// First valid, suite-matching saved `replay_token` (with its recorded `engine`) per
+/// [[test_run_log_failure_key]] in `log`, stopping once the aggregate decoded-draw budget
+/// (`TEST_RUN_LOG_MAX_REPLAY_DRAWS`) is exhausted. Remaining failures are still returned by
+/// [[test_run_log_failed_entries]] and rerun without a saved replay token.
+pub fn test_run_log_failed_replays(log: TestRunLog) -> Map<str, TestRunReplay> {
+    test_run_log_failed_replays_with(log, .Keep)
+}
+
+/// Render a saved run for `blood test --last` (exit 0 on stdout when present; JSON carries the
+/// saved run's `ok` and `exit_code` fields).
+pub fn render_test_run_last(log: TestRunLog, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    if fmt is blood.diag.RenderFormat.Json { return blood.diag.Rendered.json(log, 0u8) }
+    let text = "last test run #${log.seq}"
+    if log.timestamp != "" { text.push(" (${log.timestamp})") }
+    text.push(" mode=${log.mode} scope=${log.scope}")
+    if log.engine != "" && log.engine != "auto" { text.push(" engine=${log.engine}") }
+    if log.filter != "" { text.push(" filter=${log.filter}") }
+    if log.failed_only { text.push(" [failed-only rerun]") }
+    text.push("\n")
+    for f in log.failures {
+        text.push("FAIL ${f.name} (${f.verdict}")
+        if f.engine != "" { text.push(", ${f.engine}") }
+        if f.seed is .Some(seed) { text.push(", seed=$seed") }
+        text.push(")")
+        if f.detail != "" { text.push(": ${f.detail}") }
+        text.push("\n")
+        if f.replay_token != "" { text.push("  replay: ${f.replay_token}\n") }
+        if f.rerun != "" { text.push("  rerun: ${f.rerun}\n") }
+        if f.stdout != "" { text.push("  stdout:\n${f.stdout}"); if !f.stdout.ends_with("\n") { text.push("\n") } }
+        if f.stderr != "" { text.push("  stderr:\n${f.stderr}"); if !f.stderr.ends_with("\n") { text.push("\n") } }
+    }
+    for r in log.refusals { text.push("refused ${r.name}: ${r.why}\n") }
+    if log.ok { text.push("ok ") }
+    text.push("picked=${log.picked} executed=${log.executed} passed=${log.passed} failed=${log.failed} skipped=${log.skipped} refused=${log.refused}")
+    if log.cached > 0u64 { text.push(" cached=${log.cached}") }
+    if log.omitted > 0u64 { text.push(" omitted=${log.omitted}") }
+    text.push("\n")
+    if log.failed_only { text.push("note: failed-only rerun (not a full suite run); run `blood test` to verify all tests\n") }
+    blood.diag.Rendered { text, code: 0u8 }
+}
+
+/// Trim separators before `k2_win_lock_effective_path` (matching `k2_acquire_test_store_lock`) so
+/// Windows verbatim trailing `\.` / `/.` paths are rejected before stripping trailing dots.
+priv fn test_run_log_effective_db(flavor: std.path.PathFlavor, base_cwd: Option<str>, db: str) -> Option<str> {
+    let trimmed = std.path.trim_dir_in(flavor, db)
+    if trimmed == "" { return .None }
+    let eff = if flavor is .Windows { k2_win_lock_effective_path(base_cwd, trimmed)? } else { trimmed }
+    .Some(k2_strip_trailing_dot_segs(flavor, eff))
+}
+
+/// Record a tombstone only inside an existing, non-symlinked store directory. Paths under
+/// `.blood/` reuse `k2_open_confined_store_dir` so intermediate symlinks, `..` segments, and
+/// trailing `/.` spellings refused by the store lock are rejected here too.
+priv fn test_run_log_save_in_existing_db(db: str, log: TestRunLog, lock_mode: std.os.FlockMode) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let base_cwd: Option<str> = if flavor is .Windows { blood.drive_core.call_cwd() } else { .None }
+    let .Some(effective_db) = test_run_log_effective_db(flavor, base_cwd, db) else { return false }
+    if !(k2_run_dir_state(effective_db) is .Dir) { return false }
+    let dot_split = cli_dot_blood_split_for(flavor, effective_db)
+    let non_blocking = lock_mode is .ExclusiveNonBlocking
+    if std.os.target() is .Wasm {
+        if dot_split is .Some((_, raw_tail)) {
+            if cli_symlinked_store_refusal(blood.drive_core.system_disk(), effective_db, .Compact) is .Some { return false }
+            if k2_normalize_confined_tail_segs(k2_tail_seg_norm_for(flavor, effective_db), raw_tail) is .None { return false }
+        }
+        let .Some(dir) = test_run_log_dir_in(flavor, effective_db) else { return false }
+        return test_run_log_save_locked(dir, log, non_blocking)
+    }
+    let (store_fd, target_db) = if dot_split is .Some {
+        let opened: Option<(std.os.DirFd, str)> = try {
+            k2_open_confined_store_dir(blood.drive_core.system_disk(), flavor, effective_db, [], .OpenExistingOnly)?
+        } catch {
+            blood.drive_core.IoFailed { .. } => return false
+        }
+        let .Some((fd, canon_db)) = move opened else { return false }
+        (move fd, canon_db)
+    } else if std.os.target() is .Windows {
+        let .Some(dir) = test_run_log_dir_in(flavor, effective_db) else { return false }
+        return test_run_log_save_locked(dir, log, non_blocking)
+    } else {
+        let fd = try { std.os.DirFd.open_dir_nofollow(effective_db)? } catch {
+            std.os.Errno { .. } => return false
+        }
+        (move fd, effective_db)
+    }
+    if std.os.target() is .Windows {
+        std.os.DirFd.close_quiet(move store_fd)
+        let .Some(dir) = test_run_log_dir_in(flavor, target_db) else { return false }
+        return test_run_log_save_locked(dir, log, non_blocking)
+    }
+    let store_dir = try { blood.host.StageDir.from_pinned(move store_fd, target_db)? } catch {
+        blood.host.FsError { .. } => return false
+    }
+    defer blood.host.StageDir.close(move store_dir)
+    let ring = try { store_dir.open_child(TEST_RUN_LOG_LEAF, blood.host.StageDir.OpenOptions { create: .CreateMissing })? } catch {
+        blood.host.FsError { .. } => return false
+    }
+    test_run_log_save_in(move ring, log, non_blocking)
+}
+
+/// Best-effort hook called by `dispatch_test_plan_k2` after a test run finishes.
+fn test_run_log_maybe_record(db: str, frozen: bool, listing: bool, failed_only: bool, filter: str, receipt: K2Receipt) needs { std.os.Libc } {
+    if !test_run_log_should_record(frozen, listing, failed_only, filter, receipt) { return }
+    let .Some(dir) = test_run_log_dir(db) else { return }
+    let ts = provide { std.sys.Clock.Live } { std.time.format_rfc3339(std.sys.Clock.wall()) }
+    let log = test_run_log_from_receipt(receipt, ts, failed_only, filter)
+    let nested = k2_ancestor_locked_ids().len() != 0
+    let _ = provide { std.sys.SystemFs } {
+        if test_run_log_is_empty(receipt) {
+            let mode = if nested { std.os.FlockMode.ExclusiveNonBlocking } else { std.os.FlockMode.Exclusive }
+            test_run_log_save_in_existing_db(db, log, mode)
+        } else if nested {
+            test_run_log_save_locked(dir, log, true)
+        } else {
+            test_run_log_save(dir, log)
+        }
+    }
+}
+
+priv fn test_run_log_load_for_db(db: str) -> TestRunLoad needs { std.os.Libc } {
+    let .Some(dir) = test_run_log_dir(db) else { return TestRunLoad.Missing }
+    provide { std.sys.SystemFs } { test_run_log_read_latest(dir) }
+}
+
+/// Read-only `blood test --last` entry point.
+pub fn exec_test_last(db: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
+    match test_run_log_load_for_db(db) {
+        TestRunLoad.Found { log } => render_test_run_last(log, fmt)
+        TestRunLoad.Missing => cli_usage_refusal("no saved test run found; run `blood test` first", fmt)
+        TestRunLoad.Invalid { why } => cli_usage_refusal("last saved test run is unreadable ($why); run `blood test` to replace it", fmt)
+    }
+}
+
+priv fn test_run_log_fence_matches_head(fence: blood_core.PublishFence, head: str) -> bool {
+    if head == "" || fence.generation.value == 0u64 || fence.head.root.is_zero() { return false }
+    qv2_hex(fence.head.root) == head
+}
+
+priv fn test_run_log_id_trust(db: str, log: TestRunLog) -> TestRunIdTrust needs { std.os.Libc } {
+    if db == "" || log.head == "" { return .NameOnly }
+    let live = provide { std.sys.SystemFs } { k2_observe_disk_fence(k2_store_dir(db)) }
+    let .Some(fence) = live else { return .NameOnly }
+    if test_run_log_fence_matches_head(fence, log.head) { .Keep } else { .NameOnly }
+}
+
+/// Read-only target resolver for `blood test --failed`.
+pub fn resolve_test_failed_targets(db: str, fmt: blood.diag.RenderFormat) -> FailedTargetsOutcome needs { std.os.Libc } {
+    match test_run_log_load_for_db(db) {
+        TestRunLoad.Missing => FailedTargetsOutcome.Done { rendered: cli_usage_refusal("no saved test run found; run `blood test` first", fmt) }
+        TestRunLoad.Invalid { why } => FailedTargetsOutcome.Done { rendered: cli_usage_refusal("last saved test run is unreadable ($why); run `blood test` to replace it", fmt) }
+        TestRunLoad.Found { log } => {
+            let raw_targets = test_run_log_failed_entries(log)
+            if raw_targets.len() != 0u64 {
+                let trust = test_run_log_id_trust(db, log)
+                let (targets, replays, head) = match trust {
+                    .Keep => (raw_targets, test_run_log_failed_replays(log), log.head.clone())
+                    .NameOnly => (test_run_log_strip_target_ids(raw_targets), test_run_log_failed_replays_with(log, .NameOnly), "")
+                }
+                return FailedTargetsOutcome.Targets { targets, replays, head }
+            }
+            let refused = if log.refused >= log.refusals.len() { log.refused } else { log.refusals.len() }
+            let clean = log.ok && log.exit_code == 0u8 && log.failed == 0u64 && refused == 0u64
+            let msg = if refused > 0u64 {
+                "last saved test run had refusals and no failed tests to rerun (refused=$refused; run `blood test --last` to inspect)"
+            } else if !clean {
+                "last saved test run did not pass and recorded no failed tests (exit=${log.exit_code}, failed=${log.failed}; run `blood test --last` to inspect)"
+            } else { "no failed tests in the last saved run (passed=${log.passed})" }
+            let code: u8 = if clean { 0u8 } else { 2u8 }
+            let rendered = if fmt is blood.diag.RenderFormat.Json {
+                blood.diag.Rendered.json(TestRunNoFailuresJson { ok: clean, failed: log.failed, refused, message: msg }, code)
+            } else if clean {
+                blood.diag.Rendered { text: "$msg\n", code }
+            } else { blood.diag.Rendered { text: "error: $msg\n", code } }
+            FailedTargetsOutcome.Done { rendered }
+        }
+    }
+}

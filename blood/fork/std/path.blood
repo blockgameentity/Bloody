@@ -1,0 +1,2329 @@
+/// std.path: lexical normalization, relative paths, Windows/POSIX path flavors, and
+/// symlink-aware resolution over UTF-8 paths, beside the base POSIX operations in
+/// `std/path/posix.blood` (`is_abs`, `join`, `file_name`, `parent`, `extension`).
+namespace std.path;
+
+/// Maximum symlink expansions in one `resolve` before failing `ELOOP`.
+pub const MAX_SYMLINKS: u64 = 40;
+
+/// Windows temp directory environment variable lookup order (`TEMP`, `TMP`, `TMPDIR`).
+pub const WIN_TEMP_VARS: [str; 3] = ["TEMP", "TMP", "TMPDIR"];
+
+/// Inline component capacity for lexical folding (`32` packed `(lo << 32) | hi` ranges on the
+/// stack for paths under 4 GiB); deeper or huge paths spill to `Vec<u64>`.
+priv const INLINE_SEGS: u64 = 32u64;
+
+/// Maximum byte offset representable in a packed 32-bit half-word (`4 GiB - 1`).
+priv const PACK_MAX: u64 = 4294967295u64;
+
+/// Pre-built 8-component `"/.."` and `"\\.."` blocks for bulk `..` emission.
+priv const DOTS_PX_24: [u8; 24] = [47u8, 46u8, 46u8, 47u8, 46u8, 46u8, 47u8, 46u8, 46u8, 47u8, 46u8, 46u8, 47u8, 46u8, 46u8, 47u8, 46u8, 46u8, 47u8, 46u8, 46u8, 47u8, 46u8, 46u8];
+priv const DOTS_WIN_24: [u8; 24] = [92u8, 46u8, 46u8, 92u8, 46u8, 46u8, 92u8, 46u8, 46u8, 92u8, 46u8, 46u8, 92u8, 46u8, 46u8, 92u8, 46u8, 46u8, 92u8, 46u8, 46u8, 92u8, 46u8, 46u8];
+
+priv fn path_raw_str(bytes: [u8]) -> str = @intrinsic("str_from_utf8_unchecked");
+priv fn path_grow_u8(mut b: buf<u8>, used: u64, new_cap: u64) = @intrinsic("buf_grow_u8");
+
+/// Path syntax rules: POSIX (`'/'` only, no volume prefixes) or Windows (`'/'` and `'\\'`,
+/// drive letters, UNC shares, `\\?\` verbatim, and `\\.\` device prefixes).
+@derive(std.Eq, Copy)
+pub enum PathFlavor {
+    Posix,
+    Windows,
+}
+
+/// Native path flavor of the current compilation target (`Windows` on Win32, `Posix` elsewhere).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn host_flavor() -> PathFlavor {
+    if std.os.target() is .Windows {
+        PathFlavor.Windows
+    } else {
+        PathFlavor.Posix
+    }
+}
+
+/// Whether byte `c` is a path separator under `flavor`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn is_sep_in(flavor: PathFlavor, c: u8) -> bool {
+    is_sep_mode(flavor, false, c)
+}
+
+/// Kind of leading Windows path prefix recognized by [[std.path.parse_win_prefix]].
+@derive(std.Eq, Copy)
+pub enum WinPrefixKind {
+    /// No prefix and not rooted (`foo\bar`, `.`, `""`).
+    Relative,
+    /// Rooted without drive or UNC (`\foo`, `/foo`, `\`, `/`).
+    Rooted,
+    /// Drive-relative (`C:`, `C:foo`).
+    DriveRel,
+    /// Drive-absolute (`C:\foo`, `C:/foo`).
+    DriveAbs,
+    /// UNC share (`\\server\share`, `//server/share`, or incomplete `\\server`).
+    Unc,
+    /// Verbatim drive (`\\?\C:\...` or `\\?\C:`).
+    VerbatimDrive,
+    /// Verbatim UNC (`\\?\UNC\server\share\...`).
+    VerbatimUnc,
+    /// Other verbatim (`\\?\Volume{...}\...` or `\\?\`).
+    Verbatim,
+    /// Device namespace (`\\.\COM1`, `\\.\pipe\name`, `//./...`, non-verbatim `\\?/...` / `//?/...`, bare `\\.` / `\\?`, and DOS device UNC prefixes `\\.\UNC\server\share`, `//./UNC/...`, `\\?/UNC/...`, `//?/UNC/...`).
+    Device,
+}
+
+/// Parsed Windows prefix geometry over a byte slice `b`:
+/// - `b[0..prefix_end]` is the non-removable volume/prefix (`C:`, `\\server\share`, `\\?\C:`,
+///   `\\?\UNC\server\share`, `\\.\COM1`, or empty for `Relative`/`Rooted`).
+/// - `b[0..root_end]` includes the root separator immediately following the prefix (if any);
+///   `b[root_end..]` holds the path components.
+/// - `drive` is the ASCII-uppercased drive letter (`'A'..'Z'`) for drive prefixes, or `0u8`.
+/// - `has_root` is true whenever `..` clamps at the prefix/root and the path is rooted/absolute.
+@derive(std.Eq, Copy)
+pub struct WinPrefix {
+    kind: WinPrefixKind,
+    prefix_end: u64,
+    root_end: u64,
+    drive: u8,
+    has_root: bool,
+}
+
+/// Borrow-free SWAR mask: bit 7 of each byte lane in `w` is set iff that byte equals `c`.
+@inline
+@overflow(wrap)
+priv fn eq_byte_mask_u64(w: u64, c: u8) -> u64 {
+    let x: u64 = w ^ (c.to_u64() * 0x0101_0101_0101_0101u64)
+    let lo: u64 = 0x7f7f_7f7f_7f7f_7f7fu64
+    ~(((x & lo) + lo) | x | lo)
+}
+
+/// Inline overlapping-word copy for short byte ranges (`src.len <= 24`, `at + src.len <= dst.len`).
+@inline(always)
+@overflow(wrap)
+priv fn copy_small_into(mut dst: [u8], at: u64, src: [u8]) {
+    let n: u64 = src.len
+    if n >= 8u64 {
+        std.bytes.store_u64_le_slice(mut dst, at, std.bytes.load_u64_le(src, 0u64))
+        if n > 16u64 { std.bytes.store_u64_le_slice(mut dst, at + 8u64, std.bytes.load_u64_le(src, 8u64)) }
+        if n > 8u64 { std.bytes.store_u64_le_slice(mut dst, at + n - 8u64, std.bytes.load_u64_le(src, n - 8u64)) }
+    } else if n >= 4u64 {
+        std.bytes.store_u32_le_slice(mut dst, at, std.bytes.load_u32_le(src, 0u64))
+        std.bytes.store_u32_le_slice(mut dst, at + n - 4u64, std.bytes.load_u32_le(src, n - 4u64))
+    } else {
+        for i in 0u64..n { dst[at + i] = src[i] }
+    }
+}
+
+/// Copies `src` into `dst[at..at + src.len]` using inline word copies up to 24 bytes.
+@inline
+@overflow(wrap)
+priv fn copy_bytes_at(mut dst: [u8], at: u64, src: [u8]) {
+    if src.len <= 24u64 {
+        copy_small_into(mut dst, at, src)
+    } else {
+        let _ = std.slice.copy_bytes(mut dst[at..at + src.len], src)
+    }
+}
+
+/// Writes `dots` `..` components separated by `sep` (prefixed by `sep` when `leading_sep`).
+@inline
+@overflow(wrap)
+priv fn write_dots_at(mut dst: [u8], at: u64, dots: u64, sep: u8, leading_sep: bool) -> u64 {
+    if dots == 0u64 { return at }
+    let pos: u64 = at
+    let rem: u64 = if leading_sep {
+        dots * 3u64
+    } else {
+        dst[pos] = 46u8
+        dst[pos + 1u64] = 46u8
+        pos = pos + 2u64
+        (dots - 1u64) * 3u64
+    }
+    let tbl: [u8] = if sep == 47u8 { DOTS_PX_24[0u64..24u64] } else { DOTS_WIN_24[0u64..24u64] }
+    while rem >= 24u64 {
+        copy_small_into(mut dst, pos, tbl)
+        pos = pos + 24u64
+        rem = rem - 24u64
+    }
+    if rem > 0u64 {
+        copy_small_into(mut dst, pos, tbl[0u64..rem])
+        pos = pos + rem
+    }
+    pos
+}
+
+/// Joins valid UTF-8 `a`, ASCII `sep`, and valid UTF-8 `b` (`total = a.len + b.len + 1 <= 23`)
+/// directly into an inline SSO `str` with zero heap allocation or UTF-8 re-scan.
+@overflow(wrap)
+priv fn join_small_sep(a: [u8], sep: u8, b: [u8], total: u64) -> str {
+    let tmp: [u8; 24] = [0u8; 24]
+    copy_small_into(mut tmp[0u64..24u64], 0u64, a)
+    tmp[a.len] = sep
+    copy_small_into(mut tmp[0u64..24u64], a.len + 1u64, b)
+    path_raw_str(tmp[0u64..total])
+}
+
+@inline
+@overflow(wrap)
+priv fn is_ascii_alpha(c: u8) -> bool {
+    ((c | 32u8) - 97u8) < 26u8
+}
+
+@inline
+@overflow(wrap)
+priv fn ascii_upper(c: u8) -> u8 {
+    if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+}
+
+@inline
+priv fn is_win_sep(c: u8) -> bool {
+    c == 47u8 || c == 92u8
+}
+
+/// Single separator predicate across flavor and Win32 verbatim mode (`'\\'` only when verbatim).
+@inline
+priv fn is_sep_mode(flavor: PathFlavor, verbatim: bool, c: u8) -> bool {
+    match flavor {
+        PathFlavor.Posix => c == 47u8,
+        PathFlavor.Windows => if verbatim { c == 92u8 } else { is_win_sep(c) },
+    }
+}
+
+/// Whether a path of `kind` is left exactly as written: verbatim (`\\?\`) and device (`\\.\`)
+/// paths are never long-path prefixed, and `normalize_in` does not fold their `.` or `..`.
+/// Separator rules are `win_kind_seps_literal`'s, not this.
+@inline
+pub fn win_kind_is_verbatim(kind: WinPrefixKind) -> bool {
+    match kind {
+        WinPrefixKind.VerbatimDrive | WinPrefixKind.VerbatimUnc | WinPrefixKind.Verbatim | WinPrefixKind.Device => true,
+        WinPrefixKind.Relative
+        | WinPrefixKind.Rooted
+        | WinPrefixKind.DriveRel
+        | WinPrefixKind.DriveAbs
+        | WinPrefixKind.Unc => false,
+    }
+}
+
+/// Whether `'/'` is a literal name byte (only `'\\'` separates) in a path of `kind`. Only the
+/// verbatim `\\?\` kinds: Win32 converts `'/'` to `'\\'` in device (`\\.\`, `//./`) paths
+/// like any other non-verbatim path.
+@inline
+pub fn win_kind_seps_literal(kind: WinPrefixKind) -> bool {
+    match kind {
+        WinPrefixKind.VerbatimDrive | WinPrefixKind.VerbatimUnc | WinPrefixKind.Verbatim => true,
+        WinPrefixKind.Relative
+        | WinPrefixKind.Rooted
+        | WinPrefixKind.DriveRel
+        | WinPrefixKind.DriveAbs
+        | WinPrefixKind.Unc
+        | WinPrefixKind.Device => false,
+    }
+}
+
+@inline
+priv fn win_has_prefix(kind: WinPrefixKind) -> bool {
+    match kind {
+        WinPrefixKind.Relative | WinPrefixKind.Rooted => false,
+        WinPrefixKind.DriveRel
+        | WinPrefixKind.DriveAbs
+        | WinPrefixKind.Unc
+        | WinPrefixKind.VerbatimDrive
+        | WinPrefixKind.VerbatimUnc
+        | WinPrefixKind.Verbatim
+        | WinPrefixKind.Device => true,
+    }
+}
+
+@inline
+priv fn win_kind_is_sep(kind: WinPrefixKind, c: u8) -> bool {
+    is_sep_mode(PathFlavor.Windows, win_kind_seps_literal(kind), c)
+}
+
+/// Whether `p` already carries a verbatim (`\\?\`) or device (`\\.\`) prefix, so a caller never
+/// prefixes it twice or rewrites the separators Win32 requires verbatim paths to keep.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn win_is_verbatim_path(p: str) -> bool {
+    win_kind_is_verbatim(parse_win_prefix_fast(p).kind)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scan_until_sep(b: [u8], from: u64, verbatim: bool) -> u64 {
+    let n: u64 = b.len
+    let i: u64 = from
+    while i < n && !(if verbatim { b[i] == 92u8 } else { is_win_sep(b[i]) }) {
+        i = i + 1u64
+    }
+    i
+}
+
+@inline
+priv fn win_pfx(kind: WinPrefixKind, prefix_end: u64, root_end: u64, drive: u8, has_root: bool) -> WinPrefix {
+    WinPrefix { kind, prefix_end, root_end, drive, has_root }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn is_unc_label_at_4(b: [u8]) -> bool {
+    b.len >= 7u64 && ascii_upper(b[4u64]) == 85u8 && ascii_upper(b[5u64]) == 78u8 && ascii_upper(b[6u64]) == 67u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_win_unc_at(b: [u8], start: u64, kind: WinPrefixKind, verbatim: bool) -> WinPrefix {
+    let n: u64 = b.len
+    let srv_end: u64 = scan_until_sep(b, start, verbatim)
+    if srv_end > start && srv_end < n {
+        let sh_start: u64 = srv_end + 1u64
+        let sh_end: u64 = scan_until_sep(b, sh_start, verbatim)
+        if sh_end > sh_start {
+            return win_pfx(kind, sh_end, if sh_end < n { sh_end + 1u64 } else { sh_end }, 0u8, true)
+        }
+        return win_pfx(kind, srv_end, srv_end + 1u64, 0u8, true)
+    }
+    win_pfx(kind, srv_end, srv_end, 0u8, true)
+}
+
+/// Whether the bytes after a UNC server at `start` name a non-empty share
+/// (`\\srv\share`, `\\?\UNC\srv\share`, ...).
+@budget(max_heap_allocs: 0)
+priv fn unc_tail_is_complete(b: [u8], start: u64, verbatim: bool) -> bool {
+    if b.len <= start { return false }
+    let srv_end: u64 = scan_until_sep(b, start, verbatim)
+    srv_end > start && srv_end + 1u64 < b.len && !is_sep_mode(PathFlavor.Windows, verbatim, b[srv_end + 1u64])
+}
+
+/// Cold branch of [[parse_win_prefix_fast]] for double-separator prefixes (`\\?\`, `\\.\`, UNC).
+@overflow(wrap)
+priv fn parse_win_prefix_double(b: [u8]) -> WinPrefix {
+    let n: u64 = b.len
+    // 1. Verbatim `\\?\...` (strictly backslashes per Win32 rules).
+    if n >= 4u64 && b[0u64] == 92u8 && b[1u64] == 92u8 && b[2u64] == 63u8 && b[3u64] == 92u8 {
+        if n == 4u64 { return win_pfx(WinPrefixKind.Verbatim, 4u64, 4u64, 0u8, true) }
+        if n >= 6u64 && b[5u64] == 58u8 && is_ascii_alpha(b[4u64]) && (n == 6u64 || b[6u64] == 92u8) {
+            return win_pfx(WinPrefixKind.VerbatimDrive, 6u64, if n > 6u64 { 7u64 } else { 6u64 }, ascii_upper(b[4u64]), true)
+        }
+        if n >= 8u64 && is_unc_label_at_4(b) && b[7u64] == 92u8 {
+            return parse_win_unc_at(b, 8u64, WinPrefixKind.VerbatimUnc, true)
+        }
+        let dev_end: u64 = scan_until_sep(b, 4u64, true)
+        return win_pfx(WinPrefixKind.Verbatim, dev_end, if dev_end < n { dev_end + 1u64 } else { dev_end }, 0u8, true)
+    }
+    let c2: u8 = b[2u64]
+    // 2. Device namespace `\\.\...`, `//./...`, non-verbatim `\\?/...` / `//?/...`, and bare forms.
+    if c2 == 46u8 || c2 == 63u8 {
+        if n == 3u64 { return win_pfx(WinPrefixKind.Device, 3u64, 3u64, 0u8, true) }
+        if is_win_sep(b[3u64]) {
+            let dev_end: u64 = scan_until_sep(b, 4u64, false)
+            if dev_end == 4u64 { return win_pfx(WinPrefixKind.Device, 4u64, 4u64, 0u8, true) }
+            if dev_end == 7u64 && is_unc_label_at_4(b) {
+                if n == 7u64 { return win_pfx(WinPrefixKind.Device, 7u64, 7u64, 0u8, true) }
+                return parse_win_unc_at(b, 8u64, WinPrefixKind.Device, false)
+            }
+            return win_pfx(WinPrefixKind.Device, dev_end, if dev_end < n { dev_end + 1u64 } else { dev_end }, 0u8, true)
+        }
+    }
+    // 3. UNC `\\server\share` or `//server/share` (3+ leading seps are plain Rooted, not UNC).
+    if !is_win_sep(c2) {
+        return parse_win_unc_at(b, 2u64, WinPrefixKind.Unc, false)
+    }
+    win_pfx(WinPrefixKind.Rooted, 0u64, 1u64, 0u8, true)
+}
+
+@inline
+@overflow(wrap)
+priv fn parse_win_prefix_fast(b: [u8]) -> WinPrefix {
+    let n: u64 = b.len
+    if n == 0u64 { return win_pfx(WinPrefixKind.Relative, 0u64, 0u64, 0u8, false) }
+    let c0: u8 = b[0u64]
+    if is_win_sep(c0) {
+        if n >= 3u64 && is_win_sep(b[1u64]) { return parse_win_prefix_double(b) }
+        return win_pfx(WinPrefixKind.Rooted, 0u64, 1u64, 0u8, true)
+    }
+    if n >= 2u64 && b[1u64] == 58u8 && is_ascii_alpha(c0) {
+        let drv: u8 = ascii_upper(c0)
+        if n >= 3u64 && is_win_sep(b[2u64]) {
+            return win_pfx(WinPrefixKind.DriveAbs, 2u64, 3u64, drv, true)
+        }
+        return win_pfx(WinPrefixKind.DriveRel, 2u64, 2u64, drv, false)
+    }
+    win_pfx(WinPrefixKind.Relative, 0u64, 0u64, 0u8, false)
+}
+
+/// Parses any leading Windows volume/UNC/verbatim/device/root prefix from raw path bytes `b`.
+/// Zero heap allocations; works identically on UTF-8 `str` and raw `OsPath` bytes.
+@budget(max_heap_allocs: 0)
+pub fn parse_win_prefix(b: [u8]) -> WinPrefix {
+    parse_win_prefix_fast(b)
+}
+
+/// The Win32 long-path prefix a path needs: `\\?\` for a drive-absolute path, `\\?\UNC\` for a
+/// UNC share, and none for anything else.
+@derive(std.Eq, Copy)
+pub enum WinLongPrefix {
+    None,
+    Drive,
+    Unc,
+}
+
+/// The long-path prefix Win32 needs for `path`, whose exact UTF-16 length is `utf16_len` and which
+/// carries a dot segment when `has_dot`. A path already verbatim (`\\?\`) or device (`\\.\`) prefixed,
+/// shorter than 248 UTF-16 code units, or with a dot segment takes none; otherwise a drive-absolute
+/// path takes `\\?\` and a UNC one `\\?\UNC\`. The Win32 PAL writes exactly the prefix this returns,
+/// so the two never disagree about what needs prefixing.
+@budget(max_heap_allocs: 0)
+pub fn win_long_prefix(path: str, utf16_len: u64, has_dot: bool) -> WinLongPrefix {
+    let dots: std.sys.WinDotSegment = if has_dot { .Present } else { .Absent }
+    if !win_long_prefix_eligible(utf16_len, dots) {
+        return .None
+    }
+    std.sys.win_long_prefix_for_kind(parse_win_prefix_fast(path).kind, utf16_len, dots)
+}
+
+/// Minimum UTF-16 code-unit length at which normalized drive-absolute and UNC Win32 paths take a
+/// verbatim long-path prefix (shared with the Win32 PAL encoder fast path).
+priv const std.sys.WIN_LONG_PATH_MIN_UNITS: u64 = 248
+
+/// Whether a Win32 path contains a `.` or `..` segment, which suppresses verbatim prefixing.
+@derive(Copy)
+priv enum std.sys.WinDotSegment {
+    Absent,
+    Present,
+}
+
+/// Single eligibility check for Win32 verbatim long-path prefixing.
+@inline
+priv fn win_long_prefix_eligible(utf16_len: u64, dots: std.sys.WinDotSegment) -> bool {
+    utf16_len >= std.sys.WIN_LONG_PATH_MIN_UNITS && dots is .Absent
+}
+
+/// Maps a pre-parsed Windows prefix kind, UTF-16 length, and dot-segment presence to its Win32
+/// long-path prefix for [[win_long_prefix]] and the Win32 byte-slice wide-path encoder.
+@inline
+priv fn std.sys.win_long_prefix_for_kind(
+    kind: WinPrefixKind,
+    utf16_len: u64,
+    dots: std.sys.WinDotSegment,
+) -> WinLongPrefix {
+    if !win_long_prefix_eligible(utf16_len, dots) {
+        return .None
+    }
+    match kind {
+        .DriveAbs => .Drive,
+        .Unc => .Unc,
+        .Relative
+        | .Rooted
+        | .DriveRel
+        | .VerbatimDrive
+        | .VerbatimUnc
+        | .Verbatim
+        | .Device => .None,
+    }
+}
+
+/// Whether `p` carries any Windows volume prefix (drive, UNC, verbatim, or device).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn has_win_prefix(p: str) -> bool {
+    win_has_prefix(parse_win_prefix_fast(p).kind)
+}
+
+/// ASCII case-insensitive equality over two byte slices, optionally treating `'/'` and `'\\'` as equal.
+@overflow(wrap)
+priv fn bytes_eq_ci_seps(a: [u8], b: [u8], fold_seps: bool) -> bool {
+    let n: u64 = a.len
+    if n != b.len { return false }
+    let i: u64 = std.bytes.common_prefix_len(a, b)
+    if i == n { return true }
+    let va_lo: simd<u8, 32> = std.simd.u8x32.splat(65u8)
+    let v25: simd<u8, 32> = std.simd.u8x32.splat(25u8)
+    let v32: simd<u8, 32> = std.simd.u8x32.splat(32u8)
+    let v0: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+    let vfs: simd<u8, 32> = std.simd.u8x32.splat(47u8)
+    let vbs: simd<u8, 32> = std.simd.u8x32.splat(92u8)
+    while n - i >= 32u64 {
+        let xa: simd<u8, 32> = std.simd.u8x32.load(a, i)
+        let xb: simd<u8, 32> = std.simd.u8x32.load(b, i)
+        let la: simd<u8, 32> = xa | std.simd.u8x32.select((xa - va_lo) <= v25, v32, v0)
+        let lb: simd<u8, 32> = xb | std.simd.u8x32.select((xb - va_lo) <= v25, v32, v0)
+        if fold_seps {
+            let fa: simd<u8, 32> = std.simd.u8x32.select(la == vfs, vbs, la)
+            let fb: simd<u8, 32> = std.simd.u8x32.select(lb == vfs, vbs, lb)
+            if (fa != fb).any() { return false }
+        } else if (la != lb).any() {
+            return false
+        }
+        i = i + 32u64
+    }
+    while i < n {
+        let ca: u8 = a[i]
+        let cb: u8 = b[i]
+        if ca != cb && !(fold_seps && is_win_sep(ca) && is_win_sep(cb)) && ascii_upper(ca) != ascii_upper(cb) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Whether two Windows paths share the same volume/prefix (ASCII case-insensitively on drive
+/// letters and UNC/verbatim/device prefix names, folding `'/'` and `'\\'` on non-verbatim prefixes).
+priv fn win_prefixes_match(a: [u8], pa: WinPrefix, b: [u8], pb: WinPrefix) -> bool {
+    if pa.kind != pb.kind { return false }
+    match pa.kind {
+        WinPrefixKind.Relative | WinPrefixKind.Rooted => true,
+        WinPrefixKind.DriveRel | WinPrefixKind.DriveAbs | WinPrefixKind.VerbatimDrive => pa.drive == pb.drive,
+        WinPrefixKind.Unc => bytes_eq_ci_seps(a[2u64..pa.prefix_end], b[2u64..pb.prefix_end], true),
+        WinPrefixKind.VerbatimUnc => bytes_eq_ci_seps(a[8u64..pa.prefix_end], b[8u64..pb.prefix_end], false),
+        WinPrefixKind.Verbatim => bytes_eq_ci_seps(a[4u64..pa.prefix_end], b[4u64..pb.prefix_end], false),
+        WinPrefixKind.Device => bytes_eq_ci_seps(a[2u64..pa.prefix_end], b[2u64..pb.prefix_end], true),
+    }
+}
+
+/// Last index of `c` in `b[floor..end]`, or `end` when absent (inline 32/16/8-byte tail probe).
+@inline
+@overflow(wrap)
+priv fn rfind_byte_range(b: [u8], floor: u64, end: u64, c: u8) -> u64 {
+    let rem: u64 = end - floor
+    if rem >= 32u64 {
+        let m: u32 = (std.simd.u8x32.load(b, end - 32u64) == std.simd.u8x32.splat(c)).bitmask()
+        if m != 0u32 { return end - 1u64 - m.leading_zeros().to_u64() }
+        if rem == 32u64 { return end }
+        return match std.bytes.rfind_byte(b[floor..end - 32u64], c) {
+            .Some(off) => floor + off,
+            .None => end,
+        }
+    }
+    if rem >= 16u64 {
+        let v: simd<u8, 16> = std.simd.u8x16.splat(c)
+        let m1: u32 = (std.simd.u8x16.load(b, end - 16u64) == v).bitmask()
+        if m1 != 0u32 { return end + 15u64 - m1.leading_zeros().to_u64() }
+        if rem > 16u64 {
+            let m0: u32 = (std.simd.u8x16.load(b, floor) == v).bitmask()
+            if m0 != 0u32 { return floor + 31u64 - m0.leading_zeros().to_u64() }
+        }
+        return end
+    }
+    if rem >= 8u64 {
+        let m1: u64 = eq_byte_mask_u64(std.bytes.load_u64_le(b, end - 8u64), c)
+        if m1 != 0u64 { return end - 1u64 - (m1.leading_zeros() >> 3u64) }
+        if rem > 8u64 {
+            let m0: u64 = eq_byte_mask_u64(std.bytes.load_u64_le(b, floor), c)
+            if m0 != 0u64 { return floor + 7u64 - (m0.leading_zeros() >> 3u64) }
+        }
+        return end
+    }
+    let k: u64 = end
+    while k > floor {
+        k = k - 1u64
+        if b[k] == c { return k }
+    }
+    end
+}
+
+/// Last index of `'/'` or `'\\'` in `b[floor..end]`, or `end` when absent.
+@overflow(wrap)
+priv fn rfind_win_sep_range(b: [u8], floor: u64, end: u64) -> u64 {
+    let rem: u64 = end - floor
+    if rem >= 32u64 {
+        let vf: simd<u8, 32> = std.simd.u8x32.splat(47u8)
+        let vb: simd<u8, 32> = std.simd.u8x32.splat(92u8)
+        let cur: u64 = end
+        while cur - floor >= 32u64 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(b, cur - 32u64)
+            let m: u32 = ((v == vf) | (v == vb)).bitmask()
+            if m != 0u32 { return cur - 1u64 - m.leading_zeros().to_u64() }
+            cur = cur - 32u64
+        }
+        if cur > floor {
+            let v: simd<u8, 32> = std.simd.u8x32.load(b, floor)
+            let m: u32 = ((v == vf) | (v == vb)).bitmask()
+            if m != 0u32 { return floor + 31u64 - m.leading_zeros().to_u64() }
+        }
+        return end
+    }
+    if rem >= 16u64 {
+        let vf: simd<u8, 16> = std.simd.u8x16.splat(47u8)
+        let vb: simd<u8, 16> = std.simd.u8x16.splat(92u8)
+        let m1: u32 = ((std.simd.u8x16.load(b, end - 16u64) == vf) | (std.simd.u8x16.load(b, end - 16u64) == vb)).bitmask()
+        if m1 != 0u32 { return end + 15u64 - m1.leading_zeros().to_u64() }
+        let m0: u32 = ((std.simd.u8x16.load(b, floor) == vf) | (std.simd.u8x16.load(b, floor) == vb)).bitmask()
+        return if m0 != 0u32 { floor + 31u64 - m0.leading_zeros().to_u64() } else { end }
+    }
+    if rem >= 8u64 {
+        let w1: u64 = std.bytes.load_u64_le(b, end - 8u64)
+        let m1: u64 = eq_byte_mask_u64(w1, 47u8) | eq_byte_mask_u64(w1, 92u8)
+        if m1 != 0u64 { return end - 1u64 - (m1.leading_zeros() >> 3u64) }
+        let w0: u64 = std.bytes.load_u64_le(b, floor)
+        let m0: u64 = eq_byte_mask_u64(w0, 47u8) | eq_byte_mask_u64(w0, 92u8)
+        return if m0 != 0u64 { floor + 7u64 - (m0.leading_zeros() >> 3u64) } else { end }
+    }
+    let k: u64 = end
+    while k > floor {
+        k = k - 1u64
+        if is_win_sep(b[k]) { return k }
+    }
+    end
+}
+
+/// Byte offset in `b[floor..end]` after stripping trailing separators without crossing `floor`.
+@overflow(wrap)
+priv fn trim_seps_slow(b: [u8], floor: u64, end: u64, sep: u8, two_win: bool) -> u64 {
+    let k: u64 = end - 1u64
+    if k - floor >= 32u64 {
+        let vs: simd<u8, 32> = std.simd.u8x32.splat(sep)
+        let vf: simd<u8, 32> = std.simd.u8x32.splat(47u8)
+        while k - floor >= 32u64 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(b, k - 32u64)
+            let m: u32 = if two_win { ((v != vs) & (v != vf)).bitmask() } else { (v != vs).bitmask() }
+            if m != 0u32 { return k - m.leading_zeros().to_u64() }
+            k = k - 32u64
+        }
+    }
+    while k > floor && (if two_win { is_win_sep(b[k - 1u64]) } else { b[k - 1u64] == sep }) {
+        k = k - 1u64
+    }
+    k
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn trim_seps_floor(b: [u8], floor: u64, end: u64, flavor: PathFlavor, verbatim: bool) -> u64 {
+    if end <= floor || !is_sep_mode(flavor, verbatim, b[end - 1u64]) { return end }
+    let k: u64 = end - 1u64
+    if k <= floor || !is_sep_mode(flavor, verbatim, b[k - 1u64]) { return k }
+    if k - floor < 32u64 {
+        k = k - 1u64
+        while k > floor && is_sep_mode(flavor, verbatim, b[k - 1u64]) { k = k - 1u64 }
+        return k
+    }
+    match flavor {
+        PathFlavor.Posix => trim_seps_slow(b, floor, k, 47u8, false),
+        PathFlavor.Windows => trim_seps_slow(b, floor, k, 92u8, !verbatim),
+    }
+}
+
+/// Whether `b[from..b.len]` contains at least one non-separator byte under `flavor`/`verbatim`.
+@overflow(wrap)
+priv fn has_non_sep_slow(b: [u8], from: u64, sep: u8, two_win: bool) -> bool {
+    let n: u64 = b.len
+    let i: u64 = from
+    let vs: simd<u8, 32> = std.simd.u8x32.splat(sep)
+    let vf: simd<u8, 32> = std.simd.u8x32.splat(47u8)
+    while n - i >= 32u64 {
+        let v: simd<u8, 32> = std.simd.u8x32.load(b, i)
+        if (if two_win { ((v != vs) & (v != vf)).any() } else { (v != vs).any() }) { return true }
+        i = i + 32u64
+    }
+    while i < n {
+        if !(if two_win { is_win_sep(b[i]) } else { b[i] == sep }) { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn has_non_sep_from(b: [u8], from: u64, flavor: PathFlavor, verbatim: bool) -> bool {
+    let n: u64 = b.len
+    if from >= n { return false }
+    if !is_sep_mode(flavor, verbatim, b[from]) { return true }
+    let i: u64 = from + 1u64
+    if n - i < 32u64 {
+        while i < n {
+            if !is_sep_mode(flavor, verbatim, b[i]) { return true }
+            i = i + 1u64
+        }
+        return false
+    }
+    match flavor {
+        PathFlavor.Posix => has_non_sep_slow(b, i, 47u8, false),
+        PathFlavor.Windows => has_non_sep_slow(b, i, 92u8, !verbatim),
+    }
+}
+
+/// Whether `b[start..end]` is `"."` or `".."`.
+@inline
+@overflow(wrap)
+priv fn is_dot_leaf_bytes(b: [u8], start: u64, end: u64) -> bool {
+    let n: u64 = end - start
+    (n == 1u64 && b[start] == 46u8)
+        || (n == 2u64 && b[start] == 46u8 && b[start + 1u64] == 46u8)
+}
+
+@inline
+@overflow(wrap)
+priv fn leaf_bounds_posix(b: [u8]) -> std.Option<(u64, u64)> {
+    let end: u64 = trim_seps_floor(b, 0u64, b.len, PathFlavor.Posix, false)
+    if end == 0u64 { return .None }
+    let sep: u64 = rfind_byte_range(b, 0u64, end, 47u8)
+    .Some((if sep == end { 0u64 } else { sep + 1u64 }, end))
+}
+
+@overflow(wrap)
+priv fn leaf_bounds_win(b: [u8]) -> std.Option<(u64, u64)> {
+    let wp: WinPrefix = parse_win_prefix_fast(b)
+    let verb: bool = win_kind_seps_literal(wp.kind)
+    let end: u64 = trim_seps_floor(b, wp.root_end, b.len, PathFlavor.Windows, verb)
+    if end <= wp.root_end { return .None }
+    let sep: u64 = if verb { rfind_byte_range(b, wp.root_end, end, 92u8) } else { rfind_win_sep_range(b, wp.root_end, end) }
+    .Some((if sep == end { wp.root_end } else { sep + 1u64 }, end))
+}
+
+/// Byte range `(start, end)` of `b`'s final component after stripping trailing separators under
+/// `flavor`, or `None` when `b` is empty or consists solely of a root/prefix.
+@inline
+priv fn leaf_bounds_bytes(b: [u8], flavor: PathFlavor) -> std.Option<(u64, u64)> {
+    match flavor {
+        PathFlavor.Posix => leaf_bounds_posix(b),
+        PathFlavor.Windows => leaf_bounds_win(b),
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn parent_bounds_posix(b: [u8]) -> std.Option<(u64, u64)> {
+    let (start, _end): (u64, u64) = leaf_bounds_posix(b)?
+    if start == 0u64 {
+        .Some((0u64, 0u64))
+    } else {
+        let p_end: u64 = trim_seps_floor(b, 0u64, start - 1u64, PathFlavor.Posix, false)
+        .Some((0u64, if p_end == 0u64 { 1u64 } else { p_end }))
+    }
+}
+
+@overflow(wrap)
+priv fn parent_bounds_win(b: [u8]) -> std.Option<(u64, u64)> {
+    let wp: WinPrefix = parse_win_prefix_fast(b)
+    let verb: bool = win_kind_seps_literal(wp.kind)
+    let end: u64 = trim_seps_floor(b, wp.root_end, b.len, PathFlavor.Windows, verb)
+    if end <= wp.root_end { return .None }
+    let sep: u64 = if verb { rfind_byte_range(b, wp.root_end, end, 92u8) } else { rfind_win_sep_range(b, wp.root_end, end) }
+    if sep < end {
+        .Some((0u64, trim_seps_floor(b, wp.root_end, sep, PathFlavor.Windows, verb)))
+    } else {
+        .Some((0u64, wp.root_end))
+    }
+}
+
+/// Byte range `(0, p_end)` of `b`'s parent directory under `flavor`, or `None` when `b` is empty
+/// or already at a root/prefix (`"/"`, `"C:\\"`, `"C:"`, `"\\\\server\\share"`, `"\\\\?\\C:\\"`).
+@inline
+priv fn parent_bounds_bytes(b: [u8], flavor: PathFlavor) -> std.Option<(u64, u64)> {
+    match flavor {
+        PathFlavor.Posix => parent_bounds_posix(b),
+        PathFlavor.Windows => parent_bounds_win(b),
+    }
+}
+
+/// Index of the last `'.'` strictly after `start` in `b[start..end]`, or `None`.
+@inline
+@overflow(wrap)
+priv fn ext_dot_bytes(b: [u8], start: u64, end: u64) -> std.Option<u64> {
+    if end <= start + 1u64 { return .None }
+    let d: u64 = rfind_byte_range(b, start + 1u64, end, 46u8)
+    if d == end { .None } else { .Some(d) }
+}
+
+/// Extension byte range `(dot + 1, end)` inside `b[floor..end]` (where `b[end - 1]` is not a sep).
+@inline
+@overflow(wrap)
+priv fn ext_bounds_trimmed(b: [u8], floor: u64, end: u64, sep: u8, two_win: bool) -> std.Option<(u64, u64)> {
+    if end <= floor { return .None }
+    if end - floor >= 32u64 {
+        let base: u64 = end - 32u64
+        let v: simd<u8, 32> = std.simd.u8x32.load(b, base)
+        let sl: u32 = if two_win {
+            ((v == std.simd.u8x32.splat(47u8)) | (v == std.simd.u8x32.splat(92u8))).bitmask()
+        } else {
+            (v == std.simd.u8x32.splat(sep)).bitmask()
+        }
+        let dt: u32 = (v == std.simd.u8x32.splat(46u8)).bitmask()
+        if sl != 0u32 {
+            let start_rel: u32 = 32u32 - sl.leading_zeros()
+            if start_rel >= 31u32 { return .None }
+            let md: u32 = dt & (0xffff_ffffu32 << (start_rel + 1u32))
+            if md == 0u32 || (start_rel == 30u32 && (dt & 0x4000_0000u32) != 0u32) { return .None }
+            return .Some((end - md.leading_zeros().to_u64(), end))
+        }
+        if dt > 1u32 { return .Some((end - dt.leading_zeros().to_u64(), end)) }
+        if dt == 1u32 {
+            if base > floor && !(if two_win { is_win_sep(b[base - 1u64]) } else { b[base - 1u64] == sep }) {
+                return .Some((base + 1u64, end))
+            }
+            return .None
+        }
+        if base == floor { return .None }
+        let sp: u64 = if two_win { rfind_win_sep_range(b, floor, base) } else { rfind_byte_range(b, floor, base, sep) }
+        let start: u64 = if sp == base { floor } else { sp + 1u64 }
+        let dot: u64 = ext_dot_bytes(b, start, base)?
+        return .Some((dot + 1u64, end))
+    }
+    let sp: u64 = if two_win { rfind_win_sep_range(b, floor, end) } else { rfind_byte_range(b, floor, end, sep) }
+    let start: u64 = if sp == end { floor } else { sp + 1u64 }
+    if is_dot_leaf_bytes(b, start, end) { return .None }
+    let dot: u64 = ext_dot_bytes(b, start, end)?
+    .Some((dot + 1u64, end))
+}
+
+@inline
+priv fn extension_bounds_posix(b: [u8]) -> std.Option<(u64, u64)> {
+    let end: u64 = trim_seps_floor(b, 0u64, b.len, PathFlavor.Posix, false)
+    ext_bounds_trimmed(b, 0u64, end, 47u8, false)
+}
+
+priv fn extension_bounds_win(b: [u8]) -> std.Option<(u64, u64)> {
+    let wp: WinPrefix = parse_win_prefix_fast(b)
+    let verb: bool = win_kind_seps_literal(wp.kind)
+    let end: u64 = trim_seps_floor(b, wp.root_end, b.len, PathFlavor.Windows, verb)
+    ext_bounds_trimmed(b, wp.root_end, end, 92u8, !verb)
+}
+
+/// Whether raw bytes `b` name an absolute/rooted path under `flavor`.
+@inline
+priv fn is_abs_bytes(b: [u8], flavor: PathFlavor) -> bool {
+    match flavor {
+        PathFlavor.Posix => b.len > 0u64 && b[0u64] == 47u8,
+        PathFlavor.Windows => parse_win_prefix_fast(b).has_root,
+    }
+}
+
+/// Whether raw bytes `b` name a root directory (`"/"`, `"."` on POSIX; plus `"\\"`, `"C:\\"`,
+/// `"C:/"`, `"\\\\server\\share"`, `"\\\\?\\C:\\"`, `"\\\\?\\UNC\\s\\sh"`, `"\\\\.\\dev"` on Windows).
+priv fn is_root_bytes(b: [u8], flavor: PathFlavor) -> bool {
+    if b.len == 1u64 && b[0u64] == 46u8 { return true }
+    match flavor {
+        PathFlavor.Posix => b.len == 1u64 && b[0u64] == 47u8,
+        PathFlavor.Windows => {
+            let wp: WinPrefix = parse_win_prefix_fast(b)
+            if !wp.has_root { return false }
+            let verb: bool = win_kind_seps_literal(wp.kind)
+            trim_seps_floor(b, wp.root_end, b.len, PathFlavor.Windows, verb) == wp.root_end
+        },
+    }
+}
+
+/// Whether `p` is an absolute/rooted path under `flavor`. On Windows, drive-absolute (`C:\...`,
+/// `C:/...`), UNC (`\\server\share`, `//server/share`), verbatim (`\\?\...`), device (`\\.\...`),
+/// and rooted (`\...`, `/...`) paths are true; drive-relative (`C:foo`) and relative paths are false.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn is_abs_in(flavor: PathFlavor, p: str) -> bool {
+    is_abs_bytes(p, flavor)
+}
+
+/// Whether `p` is a root directory under `flavor` (never safe to remove as a child directory).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn is_root_in(flavor: PathFlavor, p: str) -> bool {
+    is_root_bytes(p, flavor)
+}
+
+/// Whether raw bytes `b` under parsed prefix `wp` carry enough of a Windows volume, UNC,
+/// verbatim, or device prefix to name a stable root: UNC needs a server and a non-empty share,
+/// verbatim drive needs its trailing separator (`\\?\C:\`), verbatim UNC needs a server and
+/// non-empty share (`\\?\UNC\srv\share`), DOS device UNC prefixes (`\\.\UNC`, `//./UNC`,
+/// `\\?/UNC`, `//?/UNC`) also need a non-empty server and share, bare `\\?\` /
+/// `\\?\UNC` are incomplete, bare two-separator UNC introducers (`\\`, `//`, `\/`, `/\`)
+/// are incomplete, and device needs a name past `\\.\`. Relative and drive paths are always
+/// complete; rooted paths are complete except bare two-separator UNC introducers.
+@budget(max_heap_allocs: 0)
+pub fn win_prefix_is_complete(b: [u8], wp: WinPrefix) -> bool {
+    if wp.prefix_end > b.len || wp.root_end > b.len || wp.root_end < wp.prefix_end { return false }
+    match wp.kind {
+        WinPrefixKind.Relative | WinPrefixKind.DriveRel | WinPrefixKind.DriveAbs => true,
+        WinPrefixKind.Rooted => !(b.len == 2u64 && is_win_sep(b[0u64]) && is_win_sep(b[1u64])),
+        WinPrefixKind.Unc => unc_tail_is_complete(b, 2u64, false),
+        WinPrefixKind.VerbatimDrive => wp.root_end > wp.prefix_end,
+        WinPrefixKind.VerbatimUnc => unc_tail_is_complete(b, 8u64, true),
+        WinPrefixKind.Verbatim => {
+            if wp.prefix_end <= 4u64 { return false }
+            if wp.prefix_end == 7u64 && is_unc_label_at_4(b) { return false }
+            true
+        },
+        WinPrefixKind.Device => {
+            if wp.prefix_end <= 4u64 { return false }
+            if is_unc_label_at_4(b) && is_win_sep(b[3u64]) && (b.len == 7u64 || is_win_sep(b[7u64])) {
+                return unc_tail_is_complete(b, 8u64, false)
+            }
+            true
+        },
+    }
+}
+
+/// Byte offset in `b` after trimming trailing separators down to the parsed prefix's root floor
+/// (never stripping bytes below `wp.root_end`, and treating `'/'` as literal in verbatim paths).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn win_trim_end(b: [u8], wp: WinPrefix) -> u64 {
+    let floor: u64 = if wp.root_end <= b.len { wp.root_end } else { b.len }
+    trim_seps_floor(b, floor, b.len, PathFlavor.Windows, win_kind_seps_literal(wp.kind))
+}
+
+/// Whether non-verbatim Windows path `b` contains a `..` component after `wp.root_end`.
+/// Always returns `false` for strict verbatim (`\\?\`) paths where Win32 does not fold `..`.
+@budget(max_heap_allocs: 0)
+pub fn win_has_parent_segment(b: [u8], wp: WinPrefix) -> bool {
+    if win_kind_seps_literal(wp.kind) || wp.root_end >= b.len { return false }
+    let i: u64 = wp.root_end
+    while i < b.len {
+        while i < b.len && is_win_sep(b[i]) { i = i + 1u64 }
+        let start: u64 = i
+        while i < b.len && !is_win_sep(b[i]) { i = i + 1u64 }
+        if i - start == 2u64 && b[start] == 46u8 && b[start + 1u64] == 46u8 { return true }
+    }
+    false
+}
+
+/// Returns the byte end of the next directory component in `b[from..end]` (strictly `> from`),
+/// or `0u64` if `b[from..end]` contains only separators or is empty.
+@budget(max_heap_allocs: 0)
+pub fn win_next_dir_end(b: [u8], from: u64, end: u64, verbatim: bool) -> u64 {
+    let lim: u64 = if end <= b.len { end } else { b.len }
+    let i: u64 = if from <= lim { from } else { lim }
+    while i < lim && is_sep_mode(PathFlavor.Windows, verbatim, b[i]) { i = i + 1u64 }
+    let start: u64 = i
+    while i < lim && !is_sep_mode(PathFlavor.Windows, verbatim, b[i]) { i = i + 1u64 }
+    if i > start { i } else { 0u64 }
+}
+
+/// Every directory prefix of `b` that `mkdir` must create, as byte end offsets in ascending
+/// order: each `b[0..end]` slice adds exactly one component past the previous one. Returns `None`
+/// when `b` is empty or its Windows volume/UNC/verbatim prefix is incomplete (`\\?`, `\\?\C:`,
+/// `\\?\UNC\srv`, `\\.`, `\\server`, ...). Trailing separators are trimmed and the root or
+/// prefix itself is never a step. A verbatim `\\?\` prefix treats `'/'` as a literal name byte,
+/// so `\\?\C:\a/\b` yields `\\?\C:\a/` and `\\?\C:\a/\b`; other Windows paths split on
+/// both `'\\'` and `'/'`. Complete roots yield an empty vector.
+pub fn win_mkdir_ends(b: [u8]) -> Option<std.Vec<u64>> {
+    if b.len == 0u64 { return Option.None }
+    let wp: WinPrefix = parse_win_prefix_fast(b)
+    if !win_prefix_is_complete(b, wp) { return Option.None }
+    let verbatim: bool = win_kind_seps_literal(wp.kind)
+    let end: u64 = trim_seps_floor(b, wp.root_end, b.len, PathFlavor.Windows, verbatim)
+    let out: std.Vec<u64> = std.Vec.new()
+    let cur: u64 = wp.root_end
+    loop {
+        let step_end: u64 = win_next_dir_end(b, cur, end, verbatim)
+        if step_end == 0u64 { break }
+        out.push(step_end)
+        cur = step_end
+    }
+    Option.Some(out)
+}
+
+/// Whether `p` is a fully-qualified Windows path independent of the current drive and working
+/// directory: drive-absolute (`C:\...`, `C:/...`), UNC with non-empty server and share
+/// (`\\srv\share`, `//srv/share/...`), verbatim (`\\?\C:\...`, `\\?\UNC\srv\share`,
+/// `\\?\Volume{...}`), or device (`\\.\...`, including DOS device UNC `\\.\UNC\srv\share`,
+/// `//./UNC/...`, `\\?/UNC/...`, `//?/UNC/...`). Rejects bare rooted paths (`\foo`, `/foo`),
+/// drive-relative paths (`C:foo`, `C:`), relative paths, and incomplete UNC, verbatim, or device
+/// prefixes (`\\srv`, `\\?\`, `\\?\UNC`, `\\?\C:`, `\\.`, `\\.\UNC`, `\\.\UNC\srv`).
+@budget(max_heap_allocs: 0)
+pub fn is_fully_qualified_win(p: str) -> bool {
+    let wp: WinPrefix = parse_win_prefix_fast(p)
+    match wp.kind {
+        WinPrefixKind.DriveAbs => true,
+        WinPrefixKind.Unc
+        | WinPrefixKind.VerbatimDrive
+        | WinPrefixKind.VerbatimUnc
+        | WinPrefixKind.Verbatim
+        | WinPrefixKind.Device => win_prefix_is_complete(p, wp),
+        WinPrefixKind.Relative | WinPrefixKind.Rooted | WinPrefixKind.DriveRel => false,
+    }
+}
+
+/// Splits a `PATH`-style search-list string under `flavor`, skipping empty entries.
+/// - On POSIX, splits on `':'` without stripping quotes.
+/// - On Windows, splits on unquoted `';'` while stripping `'"'` quote pairs so entries such as
+///   `"C:\Program Files;v2\bin";C:\Windows` stay intact.
+/// Splits non-empty UTF-8 `raw` on ASCII `sep`, skipping empty entries, with pre-counted capacity
+/// and a 32-byte SIMD bitmask scan.
+@overflow(wrap)
+priv fn split_paths_byte(raw: str, rb: [u8], sep: u8) -> std.Vec<str> {
+    let n: u64 = rb.len
+    let seps: u64 = std.bytes.count_byte(rb, sep)
+    if seps == n { return std.Vec.new() }
+    if seps == 0u64 {
+        let single: std.Vec<str> = std.Vec.with_capacity<str>(1u64)
+        single.push(raw.clone())
+        return single
+    }
+    let cap: u64 = if seps < 256u64 { seps + 1u64 } else { 256u64 }
+    let out: std.Vec<str> = std.Vec.with_capacity<str>(cap)
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    if n >= 32u64 {
+        let vsep: simd<u8, 32> = std.simd.u8x32.splat(sep)
+        while n - i >= 32u64 {
+            let m: u32 = (std.simd.u8x32.load(rb, i) == vsep).bitmask()
+            while m != 0u32 {
+                let end: u64 = i + m.trailing_zeros().to_u64()
+                if end > start { out.push(path_raw_str(rb[start..end])) }
+                start = end + 1u64
+                m = m & (m - 1u32)
+            }
+            i = i + 32u64
+        }
+    }
+    while i < n {
+        if rb[i] == sep {
+            if i > start { out.push(path_raw_str(rb[start..i])) }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if n > start { out.push(path_raw_str(rb[start..n])) }
+    out
+}
+
+pub fn split_paths_in(flavor: PathFlavor, raw: str) -> std.Vec<str> {
+    let rb: [u8] = raw
+    let n: u64 = rb.len
+    if n == 0u64 { return std.Vec.new() }
+    match flavor {
+        PathFlavor.Posix => split_paths_byte(raw, rb, 58u8),
+        PathFlavor.Windows => {
+            if std.bytes.find_byte(rb, 0u64, n, 34u8) == n {
+                return split_paths_byte(raw, rb, 59u8)
+            }
+            let seps: u64 = std.bytes.count_byte(rb, 59u8)
+            let out: std.Vec<str> = std.Vec.with_capacity<str>(if seps < 256u64 { seps + 1u64 } else { 256u64 })
+            let cur: str = ""
+            let seg_start: u64 = 0u64
+            let in_quote: bool = false
+            let i: u64 = 0u64
+            while i < n {
+                let next: u64 = if in_quote {
+                    std.bytes.find_byte(rb, i, n, 34u8)
+                } else {
+                    std.bytes.find_byte2(rb, i, n, 34u8, 59u8)
+                }
+                if next >= n { break }
+                if rb[next] == 34u8 {
+                    if next > seg_start { cur.push(raw[seg_start..next]) }
+                    in_quote = !in_quote
+                    seg_start = next + 1u64
+                } else {
+                    if cur.len == 0u64 {
+                        if next > seg_start { out.push(path_raw_str(rb[seg_start..next])) }
+                    } else {
+                        if next > seg_start { cur.push(raw[seg_start..next]) }
+                        if cur.len > 0u64 {
+                            out.push(cur)
+                            cur = ""
+                        }
+                    }
+                    seg_start = next + 1u64
+                }
+                i = next + 1u64
+            }
+            if cur.len == 0u64 {
+                if n > seg_start { out.push(path_raw_str(rb[seg_start..n])) }
+            } else {
+                if n > seg_start { cur.push(raw[seg_start..n]) }
+                if cur.len > 0u64 { out.push(cur) }
+            }
+            out
+        },
+    }
+}
+
+/// Splits a `PATH`-style search-list string using the host target's [[std.path.host_flavor]].
+pub fn split_paths(raw: str) -> std.Vec<str> {
+    split_paths_in(host_flavor(), raw)
+}
+
+/// Whether `path` lies strictly inside directory `dir` at any depth under `flavor`.
+/// On Windows, compares volume prefixes via `win_prefixes_match` (refusing either spelling of
+/// the bare current-drive root), allows a bare drive-relative base like `C:` without an
+/// intervening separator, compares directory bytes ASCII case-insensitively, and folds `'/'`
+/// and `'\\'` outside `\\?\` verbatim paths. Compares only the text: it doesn't resolve `..`
+/// or symlinks, so it can't confine a path by itself.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn is_under_in(flavor: PathFlavor, path: str, dir: str) -> bool {
+    match flavor {
+        PathFlavor.Posix => {
+            let db: [u8] = dir
+            if db.len == 0u64 { return false }
+            let floor: u64 = if db[0u64] == 47u8 { 1u64 } else { 0u64 }
+            let dlen: u64 = trim_seps_floor(db, floor, db.len, PathFlavor.Posix, false)
+            let pb: [u8] = path
+            if dlen == 0u64 {
+                false
+            } else if dlen == 1u64 && floor == 1u64 {
+                pb.len > 1u64 && pb[0u64] == 47u8 && has_non_sep_from(pb, 1u64, PathFlavor.Posix, false)
+            } else if pb.len <= dlen || pb[dlen] != 47u8 {
+                false
+            } else {
+                std.bytes.eq(pb[0u64..dlen], db[0u64..dlen]) && has_non_sep_from(pb, dlen + 1u64, PathFlavor.Posix, false)
+            }
+        },
+        PathFlavor.Windows => {
+            let db: [u8] = dir
+            let pb: [u8] = path
+            if db.len == 0u64 { return false }
+            let dp: WinPrefix = parse_win_prefix_fast(db)
+            let verb: bool = win_kind_seps_literal(dp.kind)
+            let dlen: u64 = trim_seps_floor(db, dp.root_end, db.len, PathFlavor.Windows, verb)
+            if (dp.kind is .Rooted && dlen == 1u64) || dlen == 0u64 || pb.len <= dlen { return false }
+            let kp: WinPrefix = parse_win_prefix_fast(pb)
+            if !win_prefixes_match(pb, kp, db, dp) { return false }
+            let cmp_from: u64 = if dp.has_root && kp.root_end == dp.root_end { dp.root_end } else { dp.prefix_end }
+            if cmp_from < dlen && !bytes_eq_ci_seps(pb[cmp_from..dlen], db[cmp_from..dlen], !verb) {
+                return false
+            }
+            if (dp.kind is .DriveRel && dlen == 2) || is_sep_mode(.Windows, verb, db[dlen - 1]) {
+                has_non_sep_from(pb, dlen, PathFlavor.Windows, verb)
+            } else {
+                is_sep_mode(PathFlavor.Windows, verb, pb[dlen])
+                    && has_non_sep_from(pb, dlen + 1u64, PathFlavor.Windows, verb)
+            }
+        },
+    }
+}
+
+/// Trims trailing separators from directory path `p` under `flavor` while preserving roots
+/// (`"C:\\Temp\\"` -> `"C:\\Temp"`, `"C:\\\\"` -> `"C:\\"`, `"///"` -> `"/"`, `""` -> `""`).
+pub fn trim_dir_in(flavor: PathFlavor, p: str) -> str {
+    let pb: [u8] = p
+    if pb.len == 0u64 { return "" }
+    match flavor {
+        PathFlavor.Posix => {
+            let end: u64 = trim_seps_floor(pb, 0u64, pb.len, PathFlavor.Posix, false)
+            if end == 0u64 { "/" } else if end == pb.len { p.clone() } else { path_raw_str(pb[0u64..end]) }
+        },
+        PathFlavor.Windows => {
+            let wp: WinPrefix = parse_win_prefix_fast(pb)
+            let end: u64 = win_trim_end(pb, wp)
+            if end == pb.len { p.clone() } else { path_raw_str(pb[0u64..end]) }
+        },
+    }
+}
+
+/// Normalizes a raw env temp directory string under `flavor`: empty falls back to `"/tmp"`,
+/// trailing separators are trimmed, and roots (`"/"`, `"\\"`, `"C:\\"`, `"C:/"`, `"\\\\srv\\sh\\"`,
+/// `"\\\\?\\C:\\"`) are preserved intact.
+pub fn temp_base_of_in(flavor: PathFlavor, from_env: str) -> str {
+    if from_env.len == 0u64 {
+        "/tmp"
+    } else {
+        trim_dir_in(flavor, from_env)
+    }
+}
+
+/// Joins `base` and `child` under `flavor`. On POSIX matches [[std.path.join]]; on Windows a
+/// child carrying a drive/UNC/verbatim/device prefix replaces `base`, a rooted child (`\foo`,
+/// `/foo`) keeps `base`'s volume prefix if any, `"C:"` joins without an extra separator (`"C:foo"`),
+/// and relative children join with `'\\'` when `base` does not already end in a separator.
+pub fn join_in(flavor: PathFlavor, base: str, child: str) -> str {
+    match flavor {
+        PathFlavor.Posix => std.path.join(base, child),
+        PathFlavor.Windows => {
+            let cb: [u8] = child
+            // Copy via `path_raw_str` so `base` stays transient and callers may pass `str` slices.
+            if cb.len() == 0 { return path_raw_str(base) }
+            let bb: [u8] = base
+            if bb.len == 0u64 { return child.clone() }
+            let cw: WinPrefix = parse_win_prefix_fast(cb)
+            if win_has_prefix(cw.kind) { return child.clone() }
+            let bw: WinPrefix = parse_win_prefix_fast(bb)
+            if cw.kind is WinPrefixKind.Rooted {
+                if win_has_prefix(bw.kind) {
+                    // A verbatim prefix only splits on `'\\'`, so the child's leading `'/'` root
+                    // becomes `'\\'`: `\\?\C:` + `/foo` is `\\?\C:\foo`, never `\\?\C:/foo`.
+                    if win_kind_seps_literal(bw.kind) && cb[0u64] == 47u8 {
+                        let total: u64 = bw.prefix_end + cb.len
+                        if total <= 23u64 { return join_small_sep(bb[0u64..bw.prefix_end], 92u8, cb[1u64..cb.len], total) }
+                        let out: str = std.text.with_capacity(total)
+                        out.push(base[0u64..bw.prefix_end])
+                        out.push("\\")
+                        out.push(child[1u64..cb.len])
+                        return out
+                    }
+                    return std.text.concat(base[0u64..bw.prefix_end], child)
+                }
+                return child.clone()
+            }
+            if (bw.kind is WinPrefixKind.DriveRel && bb.len == 2u64)
+                || win_kind_is_sep(bw.kind, bb[bb.len - 1u64])
+            {
+                return std.text.concat(base, child)
+            }
+            let total: u64 = bb.len + 1u64 + cb.len
+            if total <= 23u64 { return join_small_sep(bb, 92u8, cb, total) }
+            let out: str = std.text.with_capacity(total)
+            out.push(base)
+            out.push("\\")
+            out.push(child)
+            out
+        },
+    }
+}
+
+/// Zero-copy view of `p`'s parent directory under `flavor`, or `None` when empty or at a root.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn parent_view_in(flavor: PathFlavor, p: str) -> std.Option<view str> {
+    let (lo, hi): (u64, u64) = parent_bounds_bytes(p, flavor)?
+    .Some(p[lo..hi])
+}
+
+/// Owned parent directory of `p` under `flavor`, or `NotFound` when empty or at a root.
+@inline
+pub fn parent_in(flavor: PathFlavor, p: str) -> str fails { std.NotFound } {
+    let pb: [u8] = p
+    match parent_bounds_bytes(pb, flavor) {
+        .Some((lo, hi)) => path_raw_str(pb[lo..hi]),
+        .None => fail std.NotFound {},
+    }
+}
+
+/// Zero-copy view of `p`'s final component under `flavor`, or `None` when empty, root, `.`, or `..`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn file_name_view_in(flavor: PathFlavor, p: str) -> std.Option<view str> {
+    let pb: [u8] = p
+    let (start, end): (u64, u64) = leaf_bounds_bytes(pb, flavor)?
+    if is_dot_leaf_bytes(pb, start, end) { .None } else { .Some(p[start..end]) }
+}
+
+/// Owned final component of `p` under `flavor`, or `NotFound` when empty, root, `.`, or `..`.
+@inline
+pub fn file_name_in(flavor: PathFlavor, p: str) -> str fails { std.NotFound } {
+    let pb: [u8] = p
+    match leaf_bounds_bytes(pb, flavor) {
+        .Some((start, end)) => {
+            if is_dot_leaf_bytes(pb, start, end) { fail std.NotFound {} }
+            path_raw_str(pb[start..end])
+        },
+        .None => fail std.NotFound {},
+    }
+}
+
+@inline
+priv fn extension_bounds_bytes(b: [u8], flavor: PathFlavor) -> std.Option<(u64, u64)> {
+    match flavor {
+        PathFlavor.Posix => extension_bounds_posix(b),
+        PathFlavor.Windows => extension_bounds_win(b),
+    }
+}
+
+/// Zero-copy view of `p`'s extension under `flavor` (after the last `'.'` of its leaf, excluding a
+/// leading `'.'` on a dotfile), or `None`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn extension_view_in(flavor: PathFlavor, p: str) -> std.Option<view str> {
+    let (lo, hi): (u64, u64) = extension_bounds_bytes(p, flavor)?
+    .Some(p[lo..hi])
+}
+
+/// Owned extension of `p` under `flavor`, or `NotFound`.
+@inline
+pub fn extension_in(flavor: PathFlavor, p: str) -> str fails { std.NotFound } {
+    let pb: [u8] = p
+    match extension_bounds_bytes(pb, flavor) {
+        .Some((lo, hi)) => path_raw_str(pb[lo..hi]),
+        .None => fail std.NotFound {},
+    }
+}
+
+/// Byte offset where the leaf's extension begins (the last `'.'` strictly after the leaf start),
+/// or the trimmed leaf end when extensionless, or `None` when `b` has no file name (`""`, root,
+/// prefix, `"."`, or `".."`).
+@inline
+priv fn stem_end_bytes(b: [u8], flavor: PathFlavor) -> std.Option<u64> {
+    let (start, end): (u64, u64) = leaf_bounds_bytes(b, flavor)?
+    if is_dot_leaf_bytes(b, start, end) { return .None }
+    match ext_dot_bytes(b, start, end) {
+        .Some(dot) => .Some(dot),
+        .None => .Some(end),
+    }
+}
+
+/// Byte offset past a single optional leading ASCII `'.'` in an extension slice.
+@inline
+priv fn ext_dot_offset(ext: [u8]) -> u64 {
+    if ext.len > 0u64 && ext[0u64] == 46u8 { 1u64 } else { 0u64 }
+}
+
+/// Returns `p` with its leaf extension replaced by `ext` under `flavor`, or fails `NotFound` when
+/// `p` has no file name (empty, root/prefix, `.`, or `..`, matching [[file_name_in]]). Trailing
+/// separators are trimmed and dotfiles keep their leading `'.'` (`".bashrc"` -> `".bashrc.bak"`,
+/// `".env.local"` -> `".env.prod"`). A single leading `'.'` on `ext` is stripped (`".md"` and
+/// `"md"` both yield `".md"`); an empty `ext` (or `"."`) removes the existing extension and its
+/// `'.'`, while any remaining bytes are appended verbatim after `'.'`.
+pub fn with_extension_in(flavor: PathFlavor, p: str, ext: str) -> str fails { std.NotFound } {
+    let pb: [u8] = p
+    let .Some(stem_end) = stem_end_bytes(pb, flavor) else { fail std.NotFound {} }
+    let eb: [u8] = ext
+    let start: u64 = ext_dot_offset(eb)
+    let rest: [u8] = eb[start..eb.len]
+    if rest.len == 0u64 { return path_raw_str(pb[0u64..stem_end]) }
+    let total: u64 = stem_end + 1u64 + rest.len
+    if total <= 23u64 {
+        return join_small_sep(pb[0u64..stem_end], 46u8, rest, total)
+    }
+    let out: str = std.text.with_capacity(total)
+    out.push(p[0u64..stem_end])
+    out.push(".")
+    out.push(ext[start..ext.len])
+    out
+}
+
+/// Whether the bytes `p[lo..hi]` are exactly `.`.
+@inline
+@overflow(wrap)
+priv fn seg_is_dot(p: str, lo: u64, hi: u64) -> bool {
+    hi - lo == 1u64 && p.byte(lo) == 46u8
+}
+
+
+
+/// Counts `sep` bytes in `b[from..b.len]`.
+@inline
+priv fn count_sep_from(b: [u8], from: u64, sep: u8) -> u64 {
+    if from >= b.len { return 0u64 }
+    std.bytes.count_byte(b[from..b.len], sep)
+}
+
+/// Returns `dots` relative `".."` components joined by `sep` (`dots >= 1`).
+@overflow(wrap)
+priv fn repeat_dot_dot_sep(dots: u64, sep: u8) -> str {
+    if dots == 1u64 { return ".." }
+    if sep == 47u8 {
+        if dots == 2u64 { return "../.." }
+        if dots == 3u64 { return "../../.." }
+    } else {
+        if dots == 2u64 { return "..\\.." }
+        if dots == 3u64 { return "..\\..\\.." }
+    }
+    let total: u64 = dots * 3u64 - 1u64
+    if total <= 23u64 {
+        let tmp: [u8; 24] = [0u8; 24]
+        let _ = write_dots_at(mut tmp[0u64..24u64], 0u64, dots, sep, false)
+        return path_raw_str(tmp[0u64..total])
+    }
+    let out: buf<u8> = std.buf.new<u8>()
+    path_grow_u8(mut out, 0u64, total)
+    let _ = write_dots_at(mut out.slice_u8_mut(0u64, total), 0u64, dots, sep, false)
+    path_buf_into_str(move out, total)
+}
+
+/// Returns `dots` `".."` components followed by `sep` and `tail` (`dots >= 1`, valid UTF-8 `tail`).
+@overflow(wrap)
+priv fn prepend_dot_dot_sep(dots: u64, tail: [u8], sep: u8) -> str {
+    let prefix_len: u64 = dots * 3u64 - 1u64
+    let total: u64 = prefix_len + 1u64 + tail.len
+    if total <= 23u64 {
+        let tmp: [u8; 24] = [0u8; 24]
+        let pos: u64 = write_dots_at(mut tmp[0u64..24u64], 0u64, dots, sep, false)
+        tmp[pos] = sep
+        copy_small_into(mut tmp[0u64..24u64], pos + 1u64, tail)
+        return path_raw_str(tmp[0u64..total])
+    }
+    let out: buf<u8> = std.buf.new<u8>()
+    path_grow_u8(mut out, 0u64, total)
+    let _ = write_dots_at(mut out.slice_u8_mut(0u64, prefix_len), 0u64, dots, sep, false)
+    out.set(prefix_len, sep)
+    out.copy_from_slice(prefix_len + 1u64, tail, 0u64, tail.len)
+    path_buf_into_str(move out, total)
+}
+
+/// Pushes each non-empty, non-`.` component of `p[from..p.len]` onto `out` in reverse order, so
+/// popping `out` yields components left to right.
+@overflow(wrap)
+priv fn push_parts_rev_from(mut out: std.Vec<str>, p: str, from: u64, flavor: PathFlavor, verbatim: bool) {
+    loop (end: u64 = p.len) {
+        if end <= from {
+            break ()
+        }
+        let lo: u64 = loop (i: u64 = end) {
+            if i <= from || is_sep_mode(flavor, verbatim, p.byte(i - 1u64)) {
+                break i
+            } else {
+                continue(i - 1u64)
+            }
+        }
+        if lo < end && !seg_is_dot(p, lo, end) {
+            out.push(p[lo..end].clone())
+        }
+        if lo <= from {
+            break ()
+        } else {
+            continue(lo - 1u64)
+        }
+    }
+}
+
+/// Joins normalized components `parts` as an absolute (`abs`) or relative POSIX path (`"/"` when
+/// absolute and empty, `"."` when relative and empty). Single-component paths avoid heap
+/// allocation via `concat`/`clone`; multi-component paths use exact `with_capacity` so `push`
+/// stays on `str_push_bytes`'s inline heap fast path instead of SSO's slow path.
+@overflow(wrap)
+priv fn join_parts(abs: bool, parts: std.Vec<str>) -> str {
+    let n: u64 = parts.len()
+    if n == 0u64 {
+        if abs { "/" } else { "." }
+    } else if n == 1u64 {
+        if abs { std.text.concat("/", parts[0u64]) } else { parts[0u64].clone() }
+    } else {
+        let cap: u64 = if abs { n } else { n - 1u64 }
+        for i: u64 in 0u64..n {
+            cap = cap + parts[i].len
+        }
+        let out: str = std.text.with_capacity(cap)
+        for i: u64 in 0u64..n {
+            if abs || i > 0u64 {
+                out.push("/")
+            }
+            out.push(parts[i])
+        }
+        out
+    }
+}
+
+/// Joins normalized Windows components with an optional volume `prefix`, root separator flag, and
+/// `'\\'` between components.
+@overflow(wrap)
+priv fn join_parts_win(prefix: str, abs: bool, prefix_has_sep: bool, parts: std.Vec<str>) -> str {
+    let n: u64 = parts.len()
+    if n == 0u64 {
+        if abs {
+            if prefix.len == 0u64 {
+                "\\"
+            } else if prefix_has_sep {
+                std.text.concat(prefix, "\\")
+            } else {
+                prefix.clone()
+            }
+        } else if prefix.len == 0u64 {
+            "."
+        } else {
+            prefix.clone()
+        }
+    } else {
+        let cap: u64 = prefix.len + (if abs { n } else { n - 1u64 })
+        for i: u64 in 0u64..n {
+            cap = cap + parts[i].len
+        }
+        let out: str = std.text.with_capacity(cap)
+        out.push(prefix)
+        for i: u64 in 0u64..n {
+            if abs || i > 0u64 {
+                out.push("\\")
+            }
+            out.push(parts[i])
+        }
+        out
+    }
+}
+
+/// Stack-backed folded path components: `leading_dots` virtual `..` prefixes (always `0` when
+/// absolute) followed by `count` non-`..` byte ranges `[lo, hi)` into the source string.
+/// Invariant: when `count > 0`, live offsets sit as pairs `[lo, hi]` in `spill` iff
+/// `spill.len() > 0`, otherwise packed `(lo << 32) | hi` inside `inline[0..count]`.
+priv struct Folded {
+    inline: [u64; 32],
+    spill: std.Vec<u64>,
+    count: u64,
+    bytes: u64,
+    leading_dots: u64,
+}
+
+@inline
+@overflow(wrap)
+priv fn folded_lo(f: Folded, k: u64) -> u64 {
+    if f.spill.len() > 0u64 { f.spill[k * 2u64] } else { f.inline[k] >> 32u64 }
+}
+
+@inline
+@overflow(wrap)
+priv fn folded_hi(f: Folded, k: u64) -> u64 {
+    if f.spill.len() > 0u64 { f.spill[k * 2u64 + 1u64] } else { f.inline[k] & PACK_MAX }
+}
+
+@overflow(wrap)
+priv fn folded_spill_push(mut f: Folded, lo: u64, hi: u64) {
+    if f.spill.len() == 0u64 {
+        let v: std.Vec<u64> = std.Vec.with_capacity<u64>((f.count + 8u64) * 2u64)
+        for i: u64 in 0u64..f.count {
+            let packed: u64 = f.inline[i]
+            v.push(packed >> 32u64)
+            v.push(packed & PACK_MAX)
+        }
+        f.spill = v
+    }
+    f.spill.push(lo)
+    f.spill.push(hi)
+}
+
+@inline
+@overflow(wrap)
+priv fn folded_push(mut f: Folded, lo: u64, hi: u64) {
+    if f.spill.len() == 0u64 && f.count < INLINE_SEGS && hi <= PACK_MAX {
+        f.inline[f.count] = (lo << 32u64) | hi
+    } else {
+        folded_spill_push(mut f, lo, hi)
+    }
+    f.count = f.count + 1u64
+    f.bytes = f.bytes + (hi - lo)
+}
+
+@inline
+@overflow(wrap)
+priv fn folded_pop(mut f: Folded) {
+    let last: u64 = f.count - 1u64
+    let lo: u64 = folded_lo(f, last)
+    let hi: u64 = folded_hi(f, last)
+    f.count = last
+    f.bytes = f.bytes - (hi - lo)
+    if f.spill.len() > 0u64 {
+        f.spill.truncate(last * 2u64)
+    }
+}
+
+/// Folds POSIX path `b` lexically into `out` (caller-owned so no struct copy leaves `fold_into`),
+/// dropping empty and `.` components and popping preceding components on `..` (clamping at root
+/// when `abs`, incrementing `leading_dots` when relative).
+@inline(always)
+@overflow(wrap)
+priv fn fold_seg(mut out: Folded, b: [u8], lo: u64, hi: u64, abs: bool) {
+    let seg_len: u64 = hi - lo
+    if seg_len == 0u64 { return }
+    if seg_len <= 2u64 && b[lo] == 46u8 {
+        if seg_len == 1u64 {
+            ()
+        } else if b[lo + 1u64] == 46u8 {
+            if out.count > 0u64 {
+                folded_pop(mut out)
+            } else if !abs {
+                out.leading_dots = out.leading_dots + 1u64
+            }
+        } else {
+            folded_push(mut out, lo, hi)
+        }
+    } else {
+        folded_push(mut out, lo, hi)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_sep_into(mut out: Folded, b: [u8], from: u64, abs: bool, sep: u8, two_win: bool) {
+    let n: u64 = b.len
+    if from >= n { return }
+    let start: u64 = from
+    let i: u64 = from
+    if n - from >= 32u64 {
+        let vs: simd<u8, 32> = std.simd.u8x32.splat(sep)
+        let vf: simd<u8, 32> = std.simd.u8x32.splat(47u8)
+        while n - i >= 32u64 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(b, i)
+            let m: u32 = if two_win { ((v == vs) | (v == vf)).bitmask() } else { (v == vs).bitmask() }
+            while m != 0u32 {
+                let end: u64 = i + m.trailing_zeros().to_u64()
+                fold_seg(mut out, b, start, end, abs)
+                start = end + 1u64
+                m = m & (m - 1u32)
+            }
+            i = i + 32u64
+        }
+    }
+    while i < n {
+        if (if two_win { is_win_sep(b[i]) } else { b[i] == sep }) {
+            fold_seg(mut out, b, start, i, abs)
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if n > start { fold_seg(mut out, b, start, n, abs) }
+}
+
+@overflow(wrap)
+priv fn fold_into(mut out: Folded, b: [u8], abs: bool) {
+    fold_sep_into(mut out, b, 0u64, abs, 47u8, false)
+}
+
+/// Folds Windows path body `b[start..b.len]` lexically into `out`, treating `'\\'` (and `'/'`
+/// when `!verbatim`) as separators and clamping `..` at root when `abs`.
+@overflow(wrap)
+priv fn fold_win_into(mut out: Folded, b: [u8], start: u64, abs: bool, verbatim: bool) {
+    fold_sep_into(mut out, b, start, abs, 92u8, !verbatim)
+}
+
+@inline
+priv fn new_folded() -> Folded {
+    Folded {
+        inline: [0u64; 32],
+        spill: std.Vec.new<u64>(),
+        count: 0u64,
+        bytes: 0u64,
+        leading_dots: 0u64,
+    }
+}
+
+/// Whether component `bi` of `base` (`bf`) equals component `pi` of `path` (`pf`).
+@inline
+@overflow(wrap)
+priv fn segs_eq(base: str, bf: Folded, bi: u64, path: str, pf: Folded, pi: u64) -> bool {
+    let blo: u64 = folded_lo(bf, bi)
+    let bhi: u64 = folded_hi(bf, bi)
+    let plo: u64 = folded_lo(pf, pi)
+    let phi: u64 = folded_hi(pf, pi)
+    bhi - blo == phi - plo && base[blo..bhi] == path[plo..phi]
+}
+
+/// Appends `p[0..end]` into `out`, converting `'/'` to `'\\'` unless `verbatim`.
+@overflow(wrap)
+priv fn push_win_prefix_str(mut out: str, p: str, end: u64, verbatim: bool) {
+    if end == 0u64 {
+        return
+    }
+    if verbatim {
+        out.push(p[0u64..end])
+        return
+    }
+    let i: u64 = 0u64
+    let seg_start: u64 = 0u64
+    while i < end {
+        if p.byte(i) == 47u8 {
+            if i > seg_start {
+                out.push(p[seg_start..i])
+            }
+            out.push("\\")
+            seg_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if seg_start < end {
+        out.push(p[seg_start..end])
+    }
+}
+
+/// Owned normalized prefix `p[0..wp.prefix_end]` (with `'/'` -> `'\\'` unless verbatim or a
+/// non-verbatim `?` device prefix such as `//?/` / `\\?/`, which normalizing to `\\?\`
+/// would silently promote from `Device` to `Verbatim`).
+priv fn win_prefix_str(p: str, wp: WinPrefix) -> str {
+    if wp.prefix_end == 0u64 {
+        return ""
+    }
+    let keep_slashes: bool = win_kind_seps_literal(wp.kind)
+        || (wp.kind is WinPrefixKind.Device && wp.prefix_end >= 3u64 && p.byte(2u64) == 63u8)
+    let out: str = std.text.with_capacity(wp.prefix_end)
+    push_win_prefix_str(mut out, p, wp.prefix_end, keep_slashes)
+    out
+}
+
+/// Joins kept components `f[from..f.count]` of `p` after `dots` literal `..` components, as an
+/// absolute (`abs`) or relative POSIX path (`"/"` when absolute and empty, `"."` when relative
+/// and empty). Short outputs (`<= 23` B) pack inline via SSO; longer outputs write once into an
+/// unzeroed `buf<u8>`.
+@overflow(wrap)
+priv fn join_folded(abs: bool, p: str, f: Folded, from: u64, dots: u64) -> str {
+    let rem: u64 = f.count - from
+    let total_segs: u64 = dots + rem
+    if total_segs == 0u64 { return if abs { "/" } else { "." } }
+    if rem == 0u64 && !abs { return repeat_dot_dot_sep(dots, 47u8) }
+    let seg_bytes: u64 = if from == 0u64 { f.bytes } else {
+        let s: u64 = 0u64
+        for k: u64 in from..f.count { s = s + (folded_hi(f, k) - folded_lo(f, k)) }
+        s
+    }
+    let pb: [u8] = p
+    if rem > 0u64 {
+        let span_lo: u64 = folded_lo(f, from)
+        let span_hi: u64 = folded_hi(f, f.count - 1u64)
+        if span_hi - span_lo == seg_bytes + (rem - 1u64) {
+            if dots == 0u64 {
+                return path_raw_str(pb[(if abs { span_lo - 1u64 } else { span_lo })..span_hi])
+            }
+            if !abs {
+                return prepend_dot_dot_sep(dots, pb[span_lo..span_hi], 47u8)
+            }
+        }
+    }
+    let seps: u64 = if abs { total_segs } else { total_segs - 1u64 }
+    let total: u64 = dots * 2u64 + seg_bytes + seps
+    if total <= 23u64 {
+        let tmp: [u8; 24] = [0u8; 24]
+        write_folded_runs(mut tmp[0u64..24u64], 0u64, abs, pb, f, from, dots, 47u8, true)
+        return path_raw_str(tmp[0u64..total])
+    }
+    let out: buf<u8> = std.buf.new<u8>()
+    path_grow_u8(mut out, 0u64, total)
+    write_folded_runs(mut out.slice_u8_mut(0u64, total), 0u64, abs, pb, f, from, dots, 47u8, true)
+    path_buf_into_str(move out, total)
+}
+
+/// Joins kept Windows components `f[from..f.count]` of `p` after `dots` `".."` segments as a
+/// relative Windows path using `'\\'`, coalescing contiguous `'\\'`-separated runs.
+@overflow(wrap)
+priv fn join_folded_win_rel(p: str, f: Folded, from: u64, dots: u64) -> str {
+    let rem: u64 = f.count - from
+    let total_segs: u64 = dots + rem
+    if total_segs == 0u64 { return "." }
+    if rem == 0u64 { return repeat_dot_dot_sep(dots, 92u8) }
+    let seg_bytes: u64 = if from == 0u64 { f.bytes } else {
+        let s: u64 = 0u64
+        for k: u64 in from..f.count { s = s + (folded_hi(f, k) - folded_lo(f, k)) }
+        s
+    }
+    let total: u64 = dots * 2u64 + seg_bytes + (total_segs - 1u64)
+    let pb: [u8] = p
+    if total <= 23u64 {
+        let tmp: [u8; 24] = [0u8; 24]
+        write_folded_runs(mut tmp[0u64..24u64], 0u64, false, pb, f, from, dots, 92u8, false)
+        return path_raw_str(tmp[0u64..total])
+    }
+    let out: buf<u8> = std.buf.new<u8>()
+    path_grow_u8(mut out, 0u64, total)
+    write_folded_runs(mut out.slice_u8_mut(0u64, total), 0u64, false, pb, f, from, dots, 92u8, false)
+    path_buf_into_str(move out, total)
+}
+
+/// Cold path for Windows `normalize_win_str`, kept out of line so clean paths take zero `Folded` stack.
+/// Writes a normalized Windows path from folded `f` into `dst[0..total]`.
+priv fn write_win_folded(mut dst: [u8], pb: [u8], wp: WinPrefix, f: Folded, total_segs: u64, trailing_root: bool) {
+    write_win_prefix_at(mut dst, pb, wp.prefix_end, false)
+    if total_segs == 0u64 {
+        if trailing_root { dst[wp.prefix_end] = 92u8 }
+    } else {
+        write_folded_runs(mut dst, wp.prefix_end, wp.has_root, pb, f, 0u64, f.leading_dots, 92u8, false)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn win_folded_len(wp: WinPrefix, f: Folded) -> (u64, u64, bool) {
+    let total_segs: u64 = f.leading_dots + f.count
+    let trailing_root: bool = wp.has_root && wp.root_end > wp.prefix_end
+    let total: u64 = if total_segs == 0u64 {
+        wp.prefix_end + (if trailing_root { 1u64 } else { 0u64 })
+    } else {
+        wp.prefix_end + f.leading_dots * 2u64 + f.bytes + (if wp.has_root { total_segs } else { total_segs - 1u64 })
+    }
+    (total, total_segs, trailing_root)
+}
+
+/// Cold path for Windows `normalize_win_str`, kept out of line so clean paths take zero `Folded` stack.
+@overflow(wrap)
+priv fn normalize_win_dirty(pb: [u8], wp: WinPrefix) -> str {
+    if pb.len > wp.root_end && pb[pb.len - 1u64] == 92u8 {
+        let trimmed: u64 = trim_seps_floor(pb, wp.root_end, pb.len, PathFlavor.Windows, false)
+        if trimmed > 0u64 && is_clean_win(pb[0u64..trimmed], wp) { return path_raw_str(pb[0u64..trimmed]) }
+    }
+    let f: Folded = new_folded()
+    fold_win_into(mut f, pb, wp.root_end, wp.has_root, false)
+    let (total, total_segs, trailing_root) = win_folded_len(wp, f)
+    if total_segs == 0u64 && wp.kind is WinPrefixKind.Relative { return "." }
+    if total <= 23u64 {
+        let tmp: [u8; 24] = [0u8; 24]
+        write_win_folded(mut tmp[0u64..24u64], pb, wp, f, total_segs, trailing_root)
+        return path_raw_str(tmp[0u64..total])
+    }
+    let out: buf<u8> = std.buf.new<u8>()
+    path_grow_u8(mut out, 0u64, total)
+    write_win_folded(mut out.slice_u8_mut(0u64, total), pb, wp, f, total_segs, trailing_root)
+    path_buf_into_str(move out, total)
+}
+
+/// Lexically normalizes `p` under Windows path rules. Win32 verbatim paths (`\\?\...`) are
+/// returned verbatim without folding `.`, `..`, or `/`; non-verbatim paths preserve drive/UNC/
+/// device prefixes, clamp `..` at rooted prefixes (`C:\a\..` -> `C:\`), keep `"C:"` as `"C:"`,
+/// and normalize separators to `'\\'`. Relative paths that fold away return static `"."`.
+priv fn normalize_win_str(p: str) -> str {
+    let pb: [u8] = p
+    if pb.len == 0u64 { return "." }
+    let wp: WinPrefix = parse_win_prefix_fast(pb)
+    if win_kind_is_verbatim(wp.kind) || is_clean_win(pb, wp) { return p.clone() }
+    normalize_win_dirty(pb, wp)
+}
+
+/// Advances past leading `..` + `sep` segments starting at `from`; returns `b.len` when the
+/// remainder is solely one or more `..` components with no trailing separator.
+@inline
+@overflow(wrap)
+priv fn skip_lead_dotdot_sep(b: [u8], from: u64, sep: u8) -> u64 {
+    let n: u64 = b.len
+    let i: u64 = from
+    while i + 2u64 <= n && b[i] == 46u8 && b[i + 1u64] == 46u8 {
+        if i + 2u64 == n { return n }
+        if b[i + 2u64] == sep && i + 3u64 < n {
+            i = i + 3u64
+        } else {
+            return i
+        }
+    }
+    i
+}
+
+/// Whether `b[j..]` (given `j < b.len` and `b[j] == '.'`) starts a `.` or `..` segment.
+@inline
+@overflow(wrap)
+priv fn is_dot_at(b: [u8], j: u64, sep: u8) -> bool {
+    let n: u64 = b.len
+    j + 1u64 == n || b[j + 1u64] == sep || (b[j + 1u64] == 46u8 && (j + 2u64 == n || b[j + 2u64] == sep))
+}
+
+@inline
+@overflow(wrap)
+priv fn check_clean_hits32(b: [u8], base: u64, sl: u32, dt: u32, prev: u32, sep: u8) -> bool {
+    let hit: u32 = (sl | dt) & ((sl << 1u32) | prev)
+    while hit != 0u32 {
+        let j: u64 = base + hit.trailing_zeros().to_u64()
+        if b[j] == sep || is_dot_at(b, j, sep) { return false }
+        hit = hit & (hit - 1u32)
+    }
+    true
+}
+
+/// Out-of-line SIMD cleanliness scan for `b.len - start >= 16` (`b[b.len - 1] != sep`).
+@overflow(wrap)
+priv fn is_clean_sep_simd(b: [u8], start: u64, sep: u8, forbid_slash: bool) -> bool {
+    let n: u64 = b.len
+    if n - start >= 32u64 {
+        let vs: simd<u8, 32> = std.simd.u8x32.splat(sep)
+        let vd: simd<u8, 32> = std.simd.u8x32.splat(46u8)
+        let vf: simd<u8, 32> = std.simd.u8x32.splat(47u8)
+        let i: u64 = start
+        let prev: u32 = 1u32
+        while n - i >= 32u64 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(b, i)
+            if forbid_slash && (v == vf).any() { return false }
+            let sl: u32 = (v == vs).bitmask()
+            if !check_clean_hits32(b, i, sl, (v == vd).bitmask(), prev, sep) { return false }
+            prev = sl >> 31u32
+            i = i + 32u64
+        }
+        if i < n {
+            let off: u64 = n - 32u64
+            let v: simd<u8, 32> = std.simd.u8x32.load(b, off)
+            if forbid_slash && (v == vf).any() { return false }
+            let oprev: u32 = if off == start || b[off - 1u64] == sep { 1u32 } else { 0u32 }
+            if !check_clean_hits32(b, off, (v == vs).bitmask(), (v == vd).bitmask(), oprev, sep) { return false }
+        }
+        return true
+    }
+    let vs: simd<u8, 16> = std.simd.u8x16.splat(sep)
+    let vd: simd<u8, 16> = std.simd.u8x16.splat(46u8)
+    let vf: simd<u8, 16> = std.simd.u8x16.splat(47u8)
+    let v0: simd<u8, 16> = std.simd.u8x16.load(b, start)
+    if forbid_slash && (v0 == vf).any() { return false }
+    if !check_clean_hits32(b, start, (v0 == vs).bitmask(), (v0 == vd).bitmask(), 1u32, sep) { return false }
+    if n - start > 16u64 {
+        let off: u64 = n - 16u64
+        let v1: simd<u8, 16> = std.simd.u8x16.load(b, off)
+        if forbid_slash && (v1 == vf).any() { return false }
+        let oprev: u32 = if b[off - 1u64] == sep { 1u32 } else { 0u32 }
+        if !check_clean_hits32(b, off, (v1 == vs).bitmask(), (v1 == vd).bitmask(), oprev, sep) { return false }
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn check_clean_hits64(b: [u8], base: u64, w: u64, prev: u64, sep: u8, forbid_slash: bool) -> bool {
+    if forbid_slash && eq_byte_mask_u64(w, 47u8) != 0u64 { return false }
+    let sl: u64 = eq_byte_mask_u64(w, sep)
+    let h: u64 = (sl | eq_byte_mask_u64(w, 46u8)) & ((sl << 8u64) | prev)
+    while h != 0u64 {
+        let j: u64 = base + (h.trailing_zeros() >> 3u64)
+        if b[j] == sep || is_dot_at(b, j, sep) { return false }
+        h = h & (h - 1u64)
+    }
+    true
+}
+
+/// Shared inline cleanliness check for `1 <= b.len - start < 16` (`b[b.len - 1] != sep`).
+@inline(always)
+@overflow(wrap)
+priv fn is_clean_short(b: [u8], start: u64, sep: u8, forbid_slash: bool) -> bool {
+    let n: u64 = b.len
+    let rem: u64 = n - start
+    if rem >= 8u64 {
+        if !check_clean_hits64(b, start, std.bytes.load_u64_le(b, start), 0x80u64, sep, forbid_slash) { return false }
+        if rem == 8u64 { return true }
+        let off: u64 = n - 8u64
+        return check_clean_hits64(b, off, std.bytes.load_u64_le(b, off), if b[off - 1u64] == sep { 0x80u64 } else { 0u64 }, sep, forbid_slash)
+    }
+    let i: u64 = start
+    while i < n {
+        let c: u8 = b[i]
+        if c == sep || (forbid_slash && c == 47u8) || (c == 46u8 && is_dot_at(b, i, sep)) { return false }
+        i = i + 1u64
+        while i < n && b[i] != sep {
+            if forbid_slash && b[i] == 47u8 { return false }
+            i = i + 1u64
+        }
+        if i == n { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Whether `b[start..b.len]` contains only non-empty, non-`.`, non-`..` components separated by
+/// single `sep` bytes with no trailing `sep` (and no `'/'` anywhere when `forbid_slash` is true).
+@overflow(wrap)
+priv fn is_clean_sep_from(b: [u8], start: u64, sep: u8, forbid_slash: bool) -> bool {
+    let n: u64 = b.len
+    if start >= n || b[n - 1u64] == sep { return false }
+    if n - start >= 16u64 { is_clean_sep_simd(b, start, sep, forbid_slash) } else { is_clean_short(b, start, sep, forbid_slash) }
+}
+
+@inline
+priv fn is_clean_from(b: [u8], start: u64) -> bool {
+    is_clean_sep_from(b, start, 47u8, false)
+}
+
+/// Whether non-empty, non-verbatim Windows path `b` (with parsed prefix `wp`) is already normalized.
+@overflow(wrap)
+priv fn is_clean_win(b: [u8], wp: WinPrefix) -> bool {
+    if wp.kind is WinPrefixKind.Unc && std.bytes.find_byte(b, 0u64, wp.prefix_end, 47u8) < wp.prefix_end {
+        return false
+    }
+    if wp.has_root && wp.root_end > wp.prefix_end && b[wp.prefix_end] != 92u8 {
+        return false
+    }
+    let n: u64 = b.len
+    if wp.root_end == n { return true }
+    if wp.has_root {
+        is_clean_sep_from(b, wp.root_end, 92u8, true)
+    } else if wp.kind is WinPrefixKind.Relative && n == 1u64 {
+        true
+    } else if b[wp.root_end] == 46u8 {
+        let s: u64 = skip_lead_dotdot_sep(b, wp.root_end, 92u8)
+        s == n || is_clean_sep_from(b, s, 92u8, true)
+    } else {
+        is_clean_sep_from(b, wp.root_end, 92u8, true)
+    }
+}
+
+/// Whether `b` is already normalized (no empty segments, no `.` except `"."`, no trailing slash,
+/// and no `..` except leading relative `..` when `allow_leading_dotdot` is true).
+@overflow(wrap)
+priv fn is_clean_mode(b: [u8], allow_leading_dotdot: bool) -> bool {
+    let n: u64 = b.len
+    if n == 0u64 { return false }
+    if n == 1u64 { return true }
+    if b[n - 1u64] == 47u8 { return false }
+    let start: u64 = if b[0u64] == 47u8 {
+        1u64
+    } else if allow_leading_dotdot && b[0u64] == 46u8 {
+        let s: u64 = skip_lead_dotdot_sep(b, 0u64, 47u8)
+        if s == n { return true }
+        s
+    } else {
+        0u64
+    }
+    if n - start >= 16u64 { is_clean_sep_simd(b, start, 47u8, false) } else { is_clean_short(b, start, 47u8, false) }
+}
+
+priv fn path_buf_into_str(move b: buf<u8>, len: u64) -> str = @intrinsic("buf_into_str_unchecked");
+
+/// Cold path for POSIX `std.path.normalize`, kept out of line so clean paths take zero `Folded` stack.
+@overflow(wrap)
+priv fn normalize_dirty(p: str) -> str {
+    let pb: [u8] = p
+    let n: u64 = pb.len
+    if n == 0u64 { return "." }
+    let abs: bool = pb[0u64] == 47u8
+    if pb[n - 1u64] == 47u8 {
+        let trimmed: u64 = trim_seps_floor(pb, 0u64, n, PathFlavor.Posix, false)
+        if trimmed == 0u64 { return "/" }
+        if is_clean_mode(pb[0u64..trimmed], true) {
+            return path_raw_str(pb[0u64..trimmed])
+        }
+    }
+    let f: Folded = new_folded()
+    fold_into(mut f, pb, abs)
+    join_folded(abs, p, f, 0u64, f.leading_dots)
+}
+
+/// Lexically normalizes `p` under `flavor`.
+pub fn normalize_in(flavor: PathFlavor, p: str) -> str {
+    match flavor {
+        PathFlavor.Posix => {
+            if is_clean_mode(p, true) {
+                p.clone()
+            } else {
+                normalize_dirty(p)
+            }
+        },
+        PathFlavor.Windows => normalize_win_str(p),
+    }
+}
+
+/// Lexically normalizes POSIX path `p`: collapses repeated `'/'`, drops `.` and trailing slashes,
+/// and folds `..` against the preceding component (`"/a/b/../c/"` -> `"/a/c"`, `""` -> `"."`).
+/// Matches the POSIX base operations in `std/path/posix.blood`; use [[std.path.normalize_in]] with
+/// [[std.path.host_flavor]] for native Windows path normalization.
+pub fn normalize(p: str) -> str {
+    normalize_in(PathFlavor.Posix, p)
+}
+
+/// Fast relative path for two non-empty, same-root paths starting at `k0` (sharing `bb[0..k0]`),
+/// checking cleanliness only once on the shared prefix. Returns `.None` if either tail is dirty.
+@inline
+@overflow(wrap)
+priv fn try_relative_clean_from(bb: [u8], pb: [u8], k0: u64, sep: u8, forbid_slash: bool) -> std.Option<str> {
+    let bn: u64 = bb.len
+    let pn: u64 = pb.len
+    let min_len: u64 = if bn < pn { bn } else { pn }
+    let k: u64 = if k0 < min_len {
+        k0 + std.bytes.common_prefix_len(bb[k0..min_len], pb[k0..min_len])
+    } else {
+        k0
+    }
+    if k == bn && k == pn { return .Some(".") }
+    if bn == k0 {
+        return if is_clean_sep_from(pb, k0, sep, forbid_slash) { .Some(path_raw_str(pb[k0..pn])) } else { .None }
+    }
+    if pn == k0 {
+        return if is_clean_sep_from(bb, k0, sep, forbid_slash) { .Some(repeat_dot_dot_sep(count_sep_from(bb, k0, sep) + 1u64, sep)) } else { .None }
+    }
+    if !is_clean_sep_from(bb, k0, sep, forbid_slash) { return .None }
+    if k == bn && pb[k] == sep {
+        return if is_clean_sep_from(pb, k + 1u64, sep, forbid_slash) { .Some(path_raw_str(pb[k + 1u64..pn])) } else { .None }
+    }
+    if k == pn && bb[k] == sep {
+        return .Some(repeat_dot_dot_sep(count_sep_from(bb, k, sep), sep))
+    }
+    let split: u64 = if k > k0 && bb[k - 1u64] == sep {
+        k
+    } else if k > k0 {
+        let s: u64 = rfind_byte_range(bb, k0, k, sep)
+        if s == k { k0 } else { s + 1u64 }
+    } else {
+        k0
+    }
+    if !is_clean_sep_from(pb, split, sep, forbid_slash) { return .None }
+    .Some(prepend_dot_dot_sep(count_sep_from(bb, split, sep) + 1u64, pb[split..pn], sep))
+}
+
+/// Single-pass relative path when `base` and `path` are distinct relative paths, already clean
+/// (`.` is allowed on either side, leading `..` only on the target).
+@overflow(wrap)
+priv fn relative_clean_pair(base: str, path: str) -> str {
+    let bb: [u8] = base
+    let pb: [u8] = path
+    let bn: u64 = bb.len
+    let pn: u64 = pb.len
+    if bn == 1u64 && bb[0u64] == 46u8 { return path.clone() }
+    if pn == 1u64 && pb[0u64] == 46u8 { return repeat_dot_dot_sep(count_sep_from(bb, 0u64, 47u8) + 1u64, 47u8) }
+    let min_len: u64 = if bn < pn { bn } else { pn }
+    let k: u64 = std.bytes.common_prefix_len(bb[0u64..min_len], pb[0u64..min_len])
+    if k == bn && pb[k] == 47u8 { return path_raw_str(pb[k + 1u64..pn]) }
+    if k == pn && bb[k] == 47u8 { return repeat_dot_dot_sep(count_sep_from(bb, k, 47u8), 47u8) }
+    let split: u64 = if k > 0u64 && bb[k - 1u64] == 47u8 {
+        k
+    } else if k > 0u64 {
+        let s: u64 = rfind_byte_range(bb, 0u64, k, 47u8)
+        if s == k { 0u64 } else { s + 1u64 }
+    } else {
+        0u64
+    }
+    prepend_dot_dot_sep(count_sep_from(bb, split, 47u8) + 1u64, pb[split..pn], 47u8)
+}
+
+/// Cold folded fallback for `relative` when `base` and `path` share absoluteness.
+@overflow(wrap)
+priv fn relative_same_dirty(base: str, path: str, both_abs: bool) -> str {
+    let b: Folded = new_folded()
+    let t: Folded = new_folded()
+    fold_into(mut b, base, both_abs)
+    fold_into(mut t, path, both_abs)
+    if b.leading_dots > t.leading_dots {
+        ""
+    } else if t.leading_dots > b.leading_dots {
+        join_folded(false, path, t, 0u64, b.count + (t.leading_dots - b.leading_dots))
+    } else {
+        let j: u64 = 0u64
+        while j < b.count && j < t.count && segs_eq(base, b, j, path, t, j) {
+            j = j + 1u64
+        }
+        join_folded(false, path, t, j, b.count - j)
+    }
+}
+
+/// Cold folded fallback for `relative` when `base` is absolute and `path` is relative and dirty.
+@overflow(wrap)
+priv fn relative_abs_rel_dirty(base: str, path: str) -> str {
+    let t: Folded = new_folded()
+    fold_into(mut t, path, false)
+    if t.leading_dots == 0u64 {
+        return join_folded(false, path, t, 0u64, 0u64)
+    }
+    let b: Folded = new_folded()
+    fold_into(mut b, base, true)
+    let kept: u64 = if b.count > t.leading_dots { b.count - t.leading_dots } else { 0u64 }
+    let j: u64 = 0u64
+    while kept + j < b.count && j < t.count && segs_eq(base, b, kept + j, path, t, j) {
+        j = j + 1u64
+    }
+    join_folded(false, path, t, j, b.count - (kept + j))
+}
+
+/// Windows relative path from `base` to `path`. Compares drive letters and UNC/verbatim/device
+/// prefixes ASCII case-insensitively; when `base` and `path` live on differing drives or
+/// incompatible prefixes (e.g. `C:\a` and `D:\b`), returns `normalize_win_str(path)`.
+@overflow(wrap)
+priv fn relative_win_dirty(base: str, bp: WinPrefix, path: str, pp: WinPrefix) -> str {
+    if bp.has_root && !pp.has_root {
+        let t: Folded = new_folded()
+        fold_win_into(mut t, path, 0u64, false, false)
+        if t.leading_dots == 0u64 { return join_folded_win_rel(path, t, 0u64, 0u64) }
+        let b: Folded = new_folded()
+        fold_win_into(mut b, base, bp.root_end, true, win_kind_seps_literal(bp.kind))
+        let kept: u64 = if b.count > t.leading_dots { b.count - t.leading_dots } else { 0u64 }
+        let j: u64 = 0u64
+        while kept + j < b.count && j < t.count && segs_eq(base, b, kept + j, path, t, j) { j = j + 1u64 }
+        return join_folded_win_rel(path, t, j, b.count - (kept + j))
+    }
+    let b: Folded = new_folded()
+    let t: Folded = new_folded()
+    fold_win_into(mut b, base, bp.root_end, bp.has_root, win_kind_seps_literal(bp.kind))
+    fold_win_into(mut t, path, pp.root_end, pp.has_root, win_kind_seps_literal(pp.kind))
+    if b.leading_dots > t.leading_dots {
+        ""
+    } else if t.leading_dots > b.leading_dots {
+        join_folded_win_rel(path, t, 0u64, b.count + (t.leading_dots - b.leading_dots))
+    } else {
+        let j: u64 = 0u64
+        while j < b.count && j < t.count && segs_eq(base, b, j, path, t, j) { j = j + 1u64 }
+        join_folded_win_rel(path, t, j, b.count - j)
+    }
+}
+
+priv fn relative_win(base: str, path: str) -> str {
+    let bb: [u8] = base
+    let pb: [u8] = path
+    if std.bytes.eq(bb, pb) { return "." }
+    let bp: WinPrefix = parse_win_prefix_fast(bb)
+    let pp: WinPrefix = parse_win_prefix_fast(pb)
+    if (!bp.has_root && pp.has_root) || (bp.has_root && !pp.has_root && !(pp.kind is WinPrefixKind.Relative)) {
+        return normalize_win_str(path)
+    }
+    if bp.has_root && !pp.has_root {
+        if pb.len == 0u64 || (pb.len == 1u64 && pb[0u64] == 46u8) { return "." }
+        if is_clean_sep_from(pb, 0u64, 92u8, true) { return path.clone() }
+        return relative_win_dirty(base, bp, path, pp)
+    }
+    if !win_prefixes_match(bb, bp, pb, pp) {
+        return normalize_win_str(path)
+    }
+    if bp.has_root && bp.root_end == pp.root_end && !win_kind_seps_literal(bp.kind) {
+        if try_relative_clean_from(bb, pb, bp.root_end, 92u8, true) is .Some(res) { return res }
+    } else if !bp.has_root && bp.root_end == pp.root_end && bb.len > bp.root_end && pb.len > pp.root_end
+        && bb[bp.root_end] != 46u8 && pb[pp.root_end] != 46u8
+    {
+        if try_relative_clean_from(bb, pb, bp.root_end, 92u8, true) is .Some(res) { return res }
+    }
+    relative_win_dirty(base, bp, path, pp)
+}
+
+/// Relative path from directory `base` to `path` under `flavor`. For two relative paths with
+/// matching prefixes, returns `""` if normalized `base` has more leading `..` components than
+/// normalized `path`: descending again would require a directory name neither path supplies.
+/// On Windows, drive letters compare ASCII case-insensitively and differing drives return the
+/// normalized target path.
+pub fn relative_in(flavor: PathFlavor, base: str, path: str) -> str {
+    match flavor {
+        PathFlavor.Posix => {
+            let bb: [u8] = base
+            let pb: [u8] = path
+            let base_abs: bool = bb.len > 0u64 && bb[0u64] == 47u8
+            let path_abs: bool = pb.len > 0u64 && pb[0u64] == 47u8
+            if base_abs && path_abs {
+                match try_relative_clean_from(bb, pb, 1u64, 47u8, false) {
+                    .Some(res) => res,
+                    .None => relative_same_dirty(base, path, true),
+                }
+            } else if !base_abs && !path_abs {
+                if bb.len > 0u64 && pb.len > 0u64 && bb[0u64] != 46u8 && pb[0u64] != 46u8 {
+                    match try_relative_clean_from(bb, pb, 0u64, 47u8, false) {
+                        .Some(res) => res,
+                        .None => relative_same_dirty(base, path, false),
+                    }
+                } else if std.bytes.eq(bb, pb) {
+                    "."
+                } else if is_clean_mode(bb, false) && is_clean_mode(pb, true) {
+                    relative_clean_pair(base, path)
+                } else {
+                    // Fold bases with leading `..` so we can count how many the target shares.
+                    relative_same_dirty(base, path, false)
+                }
+            } else if !base_abs && path_abs {
+                if pb.len == 1u64 || is_clean_from(pb, 1u64) { path.clone() } else { normalize_dirty(path) }
+            } else {
+                if pb.len == 0u64 || (pb.len == 1u64 && pb[0u64] == 46u8) { return "." }
+                if is_clean_mode(pb, false) { return path.clone() }
+                relative_abs_rel_dirty(base, path)
+            }
+        },
+        PathFlavor.Windows => relative_win(base, path),
+    }
+}
+
+/// Relative POSIX path from directory `base` to `path` (`relative("/repo", "/repo/src/a.blood")`
+/// is `"src/a.blood"`, `relative("/repo/sub", "/repo/src/a.blood")` is `"../src/a.blood"`, equal
+/// paths give `"."`). For two relative paths, returns `""` when normalized `base` has more
+/// leading `..` components than normalized `path` (e.g. `relative("../b", "c/d")`).
+/// Matches the POSIX base operations in `std/path/posix.blood`; use
+/// [[std.path.relative_in]] with [[std.path.host_flavor]] for native Windows relative paths.
+pub fn relative(base: str, path: str) -> str {
+    relative_in(PathFlavor.Posix, base, path)
+}
+
+/// Incremental state for symlink-aware path resolution, shared by `std.sys.SystemFs` and
+/// `std.r#test.MemFs` so every filesystem layer resolves `.`, `..` and symbolic links by one rule.
+pub struct ResolveWalk {
+    flavor: PathFlavor,
+    abs: bool,
+    prefix: str,
+    prefix_has_sep: bool,
+    resolved: std.Vec<str>,
+    queue: std.Vec<str>,
+    hops: u64,
+}
+
+priv fn walk_join(w: ResolveWalk) -> str {
+    match w.flavor {
+        PathFlavor.Posix => join_parts(w.abs, w.resolved),
+        PathFlavor.Windows => join_parts_win(w.prefix, w.abs, w.prefix_has_sep, w.resolved),
+    }
+}
+
+priv fn new_resolve_walk(flavor: PathFlavor, abs: bool, move prefix: str, prefix_has_sep: bool, move queue: std.Vec<str>) -> ResolveWalk {
+    ResolveWalk { flavor, abs, prefix, prefix_has_sep, resolved: std.Vec.new(), queue, hops: 0u64 }
+}
+
+/// Starts a symlink-aware walk of `path` anchored at `base` under `flavor` (ignoring `base` when
+/// `base` is empty or `path` is absolute/prefixed).
+pub fn resolve_start_in(flavor: PathFlavor, base: str, path: str) -> ResolveWalk {
+    let queue: std.Vec<str> = std.Vec.new()
+    match flavor {
+        PathFlavor.Posix => {
+            let use_base: bool = base.len > 0u64 && !std.path.is_abs(path)
+            let abs: bool = if use_base { std.path.is_abs(base) } else { std.path.is_abs(path) }
+            push_parts_rev_from(mut queue, path, 0u64, PathFlavor.Posix, false)
+            if use_base {
+                push_parts_rev_from(mut queue, base, 0u64, PathFlavor.Posix, false)
+            }
+            new_resolve_walk(PathFlavor.Posix, abs, "", false, move queue)
+        },
+        PathFlavor.Windows => {
+            let pp: WinPrefix = parse_win_prefix(path)
+            if win_has_prefix(pp.kind) {
+                push_parts_rev_from(mut queue, path, pp.root_end, PathFlavor.Windows, win_kind_seps_literal(pp.kind))
+                return new_resolve_walk(PathFlavor.Windows, pp.has_root, win_prefix_str(path, pp), pp.root_end > pp.prefix_end, move queue)
+            }
+            if pp.kind is WinPrefixKind.Rooted {
+                push_parts_rev_from(mut queue, path, pp.root_end, PathFlavor.Windows, false)
+                if base.len > 0u64 {
+                    let bp: WinPrefix = parse_win_prefix(base)
+                    if win_has_prefix(bp.kind) {
+                        return new_resolve_walk(PathFlavor.Windows, true, win_prefix_str(base, bp), true, move queue)
+                    }
+                }
+                return new_resolve_walk(PathFlavor.Windows, true, "", true, move queue)
+            }
+            push_parts_rev_from(mut queue, path, 0u64, PathFlavor.Windows, false)
+            if base.len > 0u64 {
+                let bp: WinPrefix = parse_win_prefix(base)
+                push_parts_rev_from(mut queue, base, bp.root_end, PathFlavor.Windows, win_kind_seps_literal(bp.kind))
+                return new_resolve_walk(PathFlavor.Windows, bp.has_root, win_prefix_str(base, bp), bp.root_end > bp.prefix_end, move queue)
+            }
+            new_resolve_walk(PathFlavor.Windows, false, "", false, move queue)
+        },
+    }
+}
+
+/// Starts a POSIX symlink-aware walk of `path` anchored at `base` (ignored when `base` is empty
+/// or `path` is absolute). Matches `MemFs` and the POSIX operations in `std/path/posix.blood`; use
+/// [[std.path.resolve_start_in]] with [[std.path.host_flavor]] for native Windows resolution.
+pub fn resolve_start(base: str, path: str) -> ResolveWalk {
+    resolve_start_in(PathFlavor.Posix, base, path)
+}
+
+/// Advances `w` past `.` and `..` components to the next candidate path whose final component
+/// should be tested for a symbolic link, or `None` when the walk is complete.
+pub fn resolve_next(mut w: ResolveWalk) -> std.Option<str> {
+    loop {
+        let seg: str = try { w.queue.pop()? } catch { std.NotFound {} => break std.Option.None }
+        if seg.len == 0u64 || seg == "." {
+            continue()
+        } else if seg == ".." {
+            let rlen: u64 = w.resolved.len()
+            if rlen > 0u64 && w.resolved[rlen - 1u64] != ".." {
+                w.resolved.truncate(rlen - 1u64)
+            } else if !w.abs {
+                w.resolved.push("..")
+            }
+            continue()
+        } else {
+            w.resolved.push(seg)
+            break std.Option.Some { value: walk_join(w) }
+        }
+    }
+}
+
+/// Records that the candidate just returned by [[std.path.resolve_next]] is a symbolic link to
+/// `target`, rewinding that component and prepending `target`'s components to the walk. Fails
+/// `ELOOP` past [[std.path.MAX_SYMLINKS]] expansions.
+pub fn resolve_link(
+    mut w: ResolveWalk,
+    target: str,
+    raw_path: str,
+) fails { std.sys.IoError } {
+    if w.hops >= std.path.MAX_SYMLINKS {
+        fail std.sys.io_of(std.os.ELOOP, raw_path)
+    }
+    w.hops = w.hops + 1u64
+    match w.flavor {
+        PathFlavor.Posix => {
+            if std.path.is_abs(target) {
+                w.abs = true
+                w.resolved.clear()
+            } else {
+                let len: u64 = w.resolved.len()
+                if len > 0u64 {
+                    w.resolved.truncate(len - 1u64)
+                }
+            }
+            push_parts_rev_from(mut w.queue, target, 0u64, PathFlavor.Posix, false)
+        },
+        PathFlavor.Windows => {
+            let tp: WinPrefix = parse_win_prefix(target)
+            if win_has_prefix(tp.kind) {
+                w.prefix = win_prefix_str(target, tp)
+                w.abs = tp.has_root
+                w.prefix_has_sep = tp.root_end > tp.prefix_end
+                w.resolved.clear()
+                push_parts_rev_from(mut w.queue, target, tp.root_end, PathFlavor.Windows, win_kind_seps_literal(tp.kind))
+            } else if tp.kind is WinPrefixKind.Rooted {
+                w.abs = true
+                w.prefix_has_sep = true
+                w.resolved.clear()
+                push_parts_rev_from(mut w.queue, target, tp.root_end, PathFlavor.Windows, false)
+            } else {
+                let len: u64 = w.resolved.len()
+                if len > 0u64 {
+                    w.resolved.truncate(len - 1u64)
+                }
+                push_parts_rev_from(mut w.queue, target, 0u64, PathFlavor.Windows, false)
+            }
+        },
+    }
+}
+
+/// The resolved path once [[std.path.resolve_next]] has returned `None`.
+pub fn resolve_finish(w: ResolveWalk) -> str {
+    walk_join(w)
+}
+
+/// Resolves `path` against the current filesystem (`std.sys.Fs.resolve`), following symbolic links
+/// and folding `.` and `..`.
+pub fn resolve(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.resolve(path)?
+}

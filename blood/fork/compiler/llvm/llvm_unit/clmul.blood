@@ -1,0 +1,486 @@
+/// Function-level x86-64 `PCLMULQDQ` specialization helpers for units without static `+pclmul`.
+namespace compiler
+
+/// LLVM attribute group carrying the unit's `#0` contract plus `+pclmul` for guarded twins.
+/// Reserved at `#6` (distinct from `#0`..`#5` and `#16 + eff_mask`).
+priv const CLMUL_ATTR_GROUP: u16 = 6
+
+/// Maximum instruction count eligible for `PCLMULQDQ` twin emission so huge bodies are not cloned.
+pub const CLMUL_SPEC_MAX_OPS: u64 = 2048
+
+/// Per-function override for `clmul_u64` lowering inside a guarded specialization twin.
+@derive(Copy)
+priv enum ClmulOverride { Auto, Direct, Software }
+
+/// Whether an emitted unit or leaf group needs attribute group [[CLMUL_ATTR_GROUP]].
+@derive(Copy)
+priv enum ClmulAttributeNeed { None, Needed }
+
+/// Whether the entry dispatcher must preserve `@inline(never)`.
+@derive(Copy)
+priv enum ClmulDispatchInline { Auto, NoInline }
+
+/// Whether the unit's main function matched a `std.Box` intrinsic primitive.
+@derive(Copy)
+priv enum ClmulBoxPrimitive { Absent, Present }
+
+/// How a unit's own primary body is emitted under `PCLMULQDQ` specialization.
+@derive(Copy)
+priv enum ClmulSelfDecision { None, SpecializeLoop, EmitHelperTwins }
+
+/// Owned self-emission action carrying the cloned `FnOwnership` required for twin re-emission.
+priv enum ClmulSelfAction {
+    None,
+    SpecializeLoop { ownership: FnOwnership },
+    EmitHelperTwins { ownership: FnOwnership },
+}
+
+/// Result of checking whether a function runs `clmul` or a twin callee inside a CFG cycle,
+/// carrying any computed `BlockCycles` so `prepare_function` does not recompute Tarjan SCCs.
+priv enum LoopClmulCheck {
+    Absent,
+    StraightLine { cycles: BlockCycles },
+    InLoop { cycles: BlockCycles },
+}
+
+/// Attached-leaf `PCLMULQDQ` twin instructions forwarded into `emit_unit_leaves`.
+priv struct ClmulLeafPlan {
+    priv emit_twins: Vec<u32> = []
+    priv twin_callees: Vec<u32> = []
+}
+
+/// Result of `emit_unit_leaves`: emitted leaf def ids and whether `#6` is referenced.
+priv struct EmittedLeaves {
+    priv defs: Vec<u32>
+    priv clmul_attr: ClmulAttributeNeed
+}
+
+/// Parameters controlling how a unit's own `ClmulOverride` copy is finalized.
+@derive(Copy)
+priv enum ClmulCopyRole {
+    LoopHardware,
+    LoopSoftware,
+    HelperHardware,
+    HelperSoftware,
+}
+
+/// Appends `suffix` to an LLVM global symbol, staying inside quotes when `sym` is `@"..."`.
+pub fn suffix_llvm_sym(sym: str, suffix: str) -> str {
+    let n = sym.len()
+    if sym.starts_with("@\"") && sym.ends_with("\"") && n >= 3 {
+        "${sym[0..n - 1]}${suffix}\""
+    } else {
+        "${sym}${suffix}"
+    }
+}
+
+/// Redirects a direct call to `key` inside a `PCLMULQDQ` twin when `key` has matching twins.
+priv fn clmul_redirect_sym(
+    sym: str,
+    mode: ClmulOverride,
+    twin_callees: Vec<u32>,
+    key: u32,
+) -> str {
+    match mode {
+        .Auto => sym.clone()
+        .Direct => if twin_callees.contains(key) {
+            suffix_llvm_sym(sym, ".pclmul")
+        } else {
+            sym.clone()
+        }
+        .Software => if twin_callees.contains(key) {
+            suffix_llvm_sym(sym, ".sw")
+        } else {
+            sym.clone()
+        }
+    }
+}
+
+/// Whether `want` occurs in `defs`.
+priv fn def_in_slice(defs: [u32], want: u32) -> bool {
+    for d in defs {
+        if d == want { return true }
+    }
+    false
+}
+
+/// Whether `op` is `BirBinOp.Clmul` or a direct call to a def in `twin_defs`.
+priv fn op_uses_clmul_or_twin(op: BirOp, twin_defs: [u32]) -> bool {
+    match op {
+        .Binary { op: .Clmul, .. } => true
+        .Call { callee, .. } => def_in_slice(twin_defs, callee)
+        _ => false
+    }
+}
+
+/// Whether any op in `ops` is `BirBinOp.Clmul` or calls a def in `twin_defs`.
+priv fn ops_use_clmul_or_twin(ops: [BirOp], twin_defs: [u32]) -> bool {
+    for op in ops {
+        if op_uses_clmul_or_twin(op, twin_defs) { return true }
+    }
+    false
+}
+
+/// Checks whether `f` runs `BirBinOp.Clmul` or calls a def in `twin_defs` inside a CFG cycle.
+/// Gates on `ops_use_clmul_or_twin` before running `function_block_cycles` so ordinary functions
+/// without `clmul` pay zero cycle-analysis cost.
+priv fn check_loop_clmul(f: BirFunction, ops: [BirOp], twin_defs: [u32]) -> LoopClmulCheck {
+    if !ops_use_clmul_or_twin(ops, twin_defs) { return .Absent }
+    let cycles = function_block_cycles(f)
+    if cycles.on_cycle.len() == 0 { return .StraightLine { cycles } }
+    for b in f.blocks {
+        if !block_on_cycle(cycles, b.id) { continue }
+        for inst in b.insts {
+            if op_uses_clmul_or_twin(inst.op, twin_defs) { return .InLoop { cycles } }
+        }
+    }
+    .StraightLine { cycles }
+}
+
+/// Base function-flag and size gates shared by loop dispatchers and helper twins.
+priv fn clmul_fn_base_eligible(f: BirFunction, inst_count: u64) -> bool {
+    !f.cold && !f.signal_safe && f.target_features == 0 && inst_count <= CLMUL_SPEC_MAX_OPS
+}
+
+/// Whether `lf` may be cloned into `.pclmul` and `.sw` helper twins (excludes `@inline(never)`).
+pub fn clmul_fn_twin_eligible(lf: BirFunction, inst_count: u64) -> bool {
+    clmul_fn_base_eligible(lf, inst_count) && !lf.inline_never
+}
+
+/// Whether `f` may be specialized behind an entry `PCLMULQDQ` dispatcher (excludes explicit
+/// `@inline(always)` so forced inlining is never replaced with a `noinline` twin).
+pub fn clmul_fn_loop_eligible(f: BirFunction, inst_count: u64) -> bool {
+    clmul_fn_base_eligible(f, inst_count) && !f.always_inline
+}
+
+/// Computes eligible attached-leaf defs containing `BirBinOp.Clmul` (directly or transitively)
+/// for standalone `.Auto` unit emission without a shard-level plan.
+priv fn leaf_clmul_defs(
+    m: BirModule,
+    leaves: [UnitLeaf],
+    leaf_ops: [Vec<BirOp>],
+    seed_twins: [u32],
+) -> Vec<u32> {
+    let all: Vec<u32> = []
+    for d in seed_twins { all.push(d) }
+    let found: Vec<u32> = []
+    let n = leaves.len()
+    let added = true
+    while added {
+        added = false
+        for i in 0..n {
+            let lf = leaves[i].function
+            let ldef = lf.def
+            if all.contains(ldef) { continue }
+            if !clmul_fn_twin_eligible(lf, leaf_ops[i].len()) { continue }
+            if classify_std_box_primitive_in_module(m, lf) is .Some(_) { continue }
+            if ops_use_clmul_or_twin(leaf_ops[i].view_of(), all.view_of()) {
+                found.push(ldef)
+                all.push(ldef)
+                added = true
+            }
+        }
+    }
+    found
+}
+
+/// Appends any element of `src` not already present in `dst`.
+priv fn push_unique_defs(src: [u32], mut dst: Vec<u32>) {
+    for d in src {
+        if !dst.contains(d) { dst.push(d) }
+    }
+}
+
+/// Appends requested leaf twin defs that are present in `leaves`, not a `std.Box` primitive, and
+/// eligible for twin emission, deduplicated into `dst`.
+priv fn push_valid_leaf_twins(
+    m: BirModule,
+    leaves: [UnitLeaf],
+    leaf_ops: [Vec<BirOp>],
+    requested: [u32],
+    mut dst: Vec<u32>,
+) {
+    for want in requested {
+        if dst.contains(want) { continue }
+        for i in 0..leaves.len() {
+            let lf = leaves[i].function
+            if lf.def == want {
+                if clmul_fn_twin_eligible(lf, leaf_ops[i].len())
+                    && (classify_std_box_primitive_in_module(m, lf) is .None)
+                {
+                    dst.push(want)
+                }
+                break
+            }
+        }
+    }
+}
+
+/// Inputs required to synthesize the entry-level `PCLMULQDQ` dispatch wrapper.
+priv struct ClmulDispatchSpec {
+    priv abi: FnAbi
+    priv sret_ty: str
+    priv ret_sig: str
+    priv fn_sym: str
+    priv hw_sym: str
+    priv sw_sym: str
+    priv linkage: IrLinkage
+    priv dispatch_inline: ClmulDispatchInline
+}
+
+/// Builds a thin `#0` dispatcher checking `@__blood_has_pclmul()` once before tail-calling the
+/// guarded `+pclmul` or baseline software twin with identical forwarded ABI arguments. Leaves
+/// `decl_attrs` empty because the dispatcher reads and may initialize `@__blood_cpuid_pclmul`.
+priv fn build_clmul_dispatcher(spec: ClmulDispatchSpec) -> IrFnDef {
+    let disp_attrs = if spec.dispatch_inline is .NoInline { "noinline " } else { "" }
+    let head = ir_fn_head(spec.abi, spec.sret_ty, spec.fn_sym, spec.linkage, disp_attrs, "")
+    head.ret = spec.ret_sig.clone()
+    head.decl_attrs = ""
+    let args = render_abi_params_at(spec.abi, .Definition, .Call, spec.sret_ty)
+    let joined = ""
+    push_join(mut joined, args)
+    let rty = render_ret_abi(spec.abi.ret)
+    let body = "  %clm_hw = call fastcc i1 @__blood_has_pclmul()\n"
+    body.push("  br i1 %clm_hw, label %clm_pclmul, label %clm_sw, ")
+    body.push("!prof ${COLD_PROF_ELSE_WEIGHTS}\nclm_pclmul:\n")
+    if rty == "void" {
+        body.push("  tail call fastcc void ${spec.hw_sym}(${joined})\n  ret void\nclm_sw:\n")
+        body.push("  tail call fastcc void ${spec.sw_sym}(${joined})\n  ret void\n}\n")
+    } else {
+        body.push("  %clm_rh = tail call fastcc ${rty} ${spec.hw_sym}(${joined})\n")
+        body.push("  ret ${rty} %clm_rh\nclm_sw:\n")
+        body.push("  %clm_rs = tail call fastcc ${rty} ${spec.sw_sym}(${joined})\n")
+        body.push("  ret ${rty} %clm_rs\n}\n")
+    }
+    head.body = body
+    head
+}
+
+/// Stamps symbol, linkage, attribute group, and inline/cold placement onto a twin `IrFnDef`.
+/// `LoopSoftware` sets `cold = true` so `push_ir_fn_def` writes `cold noinline` (no `align 64`).
+priv fn finalize_clmul_twin(
+    mut def: IrFnDef,
+    fn_sym: str,
+    ret_sig: str,
+    role: ClmulCopyRole,
+) {
+    def.ret = ret_sig.clone()
+    def.linkage = .Internal
+    def.decl_attrs = ""
+    match role {
+        .LoopHardware => {
+            def.sym = suffix_llvm_sym(fn_sym, ".pclmul")
+            def.attr_group = CLMUL_ATTR_GROUP
+            def.attrs = "noinline "
+            def.cold = false
+        }
+        .LoopSoftware => {
+            def.sym = suffix_llvm_sym(fn_sym, ".sw")
+            def.attr_group = 0
+            def.attrs = ""
+            def.cold = true
+        }
+        .HelperHardware => {
+            def.sym = suffix_llvm_sym(fn_sym, ".pclmul")
+            def.attr_group = CLMUL_ATTR_GROUP
+            def.cold = false
+        }
+        .HelperSoftware => {
+            def.sym = suffix_llvm_sym(fn_sym, ".sw")
+            def.attr_group = 0
+            def.cold = false
+        }
+    }
+}
+
+/// Resolved per-unit `PCLMULQDQ` specialization decision derived before emitting the main body.
+priv struct ClmulUnitDecision {
+    priv all_twins: Vec<u32> = []
+    priv emit_leaf_twins: Vec<u32> = []
+    priv self_decision: ClmulSelfDecision = .None
+    priv cycles: Option<BlockCycles> = .None
+}
+
+/// Computes which loop body and leaf/helper twins a unit emits on an x86-64 probe target.
+priv fn resolve_clmul_unit_decision(
+    input: UnitInput,
+    m: BirModule,
+    target: LlvmTarget,
+    f: BirFunction,
+    ops: [BirOp],
+    leaf_ops: [Vec<BirOp>],
+    eff_mask: u16,
+    eff_steps: StepCount,
+    box_prim: ClmulBoxPrimitive,
+) -> ClmulUnitDecision {
+    let clmul = input.clmul
+    if clmul.self_mode is .Disabled { return ClmulUnitDecision {} }
+    let target_probe = input.optimized && !input.monotonic_contracts
+        && (clmul_u64_mode(target, input.simd_isa, input.target_attrs) is .X86Pclmul)
+    if !target_probe { return ClmulUnitDecision {} }
+    let all_twins: Vec<u32> = []
+    let emit_leaf_twins: Vec<u32> = []
+    push_unique_defs(clmul.twin_callees.view_of(), mut all_twins)
+    push_valid_leaf_twins(
+        m, input.leaves.view_of(), leaf_ops,
+        clmul.emit_leaf_twins.view_of(), mut emit_leaf_twins,
+    )
+    push_unique_defs(emit_leaf_twins.view_of(), mut all_twins)
+    let unit_ok = eff_mask == 0 && (eff_steps is .Off) && (box_prim is .Absent)
+    let loop_ok = unit_ok && clmul_fn_loop_eligible(f, ops.len())
+    let twin_ok = unit_ok && clmul_fn_twin_eligible(f, ops.len())
+    let local_leaves: Vec<u32> = if loop_ok && (clmul.self_mode is .Auto) {
+        leaf_clmul_defs(m, input.leaves.view_of(), leaf_ops, all_twins.view_of())
+    } else {
+        []
+    }
+    let cand_twins = all_twins.clone()
+    push_unique_defs(local_leaves.view_of(), mut cand_twins)
+    let (in_loop, cycles): (bool, Option<BlockCycles>) = if loop_ok {
+        match check_loop_clmul(f, ops, cand_twins.view_of()) {
+            .Absent => (false, .None)
+            .StraightLine { cycles: cs } => (false, .Some(cs))
+            .InLoop { cycles: cs } => (true, .Some(cs))
+        }
+    } else {
+        (false, .None)
+    }
+    let self_decision: ClmulSelfDecision = if in_loop {
+        .SpecializeLoop
+    } else if twin_ok && (clmul.self_mode is .EmitTwins) {
+        .EmitHelperTwins
+    } else {
+        .None
+    }
+    if !(self_decision is .None) {
+        push_unique_defs(local_leaves.view_of(), mut all_twins)
+        push_unique_defs(local_leaves.view_of(), mut emit_leaf_twins)
+    }
+    ClmulUnitDecision { all_twins, emit_leaf_twins, self_decision, cycles }
+}
+
+/// Emits one `internal` twin copy of `base` with `ov` and `role`, reusing `base.ctx.strings` and
+/// preserving `base.linkage` during `prepare_function` so `inline_branch_profs` matches shared
+/// `UnitLeaf` copies before `finalize_clmul_twin` stamps `.Internal`.
+priv fn emit_clmul_twin_copy(
+    mut e: Emit,
+    mut base: FnEmit,
+    m: BirModule,
+    ownership: FnOwnership,
+    twin_callees: Vec<u32>,
+    fn_sym: str,
+    ret_sig: str,
+    ov: ClmulOverride,
+    role: ClmulCopyRole,
+    inline_attr: InlineAttr,
+) -> EmitRow fails { BodyGap } {
+    e.out = ""
+    let strs = std.mem.replace<StaticStrings>(mut base.ctx.strings, static_strings())
+    let bc = base.ctx
+    let trun = FnEmit {
+        ctx: FnCtx {
+            f: bc.f.clone(), target: bc.target, abi: bc.abi.clone(),
+            ownership: ownership.clone(), strings: move strs,
+            recoverable_handles: bc.recoverable_handles,
+            never_static: bc.never_static.clone(),
+            simd_isa: bc.simd_isa, simd_dotprod: bc.simd_dotprod, rt_mode: bc.rt_mode,
+            target_attrs: bc.target_attrs.clone(),
+            monotonic_contracts: bc.monotonic_contracts,
+            hoist_buf_grow: bc.hoist_buf_grow,
+            with_cap_defs: bc.with_cap_defs.clone(),
+            switch_inline_defs: bc.switch_inline_defs.clone(),
+            simd_features: 0, spin_loop_hint: bc.spin_loop_hint,
+            frame_addr_def: bc.frame_addr_def,
+            call_hints: bc.call_hints.clone(),
+        },
+        key: SymbolHash { a: 0, b: 0, c: 0, d: 0 }, steps: base.steps,
+        ops: base.ops.clone(), scan: base.scan.clone(),
+        inline_attr, linkage: base.linkage, call_sites: 0,
+        source: base.source.clone(), decl_attrs: "",
+        precomputed_cycles: .Some(base.state.cycles.clone()),
+        clmul_override: ov, clmul_twin_callees: twin_callees.clone(),
+    }
+    let tdef = emit_function(mut e, mut trun, m)?
+    base.ctx.strings = move trun.ctx.strings
+    finalize_clmul_twin(mut tdef, fn_sym, ret_sig, role)
+    fn_def_row(move tdef)
+}
+
+/// Appends the `.pclmul` and `.sw` helper twin rows for `base` into `bodies`.
+priv fn push_clmul_helper_twins(
+    mut e: Emit,
+    mut base: FnEmit,
+    m: BirModule,
+    ownership: FnOwnership,
+    twin_callees: Vec<u32>,
+    fn_sym: str,
+    ret_sig: str,
+    inline_attr: InlineAttr,
+    mut bodies: Vec<EmitRow>,
+) fails { BodyGap } {
+    for (ov, role) in [
+        (ClmulOverride.Direct, ClmulCopyRole.HelperHardware),
+        (ClmulOverride.Software, ClmulCopyRole.HelperSoftware),
+    ] {
+        let row = emit_clmul_twin_copy(
+            mut e, mut base, m, ownership, twin_callees,
+            fn_sym, ret_sig, ov, role, inline_attr,
+        )?
+        bodies.push(move row)
+    }
+}
+
+/// Appends the primary definition (or entry dispatcher) plus any `.pclmul`/`.sw` twins to `bodies`.
+priv fn push_clmul_unit_bodies(
+    mut e: Emit,
+    mut run: FnEmit,
+    m: BirModule,
+    move body_def: IrFnDef,
+    ret_sig: str,
+    run_linkage: IrLinkage,
+    all_twins: Vec<u32>,
+    move action: ClmulSelfAction,
+    mut bodies: Vec<EmitRow>,
+) -> ClmulAttributeNeed fails { BodyGap } {
+    let fn_sym = body_def.sym.clone()
+    match move action {
+        .SpecializeLoop { ownership } => {
+            let hw_sym = suffix_llvm_sym(fn_sym, ".pclmul")
+            let sw_sym = suffix_llvm_sym(fn_sym, ".sw")
+            let sret_ty = llvm_sret_ty(m, mut e.memo, run.ctx.abi.ret)
+            let dispatch_inline: ClmulDispatchInline = if run.ctx.f.inline_never {
+                .NoInline
+            } else {
+                .Auto
+            }
+            push_x86_has_pclmul(mut e.traps)
+            let disp = build_clmul_dispatcher(ClmulDispatchSpec {
+                abi: run.ctx.abi.clone(), sret_ty, ret_sig: ret_sig.clone(),
+                fn_sym: fn_sym.clone(), hw_sym, sw_sym, linkage: run_linkage, dispatch_inline,
+            })
+            finalize_clmul_twin(mut body_def, fn_sym, ret_sig, .LoopHardware)
+            bodies.push(fn_def_row(move disp))
+            bodies.push(fn_def_row(move body_def))
+            let sw_row = emit_clmul_twin_copy(
+                mut e, mut run, m, ownership, all_twins,
+                fn_sym, ret_sig, .Software, .LoopSoftware, .Auto,
+            )?
+            bodies.push(move sw_row)
+            .Needed
+        }
+        .EmitHelperTwins { ownership } => {
+            body_def.ret = ret_sig.clone()
+            bodies.push(fn_def_row(move body_def))
+            push_clmul_helper_twins(
+                mut e, mut run, m, ownership, all_twins,
+                fn_sym, ret_sig, .Auto, mut bodies,
+            )?
+            .Needed
+        }
+        .None => {
+            body_def.ret = ret_sig.clone()
+            bodies.push(fn_def_row(move body_def))
+            .None
+        }
+    }
+}

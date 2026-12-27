@@ -1,0 +1,1003 @@
+/// `ArgKey` unwrapping/reachability (`CheckReach`), CSR temp-loan indexing (`CheckTempLoansByRoot`),
+/// and temporary classification context (`CheckTempCtx`, `check_temp_kinds`, `check_temp_ctx_build`) for `check.blood`.
+namespace blood.own;
+
+/// Canonicalize `key` by unwrapping `SigNode.Refined` wrappers and resolving instantiated `Param`s.
+priv fn check_unwrap_key_in(def_hash: blood.Hash, types: blood.Types, env: blood.Sigs, mut m: TypeMemo, key: ArgKey) -> Option<ArgKey> {
+    let resolved = try { tm_arg(def_hash, types, env, 0u32, m, key.home, key.ty)? } catch { blood.Unsupported { .. } => return .None }
+    own_unwrap_refined(def_hash, types, env, mut m, resolved)
+}
+priv fn check_unwrap_key(g: blood.cfg.Cfg, env: blood.Sigs, mut m: TypeMemo, key: ArgKey) -> Option<ArgKey> {
+    check_unwrap_key_in(g.header.hash, g.types, env, mut m, key)
+}
+/// Whether `ty` (unwrapping `SigNode.Refined` wrappers) is an unresolved/unbound `TyNode.Param`
+/// or fails to resolve (fail closed to `true` for the projected `Arg.Site` guard).
+priv fn check_unwrap_is_param(g: blood.cfg.Cfg, env: blood.Sigs, mut m: TypeMemo, ty: blood.TyId) -> bool {
+    let .Some(k) = check_unwrap_key(g, env, mut m, ArgKey { home: 0u32, ty }) else { return true }
+    let node = try { tm_node(g.header.hash, g.types, env, 0u32, m, k.home, k.ty)? } catch { blood.Unsupported { .. } => return true }
+    node is blood.TyNode.Param
+}
+/// Outcome of a cycle- and depth-guarded reachability walk over instantiated `TypeMemo` frames.
+/// `min_cycle == std.u64.MAX` means the result did not depend on any enclosing active stack frame;
+/// `capped == true` means `MAX_TYPE_DEPTH` or a lookup failure forced the conservative fallback and
+/// must not be cached into the frame memo.
+@derive(Copy)
+priv struct CheckReach {
+    priv hit: bool
+    priv capped: bool
+    priv min_cycle: u64
+}
+/// 3-state cache slot for per-frame reachability and per-type counted-temp memos.
+@derive(Copy)
+priv enum ReachMemo { Unknown, No, Yes }
+
+@inline
+priv fn check_memo_put(mut memo: Vec<ReachMemo>, idx: u64, val: ReachMemo) {
+    compiler.grow_to(mut memo, idx + 1, ReachMemo.Unknown)
+    memo[idx] = val
+}
+priv const CHECK_REACH_NO: CheckReach = CheckReach { hit: false, capped: false, min_cycle: std.u64.MAX }
+priv const CHECK_REACH_YES: CheckReach = CheckReach { hit: true, capped: false, min_cycle: std.u64.MAX }
+@inline
+priv fn check_reach_cap(hit: bool) -> CheckReach {
+    CheckReach { hit, capped: true, min_cycle: std.u64.MAX }
+}
+/// Merge a child `CheckReach` into `out`, returning `true` when `child.hit` short-circuits the walk.
+@inline
+priv fn check_reach_merge(mut out: CheckReach, child: CheckReach) -> bool {
+    if child.hit {
+        out.hit = true
+        out.capped = child.capped
+        out.min_cycle = child.min_cycle
+        return true
+    }
+    // Carries `capped` forward on non-hit children (safe because every capped return in `check_key_reaches_fn_or_rec_in` comes from `cap_fail`, which is always a hit).
+    if child.capped { out.capped = true }
+    if child.min_cycle < out.min_cycle { out.min_cycle = child.min_cycle }
+    false
+}
+@inline
+priv fn check_reach_memo_get(done: Vec<ReachMemo>, idx: u64) -> Option<CheckReach> {
+    if idx >= done.len() { return .None }
+    match done[idx] {
+        .Unknown => .None
+        .No => .Some(CHECK_REACH_NO)
+        .Yes => .Some(CHECK_REACH_YES)
+    }
+}
+/// Return `.Some(reach)` when frame `id` is active on `stack` or finalized in `done`.
+@inline
+priv fn check_reach_enter(stack: Vec<u32>, done: Vec<ReachMemo>, id: u32) -> Option<CheckReach> {
+    for si in 0..stack.len() {
+        if stack[si] == id {
+            return .Some(CheckReach { hit: false, capped: false, min_cycle: si })
+        }
+    }
+    check_reach_memo_get(done, id.to_u64())
+}
+/// Cache `res` in `done[idx]` when uncapped and closed at or above `saved` (resetting `min_cycle`).
+@inline
+priv fn check_reach_finish(mut done: Vec<ReachMemo>, idx: u64, saved: u64, res: CheckReach) -> CheckReach {
+    if !res.capped {
+        if res.hit {
+            check_memo_put(mut done, idx, ReachMemo.Yes)
+        } else if res.min_cycle >= saved {
+            check_memo_put(mut done, idx, ReachMemo.No)
+            return CHECK_REACH_NO
+        }
+    }
+    res
+}
+/// Result of `check_key_reaches_fn_or_rec_in` paired with the exact maximum recursive `depth + 1`
+/// step count (`height`) reached under this node when `!reach.hit && !reach.capped`, plus
+/// `saw_cycle` for any non-guarded cycle back-edge hit beneath it.
+@derive(Copy)
+priv struct FnRecReach {
+    priv reach: CheckReach
+    priv height: u32
+    priv saw_cycle: bool
+}
+/// Memo for `check_key_reaches_fn_or_rec_in`: finalized nominal frame results (indexed by
+/// `TypeMemo` frame id) and finalized structural (`Tuple`/`Array`) results keyed by packed
+/// resolved `(home, ty)` `ArgKey`. Both byte tables share one encoding: `0` = absent,
+/// `1` = uncapped hit, `2 + height` = uncapped negative with exact subtree height.
+priv struct FnRecMemo {
+    priv frames: Vec<u8>
+    priv nodes: Map<u64, u8>
+}
+priv fn fn_rec_memo_new() -> FnRecMemo {
+    FnRecMemo { frames: [], nodes: Map.new() }
+}
+@inline
+priv fn fn_rec_node_key(k: ArgKey) -> Option<u64> {
+    let ti = blood.Ordinal.index(k.ty)
+    if ti > std.u32.MAX.to_u64() { return .None }
+    .Some((k.home.to_u64() << 32u64) | ti)
+}
+@inline
+priv fn fn_rec_decode(v: u8, depth: u32) -> Option<FnRecReach> {
+    if v == 0u8 { return .None }
+    if v == 1u8 { return .Some(FnRecReach { reach: CHECK_REACH_YES, height: 0u32, saw_cycle: false }) }
+    let h = (v - 2u8).to_u32()
+    if depth >= MAX_TYPE_DEPTH || h >= MAX_TYPE_DEPTH - depth {
+        .Some(FnRecReach { reach: check_reach_cap(true), height: 0u32, saw_cycle: false })
+    } else {
+        .Some(FnRecReach { reach: CHECK_REACH_NO, height: h, saw_cycle: false })
+    }
+}
+/// A cached negative byte `2 + height` is stored only when the entire traversed subtree is strictly
+/// acyclic and uncapped, matching the unmemoized walk regardless of active stack, entry order, or
+/// `Refined`-peeled `Tuple`/`Array` wrappers.
+@inline
+priv fn fn_rec_encode(res: FnRecReach) -> u8 {
+    if res.reach.capped { return 0u8 }
+    if res.reach.hit { return 1u8 }
+    if !res.saw_cycle && res.reach.min_cycle == std.u64.MAX && res.height <= 253u32 { 2u8 + res.height.to_u8() } else { 0u8 }
+}
+@inline
+priv fn fn_rec_node_get(nodes: Map<u64, u8>, k: ArgKey, depth: u32) -> Option<FnRecReach> {
+    if nodes.len() == 0u64 { return .None }
+    let .Some(key) = fn_rec_node_key(k) else { return .None }
+    match nodes.get_cloned(key) {
+        .Some(v) if v != 0u8 => fn_rec_decode(v, depth)
+        _ => .None
+    }
+}
+@inline
+priv fn fn_rec_node_finish(mut nodes: Map<u64, u8>, k: ArgKey, res: FnRecReach) -> FnRecReach {
+    let code = fn_rec_encode(res)
+    if code != 0u8 {
+        if fn_rec_node_key(k) is .Some(key) {
+            nodes.insert(key, code)
+        }
+    }
+    res
+}
+@inline
+priv fn fn_rec_frame_enter(stack: Vec<(u32, u32)>, frames: Vec<u8>, id: u32, enum_depth: u32, depth: u32) -> Option<FnRecReach> {
+    for si in 0..stack.len() {
+        if stack[si].0 == id {
+            let guarded = enum_depth > stack[si].1
+            let reach = if guarded {
+                CHECK_REACH_YES
+            } else {
+                CheckReach { hit: false, capped: false, min_cycle: si }
+            }
+            return .Some(FnRecReach { reach: reach, height: 0u32, saw_cycle: !guarded })
+        }
+    }
+    let iu = id.to_u64()
+    if iu < frames.len() {
+        fn_rec_decode(frames[iu], depth)
+    } else {
+        .None
+    }
+}
+@inline
+priv fn fn_rec_frame_finish(mut frames: Vec<u8>, idx: u64, saved: u64, res: FnRecReach) -> FnRecReach {
+    let code = fn_rec_encode(res)
+    if code != 0u8 {
+        compiler.grow_to(mut frames, idx + 1, 0u8)
+        frames[idx] = code
+    }
+    if !res.reach.hit && !res.reach.capped && res.reach.min_cycle >= saved {
+        FnRecReach { reach: CHECK_REACH_NO, height: res.height, saw_cycle: res.saw_cycle }
+    } else {
+        res
+    }
+}
+/// Open a nominal/variant `ArgKey` into `(frame_id, sig_row)` without checking `env.sig_count()`.
+priv fn check_open_sig_key_in(def_hash: blood.Hash, types: blood.Types, env: blood.Sigs, mut m: TypeMemo, key: ArgKey) -> Option<(u32, u64)> {
+    let id = try { tm_open(def_hash, types, env, 0u32, mut m, key)? } catch { blood.Unsupported { .. } => return .None }
+    let iu = id.to_u64()
+    if iu >= m.keys.len() { return .None }
+    let TypeTable.Sig { row } = m.keys[iu].table else { return .None }
+    .Some((id, row.to_u64()))
+}
+priv fn check_open_sig_key(g: blood.cfg.Cfg, env: blood.Sigs, mut m: TypeMemo, key: ArgKey) -> Option<(u32, u64)> {
+    check_open_sig_key_in(g.header.hash, g.types, env, mut m, key)
+}
+/// Whether two CFG `ArgKey`s lower to the same BIR type (strict under-approximation: fails closed
+/// to `false` on missing rows, depth limit, or `Infer`).
+priv fn check_arg_key_eq(g: blood.cfg.Cfg, env: blood.Sigs, mut m: TypeMemo, a: ArgKey, b: ArgKey, depth: u32) -> bool {
+    if depth >= MAX_TYPE_DEPTH { return false }
+    let .Some(ka) = check_unwrap_key(g, env, mut m, a) else { return false }
+    let .Some(kb) = check_unwrap_key(g, env, mut m, b) else { return false }
+    if ka == kb { return true }
+    let na = try { tm_node(g.header.hash, g.types, env, 0u32, m, ka.home, ka.ty)? } catch { blood.Unsupported { .. } => return false }
+    let nb = try { tm_node(g.header.hash, g.types, env, 0u32, m, kb.home, kb.ty)? } catch { blood.Unsupported { .. } => return false }
+    match (na, nb) {
+        (blood.TyNode.Unit, blood.TyNode.Unit)
+            | (blood.TyNode.Bool, blood.TyNode.Bool)
+            | (blood.TyNode.Never, blood.TyNode.Never)
+            | (blood.TyNode.Str, blood.TyNode.Str) => true
+        (blood.TyNode.Int { signed: s1, bits: b1 }, blood.TyNode.Int { signed: s2, bits: b2 }) => s1 == s2 && b1 == b2
+        (blood.TyNode.Float { bits: b1 }, blood.TyNode.Float { bits: b2 }) => b1 == b2
+        (blood.TyNode.Param { index: i1 }, blood.TyNode.Param { index: i2 }) => ka.home == kb.home && i1 == i2
+        (blood.TyNode.View { elem: e1 }, blood.TyNode.View { elem: e2 })
+            | (blood.TyNode.Mut { elem: e1 }, blood.TyNode.Mut { elem: e2 })
+            | (blood.TyNode.Slice { elem: e1 }, blood.TyNode.Slice { elem: e2 })
+            | (blood.TyNode.Buf { elem: e1 }, blood.TyNode.Buf { elem: e2 }) =>
+            check_arg_key_eq(g, env, mut m, ArgKey { home: ka.home, ty: e1 }, ArgKey { home: kb.home, ty: e2 }, depth + 1u32)
+        (blood.TyNode.Array { len: l1, elem: e1 }, blood.TyNode.Array { len: l2, elem: e2 }) =>
+            l1 == l2 && check_arg_key_eq(g, env, mut m, ArgKey { home: ka.home, ty: e1 }, ArgKey { home: kb.home, ty: e2 }, depth + 1u32)
+        (blood.TyNode.Simd { lane: l1, width: w1 }, blood.TyNode.Simd { lane: l2, width: w2 }) =>
+            w1 == w2 && check_arg_key_eq(g, env, mut m, ArgKey { home: ka.home, ty: l1 }, ArgKey { home: kb.home, ty: l2 }, depth + 1u32)
+        (blood.TyNode.Tuple { items: xs }, blood.TyNode.Tuple { items: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !check_arg_key_eq(g, env, mut m, ArgKey { home: ka.home, ty: xs[i] }, ArgKey { home: kb.home, ty: ys[i] }, depth + 1u32) { return false }
+            }
+            true
+        }
+        (blood.TyNode.Named | blood.TyNode.Variant, blood.TyNode.Named | blood.TyNode.Variant) => {
+            let id1 = try { tm_open(g.header.hash, g.types, env, 0u32, mut m, ka)? } catch { blood.Unsupported { .. } => return false }
+            let id2 = try { tm_open(g.header.hash, g.types, env, 0u32, mut m, kb)? } catch { blood.Unsupported { .. } => return false }
+            if id1 == id2 { return true }
+            let k1 = id1.to_u64()
+            let k2 = id2.to_u64()
+            if k1 >= m.keys.len() || k2 >= m.keys.len() { return false }
+            if m.keys[k1].table != m.keys[k2].table { return false }
+            // `m.keys` is append-only, so rows `k1`/`k2` stay put across the recursive calls.
+            let n = m.keys[k1].args.len()
+            if n != m.keys[k2].args.len() { return false }
+            for i in 0..n {
+                let x1 = m.keys[k1].args[i]
+                let x2 = m.keys[k2].args[i]
+                if !check_arg_key_eq(g, env, mut m, x1, x2, depth + 1u32) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+/// Whether `key` reaches `Str`, `Buf`, or a guarded recursive `Enum` cycle by value (stopping at
+/// `View`, `Mut`, `Slice`, `Fn`, and `Closure`), matching `compiler.owns_buf` (`ownership.blood`).
+/// Fails closed to `true` at `MAX_TYPE_DEPTH`, on lookup errors, on unknown nominal kinds, and on
+/// closed shells (`env.shell(r)`). Keys the cycle stack and nominal memo by instantiated
+/// `tm_open` frame identity and structural `Tuple`/`Array` memo entries by packed resolved
+/// `(home, ty)` so `W<W<str>>` is explored without losing owning leaves and diamond DAGs stay
+/// linear.
+priv fn check_key_reaches_fn_or_rec_in(def_hash: blood.Hash, types: blood.Types, env: blood.Sigs, mut m: TypeMemo, key: ArgKey, mut stack: Vec<(u32, u32)>, mut done: FnRecMemo, enum_depth: u32, depth: u32) -> FnRecReach {
+    let cap_fail = FnRecReach { reach: check_reach_cap(true), height: 0u32, saw_cycle: false }
+    if depth >= MAX_TYPE_DEPTH { return cap_fail }
+    let .Some(k) = check_unwrap_key_in(def_hash, types, env, mut m, key) else { return cap_fail }
+    let node = try { tm_node(def_hash, types, env, 0u32, m, k.home, k.ty)? } catch { blood.Unsupported { .. } => return cap_fail }
+    match node {
+        .Str | .Buf => FnRecReach { reach: CHECK_REACH_YES, height: 0u32, saw_cycle: false }
+        blood.TyNode.Array { elem, .. } => {
+            if fn_rec_node_get(done.nodes, k, depth) is .Some(cached) { return cached }
+            let cr = check_key_reaches_fn_or_rec_in(def_hash, types, env, mut m, ArgKey { home: k.home, ty: elem }, mut stack, mut done, enum_depth, depth + 1u32)
+            fn_rec_node_finish(mut done.nodes, k, FnRecReach { reach: cr.reach, height: cr.height + 1u32, saw_cycle: cr.saw_cycle })
+        }
+        blood.TyNode.Tuple { items } => {
+            if items.len() == 0u64 { return FnRecReach { reach: CHECK_REACH_NO, height: 0u32, saw_cycle: false } }
+            if fn_rec_node_get(done.nodes, k, depth) is .Some(cached) { return cached }
+            let out = CHECK_REACH_NO
+            let max_h: u32 = 0u32
+            let saw_cycle = false
+            for it in items {
+                let cr = check_key_reaches_fn_or_rec_in(def_hash, types, env, mut m, ArgKey { home: k.home, ty: it }, mut stack, mut done, enum_depth, depth + 1u32)
+                if cr.saw_cycle { saw_cycle = true }
+                if check_reach_merge(mut out, cr.reach) { break }
+                if cr.height + 1u32 > max_h { max_h = cr.height + 1u32 }
+            }
+            fn_rec_node_finish(mut done.nodes, k, FnRecReach { reach: out, height: max_h, saw_cycle: saw_cycle })
+        }
+        blood.TyNode.Named | blood.TyNode.Variant => {
+            let .Some((id, r)) = check_open_sig_key_in(def_hash, types, env, mut m, k) else { return cap_fail }
+            if r >= env.sig_count() { return cap_fail }
+            if env.shell(r) is .Some { return FnRecReach { reach: CHECK_REACH_YES, height: 0u32, saw_cycle: false } }
+            if fn_rec_frame_enter(stack, done.frames, id, enum_depth, depth) is .Some(cached) { return cached }
+            let saved = stack.len()
+            stack.push((id, enum_depth))
+            let sig = env.sig_view(r)
+            let res = match sig.node {
+                blood.SigNode.Struct { fields, .. } => {
+                    let out = CHECK_REACH_NO
+                    let max_h: u32 = 0u32
+                    let saw_cycle = false
+                    for fd in fields {
+                        let cr = check_key_reaches_fn_or_rec_in(def_hash, types, env, mut m, ArgKey { home: id, ty: fd.ty }, mut stack, mut done, enum_depth, depth + 1u32)
+                        if cr.saw_cycle { saw_cycle = true }
+                        if check_reach_merge(mut out, cr.reach) { break }
+                        if cr.height + 1u32 > max_h { max_h = cr.height + 1u32 }
+                    }
+                    FnRecReach { reach: out, height: max_h, saw_cycle: saw_cycle }
+                }
+                blood.SigNode.Enum { variants, .. } => {
+                    let out = CHECK_REACH_NO
+                    let max_h: u32 = 0u32
+                    let saw_cycle = false
+                    for vi in 0..variants.len() {
+                        for fd in variants[vi].fields {
+                            let cr = check_key_reaches_fn_or_rec_in(def_hash, types, env, mut m, ArgKey { home: id, ty: fd.ty }, mut stack, mut done, enum_depth + 1u32, depth + 1u32)
+                            if cr.saw_cycle { saw_cycle = true }
+                            if check_reach_merge(mut out, cr.reach) { break }
+                            if cr.height + 1u32 > max_h { max_h = cr.height + 1u32 }
+                        }
+                        if out.hit { break }
+                    }
+                    FnRecReach { reach: out, height: max_h, saw_cycle: saw_cycle }
+                }
+                blood.SigNode.Refined { base } => {
+                    let cr = check_key_reaches_fn_or_rec_in(def_hash, types, env, mut m, ArgKey { home: id, ty: base }, mut stack, mut done, enum_depth, depth + 1u32)
+                    FnRecReach { reach: cr.reach, height: cr.height + 1u32, saw_cycle: cr.saw_cycle }
+                }
+                blood.SigNode.Service => FnRecReach { reach: CHECK_REACH_NO, height: 0u32, saw_cycle: false }
+                _ => FnRecReach { reach: CHECK_REACH_YES, height: 0u32, saw_cycle: false }
+            }
+            stack.truncate(saved)
+            fn_rec_frame_finish(mut done.frames, id.to_u64(), saved, res)
+        }
+        .Unit | .Never | .Bool | .Int | .Float | .Simd | .View | .Mut
+            | .Slice | .Fn | .Closure | .Param => FnRecReach { reach: CHECK_REACH_NO, height: 0u32, saw_cycle: false }
+        blood.TyNode.Infer => cap_fail
+    }
+}
+/// Whether `ty_id` in `types` reaches `Str`, `Buf`, or a guarded recursive `Enum` by value
+/// (stopping at `View`, `Mut`, `Slice`, `Fn`, `Closure`, and `Param`), with a zero-alloc fast
+/// path for direct `Fn` and reference/closure leaves. Leaves `stack` at its entry length.
+priv fn own_ty_reaches_fn_or_rec(def_hash: blood.Hash, types: blood.Types, env: blood.Sigs, mut m: TypeMemo, mut stack: Vec<(u32, u32)>, mut done: FnRecMemo, ty_id: blood.TyId) -> bool {
+    let ty = blood.Ordinal.index(ty_id)
+    if ty < types.nodes.len() {
+        match types.nodes[ty] {
+            .View | .Mut | .Slice | .Fn | .Closure => return false
+            _ => ()
+        }
+    }
+    let res = check_key_reaches_fn_or_rec_in(def_hash, types, env, mut m, ArgKey { home: 0u32, ty: ty_id }, mut stack, mut done, 0u32, 0u32)
+    res.reach.hit
+}
+/// CSR index of non-entry, non-`FrameAlias` `FrameLocal`/`LentHeap` temp loans grouped by root
+/// `TempId`, so cyclic refill checks touch only loans rooted at the written/staged temp.
+priv struct CheckTempLoansByRoot {
+    priv off: Vec<u32>
+    priv items: Vec<u32>
+}
+/// Per-body state shared across `check_temp_refills` and `check_call_temp_drops`. Left empty with
+/// zero heap allocations when a body has no temp-rooted `FrameLocal`/`LentHeap` loans.
+priv struct CheckTempCtx {
+    priv has_any: bool
+    priv kinds: Vec<u8>
+    priv by_root: CheckTempLoansByRoot
+    priv counted_ty: Vec<ReachMemo>
+    priv fn_rec_memo: Option<FnRecMemo>
+    priv borrows_memo: Vec<ReachMemo>
+    priv imut_memo: Vec<ReachMemo>
+    priv memo: Option<TypeMemo>
+    priv hp: Vec<u64>
+    priv hbuf: Vec<u64>
+    priv hw: u64
+}
+priv fn check_temp_ctx_empty(hw: u64) -> CheckTempCtx {
+    CheckTempCtx {
+        has_any: false,
+        kinds: [],
+        by_root: CheckTempLoansByRoot { off: [], items: [] },
+        counted_ty: [],
+        fn_rec_memo: .None,
+        borrows_memo: [],
+        imut_memo: [],
+        memo: .None,
+        hp: [],
+        hbuf: [],
+        hw,
+    }
+}
+/// Whether `ty` unwraps strictly to a `SigNode.Service` nominal (which `tm_fields` rejects with
+/// `Feature.Ownership` even though service capability handles are not counted heap buffers).
+priv fn check_is_service_ty(g: blood.cfg.Cfg, env: blood.Sigs, mut m: TypeMemo, ty: blood.TyId) -> bool {
+    let .Some(k) = check_unwrap_key(g, env, mut m, ArgKey { home: 0u32, ty }) else { return false }
+    let node = try { tm_node(g.header.hash, g.types, env, 0u32, m, k.home, k.ty)? } catch { blood.Unsupported { .. } => return false }
+    if !(node is blood.TyNode.Named) { return false }
+    let id = try { tm_open(g.header.hash, g.types, env, 0u32, mut m, k)? } catch { blood.Unsupported { .. } => return false }
+    let iu = id.to_u64()
+    if iu >= m.keys.len() { return false }
+    let TypeTable.Sig { row } = m.keys[iu].table else { return false }
+    let r = row.to_u64()
+    r < env.sig_count() && { let sig = env.sig_view(r); sig.node is blood.SigNode.Service }
+}
+priv fn check_temp_reaches_fn_or_rec(g: blood.cfg.Cfg, env: blood.Sigs, mut ctx: CheckTempCtx, ty_id: blood.TyId) -> bool {
+    let ty = blood.Ordinal.index(ty_id)
+    if ty < g.types.nodes.len() {
+        match g.types.nodes[ty] {
+            .View | .Mut | .Slice | .Fn | .Closure => return false
+            _ => ()
+        }
+    }
+    let m = std.mem.take(mut ctx.memo) ?? type_memo_new()
+    let done = std.mem.take(mut ctx.fn_rec_memo) ?? fn_rec_memo_new()
+    let stack: Vec<(u32, u32)> = []
+    let hit = own_ty_reaches_fn_or_rec(g.header.hash, g.types, env, mut m, mut stack, mut done, ty_id)
+    ctx.memo = .Some(move m)
+    ctx.fn_rec_memo = .Some(move done)
+    hit
+}
+/// Whether `temp` lowers to `TempStorage.Counted` (`compiler.owns_buf` in `lower_storage_bir`),
+/// cached per `TyId` in `ctx.counted_ty` (`ReachMemo`: unknown, no, yes). Fails closed to
+/// `true` on `kind_refused` (except `SigNode.Service`), `MAX_TYPE_DEPTH`, and closed shells.
+priv fn check_temp_counted_ctx(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mut ctx: CheckTempCtx, temp: blood.cfg.TempId) -> bool {
+    let ti = blood.Ordinal.index(temp)
+    if ti >= g.temps.rows.len() { return false }
+    let ty_id = g.temps.rows[ti]
+    let ty = blood.Ordinal.index(ty_id)
+    if ty >= d.type_own.len() { return true }
+    if ty < ctx.counted_ty.len() {
+        match ctx.counted_ty[ty] {
+            ReachMemo.No => return false
+            ReachMemo.Yes => return true
+            ReachMemo.Unknown => ()
+        }
+    }
+    let own = d.type_own[ty]
+    let ans = match own.kind_refused {
+        .None => {
+            if own.implicit_copy { false }
+            else if own.kind is .Owner || own.owns_str || own.owns_non_text { true }
+            else if own.kind is .MoveOnly {
+                check_temp_reaches_fn_or_rec(g, env, mut ctx, ty_id)
+            } else { false }
+        }
+        .Some(blood.Feature.Ownership) => {
+            let m = std.mem.take(mut ctx.memo) ?? type_memo_new()
+            let svc = check_is_service_ty(g, env, mut m, ty_id)
+            ctx.memo = .Some(move m)
+            !svc
+        }
+        .Some(_) => true
+    }
+    check_memo_put(mut ctx.counted_ty, ty, if ans { ReachMemo.Yes } else { ReachMemo.No })
+    ans
+}
+/// Convenience wrapper over `check_temp_counted_ctx` for unit tests.
+priv fn check_temp_counted(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, temp: blood.cfg.TempId) -> bool {
+    let ctx = check_temp_ctx_empty(0u64)
+    check_temp_counted_ctx(g, env, d, mut ctx, temp)
+}
+/// Bit flags packed into `check_temp_kinds` entries (`Vec<u8>` kept until `plan_tests.blood` unlocks).
+/// Callers inspect `& 1u8` and `& 2u8`; bit 2 (`4u8`) tracks `TempOwn.Static` provenance (matching `plan_registers`).
+priv const TEMP_KIND_DEFINED: u8 = 1u8
+priv const TEMP_KIND_BORROWED: u8 = 2u8
+priv const TEMP_KIND_STATIC: u8 = 4u8
+/// Whether `site`'s place is rooted at a temp defined in `g` (op, `Term.Fallible` catch, or block param).
+priv fn check_site_defined_temp(g: blood.cfg.Cfg, site: blood.cfg.UseId, kinds: Vec<u8>) -> Option<blood.cfg.TempId> {
+    let ui = blood.Ordinal.index(site)
+    if ui >= g.uses.rows.len() { return .None }
+    let pi = blood.Ordinal.index(g.uses.rows[ui].place)
+    if pi >= g.places.rows.len() { return .None }
+    match g.places.rows[pi].root {
+        blood.cfg.Root.Temp { temp } => {
+            let rti = blood.Ordinal.index(temp)
+            if rti < kinds.len() && (kinds[rti] & TEMP_KIND_DEFINED) != 0u8 { .Some(temp) } else { .None }
+        }
+        _ => .None
+    }
+}
+/// Whether `site`'s place is rooted at a temp defined in `g`.
+priv fn check_site_computed_temp(g: blood.cfg.Cfg, site: blood.cfg.UseId, kinds: Vec<u8>) -> bool {
+    check_site_defined_temp(g, site, kinds) is .Some
+}
+/// Whether `loans` contains any non-entry, non-`FrameAlias` `FrameLocal` or `LentHeap` loan rooted
+/// at a `Root.Temp`.
+priv fn check_has_temp_loans(loans: LoanTable) -> bool {
+    for meta in loans.metas {
+        if meta.role is LoanRole.FrameAlias || meta.starts is blood.cfg.Point.BlockEntry { continue }
+        match meta.source {
+            LoanSource.FrameLocal { root: blood.cfg.Root.Temp { .. } }
+                | LoanSource.LentHeap { root: blood.cfg.Root.Temp { .. } } => return true
+            _ => ()
+        }
+    }
+    false
+}
+/// Indexes all non-entry, non-`FrameAlias` `FrameLocal` and `LentHeap` loans rooted at `Root.Temp`
+/// into a CSR table keyed by `TempId`.
+priv fn check_index_temp_loans(loans: LoanTable, nt: u64) -> CheckTempLoansByRoot {
+    let counts = Vec.filled(nt, 0u32)
+    let total = 0u64
+    for li in 0..loans.metas.len() {
+        let meta = loans.metas[li]
+        if meta.role is LoanRole.FrameAlias || meta.starts is blood.cfg.Point.BlockEntry { continue }
+        let temp: blood.cfg.TempId = match meta.source {
+            LoanSource.FrameLocal { root: blood.cfg.Root.Temp { temp } }
+                | LoanSource.LentHeap { root: blood.cfg.Root.Temp { temp } } => temp
+            _ => continue
+        }
+        let ti = blood.Ordinal.index(temp)
+        if ti < nt { counts[ti] += 1u32; total += 1u64 }
+    }
+    let off = Vec.filled(nt + 1, 0u32)
+    let acc = 0u32
+    for ti in 0..nt {
+        off[ti] = acc
+        acc += counts[ti]
+    }
+    off[nt] = acc
+    let cursor = off.clone()
+    let items = Vec.filled(total, 0u32)
+    for li in 0..loans.metas.len() {
+        let meta = loans.metas[li]
+        if meta.role is LoanRole.FrameAlias || meta.starts is blood.cfg.Point.BlockEntry { continue }
+        let temp: blood.cfg.TempId = match meta.source {
+            LoanSource.FrameLocal { root: blood.cfg.Root.Temp { temp } }
+                | LoanSource.LentHeap { root: blood.cfg.Root.Temp { temp } } => temp
+            _ => continue
+        }
+        let ti = blood.Ordinal.index(temp)
+        if ti < nt {
+            let pos = cursor[ti].to_u64()
+            cursor[ti] += 1u32
+            items[pos] = li.to_u32()
+        }
+    }
+    CheckTempLoansByRoot { off, items }
+}
+/// Whether `ty` is `view str` (matching `blood.cfg.bir_is_view_str`).
+priv fn check_is_view_str(g: blood.cfg.Cfg, env: blood.Sigs, mut m: TypeMemo, ty: blood.TyId) -> bool {
+    let .Some(vk) = check_unwrap_key(g, env, mut m, ArgKey { home: 0u32, ty }) else { return false }
+    let vnode = try { tm_node(g.header.hash, g.types, env, 0u32, m, vk.home, vk.ty)? } catch { blood.Unsupported { .. } => return false }
+    let blood.TyNode.View { elem } = vnode else { return false }
+    let .Some(ek) = check_unwrap_key(g, env, mut m, ArgKey { home: vk.home, ty: elem }) else { return false }
+    let enode = try { tm_node(g.header.hash, g.types, env, 0u32, m, ek.home, ek.ty)? } catch { blood.Unsupported { .. } => return false }
+    enode is blood.TyNode.Str
+}
+/// Whether a `BufGet` op's `buf<elem>` element type matches its `dst` temp type
+/// (`plan_registers` requires `elem == dty` before marking the temp `TempOwn.Borrowed`).
+priv fn check_buf_get_elem_matches(g: blood.cfg.Cfg, env: blood.Sigs, mut m: TypeMemo, site: blood.cfg.UseId, dst: blood.cfg.TempId) -> bool {
+    let ui = blood.Ordinal.index(site)
+    let di = blood.Ordinal.index(dst)
+    if ui >= g.uses.rows.len() || di >= g.temps.rows.len() { return false }
+    let pi = blood.Ordinal.index(g.uses.rows[ui].place)
+    if pi >= g.places.rows.len() { return false }
+    let .Some(sk) = check_unwrap_key(g, env, mut m, ArgKey { home: 0u32, ty: g.places.rows[pi].ty }) else { return false }
+    let snode = try { tm_node(g.header.hash, g.types, env, 0u32, m, sk.home, sk.ty)? } catch { blood.Unsupported { .. } => return false }
+    let blood.TyNode.Buf { elem } = snode else { return false }
+    check_arg_key_eq(g, env, mut m, ArgKey { home: sk.home, ty: elem }, ArgKey { home: 0u32, ty: g.temps.rows[di] }, 0u32)
+}
+/// Return the in-bounds `oracle.summaries` index for op `oi`, or `.None` when absent or out of range.
+@inline
+priv fn check_oracle_summary_idx(oracle: CalleeOracle, oi: u64) -> Option<u64> {
+    let si = oracle_sig_idx(oracle, oi)
+    if si == std.u32.MAX { return .None }
+    let idx = si.to_u64()
+    if idx < oracle.summaries.len() { .Some(idx) } else { .None }
+}
+/// Whether argument `j` of op `oi` is transient in `oracle` (matching `plan.blood`'s
+/// `Facts.transient_args`, accounting for prepended local-closure captures).
+priv fn check_arg_transient(oracle: CalleeOracle, oi: u64, j: u64) -> bool {
+    let .Some(si) = check_oracle_summary_idx(oracle, oi) else { return false }
+    let cap_n: u32 = if oi < oracle.call_captures.len() { oracle.call_captures[oi].len().to_u32() } else { 0u32 }
+    oracle.summaries[si].transient.contains(j.to_u32() + cap_n)
+}
+/// Whether argument `j` of op `oi` is in `lent_only`, not `transient`, and does not escape
+/// (matching `plan.blood`'s `Facts.lent_args`).
+priv fn check_arg_lent_only(oracle: CalleeOracle, oi: u64, j: u64) -> bool {
+    let .Some(si) = check_oracle_summary_idx(oracle, oi) else { return false }
+    let cap_n: u32 = if oi < oracle.call_captures.len() { oracle.call_captures[oi].len().to_u32() } else { 0u32 }
+    let ai = j.to_u32() + cap_n
+    let sig = oracle.summaries[si]
+    if !sig.lent_only.contains(ai) || sig.transient.contains(ai) { return false }
+    for r in sig.escapes {
+        if r.sources.any(|s| s.input() is .Some(input) && input == ai) { return false }
+    }
+    true
+}
+/// Whether `local` holds a `LoanKind.View` loan in `loans` (matching `plan_local_loans_table`).
+priv fn check_local_has_view_loan(g: blood.cfg.Cfg, loans: LoanTable, local: blood.LocalId) -> bool {
+    let want = blood.cfg.Root.Local { local }
+    for meta in loans.metas {
+        if meta.kind is blood.LoanKind.View && meta.holder is .Some(h) {
+            let hi = blood.Ordinal.index(h)
+            if hi < g.places.rows.len() && g.places.rows[hi].root == want { return true }
+        }
+    }
+    false
+}
+/// Mirrors `plan_temp_only_viewed` (`plan/borrows/str_view.blood`) using `mode` and `oracle` so `StrSlice`
+/// inherits the non-dropping bit only when `plan_registers` actually keeps it borrowed/static.
+priv fn check_temp_only_viewed(g: blood.cfg.Cfg, env: blood.Sigs, mode: ModeResult, loans: LoanTable, oracle: CalleeOracle, temp: blood.cfg.TempId, view_return: bool, slice_mode: SliceViewMode, depth: u64) -> bool {
+    let allow_ret = view_return && !(slice_mode is SliceViewMode.BorrowedStr)
+    for blk in g.blocks.rows {
+        for ea in blk.edge_args {
+            if ea.args.contains(temp) { return false }
+        }
+        if blood.cfg.temp_term(blk.term) is .Some(value) && value == temp && !(allow_ret && blk.term is blood.cfg.Term.Return) { return false }
+    }
+    for oi in 0..g.ops.rows.len() {
+        if !plan_op_reads_temp(g, oi, temp) { continue }
+        let viewed = match g.ops.rows[oi] {
+            blood.cfg.Op.Call { dst, callee, args, conventions, .. } => {
+                let ok = for j in 0..args.len() {
+                    let reads: Vec<blood.cfg.TempId> = match args[j] {
+                        blood.cfg.Arg.Temp { temp: t } => [t]
+                        blood.cfg.Arg.Site { site } => {
+                            let ui = blood.Ordinal.index(site)
+                            if ui < g.uses.rows.len() { blood.cfg.temp_place_reads(g, g.uses.rows[ui].place) } else { [] }
+                        }
+                    }
+                    if !reads.contains(temp) { continue }
+                    if !(j < conventions.len() && conventions[j] is blood.Binder.View) { break false }
+                    if check_arg_transient(oracle, oi, j) { continue }
+                    if !(depth > 0u64 && !check_call_wraps_result(g, env, blood.Ordinal.of(oi), callee) && check_arg_lent_only(oracle, oi, j) && check_temp_only_viewed(g, env, mode, loans, oracle, dst, view_return, slice_mode, depth - 1u64)) { break false }
+                } else { true }
+                ok
+            }
+            blood.cfg.Op.Intrinsic { dst: dst2, row: blood.intrinsics.IntrinsicId.StrSlice, args, .. } => {
+                if args.len() == 3 && args[0] is blood.cfg.Arg.Temp { temp: t } && t == temp
+                    && !plan_arg_reads_temp(g, args[1], temp) && !plan_arg_reads_temp(g, args[2], temp) {
+                    !(slice_mode is SliceViewMode.BorrowedStr) || (depth > 0u64 && check_temp_only_viewed(g, env, mode, loans, oracle, dst2, false, slice_mode, depth - 1u64))
+                } else { false }
+            }
+            blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.StrLen, args, .. } => args.len() == 1
+            blood.cfg.Op.Pure { scalar: blood.cfg.Scalar.Binary { op }, .. } => plan_compares(op)
+            blood.cfg.Op.Intrinsic { dst: dst2, row: blood.intrinsics.IntrinsicId.Lend, args, .. } =>
+                args.len() == 1 && args[0] is blood.cfg.Arg.Temp { temp: t } && t == temp
+                    && (!(slice_mode is SliceViewMode.BorrowedStr) || (depth > 0u64 && check_temp_only_viewed(g, env, mode, loans, oracle, dst2, false, slice_mode, depth - 1u64)))
+            blood.cfg.Op.Intrinsic { row, args, .. } => {
+                let ok = for j in 0..args.len() {
+                    let reads: Vec<blood.cfg.TempId> = match args[j] {
+                        blood.cfg.Arg.Temp { temp: t } => [t]
+                        blood.cfg.Arg.Site { site } => {
+                            let ui = blood.Ordinal.index(site)
+                            if ui < g.uses.rows.len() { blood.cfg.temp_place_reads(g, g.uses.rows[ui].place) } else { [] }
+                        }
+                    }
+                    if !reads.contains(temp) { continue }
+                    if slice_mode is SliceViewMode.BorrowedStr && !(blood.intrinsics.binder_at(row, args.len(), j) is blood.Binder.View) { break false }
+                    if !check_arg_transient(oracle, oi, j) { break false }
+                } else { true }
+                ok
+            }
+            blood.cfg.Op.Fill { dst, src, .. } => depth > 0u64 && src == temp && check_local_only_viewed(g, env, mode, loans, oracle, dst, view_return, slice_mode, depth - 1u64)
+            blood.cfg.Op.Read { dst, site } => {
+                let ui = blood.Ordinal.index(site)
+                if ui >= g.uses.rows.len() { false } else {
+                    let u = g.uses.rows[ui]
+                    if u.how is blood.cfg.Use.Copy || u.how is blood.cfg.Use.Mut { false } else {
+                        let pi = blood.Ordinal.index(u.place)
+                        if pi >= g.places.rows.len() { false } else {
+                            let place = g.places.rows[pi]
+                            depth > 0u64 && place.root == (blood.cfg.Root.Temp { temp }) && place.steps.all(|s| s is blood.cfg.Step.Deref)
+                                && !(ui < mode.releases.len() && mode.releases[ui] is blood.Release.Copy)
+                                && check_temp_only_viewed(g, env, mode, loans, oracle, dst, view_return, slice_mode, depth - 1u64)
+                        }
+                    }
+                }
+            }
+            _ => false
+        }
+        if !viewed { return false }
+    }
+    true
+}
+/// Mirrors `plan_site_only_viewed` (`plan/borrows/str_view.blood`): a use site lent directly by a
+/// call or intrinsic that only views its operand.
+priv fn check_site_only_viewed(g: blood.cfg.Cfg, env: blood.Sigs, mode: ModeResult, loans: LoanTable, oracle: CalleeOracle, ci: u64, ui: u64, view_return: bool, slice_mode: SliceViewMode, depth: u64) -> bool {
+    if ci >= g.ops.rows.len() { return false }
+    match g.ops.rows[ci] {
+        blood.cfg.Op.Call { dst, callee, args, conventions, .. } => {
+            let matched = false
+            let ok = for j in 0..args.len() {
+                let blood.cfg.Arg.Site { site } = args[j] else { continue }
+                if blood.Ordinal.index(site) != ui { continue }
+                matched = true
+                if !(j < conventions.len() && conventions[j] is blood.Binder.View) { break false }
+                if check_arg_transient(oracle, ci, j) { continue }
+                if !(depth > 0u64 && !check_call_wraps_result(g, env, blood.Ordinal.of(ci), callee) && check_arg_lent_only(oracle, ci, j) && check_temp_only_viewed(g, env, mode, loans, oracle, dst, view_return, slice_mode, depth - 1u64)) { break false }
+            } else { true }
+            ok && matched
+        }
+        blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.StrSlice, .. } => false
+        blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.StrLen, args, .. } => args.len() == 1 && args[0] is blood.cfg.Arg.Site { site } && blood.Ordinal.index(site) == ui
+        blood.cfg.Op.Intrinsic { dst: dst2, row: blood.intrinsics.IntrinsicId.Lend, args, .. } =>
+            args.len() == 1 && args[0] is blood.cfg.Arg.Site { site } && blood.Ordinal.index(site) == ui
+                && (!(slice_mode is SliceViewMode.BorrowedStr) || (depth > 0u64 && check_temp_only_viewed(g, env, mode, loans, oracle, dst2, false, slice_mode, depth - 1u64)))
+        blood.cfg.Op.Intrinsic { row, args, .. } => {
+            let matched = false
+            let ok = for j in 0..args.len() {
+                let blood.cfg.Arg.Site { site } = args[j] else { continue }
+                if blood.Ordinal.index(site) != ui { continue }
+                matched = true
+                if !(blood.intrinsics.binder_at(row, args.len(), j) is blood.Binder.View) { break false }
+                if !check_arg_transient(oracle, ci, j) { break false }
+            } else { true }
+            ok && matched
+        }
+        blood.cfg.Op.Pure { scalar: blood.cfg.Scalar.Binary { op }, .. } => plan_compares(op)
+        _ => false
+    }
+}
+/// Mirrors `plan_local_only_viewed` (`plan/borrows/str_view.blood`).
+priv fn check_local_only_viewed(g: blood.cfg.Cfg, env: blood.Sigs, mode: ModeResult, loans: LoanTable, oracle: CalleeOracle, dst: blood.cfg.PlaceId, view_return: bool, slice_mode: SliceViewMode, depth: u64) -> bool {
+    let dpi = blood.Ordinal.index(dst)
+    if dpi >= g.places.rows.len() { return false }
+    let target = g.places.rows[dpi]
+    let blood.cfg.Root.Local { local } = target.root else { return false }
+    if target.steps.len() != 0 || blood.Ordinal.index(local).to_u32() < g.header.param_count { return false }
+    let fills = 0u64
+    for op in g.ops.rows {
+        match op {
+            blood.cfg.Op.Fill { dst: other, .. } => {
+                let opi = blood.Ordinal.index(other)
+                if opi < g.places.rows.len() && g.places.rows[opi].root == target.root { fills += 1u64 }
+            }
+            blood.cfg.Op.Bind { local: other, .. } => if other == local { return false }
+            _ => ()
+        }
+    }
+    if fills != 1u64 { return false }
+    let lends = check_local_has_view_loan(g, loans, local)
+    for ui in 0..g.uses.rows.len() {
+        let u = g.uses.rows[ui]
+        let upi = blood.Ordinal.index(u.place)
+        if upi >= g.places.rows.len() || g.places.rows[upi].root != target.root { continue }
+        if u.how is blood.cfg.Use.Mut || u.how is blood.cfg.Use.Copy { return false }
+        if g.places.rows[upi].steps.len() != 0 { return false }
+        let takes = u.how is blood.cfg.Use.Move || (ui < mode.releases.len() && mode.releases[ui] is blood.Release.Take)
+        if takes && !lends { return false }
+        if ui < mode.releases.len() && mode.releases[ui] is blood.Release.Copy { return false }
+        let Option.Some(uoi) = checked_op_index(g, u.op) else { return false }
+        let has_consumer = ui < mode.rpo.use_consumer.len()
+        let consumer_differs = has_consumer && mode.rpo.use_consumer[ui] != u.op
+        if g.ops.rows[uoi] is blood.cfg.Op.Read { dst: read } {
+            if !check_temp_only_viewed(g, env, mode, loans, oracle, read, view_return, slice_mode, depth) { return false }
+            if slice_mode is SliceViewMode.BorrowedStr || consumer_differs {
+                if !has_consumer { return false }
+                if consumer_differs {
+                    let Option.Some(ci) = checked_op_index(g, mode.rpo.use_consumer[ui]) else { return false }
+                    if !check_site_only_viewed(g, env, mode, loans, oracle, ci, ui, view_return, slice_mode, depth) { return false }
+                }
+            }
+        } else {
+            if !has_consumer || consumer_differs { return false }
+            if !check_site_only_viewed(g, env, mode, loans, oracle, uoi, ui, view_return, slice_mode, depth) { return false }
+        }
+    }
+    true
+}
+/// Per temp, bit 0 marks whether `g` defines it (CFG op, `Term.Fallible` `Catch.error`, or block
+/// param — matching `cfg_defined_temps` after `lower_fallible`) and bit 1 marks whether
+/// `plan_registers` keeps its register `TempOwn.Borrowed` (no acquire/`DropSlot`) or
+/// `TempOwn.Static` (still emits `Acquire` + `DropSlot`, safe because `StrConst` rodata has
+/// `cap == 0`). Seeded strictly from `Scalar.Text` (not all `mode.const_temps`) and propagated
+/// across `Op.Read`, `BufGet`, and `StrSlice` in a single forward pass matching `plan_registers`.
+/// Bit 1 under-approximates `plan_registers` strictly: a bit set where the planner keeps an owned
+/// register would skip that register's drop checks, so a computed-temp read sets it only where
+/// `check_staged_view_read` proves the planner borrows it.
+priv fn check_temp_kinds(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mode: ModeResult, loans: LoanTable, oracle: CalleeOracle, mut m: TypeMemo) -> Vec<u8> {
+    let nt = g.temps.rows.len()
+    let kinds = Vec.filled(nt, 0u8)
+    let no = if g.ops.rows.len() < d.op_def_temp.len() { g.ops.rows.len() } else { d.op_def_temp.len() }
+    for oi in 0..no {
+        let dt = d.op_def_temp[oi]
+        if dt != std.u32.MAX {
+            let ti = dt.to_u64()
+            if ti < nt { kinds[ti] = kinds[ti] | TEMP_KIND_DEFINED }
+        }
+    }
+    for blk in g.blocks.rows {
+        for bp in blk.params {
+            let ti = blood.Ordinal.index(bp.temp)
+            if ti < nt { kinds[ti] = kinds[ti] | TEMP_KIND_DEFINED }
+        }
+        if blk.term is blood.cfg.Term.Fallible { failures, .. } {
+            for c in failures {
+                let ti = blood.Ordinal.index(c.error)
+                if ti < nt { kinds[ti] = kinds[ti] | TEMP_KIND_DEFINED }
+            }
+        }
+    }
+    let view_return = g.header.fails.len() == 0 && g.header.adapter is .None && !g.is_forwarding_helper() && check_is_view_str(g, env, mut m, g.header.ret)
+    let ret_temps = plan_returned_temps(g)
+    let nl = g.locals.rows.len()
+    let taken_local = Vec.filled(nl, false)
+    for ui in 0..g.uses.rows.len() {
+        if ui < mode.releases.len() && mode.releases[ui] is blood.Release.Take {
+            let pi = blood.Ordinal.index(g.uses.rows[ui].place)
+            if pi < g.places.rows.len() && g.places.rows[pi].root is blood.cfg.Root.Local { local } {
+                let li = blood.Ordinal.index(local)
+                if li < nl { taken_local[li] = true }
+            }
+        }
+    }
+    let lendable = mode_lending_locals(g, mode)
+    let buf_wins = buf_window_shapes(g)
+    let win_gets = Vec.filled(g.ops.rows.len(), false)
+    for bw in buf_wins {
+        let gi = blood.Ordinal.index(bw.get)
+        if gi < win_gets.len() { win_gets[gi] = true }
+    }
+    let stored_owned = Vec.filled(nt, false)
+    let defs: Vec<Option<blood.cfg.OpId>> = []
+    for oi in 0..g.ops.rows.len() {
+        let blood.cfg.Op.Fill { dst, src } = g.ops.rows[oi] else { continue }
+        let si = blood.Ordinal.index(src)
+        let dpi = blood.Ordinal.index(dst)
+        if si >= nt || dpi >= g.places.rows.len() { continue }
+        let pl = g.places.rows[dpi]
+        let into_owned = match pl.root {
+            blood.cfg.Root.Local { local } => {
+                let li = blood.Ordinal.index(local)
+                (li < nl && taken_local[li]) || !(li < lendable.len() && lendable[li])
+            }
+            _ => true
+        }
+        if pl.steps.len() != 0 || into_owned { stored_owned[si] = true }
+    }
+    for i in 0..g.ops.rows.len() {
+        match g.ops.rows[i] {
+            blood.cfg.Op.Pure { dst, scalar: blood.cfg.Scalar.Text, .. } => {
+                let di = blood.Ordinal.index(dst)
+                if di < nt { kinds[di] = kinds[di] | TEMP_KIND_BORROWED | TEMP_KIND_STATIC }
+            }
+            blood.cfg.Op.Read { dst, site } => {
+                let di = blood.Ordinal.index(dst)
+                let ui = blood.Ordinal.index(site)
+                if di < nt && ui < mode.releases.len() && ui < g.uses.rows.len()
+                    && mode.releases[ui] == blood.Release.Read
+                    && g.uses.rows[ui].how != blood.cfg.Use.Copy
+                    && !(!view_return && di < ret_temps.len() && ret_temps[di]) {
+                    let borrows = if !check_site_computed_temp(g, site, kinds) { true } else {
+                        if defs.len() == 0 { defs = own_temp_defs(g, TempDefMode.Unique) }
+                        check_staged_view_read(g, env, mut m, kinds, defs, dst, site)
+                    }
+                    if borrows { kinds[di] = kinds[di] | TEMP_KIND_BORROWED }
+                }
+            }
+            blood.cfg.Op.Intrinsic { dst, row: blood.intrinsics.IntrinsicId.StrSlice, args, .. } => {
+                let di = blood.Ordinal.index(dst)
+                if di < nt && args.len() == 3 && args[0] is blood.cfg.Arg.Temp { temp: src } {
+                    let sti = blood.Ordinal.index(src)
+                    if sti < nt && (kinds[sti] & TEMP_KIND_BORROWED) != 0u8 {
+                        let src_static = (kinds[sti] & TEMP_KIND_STATIC) != 0u8
+                        let src_is_view = check_is_view_str(g, env, mut m, g.temps.rows[sti])
+                        let dst_is_view = check_is_view_str(g, env, mut m, g.temps.rows[di])
+                        if !(src_static && src_is_view && !dst_is_view) {
+                            let smode = if src_static || dst_is_view { SliceViewMode.Static } else { SliceViewMode.BorrowedStr }
+                            let allow_ret = smode is SliceViewMode.Static && view_return
+                            if check_temp_only_viewed(g, env, mode, loans, oracle, dst, allow_ret, smode, 2u64) {
+                                kinds[di] = kinds[di] | TEMP_KIND_BORROWED
+                                if src_static { kinds[di] = kinds[di] | TEMP_KIND_STATIC }
+                            }
+                        }
+                    }
+                }
+            }
+            blood.cfg.Op.Intrinsic { dst, row: blood.intrinsics.IntrinsicId.BufGet, args, .. } => {
+                let di = blood.Ordinal.index(dst)
+                if di < nt && args.len() == 2
+                    && !(di < ret_temps.len() && ret_temps[di])
+                    && !stored_owned[di]
+                    && !win_gets[i]
+                    && domains_buf_holder(d, blood.Ordinal.of(i)) is .None
+                    && args[0] is blood.cfg.Arg.Site { site } && args[1] is blood.cfg.Arg.Temp {
+                    let ui = blood.Ordinal.index(site)
+                    if ui < mode.releases.len() && ui < g.uses.rows.len()
+                        && mode.releases[ui] == blood.Release.Read
+                        && g.uses.rows[ui].how != blood.cfg.Use.Copy
+                        && !check_site_computed_temp(g, site, kinds)
+                        && check_buf_get_elem_matches(g, env, mut m, site, dst) {
+                        kinds[di] = kinds[di] | TEMP_KIND_BORROWED
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    kinds
+}
+/// Whether `Read` of `site` into `dst` reads through the `Deref` of a computed thin shared view
+/// that `plan_registers` keeps borrowed (`plan_staged_shared_view_deref`), as a strict
+/// under-approximation of it: `site` reads `(*t)` or `(*t).f` where `t` views a struct, `t` is
+/// the result of one direct call whose every argument the planner admits too
+/// (`check_view_def_loans_safe`), and no unstaged projection hands a field out of `dst`
+/// (`plan_extracting_temps`).
+priv fn check_staged_view_read(g: blood.cfg.Cfg, env: blood.Sigs, mut m: TypeMemo, kinds: Vec<u8>, defs: Vec<Option<blood.cfg.OpId>>, dst: blood.cfg.TempId, site: blood.cfg.UseId) -> bool {
+    let .Some(temp) = check_site_defined_temp(g, site, kinds) else { return false }
+    let place = g.place_view(g.use_site(site).place)
+    let n = place.steps.len()
+    if n == 0 || n > 2 || !(place.steps[0] is blood.cfg.Step.Deref) { return false }
+    let .Some(vk) = check_unwrap_key(g, env, mut m, ArgKey { home: 0u32, ty: g.temp_ty(temp) }) else { return false }
+    let vnode = try { tm_node(g.header.hash, g.types, env, 0u32, m, vk.home, vk.ty)? } catch { blood.Unsupported { .. } => return false }
+    let blood.TyNode.View { elem } = vnode else { return false }
+    let .Some(ek) = check_unwrap_key(g, env, mut m, ArgKey { home: vk.home, ty: elem }) else { return false }
+    let enode = try { tm_node(g.header.hash, g.types, env, 0u32, m, ek.home, ek.ty)? } catch { blood.Unsupported { .. } => return false }
+    if !(enode is blood.TyNode.Named) { return false }
+    let id = try { tm_open(g.header.hash, g.types, env, 0u32, mut m, ek)? } catch { blood.Unsupported { .. } => return false }
+    let iu = id.to_u64()
+    if iu >= m.keys.len() { return false }
+    let TypeTable.Sig { row } = m.keys[iu].table else { return false }
+    let r = row.to_u64()
+    if r >= env.sig_count() || env.shell(r) is .Some { return false }
+    let sig = env.sig_view(r)
+    let width = match sig.node { blood.SigNode.Struct { fields, .. } => fields.len(), _ => return false }
+    if n == 2 && !(place.steps[1] is blood.cfg.Step.Field { index } && index.to_u64() < width) { return false }
+    !check_projects_temp(g, dst) && check_view_def_loans_safe(g, defs, temp)
+}
+/// Whether some `Read` or `Bind` projects a field out of `temp` with no `Deref` or `Element`
+/// (an unstaged `ExtractField`, `plan_extracting_temps`), counted or not.
+priv fn check_projects_temp(g: blood.cfg.Cfg, temp: blood.cfg.TempId) -> bool {
+    let root = blood.cfg.Root.Temp { temp }
+    for op in g.ops.rows {
+        let site = match op {
+            blood.cfg.Op.Read { site } | blood.cfg.Op.Bind { site } => site
+            _ => continue
+        }
+        let place = g.place_view(g.use_site(site).place)
+        if place.root == root && place.steps.len() > 0 && !place.steps.any(|s| s is blood.cfg.Step.Deref || s is blood.cfg.Step.Element) { return true }
+    }
+    false
+}
+/// `plan_view_def_loans_safe` narrowed to what the checker knows: `temp` is defined once, by a
+/// direct call that is neither a service op (a foreign one is an extern call) nor the call
+/// ending a `Term.Fallible` block (lowering reads that one's result out of its payload,
+/// `lower_payload`, so the planner never sees it defined by a call), with no evidence, and every
+/// argument is a plain number passed other than `mut` or a place `check_site_lends_seen` admits.
+priv fn check_view_def_loans_safe(g: blood.cfg.Cfg, defs: Vec<Option<blood.cfg.OpId>>, temp: blood.cfg.TempId) -> bool {
+    let ti = blood.Ordinal.index(temp)
+    if ti >= defs.len() { return false }
+    let def_oi = defs[ti] ?? return false
+    let blood.cfg.Op.Call { callee, args, evidence, conventions } = g.op_view(def_oi) else { return false }
+    if callee is blood.Callee.Local || callee is blood.Callee.Op || evidence.len() > 0 || conventions.len() != args.len() { return false }
+    if check_ends_fallible(g, def_oi) { return false }
+    for j in 0..args.len() {
+        let ok = match args[j] {
+            blood.cfg.Arg.Temp { temp: arg } => !(conventions[j] is blood.Binder.Mut) && check_plain_number(g, g.temp_ty(arg))
+            blood.cfg.Arg.Site { site } => check_site_lends_seen(g, conventions[j], site)
+        }
+        if !ok { return false }
+    }
+    true
+}
+/// Whether `oi` is the call ending a block that ends in `Term.Fallible` (always that block's last op).
+priv fn check_ends_fallible(g: blood.cfg.Cfg, oi: blood.cfg.OpId) -> bool {
+    for blk in g.blocks.rows {
+        if blk.term is blood.cfg.Term.Fallible && blk.ops.len() > 0 && blk.ops[blk.ops.len() - 1] == oi { return true }
+    }
+    false
+}
+/// Whether `lower_failures_with_owner` wraps a call's `dst` in `ResultOf` / `CallbackResult`.
+priv fn check_call_wraps_result(g: blood.cfg.Cfg, env: blood.Sigs, oi: blood.cfg.OpId, callee: blood.Callee) -> bool {
+    check_ends_fallible(g, oi) || g.callee_forwards(env, callee)
+}
+/// Whether `ty` is a plain integer, float or unit, which lowers to a BIR `Scalar` or `Unit`
+/// (`plan_loan_free_bits`). Never a `bool`: the verifier tracks a `bool` register.
+priv fn check_plain_number(g: blood.cfg.Cfg, ty: blood.TyId) -> bool {
+    let .Some(node) = g.type_node(ty) else { return false }
+    node is blood.TyNode.Int || node is blood.TyNode.Float || node is blood.TyNode.Unit
+}
+/// `plan_site_lends_seen` narrowed to what the checker knows: a plain number passed other than
+/// `mut`, or a local passed as a shared `view` that is a `view` parameter nothing writes (a
+/// borrowed parameter is never dropped).
+priv fn check_site_lends_seen(g: blood.cfg.Cfg, binder: blood.Binder, site: blood.cfg.UseId) -> bool {
+    let u = g.use_site(site)
+    let place = g.place_view(u.place)
+    if check_plain_number(g, place.ty) { return !(binder is blood.Binder.Mut) }
+    if !(binder is blood.Binder.View) || u.how is blood.cfg.Use.Mut || u.how is blood.cfg.Use.Move { return false }
+    let blood.cfg.Root.Local { local } = place.root else { return false }
+    let li = blood.Ordinal.index(local)
+    li < g.header.param_count.to_u64() && li < g.locals.rows.len() && g.locals.rows[li].binder is blood.Binder.View && plan_root_unwritten(g, place.root)
+}
+/// Builds `CheckTempCtx` for `g`, returning an empty non-allocating context when `loans` contains
+/// no temp-rooted `FrameLocal`/`LentHeap` loans.
+priv fn check_temp_ctx_build(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mode: ModeResult, loans: LoanTable, live: LiveResult, oracle: CalleeOracle) -> CheckTempCtx {
+    let hw = live.holder_stride.to_u64()
+    if !check_has_temp_loans(loans) { return check_temp_ctx_empty(hw) }
+    let m = type_memo_new()
+    let kinds = check_temp_kinds(g, env, d, mode, loans, oracle, mut m)
+    let by_root = check_index_temp_loans(loans, g.temps.rows.len())
+    CheckTempCtx {
+        has_any: by_root.items.len() > 0,
+        kinds,
+        by_root,
+        counted_ty: [],
+        fn_rec_memo: .None,
+        borrows_memo: [],
+        imut_memo: [],
+        memo: .Some(move m),
+        hp: [],
+        hbuf: [],
+        hw,
+    }
+}

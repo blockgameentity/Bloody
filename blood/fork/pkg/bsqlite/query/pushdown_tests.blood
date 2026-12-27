@@ -1,0 +1,1052 @@
+namespace bsqlite
+
+priv fn query_first_col_texts(mut db: Database, sql: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let rows = db.query(sql)?
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        let .Some(cell) = rows.cell(i, 0) else { fail .Corrupt }
+        match cell {
+            .Text(b) => out.push(std.text.from_utf8_lossy(b.view_of())),
+            .Int(n) => out.push("$n"),
+            .Real(f) => out.push("$f"),
+            .Null => out.push("NULL"),
+            .Blob(_) => out.push("BLOB"),
+        }
+    }
+    out
+}
+
+priv fn run_with_spare_budget(mut db: Database, sql: str, spare: u64) -> Relation needs { std.sys.Fs } fails { Error } {
+    let .Some(cat) = db.session.catalog else { fail .Corrupt }
+    let q = parse_bound(sql, [])?
+    let env = Scope {
+        tables: [],
+        retained: MAX_RETAINED - spare,
+        statements: 0,
+        params: [],
+        hash_key: cat.schema.hash_key,
+    }
+    let rel = relation()
+    let sink = Output.memory()
+    let _ = run_query(mut db.session.pager, mut q, cat.schema, mut env, Run { destination: .Typed, depth: 0 }, mut rel, mut sink)?
+    rel
+}
+
+priv fn wrap_replace_20(expr: str) -> str {
+    let open = "replace(".repeat(20)
+    let close = ", 'z', 'z')".repeat(20)
+    "${open}${expr}${close}"
+}
+
+priv fn count_pushed_eqs(items: [PushItem]) -> u64 {
+    let n: u64 = 0
+    for item in items {
+        if item is .Eq(_) { n += 1 }
+    }
+    n
+}
+
+test "equality pushdown avoids materializing views and UNION ALL arms under a tight memory budget" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/pd.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("
+            CREATE TABLE a(id TEXT PRIMARY KEY, body TEXT);
+            CREATE TABLE b(id TEXT PRIMARY KEY, body TEXT);
+            CREATE TABLE doc(id TEXT PRIMARY KEY, tag TEXT);
+            CREATE VIEW va AS SELECT id AS source_id, body FROM a;
+            CREATE VIEW vstar(sid, payload) AS SELECT * FROM a;
+            CREATE VIEW vu AS
+                SELECT id AS source_id, body FROM a
+                UNION ALL
+                SELECT id AS source_id, body FROM b;
+            CREATE VIEW vnest AS SELECT source_id, body FROM vu;
+            BEGIN;
+        ")?
+        let pad = "x".repeat(400)
+        for i in 0..80 {
+            let _ = db.exec_params("INSERT INTO a VALUES (?, ?)", [.Text(own_bytes("a-$i")), .Text(own_bytes(pad))])?
+            let _ = db.exec_params("INSERT INTO b VALUES (?, ?)", [.Text(own_bytes("b-$i")), .Text(own_bytes(pad))])?
+        }
+        let _ = db.exec("INSERT INTO doc VALUES ('a-42', 'ok'), ('b-17', 'ok'); COMMIT;")?
+
+        // Without a pushed equality, 160 * 400 B (~64 KiB) exceeds the 4 KiB spare budget.
+        assert (try run_with_spare_budget(mut db, "SELECT source_id FROM vu", 4096)) is .Err(.ResourceLimit)
+
+        // Single-table view, renamed SELECT *, UNION ALL, nested view, derived table, and join all fit.
+        assert run_with_spare_budget(mut db, "SELECT source_id FROM va WHERE source_id = 'a-42'", 4096)?.rows.len() == 1
+        assert run_with_spare_budget(mut db, "SELECT sid FROM vstar WHERE 'a-42' = sid", 4096)?.rows.len() == 1
+        assert run_with_spare_budget(mut db, "SELECT source_id FROM vu WHERE source_id = 'b-17'", 4096)?.rows.len() == 1
+        assert run_with_spare_budget(mut db, "SELECT source_id FROM vnest WHERE source_id = 'a-42'", 4096)?.rows.len() == 1
+        assert run_with_spare_budget(mut db, "SELECT s.source_id FROM (SELECT id AS source_id, body FROM a UNION ALL SELECT id, body FROM b) AS s WHERE s.source_id = 'b-17'", 4096)?.rows.len() == 1
+        assert run_with_spare_budget(mut db, "SELECT s.source_id FROM vu AS s, doc AS d WHERE s.source_id = 'a-42' AND d.id = 'a-42'", 4096)?.rows.len() == 1
+        assert run_with_spare_budget(mut db, "SELECT s.source_id FROM vu AS s JOIN doc AS d ON s.source_id = d.id AND s.source_id = 'b-17'", 4096)?.rows.len() == 1
+        assert run_with_spare_budget(mut db, "SELECT source_id FROM vu WHERE source_id = NULL", 4096)?.rows.len() == 0
+
+        // Bound parameter via prepared query and index-seek page-request check.
+        let before = db.session.pager.requests
+        let hit = db.query_params("SELECT source_id FROM vu WHERE source_id = ?", [.Text(own_bytes("b-17"))])?
+        let used = db.session.pager.requests - before
+        assert hit.len() == 1
+        assert used < 20
+    }
+}
+
+test "equality pushdown reaches 2-level UNION ALL past coalesce guard, same-name aliases, and OLD/NEW triggers" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/two.db", "/")?
+        defer Database.close(move db)
+        let r1 = wrap_replace_20("c1")
+        let r2 = wrap_replace_20("c2")
+        let r3 = wrap_replace_20("c3")
+        let r4 = wrap_replace_20("c4")
+        let _ = db.exec("
+            CREATE TABLE t1(id TEXT PRIMARY KEY, c1 TEXT, flag INT, slug TEXT UNIQUE);
+            CREATE INDEX t1_flag ON t1(id) WHERE flag = 1;
+            CREATE TABLE t2(id TEXT PRIMARY KEY, parent_id TEXT, kind TEXT, data TEXT);
+            CREATE INDEX t2_kind ON t2(kind);
+            CREATE TABLE t3(owner_id TEXT, ord INT, kind TEXT, data TEXT, PRIMARY KEY(owner_id, ord));
+            CREATE TABLE doc(id INTEGER PRIMARY KEY, source_id TEXT NOT NULL UNIQUE, parent_id TEXT NOT NULL);
+            CREATE TABLE sink(doc_id INT, sid TEXT, c1 TEXT, c2 TEXT, c3 TEXT, c4 TEXT);
+            CREATE VIEW v_two AS
+            SELECT source_id, parent_id, ${r1} AS c1, ${r2} AS c2, ${r3} AS c3, ${r4} AS c4
+            FROM (
+                SELECT id AS source_id, id AS parent_id,
+                       substr(c1, 1, 65536) AS c1, NULL AS c2, NULL AS c3, NULL AS c4
+                FROM t1
+                WHERE trim(coalesce(c1, '')) <> ''
+                UNION ALL
+                SELECT m.id, m.parent_id, NULL,
+                       CASE WHEN m.kind = 'c' AND json_extract(m.data, '$.status') = 'done'
+                            THEN nullif(substr(json_extract(m.data, '$.s'), 1, 65536), '') END,
+                       CASE WHEN m.kind = 'u'
+                            THEN nullif(substr(json_extract(m.data, '$.t'), 1, 65536), '') END,
+                       CASE WHEN m.kind = 'a' AND json_extract(m.data, '$.done') IS NOT NULL
+                            THEN substr((
+                                SELECT group_concat(t, char(10) || char(10)) FROM (
+                                    SELECT 0 AS o, p.ord AS k, substr(json_extract(p.data, '$.t'), 1, 65536) AS t
+                                    FROM t3 AS p WHERE p.owner_id = m.id AND p.kind = 'text' AND json_valid(p.data)
+                                    UNION ALL
+                                    SELECT 1, c.key, substr(json_extract(m.data, c.fullkey || '.t'), 1, 65536)
+                                    FROM json_each(m.data, '$.content') AS c
+                                    WHERE json_extract(m.data, c.fullkey || '.type') = 'text'
+                                    ORDER BY 1, 2
+                                ) WHERE trim(t) <> ''
+                            ), 1, 65536) END
+                FROM t2 AS m
+                WHERE m.kind IN ('u', 'a', 'c') AND json_valid(m.data) AND json_type(m.data) = 'object'
+            )
+            WHERE coalesce(c1, c2, c3, c4) IS NOT NULL;
+            CREATE TRIGGER tr_t2_ins AFTER INSERT ON t2 BEGIN
+                INSERT INTO sink
+                SELECT d.id, s.source_id, s.c1, s.c2, s.c3, s.c4
+                FROM v_two AS s, doc AS d
+                WHERE s.source_id = NEW.id AND d.source_id = NEW.id;
+            END;
+            CREATE TRIGGER tr_t3_del AFTER DELETE ON t3 BEGIN
+                INSERT INTO sink
+                SELECT d.id, s.source_id, s.c1, s.c2, s.c3, s.c4
+                FROM v_two AS s, doc AS d
+                WHERE s.source_id = OLD.owner_id AND d.source_id = OLD.owner_id;
+            END;
+            BEGIN;
+        ")?
+        let pad = "p".repeat(1000)
+        for i in 0..200 {
+            let _ = db.exec_params("INSERT INTO t1 VALUES (?, ?, 1, ?)", [.Text(own_bytes("s-$i")), .Text(own_bytes(pad)), .Text(own_bytes("sl-$i"))])?
+            let j = "{\"t\":\"${pad}\"}"
+            let _ = db.exec_params("INSERT INTO t2 VALUES (?, 's-0', 'u', ?)", [.Text(own_bytes("m-$i")), .Text(own_bytes(j))])?
+            let _ = db.exec_params("INSERT INTO t3 VALUES (?, 0, 'text', ?)", [.Text(own_bytes("m-$i")), .Text(own_bytes(j))])?
+        }
+        let _ = db.exec("
+            INSERT INTO t2 VALUES ('m-a', 's-1', 'a', '{\"done\":1,\"content\":[{\"type\":\"text\",\"t\":\"inline\"}]}');
+            INSERT INTO t3 VALUES ('m-a', 0, 'text', '{\"t\":\"first\"}'), ('m-a', 1, 'text', '{\"t\":\"second\"}');
+            INSERT INTO doc VALUES (1, 's-42', 's-42'), (2, 'm-a', 's-1'), (3, 'm-new', 's-1');
+            COMMIT;
+        ")?
+
+        // Full materialization exceeds 8 KiB; point lookups on both arms fit and seek.
+        assert (try run_with_spare_budget(mut db, "SELECT source_id FROM v_two", 8192)) is .Err(.ResourceLimit)
+        assert run_with_spare_budget(mut db, "SELECT source_id FROM v_two WHERE source_id = 's-42'", 8192)?.rows.len() == 1
+        assert run_with_spare_budget(mut db, "SELECT source_id FROM v_two WHERE source_id = 'm-a'", 8192)?.rows.len() == 1
+        assert run_with_spare_budget(mut db, "SELECT source_id FROM v_two WHERE source_id = 'missing'", 8192)?.rows.len() == 0
+
+        let b_full = db.session.pager.requests
+        let _ = db.query("SELECT count(*) FROM v_two")?
+        let full_reqs = db.session.pager.requests - b_full
+
+        assert full_reqs > 100
+
+        let b_sel = db.session.pager.requests
+        let _ = db.query("SELECT c4 FROM v_two WHERE source_id = 'm-a'")?
+        assert db.session.pager.requests - b_sel < 25
+
+        let b_ins = db.session.pager.requests
+        let _ = db.exec("INSERT INTO t2 VALUES ('m-new', 's-1', 'c', '{\"status\":\"done\",\"s\":\"summary\"}')")?
+        let ins_reqs = db.session.pager.requests - b_ins
+        assert ins_reqs * 2 < full_reqs
+
+        let b_del = db.session.pager.requests
+        let _ = db.exec("DELETE FROM t3 WHERE owner_id = 'm-a' AND ord = 1")?
+        let del_reqs = db.session.pager.requests - b_del
+        assert del_reqs * 2 < full_reqs
+
+        assert query_first_col_texts(mut db, "SELECT c2 FROM sink WHERE sid = 'm-new'")? == ["summary"]
+        assert query_first_col_texts(mut db, "SELECT c4 FROM sink WHERE sid = 'm-a'")? == ["first\n\ninline"]
+    }
+}
+
+test "equality pushdown skips poison rows in filtered-out view rows and matches SQLite error order" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/trig.db", "/")?
+        defer Database.close(move db)
+        let rbody = wrap_replace_20("title")
+        let _ = db.exec("
+            CREATE TABLE item(id TEXT PRIMARY KEY, title TEXT);
+            CREATE TABLE note(id TEXT PRIMARY KEY, item_id TEXT, data TEXT);
+            CREATE INDEX idx_note_item ON note(item_id);
+            CREATE TABLE doc(id TEXT PRIMARY KEY, seq INTEGER);
+            CREATE TABLE sink(seq INTEGER, kind TEXT, body TEXT);
+            CREATE VIRTUAL TABLE ft USING fts5(body, content='', contentless_delete=1);
+            CREATE VIEW search_v AS
+                SELECT id AS source_id, 'item' AS kind, ${rbody} AS body
+                FROM item
+                WHERE coalesce(title, '') != ''
+                UNION ALL
+                SELECT n.item_id AS source_id, 'note' AS kind,
+                    (SELECT group_concat(je.value, ' ') FROM json_each(n.data) AS je) AS body
+                FROM note AS n
+                WHERE coalesce(json_extract(n.data, '$[0]'), '') != '';
+            CREATE TRIGGER tr_doc_ins AFTER INSERT ON doc BEGIN
+                INSERT INTO sink(seq, kind, body)
+                SELECT d.seq, s.kind, s.body
+                FROM search_v AS s, doc AS d
+                WHERE s.source_id = NEW.id AND d.id = NEW.id;
+                INSERT INTO ft(rowid, body)
+                SELECT d.seq, s.body
+                FROM search_v AS s, doc AS d
+                WHERE s.kind = 'note' AND s.source_id = NEW.id AND d.id = NEW.id;
+            END;
+            INSERT INTO item VALUES ('k1', 'hello world'), ('bad', 'ignored');
+            INSERT INTO note VALUES ('n1', 'k1', '[\"alpha\",\"beta\"]'), ('nbad', 'bad', '{not-json');
+        ")?
+
+        assert (try db.query("SELECT body FROM search_v")) is .Err(_)
+        let _ = db.exec("INSERT INTO doc VALUES ('k1', 10)")?
+        assert wr_int(mut db, "SELECT count(*) FROM sink")? == 2
+        assert query_first_col_texts(mut db, "SELECT body FROM sink ORDER BY kind")? == ["hello world", "alpha beta"]
+        assert wr_int(mut db, "SELECT count(*) FROM ft WHERE ft MATCH 'alpha'")? == 1
+
+        // Unindexed WHERE/ON/projection poison stays ahead of pushed equality.
+        let _ = db.exec("
+            CREATE TABLE raw(k TEXT, data TEXT);
+            INSERT INTO raw VALUES ('bad', '{not-json'), ('ok', '{\"v\":7}');
+            CREATE TABLE rj(x INT);
+            INSERT INTO rj VALUES (7);
+            CREATE VIEW vraw AS SELECT k, json_extract(data, '$.v') AS v FROM raw WHERE json_extract(data, '$.v') IS NOT NULL;
+            CREATE VIEW vraw_proj AS SELECT k, json_extract(data, '$.v') AS v FROM raw;
+            CREATE VIEW v1 AS SELECT k, data FROM raw;
+            CREATE VIEW v2 AS SELECT k, json_extract(data, '$.v') AS v FROM v1 WHERE json_extract(data, '$.v') IS NOT NULL;
+            CREATE VIEW v2_alias AS SELECT k, json_extract(data, '$.v') AS v FROM v1 WHERE v IS NOT NULL;
+            CREATE VIEW v1_ua AS SELECT k, data FROM raw UNION ALL SELECT k, data FROM raw WHERE 0;
+            CREATE VIEW v2_ua AS SELECT k, json_extract(data, '$.v') AS v FROM v1_ua WHERE json_extract(data, '$.v') IS NOT NULL;
+            CREATE VIEW v2_on AS SELECT v1.k FROM v1 JOIN rj ON json_extract(v1.data, '$.v') IS NOT NULL;
+            CREATE VIEW v2_on_tvf AS SELECT raw.k FROM raw JOIN json_each('[1]') ON json_extract(raw.data, '$.v') IS NOT NULL;
+            CREATE VIEW v2_on_left AS SELECT v1.k FROM v1 LEFT JOIN rj ON json_extract(v1.data, '$.v') IS NOT NULL WHERE rj.x = 7;
+            CREATE VIEW v2_vg_on AS SELECT vraw_proj.k FROM vraw_proj JOIN rj ON vraw_proj.v IS NOT NULL;
+        ")?
+        assert (try db.query("SELECT v FROM vraw WHERE k = 'ok'")) is .Err(_)
+        assert wr_int(mut db, "SELECT v FROM vraw_proj WHERE k = 'ok'")? == 7
+        assert (try db.query("SELECT v FROM v2 WHERE k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT v FROM v2_alias WHERE k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT v FROM v2_ua WHERE k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM v2_on WHERE k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM v2_on_tvf WHERE k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM v2_on_left WHERE k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM v2_vg_on WHERE k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM v1 WHERE json_extract(data, '$.v') IS NOT NULL AND k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT v1.k FROM v1 JOIN rj ON json_extract(v1.data, '$.v') IS NOT NULL AND v1.k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT v1.k FROM v1 JOIN rj ON json_extract(v1.data, '$.v') IS NOT NULL JOIN rj AS r2 ON v1.k = 'ok'")) is .Err(_)
+        // Fallible LEFT JOIN ON stops collection before a later INNER JOIN ON, while WHERE still pushes.
+        assert (try db.query("SELECT v1.k FROM v1 LEFT JOIN rj ON json_extract(v1.data, '$.v') IS NOT NULL JOIN rj AS r2 ON rj.x = 7 AND v1.k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT v1.k FROM v1 LEFT JOIN rj ON json_extract(v1.data, '$.v') IS NOT NULL JOIN rj AS r2 ON v1.k = 'ok' WHERE rj.x = 7")) is .Err(_)
+        assert query_first_col_texts(mut db, "SELECT v1.k FROM v1 LEFT JOIN rj ON json_extract(v1.data, '$.v') IS NOT NULL WHERE v1.k = 'ok'")? == ["ok"]
+        // Unlowered JOIN ... USING (...) over a fallible projection blocks pushdown like ON.
+        let _ = db.exec("
+            CREATE TABLE rjv(v INT);
+            INSERT INTO rjv VALUES (7);
+            CREATE VIEW v_using AS SELECT vraw_proj.k FROM vraw_proj JOIN rjv USING (v) WHERE rjv.v = 7;
+        ")?
+        assert (try db.query("SELECT k FROM v_using WHERE k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT vraw_proj.k FROM vraw_proj LEFT JOIN rjv USING (v) WHERE rjv.v = 7) WHERE k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT vraw_proj.k FROM vraw_proj JOIN rjv USING (v) WHERE rjv.v = 7 UNION ALL SELECT k FROM raw WHERE 0) WHERE k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT vraw_proj.k FROM vraw_proj LEFT JOIN rjv USING (v) JOIN rjv AS r2 ON vraw_proj.k = 'ok' WHERE rjv.v = 7")) is .Err(_)
+        assert (try db.query("SELECT vraw_proj.k FROM vraw_proj JOIN rjv USING (v) JOIN rjv AS r2 ON rjv.v = 7 AND vraw_proj.k = 'ok'")) is .Err(_)
+        assert query_first_col_texts(mut db, "SELECT vraw_proj.k FROM vraw_proj JOIN rjv USING (v) WHERE vraw_proj.k = 'ok'")? == ["ok"]
+        // Fallible view/derived/CTE projections (including CTE shadowing a base table) block unindexed pushdown.
+        assert (try db.query("SELECT k FROM vraw_proj WHERE v IS NOT NULL AND k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM vraw_proj WHERE v = 7 AND k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM vraw_proj WHERE coalesce(v, 0) IS NOT NULL AND k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k, 1 AS g FROM raw UNION ALL SELECT k, json_extract(data, '$.v') AS g FROM raw) WHERE g IS NOT NULL AND k = 'ok'")) is .Err(_)
+        assert (try db.query("WITH c AS (SELECT json_extract(data, '$.v') AS g FROM raw) SELECT v1.k FROM v1, c WHERE c.g IS NOT NULL AND v1.k = 'ok'")) is .Err(.Sql { .. })
+        assert (try db.query("WITH rj AS (SELECT json_extract(data, '$.v') AS x FROM raw) SELECT v1.k FROM v1, rj WHERE rj.x = 7 AND v1.k = 'ok'")) is .Err(.Sql { .. })
+        // Non-failing CTEs still block pushdown into vraw_proj (whose poison projection only runs when unpushed).
+        assert (try db.query("WITH c AS (SELECT 7 AS g) SELECT vraw_proj.k FROM vraw_proj, c WHERE c.g = 7 AND vraw_proj.k = 'ok'")) is .Err(.Sql { .. })
+        assert (try db.query("WITH rj AS (SELECT 7 AS x) SELECT vraw_proj.k FROM vraw_proj, rj WHERE rj.x = 7 AND vraw_proj.k = 'ok'")) is .Err(.Sql { .. })
+        assert query_first_col_texts(mut db, "SELECT vraw_proj.k FROM vraw_proj, rj WHERE rj.x = 7 AND vraw_proj.k = 'ok'")? == ["ok"]
+        assert query_first_col_texts(mut db, "SELECT k FROM v1 WHERE k = 'ok' AND json_extract(data, '$.v') IS NOT NULL")? == ["ok"]
+        assert query_first_col_texts(mut db, "SELECT k FROM vraw_proj WHERE k = 'ok' AND v IS NOT NULL")? == ["ok"]
+
+        // Seek-only pushdown fires only on a guaranteed-winning 1-row unique seek and
+        // rejects 0-col constants, absorbed/pinned columns, competing unique keys, and rowid refs.
+        let _ = db.exec("
+            CREATE TABLE pk(k TEXT PRIMARY KEY, k2 TEXT UNIQUE, data TEXT);
+            INSERT INTO pk VALUES ('bad', 'u1', '{'), ('ok', 'u2', '{\"v\":1}');
+            CREATE TABLE ipk(k INTEGER PRIMARY KEY, data TEXT);
+            INSERT INTO ipk VALUES (1, '{'), (2, '{\"v\":1}');
+            CREATE TABLE wr(k TEXT PRIMARY KEY, data TEXT) WITHOUT ROWID;
+            INSERT INTO wr VALUES ('bad', '{'), ('ok', '{\"v\":1}');
+            CREATE TABLE pk_nc(k TEXT COLLATE NOCASE PRIMARY KEY, data TEXT);
+            INSERT INTO pk_nc VALUES ('bad', '{'), ('ok', '{\"v\":1}');
+            CREATE TABLE rjs(x TEXT);
+            INSERT INTO rjs VALUES ('u1');
+        ")?
+        assert query_first_col_texts(mut db, "SELECT k FROM (SELECT k, json_extract(data, '$.v') AS c1 FROM pk) WHERE coalesce(c1, 'x') IS NOT NULL AND k = 'ok'")? == ["ok"]
+        assert query_first_col_texts(mut db, "SELECT k FROM (SELECT k, json_extract(data, '$.v') AS c1 FROM ipk) WHERE coalesce(c1, 'x') IS NOT NULL AND k = '2'")? == ["2"]
+        assert query_first_col_texts(mut db, "SELECT k FROM (SELECT k, json_extract(data, '$.v') AS c1 FROM ipk) WHERE coalesce(c1, 'x') IS NOT NULL AND k = 'abc'")? == []
+        assert query_first_col_texts(mut db, "SELECT k FROM (SELECT k, json_extract(data, '$.v') AS c1 FROM wr) WHERE coalesce(c1, 'x') IS NOT NULL AND k = 'ok'")? == ["ok"]
+        assert query_first_col_texts(mut db, "SELECT k, json_extract('{', '$') AS c1 FROM (SELECT k, data AS c1 FROM pk) WHERE coalesce(c1, 'x') IS NOT NULL AND k = 'nope'")? == []
+        assert (try db.query("SELECT k, json_extract('{', '$') AS z FROM (SELECT k, data FROM pk) WHERE z IS NOT NULL AND k = 'nope'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k, json_extract(data, '$.v') AS c1 FROM pk NOT INDEXED) WHERE coalesce(c1, 'x') IS NOT NULL AND k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k, json_extract(data, '$.v') AS c1 FROM pk_nc) WHERE coalesce(c1, 'x') IS NOT NULL AND k COLLATE BINARY = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k, json_extract(data, '$.v') AS c1 FROM pk WHERE k2 = 'u1') WHERE coalesce(c1, 'x') IS NOT NULL AND k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k, json_extract(data, '$.v') AS c1 FROM pk WHERE k2 IN ('u1')) WHERE coalesce(c1, 'x') IS NOT NULL AND k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k, json_extract(data, '$.v') AS c1 FROM pk WHERE rowid = 1) WHERE coalesce(c1, 'x') IS NOT NULL AND k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k, json_extract(data, '$.v') AS c1 FROM pk WHERE rowid IN (1)) WHERE coalesce(c1, 'x') IS NOT NULL AND k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT s.k FROM rjs CROSS JOIN (SELECT k, k2 FROM (SELECT k, k2, json_extract(data, '$.v') AS c1 FROM pk) WHERE c1 IS NOT NULL) AS s ON s.k2 = rjs.x WHERE s.k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k, json_extract('{', '$') AS c1 FROM pk) WHERE coalesce(c1, 'x') IS NOT NULL AND k = 'nope'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k, (0 AND (data = 'x')) + (json_extract('{', '$') IS NOT NULL) AS c1 FROM pk) WHERE c1 IS NOT NULL AND k = 'nope'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k, (data IN ()) + (json_extract('{', '$') IS NOT NULL) AS c1 FROM pk) WHERE c1 IS NOT NULL AND k = 'nope'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k, json_extract(k, '$') AS c1 FROM pk) WHERE c1 IS NOT NULL AND k = '{'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k, json_extract(data, '$.v') AS c1 FROM pk WHERE data = '{') WHERE c1 IS NOT NULL AND k = 'nope'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k, json_extract(data, '$.v') AS c1 FROM pk UNION ALL SELECT k, json_extract(data, '$.v') AS c1 FROM raw) WHERE coalesce(c1, 'x') IS NOT NULL AND k = 'ok'")) is .Err(_)
+        // Without an outer guard, fallible single-table inner WHERE still blocks 0-col/pinned/competing seeks.
+        assert (try db.query("SELECT k FROM (SELECT k FROM pk WHERE json_extract('{', '$') IS NOT NULL) WHERE k = 'nope'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k FROM pk WHERE abs(-9223372036854775808) > 0) WHERE k = 'nope'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k FROM ipk WHERE json_extract('{', '$') IS NOT NULL) WHERE k = 99")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k FROM pk WHERE data = '{' AND json_extract(data, '$.v') IS NOT NULL) WHERE k = 'nope'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k, data FROM pk WHERE json_extract(data, '$.v') IS NOT NULL) WHERE k = 'nope' AND data = '{'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k FROM pk WHERE json_extract(k, '$') IS NOT NULL) WHERE k = '{'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k FROM pk WHERE (0 AND data = 'x') + (json_extract('{', '$') IS NOT NULL) > 0) WHERE k = 'nope'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k FROM pk WHERE k2 = 'u1' AND json_extract(data, '$.v') IS NOT NULL) WHERE k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k FROM pk WHERE k2 IN ('u1') AND json_extract(data, '$.v') IS NOT NULL) WHERE k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k, k2 FROM pk WHERE json_extract(data, '$.v') IS NOT NULL) WHERE k = 'ok' AND k2 = 'u1'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k FROM pk WHERE rowid IN (1) AND json_extract(data, '$.v') IS NOT NULL) WHERE k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k FROM pk WHERE rowid IS 1 AND json_extract(data, '$.v') IS NOT NULL) WHERE k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k FROM pk WHERE json_extract('{', '$') IS NOT NULL UNION ALL SELECT k FROM raw WHERE 0) WHERE k = 'nope'")) is .Err(_)
+        assert query_first_col_texts(mut db, "SELECT k FROM (SELECT k FROM pk WHERE json_extract(data, '$.v') IS NOT NULL) WHERE k = 'ok'")? == ["ok"]
+        let _ = db.exec("
+            CREATE TABLE t_nu(k TEXT, k2 TEXT, data TEXT);
+            CREATE INDEX ix_nu_k ON t_nu(k);
+            CREATE INDEX ix_nu_k2 ON t_nu(k2);
+            INSERT INTO t_nu VALUES ('bad', 'x', '{'), ('ok', 'x', '{\"v\":1}');
+        ")?
+        assert (try db.query("SELECT k FROM (SELECT k FROM t_nu WHERE k2 = 'x' AND json_extract(data, '$.v') IS NOT NULL) WHERE k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k FROM t_nu WHERE k2 IN ('x') AND json_extract(data, '$.v') IS NOT NULL) WHERE k = 'ok'")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k FROM t_nu WHERE k2 IS 'x' AND json_extract(data, '$.v') IS NOT NULL) WHERE k = 'ok'")) is .Err(_)
+        assert query_first_col_texts(mut db, "SELECT k FROM (SELECT k FROM t_nu WHERE json_extract(data, '$.v') IS NOT NULL) WHERE k = 'ok'")? == ["ok"]
+        // Page-1 catalog scans and NOT NULL IS [NOT] NULL folding must not skip fallible inner WHERE.
+        assert (try db.query("SELECT r FROM (SELECT rowid AS r FROM sqlite_schema WHERE json_extract('{', '$') IS NOT NULL) WHERE r = 99")) is .Err(_)
+        assert (try db.query("SELECT r FROM (SELECT rowid AS r FROM main.sqlite_master WHERE abs(-9223372036854775808) > 0) WHERE r = 99")) is .Err(_)
+        assert (try db.query("SELECT r FROM (SELECT rowid AS r FROM sqlite_schema WHERE json_extract('{', '$') IS NOT NULL) WHERE r = NULL")) is .Err(_)
+        let _ = db.exec("
+            CREATE TABLE t_nn(k INTEGER PRIMARY KEY, d TEXT NOT NULL, i INT NOT NULL);
+            INSERT INTO t_nn VALUES (1, '{', 5), (2, '{\"v\":1}', 6);
+            CREATE TABLE wr_nn(k TEXT, d TEXT, PRIMARY KEY(k, d)) WITHOUT ROWID;
+            INSERT INTO wr_nn VALUES ('1', 'x');
+        ")?
+        assert (try db.query("SELECT k FROM (SELECT k FROM t_nn WHERE abs(-9223372036854775808) > (d IS NULL)) WHERE k = 99")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k FROM t_nn WHERE abs(-9223372036854775808) > ((+d) IS NOT NULL)) WHERE k = 99")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k FROM t_nn WHERE abs(-9223372036854775808) > ((-i) IS (NULL))) WHERE k = 99")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k FROM t_nn WHERE abs(-9223372036854775808) > (d IS NOT DISTINCT FROM NULL)) WHERE k = 99")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k, +d AS a FROM t_nn WHERE abs(-9223372036854775808) > (a IS NULL)) WHERE k = 99")) is .Err(_)
+        assert (try db.query("SELECT k FROM (SELECT k FROM wr_nn WHERE abs(-9223372036854775808) > (d IS NULL)) WHERE k = '99'")) is .Err(_)
+        assert query_first_col_texts(mut db, "SELECT k FROM (SELECT k FROM t_nn WHERE json_extract(d, '$.v') IS NOT NULL) WHERE k = 2")? == ["2"]
+
+        // Wide (>64 item) SELECT list still rejects SELECT-only alias guards.
+        let wide = "1, ".repeat(65)
+        assert (try db.query("SELECT ${wide}json_extract(data, '$.v') AS z FROM v1 WHERE z IS NOT NULL AND k = 'ok'")) is .Err(_)
+
+        {
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            let env = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: cat.schema.hash_key }
+            let q_stop = parse_bound("SELECT v1.k FROM v1 JOIN rj ON v1.k = 'ok' WHERE json_extract(v1.data, '$.v') IS NOT NULL", [])?
+            assert collect_source_pushdown(q_stop, cat.schema, mut env, 0, 1).len() == 0
+            let q_keep = parse_bound("SELECT k FROM v1 WHERE k = 'ok' AND json_extract(data, '$.v') IS NOT NULL", [])?
+            assert count_pushed_eqs(collect_source_pushdown(q_keep, cat.schema, mut env, 0, 1).view_of()) == 1
+            let q_with_c = parse_bound("WITH c AS (SELECT json_extract(data, '$.v') AS g FROM raw) SELECT v1.k FROM v1, c WHERE c.g IS NOT NULL AND v1.k = 'ok'", [])?
+            assert collect_source_pushdown(q_with_c, cat.schema, mut env, 0, 1).len() == 0
+            let q_with_rj = parse_bound("WITH rj AS (SELECT json_extract(data, '$.v') AS x FROM raw) SELECT v1.k FROM v1, rj WHERE rj.x = 7 AND v1.k = 'ok'", [])?
+            assert collect_source_pushdown(q_with_rj, cat.schema, mut env, 0, 1).len() == 0
+            let q_base_rj = parse_bound("SELECT v1.k FROM v1, rj WHERE rj.x = 7 AND v1.k = 'ok'", [])?
+            assert count_pushed_eqs(collect_source_pushdown(q_base_rj, cat.schema, mut env, 0, 1).view_of()) == 1
+        }
+        let _ = db.exec("CREATE INDEX idx_raw_k ON raw(k);")?
+        assert wr_int(mut db, "SELECT v FROM vraw WHERE k = 'ok'")? == 7
+    }
+}
+
+test "equality pushdown preserves collation, affinity, REAL rounding, LEFT JOIN, and non-pushable clauses" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/sem.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("
+            CREATE TABLE tb(tag TEXT, k TEXT COLLATE BINARY);
+            CREATE TABLE tn(tag TEXT, k TEXT COLLATE NOCASE);
+            INSERT INTO tb VALUES ('A', 'ABC'), ('a', 'abc');
+            INSERT INTO tn VALUES ('b', 'abc');
+            CREATE VIEW v_ab AS SELECT tag, k FROM tb UNION ALL SELECT tag, k FROM tn;
+            CREATE VIEW v_ba AS SELECT tag, k FROM tn UNION ALL SELECT tag, k FROM tb;
+
+            CREATE TABLE tt(k TEXT);
+            CREATE TABLE ti(k INTEGER);
+            CREATE TABLE tu(k);
+            INSERT INTO tt VALUES ('1'), ('01');
+            INSERT INTO ti VALUES (1);
+            INSERT INTO tu VALUES (1), ('1');
+            CREATE VIEW v_ti AS SELECT k FROM tt UNION ALL SELECT k FROM ti;
+            CREATE VIEW v_tu AS SELECT k FROM tt UNION ALL SELECT k FROM tu;
+            CREATE VIEW v_iu AS SELECT k FROM ti UNION ALL SELECT k FROM tu;
+
+            CREATE TABLE tr(r REAL);
+            INSERT INTO tr VALUES (9007199254740993);
+            CREATE VIEW vr AS SELECT r FROM tr;
+
+            CREATE TABLE dup(a INT, b INT);
+            INSERT INTO dup VALUES (1, 2), (2, 1);
+            CREATE VIEW vdup AS SELECT a AS x, b AS x FROM dup;
+            CREATE VIEW vlim AS SELECT a FROM dup ORDER BY a LIMIT 1;
+            CREATE VIEW vgrp AS SELECT a, count(*) AS c FROM dup GROUP BY a;
+            CREATE VIEW vwin AS SELECT a, row_number() OVER (ORDER BY a) AS rn FROM dup;
+            CREATE VIEW vcoll AS SELECT k COLLATE NOCASE AS k FROM tb;
+            CREATE VIEW valias AS SELECT 99 AS a, a AS orig FROM dup;
+        ")?
+
+        assert query_first_col_texts(mut db, "SELECT tag FROM v_ab WHERE k = 'ABC' ORDER BY tag")? == ["A"]
+        assert query_first_col_texts(mut db, "SELECT tag FROM v_ba WHERE k = 'ABC' ORDER BY tag")? == ["A", "a", "b"]
+        assert query_first_col_texts(mut db, "SELECT tag FROM v_ab WHERE k COLLATE NOCASE = 'ABC' ORDER BY tag")? == ["A", "a", "b"]
+        assert query_first_col_texts(mut db, "SELECT tag FROM v_ba WHERE k = 'ABC' COLLATE BINARY ORDER BY tag")? == ["A"]
+
+        assert wr_int(mut db, "SELECT count(*) FROM v_ti WHERE k = '1'")? == 1
+        assert wr_int(mut db, "SELECT count(*) FROM v_ti WHERE k = 1")? == 1
+        assert wr_int(mut db, "SELECT count(*) FROM v_tu WHERE k = 1")? == 1
+        assert wr_int(mut db, "SELECT count(*) FROM v_iu WHERE k = '1'")? == 1
+        assert wr_int(mut db, "SELECT count(*) FROM vr WHERE r = 9007199254740992")? == 1
+
+        assert wr_int(mut db, "SELECT \"x:1\" FROM vdup WHERE x = 1")? == 2
+        assert wr_int(mut db, "SELECT x FROM vdup WHERE \"x:1\" = 2")? == 1
+        assert wr_int(mut db, "SELECT a FROM valias WHERE orig = 2")? == 99
+        assert wr_int(mut db, "SELECT count(*) FROM vcoll WHERE k = 'abc'")? == 2
+        assert wr_int(mut db, "SELECT count(*) FROM vlim WHERE a = 2")? == 0
+        assert wr_int(mut db, "SELECT c FROM vgrp WHERE a = 1")? == 1
+        assert wr_int(mut db, "SELECT rn FROM vwin WHERE a = 2")? == 2
+
+        assert wr_int(mut db, "SELECT count(*) FROM vdup AS l LEFT JOIN dup AS r ON l.x = 1 AND l.x = r.a")? == 2
+        assert wr_int(mut db, "SELECT count(*) FROM dup AS l LEFT JOIN vdup AS r ON l.a = r.x WHERE r.x = 1")? == 1
+
+        let _ = db.exec("
+            CREATE TABLE ev(k TEXT COLLATE NOCASE);
+            CREATE TABLE ev_out(side TEXT, n INT);
+            CREATE VIEW vb AS SELECT k FROM tb;
+            CREATE TRIGGER tr_ev AFTER INSERT ON ev BEGIN
+                INSERT INTO ev_out SELECT 'col_left', count(*) FROM vb WHERE vb.k = NEW.k;
+                INSERT INTO ev_out SELECT 'lit_left', count(*) FROM vb WHERE NEW.k = vb.k;
+            END;
+            INSERT INTO ev VALUES ('ABC');
+        ")?
+        assert wr_int(mut db, "SELECT n FROM ev_out WHERE side = 'col_left'")? == 1
+        assert wr_int(mut db, "SELECT n FROM ev_out WHERE side = 'lit_left'")? == 2
+        assert wr_int(mut db, "SELECT count(*) FROM vdup AS v WHERE v.x = (SELECT max(d.a) FROM dup AS d WHERE d.b = v.\"x:1\")")? == 2
+
+        let _ = db.exec("
+            CREATE TABLE gv(flag INT, data TEXT);
+            INSERT INTO gv(flag, data) VALUES (0, '{bad'), (NULL, '{bad'), (1, '{\"k\":\"ok\"}');
+            ALTER TABLE gv ADD COLUMN k TEXT GENERATED ALWAYS AS (json_extract(data, '$.k')) VIRTUAL;
+            CREATE VIEW vgv AS SELECT k FROM gv WHERE flag = 1;
+            CREATE VIEW vgv_star AS SELECT * FROM gv WHERE flag = 1;
+            CREATE TABLE gvb(x INT, s TEXT, k INT GENERATED ALWAYS AS (x + 1) VIRTUAL);
+            INSERT INTO gvb(x, s) VALUES (1, 'ab');
+            CREATE VIEW vgvb AS SELECT k FROM gvb WHERE s BETWEEN 'a' AND ('b' || 'c');
+        ")?
+        assert wr_int(mut db, "SELECT count(*) FROM vgv WHERE k = 'ok'")? == 1
+        assert wr_int(mut db, "SELECT count(*) FROM vgv_star WHERE k = 'ok'")? == 1
+        assert wr_int(mut db, "SELECT k FROM vgvb WHERE k = 2")? == 2
+    }
+}
+
+test "equality pushdown skips unsafe columns, LEFT JOIN RHS, forced partial indexes, deep lifted subs, and bounds scan work" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/guard.db", "/")?
+        defer Database.close(move db)
+
+        let _ = db.exec("
+            CREATE TABLE src(id INTEGER PRIMARY KEY, body TEXT);
+            CREATE VIRTUAL TABLE ft USING fts5(body, content='src', content_rowid='id');
+            INSERT INTO src VALUES (1, 'ok'), (2, 'ok');
+            INSERT INTO ft(rowid, body) VALUES (1, 'ok'), (2, 'ok');
+            DELETE FROM src WHERE id = 1;
+        ")?
+        assert query_first_col_texts(mut db, "SELECT body FROM (SELECT rowid AS id, body FROM ft WHERE ft MATCH 'ok' AND (rowid + 0) != 1) WHERE body = 'ok'")? == ["ok"]
+        assert query_first_col_texts(mut db, "SELECT body FROM (SELECT rowid AS id, body FROM ft WHERE ft MATCH 'ok' AND nullif(rowid, 1) = 2) WHERE body = 'ok'")? == ["ok"]
+        assert query_first_col_texts(mut db, "SELECT body FROM (SELECT rowid AS id, body FROM ft WHERE ft MATCH 'ok') WHERE id = 2")? == ["ok"]
+        assert (try db.query("SELECT r FROM (SELECT rowid AS r FROM ft WHERE ft MATCH 'ok' AND json_extract('{', '$') IS NOT NULL) WHERE r = 99")) is .Err(_)
+        let _ = db.exec("CREATE VIRTUAL TABLE ft_in USING fts5(body); INSERT INTO ft_in VALUES ('hello');")?
+        assert (try db.query("SELECT r FROM (SELECT rowid AS r FROM ft_in WHERE json_extract('{', '$') IS NOT NULL) WHERE r = 99")) is .Err(_)
+
+        assert query_first_col_texts(mut db, "SELECT value FROM (SELECT value FROM json_each('[{}]') WHERE length(zeroblob(67108864 - key)) = 67108864) WHERE value = '{}'")? == ["{}"]
+        assert wr_int(mut db, "SELECT count(*) FROM (SELECT value FROM json_each('[[1,2,3]]') WHERE nullif(length(zeroblob(67108860 + key)), 67108860) = 1) WHERE value = 'x'")? == 0
+        assert wr_int(mut db, "SELECT count(*) FROM (SELECT value FROM json_tree('[[1,2,3]]') WHERE length(zeroblob(67108860 + (key IS NOT NULL))) > 0) WHERE value = 'x'")? == 0
+
+        let _ = db.exec("
+            CREATE TABLE td(id INT);
+            INSERT INTO td VALUES (NULL), (1);
+            ALTER TABLE td ADD COLUMN k INT DEFAULT 0;
+            INSERT INTO td VALUES (2, 3);
+        ")?
+        {
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            let .Some(ti) = cat.schema.table_index("td") else { fail Error.Corrupt }
+            cat.schema.tables[ti].cols[1].dflt = .Unsupported
+            let q = parse_bound("SELECT k FROM (SELECT id, k FROM td WHERE id = 2) WHERE k = 3", [])?
+            let env = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: cat.schema.hash_key }
+            let rel = relation()
+            let sink = Output.memory()
+            let _ = run_query(mut db.session.pager, mut q, cat.schema, mut env, Run { destination: .Typed, depth: 0 }, mut rel, mut sink)?
+            assert rel.rows.len() == 1
+        }
+
+        let _ = db.exec("
+            CREATE TABLE la(id INT);
+            CREATE TABLE lb(id INT, x INT, n INT);
+            INSERT INTO la VALUES (1);
+            INSERT INTO lb VALUES (1, 2, 0);
+            CREATE VIEW vlb AS SELECT id, x, n FROM lb;
+        ")?
+        assert wr_int(mut db, "SELECT count(*) FROM la LEFT JOIN vlb ON la.id = vlb.id WHERE abs(coalesce(vlb.n, -9223372036854775808)) > 0 AND vlb.x = 1")? == 0
+        assert wr_int(mut db, "SELECT count(*) FROM la LEFT JOIN vlb ON la.id = vlb.id WHERE vlb.x = 1 AND abs(coalesce(vlb.n, -9223372036854775808)) > 0")? == 0
+
+        // Spare literal budget, scan-step cap, pre-admission budget checks, and CTE-cap fail-closed.
+        {
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            let q = parse_bound("SELECT id FROM vlb WHERE x = '12345678' AND n = 'abcdefgh'", [])?
+            let env = Scope { tables: [], retained: MAX_RETAINED - 10, statements: 0, params: [], hash_key: cat.schema.hash_key }
+            assert count_pushed_eqs(collect_source_pushdown(q, cat.schema, mut env, 0, 1).view_of()) == 1
+
+            let env_cap = Scope { tables: [], retained: 0, statements: 128, params: [], hash_key: cat.schema.hash_key }
+            assert collect_source_pushdown(q, cat.schema, mut env_cap, 0, 1).len() == 0
+            let env_pw = Scope { tables: [], retained: 0, statements: 0, params: [], push_work: MAX_PUSH_WORK, hash_key: cat.schema.hash_key }
+            assert collect_source_pushdown(q, cat.schema, mut env_pw, 0, 1).len() == 0
+
+            let ones = "1,".repeat(4200)
+            let q_big = parse_bound("SELECT id FROM vlb WHERE 1 IN (${ones}1) AND x = 1", [])?
+            let env_big = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: cat.schema.hash_key }
+            assert collect_source_pushdown(q_big, cat.schema, mut env_big, 0, 1).len() == 0
+            assert env_big.push_work == 1
+
+            let q_on = parse_bound("SELECT lb.id FROM lb JOIN lb AS lb2 ON 1 IN (${ones}1)", [])?
+            assert has_fallible_join_on(cat.schema, env_big, q_on)
+            let items: Vec<PushItem> = [.Eq(PushedEq { col: "id", val: .Int(1), col_on_left: true, lit_aff: .None, lit_coll: .None, col_explicit: .None, lit_explicit: .None })]
+            push_into_select(mut db.session.pager, cat.schema, mut env_big, mut q_on, [], items.view_of(), .Derived, 1)
+            assert env_big.push_work == 2
+            assert env_big.spec_work == 0
+            assert env_big.total_spec_work == 0
+            assert q_on.filter is .None
+            let q_on_ok = parse_bound("SELECT lb.id FROM lb JOIN lb AS lb2 ON lb.id = lb2.id", [])?
+            let env_ok = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: cat.schema.hash_key }
+            assert !has_fallible_join_on(cat.schema, env_ok, q_on_ok)
+            push_into_select(mut db.session.pager, cat.schema, mut env_ok, mut q_on_ok, [], items.view_of(), .Derived, 1)
+            assert q_on_ok.filter is .Some
+
+            // snapshot_filter_depth saturates at MAX_EXPR_DEPTH strictly past MAX_PUSH_SUB_DEPTH_SCAN.
+            let sub_pad = "1 IN x,".repeat(MAX_PUSH_SUB_DEPTH_SCAN)
+            let q_sub = parse_bound("SELECT id FROM lb WHERE 1 IN (${sub_pad}1 IN x)", [])?
+            while q_sub.facts.len() < q_sub.exprs.len() { q_sub.facts.push(ExprFacts {}) }
+            assert q_sub.subqueries.len() == MAX_PUSH_SUB_DEPTH_SCAN + 1
+            assert snapshot_filter_depth(q_sub) == MAX_EXPR_DEPTH
+            let _ = q_sub.subqueries.pop()?
+            assert snapshot_filter_depth(q_sub) < MAX_EXPR_DEPTH
+
+            // Past MAX_PUSH_CTE_SCAN, FilterRead fails closed instead of treating a base table as a CTE.
+            let q_cte = parse_bound("SELECT x FROM lb", [])?
+            for ci in 0..(MAX_PUSH_CTE_SCAN + 1) {
+                q_cte.ctes.push(CommonTable { name: "c$ci", columns: [], sql: "SELECT 1" })
+            }
+            let b = MAX_PUSH_SCAN_STEPS
+            assert is_unsafe_col(cat.schema, env_big, q_cte, "x", .None, .FilterRead, mut b)
+        }
+        // Unadmitted JOIN ON with 4,000 subqueries fails fast with NotFound and stays bounded.
+        {
+            let ones = "1,".repeat(4200)
+            let subs = "1 IN x,".repeat(3999)
+            let open_n = "NOT (".repeat(40)
+            let close_n = " AND 0)".repeat(40)
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            let inner_sql = "SELECT t.k FROM t JOIN t AS t2 ON ${open_n}1 IN (${ones}1)${close_n} WHERE 1 IN (${subs}1 IN x)"
+            let env_adv = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: cat.schema.hash_key }
+            let q_inner = parse_bound(inner_sql, [])?
+            assert has_fallible_join_on(cat.schema, env_adv, q_inner)
+            let q_adv = parse_bound("SELECT k FROM (${inner_sql}) WHERE k = 1", [])?
+            let rel = relation()
+            let sink = Output.memory()
+            let res = try run_query(mut db.session.pager, mut q_adv, cat.schema, mut env_adv, Run { destination: .Typed, depth: 0 }, mut rel, mut sink)
+            assert res is .Err(.NotFound)
+            // push_into_select stops at has_fallible_join_on (push_work == 1, no probe);
+            // the inner run_query stops on the first of 4,000 missing-table subqueries (1 describe retry).
+            assert env_adv.push_work == 1
+            assert env_adv.spec_work == 1
+            assert env_adv.total_spec_work == 1
+        }
+
+        let _ = db.exec("
+            CREATE TABLE tp(k INT, z INT, a INT, b INT, c INT, d INT);
+            INSERT INTO tp VALUES (1, 1, 1, 1, 1, 1);
+            CREATE INDEX ix_tp ON tp(k) WHERE a = 1 AND b = 1 AND c = 1 AND d = 1;
+        ")?
+        let z_pad = "z = 1 AND ".repeat(29)
+        let _ = db.exec("CREATE VIEW vtp AS SELECT k FROM tp INDEXED BY ix_tp WHERE ${z_pad}a = 1 AND b = 1 AND c = 1 AND d = 1;")?
+        assert wr_int(mut db, "SELECT k FROM vtp WHERE k = 1")? == 1
+
+        let _ = db.exec("
+            CREATE TABLE tl(k INT, x INT);
+            CREATE TABLE tu(y INT);
+            INSERT INTO tl VALUES (1, 5);
+            INSERT INTO tu VALUES (1);
+        ")?
+        let plus94 = " + 0".repeat(94)
+        let _ = db.exec("CREATE VIEW v_lift_in AS SELECT k FROM tl WHERE (tl.x${plus94}) IN (SELECT tl.x FROM tu);")?
+        assert wr_int(mut db, "SELECT k FROM v_lift_in WHERE k = 1")? == 1
+        let plus92 = " + 0".repeat(92)
+        let _ = db.exec("CREATE VIEW v_lift_sc AS SELECT k, (tl.x${plus92}) AS a FROM tl WHERE (SELECT a FROM tu) = 5;")?
+        assert wr_int(mut db, "SELECT k FROM v_lift_sc WHERE k = 1")? == 1
+
+        let _ = db.exec("CREATE TABLE tn(k INT, j TEXT); INSERT INTO tn VALUES (1, '[1]');")?
+        let tail = " UNION ALL SELECT k, j FROM tn WHERE 0".repeat(59)
+        let _ = db.exec("CREATE VIEW vn1 AS SELECT k, j FROM tn${tail};")?
+        for i in 2..8 {
+            let prev = i - 1
+            let _ = db.exec("CREATE VIEW vn$i AS SELECT k, j FROM vn$prev;")?
+        }
+        assert wr_int(mut db, "SELECT (SELECT value FROM json_each(vn7.j)) FROM vn7 WHERE k = 1")? == 1
+        {
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            let q = parse_bound("SELECT k FROM vn7 WHERE k = 1", [])?
+            let env = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: cat.schema.hash_key }
+            let rel = relation()
+            let sink = Output.memory()
+            let _ = run_query(mut db.session.pager, mut q, cat.schema, mut env, Run { destination: .Typed, depth: 0 }, mut rel, mut sink)?
+            assert rel.rows.len() == 1
+            assert env.spec_work == 0
+            assert env.total_spec_work == 0
+            assert env.push_work > 0
+        }
+    }
+}
+
+test "equality pushdown reaches both arms of UNION ALL mixing INTEGER PRIMARY KEY and INTEGER" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/pd_ipk.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE u(id INTEGER PRIMARY KEY, body TEXT);
+            CREATE TABLE l(uid INTEGER, body TEXT);
+            CREATE INDEX l_uid ON l(uid);
+            CREATE VIEW v_ul AS SELECT id, body FROM u UNION ALL SELECT uid, body FROM l;
+            CREATE VIEW v_lu AS SELECT uid AS id, body FROM l UNION ALL SELECT id, body FROM u;
+            BEGIN;
+        """)?
+        let pad = "x".repeat(400)
+        for i in 0..80 {
+            let n = i.to_i64()
+            let _ = db.exec_params("INSERT INTO u VALUES (?, ?)", [.Int(n), OwnedVal.text(pad)])?
+            let _ = db.exec_params("INSERT INTO l VALUES (?, ?)", [.Int(n), OwnedVal.text(pad)])?
+        }
+        let _ = db.exec("COMMIT;")?
+
+        assert (try run_with_spare_budget(mut db, "SELECT id FROM v_ul", 4096))
+            is .Err(.ResourceLimit)
+        let r_ul = run_with_spare_budget(mut db, "SELECT id FROM v_ul WHERE id = 5", 4096)?
+        assert r_ul.rows.len() == 2
+        let r_lu = run_with_spare_budget(mut db, "SELECT id FROM v_lu WHERE id = 5", 4096)?
+        assert r_lu.rows.len() == 2
+    }
+}
+
+test "equality pushdown seeks INTEGER PRIMARY KEY under non-BINARY trigger collation" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/pd_ipk_coll.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE u(id INTEGER PRIMARY KEY, data TEXT);
+            CREATE TABLE u_nc(id INTEGER PRIMARY KEY COLLATE NOCASE, data TEXT);
+            INSERT INTO u VALUES (1, '{bad'), (2, '{"v":1}');
+            INSERT INTO u_nc VALUES (1, '{bad'), (2, '{"v":1}');
+            CREATE VIEW v_u AS SELECT id FROM u WHERE json_extract(data, '$.v') IS NOT NULL;
+            CREATE VIEW v_u_nc AS SELECT id FROM u_nc WHERE json_extract(data, '$.v') IS NOT NULL;
+            CREATE TABLE ev(k TEXT COLLATE NOCASE, kr TEXT COLLATE RTRIM);
+            CREATE TABLE out(tag TEXT, id INT);
+            CREATE TRIGGER tr_ev AFTER INSERT ON ev BEGIN
+                INSERT INTO out SELECT 'u', id FROM v_u WHERE id = NEW.k;
+                INSERT INTO out SELECT 'u_rt', id FROM v_u WHERE id = NEW.kr;
+                INSERT INTO out SELECT 'u_nc', id FROM v_u_nc WHERE id = NEW.k;
+            END;
+            INSERT INTO ev VALUES ('2', '2');
+        """)?
+        let got = query_first_col_texts(mut db, "SELECT tag || ':' || id FROM out ORDER BY rowid")?
+        assert got == ["u:2", "u_rt:2", "u_nc:2"]
+        assert query_first_col_texts(mut db, "SELECT id FROM v_u_nc WHERE id = '2'")? == ["2"]
+        assert (try db.query("SELECT id FROM v_u WHERE id = '2' COLLATE NO_SUCH"))
+            is .Err(.Unsupported)
+    }
+}
+
+test "equality pushdown reaches mixed IPK and INTEGER UNION ALL arms for NOCASE NEW" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/pd_ipk_ua_coll.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE u_ok(id INTEGER PRIMARY KEY);
+            CREATE TABLE l(uid INTEGER, data TEXT);
+            CREATE INDEX l_uid ON l(uid);
+            CREATE TABLE l_ok(uid INTEGER);
+            CREATE INDEX l_ok_uid ON l_ok(uid);
+            CREATE TABLE l_nc(uid INTEGER COLLATE NOCASE);
+            CREATE TABLE u(id INTEGER PRIMARY KEY, data TEXT);
+            INSERT INTO u_ok VALUES (1), (2);
+            INSERT INTO l VALUES (1, '{bad'), (2, '{"v":1}');
+            INSERT INTO l_ok VALUES (1), (2);
+            INSERT INTO u VALUES (1, '{bad'), (2, '{"v":1}');
+            CREATE VIEW v_ul AS
+                SELECT id FROM u_ok
+                UNION ALL
+                SELECT uid FROM l WHERE json_extract(data, '$.v') IS NOT NULL;
+            CREATE VIEW v_lu AS
+                SELECT uid AS id FROM l_ok
+                UNION ALL
+                SELECT id FROM u WHERE json_extract(data, '$.v') IS NOT NULL;
+            CREATE VIEW v_ul_nc AS
+                SELECT id FROM u WHERE json_extract(data, '$.v') IS NOT NULL
+                UNION ALL
+                SELECT uid FROM l_nc;
+            CREATE VIEW v_lnc_u AS
+                SELECT uid AS id FROM l_nc
+                UNION ALL
+                SELECT id FROM u WHERE json_extract(data, '$.v') IS NOT NULL;
+            CREATE TABLE ev(k TEXT COLLATE NOCASE);
+            CREATE TABLE out(tag TEXT, id INT);
+            CREATE TRIGGER tr_ev AFTER INSERT ON ev BEGIN
+                INSERT INTO out SELECT 'ul', id FROM v_ul WHERE id = NEW.k;
+                INSERT INTO out SELECT 'lu', id FROM v_lu WHERE id = NEW.k;
+            END;
+            INSERT INTO ev VALUES ('2');
+        """)?
+        let got = query_first_col_texts(mut db, "SELECT tag || ':' || id FROM out ORDER BY rowid")?
+        assert got == ["ul:2", "ul:2", "lu:2", "lu:2"]
+        assert query_first_col_texts(mut db, "SELECT id FROM v_ul_nc WHERE id = 2")? == ["2"]
+        assert query_first_col_texts(mut db, "SELECT id FROM v_lnc_u WHERE id = 2")? == ["2"]
+        let ua3 = """
+            SELECT id FROM u_ok
+            UNION ALL SELECT uid FROM l_nc
+            UNION ALL SELECT uid FROM l WHERE json_extract(data, '$.v') IS NOT NULL
+        """
+        for ord in ["", " ORDER BY 1", " ORDER BY id COLLATE NOCASE"] {
+            let sql = "SELECT id FROM (${ua3}${ord}) WHERE id = 2"
+            assert query_first_col_texts(mut db, sql)? == ["2", "2"]
+        }
+        let _ = db.exec("INSERT INTO l VALUES ('ABC', '{\"v\":1}');")?
+        assert query_first_col_texts(mut db, "SELECT id FROM (${ua3}) WHERE id = 'abc'")? == []
+        assert query_first_col_texts(mut db, "SELECT id FROM (${ua3}) WHERE id = 'ABC'")?
+            == ["ABC"]
+    }
+}
+
+test "equality pushdown matches effective collation on mixed IPK and NOCASE UNION ALL" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/pd_ipk_eff_coll.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE u(id INTEGER PRIMARY KEY COLLATE NOCASE);
+            CREATE TABLE l(uid INTEGER COLLATE NOCASE, data TEXT);
+            CREATE UNIQUE INDEX l_uid ON l(uid);
+            INSERT INTO l VALUES (1, '{bad'), (2, '{"v":1}'), ('ABC', '{"v":1}');
+            CREATE VIEW v AS
+                SELECT id FROM u
+                UNION ALL
+                SELECT uid FROM l WHERE json_extract(data, '$.v') IS NOT NULL;
+            CREATE TABLE lc(uid INTEGER COLLATE NOCASE);
+            CREATE UNIQUE INDEX lc_uid ON lc(uid);
+            INSERT INTO lc VALUES ('ABC');
+            CREATE VIEW vc AS SELECT id FROM u UNION ALL SELECT uid FROM lc;
+            CREATE VIEW vn AS SELECT id FROM u UNION ALL SELECT id FROM v;
+            CREATE TABLE ev(k TEXT COLLATE NOCASE);
+            CREATE TABLE out(id TEXT);
+            CREATE TRIGGER tr_lhs AFTER INSERT ON ev BEGIN
+                INSERT INTO out SELECT id FROM v WHERE NEW.k = id;
+            END;
+            CREATE TABLE ev_rhs(k TEXT COLLATE NOCASE);
+            CREATE TRIGGER tr_rhs AFTER INSERT ON ev_rhs BEGIN
+                INSERT INTO out SELECT id FROM v WHERE id = NEW.k;
+            END;
+        """)?
+        assert query_first_col_texts(mut db, "SELECT id FROM v WHERE id COLLATE NOCASE = 2")?
+            == ["2"]
+        assert query_first_col_texts(mut db, "SELECT id FROM v WHERE id = 2 COLLATE NOCASE")?
+            == ["2"]
+        assert (try db.query("SELECT id FROM v WHERE id = 2")) is .Err
+        assert (try db.query("SELECT id FROM v WHERE id COLLATE RTRIM = 'a'")) is .Err
+        assert (try db.query("SELECT id FROM v WHERE id COLLATE NO_SUCH = 2"))
+            is .Err(.Unsupported)
+        assert query_first_col_texts(mut db, "SELECT id FROM v WHERE id COLLATE NOCASE = 'abc'")?
+            == ["ABC"]
+        assert (try db.query("SELECT id FROM v WHERE id = 'abc'")) is .Err
+        assert query_first_col_texts(mut db, "SELECT id FROM vc WHERE id = 'abc'")? == []
+        assert query_first_col_texts(mut db, "SELECT id FROM vc WHERE id = 'ABC'")? == ["ABC"]
+        assert query_first_col_texts(mut db, "SELECT id FROM vc WHERE id COLLATE NOCASE = 'abc'")?
+            == ["ABC"]
+        assert query_first_col_texts(mut db, "SELECT id FROM vn WHERE id COLLATE NOCASE = 2")?
+            == ["2"]
+        assert (try db.query("SELECT id FROM vn WHERE id = 2")) is .Err
+        let _ = db.exec("INSERT INTO ev VALUES ('2');")?
+        assert query_first_col_texts(mut db, "SELECT id FROM out")? == ["2"]
+        assert (try db.exec("INSERT INTO ev_rhs VALUES ('2');")) is .Err
+    }
+}
+
+test "equality pushdown does not hoist past fallible filter in multi-source TVF joins" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/pd_tvf_join.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE a(id INT);
+            CREATE TABLE b(s TEXT);
+            INSERT INTO a VALUES (1);
+            INSERT INTO b VALUES ('bad');
+            CREATE VIEW v_tvf AS SELECT a.id FROM a, b, json_each('[1]') WHERE json(b.s) = '1';
+        """)?
+        // No FTS5 tables in schema (s.fts.len() == 0): TVF join must still guard its WHERE filter.
+        assert (try db.query("SELECT id FROM (SELECT a.id FROM a, b, json_each('[1]') WHERE json(b.s) = '1') WHERE id = 99")) is .Err(.Sql { .. })
+        assert (try db.query("SELECT id FROM (SELECT a.id FROM a, b, json_each('[1]') WHERE json(b.s) = '1' UNION ALL SELECT 2) WHERE id = 99")) is .Err(.Sql { .. })
+        assert (try db.query("SELECT id FROM v_tvf WHERE id = 99")) is .Err(.Sql { .. })
+        // Infallible qualified base-table filters still allow pushdown (poison projection and correlated TVF stay skipped).
+        assert query_first_col_texts(mut db, "SELECT id FROM (SELECT a.id FROM a, b, json_each('[1]') WHERE b.s = 'bad') WHERE id = 1")? == ["1"]
+        assert query_first_col_texts(mut db, "SELECT v FROM (SELECT a.id, json(b.s) AS v FROM a, b, json_each('[1]') WHERE b.s = 'bad') WHERE id = 99")? == []
+        assert query_first_col_texts(mut db, "SELECT v FROM (SELECT a.id, json(b.s) AS v FROM a, b, json_each('[1]') WHERE b.s = 'bad' UNION ALL SELECT 2, 'ok') WHERE id = 99")? == []
+        let _ = db.exec("CREATE TABLE aj(id INT PRIMARY KEY, s TEXT); INSERT INTO aj VALUES (1, 'bad'), (2, '[1]');")?
+        assert query_first_col_texts(mut db, "SELECT id FROM (SELECT aj.id FROM aj, json_each(aj.s) WHERE aj.id > 0) WHERE id = 2")? == ["2"]
+        {
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            let env = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: cat.schema.hash_key }
+            let q_filt = parse_bound("SELECT a.id FROM a, b, json_each('[1]') WHERE json(b.s) = '1'", [])?
+            assert classify_arm_source(cat.schema, env, q_filt) is .TvfJoin
+            let q_nofilt = parse_bound("SELECT a.id FROM a, b, json_each('[1]')", [])?
+            assert classify_arm_source(cat.schema, env, q_nofilt) is .Other
+        }
+        // Also holds when an FTS5 table is present in the schema (s.fts.len() > 0).
+        let _ = db.exec("CREATE VIRTUAL TABLE ft USING fts5(x);")?
+        assert (try db.query("SELECT id FROM (SELECT a.id FROM a, b, json_each('[1]') WHERE json(b.s) = '1') WHERE id = 99")) is .Err(.Sql { .. })
+        assert (try db.query("SELECT id FROM (SELECT a.id FROM a, b, json_each('[1]') WHERE json(b.s) = '1' UNION ALL SELECT 2) WHERE id = 99")) is .Err(.Sql { .. })
+        assert (try db.query("SELECT id FROM v_tvf WHERE id = 99")) is .Err(.Sql { .. })
+    }
+}
+
+test "shared expression fallibility helpers fail closed on unknown ops and JSON-subtype text literals" {
+    assert !bin_op_may_fail(OP_ADD)
+    assert !bin_op_may_fail(OP_MOD)
+    assert !bin_op_may_fail(OP_OR)
+    assert !bin_op_may_fail(CMP_EQ)
+    assert !bin_op_may_fail(CMP_IS_NOT)
+    assert bin_op_may_fail(OP_CONCAT)
+    assert bin_op_may_fail(OP_ARROW)
+    assert bin_op_may_fail(OP_ARROW2)
+    assert bin_op_may_fail(255u8)
+
+    let txt = Val.LitText { off: 0, len: 0 }
+    assert !lit_node_may_fail(.None, txt)
+    assert !lit_node_may_fail(.FnPlain, txt)
+    assert lit_node_may_fail(.Tvf, txt)
+    assert lit_node_may_fail(.Fn, txt)
+    assert !lit_node_may_fail(.Tvf, Val.Int(1))
+
+    let q = parse_select("SELECT 1")?
+    let id0 = ExprId { raw: 0 }
+    let tvf_lit = ExprId { raw: q.exprs.len().to_u32() }
+    q.exprs.push(ExprNode { kind: .Lit(txt), json_lit: .Tvf })
+    let plain_lit = ExprId { raw: q.exprs.len().to_u32() }
+    q.exprs.push(ExprNode { kind: .Lit(txt), json_lit: .FnPlain })
+    let unk_bin = ExprId { raw: q.exprs.len().to_u32() }
+    q.exprs.push(ExprNode { kind: .Bin(ExprBin { op: 255u8, lhs: id0, rhs: id0 }) })
+    assert expr_may_fail(q, tvf_lit, [], 0)
+    assert !expr_may_fail(q, plain_lit, [], 0)
+    assert expr_may_fail(q, unk_bin, [], 0)
+    assert guard_expr_may_fail(q, unk_bin, [], 0)
+
+    let bud: u64 = 1024
+    assert !expr_tmp_ok(q, tvf_lit, [], 0, false, .Bound, mut bud)
+    assert expr_tmp_ok(q, plain_lit, [], 0, false, .Bound, mut bud)
+    assert !expr_tmp_ok(q, unk_bin, [], 0, false, .Bound, mut bud)
+    assert safe_concat_len(q, tvf_lit, [], 0, false, mut bud) is .None
+    assert safe_concat_len(q, plain_lit, [], 0, false, mut bud) is .Some(0)
+    assert safe_concat_len(q, unk_bin, [], 0, false, mut bud) is .None
+
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/pd_fallible.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INT, x TEXT); INSERT INTO t VALUES (1, 'z');")?
+        {
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            let tref = table_ref_of(cat.schema.tables[0])
+            let srcs: Vec<u64> = []
+            assert !collect_sources(q, tref, 1, tvf_lit, mut srcs)
+            assert collect_sources(q, tref, 1, plain_lit, mut srcs)
+            assert !collect_sources(q, tref, 1, unk_bin, mut srcs)
+        }
+        // WHERE BETWEEN's OP_CONCAT-only fallback must not bypass lit_node_may_fail.
+        assert (try db.query("SELECT (SELECT value FROM json_each('[{}]')) AS j FROM t WHERE x BETWEEN 'z' AND j")) is .Err(.Unsupported)
+        assert (try db.query("SELECT (SELECT value FROM json_each('[{}]')) AS j FROM t WHERE x BETWEEN 'a' AND (j || '')")) is .Err(.Unsupported)
+    }
+}
+
+priv fn make_fallibility_col(slot: i64, ipk: bool, virt: bool, tvf: bool, move dflt: Dflt) -> ColSpec {
+    ColSpec {
+        name: "k", decl: "TEXT", affinity: .Text, coll: .Binary,
+        pk: ipk, integer_pk: ipk, slot, dflt,
+        generated_virtual: virt, is_json_tvf_val: tvf,
+    }
+}
+
+test "shared column metadata fallibility helpers honor rowid aliases and exclude JSON TVF copies" {
+    let q = parse_select("SELECT k FROM t")?
+    let name_e = q.cols[0].expr
+    let col_e = ExprId { raw: q.exprs.len().to_u32() }
+    q.exprs.push(ExprNode { kind: .Col(0u32) })
+    let cmp_e = ExprId { raw: q.exprs.len().to_u32() }
+    q.exprs.push(ExprNode { kind: .CmpCol(CmpCol { col: 0u32, op: CMP_EQ, lit: Val.Int(1), aff: .Text, coll: .Binary }) })
+    let star_e = ExprId { raw: q.exprs.len().to_u32() }
+    q.exprs.push(ExprNode { kind: .Star })
+
+    let plain_cols: Vec<ColSpec> = [make_fallibility_col(0, false, false, false, .None)]
+    let qo = t5_bound_query("SELECT k FROM t ORDER BY k", TableRef { cols: plain_cols.view_of(), rowid_alias: .None, root: 2u32 })?
+
+    // (col, want_meta_fail, want_guard_fail)
+    let cases: Vec<(ColSpec, bool, bool)> = [
+        (make_fallibility_col(0, false, false, false, .None), false, false),
+        (make_fallibility_col(0, false, false, false, dflt_expr("strftime('%s', 'now')")), false, false),
+        (make_fallibility_col(0, true, false, false, dflt_expr("CAST(5 AS INT)")), false, false),
+        (make_fallibility_col(-1, true, false, false, .Unsupported), false, false),
+        (make_fallibility_col(0, false, false, true, .None), false, true),
+        (make_fallibility_col(-1, false, true, false, .None), true, true),
+        (make_fallibility_col(-1, false, false, false, .None), true, true),
+        (make_fallibility_col(0, false, false, false, .Unsupported), true, true),
+        (make_fallibility_col(0, false, false, false, dflt_expr("CAST(5 AS TEXT)")), true, true),
+    ]
+    for (c, want_fail, want_guard) in move cases {
+        assert col_spec_may_fail(c) == want_fail
+        let cols: Vec<ColSpec> = [move c]
+        let cv = cols.view_of()
+        let tref = TableRef { cols: cv, rowid_alias: .None, root: 2u32 }
+        assert col_index_may_fail(cv, 0u32) == want_fail
+        assert !col_index_may_fail(cv, ROWID_COL)
+        assert col_index_may_fail(cv, 1u32)
+        assert expr_may_fail(q, col_e, cv, 0) == want_fail
+        assert expr_may_fail(q, cmp_e, cv, 0) == want_fail
+        assert expr_may_fail(q, name_e, cv, 0) == want_fail
+        assert expr_may_fail(q, star_e, cv, 0) == want_fail
+        assert between_bound_may_fail(q, col_e, cv, 0) == want_fail
+        assert guard_expr_may_fail(q, col_e, cv, 0) == want_guard
+        assert guard_expr_may_fail(q, cmp_e, cv, 0) == want_guard
+        let bud: u64 = 1024
+        assert expr_tmp_ok(q, col_e, cv, 0, false, .Bound, mut bud) == !want_fail
+        let srcs: Vec<u64> = []
+        assert collect_sources(q, tref, 1, col_e, mut srcs) == !want_fail
+        assert fast_col_safe(tref, 0u32) == !want_fail
+        assert fast_col_safe(tref, ROWID_COL)
+        assert !fast_col_safe(tref, 1u32)
+
+        // ensure_order_aliases delegates to fast_col_safe, keeping alias_all true for is_json_tvf_val.
+        let r = Results { rows: [], distinct: std.SecureMap.with_key<Vec<u8>, u8>(default_hash_key()), cap: topk_cap(qo), win: WinBuf { hash_key: default_hash_key() } }
+        ensure_order_aliases(qo, tref, mut r)
+        assert r.alias_all == !want_fail
+
+        // Explicit rowid_alias is also honored by fast_col_safe and ensure_order_aliases.
+        let alias_ref = TableRef { cols: cv, rowid_alias: .Some(0u32), root: 2u32 }
+        assert fast_col_safe(alias_ref, 0u32)
+        let ra = Results { rows: [], distinct: std.SecureMap.with_key<Vec<u8>, u8>(default_hash_key()), cap: topk_cap(qo), win: WinBuf { hash_key: default_hash_key() } }
+        ensure_order_aliases(qo, alias_ref, mut ra)
+        assert ra.alias_all
+    }
+
+    // Out-of-bounds ORDER BY column index disables alias_all.
+    let empty_ref = TableRef { cols: [], rowid_alias: .None, root: 2u32 }
+    let r_oob = Results { rows: [], distinct: std.SecureMap.with_key<Vec<u8>, u8>(default_hash_key()), cap: topk_cap(qo), win: WinBuf { hash_key: default_hash_key() } }
+    ensure_order_aliases(qo, empty_ref, mut r_oob)
+    assert !r_oob.alias_all
+
+    // End-to-end SQL: rowid-alias vs non-alias DEFAULT (CAST(...)) in BETWEEN and child_proj_may_fail,
+    // plus json_each BETWEEN and ProbeRowid JOIN (4,096 x 8,192 would exceed 25M steps if nested-looped).
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE p(id INT, k TEXT); INSERT INTO p VALUES (1, 'a');")?
+        let _ = db.exec("CREATE TABLE d(id INT, k TEXT DEFAULT (CAST(5 AS TEXT)));")?
+        let _ = db.exec("CREATE TABLE ipk(id INTEGER PRIMARY KEY DEFAULT (CAST(5 AS INT)), x INT); INSERT INTO ipk(id, x) VALUES (1, 1);")?
+        let _ = db.exec("CREATE TABLE ipk_tbl(id INTEGER DEFAULT (CAST(5 AS INT)), x INT, PRIMARY KEY(id DESC)); INSERT INTO ipk_tbl(id, x) VALUES (2, 1);")?
+        let _ = db.exec("CREATE TABLE ipk_desc(id INTEGER PRIMARY KEY DESC DEFAULT (CAST(5 AS INT)), x INT);")?
+        let _ = db.exec("CREATE TABLE wr(id INTEGER PRIMARY KEY DEFAULT (CAST(5 AS INT)), x INT) WITHOUT ROWID;")?
+        {
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            assert !child_proj_may_fail(parse_select("SELECT * FROM p")?, cat.schema)
+            assert child_proj_may_fail(parse_select("SELECT * FROM d")?, cat.schema)
+            assert child_proj_may_fail(parse_select("SELECT k FROM d")?, cat.schema)
+            assert !child_proj_may_fail(parse_select("SELECT id FROM d")?, cat.schema)
+            assert !child_proj_may_fail(parse_select("SELECT * FROM ipk")?, cat.schema)
+            assert !child_proj_may_fail(parse_select("SELECT id FROM ipk")?, cat.schema)
+            assert child_proj_may_fail(parse_select("SELECT id FROM ipk_desc")?, cat.schema)
+            assert child_proj_may_fail(parse_select("SELECT id FROM wr")?, cat.schema)
+        }
+        let ri1 = db.query("SELECT id FROM ipk WHERE x BETWEEN 0 AND id")?
+        assert ri1.rows.len() == 1
+        assert integer_cell(ri1.rows[0].vals[0])? == 1
+        let ri2 = db.query("SELECT id FROM ipk WHERE 1 BETWEEN 0 AND id")?
+        assert ri2.rows.len() == 1
+        let ri3 = db.query("SELECT id FROM ipk_tbl WHERE x BETWEEN 0 AND id")?
+        assert ri3.rows.len() == 1
+        assert integer_cell(ri3.rows[0].vals[0])? == 2
+        assert (try db.query("SELECT id FROM d WHERE 'a' BETWEEN '0' AND k")) is .Err(.Unsupported)
+        assert (try db.query("SELECT id FROM ipk_desc WHERE x BETWEEN 0 AND id")) is .Err(.Unsupported)
+        assert (try db.query("SELECT id FROM wr WHERE x BETWEEN 0 AND id")) is .Err(.Unsupported)
+
+        let rj = db.query("SELECT value FROM json_each('[1,2,3]') WHERE 2 BETWEEN 1 AND value ORDER BY value")?
+        assert rj.rows.len() == 2
+        assert integer_cell(rj.rows[0].vals[0])? == 2
+        assert integer_cell(rj.rows[1].vals[0])? == 3
+
+        let _ = db.exec("CREATE TABLE jt(id INTEGER PRIMARY KEY, x INT); BEGIN;")?
+        {
+            let ins = db.prepare("INSERT INTO jt VALUES (?1, ?1)")?
+            defer test_close_statement(move ins, mut db)
+            for i in 1i64..=8192i64 {
+                ins.bind(1u32, .Int(i))?
+                assert ins.step(mut db)? is .Done
+                ins.reset(mut db)?
+            }
+        }
+        let _ = db.exec("COMMIT;")?
+        let arr = "["
+        for i in 1i64..=4096i64 {
+            if i > 1 { arr.push(",") }
+            arr.push("$i")
+        }
+        arr.push("]")
+        let rc = db.query("SELECT count(*) FROM json_each('$arr') j JOIN jt ON jt.id = j.value")?
+        assert integer_cell(rc.rows[0].vals[0])? == 4096
+    }
+}

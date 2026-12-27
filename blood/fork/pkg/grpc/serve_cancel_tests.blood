@@ -1,0 +1,112 @@
+/// A gRPC server ends when the task scope it runs in is cancelled.
+namespace grpc
+
+/// `Net` without native descriptors, which keeps the unary server on `Poll` where `io_uring` would serve.
+priv layer GcPollNet: std.sys.Net needs { std.sys.Net } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    ..
+}
+
+@derive(Copy, Eq)
+priv enum GcServer { Unary, UnaryOnPoll, Full }
+
+/// Serves the listeners `fds` until the first connection cancels the scope around the server.
+priv fn gc_serve(which: GcServer, fds: Vec<i32>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    scope {
+        let tok = std.tasks.scope_token()
+        match which {
+            .Unary => serve_unary_shards<RtEchoHandler>(fds, |_id: u64| -> RtEchoHandler {
+                std.tasks.CancelToken.cancel(tok)
+                RtEchoHandler {}
+            })?,
+            .UnaryOnPoll => provide { GcPollNet } {
+                serve_unary_shards<RtEchoHandler>(fds, |_id: u64| -> RtEchoHandler {
+                    std.tasks.CancelToken.cancel(tok)
+                    RtEchoHandler {}
+                })?
+            },
+            .Full => serve_reactor_shards<RtSvc>(fds, |_id: u64| -> RtSvc {
+                std.tasks.CancelToken.cancel(tok)
+                RtSvc {}
+            })?,
+        }
+    }
+}
+
+/// Reads what the server sent until it closes the connection behind `fd`.
+priv fn gc_read_to_end(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let into = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Net.recv_upto(fd, mut into, 1024) catch {
+            e => if e.kind is .Other { code } && code == std.os.ECONNRESET { 0 } else { fail e },
+        }
+        if got == 0 { break }
+    }
+}
+
+/// Runs a server with one worker, or with a second one that nobody connects to.
+priv fn gc_run(which: GcServer, idle_worker: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let busy = http.listen(0)?
+    defer std.sys.Net.close_quiet(move busy)
+    std.sys.Net.set_nonblocking(busy, true)?
+    let idle = http.listen(0)?
+    defer std.sys.Net.close_quiet(move idle)
+    std.sys.Net.set_nonblocking(idle, true)?
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(busy)?), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    let fds: Vec<i32> = [busy.borrow().raw_fd()]
+    if idle_worker { fds.push(idle.borrow().raw_fd()) }
+    gc_serve(which, fds)?
+    gc_read_to_end(client)?
+}
+
+test "a cancel ends a gRPC server, its idle workers and its connections" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for which in [GcServer.Unary, GcServer.UnaryOnPoll, GcServer.Full] {
+            gc_run(which, false)?
+            gc_run(which, true)?
+        }
+    }
+}
+
+/// Whether a time limit ends a server with `workers` workers that nobody calls.
+priv fn gc_times_out(which: GcServer, workers: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    try {
+        with_timeout(std.time.millis(20)) {
+            match which {
+                .Unary => serve_unary_reactor<RtEchoHandler>(http.LOOPBACK, 0, workers, |_id: u64| -> RtEchoHandler { RtEchoHandler {} })?,
+                .UnaryOnPoll => provide { GcPollNet } {
+                    serve_unary_reactor<RtEchoHandler>(http.LOOPBACK, 0, workers, |_id: u64| -> RtEchoHandler { RtEchoHandler {} })?
+                },
+                .Full => serve_reactor<RtSvc>(http.LOOPBACK, 0, workers, |_id: u64| -> RtSvc { RtSvc {} })?,
+            }
+        }
+        false
+    } catch {
+        std.tasks.Timeout {} => true,
+        e => fail e,
+    }
+}
+
+test "a time limit ends a gRPC server that nobody calls" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for which in [GcServer.Unary, GcServer.UnaryOnPoll, GcServer.Full] {
+            for workers in [1u64, 2] { assert gc_times_out(which, workers)? }
+        }
+    }
+}
+
+test "a gRPC server started in a cancelled scope returns at once" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for workers in [1u64, 2] {
+            scope {
+                std.tasks.CancelToken.cancel(std.tasks.scope_token())
+                serve_unary_reactor<RtEchoHandler>(http.LOOPBACK, 0, workers, |_id: u64| -> RtEchoHandler { RtEchoHandler {} })?
+                serve_reactor<RtSvc>(http.LOOPBACK, 0, workers, |_id: u64| -> RtSvc { RtSvc {} })?
+            }
+        }
+    }
+}

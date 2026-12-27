@@ -1,0 +1,686 @@
+/// Flat-leaf traversal and schema validation helpers for `blood_swift`.
+namespace blood_swift;
+
+priv const MAX_FLAT_DEPTH: u32 = 64u32
+priv const MAX_FLAT_LEAVES: u64 = 4_096u64
+
+/// Memoized validation summary for a verified acyclic flat record.
+@derive(Copy)
+priv struct FlatSummary {
+    /// Maximum nested flat-record edge count below this record (`0` for leaf-only records).
+    priv height: u32,
+    /// Total flattened scalar, bool, and wire-enum leaf count (`0..=4096` when cached with
+    /// `allow_records == true`; saturated on overflow when counting unchecked fields, where
+    /// non-wire enums are also counted).
+    priv leaves: u64,
+}
+
+priv fn flat_leaves_at(s: Schema, ty: Ty, mut prefix: Vec<str>, at: u64, depth: u32) -> Vec<FlatLeaf> fails { Fault } {
+    let out: Vec<FlatLeaf> = []
+    let empty_heights: Map<str, u32> = Map.new()
+    let _ = flat_leaves_into(s, ty, mut prefix, at, depth, mut out, mut empty_heights)?
+    out
+}
+
+/// Appends flattened leaves into `out`, capping total output at `MAX_FLAT_LEAVES` and memoizing
+/// zero-leaf records by subtree height so unvalidated acyclic DAGs cannot expand exponentially.
+priv fn flat_leaves_into(
+    s: Schema,
+    ty: Ty,
+    mut prefix: Vec<str>,
+    at: u64,
+    depth: u32,
+    mut out: Vec<FlatLeaf>,
+    mut empty_heights: Map<str, u32>,
+) -> u32 fails { Fault } {
+    if depth > MAX_FLAT_DEPTH { fail bad(at, "flat record nests past the 64-level limit") }
+    match ty {
+        Ty.Scalar { .. } | Ty.Bool => {
+            if out.len() >= MAX_FLAT_LEAVES {
+                fail bad(at, "flat record expands past the ${MAX_FLAT_LEAVES}-leaf limit")
+            }
+            out.push(FlatLeaf { path: prefix.clone(), ty: ty.clone() })
+            0u32
+        }
+        Ty.Named { name } => {
+            if empty_heights.get_cloned_str(name) is .Some(cached_height) {
+                if cached_height > MAX_FLAT_DEPTH - depth {
+                    fail bad(at, "flat record nests past the 64-level limit")
+                }
+                return cached_height
+            }
+            let rec: RecordDecl = match record_by_name(s, name) {
+                .Some(value) => value,
+                .None => if named_kind(s, name) is .Some(NamedKind.Enum) {
+                    if out.len() >= MAX_FLAT_LEAVES {
+                        fail bad(at, "flat record expands past the ${MAX_FLAT_LEAVES}-leaf limit")
+                    }
+                    out.push(FlatLeaf { path: prefix.clone(), ty: ty.clone() })
+                    return 0u32
+                } else {
+                    fail bad(at, "unknown flat type `$name`")
+                },
+            }
+            if !rec.flat { fail bad(at, "record `$name` is not flat") }
+            let start_len: u64 = out.len()
+            let max_height: u32 = 0u32
+            for f in rec.fields {
+                prefix.push(f.name.clone())
+                let sub_height: u32 = flat_leaves_into(s, f.ty, mut prefix, at, depth + 1u32, mut out, mut empty_heights)?
+                let _ = prefix.pop() ?? ""
+                let branch_height: u32 = sub_height + 1u32
+                if branch_height > max_height { max_height = branch_height }
+            }
+            if out.len() == start_len {
+                empty_heights.insert_str_view(name, max_height)
+            }
+            max_height
+        }
+        _ => fail bad(at, "type has no flat wire leaf"),
+    }
+}
+
+/// The C type a flat leaf passes as: its scalar width, or a wire enum's tag width.
+pub fn leaf_c_type(s: Schema, leaf: FlatLeaf) -> str fails { Fault } {
+    match leaf.ty {
+        Ty.Bool => "bool",
+        Ty.Scalar { scalar } => scalar.c_type(),
+        Ty.Named { name } => match repr_of_enum(s, name) {
+            .Some(repr) => repr.c_type(),
+            .None => fail bad(1u64, "flat leaf `$name` is not a wire enum"),
+        },
+        _ => fail bad(1u64, "flat leaf has no C type"),
+    }
+}
+
+priv fn handle_exists(s: Schema, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.handles.len() {
+        if s.handles[i].name == name { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn record_by_name(s: Schema, name: str) -> Option<RecordDecl> {
+    let i: u64 = 0u64
+    while i < s.records.len() {
+        if s.records[i].name == name { return .Some(s.records[i].clone()) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn validate_flat_fields(s: Schema, fields: Vec<Field>, owner: str, at: u64, allow_records: bool) -> () fails { Fault } {
+    let seen: Vec<str> = if allow_records { [owner.clone()] } else { [] }
+    validate_flat_fields_at(s, fields, owner, at, allow_records, mut seen, 0u32)?
+}
+
+/// Validates flat fields at `depth` against the caller-supplied active record stack `seen`,
+/// leaving `seen` unchanged on return.
+priv fn validate_flat_fields_at(s: Schema, fields: Vec<Field>, owner: str, at: u64, allow_records: bool, mut seen: Vec<str>, depth: u32) -> () fails { Fault } {
+    let active: Set<str> = Set.new()
+    for name in seen { let _ = active.insert_str_view(name) }
+    let memo: Map<str, FlatSummary> = Map.new()
+    let _ = validate_flat_fields_memo(s, fields, owner, at, allow_records, mut active, mut memo, depth)?
+}
+
+/// Validates flat fields with at most one recursive validation per record by memoizing each
+/// completed flat record's exact subtree height and leaf count. Entries are inserted only after
+/// full validation succeeds, and cache hits re-check `child_depth + cached.height <= MAX_FLAT_DEPTH`
+/// so a record accepted at a shallower depth is still rejected when reused deeper.
+priv fn validate_flat_fields_memo(
+    s: Schema,
+    fields: Vec<Field>,
+    owner: str,
+    at: u64,
+    allow_records: bool,
+    mut seen: Set<str>,
+    mut memo: Map<str, FlatSummary>,
+    depth: u32,
+) -> FlatSummary fails { Fault } {
+    if depth > MAX_FLAT_DEPTH { fail bad(at, "`$owner`: flat records nest past the 64-level limit") }
+    let max_height: u32 = 0u32
+    let total_leaves: u64 = 0u64
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let f: Field = fields[i]
+        match f.ty {
+            Ty.Str | Ty.Bytes | Ty.Handle { .. } => fail bad(at, "`$owner.${f.name}`: only scalars, bool, fieldless enums and flat records cross flat"),
+            Ty.Scalar { .. } | Ty.Bool => {
+                total_leaves = total_leaves.saturating_add(1u64)
+            }
+            Ty.Named { name } => {
+                match named_kind(s, name) {
+                    .Some(NamedKind.Record) => {
+                        if !allow_records { fail bad(at, "`$owner.${f.name}`: a flat field may name a fieldless enum, not `$name`") }
+                        let .Some(rec) = record_by_name(s, name) else {
+                            fail bad(at, "`$owner.${f.name}`: unknown record `$name`")
+                        }
+                        if !rec.flat { fail bad(at, "`$owner.${f.name}`: record `$name` must be `flat` to sit inside a flat record") }
+                        let child_depth: u32 = depth + 1u32
+                        let child: FlatSummary = match memo.get_cloned_str(name) {
+                            .Some(cached) => {
+                                if child_depth > MAX_FLAT_DEPTH || cached.height > MAX_FLAT_DEPTH - child_depth {
+                                    fail bad(at, "`$name`: flat records nest past the 64-level limit")
+                                }
+                                cached
+                            }
+                            .None => {
+                                if !seen.insert_str_view(name) {
+                                    fail bad(at, "`$owner.${f.name}`: record `$name` recurses")
+                                }
+                                let computed: FlatSummary = validate_flat_fields_memo(s, rec.fields, name, at, true, mut seen, mut memo, child_depth)?
+                                let _ = seen.remove(name)
+                                memo.insert_str_view(name, computed)
+                                computed
+                            }
+                        }
+                        let sub_height: u32 = child.height + 1u32
+                        if sub_height > max_height { max_height = sub_height }
+                        total_leaves = total_leaves.saturating_add(child.leaves)
+                    }
+                    .Some(NamedKind.Enum) => {
+                        if allow_records && !wire_enum(s, name) {
+                            fail bad(at, "`$owner.${f.name}`: enum `$name` must be `enum Name u32 wire` inside a flat record")
+                        }
+                        total_leaves = total_leaves.saturating_add(1u64)
+                    }
+                    .Some(NamedKind.Tagged) => fail bad(at, "`$owner.${f.name}`: a flat field may name a fieldless enum or flat record, not `$name`"),
+                    .None => fail bad(at, "`$owner.${f.name}`: unknown type `$name`"),
+                }
+            }
+        }
+        if allow_records && total_leaves > MAX_FLAT_LEAVES {
+            fail bad(at, "`$owner`: flat record expands past the ${MAX_FLAT_LEAVES}-leaf limit")
+        }
+        i += 1u64
+    }
+    FlatSummary { height: max_height, leaves: total_leaves }
+}
+
+priv fn upper_camel(s: str) -> bool {
+    if s.len == 0u64 { return false }
+    let b: u8 = s.byte(0u64)
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn lower_camel(s: str) -> bool {
+    if s.len == 0u64 { return false }
+    let b: u8 = s.byte(0u64)
+    (b >= 'a' && b <= 'z') || b == '_'
+}
+
+priv fn reserved_member(name: str) -> bool {
+    if name == "close" { return true }
+    if name == "isClosed" { return true }
+    if name == "raw" { return true }
+    if name == "withRaw" { return true }
+    if name == "init" { return true }
+    if name == "deinit" { return true }
+    if name == "_rawHandleForTesting" { return true }
+    if name == "hash" { return true }
+    if name == "hashValue" { return true }
+    if name == "description" { return true }
+    false
+}
+
+priv fn reserved_error_case(name: str) -> bool {
+    if name == "trapped" { return true }
+    if name == "unknownStatus" { return true }
+    if name == "protocolViolation" { return true }
+    if name == "closed" { return true }
+    false
+}
+
+priv fn check_type_name(name: str, owner: str, at: u64) -> () fails { Fault } {
+    if name.starts_with("__blood") {
+        fail bad(at, "`$owner`: `$name` uses the generator-reserved `__blood` prefix")
+    }
+    if !is_ident(name) || !upper_camel(name) {
+        fail bad(at, "`$owner`: `$name` must be an UpperCamel Swift type name")
+    }
+    if abi.internal.is_swift_keyword(name) { fail bad(at, "`$owner`: `$name` is a Swift keyword") }
+    if abi.internal.is_swift_reserved_type(name) {
+        fail bad(at, "`$owner`: `$name` is reserved by the Swift runtime or generated wrapper")
+    }
+}
+
+priv fn check_value_name(name: str, owner: str, at: u64) -> () fails { Fault } {
+    if name.starts_with("__blood") {
+        fail bad(at, "`$owner`: `$name` uses the generator-reserved `__blood` prefix")
+    }
+    let sw: str = abi.internal.swift_name(name)
+    if sw.len == 0u64 || !lower_camel(sw) {
+        fail bad(at, "`$owner`: `$name` is not a lowerCamel Swift name")
+    }
+    if abi.internal.is_swift_reserved_value(sw) {
+        fail bad(at, "`$owner`: `$sw` is reserved by the generated wrapper")
+    }
+}
+
+priv fn check_labels(fields: Vec<Field>, owner: str, at: u64) -> () fails { Fault } {
+    let i: u64 = 0u64
+    while i < fields.len() {
+        check_value_name(fields[i].name.clone(), owner, at)?
+        let sw: str = abi.internal.swift_name(fields[i].name)
+        let j: u64 = 0u64
+        while j < i {
+            if abi.internal.swift_name(fields[j].name) == sw {
+                fail bad(at, "`$owner`: `${fields[i].name}` and `${fields[j].name}` are both the Swift name `$sw`")
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn check_params(f: FnDecl, at: u64) -> () fails { Fault } {
+    let i: u64 = 0u64
+    while i < f.params.len() {
+        let name: str = f.params[i].name
+        if name.starts_with("__blood") {
+            fail bad(at, "`${f.name}`: parameter `$name` uses the generator-reserved `__blood` prefix")
+        }
+        if !is_ident(name) { fail bad(at, "`${f.name}`: bad parameter name `$name`") }
+        let sw: str = abi.internal.swift_name(name)
+        if sw.len == 0u64 || !lower_camel(sw) {
+            fail bad(at, "`${f.name}`: parameter `$name` is not a lowerCamel Swift name")
+        }
+        if abi.internal.is_swift_reserved_value(sw) {
+            fail bad(at, "`${f.name}`: parameter `$sw` is reserved by the generated wrapper")
+        }
+        let j: u64 = 0u64
+        while j < i {
+            if abi.internal.swift_name(f.params[j].name) == sw {
+                fail bad(at, "`${f.name}`: parameters `${f.params[i].name}` and `${f.params[j].name}` are both `$sw`")
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn enum_value_fits(repr: Scalar, v: i64) -> bool {
+    if repr is Scalar.U32 { return v >= 0i64 && v <= 4_294_967_295i64 }
+    if repr is Scalar.I32 { return v >= -2_147_483_648i64 && v <= 2_147_483_647i64 }
+    false
+}
+
+priv fn add_member(mut names: Vec<str>, move name: str, owner: str, at: u64) -> () fails { Fault } {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == name { fail bad(at, "`$owner`: generated member `$name` collides with another function") }
+        i += 1u64
+    }
+    names.push(name)
+}
+
+priv fn check_free_names(s: Schema) -> () fails { Fault } {
+    let names: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < s.funcs.len() {
+        let f: FnDecl = s.funcs[i]
+        if handle_of(f) is .None {
+            let n: str = abi.internal.swift_name(f.name)
+            add_member(mut names, move n.clone(), "module", 1u64)?
+            if swift_throws(s, f) {
+                let async_name = abi.internal.swift_name("${f.name}Async")
+                add_member(mut names, move async_name, "module", 1u64)?
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn check_handle_names(s: Schema, h: HandleDecl) -> () fails { Fault } {
+    let names: Vec<str> = ["close"]
+    let i: u64 = 0u64
+    while i < s.funcs.len() {
+        let f: FnDecl = s.funcs[i]
+        if handle_of(f) is .Some(owner) && owner == h.name {
+            let n: str = abi.internal.swift_name(f.name)
+            if f.name == "close" && f.params.len() == 1u64 && f.ret is Ret.Unit && f.error is .None {
+                // The one closer owns `close`; the generator emits it once.
+                if n != "close" { fail bad(1u64, "`${h.name}`: the close function must be named `close` in Swift") }
+            } else {
+                if n == "close" || reserved_member(n) {
+                    fail bad(1u64, "`${h.name}.${f.name}`: `$n` is reserved by the generated handle class")
+                }
+                add_member(mut names, move n.clone(), h.name, 1u64)?
+                if swift_throws(s, f) {
+                    let async_name = abi.internal.swift_name("${f.name}Async")
+                    add_member(mut names, move async_name, h.name, 1u64)?
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+priv fn reject_c_module_name(owner: str, kind: str, name: str, c_mod: str) -> () fails { Fault } {
+    if name == c_mod {
+        fail bad(1u64, "`$owner`: $kind `$name` is reserved by the imported C module `$c_mod`")
+    }
+}
+
+priv fn check_c_module_names(s: Schema, c_mod: str) -> () fails { Fault } {
+    let r: u64 = 0u64
+    while r < s.records.len() {
+        if !s.records[r].flat {
+            let cname: str = c_named(s, s.records[r].name)
+            reject_c_module_name(s.records[r].name, "C type", cname, c_mod)?
+        }
+        r += 1u64
+    }
+    let e: u64 = 0u64
+    while e < s.enums.len() {
+        if !s.enums[e].wire {
+            let cname: str = c_named(s, s.enums[e].name)
+            reject_c_module_name(s.enums[e].name, "C type", cname, c_mod)?
+            let c: u64 = 0u64
+            while c < s.enums[e].cases.len() {
+                let case_name: str = s.enums[e].cases[c].name
+                let c_case: str = "${cname}_${c_variant(case_name)}"
+                reject_c_module_name("${s.enums[e].name}.$case_name", "C enum constant", c_case, c_mod)?
+                c += 1u64
+            }
+        }
+        e += 1u64
+    }
+    let t: u64 = 0u64
+    while t < s.taggeds.len() {
+        let cname: str = c_named(s, s.taggeds[t].name)
+        let tag_name: str = "${cname}_Tag"
+        reject_c_module_name(s.taggeds[t].name, "C type", cname, c_mod)?
+        reject_c_module_name(s.taggeds[t].name, "C type", tag_name, c_mod)?
+        let v: u64 = 0u64
+        while v < s.taggeds[t].variants.len() {
+            let var_name: str = s.taggeds[t].variants[v].name
+            let vc: str = c_variant(var_name)
+            let owner: str = "${s.taggeds[t].name}.$var_name"
+            let tag_const: str = "${tag_name}_$vc"
+            reject_c_module_name(owner, "C enum constant", tag_const, c_mod)?
+            if s.taggeds[t].variants[v].fields.len() > 0u64 {
+                let body_name: str = "${cname}_${vc}_Body"
+                reject_c_module_name(owner, "C type", body_name, c_mod)?
+            }
+            v += 1u64
+        }
+        t += 1u64
+    }
+}
+
+priv fn check_swift_names(s: Schema) -> () fails { Fault } {
+    check_type_name(s.module, "module", 1u64)?
+    if abi.internal.is_swift_keyword(s.module) {
+        fail bad(1u64, "module `${s.module}` is a Swift keyword")
+    }
+    if s.header == "BloodCDylib.h" { fail bad(1u64, "`BloodCDylib.h` is generated by the compiler header now; name the module header instead") }
+    let types: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < s.records.len() {
+        check_type_name(s.records[i].name.clone(), "record", 1u64)?
+        add_member(mut types, move s.records[i].name.clone(), "type", 1u64)?
+        check_labels(s.records[i].fields.clone(), s.records[i].name.clone(), 1u64)?
+        i += 1u64
+    }
+    let e: u64 = 0u64
+    while e < s.enums.len() {
+        check_type_name(s.enums[e].name.clone(), "enum", 1u64)?
+        add_member(mut types, move s.enums[e].name.clone(), "type", 1u64)?
+        let c: u64 = 0u64
+        while c < s.enums[e].cases.len() {
+            let raw: EnumCase = s.enums[e].cases[c]
+            check_value_name(raw.name, s.enums[e].name.clone(), 1u64)?
+            let sw: str = abi.internal.swift_name(raw.name)
+            if abi.internal.is_swift_reserved_case(sw) {
+                fail bad(1u64, "`${s.enums[e].name}.${raw.name}`: `$sw` is reserved by a Swift raw-value enum")
+            }
+            let j: u64 = 0u64
+            while j < c {
+                if abi.internal.swift_name(s.enums[e].cases[j].name) == sw {
+                    fail bad(1u64, "`${s.enums[e].name}`: enum cases `${raw.name}` and `${s.enums[e].cases[j].name}` are both `$sw`")
+                }
+                j += 1u64
+            }
+            if !enum_value_fits(s.enums[e].repr, raw.value) {
+                fail bad(1u64, "`${s.enums[e].name}.${raw.name}`: value ${raw.value} does not fit ${s.enums[e].repr.swift_type()}")
+            }
+            c += 1u64
+        }
+        e += 1u64
+    }
+    let t: u64 = 0u64
+    while t < s.taggeds.len() {
+        check_type_name(s.taggeds[t].name.clone(), "tagged", 1u64)?
+        add_member(mut types, move s.taggeds[t].name.clone(), "type", 1u64)?
+        let v: u64 = 0u64
+        while v < s.taggeds[t].variants.len() {
+            let var_decl: VariantDecl = s.taggeds[t].variants[v]
+            check_value_name(var_decl.name, s.taggeds[t].name.clone(), 1u64)?
+            let sw: str = abi.internal.swift_name(var_decl.name)
+            let j: u64 = 0u64
+            while j < v {
+                if abi.internal.swift_name(s.taggeds[t].variants[j].name) == sw {
+                    fail bad(1u64, "`${s.taggeds[t].name}`: variants `${var_decl.name}` and `${s.taggeds[t].variants[j].name}` are both `$sw`")
+                }
+                j += 1u64
+            }
+            check_labels(var_decl.fields, "${s.taggeds[t].name}.${var_decl.name}", 1u64)?
+            v += 1u64
+        }
+        t += 1u64
+    }
+    let h: u64 = 0u64
+    while h < s.handles.len() {
+        check_type_name(s.handles[h].name.clone(), "handle", 1u64)?
+        add_member(mut types, move s.handles[h].name.clone(), "type", 1u64)?
+        h += 1u64
+    }
+    check_type_name(s.error_name, "error", 1u64)?
+    add_member(mut types, move s.error_name.clone(), "type", 1u64)?
+    let c_mod: str = "C${s.module}"
+    for ty in types {
+        if ty == c_mod {
+            fail bad(1u64, "type `$ty` is reserved by the imported C module `$c_mod`")
+        }
+    }
+    check_c_module_names(s, c_mod)?
+    let ec: u64 = 0u64
+    while ec < s.error_cases.len() {
+        let name: str = s.error_cases[ec].name
+        check_value_name(name, s.error_name, 1u64)?
+        let sw: str = abi.internal.swift_name(name)
+        if reserved_error_case(sw) {
+            fail bad(1u64, "`${s.error_name}.${name}`: `$sw` is reserved by the generated error enum")
+        }
+        let j: u64 = 0u64
+        while j < ec {
+            if abi.internal.swift_name(s.error_cases[j].name) == sw {
+                fail bad(1u64, "`${s.error_name}`: cases `${name}` and `${s.error_cases[j].name}` are both `$sw`")
+            }
+            j += 1u64
+        }
+        ec += 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < s.funcs.len() {
+        let f: FnDecl = s.funcs[fi]
+        check_value_name(f.name, "function", 1u64)?
+        check_params(f, 1u64)?
+        if runtime_symbol(f.symbol) {
+            fail bad(1u64, "`${f.name}`: C symbol `${f.symbol}` is one of the embedding runtime declarations")
+        }
+        if f.symbol == "__blood_lock" {
+            fail bad(1u64, "`${f.name}`: C symbol `${f.symbol}` is reserved by the generated handle class")
+        }
+        if f.symbol == c_mod {
+            fail bad(1u64, "`${f.name}`: C symbol `${f.symbol}` is reserved by the imported C module `$c_mod`")
+        }
+        fi += 1u64
+    }
+    check_free_names(s)?
+    let hh: u64 = 0u64
+    while hh < s.handles.len() {
+        check_handle_names(s, s.handles[hh].clone())?
+        hh += 1u64
+    }
+}
+priv fn validate_schema(mut s: Schema) -> () fails { Fault } {
+    if s.module.len == 0u64 { fail bad(1u64, "missing `module Name`") }
+    if s.header.len == 0u64 { fail bad(1u64, "missing `header name.h`") }
+    if s.symbols.len == 0u64 { fail bad(1u64, "missing `symbols prefix_`") }
+    if s.types.len == 0u64 { fail bad(1u64, "missing `types prefix_`") }
+    if s.error_name.len == 0u64 { fail bad(1u64, "missing `error Name`") }
+    // A derived module that never throws still names its error type; the wrapper adds the
+    // protocol cases itself, so an empty closed error set is valid.
+    check_swift_names(s)?
+    let i: u64 = 0u64
+    while i < s.error_cases.len() {
+        let j: u64 = 0u64
+        while j < i {
+            if s.error_cases[j].tag == s.error_cases[i].tag { fail bad(1u64, "duplicate error tag ${s.error_cases[i].tag}") }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let flat_seen: Set<str> = Set.new()
+    let flat_memo: Map<str, FlatSummary> = Map.new()
+    let r: u64 = 0u64
+    while r < s.records.len() {
+        if s.records[r].fields.len() == 0u64 { fail bad(1u64, "record `${s.records[r].name}` has no fields") }
+        if s.records[r].flat {
+            if !flat_memo.contains_str(s.records[r].name) {
+                flat_seen.clear()
+                let _ = flat_seen.insert_str_view(s.records[r].name)
+                let summary: FlatSummary = validate_flat_fields_memo(s, s.records[r].fields, s.records[r].name, 1u64, true, mut flat_seen, mut flat_memo, 0u32)?
+                flat_memo.insert_str_view(s.records[r].name, summary)
+            }
+        } else {
+            validate_flat_fields(s, s.records[r].fields, s.records[r].name, 1u64, false)?
+        }
+        r += 1u64
+    }
+    let e: u64 = 0u64
+    while e < s.enums.len() {
+        if s.enums[e].cases.len() == 0u64 { fail bad(1u64, "enum `${s.enums[e].name}` has no cases") }
+        let a: u64 = 0u64
+        while a < s.enums[e].cases.len() {
+            let b: u64 = 0u64
+            while b < a {
+                if s.enums[e].cases[b].value == s.enums[e].cases[a].value { fail bad(1u64, "duplicate enum value ${s.enums[e].cases[a].value}") }
+                b += 1u64
+            }
+            a += 1u64
+        }
+        e += 1u64
+    }
+    let t: u64 = 0u64
+    while t < s.taggeds.len() {
+        if s.taggeds[t].variants.len() == 0u64 { fail bad(1u64, "tagged `${s.taggeds[t].name}` has no variants") }
+        let a: u64 = 0u64
+        while a < s.taggeds[t].variants.len() {
+            validate_flat_fields(s, s.taggeds[t].variants[a].fields.clone(), "${s.taggeds[t].name}.${s.taggeds[t].variants[a].name}", 1u64, false)?
+            a += 1u64
+        }
+        t += 1u64
+    }
+    // One close per handle: instance `close`, its only parameter the handle, no throws.
+    let hi: u64 = 0u64
+    while hi < s.handles.len() {
+        let hn: str = s.handles[hi].name.clone()
+        let closers: u64 = 0u64
+        let fi: u64 = 0u64
+        while fi < s.funcs.len() {
+            let f: FnDecl = s.funcs[fi]
+            if f.name == "close" && f.params.len() == 1u64 && f.error is .None && f.ret is Ret.Unit {
+                match f.params[0].ty {
+                    Ty.Handle { name } => if name == hn { closers += 1u64 },
+                    _ => (),
+                }
+            }
+            fi += 1u64
+        }
+        if closers != 1u64 { fail bad(1u64, "handle `$hn` needs exactly one `fn close(db handle $hn)`") }
+        hi += 1u64
+    }
+    // Function references and the wire-shape rules the generator can prove here.
+    let fi: u64 = 0u64
+    while fi < s.funcs.len() {
+        let f: FnDecl = s.funcs[fi]
+        if f.error is .Some(e) && e != s.error_name {
+            fail bad(1u64, "`${f.name}`: throws `$e`, but the module declares `${s.error_name}`")
+        }
+        if !f.symbol.starts_with(s.symbols) { fail bad(1u64, "`${f.name}`: C symbol `${f.symbol}` must start with `${s.symbols}`") }
+        let handles: u64 = 0u64
+        let pi: u64 = 0u64
+        while pi < f.params.len() {
+            let p: Param = f.params[pi]
+            match p.ty {
+                Ty.Handle { name } => {
+                    if !handle_exists(s, name) { fail bad(1u64, "`${f.name}.${p.name}`: unknown handle `$name`") }
+                    if pi != 0u64 { fail bad(1u64, "`${f.name}`: a handle parameter must come first") }
+                    handles += 1u64
+                }
+                Ty.Named { name } => {
+                    let input: bool = match named_kind(s, name) {
+                        .Some(NamedKind.Enum) => true,
+                        .Some(NamedKind.Record) => flat_record(s, name),
+                        .Some(NamedKind.Tagged) => false,
+                        .None => fail bad(1u64, "`${f.name}.${p.name}`: unknown type `$name`"),
+                    }
+                    if !input { fail bad(1u64, "`${f.name}.${p.name}`: a record or tagged value cannot be an input in v1 unless the schema marks it `flat`") }
+                }
+                Ty.Str | Ty.Bytes | Ty.Bool | Ty.Scalar { .. } => (),
+            }
+            pi += 1u64
+        }
+        match f.ret {
+            Ret.Unit => (),
+            Ret.Plain { ty } => {
+                if f.error is .Some(_) && flat_type(s, ty) {
+                    fail bad(1u64, "`${f.name}`: a flat record return is infallible only; return a `@repr(C)` record or the fields")
+                }
+                match ty {
+                    Ty.Handle { name } => {
+                        if !handle_exists(s, name) { fail bad(1u64, "`${f.name}`: unknown handle `$name`") }
+                        if handles > 0u64 { fail bad(1u64, "`${f.name}`: a handle factory cannot also take a handle in v1") }
+                    }
+                    Ty.Named { name } => {
+                        if named_kind(s, name) is .None {
+                            fail bad(1u64, "`${f.name}`: unknown return type `$name`")
+                        }
+                    }
+                    Ty.Str | Ty.Bytes => {
+                        if f.error is .None { fail bad(1u64, "`${f.name}`: a string or bytes return uses the out-buffer protocol and must `throws`") }
+                    }
+                    Ty.Bool | Ty.Scalar { .. } => (),
+                }
+            }
+            Ret.Optional { ty } => {
+                if f.error is .None { fail bad(1u64, "`${f.name}`: an optional return writes through the out-buffer protocol and must `throws`") }
+                if flat_type(s, ty) {
+                    fail bad(1u64, "`${f.name}`: an optional flat record return is not supported; use a `@repr(C)` record or an option of its fields")
+                }
+                match ty {
+                    Ty.Handle { .. } => fail bad(1u64, "`${f.name}`: optional handles are not supported in v1"),
+                    Ty.Named { name } => {
+                        if named_kind(s, name) is .None {
+                            fail bad(1u64, "`${f.name}`: unknown optional type `$name`")
+                        }
+                    }
+                    Ty.Str | Ty.Bytes | Ty.Bool | Ty.Scalar { .. } => (),
+                }
+            }
+        }
+        // Free and per-handle Swift names are scoped in check_free_names / check_handle_names;
+        // only exported C symbols share one global namespace.
+        let fj: u64 = 0u64
+        while fj < fi {
+            if s.funcs[fj].symbol == f.symbol { fail bad(1u64, "duplicate C symbol `${f.symbol}`") }
+            fj += 1u64
+        }
+        fi += 1u64
+    }
+    ()
+}

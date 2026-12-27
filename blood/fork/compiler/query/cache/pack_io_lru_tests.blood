@@ -1,0 +1,651 @@
+namespace blood.query;
+
+priv fn pack_test_flip_byte(path: str, at: u64) needs { std.sys.Fs } fails { std.sys.IoError, CacheFault } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.close_quiet(move fd)
+    let one = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, at, 1, mut one)? != 1 { fail CacheFault.Damaged }
+    if std.sys.Fs.write_at(fd, at, [one.view_of()[0] ^ 0xffu8])? != 1 { fail CacheFault.Storage }
+}
+
+priv fn pack_test_append(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+}
+
+priv fn pack_map_is_mapped(m: PackMap) -> bool {
+    m.backing is .Mapped { .. }
+}
+
+priv fn pack_test_truncate(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .WriteOnly)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, len)?
+}
+
+priv fn pack_test_tmp_root() -> str needs { std.os.Libc } {
+    let t1 = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? ""
+    if t1.len != 0 { return t1 }
+    let t2 = provide { std.sys.SystemEnv } { std.sys.Env.var("TEMP") } ?? ""
+    if t2.len != 0 { return t2 }
+    "/tmp"
+}
+
+priv fn pack_test_product(lo: u64) -> blood_core.Product {
+    member_product(blood_core.DefId { hi: 91, lo }, .Check)
+}
+
+priv fn pack_test_output(seed: u8, size: u64) -> blood_core.Output {
+    let bytes = Vec.filled(size, seed)
+    if size >= 4 {
+        bytes[0] = seed
+        bytes[size - 1] = seed ^ 0x5au8
+    }
+    blood_core.Output { facet: .DevInput, answer: .Ready(move bytes) }
+}
+
+priv fn pack_test_compressible(tag: u8, size: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(size)
+    for i in 0..size {
+        let cycle = (i % 32).to_u8()
+        out.push(if i == 0 || i + 1 == size { tag } else { (65u8 + (cycle ^ (tag & 7u8))) })
+    }
+    out
+}
+
+priv shareable service MmapFaultMode {
+    fn code() -> i32;
+}
+
+priv layer MmapEnosys: MmapFaultMode { fn code() -> i32 { std.os.ENOSYS } }
+priv layer MmapEnotsup: MmapFaultMode { fn code() -> i32 { std.os.ENOTSUP } }
+priv layer MmapDenied: MmapFaultMode { fn code() -> i32 { std.os.EACCES } }
+priv layer MmapEnomem: MmapFaultMode { fn code() -> i32 { std.os.ENOMEM } }
+
+priv layer MmapFaultFs: std.sys.Fs needs { std.sys.Fs, MmapFaultMode } {
+    fn mmap_ro_fd(_fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } {
+        let code = MmapFaultMode.code()
+        if code == std.os.EACCES { fail std.sys.io(std.sys.IoKind.Denied, "") }
+        fail std.sys.io(std.sys.IoKind.Other { code }, "")
+    }
+    fn allow_native_child_mutations(_dir: std.os.Fd) -> bool { false }
+    ..
+}
+
+test "parse_query_cache_cap_mb handles default, disabled, valid, and malformed values" {
+    assert DEFAULT_QUERY_CACHE_BYTES == 268_435_456u64
+    assert parse_query_cache_cap_mb("") == DEFAULT_QUERY_CACHE_BYTES
+    assert parse_query_cache_cap_mb("   \t\n ") == DEFAULT_QUERY_CACHE_BYTES
+    assert parse_query_cache_cap_mb("0") == 0u64
+    assert parse_query_cache_cap_mb("00") == 0u64
+    assert parse_query_cache_cap_mb("off") == 0u64
+    assert parse_query_cache_cap_mb(" off ") == 0u64
+    assert parse_query_cache_cap_mb("none") == 0u64
+    assert parse_query_cache_cap_mb("  none  ") == 0u64
+    // Disabled-token parsing matches `env_value_disabled` (exact lowercase).
+    assert parse_query_cache_cap_mb("OFF") == DEFAULT_QUERY_CACHE_BYTES
+    assert parse_query_cache_cap_mb("  None  ") == DEFAULT_QUERY_CACHE_BYTES
+    assert parse_query_cache_cap_mb("1") == 1_048_576u64
+    assert parse_query_cache_cap_mb("64") == 67_108_864u64
+    assert parse_query_cache_cap_mb(" 256 ") == 268_435_456u64
+    assert parse_query_cache_cap_mb("-1") == DEFAULT_QUERY_CACHE_BYTES
+    assert parse_query_cache_cap_mb("abc") == DEFAULT_QUERY_CACHE_BYTES
+    assert parse_query_cache_cap_mb("12.5") == DEFAULT_QUERY_CACHE_BYTES
+    assert parse_query_cache_cap_mb("64m") == DEFAULT_QUERY_CACHE_BYTES
+    assert parse_query_cache_cap_mb("18446744073709551615") == DEFAULT_QUERY_CACHE_BYTES
+    assert parse_query_cache_cap_mb("99999999999999999999") == DEFAULT_QUERY_CACHE_BYTES
+}
+
+test "pack_map_open maps real files on SystemFs and rejects empty reads, missing, mutated size, and symlinks" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(pack_test_tmp_root(), "b2_qpack_mmap")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+
+        // Missing file fails Missing.
+        assert (try pack_map_open(std.path.join(dir, "nope.pack"), PackExpect {})) is .Err(.Missing)
+
+        // 0-byte file opens cleanly as Empty without invoking mmap.
+        let empty_path = std.path.join(dir, "empty.pack")
+        std.sys.Fs.write(empty_path, [])?
+        let em = pack_map_open(empty_path, PackExpect { min_len: 0, exact: true })?
+        assert pack_map_is_open(em) && !pack_map_is_mapped(em) && em.id.len == 0
+        let buf = std.bytes.Bytes.new()
+        pack_map_read_into(em, 0, 0, mut buf)?
+        assert buf.len() == 0
+        assert (try pack_map_read_into(em, 0, 1, mut buf)) is .Err(.Damaged)
+        pack_map_close(mut em)
+        pack_map_close(mut em)
+        assert !pack_map_is_open(em)
+
+        // Real non-empty file maps via OS mmap and reads exact slices.
+        let path = std.path.join(dir, "data.pack")
+        let payload = std.rand.stream_bytes(17, 12288)
+        std.sys.Fs.write(path, payload.clone())?
+        let st = std.sys.Fs.stat(path)?
+        let m = pack_map_open(path, PackExpect { min_len: st.len, exact: true })?
+        assert pack_map_is_mapped(m) && m.id == pack_id_of(st)
+        pack_map_read_into(m, 0, 16, mut buf)?
+        assert std.bytes.eq(buf.view_of(), payload.view_of()[0..16])
+        pack_map_read_into(m, 4090, 20, mut buf)?
+        assert std.bytes.eq(buf.view_of(), payload.view_of()[4090..4110])
+        pack_map_read_into(m, st.len - 8, 8, mut buf)?
+        assert std.bytes.eq(buf.view_of(), payload.view_of()[st.len - 8..st.len])
+        assert (try pack_map_read_into(m, st.len - 4, 8, mut buf)) is .Err(.Damaged)
+        assert (try pack_map_read_into(m, std.u64.MAX, 1, mut buf)) is .Err(.Damaged)
+
+        // Expected size and pinned-id mismatches fail Damaged.
+        assert (try pack_map_open(path, PackExpect { min_len: st.len + 1, exact: true })) is .Err(.Damaged)
+        assert (try pack_map_open(path, PackExpect { min_len: st.len - 1, exact: true })) is .Err(.Damaged)
+        assert (try pack_map_open(path, PackExpect { min_len: st.len + 1, exact: false })) is .Err(.Damaged)
+        let wrong_id = PackId { inode: st.inode ^ 1u64, ..pack_id_of(st) }
+        assert (try pack_map_open(path, PackExpect { pinned: .Some(wrong_id) })) is .Err(.Damaged)
+
+        // Release mapping cleanly before overwrite and reopen with new contents.
+        pack_map_close(mut m)
+        assert !pack_map_is_open(m)
+        let payload2 = std.rand.stream_bytes(99, 8192)
+        std.sys.Fs.write(path, payload2.clone())?
+        let m2 = pack_map_open(path, PackExpect { min_len: 8192, exact: true })?
+        assert pack_map_is_mapped(m2)
+        pack_map_read_into(m2, 100, 64, mut buf)?
+        assert std.bytes.eq(buf.view_of(), payload2.view_of()[100..164])
+        pack_map_close(mut m2)
+
+        // Symlink rejection on POSIX (Fs.stat is lstat).
+        if std.os.target_os() < 2u8 {
+            let dfd = std.os.DirFd.open_dir(dir)?
+            defer std.os.DirFd.close_quiet(move dfd)
+            std.os.symlinkat("data.pack", dfd, "link.pack")?
+            assert (try pack_map_open(std.path.join(dir, "link.pack"), PackExpect {})) is .Err(.Damaged)
+        }
+    }
+}
+
+test "pack_map_open falls back to read_at only on ENOSYS/ENOTSUP and fails closed on other errors" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(pack_test_tmp_root(), "b2_qpack_fb")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let path = std.path.join(dir, "pack.bin")
+        let payload = std.rand.stream_bytes(33, 256)
+        std.sys.Fs.write(path, payload.clone())?
+        let buf = std.bytes.Bytes.new()
+
+        provide { MmapEnosys, MmapFaultFs } {
+            let m = pack_map_open(path, PackExpect { min_len: 256, exact: true })?
+            assert pack_map_is_open(m) && !pack_map_is_mapped(m)
+            pack_map_read_into(m, 10, 32, mut buf)?
+            assert std.bytes.eq(buf.view_of(), payload.view_of()[10..42])
+            pack_map_close(mut m)
+        }
+        provide { MmapEnotsup, MmapFaultFs } {
+            let m = pack_map_open(path, PackExpect { min_len: 256, exact: true })?
+            assert pack_map_is_open(m) && !pack_map_is_mapped(m)
+            pack_map_read_into(m, 200, 56, mut buf)?
+            assert std.bytes.eq(buf.view_of(), payload.view_of()[200..256])
+            pack_map_close(mut m)
+        }
+        provide { MmapDenied, MmapFaultFs } {
+            assert (try pack_map_open(path, PackExpect { min_len: 256, exact: true })) is .Err(.Storage)
+        }
+        provide { MmapEnomem, MmapFaultFs } {
+            assert (try pack_map_open(path, PackExpect { min_len: 256, exact: true })) is .Err(.Storage)
+        }
+    }
+}
+
+test "bounded LRU evicts blocks and objects deterministically, tracks bytes without underflow, and never evicts rows" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let request = cutoff_request()
+            let cache = engine_fresh(log_pin()?, request)
+            cache.set_cache_cap_bytes(4096)
+
+            // Seed a row and confirm its index stays untouched across heavy eviction.
+            let p1 = pack_test_product(1)
+            let p2 = pack_test_product(2)
+            let p3 = pack_test_product(3)
+            let p_big = pack_test_product(4)
+            let ord1 = cache.ordinals.ordinal(p1.subject, .None)?
+            let row_idx = ensure_row(mut cache, ord1)?
+            let k1 = output_key(p1, .DevInput)
+            let k2 = output_key(p2, .DevInput)
+            let k3 = output_key(p3, .DevInput)
+            let k_big = output_key(p_big, .DevInput)
+
+            // Blocks LRU: insert 1, 2; touch 1; insert 3 -> evicts 2.
+            cache_block_insert(mut cache, 1, Vec.filled(2000, 1u8), true)
+            cache_block_insert(mut cache, 2, Vec.filled(2000, 2u8), true)
+            assert cache.blocks_bytes == 4000 && cache.blocks.len() == 2
+            cache_block_touch(mut cache, 1)
+            cache_block_insert(mut cache, 3, Vec.filled(2000, 3u8), true)
+            assert cache.blocks_bytes == 4000 && cache.blocks.len() == 2
+            assert cache.blocks.contains(1) && !cache.blocks.contains(2) && cache.blocks.contains(3)
+            assert !cache.verified_blocks.contains(2)
+
+            // Replace block 1 with a smaller payload: exact byte tracking, zero underflow.
+            cache_block_insert(mut cache, 1, Vec.filled(500, 11u8), true)
+            assert cache.blocks_bytes == 2500
+
+            // Cross-pool LRU: insert objects until oldest block (3, tick before 1's update) is evicted.
+            cache_object_insert(mut cache, k1, pack_test_output(1, 1500))
+            assert cache.blocks_bytes == 2500 && cache.objects_bytes == 1500
+            cache_object_insert(mut cache, k2, pack_test_output(2, 1500))
+            assert !cache.blocks.contains(3) && cache.blocks.contains(1)
+            assert cache.objects.contains(k1) && cache.objects.contains(k2)
+            assert cache.blocks_bytes == 500 && cache.objects_bytes == 3000
+
+            // Touch block 1 and k1, then insert k3 -> evicts k2 (oldest).
+            cache_block_touch(mut cache, 1)
+            assert cache_object_get(mut cache, k1) is .Some(_)
+            cache_object_insert(mut cache, k3, pack_test_output(3, 1500))
+            assert !cache.objects.contains(k2) && cache.objects.contains(k1) && cache.objects.contains(k3)
+            assert cache.blocks.contains(1) && cache.blocks_bytes + cache.objects_bytes == 3500
+
+            // Replace object with smaller payload (including empty -> 1 byte floor).
+            cache_object_insert(mut cache, k1, pack_test_output(1, 0))
+            assert cache.objects_bytes == 1501
+
+            // Single entry > cap stays usable as the sole resident entry (no infinite loop).
+            cache_object_insert(mut cache, k_big, pack_test_output(9, 10000))
+            assert cache.blocks.len() == 0 && cache.blocks_bytes == 0
+            assert cache.objects.len() == 1 && cache.objects.contains(k_big) && cache.objects_bytes == 10000
+
+            // Next small entry evicts the oversized entry and restores <= cap.
+            cache_block_insert(mut cache, 10, Vec.filled(1000, 7u8), true)
+            assert cache.objects.len() == 0 && cache.objects_bytes == 0
+            assert cache.blocks.len() == 1 && cache.blocks_bytes == 1000
+
+            // Lowering cap trims immediately; 0 disables resident retention and clears both caches.
+            cache_block_insert(mut cache, 11, Vec.filled(1000, 8u8), true)
+            cache.set_cache_cap_bytes(1200)
+            assert !cache.blocks.contains(10) && cache.blocks.contains(11) && cache.blocks_bytes == 1000
+            cache_object_insert(mut cache, k_big, pack_test_output(9, 100))
+            assert cache.objects.len() == 1 && cache.objects_bytes == 100
+            cache.set_cache_cap_bytes(0)
+            assert cache.blocks.len() == 0 && cache.verified_blocks.len() == 0 && cache.blocks_bytes == 0
+            assert cache.objects.len() == 0 && cache.objects_lru.index.len() == 0 && cache.objects_bytes == 0
+            cache_block_insert(mut cache, 12, Vec.filled(8000, 9u8), true)
+            cache_object_insert(mut cache, k_big, pack_test_output(9, 100))
+            assert cache.blocks.len() == 0 && cache.verified_blocks.len() == 0 && cache.blocks_bytes == 0
+            assert cache.objects.len() == 0 && cache.objects_bytes == 0
+
+            // Retain & clear keep byte counts exact once a non-zero cap is restored.
+            cache.set_cache_cap_bytes(16384)
+            cache_block_insert(mut cache, 11, Vec.filled(1000, 8u8), true)
+            cache_block_insert(mut cache, 12, Vec.filled(8000, 9u8), true)
+            assert cache.blocks.len() == 2 && cache.blocks_bytes == 9000
+            cache_blocks_retain_le(mut cache, 11)
+            assert cache.blocks.len() == 1 && cache.blocks.contains(11) && cache.blocks_bytes == 1000
+            cache_blocks_clear(mut cache)
+            assert cache.blocks.len() == 0 && cache.blocks_bytes == 0
+
+            // An untracked directly-inserted entry in `cache.blocks` must not cause a single
+            // oversized tracked block to be immediately evicted.
+            cache.set_cache_cap_bytes(4096)
+            cache.blocks.insert(777, Vec.filled(64, 5u8))
+            cache_block_insert(mut cache, 778, Vec.filled(9000, 6u8), true)
+            assert cache.blocks.contains(777) && cache.blocks.contains(778)
+            assert cache.blocks_lru.index.len() == 1 && cache.blocks_bytes == 9000
+
+            // `cache.rows` was never evicted and kept its exact index.
+            assert cache.rows.len() == 1 && cache.rows[row_idx].ordinal == ord1
+            cache.close()
+        }
+    }
+}
+
+test "evicted blocks reload via mmap, verify corruption on disk, and unverified blocks keep per-slice digest check" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(pack_test_tmp_root(), "b2_qpack_lru_e2e")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+
+        let request = QueryRequest { cache_dir: dir.clone(), ..cutoff_request() }
+        let pin = log_pin()?
+        let writer = engine_fresh(pin, request.clone())
+        defer writer.close()
+        let wave = Wave { domains: request.domains, parameters: Map.new() }
+        let p1 = pack_test_product(1)
+        let p2 = pack_test_product(2)
+        // Compressible payloads > ANSWER_BLOCK so each lands in its own compressed answer block.
+        let out1 = blood_core.Output { facet: .DevInput, answer: .Ready(pack_test_compressible(11u8, ANSWER_BLOCK + 128)) }
+        let out2 = blood_core.Output { facet: .DevInput, answer: .Ready(pack_test_compressible(22u8, ANSWER_BLOCK + 128)) }
+        let t1 = writer.ordinals.task(p1)?
+        let t2 = writer.ordinals.task(p2)?
+        let f1 = stage_blob(mut writer, p1, out1.clone(), blood_core.projection(out1), .None)?
+        let f2 = stage_blob(mut writer, p2, out2.clone(), blood_core.projection(out2), .None)?
+        replace_memo(mut writer, t1, .Some(Memo { probe: blood_core.Probe { product: p1, domain: request.domains.check }, reads: [], peers: [], outputs: [f1] }))?
+        replace_memo(mut writer, t2, .Some(Memo { probe: blood_core.Probe { product: p2, domain: request.domains.check }, reads: [], peers: [], outputs: [f2] }))?
+        wave.computed.insert(p1, [out1.clone()])
+        wave.computed.insert(p2, [out2.clone()])
+        let extra_ps: Vec<blood_core.Product> = [pack_test_product(3), pack_test_product(4)]
+        for i in 0..extra_ps.len() {
+            let ep = extra_ps[i]
+            let eo = blood_core.Output { facet: .DevInput, answer: .Ready(pack_test_compressible((33u64 + i).to_u8(), ANSWER_BLOCK + 128)) }
+            let et = writer.ordinals.task(ep)?
+            let ef = stage_blob(mut writer, ep, eo, blood_core.projection(eo), .None)?
+            replace_memo(mut writer, et, .Some(Memo { probe: blood_core.Probe { product: ep, domain: request.domains.check }, reads: [], peers: [], outputs: [ef] }))?
+            wave.computed.insert(ep, [move eo])
+        }
+        engine_install(mut writer, request, pin.fence, mut wave)
+        assert writer.stats.install_failures == 0
+        writer.close()
+
+        let reader = open_cache(pin, request)?
+        defer reader.close()
+        assert pack_map_is_mapped(reader.ordinals.base_map)
+        let m1 = read_memo(mut reader, blood_core.Probe { product: p1, domain: request.domains.check })? ?? fail NotFound {}
+        let m2 = read_memo(mut reader, blood_core.Probe { product: p2, domain: request.domains.check })? ?? fail NotFound {}
+        assert pack_map_is_mapped(reader.maps.base)
+        let b1 = m1.outputs[0].blob
+        let b2 = m2.outputs[0].blob
+        assert b1.block != b2.block
+
+        // Tiny cap forces eviction whenever the second block is read.
+        reader.set_cache_cap_bytes(1024)
+        let k1 = output_key(p1, .DevInput)
+        let k2 = output_key(p2, .DevInput)
+        assert read_blob(mut reader, k1, b1)? == out1
+        let loads_after_1 = reader.stats.work.answer_blocks
+        assert read_blob(mut reader, k2, b2)? == out2
+        assert !reader.blocks.contains(b1.block) && !reader.objects.contains(k1)
+
+        // Reloading evicted block 1 succeeds with identical bytes and counts a block reload.
+        assert read_blob(mut reader, k1, b1)? == out1
+        assert reader.stats.work.answer_blocks > loads_after_1 + 1
+
+        // Zero cap clears resident entries, skips prefetch (>= BLOCK_PREFETCH_MIN blocks), and
+        // serves read_blob and blob_bytes without retaining blocks, verified_blocks, or objects.
+        let m3 = read_memo(mut reader, blood_core.Probe { product: extra_ps[0], domain: request.domains.check })? ?? fail NotFound {}
+        let m4 = read_memo(mut reader, blood_core.Probe { product: extra_ps[1], domain: request.domains.check })? ?? fail NotFound {}
+        reader.set_cache_cap_bytes(0)
+        assert reader.blocks.len() == 0 && reader.verified_blocks.len() == 0 && reader.objects.len() == 0
+        let before_pf = reader.stats.work.answer_blocks
+        let b3 = m3.outputs[0].blob.block
+        let b4 = m4.outputs[0].blob.block
+        assert b3 != b1.block && b3 != b2.block && b4 != b1.block && b4 != b2.block && b4 != b3
+        prefetch_blocks(mut reader, [b1.block, b2.block, b3, b4])?
+        assert reader.stats.work.answer_blocks == before_pf && reader.blocks.len() == 0
+        assert read_blob(mut reader, k1, b1)? == out1
+        assert reader.stats.work.answer_blocks == before_pf + 1
+        assert reader.blocks.len() == 0 && reader.verified_blocks.len() == 0 && reader.blocks_bytes == 0
+        assert reader.objects.len() == 0 && reader.objects_bytes == 0
+        let raw1: Vec<u8> = []
+        blob_bytes(mut reader, b1, mut raw1)?
+        assert raw1.len() == b1.len.to_u64() && blood_core.facet_digest(raw1.view_of()) == b1.digest && reader.stats.work.answer_blocks == before_pf + 2
+        assert reader.blocks.len() == 0 && reader.verified_blocks.len() == 0 && reader.blocks_bytes == 0
+        reader.set_cache_cap_bytes(1024)
+
+        // Evict block 1 again, close mappings (avoiding Windows sharing errors and POSIX-unspecified
+        // live MAP_PRIVATE visibility of in-place writes), flip one byte inside its span on disk,
+        // and verify reloading block 1 fails Damaged.
+        assert read_blob(mut reader, k2, b2)? == out2
+        assert !reader.blocks.contains(b1.block) && !reader.objects.contains(k1)
+        let span1 = reader.graph.blocks[b1.block.to_u64() - 1].span
+        assert span1.plain != 0
+        let memo_path = pack_path(reader.pack_dir, "memo", .None)
+        reader.close()
+        pack_test_flip_byte(memo_path, span1.at)?
+        assert (try read_blob(mut reader, k1, b1)) is .Err(.Damaged)
+
+        // Unverified block placed directly into `cache.blocks` still checks per-slice facet digest.
+        let unverified = blood_core.packed(log_output(77))
+        reader.blocks.insert(999, unverified.clone())
+        let bad_ref = BlobRef { block: 999, start: 0, len: unverified.len().to_u32(), digest: blood_core.digest("test.wrong", b"x") }
+        let scratch_out: Vec<u8> = []
+        assert (try blob_bytes(mut reader, bad_ref, mut scratch_out)) is .Err(.Damaged)
+        assert scratch_out.len() == 0
+    }
+}
+
+test "zstd_decode_reused recovers cleanly after corrupt, truncated, and oversized frames and shrinks huge scratch" {
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    let out: Vec<u8> = []
+    let p1 = pack_test_compressible(1u8, 4096)
+    let p2 = pack_test_compressible(2u8, 8192)
+    let p3 = pack_test_compressible(3u8, 12288)
+    let c1 = std.compress.zstd.compress(p1.view_of())
+    let c2 = std.compress.zstd.compress(p2.view_of())
+    let c3 = std.compress.zstd.compress(p3.view_of())
+    assert c1.len() < p1.len() && c2.len() < p2.len() && c3.len() < p3.len()
+
+    zstd_decode_reused(c1.view_of(), p1.len(), mut scratch, mut out)?
+    assert out == p1
+    zstd_decode_reused(c2.view_of(), p2.len(), mut scratch, mut out)?
+    assert out == p2
+
+    // Corrupt frame fails Damaged and clears output.
+    let corrupt = c2.clone()
+    corrupt[corrupt.len() / 2] = corrupt[corrupt.len() / 2] ^ 0xffu8
+    assert (try zstd_decode_reused(corrupt.view_of(), p2.len(), mut scratch, mut out)) is .Err(.Damaged)
+    assert out.len() == 0
+
+    // Bound too small (OutputTooLarge) and bound too large (length mismatch) both fail Damaged.
+    assert (try zstd_decode_reused(c3.view_of(), p3.len() - 1, mut scratch, mut out)) is .Err(.Damaged)
+    assert out.len() == 0
+    assert (try zstd_decode_reused(c3.view_of(), p3.len() + 1, mut scratch, mut out)) is .Err(.Damaged)
+    assert out.len() == 0
+
+    // Beyond QUERY_UNPACK_LIMIT fails Damaged.
+    assert (try zstd_decode_reused(c3.view_of(), QUERY_UNPACK_LIMIT + 1, mut scratch, mut out)) is .Err(.Damaged)
+    assert out.len() == 0
+
+    // Next valid frame still decodes identically using the same scratch and output buffer.
+    zstd_decode_reused(c3.view_of(), p3.len(), mut scratch, mut out)?
+    assert out == p3
+
+    // Oversized raw scratch buffer is released back to 0 capacity instead of pinned forever.
+    let raw = std.bytes.Bytes.with_capacity(PACK_SCRATCH_MAX + 64)
+    assert raw.cap() > PACK_SCRATCH_MAX
+    pack_scratch_release(mut raw)
+    assert raw.len() == 0 && raw.cap() == 0
+}
+
+test "ReadAt fallback allows append-only tail growth and rejects truncation or inode replacement" {
+    // 1. Real Cache against a SimFs append-only tail pack (`exact: false`).
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let request = cutoff_request()
+            std.sys.Fs.make_dir_all(request.cache_dir)?
+            let pin = log_pin()?
+            let writer = engine_fresh(pin, request.clone())
+            defer writer.close()
+            let wave = Wave { domains: request.domains, parameters: Map.new() }
+            let p1 = pack_test_product(10)
+            let p2 = pack_test_product(11)
+            let out1 = blood_core.Output { facet: .DevInput, answer: .Ready(std.rand.stream_bytes(7, 3 * ANSWER_BLOCK + 3)) }
+            let out2 = blood_core.Output { facet: .DevInput, answer: .Ready(std.rand.stream_bytes(8, 256)) }
+            let t1 = writer.ordinals.task(p1)?
+            let f1 = stage_blob(mut writer, p1, out1.clone(), blood_core.projection(out1), .None)?
+            replace_memo(mut writer, t1, .Some(Memo { probe: blood_core.Probe { product: p1, domain: request.domains.check }, reads: [], peers: [], outputs: [f1] }))?
+            wave.computed.insert(p1, [out1.clone()])
+            engine_install(mut writer, request, pin.fence, mut wave)
+            assert writer.stats.install_failures == 0
+
+            // Second small install appends to the tail file (`memo.a`).
+            let t2 = writer.ordinals.task(p2)?
+            let f2 = stage_blob(mut writer, p2, out2.clone(), blood_core.projection(out2), .None)?
+            replace_memo(mut writer, t2, .Some(Memo { probe: blood_core.Probe { product: p2, domain: request.domains.check }, reads: [], peers: [], outputs: [f2] }))?
+            wave.computed.insert(p2, [out2.clone()])
+            engine_install(mut writer, request, pin.fence, mut wave)
+            assert writer.stats.install_failures == 0
+            writer.close()
+
+            let seal = read_seal(request.cache_dir)?
+            assert seal.image.tail is .Some
+            let reader = open_cache(pin, request)?
+            defer reader.close()
+            let tail_path = pack_path(reader.pack_dir, "memo", seal.image.tail)
+            load_directory(mut reader)?
+            let tail_block = reader.graph.blocks[reader.graph.blocks.len() - 1].clone()
+            assert tail_block.span.at >= seal.image.base
+            let expected = cache_read_block(mut reader, seal.image, tail_block)?
+            assert pack_map_is_open(reader.maps.tail) && !pack_map_is_mapped(reader.maps.tail) && !reader.maps.tail.exact
+            let orig_len = reader.maps.tail.id.len
+
+            // Append trailing bytes (simulating a concurrent append): reading inside `[0, L)` succeeds.
+            pack_test_append(tail_path, Vec.filled(64, 0xabu8))?
+            assert cache_read_block(mut reader, seal.image, tail_block)? == expected
+
+            // Truncating below the opened length `L` fails Damaged.
+            pack_test_truncate(tail_path, orig_len - 1)?
+            assert (try cache_read_block(mut reader, seal.image, tail_block)) is .Err(.Damaged)
+        }
+    }
+
+    // 2. SystemFs under ENOSYS (`.ReadAt`) with `exact: false`: growth succeeds while `exact: true`
+    //    rejects it, and truncation or inode replacement fail Damaged.
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(pack_test_tmp_root(), "b2_qpack_tail_ra")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let path = std.path.join(dir, "memo.a")
+        let initial = std.rand.stream_bytes(51, 256)
+        std.sys.Fs.write(path, initial.clone())?
+        let buf = std.bytes.Bytes.new()
+
+        provide { MmapEnosys, MmapFaultFs } {
+            let m = pack_map_open(path, PackExpect { min_len: 256, exact: false })?
+            defer pack_map_close(mut m)
+            let m_exact = pack_map_open(path, PackExpect { min_len: 256, exact: true })?
+            defer pack_map_close(mut m_exact)
+            assert !pack_map_is_mapped(m) && !m.exact && m_exact.exact
+
+            pack_test_append(path, Vec.filled(32, 0x42u8))?
+            pack_map_read_into(m, 0, 256, mut buf)?
+            assert std.bytes.eq(buf.view_of(), initial.view_of())
+            assert (try pack_map_read_into(m_exact, 0, 256, mut buf)) is .Err(.Damaged)
+
+            // Truncate below `L` -> Damaged.
+            pack_test_truncate(path, 200)?
+            assert (try pack_map_read_into(m, 0, 200, mut buf)) is .Err(.Damaged)
+
+            // Replace via rename with a brand-new inode of size >= `L` -> Damaged.
+            let tmp = std.path.join(dir, "memo.a.new")
+            std.sys.Fs.write(tmp, Vec.filled(300, 0x11u8))?
+            std.sys.Fs.rename(tmp, path)?
+            assert (try pack_map_read_into(m, 0, 256, mut buf)) is .Err(.Damaged)
+        }
+    }
+}
+
+test "closing Cache and QuerySession releases SystemFs mappings across repeated open, rewrite, and removal" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Process.Test } {
+        let dir = std.os.temp_dir(pack_test_tmp_root(), "b2_qpack_reopen")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+
+        // 1. Open, map, close, and rewrite Cache packs twice.
+        let cache_dir = std.path.join(dir, "cache")
+        let request = QueryRequest { cache_dir: cache_dir.clone(), ..cutoff_request() }
+        let pin = log_pin()?
+        let p = pack_test_product(21)
+        for round in 0..2 {
+            std.sys.Fs.make_dir_all(cache_dir)?
+            let out = pack_test_output((round + 1).to_u8(), 2048)
+            let w = engine_fresh(pin, request.clone())
+            defer w.close()
+            let wave = Wave { domains: request.domains, parameters: Map.new() }
+            let task = w.ordinals.task(p)?
+            let facet = stage_blob(mut w, p, out.clone(), blood_core.projection(out), .None)?
+            replace_memo(mut w, task, .Some(Memo { probe: blood_core.Probe { product: p, domain: request.domains.check }, reads: [], peers: [], outputs: [facet] }))?
+            wave.computed.insert(p, [out.clone()])
+            engine_install(mut w, request, pin.fence, mut wave)
+            assert w.stats.install_failures == 0
+            w.close()
+
+            let r = open_cache(pin, request)?
+            defer r.close()
+            assert pack_map_is_mapped(r.ordinals.base_map)
+            let memo = read_memo(mut r, blood_core.Probe { product: p, domain: request.domains.check })? ?? fail NotFound {}
+            assert pack_map_is_mapped(r.maps.base)
+            assert read_blob(mut r, output_key(p, .DevInput), memo.outputs[0].blob)? == out
+            let pack_dir = r.pack_dir.clone()
+            r.close()
+            assert !pack_map_is_open(r.maps.base) && !pack_map_is_open(r.ordinals.base_map)
+
+            std.sys.Fs.write(pack_path(pack_dir, "memo", .None), [0u8])?
+            std.sys.Fs.write(pack_path(pack_dir, "intern", .None), [0u8])?
+            std.os.remove_all(cache_dir)?
+        }
+
+        // 2. Open, map, close, and rewrite QuerySession packs twice.
+        let store_dir = std.path.join(dir, "store")
+        let sess_cache = std.path.join(dir, "sess_cache")
+        std.sys.Fs.make_dir_all(sess_cache)?
+        let cuts = blood.store_v2.Cuts {}
+        blood.store_v2.initialize(store_dir, 7, "app", mut cuts)?
+        let sq = QueryRequest { cache_dir: sess_cache.clone(), ..cutoff_request() }
+        let unit = blood.ingest.SourceUnit { path: "main.blood", batch: "app", text: "namespace app;\nfn leaf() -> u64 { 7 }\n" }
+        let seed_owner = blood.store_v2.recover_tip(store_dir)?
+        let registry: Vec<blood.drive.V2Decl> = []
+        let sites = blood.drive.ImportSites {}
+        let edits = blood.drive.import_query_edits(mut seed_owner, blood.drive.QueryStd {}, blood.ingest.IngestDelta { ops: [.Upsert { unit }] }, .WhenClean, [], 1, Map.new<blood.PackageId, str>(), mut registry, mut sites)?
+        let _ = ingest_k2(mut seed_owner, move edits)?
+        let checked = QuerySession.check(move seed_owner, sq.clone())?
+        checked.close()
+        assert checked.is_clean()
+
+        let leaf_prod = member_product(blood_core.DefId { hi: 7, lo: 1 }, .Check)
+        let iq = QueryRequest { scope: .Roots([leaf_prod]), ..sq.clone() }
+        for round in 0..2 {
+            let owner = blood.store_v2.recover_tip(store_dir)?
+            let cs = QuerySession.inspect(move owner, iq.clone())?
+            defer cs.close()
+            assert cs.is_clean() && cs.reader.cache.parent is .Some
+            assert pack_map_is_mapped(cs.reader.cache.ordinals.base_map)
+            assert cs.output(leaf_prod, .TypedCore)? is .Some
+            let cs_pack_dir = cs.reader.cache.pack_dir.clone()
+            assert pack_map_is_mapped(cs.reader.cache.maps.base)
+            cs.close()
+            assert !pack_map_is_open(cs.reader.cache.maps.base) && !pack_map_is_open(cs.reader.cache.ordinals.base_map)
+            if round == 1 {
+                std.sys.Fs.write(pack_path(cs_pack_dir, "memo", .None), [0u8])?
+                std.sys.Fs.write(pack_path(cs_pack_dir, "intern", .None), [0u8])?
+            }
+        }
+        std.os.remove_all(dir)?
+    }
+}
+
+test "u16: read_blob rejects tampered unverified blocks and out-of-bounds refs directly" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let pin = log_pin()?
+            let req = cutoff_request()
+            let cache = engine_fresh(pin, req)
+            let p_ok = pack_test_product(50u64)
+            let p_bad = pack_test_product(51u64)
+            let p_oob = pack_test_product(52u64)
+            let want = log_output(77u64)
+            let packed = blood_core.packed(want.clone())
+            let digest = blood_core.facet_digest(packed.view_of())
+            let n = packed.len().to_u32()
+
+            let tampered = packed.clone()
+            tampered[tampered.len() - 1] = tampered[tampered.len() - 1] ^ 0x01u8
+            cache.blocks.insert(998u32, move tampered)
+            let bad_ref = BlobRef { block: 998u32, start: 0u32, len: n, digest }
+            assert (try read_blob(mut cache, output_key(p_bad, .DevInput), bad_ref)) is .Err(.Damaged)
+            assert cache.stats.work.blobs_read == 0u64
+
+            cache.blocks.insert(999u32, move packed)
+            let ok_ref = BlobRef { block: 999u32, start: 0u32, len: n, digest }
+            assert read_blob(mut cache, output_key(p_ok, .DevInput), ok_ref)? == want
+            assert cache.stats.work.blobs_read == 1u64
+            assert (try read_blob(mut cache, output_key(p_oob, .Signature), ok_ref)) is .Err(.Damaged)
+
+            let k_oob = output_key(p_oob, .DevInput)
+            let oob_refs: Vec<BlobRef> = [
+                BlobRef { block: 999u32, start: n, len: 1u32, digest }
+                BlobRef { block: 999u32, start: n - 1u32, len: 2u32, digest }
+                BlobRef { block: 999u32, start: std.u32.MAX, len: 1u32, digest }
+                BlobRef { block: 999u32, start: std.u32.MAX - 1u32, len: std.u32.MAX, digest }
+                BlobRef { block: 999u32, start: 0u32, len: 0u32, digest }
+                BlobRef { block: 0u32, start: 0u32, len: 1u32, digest }
+            ]
+            for r in oob_refs {
+                assert (try read_blob(mut cache, k_oob, r)) is .Err(.Damaged)
+            }
+            assert cache.stats.work.blobs_read == 1u64
+        }
+    }
+}

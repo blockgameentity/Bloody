@@ -1,0 +1,164 @@
+/// Visibility passes (`explicit-visibility` and `flip-visibility`) backed by parser-owned `Vis`
+/// and `vis_span`.
+///
+/// Only top-level items accepted by `item_takes_vis` and `struct` fields are rewritten. Top-level
+/// `test` (including `prop`), `impl` (including `priv impl`), and `@derive impl` (including
+/// `@derive priv impl`) items are skipped by both passes, so `flip-visibility` leaves `priv` on
+/// them intact; handle them explicitly before running the private-by-default cutover. Enum
+/// variants, variant fields, and `trait`/`service`/`extern`/`layer`/`impl` members (including
+/// `layer` `let` bindings, `defer`/`errdefer` cleanups, `priv` seal ops, and `priv` enum variants)
+/// are also left untouched. Bare fields inside `priv struct` are never prefixed with `pub`; in
+/// `flip-visibility`, only explicit `priv` markers on those fields are stripped. `flip-visibility`
+/// is a one-shot, non-idempotent cutover pass.
+namespace blood.rewrite
+
+@derive(Copy, Eq)
+priv enum VisMode {
+    Explicit
+    Flip
+}
+
+@derive(Copy, Eq)
+priv enum VisOwner {
+    TopLevel
+    StructField { struct_vis: blood.Vis }
+}
+
+priv fn item_takes_vis(kind: blood.SurfaceItemKind) -> bool {
+    match kind {
+        .Fn | .Sig | .Struct | .Enum | .Const
+            | .Trait | .Service | .Layer | .Bundle | .Alias => true
+        .Test | .Impl | .DerivedImpl | .LayerLet | .Cleanup => false
+    }
+}
+
+priv fn has_doc_target(docs: [blood.SurfaceDoc], target: u32) -> bool {
+    let lo: u64 = 0
+    let hi = docs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cur = docs[mid].target
+        if cur == target { return true }
+        if cur < target { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+priv fn line_break_end(text: str, at: u64) -> Option<u64> {
+    if at >= text.len() { return .None }
+    let b = text.byte(at)
+    if b == '\n' { return .Some(at + 1) }
+    if b == '\r' {
+        return .Some(if at + 1 < text.len() && text.byte(at + 1) == '\n' { at + 2 } else { at + 1 })
+    }
+    .None
+}
+
+priv fn is_non_eol_space(b: u8) -> bool {
+    std.bytes.is_space(b) && b != '\n' && b != '\r'
+}
+
+priv fn skip_non_eol_space(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && is_non_eol_space(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn rskip_non_eol_space(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && is_non_eol_space(text.byte(i - 1)) { i -= 1 }
+    i
+}
+
+priv fn skip_blank_lines(text: str, at: u64) -> u64 {
+    let pos = at
+    while pos < text.len() {
+        let ws = skip_non_eol_space(text, pos)
+        let .Some(next) = line_break_end(text, ws) else { break }
+        pos = next
+    }
+    pos
+}
+
+/// Remove blank lines inside any trailing `//` comment trivia after a deleted `priv` so a
+/// `///` doc block that targeted `priv` stays attached to the following declaration token.
+priv fn strip_doc_gap_blanks(text: str, start: u64, mut edits: Vec<SpanEdit>) {
+    let pos = start
+    while pos < text.len() {
+        let ws = skip_non_eol_space(text, pos)
+        if ws + 1 < text.len() && text.byte(ws) == '/' && text.byte(ws + 1) == '/' {
+            let i = ws + 2
+            while i < text.len() && text.byte(i) != '\n' && text.byte(i) != '\r' { i += 1 }
+            let .Some(next_line) = line_break_end(text, i) else { break }
+            let after_blanks = skip_blank_lines(text, next_line)
+            if after_blanks > next_line {
+                edits.push(SpanEdit { lo: next_line, hi: after_blanks, after: "" })
+            }
+            pos = after_blanks
+        } else {
+            break
+        }
+    }
+}
+
+priv fn push_priv_delete(
+    text: str,
+    lo: u64,
+    hi: u64,
+    docs: [blood.SurfaceDoc],
+    target: u32,
+    mut edits: Vec<SpanEdit>,
+) {
+    let after = skip_non_eol_space(text, hi)
+    let keep_doc = has_doc_target(docs, target)
+    if line_break_end(text, after) is .Some(eol_end) {
+        let before = rskip_non_eol_space(text, lo)
+        let alone = before == 0 || text.byte(before - 1) == '\n' || text.byte(before - 1) == '\r'
+        if alone {
+            let end = if keep_doc { skip_blank_lines(text, eol_end) } else { eol_end }
+            edits.push(SpanEdit { lo: before, hi: end, after: "" })
+            if keep_doc { strip_doc_gap_blanks(text, end, mut edits) }
+        } else {
+            edits.push(SpanEdit { lo: before, hi: after, after: "" })
+        }
+        return
+    }
+    edits.push(SpanEdit { lo, hi: after, after: "" })
+    if keep_doc { strip_doc_gap_blanks(text, after, mut edits) }
+}
+
+priv fn push_vis_edit(
+    text: str,
+    docs: [blood.SurfaceDoc],
+    vis: blood.Vis,
+    sp: Option<blood.TextSpan>,
+    mode: VisMode,
+    owner: VisOwner,
+    mut edits: Vec<SpanEdit>,
+) {
+    let .Some(s) = sp else { return }
+    let lo = s.lo.to_u64()
+    let hi = s.hi.to_u64()
+    match (vis, mode, owner) {
+        (.Bare, _, .StructField { struct_vis: .Private }) => ()
+        (.Bare, _, _) => edits.push(SpanEdit { lo, hi: lo, after: "pub " })
+        (.Private, .Flip, _) => push_priv_delete(text, lo, hi, docs, s.lo, mut edits)
+        _ => ()
+    }
+}
+
+priv fn rewrite_visibility(text: str, tree: blood.Surface, mode: VisMode) -> Vec<SpanEdit> {
+    let docs = tree.docs.view_of()
+    let edits: Vec<SpanEdit> = []
+    for it in tree.items {
+        if !item_takes_vis(it.kind) { continue }
+        push_vis_edit(text, docs, it.vis, it.vis_span, mode, .TopLevel, mut edits)
+        if it.kind is .Struct { fields } {
+            let owner = VisOwner.StructField { struct_vis: it.vis }
+            for f in fields {
+                push_vis_edit(text, docs, f.vis, f.vis_span, mode, owner, mut edits)
+            }
+        }
+    }
+    edits
+}

@@ -1,0 +1,554 @@
+/// Hostname and IP-literal resolution as a capability (`std.sys.Dns`): a live OS
+/// `getaddrinfo` layer (`std.sys.Dns.Live`, calling `wsa_ensure()` first on Windows) and a pure
+/// in-memory mock layer (`std.sys.Dns.Memory`) for deterministic offline tests.
+///
+/// Linux glibc and musl place `ai_addr` before `ai_canonname`. Android's Bionic shares the
+/// Linux OS tag but uses Darwin's pointer order. Win64 also uses Darwin's order and widens
+/// `ai_addrlen` to an 8-byte `size_t`. See `std/os/sys_abi_tests.blood` for the header checks.
+namespace std;
+
+/// Maximum length of a DNS hostname in bytes (RFC 1035 §2.3.4).
+pub const std.sys.DNS_MAX_HOST_LEN: u64 = 253;
+
+/// Minimum byte length of `struct sockaddr_in` and `struct sockaddr_in6` (same on Linux, Darwin,
+/// and Windows).
+pub const std.sys.SOCKADDR_IN_LEN: u32 = 16;
+pub const std.sys.SOCKADDR_IN6_LEN: u32 = 28;
+/// Byte offset of `sin_addr` in `struct sockaddr_in` and `sin6_addr` in `struct sockaddr_in6`.
+pub const std.sys.SIN_ADDR_OFF: u64 = 4;
+pub const std.sys.SIN6_ADDR_OFF: u64 = 8;
+
+/// `getaddrinfo` `EAI_*` error codes for a target OS (`0` Linux, `1` Darwin, `2` Windows).
+@derive(Copy)
+priv struct DnsEaiConsts {
+    badflags: i32,
+    noname: i32,
+    again: i32,
+    fail_code: i32,
+    nodata: i32,
+    family: i32,
+    socktype: i32,
+    service: i32,
+    memory: i32,
+    system: i32,
+    overflow: i32,
+}
+
+/// Canonical `EAI_*` codes for target OS `os`.
+priv fn dns_eai_for_os(os: std.os.Os) -> DnsEaiConsts {
+    match os {
+        .Windows => DnsEaiConsts {
+            badflags: 10022,
+            noname: 11001,
+            again: 11002,
+            fail_code: 11003,
+            nodata: 11001,
+            family: 10047,
+            socktype: 10044,
+            service: 10109,
+            memory: 8,
+            system: -11,
+            overflow: -12,
+        },
+        .Linux => DnsEaiConsts {
+            badflags: -1,
+            noname: -2,
+            again: -3,
+            fail_code: -4,
+            nodata: -5,
+            family: -6,
+            socktype: -7,
+            service: -8,
+            memory: -10,
+            system: -11,
+            overflow: -12,
+        },
+        .MacOs | .Wasm => DnsEaiConsts {
+            badflags: 3,
+            noname: 8,
+            again: 2,
+            fail_code: 4,
+            nodata: 7,
+            family: 5,
+            socktype: 10,
+            service: 9,
+            memory: 6,
+            system: 11,
+            overflow: 14,
+        },
+    }
+}
+
+/// `getaddrinfo` error codes (`<netdb.h>` / `<ws2tcpip.h>`): negative under Linux glibc, small
+/// positive values on Darwin, Winsock error codes on Windows.
+pub const std.sys.EAI_BADFLAGS: i32 = dns_eai_for_os(std.os.target()).badflags;
+pub const std.sys.EAI_NONAME: i32 = dns_eai_for_os(std.os.target()).noname;
+pub const std.sys.EAI_AGAIN: i32 = dns_eai_for_os(std.os.target()).again;
+pub const std.sys.EAI_FAIL: i32 = dns_eai_for_os(std.os.target()).fail_code;
+pub const std.sys.EAI_NODATA: i32 = dns_eai_for_os(std.os.target()).nodata;
+pub const std.sys.EAI_FAMILY: i32 = dns_eai_for_os(std.os.target()).family;
+pub const std.sys.EAI_SOCKTYPE: i32 = dns_eai_for_os(std.os.target()).socktype;
+pub const std.sys.EAI_SERVICE: i32 = dns_eai_for_os(std.os.target()).service;
+pub const std.sys.EAI_MEMORY: i32 = dns_eai_for_os(std.os.target()).memory;
+pub const std.sys.EAI_SYSTEM: i32 = dns_eai_for_os(std.os.target()).system;
+pub const std.sys.EAI_OVERFLOW: i32 = dns_eai_for_os(std.os.target()).overflow;
+
+/// Why resolving a host name through `std.sys.Dns` failed.
+@derive(std.Eq, std.Show)
+pub enum std.sys.DnsError {
+    /// Host name is empty, over 253 bytes, or contains a NUL, whitespace, or ASCII control byte.
+    InvalidHost { host: str },
+    /// Host name does not exist or yielded no usable IPv4/IPv6 address (`EAI_NONAME`, `EAI_NODATA`).
+    NotFound { host: str },
+    /// Transient name-resolution failure (`EAI_AGAIN`).
+    TemporaryFailure { host: str },
+    /// Non-recoverable name-server failure (`EAI_FAIL`).
+    ServerFailure { host: str },
+    /// Resolver failed to allocate memory (`EAI_MEMORY`).
+    OutOfMemory { host: str },
+    /// Any other `getaddrinfo` failure, carrying the host's raw `EAI_*` / Winsock code.
+    Platform { host: str, code: i32 },
+}
+
+/// C `struct addrinfo` / Win64 `ADDRINFOA` (48 bytes, 8-aligned on LP64 Linux x86-64/aarch64,
+/// Darwin arm64/x86-64, and Win64 x86-64/arm64).
+///
+/// The two 8-byte pointers at offsets 24 and 32 depend on the C library:
+/// - Linux (glibc or musl): `ptr_24` is `ai_addr`, `ptr_32` is `ai_canonname`.
+/// - Android (Bionic) and Darwin: `ptr_24` is `ai_canonname`, `ptr_32` is `ai_addr`.
+/// - Windows (`_WIN64` `ADDRINFOA`): `addrlen`+`pad` is 8-byte `size_t ai_addrlen` at 16,
+///   `ptr_24` is `ai_canonname`, `ptr_32` is `ai_addr`.
+/// `hints` leaves both zero.
+@derive(Copy)
+@repr(C)
+pub struct std.sys.CAddrInfo {
+    flags: i32,
+    family: i32,
+    socktype: i32,
+    protocol: i32,
+    addrlen: u32,
+    pad: u32,
+    ptr_24: u64,
+    ptr_32: u64,
+    next: u64,
+}
+
+/// Byte offsets of `struct addrinfo` / `ADDRINFOA` fields for a target OS.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.sys.AddrInfoLayout {
+    size: u64,
+    flags_off: u64,
+    family_off: u64,
+    socktype_off: u64,
+    protocol_off: u64,
+    addrlen_off: u64,
+    addr_off: u64,
+    canonname_off: u64,
+    next_off: u64,
+}
+
+/// Default `struct addrinfo` / `ADDRINFOA` layout for `os` (`.Linux` assumes glibc or musl).
+pub fn std.sys.addrinfo_layout_for_os(os: std.os.Os) -> std.sys.AddrInfoLayout {
+    let linux_order: bool = os is .Linux
+    std.sys.AddrInfoLayout {
+        size: 48u64,
+        flags_off: 0u64,
+        family_off: 4u64,
+        socktype_off: 8u64,
+        protocol_off: 12u64,
+        addrlen_off: 16u64,
+        addr_off: if linux_order { 24u64 } else { 32u64 },
+        canonname_off: if linux_order { 32u64 } else { 24u64 },
+        next_off: 40u64,
+    }
+}
+
+/// Android shares the Linux tag. With `AI_CANONNAME` off, Bionic leaves the first pointer
+/// null, while glibc and musl put the required socket address there. Select once per list
+/// without dereferencing either pointer. Musl can populate both slots.
+priv fn linux_addrinfo_layout(ptr_24: u64) -> std.sys.AddrInfoLayout {
+    if ptr_24 == 0 { std.sys.addrinfo_layout_for_os(.MacOs) } else { std.sys.addrinfo_layout_for_os(.Linux) }
+}
+
+/// Default layout for this OS tag ([[std.sys.addrinfo_layout_for_os]]). On `.Linux`, this uses
+/// glibc/musl offsets (`ai_addr` at 24, `ai_canonname` at 32); Android's Bionic swaps those two
+/// pointers (`ai_canonname` at 24, `ai_addr` at 32), so Linux-tagged callers parsing raw
+/// `addrinfo` results with `AI_CANONNAME` unset select the swapped layout when the pointer at
+/// offset 24 is null (musl may populate both slots).
+pub fn std.sys.addrinfo_layout() -> std.sys.AddrInfoLayout {
+    std.sys.addrinfo_layout_for_os(std.os.target())
+}
+
+/// Validates `host` before any resolver call: rejects empty, `> 253` bytes, embedded NUL,
+/// ASCII whitespace (`<= 0x20`), and DEL (`0x7f`) with `DnsError.InvalidHost`.
+pub fn std.sys.dns_validate_host(host: str) fails { std.sys.DnsError } {
+    if host.len == 0 || host.len > std.sys.DNS_MAX_HOST_LEN {
+        fail std.sys.DnsError.InvalidHost { host: host.clone() }
+    }
+    for i in 0..host.len {
+        let b: u8 = host.byte(i)
+        if b <= ' ' || b == 127u8 {
+            fail std.sys.DnsError.InvalidHost { host: host.clone() }
+        }
+    }
+}
+
+/// Maps a non-zero `getaddrinfo` return `code` to `DnsError` for target OS `os`.
+pub fn std.sys.dns_error_of_for_os(os: std.os.Os, host: str, code: i32) -> std.sys.DnsError {
+    let eai: DnsEaiConsts = dns_eai_for_os(os)
+    // Windows aliases EAI_NODATA to 11001 (WSAHOST_NOT_FOUND); keep 11004 (WSANO_DATA) as NotFound.
+    if code == eai.noname || code == eai.nodata || (os is .Windows && code == 11004i32) {
+        std.sys.DnsError.NotFound { host: host.clone() }
+    } else if code == eai.again {
+        std.sys.DnsError.TemporaryFailure { host: host.clone() }
+    } else if code == eai.fail_code {
+        std.sys.DnsError.ServerFailure { host: host.clone() }
+    } else if code == eai.memory {
+        std.sys.DnsError.OutOfMemory { host: host.clone() }
+    } else {
+        std.sys.DnsError.Platform { host: host.clone(), code }
+    }
+}
+
+/// Maps a non-zero `getaddrinfo` return `code` on this target OS to `DnsError`.
+pub fn std.sys.dns_error_of(host: str, code: i32) -> std.sys.DnsError {
+    std.sys.dns_error_of_for_os(std.os.target(), host, code)
+}
+
+/// Formats four IPv4 address octets in canonical dotted-quad text (`127.0.0.1`).
+pub fn std.sys.format_ipv4(octets: [u8; 4]) -> str {
+    std.sys.Ipv4Addr.from_octets(octets).text()
+}
+
+/// Formats sixteen IPv6 address bytes in canonical RFC 5952 text (lowercase hex, no leading
+/// zeros, first longest run of two or more zero groups collapsed to `::`, and IPv4-mapped
+/// `::ffff:a.b.c.d`).
+pub fn std.sys.format_ipv6(bytes: [u8; 16]) -> str {
+    std.sys.Ipv6Addr.from_octets(bytes).text()
+}
+
+/// Appends `addr` to `out` unless an identical address is already present.
+priv fn push_unique_addr(mut out: Vec<str>, move addr: str) {
+    for existing in out {
+        if existing == addr { return }
+    }
+    out.push(move addr)
+}
+
+/// ASCII-lowercased copy of `s` for case-insensitive DNS name matching (RFC 1035 §2.3.3).
+priv fn dns_ascii_lower(s: str) -> str {
+    provide { Arena } {
+        let buf: [u8] = std.slice.new<u8>(s.len, 0u8)
+        for i in 0..s.len {
+            buf[i] = std.text.ascii_lower(s.byte(i))
+        }
+        try { std.bytes.to_str(buf)? } catch { std.Malformed { .. } => s.clone() }
+    }
+}
+
+/// Hostname and IP-literal resolution to canonical IPv4 / IPv6 text addresses.
+pub shareable service std.sys.Dns default std.sys.Dns.Live {
+    /// Resolves `host` to one or more canonical address strings (dotted-quad IPv4 and RFC 5952
+    /// IPv6), preserving resolver order without duplicates.
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError };
+}
+
+/// POSIX `getaddrinfo(3)` / `freeaddrinfo(3)` bindings.
+///
+/// `getaddrinfo` returns `0` on success or a platform `EAI_*` code directly (negative on Linux
+/// glibc, positive on Darwin), never `-1` with `errno`, so it omits `fails { std.os.Errno }`.
+/// Windows calls Winsock2 `getaddrinfo` / `freeaddrinfo` via `std/sys/pal/win/net.blood` after
+/// `std.sys.wsa_ensure()`.
+/// `shareable`: `getaddrinfo` and `freeaddrinfo` are POSIX MT-Safe.
+@target(os = "linux", os = "macos", os = "wasm")
+priv shareable extern service std.sys.DnsSys {
+    fn getaddrinfo(
+        node: std.ffi.CStr,
+        service: Option<std.ffi.Ptr<u8>>,
+        hints: std.sys.CAddrInfo,
+        mut res: Option<std.ffi.Ptr<std.sys.CAddrInfo>>,
+    ) -> i32 = "getaddrinfo";
+    fn freeaddrinfo(res: std.ffi.Ptr<std.sys.CAddrInfo>) = "freeaddrinfo";
+}
+
+/// Walks the `struct addrinfo` / `ADDRINFOA` linked list rooted at `head_addr` and extracts
+/// unique canonical IPv4 and IPv6 text addresses in resolver order.
+priv fn collect_addrinfo(head_addr: u64, layout: std.sys.AddrInfoLayout) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let cur: u64 = head_addr
+    while cur != 0u64 {
+        let family: i32 = std.rt.dns_read_u32_le(cur, layout.family_off).to_i32()
+        let addrlen: u64 = if std.os.target() is .Windows {
+            std.rt.dns_read_u64(cur, layout.addrlen_off)
+        } else {
+            std.rt.dns_read_u32_le(cur, layout.addrlen_off).to_u64()
+        }
+        let sa: u64 = std.rt.dns_read_u64(cur, layout.addr_off)
+        if sa != 0u64 {
+            if family == std.os.AF_INET && addrlen >= std.sys.SOCKADDR_IN_LEN.to_u64() {
+                let ip4: [u8; 4] = std.rt.dns_read_ipv4(sa, std.sys.SIN_ADDR_OFF)
+                push_unique_addr(mut out, move std.sys.format_ipv4(ip4))
+            } else if family == std.os.AF_INET6 && addrlen >= std.sys.SOCKADDR_IN6_LEN.to_u64() {
+                let ip6: [u8; 16] = std.rt.dns_read_ipv6(sa, std.sys.SIN6_ADDR_OFF)
+                push_unique_addr(mut out, move std.sys.format_ipv6(ip6))
+            }
+        }
+        cur = std.rt.dns_read_u64(cur, layout.next_off)
+    }
+    out
+}
+
+priv fn dns_enter_blocking() -> std.rt.BlockToken {
+    if std.os.target() is .Wasm {
+        std.rt.block_token_none()
+    } else {
+        std.rt.enter_blocking(std.rt.BlockKind.Syscall)
+    }
+}
+
+/// The machine's resolver via `getaddrinfo`. Calls `std.sys.wsa_ensure()` first on Windows and
+/// frees the `addrinfo` list via `freeaddrinfo` on every exit path once `getaddrinfo` succeeds.
+/// Brackets `getaddrinfo` with `std.rt.enter_blocking` / `std.rt.exit_blocking` on non-Wasm
+/// targets so blocking DNS calls release their `PoolTasks` runnable slot.
+pub layer std.sys.Dns.Live: std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        std.sys.dns_validate_host(host)?
+        let hints: std.sys.CAddrInfo = std.sys.CAddrInfo {
+            flags: 0,
+            family: std.os.AF_UNSPEC,
+            socktype: std.os.SOCK_STREAM,
+            protocol: 0,
+            addrlen: 0u32,
+            pad: 0u32,
+            ptr_24: 0u64,
+            ptr_32: 0u64,
+            next: 0u64,
+        }
+        if std.os.target() is .Windows {
+            try {
+                std.sys.wsa_ensure()?
+            } catch {
+                std.os.Errno { code } => fail if code == std.os.ENOMEM {
+                    std.sys.DnsError.OutOfMemory { host: host.clone() }
+                } else {
+                    std.sys.DnsError.Platform { host: host.clone(), code }
+                },
+            }
+            let res_addr: u64 = 0u64
+            let rc: i32 = provide { Arena } {
+                let cnode: std.ffi.CStr = try {
+                    std.ffi.CStr.from_str(host)?
+                } catch {
+                    std.Malformed { .. } => fail std.sys.DnsError.InvalidHost { host: host.clone() },
+                }
+                let tok: std.rt.BlockToken = dns_enter_blocking()
+                defer std.rt.exit_blocking(tok)
+                std.rt.win_net_getaddrinfo(cnode, hints, mut res_addr)
+            }
+            if rc != 0i32 {
+                fail std.sys.dns_error_of(host, rc)
+            }
+            if res_addr == 0u64 {
+                fail std.sys.DnsError.NotFound { host: host.clone() }
+            }
+            defer {
+                std.rt.win_net_freeaddrinfo(res_addr)
+            }
+            let out: Vec<str> = collect_addrinfo(res_addr, std.sys.addrinfo_layout())
+            if out.len() == 0 {
+                fail std.sys.DnsError.NotFound { host: host.clone() }
+            }
+            return out
+        }
+        let res: Option<std.ffi.Ptr<std.sys.CAddrInfo>> = Option.None
+        let rc: i32 = provide { Arena } {
+            let cnode: std.ffi.CStr = try {
+                std.ffi.CStr.from_str(host)?
+            } catch {
+                std.Malformed { .. } => fail std.sys.DnsError.InvalidHost { host: host.clone() },
+            }
+            let tok: std.rt.BlockToken = dns_enter_blocking()
+            defer std.rt.exit_blocking(tok)
+            provide { std.sys.DnsSys } {
+                std.sys.DnsSys.getaddrinfo(cnode, Option.None, hints, mut res)
+            }
+        }
+        if rc != 0 {
+            fail std.sys.dns_error_of(host, rc)
+        }
+        let Option.Some(head) = res else {
+            fail std.sys.DnsError.NotFound { host: host.clone() }
+        }
+        defer {
+            provide { std.sys.DnsSys } { std.sys.DnsSys.freeaddrinfo(head) }
+        }
+        let layout = if std.os.linux() {
+            linux_addrinfo_layout(std.rt.dns_read_u64(head.raw(), 24))
+        } else {
+            std.sys.addrinfo_layout()
+        }
+        let out: Vec<str> = collect_addrinfo(head.raw(), layout)
+        if out.len() == 0 {
+            fail std.sys.DnsError.NotFound { host: host.clone() }
+        }
+        out
+    }
+}
+
+/// In-memory DNS records for `std.sys.Dns.Memory`.
+pub struct std.sys.DnsRecords {
+    entries: Map<str, Vec<str>>,
+    errors: Map<str, std.sys.DnsError>,
+}
+
+/// Control surface paired with `std.sys.Dns.Memory`: seeds addresses or simulated failures inside a
+/// `provide { std.sys.Dns.Memory } { .. }` block without any network or OS call. Custom resolver
+/// tests can shadow `std.sys.Dns` inside `provide { std.sys.Dns.Memory }` and read the outer seeded
+/// table via `std.sys.DnsTable.lookup`.
+pub shareable service std.sys.DnsTable {
+    fn lookup(host: str) -> Vec<str> fails { std.sys.DnsError };
+    fn set(host: str, addrs: Vec<str>);
+    fn set_error(host: str, err: std.sys.DnsError);
+    fn remove(host: str);
+    fn clear();
+}
+
+priv fn empty_dns_records() -> std.sys.DnsRecords {
+    std.sys.DnsRecords {
+        entries: Map.new<str, Vec<str>>(),
+        errors: Map.new<str, std.sys.DnsError>(),
+    }
+}
+
+priv fn mem_dns_lookup(
+    store: std.sync.Shared<std.sync.Mutex<std.sys.DnsRecords>>,
+    host: str,
+) -> Vec<str> fails { std.sys.DnsError } {
+    std.sys.dns_validate_host(host)?
+    let key: str = dns_ascii_lower(host)
+    let got: Result<Vec<str>, std.sys.DnsError> = Result<Vec<str>, std.sys.DnsError>.Err {
+        error: std.sys.DnsError.NotFound { host: host.clone() },
+    }
+    std.sync.Shared.with_mutex<std.sys.DnsRecords, ()>(store, |mut rec: std.sys.DnsRecords| {
+        let maybe_err: Option<std.sys.DnsError> = try {
+            Option.Some(rec.errors.get(key)?)
+        } catch {
+            NotFound {} => Option.None,
+        }
+        let found: Option<Vec<str>> = try {
+            Option.Some(rec.entries.get(key)?)
+        } catch {
+            NotFound {} => Option.None,
+        }
+        got = match maybe_err {
+            Option.Some(err) => Result<Vec<str>, std.sys.DnsError>.Err(err),
+            Option.None => match found {
+                Option.Some(addrs) => if addrs.len() > 0 {
+                    Result<Vec<str>, std.sys.DnsError>.Ok(addrs)
+                } else {
+                    Result<Vec<str>, std.sys.DnsError>.Err(std.sys.DnsError.NotFound { host: host.clone() })
+                },
+                Option.None => Result<Vec<str>, std.sys.DnsError>.Err(std.sys.DnsError.NotFound { host: host.clone() }),
+            },
+        }
+    })
+    match got {
+        Result.Ok(value) => value,
+        Result.Err(error) => fail error,
+    }
+}
+
+priv fn mem_dns_set(store: std.sync.Shared<std.sync.Mutex<std.sys.DnsRecords>>, host: str, addrs: Vec<str>) {
+    let key: str = dns_ascii_lower(host)
+    let unique: Vec<str> = Vec.new<str>()
+    for i in 0..addrs.len() {
+        push_unique_addr(mut unique, move addrs[i].clone())
+    }
+    std.sync.Shared.with_mutex<std.sys.DnsRecords, ()>(store, |mut rec: std.sys.DnsRecords| {
+        let _ = rec.errors.remove(key)
+        rec.entries.insert(key.clone(), unique.clone())
+    })
+}
+
+priv fn mem_dns_set_error(store: std.sync.Shared<std.sync.Mutex<std.sys.DnsRecords>>, host: str, err: std.sys.DnsError) {
+    let key: str = dns_ascii_lower(host)
+    std.sync.Shared.with_mutex<std.sys.DnsRecords, ()>(store, |mut rec: std.sys.DnsRecords| {
+        let _ = rec.entries.remove(key)
+        rec.errors.insert(key.clone(), err.clone())
+    })
+}
+
+priv fn mem_dns_remove(store: std.sync.Shared<std.sync.Mutex<std.sys.DnsRecords>>, host: str) {
+    let key: str = dns_ascii_lower(host)
+    std.sync.Shared.with_mutex<std.sys.DnsRecords, ()>(store, |mut rec: std.sys.DnsRecords| {
+        let _ = rec.entries.remove(key)
+        let _ = rec.errors.remove(key)
+    })
+}
+
+priv fn mem_dns_clear(store: std.sync.Shared<std.sync.Mutex<std.sys.DnsRecords>>) {
+    std.sync.Shared.with_mutex<std.sys.DnsRecords, ()>(store, |mut rec: std.sys.DnsRecords| {
+        if rec.entries.len() > 0 || rec.errors.len() > 0 { rec = empty_dns_records() }
+    })
+}
+
+/// Pure in-memory `std.sys.Dns` and `std.sys.DnsTable` for offline deterministic unit tests.
+/// Provide `std.sys.Dns.Memory` alone — each `provide` owns a fresh table shared by `std.sys.Dns`
+/// and `std.sys.DnsTable`, released automatically when the scope ends. Host names are validated
+/// with `dns_validate_host` and matched ASCII case-insensitively. For custom resolver tests over a
+/// separately seeded table, provide `std.sys.Dns.Memory` on the outside and a narrower
+/// `std.sys.Dns` wrapper inside it (forwarding `std.sys.DnsTable` or outer `std.sys.Dns`).
+pub layer std.sys.Dns.Memory: std.sys.Dns, std.sys.DnsTable {
+    let store: std.sync.Shared<std.sync.Mutex<std.sys.DnsRecords>> =
+        std.sync.Shared.new_mutex<std.sys.DnsRecords>(empty_dns_records())
+
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } { mem_dns_lookup(store, host)? }
+    fn lookup(host: str) -> Vec<str> fails { std.sys.DnsError } { mem_dns_lookup(store, host)? }
+    fn set(host: str, addrs: Vec<str>) { mem_dns_set(store, host, addrs) }
+    fn set_error(host: str, err: std.sys.DnsError) { mem_dns_set_error(store, host, err) }
+    fn remove(host: str) { mem_dns_remove(store, host) }
+    fn clear() { mem_dns_clear(store) }
+}
+
+namespace std.rt;
+
+@overflow(trap) priv fn dns_load_u8(base: u64, off: u64) -> u8 = @intrinsic("rt_load_u8");
+@overflow(trap) priv fn dns_load_u64(base: u64, off: u64) -> u64 = @intrinsic("rt_load_u64");
+
+/// Reads a little-endian `u32` at `base + off` from a C-owned struct (`struct addrinfo`).
+@overflow(trap)
+pub fn dns_read_u32_le(base: u64, off: u64) -> u32 {
+    dns_load_u8(base, off).to_u32()
+        | (dns_load_u8(base, off + 1u64).to_u32() << 8u32)
+        | (dns_load_u8(base, off + 2u64).to_u32() << 16u32)
+        | (dns_load_u8(base, off + 3u64).to_u32() << 24u32)
+}
+
+/// Reads an 8-byte aligned pointer / word at `base + off` from a C-owned struct.
+@overflow(trap)
+pub fn dns_read_u64(base: u64, off: u64) -> u64 {
+    dns_load_u64(base, off)
+}
+
+/// Copies 4 IPv4 address bytes from `sa + off` (`sockaddr_in.sin_addr`).
+@overflow(trap)
+pub fn dns_read_ipv4(sa: u64, off: u64) -> [u8; 4] {
+    [
+        dns_load_u8(sa, off),
+        dns_load_u8(sa, off + 1u64),
+        dns_load_u8(sa, off + 2u64),
+        dns_load_u8(sa, off + 3u64),
+    ]
+}
+
+/// Copies 16 IPv6 address bytes from `sa + off` (`sockaddr_in6.sin6_addr`).
+@overflow(trap)
+pub fn dns_read_ipv6(sa: u64, off: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        out[i] = dns_load_u8(sa, off + i)
+    }
+    out
+}
+
+namespace std;

@@ -1,0 +1,504 @@
+/// Bidirectional checking direction, deferred obligation worklist, and per-body Elab state
+/// (embedded directly in `State` so concrete bodies pay zero allocation).
+namespace blood.check;
+
+/// Synthesize a type from the expression, or check it against an expected one and say why. The
+/// expected type is an id in the body's one table (arena.blood), closed or still open.
+@derive(Copy)
+pub enum Mode {
+    Synth
+    Check { expected: blood.TyId, origin: ExpectOrigin }
+}
+
+pub fn Mode.expected(m: Mode) -> Option<blood.TyId> {
+    match m {
+        Mode.Check { expected, .. } => Option.Some(expected)
+        Mode.Synth => Option<blood.TyId>.None
+    }
+}
+
+/// Why the expected type is expected, when there is one.
+pub fn Mode.origin(m: Mode) -> Option<ExpectOrigin> {
+    match m {
+        Mode.Synth => Option<ExpectOrigin>.None
+        Mode.Check { origin, .. } => Option.Some(origin)
+    }
+}
+
+pub fn Mode.from_hint(hint: Option<blood.TyId>, origin: ExpectOrigin) -> Mode {
+    match hint {
+        Option.Some(expected) => Mode.Check { expected, origin }
+        Option.None => Mode.Synth
+    }
+}
+
+/// The expected type closed, when it is: an open one (a variable not bound yet) is None.
+pub fn Mode.closed(mut s: State, m: Mode) -> Option<blood.TyId> fails { blood.Unsupported } {
+    match m {
+        Mode.Synth => Option<blood.TyId>.None
+        Mode.Check { expected, .. } => elab_try_zonk(mut s, expected)?
+    }
+}
+
+@derive(Eq, Ord, std.Hash, Show, Copy)
+pub struct ObligationId { priv raw: u32 }
+impl blood.Ordinal for ObligationId {
+    @inline fn of(value: u64) -> Self { ObligationId { raw: blood.ordinal_word(value) } }
+    @inline fn index(id: Self) -> u64 { id.raw.to_u64() }
+}
+
+/// `result` is the caller's expected result type, `None` when it knows none: never a guess.
+/// `at` is the dot call, where an unsettled choice is reported.
+pub struct DotAsk { recv: blood.TyId, member: str, result: Option<blood.TyId>, at: blood.Site }
+
+/// One receiver's candidates at the start of a solve pass. A binding made during the
+/// pass may reveal the head, but only the next lookup can establish that it has no method.
+pub enum DotLookup { Pending, Complete { dots: Vec<DotEntry> } }
+
+/// `origin` is where the coercion was queued, so an unsettled one reports its own expression.
+pub enum Obligation {
+    DotChoice { ask: DotAsk }
+    Coerce { actual: blood.TyId, want: blood.TyId, rel: Rel, origin: ExpectOrigin }
+}
+
+pub enum ObStatus { Pending, Solved, Chose { target: u32 }, Ambiguous { targets: Vec<u32> }, Failed }
+
+/// Whether the step has not settled yet (a pending or ambiguous choice is retried).
+pub fn ObStatus.is_open(s: ObStatus) -> bool {
+    match s { ObStatus.Pending | ObStatus.Ambiguous { .. } => true, _ => false }
+}
+
+/// Whether the step settled to a final answer (solved or chosen).
+pub fn ObStatus.is_settled(s: ObStatus) -> bool {
+    match s { ObStatus.Solved | ObStatus.Chose { .. } => true, _ => false }
+}
+
+pub struct Obligations { items: Vec<Obligation> = [], status: Vec<ObStatus> = [] }
+
+@derive(Copy)
+pub struct SolveReport { passes: u64, solved: u64, ambiguous: u64, failed: u64, stuck: u64 }
+
+pub fn Obligations.new() -> Obligations { Obligations {} }
+
+priv fn ob_push_owned(mut obs: Obligations, move o: Obligation) -> ObligationId {
+    let id: ObligationId = blood.Ordinal.of(obs.items.len())
+    obs.items.push(move o); obs.status.push(ObStatus.Pending)
+    id
+}
+
+pub fn Obligations.push(mut obs: Obligations, move o: Obligation) -> ObligationId {
+    ob_push_owned(mut obs, move o)
+}
+
+/// Step `id` once unless it settled; `Ambiguous` is retried because a later pass can still narrow it.
+pub fn Obligations.step_one(mut obs: Obligations, id: ObligationId, mut inf: InferTable, types: blood.Types, sigs: blood.Sigs, lookup: DotLookup) -> ObStatus {
+    let i = blood.Ordinal.index(id)
+    if ObStatus.is_open(obs.status[i]) {
+        let next = ob_step(mut inf, types, sigs, lookup, obs.items[i])
+        if !(next is ObStatus.Pending) { obs.status[i] = next }
+    }
+    obs.status[i].clone()
+}
+
+pub fn ObStatus.tag(s: ObStatus) -> u64 {
+    match s { ObStatus.Pending => 0, ObStatus.Solved => 1, ObStatus.Chose { .. } => 2, ObStatus.Ambiguous { .. } => 3, ObStatus.Failed => 4 }
+}
+
+/// A status only moves forward (Pending, then at most one of Ambiguous, Chose, Solved, Failed), so a
+/// healthy solve settles well inside this bound; a degenerate cycle stops here and `ob_report` still
+/// names what it left unsettled, so the caller fails cleanly instead of hanging.
+pub fn ob_pass_cap(obligations: u64) -> u64 { obligations * 4 + 16 }
+
+/// Solve to a fixpoint in any order: an obligation that cannot settle yet is retried while other passes move.
+pub fn Obligations.solve(mut obs: Obligations, mut inf: InferTable, types: blood.Types, sigs: blood.Sigs, lookups: Vec<DotLookup>) -> SolveReport {
+    let n = obs.items.len()
+    let cap = ob_pass_cap(n)
+    if n == 0 { return ob_report(obs, 1) }
+    let empty_lookup = DotLookup.Pending
+    let pending: Vec<u64> = []
+    loop (passes: u64 = 1) {
+        let moved: u64 = 0
+        if passes == 1 {
+            for i in 0..n {
+                let btag = ObStatus.tag(obs.status[i])
+                if btag == 0 || btag == 3 {
+                    let next = if i < lookups.len() {
+                        ob_step(mut inf, types, sigs, lookups[i], obs.items[i])
+                    } else {
+                        ob_step(mut inf, types, sigs, empty_lookup, obs.items[i])
+                    }
+                    let atag = if !(next is ObStatus.Pending) {
+                        let t = ObStatus.tag(next)
+                        obs.status[i] = move next
+                        t
+                    } else { btag }
+                    if btag != atag { moved += 1 }
+                    if atag == 0 || atag == 3 { pending.push(i) }
+                }
+            }
+        } else {
+            let write: u64 = 0
+            for k in 0..pending.len() {
+                let i = pending[k]
+                let btag = ObStatus.tag(obs.status[i])
+                if btag == 0 || btag == 3 {
+                    let next = if i < lookups.len() {
+                        ob_step(mut inf, types, sigs, lookups[i], obs.items[i])
+                    } else {
+                        ob_step(mut inf, types, sigs, empty_lookup, obs.items[i])
+                    }
+                    let atag = if !(next is ObStatus.Pending) {
+                        let t = ObStatus.tag(next)
+                        obs.status[i] = move next
+                        t
+                    } else { btag }
+                    if btag != atag { moved += 1 }
+                    if atag == 0 || atag == 3 { pending[write] = i; write += 1 }
+                }
+            }
+            pending.truncate(write)
+        }
+        if moved == 0 || passes >= cap { break ob_report(obs, passes) }
+        continue(passes + 1)
+    }
+}
+
+priv fn ob_report(obs: Obligations, passes: u64) -> SolveReport {
+    let r = SolveReport { passes, solved: 0, ambiguous: 0, failed: 0, stuck: 0 }
+    for st in obs.status {
+        match st {
+            ObStatus.Pending => r.stuck += 1
+            ObStatus.Solved | ObStatus.Chose { .. } => r.solved += 1
+            ObStatus.Ambiguous { .. } => r.ambiguous += 1
+            ObStatus.Failed => r.failed += 1
+        }
+    }
+    r
+}
+
+priv fn ob_step(mut inf: InferTable, types: blood.Types, sigs: blood.Sigs, lookup: DotLookup, o: Obligation) -> ObStatus {
+    match o {
+        Obligation.DotChoice { ask } => match lookup {
+            DotLookup.Pending => ObStatus.Pending
+            DotLookup.Complete { dots } => ob_dot(mut inf, types, sigs, dots, ask)
+        }
+        Obligation.Coerce { actual, want, rel, .. } => ob_unify(mut inf, types, sigs, want, actual, rel)
+    }
+}
+
+/// Unify `want` and `actual`, keeping nothing on failure and answering why: the finish reports
+/// the reason as the fix that a bare `Failed` could not name.
+priv fn ob_try_unify(mut inf: InferTable, types: blood.Types, sigs: blood.Sigs, want: blood.TyId, actual: blood.TyId, rel: Rel) -> Option<UnifyErr> {
+    try { InferTable.unify(mut inf, types, sigs, want, actual, rel)?; Option<UnifyErr>.None } catch {
+        e => Option.Some(e)
+    }
+}
+
+priv fn ob_unify(mut inf: InferTable, types: blood.Types, sigs: blood.Sigs, want: blood.TyId, actual: blood.TyId, rel: Rel) -> ObStatus {
+    match ob_try_unify(mut inf, types, sigs, want, actual, rel) {
+        Option.None => ObStatus.Solved
+        Option.Some { .. } => ObStatus.Failed
+    }
+}
+
+priv fn ob_dot(mut inf: InferTable, types: blood.Types, sigs: blood.Sigs, dots: Vec<DotEntry>, ask: DotAsk) -> ObStatus {
+    match dot_head(mut inf, types, sigs, ask.recv) {
+        HeadState.Pending => ObStatus.Pending
+        HeadState.Headless => ObStatus.Failed
+        HeadState.Known { head } => match dot_pick(dots, ask.member, head) {
+            DotPick.Chosen { entry } => ob_chosen(mut inf, types, sigs, ask, entry),
+            DotPick.Ambiguous { targets } => match dot_by_result(mut inf, types, sigs, dots, ask, targets) {
+                Option.Some(entry) => ObStatus.Chose { target: entry.target }
+                Option.None => ObStatus.Ambiguous { targets }
+            }
+            DotPick.Missing => ObStatus.Failed
+        }
+    }
+}
+
+/// Choose `entry`, binding the result to its own return type first. `ob_unify` rolls back a
+/// partial mismatch, and a real one is left to the finish so its origin reports it.
+priv fn ob_chosen(mut inf: InferTable, types: blood.Types, sigs: blood.Sigs, ask: DotAsk, entry: DotEntry) -> ObStatus {
+    if ask.result is Option.Some(want) && entry.ret is Option.Some(ret) {
+        let _ = ob_unify(mut inf, types, sigs, want, ret, Rel.Exact)
+    }
+    ObStatus.Chose { target: entry.target }
+}
+
+/// The one same-tier candidate whose return type fits `ask.result`; none or two fits stay ambiguous,
+/// so this narrows a tier that has one answer and never guesses between two. A target whose own
+/// return type is unknown could fit, so one unknown makes the whole tier undecidable.
+pub fn dot_by_result(mut inf: InferTable, types: blood.Types, sigs: blood.Sigs, dots: Vec<DotEntry>, ask: DotAsk, targets: Vec<u32>) -> Option<DotEntry> {
+    let want: blood.TyId = match ask.result { Option.Some(value) => value, Option.None => return Option.None }
+    let fit: Option<u64> = Option.None
+    for t in targets {
+        let found: Option<u64> = for j in 0..dots.len() { if dots[j].target == t { break Option.Some(j) } } else { Option.None }
+        if found is Option.Some(j) {
+            if dots[j].no_result_narrow { return Option.None }
+            let ret: blood.TyId = match dots[j].ret { Option.Some(value) => value, Option.None => return Option.None }
+            let mark = InferTable.mark(mut inf)
+            let ok = ob_try_unify(mut inf, types, sigs, want, ret, Rel.Exact) is Option.None
+            InferTable.rollback(mut inf, mark)
+            if ok {
+                if fit is Option.Some { return Option.None }
+                fit = Option.Some(j)
+            }
+        }
+    }
+    let j = fit ?? return Option.None
+    let only = dots[j].ret ?? return Option.None
+    match ob_unify(mut inf, types, sigs, want, only, Rel.Exact) {
+        ObStatus.Solved => Option.Some(dots[j].clone())
+        _ => Option.None
+    }
+}
+
+
+/// `Obligations.solve` reads an index past the end as `DotLookup.Pending`, so the table is only
+/// filled once some dot completes: a pass with every dot done (or none) allocates nothing.
+/// Cached entries are moved into `lookups` and their dot indices recorded in `cache_back` so the
+/// caller moves them back only when an obligation stays pending or ambiguous after `solve`.
+priv fn elab_dot_lookups(env: Env, mut s: State, mut dots: Vec<PendingDot>, mut cache_back: Vec<u64>) -> Vec<DotLookup> fails { blood.Rejected, blood.Unsupported } {
+    let n = s.elab.obs.items.len()
+    let lookups: Vec<DotLookup> = []
+    for i in 0..dots.len() {
+        let ob_idx = blood.Ordinal.index(dots[i].ob)
+        if dots[i].done || !ObStatus.is_open(s.elab.obs.status[ob_idx]) { continue }
+        let rows: Vec<DotEntry> = match std.mem.replace(mut dots[i].entries, Option.None) {
+            Option.Some(value) => { cache_back.push(i); value }
+            Option.None => {
+                let recv_cty = dots[i].recv_cty
+                let HeadState.Known { head } = dot_head(mut s.elab.inf, s.b.g.types, env.sigs, recv_cty) else { continue }
+                let at = dots[i].at
+                let leading = dots[i].kind is PendingDotKind.Leading
+                let recv_wire = elab_try_zonk(mut s, recv_cty)?
+                let built = dot_build_entries(env, mut s, dots[i].member, env.open.dots, recv_cty, recv_wire, head, leading, at)?
+                for j in 0..built.len() {
+                    let target = built[j].target.to_u64()
+                    built[j].ret = if target < env.open.dots.len() { dot_entry_ret(env, mut s, env.open.dots[target], recv_cty, at)? } else { Option<blood.TyId>.None }
+                }
+                if recv_wire is Option.Some { cache_back.push(i) }
+                built
+            }
+        }
+        if lookups.len() == 0 { lookups = Vec.filled(n, DotLookup.Pending) }
+        lookups[ob_idx] = DotLookup.Complete { dots: rows }
+    }
+    lookups
+}
+
+priv fn ob_unsettled(obs: Obligations) -> Option<u64> {
+    for i in 0..obs.status.len() {
+        if !ObStatus.is_settled(obs.status[i]) { break Option.Some(i) }
+    } else { Option.None }
+}
+
+/// Obligations no pass has settled yet: `items` keeps every one ever pushed, status is what says
+/// whether its choice is made.
+priv fn elab_pending_obs(obs: Obligations) -> u64 {
+    let n: u64 = 0
+    for i in 0..obs.status.len() {
+        if !ObStatus.is_settled(obs.status[i]) { n = n + 1 }
+    }
+    n
+}
+
+/// The queues a drain pass finishes: the dots and unsettled obligations the fixpoint settles, then
+/// the literals, calls and empty lists whose own finish can queue more of them.
+priv fn elab_pending_work(s: State) -> u64 {
+    s.elab.dots.len() + elab_pending_obs(s.elab.obs) + s.elab.lits.len() + s.elab.calls.len() + s.elab.empties.len() + s.elab.inits.len()
+}
+
+/// Solve deferred obligations to fixpoint and zonk all pending literals, empty lists, calls,
+/// locals and values into canonical wire `s.b.g.types`; unreachable inference variables die
+/// with the table. Preserves `s.elab.patches`. A pass settles a dot or admits the dots one
+/// deferred, so 2 * (obligations + dots) + 4 passes bound them.
+///
+/// A finish is not a leaf: settling a dot checks its arguments and lowering an operator re-reads
+/// its operands, so each can queue a literal, call, empty list or obligation the pass already
+/// snapshotted. `elab_finalize_pass` repeats until every queue is empty, one pass per item at entry,
+/// and a queue still full when that bound is spent is `Malformed` — never a node left at the
+/// placeholder type `Unit` that only emit would notice.
+pub fn elab_finalize(env: Env, mut s: State) fails { blood.Rejected, blood.Unsupported } {
+    let cap = (elab_pending_work(s) + s.elab.pending_ops.len() + s.elab.pending_coerces.len() + s.elab.pending_unit_defaults.len() + s.elab.open_locals.len() + s.elab.open_vals.len()) * 4 + 32
+    loop (round: u64 = 0) {
+        let work = elab_pending_work(s) + s.elab.pending_ops.len() + s.elab.pending_coerces.len() + s.elab.pending_unit_defaults.len() + s.elab.open_locals.len() + s.elab.open_vals.len()
+        if work == 0 && (s.elab.managed || s.match_copy_checks.len() == 0) { break }
+        if round >= cap { fail missing(blood.Site.Whole, blood.Construct.Malformed) }
+        // A lone expression's `match` detached-copy checks run once nothing is left to settle; what
+        // they ask (a binding's bits) may queue more, which the next round drains. A managed body
+        // answers them once its return value and `ensures` clauses have written their reads
+        // (match_copy_settle).
+        if work == 0 { match_copy_drain(env, mut s)? } else { elab_finalize_pass(env, mut s)? }
+        continue(round + 1)
+    }
+    elab_settle_closures(env, mut s)?
+    elab_refresh_lit_blames(env, mut s)
+}
+
+/// One drain pass, the order a single pass used: settle the dots and obligations, finish every
+/// queued literal, call and empty list, then — only once no expression work is left — zonk the
+/// pending slots and lower the queued operators, whose lowering reads the types that zonk wrote.
+priv fn elab_finalize_pass(env: Env, mut s: State) fails { blood.Rejected, blood.Unsupported } {
+    let dots = move s.elab.dots
+    s.elab.dots = []
+    let cap = (s.elab.obs.items.len() + dots.len()) * 2 + 4
+    if s.elab.obs.items.len() != 0 || dots.len() != 0 {
+        loop (pass: u64 = 0) {
+            let cache_back: Vec<u64> = []
+            let lookups = elab_dot_lookups(env, mut s, mut dots, mut cache_back)?
+            // A coercion alone can reveal a head. Refresh the snapshot even if no dot finished.
+            let report = Obligations.solve(mut s.elab.obs, mut s.elab.inf, s.b.g.types, env.sigs, lookups)
+            for ci in cache_back {
+                if !dots[ci].done {
+                    let ob_idx = blood.Ordinal.index(dots[ci].ob)
+                    if ob_idx < lookups.len() && ObStatus.is_open(s.elab.obs.status[ob_idx]) {
+                        if std.mem.replace(mut lookups[ob_idx], DotLookup.Pending) is DotLookup.Complete { dots: kept } {
+                            dots[ci].entries = Option.Some { value: kept }
+                        }
+                    }
+                }
+            }
+            // The inner fixpoint takes a second pass exactly when some status changed.
+            let progressed = report.passes > 1
+            for i in 0..dots.len() {
+                if !dots[i].done {
+                    if s.elab.obs.status[blood.Ordinal.index(dots[i].ob)] is ObStatus.Chose { target } {
+                        dots[i].done = true
+                        let sup = dots[i].suppress_patches
+                        s.elab.blocked = std.mem.take(mut dots[i].blocked)
+                        if sup { s.elab.suppress_patches += 1 }
+                        try { elab_finish_dot_mut(env, mut s, mut dots[i], target)? } catch {
+                            blood.Rejected { diags } => { if sup { s.elab.suppress_patches -= 1 }; s.elab.blocked = []; fail blood.Rejected { diags } }
+                            blood.Unsupported { feature, site, rule } => { if sup { s.elab.suppress_patches -= 1 }; s.elab.blocked = []; fail blood.Unsupported { feature, site, rule } }
+                        }
+                        if sup { s.elab.suppress_patches -= 1 }
+                        s.elab.blocked = []
+                        progressed = true
+                    }
+                }
+            }
+            if s.elab.dots.len() != 0 { let more = std.mem.take(mut s.elab.dots); dots.append_move(move more); progressed = true }
+            if !progressed && elab_solve_call_bounds(env, mut s)? { progressed = true }
+            if !progressed && elab_apply_unit_defaults(mut s)? { progressed = true }
+            if !progressed && elab_apply_init_defaults(env, mut s)? { progressed = true }
+            if !progressed || pass + 1 >= cap { break }
+            continue(pass + 1)
+        }
+        for i in 0..dots.len() {
+            if !dots[i].done {
+                let at = dots[i].at
+                if s.elab.obs.status[blood.Ordinal.index(dots[i].ob)] is ObStatus.Ambiguous {
+                    fail reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text: "ambiguous dot call .${dots[i].member}" }])
+                } else {
+                    if dots[i].kind is PendingDotKind.Leading {
+                        if s.elab.obs.status[blood.Ordinal.index(dots[i].ob)] is ObStatus.Failed {
+                            if leading_enum_miss(env, mut s, dots[i].recv_cty, dots[i].member, at)? is Option.Some(miss) { fail miss }
+                        }
+                    } else if s.elab.obs.status[blood.Ordinal.index(dots[i].ob)] is ObStatus.Pending {
+                        elab_refresh_lit_blames(env, mut s)
+                        elab_reject_open_lit_ty(env, mut s, dots[i].recv_cty)?
+                    }
+                    fail reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text: std.mem.take(mut dots[i].member) }])
+                }
+            }
+        }
+        // A report naming a failed, ambiguous or stuck obligation has one unsettled; each says where.
+        if ob_unsettled(s.elab.obs) is Option.Some(i) {
+            match s.elab.obs.items[i] {
+                Obligation.Coerce { actual, want, rel, origin, .. } => {
+                    let why = ob_try_unify(mut s.elab.inf, s.b.g.types, env.sigs, want, actual, rel)
+                    fail reject(ExpectOrigin.site(origin), blood.Code.TypeMismatch, elab_mismatch_args(mut s, want, actual, why))
+                }
+                Obligation.DotChoice { ask } => fail reject(ask.at, blood.Code.DotCall, [blood.DiagArg.Word { text: ask.member.clone() }])
+            }
+        }
+    }
+    let _ = elab_solve_call_bounds(env, mut s)?
+    if elab_apply_unit_defaults(mut s)? { let _ = elab_solve_call_bounds(env, mut s)? }
+    if elab_apply_init_defaults(env, mut s)? { let _ = elab_solve_call_bounds(env, mut s)? }
+    elab_refresh_lit_blames(env, mut s)
+    let calls = move s.elab.calls; let empties = move s.elab.empties; let inits = move s.elab.inits; let lits = move s.elab.lits
+    s.elab.calls = []; s.elab.empties = []; s.elab.inits = []; s.elab.lits = []
+    for i in 0..lits.len() {
+        let lty = InferTable.ty_of(s.elab.inf, lits[i].var)
+        let want = match elab_try_zonk(mut s, lty)? {
+            .Some(closed) => closed
+            .None => {
+                if elab_open_head_var(mut s, lty) is .Some(lroot) {
+                    let (peers, has_slot_peer, op_ctx) = elab_collect_lit_peers(mut s, lits.view_of(), i, lroot)
+                    if has_slot_peer || scalar_ctx_has_hint(op_ctx) {
+                        let lit = std.mem.replace(mut lits[i].lit, .Unit)
+                        elab_reject_open_lit_diag(env, mut s, lit, lits[i].at, lroot, lty, peers.view_of(), op_ctx)?
+                    }
+                }
+                elab_zonk_or_reject(mut s, lty, lits[i].at, .UntypedLiteral)?
+            }
+        }
+        let node = lits[i].node
+        let origin = lits[i].origin
+        let lit = std.mem.replace(mut lits[i].lit, .Unit)
+        let at = lits[i].at
+        let body = lits[i].body
+        let gap = PendingGap {
+            guard: lits[i].gap.guard,
+            entry_bb: lits[i].gap.entry_bb,
+            cont_bb: lits[i].gap.cont_bb,
+            dst_temp: lits[i].gap.dst_temp,
+            saved_unwinds: std.mem.take(mut lits[i].gap.saved_unwinds),
+            saved_handlers: std.mem.take(mut lits[i].gap.saved_handlers),
+            saved_template: lits[i].gap.saved_template,
+        }
+        let hint = refine_hint(env, mut s, .Some(want), at)?
+        let t = literal(env, mut s, lit, hint, at)?
+        let bits: u64 = if lit is std.meta.Literal.Float { bits: fbits } && s.b.g.types.nodes[blood.Ordinal.index(t)] is blood.TyNode.Float { bits: width } && width < 64 {
+            compiler.float_bits_at(width.to_u64(), std.f64.from_bits(fbits))
+        } else { literal_bits(lit, at)? }
+        let fill = v_resume_owned(mut s, move gap, body)?
+        let out = v_lit(mut s, bits, t, origin)?
+        if !same(env, s.b.g.types, t, want, at)? {
+            out = refine_read(env, mut s, out, want, blood.Binder.View, origin)?
+            expect_node(env, mut s, out, want, at, blood.Code.TypeMismatch)?
+        }
+        v_fill_gap_owned(env, mut s, move fill, out, want)?
+        s.vals[node.to_u64()].info = std.mem.replace(mut s.vals[out.to_u64()].info, VInfo.Plain)
+        elab_set_node_ty(mut s, node, want)?
+    }
+    // Every open local, value and empty literal takes its settled type before a deferred call is
+    // finished: an argument still at the placeholder type reads as Unit, which would turn a View
+    // of a Vec or str into a Move and give its read a Unit temp.
+    elab_settle_pending(mut s)?
+    for pi in move inits {
+        let sup = pi.suppress_patches
+        if sup { s.elab.suppress_patches += 1 }
+        defer { if sup { s.elab.suppress_patches -= 1 } }
+        elab_finish_init(env, mut s, move pi)?
+    }
+    for pe in move empties {
+        let sup = pe.suppress_patches
+        s.elab.blocked = std.mem.take(mut pe.blocked)
+        if sup { s.elab.suppress_patches += 1 }
+        defer { if sup { s.elab.suppress_patches -= 1 }; s.elab.blocked = [] }
+        elab_finish_empty(env, mut s, move pe)?
+    }
+    for pc in move calls {
+        let sup = pc.suppress_patches
+        s.elab.blocked = std.mem.take(mut pc.blocked)
+        if sup { s.elab.suppress_patches += 1 }
+        defer { if sup { s.elab.suppress_patches -= 1 }; s.elab.blocked = [] }
+        elab_finish_call(env, mut s, move pc)?
+    }
+    if elab_pending_work(s) != 0 { return }
+    elab_settle_pending(mut s)?
+    elab_settle_closures(env, mut s)?
+    let pending_ops = move s.elab.pending_ops
+    s.elab.pending_ops = []
+    for p in move pending_ops {
+        s.elab.blocked = std.mem.take(mut p.blocked)
+        defer { s.elab.blocked = [] }
+        scalar_finish_pending_op(env, mut s, p)?
+    }
+    let pending_coerces = move s.elab.pending_coerces
+    s.elab.pending_coerces = []
+    for pc in move pending_coerces { elab_finish_coerce(env, mut s, move pc)? }
+}

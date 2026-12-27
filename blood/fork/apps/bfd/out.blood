@@ -1,0 +1,1052 @@
+/// The output buffer: finished records in one 64 KiB block, written with one `write(2)` per
+/// block instead of one per path, and the count where `-q` or `--max-results` ends the walk.
+namespace bfd
+
+pub struct Sink {
+    buf: std.bytes.Bytes,
+    priv stage: buf<u8>,
+    priv stage_len: u64,
+    priv sep: u8,
+    priv color: bool,
+    /// `--path-separator`'s replacement. `repl_on` distinguishes the flag being absent from
+    /// `--path-separator ''`, which removes separators rather than keeping the native ones.
+    priv repl: std.bytes.Bytes,
+    priv repl_on: bool,
+    /// `--format`'s parsed template; a formatted record prints no trailing directory separator and
+    /// no colour, exactly as fd's template path does.
+    priv fmt: Option<FmtTemplate>,
+    /// Whether every record is wrapped in an OSC 8 `file://` link, and the directory a printed
+    /// relative path is made absolute against to build it.
+    priv hyperlink: bool,
+    priv link_base: std.bytes.Bytes,
+    /// One record's whole printed path, built only when a template or link needs it.
+    priv scratch: std.bytes.Bytes,
+    /// Whether a directory record keeps `fd`'s trailing separator. `-x`/`-X` pass paths to a
+    /// command, and `fd` hands those over without it.
+    priv dir_slash: bool,
+    priv host_sep: u8,
+    priv plain: bool,
+    priv color_only: bool,
+    priv quiet: bool,
+    priv limit: u64,
+    /// Parallel sinks only: whether the walk's shared ticket counter (`--max-results`, `-q`) decides
+    /// what this worker may print. An uncapped worker formats straight into its own buffer and never
+    /// takes the shared writer's mutex per result.
+    priv shared: bool,
+    found: bool,
+    /// Records buffered since the last [[Sink.flush]].
+    count: u64,
+    /// Records this sink has emitted in all, so `--max-results` survives a flush.
+    total: u64,
+    stop: bool,
+}
+
+pub fn Sink.new(opts: Options) -> Sink {
+    let exec: bool = opts.exec.len() > 0
+    // A command owns its results: `--format` and `--hyperlink` are skipped and `--path-separator`
+    // is deferred until after placeholder expansion, so capture always gets raw path bytes.
+    let fmt: Option<FmtTemplate> = match opts.format {
+        .Some(f) => if exec { .None } else { .Some(FmtTemplate.parse(f)) },
+        .None => .None,
+    }
+    let repl_on: bool = !exec && (opts.path_separator is .Some(_))
+    let repl: std.bytes.Bytes = match opts.path_separator {
+        .Some(s) => if repl_on { bytes_from_slice(s) } else { std.bytes.Bytes.new() },
+        .None => std.bytes.Bytes.new(),
+    }
+    let color: bool = opts.color is std.sys.ColorMode.Always
+    let hyperlink: bool = opts.hyperlink && !exec
+    let has_fmt: bool = fmt is .Some(_)
+    let plain: bool = !hyperlink && !has_fmt && !repl_on && !color && !opts.quiet && opts.max_results == 0u64
+    let color_only: bool = !hyperlink && !has_fmt && !repl_on && color && !opts.quiet && opts.max_results == 0u64
+    Sink {
+        buf: std.bytes.Bytes.with_capacity(if opts.quiet || plain || color_only || repl_on { 0 } else { std.io.STDOUT_BUFFER_BYTES }),
+        stage: std.buf.new<u8>(),
+        stage_len: 0u64,
+        // A captured exec walk separates paths with NUL, so a path holding a newline survives.
+        sep: if opts.print0 || exec { 0 } else { '\n' },
+        color,
+        repl,
+        repl_on,
+        fmt,
+        hyperlink,
+        link_base: bytes_from_slice(opts.link_base),
+        scratch: if has_fmt { std.bytes.Bytes.with_capacity(256) } else { std.bytes.Bytes.new() },
+        dir_slash: !exec && !has_fmt,
+        host_sep: sep_byte_in(std.path.host_flavor()),
+        plain,
+        color_only,
+        quiet: opts.quiet,
+        limit: opts.max_results,
+        shared: false,
+        found: false,
+        count: 0,
+        total: 0,
+        stop: false,
+    }
+}
+
+/// The sink a parallel worker owns. `--max-results` is one shared ticket counter in
+/// `ParOut.remaining` (see `ParWorkerBuf.emit`), so a worker's own count never stops the walk;
+/// N workers each holding the full cap would print up to N × `--max-results`.
+pub fn Sink.new_parallel(opts: Options) -> Sink {
+    let s: Sink = Sink.new(opts)
+    s.limit = 0
+    s.plain = !s.hyperlink && (s.fmt is .None) && !s.repl_on && !s.color && !s.quiet
+    s.color_only = !s.hyperlink && (s.fmt is .None) && !s.repl_on && s.color && !s.quiet
+    // `--max-results` and `-q` both stop the whole walk, so only those runs draw a ticket per
+    // record; every other worker owns its records outright.
+    s.shared = opts.max_results > 0u64 || opts.quiet
+    s
+}
+
+/// Raw `[u8]` escape sequences so `SpareWriter.push_bytes` never materializes or drops a `str`.
+priv const ANSI_MATCH_ON: [u8] = b"\x1b[1;32m"
+priv const ANSI_MATCH_OFF: [u8] = b"\x1b[0m"
+
+/// Keeps 33..64-byte path prefixes on `SpareWriter`'s inline `<= 32` copy path instead of
+/// falling into `@cold spare_push_bytes_slow` on every emitted record.
+@inline(always)
+@overflow(wrap)
+priv fn push_bytes_fast(mut w: std.bytes.SpareWriter, src: [u8]) {
+    let n: u64 = src.len
+    if n <= 32u64 {
+        if n > 0u64 { w.push_bytes(src) }
+    } else if n <= 64u64 {
+        w.push_bytes(src[0u64..32u64])
+        w.push_bytes(src[32u64..n])
+    } else {
+        w.push_bytes(src)
+    }
+}
+
+@inline(always)
+priv fn write_plain_spare(
+    mut w: std.bytes.SpareWriter, prefix: [u8], body: [u8], add_slash: bool, host_sep: u8, sep: u8,
+) {
+    if prefix.len > 0u64 { push_bytes_fast(mut w, prefix) }
+    if body.len > 0u64 { push_bytes_fast(mut w, body) }
+    if !add_slash && sep == 10u8 {
+        w.push_bytes(b"\n")
+    } else if !add_slash && sep == 0u8 {
+        w.push_bytes(b"\0")
+    } else {
+        if add_slash { w.push(host_sep) }
+        w.push(sep)
+    }
+}
+
+@inline(always)
+priv fn write_colored_spare(
+    mut w: std.bytes.SpareWriter,
+    prefix: [u8], body: [u8], lo: u64, hi: u64,
+    add_slash: bool, host_sep: u8, sep: u8,
+) {
+    if prefix.len > 0u64 { push_bytes_fast(mut w, prefix) }
+    let n: u64 = body.len
+    if lo < n {
+        if lo > 0u64 { push_bytes_fast(mut w, body[0u64..lo]) }
+        w.push_bytes(ANSI_MATCH_ON)
+        let end: u64 = if hi < n { hi } else { n }
+        if end > lo { push_bytes_fast(mut w, body[lo..end]) }
+        w.push_bytes(ANSI_MATCH_OFF)
+        if end < n { push_bytes_fast(mut w, body[end..n]) }
+    } else {
+        if n > 0u64 { push_bytes_fast(mut w, body) }
+        if hi >= n && hi > lo { w.push_bytes(ANSI_MATCH_OFF) }
+    }
+    if !add_slash && sep == 10u8 {
+        w.push_bytes(b"\n")
+    } else if !add_slash && sep == 0u8 {
+        w.push_bytes(b"\0")
+    } else {
+        if add_slash { w.push(host_sep) }
+        w.push(sep)
+    }
+}
+
+@inline(always)
+priv fn Sink.note_emitted(mut s: Sink, n: u64) {
+    if n > 0u64 {
+        s.found = true
+        s.count += n
+        s.total += n
+    }
+}
+
+/// Reserves and appends one unstyled `prefix`, `body`, optional directory separator, and delimiter.
+@inline
+priv fn push_plain(mut s: Sink, prefix: [u8], body: [u8], dir: bool) {
+    let add_slash: bool = dir && s.dir_slash
+    let need: u64 = prefix.len + body.len + (if add_slash { 2u64 } else { 1u64 })
+    let host_sep: u8 = s.host_sep
+    let sep: u8 = s.sep
+    let _ = s.buf.write_spare(need, |mut w: std.bytes.SpareWriter| {
+        write_plain_spare(mut w, prefix, body, add_slash, host_sep, sep)
+    })
+}
+
+/// Reserves and appends one coloured `prefix`, `body`, optional directory separator, and delimiter.
+@inline
+priv fn push_colored(mut s: Sink, prefix: [u8], body: [u8], lo: u64, hi: u64, dir: bool) {
+    let add_slash: bool = dir && s.dir_slash
+    let need: u64 = prefix.len + body.len + (if add_slash { 13u64 } else { 12u64 })
+    let host_sep: u8 = s.host_sep
+    let sep: u8 = s.sep
+    let _ = s.buf.write_spare(need, |mut w: std.bytes.SpareWriter| {
+        write_colored_spare(mut w, prefix, body, lo, hi, add_slash, host_sep, sep)
+    })
+}
+
+@cold
+priv fn Sink.flush_stage_to_buf(mut s: Sink) {
+    if s.stage_len > 0u64 {
+        s.buf.push_bytes(s.stage.slice_u8(0u64, s.stage_len))
+        s.stage_len = 0u64
+    }
+}
+
+@inline
+priv fn sink_has_pending(s: Sink) -> bool { s.buf.len() > 0u64 || s.stage_len > 0u64 }
+
+@cold
+priv fn Sink.grow_stage(mut s: Sink, want: u64) {
+    let nb: buf<u8> = std.buf.filled<u8>(want, 0u8)
+    if s.stage_len == 0u64 && s.buf.len() > 0u64 {
+        let bl: u64 = s.buf.len(); nb.copy_from_slice(0u64, s.buf.view_of(), 0u64, bl); s.stage_len = bl; s.buf.clear()
+    } else if s.stage_len > 0u64 {
+        nb.copy_from_slice(0u64, s.stage.slice_u8(0u64, s.stage_len), 0u64, s.stage_len)
+    }
+    s.stage = move nb
+}
+
+@inline
+priv fn Sink.ensure_stage(mut s: Sink, min_need: u64) {
+    let used: u64 = s.stage_len; let extra: u64 = if used == 0u64 { s.buf.len() } else { 0u64 }
+    let need_tot: u64 = extra + min_need; let base: u64 = std.io.STDOUT_BUFFER_BYTES
+    let want: u64 = if need_tot > base || used > base - need_tot { used + need_tot } else { base }
+    if s.stage.len() < want { s.grow_stage(want) }
+    else if extra > 0u64 { s.stage.copy_from_slice(0u64, s.buf.view_of(), 0u64, extra); s.stage_len = extra; s.buf.clear() }
+}
+
+/// Copies `src` into `dst[pos..pos + src.len]` using inline SIMD/word loads and stores (disjoint),
+/// avoiding per-record `SpareWriter` COW checks and cross-module `spare_copy_short` calls.
+@inline(always)
+@overflow(wrap)
+priv fn copy_short_dst(mut dst: [u8], pos: u64, src: [u8]) {
+    let n: u64 = src.len
+    if n == 0u64 || pos > dst.len || n > dst.len - pos { return }
+    if n >= 32u64 {
+        if n <= 64u64 {
+            let a: simd<u8, 32> = std.simd.u8x32.load(src, 0u64)
+            let b: simd<u8, 32> = std.simd.u8x32.load(src, n - 32u64)
+            std.simd.u8x32.store(a, mut dst, pos)
+            std.simd.u8x32.store(b, mut dst, pos + n - 32u64)
+        } else {
+            let i: u64 = 0u64
+            while i + 32u64 <= n {
+                std.simd.u8x32.store(std.simd.u8x32.load(src, i), mut dst, pos + i)
+                i += 32u64
+            }
+            if i < n {
+                let t: u64 = n - 32u64
+                std.simd.u8x32.store(std.simd.u8x32.load(src, t), mut dst, pos + t)
+            }
+        }
+    } else if n >= 16u64 {
+        let a: simd<u8, 16> = std.simd.u8x16.load(src, 0u64)
+        let b: simd<u8, 16> = std.simd.u8x16.load(src, n - 16u64)
+        std.simd.u8x16.store(a, mut dst, pos)
+        std.simd.u8x16.store(b, mut dst, pos + n - 16u64)
+    } else if n >= 8u64 {
+        std.bytes.store_u64_le_slice(mut dst, pos, std.bytes.load_u64_le(src, 0u64))
+        std.bytes.store_u64_le_slice(mut dst, pos + n - 8u64, std.bytes.load_u64_le(src, n - 8u64))
+    } else if n >= 4u64 {
+        std.bytes.store_u32_le_slice(mut dst, pos, std.bytes.load_u32_le(src, 0u64))
+        std.bytes.store_u32_le_slice(mut dst, pos + n - 4u64, std.bytes.load_u32_le(src, n - 4u64))
+    } else {
+        dst[pos] = src[0u64]
+        dst[pos + (n >> 1u64)] = src[n >> 1u64]
+        dst[pos + n - 1u64] = src[n - 1u64]
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_tail_dst(mut dst: [u8], pos: u64, add_slash: bool, host_sep: u8, sep: u8) -> u64 {
+    if add_slash { dst[pos] = host_sep; dst[pos + 1u64] = sep; pos + 2u64 } else { dst[pos] = sep; pos + 1u64 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn try_write_plain_dst(
+    mut dst: [u8], mut pos: u64, cap: u64, disp_v: [u8], disp_empty: bool,
+    leaf: [u8], is_dir: bool, dir_slash: bool, host_sep: u8, dash_sep: u8, sep: u8,
+) -> u64 {
+    let dash: bool = disp_empty && leaf.len > 0u64 && leaf[0u64] == '-'
+    let plen: u64 = if dash { 2u64 } else { disp_v.len }
+    let add_slash: bool = is_dir && dir_slash
+    let need: u64 = plen + leaf.len + (if add_slash { 2u64 } else { 1u64 })
+    if need > cap - pos { return need }
+    if dash {
+        dst[pos] = '.'
+        dst[pos + 1u64] = dash_sep
+    } else if disp_v.len > 0u64 {
+        copy_short_dst(mut dst, pos, disp_v)
+    }
+    copy_short_dst(mut dst, pos + plen, leaf)
+    pos = put_tail_dst(mut dst, pos + plen + leaf.len, add_slash, host_sep, sep)
+    0u64
+}
+
+@inline
+@overflow(wrap)
+priv fn try_write_colored_dst(
+    mut dst: [u8], mut pos: u64, cap: u64, disp_v: [u8], disp_empty: bool,
+    leaf: [u8], lo: u64, hi: u64, is_dir: bool, dir_slash: bool, host_sep: u8, sep: u8,
+) -> u64 {
+    if hi <= lo { return try_write_plain_dst(mut dst, mut pos, cap, disp_v, disp_empty, leaf, is_dir, dir_slash, host_sep, '/', sep) }
+    let pfx: [u8] = if disp_empty && leaf.len > 0u64 && leaf[0u64] == '-' { b"./" } else { disp_v }
+    let add_slash: bool = is_dir && dir_slash
+    let need: u64 = pfx.len + leaf.len + (if add_slash { 13u64 } else { 12u64 })
+    if need > cap - pos { return need }
+    let p: u64 = pos
+    if pfx.len > 0u64 { copy_short_dst(mut dst, p, pfx); p += pfx.len }
+    let n: u64 = leaf.len
+    if lo < n {
+        if lo > 0u64 { copy_short_dst(mut dst, p, leaf[0u64..lo]); p += lo }
+        copy_short_dst(mut dst, p, ANSI_MATCH_ON); p += 7u64
+        let end: u64 = if hi < n { hi } else { n }
+        if end > lo { copy_short_dst(mut dst, p, leaf[lo..end]); p += end - lo }
+        copy_short_dst(mut dst, p, ANSI_MATCH_OFF); p += 4u64
+        if end < n { copy_short_dst(mut dst, p, leaf[end..n]); p += n - end }
+    } else {
+        copy_short_dst(mut dst, p, leaf); p += n
+        copy_short_dst(mut dst, p, ANSI_MATCH_OFF); p += 4u64
+    }
+    pos = put_tail_dst(mut dst, p, add_slash, host_sep, sep)
+    0u64
+}
+
+/// Per-directory flags for [[write_slab_batch]].
+@derive(Copy)
+priv struct SlabBatchFlags {
+    priv drop_hidden: bool,
+    priv descend_ok: bool,
+    priv files_pre_filtered: bool,
+}
+
+/// Appends one contiguous batch of filtered slab entries into `sink.stage`, stopping when the
+/// buffer runs dry (`need_big > 0`) so the caller can flush. Returns `(next_idx, need_big, saw_dir)`.
+priv fn write_slab_batch(
+    items_v: [walk.RawDirItem],
+    names_v: [u8],
+    start_idx: u64,
+    disp_v: [u8],
+    flags: SlabBatchFlags,
+    kinds: u16,
+    ext: ExtFilter,
+    pat: Pattern,
+    mut sink: Sink,
+    min_need: u64,
+) -> (u64, u64, bool) {
+    let drop_hidden: bool = flags.drop_hidden
+    let descend_ok: bool = flags.descend_ok
+    let files_pre_filtered: bool = flags.files_pre_filtered
+    let n_items: u64 = items_v.len
+    sink.ensure_stage(min_need)
+    let cap: u64 = sink.stage.len()
+    let dst: [u8] = std.buf.slice_u8_mut(mut sink.stage, 0u64, cap)
+    let pos: u64 = sink.stage_len
+    let dir_slash: bool = sink.dir_slash
+    let host_sep: u8 = sink.host_sep
+    let sep: u8 = sink.sep
+    let want_color: bool = sink.color_only
+    let pat_empty: bool = pat.is_empty()
+    let ext_active: bool = ext.active
+    let disp_empty: bool = disp_v.len == 0u64
+    let idx: u64 = start_idx
+    let added: u64 = 0u64
+    let need_big: u64 = 0u64
+    let saw_dir: bool = false
+    while idx < n_items {
+        let it: walk.RawDirItem = items_v[idx]
+        let off: u64 = it.off.to_u64()
+        let len: u64 = it.len.to_u64()
+        if drop_hidden && (it.hidden || (len > 0u64 && names_v[off] == '.')) { idx += 1u64; continue }
+        let is_dir: bool = it.kind is std.sys.FileKind.Dir
+        if kinds == 0u16 || (kinds & kind_bit(it.kind)) != 0u16 {
+            let leaf: [u8] = names_v[off..off + len]
+            let pre_ok: bool = files_pre_filtered && (it.kind is std.sys.FileKind.File)
+            if !ext_active || pre_ok || ExtFilter.matches(ext, leaf) {
+                let (hit, lo, hi): (bool, u64, u64) = if pat_empty {
+                    (true, 0u64, 0u64)
+                } else if !want_color {
+                    (pre_ok || pat.matches_leaf(leaf), 0u64, 0u64)
+                } else {
+                    match pat.span_leaf(leaf) { .Some(sp) => (true, sp.lo, sp.hi), .None => (false, 0u64, 0u64) }
+                }
+                if hit {
+                    let miss: u64 = if want_color {
+                        try_write_colored_dst(mut dst, mut pos, cap, disp_v, disp_empty, leaf, lo, hi, is_dir, dir_slash, host_sep, sep)
+                    } else {
+                        try_write_plain_dst(mut dst, mut pos, cap, disp_v, disp_empty, leaf, is_dir, dir_slash, host_sep, '/', sep)
+                    }
+                    if miss != 0u64 { need_big = miss; break }
+                    added += 1u64
+                }
+            }
+        }
+        if is_dir && descend_ok { saw_dir = true }
+        idx += 1u64
+    }
+    sink.stage_len = pos
+    sink.note_emitted(added)
+    (idx, need_big, saw_dir)
+}
+/// Per-directory settings for [[write_linux_dent_batch]].
+@derive(Copy)
+priv struct DentBatchCfg {
+    priv show_hidden: bool, priv descend_ok: bool, priv emit_ok: bool, priv has_ig: bool,
+    priv want_color: bool, priv stat_flags: u8, priv p_mode: u8, priv p_folded: bool,
+    priv kinds: u16, priv p_tail_off: u64,
+}
+
+/// Non-`Copy` metadata-filter thresholds for [[dent_stat_ok]] (`-S`, `--changed-*`, `-o`).
+priv struct DentStatCfg {
+    priv win: ChangedWindow,
+    priv size_min: u64,
+    priv size_max: u64,
+    priv owner: Option<OwnerFilter>,
+}
+
+/// Returns `Some((cfg, scfg))` when the Linux direct `linux_dirent64` streaming path applies.
+@inline
+priv fn try_linux_cfg(
+    opts: Options, want_mask: u16, pat: Pattern, sink: Sink,
+    entry_depth: u64, emit_ok: bool, descend_ok: bool, allow_hoist: bool,
+    abs_prefix: [u8], dir_rel: [u8], mut abs_buf: std.bytes.Bytes,
+) -> Option<(DentBatchCfg, DentStatCfg)> {
+    let want_color: bool = sink.color_only
+    let repl_ok: bool = sink.repl_on && sink.repl.len() == 1u64 && !sink.hyperlink && (sink.fmt is .None) && !sink.quiet && sink.limit == 0u64 && !sink.color
+    let has_empty: bool = (want_mask & WANT_EMPTY) != 0u16
+    if !std.os.linux() || (!sink.plain && !want_color && !repl_ok) || sink.shared
+        || opts.follow || opts.one_file_system || opts.prune || opts.ignore_contain.len() != 0u64
+        || entry_depth >= walk.MAX_DEPTH
+        || (want_mask & (WANT_EXEC | WANT_SPECIAL)) != 0u16
+        || (has_empty && ((want_mask & ~WANT_EMPTY) != WANT_FILE || opts.show_errors))
+        || (want_color && (pat.reach is .Path)) { return .None }
+    let eff_emit: bool = emit_ok
+    let eff_kinds: u16 = want_mask & ~WANT_EMPTY
+    let stat_flags: u8 = if has_empty { 8u8 } else { 0u8 }
+    if (opts.changed_within is .Some(_)) || (opts.changed_before is .Some(_)) { stat_flags |= 1u8 }
+    let size_min: u64 = 0u64; let size_max: u64 = std.u64.MAX
+    if opts.sizes.len() > 0u64 {
+        stat_flags |= 2u8
+        eff_kinds = if eff_kinds == 0u16 { WANT_FILE | WANT_LINK } else { eff_kinds & (WANT_FILE | WANT_LINK) }
+        for i in 0u64..opts.sizes.len() {
+            let r: SizeRange = opts.sizes[i]
+            if r.min is .Some(lo) && lo > size_min { size_min = lo }
+            if r.max is .Some(hi) && hi < size_max { size_max = hi }
+        }
+        if eff_kinds == 0u16 || size_min > size_max { eff_emit = false }
+    }
+    if opts.owner is .Some(_) { stat_flags |= 4u8 }
+    let p_mode: u8 = if pat.is_empty() { 1u8 } else { 0u8 }
+    let p_folded: bool = false; let p_tail_off: u64 = 0u64
+    if pat.reach is .Path && eff_emit {
+        if !allow_hoist { return .None }
+        fill_dir_disp(abs_prefix, dir_rel, mut abs_buf)
+        let av: [u8] = abs_buf.view_of()
+        match pattern_path_dir_mode(pat, av) {
+            PathDirMode.All => { p_mode = 1u8 },
+            PathDirMode.None => { eff_emit = false; p_mode = 1u8 },
+            PathDirMode.Leaf => { p_mode = 0u8 },
+            PathDirMode.LeafPrefix { tail_off, folded } => { p_mode = 2u8; p_tail_off = tail_off; p_folded = folded },
+            PathDirMode.Fallback => {
+                let (hm, hf, ho) = pattern_path_fallback_hint(pat, av)
+                if hm == 7u8 { eff_emit = false; p_mode = 1u8 } else { p_mode = hm; p_folded = hf; p_tail_off = ho }
+            },
+        }
+    }
+    .Some((
+        DentBatchCfg { show_hidden: opts.hidden, descend_ok, emit_ok: eff_emit, has_ig: false, want_color, stat_flags, p_mode, p_folded, kinds: eff_kinds, p_tail_off },
+        DentStatCfg { win: window_of(opts), size_min, size_max, owner: opts.owner },
+    ))
+}
+
+@inline(always)
+priv fn dent_ig_keep(
+    root_ig: walk.RootIgnore, cur_dig: walk.DirIgnore, dir_rel: [u8], leaf: [u8],
+    is_dir: bool, is_dot: bool, show_hidden: bool, mut ig_scratch: walk.EntryScratch,
+) -> bool {
+    ig_scratch.reset()
+    let v: Option<bool> = root_ig.entry_verdict(cur_dig, dir_rel, leaf, if is_dir { .Dir } else { .File }, mut ig_scratch)
+    (!is_dot || show_hidden || walk.hidden_allowed(false, v)) && !(v is .Some(true))
+}
+
+@inline(always)
+priv fn dent_stat_ok(
+    dir: std.os.DirFd, dent_buf: std.bytes.Bytes, na: u64, nl: u64, is_link: bool,
+    stat_flags: u8, scfg: DentStatCfg, mut st: std.sys.CStat,
+) -> bool needs { std.os.Libc } {
+    let ok: bool = try { dir.fstatat_in(dent_buf, na, nl, mut st, std.os.AT_SYMLINK_NOFOLLOW)?; true } catch { std.os.Errno { .. } => false }
+    if !ok { return false }
+    if (stat_flags & 8u8) != 0u8 && stat_len(st) != 0u64 { return false }
+    if (stat_flags & 2u8) != 0u8 {
+        let sz: u64 = stat_len(st)
+        if sz < scfg.size_min || sz > scfg.size_max { return false }
+    }
+    if (stat_flags & 1u8) != 0u8 && !changed_ok(stat_mtime_ns(st), scfg.win) { return false }
+    if (stat_flags & 4u8) != 0u8 {
+        if scfg.owner is .Some(of) && !OwnerFilter.matches(of, st) { return false }
+    }
+    if is_link && (stat_flags & 2u8) != 0u8 {
+        return try { dir.fstatat_in(dent_buf, na, nl, mut st, 0i32)?; stat_is_file(st) } catch { std.os.Errno { .. } => false }
+    }
+    true
+}
+
+/// Lean fast loop for plain match-all Linux dirent streaming (`!ext && !excl && !stat && !color && disp.len > 0`).
+@overflow(wrap)
+priv fn write_linux_plain_fast(
+    dir: std.os.DirFd, dent_buf: std.bytes.Bytes, dv: [u8], start_at: u64, filled: u64,
+    disp_v: [u8], host_sep: u8, dir_rel: [u8], cfg: DentBatchCfg, root_ig: walk.RootIgnore, cur_dig: walk.DirIgnore,
+    mut ig_scratch: walk.EntryScratch, mut st: std.sys.CStat, mut sink: Sink, mut dir_spans: Vec<u64>,
+) -> (u64, u64, bool, u64) needs { std.os.Libc } {
+    let cap: u64 = sink.stage.len()
+    let dst: [u8] = std.buf.slice_u8_mut(mut sink.stage, 0u64, cap)
+    let pos: u64 = sink.stage_len
+    let dlen: u64 = disp_v.len
+    let dir_slash: bool = sink.dir_slash; let sep: u8 = sink.sep
+    let show_hidden: bool = cfg.show_hidden; let has_ig: bool = cfg.has_ig
+    let descend_ok: bool = cfg.descend_ok; let kinds: u16 = cfg.kinds
+    let at: u64 = start_at; let added: u64 = 0u64; let need_big: u64 = 0u64; let ok: bool = true
+    while at < filled {
+        let rl: u64 = linux_reclen(dv, at, filled); if rl == 0u64 { ok = false; break }
+        let dt: u8 = dv[at + 18u64]; let na: u64 = at + 19u64; let re: u64 = at + rl
+        let is_dot: bool = dv[na] == '.'
+        if is_dot && (linux_is_dot(dv, na, re) || (!show_hidden && !has_ig)) { at = re; continue }
+        let is_dir: bool = dt == 4u8
+        let kbit: u16 = if dt == 8u8 { WANT_FILE } else if is_dir { WANT_DIR } else if dt == 10u8 { WANT_LINK } else { 0u16 }
+        if !is_dir && dt != 0u8 && kinds != 0u16 && (kinds & kbit) == 0u16 { at = re; continue }
+        let ne: u64 = linux_cstr_end(dv, na, re); if ne <= na || ne >= re { ok = false; break }
+        let nl: u64 = ne - na
+        if dt == 0u8 {
+            let rk: std.sys.FileKind = linux_dtype_kind(dir, dent_buf, na, nl, 0u8, mut st)
+            is_dir = rk is std.sys.FileKind.Dir; kbit = kind_bit(rk)
+            if !is_dir && kinds != 0u16 && (kinds & kbit) == 0u16 { at = re; continue }
+        }
+        let leaf: [u8] = dv[na..ne]
+        if has_ig && !dent_ig_keep(root_ig, cur_dig, dir_rel, leaf, is_dir, is_dot, show_hidden, mut ig_scratch) { at = re; continue }
+        if !is_dir || kinds == 0u16 || (kinds & WANT_DIR) != 0u16 {
+            let add_slash: bool = is_dir && dir_slash
+            let need: u64 = dlen + nl + (if add_slash { 2u64 } else { 1u64 })
+            if need > cap - pos { need_big = need; break }
+            copy_short_dst(mut dst, pos, disp_v)
+            copy_short_dst(mut dst, pos + dlen, leaf)
+            pos = put_tail_dst(mut dst, pos + dlen + nl, add_slash, host_sep, sep)
+            added += 1u64
+        }
+        if is_dir && descend_ok { dir_spans.push((na << 32u64) | nl) }
+        at = re
+    }
+    sink.stage_len = pos
+    (at, need_big, ok, added)
+}
+
+/// Evaluates `pat` when `p_mode` is 2..9 (full-path modes) or general fallback.
+priv fn dent_match_path_mode(
+    pat: Pattern, p_mode: u8, p_folded: bool, p_tail_off: u64,
+    leaf: [u8], abs_dir_len: u64, mut abs_buf: std.bytes.Bytes,
+) -> bool {
+    if p_mode == 2u8 { return matches_path_leaf_prefix(pat, leaf, p_tail_off, p_folded) }
+    if p_mode == 4u8 || p_mode == 8u8 {
+        if pat.compiled is Compiled.Regex { re, pre } {
+            if p_mode == 8u8 && !matches_regex_pre_prefix(pre, leaf, p_tail_off, p_folded) { return false }
+            abs_buf.truncate(abs_dir_len); abs_buf.push_bytes(leaf)
+            return regex.is_match_bytes(re, abs_buf.view_of())
+        }
+    }
+    if p_mode == 5u8 || p_mode == 6u8 || p_mode == 9u8 {
+        if pat.compiled is Compiled.Glob { pat: gp, folded } {
+            let tail: str = gp[p_tail_off..gp.len]
+            if p_mode == 5u8 { return walk.glob_at_bytes(tail, leaf, if folded { .Insensitive } else { .Sensitive }) }
+            let tv: [u8] = tail
+            let ok_s: bool = leaf.len >= tv.len && (if folded { eq_ignore_ascii_case_bytes(leaf[leaf.len - tv.len..leaf.len], tv) } else { std.bytes.eq(leaf[leaf.len - tv.len..leaf.len], tv) })
+            if p_mode == 9u8 || !ok_s { return ok_s }
+            abs_buf.truncate(abs_dir_len); abs_buf.push_bytes(leaf)
+            return walk.glob_at_bytes(gp, abs_buf.view_of(), if folded { .Insensitive } else { .Sensitive })
+        }
+    }
+    abs_buf.truncate(abs_dir_len); abs_buf.push_bytes(leaf)
+    pat.matches_leaf(abs_buf.view_of())
+}
+
+/// Out-of-line general leaf matcher so `write_linux_dent_batch` stays small enough to inline hot helpers.
+priv fn dent_pat_general(pat: Pattern, leaf: [u8], want_color: bool, mut lo: u64, mut hi: u64) -> bool {
+    if !want_color { return pat.matches_leaf(leaf) }
+    match pat.span_leaf(leaf) { .Some(sp) => { lo = sp.lo; hi = sp.hi; true }, .None => false }
+}
+
+priv fn dent_regex_leaf(pat: Pattern, leaf: [u8], want_color: bool, mut lo: u64, mut hi: u64) -> bool {
+    if pat.compiled is Compiled.Regex { re, .. } {
+        if !want_color { return regex.is_match_bytes(re, leaf) }
+        return match regex.find_bytes(re, leaf) { .Some(sp) => { lo = sp.lo; hi = sp.hi; true }, .None => false }
+    }
+    false
+}
+
+/// Streams a raw `linux_dirent64` chunk from `dent_buf[start_at..filled]` into `sink.stage`,
+/// collecting kept child directories as packed `(off << 32) | len` spans.
+priv fn write_linux_dent_batch(
+    dir: std.os.DirFd, dent_buf: std.bytes.Bytes, dv: [u8], start_at: u64, filled: u64,
+    disp_v: [u8], dir_rel: [u8], cfg: DentBatchCfg, scfg: DentStatCfg,
+    ext: ExtFilter, excl: ExcludeFilter, excludes: [walk.Glob], pat: Pattern,
+    root_ig: walk.RootIgnore, cur_dig: walk.DirIgnore, mut abs_buf: std.bytes.Bytes,
+    mut ig_scratch: walk.EntryScratch, mut st: std.sys.CStat, mut sink: Sink, mut dir_spans: Vec<u64>, min_need: u64,
+) -> (u64, u64, bool) needs { std.os.Libc } {
+    let at: u64 = start_at; let excl_on: bool = excl.mode != 0u8
+    if !cfg.emit_ok {
+        if !cfg.descend_ok { return (filled, 0u64, true) }
+        while at < filled {
+            let rl: u64 = linux_reclen(dv, at, filled); if rl == 0u64 { return (at, 0u64, false) }
+            let dt: u8 = dv[at + 18u64]; let re: u64 = at + rl
+            if dt != 4u8 && dt != 0u8 { at = re; continue }
+            let na: u64 = at + 19u64; let is_dot: bool = dv[na] == '.'
+            if is_dot && (linux_is_dot(dv, na, re) || (!cfg.show_hidden && !cfg.has_ig)) { at = re; continue }
+            let ne: u64 = linux_cstr_end(dv, na, re); if ne <= na || ne >= re { return (at, 0u64, false) }
+            let nl: u64 = ne - na; let leaf: [u8] = dv[na..ne]
+            if dt == 0u8 && !(linux_dtype_kind(dir, dent_buf, na, nl, 0u8, mut st) is std.sys.FileKind.Dir) { at = re; continue }
+            if !(excl_on && dent_excl_matches(excl, excludes, dir_rel, leaf, true, mut ig_scratch))
+                && (!cfg.has_ig || dent_ig_keep(root_ig, cur_dig, dir_rel, leaf, true, is_dot, cfg.show_hidden, mut ig_scratch))
+            { dir_spans.push((na << 32u64) | nl) }
+            at = re
+        }
+        return (at, 0u64, true)
+    }
+    sink.ensure_stage(min_need)
+    let map_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let eff_host_sep: u8 = sink.host_sep
+    let mapped_disp: bool = sink.repl_on && sink.repl.len() == 1u64
+    if mapped_disp {
+        eff_host_sep = sink.repl.byte(0u64)
+        map_buf = std.mem.replace<std.bytes.Bytes>(mut sink.scratch, std.bytes.Bytes.new())
+        map_buf.clear()
+        push_mapped(mut map_buf, disp_v, true, sink.repl.view_of())
+    }
+    defer { if mapped_disp { sink.scratch = move map_buf } }
+    let eff_disp: [u8] = if mapped_disp { map_buf.view_of() } else { disp_v }
+    if cfg.p_mode == 1u8 && !ext.active && !excl_on && cfg.stat_flags == 0u8 && !cfg.want_color && eff_disp.len > 0u64 {
+        let (na, nb, bok, added) = write_linux_plain_fast(dir, dent_buf, dv, at, filled, eff_disp, eff_host_sep, dir_rel, cfg, root_ig, cur_dig, mut ig_scratch, mut st, mut sink, mut dir_spans)
+        sink.note_emitted(added)
+        return (na, nb, bok)
+    }
+    // Hoist hot leaf matcher state once per chunk: 0=general, 1=pair, 2=glob_contains, 3=glob_suffix, 4=regex_pair.
+    let h_tag: u8 = 0u8; let h_exact: bool = false
+    let h_nv: [u8] = b""; let h_k1: u64 = 0u64; let h_k2: u64 = 0u64
+    let h_c1: u8 = 0u8; let h_m1: u8 = 0u8; let h_c2: u8 = 0u8; let h_m2: u8 = 0u8
+    let h_w0: u32 = 0u32; let h_mw0: u32 = 0u32; let h_w1: u32 = 0u32; let h_mw1: u32 = 0u32
+    let h_first: u8 = 0u8; let h_upper: u8 = 0u8; let h_alpha: bool = false
+    if (cfg.p_mode == 0u8 || cfg.p_mode == 4u8) && pat.ands.len() == 0u64 {
+        match pat.compiled {
+            Compiled.Exact { needle, k1, k2, c1, c2, w0, w1 } => { h_tag = 1u8; h_exact = true; h_nv = needle.view_of(); h_k1 = k1; h_k2 = k2; h_c1 = c1; h_c2 = c2; h_w0 = w0; h_w1 = w1 },
+            Compiled.Folded { needle_lo, k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1 } => { h_tag = 1u8; h_nv = needle_lo.view_of(); h_k1 = k1; h_k2 = k2; h_c1 = c1; h_m1 = m1; h_c2 = c2; h_m2 = m2; h_first = first; h_upper = upper; h_alpha = alpha; h_w0 = w0; h_mw0 = mw0; h_w1 = w1; h_mw1 = mw1 },
+            Compiled.GlobContainsExact { needle, k1, k2, c1, c2, w0, w1 } => { h_tag = 2u8; h_exact = true; h_nv = needle.view_of(); h_k1 = k1; h_k2 = k2; h_c1 = c1; h_c2 = c2; h_w0 = w0; h_w1 = w1 },
+            Compiled.GlobContainsFolded { needle_lo, k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1 } => { h_tag = 2u8; h_nv = needle_lo.view_of(); h_k1 = k1; h_k2 = k2; h_c1 = c1; h_m1 = m1; h_c2 = c2; h_m2 = m2; h_first = first; h_upper = upper; h_alpha = alpha; h_w0 = w0; h_mw0 = mw0; h_w1 = w1; h_mw1 = mw1 },
+            Compiled.GlobSuffix { suffix, last, last_mask, folded } => { h_tag = 3u8; h_exact = !folded; h_nv = suffix.view_of(); h_c1 = last; h_m1 = last_mask },
+            Compiled.Regex { pre, .. } => match pre {
+                RegexPre.Exact { needle, k1, k2, c1, c2, w0, w1 } => { h_tag = 4u8; h_exact = true; h_nv = needle.view_of(); h_k1 = k1; h_k2 = k2; h_c1 = c1; h_c2 = c2; h_w0 = w0; h_w1 = w1 },
+                RegexPre.Folded { needle_lo, k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1 } => { h_tag = 4u8; h_nv = needle_lo.view_of(); h_k1 = k1; h_k2 = k2; h_c1 = c1; h_m1 = m1; h_c2 = c2; h_m2 = m2; h_first = first; h_upper = upper; h_alpha = alpha; h_w0 = w0; h_mw0 = mw0; h_w1 = w1; h_mw1 = mw1 },
+                RegexPre.None => (),
+            },
+            _ => (),
+        }
+    } else if cfg.p_mode == 9u8 {
+        if pat.compiled is Compiled.Glob { pat: gp, folded } {
+            let tv: [u8] = gp[cfg.p_tail_off..gp.len]
+            if !folded || !has_upper(tv) {
+                h_tag = 3u8; h_exact = !folded; h_nv = tv; h_c1 = tv[tv.len - 1u64]; h_m1 = if folded { alpha_mask(h_c1) } else { 0u8 }
+            }
+        }
+    }
+    let vc1: simd<u8, 16> = std.simd.u8x16.splat(h_c1); let vm1: simd<u8, 16> = std.simd.u8x16.splat(h_m1)
+    let vc2: simd<u8, 16> = std.simd.u8x16.splat(h_c2); let vm2: simd<u8, 16> = std.simd.u8x16.splat(h_m2)
+    let abs_dir_len: u64 = if cfg.p_mode >= 3u8 { abs_buf.len() } else { 0u64 }
+    let cap: u64 = sink.stage.len(); let dst: [u8] = std.buf.slice_u8_mut(mut sink.stage, 0u64, cap)
+    let pos: u64 = sink.stage_len; let dir_slash: bool = sink.dir_slash; let sep: u8 = sink.sep
+    let disp_empty: bool = eff_disp.len == 0u64; let ext_on: bool = ext.active
+    let ext_fast: u8 = if !ext_on { 0u8 } else if ext.single_only && ext.single_len > 0u64 { 1u8 } else if !ext.single_only && !ext.many_any_hi { 2u8 } else { 3u8 }
+    let ext_last: u8 = ext.single_last; let ext_lmask: u8 = ext.single_last_mask; let ext_lo0: u64 = ext.many_lo0; let ext_lo1: u64 = ext.many_lo1
+    let added: u64 = 0u64; let need_big: u64 = 0u64; let ok: bool = true
+    while at < filled {
+        let rl: u64 = linux_reclen(dv, at, filled); if rl == 0u64 { ok = false; break }
+        let dt: u8 = dv[at + 18u64]; let na: u64 = at + 19u64; let re: u64 = at + rl
+        let is_dot: bool = dv[na] == '.'
+        if is_dot && (linux_is_dot(dv, na, re) || (!cfg.show_hidden && !cfg.has_ig)) { at = re; continue }
+        let is_dir: bool = dt == 4u8
+        let kbit: u16 = if dt == 8u8 { WANT_FILE } else if is_dir { WANT_DIR } else if dt == 10u8 { WANT_LINK } else { 0u16 }
+        if !is_dir && dt != 0u8 && cfg.kinds != 0u16 && (cfg.kinds & kbit) == 0u16 { at = re; continue }
+        let ne: u64 = linux_cstr_end(dv, na, re); if ne <= na || ne >= re { ok = false; break }
+        let nl: u64 = ne - na
+        if dt == 0u8 {
+            let rk: std.sys.FileKind = linux_dtype_kind(dir, dent_buf, na, nl, 0u8, mut st)
+            is_dir = rk is std.sys.FileKind.Dir; kbit = kind_bit(rk)
+            if !is_dir && cfg.kinds != 0u16 && (cfg.kinds & kbit) == 0u16 { at = re; continue }
+        }
+        let leaf: [u8] = dv[na..ne]
+        if is_dir && ((excl_on && dent_excl_matches(excl, excludes, dir_rel, leaf, true, mut ig_scratch))
+            || (cfg.has_ig && !dent_ig_keep(root_ig, cur_dig, dir_rel, leaf, true, is_dot, cfg.show_hidden, mut ig_scratch))) { at = re; continue }
+        let ext_ok: bool = if ext_fast == 0u8 { true } else if ext_fast == 1u8 { (dv[ne - 1u64] | ext_lmask) == ext_last && ExtFilter.matches(ext, leaf) } else if ext_fast == 2u8 { let b0: u8 = dv[ne - 1u64]; let lb: u8 = if b0 >= 'A' && b0 <= 'Z' { b0 | 32u8 } else { b0 }; (lb < 128u8 && (if lb < 64u8 { ((ext_lo0 >> lb.to_u64()) & 1u64) != 0u64 } else { ((ext_lo1 >> (lb - 64u8).to_u64()) & 1u64) != 0u64 })) && ExtFilter.matches(ext, leaf) } else { ExtFilter.matches(ext, leaf) }
+        if (!is_dir || cfg.kinds == 0u16 || (cfg.kinds & WANT_DIR) != 0u16) && ext_ok {
+            let matched: bool = true; let lo: u64 = 0u64; let hi: u64 = 0u64
+            if h_tag == 1u8 || h_tag == 2u8 || h_tag == 4u8 {
+                let hit: u64 = find_pair_hoisted(leaf, h_nv, h_k1, h_k2, h_c1, h_m1, h_c2, h_m2, h_w0, h_mw0, h_w1, h_mw1, vc1, vm1, vc2, vm2, h_exact, h_first, h_upper, h_alpha)
+                if hit >= nl { matched = false }
+                else if h_tag == 1u8 { if cfg.want_color { lo = hit; hi = hit + h_nv.len } }
+                else if h_tag == 2u8 { if cfg.want_color { hi = nl } }
+                else if cfg.p_mode == 4u8 { matched = dent_match_path_mode(pat, 4u8, false, 0u64, leaf, abs_dir_len, mut abs_buf) }
+                else { matched = dent_regex_leaf(pat, leaf, cfg.want_color, mut lo, mut hi) }
+            } else if h_tag == 3u8 {
+                matched = match_glob_suffix(leaf, h_nv, h_c1, h_m1, !h_exact)
+                if matched && cfg.want_color { hi = nl }
+            } else if cfg.p_mode == 0u8 {
+                matched = dent_pat_general(pat, leaf, cfg.want_color, mut lo, mut hi)
+            } else if cfg.p_mode != 1u8 {
+                matched = dent_match_path_mode(pat, cfg.p_mode, cfg.p_folded, cfg.p_tail_off, leaf, abs_dir_len, mut abs_buf)
+            }
+            if matched && !is_dir {
+                matched = !(excl_on && dent_excl_matches(excl, excludes, dir_rel, leaf, false, mut ig_scratch))
+                    && (!cfg.has_ig || dent_ig_keep(root_ig, cur_dig, dir_rel, leaf, false, is_dot, cfg.show_hidden, mut ig_scratch))
+            }
+            if matched && cfg.stat_flags != 0u8 {
+                matched = dent_stat_ok(dir, dent_buf, na, nl, kbit == WANT_LINK, cfg.stat_flags, scfg, mut st)
+            }
+            if matched {
+                let miss: u64 = if cfg.want_color {
+                    try_write_colored_dst(mut dst, mut pos, cap, eff_disp, disp_empty, leaf, lo, hi, is_dir, dir_slash, eff_host_sep, sep)
+                } else {
+                    try_write_plain_dst(mut dst, mut pos, cap, eff_disp, disp_empty, leaf, is_dir, dir_slash, eff_host_sep, if mapped_disp { eff_host_sep } else { '/' }, sep)
+                }
+                if miss != 0u64 { need_big = miss; break }
+                added += 1u64
+            }
+        }
+        if is_dir && cfg.descend_ok { dir_spans.push((na << 32u64) | nl) }
+        at = re
+    }
+    if cfg.p_mode >= 3u8 { abs_buf.truncate(abs_dir_len) }
+    sink.stage_len = pos
+    sink.note_emitted(added)
+    (at, need_big, ok)
+}
+/// Shared `DirCursor` streaming batch for non-Linux hosts and fallback paths.
+priv fn write_cursor_dent_batch(
+    dir: std.os.DirFd, mut cur: std.os.DirCursor, dent_buf: std.bytes.Bytes, dent_v: [u8],
+    disp_v: [u8], show_hidden: bool, emit_ok: bool, descend_ok: bool, kinds: u16,
+    ext: ExtFilter, pat: Pattern, mut st: std.sys.CStat, mut sink: Sink, mut dir_spans: Vec<u64>,
+    mut pend: (bool, u64, u64, u16), min_need: u64,
+) -> (bool, u64, bool) needs { std.os.Libc } {
+    sink.ensure_stage(min_need)
+    let cap: u64 = sink.stage.len()
+    let dst: [u8] = std.buf.slice_u8_mut(mut sink.stage, 0u64, cap)
+    let pos: u64 = sink.stage_len
+    let dir_slash: bool = sink.dir_slash; let host_sep: u8 = sink.host_sep; let sep: u8 = sink.sep
+    let want_color: bool = sink.color_only; let pat_empty: bool = pat.is_empty()
+    let ext_on: bool = ext.active; let disp_empty: bool = disp_v.len == 0u64
+    let added: u64 = 0u64; let need_big: u64 = 0u64; let done: bool = false; let ok: bool = true
+    loop {
+        let noff: u64 = 0u64; let nlen: u64 = 0u64; let kbit: u16 = 0u16
+        if pend.0 { pend.0 = false; noff = pend.1; nlen = pend.2; kbit = pend.3 } else {
+            let next: Option<std.os.RawDirent> = try { cur.next_in_chunk(dent_buf)? } catch { std.os.Errno { .. } => { ok = false; break } }
+            let .Some(ent) = next else { done = true; break }
+            if !show_hidden && (ent.hidden || dent_v[ent.name_off] == '.') { continue }
+            noff = ent.name_off; nlen = ent.name_len; let dt: u8 = ent.dtype
+            kbit = if dt == 8u8 { WANT_FILE } else if dt == 4u8 { WANT_DIR } else if dt == 10u8 { WANT_LINK }
+                else if dt == 0u8 { kind_bit(walk.resolve_dirent_kind(dir, dent_buf, ent, mut st)) } else { 0u16 }
+        }
+        let is_dir: bool = kbit == WANT_DIR
+        if emit_ok && (kinds == 0u16 || (kinds & kbit) != 0u16) {
+            let leaf: [u8] = dent_v[noff..noff + nlen]
+            if !ext_on || ExtFilter.matches(ext, leaf) {
+                let (did_emit, miss): (bool, u64) = if pat_empty {
+                    (true, try_write_plain_dst(mut dst, mut pos, cap, disp_v, disp_empty, leaf, is_dir, dir_slash, host_sep, '/', sep))
+                } else if !want_color {
+                    if pat.matches_leaf(leaf) { (true, try_write_plain_dst(mut dst, mut pos, cap, disp_v, disp_empty, leaf, is_dir, dir_slash, host_sep, '/', sep)) } else { (false, 0u64) }
+                } else {
+                    match pat.span_leaf(leaf) {
+                        .Some(sp) => (true, try_write_colored_dst(mut dst, mut pos, cap, disp_v, disp_empty, leaf, sp.lo, sp.hi, is_dir, dir_slash, host_sep, sep)),
+                        .None => (false, 0u64),
+                    }
+                }
+                if miss != 0u64 { pend = (true, noff, nlen, kbit); need_big = miss; break }
+                if did_emit { added += 1u64 }
+            }
+        }
+        if is_dir && descend_ok { dir_spans.push((noff << 32u64) | nlen) }
+    }
+    sink.stage_len = pos
+    sink.note_emitted(added)
+    (done, need_big, ok)
+}
+/// Fast path for uncapped, uncoloured, unformatted records without separator rewriting or links.
+@inline
+pub fn Sink.record_plain(mut s: Sink, prefix: [u8], body: [u8], dir: bool) {
+    if s.stage_len > 0u64 { s.flush_stage_to_buf() }
+    s.found = true
+    s.count += 1
+    s.total += 1
+    push_plain(mut s, prefix, body, dir)
+}
+
+/// The one record formatter, shared by the serial sink and every parallel worker: appends `prefix`
+/// then `body`, a trailing separator for a directory (as `fd` prints them) and the delimiter,
+/// colouring `body[lo..hi]` when asked, and stops the walk when quiet or the cap is reached.
+@inline
+pub fn Sink.record(mut s: Sink, prefix: [u8], body: [u8], lo: u64, hi: u64, dir: bool) {
+    if s.plain {
+        s.record_plain(prefix, body, dir)
+        return
+    }
+    if s.stop { return }
+    if s.stage_len > 0u64 { s.flush_stage_to_buf() }
+    s.found = true
+    s.count += 1
+    s.total += 1
+    if s.quiet {
+        s.stop = true
+        return
+    }
+    let want_color: bool = s.color && hi > lo
+    if !s.hyperlink && (s.fmt is .None) && !s.repl_on {
+        if !want_color {
+            push_plain(mut s, prefix, body, dir)
+        } else {
+            push_colored(mut s, prefix, body, lo, hi, dir)
+        }
+        if s.limit > 0 && s.total >= s.limit { s.stop = true }
+        return
+    }
+    if s.hyperlink {
+        push_hyperlink_start(mut s.buf, s.link_base.view_of(), prefix, body)
+    }
+    match s.fmt {
+        .Some(t) => {
+            // The template reads the printed path as one value, so it is joined once into the
+            // sink's own scratch; no earlier record's bytes survive there.
+            s.scratch.clear()
+            s.scratch.push_bytes(prefix)
+            s.scratch.push_bytes(body)
+            FmtTemplate.generate(t, s.scratch.view_of(), s.repl_on, s.repl.view_of(), mut s.buf)
+        },
+        .None => {
+            push_mapped(mut s.buf, prefix, s.repl_on, s.repl.view_of())
+            push_mapped_colored(mut s.buf, body, s.repl_on, s.repl.view_of(), lo, hi, want_color)
+        },
+    }
+    if dir && s.dir_slash {
+        if s.repl_on {
+            s.buf.push_bytes(s.repl.view_of())
+        } else {
+            s.buf.push_byte(s.host_sep)
+        }
+    }
+    if s.hyperlink { s.buf.push_str("\x1b]8;;\x1b\\") }
+    s.buf.push_byte(s.sep)
+    if s.limit > 0 && s.total >= s.limit {
+        s.stop = true
+    }
+}
+
+/// Whether `b` is a path separator under the host's flavour.
+@inline
+priv fn is_path_sep(b: u8) -> bool {
+    std.path.is_sep_in(std.path.host_flavor(), b)
+}
+
+/// Appends `src` with every path separator rewritten to `repl` (a no-op when `repl` is empty).
+@inline
+priv fn push_mapped(mut dst: std.bytes.Bytes, src: [u8], repl_on: bool, repl: [u8]) {
+    if !repl_on {
+        dst.push_bytes(src)
+        return
+    }
+    if !(std.path.host_flavor() is std.path.PathFlavor.Windows) {
+        let n: u64 = src.len; let i: u64 = 0u64
+        while i < n {
+            let hit: u64 = std.bytes.find_byte(src, i, n, '/')
+            if hit > i { dst.push_bytes(src[i..hit]) }
+            if hit >= n { break }
+            dst.push_bytes(repl)
+            i = hit + 1u64
+        }
+        return
+    }
+    for i in 0..src.len {
+        let b: u8 = src[i]
+        if is_path_sep(b) { dst.push_bytes(repl) } else { dst.push_byte(b) }
+    }
+}
+
+/// [[push_mapped]] for the record's own body, opening and closing the match's colour exactly at
+/// `lo`/`hi` in the body's offsets; the rewrite is per byte, so those offsets still line up.
+@inline
+priv fn push_mapped_colored(
+    mut dst: std.bytes.Bytes, body: [u8], repl_on: bool, repl: [u8], lo: u64, hi: u64, color: bool,
+) {
+    if !repl_on {
+        if !color {
+            dst.push_bytes(body)
+            return
+        }
+        let n: u64 = body.len
+        if lo < n {
+            if lo > 0u64 { dst.push_bytes(body[0u64..lo]) }
+            dst.push_str("\x1b[1;32m")
+            let end: u64 = if hi < n { hi } else { n }
+            if end > lo { dst.push_bytes(body[lo..end]) }
+            dst.push_str("\x1b[0m")
+            if end < n { dst.push_bytes(body[end..n]) }
+        } else {
+            dst.push_bytes(body)
+            if hi >= n && hi > lo { dst.push_str("\x1b[0m") }
+        }
+        return
+    }
+    if !color { push_mapped(mut dst, body, true, repl); return }
+    for i in 0..body.len {
+        if i == lo { dst.push_str("\x1b[1;32m") }
+        if i == hi { dst.push_str("\x1b[0m") }
+        let b: u8 = body[i]
+        if is_path_sep(b) { dst.push_bytes(repl) } else { dst.push_byte(b) }
+    }
+    if hi >= body.len && hi > lo { dst.push_str("\x1b[0m") }
+}
+
+/// One byte's spelling in a file URL: the URL-unreserved set plus '/' and ':', everything else
+/// percent-encoded exactly as fd's PathUrl does (a byte >= 128 included). `win` is the target
+/// family, pinned by tests so both spellings are read on every host.
+priv fn push_url_byte_in(mut dst: std.bytes.Bytes, b: u8, win: bool) {
+    let hex: str = "0123456789ABCDEF"
+    if (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        || b == '/' || b == ':' || b == '-' || b == '.' || b == '_' || b == '~' {
+        dst.push_byte(b)
+    } else if b == '\\' && win {
+        dst.push_byte(47u8)
+    } else {
+        dst.push_byte('%')
+        dst.push_byte(hex.byte(((b >> 4) & 15u8).to_u64()))
+        dst.push_byte(hex.byte((b & 15u8).to_u64()))
+    }
+}
+
+/// Bytes to skip past a leading './' (a backslash on Windows) in a printed path, else 0.
+priv fn dotslash_skip_in(b: [u8], win: bool) -> u64 {
+    let sep: bool = if win { b.len >= 2u64 && (b[1] == 92u8 || b[1] == 47u8) } else { b.len >= 2u64 && b[1] == 47u8 }
+    if sep && b[0] == '.' { 2u64 } else { 0u64 }
+}
+
+/// Opens the OSC 8 link for one record: 'file://' plus the entry's absolute path, with a leading
+/// './' dropped from both the printed prefix and the body (it names the current directory, not a
+/// path segment). A Windows drive path needs one more slash than an empty host leaves, so
+/// 'C:\a' becomes 'file:///C:/a'.
+priv fn push_hyperlink_start(mut dst: std.bytes.Bytes, base: [u8], prefix: [u8], body: [u8]) {
+    push_hyperlink_start_in(mut dst, base, prefix, body, std.os.windows())
+}
+
+priv fn push_hyperlink_start_in(
+    mut dst: std.bytes.Bytes, base: [u8], prefix: [u8], body: [u8], win: bool,
+) {
+    dst.push_str("\x1b]8;;file://")
+    let plo: u64 = dotslash_skip_in(prefix, win)
+    let blo: u64 = dotslash_skip_in(body, win)
+    let pfx: [u8] = prefix[plo..prefix.len]
+    let bdy: [u8] = body[blo..body.len]
+    let lead: [u8] = if pfx.len > 0u64 { pfx } else { bdy }
+    let rooted: bool = if lead.len == 0u64 {
+        false
+    } else if win {
+        // A drive-letter or UNC prefix (C:\..., \\server\share) is already absolute.
+        std.path.parse_win_prefix(lead).has_root
+    } else {
+        lead[0] == 47u8
+    }
+    let first: [u8] = if rooted { lead } else { base }
+    if win && first.len > 0u64 && first[0] != 92u8 && first[0] != 47u8 { dst.push_byte(47u8) }
+    if !rooted && base.len > 0u64 {
+        for i in 0..base.len { push_url_byte_in(mut dst, base[i], win) }
+        let last: u8 = base[base.len - 1u64]
+        if !(if win { last == 92u8 || last == 47u8 } else { last == 47u8 }) { dst.push_byte(47u8) }
+    }
+    for i in 0..pfx.len { push_url_byte_in(mut dst, pfx[i], win) }
+    for i in 0..bdy.len { push_url_byte_in(mut dst, bdy[i], win) }
+    dst.push_str("\x1b\\")
+}
+
+/// The one span decision, shared by the serial walker and the parallel workers: the offsets a
+/// pattern highlights in `body` (the entry's leaf, or the whole printed path under `-p`), or `None`
+/// when the pattern does not select the entry. No pattern selects it whole (`0..0`).
+/// Under `PathFlavor.Windows` and `-p`, any `\\` in `body` is mapped 1-to-1 to `/` in `scratch`
+/// before matching so `/` patterns match native Windows paths while byte offsets map identically
+/// back onto un-normalized `body` (even after multibyte UTF-8), without falling back to raw `body`.
+@inline
+priv fn pattern_span_in(
+    flavor: std.path.PathFlavor,
+    pat: Pattern,
+    body: [u8],
+    leaf: [u8],
+    mut scratch: std.bytes.Bytes,
+) -> Option<Span> {
+    if pat.is_empty() { return .Some(Span { lo: 0, hi: 0 }) }
+    let on_path: bool = pat.reach is .Path
+    // Under `PathFlavor.Windows` and `-p`, a `\` in `body` is folded 1-to-1 to `/` so a `/` pattern
+    // matches a native Windows path while every byte offset still maps back onto `body`.
+    let fold_seps: bool = on_path && (flavor is std.path.PathFlavor.Windows)
+        && std.bytes.find_byte(body, 0, body.len, '\\') < body.len
+    if fold_seps {
+        scratch.clear()
+        for i in 0..body.len {
+            let b: u8 = body[i]
+            scratch.push_byte(if b == '\\' { '/' } else { b })
+        }
+    }
+    // One subject for the primary pattern and every `--and` pattern: the leaf, or the whole path.
+    let subject: [u8] = if !on_path {
+        leaf
+    } else if fold_seps {
+        scratch.view_of()
+    } else {
+        body
+    };
+    if !pat.extra_match(subject) { return .None }
+    if !on_path {
+        let off: u64 = if body.len >= leaf.len { body.len - leaf.len } else { 0 }
+        match pat.span_one_bytes(leaf) {
+            .Some(sp) => return .Some(Span { lo: off + sp.lo, hi: off + sp.hi }),
+            .None => return .None,
+        }
+    }
+    pat.span_one_bytes(subject)
+}
+
+
+@inline
+pub fn Sink.due(s: Sink) -> bool { s.buf.len() + s.stage_len >= std.io.STDOUT_BUFFER_BYTES }
+
+/// Sends what the buffer holds and empties it, returning `false` on `EPIPE`.
+pub fn Sink.flush(mut s: Sink) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ok: bool = true
+    if s.buf.len() > 0u64 {
+        ok = try { std.sys.Stdio.write_out_or_broken_pipe(s.buf.view_of())? } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }.with_path("<stdout>"),
+        }
+        s.buf.clear()
+    }
+    if ok && s.stage_len > 0u64 {
+        ok = try { std.sys.Stdio.write_out_or_broken_pipe(s.stage.slice_u8(0u64, s.stage_len))? } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }.with_path("<stdout>"),
+        }
+    }
+    s.stage_len = 0u64
+    ok
+}

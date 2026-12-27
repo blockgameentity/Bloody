@@ -1,0 +1,293 @@
+namespace bsed
+
+// bre: the GNU sed pattern compiler, matcher dispatch and `s///` substitution kernel.
+//
+// A sed script hands this module a raw BRE or ERE pattern; `compile_sed_regex` rewrites it into
+// the equivalent `pkg/regex` pattern under `(?s-u)` (dot matches a line feed, ASCII byte classes
+// and ASCII case folding, matching `LC_ALL=C gsed 4.9`), picks the cheapest engine that answers
+// it exactly, and returns a `CompiledRegex`. Five engines bypass the general DFA:
+//
+// - `Literal`: the whole pattern is literal bytes, so a byte search is the answer.
+// - `AnchorStart` / `AnchorEnd`: the pattern is a bare `^` or `$`, which can only match at one
+//   offset of a line, so no scan happens at all.
+// - `ByteClassPlus`: the pattern is one ASCII class plus `+` (`[class]+`, `[class]\+` or
+//   `[class][class]*`), so a 256-byte membership table is the answer (`s/[0-9]+/NUM/g`).
+// - `PivotPair`: the pattern is `<class>+ <pivot> <class>+` with a pivot byte in neither class, so
+//   one SIMD byte search per match finds it and both sides are the pivot's neighbour runs
+//   (`s/\([a-z]\+\)=\([0-9]\+\)/\2:\1/g`).
+// - `Dfa`: everything else, with a reusable `Pike` for capture queries.
+//
+// Backreferences (the one thing `pkg/regex`'s default dialect refuses) compile through the
+// bounded-backtracking `PcreMatcher` instead, with GNU's `\<`/`\>` spelled as lookarounds.
+//
+// `RegexScratch` pre-allocates one work buffer per regex in a `Program`, so matching a line
+// allocates nothing; `apply_subst_on_slice` then replays GNU sed's exact `s///` rules, including
+// its empty-match suppression (`s/a*/X/g` on `baaac` is `XbXcX`) and `\U`/`\L`/`\u`/`\l` case
+// conversion.
+
+/// The most capture slots GNU sed can address in a replacement (`\0`..`\9`).
+priv const CAP_SLOTS: u64 = 10u64;
+
+/// Upper bound on capture groups we count; `pkg/regex` reads at most 64.
+priv const MAX_GROUPS: u8 = 63u8;
+
+/// Capture spans of one match: group 0 is the whole match, 1..=9 are `\(...\)` groups.
+@derive(Copy)
+pub struct MatchCaps {
+    matched: bool = false,
+    starts: [u64; 10] = [0u64; 10],
+    ends: [u64; 10] = [0u64; 10],
+    present: [bool; 10] = [false; 10],
+}
+
+/// Reusable per-regex engine scratch for one `Program`.
+///
+/// `pike_map[i]` is the `pike_work` slot of regex `i`, or `None` when it needs none;
+/// `pcre_map[i]` is the `pcre_scratch` slot of regex `i`. Building this once makes every later
+/// match and capture query allocation-free.
+pub struct RegexScratch {
+    pike_work: Vec<regex.PikeWork>,
+    pike_map: Vec<Option<u32>>,
+    matcher_scratch: regex.Scratch,
+    pcre_scratch: Vec<regex.PcreScratch>,
+    pcre_map: Vec<Option<u32>>,
+}
+
+/// One parsed bracket expression: the ERE text to splice into the pattern, its 256-byte
+/// membership table (already complemented for `^`), and the index just past the closing `]`.
+priv struct BreBracket {
+    priv text: std.bytes.Bytes,
+    priv table: [u8; 256],
+    priv end: u64,
+}
+
+/// A translated pattern plus the facts the compiler needs after rewriting.
+priv struct BreTranslated {
+    priv ere: std.bytes.Bytes,
+    priv groups: u8,
+    priv has_backref: bool,
+    priv anchored_end: bool,
+}
+
+/// One `\{m,n\}`-style bound, parsed but not yet rendered.
+@derive(Copy)
+priv struct BreInterval {
+    priv valid: bool = false,
+    priv closed: bool = false,
+    priv has_min: bool = false,
+    priv has_max: bool = false,
+    priv has_comma: bool = false,
+    priv min: u64 = 0u64,
+    priv max: u64 = 0u64,
+    priv next: u64 = 0u64,
+}
+
+/// A decoded GNU byte escape, including the index just past its source text.
+@derive(Copy)
+priv struct SedEscape {
+    priv found: bool = false,
+    priv val: u8 = 0u8,
+    priv next: u64 = 0u64,
+}
+
+/// One item inside a bracket expression: a single byte or a `[:class:]` name.
+@derive(Copy)
+priv struct BreClassAtom {
+    priv ok: bool = false,
+    priv is_byte: bool = false,
+    priv is_posix: bool = false,
+    priv val: u8 = 0u8,
+    priv name_start: u64 = 0u64,
+    priv name_end: u64 = 0u64,
+    priv next: u64 = 0u64,
+}
+
+/// The `[class]+` fast-path table, when `detect_class_plus` recognised one.
+@derive(Copy)
+priv struct BreClassPlus {
+    priv has: bool = false,
+    priv table: [u8; 256] = [0u8; 256],
+}
+
+/// The `<class>+<pivot><class>+` fast-path tables, when `detect_pivot_pair` recognised one.
+///
+/// `left_group` / `right_group` are the capture slot each side fills (0 when that side is not
+/// parenthesised), so the pair is two optional groups in reading order.
+@derive(Copy)
+priv struct BrePivotPair {
+    priv has: bool = false,
+    priv pivot: u8 = 0u8,
+    priv left_table: [u8; 256] = [0u8; 256],
+    priv right_table: [u8; 256] = [0u8; 256],
+    priv left_group: u8 = 0u8,
+    priv right_group: u8 = 0u8,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scratch
+// ---------------------------------------------------------------------------------------------
+
+/// One `PikeWork` for every `Dfa` / `ByteClassPlus` / `PivotPair` regex and one `PcreScratch`
+/// for every `Pcre` regex, indexed by regex id so `regex_find_at` never scans or allocates.
+/// An unallocated scratch placeholder populated lazily once a chunk invokes a regex engine.
+priv fn regex_scratch_empty() -> RegexScratch {
+    RegexScratch {
+        pike_work: [],
+        pike_map: [],
+        matcher_scratch: regex.Scratch.new(),
+        pcre_scratch: [],
+        pcre_map: [],
+    }
+}
+
+pub fn RegexScratch.for_program(prog: Program) -> RegexScratch {
+    let n: u64 = prog.regexes.len()
+    let pike_map: Vec<Option<u32>> = Vec.filled(n, Option<u32>.None)
+    let pcre_map: Vec<Option<u32>> = Vec.filled(n, Option<u32>.None)
+    let pike_work: Vec<regex.PikeWork> = []
+    let pcre_scratch: Vec<regex.PcreScratch> = []
+    for i in 0..n {
+        match prog.regexes[i].engine {
+            .Dfa { pike, .. } => {
+                pike_map[i] = .Some(pike_work.len().to_u32())
+                pike_work.push(pike.work())
+            },
+            .ByteClassPlus { pike, .. } => {
+                pike_map[i] = .Some(pike_work.len().to_u32())
+                pike_work.push(pike.work())
+            },
+            .PivotPair { pike, .. } => {
+                pike_map[i] = .Some(pike_work.len().to_u32())
+                pike_work.push(pike.work())
+            },
+            .Pcre { matcher, .. } => {
+                pcre_map[i] = .Some(pcre_scratch.len().to_u32())
+                pcre_scratch.push(matcher.scratch())
+            },
+            .Literal { .. } => (),
+            .AnchorStart => (),
+            .AnchorEnd => (),
+        }
+    }
+    RegexScratch {
+        pike_work,
+        pike_map,
+        matcher_scratch: regex.Scratch.new(),
+        pcre_scratch,
+        pcre_map,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text emitters
+// ---------------------------------------------------------------------------------------------
+
+/// `\xNN`, so a raw byte never reaches `pkg/regex` as a UTF-8 scalar.
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte('\\')
+    out.push_byte('x')
+    out.push_byte(std.enc.hex_digit_lower((b >> 4u8).to_u64()))
+    out.push_byte(std.enc.hex_digit_lower((b & 15u8).to_u64()))
+}
+
+/// One literal byte in ERE text: metacharacters escaped, controls and high bytes as `\xNN`.
+priv fn push_ere_byte(mut out: std.bytes.Bytes, b: u8) {
+    if b == '.' || b == '\\' || b == '^' || b == '$' || b == '*' || b == '+' || b == '?'
+        || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == '|' {
+        out.push_byte('\\')
+        out.push_byte(b)
+    } else if b == 10u8 {
+        out.push_byte('\\')
+        out.push_byte('n')
+    } else if b == 9u8 {
+        out.push_byte('\\')
+        out.push_byte('t')
+    } else if b == 13u8 {
+        out.push_byte('\\')
+        out.push_byte('r')
+    } else if b < 32u8 || b == 127u8 || b >= 128u8 {
+        push_hex_byte(mut out, b)
+    } else {
+        out.push_byte(b)
+    }
+}
+
+/// One literal byte inside a bracket expression. `&`, `~` and `[` are escaped too because
+/// `pkg/regex` reads `&&`, `~~` and `[` as class operators or a nested class.
+priv fn push_class_byte(mut out: std.bytes.Bytes, b: u8) {
+    if b == 10u8 {
+        out.push_byte('\\')
+        out.push_byte('n')
+    } else if b == 9u8 {
+        out.push_byte('\\')
+        out.push_byte('t')
+    } else if b == 13u8 {
+        out.push_byte('\\')
+        out.push_byte('r')
+    } else if b == 92u8 {
+        out.push_byte('\\')
+        out.push_byte('\\')
+    } else if b < 32u8 || b == 127u8 || b >= 128u8 {
+        push_hex_byte(mut out, b)
+    } else if b == ']' || b == '^' || b == '-' || b == '[' || b == '&' || b == '~' {
+        out.push_byte('\\')
+        out.push_byte(b)
+    } else {
+        out.push_byte(b)
+    }
+}
+
+priv fn push_dec(mut out: std.bytes.Bytes, v: u64) {
+    let digits: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let x: u64 = v
+    if x == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    while x > 0u64 {
+        digits[n] = (48u64 + (x % 10u64)).to_u8()
+        x = x / 10u64
+        n = n + 1u64
+    }
+    let k: u64 = n
+    while k > 0u64 {
+        k = k - 1u64
+        out.push_byte(digits[k])
+    }
+}
+
+/// Wrap everything from `at` in `(?:...)`, so a quantifier that follows a quantifier applies to
+/// the whole previous expression (`a*\+` in BRE is `(?:a*)+`, not the lazy `a*+`).
+priv fn wrap_tail(mut out: std.bytes.Bytes, at: u64) {
+    if at >= out.len() { return }
+    let fresh: std.bytes.Bytes = std.bytes.Bytes.new()
+    fresh.push_bytes(out.view_range(0u64, at))
+    fresh.push_byte('(')
+    fresh.push_byte('?')
+    fresh.push_byte(':')
+    fresh.push_bytes(out.view_range(at, out.len()))
+    fresh.push_byte(')')
+    out = fresh
+}
+
+priv fn push_group_open(mut out: std.bytes.Bytes, mut groups: u8, mut group_starts: Vec<u64>, mut atom_start: u64) {
+    let start: u64 = out.len()
+    group_starts.push(start)
+    atom_start = start
+    out.push_byte('(')
+    if groups < MAX_GROUPS { groups = groups + 1u8 }
+}
+
+priv fn push_group_close(mut out: std.bytes.Bytes, mut group_starts: Vec<u64>, mut atom_start: u64) fails { SedError } {
+    let n: u64 = group_starts.len()
+    if n == 0u64 { fail make_error("Unmatched ) or \\)") }
+    atom_start = group_starts[n - 1u64]
+    group_starts.truncate(n - 1u64)
+    out.push_byte(')')
+}
+
+priv fn push_alternation(mut out: std.bytes.Bytes, depth: u64, mut top_alt: bool) {
+    out.push_byte('|')
+    if depth == 0u64 { top_alt = true }
+}

@@ -1,0 +1,908 @@
+/// `Parser` state, lexical/literal helpers, program entry points, declarations, and operators for `query.blood`.
+namespace bjq;
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_word_start(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+priv fn is_word_char(c: u8) -> bool { is_word_start(c) || is_digit(c) }
+priv fn is_space(c: u8) -> bool { c == ' ' || (c >= '\t' && c <= '\r') }
+
+@derive(Copy)
+priv enum Purpose { Execute, Inspect }
+
+pub struct Parser {
+    src: str,
+    file: std.path.OsPath = std.path.OsPath.from_str("<top-level>"),
+    purpose: Purpose = .Execute,
+    arg_depth: u64 = 0,
+    uses: Vec<NameUse> = [],
+    sources: Vec<ModuleFile> = [],
+    first_scope: u64 = 0,
+    at: u64,
+    last: Option<u64> = .None,
+    depth: u64,
+    /// Deepest nesting reached inside the current subtree, including postfix `?` wrappers.
+    priv peak_depth: u64 = 0,
+    wraps: u64,
+    nodes: Vec<Node>,
+    vars: Vec<Var>,
+    /// The lexical scopes in force, innermost last.
+    scopes: Vec<Scope>,
+    /// Every user `def` this query declares.
+    funcs: Vec<Func>,
+}
+
+/// Count only runtime frames. Definitions resolve directly to a body
+/// and capture the nearest enclosing binding or call.
+priv fn scope_levels(p: Parser, idx: u64) -> u64 {
+    let n = 0u64
+    for i in idx + 1..p.scopes.len() {
+        if !(p.scopes[i] is .Def) { n += 1 }
+    }
+    n
+}
+
+pub fn Parser.peek(p: Parser) -> u8 {
+    if p.at < p.src.len { p.src.byte(p.at) } else { 0u8 }
+}
+
+pub fn Parser.peek_at(p: Parser, off: u64) -> u8 {
+    let i: u64 = p.at + off
+    if i < p.src.len { p.src.byte(i) } else { 0u8 }
+}
+
+pub fn Parser.eat(mut p: Parser, c: u8) -> bool {
+    if p.peek() == c { p.at = p.at + 1; true } else { false }
+}
+
+pub fn Parser.expect(mut p: Parser, c: u8) fails { Fault } {
+    if p.eat(c) { return }
+    if c == ']' || c == '}' || c == ')' { fail missing_close(p, "") }
+    fail unexpected(p, if c == '|' { ", expecting '|'" } else { "" })
+}
+
+priv fn Parser.skip_comment(mut p: Parser) {
+    while p.at < p.src.len() {
+        let start = p.at
+        p.at = std.bytes.find_byte(p.src, start, p.src.len(), '\n')
+        if p.at == p.src.len() { return }
+        let end = p.at
+        if end > start && p.src.byte(end - 1) == '\r' { end -= 1 }
+        let i = end
+        while i > start && p.src.byte(i - 1) == '\\' { i -= 1 }
+        p.at += 1
+        if (end - i) % 2 == 0 {
+            mark_end(mut p, end)
+            return
+        }
+        mark_end(mut p, end - 1)
+    }
+}
+
+pub fn Parser.skip(mut p: Parser) {
+    loop {
+        if is_space(p.peek()) {
+            let start = p.at
+            while is_space(p.peek()) { p.at += 1 }
+            mark_end(mut p, start)
+        } else if p.peek() == '#' {
+            p.skip_comment()
+        } else { return }
+    }
+}
+
+pub fn Parser.word(mut p: Parser) -> str {
+    let start: u64 = p.at
+    while is_word_char(p.peek()) { p.at = p.at + 1 }
+    if p.at == start { return "" }
+    if p.at == p.src.len {
+        let c = if start > 0 { p.src.byte(start - 1) } else { 0u8 }
+        p.last = .Some(if c == '$' || c == '.' || c == '@' { start - 1 } else { start })
+    }
+    p.src[start..p.at]
+}
+
+pub fn Parser.at_word(p: Parser, w: str) -> bool {
+    if p.at + w.len > p.src.len { return false }
+    for i in 0..w.len {
+        if p.src.byte(p.at + i) != w.byte(i) { return false }
+    }
+    !is_word_char(p.peek_at(w.len))
+}
+
+pub fn Parser.eat_word(mut p: Parser, w: str) -> bool {
+    if !p.at_word(w) { return false }
+    let start = p.at
+    p.at += w.len
+    mark_end(mut p, start)
+    true
+}
+
+pub fn Parser.expect_word(mut p: Parser, w: str) fails { Fault } {
+    if p.eat_word(w) { return }
+    fail unexpected(p, if w == "as" { ", expecting FIELD or as or '.' or '['" } else { "" })
+}
+
+pub fn Parser.add(mut p: Parser, move node: Node) -> NodeId {
+    p.nodes.push(move node)
+    NodeId { raw: p.nodes.len() - 1 }
+}
+
+/// Counts container constructors so flat pipe chains like `1 | [.] | [.] | ...` cannot construct
+/// arbitrarily deep recursive `Value` trees.
+pub fn Parser.count_wrap(mut p: Parser) fails { Fault } {
+    if p.wraps >= MAX_WRAP_NODES {
+        fail compile("query exceeds maximum container constructor count")
+    }
+    p.wraps = p.wraps + 1
+}
+
+/// Wraps `inner` in an error-suppressing `Node.Try`, deduplicating idempotent consecutive `?`s
+/// so `(1/0)????...` stays O(1) AST size and O(1) eval stack. Callers chaining steps after `?`
+/// charge [[MAX_QUERY_DEPTH]] when a new `Node.Try` is added.
+pub fn Parser.wrap_try(mut p: Parser, inner: NodeId) -> NodeId {
+    if p.nodes[inner.raw] is Node.Try { handler: .None, .. } { return inner }
+    p.add(Node.Try { body: inner, handler: .None })
+}
+
+/// Enters one nested recursive construct; every successful `nest` is paired with `unnest` so
+/// sibling expressions and flat chains never leak depth across the query.
+pub fn Parser.nest(mut p: Parser) fails { Fault } {
+    if p.depth >= MAX_QUERY_DEPTH {
+        fail compile("query nests more than 64 levels deep")
+    }
+    p.depth = p.depth + 1
+    if p.depth > p.peak_depth { p.peak_depth = p.depth }
+}
+
+pub fn Parser.unnest(mut p: Parser) {
+    p.depth = p.depth - 1
+}
+
+priv enum ParsedStr {
+    Plain { text: str },
+    Interp { node: NodeId },
+}
+
+/// End of a contiguous jq lexer escape run starting at `from`.
+/// Requires `src` to be valid UTF-8 and `from` to lie on a UTF-8 boundary (or `src.len()`).
+/// jq wraps each contiguous escape run in quotes and hands it to `jv_parse`, so plain text,
+/// `\(` interpolations, and the closing `"` terminate the run. For `\u`, stop before any
+/// non-ASCII byte (matching jq 1.8.2); for a non-ASCII byte after `\`, advance past its
+/// continuation bytes to the next `std.text.is_char_boundary` offset and end the run.
+priv fn escape_run_end(src: str, from: u64) -> u64 {
+    let i = from
+    let n = src.len()
+    while i + 1 < n && src.byte(i) == '\\' {
+        let e = src.byte(i + 1)
+        if e == '(' { break }
+        if e >= 128 {
+            i += 2
+            while i < n && !std.text.is_char_boundary(src, i) { i += 1 }
+            break
+        }
+        i += 2
+        if e == 'u' {
+            let k = 0u64
+            while k < 4 && i < n {
+                let b = src.byte(i)
+                if b == '"' || b == '\\' || b >= 128 { break }
+                i += 1
+                k += 1
+            }
+        }
+    }
+    i
+}
+
+/// Decodes one escape sequence after `\` (other than `\(` which starts interpolation) bounded
+/// by `run_end`. Matches `jv_parse` in jq 1.8: lone low surrogates decode to U+FFFD, while any
+/// high surrogate not immediately completed by a valid `\uDC00..\uDFFF` escape fails with
+/// `Invalid \uXXXX\uXXXX surrogate pair escape`.
+pub fn Parser.push_escape_bounded(mut p: Parser, e: u8, run_end: u64, mut s: str) fails { Fault } {
+    if e == 34u8 { s.push_byte(34u8) }
+    else if e == 92u8 { s.push_byte(92u8) }
+    else if e == 47u8 { s.push_byte(47u8) }
+    else if e == 98u8 { s.push_byte(8u8) }
+    else if e == 102u8 { s.push_byte(12u8) }
+    else if e == 110u8 { s.push_byte(10u8) }
+    else if e == 114u8 { s.push_byte(13u8) }
+    else if e == 116u8 { s.push_byte(9u8) }
+    else if e == 117u8 {
+        if p.at + 4 > run_end { fail compile("Invalid \\uXXXX escape") }
+        let src_b: [u8] = p.src
+        let .Some(cp) = std.json.decode_hex4(src_b[0..run_end], p.at) else {
+            fail compile("Invalid characters in \\uXXXX escape")
+        }
+        p.at += 4
+        if is_high_surrogate(cp) {
+            let .Some(combined) = decode_surrogate_pair(cp, src_b[0..run_end], p.at) else {
+                fail compile(PAIR_ERROR)
+            }
+            p.at += 6
+            s.push(std.text.from_scalar(combined))
+        } else if is_low_surrogate(cp) {
+            s.push(std.text.from_scalar(0xfffdu32))
+        } else {
+            s.push(std.text.from_scalar(cp))
+        }
+    } else { fail compile("Invalid escape") }
+}
+
+priv fn append_str_part(mut p: Parser, acc: Option<NodeId>, part: NodeId) -> Option<NodeId> {
+    match acc {
+        .None => .Some(part),
+        .Some(prev) => .Some(p.add(Node.Binary { op: BinOp.Add, left: prev, right: part })),
+    }
+}
+
+/// Parses a query string literal with JSON escapes and jq `\(expr)` interpolation.
+/// A lone low surrogate becomes U+FFFD; a high surrogate that no `\uDC00..\uDFFF` escape
+/// completes is jq's "Invalid \uXXXX\uXXXX surrogate pair escape" compile error.
+/// Interpolations lower to left-associated `+` over `expr | tostring`, matching jq 1.7's exact
+/// right-outer/left-inner Cartesian order and empty-stream suppression.
+pub fn Parser.parse_string(mut p: Parser, wrap: Option<NodeId>) -> ParsedStr fails { Fault } {
+    p.expect(34u8)?
+    let text_start = p.at
+    let s: str = ""
+    let has_interp: bool = false
+    let acc: Option<NodeId> = .None
+    loop {
+        if p.at >= p.src.len {
+            p.last = .Some(if text_start < p.at { text_start } else { p.at - 1 })
+            fail unexpected(p, STRING_PART)
+        }
+        let c: u8 = p.src.byte(p.at)
+        if c == '"' { p.at = p.at + 1; break }
+        else if c == '\\' {
+            if p.at + 1 == p.src.len { fail unexpected(p, STRING_PART) }
+            if p.peek_at(1) == 40u8 {
+                p.at += 2
+                mark_end(mut p, p.at - 2)
+                if !has_interp || s.len > 0 {
+                    if s.len > 0 {
+                        let lit: NodeId = p.add(Node.Literal { value: Value.Str { value: s.clone() } })
+                        acc = append_str_part(mut p, acc, lit)
+                        std.text.clear(mut s)
+                    }
+                }
+                has_interp = true
+                p.nest()?
+                let expr: NodeId = parse_pipe(mut p)?
+                p.skip()
+                p.expect(41u8)?
+                p.unnest()
+                text_start = p.at
+                let render = match wrap {
+                    .Some(format) => p.add(Node.Call { op: .Format, arg: .Some(format) }),
+                    .None => p.add(Node.Call { op: .Tostring, arg: .None }),
+                }
+                let part = p.add(Node.Pipe { left: expr, right: render })
+                acc = append_str_part(mut p, acc, part)
+            } else {
+                let run_start = p.at
+                let run_end = escape_run_end(p.src, run_start)
+                while p.at < run_end {
+                    let e: u8 = p.src.byte(p.at + 1)
+                    p.at += 2
+                    try { p.push_escape_bounded(e, run_end, mut s)? } catch {
+                        err => fail invalid_escape(p, run_start, run_end, err),
+                    }
+                }
+            }
+        } else {
+            // One whole scalar, never a byte of a multi-byte sequence: slicing a str at a
+            // continuation byte traps, and a query string literal is UTF-8.
+            let width: u64 = std.text.scalar_len(p.peek())
+            let end: u64 = if p.at + width > p.src.len { p.src.len } else { p.at + width }
+            s.push(p.src[p.at..end])
+            p.at = end
+        }
+    }
+    if !has_interp { return ParsedStr.Plain { text: s } }
+    if s.len > 0 {
+        let tail: NodeId = p.add(Node.Literal { value: Value.Str { value: s } })
+        acc = append_str_part(mut p, acc, tail)
+    }
+    match acc {
+        .Some(node) => ParsedStr.Interp { node },
+        .None => ParsedStr.Plain { text: "" },
+    }
+}
+
+/// Normalizes a loose jq numeric literal (`01` -> `1`, `.5` -> `0.5`, `1.` -> `1`, `1.e2` -> `1e2`,
+/// `000.5` -> `0.5`) into strict RFC 8259 JSON number text.
+pub fn Parser.number_text(mut p: Parser) -> str fails { Fault } {
+    let start: u64 = p.at
+    let neg: bool = p.peek() == 45u8
+    if neg { p.at = p.at + 1 }
+    let int_start: u64 = p.at
+    while is_digit(p.peek()) { p.at = p.at + 1 }
+    let int_end: u64 = p.at
+    let leading_dot: bool = int_end == int_start
+    if leading_dot && !(p.peek() == 46u8 && is_digit(p.peek_at(1u64))) {
+        fail compile("expected a number")
+    }
+    let sig_int: u64 = int_start
+    while sig_int + 1u64 < int_end && p.src.byte(sig_int) == '0' {
+        sig_int = sig_int + 1u64
+    }
+    let stripped_zero: bool = sig_int > int_start
+    let bare_dot: bool = false
+    if p.peek() == 46u8 {
+        p.at = p.at + 1
+        let frac_start: u64 = p.at
+        while is_digit(p.peek()) { p.at = p.at + 1 }
+        bare_dot = p.at == frac_start
+    }
+    let exp_start: u64 = p.at
+    if p.peek() == 101u8 || p.peek() == 69u8 {
+        p.at = p.at + 1
+        if p.peek() == 43u8 || p.peek() == 45u8 { p.at = p.at + 1 }
+        let ed_start: u64 = p.at
+        while is_digit(p.peek()) { p.at = p.at + 1 }
+        if p.at == ed_start { p.at = exp_start }
+    }
+    mark_end(mut p, start)
+    if !leading_dot && !bare_dot && !stripped_zero {
+        return p.src[start..p.at].clone()
+    }
+    let norm: str = ""
+    if neg { norm.push_byte('-') }
+    if leading_dot {
+        norm.push_byte('0')
+        norm.push(p.src[int_start..p.at])
+    } else if bare_dot {
+        norm.push(p.src[sig_int..int_end])
+        if p.at > exp_start { norm.push(p.src[exp_start..p.at]) }
+    } else {
+        norm.push(p.src[sig_int..p.at])
+    }
+    norm
+}
+
+/// Converts a parsed bracket index to `i64`, truncating toward zero (matching jq 1.7) and
+/// handling exponents like `1e2` while preserving full 64-bit integer precision.
+priv fn index_int_of(text: str) -> i64 {
+    if is_plain_int(text) { return int_of(text) }
+    let f: f64 = text_f64(text)
+    if f != f { return 0i64 }
+    if f >= 9223372036854775808.0 { return 9223372036854775807i64 }
+    if f <= -9223372036854775808.0 { return 0i64 - 9223372036854775807i64 - 1i64 }
+    f.to_i64()
+}
+
+/// The integer `text` names, truncated toward zero, saturated to `i64.MIN`/`i64.MAX` so a
+/// silly slice bound or index stays a bound instead of wrapping or trapping.
+priv fn int_of(text: str) -> i64 {
+    let i: u64 = 0u64
+    let neg: bool = false
+    if i < text.len && text.byte(i) == '-' { neg = true; i = i + 1 }
+    let v: u64 = 0u64
+    let big: bool = false
+    while i < text.len {
+        let c: u8 = text.byte(i)
+        if !is_digit(c) { break }
+        if v > 922337203685477580u64 {
+            big = true
+        } else {
+            v = v * 10u64 + (c - 48u8).to_u64()
+        }
+        i = i + 1
+    }
+    if big { v = 9223372036854775808u64 }
+    if neg {
+        if v >= 9223372036854775808u64 { 0i64 - 9223372036854775807i64 - 1i64 } else { 0i64 - v.to_i64() }
+    } else if v > 9223372036854775807u64 {
+        9223372036854775807i64
+    } else {
+        v.to_i64()
+    }
+}
+
+/// Extracts static numeric text from a literal or negated literal node, preserving exact digits.
+priv fn static_num_text(nodes: Vec<Node>, id: NodeId) -> Option<str> {
+    match nodes[id.raw] {
+        Node.Literal { value: Value.Number { value: n } } => .Some(n.text.clone()),
+        Node.Negate { operand } => match nodes[operand.raw] {
+            Node.Literal { value: Value.Number { value: n } } => {
+                let .Number(neg) = negated_number(n.text) else { return .None };
+                .Some(neg.text)
+            },
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// The node `$name` reads: lexically the nearest enclosing pattern binding or value parameter,
+/// otherwise a `--arg`/`--argjson` (or `$ARGS`) binding, otherwise a compile error.
+pub fn Parser.var_node(mut p: Parser, name: str) -> NodeId fails { Fault } {
+    let i: u64 = p.scopes.len()
+    while i > p.first_scope {
+        i = i - 1u64
+        match p.scopes[i] {
+            Scope.Bind { names } => for k in 0..names.len() {
+                if names[k].name == name {
+                    return p.add(Node.EnvVar { levels: scope_levels(p, i), slot: names[k].slot })
+                }
+            },
+            Scope.Call { func } => {
+                let k = p.funcs[func].params.len()
+                while k > 0 {
+                    k -= 1
+                    if p.funcs[func].params[k].kind is .Val { slot } && p.funcs[func].params[k].name == name {
+                        return p.add(Node.EnvVar { levels: scope_levels(p, i), slot })
+                    }
+                }
+            },
+            Scope.Def { .. } | Scope.Label { .. } => (),
+        }
+    }
+    for j in 0..p.vars.len() {
+        let var = p.vars[j].name
+        if var == name || (name.len == 2 * var.len + 2 && name == "${var}::${var}") {
+            return p.add(Node.Var { index: j })
+        }
+    }
+    if name == "ENV" { return p.add(Node.Call { op: .Env, arg: .None }) }
+    if name == "__loc__" {
+        let line = std.bytes.count_byte(p.src[0..p.at], '\n') + 1
+        let location = ObjAccum.new()
+        location.set("file", .Str(p.file.display_safe()))
+        location.set("line", number_of(line.to_f64()))
+        return p.add(Node.Literal { value: location.into_value() })
+    }
+    let at = if p.at > name.len { p.at - name.len - 1 } else { 0u64 }
+    unresolved(mut p, at, "$$${name} is not defined")
+}
+
+priv fn parser(move text: str, move vars: Vec<Var>) -> Parser {
+    Parser {
+        src: text,
+        at: 0u64,
+        depth: 0u64,
+        wraps: 0u64,
+        nodes: Vec.new(),
+        vars,
+        scopes: Vec.new(),
+        funcs: Vec.new(),
+    }
+}
+
+priv fn parse_query(move text: str, move vars: Vec<Var>) -> Ast fails { Fault } {
+    parse_query_for_stack(move text, move vars, DEFAULT_STACK_BYTES)?
+}
+
+/// `parse_query` with the recursion cap computed from the native stack the process really got:
+/// `main` passes [[ensure_stack]]'s answer, so the cap follows `ulimit -s` instead of a constant.
+priv fn parse_query_for_stack(move text: str, move vars: Vec<Var>, stack_bytes: u64) -> Ast fails { Fault } {
+    finish_program(parser(move text, move vars), stack_bytes, [])?
+}
+
+priv fn finish_program(
+    move p: Parser, stack_bytes: u64, move libraries: Vec<LibraryEntry>,
+) -> Ast fails { Fault } {
+    p.skip()
+    if p.at >= p.src.len { fail compile("Top-level program not given (try \".\")") }
+    let root = parse_pipe(mut p)?
+    p.skip()
+    if p.at < p.src.len { fail unexpected(p, ", expecting end of file") }
+    check_names(p)?
+    let frames: Vec<Frame> = Vec.new()
+    frames.push(Frame { parent: 0u64, vars: Vec.new(), funcs: Vec.new() })
+    for nd in p.nodes {
+        if nd is .CallParam { func, .. } {
+            p.funcs[func].has_call_param = true
+        }
+    }
+    let flow = plan_flow(p.nodes, p.funcs)
+    let effects = has_effects(p.nodes)
+    let init_depth_ub: u64 = FAST_WALK_DEPTH
+    for vi in 0..p.vars.len() {
+        if has_depth_at_least(p.vars[vi].value, FAST_WALK_DEPTH) {
+            init_depth_ub = MAX_TREE_DEPTH
+        }
+    }
+    let ast = Ast {
+        max_depth_ub: init_depth_ub,
+        root, flow, origins: [], reads_dot: [], same_read_eq: [], effects,
+        nodes: p.nodes,
+        vars: p.vars,
+        funcs: p.funcs,
+        frames,
+        binds: Vec.new(),
+        folds: Vec.new(),
+        error_values: Vec.new(),
+        try_seq: 0u64,
+        label_seq: 0,
+        try_escape: Option.None,
+        alt_seen: Vec.new(),
+        counters: Vec.new(),
+        max_depth: call_depth_cap(stack_bytes),
+        cur: 0u64,
+        depth: 0u64,
+        path_borrows: 0u64,
+        diag: Vec.new(),
+        site: InputSite {},
+        feeds: [],
+        events: [],
+        program_origin: "",
+        libraries,
+    }
+    ast.origins = plan_reads(ast)
+    ast.reads_dot = plan_reads_dot(ast)
+    ast.same_read_eq = plan_same_read_eq(ast)
+    ast
+}
+
+@derive(Copy)
+priv enum PipeScope { Query, Member }
+
+/// A comma joins filters in a query but starts the next entry in an object.
+/// Bindings and declarations also require parentheses in a member value.
+priv fn PipeScope.stage(scope: PipeScope, mut p: Parser) -> NodeId fails { Fault } {
+    match scope {
+        .Query => parse_comma(mut p)?,
+        .Member => parse_expr(mut p)?,
+    }
+}
+
+priv fn parse_pipe(mut p: Parser) -> NodeId fails { Fault } {
+    parse_stages(mut p, .Query)?
+}
+
+priv fn parse_stages(mut p: Parser, scope: PipeScope) -> NodeId fails { Fault } {
+    let left = scope.stage(mut p)?
+    loop {
+        p.skip()
+        if p.peek() != '|' || p.peek_at(1) == '=' { break }
+        p.at += 1
+        let right = scope.stage(mut p)?
+        left = p.add(.Pipe { left, right })
+    }
+    left
+}
+
+/// `as` binds one comma operand including arithmetic and assignment.
+priv fn parse_as(mut p: Parser) -> NodeId fails { Fault } {
+    let base = parse_expr(mut p)?
+    let saved: u64 = p.at
+    p.skip()
+    if !p.eat_word("as") {
+        p.at = saved
+        return base
+    }
+    p.nest()?
+    let names: Vec<Binding> = Vec.new()
+    let pattern = parse_patterns(mut p, mut names)?
+    p.scopes.push(Scope.Bind { names })
+    p.skip()
+    p.expect(124u8)?
+    let body: NodeId = parse_pipe(mut p)?
+    p.scopes.truncate(p.scopes.len() - 1u64)
+    p.unnest()
+    p.add(Node.Bind { expr: base, pattern, body })
+}
+
+/// `a, b`: both run on the same input, left first; binds tighter than `|` (jq 1.7 grammar).
+/// Evaluated iteratively in `eval_comma`.
+priv fn parse_comma(mut p: Parser) -> NodeId fails { Fault } {
+    let left: NodeId = parse_operand(mut p)?
+    loop {
+        p.skip()
+        if !p.eat(44u8) { break }
+        let right: NodeId = parse_operand(mut p)?
+        left = p.add(Node.Comma { left, right })
+    }
+    left
+}
+
+/// One comma operand: a `def` chain may start anywhere an expression may.
+priv fn parse_operand(mut p: Parser) -> NodeId fails { Fault } {
+    p.skip()
+    if p.at_word("def") { return parse_defs(mut p)? }
+    if p.eat_word("label") { return parse_label(mut p)? }
+    parse_as(mut p)?
+}
+
+/// A label introduces a fresh identity on every execution. Lower it to jq's
+/// ordinary binding + try/catch so a closer `try` can intercept `break` too.
+/// The lexical scope holds a value but never exposes it as a `$variable`.
+priv fn parse_label(mut p: Parser) -> NodeId fails { Fault } {
+    p.nest()?
+    p.skip()
+    if !p.eat('$') || !is_word_start(p.peek()) { fail unexpected(p, ", expecting BINDING") }
+    let name = p.word().clone()
+    p.skip()
+    p.expect('|')?
+    let expr = p.add(Node.FreshLabel)
+    p.scopes.push(.Label { name })
+    let body = parse_pipe(mut p)?
+    let token = p.add(.EnvVar { levels: 0, slot: 0 })
+    let input = p.add(.Identity)
+    let cond = p.add(.Binary { op: .Eq, left: input, right: token })
+    let then = p.add(.Call { op: .Empty, arg: .None })
+    let els = p.add(.Call { op: .Error, arg: .None })
+    let handler = p.add(.If { cond, then, els })
+    let guarded = p.add(.Try { body, handler: .Some(handler) })
+    p.scopes.truncate(p.scopes.len() - 1)
+    p.unnest()
+    p.add(Node.Bind { expr, pattern: .Var { slot: 0 }, body: guarded })
+}
+
+priv fn parse_break(mut p: Parser) -> NodeId fails { Fault } {
+    let start = p.at - 5
+    p.skip()
+    if !p.eat('$') || !is_word_start(p.peek()) {
+        fail with_note(p, unexpected(p, ", expecting BINDING"), start, "break requires a label to break to")
+    }
+    let label = p.word().clone()
+    let i = p.scopes.len()
+    while i > 0 {
+        i -= 1
+        if p.scopes[i] is .Label { name } && name == label {
+            let token = p.add(.EnvVar { levels: scope_levels(p, i), slot: 0 })
+            return p.add(.Call { op: .Error, arg: .Some(token) })
+        }
+    }
+    unresolved(mut p, start, "$$*label-${label} is not defined")
+}
+
+
+/// A group of definitions extends the lexical scope of the expression
+/// after it. The functions are resolved once, including across aliases.
+priv fn parse_defs(mut p: Parser) -> NodeId fails { Fault } {
+    let base = p.scopes.len()
+    parse_declarations(mut p)?
+    if p.at >= p.src.len { fail compile("Top-level program not given (try \".\")") }
+    let body = parse_pipe(mut p)?
+    p.scopes.truncate(base)
+    body
+}
+
+priv fn parse_declarations(mut p: Parser) fails { Fault } {
+    loop {
+        p.skip()
+        if !p.eat_word("def") { return }
+        p.nest()?
+        p.skip()
+        if !is_word_start(p.peek()) { fail unexpected(p, ", expecting IDENT") }
+        let name = p.word().clone()
+        let params: Vec<Param> = []
+        let values = 0u64
+        p.skip()
+        if p.eat('(') {
+            loop {
+                p.skip()
+                let kind = if p.peek() == '$' && is_word_start(p.peek_at(1)) {
+                    p.at += 1
+                    let slot = values
+                    values += 1
+                    ParamKind.Val { slot }
+                } else { ParamKind.Filter }
+                if !is_word_start(p.peek()) { fail unexpected(p, ", expecting IDENT or BINDING") }
+                let pname = p.word().clone()
+                params.push(Param { name: pname, kind })
+                p.skip()
+                if !p.eat(';') { break }
+            }
+            if !p.eat(')') { fail missing_close(p, ", expecting ';' or ')'") }
+            p.skip()
+            if !p.eat(':') { fail unexpected(p, ", expecting ':'") }
+        } else if !p.eat(':') { fail unexpected(p, ", expecting '(' or ':'") }
+        let func: u64 = p.funcs.len()
+        p.funcs.push(Func { name, params, body: NodeId { raw: 0 } })
+        p.scopes.push(Scope.Def { func })
+        p.scopes.push(Scope.Call { func })
+        let body: NodeId = parse_pipe(mut p)?
+        p.scopes.truncate(p.scopes.len() - 1u64)
+        p.funcs[func].body = body
+        p.skip()
+        p.expect(59u8)?
+        // The `def`'s body was the nested construct; the next `def` (or the trailing expression)
+        // is a sibling at the enclosing depth, so the level is given back here.
+        p.unnest()
+    }
+}
+
+priv fn assignment_op(p: Parser) -> Option<AssignOp> {
+    let c = p.peek()
+    if c == '=' && p.peek_at(1) != '=' { return .Some(.Set) }
+    if c == '/' && p.peek_at(1) == '/' && p.peek_at(2) == '=' { return .Some(.Alt) }
+    if p.peek_at(1) != '=' { return .None }
+    match c {
+        '|' => .Some(.Update),
+        '+' => .Some(.Add),
+        '-' => .Some(.Sub),
+        '*' => .Some(.Mul),
+        '%' => .Some(.Mod),
+        '/' => .Some(.Div),
+        _ => .None,
+    }
+}
+
+/// `//` binds below every assignment. jq groups it to the right, but every
+/// operand except the last discards false and null either way. Build the
+/// left spine that eval_binary_into walks iteratively.
+priv fn parse_expr(mut p: Parser) -> NodeId fails { Fault } {
+    let left = parse_assign(mut p)?
+    loop {
+        p.skip()
+        if p.peek() != '/' || p.peek_at(1) != '/' || p.peek_at(2) == '=' { break }
+        p.at += 2
+        let right = parse_assign(mut p)?
+        left = p.add(.Binary { op: .Alt, left, right })
+    }
+    left
+}
+
+/// Assignments, like comparisons, are non-associative. The RHS can
+/// contain another assignment only inside a nested expression.
+priv fn parse_assign(mut p: Parser) -> NodeId fails { Fault } {
+    let path = parse_or(mut p)?
+    p.skip()
+    let .Some(op) = assignment_op(p) else { return path }
+    let start = p.at
+    p.at += if op is .Set { 1u64 } else if op is .Alt { 3u64 } else { 2u64 }
+    mark_end(mut p, start)
+    let rhs = parse_or(mut p)?
+    p.skip()
+    if assignment_op(p) is .Some(_) { fail unexpected(p, "") }
+    p.add(.Assign { path, op, rhs })
+}
+
+priv fn parse_or(mut p: Parser) -> NodeId fails { Fault } {
+    let left: NodeId = parse_and(mut p)?
+    loop {
+        p.skip()
+        if !p.eat_word("or") { break }
+        let right: NodeId = parse_and(mut p)?
+        left = p.add(Node.Binary { op: BinOp.Or, left, right })
+    }
+    left
+}
+
+priv fn parse_and(mut p: Parser) -> NodeId fails { Fault } {
+    let left: NodeId = parse_cmp(mut p)?
+    loop {
+        p.skip()
+        if !p.eat_word("and") { break }
+        let right: NodeId = parse_cmp(mut p)?
+        left = p.add(Node.Binary { op: BinOp.And, left, right })
+    }
+    left
+}
+
+/// Non-associative comparison operators matching jq 1.7 (`1 == 1 == true` is a syntax error).
+priv fn parse_cmp(mut p: Parser) -> NodeId fails { Fault } {
+    let left: NodeId = parse_add(mut p)?
+    p.skip()
+    let op: BinOp = if p.peek() == 61u8 && p.peek_at(1u64) == 61u8 { p.at = p.at + 2u64; BinOp.Eq }
+        else if p.peek() == 33u8 && p.peek_at(1u64) == 61u8 { p.at = p.at + 2u64; BinOp.Ne }
+        else if p.peek() == 60u8 && p.peek_at(1u64) == 61u8 { p.at = p.at + 2u64; BinOp.Le }
+        else if p.peek() == 62u8 && p.peek_at(1u64) == 61u8 { p.at = p.at + 2u64; BinOp.Ge }
+        else if p.peek() == 60u8 { p.at = p.at + 1u64; BinOp.Lt }
+        else if p.peek() == 62u8 { p.at = p.at + 1u64; BinOp.Gt }
+        else { return left }
+    let right: NodeId = parse_add(mut p)?
+    p.skip()
+    let c = p.peek()
+    if c == '<' || c == '>' || ((c == '!' || c == '=') && p.peek_at(1) == '=') {
+        fail unexpected(p, "")
+    }
+    p.add(Node.Binary { op, left, right })
+}
+
+priv fn parse_add(mut p: Parser) -> NodeId fails { Fault } {
+    let left: NodeId = parse_mul(mut p)?
+    loop {
+        p.skip()
+        let op: BinOp = if p.peek() == 43u8 && p.peek_at(1u64) != 61u8 { p.at = p.at + 1u64; BinOp.Add }
+            else if p.peek() == 45u8 && p.peek_at(1u64) != 61u8 { p.at = p.at + 1u64; BinOp.Sub }
+            else { break }
+        let right: NodeId = parse_mul(mut p)?
+        left = p.add(Node.Binary { op, left, right })
+    }
+    left
+}
+
+/// Unary `-` (higher precedence than `* / %`, matching jq 1.8: `-6 % 3` is `(-6) % 3 = 0`,
+/// `-1e30 % 3` is `-2`, `6 / -3 * 2` is `-4`).
+priv fn parse_unary(mut p: Parser) -> NodeId fails { Fault } {
+    p.skip()
+    if p.peek() == 45u8 && p.peek_at(1u64) != 61u8 {
+        p.at = p.at + 1u64
+        p.nest()?
+        let operand: NodeId = parse_unary(mut p)?
+        p.unnest()
+        return p.add(Node.Negate { operand })
+    }
+    parse_term(mut p)?
+}
+
+/// Operand of `try` or `catch`: binds tighter than `* / % +` (so `try 1/0` is `(try 1)/0` and
+/// `try 1 catch 2 + 10` is `(try 1 catch 2) + 10`) while allowing unary `-` (`try -"a" catch "ok"`).
+priv fn parse_try_operand(mut p: Parser) -> NodeId fails { Fault } {
+    p.skip()
+    if p.peek() == 45u8 {
+        p.at = p.at + 1u64
+        p.nest()?
+        let operand: NodeId = parse_try_operand(mut p)?
+        p.unnest()
+        return p.add(Node.Negate { operand })
+    }
+    parse_term(mut p)?
+}
+
+priv fn parse_term(mut p: Parser) -> NodeId fails { Fault } {
+    p.skip()
+    if p.eat_word("try") {
+        let start = p.at - 3
+        p.nest()?
+        let body: NodeId = parse_try_operand(mut p)?
+        let saved: u64 = p.at
+        p.skip()
+        let handler: Option<NodeId> = if p.eat_word("catch") {
+            try { .Some(parse_try_operand(mut p)?) } catch {
+                err => fail with_note(p, err, start, "Possibly unterminated 'try' statement"),
+            }
+        } else {
+            p.at = saved;
+            .None
+        }
+        p.unnest()
+        return p.add(Node.Try { body, handler })
+    }
+    parse_postfix(mut p)?
+}
+
+priv fn parse_mul(mut p: Parser) -> NodeId fails { Fault } {
+    let left: NodeId = parse_unary(mut p)?
+    loop {
+        p.skip()
+        let op: BinOp = if p.peek() == 42u8 && p.peek_at(1u64) != 61u8 { p.at = p.at + 1u64; BinOp.Mul }
+            else if p.peek() == 47u8 && p.peek_at(1u64) != 47u8 && p.peek_at(1u64) != 61u8 { p.at = p.at + 1u64; BinOp.Div }
+            else if p.peek() == 37u8 && p.peek_at(1u64) != 61u8 { p.at = p.at + 1u64; BinOp.Mod }
+            else { break }
+        let right: NodeId = parse_unary(mut p)?
+        left = p.add(Node.Binary { op, left, right })
+    }
+    left
+}
+
+priv fn parse_postfix(mut p: Parser) -> NodeId fails { Fault } {
+    let saved_peak = p.peak_depth
+    p.peak_depth = p.depth
+    let base: NodeId = parse_primary(mut p)?
+    loop {
+        let saved: u64 = p.at
+        p.skip()
+        let c: u8 = p.peek()
+        if c == '.' && !is_digit(p.peek_at(1u64)) {
+            p.at = p.at + 1u64
+            // jq accepts a redundant dot before a bracket after any term: `.a.[0]`,
+            // `.[0].[1]`, and `.a.["b"]` are all `.[0]`-style steps.
+            if p.peek() == 91u8 { continue }
+            base = parse_field_on(mut p, base)?
+        } else if c == '[' {
+            base = parse_brackets(mut p, base)?
+        } else if p.eat_opt_q() {
+            // In jq 1.8, `Term '?'` is a `Term`, so field and bracket steps may follow it.
+            // Each new `Node.Try` adds a recursive eval frame, so charge subtree nesting depth
+            // (including any `Try`s already wrapped inside a parenthesized `base`).
+            let wrapped = p.wrap_try(base)
+            if wrapped.raw != base.raw {
+                if p.peak_depth >= MAX_QUERY_DEPTH {
+                    fail compile("query nests more than 64 levels deep")
+                }
+                p.peak_depth += 1
+            }
+            base = wrapped
+        } else {
+            p.at = saved
+            break
+        }
+    }
+    if saved_peak > p.peak_depth { p.peak_depth = saved_peak }
+    base
+}

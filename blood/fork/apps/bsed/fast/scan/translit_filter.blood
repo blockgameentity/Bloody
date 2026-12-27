@@ -1,0 +1,606 @@
+/// Byte transliteration (`y///`), chunk line filters/ranges, and line-slice fast paths.
+namespace bsed
+
+// ---------------------------------------------------------------------------
+// Path B: whole-buffer translit
+// ---------------------------------------------------------------------------
+
+/// Contiguous-range shift translit in place: 64 bytes per iteration via 2x `u8x32`.
+@overflow(wrap)
+priv fn fast_translit_shift_inplace(mut buf: [u8], lo: u8, hi: u8, delta: u8) {
+    if lo > hi || delta == 0u8 {
+        return
+    }
+    let n: u64 = buf.len
+    let lo_v: simd<u8, 32> = std.simd.u8x32.splat(lo)
+    let span: u8 = hi - lo
+    let dv: simd<u8, 32> = std.simd.u8x32.splat(delta)
+    let at: u64 = 0u64
+    while n - at >= 64u64 {
+        let v0: simd<u8, 32> = std.simd.u8x32.load(buf, at)
+        let v1: simd<u8, 32> = std.simd.u8x32.load(buf, at + 32u64)
+        let m0: simd<bool, 32> = std.simd.u8x32.wrapping_sub(v0, lo_v) <= span
+        let m1: simd<bool, 32> = std.simd.u8x32.wrapping_sub(v1, lo_v) <= span
+        let r0: simd<u8, 32> = std.simd.u8x32.select(m0, std.simd.u8x32.wrapping_add(v0, dv), v0)
+        let r1: simd<u8, 32> = std.simd.u8x32.select(m1, std.simd.u8x32.wrapping_add(v1, dv), v1)
+        std.simd.u8x32.store(r0, mut buf, at)
+        std.simd.u8x32.store(r1, mut buf, at + 32u64)
+        at += 64u64
+    }
+    while at < n {
+        let b: u8 = buf[at]
+        if b >= lo && b <= hi {
+            buf[at] = b.wrapping_add(delta)
+        }
+        at += 1u64
+    }
+}
+
+/// Stage `src` through an L1 stack block (4096 bytes when `len >= FAST_BLOCK_MIN`, else 64 bytes),
+/// transforming each chunk directly into the scratch block before appending to `dst`.
+@overflow(wrap)
+priv fn fast_translit_staged_into(src: [u8], mut dst: std.bytes.Bytes, apply: |[u8], mut [u8]|) {
+    let n: u64 = src.len
+    if n >= FAST_BLOCK_MIN {
+        dst.reserve(n)
+        let block: [u8; 4096] = [0u8; 4096]
+        let at: u64 = 0u64
+        while at < n {
+            let take: u64 = if n - at >= 4096u64 { 4096u64 } else { n - at }
+            apply(src[at..at + take], mut block)
+            dst.push_bytes(block[0..take])
+            at += take
+        }
+        return
+    }
+    let block: [u8; 64] = [0u8; 64]
+    let at: u64 = 0u64
+    while at < n {
+        let take: u64 = if n - at >= 64u64 { 64u64 } else { n - at }
+        apply(src[at..at + take], mut block)
+        dst.push_bytes(block[0..take])
+        at += take
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_translit_shift_chunk(w: [u8], lo: u8, hi: u8, delta: u8, mut out: [u8]) {
+    let n: u64 = w.len
+    if out.len < n { return }
+    let lo_v: simd<u8, 32> = std.simd.u8x32.splat(lo)
+    let span: u8 = hi - lo
+    let dv: simd<u8, 32> = std.simd.u8x32.splat(delta)
+    let j: u64 = 0u64
+    while n - j >= 64u64 {
+        let v0: simd<u8, 32> = std.simd.u8x32.load(w, j)
+        let v1: simd<u8, 32> = std.simd.u8x32.load(w, j + 32u64)
+        let m0: simd<bool, 32> = std.simd.u8x32.wrapping_sub(v0, lo_v) <= span
+        let m1: simd<bool, 32> = std.simd.u8x32.wrapping_sub(v1, lo_v) <= span
+        std.simd.u8x32.store(std.simd.u8x32.select(m0, std.simd.u8x32.wrapping_add(v0, dv), v0), mut out, j)
+        std.simd.u8x32.store(std.simd.u8x32.select(m1, std.simd.u8x32.wrapping_add(v1, dv), v1), mut out, j + 32u64)
+        j += 64u64
+    }
+    while j < n {
+        let b: u8 = w[j]
+        out[j] = if b >= lo && b <= hi { b.wrapping_add(delta) } else { b }
+        j += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn fast_translit_shift_into(src: [u8], lo: u8, hi: u8, delta: u8, mut dst: std.bytes.Bytes) {
+    if lo > hi || delta == 0u8 {
+        dst.push_bytes(src)
+        return
+    }
+    fast_translit_staged_into(src, mut dst, |w, mut out| fast_translit_shift_chunk(w, lo, hi, delta, mut out))
+}
+/// LUT apply in place: SIMD for `<= 6` disjoint shift runs (`n >= 512`), else 8-byte `u64` scalar LUT.
+@overflow(wrap)
+priv fn fast_translit_lut_inplace(mut buf: [u8], lut: [u8; 256]) {
+    let n: u64 = buf.len
+    if n >= 512u64 {
+        let los: [u8; 6] = [0u8; 6]; let sps: [u8; 6] = [0u8; 6]; let ds: [u8; 6] = [0u8; 6]; let nr: u64 = 0u64; let k: u64 = 0u64
+        while k < 256u64 {
+            let d: u8 = lut[k].wrapping_sub(k.to_u8())
+            if d == 0u8 { k += 1u64; continue }
+            if nr >= 6u64 { nr = 7u64; break }
+            let j: u64 = k + 1u64; while j < 256u64 && lut[j].wrapping_sub(j.to_u8()) == d { j += 1u64 }
+            los[nr] = k.to_u8(); sps[nr] = (j - 1u64 - k).to_u8(); ds[nr] = d; nr += 1u64; k = j
+        }
+        if nr <= 6u64 {
+            let at: u64 = 0u64
+            while nr > 0u64 && n - at >= 64u64 {
+                let v0: simd<u8, 32> = std.simd.u8x32.load(buf, at); let v1: simd<u8, 32> = std.simd.u8x32.load(buf, at + 32u64)
+                let o0: simd<u8, 32> = v0; let o1: simd<u8, 32> = v1
+                for r in 0u64..nr {
+                    let lv: simd<u8, 32> = std.simd.u8x32.splat(los[r]); let dv: simd<u8, 32> = std.simd.u8x32.splat(ds[r]); let sp: u8 = sps[r]
+                    o0 = std.simd.u8x32.select(std.simd.u8x32.wrapping_sub(v0, lv) <= sp, std.simd.u8x32.wrapping_add(v0, dv), o0)
+                    o1 = std.simd.u8x32.select(std.simd.u8x32.wrapping_sub(v1, lv) <= sp, std.simd.u8x32.wrapping_add(v1, dv), o1)
+                }
+                std.simd.u8x32.store(o0, mut buf, at); std.simd.u8x32.store(o1, mut buf, at + 32u64); at += 64u64
+            }
+            if nr > 0u64 { while at < n { buf[at] = lut[buf[at].to_u64()]; at += 1u64 } }
+            return
+        }
+    }
+    let i: u64 = 0u64
+    if n >= 8u64 {
+        let lim: u64 = n - 8u64
+        while i <= lim {
+            let w: u64 = std.bytes.load_u64_le(buf, i)
+            let o: u64 = lut[w & 255u64].to_u64()
+                | (lut[(w >> 8u64) & 255u64].to_u64() << 8u64)
+                | (lut[(w >> 16u64) & 255u64].to_u64() << 16u64)
+                | (lut[(w >> 24u64) & 255u64].to_u64() << 24u64)
+                | (lut[(w >> 32u64) & 255u64].to_u64() << 32u64)
+                | (lut[(w >> 40u64) & 255u64].to_u64() << 40u64)
+                | (lut[(w >> 48u64) & 255u64].to_u64() << 48u64)
+                | (lut[(w >> 56u64) & 255u64].to_u64() << 56u64)
+            std.bytes.store_u64_le_slice(mut buf, i, o)
+            i += 8u64
+        }
+    }
+    while i < n {
+        buf[i] = lut[buf[i].to_u64()]
+        i += 1u64
+    }
+}
+
+priv fn fast_chunk_translit(prog: Program, lut_id: LutId, shift: Option<FastShift>, data: [u8], mut st: FastRun, mut stage: std.bytes.Bytes) -> bool {
+    fast_begin_all(mut stage, mut st, data)
+    let lid: u64 = lut_id.raw.to_u64()
+    if lid >= prog.luts.len() {
+        fast_end_all(mut st, data)
+        if stage.len() == 0u64 {
+            return true
+        }
+        stage.push_bytes(data)
+        return false
+    }
+    match shift {
+        .Some(sh) => fast_translit_shift_into(data, sh.lo, sh.hi, sh.delta, mut stage),
+        .None => {
+            let lut: [u8; 256] = fast_effective_lut(prog.luts[lid], st.sep)
+            fast_translit_lut_into(data, lut, mut stage)
+        },
+    }
+    fast_end_all(mut st, data)
+    false
+}
+
+/// Scalar LUT apply batched via a stack block (avoids per-byte `Bytes.push_byte` calls).
+@overflow(wrap)
+priv fn fast_translit_lut_into(src: [u8], lut: [u8; 256], mut dst: std.bytes.Bytes) {
+    fast_translit_staged_into(src, mut dst, |w, mut out| {
+        let n: u64 = w.len
+        if out.len < n { return }
+        let j: u64 = 0u64
+        while n - j >= 8u64 {
+            out[j] = lut[w[j].to_u64()]
+            out[j + 1u64] = lut[w[j + 1u64].to_u64()]
+            out[j + 2u64] = lut[w[j + 2u64].to_u64()]
+            out[j + 3u64] = lut[w[j + 3u64].to_u64()]
+            out[j + 4u64] = lut[w[j + 4u64].to_u64()]
+            out[j + 5u64] = lut[w[j + 5u64].to_u64()]
+            out[j + 6u64] = lut[w[j + 6u64].to_u64()]
+            out[j + 7u64] = lut[w[j + 7u64].to_u64()]
+            j += 8u64
+        }
+        while j < n {
+            out[j] = lut[w[j].to_u64()]
+            j += 1u64
+        }
+    })
+}
+priv fn fast_translit_into(src: [u8], lut: [u8; 256], mut dst: std.bytes.Bytes) {
+    fast_translit_lut_into(src, lut, mut dst)
+}
+
+// ---------------------------------------------------------------------------
+// Path C: line filter (/re/d, -n /re/p)
+// ---------------------------------------------------------------------------
+
+priv fn fast_chunk_line_filter(prog: Program, re: RegexId, action: FilterAction, data: [u8], mut st: FastRun, mut stage: std.bytes.Bytes, mut scratch: RegexScratch) -> bool fails { SedError } {
+    let rid: u64 = re.raw.to_u64()
+    if rid >= prog.regexes.len() { return false }
+    if !st.pend && stage.len() == 0u64 {
+        match prog.regexes[rid].engine {
+            .Literal { needle, icase } => {
+                let nv: [u8] = needle.view_of()
+                if nv.len > 0u64 && std.bytes.find_byte(nv, 0u64, nv.len, st.sep) == nv.len {
+                    return if icase { fast_filter_lit_ci(nv, action is .DeleteMatch, data, mut st, mut stage) } else { fast_filter_lit_cs(nv, action is .DeleteMatch, data, mut st, mut stage) }
+                }
+            },
+            _ => {
+                if prog.regexes[rid].exact_prefix_lit && !prog.regexes[rid].icase && !prog.regexes[rid].multiline {
+                    let pv: [u8] = prog.regexes[rid].prefilter_lit.view_of()
+                    if pv.len > 0u64 && std.bytes.find_byte(pv, 0u64, pv.len, st.sep) == pv.len {
+                        return fast_filter_prefix(pv, action is .DeleteMatch, data, mut st, mut stage)
+                    }
+                }
+            },
+        }
+    }
+    fast_filter_regex(prog, rid, action, data, mut st, mut stage, mut scratch)?
+}
+
+@inline(always)
+priv fn fast_filter_record(data: [u8], ls: u64, le: u64, is_del: bool, mut emit_from: u64, mut pend_s: u64, mut pend_e: u64, mut had: bool, mut stage: std.bytes.Bytes) {
+    if is_del {
+        if ls > emit_from { stage.push_bytes(data[emit_from..ls]) }
+        emit_from = le
+    } else if !had {
+        pend_s = ls; pend_e = le
+    } else if ls == pend_e {
+        pend_e = le
+    } else {
+        stage.push_bytes(data[pend_s..pend_e])
+        pend_s = ls; pend_e = le
+    }
+    had = true
+}
+
+@inline(always)
+priv fn fast_find_lit_or_icase(data: [u8], from: u64, needle: [u8], icase: bool, lp: regex.FastLitPair, ip: regex.FastIcasePair) -> u64 {
+    if icase { fast_icase_find_from(data, from, needle, ip) }
+    else if lp.m == 1u64 { std.bytes.find_byte(data, from, data.len, lp.c1) }
+    else { fast_lit_find_from(data, from, needle, lp) }
+}
+
+/// Path G: identity passthrough (`''`, `-n p`) or line duplication (`p`).
+@overflow(wrap)
+priv fn fast_chunk_identity(dup: bool, data: [u8], mut st: FastRun, mut stage: std.bytes.Bytes, mut slab: std.bytes.Bytes) -> FastChunkOut {
+    fast_begin_all(mut stage, mut st, data); fast_end_all(mut st, data)
+    let n: u64 = data.len; let sep: u8 = st.sep
+    if !dup {
+        if stage.len() == 0u64 { return .Passthrough }
+        stage.push_bytes(data); return .Stage
+    }
+    if stage.len() == 0 && n <= (regex.FAST_SPARE_LIMIT - 1) / 2 {
+        let slen: u64 = fast_slab_ensure(mut slab, n * 2u64 + 1u64 + FAST_SLAB_PAD)
+        let dst: [u8] = slab.slice_mut(0u64, slen); let pos: u64 = 0u64; let op: u64 = 0u64; let at: u64 = 0u64
+        while n - at >= 64u64 {
+            let mask: u64 = std.bytes.mask64(data, at, sep)
+            while mask != 0u64 {
+                let le: u64 = at + mask.trailing_zeros() + 1u64; mask = mask.clear_lowest()
+                let ln: u64 = le - pos; op = fast_copy_wild(mut dst, op, data, pos, ln); op = fast_copy_wild(mut dst, op, data, pos, ln); pos = le
+            }
+            at += 64u64
+        }
+        while pos < n {
+            let nl: u64 = std.bytes.find_byte(data, if pos > at { pos } else { at }, n, sep)
+            if nl < n { let ln: u64 = nl + 1u64 - pos; op = fast_copy_wild(mut dst, op, data, pos, ln); op = fast_copy_wild(mut dst, op, data, pos, ln); pos = nl + 1u64 }
+            else { let ln: u64 = n - pos; op = fast_copy_wild(mut dst, op, data, pos, ln); dst[op] = sep; op = fast_copy_wild(mut dst, op + 1u64, data, pos, ln); break }
+        }
+        return .Slab { len: op }
+    }
+    let pos: u64 = 0u64
+    while pos < n {
+        let nl: u64 = std.bytes.find_byte(data, pos, n, sep)
+        if nl < n { stage.push_bytes(data[pos..nl + 1u64]); stage.push_bytes(data[pos..nl + 1u64]); pos = nl + 1u64 }
+        else { stage.push_bytes(data[pos..n]); stage.push_byte(sep); stage.push_bytes(data[pos..n]); break }
+    }
+    .Stage
+}
+
+/// Path H: literal regex range filter (`/START/,/END/d`, `-n /START/,/END/p`, plus `!`).
+@overflow(wrap)
+priv fn fast_chunk_line_range(prog: Program, re1: RegexId, re2: RegexId, action: FilterAction, data: [u8], mut st: FastRun, mut stage: std.bytes.Bytes) -> bool {
+    let .Literal { needle: nd1, icase: ic1 } = prog.regexes[re1.raw.to_u64()].engine else { return false }
+    let .Literal { needle: nd2, icase: ic2 } = prog.regexes[re2.raw.to_u64()].engine else { return false }
+    let n1: [u8] = nd1.view_of(); let n2: [u8] = nd2.view_of()
+    let lp1 = if ic1 { regex.FastLitPair {} } else { regex.fast_lit_pair_new(n1) }; let ip1 = if ic1 { regex.fast_icase_pair_new(n1) } else { regex.FastIcasePair {} }
+    let lp2 = if ic2 { regex.FastLitPair {} } else { regex.fast_lit_pair_new(n2) }; let ip2 = if ic2 { regex.fast_icase_pair_new(n2) } else { regex.FastIcasePair {} }
+    let sep: u8 = st.sep; let n: u64 = data.len; let is_del: bool = action is .DeleteMatch
+    let active: bool = st.range_active; let pos: u64 = 0u64; let emit: u64 = 0u64; let had: bool = false
+    while pos < n {
+        let hit: u64 = if !active { fast_find_lit_or_icase(data, pos, n1, ic1, lp1, ip1) } else { fast_find_lit_or_icase(data, pos, n2, ic2, lp2, ip2) }
+        if hit >= n { break }
+        let le: u64 = fast_line_end(data, hit + (if !active { n1.len } else { n2.len }), sep)
+        let cut: u64 = if !active { fast_line_begin_simd(data, hit, sep) } else { le }
+        if is_del != active { fast_emit_span(mut stage, mut st, data[emit..cut]) } else { emit = cut }
+        active = !active; had = true; pos = le
+    }
+    st.range_active = active
+    if is_del != active {
+        if !had && !st.pend && stage.len() == 0u64 { st.pend = data[n - 1u64] != sep; return true }
+        fast_emit_span(mut stage, mut st, data[emit..n])
+    }
+    false
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_filter_literal_impl(needle: [u8], icase: bool, is_del: bool, data: [u8], mut st: FastRun, mut stage: std.bytes.Bytes) -> bool {
+    let sep: u8 = st.sep; let n: u64 = data.len; let m: u64 = needle.len
+    let lp = if icase { regex.FastLitPair {} } else { regex.fast_lit_pair_new(needle) }
+    let ip = if icase { regex.fast_icase_pair_new(needle) } else { regex.FastIcasePair {} }
+    let hit: u64 = fast_find_lit_or_icase(data, 0u64, needle, icase, lp, ip)
+    if hit >= n {
+        if is_del { st.pend = data[n - 1u64] != sep; return true }
+        return false
+    }
+    if is_del { stage.reserve(n) }
+    let emit_from: u64 = 0u64; let pend_s: u64 = 0u64; let pend_e: u64 = 0u64; let had: bool = false
+    let pos: u64 = 0u64
+    let starts: u64 = n - m + 1u64
+    while hit < n {
+        let ls: u64 = fast_line_begin_simd(data, hit, sep)
+        let le: u64 = fast_line_end(data, hit + m, sep)
+        fast_filter_record(data, ls, le, is_del, mut emit_from, mut pend_s, mut pend_e, mut had, mut stage)
+        pos = le
+        if pos >= starts { break }
+        hit = fast_find_lit_or_icase(data, pos, needle, icase, lp, ip)
+    }
+    if is_del {
+        if emit_from < n { stage.push_bytes(data[emit_from..n]) }
+    } else if had {
+        stage.push_bytes(data[pend_s..pend_e])
+    }
+    let sl: u64 = stage.len()
+    if sl > 0u64 { st.pend = stage.byte(sl - 1u64) != sep }
+    false
+}
+
+priv fn fast_filter_lit_cs(needle: [u8], is_del: bool, data: [u8], mut st: FastRun, mut stage: std.bytes.Bytes) -> bool { fast_filter_literal_impl(needle, false, is_del, data, mut st, mut stage) }
+priv fn fast_filter_lit_ci(needle: [u8], is_del: bool, data: [u8], mut st: FastRun, mut stage: std.bytes.Bytes) -> bool { fast_filter_literal_impl(needle, true, is_del, data, mut st, mut stage) }
+
+/// Start-anchored literal filter (`/^lit/d`, `-n '/^lit/p'`) using `((sep_m << 1) | prev) & lit_m`.
+@overflow(wrap)
+priv fn fast_filter_prefix(needle: [u8], is_del: bool, data: [u8], mut st: FastRun, mut stage: std.bytes.Bytes) -> bool {
+    let sep: u8 = st.sep; let n: u64 = data.len; let m: u64 = needle.len; let c0: u8 = needle[0]
+    let all: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let emit_from: u64 = 0u64; let pend_s: u64 = 0u64; let pend_e: u64 = 0u64; let had: bool = false
+    let prev_sep: u64 = 1u64
+    let at: u64 = 0u64
+    while n - at >= 64u64 {
+        let sep_m: u64 = std.bytes.mask64(data, at, sep)
+        let starts_m: u64 = ((sep_m << 1u64) | prev_sep) & std.bytes.mask64(data, at, c0)
+        prev_sep = sep_m >> 63u64
+        let jumped: bool = false
+        while starts_m != 0u64 {
+            let tz: u64 = starts_m.trailing_zeros()
+            starts_m = starts_m.clear_lowest()
+            let ls: u64 = at + tz
+            if m > 1u64 && (n - ls < m || !std.bytes.eq(data[ls..ls + m], needle)) { continue }
+            if !had && is_del { stage.reserve(n) }
+            let after: u64 = sep_m & (all << tz)
+            let le: u64 = if after != 0u64 { at + after.trailing_zeros() + 1u64 } else { fast_line_end(data, ls + m, sep) }
+            fast_filter_record(data, ls, le, is_del, mut emit_from, mut pend_s, mut pend_e, mut had, mut stage)
+            if after == 0u64 { at = le; prev_sep = 1u64; jumped = true; break }
+        }
+        if !jumped { at += 64u64 }
+    }
+    while at < n {
+        if prev_sep != 0u64 && data[at] == c0 && (m == 1u64 || (n - at >= m && std.bytes.eq(data[at..at + m], needle))) {
+            if !had && is_del { stage.reserve(n) }
+            let le: u64 = fast_line_end(data, at + m, sep)
+            fast_filter_record(data, at, le, is_del, mut emit_from, mut pend_s, mut pend_e, mut had, mut stage)
+            at = le
+            prev_sep = if le > 0u64 && data[le - 1u64] == sep { 1u64 } else { 0u64 }
+        } else {
+            prev_sep = if data[at] == sep { 1u64 } else { 0u64 }
+            at += 1u64
+        }
+    }
+    if !had {
+        if is_del { st.pend = data[n - 1u64] != sep; return true }
+        return false
+    }
+    if is_del {
+        if emit_from < n { stage.push_bytes(data[emit_from..n]) }
+    } else {
+        stage.push_bytes(data[pend_s..pend_e])
+    }
+    let sl: u64 = stage.len()
+    if sl > 0u64 { st.pend = stage.byte(sl - 1u64) != sep }
+    false
+}
+
+/// Regex engine: a required literal jumps between candidate lines, then one `is_match` per line.
+/// Caches the empty-line match result and skips consecutive empty lines with `mask64`.
+priv fn fast_filter_regex(prog: Program, rid: u64, action: FilterAction, data: [u8], mut st: FastRun, mut stage: std.bytes.Bytes, mut scratch: RegexScratch) -> bool fails { SedError } {
+    fast_ensure_scratch(prog, mut st, mut scratch)
+    let sep: u8 = st.sep
+    let n: u64 = data.len
+    let jump: bool = fast_prefilter_usable(prog, rid, sep)
+    let jump_lp = if jump {
+        regex.fast_lit_pair_new(prog.regexes[rid].prefilter_lit.view_of())
+    } else {
+        regex.FastLitPair {}
+    }
+    // 0 = unknown, 1 = false, 2 = true
+    let empty_state: u8 = 0u8
+    let pos: u64 = 0u64
+    let emit_from: u64 = 0u64
+    while pos < n {
+        if !jump && data[pos] == sep {
+            let matched_empty: bool = if empty_state == 0u8 {
+                let m: bool = fast_engine_matches(prog, rid, data[pos..pos], mut scratch)?
+                empty_state = if m { 2u8 } else { 1u8 }
+                m
+            } else {
+                empty_state == 2u8
+            }
+            let run_end: u64 = pos + 1u64
+            while n - run_end >= 64u64 {
+                let nm: u64 = ~std.bytes.mask64(data, run_end, sep)
+                if nm != 0u64 {
+                    run_end += nm.trailing_zeros()
+                    break
+                }
+                run_end += 64u64
+            }
+            while run_end < n && data[run_end] == sep {
+                run_end += 1u64
+            }
+            if matched_empty {
+                match action {
+                    .DeleteMatch => {
+                        fast_emit_span(mut stage, mut st, data[emit_from..pos])
+                        emit_from = run_end
+                    },
+                    .PrintMatch => fast_emit_span(mut stage, mut st, data[pos..run_end]),
+                }
+            }
+            pos = run_end
+            continue
+        }
+        let ls: u64 = if jump {
+            let hit: u64 = fast_lit_find_from(data, pos, prog.regexes[rid].prefilter_lit.view_of(), jump_lp)
+            if hit >= n {
+                break
+            }
+            fast_line_begin_simd(data, hit, sep)
+        } else {
+            pos
+        }
+        let nl: u64 = std.bytes.find_byte(data, ls, n, sep)
+        let chomped: bool = nl < n
+        let le: u64 = if chomped { nl + 1u64 } else { n }
+        let matched: bool = fast_engine_matches(prog, rid, data[ls..nl], mut scratch)?
+        if matched {
+            match action {
+                .DeleteMatch => {
+                    fast_emit_span(mut stage, mut st, data[emit_from..ls])
+                    emit_from = le
+                },
+                .PrintMatch => fast_emit_span(mut stage, mut st, data[ls..le]),
+            }
+        }
+        pos = le
+    }
+    match action {
+        .DeleteMatch => {
+            if emit_from == 0u64 && !st.pend && stage.len() == 0u64 {
+                st.pend = data[n - 1u64] != sep
+                return true
+            }
+            fast_emit_span(mut stage, mut st, data[emit_from..n])
+        },
+        .PrintMatch => (),
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Path D: line-number slices (Np, N,Mp, Nd, N,Md, Nq)
+// ---------------------------------------------------------------------------
+
+priv fn fast_chunk_line_slice(op: LineSliceOp, start_line: u64, end_line: u64, quit_code: u8, data: [u8], mut st: FastRun, mut stage: std.bytes.Bytes) -> bool {
+    let lines: u64 = fast_count_lines(data, st.sep)
+    let total_seps: u64 = if data[data.len - 1u64] == st.sep { lines } else { lines - 1u64 }
+    let lo: u64 = st.line_no + 1u64
+    match op {
+        .QuitAt => fast_slice_quit(start_line, quit_code, data, lines, total_seps, mut st, mut stage),
+        .PrintRange => {
+            fast_slice_print(start_line, end_line, data, lines, total_seps, lo, mut st, mut stage)
+            false
+        },
+        .DeleteRange => fast_slice_delete(start_line, end_line, data, lines, lo, mut st, mut stage),
+    }
+}
+
+/// `Nq`: copy through the end of line N (plus the separator `q` adds to an unchomped line), quit.
+priv fn fast_slice_quit(start_line: u64, quit_code: u8, data: [u8], lines: u64, total_seps: u64, mut st: FastRun, mut stage: std.bytes.Bytes) -> bool {
+    let sep: u8 = st.sep
+    if start_line <= st.line_no {
+        st.quit = .Some(quit_code)
+        st.stop = true
+        return false
+    }
+    let want: u64 = start_line - st.line_no
+    if want > lines {
+        st.line_no += lines
+        if !st.pend && stage.len() == 0u64 {
+            st.pend = data[data.len - 1u64] != sep
+            return true
+        }
+        if st.pend {
+            stage.push_byte(sep)
+        }
+        stage.push_bytes(data)
+        st.pend = data[data.len - 1u64] != sep
+        return false
+    }
+    if st.pend {
+        stage.push_byte(sep)
+        st.pend = false
+    }
+    if want <= total_seps {
+        let (end, _) = fast_find_nth_sep_scan(data, want, sep)
+        stage.push_bytes(data[0..end])
+        if data[end - 1u64] != sep {
+            stage.push_byte(sep)
+        }
+    } else {
+        stage.push_bytes(data)
+        stage.push_byte(sep)
+    }
+    st.pend = false
+    st.quit = .Some(quit_code)
+    st.stop = true
+    false
+}
+
+/// `-n Np` / `-n N,Mp`: emit lines N..M and stop reading once line M is past.
+priv fn fast_slice_print(start_line: u64, end_line: u64, data: [u8], lines: u64, total_seps: u64, lo: u64, mut st: FastRun, mut stage: std.bytes.Bytes) {
+    let sep: u8 = st.sep
+    if end_line < lo {
+        st.stop = true
+        return
+    }
+    let hi: u64 = lo + lines - 1u64
+    if start_line > hi {
+        st.line_no += lines
+        return
+    }
+    let skip: u64 = if start_line > lo { start_line - lo } else { 0u64 }
+    if skip > total_seps {
+        st.line_no += lines
+        return
+    }
+    let (off1, f1) = fast_find_nth_sep_scan(data, skip, sep)
+    let first: u64 = lo + skip
+    if end_line < first {
+        st.line_no += lines
+        return
+    }
+    let want2: u64 = end_line - first + 1u64
+    let rem_seps: u64 = total_seps - f1
+    if want2 <= rem_seps {
+        let (off2, _) = fast_find_nth_sep_scan(data[off1..data.len], want2, sep)
+        fast_emit_span(mut stage, mut st, data[off1..off1 + off2])
+        st.stop = true
+    } else {
+        fast_emit_span(mut stage, mut st, data[off1..data.len])
+    }
+    st.line_no += lines
+}
+
+/// `Nd` / `N,Md`: keep lines before N and after M, drop the rest.
+priv fn fast_slice_delete(start_line: u64, end_line: u64, data: [u8], lines: u64, lo: u64, mut st: FastRun, mut stage: std.bytes.Bytes) -> bool {
+    let sep: u8 = st.sep
+    let hi: u64 = lo + lines - 1u64
+    if hi < start_line || lo > end_line {
+        st.line_no += lines
+        if !st.pend && stage.len() == 0u64 {
+            st.pend = data[data.len - 1u64] != sep
+            return true
+        }
+        fast_emit_span(mut stage, mut st, data)
+        return false
+    }
+    let skip_pre: u64 = if start_line > lo { start_line - lo } else { 0u64 }
+    let (off1, _) = fast_find_nth_sep_scan(data, skip_pre, sep)
+    fast_emit_span(mut stage, mut st, data[0..off1])
+    if end_line < hi {
+        let skip_del: u64 = end_line + 1u64 - lo - skip_pre
+        let (rel2, _) = fast_find_nth_sep_scan(data[off1..data.len], skip_del, sep)
+        fast_emit_span(mut stage, mut st, data[off1 + rel2..data.len])
+    }
+    st.line_no += lines
+    false
+}

@@ -1,0 +1,1210 @@
+/// Always-on crash unwinder emitted into `rt.ll` (POSIX, Windows, and WebAssembly stubs).
+///
+/// On POSIX, `@__blood_rt_init` (registered in `@llvm.global_ctors` for executables; skipped in
+/// library builds) first reopens any closed standard descriptor (0, 1, 2) onto `/dev/null`, then
+/// installs a 64 KiB `sigaltstack` and `sigaction` handlers for `SIGSEGV`, `SIGBUS`, `SIGILL`,
+/// `SIGFPE`, `SIGTRAP`, and `SIGABRT` (skipped when `BLOOD_BACKTRACE=0` or privileged),
+/// unwinding leaf `LR`/`[rsp]` plus frame-pointer chains with zero heap allocs, zero locks, and
+/// raw `write(2)`. On Windows, installs a 32 KiB `SetThreadStackGuarantee` and
+/// `SetUnhandledExceptionFilter` with dynamic `dbghelp.dll` symbolization and `module+0x<rva>`
+/// fallback.
+namespace compiler;
+
+/// Per-target POSIX signal numbers, `stack_t`/`sigaction` ABI, and `ucontext_t` register offsets.
+pub struct CrashTargetLayout {
+    sigbus: i32, sig_unblock: i32, sa_size: u64, pub sa_handler_off: u64, sa_flags_off: u64, sa_flags: i32,
+    st_size_off: u64, st_flags_off: u64, si_addr_off: u64, mc_ptr_off: Option<u64>,
+    fp_off: u64, sp_off: u64, pc_off: u64, lr_off: Option<u64>, ret_sub: u64, map_anon: i32,
+    ss_disable: i32,
+}
+
+pub const CRASH_ALTSTACK_BYTES: u64 = 65536
+/// Shared with `PROF_FP_MAX_WALK` (64) in `std/rt/buf.blood`.
+pub const CRASH_MAX_FRAMES: u64 = 64
+pub const CRASH_MAX_WALK: u64 = 1024
+/// Linux `SA_ONSTACK (0x08000000) | SA_SIGINFO (0x4) | SA_RESETHAND (0x80000000)` as `i32`.
+pub const LINUX_SA_FLAGS: i32 = -2013265916
+/// Darwin `SA_ONSTACK (0x1) | SA_SIGINFO (0x40) | SA_RESETHAND (0x4)`.
+pub const DARWIN_SA_FLAGS: i32 = 69
+
+/// Exhaustive POSIX signal frame and `sigaction`/`stack_t` layout for `target`, or `.None` for
+/// non-POSIX targets (Windows, WebAssembly). Every [[LlvmTarget]] variant is matched explicitly so
+/// adding a backend target cannot silently fall back to zeroed offsets.
+priv fn posix_crash_target_layout(target: LlvmTarget) -> Option<CrashTargetLayout> {
+    match target {
+        // Every Apple arm64 destination shares Darwin's sigaction, stack_t and ucontext_t layout;
+        // the app slices differ only in SDK and deployment floor.
+        LlvmTarget.Aarch64MacOs
+        | LlvmTarget.Aarch64Ios
+        | LlvmTarget.Aarch64IosSimulator
+        | LlvmTarget.Aarch64MacCatalyst
+        | LlvmTarget.Aarch64Tvos
+        | LlvmTarget.Aarch64TvosSimulator
+        | LlvmTarget.Aarch64Xros
+        | LlvmTarget.Aarch64XrosSimulator
+        | LlvmTarget.Aarch64Watchos
+        | LlvmTarget.Aarch64WatchosSimulator => .Some(CrashTargetLayout {
+            sigbus: 10, sig_unblock: 2, sa_size: 16, sa_handler_off: 0, sa_flags_off: 12, sa_flags: DARWIN_SA_FLAGS,
+            st_size_off: 8, st_flags_off: 16, si_addr_off: 24, mc_ptr_off: .Some(48),
+            fp_off: 248, sp_off: 264, pc_off: 272, lr_off: .Some(256), ret_sub: 4, map_anon: 4096,
+            ss_disable: 4,
+        })
+        LlvmTarget.X86_64Linux => .Some(CrashTargetLayout {
+            sigbus: 7, sig_unblock: 1, sa_size: 152, sa_handler_off: 0, sa_flags_off: 136, sa_flags: LINUX_SA_FLAGS,
+            st_size_off: 16, st_flags_off: 8, si_addr_off: 16, mc_ptr_off: .None,
+            fp_off: 120, sp_off: 160, pc_off: 168, lr_off: .None, ret_sub: 1, map_anon: 32,
+            ss_disable: 2,
+        })
+        LlvmTarget.X86_64MacOs => .Some(CrashTargetLayout {
+            sigbus: 10, sig_unblock: 2, sa_size: 16, sa_handler_off: 0, sa_flags_off: 12, sa_flags: DARWIN_SA_FLAGS,
+            st_size_off: 8, st_flags_off: 16, si_addr_off: 24, mc_ptr_off: .Some(48),
+            fp_off: 64, sp_off: 72, pc_off: 144, lr_off: .None, ret_sub: 1, map_anon: 4096,
+            ss_disable: 4,
+        })
+        LlvmTarget.Aarch64Linux => .Some(CrashTargetLayout {
+            sigbus: 7, sig_unblock: 1, sa_size: 152, sa_handler_off: 0, sa_flags_off: 136, sa_flags: LINUX_SA_FLAGS,
+            st_size_off: 16, st_flags_off: 8, si_addr_off: 16, mc_ptr_off: .None,
+            fp_off: 416, sp_off: 432, pc_off: 440, lr_off: .Some(424), ret_sub: 4, map_anon: 32,
+            ss_disable: 2,
+        })
+        // Bionic LP64 puts `sa_flags` at 0 and `sa_handler` at 8 inside a 32-byte `struct sigaction`.
+        LlvmTarget.Aarch64Android => .Some(CrashTargetLayout {
+            sigbus: 7, sig_unblock: 1, sa_size: 32, sa_handler_off: 8, sa_flags_off: 0, sa_flags: LINUX_SA_FLAGS,
+            st_size_off: 16, st_flags_off: 8, si_addr_off: 16, mc_ptr_off: .None,
+            fp_off: 416, sp_off: 432, pc_off: 440, lr_off: .Some(424), ret_sub: 4, map_anon: 32,
+            ss_disable: 2,
+        })
+        LlvmTarget.X86_64Windows
+        | LlvmTarget.Aarch64Windows
+        | LlvmTarget.Wasm32Unknown
+        | LlvmTarget.Wasm32Wasi => .None
+    }
+}
+
+/// Guards emitted `sigaction` (`alloca [sa_size x i8]`) and `stack_t` (`24` B) allocations
+/// against zero-sized, overlapping, or out-of-bounds layouts before IR emission.
+priv fn assert_valid_posix_crash_layout(layout: CrashTargetLayout) {
+    assert layout.sa_size >= 8u64 && layout.sa_handler_off + 8u64 <= layout.sa_size
+    assert layout.sa_flags_off + 4u64 <= layout.sa_size
+    assert layout.sa_handler_off + 8u64 <= layout.sa_flags_off || layout.sa_flags_off + 4u64 <= layout.sa_handler_off
+    assert layout.st_size_off + 8u64 <= 24u64 && layout.st_flags_off + 4u64 <= 24u64
+}
+
+/// Single source of truth for per-OS signal frame and `sigaction`/`stack_t` layouts.
+/// Non-POSIX targets (where [[posix_crash_target_layout]] returns `.None`) return zeroed POSIX
+/// offsets with the target's instruction-size `ret_sub` for callers that need a flat record.
+pub fn crash_target_layout(target: LlvmTarget) -> CrashTargetLayout {
+    match posix_crash_target_layout(target) {
+        .Some(layout) => layout
+        .None => {
+            let ret_sub: u64 = match target_profile(target).arch {
+                TargetArch.Aarch64 => 4
+                TargetArch.X86_64 | TargetArch.Wasm32 => 1
+            }
+            CrashTargetLayout {
+                sigbus: 0, sig_unblock: 0, sa_size: 0, sa_handler_off: 0, sa_flags_off: 0, sa_flags: 0,
+                st_size_off: 0, st_flags_off: 0, si_addr_off: 0, mc_ptr_off: .None,
+                fp_off: 0, sp_off: 0, pc_off: 0, lr_off: .None, ret_sub, map_anon: 0,
+                ss_disable: 0,
+            }
+        }
+    }
+}
+
+priv const CRASH_HDR: RtCstr = RtCstr { sym: "@.crash_hdr", text: "blood crash: " }
+priv const CRASH_SIGSEGV: RtCstr = RtCstr { sym: "@.crash_sigsegv", text: "SIGSEGV" }
+priv const CRASH_SIGBUS: RtCstr = RtCstr { sym: "@.crash_sigbus", text: "SIGBUS" }
+priv const CRASH_SIGILL: RtCstr = RtCstr { sym: "@.crash_sigill", text: "SIGILL" }
+priv const CRASH_SIGFPE: RtCstr = RtCstr { sym: "@.crash_sigfpe", text: "SIGFPE" }
+priv const CRASH_SIGTRAP: RtCstr = RtCstr { sym: "@.crash_sigtrap", text: "SIGTRAP" }
+priv const CRASH_SIGABRT: RtCstr = RtCstr { sym: "@.crash_sigabrt", text: "SIGABRT" }
+priv const CRASH_SIGUNK: RtCstr = RtCstr { sym: "@.crash_sigunk", text: "SIG" }
+priv const CRASH_SIG_L: RtCstr = RtCstr { sym: "@.crash_sig_l", text: " (signal " }
+priv const CRASH_ADDR: RtCstr = RtCstr { sym: "@.crash_addr", text: ") addr=0x" }
+priv const CRASH_OVF: RtCstr = RtCstr { sym: "@.crash_ovf", text: " (possible stack overflow)" }
+priv const CRASH_BT: RtCstr = RtCstr { sym: "@.crash_bt", text: "backtrace:\n" }
+priv const CRASH_FRM: RtCstr = RtCstr { sym: "@.crash_frm", text: "  #" }
+priv const CRASH_HEX: RtCstr = RtCstr { sym: "@.crash_hex", text: " 0x" }
+priv const CRASH_REP_L: RtCstr = RtCstr { sym: "@.crash_rep_l", text: "  [... " }
+priv const CRASH_REP_R: RtCstr = RtCstr { sym: "@.crash_rep_r", text: " frames repeated ...]\n" }
+priv const CRASH_SP: RtCstr = RtCstr { sym: "@.crash_sp", text: " " }
+priv const CRASH_LP_HEX: RtCstr = RtCstr { sym: "@.crash_lp_hex", text: " (0x" }
+priv const CRASH_RP_NL: RtCstr = RtCstr { sym: "@.crash_rp_nl", text: ")\n" }
+/// Mirrors `RT_FMT_BASE`'s `@.str_nl` entry (`llvm_rt_prelude.blood`).
+priv const CRASH_NL: RtCstr = RtCstr { sym: "@.str_nl", text: "\n" }
+
+pub const CRASH_STRS: [RtCstr; 22] = [
+    RtCstr { sym: "@.crash_env", text: "BLOOD_BACKTRACE" }, CRASH_HDR,
+    CRASH_SIGSEGV, CRASH_SIGBUS, CRASH_SIGILL, CRASH_SIGFPE, CRASH_SIGTRAP, CRASH_SIGABRT,
+    CRASH_SIGUNK, CRASH_SIG_L, CRASH_ADDR, CRASH_OVF, CRASH_BT, CRASH_FRM,
+    CRASH_HEX, CRASH_REP_L, CRASH_REP_R,
+    RtCstr { sym: "@.crash_exe", text: "/proc/self/exe" },
+    RtCstr { sym: "@.crash_maps", text: "/proc/self/maps" },
+    CRASH_SP, CRASH_LP_HEX, CRASH_RP_NL,
+]
+
+priv fn push_ir_lines(mut out: str, lines: Vec<str>) {
+    for line in lines { out.push(line); out.push("\n") }
+}
+
+/// Which crash globals to emit: a library build omits the altstack/pthread globals, a resident
+/// (forked-child) provider emits them without `@llvm.global_ctors`, and an eager build emits both.
+@derive(Copy)
+priv enum CrashGlobalsMode { Library, Resident, Eager }
+
+priv const CRASH_DECL_READ_LINE: str = base_c_decl_line("read", PtrWidth.B64)
+priv const CRASH_DECL_READ_LINE_NONLAZY: str = base_c_decl_line_nonlazy("read")
+priv const CRASH_DECL_MUNMAP_LINE: str = base_c_decl_line("munmap", PtrWidth.B64)
+priv const CRASH_DECL_GETAUXVAL: str = base_c_decl_for("getauxval", PtrWidth.B64)
+priv const CRASH_DECL_GETAUXVAL_NONLAZY: str = base_c_decl_nonlazy("getauxval")
+priv const CRASH_DECL_OPEN: str = base_c_decl_for("open", .B64)
+priv const CRASH_DECL_OPEN_NONLAZY: str = base_c_decl_nonlazy("open")
+priv const CRASH_DECL_CLOSE: str = base_c_decl_for("close", .B64)
+priv const CRASH_DECL_CLOSE_NONLAZY: str = base_c_decl_nonlazy("close")
+priv const CRASH_DECL_PIPE: str = base_c_decl_for("pipe", .B64)
+priv const CRASH_DECL_PIPE_NONLAZY: str = base_c_decl_nonlazy("pipe")
+priv const CRASH_DECL_DUP2: str = base_c_decl_for("dup2", .B64)
+priv const CRASH_DECL_DUP2_NONLAZY: str = base_c_decl_nonlazy("dup2")
+priv const CRASH_DECL_GET_CURRENT_PROCESS: str = base_c_decl_for("GetCurrentProcess", PtrWidth.B64)
+priv const CRASH_DECL_TERMINATE_PROCESS: str = base_c_decl_for("TerminateProcess", PtrWidth.B64)
+priv const CRASH_DECL_RTL_CAPTURE_STACK_BACK_TRACE: str = base_c_decl_for("RtlCaptureStackBackTrace", PtrWidth.B64)
+priv const CRASH_DECL_SET_UNHANDLED_EXCEPTION_FILTER: str = base_c_decl_for("SetUnhandledExceptionFilter", PtrWidth.B64)
+priv const CRASH_DECL_SET_THREAD_STACK_GUARANTEE: str = base_c_decl_for("SetThreadStackGuarantee", PtrWidth.B64)
+priv const CRASH_DECL_GETENV: str = base_c_decl_for("getenv", .B64)
+priv const CRASH_DECL_FREE_LIBRARY: str = base_c_decl_for("FreeLibrary", .B64)
+priv const CRASH_DECL_RTL_LOOKUP_FUNCTION_ENTRY: str = base_c_decl_for("RtlLookupFunctionEntry", .B64)
+priv const CRASH_DECL_LOAD_LIBRARY_EX_A: str = base_c_decl_for("LoadLibraryExA", .B64)
+priv const CRASH_DECL_GET_PROC_ADDRESS: str = base_c_decl_for("GetProcAddress", .B64)
+priv const CRASH_DECL_GET_LAST_ERROR: str = base_c_decl_for("GetLastError", .B64)
+priv const CRASH_DECL_SET_LAST_ERROR: str = base_c_decl_for("SetLastError", .B64)
+priv const CRASH_DECL_GET_MODULE_HANDLE_EX_A: str = base_c_decl_for("GetModuleHandleExA", .B64)
+priv const CRASH_DECL_GET_MODULE_FILE_NAME_A: str = base_c_decl_for("GetModuleFileNameA", .B64)
+
+priv fn push_crash_globals(mut out: str, target: LlvmTarget, globals: CrashGlobalsMode, tls: str) {
+    let is_darwin = target_is_darwin(target)
+    let nonlazy = target_uses_nonlazybind(target)
+    if !is_darwin {
+        out.push(if nonlazy { CRASH_DECL_READ_LINE_NONLAZY } else { CRASH_DECL_READ_LINE })
+    }
+    if !(globals is .Library) {
+        if is_darwin {
+            out.push(CRASH_DECL_MUNMAP_LINE)
+            ensure_rt_decl(mut out, "@issetugid", "declare i32 @issetugid() nounwind")
+        } else {
+            let aux = if nonlazy { CRASH_DECL_GETAUXVAL_NONLAZY } else { CRASH_DECL_GETAUXVAL }
+            ensure_rt_decl(mut out, "@getauxval", aux)
+        }
+        let key_ty: str = if is_darwin { "i64" } else { "i32" }
+        let key_al: u64 = if is_darwin { 8 } else { 4 }
+        let nonlazy_attr = if nonlazy { NONLAZYBIND_ATTR } else { "" }
+        let open_decl = if nonlazy { CRASH_DECL_OPEN_NONLAZY } else { CRASH_DECL_OPEN }
+        let close_decl = if nonlazy { CRASH_DECL_CLOSE_NONLAZY } else { CRASH_DECL_CLOSE }
+        let pipe_decl = if nonlazy { CRASH_DECL_PIPE_NONLAZY } else { CRASH_DECL_PIPE }
+        let dup2_decl = if nonlazy { CRASH_DECL_DUP2_NONLAZY } else { CRASH_DECL_DUP2 }
+        ensure_rt_decl(mut out, "@open", open_decl)
+        ensure_rt_decl(mut out, "@close", close_decl)
+        ensure_rt_decl(mut out, "@pipe", pipe_decl)
+        ensure_rt_decl(mut out, "@dup2", dup2_decl)
+        ensure_rt_decl(mut out, "@llvm.trap", DECL_TRAP)
+        let fcntl_decl = "declare i32 @fcntl(i32, i32, ...) nounwind${nonlazy_attr}"
+        ensure_rt_decl(mut out, "@fcntl", fcntl_decl)
+        push_cstr_global(mut out, "@.rt_dev_null", "/dev/null")
+        ensure_rt_decl(
+            mut out,
+            "@pthread_key_create",
+            "declare i32 @pthread_key_create(ptr, ptr) nounwind${nonlazy_attr}",
+        )
+        ensure_rt_decl(
+            mut out,
+            "@pthread_setspecific",
+            "declare i32 @pthread_setspecific($key_ty, ptr) nounwind${nonlazy_attr}",
+        )
+        out.push("@__blood_altstack_ready = private ${tls} global i8 0, align 1\n")
+        out.push("@__blood_crash_enabled = private global i8 0, align 1\n")
+        out.push("@__blood_altstack_key = private global $key_ty 0, align $key_al\n")
+        out.push("@__blood_altstack_key_ok = private global i8 0, align 1\n")
+    }
+    out.push("@__blood_no_backtrace = private global i8 0, align 1\n")
+    out.push("@__blood_in_crash = private global i32 0, align 4\n")
+    for i in 0..CRASH_STRS.len() { push_cstr_global(mut out, CRASH_STRS[i].sym, CRASH_STRS[i].text) }
+    // A resident provider initializes only in a forked execution child.
+    if globals is .Eager {
+        out.push("@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @__blood_rt_init, ptr null }]\n")
+    }
+    out.push("\n")
+}
+
+/// `pthread_key_create` destructor for transient worker pthreads: disables the exiting thread's
+/// `sigaltstack` (`SS_DISABLE`) before `munmap`ping its 64 KiB anonymous mapping.
+priv fn push_crash_altstack_dtor(mut out: str, layout: CrashTargetLayout, library: bool) {
+    if library { return }
+    push_ir_lines(mut out, [
+        "define private void @__blood_altstack_dtor(ptr %asp) cold noinline #0 {\nentry:\n  %ss = alloca [24 x i8], align 8",
+        "  %has = icmp ne ptr %asp, null\n  br i1 %has, label %disable, label %done",
+        "disable:\n  call void @llvm.memset.p0.i64(ptr align 8 %ss, i8 0, i64 24, i1 false)",
+        // Darwin validates ss_size even with SS_DISABLE. Passing a zero
+        // size returns ENOMEM and leaks one mapping per worker exit.
+        "  %ss_sz = getelementptr inbounds i8, ptr %ss, i64 ${layout.st_size_off}",
+        "  store i64 $CRASH_ALTSTACK_BYTES, ptr %ss_sz, align 8",
+        "  %ss_fl = getelementptr inbounds i8, ptr %ss, i64 ${layout.st_flags_off}",
+        "  store i32 ${layout.ss_disable}, ptr %ss_fl, align 4\n  %dis_rc = call i32 @sigaltstack(ptr %ss, ptr null)",
+        "  %dis_ok = icmp eq i32 %dis_rc, 0\n  br i1 %dis_ok, label %unmap, label %done",
+        "unmap:\n  %rp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_altstack_ready)\n  store i8 0, ptr %rp, align 1",
+        "  %asp_i = ptrtoint ptr %asp to i64\n  %unm_rc = call i32 @munmap(i64 %asp_i, i64 $CRASH_ALTSTACK_BYTES)",
+        "  br label %done\ndone:\n  ret void\n}\n",
+    ])
+}
+
+/// Demand-maps and installs the calling thread's private 64 KiB `sigaltstack` once after
+/// `@__blood_rt_init` has enabled crash handling. Anonymous pages stay untouched until a crash.
+/// Idempotent and safe for worker pthreads; a failed mapping or `sigaltstack` leaves installation
+/// retryable without leaking VMAs, and pthread exit `SS_DISABLE`s + `munmap`s worker altstacks.
+/// Library builds add 0 B to host TLS and `BLOOD_BACKTRACE=0` skips the mapping.
+priv fn push_crash_thread_init(mut out: str, link: str, target: LlvmTarget, layout: CrashTargetLayout, library: bool) {
+    out.push("define ${link}void @__blood_rt_thread_init() cold noinline #0 {\nentry:\n")
+    if library { out.push("  ret void\n}\n\n"); return }
+    let is_darwin = target_is_darwin(target)
+    let key_ty: str = if is_darwin { "i64" } else { "i32" }
+    let key_al: u64 = if is_darwin { 8 } else { 4 }
+    push_ir_lines(mut out, [
+        "  %ss = alloca [24 x i8], align 8",
+        "  %en = load atomic i8, ptr @__blood_crash_enabled acquire, align 1",
+        "  %is_en = icmp ne i8 %en, 0\n  br i1 %is_en, label %chk_ready, label %done",
+        "chk_ready:\n  %rp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_altstack_ready)",
+        "  %rdy = load i8, ptr %rp, align 1\n  %is_rdy = icmp ne i8 %rdy, 0",
+        "  br i1 %is_rdy, label %done, label %install",
+        "install:\n  %asp_i = call i64 @mmap(i64 0, i64 $CRASH_ALTSTACK_BYTES, i32 3, i32 ${layout.map_anon | 2}, i32 -1, i64 0)",
+        "  %asp_bad = icmp eq i64 %asp_i, -1\n  br i1 %asp_bad, label %done, label %map_ok",
+        "map_ok:\n  %asp = inttoptr i64 %asp_i to ptr\n  call void @llvm.memset.p0.i64(ptr align 8 %ss, i8 0, i64 24, i1 false)",
+        "  store ptr %asp, ptr %ss, align 8\n  %ss_sz = getelementptr inbounds i8, ptr %ss, i64 ${layout.st_size_off}",
+        "  store i64 $CRASH_ALTSTACK_BYTES, ptr %ss_sz, align 8\n  %ss_fl = getelementptr inbounds i8, ptr %ss, i64 ${layout.st_flags_off}",
+        "  store i32 0, ptr %ss_fl, align 4\n  %alt_rc = call i32 @sigaltstack(ptr %ss, ptr null)",
+        "  %alt_ok = icmp eq i32 %alt_rc, 0\n  br i1 %alt_ok, label %alt_good, label %alt_fail",
+        "alt_fail:\n  %unm_rc = call i32 @munmap(i64 %asp_i, i64 $CRASH_ALTSTACK_BYTES)\n  br label %done",
+        "alt_good:\n  store i8 1, ptr %rp, align 1",
+        "  %kst = load atomic i8, ptr @__blood_altstack_key_ok acquire, align 1",
+        "  %has_key = icmp eq i8 %kst, 2\n  br i1 %has_key, label %reg_dtor, label %done",
+        "reg_dtor:\n  %key = load $key_ty, ptr @__blood_altstack_key, align $key_al",
+        "  %src = call i32 @pthread_setspecific($key_ty %key, ptr %asp)\n  br label %done",
+        "done:\n  ret void\n}\n",
+    ])
+}
+
+/// Emits `@__blood_reserve_stdio_fds`, which reserves any closed POSIX standard descriptor in
+/// ascending order (`0` read-only, `1` and `2` write-only, without `O_CLOEXEC`) on `/dev/null`
+/// while preserving the calling thread's `errno`. If `/dev/null` cannot be opened (for example in
+/// a minimal chroot), falls back to the read end of a closed-writer `pipe` (EOF on read, `EBADF`
+/// on write without `SIGPIPE`); traps via `@llvm.trap` if that also fails.
+priv fn push_reserve_stdio_fds(mut out: str, errno_fn: str) {
+    // F_GETFD=1, O_RDONLY=0, O_WRONLY=1, EINTR=4 match across Linux (x86-64/arm64), Android
+    // (Bionic), and Darwin. Any non-EINTR fcntl failure (EBADF, or a sandbox denying fcntl)
+    // attempts reservation and closes any descriptor != %fd so 0..=2 cannot stay silently open
+    // for reuse by a later file open.
+    push_ir_lines(mut out, [
+        "define private void @__blood_reserve_stdio_fds() cold noinline #0 {",
+        "entry:",
+        "  %pfds = alloca [2 x i32], align 4",
+        "  %ep = call ptr @$errno_fn()",
+        "  %e0 = load i32, ptr %ep, align 4",
+        "  br label %loop",
+        "loop:",
+        "  %fd = phi i32 [ 0, %entry ], [ %fd_next, %next ]",
+        "  %more = icmp slt i32 %fd, 3",
+        "  br i1 %more, label %probe, label %done",
+        "probe:",
+        "  %fl = call i32 (i32, i32, ...) @fcntl(i32 %fd, i32 1)",
+        "  %is_open = icmp ne i32 %fl, -1",
+        "  br i1 %is_open, label %next, label %probe_err",
+        "probe_err:",
+        "  %pe = load i32, ptr %ep, align 4",
+        "  %p_eintr = icmp eq i32 %pe, 4",
+        "  br i1 %p_eintr, label %probe, label %open_null",
+        "open_null:",
+        "  %is_stdin = icmp eq i32 %fd, 0",
+        "  %mode = select i1 %is_stdin, i32 0, i32 1",
+        "  %opened = call i32 (ptr, i32, ...) @open(ptr nonnull @.rt_dev_null, i32 %mode)",
+        "  %open_neg = icmp slt i32 %opened, 0",
+        "  br i1 %open_neg, label %open_err, label %chk_got",
+        "open_err:",
+        "  %oe = load i32, ptr %ep, align 4",
+        "  %o_eintr = icmp eq i32 %oe, 4",
+        "  br i1 %o_eintr, label %open_null, label %pipe_fb",
+        "pipe_fb:",
+        "  %prc = call i32 @pipe(ptr nonnull %pfds)",
+        "  %p_ok = icmp eq i32 %prc, 0",
+        "  br i1 %p_ok, label %pipe_ok, label %fail_trap",
+        "pipe_ok:",
+        "  %pr = load i32, ptr %pfds, align 4",
+        "  %pwp = getelementptr inbounds [2 x i32], ptr %pfds, i64 0, i64 1",
+        "  %pw = load i32, ptr %pwp, align 4",
+        "  %pw_is_fd = icmp eq i32 %pw, %fd",
+        "  br i1 %pw_is_fd, label %pipe_swap, label %pipe_keep_r",
+        "pipe_swap:",
+        "  %dr = call i32 @dup2(i32 %pr, i32 %fd)",
+        "  %d_ok = icmp sge i32 %dr, 0",
+        "  br i1 %d_ok, label %pipe_swap_done, label %pipe_swap_err",
+        "pipe_swap_err:",
+        "  %de = load i32, ptr %ep, align 4",
+        "  %d_eintr = icmp eq i32 %de, 4",
+        "  br i1 %d_eintr, label %pipe_swap, label %fail_trap",
+        "pipe_swap_done:",
+        "  %cl_pr = call i32 @close(i32 %pr)",
+        "  %pr_closed = icmp eq i32 %cl_pr, 0",
+        "  br i1 %pr_closed, label %next, label %fail_trap",
+        "pipe_keep_r:",
+        "  %cl_pw = call i32 @close(i32 %pw)",
+        "  %pw_closed = icmp eq i32 %cl_pw, 0",
+        "  br i1 %pw_closed, label %chk_got, label %fail_trap",
+        "chk_got:",
+        "  %got = phi i32 [ %opened, %open_null ], [ %pr, %pipe_keep_r ]",
+        "  %same = icmp eq i32 %got, %fd",
+        "  br i1 %same, label %next, label %close_extra",
+        "close_extra:",
+        "  %cl = call i32 @close(i32 %got)",
+        "  %cl_ok = icmp eq i32 %cl, 0",
+        "  br i1 %cl_ok, label %next, label %fail_trap",
+        "next:",
+        "  %fd_next = add nuw nsw i32 %fd, 1",
+        "  br label %loop",
+        "fail_trap:",
+        "  call void @llvm.trap()",
+        "  unreachable",
+        "done:",
+        "  store i32 %e0, ptr %ep, align 4",
+        "  ret void",
+        "}",
+        "",
+    ])
+}
+
+priv fn push_crash_init(mut out: str, link: str, target: LlvmTarget, layout: CrashTargetLayout, library: bool) {
+    out.push("define ${link}void @__blood_rt_init() cold noinline #0 {\nentry:\n")
+    if library { out.push("  ret void\n}\n\n"); return }
+    assert_valid_posix_crash_layout(layout)
+    // Keep static allocas in `entry:` so Apple Clang AArch64 preserves 16-byte SP alignment under inline-asm probing.
+    out.push("  %sa = alloca [${layout.sa_size} x i8], align 8\n")
+    // Reserve closed 0/1/2 before any early return (privileged or BLOOD_BACKTRACE=0) or file open.
+    out.push("  call void @__blood_reserve_stdio_fds()\n")
+    // Share the explicit opt-out path: software traps must omit addresses too.
+    if target_is_darwin(target) {
+        out.push("  %privileged = call i32 @issetugid()\n  %secure = icmp ne i32 %privileged, 0\n")
+    } else {
+        out.push("  %privileged = call i64 @getauxval(i64 23)\n  %secure = icmp ne i64 %privileged, 0\n")
+    }
+    out.push("  br i1 %secure, label %disable, label %read_env\nread_env:\n")
+    let sigs: [i32; 6] = [11, layout.sigbus, 4, 8, 5, 6]
+    let sa_store: str = if layout.sa_handler_off == 0u64 {
+        "  store ptr @__blood_crash_handler, ptr %sa, align 8"
+    } else {
+        "  %sa_fn = getelementptr inbounds i8, ptr %sa, i64 ${layout.sa_handler_off}\n  store ptr @__blood_crash_handler, ptr %sa_fn, align 8"
+    }
+    push_backtrace_env_optout(mut out)
+    push_ir_lines(mut out, [
+        "  %kx = cmpxchg ptr @__blood_altstack_key_ok, i8 0, i8 1 acq_rel acquire",
+        "  %kwon = extractvalue { i8, i1 } %kx, 1\n  br i1 %kwon, label %key_init, label %enable",
+        "key_init:\n  %krc = call i32 @pthread_key_create(ptr @__blood_altstack_key, ptr @__blood_altstack_dtor)",
+        "  %kok = icmp eq i32 %krc, 0\n  %kst = select i1 %kok, i8 2, i8 0",
+        "  store atomic i8 %kst, ptr @__blood_altstack_key_ok release, align 1\n  br label %enable",
+        "enable:\n  store atomic i8 1, ptr @__blood_crash_enabled release, align 1",
+        "  call void @__blood_rt_thread_init()",
+        "  call void @llvm.memset.p0.i64(ptr align 8 %sa, i8 0, i64 ${layout.sa_size}, i1 false)",
+        "$sa_store\n  %sa_fl = getelementptr inbounds i8, ptr %sa, i64 ${layout.sa_flags_off}",
+        "  store i32 ${layout.sa_flags}, ptr %sa_fl, align 4",
+    ])
+    for i in 0..sigs.len() { out.push("  %rc_$i = call i32 @sigaction(i32 ${sigs[i]}, ptr %sa, ptr null)\n") }
+    out.push("  br label %done\ndone:\n  ret void\n}\n\n")
+}
+
+@derive(Copy)
+priv struct BufCopySpec {
+    id: view str, src: view str, len: view str,
+}
+
+priv fn push_buf_copy(mut out: str, spec: BufCopySpec) {
+    push_ir_lines(mut out, [
+        "  %p_${spec.id} = load i64, ptr %pos, align 8\n  %d_${spec.id} = getelementptr inbounds i8, ptr %buf, i64 %p_${spec.id}",
+        "  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %d_${spec.id}, ptr align 1 ${spec.src}, i64 ${spec.len}, i1 false)",
+        "  %n_${spec.id} = add i64 %p_${spec.id}, ${spec.len}\n  store i64 %n_${spec.id}, ptr %pos, align 8",
+    ])
+}
+
+/// Copy a literal `RtCstr` global into `%buf`, deriving its byte length from `cstr.text`.
+priv fn push_buf_copy_cstr(mut out: str, id: view str, cstr: RtCstr) {
+    let len = "${cstr.text.len()}"
+    push_buf_copy(mut out, BufCopySpec { id, src: cstr.sym, len })
+}
+
+/// Async-signal-safe `write(2)` drain loop: retries short writes and `EINTR` (4 on Linux/Darwin),
+/// clamps any over-reported return to remaining bytes, and gives up on `0` or non-`EINTR` errors.
+priv fn push_buf_flush(mut out: str, id: str, errno_fn: str) {
+    push_ir_lines(mut out, [
+        "  %fp_$id = load i64, ptr %pos, align 8\n  %fnz_$id = icmp ne i64 %fp_$id, 0\n  br i1 %fnz_$id, label %fl_$id, label %fd_$id",
+        "fl_$id:\n  %fep_$id = call ptr @$errno_fn()\n  %fe0_$id = load i32, ptr %fep_$id, align 4\n  br label %fll_$id\nfll_$id:\n  %fo_$id = phi i64 [ 0, %fl_$id ], [ %fo1_$id, %fladv_$id ], [ %fo_$id, %flerr_$id ]",
+        "  %fr_$id = sub i64 %fp_$id, %fo_$id\n  %fptr_$id = getelementptr inbounds i8, ptr %buf, i64 %fo_$id",
+        "  %fw_$id = call i64 @write(i32 2, ptr %fptr_$id, i64 %fr_$id)\n  %fpos_$id = icmp sgt i64 %fw_$id, 0\n  br i1 %fpos_$id, label %fladv_$id, label %flchk_$id",
+        "fladv_$id:\n  %fclamp_$id = icmp ule i64 %fw_$id, %fr_$id\n  %fstep_$id = select i1 %fclamp_$id, i64 %fw_$id, i64 %fr_$id",
+        "  %fo1_$id = add i64 %fo_$id, %fstep_$id\n  %fmore_$id = icmp ult i64 %fo1_$id, %fp_$id\n  br i1 %fmore_$id, label %fll_$id, label %fld_$id",
+        "flchk_$id:\n  %fneg_$id = icmp slt i64 %fw_$id, 0\n  br i1 %fneg_$id, label %flerr_$id, label %fld_$id",
+        "flerr_$id:\n  %fev_$id = load i32, ptr %fep_$id, align 4\n  %feintr_$id = icmp eq i32 %fev_$id, 4\n  br i1 %feintr_$id, label %fll_$id, label %fld_$id",
+        "fld_$id:\n  store i32 %fe0_$id, ptr %fep_$id, align 4\n  store i64 0, ptr %pos, align 8\n  br label %fd_$id\nfd_$id:",
+    ])
+}
+
+priv fn push_buf_dec(mut out: str, id: str, val: str) {
+    push_ir_lines(mut out, [
+        "  br label %ds_$id\nds_$id:\n  br label %dl_$id\ndl_$id:",
+        "  %dv_$id = phi i64 [ $val, %ds_$id ], [ %dq_$id, %dl_$id ]\n  %dn_$id = phi i64 [ 0, %ds_$id ], [ %dn1_$id, %dl_$id ]",
+        "  %dr_$id = urem i64 %dv_$id, 10\n  %dq_$id = udiv i64 %dv_$id, 10\n  %dc_$id = add i64 %dr_$id, 48\n  %db_$id = trunc i64 %dc_$id to i8",
+        "  %dp_$id = getelementptr inbounds i8, ptr %num_tmp, i64 %dn_$id\n  store i8 %db_$id, ptr %dp_$id, align 1",
+        "  %dn1_$id = add i64 %dn_$id, 1\n  %dm_$id = icmp ne i64 %dq_$id, 0\n  br i1 %dm_$id, label %dl_$id, label %dw_$id\ndw_$id:",
+        "  %di_$id = phi i64 [ %dn1_$id, %dl_$id ], [ %di1_$id, %dw_$id ]\n  %di1_$id = sub i64 %di_$id, 1",
+        "  %dt_$id = getelementptr inbounds i8, ptr %num_tmp, i64 %di1_$id\n  %dch_$id = load i8, ptr %dt_$id, align 1",
+        "  %dpos_$id = load i64, ptr %pos, align 8\n  %ddst_$id = getelementptr inbounds i8, ptr %buf, i64 %dpos_$id",
+        "  store i8 %dch_$id, ptr %ddst_$id, align 1\n  %dpos1_$id = add i64 %dpos_$id, 1\n  store i64 %dpos1_$id, ptr %pos, align 8",
+        "  %dmore_$id = icmp ne i64 %di1_$id, 0\n  br i1 %dmore_$id, label %dw_$id, label %dd_$id\ndd_$id:",
+    ])
+}
+
+priv fn push_buf_hex(mut out: str, id: str, val: str) {
+    push_ir_lines(mut out, [
+        "  br label %hs0_$id\nhs0_$id:\n  br label %hl_$id\nhl_$id:",
+        "  %hsh_$id = phi i64 [ 60, %hs0_$id ], [ %hsh1_$id, %hn_$id ]\n  %hon_$id = phi i1 [ false, %hs0_$id ], [ %hon1_$id, %hn_$id ]",
+        "  %hsr_$id = lshr i64 $val, %hsh_$id\n  %hnib_$id = and i64 %hsr_$id, 15\n  %hlast_$id = icmp eq i64 %hsh_$id, 0",
+        "  %hnz_$id = icmp ne i64 %hnib_$id, 0\n  %ha_$id = or i1 %hlast_$id, %hnz_$id\n  %hemit_$id = or i1 %ha_$id, %hon_$id",
+        "  br i1 %hemit_$id, label %hw_$id, label %hn_$id\nhw_$id:\n  %hlo_$id = icmp ult i64 %hnib_$id, 10",
+        "  %hd0_$id = add i64 %hnib_$id, 48\n  %hd1_$id = add i64 %hnib_$id, 87\n  %hdig_$id = select i1 %hlo_$id, i64 %hd0_$id, i64 %hd1_$id",
+        "  %hch_$id = trunc i64 %hdig_$id to i8\n  %hpos_$id = load i64, ptr %pos, align 8",
+        "  %hdst_$id = getelementptr inbounds i8, ptr %buf, i64 %hpos_$id\n  store i8 %hch_$id, ptr %hdst_$id, align 1",
+        "  %hpos1_$id = add i64 %hpos_$id, 1\n  store i64 %hpos1_$id, ptr %pos, align 8\n  br label %hn_$id\nhn_$id:",
+        "  %hon1_$id = phi i1 [ %hon_$id, %hl_$id ], [ true, %hw_$id ]\n  %hsh1_$id = sub i64 %hsh_$id, 4",
+        "  br i1 %hlast_$id, label %hdone_$id, label %hl_$id\nhdone_$id:",
+    ])
+}
+
+priv fn push_unwind_collect(mut out: str, layout: CrashTargetLayout) {
+    push_ir_lines(mut out, [
+        "  %pc_ok = icmp uge i64 %pc, 4096",
+        "  br i1 %pc_ok, label %add_pc, label %chk_fp0\nadd_pc:\n  store i64 %pc, ptr %pcs, align 8",
+        "  store i32 0, ptr %reps, align 4\n  store i64 1, ptr %nf, align 8\n  br label %chk_fp0\nchk_fp0:",
+        "  %fp_lo = icmp uge i64 %fp, 4096\n  %fp_al = and i64 %fp, 7\n  %fp_a0 = icmp eq i64 %fp_al, 0",
+        "  %fp_sp0 = icmp eq i64 %sp, 0\n  %fp_ge = icmp uge i64 %fp, %sp\n  %fp_d = sub i64 %fp, %sp",
+        "  %fp_bd = icmp ult i64 %fp_d, 16777216\n  %fp_sb = and i1 %fp_ge, %fp_bd\n  %fp_spok = or i1 %fp_sp0, %fp_sb",
+        "  %fa_x = xor i64 %fp, %addr\n  %fa_pg = lshr i64 %fa_x, 12\n  %fa_bad = icmp eq i64 %fa_pg, 0",
+        "  %fa_sig = icmp ne i32 %signo, 0\n  %fa_hit = and i1 %fa_sig, %fa_bad\n  %fa_ok = xor i1 %fa_hit, true",
+        "  %f0a = and i1 %fp_lo, %fp_a0\n  %f0b = and i1 %f0a, %fp_spok\n  %fp_ok = and i1 %f0b, %fa_ok",
+        "  br i1 %fp_ok, label %peek_fp0, label %chk_leaf\npeek_fp0:\n  %fp0_p = inttoptr i64 %fp to ptr",
+        "  %fp0_rp = getelementptr inbounds i8, ptr %fp0_p, i64 8\n  %fp0_r = load i64, ptr %fp0_rp, align 8",
+        "  %fp0_ge = icmp uge i64 %fp0_r, ${layout.ret_sub}\n  %fp0_s = sub i64 %fp0_r, ${layout.ret_sub}",
+        "  %fp0_c = select i1 %fp0_ge, i64 %fp0_s, i64 0\n  br label %chk_leaf\nchk_leaf:",
+        "  %fp0_ret = phi i64 [ 0, %chk_fp0 ], [ %fp0_c, %peek_fp0 ]\n  %lf_lo = icmp uge i64 %leaf, 4096",
+        "  %lf_ne = icmp ne i64 %leaf, %fp0_ret\n  %lf_ok = and i1 %lf_lo, %lf_ne\n  br i1 %lf_ok, label %add_leaf, label %walk_init",
+        "add_leaf:\n  %ln = load i64, ptr %nf, align 8\n  %lpp = getelementptr inbounds i64, ptr %pcs, i64 %ln",
+        "  store i64 %leaf, ptr %lpp, align 8\n  %lrp = getelementptr inbounds i32, ptr %reps, i64 %ln",
+        "  store i32 0, ptr %lrp, align 4\n  %ln1 = add i64 %ln, 1\n  store i64 %ln1, ptr %nf, align 8\n  br label %walk_init",
+        "walk_init:\n  br i1 %fp_ok, label %walk_loop, label %walk_done\nwalk_loop:",
+        "  %step = phi i64 [ 0, %walk_init ], [ %step1, %walk_next ]\n  %cur = phi i64 [ %fp, %walk_init ], [ %next_fp, %walk_next ]",
+        // 4096 matches `PROF_FP_MIN_ADDR` in `std/rt/buf.blood`.
+        "  %st_ok = icmp ult i64 %step, $CRASH_MAX_WALK\n  %cu_lo = icmp uge i64 %cur, 4096\n  %cu_al = and i64 %cur, 7",
+        "  %cu_a0 = icmp eq i64 %cu_al, 0\n  %w0 = and i1 %st_ok, %cu_lo\n  %w1 = and i1 %w0, %cu_a0",
+        "  br i1 %w1, label %walk_load, label %walk_done\nwalk_load:\n  %cp = inttoptr i64 %cur to ptr",
+        "  %next_fp = load i64, ptr %cp, align 8\n  %rp = getelementptr inbounds i8, ptr %cp, i64 8\n  %raw_ret = load i64, ptr %rp, align 8",
+        "  %ret_ok = icmp uge i64 %raw_ret, 4096\n  br i1 %ret_ok, label %walk_rec, label %walk_done\nwalk_rec:",
+        "  %call_pc = sub i64 %raw_ret, ${layout.ret_sub}\n  %wn = load i64, ptr %nf, align 8\n  %has_prev = icmp ne i64 %wn, 0",
+        "  br i1 %has_prev, label %walk_cmp, label %walk_push\nwalk_cmp:\n  %wm1 = sub i64 %wn, 1",
+        "  %prev_p = getelementptr inbounds i64, ptr %pcs, i64 %wm1\n  %prev_v = load i64, ptr %prev_p, align 8",
+        "  %same = icmp eq i64 %prev_v, %call_pc\n  br i1 %same, label %walk_rep, label %walk_push\nwalk_rep:",
+        "  %rrp = getelementptr inbounds i32, ptr %reps, i64 %wm1\n  %rrv = load i32, ptr %rrp, align 4",
+        "  %rrv1 = add i32 %rrv, 1\n  store i32 %rrv1, ptr %rrp, align 4\n  br label %walk_next\nwalk_push:",
+        "  %room = icmp ult i64 %wn, $CRASH_MAX_FRAMES\n  br i1 %room, label %walk_store, label %walk_done\nwalk_store:",
+        "  %wpp = getelementptr inbounds i64, ptr %pcs, i64 %wn\n  store i64 %call_pc, ptr %wpp, align 8",
+        "  %wrp = getelementptr inbounds i32, ptr %reps, i64 %wn\n  store i32 0, ptr %wrp, align 4",
+        "  %wn1 = add i64 %wn, 1\n  store i64 %wn1, ptr %nf, align 8\n  br label %walk_next\nwalk_next:",
+        "  %step1 = add i64 %step, 1\n  %up = icmp ugt i64 %next_fp, %cur\n  %ud = sub i64 %next_fp, %cur",
+        // 16777216 (16 MiB) matches `PROF_FP_MAX_SPAN` in `std/rt/buf.blood`.
+        "  %ub = icmp ult i64 %ud, 16777216\n  %cont = and i1 %up, %ub\n  br i1 %cont, label %walk_loop, label %walk_done\nwalk_done:",
+    ])
+}
+
+/// The symbol reader must never call dyld from a signal handler. A separate
+/// Program runtime reads the slid header published once by LC_MAIN instead.
+@derive(Copy)
+pub enum CrashImage { Local, Executable, Resident }
+
+/// The fatal-signal handler. Every step is async-signal-safe: a second fault while handling one
+/// (re-entry) `_exit`s at once with 128 + the signal; the first writes its backtrace before
+/// anything that could deadlock, then restores the terminal through the lock-free
+/// `blood_restore_abnormal_exit_async`, then re-raises so the parent sees the real signal.
+priv fn push_crash_handler(mut out: str, link: str, layout: CrashTargetLayout) {
+    push_ir_lines(mut out, [
+        "define ${link}void @__blood_crash_handler(i32 %signo, ptr %info, ptr %uc) cold noinline #0 {",
+        "entry:\n  %pc_s = alloca i64, align 8\n  %fp_s = alloca i64, align 8\n  %sp_s = alloca i64, align 8\n  %lf_s = alloca i64, align 8\n  %sigset = alloca [16 x i64], align 8",
+        "  %prev = atomicrmw xchg ptr @__blood_in_crash, i32 1 seq_cst\n  %re = icmp ne i32 %prev, 0",
+        "  br i1 %re, label %bail, label %init_slots\nbail:\n  %ec = add i32 %signo, 128\n  call void @_exit(i32 %ec)\n  unreachable",
+        "init_slots:",
+        "  store i64 0, ptr %pc_s, align 8\n  store i64 0, ptr %fp_s, align 8\n  store i64 0, ptr %sp_s, align 8\n  store i64 0, ptr %lf_s, align 8",
+        "  %has_info = icmp ne ptr %info, null\n  br i1 %has_info, label %load_addr, label %read_uc",
+        "load_addr:\n  %ap = getelementptr inbounds i8, ptr %info, i64 ${layout.si_addr_off}\n  %av = load i64, ptr %ap, align 8\n  br label %read_uc",
+        "read_uc:\n  %addr = phi i64 [ 0, %init_slots ], [ %av, %load_addr ]\n  %has_uc = icmp ne ptr %uc, null",
+        "  br i1 %has_uc, label %load_ctx, label %do_unwind",
+    ])
+    let reg_base: str = match layout.mc_ptr_off {
+        Option.Some(off) => {
+            push_ir_lines(mut out, [
+                "load_ctx:\n  %mcp = getelementptr inbounds i8, ptr %uc, i64 $off\n  %mc = load ptr, ptr %mcp, align 8",
+                "  %has_mc = icmp ne ptr %mc, null\n  br i1 %has_mc, label %load_regs, label %do_unwind",
+            ])
+            "%mc"
+        }
+        Option.None => { out.push("load_ctx:\n  br label %load_regs\n"); "%uc" }
+    }
+    push_ir_lines(mut out, [
+        "load_regs:\n  %fpp = getelementptr inbounds i8, ptr $reg_base, i64 ${layout.fp_off}\n  %fp_v = load i64, ptr %fpp, align 8",
+        "  store i64 %fp_v, ptr %fp_s, align 8\n  %spp = getelementptr inbounds i8, ptr $reg_base, i64 ${layout.sp_off}",
+        "  %sp_v = load i64, ptr %spp, align 8\n  store i64 %sp_v, ptr %sp_s, align 8",
+        "  %pcp = getelementptr inbounds i8, ptr $reg_base, i64 ${layout.pc_off}\n  %pc_v = load i64, ptr %pcp, align 8",
+        "  store i64 %pc_v, ptr %pc_s, align 8",
+    ])
+    match layout.lr_off {
+        Option.Some(lroff) => push_ir_lines(mut out, [
+            "  %lrp = getelementptr inbounds i8, ptr $reg_base, i64 $lroff\n  %lr_raw = load i64, ptr %lrp, align 8",
+            "  %lr_ok = icmp uge i64 %lr_raw, 4096\n  %lr_sub = sub i64 %lr_raw, ${layout.ret_sub}",
+            "  %leaf_v = select i1 %lr_ok, i64 %lr_sub, i64 0\n  store i64 %leaf_v, ptr %lf_s, align 8\n  br label %do_unwind",
+        ])
+        Option.None => push_ir_lines(mut out, [
+            "  %sp_lo = icmp uge i64 %sp_v, 4096\n  %sp_al = and i64 %sp_v, 15\n  %sp_a8 = icmp eq i64 %sp_al, 8",
+            "  %sp_ne = icmp ne i64 %sp_v, %fp_v\n  %sp_x = xor i64 %sp_v, %addr\n  %sp_pg = lshr i64 %sp_x, 12",
+            "  %sp_safe = icmp ne i64 %sp_pg, 0\n  %lk0 = and i1 %sp_lo, %sp_a8\n  %lk1 = and i1 %lk0, %sp_ne",
+            "  %lk2 = and i1 %lk1, %sp_safe\n  br i1 %lk2, label %peek_rsp, label %do_unwind\npeek_rsp:",
+            "  %rsp_p = inttoptr i64 %sp_v to ptr\n  %top = load i64, ptr %rsp_p, align 8\n  %top_lo = icmp uge i64 %top, 4096",
+            "  %td = sub i64 %top, %pc_v\n  %ts = add i64 %td, 67108864\n  %tn = icmp ult i64 %ts, 134217728",
+            "  %tok = and i1 %top_lo, %tn\n  %tsub = sub i64 %top, ${layout.ret_sub}\n  %leaf_rsp = select i1 %tok, i64 %tsub, i64 0",
+            "  store i64 %leaf_rsp, ptr %lf_s, align 8\n  br label %do_unwind",
+        ])
+    }
+    push_ir_lines(mut out, [
+        "do_unwind:\n  %pc = load i64, ptr %pc_s, align 8\n  %fp = load i64, ptr %fp_s, align 8\n  %sp = load i64, ptr %sp_s, align 8",
+        "  %leaf = load i64, ptr %lf_s, align 8\n  call void @__blood_unwind_write(i32 %signo, i64 %addr, i64 %pc, i64 %fp, i64 %sp, i64 %leaf)",
+        "  ${RESTORE_ABNORMAL_ASYNC_IR}  call void @llvm.memset.p0.i64(ptr align 8 %sigset, i8 0, i64 128, i1 false)",
+        "  %sb_lo = icmp sge i32 %signo, 1\n  %sb_hi = icmp sle i32 %signo, 64\n  %sb_ok = and i1 %sb_lo, %sb_hi",
+        "  br i1 %sb_ok, label %unblock_sig, label %raise_sig",
+        "unblock_sig:\n  %sb_m1 = sub i32 %signo, 1\n  %sb_sh = zext i32 %sb_m1 to i64\n  %sb_bit = shl i64 1, %sb_sh",
+        "  store i64 %sb_bit, ptr %sigset, align 8\n  %spm = call i32 @sigprocmask(i32 ${layout.sig_unblock}, ptr %sigset, ptr null)\n  br label %raise_sig",
+        "raise_sig:\n  %rr = call i32 @raise(i32 %signo)\n  %ec2 = add i32 %signo, 128\n  call void @_exit(i32 %ec2)\n  unreachable\n}\n",
+    ])
+}
+
+/// Minimal WASM runtime unwind stubs: keeps `RT_SIGS` defined without POSIX `sigaltstack`/`sigaction`.
+priv fn push_wasm_crash_stubs(mut out: str, link: str) {
+    out.push("define ${link}void @__blood_unwind_write(i32 %signo, i64 %addr, i64 %pc, i64 %fp, i64 %sp, i64 %leaf) cold noinline #0 {\nentry:\n  ret void\n}\n\n")
+    out.push("define ${link}void @__blood_crash_handler(i32 %signo, ptr %info, ptr %uc) cold noinline #0 {\nentry:\n  ret void\n}\n\n")
+    out.push("define ${link}void @__blood_rt_thread_init() cold noinline #0 {\nentry:\n  ret void\n}\n\n")
+    out.push("define ${link}void @__blood_rt_init() cold noinline #0 {\nentry:\n  ret void\n}\n\n")
+}
+
+/// Shared `BLOOD_BACKTRACE=0` environment check emitted by both POSIX and Windows `@__blood_rt_init`.
+/// Leaves control at `install:` when enabled and branches to `done:` after storing `@__blood_no_backtrace = 1`
+/// when `BLOOD_BACKTRACE` is `"0"`.
+priv fn push_backtrace_env_optout(mut out: str) {
+    push_ir_lines(mut out, [
+        "  %env = call ptr @getenv(ptr nonnull @.crash_env)\n  %has_env = icmp ne ptr %env, null",
+        "  br i1 %has_env, label %chk0, label %install\nchk0:\n  %c0 = load i8, ptr %env, align 1",
+        "  %is0 = icmp eq i8 %c0, 48\n  br i1 %is0, label %chk1, label %install\nchk1:",
+        "  %p1 = getelementptr inbounds i8, ptr %env, i64 1\n  %c1 = load i8, ptr %p1, align 1",
+        "  %off = icmp eq i8 %c1, 0\n  br i1 %off, label %disable, label %install\ndisable:\n  store atomic i8 1, ptr @__blood_no_backtrace release, align 1\n  br label %done\ninstall:",
+    ])
+}
+
+/// Zero-alloca `@__blood_unwind_write` opt-out wrapper shared by POSIX and Windows so
+/// `BLOOD_BACKTRACE=0` never probes the symbolizer stack frame at `-O0` on software traps.
+priv fn push_unwind_write_wrapper(mut out: str, link: str) {
+    push_ir_lines(mut out, [
+        "define ${link}void @__blood_unwind_write(i32 %signo, i64 %addr, i64 %pc, i64 %fp, i64 %sp, i64 %leaf) cold noinline #0 {",
+        "entry:\n  %off = load atomic i8, ptr @__blood_no_backtrace acquire, align 1\n  %omit = icmp ne i8 %off, 0",
+        "  br i1 %omit, label %skip_walk, label %walk_begin",
+        "skip_walk:\n  ret void\nwalk_begin:\n  tail call void @__blood_unwind_write_body(i32 %signo, i64 %addr, i64 %pc, i64 %fp, i64 %sp, i64 %leaf)\n  ret void\n}",
+    ])
+}
+
+/// Bounded NUL-byte scan over `%raw_p` up to `max_len` (LLVM `i64` register or literal) entered
+/// from `entry_label`, shared by POSIX (`runtime/symbolize.blood`) and Windows
+/// (`push_win_sym_lookup`), leaving control at `nlen_e:` with `%nli` holding the scanned length.
+priv fn push_cstr_len_scan_ir(mut out: str, entry_label: str, max_len: str) {
+    push_ir_lines(mut out, [
+        "  br label %nlen_l",
+        "nlen_l:\n  %nli = phi i64 [ 0, %$entry_label ], [ %nli1, %nlen_b ]",
+        "  %nld = icmp uge i64 %nli, $max_len\n  br i1 %nld, label %nlen_e, label %nlen_c",
+        "nlen_c:\n  %nlp = getelementptr inbounds i8, ptr %raw_p, i64 %nli\n  %nlch = load i8, ptr %nlp, align 1",
+        "  %nlz = icmp eq i8 %nlch, 0\n  br i1 %nlz, label %nlen_e, label %nlen_b",
+        "nlen_b:\n  %nli1 = add i64 %nli, 1\n  br label %nlen_l",
+        "nlen_e:",
+    ])
+}
+
+/// Leading underscore handling for [[push_blood_demangle_ir]]: Mach-O strips any single leading `'_'`,
+/// while ELF and COFF/PDB strip `'_'` only when followed by `"blood$"`.
+@derive(Copy)
+priv enum DemanglePrefix { DarwinUnderscore, BloodUnderscore }
+
+/// Single-source LLVM IR demangler for `blood$<name>$<hash>` (and optional leading `'_'`) shared by
+/// POSIX ELF/Mach-O (`runtime/symbolize.blood`) and Windows `dbghelp.dll` (`push_win_sym_lookup`).
+/// Expects `%raw_p` (ptr) and `%nli` (i64 length) in scope, clamps output length to 256 bytes, stores
+/// `%hit_ptr`/`%hit_len`, and branches to `done_label`.
+priv fn push_blood_demangle_ir(mut out: str, prefix: DemanglePrefix, done_label: str) {
+    match prefix {
+        .DarwinUnderscore => push_ir_lines(mut out, [
+            "  %d_gt1 = icmp ugt i64 %nli, 1\n  %d_c0 = load i8, ptr %raw_p, align 1\n  %d_us = icmp eq i8 %d_c0, 95\n  %d_strip = and i1 %d_gt1, %d_us",
+            "  %raw_p1 = getelementptr inbounds i8, ptr %raw_p, i64 1\n  %nli_m1 = sub i64 %nli, 1",
+            "  %sp0 = select i1 %d_strip, ptr %raw_p1, ptr %raw_p\n  %sl0 = select i1 %d_strip, i64 %nli_m1, i64 %nli\n  br label %dem_chk",
+            "dem_chk:",
+        ])
+        .BloodUnderscore => push_ir_lines(mut out, [
+            "  %u_gt7 = icmp ugt i64 %nli, 7\n  br i1 %u_gt7, label %u_chk, label %u_keep",
+            "u_chk:\n  %uc0 = load i8, ptr %raw_p, align 1\n  %up1 = getelementptr inbounds i8, ptr %raw_p, i64 1\n  %uc1 = load i8, ptr %up1, align 1",
+            "  %up2 = getelementptr inbounds i8, ptr %raw_p, i64 2\n  %uc2 = load i8, ptr %up2, align 1\n  %up3 = getelementptr inbounds i8, ptr %raw_p, i64 3\n  %uc3 = load i8, ptr %up3, align 1",
+            "  %up4 = getelementptr inbounds i8, ptr %raw_p, i64 4\n  %uc4 = load i8, ptr %up4, align 1\n  %up5 = getelementptr inbounds i8, ptr %raw_p, i64 5\n  %uc5 = load i8, ptr %up5, align 1",
+            "  %up6 = getelementptr inbounds i8, ptr %raw_p, i64 6\n  %uc6 = load i8, ptr %up6, align 1",
+            "  %um0 = icmp eq i8 %uc0, 95\n  %um1 = icmp eq i8 %uc1, 98\n  %um2 = icmp eq i8 %uc2, 108\n  %um3 = icmp eq i8 %uc3, 111",
+            "  %um4 = icmp eq i8 %uc4, 111\n  %um5 = icmp eq i8 %uc5, 100\n  %um6 = icmp eq i8 %uc6, 36",
+            "  %uma = and i1 %um0, %um1\n  %umb = and i1 %uma, %um2\n  %umc = and i1 %umb, %um3",
+            "  %umd = and i1 %umc, %um4\n  %ume = and i1 %umd, %um5\n  %umf = and i1 %ume, %um6",
+            "  br i1 %umf, label %u_strip, label %u_keep",
+            "u_strip:\n  %up_s = getelementptr inbounds i8, ptr %raw_p, i64 1\n  %ul_s = sub i64 %nli, 1\n  br label %dem_chk",
+            "u_keep:\n  br label %dem_chk",
+            "dem_chk:\n  %sp0 = phi ptr [ %up_s, %u_strip ], [ %raw_p, %u_keep ]\n  %sl0 = phi i64 [ %ul_s, %u_strip ], [ %nli, %u_keep ]",
+        ])
+    }
+    push_ir_lines(mut out, [
+        "  %b_gt6 = icmp ugt i64 %sl0, 6\n  br i1 %b_gt6, label %b_pfx, label %dem_keep",
+        "b_pfx:\n  %bc0 = load i8, ptr %sp0, align 1",
+        "  %bp1 = getelementptr inbounds i8, ptr %sp0, i64 1\n  %bc1 = load i8, ptr %bp1, align 1",
+        "  %bp2 = getelementptr inbounds i8, ptr %sp0, i64 2\n  %bc2 = load i8, ptr %bp2, align 1",
+        "  %bp3 = getelementptr inbounds i8, ptr %sp0, i64 3\n  %bc3 = load i8, ptr %bp3, align 1",
+        "  %bp4 = getelementptr inbounds i8, ptr %sp0, i64 4\n  %bc4 = load i8, ptr %bp4, align 1",
+        "  %bp5 = getelementptr inbounds i8, ptr %sp0, i64 5\n  %bc5 = load i8, ptr %bp5, align 1",
+        "  %bm0 = icmp eq i8 %bc0, 98\n  %bm1 = icmp eq i8 %bc1, 108\n  %bm2 = icmp eq i8 %bc2, 111",
+        "  %bm3 = icmp eq i8 %bc3, 111\n  %bm4 = icmp eq i8 %bc4, 100\n  %bm5 = icmp eq i8 %bc5, 36",
+        "  %ba0 = and i1 %bm0, %bm1\n  %ba1 = and i1 %ba0, %bm2\n  %ba2 = and i1 %ba1, %bm3\n  %ba3 = and i1 %ba2, %bm4\n  %ba4 = and i1 %ba3, %bm5",
+        "  br i1 %ba4, label %b_scan_init, label %dem_keep",
+        "b_scan_init:\n  %bs0 = sub i64 %sl0, 1\n  br label %b_scan",
+        "b_scan:\n  %bsk = phi i64 [ %bs0, %b_scan_init ], [ %bsk1, %b_scan_next ]",
+        "  %bs_more = icmp ugt i64 %bsk, 6\n  br i1 %bs_more, label %b_scan_c, label %dem_keep",
+        "b_scan_c:\n  %bsp = getelementptr inbounds i8, ptr %sp0, i64 %bsk\n  %bsch = load i8, ptr %bsp, align 1",
+        "  %is_dlr = icmp eq i8 %bsch, 36\n  br i1 %is_dlr, label %b_cut, label %b_scan_next",
+        "b_scan_next:\n  %bsk1 = sub i64 %bsk, 1\n  br label %b_scan",
+        "b_cut:\n  %cut_p = getelementptr inbounds i8, ptr %sp0, i64 6\n  %cut_l = sub i64 %bsk, 6\n  br label %dem_fin",
+        "dem_keep:\n  br label %dem_fin",
+        "dem_fin:\n  %fp_out = phi ptr [ %cut_p, %b_cut ], [ %sp0, %dem_keep ]\n  %fl_raw = phi i64 [ %cut_l, %b_cut ], [ %sl0, %dem_keep ]",
+        "  %fl_big = icmp ugt i64 %fl_raw, 256\n  %fl_out = select i1 %fl_big, i64 256, i64 %fl_raw",
+        "  store ptr %fp_out, ptr %hit_ptr, align 8\n  store i64 %fl_out, ptr %hit_len, align 8",
+    ])
+    out.push("  br label %$done_label\n$done_label:\n")
+}
+
+pub const WIN_CRASH_MAX_FRAMES: u64 = 32
+pub const WIN_STACK_GUARANTEE_BYTES: i32 = 32768
+/// `EXCEPTION_STACK_OVERFLOW` (`0xC00000FD`) as signed `i32`.
+pub const WIN_EXCEPTION_STACK_OVERFLOW: i32 = -1073741571
+/// `LOAD_LIBRARY_SEARCH_SYSTEM32` (`0x00000800`): restricts cold `dbghelp.dll` loading to `%SystemRoot%\System32`.
+priv const WIN_LOAD_LIBRARY_SEARCH_SYSTEM32: i32 = 2048
+/// Default `GetModuleHandleExA` flags (`0`): acquires an owned module reference balanced by `FreeLibrary`.
+priv const WIN_GMHE_OWNED_REF: i32 = 0
+/// `GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT (0x2) | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (0x4)`.
+priv const WIN_GMHE_FROM_ADDR_UNCHANGED: i32 = 6
+/// `SYMOPT_DEFERRED_LOADS (0x4) | SYMOPT_FAIL_CRITICAL_ERRORS (0x200) | SYMOPT_IGNORE_NT_SYMPATH (0x1000) | SYMOPT_NO_PROMPTS (0x80000) | SYMOPT_DISABLE_SYMSRV_AUTODETECT (0x02000000)`.
+priv const WIN_SYMOPT_OR_MASK: i32 = 34083332
+/// Bitwise complement of `SYMOPT_UNDNAME` (`~0x2 = -3`) so `blood$` names stay raw for our demangler.
+priv const WIN_SYMOPT_CLEAR_UNDNAME: i32 = -3
+/// 64-bit WinSDK `SYMBOL_INFO` ABI layout (`sizeof == 88`, `Address@56`, `MaxNameLen@80`, `Name@84`).
+priv const WIN_SYMBOL_INFO_SIZE: i32 = 88
+priv const WIN_SYMBOL_INFO_MAX_NAME: i32 = 512
+priv const WIN_SYMBOL_INFO_ADDR_OFF: u64 = 56
+priv const WIN_SYMBOL_INFO_MAX_NAME_OFF: u64 = 80
+priv const WIN_SYMBOL_INFO_NAME_OFF: u64 = 84
+/// Maximum accepted displacement (`fpc - saddr`) from a resolved `SymFromAddr` hit (4 MiB).
+priv const WIN_SYM_MAX_DISP: u64 = 4194304
+
+/// Emit the Windows `.pdata` function-start guard over already-queried `%rf` and `%ib0`
+/// (`%rf_entry` -> `%rf_done`), producing `%fn_start` (`0` when unknown or inside a chained/split
+/// unwind fragment). On x64, primary `UNWIND_INFO` entries without `UNW_FLAG_CHAININFO` (`0x04`,
+/// bit `0x20` in byte 0) or `RUNTIME_FUNCTION_INDIRECT` (bit 0) yield `BeginAddress`. On ARM64,
+/// only packed single-function entries (`Flag == 1`) guarantee `BeginAddress` is a function start
+/// (`Flag == 0` `.xdata` may describe split fragments without a chain bit, `Flag == 2` is a packed
+/// no-prolog fragment, and `Flag == 3` is a link/jump-island record).
+priv fn push_win_pdata_fn_start(mut out: str, target: LlvmTarget) {
+    push_ir_lines(mut out, [
+        "  %has_rf = icmp ne ptr %rf, null\n  %has_ib = icmp ne i64 %ib0, 0\n  %rf_ok = and i1 %has_rf, %has_ib",
+        "  br label %rf_entry\nrf_entry:\n  br i1 %rf_ok, label %rf_read, label %rf_done",
+        "rf_read:\n  %beg32 = load i32, ptr %rf, align 4\n  %beg64 = zext i32 %beg32 to i64\n  %cand_fs = add i64 %ib0, %beg64",
+    ])
+    if target is .Aarch64Windows {
+        push_ir_lines(mut out, [
+            "  %uwd_p = getelementptr inbounds i8, ptr %rf, i64 4\n  %uwd32 = load i32, ptr %uwd_p, align 4",
+            "  %uwd_fl = and i32 %uwd32, 3\n  %is_pk = icmp eq i32 %uwd_fl, 1",
+            "  %arm_fs = select i1 %is_pk, i64 %cand_fs, i64 0\n  br label %rf_done",
+            "rf_done:\n  %fn_start = phi i64 [ 0, %rf_entry ], [ %arm_fs, %rf_read ]",
+        ])
+    } else {
+        push_ir_lines(mut out, [
+            "  %uwi_p = getelementptr inbounds i8, ptr %rf, i64 8\n  %uwi32 = load i32, ptr %uwi_p, align 4",
+            "  %uwi_nz = icmp ne i32 %uwi32, 0\n  %uwi_rb = and i32 %uwi32, 1\n  %uwi_ev = icmp eq i32 %uwi_rb, 0",
+            "  %uwi_can = and i1 %uwi_nz, %uwi_ev\n  br i1 %uwi_can, label %rf_x64_uwi, label %rf_done",
+            "rf_x64_uwi:\n  %uwi64 = zext i32 %uwi32 to i64\n  %uwi_va = add i64 %ib0, %uwi64\n  %uwi_ptr = inttoptr i64 %uwi_va to ptr",
+            "  %uwi_b0 = load i8, ptr %uwi_ptr, align 1\n  %uwi_ch = and i8 %uwi_b0, 32\n  %not_ch = icmp eq i8 %uwi_ch, 0",
+            "  %x64_fs = select i1 %not_ch, i64 %cand_fs, i64 0\n  br label %rf_done",
+            "rf_done:\n  %fn_start = phi i64 [ 0, %rf_entry ], [ 0, %rf_read ], [ %x64_fs, %rf_x64_uwi ]",
+        ])
+    }
+}
+
+/// Emit Windows `SymFromAddr` lookup + shared `blood$` demangler (`%sym_try` -> `%sym_after`), populating
+/// `%hit_ptr`, `%hit_len`, and `%hit_disp` when `%saddr >= %fn_start` (or `%fn_start == 0`) and
+/// `0 <= %fpc - %saddr < WIN_SYM_MAX_DISP`.
+priv fn push_win_sym_lookup(mut out: str) {
+    push_ir_lines(mut out, [
+        "  br i1 %sym_ok, label %sym_try, label %sym_after",
+        "sym_try:\n  call void @llvm.memset.p0.i64(ptr align 8 %sym_buf, i8 0, i64 608, i1 false)",
+        "  store i32 $WIN_SYMBOL_INFO_SIZE, ptr %sym_buf, align 8",
+        "  %max_p = getelementptr inbounds i8, ptr %sym_buf, i64 $WIN_SYMBOL_INFO_MAX_NAME_OFF\n  store i32 $WIN_SYMBOL_INFO_MAX_NAME, ptr %max_p, align 8",
+        "  store i64 0, ptr %disp_slot, align 8",
+        "  %s_rc = call i32 %fn_from(ptr %hproc, i64 %qpc, ptr nonnull %disp_slot, ptr nonnull %sym_buf)",
+        "  %s_hit = icmp ne i32 %s_rc, 0\n  br i1 %s_hit, label %sym_chk_bounds, label %sym_after",
+        "sym_chk_bounds:\n  %saddr_p = getelementptr inbounds i8, ptr %sym_buf, i64 $WIN_SYMBOL_INFO_ADDR_OFF\n  %saddr = load i64, ptr %saddr_p, align 8",
+        "  %fs_zero = icmp eq i64 %fn_start, 0\n  %ge_fs = icmp uge i64 %saddr, %fn_start\n  %fs_pass = or i1 %fs_zero, %ge_fs",
+        "  %pc_ge_sa = icmp uge i64 %fpc, %saddr\n  %s_diff = sub i64 %fpc, %saddr\n  %s_near = icmp ult i64 %s_diff, $WIN_SYM_MAX_DISP",
+        "  %sb0 = and i1 %fs_pass, %pc_ge_sa\n  %sb_ok = and i1 %sb0, %s_near",
+        "  br i1 %sb_ok, label %lk_dem, label %sym_after",
+        "lk_dem:\n  %raw_p = getelementptr inbounds i8, ptr %sym_buf, i64 $WIN_SYMBOL_INFO_NAME_OFF",
+    ])
+    push_cstr_len_scan_ir(mut out, "lk_dem", "${WIN_SYMBOL_INFO_MAX_NAME - 1}")
+    push_ir_lines(mut out, [
+        "  %nl_nz = icmp ne i64 %nli, 0\n  br i1 %nl_nz, label %u_pre, label %sym_after",
+        "u_pre:\n  store i64 %s_diff, ptr %hit_disp, align 8",
+    ])
+    push_blood_demangle_ir(mut out, .BloodUnderscore, "sym_after")
+}
+
+/// Windows unhandled-exception crash handler and stack backtrace writer.
+///
+/// Uses `SetUnhandledExceptionFilter` (never `AddVectoredExceptionHandler`, which intercepts
+/// handled SEH/C++ exceptions inside `LLVM-C.dll` and Win32 DLLs), installs a 32 KiB thread stack
+/// guarantee via `SetThreadStackGuarantee`, and writes formatted output without UCRT `FILE*` locks
+/// via `@__blood_rt_write_err` (the formatting and write path itself is allocation-free). In
+/// standalone executable/host builds (`!library` and `mode is .Program | .HostExport`) for
+/// non-stack-overflow faults when no caller in this runtime holds `@__blood_win_dbghelp_busy`,
+/// first checks `GetModuleHandleExA(0, "dbghelp.dll", ...)` and skips `dbghelp` entirely
+/// (releasing the probe ref via `FreeLibrary`) if a host component already loaded `dbghelp.dll`.
+/// Otherwise cold-loads `dbghelp.dll` via `LoadLibraryExA(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`
+/// (balanced by `FreeLibrary`), updates options only when both `SymGetOptions` and `SymSetOptions`
+/// resolve (`SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_IGNORE_NT_SYMPATH |
+/// SYMOPT_NO_PROMPTS | SYMOPT_DISABLE_SYMSRV_AUTODETECT` with `SYMOPT_UNDNAME` cleared, restored
+/// on every exit path), initializes with a non-null empty search path
+/// `SymInitialize(hproc, "", FALSE)`, enumerates modules via `SymRefreshModuleList`, and resolves
+/// frames with `SymFromAddr` guarded by `.pdata` `RtlLookupFunctionEntry` function starts
+/// (restoring `GetLastError`). Library, shared, and `.Resident` builds,
+/// `EXCEPTION_STACK_OVERFLOW`, concurrent callers, host-loaded `dbghelp.dll`, `SymInitialize`
+/// failure, or frames without a matching symbol fall back directly to
+/// `GetModuleHandleExA`/`GetModuleFileNameA` `module+0x<rva>`. Restores terminal state via
+/// `@blood_restore_abnormal_exit_async` and exits 101.
+priv fn push_windows_crash_runtime(mut out: str, link: str, target: LlvmTarget, library: bool, mode: RtMode) {
+    let use_dbghelp = !library && (mode is .Program || mode is .HostExport)
+    push_err_write_helper(mut out, link, target)
+    ensure_rt_decl(mut out, "@llvm.memcpy.p0.p0.i64", DECL_MEMCPY)
+    ensure_rt_decl(mut out, "@llvm.memset.p0.i64", DECL_MEMSET)
+    ensure_rt_decl(mut out, "@GetCurrentProcess", CRASH_DECL_GET_CURRENT_PROCESS)
+    ensure_rt_decl(mut out, "@TerminateProcess", CRASH_DECL_TERMINATE_PROCESS)
+    ensure_rt_decl(mut out, "@RtlCaptureStackBackTrace", CRASH_DECL_RTL_CAPTURE_STACK_BACK_TRACE)
+    ensure_rt_decl(mut out, "@RtlLookupFunctionEntry", CRASH_DECL_RTL_LOOKUP_FUNCTION_ENTRY)
+    ensure_rt_decl(mut out, "@SetUnhandledExceptionFilter", CRASH_DECL_SET_UNHANDLED_EXCEPTION_FILTER)
+    ensure_rt_decl(mut out, "@SetThreadStackGuarantee", CRASH_DECL_SET_THREAD_STACK_GUARANTEE)
+    ensure_rt_decl(mut out, "@GetLastError", CRASH_DECL_GET_LAST_ERROR)
+    ensure_rt_decl(mut out, "@SetLastError", CRASH_DECL_SET_LAST_ERROR)
+    ensure_rt_decl(mut out, "@GetModuleHandleExA", CRASH_DECL_GET_MODULE_HANDLE_EX_A)
+    ensure_rt_decl(mut out, "@GetModuleFileNameA", CRASH_DECL_GET_MODULE_FILE_NAME_A)
+    ensure_rt_decl(mut out, "@getenv", CRASH_DECL_GETENV)
+    ensure_rt_decl(mut out, "@blood_restore_abnormal_exit_async", "declare void @blood_restore_abnormal_exit_async() nounwind")
+    if use_dbghelp {
+        ensure_rt_decl(mut out, "@FreeLibrary", CRASH_DECL_FREE_LIBRARY)
+        ensure_rt_decl(mut out, "@LoadLibraryExA", CRASH_DECL_LOAD_LIBRARY_EX_A)
+        ensure_rt_decl(mut out, "@GetProcAddress", CRASH_DECL_GET_PROC_ADDRESS)
+    }
+    out.push("@__blood_no_backtrace = private global i8 0, align 1\n")
+    out.push("@__blood_in_crash = private global i32 0, align 4\n")
+    if use_dbghelp {
+        out.push("@__blood_win_dbghelp_busy = private global i32 0, align 4\n")
+    }
+    let wcrash_hdr = RtCstr { sym: "@.wcrash_hdr", text: "blood crash: exception 0x" }
+    let wcrash_ovf = RtCstr { sym: "@.wcrash_ovf", text: " (stack overflow)" }
+    let wcrash_pc = RtCstr { sym: "@.wcrash_pc", text: " pc=0x" }
+    // Self-contained newline global so standalone Windows crash-runtime IR needs no prelude.
+    let wcrash_nl = RtCstr { sym: "@.wcrash_nl", text: "\n" }
+    let wcrash_plus_sp = RtCstr { sym: "@.wcrash_plus_sp", text: " + 0x" }
+    let wcrash_plus = RtCstr { sym: "@.wcrash_plus", text: "+0x" }
+    push_cstr_global(mut out, "@.crash_env", "BLOOD_BACKTRACE")
+    if use_dbghelp {
+        push_cstr_global(mut out, "@.wdbg_dll", "dbghelp.dll")
+        push_cstr_global(mut out, "@.wdbg_empty", "")
+        push_cstr_global(mut out, "@.wdbg_getopt", "SymGetOptions")
+        push_cstr_global(mut out, "@.wdbg_setopt", "SymSetOptions")
+        push_cstr_global(mut out, "@.wdbg_init", "SymInitialize")
+        push_cstr_global(mut out, "@.wdbg_refresh", "SymRefreshModuleList")
+        push_cstr_global(mut out, "@.wdbg_clean", "SymCleanup")
+        push_cstr_global(mut out, "@.wdbg_from", "SymFromAddr")
+        push_cstr_global(mut out, wcrash_plus_sp.sym, wcrash_plus_sp.text)
+    }
+    push_cstr_global(mut out, wcrash_hdr.sym, wcrash_hdr.text)
+    push_cstr_global(mut out, wcrash_ovf.sym, wcrash_ovf.text)
+    push_cstr_global(mut out, wcrash_pc.sym, wcrash_pc.text)
+    push_cstr_global(mut out, wcrash_nl.sym, wcrash_nl.text)
+    push_cstr_global(mut out, wcrash_plus.sym, wcrash_plus.text)
+    push_cstr_global(mut out, CRASH_BT.sym, CRASH_BT.text)
+    push_cstr_global(mut out, CRASH_FRM.sym, CRASH_FRM.text)
+    push_cstr_global(mut out, CRASH_HEX.sym, CRASH_HEX.text)
+    push_cstr_global(mut out, CRASH_SP.sym, CRASH_SP.text)
+    push_cstr_global(mut out, CRASH_LP_HEX.sym, CRASH_LP_HEX.text)
+    push_cstr_global(mut out, CRASH_RP_NL.sym, CRASH_RP_NL.text)
+    if !library {
+        out.push("@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @__blood_rt_init, ptr null }]\n")
+    }
+    out.push("\n")
+    let max_pcs: u64 = WIN_CRASH_MAX_FRAMES + 1
+    push_unwind_write_wrapper(mut out, link)
+    push_ir_lines(mut out, [
+        "define private void @__blood_unwind_write_body(i32 %signo, i64 %addr, i64 %pc, i64 %fp, i64 %sp, i64 %leaf) cold noinline #0 {",
+        "entry:\n  %buf = alloca [4096 x i8], align 16\n  %pos = alloca i64, align 8",
+        "  %num_tmp = alloca [24 x i8], align 1\n  %frames = alloca [$WIN_CRASH_MAX_FRAMES x ptr], align 8",
+        "  %pcs = alloca [$max_pcs x i64], align 8\n  %is_ret = alloca [$max_pcs x i8], align 1",
+        "  %ibase_slot = alloca i64, align 8\n  %hmod_slot = alloca ptr, align 8\n  %mpath = alloca [264 x i8], align 1",
+    ])
+    if use_dbghelp {
+        push_ir_lines(mut out, [
+            "  %sym_buf = alloca [608 x i8], align 8\n  %disp_slot = alloca i64, align 8",
+            "  %hit_ptr = alloca ptr, align 8\n  %hit_len = alloca i64, align 8\n  %hit_disp = alloca i64, align 8",
+        ])
+    }
+    push_ir_lines(mut out, [
+        "  %entry_gle = call i32 @GetLastError()\n  store i64 0, ptr %pos, align 8",
+        "  %n16 = call i16 @RtlCaptureStackBackTrace(i32 0, i32 $WIN_CRASH_MAX_FRAMES, ptr nonnull %frames, ptr null)",
+        "  %n_raw = zext i16 %n16 to i64\n  %n_hi = icmp ugt i64 %n_raw, $WIN_CRASH_MAX_FRAMES",
+        "  %ncap_bt = select i1 %n_hi, i64 $WIN_CRASH_MAX_FRAMES, i64 %n_raw",
+        "  %has_epc = icmp uge i64 %pc, 4096\n  br i1 %has_epc, label %seed_epc, label %copy_init",
+        "seed_epc:\n  store i64 %pc, ptr %pcs, align 8\n  store i8 0, ptr %is_ret, align 1\n  br label %copy_init",
+        "copy_init:\n  %base_idx = phi i64 [ 1, %seed_epc ], [ 0, %entry ]\n  br label %copy_loop",
+        "copy_loop:\n  %ci = phi i64 [ 0, %copy_init ], [ %ci1, %copy_next ]",
+        "  %out_ix = phi i64 [ %base_idx, %copy_init ], [ %out_ix1, %copy_next ]",
+        "  %dup_seen = phi i1 [ false, %copy_init ], [ %dup_next, %copy_next ]",
+        "  %cdone = icmp uge i64 %ci, %ncap_bt\n  br i1 %cdone, label %copy_end, label %copy_body",
+        "copy_body:\n  %src_fp = getelementptr inbounds ptr, ptr %frames, i64 %ci\n  %src_ptr = load ptr, ptr %src_fp, align 8",
+        "  %src_pc = ptrtoint ptr %src_ptr to i64\n  %src_ge = icmp uge i64 %src_pc, 4096",
+        "  %is_dup_epc = icmp eq i64 %src_pc, %pc\n  %not_seen = xor i1 %dup_seen, true",
+        "  %dup_0 = and i1 %has_epc, %is_dup_epc\n  %dup_hit = and i1 %dup_0, %not_seen",
+        "  %dup_next = or i1 %dup_seen, %dup_hit\n  %not_dup = xor i1 %dup_hit, true",
+        "  %keep_pc = and i1 %src_ge, %not_dup\n  br i1 %keep_pc, label %copy_store, label %copy_next",
+        "copy_store:\n  %dst_p = getelementptr inbounds i64, ptr %pcs, i64 %out_ix\n  store i64 %src_pc, ptr %dst_p, align 8",
+        "  %dst_r = getelementptr inbounds i8, ptr %is_ret, i64 %out_ix\n  store i8 1, ptr %dst_r, align 1",
+        "  %out_inc = add i64 %out_ix, 1\n  br label %copy_next",
+        "copy_next:\n  %out_ix1 = phi i64 [ %out_ix, %copy_body ], [ %out_inc, %copy_store ]",
+        "  %ci1 = add i64 %ci, 1\n  br label %copy_loop",
+    ])
+    if !use_dbghelp {
+        push_ir_lines(mut out, [
+            "copy_end:\n  %has = icmp ne i64 %out_ix, 0\n  br i1 %has, label %bt_hdr, label %done",
+            "bt_hdr:",
+        ])
+    } else {
+        push_ir_lines(mut out, [
+            "copy_end:\n  %has = icmp ne i64 %out_ix, 0\n  br i1 %has, label %dbg_ovf_chk, label %done",
+            "dbg_ovf_chk:\n  %is_ovf = icmp eq i32 %signo, $WIN_EXCEPTION_STACK_OVERFLOW",
+            "  br i1 %is_ovf, label %bt_hdr, label %dbg_try_lock",
+            "dbg_try_lock:\n  %was_busy = atomicrmw xchg ptr @__blood_win_dbghelp_busy, i32 1 acquire",
+            "  %got_lock = icmp eq i32 %was_busy, 0\n  br i1 %got_lock, label %dbg_load, label %bt_hdr",
+            "dbg_load:\n  %hproc_d = call ptr @GetCurrentProcess()\n  store ptr null, ptr %hmod_slot, align 8",
+            "  %gm_dbg = call i32 @GetModuleHandleExA(i32 $WIN_GMHE_OWNED_REF, ptr nonnull @.wdbg_dll, ptr nonnull %hmod_slot)",
+            "  %hdbg_pre_raw = load ptr, ptr %hmod_slot, align 8\n  %gm_dbg_ok = icmp ne i32 %gm_dbg, 0",
+            "  %hdbg_pre = select i1 %gm_dbg_ok, ptr %hdbg_pre_raw, ptr null\n  %already_loaded = icmp ne ptr %hdbg_pre, null",
+            "  br i1 %already_loaded, label %bt_hdr, label %dbg_load_sys32",
+            "dbg_load_sys32:\n  %hdbg = call ptr @LoadLibraryExA(ptr nonnull @.wdbg_dll, ptr null, i32 $WIN_LOAD_LIBRARY_SEARCH_SYSTEM32)",
+            "  %has_dbg = icmp ne ptr %hdbg, null\n  br i1 %has_dbg, label %dbg_procs, label %bt_hdr",
+            "dbg_procs:\n  %p_getopt = call ptr @GetProcAddress(ptr %hdbg, ptr nonnull @.wdbg_getopt)",
+            "  %p_setopt = call ptr @GetProcAddress(ptr %hdbg, ptr nonnull @.wdbg_setopt)",
+            "  %p_init = call ptr @GetProcAddress(ptr %hdbg, ptr nonnull @.wdbg_init)",
+            "  %p_refresh = call ptr @GetProcAddress(ptr %hdbg, ptr nonnull @.wdbg_refresh)",
+            "  %p_clean = call ptr @GetProcAddress(ptr %hdbg, ptr nonnull @.wdbg_clean)",
+            "  %p_from = call ptr @GetProcAddress(ptr %hdbg, ptr nonnull @.wdbg_from)",
+            "  %ok_i = icmp ne ptr %p_init, null\n  %ok_r = icmp ne ptr %p_refresh, null",
+            "  %ok_c = icmp ne ptr %p_clean, null\n  %ok_f = icmp ne ptr %p_from, null",
+            "  %ok_0 = and i1 %ok_i, %ok_r\n  %ok_1 = and i1 %ok_0, %ok_c\n  %ok_procs = and i1 %ok_1, %ok_f",
+            "  br i1 %ok_procs, label %dbg_opt_chk, label %bt_hdr",
+            "dbg_opt_chk:\n  %has_go = icmp ne ptr %p_getopt, null\n  %has_so = icmp ne ptr %p_setopt, null",
+            "  %can_opt = and i1 %has_go, %has_so\n  br i1 %can_opt, label %dbg_apply_so, label %dbg_do_init",
+            "dbg_apply_so:\n  %cur_opt = call i32 %p_getopt()",
+            "  %opt_or = or i32 %cur_opt, $WIN_SYMOPT_OR_MASK\n  %opt_clean = and i32 %opt_or, $WIN_SYMOPT_CLEAR_UNDNAME",
+            "  %new_opt = call i32 %p_setopt(i32 %opt_clean)\n  br label %dbg_do_init",
+            "dbg_do_init:\n  %did_so = phi i1 [ false, %dbg_opt_chk ], [ true, %dbg_apply_so ]",
+            "  %saved_so = phi i32 [ 0, %dbg_opt_chk ], [ %cur_opt, %dbg_apply_so ]",
+            "  %init_rc = call i32 %p_init(ptr %hproc_d, ptr nonnull @.wdbg_empty, i32 0)",
+            "  %init_ok = icmp ne i32 %init_rc, 0\n  br i1 %init_ok, label %dbg_refresh, label %bt_hdr",
+            "dbg_refresh:\n  %ref_rc = call i32 %p_refresh(ptr %hproc_d)\n  %ref_ok = icmp ne i32 %ref_rc, 0\n  br label %bt_hdr",
+            "bt_hdr:\n  %dbg_locked = phi i1 [ false, %dbg_ovf_chk ], [ false, %dbg_try_lock ], [ true, %dbg_load ], [ true, %dbg_load_sys32 ], [ true, %dbg_procs ], [ true, %dbg_do_init ], [ true, %dbg_refresh ]",
+            "  %dbg_mod = phi ptr [ null, %dbg_ovf_chk ], [ null, %dbg_try_lock ], [ %hdbg_pre, %dbg_load ], [ null, %dbg_load_sys32 ], [ %hdbg, %dbg_procs ], [ %hdbg, %dbg_do_init ], [ %hdbg, %dbg_refresh ]",
+            "  %hproc = phi ptr [ null, %dbg_ovf_chk ], [ null, %dbg_try_lock ], [ %hproc_d, %dbg_load ], [ %hproc_d, %dbg_load_sys32 ], [ %hproc_d, %dbg_procs ], [ %hproc_d, %dbg_do_init ], [ %hproc_d, %dbg_refresh ]",
+            "  %sym_ok = phi i1 [ false, %dbg_ovf_chk ], [ false, %dbg_try_lock ], [ false, %dbg_load ], [ false, %dbg_load_sys32 ], [ false, %dbg_procs ], [ false, %dbg_do_init ], [ %ref_ok, %dbg_refresh ]",
+            "  %sym_own = phi i1 [ false, %dbg_ovf_chk ], [ false, %dbg_try_lock ], [ false, %dbg_load ], [ false, %dbg_load_sys32 ], [ false, %dbg_procs ], [ false, %dbg_do_init ], [ true, %dbg_refresh ]",
+            "  %fn_from = phi ptr [ null, %dbg_ovf_chk ], [ null, %dbg_try_lock ], [ null, %dbg_load ], [ null, %dbg_load_sys32 ], [ null, %dbg_procs ], [ null, %dbg_do_init ], [ %p_from, %dbg_refresh ]",
+            "  %fn_clean = phi ptr [ null, %dbg_ovf_chk ], [ null, %dbg_try_lock ], [ null, %dbg_load ], [ null, %dbg_load_sys32 ], [ null, %dbg_procs ], [ null, %dbg_do_init ], [ %p_clean, %dbg_refresh ]",
+            "  %fn_setopt = phi ptr [ null, %dbg_ovf_chk ], [ null, %dbg_try_lock ], [ null, %dbg_load ], [ null, %dbg_load_sys32 ], [ null, %dbg_procs ], [ %p_setopt, %dbg_do_init ], [ %p_setopt, %dbg_refresh ]",
+            "  %opt_restore = phi i1 [ false, %dbg_ovf_chk ], [ false, %dbg_try_lock ], [ false, %dbg_load ], [ false, %dbg_load_sys32 ], [ false, %dbg_procs ], [ %did_so, %dbg_do_init ], [ %did_so, %dbg_refresh ]",
+            "  %opt_prev = phi i32 [ 0, %dbg_ovf_chk ], [ 0, %dbg_try_lock ], [ 0, %dbg_load ], [ 0, %dbg_load_sys32 ], [ 0, %dbg_procs ], [ %saved_so, %dbg_do_init ], [ %saved_so, %dbg_refresh ]",
+        ])
+    }
+    push_buf_copy_cstr(mut out, "bt", CRASH_BT)
+    push_ir_lines(mut out, [
+        "  br label %pr_loop\npr_loop:",
+        "  %pi = phi i64 [ 0, %bt_hdr ], [ %pi1, %pr_next ]\n  %pdone = icmp uge i64 %pi, %out_ix",
+        "  br i1 %pdone, label %pr_end, label %pr_chk\npr_chk:\n  %curp = load i64, ptr %pos, align 8",
+        "  %high = icmp uge i64 %curp, 3584\n  br i1 %high, label %pr_fl, label %pr_body\npr_fl:",
+        "  call void @__blood_rt_write_err(ptr nonnull %buf, i64 %curp)\n  store i64 0, ptr %pos, align 8\n  br label %pr_body\npr_body:",
+    ])
+    push_buf_copy_cstr(mut out, "fr", CRASH_FRM)
+    push_buf_dec(mut out, "fi", "%pi")
+    push_ir_lines(mut out, [
+        "  %fpp = getelementptr inbounds i64, ptr %pcs, i64 %pi\n  %fpc = load i64, ptr %fpp, align 8",
+        "  %frp = getelementptr inbounds i8, ptr %is_ret, i64 %pi\n  %fret = load i8, ptr %frp, align 1",
+        "  %is_r = icmp ne i8 %fret, 0\n  %gt1 = icmp ugt i64 %fpc, 1\n  %do_sub = and i1 %is_r, %gt1",
+        "  %fpc_m1 = sub i64 %fpc, 1\n  %qpc = select i1 %do_sub, i64 %fpc_m1, i64 %fpc",
+        "  store i64 0, ptr %ibase_slot, align 8",
+        "  %rf = call ptr @RtlLookupFunctionEntry(i64 %qpc, ptr nonnull %ibase_slot, ptr null)",
+        "  %ib0 = load i64, ptr %ibase_slot, align 8",
+    ])
+    if !use_dbghelp {
+        push_ir_lines(mut out, [
+            "  br label %pr_mod_try\npr_mod_try:",
+        ])
+    } else {
+        out.push("  store i64 0, ptr %hit_len, align 8\n")
+        push_win_pdata_fn_start(mut out, target)
+        push_win_sym_lookup(mut out)
+        push_ir_lines(mut out, [
+            "  %hlen = load i64, ptr %hit_len, align 8\n  %has_nm = icmp ne i64 %hlen, 0",
+            "  br i1 %has_nm, label %pr_named, label %pr_mod_try\npr_named:",
+        ])
+        push_buf_copy_cstr(mut out, "nsp", CRASH_SP)
+        out.push("  %hptr = load ptr, ptr %hit_ptr, align 8\n")
+        push_buf_copy(mut out, BufCopySpec { id: "nnm", src: "%hptr", len: "%hlen" })
+        push_buf_copy_cstr(mut out, "npl", wcrash_plus_sp)
+        out.push("  %hdisp = load i64, ptr %hit_disp, align 8\n")
+        push_buf_hex(mut out, "ndp", "%hdisp")
+        push_buf_copy_cstr(mut out, "nlp", CRASH_LP_HEX)
+        push_buf_hex(mut out, "nfpc", "%fpc")
+        push_buf_copy_cstr(mut out, "nrp", CRASH_RP_NL)
+        push_ir_lines(mut out, [
+            "  br label %pr_next\npr_mod_try:",
+        ])
+    }
+    push_ir_lines(mut out, [
+        "  store ptr null, ptr %hmod_slot, align 8\n  %qpc_ptr = inttoptr i64 %qpc to ptr",
+        "  %gm_rc = call i32 @GetModuleHandleExA(i32 $WIN_GMHE_FROM_ADDR_UNCHANGED, ptr %qpc_ptr, ptr nonnull %hmod_slot)",
+        "  %gm_ok = icmp ne i32 %gm_rc, 0\n  %hm_ld = load ptr, ptr %hmod_slot, align 8\n  %hm_i0 = ptrtoint ptr %hm_ld to i64",
+        "  %gm_base = select i1 %gm_ok, i64 %hm_i0, i64 0\n  %gm_nz = icmp ne i64 %gm_base, 0",
+        "  %mod_base = select i1 %gm_nz, i64 %gm_base, i64 %ib0",
+        "  %mb_nz = icmp ne i64 %mod_base, 0\n  %pc_ge_mb = icmp uge i64 %fpc, %mod_base\n  %mb_ok = and i1 %mb_nz, %pc_ge_mb",
+        "  br i1 %mb_ok, label %pr_mod_fmt, label %pr_raw\npr_mod_fmt:",
+        "  %rva = sub i64 %fpc, %mod_base\n  %hm_ptr = inttoptr i64 %mod_base to ptr",
+        "  %mlen32 = call i32 @GetModuleFileNameA(ptr %hm_ptr, ptr nonnull %mpath, i32 260)",
+        "  %ml_pos = icmp ugt i32 %mlen32, 0\n  %ml_fit = icmp ult i32 %mlen32, 260\n  %ml_ok = and i1 %ml_pos, %ml_fit",
+        "  br i1 %ml_ok, label %mod_scan_init, label %pr_mod_hexbase",
+        "mod_scan_init:\n  %mlen64 = zext i32 %mlen32 to i64\n  br label %mod_scan",
+        "mod_scan:\n  %msi = phi i64 [ 0, %mod_scan_init ], [ %msi1, %mod_scan_body ]",
+        "  %mb_st = phi i64 [ 0, %mod_scan_init ], [ %mb_st1, %mod_scan_body ]",
+        "  %ms_done = icmp uge i64 %msi, %mlen64\n  br i1 %ms_done, label %mod_scan_end, label %mod_scan_body",
+        "mod_scan_body:\n  %msp = getelementptr inbounds i8, ptr %mpath, i64 %msi\n  %msch = load i8, ptr %msp, align 1",
+        "  %is_bs = icmp eq i8 %msch, 92\n  %is_fs = icmp eq i8 %msch, 47\n  %is_sep = or i1 %is_bs, %is_fs",
+        "  %msi1 = add i64 %msi, 1\n  %mb_st1 = select i1 %is_sep, i64 %msi1, i64 %mb_st\n  br label %mod_scan",
+        "mod_scan_end:\n  %mbase_raw_len = sub i64 %mlen64, %mb_st\n  %mbase_has = icmp ne i64 %mbase_raw_len, 0",
+        "  br i1 %mbase_has, label %pr_mod_name, label %pr_mod_hexbase\npr_mod_name:",
+        "  %mbase_big = icmp ugt i64 %mbase_raw_len, 128\n  %mbase_len = select i1 %mbase_big, i64 128, i64 %mbase_raw_len",
+        "  %mbase_ptr = getelementptr inbounds i8, ptr %mpath, i64 %mb_st",
+    ])
+    push_buf_copy_cstr(mut out, "msp", CRASH_SP)
+    push_buf_copy(mut out, BufCopySpec { id: "mnm", src: "%mbase_ptr", len: "%mbase_len" })
+    push_buf_copy_cstr(mut out, "mpl", wcrash_plus)
+    push_buf_hex(mut out, "mrv", "%rva")
+    push_buf_copy_cstr(mut out, "mlp", CRASH_LP_HEX)
+    push_buf_hex(mut out, "mfpc", "%fpc")
+    push_buf_copy_cstr(mut out, "mrp", CRASH_RP_NL)
+    out.push("  br label %pr_next\npr_mod_hexbase:\n")
+    push_buf_copy_cstr(mut out, "bhx", CRASH_HEX)
+    push_buf_hex(mut out, "bmb", "%mod_base")
+    push_buf_copy_cstr(mut out, "bpl", wcrash_plus)
+    push_buf_hex(mut out, "brv", "%rva")
+    push_buf_copy_cstr(mut out, "blp", CRASH_LP_HEX)
+    push_buf_hex(mut out, "bfpc", "%fpc")
+    push_buf_copy_cstr(mut out, "brp", CRASH_RP_NL)
+    out.push("  br label %pr_next\npr_raw:\n")
+    push_buf_copy_cstr(mut out, "hx", CRASH_HEX)
+    push_buf_hex(mut out, "fpc", "%fpc")
+    push_buf_copy_cstr(mut out, "fnl", wcrash_nl)
+    push_ir_lines(mut out, [
+        "  br label %pr_next\npr_next:\n  %pi1 = add i64 %pi, 1\n  br label %pr_loop\npr_end:",
+        "  %endp = load i64, ptr %pos, align 8\n  call void @__blood_rt_write_err(ptr nonnull %buf, i64 %endp)",
+    ])
+    if !use_dbghelp {
+        out.push("  br label %done\n")
+    } else {
+        push_ir_lines(mut out, [
+            "  %has_cl = icmp ne ptr %fn_clean, null\n  %do_cl = and i1 %sym_own, %has_cl",
+            "  br i1 %do_cl, label %dbg_cleanup, label %dbg_opt_rest_chk",
+            "dbg_cleanup:\n  %cl_rc = call i32 %fn_clean(ptr %hproc)\n  br label %dbg_opt_rest_chk",
+            "dbg_opt_rest_chk:\n  %has_rso = icmp ne ptr %fn_setopt, null\n  %do_rso = and i1 %opt_restore, %has_rso",
+            "  br i1 %do_rso, label %dbg_opt_restore, label %dbg_free_chk",
+            "dbg_opt_restore:\n  %rso_rc = call i32 %fn_setopt(i32 %opt_prev)\n  br label %dbg_free_chk",
+            "dbg_free_chk:\n  %has_mod = icmp ne ptr %dbg_mod, null\n  br i1 %has_mod, label %dbg_free_mod, label %dbg_unlock_chk",
+            "dbg_free_mod:\n  %fl_rc = call i32 @FreeLibrary(ptr %dbg_mod)\n  br label %dbg_unlock_chk",
+            "dbg_unlock_chk:\n  br i1 %dbg_locked, label %dbg_unlock, label %done",
+            "dbg_unlock:\n  store atomic i32 0, ptr @__blood_win_dbghelp_busy release, align 4\n  br label %done",
+        ])
+    }
+    out.push("done:\n  call void @SetLastError(i32 %entry_gle)\n  ret void\n}\n\n")
+    // Top-level unhandled exception filter: prints exception code + faulting PC + backtrace, then terminates.
+    push_ir_lines(mut out, [
+        "define ${link}i32 @__blood_win_unhandled_exception(ptr %ex_ptrs) cold noinline #0 {",
+        "entry:\n  %buf = alloca [256 x i8], align 16\n  %pos = alloca i64, align 8",
+        "  %prev = atomicrmw xchg ptr @__blood_in_crash, i32 1 seq_cst\n  %re = icmp ne i32 %prev, 0",
+        "  br i1 %re, label %bail, label %read_ptrs\nbail:",
+        "  %hp0 = call ptr @GetCurrentProcess()\n  %tp0 = call i32 @TerminateProcess(ptr %hp0, i32 101)\n  ret i32 1",
+        "read_ptrs:\n  %has_p = icmp ne ptr %ex_ptrs, null\n  br i1 %has_p, label %load_rec, label %have_info",
+        "load_rec:\n  %rec = load ptr, ptr %ex_ptrs, align 8\n  %has_r = icmp ne ptr %rec, null\n  br i1 %has_r, label %load_fields, label %have_info",
+        "load_fields:\n  %code_v = load i32, ptr %rec, align 4",
+        "  %pc_p = getelementptr inbounds i8, ptr %rec, i64 16\n  %pc_v = load i64, ptr %pc_p, align 8\n  br label %have_info",
+        "have_info:\n  %code = phi i32 [ 0, %read_ptrs ], [ 0, %load_rec ], [ %code_v, %load_fields ]",
+        "  %pc = phi i64 [ 0, %read_ptrs ], [ 0, %load_rec ], [ %pc_v, %load_fields ]",
+        "  store i64 0, ptr %pos, align 8",
+    ])
+    push_buf_copy_cstr(mut out, "wh", wcrash_hdr)
+    out.push("  %code64 = zext i32 %code to i64\n")
+    push_buf_hex(mut out, "wc", "%code64")
+    out.push("  %is_ovf = icmp eq i32 %code, $WIN_EXCEPTION_STACK_OVERFLOW\n  br i1 %is_ovf, label %say_ovf, label %after_ovf\nsay_ovf:\n")
+    push_buf_copy_cstr(mut out, "wovf", wcrash_ovf)
+    out.push("  br label %after_ovf\nafter_ovf:\n")
+    push_buf_copy_cstr(mut out, "wpc", wcrash_pc)
+    push_buf_hex(mut out, "wpv", "%pc")
+    push_buf_copy_cstr(mut out, "wnl", wcrash_nl)
+    push_ir_lines(mut out, [
+        "  %hlen = load i64, ptr %pos, align 8\n  call void @__blood_rt_write_err(ptr nonnull %buf, i64 %hlen)",
+        "  call void @__blood_unwind_write(i32 %code, i64 0, i64 %pc, i64 0, i64 0, i64 0)",
+        "  ${RESTORE_ABNORMAL_ASYNC_IR}  %hp = call ptr @GetCurrentProcess()\n  %tp = call i32 @TerminateProcess(ptr %hp, i32 101)\n  ret i32 1\n}\n",
+        "define ${link}void @__blood_crash_handler(i32 %signo, ptr %info, ptr %uc) cold noinline #0 {\nentry:\n  ret void\n}\n",
+    ])
+    // Worker thread and process startup init: 32 KiB stack guarantee + unhandled exception filter (executables only).
+    out.push("define ${link}void @__blood_rt_thread_init() cold noinline #0 {\nentry:\n")
+    if library {
+        out.push("  ret void\n}\n\n")
+    } else {
+        out.push("  %sg = alloca i32, align 4\n  store i32 $WIN_STACK_GUARANTEE_BYTES, ptr %sg, align 4\n  %rc = call i32 @SetThreadStackGuarantee(ptr nonnull %sg)\n  ret void\n}\n\n")
+    }
+    out.push("define ${link}void @__blood_rt_init() cold noinline #0 {\nentry:\n")
+    if library {
+        out.push("  ret void\n}\n\n")
+    } else {
+        push_backtrace_env_optout(mut out)
+        push_ir_lines(mut out, [
+            "  call void @__blood_rt_thread_init()",
+            "  %prev_f = call ptr @SetUnhandledExceptionFilter(ptr @__blood_win_unhandled_exception)",
+            "  br label %done\ndone:\n  ret void\n}\n",
+        ])
+    }
+}
+
+/// Emit the crash unwinder runtime into `rt.ll`: Windows SEH/`dbghelp.dll`/RVA unwinder,
+/// WebAssembly stubs, or POSIX `sigaltstack`/`sigaction`/FP unwinder.
+pub fn push_crash_unwind_runtime(mut out: str, link: str, target: LlvmTarget, library: bool, mode: RtMode, image: CrashImage) {
+    if target_is_windows(target) {
+        push_windows_crash_runtime(mut out, link, target, library, mode)
+        return
+    }
+    if target_is_wasm(target) {
+        push_wasm_crash_stubs(mut out, link)
+        return
+    }
+    let layout = crash_target_layout(target)
+    assert_valid_posix_crash_layout(layout)
+    let globals_mode: CrashGlobalsMode = if library { CrashGlobalsMode.Library } else if image is .Resident { CrashGlobalsMode.Resident } else { CrashGlobalsMode.Eager }
+    push_crash_globals(mut out, target, globals_mode, rt_tls_model(mode, target))
+    push_unwind_writer(mut out, link, target, layout, target_errno_fn(target), image)
+    push_crash_handler(mut out, link, layout)
+    push_crash_altstack_dtor(mut out, layout, library)
+    push_crash_thread_init(mut out, link, target, layout, library)
+    if !library { push_reserve_stdio_fds(mut out, target_errno_fn(target)) }
+    push_crash_init(mut out, link, target, layout, library)
+}
+
+/// The fields of an `@export` entry's frame, a `[N x i64]` the wrapper allocates: what a trap that
+/// `_longjmp`s past it must put back. In order: the enclosing frame, the host's jump buffer at
+/// entry, the arena drop list, the arena watermark, the arena block this entry opened (`null` borrows
+/// the outer arena and rewinds its watermark on unwind, `EXPORT_FRAME_ARENA_OWNED` (`1`) frees/resets
+/// the block this entry opened, and `EXPORT_FRAME_ARENA_SKIP` (`2`) marks a `FrameOnly` entry whose
+/// unwind leaves any outer arena's `base` and `wm` untouched),
+/// the deferred-drop stack's length (slot 5), the step budget (slot 6), saved
+/// [[std.rt.TLS_STEPS_RESERVE]] (slot 7), the heap deadline (slot 8), saved
+/// [[std.rt.TLS_CONTRACT_STEPS]] (slot 9), the buffer-copy deadline (slot 10), and packed
+/// `(@__blood_active_scope | @__blood_draining)` (slot 11; each scope node is an 8-byte-aligned
+/// `[3 x i64]`, so bit 0 holds the draining flag). `@__blood_heap_allocs` and
+/// `@__blood_buffer_copies` are left out so both stay strictly monotonic across unwind; steps
+/// restore monotonically via `umin(uadd_sat(eff_sl, held), saved_sl)`.
+/// A host and a dylib must agree on both layout and slot semantics: changing either bumps
+/// `blood.hot_state_abi` (`compiler/bir/layout_hash.blood`), which rejects mismatched ABI-checked
+/// state when a state type is present (`qv2_state_abi` returns `.None` otherwise), and
+/// `rt_input_key`, which invalidates compiler cache entries; other host/dylib pairs must share a
+/// matching compiler generation so they do not misread the frame or skip `RtTls` words 44 and 45.
+pub const EXPORT_FRAME_WORDS: u64 = 12
+
+/// Word-4 (`owned_arena`) sentinels for an `@export` frame (`null` borrows the outer arena and
+/// rewinds its watermark on unwind; `EXPORT_FRAME_ARENA_OWNED` frees/resets the arena block this
+/// entry opened; `EXPORT_FRAME_ARENA_SKIP` marks a `FrameOnly` entry that skips arena unwind so
+/// an outer arena's `base` and `wm` stay untouched).
+pub const EXPORT_FRAME_ARENA_OWNED: u64 = 1
+pub const EXPORT_FRAME_ARENA_SKIP: u64 = 2
+
+/// LLVM pointer-constant spelling for a word-4 `@export` arena sentinel (`i32` on 4-byte
+/// pointers, `i64` on 8-byte pointers).
+pub fn export_frame_sentinel_ir(pal: u64, sentinel: u64) -> str {
+    let it: str = if pal == 4u64 { "i32" } else { "i64" }
+    "inttoptr ($it $sentinel to ptr)"
+}
+
+/// One `@__blood_export_frame` thread-local stack of `@export` entries, pushed by
+/// `@__blood_export_enter` and popped by `@__blood_export_leave` on a normal return. A trap in
+/// library code `_longjmp`s to the host's jump buffer straight past every frame it entered, so
+/// `@__blood_export_unwind` pops each frame entered under that same buffer, innermost first:
+/// it unwinds only the scopes opened inside that frame (stopping at its saved outer scope),
+/// cuts the deferred-drop stack back, restores the budgets, the drop list and the draining
+/// flag, and frees the arena block the frame opened (`EXPORT_FRAME_ARENA_OWNED` (`1`)), rewinds
+/// the watermark into the one it borrowed (`null`), or skips `FrameOnly` arena unwind entirely
+/// (`EXPORT_FRAME_ARENA_SKIP` (`2`), leaving any outer arena's `base` and `wm` untouched). A host
+/// whose next call reuses this thread then starts from the state it had before
+/// the trapped call, not from a dead frame's. A program has no host jump buffer (its traps
+/// `_exit`), so its enter and leave are no-ops and it has no stack.
+///
+/// Two more thread-local words bound the same unwind's mutex repair, and they live in `std.rt.RtTls`
+/// rather than this frame on purpose: the frame is the layout a host and a reloaded `--dylib`
+/// share, so keeping the held-critical-section list out of it leaves `blood.hot_state_abi` and
+/// `EXPORT_FRAME_WORDS` where they are. Word 8 counts the frames this thread is inside (raised
+/// here, lowered by `@__blood_export_leave`, lowered once per popped frame by
+/// `@__blood_mutex_unwind`), word 7 heads the mutex sections whose `T` is moved out (see
+/// `write_mutex_unwind`), word 33 ([[std.hot.TLS_HELD_HOT_LEASE]]) heads the scoped hot-box
+/// borrows held `BUSY` (see `write_hot_unwind`), and word 34 ([[std.hot.TLS_HOT_LEASE_UNWIND_ABI]])
+/// is stamped with [[std.hot.HOT_LEASE_UNWIND_ABI]] by `@__blood_export_enter` before raising word
+/// 8 so `std.hot` rejects a mismatched host runtime before publishing a lease. Words 44
+/// ([[std.rt.TLS_STEPS_RESERVE]]) and 45 ([[std.rt.TLS_CONTRACT_STEPS]]) hold nested `@budget`
+/// reserve steps and the bitwise-inverted pre-contract step count, saved in frame slots 7 and 9.
+@derive(Copy)
+pub enum ExportFrameMode {
+    /// A program: it owns every thread it runs on and traps to `_exit(101)`, so no frame is kept and
+    /// `enter` / `leave` are no-ops.
+    Program,
+    /// A host-export build: frames unwind to the host's own jump buffer, and the block a foreign
+    /// thread opened goes back to it.
+    Host,
+    /// A `--cdylib`: every entry is guarded by its wrapper's own boundary, and the arena a foreign
+    /// thread opened stays with that thread until it exits.
+    Embedded,
+}

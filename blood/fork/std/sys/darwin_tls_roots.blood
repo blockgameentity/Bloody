@@ -1,0 +1,337 @@
+// macOS Keychain TLS roots for `std.sys.TlsRoots.Live`: User/Admin/System trust settings, fail closed.
+namespace std;
+
+@overflow(trap)
+priv fn darwin_tls_bytes_ptr(s: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
+
+priv const DARWIN_TLS_WHAT: str = "macos keychain";
+priv const DARWIN_MAX_ROOT_CERTS: u64 = 4096u64;
+priv const DARWIN_MAX_CERT_DER_BYTES: u64 = 1_048_576u64;
+priv const DARWIN_MAX_TRUST_ENTRIES: u64 = 256u64;
+
+@derive(std.Eq, std.Show, Copy)
+priv enum DarwinResult { Invalid, Root, Deny, Unspec }
+@derive(std.Eq, std.Show, Copy)
+priv enum DarwinScope { Any, SslServer, Other }
+@derive(std.Eq, std.Show, Copy)
+priv enum DarwinVerdict { None, Trust, Deny }
+@derive(std.Eq, std.Show, Copy)
+priv struct DarwinEntry { scope: DarwinScope, result: DarwinResult, scoped: bool }
+
+@derive(Copy)
+@repr(C)
+priv struct DarwinCopyChunk { bytes: [u8; 4096] }
+@derive(Copy)
+@repr(transparent)
+priv struct DarwinTlsPtr { priv addr: u64 }
+@derive(Copy)
+priv struct DarwinApi {
+    copy_certs: u64, copy_settings: u64, cert_data: u64, policy_props: u64, release: u64, type_id: u64, equal: u64,
+    arr_count: u64, arr_at: u64, data_len: u64, data_ptr: u64, dict_get: u64, dict_count: u64, num_get: u64, bool_get: u64, str_create: u64,
+    t_arr: u64, t_dict: u64, t_data: u64, t_num: u64, t_bool: u64, t_str: u64, t_cert: u64, t_policy: u64,
+    oid_key: u64, ssl_oid: u64, client_key: u64,
+}
+
+// Every call runs inside `darwin_system_trust_roots` under `ROOT_DARWIN_TLS_LOCK`.
+@target(os: "macos")
+priv shareable extern service DarwinTlsSys {
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    fn memcpy_chunk(mut dst: DarwinCopyChunk, src: Option<DarwinTlsPtr>, n: std.ffi.CSize) -> Option<DarwinTlsPtr> = "memcpy";
+    @indirect fn status_u32_out(fp: u64, a: u32, mut out: u64) -> i32;
+    @indirect fn status_h_u32_out(fp: u64, h: u64, a: u32, mut out: u64) -> i32;
+    @indirect fn h0(fp: u64) -> u64;
+    @indirect fn h1(fp: u64, a: u64) -> u64;
+    @indirect fn h2(fp: u64, a: u64, b: u64) -> u64;
+    @indirect fn b1(fp: u64, a: u64) -> u8;
+    @indirect fn b2(fp: u64, a: u64, b: u64) -> u8;
+    @indirect fn number_i32(fp: u64, num: u64, ty: i64, mut out: i32) -> u8;
+    @indirect fn cf_string(fp: u64, allocator: u64, bytes: u64, len: i64, encoding: u32, external: u8) -> u64;
+    @indirect fn v1(fp: u64, a: u64);
+}
+
+// `TrustAsRoot` (2) never grants: it may pin a non-CA end-entity certificate.
+priv fn darwin_result(raw: i32) -> DarwinResult {
+    match raw { 1i32 => DarwinResult.Root, 3i32 => DarwinResult.Deny, 2i32 | 4i32 => DarwinResult.Unspec, _ => DarwinResult.Invalid }
+}
+
+// `client`: -1 malformed, 0 absent or false, 1 true. `name`: -1 malformed, 0 absent, 1 "sslServer", 2 any other.
+priv fn darwin_scope(base: DarwinScope, client: i8, name: i8) -> Option<DarwinScope> {
+    if client < 0i8 || name < 0i8 { return Option.None }
+    if base is DarwinScope.Other || client > 0i8 || name > 1i8 { return Option.Some(DarwinScope.Other) }
+    Option.Some(if name == 1i8 { DarwinScope.SslServer } else { base })
+}
+
+// Like trustd, only the first TLS-server entry may grant; every entry is scanned so Invalid/Deny always win.
+priv fn darwin_classify(entries: [DarwinEntry]) -> DarwinVerdict {
+    if entries.len == 0u64 { return DarwinVerdict.Trust }
+    let deny: bool = false
+    let trust: bool = false
+    let grant_blocked: bool = false
+    for e in entries {
+        if e.scope is DarwinScope.Other { continue }
+        if e.result is DarwinResult.Invalid || e.result is DarwinResult.Deny { deny = true }
+        if !grant_blocked {
+            trust = e.result is DarwinResult.Root && !e.scoped
+            grant_blocked = true
+        }
+    }
+    if deny { DarwinVerdict.Deny } else if trust { DarwinVerdict.Trust } else { DarwinVerdict.None }
+}
+
+priv fn darwin_decide(user: DarwinVerdict, admin: DarwinVerdict, system: DarwinVerdict) -> bool {
+    if admin is DarwinVerdict.Deny || user is DarwinVerdict.Deny { return false }
+    admin is DarwinVerdict.Trust || user is DarwinVerdict.Trust || system is DarwinVerdict.Trust
+}
+
+// An explicit Deny (or a malformed setting, which reads as Deny) in the domain that decided is OS
+// distrust: `pkg/tls` must refuse that certificate as a leaf or intermediate too, not just skip it as a root.
+// System is consulted only when Admin and User are both undecided, so its Deny counts only then.
+priv fn darwin_denied(user: DarwinVerdict, admin: DarwinVerdict, system: DarwinVerdict) -> bool {
+    admin is DarwinVerdict.Deny || user is DarwinVerdict.Deny || system is DarwinVerdict.Deny
+}
+
+priv fn darwin_der_seen(ders: [Vec<u8>], der: [u8]) -> bool {
+    for i in 0u64..ders.len { if std.bytes.eq(ders[i].view_of(), der) { return true } }
+    false
+}
+
+priv fn darwin_sort_ders(mut ders: Vec<Vec<u8>>) {
+    ders.sort_by(|a: Vec<u8>, b: Vec<u8>| -> Ordering { std.bytes.cmp(a.view_of(), b.view_of()) })
+}
+
+priv fn darwin_tls_rel(api: DarwinApi, cf: u64) {
+    if !(std.os.target() is .MacOs) { return }
+    if cf != 0u64 { provide { DarwinTlsSys } { DarwinTlsSys.v1(api.release, cf) } }
+}
+
+priv fn darwin_tls_is(api: DarwinApi, cf: u64, ty: u64) -> bool {
+    if !(std.os.target() is .MacOs) { return false }
+    if cf == 0u64 { return false }
+    let got: u64 = provide { DarwinTlsSys } { DarwinTlsSys.h1(api.type_id, cf) }
+    got == ty
+}
+
+priv fn darwin_tls_get(api: DarwinApi, dict: u64, key: u64) -> u64 {
+    if !(std.os.target() is .MacOs) { return 0u64 }
+    provide { DarwinTlsSys } { DarwinTlsSys.h2(api.dict_get, dict, key) }
+}
+
+// Frameworks load by pinned path with RTLD_LAZY|RTLD_LOCAL (5) and are never dlclose'd (process-wide CF state).
+priv fn darwin_tls_api(mut chunk: DarwinCopyChunk) -> Option<DarwinApi> {
+    if !(std.os.target() is .MacOs) { return Option.None }
+    let sec: u64 = provide { DarwinTlsSys } { DarwinTlsSys.dlopen(std.ffi.cstr_static("/System/Library/Frameworks/Security.framework/Security"), 5i32) }
+    let cf: u64 = provide { DarwinTlsSys } { DarwinTlsSys.dlopen(std.ffi.cstr_static("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"), 5i32) }
+    if sec == 0u64 || cf == 0u64 { return Option.None }
+    let names: [std.ffi.CStr; 27] = [
+        std.ffi.cstr_static("SecTrustSettingsCopyCertificates"), std.ffi.cstr_static("SecTrustSettingsCopyTrustSettings"), std.ffi.cstr_static("SecCertificateCopyData"),
+        std.ffi.cstr_static("SecPolicyCopyProperties"), std.ffi.cstr_static("CFRelease"), std.ffi.cstr_static("CFGetTypeID"), std.ffi.cstr_static("CFEqual"),
+        std.ffi.cstr_static("CFArrayGetCount"), std.ffi.cstr_static("CFArrayGetValueAtIndex"), std.ffi.cstr_static("CFDataGetLength"), std.ffi.cstr_static("CFDataGetBytePtr"),
+        std.ffi.cstr_static("CFDictionaryGetValue"), std.ffi.cstr_static("CFDictionaryGetCount"), std.ffi.cstr_static("CFNumberGetValue"), std.ffi.cstr_static("CFBooleanGetValue"),
+        std.ffi.cstr_static("CFStringCreateWithBytes"), std.ffi.cstr_static("CFArrayGetTypeID"), std.ffi.cstr_static("CFDictionaryGetTypeID"),
+        std.ffi.cstr_static("CFDataGetTypeID"), std.ffi.cstr_static("CFNumberGetTypeID"), std.ffi.cstr_static("CFBooleanGetTypeID"), std.ffi.cstr_static("CFStringGetTypeID"),
+        std.ffi.cstr_static("SecCertificateGetTypeID"), std.ffi.cstr_static("SecPolicyGetTypeID"), std.ffi.cstr_static("kSecPolicyOid"),
+        std.ffi.cstr_static("kSecPolicyAppleSSL"), std.ffi.cstr_static("kSecPolicyClient"),
+    ]
+    let s: [u64; 27] = [0u64; 27]
+    for i in 0u64..27u64 {
+        let lib: u64 = if i < 4u64 || i >= 22u64 { sec } else { cf }
+        let p: u64 = provide { DarwinTlsSys } { DarwinTlsSys.dlsym(lib, names[i]) }
+        if p == 0u64 { return Option.None }
+        // Slots 16..24 hold `*GetTypeID()` answers; 24..27 hold the `CFStringRef` each exported global points to.
+        if i >= 24u64 { provide { DarwinTlsSys } { let _ = DarwinTlsSys.memcpy_chunk(mut chunk, Option.Some(DarwinTlsPtr { addr: p }), std.ffi.CSize.from_u64(8u64)) } }
+        s[i] = if i >= 24u64 { std.bytes.load_u64_le(chunk.bytes[0u64..8u64], 0u64) } else if i >= 16u64 { provide { DarwinTlsSys } { DarwinTlsSys.h0(p) } } else { p }
+        if s[i] == 0u64 { return Option.None }
+    }
+    Option.Some { value: DarwinApi {
+        copy_certs: s[0], copy_settings: s[1], cert_data: s[2], policy_props: s[3], release: s[4], type_id: s[5], equal: s[6],
+        arr_count: s[7], arr_at: s[8], data_len: s[9], data_ptr: s[10], dict_get: s[11], dict_count: s[12], num_get: s[13], bool_get: s[14],
+        str_create: s[15], t_arr: s[16], t_dict: s[17], t_data: s[18], t_num: s[19], t_bool: s[20], t_str: s[21],
+        t_cert: s[22], t_policy: s[23], oid_key: s[24], ssl_oid: s[25], client_key: s[26],
+    } }
+}
+
+priv fn darwin_tls_der(api: DarwinApi, cert: u64, mut chunk: DarwinCopyChunk) -> Option<Vec<u8>> {
+    if !(std.os.target() is .MacOs) { return Option.None }
+    if !darwin_tls_is(api, cert, api.t_cert) { return Option.None }
+    let data: u64 = provide { DarwinTlsSys } { DarwinTlsSys.h1(api.cert_data, cert) }
+    defer { darwin_tls_rel(api, data) }
+    if !darwin_tls_is(api, data, api.t_data) { return Option.None }
+    let len: u64 = provide { DarwinTlsSys } { DarwinTlsSys.h1(api.data_len, data) }
+    let src: u64 = provide { DarwinTlsSys } { DarwinTlsSys.h1(api.data_ptr, data) }
+    if len == 0u64 || len > DARWIN_MAX_CERT_DER_BYTES || src == 0u64 { return Option.None }
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    provide { DarwinTlsSys } {
+        let off: u64 = 0u64
+        while off < len {
+            let take: u64 = if len - off < 4096u64 { len - off } else { 4096u64 }
+            let _ = DarwinTlsSys.memcpy_chunk(mut chunk, Option.Some(DarwinTlsPtr { addr: src + off }), std.ffi.CSize.from_u64(take))
+            out.push_bytes(chunk.bytes[0u64..take])
+            off = off + take
+        }
+    }
+    Option.Some(out)
+}
+
+priv fn darwin_tls_policy(api: DarwinApi, policy: u64) -> Option<(DarwinScope, bool)> {
+    if !(std.os.target() is .MacOs) { return Option.None }
+    if policy == 0u64 { return Option.Some((DarwinScope.Any, false)) }
+    if !darwin_tls_is(api, policy, api.t_policy) { return Option.None }
+    let props: u64 = provide { DarwinTlsSys } { DarwinTlsSys.h1(api.policy_props, policy) }
+    defer { darwin_tls_rel(api, props) }
+    if !darwin_tls_is(api, props, api.t_dict) { return Option.None }
+    let oid: u64 = darwin_tls_get(api, props, api.oid_key)
+    if !darwin_tls_is(api, oid, api.t_str) { return Option.None }
+    let ssl: u8 = provide { DarwinTlsSys } { DarwinTlsSys.b2(api.equal, oid, api.ssl_oid) }
+    if ssl == 0u8 { return Option.Some((DarwinScope.Other, false)) }
+    let c: u64 = darwin_tls_get(api, props, api.client_key)
+    if c != 0u64 && !darwin_tls_is(api, c, api.t_bool) { return Option.None }
+    let pcount: u64 = provide { DarwinTlsSys } { DarwinTlsSys.h1(api.dict_count, props) }
+    let extra: bool = pcount != (if c != 0u64 { 2u64 } else { 1u64 })
+    let client: u8 = if c == 0u64 { 0u8 } else { provide { DarwinTlsSys } { DarwinTlsSys.b1(api.bool_get, c) } }
+    let Option.Some(sc) = darwin_scope(DarwinScope.SslServer, if client != 0u8 { 1i8 } else { 0i8 }, 0i8) else { return Option.None }
+    Option.Some((sc, extra))
+}
+
+// `present` maps to PolicyString (0), AllowedError (1), KeyUsage (2), Application (3).
+// AllowedError waives an error rather than narrowing trust scope; any other key or unknown entry scopes it.
+priv fn darwin_entry_scoped(extra_prop: bool, present: [bool; 4], base_seen: u64, dcount: u64) -> bool {
+    let seen: u64 = base_seen
+    let scoped: bool = extra_prop
+    for i in 0u64..4u64 {
+        if present[i] {
+            if i != 1u64 { scoped = true }
+            seen = seen + 1u64
+        }
+    }
+    scoped || dcount != seen
+}
+
+// `keys`: Result, Policy, PolicyName, PolicyString, AllowedError, KeyUsage, Application, "sslServer".
+priv fn darwin_tls_entry(api: DarwinApi, keys: [u64; 8], dict: u64) -> Option<DarwinEntry> {
+    if !(std.os.target() is .MacOs) { return Option.None }
+    if !darwin_tls_is(api, dict, api.t_dict) { return Option.None }
+    let pv: u64 = darwin_tls_get(api, dict, keys[1])
+    let Option.Some((base, extra_prop)) = darwin_tls_policy(api, pv) else { return Option.None }
+    let nv: u64 = darwin_tls_get(api, dict, keys[2])
+    let is_str: bool = darwin_tls_is(api, nv, api.t_str)
+    let server: u8 = if is_str { provide { DarwinTlsSys } { DarwinTlsSys.b2(api.equal, nv, keys[7]) } } else { 0u8 }
+    let name: i8 = if nv == 0u64 { 0i8 } else if !is_str { -1i8 } else if server != 0u8 { 1i8 } else { 2i8 }
+    let Option.Some(scope) = darwin_scope(base, 0i8, name) else { return Option.None }
+    let rv: u64 = darwin_tls_get(api, dict, keys[0])
+    let seen: u64 = (if rv != 0u64 { 1u64 } else { 0u64 }) + (if pv != 0u64 { 1u64 } else { 0u64 }) + (if nv != 0u64 { 1u64 } else { 0u64 })
+    let present: [bool; 4] = [false; 4]
+    for i in 0u64..4u64 { present[i] = darwin_tls_get(api, dict, keys[i + 3u64]) != 0u64 }
+    let dcount: u64 = provide { DarwinTlsSys } { DarwinTlsSys.h1(api.dict_count, dict) }
+    let scoped: bool = darwin_entry_scoped(extra_prop, present, seen, dcount)
+    let raw: i32 = if rv == 0u64 { 1i32 } else { 0i32 }
+    if darwin_tls_is(api, rv, api.t_num) {
+        let ok: u8 = provide { DarwinTlsSys } { DarwinTlsSys.number_i32(api.num_get, rv, 3i64, mut raw) }
+        if ok == 0u8 { raw = 0i32 }
+    }
+    Option.Some(DarwinEntry { scope, result: darwin_result(raw), scoped })
+}
+
+// Domain list (`cert == 0`) or `cert`'s settings; only -25300/-25263 mean "no settings" (0), all else fails closed.
+priv fn darwin_tls_copy(api: DarwinApi, domain: u32, cert: u64) -> u64 fails { std.sys.IoError } {
+    if !(std.os.target() is .MacOs) { fail std.sys.io_of(std.os.ENOSYS, DARWIN_TLS_WHAT) }
+    let arr: u64 = 0u64
+    let status: i32 = provide { DarwinTlsSys } {
+        if cert == 0u64 { DarwinTlsSys.status_u32_out(api.copy_certs, domain, mut arr) } else { DarwinTlsSys.status_h_u32_out(api.copy_settings, cert, domain, mut arr) }
+    }
+    if status == 0i32 && arr != 0u64 { return arr }
+    darwin_tls_rel(api, arr)
+    if status == -25300i32 || status == -25263i32 { return 0u64 }
+    fail std.sys.io(if status == 0i32 { std.sys.IoKind.Invalid } else { std.sys.IoKind.Other { code: status } }, DARWIN_TLS_WHAT)
+}
+
+priv fn darwin_tls_domain(api: DarwinApi, keys: [u64; 8], cert: u64, domain: u32) -> DarwinVerdict fails { std.sys.IoError } {
+    if !(std.os.target() is .MacOs) { fail std.sys.io_of(std.os.ENOSYS, DARWIN_TLS_WHAT) }
+    let arr: u64 = darwin_tls_copy(api, domain, cert)?
+    if arr == 0u64 { return DarwinVerdict.None }
+    defer { darwin_tls_rel(api, arr) }
+    if !darwin_tls_is(api, arr, api.t_arr) { return DarwinVerdict.Deny }
+    let n: u64 = provide { DarwinTlsSys } { DarwinTlsSys.h1(api.arr_count, arr) }
+    if n > DARWIN_MAX_TRUST_ENTRIES { return DarwinVerdict.Deny }
+    let entries: Vec<DarwinEntry> = Vec.with_capacity<DarwinEntry>(n)
+    for i in 0u64..n {
+        let at: u64 = provide { DarwinTlsSys } { DarwinTlsSys.h2(api.arr_at, arr, i) }
+        let Option.Some(e) = darwin_tls_entry(api, keys, at) else { return DarwinVerdict.Deny }
+        entries.push(e)
+    }
+    darwin_classify(entries.view_of())
+}
+
+// Candidates come only from per-domain lists: SecTrustCopyAnchorCertificates would lift scoped trust to global.
+// Returns the trusted roots and, in `denied`, every candidate whose trust settings deny it.
+priv fn darwin_system_trust_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+    if !(std.os.target() is .MacOs) { fail std.sys.io_of(std.os.ENOSYS, DARWIN_TLS_WHAT) }
+    let lock_a: u64 = std.rt.root_at(std.rt.ROOT_DARWIN_TLS_LOCK)
+    let owner_a: u64 = std.rt.root_at(std.rt.ROOT_DARWIN_TLS_OWNER)
+    std.rt.mutex_with_at(lock_a, owner_a) { darwin_system_trust_roots_locked()? }
+}
+
+priv fn darwin_system_trust_roots_locked() -> std.sys.RootSource fails { std.sys.IoError } {
+    if !(std.os.target() is .MacOs) { fail std.sys.io_of(std.os.ENOSYS, DARWIN_TLS_WHAT) }
+    let chunk: DarwinCopyChunk = DarwinCopyChunk { bytes: [0u8; 4096] }
+    let Option.Some(api) = darwin_tls_api(mut chunk) else { fail std.sys.io_of(std.os.ENOSYS, DARWIN_TLS_WHAT) }
+    let key_names: [str; 8] = [
+        "kSecTrustSettingsResult", "kSecTrustSettingsPolicy", "kSecTrustSettingsPolicyName", "kSecTrustSettingsPolicyString",
+        "kSecTrustSettingsAllowedError", "kSecTrustSettingsKeyUsage", "kSecTrustSettingsApplication", "sslServer",
+    ]
+    let keys: [u64; 8] = [0u64; 8]
+    for i in 0u64..8u64 {
+        let s: str = key_names[i]
+        keys[i] = provide { DarwinTlsSys } { DarwinTlsSys.cf_string(api.str_create, 0u64, darwin_tls_bytes_ptr(s), s.len.to_i64(), 0x0800_0100u32, 0u8) }
+    }
+    defer { for i in 0u64..8u64 { darwin_tls_rel(api, keys[i]) } }
+    for k in keys { if k == 0u64 { fail std.sys.io(std.sys.IoKind.Invalid, DARWIN_TLS_WHAT) } }
+    let user: u64 = darwin_tls_copy(api, 0u32, 0u64)?
+    defer { darwin_tls_rel(api, user) }
+    let admin: u64 = darwin_tls_copy(api, 1u32, 0u64)?
+    defer { darwin_tls_rel(api, admin) }
+    let system: u64 = darwin_tls_copy(api, 2u32, 0u64)?
+    defer { darwin_tls_rel(api, system) }
+    let lists: [u64; 3] = [user, admin, system]
+    let ders: Vec<Vec<u8>> = Vec.new()
+    let refs: Vec<u64> = Vec.new()
+    let visited: u64 = 0u64
+    for list in lists {
+        if list == 0u64 { continue }
+        if !darwin_tls_is(api, list, api.t_arr) { fail std.sys.io(std.sys.IoKind.Invalid, DARWIN_TLS_WHAT) }
+        let n: u64 = provide { DarwinTlsSys } { DarwinTlsSys.h1(api.arr_count, list) }
+        if n > DARWIN_MAX_ROOT_CERTS - visited { fail std.sys.io(std.sys.IoKind.Invalid, DARWIN_TLS_WHAT) }
+        visited = visited + n
+        for i in 0u64..n {
+            let cert: u64 = provide { DarwinTlsSys } { DarwinTlsSys.h2(api.arr_at, list, i) }
+            if darwin_tls_der(api, cert, mut chunk) is Option.Some(der) {
+                if !darwin_der_seen(ders.view_of(), der.view_of()) {
+                    ders.push(move der)
+                    refs.push(cert)
+                }
+            } else {
+                // Fail closed: skipping an unreadable or oversized entry could hide a Deny rule.
+                fail std.sys.io(std.sys.IoKind.Invalid, DARWIN_TLS_WHAT)
+            }
+        }
+    }
+    let kept: u64 = 0u64
+    let denied: Vec<Vec<u8>> = Vec.new()
+    for i in 0u64..refs.len() {
+        let admin_v: DarwinVerdict = darwin_tls_domain(api, keys, refs[i], 1u32)?
+        let user_v: DarwinVerdict = if admin_v is DarwinVerdict.Deny { admin_v } else { darwin_tls_domain(api, keys, refs[i], 0u32)? }
+        let undecided: bool = admin_v is DarwinVerdict.None && user_v is DarwinVerdict.None
+        let system_v: DarwinVerdict = if undecided { darwin_tls_domain(api, keys, refs[i], 2u32)? } else { DarwinVerdict.None }
+        if darwin_decide(user_v, admin_v, system_v) {
+            if kept < i { ders.swap(kept, i) }
+            kept = kept + 1u64
+        } else if darwin_denied(user_v, admin_v, system_v) {
+            // Swaps only touch indices up to `i`, so `ders[i]` is still candidate `i` here.
+            denied.push(ders[i].clone())
+        }
+    }
+    if kept < ders.len() { ders.truncate(kept) }
+    darwin_sort_ders(mut ders)
+    darwin_sort_ders(mut denied)
+    std.sys.RootSource.Der { certs: ders, ca_only: true, denied }
+}

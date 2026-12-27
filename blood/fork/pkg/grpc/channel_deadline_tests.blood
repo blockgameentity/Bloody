@@ -1,0 +1,507 @@
+/// Regression tests for the lazy binary min-heap deadline index on `Channel`.
+namespace grpc;
+
+priv fn cd_open_channel(port: u16) -> Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { Status } {
+    let cfg: ChannelConfig = ChannelConfig.cleartext("127.0.0.1", port)?
+        .with_private_ips()
+        .with_connect_timeout_ms(2_000)
+    Channel.open(move cfg)?
+}
+
+priv fn cd_call(stream: u32, deadline: u64) -> CallState {
+    CallState.new(stream, deadline, Compression.Identity, EnvelopeLimits.default(), 8, 1024)
+}
+
+priv fn cd_take_stream(mut ch: Channel, sid: u32) {
+    let .Some(idx) = channel_find(ch, sid) else { assert false; return }
+    assert channel_take_call_at(mut ch, idx) is .Some(_)
+}
+
+priv fn cd_drain(mut ch: Channel) {
+    while ch.calls.len() > 0 {
+        let _ = channel_take_call_at(mut ch, ch.calls.len() - 1)
+    }
+    assert ch.calls.len() == 0 && ch.call_index.len() == 0 && ch.active_deadlines == 0
+    assert !ch.deadline_indexed && ch.deadline_heap.len() == 0
+    assert ch.earliest_deadline == std.u64.MAX && ch.earliest_exact
+}
+
+priv fn cd_check_finished(ch: Channel, sid: u32, want: bool) {
+    let .Some(idx) = channel_find(ch, sid) else { assert false; return }
+    assert ch.calls[idx].is_finished() == want
+}
+
+priv fn cd_check_invariants(ch: Channel) {
+    let scan_min: u64 = channel_scan_earliest_deadline(ch)
+    if ch.earliest_exact {
+        assert ch.earliest_deadline == scan_min
+    } else {
+        assert ch.earliest_deadline <= scan_min
+    }
+    assert channel_earliest_deadline(ch, std.u64.MAX) == scan_min
+    if !ch.deadline_indexed {
+        assert ch.deadline_heap.len() == 0
+        return
+    }
+    assert ch.active_deadlines > 0
+    assert ch.call_index.len() == ch.calls.len() && ch.calls.len() > 0
+    if ch.deadline_heap.len() > 1 {
+        for i in 1u64..ch.deadline_heap.len() {
+            let p: u64 = (i - 1u64) / 2u64
+            assert !channel_deadline_before(ch.deadline_heap[i], ch.deadline_heap[p])
+        }
+    }
+}
+
+priv fn cd_test_boundaries(mut ch: Channel)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // 0 streams: unindexed.
+    assert !ch.deadline_indexed && ch.deadline_heap.len() == 0
+    assert channel_earliest_deadline(ch, 500u64) == 500u64
+    assert channel_earliest_deadline_mut(mut ch, 500u64) == 500u64
+    channel_expire_due(mut ch, 500u64)
+    assert ch.calls.len() == 0 && !ch.deadline_indexed
+
+    // 1 stream: stays unindexed.
+    let _ = channel_push_call(mut ch, cd_call(1u32, 400u64))
+    assert ch.calls.len() == 1 && !ch.deadline_indexed && ch.deadline_heap.len() == 0
+    assert ch.earliest_deadline == 400u64 && ch.earliest_exact
+
+    // 2..=16 streams: stays unindexed at the CHANNEL_INDEX_MIN boundary.
+    for k in 1u32..16u32 {
+        let sid: u32 = k * 2u32 + 1u32
+        let dl: u64 = 1000u64 - k.to_u64() * 20u64
+        let _ = channel_push_call(mut ch, cd_call(sid, dl))
+    }
+    assert ch.calls.len() == 16 && ch.call_index.len() == 0 && ch.active_deadlines == 16
+    assert !ch.deadline_indexed && ch.deadline_heap.len() == 0
+    cd_check_invariants(ch)
+
+    // 17th stream promotes both call_index and deadline_heap.
+    let _ = channel_push_call(mut ch, cd_call(33u32, 250u64))
+    assert ch.calls.len() == 17 && ch.call_index.len() == 17 && ch.active_deadlines == 17
+    assert ch.deadline_indexed && ch.deadline_heap.len() == 17
+    assert ch.earliest_deadline == 250u64 && ch.earliest_exact
+    cd_check_invariants(ch)
+
+    // Grow to 64 concurrent streams.
+    for k in 17u32..64u32 {
+        let sid: u32 = k * 2u32 + 1u32
+        let dl: u64 = 2000u64 + ((k.to_u64() * 37u64) % 500u64)
+        let _ = channel_push_call(mut ch, cd_call(sid, dl))
+    }
+    assert ch.calls.len() == 64 && ch.active_deadlines == 64 && ch.deadline_heap.len() == 64
+    assert channel_earliest_deadline_mut(mut ch, std.u64.MAX) == 250u64
+    cd_check_invariants(ch)
+
+    // Drain resets the heap; re-inserting <= 16 stays unindexed.
+    cd_drain(mut ch)
+    for k in 0u32..16u32 {
+        let _ = channel_push_call(mut ch, cd_call(k * 2u32 + 1u32, 500u64 + k.to_u64()))
+    }
+    assert !ch.deadline_indexed && ch.deadline_heap.len() == 0
+
+    // Crossing 16 -> 17 with a no-deadline call still promotes and indexes the 16 finite calls.
+    let _ = channel_push_call(mut ch, cd_call(33u32, std.u64.MAX))
+    assert ch.call_index.len() == 17 && ch.active_deadlines == 16
+    assert ch.deadline_indexed && ch.deadline_heap.len() == 16
+    cd_check_invariants(ch)
+    cd_drain(mut ch)
+}
+
+priv fn cd_test_no_deadline_and_finished(mut ch: Channel)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // Only no-deadline streams keep the heap inactive even past CHANNEL_INDEX_MIN.
+    for k in 0u32..20u32 {
+        let _ = channel_push_call(mut ch, cd_call(k * 2u32 + 1u32, std.u64.MAX))
+    }
+    assert ch.call_index.len() == 20 && ch.active_deadlines == 0
+    assert !ch.deadline_indexed && ch.deadline_heap.len() == 0
+
+    // First finite deadline with prev_deadlines == 0 promotes directly with 1 entry.
+    let _ = channel_push_call(mut ch, cd_call(41u32, 700u64))
+    assert ch.active_deadlines == 1 && ch.deadline_indexed && ch.deadline_heap.len() == 1
+    assert ch.earliest_deadline == 700u64 && ch.earliest_exact
+    cd_check_invariants(ch)
+
+    // Removing the sole finite deadline resets the heap while no-deadline calls stay indexed.
+    cd_take_stream(mut ch, 41u32)
+    assert ch.call_index.len() == 20 && ch.active_deadlines == 0
+    assert !ch.deadline_indexed && ch.deadline_heap.len() == 0
+    assert ch.earliest_deadline == std.u64.MAX && ch.earliest_exact
+
+    // Pre-finished finite calls never enter the heap on promotion or subsequent push.
+    let done_a: CallState = cd_call(43u32, 150u64)
+    done_a.cancel()
+    let _ = channel_push_call(mut ch, move done_a)
+    assert ch.active_deadlines == 1 && ch.deadline_indexed && ch.deadline_heap.len() == 0
+    assert ch.earliest_deadline == std.u64.MAX && ch.earliest_exact
+    let done_b: CallState = cd_call(45u32, 100u64)
+    done_b.cancel()
+    let _ = channel_push_call(mut ch, move done_b)
+    assert ch.deadline_heap.len() == 0
+
+    // Immutable lookup returns fallback immediately when the indexed heap is empty.
+    assert channel_earliest_deadline(ch, 333u64) == 333u64
+
+    // Live finite calls at 0 and u64.MAX - 1 expire; u64.MAX never expires.
+    let _ = channel_push_call(mut ch, cd_call(47u32, 0u64))
+    let _ = channel_push_call(mut ch, cd_call(49u32, std.u64.MAX - 1u64))
+    assert ch.deadline_heap.len() == 2 && ch.earliest_deadline == 0u64 && ch.earliest_exact
+    channel_expire_due(mut ch, 0u64)
+    cd_check_finished(ch, 47u32, true)
+    cd_check_finished(ch, 49u32, false)
+    assert ch.earliest_deadline == std.u64.MAX - 1u64 && ch.earliest_exact
+    channel_expire_due(mut ch, std.u64.MAX - 2u64)
+    cd_check_finished(ch, 49u32, false)
+    channel_expire_due(mut ch, std.u64.MAX)
+    cd_check_finished(ch, 49u32, true)
+    assert ch.deadline_heap.len() == 0 && ch.deadline_indexed
+    assert ch.earliest_deadline == std.u64.MAX && ch.earliest_exact
+    for k in 0u32..20u32 {
+        cd_check_finished(ch, k * 2u32 + 1u32, false)
+    }
+    cd_drain(mut ch)
+}
+
+priv fn cd_test_out_of_order_and_cancel(mut ch: Channel)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // 24 streams inserted in descending deadline order: sid 1 -> 2400, ..., sid 47 -> 100.
+    for k in 0u32..24u32 {
+        let sid: u32 = k * 2u32 + 1u32
+        let dl: u64 = (24u64 - k.to_u64()) * 100u64
+        let _ = channel_push_call(mut ch, cd_call(sid, dl))
+    }
+    assert ch.deadline_indexed && ch.deadline_heap.len() == 24
+    assert ch.earliest_deadline == 100u64 && ch.earliest_exact
+    cd_check_invariants(ch)
+
+    // Cancel earliest (47, 100): immutable lookup stays exact without mutating; mutable prunes.
+    Channel.cancel(mut ch, CallReceiver { stream: 47u32, nonce: ch.nonce })
+    assert !ch.earliest_exact && ch.earliest_deadline == 100u64 && ch.deadline_heap.len() == 24
+    assert channel_earliest_deadline(ch, 500u64) == 200u64
+    assert !ch.earliest_exact && ch.deadline_heap.len() == 24
+    assert channel_earliest_deadline_mut(mut ch, 500u64) == 200u64
+    assert ch.earliest_deadline == 200u64 && ch.earliest_exact && ch.deadline_heap.len() == 23
+
+    // Fail earliest (45, 200): expire below bound skips; expire past stale bound prunes only.
+    let .Some(idx45) = channel_find(ch, 45u32) else { assert false; return }
+    channel_fail_call(mut ch, idx45, Status.internal("fail"))
+    assert !ch.earliest_exact
+    channel_expire_due(mut ch, 150u64)
+    assert !ch.earliest_exact && ch.deadline_heap.len() == 23
+    channel_expire_due(mut ch, 250u64)
+    assert ch.earliest_deadline == 300u64 && ch.earliest_exact && ch.deadline_heap.len() == 22
+    cd_check_finished(ch, 43u32, false)
+
+    // Abort earliest (43, 300); pushing a tied deadline restores exactness immediately.
+    let .Some(idx43) = channel_find(ch, 43u32) else { assert false; return }
+    channel_abort_call(mut ch, idx43, Status.internal("abort"))
+    assert !ch.earliest_exact
+    let _ = channel_push_call(mut ch, cd_call(49u32, 300u64))
+    assert ch.earliest_deadline == 300u64 && ch.earliest_exact
+    cd_take_stream(mut ch, 49u32)
+    assert !ch.earliest_exact
+    assert channel_earliest_deadline_mut(mut ch, std.u64.MAX) == 400u64
+    assert ch.earliest_deadline == 400u64 && ch.earliest_exact
+
+    // Direct removal of earliest (41, 400) via swap_remove keeps call_index and heap consistent.
+    cd_take_stream(mut ch, 41u32)
+    assert channel_earliest_deadline_mut(mut ch, std.u64.MAX) == 500u64
+
+    // Expire streams 39..29 (deadlines 500..=1000); streams 27..1 (1100..=2400) remain open.
+    channel_expire_due(mut ch, 1000u64)
+    assert ch.earliest_deadline == 1100u64 && ch.earliest_exact && ch.deadline_heap.len() == 14
+    for k in 0u32..14u32 {
+        cd_check_finished(ch, k * 2u32 + 1u32, false)
+    }
+    for k in 14u32..20u32 {
+        cd_check_finished(ch, k * 2u32 + 1u32, true)
+    }
+    cd_check_invariants(ch)
+
+    // FIFO cancel the remaining 14 streams in ascending deadline order.
+    for step in 0u32..14u32 {
+        let sid: u32 = 27u32 - step * 2u32
+        let want_next: u64 = if step == 13u32 { std.u64.MAX } else { (12u64 + step.to_u64()) * 100u64 }
+        Channel.cancel(mut ch, CallReceiver { stream: sid, nonce: ch.nonce })
+        assert channel_earliest_deadline_mut(mut ch, std.u64.MAX) == want_next
+        assert ch.earliest_deadline == want_next && ch.earliest_exact
+        assert ch.deadline_heap.len() == 13u64 - step.to_u64()
+    }
+    cd_drain(mut ch)
+
+    // Tied minimum where the larger stream is cancelled: immutable lookup reads live root.
+    let _ = channel_push_call(mut ch, cd_call(1u32, 100u64))
+    let _ = channel_push_call(mut ch, cd_call(3u32, 100u64))
+    for k in 2u32..18u32 {
+        let _ = channel_push_call(mut ch, cd_call(k * 2u32 + 1u32, 500u64 + k.to_u64()))
+    }
+    assert ch.deadline_indexed && ch.deadline_heap[0].stream == 1u32
+    Channel.cancel(mut ch, CallReceiver { stream: 3u32, nonce: ch.nonce })
+    assert !ch.earliest_exact
+    assert channel_earliest_deadline(ch, std.u64.MAX) == 100u64
+    assert !ch.earliest_exact
+    assert channel_earliest_deadline_mut(mut ch, std.u64.MAX) == 100u64
+    assert ch.earliest_exact
+    cd_drain(mut ch)
+}
+
+priv fn cd_test_compaction_and_fail(mut ch: Channel)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // Threshold floor: DEADLINE_COMPACT_MIN (64) when active_deadlines <= 64.
+    for k in 0u32..20u32 {
+        let _ = channel_push_call(mut ch, cd_call(k * 2u32 + 1u32, std.u64.MAX))
+    }
+    let _ = channel_push_call(mut ch, cd_call(41u32, 100u64))
+    assert ch.deadline_indexed && ch.active_deadlines == 1 && ch.deadline_heap.len() == 1
+    for k in 0u32..64u32 {
+        let sid: u32 = 101u32 + k * 2u32
+        let _ = channel_push_call(mut ch, cd_call(sid, 5000u64 + k.to_u64()))
+        cd_take_stream(mut ch, sid)
+    }
+    assert ch.active_deadlines == 1 && ch.deadline_heap.len() == 65
+    let _ = channel_push_call(mut ch, cd_call(229u32, 6000u64))
+    cd_take_stream(mut ch, 229u32)
+    assert ch.deadline_indexed && ch.active_deadlines == 1 && ch.deadline_heap.len() == 1
+    assert ch.deadline_heap[0].stream == 41u32
+    cd_check_invariants(ch)
+    cd_drain(mut ch)
+
+    // Threshold scales with active_deadlines when active_deadlines > 64.
+    for k in 0u32..80u32 {
+        let _ = channel_push_call(mut ch, cd_call(k * 2u32 + 1u32, 1000u64 + k.to_u64()))
+    }
+    assert ch.active_deadlines == 80 && ch.deadline_heap.len() == 80
+    for k in 0u32..80u32 {
+        let sid: u32 = 1001u32 + k * 2u32
+        let _ = channel_push_call(mut ch, cd_call(sid, 9000u64 + k.to_u64()))
+        cd_take_stream(mut ch, sid)
+    }
+    assert ch.active_deadlines == 80 && ch.deadline_heap.len() == 160
+    let _ = channel_push_call(mut ch, cd_call(1161u32, 9999u64))
+    cd_take_stream(mut ch, 1161u32)
+    assert ch.active_deadlines == 80 && ch.deadline_heap.len() == 80
+    assert channel_earliest_deadline_mut(mut ch, std.u64.MAX) == 1000u64
+    cd_check_invariants(ch)
+    cd_drain(mut ch)
+
+    // Re-inserting an identical `(stream, deadline)` deduplicates during compaction.
+    for k in 0u32..18u32 {
+        let _ = channel_push_call(mut ch, cd_call(k * 2u32 + 1u32, std.u64.MAX))
+    }
+    let _ = channel_push_call(mut ch, cd_call(37u32, 100u64))
+    let _ = channel_push_call(mut ch, cd_call(39u32, 500u64))
+    for _ in 0u32..64u32 {
+        cd_take_stream(mut ch, 39u32)
+        let _ = channel_push_call(mut ch, cd_call(39u32, 500u64))
+    }
+    assert ch.active_deadlines == 2 && ch.deadline_heap.len() == 66
+    let _ = channel_push_call(mut ch, cd_call(41u32, 600u64))
+    cd_take_stream(mut ch, 41u32)
+    assert ch.active_deadlines == 2 && ch.deadline_heap.len() == 2
+    cd_check_invariants(ch)
+
+    // Re-inserting a stream with a different deadline skips the stale earlier entry.
+    cd_take_stream(mut ch, 39u32)
+    let _ = channel_push_call(mut ch, cd_call(39u32, 900u64))
+    cd_take_stream(mut ch, 37u32)
+    assert channel_earliest_deadline_mut(mut ch, std.u64.MAX) == 900u64
+    assert ch.deadline_heap.len() == 1
+
+    // Channel failure clears the deadline heap and resets cached earliest bounds.
+    channel_mark_failed(mut ch, Status.unavailable("down"))
+    assert ch.deadline_heap.len() == 0 && ch.earliest_deadline == std.u64.MAX && ch.earliest_exact
+    channel_expire_due(mut ch, 10_000u64)
+    assert ch.deadline_heap.len() == 0
+    cd_drain(mut ch)
+}
+
+priv fn cd_test_parity(mut ch: Channel)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let n: u64 = 40
+    let sids: Vec<u32> = []
+    let dls: Vec<u64> = []
+    let present: Vec<bool> = []
+    let finished: Vec<bool> = []
+    for i in 0u64..n {
+        let sid: u32 = (i * 2u64 + 1u64).to_u32()
+        let dl: u64 = if i % 5u64 == 0u64 {
+            std.u64.MAX
+        } else {
+            ((i * 17u64 + 3u64) % 13u64) * 100u64
+        }
+        let _ = channel_push_call(mut ch, cd_call(sid, dl))
+        sids.push(sid)
+        dls.push(dl)
+        present.push(true)
+        finished.push(false)
+    }
+    assert ch.deadline_indexed
+    for i in 0u64..n {
+        if i % 7u64 == 0u64 {
+            Channel.cancel(mut ch, CallReceiver { stream: sids[i], nonce: ch.nonce })
+            finished[i] = true
+        }
+        if i % 11u64 == 0u64 {
+            cd_take_stream(mut ch, sids[i])
+            present[i] = false
+        }
+    }
+    let ticks: [u64; 8] = [0u64, 100u64, 200u64, 400u64, 700u64, 1000u64, 1200u64, 2000u64]
+    for now in ticks {
+        let model_min: u64 = std.u64.MAX
+        for i in 0u64..n {
+            if present[i] && !finished[i] && dls[i] < model_min {
+                model_min = dls[i]
+            }
+        }
+        assert channel_earliest_deadline_mut(mut ch, std.u64.MAX) == model_min
+        channel_expire_due(mut ch, now)
+        for i in 0u64..n {
+            if present[i] && !finished[i] && dls[i] != std.u64.MAX && now >= dls[i] {
+                finished[i] = true
+            }
+            if present[i] {
+                cd_check_finished(ch, sids[i], finished[i])
+            }
+        }
+        cd_check_invariants(ch)
+    }
+    cd_drain(mut ch)
+}
+
+priv fn cd_run_tie_wire(mut ch: Channel, mut expected: Vec<u32>) -> Option<Status>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let base: u64 = std.sys.Clock.now()
+        let all_sids: Vec<u32> = []
+        let all_due: Vec<bool> = []
+        for k in 0u32..20u32 {
+            let dl: u64 = if k == 2u32 || k == 9u32 || k == 17u32 || k == 19u32 {
+                300u64
+            } else if k == 0u32 || k == 4u32 || k == 10u32 || k == 14u32 || k == 18u32 {
+                500u64
+            } else {
+                5_000u64
+            }
+            let opts: CallOptions = CallOptions.default().with_timeout_ns(dl)
+            let pair: (CallSender, CallReceiver) = Channel.open_call(mut ch, "/cd/tie", move opts, RequestState.Open)?
+            let sid: u32 = pair.1.stream_id()
+            all_sids.push(sid)
+            let is_due: bool = dl <= 500u64
+            all_due.push(is_due)
+            if is_due { expected.push(sid) }
+        }
+        assert ch.deadline_indexed && ch.calls.len() == 20
+        assert ch.earliest_deadline == base + 300u64 && ch.earliest_exact
+        channel_expire_due(mut ch, base + 500u64)
+        assert ch.earliest_deadline == base + 5_000u64 && ch.earliest_exact
+        assert ch.failed is .None
+        for i in 0u64..all_sids.len() {
+            let sid: u32 = all_sids[i]
+            let .Some(idx) = channel_find(ch, sid) else { assert false; return .None }
+            if all_due[i] {
+                assert ch.calls[idx].is_finished()
+                match ch.calls[idx].terminal_status() {
+                    .Some(st) => assert st.code is .DeadlineExceeded,
+                    .None => assert false,
+                }
+            } else {
+                assert !ch.calls[idx].is_finished()
+            }
+        }
+        cd_check_invariants(ch)
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn cd_read_all(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let n: u64 = try {
+            std.sys.Net.recv_upto(fd, mut chunk, 16_384)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n == 0 { break raw }
+        raw.push_bytes(chunk.view_of())
+    }
+}
+
+priv fn cd_extract_rst_streams(raw: std.bytes.Bytes) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = if raw.len() >= 24 && std.bytes.eq(raw.view_range(0, 24), b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") { 24u64 } else { 0u64 }
+    let total: u64 = raw.len()
+    while at + 9 <= total {
+        let len: u64 = (raw.byte(at).to_u64() << 16) | (raw.byte(at + 1).to_u64() << 8) | raw.byte(at + 2).to_u64()
+        let end: u64 = at + 9 + len
+        if end > total { break }
+        let kind: u8 = raw.byte(at + 3)
+        let sid: u32 = ((raw.byte(at + 5).to_u32() << 24) | (raw.byte(at + 6).to_u32() << 16)
+            | (raw.byte(at + 7).to_u32() << 8) | raw.byte(at + 8).to_u32()) & 0x7fff_ffff
+        if kind == 3u8 && len == 4u64 {
+            let code: u32 = (raw.byte(at + 9).to_u32() << 24) | (raw.byte(at + 10).to_u32() << 16)
+                | (raw.byte(at + 11).to_u32() << 8) | raw.byte(at + 12).to_u32()
+            if code == 8u32 { out.push(sid) }
+        }
+        at = end
+    }
+    out
+}
+
+test "channel lazy deadline heap handles boundaries cancellation compaction and parity" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let ch: Channel = cd_open_channel(port)?
+        let peer_res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.accept(listener)?)
+        } catch { e => .Err(e) }
+        let peer: std.os.Fd = match move peer_res {
+            .Ok(fd) => fd,
+            .Err(e) => { Channel.close(move ch); fail e },
+        }
+        cd_test_boundaries(mut ch)
+        cd_test_no_deadline_and_finished(mut ch)
+        cd_test_out_of_order_and_cancel(mut ch)
+        cd_test_parity(mut ch)
+        cd_test_compaction_and_fail(mut ch)
+        Channel.close(move ch)
+        std.sys.Net.close(move peer) ?? ()
+    }
+}
+
+test "channel lazy deadline heap emits simultaneous RST_STREAM frames in ascending stream order" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let ch: Channel = cd_open_channel(port)?
+        let peer_res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.accept(listener)?)
+        } catch { e => .Err(e) }
+        let peer: std.os.Fd = match move peer_res {
+            .Ok(fd) => fd,
+            .Err(e) => { Channel.close(move ch); fail e },
+        }
+        let expected: Vec<u32> = []
+        let err: Option<Status> = cd_run_tie_wire(mut ch, mut expected)
+        Channel.close(move ch)
+        let raw: std.bytes.Bytes = cd_read_all(peer)
+        std.sys.Net.close(move peer) ?? ()
+        assert err is .None
+        let got: Vec<u32> = cd_extract_rst_streams(raw)
+        assert got.len() == 9 && got.len() == expected.len()
+        for i in 0u64..expected.len() {
+            assert got[i] == expected[i]
+        }
+    }
+}

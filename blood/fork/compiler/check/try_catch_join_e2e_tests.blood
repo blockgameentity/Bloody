@@ -1,0 +1,609 @@
+/// Caught failures from load to the eval VM: a try's value joins its catch arms' values, a catch
+/// can leave by return, and a defer's action can catch a failure of its own. Each once refused by
+/// the BIR verifier (a landing local typed as the call's result, not its error) or the checker.
+namespace blood.check;
+
+priv struct CheckK2Walk {
+    triple: str
+    entry: blood.query.CloseEntrySeed
+    cone: blood.query.CloseCone
+}
+
+priv struct CheckK2Prepared {
+    entry_id: blood_core.DefId
+    by_name: Map<str, blood_core.DefId>
+    link: blood.query.LinkInputs
+    k2: blood.drive.K2Products
+}
+
+/// Map `blood.query.CloseFinishFault` into `blood.drive.CloseFault`, matching V1's
+/// `close_finish_fault_to_close` so only an actual `MissingRuntime` becomes `MissingRuntime`.
+priv fn check_k2_finish_fault(err: blood.query.CloseFinishFault) -> blood.drive.CloseFault {
+    match err.clone() {
+        blood.query.CloseFinishFault.InvalidTarget { target } => blood.drive.CloseFault.InvalidTarget { target }
+        blood.query.CloseFinishFault.EmptyTests => blood.drive.CloseFault.EmptyTests
+        blood.query.CloseFinishFault.DuplicateUnit { id } => blood.drive.CloseFault.BodyGap { item: "#${id.a}", reason: "duplicate unit id" }
+        blood.query.CloseFinishFault.SymbolCollision { symbol } => blood.drive.CloseFault.SymbolCollision { symbol }
+        blood.query.CloseFinishFault.MissingEntry { hash } => blood.drive.CloseFault.BodyGap { item: "#${hash.a}", reason: "missing entry unit" }
+        blood.query.CloseFinishFault.MissingConstSig { def } => blood.drive.CloseFault.BodyGap { item: "#${def.a}", reason: "missing constant sig row" }
+        blood.query.CloseFinishFault.MissingRuntime { missing } => blood.drive.CloseFault.MissingRuntime { missing }
+        blood.query.CloseFinishFault.MissingRuntimeUnit { name } => blood.drive.CloseFault.BodyGap { item: name, reason: "missing runtime unit" }
+        blood.query.CloseFinishFault.Unsupported { item, gap } => blood.drive.CloseFault.Unsupported { item, gap }
+        blood.query.CloseFinishFault.Malformed { item, at } => blood.drive.CloseFault.Malformed { item, at }
+    }
+}
+
+/// Walk a cold K2 `LinkInputs` cone via the shared `blood.query` helpers, failing closed on any
+/// `ReadFault` or incomplete recorder state before finalization.
+priv fn check_k2_walk(mut ctx: blood.query.WaveRecorder, ready: blood.query.LinkInputs) -> CheckK2Walk fails { blood.eval.Gap } {
+    let roots = ready.request.roots
+    let walked = try {
+        let target = blood.query.close_target(mut ctx)?
+        let library = target.library()
+        if ready.request.state != target.state || ready.request.exports != [blood.query.as_lineage(id) for id in target.exports] {
+            fail blood_core.ReadFault.Inconsistent
+        }
+        let names: blood.query.RowNames = if library { .Header } else if roots is .Tests { .Dispatch } else { .None }
+        let extra_ids = blood.query.close_sort_ids([row.key.id for row in ready.units if row.key.specialization is .None])
+        let cone = blood.query.close_walk_with_extra(mut ctx, blood.query.link_members(roots, target), extra_ids, target, .None, target.state, names)?
+        let entry: blood.query.CloseEntrySeed = if library {
+            blood.query.close_library_seed(ready.request.exports.clone(), ready.units.clone())?
+        } else {
+            match roots {
+                .Main { entry: lin } => {
+                    if cone.units.len() == 0 { fail blood_core.ReadFault.Inconsistent }
+                    .Main { lineage: lin, hash: cone.units[0].id, name: cone.entry.clone() }
+                }
+                .Tests { tests } => blood.query.close_test_seed(mut ctx, tests, cone)?
+            }
+        }
+        CheckK2Walk { triple: target.triple, entry, cone }
+    } catch {
+        _ => fail blood.eval.Gap { what: "k2 closed failed" }
+    }
+    if ctx.invalid || ctx.gap is .Some || ctx.blocked is .Some || ctx.demands.len() != 0 || ctx.peers.len() != 0 {
+        fail blood.eval.Gap { what: "k2 incomplete close" }
+    }
+    walked
+}
+
+/// Finalize a walked K2 cone via `blood.query.finish_closed_program`, preserving its typed
+/// `CloseFinishFault` instead of `blood.query.conduct_close_full`'s `ReadFault.Inconsistent`.
+priv fn check_k2_finish(move walked: CheckK2Walk, ready: blood.query.LinkInputs) -> blood.query.ClosedBundle fails { blood.drive.CloseFault } {
+    let CheckK2Walk { triple, entry, cone } = move walked
+    let syms = blood.query.PureSymbolTable.empty()
+    for lu in cone.units {
+        if lu.symbol is .Some(sym) { syms.base.insert(lu.id, sym.clone()) }
+    }
+    let program = try {
+        blood.query.finish_closed_program(triple, entry, move cone.units, move cone.sigs, syms, cone.constants, cone.bindings)?
+    } catch {
+        err => fail check_k2_finish_fault(err)
+    }
+    program.graph_nodes = ready.graph.clone()
+    if ready.request.roots is .Tests {
+        program.test_cones = ready.cones.clone()
+        program.test_case_plans = ready.cases.clone()
+    }
+    program
+}
+
+/// Close a cold K2 `LinkInputs` selection without collapsing `CloseFinishFault` to `Inconsistent`.
+/// Mirrors `blood.query.conduct_close_full` while keeping `finish_closed_program`'s typed fault.
+pub fn check_k2_close(mut ctx: blood.query.WaveRecorder, ready: blood.query.LinkInputs) -> blood.query.ClosedBundle fails { blood.drive.CloseFault, blood.eval.Gap } {
+    let walked = check_k2_walk(mut ctx, ready)?
+    check_k2_finish(move walked, ready)?
+}
+
+priv fn check_k2_prepare_in(std_files: Vec<(str, str)>, source: str, entry_name: str, caps: u32 = 0) -> CheckK2Prepared needs { std.sys.Fs, std.sys.Process } fails { blood.drive.CloseFault, NotFound, blood.Unsupported, blood.Rejected, blood.eval.Gap } {
+    let cuts = blood.store_v2.Cuts {}
+    try {
+        std.sys.Fs.make_dir_all("/cache")?
+        blood.store_v2.initialize("/store", blood.query.IMAGE_WRITER, blood.query.IMAGE_BRANCH, mut cuts)?
+    } catch {
+        _ => fail blood.eval.Gap { what: "k2 store init" }
+    }
+    let owner = try { blood.store_v2.recover_tip("/store")? } catch {
+        _ => fail blood.eval.Gap { what: "k2 store recover" }
+    }
+    let pkgs: Vec<blood.PkgMeta> = []
+    let names = Map.new<blood.PackageId, str>()
+    let ops: Vec<blood.ingest.DeltaOp> = []
+    if std_files.len() != 0 {
+        let std_meta = blood.PkgMeta {
+            id: blood.PackageId.of_root("std"), trust: .Std, allow_ffi: false, is_root: true,
+            is_external: false, caps: blood.Cap.Unsafe.bit(), test_caps: blood.Cap.Unsafe.bit(),
+            root: "std", entry: "",
+        }
+        names.insert(std_meta.id, "std")
+        pkgs.push(std_meta)
+        for (leaf, text) in std_files {
+            ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: "std/$leaf", batch: "std", text: text.clone() } })
+        }
+    }
+    let app_meta = blood.PkgMeta {
+        id: blood.PackageId.of_root("src"), trust: .User, allow_ffi: false, is_root: true,
+        is_external: false, caps, test_caps: 0, root: "src", entry: "",
+    }
+    names.insert(app_meta.id, "app")
+    pkgs.push(app_meta)
+    ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: "src/app.blood", batch: "app", text: source.clone() } })
+    let delta = blood.ingest.IngestDelta { pkgs: pkgs.clone(), ops }
+    let registry: Vec<blood.drive.V2Decl> = []
+    let sites = blood.drive.ImportSites {}
+    let edits = try {
+        blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, names.clone(), mut registry, mut sites)?
+    } catch {
+        blood.drive.ImportFault.Rejected(fs) => {
+            if fs.len() != 0 && fs[0].diags.len() != 0 { fail blood.Rejected { diags: fs[0].diags.clone() } }
+            fail blood.Unsupported { site: blood.Site.Whole, feature: blood.Feature.Other }
+        }
+        blood.drive.ImportFault.Duplicate(_) => fail blood.Rejected { diags: [] }
+        blood.drive.ImportFault.Query(_) => fail blood.eval.Gap { what: "k2 import query fault" }
+        blood.drive.ImportFault.Malformed(m) => fail blood.eval.Gap { what: "k2 import malformed: $m" }
+    }
+    let _ = try { blood.query.ingest_k2(mut owner, move edits)? } catch {
+        _ => fail blood.eval.Gap { what: "k2 ingest" }
+    }
+    let catalog = try { owner.admit_catalog()? } catch {
+        _ => fail blood.eval.Gap { what: "k2 catalog" }
+    }
+    let by_name = Map.new<str, blood_core.DefId>()
+    let by_id = Map.new<blood_core.DefId, str>()
+    for entry in catalog {
+        let raw = blood.declared_join(entry.name.ns.clone(), entry.name.label.clone())
+        let full = blood.ingest.vis_label(raw)
+        by_name.insert(full.clone(), entry.id)
+        by_id.insert(entry.id, full)
+    }
+    let entry_id = by_name.get_cloned(entry_name) ?? fail NotFound {}
+    let prod = blood.query.member_product(entry_id, .Link)
+    let target0 = blood.query.CloseTarget { triple: blood.drive_core.host_target_triple() }
+    let target = blood.drive.qv2_runtime(mut owner, registry, target0)
+    let req = blood.drive.evidence_request()
+    req.cache_dir = "/cache"
+    req.scope = .Roots([prod])
+    req.index = .Selection
+    req.workers = 1
+    req.mode = .Cold
+    req.copy_answers = true
+    req.parameters.insert(blood.query.close_target_key(), blood_core.packed(target.clone()))
+    for meta in pkgs {
+        if names.get_cloned(meta.id) is .Some(pname) {
+            if meta.trust is .Std && !req.durable.contains(pname) { req.durable.push(pname.clone()) }
+            req.parameters.insert(blood.query.pkg_meta_key(pname), blood_core.packed(meta))
+        }
+    }
+    let cs = try { blood.query.QuerySession.check(move owner, req)? } catch {
+        _ => fail blood.eval.Gap { what: "k2 check" }
+    }
+    defer cs.close()
+    if !cs.is_clean() {
+        let missing_rt: Vec<str> = []
+        let first_fault: Option<blood.drive_core.Fault> = .None
+        let rt_prefix = "missing runtime helper during direct build: "
+        for issue in blood.query.reported_issues(cs.result.issues.view_of()) {
+            if (try blood_core.unpacked<blood.drive_core.Fault>(issue.fault.view_of())).ok() is .Some(f) {
+                if f.why is blood.drive.Why.Rejected { diags } && diags.len() != 0 && diags[0].code is blood.Code.Emit && diags[0].args.len() != 0 {
+                    if diags[0].args[0] is blood.DiagArg.Word { text } && text.starts_with(rt_prefix) {
+                        missing_rt.push(text[rt_prefix.len..text.len].clone())
+                        continue
+                    }
+                }
+                if first_fault is .None {
+                    let item = by_id.get_cloned(issue.member) ?? blood.ingest.vis_label(f.item)
+                    first_fault = .Some(blood.drive_core.Fault { stage: f.stage, item, why: f.why })
+                }
+            }
+        }
+        if first_fault is .Some(fault) { fail blood.drive.CloseFault.Check { fault } }
+        if missing_rt.len() != 0 { fail blood.drive.CloseFault.MissingRuntime { missing: missing_rt } }
+        fail blood.eval.Gap { what: "k2 check refused" }
+    }
+    let link = try { cs.selected_link(prod)? } catch {
+        _ => fail blood.eval.Gap { what: "k2 selected link" }
+    }
+    let k2 = try { blood.drive.k2_close_inputs(mut cs, req, prod)? } catch {
+        _ => fail blood.eval.Gap { what: "k2 close inputs" }
+    }
+    CheckK2Prepared { entry_id, by_name, link, k2 }
+}
+
+priv fn check_k2_link_in(std_files: Vec<(str, str)>, source: str, entry_name: str, caps: u32) -> compiler.BirModule needs { std.sys.Fs, std.sys.Process } fails { blood.drive.CloseFault, NotFound, blood.Unsupported, blood.Rejected, blood.eval.Gap } {
+    let prep = check_k2_prepare_in(std_files, source, entry_name, caps)?
+    let closed = check_k2_close(mut prep.k2.answers, prep.link)?
+    blood.drive.link_test_main(closed)?
+}
+
+/// Load, check, close, and link `entry_name` of an in-memory K2 workspace via `QuerySession`.
+/// `std_files` are `(leaf, source)` files mounted under a `trust: .Std` package when non-empty.
+pub fn check_k2_link(std_files: Vec<(str, str)>, source: str, entry_name: str, caps: u32 = 0) -> compiler.BirModule fails { blood.drive.CloseFault, NotFound, blood.Unsupported, blood.Rejected, blood.eval.Gap } {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            check_k2_link_in(std_files, source, entry_name, caps)?
+        }
+    }
+}
+
+/// Load, check, close, link, and run `entry_name` in the eval VM via K2 `QuerySession`.
+pub fn check_k2_run(std_files: Vec<(str, str)>, source: str, entry_name: str, max_steps: u64, caps: u32 = 0) -> u64 fails { blood.drive.CloseFault, NotFound, blood.Unsupported, blood.Rejected, blood.eval.Gap, blood.eval.Trap } {
+    let m = check_k2_link(std_files, source, entry_name, caps)?
+    let heap = blood.eval.heap_new()
+    let val = blood.eval.run(m, m.entry, [], mut heap, blood.eval.Budget { max_steps })?
+    blood.eval.eval_bits(val)?
+}
+
+/// Load, check, close and run `entry` of a one-file package in the eval VM: the whole pipeline,
+/// so a test can state a program's answer instead of its graph (shared with the pattern tests).
+pub fn tcj_run(source: str, entry_name: str, _seed: u64) -> u64 needs { std.os.Libc } fails { blood.drive.CloseFault, blood.drive.ManifestRefusal, blood.drive_core.StageUnknown, NotFound, blood.drive_core.IoFailed, blood.drive_core.Corrupt, blood.Unsupported, blood.Rejected, std.Malformed, blood.eval.Gap, blood.eval.Trap } {
+    check_k2_run([], source, entry_name, 200000)?
+}
+
+
+/// The run's value, or the stage and gap it was refused with.
+priv fn tcj_status(source: str, seed: u64) -> str {
+    provide { std.os.Libc } {
+        try { "ok ${tcj_run(source, "tcj.entry", seed)?}" } catch {
+            blood.drive.CloseFault.Check { fault } => match fault.why {
+                blood.drive.Why.Unsupported { gap } => "unsupported ${blood.feature_name(gap.feature)} rule ${gap.rule} in ${fault.item}"
+                blood.drive.Why.Rejected { diags } => "rejected ${if diags.len() != 0 { blood.code_name(diags[0].code) } else { "" }} in ${fault.item}"
+                _ => "check fault in ${fault.item}"
+            }
+            blood.drive.CloseFault.Unsupported { item, gap } => "unsupported ${blood.feature_name(gap.feature)} rule ${gap.rule} in $item"
+            blood.Unsupported { feature, rule, .. } => "unsupported ${blood.feature_name(feature)} rule $rule"
+            blood.Rejected { diags } => "rejected ${if diags.len() != 0 { blood.code_name(diags[0].code) } else { "" }}"
+            blood.eval.Trap { .. } => "trap"
+            blood.eval.Gap { what } => "eval gap $what"
+            blood.drive.CloseFault.InvalidBir { item, reason } => "invalid bir $reason in $item"
+            blood.drive.CloseFault.BodyGap { item, reason } => "body gap $reason in $item"
+            blood.drive.CloseFault.MissingRuntime { missing } => "missing runtime ${missing.len()}"
+            blood.drive.CloseFault.Malformed { item, at } => "close malformed $at in $item"
+            NotFound { .. } => "not found"
+            std.Malformed { at } => "malformed $at"
+            blood.drive.CloseFault.ConstEval { item, what } => "const eval $what in $item"
+            blood.drive.CloseFault.SymbolCollision { symbol } => "symbol collision $symbol"
+            blood.drive.CloseFault.InvalidTarget { target } => "invalid target $target"
+            blood.drive.CloseFault.EmptyTests => "empty tests"
+            blood.drive.ManifestRefusal.NamesNothing { .. }
+            | blood.drive.ManifestRefusal.ClaimedTwice { .. }
+            | blood.drive.ManifestRefusal.ManifestMissing { .. }
+            | blood.drive.ManifestRefusal.ManifestIo { .. }
+            | blood.drive.ManifestRefusal.NamesOutsidePackage { .. }
+            | blood.drive.ManifestRefusal.DuplicatePackage { .. }
+            | blood.drive.ManifestRefusal.CapEscalation { .. }
+            | blood.drive.ManifestRefusal.StoreAhead { .. } => "manifest refusal"
+            blood.drive_core.StageUnknown { .. } => "stage unknown"
+            blood.drive_core.IoFailed { .. } => "io failed"
+            blood.drive_core.Corrupt { .. } => "corrupt"
+        }
+    }
+}
+
+priv fn tcj_source(entry: str) -> str {
+    """
+namespace tcj;
+struct Bad { code: u64 }
+fn g(k: u64) -> u64 fails { Bad } { if k > 5u64 { fail Bad { code: k } }; k }
+$entry
+"""
+}
+
+test "a caught failure's value joins the try's value and runs" {
+    let src = tcj_source("fn entry() -> u64 { let a: u64 = try { g(3u64)? } catch { Bad { .. } => 7u64 }; let b: u64 = try { g(9u64)? } catch { Bad { code } => code }; a * 100u64 + b }")
+    assert tcj_status(src, 9101) == "ok 309"
+}
+
+test "a catch arm that returns leaves the try's join unfilled" {
+    let src = tcj_source("fn pick(k: u64) -> u64 { let n: u64 = try { g(k)? } catch { _ => return 50u64 }; if n < 1u64 { 1u64 } else { n } } fn entry() -> u64 { pick(9u64) + pick(2u64) }")
+    assert tcj_status(src, 9102) == "ok 52"
+}
+
+test "a defer's action catches a failure of its own on the way out" {
+    let src = tcj_source("fn entry() -> u64 { let acc: u64 = 1u64; { defer { try { let _ = g(9u64)?; acc = acc * 10u64 + 5u64 } catch { Bad { .. } => { acc = acc * 10u64 + 2u64 } } }; acc = acc * 10u64 + 3u64 }; acc }")
+    assert tcj_status(src, 9103) == "ok 132"
+}
+
+priv fn rec_source(entry: str) -> str {
+    """
+namespace tcj;
+enum Opt<T> { None, Some { value: T } }
+struct L { name: str, n: u64 }
+struct B { a: u64, name: str, native: Opt<L> = Opt.None }
+fn mk(k: u64) -> Opt<(L, u64)> { if k > 5u64 { Opt.None } else { Opt.Some { value: (L { name: "xyz", n: k }, 7u64) } } }
+fn mk1(k: u64) -> Opt<L> { if k > 5u64 { Opt.None } else { Opt.Some { value: L { name: "xyz", n: k } } } }
+$entry
+"""
+}
+
+/// The package has no `std.rt`, so a body holding a `str` stops at link with the runtime missing:
+/// reaching link is the point, as check, access and lowering all took the body first.
+test "a record copies a field of a binding before a later field moves the binding" {
+    let reached = "missing runtime 3"
+    let a = rec_source("fn entry() -> u64 { let p: Opt<L> = mk1(2u64); if p is Opt.Some { value: next } { let b = B { a: next.n, name: next.name.clone(), native: Opt.Some { value: next } }; return b.a + b.name.len }; 0u64 }")
+    assert tcj_status(a, 9104) == reached
+    let b = rec_source("fn entry() -> u64 { let p: Opt<(L, u64)> = mk(2u64); if p is Opt.Some { value: (next, key) } { let b = B { a: key, name: next.name.clone(), native: Opt.Some { value: next } }; return b.a + b.name.len }; 0u64 }")
+    assert tcj_status(b, 9105) == reached
+    let c = rec_source("fn entry() -> u64 { let next: L = L { name: \"xyz\", n: 2u64 }; let b = B { a: next.n, name: \"q\", native: Opt.Some { value: next } }; b.a + b.name.len }")
+    assert tcj_status(c, 9106) == reached
+}
+
+test "nested try/catch inside multi-error binding catch-all propagates original err on both inner success and caught paths" {
+    let src = """
+namespace tcj;
+struct E1 { code: u64 }
+struct E2 { code: u64 }
+struct E3 { code: u64 }
+fn outer_fail(which: u64) -> u64 fails { E1, E2 } {
+    if which == 1u64 { fail E1 { code: 11u64 } }
+    if which == 2u64 { fail E2 { code: 22u64 } }
+    3u64
+}
+fn inner_work(should_fail: bool) -> u64 fails { E3 } {
+    if should_fail { fail E3 { code: 33u64 } }
+    1u64
+}
+fn run_case(which: u64, inner_fails: bool) -> u64 fails { E1, E2 } {
+    try {
+        outer_fail(which)?
+    } catch {
+        err => {
+            let _ = try {
+                let _ = inner_work(inner_fails)?
+                true
+            } catch {
+                E3 { .. } => false
+            }
+            fail err
+        }
+    }
+}
+fn probe(which: u64, inner_fails: bool) -> u64 {
+    try {
+        run_case(which, inner_fails)?
+    } catch {
+        E1 { code } => code
+        E2 { code } => code
+    }
+}
+fn unread_bind(which: u64) -> u64 {
+    try {
+        outer_fail(which)?
+    } catch {
+        _e => 77u64
+    }
+}
+fn entry() -> u64 {
+    let a = probe(1u64, false)
+    let b = probe(1u64, true)
+    let c = probe(2u64, false)
+    let d = probe(2u64, true)
+    let u = unread_bind(1u64) + unread_bind(2u64)
+    a * 1000000u64 + b * 10000u64 + c * 100u64 + d + u
+}
+"""
+    // a=11, b=11, c=22, d=22, u=154 -> 11112222 + 154 = 11112376
+    assert tcj_status(src, 9110) == "ok 11112376"
+}
+
+test "leading-dot variant pattern in catch arm rejects cleanly with unsupported_pattern" {
+    let src = """
+namespace tcj;
+enum Err { Boom { code: u64 } }
+fn f() -> u64 fails { Err } { fail Err.Boom { code: 1u64 } }
+fn entry() -> u64 {
+    try { f()? } catch { .Boom { code } => code }
+}
+"""
+    assert tcj_status(src, 9111) == "rejected unsupported_pattern in tcj.entry"
+}
+
+test "nested match move consumes bits-only linear payload and sibling fields cleanly" {
+    let src = """
+namespace tcj;
+linear struct Token { id: u64 }
+fn consume(move t: Token) -> u64 {
+    let Token { id } = move t
+    id
+}
+enum SendError<T> { Full { item: T }, Closed { item: T } }
+enum Res<T, E> { Ok { value: T }, Err { error: E } }
+struct Pair<T> { inner: SendError<T>, tag: u64 }
+enum Outer<T> { Pair { inner: SendError<T>, tag: u64 }, Empty }
+fn handle_res(move res: Res<(), SendError<Token>>) -> u64 {
+    match move res {
+        .Ok(_) => 1u64
+        .Err(SendError.Full { item }) => 100u64 + consume(move item)
+        .Err(SendError.Closed { item }) => 200u64 + consume(move item)
+    }
+}
+fn handle_pair(move p: Pair<Token>) -> u64 {
+    match move p {
+        Pair { inner: .Full { item }, tag } => tag * 10u64 + consume(move item)
+        Pair { inner: .Closed { item }, tag } => tag * 20u64 + consume(move item)
+    }
+}
+fn handle_outer(move o: Outer<Token>) -> u64 {
+    match move o {
+        .Pair { inner: .Full { item }, tag } => tag * 100u64 + consume(move item)
+        .Pair { inner: .Closed { item }, tag } => tag * 200u64 + consume(move item)
+        .Empty => 5u64
+    }
+}
+fn entry() -> u64 {
+    let a = handle_res(Res.Ok { value: () })
+    let b = handle_res(Res.Err { error: SendError.Full { item: Token { id: 7u64 } } })
+    let c = handle_res(Res.Err { error: SendError.Closed { item: Token { id: 9u64 } } })
+    let d = handle_pair(Pair { inner: SendError.Full { item: Token { id: 3u64 } }, tag: 4u64 })
+    let e = handle_outer(Outer.Pair { inner: SendError.Closed { item: Token { id: 6u64 } }, tag: 2u64 })
+    // 1 + 107 + 209 + 43 + 406 = 766
+    a + b + c + d + e
+}
+"""
+    assert tcj_status(src, 9112) == "ok 766"
+}
+
+test "nested match move consumes buffer-owning linear payload and rejects double consume" {
+    let ok_src = """
+namespace tcj;
+linear struct Packet { name: str, id: u64 }
+fn consume_pkt(move p: Packet) -> u64 {
+    let Packet { name, id } = move p
+    id + name.len
+}
+enum SendError<T> { Full { item: T }, Closed { item: T } }
+enum Res<T, E> { Ok { value: T }, Err { error: E } }
+enum Outer<T> { Pair { inner: SendError<T>, tag: u64 }, Empty }
+fn handle_res(move res: Res<(), SendError<Packet>>) -> u64 {
+    match move res {
+        .Ok(_) => 1u64
+        .Err(SendError.Full { item }) => 10u64 + consume_pkt(move item)
+        .Err(SendError.Closed { item }) => 20u64 + consume_pkt(move item)
+    }
+}
+fn handle_outer(move o: Outer<Packet>) -> u64 {
+    match move o {
+        .Pair { inner: .Full { item }, tag } => tag + consume_pkt(move item)
+        .Pair { inner: .Closed { item }, tag } => tag + consume_pkt(move item)
+        .Empty => 0u64
+    }
+}
+fn entry() -> u64 {
+    let s1: str = "hello"
+    let s2: str = "world!"
+    let a = handle_res(Res.Err { error: SendError.Full { item: Packet { name: s1, id: 5u64 } } })
+    let b = handle_outer(Outer.Pair { inner: SendError.Closed { item: Packet { name: s2, id: 8u64 } }, tag: 3u64 })
+    a + b
+}
+"""
+    // Heap-owning str drops need runtime intrinsics absent in the standalone mini-package; reaching
+    // missing runtime (or ok 37) proves check, own, plan_unit, and verify_bir_own all accepted!
+    let status_ok = tcj_status(ok_src, 9113)
+    assert status_ok == "ok 37" || status_ok.starts_with("missing runtime ")
+
+    let dup_src = """
+namespace tcj;
+linear struct Token { id: u64 }
+fn consume(move t: Token) -> u64 {
+    let Token { id } = move t
+    id
+}
+enum SendError<T> { Full { item: T }, Closed { item: T } }
+enum Res<T, E> { Ok { value: T }, Err { error: E } }
+fn bad(move res: Res<(), SendError<Token>>) -> u64 {
+    match move res {
+        .Ok(_) => 0u64
+        .Err(SendError.Full { item }) => consume(move item) + consume(move item)
+        .Err(SendError.Closed { item }) => consume(move item)
+    }
+}
+fn entry() -> u64 {
+    bad(Res.Err { error: SendError.Full { item: Token { id: 1u64 } } })
+}
+"""
+    assert tcj_status(dup_src, 9114) == "rejected use_after_move in tcj.bad"
+}
+
+test "BIR OwnRule wire codes stay non-zero, disjoint from PartialGap, and render exact rule detail" {
+    let rules: Vec<blood.prove.OwnRule> = [
+        blood.prove.OwnRule.Missing, blood.prove.OwnRule.Dimensions,
+        blood.prove.OwnRule.BorrowedDef, blood.prove.OwnRule.BorrowedReturn,
+        blood.prove.OwnRule.HoleAtDrop, blood.prove.OwnRule.HoleAtReturn,
+        blood.prove.OwnRule.FillOccupied, blood.prove.OwnRule.LivenessMismatch,
+        blood.prove.OwnRule.SlotMismatch, blood.prove.OwnRule.UseUninit,
+        blood.prove.OwnRule.BorrowedWrite, blood.prove.OwnRule.LenderKilled,
+        blood.prove.OwnRule.BorrowWithoutLoan, blood.prove.OwnRule.LinearAtExit,
+    ]
+    for r in rules {
+        let code = blood.prove.own_rule_code(r)
+        assert code > blood.BIR_OWN_RULE_BASE
+        assert blood.partial_gap_reason(code) is Option.None
+        let text = blood.bir_own_rule_text(code)
+        assert text != "" && text.contains("BIR ownership rule ")
+        let gap = blood.Unsupported { feature: blood.Feature.Ownership, site: blood.Site.Expr { id: 7u32 }, rule: code }
+        assert blood.drive_core.unsupported_detail(gap, Option<blood.Presentation>.None) == text
+    }
+    assert blood.bir_own_rule_text(blood.prove.own_rule_code(blood.prove.OwnRule.HoleAtDrop)).contains("HoleAtDrop")
+    assert blood.bir_own_rule_text(0u32) == ""
+}
+
+priv fn check_k2_close_fault_tag(err: blood.drive.CloseFault) -> str {
+    match err {
+        blood.drive.CloseFault.MissingRuntime { missing } => "missing runtime ${missing.len()}"
+        blood.drive.CloseFault.SymbolCollision { symbol } => "symbol collision $symbol"
+        blood.drive.CloseFault.BodyGap { item, reason } => "body gap $reason in $item"
+        blood.drive.CloseFault.InvalidTarget { target } => "invalid target $target"
+        blood.drive.CloseFault.EmptyTests => "empty tests"
+        blood.drive.CloseFault.Unsupported { item, .. } => "unsupported in $item"
+        blood.drive.CloseFault.Malformed { item, at } => "close malformed $at in $item"
+        blood.drive.CloseFault.Check { fault } => "check fault in ${fault.item}"
+        blood.drive.CloseFault.InvalidBir { item, reason } => "invalid bir $reason in $item"
+        blood.drive.CloseFault.ConstEval { item, what } => "const eval $what in $item"
+    }
+}
+
+priv fn check_k2_close_tag(mut ctx: blood.query.WaveRecorder, ready: blood.query.LinkInputs) -> str {
+    try {
+        let _ = check_k2_close(mut ctx, ready)?
+        "ok"
+    } catch {
+        blood.eval.Gap { what } => "eval gap $what"
+        err => check_k2_close_fault_tag(err)
+    }
+}
+
+priv fn check_k2_finish_tag(move walked: CheckK2Walk, ready: blood.query.LinkInputs) -> str {
+    try {
+        let _ = check_k2_finish(move walked, ready)?
+        "ok"
+    } catch {
+        err => check_k2_close_fault_tag(err)
+    }
+}
+
+test "check_k2_close preserves typed close faults instead of masking them as missing runtime" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let src = rec_source("fn helper() -> u64 { let next: L = L { name: \"xyz\", n: 2u64 }; let b = B { a: next.n, name: next.name.clone(), native: Opt.Some { value: next } }; b.a + b.name.len } fn entry() -> u64 { helper() }")
+            let prep = check_k2_prepare_in([], src, "tcj.entry")?
+            let helper_id = prep.by_name.get_cloned("tcj.helper") ?? fail NotFound {}
+            let entry_binding = prep.k2.answers.inputs.get_cloned(blood.store_v2.member(prep.entry_id, .Binding)) ?? fail NotFound {}
+
+            // Baseline: an actual `MissingRuntime` with 3 unbound string helpers.
+            let base_ctx = prep.k2.answers.clone()
+            assert check_k2_close_tag(mut base_ctx, prep.link) == "missing runtime 3"
+
+            // Symbol collision on the same 3-missing-helper fixture: `conduct_close_full` collapses
+            // it to `Inconsistent`, while `check_k2_close` reports `SymbolCollision`.
+            let sym_ctx = prep.k2.answers.clone()
+            sym_ctx.inputs.insert(blood.store_v2.member(helper_id, .Binding), entry_binding)
+            let raw_sym_ctx = sym_ctx.clone()
+            let collapsed = (try blood.query.conduct_close_full(mut raw_sym_ctx, prep.link)) is .Err(blood_core.ReadFault.Inconsistent)
+            assert collapsed
+            assert check_k2_close_tag(mut sym_ctx, prep.link) == "symbol collision app:tcj.entry"
+
+            // Non-finish `ReadFault.Inconsistent` on the same fixture fails as `eval gap`, never `missing runtime`.
+            let bad_link = prep.link.clone()
+            bad_link.request.state = .Some(prep.entry_id)
+            let state_ctx = prep.k2.answers.clone()
+            assert check_k2_close_tag(mut state_ctx, bad_link) == "eval gap k2 closed failed"
+
+            // Duplicate unit on the same walked cone fails as `duplicate unit id`, never `missing runtime`.
+            let dup_ctx = prep.k2.answers.clone()
+            let dup_walk = check_k2_walk(mut dup_ctx, prep.link)?
+            let dup_unit = dup_walk.cone.units[0].clone()
+            dup_walk.cone.units.push(dup_unit)
+            assert check_k2_finish_tag(move dup_walk, prep.link).starts_with("body gap duplicate unit id in #")
+
+            // Invalid target and missing runtime unit on the same cone keep their exact fault variants.
+            let tgt_ctx = prep.k2.answers.clone()
+            let tgt_walk = check_k2_walk(mut tgt_ctx, prep.link)?
+            tgt_walk.triple = "bogus-triple"
+            assert check_k2_finish_tag(move tgt_walk, prep.link) == "invalid target bogus-triple"
+
+            let rtu_ctx = prep.k2.answers.clone()
+            let rtu_walk = check_k2_walk(mut rtu_ctx, prep.link)?
+            rtu_walk.cone.bindings.push(blood.link.RtBinding { name: "std.rt.bogus", id: blood.zero_hash() })
+            assert check_k2_finish_tag(move rtu_walk, prep.link) == "body gap missing runtime unit in std.rt.bogus"
+        }
+    }
+}

@@ -1,0 +1,753 @@
+/// Patterns, coverage and `match`. Owned by the match child.
+namespace blood.check;
+
+/// Slice (`[a, ..rest]`) and range (`a..=b`) patterns are gone from the language; the parser
+/// refuses them, and a `std.meta.Pat` a deriver builds with either is refused here.
+priv const PAT_GONE_MSG: str = "Blood has no slice or range patterns: test the length and index (`xs.len()`, `xs[i]`), or guard a range (`x if x >= a && x <= b`)"
+
+pub enum PatTestOp { Tag { tag: u64 }, Bits { bits: u64, ty: blood.TyId }, Text { value: str, ty: blood.TyId } }
+
+pub enum PatCond { Bits { bits: u64, ty: blood.TyId }, Text { value: str, ty: blood.TyId } }
+@derive(Copy)
+pub enum PatInput { View, Consume }
+pub struct PatPlace { path: Vec<VStep>, t: blood.TyId, local: Option<u32> = Option<u32>.None, input: PatInput = PatInput.View, borrow: bool = false }
+/// One independently staged leaf operand of a split tuple literal scrutinee.
+/// `path` holds the 0-based tuple field indices from the scrutinee root to this leaf.
+pub struct PatColumn { path: Vec<u32>, local: u32, t: blood.TyId, input: PatInput = PatInput.View, borrow: bool = false }
+
+priv fn pat_path_matches_col(path: Vec<VStep>, col_path: Vec<u32>, exact: bool) -> bool {
+    if exact { if path.len() != col_path.len() { return false } }
+    else if path.len() < col_path.len() { return false }
+    for i in 0..col_path.len() {
+        match path[i] {
+            VStep.Field { index, .. } if index == col_path[i] => ()
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn pat_col_starts_with(col_path: Vec<u32>, prefix: Vec<VStep>) -> bool {
+    if col_path.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        match prefix[i] {
+            VStep.Field { index, .. } if index == col_path[i] => ()
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Index of the split tuple column matching `path` (exact when `exact`, else its unique prefix).
+pub fn pat_find_col(cols: Vec<PatColumn>, path: Vec<VStep>, exact: bool) -> Option<u64> {
+    for i in 0..cols.len() {
+        if pat_path_matches_col(path, cols[i].path, exact) { return .Some(i) }
+    }
+    .None
+}
+pub struct PatTest { place: PatPlace, op: PatTestOp }
+pub struct PatSlot { name: str, place: PatPlace, pres_local: Option<u32> = Option<u32>.None }
+pub struct PatRow { tests: Vec<PatTest>, slots: Vec<PatSlot> }
+pub struct PatPlan { normalized: Pat, rows: Vec<PatRow> }
+
+pub fn pat_node(types: blood.Types, t: blood.TyId, at: blood.Site) -> blood.TyNode fails { blood.Unsupported } {
+    if blood.Ordinal.index(t) >= types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
+    types.nodes[blood.Ordinal.index(t)].clone()
+}
+
+pub fn pat_type_arg(types: blood.Types, t: blood.TyId) -> blood.DiagArg { blood.DiagArg.Ty { ty: blood.detach_ty(types, t) } }
+
+pub fn pat_place(parent: PatPlace, step: VStep, t: blood.TyId) -> PatPlace {
+    let path = parent.path.clone()
+    path.push(step)
+    PatPlace { path, t, ..parent }
+}
+
+/// The hidden local a pattern stages its scrutinee in. `exit`: whether every way through the
+/// pattern takes the value apart, which the ownership pass reads off the local's role.
+pub fn pat_root(mut s: State, t: blood.TyId, exit: blood.PatternExit) -> u32 {
+    new_local_as(mut s, blood.cfg.CfgLocal { ty: t, binder: blood.Binder.View, role: blood.LocalRole.PatternRoot { exit } })
+}
+
+/// Read an indexed enum from its place, as for a field projection. A bare `Get`
+/// would materialize `BufGet`, hiding the lender from pattern view promotion.
+/// Redirecting a `for` loop binder via `coerce_loop_element` runs for every enum
+/// `PatternRoot { exit: Whole }`, even when no payload is lent: it allocates an
+/// alias local and turns a source write before returning a match on the binder
+/// into `AliasedLoopSource`.
+priv fn pat_root_source(env: Env, mut s: State, value: u32) -> u32 {
+    if value.to_u64() >= s.vals.len() { return value }
+    if s.loops.len() == 0 && !(s.vals[value.to_u64()].shape is .Get) { return value }
+    let t = v_ty(s, value)
+    if !pat_view_is_enum(env, s.b.g.types, t) || !coerce_addressable(s, value) { return value }
+    let origin = v_origin(s, value)
+    if s.vals[value.to_u64()].shape is .Get {
+        return v_new(mut s, .Project { base: value, path: [] }, t, origin)
+    }
+    coerce_loop_element(mut s, value, t, origin)
+}
+
+/// A variant with only ignored fields tests the tag, just like a bare variant.
+priv fn pat_tag_only(pats: Vec<std.meta.PatNode>, p: std.meta.Pat, trail: PatTrail) -> bool {
+    let .Some(next) = trail.fresh(p, pats) else { return false }
+    match pats[p.id] {
+        std.meta.PatNode.Wildcard | std.meta.PatNode.Bare | std.meta.PatNode.Const => true
+        std.meta.PatNode.Variant { fields } => {
+            for f in fields { if f.pat.id >= pats.len() || !(pats[f.pat.id] is std.meta.PatNode.Wildcard) { break false } } else { true }
+        }
+        std.meta.PatNode.Or { alts } => {
+            for alt in alts { if !pat_tag_only(pats, alt, next) { break false } } else { true }
+        }
+        _ => false
+    }
+}
+
+/// A borrowed read still stages the whole enum in a PatternRoot. Stage a view instead when
+/// a payload may contain an inline cell, including a type parameter specialized to a Mutex.
+/// The switch can read the tag through the view. Explicit moves and copies keep their access.
+priv fn pat_tag_view(env: Env, mut s: State, value: u32, t: blood.TyId, pats: Vec<std.meta.Pat>) -> (u32, blood.TyId) fails { blood.Rejected, blood.Unsupported } {
+    if !coerce_addressable(s, value) || !pat_view_is_enum(env, s.b.g.types, t) { return (value, t) }
+    for p in pats { if !pat_tag_only(env.d.pats, p, PatTrail { ids: [] }) { return (value, t) } }
+    if !pat_view_has_inline_cell(env, s.b.g.types, t, true) { return (value, t) }
+    let origin = v_origin(s, value)
+    let vt = ty(mut s, blood.TyNode.View { elem: t }, site(origin))?
+    (coerce_view(env, mut s, value, vt, blood.Binder.View, origin)?, vt)
+}
+
+/// Whether pattern `p` takes a struct or an enum apart: it names the struct or a variant, in
+/// every alternative. A binding or `_` leaves the value whole. A bare name that resolved to an
+/// item (`Const`) takes it apart too when that item is a struct — `let http.Response {} = r` — and
+/// a `const` tests a scalar, which is copy, so the staged root is never the one that must be spent.
+pub fn pat_opens(pats: Vec<std.meta.PatNode>, p: std.meta.Pat, trail: PatTrail) -> bool {
+    if (trail.fresh(p, pats)) is .Some(value) {
+        match pats[p.id] {
+            std.meta.PatNode.Struct | std.meta.PatNode.Variant | std.meta.PatNode.Const { .. } | std.meta.PatNode.Bare => true
+            std.meta.PatNode.Or { alts } => { for alt in alts { if !pat_opens(pats, alt, value) { break false } } else { true } }
+            _ => false
+        }
+    } else { false }
+}
+
+/// Whether a pattern with normal form `p` matches every value of type `t`: a wildcard written
+/// after it could never be reached.
+pub fn pat_total(env: Env, mut s: State, t: blood.TyId, p: Pat, at: blood.Site) -> bool fails { blood.Unsupported } {
+    let shape = column_for(env, mut s, t, [p.clone()], at)?
+    unreachable_arms([Arm { pattern: p.clone(), guarded: false }, Arm { pattern: Pat.Wild, guarded: false }], shape).contains(1)
+}
+
+priv const PAT_MAX_ROWS: u64 = 1024
+
+priv fn pat_product(left: Vec<PatRow>, right: Vec<PatRow>, at: blood.Site) -> Vec<PatRow> fails { blood.Unsupported, blood.Rejected } {
+    let out: Vec<PatRow> = []
+    for x in left { for y in right {
+        if out.len() >= PAT_MAX_ROWS { fail gap(at, .Budget) }
+        let slots = x.slots.clone()
+        for b in y.slots {
+            for a in x.slots { if a.name == b.name { fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: b.name.clone() }]) } }
+            slots.push(b.clone())
+        }
+        let tests = x.tests.clone()
+        tests.append_cloned(y.tests)
+        out.push(PatRow { tests, slots })
+    } }
+    out
+}
+
+priv fn pat_slot(slots: Vec<PatSlot>, name: str, at: blood.Site) -> PatSlot fails { blood.Rejected } {
+    for b in slots { if b.name == name { break b.clone() } } else { fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: name.clone() }]) }
+}
+
+priv fn pat_or_append(
+    env: Env,
+    mut s: State,
+    mut rows: Vec<PatRow>,
+    mut shapes: Vec<Pat>,
+    move part: PatPlan,
+    at: blood.Site,
+) fails { blood.Unsupported, blood.Rejected } {
+    let PatPlan { normalized, rows: part_rows } = move part
+    for row in move part_rows {
+        if rows.len() != 0 {
+            let expected = rows[0].slots
+            if expected.len() != row.slots.len() { fail reject(at, .UnsupportedPattern, []) }
+            for b in row.slots {
+                let first = pat_slot(expected, b.name, at)?
+                expect_same(env, s.b.g.types, first.place.t, b.place.t, .Exact, at)?
+                let first_consume = first.place.input is .Consume
+                let cur_consume = b.place.input is .Consume
+                if first_consume != cur_consume && ref_linear(env, mut s, first.place.t, at)? {
+                    fail reject(at, .LinearCopy, [.Word("or-pattern cannot bind linear value `${b.name}` from both an owned and a borrowed part of the scrutinee: split it into separate arms or tests")])
+                }
+            }
+        }
+        if rows.len() >= PAT_MAX_ROWS { fail gap(at, .Budget) }
+        rows.push(move row)
+    }
+    shapes.push(move normalized)
+}
+
+priv fn pat_or(
+    env: Env,
+    mut s: State,
+    alts: Vec<std.meta.Pat>,
+    place: PatPlace,
+    cols: Vec<PatColumn>,
+    at: blood.Site,
+    trail: PatTrail,
+) -> PatPlan fails { blood.Unsupported, blood.Rejected } {
+    if alts.len() < 2 { fail missing(at, .Malformed) }
+    if alts.len() > PAT_MAX_ROWS { fail gap(at, .Budget) }
+    let rows: Vec<PatRow> = Vec.with_capacity(alts.len())
+    let shapes: Vec<Pat> = Vec.with_capacity(alts.len())
+    for p in alts {
+        let part = pat_walk_cols(env, mut s, p, place, cols, at, trail)?
+        pat_or_append(env, mut s, mut rows, mut shapes, move part, at)?
+    }
+    PatPlan { normalized: Pat.Or { alts: shapes }, rows }
+}
+
+priv fn pat_fields(env: Env, mut s: State, dest: Target, sub: Subst, ctor: Ctor, decl: Vec<blood.SigField>, fields: Vec<std.meta.PatField>, place: PatPlace, at: blood.Site, trail: PatTrail) -> PatPlan fails { blood.Unsupported, blood.Rejected } {
+    let args: Vec<Pat> = Vec.filled(decl.len(), Pat.Wild)
+    let tests: Vec<PatTest> = match ctor {
+        Ctor.Variant { index, .. } => [PatTest { place: place.clone(), op: PatTestOp.Tag { tag: index } }]
+        _ => []
+    }
+    let rows: Vec<PatRow> = [PatRow { tests, slots: [] }]
+    let taken: Vec<bool> = Vec.filled(decl.len(), false)
+    let next: u64 = 0
+    for f in fields {
+        // Declaration-ordered (including positional) fields hit in O(1); reordered, sparse,
+        // duplicate, and Rule P' single-field patterns fall back to `pat_field_index`.
+        let i: u64 = if next < decl.len() && decl[next].name == f.name {
+            next
+        } else {
+            pat_field_index(decl, f.name) ?? fail reject(at, .UnknownField, [.Word { text: f.name.clone() }])
+        }
+        if taken[i] { fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: f.name.clone() }]) }
+        taken[i] = true
+        next = i + 1
+        let t = import_inst(env, mut s, dest.sig.types, dest.path, decl[i].ty, sub, at)?
+        let step: VStep = match ctor {
+            Ctor.Variant { index, .. } => VStep.VariantField { variant: index.to_u32(), index: i.to_u32(), ty: t }
+            _ => VStep.Field { index: i.to_u32(), ty: t }
+        }
+        let part = pat_walk(env, mut s, f.pat, pat_place(place, step, t), at, trail)?
+        // Skip the identity product for bare wildcards so wide unit-padded patterns avoid cloning `rows`.
+        if part.rows.len() != 1 || !part.rows[0].slots.is_empty() || !part.rows[0].tests.is_empty() {
+            rows = pat_product(rows, part.rows, at)?
+        }
+        args[i] = part.normalized
+    }
+    if place.input is PatInput.Consume {
+        for k in 0..decl.len() {
+            if !taken[k] {
+                let t = import_inst(env, mut s, dest.sig.types, dest.path, decl[k].ty, sub, at)?
+                pat_discard(env, mut s, t, at)?
+            }
+        }
+    }
+    PatPlan { normalized: Pat.Ctor { ctor: ctor.clone(), args }, rows }
+}
+
+/// The declared field a written pattern field names: by name, or by position `"k"`, which
+/// also names a variant's sole field (Rule P′: `Option.Some(v)` on `Some { value: T }`).
+priv fn pat_field_index(decl: Vec<blood.SigField>, name: str) -> Option<u64> {
+    for i in 0..decl.len() { if decl[i].name == name { return .Some(i) } }
+    if name == "0" && decl.len() == 1 { .Some(0) } else { .None }
+}
+
+priv fn pat_discard(env: Env, mut s: State, t: blood.TyId, at: blood.Site) fails { blood.Unsupported, blood.Rejected } {
+    if ref_linear(env, mut s, t, at)? { fail reject(at, blood.Code.LinearNotConsumed, []) }
+}
+
+/// A pattern that names its own definition (`DefRef.SelfRef`) inside an impl names the type the
+/// impl is for, never the impl's row: the nominal `assign_self_path` reads off its self type. A
+/// function or a test has no such type, so the pattern is refused as written.
+priv fn pat_self_target_override(env: Env, dest: Target, at: blood.Site) -> Option<Target> fails { blood.Unsupported, blood.Rejected } {
+    if dest.path.slots.len() != 0 || dest.sig.node is blood.SigNode.Struct || dest.sig.node is blood.SigNode.Enum { return Option.None }
+    let path = assign_self_path(env) ?? fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: "Self" }])
+    if path.slots.len() == 0 { fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: "Self" }]) }
+    let sig = nominal_sig(env, path, at)?
+    Option.Some(Target { callee: blood.Callee.Slot { slot: path.slots[0] }, path, sig })
+}
+
+priv fn pat_self_target(env: Env, dest: Target, at: blood.Site) -> Target fails { blood.Unsupported, blood.Rejected } {
+    pat_self_target_override(env, dest, at)? ?? dest.clone()
+}
+
+
+/// A pattern on a `view T` tests the `T` it views: its constructor ids match `pat_column`'s.
+pub fn pat_nominal(env: Env, mut s: State, named: Target, variant: Option<str>, fields: Vec<std.meta.PatField>, place: PatPlace, at: blood.Site, trail: PatTrail) -> PatPlan fails { blood.Unsupported, blood.Rejected } {
+    match pat_self_target_override(env, named, at)? {
+        Option.Some(resolved) => pat_nominal_resolved(env, mut s, resolved, variant, fields, place, at, trail)?
+        Option.None => pat_nominal_resolved(env, mut s, named, variant, fields, place, at, trail)?
+    }
+}
+
+/// The most variants that `error_pattern` and `pat_enum_struct_error` list in full.
+priv const PATTERN_VARIANTS: u64 = 4
+
+@derive(Copy)
+priv enum VariantCover { All, Partial }
+
+@derive(Copy)
+priv enum VariantFields { Bare, Wildcard }
+
+@derive(Copy)
+priv enum CatchAllSlot { Here, FinalArm, PassOn, OpenRow }
+
+@derive(Copy)
+priv enum EnumStructSite {
+    Match { no_discard: bool },
+    Catch(CatchAllSlot),
+}
+
+priv struct EnumVariantPatterns {
+    priv items: Vec<str>
+    priv cover: VariantCover
+}
+
+/// Collect up to `PATTERN_VARIANTS` matchable variant patterns for `owner`, stopping once a
+/// partial two-variant example is known. Uses `agg_variant_is_private` and `ownership.is_linear()`
+/// (matching `blood.resolve.privacy_sealed`'s `.Consume` arm) to stay linear in `variants.len()`.
+/// `fields` is `.Wildcard` only for `catch` so consuming linear `match` hints stay valid.
+priv fn pat_enum_variant_patterns(
+    sealed: bool,
+    ownership: blood.DeclOwnership,
+    owner: Option<str>,
+    variants: [blood.SigVariant],
+    fields: VariantFields,
+) -> EnumVariantPatterns {
+    if variants.is_empty() || (sealed && ownership.is_linear()) {
+        return EnumVariantPatterns { items: [], cover: .Partial }
+    }
+    let owner_leaf = match owner {
+        .Some(name) => {
+            let ns = call_before_last_dot(name)
+            let leaf: u64 = if ns.is_empty() { 0 } else { ns.len() + 1 }
+            name[leaf..name.len()]
+        }
+        .None => ""
+    }
+    let items: Vec<str> = []
+    let cover: VariantCover = if variants.len() > PATTERN_VARIANTS { .Partial } else { .All }
+    for v in variants {
+        if cover is .Partial && items.len() >= 2 { break }
+        if sealed && agg_variant_is_private(v) {
+            cover = .Partial
+            continue
+        }
+        let item = match owner {
+            .Some(name) => {
+                // A path such as `IO.eof` reads as a field, not as a variant.
+                if !blood.resolve.nominal_spelling(owner_leaf, v.name) {
+                    cover = .Partial
+                    continue
+                }
+                let variant = blood.print.escape_path("$name.${v.name}")
+                if fields is .Wildcard && !v.fields.is_empty() {
+                    "$variant { .. }"
+                } else {
+                    variant
+                }
+            }
+            .None => blood.print.escape_path(v.name)
+        }
+        items.push(item)
+    }
+    EnumVariantPatterns { items, cover }
+}
+
+priv fn pat_catch_enum_actions(
+    collected: EnumVariantPatterns,
+    owner: Option<str>,
+    catch_all: CatchAllSlot,
+) -> str {
+    let tail = "bind it directly, or match with `_`"
+    let sep_arm = "a separate final `e` or `_` arm"
+    let count = collected.items.len()
+    if count == 0 {
+        return match catch_all {
+            .Here => tail
+            .FinalArm => "handle remaining errors in $sep_arm"
+            .PassOn => "replace `_ => ?` with $sep_arm"
+            .OpenRow => {
+                let msg = "keep `_ => ?` and either drop this arm to forward the error "
+                msg.push("or catch the opaque call in a separate `try` without the `fails E` call")
+                msg
+            }
+        }
+    }
+    let allow_here = catch_all is .Here
+    let conj = if allow_here { "" } else { "or " }
+    let body = if owner is .None {
+        if count >= 2 { "name a variant, ${conj}combine variants with `|`" }
+        else if collected.cover is .All { "name the variant" }
+        else { "name a variant" }
+    } else if count == 1 {
+        let one = collected.items[0]
+        if collected.cover is .All { "name the variant `$one`" }
+        else { "name a variant (such as `$one`)" }
+    } else if collected.cover is .All {
+        let first = collected.items[0]
+        let all_pat = std.text.join(collected.items, " | ")
+        "name a variant (such as `$first`), ${conj}match all variants with `$all_pat`"
+    } else {
+        let pair = "${collected.items[0]} | ${collected.items[1]}"
+        "combine variants with `|` (such as `$pair`)"
+    }
+    if allow_here { "$body, $tail" } else { body }
+}
+
+/// Refuse `E { .. }` on an enum, naming variants this body may write in full (a `catch` arm takes
+/// no leading-dot form). A body that may write no variant is not told to name one: outside its
+/// home, an enum declared `linear` (`ownership`) hides them all. For `.Match`, `no_discard` marks a
+/// consuming match on a non-discardable type (`ref_linear`) and omits `_`; for `.Catch`, variant
+/// or-patterns are shown and inline catch-all advice is gated on `CatchAllSlot.Here`.
+priv fn pat_enum_struct_error(
+    env: Env,
+    owner: blood.SlotPath,
+    variants: [blood.SigVariant],
+    ownership: blood.DeclOwnership,
+    kind: EnumStructSite,
+    at: blood.Site,
+) -> blood.Rejected fails { blood.Unsupported } {
+    let name_opt = call_target_name(env, owner)
+    let sealed = agg_build_sealed(env, owner, at)?
+    let fields: VariantFields = if kind is .Catch { .Wildcard } else { .Bare }
+    let collected = pat_enum_variant_patterns(sealed, ownership, name_opt, variants, fields)
+    let actions = match kind {
+        .Match { no_discard } => {
+            let tail = "bind it directly, or match with `_`"
+            if collected.items.is_empty() {
+                if no_discard { "bind it directly" } else { tail }
+            } else {
+                let example = if name_opt is .Some {
+                    " (such as `${collected.items[0]}`)"
+                } else { "" }
+                if no_discard { "name a variant$example, or bind it directly" }
+                else { "name a variant$example, $tail" }
+            }
+        }
+        .Catch(catch_all) => pat_catch_enum_actions(collected, name_opt, catch_all)
+    }
+    let subject = match name_opt {
+        .Some(name) => "`${blood.print.escape_path(name)}` is an enum and"
+        .None => "an enum"
+    }
+    let text = "$subject cannot be matched with a struct pattern: $actions"
+    reject(at, .UnsupportedPattern, [.Word(text)])
+}
+
+priv fn pat_nominal_resolved(env: Env, mut s: State, dest: Target, variant: Option<str>, fields: Vec<std.meta.PatField>, place: PatPlace, at: blood.Site, trail: PatTrail) -> PatPlan fails { blood.Unsupported, blood.Rejected } {
+    let t = pat_peel_views(s.b.g.types, place.t, at)?
+    let id = blood.Ordinal.index(t)
+    let sub: Subst = if dest.sig.generics.len() != 0 {
+        if id >= s.b.g.types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
+        if s.b.g.types.nodes[id] is blood.TyNode.Named { nominal_subst(env, s, t, at)? } else { args_subst([]) }
+    } else { args_subst([]) }
+    let want = ty(mut s, blood.TyNode.Named { slot: dest.path.clone(), args: subst_args(sub) }, at)?
+    expect_same(env, s.b.g.types, t, want, Rel.Read, at)?
+    match (dest.sig.node, variant) {
+        (blood.SigNode.Enum { variants, .. }, .Some(vname)) => {
+            let index: u64 = for k in 0..variants.len() { if variants[k].name == vname { break k } } else { fail agg_variant_miss(env, dest.path, vname, variants, at)? }
+            pat_fields(env, mut s, dest, sub, Ctor.Variant { id, index }, variants[index].fields, fields, place, at, trail)?
+        }
+        (blood.SigNode.Struct { repr: blood.StructRepr.Union, .. }, .None) => fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: "a @repr(C, union) is read one member at a time (`u.i`), never destructured: its members share one set of bytes" }])
+        (blood.SigNode.Struct { fields: decl, .. }, .None) => {
+            pat_fields(env, mut s, dest, sub, Ctor.Struct { id }, decl, fields, place, at, trail)?
+        }
+        (blood.SigNode.Struct { .. }, .Some(vname)) => fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: vname.clone() }])
+        (blood.SigNode.Enum { variants, ownership, .. }, .None) => {
+            let no_discard = place.input is PatInput.Consume && ref_linear(env, mut s, place.t, at)?
+            fail pat_enum_struct_error(
+                env, dest.path, variants.view_of(), ownership, .Match { no_discard }, at,
+            )?
+        }
+        _ => fail missing(at, blood.Construct.DefKind)
+    }
+}
+
+/// The type a scalar, `str` or `const` pattern compares at: `t` without its views, then without
+/// its refinements. `place.t` stays the written type, so a binding beside the literal keeps its
+/// view. A view below a refinement, and a refined `str` below a view, have no scalar read.
+priv fn pat_scalar_test_ty(env: Env, mut s: State, t: blood.TyId, at: blood.Site) -> blood.TyId fails { blood.Rejected, blood.Unsupported } {
+    if ref_view_depth(s.b.g.types, t) > REF_IS_MAX_VIEW_DEPTH {
+        fail reject(at, blood.Code.InvalidOperator, [pat_type_arg(s.b.g.types, t), blood.DiagArg.Word { text: REF_IS_VIEW_DEPTH_HINT }])
+    }
+    let peeled = pat_peel_views(s.b.g.types, t, at)?
+    let base = refine_unwrap(env, mut s, peeled, at)?
+    let n = pat_node(s.b.g.types, base, at)?
+    let viewed = blood.Ordinal.index(t) != blood.Ordinal.index(peeled)
+    let refined = blood.Ordinal.index(peeled) != blood.Ordinal.index(base)
+    if n is blood.TyNode.View || (viewed && refined && n is blood.TyNode.Str) {
+        fail reject(at, blood.Code.UnsupportedPattern, [pat_type_arg(s.b.g.types, t)])
+    }
+    base
+}
+
+/// A pattern naming a `const` of integer, `bool` or `char` type, tested exactly as the literal
+/// that writes the same value: the value folds from the const's signature (`SigConstValue`), so
+/// two arms naming two consts of one value are the duplicate a repeated literal is, and a `bool`
+/// pair of them covers both values. A const of any other value (a call, a record, a struct
+/// literal) has no pattern form, and is refused by name rather than folded.
+priv fn pat_const(env: Env, mut s: State, dest: Target, cty: blood.TyId, value: blood.SigConstValue, place: PatPlace, at: blood.Site) -> PatPlan fails { blood.Rejected, blood.Unsupported } {
+    let bits: u64 = match value {
+        blood.SigConstValue.Bits { bits } => bits,
+        blood.SigConstValue.Unread => fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: "a `const` is a pattern only when its initializer is one literal of an integer, `bool` or `char` type: write the value, or test it in a guard (`x if x == CONST`)" }]),
+    }
+    let base_ty = pat_scalar_test_ty(env, mut s, place.t, at)?
+    let const_ty = import_ty(env, mut s, dest.sig.types, dest.path, cty, at)?
+    expect_same(env, s.b.g.types, base_ty, const_ty, Rel.Read, at)?
+    let n = pat_node(s.b.g.types, base_ty, at)?
+    let ctor: Ctor = match n {
+        blood.TyNode.Unit => Ctor.Unit,
+        blood.TyNode.Bool => Ctor.Bool { value: bits == 1 },
+        blood.TyNode.Int => Ctor.Int { bits },
+        _ => fail reject(at, blood.Code.UnsupportedPattern, [pat_type_arg(s.b.g.types, place.t)]),
+    }
+    let tests: Vec<PatTest> = if n is blood.TyNode.Unit { [] } else { [PatTest { place: place.clone(), op: PatTestOp.Bits { bits, ty: base_ty } }] }
+    PatPlan { normalized: Pat.Ctor { ctor, args: [] }, rows: [PatRow { tests, slots: [] }] }
+}
+priv fn pat_literal(env: Env, mut s: State, lit: std.meta.Literal, place: PatPlace, at: blood.Site) -> PatPlan fails { blood.Rejected, blood.Unsupported } {
+    let base_ty = pat_scalar_test_ty(env, mut s, place.t, at)?
+    let n = pat_node(s.b.g.types, base_ty, at)?
+    if lit is std.meta.Literal.Str { value } {
+        if !(n is blood.TyNode.Str) { fail reject_mismatch(s.b.g.types, at, ty(mut s, blood.TyNode.Str, at)?, base_ty) }
+        PatPlan { normalized: Pat.Ctor { ctor: Ctor.Bytes { text: value.clone() }, args: [] },
+            rows: [PatRow { tests: [PatTest { place: place.clone(), op: PatTestOp.Text { value: value.clone(), ty: base_ty } }], slots: [] }] }
+    } else {
+        if lit is std.meta.Literal.F32 || lit is std.meta.Literal.F64 || lit is std.meta.Literal.Float { fail reject(at, blood.Code.UnsupportedPattern, []) }
+        if (lit is std.meta.Literal.Int || lit is std.meta.Literal.Char) && !(n is blood.TyNode.Int) { fail reject(at, blood.Code.TypeMismatch, [pat_type_arg(s.b.g.types, place.t)]) }
+        let t = literal(env, mut s, lit, Option.Some(base_ty), at)?
+        expect_same(env, s.b.g.types, base_ty, t, Rel.Read, at)?
+        let bits = literal_bits(lit, at)?
+        let ctor: Ctor = match n { blood.TyNode.Unit => Ctor.Unit, blood.TyNode.Bool => Ctor.Bool { value: bits == 1 }, blood.TyNode.Int => Ctor.Int { bits }, _ => fail missing(at, blood.Construct.Malformed) }
+        let tests: Vec<PatTest> = if n is blood.TyNode.Unit { [] } else { [PatTest { place: place.clone(), op: PatTestOp.Bits { bits, ty: base_ty } }] }
+        PatPlan { normalized: Pat.Ctor { ctor, args: [] }, rows: [PatRow { tests, slots: [] }] }
+    }
+}
+
+priv fn pat_bare_nearest(written: str, variants: Vec<blood.SigVariant>, sealed: bool, ownership: blood.DeclOwnership) -> str {
+    if sealed && ownership.is_linear() { return "" }
+    let low = std.text.lower(written)
+    for v in variants {
+        if pat_variant_hidden(sealed, ownership, v) { continue }
+        let name = std.text.lower(v.name)
+        if std.text.eq_ignore_ascii_case(written, v.name) || low.starts_with(name) || name.starts_with(low) { break v.name.clone() }
+    } else { "" }
+}
+
+priv fn pat_bare_message(written: str, nearest: str) -> str {
+    let hint = if nearest.len > 0 { " the nearest is `$nearest`;" } else { "" }
+    "a bare `$written` is no variant of the matched type;$hint a lowercase name binds, or `_` matches anything"
+}
+
+priv fn pat_bare_variant_node(env: Env, head: blood.TyNode, name: str, at: blood.Site) -> bool {
+    let blood.TyNode.Named { slot, .. } = head else { return false }
+    let sig = try { nominal_sig_view(env, slot, at)? } catch { blood.Unsupported { .. } => return false }
+    let blood.SigNode.Enum { variants, .. } = sig.node else { return false }
+    for k in 0..variants.len() { if variants[k].name == name { break true } } else { false }
+}
+
+/// Whether the scrutinee's own type is an enum with a variant written `name`: a bare capitalized
+/// name is that variant before it is any item's name, so `enum Op { Add, Eq }` matches `Op.Eq`
+/// although the prelude names a trait `Eq`, and `enum Expr { Lit, Call }` matches `Expr.Call`
+/// although a `struct Call` exists (b1196).
+pub fn pat_bare_variant(env: Env, s: State, n: blood.TyNode, name: str, place: PatPlace, at: blood.Site) -> bool fails { blood.Rejected, blood.Unsupported } {
+    if n is blood.TyNode.View {
+        let peeled = pat_peel_views(s.b.g.types, place.t, at)?
+        let idx = blood.Ordinal.index(peeled)
+        if idx >= s.b.g.types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
+        pat_bare_variant_node(env, s.b.g.types.nodes[idx], name, at)
+    } else {
+        pat_bare_variant_node(env, n, name, at)
+    }
+}
+
+priv fn pat_bare_slot(head: blood.TyNode, name: str, at: blood.Site) -> blood.SlotPath fails { blood.Rejected } {
+    let blood.TyNode.Named { slot, .. } = head else { fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: pat_bare_message(name, "") }]) }
+    slot.clone()
+}
+
+priv fn pat_bare_at(env: Env, mut s: State, name: str, fields: Vec<std.meta.PatField>, open: Option<u32>, place: PatPlace, at: blood.Site, trail: PatTrail) -> PatPlan fails { blood.Rejected, blood.Unsupported } {
+    let peeled = pat_peel_views(s.b.g.types, place.t, at)?
+    let idx = blood.Ordinal.index(peeled)
+    if idx >= s.b.g.types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
+    let path = pat_bare_slot(s.b.g.types.nodes[idx], name, at)?
+    pat_bare_with_slot(env, mut s, move path, name, fields, open, place, at, trail)?
+}
+
+priv fn pat_bare_with_slot(env: Env, mut s: State, move path: blood.SlotPath, name: str, fields: Vec<std.meta.PatField>, open: Option<u32>, place: PatPlace, at: blood.Site, trail: PatTrail) -> PatPlan fails { blood.Rejected, blood.Unsupported } {
+    let dest = if path.slots.len() == 0 {
+        Target { callee: blood.Callee.SelfRef, path, sig: env.own.clone() }
+    } else {
+        let sig = nominal_sig(env, path, at)?
+        Target { callee: blood.Callee.Slot { slot: path.slots[0] }, path, sig }
+    }
+    let blood.SigNode.Enum { variants, ownership, .. } = dest.sig.node else { fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Def { slot: dest.path.clone() }, blood.DiagArg.Word { text: pat_bare_message(name, "") }]) }
+    let has: bool = for k in 0..variants.len() { if variants[k].name == name { break true } } else { false }
+    if !has {
+        let sealed = agg_build_sealed(env, dest.path, at)?
+        fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Def { slot: dest.path.clone() }, blood.DiagArg.Word { text: pat_bare_message(name, pat_bare_nearest(name, variants, sealed, ownership)) }])
+    }
+    let target: Option<blood.Hash> = if dest.path.slots.len() == 0 { Option<blood.Hash>.None } else { .Some(env.sigs.defs[row_of(env, dest.path, at)?]) }
+    if target is .Some(value) { s.bare_uses.push(blood.BareUse { target: value, variant: .Some(name.clone()) }) }
+    if open is .Some(pat) { seal_patch(mut s, SealPatch.PatOwner { pat, owner: dest.path.clone() }) }
+    pat_nominal(env, mut s, dest, Option.Some(name.clone()), fields, place, at, trail)?
+}
+
+pub fn pat_walk(env: Env, mut s: State, p: std.meta.Pat, place: PatPlace, at: blood.Site, trail: PatTrail) -> PatPlan fails { blood.Rejected, blood.Unsupported } {
+    pat_walk_cols(env, mut s, p, place, [], at, trail)?
+}
+
+pub fn pat_walk_cols(env: Env, mut s: State, p: std.meta.Pat, place: PatPlace, cols: Vec<PatColumn>, at: blood.Site, trail: PatTrail) -> PatPlan fails { blood.Rejected, blood.Unsupported } {
+    let next = (trail.fresh(p, env.d.pats)) ?? fail missing(at, blood.Construct.Malformed)
+    let bare = PatRow { tests: [], slots: [] }
+    let idx = blood.Ordinal.index(place.t)
+    if idx >= s.b.g.types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
+    match env.d.pats[p.id] {
+        std.meta.PatNode.Wildcard => {
+            if place.local is Option.None && cols.len() != 0 {
+                for c in cols {
+                    if c.input is PatInput.Consume && pat_col_starts_with(c.path, place.path) {
+                        pat_discard(env, mut s, c.t, at)?
+                    }
+                }
+            }
+            if place.input is PatInput.Consume { pat_discard(env, mut s, place.t, at)? }
+            PatPlan { normalized: Pat.Wild, rows: [bare] }
+        }
+        std.meta.PatNode.Bind { name } => PatPlan { normalized: Pat.Wild, rows: [PatRow { slots: [PatSlot { name: name.clone(), place: place.clone(), pres_local: env.pres_locals.pat_at(p.id) }], ..bare }] }
+        std.meta.PatNode.Bool { value } => pat_literal(env, mut s, std.meta.Literal.Bool { value }, place, at)?
+        std.meta.PatNode.U64 { value } => pat_literal(env, mut s, std.meta.Literal.U64 { value }, place, at)?
+        std.meta.PatNode.I64 { value } => pat_literal(env, mut s, std.meta.Literal.I64 { value }, place, at)?
+        std.meta.PatNode.Str { value } => pat_literal(env, mut s, std.meta.Literal.Str { value: value.clone() }, place, at)?
+        std.meta.PatNode.Lit { lit } => pat_literal(env, mut s, lit, place, at)?
+        std.meta.PatNode.Or { alts } => pat_or(env, mut s, alts, place, cols, at, next)?
+        std.meta.PatNode.Slice | std.meta.PatNode.Range => fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: PAT_GONE_MSG }])
+        std.meta.PatNode.Variant { ty: d, variant, fields } => {
+            if d.id < env.d.refs.len() && env.d.refs[d.id] is blood.DefRef.Open { pat_bare_at(env, mut s, variant, fields, Option.Some(p.id.to_u32()), place, at, next)? }
+            else { pat_nominal(env, mut s, target(env, d, at)?, Option.Some(variant.clone()), fields, place, at, next)? }
+        }
+        std.meta.PatNode.Const { ty: d, name } => {
+            let dest = target(env, d, at)?
+            // The scrutinee's own variant has first refusal: a name that is an item's too is the
+            // variant there, and only off an enum of that name does the item itself answer.
+            if name != "Self"
+                && pat_bare_variant(env, s, s.b.g.types.nodes[idx], name, place, at)?
+            {
+                return pat_bare_at(env, mut s, name, [], Option.None, place, at, next)?
+            }
+            match dest.sig.node {
+                // A name that is a `const`'s: the arm tests the value the const's signature folded.
+                blood.SigNode.Const { ty: cty, value } => pat_const(env, mut s, dest, cty, value, place, at)?,
+                // A unit struct's: `Call` written bare is the type, as `Call {}` is.
+                blood.SigNode.Struct => {
+                    if !name.contains(".") && dest.path.slots.len() != 0 {
+                        s.bare_uses.push(blood.BareUse { target: env.sigs.defs[row_of(env, dest.path, at)?], variant: .None })
+                    }
+                    pat_nominal(env, mut s, dest, Option.None, [], place, at, next)?
+                }
+                // Any other item names no pattern: it is no variant of the matched type either.
+                _ => fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Def { slot: dest.path.clone() }, blood.DiagArg.Word { text: pat_bare_message(name, "") }]),
+            }
+        }
+        std.meta.PatNode.Struct { ty: d, fields } => {
+            let dest = target(env, d, at)?
+            match dest.sig.node {
+                // Braces are a struct's: a `const` is the pattern written bare (`ADD`, never `ADD {}`).
+                blood.SigNode.Const { .. } => fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Def { slot: dest.path.clone() }, blood.DiagArg.Word { text: "a `const` is a pattern written bare, without braces: write the name alone" }]),
+                _ => pat_nominal(env, mut s, dest, Option.None, fields, place, at, next)?,
+            }
+        }
+        std.meta.PatNode.Bare { name } => pat_bare_at(env, mut s, name, [], Option<u32>.None, place, at, next)?
+        std.meta.PatNode.Tuple { items } => match pat_node(s.b.g.types, place.t, at)? {
+            blood.TyNode.Tuple { items: ts } => {
+                if items.len() != ts.len() { fail reject(at, blood.Code.TypeMismatch, [blood.DiagArg.Num { n: items.len() }, blood.DiagArg.Num { n: ts.len() }]) }
+                let rows: Vec<PatRow> = [bare]
+                let args: Vec<Pat> = []
+                for i in 0..items.len() {
+                    let t = below(place.t, ts[i], at)?
+                    let step = VStep.Field { index: i.to_u32(), ty: t }
+                    let child = pat_place(place, step, t)
+                    if child.local is Option.None && cols.len() != 0 {
+                        if pat_find_col(cols, child.path, true) is .Some(ci) {
+                            child.input = cols[ci].input
+                            child.borrow = cols[ci].borrow
+                        }
+                    }
+                    let part = pat_walk_cols(env, mut s, items[i], child, cols, at, next)?
+                    args.push(part.normalized)
+                    rows = pat_product(rows, part.rows, at)?
+                }
+                let arity = args.len()
+                PatPlan { normalized: Pat.Ctor { ctor: Ctor.Tuple { arity }, args }, rows }
+            }
+            _ => fail reject(at, blood.Code.TypeMismatch, [pat_type_arg(s.b.g.types, place.t)])
+        }
+    }
+}
+
+priv fn pat_bind_scope(base: Vec<Binding>, extra: Vec<PatBind>) -> Vec<Binding> {
+    let out: Vec<Binding> = Vec.with_capacity(base.len() + extra.len())
+    out.append_cloned(base)
+    for b in extra { out.push(b.binding.clone()) }
+    out
+}
+
+/// Allocates scope bindings for `plan`, forcing `TyNode.View` bindings to `Binder.View`.
+/// Callers with borrowed linear scrutinees or `pat_walk_cols` plans that mark per-column `borrow`
+/// must follow this with `pat_downgrade_linear_views` or `pat_downgrade_borrowed_linear_views` so
+/// scope binders match `pat_leaf_binds`.
+pub fn pat_scope(mut s: State, plan: PatPlan, binder: blood.Binder) -> Pattern {
+    let normalized = plan.normalized.clone()
+    let bindings: Vec<PatBind> = []
+    for slot in plan.rows[0].slots {
+        let is_view_ty = blood.Ordinal.index(slot.place.t) < s.b.g.types.nodes.len() && s.b.g.types.nodes[blood.Ordinal.index(slot.place.t)] is blood.TyNode.View
+        let slot_binder = if is_view_ty { blood.Binder.View } else { binder }
+        let binding = Binding { name: slot.name.clone(), local: new_user_view_local(mut s, slot.place.t, slot.pres_local), binder: slot_binder }
+        bindings.push(PatBind { binding, path: slot.place.path.clone() })
+    }
+    Pattern { normalized, bindings }
+}
+
+priv fn pat_slot_borrowed(plan: PatPlan, name: str) -> bool {
+    for row in plan.rows {
+        for rs in row.slots {
+            if rs.name == name && rs.place.borrow { return true }
+        }
+    }
+    false
+}
+
+priv fn pat_downgrade_if_linear(env: Env, mut s: State, mut binding: Binding, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    if binding.binder is blood.Binder.View { return }
+    let bt = known_local_ty(mut s, binding.local, at)?
+    if ref_linear(env, mut s, bt, at)? {
+        binding.binder = blood.Binder.View
+    }
+}
+
+/// Matches `pat_leaf_binds` (`v_bind_view`) for borrowed linear bindings without downgrading
+/// non-linear bindings (such as `[Tok]` halves returned by `split_at_mut`).
+pub fn pat_downgrade_linear_views(env: Env, mut s: State, mut bindings: Vec<PatBind>, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    for item in mut bindings {
+        pat_downgrade_if_linear(env, mut s, mut item.binding, at)?
+    }
+}
+
+/// Matches `pat_leaf_binds` (`(d.borrow || b.borrow) && ref_linear(...)`) across both
+/// whole-subject borrows and per-column split-tuple borrows, without downgrading non-linear
+/// bindings.
+pub fn pat_downgrade_borrowed_linear_views(env: Env, mut s: State, plan: PatPlan, borrow: bool, mut bindings: Vec<PatBind>, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    if borrow {
+        pat_downgrade_linear_views(env, mut s, mut bindings, at)?
+        return
+    }
+    for item in mut bindings {
+        if pat_slot_borrowed(plan, item.binding.name) {
+            pat_downgrade_if_linear(env, mut s, mut item.binding, at)?
+        }
+    }
+}

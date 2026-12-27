@@ -1,0 +1,3979 @@
+/// Tests for `std.sync.Channel<T>` and `Sink<T>`: VM pure FIFO/bounded/unbounded/close/drain,
+/// 1-bit coalesced wake count verification, and native multi-producer MPSC stress (unbounded + bounded).
+namespace std.sync;
+
+/// `k` threads, or the pool's width when it has fewer: every job of a wave this wide runs at once.
+priv fn channel_pool_n(k: u64) -> u64 { let w = std.rt.pool_width(); if w < k { w } else { k } }
+
+priv fn wait_until_at_least(addr: u64, want: u32) {
+    while std.rt.atomic_load_at<u32>(addr, Ordering.Acquire) < want { continue }
+}
+
+priv fn arrive_and_wait(ready_a: u64, need: u32) {
+    let _ = std.rt.atomic_fetch_add_at<u32>(ready_a, 1u32, Ordering.AcqRel)
+    wait_until_at_least(ready_a, need)
+}
+
+priv fn spin_relaxed(addr: u64, iters: u64) {
+    for _i in 0u64..iters {
+        let _ = std.rt.atomic_load_at<u32>(addr, Ordering.Relaxed)
+    }
+}
+
+test "Channel<u64>: bounded try_send/try_recv/recv/drain/close/into_vec (pure VM)" {
+    let ch = Channel.new<u64>(3u64);
+    assert ch.len() == 0u64 && !ch.is_closed();
+    assert ch.try_recv().is_err();
+
+    assert ch.try_send(10u64).is_ok();
+    assert ch.try_send(20u64).is_ok();
+    assert ch.try_send(30u64).is_ok();
+    assert ch.len() == 3u64;
+
+    assert ch.try_send(40u64) is .Err(SendError.Full { item: 40u64 })
+
+    assert (ch.recv() ?? 0u64) == 10u64
+    assert ch.send(40u64).is_ok();
+
+    let batch: Vec<u64> = Vec.new<u64>();
+    assert ch.drain(mut batch) == 3u64;
+    assert batch.len() == 3u64 && batch[0] == 20u64 && batch[1] == 30u64 && batch[2] == 40u64;
+    assert ch.len() == 0u64;
+
+    assert ch.send(50u64).is_ok();
+    assert ch.send(60u64).is_ok();
+    ch.close();
+    assert ch.is_closed();
+
+    assert ch.try_send(70u64) is .Err(SendError.Closed { item: 70u64 })
+    assert ch.send(80u64) is .Err(SendError.Closed { item: 80u64 })
+
+    assert (ch.recv() ?? 0u64) == 50u64
+    let left = Channel.into_vec<u64>(move ch);
+    assert left.len() == 1u64 && left[0] == 60u64;
+
+    let ch2 = Channel.new<u64>(2u64);
+    ch2.close();
+    assert ch2.try_recv() is .Err(TryRecvError.Closed)
+    assert (try ch2.recv()) is .Err(_)
+    let _ = Channel.into_vec<u64>(move ch2);
+}
+
+test "Channel<u64>: waiter count skips futex wakes when no receiver is parked (pure VM)" {
+    let ch = Channel.unbounded<u64>();
+    let sink = ch.sink();
+    assert ch.wake_count() == 0u32;
+
+    for i in 0u64..50u64 {
+        assert sink.try_send(i).is_ok();
+    }
+    assert ch.wake_count() == 0u32;
+
+    let out: Vec<u64> = Vec.new<u64>();
+    assert ch.drain(mut out) == 50u64;
+    assert out.len() == 50u64 && out[0] == 0u64 && out[49] == 49u64;
+
+    for i in 50u64..80u64 {
+        assert sink.send(i).is_ok();
+    }
+    assert ch.wake_count() == 0u32;
+
+    let rem = Channel.into_vec<u64>(move ch);
+    assert rem.len() == 30u64 && rem[0] == 50u64 && rem[29] == 79u64;
+    Sink.release<u64>(move sink);
+}
+
+test "Channel<str>: growable channel preserves owned strings in FIFO order (pure VM)" {
+    let ch = Channel.unbounded<str>();
+    assert ch.send("alpha").is_ok();
+    assert ch.send("beta").is_ok();
+    assert ch.send("gamma").is_ok();
+    assert (ch.recv() ?? "closed") == "alpha"
+    let rest: Vec<str> = Vec.new<str>();
+    assert ch.drain(mut rest) == 2u64;
+    assert rest[0] == "beta" && rest[1] == "gamma";
+    let _ = Channel.into_vec<str>(move ch);
+}
+
+@derive(Copy)
+priv struct MpscJob {
+    id: u64,
+    producers: u64,
+    per_producer: u64,
+    chan_a: u64,
+    ready_a: u64,
+    done_a: u64,
+    need: u32,
+    use_drain: bool,
+}
+
+@derive(Copy)
+priv struct MpscOut { count: u64, sum: u64, send_err: u64 }
+
+priv fn mpsc_worker(job: MpscJob) -> MpscOut {
+    let sink = std.rt.sink_clone_at<u64>(job.chan_a);
+    arrive_and_wait(job.ready_a, job.need)
+    let out = if job.id > 0u64 {
+        let base = (job.id - 1u64) * job.per_producer;
+        let errs: u64 = 0u64;
+        for k in 0u64..job.per_producer {
+            if sink.send(base + k + 1u64).is_err() { errs = errs + 1u64 }
+        }
+        let finished = std.rt.atomic_fetch_add_at<u32>(job.done_a, 1u32, Ordering.AcqRel) + 1u32;
+        if finished.to_u64() == job.producers {
+            sink.close();
+        }
+        MpscOut { count: job.per_producer, sum: 0u64, send_err: errs }
+    } else {
+        let sum: u64 = 0u64;
+        let count: u64 = 0u64;
+        let batch: Vec<u64> = Vec.new<u64>();
+        loop {
+            if job.use_drain {
+                let got = chan_drain_at<u64>(sink, mut batch);
+                if got > 0u64 {
+                    for x in batch { sum = sum + x; count = count + 1u64 }
+                    batch = Vec.new<u64>();
+                    continue
+                }
+            }
+            let value = chan_recv_at<u64>(sink) ?? break ()
+            sum = sum + value
+            count = count + 1u64
+        }
+        MpscOut { count, sum, send_err: 0u64 }
+    };
+    Sink.release<u64>(move sink);
+    out
+}
+
+@derive(Copy)
+priv enum MpscRecv { Drain, Recv }
+
+priv fn run_native_mpsc(move ch: Channel<u64>, per: u64, mode: MpscRecv) needs { std.test.Asserts } {
+    let n = channel_pool_n(8u64)
+    std.test.assert_msg(n >= 2u64, "mpsc pool width: got=${n} want>=2")
+    let producers = n - 1u64
+    let total = producers * per
+    let raw = std.rt.sink_into_raw<u64>(ch.sink())
+    let ready = Atomic.new<u32>(0u32)
+    let done = Atomic.new<u32>(0u32)
+    let use_drain = mode is .Drain
+    let jobs: Vec<MpscJob> = [
+        MpscJob {
+            id: i,
+            producers,
+            per_producer: per,
+            chan_a: raw.chan_a,
+            ready_a: atomic_addr_of(ready),
+            done_a: atomic_addr_of(done),
+            need: n.to_u32(),
+            use_drain,
+        }
+        for i in 0u64..n
+    ]
+    let outs: Vec<MpscOut> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(jobs.view_of(), mpsc_worker)
+    }
+    let expected_sum = total * (total + 1u64) / 2u64
+    let got_count = outs[0].count
+    let got_sum = outs[0].sum
+    std.test.assert_msg(got_count == total, "mpsc count: got=${got_count} want=${total}")
+    std.test.assert_msg(got_sum == expected_sum, "mpsc sum: got=${got_sum} want=${expected_sum}")
+    for r in outs {
+        std.test.assert_msg(r.send_err == 0u64, "mpsc send_err: got=${r.send_err} want=0")
+    }
+    let closed = ch.is_closed()
+    let rem_len = ch.len()
+    std.test.assert_msg(closed && rem_len == 0u64, "mpsc end: closed=${closed} len=${rem_len} want=true/0")
+    if use_drain {
+        let wakes = ch.wake_count().to_u64()
+        std.test.assert_msg(wakes <= total, "mpsc wakes: got=${wakes} want<=${total}")
+    }
+    let got_ready = Atomic.into_inner(move ready)
+    let got_done = Atomic.into_inner(move done)
+    let left_len = Channel.into_vec<u64>(move ch).len()
+    std.test.assert_msg(got_ready == n.to_u32(), "mpsc ready: got=${got_ready} want=${n}")
+    std.test.assert_msg(got_done == producers.to_u32(), "mpsc done: got=${got_done} want=${producers}")
+    std.test.assert_msg(left_len == 0u64, "mpsc leftover: got=${left_len} want=0")
+    Sink.release<u64>(std.rt.sink_from_raw<u64>(raw))
+}
+
+test "Channel<u64>: multi-producer native unbounded MPSC stress has zero lost messages and coalesces wakes" {
+    run_native_mpsc(Channel.unbounded<u64>(), 400u64, .Drain)
+}
+
+test "Channel<u64>: multi-producer native bounded backpressure (cap=8) delivers every item with zero deadlocks" {
+    run_native_mpsc(Channel.new<u64>(8u64), 250u64, .Recv)
+}
+
+/// Makes a channel and a sink in this frame, hands the sink out through `raw` and returns the channel.
+priv fn pinned_pair(cap: u64, mut raw: SinkRaw) -> Channel<u64> {
+    let ch = Channel.new<u64>(cap);
+    let s = ch.sink();
+    let _ = s.send(1u64);
+    raw = std.rt.sink_into_raw<u64>(move s);
+    ch
+}
+
+priv fn pinned_relay(move ch: Channel<u64>) -> Channel<u64> { let _ = ch.send(2u64); ch }
+
+test "Channel<u64>: moving the channel out of the frame that made its sink keeps the sink valid" {
+    let raw = sink_raw_make(0u64);
+    let ch = pinned_pair(4u64, mut raw);
+    let s = std.rt.sink_from_raw<u64>(raw);
+    let ch2 = pinned_relay(move ch);
+    assert s.send(3u64).is_ok();
+    assert (ch2.recv() ?? 0u64) == 1u64
+    let s2 = s.share();
+    Sink.release<u64>(move s);
+    assert s2.try_send(4u64).is_ok();
+    let rest = Channel.into_vec<u64>(move ch2);
+    assert rest.len() == 3u64 && rest[0] == 2u64 && rest[1] == 3u64 && rest[2] == 4u64;
+    Sink.release<u64>(move s2);
+}
+
+test "Channel<str>: sends after into_vec return Closed while the sink outlives the channel" {
+    let ch = Channel.new<str>(2u64);
+    let s = ch.sink();
+    let raw = std.rt.sink_into_raw<str>(s.share());
+    assert s.try_send("kept").is_ok();
+    let got = Channel.into_vec<str>(move ch);
+    assert got.len() == 1u64 && got[0] == "kept";
+    assert s.try_send("late") is .Err(SendError.Closed { item }) && item == "late"
+    assert s.send("later") is .Err(SendError.Closed { item }) && item == "later"
+    assert chan_try_recv_at<str>(s) is .Err(TryRecvError.Closed)
+    Sink.release<str>(move s);
+    let s_raw = std.rt.sink_from_raw<str>(raw);
+    assert s_raw.try_send("raw") is .Err(SendError.Closed { item }) && item == "raw"
+    Sink.release<str>(move s_raw);
+}
+
+@derive(Copy)
+priv struct StrFifoJob { id: u64, chan_a: u64, count: u64 }
+
+/// The `k`th string the FIFO test sends: always heap-owned, 8 to 110 bytes, so its blocks span
+/// the 32- to 128-byte classes.
+priv fn str_fifo_item(k: u64) -> str {
+    let s: str = "item-$k-"
+    for _i in 0u64..(k % 97u64) { s.push("x") }
+    s
+}
+
+/// Job 0 runs on the caller's thread and sends nothing; job 1 sends from a worker thread.
+priv fn str_fifo_worker(job: StrFifoJob) -> u64 {
+    if job.id == 0u64 { 0u64 } else {
+        let sink = std.rt.sink_clone_at<str>(job.chan_a);
+        let sent: u64 = 0u64;
+        for k in 0u64..job.count {
+            if sink.send(str_fifo_item(k)).is_ok() { sent = sent + 1u64 }
+        }
+        Sink.release<str>(move sink);
+        sent
+    }
+}
+
+test "Channel<str>: heap strings made on a worker thread arrive in FIFO order and free on the receiver" {
+    let ch = Channel.unbounded<str>();
+    let raw = std.rt.sink_into_raw<str>(ch.sink());
+    let per: u64 = 400u64;
+    let jobs: Vec<StrFifoJob> = [StrFifoJob { id: i, chan_a: raw.chan_a, count: per } for i in 0u64..2u64];
+    let sent: Vec<u64> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(jobs.view_of(), str_fifo_worker) };
+    assert sent[0] == 0u64 && sent[1] == per;
+    assert ch.len() == per;
+    for k in 0u64..per {
+        assert (ch.recv() ?? "closed") == str_fifo_item(k)
+    }
+    assert ch.len() == 0u64;
+    Sink.release<str>(std.rt.sink_from_raw<str>(raw));
+    ch.close();
+    assert ch.try_recv() is .Err(TryRecvError.Closed)
+    assert Channel.into_vec<str>(move ch).len() == 0u64;
+}
+
+test "Sink.release closes the channel only when the last sender drops (pure VM)" {
+    let ch = Channel.unbounded<u64>();
+    let s1 = ch.sink();
+    let s2 = s1.share();
+    assert s1.try_send(11u64).is_ok();
+    Sink.release<u64>(move s1);
+    assert !ch.is_closed();
+    assert s2.try_send(22u64).is_ok();
+    Sink.release<u64>(move s2);
+    assert ch.is_closed();
+    assert (ch.recv() ?? 0u64) == 11u64 && (ch.recv() ?? 0u64) == 22u64
+    assert ch.try_recv() is .Err(TryRecvError.Closed)
+    assert (try ch.recv()) is .Err(_)
+    assert Channel.into_vec<u64>(move ch).len() == 0u64;
+}
+
+@derive(Copy)
+priv struct DropWakeJob { id: u64, chan_a: u64, parked_a: u64 }
+
+priv fn drop_wake_worker(job: DropWakeJob) -> u64 {
+    if job.id == 0u64 {
+        std.rt.atomic_store_at<u32>(job.parked_a, 1u32, Ordering.Release);
+        let first = try { chan_recv_ptr<u64>(job.chan_a)? } catch { ChannelClosed {} => 0u64 };
+        std.rt.atomic_store_at<u32>(job.parked_a, 2u32, Ordering.Release);
+        let closed = try { let _ = chan_recv_ptr<u64>(job.chan_a)?; false } catch { ChannelClosed {} => true };
+        if closed { first } else { 0u64 }
+    } else {
+        let sink = std.rt.sink_from_raw<u64>(sink_raw_make(job.chan_a));
+        wait_until_at_least(job.parked_a, 1u32)
+        let _ = sink.send(77u64);
+        wait_until_at_least(job.parked_a, 2u32)
+        spin_relaxed(job.parked_a, 200000u64)
+        Sink.release<u64>(move sink);
+        1u64
+    }
+}
+
+test "Sink.release wakes a native receiver parked in Channel.recv without explicit close" {
+    if channel_pool_n(2u64) < 2u64 { return }
+    let ch = Channel.unbounded<u64>();
+    let raw = std.rt.sink_into_raw<u64>(ch.sink());
+    let parked = Atomic.new<u32>(0u32);
+    let jobs: Vec<DropWakeJob> = [
+        DropWakeJob { id: 0u64, chan_a: raw.chan_a, parked_a: atomic_addr_of(parked) },
+        DropWakeJob { id: 1u64, chan_a: raw.chan_a, parked_a: atomic_addr_of(parked) },
+    ];
+    let outs: Vec<u64> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(jobs.view_of(), drop_wake_worker) };
+    assert outs[0] == 77u64 && outs[1] == 1u64;
+    assert ch.is_closed();
+    assert Atomic.into_inner(move parked) == 2u32;
+    assert Channel.into_vec<u64>(move ch).len() == 0u64;
+}
+
+test "Sink.release_edge reports close wake edge once and a late sink never revives a closed channel" {
+    let ch = Channel.unbounded<u64>();
+    assert chan_sender_count<u64>(ch) == 0u64;
+    let s1 = ch.sink();
+    let s2 = s1.share();
+    assert chan_sender_count<u64>(ch) == 2u64;
+    assert !sink_release_edge<u64>(move s1);
+    assert !ch.is_closed() && chan_sender_count<u64>(ch) == 1u64;
+    assert sink_release_edge<u64>(move s2);
+    assert ch.is_closed() && chan_sender_count<u64>(ch) == 0u64;
+
+    // Drain handle minted after close never revives senders or re-fires close_edge/release_edge.
+    let drain_buf: Vec<u64> = Vec.new<u64>();
+    let _ = ch.drain(mut drain_buf);
+    let late = ch.sink();
+    assert chan_sender_count<u64>(ch) == 0u64;
+    assert !chan_close_edge<u64>(late.ptr);
+    assert late.try_send(99u64).is_err();
+    assert !sink_release_edge<u64>(move late);
+    assert ch.is_closed() && chan_sender_count<u64>(ch) == 0u64;
+    let _ = Channel.into_vec<u64>(move ch);
+
+    // Releasing the last sink with a queued item still reports the single close transition.
+    let ch2 = Channel.unbounded<u64>();
+    let armed = ch2.sink();
+    assert armed.try_send(5u64).is_ok();
+    assert sink_release_edge<u64>(move armed);
+    assert ch2.is_closed() && chan_sender_count<u64>(ch2) == 0u64;
+    let rem = Channel.into_vec<u64>(move ch2);
+    assert rem.len() == 1u64 && rem[0] == 5u64;
+}
+
+@derive(Copy)
+priv struct SinkRaceJob { id: u64, chan_a: u64, ready_a: u64, need: u32, rounds: u64 }
+
+priv fn sink_race_worker(job: SinkRaceJob) -> u64 {
+    arrive_and_wait(job.ready_a, job.need)
+    let edges: u64 = 0u64;
+    for _r in 0u64..job.rounds {
+        let s = std.rt.sink_clone_at<u64>(job.chan_a);
+        if sink_release_edge<u64>(move s) { edges = edges + 1u64 }
+    }
+    edges
+}
+
+test "Sink clone/release_edge race across threads fires close edge at most once and never revives senders" {
+    let n = channel_pool_n(4u64);
+    if n < 2u64 { return }
+    for _trial in 0u64..32u64 {
+        let ch = Channel.unbounded<u64>();
+        let ready = Atomic.new<u32>(0u32);
+        let jobs: Vec<SinkRaceJob> = [
+            SinkRaceJob { id: i, chan_a: ch.ptr, ready_a: atomic_addr_of(ready), need: n.to_u32(), rounds: 32u64 }
+            for i in 0u64..n
+        ];
+        let outs: Vec<u64> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(jobs.view_of(), sink_race_worker) };
+        let total_edges: u64 = 0u64;
+        for e in outs { total_edges = total_edges + e }
+        assert total_edges == 1u64;
+        assert ch.is_closed() && chan_sender_count<u64>(ch) == 0u64;
+        assert Atomic.into_inner(move ready) == n.to_u32();
+        let _ = Channel.into_vec<u64>(move ch);
+    }
+}
+
+@derive(Copy)
+priv struct MultiRecvJob { id: u64, consumers: u64, per_producer: u64, chan_a: u64, ready_a: u64 }
+
+priv fn multi_recv_burst_worker(job: MultiRecvJob) -> u64 {
+    if job.id < job.consumers {
+        let _ = std.rt.atomic_fetch_add_at<u32>(job.ready_a, 1u32, Ordering.AcqRel);
+        try { chan_recv_ptr<u64>(job.chan_a)? } catch { ChannelClosed {} => 0u64 }
+    } else {
+        let sink = std.rt.sink_clone_at<u64>(job.chan_a);
+        wait_until_at_least(job.ready_a, job.consumers.to_u32())
+        spin_relaxed(job.ready_a, 200000u64)
+        let pid = job.id - job.consumers;
+        for k in 0u64..job.per_producer {
+            let _ = sink.send(pid * 100u64 + k + 1u64);
+        }
+        Sink.release<u64>(move sink);
+        0u64
+    }
+}
+
+test "Channel<u64>: coalesced burst wakes all parked concurrent consumers without closing" {
+    let n = channel_pool_n(4u64);
+    if n < 3u64 { return }
+    let consumers = n - 1u64;
+    let expected = consumers * (consumers + 1u64) / 2u64;
+    for _trial in 0u64..16u64 {
+        let ch = Channel.unbounded<u64>();
+        let keep = ch.sink();
+        let ready = Atomic.new<u32>(0u32);
+        let jobs: Vec<MultiRecvJob> = [
+            MultiRecvJob { id: i, consumers, per_producer: consumers, chan_a: ch.ptr, ready_a: atomic_addr_of(ready) }
+            for i in 0u64..n
+        ];
+        let outs: Vec<u64> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(jobs.view_of(), multi_recv_burst_worker) };
+        let sum: u64 = 0u64;
+        for v in outs { sum = sum + v }
+        assert sum == expected;
+        Sink.release<u64>(move keep);
+        let _ = Atomic.into_inner(move ready);
+        assert Channel.into_vec<u64>(move ch).len() == 0u64;
+    }
+}
+
+test "Channel<u64>: concurrent safe Channel.recv fibers wake on coalesced burst" (seed: u64) {
+    let probe = std.tasks.fiber_spawn(|| -> () { () });
+    std.tasks.fiber_join(probe);
+    if probe == 0u64 { return }
+    std.tasks.fiber_seed(seed);
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let ch = Channel.unbounded<u64>();
+        let sum = scope {
+            let r1 = fork { try { ch.recv()? } catch { ChannelClosed {} => 0u64 } };
+            let r2 = fork { try { ch.recv()? } catch { ChannelClosed {} => 0u64 } };
+            let p = fork {
+                std.tasks.fiber_sleep(1000u64);
+                let _ = ch.send(10u64);
+                let _ = ch.send(20u64);
+                0u64
+            };
+            let _ = std.tasks.Task.join(move p);
+            let a = match std.tasks.Task.join(move r1) { Result.Ok(value) => value, Result.Err { .. } => 0u64 };
+            let b = match std.tasks.Task.join(move r2) { Result.Ok(value) => value, Result.Err { .. } => 0u64 };
+            a + b
+        };
+        assert sum == 30u64;
+        assert Channel.into_vec<u64>(move ch).len() == 0u64;
+    }
+}
+
+test "Channel<str>: into_vec and closed Sink.try_send clean up non-copy heap strings across both stacks" {
+    let ch = Channel.new<str>(4u64);
+    let sink = ch.sink();
+    assert sink.try_send("one-${1u64}-heap-payload").is_ok();
+    assert sink.try_send("two-${2u64}-heap-payload").is_ok();
+    let first = match ch.try_recv() { Result.Ok(value) => value, Result.Err { .. } => "" };
+    assert first == "one-1-heap-payload";
+    assert sink.try_send("three-${3u64}-heap-payload").is_ok();
+    let rem = Channel.into_vec<str>(move ch);
+    assert rem.len() == 2u64 && rem[0] == "two-2-heap-payload" && rem[1] == "three-3-heap-payload";
+    let rejected = sink.try_send("four-${4u64}-heap-payload")
+    assert rejected is .Err(SendError.Closed { item }) && item == "four-4-heap-payload"
+    Sink.release<str>(move sink);
+}
+
+test "Channel<u64>: close and last Sink.release drain ALL buffered items across both in_buf and out_buf in FIFO order" {
+    // 1. Explicit close with both out_buf and in_buf populated -> recv() drains all then ChannelClosed
+    let ch = Channel.new<u64>(10u64);
+    for i in 1u64..6u64 { assert ch.try_send(i).is_ok() }
+    assert (try { ch.recv()? } catch { ChannelClosed {} => 0u64 }) == 1u64;
+    // Now out_buf holds [5, 4, 3, 2]; push 6..=10 into in_buf.
+    for i in 6u64..11u64 { assert ch.try_send(i).is_ok() }
+    ch.close();
+    assert ch.is_closed() && ch.len() == 9u64;
+    for want in 2u64..11u64 {
+        assert (ch.recv() ?? 0u64) == want
+    }
+    assert (try { let _ = ch.recv()?; false } catch { ChannelClosed {} => true });
+    assert ch.try_recv() is .Err(TryRecvError.Closed)
+    assert Channel.into_vec<u64>(move ch).len() == 0u64;
+
+    // 2. Last Sink.release with both stacks populated -> try_recv() + drain() keep exact FIFO order
+    let ch2 = Channel.unbounded<u64>();
+    let s = ch2.sink();
+    for i in 1u64..5u64 { assert s.try_send(i).is_ok() }
+    match move ch2.try_recv() { Result.Ok(value) => assert value == 1u64, _ => assert false }
+    for i in 5u64..9u64 { assert s.try_send(i).is_ok() }
+    Sink.release<u64>(move s);
+    assert ch2.is_closed();
+    match move ch2.try_recv() { Result.Ok(value) => assert value == 2u64, _ => assert false }
+    let batch: Vec<u64> = [0u64];
+    assert ch2.drain(mut batch) == 6u64;
+    assert batch.len() == 7u64 && batch[0] == 0u64;
+    for k in 1u64..7u64 { assert batch[k] == k + 2u64 }
+    assert ch2.drain(mut batch) == 0u64;
+    assert ch2.try_recv() is .Err(TryRecvError.Closed)
+    assert Channel.into_vec<u64>(move ch2).len() == 0u64;
+
+    // 3. Drain fast-swap into pre-reserved empty Vec preserves FIFO and drops old buffer cleanly
+    let ch3 = Channel.unbounded<u64>();
+    for i in 10u64..20u64 { assert ch3.try_send(i).is_ok() }
+    let pre: Vec<u64> = Vec.with_capacity<u64>(256u64);
+    assert ch3.drain(mut pre) == 10u64;
+    assert pre.len() == 10u64 && pre[0] == 10u64 && pre[9] == 19u64;
+    assert Channel.into_vec<u64>(move ch3).len() == 0u64;
+}
+
+@derive(Copy)
+priv struct MpmcJob {
+    id: u64,
+    producers: u64,
+    per_producer: u64,
+    chan_a: u64,
+    ready_a: u64,
+    done_a: u64,
+    need: u32,
+    mix_try: bool,
+}
+
+@derive(Copy)
+priv struct MpmcOut { count: u64, sum: u64, xsum: u64, errs: u64 }
+
+/// Records each received id in the shared `seen` tally (exactly-once check).
+priv fn record_seen(seen_m: Mutex<Vec<u64>>, local: Vec<u64>) {
+    seen_m.with { mut seen => for v in local { seen[v - 1] += 1 } }
+}
+
+priv fn mpmc_worker(seen_m: Mutex<Vec<u64>>, job: MpmcJob) -> MpmcOut {
+    let sink = std.rt.sink_clone_at<u64>(job.chan_a);
+    arrive_and_wait(job.ready_a, job.need)
+    let out = if job.id < job.producers {
+        let base = job.id * job.per_producer;
+        let errs: u64 = 0u64;
+        for k in 0u64..job.per_producer {
+            let item = base + k + 1u64;
+            if job.mix_try && (k & 1u64) == 0u64 {
+                match sink.try_send(item) {
+                    Result.Ok { .. } => ()
+                    Result.Err(SendError.Full { item: back }) => {
+                        if sink.send(back).is_err() { errs = errs + 1u64 }
+                    }
+                    Result.Err { error: SendError.Closed { .. } } => { errs = errs + 1u64 }
+                }
+            } else {
+                if sink.send(item).is_err() { errs = errs + 1u64 }
+            }
+        }
+        let finished = std.rt.atomic_fetch_add_at<u32>(job.done_a, 1u32, Ordering.AcqRel) + 1u32;
+        if finished.to_u64() == job.producers { sink.close(); }
+        MpmcOut { count: 0u64, sum: 0u64, xsum: 0u64, errs }
+    } else {
+        let count: u64 = 0u64;
+        let sum: u64 = 0u64;
+        let xsum: u64 = 0u64;
+        let local: Vec<u64> = Vec.new<u64>();
+        let step: u64 = 0u64;
+        loop {
+            step = step + 1u64;
+            if job.mix_try && (step & 3u64) == 0u64 {
+                match chan_try_recv_at<u64>(sink) {
+                    Result.Ok(value) => {
+                        count = count + 1u64; sum = sum + value; xsum = xsum ^ value; local.push(value);
+                        continue
+                    }
+                    Result.Err(error) => {
+                        if error == TryRecvError.Closed { break () }
+                    }
+                }
+            } else if job.mix_try && (step & 7u64) == 1u64 {
+                let batch: Vec<u64> = Vec.new<u64>();
+                let got = chan_drain_at<u64>(sink, mut batch);
+                if got > 0u64 {
+                    for v in batch {
+                        count = count + 1u64; sum = sum + v; xsum = xsum ^ v; local.push(v);
+                    }
+                    continue
+                }
+            }
+            let value = chan_recv_at<u64>(sink) ?? break ()
+            count = count + 1u64
+            sum = sum + value
+            xsum = xsum ^ value
+            local.push(value)
+        }
+        record_seen(seen_m, local)
+        MpmcOut { count, sum, xsum, errs: 0u64 }
+    };
+    Sink.release<u64>(move sink);
+    out
+}
+
+priv fn run_native_mpmc(cap: u64, per: u64, mix_try: bool) needs { std.test.Asserts } {
+    let n = channel_pool_n(16u64);
+    if n < 2u64 { return }
+    let producers = n / 2u64;
+    let total = producers * per;
+    let ch = Channel.new<u64>(cap);
+    let keep = ch.sink();
+    let seen_m = Mutex.new<Vec<u64>>(Vec.filled(total, 0u64));
+    let ready = Atomic.new<u32>(0u32);
+    let done = Atomic.new<u32>(0u32);
+    let jobs: Vec<MpmcJob> = [
+        MpmcJob {
+            id: i,
+            producers,
+            per_producer: per,
+            chan_a: ch.ptr,
+            ready_a: atomic_addr_of(ready),
+            done_a: atomic_addr_of(done),
+            need: n.to_u32(),
+            mix_try,
+        }
+        for i in 0u64..n
+    ];
+    let outs: Vec<MpmcOut> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(jobs.view_of()) { job => mpmc_worker(seen_m, job) } }
+    let got_count: u64 = 0u64;
+    let got_sum: u64 = 0u64;
+    let got_xor: u64 = 0u64;
+    for o in outs {
+        assert o.errs == 0u64;
+        got_count = got_count + o.count;
+        got_sum = got_sum + o.sum;
+        got_xor = got_xor ^ o.xsum;
+    }
+    let want_xor: u64 = 0u64;
+    for x in 1u64..(total + 1u64) { want_xor = want_xor ^ x }
+    assert got_count == total;
+    assert got_sum == total * (total + 1u64) / 2u64;
+    assert got_xor == want_xor;
+    let seen = Mutex.into_inner<Vec<u64>>(move seen_m);
+    for c in seen { assert c == 1u64 }
+    Sink.release<u64>(move keep);
+    assert Atomic.into_inner(move ready) == n.to_u32();
+    assert Atomic.into_inner(move done) == producers.to_u32();
+    let was_closed = ch.is_closed();
+    let rem = Channel.into_vec<u64>(move ch);
+    assert was_closed && rem.len() == 0u64;
+}
+
+test "Channel<u64>: native MPMC stress (cap=1, cap=4, unbounded) with try_send/try_recv/drain delivers every item once" {
+    run_native_mpmc(1u64, 200u64, false);
+    run_native_mpmc(4u64, 300u64, true);
+    run_native_mpmc(0u64, 400u64, true);
+    assert channel_pool_n(16u64) >= 2u64;
+}
+
+priv struct HeapPayload { tag: u64, bytes: std.bytes.Bytes, vec: Vec<u8> }
+
+priv fn make_heap_payload(tag: u64) -> HeapPayload {
+    let b = std.bytes.Bytes.new();
+    let blen: u64 = (tag % 97u64) + 17u64;
+    for k in 0u64..blen { b.push_byte(((tag + k * 3u64) & 255u64).to_u8()) }
+    let vlen: u64 = (tag % 61u64) + 9u64;
+    let v: Vec<u8> = Vec.filled(vlen, ((tag * 11u64) & 255u64).to_u8());
+    HeapPayload { tag, bytes: b, vec: v }
+}
+
+priv fn valid_heap_payload(p: HeapPayload) -> bool {
+    let blen: u64 = (p.tag % 97u64) + 17u64;
+    let vlen: u64 = (p.tag % 61u64) + 9u64;
+    let bv: [u8] = p.bytes.view_of();
+    bv.len == blen
+        && bv[0u64] == (p.tag & 255u64).to_u8()
+        && bv[blen - 1u64] == ((p.tag + (blen - 1u64) * 3u64) & 255u64).to_u8()
+        && p.vec.len() == vlen
+        && p.vec[0u64] == ((p.tag * 11u64) & 255u64).to_u8()
+}
+
+@derive(Copy)
+priv struct CloseSendersJob { id: u64, waiters: u32, chan_a: u64, ready_a: u64 }
+
+priv fn close_parked_senders_worker(job: CloseSendersJob) -> u64 {
+    if job.id == 0u64 {
+        wait_until_at_least(job.ready_a, job.waiters)
+        spin_relaxed(job.ready_a, 150000u64)
+        let _ = chan_close_edge<HeapPayload>(job.chan_a);
+        1u64
+    } else {
+        let sink = std.rt.sink_clone_at<HeapPayload>(job.chan_a);
+        let tag: u64 = 1000u64 + job.id;
+        let payload = make_heap_payload(tag);
+        let _ = std.rt.atomic_fetch_add_at<u32>(job.ready_a, 1u32, Ordering.AcqRel);
+        let ok = match sink.send(move payload) {
+            Result.Err(SendError.Closed { item }) => item.tag == tag && valid_heap_payload(item),
+            _ => false,
+        };
+        Sink.release<HeapPayload>(move sink);
+        if ok { 1u64 } else { 0u64 }
+    }
+}
+
+test "Channel<HeapPayload>: close wakes ALL parked bounded senders and returns intact owned Bytes+Vec under poison" {
+    let n = channel_pool_n(8u64);
+    if n < 2u64 { return }
+    let waiters = (n - 1u64).to_u32();
+    for trial in 0u64..16u64 {
+        let ch = Channel.new<HeapPayload>(1u64);
+        assert ch.try_send(move make_heap_payload(trial + 1u64)).is_ok();
+        let keep = ch.sink();
+        let ready = Atomic.new<u32>(0u32);
+        let jobs: Vec<CloseSendersJob> = [
+            CloseSendersJob { id: i, waiters, chan_a: ch.ptr, ready_a: atomic_addr_of(ready) }
+            for i in 0u64..n
+        ];
+        let outs: Vec<u64> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(jobs.view_of(), close_parked_senders_worker) };
+        for o in outs { assert o == 1u64 }
+        Sink.release<HeapPayload>(move keep);
+        assert Atomic.into_inner(move ready) == waiters;
+        let rem = Channel.into_vec<HeapPayload>(move ch);
+        assert rem.len() == 1u64 && rem[0].tag == trial + 1u64 && valid_heap_payload(rem[0]);
+    }
+}
+
+@derive(Copy)
+priv struct CloseRecvsJob { id: u64, waiters: u32, chan_a: u64, ready_a: u64, via_sink_release: bool }
+
+priv fn close_parked_recvs_worker(job: CloseRecvsJob) -> u64 {
+    if job.id == 0u64 {
+        let sink = if job.via_sink_release {
+            Option<Sink<u64>>.Some(std.rt.sink_from_raw<u64>(sink_raw_make(job.chan_a)))
+        } else {
+            Option<Sink<u64>>.None
+        };
+        wait_until_at_least(job.ready_a, job.waiters)
+        spin_relaxed(job.ready_a, 150000u64)
+        match sink {
+            Option.Some(value) => Sink.release<u64>(move value),
+            Option.None => { let _ = chan_close_edge<u64>(job.chan_a); }
+        }
+        1u64
+    } else {
+        let _ = std.rt.atomic_fetch_add_at<u32>(job.ready_a, 1u32, Ordering.AcqRel);
+        let closed = try { let _ = chan_recv_ptr<u64>(job.chan_a)?; false } catch { ChannelClosed {} => true };
+        if closed { 1u64 } else { 0u64 }
+    }
+}
+
+test "Channel<u64>: close and last Sink.release wake ALL parked native receivers with zero lost wakeups" {
+    let n = channel_pool_n(8u64);
+    if n < 2u64 { return }
+    let waiters = (n - 1u64).to_u32();
+    for trial in 0u64..16u64 {
+        let via_release = (trial & 1u64) == 1u64;
+        let ch = Channel.unbounded<u64>();
+        let raw_a = if via_release { std.rt.sink_into_raw<u64>(ch.sink()).chan_a } else { ch.ptr };
+        let ready = Atomic.new<u32>(0u32);
+        let jobs: Vec<CloseRecvsJob> = [
+            CloseRecvsJob { id: i, waiters, chan_a: raw_a, ready_a: atomic_addr_of(ready), via_sink_release: via_release }
+            for i in 0u64..n
+        ];
+        let outs: Vec<u64> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(jobs.view_of(), close_parked_recvs_worker) };
+        for o in outs { assert o == 1u64 }
+        let got_ready = Atomic.into_inner(move ready);
+        assert ch.is_closed() && got_ready == waiters;
+        assert Channel.into_vec<u64>(move ch).len() == 0u64;
+    }
+}
+
+@derive(Copy)
+priv struct HeapBpJob { id: u64, producers: u64, per: u64, chan_a: u64, ready_a: u64, done_a: u64, need: u32 }
+
+priv fn heap_backpressure_worker(job: HeapBpJob) -> MpmcOut {
+    let sink = std.rt.sink_clone_at<HeapPayload>(job.chan_a);
+    arrive_and_wait(job.ready_a, job.need)
+    let out = if job.id < job.producers {
+        let base = job.id * job.per;
+        let errs: u64 = 0u64;
+        for k in 0u64..job.per {
+            let tag = base + k + 1u64;
+            if sink.send(move make_heap_payload(tag)).is_err() { errs = errs + 1u64 }
+        }
+        let finished = std.rt.atomic_fetch_add_at<u32>(job.done_a, 1u32, Ordering.AcqRel) + 1u32;
+        if finished.to_u64() == job.producers { sink.close(); }
+        MpmcOut { count: 0u64, sum: 0u64, xsum: 0u64, errs }
+    } else {
+        let count: u64 = 0u64;
+        let sum: u64 = 0u64;
+        let bad: u64 = 0u64;
+        loop {
+            let value = chan_recv_at<HeapPayload>(sink) ?? break ()
+            if !valid_heap_payload(value) { bad = bad + 1u64 }
+            count = count + 1u64
+            sum = sum + value.tag
+        }
+        MpmcOut { count, sum, xsum: 0u64, errs: bad }
+    };
+    Sink.release<HeapPayload>(move sink);
+    out
+}
+
+test "Channel<HeapPayload>: bounded cap=1 MPMC Bytes+Vec backpressure has zero leaks or corruption under poison" {
+    let n = channel_pool_n(8u64);
+    if n < 2u64 { return }
+    let producers = n / 2u64;
+    let per: u64 = 80u64;
+    let total = producers * per;
+    let ch = Channel.new<HeapPayload>(1u64);
+    let keep = ch.sink();
+    let ready = Atomic.new<u32>(0u32);
+    let done = Atomic.new<u32>(0u32);
+    let jobs: Vec<HeapBpJob> = [
+        HeapBpJob { id: i, producers, per, chan_a: ch.ptr, ready_a: atomic_addr_of(ready), done_a: atomic_addr_of(done), need: n.to_u32() }
+        for i in 0u64..n
+    ];
+    let outs: Vec<MpmcOut> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(jobs.view_of(), heap_backpressure_worker) };
+    let count: u64 = 0u64;
+    let sum: u64 = 0u64;
+    for o in outs {
+        assert o.errs == 0u64;
+        count = count + o.count;
+        sum = sum + o.sum;
+    }
+    assert count == total && sum == total * (total + 1u64) / 2u64;
+    Sink.release<HeapPayload>(move keep);
+    assert Atomic.into_inner(move ready) == n.to_u32();
+    assert Atomic.into_inner(move done) == producers.to_u32();
+    assert Channel.into_vec<HeapPayload>(move ch).len() == 0u64;
+}
+
+@derive(Copy)
+priv struct UnitChanJob { id: u64, producers: u64, per: u64, chan_a: u64, done_a: u64 }
+
+priv fn unit_chan_worker(job: UnitChanJob) -> u64 {
+    let sink = std.rt.sink_clone_at<()>(job.chan_a);
+    let res = if job.id < job.producers {
+        for _k in 0u64..job.per { let _ = sink.send(()); }
+        let fin = std.rt.atomic_fetch_add_at<u32>(job.done_a, 1u32, Ordering.AcqRel) + 1u32;
+        if fin.to_u64() == job.producers { sink.close(); }
+        0u64
+    } else {
+        let got: u64 = 0u64;
+        loop {
+            let _ = chan_recv_at<()>(sink) ?? break got
+            got = got + 1u64;
+        }
+    };
+    Sink.release<()>(move sink);
+    res
+}
+
+test "Channel<()>: unit payload bounded cap=1 MPMC delivers exact signal count" {
+    let ch0 = Channel.new<()>(2u64);
+    assert ch0.try_send(()).is_ok();
+    assert ch0.try_send(()).is_ok();
+    assert ch0.try_send(()).is_err();
+    assert (try ch0.recv()) is .Ok(_)
+    ch0.close();
+    assert Channel.into_vec<()>(move ch0).len() == 1u64;
+
+    let n = channel_pool_n(8u64);
+    if n < 2u64 { return }
+    let producers = n / 2u64;
+    let per: u64 = 150u64;
+    let ch = Channel.new<()>(1u64);
+    let keep = ch.sink();
+    let done = Atomic.new<u32>(0u32);
+    let jobs: Vec<UnitChanJob> = [
+        UnitChanJob { id: i, producers, per, chan_a: ch.ptr, done_a: atomic_addr_of(done) }
+        for i in 0u64..n
+    ];
+    let outs: Vec<u64> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(jobs.view_of(), unit_chan_worker) };
+    let got: u64 = 0u64;
+    for o in outs { got = got + o }
+    assert got == producers * per;
+    Sink.release<()>(move keep);
+    assert Atomic.into_inner(move done) == producers.to_u32();
+    assert Channel.into_vec<()>(move ch).len() == 0u64;
+}
+
+priv fn sim_produce_u64(ch: Channel<u64>, pid: u64, per: u64, p_done_a: u64, total_p: u32) -> u64 {
+    let errs: u64 = 0u64;
+    for k in 0u64..per {
+        let item = pid * per + k + 1u64;
+        if (k & 1u64) == 0u64 {
+            match ch.try_send(item) {
+                Result.Ok { .. } => ()
+                Result.Err(SendError.Full { item: back }) => {
+                    if ch.send(back).is_err() { errs = errs + 1u64 }
+                }
+                Result.Err { error: SendError.Closed { .. } } => { errs = errs + 1u64 }
+            }
+        } else {
+            if ch.send(item).is_err() { errs = errs + 1u64 }
+        }
+    }
+    if std.rt.atomic_fetch_add_at<u32>(p_done_a, 1u32, Ordering.AcqRel) + 1u32 == total_p {
+        ch.close();
+    }
+    errs
+}
+
+priv fn sim_record_seen(seen_m: Mutex<Vec<u64>>, v: u64) {
+    seen_m.with(|mut xs: Vec<u64>| { xs[v - 1u64] = xs[v - 1u64] + 1u64 });
+}
+
+priv fn sim_consume_u64(ch: Channel<u64>, seen_m: Mutex<Vec<u64>>) -> u64 {
+    let sum: u64 = 0u64;
+    loop {
+        let v = try { ch.recv()? } catch { ChannelClosed {} => break sum };
+        sim_record_seen(seen_m, v);
+        sum = sum + v;
+    }
+}
+
+test "Channel<u64>: 8 producers + 8 consumers (16 VM fibers) bounded cap=1 MPMC delivers every item once" (seed: u64) {
+    let probe = std.tasks.fiber_spawn(|| -> () { () });
+    std.tasks.fiber_join(probe);
+    if probe == 0u64 { return }
+    std.tasks.fiber_seed(seed);
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let ch = Channel.new<u64>(1u64);
+        let p_done = Atomic.new<u32>(0u32);
+        let p_done_a = atomic_addr_of(p_done);
+        let per: u64 = 4u64;
+        let total: u64 = 8u64 * per;
+        let seen_m = Mutex.new<Vec<u64>>(Vec.filled(total, 0u64));
+        let (errs, sum) = scope {
+            let ps: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.with_capacity(8u64)
+            for id in 0u64..8u64 {
+                ps.push_linear(fork { sim_produce_u64(ch, id, per, p_done_a, 8u32) })
+            }
+            let cs: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.with_capacity(8u64)
+            for _i in 0u64..8u64 { cs.push_linear(fork { sim_consume_u64(ch, seen_m) }) }
+            let e: u64 = 0u64
+            for p in move ps { e += std.tasks.Task.join(move p).ok() ?? 1u64 }
+            let s: u64 = 0u64
+            for c in move cs { s += std.tasks.Task.join(move c).ok() ?? 0u64 }
+            (e, s)
+        };
+        assert errs == 0u64 && sum == total * (total + 1u64) / 2u64;
+        let seen = Mutex.into_inner<Vec<u64>>(move seen_m);
+        for c in seen { assert c == 1u64 }
+        assert Atomic.into_inner(move p_done) == 8u32;
+        assert Channel.into_vec<u64>(move ch).len() == 0u64;
+    }
+}
+
+priv fn sim_parked_send_u64(ch: Channel<u64>, v: u64) -> u64 {
+    match ch.send(v) {
+        Result.Err(SendError.Closed { item }) => item,
+        _ => 0u64,
+    }
+}
+
+test "Channel<u64>: close and last Sink.release wake all parked sender and receiver VM fibers" (seed: u64) {
+    let probe = std.tasks.fiber_spawn(|| -> () { () });
+    std.tasks.fiber_join(probe);
+    if probe == 0u64 { return }
+    std.tasks.fiber_seed(seed);
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        // 1. 4 parked senders on cap=1 woken by last Sink.release (with buffered item retained!)
+        let ch = Channel.new<u64>(1u64);
+        let sk = ch.sink();
+        assert sk.try_send(999u64).is_ok();
+        let sk_raw_a = std.rt.sink_into_raw<u64>(move sk).chan_a;
+        let ret_sum = scope {
+            let ss: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.with_capacity(4u64)
+            for v in [10u64, 20u64, 30u64, 40u64] {
+                ss.push_linear(fork { sim_parked_send_u64(ch, v) })
+            }
+            let drop_f = fork { std.tasks.fiber_sleep(1000u64); Sink.release<u64>(std.rt.sink_from_raw<u64>(sink_raw_make(sk_raw_a))); 0u64 };
+            let _ = std.tasks.Task.join(move drop_f);
+            let a: u64 = 0u64
+            for s in move ss { a += std.tasks.Task.join(move s).ok() ?? 0u64 }
+            a
+        };
+        assert ret_sum == 100u64 && ch.is_closed();
+        let rem = Channel.into_vec<u64>(move ch);
+        assert rem.len() == 1u64 && rem[0] == 999u64;
+
+        // 2. 4 parked receivers on empty channel woken by close
+        let ch2 = Channel.unbounded<u64>();
+        let closed_n = scope {
+            let rs: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.with_capacity(4u64)
+            for _i in 0u64..4u64 {
+                rs.push_linear(fork { if (try ch2.recv()) is .Err(_) { 1u64 } else { 0u64 } })
+            }
+            let cl = fork { std.tasks.fiber_sleep(1000u64); ch2.close(); 0u64 };
+            let _ = std.tasks.Task.join(move cl);
+            let c: u64 = 0u64
+            for r in move rs { c += std.tasks.Task.join(move r).ok() ?? 0u64 }
+            c
+        };
+        let rem2 = Channel.into_vec<u64>(move ch2);
+        assert closed_n == 4u64 && rem2.len() == 0u64;
+    }
+}
+
+priv fn send_expect_closed_bytes(sink_a: u64, len: u64, fill: u8) -> u64 {
+    let s = std.rt.sink_from_raw<Vec<u8>>(sink_raw_make(sink_a))
+    let res = s.send(Vec.filled(len, fill))
+    Sink.release<Vec<u8>>(move s)
+    match res {
+        Result.Ok { .. } => 0u64,
+        .Err(SendError.Closed { item }) => if item.len() == len && item[0] == fill { 1u64 } else { 99u64 },
+        Result.Err { error: SendError.Full { .. } } => 99u64,
+    }
+}
+
+test "Channel<Vec<u8>>: into_vec racing parked bounded Sink.send preserves every heap buffer under poison" {
+    for _round in 0u64..24u64 {
+        let ch = Channel.new<Vec<u8>>(1u64);
+        let sk0 = ch.sink();
+        assert sk0.try_send(Vec.filled(32u64, 0x11u8)).is_ok();
+        let sk1 = sk0.share();
+        let sk2 = sk0.share();
+        let s0_a = std.rt.sink_into_raw<Vec<u8>>(move sk0).chan_a;
+        let s1_a = std.rt.sink_into_raw<Vec<u8>>(move sk1).chan_a;
+        let s2_a = std.rt.sink_into_raw<Vec<u8>>(move sk2).chan_a;
+        let drained_len: u64 = 0u64;
+        let closed_back: u64 = 0u64;
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            scope {
+                let p0 = fork { send_expect_closed_bytes(s0_a, 40u64, 0x22u8) }
+                let p1 = fork { send_expect_closed_bytes(s1_a, 48u64, 0x33u8) }
+                let p2 = fork { send_expect_closed_bytes(s2_a, 56u64, 0x44u8) }
+                // Consume the channel via into_vec (must wake all 3 parked senders).
+                let drained = Channel.into_vec<Vec<u8>>(move ch);
+                assert drained.len() == 1u64 && drained[0].len() == 32u64 && drained[0][0] == 0x11u8;
+                drained_len = drained.len();
+                closed_back = closed_back + match std.tasks.Task.join(move p0) { Result.Ok(value) => value, Result.Err { .. } => 99u64 };
+                closed_back = closed_back + match std.tasks.Task.join(move p1) { Result.Ok(value) => value, Result.Err { .. } => 99u64 };
+                closed_back = closed_back + match std.tasks.Task.join(move p2) { Result.Ok(value) => value, Result.Err { .. } => 99u64 };
+            }
+        }
+        assert drained_len == 1u64 && closed_back == 3u64;
+    }
+}
+
+/// Non-`Discard` `linear` resource handle used to prove zero-leak, exact-once cross-thread
+/// ownership transfer and `close_drain` teardown through `Channel<T>` and `Sink<T>`.
+priv linear struct LinTicket {
+    id: u64,
+    consumed_a: u64,
+}
+
+priv fn lin_ticket_make(id: u64, consumed_a: u64) -> LinTicket {
+    LinTicket { id, consumed_a }
+}
+
+priv fn lin_ticket_consume(move t: LinTicket) -> u64 {
+    let LinTicket { id, consumed_a } = move t;
+    let _ = std.rt.atomic_fetch_add_at<u64>(consumed_a, 1u64, Ordering.AcqRel);
+    id
+}
+
+priv fn consume_ticket_send(move res: Result<(), SendError<LinTicket>>) -> bool {
+    match move res {
+        Result.Ok { .. } => true,
+        Result.Err(SendError.Full { item }) => {
+            let _ = lin_ticket_consume(move item)
+            false
+        }
+        Result.Err(SendError.Closed { item }) => {
+            let _ = lin_ticket_consume(move item)
+            false
+        }
+    }
+}
+
+priv fn release_sink_send<T: ?Discard + std.Portable>(move res: Result<(), SendError<Sink<T>>>) {
+    match move res {
+        Result.Ok { .. } => (),
+        Result.Err(SendError.Full { item }) => Sink.release<T>(move item),
+        Result.Err(SendError.Closed { item }) => Sink.release<T>(move item),
+    }
+}
+
+priv fn send_ticket_range(sk_ch: Channel<Sink<LinTicket>>, lo: u64, hi: u64, ca: u64) -> u64 {
+    match move sk_ch.try_recv() {
+        Result.Ok(sk) => {
+            for k in lo..hi { let _ = consume_ticket_send(sk.send(move lin_ticket_make(k, ca))) }
+            Sink.release<LinTicket>(move sk)
+        }
+        Result.Err { .. } => (),
+    }
+    0u64
+}
+
+test "Channel.new, close_drain, and std.os.Fd cross-thread transfer move linear resources with zero leaks" {
+    let consumed = Atomic.new<u64>(0u64);
+    let ca = atomic_addr_of(consumed);
+
+    // 1. Cross-thread MPSC transfer of linear `Sink<LinTicket>` + 32 `LinTicket`s across `PoolTasks` workers (`cap = 2` backpressure).
+    let ch = Channel.new<LinTicket>(2u64);
+    let s1 = ch.sink();
+    let s2 = s1.share();
+    let sk_ch = Channel.new<Sink<LinTicket>>(2u64);
+    release_sink_send<LinTicket>(sk_ch.try_send(move s1))
+    release_sink_send<LinTicket>(sk_ch.try_send(move s2))
+    let recv_sum: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let p1 = fork { send_ticket_range(sk_ch, 1u64, 17u64, ca) }
+            let p2 = fork { send_ticket_range(sk_ch, 17u64, 33u64, ca) }
+            let acc: u64 = 0u64;
+            loop {
+                let tk: LinTicket = try { ch.recv()? } catch { ChannelClosed {} => break }
+                acc = acc + lin_ticket_consume(move tk)
+            }
+            let _ = std.tasks.Task.join(move p1);
+            let _ = std.tasks.Task.join(move p2);
+            acc
+        }
+    };
+    sk_ch.close_drain(|move sk: Sink<LinTicket>| { Sink.release<LinTicket>(move sk); });
+    ch.close_drain(|move leftover: LinTicket| { let _ = lin_ticket_consume(move leftover); });
+    assert recv_sum == 32u64 * 33u64 / 2u64;
+    assert Atomic.load(consumed, Ordering.Acquire) == 32u64;
+
+    // 2. `close_drain` with both `out_buf` and `in_buf` populated drains every linear handle in FIFO order.
+    let ch2 = Channel.new<LinTicket>(8u64);
+    for i in 1u64..5u64 {
+        let _ = consume_ticket_send(ch2.try_send(move lin_ticket_make(i, ca)))
+    }
+    let first_id: u64 = match move ch2.try_recv() {
+        Result.Ok(value) => lin_ticket_consume(move value),
+        Result.Err { .. } => 0u64,
+    };
+    assert first_id == 1u64;
+    for i in 5u64..8u64 {
+        let _ = consume_ticket_send(ch2.try_send(move lin_ticket_make(i, ca)))
+    }
+    let order_acc: u64 = 0u64;
+    ch2.close_drain(|move item: LinTicket| {
+        order_acc = order_acc * 10u64 + lin_ticket_consume(move item);
+    });
+    assert order_acc == 234567u64;
+    assert Atomic.into_inner(move consumed) == 39u64;
+
+    // 3. Real `std.os.Fd` linear descriptor opened on one thread, sent over `Channel<std.os.Fd>`, and closed on receiver.
+    provide { std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let fd_ch = Channel.new<std.os.Fd>(1u64);
+        let fd_sk = fd_ch.sink();
+        let fd_sk_ch = Channel.new<Sink<std.os.Fd>>(1u64);
+        release_sink_send<std.os.Fd>(fd_sk_ch.try_send(move fd_sk))
+        let got_raw: i32 = scope {
+            let sender = fork {
+                match move fd_sk_ch.try_recv() {
+                    Result.Ok(sk) => {
+                        let f: std.os.Fd = try { std.os.open(std.os.NULL_DEVICE, std.os.O_RDONLY, 0u32)? } catch { std.os.Errno { .. } => std.os.from_raw(-1) };
+                        match sk.send(move f) {
+                            Result.Ok { .. } => (),
+                            Result.Err(error) => match move error {
+                                SendError.Full { item } => std.os.close_quiet(move item),
+                                SendError.Closed { item } => std.os.close_quiet(move item),
+                            },
+                        }
+                        Sink.release<std.os.Fd>(move sk);
+                    }
+                    Result.Err { .. } => (),
+                }
+                0i32
+            };
+            let r: i32 = try {
+                let recv_fd: std.os.Fd = fd_ch.recv()?;
+                let raw = recv_fd.borrow().raw_fd();
+                std.os.close_quiet(move recv_fd);
+                raw
+            } catch { ChannelClosed {} => -1i32 };
+            let _ = std.tasks.Task.join(move sender);
+            r
+        };
+        fd_sk_ch.close_drain(|move sk: Sink<std.os.Fd>| { Sink.release<std.os.Fd>(move sk); });
+        fd_ch.close_drain(|move f: std.os.Fd| { std.os.close_quiet(move f); });
+        assert got_raw >= 0i32;
+    }
+}
+
+test "TryRecvError and ChannelClosed implement Show" {
+    assert std.text.show(TryRecvError.Empty).contains("Empty");
+    assert std.text.show(TryRecvError.Closed).contains("Closed");
+    assert std.text.show(ChannelClosed {}).contains("ChannelClosed");
+}
+// ---- channel critical sections register MutexUnwindNode ----
+
+test "every Channel critical section links a MutexUnwindNode and writes its queue back in a defer" {
+    // Non-power-of-two capacity keeps the mutex-backed queue active without an unsealed Vyukov ring.
+    let ch = Channel.new<u64>(3u64)
+    defer { let _ = Channel.into_vec<u64>(move ch) }
+    let a = chan_addrs<u64>(ch.ptr)
+    let base: u64 = std.rt.tls_get(TLS_HELD_MUTEX)
+    let saved: u64 = std.rt.tls_get(TLS_EXPORT_DEPTH)
+    defer std.rt.tls_set(TLS_EXPORT_DEPTH, saved)
+    std.rt.tls_set(TLS_EXPORT_DEPTH, 0u64)
+    assert chan_with_lock<u64, u64>(a, |move q: ChanQueue<u64>| -> (ChanQueue<u64>, u64) {
+        (q, std.rt.tls_get(TLS_HELD_MUTEX))
+    }) == base
+    std.rt.tls_set(TLS_EXPORT_DEPTH, 2u64)
+    let (n_state, n_owner, n_depth, n_len, n_wake_a, n_wake_b) = chan_with_lock<u64, (u64, u64, u64, u64, u64, u64)>(a,
+        |move q: ChanQueue<u64>| -> (ChanQueue<u64>, (u64, u64, u64, u64, u64, u64)) {
+            let h: u64 = std.rt.tls_get(TLS_HELD_MUTEX)
+            chan_buf_push<u64>(mut q.in_buf, 9u64)
+            let snap = (std.rt.atomic_load_at<u64>(h + MUTEX_NODE_STATE, Ordering.Relaxed),
+             std.rt.atomic_load_at<u64>(h + MUTEX_NODE_OWNER, Ordering.Relaxed),
+             std.rt.atomic_load_at<u64>(h + MUTEX_NODE_DEPTH, Ordering.Relaxed),
+             queue_len<u64>(q),
+             std.rt.atomic_load_at<u64>(h + MUTEX_NODE_WAKE_A, Ordering.Relaxed),
+             std.rt.atomic_load_at<u64>(h + MUTEX_NODE_WAKE_B, Ordering.Relaxed))
+            (q, snap)
+        })
+    assert n_state == a.sa && n_owner == a.oa && n_depth == 2u64 && n_len == 1u64
+    // Parked receivers sleep on `not_empty` and parked senders on `not_full`: the node names both,
+    // so the unwind's poison reaches them as well as the lock word's contenders.
+    assert n_wake_a == a.ne && n_wake_b == a.nf
+    assert std.rt.tls_get(TLS_HELD_MUTEX) == base
+    assert std.rt.atomic_load_at<u32>(a.sa, Ordering.Acquire) == MUTEX_UNLOCKED
+    // Early return inside `chan_with_lock` still writes the queue back, unlinks, and unlocks.
+    assert chan_with_lock<u64, u64>(a, |move q: ChanQueue<u64>| -> (ChanQueue<u64>, u64) {
+        chan_buf_push<u64>(mut q.in_buf, 11u64)
+        let n = queue_len<u64>(q)
+        return (q, n)
+    }) == 2u64
+    assert ch.len() == 2u64
+    assert std.rt.tls_get(TLS_HELD_MUTEX) == base
+    assert std.rt.atomic_load_at<u32>(a.sa, Ordering.Acquire) == MUTEX_UNLOCKED
+    // Source shape: every channel critical section goes through `chan_with_lock`, which holds the
+    // sole `std.rt.mutex_lock_at(` paired with one channel unwind-node link (naming both wake
+    // words) and one queue write-back before deferred unlink and unlock; none keeps the lock across
+    // an allocating path with only the plain unlock (which a skipped defer would strand).
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let src: str = std.sys.Fs.read_text("std/sync/channel.blood")?
+        let locks: u64 = std.text.count(src, "std.rt.mutex_lock_at(")
+        assert locks == 1u64
+        assert std.text.count(src, "std.rt.mutex_unwind_enter(") == locks
+        assert std.text.count(src, "let node = chan_unwind_node(a);") == locks
+        assert !src.contains("mutex_unwind_node(a.sa")
+        assert std.text.count(src, "std.rt.cell_store_at<ChanQueue<T>>(") == locks
+        assert std.text.count(src, "chan_with_lock<") == 12u64
+    }
+}
+
+// ---- a trap inside a channel critical section poisons the channel and frees its peers ----
+
+/// Production channel operations that must grow a buffer while holding the lock, run with no heap
+/// budget: each one traps inside its critical section, after `cell_load_at` moved the queue out
+/// and before the deferred write-back. Under an `@export` boundary that trap is the one
+/// `@__blood_export_unwind` recovers (`compiler/drive/chan_unwind_tests.blood` runs it for real
+/// in a `--cdylib`); a program has no boundary, so here the trap ends the forked child.
+@budget(max_heap_allocs: 0)
+priv fn chan_send_no_heap(ptr: u64) -> bool {
+    let ch = Channel<u64> { ptr };
+    let ok = ch.send(7u64).is_ok();
+    let _ = chan_unwrap_ptr<u64>(move ch);
+    ok
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chan_try_recv_no_heap(ptr: u64) -> bool {
+    let ch = Channel<u64> { ptr };
+    let ok = ch.try_recv().is_ok();
+    let _ = chan_unwrap_ptr<u64>(move ch);
+    ok
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chan_drain_no_heap(ptr: u64, mut out: Vec<u64>) -> u64 {
+    let ch = Channel<u64> { ptr };
+    let n = ch.drain(mut out);
+    let _ = chan_unwrap_ptr<u64>(move ch);
+    n
+}
+
+/// A channel whose reference this doomed child keeps for good: a poisoned or trapped-out channel
+/// can never be torn down (`Channel.into_vec` would trap on its lock), so the child never tries.
+priv fn chan_doomed(cap: u64, queued: u64) -> u64 {
+    let ch = Channel.new<u64>(cap);
+    let sent: u64 = 0u64;
+    for i in 0..queued { if ch.try_send(i + 1u64).is_ok() { sent = sent + 1u64 } }
+    let ptr = chan_unwrap_ptr<u64>(move ch);
+    assert sent == queued;
+    ptr
+}
+
+test "a production send, try_recv or drain that grows a buffer under a zero heap budget traps inside its critical section" {
+    provide { std.os.Libc, std.test.TrapChild } {
+        // `send` pushes into the empty `in_buf`: its first growth allocates under the lock.
+        std.test.expect_trap_msg("heap_budget_exceeded", || -> () { let _ = chan_send_no_heap(chan_doomed(0u64, 0u64)); });
+        // `try_recv` flips the queued item into the empty `out_buf`, which allocates under the lock.
+        std.test.expect_trap_msg("heap_budget_exceeded", || -> () { let _ = chan_try_recv_no_heap(chan_doomed(0u64, 1u64)); });
+        // `drain` moves the queued items into the caller's empty `Vec` under the lock.
+        std.test.expect_trap_msg("heap_budget_exceeded", || -> () {
+            let out: Vec<u64> = Vec.new<u64>();
+            let _ = chan_drain_no_heap(chan_doomed(4u64, 2u64), mut out);
+        });
+    }
+}
+
+/// What `@__blood_export_unwind` does to one held section's node (`write_mutex_unwind` in
+/// `compiler/llvm/llvm_crash_unwind.blood`): clear the owner, exchange in the poison and wake the
+/// lock word, then add `1` to each named wake word and wake everything parked on it. With
+/// `wake_words == false` it stops after the lock word, which is all the unwind did before the node
+/// named the channel's wake words.
+priv fn chan_unwind_repair(node: MutexUnwindNode, wake_words: bool) {
+    mutex_poison_at(node.state_a, node.owner_a);
+    if wake_words {
+        for w in [node.wake_a, node.wake_b] {
+            if w != 0u64 {
+                let _ = std.rt.atomic_fetch_add_at<u32>(w, 1u32, Ordering.AcqRel);
+                std.rt.wake_all_u32(w);
+            }
+        }
+    }
+}
+
+/// Sleeps `ns` on the channel's wake-count word, which nothing in these tests changes, so a peer
+/// thread has time to reach its `park_u32`. Early futex returns just park again.
+priv fn chan_settle(a: ChanAddrs, ns: u64) {
+    let deadline = std.rt.monotonic_ns() + ns;
+    loop {
+        let now = std.rt.monotonic_ns();
+        if now >= deadline { break }
+        std.rt.park_point(a.wc, std.rt.atomic_load_at<u32>(a.wc, Ordering.Acquire), .Some(deadline - now));
+    }
+}
+
+/// One forked child: a peer parks in a production `recv` (empty unbounded channel) or `send` (full
+/// `cap = 1` channel), then this thread takes the lock as a trapped section holds it and applies
+/// the unwind's repair to the channel's real node. Joining the peer must end the child through the
+/// peer's trap on the poisoned lock (exit `101`); a peer that stays parked keeps the join waiting
+/// until the child's five-second alarm kills it. With `wake_words == false` the child instead
+/// exits `0` after 300 ms with the peer still parked: the bounded control for the stranded peer.
+priv fn chan_poisoned_peer_child(sender: bool, wake_words: bool) {
+    let ptr = if sender { chan_doomed(1u64, 1u64) } else { chan_doomed(0u64, 0u64) };
+    let a = chan_addrs<u64>(ptr);
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let peer = fork {
+                if sender {
+                    match chan_send_ptr<u64>(ptr, 2u64) { Result.Ok { .. } => 1u64, Result.Err { .. } => 2u64 }
+                } else {
+                    try { chan_recv_ptr<u64>(ptr)? } catch { ChannelClosed {} => 3u64 }
+                }
+            };
+            chan_settle(a, 50_000_000u64);
+            std.rt.mutex_lock_at(a.sa, a.oa);
+            chan_unwind_repair(chan_unwind_node(a), wake_words);
+            if !wake_words {
+                chan_settle(a, 300_000_000u64);
+                provide { std.sys.ProcSys } { std.sys.ProcSys._exit(0) };
+            }
+            let _ = std.tasks.Task.join(move peer);
+        }
+    }
+}
+
+test "the unwind's repair of a channel node wakes a peer parked in recv or send, which traps on the poisoned lock" {
+    if channel_pool_n(2u64) < 2u64 { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { chan_poisoned_peer_child(false, true) });
+        std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { chan_poisoned_peer_child(true, true) });
+        // Control: poisoning only the lock word, as the unwind did before the node named the
+        // channel's wake words, leaves both peers parked (the child outlives them and exits 0).
+        std.test.expect_exit(0i32, || -> () { chan_poisoned_peer_child(false, false) });
+        std.test.expect_exit(0i32, || -> () { chan_poisoned_peer_child(true, false) });
+    }
+}
+
+// ---- full-wake flag: no spurious futex wakes, no lost wakeups ----
+
+priv fn chan_full_wake_pending(ch: Channel<u64>) -> u32 {
+    std.rt.atomic_load_at<u32>(chan_addrs<u64>(ch.ptr).fwp, Ordering.Acquire)
+}
+
+test "Channel<u64>: uncontended bounded send/recv/try_send/drain never wakes not_full and wakes not_empty once (pure VM)" {
+    for cap in [1u64, 2u64, 16u64] {
+        let ch = Channel.new<u64>(cap);
+        for i in 0u64..100u64 {
+            assert ch.send(i).is_ok();
+            assert (ch.recv() ?? 999u64) == i
+        }
+        // `recv` took every item on its fast path: no receiver parked, so zero wakes fired.
+        assert ch.wake_count() == 0u32;
+        assert chan_full_wake_pending(ch) == 0u32 && chan_not_full_seq<u64>(ch) == 0u32;
+
+        for k in 0u64..cap { assert ch.try_send(k).is_ok() }
+        assert ch.try_send(cap) is .Err(SendError.Full { item }) && item == cap
+        match ch.try_recv() { Result.Ok(value) => assert value == 0u64, _ => assert false }
+        assert ch.try_send(cap).is_ok();
+        let out: Vec<u64> = Vec.new<u64>();
+        assert ch.drain(mut out) == cap;
+        assert out[cap - 1u64] == cap;
+        // Nobody ever incremented `full_wake_pending`, so no receive bumped `not_full`.
+        assert chan_full_wake_pending(ch) == 0u32 && chan_not_full_seq<u64>(ch) == 0u32;
+
+        // Close still bumps `not_full` unconditionally.
+        ch.close();
+        assert chan_not_full_seq<u64>(ch) == 1u32;
+        assert Channel.into_vec<u64>(move ch).len() == 0u64;
+    }
+}
+
+/// Spins until at least one sender has registered in `full_wake_pending`, then gives it time to reach `park_u32`.
+priv fn chan_wait_sender_armed(ch: Channel<u64>) {
+    while chan_full_wake_pending(ch) < CHAN_WAKE_PARK_INC { continue }
+    chan_settle(chan_addrs<u64>(ch.ptr), 20_000_000u64);
+}
+
+test "Channel<u64>: a sender parked on a full cap=1 channel clears full_wake_pending and is woken by recv or close" {
+    if channel_pool_n(2u64) < 2u64 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // 1. `recv` frees the slot and wakes the parked sender.
+        let ch = Channel.new<u64>(1u64);
+        assert ch.try_send(1u64).is_ok();
+        let (first, sent) = scope {
+            let sender = fork { match ch.send(2u64) { Result.Ok { .. } => 1u64, Result.Err { .. } => 0u64 } };
+            chan_wait_sender_armed(ch);
+            let f = try { ch.recv()? } catch { ChannelClosed {} => 0u64 };
+            let s = match std.tasks.Task.join(move sender) { Result.Ok(value) => value, Result.Err { .. } => 0u64 };
+            (f, s)
+        };
+        assert first == 1u64 && sent == 1u64;
+        assert chan_not_full_seq<u64>(ch) == 1u32;
+        assert (ch.recv() ?? 0u64) == 2u64
+        assert Channel.into_vec<u64>(move ch).len() == 0u64;
+
+        // 2. `close` wakes the parked sender, which gets its item back.
+        let ch2 = Channel.new<u64>(1u64);
+        assert ch2.try_send(5u64).is_ok();
+        let back = scope {
+            let sender = fork {
+                match ch2.send(6u64) { Result.Err(SendError.Closed { item }) => item, _ => 0u64 }
+            };
+            chan_wait_sender_armed(ch2);
+            ch2.close();
+            match std.tasks.Task.join(move sender) { Result.Ok(value) => value, Result.Err { .. } => 0u64 }
+        };
+        assert back == 6u64 && chan_not_full_seq<u64>(ch2) == 1u32;
+        let rem = Channel.into_vec<u64>(move ch2);
+        assert rem.len() == 1u64 && rem[0] == 5u64;
+    }
+}
+
+@derive(Copy)
+priv struct CloseStormJob { id: u64, producers: u64, per: u64, chan_a: u64, got_a: u64, close_at: u64 }
+
+@derive(Copy)
+priv struct CloseStormOut { sent: u64, sent_sum: u64, got: u64, got_sum: u64 }
+
+/// Job 0 closes once `close_at` items were received; jobs `1..=producers` send until closed;
+/// the rest receive until closed (odd ids also drain in batches).
+priv fn close_storm_worker(job: CloseStormJob) -> CloseStormOut {
+    if job.id == 0u64 {
+        while std.rt.atomic_load_at<u64>(job.got_a, Ordering.Acquire) < job.close_at { continue }
+        let _ = chan_close_edge<u64>(job.chan_a);
+        CloseStormOut { sent: 0u64, sent_sum: 0u64, got: 0u64, got_sum: 0u64 }
+    } else if job.id <= job.producers {
+        let sent: u64 = 0u64;
+        let sum: u64 = 0u64;
+        let open = true;
+        let base = (job.id - 1u64) * job.per;
+        for k in 0u64..job.per {
+            if open {
+                let v = base + k + 1u64;
+                match chan_send_ptr<u64>(job.chan_a, v) {
+                    Result.Ok { .. } => { sent = sent + 1u64; sum = sum + v }
+                    Result.Err { .. } => { open = false }
+                }
+            }
+        }
+        CloseStormOut { sent, sent_sum: sum, got: 0u64, got_sum: 0u64 }
+    } else {
+        let got: u64 = 0u64;
+        let sum: u64 = 0u64;
+        let batch: Vec<u64> = Vec.new<u64>();
+        loop {
+            if (job.id & 1u64) == 1u64 {
+                let n = chan_drain<u64>(job.chan_a, mut batch);
+                if n > 0u64 {
+                    for x in batch { sum = sum + x }
+                    got = got + n;
+                    let _ = std.rt.atomic_fetch_add_at<u64>(job.got_a, n, Ordering.AcqRel);
+                    batch = Vec.new<u64>();
+                    continue
+                }
+            }
+            let value = chan_recv_ptr<u64>(job.chan_a) ?? break ()
+            sum = sum + value
+            got = got + 1u64
+            let _ = std.rt.atomic_fetch_add_at<u64>(job.got_a, 1u64, Ordering.AcqRel)
+        }
+        CloseStormOut { sent: 0u64, sent_sum: 0u64, got, got_sum: sum }
+    }
+}
+
+priv fn run_close_storm(cap: u64, per: u64) -> bool needs { std.test.Asserts } {
+    let n = channel_pool_n(8u64);
+    if n < 3u64 { return true }
+    let producers = (n - 1u64) / 2u64;
+    let total = producers * per;
+    let ch = Channel.new<u64>(cap);
+    let got = Atomic.new<u64>(0u64);
+    let jobs: Vec<CloseStormJob> = [
+        CloseStormJob { id: i, producers, per, chan_a: ch.ptr, got_a: atomic_addr_of(got), close_at: total / 2u64 }
+        for i in 0u64..n
+    ];
+    let outs: Vec<CloseStormOut> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(jobs.view_of(), close_storm_worker) };
+    let sent: u64 = 0u64;
+    let sent_sum: u64 = 0u64;
+    let recvd: u64 = 0u64;
+    let recvd_sum: u64 = 0u64;
+    for o in outs {
+        sent = sent + o.sent;
+        sent_sum = sent_sum + o.sent_sum;
+        recvd = recvd + o.got;
+        recvd_sum = recvd_sum + o.got_sum;
+    }
+    assert ch.is_closed();
+    let got_n = Atomic.into_inner(move got);
+    assert recvd >= total / 2u64 && recvd == got_n;
+    let rem = Channel.into_vec<u64>(move ch);
+    let rem_sum: u64 = 0u64;
+    for x in rem { rem_sum = rem_sum + x }
+    assert sent == recvd + rem.len() && sent_sum == recvd_sum + rem_sum;
+    true
+}
+
+test "Channel<u64>: native bounded MPMC (cap=1, cap=2, cap=16) with a mid-flight close loses no item and parks no sender forever" {
+    assert run_close_storm(1u64, 300u64) && run_close_storm(2u64, 300u64) && run_close_storm(16u64, 300u64);
+}
+
+priv fn check_recv_timeout_fast_paths() -> bool {
+    let ok: bool = RecvTimeoutError.Timeout == RecvTimeoutError.Timeout
+        && RecvTimeoutError.Closed == RecvTimeoutError.Closed
+        && RecvTimeoutError.Timeout != RecvTimeoutError.Closed
+        && std.text.show(RecvTimeoutError.Timeout).contains("Timeout")
+        && std.text.show(RecvTimeoutError.Closed).contains("Closed");
+
+    let ch = Channel.unbounded<u64>();
+    ok = ok && ch.recv_timeout(0u64) is .Err(RecvTimeoutError.Timeout)
+    ok = ok && ch.try_send(10u64).is_ok() && ch.try_send(20u64).is_ok();
+    ok = ok && ch.recv_timeout(0u64) is .Ok(10u64)
+    ch.close();
+    ok = ok && ch.recv_timeout(0u64) is .Ok(20u64)
+    ok = ok && ch.recv_timeout(0u64) is .Err(RecvTimeoutError.Closed)
+    ok = ok && ch.recv_timeout(std.u64.MAX) is .Err(RecvTimeoutError.Closed)
+    Channel.release<u64>(move ch);
+    ok
+}
+
+priv fn check_recv_timeout_linear() -> bool {
+    let consumed = Atomic.new<u64>(0u64);
+    let ca: u64 = atomic_addr_of(consumed);
+    let ch = Channel.unbounded<LinTicket>();
+
+    let ok: bool = match move ch.recv_timeout(0u64) {
+        Result.Err(error) => error == RecvTimeoutError.Timeout,
+        Result.Ok(value) => { let _ = lin_ticket_consume(move value); false }
+    };
+    ok = ok && consume_ticket_send(ch.try_send(lin_ticket_make(77u64, ca)))
+    let got_id: u64 = match move ch.recv_timeout(1_000_000u64) {
+        Result.Ok(value) => lin_ticket_consume(move value),
+        Result.Err { .. } => 0u64,
+    };
+    ok = ok && got_id == 77u64;
+    ch.close();
+    ok = ok && match move ch.recv_timeout(1_000_000u64) {
+        Result.Err(error) => error == RecvTimeoutError.Closed,
+        Result.Ok(value) => { let _ = lin_ticket_consume(move value); false }
+    };
+    ch.close_drain(|move leftover: LinTicket| { let _ = lin_ticket_consume(move leftover); });
+    let count: u64 = Atomic.into_inner<u64>(move consumed);
+    ok && count == 1u64
+}
+test "Channel.recv_timeout: fast paths, linear payloads, and deadline under VM fibers" (seed: u64) {
+    if !std.rt.fibers_active() { return }
+    std.tasks.fiber_seed(seed);
+    assert check_recv_timeout_fast_paths();
+    assert check_recv_timeout_linear();
+
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        // Empty channel advances virtual clock by timeout_ns and returns Timeout.
+        let ch_empty = Channel.unbounded<u64>();
+        let t0: u64 = std.tasks.fiber_now();
+        assert ch_empty.recv_timeout(20_000_000u64) is .Err(RecvTimeoutError.Timeout)
+        assert std.tasks.fiber_now() - t0 >= 20_000_000u64;
+        Channel.release<u64>(move ch_empty);
+
+        // Send before deadline delivers the item promptly without waiting for the full 2000 ms timeout.
+        let ch_ok = Channel.unbounded<u64>();
+        let t_ok: u64 = std.tasks.fiber_now();
+        let (got, dt_ok): (u64, u64) = scope {
+            let s = fork { std.tasks.fiber_sleep(20_000_000u64); assert ch_ok.send(42u64).is_ok() };
+            let v: u64 = ch_ok.recv_timeout(2_000_000_000u64).ok() ?? 0u64
+            let elapsed: u64 = std.tasks.fiber_now() - t_ok;
+            let _ = std.tasks.Task.join(move s);
+            (v, elapsed)
+        };
+        assert got == 42u64 && dt_ok >= 20_000_000u64 && dt_ok < 500_000_000u64;
+        Channel.release<u64>(move ch_ok);
+
+        // Close before deadline returns Closed promptly without waiting for the full 2000 ms timeout.
+        let ch_cl = Channel.unbounded<u64>();
+        let t_cl: u64 = std.tasks.fiber_now();
+        let (saw_closed, dt_cl): (bool, u64) = scope {
+            let c = fork { std.tasks.fiber_sleep(20_000_000u64); ch_cl.close() };
+            let ok: bool = ch_cl.recv_timeout(2_000_000_000u64) is .Err(RecvTimeoutError.Closed)
+            let elapsed: u64 = std.tasks.fiber_now() - t_cl;
+            let _ = std.tasks.Task.join(move c);
+            (ok, elapsed)
+        };
+        assert saw_closed && dt_cl >= 20_000_000u64 && dt_cl < 500_000_000u64;
+        Channel.release<u64>(move ch_cl);
+
+        // Send after deadline still times out at the deadline and does not bump wake_count on timeout.
+        let ch_late = Channel.unbounded<u64>();
+        let t_late: u64 = std.tasks.fiber_now();
+        let (timed_out, dt_late, wc_at_timeout): (bool, u64, u32) = scope {
+            let s = fork { std.tasks.fiber_sleep(50_000_000u64); let _ = ch_late.send(7u64) };
+            let ok: bool = ch_late.recv_timeout(20_000_000u64) is .Err(RecvTimeoutError.Timeout)
+            let elapsed: u64 = std.tasks.fiber_now() - t_late;
+            let wc: u32 = ch_late.wake_count();
+            let _ = std.tasks.Task.join(move s);
+            (ok, elapsed, wc)
+        };
+        assert timed_out && dt_late >= 20_000_000u64 && dt_late < 50_000_000u64 && wc_at_timeout == 0u32;
+        Channel.release<u64>(move ch_late);
+
+        // Spurious wake on not_empty does not end recv_timeout early; Receiver.recv_timeout wakes promptly.
+        let ch_sp = Channel.new<u64>(2u64);
+        let a_sp = chan_addrs<u64>(ch_sp.ptr);
+        let t_sp: u64 = std.tasks.fiber_now();
+        let r_sp = receiver_clone_at<u64>(ch_sp.ptr);
+        let (sp_val, dt_sp): (u64, u64) = scope {
+            let s = fork {
+                std.tasks.fiber_sleep(10_000_000u64);
+                std.rt.wake_all_u32(a_sp.ne);
+                std.tasks.fiber_sleep(20_000_000u64);
+                assert ch_sp.send(99u64).is_ok();
+            };
+            let v: u64 = r_sp.recv_timeout(2_000_000_000u64).ok() ?? 0u64
+            let elapsed: u64 = std.tasks.fiber_now() - t_sp;
+            let _ = std.tasks.Task.join(move s);
+            (v, elapsed)
+        };
+        Receiver.release<u64>(move r_sp);
+        assert sp_val == 99u64 && dt_sp >= 30_000_000u64 && dt_sp < 500_000_000u64;
+        Channel.release<u64>(move ch_sp);
+
+        // Two receivers racing: loser keeps waiting for the second item without losing its wakeup.
+        let ch_pair = Channel.unbounded<u64>();
+        let t_pair: u64 = std.tasks.fiber_now();
+        let (sum_pair, dt_pair): (u64, u64) = scope {
+            let r1 = fork { ch_pair.recv_timeout(2_000_000_000u64).ok() ?? 0u64 }
+            let r2 = fork { ch_pair.recv_timeout(2_000_000_000u64).ok() ?? 0u64 }
+            let s = fork {
+                std.tasks.fiber_sleep(10_000_000u64);
+                assert ch_pair.send(11u64).is_ok();
+                std.tasks.fiber_sleep(15_000_000u64);
+                assert ch_pair.send(31u64).is_ok();
+            };
+            let v1: u64 = std.tasks.Task.join(move r1).ok() ?? 0u64;
+            let v2: u64 = std.tasks.Task.join(move r2).ok() ?? 0u64;
+            let elapsed: u64 = std.tasks.fiber_now() - t_pair;
+            let _ = std.tasks.Task.join(move s);
+            (v1 + v2, elapsed)
+        };
+        assert sum_pair == 42u64 && dt_pair >= 25_000_000u64 && dt_pair < 500_000_000u64;
+        Channel.release<u64>(move ch_pair);
+        // Bounded `Channel.new<u64>(4)` under VM fibers (uses the locked queue, `rp == 0`, since
+        // `Channel.new` allocates the Vyukov ring only when `std.perf.steps() == 0`): empty
+        // timeout, prompt delivery/close, and same-tick send/close preserving exact single-delivery
+        // and distinguishing `Timeout` from `Closed`.
+        let ch_b_empty = Channel.new<u64>(4u64);
+        assert chan_ring_ptr<u64>(ch_b_empty.ptr) == 0u64;
+        let t_be: u64 = std.tasks.fiber_now();
+        let be_to: bool = ch_b_empty.recv_timeout(20_000_000u64) is .Err(RecvTimeoutError.Timeout)
+        assert be_to && std.tasks.fiber_now() - t_be >= 20_000_000u64;
+        Channel.release<u64>(move ch_b_empty);
+
+        let ch_b_same = Channel.new<u64>(4u64);
+        let (same_tag, same_val, same_after): (u32, u64, u32) = scope {
+            let s = fork { std.tasks.fiber_sleep(20_000_000u64); assert ch_b_same.send(88u64).is_ok() };
+            let (tag, v): (u32, u64) = match ch_b_same.recv_timeout(20_000_000u64) {
+                Result.Ok(value) => (1u32, value),
+                Result.Err(error) => if error == RecvTimeoutError.Timeout { (2u32, 0u64) } else { (3u32, 0u64) },
+            };
+            let _ = std.tasks.Task.join(move s);
+            let after: u32 = match ch_b_same.try_recv() {
+                Result.Ok(rem) => if rem == 88u64 { 1u32 } else { 9u32 },
+                Result.Err(err) => if err == TryRecvError.Empty { 0u32 } else { 9u32 },
+            };
+            (tag, v, after)
+        };
+        // Either delivered once (`tag == 1`, queue now empty) or timed out cleanly (`tag == 2`, item retained).
+        assert (same_tag == 1u32 && same_val == 88u64 && same_after == 0u32)
+            || (same_tag == 2u32 && same_after == 1u32);
+        Channel.release<u64>(move ch_b_same);
+
+        let ch_b_cl = Channel.new<u64>(4u64);
+        let (cl_err, cl_after): (bool, bool) = scope {
+            let c = fork { std.tasks.fiber_sleep(20_000_000u64); ch_b_cl.close() };
+            let err: bool = ch_b_cl.recv_timeout(20_000_000u64).is_err()
+            let _ = std.tasks.Task.join(move c);
+            let closed_now: bool = ch_b_cl.try_recv() is .Err(TryRecvError.Closed)
+            (err, closed_now)
+        };
+        assert cl_err && cl_after
+        Channel.release<u64>(move ch_b_cl);
+
+        assert chan_fibers_on() == std.rt.fibers_active();
+    }
+}
+
+priv fn native_recv_timeout_send(settle_ns: u64, timeout_ns: u64, item: u64) -> (u64, u64)
+    needs { std.tasks.Tasks, std.test.Asserts }
+{
+    let ch = Channel.unbounded<u64>()
+    let ready = Atomic.new<u32>(0u32)
+    let sent_ns = Atomic.new<u64>(0u64)
+    let a = chan_addrs<u64>(ch.ptr)
+    let (got, after_ns) = scope {
+        let sender = fork {
+            while ready.load(Ordering.Acquire) == 0u32 { continue }
+            chan_settle(a, settle_ns)
+            sent_ns.store(std.rt.monotonic_ns(), Ordering.Release)
+            let sent_ok = ch.send(item).is_ok()
+            std.test.assert_msg(sent_ok, "recv_timeout send(${item}): got=Err want=Ok")
+        }
+        ready.store(1u32, Ordering.Release)
+        let res: u64 = ch.recv_timeout(timeout_ns).ok() ?? 0u64
+        let done_ns: u64 = std.rt.monotonic_ns()
+        let _ = std.tasks.Task.join(move sender)
+        (res, done_ns)
+    }
+    let t_sent: u64 = Atomic.into_inner<u64>(move sent_ns)
+    let _ = Atomic.into_inner<u32>(move ready)
+    Channel.release<u64>(move ch)
+    std.test.assert_msg(got == item, "recv_timeout item: got=${got} want=${item}")
+    (t_sent, after_ns)
+}
+
+test "Channel.recv_timeout: native fast paths, empty timeout, wake on send, u64.MAX, close, and linear" {
+    if std.rt.fibers_active() { return }
+    assert check_recv_timeout_fast_paths();
+    assert check_recv_timeout_linear();
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // 1. Empty channel waits near the 20 ms deadline before returning Timeout.
+        let ch_empty = Channel.unbounded<u64>();
+        let t0: u64 = std.rt.monotonic_ns();
+        let timed_out: bool = ch_empty.recv_timeout(20_000_000u64) is .Err(RecvTimeoutError.Timeout)
+        let elapsed: u64 = std.rt.monotonic_ns() - t0;
+        Channel.release<u64>(move ch_empty);
+        assert timed_out;
+        assert elapsed >= 15_000_000u64 && elapsed < 1_000_000_000u64;
+
+        // 2. Send wakes parked receiver well before the 2 s deadline.
+        let (t_sent, after_ns) = native_recv_timeout_send(20_000_000u64, 2_000_000_000u64, 42u64)
+        if after_ns > t_sent { assert after_ns - t_sent < 500_000_000u64 }
+
+        // 3. u64.MAX timeout saturates without overflow and wakes on send.
+        let _ = native_recv_timeout_send(15_000_000u64, std.u64.MAX, 99u64)
+
+        // 4. Closing a sink while waiting returns Closed promptly.
+        let ch_cl = Channel.unbounded<u64>();
+        let sink_cl = ch_cl.sink();
+        let ready_cl = Atomic.new<u32>(0u32);
+        let closed_ns = Atomic.new<u64>(0u64);
+        let a_cl = chan_addrs<u64>(ch_cl.ptr);
+        let (saw_closed, done_cl) = scope {
+            let closer = fork {
+                while ready_cl.load(Ordering.Acquire) == 0u32 { continue }
+                chan_settle(a_cl, 20_000_000u64);
+                closed_ns.store(std.rt.monotonic_ns(), Ordering.Release);
+                sink_cl.close();
+            };
+            ready_cl.store(1u32, Ordering.Release);
+            let ok: bool = ch_cl.recv_timeout(2_000_000_000u64) is .Err(RecvTimeoutError.Closed)
+            let t_done: u64 = std.rt.monotonic_ns();
+            let _ = std.tasks.Task.join(move closer);
+            (ok, t_done)
+        };
+        let t_closed: u64 = Atomic.into_inner<u64>(move closed_ns);
+        let _ = Atomic.into_inner<u32>(move ready_cl);
+        Sink.release<u64>(move sink_cl);
+        Channel.release<u64>(move ch_cl);
+        assert saw_closed;
+        if done_cl > t_closed { assert done_cl - t_closed < 500_000_000u64 }
+    }
+}
+
+test "Channel.release: closes and drains empty and non-empty Discard channels (pure VM)" {
+    let empty = Channel.unbounded<u64>();
+    let empty_sink = empty.sink();
+    Channel.release<u64>(move empty);
+    assert empty_sink.send(1u64) is .Err(SendError.Closed { item: 1u64 })
+    Sink.release<u64>(move empty_sink);
+
+    let ch = Channel.new<str>(4u64);
+    let sink = ch.sink();
+    assert sink.try_send("first-${1u64}-payload").is_ok();
+    assert sink.try_send("second-${2u64}-payload").is_ok();
+    Channel.release<str>(move ch);
+    assert sink.send("after-release") is .Err(SendError.Closed { item }) && item == "after-release"
+    let try_res = sink.try_send("after-release-try")
+    assert try_res is .Err(SendError.Closed { item }) && item == "after-release-try"
+    assert chan_try_recv_at<str>(sink) is .Err(TryRecvError.Closed)
+    Sink.release<str>(move sink);
+}
+
+// ---- MPMC `Receiver<T>` handles ----
+
+test "Receiver<u64>: with_receiver, share, try_recv/recv/recv_timeout/len/is_closed, and the last release closes (pure VM)" {
+    let ch = Channel.new<u64>(4u64);
+    let sink = ch.sink();
+    assert sink.try_send(1u64).is_ok() && sink.try_send(2u64).is_ok() && sink.try_send(3u64).is_ok();
+    let (len0, got, timed_out, empty, open_after_share) = ch.with_receiver(|r: Receiver<u64>| -> (u64, u64, bool, bool, bool) {
+        let len0 = r.len();
+        let r2 = r.share();
+        let a = r.try_recv().ok() ?? 0u64
+        let b = try { r2.recv()? } catch { ChannelClosed {} => 0u64 };
+        let c = r2.recv_timeout(0u64).ok() ?? 0u64
+        let t = r2.recv_timeout(0u64) is .Err(RecvTimeoutError.Timeout)
+        let e = r.try_recv() is .Err(TryRecvError.Empty)
+        Receiver.release<u64>(move r2);
+        (len0, a * 100u64 + b * 10u64 + c, t, e, !r.is_closed())
+    });
+    assert len0 == 3u64 && got == 123u64 && timed_out && empty && open_after_share;
+    // Releasing the last open-epoch receiver closed the channel even though a sink is still live.
+    assert ch.is_closed();
+    assert sink.send(4u64) is .Err(SendError.Closed { item: 4u64 })
+    // A receiver minted on a closed channel neither revives nor re-closes it, and still sees Closed.
+    let closed_seen = ch.with_receiver(|r: Receiver<u64>| -> bool {
+        ((try r.recv()) is .Err(_)) && r.is_closed() && r.len() == 0u64
+    });
+    assert closed_seen && ch.is_closed() && chan_sender_count<u64>(ch) == 1u64;
+    Sink.release<u64>(move sink);
+    assert Channel.into_vec<u64>(move ch).len() == 0u64;
+
+    // Closing through the Channel zeroes the receiver count: a later release never double-closes.
+    let ch2 = Channel.unbounded<u64>();
+    let reclosed = ch2.with_receiver(|r: Receiver<u64>| -> bool {
+        let r2 = r.share();
+        ch2.close();
+        let newly = chan_handle_release<u64>(receiver_unwrap_ptr<u64>(move r2), true);
+        newly || !r.is_closed()
+    });
+    assert ch2.is_closed() && !reclosed;
+    Channel.release<u64>(move ch2);
+}
+
+test "Receiver<LinTicket>: the last release closes, a refused send returns its linear item, close_drain consumes the rest once" {
+    let consumed = Atomic.new<u64>(0u64);
+    let ca = atomic_addr_of(consumed);
+    let ch = Channel.new<LinTicket>(4u64);
+    let sink = ch.sink();
+    for i in 1u64..4u64 {
+        let _ = consume_ticket_send(sink.try_send(move lin_ticket_make(i, ca)))
+    }
+    let first = ch.with_receiver(|r: Receiver<LinTicket>| -> u64 {
+        match move r.try_recv() {
+            Result.Ok(value) => lin_ticket_consume(move value),
+            Result.Err { .. } => 0u64,
+        }
+    });
+    assert first == 1u64 && ch.is_closed();
+    match sink.try_send(move lin_ticket_make(4u64, ca)) {
+        Result.Ok { .. } => assert false,
+        Result.Err(error) => match move error {
+            SendError.Closed { item } => assert lin_ticket_consume(move item) == 4u64,
+            SendError.Full { item } => { let _ = lin_ticket_consume(move item); assert false }
+        },
+    }
+    Sink.release<LinTicket>(move sink);
+    let order: u64 = 0u64;
+    ch.close_drain(|move t: LinTicket| { order = order * 10u64 + lin_ticket_consume(move t); });
+    assert order == 23u64;
+    assert Atomic.into_inner(move consumed) == 4u64;
+}
+
+@derive(Copy)
+priv struct RxJob {
+    id: u64,
+    producers: u64,
+    per: u64,
+    chan_a: u64,
+    ready_a: u64,
+    done_a: u64,
+    ticket_a: u64,
+    need: u32,
+    quota: u64,
+    linear: bool,
+}
+
+/// Producer: sends ids `id * per + 1 ..= (id + 1) * per`; the last producer to finish closes. Returns refusals.
+priv fn rx_produce(job: RxJob) -> u64 {
+    let errs: u64 = 0u64;
+    if job.linear {
+        let sink = std.rt.sink_clone_at<LinTicket>(job.chan_a);
+        arrive_and_wait(job.ready_a, job.need)
+        for k in 0u64..job.per {
+            let tk = lin_ticket_make(job.id * job.per + k + 1u64, job.ticket_a)
+            if !consume_ticket_send(sink.send(move tk)) { errs = errs + 1u64 }
+        }
+        rx_finish(job, sink);
+    } else {
+        let sink = std.rt.sink_clone_at<u64>(job.chan_a);
+        arrive_and_wait(job.ready_a, job.need)
+        for k in 0u64..job.per {
+            if sink.send(job.id * job.per + k + 1u64).is_err() { errs = errs + 1u64 }
+        }
+        rx_finish(job, sink);
+    }
+    errs
+}
+
+priv fn rx_finish<T: ?Discard + std.Portable>(job: RxJob, move sink: Sink<T>) {
+    let finished = std.rt.atomic_fetch_add_at<u32>(job.done_a, 1u32, Ordering.AcqRel) + 1u32;
+    if finished.to_u64() == job.producers { sink.close(); }
+    Sink.release<T>(move sink);
+}
+
+priv fn receive_rotating<T: ?Discard + std.Portable>(r: Receiver<T>, step: u64) -> Option<T> {
+    let k = step % 3u64
+    if k == 1u64 {
+        match move r.try_recv() {
+            Result.Ok(value) => return Option<T>.Some(move value),
+            Result.Err(error) => if error == TryRecvError.Closed { return Option<T>.None },
+        }
+    } else if k == 2u64 {
+        match move r.recv_timeout(200_000u64) {
+            Result.Ok(value) => return Option<T>.Some(move value),
+            Result.Err(error) => if error == RecvTimeoutError.Closed { return Option<T>.None },
+        }
+    }
+    try { Option<T>.Some(r.recv()?) } catch { ChannelClosed {} => Option<T>.None }
+}
+
+/// One linear receive, rotating `recv`, `try_recv` and `recv_timeout` by `step`: `.Some(id)` after
+/// consuming the ticket, `.None` once closed and empty.
+priv fn rx_recv_lin(r: Receiver<LinTicket>, step: u64) -> Option<u64> {
+    match move receive_rotating<LinTicket>(r, step) {
+        Option.Some(value) => Option<u64>.Some(lin_ticket_consume(move value)),
+        Option.None => Option<u64>.None,
+    }
+}
+
+/// [[rx_recv_lin]] for `u64` payloads.
+priv fn rx_recv_u64(r: Receiver<u64>, step: u64) -> Option<u64> { receive_rotating<u64>(r, step) }
+
+/// Consumer: receives through its own `Receiver` until closed or, with `quota > 0`, until it took
+/// `quota` items; then records what it saw and releases (the last release closes the channel).
+priv fn rx_consume(seen_m: Mutex<Vec<u64>>, job: RxJob) -> MpmcOut {
+    let local: Vec<u64> = Vec.new<u64>();
+    if job.linear {
+        let r = receiver_clone_at<LinTicket>(job.chan_a);
+        arrive_and_wait(job.ready_a, job.need)
+        loop (step: u64 = 0u64) {
+            if job.quota > 0u64 && local.len() >= job.quota { break () }
+            match rx_recv_lin(r, step) {
+                Option.Some(value) => { local.push(value); continue(step + 1u64) }
+                Option.None => break (),
+            }
+        }
+        Receiver.release<LinTicket>(move r);
+    } else {
+        let r = receiver_clone_at<u64>(job.chan_a);
+        arrive_and_wait(job.ready_a, job.need)
+        loop (step: u64 = 0u64) {
+            if job.quota > 0u64 && local.len() >= job.quota { break () }
+            match rx_recv_u64(r, step) {
+                Option.Some(value) => { local.push(value); continue(step + 1u64) }
+                Option.None => break (),
+            }
+        }
+        Receiver.release<u64>(move r);
+    }
+    let sum: u64 = 0u64;
+    let xsum: u64 = 0u64;
+    for v in local { sum = sum + v; xsum = xsum ^ v }
+    let count = local.len();
+    record_seen(seen_m, local)
+    MpmcOut { count, sum, xsum, errs: 0u64 }
+}
+
+priv fn rx_worker(seen_m: Mutex<Vec<u64>>, job: RxJob) -> MpmcOut {
+    if job.id < job.producers { MpmcOut { count: 0u64, sum: 0u64, xsum: 0u64, errs: rx_produce(job) } } else { rx_consume(seen_m, job) }
+}
+
+/// `M` producers x `N` consumers over one channel; returns `(received, refused, drained)` after
+/// checking that every id was received or drained exactly once and every linear ticket consumed once.
+priv fn run_rx_mpmc(cap: u64, per: u64, linear: bool, quota: u64) -> (u64, u64, u64) needs { std.test.Asserts } {
+    let n = channel_pool_n(12u64);
+    if n < 2u64 { return (0u64, 0u64, 0u64) }
+    let producers = n / 2u64;
+    let total = producers * per;
+    let ch_u = Channel.new<u64>(cap);
+    let ch_l = Channel.new<LinTicket>(cap);
+    let chan_a = if linear { ch_l.ptr } else { ch_u.ptr };
+    let seen_m = Mutex.new<Vec<u64>>(Vec.filled(total, 0u64));
+    let ready = Atomic.new<u32>(0u32);
+    let done = Atomic.new<u32>(0u32);
+    let tickets = Atomic.new<u64>(0u64);
+    let jobs: Vec<RxJob> = [
+        RxJob {
+            id: i, producers, per, chan_a,
+            ready_a: atomic_addr_of(ready), done_a: atomic_addr_of(done), ticket_a: atomic_addr_of(tickets),
+            need: n.to_u32(), quota, linear,
+        }
+        for i in 0u64..n
+    ];
+    let outs: Vec<MpmcOut> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(jobs.view_of()) { job => rx_worker(seen_m, job) } }
+    let got: u64 = 0u64;
+    let refused: u64 = 0u64;
+    for o in outs { got = got + o.count; refused = refused + o.errs }
+    let drained: u64 = 0u64;
+    let seen = Mutex.into_inner<Vec<u64>>(move seen_m);
+    let left_u = Channel.into_vec<u64>(move ch_u);
+    for v in left_u { seen[v - 1u64] = seen[v - 1u64] + 1u64; drained = drained + 1u64 }
+    let ch_l_closed = ch_l.is_closed();
+    ch_l.close_drain(|move t: LinTicket| {
+        let id = lin_ticket_consume(move t);
+        seen[id - 1u64] = seen[id - 1u64] + 1u64;
+        drained = drained + 1u64;
+    });
+    assert !linear || ch_l_closed;
+    // Every id was produced once: received or drained exactly once, or refused back to its producer.
+    let once: u64 = 0u64;
+    for c in seen { assert c <= 1u64; once = once + c }
+    assert once == got + drained && got + drained + refused == total;
+    if quota == 0u64 { assert refused == 0u64 && drained == 0u64 }
+    let consumed = Atomic.into_inner(move tickets);
+    assert consumed == (if linear { total } else { 0u64 });
+    let _ = Atomic.into_inner(move ready);
+    let _ = Atomic.into_inner(move done);
+    (got, refused, drained)
+}
+
+test "Receiver<u64> and Receiver<LinTicket>: native M x N MPMC (cap=1, cap=4, unbounded) receives every item exactly once" {
+    let (g1, _, _) = run_rx_mpmc(1u64, 200u64, false, 0u64);
+    let (g2, _, _) = run_rx_mpmc(4u64, 300u64, false, 0u64);
+    let (g3, _, _) = run_rx_mpmc(0u64, 300u64, false, 0u64);
+    let (l1, _, _) = run_rx_mpmc(1u64, 150u64, true, 0u64);
+    let (l2, _, _) = run_rx_mpmc(4u64, 200u64, true, 0u64);
+    let (l3, _, _) = run_rx_mpmc(0u64, 200u64, true, 0u64);
+    // With fewer than 2 pool threads every run is skipped and reports 0 producers.
+    let n = channel_pool_n(12u64);
+    let p = if n >= 2u64 { n / 2u64 } else { 0u64 };
+    assert g1 == p * 200u64 && g2 == p * 300u64 && g3 == p * 300u64;
+    assert l1 == p * 150u64 && l2 == p * 200u64 && l3 == p * 200u64;
+}
+
+test "Receiver<LinTicket>: consumers that release early close the channel, wake parked senders, and leak or double-drop no ticket" {
+    // Each consumer stops after 20 items, so producers outrun them, park on a full bounded channel,
+    // and are woken with SendError.Closed (their ticket handed back) once the last receiver goes.
+    let (g1, _, _) = run_rx_mpmc(2u64, 200u64, true, 20u64);
+    let (g2, _, _) = run_rx_mpmc(8u64, 200u64, true, 20u64);
+    let (g3, _, _) = run_rx_mpmc(1u64, 200u64, false, 20u64);
+    // With fewer than 2 pool threads every run is skipped and reports 0 consumers.
+    let n = channel_pool_n(12u64);
+    let c = if n >= 2u64 { n - n / 2u64 } else { 0u64 };
+    assert g1 == c * 20u64 && g2 == c * 20u64 && g3 == c * 20u64;
+}
+
+// ---- ChanWait receive-waiter hooks ----
+
+/// One test waiter frame (`cell_alloc`ed, recycled across rounds): a [[ChanWait]] node at `+0`, its
+/// `claim` word (also its wake word) at `+64`, `firing` at `+68`, and an item slot at `+72`.
+priv const TW_BYTES: u64 = 128u64;
+priv const TW_CLAIM: u64 = 64u64;
+priv const TW_FIRING: u64 = 68u64;
+priv const TW_SLOT: u64 = 72u64;
+/// A claim no channel writes: the waiter's own cancel or timeout, or another `wait_any` source.
+priv const TW_OTHER: u32 = 99u32;
+
+priv fn tw_alloc(tag: u32) -> u64 {
+    let w = std.rt.cell_alloc(TW_BYTES);
+    std.rt.atomic_store_at<u32>(w + TW_FIRING, 0u32, Ordering.Release);
+    tw_rearm(w, tag);
+    w
+}
+/// Re-arms a drained waiter frame for another round (its `firing` must already be `0`).
+priv fn tw_rearm(w: u64, tag: u32) {
+    std.rt.atomic_store_at<u32>(w + TW_CLAIM, 0u32, Ordering.Release);
+    std.rt.cell_store_at<ChanWait>(w, chan_wait_node(w + TW_CLAIM, w + TW_FIRING, w + TW_SLOT, 0, tag))
+}
+priv fn tw_claim(w: u64) -> u32 { std.rt.atomic_load_at<u32>(w + TW_CLAIM, Ordering.Acquire) }
+priv fn tw_firing(w: u64) -> u32 { std.rt.atomic_load_at<u32>(w + TW_FIRING, Ordering.Acquire) }
+/// Claims the waiter for another source, as `wait_any` does on timeout or cancel; `true` if it won.
+priv fn tw_cancel(w: u64) -> bool {
+    let (_, won) = std.rt.atomic_cas_at<u32>(w + TW_CLAIM, 0u32, TW_OTHER, Ordering.SeqCst, Ordering.Acquire);
+    won
+}
+
+test "ChanWait: register, FIFO hand-off, self-claim, stale skip, middle unlink and close move each item once (pure VM)" {
+    let ch = Channel.new<u64>(2u64);
+    let p = ch.ptr;
+    let w1 = tw_alloc(1u32);
+    let w2 = tw_alloc(2u32);
+    let w3 = tw_alloc(3u32);
+
+    // 1. Empty queue: all three link; unlinking the middle keeps the list whole; a send hands its
+    //    item to the oldest node (claim-before-move) and never touches the queue.
+    assert chan_wait_register<u64>(p, w1) == CHAN_WAIT_LINKED;
+    assert chan_wait_register<u64>(p, w2) == CHAN_WAIT_LINKED;
+    assert chan_wait_register<u64>(p, w3) == CHAN_WAIT_LINKED;
+    assert chan_wait_unregister<u64>(p, w2) == CHAN_WAIT_IDLE;
+    assert ch.try_send(5u64).is_ok();
+    assert ch.len() == 0u64 && tw_claim(w1) == 1u32 && tw_claim(w3) == 0u32 && tw_firing(w1) == 0u32;
+    assert chan_wait_load(w1).linked == CHAN_WAIT_ITEM && chan_wait_load(w3).linked == CHAN_WAIT_LINKED;
+    assert chan_wait_unregister<u64>(p, w1) == CHAN_WAIT_ITEM;
+    assert chan_wait_take<u64>(w1) == 5u64;
+
+    // 2. A node another source already claimed is stale: the send unlinks it and queues the item.
+    assert tw_cancel(w3);
+    assert ch.try_send(6u64).is_ok();
+    assert ch.len() == 1u64 && tw_claim(w3) == TW_OTHER && chan_wait_load(w3).linked == CHAN_WAIT_IDLE;
+    assert chan_wait_unregister<u64>(p, w3) == CHAN_WAIT_IDLE;
+
+    // 3. Registering with items queued claims the oldest one without linking.
+    tw_rearm(w1, 1u32);
+    assert ch.try_send(7u64).is_ok();
+    assert chan_wait_register<u64>(p, w1) == CHAN_WAIT_ITEM;
+    assert chan_wait_unregister<u64>(p, w1) == CHAN_WAIT_ITEM && chan_wait_take<u64>(w1) == 6u64;
+
+    // 4. A waiter already claimed elsewhere takes nothing and does not link.
+    tw_rearm(w2, 2u32);
+    assert tw_cancel(w2);
+    assert chan_wait_register<u64>(p, w2) == CHAN_WAIT_IDLE && ch.len() == 1u64;
+    assert chan_wait_unregister<u64>(p, w2) == CHAN_WAIT_IDLE;
+    assert (ch.try_recv().ok() ?? 0u64) == 7u64
+    // ...and on an empty, open queue it is not linked either: the next send queues its item.
+    tw_rearm(w2, 2u32);
+    assert tw_cancel(w2);
+    assert chan_wait_register<u64>(p, w2) == CHAN_WAIT_IDLE && chan_wait_load(w2).linked == CHAN_WAIT_IDLE;
+    assert ch.try_send(8u64).is_ok() && ch.len() == 1u64 && tw_claim(w2) == TW_OTHER;
+    assert chan_wait_unregister<u64>(p, w2) == CHAN_WAIT_IDLE;
+    assert (ch.try_recv().ok() ?? 0u64) == 8u64
+
+    // 5. Close claims every linked live node as CLOSED and drops the stale one.
+    tw_rearm(w1, 1u32);
+    tw_rearm(w2, 2u32);
+    tw_rearm(w3, 3u32);
+    assert chan_wait_register<u64>(p, w1) == CHAN_WAIT_LINKED;
+    assert chan_wait_register<u64>(p, w2) == CHAN_WAIT_LINKED;
+    assert chan_wait_register<u64>(p, w3) == CHAN_WAIT_LINKED;
+    assert tw_cancel(w2);
+    ch.close();
+    assert tw_claim(w1) == 1u32 && tw_claim(w2) == TW_OTHER && tw_claim(w3) == 3u32;
+    assert chan_wait_unregister<u64>(p, w1) == CHAN_WAIT_CLOSED;
+    assert chan_wait_unregister<u64>(p, w2) == CHAN_WAIT_IDLE;
+    assert chan_wait_unregister<u64>(p, w3) == CHAN_WAIT_CLOSED;
+
+    // 6. Registering on a closed, empty channel claims CLOSED; nothing stays linked.
+    tw_rearm(w1, 1u32);
+    assert chan_wait_register<u64>(p, w1) == CHAN_WAIT_CLOSED;
+    assert chan_wait_unregister<u64>(p, w1) == CHAN_WAIT_CLOSED;
+    assert tw_firing(w1) == 0u32 && tw_firing(w2) == 0u32 && tw_firing(w3) == 0u32;
+    assert Channel.into_vec<u64>(move ch).len() == 0u64;
+    std.rt.cell_free(w1);
+    std.rt.cell_free(w2);
+    std.rt.cell_free(w3);
+}
+
+test "ChanWait<LinTicket>: a hand-off moves the linear item once, a cancelled waiter leaves it queued, close_drain ends exact" {
+    let consumed = Atomic.new<u64>(0u64);
+    let ca = atomic_addr_of(consumed);
+    let ch = Channel.new<LinTicket>(1u64);
+    let w = tw_alloc(1u32);
+    let total: u64 = ch.with_receiver(|r: Receiver<LinTicket>| -> u64 {
+        // Hand-off through a Receiver's block: the ticket lands in the slot, not the queue.
+        let a1 = chan_wait_register<LinTicket>(r.ptr, w);
+        let s1 = consume_ticket_send(ch.try_send(move lin_ticket_make(11u64, ca)))
+        let st = chan_wait_unregister<LinTicket>(r.ptr, w);
+        let got = if st == CHAN_WAIT_ITEM { lin_ticket_consume(move chan_wait_take<LinTicket>(w)) } else { 0u64 };
+        // Cancel wins the race: the next send finds the stale node and queues its ticket instead.
+        tw_rearm(w, 1u32);
+        let a2 = chan_wait_register<LinTicket>(r.ptr, w);
+        let cancelled = tw_cancel(w);
+        let s2 = consume_ticket_send(ch.try_send(move lin_ticket_make(12u64, ca)))
+        let st2 = chan_wait_unregister<LinTicket>(r.ptr, w);
+        if a1 == CHAN_WAIT_LINKED && s1 && a2 == CHAN_WAIT_LINKED && cancelled && s2 && st2 == CHAN_WAIT_IDLE && r.len() == 1u64 { got } else { 0u64 }
+    });
+    assert total == 11u64 && tw_firing(w) == 0u32;
+    let drained: u64 = 0u64;
+    ch.close_drain(|move t: LinTicket| { drained = drained + lin_ticket_consume(move t); });
+    assert drained == 12u64;
+    assert Atomic.into_inner(move consumed) == 2u64;
+    std.rt.cell_free(w);
+}
+
+test "ChanWait: unregister drains a pinned firer before returning, so a late wake never touches a recycled frame" {
+    if std.rt.fibers_active() { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ch = Channel.unbounded<u64>();
+        let p = ch.ptr;
+        let a = chan_addrs<u64>(p);
+        let w = tw_alloc(1u32);
+        assert chan_wait_register<u64>(p, w) == CHAN_WAIT_LINKED;
+        // Claim exactly as a send does under the lock, but leave the wake + unpin to a slow firer.
+        let hand = chan_with_lock<u64, u64>(a, |move q: ChanQueue<u64>| -> (ChanQueue<u64>, u64) {
+            let h = chan_wait_claim_locked<u64>(mut q, CHAN_WAIT_ITEM);
+            if h != 0u64 { std.rt.cell_store_at<u64>(chan_wait_load(h).slot_a, 41u64) }
+            (q, h)
+        });
+        assert hand == w && tw_firing(w) == 1u32 && tw_claim(w) == 1u32;
+        let fired = Atomic.new<u32>(0u32);
+        let (st, fired_first) = scope {
+            let firer = fork {
+                chan_settle(a, 20_000_000u64);
+                fired.store(1u32, Ordering.Release);
+                chan_wait_fire(hand);
+            };
+            let st = chan_wait_unregister<u64>(p, w);
+            let seen = fired.load(Ordering.Acquire);
+            let _ = std.tasks.Task.join(move firer);
+            (st, seen)
+        };
+        assert st == CHAN_WAIT_ITEM && fired_first == 1u32 && tw_firing(w) == 0u32;
+        assert chan_wait_take<u64>(w) == 41u64;
+        let _ = Atomic.into_inner(move fired);
+        Channel.release<u64>(move ch);
+        std.rt.cell_free(w);
+    }
+}
+
+@derive(Copy)
+priv struct WaitRaceJob { id: u64, producers: u64, plain: u64, per: u64, chan_a: u64, ready_a: u64, done_a: u64, need: u32 }
+
+@derive(Copy)
+priv struct WaitRaceOut { got: u64, sum: u64, cancels: u64, closes: u64, firing: u32 }
+
+/// A `wait_any`-shaped receiver: register its recycled frame, park briefly on the claim word,
+/// then race a cancel against concurrent sends and the final close before unregistering.
+priv fn wait_race_waiter(job: WaitRaceJob) -> WaitRaceOut {
+    let r = receiver_clone_at<u64>(job.chan_a);
+    arrive_and_wait(job.ready_a, job.need)
+    let w = tw_alloc(1u32);
+    let out = loop (round: u64 = 0u64, got: u64 = 0u64, sum: u64 = 0u64, cancels: u64 = 0u64) {
+        tw_rearm(w, 1u32);
+        if chan_wait_register<u64>(r.ptr, w) == CHAN_WAIT_LINKED {
+            std.rt.park_point(w + TW_CLAIM, 0u32, .Some(1_000u64 + (round & 7u64) * 7_000u64));
+        }
+        let cancelled = tw_cancel(w);
+        let st = chan_wait_unregister<u64>(r.ptr, w);
+        if st == CHAN_WAIT_ITEM {
+            let v = chan_wait_take<u64>(w);
+            continue(round + 1u64, got + 1u64, sum + v, cancels)
+        }
+        if st == CHAN_WAIT_CLOSED { break WaitRaceOut { got, sum, cancels, closes: 1u64, firing: tw_firing(w) } }
+        continue(round + 1u64, got, sum, cancels + (if cancelled { 1u64 } else { 0u64 }))
+    };
+    Receiver.release<u64>(move r);
+    std.rt.cell_free(w);
+    out
+}
+
+priv fn wait_race_worker(job: WaitRaceJob) -> WaitRaceOut {
+    if job.id < job.producers {
+        // Clone before the barrier: a fast producer's release must never be the last live Sink
+        // (and close the channel) while a slower one has yet to clone its own.
+        let sink = std.rt.sink_clone_at<u64>(job.chan_a);
+        arrive_and_wait(job.ready_a, job.need)
+        let sum: u64 = 0u64;
+        for k in 0u64..job.per {
+            let v = job.id * job.per + k + 1u64;
+            if sink.send(v).is_ok() { sum = sum + v }
+        }
+        let finished = std.rt.atomic_fetch_add_at<u32>(job.done_a, 1u32, Ordering.AcqRel) + 1u32;
+        if finished.to_u64() == job.producers { sink.close(); }
+        Sink.release<u64>(move sink);
+        WaitRaceOut { got: 0u64, sum, cancels: 0u64, closes: 0u64, firing: 0u32 }
+    } else if job.id < job.producers + job.plain {
+        let r = receiver_clone_at<u64>(job.chan_a);
+        arrive_and_wait(job.ready_a, job.need)
+        let out = loop (got: u64 = 0u64, sum: u64 = 0u64) {
+            let value = r.recv() ?? break WaitRaceOut {
+                got, sum, cancels: 0u64, closes: 0u64, firing: 0u32,
+            }
+            continue(got + 1u64, sum + value)
+        };
+        Receiver.release<u64>(move r);
+        out
+    } else { wait_race_waiter(job) }
+}
+
+priv fn run_wait_race(cap: u64, per: u64) -> u64 needs { std.test.Asserts } {
+    let n = channel_pool_n(12u64);
+    if n < 3u64 { return 0u64 }
+    let producers = n / 3u64;
+    let plain = n / 3u64;
+    let waiters = n - producers - plain;
+    let total = producers * per;
+    let ch = Channel.new<u64>(cap);
+    let ready = Atomic.new<u32>(0u32);
+    let done = Atomic.new<u32>(0u32);
+    let jobs: Vec<WaitRaceJob> = [
+        WaitRaceJob { id: i, producers, plain, per, chan_a: ch.ptr, ready_a: atomic_addr_of(ready), done_a: atomic_addr_of(done), need: n.to_u32() }
+        for i in 0u64..n
+    ];
+    let outs: Vec<WaitRaceOut> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(jobs.view_of(), wait_race_worker) };
+    let sent_sum: u64 = 0u64;
+    let got: u64 = 0u64;
+    let got_sum: u64 = 0u64;
+    let closes: u64 = 0u64;
+    let waited: u64 = 0u64;
+    for i in 0u64..n {
+        let o = outs[i];
+        if i < producers { sent_sum = sent_sum + o.sum } else {
+            got = got + o.got;
+            got_sum = got_sum + o.sum;
+            closes = closes + o.closes;
+            assert o.firing == 0u32;
+            if i >= producers + plain { waited = waited + o.got }
+        }
+    }
+    assert ch.is_closed();
+    let rem = Channel.into_vec<u64>(move ch);
+    assert rem.len() == 0u64;
+    assert sent_sum == total * (total + 1u64) / 2u64;
+    assert got == total && got_sum == sent_sum && closes == waiters;
+    let _ = Atomic.into_inner(move ready);
+    let _ = Atomic.into_inner(move done);
+    waited
+}
+
+test "ChanWait: native waiters racing cancel against sends and close, beside plain receivers, take every item once" {
+    // Returns how many items reached the waiters through a hand-off or self-claim (timing-dependent).
+    let w1 = run_wait_race(0u64, 400u64);
+    let w2 = run_wait_race(4u64, 400u64);
+    let w3 = run_wait_race(1u64, 300u64);
+    assert w1 <= 400u64 * 12u64 && w2 <= 400u64 * 12u64 && w3 <= 300u64 * 12u64;
+}
+
+test "Vyukov ring handles cap=1 wraparound, non-power-of-2 fallback, and FIFO demotion on close/drain" {
+    // Power-of-two native channels use the lock-free ring; non-power-of-two stays on ChanQueue.
+    let c3 = Channel.new<u64>(3)
+    assert chan_ring_ptr<u64>(c3.ptr) == 0
+    let _ = Channel.into_vec<u64>(move c3)
+
+    let want_ring: bool = std.perf.steps() == 0 && std.os.target_os() != 3
+    let c1 = Channel.new<u64>(1)
+    assert (chan_ring_ptr<u64>(c1.ptr) != 0) == want_ring
+    for i: u64 in 0..8 {
+        assert c1.try_send(i).is_ok()
+        assert c1.try_send(999) is .Err(SendError.Full { item: 999 })
+        assert c1.len() == 1
+        assert c1.try_recv() is .Ok(v) && v == i
+        assert c1.try_recv() is .Err(TryRecvError.Empty)
+    }
+    let _ = Channel.into_vec<u64>(move c1)
+
+    let c4 = Channel.new<u64>(4)
+    assert (chan_ring_ptr<u64>(c4.ptr) != 0) == want_ring
+    assert c4.try_send(10).is_ok() && c4.try_send(20).is_ok() && c4.try_send(30).is_ok()
+    assert c4.try_recv() is .Ok(10)
+    // Close demotes remaining items in exact FIFO order into ChanQueue.
+    c4.close()
+    assert c4.is_closed() && c4.len() == 2
+    assert c4.try_send(40) is .Err(SendError.Closed { item: 40 })
+    assert c4.try_recv() is .Ok(20)
+    assert c4.try_recv() is .Ok(30)
+    assert c4.try_recv() is .Err(TryRecvError.Closed)
+    let _ = Channel.into_vec<u64>(move c4)
+}
+
+/// Concurrent stress (power-of-two `cap = 4` and `cap = 64`, no `Receiver` so the Vyukov ring
+/// stays active until close): multiple producers push tagged sequences while one closes mid-stream
+/// and a single consumer asserts strict per-producer FIFO ordering and exact contiguous prefixes.
+test "Vyukov ring preserves strict per-producer FIFO across concurrent mid-stream close" {
+    for cap: u64 in [4u64, 64u64] {
+        for _round: u64 in 0..8 {
+            let want_ring: bool = std.perf.steps() == 0 && std.os.target_os() != 3
+            let ch = Channel.new<u64>(cap)
+            assert (chan_ring_ptr<u64>(ch.ptr) != 0) == want_ring
+            let done_p = Atomic.new<u64>(0)
+            let ok = true
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                scope {
+                    let ps: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(3u64)
+                    for pid: u64 in 0..3 {
+                        ps.push_linear(fork {
+                            for i: u64 in 0..2000 {
+                                if ch.send((pid << 32) | i).is_err() { break }
+                            }
+                            if done_p.fetch_add(1, .AcqRel) == 0 { ch.close() }
+                        })
+                    }
+                    let expect: [u64; 3] = [0, 0, 0]
+                    loop {
+                        let v: u64 = ch.recv() ?? break
+                        let pid: u64 = v >> 32
+                        let seq: u64 = v & 0xFFFF_FFFF
+                        if pid >= 3 || seq != expect[pid] { ok = false }
+                        if pid < 3 { expect[pid] = seq + 1 }
+                    }
+                    for p in move ps { let _ = std.tasks.Task.join(move p) }
+                    // Producer 0 or 1/2 finished all 2000 items before closing.
+                    assert ok && (expect[0] == 2000 || expect[1] == 2000 || expect[2] == 2000)
+                }
+            }
+            let _ = Atomic.into_inner(move done_p)
+            let rem = Channel.into_vec<u64>(move ch)
+            assert rem.len() == 0
+        }
+    }
+}
+
+/// An in-flight producer reservation at slot 0 (with slot 1 already published) must NOT cause
+/// `try_recv` to report a false `Empty`, and an in-flight consumer reservation at slot 0 (with the
+/// ring otherwise full) must NOT cause `try_send` to report a false `Full`.
+test "Vyukov ring waits for in-flight reservations instead of returning false Empty/Full" {
+    let ch = Channel.new<u64>(2)
+    let rp = chan_ring_ptr<u64>(ch.ptr)
+    assert (rp != 0) == (std.perf.steps() == 0 && std.os.target_os() != 3)
+    if rp != 0 {
+        let vo: u64 = std.rt.atomic_load_at<u64>(rp + RING_VAL_OFF, Ordering.Relaxed)
+        let s0: u64 = rp + RING_SLOTS_OFF
+        // 1. Producer A claims slot 0 (tail=1) but has not published seq=1 yet; Producer B sends 22 into slot 1.
+        std.rt.atomic_store_at<u64>(rp + RING_TAIL_OFF, 1, Ordering.SeqCst)
+        assert ch.try_send(22).is_ok()
+        let got0 = Atomic.new<u64>(0)
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            scope {
+                let rx = fork {
+                    let v: u64 = match ch.try_recv() { .Ok(x) => x, .Err(_) => 999 }
+                    got0.store(v, .Release)
+                }
+                // Brief delay so `try_recv` observes slot 0 in-flight (tail=2, slot0.seq=0), then publish 11.
+                wt_nap(2_000_000)
+                std.rt.cell_store_at<u64>(s0 + vo, 11)
+                std.rt.atomic_store_at<u64>(s0, 1, Ordering.Release)
+                let _ = std.tasks.Task.join(move rx)
+            }
+        }
+        assert Atomic.into_inner<u64>(move got0) == 11
+        assert ch.try_recv() is .Ok(22)
+
+        // 2. Symmetric consumer reservation: fill slots 2 and 3; Consumer A claims slot 2 (head=3)
+        //    without releasing its seq word yet; Consumer B receives 44 from slot 3; `try_send(55)`
+        //    must wait for Consumer A's release instead of returning false `Full`.
+        assert ch.try_send(33).is_ok() && ch.try_send(44).is_ok()
+        std.rt.atomic_store_at<u64>(rp + RING_HEAD_OFF, 3, Ordering.SeqCst)
+        assert ch.try_recv() is .Ok(44)
+        let send_ok = Atomic.new<u64>(0)
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            scope {
+                let tx = fork {
+                    let r: u64 = if ch.try_send(55).is_ok() { 1 } else { 2 }
+                    send_ok.store(r, .Release)
+                }
+                wt_nap(2_000_000)
+                std.rt.atomic_store_at<u64>(s0, (2 + 2) << 1, Ordering.Release)
+                let _ = std.tasks.Task.join(move tx)
+            }
+        }
+        assert Atomic.into_inner<u64>(move send_ok) == 1
+        assert ch.try_recv() is .Ok(55)
+    }
+    let _ = Channel.into_vec<u64>(move ch)
+}
+
+/// Concurrent `len()` while a single worker strictly sends before receiving (keeping true count in
+/// `1..=2`) must never observe a torn `0`.
+test "Vyukov ring len snapshot never observes torn zero during send-before-recv" {
+    let ch = Channel.new<u64>(4)
+    assert ch.try_send(1).is_ok()
+    let stop = Atomic.new<u64>(0)
+    let saw_bad = Atomic.new<u64>(0)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let reader = fork {
+                while stop.load(.Acquire) == 0 {
+                    let n = ch.len()
+                    if n < 1 || n > 2 { saw_bad.store(1, .Release) }
+                }
+            }
+            for i: u64 in 2..20_002 {
+                assert ch.try_send(i).is_ok()
+                assert ch.try_recv().is_ok()
+            }
+            stop.store(1, .Release)
+            let _ = std.tasks.Task.join(move reader)
+        }
+    }
+    assert Atomic.into_inner<u64>(move stop) == 1
+    assert Atomic.into_inner<u64>(move saw_bad) == 0
+    assert ch.len() == 1
+    assert ch.try_recv() is .Ok(20_001)
+    let _ = Channel.into_vec<u64>(move ch)
+}
+
+/// `recv_timeout(0)` and finite `recv_timeout(ns)` must return `Timeout` rather than parking
+/// indefinitely when a producer reserves slot 0 and pauses before publishing its sequence word,
+/// while still delivering the value if the producer publishes before the deadline.
+test "Vyukov ring recv_timeout enforces zero and finite deadlines on paused reservation" {
+    let ch = Channel.new<u64>(2)
+    let rp = chan_ring_ptr<u64>(ch.ptr)
+    assert (rp != 0) == (std.perf.steps() == 0 && std.os.target_os() != 3)
+    if rp != 0 {
+        let vo: u64 = std.rt.atomic_load_at<u64>(rp + RING_VAL_OFF, Ordering.Relaxed)
+        let s0: u64 = rp + RING_SLOTS_OFF
+        // Pause Producer A on slot 0 (tail=1, seq=0); Producer B publishes 22 into slot 1.
+        std.rt.atomic_store_at<u64>(rp + RING_TAIL_OFF, 1, Ordering.SeqCst)
+        assert ch.try_send(22).is_ok()
+
+        // 1. Zero-budget timeout returns Timeout immediately without waiting.
+        assert ch.recv_timeout(0) is .Err(RecvTimeoutError.Timeout)
+
+        // 2. Finite 2 ms timeout returns Timeout once elapsed (still bounded, well under 1 s).
+        let t0: u64 = std.rt.monotonic_ns()
+        assert ch.recv_timeout(2_000_000) is .Err(RecvTimeoutError.Timeout)
+        let elapsed: u64 = std.rt.monotonic_ns().saturating_sub(t0)
+        assert elapsed >= 1_500_000 && elapsed < 1_000_000_000
+
+        // 3. Finite 200 ms timeout succeeds when Producer A publishes after ~2 ms.
+        let got = Atomic.new<u64>(0)
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            scope {
+                let rx = fork {
+                    let v: u64 = match ch.recv_timeout(200_000_000) { .Ok(x) => x, .Err(_) => 999 }
+                    got.store(v, .Release)
+                }
+                wt_nap(2_000_000)
+                std.rt.cell_store_at<u64>(s0 + vo, 11)
+                std.rt.atomic_store_at<u64>(s0, 1, Ordering.Release)
+                let _ = std.tasks.Task.join(move rx)
+            }
+        }
+        assert Atomic.into_inner<u64>(move got) == 11
+        assert ch.recv_timeout(0) is .Ok(22)
+    }
+    let _ = Channel.into_vec<u64>(move ch)
+}
+
+priv fn wait_ring_tail_sealed(rp: u64) -> bool {
+    for _i in 0..500 {
+        if (std.rt.atomic_load_at<u64>(rp + RING_TAIL_OFF, Ordering.Acquire) & RING_SLOW_BIT) != 0 {
+            return true
+        }
+        wt_nap(1_000_000)
+    }
+    (std.rt.atomic_load_at<u64>(rp + RING_TAIL_OFF, Ordering.Acquire) & RING_SLOW_BIT) != 0
+}
+
+/// Closing or draining a channel while a producer holds an unpublished slot reservation must NOT
+/// hold the queue mutex while waiting for publication: `len()` stays non-blocking and exact, and
+/// `recv_timeout(0)` / finite `recv_timeout` return `Timeout` promptly instead of blocking on the
+/// mutex until the producer publishes.
+test "Vyukov ring close while producer paused does not block recv_timeout or len on mutex" {
+    let ch = Channel.new<u64>(2)
+    let rp = chan_ring_ptr<u64>(ch.ptr)
+    assert (rp != 0) == (std.perf.steps() == 0 && std.os.target_os() != 3)
+    if rp != 0 {
+        let vo: u64 = std.rt.atomic_load_at<u64>(rp + RING_VAL_OFF, Ordering.Relaxed)
+        let s0: u64 = rp + RING_SLOTS_OFF
+        std.rt.atomic_store_at<u64>(rp + RING_TAIL_OFF, 1, Ordering.SeqCst)
+        assert ch.try_send(22).is_ok()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            scope {
+                let closer = fork { ch.close() }
+                // Wait until `close()` has sealed `tail` with `RING_SLOW_BIT` (and is waiting on slot 0).
+                let sealed = wait_ring_tail_sealed(rp)
+                assert sealed
+                // Mutex is NOT held while waiting for slot 0: `len()` sees both items and `recv_timeout`
+                // returns `Timeout` immediately (0) and after the finite 2 ms budget.
+                assert ch.len() == 2
+                assert ch.recv_timeout(0) is .Err(RecvTimeoutError.Timeout)
+                let t0: u64 = std.rt.monotonic_ns()
+                assert ch.recv_timeout(2_000_000) is .Err(RecvTimeoutError.Timeout)
+                assert std.rt.monotonic_ns().saturating_sub(t0) < 1_000_000_000
+                // Now publish slot 0: `close()` completes demotion in FIFO order.
+                std.rt.cell_store_at<u64>(s0 + vo, 11)
+                std.rt.atomic_store_at<u64>(s0, 1, Ordering.Release)
+                let _ = std.tasks.Task.join(move closer)
+            }
+        }
+        assert ch.is_closed() && ch.len() == 2
+        assert ch.recv_timeout(0) is .Ok(11)
+        assert ch.recv_timeout(0) is .Ok(22)
+        assert ch.recv_timeout(0) is .Err(RecvTimeoutError.Closed)
+    }
+    let _ = Channel.into_vec<u64>(move ch)
+}
+
+/// When a Vyukov ring is sealed during a concurrent `close()` with slot 0 published and slot 1
+/// still reserved (in-flight), `recv_timeout(0)` must deliver slot 0 immediately instead of
+/// returning `Timeout`, then return `Timeout` on the unpublished slot 1, and deliver slot 1 once
+/// published before observing `Closed`.
+test "Vyukov ring sealed recv_timeout(0) consumes published prefix before reserved slot" {
+    let ch = Channel.new<u64>(4)
+    let rp = chan_ring_ptr<u64>(ch.ptr)
+    let mask = if rp != 0 { std.rt.atomic_load_at<u64>(rp + RING_MASK_OFF, Ordering.Relaxed) } else { 0 }
+    let stride = if rp != 0 { std.rt.atomic_load_at<u64>(rp + RING_STRIDE_OFF, Ordering.Relaxed) } else { 0 }
+    let vo = if rp != 0 { std.rt.atomic_load_at<u64>(rp + RING_VAL_OFF, Ordering.Relaxed) } else { 0 }
+    let ok_flag = Atomic.new<u64>(0)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            if rp != 0 {
+                let sent0 = ch.try_send(111).is_ok()
+                let (_, won) = std.rt.atomic_cas_at<u64>(rp + RING_TAIL_OFF, 1, 2, Ordering.SeqCst, Ordering.Relaxed)
+                let closer = fork { ch.close() }
+                let sealed = wait_ring_tail_sealed(rp)
+                let got0 = ch.recv_timeout(0) is std.Result.Ok(111)
+                let to0 = ch.recv_timeout(0) is std.Result.Err(RecvTimeoutError.Timeout)
+                let to_fin = ch.recv_timeout(1_000_000) is std.Result.Err(RecvTimeoutError.Timeout)
+                let slot1 = rp + RING_SLOTS_OFF + (1 & mask) * stride
+                std.rt.cell_store_at<u64>(slot1 + vo, 222)
+                std.rt.atomic_store_at<u64>(slot1, (1 << 1) | 1, Ordering.Release)
+                let _ = std.tasks.Task.join(move closer)
+                let got1 = ch.recv_timeout(0) is std.Result.Ok(222)
+                let closed = ch.recv_timeout(0) is std.Result.Err(RecvTimeoutError.Closed)
+                let bits: u64 = (if sent0 { 1 } else { 0 }) | (if won { 2 } else { 0 }) | (if sealed { 4 } else { 0 })
+                    | (if got0 { 8 } else { 0 }) | (if to0 { 16 } else { 0 }) | (if to_fin { 32 } else { 0 })
+                    | (if got1 { 64 } else { 0 }) | (if closed { 128 } else { 0 })
+                ok_flag.store(bits, .Release)
+            } else {
+                ok_flag.store(255, .Release)
+            }
+        }
+    }
+    assert Atomic.into_inner<u64>(move ok_flag) == 255
+    let _ = Channel.into_vec<u64>(move ch)
+}
+
+/// Two-receiver partial demotion on a sealed ring: tickets 0 and 2 start unpublished while ticket 1
+/// is published. When receiver A waits on ticket 0 and receiver B demotes both 0 and 1, takes 0,
+/// and advances `head` to 2 (leaving ticket 1 in `ChanQueue` behind unpublished ticket 2), A must
+/// return on the `head` advance and deliver ticket 1 instead of waiting on ticket 2 and timing out.
+test "Vyukov ring sealed 2-receiver partial demotion reprobes ChanQueue on head advance" {
+    let ch = Channel.new<u64>(4)
+    let rp = chan_ring_ptr<u64>(ch.ptr)
+    let ok_flag = Atomic.new<u64>(0)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            if rp != 0 {
+                let mask = std.rt.atomic_load_at<u64>(rp + RING_MASK_OFF, Ordering.Relaxed)
+                let stride = std.rt.atomic_load_at<u64>(rp + RING_STRIDE_OFF, Ordering.Relaxed)
+                let vo = std.rt.atomic_load_at<u64>(rp + RING_VAL_OFF, Ordering.Relaxed)
+                let s0 = rp + RING_SLOTS_OFF + (0 & mask) * stride
+                let s1 = rp + RING_SLOTS_OFF + (1 & mask) * stride
+                let s2 = rp + RING_SLOTS_OFF + (2 & mask) * stride
+                // Reserve tickets 0, 1, 2; publish only ticket 1 (222); seal ring (head=0, tail=3).
+                let (_, won) = std.rt.atomic_cas_at<u64>(rp + RING_TAIL_OFF, 0, 3, Ordering.SeqCst, Ordering.Relaxed)
+                std.rt.cell_store_at<u64>(s1 + vo, 222)
+                std.rt.atomic_store_at<u64>(s1, (1 << 1) | 1, Ordering.Release)
+                let target = ring_seal_both(rp)
+                // Deterministic check: receiver A awaits ticket 0 (expect_h=0) with a 200 ms budget
+                // while receiver B publishes ticket 0 (111), demotes 0 & 1, consumes 111, and
+                // advances head to 2 (leaving ticket 2 unpublished and 222 inside ChanQueue).
+                let b_got = Atomic.new<u64>(0)
+                let peer_b = fork {
+                    wt_nap(2_000_000)
+                    std.rt.cell_store_at<u64>(s0 + vo, 111)
+                    std.rt.atomic_store_at<u64>(s0, (0 << 1) | 1, Ordering.Release)
+                    let v: u64 = match ch.recv_timeout(0) { std.Result.Ok { value } => value, _ => 999 }
+                    b_got.store(v, .Release)
+                }
+                let (woke, _) = ring_await_published_until(rp, .Unstarted(200_000_000), .Head(0))
+                let _ = std.tasks.Task.join(move peer_b)
+                let bv = Atomic.into_inner<u64>(move b_got)
+                let a_got_1 = ch.recv_timeout(0) is std.Result.Ok(222)
+                let a_to_2 = ch.recv_timeout(0) is std.Result.Err(RecvTimeoutError.Timeout)
+                std.rt.cell_store_at<u64>(s2 + vo, 333)
+                std.rt.atomic_store_at<u64>(s2, (2 << 1) | 1, Ordering.Release)
+                let a_got_2 = ch.recv_timeout(0) is std.Result.Ok(333)
+                ch.close()
+                let closed = ch.recv_timeout(0) is std.Result.Err(RecvTimeoutError.Closed)
+                let bits: u64 = (if won { 1 } else { 0 }) | (if target == 3 { 2 } else { 0 })
+                    | (if woke { 4 } else { 0 }) | (if bv == 111 { 8 } else { 0 })
+                    | (if a_got_1 { 16 } else { 0 }) | (if a_to_2 { 32 } else { 0 })
+                    | (if a_got_2 { 64 } else { 0 }) | (if closed { 128 } else { 0 })
+                ok_flag.store(bits, .Release)
+            } else {
+                ok_flag.store(255, .Release)
+            }
+        }
+    }
+    assert Atomic.into_inner<u64>(move ok_flag) == 255
+    let _ = Channel.into_vec<u64>(move ch)
+}
+
+/// `Channel.drain` on an active Vyukov ring must drain in FIFO order and wake blocked senders
+/// without permanently setting `RING_SLOW_BIT`, keeping subsequent traffic on the lock-free path.
+test "Vyukov ring drain preserves lock-free fast path and wakes blocked sender" {
+    let ch = Channel.new<u64>(2)
+    let rp = chan_ring_ptr<u64>(ch.ptr)
+    assert (rp != 0) == (std.perf.steps() == 0 && std.os.target_os() != 3)
+    assert ch.try_send(10).is_ok() && ch.try_send(20).is_ok()
+    let sent_third = Atomic.new<u64>(0)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let tx = fork {
+                let ok = ch.send(30).is_ok()
+                sent_third.store(if ok { 1 } else { 2 }, .Release)
+            }
+            wt_nap(1_000_000)
+            let out: Vec<u64> = Vec.new()
+            let n = ch.drain(mut out)
+            let _ = std.tasks.Task.join(move tx)
+            assert n >= 2 && out[0] == 10 && out[1] == 20
+            if n == 2 {
+                assert ch.try_recv() is .Ok(30)
+            } else {
+                assert n == 3 && out[2] == 30
+            }
+        }
+    }
+    assert Atomic.into_inner<u64>(move sent_third) == 1
+    if rp != 0 {
+        assert (std.rt.atomic_load_at<u64>(rp + RING_TAIL_OFF, Ordering.Acquire) & RING_SLOW_BIT) == 0
+        assert (std.rt.atomic_load_at<u64>(rp + RING_HEAD_OFF, Ordering.Acquire) & RING_SLOW_BIT) == 0
+    }
+    assert ch.try_send(40).is_ok() && ch.try_recv() is .Ok(40)
+    let _ = Channel.into_vec<u64>(move ch)
+}
+
+/// Pre-reserving up to the snapshot bound lets a pre-sized `Vec` drain a full Vyukov ring with
+/// zero heap allocations, keeps `Vec<u8>` length exact (no leaked `buf_grow_u8` spare length),
+/// and fails before releasing any slot when an empty `Vec` cannot grow under a zero heap budget.
+test "Vyukov ring drain pre-reserves before popping and handles zero heap budget" {
+    let ch = Channel.new<u64>(4)
+    assert ch.try_send(101).is_ok() && ch.try_send(202).is_ok() && ch.try_send(303).is_ok()
+    let pre: Vec<u64> = Vec.with_capacity<u64>(4)
+    let ptr = chan_unwrap_ptr<u64>(move ch)
+    let n = chan_drain_no_heap(ptr, mut pre)
+    let ch = Channel<u64> { ptr }
+    assert n == 3 && pre.len() == 3 && pre[0] == 101 && pre[1] == 202 && pre[2] == 303
+    let rp = chan_ring_ptr<u64>(ch.ptr)
+    if rp != 0 {
+        assert (std.rt.atomic_load_at<u64>(rp + RING_TAIL_OFF, Ordering.Acquire) & RING_SLOW_BIT) == 0
+    }
+    let _ = Channel.into_vec<u64>(move ch)
+
+    let cb = Channel.new<u8>(8)
+    assert cb.try_send(7u8).is_ok() && cb.try_send(9u8).is_ok()
+    let bout: Vec<u8> = [1u8]
+    assert cb.drain(mut bout) == 2 && bout.len() == 3 && bout[0] == 1u8 && bout[1] == 7u8 && bout[2] == 9u8
+    let _ = Channel.into_vec<u8>(move cb)
+
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("heap_budget_exceeded", || -> () {
+            let out: Vec<u64> = Vec.new<u64>()
+            let _ = chan_drain_no_heap(chan_doomed(2u64, 2u64), mut out)
+        })
+    }
+}
+
+/// Exact single-threaded `len()` and `is_closed()` checks across bounded ring, bounded non-ring,
+/// unbounded, `Receiver`, and last-`Sink`-release close — including closed-but-non-empty draining
+/// and confirming neither call seals an active Vyukov ring.
+test "Channel len and is_closed: empty, partial, full, closed-non-empty drain, and ring-unsealed (pure VM)" {
+    for cap in [1u64, 3u64, 4u64] {
+        let ch = Channel.new<u64>(cap)
+        let rp = chan_ring_ptr<u64>(ch.ptr)
+        assert ch.len() == 0u64 && !ch.is_closed()
+        for i in 0u64..cap {
+            assert ch.try_send(i + 10u64).is_ok()
+            assert ch.len() == i + 1u64 && !ch.is_closed()
+        }
+        assert ch.try_send(999u64) is .Err(SendError.Full { .. })
+        assert ch.len() == cap && !ch.is_closed()
+        if rp != 0u64 {
+            assert (std.rt.atomic_load_at<u64>(rp + RING_TAIL_OFF, Ordering.Acquire) & RING_SLOW_BIT) == 0u64
+            assert (std.rt.atomic_load_at<u64>(rp + RING_HEAD_OFF, Ordering.Acquire) & RING_SLOW_BIT) == 0u64
+        }
+        ch.close()
+        assert ch.is_closed() && ch.len() == cap
+        assert ch.try_send(1000u64) is .Err(SendError.Closed { .. })
+        for i in 0u64..cap {
+            let got = match ch.try_recv() { .Ok(v) => v, .Err(_) => 0u64 }
+            assert got == i + 10u64
+            assert ch.is_closed() && ch.len() == cap - i - 1u64
+        }
+        assert ch.is_closed() && ch.len() == 0u64
+        assert ch.try_recv() is .Err(TryRecvError.Closed)
+        let _ = Channel.into_vec<u64>(move ch)
+    }
+
+    // Unbounded channel + Receiver view while open, closed-non-empty, and drained.
+    let ub = Channel.unbounded<u64>()
+    assert ub.len() == 0u64 && !ub.is_closed()
+    assert ub.try_send(1u64).is_ok() && ub.try_send(2u64).is_ok() && ub.try_send(3u64).is_ok()
+    assert ub.len() == 3u64 && !ub.is_closed()
+    let rx_ok = ub.with_receiver(|r: Receiver<u64>| -> bool {
+        let a = r.len() == 3u64 && !r.is_closed()
+        let b = r.try_recv() is .Ok(1u64) && r.len() == 2u64
+        let s = ub.sink()
+        s.close()
+        Sink.release<u64>(move s)
+        let c = r.is_closed() && r.len() == 2u64
+        let d = r.try_recv() is .Ok(2u64) && r.is_closed() && r.len() == 1u64
+        let e = r.try_recv() is .Ok(3u64) && r.is_closed() && r.len() == 0u64
+        a && b && c && d && e
+    })
+    assert rx_ok && ub.is_closed() && ub.len() == 0u64
+    let _ = Channel.into_vec<u64>(move ub)
+
+    // Releasing the last live Sink closes the channel while preserving buffered len until drained.
+    let sc = Channel.new<u64>(4u64)
+    let sk = sc.sink()
+    assert sk.try_send(7u64).is_ok() && sk.try_send(8u64).is_ok()
+    assert !sc.is_closed() && sc.len() == 2u64
+    Sink.release<u64>(move sk)
+    assert sc.is_closed() && sc.len() == 2u64
+    assert sc.try_recv() is .Ok(7u64) && sc.is_closed() && sc.len() == 1u64
+    assert sc.try_recv() is .Ok(8u64) && sc.is_closed() && sc.len() == 0u64
+    let _ = Channel.into_vec<u64>(move sc)
+}
+
+/// Concurrent `len()` and `is_closed()` polling while sender and receiver hammer `cap = 1` and
+/// `cap = 4` channels across `PoolTasks` and across `close()` (demotion transition). `len()` must
+/// stay within `0..=cap` (no underflow or overcount), `is_closed()` must be monotonic and become
+/// `true` promptly after `close()`, and nothing may deadlock or stall.
+test "Channel len and is_closed: concurrent hammering on cap=1 and cap=4 across PoolTasks" {
+    if channel_pool_n(2u64) < 2u64 || std.rt.fibers_active() { return }
+    let total: u64 = 4000u64
+    for cap in [1u64, 4u64] {
+        let ch = Channel.new<u64>(cap)
+        let ready = WaitFlag.new()
+        let stop = Atomic.new<u32>(0u32)
+        let bad_len = Atomic.new<u32>(0u32)
+        let closed_regressed = Atomic.new<u32>(0u32)
+        let saw_closed = Atomic.new<u32>(0u32)
+        let polls = Atomic.new<u64>(0u64)
+        let rx_ok = Atomic.new<u32>(0u32)
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            scope {
+                let rx = fork {
+                    let expect: u64 = 0u64
+                    let ok = true
+                    loop {
+                        let v: u64 = ch.recv() ?? break
+                        if v != expect { ok = false }
+                        expect = expect + 1u64
+                    }
+                    if ok && expect == total { rx_ok.store(1u32, Ordering.Release) }
+                }
+                let obs = fork {
+                    let prev_closed = false
+                    let closed_checks: u64 = 0u64
+                    let count: u64 = 0u64
+                    loop {
+                        let n: u64 = ch.len()
+                        if n > cap { bad_len.store(1u32, Ordering.Release) }
+                        let c: bool = ch.is_closed()
+                        ready.notify_all()
+                        if prev_closed && !c { closed_regressed.store(1u32, Ordering.Release) }
+                        if c {
+                            prev_closed = true
+                            closed_checks = closed_checks + 1u64
+                        }
+                        count = count + 1u64
+                        if closed_checks >= 64u64 && stop.load(Ordering.Acquire) != 0u32 { break }
+                    }
+                    if prev_closed { saw_closed.store(1u32, Ordering.Release) }
+                    polls.store(count, Ordering.Release)
+                }
+                assert ready.wait_timeout(5_000_000_000u64)
+                for i in 0u64..total {
+                    assert ch.send(i).is_ok()
+                }
+                ch.close()
+                assert ch.is_closed()
+                stop.store(1u32, Ordering.Release)
+                let _ = std.tasks.Task.join(move rx)
+                let _ = std.tasks.Task.join(move obs)
+            }
+        }
+        WaitFlag.close(move ready)
+        assert Atomic.into_inner<u32>(move stop) == 1u32
+        assert Atomic.into_inner<u32>(move bad_len) == 0u32
+        assert Atomic.into_inner<u32>(move closed_regressed) == 0u32
+        assert Atomic.into_inner<u32>(move saw_closed) == 1u32
+        assert Atomic.into_inner<u64>(move polls) >= 64u64
+        assert Atomic.into_inner<u32>(move rx_ok) == 1u32
+        assert ch.is_closed() && ch.len() == 0u64
+        let _ = Channel.into_vec<u64>(move ch)
+    }
+}
+
+priv fn hold_chan_lock_until(a: ChanAddrs, la: u64, ra: u64) {
+    chan_with_lock<u64, ()>(a, |move q: ChanQueue<u64>| -> (ChanQueue<u64>, ()) {
+        std.rt.atomic_store_at<u32>(la, 1u32, Ordering.Release)
+        std.rt.wake_all_u32(la)
+        while std.rt.atomic_load_at<u32>(ra, Ordering.Acquire) == 0u32 {
+            std.rt.park_u32_timeout(ra, 0u32, 100_000u64)
+        }
+        (q, ())
+    })
+}
+
+priv fn probe_while_lock_held(ch: Channel<u64>, want_len: Option<u64>) needs { std.test.Asserts } {
+    let a = chan_addrs<u64>(ch.ptr)
+    let locked = Atomic.new<u32>(0u32)
+    let release = Atomic.new<u32>(0u32)
+    let la = atomic_addr_of(locked)
+    let ra = atomic_addr_of(release)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let holder = fork { hold_chan_lock_until(a, la, ra) }
+            while locked.load(Ordering.Acquire) == 0u32 {
+                std.rt.park_u32_timeout(la, 0u32, 100_000u64)
+            }
+            if want_len is .Some(want) {
+                let got = ch.len()
+                std.test.assert_msg(got == want, "locked len: got=${got} want=${want}")
+            }
+            let closed = ch.is_closed()
+            std.test.assert_msg(!closed, "locked is_closed: got=${closed} want=false")
+            release.store(1u32, Ordering.Release)
+            std.rt.wake_all_u32(ra)
+            let _ = std.tasks.Task.join(move holder)
+        }
+    }
+    let got_locked = Atomic.into_inner<u32>(move locked)
+    let got_release = Atomic.into_inner<u32>(move release)
+    std.test.assert_msg(got_locked == 1u32, "locked flag: got=${got_locked} want=1")
+    std.test.assert_msg(got_release == 1u32, "release flag: got=${got_release} want=1")
+}
+
+/// `is_closed()` never acquires the queue mutex (on either ring or non-ring channels), and `len()`
+/// never acquires the queue mutex on an active (unsealed) Vyukov ring. Holding the mutex in a peer
+/// task until the probe finishes would deadlock if either call entered `chan_with_lock`.
+test "Channel len and is_closed: do not block while queue mutex is held" {
+    if channel_pool_n(2u64) < 2u64 || std.rt.fibers_active() { return }
+    // 1. Active Vyukov ring (`cap = 4`): both `len()` and `is_closed()` return without locking.
+    let ring_ch = Channel.new<u64>(4u64)
+    assert ring_ch.try_send(11u64).is_ok() && ring_ch.try_send(22u64).is_ok()
+    if chan_ring_ptr<u64>(ring_ch.ptr) != 0u64 {
+        probe_while_lock_held(ring_ch, .Some(2u64))
+    }
+    assert Channel.into_vec<u64>(move ring_ch).len() == 2u64
+
+    // 2. Non-ring bounded channel (`cap = 3`): `is_closed()` returns without locking.
+    let q_ch = Channel.new<u64>(3u64)
+    assert q_ch.try_send(33u64).is_ok()
+    probe_while_lock_held(q_ch, .None)
+    assert Channel.into_vec<u64>(move q_ch).len() == 1u64
+}
+
+/// Both `len()` and `is_closed()` continue trapping on a poisoned mutex (active ring and locked queue).
+test "Channel len and is_closed: trap on poisoned mutex for ring and locked channels" {
+    provide { std.os.Libc, std.test.TrapChild } {
+        for cap in [3u64, 4u64] {
+            std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () {
+                let ptr = chan_doomed(cap, 1u64)
+                let a = chan_addrs<u64>(ptr)
+                mutex_poison_at(a.sa, a.oa)
+                let ch = Channel<u64> { ptr }
+                let _ = ch.len()
+                let _ = chan_unwrap_ptr<u64>(move ch)
+            })
+            std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () {
+                let ptr = chan_doomed(cap, 1u64)
+                let a = chan_addrs<u64>(ptr)
+                mutex_poison_at(a.sa, a.oa)
+                let ch = Channel<u64> { ptr }
+                let _ = ch.is_closed()
+                let _ = chan_unwrap_ptr<u64>(move ch)
+            })
+        }
+    }
+}
+
+/// Cooperative VM fibers under `Tasks.Deterministic` observe valid `len()` and monotonic `is_closed()`
+/// without deadlocking across producer, consumer, and observer fibers.
+test "Channel len and is_closed: cooperative fibers under Tasks.Deterministic (pure VM)" {
+    let probe = std.tasks.fiber_spawn(|| -> () { () })
+    std.tasks.fiber_join(probe)
+    if probe == 0u64 { return }
+    std.tasks.fiber_seed(42u64)
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let ch = Channel.new<u64>(2u64)
+        let ready = WaitFlag.new()
+        let ok = scope {
+            let tx = fork {
+                assert ready.wait_timeout(1_000_000_000u64)
+                for i in 0u64..16u64 {
+                    assert ch.send(i).is_ok()
+                }
+                ch.close()
+                true
+            }
+            let rx = fork {
+                let n: u64 = 0u64
+                loop {
+                    let v: u64 = ch.recv() ?? break
+                    assert v == n
+                    n = n + 1u64
+                }
+                n == 16u64
+            }
+            let obs = fork {
+                let prev_closed = false
+                let closed_checks: u64 = 0u64
+                let valid = true
+                loop {
+                    let n = ch.len()
+                    let c = ch.is_closed()
+                    ready.notify_all()
+                    if n > 2u64 || (prev_closed && !c) { valid = false }
+                    if c {
+                        prev_closed = true
+                        closed_checks = closed_checks + 1u64
+                        if closed_checks >= 64u64 { break valid }
+                    }
+                    std.tasks.fiber_yield()
+                }
+            }
+            let t_ok = match std.tasks.Task.join(move tx) { .Ok(v) => v, .Err { .. } => false }
+            let r_ok = match std.tasks.Task.join(move rx) { .Ok(v) => v, .Err { .. } => false }
+            let o_ok = match std.tasks.Task.join(move obs) { .Ok(v) => v, .Err { .. } => false }
+            t_ok && r_ok && o_ok
+        }
+        WaitFlag.close(move ready)
+        assert ok && ch.is_closed() && ch.len() == 0u64
+        let _ = Channel.into_vec<u64>(move ch)
+    }
+}
+
+priv fn chan_spin_suppress_child() {
+    let page: u64 = std.rt.rt_alloc(std.rt.POOL_PAGE_BYTES)
+    assert page != 0u64
+    defer std.rt.rt_free(page)
+    for wi in 0u64..(std.rt.POOL_PAGE_BYTES >> 3u64) {
+        std.rt.atomic_store_at<u64>(page + (wi << 3u64), 0u64, Ordering.Relaxed)
+    }
+    std.rt.atomic_store_at<u64>(page + std.rt.POOL_SPIN_SUPPRESS_OFF, 0u64, Ordering.Release)
+    std.rt.atomic_store_at<u64>(page + std.rt.POOL_TARGET_OFF, 4u64, Ordering.Release)
+    std.rt.atomic_store_at<u64>(page + std.rt.POOL_WIDTH_OFF, 4u64, Ordering.Release)
+    std.rt.atomic_store_at<u64>(page + std.rt.POOL_P_MASK_OFF, 0u64, Ordering.Release)
+    std.rt.atomic_store_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_CPUS), 4u64, Ordering.SeqCst)
+    std.rt.atomic_store_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), page, Ordering.SeqCst)
+    defer std.rt.atomic_store_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), 0u64, Ordering.SeqCst)
+    assert chan_can_spin()
+    std.rt.atomic_store_at<u64>(page + std.rt.POOL_SPIN_SUPPRESS_OFF, 1u64, Ordering.Release)
+    assert !chan_can_spin()
+    // Non-zero suppression stays suppressed even when target == 0 falls back to POOL_WIDTH_OFF.
+    std.rt.atomic_store_at<u64>(page + std.rt.POOL_TARGET_OFF, 0u64, Ordering.Release)
+    assert !chan_can_spin()
+    std.rt.atomic_store_at<u64>(page + std.rt.POOL_SPIN_SUPPRESS_OFF, 0u64, Ordering.Release)
+    assert chan_can_spin()
+    // Oversubscription still suppresses spinning once POOL_SPIN_SUPPRESS_OFF is cleared.
+    std.rt.atomic_store_at<u64>(page + std.rt.POOL_P_MASK_OFF, 0x1Fu64, Ordering.Release)
+    assert !chan_can_spin()
+}
+
+test "Channel: chan_can_spin honors POOL_SPIN_SUPPRESS_OFF without disturbing target or width fallback" {
+    if std.perf.steps() != 0u64 { return }
+    let status: i32 = provide { std.test.TrapChild } {
+        std.test.run_child(|| -> () { chan_spin_suppress_child() })?
+    }
+    assert (status & 127i32) == 0i32 && ((status >> 8i32) & 255i32) == 0i32
+}
+
+test "Channel: adaptive per-ring spin halves to floor, probes periodically, and snaps back on hit" {
+    let p: u32 = CHAN_SPIN_ITERS;
+    assert chan_ring_spin_budget(p) == 4096u32;
+    assert chan_ring_spin_next(p, true) == 4096u32;
+    p = chan_ring_spin_next(p, false);
+    assert chan_ring_spin_budget(p) == 2048u32;
+    assert chan_ring_spin_next(p, true) == 4096u32;
+    for _ in 0u32..5u32 { p = chan_ring_spin_next(p, false) }
+    assert p == CHAN_SPIN_MIN_ITERS && chan_ring_spin_budget(p) == 64u32;
+    for _ in 0u32..(CHAN_SPIN_PROBE_STRIDE - 1u32) {
+        p = chan_ring_spin_next(p, false);
+        assert chan_ring_spin_budget(p) == 64u32;
+    }
+    p = chan_ring_spin_next(p, false);
+    assert chan_ring_spin_budget(p) == 4096u32;
+    assert chan_ring_spin_next(p, true) == 4096u32;
+    assert chan_ring_spin_next(p, false) == CHAN_SPIN_MIN_ITERS;
+    assert chan_ring_spin_budget(0u32) == 4096u32;
+    assert chan_ring_spin_budget(0xFFFFu32) == 4096u32;
+}
+
+// ---- a cancelled scope ends a blocked `recv` or `send` ----
+
+priv struct ChStopped {}
+
+/// Naps for about `ms` milliseconds (virtual time under VM fibers).
+priv fn ch_nap_ms(ms: u64) { wf_nap(ms * 1_000_000u64) }
+
+priv fn ch_stop_after(ms: u64) -> u64 fails { ChStopped } {
+    ch_nap_ms(ms);
+    fail ChStopped {}
+}
+
+/// How a `recv` under `with_timeout` ended: 1 with an item, 2 `Timeout`, 3 `ChannelClosed`.
+priv fn ch_recv_within(ch: Channel<u64>, ms: i64) -> u64 needs { std.tasks.Tasks } {
+    try {
+        let _: u64 = with_timeout(std.time.millis(ms)) { ch.recv()? };
+        1u64
+    } catch {
+        std.tasks.Timeout {} => 2u64,
+        ChannelClosed {} => 3u64,
+    }
+}
+
+@timeout(ms: 5000)
+test "Channel.recv: its own deadline reports Timeout, a cancel from outside ChannelClosed" {
+    let ch = Channel.new<u64>(1u64);
+    defer Channel.release<u64>(move ch);
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert ch_recv_within(ch, 20i64) == 2u64;
+        let from_outside: u64 = scope {
+            let tok = std.tasks.scope_token();
+            let t = fork { ch_recv_within(ch, 60_000i64) };
+            ch_nap_ms(20u64);
+            tok.cancel();
+            t.join_ok()
+        };
+        assert from_outside == 3u64 && !ch.is_closed();
+        assert ch.try_send(7u64).is_ok() && ch_recv_within(ch, 60_000i64) == 1u64;
+    }
+}
+
+@timeout(ms: 5000)
+test "Channel.send: with_timeout ends a wait for room and the item stays out" {
+    let ch = Channel.new<u64>(1u64);
+    defer Channel.release<u64>(move ch);
+    assert ch.try_send(1u64).is_ok();
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let timed_out: bool = try {
+            with_timeout(std.time.millis(20)) { let _ = ch.send(2u64); }
+            false
+        } catch { std.tasks.Timeout {} => true };
+        assert timed_out && ch.len() == 1u64;
+    }
+}
+
+@timeout(ms: 5000)
+test "Channel.recv: race and all end the waits that no longer matter and report the first outcome" {
+    let ch = Channel.new<u64>(1u64);
+    defer Channel.release<u64>(move ch);
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let won: u64 = race { ch.recv() ?? 0u64, 5u64 };
+        assert won == 5u64;
+        let first: u64 = try {
+            let (a, b): (u64, u64) = all { ch_stop_after(20u64)?, ch.recv()? };
+            a + b
+        } catch { ChStopped {} => 1u64, ChannelClosed {} => 2u64 };
+        assert first == 1u64 && !ch.is_closed();
+    }
+}
+
+@timeout(ms: 5000)
+test "Channel: in a cancelled scope recv takes what is there, send fills the room, and neither waits" {
+    let ch = Channel.new<u64>(2u64);
+    defer Channel.release<u64>(move ch);
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            std.tasks.scope_token().cancel();
+            assert ch.send(1u64).is_ok() && ch.send(2u64).is_ok();
+            let back: u64 = match ch.send(3u64) { .Err(.Closed(item)) => item, _ => 0u64 };
+            assert back == 3u64;
+            let (a, b): (u64, u64) = (ch.recv() ?? 0u64, ch.recv() ?? 0u64);
+            assert a == 1u64 && b == 2u64;
+            assert (try ch.recv()) is .Err(_) && std.tasks.scope_cancelled();
+            assert ch.recv_timeout(60_000_000_000u64) is .Err(.Closed);
+            // Cancelled beats late.
+            assert ch.recv_timeout(1u64) is .Err(.Closed);
+        }
+        assert !ch.is_closed() && ch.send(4u64).is_ok() && (ch.recv() ?? 0u64) == 4u64;
+    }
+}
+
+@timeout(ms: 5000)
+test "Channel.send: a cancelled wait gives its linear item back exactly once" {
+    let consumed = Atomic.new<u64>(0u64);
+    let consumed_a: u64 = atomic_addr_of(consumed);
+    let ch = Channel.new<LinTicket>(1u64);
+    let _ = consume_ticket_send(ch.try_send(lin_ticket_make(1u64, consumed_a)))
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let tok = std.tasks.scope_token();
+            let t = fork {
+                match ch.send(lin_ticket_make(2u64, consumed_a)) {
+                    .Ok(_) => false,
+                    .Err(error) => match move error {
+                        .Closed { item } => lin_ticket_consume(move item) == 2u64,
+                        .Full { item } => { let _ = lin_ticket_consume(move item); false },
+                    },
+                }
+            };
+            ch_nap_ms(20u64);
+            tok.cancel();
+            assert t.join_ok();
+        }
+    }
+    assert consumed.load(Ordering.Acquire) == 1u64 && ch.len() == 1u64;
+    ch.close_drain(|move item: LinTicket| { assert lin_ticket_consume(move item) == 1u64; });
+    assert consumed.load(Ordering.Acquire) == 2u64;
+}
+
+/// `ch.recv()` as an `@export` frame runs it: re-checking its scope in short slices.
+priv fn ch_recv_exported(ch: Channel<u64>) -> u64 {
+    let depth: u64 = std.rt.tls_get(TLS_EXPORT_DEPTH);
+    std.rt.tls_set(TLS_EXPORT_DEPTH, 1u64);
+    defer std.rt.tls_set(TLS_EXPORT_DEPTH, depth);
+    ch.recv() ?? 0u64
+}
+
+/// `ch.recv()` inside a `defer`, which masks a native scope's cancellation.
+priv fn ch_recv_in_defer(ch: Channel<u64>) -> u64 {
+    let got: u64 = 0u64;
+    {
+        defer { got = ch.recv() ?? 0u64; };
+    }
+    got
+}
+
+@timeout(ms: 5000)
+test "Channel.recv: a cancel ends the wait in an @export frame, not the one in a defer" {
+    if std.rt.fibers_active() { return }
+    let ch = Channel.new<u64>(1u64);
+    defer Channel.release<u64>(move ch);
+    let started = WaitFlag.new();
+    let cleaning = WaitFlag.new();
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let tok = std.tasks.scope_token();
+            let exported = fork { started.notify_all(); ch_recv_exported(ch) };
+            assert started.wait_timeout(4_000_000_000u64);
+            ch_nap_ms(20u64);
+            tok.cancel();
+            assert exported.join_ok() == 0u64;
+        }
+        let cleaned_up: u64 = scope {
+            let tok = std.tasks.scope_token();
+            let sender = fork {
+                tok.cancel();
+                let seen: bool = cleaning.wait_timeout(4_000_000_000u64);
+                ch_nap_ms(20u64);
+                ch.send(9u64).is_ok() && seen
+            };
+            while !std.tasks.scope_cancelled() { ch_nap_ms(1u64); }
+            cleaning.notify_all();
+            let got: u64 = ch_recv_in_defer(ch);
+            assert sender.join_ok();
+            got
+        };
+        assert cleaned_up == 9u64;
+    }
+}
+
+priv fn ch_busy_ns(ns: u64) {
+    let until: u64 = std.rt.monotonic_ns() + ns;
+    while std.rt.monotonic_ns() < until {}
+}
+
+/// Waits for an item in a scope of its own and cancels that scope after about `ns` nanoseconds.
+priv fn ch_recv_cancelled_after(ch: Channel<u64>, ns: u64) -> u64 needs { std.tasks.Tasks } {
+    scope {
+        let tok = std.tasks.scope_token();
+        let t = fork { ch.recv() ?? 0u64 };
+        ch_busy_ns(ns);
+        tok.cancel();
+        t.join_ok()
+    }
+}
+
+/// `ch_recv_cancelled_after` for a `send`: whether the item went in.
+priv fn ch_send_cancelled_after(ch: Channel<u64>, item: u64, ns: u64) -> bool needs { std.tasks.Tasks } {
+    scope {
+        let tok = std.tasks.scope_token();
+        let t = fork { ch.send(item).is_ok() };
+        ch_busy_ns(ns);
+        tok.cancel();
+        t.join_ok()
+    }
+}
+
+@timeout(ms: 20000)
+test "Channel: a wait that ends by a cancel takes no wake away from the ones that go on" {
+    if std.rt.fibers_active() { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for round in 1u64..=300u64 {
+            let ns: u64 = (round * 977u64) % 40_000u64;
+            // One item for two receivers, one of them cancelled. A lost wake parks the other for good.
+            let ch = Channel.new<u64>(1u64);
+            let got: u64 = scope {
+                let live = fork { ch.recv() ?? 0u64 };
+                let other = fork { ch_recv_cancelled_after(ch, ns) };
+                assert ch.send(round).is_ok();
+                let b: u64 = other.join_ok();
+                if b != 0u64 { ch.close(); }
+                live.join_ok() + b
+            };
+            assert got == round;
+            Channel.release<u64>(move ch);
+
+            // Two senders at a full channel, one of them cancelled.
+            let full = Channel.new<u64>(1u64);
+            assert full.try_send(1u64).is_ok();
+            let sum: u64 = scope {
+                let live = fork { full.send(2u64).is_ok() };
+                let other = fork { ch_send_cancelled_after(full, 4u64, ns) };
+                let a: u64 = full.recv() ?? 0u64;
+                let went_in: bool = other.join_ok();
+                let b: u64 = full.recv() ?? 0u64;
+                let c: u64 = if went_in { full.recv() ?? 0u64 } else { 4u64 };
+                assert live.join_ok();
+                a + b + c
+            };
+            assert sum == 7u64 && full.len() == 0u64;
+            Channel.release<u64>(move full);
+        }
+    }
+}
+
+test "Channel: a cancel ends recv, recv_timeout and send under VM fibers" (seed: u64) {
+    if !std.rt.fibers_active() { return }
+    std.tasks.fiber_seed(seed);
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let ch = Channel.new<u64>(1u64);
+        let full = Channel.new<u64>(1u64);
+        assert full.try_send(1u64).is_ok();
+        let t0: u64 = std.tasks.fiber_now();
+        scope {
+            let tok = std.tasks.scope_token();
+            let plain = fork { (try ch.recv()) is .Err(_) };
+            let timed = fork { ch.recv_timeout(2_000_000_000u64) is .Err(.Closed) };
+            let sender = fork { match full.send(2u64) { .Err(.Closed(item)) => item, _ => 0u64 } };
+            std.tasks.fiber_sleep(20_000_000u64);
+            tok.cancel();
+            let (plain_ended, timed_ended, back): (bool, bool, u64) = (plain.join_ok(), timed.join_ok(), sender.join_ok());
+            assert plain_ended && timed_ended && back == 2u64;
+        }
+        assert std.tasks.fiber_now() - t0 < 500_000_000u64;
+        assert !ch.is_closed() && full.len() == 1u64;
+        Channel.release<u64>(move ch);
+        Channel.release<u64>(move full);
+        // Run past the disarmed timer so it exits without touching the freed channel's words.
+        std.tasks.fiber_sleep(2_200_000_000u64);
+    }
+}
+
+priv fn parked_senders(fwp_a: u64) -> u32 {
+    std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) & CHAN_WAKE_PARK_MASK
+}
+
+priv fn settle_until(addrs: ChanAddrs, limit: u64, done: () -> bool) {
+    for _i in 0u64..limit {
+        if done() { return }
+        chan_settle(addrs, 1_000_000u64)
+    }
+}
+
+priv fn sleep_until(limit: u64, done: () -> bool) needs { std.tasks.Tasks, std.test.Asserts } {
+    for _i in 0u64..limit {
+        if done() { return }
+        try { std.tasks.sleep(std.time.millis(1))? } catch {
+            std.tasks.Cancelled {} => std.test.fail_msg("sleep_until: got=Cancelled want=Ok"),
+        }
+    }
+}
+
+test "Channel<u64>: N parked receivers wake cleanly on sequential sends without stranding" {
+    let n: u64 = channel_pool_n(8u64);
+    if n < 2u64 { return }
+    let ch = Channel.unbounded<u64>();
+    let parked = Atomic.new<u32>(0u32);
+    let got_sum = Atomic.new<u64>(0u64);
+    let got_cnt = Atomic.new<u64>(0u64);
+    let pa: u64 = atomic_addr_of(parked);
+    let sa: u64 = atomic_addr_of(got_sum);
+    let ca: u64 = atomic_addr_of(got_cnt);
+    let total: u64 = n * 4u64;
+    let wp_a: u64 = chan_addrs<u64>(ch.ptr).wp;
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(n);
+            for _i in 0u64..n {
+                let j: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let _ = std.rt.atomic_fetch_add_at<u32>(pa, 1u32, Ordering.Release);
+                    loop {
+                        let value = ch.recv() ?? break ()
+                        let _ = std.rt.atomic_fetch_add_at<u64>(sa, value, Ordering.Relaxed)
+                        let _ = std.rt.atomic_fetch_add_at<u64>(ca, 1u64, Ordering.Release)
+                    }
+                };
+                jobs.push_linear(move j);
+            }
+            // Wait (bounded) until all n receivers have registered in wake_pending's parked counter.
+            let target_wp: u32 = (n.to_u32()) * 2u32;
+            sleep_until(500u64, { => std.rt.atomic_load_at<u32>(wp_a, Ordering.Acquire) >= target_wp })
+            for k in 1u64..(total + 1u64) {
+                assert ch.try_send(k).is_ok();
+            }
+            sleep_until(2000u64, { => std.rt.atomic_load_at<u64>(ca, Ordering.Acquire) == total })
+            assert std.rt.atomic_load_at<u64>(ca, Ordering.Acquire) == total;
+            ch.close();
+            for j in move jobs { std.tasks.Task.join_ok(move j); }
+        }
+    }
+    assert Atomic.into_inner(move got_sum) == total * (total + 1u64) / 2u64;
+    assert std.rt.atomic_load_at<u32>(wp_a, Ordering.Acquire) == 0u32;
+    Channel.release<u64>(move ch);
+}
+
+test "Channel<u64>: timed-out sibling receiver leaves remaining parked receiver reachable" {
+    let n: u64 = channel_pool_n(2u64);
+    if n < 2u64 { return }
+    let ch = Channel.unbounded<u64>();
+    let wp_a: u64 = chan_addrs<u64>(ch.ptr).wp;
+    let short_to = Atomic.new<u32>(0u32);
+    let long_got = Atomic.new<u64>(0u64);
+    let sta: u64 = atomic_addr_of(short_to);
+    let lga: u64 = atomic_addr_of(long_got);
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let j1: std.tasks.Task<(), std.tasks.NoError> = fork {
+                if ch.recv_timeout(50_000_000u64) is .Err(RecvTimeoutError.Timeout) {
+                    let _ = std.rt.atomic_store_at<u32>(sta, 1u32, Ordering.Release)
+                }
+            };
+            let j2: std.tasks.Task<(), std.tasks.NoError> = fork {
+                if ch.recv_timeout(2_000_000_000u64) is std.Result.Ok { value } {
+                    std.rt.atomic_store_at<u64>(lga, value, Ordering.Release);
+                }
+            };
+            sleep_until(200u64, { =>
+                std.rt.atomic_load_at<u32>(wp_a, Ordering.Acquire) >= 4u32
+                    || std.rt.atomic_load_at<u32>(sta, Ordering.Acquire) == 1u32
+            })
+            sleep_until(1000u64, { => std.rt.atomic_load_at<u32>(sta, Ordering.Acquire) == 1u32 })
+            assert ch.try_send(42u64).is_ok();
+            std.tasks.Task.join_ok(move j1);
+            std.tasks.Task.join_ok(move j2);
+        }
+    }
+    assert Atomic.into_inner(move short_to) == 1u32;
+    assert Atomic.into_inner(move long_got) == 42u64;
+    assert std.rt.atomic_load_at<u32>(wp_a, Ordering.Acquire) == 0u32;
+    Channel.release<u64>(move ch);
+}
+
+test "Channel<u64>: N parked bounded senders wake cleanly on single recv and multi-slot drain without stranding" {
+    let n: u64 = channel_pool_n(8u64);
+    if n < 4u64 { return }
+    let senders: u64 = n;
+    let ch = Channel.new<u64>(2u64);
+    assert ch.try_send(1000u64).is_ok() && ch.try_send(2000u64).is_ok();
+    let addrs = chan_addrs<u64>(ch.ptr);
+    let fwp_a: u64 = addrs.fwp;
+    let sent_cnt = Atomic.new<u64>(0u64);
+    let sca: u64 = atomic_addr_of(sent_cnt);
+    let sum: u64 = 0u64;
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(senders);
+            for i in 0u64..senders {
+                let v: u64 = i + 1u64;
+                let j: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    assert ch.send(v).is_ok();
+                    let _ = std.rt.atomic_fetch_add_at<u64>(sca, 1u64, Ordering.Release);
+                };
+                jobs.push_linear(move j);
+            }
+            let target_fwp: u32 = senders.to_u32() * CHAN_WAKE_PARK_INC;
+            settle_until(addrs, 500u64, { => parked_senders(fwp_a) >= target_fwp })
+            assert (std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) & CHAN_WAKE_PARK_MASK) == target_fwp;
+            // Single `recv` frees 1 slot -> exactly 1 sender completes; remaining stay parked.
+            sum = sum + (ch.recv() ?? 0u64)
+            settle_until(addrs, 1000u64, { => std.rt.atomic_load_at<u64>(sca, Ordering.Acquire) >= 1u64 })
+            assert std.rt.atomic_load_at<u64>(sca, Ordering.Acquire) == 1u64;
+            // Drain empties both buffered slots (and may also collect an item pushed concurrently
+            // between `chan_drain`'s two passes once pass 1 wakes a sender), waking every replacement
+            // sender for the drained slots without stranding.
+            let out: Vec<u64> = Vec.new<u64>();
+            let drained = ch.drain(mut out);
+            assert drained >= 2u64 && drained <= senders + 1u64;
+            for x in out { sum = sum + x }
+            let want_after_drain: u64 = 1u64 + drained;
+            let want_clamped: u64 = if want_after_drain > senders { senders } else { want_after_drain };
+            settle_until(addrs, 1000u64, { =>
+                std.rt.atomic_load_at<u64>(sca, Ordering.Acquire) >= want_clamped
+            })
+            assert std.rt.atomic_load_at<u64>(sca, Ordering.Acquire) >= want_clamped;
+            // Receive the remaining items so every sender finishes.
+            let got: u64 = 1u64 + drained;
+            let total_items: u64 = senders + 2u64;
+            while got < total_items {
+                sum = sum + (try { ch.recv()? } catch { ChannelClosed {} => 0u64 });
+                got = got + 1u64;
+            }
+            for j in move jobs { std.tasks.Task.join_ok(move j); }
+        }
+    }
+    assert Atomic.into_inner(move sent_cnt) == senders;
+    assert sum == 3000u64 + senders * (senders + 1u64) / 2u64;
+    assert std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) == 0u32;
+    Channel.release<u64>(move ch);
+}
+
+test "Channel<u64>: cancelled parked sender decrements full_wake_pending and relays room to sibling" {
+    let n: u64 = channel_pool_n(3u64);
+    if n < 3u64 { return }
+    let ch = Channel.new<u64>(1u64);
+    assert ch.try_send(7u64).is_ok();
+    let addrs = chan_addrs<u64>(ch.ptr);
+    let fwp_a: u64 = addrs.fwp;
+    let sib_ok = Atomic.new<u32>(0u32);
+    let soa: u64 = atomic_addr_of(sib_ok);
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let sibling: std.tasks.Task<(), std.tasks.NoError> = fork {
+                if ch.send(99u64).is_ok() {
+                    std.rt.atomic_store_at<u32>(soa, 1u32, Ordering.Release);
+                }
+            };
+            // Wait until sibling is registered in `fwp`, then enter a timed-out send and confirm
+            // cancellation decrements the caller's park slot and bumps `not_full` before any recv.
+            settle_until(addrs, 500u64, { => parked_senders(fwp_a) >= CHAN_WAKE_PARK_INC })
+            chan_settle(addrs, 2_000_000u64);
+            let seq_before = chan_not_full_seq<u64>(ch);
+            let timed_out = try {
+                with_timeout(std.time.millis(30)) {
+                    let _ = ch.send(55u64);
+                };
+                false
+            } catch {
+                std.tasks.Timeout {} => true
+            };
+            assert timed_out;
+            // Wait until the cancelled sender has left its park slot and only sibling remains.
+            settle_until(addrs, 500u64, { => parked_senders(fwp_a) == CHAN_WAKE_PARK_INC })
+            assert (std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) & CHAN_WAKE_PARK_MASK) == CHAN_WAKE_PARK_INC;
+            // Wait briefly for the cancelled sender's relay to bump `not_full` without calling recv.
+            settle_until(addrs, 200u64, { => chan_not_full_seq<u64>(ch) != seq_before })
+            assert chan_not_full_seq<u64>(ch) != seq_before;
+            // Isolate `chan_send_full`'s own relay bump under a pre-cancelled scope: `park_cancel`
+            // returns `false` immediately without linking a `CancelWaitNode` (so cancellation
+            // itself cannot bump `not_full`), yet the registered sibling still receives a bump.
+            let pre_src = std.tasks.CancelSource.new();
+            defer std.tasks.CancelSource.close(move pre_src);
+            pre_src.cancel();
+            let seq_pre = chan_not_full_seq<u64>(ch);
+            let pre_prev = std.rt.exchange_scope(.Some(pre_src.token()));
+            let pre_res = ch.send(66u64);
+            let _ = std.rt.exchange_scope(.Some(pre_prev));
+            assert pre_res.is_err();
+            assert (std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) & CHAN_WAKE_PARK_MASK) == CHAN_WAKE_PARK_INC;
+            assert chan_not_full_seq<u64>(ch) != seq_pre;
+            assert (ch.recv() ?? 0u64) == 7u64
+            std.tasks.Task.join_ok(move sibling);
+            assert (ch.recv() ?? 0u64) == 99u64
+        }
+    }
+    assert Atomic.into_inner(move sib_ok) == 1u32;
+    assert std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) == 0u32;
+    Channel.release<u64>(move ch);
+}
+
+test "Channel<u64>: bounded direct ChanWait handoff relays room to a parked sibling sender" {
+    let n: u64 = channel_pool_n(3u64);
+    if n < 3u64 { return }
+    let ch = Channel.new<u64>(1u64);
+    let p = ch.ptr;
+    let addrs = chan_addrs<u64>(p);
+    let fwp_a: u64 = addrs.fwp;
+    // Demote to the locked queue (via a temporary waiter) and fill the single slot.
+    let w0 = tw_alloc(1u32);
+    defer { std.rt.cell_free(w0) };
+    assert chan_wait_register<u64>(p, w0) == CHAN_WAIT_LINKED;
+    assert chan_wait_unregister<u64>(p, w0) == CHAN_WAIT_IDLE;
+    assert ch.try_send(10u64).is_ok();
+    let sib_done = Atomic.new<u32>(0u32);
+    let sda: u64 = atomic_addr_of(sib_done);
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let s1: std.tasks.Task<(), std.tasks.NoError> = fork {
+                assert ch.send(20u64).is_ok();
+                let _ = std.rt.atomic_fetch_add_at<u32>(sda, 1u32, Ordering.Release);
+            };
+            settle_until(addrs, 500u64, { => parked_senders(fwp_a) >= CHAN_WAKE_PARK_INC })
+            assert (std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) & CHAN_WAKE_PARK_MASK) == CHAN_WAKE_PARK_INC;
+            // Give s1 time to enter `park_cancel` so the hand-off relay wakes a truly parked sender.
+            chan_settle(addrs, 5_000_000u64);
+            let seq_before = chan_not_full_seq<u64>(ch);
+            // Pop 10 directly under lock without signalling (simulating a wake consumed by a second
+            // sender that arrives after a `wait_any` waiter links on the now-empty bounded queue).
+            let popped = chan_with_lock<u64, u64>(addrs, { move q =>
+                let v = queue_pop<u64>(mut q);
+                (q, v)
+            });
+            assert popped == 10u64;
+            assert chan_wait_register<u64>(p, w0) == CHAN_WAIT_LINKED;
+            assert chan_not_full_seq<u64>(ch) == seq_before;
+            // A second sender hands 30 directly to w0, leaving the 1-slot buffer empty; it must
+            // relay room so the parked sibling s1 wakes and enqueues 20 without stranding.
+            assert ch.try_send(30u64).is_ok();
+            assert chan_not_full_seq<u64>(ch) != seq_before;
+            assert chan_wait_unregister<u64>(p, w0) == CHAN_WAIT_ITEM;
+            assert chan_wait_take<u64>(w0) == 30u64;
+            std.tasks.Task.join_ok(move s1);
+            assert (ch.recv() ?? 0u64) == 20u64
+        }
+    }
+    assert Atomic.into_inner(move sib_done) == 1u32;
+    assert std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) == 0u32;
+    Channel.release<u64>(move ch);
+}
+
+test "Channel.recv_timeout: ChanBudget handles advancing, stalled, backward, zero, and storms" {
+    // Initial check charges only forward clock progress and never bumps `stalled_retries`.
+    let b0 = chan_budget_start(10_000, 1_000)
+    assert wait_budget_last_now(b0.inner) == 1_000
+    let (b1, st1, n1) = chan_budget_step(b0, 1_000, RING_INFLIGHT_WAIT_NS)
+    assert st1 == RING_INFLIGHT_WAIT_NS
+    assert n1 == 0
+    assert wait_budget_rem(b1.inner) == 10_000
+    let (b2, st2, n2) = chan_budget_step(b1, 0, RING_INFLIGHT_WAIT_NS)
+    assert st2 == RING_INFLIGHT_WAIT_NS
+    assert n2 == 0
+    assert wait_budget_rem(b2.inner) == 10_000
+    let (b3, st3, n3) = chan_budget_step(b2, 4_000, std.u64.MAX)
+    assert st3 == 7_000
+    assert n3 == 0
+    assert wait_budget_last_now(b3.inner) == 4_000
+
+    // Stalled and backward reads debit completed sleep once, and a later catch-up to the credited
+    // floor does not double-charge. Calling `chan_budget_step` again before parking is a no-op.
+    let (b4, st4, _) = chan_budget_step(chan_budget_after(b3, 1_000), 4_000, std.u64.MAX)
+    assert st4 == 6_000
+    assert wait_budget_last_now(b4.inner) == 5_000
+    let (b4_again, st4_again, _) = chan_budget_step(b4, 4_000, std.u64.MAX)
+    assert st4_again == 6_000
+    assert wait_budget_last_now(b4_again.inner) == 5_000
+    let (b5, st5, _) = chan_budget_step(chan_budget_after(b4_again, 2_000), 2_500, std.u64.MAX)
+    assert st5 == 4_000
+    assert wait_budget_last_now(b5.inner) == 7_000
+    let (b6, st6, _) = chan_budget_step(chan_budget_after(b5, 0), 7_000, std.u64.MAX)
+    assert st6 == 4_000
+    let (b7, st7, _) = chan_budget_step(chan_budget_after(b6, 0), 9_000, std.u64.MAX)
+    assert st7 == 2_000
+    let (b8, st8, n8) = chan_budget_step(chan_budget_after(b7, 2_000), 9_000, std.u64.MAX)
+    assert st8 == 0
+    assert n8 == 0
+    assert wait_budget_rem(b8.inner) == 0
+
+    // Consecutive `chan_budget_after` calls saturate instead of dropping earlier pending sleep.
+    let acc = chan_budget_after(chan_budget_after(chan_budget_start(5_000, 100), 1_200), 800)
+    let (_, acc_st, _) = chan_budget_step(acc, 100, std.u64.MAX)
+    assert acc_st == 3_000
+    let sat = chan_budget_after(
+        chan_budget_after(chan_budget_start(std.u64.MAX, 100), std.u64.MAX),
+        1,
+    )
+    let (_, sat_st, _) = chan_budget_step(sat, 100, std.u64.MAX)
+    assert sat_st == 0
+
+    // Zero baseline pins sleep-only (`u64.MAX`), surviving a later `0 -> T` recovery on a prompt
+    // wake and draining only on served sleep.
+    let z0 = chan_budget_start(3_000, 0)
+    assert !wait_budget_has_baseline(z0.inner)
+    assert wait_budget_last_now(z0.inner) == std.u64.MAX
+    let (z1, zs1, _) = chan_budget_step(chan_budget_after(z0, 0), 1_000_000_000_000, std.u64.MAX)
+    assert zs1 == 3_000
+    assert !wait_budget_has_baseline(z1.inner)
+    let (z2, zs2, _) = chan_budget_step(
+        chan_budget_after(z1, 1_000),
+        1_000_000_000_000,
+        RING_INFLIGHT_WAIT_NS,
+    )
+    assert zs2 == RING_INFLIGHT_WAIT_NS
+    assert wait_budget_rem(z2.inner) == 2_000
+    let (_, zs3, _) = chan_budget_step(chan_budget_after(z2, 2_000), 0, std.u64.MAX)
+    assert zs3 == 0
+
+    // `u64.MAX` timeout preserves the full span without overflowing.
+    let mx0 = chan_budget_start(std.u64.MAX, 500)
+    let (mx1, mxs1, _) = chan_budget_step(mx0, 1_500, std.u64.MAX)
+    assert mxs1 == std.u64.MAX - 1_000
+    assert wait_budget_last_now(mx1.inner) == 1_500
+
+    // Zero-sleep wake storm on a stalled clock triggers the first bounded nap on the 64th
+    // consecutive return (after an uncharged initial check) and drains to zero.
+    let nap_cap = std.rt.WAIT_FALLBACK_INIT_NS
+    let (cur0, _, init_nap) = chan_budget_step(
+        chan_budget_start(nap_cap + 25_000, 5_000),
+        5_000,
+        RING_INFLIGHT_WAIT_NS,
+    )
+    assert init_nap == 0
+    let cur = cur0
+    let first_nap_at: u32 = 0
+    let i: u32 = 0
+    while i < 200 {
+        i += 1
+        let (nxt, step, nap) = chan_budget_step(
+            chan_budget_after(cur, 0),
+            5_000,
+            RING_INFLIGHT_WAIT_NS,
+        )
+        if step == 0 {
+            cur = nxt
+            break
+        }
+        if nap != 0 {
+            if first_nap_at == 0 { first_nap_at = i }
+            assert nap <= nap_cap
+            let (after_nap, rem_step, _) = chan_budget_step(
+                chan_budget_after(nxt, nap),
+                5_000,
+                RING_INFLIGHT_WAIT_NS,
+            )
+            cur = after_nap
+            if rem_step == 0 { break }
+        } else {
+            cur = nxt
+        }
+    }
+    assert first_nap_at == 64
+    assert wait_budget_rem(cur.inner) == 0
+
+    // `RingWait` budget predicate, lazy start, and exhausted `.Timed` / `.Unstarted(0)` returns.
+    assert ring_wait_has_budget(.Unbounded)
+    assert !ring_wait_has_budget(.Immediate)
+    assert !ring_wait_has_budget(.Unstarted(0))
+    assert ring_wait_has_budget(.Unstarted(1))
+    assert !ring_wait_has_budget(.Timed(chan_budget_start(0, 10)))
+    assert ring_wait_start(.Immediate) is .Immediate
+    assert ring_wait_start(.Unbounded) is .Unbounded
+    assert ring_wait_step(.Immediate, RING_INFLIGHT_WAIT_NS) is .None
+    assert ring_wait_step(.Unbounded, RING_INFLIGHT_WAIT_NS) is .None
+    let .Some((_, u0_step, _)) = ring_wait_step(.Unstarted(0), RING_INFLIGHT_WAIT_NS)
+        else { assert false; return }
+    assert u0_step == 0
+    let .Some((_, t0_step, _)) =
+        ring_wait_step(.Timed(chan_budget_start(0, 10)), RING_INFLIGHT_WAIT_NS)
+        else { assert false; return }
+    assert t0_step == 0
+}
+
+test "Channel.recv_timeout: positive timeout on ready or closed VM channel spawns no probe fiber" {
+    if !std.rt.fibers_active() { return }
+    let ch = Channel.new<u64>(4)
+    assert ch.try_send(42).is_ok()
+    // The VM fiber scheduler recycles the lowest free slot and increments its generation by one
+    // fixed stride per spawn. Measuring that stride proves `recv_timeout` spawns no probe fiber.
+    let id0 = std.tasks.fiber_spawn({ => () })
+    std.tasks.fiber_join(id0)
+    let id1 = std.tasks.fiber_spawn({ => () })
+    std.tasks.fiber_join(id1)
+    assert id0 != 0
+    assert id1 > id0
+    let gen_step = id1 - id0
+    assert ch.recv_timeout(1_000_000) is .Ok(42)
+    ch.close()
+    assert ch.recv_timeout(1_000_000) is .Err(.Closed)
+    let id2 = std.tasks.fiber_spawn({ => () })
+    std.tasks.fiber_join(id2)
+    assert id2 - id1 == gen_step
+    Channel.release(move ch)
+}
+
+test "Channel.recv_timeout: park_cancel_timed reports exact slice, export clamp, and cancel" {
+    if chan_fibers_on() || std.os.target_os() == 3 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Use a mismatched word (`1 != 0`) so `park_point` returns immediately without sleeping,
+        // verifying the exact bound `park_cancel_timed` selected on each scope branch.
+        let word = Atomic.new<u32>(1)
+        let addr = atomic_addr_of(word)
+        assert park_cancel_timed(addr, 0, 500_000_000, 0) is .Some(500_000_000)
+        assert park_cancel_timed(addr, 0, 0, std.u64.MAX) is .Some(0)
+        scope {
+            assert park_cancel_timed(addr, 0, 500_000_000, 0) is .Some(500_000_000)
+            let (clamped, smaller) = {
+                let saved = std.rt.tls_get(TLS_EXPORT_DEPTH)
+                defer std.rt.tls_set(TLS_EXPORT_DEPTH, saved)
+                std.rt.tls_set(TLS_EXPORT_DEPTH, 1)
+                (
+                    park_cancel_timed(addr, 0, 500_000_000, 0),
+                    park_cancel_timed(addr, 0, 5_000_000, 0),
+                )
+            }
+            assert clamped is .Some(20_000_000)
+            assert smaller is .Some(5_000_000)
+            std.tasks.scope_token().cancel()
+            assert park_cancel_timed(addr, 0, 500_000_000, 0) is .None
+        }
+        let _ = Atomic.into_inner(move word)
+    }
+}
+
+priv fn assert_exhausted_sleep_budget(wait: RingWait) needs { std.test.Asserts } {
+    match wait {
+        .Timed(b) => {
+            let rem = wait_budget_rem(b.inner)
+            let has_base = wait_budget_has_baseline(b.inner)
+            std.test.assert_msg(rem == 0, "sleep budget rem: got=${rem} want=0")
+            std.test.assert_msg(!has_base, "sleep budget baseline: got=${has_base} want=false")
+        }
+        .Unbounded => std.test.fail_msg("sleep budget: got=Unbounded want=Timed"),
+        .Immediate => std.test.fail_msg("sleep budget: got=Immediate want=Timed"),
+        .Unstarted(ns) => std.test.fail_msg("sleep budget: got=Unstarted(${ns}) want=Timed"),
+    }
+}
+
+test "Channel.recv_timeout: ring contention yields Timeout on zero and sleep-only budgets" {
+    if std.perf.steps() != 0 || std.os.target_os() == 3 { return }
+    // Enter a `PoolTasks` `scope` so the runner selects native execution (where the ring exists)
+    // instead of the VM fiber engine pulled in by `recv_timeout`.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let ch = Channel.new<u64>(4)
+            let a = chan_addrs<u64>(ch.ptr)
+            let rp = chan_ring_ptr<u64>(ch.ptr)
+            assert rp != 0
+            let slot0 = rp + RING_SLOTS_OFF
+            let mask = std.rt.atomic_load_at<u64>(rp + RING_MASK_OFF, .Relaxed)
+            let stride = std.rt.atomic_load_at<u64>(rp + RING_STRIDE_OFF, .Relaxed)
+            let head_a = rp + RING_HEAD_OFF
+            // `seq = 2 > want = 1` at `head = 0` forces repeated moved-head reloads.
+            std.rt.atomic_store_at<u64>(slot0, 2, .Release)
+            assert ring_try_recv_fast<u64>(a.sa, rp, .Return) is .Contended
+            assert ring_try_recv_contended<u64>(rp, mask, stride, head_a, .Return) is .Contended
+            assert ch.recv_timeout(0) is .Err(.Timeout)
+            let (ct_res, ct_wait) =
+                chan_recv_probe_until<u64>(a, rp, .Timed(chan_budget_start(5_000, 0)))
+            assert ct_res is .Err(.Timeout)
+            assert_exhausted_sleep_budget(ct_wait)
+            std.rt.atomic_store_at<u64>(slot0, 0, .Release)
+            Channel.release(move ch)
+        }
+    }
+}
+
+test "Channel.recv_timeout: sleep-only budget drains on paused open and sealed ring slots" {
+    if std.perf.steps() != 0 || std.os.target_os() == 3 { return }
+    // Enter a `PoolTasks` `scope` so the runner selects native execution (where the ring exists)
+    // instead of the VM fiber engine pulled in by `recv_timeout`.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let ch = Channel.new<u64>(4)
+            let rp = chan_ring_ptr<u64>(ch.ptr)
+            assert rp != 0
+            let slot0 = rp + RING_SLOTS_OFF
+            let head_a = rp + RING_HEAD_OFF
+            let tail_a = rp + RING_TAIL_OFF
+            let (_, won) = std.rt.atomic_cas_at<u64>(tail_a, 0, 1, .SeqCst, .Relaxed)
+            assert won
+            let (retry0, _, _) =
+                ring_retry_timed(.Timed(chan_budget_start(0, 0)), 0, .Slot { slot: slot0, seq: 0 })
+            assert !retry0
+            let open_w: RingWait = .Timed(chan_budget_start(3 * RING_INFLIGHT_WAIT_NS, 0))
+            let open_steps: u32 = 0
+            loop {
+                let (retry, nw, _) =
+                    ring_retry_timed(open_w, CHAN_SPIN_RETRIES, .Slot { slot: slot0, seq: 0 })
+                open_w = nw
+                if !retry { break }
+                open_steps += 1
+                assert open_steps <= 4
+            }
+            assert open_steps == 3
+            assert_exhausted_sleep_budget(open_w)
+            let (ready_z, after_z) = ring_await_published_until(
+                rp,
+                .Timed(chan_budget_start(3 * RING_INFLIGHT_WAIT_NS, 0)),
+                .Head(0),
+            )
+            assert !ready_z
+            assert (std.rt.atomic_load_at<u64>(head_a, .Acquire) & RING_SLOW_BIT) != 0
+            assert_exhausted_sleep_budget(after_z)
+            // Publish slot 0 so the sealed ring drains cleanly into `recv_timeout(0)`.
+            let vo = std.rt.atomic_load_at<u64>(rp + RING_VAL_OFF, .Relaxed)
+            std.rt.cell_store_at<u64>(slot0 + vo, 77)
+            std.rt.atomic_store_at<u64>(slot0, 1, .Release)
+            assert ch.recv_timeout(0) is .Ok(77)
+            Channel.release(move ch)
+        }
+    }
+}
+
+/// Holds `a`'s queue mutex until a waiter marks `MUTEX_LOCKED_CONTENDED` (up to 2 s), sleeps 5 ms
+/// more, and records the release timestamp before unlocking.
+priv fn hold_chan_lock_until_contended(a: ChanAddrs, held_a: u64, saw_a: u64, release_a: u64) {
+    chan_with_lock<u64, ()>(a, { move q =>
+        std.rt.atomic_store_at<u32>(held_a, 1, .Release)
+        std.rt.wake_all_u32(held_a)
+        let tries: u32 = 0
+        while tries < 2_000 {
+            if std.rt.atomic_load_at<u32>(a.sa, .Acquire) == MUTEX_LOCKED_CONTENDED {
+                std.rt.atomic_store_at<u32>(saw_a, 1, .Release)
+                break
+            }
+            wt_nap(1_000_000)
+            tries += 1
+        }
+        wt_nap(5_000_000)
+        std.rt.atomic_store_at<u64>(release_a, std.rt.monotonic_ns(), .Release)
+        (q, ())
+    })
+}
+
+test "Channel.recv_timeout: sealed slow-path probe starts budget before queue lock" {
+    if chan_fibers_on() || std.os.target_os() == 3 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ch = Channel.new<u64>(4)
+        let a = chan_addrs<u64>(ch.ptr)
+        let rp = chan_ring_ptr<u64>(ch.ptr)
+        assert rp != 0
+        let _ = ring_seal_both(rp)
+        assert (std.rt.atomic_load_at<u64>(rp + RING_HEAD_OFF, .Acquire) & RING_SLOW_BIT) != 0
+        // Wait for `MUTEX_LOCKED_CONTENDED` before sleeping 5 ms so the probe is guaranteed to have
+        // entered `mutex_lock_at` (and captured its baseline) before the holder releases.
+        let held = Atomic.new<u32>(0)
+        let held_a = atomic_addr_of(held)
+        let saw_waiter = Atomic.new<u32>(0)
+        let saw_a = atomic_addr_of(saw_waiter)
+        let release_at = Atomic.new<u64>(0)
+        let release_a = atomic_addr_of(release_at)
+        let probe_started = Atomic.new<u64>(0)
+        let probe_rem = Atomic.new<u64>(std.u64.MAX)
+        scope {
+            let holder = fork { hold_chan_lock_until_contended(a, held_a, saw_a, release_a) }
+            while std.rt.atomic_load_at<u32>(held_a, .Acquire) == 0 {
+                std.rt.park_point(held_a, 0, .Some(1_000_000))
+            }
+            let (p_res, p_wait) = chan_recv_probe_until<u64>(a, rp, .Unstarted(1_000_000))
+            assert p_res is .Ok(.None)
+            match p_wait {
+                .Timed(bp) => {
+                    probe_started.store(wait_budget_last_now(bp.inner), .Release)
+                    let (_, rem_step, _) =
+                        chan_budget_step(bp, std.rt.monotonic_ns(), std.u64.MAX)
+                    probe_rem.store(rem_step, .Release)
+                }
+                .Unbounded | .Immediate | .Unstarted => assert false,
+            }
+            assert std.tasks.Task.join(move holder) is .Ok
+        }
+        let contended = Atomic.into_inner(move saw_waiter)
+        let started_ns = Atomic.into_inner(move probe_started)
+        let released_ns = Atomic.into_inner(move release_at)
+        let rem_after = Atomic.into_inner(move probe_rem)
+        let _ = Atomic.into_inner(move held)
+        assert contended == 1
+        assert started_ns != 0
+        assert started_ns + 1_000_000 <= released_ns
+        assert rem_after == 0
+        Channel.release(move ch)
+    }
+}
+
+test "Channel.recv_timeout: unringed initial probe materializes lazy budget" {
+    if std.perf.steps() != 0 || std.os.target_os() == 3 { return }
+    let ch_nr = Channel.new<u64>(3)
+    let nr_a = chan_addrs<u64>(ch_nr.ptr)
+    assert chan_ring_ptr<u64>(ch_nr.ptr) == 0
+    let (nr_res, nr_wait) = chan_recv_probe_until<u64>(nr_a, 0, .Unstarted(5_000_000))
+    assert nr_res is .Ok(.None)
+    assert nr_wait is .Timed
+    Channel.release(move ch_nr)
+}

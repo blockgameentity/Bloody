@@ -1,0 +1,969 @@
+namespace blood.drive
+
+// The only legacy checkout reader. It binds a capture with `stage_v3` (the real binder and the
+// frozen M2 workers), converts every bound declaration into a `blood.query.SemanticDraft`, and
+// hands `blood.query.ingest_k2` logical `EditOp`s alone. No source path, no file name and no
+// legacy salt reaches a semantic identity: `DefName` is (package, lexical namespace, label) and
+// every slot is a K2 handle. Layout in, one canonical file per namespace out.
+
+/// Whether the K2 query driver admits an invocation.
+pub enum QueryAdmission {
+    Admitted
+    Unsupported
+}
+
+/// Whether `inv.cmd` is handled by the K2 query driver. Every `Command` and `QueryCmd` variant is
+/// named, so a new verb stays refused until this match admits it. An explicit `--store-branch` names the
+/// K2 branch. `test` is never here: `dispatch_test_plan_k2` owns the `test` verb outright.
+pub fn query_v2_validate(inv: CliInvocation) -> QueryAdmission {
+    match inv.cmd {
+        Command.Check { .. } => QueryAdmission.Admitted
+        // Plain `load` binds and checks the whole checkout. Explicit
+        // `load --stage-only` binds and publishes a cold head (or confirms an unchanged head)
+        // without running the check wave or writing a workspace seal or accepted catalog.
+        Command.Load { .. } => QueryAdmission.Admitted
+        // Every retained build target is answered here: executables and library kinds, `--emit-ir`
+        // (mandatory for the Windows cold bootstrap), `--emit-header`, `--state-type`, WASM and
+        // Apple app targets. Its own refusals are the build's.
+        Command.Build { .. } => QueryAdmission.Admitted
+        Command.Show { .. } => QueryAdmission.Admitted
+        Command.Query { cmd } => match cmd {
+            QueryCmd.Defs { .. } | QueryCmd.Map { .. } => QueryAdmission.Admitted
+        }
+        Command.Lint { .. } => QueryAdmission.Admitted
+        Command.Bench { req: _ } => QueryAdmission.Admitted
+        Command.Profile { req: _ } => QueryAdmission.Admitted
+        // `test` is routed to `dispatch_test_plan_k2`; `NoStore` verbs are handled before
+        // `query_v2_validate` is called.
+        .Test | .New | .BuildStdStore | .Run | .Pkg | .Guide
+            | .Cache | .Toolchain | .Update | .Daemon | .Lsp | .Rewrite => .Unsupported
+    }
+}
+
+/// What one read command needs from the checkout: the prepared cursor, the question it was bound
+/// for, the admitted declarations, their exact capture sites and the catalog the prior head had.
+/// Preparation never publishes: a read leaves the accepted head where it found it.
+pub struct Qv2Prepared {
+    pin: blood.query.PinnedCheckout
+    request: blood.query.QueryRequest
+    /// The library this preparation mounted, so a later apply validates with the same one.
+    lib: QueryStd
+    decls: Vec<V2Decl>
+    sites: ImportSites
+    root: str
+    branch: str
+    captured_paths: Vec<str>
+    captured_digests: Vec<blood_core.ContentDigest>
+    /// Whether the import staged working-tree edits over the accepted head (`--force` parity).
+    dirty: bool
+    /// The checkout this preparation read, which an accept saves beside the seal it publishes.
+    checkout: Option<CheckoutIndex> = .None
+    /// Which catalog slot supplied `decls` for a `--read-only-store` read (`.Staged` is unchecked).
+    priv catalog_slot: CatalogSlot = .Accepted
+}
+
+priv const FROZEN_NO_CATALOG_MESSAGE: str = "neither an accepted nor a matching staged catalog is available for --read-only-store"
+
+fn qv2_capture_copy(delta: blood.ingest.IngestDelta) -> blood.ingest.IngestDelta {
+    let ops: Vec<blood.ingest.DeltaOp> = []
+    for op in delta.ops {
+        if op is .Upsert { unit } {
+            ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: unit.path.clone(), batch: unit.batch.clone(), text: unit.text.clone(), default_ns: unit.default_ns.clone() } })
+        }
+    }
+    blood.ingest.IngestDelta { ops, pkgs: delta.pkgs.clone() }
+}
+
+priv fn qv2_path_is_std(raw: str) -> bool {
+    let norm = cli_path_key(raw)
+    norm == "std" || blood.resolve.is_std_path(norm)
+}
+
+priv fn qv2_name_is_std(raw: str) -> bool {
+    if raw == "" || raw.contains(":") || raw.starts_with("#") { return false }
+    let norm = normalize_raw_ident_path(raw)
+    if norm.len() < 3 { return false }
+    if !(norm.byte(0) == 's' && norm.byte(1) == 't' && norm.byte(2) == 'd') { return false }
+    norm.len() == 3 || norm.byte(3) == '.'
+}
+
+/// Whether one definition-name pattern asks only for `std` names: `std`, `std.*`, and the
+/// patterns `q_patterns_name_std` admits that are not path-like (containing `:`, `/`, or
+/// `\`), sharing the map visibility filter's exact spelling rules.
+priv fn qv2_pattern_is_std(p: str) -> bool {
+    if p.len == 0 || p.contains(":") || p.contains("/") || p.contains("\\") { return false }
+    q_patterns_name_std([p.clone()])
+}
+
+/// Whether the explicit targets of a definition query ask only for `std`: no file filter, every
+/// path is a clean `std` path, and every pattern is a `std` name pattern (a bare `*` is allowed
+/// beside explicit paths).
+priv fn qv2_query_targets_are_std(files: Vec<str>, paths: Vec<str>, patterns: Vec<str>) -> bool {
+    if files.len() != 0 { return false }
+    if paths.len() != 0 {
+        for p in paths {
+            if !qv2_path_is_std(p) { return false }
+        }
+        for p in patterns {
+            if p == "*" { continue }
+            if !qv2_pattern_is_std(p) { return false }
+        }
+        return true
+    }
+    if patterns.len() == 0 { return false }
+    for p in patterns {
+        if !qv2_pattern_is_std(p) { return false }
+    }
+    true
+}
+
+/// Whether one CLI word is a `map` graph flag that `QueryCmd.Defs` drops during parsing.
+priv fn qv2_graph_flag_word(tok: str) -> bool {
+    tok == "--deps" || tok == "--hotspots" || tok == "--smells" || tok == "--outline"
+}
+
+/// Whether `argv` carries a `map` graph flag as a real flag, skipping value operands of
+/// value-taking flags and stopping at `--`. `QueryCmd.Defs` drops these flags while parsing, so
+/// the parsed command alone cannot answer this.
+priv fn qv2_argv_has_graph_flag(argv: Vec<str>) -> bool {
+    let verb = ""
+    let verb_seen = false
+    let flags: Vec<FlagSpec> = []
+    let skip_value = false
+    for tok in argv {
+        if skip_value {
+            skip_value = false
+            continue
+        }
+        if tok == "--" { return false }
+        if qv2_graph_flag_word(tok) { return true }
+        if !verb_seen {
+            if tok.starts_with("-") && tok != "-" {
+                if is_global_value_flag(tok) { skip_value = true }
+                continue
+            }
+            verb = tok.clone()
+            verb_seen = true
+            if verb_spec(verb) is Option.Some(spec) { flags = verb_flags(spec) }
+            continue
+        }
+        if is_global_value_flag(tok) || lookup_flag(flags, tok) is .Some(FlagKind.Value) { skip_value = true }
+    }
+    false
+}
+
+/// Whether `cmd` asks only about `std` definitions and never needs the user's checkout:
+/// `show` (except callers), definition listings, and signature/doc-only `map` reads.
+priv fn qv2_cmd_is_std_only_read(cmd: Command, argv: Vec<str>) -> bool {
+    if qv2_argv_has_graph_flag(argv) { return false }
+    match cmd {
+        Command.Show { names, mode, .. } => {
+            if mode is ShowMode.Callers { return false }
+            if names.len() == 0 { return false }
+            for n in names {
+                if !qv2_name_is_std(n) { return false }
+            }
+            true
+        }
+        Command.Query { cmd } => match cmd {
+            QueryCmd.Defs { patterns, paths, files, .. } => {
+                qv2_query_targets_are_std(files, paths, patterns)
+            }
+            QueryCmd.Map { req } => {
+                if !k2_map_sig_only(req) { return false }
+                qv2_query_targets_are_std(req.files, req.paths, req.patterns)
+            }
+        }
+        _ => false
+    }
+}
+
+/// Whether a fault path names a clean, checkout-relative file outside the `std` tree: no
+/// literal backslash, not empty or `./` or `/` or a drive root, no traversal or NUL, and not
+/// `std` or `std/...`.
+priv fn qv2_fault_path_outside_std(raw: str) -> bool {
+    if raw.contains("\\") { return false }
+    let norm = cli_path_key(raw)
+    if checkout_rel_fault(norm) is Option.Some { return false }
+    norm != "std" && !norm.starts_with("std/")
+}
+
+/// Whether every fault names a non-std file inside the user's checkout. A fault on `std/`,
+/// with no clean path, or owned by another `std` unit fails closed so a broken standard library
+/// is never hid behind the fallback.
+priv fn qv2_faults_outside_std(faults: Vec<blood.ingest.LocatedFault>) -> bool {
+    if faults.len() == 0 { return false }
+    for f in faults {
+        if !qv2_fault_path_outside_std(f.path) { return false }
+        if f.duplicate_owner() is Option.Some(first) {
+            if !qv2_fault_path_outside_std(first) { return false }
+        }
+    }
+    true
+}
+
+/// Whether any fault belongs to a file whose batch is named `std`. A batch name is independent
+/// of the file's path, so only the manifest's own file list can identify those units.
+priv fn qv2_faults_touch_std_batch(faults: Vec<blood.ingest.LocatedFault>, files: Vec<blood.drive_core.ManifestFile>) -> bool {
+    let std_paths: Vec<str> = []
+    for f in files {
+        if f.batch == "std" { std_paths.push(cli_path_key(f.path)) }
+    }
+    if std_paths.len() == 0 { return false }
+    for fault in faults {
+        let p = cli_path_key(fault.path)
+        for sp in std_paths { if p == sp { return true } }
+        if fault.duplicate_owner() is Option.Some(first) {
+            let owner = cli_path_key(first)
+            for sp in std_paths { if owner == sp { return true } }
+        }
+    }
+    false
+}
+
+priv fn qv2_fault_allows_std_fallback(fault: ImportFault, files: Vec<blood.drive_core.ManifestFile>) -> bool {
+    if fault is .Rejected(faults) {
+        return qv2_faults_outside_std(faults) && !qv2_faults_touch_std_batch(faults, files)
+    }
+    false
+}
+
+/// The id of the checkout's vouched standard-library package: named `std`, rooted at `std`,
+/// and trusted `Std` by the root workspace. A standalone package called `std` or an unvouched
+/// member claiming `trust: .Std` gets `None`.
+priv fn qv2_std_pkg_id(program: blood.drive_core.PkgProgram) -> Option<blood.PackageId> {
+    for pkg in program.pkgs {
+        if pkg.root != "std" || !(pkg.trust is blood.PackageTrust.Std) { continue }
+        match program.names.get_view(pkg.id) {
+            Option.Some(name) => if name == "std" { return Option<blood.PackageId>.Some { value: pkg.id } }
+            Option.None => ()
+        }
+    }
+    Option<blood.PackageId>.None
+}
+
+priv fn qv2_path_is_std_pkg(program: blood.drive_core.PkgProgram, path: str) -> bool {
+    if !qv2_path_is_std(path) { return false }
+    let .Some(std_id) = qv2_std_pkg_id(program) else { return false }
+    let slot = blood.ingest.dir_pkg_slot(program.pkgs, path)
+    if slot == 0 { return false }
+    program.pkgs[slot - 1].id == std_id
+}
+
+/// Whether the three bytes of `s` at `at` are ASCII case-insensitively `std`.
+priv fn qv2_std_at_ascii_ci(s: str, at: u64) -> bool {
+    at + 3u64 <= s.len() &&
+        std.text.ascii_lower(s.byte(at)) == 's' &&
+        std.text.ascii_lower(s.byte(at + 1u64)) == 't' &&
+        std.text.ascii_lower(s.byte(at + 2u64)) == 'd'
+}
+
+/// Whether one identifier spelling is ASCII case-insensitively `std` (a leading raw `r#` is
+/// stripped). Compare bytes only: no slicing on arbitrary UTF-8.
+priv fn qv2_ident_is_std_ci(raw: str) -> bool {
+    let start = if raw.len >= 2u64 && raw.byte(0u64) == 'r' && raw.byte(1u64) == '#' { 2u64 } else { 0u64 }
+    raw.len - start == 3u64 && start + 3u64 <= raw.len && qv2_std_at_ascii_ci(raw, start)
+}
+
+/// Whether any `.`-separated segment of a written path is ASCII case-insensitively `std`
+/// (stripping a leading `r#` from each segment). Byte-wise, so multibyte UTF-8 never traps.
+priv fn qv2_path_has_std_seg_ci(path: str) -> bool {
+    let n = path.len
+    if n < 3u64 { return false }
+    let i: u64 = 0
+    while i < n {
+        let start = if i + 2u64 <= n && path.byte(i) == 'r' && path.byte(i + 1u64) == '#' { i + 2u64 } else { i }
+        let end = loop (j: u64 = start) {
+            if j >= n || path.byte(j) == '.' { break j }
+            continue(j + 1u64)
+        }
+        if end - start == 3u64 && qv2_std_at_ascii_ci(path, start) { return true }
+        if end >= n { break }
+        i = end + 1u64
+    }
+    false
+}
+
+/// One scanned dotted path: how many segments Blood's own word rules accepted, whether any
+/// segment is ASCII case-insensitively `std`, whether a trailing `.` had no valid member, and
+/// whether the decoded namespace name exceeds `blood.MAX_NAMESPACE_BYTES` the way
+/// `parse_namespace_line` rejects it.
+priv struct LexPath {
+    next: u64
+    segs: u64
+    has_std: bool
+    trailing_dot: bool
+    over_ns_cap: bool
+}
+
+/// Walk a dotted identifier path starting at token `start` with the parser's own
+/// `blood.word_name_kind` rules: the first segment is a `Name`, each segment after `.` is a
+/// `Member`, and `Plain` or `Escaped` spellings count. `allow_member_num` admits a
+/// numeric tuple-index member the way item paths do; namespace lines reject one.
+priv fn qv2_lex_path_scan(tokens: Vec<blood.LexToken>, start: u64, allow_member_num: bool) -> LexPath {
+    let i = start
+    let segs = 0u64
+    let has_std = false
+    let trailing_dot = false
+    let over_ns_cap = false
+    let bytes = 0u64
+    loop {
+        if i >= tokens.len() { break }
+        let tok = tokens[i]
+        let position = if segs == 0u64 { blood.WordPosition.Name } else { blood.WordPosition.Member }
+        let next_kind = if i + 1u64 < tokens.len() { tokens[i + 1u64].kind } else { blood.Tok.End }
+        let is_member_number = !allow_member_num && segs > 0u64 && (tok.kind is blood.Tok.Number)
+        let word = if is_member_number { blood.WordName.WrongPosition } else { blood.word_name_kind(tok, position, next_kind) }
+        let ok = word is blood.WordName.Plain || word is blood.WordName.Escaped
+        if !ok {
+            if segs > 0u64 { trailing_dot = true }
+            break
+        }
+        // Mirror `word_token_text`: lexical words carry their bytes in `tok.text`, while fixed
+        // tokens (keywords, contextual words, type and expression heads) are zero-copy under
+        // `keep_punct = false` and spell themselves from their kind through the parser.
+        // `Escaped` names decode `r#...` by `parse_word_name`, so count the bare spelling.
+        let seg_len = if word is blood.WordName.Escaped {
+            if tok.text.len() >= 2u64 { tok.text.len() - 2u64 } else { tok.text.len() }
+        } else if tok.kind is blood.Tok.Word || tok.kind is blood.Tok.Number {
+            tok.text.len()
+        } else {
+            blood.tok_kind_text(tok.kind).len()
+        }
+        if segs == 0u64 {
+            if seg_len > blood.MAX_NAMESPACE_BYTES { over_ns_cap = true } else { bytes = seg_len }
+        } else {
+            if over_ns_cap || seg_len >= blood.MAX_NAMESPACE_BYTES - bytes {
+                over_ns_cap = true
+            } else {
+                bytes = bytes + 1u64 + seg_len
+            }
+        }
+        segs += 1u64
+        if tok.kind is blood.Tok.Word && qv2_ident_is_std_ci(tok.text) { has_std = true }
+        i += 1u64
+        if i < tokens.len() && (tokens[i].kind is blood.Tok.Punct { p: blood.Punct.Dot }) {
+            i += 1u64
+            if i >= tokens.len() { trailing_dot = true; break }
+            continue
+        }
+        break
+    }
+    LexPath { next: i, segs, has_std, trailing_dot, over_ns_cap }
+}
+
+/// Whether the token at `next` ends a namespace declaration the way `parse_namespace_line`
+/// accepts: `;`, end of input, or a token that starts a new line.
+priv fn qv2_ns_terminated(tokens: Vec<blood.LexToken>, next: u64) -> bool {
+    if next >= tokens.len() { return false }
+    let t = tokens[next]
+    if t.newline { return true }
+    t.kind is blood.Tok.Punct { p: blood.Punct.Semi } || t.kind is blood.Tok.End
+}
+
+/// Whether a token kind starts a top-level named declaration: `fn`, `struct`, `enum`,
+/// `const`, `trait`, `service`, `layer`, `bundle`, or `type`.
+priv fn qv2_item_head_keyword(kind: blood.Tok) -> bool {
+    match kind {
+        blood.Tok.Keyword { k: blood.Keyword.Fn } | blood.Tok.Keyword { k: blood.Keyword.Struct } |
+        blood.Tok.Keyword { k: blood.Keyword.Enum } | blood.Tok.Keyword { k: blood.Keyword.Const } => true,
+        blood.Tok.Context { k: blood.ContextWord.Trait } | blood.Tok.Context { k: blood.ContextWord.Service } |
+        blood.Tok.Context { k: blood.ContextWord.Layer } | blood.Tok.Context { k: blood.ContextWord.Bundle } |
+        blood.Tok.Context { k: blood.ContextWord.Type } => true,
+        _ => false
+    }
+}
+
+/// Whether an excluded source unit declares anything in the `std` namespace: an explicit leading
+/// or mid-file `namespace`, a dotted or bare top-level item named `std`, a raw `r#std`, or a
+/// `std` batch/src path. Uses Blood's real parser and lexer; a unit that cannot be read cleanly
+/// fails closed when it inherits the implicit `std` namespace.
+priv fn qv2_unit_declares_std(unit: blood.ingest.SourceUnit, mut scratch: blood.ParseScratch) -> bool {
+    let implicit_std = qv2_path_has_std_seg_ci(blood.resolve.unit_default_ns(unit.path, unit.batch, unit.default_ns))
+    if !implicit_std && (try std.text.find_fold_from(unit.text, "std", 0u64)) is .Err(_) { return false }
+    let parsed: Option<blood.Surface> = try {
+        .Some(blood.resolve.parse_for_unit_with_scratch(unit.path, unit.batch, unit.text, mut scratch, unit.default_ns)?)
+    } catch {
+        blood.Rejected { .. } => .None
+    }
+    if parsed is Option.Some(tree) {
+        let hit = qv2_path_has_std_seg_ci(tree.ns)
+        if !hit {
+            for sc in tree.scopes {
+                if qv2_path_has_std_seg_ci(sc.ns) { hit = true }
+            }
+        }
+        if !hit {
+            for it in tree.items {
+                let lex = if it.ns != "" { it.ns } else { tree.ns }
+                let (bns, leaf) = blood.declared_binding(it, lex, it.name)
+                if qv2_path_has_std_seg_ci(bns) || qv2_path_has_std_seg_ci(leaf) { hit = true }
+            }
+        }
+        blood.parse_scratch_recycle(mut scratch, move tree)
+        return hit
+    }
+    // The parser refused (for example the broken file itself). Reuse the scratch token and doc
+    // buffers to lex the same bytes; a failed lexer keeps the prefix tokens already seen.
+    let complete: bool = try {
+        scratch.tokens.clear()
+        scratch.surface.docs.clear()
+        blood.lex_for_parse_docs_into(unit.text, false, mut scratch.surface.docs, mut scratch.tokens)?
+        true
+    } catch {
+        blood.Rejected { .. } => false
+    }
+    if !complete {
+        let consumed_hi: u64 = 0u64
+        for t in scratch.tokens {
+            if t.span.hi.to_u64() > consumed_hi { consumed_hi = t.span.hi.to_u64() }
+        }
+        for d in scratch.surface.docs {
+            if d.span.hi.to_u64() > consumed_hi { consumed_hi = d.span.hi.to_u64() }
+        }
+        let from = if consumed_hi > unit.text.len { unit.text.len } else { consumed_hi }
+        if (try std.text.find_fold_from(unit.text, "std", from)) is .Ok(_) { return true }
+    }
+    let tokens = scratch.tokens
+    let depth: i64 = 0
+    let seen_first = false
+    let leading_ns = false
+    let prev_is_dot = false
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if tok.kind is blood.Tok.Doc || tok.kind is blood.Tok.End {
+            i += 1u64
+            continue
+        }
+        if !seen_first {
+            seen_first = true
+            let first_is_ns = match tok.kind { blood.Tok.Keyword { k: blood.Keyword.Namespace } => true, _ => false }
+            if first_is_ns && !prev_is_dot {
+                let scan = qv2_lex_path_scan(tokens, i + 1u64, false)
+                if scan.segs > 0u64 && !scan.trailing_dot && !scan.has_std && !scan.over_ns_cap && qv2_ns_terminated(tokens, scan.next) {
+                    leading_ns = true
+                }
+            }
+        }
+        if !prev_is_dot {
+            let is_ns = match tok.kind { blood.Tok.Keyword { k: blood.Keyword.Namespace } => true, _ => false }
+            if is_ns {
+                let scan = qv2_lex_path_scan(tokens, i + 1u64, false)
+                if scan.has_std { return true }
+            } else if qv2_item_head_keyword(tok.kind) {
+                let scan = qv2_lex_path_scan(tokens, i + 1u64, true)
+                if scan.has_std && (depth == 0i64 || scan.segs >= 2u64) { return true }
+            }
+        }
+        prev_is_dot = match tok.kind { blood.Tok.Punct { p: blood.Punct.Dot } => true, _ => false }
+        match tok.kind {
+            blood.Tok.Punct { p: blood.Punct.LBrace } => { depth += 1i64 }
+            blood.Tok.Punct { p: blood.Punct.RBrace } => { if depth > 0i64 { depth -= 1i64 } }
+            _ => ()
+        }
+        i += 1u64
+    }
+    if implicit_std && !leading_ns { return true }
+    false
+}
+
+/// The std-only delta used when an unrelated checkout file cannot load: a mounted sysroot
+/// needs no local files, and an in-tree checkout keeps only its `std` package's captured files.
+/// Any excluded unit under `std/` or declaring a `std` namespace fails closed so healthy user
+/// declarations are never silently omitted.
+priv fn qv2_std_only_delta(lib: QueryStd, program: blood.drive_core.PkgProgram, capture: QueryCapture) -> Option<blood.ingest.IngestDelta> {
+    let scratch = blood.parse_scratch_new()
+    scratch.keep_doc_text = false
+    if lib.paths.len() != 0 {
+        for op in capture.delta.ops {
+            if op is .Upsert { unit } {
+                if qv2_path_is_std(unit.path) { return Option<blood.ingest.IngestDelta>.None }
+                if qv2_unit_declares_std(unit, mut scratch) { return Option<blood.ingest.IngestDelta>.None }
+            } else {
+                return Option<blood.ingest.IngestDelta>.None
+            }
+        }
+        return Option<blood.ingest.IngestDelta>.Some { value: blood.ingest.IngestDelta { ops: [], pkgs: program.pkgs.clone() } }
+    }
+    if qv2_std_pkg_id(program) is Option.None { return Option<blood.ingest.IngestDelta>.None }
+    let ops: Vec<blood.ingest.DeltaOp> = []
+    for op in capture.delta.ops {
+        if op is .Upsert { unit } {
+            if qv2_path_is_std_pkg(program, unit.path) {
+                ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: unit.path.clone(), batch: unit.batch.clone(), text: unit.text.clone(), default_ns: unit.default_ns.clone() } })
+            } else if qv2_path_is_std(unit.path) || qv2_unit_declares_std(unit, mut scratch) {
+                return Option<blood.ingest.IngestDelta>.None
+            }
+        } else {
+            return Option<blood.ingest.IngestDelta>.None
+        }
+    }
+    if ops.len() == 0 { return Option<blood.ingest.IngestDelta>.None }
+    Option<blood.ingest.IngestDelta>.Some { value: blood.ingest.IngestDelta { ops, pkgs: program.pkgs.clone() } }
+}
+
+priv fn qv2_std_only_digests(lib: QueryStd, program: blood.drive_core.PkgProgram, capture: QueryCapture) -> Vec<blood_core.ContentDigest> {
+    let out: Vec<blood_core.ContentDigest> = []
+    if lib.paths.len() != 0 { return out }
+    for i in 0..capture.delta.ops.len() {
+        if capture.delta.ops[i] is .Upsert { unit } {
+            if qv2_path_is_std_pkg(program, unit.path) && i < capture.digests.len() {
+                out.push(capture.digests[i])
+            }
+        }
+    }
+    out
+}
+
+priv fn qv2_delta_paths(delta: blood.ingest.IngestDelta) -> Vec<str> {
+    let out: Vec<str> = []
+    for op in delta.ops {
+        if op is .Upsert { unit } { out.push(unit.path.clone()) }
+    }
+    out
+}
+
+/// Whether a failed workspace discovery at `root` may fall back to the mounted `std` sysroot
+/// for a `std`-only read: requires a mounted library, an actual root manifest (`package.blood`
+/// or `workspace.blood`, so an empty directory does not gain a `.blood` store), and no local
+/// `std` directory that could own or shadow `std`.
+priv fn root_allows_std_discover_fallback(mut disk: blood.drive_core.Disk, root: str, lib: QueryStd) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if lib.paths.len() == 0 { return false }
+    let has_local_std = match (try std.sys.Fs.exists(std.path.join_in(std.path.host_flavor(), root, "std"))) {
+        .Ok(found) => found
+        .Err(_) => true
+    }
+    if has_local_std { return false }
+    blood.drive_core.pkg_root_has_manifest(mut disk, root)
+}
+
+/// The checkout half shared by `show` and `map`: discover, capture, import, prepare and
+/// choose the close target, without a check, a seal hit or a publication. The owner cursor moves to
+/// the prepared candidate; `pin` refuses every later read once that cursor or its backing moves.
+pub fn qv2_prepare(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity) -> Result<Qv2Prepared, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if inv.read_only_store { lib.frozen = true }
+    let fmt = inv.format
+    let disk = blood.drive_core.system_disk()
+    let cmd = match qv2_normalize_cmd(mut disk, root, inv.cmd) {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: cli_usage_refusal(error, fmt) }
+    }
+    let db = inv.db.clone()
+    let branch = inv.branch.clone()
+    let rule = blood.ingest.CommitRule.WhenClean
+    let request = qv2_request(db, cmd, identity)
+    request.copy_answers = false
+    let std_cache = lib.pack_path(request.mode)
+    let stats = StatCacheV3 {}
+    let store_dir = k2_store_dir(db)
+    let reading = cmd is .Show { .. } || cmd is .Query { .. }
+    let policy = if inv.read_only_store { blood.drive.admit.AdmitPolicy.frozen() }
+        else { blood.drive.admit.AdmitPolicy.ephemeral(blood.drive.admit.OracleMode.from_cache(request.mode)) }
+    // `--frozen` never creates a store and never stages working-tree bytes: it reads the accepted
+    // K2 head, or refuses before walking the checkout when nothing has accepted one yet.
+    if policy.is_frozen() {
+        let has_head = match move admit_has_head(store_dir) {
+            .Ok(value) => value
+            .Err(err) => return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: qv2_b2b_open_err(err, fmt) }
+        }
+        if !has_head {
+            return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: qv2_b2b_open_err(.MissingHead, fmt) }
+        }
+    }
+    let std_only = reading && !inv.read_only_store && qv2_cmd_is_std_only_read(cmd, inv.argv)
+    let found: Result<blood.drive_core.PkgProgram, str> = query_v2_discover_for(mut disk, root, qv2_wants_tests(cmd, inv.read_only_store), qv2_discover_image(identity, policy.is_frozen() || lib.frozen, request.mode))
+    let discover_error: Option<str> = .None
+    let program = match found {
+        .Ok(value) => value
+        .Err(error) => {
+            if std_only && root_allows_std_discover_fallback(mut disk, root, lib) {
+                discover_error = .Some(error)
+                blood.drive_core.PkgProgram { root: .None, files: [], pkgs: [] }
+            } else {
+                return .Err(qv2_host_refused(HostRefusal { text: error, reason: .Workspace }, fmt, 1u8))
+            }
+        }
+    }
+    if lib.mount(mut program) is .Some(reason) { return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: qv2_host_refused(HostRefusal { text: reason, reason: .Workspace }, fmt, 1u8) } }
+    if lib.paths.len() != 0 { request.upstream = .Some(lib.key) }
+    let frozen_read = inv.read_only_store && reading
+    let capture = if frozen_read || discover_error is .Some { QueryCapture { delta: blood.ingest.IngestDelta { ops: [], pkgs: program.pkgs.clone() }, faults: [], digests: [], omitted: Set.new() } }
+        else { query_v2_capture(mut disk, root, program, mut stats, false) }
+    let stale = admit_stale_policy(mut disk, db, branch, root, request.upstream)
+    let opened = admit_open_store(
+        mut disk, policy, .Some(db), store_dir, blood.query.K2_WRITER, branch,
+        .CreateIfMissing, inv.verb, query_std_backing(lib), stale,
+    )
+    let owner = match opened {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: qv2_b2b_open_err(error, fmt) }
+    }
+    request.scope = qv2_scope(cmd, program, lib.packages, request.upstream)
+    qv2_pkg_parameters(program.names, capture.delta.pkgs, lib.packages, mut request)
+    if frozen_read {
+        let .Some((catalog, catalog_slot)) = accepted_or_staged_catalog(request.cache_dir, blood.query.CacheStamp.of(owner), request) else {
+            return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: qv2_host_refused(HostRefusal { text: FROZEN_NO_CATALOG_MESSAGE }, fmt, 1u8) }
+        }
+        let pin0: Option<blood.query.PinnedCheckout> = try {
+            Option<blood.query.PinnedCheckout>.Some { value: blood.query.PinnedCheckout.open(owner)? }
+        } catch {
+            fault => return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: k2_render_query_fault(fault, fmt) }
+        }
+        let .Some(pinned) = pin0 else { return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: k2_render_query_message("checkout", "the checkout could not be pinned", fmt) } }
+        return Result<Qv2Prepared, blood.diag.Rendered>.Ok {
+            value: Qv2Prepared { pin: pinned, request, lib: lib.clone(), decls: catalog.declarations, sites: ImportSites {}, root: root.clone(), branch, captured_paths: [], captured_digests: [], dirty: false, catalog_slot }
+        }
+    }
+    let capture_fallback = false
+    let import_delta = blood.ingest.IngestDelta { ops: [], pkgs: [] }
+    let import_test_paths = Set.new<str>()
+    if capture.faults.len() != 0 {
+        if std_only && qv2_faults_outside_std(capture.faults) && !qv2_faults_touch_std_batch(capture.faults, program.files) {
+            match qv2_std_only_delta(lib, program, capture) {
+                Option.Some(value) => {
+                    import_test_paths = qv2_filter_test_paths(capture.test_paths, value.ops.view_of())
+                    import_delta = value
+                    capture_fallback = true
+                }
+                Option.None => ()
+            }
+        }
+        if !capture_fallback {
+            return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: qv2_refusal(.Rejected(capture.faults.clone()), owner.owner(), capture, request, fmt, inv.errors) }
+        }
+    } else {
+        import_delta = qv2_capture_copy(capture.delta)
+        import_test_paths = capture.test_paths.clone()
+    }
+    let captured_paths: Vec<str> = if capture_fallback { qv2_delta_paths(import_delta) } else { qv2_delta_paths(capture.delta) }
+    let captured_digests: Vec<blood_core.ContentDigest> = if capture_fallback { qv2_std_only_digests(lib, program, capture) } else { capture.digests.clone() }
+    let workers = ingest_workers()
+    request.workers = workers
+    // The checkout digest names the exact layout and file bytes this run read; comparing it with
+    // the accepted seal's is what tells an apply it would rewrite an uncommitted edit.
+    let checkout: Option<CheckoutIndex> = .None
+    let dirty = false
+    if !capture_fallback && discover_error is .None {
+        checkout = checkout_index(lib.key, capture.delta, capture.digests, program.files.view_of(), program.names, request, cmd.clone(), root)
+        if checkout is Option.Some(ix) { request.checkout = .Some(checkout_digest(ix)) }
+        // Decided before anything stages these bytes into the store.
+        dirty = checkout_delta_has_default_ns(capture.delta) || qv2_checkout_dirty(request, capture.digests.clone())
+    }
+    let sites = ImportSites {}
+    let decls: Vec<V2Decl> = []
+    let patch: Option<Vec<blood_core.EditOp>> = .None
+    if patch is .None { patch = lib.overlay(mut disk, root, std_cache, cmd, mut owner, import_delta, workers, program.names, mut decls, mut sites, import_test_paths) }
+    let imported = if patch is .Some(edits) { edits } else {
+        let loaded = try { lib.load(mut disk, std_cache)?; true } catch {
+            blood.drive_core.IoFailed { path, code } => {
+                if discover_error is .Some(why) {
+                    return .Err(qv2_host_refused(HostRefusal { text: why, reason: .Workspace }, fmt, 1u8))
+                }
+                if capture_fallback {
+                    return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: qv2_refusal(.Rejected(capture.faults.clone()), owner.owner(), capture, request, fmt, inv.errors) }
+                }
+                return .Err(k2_render_query_message("io", blood.drive_core.io_code_text(path, code), fmt))
+            }
+            blood.drive_core.BackingRefused { dir, .. } => {
+                if discover_error is .Some(why) {
+                    return .Err(qv2_host_refused(HostRefusal { text: why, reason: .Workspace }, fmt, 1u8))
+                }
+                if capture_fallback {
+                    return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: qv2_refusal(.Rejected(capture.faults.clone()), owner.owner(), capture, request, fmt, inv.errors) }
+                }
+                return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: k2_render_query_message("std_store_refused", "the std store at $dir was refused", fmt) }
+            }
+        }
+        let _ = loaded
+        let first: Result<Vec<blood_core.EditOp>, ImportFault> = try {
+            Result<Vec<blood_core.EditOp>, ImportFault>.Ok { value: import_query_edits(mut owner, lib, import_delta, rule, [], workers, program.names, mut decls, mut sites, import_test_paths)? }
+        } catch { fault => Result<Vec<blood_core.EditOp>, ImportFault>.Err { error: fault } }
+        match first {
+            Result.Ok { value: edits } => edits,
+            Result.Err { error: fault } => {
+                if !capture_fallback && discover_error is .None && std_only && qv2_fault_allows_std_fallback(fault, program.files) {
+                    match qv2_std_only_delta(lib, program, capture) {
+                        Option.Some(delta) => {
+                            decls = []
+                            sites = ImportSites {}
+                            request.checkout = .None
+                            dirty = false
+                            checkout = .None
+                            captured_paths = qv2_delta_paths(delta)
+                            captured_digests = qv2_std_only_digests(lib, program, capture)
+                            let std_test_paths = qv2_filter_test_paths(capture.test_paths, delta.ops.view_of())
+                            let second: Result<Vec<blood_core.EditOp>, ImportFault> = try {
+                                Result<Vec<blood_core.EditOp>, ImportFault>.Ok { value: import_query_edits(mut owner, lib, delta, rule, [], workers, program.names, mut decls, mut sites, std_test_paths)? }
+                            } catch { fault2 => Result<Vec<blood_core.EditOp>, ImportFault>.Err { error: fault2 } }
+                            match second {
+                                Result.Ok { value: edits2 } => edits2,
+                                Result.Err { error: fault2 } => {
+                                    let _ = fault2
+                                    let refused = QueryCapture { delta: qv2_capture_copy(capture.delta), faults: [], digests: capture.digests.clone(), omitted: Set.new() }
+                                    return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: qv2_refusal(enrich_migration_hints(disk, move fault), owner.owner(), refused, request, fmt, inv.errors) }
+                                }
+                            }
+                        }
+                        Option.None => {
+                            let refused = QueryCapture { delta: qv2_capture_copy(capture.delta), faults: [], digests: capture.digests.clone(), omitted: Set.new() }
+                            return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: qv2_refusal(enrich_migration_hints(disk, move fault), owner.owner(), refused, request, fmt, inv.errors) }
+                        }
+                    }
+                } else if discover_error is .Some(why) {
+                    return .Err(qv2_host_refused(HostRefusal { text: why, reason: .Workspace }, fmt, 1u8))
+                } else if capture_fallback {
+                    return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: qv2_refusal(.Rejected(capture.faults.clone()), owner.owner(), capture, request, fmt, inv.errors) }
+                } else {
+                    let refused = QueryCapture { delta: qv2_capture_copy(capture.delta), faults: [], digests: capture.digests.clone(), omitted: Set.new() }
+                    return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: qv2_refusal(enrich_migration_hints(disk, move fault), owner.owner(), refused, request, fmt, inv.errors) }
+                }
+            }
+        }
+    }
+    let records = imported.len() + sites.library.records()
+    // A read admits `--frozen` as a preview: preparation never publishes, and the write gate below
+    // already refuses a commit. Only a publishing verb refuses a differing checkout here.
+    if policy.is_frozen() && records != 0 && !reading {
+        return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: qv2_host_refused(HostRefusal { text: FROZEN_DRIFT_MESSAGE }, fmt, 1u8) }
+    }
+    let prefix = move sites.library.prefix
+    sites.library.prefix = .None
+    let _ = try { blood.query.ingest_mounted(mut owner, move imported, move prefix)? } catch {
+        fault => return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: k2_render_query_fault(fault, fmt) }
+    }
+    let key = blood.query.close_target_key()
+    let raw = match request.parameters.get_cloned(key) {
+        Option.Some { value } => value
+        Option.None => return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: qv2_host_refused(HostRefusal { text: "missing target" }, fmt, 2u8) }
+    }
+    let target = blood_core.unpacked<blood.query.CloseTarget>(raw) ?? return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: qv2_host_refused(HostRefusal { text: "invalid target" }, fmt, 2u8) }
+    let closed = qv2_close_target_runtime(mut owner, decls, sites, target)
+    request.parameters.insert(key, blood_core.packed(closed))
+    lib.attach_proof_dir(std_cache, mut request)
+    let pin0 = try {
+        Option<blood.query.PinnedCheckout>.Some { value: blood.query.PinnedCheckout.open(owner)? }
+    } catch {
+        fault => return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: k2_render_query_fault(fault, fmt) }
+    }
+    let .Some(pin) = pin0 else { return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: k2_render_query_message("checkout", "the checkout could not be pinned", fmt) } }
+    Result<Qv2Prepared, blood.diag.Rendered>.Ok {
+        value: Qv2Prepared {
+            pin, request, lib: lib.clone(), decls, sites, root: root.clone(), branch, captured_paths, captured_digests, dirty, checkout
+        }
+    }
+}
+
+/// Accept the working tree as a new K2 head after an apply wrote files: prepare the project again,
+/// publish the candidate when it checks clean, and save the accepted-catalog marker `--frozen`
+/// reads at the stamp the store now reports. `Ok(None)` means the candidate did not check and the
+/// head stayed where it was.
+pub fn qv2_accept(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity) -> Result<Option<blood.query.CacheStamp>, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let fmt = inv.format
+    let db = inv.db.clone()
+    let store_dir = k2_store_dir(db)
+    let prep = match qv2_prepare(inv, root, mut lib, identity) {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<Option<blood.query.CacheStamp>, blood.diag.Rendered>.Err { error }
+    }
+    // The path map an accepted head carries: built here because a read preparation never binds one.
+    let Qv2Prepared { pin, request, decls, sites, captured_paths, captured_digests, checkout, .. } = move prep
+    let cache_dir = request.cache_dir.clone()
+    let source_files = Map.with_capacity<str, blood_core.ContentDigest>(captured_paths.len())
+    for i in 0..captured_paths.len() {
+        if i < captured_digests.len() { source_files.insert(captured_paths[i].clone(), captured_digests[i]) }
+    }
+    let all_changed = Set.new<str>()
+    for path in captured_paths { let _ = all_changed.insert(path.clone()) }
+    let raw_target = request.parameters.get_cloned(blood.query.close_target_key())
+    let target0: Option<blood.query.CloseTarget> = try {
+        match raw_target {
+            Option.Some(raw) => Option<blood.query.CloseTarget>.Some { value: blood_core.unpacked<blood.query.CloseTarget>(raw)? }
+            Option.None => Option<blood.query.CloseTarget>.None
+        }
+    } catch { std.Malformed { .. } => Option<blood.query.CloseTarget>.None }
+    let table: Option<CatalogImage> = match move target0 {
+        .Some(target) => {
+            let packed = CheckoutCatalog { declarations: move decls, runtime: move target.runtime }
+            let img = pack_catalog_with(sites.library, move packed)
+            img.pkg_params = catalog_pkg_params(request.parameters)
+            .Some(move img)
+        }
+        .None => .None
+    }
+    let selection = request.index is .Selection
+    if table is Option.Some(image) { request.catalog = Option.Some(image.key) }
+    let policy = if inv.read_only_store {
+        blood.drive.admit.AdmitPolicy.frozen()
+    } else {
+        let oracle = blood.drive.admit.OracleMode.from_cache(request.mode)
+        blood.drive.admit.AdmitPolicy.certify_policy(oracle)
+    }
+    let pending = PendingCatalog {}
+    let pending_lock: Option<std.os.Fd> = .None
+    let pending_cap: Option<blood.drive.admit.CertifyCap> =
+        if !selection { policy.certify_cap() } else { .None }
+    let pending_domains = request.domains
+    let pending_ban = request.ban
+    let verdict: Result<Option<blood.query.CacheStamp>, blood.query.QueryFault> = try {
+        if inv.read_only_store {
+            // `--frozen` evaluates read-only via `QuerySession.inspect` so neither the store head
+            // nor a pre-existing `k2-cache` directory is written (even when no seal exists yet).
+            let out: Option<blood.query.CacheStamp> = if !pin.verify() {
+                Option<blood.query.CacheStamp>.None
+            } else {
+                let ro_owner = match qv2_open(store_dir, query_std_backing(lib)) {
+                    Result.Ok { value } => value
+                    Result.Err { .. } => fail blood.query.QueryFault.Unavailable
+                }
+                if blood.query.CacheStamp.of(ro_owner) != pin.stamp() {
+                    Option<blood.query.CacheStamp>.None
+                } else {
+                    if admit_require_backing_ready(ro_owner) is .Err(_) {
+                        fail blood.query.QueryFault.Unavailable
+                    }
+                    let cs = blood.query.QuerySession.inspect(move ro_owner, request)?
+                    let evaluated = if cs.is_clean() {
+                        Option<blood.query.CacheStamp>.Some(cs.result.evaluated)
+                    } else {
+                        Option<blood.query.CacheStamp>.None
+                    }
+                    cs.close()
+                    evaluated
+                }
+            }
+            Result<Option<blood.query.CacheStamp>, blood.query.QueryFault>.Ok { value: out }
+        } else {
+            let accepted = pin.accept(request) { step =>
+                if pending_cap is .Some(ccap) {
+                    admit_pending_commit_step(
+                        step, ccap, db, cache_dir, pending_domains, pending_ban,
+                        table, .Off, mut pending, mut pending_lock,
+                    )
+                } else { .None }
+            }?
+            .Ok(accepted)
+        }
+    } catch { fault => Result<Option<blood.query.CacheStamp>, blood.query.QueryFault>.Err { error: fault } }
+    match verdict {
+        Result.Ok { value: Option.Some(published) } => {
+            admit_close_staged_lock(move pending_lock)
+            // Confirm the durable head still matches the stamp `pin.accept` evaluated before
+            // clearing a staged marker or saving checkout cache files; a newer head supersedes it.
+            let owner = match qv2_open(store_dir, query_std_backing(lib)) {
+                Result.Ok { value } => value
+                .Err(err) => {
+                    let why = admit_open_error_text(err, store_dir)
+                    let msg = "the accepted head cannot be re-read: $why"
+                    return .Err(qv2_host_refused(HostRefusal { text: msg }, fmt, 1))
+                }
+            }
+            let stamp = blood.query.CacheStamp.of(owner)
+            if stamp != published {
+                if pending_cap is .Some(ccap) {
+                    admit_drop_uncommitted_catalog(ccap, db, cache_dir, pending.pin, .None)
+                }
+                return Result<Option<blood.query.CacheStamp>, blood.diag.Rendered>.Err { error: qv2_host_refused(HostRefusal { text: qv2_query_fault_text(.Source(.Superseded)) }, fmt, 1u8) }
+            }
+            let cert = policy.certify(blood.drive.admit.CertCriteria { clean: true, workspace_roots: !selection, fence_matches: stamp == published })
+            let prof = blood.drive_core.RunProfile.off()
+            if policy.write_cap() is .Some(wcap) {
+                let text_save: Option<AdmitTextSave> = match table {
+                    .Some(image) => .Some(AdmitTextSave { catalog_key: image.key, files: move source_files, changed: move all_changed })
+                    .None => .None
+                }
+                let _ = admit_save_accepted_cache(
+                    wcap, cert, db.clone(), cache_dir, stamp, move table, checkout,
+                    qv2_source_request(inv.cmd, root), selection, sites, lib, move text_save, mut prof,
+                )
+            } else if cert is .Some(proof) {
+                let _ = admit_promote_accepted(proof, db.clone(), cache_dir, stamp, move table, mut prof)
+            }
+            Result<Option<blood.query.CacheStamp>, blood.diag.Rendered>.Ok { value: Option.Some(stamp) }
+        }
+        .Ok(.None) => {
+            admit_close_staged_lock(move pending_lock)
+            .Ok(.None)
+        }
+        .Err(fault) => {
+            if pending_cap is .Some(ccap) {
+                admit_drop_uncommitted_catalog(
+                    ccap, db, cache_dir, pending.pin, move pending_lock,
+                )
+            } else {
+                admit_close_staged_lock(move pending_lock)
+            }
+            .Err(qv2_host_refused(HostRefusal { text: qv2_query_fault_text(fault) }, fmt, 1))
+        }
+    }
+}
+
+pub fn dispatch_query_v2(inv: CliInvocation, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, mut tel: blood.diag.CallTelemetry) -> blood.diag.Rendered needs { std.os.Libc } {
+    match inv.cmd {
+        Command.Lint { .. } => return dispatch_lint_v2(inv, identity, mut prof)
+        Command.Bench { .. } => return dispatch_bench_v2(inv, identity, mut prof)
+        Command.Profile { .. } => return dispatch_profile_v2(inv, identity, mut prof)
+        _ => ()
+    }
+    let disk = blood.drive_core.system_disk()
+    try {
+        let (run_inv, lib, root) = match qv2_prepare_dispatch(mut disk, inv, identity.image, mut prof)? {
+            Result.Ok { value } => value
+            Result.Err { error } => return cli_usage_refusal(error, inv.format)
+        }
+        provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+            qv2_run_in(run_inv, root, mut lib, identity, mut prof, true)?
+        }
+    } catch {
+        blood.drive_core.BackingRefused { dir, fault } => blood.diag.CallTelemetry.fail_store(mut tel, .StdStoreRefused { refused: blood.drive_core.BackingRefused { dir, fault } }, inv.format)
+        blood.drive_core.IoFailed { path, code } => blood.diag.CallTelemetry.fail_store(mut tel, .Io { path, code }, inv.format)
+    }
+}
+
+priv fn qv2_checkout_root(mut disk: blood.drive_core.Disk, inv: CliInvocation) -> str needs { std.os.Libc } {
+    if disk.is_system() {
+        provide { std.sys.SystemStdio } {
+            query_v2_root_or_warn(mut disk, inv.cmd, inv.db, inv.branch, inv.db_explicit, inv.argv, ".")
+        }
+    } else {
+        query_v2_root(mut disk, inv.cmd, inv.db, inv.branch, inv.db_explicit)
+    }
+}
+
+priv fn qv2_load_std(mut disk: blood.drive_core.Disk, inv: CliInvocation, checkout_root: str, image: blood.Hash) -> QueryStd needs { std.os.Libc } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let lib = match resolve_std_store(mut disk, inv.db, checkout_root)? {
+        .Some(dir) => query_std(mut disk, dir, image)?
+        .None => QueryStd {}
+    }
+    if inv.read_only_store { lib.frozen = true }
+    lib
+}
+
+/// Resolve the checkout root, fill omitted `blood build` `entry`/`out` before mounting the std
+/// store (so a missing `Package.entry` or workspace-root refusal answers immediately), then open
+/// the backing std library under one `Discover` span.
+priv fn qv2_prepare_dispatch(mut disk: blood.drive_core.Disk, inv: CliInvocation, image: blood.Hash, mut prof: blood.drive_core.RunProfile) -> Result<(CliInvocation, QueryStd, str), str> needs { std.os.Libc } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let open = blood.drive_core.start_span(mut prof, .Discover)
+    defer { let _ = blood.drive_core.finish_span(mut prof, open) }
+    let root = qv2_checkout_root(mut disk, inv)
+    let run_inv = if inv.cmd is Command.Build { .. } {
+        let start = cli_build_launch_dir(mut disk, root)
+        match qv2_resolve_build_cmd(mut disk, root, inv.cmd, start) {
+            Result.Ok { value } => CliInvocation { cmd: value, ..inv.clone() }
+            Result.Err { error } => return Result<(CliInvocation, QueryStd, str), str>.Err { error }
+        }
+    } else {
+        inv.clone()
+    }
+    let lib = qv2_load_std(mut disk, run_inv, root, image)?
+    Result<(CliInvocation, QueryStd, str), str>.Ok { value: (run_inv, lib, root) }
+}
+
+/// The backing library (its head and file names, not its text) and the checkout root.
+priv fn qv2_library(mut disk: blood.drive_core.Disk, inv: CliInvocation, image: blood.Hash, mut prof: blood.drive_core.RunProfile) -> (QueryStd, str) needs { std.os.Libc } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let open = blood.drive_core.start_span(mut prof, .Discover)
+    defer { let _ = blood.drive_core.finish_span(mut prof, open) }
+    let root = qv2_checkout_root(mut disk, inv)
+    let lib = qv2_load_std(mut disk, inv, root, image)?
+    (lib, root)
+}

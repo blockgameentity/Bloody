@@ -1,0 +1,392 @@
+/// Tests for `verify/qa.blood`.
+namespace audio
+
+test "QA JSON writes non-finite measurements as null" {
+    let rep = analyze_qa(Buffer.silent(SR, 0), -16.5, 1.0, -2.0)
+    rep.sub_db = std.f32.from_bits(0x7FC0_0000)
+    rep.dc_offset = std.f32.from_bits(0x7F80_0000)
+    rep.seam_delta = std.f32.from_bits(0xFF80_0000)
+    let json = rep.to_json()
+    assert json.contains("\"sub_20_80hz\": null")
+    assert json.contains("\"dc_offset\": null")
+    assert json.contains("\"seam_delta\": null")
+}
+
+test "verify.qa: 997 Hz reads 0 LUFS and master_buffer_lufs lands -16.5 LUFS under -2 dBTP" {
+    let frames: u64 = 96000
+    let sine = Buffer.silent(SR, frames)
+    for i in 0..frames {
+        let s = std.f64.sin(std.f64.TAU * 997.0 * i.to_f64() / SR_F64).to_f32()
+        sine.samples[i * 2] = s
+        sine.samples[i * 2 + 1] = s
+    }
+    let st = measure_lufs(sine.samples.view_of(), SR)
+    assert st.integrated_lufs > -0.25 && st.integrated_lufs < 0.25
+    assert st.true_peak_dbtp > -0.15 && st.true_peak_dbtp < 0.15
+
+    let mastered = master_buffer_lufs(sine, -16.5, -2.0)
+    let mst = measure_lufs(mastered.samples.view_of(), SR)
+    assert (mst.integrated_lufs + 16.5).abs() < 0.15
+    assert mst.true_peak_dbtp <= -2.0 && mst.clipped_samples == 0
+}
+
+test "verify.qa: 4x true peak reads +0.009 dBTP on a fs/4 cosine and master_loop warms the cyclic seam" {
+    // A smooth-windowed 45-deg fs/4 (12 kHz) cosine: sample peak 0.7071 (-3.01 dBFS), 4x TP 1.001.
+    let isp = Buffer.silent(SR, 4800)
+    for i in 0..4800 {
+        let fade_in = if i < 200 { i.to_f64() / 200.0 } else { 1.0 }
+        let fade_out = if i >= 4600 { (4799 - i).to_f64() / 200.0 } else { 1.0 }
+        let env = if fade_in < fade_out { fade_in } else { fade_out }
+        let s = (std.f64.cos(std.f64.PI * 0.5 * i.to_f64() + std.f64.PI * 0.25) * env).to_f32()
+        isp.samples[i * 2] = s
+        isp.samples[i * 2 + 1] = s
+    }
+    let isp_st = measure_lufs(isp.samples.view_of(), SR)
+    assert (isp_st.true_peak_dbtp - 0.009).abs() < 0.03
+
+    // An integer-cycle 100 Hz loop warms across the wrap even when the preroll is longer than the loop.
+    let lp = Buffer.silent(SR, 9600)
+    for i in 0..9600 {
+        let crest = if i < 480 || i >= 9120 { 0.95 } else { 0.35 }
+        let s = (std.f64.sin(std.f64.TAU * 100.0 * i.to_f64() / SR_F64) * crest).to_f32()
+        lp.samples[i * 2] = s
+        lp.samples[i * 2 + 1] = s
+    }
+    let mlp = master_loop(lp, -14.0, -2.0, 500.0)
+    assert mlp.frames() == 9600
+    let ml_st = measure_lufs(mlp.samples.view_of(), SR)
+    assert (ml_st.integrated_lufs + 14.0).abs() < 0.12 && ml_st.true_peak_dbtp <= -2.0
+    let seam_step = (mlp.samples[0] - mlp.samples[(9600 - 1) * 2]).abs()
+    let body_step = (mlp.samples[2] - mlp.samples[0]).abs()
+    assert (seam_step - body_step).abs() < 0.004
+}
+
+test "verify.qa: the lookahead limiter holds a hot D1 sub under its ceiling without a 3rd harmonic" {
+    let frames: u64 = 96000
+    let raw: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    for i in 0..frames {
+        let s = std.f64.sin(std.f64.TAU * 36.71 * i.to_f64() / SR_F64).to_f32() * 0.9
+        raw[i * 2] = s
+        raw[i * 2 + 1] = s
+    }
+    let out: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    apply_true_peak_limiter(raw.view_of(), mut out, SR, 2.0, 0.89)
+    let pk: f32 = 0.0
+    let f1_re: f64 = 0.0
+    let f1_im: f64 = 0.0
+    let f3_re: f64 = 0.0
+    let f3_im: f64 = 0.0
+    for i in 24000..frames {
+        let y = out[i * 2]
+        if y.abs() > pk { pk = y.abs() }
+        let ph = std.f64.TAU * 36.71 * i.to_f64() / SR_F64
+        f1_re = f1_re + y.to_f64() * std.f64.cos(ph)
+        f1_im = f1_im + y.to_f64() * std.f64.sin(ph)
+        f3_re = f3_re + y.to_f64() * std.f64.cos(3.0 * ph)
+        f3_im = f3_im + y.to_f64() * std.f64.sin(3.0 * ph)
+    }
+    assert pk <= 0.8901
+    let h3_db = 10.0 * std.f64.log10((f3_re * f3_re + f3_im * f3_im) / (f1_re * f1_re + f1_im * f1_im))
+    assert h3_db < -30.0
+}
+
+test "verify.qa: K-weighting reads a 997 Hz tone consistently across sample rates" {
+    let rates: [u32; 7] = [48000u32, 24000u32, 32000u32, 44100u32, 88200u32, 96000u32, 192000u32]
+    let ref_lufs: f32 = 0.0
+    for r in 0..7 {
+        let sr = rates[r]
+        let frames = sr.to_u64()
+        let tone = Buffer.silent(sr, frames)
+        for i in 0..frames {
+            let s = (std.f64.sin(std.f64.TAU * 997.0 * i.to_f64() / sr.to_f64()) * 0.5).to_f32()
+            tone.samples[i * 2] = s
+            tone.samples[i * 2 + 1] = s
+        }
+        let rep = measure_lufs(tone.samples.view_of(), sr)
+        assert rep.clipped_samples == 0
+        if r == 0 {
+            ref_lufs = rep.integrated_lufs
+            assert (ref_lufs + 6.02).abs() < 0.05
+        } else {
+            // Stage 1 bilinear warping widens 24 kHz slightly relative to 48 kHz.
+            let tol: f32 = if sr >= 32000u32 { 0.01 } else { 0.025 }
+            assert (rep.integrated_lufs - ref_lufs).abs() < tol
+        }
+    }
+
+    // Stage 2 matches Table 2 at sr = 0, stays continuous across 48 kHz, and keeps Nyquist gain.
+    let s48 = k_weight_stage2(48000u32)
+    let s0 = k_weight_stage2(0u32)
+    assert s0.b0 == s48.b0 && s0.b1 == s48.b1 && s0.b2 == s48.b2
+    assert s0.a1 == s48.a1 && s0.a2 == s48.a2
+    assert (k_weight_stage2(47999u32).b0 - 1.0).abs() < 1.0e-6
+    assert (k_weight_stage2(48001u32).b0 - 1.0).abs() < 1.0e-6
+    let ref_gain = (s48.b0 - s48.b1 + s48.b2) / (1.0 - s48.a1 + s48.a2)
+    let gain_rates: [u32; 4] = [16000u32, 44100u32, 96000u32, 192000u32]
+    for r in 0..4 {
+        let s = k_weight_stage2(gain_rates[r])
+        let gain = (s.b0 - s.b1 + s.b2) / (1.0 - s.a1 + s.a2)
+        assert (gain - ref_gain).abs() < 1.0e-12
+    }
+}
+
+test "verify.qa: stitched wrap clicks find a stepped loop seam and pass a seamless loop" {
+    let frames: u64 = 48000
+    let lp = Buffer.silent(SR, frames)
+    for i in 0..frames {
+        let s = fast_sin01(i.to_f32() * 50.0 / SR_F32) * 0.02
+        lp.samples[i * 2] = s
+        lp.samples[i * 2 + 1] = s
+    }
+    assert lp.stitched_wrap_clicks() == 0
+    lp.samples[(frames - 1) * 2] = 0.65
+    assert lp.stitched_wrap_clicks() > 0
+}
+
+test "stitched wrap rejects a NaN in either channel of the slope window" {
+    for channel in 0..2 {
+        let lp = Buffer.silent(SR, 128)
+        lp.samples[64 * 2 + channel] = std.f32.from_bits(0x7FC0_0000)
+        assert lp.stitched_wrap_clicks() > 0
+    }
+}
+
+test "verify.qa: Welch 8192-pt FFT isolates 50Hz sub vs 2kHz mid and passes mastered bounce" {
+    let frames: u64 = 48000
+    let sub_tone = Buffer.silent(SR, frames)
+    for i in 0..frames {
+        let s = fast_sin01(i.to_f32() * 55.0 / SR_F32) * 0.25
+        sub_tone.samples[i * 2] = s
+        sub_tone.samples[i * 2 + 1] = s
+    }
+    let r_sub = analyze_qa(sub_tone, -15.0, 20.0, -1.0)
+    assert r_sub.sub_db > r_sub.mid_db + 35.0
+    assert r_sub.sub_db > r_sub.high_db + 45.0
+    assert r_sub.stereo_correlation > 0.99 && r_sub.click_count == 0
+    assert r_sub.to_json().contains("\"passed\": true")
+}
+
+test "verify.qa: analyze_qa_loop passes seamless integer-cycle loop and rejects stepped wrap seam" {
+    let frames: u64 = 48000
+    let clean_lp = Buffer.silent(SR, frames)
+    for i in 0..frames {
+        let s = fast_sin01(i.to_f32() * 50.0 / SR_F32) * 0.25
+        clean_lp.samples[i * 2] = s
+        clean_lp.samples[i * 2 + 1] = s
+    }
+    let ok_rep = analyze_qa_loop(clean_lp, -15.0, 20.0, -1.0, .Some(0.01))
+    assert ok_rep.passed && ok_rep.seam_ok
+    assert ok_rep.seam_delta < 0.003
+    assert ok_rep.to_json().contains("\"seam_ok\": true")
+
+    // Break the wrap seam on the final frame: `analyze_qa_loop` must flag both `seam_ok == false` and `passed == false`.
+    clean_lp.samples[(frames - 1) * 2] = 0.65
+    let bad_rep = analyze_qa_loop(clean_lp, -15.0, 20.0, -1.0, .Some(0.01))
+    assert !bad_rep.seam_ok && !bad_rep.passed
+    assert bad_rep.seam_delta > 0.50
+}
+
+test "a loud 100 Hz tone cannot mask a click in the body or across the seam" {
+    let tone = Buffer.silent(SR, 4800)
+    for i in 0..4800 {
+        let x = fast_sin01(i.to_f32() * 100.0 / SR_F32) * 0.5
+        tone.samples[i * 2] = x
+        tone.samples[i * 2 + 1] = x
+    }
+    assert analyze_qa(tone, -6.0, 20.0, 0.0).click_count == 0
+    // Flip just one channel at its positive peak.
+    tone.samples[2520 * 2] = -0.5
+    assert analyze_qa(tone, -6.0, 20.0, 0.0).click_count > 0
+
+    // A gradual offset over the whole cycle adds one discontinuity only at the wrap.
+    for i in 0..4800 {
+        let x = tone.samples[i * 2 + 1] + 0.6 * (i.to_f32() / 4800.0 - 0.5)
+        tone.samples[i * 2] = x
+    }
+    assert analyze_qa_loop(tone, -6.0, 20.0, 0.0, .None).click_count == 0
+    assert analyze_qa_loop(tone, -6.0, 20.0, 0.0, .Some(0.1)).click_count == 1
+    assert tone.stitched_wrap_clicks() == 1
+}
+
+test "short clips retain calibrated mid-band power and a silent channel fails correlation" {
+    let buf = Buffer.silent(SR, 2048)
+    for i in 0..2048 {
+        let x = 0.5 * fast_sin01(i.to_f32() / 32.0)
+        buf.samples[i * 2] = x
+        buf.samples[i * 2 + 1] = x
+    }
+    let stereo = analyze_qa(buf, -6.0, 20.0, 0.0)
+    assert (stereo.mid_db + 9.03).abs() < 0.1
+    assert stereo.seam_ok && stereo.passed
+    for i in 0..2048 { buf.samples[i * 2 + 1] = 0.0 }
+    let left = analyze_qa(buf, -6.0, 20.0, 0.0)
+    assert left.stereo_correlation == 0.0
+    assert !left.passed
+    let silent = analyze_qa(Buffer.silent(SR, 64), -120.0, 1.0, 0.0)
+    assert silent.stereo_correlation == 0.0
+    assert !silent.passed
+}
+
+test "a step from silence on frame one counts as a click" {
+    let buf = Buffer.silent(SR, 128)
+    buf.samples[2] = 0.8
+    assert analyze_qa(buf, -16.5, 20.0, 0.0).click_count > 0
+}
+
+test "a non-finite sample fails both one-shot and loop QA" {
+    let buf = Buffer.silent(SR, 2048)
+    buf.samples[1025] = std.f32.from_bits(0x7FC0_0000)
+    let rep = analyze_qa_loop(buf, -120.0, 200.0, 0.0, .Some(0.01))
+    assert !rep.seam_ok && !rep.passed
+    assert rep.frames == 2048
+    assert rep.to_json().contains("\"integrated_lufs\": null")
+    assert !analyze_qa(buf, -120.0, 200.0, 0.0).passed
+}
+
+test "QaReport JSON matches the exact nested schema and derives std.Json round-trip" {
+    let rep = analyze_qa(Buffer.silent(SR, 0), -16.5, 1.0, -2.0)
+    let want = """
+        {
+          "passed": false,
+          "sample_rate": 48000,
+          "frames": 0,
+          "duration_ms": 0,
+          "integrated_lufs": -120.00,
+          "max_momentary_lufs": -120.00,
+          "true_peak_dbtp": -120.00,
+          "lra_lu": 0.00,
+          "rms_dbfs": -120.00,
+          "peak_dbfs": -120.00,
+          "crest_factor_db": 0.00,
+          "spectral_bands_db": {
+            "sub_20_80hz": -120.00,
+            "low_80_250hz": -120.00,
+            "mid_250_4000hz": -120.00,
+            "high_4000_20000hz": -120.00,
+            "sub_side_below_120hz": -120.00
+          },
+          "stereo_correlation": 0.0000,
+          "dc_offset": 0.0000,
+          "click_count": 0,
+          "max_step": 0.0000,
+          "seam_delta": 0.00000,
+          "seam_ok": false,
+          "clipped_samples": 0
+        }
+        """
+    assert rep.to_json() == want
+
+    let encoded = std.json.encode(rep)
+    let decoded = try { std.json.decode<QaReport>(encoded)? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert decoded == rep
+}
+
+test "verify.qa: master_buffer_lufs caps upward makeup gain at +24 dB on quiet noise floors" {
+    let frames: u64 = 96000
+    // -62 dBFS continuous 997 Hz tone (~-62 LUFS, above BS.1770-4 -70 LUFS gate).
+    let quiet_amp = std.f64.pow(10.0, -62.0 / 20.0)
+    let quiet = Buffer.silent(SR, frames)
+    for i in 0..frames {
+        let v = (std.f64.sin(std.f64.TAU * 997.0 * i.to_f64() / SR_F64) * quiet_amp).to_f32()
+        quiet.samples[i * 2] = v
+        quiet.samples[i * 2 + 1] = v
+    }
+    let before = measure_lufs(quiet.samples.view_of(), SR)
+    let mastered = master_buffer_lufs(quiet, -16.5, -2.0)
+    let after = measure_lufs(mastered.samples.view_of(), SR)
+    let boost = (after.integrated_lufs - before.integrated_lufs).to_f64()
+    assert boost > 20.0 && boost <= 24.5
+
+    // A -34 dBFS tone still reaches -16.5 LUFS (needs ~+17.5 dB, within the +24 dB cap).
+    let soft_amp = std.f64.pow(10.0, -34.0 / 20.0)
+    let soft = Buffer.silent(SR, frames)
+    for i in 0..frames {
+        let v = (std.f64.sin(std.f64.TAU * 997.0 * i.to_f64() / SR_F64) * soft_amp).to_f32()
+        soft.samples[i * 2] = v
+        soft.samples[i * 2 + 1] = v
+    }
+    let soft_m = master_buffer_lufs(soft, -16.5, -2.0)
+    let soft_st = measure_lufs(soft_m.samples.view_of(), SR)
+    assert (soft_st.integrated_lufs + 16.5).abs() < 0.25
+}
+
+test "verify.qa: master_buffer_lufs applies the final polish drive_db update under heavy limiting" {
+    let frames: u64 = 96000
+    // 30% duty-cycle 0.9-amp bursts over a 0.22-amp bed pushed near the -2 dBTP ceiling:
+    // nonlinear limiting leaves ~0.093 LU residual after the first polish update, and applying
+    // the second computed `drive_db` update brings it within 0.05 LU (~-4.047 LUFS).
+    let buf = Buffer.silent(SR, frames)
+    for i in 0..frames {
+        let t = i.to_f64() / SR_F64
+        let amp = if (i % 19200) < 5760 { 0.9 } else { 0.22 }
+        let s = (amp * std.f64.sin(std.f64.TAU * 997.0 * t)).to_f32()
+        buf.samples[i * 2] = s
+        buf.samples[i * 2 + 1] = s
+    }
+    let mastered = master_buffer_lufs(buf, -4.0, -2.0)
+    let st = measure_lufs(mastered.samples.view_of(), SR)
+    assert (st.integrated_lufs + 4.0).abs() < 0.06
+    assert st.true_peak_dbtp <= -2.0
+}
+
+test "w26aud_q: QA click detection and mid-side FFT scaling avoid f32 overflow on finite extreme samples" {
+    let buf = Buffer.silent(SR, 24)
+    buf.samples[0] = 2.0e38
+    buf.samples[2] = -2.0e38
+    for i in 2u64..23u64 { buf.samples[i * 2] = -3.4e38 }
+    buf.samples[46] = 3.4e38
+    let rep = analyze_qa(buf, -16.5, 1.0, -2.0)
+    assert rep.click_count == 2u64
+    assert buf.stitched_wrap_clicks() == 1u64
+
+    let mid = Buffer.silent(SR, 8192)
+    mid.samples[0] = 3.0e38
+    mid.samples[1] = 3.0e38
+    let mrep = analyze_qa(mid, -16.5, 1.0, -2.0)
+    assert std.f32.is_finite(mrep.sub_db) && std.f32.is_finite(mrep.low_db)
+    assert std.f32.is_finite(mrep.mid_db) && std.f32.is_finite(mrep.high_db)
+
+    let side = Buffer.silent(SR, 8192)
+    side.samples[0] = 3.0e38
+    side.samples[1] = -3.0e38
+    let srep = analyze_qa(side, -16.5, 1.0, -2.0)
+    assert std.f32.is_finite(srep.sub_side_db)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_qa_zero_alloc(mut slope_squared: f64) {
+    assert qa_click(1.0, mut slope_squared)
+    assert (slope_squared - QA_INITIAL_SLOPE_SQ).abs() > 0.001
+    assert !qa_click(0.1, mut slope_squared)
+}
+
+test "verify.qa: qa_click performs zero heap allocations" {
+    let slope_squared = QA_INITIAL_SLOPE_SQ
+    exercise_qa_zero_alloc(mut slope_squared)
+}
+
+test "verify.qa: measure_lufs drains the 4x true-peak FIR tail at buffer end" {
+    let padded: [f32; 26] = [0.0; 26]
+    for i in 0..4 { padded[i] = 0.75 }
+    let short = measure_lufs(padded[0..4], SR)
+    let mid = measure_lufs(padded[0..12], SR)
+    let full = measure_lufs(padded, SR)
+    assert short.true_peak_dbtp == full.true_peak_dbtp
+    assert mid.true_peak_dbtp == full.true_peak_dbtp
+    assert short.true_peak_dbtp > -0.6
+    assert short.clipped_samples == 0
+    assert short.integrated_lufs > full.integrated_lufs
+
+    let right_only: [f32; 26] = [0.0; 26]
+    right_only[1] = 0.75
+    right_only[3] = 0.75
+    assert measure_lufs(right_only[0..4], SR).true_peak_dbtp == full.true_peak_dbtp
+
+    let impulse: [f32; 24] = [0.0; 24]
+    impulse[0] = 1.0
+    let imp_short = measure_lufs(impulse[0..2], SR)
+    let imp_full = measure_lufs(impulse, SR)
+    assert imp_short.true_peak_dbtp == imp_full.true_peak_dbtp
+    assert imp_short.clipped_samples == 1
+    assert measure_lufs([], SR).true_peak_dbtp == -120.0
+}

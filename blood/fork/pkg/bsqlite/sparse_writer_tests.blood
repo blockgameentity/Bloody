@@ -1,0 +1,108 @@
+namespace bsqlite
+
+// Frozen public consumer tests, kept verbatim with the same-file helpers they
+// (or another public file) use.
+
+test "sparse writer: unrelated malformed rows still reject before publication" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY,v INT); CREATE TABLE bad(v TEXT); INSERT INTO t VALUES(1,25); INSERT INTO bad VALUES('a'); PRAGMA wal_checkpoint(TRUNCATE)")?
+        let bytes = std.sys.Fs.read("/db")?
+        let page = bytes.view_of()[1024..1536]
+        let h = page_layout(page, 0)?
+        let c = table_leaf_cell(page, h.cell(page, 0)?, 512)?
+        // Claim eight bytes in a one-byte field in a table the UPDATE never mentions.
+        bytes[1024 + c.payload_off + 1] = 6
+        std.sys.Fs.write("/db", bytes)?
+        let before = std.sys.Fs.read("/db")?
+        let rejected = try {
+            let _ = write_test_script("UPDATE t SET v=v+1 WHERE id=1 RETURNING id")?
+            false
+        } catch { e => e is .Corrupt }
+        assert rejected
+        let after = std.sys.Fs.read("/db")?
+        assert before.view_of().eq(after.view_of())
+        assert std.sys.Fs.read("/db-wal")?.len() == 0
+        assert std.sys.Fs.read("/out")?.len() == 0
+    }
+}
+
+test "sparse writer: successive leaf commits and promotion preserve prior values exactly once" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE t(k INTEGER PRIMARY KEY,v INT CHECK(v>0),label TEXT); CREATE INDEX ix ON t(k); CREATE TABLE u(id INTEGER PRIMARY KEY,x INT); INSERT INTO u VALUES(7,81); INSERT INTO t VALUES(-1,60,'a'),(2,127,'b'),(3,70,'c'); PRAGMA wal_checkpoint(TRUNCATE)")?
+        let repeated = "UPDATE t SET v=v+1 WHERE k=-1 RETURNING v; UPDATE OR IGNORE t SET v=-10 WHERE k=2 RETURNING v; UPDATE u SET x=x+1 WHERE id=7; UPDATE t SET v=v+1 WHERE k=3 RETURNING v; UPDATE t SET v=v+1 WHERE k=-1 RETURNING v"
+        assert write_test_script(repeated)? == "61\n71\n62\n"
+        assert write_test_script("UPDATE t SET v=v+1 WHERE k=2 RETURNING v; INSERT INTO t VALUES(4,81,'d'); SELECT k,v FROM t ORDER BY k")? == "128\n-1\t62\n2\t128\n3\t71\n4\t81\n"
+        assert write_test_script("SELECT x FROM u WHERE id=7")? == "82\n"
+        assert write_test_script("UPDATE t SET v=75 WHERE k=777; UPDATE t SET label='changed' WHERE v=71; PRAGMA user_version=9; SELECT k FROM t WHERE label='changed'")? == "3\n"
+        assert write_test_script("PRAGMA user_version; SELECT count(*) FROM t INDEXED BY ix")? == "9\n4\n"
+    }
+}
+
+test "sparse writer: failure after commit discards output but not the commit" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY,v INT UNIQUE,p TEXT); INSERT INTO t VALUES(1,25,'x'),(2,26,'y'); PRAGMA wal_checkpoint(TRUNCATE)")?
+        let script = "BEGIN; UPDATE t SET p='z' WHERE id=1 RETURNING id; COMMIT; UPDATE t SET v=25 WHERE id=2"
+        assert (try write_test_script(script)).ok() is .None
+        assert std.sys.Fs.read("/out")?.len() == 0
+        assert write_test_script("SELECT * FROM t ORDER BY id")? == "1\t25\tz\n2\t26\ty\n"
+        assert write_test_script("UPDATE t SET p='m' WHERE id=1; BEGIN; UPDATE t SET p='q' WHERE id=1; SAVEPOINT a; UPDATE t SET v=28 WHERE id=2; ROLLBACK TO a; COMMIT; SELECT v,p FROM t ORDER BY id")? == "25\tq\n26\ty\n"
+    }
+}
+
+test "a pending sparse edit reaches a filtered aggregate exactly once before commit" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE t(k INTEGER PRIMARY KEY, g INTEGER, v INTEGER, s TEXT); INSERT INTO t VALUES(1,1,17,'a'),(2,2,20,'b'),(3,1,21,'c'); PRAGMA wal_checkpoint(TRUNCATE)")?
+        // Enter through autocommit, then read while the second edit is pending.
+        let changes = "UPDATE t SET v=v+1 WHERE k=1; BEGIN; UPDATE t SET v=v+1 WHERE k=3; SELECT count(*),sum(v),group_concat(s,'') FROM t WHERE g=1; COMMIT; SELECT sum(v) FROM t"
+        assert write_test_script(changes)? == "2\t40\tac\n60\n"
+        assert write_test_script("SELECT k,v FROM t ORDER BY k")? == "1\t18\n2\t20\n3\t22\n"
+    }
+}
+
+test "a sparse checkpoint writes adjacent roots in database order after reverse-order updates" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE a(k INTEGER PRIMARY KEY,v INT); CREATE TABLE b(k INTEGER PRIMARY KEY,v INT); CREATE TABLE c(k INTEGER PRIMARY KEY,v INT); INSERT INTO a VALUES(1,21); INSERT INTO b VALUES(2,32); INSERT INTO c VALUES(3,43); PRAGMA wal_checkpoint(TRUNCATE)")?
+        let edits = "UPDATE c SET v=44 WHERE k=3; UPDATE b SET v=33 WHERE k=2; UPDATE a SET v=22 WHERE k=1; PRAGMA page_count; PRAGMA wal_checkpoint(TRUNCATE)"
+        assert write_test_script(edits)? == "4\n0\t0\t0\n"
+        assert std.sys.Fs.read("/db")?.len() == 2048
+        assert std.sys.Fs.read("/db-wal")?.len() == 0
+        assert write_test_script("SELECT * FROM a; SELECT * FROM b; SELECT * FROM c")? == "1\t22\n2\t33\n3\t44\n"
+    }
+}
+
+test "promotion reads the latest committed slots and applies only live edits" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY,v INT,p TEXT); CREATE INDEX ix ON t(v); INSERT INTO t VALUES(1,5,'a'),(2,5,'b'),(3,6,'c'); PRAGMA wal_checkpoint(TRUNCATE)")?
+        let edits = "UPDATE t SET p='A' WHERE id=1; BEGIN; UPDATE t SET p='B' WHERE id=2; ROLLBACK; BEGIN; DELETE FROM t WHERE id=1 RETURNING p; UPDATE t SET p='bad' WHERE id=1 RETURNING p; SAVEPOINT m; DELETE FROM t WHERE v=5 RETURNING p; ROLLBACK TO m; COMMIT; SELECT * FROM t ORDER BY id; PRAGMA wal_checkpoint(TRUNCATE)"
+        assert write_test_script(edits)? == "A\nb\n2\t5\tb\n3\t6\tc\n0\t0\t0\n"
+        assert write_test_script("SELECT * FROM t INDEXED BY ix ORDER BY v")? == "2\t5\tb\n3\t6\tc\n"
+    }
+}
+
+test "sparse slot autocheckpoint preserves unpinned trees and post-checkpoint slot edits across promotion" {
+    provide { std.sys.MemFs } {
+        let seed = "PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE a(k INTEGER PRIMARY KEY,v INT); CREATE TABLE b(k INTEGER PRIMARY KEY,v INT,tag INT); CREATE INDEX bx ON b(tag); CREATE TABLE c(k INTEGER PRIMARY KEY,v INT); INSERT INTO a VALUES(1,10); INSERT INTO b VALUES(1,10,5),(2,20,5),(3,30,6); INSERT INTO c VALUES(1,30); PRAGMA wal_checkpoint(TRUNCATE)"
+        let _ = write_test_script(seed)?
+        assert std.sys.Fs.read("/db")?.len() == 2560
+        assert std.sys.Fs.read("/db-wal")?.len() == 0
+
+        // Open in sparse ImageSlots mode, pin roots 5 and 2 in reverse physical order to trigger
+        // autocheckpoint at 4 >= 3 frames, mutate pinned slot 2 again in WAL generation 2, then promote
+        // on an indexed DELETE/INSERT/UPDATE transaction touching unpinned table `b` and index `bx`.
+        let script = "PRAGMA wal_autocheckpoint=3; UPDATE c SET v=300 WHERE k=1; UPDATE a SET v=100 WHERE k=1; PRAGMA wal_autocheckpoint=10; UPDATE c SET v=301 WHERE k=1; BEGIN; DELETE FROM b WHERE tag=5 RETURNING k,v; INSERT INTO b VALUES(4,40,5); UPDATE a SET v=v+1 WHERE k=1; SELECT k,v FROM a; SELECT k,v FROM b INDEXED BY bx ORDER BY tag,k; SELECT k,v FROM c; COMMIT"
+        assert write_test_script(script)? == "3\n10\n1\t10\n2\t20\n1\t101\n4\t40\n3\t30\n1\t301\n"
+
+        // Unpinned pages were not truncated during the sparse autocheckpoint, and WAL gen 2 holds
+        // both the pre-promotion slot commit (2 frames) and post-promotion commit (4 frames).
+        assert std.sys.Fs.read("/db")?.len() == 2560
+        assert std.sys.Fs.read("/db-wal")?.len() == 32 + 6 * (24 + 512)
+        assert write_test_script("SELECT k,v FROM a; SELECT k,v FROM b NOT INDEXED ORDER BY k; SELECT k,v FROM b INDEXED BY bx ORDER BY tag,k; SELECT k,v FROM c")? ==
+            "1\t101\n3\t30\n4\t40\n4\t40\n3\t30\n1\t301\n"
+
+        // A subsequent autocheckpoint drains and truncates WAL generation 2 cleanly.
+        assert write_test_script("PRAGMA wal_autocheckpoint=2; UPDATE c SET v=302 WHERE k=1")? == "2\n"
+        assert std.sys.Fs.read("/db-wal")?.len() == 0
+        assert write_test_script("SELECT k,v FROM a; SELECT k,v FROM b INDEXED BY bx ORDER BY tag,k; SELECT k,v FROM c")? ==
+            "1\t101\n4\t40\n3\t30\n1\t302\n"
+    }
+}

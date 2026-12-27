@@ -1,0 +1,699 @@
+/// WGSL parser state, scope management, and expression/statement parsing.
+namespace shader
+
+// ---------------------------------------------------------------- parser
+
+/// A name in scope, its local slot, mutability, and any shadowed outer index.
+priv struct Bind { name: str, slot: u32, mutable: bool, prev: Option<u64> }
+
+/// Parser state over one module's tokens; `prog` collects the arenas as it goes.
+pub struct Parser {
+    pub depth: u64 = 0
+    pub src: str
+    pub toks: Vec<Tok>
+    pub pos: u64
+    pub prog: Prog
+    pub fn_names: Vec<str>
+    priv fn_ix: Map<str, u64> = Map.new()
+    priv field_ix: Map<str, u64> = Map.new()
+    priv const_ix: Map<str, u32> = Map.new()
+    priv scope_ix: Map<str, u64> = Map.new()
+    priv scope: Vec<Bind>
+    pub marks: Vec<u64>
+    pub slots: u32
+}
+
+pub fn Parser.peek(p: Parser) -> Tok { p.toks[p.pos] }
+pub fn Parser.peek_at(p: Parser, k: u64) -> Tok {
+    let j: u64 = p.pos + k
+    if j < p.toks.len() { p.toks[j] } else { p.toks[p.toks.len() - 1] }
+}
+pub fn Parser.text(p: Parser, t: Tok) -> str { p.src[t.a..t.b].clone() }
+pub fn Parser.line(p: Parser) -> u64 { p.toks[p.pos].line }
+
+pub fn Parser.is(p: Parser, s: str) -> bool {
+    let t: Tok = p.toks[p.pos]
+    (t.kind == T_PUNCT || t.kind == T_IDENT) && t.b - t.a == s.len() && p.src[t.a..t.b] == s
+}
+
+pub fn Parser.accept(mut p: Parser, s: str) -> bool {
+    if p.is(s) {
+        p.pos += 1
+        return true
+    }
+    false
+}
+
+pub fn Parser.expect(mut p: Parser, s: str) fails { Error } {
+    if !p.accept(s) {
+        let t: Tok = p.peek()
+        let got: str = if t.kind == T_EOF { "end of input" } else { "`${p.text(t)}`" }
+        fail serr("expected `$s`, found $got", t.line)
+    }
+}
+
+/// Consumes a closing `>` in a template argument list, splitting a leading `>` from compound
+/// shift or comparison punctuators (`>>`, `>>=`, `>=`) without altering non-template parses.
+priv fn Parser.expect_gt(mut p: Parser) fails { Error } {
+    let t: Tok = p.peek()
+    if t.kind == T_PUNCT && t.b > t.a && p.src.byte(t.a) == '>' {
+        if t.b - t.a == 1 {
+            p.pos += 1
+        } else {
+            t.a += 1
+            p.toks[p.pos] = t
+        }
+        return
+    }
+    p.expect(">")?
+}
+
+pub fn Parser.ident(mut p: Parser) -> str fails { Error } {
+    let t: Tok = p.peek()
+    if t.kind != T_IDENT { fail serr("expected a name, found `${p.text(t)}`", t.line) }
+    p.pos += 1
+    p.text(t)
+}
+
+priv fn Parser.push_ex(mut p: Parser, e: Ex) -> u32 {
+    p.prog.exprs.push(e)
+    (p.prog.exprs.len() - 1).to_u32()
+}
+
+priv fn Parser.push_st(mut p: Parser, s: St) -> u32 {
+    p.prog.stmts.push(s)
+    (p.prog.stmts.len() - 1).to_u32()
+}
+
+priv fn ex(op: u8, a: u32, b: u32, c: u32, line: u64) -> Ex {
+    Ex { op, ty: 0, n: 0, a, b, c, lit: vzero(), line: line.to_u32() }
+}
+
+priv fn st(op: u8, a: u32, b: u32, c: u32, line: u64) -> St {
+    St { op, ty: 0, n: 0, a, b, c, line: line.to_u32() }
+}
+
+/// A type: `f32`, `vec3f`, `vec3<f32>`.
+pub fn Parser.parse_type(mut p: Parser) -> u8 fails { Error } {
+    p.enter()?
+    let t = p.parse_type_inner()?
+    p.depth -= 1
+    t
+}
+
+priv fn Parser.enter(mut p: Parser) fails { Error } {
+    if p.depth >= 64 { fail serr("WGSL nesting limit exceeded", p.line()) }
+    p.depth += 1
+}
+
+priv fn Parser.parse_type_inner(mut p: Parser) -> u8 fails { Error } {
+    let line: u64 = p.line()
+    let name: str = p.ident()?
+    let t: u8 = type_name(name)
+    if t == 0 { fail serr("type `$name` is not in the subset (f32, i32, u32, bool, vecNf/i/u)", line) }
+    if ty_k(t) == 7 {
+        p.expect("<")?
+        let inner: u8 = p.parse_type()?
+        p.expect_gt()?
+        if ty_n(inner) != 1 || ty_k(inner) == K_B { fail serr("vector of `${ty_show(inner)}` is not in the subset", line) }
+        return ty_of(ty_k(inner), ty_n(t))
+    }
+    t
+}
+
+priv fn Parser.lookup(p: Parser, name: str) -> Option<u64> {
+    p.scope_ix.get_cloned(name)
+}
+
+pub fn Parser.declare(mut p: Parser, move name: str, mutable: bool) -> u32 {
+    let slot: u32 = p.slots
+    p.slots += 1
+    let idx: u64 = p.scope.len()
+    let prev: Option<u64> = p.scope_ix.get_cloned(name)
+    let _ = p.scope_ix.insert(name.clone(), idx)
+    p.scope.push(Bind { name, slot, mutable, prev })
+    slot
+}
+
+pub fn Parser.clear_scope(mut p: Parser) {
+    p.scope.clear()
+    p.scope_ix.clear()
+}
+
+/// Swizzle letters as packed lanes (2 bits each), or NONE.
+priv fn swizzle(s: str) -> u32 {
+    if s.len() == 0 || s.len() > 4 { return NONE }
+    let packed: u32 = 0
+    let sets: u8 = 0
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let (lane, set): (u32, u8) = if c == 'x' { (0, 1) }
+            else if c == 'y' { (1, 1) }
+            else if c == 'z' { (2, 1) }
+            else if c == 'w' { (3, 1) }
+            else if c == 'r' { (0, 2) }
+            else if c == 'g' { (1, 2) }
+            else if c == 'b' { (2, 2) }
+            else if c == 'a' { (3, 2) }
+            else { return NONE }
+        sets = sets | set
+        packed = packed | (lane << (i.to_u32() * 2))
+    }
+    if sets == 3 { return NONE }
+    packed
+}
+
+priv fn Parser.parse_args(mut p: Parser) -> Vec<u32> fails { Error } {
+    p.expect("(")?
+    let ids: Vec<u32> = []
+    while !p.accept(")") {
+        ids.push(p.parse_expr()?)
+        if !p.accept(",") {
+            p.expect(")")?
+            break
+        }
+    }
+    ids
+}
+
+priv fn Parser.push_args(mut p: Parser, ids: Vec<u32>) -> u32 {
+    let at: u32 = p.prog.args.len().to_u32()
+    for x in ids { p.prog.args.push(x) }
+    at
+}
+
+priv fn Parser.parse_primary(mut p: Parser) -> u32 fails { Error } {
+    let t: Tok = p.peek()
+    let line: u64 = t.line
+    if t.kind == T_FLOAT {
+        p.pos += 1
+        let e: Ex = ex(E_LIT, 0, 0, 0, line)
+        if t.ik == K_F { e.lit = vf1(t.fv.to_f32()) } else { e.lit = vabs_f(t.fv) }
+        return p.push_ex(e)
+    }
+    if t.kind == T_INT {
+        p.pos += 1
+        let e: Ex = ex(E_LIT, 0, 0, 0, line)
+        if t.ik == K_A {
+            e.lit = vabs_i(t.iv.to_i64())
+        } else {
+            e.lit = vint(t.ik, 1, t.iv.to_u32(), 0, 0, 0)
+        }
+        return p.push_ex(e)
+    }
+    if p.accept("(") {
+        let e: u32 = p.parse_expr()?
+        p.expect(")")?
+        return e
+    }
+    if t.kind != T_IDENT { fail serr("unexpected `${p.text(t)}`", line) }
+    let name: str = p.text(t)
+    p.pos += 1
+    if name == "true" || name == "false" {
+        let e: Ex = ex(E_LIT, 0, 0, 0, line)
+        e.lit = vb1(name == "true")
+        return p.push_ex(e)
+    }
+    if name == "bitcast" {
+        p.expect("<")?
+        let ty: u8 = p.parse_type()?
+        p.expect_gt()?
+        let ids: Vec<u32> = p.parse_args()?
+        if ids.len() != 1 { fail serr("bitcast takes one argument", line) }
+        let e: Ex = ex(E_BITCAST, ids[0], 0, 0, line)
+        e.ty = ty
+        return p.push_ex(e)
+    }
+    let tn: u8 = type_name(name)
+    if tn != 0 { return p.parse_ctor(tn, line)? }
+    if p.is("(") { return p.parse_call(name, line)? }
+    if p.lookup(name) is .Some(bi) {
+        return p.push_ex(ex(E_LOCAL, p.scope[bi].slot, 0, 0, line))
+    }
+    if p.const_ix.get_cloned(name) is Option.Some(ci) {
+        return p.push_ex(ex(E_CONST, ci, 0, 0, line))
+    }
+    if name == "frame" || name == "params" { return p.parse_uniform(name)? }
+    fail serr("`$name` is not defined", line)
+}
+
+/// A constructor or conversion `T(args)` (`vec3f(x)`, `vec2<i32>(p)`, `f32(i)`).
+priv fn Parser.parse_ctor(mut p: Parser, tn: u8, line: u64) -> u32 fails { Error } {
+    let ty: u8 = tn
+    if ty_k(tn) == 7 {
+        if p.accept("<") {
+            let inner: u8 = p.parse_type()?
+            p.expect_gt()?
+            if ty_n(inner) != 1 || ty_k(inner) == K_B { fail serr("vector of `${ty_show(inner)}` is not in the subset", line) }
+            ty = ty_of(ty_k(inner), ty_n(tn))
+        } else {
+            ty = ty_of(K_F, ty_n(tn))
+        }
+    }
+    let ids: Vec<u32> = p.parse_args()?
+    let n: u32 = ids.len().to_u32()
+    let at: u32 = p.push_args(ids)
+    let e: Ex = ex(E_CTOR, at, 0, 0, line)
+    e.ty = ty
+    e.n = n
+    p.push_ex(e)
+}
+
+/// A call to a module function, else to a builtin.
+priv fn Parser.parse_call(mut p: Parser, name: str, line: u64) -> u32 fails { Error } {
+    let ids: Vec<u32> = p.parse_args()?
+    let n: u32 = ids.len().to_u32()
+    let at: u32 = p.push_args(ids)
+    if p.fn_ix.get_cloned(name) is Option.Some(fi) {
+        let e: Ex = ex(E_CALL, at, fi.to_u32(), 0, line)
+        e.n = n
+        return p.push_ex(e)
+    }
+    let code: u32 = builtin_code(name)
+    if code == NONE { fail serr("unknown function `$name`", line) }
+    let e: Ex = ex(E_BUILTIN, at, code, 0, line)
+    e.n = n
+    p.push_ex(e)
+}
+
+/// `frame.<field>` or `params.<field>`, resolved to the field index.
+priv fn Parser.parse_uniform(mut p: Parser, name: str) -> u32 fails { Error } {
+    p.expect(".")?
+    let fl: u64 = p.line()
+    let f: str = p.ident()?
+    if name == "frame" {
+        for i in 0..FRAME_FIELDS.len() {
+            if FRAME_FIELDS[i] == f { return p.push_ex(ex(E_FRAME, i.to_u32(), 0, 0, fl)) }
+        }
+        fail serr("frame has no field `$f` (resolution, time, dpr, pointer, seed)", fl)
+    }
+    if p.field_ix.get_cloned(f) is Option.Some(i) { return p.push_ex(ex(E_PARAM, i.to_u32(), 0, 0, fl)) }
+    fail serr("Params has no field `$f`", fl)
+}
+
+priv fn Parser.parse_postfix(mut p: Parser) -> u32 fails { Error } {
+    let e: u32 = p.parse_primary()?
+    while p.is(".") {
+        p.pos += 1
+        let line: u64 = p.line()
+        let s: str = p.ident()?
+        let sw: u32 = swizzle(s)
+        if sw == NONE { fail serr("`.$s` is not a swizzle", line) }
+        let x: Ex = ex(E_SWZ, e, sw, 0, line)
+        x.n = s.len().to_u32()
+        e = p.push_ex(x)
+    }
+    if p.is("[") { fail serr("indexing is not in the subset", p.line()) }
+    e
+}
+
+priv fn Parser.parse_unary(mut p: Parser) -> u32 fails { Error } {
+    p.enter()?
+    let id = p.unary_inner()?
+    p.depth -= 1
+    id
+}
+
+priv fn Parser.unary_inner(mut p: Parser) -> u32 fails { Error } {
+    let line: u64 = p.line()
+    if p.accept("-") {
+        let a: u32 = p.parse_unary()?
+        return p.push_ex(ex(E_NEG, a, 0, 0, line))
+    }
+    if p.accept("!") {
+        let a: u32 = p.parse_unary()?
+        return p.push_ex(ex(E_NOT, a, 0, 0, line))
+    }
+    if p.accept("~") {
+        let a: u32 = p.parse_unary()?
+        return p.push_ex(ex(E_BNOT, a, 0, 0, line))
+    }
+    if p.accept("+") { return p.parse_unary()? }
+    p.parse_postfix()?
+}
+
+priv const OP_LOR: u32 = 100
+priv const OP_LAND: u32 = 101
+
+/// The binary operator at the cursor and its precedence, or (NONE, 0).
+priv fn Parser.binop(p: Parser) -> (u32, u32) {
+    let t: Tok = p.peek()
+    if t.kind != T_PUNCT { return (NONE, 0) }
+    let n: u64 = t.b - t.a
+    match n {
+        1u64 => match p.src.byte(t.a) {
+            '|' => (B_OR, 3),
+            '^' => (B_XOR, 4),
+            '&' => (B_AND, 5),
+            '<' => (B_LT, 7),
+            '>' => (B_GT, 7),
+            '+' => (B_ADD, 9),
+            '-' => (B_SUB, 9),
+            '*' => (B_MUL, 10),
+            '/' => (B_DIV, 10),
+            '%' => (B_MOD, 10),
+            _ => (NONE, 0),
+        },
+        2u64 => {
+            let b0: u8 = p.src.byte(t.a)
+            let b1: u8 = p.src.byte(t.a + 1u64)
+            if b1 == '=' {
+                match b0 {
+                    '=' => (B_EQ, 6),
+                    '!' => (B_NE, 6),
+                    '<' => (B_LE, 7),
+                    '>' => (B_GE, 7),
+                    _ => (NONE, 0),
+                }
+            } else if b0 == b1 {
+                match b0 {
+                    '|' => (OP_LOR, 1),
+                    '&' => (OP_LAND, 2),
+                    '<' => (B_SHL, 8),
+                    '>' => (B_SHR, 8),
+                    _ => (NONE, 0),
+                }
+            } else {
+                (NONE, 0)
+            }
+        },
+        _ => (NONE, 0),
+    }
+}
+
+priv fn Parser.parse_bin(mut p: Parser, min_prec: u32) -> u32 fails { Error } {
+    p.enter()?
+    let id = p.binary_inner(min_prec)?
+    p.depth -= 1
+    id
+}
+
+priv fn Parser.binary_inner(mut p: Parser, min_prec: u32) -> u32 fails { Error } {
+    let lhs: u32 = p.parse_unary()?
+    loop {
+        let (op, prec) = p.binop()
+        if op == NONE || prec < min_prec { break }
+        let line: u64 = p.line()
+        p.pos += 1
+        let rhs: u32 = p.parse_bin(prec + 1)?
+        if op == OP_LOR {
+            lhs = p.push_ex(ex(E_OR, lhs, rhs, 0, line))
+        } else if op == OP_LAND {
+            lhs = p.push_ex(ex(E_AND, lhs, rhs, 0, line))
+        } else {
+            lhs = p.push_ex(ex(E_BIN, lhs, rhs, op, line))
+        }
+    }
+    lhs
+}
+
+pub fn Parser.parse_expr(mut p: Parser) -> u32 fails { Error } { p.parse_bin(1)? }
+
+// ---------------------------------------------------------------- statements
+
+priv fn Parser.open_scope(mut p: Parser) { p.marks.push(p.scope.len()) }
+
+priv fn Parser.close_scope(mut p: Parser) {
+    let m: u64 = p.marks.pop() ?? 0
+    while p.scope.len() > m {
+        let b: Bind = try { p.scope.pop()? } catch { NotFound {} => break }
+        match b.prev {
+            .Some(old) => { let _ = p.scope_ix.insert(b.name, old) }
+            .None => { let _ = p.scope_ix.remove(b.name) }
+        }
+    }
+}
+
+/// `{ stmts }` as a BLOCK statement.
+pub fn Parser.parse_block(mut p: Parser) -> u32 fails { Error } {
+    let log = SwizzleLog {}
+    parse_block_with(mut p, mut log)?
+}
+
+/// Parses a braced block while appending any multi-component swizzle rewrites to `log`.
+priv fn parse_block_with(mut p: Parser, mut log: SwizzleLog) -> u32 fails { Error } {
+    p.enter()?
+    let line: u64 = p.line()
+    p.expect("{")?
+    p.open_scope()
+    let items: Vec<u32> = []
+    while !p.accept("}") {
+        if p.peek().kind == T_EOF { fail serr("unclosed `{`", line) }
+        let s: u32 = p.parse_stmt(mut log)?
+        if s != NONE { items.push(s) }
+    }
+    p.close_scope()
+    p.depth -= 1
+    p.block_of(items, line)
+}
+
+priv fn Parser.block_of(mut p: Parser, items: Vec<u32>, line: u64) -> u32 {
+    let at: u32 = p.prog.list.len().to_u32()
+    for x in items { p.prog.list.push(x) }
+    let b: St = st(S_BLOCK, at, 0, 0, line)
+    b.n = items.len().to_u32()
+    p.push_st(b)
+}
+
+/// `let|var|const name [: T] = expr` (no trailing `;`).
+priv fn Parser.parse_decl(mut p: Parser) -> u32 fails { Error } {
+    let line: u64 = p.line()
+    let is_const: bool = p.is("const")
+    let mutable: bool = p.is("var")
+    p.pos += 1
+    let name: str = p.ident()?
+    let ty: u8 = 0
+    if p.accept(":") { ty = p.parse_type()? }
+    if !p.accept("=") {
+        if !mutable { fail serr("`$name` requires an initializer", line) }
+        if ty == 0 { fail serr("`$name` needs a type or an initializer", line) }
+        let zero: Ex = ex(E_CTOR, 0, 0, 0, line)
+        zero.ty = ty
+        let e: u32 = p.push_ex(zero)
+        let slot: u32 = p.declare(name, mutable)
+        let s: St = st(S_STORE, slot, e, 0, line)
+        s.ty = ty
+        return p.push_st(s)
+    }
+    let e: u32 = p.parse_expr()?
+    let slot: u32 = p.declare(name, mutable)
+    let s: St = st(S_STORE, slot, e, 0, line)
+    s.ty = if ty != 0 { ty } else if is_const { TY_ABSTRACT } else { 0 }
+    p.push_st(s)
+}
+
+priv const ASSIGN_OPS: [str; 11] = ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="]
+priv const ASSIGN_PLAIN: u32 = 255
+priv const ASSIGN_CODES: [u32; 11] = [ASSIGN_PLAIN, B_ADD, B_SUB, B_MUL, B_DIV, B_MOD, B_AND, B_OR, B_XOR, B_SHL, B_SHR]
+
+/// An assignment, `x++`, or a call statement (no trailing `;`).
+/// Returns the statement id and, for a multi-component swizzle write, its index in `log.writes`.
+priv fn Parser.parse_simple(
+    mut p: Parser,
+    mut log: SwizzleLog,
+) -> (u32, Option<u32>) fails { Error } {
+    let line: u64 = p.line()
+    if p.is("let") || p.is("var") || p.is("const") { return (p.parse_decl()?, .None) }
+    let t: Tok = p.peek()
+    if t.kind != T_IDENT { fail serr("expected a statement, found `${p.text(t)}`", line) }
+    let t1: Tok = p.peek_at(1)
+    if t1.kind == T_PUNCT && t1.b - t1.a == 1 && p.src.byte(t1.a) == '(' {
+        let e: u32 = p.parse_expr()?
+        return (p.push_st(st(S_EXPR, e, 0, 0, line)), .None)
+    }
+    let name: str = p.text(t)
+    p.pos += 1
+    let .Some(bi) = p.lookup(name) else {
+        fail serr("cannot assign to `$name` (not a local variable)", line)
+    }
+    if !p.scope[bi].mutable {
+        fail serr("cannot assign to `$name` (only `var` is mutable)", line)
+    }
+    let slot: u32 = p.scope[bi].slot
+    let mask: u32 = 0
+    let lanes: u32 = 0
+    let swz_tok: Tok = t
+    if p.accept(".") {
+        swz_tok = p.peek()
+        let s: str = p.ident()?
+        mask = swizzle(s)
+        if mask == NONE { fail serr("`.$s` is not a swizzle", line) }
+        lanes = s.len().to_u32()
+        let seen: u32 = 0
+        for i in 0..lanes {
+            let bit: u32 = 1u32 << ((mask >> (i * 2)) & 3)
+            if (seen & bit) != 0 {
+                fail serr("`.$s` repeats a swizzle component in assignment", line)
+            }
+            seen = seen | bit
+        }
+    }
+    if p.is("++") || p.is("--") {
+        let op_tok: Tok = p.peek()
+        let minus = p.is("--")
+        p.pos += 1
+        let one: Ex = ex(E_LIT, 0, 0, 0, line)
+        one.lit = vabs_i(1i64)
+        let e: u32 = p.push_ex(one)
+        let s: St = st(S_ASSIGN, slot, e, mask, line)
+        s.n = lanes
+        s.ty = if minus { B_SUB.to_u8() } else { B_ADD.to_u8() }
+        let write: Option<u32> = if lanes >= 2 {
+            .Some(push_swizzle_write(mut log, SwizzleWrite {
+                var_a: t.a.to_u32(), var_b: t.b.to_u32(),
+                swz_a: swz_tok.a.to_u32(), swz_b: swz_tok.b.to_u32(),
+                op_a: op_tok.a.to_u32(), op_b: op_tok.b.to_u32(),
+                rhs_end: p.peek().a.to_u32(),
+                kind: if minus { .Dec } else { .Inc },
+            }))
+        } else { .None }
+        return (p.push_st(s), write)
+    }
+    let found: Option<u64> = for i in 0..ASSIGN_OPS.len() {
+        if p.is(ASSIGN_OPS[i]) { break .Some(i) }
+    } else { .None }
+    let .Some(oi) = found else {
+        fail serr("expected an assignment after `$name`", line)
+    }
+    let op_tok: Tok = p.peek()
+    p.pos += 1
+    let e: u32 = p.parse_expr()?
+    let s: St = st(S_ASSIGN, slot, e, mask, line)
+    s.n = lanes
+    s.ty = ASSIGN_CODES[oi].to_u8()
+    let write: Option<u32> = if lanes >= 2 {
+        .Some(push_swizzle_write(mut log, SwizzleWrite {
+            var_a: t.a.to_u32(), var_b: t.b.to_u32(),
+            swz_a: swz_tok.a.to_u32(), swz_b: swz_tok.b.to_u32(),
+            op_a: op_tok.a.to_u32(), op_b: op_tok.b.to_u32(),
+            rhs_end: p.peek().a.to_u32(),
+            kind: .Assign,
+        }))
+    } else { .None }
+    (p.push_st(s), write)
+}
+
+priv fn Parser.parse_stmt(mut p: Parser, mut log: SwizzleLog) -> u32 fails { Error } {
+    let line: u64 = p.line()
+    if p.accept(";") { return NONE }
+    if p.is("{") { return parse_block_with(mut p, mut log)? }
+    if p.accept("return") {
+        if p.accept(";") { return p.push_st(st(S_RETURN, NONE, 0, 0, line)) }
+        let e: u32 = p.parse_expr()?
+        p.expect(";")?
+        return p.push_st(st(S_RETURN, e, 0, 0, line))
+    }
+    if p.accept("break") {
+        p.expect(";")?
+        return p.push_st(st(S_BREAK, 0, 0, 0, line))
+    }
+    if p.accept("continue") {
+        p.expect(";")?
+        return p.push_st(st(S_CONTINUE, 0, 0, 0, line))
+    }
+    if p.accept("if") { return p.parse_if(line, mut log)? }
+    if p.accept("for") { return p.parse_for(line, mut log)? }
+    if p.accept("while") {
+        let cond: u32 = p.parse_expr()?
+        let body: u32 = parse_block_with(mut p, mut log)?
+        return p.push_st(st(S_LOOP, cond, body, NONE, line))
+    }
+    if p.accept("loop") {
+        let body: u32 = parse_block_with(mut p, mut log)?
+        return p.push_st(st(S_LOOP, NONE, body, NONE, line))
+    }
+    let (s, write) = p.parse_simple(mut log)?
+    p.expect(";")?
+    if write is .Some(wi) {
+        log.edits.push(.Stmt { end: p.toks[p.pos - 1].b.to_u32(), write: wi })
+    }
+    s
+}
+
+/// `for (init; cond; update) body` as a block of the init and a LOOP.
+priv fn Parser.parse_for(mut p: Parser, line: u64, mut log: SwizzleLog) -> u32 fails { Error } {
+    let for_a = p.toks[p.pos - 1].a.to_u32()
+    p.expect("(")?
+    p.open_scope()
+    let init: u32 = NONE
+    let init_kind: ForInit = .Absent
+    let init_semi = p.peek().a.to_u32()
+    if !p.accept(";") {
+        let init_a = p.peek().a.to_u32()
+        let (st_id, write) = p.parse_simple(mut log)?
+        init = st_id
+        p.expect(";")?
+        init_semi = p.toks[p.pos - 1].a.to_u32()
+        init_kind = match write {
+            .Some(wi) => .Swizzle(wi),
+            .None => .Raw(ByteSpan { a: init_a, b: init_semi }),
+        }
+    }
+    let cond: u32 = NONE
+    let cond_span: Option<ByteSpan> = .None
+    let cond_semi = p.peek().a.to_u32()
+    if !p.accept(";") {
+        let cond_a = p.peek().a.to_u32()
+        cond = p.parse_expr()?
+        p.expect(";")?
+        cond_semi = p.toks[p.pos - 1].a.to_u32()
+        cond_span = .Some(ByteSpan { a: cond_a, b: cond_semi })
+    }
+    let upd: u32 = NONE
+    let upd_write: Option<u32> = .None
+    if !p.accept(")") {
+        if p.is("let") || p.is("var") || p.is("const") {
+            fail serr("declaration is not allowed in `for` update", p.line())
+        }
+        let (st_id, write) = p.parse_simple(mut log)?
+        upd = st_id
+        upd_write = write
+        p.expect(")")?
+    }
+    if upd_write is .Some {
+        log.edits.push(.ForHead {
+            for_a,
+            init: init_kind,
+            init_semi,
+            cond: cond_span,
+            cond_semi,
+            body_open_end: p.peek().b.to_u32(),
+        })
+    } else if init_kind is .Swizzle(wi) {
+        log.edits.push(.ForInit { for_a, write: wi })
+    }
+    let body: u32 = parse_block_with(mut p, mut log)?
+    if upd_write is .Some(wi) {
+        log.edits.push(.ForClose {
+            brace_a: p.toks[p.pos - 1].a.to_u32(),
+            scope: if init_kind is .Raw { .Wrapped } else { .Bare },
+            cond: cond_span,
+            update: wi,
+        })
+    }
+    p.close_scope()
+    let lp: u32 = p.push_st(st(S_LOOP, cond, body, upd, line))
+    let items: Vec<u32> = []
+    if init != NONE { items.push(init) }
+    items.push(lp)
+    p.block_of(items, line)
+}
+
+priv fn Parser.parse_if(mut p: Parser, line: u64, mut log: SwizzleLog) -> u32 fails { Error } {
+    p.enter()?
+    let cond: u32 = p.parse_expr()?
+    let then_b: u32 = parse_block_with(mut p, mut log)?
+    let else_b: u32 = NONE
+    if p.accept("else") {
+        if p.is("if") {
+            let l2: u64 = p.line()
+            p.pos += 1
+            let nested: u32 = p.parse_if(l2, mut log)?
+            else_b = p.block_of([nested], l2)
+        } else {
+            else_b = parse_block_with(mut p, mut log)?
+        }
+    }
+    p.depth -= 1
+    p.push_st(st(S_IF, cond, then_b, else_b, line))
+}

@@ -1,0 +1,2853 @@
+/// Regression tests for `@repr(C, union)` undef/poison handling under `ret noundef` (#1214).
+///
+/// 1. `MakeStruct` on a union zero-initializes `%areg_<dst>` before writing the active member.
+/// 2. Reading a union member (`LoadPlace` Copy/Read/Take, `ExtractField`, nested projections,
+///    `SwapPlaces`, `ReadRecTag`, and non-escaping `ByPlace` call arguments) freezes loaded bits;
+///    `bool` loads skip `!range`/`!noundef`, `Unit` yields `i8 0`, and plain `@repr(C)` structs
+///    emit neither `zeroinitializer` nor `freeze`.
+namespace compiler;
+
+/// Shared union fixture types:
+/// 0: u8, 1: u64, 2: @repr(C) Pair { x: u64, y: u64 },
+/// 3: @repr(C, union) U { a: u8, b: u64, p: Pair, flag: bool, z: (), big: [u8; 72] },
+/// 4: bool, 5: (), 6: [u8; 72].
+priv fn u_base_module(seed: u64) -> BirModule {
+    let m = empty_module()
+    m.refs = [tcallee(seed), tlayout(seed + 1), tlayout(seed + 2)]
+    m.types = [
+        ty_scalar(BirScalar.U8),
+        ty_scalar(BirScalar.U64),
+        BirTypeNode.Struct { def: 1 },
+        BirTypeNode.Struct { def: 2 },
+        BirTypeNode.Bool,
+        BirTypeNode.Unit,
+        BirTypeNode.Array { elem: 0, len: 72u32 },
+    ]
+    m.structs = [
+        BirStructDef { def: 1, fields: fields([("x", 1), ("y", 1)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false } },
+        BirStructDef { def: 2, fields: fields([("a", 0), ("b", 1), ("p", 2), ("flag", 4), ("z", 5), ("big", 6)]), field_ranges: no_ranges(), repr: BirRepr.Union },
+    ]
+    m.struct_order = [1, 2]
+    m
+}
+
+priv fn u_wire(m: BirModule) -> BirWire {
+    BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m.clone(), library: Option<AbiPlan>.None }
+}
+
+priv fn u_read_load(dst: u32, place: BirPlace) -> BirInst {
+    let at = place.clone()
+    BirInst { origin: Option.None, op: BirOp.LoadPlace { dst, place: at.clone() }, body_start: 0, body_len: 0, ownership: Option.Some(OwnershipOp.Read { dst, access: BirMem.Root { at }, loan: 0 }) }
+}
+
+priv fn u_take_load(dst: u32, place: BirPlace) -> BirInst {
+    let at = place.clone()
+    BirInst { origin: Option.None, op: BirOp.LoadPlace { dst, place: at.clone() }, body_start: 0, body_len: 0, ownership: Option.Some(OwnershipOp.Take { dst, access: BirMem.Root { at } }) }
+}
+
+priv fn u_emit(m0: BirModule, f: BirFunction) -> str fails { Malformed, BodyGap } {
+    let m = m0.clone()
+    m.functions.push(BirFunctionEntry { def: 0, function: f.clone() })
+    emit_fn_unit(ir_probe_unit(u_wire(m), [])?)?
+}
+
+priv fn u_emit_shard(m0: BirModule, f: BirFunction) -> str fails { Malformed, BodyGap } {
+    let m = m0.clone()
+    m.functions.push(BirFunctionEntry { def: 0, function: f.clone() })
+    let assembly = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: Vec.new() }
+    let shard_md = ShardMetadata.new()
+    let shard_glue: Set<str> = Set.new()
+    let em = emit_fn_unit_in_shard(ir_probe_unit(u_wire(m), [])?, mut shard_md, mut shard_glue)?
+    for r in em.rows { shard_add_row(mut assembly, r)? }
+    shard_finish(assembly, ShardConfig { target: "x86_64-unknown-linux-gnu" })?
+}
+
+test "MakeStruct zeroes a union before storing the active member and ExtractField freezes reads" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        let f_union = ir_probe_fn(0, [], [], 1, [0, 3, 1], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U8, bits: 1 }),
+            ir_probe_inst(BirOp.MakeStruct { dst: 1, struct_hash: 2, fields: [0] }),
+            ir_probe_inst(BirOp.ExtractField { dst: 2, base_ty: 3, base: 1, field_idx: 1 }),
+        ], 2)
+        let ir_union = u_emit(u_base_module(0xD000), f_union)?
+        assert ir_union.contains("define hidden fastcc noundef i64 ")
+        let zero_at = ir_union.find(" zeroinitializer, ptr %areg_1, align 8\n")?
+        let store_at = ir_union.find("store i8 1, ptr %areg_1, align 1")?
+        assert zero_at < store_at && !ir_union.contains("%msf_")
+        assert ir_union.contains(" = freeze i64 %frz_")
+        ir_judge(cc, "union_make_extract", ir_union)?
+
+        let f_plain = ir_probe_fn(0, [], [], 2, [1, 2], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 7 }),
+            ir_probe_inst(BirOp.MakeStruct { dst: 1, struct_hash: 1, fields: [0, 0] }),
+        ], 1)
+        let ir_plain = u_emit(u_base_module(0xD010), f_plain)?
+        assert !ir_plain.contains("zeroinitializer") && !ir_plain.contains("freeze")
+        ir_judge(cc, "union_plain_make", ir_plain)?
+    }
+}
+
+test "LoadPlace freezes scalar, nested, and raw bool union reads while skipping Unit and plain structs" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        let u_param: Vec<BirParam> = [BirParam { name: "u", slot: 0, ty: 3, convention: ParamConvention.Read }]
+        let u_slot: Vec<BirSlot> = [BirSlot { id: 0, name: "u", ty: 3, kind: BirSlotKind.ParamBorrow }]
+        let u_b = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 1, field_ty: 1 }] }
+
+        let ir_copy = u_emit(u_base_module(0xD100), ir_probe_fn(0, u_param.clone(), u_slot.clone(), 1, [1], [ir_probe_copy_load(0, u_b.clone())], 0))?
+        assert ir_copy.contains("define hidden fastcc noundef i64 ") && ir_copy.contains(" = freeze i64 %frz_")
+        ir_judge(cc, "union_load_copy", ir_copy)?
+
+        let ir_read = u_emit(u_base_module(0xD110), ir_probe_fn(0, u_param.clone(), u_slot.clone(), 1, [1], [u_read_load(0, u_b.clone())], 0))?
+        assert ir_read.contains(" = freeze i64 %frz_")
+        ir_judge(cc, "union_load_read", ir_read)?
+
+        let mv_param: Vec<BirParam> = [BirParam { name: "u", slot: 0, ty: 3, convention: ParamConvention.Move }]
+        let mv_slot: Vec<BirSlot> = [BirSlot { id: 0, name: "u", ty: 3, kind: BirSlotKind.ParamValue }]
+        let ir_take = u_emit(u_base_module(0xD120), ir_probe_fn(0, mv_param, mv_slot, 1, [1], [u_take_load(0, u_b)], 0))?
+        assert ir_take.contains(" = freeze i64 %frz_")
+        ir_judge(cc, "union_load_take", ir_take)?
+
+        let nested = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 2, field_ty: 2 }, BirProj.Field { field_idx: 1, field_ty: 1 }] }
+        let ir_nested = u_emit(u_base_module(0xD130), ir_probe_fn(0, u_param.clone(), u_slot.clone(), 1, [1], [ir_probe_copy_load(0, nested)], 0))?
+        assert ir_nested.contains(" = freeze i64 %frz_")
+        ir_judge(cc, "union_load_nested", ir_nested)?
+
+        let u_flag = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 3, field_ty: 4 }] }
+        let ir_bool = u_emit(u_base_module(0xD140), ir_probe_fn(0, u_param.clone(), u_slot.clone(), 4, [4], [ir_probe_copy_load(0, u_flag)], 0))?
+        assert ir_bool.contains(" = load i8, ptr %arg_0, align 1\n")
+        assert ir_bool.contains(" = freeze i8 %frzb_")
+        assert ir_bool.contains(" = trunc i8 %frz_") && ir_bool.contains(" to i1\n")
+        assert !ir_bool.contains("!range") && !ir_bool.contains("!noundef")
+        ir_judge(cc, "union_load_bool", ir_bool)?
+
+        let u_z = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 4, field_ty: 5 }] }
+        let ir_unit = u_emit(u_base_module(0xD150), ir_probe_fn(0, u_param, u_slot, 5, [5], [ir_probe_copy_load(0, u_z)], 0))?
+        assert ir_unit.contains("  ret i8 0\n") && !ir_unit.contains("select i1 true") && !ir_unit.contains("freeze")
+        ir_judge(cc, "union_load_unit", ir_unit)?
+
+        let p_param: Vec<BirParam> = [BirParam { name: "p", slot: 0, ty: 2, convention: ParamConvention.Read }]
+        let p_slot: Vec<BirSlot> = [BirSlot { id: 0, name: "p", ty: 2, kind: BirSlotKind.ParamBorrow }]
+        let p_y = BirPlace { root: 0, projections: [BirProj.Field { field_idx: 1, field_ty: 1 }] }
+        let ir_plain = u_emit(u_base_module(0xD160), ir_probe_fn(0, p_param, p_slot, 1, [1], [ir_probe_copy_load(0, p_y)], 0))?
+        assert !ir_plain.contains("freeze")
+        ir_judge(cc, "union_plain_load", ir_plain)?
+    }
+}
+
+test "aggregate union reads freeze in chunks, loop past 64 bytes, and bypass BorrowPtr aliasing" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        let u_param: Vec<BirParam> = [BirParam { name: "u", slot: 0, ty: 3, convention: ParamConvention.Read }]
+        let u_p = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 2, field_ty: 2 }] }
+        let f_lend = ir_probe_fn(0, u_param.clone(), [
+            BirSlot { id: 0, name: "u", ty: 3, kind: BirSlotKind.ParamBorrow },
+            BirSlot { id: 1, name: "tmp", ty: 2, kind: BirSlotKind.Temp, ownership: BirSlotOwn.LendingTemp { loan: 0 } },
+        ], 1, [2, 1], [
+            u_read_load(0, u_p),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 1, projections: [] }, src: 0 }),
+            ir_probe_copy_load(1, BirPlace { root: 1, projections: [BirProj.Field { field_idx: 1, field_ty: 1 }] }),
+        ], 1)
+        let no_rc = RcFlags { borrowed: false, needs_zero: false }
+        let br_rc = RcFlags { borrowed: true, needs_zero: false }
+        let no_io = InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] }
+        f_lend.counted = Option.Some(FnOwnership { regs: [br_rc, no_rc], slots: [no_rc, br_rc], blocks: [BlockOwnership { dead_on_entry: [], entry: [SlotState.Init, SlotState.Uninit], insts: Vec.filled(3, no_io) }] })
+        let ir_lend = u_emit(u_base_module(0xD200), f_lend)?
+        assert ir_lend.contains(" = freeze <8 x i8> %fzl_") && !ir_lend.contains("freeze i64") && !ir_lend.contains("fz_hdr_")
+        assert !ir_lend.contains("store ptr %arg_0")
+        ir_judge(cc, "union_agg_pair_lend", ir_lend)?
+
+        let u_big = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 5, field_ty: 6 }] }
+        let f_big = ir_probe_fn(0, u_param, [
+            BirSlot { id: 0, name: "u", ty: 3, kind: BirSlotKind.ParamBorrow },
+            BirSlot { id: 1, name: "buf", ty: 6, kind: BirSlotKind.Local },
+        ], 0, [6, 1, 0], [
+            ir_probe_copy_load(0, u_big),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 1, projections: [] }, src: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_copy_load(2, BirPlace { root: 1, projections: [BirProj.Index { index: 1, elem_ty: 0, bounds: Bounds.Proved }] }),
+        ], 2)
+        let ir_big = u_emit(u_base_module(0xD210), f_big)?
+        assert ir_big.contains("fz_hdr_") && ir_big.contains("getelementptr inbounds <8 x i8>") && ir_big.contains(" = freeze <8 x i8> %fzl_") && !ir_big.contains("freeze i64")
+        ir_judge(cc, "union_agg_big_loop", ir_big)?
+    }
+}
+
+test "union SwapPlaces, ReadRecTag, and ByPlace call arguments freeze before leaving the union" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        let io_param: Vec<BirParam> = [BirParam { name: "u", slot: 0, ty: 3, convention: ParamConvention.Inout }]
+        let u_b = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 1, field_ty: 1 }] }
+        let f_swap = ir_probe_fn(0, io_param.clone(), [
+            BirSlot { id: 0, name: "u", ty: 3, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "x", ty: 1, kind: BirSlotKind.Local },
+        ], 1, [1, 1], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 1, projections: [] }, src: 0 }),
+            ir_probe_inst(BirOp.SwapPlaces { a: u_b.clone(), b: BirPlace { root: 1, projections: [] } }),
+            ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ], 1)
+        let ir_swap = u_emit(u_base_module(0xD300), f_swap)?
+        assert ir_swap.contains(" = freeze i64 %swa_")
+        assert !ir_swap.contains("%swbf_") && ir_swap.contains("store i64 %swb_") && ir_swap.contains("store i64 %swaf_")
+        ir_judge(cc, "union_swap", ir_swap)?
+
+        let m_call = u_base_module(0xD310)
+        m_call.refs.push(tcallee(0xD313))
+        let get_y = ir_probe_fn(3, [BirParam { name: "p", slot: 0, ty: 2, convention: ParamConvention.Read }], [BirSlot { id: 0, name: "p", ty: 2, kind: BirSlotKind.ParamBorrow }], 1, [1], [
+            ir_probe_copy_load(0, BirPlace { root: 0, projections: [BirProj.Field { field_idx: 1, field_ty: 1 }] }),
+        ], 0)
+        m_call.functions.push(BirFunctionEntry { def: 3, function: get_y })
+        let f_rcall = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 3, convention: ParamConvention.Read }], [BirSlot { id: 0, name: "u", ty: 3, kind: BirSlotKind.ParamBorrow }], 1, [1], [
+            ir_probe_inst(BirOp.Call { dst: 0, callee: 3, args: [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 2, field_ty: 2 }] }, convention: ParamConvention.Read }] }),
+        ], 0)
+        let ir_rcall = u_emit(m_call, f_rcall)?
+        assert ir_rcall.contains("%fzarg_") && ir_rcall.contains(" = freeze <8 x i8> %fzl_")
+        ir_judge(cc, "union_byplace_read_call", ir_rcall)?
+
+        let m_io = u_base_module(0xD320)
+        m_io.refs.push(tcallee(0xD323))
+        let touch = ir_probe_fn(3, [BirParam { name: "x", slot: 0, ty: 1, convention: ParamConvention.Inout }], [BirSlot { id: 0, name: "x", ty: 1, kind: BirSlotKind.ParamInout }], 1, [1], [
+            ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ], 0)
+        m_io.functions.push(BirFunctionEntry { def: 3, function: touch })
+        let f_icall = ir_probe_fn(0, io_param, [BirSlot { id: 0, name: "u", ty: 3, kind: BirSlotKind.ParamInout }], 1, [1], [
+            ir_probe_inst(BirOp.Call { dst: 0, callee: 3, args: [BirCallArg.ByPlace { place: u_b, convention: ParamConvention.Inout }] }),
+        ], 0)
+        let ir_icall = u_emit(m_io, f_icall)?
+        assert ir_icall.contains(" = freeze <8 x i8> %fzl_") && !ir_icall.contains("%fzarg_")
+        ir_judge(cc, "union_byplace_inout_call", ir_icall)?
+
+        let m_tag = empty_module()
+        m_tag.refs = [tcallee(0xD330), tlayout(0xD331), tlayout(0xD332)]
+        m_tag.types = [ty_scalar(BirScalar.U8), ty_scalar(BirScalar.U64), ty_enum(1), BirTypeNode.Struct { def: 2 }]
+        m_tag.enums = [BirEnumDef { def: 1, variants: [variant("A", [], no_ranges()), variant("B", fields([("v", 1)]), no_ranges())], group: [] }]
+        m_tag.enum_order = [1]
+        m_tag.structs = [BirStructDef { def: 2, fields: fields([("a", 0), ("e", 2)]), field_ranges: no_ranges(), repr: BirRepr.Union }]
+        m_tag.struct_order = [2]
+        let f_tag = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 3, convention: ParamConvention.Read }], [BirSlot { id: 0, name: "u", ty: 3, kind: BirSlotKind.ParamBorrow }], 0, [0], [
+            ir_probe_inst(BirOp.ReadRecTag { dst: 0, enum_hash: 1, place: BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 1, field_ty: 2 }] } }),
+        ], 0)
+        let ir_tag = u_emit(m_tag, f_tag)?
+        assert ir_tag.contains(" = freeze i8 %frz_")
+        ir_judge(cc, "union_read_rec_tag", ir_tag)?
+    }
+}
+
+/// Extended FFI/padding union fixture:
+/// 0: (), 1: u8, 2: u32, 3: u64, 4: bool,
+/// 5: @repr(C) Padded { a: u8, b: u32 } (def 1, 8B align 4, 3B interior pad),
+/// 6: @repr(C) Pair { x: u64, y: u64 } (def 2, 16B align 8, no union),
+/// 7: @repr(target_int(Long, unsigned)) CULong { v: u64 } (def 3, 8B align 8),
+/// 8: @repr(transparent) Handle { raw: u64 } (def 4, 8B align 8),
+/// 9: @repr(C, union) PureU { a: u8, b: u64, pad: Padded } (def 5, 8B align 8, no bool/enum),
+/// 10: @repr(C, union) ArgU { b: u64, flag: bool, pad: Padded, ti: CULong, h: Handle } (def 6, 8B align 8),
+/// 11: [PureU], 12: [u8; 72], 13: @repr(C, union) BigU { a: u8, big: [u8; 72] } (def 7, 72B align 1).
+priv fn u_ffi_module(seed: u64) -> BirModule {
+    let m = empty_module()
+    m.refs = [
+        tcallee(seed),
+        tlayout(seed + 1), tlayout(seed + 2), tlayout(seed + 3), tlayout(seed + 4),
+        tlayout(seed + 5), tlayout(seed + 6), tlayout(seed + 7),
+    ]
+    m.types = [
+        BirTypeNode.Unit,
+        ty_scalar(BirScalar.U8),
+        ty_scalar(BirScalar.U32),
+        ty_scalar(BirScalar.U64),
+        BirTypeNode.Bool,
+        BirTypeNode.Struct { def: 1 },
+        BirTypeNode.Struct { def: 2 },
+        BirTypeNode.Struct { def: 3 },
+        BirTypeNode.Struct { def: 4 },
+        BirTypeNode.Struct { def: 5 },
+        BirTypeNode.Struct { def: 6 },
+        ty_slice(9),
+        BirTypeNode.Array { elem: 1, len: 72u32 },
+        BirTypeNode.Struct { def: 7 },
+    ]
+    m.structs = [
+        BirStructDef { def: 1, fields: fields([("a", 1), ("b", 2)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false } },
+        BirStructDef { def: 2, fields: fields([("x", 3), ("y", 3)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false } },
+        BirStructDef { def: 3, fields: fields([("v", 3)]), field_ranges: no_ranges(), repr: BirRepr.TargetInt { kind: CTargetIntKind.Long, signed: false } },
+        BirStructDef { def: 4, fields: [BirField { name: "raw", ty: 3, private: true }], field_ranges: no_ranges(), repr: BirRepr.Transparent },
+        BirStructDef { def: 5, fields: fields([("a", 1), ("b", 3), ("pad", 5)]), field_ranges: no_ranges(), repr: BirRepr.Union },
+        BirStructDef { def: 6, fields: fields([("b", 3), ("flag", 4), ("pad", 5), ("ti", 7), ("h", 8)]), field_ranges: no_ranges(), repr: BirRepr.Union },
+        BirStructDef { def: 7, fields: fields([("a", 1), ("big", 12)]), field_ranges: no_ranges(), repr: BirRepr.Union },
+    ]
+    m.struct_order = [1, 2, 3, 4, 5, 6, 7]
+    m
+}
+
+priv fn u_emit_target(m0: BirModule, target: str, f: BirFunction) -> str fails { Malformed, BodyGap } {
+    let m = m0.clone()
+    m.functions.push(BirFunctionEntry { def: 0, function: f.clone() })
+    let w = BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+    emit_fn_unit(ir_probe_unit(w, [])?)?
+}
+
+priv fn u_stores_to(ir: str, ptr: str) -> bool {
+    let needle = ", ptr $ptr,"
+    for line in ir.split("\n") {
+        if line.starts_with("  store ") && line.contains(needle) { return true }
+    }
+    false
+}
+
+
+priv fn u_csig(symbol: str, params: Vec<CParam>, ret: CRet) -> CSignature {
+    CSignature { symbol: symbol.clone(), kind: FfiKind.Plain, params: params.clone(), ret: ret.clone(), errno: false, variadic_from: Option<u8>.None, callbacks: [] }
+}
+
+priv fn u_noop_fn(param_ty: u32, conv: ParamConvention) -> BirFunction {
+    let kind = match conv {
+        ParamConvention.Read => BirSlotKind.ParamBorrow,
+        ParamConvention.Inout => BirSlotKind.ParamInout,
+        ParamConvention.Move => BirSlotKind.ParamValue,
+    }
+    ir_probe_fn(0, [BirParam { name: "x", slot: 0, ty: param_ty, convention: conv }], [BirSlot { id: 0, name: "x", ty: param_ty, kind }], 0, [0], [
+        ir_probe_const(0, BirLiteral.Unit),
+    ], 0)
+}
+
+test "SwapPlaces handles opposite-side scalar, padded struct temp copy, and masked union bool" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        // !fa && fb scalar swap
+        let u_b = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 0, field_ty: 3 }] }
+        let x_slot = BirPlace { root: 1, projections: [] }
+        let f_rev = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 10, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "u", ty: 10, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "x", ty: 3, kind: BirSlotKind.Local },
+        ], 3, [3, 3], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 9 }),
+            ir_probe_inst(BirOp.StorePlace { place: x_slot.clone(), src: 0 }),
+            ir_probe_inst(BirOp.SwapPlaces { a: x_slot.clone(), b: u_b }),
+            ir_probe_copy_load(1, x_slot),
+        ], 1)
+        let ir_rev = u_emit(u_ffi_module(0xD400), f_rev)?
+        assert ir_rev.contains(" = freeze i64 %swb_") && !ir_rev.contains("%swaf_") && ir_rev.contains("store i64 %swbf_")
+        ir_judge(cc, "union_swap_rev", ir_rev)?
+
+        // Padded struct swap uses entry-block temp alloca + chunked push_frozen_copy (not aggregate freeze)
+        let u_pad = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 2, field_ty: 5 }] }
+        let p_slot = BirPlace { root: 1, projections: [] }
+        let f_pad = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 10, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "u", ty: 10, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "p", ty: 5, kind: BirSlotKind.Local },
+        ], 0, [1, 2, 5, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U8, bits: 1 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U32, bits: 2 }),
+            ir_probe_inst(BirOp.MakeStruct { dst: 2, struct_hash: 1, fields: [0, 1] }),
+            ir_probe_inst(BirOp.StorePlace { place: p_slot.clone(), src: 2 }),
+            ir_probe_inst(BirOp.SwapPlaces { a: u_pad, b: p_slot }),
+            ir_probe_const(3, BirLiteral.Unit),
+        ], 3)
+        let ir_pad = u_emit(u_ffi_module(0xD410), f_pad)?
+        assert ir_pad.contains("%swtmp_") && ir_pad.contains(" = freeze <8 x i8> %fzl_") && !ir_pad.contains(" = freeze %S_")
+        ir_judge(cc, "union_swap_padded", ir_pad)?
+
+        // Union bool swap loads raw i8 (no !range/!noundef), freezes, and masks with `and i8 ..., 1`
+        let u_flag = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 1, field_ty: 4 }] }
+        let b_slot = BirPlace { root: 1, projections: [] }
+        let f_bool = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 10, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "u", ty: 10, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "b", ty: 4, kind: BirSlotKind.Local },
+        ], 4, [4, 4], [
+            ir_probe_const(0, BirLiteral.Bool { value: true }),
+            ir_probe_inst(BirOp.StorePlace { place: b_slot.clone(), src: 0 }),
+            ir_probe_inst(BirOp.SwapPlaces { a: u_flag, b: b_slot.clone() }),
+            ir_probe_copy_load(1, b_slot),
+        ], 1)
+        let ir_bool = u_emit(u_ffi_module(0xD420), f_bool)?
+        assert ir_bool.contains(" = freeze i8 %swa_") && ir_bool.contains(" = and i8 %swaf_") && !ir_bool.contains("%swbf_")
+        for line in ir_bool.split("\n") {
+            if line.contains("%swa_") || line.contains("%swb_") { assert !line.contains("!range") && !line.contains("!noundef") }
+        }
+        ir_judge(cc, "union_swap_bool", ir_bool)?
+    }
+}
+
+/// Builds and ownership-verifies a single-block `SwapPlaces` probe with `ParamInout` slots.
+priv fn verified_swap_unit(
+    m0: BirModule, target: str, param_ty: u32, param_count: u64, swaps: Vec<(BirPlace, BirPlace)>,
+) -> UnitInput fails { Malformed, BodyGap, blood.prove.BirFault } {
+    let params: Vec<BirParam> = []
+    let slots: Vec<BirSlot> = []
+    for i in 0..param_count {
+        let id = i.to_u32()
+        let name = "p$i"
+        params.push(BirParam { name: name.clone(), slot: id, ty: param_ty, convention: .Inout })
+        slots.push(BirSlot { id, name, ty: param_ty, kind: .ParamInout })
+    }
+    let insts: Vec<BirInst> = []
+    for (a, b) in swaps {
+        insts.push(ir_probe_inst(.SwapPlaces { a: a.clone(), b: b.clone() }))
+    }
+    insts.push(ir_probe_const(0, .Unit))
+    let f = ir_probe_fn(0, params, slots, 0, [0], insts, 0)
+    if std.mem.replace(mut f.counted, .None) is .Some(own) {
+        let updated = own
+        updated.blocks[0].entry = Vec.filled(param_count, .Init)
+        f.counted = .Some(move updated)
+    }
+    let m = m0.clone()
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let wire = BirWire {
+        target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 65536,
+        unchecked_bounds: false, module: m, library: .None,
+    }
+    let unit = ir_probe_unit(wire, [])?
+    blood.prove.check_direct_unit(unit)?
+    unit
+}
+
+test "SwapPlaces byte-copies non-union aggregates with lifetime-scoped temp and memmove" {
+    // 0: (), 1: u8, 2: u32, 3: u64, 4: str, 5: Padded { u8, u32 } (8 B),
+    // 6: Large { Empty, Text(str), Triple(u64, u64, u64) } (32 B, [3 x i64] carrier),
+    // 7: Small { A, B, Num(u64) } (16 B WordPair), 8: Tag { A, B } (fieldless),
+    // 9: @repr(transparent) Handle { priv raw: u64 }, 10: @repr(C) Holder { h: Handle }.
+    let m = empty_module()
+    m.refs = [
+        tcallee(0xD430), tlayout(0xD431), tlayout(0xD432), tlayout(0xD433),
+        tlayout(0xD434), tlayout(0xD435), tlayout(0xD436),
+    ]
+    m.types = [
+        .Unit,
+        ty_scalar(.U8),
+        ty_scalar(.U32),
+        ty_scalar(.U64),
+        .Str,
+        .Struct(1),
+        .Enum(2),
+        .Enum(3),
+        .Enum(4),
+        .Struct(5),
+        .Struct(6),
+    ]
+    m.structs = [
+        BirStructDef { def: 1, fields: fields([("a", 1), ("b", 2)]), field_ranges: no_ranges(), repr: .C { nopad: false } },
+        BirStructDef { def: 5, fields: [BirField { name: "raw", ty: 3, private: true }], field_ranges: no_ranges(), repr: .Transparent },
+        BirStructDef { def: 6, fields: fields([("h", 9)]), field_ranges: no_ranges(), repr: .C { nopad: false } },
+    ]
+    m.struct_order = [1, 5, 6]
+    m.enums = [
+        BirEnumDef {
+            def: 2,
+            variants: [
+                variant("Empty", [], no_ranges()),
+                variant("Text", fields([("s", 4)]), no_ranges()),
+                variant("Triple", fields([("x", 3), ("y", 3), ("z", 3)]), no_ranges()),
+            ],
+            group: [],
+        },
+        BirEnumDef {
+            def: 3,
+            variants: [
+                variant("A", [], no_ranges()),
+                variant("B", [], no_ranges()),
+                variant("Num", fields([("n", 3)]), no_ranges()),
+            ],
+            group: [],
+        },
+        BirEnumDef {
+            def: 4,
+            variants: [variant("A", [], no_ranges()), variant("B", [], no_ranges())],
+            group: [],
+        },
+    ]
+    m.enum_order = [2, 3, 4]
+
+    let x64 = "x86_64-unknown-linux-gnu"
+    let p0 = BirPlace { root: 0, projections: [] }
+    let p1 = BirPlace { root: 1, projections: [] }
+
+    // 1. Pointer-bearing > 16 B tagged enum: avoids typed load/store over `[3 x i64]` carrier.
+    let probe_memo = emit_memo(m)
+    let large_head = tagged_enum_head(m, mut probe_memo, 2) ?? fail BodyGap { reason: "expected tagged enum" }
+    assert enum_head_typedef_row(large_head).text.contains("= type { i8, [3 x i64] }")
+    let u_large = verified_swap_unit(m, x64, 6, 2, [(p0.clone(), p1.clone())])?
+    let ir_large = emit_fn_unit(u_large)?
+    assert ir_large.contains("  %swtmp_0 = alloca [32 x i8], align 8\n")
+    let ls = ir_large.find("  call void @llvm.lifetime.start.p0(i64 32, ptr %swtmp_0)")?
+    let mc1 = ir_large.find("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %swtmp_0, ptr nonnull align 8 %arg_0, i64 32, i1 false)")?
+    let mv = ir_large.find("  call void @llvm.memmove.p0.p0.i64(ptr nonnull align 8 %arg_0, ptr nonnull align 8 %arg_1, i64 32, i1 false)")?
+    let mc2 = ir_large.find("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %arg_1, ptr nonnull align 8 %swtmp_0, i64 32, i1 false)")?
+    let le = ir_large.find("  call void @llvm.lifetime.end.p0(i64 32, ptr %swtmp_0)")?
+    assert ls < mc1
+    assert mc1 < mv
+    assert mv < mc2
+    assert mc2 < le
+    assert !ir_large.contains("%swa_")
+    assert !ir_large.contains("load %E_")
+    assert !ir_large.contains("store %E_")
+    assert !ir_large.contains("freeze")
+    assert std.text.count(ir_large, "declare void @llvm.lifetime.start.p0(") == 1
+    assert std.text.count(ir_large, "declare void @llvm.lifetime.end.p0(") == 1
+    assert std.text.count(ir_large, "declare void @llvm.memmove.p0.p0.i64(") == 1
+
+    // 2. Self-swap (pa == pb) and repeated swap in one function: memmove keeps overlap defined,
+    // unit emission deduplicates lifetime declarations within a unit, and shard assembly
+    // deduplicates them across two distinct swap units.
+    let u_self = verified_swap_unit(m, x64, 6, 1, [(p0.clone(), p0.clone()), (p0.clone(), p0.clone())])?
+    let ir_self = emit_fn_unit(u_self)?
+    assert std.text.count(ir_self, "call void @llvm.memmove.p0.p0.i64(ptr nonnull align 8 %arg_0, ptr nonnull align 8 %arg_0, i64 32, i1 false)") == 2
+    assert !ir_self.contains("call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %arg_0, ptr nonnull align 8 %arg_0")
+    assert std.text.count(ir_self, "declare void @llvm.lifetime.start.p0(") == 1
+    assert std.text.count(ir_self, "declare void @llvm.lifetime.end.p0(") == 1
+    let m_second = m.clone()
+    m_second.refs[0] = tcallee(0xD439)
+    let u_second = verified_swap_unit(m_second, x64, 6, 2, [(p0.clone(), p1.clone())])?
+    let assembly = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: Vec.new() }
+    let shard_md = ShardMetadata.new()
+    let shard_glue: Set<str> = Set.new()
+    let em_self = emit_fn_unit_in_shard(u_self, mut shard_md, mut shard_glue)?
+    let em_second = emit_fn_unit_in_shard(u_second, mut shard_md, mut shard_glue)?
+    for r in em_self.rows { shard_add_row(mut assembly, r)? }
+    for r in em_second.rows { shard_add_row(mut assembly, r)? }
+    let ir_shard = shard_finish(assembly, ShardConfig { target: x64.clone() })?
+    assert std.text.count(ir_shard, "define hidden fastcc ") == 2
+    assert std.text.count(ir_shard, "declare void @llvm.lifetime.start.p0(") == 1
+    assert std.text.count(ir_shard, "declare void @llvm.lifetime.end.p0(") == 1
+
+    // 3. 16 B WordPair enum and 8 B padded struct also byte-copy with exact size and alignment.
+    let u_small = verified_swap_unit(m, x64, 7, 2, [(p0.clone(), p1.clone())])?
+    let ir_small = emit_fn_unit(u_small)?
+    assert ir_small.contains("  %swtmp_0 = alloca [16 x i8], align 8\n")
+    assert ir_small.contains("call void @llvm.memmove.p0.p0.i64(ptr nonnull align 8 %arg_0, ptr nonnull align 8 %arg_1, i64 16, i1 false)")
+    assert !ir_small.contains("%swa_")
+
+    let u_pad = verified_swap_unit(m, x64, 5, 2, [(p0.clone(), p1.clone())])?
+    let ir_pad = emit_fn_unit(u_pad)?
+    assert ir_pad.contains("  %swtmp_0 = alloca [8 x i8], align 4\n")
+    assert ir_pad.contains("call void @llvm.memmove.p0.p0.i64(ptr nonnull align 4 %arg_0, ptr nonnull align 4 %arg_1, i64 8, i1 false)")
+    assert !ir_pad.contains("load %S_")
+    assert !ir_pad.contains("store %S_")
+    assert !ir_pad.contains("freeze")
+
+    // 4. Compact 32-bit C handle field (ca = Some(1)) copies 4 bytes at align 4 on wasm32.
+    let h0 = BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 9 }] }
+    let h1 = BirPlace { root: 1, projections: [.Field { field_idx: 0, field_ty: 9 }] }
+    let u_w32 = verified_swap_unit(m, "wasm32-unknown-unknown", 10, 2, [(h0, h1)])?
+    let ir_w32 = emit_fn_unit(u_w32)?
+    let w32_alloca_ok = for line in std.text.lines(ir_w32) {
+        if line.starts_with("  %swtmp_") && line.ends_with(" = alloca [4 x i8], align 4") {
+            break true
+        }
+    } else { false }
+    assert w32_alloca_ok
+    assert std.text.count(ir_w32, "call void @llvm.memmove.p0.p0.i64(") == 1
+    let w32_memmove_ok = for line in std.text.lines(ir_w32) {
+        if line.starts_with("  call void @llvm.memmove.p0.p0.i64(ptr nonnull align 4 ")
+            && line.contains(", ptr nonnull align 4 ")
+            && line.ends_with(", i64 4, i1 false)") {
+            break true
+        }
+    } else { false }
+    assert w32_memmove_ok
+    assert !ir_w32.contains("%swa_")
+
+    // 5. Scalars and fieldless enums (!uses_reg_cell) stay direct load/store with no temp alloca.
+    let u_u64 = verified_swap_unit(m, x64, 3, 2, [(p0.clone(), p1.clone())])?
+    let ir_u64 = emit_fn_unit(u_u64)?
+    assert ir_u64.contains("%swa_0 = load i64, ptr %arg_0, align 8")
+    assert !ir_u64.contains("%swtmp_")
+    assert !ir_u64.contains("llvm.lifetime.start")
+
+    let u_tag = verified_swap_unit(m, x64, 8, 2, [(p0, p1)])?
+    let ir_tag = emit_fn_unit(u_tag)?
+    assert ir_tag.contains("%swa_0 = load i8, ptr %arg_0, align 1")
+    assert !ir_tag.contains("%swtmp_")
+    assert !ir_tag.contains("llvm.lifetime.start")
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "swap_agg_large_enum", ir_large)?
+        ir_judge(cc, "swap_agg_self_double", ir_self)?
+        ir_judge(cc, "swap_agg_self_shard", ir_shard)?
+        ir_judge(cc, "swap_agg_small_enum", ir_small)?
+        ir_judge(cc, "swap_agg_padded", ir_pad)?
+        ir_judge(cc, "swap_agg_compact_w32", ir_w32)?
+        ir_judge(cc, "swap_scalar_u64", ir_u64)?
+        ir_judge(cc, "swap_scalar_tag", ir_tag)?
+    }
+}
+
+/// Returns the `BodyGap` reason from `emit_fn_unit`, or `""` when emission succeeds.
+priv fn emit_swap_gap(unit: UnitInput) -> str fails { Malformed } {
+    try {
+        let _ = emit_fn_unit(unit)?
+        ""
+    } catch {
+        BodyGap { reason } => reason
+        Malformed { at } => fail Malformed { at }
+    }
+}
+
+test "SwapPlaces charges aggregate temporaries against cumulative and wasm32 stack limits" {
+    // 0: (), 1: u8, 2: u64, 3: [u8; 16777216] (exact 16 MiB), 4: [u8; 16777217] (16 MiB + 1),
+    // 5: [u8; 9000000], 6: [u8; 1048576] (1 MiB), 7: [u8; 600000],
+    // 8: @repr(transparent) Handle { priv raw: u64 },
+    // 9: [Handle; 200000] (800,000 B compact vs 1,600,000 B Blood),
+    // 10: [Handle; 262144] (1,048,576 B compact),
+    // 11: @repr(C) CompactOk { arr: [Handle; 200000] },
+    // 12: @repr(C) CompactOver { arr: [Handle; 262144] },
+    // 13: [u8; 1048560] (1 MiB - 16), 14: [u8; 1048575] (1 MiB - 1),
+    // 15: @align(64) Aligned64 { x: u64 } (64 B, align 64),
+    // 16: [u8; 1048448], 17: [u8; 1048449], 18: [u8; 1048511].
+    let m = empty_module()
+    m.refs = [tcallee(0xD440), tlayout(0xD441), tlayout(0xD442), tlayout(0xD443), tlayout(0xD444)]
+    m.types = [
+        .Unit,
+        ty_scalar(.U8),
+        ty_scalar(.U64),
+        .Array { elem: 1, len: MAX_STACK_FRAME_BYTES.to_u32() },
+        .Array { elem: 1, len: (MAX_STACK_FRAME_BYTES + 1).to_u32() },
+        .Array { elem: 1, len: 9000000 },
+        .Array { elem: 1, len: 1048576 },
+        .Array { elem: 1, len: 600000 },
+        .Struct(1),
+        .Array { elem: 8, len: 200000 },
+        .Array { elem: 8, len: 262144 },
+        .Struct(2),
+        .Struct(3),
+        .Array { elem: 1, len: 1048560 },
+        .Array { elem: 1, len: 1048575 },
+        .Struct(4),
+        .Array { elem: 1, len: 1048448 },
+        .Array { elem: 1, len: 1048449 },
+        .Array { elem: 1, len: 1048511 },
+    ]
+    m.structs = [
+        BirStructDef { def: 1, fields: [BirField { name: "raw", ty: 2, private: true }], field_ranges: no_ranges(), repr: .Transparent },
+        BirStructDef { def: 2, fields: fields([("arr", 9)]), field_ranges: no_ranges(), repr: .C { nopad: false } },
+        BirStructDef { def: 3, fields: fields([("arr", 10)]), field_ranges: no_ranges(), repr: .C { nopad: false } },
+        BirStructDef { def: 4, fields: fields([("x", 2)]), field_ranges: no_ranges(), align: 64 },
+    ]
+    m.struct_order = [1, 2, 3, 4]
+
+    let x64 = "x86_64-unknown-linux-gnu"
+    let w32 = "wasm32-unknown-unknown"
+    let p0 = BirPlace { root: 0, projections: [] }
+    let p1 = BirPlace { root: 1, projections: [] }
+
+    // x86_64: exact 16 MiB fits; 16 MiB + 1 is rejected.
+    let u_exact = verified_swap_unit(m, x64, 3, 2, [(p0.clone(), p1.clone())])?
+    let ir_exact = emit_fn_unit(u_exact)?
+    assert ir_exact.contains("  %swtmp_0 = alloca [16777216 x i8], align 1\n")
+
+    let u_over = verified_swap_unit(m, x64, 4, 2, [(p0.clone(), p1.clone())])?
+    let over_msg = emit_swap_gap(u_over)?
+    assert over_msg.contains("swap temporary: stack frame size")
+
+    // x86_64 cumulative: one 9 MB swap fits; two 9 MB swaps exceed 16 MiB.
+    let u_one9 = verified_swap_unit(m, x64, 5, 2, [(p0.clone(), p1.clone())])?
+    let _ = emit_fn_unit(u_one9)?
+    let u_two9 = verified_swap_unit(m, x64, 5, 2, [(p0.clone(), p1.clone()), (p0.clone(), p1.clone())])?
+    let two9_msg = emit_swap_gap(u_two9)?
+    assert two9_msg.contains("swap temporary: stack frame size")
+
+    // x86_64 cumulative with an owned local slot (9 MB local + 9 MB swap temp > 16 MiB).
+    let f_loc = u_one9.function.clone()
+    f_loc.slots.push(BirSlot { id: 2, name: "loc", ty: 5, kind: .Local })
+    let memo_loc = emit_memo(m)
+    let abi_loc = for_function(m, mut memo_loc.abi, f_loc)
+    let fe_loc = FnEmitter {
+        frame: ValueFrame { slots: [], regs: [], next: 0 },
+        key: tsym(0xD440), traps: trap_table(), glue: [], states: [], moved: [], at: .None,
+    }
+    let ops_loc: Vec<BirOp> = [.SwapPlaces { a: p0.clone(), b: p1.clone() }]
+    let homes_loc = FrameHomes { regs: [.ScratchAlloca], slots: [.Own, .Own, .Own] }
+    let out_loc = ""
+    let loc_msg = try {
+        let _ = fn_allocas(mut out_loc, fe_loc, m, mut memo_loc, f_loc, abi_loc, ops_loc, homes_loc)?
+        ""
+    } catch { BodyGap { reason } => reason }
+    assert loc_msg.contains("swap temporary: stack frame size")
+
+    // wasm32: 1 MiB - 16 fits; 1 MiB - 1 (16-byte-rounded to 1 MiB), 1 MiB, and two 600 KB swaps
+    // hit the 1 MiB stack reservation.
+    let u_w32_fit = verified_swap_unit(m, w32, 13, 2, [(p0.clone(), p1.clone())])?
+    let _ = emit_fn_unit(u_w32_fit)?
+    let u_w32_m1 = verified_swap_unit(m, w32, 14, 2, [(p0.clone(), p1.clone())])?
+    let w32_m1_msg = emit_swap_gap(u_w32_m1)?
+    assert w32_m1_msg.contains("swap temporary exceeds the wasm32 stack")
+
+    let u_w32_over = verified_swap_unit(m, w32, 6, 2, [(p0.clone(), p1.clone())])?
+    let w32_over_msg = emit_swap_gap(u_w32_over)?
+    assert w32_over_msg.contains("swap temporary exceeds the wasm32 stack")
+
+    let u_w32_one = verified_swap_unit(m, w32, 7, 2, [(p0.clone(), p1.clone())])?
+    let _ = emit_fn_unit(u_w32_one)?
+    let u_w32_two = verified_swap_unit(m, w32, 7, 2, [(p0.clone(), p1.clone()), (p0.clone(), p1.clone())])?
+    let w32_two_msg = emit_swap_gap(u_w32_two)?
+    assert w32_two_msg.contains("swap temporary exceeds the wasm32 stack")
+
+    // wasm32 over-aligned cumulative frame: 64 B @align(64) local (48 B realignment slack) plus
+    // 1,048,448 B swap fits (1,048,560 B worst), while 1,048,449 B (1,048,513 B raw, 1,048,624 B
+    // worst) and 1,048,511 B (1,048,575 B raw, 1,048,624 B worst) are rejected.
+    let memo_al_chk = emit_memo_at(m, .B32)
+    let al64_sa = type_size_align(m, mut memo_al_chk.abi, 15)
+    assert al64_sa.size == 64
+    assert al64_sa.align == 64
+    let al_cases: [(u32, bool); 3] = [(16, false), (17, true), (18, true)]
+    for (swap_ty, want_reject) in al_cases {
+        let u_al = verified_swap_unit(m, w32, swap_ty, 2, [(p0.clone(), p1.clone())])?
+        let f_al = u_al.function.clone()
+        f_al.slots.push(BirSlot { id: 2, name: "al", ty: 15, kind: .Local })
+        let memo_al = emit_memo_at(m, .B32)
+        let abi_al = for_function(m, mut memo_al.abi, f_al)
+        let fe_al = FnEmitter {
+            frame: ValueFrame { slots: [], regs: [], next: 0 },
+            key: tsym(0xD440), traps: trap_table(), glue: [], states: [], moved: [], at: .None,
+            ptr_width: .B32,
+        }
+        let ops_al: Vec<BirOp> = [.SwapPlaces { a: p0.clone(), b: p1.clone() }]
+        let homes_al = FrameHomes { regs: [.ScratchAlloca], slots: [.Own, .Own, .Own] }
+        let out_al = ""
+        let al_msg = try {
+            let _ = fn_allocas(mut out_al, fe_al, m, mut memo_al, f_al, abi_al, ops_al, homes_al)?
+            ""
+        } catch { BodyGap { reason } => reason }
+        if want_reject {
+            assert al_msg.contains("swap temporary exceeds the wasm32 stack")
+        } else {
+            assert al_msg == ""
+        }
+    }
+
+    // wasm32 compact C handle arrays charge actual 4-byte storage (800 KB fits, 1 MiB rejected).
+    let c0_ok = BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 9 }] }
+    let c1_ok = BirPlace { root: 1, projections: [.Field { field_idx: 0, field_ty: 9 }] }
+    let u_cok = verified_swap_unit(m, w32, 11, 2, [(c0_ok, c1_ok)])?
+    let ir_cok = emit_fn_unit(u_cok)?
+    assert ir_cok.contains(" = alloca [800000 x i8], align 4\n")
+
+    let c0_over = BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 10 }] }
+    let c1_over = BirPlace { root: 1, projections: [.Field { field_idx: 0, field_ty: 10 }] }
+    let u_cover = verified_swap_unit(m, w32, 12, 2, [(c0_over, c1_over)])?
+    let cover_msg = emit_swap_gap(u_cover)?
+    assert cover_msg.contains("swap temporary exceeds the wasm32 stack")
+}
+
+test "MakeStruct, StorePlace, and Inout calls freeze padded union writes in place" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        // MakeStruct on PureU with Padded member freezes the member's bytes in place after zeroinit
+        let f_mk = ir_probe_fn(0, [], [], 0, [1, 2, 5, 9, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U8, bits: 3 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U32, bits: 4 }),
+            ir_probe_inst(BirOp.MakeStruct { dst: 2, struct_hash: 1, fields: [0, 1] }),
+            ir_probe_inst(BirOp.MakeStruct { dst: 3, struct_hash: 5, fields: [2] }),
+            ir_probe_const(4, BirLiteral.Unit),
+        ], 4)
+        let ir_mk = u_emit(u_ffi_module(0xD500), f_mk)?
+        let z_at = ir_mk.find(" zeroinitializer, ptr %areg_3, align 8\n")?
+        let f_at = ir_mk.find(" = freeze <8 x i8> %fzl_")?
+        assert z_at < f_at && !ir_mk.contains("freeze i64") && u_stores_to(ir_mk, "%areg_3")
+        ir_judge(cc, "union_make_padded", ir_mk)?
+
+        // StorePlace writing Padded into u.pad freezes u.pad in place
+        let u_pad = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 2, field_ty: 5 }] }
+        let f_st = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 9, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "u", ty: 9, kind: BirSlotKind.ParamInout },
+        ], 0, [1, 2, 5, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U8, bits: 5 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U32, bits: 6 }),
+            ir_probe_inst(BirOp.MakeStruct { dst: 2, struct_hash: 1, fields: [0, 1] }),
+            ir_probe_inst(BirOp.StorePlace { place: u_pad.clone(), src: 2 }),
+            ir_probe_const(3, BirLiteral.Unit),
+        ], 3)
+        let ir_st = u_emit(u_ffi_module(0xD510), f_st)?
+        assert ir_st.contains(" = freeze <8 x i8> %fzl_") && u_stores_to(ir_st, "%arg_0")
+        ir_judge(cc, "union_store_padded", ir_st)?
+
+        // Inout call passing u.pad freezes in place both before and after the call
+        let m_io = u_ffi_module(0xD520)
+        m_io.refs.push(tcallee(0xD528))
+        let mutate_pad = ir_probe_fn(8, [BirParam { name: "p", slot: 0, ty: 5, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "p", ty: 5, kind: BirSlotKind.ParamInout },
+        ], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+        m_io.functions.push(BirFunctionEntry { def: 8, function: mutate_pad })
+        let f_io = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 9, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "u", ty: 9, kind: BirSlotKind.ParamInout },
+        ], 0, [0, 0], [
+            ir_probe_inst(BirOp.Call { dst: 0, callee: 8, args: [BirCallArg.ByPlace { place: u_pad, convention: ParamConvention.Inout }] }),
+            ir_probe_const(1, BirLiteral.Unit),
+        ], 1)
+        let ir_io = u_emit(m_io, f_io)?
+        let call_at = ir_io.find("call fastcc ")?
+        let before = ir_io[0..call_at].clone()
+        let after = ir_io[call_at..ir_io.len].clone()
+        assert before.contains(" = freeze <8 x i8> %fzl_") && after.contains(" = freeze <8 x i8> %fzl_")
+        ir_judge(cc, "union_inout_padded_call", ir_io)?
+    }
+}
+
+test "CCall freezes TargetInt, Handle, ScalarPtr bool, StructVal union args and union outputs" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        let io_arg_u: Vec<BirParam> = [BirParam { name: "u", slot: 0, ty: 10, convention: ParamConvention.Inout }]
+        let io_arg_s: Vec<BirSlot> = [BirSlot { id: 0, name: "u", ty: 10, kind: BirSlotKind.ParamInout }]
+
+        // TargetInt (32-bit unsigned long on x86_64 Windows -> c_target_int_cut br i1 %ctbad_)
+        let sig_ti = u_csig("c_take_ulong", [CParam.TargetInt { kind: CTargetIntKind.Long, signed: false }], CRet.Void)
+        let f_ti = ir_probe_fn(0, io_arg_u.clone(), io_arg_s.clone(), 0, [0, 0], [
+            ir_probe_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: sig_ti, args: [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 3, field_ty: 7 }] }, convention: ParamConvention.Read }] }),
+            ir_probe_const(1, BirLiteral.Unit),
+        ], 1)
+        let ir_ti = u_emit_target(u_ffi_module(0xD600), "x86_64-pc-windows-msvc", f_ti)?
+        let ti_frz = ir_ti.find(" = freeze i64 %ctw_")?
+        let ti_br = ir_ti.find("br i1 %ctbad_")?
+        assert ti_frz < ti_br
+        ir_judge(cc, "union_ccall_target_int", ir_ti)?
+
+        // Handle (frozen before null check br i1 %hobad_)
+        let sig_h = u_csig("c_take_handle", [CParam.Handle { nullable: false }], CRet.Void)
+        let f_h = ir_probe_fn(0, io_arg_u.clone(), io_arg_s.clone(), 0, [0, 0], [
+            ir_probe_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: sig_h, args: [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 4, field_ty: 8 }] }, convention: ParamConvention.Read }] }),
+            ir_probe_const(1, BirLiteral.Unit),
+        ], 1)
+        let ir_h = u_emit(u_ffi_module(0xD610), f_h)?
+        let h_frz = ir_h.find(" = freeze i64 %hhraw_")?
+        let h_cmp = ir_h.find(" = icmp eq i64 %hhaddr_")?
+        assert h_frz < h_cmp
+        ir_judge(cc, "union_ccall_handle", ir_h)?
+
+        // ScalarPtr bool (raw i8 load without !range, freeze, mask)
+        let sig_sp = u_csig("c_take_boolp", [CParam.ScalarPtr { scalar: BirScalar.U8, nullable: false }], CRet.Void)
+        let f_sp = ir_probe_fn(0, io_arg_u.clone(), io_arg_s.clone(), 0, [0, 0], [
+            ir_probe_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: sig_sp, args: [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 1, field_ty: 4 }] }, convention: ParamConvention.Inout }] }),
+            ir_probe_const(1, BirLiteral.Unit),
+        ], 1)
+        let ir_sp = u_emit(u_ffi_module(0xD620), f_sp)?
+        assert ir_sp.contains(" = freeze i8 %spbraw_") && ir_sp.contains(" = and i8 %spbfrz_") && !ir_sp.contains("!range")
+        ir_judge(cc, "union_ccall_scalarptr_bool", ir_sp)?
+
+        // StructVal from union field copied into frozen entry-block temp alloca
+        let sig_sv = u_csig("c_take_pad", [CParam.StructVal { def: 1 }], CRet.Void)
+        let f_sv = ir_probe_fn(0, io_arg_u, io_arg_s, 0, [0, 0], [
+            ir_probe_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: sig_sv, args: [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 2, field_ty: 5 }] }, convention: ParamConvention.Read }] }),
+            ir_probe_const(1, BirLiteral.Unit),
+        ], 1)
+        let ir_sv = u_emit(u_ffi_module(0xD630), f_sv)?
+        assert ir_sv.contains("%cfzsv_") && ir_sv.contains(" = freeze <8 x i8> %fzl_")
+        ir_judge(cc, "union_ccall_structval", ir_sv)?
+
+        // CRet.StructVal union frozen after call
+        let sig_ret = u_csig("c_make_u", [], CRet.StructVal { def: 5 })
+        let f_ret = ir_probe_fn(0, [], [], 0, [9, 0], [
+            ir_probe_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: sig_ret, args: [] }),
+            ir_probe_const(1, BirLiteral.Unit),
+        ], 1)
+        let ir_ret = u_emit(u_ffi_module(0xD640), f_ret)?
+        let ret_call = ir_ret.find("@c_make_u()")?
+        let ret_frz = ir_ret.find(" = freeze <8 x i8> %fzl_")?
+        assert ret_call < ret_frz
+        ir_judge(cc, "union_ccall_ret_structval", ir_ret)?
+
+        // Writable StructPtr union frozen after call
+        let sig_out = u_csig("c_fill_u", [CParam.StructPtr { writable: true, nullable: false }], CRet.Void)
+        let f_out = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 9, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "u", ty: 9, kind: BirSlotKind.ParamInout },
+        ], 0, [0, 0], [
+            ir_probe_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: sig_out, args: [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Inout }] }),
+            ir_probe_const(1, BirLiteral.Unit),
+        ], 1)
+        let ir_out = u_emit(u_ffi_module(0xD650), f_out)?
+        let out_call = ir_out.find("@c_fill_u(")?
+        let out_frz = ir_out.find(" = freeze <8 x i8> %fzl_")?
+        assert out_call < out_frz && u_stores_to(ir_out, "%arg_0")
+        ir_judge(cc, "union_ccall_out_structptr", ir_out)?
+
+        // Plain non-union StructVal return and writable StructPtr emit ZERO freeze instructions
+        let sig_plain = u_csig("c_plain", [CParam.StructPtr { writable: true, nullable: false }], CRet.StructVal { def: 2 })
+        let f_plain = ir_probe_fn(0, [BirParam { name: "p", slot: 0, ty: 6, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "p", ty: 6, kind: BirSlotKind.ParamInout },
+        ], 0, [6, 0], [
+            ir_probe_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: sig_plain, args: [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Inout }] }),
+            ir_probe_const(1, BirLiteral.Unit),
+        ], 1)
+        let ir_plain = u_emit(u_ffi_module(0xD660), f_plain)?
+        assert !ir_plain.contains("freeze")
+        ir_judge(cc, "union_ccall_plain_no_freeze", ir_plain)?
+    }
+}
+
+test "export wrappers and C callback trampolines freeze unions without writing read-only pointers" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let no_tag = Option<ExportTagCheck>.None
+
+        // @export StructVal union (frozen in place on wrapper alloca)
+        let m_esv = u_ffi_module(0xD700)
+        let f_esv = u_noop_fn(9, ParamConvention.Move)
+        m_esv.functions = [BirFunctionEntry { def: 0, function: f_esv.clone() }]
+        let memo_esv = emit_memo(m_esv)
+        let abi_esv = for_function(m_esv, mut memo_esv.abi, f_esv)
+        let e_esv = Emit { memo: memo_esv, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let w_esv = emit_export_wrapper_with_plan(m_esv, mut e_esv, LlvmTarget.X86_64Linux, f_esv, abi_esv.clone(), ExportSigPlan { params: [ExportParam.StructVal { def: 5, tag: no_tag }], ret: ExportRet.Void }, "@exp_u_sv_impl", "u", "exp_u_sv")?
+        assert w_esv.contains(" = freeze <8 x i8> %fzl_") && u_stores_to(w_esv, "%pa0")
+        ir_judge(cc, "union_export_sv", wrap_module_ir(m_esv, mut e_esv.memo, e_esv.traps, abi_esv, "@exp_u_sv_impl", [9u32], w_esv)?)?
+
+        // @export read-only StructPtr union (copies into %pfz0, never stores back to %p0)
+        let m_ero = u_ffi_module(0xD710)
+        let f_ero = u_noop_fn(9, ParamConvention.Read)
+        m_ero.functions = [BirFunctionEntry { def: 0, function: f_ero.clone() }]
+        let memo_ero = emit_memo(m_ero)
+        let abi_ero = for_function(m_ero, mut memo_ero.abi, f_ero)
+        let e_ero = Emit { memo: memo_ero, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let w_ero = emit_export_wrapper_with_plan(m_ero, mut e_ero, LlvmTarget.X86_64Linux, f_ero, abi_ero.clone(), ExportSigPlan { params: [ExportParam.StructPtr { def: 5, writable: false, nullable: false, tag: no_tag }], ret: ExportRet.Void }, "@exp_u_ro_impl", "u", "exp_u_ro")?
+        assert w_ero.contains("%pfz0 = alloca ") && w_ero.contains(" = freeze <8 x i8> %fzl_") && u_stores_to(w_ero, "%pfz0") && !u_stores_to(w_ero, "%p0")
+        ir_judge(cc, "union_export_ro", wrap_module_ir(m_ero, mut e_ero.memo, e_ero.traps, abi_ero, "@exp_u_ro_impl", [9u32], w_ero)?)?
+
+        // @export writable StructPtr union (freezes %p0 in place, no %pfz0)
+        let m_erw = u_ffi_module(0xD720)
+        let f_erw = u_noop_fn(9, ParamConvention.Inout)
+        m_erw.functions = [BirFunctionEntry { def: 0, function: f_erw.clone() }]
+        let memo_erw = emit_memo(m_erw)
+        let abi_erw = for_function(m_erw, mut memo_erw.abi, f_erw)
+        let e_erw = Emit { memo: memo_erw, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let w_erw = emit_export_wrapper_with_plan(m_erw, mut e_erw, LlvmTarget.X86_64Linux, f_erw, abi_erw.clone(), ExportSigPlan { params: [ExportParam.StructPtr { def: 5, writable: true, nullable: false, tag: no_tag }], ret: ExportRet.Void }, "@exp_u_rw_impl", "u", "exp_u_rw")?
+        assert !w_erw.contains("%pfz0") && w_erw.contains(" = freeze <8 x i8> %fzl_") && u_stores_to(w_erw, "%p0")
+        ir_judge(cc, "union_export_rw", wrap_module_ir(m_erw, mut e_erw.memo, e_erw.traps, abi_erw, "@exp_u_rw_impl", [9u32], w_erw)?)?
+
+        // @export >64B read-only StructPtr union emits loop + align 64 on header
+        let m_ebig = u_ffi_module(0xD730)
+        let f_ebig = u_noop_fn(13, ParamConvention.Read)
+        m_ebig.functions = [BirFunctionEntry { def: 0, function: f_ebig.clone() }]
+        let memo_ebig = emit_memo(m_ebig)
+        let abi_ebig = for_function(m_ebig, mut memo_ebig.abi, f_ebig)
+        let e_ebig = Emit { memo: memo_ebig, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let w_ebig = emit_export_wrapper_with_plan(m_ebig, mut e_ebig, LlvmTarget.X86_64Linux, f_ebig, abi_ebig.clone(), ExportSigPlan { params: [ExportParam.StructPtr { def: 7, writable: false, nullable: false, tag: no_tag }], ret: ExportRet.Void }, "@exp_u_big_impl", "u", "exp_u_big")?
+        assert w_ebig.contains("align 64 ") && w_ebig.contains("fz_hdr_0:") && w_ebig.contains("%pfz0 = alloca ") && !u_stores_to(w_ebig, "%p0")
+        ir_judge(cc, "union_export_big", wrap_module_ir(m_ebig, mut e_ebig.memo, e_ebig.traps, abi_ebig, "@exp_u_big_impl", [13u32], w_ebig)?)?
+
+        // @export non-union Pair emits ZERO freeze instructions
+        let m_ep = u_ffi_module(0xD740)
+        let f_ep = u_noop_fn(6, ParamConvention.Read)
+        m_ep.functions = [BirFunctionEntry { def: 0, function: f_ep.clone() }]
+        let memo_ep = emit_memo(m_ep)
+        let abi_ep = for_function(m_ep, mut memo_ep.abi, f_ep)
+        let e_ep = Emit { memo: memo_ep, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let w_ep = emit_export_wrapper_with_plan(m_ep, mut e_ep, LlvmTarget.X86_64Linux, f_ep, abi_ep.clone(), ExportSigPlan { params: [ExportParam.StructPtr { def: 2, writable: false, nullable: false, tag: no_tag }], ret: ExportRet.Void }, "@exp_p_impl", "u", "exp_p")?
+        assert !w_ep.contains("freeze") && !w_ep.contains("%pfz")
+        ir_judge(cc, "union_export_plain", wrap_module_ir(m_ep, mut e_ep.memo, e_ep.traps, abi_ep, "@exp_p_impl", [6u32], w_ep)?)?
+
+        // Trampoline StructVal union (frozen on entry), read-only StructPtr (copied), writable StructPtr (in place), plain (no freeze)
+        let m_tsv = u_ffi_module(0xD750)
+        let f_tsv = u_noop_fn(9, ParamConvention.Move)
+        m_tsv.functions = [BirFunctionEntry { def: 0, function: f_tsv.clone() }]
+        let memo_tsv = emit_memo(m_tsv)
+        let abi_tsv = for_function(m_tsv, mut memo_tsv.abi, f_tsv)
+        let traps_tsv = trap_table()
+        let ir_tsv: str = ""
+        trampoline_ir(mut ir_tsv, m_tsv, mut memo_tsv, mut traps_tsv, LlvmTarget.X86_64Linux, unit_flags(), 0, CCallback { params: [CParam.StructVal { def: 5 }], ret: CRet.Void, target: Option.Some(0), captures: 0 })?
+        assert ir_tsv.contains(" = freeze <8 x i8> %fzl_")
+        let sym_tsv = memo_fn_symbol(m_tsv, memo_tsv, 0)?
+        ir_judge(cc, "union_tramp_sv", wrap_module_ir(m_tsv, mut memo_tsv, traps_tsv, abi_tsv, sym_tsv, [9u32], ir_tsv)?)?
+
+        let m_tro = u_ffi_module(0xD760)
+        let f_tro = u_noop_fn(9, ParamConvention.Read)
+        m_tro.functions = [BirFunctionEntry { def: 0, function: f_tro.clone() }]
+        let memo_tro = emit_memo(m_tro)
+        let abi_tro = for_function(m_tro, mut memo_tro.abi, f_tro)
+        let traps_tro = trap_table()
+        let ir_tro: str = ""
+        trampoline_ir(mut ir_tro, m_tro, mut memo_tro, mut traps_tro, LlvmTarget.X86_64Linux, unit_flags(), 0, CCallback { params: [CParam.StructPtr { writable: false, nullable: false }], ret: CRet.Void, target: Option.Some(0), captures: 0 })?
+        assert ir_tro.contains("%pfz0 = alloca ") && ir_tro.contains(" = freeze <8 x i8> %fzl_") && !u_stores_to(ir_tro, "%p0")
+        let sym_tro = memo_fn_symbol(m_tro, memo_tro, 0)?
+        ir_judge(cc, "union_tramp_ro", wrap_module_ir(m_tro, mut memo_tro, traps_tro, abi_tro, sym_tro, [9u32], ir_tro)?)?
+
+        let m_trw = u_ffi_module(0xD770)
+        let f_trw = u_noop_fn(9, ParamConvention.Inout)
+        m_trw.functions = [BirFunctionEntry { def: 0, function: f_trw.clone() }]
+        let memo_trw = emit_memo(m_trw)
+        let abi_trw = for_function(m_trw, mut memo_trw.abi, f_trw)
+        let traps_trw = trap_table()
+        let ir_trw: str = ""
+        trampoline_ir(mut ir_trw, m_trw, mut memo_trw, mut traps_trw, LlvmTarget.X86_64Linux, unit_flags(), 0, CCallback { params: [CParam.StructPtr { writable: true, nullable: false }], ret: CRet.Void, target: Option.Some(0), captures: 0 })?
+        assert !ir_trw.contains("%pfz0") && ir_trw.contains(" = freeze <8 x i8> %fzl_") && u_stores_to(ir_trw, "%p0")
+        let sym_trw = memo_fn_symbol(m_trw, memo_trw, 0)?
+        ir_judge(cc, "union_tramp_rw", wrap_module_ir(m_trw, mut memo_trw, traps_trw, abi_trw, sym_trw, [9u32], ir_trw)?)?
+
+        let m_tp = u_ffi_module(0xD780)
+        let f_tp = u_noop_fn(6, ParamConvention.Move)
+        m_tp.functions = [BirFunctionEntry { def: 0, function: f_tp.clone() }]
+        let memo_tp = emit_memo(m_tp)
+        let abi_tp = for_function(m_tp, mut memo_tp.abi, f_tp)
+        let traps_tp = trap_table()
+        let ir_tp: str = ""
+        trampoline_ir(mut ir_tp, m_tp, mut memo_tp, mut traps_tp, LlvmTarget.X86_64Linux, unit_flags(), 0, CCallback { params: [CParam.StructVal { def: 2 }], ret: CRet.Void, target: Option.Some(0), captures: 0 })?
+        assert !ir_tp.contains("freeze")
+        let sym_tp = memo_fn_symbol(m_tp, memo_tp, 0)?
+        ir_judge(cc, "union_tramp_plain", wrap_module_ir(m_tp, mut memo_tp, traps_tp, abi_tp, sym_tp, [6u32], ir_tp)?)?
+
+        // Writable [PureU] slice freezes in place with align 64; read-only [PureU] slice is refused
+        let m_tsw = u_ffi_module(0xD790)
+        let f_tsw = u_noop_fn(11, ParamConvention.Inout)
+        m_tsw.functions = [BirFunctionEntry { def: 0, function: f_tsw.clone() }]
+        let memo_tsw = emit_memo(m_tsw)
+        let abi_tsw = for_function(m_tsw, mut memo_tsw.abi, f_tsw)
+        let traps_tsw = trap_table()
+        let ir_tsw: str = ""
+        trampoline_ir(mut ir_tsw, m_tsw, mut memo_tsw, mut traps_tsw, LlvmTarget.X86_64Linux, unit_flags(), 0, CCallback { params: [CParam.Slice { writable: true }], ret: CRet.Void, target: Option.Some(0), captures: 0 })?
+        assert ir_tsw.contains("align 64 ") && ir_tsw.contains("fzsl_hdr_0:") && ir_tsw.contains(" = freeze <8 x i8> %fzsll_") && !ir_tsw.contains("freeze i64")
+        let sym_tsw = memo_fn_symbol(m_tsw, memo_tsw, 0)?
+        ir_judge(cc, "union_tramp_slice_rw", wrap_module_ir(m_tsw, mut memo_tsw, traps_tsw, abi_tsw, sym_tsw, [11u32], ir_tsw)?)?
+
+        let m_tsr = u_ffi_module(0xD7A0)
+        let f_tsr = u_noop_fn(11, ParamConvention.Read)
+        m_tsr.functions = [BirFunctionEntry { def: 0, function: f_tsr.clone() }]
+        let memo_tsr = emit_memo(m_tsr)
+        let traps_tsr = trap_table()
+        let ir_tsr: str = ""
+        let refused = try {
+            trampoline_ir(mut ir_tsr, m_tsr, mut memo_tsr, mut traps_tsr, LlvmTarget.X86_64Linux, unit_flags(), 0, CCallback { params: [CParam.Slice { writable: false }], ret: CRet.Void, target: Option.Some(0), captures: 0 })?
+            false
+        } catch { BodyGap { .. } => true }
+        assert refused
+    }
+}
+priv fn u_arr_module(seed: u64) -> BirModule {
+    let m = u_ffi_module(seed)
+    m.refs.push(tlayout(seed + 8))
+    m.types.push(BirTypeNode.Array { elem: 3, len: 2u32 })
+    m.types.push(BirTypeNode.Array { elem: 5, len: 2u32 })
+    m.types.push(ty_slice(5))
+    m.types.push(BirTypeNode.Struct { def: 8 })
+    m.types.push(BirTypeNode.Closure { params: [], ret: 0, forwards_fails: false })
+    m.structs.push(BirStructDef { def: 8, fields: fields([("raw", 14), ("arr", 15), ("pad", 5)]), field_ranges: no_ranges(), repr: BirRepr.Union })
+    m.struct_order.push(8)
+    m
+}
+
+test "push_frozen_copy_raw emits elementwise byte-vector freezes for all chunk widths" {
+    let raw: str = ""
+    let looped = push_frozen_copy_raw(mut raw, PtrWidth.B64, "%p", 4, "%p", 4, 15, 0)
+    assert !looped
+    assert raw.contains("load <8 x i8>, ptr %p, align 4") && raw.contains(" = freeze <8 x i8> %fzl_0_0")
+    assert raw.contains(" = freeze <4 x i8> %fzl_0_8")
+    assert raw.contains(" = freeze <2 x i8> %fzl_0_12")
+    assert raw.contains(" = freeze i8 %fzl_0_14")
+    assert !raw.contains("freeze i64") && !raw.contains("freeze i32") && !raw.contains("freeze i16")
+}
+
+test "ObjC block invoke freezes union StructVal, StructPtr, and writable Slice before tags" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let pool_decls = "declare ptr @objc_autoreleasePoolPush() nounwind\ndeclare void @objc_autoreleasePoolPop(ptr) nounwind\n"
+
+        // StructVal union frozen in place on invoke alloca
+        let m_bsv = u_ffi_module(0xD800)
+        let f_bsv = u_noop_fn(9, ParamConvention.Move)
+        m_bsv.functions = [BirFunctionEntry { def: 0, function: f_bsv.clone() }]
+        let memo_bsv = emit_memo(m_bsv)
+        let abi_bsv = for_function(m_bsv, mut memo_bsv.abi, f_bsv)
+        let traps_bsv = trap_table()
+        let ir_bsv: str = ""
+        let _ = objc_block_helpers_ir(mut ir_bsv, m_bsv, mut memo_bsv, mut traps_bsv, LlvmTarget.X86_64Linux, unit_flags(), 0, ObjcBlockKind.View, CCallback { params: [CParam.StructVal { def: 5 }], ret: CRet.Void, target: Option.Some(0), captures: 0 })?
+        assert ir_bsv.contains(" = freeze <8 x i8> %fzl_") && !ir_bsv.contains("freeze i64")
+        let sym_bsv = memo_fn_symbol(m_bsv, memo_bsv, 0)?
+        ir_judge(cc, "union_objc_sv", wrap_module_ir(m_bsv, mut memo_bsv, traps_bsv, abi_bsv, sym_bsv, [9u32], "${pool_decls}${ir_bsv}")?)?
+
+        // Read-only StructPtr union on Once block copies into entry-block %pfz0 before blk_run
+        let m_bro = u_ffi_module(0xD810)
+        let f_bro = u_noop_fn(9, ParamConvention.Read)
+        m_bro.functions = [BirFunctionEntry { def: 0, function: f_bro.clone() }]
+        let memo_bro = emit_memo(m_bro)
+        let abi_bro = for_function(m_bro, mut memo_bro.abi, f_bro)
+        let traps_bro = trap_table()
+        let ir_bro: str = ""
+        let _ = objc_block_helpers_ir(mut ir_bro, m_bro, mut memo_bro, mut traps_bro, LlvmTarget.X86_64Linux, unit_flags(), 0, ObjcBlockKind.Once, CCallback { params: [CParam.StructPtr { writable: false, nullable: false }], ret: CRet.Void, target: Option.Some(0), captures: 0 })?
+        let pfz_at = ir_bro.find("%pfz0 = alloca ")?
+        let run_at = ir_bro.find("blk_run:")?
+        assert pfz_at < run_at && ir_bro.contains(" = freeze <8 x i8> %fzl_") && u_stores_to(ir_bro, "%pfz0") && !u_stores_to(ir_bro, "%p0")
+        let sym_bro = memo_fn_symbol(m_bro, memo_bro, 0)?
+        ir_judge(cc, "union_objc_ro", wrap_module_ir(m_bro, mut memo_bro, traps_bro, abi_bro, sym_bro, [9u32], "${pool_decls}${ir_bro}")?)?
+
+        // Writable StructPtr union freezes %p0 in place (no %pfz0)
+        let m_brw = u_ffi_module(0xD820)
+        let f_brw = u_noop_fn(9, ParamConvention.Inout)
+        m_brw.functions = [BirFunctionEntry { def: 0, function: f_brw.clone() }]
+        let memo_brw = emit_memo(m_brw)
+        let abi_brw = for_function(m_brw, mut memo_brw.abi, f_brw)
+        let traps_brw = trap_table()
+        let ir_brw: str = ""
+        let _ = objc_block_helpers_ir(mut ir_brw, m_brw, mut memo_brw, mut traps_brw, LlvmTarget.X86_64Linux, unit_flags(), 0, ObjcBlockKind.View, CCallback { params: [CParam.StructPtr { writable: true, nullable: false }], ret: CRet.Void, target: Option.Some(0), captures: 0 })?
+        assert !ir_brw.contains("%pfz0") && ir_brw.contains(" = freeze <8 x i8> %fzl_") && u_stores_to(ir_brw, "%p0")
+        let sym_brw = memo_fn_symbol(m_brw, memo_brw, 0)?
+        ir_judge(cc, "union_objc_rw", wrap_module_ir(m_brw, mut memo_brw, traps_brw, abi_brw, sym_brw, [9u32], "${pool_decls}${ir_brw}")?)?
+
+        // Writable [PureU] slice freezes in place with align 64; read-only [PureU] slice is refused
+        let m_bsw = u_ffi_module(0xD830)
+        let f_bsw = u_noop_fn(11, ParamConvention.Inout)
+        m_bsw.functions = [BirFunctionEntry { def: 0, function: f_bsw.clone() }]
+        let memo_bsw = emit_memo(m_bsw)
+        let abi_bsw = for_function(m_bsw, mut memo_bsw.abi, f_bsw)
+        let traps_bsw = trap_table()
+        let ir_bsw: str = ""
+        let _ = objc_block_helpers_ir(mut ir_bsw, m_bsw, mut memo_bsw, mut traps_bsw, LlvmTarget.X86_64Linux, unit_flags(), 0, ObjcBlockKind.View, CCallback { params: [CParam.Slice { writable: true }], ret: CRet.Void, target: Option.Some(0), captures: 0 })?
+        assert ir_bsw.contains("align 64 ") && ir_bsw.contains("fzsl_hdr_0:") && ir_bsw.contains(" = freeze <8 x i8> %fzsll_")
+        let sym_bsw = memo_fn_symbol(m_bsw, memo_bsw, 0)?
+        ir_judge(cc, "union_objc_slice_rw", wrap_module_ir(m_bsw, mut memo_bsw, traps_bsw, abi_bsw, sym_bsw, [11u32], "${pool_decls}${ir_bsw}")?)?
+
+        let m_bsr = u_ffi_module(0xD840)
+        let f_bsr = u_noop_fn(11, ParamConvention.Read)
+        m_bsr.functions = [BirFunctionEntry { def: 0, function: f_bsr.clone() }]
+        let memo_bsr = emit_memo(m_bsr)
+        let traps_bsr = trap_table()
+        let ir_bsr: str = ""
+        let refused = try {
+            let _ = objc_block_helpers_ir(mut ir_bsr, m_bsr, mut memo_bsr, mut traps_bsr, LlvmTarget.X86_64Linux, unit_flags(), 0, ObjcBlockKind.View, CCallback { params: [CParam.Slice { writable: false }], ret: CRet.Void, target: Option.Some(0), captures: 0 })?
+            false
+        } catch { BodyGap { .. } => true }
+        assert refused
+
+        // Plain non-union StructVal emits zero freezes
+        let m_bp = u_ffi_module(0xD850)
+        let f_bp = u_noop_fn(6, ParamConvention.Move)
+        m_bp.functions = [BirFunctionEntry { def: 0, function: f_bp.clone() }]
+        let memo_bp = emit_memo(m_bp)
+        let abi_bp = for_function(m_bp, mut memo_bp.abi, f_bp)
+        let traps_bp = trap_table()
+        let ir_bp: str = ""
+        let _ = objc_block_helpers_ir(mut ir_bp, m_bp, mut memo_bp, mut traps_bp, LlvmTarget.X86_64Linux, unit_flags(), 0, ObjcBlockKind.View, CCallback { params: [CParam.StructVal { def: 2 }], ret: CRet.Void, target: Option.Some(0), captures: 0 })?
+        assert !ir_bp.contains("freeze")
+        let sym_bp = memo_fn_symbol(m_bp, memo_bp, 0)?
+        ir_judge(cc, "union_objc_plain", wrap_module_ir(m_bp, mut memo_bp, traps_bp, abi_bp, sym_bp, [6u32], "${pool_decls}${ir_bp}")?)?
+    }
+}
+
+test "foreign tag checks skip inactive union members while still checking plain structs" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        let m = u_ffi_module(0xD900)
+        m.refs.push(tlayout(0xD908))
+        m.refs.push(tlayout(0xD909))
+        m.types.push(BirTypeNode.Struct { def: 8 })
+        m.types.push(BirTypeNode.Struct { def: 9 })
+        m.structs.push(BirStructDef { def: 8, fields: fields([("b", 4), ("n", 3)]), field_ranges: no_ranges(), repr: BirRepr.Union })
+        m.structs.push(BirStructDef { def: 9, fields: fields([("b", 4), ("n", 3)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false } })
+        m.struct_order.push(8)
+        m.struct_order.push(9)
+
+        let memo = abi_memo(m)
+        assert !has_foreign_def_tags(m, mut memo, 8, 0) && has_foreign_def_tags(m, mut memo, 9, 0)
+
+        // CCall returning and writing union { b: bool, n: u64 } freezes bytes with NO bool tag trap
+        let sig_u = u_csig("c_rw_bool_u", [CParam.StructPtr { writable: true, nullable: false }], CRet.StructVal { def: 8 })
+        let f_u = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 14, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "u", ty: 14, kind: BirSlotKind.ParamInout },
+        ], 0, [14, 0], [
+            ir_probe_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: sig_u, args: [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Inout }] }),
+            ir_probe_const(1, BirLiteral.Unit),
+        ], 1)
+        let ir_u = u_emit(m.clone(), f_u)?
+        assert ir_u.contains(" = freeze <8 x i8> %fzl_") && !ir_u.contains("icmp ugt i8") && !ir_u.contains("call void @__blood_trap_assertion_failed")
+        ir_judge(cc, "union_ccall_no_bool_tag_trap", ir_u)?
+
+        // CCall returning and writing non-union struct { b: bool, n: u64 } still emits bool tag trap
+        let sig_s = u_csig("c_rw_bool_s", [CParam.StructPtr { writable: true, nullable: false }], CRet.StructVal { def: 9 })
+        let f_s = ir_probe_fn(0, [BirParam { name: "s", slot: 0, ty: 15, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "s", ty: 15, kind: BirSlotKind.ParamInout },
+        ], 0, [15, 0], [
+            ir_probe_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: sig_s, args: [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Inout }] }),
+            ir_probe_const(1, BirLiteral.Unit),
+        ], 1)
+        let ir_s = u_emit(m, f_s)?
+        assert !ir_s.contains("freeze") && ir_s.contains("icmp ugt i8") && ir_s.contains("call void @__blood_trap_assertion_failed")
+        ir_judge(cc, "union_ccall_struct_bool_tag_trap", ir_s)?
+    }
+}
+
+test "BufSlice and MakeStackFn Inout padded union captures freeze written bytes" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        // BufSlice on mut u.arr -> StorePlace s[0] = pad freezes in place; Call(mut s) freezes slice after call
+        let m_bs = u_arr_module(0xDA00)
+        m_bs.refs.push(tcallee(0xDA09))
+        let wr_slice = ir_probe_fn(9, [BirParam { name: "s", slot: 0, ty: 16, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "s", ty: 16, kind: BirSlotKind.ParamInout },
+        ], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+        m_bs.functions.push(BirFunctionEntry { def: 9, function: wr_slice })
+        let u_arr = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 1, field_ty: 15 }] }
+        let s_slot = BirPlace { root: 1, projections: [] }
+        let s_elem = BirPlace { root: 1, projections: [BirProj.Index { index: 0, elem_ty: 5, bounds: Bounds.Proved }] }
+        let f_bs = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 17, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "u", ty: 17, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "s", ty: 16, kind: BirSlotKind.Local },
+        ], 0, [3, 3, 16, 1, 2, 5, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr, start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: s_slot.clone(), src: 2 }),
+            ir_probe_const(3, BirLiteral.Scalar { scalar: BirScalar.U8, bits: 7 }),
+            ir_probe_const(4, BirLiteral.Scalar { scalar: BirScalar.U32, bits: 9 }),
+            ir_probe_inst(BirOp.MakeStruct { dst: 5, struct_hash: 1, fields: [3, 4] }),
+            ir_probe_inst(BirOp.StorePlace { place: s_elem, src: 5 }),
+            ir_probe_inst(BirOp.Call { dst: 6, callee: 9, args: [BirCallArg.ByPlace { place: s_slot, convention: ParamConvention.Inout }] }),
+        ], 6)
+        let ir_bs = u_emit(m_bs, f_bs)?
+        let bs_call = ir_bs.find("call fastcc ")?
+        let bs_before = ir_bs[0..bs_call].clone()
+        let bs_after = ir_bs[bs_call..ir_bs.len].clone()
+        assert bs_before.contains(" = freeze <8 x i8> %fzl_")
+        assert bs_after.contains("fzsl_hdr_") && bs_after.contains(" = freeze <8 x i8> %fzsll_")
+        assert !ir_bs.contains("freeze i64")
+        ir_judge(cc, "union_buf_slice", ir_bs)?
+
+        // MakeStackFn capturing Inout u.pad freezes after both CallFn and Call passing the stored closure
+        let m_msf = u_arr_module(0xDA10)
+        m_msf.refs.push(tcallee(0xDA19))
+        m_msf.refs.push(tcallee(0xDA1A))
+        let cl_pad = ir_probe_fn(9, [BirParam { name: "p", slot: 0, ty: 5, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "p", ty: 5, kind: BirSlotKind.ParamInout },
+        ], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+        let run_cl = ir_probe_fn(10, [BirParam { name: "f", slot: 0, ty: 18, convention: ParamConvention.Read }], [
+            BirSlot { id: 0, name: "f", ty: 18, kind: BirSlotKind.ParamBorrow },
+        ], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+        m_msf.functions.push(BirFunctionEntry { def: 9, function: cl_pad })
+        m_msf.functions.push(BirFunctionEntry { def: 10, function: run_cl })
+        let u_pad = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 2, field_ty: 5 }] }
+        let sf_slot = BirPlace { root: 1, projections: [] }
+        let f_msf = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 17, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "u", ty: 17, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "sf", ty: 18, kind: BirSlotKind.Local },
+        ], 0, [18, 0, 0], [
+            ir_probe_inst(BirOp.MakeStackFn { dst: 0, code: 9, captures: [BirCallArg.ByPlace { place: u_pad, convention: ParamConvention.Inout }] }),
+            ir_probe_inst(BirOp.CallFn { dst: 1, callee: 0, args: [] }),
+            ir_probe_inst(BirOp.StorePlace { place: sf_slot.clone(), src: 0 }),
+            ir_probe_inst(BirOp.Call { dst: 2, callee: 10, args: [BirCallArg.ByPlace { place: sf_slot, convention: ParamConvention.Read }] }),
+        ], 2)
+        let ir_msf = u_emit(m_msf, f_msf)?
+        assert ir_msf.contains("%ufze_0_0 = alloca ptr, align 8")
+        assert ir_msf.contains("store ptr null, ptr %ufze_0_0, align 8")
+        assert ir_msf.contains("%ufzp_0_0_0 = alloca ptr, align 8")
+        let cf_at = ir_msf.find("call fastcc i8 %fct_")?
+        let after_cf = ir_msf[cf_at..ir_msf.len].clone()
+        let load_env_at = after_cf.find("%ufzep_")?
+        let between = after_cf[0..load_env_at].clone()
+        assert between.contains("ufzdo_") && between.contains(" = freeze <8 x i8> %fzl_")
+        let after_env = after_cf[load_env_at..after_cf.len].clone()
+        let pass_call = after_env.find("call fastcc ")?
+        let after_pass = after_env[pass_call..after_env.len].clone()
+        assert after_pass.contains("ufzdo_") && after_pass.contains(" = freeze <8 x i8> %fzl_")
+        assert !ir_msf.contains("freeze i64")
+        ir_judge(cc, "union_make_stack_fn", ir_msf)?
+
+        // Plain non-union MakeStackFn capturing Inout Padded emits no provenance slots or freezes
+        let m_mp = u_arr_module(0xDA20)
+        m_mp.refs.push(tcallee(0xDA29))
+        let cl_plain = ir_probe_fn(9, [BirParam { name: "p", slot: 0, ty: 5, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "p", ty: 5, kind: BirSlotKind.ParamInout },
+        ], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+        m_mp.functions.push(BirFunctionEntry { def: 9, function: cl_plain })
+        let f_mp = ir_probe_fn(0, [BirParam { name: "p", slot: 0, ty: 5, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "p", ty: 5, kind: BirSlotKind.ParamInout },
+        ], 0, [18, 0], [
+            ir_probe_inst(BirOp.MakeStackFn { dst: 0, code: 9, captures: [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Inout }] }),
+            ir_probe_inst(BirOp.CallFn { dst: 1, callee: 0, args: [] }),
+        ], 1)
+        let ir_mp = u_emit(m_mp, f_mp)?
+        assert !ir_mp.contains("freeze") && !ir_mp.contains("%ufze_")
+        ir_judge(cc, "union_make_stack_fn_plain", ir_mp)?
+    }
+}
+
+priv fn u_count_prefix(ir: str, pfx: str) -> u64 {
+    let n: u64 = 0
+    for line in ir.split("\n") {
+        if line.starts_with(pfx) { n = n + 1 }
+    }
+    n
+}
+
+priv fn u_after_in_fn(ir: str, call_pos: u64) -> str fails { NotFound } {
+    let tail = ir[call_pos..ir.len].clone()
+    let end = tail.find("\n}")?
+    tail[0..end].clone()
+}
+
+test "SwapPlaces propagates union-slice and MakeStackFn provenance without tainting plain locals" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        // Slice SwapPlaces propagates union_slice_slots to `t`; element swap with `lp` does not taint `lp`
+        let m_ss = u_arr_module(0xDB00)
+        m_ss.refs.push(tcallee(0xDB09))
+        m_ss.refs.push(tcallee(0xDB0A))
+        let wr_slice = ir_probe_fn(9, [BirParam { name: "s", slot: 0, ty: 16, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "s", ty: 16, kind: BirSlotKind.ParamInout },
+        ], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+        let wr_pad = ir_probe_fn(10, [BirParam { name: "p", slot: 0, ty: 5, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "p", ty: 5, kind: BirSlotKind.ParamInout },
+        ], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+        m_ss.functions.push(BirFunctionEntry { def: 9, function: wr_slice })
+        m_ss.functions.push(BirFunctionEntry { def: 10, function: wr_pad })
+        let u_arr = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 1, field_ty: 15 }] }
+        let t_slot = BirPlace { root: 1, projections: [] }
+        let t_elem = BirPlace { root: 1, projections: [BirProj.Index { index: 0, elem_ty: 5, bounds: Bounds.Proved }] }
+        let lp_slot = BirPlace { root: 2, projections: [] }
+        let s_slot = BirPlace { root: 3, projections: [] }
+        let f_ss = ir_probe_fn(0, [
+            BirParam { name: "u", slot: 0, ty: 17, convention: ParamConvention.Inout },
+            BirParam { name: "t", slot: 1, ty: 16, convention: ParamConvention.Inout },
+            BirParam { name: "lp", slot: 2, ty: 5, convention: ParamConvention.Inout },
+        ], [
+            BirSlot { id: 0, name: "u", ty: 17, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "t", ty: 16, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 2, name: "lp", ty: 5, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 3, name: "s", ty: 16, kind: BirSlotKind.Local },
+        ], 0, [3, 3, 16, 1, 2, 5, 0, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr, start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: s_slot.clone(), src: 2 }),
+            ir_probe_inst(BirOp.SwapPlaces { a: s_slot, b: t_slot.clone() }),
+            ir_probe_const(3, BirLiteral.Scalar { scalar: BirScalar.U8, bits: 7 }),
+            ir_probe_const(4, BirLiteral.Scalar { scalar: BirScalar.U32, bits: 9 }),
+            ir_probe_inst(BirOp.MakeStruct { dst: 5, struct_hash: 1, fields: [3, 4] }),
+            ir_probe_inst(BirOp.StorePlace { place: t_elem.clone(), src: 5 }),
+            ir_probe_inst(BirOp.Call { dst: 6, callee: 9, args: [BirCallArg.ByPlace { place: t_slot, convention: ParamConvention.Inout }] }),
+            ir_probe_inst(BirOp.SwapPlaces { a: t_elem, b: lp_slot.clone() }),
+            ir_probe_inst(BirOp.Call { dst: 7, callee: 10, args: [BirCallArg.ByPlace { place: lp_slot, convention: ParamConvention.Inout }] }),
+        ], 7)
+        let ir_ss = u_emit(m_ss, f_ss)?
+        let c1 = ir_ss.find("call fastcc i8 @")?
+        let before_c1 = ir_ss[0..c1].clone()
+        let rest1 = ir_ss[c1 + 1..ir_ss.len].clone()
+        let c2 = rest1.find("call fastcc i8 @")?
+        let between = rest1[0..c2].clone()
+        let after_c2 = u_after_in_fn(rest1, c2)?
+        assert before_c1.contains(" = freeze <8 x i8> %fzl_")
+        assert between.contains("fzsl_hdr_") && between.contains(" = freeze <8 x i8> %fzsll_")
+        assert !after_c2.contains("freeze")
+        ir_judge(cc, "union_swap_slice", ir_ss)?
+
+        // MakeStackFn SwapPlaces propagates union_fn_slot_caps to `s2` preserving direct env check
+        let m_sf = u_arr_module(0xDB10)
+        m_sf.refs.push(tcallee(0xDB19))
+        m_sf.refs.push(tcallee(0xDB1A))
+        m_sf.refs.push(tcallee(0xDB1B))
+        let cl_pad = ir_probe_fn(9, [BirParam { name: "p", slot: 0, ty: 5, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "p", ty: 5, kind: BirSlotKind.ParamInout },
+        ], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+        let cl_noop = ir_probe_fn(10, [], [], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+        let run_cl = ir_probe_fn(11, [BirParam { name: "f", slot: 0, ty: 18, convention: ParamConvention.Read }], [
+            BirSlot { id: 0, name: "f", ty: 18, kind: BirSlotKind.ParamBorrow },
+        ], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+        m_sf.functions.push(BirFunctionEntry { def: 9, function: cl_pad })
+        m_sf.functions.push(BirFunctionEntry { def: 10, function: cl_noop })
+        m_sf.functions.push(BirFunctionEntry { def: 11, function: run_cl })
+        let u_pad = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 2, field_ty: 5 }] }
+        let s1 = BirPlace { root: 1, projections: [] }
+        let s2 = BirPlace { root: 2, projections: [] }
+        let f_sf = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 17, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "u", ty: 17, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "s1", ty: 18, kind: BirSlotKind.Local },
+            BirSlot { id: 2, name: "s2", ty: 18, kind: BirSlotKind.Local },
+        ], 0, [18, 18, 0], [
+            ir_probe_inst(BirOp.MakeStackFn { dst: 0, code: 9, captures: [BirCallArg.ByPlace { place: u_pad, convention: ParamConvention.Inout }] }),
+            ir_probe_inst(BirOp.MakeStackFn { dst: 1, code: 10, captures: [] }),
+            ir_probe_inst(BirOp.StorePlace { place: s1.clone(), src: 0 }),
+            ir_probe_inst(BirOp.StorePlace { place: s2.clone(), src: 1 }),
+            ir_probe_inst(BirOp.SwapPlaces { a: s1, b: s2.clone() }),
+            ir_probe_inst(BirOp.Call { dst: 2, callee: 11, args: [BirCallArg.ByPlace { place: s2, convention: ParamConvention.Read }] }),
+        ], 2)
+        let ir_sf = u_emit(m_sf, f_sf)?
+        let sf_call = ir_sf.find("call fastcc i8 @")?
+        let sf_after = u_after_in_fn(ir_sf, sf_call)?
+        assert ir_sf[0..sf_call].contains("%ufzep_")
+        assert sf_after.contains("%ufzse_") && sf_after.contains("ufzdo_") && sf_after.contains(" = freeze <8 x i8> %fzl_")
+        ir_judge(cc, "union_swap_fn", ir_sf)?
+    }
+}
+
+test "nested MakeStackFn, wrapped carriers, dedup, and root-place invalidation" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        // Nested MakeStackFn + MakeStruct + LendPlace: wrapped %ufzp != null freeze, deduped to 1, invalidated on aliasing Read
+        let m = u_arr_module(0xDC00)
+        m.refs.push(tcallee(0xDC09))
+        m.refs.push(tcallee(0xDC0A))
+        m.refs.push(tcallee(0xDC0B))
+        m.refs.push(tlayout(0xDC0C))
+        m.types.push(BirTypeNode.Struct { def: 12 })
+        m.types.push(BirTypeNode.View { elem: 19 })
+        m.structs.push(BirStructDef { def: 12, fields: fields([("f", 18)]), field_ranges: no_ranges(), repr: BirRepr.Default })
+        m.struct_order.push(12)
+        let cl_pad = ir_probe_fn(9, [BirParam { name: "p", slot: 0, ty: 5, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "p", ty: 5, kind: BirSlotKind.ParamInout },
+        ], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+        let cl_outer = ir_probe_fn(10, [BirParam { name: "f", slot: 0, ty: 18, convention: ParamConvention.Read }], [
+            BirSlot { id: 0, name: "f", ty: 18, kind: BirSlotKind.ParamBorrow },
+        ], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+        let run_all = ir_probe_fn(11, [
+            BirParam { name: "a", slot: 0, ty: 18, convention: ParamConvention.Read },
+            BirParam { name: "b", slot: 1, ty: 18, convention: ParamConvention.Read },
+            BirParam { name: "c", slot: 2, ty: 20, convention: ParamConvention.Read },
+        ], [
+            BirSlot { id: 0, name: "a", ty: 18, kind: BirSlotKind.ParamBorrow },
+            BirSlot { id: 1, name: "b", ty: 18, kind: BirSlotKind.ParamBorrow },
+            BirSlot { id: 2, name: "c", ty: 20, kind: BirSlotKind.ParamBorrow },
+        ], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+        m.functions.push(BirFunctionEntry { def: 9, function: cl_pad })
+        m.functions.push(BirFunctionEntry { def: 10, function: cl_outer })
+        m.functions.push(BirFunctionEntry { def: 11, function: run_all })
+        let u_pad = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 2, field_ty: 5 }] }
+        let u_raw = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 0, field_ty: 14 }] }
+        let sf = BirPlace { root: 1, projections: [] }
+        let w = BirPlace { root: 2, projections: [] }
+        let f_nest = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 17, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "u", ty: 17, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "sf", ty: 18, kind: BirSlotKind.Local },
+            BirSlot { id: 2, name: "w", ty: 19, kind: BirSlotKind.Local },
+        ], 0, [18, 18, 19, 20, 0, 0, 14, 0], [
+            ir_probe_inst(BirOp.MakeStackFn { dst: 0, code: 9, captures: [BirCallArg.ByPlace { place: u_pad, convention: ParamConvention.Inout }] }),
+            ir_probe_inst(BirOp.StorePlace { place: sf.clone(), src: 0 }),
+            ir_probe_inst(BirOp.MakeStackFn { dst: 1, code: 10, captures: [BirCallArg.ByPlace { place: sf.clone(), convention: ParamConvention.Read }] }),
+            ir_probe_inst(BirOp.MakeStruct { dst: 2, struct_hash: 12, fields: [0] }),
+            ir_probe_inst(BirOp.StorePlace { place: w.clone(), src: 2 }),
+            ir_probe_inst(BirOp.LendPlace { dst: 3, place: w }),
+            ir_probe_inst(BirOp.CallFn { dst: 4, callee: 1, args: [] }),
+            ir_probe_inst(BirOp.Call { dst: 5, callee: 11, args: [
+                BirCallArg.ByPlace { place: sf, convention: ParamConvention.Read },
+                BirCallArg.ByValue { reg: 1, convention: ParamConvention.Read },
+                BirCallArg.ByValue { reg: 3, convention: ParamConvention.Read },
+            ] }),
+            u_read_load(6, u_raw),
+            ir_probe_const(7, BirLiteral.Unit),
+        ], 7)
+        let ir_nest = u_emit(m, f_nest)?
+        let nc1 = ir_nest.find("call fastcc i8 %fct_")?
+        let nt1 = ir_nest[nc1 + 1..ir_nest.len].clone()
+        let nc2 = nt1.find("call fastcc i8 @")?
+        let seg1 = nt1[0..nc2].clone()
+        let seg2 = u_after_in_fn(nt1, nc2)?
+        assert u_count_prefix(seg1, "ufzdo_") == 1 && !seg1.contains("%ufzse_")
+        assert seg1.contains("icmp ne ptr %ufzp_") && seg1.contains(" = freeze <8 x i8> %fzl_")
+        assert u_count_prefix(seg2, "ufzdo_") == 1 && !seg2.contains("%ufzse_")
+        assert seg2.contains("icmp ne ptr %ufzp_") && seg2.contains(" = freeze <8 x i8> %fzl_")
+        let done_at = seg2.find("ufzdone_")?
+        let inv_at = seg2.find("  store ptr null, ptr %ufzp_0_0_0, align 8\n")?
+        assert done_at < inv_at
+        ir_judge(cc, "union_nested_wrap_dedup", ir_nest)?
+
+        // Disjoint sibling field t.u2 does NOT invalidate t.u1.pad; aliasing LendPlace and Drop DO
+        let m_two = u_arr_module(0xDC10)
+        m_two.refs.push(tcallee(0xDC19))
+        m_two.refs.push(tlayout(0xDC1A))
+        m_two.types.push(BirTypeNode.Struct { def: 10 })
+        m_two.types.push(BirTypeNode.View { elem: 14 })
+        m_two.structs.push(BirStructDef { def: 10, fields: fields([("u1", 17), ("u2", 17)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false } })
+        m_two.struct_order.push(10)
+        let cl_pad2 = ir_probe_fn(9, [BirParam { name: "p", slot: 0, ty: 5, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "p", ty: 5, kind: BirSlotKind.ParamInout },
+        ], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+        m_two.functions.push(BirFunctionEntry { def: 9, function: cl_pad2 })
+        let t_u1_pad = BirPlace { root: 0, projections: [BirProj.Field { field_idx: 0, field_ty: 17 }, BirProj.UnionField { field_idx: 2, field_ty: 5 }] }
+        let t_u1_raw = BirPlace { root: 0, projections: [BirProj.Field { field_idx: 0, field_ty: 17 }, BirProj.UnionField { field_idx: 0, field_ty: 14 }] }
+        let t_u2_raw = BirPlace { root: 0, projections: [BirProj.Field { field_idx: 1, field_ty: 17 }, BirProj.UnionField { field_idx: 0, field_ty: 14 }] }
+        let t_param: Vec<BirParam> = [BirParam { name: "t", slot: 0, ty: 19, convention: ParamConvention.Inout }]
+        let t_slot: Vec<BirSlot> = [BirSlot { id: 0, name: "t", ty: 19, kind: BirSlotKind.ParamInout }]
+        let null_line = "  store ptr null, ptr %ufzp_0_0_0, align 8"
+
+        let f_disj = ir_probe_fn(0, t_param.clone(), t_slot.clone(), 0, [18, 0, 14, 0], [
+            ir_probe_inst(BirOp.MakeStackFn { dst: 0, code: 9, captures: [BirCallArg.ByPlace { place: t_u1_pad.clone(), convention: ParamConvention.Inout }] }),
+            ir_probe_inst(BirOp.CallFn { dst: 1, callee: 0, args: [] }),
+            u_read_load(2, t_u2_raw),
+            ir_probe_const(3, BirLiteral.Unit),
+        ], 3)
+        let ir_disj = u_emit(m_two.clone(), f_disj)?
+        assert u_count_prefix(ir_disj, null_line) == 1
+        ir_judge(cc, "union_inval_disjoint", ir_disj)?
+
+        let f_lend = ir_probe_fn(0, t_param.clone(), t_slot.clone(), 0, [18, 0, 20, 0], [
+            ir_probe_inst(BirOp.MakeStackFn { dst: 0, code: 9, captures: [BirCallArg.ByPlace { place: t_u1_pad.clone(), convention: ParamConvention.Inout }] }),
+            ir_probe_inst(BirOp.CallFn { dst: 1, callee: 0, args: [] }),
+            ir_probe_inst(BirOp.LendPlace { dst: 2, place: t_u1_raw }),
+            ir_probe_const(3, BirLiteral.Unit),
+        ], 3)
+        let ir_lend = u_emit(m_two.clone(), f_lend)?
+        assert u_count_prefix(ir_lend, null_line) == 2
+        ir_judge(cc, "union_inval_lend", ir_lend)?
+
+        let drop_t = BirInst { origin: Option.None, op: BirOp.ContractEnd, body_start: 0, body_len: 0, ownership: Option.Some(OwnershipOp.Drop { access: BirMem.Root { at: BirPlace { root: 0, projections: [] } }, flag: Option.None, reuse: Option.None }) }
+        let f_drop = ir_probe_fn(0, t_param, t_slot, 0, [18, 0, 0], [
+            ir_probe_inst(BirOp.MakeStackFn { dst: 0, code: 9, captures: [BirCallArg.ByPlace { place: t_u1_pad, convention: ParamConvention.Inout }] }),
+            ir_probe_inst(BirOp.CallFn { dst: 1, callee: 0, args: [] }),
+            drop_t,
+            ir_probe_const(2, BirLiteral.Unit),
+        ], 2)
+        let ir_drop = u_emit(m_two, f_drop)?
+        assert u_count_prefix(ir_drop, null_line) == 2
+        ir_judge(cc, "union_inval_drop", ir_drop)?
+
+        // BufPush clears an aliasing UnionFnCap ptr_slot before touching the buffer
+        let (bc, bfe, bmemo, bm): (FnCtx, FnEmitter, EmitMemo, BirModule) = buf_op_ctx()
+        let root_p = BirPlace { root: 0, projections: [BirProj.Index { index: 0, elem_ty: 0, bounds: Bounds.Proved }, BirProj.UnionField { field_idx: 2, field_ty: 0 }] }
+        bfe.union_fn_caps.push(UnionFnCap { dst: 0, cap_idx: 0, env_slot: "%ufze_0_0", ptr_slot: "%ufzp_0_0_0", align: 4, size: 8, root: root_p })
+        let bp_out: str = ""
+        push_buf_append(mut bp_out, mut bfe, bc, bm, mut bmemo, BirPlace { root: 0, projections: [] }, 0)?
+        assert bp_out.starts_with("  store ptr null, ptr %ufzp_0_0_0, align 8\n")
+
+        // Projected StorePlace + projected SwapPlaces on a composite wrapping a writable union BufSlice
+        let m_ws = u_arr_module(0xDC20)
+        m_ws.refs.push(tlayout(0xDC29))
+        m_ws.refs.push(tcallee(0xDC2A))
+        m_ws.types.push(BirTypeNode.Struct { def: 9 })
+        m_ws.structs.push(BirStructDef { def: 9, fields: fields([("s", 16)]), field_ranges: no_ranges(), repr: BirRepr.Default })
+        m_ws.struct_order.push(9)
+        let run_ws = ir_probe_fn(10, [BirParam { name: "w", slot: 0, ty: 19, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "w", ty: 19, kind: BirSlotKind.ParamInout },
+        ], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+        m_ws.functions.push(BirFunctionEntry { def: 10, function: run_ws })
+        let u_arr = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 1, field_ty: 15 }] }
+        let w2 = BirPlace { root: 1, projections: [] }
+        let w2_s = BirPlace { root: 1, projections: [BirProj.Field { field_idx: 0, field_ty: 16 }] }
+        let w1_s = BirPlace { root: 2, projections: [BirProj.Field { field_idx: 0, field_ty: 16 }] }
+        let f_ws = ir_probe_fn(0, [
+            BirParam { name: "u", slot: 0, ty: 17, convention: ParamConvention.Inout },
+            BirParam { name: "w2", slot: 1, ty: 19, convention: ParamConvention.Inout },
+        ], [
+            BirSlot { id: 0, name: "u", ty: 17, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "w2", ty: 19, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 2, name: "w1", ty: 19, kind: BirSlotKind.Local },
+        ], 0, [3, 3, 16, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr, start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: w1_s.clone(), src: 2 }),
+            ir_probe_inst(BirOp.SwapPlaces { a: w1_s, b: w2_s }),
+            ir_probe_inst(BirOp.Call { dst: 3, callee: 10, args: [BirCallArg.ByPlace { place: w2, convention: ParamConvention.Inout }] }),
+        ], 3)
+        let ir_ws = u_emit(m_ws, f_ws)?
+        let ws_call = ir_ws.find("call fastcc i8 @")?
+        let ws_after = u_after_in_fn(ir_ws, ws_call)?
+        assert ws_after.contains("icmp ne ptr %ufzp_") && ws_after.contains("ufzdo_") && !ws_after.contains("%ufzse_")
+        assert ws_after.contains("fzsl_hdr_") && ws_after.contains(" = freeze <8 x i8> %fzsll_")
+        ir_judge(cc, "union_wrap_buf_slice", ir_ws)?
+    }
+}
+
+test "CCall callback c_capture freezes Inout union, union slice, and tracked closure captures" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        // Direct Inout u.pad with no BufSlice/MakeStackFn seed
+        let m_p = u_arr_module(0xDD00)
+        m_p.refs.push(tcallee(0xDD09))
+        m_p.functions.push(BirFunctionEntry { def: 9, function: u_noop_fn_at(9, 5, ParamConvention.Inout) })
+        let cb_p = CCallback { params: [], ret: CRet.Void, target: Option.Some(9), captures: 1 }
+        let sig_p = CSignature { symbol: "c_cb_pad", kind: FfiKind.Plain, params: [CParam.Callback { index: 0 }], ret: CRet.Void, errno: false, variadic_from: Option<u8>.None, callbacks: [cb_p] }
+        let u_pad = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 2, field_ty: 5 }] }
+        let f_p = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 17, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "u", ty: 17, kind: BirSlotKind.ParamInout },
+        ], 0, [0, 0], [
+            ir_probe_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: sig_p, args: [BirCallArg.ByPlace { place: u_pad.clone(), convention: ParamConvention.Inout }] }),
+            ir_probe_const(1, BirLiteral.Unit),
+        ], 1)
+        let ir_p = u_emit(m_p, f_p)?
+        let cp = ir_p.find("call void (ptr) @c_cb_pad(")?
+        let ap = u_after_in_fn(ir_p, cp)?
+        assert !ir_p.contains("%ufze_") && !ir_p.contains("%ufzp_")
+        assert ap.contains(" = freeze <8 x i8> %fzl_") && !ap.contains("freeze i64")
+        ir_judge(cc, "union_ccall_cb_pad", ir_p)?
+
+        // Mutable union-backed slice capture
+        let m_s = u_arr_module(0xDD10)
+        m_s.refs.push(tcallee(0xDD19))
+        m_s.functions.push(BirFunctionEntry { def: 9, function: u_noop_fn_at(9, 16, ParamConvention.Inout) })
+        let cb_s = CCallback { params: [], ret: CRet.Void, target: Option.Some(9), captures: 1 }
+        let sig_s = CSignature { symbol: "c_cb_slice", kind: FfiKind.Plain, params: [CParam.Callback { index: 0 }], ret: CRet.Void, errno: false, variadic_from: Option<u8>.None, callbacks: [cb_s] }
+        let u_arr = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 1, field_ty: 15 }] }
+        let s_slot = BirPlace { root: 1, projections: [] }
+        let f_s = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 17, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "u", ty: 17, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "s", ty: 16, kind: BirSlotKind.Local },
+        ], 0, [3, 3, 16, 0, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr, start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: s_slot.clone(), src: 2 }),
+            ir_probe_inst(BirOp.CCall { dst: 3, errno: Option.None, sig: sig_s, args: [BirCallArg.ByPlace { place: s_slot, convention: ParamConvention.Inout }] }),
+            ir_probe_const(4, BirLiteral.Unit),
+        ], 4)
+        let ir_s = u_emit(m_s, f_s)?
+        let cs = ir_s.find("call void (ptr) @c_cb_slice(")?
+        let as_ = u_after_in_fn(ir_s, cs)?
+        assert as_.contains("fzsl_hdr_") && as_.contains(" = freeze <8 x i8> %fzsll_")
+        ir_judge(cc, "union_ccall_cb_slice", ir_s)?
+
+        // Tracked MakeStackFn capture
+        let m_f = u_arr_module(0xDD20)
+        m_f.refs.push(tcallee(0xDD29))
+        m_f.refs.push(tcallee(0xDD2A))
+        m_f.functions.push(BirFunctionEntry { def: 9, function: u_noop_fn_at(9, 5, ParamConvention.Inout) })
+        m_f.functions.push(BirFunctionEntry { def: 10, function: u_noop_fn_at(10, 18, ParamConvention.Read) })
+        let cb_f = CCallback { params: [], ret: CRet.Void, target: Option.Some(10), captures: 1 }
+        let sig_f = CSignature { symbol: "c_cb_fn", kind: FfiKind.Plain, params: [CParam.Callback { index: 0 }], ret: CRet.Void, errno: false, variadic_from: Option<u8>.None, callbacks: [cb_f] }
+        let sf_slot = BirPlace { root: 1, projections: [] }
+        let f_f = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 17, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "u", ty: 17, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "sf", ty: 18, kind: BirSlotKind.Local },
+        ], 0, [18, 0, 0], [
+            ir_probe_inst(BirOp.MakeStackFn { dst: 0, code: 9, captures: [BirCallArg.ByPlace { place: u_pad, convention: ParamConvention.Inout }] }),
+            ir_probe_inst(BirOp.StorePlace { place: sf_slot.clone(), src: 0 }),
+            ir_probe_inst(BirOp.CCall { dst: 1, errno: Option.None, sig: sig_f, args: [BirCallArg.ByPlace { place: sf_slot, convention: ParamConvention.Read }] }),
+            ir_probe_const(2, BirLiteral.Unit),
+        ], 2)
+        let ir_f = u_emit(m_f, f_f)?
+        let cf = ir_f.find("call void (ptr) @c_cb_fn(")?
+        let af = u_after_in_fn(ir_f, cf)?
+        assert af.contains("icmp ne ptr %ufzp_") && !af.contains("%ufzse_")
+        assert af.contains("ufzdo_") && af.contains(" = freeze <8 x i8> %fzl_")
+        ir_judge(cc, "union_ccall_cb_fn", ir_f)?
+
+        // Plain non-union callback capture emits zero freezes
+        let m_pl = u_arr_module(0xDD30)
+        m_pl.refs.push(tcallee(0xDD39))
+        m_pl.functions.push(BirFunctionEntry { def: 9, function: u_noop_fn_at(9, 5, ParamConvention.Inout) })
+        let cb_pl = CCallback { params: [], ret: CRet.Void, target: Option.Some(9), captures: 1 }
+        let sig_pl = CSignature { symbol: "c_cb_plain", kind: FfiKind.Plain, params: [CParam.Callback { index: 0 }], ret: CRet.Void, errno: false, variadic_from: Option<u8>.None, callbacks: [cb_pl] }
+        let f_pl = ir_probe_fn(0, [BirParam { name: "p", slot: 0, ty: 5, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "p", ty: 5, kind: BirSlotKind.ParamInout },
+        ], 0, [0, 0], [
+            ir_probe_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: sig_pl, args: [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Inout }] }),
+            ir_probe_const(1, BirLiteral.Unit),
+        ], 1)
+        let ir_pl = u_emit(m_pl, f_pl)?
+        assert !ir_pl.contains("freeze") && !ir_pl.contains("%ufze_")
+        ir_judge(cc, "union_ccall_cb_plain", ir_pl)?
+    }
+}
+
+priv fn u_noop_fn_at(def: u32, param_ty: u32, conv: ParamConvention) -> BirFunction {
+    let f = u_noop_fn(param_ty, conv)
+    f.def = def
+    f
+}
+
+test "CCall BlockView freezes Inout union and union slice captures" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        // Direct Inout u.pad with no BufSlice/MakeStackFn seed
+        let m_p = u_arr_module(0xDE00)
+        m_p.refs.push(tcallee(0xDE09))
+        m_p.functions.push(BirFunctionEntry { def: 9, function: u_noop_fn_at(9, 5, ParamConvention.Inout) })
+        let cb_p = CCallback { params: [], ret: CRet.Void, target: Option.Some(9), captures: 1 }
+        let sig_p = CSignature { symbol: "c_blk_pad", kind: FfiKind.Plain, params: [CParam.Block { index: 0, kind: ObjcBlockKind.View }], ret: CRet.Void, errno: false, variadic_from: Option<u8>.None, callbacks: [cb_p] }
+        let u_pad = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 2, field_ty: 5 }] }
+        let f_p = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 17, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "u", ty: 17, kind: BirSlotKind.ParamInout },
+        ], 0, [0, 0], [
+            ir_probe_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: sig_p, args: [BirCallArg.ByPlace { place: u_pad, convention: ParamConvention.Inout }] }),
+            ir_probe_const(1, BirLiteral.Unit),
+        ], 1)
+        let ir_p = u_emit_shard(m_p, f_p)?
+        let cp = ir_p.find("call void (ptr) @c_blk_pad(")?
+        let ap = u_after_in_fn(ir_p, cp)?
+        assert !ir_p.contains("%ufze_") && !ir_p.contains("%ufzp_")
+        assert ap.contains(" = freeze <8 x i8> %fzl_") && !ap.contains("freeze i64")
+        ir_judge(cc, "union_ccall_blk_pad", ir_p)?
+
+        // Mutable union-backed slice capture
+        let m_s = u_arr_module(0xDE10)
+        m_s.refs.push(tcallee(0xDE19))
+        m_s.functions.push(BirFunctionEntry { def: 9, function: u_noop_fn_at(9, 16, ParamConvention.Inout) })
+        let cb_s = CCallback { params: [], ret: CRet.Void, target: Option.Some(9), captures: 1 }
+        let sig_s = CSignature { symbol: "c_blk_slice", kind: FfiKind.Plain, params: [CParam.Block { index: 0, kind: ObjcBlockKind.View }], ret: CRet.Void, errno: false, variadic_from: Option<u8>.None, callbacks: [cb_s] }
+        let u_arr = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 1, field_ty: 15 }] }
+        let s_slot = BirPlace { root: 1, projections: [] }
+        let f_s = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 17, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "u", ty: 17, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "s", ty: 16, kind: BirSlotKind.Local },
+        ], 0, [3, 3, 16, 0, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr.clone(), start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: s_slot.clone(), src: 2 }),
+            ir_probe_inst(BirOp.CCall { dst: 3, errno: Option.None, sig: sig_s, args: [BirCallArg.ByPlace { place: s_slot.clone(), convention: ParamConvention.Inout }] }),
+            ir_probe_const(4, BirLiteral.Unit),
+        ], 4)
+        let ir_s = u_emit_shard(m_s, f_s)?
+        let cs = ir_s.find("call void (ptr) @c_blk_slice(")?
+        let as_ = u_after_in_fn(ir_s, cs)?
+        assert as_.contains("fzsl_hdr_") && as_.contains(" = freeze <8 x i8> %fzsll_")
+        ir_judge(cc, "union_ccall_blk_slice", ir_s)?
+
+        // ByPlace Move union-backed slice capture freezes via its null-guarded UnionFnCap
+        let m_sm = u_arr_module(0xDE30)
+        m_sm.refs.push(tcallee(0xDE39))
+        m_sm.functions.push(BirFunctionEntry { def: 9, function: u_noop_fn_at(9, 16, ParamConvention.Move) })
+        let cb_sm = CCallback { params: [], ret: CRet.Void, target: Option.Some(9), captures: 1 }
+        let sig_sm = CSignature { symbol: "c_blk_slice_mv", kind: FfiKind.Plain, params: [CParam.Block { index: 0, kind: ObjcBlockKind.View }], ret: CRet.Void, errno: false, variadic_from: Option<u8>.None, callbacks: [cb_sm] }
+        let f_sm = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 17, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "u", ty: 17, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "s", ty: 16, kind: BirSlotKind.Local },
+        ], 0, [3, 3, 16, 0, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr, start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: s_slot.clone(), src: 2 }),
+            ir_probe_inst(BirOp.CCall { dst: 3, errno: Option.None, sig: sig_sm, args: [BirCallArg.ByPlace { place: s_slot, convention: ParamConvention.Move }] }),
+            ir_probe_const(4, BirLiteral.Unit),
+        ], 4)
+        let ir_sm = u_emit_shard(m_sm, f_sm)?
+        let csm = ir_sm.find("call void (ptr) @c_blk_slice_mv(")?
+        let asm_ = u_after_in_fn(ir_sm, csm)?
+        assert !ir_sm.contains("%ufzsp_") && asm_.contains("load ptr, ptr %ufzbp_0_2, align 8") && asm_.contains("ufzdo_")
+        assert u_count_prefix(asm_, "fzsl_hdr_") == 1 && asm_.contains("getelementptr inbounds <8 x i8>, ptr %ufzp_") && asm_.contains(" = freeze <8 x i8> %fzsll_")
+        ir_judge(cc, "union_ccall_blk_slice_move", ir_sm)?
+
+        // Plain non-union BlockView capture emits zero freezes
+        let m_pl = u_arr_module(0xDE20)
+        m_pl.refs.push(tcallee(0xDE29))
+        m_pl.functions.push(BirFunctionEntry { def: 9, function: u_noop_fn_at(9, 5, ParamConvention.Inout) })
+        let cb_pl = CCallback { params: [], ret: CRet.Void, target: Option.Some(9), captures: 1 }
+        let sig_pl = CSignature { symbol: "c_blk_plain", kind: FfiKind.Plain, params: [CParam.Block { index: 0, kind: ObjcBlockKind.View }], ret: CRet.Void, errno: false, variadic_from: Option<u8>.None, callbacks: [cb_pl] }
+        let f_pl = ir_probe_fn(0, [BirParam { name: "p", slot: 0, ty: 5, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "p", ty: 5, kind: BirSlotKind.ParamInout },
+        ], 0, [0, 0], [
+            ir_probe_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: sig_pl, args: [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Inout }] }),
+            ir_probe_const(1, BirLiteral.Unit),
+        ], 1)
+        let ir_pl = u_emit_shard(m_pl, f_pl)?
+        assert !ir_pl.contains("freeze") && !ir_pl.contains("%ufze_")
+        ir_judge(cc, "union_ccall_blk_plain", ir_pl)?
+    }
+}
+
+test "wrapped union slice indexing, swaps, and CCall slice/struct args freeze without tainting plain locals" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        // w.s[0] = pad and swap(w.s[0], lp) both freeze; lp does not inherit w's slice cap
+        let m_w = u_arr_module(0xDF00)
+        m_w.refs.push(tlayout(0xDF09))
+        m_w.refs.push(tcallee(0xDF0A))
+        m_w.refs.push(tcallee(0xDF0B))
+        m_w.types.push(BirTypeNode.Struct { def: 9 })
+        m_w.structs.push(BirStructDef { def: 9, fields: fields([("s", 16)]), field_ranges: no_ranges(), repr: BirRepr.Default })
+        m_w.struct_order.push(9)
+        m_w.functions.push(BirFunctionEntry { def: 10, function: ir_probe_fn(10, [], [], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0) })
+        m_w.functions.push(BirFunctionEntry { def: 11, function: u_noop_fn_at(11, 5, ParamConvention.Inout) })
+        let u_arr = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 1, field_ty: 15 }] }
+        let lp = BirPlace { root: 1, projections: [] }
+        let w = BirPlace { root: 2, projections: [] }
+        let w_elem = BirPlace { root: 2, projections: [BirProj.Field { field_idx: 0, field_ty: 16 }, BirProj.Index { index: 0, elem_ty: 5, bounds: Bounds.Proved }] }
+        let f_w = ir_probe_fn(0, [
+            BirParam { name: "u", slot: 0, ty: 17, convention: ParamConvention.Inout },
+            BirParam { name: "lp", slot: 1, ty: 5, convention: ParamConvention.Inout },
+        ], [
+            BirSlot { id: 0, name: "u", ty: 17, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "lp", ty: 5, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 2, name: "w", ty: 19, kind: BirSlotKind.Local },
+        ], 0, [3, 3, 16, 19, 1, 2, 5, 0, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr.clone(), start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.MakeStruct { dst: 3, struct_hash: 9, fields: [2] }),
+            ir_probe_inst(BirOp.StorePlace { place: w, src: 3 }),
+            ir_probe_const(4, BirLiteral.Scalar { scalar: BirScalar.U8, bits: 7 }),
+            ir_probe_const(5, BirLiteral.Scalar { scalar: BirScalar.U32, bits: 9 }),
+            ir_probe_inst(BirOp.MakeStruct { dst: 6, struct_hash: 1, fields: [4, 5] }),
+            ir_probe_inst(BirOp.StorePlace { place: w_elem.clone(), src: 6 }),
+            ir_probe_inst(BirOp.Call { dst: 7, callee: 10, args: [] }),
+            ir_probe_inst(BirOp.SwapPlaces { a: w_elem, b: lp.clone() }),
+            ir_probe_inst(BirOp.Call { dst: 8, callee: 11, args: [BirCallArg.ByPlace { place: lp, convention: ParamConvention.Inout }] }),
+        ], 8)
+        let ir_w = u_emit(m_w, f_w)?
+        let wc1 = ir_w.find("call fastcc i8 @")?
+        let w_before = ir_w[0..wc1].clone()
+        let w_rest = ir_w[wc1 + 1..ir_w.len].clone()
+        let wc2 = w_rest.find("call fastcc i8 @")?
+        let w_mid = w_rest[0..wc2].clone()
+        let w_after = u_after_in_fn(w_rest, wc2)?
+        assert w_before.contains(" = freeze <8 x i8> %fzl_")
+        assert w_mid.contains("%swtmp_") && w_mid.contains(" = freeze <8 x i8> %fzl_")
+        assert !w_after.contains("freeze") && !w_after.contains("ufzdo_")
+        ir_judge(cc, "union_wrap_slice_idx_swap", ir_w)?
+
+        // CCall c_arg: nullable writable SlicePtr Some(s), wrapped mut w.s, and &mut w.s[0]
+        let m_c = u_arr_module(0xDF10)
+        m_c.refs.push(tlayout(0xDF19))
+        m_c.refs.push(tlayout(0xDF1A))
+        m_c.types.push(BirTypeNode.Struct { def: 9 })
+        m_c.types.push(ty_enum(10))
+        m_c.structs.push(BirStructDef { def: 9, fields: fields([("s", 16)]), field_ranges: no_ranges(), repr: BirRepr.Default })
+        m_c.struct_order.push(9)
+        m_c.enums.push(BirEnumDef { def: 10, variants: [variant("None", [], no_ranges()), variant("Some", fields([("value", 16u32)]), no_ranges())], group: [] })
+        m_c.enum_order.push(10)
+        let u_param: Vec<BirParam> = [BirParam { name: "u", slot: 0, ty: 17, convention: ParamConvention.Inout }]
+        let opt_slot = BirPlace { root: 1, projections: [] }
+        let wc_slot = BirPlace { root: 1, projections: [] }
+        let wc_s = BirPlace { root: 1, projections: [BirProj.Field { field_idx: 0, field_ty: 16 }] }
+        let wc_e = BirPlace { root: 1, projections: [BirProj.Field { field_idx: 0, field_ty: 16 }, BirProj.Index { index: 0, elem_ty: 5, bounds: Bounds.Proved }] }
+
+        let sig_opt = u_csig("c_opt_sp", [CParam.SlicePtr { writable: true, nullable: true }], CRet.Void)
+        let f_opt = ir_probe_fn(0, u_param.clone(), [
+            BirSlot { id: 0, name: "u", ty: 17, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "o", ty: 20, kind: BirSlotKind.Local },
+        ], 0, [3, 3, 16, 20, 0, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr.clone(), start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.MakeEnum { dst: 3, enum_hash: 10, variant_idx: 1, fields: [2] }),
+            ir_probe_inst(BirOp.StorePlace { place: opt_slot.clone(), src: 3 }),
+            ir_probe_inst(BirOp.CCall { dst: 4, errno: Option.None, sig: sig_opt, args: [BirCallArg.ByPlace { place: opt_slot, convention: ParamConvention.Inout }] }),
+            ir_probe_const(5, BirLiteral.Unit),
+        ], 5)
+        let ir_opt = u_emit(m_c.clone(), f_opt)?
+        let cop = ir_opt.find("call void (ptr) @c_opt_sp(")?
+        assert ir_opt[0..cop].contains("phi i64 [ 0, %spnone_")
+        let aop = u_after_in_fn(ir_opt, cop)?
+        assert aop.contains("fzsl_hdr_") && aop.contains(" = freeze <8 x i8> %fzsll_")
+        ir_judge(cc, "union_ccall_opt_slice_ptr", ir_opt)?
+
+        let sig_ws = u_csig("c_wrap_sl", [CParam.Slice { writable: true }], CRet.Void)
+        let f_ws = ir_probe_fn(0, u_param.clone(), [
+            BirSlot { id: 0, name: "u", ty: 17, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "w", ty: 19, kind: BirSlotKind.Local },
+        ], 0, [3, 3, 16, 19, 0, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr.clone(), start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.MakeStruct { dst: 3, struct_hash: 9, fields: [2] }),
+            ir_probe_inst(BirOp.StorePlace { place: wc_slot.clone(), src: 3 }),
+            ir_probe_inst(BirOp.CCall { dst: 4, errno: Option.None, sig: sig_ws, args: [BirCallArg.ByPlace { place: wc_s, convention: ParamConvention.Inout }] }),
+            ir_probe_const(5, BirLiteral.Unit),
+        ], 5)
+        let ir_ws = u_emit(m_c.clone(), f_ws)?
+        let cws = ir_ws.find("call void (ptr, i64) @c_wrap_sl(")?
+        let aws = u_after_in_fn(ir_ws, cws)?
+        assert aws.contains("fzsl_hdr_") && aws.contains(" = freeze <8 x i8> %fzsll_")
+        ir_judge(cc, "union_ccall_wrap_slice", ir_ws)?
+
+        let sig_we = u_csig("c_wrap_elem", [CParam.StructPtr { writable: true, nullable: false }], CRet.Void)
+        let f_we = ir_probe_fn(0, u_param, [
+            BirSlot { id: 0, name: "u", ty: 17, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "w", ty: 19, kind: BirSlotKind.Local },
+        ], 0, [3, 3, 16, 19, 0, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr, start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.MakeStruct { dst: 3, struct_hash: 9, fields: [2] }),
+            ir_probe_inst(BirOp.StorePlace { place: wc_slot, src: 3 }),
+            ir_probe_inst(BirOp.CCall { dst: 4, errno: Option.None, sig: sig_we, args: [BirCallArg.ByPlace { place: wc_e, convention: ParamConvention.Inout }] }),
+            ir_probe_const(5, BirLiteral.Unit),
+        ], 5)
+        let ir_we = u_emit(m_c, f_we)?
+        let cwe = ir_we.find("call void (ptr) @c_wrap_elem(")?
+        let awe = u_after_in_fn(ir_we, cwe)?
+        assert awe.contains(" = freeze <8 x i8> %fzl_")
+        ir_judge(cc, "union_ccall_wrap_elem", ir_we)?
+    }
+}
+
+test "swapped sibling BufSlice caps stay single-root when captured by MakeStackFn" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        let m = u_arr_module(0xDF20)
+        m.refs.push(tcallee(0xDF29))
+        m.refs.push(tlayout(0xDF2A))
+        m.types.push(BirTypeNode.Struct { def: 10 })
+        m.structs.push(BirStructDef { def: 10, fields: fields([("u1", 17), ("u2", 17)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false } })
+        m.struct_order.push(10)
+        m.functions.push(BirFunctionEntry { def: 9, function: u_noop_fn_at(9, 16, ParamConvention.Inout) })
+        let t_u1_arr = BirPlace { root: 0, projections: [BirProj.Field { field_idx: 0, field_ty: 17 }, BirProj.UnionField { field_idx: 1, field_ty: 15 }] }
+        let t_u2_arr = BirPlace { root: 0, projections: [BirProj.Field { field_idx: 1, field_ty: 17 }, BirProj.UnionField { field_idx: 1, field_ty: 15 }] }
+        let t_u1_raw = BirPlace { root: 0, projections: [BirProj.Field { field_idx: 0, field_ty: 17 }, BirProj.UnionField { field_idx: 0, field_ty: 14 }] }
+        let t_u2_raw = BirPlace { root: 0, projections: [BirProj.Field { field_idx: 1, field_ty: 17 }, BirProj.UnionField { field_idx: 0, field_ty: 14 }] }
+        let s1 = BirPlace { root: 1, projections: [] }
+        let s2 = BirPlace { root: 2, projections: [] }
+        let f = ir_probe_fn(0, [BirParam { name: "t", slot: 0, ty: 19, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "t", ty: 19, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "s1", ty: 16, kind: BirSlotKind.Local },
+            BirSlot { id: 2, name: "s2", ty: 16, kind: BirSlotKind.Local },
+        ], 0, [3, 3, 16, 16, 18, 14, 0, 14, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: t_u1_arr, start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.BufSlice { dst: 3, elem_ty: 5, place: t_u2_arr, start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: s1.clone(), src: 2 }),
+            ir_probe_inst(BirOp.StorePlace { place: s2.clone(), src: 3 }),
+            ir_probe_inst(BirOp.SwapPlaces { a: s1.clone(), b: s2 }),
+            ir_probe_inst(BirOp.MakeStackFn { dst: 4, code: 9, captures: [BirCallArg.ByPlace { place: s1, convention: ParamConvention.Inout }] }),
+            u_read_load(5, t_u1_raw),
+            ir_probe_inst(BirOp.CallFn { dst: 6, callee: 4, args: [] }),
+            u_read_load(7, t_u2_raw),
+            ir_probe_const(8, BirLiteral.Unit),
+        ], 8)
+        let ir = u_emit(m, f)?
+        let null1 = "  store ptr null, ptr %ufzbp_0_2, align 8"
+        let null2 = "  store ptr null, ptr %ufzbp_0_3, align 8"
+        assert ir.contains("%ufzbp_0_2 = alloca ptr, align 8") && ir.contains("%ufzbp_0_3 = alloca ptr, align 8")
+        assert !ir.contains("%ufze_")
+        let cf = ir.find("call fastcc i8 %fct_")?
+        let before_cf = ir[0..cf].clone()
+        let after_cf = u_after_in_fn(ir, cf)?
+        assert u_count_prefix(before_cf, null1) == 2 && u_count_prefix(before_cf, null2) == 1
+        assert after_cf.contains("load ptr, ptr %ufzbp_0_2, align 8") && after_cf.contains("load ptr, ptr %ufzbp_0_3, align 8")
+        assert u_count_prefix(after_cf, "ufzdo_") == 2 && !after_cf.contains("%ufzse_")
+        assert after_cf.contains("fzsl_hdr_") && after_cf.contains(" = freeze <8 x i8> %fzsll_")
+        let load2 = after_cf.find("load ptr, ptr %ufzbp_0_3, align 8")?
+        let inv2 = after_cf.find(null2)?
+        assert load2 < inv2 && u_count_prefix(after_cf, null2) == 1 && u_count_prefix(after_cf, null1) == 0
+        ir_judge(cc, "union_swap_sibling_slice_fn", ir)?
+    }
+}
+
+priv fn u_noop_fn2(t0: u32, c0: ParamConvention, t1: u32, c1: ParamConvention) -> BirFunction {
+    let k0 = match c0 {
+        ParamConvention.Read => BirSlotKind.ParamBorrow,
+        ParamConvention.Inout => BirSlotKind.ParamInout,
+        ParamConvention.Move => BirSlotKind.ParamValue,
+    }
+    let k1 = match c1 {
+        ParamConvention.Read => BirSlotKind.ParamBorrow,
+        ParamConvention.Inout => BirSlotKind.ParamInout,
+        ParamConvention.Move => BirSlotKind.ParamValue,
+    }
+    ir_probe_fn(0, [
+        BirParam { name: "a", slot: 0, ty: t0, convention: c0 },
+        BirParam { name: "b", slot: 1, ty: t1, convention: c1 },
+    ], [
+        BirSlot { id: 0, name: "a", ty: t0, kind: k0 },
+        BirSlot { id: 1, name: "b", ty: t1, kind: k1 },
+    ], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+}
+
+test "view slice sibling of union slice never freezes in place while writable slice still freezes" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        let m = u_arr_module(0xE100)
+        m.refs.push(tlayout(0xE109))
+        m.refs.push(tcallee(0xE10A))
+        m.refs.push(tcallee(0xE10B))
+        m.refs.push(tcallee(0xE10C))
+        m.types.push(BirTypeNode.View { elem: 16 })
+        m.types.push(BirTypeNode.Struct { def: 9 })
+        m.structs.push(BirStructDef { def: 9, fields: fields([("w", 16), ("r", 19)]), field_ranges: no_ranges(), repr: BirRepr.Default })
+        m.struct_order.push(9)
+        m.functions.push(BirFunctionEntry { def: 10, function: u_noop_fn_at(10, 19, ParamConvention.Inout) })
+        m.functions.push(BirFunctionEntry { def: 11, function: u_noop_fn_at(11, 19, ParamConvention.Move) })
+        m.functions.push(BirFunctionEntry { def: 12, function: u_noop_fn_at(12, 16, ParamConvention.Inout) })
+
+        let params: Vec<BirParam> = [
+            BirParam { name: "u", slot: 0, ty: 17, convention: ParamConvention.Inout },
+            BirParam { name: "p", slot: 1, ty: 20, convention: ParamConvention.Inout },
+        ]
+        let slots: Vec<BirSlot> = [
+            BirSlot { id: 0, name: "u", ty: 17, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "p", ty: 20, kind: BirSlotKind.ParamInout },
+        ]
+        let u_arr = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 1, field_ty: 15 }] }
+        let p_w = BirPlace { root: 1, projections: [BirProj.Field { field_idx: 0, field_ty: 16 }] }
+        let p_r = BirPlace { root: 1, projections: [BirProj.Field { field_idx: 1, field_ty: 19 }] }
+        let gep_ufz = "getelementptr inbounds <8 x i8>, ptr %ufzp_"
+
+        // Inout rebind of p.r (`view [Padded]`) must not freeze p.r's backing pointer, nor suppress p.w's UnionFnCap
+        let f_io = ir_probe_fn(0, params.clone(), slots.clone(), 0, [3, 3, 16, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr.clone(), start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: p_w.clone(), src: 2 }),
+            ir_probe_inst(BirOp.Call { dst: 3, callee: 10, args: [BirCallArg.ByPlace { place: p_r.clone(), convention: ParamConvention.Inout }] }),
+        ], 3)
+        let ir_io = u_emit(m.clone(), f_io)?
+        let c_io = ir_io.find("call fastcc i8 @")?
+        let a_io = u_after_in_fn(ir_io, c_io)?
+        assert !ir_io.contains("%cslp_") && !ir_io.contains("%pfsp_")
+        assert a_io.contains("load ptr, ptr %ufzbp_0_2, align 8") && a_io.contains("ufzdo_")
+        assert u_count_prefix(a_io, "fzsl_hdr_") == 1 && a_io.contains(gep_ufz)
+        ir_judge(cc, "union_view_slice_inout", ir_io)?
+
+        // ByValue Move of loaded p.r (`view [Padded]`) must not freeze p.r's backing pointer
+        let f_mv = ir_probe_fn(0, params.clone(), slots.clone(), 0, [3, 3, 16, 19, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr.clone(), start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: p_w.clone(), src: 2 }),
+            u_read_load(3, p_r.clone()),
+            ir_probe_inst(BirOp.Call { dst: 4, callee: 11, args: [BirCallArg.ByValue { reg: 3, convention: ParamConvention.Move }] }),
+        ], 4)
+        let ir_mv = u_emit(m.clone(), f_mv)?
+        let c_mv = ir_mv.find("call fastcc i8 @")?
+        let a_mv = u_after_in_fn(ir_mv, c_mv)?
+        assert !ir_mv.contains("%pfsp_")
+        assert a_mv.contains("load ptr, ptr %ufzbp_0_2, align 8") && a_mv.contains("ufzdo_")
+        assert u_count_prefix(a_mv, "fzsl_hdr_") == 1 && a_mv.contains(gep_ufz)
+        ir_judge(cc, "union_view_slice_move", ir_mv)?
+
+        // C callback captures of p.r (ByPlace Inout and ByValue Move) must not freeze p.r's backing pointer
+        let cb_io = CCallback { params: [], ret: CRet.Void, target: Option.Some(10), captures: 1 }
+        let sig_io = CSignature { symbol: "c_cb_view", kind: FfiKind.Plain, params: [CParam.Callback { index: 0 }], ret: CRet.Void, errno: false, variadic_from: Option<u8>.None, callbacks: [cb_io] }
+        let f_cb = ir_probe_fn(0, params.clone(), slots.clone(), 0, [3, 3, 16, 0, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr.clone(), start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: p_w.clone(), src: 2 }),
+            ir_probe_inst(BirOp.CCall { dst: 3, errno: Option.None, sig: sig_io, args: [BirCallArg.ByPlace { place: p_r.clone(), convention: ParamConvention.Inout }] }),
+            ir_probe_const(4, BirLiteral.Unit),
+        ], 4)
+        let ir_cb = u_emit(m.clone(), f_cb)?
+        let c_cb = ir_cb.find("call void (ptr) @c_cb_view(")?
+        let a_cb = u_after_in_fn(ir_cb, c_cb)?
+        assert !ir_cb.contains("%ufzsp_")
+        assert a_cb.contains("load ptr, ptr %ufzbp_0_2, align 8") && a_cb.contains("ufzdo_")
+        assert u_count_prefix(a_cb, "fzsl_hdr_") == 1 && a_cb.contains(gep_ufz)
+        ir_judge(cc, "union_view_slice_cb", ir_cb)?
+
+        let cb_mv = CCallback { params: [], ret: CRet.Void, target: Option.Some(11), captures: 1 }
+        let sig_mv = CSignature { symbol: "c_cb_view_mv", kind: FfiKind.Plain, params: [CParam.Callback { index: 0 }], ret: CRet.Void, errno: false, variadic_from: Option<u8>.None, callbacks: [cb_mv] }
+        let f_cbm = ir_probe_fn(0, params.clone(), slots.clone(), 0, [3, 3, 16, 19, 0, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr.clone(), start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: p_w.clone(), src: 2 }),
+            u_read_load(3, p_r),
+            ir_probe_inst(BirOp.CCall { dst: 4, errno: Option.None, sig: sig_mv, args: [BirCallArg.ByValue { reg: 3, convention: ParamConvention.Move }] }),
+            ir_probe_const(5, BirLiteral.Unit),
+        ], 5)
+        let ir_cbm = u_emit(m.clone(), f_cbm)?
+        let c_cbm = ir_cbm.find("call void (ptr) @c_cb_view_mv(")?
+        let a_cbm = u_after_in_fn(ir_cbm, c_cbm)?
+        assert !ir_cbm.contains("%ufzsp_") && !ir_cbm.contains("%pfsp_")
+        assert a_cbm.contains("load ptr, ptr %ufzbp_0_2, align 8") && a_cbm.contains("ufzdo_")
+        assert u_count_prefix(a_cbm, "fzsl_hdr_") == 1 && a_cbm.contains(gep_ufz)
+        ir_judge(cc, "union_view_slice_cb_move", ir_cbm)?
+
+        // Passing the writable union-backed sibling p.w (`[Padded]`) by Inout still freezes directly
+        let f_wr = ir_probe_fn(0, params, slots, 0, [3, 3, 16, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr, start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: p_w.clone(), src: 2 }),
+            ir_probe_inst(BirOp.Call { dst: 3, callee: 12, args: [BirCallArg.ByPlace { place: p_w, convention: ParamConvention.Inout }] }),
+        ], 3)
+        let ir_wr = u_emit(m, f_wr)?
+        let c_wr = ir_wr.find("call fastcc i8 @")?
+        let a_wr = u_after_in_fn(ir_wr, c_wr)?
+        assert a_wr.contains("fzsl_hdr_") && a_wr.contains("getelementptr inbounds <8 x i8>, ptr %cslp_") && a_wr.contains(" = freeze <8 x i8> %fzsll_") && !a_wr.contains("ufzdo_")
+        ir_judge(cc, "union_view_slice_wr", ir_wr)?
+    }
+}
+
+test "interior_mut slice siblings of union slice skip non-atomic post-call freezes" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        let m = u_arr_module(0xE200)
+        m.refs.push(tlayout(0xE209))
+        m.refs.push(tlayout(0xE20A))
+        m.refs.push(tcallee(0xE20B))
+        m.refs.push(tcallee(0xE20C))
+        m.refs.push(tcallee(0xE20D))
+        m.refs.push(tcallee(0xE20E))
+        m.types.push(BirTypeNode.Struct { def: 9 })
+        m.types.push(ty_slice(19))
+        m.types.push(BirTypeNode.View { elem: 20 })
+        m.types.push(BirTypeNode.Struct { def: 10 })
+        m.structs.push(BirStructDef { def: 9, fields: fields([("a", 1), ("b", 2)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, interior_mut: true })
+        m.structs.push(BirStructDef { def: 10, fields: fields([("w", 16), ("im", 20), ("vim", 21)]), field_ranges: no_ranges(), repr: BirRepr.Default })
+        m.struct_order.push(9)
+        m.struct_order.push(10)
+        m.functions.push(BirFunctionEntry { def: 11, function: u_noop_fn_at(11, 20, ParamConvention.Read) })
+        m.functions.push(BirFunctionEntry { def: 12, function: u_noop_fn_at(12, 21, ParamConvention.Read) })
+        m.functions.push(BirFunctionEntry { def: 13, function: u_noop_fn_at(13, 20, ParamConvention.Inout) })
+        m.functions.push(BirFunctionEntry { def: 14, function: u_noop_fn_at(14, 20, ParamConvention.Move) })
+
+        let memo = abi_memo(m)
+        assert has_interior_mut(m, memo, 19) && has_interior_mut(m, memo, 20) && has_interior_mut(m, memo, 21) && !has_interior_mut(m, memo, 5)
+        assert param_abi(m, mut memo, 20, ParamConvention.Read) is ParamAbi.UnpackedSlice { access: SliceAccess.ReadInteriorMut, .. }
+        assert param_abi(m, mut memo, 20, ParamConvention.Inout) is ParamAbi.RefPtr { access: RefAccess.ExclusiveMut, .. }
+
+        let params: Vec<BirParam> = [
+            BirParam { name: "u", slot: 0, ty: 17, convention: ParamConvention.Inout },
+            BirParam { name: "mix", slot: 1, ty: 22, convention: ParamConvention.Inout },
+        ]
+        let slots: Vec<BirSlot> = [
+            BirSlot { id: 0, name: "u", ty: 17, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "mix", ty: 22, kind: BirSlotKind.ParamInout },
+        ]
+        let u_arr = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 1, field_ty: 15 }] }
+        let mix_w = BirPlace { root: 1, projections: [BirProj.Field { field_idx: 0, field_ty: 16 }] }
+        let mix_im = BirPlace { root: 1, projections: [BirProj.Field { field_idx: 1, field_ty: 20 }] }
+        let mix_vim = BirPlace { root: 1, projections: [BirProj.Field { field_idx: 2, field_ty: 21 }] }
+        let gep_ufz = "getelementptr inbounds <8 x i8>, ptr %ufzp_"
+        let gep_csl = "getelementptr inbounds <8 x i8>, ptr %cslp_"
+        let gep_pfs = "getelementptr inbounds <8 x i8>, ptr %pfsp_"
+
+        // ByPlace Read `[AtomicWrap]` (`SliceAccess.ReadInteriorMut`)
+        let f_rd = ir_probe_fn(0, params.clone(), slots.clone(), 0, [3, 3, 16, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr.clone(), start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: mix_w.clone(), src: 2 }),
+            ir_probe_inst(BirOp.Call { dst: 3, callee: 11, args: [BirCallArg.ByPlace { place: mix_im.clone(), convention: ParamConvention.Read }] }),
+        ], 3)
+        let ir_rd = u_emit(m.clone(), f_rd)?
+        let a_rd = u_after_in_fn(ir_rd, ir_rd.find("call fastcc i8 @")?)?
+        assert !a_rd.contains(gep_csl) && a_rd.contains("ufzdo_") && u_count_prefix(a_rd, "fzsl_hdr_") == 1 && a_rd.contains(gep_ufz)
+        ir_judge(cc, "union_im_slice_read", ir_rd)?
+
+        // ByPlace Read `view [AtomicWrap]` (`SliceAccess.ReadInteriorMut`)
+        let f_vrd = ir_probe_fn(0, params.clone(), slots.clone(), 0, [3, 3, 16, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr.clone(), start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: mix_w.clone(), src: 2 }),
+            ir_probe_inst(BirOp.Call { dst: 3, callee: 12, args: [BirCallArg.ByPlace { place: mix_vim, convention: ParamConvention.Read }] }),
+        ], 3)
+        let ir_vrd = u_emit(m.clone(), f_vrd)?
+        let a_vrd = u_after_in_fn(ir_vrd, ir_vrd.find("call fastcc i8 @")?)?
+        assert !a_vrd.contains(gep_csl) && a_vrd.contains("ufzdo_") && u_count_prefix(a_vrd, "fzsl_hdr_") == 1 && a_vrd.contains(gep_ufz)
+        ir_judge(cc, "union_im_view_slice_read", ir_vrd)?
+
+        // ByValue Read `[AtomicWrap]` (`SliceAccess.ReadInteriorMut`)
+        let f_brd = ir_probe_fn(0, params.clone(), slots.clone(), 0, [3, 3, 16, 20, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr.clone(), start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: mix_w.clone(), src: 2 }),
+            u_read_load(3, mix_im.clone()),
+            ir_probe_inst(BirOp.Call { dst: 4, callee: 11, args: [BirCallArg.ByValue { reg: 3, convention: ParamConvention.Read }] }),
+        ], 4)
+        let ir_brd = u_emit(m.clone(), f_brd)?
+        let a_brd = u_after_in_fn(ir_brd, ir_brd.find("call fastcc i8 @")?)?
+        assert !ir_brd.contains("%pfsp_") && !a_brd.contains(gep_csl) && a_brd.contains("ufzdo_") && u_count_prefix(a_brd, "fzsl_hdr_") == 1 && a_brd.contains(gep_ufz)
+        ir_judge(cc, "union_im_slice_byval_read", ir_brd)?
+
+        // ByPlace Inout `[AtomicWrap]` (`RefAccess.ExclusiveMut` header; `queue_slice_freeze` skips atomic elements)
+        let f_io = ir_probe_fn(0, params.clone(), slots.clone(), 0, [3, 3, 16, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr.clone(), start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: mix_w.clone(), src: 2 }),
+            ir_probe_inst(BirOp.Call { dst: 3, callee: 13, args: [BirCallArg.ByPlace { place: mix_im.clone(), convention: ParamConvention.Inout }] }),
+        ], 3)
+        let ir_io = u_emit(m.clone(), f_io)?
+        let a_io = u_after_in_fn(ir_io, ir_io.find("call fastcc i8 @")?)?
+        assert !ir_io.contains("%cslp_") && !ir_io.contains("%fzarg_") && a_io.contains("ufzdo_") && u_count_prefix(a_io, "fzsl_hdr_") == 1 && a_io.contains(gep_ufz)
+        ir_judge(cc, "union_im_slice_inout", ir_io)?
+
+        // ByValue Move `[AtomicWrap]` — `queue_slice_freeze` skips `has_interior_mut` elements
+        let f_mv = ir_probe_fn(0, params, slots, 0, [3, 3, 16, 20, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr, start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: mix_w, src: 2 }),
+            u_read_load(3, mix_im),
+            ir_probe_inst(BirOp.Call { dst: 4, callee: 14, args: [BirCallArg.ByValue { reg: 3, convention: ParamConvention.Move }] }),
+        ], 4)
+        let ir_mv = u_emit(m, f_mv)?
+        let a_mv = u_after_in_fn(ir_mv, ir_mv.find("call fastcc i8 @")?)?
+        assert !a_mv.contains(gep_pfs) && a_mv.contains("ufzdo_") && u_count_prefix(a_mv, "fzsl_hdr_") == 1 && a_mv.contains(gep_ufz)
+        ir_judge(cc, "union_im_slice_move", ir_mv)?
+    }
+}
+
+test "writable C-entry union freezes run after tramp_disjoint in export, trampoline, and ObjC block" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let no_tag = Option<ExportTagCheck>.None
+        let pool_decls = "declare ptr @objc_autoreleasePoolPush() nounwind\ndeclare void @objc_autoreleasePoolPop(ptr) nounwind\n"
+
+        // @export single writable StructPtr still freezes before the call when tramp_disjoint is empty
+        let m_e1 = u_ffi_module(0xE300)
+        let f_e1 = u_noop_fn(9, ParamConvention.Inout)
+        m_e1.functions = [BirFunctionEntry { def: 0, function: f_e1.clone() }]
+        let memo_e1 = emit_memo(m_e1)
+        let abi_e1 = for_function(m_e1, mut memo_e1.abi, f_e1)
+        let e_e1 = Emit { memo: memo_e1, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let w_e1 = emit_export_wrapper_with_plan(m_e1, mut e_e1, LlvmTarget.X86_64Linux, f_e1, abi_e1.clone(), ExportSigPlan { params: [ExportParam.StructPtr { def: 5, writable: true, nullable: false, tag: no_tag }], ret: ExportRet.Void }, "@exp_u_one_impl", "u", "exp_u_one")?
+        let e1_fz = w_e1.find("%fzv_0_0 = freeze <8 x i8> %fzl_0_0")?
+        let e1_call = w_e1.find("call fastcc ")?
+        assert !w_e1.contains("djok") && e1_fz < e1_call && u_stores_to(w_e1, "%p0")
+        ir_judge(cc, "union_export_single_rw_before_call", wrap_module_ir(m_e1, mut e_e1.memo, e_e1.traps, abi_e1, "@exp_u_one_impl", [9u32], w_e1)?)?
+
+        // @export (mut a: PureU, b: PureU): disjointness trap precedes in-place freeze of %p0
+        let m_eu = u_ffi_module(0xE310)
+        let f_eu = u_noop_fn2(9, ParamConvention.Inout, 9, ParamConvention.Read)
+        m_eu.functions = [BirFunctionEntry { def: 0, function: f_eu.clone() }]
+        let memo_eu = emit_memo(m_eu)
+        let abi_eu = for_function(m_eu, mut memo_eu.abi, f_eu)
+        let e_eu = Emit { memo: memo_eu, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let w_eu = emit_export_wrapper_with_plan(m_eu, mut e_eu, LlvmTarget.X86_64Linux, f_eu, abi_eu.clone(), ExportSigPlan { params: [ExportParam.StructPtr { def: 5, writable: true, nullable: false, tag: no_tag }, ExportParam.StructPtr { def: 5, writable: false, nullable: false, tag: no_tag }], ret: ExportRet.Void }, "@exp_u_dj_impl", "u", "exp_u_dj")?
+        let eu_dj = w_eu.find("djok0_1:")?
+        let eu_fz = w_eu.find("%fzv_0_0 = freeze <8 x i8> %fzl_0_0")?
+        let eu_call = w_eu.find("call fastcc ")?
+        assert eu_dj < eu_fz && eu_fz < eu_call && u_stores_to(w_eu, "%p0") && !u_stores_to(w_eu, "%p1") && w_eu.contains("%pfz1 = alloca ")
+        ir_judge(cc, "union_export_disjoint_before_freeze", wrap_module_ir(m_eu, mut e_eu.memo, e_eu.traps, abi_eu, "@exp_u_dj_impl", [9u32], w_eu)?)?
+
+        // @export (mut a: [PureU], mut b: [PureU]): disjointness trap precedes both slice freeze loops
+        let m_es = u_ffi_module(0xE320)
+        let f_es = u_noop_fn2(11, ParamConvention.Inout, 11, ParamConvention.Inout)
+        m_es.functions = [BirFunctionEntry { def: 0, function: f_es.clone() }]
+        let memo_es = emit_memo(m_es)
+        let abi_es = for_function(m_es, mut memo_es.abi, f_es)
+        let e_es = Emit { memo: memo_es, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let w_es = emit_export_wrapper_with_plan(m_es, mut e_es, LlvmTarget.X86_64Linux, f_es, abi_es.clone(), ExportSigPlan { params: [ExportParam.Slice { writable: true }, ExportParam.Slice { writable: true }], ret: ExportRet.Void }, "@exp_us_dj_impl", "u", "exp_us_dj")?
+        let es_dj = w_es.find("djok0_1:")?
+        let es_fz0 = w_es.find("fzsl_hdr_0:")?
+        let es_fz1 = w_es.find("fzsl_hdr_1:")?
+        let es_call = w_es.find("call fastcc ")?
+        assert es_dj < es_fz0 && es_fz0 < es_fz1 && es_fz1 < es_call && w_es.contains("align 64 ")
+        ir_judge(cc, "union_export_slice_disjoint_before_freeze", wrap_module_ir(m_es, mut e_es.memo, e_es.traps, abi_es, "@exp_us_dj_impl", [11u32], w_es)?)?
+
+        // C callback trampoline (mut a: PureU, b: PureU) and (mut a: [PureU], mut b: [PureU])
+        let m_tu = u_ffi_module(0xE330)
+        let f_tu = u_noop_fn2(9, ParamConvention.Inout, 9, ParamConvention.Read)
+        m_tu.functions = [BirFunctionEntry { def: 0, function: f_tu.clone() }]
+        let memo_tu = emit_memo(m_tu)
+        let abi_tu = for_function(m_tu, mut memo_tu.abi, f_tu)
+        let traps_tu = trap_table()
+        let ir_tu: str = ""
+        trampoline_ir(mut ir_tu, m_tu, mut memo_tu, mut traps_tu, LlvmTarget.X86_64Linux, unit_flags(), 0, CCallback { params: [CParam.StructPtr { writable: true, nullable: false }, CParam.StructPtr { writable: false, nullable: false }], ret: CRet.Void, target: Option.Some(0), captures: 0 })?
+        let tu_dj = ir_tu.find("djok0_1:")?
+        let tu_fz = ir_tu.find("%fzv_0_0 = freeze <8 x i8> %fzl_0_0")?
+        let tu_call = ir_tu.find("call fastcc ")?
+        assert tu_dj < tu_fz && tu_fz < tu_call && u_stores_to(ir_tu, "%p0") && !u_stores_to(ir_tu, "%p1") && ir_tu.contains("%pfz1 = alloca ")
+        let sym_tu = memo_fn_symbol(m_tu, memo_tu, 0)?
+        ir_judge(cc, "union_tramp_disjoint_before_freeze", wrap_module_ir(m_tu, mut memo_tu, traps_tu, abi_tu, sym_tu, [9u32], ir_tu)?)?
+
+        let m_ts = u_ffi_module(0xE340)
+        let f_ts = u_noop_fn2(11, ParamConvention.Inout, 11, ParamConvention.Inout)
+        m_ts.functions = [BirFunctionEntry { def: 0, function: f_ts.clone() }]
+        let memo_ts = emit_memo(m_ts)
+        let abi_ts = for_function(m_ts, mut memo_ts.abi, f_ts)
+        let traps_ts = trap_table()
+        let ir_ts: str = ""
+        trampoline_ir(mut ir_ts, m_ts, mut memo_ts, mut traps_ts, LlvmTarget.X86_64Linux, unit_flags(), 0, CCallback { params: [CParam.Slice { writable: true }, CParam.Slice { writable: true }], ret: CRet.Void, target: Option.Some(0), captures: 0 })?
+        let ts_dj = ir_ts.find("djok0_1:")?
+        let ts_fz0 = ir_ts.find("fzsl_hdr_0:")?
+        let ts_fz1 = ir_ts.find("fzsl_hdr_1:")?
+        let ts_call = ir_ts.find("call fastcc ")?
+        assert ts_dj < ts_fz0 && ts_fz0 < ts_fz1 && ts_fz1 < ts_call && ir_ts.contains("align 64 ")
+        let sym_ts = memo_fn_symbol(m_ts, memo_ts, 0)?
+        ir_judge(cc, "union_tramp_slice_disjoint_before_freeze", wrap_module_ir(m_ts, mut memo_ts, traps_ts, abi_ts, sym_ts, [11u32], ir_ts)?)?
+
+        // ObjC block invoke (mut a: PureU, b: PureU) and (mut a: [PureU], mut b: [PureU])
+        let m_bu = u_ffi_module(0xE350)
+        let f_bu = u_noop_fn2(9, ParamConvention.Inout, 9, ParamConvention.Read)
+        m_bu.functions = [BirFunctionEntry { def: 0, function: f_bu.clone() }]
+        let memo_bu = emit_memo(m_bu)
+        let abi_bu = for_function(m_bu, mut memo_bu.abi, f_bu)
+        let traps_bu = trap_table()
+        let ir_bu: str = ""
+        let _ = objc_block_helpers_ir(mut ir_bu, m_bu, mut memo_bu, mut traps_bu, LlvmTarget.X86_64Linux, unit_flags(), 0, ObjcBlockKind.View, CCallback { params: [CParam.StructPtr { writable: true, nullable: false }, CParam.StructPtr { writable: false, nullable: false }], ret: CRet.Void, target: Option.Some(0), captures: 0 })?
+        let bu_dj = ir_bu.find("djok0_1:")?
+        let bu_fz = ir_bu.find("%fzv_0_0 = freeze <8 x i8> %fzl_0_0")?
+        let bu_call = ir_bu.find("call fastcc ")?
+        assert bu_dj < bu_fz && bu_fz < bu_call && u_stores_to(ir_bu, "%p0") && !u_stores_to(ir_bu, "%p1") && ir_bu.contains("%pfz1 = alloca ")
+        let sym_bu = memo_fn_symbol(m_bu, memo_bu, 0)?
+        ir_judge(cc, "union_objc_disjoint_before_freeze", wrap_module_ir(m_bu, mut memo_bu, traps_bu, abi_bu, sym_bu, [9u32], "${pool_decls}${ir_bu}")?)?
+
+        let m_bs = u_ffi_module(0xE360)
+        let f_bs = u_noop_fn2(11, ParamConvention.Inout, 11, ParamConvention.Inout)
+        m_bs.functions = [BirFunctionEntry { def: 0, function: f_bs.clone() }]
+        let memo_bs = emit_memo(m_bs)
+        let abi_bs = for_function(m_bs, mut memo_bs.abi, f_bs)
+        let traps_bs = trap_table()
+        let ir_bs: str = ""
+        let _ = objc_block_helpers_ir(mut ir_bs, m_bs, mut memo_bs, mut traps_bs, LlvmTarget.X86_64Linux, unit_flags(), 0, ObjcBlockKind.View, CCallback { params: [CParam.Slice { writable: true }, CParam.Slice { writable: true }], ret: CRet.Void, target: Option.Some(0), captures: 0 })?
+        let bs_dj = ir_bs.find("djok0_1:")?
+        let bs_fz0 = ir_bs.find("fzsl_hdr_0:")?
+        let bs_fz1 = ir_bs.find("fzsl_hdr_1:")?
+        let bs_call = ir_bs.find("call fastcc ")?
+        assert bs_dj < bs_fz0 && bs_fz0 < bs_fz1 && bs_fz1 < bs_call && ir_bs.contains("align 64 ")
+        let sym_bs = memo_fn_symbol(m_bs, memo_bs, 0)?
+        ir_judge(cc, "union_objc_slice_disjoint_before_freeze", wrap_module_ir(m_bs, mut memo_bs, traps_bs, abi_bs, sym_bs, [11u32], "${pool_decls}${ir_bs}")?)?
+    }
+}
+
+test "moved plain slice sibling of union slice skips direct freeze while union slice stays frozen" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        let m = u_arr_module(0xE400)
+        m.refs.push(tlayout(0xE409))
+        m.refs.push(tcallee(0xE40A))
+        m.types.push(BirTypeNode.Struct { def: 9 })
+        m.structs.push(BirStructDef { def: 9, fields: fields([("w", 16), ("r", 16)]), field_ranges: no_ranges(), repr: BirRepr.Default })
+        m.struct_order.push(9)
+        m.functions.push(BirFunctionEntry { def: 10, function: u_noop_fn_at(10, 16, ParamConvention.Move) })
+
+        let params: Vec<BirParam> = [
+            BirParam { name: "u", slot: 0, ty: 17, convention: ParamConvention.Inout },
+            BirParam { name: "p", slot: 1, ty: 19, convention: ParamConvention.Inout },
+        ]
+        let slots: Vec<BirSlot> = [
+            BirSlot { id: 0, name: "u", ty: 17, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "p", ty: 19, kind: BirSlotKind.ParamInout },
+        ]
+        let u_arr = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 1, field_ty: 15 }] }
+        let p_w = BirPlace { root: 1, projections: [BirProj.Field { field_idx: 0, field_ty: 16 }] }
+        let p_r = BirPlace { root: 1, projections: [BirProj.Field { field_idx: 1, field_ty: 16 }] }
+        let gep_ufz = "getelementptr inbounds <8 x i8>, ptr %ufzp_"
+
+        // ByValue Move of plain `[Padded]` sibling p.r must not freeze p.r directly; only p.w's UnionFnCap freezes
+        let f_mv = ir_probe_fn(0, params.clone(), slots.clone(), 0, [3, 3, 16, 16, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr.clone(), start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: p_w.clone(), src: 2 }),
+            u_read_load(3, p_r.clone()),
+            ir_probe_inst(BirOp.Call { dst: 4, callee: 10, args: [BirCallArg.ByValue { reg: 3, convention: ParamConvention.Move }] }),
+        ], 4)
+        let ir_mv = u_emit(m.clone(), f_mv)?
+        let a_mv = u_after_in_fn(ir_mv, ir_mv.find("call fastcc i8 @")?)?
+        assert !ir_mv.contains("%pfsp_") && a_mv.contains("load ptr, ptr %ufzbp_0_2, align 8") && a_mv.contains("ufzdo_")
+        assert u_count_prefix(a_mv, "fzsl_hdr_") == 1 && a_mv.contains(gep_ufz)
+        ir_judge(cc, "union_plain_slice_move_sibling", ir_mv)?
+
+        // C callback captures of plain `[Padded]` sibling p.r (ByPlace Move and ByValue Move) rely on UnionFnCap
+        let cb_mv = CCallback { params: [], ret: CRet.Void, target: Option.Some(10), captures: 1 }
+        let sig_cbp = CSignature { symbol: "c_cb_sl_mvp", kind: FfiKind.Plain, params: [CParam.Callback { index: 0 }], ret: CRet.Void, errno: false, variadic_from: Option<u8>.None, callbacks: [cb_mv.clone()] }
+        let f_cbp = ir_probe_fn(0, params.clone(), slots.clone(), 0, [3, 3, 16, 0, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr.clone(), start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: p_w.clone(), src: 2 }),
+            ir_probe_inst(BirOp.CCall { dst: 3, errno: Option.None, sig: sig_cbp, args: [BirCallArg.ByPlace { place: p_r.clone(), convention: ParamConvention.Move }] }),
+            ir_probe_const(4, BirLiteral.Unit),
+        ], 4)
+        let ir_cbp = u_emit(m.clone(), f_cbp)?
+        let a_cbp = u_after_in_fn(ir_cbp, ir_cbp.find("call void (ptr) @c_cb_sl_mvp(")?)?
+        assert !ir_cbp.contains("%ufzsp_") && a_cbp.contains("load ptr, ptr %ufzbp_0_2, align 8") && a_cbp.contains("ufzdo_")
+        assert u_count_prefix(a_cbp, "fzsl_hdr_") == 1 && a_cbp.contains(gep_ufz)
+        ir_judge(cc, "union_plain_slice_cb_move_place", ir_cbp)?
+
+        let sig_cbv = CSignature { symbol: "c_cb_sl_mvv", kind: FfiKind.Plain, params: [CParam.Callback { index: 0 }], ret: CRet.Void, errno: false, variadic_from: Option<u8>.None, callbacks: [cb_mv] }
+        let f_cbv = ir_probe_fn(0, params, slots, 0, [3, 3, 16, 16, 0, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr.clone(), start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: p_w, src: 2 }),
+            u_read_load(3, p_r),
+            ir_probe_inst(BirOp.CCall { dst: 4, errno: Option.None, sig: sig_cbv, args: [BirCallArg.ByValue { reg: 3, convention: ParamConvention.Move }] }),
+            ir_probe_const(5, BirLiteral.Unit),
+        ], 5)
+        let ir_cbv = u_emit(m.clone(), f_cbv)?
+        let a_cbv = u_after_in_fn(ir_cbv, ir_cbv.find("call void (ptr) @c_cb_sl_mvv(")?)?
+        assert !ir_cbv.contains("%ufzsp_") && !ir_cbv.contains("%pfsp_")
+        assert a_cbv.contains("load ptr, ptr %ufzbp_0_2, align 8") && a_cbv.contains("ufzdo_")
+        assert u_count_prefix(a_cbv, "fzsl_hdr_") == 1 && a_cbv.contains(gep_ufz)
+        ir_judge(cc, "union_plain_slice_cb_move_val", ir_cbv)?
+
+        // Moving a genuine writable union-backed BufSlice still freezes via its null-guarded UnionFnCap
+        let f_wmv = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 17, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "u", ty: 17, kind: BirSlotKind.ParamInout },
+        ], 0, [3, 3, 16, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr, start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.Call { dst: 3, callee: 10, args: [BirCallArg.ByValue { reg: 2, convention: ParamConvention.Move }] }),
+        ], 3)
+        let ir_wmv = u_emit(m, f_wmv)?
+        let a_wmv = u_after_in_fn(ir_wmv, ir_wmv.find("call fastcc i8 @")?)?
+        assert !ir_wmv.contains("%pfsp_") && a_wmv.contains("load ptr, ptr %ufzbp_0_2, align 8") && a_wmv.contains("ufzdo_")
+        assert u_count_prefix(a_wmv, "fzsl_hdr_") == 1 && a_wmv.contains(gep_ufz)
+        ir_judge(cc, "union_plain_slice_move_writable", ir_wmv)?
+    }
+}
+
+test "interior_mut padded union BufSlice and captured elements emit zero non-atomic freezes" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        let m = u_arr_module(0xE500)
+        m.refs.push(tlayout(0xE509))
+        m.refs.push(tlayout(0xE50A))
+        m.refs.push(tlayout(0xE50B))
+        m.refs.push(tcallee(0xE50C))
+        m.refs.push(tcallee(0xE50D))
+        m.refs.push(tcallee(0xE50E))
+        m.refs.push(tcallee(0xE50F))
+        m.types.push(BirTypeNode.Struct { def: 9 })
+        m.types.push(BirTypeNode.Array { elem: 19, len: 2u32 })
+        m.types.push(ty_slice(19))
+        m.types.push(BirTypeNode.Struct { def: 10 })
+        m.types.push(BirTypeNode.Struct { def: 11 })
+        m.structs.push(BirStructDef { def: 9, fields: fields([("a", 1), ("b", 2)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, interior_mut: true })
+        m.structs.push(BirStructDef { def: 10, fields: fields([("raw", 14), ("arr", 20), ("pad", 19)]), field_ranges: no_ranges(), repr: BirRepr.Union })
+        m.structs.push(BirStructDef { def: 11, fields: fields([("w", 16), ("arr", 20)]), field_ranges: no_ranges(), repr: BirRepr.Default })
+        m.struct_order.push(9)
+        m.struct_order.push(10)
+        m.struct_order.push(11)
+        m.functions.push(BirFunctionEntry { def: 12, function: u_noop_fn_at(12, 21, ParamConvention.Inout) })
+        m.functions.push(BirFunctionEntry { def: 13, function: u_noop_fn_at(13, 21, ParamConvention.Move) })
+        m.functions.push(BirFunctionEntry { def: 14, function: u_noop_fn_at(14, 19, ParamConvention.Inout) })
+        m.functions.push(BirFunctionEntry { def: 15, function: u_noop_fn_at(15, 18, ParamConvention.Read) })
+
+        let memo = abi_memo(m)
+        assert has_interior_mut(m, memo, 19) && has_interior_mut(m, memo, 21) && ty_may_have_padding(m, mut memo, 19, 0)
+        assert param_abi(m, mut memo, 19, ParamConvention.Inout) is ParamAbi.RefPtr { access: RefAccess.SharedInteriorMut, .. }
+        assert param_abi(m, mut memo, 21, ParamConvention.Inout) is ParamAbi.RefPtr { access: RefAccess.ExclusiveMut, .. }
+
+        // Writable union-backed BufSlice of padded @interior_mut elements allocates no UnionFnCap and emits no freeze
+        let u_im_arr = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 1, field_ty: 20 }] }
+        let s_slot = BirPlace { root: 1, projections: [] }
+        let cb_ims = CCallback { params: [], ret: CRet.Void, target: Option.Some(12), captures: 1 }
+        let sig_ims = CSignature { symbol: "c_cb_im_slice", kind: FfiKind.Plain, params: [CParam.Callback { index: 0 }], ret: CRet.Void, errno: false, variadic_from: Option<u8>.None, callbacks: [cb_ims] }
+        let f_im_bs = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 22, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "u", ty: 22, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "s", ty: 21, kind: BirSlotKind.Local },
+        ], 0, [3, 3, 21, 0, 21, 0, 0, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 19, place: u_im_arr, start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: s_slot.clone(), src: 2 }),
+            ir_probe_inst(BirOp.Call { dst: 3, callee: 12, args: [BirCallArg.ByPlace { place: s_slot.clone(), convention: ParamConvention.Inout }] }),
+            u_read_load(4, s_slot.clone()),
+            ir_probe_inst(BirOp.Call { dst: 5, callee: 13, args: [BirCallArg.ByValue { reg: 4, convention: ParamConvention.Move }] }),
+            ir_probe_inst(BirOp.CCall { dst: 6, errno: Option.None, sig: sig_ims, args: [BirCallArg.ByPlace { place: s_slot, convention: ParamConvention.Inout }] }),
+            ir_probe_const(7, BirLiteral.Unit),
+        ], 7)
+        let ir_im_bs = u_emit(m.clone(), f_im_bs)?
+        assert !ir_im_bs.contains("freeze") && !ir_im_bs.contains("%ufzbp_") && !ir_im_bs.contains("%ufzp_")
+        ir_judge(cc, "union_im_buf_slice_no_freeze", ir_im_bs)?
+
+        // Capturing mut u.pad (@interior_mut) in a C callback or MakeStackFn emits no freeze or cap slot
+        let u_im_pad = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 2, field_ty: 19 }] }
+        let sf_slot = BirPlace { root: 1, projections: [] }
+        let cb_imp = CCallback { params: [], ret: CRet.Void, target: Option.Some(14), captures: 1 }
+        let sig_imp = CSignature { symbol: "c_cb_im_pad", kind: FfiKind.Plain, params: [CParam.Callback { index: 0 }], ret: CRet.Void, errno: false, variadic_from: Option<u8>.None, callbacks: [cb_imp.clone()] }
+        let f_im_cap = ir_probe_fn(0, [BirParam { name: "u", slot: 0, ty: 22, convention: ParamConvention.Inout }], [
+            BirSlot { id: 0, name: "u", ty: 22, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "sf", ty: 18, kind: BirSlotKind.Local },
+        ], 0, [0, 18, 0, 0, 0], [
+            ir_probe_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: sig_imp, args: [BirCallArg.ByPlace { place: u_im_pad.clone(), convention: ParamConvention.Inout }] }),
+            ir_probe_inst(BirOp.MakeStackFn { dst: 1, code: 14, captures: [BirCallArg.ByPlace { place: u_im_pad, convention: ParamConvention.Inout }] }),
+            ir_probe_inst(BirOp.CallFn { dst: 2, callee: 1, args: [] }),
+            ir_probe_inst(BirOp.StorePlace { place: sf_slot.clone(), src: 1 }),
+            ir_probe_inst(BirOp.Call { dst: 3, callee: 15, args: [BirCallArg.ByPlace { place: sf_slot, convention: ParamConvention.Read }] }),
+            ir_probe_const(4, BirLiteral.Unit),
+        ], 4)
+        let ir_im_cap = u_emit(m.clone(), f_im_cap)?
+        assert !ir_im_cap.contains("freeze") && !ir_im_cap.contains("%ufze_") && !ir_im_cap.contains("%ufzp_")
+        ir_judge(cc, "union_im_cap_no_freeze", ir_im_cap)?
+
+        // Capturing mut mix.arr[0] (@interior_mut sibling of union slice mix.w) emits no PostFreeze.Span; only mix.w freezes
+        let u_arr = BirPlace { root: 0, projections: [BirProj.UnionField { field_idx: 1, field_ty: 15 }] }
+        let mix_w = BirPlace { root: 1, projections: [BirProj.Field { field_idx: 0, field_ty: 16 }] }
+        let mix_e0 = BirPlace { root: 1, projections: [BirProj.Field { field_idx: 1, field_ty: 20 }, BirProj.Index { index: 0, elem_ty: 19, bounds: Bounds.Proved }] }
+        let sig_me = CSignature { symbol: "c_cb_mix_im_elem", kind: FfiKind.Plain, params: [CParam.Callback { index: 0 }], ret: CRet.Void, errno: false, variadic_from: Option<u8>.None, callbacks: [cb_imp] }
+        let f_mix_elem = ir_probe_fn(0, [
+            BirParam { name: "u", slot: 0, ty: 17, convention: ParamConvention.Inout },
+            BirParam { name: "mix", slot: 1, ty: 23, convention: ParamConvention.Inout },
+        ], [
+            BirSlot { id: 0, name: "u", ty: 17, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "mix", ty: 23, kind: BirSlotKind.ParamInout },
+        ], 0, [3, 3, 16, 0, 0], [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+            ir_probe_inst(BirOp.BufSlice { dst: 2, elem_ty: 5, place: u_arr, start: 0, end: 1, writable: true, bounds: Bounds.Proved }),
+            ir_probe_inst(BirOp.StorePlace { place: mix_w, src: 2 }),
+            ir_probe_inst(BirOp.CCall { dst: 3, errno: Option.None, sig: sig_me, args: [BirCallArg.ByPlace { place: mix_e0, convention: ParamConvention.Inout }] }),
+            ir_probe_const(4, BirLiteral.Unit),
+        ], 4)
+        let ir_me = u_emit(m, f_mix_elem)?
+        let a_me = u_after_in_fn(ir_me, ir_me.find("call void (ptr) @c_cb_mix_im_elem(")?)?
+        assert !ir_me.contains("%fzl_") && !ir_me.contains("%ufzsp_")
+        assert a_me.contains("load ptr, ptr %ufzbp_0_2, align 8") && a_me.contains("ufzdo_")
+        assert u_count_prefix(a_me, "fzsl_hdr_") == 1 && a_me.contains("getelementptr inbounds <8 x i8>, ptr %ufzp_")
+        ir_judge(cc, "union_mix_im_elem_cb_no_freeze", ir_me)?
+    }
+}
+
+test "scan_union_provenance propagates CommitEdit and ty_read_may_write fails closed on OOB type ids" {
+    let m = empty_module()
+    m.types = [
+        BirTypeNode.Unit,                                   // 0: ()
+        BirTypeNode.Scalar { scalar: BirScalar.U8 },        // 1: u8
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },       // 2: u64
+        BirTypeNode.Struct { def: 0u32 },                   // 3: padded struct P { a: u8, b: u64 }
+        BirTypeNode.Array { elem: 3u32, len: 2u32 },        // 4: [P; 2]
+        BirTypeNode.Slice { elem: 3u32 },                   // 5: [P]
+    ]
+    m.structs = [
+        BirStructDef { def: 0u32, fields: [BirField { name: "a", ty: 1u32 }, BirField { name: "b", ty: 2u32 }], field_ranges: [Option.None, Option.None] },
+    ]
+    let u_place = BirPlace { root: 0u32, projections: [BirProj.UnionField { field_idx: 0u64, field_ty: 4u32 }] }
+    let op_idx = BirOp.Const { dst: 1u32, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0u64 } }
+    let op0 = BirOp.BufSlice { dst: 0u32, elem_ty: 3u32, place: u_place, start: 1u32, end: 1u32, writable: true, bounds: Bounds.Proved }
+    let op1 = BirOp.Const { dst: 2u32, value: BirLiteral.Unit }
+    let ii = ir_probe_inst(op_idx.clone())
+    let i0 = ir_probe_inst(op0.clone())
+    let i1 = ir_probe_inst(op1.clone())
+    i1.ownership = Option<OwnershipOp>.Some(OwnershipOp.CommitEdit {
+        pair: 0u32,
+        access: BirMem.Root { at: BirPlace { root: 1u32, projections: [] } },
+        src: BirValueUse.Consume { reg: 0u32 },
+    })
+    let f = ir_probe_fn(0u32, [], [
+        BirSlot { id: 0u32, name: "u", ty: 4u32, kind: BirSlotKind.Local },
+        BirSlot { id: 1u32, name: "s", ty: 5u32, kind: BirSlotKind.Local },
+    ], 0u32, [5u32, 2u32, 0u32], [ii, i0, i1], 2u32)
+    let memo = emit_memo(m)
+    let flags = RcFlags { needs_zero: false, borrowed: false }
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [flags, flags], regs: [flags, flags, flags], blocks: [] }, strings: static_strings() }
+    let fe = plain_frame()
+    scan_union_provenance(mut fe, c, [op_idx, op0, op1], m, mut memo.abi)?
+    assert has_index(fe.union_slice_regs, 0u32)
+    assert has_index(fe.union_slice_slots, 1u32)
+
+    // ty_read_may_write fails closed (true) on out-of-range type id, while plain struct is false and cycles return false.
+    let s1: Vec<u32> = []
+    assert ty_read_may_write(m, memo.abi, 99u32, mut s1)
+    let s2: Vec<u32> = []
+    assert !ty_read_may_write(m, memo.abi, 3u32, mut s2)
+    let s3: Vec<u32> = [3u32]
+    assert !ty_read_may_write(m, memo.abi, 3u32, mut s3)
+}
+
+test "scan_union_provenance BFS propagates reverse-ordered 256-deep chain and slot store" {
+    let m = empty_module()
+    m.types = [
+        BirTypeNode.Unit,                                   // 0: ()
+        BirTypeNode.Scalar { scalar: BirScalar.U8 },        // 1: u8
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },       // 2: u64
+        BirTypeNode.Struct { def: 0u32 },                   // 3: padded struct P { a: u8, b: u64 }
+        BirTypeNode.Array { elem: 3u32, len: 2u32 },        // 4: [P; 2]
+        BirTypeNode.Slice { elem: 3u32 },                   // 5: [P]
+    ]
+    m.structs = [
+        BirStructDef { def: 0u32, fields: [BirField { name: "a", ty: 1u32 }, BirField { name: "b", ty: 2u32 }], field_ranges: [Option.None, Option.None] },
+    ]
+    let n: u64 = 256
+    let u_place = BirPlace { root: 0u32, projections: [BirProj.UnionField { field_idx: 0u64, field_ty: 4u32 }] }
+    let idx_r = n.to_u32()
+    let ret_r = (n + 1).to_u32()
+    let ops: Vec<BirOp> = [BirOp.Const { dst: idx_r, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0u64 } }]
+    // Reverse-ordered copy chain r_{n-1} <- r_{n-2} <- ... <- r_0 from a writable union BufSlice, stored into slot 1.
+    for i: u64 in 1..n {
+        let r = n - i
+        ops.push(BirOp.Copy { dst: r.to_u32(), src: (r - 1).to_u32() })
+    }
+    ops.push(BirOp.BufSlice { dst: 0u32, elem_ty: 3u32, place: u_place, start: idx_r, end: idx_r, writable: true, bounds: Bounds.Proved })
+    ops.push(BirOp.StorePlace { place: BirPlace { root: 1u32, projections: [] }, src: (n - 1).to_u32() })
+    ops.push(BirOp.Const { dst: ret_r, value: BirLiteral.Unit })
+    let insts: Vec<BirInst> = [ir_probe_inst(op.clone()) for op in ops]
+    let reg_types = Vec.filled<u32>(n + 2, 5u32)
+    reg_types[idx_r.to_u64()] = 2u32
+    reg_types[ret_r.to_u64()] = 0u32
+    let f = ir_probe_fn(0u32, [], [
+        BirSlot { id: 0u32, name: "u", ty: 4u32, kind: BirSlotKind.Local },
+        BirSlot { id: 1u32, name: "s", ty: 5u32, kind: BirSlotKind.Local },
+    ], 0u32, reg_types, insts, ret_r)
+    let memo = emit_memo(m)
+    let flags = RcFlags { needs_zero: false, borrowed: false }
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [flags, flags], regs: Vec.filled(n + 2, flags), blocks: [] }, strings: static_strings() }
+    let fe = plain_frame()
+    scan_union_provenance(mut fe, c, ops, m, mut memo.abi)?
+    assert fe.union_slice_regs.len() == n
+    assert has_index(fe.union_slice_regs, (n - 1).to_u32())
+    assert has_index(fe.union_slice_slots, 1u32)
+    assert fe.union_fn_reg_caps.len() == n
+    assert has_cap_ref(fe.union_fn_slot_caps, 1u32)
+}
+
+/// Extends [[u_ffi_module]] with fieldless `@repr(u8)` `Color` (def 8, ty 14), `@repr(C)`
+/// `TaggedU { u: PureU, c: Color }` (def 9, ty 15, 16B align 8), `@repr(u8)` tagged enum
+/// `TaggedEU { U(PureU), Flag(bool) }` (def 10, ty 16, 16B align 8), and `[TaggedU]` (ty 17).
+priv fn u_ffi_tagged_module(seed: u64) -> BirModule {
+    let m = u_ffi_module(seed)
+    m.refs.push(tlayout(seed + 8))
+    m.refs.push(tlayout(seed + 9))
+    m.refs.push(tlayout(seed + 10))
+    m.types.push(ty_enum(8))
+    m.types.push(BirTypeNode.Struct { def: 9 })
+    m.types.push(ty_enum(10))
+    m.types.push(ty_slice(15))
+    m.enums.push(BirEnumDef { def: 8, variants: [variant("R", [], no_ranges()), variant("G", [], no_ranges()), variant("B", [], no_ranges())], group: [], repr: BirRepr.Tag { tag: BirScalar.U8 } })
+    m.enums.push(BirEnumDef { def: 10, variants: [variant("U", fields([("u", 9)]), no_ranges()), variant("Flag", fields([("flag", 4)]), no_ranges())], group: [], repr: BirRepr.Tag { tag: BirScalar.U8 } })
+    m.enum_order.push(8)
+    m.enum_order.push(10)
+    m.structs.push(BirStructDef { def: 9, fields: fields([("u", 9), ("c", 14)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false } })
+    m.struct_order.push(9)
+    m
+}
+
+test "writable @export union-bearing struct, tagged enum, and slice check tags and load cells after post_disjoint freeze" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        // @export (mut s: TaggedU, mut e: TaggedEU, mut xs: [TaggedU]):
+        // disjointness -> s freeze -> s foreign tags -> e freeze -> e foreign tags (root tag check directly) -> xs freeze loop -> xs tag loop -> call
+        let m_all = u_ffi_tagged_module(0xE600)
+        let f_all = ir_probe_fn(0, [
+            BirParam { name: "s", slot: 0, ty: 15, convention: ParamConvention.Inout },
+            BirParam { name: "e", slot: 1, ty: 16, convention: ParamConvention.Inout },
+            BirParam { name: "xs", slot: 2, ty: 17, convention: ParamConvention.Inout },
+        ], [
+            BirSlot { id: 0, name: "s", ty: 15, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "e", ty: 16, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 2, name: "xs", ty: 17, kind: BirSlotKind.ParamInout },
+        ], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+        m_all.functions = [BirFunctionEntry { def: 0, function: f_all.clone() }]
+        let memo_all = emit_memo(m_all)
+        let abi_all = for_function(m_all, mut memo_all.abi, f_all)
+        let e_all = Emit { memo: memo_all, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let w_all = emit_export_wrapper(m_all, mut e_all, LlvmTarget.X86_64Linux, f_all, abi_all, "@exp_utag_dj_impl", "u", "exp_utag_dj")?
+        let dj0_1 = w_all.find("djok0_1:")?
+        let dj0_2 = w_all.find("djok0_2:")?
+        let dj1_2 = w_all.find("djok1_2:")?
+        let fz_first = w_all.find("freeze ")?
+        let fz0_0 = w_all.find("%fzv_0_0 = freeze <8 x i8> %fzl_0_0")?
+        let fz0_8 = w_all.find("store <8 x i8> %fzv_0_8, ptr %fzd_0_8, align 8")?
+        let ft0 = w_all.find("%pvt0_t1 = load i8, ptr %pvt0_f0_1, align 1")?
+        let first_tag_cmp = w_all.find("icmp uge i8 ")?
+        let fg0 = w_all.find("pvt0_good:\n")?
+        let fz1_0 = w_all.find("%fzv_1_0 = freeze <8 x i8> %fzl_1_0")?
+        let fz1_8 = w_all.find("store <8 x i8> %fzv_1_8, ptr %fzd_1_8, align 8")?
+        let ft1 = w_all.find("%pvt1_t0 = load i8, ptr %p1, align 1")?
+        let ftx1 = w_all.find("%pvt1_tx0 = icmp uge i8 %pvt1_t0, 2")?
+        let fg1 = w_all.find("pvt1_good:\n")?
+        let fz2_hdr = w_all.find("fzsl_hdr_2:")?
+        let fz2_done = w_all.find("fzsl_done_2:\n")?
+        let sl2_hdr = w_all.find("pvs2_lh:")?
+        let sl2_good = w_all.find("pvs2_good:\n")?
+        let call_all = w_all.find("call fastcc ")?
+        assert !w_all.contains("%pfz") && w_all.contains("align 64 ") && u_stores_to(w_all, "%p0") && u_stores_to(w_all, "%p1")
+        assert dj0_1 < dj0_2 && dj0_2 < dj1_2 && dj1_2 < fz0_0 && fz0_0 < fz_first && fz_first < fz0_8
+        assert fz0_8 < ft0 && ft0 < first_tag_cmp && first_tag_cmp < fg0
+        assert !w_all.contains("%ptv1") && !w_all.contains("ptok1:")
+        assert fg0 < fz1_0 && fz1_0 < fz1_8 && fz1_8 < ft1 && ft1 < ftx1 && ftx1 < fg1
+        assert fg1 < fz2_hdr && fz2_hdr < fz2_done && fz2_done < sl2_hdr && sl2_hdr < sl2_good && sl2_good < call_all
+        ir_judge(cc, "union_export_tags_post_disjoint", wrap_module_ir(m_all, mut e_all.memo, e_all.traps, abi_all, "@exp_utag_dj_impl", [15u32, 16u32, 17u32], w_all)?)?
+
+        // Writable StructPtr with a Coerced callee ABI emits trampoline_cell_ptr's load after freeze and tag checks.
+        let m_c = u_ffi_tagged_module(0xE610)
+        let f_c = u_noop_fn2(16, ParamConvention.Inout, 16, ParamConvention.Inout)
+        m_c.functions = [BirFunctionEntry { def: 0, function: f_c.clone() }]
+        let memo_c = emit_memo(m_c)
+        let abi_c = for_function(m_c, mut memo_c.abi, f_c)
+        abi_c.params[0] = ParamAbi.Coerced
+        let e_c = Emit { memo: memo_c, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let tag_eu = Option.Some(ExportTagCheck { scalar: BirScalar.U8, variants: 2 })
+        let w_c = emit_export_wrapper_with_plan(m_c, mut e_c, LlvmTarget.X86_64Linux, f_c, abi_c, ExportSigPlan { params: [ExportParam.StructPtr { def: 10, writable: true, nullable: false, tag: tag_eu }, ExportParam.StructPtr { def: 10, writable: true, nullable: false, tag: tag_eu }], ret: ExportRet.Void }, "@exp_ucell_impl", "u", "exp_ucell")?
+        let c_dj = w_c.find("djok0_1:")?
+        let c_fz = w_c.find("store <8 x i8> %fzv_0_8, ptr %fzd_0_8, align 8")?
+        let c_tg = w_c.find("%pvt0_t0 = load i8, ptr %p0, align 1")?
+        let c_tg_cmp = w_c.find("%pvt0_tx0 = icmp uge i8 %pvt0_t0, 2")?
+        let c_ft = w_c.find("pvt0_good:\n")?
+        let c_ld = w_c.find("%pv0 = load { i64, i64 }, ptr %p0, align 8")?
+        let c_fz1 = w_c.find("%fzv_1_0 = freeze <8 x i8> %fzl_1_0")?
+        let c_call = w_c.find("call fastcc ")?
+        assert !w_c.contains("ptok0:")
+        assert w_c.contains("{ i64, i64 } %pv0") && c_dj < c_fz && c_fz < c_tg && c_tg < c_tg_cmp && c_tg_cmp < c_ft && c_ft < c_ld && c_ld < c_fz1 && c_fz1 < c_call
+        ir_judge(cc, "union_export_cell_load_post_disjoint", wrap_module_ir(m_c, mut e_c.memo, e_c.traps, abi_c, "@exp_ucell_impl", [16u32], w_c)?)?
+
+        // Read-only StructPtr stays freeze-copied and tag-checked on %pfz1 before tramp_disjoint.
+        let m_ro = u_ffi_tagged_module(0xE620)
+        let f_ro = u_noop_fn2(15, ParamConvention.Inout, 15, ParamConvention.Read)
+        m_ro.functions = [BirFunctionEntry { def: 0, function: f_ro.clone() }]
+        let memo_ro = emit_memo(m_ro)
+        let abi_ro = for_function(m_ro, mut memo_ro.abi, f_ro)
+        let e_ro = Emit { memo: memo_ro, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let w_ro = emit_export_wrapper(m_ro, mut e_ro, LlvmTarget.X86_64Linux, f_ro, abi_ro, "@exp_uro_rw_impl", "u", "exp_uro_rw")?
+        let ro_fz1 = w_ro.find("store <8 x i8> %fzv_1_8, ptr %fzd_1_8, align 8")?
+        let ro_ft1 = w_ro.find("%pvt1_f0_1 = getelementptr inbounds i8, ptr %pfz1, i64 8")?
+        let ro_dj = w_ro.find("djok0_1:")?
+        let ro_fz0 = w_ro.find("store <8 x i8> %fzv_0_8, ptr %fzd_0_8, align 8")?
+        let ro_ft0 = w_ro.find("%pvt0_f0_1 = getelementptr inbounds i8, ptr %p0, i64 8")?
+        let ro_call = w_ro.find("call fastcc ")?
+        assert w_ro.contains("%pfz1 = alloca ") && !w_ro.contains("%pfz0") && u_stores_to(w_ro, "%p0") && !u_stores_to(w_ro, "%p1")
+        assert ro_fz1 < ro_ft1 && ro_ft1 < ro_dj && ro_dj < ro_fz0 && ro_fz0 < ro_ft0 && ro_ft0 < ro_call
+        ir_judge(cc, "union_export_ro_pre_rw_post_disjoint", wrap_module_ir(m_ro, mut e_ro.memo, e_ro.traps, abi_ro, "@exp_uro_rw_impl", [15u32], w_ro)?)?
+    }
+}
+
+test "@export BoolPtr and EnumTagPtr participate in tramp_disjoint and run staging/tag checks in post_disjoint" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        // @export (mut b: bool, mut c: Color, mut u: PureU, mut n: u32):
+        // nonnull -> all 6 disjointness pairs -> bool stage -> enum tag check -> union freeze -> call -> bool write-back.
+        let m_bcu = u_ffi_tagged_module(0xE630)
+        let f_bcu = ir_probe_fn(0, [
+            BirParam { name: "b", slot: 0, ty: 4, convention: ParamConvention.Inout },
+            BirParam { name: "c", slot: 1, ty: 14, convention: ParamConvention.Inout },
+            BirParam { name: "u", slot: 2, ty: 9, convention: ParamConvention.Inout },
+            BirParam { name: "n", slot: 3, ty: 2, convention: ParamConvention.Inout },
+        ], [
+            BirSlot { id: 0, name: "b", ty: 4, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "c", ty: 14, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 2, name: "u", ty: 9, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 3, name: "n", ty: 2, kind: BirSlotKind.ParamInout },
+        ], 0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+        m_bcu.functions = [BirFunctionEntry { def: 0, function: f_bcu.clone() }]
+        let plan_bcu = classify_export_signature(m_bcu, f_bcu, "exp_bcu_dj")?
+        assert plan_bcu.params[0] is ExportParam.BoolPtr && plan_bcu.params[1] is ExportParam.EnumTagPtr { .. }
+        assert plan_bcu.params[2] is ExportParam.StructPtr { writable: true, nullable: false, .. } && plan_bcu.params[3] is ExportParam.ScalarPtr { scalar: BirScalar.U32 }
+        let memo_bcu = emit_memo(m_bcu)
+        let abi_bcu = for_function(m_bcu, mut memo_bcu.abi, f_bcu)
+        let e_bcu = Emit { memo: memo_bcu, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let w_bcu = emit_export_wrapper(m_bcu, mut e_bcu, LlvmTarget.X86_64Linux, f_bcu, abi_bcu, "@exp_bcu_dj_impl", "u", "exp_bcu_dj")?
+        assert w_bcu.contains("%pa0 = alloca i8, align 1")
+        assert w_bcu.contains("%dje0 = getelementptr i8, ptr %p0, i64 1")
+        assert w_bcu.contains("%dje1 = getelementptr i8, ptr %p1, i64 1")
+        assert w_bcu.contains("%dje2 = getelementptr i8, ptr %p2, i64 8")
+        assert w_bcu.contains("%dje3 = getelementptr i8, ptr %p3, i64 4")
+        let nn3 = w_bcu.find("pok3:\n")?
+        let dj01 = w_bcu.find("djok0_1:\n")?
+        let dj02 = w_bcu.find("djok0_2:\n")?
+        let dj03 = w_bcu.find("djok0_3:\n")?
+        let dj12 = w_bcu.find("djok1_2:\n")?
+        let dj13 = w_bcu.find("djok1_3:\n")?
+        let dj23 = w_bcu.find("djok2_3:\n")?
+        let b_ld = w_bcu.find("%pbraw0 = load i8, ptr %p0, align 1")?
+        let b_st = w_bcu.find("store i8 %pbz0, ptr %pa0, align 1")?
+        let e_ld = w_bcu.find("%ptv1 = load i8, ptr %p1, align 1")?
+        let e_cmp = w_bcu.find("%ptbad1 = icmp uge i8 %ptv1, 3")?
+        let e_ok = w_bcu.find("ptok1:\n")?
+        let u_fz = w_bcu.find("%fzv_2_0 = freeze <8 x i8> %fzl_2_0")?
+        let call_bcu = w_bcu.find("call fastcc ")?
+        let b_wb = w_bcu.find("store i8 %pbc0, ptr %p0, align 1")?
+        assert nn3 < dj01 && dj01 < dj02 && dj02 < dj03 && dj03 < dj12 && dj12 < dj13 && dj13 < dj23
+        assert dj23 < b_ld && b_ld < b_st && b_st < e_ld && e_ld < e_cmp && e_cmp < e_ok && e_ok < u_fz && u_fz < call_bcu && call_bcu < b_wb
+        assert w_bcu.contains("ptr nonnull align 1 %pa0, ptr nonnull align 1 %p1, ") && w_bcu.contains(", ptr nonnull align 4 %p3)")
+        ir_judge(cc, "export_bool_enum_union_scalar_post_disjoint", wrap_module_ir(m_bcu, mut e_bcu.memo, e_bcu.traps, abi_bcu, "@exp_bcu_dj_impl", [9u32], w_bcu)?)?
+
+        // @export (mut a: bool, mut b: bool): both 1-byte regions are checked before staging either.
+        let m_bb = u_ffi_module(0xE640)
+        let f_bb = u_noop_fn2(4, ParamConvention.Inout, 4, ParamConvention.Inout)
+        m_bb.functions = [BirFunctionEntry { def: 0, function: f_bb.clone() }]
+        let memo_bb = emit_memo(m_bb)
+        let abi_bb = for_function(m_bb, mut memo_bb.abi, f_bb)
+        let e_bb = Emit { memo: memo_bb, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let w_bb = emit_export_wrapper(m_bb, mut e_bb, LlvmTarget.X86_64Linux, f_bb, abi_bb, "@exp_bb_dj_impl", "u", "exp_bb_dj")?
+        assert w_bb.contains("%dje0 = getelementptr i8, ptr %p0, i64 1") && w_bb.contains("%dje1 = getelementptr i8, ptr %p1, i64 1")
+        let bb_dj = w_bb.find("djok0_1:\n")?
+        let bb_ld0 = w_bb.find("%pbraw0 = load i8, ptr %p0, align 1")?
+        let bb_ld1 = w_bb.find("%pbraw1 = load i8, ptr %p1, align 1")?
+        let bb_call = w_bb.find("call fastcc ")?
+        let bb_wb0 = w_bb.find("store i8 %pbc0, ptr %p0, align 1")?
+        let bb_wb1 = w_bb.find("store i8 %pbc1, ptr %p1, align 1")?
+        assert bb_dj < bb_ld0 && bb_ld0 < bb_ld1 && bb_ld1 < bb_call && bb_call < bb_wb0 && bb_wb0 < bb_wb1
+        ir_judge(cc, "export_two_bool_ptr_post_disjoint", wrap_module_ir(m_bb, mut e_bb.memo, e_bb.traps, abi_bb, "@exp_bb_dj_impl", [], w_bb)?)?
+
+        // @export (mut b: bool, s: Pair): writable BoolPtr is checked against a read-only StructPtr.
+        let m_bp = u_ffi_module(0xE650)
+        let f_bp = u_noop_fn2(4, ParamConvention.Inout, 6, ParamConvention.Read)
+        m_bp.functions = [BirFunctionEntry { def: 0, function: f_bp.clone() }]
+        let memo_bp = emit_memo(m_bp)
+        let abi_bp = for_function(m_bp, mut memo_bp.abi, f_bp)
+        let e_bp = Emit { memo: memo_bp, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let w_bp = emit_export_wrapper(m_bp, mut e_bp, LlvmTarget.X86_64Linux, f_bp, abi_bp, "@exp_bp_dj_impl", "u", "exp_bp_dj")?
+        assert w_bp.contains("%dje0 = getelementptr i8, ptr %p0, i64 1") && w_bp.contains("%dje1 = getelementptr i8, ptr %p1, i64 16")
+        let bp_dj = w_bp.find("djok0_1:\n")?
+        let bp_ld = w_bp.find("%pbraw0 = load i8, ptr %p0, align 1")?
+        let bp_call = w_bp.find("call fastcc ")?
+        assert bp_dj < bp_ld && bp_ld < bp_call
+        ir_judge(cc, "export_bool_ptr_ro_struct_disjoint", wrap_module_ir(m_bp, mut e_bp.memo, e_bp.traps, abi_bp, "@exp_bp_dj_impl", [6u32], w_bp)?)?
+
+        // @export (mut b: bool, mut xs: [TaggedU]): writable BoolPtr is checked against a writable Slice.
+        let m_bs = u_ffi_tagged_module(0xE660)
+        let f_bs = u_noop_fn2(4, ParamConvention.Inout, 17, ParamConvention.Inout)
+        m_bs.functions = [BirFunctionEntry { def: 0, function: f_bs.clone() }]
+        let memo_bs = emit_memo(m_bs)
+        let abi_bs = for_function(m_bs, mut memo_bs.abi, f_bs)
+        let e_bs = Emit { memo: memo_bs, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let w_bs = emit_export_wrapper(m_bs, mut e_bs, LlvmTarget.X86_64Linux, f_bs, abi_bs, "@exp_bs_dj_impl", "u", "exp_bs_dj")?
+        assert w_bs.contains("%dje0 = getelementptr i8, ptr %p0, i64 1") && w_bs.contains("%dje1 = getelementptr i8, ptr %p1_ptr, i64 %djsz1")
+        let bs_dj = w_bs.find("djok0_1:\n")?
+        let bs_ld = w_bs.find("%pbraw0 = load i8, ptr %p0, align 1")?
+        let bs_fz = w_bs.find("fzsl_hdr_1:")?
+        let bs_call = w_bs.find("call fastcc ")?
+        assert bs_dj < bs_ld && bs_ld < bs_fz && bs_fz < bs_call
+        ir_judge(cc, "export_bool_ptr_rw_slice_disjoint", wrap_module_ir(m_bs, mut e_bs.memo, e_bs.traps, abi_bs, "@exp_bs_dj_impl", [17u32], w_bs)?)?
+
+        // @export (mut b: bool, mut c: Color) -> BigU: both are checked against %sret before staging/tag check.
+        let m_sr = u_ffi_tagged_module(0xE670)
+        let f_sr = ir_probe_fn(0, [
+            BirParam { name: "b", slot: 0, ty: 4, convention: ParamConvention.Inout },
+            BirParam { name: "c", slot: 1, ty: 14, convention: ParamConvention.Inout },
+        ], [
+            BirSlot { id: 0, name: "b", ty: 4, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "c", ty: 14, kind: BirSlotKind.ParamInout },
+        ], 13, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+        m_sr.functions = [BirFunctionEntry { def: 0, function: f_sr.clone() }]
+        let memo_sr = emit_memo(m_sr)
+        let abi_sr = for_function(m_sr, mut memo_sr.abi, f_sr)
+        let e_sr = Emit { memo: memo_sr, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let w_sr = emit_export_wrapper(m_sr, mut e_sr, LlvmTarget.X86_64Linux, f_sr, abi_sr, "@exp_sr_dj_impl", "u", "exp_sr_dj")?
+        assert w_sr.contains("%dje2 = getelementptr i8, ptr %sret, i64 72")
+        let sr_dj02 = w_sr.find("djok0_2:\n")?
+        let sr_dj12 = w_sr.find("djok1_2:\n")?
+        let sr_ld = w_sr.find("%pbraw0 = load i8, ptr %p0, align 1")?
+        let sr_tg = w_sr.find("%ptv1 = load i8, ptr %p1, align 1")?
+        let sr_call = w_sr.find("call fastcc ")?
+        assert sr_dj02 < sr_dj12 && sr_dj12 < sr_ld && sr_ld < sr_tg && sr_tg < sr_call
+        ir_judge(cc, "export_bool_enum_sret_disjoint", wrap_module_ir(m_sr, mut e_sr.memo, e_sr.traps, abi_sr, "@exp_sr_dj_impl", [13u32], w_sr)?)?
+
+        // Single-param BoolPtr and EnumTagPtr still flush post_disjoint when no disjointness pair exists.
+        let m_b1 = u_ffi_module(0xE680)
+        let f_b1 = u_noop_fn(4, ParamConvention.Inout)
+        m_b1.functions = [BirFunctionEntry { def: 0, function: f_b1.clone() }]
+        let memo_b1 = emit_memo(m_b1)
+        let abi_b1 = for_function(m_b1, mut memo_b1.abi, f_b1)
+        let e_b1 = Emit { memo: memo_b1, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let w_b1 = emit_export_wrapper(m_b1, mut e_b1, LlvmTarget.X86_64Linux, f_b1, abi_b1, "@exp_b1_impl", "u", "exp_b1")?
+        let b1_ld = w_b1.find("%pbraw0 = load i8, ptr %p0, align 1")?
+        let b1_call = w_b1.find("call fastcc ")?
+        let b1_wb = w_b1.find("store i8 %pbc0, ptr %p0, align 1")?
+        assert !w_b1.contains("djok") && b1_ld < b1_call && b1_call < b1_wb
+        ir_judge(cc, "export_single_bool_ptr_flush", wrap_module_ir(m_b1, mut e_b1.memo, e_b1.traps, abi_b1, "@exp_b1_impl", [], w_b1)?)?
+
+        let m_c1 = u_ffi_tagged_module(0xE690)
+        let f_c1 = u_noop_fn(14, ParamConvention.Inout)
+        m_c1.functions = [BirFunctionEntry { def: 0, function: f_c1.clone() }]
+        let memo_c1 = emit_memo(m_c1)
+        let abi_c1 = for_function(m_c1, mut memo_c1.abi, f_c1)
+        let e_c1 = Emit { memo: memo_c1, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let w_c1 = emit_export_wrapper(m_c1, mut e_c1, LlvmTarget.X86_64Linux, f_c1, abi_c1, "@exp_c1_impl", "u", "exp_c1")?
+        let c1_ld = w_c1.find("%ptv0 = load i8, ptr %p0, align 1")?
+        let c1_ok = w_c1.find("ptok0:\n")?
+        let c1_call = w_c1.find("call fastcc ")?
+        assert !w_c1.contains("djok") && c1_ld < c1_ok && c1_ok < c1_call
+        ir_judge(cc, "export_single_enum_tag_ptr_flush", wrap_module_ir(m_c1, mut e_c1.memo, e_c1.traps, abi_c1, "@exp_c1_impl", [], w_c1)?)?
+    }
+}

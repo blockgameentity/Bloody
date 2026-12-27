@@ -1,0 +1,845 @@
+namespace compiler;
+
+/// ARM64 can tail-jump to a stable entry when the environment is unused.
+/// All other closures go through a provider adapter, including those on x64.
+pub enum NativeThunk { Tail(str), Adapter(str) }
+
+/// Trap/blame identity and expression-to-`file:line` map for one function body
+/// (either the unit itself or a directly inlined [[UnitLeaf]] callee).
+pub struct NativeSite {
+    pub owner: str
+    pub locations: Map<u32, str> = Map.new()
+    pub fallback: str = ""
+}
+
+/// Linkage information that a standalone object writer does not possess.
+/// Trap sites are the shared codegen records, never process pointers.
+pub struct NativeProgram {
+    owner: str
+    checks: CheckScan = check_scan()
+    thunks: Map<u32, NativeThunk> = Map.new()
+    disposers: Map<u32, str> = Map.new()
+    packets: Set<u32> = Set.new()
+    locations: Map<u32, str> = Map.new()
+    fallback: str = ""
+    /// Site tables for directly inlined leaf bodies; index `k - 1` corresponds to `block_sites[bi] == k`.
+    pub inlined_sites: Vec<NativeSite> = []
+    /// Per-block site index into `inlined_sites` (`0` = this unit's own `owner`/`locations`/`fallback`,
+    /// `k > 0` = `inlined_sites[k - 1]`). Empty when no leaf was inlined into this body.
+    pub block_sites: Vec<u32> = []
+    glue: Map<u32, str> = Map.new()
+    inline_strings: Set<u32> = Set.new()
+    steps: StepCount = .Off
+    recoverable: bool = false
+    pub spin_loop_hint: bool = false
+    pub spin_hint_def: Option<u32> = .None
+    pub check_mode: TestCheckMode = .Assert
+}
+
+/// Dereferencing a string view changes its logical type to str, but the
+/// addressed cell is still the view's pair. No capacity/SSO word follows it.
+priv fn native_deref_str(m: BirModule, place: BirPlace) -> bool {
+    let n = place.projections.len()
+    n > 0 && place.projections[n - 1] is .Deref { elem_ty, .. } && m.types[elem_ty.to_u64()] is .Str
+}
+
+priv fn native_place_cell_ty(m: BirModule, f: BirFunction, place: BirPlace) -> u32 {
+    if !native_deref_str(m, place) { return place_ty(f, place) }
+    let n = place.projections.len()
+    if n == 1 { f.slots[place.root.to_u64()].ty } else { proj_ty(place.projections[n - 2]) }
+}
+
+priv fn native_arg_cell_ty(m: BirModule, f: BirFunction, arg: BirCallArg) -> u32 {
+    match arg {
+        .ByValue { reg, .. } => f.reg_types[reg.to_u64()]
+        .ByPlace { place, .. } => native_place_cell_ty(m, f, place)
+    }
+}
+
+priv fn native_str_pair(m: BirModule, ty: u32) -> bool {
+    match m.types[ty.to_u64()] {
+        .View { elem } | .Mut { elem } => m.types[elem.to_u64()] is .Str
+        _ => false
+    }
+}
+
+priv fn native_str_conversion(m: BirModule, src: u32, dst: u32) -> bool {
+    (native_str_pair(m, src) && m.types[dst.to_u64()] is .Str) ||
+        (m.types[src.to_u64()] is .Str && native_str_pair(m, dst))
+}
+
+priv fn native_c_needs_place(param: CParam) -> bool {
+    !(param is .Int | .TargetInt | .Float | .StructVal)
+}
+
+priv fn native_check_kind(m: BirModule, ty: u32) -> u64 {
+    match m.types[ty.to_u64()] {
+        .Str => CHECK_TEXT
+        .View { elem } if m.types[elem.to_u64()] is .Str => CHECK_TEXT
+        .Bool => CHECK_BOOL
+        .Scalar { scalar: .F32 } => CHECK_F32
+        .Scalar { scalar: .F64 } => CHECK_F64
+        .Scalar { scalar } => if is_signed_int(scalar) { CHECK_SINT } else { CHECK_UINT }
+        _ => CHECK_OTHER
+    }
+}
+
+/// The final-use decision is shared across native targets. In particular
+/// the dead register of a borrow must still be dropped by its owner.
+priv fn native_consumed(own: FnOwnership, info: InstOwnership, op: BirOp, r: u32, moved: Option<u32>) -> bool {
+    if moved is .Some(id) && id == r { return true }
+    if !can_move_reg(own, info, r) { return false }
+    match op {
+        .MakeStruct | .MakeTuple | .MakeEnum | .ConstructRec | .MakeFn => true
+        .MakeStackFn { captures, .. } => for cap in captures { if cap is .ByValue { reg, .. } && reg == r { break true } } else { false }
+        .BufPush { elem, .. } | .BufPushWithinCap { elem, .. } | .BufSet { elem, .. } => r == elem
+        .Call { args, .. } | .CallFn { args, .. } => !only_lent_by_value(args, r)
+        _ => false
+    }
+}
+
+/// Acquire before drop: only an owning replacement needs a temporary copy.
+priv fn native_replacement(m: BirModule, mut memo: AbiMemo, f: BirFunction, inst: BirInst) -> Option<u64> {
+    if inst.ownership is .Some(.Replace { src: .Acquire { reg }, .. }) { return .Some(reg.to_u64()) }
+    if inst.ownership is .None {
+        match inst.op {
+            .StorePlace { src, .. } | .BufSet { elem: src, .. } => {
+                if owns_buf(m, f.reg_types[src.to_u64()], mut memo) { return .Some(src.to_u64()) }
+            }
+            _ => ()
+        }
+    }
+    .None
+}
+
+/// Immutable description of the function under the emission cursor. Views
+/// keep a large unit, symbol table or ownership solution out of the hot
+/// instruction path: neither the body nor its module is copied per function.
+@derive(Copy)
+struct NativeBody {
+    m: view BirModule
+    f: view BirFunction
+    sites: view NativeProgram
+    syms: view Vec<AsmSymbol>
+    entries: view Vec<Label>
+    defs: view Vec<u32>
+    frame: view NativeFrame
+    dev: bool
+}
+
+priv fn same_store_cell(b: NativeBody, place: BirPlace, src: u32) -> bool {
+    let i = place.root.to_u64()
+    slot_whole_access_ok(b.f, false, place, src) && !b.frame.indirect[i] &&
+        b.frame.guard[i] == 0 && b.reg(src) == b.local(place.root)
+}
+
+/// Resolve an entire body's control flow after the one forward emission
+/// pass. Cold edges contain the instruction's origin, not a mutable cursor.
+fn NativeCode.failure(mut c: NativeCode, b: NativeBody, trap: NativeTrap) -> Label {
+    if b.dev { c.edge(trap) } else { c.trap }
+}
+fn NativeCode.guard(mut c: NativeCode, b: NativeBody, cond: When, trap: NativeTrap) {
+    let bad = c.failure(b, trap)
+    c.branch(cond, bad)
+}
+fn NativeCode.cstring(mut c: NativeCode, dst: G, value: str) {
+    if c.x86() {
+        let _ = c.x.consts.align(8, 0)
+        let at = x64_const_cstr(mut c.x, value)
+        c.pool(dst, at)
+    } else { a64l_cstring(mut c.a, dst.arm(), value) }
+}
+priv fn NativeCode.blame(mut c: NativeCode, b: NativeBody, kind: BirTrapKind) fails { NativeGap } {
+    if !b.dev || (kind != .RequiresViolation && kind != .EnsuresViolation) { return }
+    if kind == .RequiresViolation {
+        if b.frame.blame == 0 { fail NativeGap.Call(.MissingCallerArgs) }
+        c.cstring(.A0, "caller")
+        c.ld(.A1, .Fp, b.frame.blame)
+        c.read(.A2, .Fp, b.frame.blame + 8, 4)
+    } else {
+        c.cstring(.A0, "callee")
+        c.cstring(.A1, native_site_owner(b.sites, c.site_idx))
+        c.imm(.A2, site_expr_word(c.origin).to_u32().to_u64())
+    }
+    c.call_sym("__blood_blame")
+}
+@derive(Copy)
+struct NativeCmp {
+    scalar: BirScalar
+    op: BirBinOp
+    lhs: u32
+    rhs: u32
+    then_bb: u32
+    else_bb: u32
+}
+priv fn native_bump_sat(mut counts: Vec<u8>, r: u32) {
+    let i = r.to_u64()
+    if i < counts.len() && counts[i] < 255u8 { counts[i] += 1u8 }
+}
+/// Function-wide saturating `u8` read and definition counts per register.
+/// Plain `Scalar | Bool` temporaries use `TempStorage.Bits` (`lower_bir.blood`)
+/// and are not tracked in `dead_uses`/`unused_def`/`dead_on_entry` by `reg_plan`,
+/// so keeping those entries counted in `uses` stays conservative for synthetic
+/// fixtures without suppressing `skip_home` on real counted scalar loops.
+priv fn native_reg_use_def_counts(b: NativeBody) -> (Vec<u8>, Vec<u8>) {
+    let n = b.f.reg_types.len()
+    let uses = Vec.filled(n, 0u8)
+    let defs = Vec.filled(n, 0u8)
+    let reads: Vec<u32> = []
+    for bi in 0..b.f.blocks.len() {
+        let block = b.f.blocks[bi]
+        if b.f.counted is .Some(own) && bi < own.blocks.len() {
+            for r in own.blocks[bi].dead_on_entry { native_bump_sat(mut uses, r) }
+        }
+        for ii in 0..block.insts.len() {
+            let inst = block.insts[ii]
+            let (d0, d1) = op_defs(inst.op)
+            if d0 is .Some(r) { native_bump_sat(mut defs, r) }
+            if d1 is .Some(r) { native_bump_sat(mut defs, r) }
+            reads.clear()
+            op_push_reads(inst.op, mut reads)
+            // A matching whole-slot `Copy` duplicates `LoadPlace`'s single `dst` def and
+            // has no register reads (empty projections); skip it so `defs[dst]` stays 1.
+            let skip_copy_row = inst.op is .LoadPlace { dst, place } && native_load_copy_ok(inst.ownership, dst, place)
+            if !skip_copy_row && inst.ownership is .Some(row) {
+                let (od0, od1) = BirIds.local_defs(row)
+                if od0 is .Some(r) { native_bump_sat(mut defs, r) }
+                if od1 is .Some(r) { native_bump_sat(mut defs, r) }
+                BirIds.push_reads(row, mut reads)
+            }
+            if b.dev && inst.op is .TestCheck && b.sites.checks.lookup_at(block.id, ii) is .Some(.Full { arm }) {
+                reads.push(arm.l)
+                reads.push(arm.r)
+            }
+            if b.f.counted is .Some(own) && bi < own.blocks.len() && ii < own.blocks[bi].insts.len() {
+                let info = own.blocks[bi].insts[ii]
+                for r in info.dead_uses { reads.push(r) }
+                if info.unused_def is .Some(r) { reads.push(r) }
+            }
+            for r in reads { native_bump_sat(mut uses, r) }
+        }
+        match block.term {
+            .Branch { cond: r, .. } | .Switch { discr: r, .. } | .Return { value: r, .. } => native_bump_sat(mut uses, r)
+            .Jump | .Trap | .Interrupt => ()
+        }
+    }
+    (uses, defs)
+}
+priv fn native_branch_cmp(b: NativeBody, bi: u64, mut uses: Option<Vec<u8>>) -> Option<NativeCmp> {
+    if !(b.sites.steps is .Off) { return .None }
+    let block = b.f.blocks[bi]
+    let .Branch { cond, then_bb, else_bb, .. } = block.term else { return .None }
+    let n = block.insts.len()
+    if n == 0 { return .None }
+    let last_ii = n - 1
+    let last = block.insts[last_ii]
+    if last.ownership is .Some { return .None }
+    let .Binary { dst, operand_ty, op, lhs, rhs } = last.op else { return .None }
+    if dst != cond || !(op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge) { return .None }
+    let nr = b.f.reg_types.len()
+    let nt = b.m.types.len()
+    if cond.to_u64() >= nr || lhs.to_u64() >= nr || rhs.to_u64() >= nr { return .None }
+    if b.ty(cond).to_u64() >= nt || !(b.m.types[b.ty(cond).to_u64()] is .Bool) { return .None }
+    if b.dev && b.sites.glue.contains(b.ty(cond)) { return .None }
+    if operand_ty.to_u64() >= nt { return .None }
+    let scalar: BirScalar = match b.m.types[operand_ty.to_u64()] {
+        .Scalar { scalar: .F16 } => return .None
+        .Scalar { scalar } => scalar
+        .Bool => .U8
+        _ => return .None
+    }
+    if b.dev && b.f.counted is .Some(own) {
+        if bi >= own.blocks.len() || last_ii >= own.blocks[bi].insts.len() { return .None }
+        let info = own.blocks[bi].insts[last_ii]
+        if info.changes.len() > 0 || info.unused_def is .Some { return .None }
+        for r in info.dead_uses {
+            if r.to_u64() >= nr || r.to_u64() >= own.regs.len() { return .None }
+            let fl = own.regs[r.to_u64()]
+            if !fl.borrowed && (fl.needs_zero || b.sites.glue.contains(b.ty(r))) { return .None }
+        }
+    }
+    if uses is .None {
+        let (u, _) = native_reg_use_def_counts(b)
+        uses = .Some(u)
+    }
+    let single = match uses { .Some(counts) => counts[cond.to_u64()] == 1u8, .None => false }
+    if !single { return .None }
+    .Some(NativeCmp { scalar, op, lhs, rhs, then_bb, else_bb })
+}
+priv fn NativeCode.terminator(mut c: NativeCode, b: NativeBody, ret: NativeShape, term: BirTerminator, labels: Vec<Label>, next_bb: Option<u64>) fails { NativeGap } {
+    match term {
+        .Jump { target } => if !native_is_fallthrough(next_bb, target) { c.jump(labels[target.to_u64()]) }
+        .Branch { cond, then_bb, else_bb, .. } => {
+            c.get(b, .Acc, cond)?
+            c.zero_flags(.Acc)
+            c.branch_when(.Ne, then_bb, else_bb, labels, next_bb)
+        }
+        .Switch { discr, discr_ty, cases, default_bb } => {
+            let scalar = if b.m.types[b.ty(discr).to_u64()] is .Scalar { scalar } { scalar } else { discr_ty }
+            if is_float(discr_ty) || is_float(scalar) { fail NativeGap.Op(.FloatSwitch) }
+            c.get(b, .Acc, discr)?
+            for item in cases {
+                c.imm(.Tmp, canonical_scalar_bits(scalar, item.case))
+                c.cmp(.Acc, .Tmp)
+                c.branch(.Eq, labels[item.block.to_u64()])
+            }
+            if !native_is_fallthrough(next_bb, default_bb) { c.jump(labels[default_bb.to_u64()]) }
+        }
+        .Return { value, .. } => c.epilogue(b, ret, value)?
+        .Interrupt { .. } => { c.interrupt_set(b)?; c.epilogue_interrupt(b, ret) }
+        .Trap { kind, .. } => {
+            c.blame(b, kind)?
+            let target = c.failure(b, .Kind(kind))
+            c.jump(target)
+        }
+    }
+}
+
+/// The scan describes only this block. An edge, a call and a glue action
+/// all see memory in the same state. There is no machine IR or replay.
+priv fn NativeCode.body(mut c: NativeCode, b: NativeBody, sig: NativeSig) fails { NativeGap } {
+    if b.f.blocks.len() == 0 { fail NativeGap.Inst(.MissingEntryBlock) }
+    if !b.dev && (b.f.budget is .Some || b.f.uses_arena) { fail NativeGap.Place(.MissingBudgetOrArenaRuntime) }
+    c.trap = c.label()
+    c.prologue(b, sig)
+    let at = b.frame.deadlines
+    if at != 0 { c.enter_limits(at, b.f, b.sites.steps) }
+    if b.dev && b.f.counted is .Some(own) { c.init_owners(b, own)? }
+    let labels: Vec<Label> = []
+    for _ in b.f.blocks { labels.push(c.label()) }
+    let states: Vec<SlotState> = []
+    let allow_scan = !(b.dev && b.f.counted is .Some && has_scalar_glue(b.m, b.f, b.sites))
+    let (uses, defs): (Option<Vec<u8>>, Vec<u8>) = if allow_scan && b.f.reg_types.len() > 0 {
+        let (u, d) = native_reg_use_def_counts(b)
+        (.Some(u), d)
+    } else {
+        (.None, [])
+    }
+    for bi in 0..b.f.blocks.len() {
+        let block = b.f.blocks[bi]
+        c.bi = bi
+        c.site_idx = native_block_site(b.sites, bi)
+        c.bind(labels[bi])
+        if allow_scan {
+            let scan = match uses {
+                .Some(counts) => native_scan_full(b.m, b.f, bi, b.frame.promoted, counts, defs)
+                .None => if b.frame.promoted.len() == 0 {
+                    native_scan(b.m, b.f, bi)
+                } else {
+                    native_scan_with_promoted(b.m, b.f, bi, b.frame.promoted)
+                }
+            }
+            let refused = match uses {
+                .Some(counts) => check_alloc_full(b.m, b.f, bi, scan, b.frame.promoted, counts, defs)
+                .None => if b.frame.promoted.len() == 0 {
+                    check_alloc(b.m, b.f, bi, scan)
+                } else {
+                    check_alloc_with_promoted(b.m, b.f, bi, scan, b.frame.promoted)
+                }
+            }
+            c.scan = if refused is .Some { native_empty_scan() } else { scan }
+        } else {
+            c.scan = native_empty_scan()
+        }
+        if b.dev && b.f.counted is .Some(own) {
+            states.clear()
+            states.append_copy(own.blocks[bi].entry)
+            for r in own.blocks[bi].dead_on_entry { c.reg_drop(b, own, r, false) }
+        }
+        let fused = native_branch_cmp(b, bi, mut uses)
+        let inst_len = if fused is .Some { block.insts.len() - 1 } else { block.insts.len() }
+        for ii in 0..inst_len {
+            let inst = block.insts[ii]
+            c.ii = ii
+            c.origin = inst.origin
+            if !(b.sites.steps is .Off) { c.step(at, inst.op) }
+            if b.dev && b.f.counted is .Some(own) { c.counted(b, own, mut states, inst)? }
+            else {
+                if inst.ownership is .Some(row) && ownership_row_needs_glue(row) && !ownership_row_storage_end(b.m, mut c.memo, b.f, inst) { fail NativeGap.Ownership(.InstOwnershipRow) }
+                c.instruction(b, inst.op)?
+            }
+        }
+        let next_bb: Option<u64> = if bi + 1 < b.f.blocks.len() { .Some(bi + 1) } else { .None }
+        if fused is .Some(fc) {
+            c.ii = inst_len
+            c.origin = .None
+            c.branch_cmp(b, fc, labels, next_bb)?
+            continue
+        }
+        c.ii = block.insts.len()
+        c.origin = match block.term { .Trap { origin, .. } | .Return { origin, .. } | .Interrupt { origin } => origin, _ => .None }
+        if !(b.sites.steps is .Off) { c.charge(at) }
+        if block.term is .Return { .. } || block.term is .Interrupt {
+            if at != 0 { c.leave_limits(at, b.f, b.sites.steps) }
+            if b.dev && b.f.counted is .Some(own) {
+                if block.term is .Return { value, .. } && own.regs[value.to_u64()].borrowed { c.reg_glue(b, value, "retain") }
+                c.end_captures(b)
+                for i in 0..b.f.slots.len() {
+                    if dropped_at_return(b.f.slots[i]) { c.slot_drop(b, own, states, i.to_u32(), false)? }
+                }
+            }
+        }
+        c.terminator(b, sig.ret, block.term, labels, next_bb)?
+    }
+    c.bind(c.trap)
+    if c.x86() { ud2(mut c.x) } else { brk(mut c.a, 1) }
+    c.traps(b.sites)
+}
+
+/// First-match external linker symbols for arm64: every entry in `syms` whose `def` is not lowered
+/// in `defs`, formatted for `target` and keeping the earliest binding on duplicate defs.
+priv fn native_ext_syms(defs: Vec<u32>, syms: Vec<AsmSymbol>, target: Arm64Target) -> Map<u32, str> {
+    let out: Map<u32, str> = Map.new()
+    if syms.len() == 0 { return out }
+    let local: Set<u32> = if defs.len() > 1 {
+        let set: Set<u32> = Set.with_capacity<u32>(defs.len())
+        for d in defs { let _ = set.insert(d) }
+        set
+    } else { Set.new() }
+    if syms.len() > defs.len() { out.reserve(syms.len() - defs.len()) }
+    for s in syms {
+        let is_local = if defs.len() <= 1 { defs.len() == 1 && defs[0] == s.def } else { local.contains(s.def) }
+        if !is_local && !out.contains(s.def) {
+            out.insert(s.def, arm64_symbol(target, s.symbol))
+        }
+    }
+    out
+}
+
+/// Maps a patch-pass result to the native-gap error the direct backend reports.
+priv fn native_check_finish(status: AsmFinish) fails { NativeGap } {
+    match status {
+        .Ok => ()
+        .UnboundLabel => fail NativeGap.Inst(.UnboundLabel)
+        .BranchOutOfRange => fail NativeGap.Inst(.BranchOutOfRange)
+    }
+}
+
+/// Body views borrow the caller-owned module, including stubs. Never clone
+/// a function to satisfy the mutable assembler's borrowing discipline.
+priv fn native_image(m: BirModule, defs: Vec<u32>, syms: Vec<AsmSymbol>, on: LlvmTarget, program: Option<NativeProgram>) -> ObjImage fails { NativeGap } {
+    let c = NativeCode { on, memo: abi_memo_at(m, .B64) }
+    let entries: Vec<Label> = []
+    for _ in m.functions { entries.push(c.label()) }
+    let target: Arm64Target = if on is .Aarch64MacOs { .AppleArm64 } else { .Aapcs64 }
+    if !c.x86() {
+        c.a.ext_syms = native_ext_syms(defs, syms, target)
+    }
+    let empty = NativeProgram { owner: "" }
+    let symbols: Vec<ObjSymDef> = []
+    for d in defs {
+        let row = fn_row(c.memo.functions, d) ?? fail NativeGap.Call(.LoweredDefNotInModule)
+        let f = m.functions[row].function
+        let counted = program is .Some && f.counted is .Some
+        if !counted && (program is .Some || f.counted is .Some) {
+            for ty in f.reg_types { if owns_buf(m, ty, mut c.memo) { fail NativeGap.Ownership(.MissingSolvedRegGlue) } }
+            for s in f.slots { if owns_buf(m, s.ty, mut c.memo) { fail NativeGap.Ownership(.MissingSolvedSlotGlue) } }
+        }
+        let sig = c.fn_sig(m, f)?
+        let indirect = native_indirect_slots(f, sig)?
+        let scalar_glue = match program {
+            .Some(sites) => has_scalar_glue(m, f, sites)
+            .None => false
+        }
+        let plan = native_slot_plan(m, f, indirect, scalar_glue, c.x86())
+        let frame = if plan.callee_gp == 0u16 && plan.callee_fp == 0u16 {
+            c.frame(m, f, sig, program)?
+        } else {
+            match (try c.frame_with_callee(m, f, sig, program, plan.callee_gp, plan.callee_fp)) {
+                .Ok(fr) => fr
+                .Err => {
+                    plan = NativeSlotPlan {}
+                    c.frame(m, f, sig, program)?
+                }
+            }
+        }
+        if check_slot_plan(m, f, frame.indirect, scalar_glue, frame, plan, c.x86()) is .Some {
+            plan = NativeSlotPlan {}
+            frame = c.frame(m, f, sig, program)?
+        }
+        frame.promoted = plan.slots
+        c.bind(entries[row])
+        let at = if c.x86() { c.x.bytes.len() } else { c.a.bytes.len() }
+        if program is .Some(sites) {
+            c.body(NativeBody { m, f, sites, syms, entries, defs, frame, dev: true }, sig)?
+        } else { c.body(NativeBody { m, f, sites: empty, syms, entries, defs, frame, dev: false }, sig)? }
+        let supplied = if defs.len() <= 1 && c.sym_index is .None {
+            asm_symbol_lookup(syms, d)
+        } else {
+            native_lookup_sym(mut c, syms, d)
+        }
+        let name = if c.x86() { x64_symbol(m, move supplied, d) } else {
+            let label = supplied ?? (f.export_name.clone() ?? continue)
+            arm64_symbol(target, label)
+        }
+        symbols.push(ObjSymDef { name, kind: .Global, section: .Text, at })
+    }
+    if c.x86() {
+        x64_seal_rodata(mut c.x)
+        native_check_finish(x64_finish_status(mut c.x))?
+        symbols.append_move(std.mem.take(mut c.pool_entries))
+        return ObjImage { target: .X86_64, text: c.x.bytes.into_vec(), rodata: c.x.consts.into_vec(), symbols, relocs: c.x.relocs }
+    }
+    flush_arm64_sentinel(mut c)
+    native_check_finish(a64_finish_status(mut c.a))?
+    if !c.a.relocs.is_empty() {
+        let seen: Map<str, ()> = Map.with_capacity<str, ()>(symbols.len())
+        for s in symbols { seen.insert_str_view(s.name, ()) }
+        for r in c.a.relocs {
+            let before = seen.len()
+            seen.insert_str_view(r.symbol, ())
+            if seen.len() > before {
+                symbols.push(ObjSymDef { name: r.symbol.clone(), kind: .Undefined, section: .Text, at: 0 })
+            }
+        }
+    }
+    ObjImage { target: .Aarch64, text: c.a.bytes.into_vec(), rodata: [], symbols, relocs: c.a.relocs }
+}
+
+priv fn NativeCode.emit_spin_hint(mut c: NativeCode) {
+    if c.x86() { x64_pause(mut c.x) } else { a64_isb(mut c.a) }
+}
+
+/// One dispatch for both machines; the target-dependent pieces are the
+/// encoding, relocation and ABI decisions, never an independent BIR walk.
+fn NativeCode.instruction(mut c: NativeCode, b: NativeBody, op: BirOp) fails { NativeGap } {
+    match op {
+        .Const { dst, value } => c.literal(b, dst, value)?
+        .LoadConstDef { dst, def_hash } => c.constant(b, dst, def_hash)?
+        .Copy { dst, src } | .RtBindBorrow { dst, src, .. } => c.copy_reg(b, dst, src)?
+        .BlackBox { dst, src, .. } => {
+            if b.dev && b.sites.spin_loop_hint { c.emit_spin_hint() }
+            c.copy_reg(b, dst, src)?
+        }
+        .Unary { dst, ty, op: u, src } => c.unary(b, dst, ty, u, src)?
+        .Binary { dst, operand_ty, op: bin, lhs, rhs } => c.binary(b, dst, operand_ty, bin, lhs, rhs)?
+        .Cast { dst, src_ty, dst_ty, kind, src } => c.cast(b, dst, src_ty, dst_ty, kind, src)?
+        .MathUnary { dst, scalar, op: math, src } => c.math(b, dst, scalar, math, src)?
+        .CarryArith { dst, scalar, op: cop, lhs, rhs, carry } => c.carry_arith(b, dst, scalar, cop, lhs, rhs, carry)?
+        .ContractBegin | .ContractEnd | .TraceFail => ()
+        .UnwindBegin { dst } => c.unwind_begin(b, dst)?
+        .UnwindEnd { prev } => c.unwind_end(b, prev)?
+        .InterruptTake { dst } => c.interrupt_take(b, dst)?
+        .CpuHas { dst, .. } => {
+            c.imm(.Acc, 0)
+            c.put(b, dst, .Acc)?
+        }
+        .TestCheck { site, ok } => c.check_call(b, site, ok)?
+        .SiteHere { dst } => {
+            if !b.dev { fail NativeGap.Op(.SiteHere) }
+            c.site(b.sites, .Acc)
+            c.put(b, dst, .Acc)?
+        }
+        .TypeSize { dst, ty, query } => {
+            let bits = layout_query(b.m, mut c.memo, ty, query) ?? fail .Layout(ty)
+            c.imm(.Acc, bits)
+            c.put(b, dst, .Acc)?
+        }
+        .TargetLinux { dst } | .TargetOs { dst } => {
+            let tag = target_profile(c.on).os_tag().to_u64()
+            c.imm(.Acc, if op is .TargetOs { tag } else if tag == 0 { 1 } else { 0 })
+            c.put(b, dst, .Acc)?
+        }
+        .LoadPlace { dst, place } => {
+            let loc = b.promoted_place(place)
+            if loc is .Gp | .Fp { c.callee_to_dst(b, loc, dst)? }
+            else { c.load_place(b, dst, place)? }
+        }
+        .StorePlace { place, src } => {
+            let loc = b.promoted_place(place)
+            if loc is .Gp | .Fp { c.callee_from_src(b, loc, src)? }
+            else if !same_store_cell(b, place, src) { c.place(b, place)?; c.copy_to(b, .Ptr, 0, src)? }
+        }
+        .TakeSlot { dst, slot } => { c.slot_addr(b, .Ptr, slot); c.copy_from(b, dst, .Ptr, 0)? }
+        .DropSlot { slot } => if !(b.f.slots[slot.to_u64()].ownership is .Ordinary) {
+            fail NativeGap.Place(.DropSlotNeedsGlue)
+        }
+        .SwapPlaces { a: lhs, b: rhs } => c.exchange(b, lhs, rhs)?
+        .LendPlace { dst, place } => c.lend(b, dst, place)?
+        .AtomicAddr { dst, place } => { c.place(b, place)?; c.put(b, dst, .Ptr)? }
+        .MakeStruct { dst, fields, .. } | .MakeTuple { dst, elems: fields, .. } => c.record(b, dst, fields)?
+        .MakeArrayRepeat { dst, elem_ty, len, elem } => c.repeat(b, dst, elem_ty, len, elem)?
+        .MakeEnum { dst, enum_hash, variant_idx, fields } => c.make_enum(b, dst, enum_hash, variant_idx, fields)?
+        .ExtractField { dst, base_ty, base, field_idx } => {
+            let off = c.offset(b, base_ty, .None, field_idx)?
+            c.reg_addr(b, .Ptr, base)
+            c.copy_from(b, dst, .Ptr, off)?
+        }
+        .ExtractEnumField { dst, variant_idx, field_idx, src, .. } => {
+            c.reg_addr(b, .Ptr, src)
+            c.variant(b, b.ty(src), variant_idx, field_idx)?
+            c.copy_from(b, dst, .Ptr, 0)?
+        }
+        .ExtractEnumTag { dst, enum_hash, src } => {
+            c.reg_addr(b, .Ptr, src)
+            // A `view E` scrutinee holds a pointer to the enum (emit_bir `write_block_term`): read through it.
+            if b.m.types[b.ty(src).to_u64()] is .View { .. } || b.m.types[b.ty(src).to_u64()] is .Mut { .. } { c.ld(.Ptr, .Ptr, 0) }
+            c.tag(b, dst, enum_hash)?
+        }
+        .ReadRecTag { dst, enum_hash, place } => { c.place(b, place)?; c.tag(b, dst, enum_hash)? }
+        .ConstructRec { dst, enum_hash, variant_idx, fields } => c.construct(b, dst, enum_hash, variant_idx, fields)?
+        .TakeRec { dst, owner, enum_hash, variant_idx, field_idx } => c.take_field(b, dst, owner, enum_hash, variant_idx, field_idx)?
+        .MakeFn { dst, code, captures } => c.make_fn(b, dst, code, captures)?
+        .MakeStackFn { dst, code, captures } => c.stack_fn(b, dst, code, captures)?
+        .Call { dst, callee, args } => {
+            if b.dev && b.sites.steps is .Off && args.len() == 0 && b.sites.spin_hint_def is .Some(sd) && callee == sd && b.ty(dst).to_u64() < b.m.types.len() && b.m.types[b.ty(dst).to_u64()] is .Unit {
+                c.emit_spin_hint()
+            } else {
+                c.call(b, dst, callee, args, false)?
+            }
+        }
+        .CallFn { dst, callee, args } => c.call(b, dst, callee, args, true)?
+        .CheckBounds { place, index } => c.check_bounds(b, place, index)?
+        .SliceLen { dst, place } | .BufLen { dst, source: .Place { place } } => { c.sequence(b, place)?; c.put(b, dst, .A3)? }
+        .StrLen { dst, src } => { c.seq_reg(b, src)?; c.put(b, dst, .A3)? }
+        .StrConst { dst, value } => c.string(b, dst, value)
+        .StrByte { dst, src, index, bounds } => c.little(b, dst, src, index, bounds, 1)?
+        .LoadLe { dst, is_u64, src, index, bounds } => c.little(b, dst, src, index, bounds, if is_u64 { 8 } else { 4 })?
+        .StoreLe { place, width, value, index, bounds } => {
+            let n: u64 = match width { .U16 => 2, .U32 => 4, .U64 => 8 }
+            c.sequence(b, place)?
+            c.element(b, index, bounds, n, 1)?
+            c.get(b, .Acc, value)?
+            c.write(.Ptr, 0, .Acc, n)
+        }
+        .VolatileZero { place } => c.wipe(b, place)?
+        .SliceSub { dst, elem_ty, src, start, end, bounds } => {
+            c.seq_reg(b, src)?
+            c.subslice(b, dst, elem_ty, start, end, bounds)?
+        }
+        .BufSlice { dst, elem_ty, place, start, end, bounds, .. } =>
+            native_buf_slice(mut c, b, dst, elem_ty, place, start, end, bounds)?
+        .RtSlicePtr { dst, src } => { c.ld(.Acc, .Fp, b.reg(src)); c.put(b, dst, .Acc)? }
+        .RtSliceFromParts { dst, elem_ty, data, len, .. } => c.from_parts(b, dst, elem_ty, data, len, .None)?
+        .RtBufFromParts { dst, elem_ty, data, len, cap, .. } => c.from_parts(b, dst, elem_ty, data, len, .Some(cap))?
+        .StrEq { dst, lhs, rhs } => c.text_eq(b, dst, lhs, rhs)?
+        .StrSlice { dst, src, start, end, bounds } => c.str_slice(b, dst, src, start, end, bounds)?
+        .BufStrView { dst, place, from, to, bounds } => c.str_view(b, dst, place, from, to, bounds)?
+        .BufIntoStr { dst, src, len, bounds } => {
+            c.seq_reg(b, src)?
+            c.get(b, .A2, len)?
+            if !(bounds is .Proved) { c.cmp(.A2, .A3); c.guard(b, .Hi, .Kind(.BoundsCheck)) }
+            c.mov(.A3, .A2)
+            c.pair(.Fp, b.reg(dst))
+            c.ld(.Tmp, .Ptr, 16)
+            c.st(.Fp, b.reg(dst) + 16, .Tmp)
+        }
+        .StrFromUtf8Unchecked { dst, src } => {
+            if !b.dev { fail NativeGap.Op(.StrFromUtf8Unchecked) }
+            c.seq_reg(b, src)?
+            c.copy_text(b, dst, true)
+        }
+        .StrConcat { dst, lhs, rhs } => {
+            if !b.dev { fail NativeGap.Op(.StrConcat) }
+            c.text_arg(b, lhs, .A1, 0)?
+            c.text_arg(b, rhs, .A2, 24)?
+            c.reg_addr(b, .A0, dst)
+            c.helper(b.sites, .A3, "str_join")
+        }
+        .StrPush { place, src } => {
+            if !b.dev { fail NativeGap.Op(.StrPush) }
+            c.place(b, place)?
+            c.mov(.A0, .Ptr)
+            c.mov(.A1, .Ptr)
+            c.seq_reg(b, src)?
+            c.mov(.A2, .Acc)
+            c.helper(b.sites, .A4, "str_push_bytes")
+        }
+        .StrFromChar { dst, src } => {
+            if !b.dev { fail NativeGap.Op(.StrFromChar) }
+            c.reg_addr(b, .A0, dst)
+            c.get(b, .A1, src)?
+            c.helper(b.sites, .A2, "str_char")
+        }
+        .ArenaSave { dst } => {
+            if !b.dev { fail NativeGap.Op(.ArenaSave) }
+            c.watermark()
+            c.put(b, dst, .A0)?
+        }
+        .ArenaRestore { watermark } => {
+            if !b.dev { fail NativeGap.Op(.ArenaRestore) }
+            c.get(b, .A0, watermark)?
+            c.call_sym("blood_dev_arena_restore")
+        }
+        .ArenaEmptySlice { dst } => {
+            let .Slice { elem } = b.m.types[b.ty(dst).to_u64()] else { fail NativeGap.Layout(b.ty(dst)) }
+            let l = b.layout(mut c.memo, elem)?
+            c.empty_slice(b.reg(dst), l.align)
+        }
+        .BufNew { dst, .. } => c.clear_reg(b, dst)
+        .BufFilled { dst, elem_ty, elem, count } | .ArenaAllocSlice { dst, elem_ty, init: elem, len: count } => {
+            b.require_buf()?
+            let l = b.layout(mut c.memo, elem_ty)?
+            c.stride(l.size)?
+            c.fill(b, SliceFillSpec {
+                arena: op is .ArenaAllocSlice, saved: b.frame.saved, dst: b.reg(dst),
+                count: b.reg(count), init: b.reg(elem), ty: elem_ty, size: l.size, align: l.align,
+            })
+        }
+        .BufLen { dst, source: .Const { def, fields } } => {
+            if !native_ensure_consts(mut c, b.m) { fail NativeGap.Const(.BufferLength) }
+            let found: Option<u64> = match c.consts {
+                .Some(index) => (try const_handle_length_in(b.m, index, def, fields)).ok()
+                .None => .None
+            }
+            let n = found ?? fail NativeGap.Const(.BufferLength)
+            c.imm(.Acc, n)
+            c.put(b, dst, .Acc)?
+        }
+        .BufGet { dst, source, index, bounds, take } => c.buf_get(b, dst, source, index, bounds, take)?
+        .BufSet { place, index, elem, bounds, taken } => c.buf_set(b, place, index, elem, bounds, taken)?
+        .BufPush { place, elem } => c.buf_push(b, place, elem)?
+        .BufPushWithinCap { dst, enum_hash, place, elem } => c.buf_push_within_cap(b, dst, enum_hash, place, elem)?
+        .BufPop { dst, place, bounds } => c.buf_pop(b, dst, place, bounds)?
+        .BufTruncate { place, len } | .BufDropFrom { place, start: len } => c.shrink(b, place, len, op is .BufDropFrom)?
+        .BufCopyBytes { place, at, src, from, count, bounds } => c.buf_copy(b, place, at, src, from, count, bounds)?
+        .BufGrowU8 { place, used, new_cap, bounds } => c.buf_grow(b, place, used, new_cap, bounds)?
+        .QuoteDef { dst, ref_id } => {
+            if !b.dev { fail NativeGap.Op(.QuoteDef) }
+            if c.bytes(b, dst)? != 8 { fail NativeGap.Layout(b.ty(dst)) }
+            let id = bir_quote_def_host_id(b.m, ref_id) ?? fail NativeGap.Op(.QuoteDef)
+            c.imm(.Acc, id)
+            c.put(b, dst, .Acc)?
+        }
+        .PerfCounter { dst, counter } => c.perf(b, dst, counter)?
+        .CurrentTid { dst } => c.singleton(b, dst, .Tid)?
+        .MonotonicNs { dst } | .WallNs { dst } => {
+            if !b.dev { fail NativeGap.Op(if op is .WallNs { NativeOpGap.WallNs } else { NativeOpGap.MonotonicNs }) }
+            if c.bytes(b, dst)? != 8 { fail NativeGap.Layout(b.ty(dst)) }
+            let name = if op is .WallNs { "wall_ns" } else { "monotonic_ns" }
+            c.call_sym("blood_dev_$name")
+            c.result_to(b, dst)?
+        }
+        .RtLoadU8 { dst, base, off } | .RtLoadU64 { dst, base, off } => {
+            c.raw_addr(b, .Ptr, base, off)?
+            c.read(.Acc, .Ptr, 0, if op is .RtLoadU8 { 1 } else { 8 })
+            c.put(b, dst, .Acc)?
+        }
+        .RtStoreU8 { base, off, val } | .RtStoreU64 { base, off, val } => {
+            c.raw_addr(b, .Ptr, base, off)?
+            c.get(b, .Acc, val)?
+            c.write(.Ptr, 0, .Acc, if op is .RtStoreU8 { 1 } else { 8 })
+        }
+        .RtMemcpy { dst, doff, src, soff, len } | .RtMemmove { dst, doff, src, soff, len } =>
+            c.mem_move(b, dst, doff, src, soff, len, op is .RtMemcpy)?
+        .RtMemcmp { dst, lhs, rhs, len } => c.mem_cmp(b, dst, lhs, rhs, len)?
+        .RtAlloc { dst, size } => { c.get(b, .A0, size)?; c.call_c(b, "malloc"); c.result_to(b, dst)? }
+        .RtFree { addr } => { c.get(b, .A0, addr)?; c.call_c(b, "free") }
+        .RtFreeGuarded { addr } => {
+            if !b.dev { fail NativeGap.Op(.RtFreeGuarded) }
+            c.get(b, .A0, addr)?; c.call_sym("blood_dev_rt_free")
+        }
+        .RtTrap { kind, site } => {
+            if !b.dev { fail NativeGap.Op(.RtTrap) }
+            c.get(b, .A0, kind)?
+            c.get(b, .A1, site)?
+            c.call_sym(if c.x86() { "__blood_rt_trap" } else { "blood_dev_rt_trap" })
+            c.jump(c.trap)
+        }
+        .RtStrParts { dst, src } => c.str_parts(b, dst, src)?
+        .RtStrFromParts { dst, data, len, owner } => c.str_from(b, dst, data, len, owner)?
+        .RtJobParts { dst, src } => c.job_parts(b, dst, src)
+        .AtomicLoad { dst, target, width, .. } => {
+            if target is .Place { place } && place.projections.len() == 0 && is_sentinel_struct(b.m, c.memo, place_ty(b.f, place), TLS_TID_FIELD) {
+                c.singleton(b, dst, .Tid)?
+                return
+            }
+            let n = atom_bytes(width)
+            c.atom_addr(b, target)?
+            c.atom_load(n)
+            c.atom_result(b, b.ty(dst), n)?
+            c.put(b, dst, .Acc)?
+        }
+        .AtomicStore { target, val, width, .. } => {
+            c.atom_addr(b, target)?
+            c.get(b, .A2, val)?
+            c.atom_store(atom_bytes(width), false)
+        }
+        .AtomicRmw { dst, target, val, width, op: rmw, .. } => {
+            let n = atom_bytes(width)
+            c.atom_addr(b, target)?
+            c.get(b, .A2, val)?
+            c.rmw(rmw, n)
+            c.atom_result(b, b.ty(dst), n)?
+            c.put(b, dst, .Acc)?
+        }
+        .AtomicCmpXchg { dst, target, expected, desired, width, .. } => c.compare_exchange(b, dst, target, expected, desired, atom_bytes(width))?
+        .AtomicFence => if c.x86() { x64_mfence(mut c.x) } else { a64_dmb_ish(mut c.a) }
+        .Park { op: kind, addr, expected } => c.park(b, kind, addr, expected)?
+        .RtAtomicLoadU64 { dst, base, off } => {
+            c.raw_addr(b, .Ptr, base, off)?
+            c.atom_load(8)
+            c.put(b, dst, .Acc)?
+        }
+        .RtAtomicStoreU64 { base, off, val } => {
+            c.raw_addr(b, .Ptr, base, off)?
+            c.get(b, .A2, val)?
+            c.atom_store(8, true)
+        }
+        .RtAtomicAddI64 { dst, base, off, delta } => {
+            c.raw_addr(b, .Ptr, base, off)?
+            c.get(b, .A2, delta)?
+            c.rmw(.Add, 8)
+            c.put(b, dst, .Acc)?
+        }
+        .RtCellAddr { dst, ty, cell } => {
+            let kind: RtSingleton = match cell { .Root => .Root, .Tls => .Tls }
+            let row = rt_singleton(kind)
+            let l = b.layout(mut c.memo, ty)?
+            if l.size > row.bytes || l.align > row.align { fail NativeGap.Layout(ty) }
+            c.singleton(b, dst, kind)?
+        }
+        .RtStateGet { dst, slot } => {
+            c.get(b, .A0, slot)?
+            c.call_sym("__blood_rt_state_get")
+            c.result_to(b, dst)?
+        }
+        .RtStateSet { slot, val } => {
+            c.get(b, .A0, slot)?
+            c.get(b, .A1, val)?
+            c.call_sym("__blood_rt_state_set")
+        }
+        .CellLoad { dst, addr } => {
+            let ty = b.ty(dst)
+            c.get(b, .Ptr, addr)?
+            if is_thin_view(b.m, ty) { c.put(b, dst, .Ptr)? }
+            else {
+                c.copy_from(b, dst, .Ptr, 0)?
+                if owns_buf(b.m, ty, mut c.memo) { let n = c.size(b, ty)?; c.zero(.Ptr, 0, n) }
+            }
+        }
+        .CellStore { addr, val } => {
+            c.get(b, .Ptr, addr)?
+            c.copy_to(b, .Ptr, 0, val)?
+            if !c.transfers(b, val) { c.mov(.A0, .Ptr); c.glue(b, b.ty(val), "retain") }
+        }
+        .CCall { dst, errno, sig, args } => c.ccall(b, dst, errno, sig, args)?
+        .LaneBinary { dst, ty, op: bin, lhs, rhs } => c.lane_binary(b, dst, ty, bin, lhs, rhs)?
+        .LaneSplat { dst, ty, src } => {
+            let v = native_lanes(b, ty)?
+            c.get(b, .Acc, src)?
+            let top = c.lane_start(v, 0)
+            c.write(.A5, b.reg(dst), .Acc, v.n)
+            c.lane_next(v, top)
+        }
+        .LaneGet { dst, ty, src, index, bounds } => {
+            let v = native_lanes(b, ty)?
+            c.reg_addr(b, .Acc, src)
+            c.imm(.A3, v.w)
+            c.element(b, index, bounds, 1, v.n)?
+            c.read(.Acc, .Ptr, 0, v.n)
+            if v.mask { c.mask(.Acc, 1) }
+            c.put(b, dst, .Acc)?
+        }
+        .LaneOp { dst, ty, kind, args, place, bounds } => c.lane_op(b, dst, ty, kind, args, place, bounds)?
+        .CryptoSha256Blocks { state, blocks, bounds } => c.sha256(b, state, blocks, bounds)?
+        .Crc32Ieee { .. } => fail NativeGap.Op(.Crc32Ieee)
+        .CryptoAesCtrXor { .. } => fail NativeGap.Op(.CryptoAesCtrXor)
+        .CryptoGhashBlocks { .. } => fail NativeGap.Op(.CryptoGhashBlocks)
+        .CryptoSha512Blocks { .. } => fail NativeGap.Op(.CryptoSha512Blocks)
+        .CryptoSha1Blocks { .. } => fail NativeGap.Op(.CryptoSha1Blocks)
+        .VolatileLoad => fail .Op(.VolatileLoad)
+        .VolatileStore => fail .Op(.VolatileStore)
+        .HostIo => fail NativeGap.Op(.HostIo)
+    }
+}

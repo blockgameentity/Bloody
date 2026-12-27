@@ -1,0 +1,433 @@
+/// Live record-key, form-meta, and private-twin identity tests relocated when retiring V1 store.
+namespace blood.ingest;
+
+/// A `Kind.Text` record for source text `text`.
+priv fn text_record(text: str) -> Record {
+    let h = record_key_hasher_new()
+    text_record_with(mut h, text)
+}
+
+test "record_key reads a kept payload as a view, so a stored record hashes without a copy" {
+    let payload = layout_utf8("fn f() -> u64 { 0 }")
+    let owned = record_key(Kind.Text, payload.clone())
+    let viewed = record_key_view(Kind.Text, payload.view_of())
+    assert owned.eq(viewed)
+    let r = text_record("fn f() -> u64 { 0 }")
+    let stored = record_key_view(Kind.Text, r.payload.view_of())
+    assert r.key.eq(stored)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn record_key_view_zero_alloc(k: Kind, payload: [u8]) -> blood.Hash {
+    record_key_view(k, payload)
+}
+
+test "record_key_view matches Blake3.derive_key across all kinds and boundaries with zero heap allocs" {
+    let all_kinds: Vec<Kind> = blood.codec.WireValues.wire_values()
+    assert all_kinds.len() == 19u64
+    let max_len = 4096u64
+    let buf: Vec<u8> = Vec.with_capacity<u8>(max_len)
+    for i in 0u64..max_len {
+        buf.push(((i * 31u64 + 7u64) % 251u64).to_u8())
+    }
+    let raw = buf.view_of()
+    let sample = raw[0u64..17u64]
+    let seen: Set<blood.Hash> = Set.new()
+    let joined: Vec<u8> = Vec.with_capacity<u8>(max_len + 1u64)
+    for k in all_kinds {
+        let got = record_key_view_zero_alloc(k, sample)
+        let kb: [u8; 1] = [kind_byte(k)]
+        let ref_h = std.hash.Blake3.derive_key(RECORD_KEY_DOMAIN)
+        ref_h.update(kb)
+        ref_h.update(sample)
+        assert got.eq(blood.hash_from_bytes(ref_h.finish()))
+        joined.clear()
+        joined.push(kind_byte(k))
+        joined.push_bytes(sample)
+        assert got.eq(blood.hash_from_bytes(std.hash.blake3_derive_key(RECORD_KEY_DOMAIN, joined.view_of())))
+        assert seen.insert(got)
+    }
+    assert seen.len() == all_kinds.len()
+    // Guard against conflating BLAKE3 derive_key mode (DERIVE_KEY_MATERIAL) with keyed mode (KEYED_HASH).
+    let cv = std.hash.derive_key_cv_short(RECORD_KEY_DOMAIN)
+    let cv_bytes: [u8; 32] = [0u8; 32]
+    for i in 0u64..8u64 {
+        let w = cv[i]
+        cv_bytes[i * 4u64] = (w & 0xffu32).to_u8()
+        cv_bytes[i * 4u64 + 1u64] = ((w >> 8u32) & 0xffu32).to_u8()
+        cv_bytes[i * 4u64 + 2u64] = ((w >> 16u32) & 0xffu32).to_u8()
+        cv_bytes[i * 4u64 + 3u64] = ((w >> 24u32) & 0xffu32).to_u8()
+    }
+    let kh = std.hash.Blake3.keyed(cv_bytes)
+    let tk: [u8; 1] = [kind_byte(Kind.Text)]
+    kh.update(tk)
+    kh.update(sample)
+    assert !record_key_view_zero_alloc(Kind.Text, sample).eq(blood.hash_from_bytes(kh.finish()))
+    // Cover empty, 1-byte, BLAKE3 64-byte block, 1024-byte chunk, and 4096-byte 4-chunk boundaries (total = 1 + n).
+    let lens: [u64; 13] = [0u64, 1u64, 62u64, 63u64, 64u64, 65u64, 1022u64, 1023u64, 1024u64, 1025u64, 2047u64, 2048u64, 4096u64]
+    for n in lens {
+        let slice = raw[0u64..n]
+        let got = record_key_view_zero_alloc(Kind.SlotForm, slice)
+        joined.clear()
+        joined.push(kind_byte(Kind.SlotForm))
+        joined.push_bytes(slice)
+        assert got.eq(blood.hash_from_bytes(std.hash.blake3_derive_key(RECORD_KEY_DOMAIN, joined.view_of())))
+        let owned: Vec<u8> = Vec.with_capacity<u8>(n)
+        owned.push_bytes(slice)
+        assert got.eq(record_key(Kind.SlotForm, owned))
+    }
+}
+
+test "identity twins: written private names beat a colliding local hash" {
+    let src = "namespace one;\npriv fn left() -> bool { true }\npriv fn right() -> bool { true }\nfn caller_left() -> bool { left() }\nfn caller_right() -> bool { right() }\n"
+    let unit = SourceUnit { path: "src/one.blood", batch: "t", text: src }
+    let cand = stage_projected(IngestDelta { ops: [DeltaOp.Upsert { unit }] }, CommitRule.WhenClean, 1)?
+    assert cand.faults.len() == 0
+    let rows: Map<str, Binding> = Map.new()
+    for mv in cand.moves { if mv is Move.Set { binding } { rows.insert(vis_label(binding.name), binding.clone()) } }
+    let l = rows.get("one.left")?
+    let r = rows.get("one.right")?
+    assert vis_is_private(l.name) && vis_is_private(r.name)
+    assert l.def.eq(r.def) && !l.lineage.eq(r.lineage)
+    assert rows.get("one.caller_left")?.targets[0] is Target.Follow { lineage } && lineage.eq(l.lineage)
+    assert rows.get("one.caller_right")?.targets[0] is Target.Follow { lineage } && lineage.eq(r.lineage)
+}
+
+priv fn rec_test_binding(name: str, lo: u64, path: str) -> Binding {
+    Binding {
+        name: name.clone(),
+        lineage: Lineage { hi: 0u64, lo },
+        form: blood.zero_hash(),
+        targets: [],
+        def: blood.zero_hash(),
+        text: Option<blood.Hash>.None,
+        path: path.clone(),
+    }
+}
+
+test "canonical_moves keeps Remove->Set and rejects distinct duplicate Move.Set entries" {
+    let b1 = rec_test_binding("app.x", 1u64, "src/a.blood")
+    let b2 = rec_test_binding("app.x", 2u64, "src/b.blood")
+    let b_ok = rec_test_binding("app.ok", 3u64, "src/ok.blood")
+
+    // Remove followed by Set succeeds with zero conflicts.
+    let (m_rs, c_rs) = canonical_moves([Move.Remove { name: "app.ok" }, Move.Set { binding: b_ok.clone() }])
+    assert c_rs.len() == 0 && m_rs.len() == 1
+    assert m_rs[0] is Move.Set { binding } && binding.lineage == b_ok.lineage
+
+    // Distinct duplicate Set entries without an intervening Remove produce a MoveConflict and omit the move.
+    let (m_dup, c_dup) = canonical_moves([
+        Move.Set { binding: b1.clone() },
+        Move.Set { binding: b_ok.clone() },
+        Move.Set { binding: b2.clone() },
+    ])
+    assert c_dup.len() == 1
+    assert c_dup[0] == MoveConflict { name: "app.x", first_path: "src/a.blood", second_path: "src/b.blood" }
+    assert m_dup.len() == 1 && m_dup[0] is Move.Set { binding } && binding.name == "app.ok"
+
+    // Identical Set entries collapse cleanly with zero conflicts.
+    let (m_same, c_same) = canonical_moves([Move.Set { binding: b1.clone() }, Move.Set { binding: b1.clone() }])
+    assert c_same.len() == 0 && m_same.len() == 1
+
+    // Set, Remove, Set resets the window across Remove and keeps the later Set.
+    let (m_srs, c_srs) = canonical_moves([Move.Set { binding: b1 }, Move.Remove { name: "app.x" }, Move.Set { binding: b2.clone() }])
+    assert c_srs.len() == 0 && m_srs.len() == 1
+    assert m_srs[0] is Move.Set { binding } && binding.lineage == b2.lineage
+}
+
+priv fn assert_move_conflict_both(a: Binding, b: Binding) {
+    let (m1, c1) = canonical_moves([Move.Set { binding: a.clone() }, Move.Set { binding: b.clone() }])
+    assert m1.len() == 0 && c1.len() == 1 && c1[0] == MoveConflict { name: a.name.clone(), first_path: a.path.clone(), second_path: b.path.clone() }
+    let (m2, c2) = canonical_moves([Move.Set { binding: b.clone() }, Move.Set { binding: a.clone() }])
+    assert m2.len() == 0 && c2.len() == 1 && c2[0] == MoveConflict { name: b.name.clone(), first_path: b.path.clone(), second_path: a.path.clone() }
+}
+
+test "canonical_moves compares full Binding fields in both orders" {
+    let h1 = file_digest("1")
+    let h2 = file_digest("2")
+    let base = rec_test_binding("app.x", 1u64, "src/a.blood")
+
+    // Differing text hash (Some vs Some, None vs Some) in both orders.
+    let t1 = Binding { text: .Some(h1), ..base.clone() }
+    let t2 = Binding { text: .Some(h2), ..base.clone() }
+    assert_move_conflict_both(t1, t2)
+    assert_move_conflict_both(base, t1)
+
+    // Differing facts.slot and facts.tag in both orders.
+    let s1 = Binding { facts: MoveFacts { tag: 0u8, slot: .Some(Lineage { hi: 0u64, lo: 9u64 }) }, ..base.clone() }
+    let s2 = Binding { facts: MoveFacts { tag: 0u8, slot: .Some(Lineage { hi: 0u64, lo: 10u64 }) }, ..base.clone() }
+    assert_move_conflict_both(base, s1)
+    assert_move_conflict_both(s1, s2)
+    let tg = Binding { facts: MoveFacts { tag: ITEM_IMPL_TAG, slot: .None }, ..base.clone() }
+    assert_move_conflict_both(base, tg)
+
+    // Differing lineage, form, def, realm, path, targets, and seen in both orders.
+    assert_move_conflict_both(base, Binding { lineage: Lineage { hi: 0u64, lo: 2u64 }, ..base.clone() })
+    assert_move_conflict_both(base, Binding { lineage: Lineage { hi: 1u64, lo: 1u64 }, ..base.clone() })
+    assert_move_conflict_both(base, Binding { form: h1, ..base.clone() })
+    assert_move_conflict_both(base, Binding { def: h1, ..base.clone() })
+    assert_move_conflict_both(base, Binding { realm: .Std, ..base.clone() })
+    assert_move_conflict_both(base, Binding { path: "src/b.blood", ..base.clone() })
+    assert_move_conflict_both(base, Binding { targets: [Target.Follow { lineage: Lineage { hi: 0u64, lo: 5u64 } }], ..base.clone() })
+
+    // Fully populated identical bindings collapse cleanly.
+    let rich = Binding {
+        name: "app.x",
+        lineage: Lineage { hi: 0u64, lo: 1u64 },
+        form: h1,
+        targets: [Target.Pinned { def: h2 }],
+        def: h1,
+        text: .Some(h1),
+        realm: .Compiler,
+        path: "src/a.blood",
+        facts: MoveFacts { tag: HEAD_IMPL_TAG, slot: .Some(Lineage { hi: 0u64, lo: 7u64 }) },
+    }
+    let (m_eq, c_eq) = canonical_moves([Move.Set { binding: rich.clone() }, Move.Set { binding: rich }])
+    assert c_eq.len() == 0 && m_eq.len() == 1
+}
+
+test "canonical_moves reports actual conflicting path for Set(A), Set(B), Set(A)" {
+    let a = rec_test_binding("app.x", 1u64, "src/a.blood")
+    let b = rec_test_binding("app.x", 2u64, "src/b.blood")
+    let (m_aba, c_aba) = canonical_moves([
+        Move.Set { binding: a.clone() },
+        Move.Set { binding: b },
+        Move.Set { binding: a },
+    ])
+    assert m_aba.len() == 0 && c_aba.len() == 1
+    assert c_aba[0] == MoveConflict { name: "app.x", first_path: "src/a.blood", second_path: "src/b.blood" }
+}
+
+/// Name of move `i` in the parity list: names over 16 bytes sharing their first 16, names at and
+/// around 16 bytes, short names, non-ASCII bytes and an empty name, each repeated.
+priv fn cm_parity_name(i: u64) -> str {
+    let fixed: Vec<str> = ["abcdefghijklmnop", "abcdefghijklmnopq", "abcdefghijklmno", "abcdefghijklmnop\t", "z", "é", "éa", "a.é.b", "pkg.long.shared.prefix.item_", ""]
+    let kind = i % 5
+    if kind == 0 { return "pkg.long.shared.prefix.item_${i % 97}" }
+    if kind == 1 { return "s${i % 53}" }
+    if kind == 2 { return fixed[(i / 5) % 10].clone() }
+    if kind == 3 { return "pkg.long.shared.prefix.item_${i % 31}.tail" }
+    "m${i % 11}.x"
+}
+
+/// Whether move `i` in the parity list is a `Remove`: a name's moves mix both kinds.
+priv fn cm_parity_remove(i: u64) -> bool { (i + i / 7) % 3 == 0 }
+
+/// Move `i` in the parity list; a `Set` carries `i` in its lineage and a deterministic path.
+priv fn cm_parity_move(i: u64) -> Move {
+    if cm_parity_remove(i) { return Move.Remove { name: cm_parity_name(i) } }
+    rec_set_move(cm_parity_name(i), i, "src/p${i % 7}.blood")
+}
+
+priv fn rec_set_move(name: str, lo: u64, path: str) -> Move {
+    Move.Set { binding: rec_test_binding(name, lo, path) }
+}
+
+/// Whether `a` and `b` are the same kind of move on the same name (and, for a `Set`, lineage).
+priv fn cm_same(a: Move, b: Move) -> bool {
+    match a {
+        Move.Remove { name } => b is Move.Remove { name: other } && other == name
+        Move.Set { binding } => b is Move.Set { binding: other } && other.name == binding.name && other.lineage.lo == binding.lineage.lo
+    }
+}
+
+priv fn cm_name_of(m: Move) -> str {
+    match m {
+        Move.Remove { name } => name.clone()
+        Move.Set { binding } => binding.name.clone()
+    }
+}
+
+test "canonical_moves_on: a pool sort matches serial moves and conflicts across 1300 entries" {
+    let n = 1300u64
+    let (serial_m, serial_c) = canonical_moves_on([cm_parity_move(i) for i in 0..n], 1u64)
+    let (pooled_m, pooled_c) = canonical_moves_on([cm_parity_move(i) for i in 0..n], 8u64)
+    assert serial_m.len() == pooled_m.len() && serial_c == pooled_c
+    // Covers removes, surviving sets, and distinct-Set conflicts on repeated names.
+    let rems = 0u64
+    let sets = 0u64
+    let seen_set = false
+    for k in 0..serial_m.len() {
+        assert cm_same(serial_m[k], pooled_m[k])
+        let is_set = serial_m[k] is Move.Set { .. }
+        if is_set {
+            seen_set = true
+            sets += 1
+        } else {
+            assert !seen_set
+            rems += 1
+        }
+        if k > 0 && is_set == (serial_m[k - 1] is Move.Set { .. }) {
+            assert cm_name_of(serial_m[k - 1]).cmp(cm_name_of(serial_m[k])) is Ordering.Less
+        }
+    }
+    for k in 1..serial_c.len() {
+        assert serial_c[k - 1].name.cmp(serial_c[k].name) is Ordering.Less
+    }
+    assert rems > 0 && sets > 0 && serial_c.len() > 0 && serial_m.len() + serial_c.len() < n
+}
+
+priv fn roundtrip_binding(b: Binding) -> Binding fails { std.Malformed } {
+    let raw = blood.codec.pack(b)
+    blood.codec.unpack_bytes(raw.view_of())?
+}
+
+test "MoveFacts stores canonical owner tags and matches across bind.Pack round-trips" {
+    let slot = Lineage { hi: 0, lo: 7 }
+    let other_slot = Lineage { hi: 0, lo: 8 }
+    assert canonical_move_facts(0, .None).tag == 0
+    assert canonical_move_facts(5, .None).tag == 0
+    assert canonical_move_facts(HEAD_IMPL_TAG, .None).tag == 0
+    assert canonical_move_facts(ITEM_IMPL_TAG, .None).tag == ITEM_IMPL_TAG
+    let with_slot = canonical_move_facts(0, .Some(slot))
+    assert with_slot.tag == HEAD_IMPL_TAG
+    assert with_slot.slot == .Some(slot)
+
+    // Non-canonical literals compare equal to their packed owner-tag form in `binding_eq`
+    // and collapse in `canonical_moves`, while distinct owner categories and slots still conflict.
+    let base = rec_test_binding("app.x", 1, "src/a.blood")
+    let raw_plain = Binding { facts: MoveFacts { tag: 5, slot: .None }, ..base.clone() }
+    let packed_plain = roundtrip_binding(raw_plain)?
+    assert packed_plain.facts.tag == 0
+    assert packed_plain.facts.slot is .None
+    assert binding_eq(raw_plain, packed_plain)
+    let (m_plain, c_plain) = canonical_moves([.Set(raw_plain), .Set(packed_plain)])
+    assert c_plain.len() == 0
+    assert m_plain.len() == 1
+
+    let raw_head = Binding { facts: MoveFacts { tag: 0, slot: .Some(slot) }, ..base.clone() }
+    let packed_head = roundtrip_binding(raw_head)?
+    assert packed_head.facts.tag == HEAD_IMPL_TAG
+    assert packed_head.facts.slot == .Some(slot)
+    assert binding_eq(raw_head, packed_head)
+    let head_copy = packed_head.clone()
+    let (m_head, c_head) = canonical_moves([.Set(raw_head), .Set(packed_head)])
+    assert c_head.len() == 0
+    assert m_head.len() == 1
+
+    let item = Binding { facts: MoveFacts { tag: ITEM_IMPL_TAG, slot: .None }, ..base.clone() }
+    let other_head = Binding {
+        facts: MoveFacts { tag: HEAD_IMPL_TAG, slot: .Some(other_slot) },
+        ..base.clone()
+    }
+    assert !binding_eq(base, item)
+    assert !binding_eq(item, other_head)
+    assert !binding_eq(head_copy, other_head)
+    let (_, c_cat) = canonical_moves([.Set(base), .Set(item)])
+    assert c_cat.len() == 1
+    let (_, c_slot) = canonical_moves([.Set(head_copy), .Set(other_head)])
+    assert c_slot.len() == 1
+
+    // Freshly staged ordinary items and head-keyed impls already carry canonical owner tags.
+    let src_a = "namespace p\npub fn f() -> u64 { 1 }\n"
+    let src_b = "pub trait Flag { fn count(x: Self) -> u64 }\npub struct Row { pub n: u64 }\n"
+    let src_c = "impl Flag for Row { fn count(x: Self) -> u64 { x.n } }\n"
+    let src = "${src_a}${src_b}${src_c}"
+    let cand = stage_projected(sv3_upsert_delta([sv3_unit("src/a.blood", src)]), .WhenClean, 1)?
+    assert cand.faults.len() == 0
+    let fn_b = sv3_binding(cand, "p.f")?
+    assert fn_b.facts.tag == 0
+    assert fn_b.facts.slot is .None
+    let fn_rt = roundtrip_binding(fn_b)?
+    assert fn_rt.facts.tag == fn_b.facts.tag
+    assert binding_eq(fn_b, fn_rt)
+
+    let saw_impl = false
+    for m in cand.moves {
+        if m is .Set(b) && b.facts.slot is .Some {
+            assert b.facts.tag == HEAD_IMPL_TAG
+            let rt = roundtrip_binding(b)?
+            assert rt.facts.tag == b.facts.tag
+            assert binding_eq(b, rt)
+            saw_impl = true
+        }
+    }
+    assert saw_impl
+}
+
+test "sourcemap_record_exact matches sourcemap_record and drops M2 payload capacity slack" {
+    let spans: Vec<ExprSpan> = []
+    for i in 0..16u32 { spans.push(ExprSpan { rel_lo: i * 4u32, len: 2u32 }) }
+    let locals: Vec<str> = []
+    for i in 0..24u32 { locals.push("x${i}") }
+    let tparams: Vec<str> = []
+    for i in 0..8u32 { tparams.push("T${i}") }
+    let methods: Vec<(str, u32, u32)> = []
+    for i in 0..8u32 { methods.push(("m${i}", i + 1u32, 1u32)) }
+    let sm = SourceMap {
+        text_key: blood.Hash { a: 11, b: 22, c: 33, d: 44 },
+        prefix_bytes: 12u32,
+        docs_len: 4u32,
+        expr_spans: spans,
+        locals,
+        type_params: tparams,
+        scopes: compiler.SourceScopes { expr: [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32], parent: [0u32, 0u32, 1u32, 1u32, 2u32, 2u32, 3u32, 3u32] },
+        layer_methods: methods,
+    }
+    let h = sourcemap_hasher_new()
+    let plain = sourcemap_record_with(mut h, sm)
+    let want = sourcemap_record(sm)
+    let scratch: Vec<u8> = []
+    let ex1 = sourcemap_record_exact(mut h, sm, mut scratch)
+    assert ex1.kind is .SourceMap && ex1.key.eq(want.key) && ex1.payload.eq(want.payload)
+    assert plain.key.eq(want.key) && plain.payload.eq(want.payload) && scratch.len() == 0u64
+    let a0 = std.perf.heap_allocs()
+    let ex2 = sourcemap_record_exact(mut h, sm, mut scratch)
+    let a1 = std.perf.heap_allocs()
+    assert ex2.kind is .SourceMap && ex2.key.eq(want.key) && ex2.payload.eq(want.payload) && scratch.len() == 0u64
+    if std.perf.steps() == 0u64 {
+        assert a1 - a0 == 1u64
+        assert ex2.payload.cap() == Vec.with_capacity<u8>(ex2.payload.len()).cap()
+        assert ex2.payload.cap() < plain.payload.cap()
+    }
+
+    // Oversized payloads drop the scratch allocation instead of retaining > SLOT_FORM_SCRATCH_MAX.
+    let big_sm = SourceMap {
+        text_key: blood.Hash { a: 55, b: 66, c: 77, d: 88 },
+        prefix_bytes: 0u32,
+        docs_len: 0u32,
+        expr_spans: [],
+        locals: [std.text.repeat("a", SLOT_FORM_SCRATCH_MAX + 1u64)],
+        type_params: [],
+    }
+    let big_rec = sourcemap_record_exact(mut h, big_sm, mut scratch)
+    assert big_rec.payload.len() > SLOT_FORM_SCRATCH_MAX && scratch.len() == 0u64
+    assert big_rec.payload.eq(sourcemap_record(big_sm).payload)
+    if std.perf.steps() == 0u64 { assert scratch.cap() == 0u64 }
+
+    // End-to-end M2 staging: both item and derive-stub SourceMap records are exact-sized,
+    // strictly tighter than `sourcemap_record` on inputs hitting `bind.Pack`'s reserve hint.
+    let src = "namespace p\npub trait Flag {}\npub fn many() -> u64 {\n    let a0 = 0; let a1 = 1; let a2 = 2; let a3 = 3\n    let a4 = 4; let a5 = 5; let a6 = 6; let a7 = 7\n    let a8 = 8; let a9 = 9; let b0 = 0; let b1 = 1\n    let b2 = 2; let b3 = 3; let b4 = 4; let b5 = 5\n    a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + b0 + b1 + b2 + b3 + b4 + b5\n}\n@derive(Flag)\npub struct Box<A, B, C, D, E, F, G, H> { pub n: u64 }\n"
+    let cand = stage_projected(sv3_upsert_delta([sv3_unit("src/a.blood", src)]), .WhenClean, 1)?
+    assert cand.faults.len() == 0
+    let stub_sm_key: Option<blood.Hash> = .None
+    for m in cand.moves {
+        if m is .Set(b) && b.facts.tag == ITEM_IMPL_TAG {
+            if b.text is .Some(tk) { stub_sm_key = .Some(sourcemap_key(tk)) }
+        }
+    }
+    let .Some(want_stub_key) = stub_sm_key else { fail std.Malformed { at: 0 } }
+    let saw_fn = false
+    let saw_stub = false
+    for rec in cand.records {
+        if !(rec.kind is .SourceMap) { continue }
+        let input: [u8] = rec.payload.view_of()
+        let r = bind.reader(input)?
+        let decoded: SourceMap = bind.Pack.unpack(input, mut r)?
+        bind.finished(input, r)?
+        let ref_rec = sourcemap_record(decoded)
+        assert rec.key.eq(ref_rec.key) && rec.payload.eq(ref_rec.payload)
+        if std.perf.steps() == 0u64 {
+            assert rec.payload.cap() == Vec.with_capacity<u8>(rec.payload.len()).cap()
+        }
+        if decoded.locals.len() >= 16 {
+            if std.perf.steps() == 0u64 { assert rec.payload.cap() < ref_rec.payload.cap() }
+            saw_fn = true
+        }
+        if rec.key.eq(want_stub_key) {
+            if std.perf.steps() == 0u64 { assert rec.payload.cap() < ref_rec.payload.cap() }
+            saw_stub = true
+        }
+    }
+    assert saw_fn && saw_stub
+}

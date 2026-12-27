@@ -1,0 +1,402 @@
+/// Buffer/slice/zeroable helpers, call-argument and closure ABI checks, and SIMD/binary type guards.
+namespace blood.prove;
+
+priv fn buf_elem_ty(types: Vec<compiler.BirTypeNode>, ty: u32) -> Option<u32> {
+    if ty.to_u64() >= types.len() { return Option.None }
+    match types[ty.to_u64()] {
+        compiler.BirTypeNode.Buf { elem } => Option.Some { value: elem }
+        compiler.BirTypeNode.View { elem } if elem.to_u64() < types.len() =>
+            match types[elem.to_u64()] { compiler.BirTypeNode.Buf { elem: e } => Option.Some { value: e }, _ => Option.None }
+        _ => Option.None
+    }
+}
+
+/// A text range counts bytes. A slice range counts elements, including for
+/// buf_copy_bytes, which multiplies both offsets by the destination stride.
+fn vb_range_source(m: compiler.BirModule, src: compiler.BirTypeNode, elem: u32) -> bool {
+    match src {
+        compiler.BirTypeNode.Slice { elem: e } => compiler.same_bir_ty(m, e, elem)
+        _ => node_is_str(m, src) && elem.to_u64() < m.types.len() && compiler.node_has_scalar(m.types[elem.to_u64()], compiler.BirScalar.U8)
+    }
+}
+
+fn vb_req_slice_result(m: compiler.BirModule, regs: Vec<u32>, dst: u32, elem_ty: u32) fails { compiler.InvalidBir } {
+    let compiler.BirTypeNode.Slice { elem } = m.types[reg_ty_idx(m, regs, dst, compiler.VerifyRule.LoadType)?] else { fail compiler.InvalidBir { rule: compiler.VerifyRule.LoadType } }
+    req_rule(compiler.same_bir_ty(m, elem, elem_ty), compiler.VerifyRule.LoadType)?
+}
+
+/// Whether `r` includes the all-zero bit pattern (`WrappingRange` is inclusive and wraps around max).
+priv fn vb_range_has_zero(r: compiler.WrappingRange) -> bool { r.start == 0u64 || r.start > r.end }
+
+/// Returns the maximum nesting height below `ty` when `ty` is safe to overwrite with all-zero
+/// bytes via `BirOp.VolatileZero` within depth 64 (matching `sn_zeroable_slice_elem`), memoizing
+/// verified nodes by subtree height so repeated tuple/struct DAGs stay linear and exact.
+priv fn vb_zeroable_height(m: compiler.BirModule, abi: compiler.AbiMemo, ty: u32, depth: u64, mut memo: Map<u32, u64>) -> Option<u64> {
+    if depth >= 64u64 || ty.to_u64() >= m.types.len() { return Option.None }
+    if memo.get_cloned(ty) is Option.Some(h) {
+        return if depth + h < 64u64 { Option.Some(h) } else { Option.None }
+    }
+    let h: u64 = match m.types[ty.to_u64()] {
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar { .. } => 0u64
+        compiler.BirTypeNode.Simd { width, .. } => if width > 0u32 && width <= 64u32 { 0u64 } else { return Option.None }
+        compiler.BirTypeNode.Array { elem, .. } => (vb_zeroable_height(m, abi, elem, depth + 1u64, mut memo) ?? return Option.None) + 1u64
+        compiler.BirTypeNode.Tuple { items } => {
+            let best = 0u64
+            for x in items {
+                let ch = (vb_zeroable_height(m, abi, x, depth + 1u64, mut memo) ?? return Option.None) + 1u64
+                if ch > best { best = ch }
+            }
+            best
+        }
+        compiler.BirTypeNode.Struct { def } => match compiler.memo_struct_row(abi, def) {
+            Option.Some { value: si } => {
+                let s = m.structs[si.to_u64()]
+                if !s.copy || s.linear || s.interior_mut || s.repr is compiler.BirRepr.Union { return Option.None }
+                let best = 0u64
+                for i: u64 in 0..s.fields.len() {
+                    if i < s.field_ranges.len() && s.field_ranges[i] is Option.Some(r) && !vb_range_has_zero(r) { return Option.None }
+                    let ch = (vb_zeroable_height(m, abi, s.fields[i].ty, depth + 1u64, mut memo) ?? return Option.None) + 1u64
+                    if ch > best { best = ch }
+                }
+                best
+            }
+            Option.None => return Option.None
+        }
+        _ => return Option.None
+    }
+    memo.insert(ty, h)
+    Option.Some(h)
+}
+
+/// Whether `ty` is safe to overwrite with all-zero bytes via `BirOp.VolatileZero`: scalars, `bool`,
+/// `()`, numeric SIMD vectors, fixed arrays/tuples thereof, and `@derive(Copy)` non-linear,
+/// non-`@interior_mut`, non-union structs whose fields are zeroable and permit zero in `field_ranges`.
+priv fn vb_zeroable_elem(m: compiler.BirModule, abi: compiler.AbiMemo, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    if m.types[ty.to_u64()] is compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar { .. } { return true }
+    let memo = Map.new<u32, u64>()
+    vb_zeroable_height(m, abi, ty, 0u64, mut memo) is Option.Some
+}
+
+/// Mutations need a real buffer place. Only reads can follow an implicit thin view.
+fn vb_write_buf_elem(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace) -> u32 fails { compiler.InvalidBir } {
+    req_rule(!place_writes_view(m, f, place), compiler.VerifyRule.WriteBase)?
+    let compiler.BirTypeNode.Buf { elem } = m.types[type_idx_rule(m, compiler.place_ty(f, place), compiler.VerifyRule.StoreType)?] else { fail compiler.InvalidBir { rule: compiler.VerifyRule.StoreType } }
+    req_rule(elem.to_u64() < m.types.len(), compiler.VerifyRule.StoreType)?
+    elem
+}
+
+priv fn const_buf_elem(m: compiler.BirModule, abi: compiler.AbiMemo, def: u32, fields: Vec<u64>) -> Option<u32> {
+    let cd = compiler.const_at(m, def) ?? return Option.None
+    let ty = cd.ty
+    for fidx in fields {
+        if ty.to_u64() >= m.types.len() { return Option.None }
+        match m.types[ty.to_u64()] {
+            compiler.BirTypeNode.Struct { def: sdef } => {
+                let row = compiler.memo_struct_row(abi, sdef) ?? return Option.None
+                let fs = m.structs[row.to_u64()].fields
+                if fidx >= fs.len() { return Option.None }
+                ty = fs[fidx].ty
+            }
+            compiler.BirTypeNode.Tuple { items } => { if fidx >= items.len() { return Option.None }; ty = items[fidx] }
+            _ => return Option.None
+        }
+    }
+    buf_elem_ty(m.types, ty)
+}
+
+/// Whether `ty` is one of the pair shapes a `Read` parameter passes as `(ptr, len)`: a `[T]`
+/// or a `view` of a `str` or `[T]`. That is the `ParamAbi.UnpackedSlice` arm of
+/// [[compiler.param_abi]] exactly — a bare `str` is a 24-byte handle there, a `RefPtr` — named by
+/// structure so one row past the type table cannot panic here.
+priv fn vb_read_pair(m: compiler.BirModule, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        compiler.BirTypeNode.Slice { .. } => true
+        compiler.BirTypeNode.View { elem } => elem.to_u64() < m.types.len() && compiler.view_is_pair(m, elem)
+        _ => false
+    }
+}
+
+/// The caller's half of one call argument, against the callee's formal type `want` and its own
+/// convention ([[compiler.link.call_abi]], the linked module's independent judge of the same
+/// contract): the tag and the storage are checked apart, and a `Read` argument may peel thin
+/// views only where the callee's own parameter shape holds the pointer depth peeling leaves.
+fn vb_req_call_arg(m: compiler.BirModule, mut abi: compiler.AbiMemo, f: compiler.BirFunction, arg: compiler.BirCallArg, want: u32, convention: compiler.ParamConvention) fails { compiler.InvalidBir } {
+    let actual = match arg {
+        compiler.BirCallArg.ByValue { reg, convention: given } => {
+            req_rule(std.Eq.eq(given, convention) && !(convention is compiler.ParamConvention.Inout), compiler.VerifyRule.ParamKind)?
+            f.reg_types[reg.to_u64()]
+        }
+        compiler.BirCallArg.ByPlace { place, convention: given } => {
+            req_rule(std.Eq.eq(given, convention) && !(convention is compiler.ParamConvention.Move), compiler.VerifyRule.ParamKind)?
+            compiler.place_ty(f, place)
+        }
+    }
+    req_rule(want.to_u64() < m.types.len() && actual.to_u64() < m.types.len(), compiler.VerifyRule.ParamType)?
+    if !(convention is compiler.ParamConvention.Read) {
+        req_rule(compiler.same_bir_ty(m, actual, want), compiler.VerifyRule.ParamType)?
+        return ()
+    }
+    if arg is compiler.BirCallArg.ByPlace && compiler.reads_by_value_in(m, mut abi, actual) {
+        req_rule(actual != want && !compiler.reads_by_value_in(m, mut abi, want), compiler.VerifyRule.ParamKind)?
+    }
+    // A chain past the one peel bound, or a cyclic `View` table, is a pointer depth neither side's
+    // emitter can follow: refuse it before structural equality can answer two equal chains.
+    let (src, have) = match compiler.thin_base(m, actual) {
+        Option.Some { value } => value
+        Option.None => fail compiler.InvalidBir { rule: compiler.VerifyRule.ParamType }
+    }
+    let (dst, need) = match compiler.thin_base(m, want) {
+        Option.Some { value } => value
+        Option.None => fail compiler.InvalidBir { rule: compiler.VerifyRule.ParamType }
+    }
+    if compiler.same_bir_ty(m, actual, want) { return () }
+    if have == 0 && need == 0 {
+        if compiler.read_callable_pair(m, actual, want) { return () }
+        // Text and slice pairs cross a read boundary without a pointer walk.
+        let a = m.types[src.to_u64()]
+        let b = m.types[dst.to_u64()]
+        if a is compiler.BirTypeNode.View { elem } && compiler.same_bir_ty(m, elem, want) { return () }
+        if b is compiler.BirTypeNode.View { elem } && compiler.same_bir_ty(m, actual, elem) { return () }
+    }
+    // A pair parameter reads the two words of the pair a thin view names. `view (view str)` is
+    // the pointer [[compiler.peel_thin_view_ptr]] follows before that load, so peeling the
+    // actual's thin views to `want` itself answers the pair by value and by place. A thin view
+    // over anything else supplies one word, never two.
+    if vb_read_pair(m, want) {
+        req_rule(have >= 1 && compiler.same_bir_ty(m, src, dst), compiler.VerifyRule.ParamType)?
+        return ()
+    }
+    req_rule(compiler.same_bir_ty(m, src, dst), compiler.VerifyRule.ParamType)?
+    if arg is compiler.BirCallArg.ByValue {
+        // LLVM passes the register as it stands, so one spill turns `view^k T` into the
+        // `view^(k+1) T` the callee reads ([[compiler.CallStage.SpillValue]]: the same pointer
+        // written into a cell); an equal type crosses as itself, and a `view T` may answer the
+        // `T` a callee dereferences once. `T -> view(view T)` and `view(view T) -> view T` are
+        // pointer depths no register of either side holds.
+        req_rule(need == have + 1 || (have == 1 && need == 0), compiler.VerifyRule.ParamType)?
+    } else {
+        // A place is read through, so it may name any depth `want` reaches, up to the same bound
+        // `thin_depth` walks: a scalar parameter peels every level and loads the base.
+        req_rule(need <= have + 1, compiler.VerifyRule.ParamType)?
+    }
+}
+
+priv fn vb_forwarding_closure_rule(fault: compiler.ForwardingClosureFault) -> compiler.VerifyRule {
+    match fault {
+        .MissingPublishParam | .InvalidPublishParam => compiler.VerifyRule.ParamType
+        .ReturnNotEnum | .InvalidEnumShape | .InvalidErrPayload => compiler.VerifyRule.ReturnType
+    }
+}
+
+/// Verify the unified forwarding closure ABI via [[compiler.forwarding_closure_head]] and
+/// [[compiler.callback_result_enum_fault]]: trailing `publish: bool` (`ParamConvention.Read`),
+/// and an `Enum { def }` return matching the canonical `CallbackResult` shape when resolved in
+/// `m.enums`.
+priv fn vb_req_forwarding_closure(m: compiler.BirModule, abi: compiler.AbiMemo, params: Vec<compiler.BirFnParam>, ret: u32) fails { compiler.InvalidBir } {
+    let def = match compiler.forwarding_closure_head(m, params, ret) {
+        .EnumDef { def } => def
+        .Fault { fault } => fail compiler.InvalidBir { rule: vb_forwarding_closure_rule(fault) }
+    }
+    if compiler.memo_enum_row(abi, def) is Option.Some { value: ei } {
+        if compiler.callback_result_enum_fault(m, m.enums[ei.to_u64()]) is Option.Some { value: fault } {
+            fail compiler.InvalidBir { rule: vb_forwarding_closure_rule(fault) }
+        }
+    }
+}
+
+/// The `m.functions` row a closure's `code` names, once the closure's own `params` and result and
+/// its capture count are checked against that row: a lifted closure body takes the closure's
+/// parameters followed by one formal per capture. An abstract unit, or an empty-`functions` unit
+/// under `CallHeaders.Optional`, may name a body another unit links and checks only the ref;
+/// otherwise a closure body with no row fails with `VerifyRule.Target`.
+priv fn vb_closure_body(
+    m: compiler.BirModule,
+    mut abi: compiler.AbiMemo,
+    code: u32,
+    params: Vec<compiler.BirFnParam>,
+    ret: u32,
+    ncaps: u64,
+    forwards_fails: bool,
+    concrete: bool,
+    call_headers: CallHeaders,
+) -> Option<u64> fails { compiler.InvalidBir } {
+    let nt = m.types.len()
+    req_rule(ret.to_u64() < nt, compiler.VerifyRule.ReturnType)?
+    for p in params { req_rule(p.ty.to_u64() < nt, compiler.VerifyRule.ParamType)? }
+    req_rule(code.to_u64() < m.refs.len() && (!concrete || compiler.bir_ref_symbol(m.refs[code.to_u64()]) is Option.Some), compiler.VerifyRule.Target)?
+    match compiler.fn_row(abi.functions, code) {
+        Option.Some { value: row } => {
+            let body = m.functions[row].function
+            req_rule(body.params.len() == params.len() + ncaps, compiler.VerifyRule.ParamType)?
+            req_rule(body.return_type.to_u64() < nt, compiler.VerifyRule.ReturnType)?
+            for p in body.params { req_rule(p.ty.to_u64() < nt, compiler.VerifyRule.ParamType)? }
+            // `lower_failures` puts the `ResultOf` enum itself in a fallible body's `return_type`;
+            // requiring both `same_bir_ty` and `Enum { def == fen.def }` matches `BirOp.Call` and
+            // rejects a malformed callee row whose `return_type` disagrees with `body.fails`.
+            if forwards_fails { req_rule(body.fails is Option.None, compiler.VerifyRule.ReturnType)? }
+            let ret_ok = compiler.same_bir_ty(m, ret, body.return_type) && match body.fails {
+                Option.Some { value: fen } => m.types[ret.to_u64()] is compiler.BirTypeNode.Enum { def } && def == fen.def
+                Option.None => true
+            }
+            req_rule(ret_ok, compiler.VerifyRule.ReturnType)?
+            for i: u64 in 0..params.len() {
+                let formal = body.params[i]
+                req_rule(compiler.same_bir_ty(m, params[i].ty, formal.ty), compiler.VerifyRule.ParamType)?
+                // The thunk calls the body through the closure's own parameter list, so the two
+                // conventions must agree outright: [[compiler.param_abi]] answers `Read` and
+                // `Inout` alike for an `@interior_mut` nominal (one mutable pointer either way),
+                // and equal ABIs there would let a read-only closure write through its body.
+                // A scalar reads as a value under both spellings, and only that one crosses.
+                let conv_ok = std.Eq.eq(params[i].convention, formal.convention)
+                    || (!(params[i].convention is compiler.ParamConvention.Inout)
+                        && !(formal.convention is compiler.ParamConvention.Inout)
+                        && compiler.reads_by_value_in(m, mut abi, params[i].ty))
+                req_rule(conv_ok, compiler.VerifyRule.ParamType)?
+            }
+            Option.Some { value: row }
+        }
+        .None => {
+            if missing_header_fails(m, concrete, call_headers) {
+                fail compiler.InvalidBir { rule: .Target }
+            }
+            .None
+        }
+    }
+}
+
+/// One stack capture against the body formal that receives it. A stack env hands the thunk the
+/// address of the capture's own cell and the thunk reads that cell as the formal's type
+/// ([[compiler.env_capture_arg]] with a `StackEnv` env), so the capture must already hold exactly
+/// that type: a moved buffer owner would hand every call the same handle words to drop.
+priv fn vb_req_capture(m: compiler.BirModule, f: compiler.BirFunction, capture: compiler.BirCallArg, want: u32, convention: compiler.ParamConvention) fails { compiler.InvalidBir } {
+    let actual = match capture {
+        compiler.BirCallArg.ByValue { reg, convention: given } => {
+            req_rule(std.Eq.eq(given, convention) && !(convention is compiler.ParamConvention.Inout), compiler.VerifyRule.ParamKind)?
+            f.reg_types[reg.to_u64()]
+        }
+        compiler.BirCallArg.ByPlace { place, convention: given } => {
+            req_rule(std.Eq.eq(given, convention) && !(convention is compiler.ParamConvention.Move), compiler.VerifyRule.ParamKind)?
+            compiler.place_ty(f, place)
+        }
+    }
+    req_rule(want.to_u64() < m.types.len() && actual.to_u64() < m.types.len() && compiler.same_bir_ty(m, actual, want), compiler.VerifyRule.ParamType)?
+}
+
+/// Whether a heap env cell over a `held` register can answer a body parameter of `want`
+/// ([[compiler.env_capture_arg]] with a `HeapCell` env): the thunk peels the cell's thin views
+/// until it holds `want` itself ([[compiler.peel_thin_view_ptr]]), so the formal is the base the
+/// cell's views name, one of the two text crossings, or a thin `view` over that same base.
+priv fn vb_heap_capture(m: compiler.BirModule, held: u32, want: u32, convention: compiler.ParamConvention) -> bool {
+    // An `Inout` formal takes the caller's own place: the cell a heap env builds is the thunk's,
+    // so its address can never be the exclusive borrow this formal promises, equal types or not.
+    if convention is compiler.ParamConvention.Inout { return false }
+    if held.to_u64() >= m.types.len() || want.to_u64() >= m.types.len() { return false }
+    // Both endpoints pass the one peel bound first: a chain past `MAX_THIN_VIEW_DEPTH`, or a
+    // cyclic `View` table, is a depth the thunk cannot follow, equal types or not.
+    let (hb, hd) = compiler.thin_base(m, held) ?? return false
+    let (wb, wd) = compiler.thin_base(m, want) ?? return false
+    if compiler.same_bir_ty(m, held, want) { return true }
+    if !(convention is compiler.ParamConvention.Read) { return false }
+    // A `str` cell (24 bytes) can be read as its `view str` prefix (16 bytes); the reverse
+    // (`view str` -> `str`) would read 8 bytes past the 16-byte cell and is refused.
+    if m.types[held.to_u64()] is compiler.BirTypeNode.Str && compiler.is_view_str(m, want) { return true }
+    if !compiler.same_bir_ty(m, hb, wb) { return false }
+    // The thunk peels the cell's thin views down to `want`'s own depth, then loads the value or
+    // follows the one pointer a thin `view` names. A `want` that is a thin view takes the cell
+    // of its element, so `held` may sit one level shallower and still name that cell.
+    wd == 0 || hd + 1 >= wd
+}
+
+/// `MakeStackFn`'s half of the closure contract: the stack env holds one pointer per capture, so
+/// each capture is checked like a call argument of the body formal it feeds.
+priv fn vb_make_stack_fn(
+    m: compiler.BirModule,
+    mut abi: compiler.AbiMemo,
+    f: compiler.BirFunction,
+    code: u32,
+    params: Vec<compiler.BirFnParam>,
+    ret: u32,
+    captures: Vec<compiler.BirCallArg>,
+    forwards_fails: bool,
+    concrete: bool,
+    call_headers: CallHeaders,
+) fails { compiler.InvalidBir } {
+    let np = params.len()
+    let found = vb_closure_body(
+        m, mut abi, code, params, ret, captures.len(), forwards_fails, concrete, call_headers,
+    )?
+    if found is .Some(row) {
+        for i: u64 in 0..captures.len() {
+            let formal = m.functions[row].function.params[np + i]
+            vb_req_capture(m, f, captures[i], formal.ty, formal.convention)?
+            if concrete && formal.convention is compiler.ParamConvention.Move {
+                req_rule(!compiler.owns_buf(m, formal.ty, mut abi), compiler.VerifyRule.ParamType)?
+            }
+        }
+    }
+}
+
+/// `MakeFn`'s half of the closure contract: a heap env cell is built per captured register, and the
+/// thunk hands each cell to the body formal at the same place.
+priv fn vb_make_heap_fn(
+    m: compiler.BirModule,
+    mut abi: compiler.AbiMemo,
+    regs: Vec<u32>,
+    code: u32,
+    params: Vec<compiler.BirFnParam>,
+    ret: u32,
+    captures: Vec<u32>,
+    forwards_fails: bool,
+    concrete: bool,
+    call_headers: CallHeaders,
+) fails { compiler.InvalidBir } {
+    let np = params.len()
+    let found = vb_closure_body(
+        m, mut abi, code, params, ret, captures.len(), forwards_fails, concrete, call_headers,
+    )?
+    if found is .Some(row) {
+        for i: u64 in 0..captures.len() {
+            let formal = m.functions[row].function.params[np + i]
+            req_rule(captures[i].to_u64() < regs.len(), compiler.VerifyRule.LoadType)?
+            let held = regs[captures[i].to_u64()]
+            req_rule(vb_heap_capture(m, held, formal.ty, formal.convention), compiler.VerifyRule.ParamType)?
+            if concrete && formal.convention is compiler.ParamConvention.Move {
+                req_rule(!compiler.owns_buf(m, formal.ty, mut abi), compiler.VerifyRule.ParamType)?
+            }
+        }
+    }
+}
+
+priv fn simd_width_ok(width: u32) -> bool { width > 0 && width <= 64 }
+
+priv fn simd_storage_of(types: Vec<compiler.BirTypeNode>, a: u32, b: u32) -> bool {
+    a.to_u64() < types.len() && b.to_u64() < types.len()
+        && types[a.to_u64()] is compiler.BirTypeNode.Simd { lane, width } && simd_width_ok(width)
+        && types[b.to_u64()] is compiler.BirTypeNode.Array { elem, len }
+        && len == width && elem.to_u64() < types.len() && compiler.node_has_scalar(types[elem.to_u64()], lane)
+}
+
+priv fn is_bool_storage(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
+    ty.to_u64() < types.len() && types[ty.to_u64()] is compiler.BirTypeNode.Array { elem, len }
+        && simd_width_ok(len) && elem.to_u64() < types.len() && types[elem.to_u64()] is compiler.BirTypeNode.Bool
+}
+
+priv fn is_cmp_binop(op: compiler.BirBinOp) -> bool {
+    op is compiler.BirBinOp.Eq || op is compiler.BirBinOp.Ne || op is compiler.BirBinOp.Lt
+        || op is compiler.BirBinOp.Le || op is compiler.BirBinOp.Gt || op is compiler.BirBinOp.Ge
+}
+
+/// A `Binary` whose `operand_ty` is a vector and whose `lhs` is that vector turns every lane by
+/// the scalar `rhs` (`std.simd.u32x4.rotate_left`). LLVM's `@llvm.fshl`/`@llvm.fshr` splat that
+/// scalar count (`emit_lane_rotate`), so the count is an integer scalar of any width, never the
+/// vector type the other binary operands share.
+priv fn lane_rotate_ty(op: compiler.BirBinOp, node: compiler.BirTypeNode) -> bool {
+    match node {
+        compiler.BirTypeNode.Simd { lane, width } => simd_width_ok(width)
+            && compiler.is_int(lane)
+            && (op is compiler.BirBinOp.RotateLeft || op is compiler.BirBinOp.RotateRight)
+        _ => false
+    }
+}

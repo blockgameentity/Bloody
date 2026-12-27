@@ -1,0 +1,1638 @@
+/// Derive-plan lowering, attribute forwarding, item emission, and const lowering.
+namespace blood.eval;
+
+priv struct PlanWritten { d: blood.Def, show: blood.Def, params: Vec<Vec<str>> = [], ends: Vec<u64> = [], visits: u64 = 0, text_bytes: u64 = 0, ty_reader: PlanTypeReader = PlanTypeReader {} }
+priv fn plan_written(move d: blood.Def) -> PlanWritten { PlanWritten { show: blood.codec.empty_def(), d } }
+/// A finished plan: the canonical def, its names blob, and the exact bytes both were read from,
+/// so the caller never encodes the same definition a second time.
+priv struct PlanDone { written: Written, bytes: Vec<u8> }
+/// One definition lowered from `DerivePlan.Items` (or a single-item plan via `generate_items`),
+/// in emission order.
+priv struct PlanItem { kind: blood.OutKind, name: str, hash: blood.Hash, done: PlanDone }
+@derive(Copy)
+priv enum ParamSource { Generated, Reflected }
+priv struct PlanForwardRule { owner: blood.Hash, keep: Set<str>, refuse: Set<str> }
+priv struct PlanOutExpect {
+    kind: blood.OutKind,
+    name: str,
+    trait_hash: Option<blood.Hash>,
+    self_hash: Option<blood.Hash>,
+    desc: str,
+}
+
+priv const PLAN_ITEM_ORIGIN_DOMAIN: str = "b2.eval.item-origin.v1"
+
+priv fn plan_fns_emit_trait_params(s: Sealed, trait_def: std.meta.Def, fns: Vec<std.meta.ImplFn>) -> bool {
+    if trait_def.id >= s.schema.defs.len() { return false }
+    let std.meta.DefShape.Trait { fns: trait_fns } = s.schema.defs[trait_def.id].shape else { return false }
+    for item in fns {
+        for sig in trait_fns {
+            if sig.name == item.name && sig.params.len() > 0 { return true }
+        }
+    }
+    false
+}
+
+priv fn plan_fns_emit_service_params(s: Sealed, svc_def: std.meta.Def, ops: Vec<std.meta.ImplFn>) -> bool {
+    if svc_def.id >= s.schema.defs.len() { return false }
+    let std.meta.DefShape.Service { ops: svc_ops, .. } = s.schema.defs[svc_def.id].shape else { return false }
+    for item in ops {
+        for op in svc_ops {
+            if op.sig.name == item.name && op.sig.params.len() > 0 { return true }
+        }
+    }
+    false
+}
+
+/// True when `plan` emits any trait operation whose signature carries parameters from `s.trait_`.
+priv fn plan_emits_trait_params(s: Sealed, plan: std.meta.DerivePlan) -> bool {
+    match plan {
+        std.meta.DerivePlan.Emit { fns, .. } => plan_fns_emit_trait_params(s, s.schema.trait_def, fns)
+        std.meta.DerivePlan.Items { items, .. } =>
+            for item in items {
+                if item is std.meta.Item.Impl { trait_def, fns, .. }
+                    && trait_def.id == s.schema.trait_def.id
+                    && plan_fns_emit_trait_params(s, trait_def, fns)
+                {
+                    break true
+                }
+            } else { false }
+        _ => false
+    }
+}
+
+priv fn plan_check_single_outputs(w: World, s: Sealed) fails { Gap } {
+    if w.defs.index_of_opt(s.trait_) is Option.Some { value: di } {
+        if w.defs.values[di].kind is blood.DefKind.Trait { outputs, .. } {
+            let single_ok = outputs.len() == 0 || (outputs.len() == 1 && outputs[0] is blood.DeriveOutSpec.Default)
+            if !single_ok { fail Gap { what: "trait declares named @deriver outputs; expected DerivePlan.Items" } }
+        }
+    }
+}
+
+priv fn generate_emit(w: World, s: Sealed, move types: Vec<std.meta.TyNode>, move exprs: Vec<std.meta.ExprNode>, move pats: Vec<std.meta.PatNode>, fns: Vec<std.meta.ImplFn>) -> PlanDone fails { Gap } {
+    plan_check_single_outputs(w, s)?
+    if s.on_fn { fail Gap { what: "Emit on a function" } }
+    plan_emit_done(w, s, std.meta.Builder { types, exprs, pats }, fns)?
+}
+
+priv fn generate_define(
+    w: World,
+    s: Sealed,
+    move types: Vec<std.meta.TyNode>,
+    move exprs: Vec<std.meta.ExprNode>,
+    move pats: Vec<std.meta.PatNode>,
+    move params: Vec<std.meta.ParamSig>,
+    return_type: std.meta.Ty,
+    overflow: std.meta.OverflowMode,
+    body: std.meta.Expr,
+) -> PlanDone fails { Gap } {
+    if s.params.len() != 0 { fail Gap { what: "generic Define is not supported" } }
+    plan_check_single_outputs(w, s)?
+    // A free function defines itself; an `extern service` defines its `C_for_<Service>` text.
+    let free_fn = if s.on_fn {
+        true
+    } else {
+        if s.schema.target.id >= s.schema.defs.len() { fail Gap { what: "target missing from schema" } }
+        s.schema.defs[s.schema.target.id].shape is std.meta.DefShape.Service { .. }
+    }
+    if !free_fn { fail Gap { what: "Define on a type" } }
+    let b = std.meta.Builder { types, exprs, pats }
+    let sig = std.meta.FnSig { name: "", params, return_type, fails: [], needs: [] }
+    plan_define_done(w, s, b, sig, std.meta.ImplFn { name: "", overflow, body })?
+}
+
+priv fn generate(w: World, s: Sealed, plan: std.meta.DerivePlan) -> PlanDone fails { Refused, Gap } {
+    match plan {
+        std.meta.DerivePlan.Refuse { field, reason } => fail Refused { field: field.clone(), reason: reason.clone() }
+        std.meta.DerivePlan.Emit { types, pats, exprs, fns } =>
+            generate_emit(w, s, types.clone(), exprs.clone(), pats.clone(), fns)?
+        std.meta.DerivePlan.Define { types, pats, exprs, params, return_type, overflow, body } =>
+            generate_define(w, s, types.clone(), exprs.clone(), pats.clone(), params.clone(), return_type, overflow, body)?
+        std.meta.DerivePlan.Items { .. } => fail Gap { what: "an Items plan writes several definitions, not one" }
+    }
+}
+
+priv fn generate_moved(w: World, s: Sealed, move plan: std.meta.DerivePlan) -> PlanDone fails { Refused, Gap } {
+    match move plan {
+        std.meta.DerivePlan.Refuse { field, reason } => fail Refused { field, reason }
+        std.meta.DerivePlan.Emit { types, pats, exprs, fns } =>
+            generate_emit(w, s, move types, move exprs, move pats, fns)?
+        std.meta.DerivePlan.Define { types, pats, exprs, params, return_type, overflow, body } =>
+            generate_define(w, s, move types, move exprs, move pats, move params, return_type, overflow, body)?
+        std.meta.DerivePlan.Items { .. } => fail Gap { what: "an Items plan writes several definitions, not one" }
+    }
+}
+
+/// Lower any `DerivePlan` into one or more emitted definitions in plan order.
+/// `Emit` and `Define` produce a single entry; `Items` lowers `Struct`, `Type`, `Impl`, `Fn`,
+/// `Layer`, and `Const` against the trait's declared `@deriver(..., outputs: [...])` specification.
+priv fn generate_items(w: World, s: Sealed, plan: std.meta.DerivePlan) -> Vec<PlanItem> fails { Refused, Gap } {
+    let ignored: Vec<blood.Hash> = []
+    match plan {
+        std.meta.DerivePlan.Refuse { field, reason } => fail Refused { field: field.clone(), reason: reason.clone() }
+        std.meta.DerivePlan.Emit { .. } | std.meta.DerivePlan.Define { .. } => {
+            let kind = if plan is std.meta.DerivePlan.Emit { blood.OutKind.Impl } else { blood.OutKind.Fn }
+            let done = generate(w, s, plan)?
+            let hash = derived_def_hash_str(s.trait_, "derive", hash_hex(s.target))
+            [PlanItem { kind, name: s.label.clone() ?? "", hash, done }]
+        }
+        std.meta.DerivePlan.Items { types, pats, exprs, items } => {
+            let b = std.meta.Builder { types: types.clone(), exprs: exprs.clone(), pats: pats.clone() }
+            plan_items_done(w, s, b, types, items, mut ignored)?
+        }
+    }
+}
+
+priv fn generate_items_with_meta(w: World, s: Sealed, move plan: std.meta.DerivePlan, mut meta_reads: Vec<blood.Hash>) -> Vec<PlanItem> fails { Refused, Gap } {
+    match move plan {
+        std.meta.DerivePlan.Refuse { field, reason } => fail Refused { field, reason }
+        std.meta.DerivePlan.Emit { types, pats, exprs, fns } => {
+            let done = generate_emit(w, s, move types, move exprs, move pats, fns)?
+            let hash = derived_def_hash_str(s.trait_, "derive", hash_hex(s.target))
+            [PlanItem { kind: blood.OutKind.Impl, name: s.label.clone() ?? "", hash, done }]
+        }
+        std.meta.DerivePlan.Define { types, pats, exprs, params, return_type, overflow, body } => {
+            let done = generate_define(w, s, move types, move exprs, move pats, move params, return_type, overflow, body)?
+            let hash = derived_def_hash_str(s.trait_, "derive", hash_hex(s.target))
+            [PlanItem { kind: blood.OutKind.Fn, name: s.label.clone() ?? "", hash, done }]
+        }
+        std.meta.DerivePlan.Items { types, pats, exprs, items } => {
+            let b = std.meta.Builder { types, exprs, pats }
+            plan_items_done(w, s, b, b.types, items, mut meta_reads)?
+        }
+    }
+}
+
+priv fn plan_item_origin(target: blood.Hash, trait_: blood.Hash, index: u64) -> [u8; 16] {
+    let material = std.bytes.Bytes.with_capacity(72)
+    material.push_u64_le(target.a); material.push_u64_le(target.b); material.push_u64_le(target.c); material.push_u64_le(target.d)
+    material.push_u64_le(trait_.a); material.push_u64_le(trait_.b); material.push_u64_le(trait_.c); material.push_u64_le(trait_.d)
+    material.push_u64_le(index)
+    let raw = blood.hash_to_bytes(blood.digest(PLAN_ITEM_ORIGIN_DOMAIN, material.view_of()))
+    let out: [u8; 16] = [0; 16]
+    for i: u64 in 0..16 { out[i] = raw[i] }
+    out
+}
+
+priv fn plan_item_hash(target: blood.Hash, trait_: blood.Hash, index: u64) -> blood.Hash {
+    let key = std.bytes.Bytes.with_capacity(40)
+    key.push_u64_le(target.a); key.push_u64_le(target.b); key.push_u64_le(target.c); key.push_u64_le(target.d)
+    key.push_u64_le(index)
+    blood.derived_def_hash(trait_, "derive-item", key.view_of())
+}
+
+priv fn plan_item_kind(it: std.meta.Item) -> blood.OutKind {
+    match it {
+        std.meta.Item.Struct { .. } => blood.OutKind.Struct
+        std.meta.Item.Type { .. } => blood.OutKind.Enum
+        std.meta.Item.Fn { .. } => blood.OutKind.Fn
+        std.meta.Item.Impl { .. } => blood.OutKind.Impl
+        std.meta.Item.Layer { .. } => blood.OutKind.Layer
+        std.meta.Item.Const { .. } => blood.OutKind.Const
+    }
+}
+
+priv fn plan_type_needs(types: Vec<std.meta.TyNode>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(types.len())
+    for n in types {
+        let need = match n {
+            std.meta.TyNode.Named { def, .. } => match std.meta.emitted_def_index(def) {
+                Option.Some { value: item } => item + 1u64
+                Option.None => 0u64
+            }
+            std.meta.TyNode.Variant { target, .. } => match std.meta.emitted_def_index(target) {
+                Option.Some { value: item } => item + 1u64
+                Option.None => 0u64
+            }
+            std.meta.TyNode.Emitted { item } => item + 1u64
+            _ => 0u64
+        }
+        out.push(need)
+    }
+    out
+}
+
+priv fn plan_item_target(src: blood.Def, src_cost: u64, mut visits: u64) -> blood.Def fails { Gap } {
+    plan_charge_visits(mut visits, src_cost)?
+    let d = blood.codec.empty_def()
+    d.kind = src.kind.clone()
+    d.refs = src.refs.clone()
+    d.slots = src.slots.clone()
+    d.types = src.types.clone()
+    d
+}
+
+priv fn plan_opt_hash_eq(a: Option<blood.Hash>, b: Option<blood.Hash>) -> bool {
+    match (a, b) {
+        (Option.None, Option.None) => true
+        (Option.Some { value: x }, Option.Some { value: y }) => x == y
+        _ => false
+    }
+}
+
+priv fn plan_fn_name_ok(name: str) -> bool {
+    if name.len() == 0 || name.len() > blood.DERIVE_OUT_PATTERN_MAX { return false }
+    for seg in std.text.split(name, ".") {
+        if !blood.derive_out_ident_ok(seg) { break false }
+    } else { true }
+}
+
+priv fn plan_hash_short(w: World, h: blood.Hash) -> str {
+    let p = schema_path(w, h)
+    if p.len() > 0 { return schema_short(p) }
+    drv_name(w, h)
+}
+
+priv fn plan_def_short(w: World, s: Sealed, r: std.meta.Def, h: blood.Hash) -> str {
+    if std.meta.emitted_def_index(r) is Option.None && r.id < s.schema.defs.len() && r.id < s.defs.len() && s.defs[r.id] == h && s.schema.defs[r.id].name.len() > 0 {
+        return s.schema.defs[r.id].name.clone()
+    }
+    plan_hash_short(w, h)
+}
+
+priv fn plan_expand_out_one(pattern: str, target_name: str, op_name: Option<str>) -> str fails { Gap } {
+    if target_name.len() == 0 { fail Gap { what: "target definition has no name for @deriver output pattern `${pattern}`" } }
+    let out: str = ""
+    let i: u64 = 0
+    while i < pattern.len() {
+        let b = pattern.byte(i)
+        if b == 123u8 {
+            if std.text.matches_at(pattern, i, "{T}") {
+                out.push(target_name)
+                i = i + 3
+            } else if std.text.matches_at(pattern, i, "{op}") {
+                let Option.Some(op) = op_name else {
+                    fail Gap { what: "`{op}` placeholder in @deriver output pattern `${pattern}` requires a `service` target" }
+                }
+                if op.len() == 0 { fail Gap { what: "empty operation name for @deriver output pattern `${pattern}`" } }
+                out.push(op)
+                i = i + 4
+            } else if std.text.matches_at(pattern, i, "{attr:") {
+                let closed = try { let _ = pattern.find_from("}", i + 6u64)?; true } catch { NotFound { .. } => false }
+                if closed {
+                    fail Gap { what: "not yet: `{attr:...}` placeholder in @deriver output pattern `${pattern}`" }
+                }
+                fail Gap { what: "invalid placeholder in @deriver output pattern `${pattern}`" }
+            } else {
+                fail Gap { what: "invalid placeholder in @deriver output pattern `${pattern}`" }
+            }
+        } else if b == 125u8 {
+            fail Gap { what: "invalid placeholder in @deriver output pattern `${pattern}`" }
+        } else {
+            let start = i
+            while i < pattern.len() && pattern.byte(i) != 123u8 && pattern.byte(i) != 125u8 {
+                i = i + 1
+            }
+            out.push(pattern[start..i])
+        }
+    }
+    out
+}
+
+/// Expand a single `@deriver` output pattern against `target_name` and (when the pattern contains
+/// `{op}`) the target `service`'s operation names in declaration order. An empty service expands
+/// to `[]` after validating `pattern` and `target_name`; a non-service (`None`) fails with `Gap`.
+pub fn plan_expand_out_list(pattern: str, target_name: str, service_ops: Option<Vec<str>>) -> Vec<str> fails { Gap } {
+    let visits: u64 = 0u64
+    plan_expand_out_list_budgeted(pattern, target_name, service_ops, mut visits)?
+}
+
+priv fn plan_expand_out_list_budgeted(pattern: str, target_name: str, service_ops: Option<Vec<str>>, mut visits: u64) -> Vec<str> fails { Gap } {
+    if !blood.derive_out_has_op(pattern) {
+        plan_charge_visits(mut visits, 1u64)?
+        return [plan_expand_out_one(pattern, target_name, Option.None)?]
+    }
+    let Option.Some(ops) = service_ops else {
+        fail Gap { what: "`{op}` placeholder in @deriver output pattern `${pattern}` requires a `service` target" }
+    }
+    plan_charge_visits(mut visits, ops.len())?
+    if ops.len() == 0 {
+        let _ = plan_expand_out_one(pattern, target_name, Option.Some("op"))?
+        return []
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(ops.len())
+    for op in ops {
+        out.push(plan_expand_out_one(pattern, target_name, Option.Some(op.clone()))?)
+    }
+    out
+}
+
+priv fn plan_out_expects_budgeted(w: World, s: Sealed, target_name: str, mut visits: u64) -> Vec<PlanOutExpect> fails { Gap } {
+    if s.trait_ == blood.zero_hash() { fail Gap { what: "trait hash is zero in seal" } }
+    let trait_def = w.defs.values[world_def_idx(w, s.trait_)?]
+    let blood.DefKind.Trait { outputs, .. } = trait_def.kind else { fail Gap { what: "sealed trait definition is not a trait" } }
+    if outputs.len() == 0 { fail Gap { what: "trait has no declared @deriver outputs for DerivePlan.Items" } }
+    let target_di = world_def_idx(w, s.target)?
+    let target_ops: Option<Vec<str>> = match w.defs.values[target_di].kind {
+        blood.DefKind.Service { ops, .. } => {
+            plan_charge_visits(mut visits, ops.len())?
+            Option.Some([op.name.clone() for op in ops])
+        }
+        _ => Option.None
+    }
+    let specs: Vec<PlanOutExpect> = []
+    let seen_non_impl: Set<str> = Set.new()
+    let seen_impl: Set<str> = Set.new()
+    let has_default = false
+    for spec in outputs {
+        plan_charge_visits(mut visits, 1u64)?
+        match spec {
+            blood.DeriveOutSpec.Default => {
+                if has_default { fail Gap { what: "duplicate default entry in @deriver outputs" } }
+                has_default = true
+            }
+            blood.DeriveOutSpec.Named { kind, pattern, trait_def: spec_tr } => {
+                let names = plan_expand_out_list_budgeted(pattern, target_name, target_ops, mut visits)?
+                if kind is blood.OutKind.Impl {
+                    let tr_ref = spec_tr ?? fail Gap { what: "impl @deriver output `${pattern}` missing trait reference" }
+                    let tr_h = world_ref(trait_def, s.trait_, tr_ref)?
+                    if tr_h == blood.zero_hash() { fail Gap { what: "impl @deriver output `${pattern}` trait hash is zero" } }
+                    let tr_label = plan_hash_short(w, tr_h)
+                    let tr_key = hash_hex(tr_h)
+                    for expanded in move names {
+                        if !seen_impl.insert("${tr_key}:${expanded}") {
+                            fail Gap { what: "duplicate expanded @deriver output `impl ${tr_label} for ${expanded}`" }
+                        }
+                        let desc = "impl ${tr_label} for ${expanded}"
+                        specs.push(PlanOutExpect { kind, name: expanded, trait_hash: Option.Some { value: tr_h }, self_hash: Option.None, desc })
+                    }
+                } else {
+                    for expanded in move names {
+                        if !seen_non_impl.insert(expanded.clone()) {
+                            fail Gap { what: "duplicate expanded @deriver output `${kind.name()} ${expanded}`" }
+                        }
+                        let desc = "${kind.name()} ${expanded}"
+                        specs.push(PlanOutExpect { kind, name: expanded, trait_hash: Option.None, self_hash: Option.None, desc })
+                    }
+                }
+            }
+        }
+    }
+    if has_default {
+        plan_charge_visits(mut visits, 1u64)?
+        if s.on_fn {
+            let Option.Some { value: default_name } = s.label.clone() else {
+                fail Gap { what: "default @deriver output on a function requires a label" }
+            }
+            if !seen_non_impl.insert(default_name.clone()) {
+                fail Gap { what: "duplicate expanded @deriver output `fn ${default_name}`" }
+            }
+            specs.push(PlanOutExpect { kind: blood.OutKind.Fn, name: default_name, trait_hash: Option.None, self_hash: Option.None, desc: "default" })
+        } else {
+            let def_tr_key = hash_hex(s.trait_)
+            if !seen_impl.insert("${def_tr_key}:${target_name}") {
+                let def_label = plan_def_short(w, s, s.schema.trait_def, s.trait_)
+                fail Gap { what: "duplicate expanded @deriver output `impl ${def_label} for ${target_name}`" }
+            }
+            specs.push(PlanOutExpect { kind: blood.OutKind.Impl, name: target_name.clone(), trait_hash: Option.Some { value: s.trait_ }, self_hash: Option.Some { value: s.target }, desc: "default" })
+        }
+    }
+    specs
+}
+
+priv fn plan_out_expects(w: World, s: Sealed, target_name: str) -> Vec<PlanOutExpect> fails { Gap } {
+    let visits: u64 = 0u64
+    plan_out_expects_budgeted(w, s, target_name, mut visits)?
+}
+
+priv fn plan_match_out(specs: Vec<PlanOutExpect>, mut matched: Vec<bool>, kind: blood.OutKind, name: str, trait_hash: Option<blood.Hash>, self_hash: Option<blood.Hash>, item_desc: str, mut visits: u64) fails { Gap } {
+    plan_charge_visits(mut visits, 1u64)?
+    for j: u64 in 0..specs.len() {
+        plan_charge_visits(mut visits, 1u64)?
+        let sp = specs[j]
+        if sp.kind == kind && sp.name == name && plan_opt_hash_eq(sp.trait_hash, trait_hash) {
+            if sp.self_hash is Option.Some { value: sh } && !(self_hash is Option.Some { value: ih } && sh == ih) {
+                continue
+            }
+            if matched[j] { fail Gap { what: "duplicate emitted output `${item_desc}`" } }
+            matched[j] = true
+            return ()
+        }
+    }
+    if kind is blood.OutKind.Impl {
+        let trait_hit = for j: u64 in 0..specs.len() {
+            plan_charge_visits(mut visits, 1u64)?
+            let sp = specs[j]
+            if sp.kind is blood.OutKind.Impl && sp.name == name && plan_opt_hash_eq(sp.trait_hash, trait_hash) {
+                break Option<u64>.Some { value: j }
+            }
+        } else {
+            Option<u64>.None
+        }
+        if trait_hit is Option.Some { value: j } {
+            fail Gap { what: "emitted `${item_desc}` does not match declared self target in `${specs[j].desc}`" }
+        }
+        for sp in specs {
+            plan_charge_visits(mut visits, 1u64)?
+            if sp.kind is blood.OutKind.Impl && sp.name == name {
+                fail Gap { what: "emitted `${item_desc}` does not match declared trait in `${sp.desc}`" }
+            }
+        }
+    } else {
+        for sp in specs {
+            plan_charge_visits(mut visits, 1u64)?
+            if !(sp.kind is blood.OutKind.Impl) && sp.name == name && !(sp.kind == kind) {
+                fail Gap { what: "emitted `${item_desc}` does not match declared output kind `${sp.desc}`" }
+            }
+        }
+    }
+    fail Gap { what: "undeclared emitted output `${item_desc}` not listed in @deriver outputs" }
+}
+
+priv fn plan_check_items_types(types: Vec<std.meta.TyNode>, total_items: u64) fails { Gap } {
+    for i: u64 in 0..types.len() {
+        match types[i] {
+            std.meta.TyNode.Emitted { item } if item >= total_items =>
+                fail Gap { what: "plan type $i: emitted item $item out of bounds (plan has $total_items item(s))" }
+            std.meta.TyNode.Named { def, .. } | std.meta.TyNode.Variant { target: def, .. } | std.meta.TyNode.Any { target: def } =>
+                if std.meta.emitted_def_index(def) is Option.Some { value: item } && item >= total_items {
+                    fail Gap { what: "plan type $i: emitted Def handle $item out of bounds (plan has $total_items item(s))" }
+                }
+            _ => ()
+        }
+    }
+}
+
+priv fn plan_checked_item_hash(s: Sealed, sealed: Map<blood.Hash, u64>, emitted: Map<blood.Hash, u64>, index: u64) -> blood.Hash fails { Gap } {
+    let item_hash = plan_item_hash(s.target, s.trait_, index)
+    if sealed.lookup(item_hash) is Option.Some { value: k } {
+        fail Gap { what: "emitted item $index hash collides with sealed definition $k" }
+    }
+    if emitted.lookup(item_hash) is Option.Some { value: k } {
+        fail Gap { what: "emitted item $index hash collides with emitted item $k" }
+    }
+    item_hash
+}
+
+priv fn plan_lower_item(
+    w: World,
+    s: Sealed,
+    b: std.meta.Builder,
+    raw_types: Vec<std.meta.TyNode>,
+    src: blood.Def,
+    src_cost: u64,
+    item: std.meta.Item,
+    index: u64,
+    item_hash: blood.Hash,
+    target_name: str,
+    specs: Vec<PlanOutExpect>,
+    mut matched: Vec<bool>,
+    out: Vec<PlanItem>,
+    emitted: Vec<blood.Hash>,
+    emitted_refs: Vec<u64>,
+    mut meta_reads: Vec<blood.Hash>,
+    mut visits: u64,
+    mut text_bytes: u64,
+) -> PlanItem fails { Refused, Gap } {
+    let meta_mark = meta_reads.len()
+    let built = try {
+        plan_lower_item_inner(w, s, b, raw_types, src, src_cost, item, index, item_hash, target_name, specs, mut matched, out, emitted, emitted_refs, mut meta_reads, mut visits, mut text_bytes)?
+    } catch {
+        Refused { field, reason } => {
+            meta_reads.truncate(meta_mark)
+            fail Refused { field, reason }
+        }
+        Gap { what } => {
+            meta_reads.truncate(meta_mark)
+            fail Gap { what }
+        }
+    }
+    built
+}
+
+priv fn plan_lower_item_inner(
+    w: World,
+    s: Sealed,
+    b: std.meta.Builder,
+    raw_types: Vec<std.meta.TyNode>,
+    src: blood.Def,
+    src_cost: u64,
+    item: std.meta.Item,
+    index: u64,
+    item_hash: blood.Hash,
+    target_name: str,
+    specs: Vec<PlanOutExpect>,
+    mut matched: Vec<bool>,
+    out: Vec<PlanItem>,
+    emitted: Vec<blood.Hash>,
+    emitted_refs: Vec<u64>,
+    mut meta_reads: Vec<blood.Hash>,
+    mut visits: u64,
+    mut text_bytes: u64,
+) -> PlanItem fails { Refused, Gap } {
+    plan_charge_visits(mut visits, 1u64)?
+    match item {
+        std.meta.Item.Struct { name, linear, inherit_copy, fields, attrs, forward_attrs } => {
+            plan_match_out(specs, mut matched, blood.OutKind.Struct, name, Option.None, Option.None, "struct ${name}", mut visits)?
+            let d = plan_item_target(src, src_cost, mut visits)?
+            let done = plan_struct_item(w, s, b, src, emitted_refs, move d, index, name, linear, inherit_copy, fields, attrs, forward_attrs, mut visits, mut text_bytes)?
+            PlanItem { kind: blood.OutKind.Struct, name: name.clone(), hash: item_hash, done }
+        }
+        std.meta.Item.Type { name, linear, variants } => {
+            plan_match_out(specs, mut matched, blood.OutKind.Enum, name, Option.None, Option.None, "enum ${name}", mut visits)?
+            let d = plan_item_target(src, src_cost, mut visits)?
+            let done = plan_enum_item(s, src, raw_types.len(), move d, index, name, linear, variants, mut visits, mut text_bytes)?
+            PlanItem { kind: blood.OutKind.Enum, name: name.clone(), hash: item_hash, done }
+        }
+        std.meta.Item.Fn { name, params, return_type, needs: item_needs, overflow, body } => {
+            plan_match_out(specs, mut matched, blood.OutKind.Fn, name, Option.None, Option.None, "fn ${name}", mut visits)?
+            let d = plan_item_target(src, src_cost, mut visits)?
+            let done = plan_fn_item(w, s, b, raw_types, src, emitted_refs, move d, name, params, return_type, item_needs, overflow, body, mut visits, mut text_bytes)?
+            PlanItem { kind: blood.OutKind.Fn, name: name.clone(), hash: item_hash, done }
+        }
+        std.meta.Item.Impl { trait_def, self_type, fns } => {
+            let (tr_hash, self_hash, self_name, impl_label) = plan_impl_head(w, s, raw_types, trait_def, self_type, out, emitted, target_name)?
+            plan_check_impl_trait(w, tr_hash)?
+            let tr_label = plan_def_short(w, s, trait_def, tr_hash)
+            plan_match_out(specs, mut matched, blood.OutKind.Impl, self_name, Option.Some { value: tr_hash }, Option.Some { value: self_hash }, "impl ${tr_label} for ${self_name}", mut visits)?
+            let d = plan_item_target(src, src_cost, mut visits)?
+            let done = plan_impl_item(w, s, b, src, emitted_refs, move d, trait_def, tr_hash, self_type, self_hash, fns, impl_label, mut meta_reads, mut visits, mut text_bytes)?
+            PlanItem { kind: blood.OutKind.Impl, name: impl_label, hash: item_hash, done }
+        }
+        std.meta.Item.Layer { name, params, needs: layer_needs, ops, target } => {
+            if !plan_fn_name_ok(name) { fail Gap { what: "invalid emitted layer name `${name}`" } }
+            plan_match_out(specs, mut matched, blood.OutKind.Layer, name, Option.None, Option.None, "layer ${name}", mut visits)?
+            let d = plan_item_target(src, src_cost, mut visits)?
+            let done = plan_layer_item(w, s, b, raw_types, src, emitted_refs, move d, name, params, layer_needs, ops, target, mut meta_reads, mut visits, mut text_bytes)?
+            PlanItem { kind: blood.OutKind.Layer, name: name.clone(), hash: item_hash, done }
+        }
+        std.meta.Item.Const { name, ty, value } => {
+            if !blood.derive_out_ident_ok(name) { fail Gap { what: "invalid emitted const name `${name}`" } }
+            plan_match_out(specs, mut matched, blood.OutKind.Const, name, Option.None, Option.None, "const ${name}", mut visits)?
+            let d = plan_item_target(src, src_cost, mut visits)?
+            let done = plan_const_item(w, s, b, src, emitted_refs, move d, index, name, ty, value, mut visits, mut text_bytes)?
+            PlanItem { kind: blood.OutKind.Const, name: name.clone(), hash: item_hash, done }
+        }
+    }
+}
+
+priv fn plan_items_done(w: World, s: Sealed, b: std.meta.Builder, raw_types: Vec<std.meta.TyNode>, items: Vec<std.meta.Item>, mut meta_reads: Vec<blood.Hash>) -> Vec<PlanItem> fails { Refused, Gap } {
+    let meta_mark = meta_reads.len()
+    let out = try {
+        plan_items_done_inner(w, s, b, raw_types, items, mut meta_reads)?
+    } catch {
+        Refused { field, reason } => {
+            meta_reads.truncate(meta_mark)
+            fail Refused { field, reason }
+        }
+        Gap { what } => {
+            meta_reads.truncate(meta_mark)
+            fail Gap { what }
+        }
+    }
+    out
+}
+
+priv fn plan_items_done_inner(w: World, s: Sealed, b: std.meta.Builder, raw_types: Vec<std.meta.TyNode>, items: Vec<std.meta.Item>, mut meta_reads: Vec<blood.Hash>) -> Vec<PlanItem> fails { Refused, Gap } {
+    if s.on_fn && s.params.len() != 0 { fail Gap { what: "DerivePlan.Items does not yet support generic functions" } }
+    plan_check_seal_head(s)?
+    let visits: u64 = 0u64
+    let text_bytes: u64 = 0
+    plan_charge_source_base(s, raw_types.len(), items.len(), mut visits)?
+    let sealed_hashes: Map<blood.Hash, u64> = Map.with_capacity<blood.Hash, u64>(s.defs.len())
+    for i: u64 in 0..s.defs.len() {
+        if sealed_hashes.lookup(s.defs[i]) is Option.Some { fail Gap { what: "seal contains duplicate definition hash" } }
+        sealed_hashes.insert(s.defs[i], i)
+    }
+    plan_check_items_types(raw_types, items.len())?
+    let target_name = if s.schema.target.id < s.schema.defs.len() { s.schema.defs[s.schema.target.id].name.clone() } else { "" }
+    let specs = plan_out_expects_budgeted(w, s, target_name, mut visits)?
+    let matched = Vec.filled(specs.len(), false)
+    let all_hashes: Vec<blood.Hash> = Vec.with_capacity<blood.Hash>(items.len())
+    let all_kinds: Vec<blood.OutKind> = [plan_item_kind(it) for it in items]
+    let seen_emitted: Map<blood.Hash, u64> = Map.with_capacity<blood.Hash, u64>(items.len())
+    for index: u64 in 0..items.len() {
+        let item_hash = plan_checked_item_hash(s, sealed_hashes, seen_emitted, index)?
+        seen_emitted.insert(item_hash, index)
+        all_hashes.push(item_hash)
+    }
+    let needs = plan_type_needs(raw_types)
+    let draft_rows: Vec<blood.Hash> = Vec.with_capacity<blood.Hash>(if items.len() > 0 { items.len() - 1u64 } else { 0u64 })
+    if items.len() > 0 {
+        for i: u64 in 0..(items.len() - 1u64) { draft_rows.push(all_hashes[i]) }
+    }
+    let shared = plan_draft_with_rows_precharged(s, raw_types, draft_rows, all_kinds, mut visits)?
+    let reveal_idx: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(items.len())
+    let reveal_ty: Vec<Vec<std.meta.TyNode>> = Vec.with_capacity<Vec<std.meta.TyNode>>(items.len())
+    for _i: u64 in 0..items.len() {
+        let idxs: Vec<u64> = []
+        let tys: Vec<std.meta.TyNode> = []
+        reveal_idx.push(idxs)
+        reveal_ty.push(tys)
+    }
+    for k: u64 in 0..raw_types.len() {
+        let need = needs[k]
+        if need > 0u64 {
+            if need < items.len() {
+                let saved = std.mem.replace<std.meta.TyNode>(mut shared.def.types[k], std.meta.TyNode.Other)
+                reveal_idx[need].push(k)
+                reveal_ty[need].push(move saved)
+            } else {
+                shared.def.types[k] = std.meta.TyNode.Other
+            }
+        }
+    }
+    let emitted: Vec<blood.Hash> = []
+    let emitted_rows: Vec<u64> = []
+    let out: Vec<PlanItem> = []
+    // Peel item 0 so 0-item, 1-item, and failing-first plans borrow `w` directly; clone `w` once
+    // only after item 0 succeeds and a later sibling remains, and skip inserting after the final item.
+    if items.len() > 0 {
+        let first_hash = all_hashes[0]
+        let first = plan_lower_item(w, s, b, raw_types, shared.def, shared.src_cost, items[0], 0, first_hash, target_name, specs, mut matched, out, emitted, emitted_rows, mut meta_reads, mut visits, mut text_bytes)?
+        if items.len() == 1 {
+            out.push(first)
+        } else {
+            let work = w.clone()
+            work.defs.insert(first_hash, first.done.written.def.clone())
+            work.blobs.insert(first_hash, first.done.written.names.clone())
+            emitted.push(first_hash)
+            emitted_rows.push(shared.emitted_refs[0])
+            out.push(first)
+            for index: u64 in 1..items.len() {
+                while reveal_idx[index].len() > 0 {
+                    let k = reveal_idx[index].pop() ?? break
+                    let node = reveal_ty[index].pop() ?? break
+                    shared.def.types[k] = move node
+                }
+                let item_hash = all_hashes[index]
+                let built = plan_lower_item(work, s, b, raw_types, shared.def, shared.src_cost, items[index], index, item_hash, target_name, specs, mut matched, out, emitted, emitted_rows, mut meta_reads, mut visits, mut text_bytes)?
+                if index + 1 < items.len() {
+                    work.defs.insert(item_hash, built.done.written.def.clone())
+                    work.blobs.insert(item_hash, built.done.written.names.clone())
+                    emitted.push(item_hash)
+                    emitted_rows.push(shared.emitted_refs[index])
+                }
+                out.push(built)
+            }
+        }
+    }
+    for j: u64 in 0..specs.len() {
+        if !matched[j] { fail Gap { what: "missing declared @deriver output `${specs[j].desc}`" } }
+    }
+    out
+}
+
+@derive(Copy)
+priv enum SealedCheck { Ok { h: blood.Hash }, Emitted { item: u64 }, OutOfBounds, Zero }
+
+priv fn plan_check_sealed(s: Sealed, r: std.meta.Def) -> SealedCheck {
+    if std.meta.emitted_def_index(r) is Option.Some { value: item } { return SealedCheck.Emitted { item } }
+    if r.id >= s.defs.len() { return SealedCheck.OutOfBounds }
+    let h = s.defs[r.id]
+    if h == blood.zero_hash() { return SealedCheck.Zero }
+    SealedCheck.Ok { h }
+}
+
+priv fn plan_sealed_err(r: std.meta.Def, label: str, err: SealedCheck) -> Gap {
+    match err {
+        SealedCheck.Emitted { item } => Gap { what: "${label} cannot reference emitted item $item" }
+        SealedCheck.OutOfBounds => Gap { what: "${label} handle ${r.id} out of bounds" }
+        SealedCheck.Zero => Gap { what: "${label} hash is zero" }
+        SealedCheck.Ok { .. } => Gap { what: "${label} handle ${r.id} invalid" }
+    }
+}
+
+priv fn plan_check_forward_rules(w: World, s: Sealed, forward_attrs: Vec<std.meta.ForwardAttr>, mut attr_cache: Map<blood.Hash, Set<str>>, mut visits: u64) -> Vec<PlanForwardRule> fails { Gap } {
+    let rules: Vec<PlanForwardRule> = []
+    let owners: Set<blood.Hash> = Set.new<blood.Hash>()
+    for fwd in forward_attrs {
+        plan_charge_visits(mut visits, 1u64)?
+        let oh = match plan_check_sealed(s, fwd.owner) {
+            SealedCheck.Ok { h } => h,
+            e => fail plan_sealed_err(fwd.owner, "forward_attrs owner", e),
+        }
+        if !owners.insert(oh) {
+            fail Gap { what: "duplicate forward_attrs owner" }
+        }
+        let keep: Set<str> = Set.new<str>()
+        for k in fwd.keep {
+            plan_charge_visits(mut visits, 1u64)?
+            if !blood.codec.name_ok(k, blood.codec.NameRole.Member) { fail Gap { what: "invalid forward_attrs key `${k}`" } }
+            if !keep.insert(k.clone()) { fail Gap { what: "duplicate forward_attrs keep key `${k}`" } }
+        }
+        let refuse: Set<str> = Set.new<str>()
+        for k in fwd.refuse {
+            plan_charge_visits(mut visits, 1u64)?
+            if !blood.codec.name_ok(k, blood.codec.NameRole.Member) { fail Gap { what: "invalid forward_attrs key `${k}`" } }
+            if !refuse.insert(k.clone()) { fail Gap { what: "duplicate forward_attrs refuse key `${k}`" } }
+            if keep.contains_str(k) { fail Gap { what: "forward_attrs key `${k}` cannot appear in both keep and refuse" } }
+        }
+        let allowed_idx = plan_resolve_attr_owner(w, oh, "forward_attrs", mut attr_cache, mut visits)?
+        for k in fwd.keep {
+            plan_charge_visits(mut visits, 1u64)?
+            if !attr_cache.values[allowed_idx].contains_str(k) {
+                fail Gap { what: "unknown forward_attrs key `${k}` for trait" }
+            }
+        }
+        for k in fwd.refuse {
+            plan_charge_visits(mut visits, 1u64)?
+            if !attr_cache.values[allowed_idx].contains_str(k) {
+                fail Gap { what: "unknown forward_attrs key `${k}` for trait" }
+            }
+        }
+        rules.push(PlanForwardRule { owner: oh, keep, refuse })
+    }
+    rules
+}
+
+/// Resolve an attribute owner via `world_def_idx`, require a non-generic trait (and a present,
+/// non-generic `attrs` struct when declared), and return the cache index `u64` of its permitted
+/// attribute keys (non-generic operation override names plus `attrs` struct field names,
+/// matching `schema_attr_check`).
+priv fn plan_resolve_attr_owner(w: World, oh: blood.Hash, what: str, mut cache: Map<blood.Hash, Set<str>>, mut visits: u64) -> u64 fails { Gap } {
+    if cache.index_of_opt(oh) is Option.Some { value: idx } { return idx }
+    let owner_def = w.defs.values[world_def_idx(w, oh)?]
+    let blood.DefKind.Trait { type_params, attrs, ops, .. } = owner_def.kind else {
+        fail Gap { what: "${what} owner is not a trait" }
+    }
+    if type_params.len() != 0 { fail Gap { what: "${what} owner is a generic trait" } }
+    plan_charge_visits(mut visits, ops.len())?
+    let keys: Set<str> = Set.new<str>()
+    for op in ops {
+        if op.generics.len() == 0 { let _ = keys.insert(op.name.clone()) }
+    }
+    if attrs is Option.Some { value: sr } {
+        let sh = world_ref(owner_def, oh, sr)?
+        let attrs_def = w.defs.values[world_def_idx(w, sh)?]
+        let blood.DefKind.Struct { type_params: tp, fields, .. } = attrs_def.kind else {
+            fail Gap { what: "${what} trait attrs is not a struct" }
+        }
+        if tp.len() != 0 { fail Gap { what: "${what} trait attrs is generic" } }
+        plan_charge_visits(mut visits, fields.len())?
+        for f in fields {
+            let _ = keys.insert(f.name.clone())
+        }
+    }
+    cache.insert(oh, move keys)
+    cache.index_of_opt(oh) ?? fail Gap { what: "${what} owner attribute cache lost entry" }
+}
+
+priv fn plan_copy_attr_value(key: str, value: std.meta.AttrValue, label: str, mut text_bytes: u64) -> std.meta.AttrValue fails { Gap } {
+    match value {
+        std.meta.AttrValue.Str { value: text } => {
+            if text.len() > std.meta.MAX_ATTR_TEXT_BYTES { fail Gap { what: "${label}attribute string `${key}` exceeds maximum length" } }
+            plan_charge_text(mut text_bytes, text.len(), VM_MAX_BYTES)?
+            std.meta.AttrValue.Str { value: text.clone() }
+        }
+        std.meta.AttrValue.Variant { name } => {
+            if !blood.codec.nominal_ident_ok(name) { fail Gap { what: "invalid ${label}attribute variant `.${name}` for `${key}`" } }
+            plan_charge_text(mut text_bytes, name.len(), VM_MAX_BYTES)?
+            std.meta.AttrValue.Variant { name: name.clone() }
+        }
+        std.meta.AttrValue.Bool { value: b } => std.meta.AttrValue.Bool { value: b }
+        std.meta.AttrValue.Int { value: n } => std.meta.AttrValue.Int { value: n }
+        std.meta.AttrValue.Fn { .. } => fail Gap { what: "unmapped attribute function value" }
+    }
+}
+
+priv fn plan_explicit_attrs(w: World, s: Sealed, raw: Vec<std.meta.Attr>, site: str, emitted_refs: Vec<u64>, mut attr_cache: Map<blood.Hash, Set<str>>, mut ref_cache: PlanRefCache, mut out: PlanWritten) -> (Vec<blood.DefAttr>, Map<blood.Hash, u64>) fails { Gap } {
+    let merged: Vec<blood.DefAttr> = []
+    let owners: Map<blood.Hash, u64> = Map.new<blood.Hash, u64>()
+    for a in raw {
+        plan_charge_visits(mut out.visits, 1u64)?
+        let oh = match plan_check_sealed(s, a.by) {
+            SealedCheck.Ok { h } => h,
+            SealedCheck.OutOfBounds => fail Gap { what: "attribute owner handle ${a.by.id} on ${site} out of bounds" },
+            e => fail plan_sealed_err(a.by, "attribute owner on ${site}", e),
+        }
+        if owners.lookup(oh) is Option.Some {
+            fail Gap { what: "duplicate attribute block on ${site}" }
+        }
+        let allowed_idx = plan_resolve_attr_owner(w, oh, "attribute", mut attr_cache, mut out.visits)?
+        let pos_key = schema_resolve_attr_pos_key_work(w, oh, a.args, true, mut out.visits)?
+        let args: Vec<std.meta.AttrArg> = []
+        let arg_keys: Set<str> = Set.new<str>()
+        for i in 0..a.args.len() {
+            let arg = a.args[i]
+            let key = if i == 0 && pos_key is .Some(first) { first } else { arg.key }
+            if !blood.codec.name_ok(key, blood.codec.NameRole.Member) {
+                fail Gap { what: "invalid attribute key `${key}` on ${site}" }
+            }
+            if !arg_keys.insert(key.clone()) {
+                fail Gap { what: "duplicate attribute key `${key}` on ${site}" }
+            }
+            if !attr_cache.values[allowed_idx].contains_str(key) {
+                fail Gap { what: "unknown attribute key `${key}` on ${site}" }
+            }
+            let val: std.meta.AttrValue = if arg.value is .Fn { def } {
+                let resolved = plan_resolve_ref(s.defs.len(), emitted_refs, out.d.refs.len(), def)?
+                try { plan_check_ref_nonzero(out.d, resolved, def)? } catch {
+                    Gap { .. } => fail Gap { what: "attribute function handle ${def.id} hash is zero on ${site}" }
+                }
+                std.meta.AttrValue.Fn { def: resolved }
+            } else {
+                plan_copy_attr_value(key, arg.value, "", mut out.text_bytes)?
+            }
+            args.push(std.meta.AttrArg { key: key.clone(), value: val })
+        }
+        let owner_ref = plan_ref_cached(mut out.d, oh, mut ref_cache)?
+        let idx = merged.len()
+        owners.insert(oh, idx)
+        merged.push(blood.DefAttr { owner: owner_ref, args })
+    }
+    (merged, owners)
+}
+
+priv fn plan_attr_dst_desc(dst_name: str, dst_field: str) -> str {
+    if dst_field.len() > 0 { "field `${dst_field}`" } else { "struct `${dst_name}`" }
+}
+
+/// Merge forwarded attribute blocks from `source_attrs` on target definition `td` into the
+/// already-lowered `merged` list, keeping only keys in each matching rule's `keep` set and
+/// refusing any key in its `refuse` set. `dst_name`, `dst_field`, and `src_field` shape the
+/// field- and header-level diagnostics; `dst_field == ""` denotes the struct header, whose
+/// source struct is named lazily via `plan_hash_short` only on refusal. Callers only invoke it
+/// when both `rules` and `source_attrs` are non-empty.
+priv fn plan_merge_forwarded_attrs(w: World, s: Sealed, td: blood.Def, source_attrs: Vec<blood.DefAttr>, rules: Vec<PlanForwardRule>, rule_index: Map<blood.Hash, u64>, dst_name: str, dst_field: str, src_field: str, mut merged: Vec<blood.DefAttr>, mut owners: Map<blood.Hash, u64>, mut ref_cache: PlanRefCache, mut out: PlanWritten) fails { Refused, Gap } {
+    plan_charge_visits(mut out.visits, merged.len())?
+    let merged_keys = Vec.with_capacity<Set<str>>(merged.len())
+    for a in merged {
+        plan_charge_visits(mut out.visits, a.args.len())?
+        let ks = Set.new<str>()
+        for arg in a.args { let _ = ks.insert(arg.key.clone()) }
+        merged_keys.push(ks)
+    }
+    let seen_fwd = Set.new<blood.Hash>()
+    for sa in source_attrs {
+        plan_charge_visits(mut out.visits, 1)?
+        let oh = world_ref(td, s.target, sa.owner)?
+        let .Some(ri) = rule_index.lookup(oh) else { continue }
+        if !seen_fwd.insert(oh) {
+            let dst_desc = plan_attr_dst_desc(dst_name, dst_field)
+            fail Gap { what: "duplicate forwarded attribute block on ${dst_desc}" }
+        }
+        let pos_key = schema_resolve_attr_pos_key_work(w, oh, sa.args, false, mut out.visits)?
+        schema_attr_check_pos_dup_work(sa.args, pos_key, mut out.visits)?
+        let kept: Vec<std.meta.AttrArg> = []
+        let kept_keys = Set.new<str>()
+        for i in 0..sa.args.len() {
+            let arg = sa.args[i]
+            let key = if i == 0 && pos_key is .Some(first) { first } else { arg.key }
+            if rules[ri].refuse.contains_str(key) {
+                let who = if dst_field.len() > 0 { "field `${src_field}`" } else { "struct `${plan_hash_short(w, s.target)}`" }
+                fail Refused { field: dst_field.clone(), reason: "attribute `${key}` on ${who} cannot be forwarded to `${dst_name}`" }
+            }
+            if !rules[ri].keep.contains_str(key) { continue }
+            if !kept_keys.insert(key.clone()) {
+                let dst_desc = plan_attr_dst_desc(dst_name, dst_field)
+                fail Gap { what: "duplicate forwarded attribute key `${key}` on ${dst_desc}" }
+            }
+            let val: std.meta.AttrValue = if arg.value is .Fn { def } {
+                let fh = world_ref(td, s.target, def)?
+                if fh == blood.zero_hash() {
+                    let dst_desc = plan_attr_dst_desc(dst_name, dst_field)
+                    fail Gap { what: "forwarded attribute function hash is zero on ${dst_desc}" }
+                }
+                .Fn { def: plan_ref_cached(mut out.d, fh, mut ref_cache)? }
+            } else {
+                plan_copy_attr_value(key, arg.value, "forwarded ", mut out.text_bytes)?
+            }
+            kept.push(std.meta.AttrArg { key: key.clone(), value: val })
+        }
+        if kept.len() == 0 { continue }
+        if owners.lookup(oh) is .Some(idx) {
+            for ka in move kept {
+                if !merged_keys[idx].insert(ka.key.clone()) {
+                    let dst_desc = plan_attr_dst_desc(dst_name, dst_field)
+                    fail Gap { what: "duplicate forwarded attribute key `${ka.key}` on ${dst_desc}" }
+                }
+                merged[idx].args.push(ka)
+            }
+        } else {
+            let owner_ref = plan_ref_cached(mut out.d, oh, mut ref_cache)?
+            let idx = merged.len()
+            owners.insert(oh, idx)
+            merged.push(blood.DefAttr { owner: owner_ref, args: kept })
+            merged_keys.push(kept_keys)
+        }
+    }
+}
+
+priv fn plan_field_attrs(w: World, s: Sealed, target_idx: Option<u64>, rules: Vec<PlanForwardRule>, rule_index: Map<blood.Hash, u64>, field_index: Map<str, u64>, struct_name: str, field: std.meta.StructField, emitted_refs: Vec<u64>, mut attr_cache: Map<blood.Hash, Set<str>>, mut ref_cache: PlanRefCache, mut out: PlanWritten) -> Vec<blood.DefAttr> fails { Refused, Gap } {
+    let (merged, owners) = plan_explicit_attrs(w, s, field.attrs, "field `${field.name}`", emitted_refs, mut attr_cache, mut ref_cache, mut out)?
+    if field.source_field is Option.Some { value: src_name } {
+        let td = w.defs.values[target_idx ?? fail Gap { what: "source_field `${src_name}` missing target definition" }]
+        let blood.DefKind.Struct { fields: tfields, .. } = td.kind else {
+            fail Gap { what: "source_field `${src_name}` requires a struct target" }
+        }
+        let sfi = match field_index.lookup(src_name) {
+            Option.Some { value: k } => k
+            Option.None => fail Gap { what: "emitted struct `${struct_name}` field `${field.name}` names unknown source_field `${src_name}`" }
+        }
+        if rules.len() != 0 && tfields[sfi].attrs.len() != 0 {
+            plan_merge_forwarded_attrs(w, s, td, tfields[sfi].attrs, rules, rule_index, struct_name, field.name, src_name, mut merged, mut owners, mut ref_cache, mut out)?
+        }
+    }
+    merged
+}
+
+priv fn plan_struct_item(w: World, s: Sealed, b: std.meta.Builder, src: blood.Def, emitted_refs: Vec<u64>, move d: blood.Def, index: u64, name: str, linear: bool, inherit_copy: bool, fields: Vec<std.meta.StructField>, attrs: Vec<std.meta.Attr>, forward_attrs: Vec<std.meta.ForwardAttr>, mut visits: u64, mut text_bytes: u64) -> PlanDone fails { Refused, Gap } {
+    if !plan_fn_name_ok(name) { fail Gap { what: "invalid emitted struct name `${name}`" } }
+    if linear && inherit_copy { fail Gap { what: "emitted struct `${name}` cannot set both linear and inherit_copy" } }
+    let attr_cache: Map<blood.Hash, Set<str>> = Map.new<blood.Hash, Set<str>>()
+    let rules = plan_check_forward_rules(w, s, forward_attrs, mut attr_cache, mut visits)?
+    plan_charge_visits(mut visits, rules.len())?
+    let rule_index: Map<blood.Hash, u64> = Map.with_capacity<blood.Hash, u64>(rules.len())
+    for ri: u64 in 0..rules.len() { rule_index.insert(rules[ri].owner, ri) }
+    plan_charge_visits(mut visits, fields.len())?
+    let needs_source = for f in fields { if f.source_field is Option.Some { break true } } else { false }
+    let needs_target = inherit_copy || needs_source || rules.len() != 0
+    let target_idx: Option<u64> = if needs_target { Option.Some { value: world_def_idx(w, s.target)? } } else { Option.None }
+    let field_index: Map<str, u64> = Map.new<str, u64>()
+    if needs_source {
+        let target_di = target_idx ?? fail Gap { what: "missing target definition" }
+        if w.defs.values[target_di].kind is blood.DefKind.Struct { fields: tfields, .. } {
+            plan_charge_visits(mut visits, tfields.len())?
+            field_index = Map.with_capacity<str, u64>(tfields.len())
+            for k: u64 in 0..tfields.len() {
+                if !field_index.contains(tfields[k].name) { field_index.insert(tfields[k].name.clone(), k) }
+            }
+        }
+    }
+    let ownership: blood.DeclOwnership = if linear {
+        blood.DeclOwnership.Linear
+    } else if inherit_copy {
+        let target_di = target_idx ?? fail Gap { what: "missing target definition" }
+        match w.defs.values[target_di].kind {
+            blood.DefKind.Struct { ownership: own, .. } | blood.DefKind.Enum { ownership: own, .. } =>
+                if own.is_copy() { blood.DeclOwnership.Copy } else { blood.DeclOwnership.Affine }
+            _ => blood.DeclOwnership.Affine
+        }
+    } else {
+        blood.DeclOwnership.Affine
+    }
+    let out = plan_written(move d)
+    out.visits = visits
+    out.text_bytes = text_bytes
+    let any_ref_attrs = attrs.len() != 0 || rules.len() != 0 || (for f in fields { if f.attrs.len() != 0 { break true } } else { false })
+    let ref_cache = PlanRefCache {}
+    if any_ref_attrs { plan_charge_visits(mut out.visits, out.d.slots.len() + out.d.refs.len())? }
+    let (out_attrs, owners) = plan_explicit_attrs(w, s, attrs, "struct `${name}`", emitted_refs, mut attr_cache, mut ref_cache, mut out)?
+    if rules.len() != 0 {
+        let target_di = target_idx ?? fail Gap { what: "missing target definition" }
+        let td = w.defs.values[target_di]
+        let .Struct { attrs: tattrs, .. } = td.kind else {
+            fail Gap { what: "forward_attrs requires a struct target" }
+        }
+        if tattrs.len() != 0 {
+            plan_merge_forwarded_attrs(w, s, td, tattrs, rules, rule_index, name, "", "", mut out_attrs, mut owners, mut ref_cache, mut out)?
+        }
+    }
+    let seen_fields: Set<str> = Set.new<str>()
+    let out_fields: Vec<blood.DefField> = []
+    let memo = plan_ty_memo_new()
+    for f in fields {
+        if !blood.codec.nominal_ident_ok(f.name) { fail Gap { what: "invalid emitted struct field name `${f.name}`" } }
+        if !seen_fields.insert(f.name.clone()) { fail Gap { what: "duplicate emitted struct field `${f.name}`" } }
+        let ty = plan_import_type_reader(src, b.types.len(), f.ty, s.params.len(), mut out.d, mut out.visits, mut memo, mut out.ty_reader)?
+        let fattrs = plan_field_attrs(w, s, target_idx, rules, rule_index, field_index, name, f, emitted_refs, mut attr_cache, mut ref_cache, mut out)?
+        let dflt: Option<std.meta.Expr> = match f.default {
+            .Some(expr) => .Some(plan_body_with_captured_budgeted(w, s, b, [], [], expr, emitted_refs, mut out.d, mut out.show, mut out.ends, mut out.visits, mut out.text_bytes, VM_MAX_BYTES)?),
+            .None => .None,
+        }
+        out_fields.push(blood.DefField { name: f.name.clone(), ty, born: Option.None, attrs: fattrs, private: f.private, default: dflt })
+    }
+    let type_params = plan_declared_type_params(s, mut out.d, mut out.visits)?
+    out.d.kind = blood.DefKind.Struct { origin: plan_item_origin(s.target, s.trait_, index), type_params, ownership, fields: out_fields, attrs: out_attrs }
+    visits = out.visits
+    text_bytes = out.text_bytes
+    plan_finish_as(Option.Some { value: name.clone() }, move out)?
+}
+
+priv fn plan_enum_item(s: Sealed, src: blood.Def, raw_len: u64, move d: blood.Def, index: u64, name: str, linear: bool, variants: Vec<std.meta.Variant>, mut visits: u64, mut text_bytes: u64) -> PlanDone fails { Gap } {
+    if !plan_fn_name_ok(name) { fail Gap { what: "invalid emitted enum name `${name}`" } }
+    if variants.len() == 0 { fail Gap { what: "emitted enum `${name}` must have at least one variant" } }
+    let out = plan_written(move d)
+    out.visits = visits
+    out.text_bytes = text_bytes
+    let seen_variants: Set<str> = Set.new<str>()
+    let out_variants: Vec<blood.DefVariant> = []
+    let memo = plan_ty_memo_new()
+    for v in variants {
+        plan_charge_visits(mut out.visits, 1u64)?
+        if !blood.codec.nominal_ident_ok(v.name) { fail Gap { what: "invalid emitted enum variant name `${v.name}`" } }
+        if !seen_variants.insert(v.name.clone()) { fail Gap { what: "duplicate emitted enum variant `${v.name}`" } }
+        if v.attrs.len() != 0 { fail Gap { what: "attribute on generated variant `${v.name}` is not supported" } }
+        let seen_fields: Set<str> = Set.new<str>()
+        let seen_births: Set<str> = Set.new<str>()
+        let vfields: Vec<blood.DefField> = []
+        for f in v.fields {
+            plan_charge_visits(mut out.visits, 1u64)?
+            if !blood.codec.nominal_ident_ok(f.name) { fail Gap { what: "invalid emitted enum field name `${v.name}.${f.name}`" } }
+            if !seen_fields.insert(f.name.clone()) { fail Gap { what: "duplicate emitted enum field `${v.name}.${f.name}`" } }
+            if f.attrs.len() != 0 { fail Gap { what: "attribute on generated field `${v.name}.${f.name}` is not supported" } }
+            if f.born.len() > 0 {
+                if !blood.codec.nominal_ident_ok(f.born) { fail Gap { what: "invalid emitted enum field birth name `${v.name}.${f.born}`" } }
+                if !seen_births.insert(f.born.clone()) { fail Gap { what: "duplicate emitted enum field birth name `${v.name}.${f.born}`" } }
+            } else if !seen_births.insert(f.name.clone()) {
+                fail Gap { what: "duplicate emitted enum field birth name `${v.name}.${f.name}`" }
+            }
+            let ty = plan_import_type_reader(src, raw_len, f.ty, s.params.len(), mut out.d, mut out.visits, mut memo, mut out.ty_reader)?
+            let born: Option<str> = if f.born.len() > 0 && f.born != f.name { .Some(f.born.clone()) } else { .None }
+            let dflt: Option<std.meta.Expr> = match f.default {
+                .Required => .None,
+                .Literal { value: lit } => {
+                    plan_charge_text(mut out.text_bytes, pn_lit_bytes(lit), VM_MAX_BYTES)?
+                    let eid = out.d.exprs.len()
+                    let node = std.meta.ExprNode.Lit { lit: lit.clone() }
+                    out.d.exprs.push(node.clone()); out.show.exprs.push(node); out.ends.push(eid + 1)
+                    .Some(std.meta.Expr { id: eid })
+                }
+                .Computed => fail Gap { what: "generated enum field `${v.name}.${f.name}` cannot use a computed default" },
+            }
+            vfields.push(blood.DefField { name: f.name.clone(), ty, born, attrs: [], private: f.private, default: dflt })
+        }
+        out_variants.push(blood.DefVariant { name: v.name.clone(), private: v.private, fields: vfields, attrs: [] })
+    }
+    let ownership = if linear { blood.DeclOwnership.Linear } else { blood.DeclOwnership.Affine }
+    let type_params = plan_declared_type_params(s, mut out.d, mut out.visits)?
+    out.d.kind = blood.DefKind.Enum { origin: plan_item_origin(s.target, s.trait_, index), type_params, ownership, variants: out_variants }
+    visits = out.visits
+    text_bytes = out.text_bytes
+    plan_finish_as(Option.Some { value: name.clone() }, move out)?
+}
+
+priv fn plan_check_service_needs(w: World, s: Sealed, raw_types: Vec<std.meta.TyNode>, needs: Vec<std.meta.Ty>, label: str, mut out: Set<blood.Hash>, mut visits: u64) fails { Gap } {
+    for nt in needs {
+        plan_charge_visits(mut visits, 1u64)?
+        if nt.id >= raw_types.len() { fail Gap { what: "${label} need type ${nt.id} out of bounds" } }
+        let std.meta.TyNode.Named { def, args } = raw_types[nt.id] else {
+            fail Gap { what: "${label} need must be a named service type" }
+        }
+        if args.len() != 0 { fail Gap { what: "${label} need cannot have type arguments" } }
+        let nh = match plan_check_sealed(s, def) {
+            SealedCheck.Ok { h } => h,
+            e => fail plan_sealed_err(def, "${label} need", e),
+        }
+        let need_def = w.defs.values[world_def_idx(w, nh)?]
+        if !(need_def.kind is blood.DefKind.Service { .. }) {
+            fail Gap { what: "${label} need is not a service" }
+        }
+        let _ = out.insert(nh)
+    }
+}
+
+priv fn plan_fn_item(w: World, s: Sealed, b: std.meta.Builder, raw_types: Vec<std.meta.TyNode>, src: blood.Def, emitted_refs: Vec<u64>, move d: blood.Def, name: str, params: Vec<std.meta.ParamSig>, return_type: std.meta.Ty, needs: Vec<std.meta.Ty>, overflow: std.meta.OverflowMode, body: std.meta.Expr, mut visits: u64, mut text_bytes: u64) -> PlanDone fails { Gap } {
+    if !plan_fn_name_ok(name) { fail Gap { what: "invalid emitted fn name `${name}`" } }
+    let out = plan_written(move d)
+    out.visits = visits
+    out.text_bytes = text_bytes
+    plan_charge_visits(mut out.visits, params.len())?
+    let sig = std.meta.FnSig { name: name.clone(), params: params.clone(), return_type, fails: [], needs: [] }
+    let func = plan_function_in(w, s, b, src, sig, std.meta.ImplFn { name: name.clone(), overflow, body }, ParamSource.Generated, raw_types.len(), s.params.len(), emitted_refs, mut out)?
+    plan_effects_budgeted(w, out.ends, mut out.d, mut func, mut out.visits)?
+    if needs.len() != 0 {
+        let svcs: Set<blood.Hash> = Set.new()
+        plan_charge_visits(mut out.visits, func.services.len())?
+        for r in func.services { let _ = svcs.insert(world_ref(out.d, out.d.stem, r)?) }
+        plan_check_service_needs(w, s, raw_types, needs, "emitted fn `${name}`", mut svcs, mut out.visits)?
+        func.services = plan_order_effects(svcs, mut out.d)?
+    }
+    func.type_params = plan_type_params_with(w, s, false, mut out.d, mut out.visits)?
+    out.d.kind = blood.DefKind.Fn { func }
+    visits = out.visits
+    text_bytes = out.text_bytes
+    plan_finish_as(Option.Some { value: name.clone() }, move out)?
+}
+
+priv fn plan_emitted_nominal_info(k: u64, done_items: Vec<PlanItem>, emitted: Vec<blood.Hash>) -> (blood.Hash, str) fails { Gap } {
+    if k >= emitted.len() {
+        fail Gap { what: "emitted impl self_type references emitted item $k out of bounds (only ${emitted.len()} sibling item(s) emitted)" }
+    }
+    if !(done_items[k].kind is blood.OutKind.Struct || done_items[k].kind is blood.OutKind.Enum) {
+        fail Gap { what: "emitted impl self_type item $k is not a struct or enum" }
+    }
+    (emitted[k], done_items[k].name.clone())
+}
+
+priv fn plan_check_impl_trait(w: World, tr_hash: blood.Hash) fails { Gap } {
+    let tr_def = w.defs.values[world_def_idx(w, tr_hash)?]
+    let blood.DefKind.Trait { type_params, .. } = tr_def.kind else {
+        fail Gap { what: "emitted impl target is not a trait" }
+    }
+    if type_params.len() != 0 { fail Gap { what: "emitted impl target trait is generic" } }
+}
+
+priv fn plan_impl_head(w: World, s: Sealed, raw_types: Vec<std.meta.TyNode>, trait_def: std.meta.Def, self_type: std.meta.Ty, done_items: Vec<PlanItem>, emitted: Vec<blood.Hash>, target_name: str) -> (blood.Hash, blood.Hash, str, str) fails { Gap } {
+    let tr_hash = match plan_check_sealed(s, trait_def) {
+        SealedCheck.Ok { h } => h,
+        SealedCheck.OutOfBounds => fail Gap { what: "emitted impl trait handle ${trait_def.id} out of bounds" },
+        e => fail plan_sealed_err(trait_def, "emitted impl trait_def", e),
+    }
+    if self_type.id >= raw_types.len() {
+        fail Gap { what: "emitted impl self_type ${self_type.id} out of bounds" }
+    }
+    let (self_hash, self_name): (blood.Hash, str) = match raw_types[self_type.id] {
+        std.meta.TyNode.Emitted { item: k } => plan_emitted_nominal_info(k, done_items, emitted)?
+        std.meta.TyNode.Named { def, args } => {
+            if args.len() != 0 {
+                if s.params.len() == 0 { fail Gap { what: "emitted impl self_type does not yet support type arguments" } }
+                if args.len() != s.params.len() { fail Gap { what: "emitted impl self_type type arguments must match the target's type parameters in order" } }
+                for i: u64 in 0..args.len() {
+                    if args[i].id >= raw_types.len() { fail Gap { what: "emitted impl self_type type arguments must match the target's type parameters in order" } }
+                    let ordered = match raw_types[args[i].id] {
+                        std.meta.TyNode.Param { index } => index.to_u64() == i,
+                        _ => false,
+                    }
+                    if !ordered { fail Gap { what: "emitted impl self_type type arguments must match the target's type parameters in order" } }
+                }
+            }
+            if std.meta.emitted_def_index(def) is Option.Some { value: k } {
+                plan_emitted_nominal_info(k, done_items, emitted)?
+            } else {
+                let h = match plan_check_sealed(s, def) {
+                    SealedCheck.Ok { h } => h,
+                    e => fail plan_sealed_err(def, "emitted impl self_type", e),
+                }
+                if h != s.target { fail Gap { what: "emitted impl self_type must be the derive target or an emitted sibling" } }
+                if s.on_fn { fail Gap { what: "emitted impl self_type cannot be the derive target on a function derive" } }
+                (h, if target_name.len() > 0 { target_name.clone() } else { plan_def_short(w, s, def, h) })
+            }
+        }
+        std.meta.TyNode.SelfType => {
+            if s.on_fn { fail Gap { what: "emitted impl self_type cannot be Self on a function derive" } }
+            (s.target, if target_name.len() > 0 { target_name.clone() } else { plan_def_short(w, s, s.schema.target, s.target) })
+        }
+        _ => fail Gap { what: "emitted impl self_type must be a named target or emitted struct/enum" }
+    }
+    let tr_short = plan_def_short(w, s, trait_def, tr_hash)
+    let derived_name = "${tr_short}_for_${self_name}"
+    (tr_hash, self_hash, self_name, derived_name)
+}
+
+/// Resolve a trait or service definition's SelfRef (via `self_hash`) and Member (via `def.group`) references to external hashes for planning.
+/// Copies only the signature-import arenas (`types`, `refs`, `slots`, `group`); `exprs`, `pats`,
+/// and `kind` keep `empty_def()` defaults because callers only pass non-generic traits and
+/// services (`def_type_params` is zero), and type import reads no other kind field.
+priv fn plan_world_def_src(def: blood.Def, self_hash: blood.Hash, mut visits: u64) -> blood.Def fails { Gap } {
+    if blood.codec.def_type_params(def) != 0 { fail Gap { what: "plan world def source requires a non-generic trait" } }
+    plan_charge_visits(mut visits, def.types.len())?
+    plan_charge_ty_payloads(def.types, mut visits)?
+    plan_charge_visits(mut visits, def.refs.len())?
+    plan_charge_visits(mut visits, def.slots.len())?
+    if def.group is .Some(_) { plan_charge_visits(mut visits, 1)? }
+    let src = blood.codec.empty_def()
+    src.slots = def.slots.clone()
+    src.group = def.group
+    src.refs = def.refs.clone()
+    src.types = def.types.clone()
+    let ref_cache = PlanRefCache {}
+    for k in 0..def.refs.len() {
+        match def.refs[k] {
+            .SelfRef | .Member { .. } => {
+                let mh = world_ref(def, self_hash, std.meta.Def { id: k })?
+                let mr = plan_ref_cached(mut src, mh, mut ref_cache)?
+                src.refs[k] = src.refs[mr.id]
+            }
+            .External { .. } | .Open => ()
+        }
+    }
+    src
+}
+
+priv fn plan_index_generic_ops(ops: Vec<blood.DefOpSig>, mut visits: u64) -> Set<str> fails { Gap } {
+    plan_charge_visits(mut visits, ops.len())?
+    let generic = Set.new<str>()
+    for op in ops {
+        if op.generics.len() != 0 { let _ = generic.insert(op.name.clone()) }
+    }
+    generic
+}
+
+priv fn plan_generic_trait_ops(w: World, tr_hash: blood.Hash, mut visits: u64) -> Set<str> fails { Gap } {
+    let .Some(di) = w.defs.index_of_opt(tr_hash) else { return Set.new<str>() }
+    let .Trait { ops, .. } = w.defs.values[di].kind else { return Set.new<str>() }
+    plan_index_generic_ops(ops, mut visits)?
+}
+
+priv fn plan_lookup_trait_sig(gen_ops: Set<str>, sig_index: Map<str, u64>, name: str) -> u64 fails { Gap } {
+    if gen_ops.contains_str(name) {
+        fail Gap { what: "emitted impl does not yet support generic trait operation `${name}`" }
+    }
+    sig_index.lookup(name) ?? fail Gap { what: "undeclared trait operation ${name}" }
+}
+
+priv fn plan_index_world_ops(ops: Vec<blood.DefOpSig>, mut visits: u64) -> Map<str, u64> fails { Gap } {
+    plan_charge_visits(mut visits, ops.len())?
+    let index = Map.with_capacity<str, u64>(ops.len())
+    for i in 0..ops.len() { let _ = index.ensure_str(ops[i].name, i) }
+    index
+}
+
+priv fn plan_index_fn_sigs(fns: Vec<std.meta.FnSig>, mut visits: u64) -> Map<str, u64> fails { Gap } {
+    plan_charge_visits(mut visits, fns.len())?
+    let index = Map.with_capacity<str, u64>(fns.len())
+    for i in 0..fns.len() { let _ = index.ensure_str(fns[i].name, i) }
+    index
+}
+
+priv fn plan_index_service_ops(ops: Vec<std.meta.OpSig>, mut visits: u64) -> Map<str, u64> fails { Gap } {
+    plan_charge_visits(mut visits, ops.len())?
+    let index = Map.with_capacity<str, u64>(ops.len())
+    for i in 0..ops.len() { let _ = index.ensure_str(ops[i].sig.name, i) }
+    index
+}
+
+priv fn plan_world_op_names(op_idx: u64, param_count: u64, param_lists: Vec<Vec<str>>, mut used: bool) -> Vec<str> {
+    if param_count > 0 && op_idx < param_lists.len() && param_lists[op_idx].len() == param_count {
+        used = true
+        param_lists[op_idx].clone()
+    } else {
+        ["p$k" for k: u64 in 0..param_count]
+    }
+}
+
+priv fn plan_impl_op_from_world(w: World, s: Sealed, b: std.meta.Builder, tr_def: blood.Def, tr_hash: blood.Hash, tr_src: blood.Def, op: blood.DefOpSig, move names: Vec<str>, item: std.meta.ImplFn, emitted_refs: Vec<u64>, raw_len: u64, mut out: PlanWritten) -> blood.DefFn fails { Gap } {
+    plan_world_op_in(w, s, b, tr_def, tr_hash, tr_src, op, [], move names, item, emitted_refs, raw_len, s.params.len(), "emitted impl does not yet support generic trait", mut out)?
+}
+
+priv fn plan_world_op_in(w: World, s: Sealed, b: std.meta.Builder, owner_def: blood.Def, owner_hash: blood.Hash, owner_src: blood.Def, op: blood.DefOpSig, captured: Vec<str>, move names: Vec<str>, item: std.meta.ImplFn, emitted_refs: Vec<u64>, raw_len: u64, type_params: u64, generic_msg: str, mut out: PlanWritten) -> blood.DefFn fails { Gap } {
+    if op.generics.len() != 0 { fail Gap { what: "${generic_msg} operation `${op.name}`" } }
+    let params: Vec<blood.Param> = []
+    let memo = plan_ty_memo_new()
+    for p in op.params {
+        plan_charge_visits(mut out.visits, 1u64)?
+        let src_ty = plan_binder_ty(p.binder)
+        let ty = plan_import_type_reader(owner_src, raw_len, src_ty, type_params, mut out.d, mut out.visits, mut memo, mut out.ty_reader)?
+        let binder = match p.binder { std.meta.Binder.View { .. } => std.meta.Binder.View { ty }, std.meta.Binder.Mut { .. } => std.meta.Binder.Mut { ty }, std.meta.Binder.Move { .. } => std.meta.Binder.Move { ty } }
+        params.push(blood.Param { binder, attrs: [] })
+    }
+    let ret = plan_import_type_reader(owner_src, raw_len, op.ret, type_params, mut out.d, mut out.visits, mut memo, mut out.ty_reader)?
+    let err_set: Set<blood.Hash> = Set.new()
+    for e in op.errors {
+        plan_charge_visits(mut out.visits, 1u64)?
+        let _ = err_set.insert(world_ref(owner_def, owner_hash, e)?)
+    }
+    let errors = plan_order_effects(err_set, mut out.d)?
+    let body = plan_body_with_captured_budgeted(w, s, b, captured, names, item.body, emitted_refs, mut out.d, mut out.show, mut out.ends, mut out.visits, mut out.text_bytes, VM_MAX_BYTES)?
+    out.params.push(move names)
+    blood.DefFn { type_params: [], budget: Option.None, todo: Option.None, params, ret, from_clause: std.meta.FromClause { rows: [] }, errors, services: [], pre: [], post: [], body, overflow: item.overflow, always_inline: item.always_inline }
+}
+
+priv fn plan_sort_impl_fns(fns: Vec<std.meta.ImplFn>, mut visits: u64) -> Vec<std.meta.ImplFn> fails { Gap } {
+    plan_charge_visits(mut visits, fns.len())?
+    let ordered = blood.permute<std.meta.ImplFn>(fns, blood.sort_order<str>([f.name.clone() for f in fns]))
+    for k: u64 in 1..ordered.len() {
+        if ordered[k].name == ordered[k - 1].name { fail Gap { what: "duplicate emitted impl method `${ordered[k].name}`" } }
+    }
+    ordered
+}
+
+priv fn plan_impl_item(w: World, s: Sealed, b: std.meta.Builder, src: blood.Def, emitted_refs: Vec<u64>, move d: blood.Def, trait_def: std.meta.Def, tr_hash: blood.Hash, self_type: std.meta.Ty, self_hash: blood.Hash, fns: Vec<std.meta.ImplFn>, label: str, mut meta_reads: Vec<blood.Hash>, mut visits: u64, mut text_bytes: u64) -> PlanDone fails { Gap } {
+    let meta_mark = meta_reads.len()
+    let done = try {
+        plan_impl_item_inner(w, s, b, src, emitted_refs, move d, trait_def, tr_hash, self_type, self_hash, fns, label, mut meta_reads, mut visits, mut text_bytes)?
+    } catch {
+        Gap { what } => {
+            meta_reads.truncate(meta_mark)
+            fail Gap { what }
+        }
+    }
+    done
+}
+
+priv fn plan_impl_item_inner(w: World, s: Sealed, b: std.meta.Builder, src: blood.Def, emitted_refs: Vec<u64>, move d: blood.Def, trait_def: std.meta.Def, tr_hash: blood.Hash, self_type: std.meta.Ty, self_hash: blood.Hash, fns: Vec<std.meta.ImplFn>, label: str, mut meta_reads: Vec<blood.Hash>, mut visits: u64, mut text_bytes: u64) -> PlanDone fails { Gap } {
+    let out = plan_written(move d)
+    out.visits = visits
+    out.text_bytes = text_bytes
+    let tp = s.params.len()
+    let ordered = plan_sort_impl_fns(fns, mut out.visits)?
+    if ordered.len() > 0 {
+        plan_charge_visits(mut out.visits, tp)?
+        let self_args_b = plan_self_args(s, b.types.len())
+        plan_rewrite_impl_self(b.types, [], self_hash, self_args_b, mut out.d, mut out.visits)?
+    }
+    let self_memo = plan_ty_memo_new()
+    let imported_self = plan_import_type_reader(src, b.types.len(), self_type, tp, mut out.d, mut out.visits, mut self_memo, mut out.ty_reader)?
+    let ops: Vec<blood.DefOp> = []
+    if trait_def.id < s.schema.defs.len() && s.schema.defs[trait_def.id].shape is std.meta.DefShape.Trait { fns: trait_fns } {
+        plan_check_impl_trait(w, tr_hash)?
+        if ordered.len() > 0 {
+            let sigs = plan_source_budgeted(s, s.schema.types, mut out.visits)?
+            plan_charge_visits(mut out.visits, tp)?
+            let sig_self_args = plan_self_args(s, s.schema.types.len())
+            plan_rewrite_impl_self(s.schema.types, [], self_hash, sig_self_args, mut sigs, mut out.visits)?
+            let generic_ops = plan_generic_trait_ops(w, tr_hash, mut out.visits)?
+            let sig_index = plan_index_fn_sigs(trait_fns, mut out.visits)?
+            for item in ordered {
+                let si = plan_lookup_trait_sig(generic_ops, sig_index, item.name)?
+                ops.push(blood.DefOp { name: item.name.clone(), func: plan_function_in(w, s, b, sigs, trait_fns[si], item, .Reflected, s.schema.types.len(), tp, emitted_refs, mut out)? })
+            }
+        }
+    } else {
+        let tr_def = w.defs.values[world_def_idx(w, tr_hash)?]
+        let blood.DefKind.Trait { type_params, ops: tr_ops, .. } = tr_def.kind else {
+            fail Gap { what: "emitted impl target is not a trait" }
+        }
+        if type_params.len() != 0 { fail Gap { what: "emitted impl target trait is generic" } }
+        if ordered.len() > 0 {
+            if tp != 0 { plan_charge_visits(mut out.visits, tp)? }
+            let tr_src = plan_world_def_src(tr_def, self_hash, mut out.visits)?
+            let param_lists: Vec<Vec<str>> = if w.blobs.contains(tr_hash) { schema_named(w, tr_hash)?.params } else { [] }
+            if tp != 0 {
+                plan_check_ty_arena_bounds(tr_def.types)?
+                let tr_base = tr_src.types.len()
+                for i in 0..tp { tr_src.types.push(.Param { index: i.to_u32() }) }
+                let tr_self_args = plan_self_args(s, tr_base)
+                plan_rewrite_impl_self(tr_def.types, tr_def.refs, self_hash, tr_self_args, mut tr_src, mut out.visits)?
+                tr_src.kind = .Impl { type_params: [blood.TypeParam { bounds: [] } for _p in s.params], target: std.meta.Def { id: 0 }, args: [], self_type: std.meta.Ty { id: 0 }, ops: [], derive_site: .None }
+            }
+            let op_index = plan_index_world_ops(tr_ops, mut out.visits)?
+            let used_param_names = false
+            for item in ordered {
+                let op_idx = op_index.lookup(item.name) ?? fail Gap { what: "undeclared trait operation ${item.name}" }
+                let op = tr_ops[op_idx]
+                let names = plan_world_op_names(op_idx, op.params.len(), param_lists, mut used_param_names)
+                ops.push(blood.DefOp { name: item.name.clone(), func: plan_impl_op_from_world(w, s, b, tr_def, tr_hash, tr_src, op, move names, item, emitted_refs, tr_def.types.len(), mut out)? })
+            }
+            if used_param_names && !meta_reads.contains(tr_hash) { meta_reads.push(tr_hash) }
+        }
+    }
+    let type_params = plan_type_params_with(w, s, tr_hash == s.trait_ && self_hash == s.target, mut out.d, mut out.visits)?
+    out.d.kind = blood.DefKind.Impl { type_params, target: trait_def, args: [], self_type: imported_self, ops, derive_site: Option.None }
+    visits = out.visits
+    text_bytes = out.text_bytes
+    plan_finish_as(Option.Some { value: label.clone() }, move out)?
+}
+
+/// Lower `std.meta.Item.Layer` into a canonical `DefKind.Layer`.
+/// Matching `plan_impl_item`, omitted service operations are left to downstream `check` so
+/// defaulted service ops inherit via `LayerRoute.Inherited` and missing required ops are rejected
+/// with `LayerServiceMismatch`.
+priv fn plan_layer_item(
+    w: World,
+    s: Sealed,
+    b: std.meta.Builder,
+    raw_types: Vec<std.meta.TyNode>,
+    src: blood.Def,
+    emitted_refs: Vec<u64>,
+    move d: blood.Def,
+    name: str,
+    params: Vec<std.meta.ParamSig>,
+    needs: Vec<std.meta.Ty>,
+    ops_in: Vec<std.meta.ImplFn>,
+    target: Option<std.meta.Def>,
+    mut meta_reads: Vec<blood.Hash>,
+    mut visits: u64,
+    mut text_bytes: u64,
+) -> PlanDone fails { Gap } {
+    let meta_mark = meta_reads.len()
+    let done = try {
+        plan_layer_item_inner(w, s, b, raw_types, src, emitted_refs, move d, name, params, needs, ops_in, target, mut meta_reads, mut visits, mut text_bytes)?
+    } catch {
+        Gap { what } => {
+            meta_reads.truncate(meta_mark)
+            fail Gap { what }
+        }
+    }
+    done
+}
+
+priv fn plan_layer_item_inner(
+    w: World,
+    s: Sealed,
+    b: std.meta.Builder,
+    raw_types: Vec<std.meta.TyNode>,
+    src: blood.Def,
+    emitted_refs: Vec<u64>,
+    move d: blood.Def,
+    name: str,
+    params: Vec<std.meta.ParamSig>,
+    needs: Vec<std.meta.Ty>,
+    ops_in: Vec<std.meta.ImplFn>,
+    target: Option<std.meta.Def>,
+    mut meta_reads: Vec<blood.Hash>,
+    mut visits: u64,
+    mut text_bytes: u64,
+) -> PlanDone fails { Gap } {
+    if s.params.len() != 0 { fail Gap { what: "emitted layer `${name}` is not supported on generic targets" } }
+    let svc_handle = target ?? s.schema.target
+    let svc_hash = match plan_check_sealed(s, svc_handle) {
+        SealedCheck.Ok { h } => h,
+        e => fail plan_sealed_err(svc_handle, "emitted layer `${name}` target", e),
+    }
+    let svc_def = w.defs.values[world_def_idx(w, svc_hash)?]
+    let blood.DefKind.Service { ops: svc_ops, .. } = svc_def.kind else {
+        fail Gap { what: "emitted layer `${name}` target is not a service" }
+    }
+    let out = plan_written(move d)
+    out.visits = visits
+    out.text_bytes = text_bytes
+    let svc_ref = plan_ref(mut out.d, svc_hash)?
+    let layer_params: Vec<blood.Param> = []
+    let layer_param_names: Vec<str> = []
+    let seen_layer_params: Set<str> = Set.new<str>()
+    let layer_param_memo = plan_ty_memo_new()
+    for p in params {
+        plan_charge_visits(mut out.visits, 1u64)?
+        if !blood.codec.nominal_ident_ok(p.name) {
+            fail Gap { what: "invalid emitted layer `${name}` parameter name `${p.name}`" }
+        }
+        if !seen_layer_params.insert(p.name.clone()) {
+            fail Gap { what: "duplicate emitted layer `${name}` parameter `${p.name}`" }
+        }
+        layer_params.push(plan_param(src, raw_types.len(), p, .Generated, 0, mut out, mut layer_param_memo)?)
+        layer_param_names.push(p.name.clone())
+    }
+    let param_slot = out.params.len()
+    out.params.push([])
+    let need_set: Set<blood.Hash> = Set.new()
+    plan_check_service_needs(w, s, raw_types, needs, "emitted layer `${name}`", mut need_set, mut out.visits)?
+    let lowered_needs = plan_order_effects(need_set, mut out.d)?
+    let ordered = plan_sort_impl_fns(ops_in, mut out.visits)?
+    let ops: Vec<blood.DefOp> = []
+    if ordered.len() > 0 {
+        if svc_handle.id < s.schema.defs.len() && s.schema.defs[svc_handle.id].shape is .Service { ops: schema_ops, .. } {
+            let sigs = plan_source_budgeted(s, s.schema.types, mut out.visits)?
+            let generic_ops = plan_index_generic_ops(svc_ops, mut out.visits)?
+            let op_index = plan_index_service_ops(schema_ops, mut out.visits)?
+            for item in ordered {
+                if generic_ops.contains_str(item.name) {
+                    fail Gap { what: "emitted layer does not yet support generic service operation `${item.name}`" }
+                }
+                let si = op_index.lookup(item.name) ?? fail Gap { what: "undeclared service operation ${item.name}" }
+                ops.push(blood.DefOp {
+                    name: item.name.clone(),
+                    func: plan_function_captured(w, s, b, sigs, schema_ops[si].sig, item, .Reflected, s.schema.types.len(), 0, emitted_refs, layer_param_names, mut out)?,
+                })
+            }
+        } else {
+            let svc_src = plan_world_def_src(svc_def, svc_hash, mut out.visits)?
+            let param_lists: Vec<Vec<str>> = if w.blobs.contains(svc_hash) { schema_named(w, svc_hash)?.params } else { [] }
+            let op_index = plan_index_world_ops(svc_ops, mut out.visits)?
+            let used_param_names = false
+            for item in ordered {
+                let op_idx = op_index.lookup(item.name) ?? fail Gap { what: "undeclared service operation ${item.name}" }
+                let op = svc_ops[op_idx]
+                let names = plan_world_op_names(op_idx, op.params.len(), param_lists, mut used_param_names)
+                ops.push(blood.DefOp {
+                    name: item.name.clone(),
+                    func: plan_world_op_in(w, s, b, svc_def, svc_hash, svc_src, op, layer_param_names, move names, item, emitted_refs, svc_def.types.len(), 0, "emitted layer does not yet support generic service", mut out)?,
+                })
+            }
+            if used_param_names && !meta_reads.contains(svc_hash) { meta_reads.push(svc_hash) }
+        }
+    }
+    out.params[param_slot] = move layer_param_names
+    out.d.kind = blood.DefKind.Layer {
+        targets: [svc_ref],
+        self_type: Option.None,
+        params: layer_params,
+        steps: [],
+        services: lowered_needs,
+        ops,
+        fails: [],
+        rest: blood.LayerRest.Closed,
+    }
+    visits = out.visits
+    text_bytes = out.text_bytes
+    plan_finish_as(Option.Some { value: name.clone() }, move out)?
+}
+
+priv fn plan_finish_as(label: Option<str>, move out: PlanWritten) -> PlanDone fails { Gap } {
+    std.mem.swap<blood.DefKind>(mut out.show.kind, mut out.d.kind)
+    std.mem.swap<Vec<blood.DefRef>>(mut out.show.refs, mut out.d.refs)
+    std.mem.swap<Vec<blood.Slot>>(mut out.show.slots, mut out.d.slots)
+    std.mem.swap<Vec<std.meta.TyNode>>(mut out.show.types, mut out.d.types)
+    let (names, show) = names_encode_keep(move out.show, label, move out.params)?
+    out.d.kind = move show.kind
+    out.d.refs = move show.refs
+    out.d.slots = move show.slots
+    out.d.types = move show.types
+    let bytes = encoded(out.d)?
+    let def = try { blood.codec.decode(bytes.view_of())? } catch {
+        blood.codec.Unsupported { what } => fail Gap { what: "plan canonicalization: $what" }
+        Malformed { at } => fail Gap { what: "plan canonicalization at $at" }
+    }
+    def.init_orders = names_read_orders(def, names.view_of())?
+    PlanDone { written: Written { def, names }, bytes }
+}
+
+priv fn plan_emit_done(w: World, s: Sealed, b: std.meta.Builder, fns: Vec<std.meta.ImplFn>) -> PlanDone fails { Gap } {
+    let visits: u64 = 0u64
+    let d = plan_draft_budgeted(s, b.types, [], mut visits)?
+    let self_type = std.meta.Ty { id: d.types.len() }
+    plan_charge_visits(mut visits, s.params.len())?
+    d.types.push(std.meta.TyNode.Named { def: s.schema.target, args: plan_self_args(s, b.types.len()) })
+    let out = plan_written(move d)
+    out.visits = visits
+    let ordered = plan_sort_impl_fns(fns, mut out.visits)?
+    let ops: Vec<blood.DefOp> = []
+    if ordered.len() > 0 {
+        if s.schema.trait_def.id >= s.schema.defs.len() { fail Gap { what: "trait missing from schema" } }
+        let std.meta.DefShape.Trait { fns: trait_fns } = s.schema.defs[s.schema.trait_def.id].shape else { fail Gap { what: "sealed trait has no signature" } }
+        let sigs = plan_source_budgeted(s, s.schema.types, mut out.visits)?
+        let generic_ops = plan_generic_trait_ops(w, s.trait_, mut out.visits)?
+        let sig_index = plan_index_fn_sigs(trait_fns, mut out.visits)?
+        for item in ordered {
+            let si = plan_lookup_trait_sig(generic_ops, sig_index, item.name)?
+            ops.push(blood.DefOp { name: item.name.clone(), func: plan_function(w, s, b, sigs, trait_fns[si], item, .Reflected, s.schema.types.len(), mut out)? })
+        }
+    }
+    let type_params = plan_type_params(w, s, mut out.d, mut out.visits)?
+    out.d.kind = blood.DefKind.Impl { type_params, target: s.schema.trait_def, args: [], self_type, ops, derive_site: Option.None }
+    plan_finish_as(s.label, move out)?
+}
+
+priv fn plan_define_done(w: World, s: Sealed, b: std.meta.Builder, sig: std.meta.FnSig, item: std.meta.ImplFn) -> PlanDone fails { Gap } {
+    if s.params.len() != 0 { fail Gap { what: "generic Define is not supported" } }
+    let visits: u64 = 0u64
+    let draft = plan_draft_with_rows_budgeted(s, b.types, [], [], mut visits)?
+    plan_charge_visits(mut visits, draft.src_cost)?
+    let out = plan_written(draft.def.clone())
+    out.visits = visits
+    let func = plan_function(w, s, b, draft.def, sig, item, ParamSource.Generated, b.types.len(), mut out)?
+    plan_effects_budgeted(w, out.ends, mut out.d, mut func, mut out.visits)?
+    out.d.kind = blood.DefKind.Fn { func }
+    plan_finish_as(s.label, move out)?
+}
+
+priv fn plan_param(src: blood.Def, raw_len: u64, p: std.meta.ParamSig, source: ParamSource, type_params: u64, mut out: PlanWritten, mut memo: PlanTyMemo) -> blood.Param fails { Gap } {
+    if source is ParamSource.Generated && p.attrs.len() != 0 { fail Gap { what: "attribute on generated parameter ${p.name}: it belongs on the declaration the schema reflects, not the plan" } }
+    let ty = plan_import_type_reader(src, raw_len, p.ty, type_params, mut out.d, mut out.visits, mut memo, mut out.ty_reader)?
+    let binder = match p.convention { std.meta.Convention.Read => std.meta.Binder.View { ty }, std.meta.Convention.Inout => std.meta.Binder.Mut { ty }, std.meta.Convention.Move => std.meta.Binder.Move { ty } }
+    blood.Param { binder, attrs: [] }
+}
+
+priv fn plan_function(w: World, s: Sealed, b: std.meta.Builder, src: blood.Def, sig: std.meta.FnSig, item: std.meta.ImplFn, source: ParamSource, raw_len: u64, mut out: PlanWritten) -> blood.DefFn fails { Gap } {
+    plan_function_in(w, s, b, src, sig, item, source, raw_len, s.params.len(), [], mut out)?
+}
+
+priv fn plan_function_in(w: World, s: Sealed, b: std.meta.Builder, src: blood.Def, sig: std.meta.FnSig, item: std.meta.ImplFn, source: ParamSource, raw_len: u64, type_params: u64, emitted_refs: Vec<u64>, mut out: PlanWritten) -> blood.DefFn fails { Gap } {
+    plan_function_captured(w, s, b, src, sig, item, source, raw_len, type_params, emitted_refs, [], mut out)?
+}
+
+priv fn plan_function_captured(w: World, s: Sealed, b: std.meta.Builder, src: blood.Def, sig: std.meta.FnSig, item: std.meta.ImplFn, source: ParamSource, raw_len: u64, type_params: u64, emitted_refs: Vec<u64>, captured: Vec<str>, mut out: PlanWritten) -> blood.DefFn fails { Gap } {
+    if source is ParamSource.Generated {
+        let seen_params: Set<str> = Set.new<str>()
+        for p in sig.params {
+            plan_charge_visits(mut out.visits, 1u64)?
+            if !blood.codec.nominal_ident_ok(p.name) { fail Gap { what: "invalid generated parameter name `${p.name}`" } }
+            if !seen_params.insert(p.name.clone()) { fail Gap { what: "duplicate generated parameter name `${p.name}`" } }
+        }
+    }
+    let params: Vec<blood.Param> = []
+    let param_memo = plan_ty_memo_new()
+    for p in sig.params {
+        plan_charge_visits(mut out.visits, 1u64)?
+        params.push(plan_param(src, raw_len, p, source, type_params, mut out, mut param_memo)?)
+    }
+    let names: Vec<str> = [p.name.clone() for p in sig.params]
+    let ret = plan_import_type_reader(src, raw_len, sig.return_type, type_params, mut out.d, mut out.visits, mut param_memo, mut out.ty_reader)?
+    plan_charge_visits(mut out.visits, sig.fails.len())?
+    let errors: Vec<std.meta.Def> = if sig.fails.len() == 0 {
+        []
+    } else {
+        let err_set: Set<blood.Hash> = Set.new()
+        for r in sig.fails {
+            let eh = match plan_check_sealed(s, r) {
+                SealedCheck.Ok { h } => h,
+                _ => fail Gap { what: "invalid effect handle ${r.id}" },
+            }
+            let _ = err_set.insert(eh)
+        }
+        plan_order_effects(err_set, mut out.d)?
+    }
+    // A captured layer parameter may share a name with an operation parameter: the formal shadows it (pinned by plan_tests captured scoping).
+    let body = plan_body_with_captured_budgeted(w, s, b, captured, names, item.body, emitted_refs, mut out.d, mut out.show, mut out.ends, mut out.visits, mut out.text_bytes, VM_MAX_BYTES)?
+    out.params.push(names)
+    blood.DefFn { type_params: [], budget: Option.None, todo: Option.None, params, ret, from_clause: std.meta.FromClause { rows: [] }, errors, services: [], pre: [], post: [], body, overflow: item.overflow, always_inline: item.always_inline }
+}
+
+/// Lower `std.meta.Item.Const` into a canonical `DefKind.Const`. The plan's type and value
+/// are imported like a struct field's, then the constant is checked and baked through the same
+/// pipeline as a written constant, so `const` initializers and runtime code can both use it.
+priv fn plan_const_item(
+    w: World,
+    s: Sealed,
+    b: std.meta.Builder,
+    src: blood.Def,
+    emitted_refs: Vec<u64>,
+    move d: blood.Def,
+    index: u64,
+    name: str,
+    ty: std.meta.Ty,
+    value: std.meta.Expr,
+    mut visits: u64,
+    mut text_bytes: u64,
+) -> PlanDone fails { Gap } {
+    if s.params.len() != 0 { fail Gap { what: "emitted const `${name}` is not supported on generic targets" } }
+    let out = plan_written(move d)
+    out.visits = visits
+    out.text_bytes = text_bytes
+    let memo = plan_ty_memo_new()
+    let imported = plan_import_type_reader(src, b.types.len(), ty, 0, mut out.d, mut out.visits, mut memo, mut out.ty_reader)?
+    let body = plan_body_with_captured_budgeted(w, s, b, [], [], value, emitted_refs, mut out.d, mut out.show, mut out.ends, mut out.visits, mut out.text_bytes, VM_MAX_BYTES)?
+    out.d.kind = blood.DefKind.Const {
+        origin: plan_item_origin(s.target, s.trait_, index),
+        ty: imported,
+        value: body,
+        budget: Option.None,
+        export_name: Option.None,
+    }
+    visits = out.visits
+    text_bytes = out.text_bytes
+    plan_finish_as(Option.Some { value: name.clone() }, move out)?
+}

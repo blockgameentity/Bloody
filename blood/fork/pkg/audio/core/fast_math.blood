@@ -1,0 +1,274 @@
+/// Fast zero-allocation DSP math: 4-point Hermite interpolation,
+/// 4-wide `simd<f32, 4>` minimax `fast_sin01_x4`, rational `tanh7` soft-clipper,
+/// fast IEEE-754 `fast_exp2`, denormal guards, and order-independent `splitmix64` per-voice RNG.
+namespace audio
+
+pub const DENORM_BIAS: f32 = 1.0e-18
+pub const PI_F32: f32 = 3.14159265
+pub const TAU_F32: f32 = 6.28318531
+pub const SQRT2_F32: f32 = 1.41421356
+
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if !(x > lo) { lo } else if x > hi { hi } else { x }
+}
+
+/// Clamps `x` to `[lo, hi]`, substituting `clamp_f32(fallback, lo, hi)` when `x` is non-finite.
+@inline
+priv fn finite_clamp_f32(x: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { clamp_f32(x, lo, hi) } else { clamp_f32(fallback, lo, hi) }
+}
+
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if !(x > lo) { lo } else if x > hi { hi } else { x }
+}
+
+/// Flushes IEEE-754 subnormals (`|x| < 1e-18`) cleanly to zero.
+pub fn denorm_guard(x: f32) -> f32 {
+    if x.abs() < DENORM_BIAS { 0.0 } else { x }
+}
+
+/// Small additive DC bias (`+1.0e-18`) injected once per 64-frame quantum into recursive SIMD lanes.
+pub fn denorm_bias4() -> simd<f32, 4> {
+    std.simd.f32x4.splat(DENORM_BIAS)
+}
+
+/// Wraps an unconstrained `f32` phase into `[0.0, 1.0)`. NaN and `±inf` wrap to `0.0`, so one
+/// poisoned sample can never latch into an oscillator, IIR or FDN phase forever.
+@inline
+pub fn wrap01(u: f32) -> f32 {
+    if u >= -1.0 && u < 2.0 {
+        let f0 = u + 0.0
+        let f1 = if f0 >= 1.0 { f0 - 1.0 } else { f0 }
+        let f2 = if f1 < 0.0 { f1 + 1.0 } else { f1 }
+        return if f2 >= 1.0 { 0.0 } else { f2 }
+    }
+    if !std.f32.is_finite(u) { return 0.0 }
+    let fl = if u > -8388608.0 && u < 8388608.0 {
+        let ti = u.to_i32().to_f32()
+        if u < ti { ti - 1.0 } else { ti }
+    } else {
+        std.f32.floor(u)
+    }
+    let f = u - fl
+    if f < 0.0 { f + 1.0 } else if f >= 1.0 { 0.0 } else { f }
+}
+
+/// Wraps a `simd<f32, 4>` phase vector in `[-1.0, 2.0)` into `[0.0, 1.0)` with zero `libm` calls.
+/// Lanes holding NaN or `±inf` (every comparison false) wrap to `0.0`, as in [[wrap01]].
+@inline
+pub fn wrap01_x4(u: simd<f32, 4>) -> simd<f32, 4> {
+    let one = std.simd.f32x4.splat(1.0)
+    let zero = std.simd.f32x4.splat(0.0)
+    let u1 = std.simd.f32x4.select(u >= one, u - one, u)
+    let u2 = std.simd.f32x4.select(u1 >= one, u1 - one, u1)
+    let u3 = std.simd.f32x4.select(u2 < zero, u2 + one, u2)
+    std.simd.f32x4.select(u3 >= zero, std.simd.f32x4.select(u3 < one, u3, zero), zero)
+}
+
+/// Catmull-Rom interpolation between y0 and y1 at fraction t in [0, 1].
+@inline
+pub fn hermite4(ym1: f32, y0: f32, y1: f32, y2: f32, t: f32) -> f32 {
+    let c1 = 0.5 * (y1 - ym1)
+    let c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2
+    let c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1)
+    ((c3 * t + c2) * t + c1) * t + y0
+}
+
+/// Fractional read on a power-of-two delay line. The caller keeps the four taps within
+/// the delay range [2, cap - 2]. Moving taps use Hermite to avoid modulated HF loss.
+@inline
+pub fn hermite_tap(ring: [f32], base: u64, cap: u64, head: u64, delay_f: f32) -> f32 {
+    let whole = delay_f.to_u64()
+    let pos = head + cap - whole
+    let mask = cap - 1
+    hermite4(
+        ring[base + ((pos + 1) & mask)],
+        ring[base + (pos & mask)],
+        ring[base + ((pos - 1) & mask)],
+        ring[base + ((pos - 2) & mask)],
+        delay_f - whole.to_f32(),
+    )
+}
+
+/// Branchless scalar 9th-order minimax `sin(2 * pi * phase01)` (`< 3e-7` error, zero memory loads).
+/// Non-finite inputs wrap to phase `0.0` via [[wrap01]] and return `0.0`.
+@inline
+pub fn fast_sin01(phase01: f32) -> f32 {
+    let t = wrap01(phase01)
+    let v = if t >= 0.25 { t - 0.25 } else { t + 0.75 }
+    let d = (v - 0.5).abs()
+    let y = 4.0 * d - 1.0
+    let y2 = y * y
+    let p = (((0.0001515 * y2 - 0.0046738) * y2 + 0.0796897) * y2 - 0.6459637) * y2 + 1.5707963
+    y * p
+}
+
+/// 4-wide SIMD `sin(2 * pi * phase01)` using NEON/AVX FMA (`< 3e-7` error across all 4 lanes).
+/// Finite lanes should lie in `[-1.0, 2.0)` (as in [[wrap01_x4]]); non-finite lanes wrap to `0.0`
+/// and return `0.0`.
+@inline
+pub fn fast_sin01_x4(phase01: simd<f32, 4>) -> simd<f32, 4> {
+    let t = wrap01_x4(phase01)
+    let qtr = std.simd.f32x4.splat(0.25)
+    let v = std.simd.f32x4.select(t >= qtr, t - qtr, t + std.simd.f32x4.splat(0.75))
+    let half = std.simd.f32x4.splat(0.5)
+    let diff = v - half
+    let d = std.simd.f32x4.max(diff, std.simd.f32x4.splat(0.0) - diff)
+    let y = std.simd.f32x4.fma(d, std.simd.f32x4.splat(4.0), std.simd.f32x4.splat(-1.0))
+    let y2 = y * y
+    let c9 = std.simd.f32x4.splat(0.0001515)
+    let c7 = std.simd.f32x4.splat(-0.0046738)
+    let c5 = std.simd.f32x4.splat(0.0796897)
+    let c3 = std.simd.f32x4.splat(-0.6459637)
+    let c1 = std.simd.f32x4.splat(1.5707963)
+    let p1 = std.simd.f32x4.fma(c9, y2, c7)
+    let p2 = std.simd.f32x4.fma(p1, y2, c5)
+    let p3 = std.simd.f32x4.fma(p2, y2, c3)
+    let p4 = std.simd.f32x4.fma(p3, y2, c1)
+    y * p4
+}
+
+/// Input magnitude clamp for [[tanh7]], [[tanh7_x4]], and the secant predictors.
+priv const TANH7_CLAMP: f32 = 4.97
+
+/// `tanh7(TANH7_CLAMP)` in `f32` (exact scalar `0x3f7ffff6`): saturation plateau for the
+/// scalar and 4-wide secant predictors.
+priv const TANH7_SAT: f32 = 0.9999994
+
+/// Pade numerator and denominator of [[tanh7]] in `x2 = x * x`.
+@inline
+priv fn tanh7_pq(x2: f32) -> (f32, f32) {
+    let p = 135135.0 + x2 * (17325.0 + x2 * (378.0 + x2))
+    let q = 135135.0 + x2 * (62370.0 + x2 * (3150.0 + x2 * 28.0))
+    (p, q)
+}
+
+/// 4-wide [[tanh7_pq]] for [[tanh7_x4]].
+@inline
+priv fn tanh7_pq_x4(x2: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
+    let n1 = x2 + std.simd.f32x4.splat(378.0)
+    let n2 = std.simd.f32x4.fma(x2, n1, std.simd.f32x4.splat(17325.0))
+    let p = std.simd.f32x4.fma(x2, n2, std.simd.f32x4.splat(135135.0))
+    let d1 = std.simd.f32x4.fma(x2, std.simd.f32x4.splat(28.0), std.simd.f32x4.splat(3150.0))
+    let d2 = std.simd.f32x4.fma(x2, d1, std.simd.f32x4.splat(62370.0))
+    let q = std.simd.f32x4.fma(x2, d2, std.simd.f32x4.splat(135135.0))
+    (p, q)
+}
+
+/// Rational tanh approximation (maximum absolute error about 1e-4). The input clamps
+/// at ±4.97; the output plateaus near ±1 rather than snapping to it.
+pub fn tanh7(x: f32) -> f32 {
+    let xc = clamp_f32(x, -TANH7_CLAMP, TANH7_CLAMP)
+    let (p, q) = tanh7_pq(xc * xc)
+    xc * p / q
+}
+
+/// 4-wide SIMD rational `tanh(x)` soft-clipper.
+pub fn tanh7_x4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let lo = std.simd.f32x4.splat(-TANH7_CLAMP)
+    let hi = std.simd.f32x4.splat(TANH7_CLAMP)
+    let xc = std.simd.f32x4.min(std.simd.f32x4.max(x, lo), hi)
+    let (p, q) = tanh7_pq_x4(xc * xc)
+    (xc * p) / q
+}
+
+/// Fast IEEE-754 `2^x` (`x` clamped to `[-60.0, 60.0]`, `< 4e-6` relative error on that interval, zero `libm`).
+/// Rounds to the nearest integer exponent so the polynomial only spans `f in [-0.5, 0.5]`: near
+/// `x = 0` (every per-sample decay coefficient `exp(-1 / N)`) the result is exact to f32 precision.
+/// (The earlier `floor` + 4th-order form returned `0.99925 * exp(x)` for tiny negative `x`, which
+/// capped every envelope's T60 near 0.19 s whatever its design value.)
+pub fn fast_exp2(x: f32) -> f32 {
+    let xc = clamp_f32(x, -60.0, 60.0)
+    let fl = std.f32.floor(xc + 0.5)
+    let f = xc - fl
+    let exp_bits = ((fl.to_i32() + 127i32).to_u32()) << 23u32
+    let pow2_int = std.f32.from_bits(exp_bits)
+    let poly = 1.0 + f * (0.69314718 + f * (0.24022651 + f * (0.05550411 + f * (0.00961813 + f * 0.00133336))))
+    pow2_int * poly
+}
+
+/// Fast `exp(x)` via `fast_exp2(x * log2(e))`.
+pub fn fast_exp(x: f32) -> f32 {
+    fast_exp2(x * 1.44269504)
+}
+
+/// `ln(100)`: `exp(-t / tau) = 0.01` (1% remaining, -40 dB) at `t = tau * ln(100)`.
+pub const LN_100_F32: f32 = 4.6051702
+priv const LN_100_F64: f64 = 4.605170185988091
+
+/// Converts a 1% settling time in seconds (`exp(-settle_s / tau) = 0.01`) to the matching
+/// exponential time constant `tau` in milliseconds. Non-positive or non-finite inputs return `0.0`.
+@inline
+pub fn settle_s_to_tau_ms(settle_s: f32) -> f32 {
+    if !std.f32.is_finite(settle_s) || !(settle_s > 0.0) { return 0.0 }
+    (settle_s.to_f64() * 1000.0 / LN_100_F64).to_f32()
+}
+
+/// Converts an exponential time constant `tau` in milliseconds to the matching 1% settling time in
+/// seconds (`exp(-settle_s / tau) = 0.01`). Non-positive or non-finite inputs return `0.0`.
+@inline
+pub fn tau_ms_to_settle_s(tau_ms: f32) -> f32 {
+    if !std.f32.is_finite(tau_ms) || !(tau_ms > 0.0) { return 0.0 }
+    (tau_ms.to_f64() * 0.001 * LN_100_F64).to_f32()
+}
+
+/// One-pole smoothing coefficient `1 - exp(-1 / (tau_ms * 0.001 * sr_hz))` for stepping
+/// `y += c * (target - y)` (decay multiplier `1 - c`). Non-positive or `NaN` `tau_ms` returns `1.0`,
+/// `+inf` returns `0.0`, and non-positive or non-finite `sr_hz` falls back to `SR_F32`.
+@inline
+pub fn tau_ms_coeff(tau_ms: f32, sr_hz: f32) -> f32 {
+    let sr: f32 = if !(sr_hz > 0.0) || !std.f32.is_finite(sr_hz) { SR_F32 } else { sr_hz }
+    if !(tau_ms > 0.0) { return 1.0 }
+    if !std.f32.is_finite(tau_ms) { return 0.0 }
+    let samples: f32 = tau_ms * 0.001 * sr
+    if !(samples > 0.0) { return 1.0 }
+    if !std.f32.is_finite(samples) { return 0.0 }
+    1.0 - fast_exp(-1.0 / samples)
+}
+
+/// Clamps a finite positive audio sample rate to `[8000.0, 768000.0]`; non-positive or non-finite
+/// values fall back to `SR_F32` (48 kHz).
+@inline
+priv fn sanitize_sample_rate(sr_hz: f32) -> f32 {
+    if !(sr_hz > 0.0) || !std.f32.is_finite(sr_hz) { SR_F32 } else { clamp_f32(sr_hz, 8000.0, 768000.0) }
+}
+
+/// Deterministic `splitmix64` step returning a 64-bit pseudorandom word.
+priv fn splitmix64_next(mut state: u64) -> u64 {
+    state = state.wrapping_add(std.rand.SPLITMIX_GAMMA)
+    std.rand.splitmix_mix(state)
+}
+
+/// Order-independent deterministic seed hash for `(base_seed, track_id, event_index)`.
+pub fn hash_event_seed(base_seed: u64, track_id: u32, event_idx: u32) -> u64 {
+    let a = track_id.to_u64().wrapping_mul(0xD6E8_FEB8_6659_FD93u64)
+    let b = event_idx.to_u64().wrapping_mul(0xA076_1D64_78BD_642Fu64)
+    let s = base_seed ^ a ^ b
+    splitmix64_next(mut s)
+}
+
+/// Uniform float in `[0.0, 1.0)` from `splitmix64`.
+pub fn rng_u01(mut state: u64) -> f32 {
+    let w = splitmix64_next(mut state)
+    ((w >> 40).to_f32()) * (1.0 / 16777216.0)
+}
+
+/// Zero-mean bipolar white noise in `[-1.0, 1.0)` from `splitmix64`.
+pub fn rng_bipolar(mut state: u64) -> f32 {
+    rng_u01(mut state) * 2.0 - 1.0
+}
+
+/// Formats `x` with up to six fixed decimal places, or `NaN`, `inf` or `-inf` for non-finite values.
+pub fn fmt_fixed(x: f32, decimals: u32) -> str {
+    let want = if decimals > 6u32 { 6u64 } else { decimals.to_u64() }
+    let out = std.text.fmt_f32_fixed(x, want)
+    if std.f32.is_finite(x) && out.len() > 0 && out.byte(0) == '-' {
+        let all_zero = true
+        for i in 1..out.len() {
+            let b = out.byte(i)
+            if b != '0' && b != '.' { all_zero = false; break }
+        }
+        if all_zero { return out[1..].clone() }
+    }
+    out
+}

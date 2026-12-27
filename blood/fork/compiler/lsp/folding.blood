@@ -1,0 +1,427 @@
+/// Pure linear-time LSP 3.17 folding-range scanner for Blood source text.
+///
+/// Scans UTF-8 bytes iteratively (`O(n)` time, zero recursion) using a single typed delimiter
+/// stack (including `${...}` interpolation boundaries) so arbitrarily deep nesting cannot
+/// overflow the stack, mismatched closers cannot emit crossing ranges, and interpolation holes
+/// cannot close delimiters opened outside their enclosing string.
+///
+/// Emits line-only `FoldingRange` entries (independent of UTF-16 vs UTF-8 column encoding) for:
+/// - Matching multiline `{ }`, `[ ]`, and `( )` pairs (`kind: None`).
+/// - Two or more consecutive lines whose first non-whitespace (` ` or `\t`) bytes are `//`,
+///   including `///` doc comments (`kind: Some("comment")`).
+///
+/// Delimiters inside ordinary `"..."` strings (including backslash escapes, `$$`, and nested
+/// `${...}` interpolation holes), multiline `"""..."""` block strings, `b"..."`/`c"..."`
+/// strings, `r"..."`/`r#"..."#` raw strings (with unbounded `#` delimiter counts, matching
+/// `compiler/syntax/parse/string/scan.blood`), valid single-line character literals, and `//` line
+/// comments are ignored. Blood has no `/* ... */` block comments (`compiler/syntax/parse/lex.blood`),
+/// so `/` not followed by `/` is scanned as an ordinary character. Unmatched or mismatched closing
+/// delimiters and unclosed openers or strings at EOF are ignored cleanly.
+///
+/// Results are sorted deterministically by `(start_line, end_line, kind)` and capped at
+/// `FOLDING_RANGE_CAP` entries after sorting so outer and earlier folds are retained first.
+namespace blood.lsp;
+
+/// Maximum number of `FoldingRange` entries returned by one `compute_folding_ranges` call.
+pub const FOLDING_RANGE_CAP: u64 = 4_096u64
+
+priv const FOLD_QUOTE: u8 = 34
+priv const FOLD_HASH: u8 = 35
+priv const FOLD_DOLLAR: u8 = 36
+priv const FOLD_APOS: u8 = 39
+priv const FOLD_LPAREN: u8 = 40
+priv const FOLD_RPAREN: u8 = 41
+priv const FOLD_LBRACKET: u8 = 91
+priv const FOLD_RBRACKET: u8 = 93
+priv const FOLD_UNDERSCORE: u8 = 95
+priv const FOLD_LOWER_B: u8 = 98
+priv const FOLD_LOWER_C: u8 = 99
+priv const FOLD_LOWER_R: u8 = 114
+priv const FOLD_LBRACE: u8 = 123
+priv const FOLD_RBRACE: u8 = 125
+
+@derive(Copy)
+enum FoldMode {
+    Code,
+    StrInterp,
+    StrPlain,
+    BlockStr,
+}
+
+@derive(std.Eq, Copy)
+enum FoldDelim {
+    Brace,
+    Bracket,
+    Paren,
+    InterpStr,
+    InterpBlock,
+}
+
+@derive(Copy)
+struct FoldOpenDelim {
+    kind: FoldDelim,
+    line: u64,
+}
+
+priv fn fold_is_ident_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == FOLD_UNDERSCORE
+}
+
+fn fold_is_ident_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == FOLD_UNDERSCORE
+}
+
+fn fold_skip_eol(text: str, i: u64, n: u64) -> u64 {
+    if text.byte(i) == LSP_CR && i + 1 < n && text.byte(i + 1) == LSP_LF {
+        i + 2u64
+    } else {
+        i + 1u64
+    }
+}
+
+priv fn fold_count_lines(text: str, lo: u64, hi: u64) -> u64 {
+    let lines: u64 = 0u64
+    let i: u64 = lo
+    while i < hi {
+        let b: u8 = text.byte(i)
+        if b == LSP_LF || b == LSP_CR {
+            i = fold_skip_eol(text, i, hi)
+            lines += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    lines
+}
+
+fn fold_skip_escape(text: str, i: u64, n: u64) -> u64 {
+    if i + 1u64 >= n {
+        return i + 1u64
+    }
+    let next: u8 = text.byte(i + 1u64)
+    if next == LSP_LF || next == LSP_CR {
+        // Leave the line break for the main loop so line numbering stays accurate.
+        i + 1u64
+    } else {
+        i + 2u64
+    }
+}
+
+fn fold_is_block_str_open(text: str, lo: u64, n: u64) -> bool {
+    if lo + 2u64 >= n || text.byte(lo + 1u64) != FOLD_QUOTE || text.byte(lo + 2u64) != FOLD_QUOTE {
+        return false
+    }
+    let j: u64 = lo + 3u64
+    while j < n && (text.byte(j) == LSP_SPACE || text.byte(j) == LSP_TAB) {
+        j += 1u64
+    }
+    j == n || text.byte(j) == LSP_LF || text.byte(j) == LSP_CR
+}
+
+fn fold_push(mut out: Vec<FoldingRange>, start_line: u64, end_line: u64, move kind: Option<str>) {
+    let s: u32 = clamp_u32(start_line)
+    let e: u32 = clamp_u32(end_line)
+    if e > s {
+        out.push(FoldingRange { start_line: s, end_line: e, kind })
+    }
+}
+
+fn fold_pop_delim(mut delims: Vec<FoldOpenDelim>) -> Option<FoldOpenDelim> {
+    try {
+        Option.Some(delims.pop()?)
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+fn fold_close_delim(mut delims: Vec<FoldOpenDelim>, expected: FoldDelim, cur_line: u64, mut out: Vec<FoldingRange>) {
+    if delims.len() == 0u64 {
+        return
+    }
+    let top_idx: u64 = delims.len() - 1u64
+    let top: FoldOpenDelim = delims[top_idx]
+    if top.kind == expected {
+        let _ = fold_pop_delim(mut delims)
+        fold_push(mut out, top.line, cur_line, Option.None)
+    }
+}
+
+fn fold_cmp_range(a: FoldingRange, b: FoldingRange) -> Ordering {
+    match idx_cmp_u32(a.start_line, b.start_line) {
+        Ordering.Equal => match idx_cmp_u32(a.end_line, b.end_line) {
+            Ordering.Equal => idx_cmp_opt_str(a.kind, b.kind),
+            ord => ord,
+        },
+        ord => ord,
+    }
+}
+
+fn fold_sort_and_cap(mut ranges: Vec<FoldingRange>, limit: u64) {
+    if limit == 0u64 {
+        ranges.truncate(0u64)
+        return
+    }
+    if ranges.len() > 1u64 {
+        ranges.sort_by(|a: FoldingRange, b: FoldingRange| -> Ordering { fold_cmp_range(a, b) })
+    }
+    if ranges.len() > limit {
+        ranges.truncate(limit)
+    }
+}
+
+/// Computes sorted, line-only LSP `FoldingRange` entries for `text`, capped at `FOLDING_RANGE_CAP`.
+pub fn compute_folding_ranges(text: str) -> Vec<FoldingRange> {
+    let n: u64 = text.len()
+    let out: Vec<FoldingRange> = []
+    if n == 0u64 {
+        return out
+    }
+    let delims: Vec<FoldOpenDelim> = []
+    let interp_depth: u64 = 0u64
+    let mode: FoldMode = FoldMode.Code
+    let i: u64 = 0u64
+    let line: u64 = 0u64
+    let at_line_start: bool = true
+    let block_line_start: bool = false
+    let prev_was_ident: bool = false
+    let bytes: [u8] = text
+    let has_comment_run: bool = false
+    let comment_start: u64 = 0u64
+    let comment_end: u64 = 0u64
+
+    while i < n {
+        let b: u8 = text.byte(i)
+        let cur_mode: FoldMode = mode
+        match cur_mode {
+            FoldMode.Code => {
+                if b == LSP_LF || b == LSP_CR {
+                    i = fold_skip_eol(text, i, n)
+                    line += 1u64
+                    at_line_start = true
+                    prev_was_ident = false
+                } else if b == LSP_SPACE || b == LSP_TAB {
+                    i += 1u64
+                    prev_was_ident = false
+                } else if b == LSP_SLASH && i + 1 < n && text.byte(i + 1) == LSP_SLASH {
+                    let k: u64 = i + 2u64
+                    while k < n && text.byte(k) != LSP_LF && text.byte(k) != LSP_CR {
+                        k += 1u64
+                    }
+                    if at_line_start && interp_depth == 0u64 {
+                        if has_comment_run && line == comment_end + 1u64 {
+                            comment_end = line
+                        } else {
+                            if has_comment_run && comment_end > comment_start {
+                                fold_push(mut out, comment_start, comment_end, Option.Some(FOLDING_KIND_COMMENT))
+                            }
+                            has_comment_run = true
+                            comment_start = line
+                            comment_end = line
+                        }
+                    }
+                    at_line_start = false
+                    prev_was_ident = false
+                    i = k
+                } else if b == FOLD_QUOTE {
+                    if fold_is_block_str_open(text, i, n) {
+                        mode = FoldMode.BlockStr
+                        block_line_start = false
+                        i += 3u64
+                    } else {
+                        mode = FoldMode.StrInterp
+                        i += 1u64
+                    }
+                    at_line_start = false
+                    prev_was_ident = false
+                } else if b == FOLD_LOWER_R && !prev_was_ident {
+                    if i + 2 < n && text.byte(i + 1) == FOLD_HASH && fold_is_ident_start(text.byte(i + 2)) {
+                        // Consume `r#<ident>` as one identifier token so escaped tags such as
+                        // `r#r"..."`, `r#b"..."`, and `r#c"..."` scan their adjacent literal as
+                        // an ordinary or block string (matching `compiler/syntax/parse/lex.blood`).
+                        let j = i + 3
+                        while j < n && fold_is_ident_byte(text.byte(j)) {
+                            j += 1
+                        }
+                        prev_was_ident = true
+                        i = j
+                    } else {
+                        let q: u64 = blood.raw_string_quote(bytes, i)
+                        if q != 0u64 {
+                            // Unterminated raw string consumes to EOF (matching prior RawStr mode).
+                            let end: u64 = (try blood.raw_string_scan_end(bytes, i)).ok() ?? n
+                            if end < n { line += fold_count_lines(text, q + 1u64, end) }
+                            prev_was_ident = false
+                            i = end
+                        } else {
+                            prev_was_ident = true
+                            i += 1u64
+                        }
+                    }
+                    at_line_start = false
+                } else if (b == FOLD_LOWER_B || b == FOLD_LOWER_C)
+                    && !prev_was_ident
+                    && i + 1u64 < n
+                    && text.byte(i + 1u64) == FOLD_QUOTE
+                {
+                    mode = FoldMode.StrPlain
+                    at_line_start = false
+                    prev_was_ident = false
+                    i += 2u64
+                } else if b == FOLD_APOS {
+                    i = (try blood.string_token_end(text, i, FOLD_APOS)).ok() ?? (i + 1u64)
+                    at_line_start = false
+                    prev_was_ident = false
+                } else if b == FOLD_LBRACE {
+                    delims.push(FoldOpenDelim { kind: FoldDelim.Brace, line })
+                    at_line_start = false
+                    prev_was_ident = false
+                    i += 1u64
+                } else if b == FOLD_RBRACE {
+                    if delims.len() > 0u64 {
+                        let top_idx: u64 = delims.len() - 1u64
+                        let top: FoldOpenDelim = delims[top_idx]
+                        let top_kind: FoldDelim = top.kind
+                        match top_kind {
+                            FoldDelim.InterpStr => {
+                                let _ = fold_pop_delim(mut delims)
+                                interp_depth -= 1u64
+                                mode = FoldMode.StrInterp
+                                block_line_start = false
+                            },
+                            FoldDelim.InterpBlock => {
+                                let _ = fold_pop_delim(mut delims)
+                                interp_depth -= 1u64
+                                mode = FoldMode.BlockStr
+                                block_line_start = false
+                            },
+                            FoldDelim.Brace => {
+                                let _ = fold_pop_delim(mut delims)
+                                fold_push(mut out, top.line, line, Option.None)
+                            },
+                            FoldDelim.Bracket => (),
+                            FoldDelim.Paren => (),
+                        }
+                    }
+                    at_line_start = false
+                    prev_was_ident = false
+                    i += 1u64
+                } else if b == FOLD_LBRACKET {
+                    delims.push(FoldOpenDelim { kind: FoldDelim.Bracket, line })
+                    at_line_start = false
+                    prev_was_ident = false
+                    i += 1u64
+                } else if b == FOLD_RBRACKET {
+                    fold_close_delim(mut delims, FoldDelim.Bracket, line, mut out)
+                    at_line_start = false
+                    prev_was_ident = false
+                    i += 1u64
+                } else if b == FOLD_LPAREN {
+                    delims.push(FoldOpenDelim { kind: FoldDelim.Paren, line })
+                    at_line_start = false
+                    prev_was_ident = false
+                    i += 1u64
+                } else if b == FOLD_RPAREN {
+                    fold_close_delim(mut delims, FoldDelim.Paren, line, mut out)
+                    at_line_start = false
+                    prev_was_ident = false
+                    i += 1u64
+                } else {
+                    at_line_start = false
+                    prev_was_ident = fold_is_ident_byte(b)
+                    i += 1u64
+                }
+            },
+            FoldMode.StrInterp => {
+                if b == FOLD_QUOTE {
+                    mode = FoldMode.Code
+                    at_line_start = false
+                    prev_was_ident = false
+                    i += 1u64
+                } else if b == LSP_BACKSLASH {
+                    i = fold_skip_escape(text, i, n)
+                } else if b == FOLD_DOLLAR && i + 1u64 < n {
+                    let next: u8 = text.byte(i + 1u64)
+                    if next == FOLD_DOLLAR {
+                        i += 2u64
+                    } else if next == FOLD_LBRACE {
+                        delims.push(FoldOpenDelim { kind: FoldDelim.InterpStr, line })
+                        interp_depth += 1u64
+                        mode = FoldMode.Code
+                        at_line_start = false
+                        prev_was_ident = false
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                    }
+                } else if b == LSP_LF || b == LSP_CR {
+                    i = fold_skip_eol(text, i, n)
+                    line += 1u64
+                } else {
+                    i += 1u64
+                }
+            },
+            FoldMode.StrPlain => {
+                if b == FOLD_QUOTE {
+                    mode = FoldMode.Code
+                    at_line_start = false
+                    prev_was_ident = false
+                    i += 1u64
+                } else if b == LSP_BACKSLASH {
+                    i = fold_skip_escape(text, i, n)
+                } else if b == LSP_LF || b == LSP_CR {
+                    i = fold_skip_eol(text, i, n)
+                    line += 1u64
+                } else {
+                    i += 1u64
+                }
+            },
+            FoldMode.BlockStr => {
+                if b == LSP_LF || b == LSP_CR {
+                    i = fold_skip_eol(text, i, n)
+                    line += 1u64
+                    block_line_start = true
+                } else if block_line_start && (b == LSP_SPACE || b == LSP_TAB) {
+                    i += 1u64
+                } else if block_line_start
+                    && b == FOLD_QUOTE
+                    && i + 2u64 < n
+                    && text.byte(i + 1u64) == FOLD_QUOTE
+                    && text.byte(i + 2u64) == FOLD_QUOTE
+                {
+                    mode = FoldMode.Code
+                    block_line_start = false
+                    at_line_start = false
+                    prev_was_ident = false
+                    i += 3u64
+                } else {
+                    block_line_start = false
+                    if b == LSP_BACKSLASH {
+                        i = fold_skip_escape(text, i, n)
+                    } else if b == FOLD_DOLLAR && i + 1u64 < n {
+                        let next: u8 = text.byte(i + 1u64)
+                        if next == FOLD_DOLLAR {
+                            i += 2u64
+                        } else if next == FOLD_LBRACE {
+                            delims.push(FoldOpenDelim { kind: FoldDelim.InterpBlock, line })
+                            interp_depth += 1u64
+                            mode = FoldMode.Code
+                            at_line_start = false
+                            prev_was_ident = false
+                            i += 2u64
+                        } else {
+                            i += 1u64
+                        }
+                    } else {
+                        i += 1u64
+                    }
+                }
+            },
+        }
+    }
+
+    if has_comment_run && comment_end > comment_start {
+        fold_push(mut out, comment_start, comment_end, Option.Some(FOLDING_KIND_COMMENT))
+    }
+    fold_sort_and_cap(mut out, FOLDING_RANGE_CAP)
+    out
+}

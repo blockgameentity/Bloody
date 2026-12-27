@@ -1,0 +1,440 @@
+/// Regression tests for settled POSIX `ProbeStat` shortcuts on workspace-local `ObjReceipt`s,
+/// `obj_receipt_fence_ok_with` re-hashing, and `verify_output_artifact` `OutputReceipt.StatMarks`.
+namespace blood.emit
+
+priv fn stat_test_wait_settled(paths: [str]) needs { std.os.Libc } fails { std.os.Errno } {
+    for _ in 0..40 {
+        let cutoff = emit_settled_stat_cutoff()
+        let all_ok = true
+        for p in paths {
+            let cs = std.os.lstat(p)?
+            let .Some(st) = blood.drive_core.ProbeStat.from_cstat(cs) else {
+                all_ok = false
+                break
+            }
+            if !blood.drive_core.probe_stat_safe(st, cutoff) {
+                all_ok = false
+                break
+            }
+        }
+        if all_ok { return }
+        provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.millis(100)) }
+    }
+    assert false
+}
+
+priv fn stat_test_chmod(path: str, mode: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+    defer std.os.close_quiet(move fd)
+    std.os.fchmod(fd.raw, mode)?
+}
+
+priv fn stat_test_flip_byte_keep_mtime(path: str, orig: [u8]) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let before = std.os.lstat(path)?
+    let orig_mtime = std.sys.stat_meta(before).modified
+    {
+        let wfd = std.os.open(path, std.os.O_RDWR | std.os.o_nofollow(), 0)?
+        defer std.os.close_quiet(move wfd)
+        let flipped: u8 = orig[0] ^ 1
+        assert wfd.pwrite([flipped], 0)? == 1
+        std.sys.Fs.set_times_fd(wfd, .Omit, .At { value: orig_mtime })?
+    }
+    let after = std.os.lstat(path)?
+    assert std.sys.stat_size(before) == std.sys.stat_size(after)
+    assert std.sys.stat_ino(before) == std.sys.stat_ino(after)
+    assert std.sys.stat_mtime(before).sec == std.sys.stat_mtime(after).sec
+    assert std.sys.stat_mtime(before).nsec == std.sys.stat_mtime(after).nsec
+}
+
+priv fn stat_test_restore_env(name: str, prev: Option<str>) needs { std.os.Libc } {
+    match prev {
+        .Some(v) => blood.drive_core.host_setenv(name, v)
+        .None => blood.drive_core.host_unsetenv(name)
+    }
+}
+
+priv fn stat_test_get_env(name: str) -> Option<str> needs { std.os.Libc } {
+    provide { std.sys.SystemEnv } { std.sys.Env.var(name) }
+}
+
+test "settled ProbeStat shortcuts local object receipts and output artifacts safely" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        if !(std.os.target() is .Linux | .MacOs) {
+            assert !emit_stat_shortcut_enabled()
+            return
+        }
+        let prev_verify = stat_test_get_env("BLOOD_VERIFY")
+        let prev_inc = stat_test_get_env("BLOOD_VERIFY_INCREMENTAL")
+        defer {
+            stat_test_restore_env("BLOOD_VERIFY", prev_verify)
+            stat_test_restore_env("BLOOD_VERIFY_INCREMENTAL", prev_inc)
+        }
+        blood.drive_core.host_unsetenv("BLOOD_VERIFY")
+        blood.drive_core.host_unsetenv("BLOOD_VERIFY_INCREMENTAL")
+        assert emit_stat_shortcut_enabled()
+
+        let dir = blood.drive_core.scratch_work_dir("ort-stat")?
+        defer { std.os.remove_all(dir) ?? () }
+        let local_dir = "$dir/local"
+        let host_dir = "$dir/host"
+        let seed_dir = "$dir/seed"
+        let out_dir = "$dir/out"
+        emit_make_dir(local_dir)?
+        emit_make_dir(host_dir)?
+        emit_make_dir(seed_dir)?
+        emit_make_dir(out_dir)?
+
+        let local = ObjectReceipts.at(local_dir)
+        let host = ObjectReceipts.at(host_dir)
+        let seed = ObjectReceipts.at(seed_dir)
+        assert local.ensure_dir() && host.ensure_dir() && seed.ensure_dir()
+
+        let scope = ort_hash(7001)
+        let kind = ShardKind.FnShard { bucket: ShardBucket.body(1) }
+        let bytes_a = ort_bytes(41)
+        let bytes_h = ort_bytes(42)
+        let bytes_hw = ort_bytes(43)
+        let bytes_hs = ort_bytes(49)
+        let bytes_s = ort_bytes(44)
+        let bytes_gw = ort_bytes(45)
+        let bytes_out = ort_bytes(46)
+        let bytes_comp = ort_bytes(47)
+        let bytes_out_gw = ort_bytes(48)
+
+        let p_local = "$local_dir/local_a.o"
+        let p_local_gw = "$local_dir/local_gw.o"
+        let p_host_ro = "$host_dir/ohost_ro.o"
+        let p_host_rw = "$host_dir/ohost_rw.o"
+        let p_host_stale = "$host_dir/ohost_stale.o"
+        let p_seed = "$seed_dir/seed_s.o"
+        let p_out = "$out_dir/app"
+        let p_comp = "$out_dir/app.h"
+        let p_out_gw = "$out_dir/app_gw"
+        let p_absent = "$out_dir/app.state-abi.json"
+
+        assert emit_replace_file_mode(p_local, bytes_a.view_of(), EMIT_LOCAL_BLOB_MODE) == 0
+        assert emit_replace_file_mode(p_local_gw, bytes_gw.view_of(), 0o664) == 0
+        assert emit_replace_file_mode(p_host_ro, bytes_h.view_of(), EMIT_HOST_BLOB_MODE) == 0
+        assert emit_replace_file_mode(p_host_rw, bytes_hw.view_of(), EMIT_LOCAL_BLOB_MODE) == 0
+        assert emit_replace_file_mode(p_host_stale, bytes_hs.view_of(), EMIT_HOST_BLOB_MODE) == 0
+        let stale_ns: i64 = (std.rt.wall_ns() / 1_000_000_000 - 7_200) * 1_000_000_000
+        cc_test_set_mtime(p_host_stale, stale_ns)?
+        assert emit_replace_file_mode(p_seed, bytes_s.view_of(), EMIT_LOCAL_BLOB_MODE) == 0
+        assert emit_replace_file_mode(p_out, bytes_out.view_of(), 0o755) == 0
+        assert emit_replace_file_mode(p_comp, bytes_comp.view_of(), 0o644) == 0
+        assert emit_replace_file_mode(p_out_gw, bytes_out_gw.view_of(), 0o775) == 0
+        // Ensure `0o664`/`0o775` are not masked away by umask.
+        stat_test_chmod(p_local_gw, 0o664)?
+        stat_test_chmod(p_out_gw, 0o775)?
+
+        let s_local = ort_hash(7010)
+        let s_local_gw = ort_hash(7011)
+        let s_host_ro = ort_hash(7012)
+        let s_host_rw = ort_hash(7013)
+        let s_host_stale = ort_hash(7016)
+        let s_seed = ort_hash(7014)
+        let s_probe = ort_hash(7015)
+
+        let r_local = ort_receipt(scope, kind, s_local, "a", "local_a.o", bytes_a)
+        let r_local_gw = ort_receipt(scope, kind, s_local_gw, "gw", "local_gw.o", bytes_gw)
+        let r_host_ro = ort_receipt(scope, kind, s_host_ro, "hro", "ohost_ro.o", bytes_h)
+        let r_host_rw = ort_receipt(scope, kind, s_host_rw, "hrw", "ohost_rw.o", bytes_hw)
+        let r_host_stale = ort_receipt(scope, kind, s_host_stale, "hst", "ohost_stale.o", bytes_hs)
+        let r_seed = ort_receipt(scope, kind, s_seed, "s", "seed_s.o", bytes_s)
+
+        // 1. publish, publish_many, store, and host-mode writes always strip obj_stat to None.
+        let live_boot = blood.drive_core.host_boot_id() ?? fail std.os.Errno { code: std.os.ENOENT }
+        let zero_boot = blood.codec.unpack_bytes<blood.drive_core.BootId>(b"\0\0")?
+        let flipped_bytes = blood.codec.pack(live_boot)
+        flipped_bytes[0] = flipped_bytes[0] ^ 1u8
+        let other_boot = blood.codec.unpack_bytes<blood.drive_core.BootId>(flipped_bytes.view_of())?
+        assert other_boot != live_boot && zero_boot != live_boot
+        let fake_st = blood.drive_core.ProbeStat.from_cstat(std.os.lstat(p_local)?) ?? fail std.os.Errno { code: std.os.EINVAL }
+        let fake_mark = ObjReceipt.StatMark { stat: fake_st, boot_id: live_boot }
+        let with_fake = ObjReceipt { obj_stat: .Some(fake_mark.clone()), ..r_local.clone() }
+        assert local.publish(with_fake)
+        assert (local.load(obj_receipt_key(scope, kind, s_local)) ?? fail std.os.Errno { code: std.os.ENOENT }).obj_stat is .None
+        let fake_batch: Vec<ObjReceipt> = [with_fake.clone()]
+        assert local.publish_many(fake_batch.view_of()) == [true]
+        assert (local.load(obj_receipt_key(scope, kind, s_local)) ?? fail std.os.Errno { code: std.os.ENOENT }).obj_stat is .None
+        assert local.store(local_dir, with_fake)
+        assert (local.load(obj_receipt_key(scope, kind, s_local)) ?? fail std.os.Errno { code: std.os.ENOENT }).obj_stat is .None
+        assert obj_receipt_publish_mode(host, ObjReceipt { obj_stat: .Some(fake_mark), ..r_host_ro.clone() }, EMIT_HOST_BLOB_MODE, .Keep)
+        assert (host.load(obj_receipt_key(scope, kind, s_host_ro)) ?? fail std.os.Errno { code: std.os.ENOENT }).obj_stat is .None
+
+        assert local.publish(r_local_gw)
+        assert local.publish(r_host_ro)
+        assert local.publish(r_host_rw)
+        assert local.publish(r_host_stale)
+        assert seed.publish(r_seed)
+
+        // 2. Unsettled (< 1 s): hits via full hash, never upgrades .k2r or OutputReceipt.StatMarks.
+        let hc = false
+        let early = obj_receipt_ask_many_roots(local, local_dir, .Local, scope, [(kind, s_local)], mut hc, .TrustAndUpgrade)
+        assert early[0] is .Some((er, _)) && er.obj_stat is .None
+        assert (local.load(obj_receipt_key(scope, kind, s_local)) ?? fail std.os.Errno { code: std.os.ENOENT }).obj_stat is .None
+
+        let disk = blood.drive_core.system_disk()
+        let out_primary = stamp_output_file(p_out, mut disk) ?? fail std.os.Errno { code: std.os.EINVAL }
+        let out_comp = stamp_output_file(p_comp, mut disk) ?? fail std.os.Errno { code: std.os.EINVAL }
+        let out_rec = OutputReceipt { primary: out_primary.clone(), companions: [out_comp.clone()], absent: [p_absent.clone()] }
+        assert verify_output_artifact(p_out, out_rec, mut disk) == .Hit { upgraded: .None }
+
+        // Wait once until every fixture is strictly older than the 1 s settled cutoff.
+        let wait_paths: Vec<str> = [p_local.clone(), p_local_gw.clone(), p_host_ro.clone(), p_host_rw.clone(), p_host_stale.clone(), p_seed.clone(), p_out.clone(), p_comp.clone(), p_out_gw.clone()]
+        stat_test_wait_settled(wait_paths.view_of())?
+
+        // 3. Settled ask always full-hashes, strips obj_stat, and does not rewrite .k2r on disk;
+        //    ask_many agrees on path/CAS and upgrades the local .k2r once settled.
+        let .Some((ask_r, ask_p)) = local.ask(local_dir, scope, kind, s_local) else { assert false; return }
+        assert ask_r.obj_stat is .None
+        assert (local.load(obj_receipt_key(scope, kind, s_local)) ?? fail std.os.Errno { code: std.os.ENOENT }).obj_stat is .None
+        let many_r = local.ask_many(local_dir, scope, [(kind, s_local)])
+        let .Some((mr, mp)) = many_r[0] else { assert false; return }
+        assert ask_p == mp && ask_r.obj_cas.eq(mr.obj_cas) && mr.obj_stat is .Some
+        assert (local.load(obj_receipt_key(scope, kind, s_local)) ?? fail std.os.Errno { code: std.os.ENOENT }).obj_stat == mr.obj_stat
+        // Valid-CAS single-shard ask strips a persisted Some(obj_stat) without rewriting .k2r.
+        let .Some((ask_after, _)) = local.ask(local_dir, scope, kind, s_local) else { assert false; return }
+        assert ask_after.obj_stat is .None
+        assert (local.load(obj_receipt_key(scope, kind, s_local)) ?? fail std.os.Errno { code: std.os.ENOENT }).obj_stat == mr.obj_stat
+        // Re-publish stripped so step 4 also exercises LocalThenHost upgrade from None.
+        assert local.publish(r_local)
+
+        // 4. Settled .TrustAndUpgrade upgrades local .k2r for private local .o and 0o400 host .o,
+        //    but NOT group-writable local .o or writable (0o600) host .o.
+        let asks: Vec<(ShardKind, blood.Hash)> = [(kind, s_local), (kind, s_local_gw), (kind, s_host_ro), (kind, s_host_rw)]
+        let got = obj_receipt_ask_many_roots(
+            local, local_dir, .LocalThenHost { host: host_dir.clone() }, scope, asks, mut hc, .TrustAndUpgrade,
+        )
+        assert !hc
+        let .Some((gl, _)) = got[0] else { assert false; return }
+        let .Some((ggw, _)) = got[1] else { assert false; return }
+        let .Some((ghro, _)) = got[2] else { assert false; return }
+        let .Some((ghrw, _)) = got[3] else { assert false; return }
+        let .Some(mk_local) = gl.obj_stat.clone() else { assert false; return }
+        assert mk_local.boot_id == live_boot
+        assert ggw.obj_stat is .None
+        let .Some(mk_host_ro) = ghro.obj_stat.clone() else { assert false; return }
+        assert mk_host_ro.boot_id == live_boot
+        assert ghrw.obj_stat is .None
+        assert (local.load(obj_receipt_key(scope, kind, s_local)) ?? fail std.os.Errno { code: std.os.ENOENT }).obj_stat == .Some(mk_local.clone())
+        assert (local.load(obj_receipt_key(scope, kind, s_local_gw)) ?? fail std.os.Errno { code: std.os.ENOENT }).obj_stat is .None
+        assert (local.load(obj_receipt_key(scope, kind, s_host_ro)) ?? fail std.os.Errno { code: std.os.ENOENT }).obj_stat == .Some(mk_host_ro.clone())
+        assert (local.load(obj_receipt_key(scope, kind, s_host_rw)) ?? fail std.os.Errno { code: std.os.ENOENT }).obj_stat is .None
+
+        // 5. Prove stat shortcut actually skips hashing in .Remember (planted matching obj_stat +
+        //    wrong obj_cas), and is bypassed by BLOOD_VERIFY=1, BLOOD_VERIFY=dirty, and
+        //    BLOOD_VERIFY_INCREMENTAL=1, and always ignored on .Host and seed (.Ignore) stores.
+        let wrong_cas = ort_hash(99999)
+        let r_probe = ObjReceipt {
+            spec_digest: s_probe, obj_cas: wrong_cas, obj_stat: .Some(mk_local.clone()), ..r_local.clone()
+        }
+        assert obj_receipt_publish_mode(local, r_probe, EMIT_LOCAL_BLOB_MODE, .Keep)
+        // Single-shard ask always re-hashes (worker-safe); ask_many takes the stat shortcut.
+        assert local.ask(local_dir, scope, kind, s_probe) is .None
+        assert local.ask_many(local_dir, scope, [(kind, s_probe)])[0] is .Some
+
+        blood.drive_core.host_setenv("BLOOD_VERIFY", "1")
+        assert local.ask_many(local_dir, scope, [(kind, s_probe)])[0] is .None
+        blood.drive_core.host_setenv("BLOOD_VERIFY", "dirty")
+        assert local.ask_many(local_dir, scope, [(kind, s_probe)])[0] is .None
+        blood.drive_core.host_unsetenv("BLOOD_VERIFY")
+        blood.drive_core.host_setenv("BLOOD_VERIFY_INCREMENTAL", "1")
+        assert local.ask_many(local_dir, scope, [(kind, s_probe)])[0] is .None
+        blood.drive_core.host_unsetenv("BLOOD_VERIFY_INCREMENTAL")
+
+        // Stale (post-reboot) or forged all-zero BootId forces a full re-hash: corrupt CAS misses,
+        // and a valid-CAS receipt is re-stamped with live_boot.
+        let r_old_boot_bad = ObjReceipt {
+            spec_digest: s_probe, obj_cas: wrong_cas,
+            obj_stat: .Some(ObjReceipt.StatMark { stat: mk_local.stat, boot_id: other_boot }),
+            ..r_local.clone()
+        }
+        assert obj_receipt_publish_mode(local, r_old_boot_bad, EMIT_LOCAL_BLOB_MODE, .Keep)
+        assert local.ask_many(local_dir, scope, [(kind, s_probe)])[0] is .None
+        assert !obj_receipt_fence_ok(local_dir, [ObjReceipt {
+            obj_cas: wrong_cas,
+            obj_stat: .Some(ObjReceipt.StatMark { stat: mk_local.stat, boot_id: other_boot }),
+            ..emit_receipt_fence_stub(gl)
+        }])
+        let r_zero_boot_bad = ObjReceipt {
+            spec_digest: s_probe, obj_cas: wrong_cas,
+            obj_stat: .Some(ObjReceipt.StatMark { stat: mk_local.stat, boot_id: zero_boot }),
+            ..r_local.clone()
+        }
+        assert obj_receipt_publish_mode(local, r_zero_boot_bad, EMIT_LOCAL_BLOB_MODE, .Keep)
+        assert local.ask_many(local_dir, scope, [(kind, s_probe)])[0] is .None
+        let r_old_boot_ok = ObjReceipt {
+            obj_stat: .Some(ObjReceipt.StatMark { stat: mk_local.stat, boot_id: other_boot }),
+            ..r_local.clone()
+        }
+        assert obj_receipt_publish_mode(local, r_old_boot_ok, EMIT_LOCAL_BLOB_MODE, .Keep)
+        let restamped = local.ask_many(local_dir, scope, [(kind, s_local)])
+        assert restamped[0] is .Some((rr, _)) && rr.obj_stat == .Some(mk_local.clone())
+        assert (local.load(obj_receipt_key(scope, kind, s_local)) ?? fail std.os.Errno { code: std.os.ENOENT }).obj_stat == .Some(mk_local.clone())
+
+        // .Host forces .Ignore even if a caller passes .TrustAndUpgrade and a raw frame has obj_stat.
+        let r_host_bad = ObjReceipt {
+            spec_digest: s_probe, obj_cas: wrong_cas, obj_stat: .Some(mk_host_ro.clone()), ..r_host_ro.clone()
+        }
+        let host_probe_path = obj_receipt_path(host, obj_receipt_key(scope, kind, s_probe))
+        assert emit_replace_file_mode(host_probe_path, obj_receipt_frame(r_host_bad).view_of(), EMIT_HOST_BLOB_MODE) == 0
+        let hc_host = false
+        let hbad = obj_receipt_ask_many_roots(host, host_dir, .Host, scope, [(kind, s_probe)], mut hc_host, .TrustAndUpgrade)
+        assert hbad[0] is .None && hc_host
+
+        // Seed via emit_receipt_ask_many_tiered ignores planted obj_stat and never upgrades seed .k2r.
+        let st_seed = blood.drive_core.ProbeStat.from_cstat(std.os.lstat(p_seed)?) ?? fail std.os.Errno { code: std.os.EINVAL }
+        let r_seed_bad = ObjReceipt {
+            spec_digest: s_probe, obj_cas: wrong_cas, obj_stat: .Some(ObjReceipt.StatMark { stat: st_seed, boot_id: live_boot }), ..r_seed.clone()
+        }
+        assert obj_receipt_publish_mode(seed, r_seed_bad, EMIT_LOCAL_BLOB_MODE, .Keep)
+        let empty_dir = "$dir/empty_local"
+        emit_make_dir(empty_dir)?
+        let empty_local = ObjectReceipts.at(empty_dir).with_readonly_seed(seed_dir, .BlobsOnly)
+        let hc_seed = false
+        let notes = Map.new<str, PgoNote>()
+        let sgot = emit_receipt_ask_many_tiered(
+            empty_local, empty_dir, .None, scope, [(kind, s_seed), (kind, s_probe)],
+            .None, false, mut notes, mut hc_seed, .None, .Skip, .Some((seed_dir.clone(), seed.clone())),
+        )
+        assert sgot[0] is .Some((sr, _)) && sr.obj_stat is .None
+        assert sgot[1] is .None
+        assert (seed.load(obj_receipt_key(scope, kind, s_seed)) ?? fail std.os.Errno { code: std.os.ENOENT }).obj_stat is .None
+
+        // 6. Fence stub preserves obj_stat; benign mtime touch re-hashes and passes, while
+        //    same-size in-place corruption with preserved mtime fails both fence and ask.
+        let stub_host = emit_receipt_fence_stub(ghro)
+        assert stub_host.obj_stat == .Some(mk_host_ro.clone())
+        assert obj_receipt_fence_ok_with(host_dir, [stub_host.clone()], .Host)
+        {
+            let hfd = std.os.open(p_host_ro, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+            defer std.os.close_quiet(move hfd)
+            std.sys.Fs.set_times_fd(hfd, .Omit, .Now)?
+        }
+        let st_host_after = blood.drive_core.ProbeStat.from_cstat(std.os.lstat(p_host_ro)?)
+        assert st_host_after != .Some(mk_host_ro.stat)
+        assert obj_receipt_fence_ok_with(host_dir, [stub_host], .Host)
+
+        let stub_local = emit_receipt_fence_stub(gl)
+        assert stub_local.obj_stat == .Some(mk_local)
+        assert obj_receipt_fence_ok(local_dir, [stub_local.clone()])
+        stat_test_flip_byte_keep_mtime(p_local, bytes_a.view_of())?
+        assert !obj_receipt_fence_ok(local_dir, [stub_local.clone()])
+        // Also fails when preceded by a receipt for the same obj_name with obj_stat = None.
+        let stub_nostat = ObjReceipt { obj_stat: .None, ..stub_local.clone() }
+        assert !obj_receipt_fence_ok(local_dir, [stub_nostat, stub_local])
+        assert local.ask(local_dir, scope, kind, s_local) is .None
+        assert local.ask_many(local_dir, scope, [(kind, s_local)])[0] is .None
+
+        // 6b. Local receipt pointing to a >= 1 h stale 0o400 host blob under .TouchStale defers
+        //     the mtime refresh until after the final fence and skips persisting a stale .k2r.
+        let hc_stale = false
+        let stale_notes = Map.new<str, PgoNote>()
+        let stale_got = emit_receipt_ask_many_tiered(
+            local, local_dir, .None, scope, [(kind, s_host_stale)],
+            .None, false, mut stale_notes, mut hc_stale, .Some(host_dir.clone()), .TouchStale,
+        )
+        assert !hc_stale
+        let .Some((gh_stale, gp_stale)) = stale_got[0] else { assert false; return }
+        assert gp_stale == p_host_stale
+        let .Some(mk_stale) = gh_stale.obj_stat.clone() else { assert false; return }
+        assert std.sys.stat_meta(std.os.lstat(p_host_stale)?).modified.ns == stale_ns
+        assert (local.load(obj_receipt_key(scope, kind, s_host_stale)) ?? fail std.os.Errno { code: std.os.ENOENT }).obj_stat is .None
+        let stale_probe = ObjReceipt { obj_cas: wrong_cas, ..emit_receipt_fence_stub(gh_stale) }
+        // Fence trusts the untouched saved stat without re-reading/re-hashing.
+        assert obj_receipt_fence_ok_with(host_dir, [stale_probe.clone()], .Host)
+        emit_receipt_touch_host_objs(.Some(host_dir.clone()), [gh_stale.clone()], [p_host_stale.clone()], .Skip)
+        assert std.sys.stat_meta(std.os.lstat(p_host_stale)?).modified.ns == stale_ns
+        emit_receipt_touch_host_objs(.Some(host_dir.clone()), [gh_stale.clone()], [p_host_stale.clone()], .TouchStale)
+        assert std.sys.stat_meta(std.os.lstat(p_host_stale)?).modified.ns > stale_ns + EMIT_HOST_TOUCH_MIN_AGE_NS
+        // Once touched, the fence detects stat drift and re-hashes against obj_cas.
+        assert !obj_receipt_fence_ok_with(host_dir, [stale_probe], .Host)
+        assert obj_receipt_fence_ok_with(host_dir, [emit_receipt_fence_stub(gh_stale)], .Host)
+        assert mk_stale.boot_id == live_boot && mk_stale.stat.mtime_sec == stale_ns / 1_000_000_000
+
+        // 7. Part (b): verify_output_artifact upgrades once settled, skips read on repeat, enforces
+        //    absent/symlink/mode/duplicate-companion/non-system-disk/BLOOD_VERIFY, and catches
+        //    same-size preserved-mtime corruption via ctime.
+        let .Hit { upgraded: .Some(marks) } = verify_output_artifact(p_out, out_rec, mut disk, .None) else {
+            assert false
+            return
+        }
+        assert marks.boot_id == live_boot && marks.primary is .Some && marks.companions.len() == 1
+        let marks_rt = blood.codec.unpack_bytes<OutputReceipt.StatMarks>(blood.codec.pack(marks).view_of())?
+        assert marks_rt == marks
+        let .Some((fd_stamp, fd_stat)) = output_stamp_regular_file_at(p_out, p_out, false, .Some(emit_settled_stat_cutoff()), mut disk) else { assert false; return }
+        assert fd_stamp == out_primary && fd_stat == marks.primary
+        assert verify_output_artifact(p_out, out_rec, mut disk, .Some(marks.clone())) == .Hit { upgraded: .None }
+
+        // Group-writable output still hits byte-for-byte without emitting a stat mark.
+        let gw_stamp = stamp_output_file(p_out_gw, mut disk) ?? fail std.os.Errno { code: std.os.EINVAL }
+        let gw_rec = OutputReceipt { primary: gw_stamp }
+        assert verify_output_artifact(p_out_gw, gw_rec, mut disk, .None) == .Hit { upgraded: .None }
+
+        // Planted wrong digest proves stat shortcut skips reading when marks match, and bypasses
+        // under saved = None, BLOOD_VERIFY=1, BLOOD_VERIFY_INCREMENTAL=1, and mem_files().
+        let bad_rec = OutputReceipt {
+            primary: OutputFileStamp { digest: wrong_cas, ..out_primary.clone() },
+            companions: [out_comp.clone()],
+            absent: [p_absent.clone()],
+        }
+        assert verify_output_artifact(p_out, bad_rec, mut disk, .Some(marks.clone())) == .Hit { upgraded: .None }
+        let stale_marks = OutputReceipt.StatMarks { boot_id: other_boot, ..marks.clone() }
+        let zero_marks = OutputReceipt.StatMarks { boot_id: zero_boot, ..marks.clone() }
+        assert verify_output_artifact(p_out, bad_rec, mut disk, .Some(stale_marks.clone())) is .Miss
+        assert verify_output_artifact(p_out, bad_rec, mut disk, .Some(zero_marks.clone())) is .Miss
+        let bad_comp_rec = OutputReceipt {
+            primary: out_primary.clone(),
+            companions: [OutputFileStamp { digest: wrong_cas, ..out_comp.clone() }],
+            absent: [p_absent.clone()],
+        }
+        assert verify_output_artifact(p_out, bad_comp_rec, mut disk, .Some(marks.clone())) == .Hit { upgraded: .None }
+        assert verify_output_artifact(p_out, bad_comp_rec, mut disk, .Some(stale_marks.clone())) is .Miss
+        assert verify_output_artifact(p_out, bad_comp_rec, mut disk, .Some(zero_marks)) is .Miss
+        assert verify_output_artifact(p_out, out_rec, mut disk, .Some(stale_marks)) == .Hit { upgraded: .Some(marks.clone()) }
+        assert verify_output_artifact(p_out, bad_rec, mut disk, .None) is .Miss
+        blood.drive_core.host_setenv("BLOOD_VERIFY", "1")
+        assert verify_output_artifact(p_out, bad_rec, mut disk, .Some(marks.clone())) is .Miss
+        blood.drive_core.host_unsetenv("BLOOD_VERIFY")
+        blood.drive_core.host_setenv("BLOOD_VERIFY_INCREMENTAL", "1")
+        assert verify_output_artifact(p_out, bad_rec, mut disk, .Some(marks.clone())) is .Miss
+        blood.drive_core.host_unsetenv("BLOOD_VERIFY_INCREMENTAL")
+
+        let mem = blood.drive_core.mem_files()
+        blood.drive_core.disk_replace(mut mem, p_out, bytes_out)?
+        let mem_bad = OutputReceipt {
+            primary: OutputFileStamp { path: p_out.clone(), digest: wrong_cas, mode: 0 },
+        }
+        assert verify_output_artifact(p_out, mem_bad, mut mem, .Some(marks.clone())) is .Miss
+
+        // Duplicate companion path refuses the stat shortcut and re-hashes.
+        let dup_bad = OutputReceipt {
+            primary: out_primary.clone(),
+            companions: [out_comp.clone(), OutputFileStamp { digest: wrong_cas, ..out_comp.clone() }],
+            absent: [p_absent.clone()],
+        }
+        assert verify_output_artifact(p_out, dup_bad, mut disk, .Some(marks.clone())) is .Miss
+
+        // Forbidden absent companion is still checked on a stat hit.
+        assert emit_replace_file_mode(p_absent, b"x", 0o600) == 0
+        assert verify_output_artifact(p_out, out_rec, mut disk, .Some(marks.clone())) is .Miss
+        std.os.unlink_quiet(p_absent)
+
+        // Mode change is rejected.
+        stat_test_chmod(p_out, 0o644)?
+        assert verify_output_artifact(p_out, out_rec, mut disk, .Some(marks.clone())) is .Miss
+        stat_test_chmod(p_out, 0o755)?
+
+        // Same-size preserved-mtime overwrite is rejected via ctime + re-hash.
+        stat_test_flip_byte_keep_mtime(p_out, bytes_out.view_of())?
+        assert verify_output_artifact(p_out, out_rec, mut disk, .Some(marks.clone())) is .Miss
+
+        // Symlink replacing output is rejected.
+        let p_target = "$out_dir/target"
+        assert emit_replace_file_mode(p_target, bytes_out.view_of(), 0o755) == 0
+        std.os.unlink_quiet(p_out)
+        assert ort_symlink(p_target, p_out)
+        assert verify_output_artifact(p_out, out_rec, mut disk, .Some(marks)) is .Miss
+    }
+}

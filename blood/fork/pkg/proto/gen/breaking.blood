@@ -1,0 +1,1138 @@
+/// Layered Protobuf breaking-change checker over two [[ProtoLock]] snapshots (`WIRE`,
+/// `WIRE_JSON`, `PACKAGE`, `FILE`).
+///
+/// Mirrors standard `buf` compatibility tiers:
+/// - `WIRE`: binary wire-level compatibility (unreserved removals, incompatible wire type families,
+///   cardinality/presence/`oneof`/packed changes, reserved number reuse/removal, canonical zero-value
+///   enum changes, RPC signature/streaming drift).
+/// - `WIRE_JSON`: `WIRE` plus ProtoJSON compatibility (stricter 32/64-bit integer families, distinct
+///   `bool`/`sint*`/enum/message types, removing fields/enum values without reserving their names or
+///   explicit JSON names, removing or reusing reserved names, effective `json_name` changes, enum
+///   value renames, removed/prepended primary aliases, or moving an enum name to another number).
+/// - `PACKAGE`: `WIRE_JSON` plus package-level generated-API stability (exact field and map
+///   key/value types; no deleting messages, enums, services, methods, fields, or enum values; no
+///   renaming fields).
+/// - `FILE`: `PACKAGE` plus file-level stability (deleting files, changing package, or moving
+///   messages/enums/services to a different file).
+namespace proto.gen
+
+@derive(Copy, Eq, Show)
+pub enum RuleSet {
+    Wire,
+    WireJson,
+    Package,
+    File,
+}
+
+pub fn RuleSet.parse(name: str) -> Option<RuleSet> {
+    match name {
+        "WIRE" => .Some(.Wire),
+        "WIRE_JSON" => .Some(.WireJson),
+        "PACKAGE" => .Some(.Package),
+        "FILE" => .Some(.File),
+        _ => .None,
+    }
+}
+
+pub fn RuleSet.name(r: RuleSet) -> str {
+    match r {
+        .Wire => "WIRE",
+        .WireJson => "WIRE_JSON",
+        .Package => "PACKAGE",
+        .File => "FILE",
+    }
+}
+
+priv fn RuleSet.rank(r: RuleSet) -> u8 {
+    match r {
+        .Wire => 0,
+        .WireJson => 1,
+        .Package => 2,
+        .File => 3,
+    }
+}
+
+priv fn RuleSet.includes(r: RuleSet, tier: RuleSet) -> bool {
+    r.rank() >= tier.rank()
+}
+
+@derive(Copy, Eq, Show)
+pub enum BreakingCode {
+    FieldRemovedWithoutReserve,
+    FieldTypeIncompatible,
+    FieldCardinalityChanged,
+    FieldPresenceChanged,
+    FieldOneofChanged,
+    FieldPackedChanged,
+    ReservedNumberReused,
+    ReservedRangeRemoved,
+    EnumValueRemovedWithoutReserve,
+    EnumZeroValueChanged,
+    MethodSignatureChanged,
+    MethodStreamingChanged,
+    FieldRemovedWithoutNameReserve,
+    EnumValueRemovedWithoutNameReserve,
+    FieldJsonNameChanged,
+    EnumValueNameChanged,
+    ReservedNameReused,
+    MessageDeleted,
+    EnumDeleted,
+    ServiceDeleted,
+    MethodDeleted,
+    FieldDeleted,
+    EnumValueDeleted,
+    ReservedNameRemoved,
+    FieldNameChanged,
+    FileDeleted,
+    FilePackageChanged,
+    FileMovedType,
+    FileMovedService,
+}
+
+pub fn BreakingCode.rule(c: BreakingCode) -> str {
+    match c {
+        .FieldRemovedWithoutReserve => "FIELD_NO_DELETE_UNLESS_NUMBER_RESERVED",
+        .FieldTypeIncompatible => "FIELD_WIRE_COMPATIBLE_TYPE",
+        .FieldCardinalityChanged => "FIELD_WIRE_COMPATIBLE_CARDINALITY",
+        .FieldPresenceChanged => "FIELD_SAME_PRESENCE",
+        .FieldOneofChanged => "FIELD_SAME_ONEOF",
+        .FieldPackedChanged => "FIELD_SAME_PACKED",
+        .ReservedNumberReused => "RESERVED_NUMBER_NO_REUSE",
+        .ReservedRangeRemoved => "RESERVED_RANGE_NO_DELETE",
+        .EnumValueRemovedWithoutReserve => "ENUM_VALUE_NO_DELETE_UNLESS_NUMBER_RESERVED",
+        .EnumZeroValueChanged => "ENUM_ZERO_VALUE_SAME",
+        .MethodSignatureChanged => "RPC_SAME_SIGNATURE",
+        .MethodStreamingChanged => "RPC_SAME_STREAMING",
+        .FieldRemovedWithoutNameReserve => "FIELD_NO_DELETE_UNLESS_NAME_RESERVED",
+        .EnumValueRemovedWithoutNameReserve => "ENUM_VALUE_NO_DELETE_UNLESS_NAME_RESERVED",
+        .FieldJsonNameChanged => "FIELD_SAME_JSON_NAME",
+        .EnumValueNameChanged => "ENUM_VALUE_SAME_NAME",
+        .ReservedNameReused => "RESERVED_NAME_NO_REUSE",
+        .MessageDeleted => "MESSAGE_NO_DELETE",
+        .EnumDeleted => "ENUM_NO_DELETE",
+        .ServiceDeleted => "SERVICE_NO_DELETE",
+        .MethodDeleted => "RPC_NO_DELETE",
+        .FieldDeleted => "FIELD_NO_DELETE",
+        .EnumValueDeleted => "ENUM_VALUE_NO_DELETE",
+        .ReservedNameRemoved => "RESERVED_NAME_NO_DELETE",
+        .FieldNameChanged => "FIELD_SAME_NAME",
+        .FileDeleted => "FILE_NO_DELETE",
+        .FilePackageChanged => "FILE_SAME_PACKAGE",
+        .FileMovedType => "TYPE_SAME_FILE",
+        .FileMovedService => "SERVICE_SAME_FILE",
+    }
+}
+
+/// One detected breaking change with an actionable repair hint.
+@derive(Eq, Show)
+pub struct BreakingChange {
+    pub code: BreakingCode,
+    pub rule: str,
+    pub location: str,
+    pub message: str,
+    pub help: str,
+}
+
+priv fn push_change(mut out: Vec<BreakingChange>, code: BreakingCode, location: str, message: str, help: str) {
+    out.push(BreakingChange {
+        code,
+        rule: code.rule(),
+        location: location.clone(),
+        message: message.clone(),
+        help: help.clone(),
+    })
+}
+
+/// Binary wire-type equivalence class (`FIELD_WIRE_COMPATIBLE_TYPE`): `int32`/`uint32`/`int64`/
+/// `uint64`/`bool` share varint encoding, `sint32`/`sint64` share zigzag encoding, and
+/// `fixed*`/`sfixed*` share fixed-width encoding. Enums and messages require matching full names.
+priv fn wire_family(type_name: str) -> str {
+    match type_name {
+        "int32" | "int64" | "uint32" | "uint64" | "bool" => "varint",
+        "sint32" | "sint64" => "sint",
+        "fixed32" | "sfixed32" => "fixed32",
+        "fixed64" | "sfixed64" => "fixed64",
+        other => other.clone(),
+    }
+}
+
+/// Wire + ProtoJSON type equivalence class (`FIELD_WIRE_JSON_COMPATIBLE_TYPE`): 32-bit integers are
+/// JSON numbers, 64-bit integers are JSON strings, and `bool`, `sint*`, enums, and messages are
+/// each distinct.
+priv fn wire_json_family(type_name: str) -> str {
+    match type_name {
+        "int32" | "uint32" => "int32",
+        "int64" | "uint64" => "int64",
+        "fixed32" | "sfixed32" => "fixed32",
+        "fixed64" | "sfixed64" => "fixed64",
+        other => other.clone(),
+    }
+}
+
+priv fn types_compatible(old_t: str, new_t: str, rules: RuleSet) -> bool {
+    if old_t == new_t { return true }
+    match rules {
+        .Wire => wire_family(old_t) == wire_family(new_t),
+        .WireJson => wire_json_family(old_t) == wire_json_family(new_t),
+        .Package | .File => false,
+    }
+}
+
+priv fn type_compat_help(rules: RuleSet, is_map: bool) -> str {
+    let kind: str = if is_map { "map key/value types" } else { "field type" }
+    let alt: str = if is_map { "add a new map field" } else { "add a new field number" }
+    match rules {
+        .Wire => "keep wire-compatible ${kind} or ${alt}",
+        .WireJson => "keep wire- and ProtoJSON-compatible ${kind} or ${alt}",
+        .Package | .File => "keep the exact ${kind} under ${rules.name()} or ${alt}",
+    }
+}
+
+priv const BREAKING_INDEX_MIN: u64 = 9
+
+@derive(Copy, Eq)
+priv enum RangeMode { Linear, RawSorted, Merged }
+
+priv struct RangeIndex {
+    priv mode: RangeMode,
+    priv merged: Vec<LockRange>,
+}
+
+priv fn ranges_sorted_disjoint(ranges: Vec<LockRange>) -> bool {
+    let has_prev: bool = false
+    let prev_end: i64 = 0
+    for r in ranges {
+        if r.start > r.end { return false }
+        if has_prev {
+            if prev_end == std.i64.MAX || r.start <= prev_end + 1 { return false }
+        }
+        prev_end = r.end
+        has_prev = true
+    }
+    true
+}
+
+priv fn build_range_index(ranges: Vec<LockRange>) -> RangeIndex {
+    if ranges.len() < BREAKING_INDEX_MIN {
+        return RangeIndex { mode: .Linear, merged: [] }
+    }
+    // `build_lock` already emits sorted ranges; when disjoint and non-adjacent, binary-search
+    // `ranges` directly with zero allocation or sorting.
+    if ranges_sorted_disjoint(ranges) {
+        return RangeIndex { mode: .RawSorted, merged: [] }
+    }
+    let sorted: Vec<LockRange> = Vec.with_capacity<LockRange>(ranges.len())
+    for r in ranges {
+        if r.start <= r.end { sorted.push(r) }
+    }
+    sorted.sort_by({ (a: LockRange, b: LockRange) -> std.Ordering =>
+        if a.start < b.start { .Less }
+        else if a.start > b.start { .Greater }
+        else if a.end < b.end { .Less }
+        else if a.end > b.end { .Greater }
+        else { .Equal }
+    })
+    let merged: Vec<LockRange> = Vec.with_capacity<LockRange>(sorted.len())
+    for r in sorted {
+        let mlen: u64 = merged.len()
+        if mlen > 0 {
+            let prev: LockRange = merged[mlen - 1]
+            let touches: bool = r.start <= prev.end || (prev.end < std.i64.MAX && r.start == prev.end + 1)
+            if touches {
+                if r.end > prev.end {
+                    merged[mlen - 1] = LockRange { start: prev.start, end: r.end }
+                }
+                continue
+            }
+        }
+        merged.push(r)
+    }
+    RangeIndex { mode: .Merged, merged }
+}
+
+priv fn range_slice_contains(xs: Vec<LockRange>, num: i64) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        if xs[mid].start <= num { lo = mid + 1 } else { hi = mid }
+    }
+    lo > 0 && num <= xs[lo - 1].end
+}
+
+priv fn range_slice_covers(xs: Vec<LockRange>, inner: LockRange) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        if xs[mid].start <= inner.start { lo = mid + 1 } else { hi = mid }
+    }
+    lo > 0 && inner.end <= xs[lo - 1].end
+}
+
+priv fn range_contains(ranges: Vec<LockRange>, num: i64) -> bool {
+    for r in ranges {
+        if num >= r.start && num <= r.end { return true }
+    }
+    false
+}
+
+priv fn range_index_contains(idx: RangeIndex, raw: Vec<LockRange>, num: i64) -> bool {
+    match idx.mode {
+        .Linear => range_contains(raw, num),
+        .RawSorted => range_slice_contains(raw, num),
+        .Merged => range_slice_contains(idx.merged, num),
+    }
+}
+
+priv fn ranges_cover(outer: Vec<LockRange>, inner: LockRange) -> bool {
+    let cur: i64 = inner.start
+    while cur <= inner.end {
+        let extended: bool = for r in outer {
+            if cur >= r.start && cur <= r.end {
+                if r.end >= inner.end { return true }
+                cur = r.end + 1
+                break true
+            }
+        } else { false }
+        if !extended { return false }
+    }
+    true
+}
+
+priv fn range_index_covers(idx: RangeIndex, raw: Vec<LockRange>, inner: LockRange) -> bool {
+    if inner.start > inner.end { return true }
+    match idx.mode {
+        .Linear => ranges_cover(raw, inner),
+        .RawSorted => range_slice_covers(raw, inner),
+        .Merged => range_slice_covers(idx.merged, inner),
+    }
+}
+
+priv fn names_contains(names: Vec<str>, target: str) -> bool {
+    for n in names {
+        if n == target { return true }
+    }
+    false
+}
+
+priv fn build_name_set(names: Vec<str>, enable: bool) -> (bool, Set<str>) {
+    if !enable || names.len() < BREAKING_INDEX_MIN {
+        return (false, Set.new<str>())
+    }
+    let s: Set<str> = Set.with_capacity<str>(names.len())
+    for n in names { let _ = s.insert_str_view(n) }
+    (true, s)
+}
+
+priv fn name_set_contains(indexed: bool, set: Set<str>, raw: Vec<str>, target: str) -> bool {
+    if indexed { set.contains_str(target) } else { names_contains(raw, target) }
+}
+
+/// Deterministic O(1)-lookup map from an accepted ProtoJSON field name (`name` or `json_name`) to
+/// the distinct field numbers accepting it.
+priv struct NameBuckets {
+    priv index: Map<str, u64>,
+    priv keys: Vec<str>,
+    priv nums: Vec<Vec<u32>>,
+}
+
+priv fn bucket_add(mut b: NameBuckets, key: str, num: u32) {
+    if b.index.lookup_str(key) is .Some(bi) {
+        let len: u64 = b.nums[bi].len()
+        if len == 0 || b.nums[bi][len - 1] != num {
+            b.nums[bi].push(num)
+        }
+    } else {
+        let bi: u64 = b.keys.len()
+        b.index.insert(key.clone(), bi)
+        b.keys.push(key.clone())
+        b.nums.push([num])
+    }
+}
+
+priv fn index_fields_by_number(fields: Vec<LockField>) -> Map<u32, u64> {
+    let m: Map<u32, u64> = Map.with_capacity<u32, u64>(fields.len())
+    for i in 0..fields.len() {
+        m.insert(fields[i].number, i)
+    }
+    m
+}
+
+priv fn index_accepted_names(fields: Vec<LockField>) -> NameBuckets {
+    let b: NameBuckets = NameBuckets {
+        index: Map.with_capacity<str, u64>(fields.len() * 2),
+        keys: Vec.with_capacity<str>(fields.len() * 2),
+        nums: Vec.with_capacity<Vec<u32>>(fields.len() * 2),
+    }
+    let seen_num: Set<u32> = Set.with_capacity<u32>(fields.len())
+    for f in fields {
+        if !seen_num.insert(f.number) { continue }
+        bucket_add(mut b, f.name, f.number)
+        if f.json_name != f.name {
+            bucket_add(mut b, f.json_name, f.number)
+        }
+    }
+    b
+}
+
+priv fn field_accepts_name(fields: Vec<LockField>, by_num: Map<u32, u64>, num: u32, key: str) -> bool {
+    let .Some(i) = by_num.get_cloned(num) else { return false }
+    fields[i].name == key || fields[i].json_name == key
+}
+
+priv fn field_name_or_num(fields: Vec<LockField>, by_num: Map<u32, u64>, num: u32) -> str {
+    if by_num.get_cloned(num) is .Some(i) { fields[i].name.clone() } else { "#${num}" }
+}
+
+priv fn index_reserved_names(reserved: Vec<str>) -> Map<str, str> {
+    let m: Map<str, str> = Map.with_capacity<str, str>(reserved.len() * 2)
+    for rn in reserved {
+        if !m.contains_str(rn) {
+            m.insert(rn.clone(), rn.clone())
+        }
+    }
+    for rn in reserved {
+        let derived: str = proto_json_name(rn)
+        if derived != rn && !m.contains_str(derived) {
+            m.insert(derived, rn.clone())
+        }
+    }
+    m
+}
+
+/// Checks all newly introduced cross-field ProtoJSON accepted-name collisions and cross-version
+/// reassignments in O(n):
+/// 1. Within `cur`, if multiple distinct field numbers share an accepted name `k`, flag each newly
+///    added field number against the canonical anchor (smallest number that already accepted `k` in
+///    `old`, else smallest overall). Pre-existing collisions where every field already accepted `k`
+///    in `old` are skipped (reflexive).
+/// 2. Across versions, if `old` accepted `k` on some field number and `cur` newly accepts `k` on a
+///    field number that did not accept `k` in `old` (and was not already flagged by step 1), flag
+///    the reassignment.
+/// Returns a `Vec<bool>` parallel to `cur_acc.keys` marking keys newly claimed by at least one
+/// field in `cur`.
+priv fn check_accepted_name_collisions(
+    msg_name: str,
+    old_fields: Vec<LockField>,
+    old_by_num: Map<u32, u64>,
+    old_acc: NameBuckets,
+    cur_fields: Vec<LockField>,
+    cur_by_num: Map<u32, u64>,
+    cur_acc: NameBuckets,
+    mut out: Vec<BreakingChange>,
+) -> Vec<bool> {
+    let kcount: u64 = cur_acc.keys.len()
+    let anchors: Vec<u32> = Vec.with_capacity<u32>(kcount)
+    let newly_claimed: Vec<bool> = Vec.with_capacity<bool>(kcount)
+    for ci in 0..kcount {
+        let k: str = cur_acc.keys[ci]
+        let anchor: u32 = cur_acc.nums[ci][0]
+        let anchor_in_old: bool = false
+        let has_new: bool = false
+        let blen: u64 = cur_acc.nums[ci].len()
+        let in_old_flags: Vec<bool> = Vec.with_capacity<bool>(blen)
+        for cnum in cur_acc.nums[ci] {
+            let in_old: bool = field_accepts_name(old_fields, old_by_num, cnum, k)
+            in_old_flags.push(in_old)
+            if in_old {
+                if !anchor_in_old || cnum < anchor {
+                    anchor = cnum
+                    anchor_in_old = true
+                }
+            } else {
+                has_new = true
+                if !anchor_in_old && cnum < anchor {
+                    anchor = cnum
+                }
+            }
+        }
+        anchors.push(anchor)
+        newly_claimed.push(has_new)
+        // Emit one diagnostic per newly colliding field against the deterministic canonical anchor
+        // so k-way collisions stay O(n) in total work and output (no O(k^2) pair blowup).
+        if blen >= 2 && has_new {
+            let anchor_name: str = field_name_or_num(cur_fields, cur_by_num, anchor)
+            for bi in 0..blen {
+                let cnum: u32 = cur_acc.nums[ci][bi]
+                if cnum == anchor || in_old_flags[bi] { continue }
+                let cname: str = field_name_or_num(cur_fields, cur_by_num, cnum)
+                push_change(mut out, .ReservedNameReused, "${msg_name}.${cname}",
+                    "field '${cname}' (#${cnum}) collides with field '${anchor_name}' (#${anchor}) on accepted JSON name '${k}'",
+                    "choose a field name and JSON name that do not collide with field #${anchor}")
+            }
+        }
+    }
+    for oi in 0..old_acc.keys.len() {
+        let k: str = old_acc.keys[oi]
+        let .Some(ci) = cur_acc.index.lookup_str(k) else { continue }
+        if !newly_claimed[ci] { continue }
+        let old_anchor: u32 = old_acc.nums[oi][0]
+        for onum in old_acc.nums[oi] {
+            if onum < old_anchor { old_anchor = onum }
+        }
+        let multi: bool = cur_acc.nums[ci].len() >= 2
+        let cur_anchor: u32 = anchors[ci]
+        for cnum in cur_acc.nums[ci] {
+            if field_accepts_name(old_fields, old_by_num, cnum, k) { continue }
+            if multi && cnum != cur_anchor { continue }
+            let cname: str = field_name_or_num(cur_fields, cur_by_num, cnum)
+            push_change(mut out, .ReservedNameReused, "${msg_name}.${cname}",
+                "field '${cname}' (#${cnum}) reuses accepted JSON name '${k}' previously belonging to field #${old_anchor}",
+                "do not reassign an existing or removed field's accepted name/JSON name to another field number")
+        }
+    }
+    newly_claimed
+}
+
+priv fn key_newly_claimed(cur_acc: NameBuckets, newly_claimed: Vec<bool>, key: str) -> bool {
+    if cur_acc.index.lookup_str(key) is .Some(ci) { newly_claimed[ci] } else { false }
+}
+
+/// Whether `nf` newly collides with any reserved proto name (directly or via its derived JSON name).
+/// Unchanged `name`/`json_name` values carried by the same field number in `old_fields` are skipped
+/// so a valid baseline (e.g. `reserved "foo_bar"; string fooBar = 1;`) passes against itself.
+priv fn reuses_reserved_field_name(reserved_map: Map<str, str>, old_fields: Vec<LockField>, old_by_num: Map<u32, u64>, nf: LockField) -> Option<str> {
+    let name_unchanged: bool = false
+    let json_unchanged: bool = false
+    if old_by_num.get_cloned(nf.number) is .Some(i) {
+        name_unchanged = old_fields[i].name == nf.name
+        json_unchanged = old_fields[i].json_name == nf.json_name
+    }
+    if !name_unchanged {
+        if reserved_map.lookup_str(nf.name) is .Some(rn) { return .Some(rn) }
+    }
+    if !json_unchanged {
+        if reserved_map.lookup_str(nf.json_name) is .Some(rn) { return .Some(rn) }
+    }
+    .None
+}
+
+priv fn find_enum_value_by_name(values: Vec<LockEnumValue>, name: str) -> Option<u64> {
+    for i in 0..values.len() {
+        if values[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_enum_value_by_number(values: Vec<LockEnumValue>, num: i32) -> Option<u64> {
+    for i in 0..values.len() {
+        if values[i].number == num { return .Some(i) }
+    }
+    .None
+}
+
+priv fn has_enum_value(values: Vec<LockEnumValue>, num: i32, name: str) -> bool {
+    for v in values {
+        if v.number == num && v.name == name { return true }
+    }
+    false
+}
+
+priv fn find_method_by_name(methods: Vec<LockMethod>, name: str) -> Option<u64> {
+    for i in 0..methods.len() {
+        if methods[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_file_by_path(files: Vec<LockFile>, path: str) -> Option<u64> {
+    for i in 0..files.len() {
+        if files[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+priv fn enum_pair_key_into(mut buf: std.bytes.Bytes, num: i32, name: str) {
+    buf.clear()
+    buf.push_i64(num.to_i64())
+    buf.push_byte(':')
+    buf.push_str(name)
+}
+
+priv struct EnumValueIndex {
+    priv indexed: bool,
+    priv has_dup_name: bool,
+    priv first_by_num: Map<i32, u64>,
+    priv first_by_name: Map<str, u64>,
+    priv pairs: Set<str>,
+}
+
+priv fn build_enum_value_index(values: Vec<LockEnumValue>, need_names: bool) -> EnumValueIndex {
+    if values.len() < BREAKING_INDEX_MIN {
+        return EnumValueIndex {
+            indexed: false,
+            has_dup_name: false,
+            first_by_num: Map.new<i32, u64>(),
+            first_by_name: Map.new<str, u64>(),
+            pairs: Set.new<str>(),
+        }
+    }
+    let n: u64 = values.len()
+    let by_num: Map<i32, u64> = Map.with_capacity<i32, u64>(n)
+    let by_name: Map<str, u64> = Map.with_capacity<str, u64>(if need_names { n } else { 0 })
+    let has_dup_name: bool = false
+    for i in 0..n {
+        let v = values[i]
+        if by_num.get_cloned(v.number) is .None {
+            by_num.insert(v.number, i)
+        }
+        if need_names {
+            if !by_name.contains_str(v.name) {
+                by_name.insert_str_view(v.name, i)
+            } else {
+                has_dup_name = true
+            }
+        }
+    }
+    // Valid proto enums have unique value names, so `first_by_name` alone verifies `(number, name)`
+    // in O(1) without allocating formatted `"num:name"` keys. Fall back to `pairs` only if a
+    // lockfile repeats an enum value name across multiple entries.
+    let pairs: Set<str> = if has_dup_name { Set.with_capacity<str>(n) } else { Set.new<str>() }
+    if has_dup_name {
+        for v in values {
+            let _ = pairs.insert("${v.number}:${v.name}")
+        }
+    }
+    EnumValueIndex { indexed: true, has_dup_name, first_by_num: by_num, first_by_name: by_name, pairs }
+}
+
+priv fn enum_find_by_num(idx: EnumValueIndex, values: Vec<LockEnumValue>, num: i32) -> Option<u64> {
+    if idx.indexed { idx.first_by_num.get_cloned(num) } else { find_enum_value_by_number(values, num) }
+}
+
+priv fn enum_find_by_name(idx: EnumValueIndex, values: Vec<LockEnumValue>, name: str) -> Option<u64> {
+    if idx.indexed { idx.first_by_name.lookup_str(name) } else { find_enum_value_by_name(values, name) }
+}
+
+priv fn enum_has_pair(idx: EnumValueIndex, values: Vec<LockEnumValue>, num: i32, name: str, mut probe: std.bytes.Bytes) -> bool {
+    if !idx.indexed { return has_enum_value(values, num, name) }
+    if !idx.has_dup_name {
+        return match idx.first_by_name.lookup_str(name) {
+            .Some(i) => values[i].number == num,
+            .None => false,
+        }
+    }
+    enum_pair_key_into(mut probe, num, name)
+    idx.pairs.contains_bytes(probe.view_of())
+}
+
+priv fn index_messages(lock: ProtoLock) -> Map<str, (u64, u64)> {
+    let total: u64 = 0
+    for f in lock.files { total += f.messages.len() }
+    let m: Map<str, (u64, u64)> = Map.with_capacity<str, (u64, u64)>(total)
+    for fi in 0..lock.files.len() {
+        let msgs = lock.files[fi].messages
+        for mi in 0..msgs.len() {
+            m.insert_str_view(msgs[mi].full_name, (fi, mi))
+        }
+    }
+    m
+}
+
+priv fn index_enums(lock: ProtoLock) -> Map<str, (u64, u64)> {
+    let total: u64 = 0
+    for f in lock.files { total += f.enums.len() }
+    let m: Map<str, (u64, u64)> = Map.with_capacity<str, (u64, u64)>(total)
+    for fi in 0..lock.files.len() {
+        let enums = lock.files[fi].enums
+        for ei in 0..enums.len() {
+            m.insert_str_view(enums[ei].full_name, (fi, ei))
+        }
+    }
+    m
+}
+
+priv fn index_services(lock: ProtoLock) -> Map<str, (u64, u64)> {
+    let total: u64 = 0
+    for f in lock.files { total += f.services.len() }
+    let m: Map<str, (u64, u64)> = Map.with_capacity<str, (u64, u64)>(total)
+    for fi in 0..lock.files.len() {
+        let svcs = lock.files[fi].services
+        for si in 0..svcs.len() {
+            m.insert_str_view(svcs[si].full_name, (fi, si))
+        }
+    }
+    m
+}
+
+priv fn index_files(files: Vec<LockFile>, enable: bool) -> (bool, Map<str, u64>) {
+    if !enable || files.len() < BREAKING_INDEX_MIN {
+        return (false, Map.new<str, u64>())
+    }
+    let m: Map<str, u64> = Map.with_capacity<str, u64>(files.len())
+    for i in 0..files.len() {
+        if !m.contains_str(files[i].path) {
+            m.insert_str_view(files[i].path, i)
+        }
+    }
+    (true, m)
+}
+
+/// True when `old` and `cur` are identical in all breaking-checked fields, have strictly increasing
+/// (hence unique) field numbers, and carry no field number inside `old.reserved_ranges`. Lets
+/// `check_message_pair` skip allocating maps, sets, and `NameBuckets` on unchanged messages while
+/// staying exact on hand-built locks with duplicate field numbers or self-conflicting reservations.
+priv fn lock_message_unchanged_safe(old: LockMessage, cur: LockMessage) -> bool {
+    let nf: u64 = old.fields.len()
+    if nf != cur.fields.len()
+        || old.reserved_ranges.len() != cur.reserved_ranges.len()
+        || old.reserved_names.len() != cur.reserved_names.len() {
+        return false
+    }
+    let has_prev: bool = false
+    let prev_num: u32 = 0
+    for i in 0..nf {
+        let f = old.fields[i]
+        if has_prev && f.number <= prev_num { return false }
+        if f != cur.fields[i] { return false }
+        prev_num = f.number
+        has_prev = true
+    }
+    if old.reserved_ranges != cur.reserved_ranges || old.reserved_names != cur.reserved_names {
+        return false
+    }
+    if old.reserved_ranges.len() > 0 && nf > 0 {
+        let idx: RangeIndex = build_range_index(old.reserved_ranges)
+        for f in old.fields {
+            if range_index_contains(idx, old.reserved_ranges, f.number.to_i64()) { return false }
+        }
+    }
+    true
+}
+
+/// True when `old` and `cur` carry identical values and reservations and no value number falls in
+/// `old.reserved_ranges`. Safe even with enum aliases or duplicate value names.
+priv fn lock_enum_unchanged_safe(old: LockEnum, cur: LockEnum) -> bool {
+    if old.values != cur.values
+        || old.reserved_ranges != cur.reserved_ranges
+        || old.reserved_names != cur.reserved_names {
+        return false
+    }
+    if old.reserved_ranges.len() > 0 && old.values.len() > 0 {
+        let idx: RangeIndex = build_range_index(old.reserved_ranges)
+        for v in old.values {
+            if range_index_contains(idx, old.reserved_ranges, v.number.to_i64()) { return false }
+        }
+    }
+    true
+}
+
+/// True when `old` and `cur` have identical methods with strictly increasing (hence unique) names.
+priv fn lock_service_unchanged_safe(old: LockService, cur: LockService) -> bool {
+    let nm: u64 = old.methods.len()
+    if nm != cur.methods.len() { return false }
+    for i in 0..nm {
+        if i > 0 && !(old.methods[i - 1].name.cmp(old.methods[i].name) is .Less) { return false }
+        if old.methods[i] != cur.methods[i] { return false }
+    }
+    true
+}
+
+priv fn check_message_pair(old: LockMessage, cur: LockMessage, rules: RuleSet, mut out: Vec<BreakingChange>) {
+    if lock_message_unchanged_safe(old, cur) { return }
+    // 1. Old reserved ranges/names must remain reserved and never be reused.
+    let old_range_idx: RangeIndex = build_range_index(old.reserved_ranges)
+    let cur_range_idx: RangeIndex = build_range_index(cur.reserved_ranges)
+    for rr in old.reserved_ranges {
+        if !range_index_covers(cur_range_idx, cur.reserved_ranges, rr) {
+            push_change(mut out, .ReservedRangeRemoved, old.full_name,
+                "reserved range ${rr.start}..=${rr.end} was removed",
+                "keep the reserved range so deleted field numbers cannot be reused")
+        }
+    }
+    let old_by_num: Map<u32, u64> = index_fields_by_number(old.fields)
+    let cur_by_num: Map<u32, u64> = index_fields_by_number(cur.fields)
+    let check_json: bool = rules.includes(.WireJson)
+    let old_reserved_map: Map<str, str> = if check_json { index_reserved_names(old.reserved_names) } else { Map.new<str, str>() }
+    let cur_reserved_set: Set<str> = Set.with_capacity<str>(if check_json { cur.reserved_names.len() } else { 0 })
+    let cur_acc: NameBuckets = NameBuckets { index: Map.new<str, u64>(), keys: [], nums: [] }
+    let newly_claimed: Vec<bool> = []
+    if check_json {
+        for rn in cur.reserved_names { let _ = cur_reserved_set.insert_str_view(rn) }
+        for rn in old.reserved_names {
+            if !cur_reserved_set.contains_str(rn) {
+                push_change(mut out, .ReservedNameRemoved, old.full_name,
+                    "reserved name '${rn}' was removed",
+                    "keep `reserved \"${rn}\";` (or `reserved ${rn};` in Edition 2024)")
+            }
+        }
+        let old_acc: NameBuckets = index_accepted_names(old.fields)
+        cur_acc = index_accepted_names(cur.fields)
+        newly_claimed = check_accepted_name_collisions(cur.full_name, old.fields, old_by_num, old_acc, cur.fields, cur_by_num, cur_acc, mut out)
+    }
+    for nf in cur.fields {
+        if range_index_contains(old_range_idx, old.reserved_ranges, nf.number.to_i64()) {
+            push_change(mut out, .ReservedNumberReused, "${cur.full_name}.${nf.name}",
+                "field '${nf.name}' reuses reserved field number ${nf.number}",
+                "pick a fresh field number outside reserved ranges")
+        }
+        if check_json {
+            if reuses_reserved_field_name(old_reserved_map, old.fields, old_by_num, nf) is .Some(rn) {
+                push_change(mut out, .ReservedNameReused, "${cur.full_name}.${nf.name}",
+                    "field '${nf.name}' (JSON '${nf.json_name}') reuses reserved field name '${rn}'",
+                    "choose a different field name and JSON name")
+            }
+        }
+    }
+
+    // 2. Compare old fields by field number (detects renames cleanly).
+    for of in old.fields {
+        let loc: str = "${old.full_name}.${of.name}"
+        match cur_by_num.get_cloned(of.number) {
+            .None => {
+                if !range_index_contains(cur_range_idx, cur.reserved_ranges, of.number.to_i64()) {
+                    push_change(mut out, .FieldRemovedWithoutReserve, loc,
+                        "field '${of.name}' (#${of.number}) was removed without reserving its number",
+                        "add `reserved ${of.number};` (and reserve '${of.name}') or restore field #${of.number}")
+                }
+                if check_json {
+                    // Check `of.name` and explicit `of.json_name` independently so reassigning one
+                    // (flagged above by `check_accepted_name_collisions`) does not hide the other
+                    // being dropped without a `reserved` entry.
+                    let name_reused: bool = key_newly_claimed(cur_acc, newly_claimed, of.name)
+                    if !name_reused && !cur_reserved_set.contains_str(of.name) {
+                        push_change(mut out, .FieldRemovedWithoutNameReserve, loc,
+                            "field '${of.name}' (#${of.number}) was removed without reserving its name",
+                            "add `reserved \"${of.name}\";` (and reserve #${of.number}) or restore field #${of.number}")
+                    }
+                    if of.json_name != of.name && of.json_name != proto_json_name(of.name)
+                        && !key_newly_claimed(cur_acc, newly_claimed, of.json_name)
+                        && !cur_reserved_set.contains_str(of.json_name) {
+                        if !valid_ident(of.json_name) {
+                            push_change(mut out, .FieldRemovedWithoutNameReserve, loc,
+                                "field '${of.name}' (#${of.number}) has explicit JSON name '${of.json_name}' which cannot be reserved in .proto",
+                                "keep and deprecate field #${of.number} under ${rules.name()} so JSON name '${of.json_name}' cannot be reused")
+                        } else {
+                            push_change(mut out, .FieldRemovedWithoutNameReserve, loc,
+                                "field '${of.name}' (#${of.number}) was removed without reserving its explicit JSON name '${of.json_name}'",
+                                "add `reserved \"${of.json_name}\";` or restore field #${of.number}")
+                        }
+                    }
+                }
+                if rules.includes(.Package) {
+                    push_change(mut out, .FieldDeleted, loc,
+                        "field '${of.name}' (#${of.number}) was deleted",
+                        "deprecate the field instead of deleting it under ${rules.name()}")
+                }
+            },
+            .Some(idx) => {
+                let nf: LockField = cur.fields[idx]
+                let old_is_rep: bool = of.label == "repeated" || of.label == "map"
+                let new_is_rep: bool = nf.label == "repeated" || nf.label == "map"
+                if old_is_rep != new_is_rep || (of.label == "map") != (nf.label == "map") {
+                    push_change(mut out, .FieldCardinalityChanged, loc,
+                        "field #${of.number} changed label from '${of.label}' to '${nf.label}'",
+                        "keep cardinality compatible or allocate a new field number")
+                } else if of.label != nf.label {
+                    push_change(mut out, .FieldPresenceChanged, loc,
+                        "field #${of.number} changed presence from '${of.label}' to '${nf.label}'",
+                        "preserve field presence (`singular` vs `optional`) or allocate a new field number")
+                }
+                if of.label == "map" && nf.label == "map" {
+                    if !types_compatible(of.map_key, nf.map_key, rules) || !types_compatible(of.map_value, nf.map_value, rules) {
+                        push_change(mut out, .FieldTypeIncompatible, loc,
+                            "map field #${of.number} changed from map<${of.map_key}, ${of.map_value}> to map<${nf.map_key}, ${nf.map_value}> (incompatible under ${rules.name()})",
+                            type_compat_help(rules, true))
+                    }
+                } else if of.label != "map" && nf.label != "map" && !types_compatible(of.type_name, nf.type_name, rules) {
+                    push_change(mut out, .FieldTypeIncompatible, loc,
+                        "field #${of.number} changed type from '${of.type_name}' to '${nf.type_name}' (incompatible under ${rules.name()})",
+                        type_compat_help(rules, false))
+                }
+                if of.oneof != nf.oneof {
+                    push_change(mut out, .FieldOneofChanged, loc,
+                        "field #${of.number} moved between oneofs ('${of.oneof}' -> '${nf.oneof}')",
+                        "do not move an existing field into, out of, or across oneofs")
+                }
+                // Both proto3 and edition 2024 pack repeated numeric fields by default.
+                if (of.packed is .Some(false)) != (nf.packed is .Some(false)) {
+                    push_change(mut out, .FieldPackedChanged, loc,
+                        "repeated field #${of.number} changed packed encoding",
+                        "keep the existing packed option on field #${of.number}")
+                }
+                if check_json && of.json_name != nf.json_name {
+                    push_change(mut out, .FieldJsonNameChanged, loc,
+                        "field #${of.number} changed JSON name from '${of.json_name}' to '${nf.json_name}'",
+                        "preserve the field's JSON name or add a new field")
+                }
+                if rules.includes(.Package) && of.name != nf.name {
+                    push_change(mut out, .FieldNameChanged, loc,
+                        "field #${of.number} was renamed from '${of.name}' to '${nf.name}'",
+                        "keep the original name '${of.name}' under ${rules.name()}")
+                }
+            },
+        }
+    }
+}
+
+priv fn check_enum_pair(old: LockEnum, cur: LockEnum, rules: RuleSet, mut out: Vec<BreakingChange>) {
+    if lock_enum_unchanged_safe(old, cur) { return }
+    let check_json: bool = rules.includes(.WireJson)
+    let old_range_idx: RangeIndex = build_range_index(old.reserved_ranges)
+    let cur_range_idx: RangeIndex = build_range_index(cur.reserved_ranges)
+    for rr in old.reserved_ranges {
+        if !range_index_covers(cur_range_idx, cur.reserved_ranges, rr) {
+            push_change(mut out, .ReservedRangeRemoved, old.full_name,
+                "reserved enum range ${rr.start}..=${rr.end} was removed",
+                "keep the reserved range so removed enum numbers cannot be reused")
+        }
+    }
+    let (cur_res_ok, cur_res_set): (bool, Set<str>) = build_name_set(cur.reserved_names, check_json)
+    let (old_res_ok, old_res_set): (bool, Set<str>) = build_name_set(old.reserved_names, check_json)
+    if check_json {
+        for rn in old.reserved_names {
+            if !name_set_contains(cur_res_ok, cur_res_set, cur.reserved_names, rn) {
+                push_change(mut out, .ReservedNameRemoved, old.full_name,
+                    "reserved enum name '${rn}' was removed",
+                    "keep `reserved \"${rn}\";` (or `reserved ${rn};` in Edition 2024)")
+            }
+        }
+    }
+    let old_val_idx: EnumValueIndex = build_enum_value_index(old.values, check_json && old.reserved_names.len() > 0)
+    let cur_val_idx: EnumValueIndex = build_enum_value_index(cur.values, true)
+    let probe: std.bytes.Bytes = std.bytes.Bytes.new()
+    for nv in cur.values {
+        if range_index_contains(old_range_idx, old.reserved_ranges, nv.number.to_i64()) {
+            push_change(mut out, .ReservedNumberReused, "${cur.full_name}.${nv.name}",
+                "enum value '${nv.name}' reuses reserved number ${nv.number}",
+                "pick an unused enum number")
+        }
+        if check_json && name_set_contains(old_res_ok, old_res_set, old.reserved_names, nv.name)
+            && !enum_has_pair(old_val_idx, old.values, nv.number, nv.name, mut probe) {
+            push_change(mut out, .ReservedNameReused, "${cur.full_name}.${nv.name}",
+                "enum value '${nv.name}' reuses reserved name '${nv.name}'",
+                "pick a different enum value name")
+        }
+    }
+    for ov in old.values {
+        let loc: str = "${old.full_name}.${ov.name}"
+        let is_primary: bool = match enum_find_by_num(old_val_idx, old.values, ov.number) {
+            .Some(i) => old.values[i].name == ov.name,
+            .None => false,
+        }
+        if enum_has_pair(cur_val_idx, cur.values, ov.number, ov.name, mut probe) {
+            if is_primary {
+                if enum_find_by_num(cur_val_idx, cur.values, ov.number) is .Some(ci) {
+                    let cur_primary: str = cur.values[ci].name
+                    if cur_primary != ov.name {
+                        if ov.number == 0 {
+                            push_change(mut out, .EnumZeroValueChanged, loc,
+                                "enum primary zero value changed from '${ov.name}' to '${cur_primary}'",
+                                "keep '${ov.name}' as the first (default) zero enum value")
+                        } else if check_json {
+                            push_change(mut out, .EnumValueNameChanged, loc,
+                                "enum primary name for value ${ov.number} changed from '${ov.name}' to '${cur_primary}'",
+                                "keep '${ov.name}' declared first for value ${ov.number} and append aliases after it")
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        match enum_find_by_num(cur_val_idx, cur.values, ov.number) {
+            .None => {
+                if !range_index_contains(cur_range_idx, cur.reserved_ranges, ov.number.to_i64()) {
+                    push_change(mut out, .EnumValueRemovedWithoutReserve, loc,
+                        "enum value '${ov.name}' (${ov.number}) was removed without reserving its number",
+                        "add `reserved ${ov.number};` or restore '${ov.name}'")
+                }
+                if check_json {
+                    if enum_find_by_name(cur_val_idx, cur.values, ov.name) is .Some(ni) {
+                        let moved_num: i32 = cur.values[ni].number
+                        push_change(mut out, .EnumValueNameChanged, loc,
+                            "enum value name '${ov.name}' moved from ${ov.number} to ${moved_num}",
+                            "keep '${ov.name}' mapped to ${ov.number} and assign a new name for ${moved_num}")
+                    } else if !name_set_contains(cur_res_ok, cur_res_set, cur.reserved_names, ov.name) {
+                        push_change(mut out, .EnumValueRemovedWithoutNameReserve, loc,
+                            "enum value '${ov.name}' (${ov.number}) was removed without reserving its name",
+                            "add `reserved \"${ov.name}\";` (and reserve ${ov.number}) or restore '${ov.name}'")
+                    }
+                }
+                if rules.includes(.Package) {
+                    push_change(mut out, .EnumValueDeleted, loc,
+                        "enum value '${ov.name}' (${ov.number}) was deleted",
+                        "keep the enum value under ${rules.name()}")
+                }
+            },
+            .Some(idx) => {
+                let nv: LockEnumValue = cur.values[idx]
+                if is_primary && ov.number == 0 {
+                    push_change(mut out, .EnumZeroValueChanged, loc,
+                        "enum zero value changed from '${ov.name}' to '${nv.name}'",
+                        "keep the default (0) enum value name unchanged")
+                } else if check_json {
+                    push_change(mut out, .EnumValueNameChanged, loc,
+                        "enum value ${ov.number} was renamed or alias '${ov.name}' was removed (now '${nv.name}')",
+                        "keep '${ov.name}' (using `option allow_alias = true;` if adding a new name)")
+                }
+            },
+        }
+    }
+}
+
+priv fn check_service_pair(old: LockService, cur: LockService, rules: RuleSet, mut out: Vec<BreakingChange>) {
+    if lock_service_unchanged_safe(old, cur) { return }
+    let idx_methods: bool = cur.methods.len() >= BREAKING_INDEX_MIN
+    let cur_by_name: Map<str, u64> = Map.with_capacity<str, u64>(if idx_methods { cur.methods.len() } else { 0 })
+    if idx_methods {
+        for i in 0..cur.methods.len() {
+            if !cur_by_name.contains_str(cur.methods[i].name) {
+                cur_by_name.insert_str_view(cur.methods[i].name, i)
+            }
+        }
+    }
+    for om in old.methods {
+        let loc: str = "${old.full_name}.${om.name}"
+        let found: Option<u64> = if idx_methods { cur_by_name.lookup_str(om.name) } else { find_method_by_name(cur.methods, om.name) }
+        match found {
+            .None => {
+                if rules.includes(.Package) {
+                    push_change(mut out, .MethodDeleted, loc,
+                        "RPC method '${om.name}' was deleted",
+                        "keep '${om.name}' or bump the service package version")
+                }
+            },
+            .Some(idx) => {
+                let nm: LockMethod = cur.methods[idx]
+                if om.input != nm.input || om.output != nm.output {
+                    push_change(mut out, .MethodSignatureChanged, loc,
+                        "RPC '${om.name}' changed signature from (${om.input}) -> (${om.output}) to (${nm.input}) -> (${nm.output})",
+                        "keep request/response types unchanged or add a new RPC method")
+                }
+                if om.client_streaming != nm.client_streaming || om.server_streaming != nm.server_streaming {
+                    push_change(mut out, .MethodStreamingChanged, loc,
+                        "RPC '${om.name}' changed streaming mode",
+                        "keep client/server streaming flags unchanged or add a new RPC method")
+                }
+            },
+        }
+    }
+}
+
+/// Compares `current` against `baseline` under `rules` and returns all breaking changes in
+/// deterministic order.
+pub fn check_breaking(baseline: ProtoLock, current: ProtoLock, rules: RuleSet) -> Vec<BreakingChange> {
+    let out: Vec<BreakingChange> = []
+    let check_json: bool = rules.includes(.WireJson)
+    let check_file: bool = rules.includes(.File)
+    let (cur_files_ok, cur_files_idx): (bool, Map<str, u64>) = index_files(current.files, check_file)
+    let cur_msgs: Map<str, (u64, u64)> = index_messages(current)
+    let cur_enums: Map<str, (u64, u64)> = index_enums(current)
+    let cur_svcs: Map<str, (u64, u64)> = index_services(current)
+    let base_msgs: Set<str> = Set.with_capacity<str>(if check_json { cur_msgs.len() } else { 0 })
+
+    for bf in baseline.files {
+        if check_file {
+            let found_file: Option<u64> = if cur_files_ok { cur_files_idx.lookup_str(bf.path) } else { find_file_by_path(current.files, bf.path) }
+            match found_file {
+                .None => push_change(mut out, .FileDeleted, bf.path,
+                    "file '${bf.path}' was deleted",
+                    "restore '${bf.path}' or use `--rules PACKAGE` if only package stability is required"),
+                .Some(fi) => {
+                    let cf = current.files[fi]
+                    if bf.package != cf.package {
+                        push_change(mut out, .FilePackageChanged, bf.path,
+                            "file '${bf.path}' changed package from '${bf.package}' to '${cf.package}'",
+                            "keep the original package '${bf.package}'")
+                    }
+                },
+            }
+        }
+        for bm in bf.messages {
+            if check_json { let _ = base_msgs.insert_str_view(bm.full_name) }
+            match cur_msgs.lookup_str(bm.full_name) {
+                .None => if rules.includes(.Package) {
+                    push_change(mut out, .MessageDeleted, bm.full_name,
+                        "message '${bm.full_name}' was deleted",
+                        "restore '${bm.full_name}' or bump the package version")
+                },
+                .Some((fi, mi)) => {
+                    let cfile = current.files[fi]
+                    if check_file && cfile.path != bf.path {
+                        push_change(mut out, .FileMovedType, bm.full_name,
+                            "message '${bm.full_name}' moved from '${bf.path}' to '${cfile.path}'",
+                            "keep '${bm.full_name}' in '${bf.path}' or check with `--rules PACKAGE`")
+                    }
+                    check_message_pair(bm, cfile.messages[mi], rules, mut out)
+                },
+            }
+        }
+        for be in bf.enums {
+            match cur_enums.lookup_str(be.full_name) {
+                .None => if rules.includes(.Package) {
+                    push_change(mut out, .EnumDeleted, be.full_name,
+                        "enum '${be.full_name}' was deleted",
+                        "restore '${be.full_name}' or bump the package version")
+                },
+                .Some((fi, ei)) => {
+                    let cfile = current.files[fi]
+                    if check_file && cfile.path != bf.path {
+                        push_change(mut out, .FileMovedType, be.full_name,
+                            "enum '${be.full_name}' moved from '${bf.path}' to '${cfile.path}'",
+                            "keep '${be.full_name}' in '${bf.path}' or check with `--rules PACKAGE`")
+                    }
+                    check_enum_pair(be, cfile.enums[ei], rules, mut out)
+                },
+            }
+        }
+        for bs in bf.services {
+            match cur_svcs.lookup_str(bs.full_name) {
+                .None => if rules.includes(.Package) {
+                    push_change(mut out, .ServiceDeleted, bs.full_name,
+                        "service '${bs.full_name}' was deleted",
+                        "restore '${bs.full_name}' or bump the package version")
+                },
+                .Some((fi, si)) => {
+                    let cfile = current.files[fi]
+                    if check_file && cfile.path != bf.path {
+                        push_change(mut out, .FileMovedService, bs.full_name,
+                            "service '${bs.full_name}' moved from '${bf.path}' to '${cfile.path}'",
+                            "keep '${bs.full_name}' in '${bf.path}' or check with `--rules PACKAGE`")
+                    }
+                    check_service_pair(bs, cfile.services[si], rules, mut out)
+                },
+            }
+        }
+    }
+
+    // Also check newly added messages (including nested messages, which are flattened into
+    // `LockFile.messages`, and messages in newly added files) against an empty field baseline.
+    if check_json {
+        let empty_fields: Vec<LockField> = []
+        let empty_by_num: Map<u32, u64> = Map.new<u32, u64>()
+        let empty_acc: NameBuckets = NameBuckets { index: Map.new<str, u64>(), keys: [], nums: [] }
+        for cf in current.files {
+            for cm in cf.messages {
+                if !base_msgs.contains_str(cm.full_name) {
+                    let c_by_num: Map<u32, u64> = index_fields_by_number(cm.fields)
+                    let c_acc: NameBuckets = index_accepted_names(cm.fields)
+                    let _ = check_accepted_name_collisions(cm.full_name, empty_fields, empty_by_num, empty_acc, cm.fields, c_by_num, c_acc, mut out)
+                }
+            }
+        }
+    }
+
+    out.sort_by({ (a: BreakingChange, b: BreakingChange) -> std.Ordering =>
+        let c1: std.Ordering = a.location.cmp(b.location)
+        if !(c1 is .Equal) { return c1 }
+        let c2: std.Ordering = a.rule.cmp(b.rule)
+        if !(c2 is .Equal) { return c2 }
+        a.message.cmp(b.message)
+    })
+    out
+}
+
+/// Formats breaking changes as stable diagnostic lines with indented `help:` hints.
+pub fn render_breaking(changes: Vec<BreakingChange>) -> str {
+    let out: str = ""
+    for i in 0..changes.len() {
+        if i > 0 { out.push("\n") }
+        let ch: BreakingChange = changes[i]
+        out.push("${ch.location}: breaking[${ch.rule}]: ${ch.message}")
+        if ch.help.len() > 0 {
+            out.push("\n  help: ${ch.help}")
+        }
+    }
+    out
+}

@@ -1,0 +1,771 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// RFC 2104 HMAC over FIPS 180-4 SHA-1, SHA-256, SHA-384, and SHA-512, built on `std.crypto.{sha1,Sha256,Sha384,Sha512}`.
+///
+/// Pure Blood, zero heap allocations, with DSE-proof stack zeroization (`std.mem.volatile_zero`,
+/// `Sha*.wipe`, and unrolled opaque word wipes) on key blocks, ipad/opad buffers, inner digests,
+/// temporary finish states, and finished or wiped MAC states. All explicit stack locals holding
+/// key-derived material are wiped before return; clearing CPU registers, LLVM backend spill slots,
+/// and unoptimized (`--dev` / `-O0`) aggregate-copy scratch slots is best-effort. Constant-time
+/// tag verification (`hmac_sha*_verify`) delegates to [[ct_eq_fixed]].
+///
+/// Tests: `hmac_tests.blood`, `pkg/tls/sha2_tests.blood`.
+namespace std.crypto;
+
+/// HMAC-SHA-1 tag length in bytes (RFC 2104 / FIPS 180-4).
+pub const HMAC_SHA1_LEN: u64 = 20
+/// HMAC-SHA-256 tag length in bytes (RFC 2104 / FIPS 180-4).
+pub const HMAC_SHA256_LEN: u64 = 32
+/// HMAC-SHA-384 tag length in bytes (RFC 2104 / FIPS 180-4).
+pub const HMAC_SHA384_LEN: u64 = 48
+/// HMAC-SHA-512 tag length in bytes (RFC 2104 / FIPS 180-4).
+pub const HMAC_SHA512_LEN: u64 = 64
+
+priv const HMAC_SHA1_BLOCK: u64 = 64
+priv const HMAC_SHA256_BLOCK: u64 = 64
+priv const HMAC_SHA512_BLOCK: u64 = 128
+priv const HMAC_IPAD: u8 = 0x36u8
+priv const HMAC_OPAD: u8 = 0x5cu8
+priv const HMAC_PAD_FIRST_16: [u8; 16] = [
+    0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+priv const HMAC_OUTER_PAD_HI_16: [u8; 16] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 0u8,
+]
+
+@inline @overflow(wrap)
+priv fn hmac_zero_64(mut buf: [u8], off: u64) requires off + 64 <= buf.len {
+    let z: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+    std.simd.u8x16.store(z, mut buf, off)
+    std.simd.u8x16.store(z, mut buf, off + 16)
+    std.simd.u8x16.store(z, mut buf, off + 32)
+    std.simd.u8x16.store(z, mut buf, off + 48)
+}
+
+@inline @overflow(wrap)
+priv fn hmac_xor_64(mut buf: [u8], off: u64, mask: simd<u8, 16>) requires off + 64 <= buf.len {
+    std.simd.u8x16.store(std.simd.u8x16.load(buf, off) ^ mask, mut buf, off)
+    std.simd.u8x16.store(std.simd.u8x16.load(buf, off + 16) ^ mask, mut buf, off + 16)
+    std.simd.u8x16.store(std.simd.u8x16.load(buf, off + 32) ^ mask, mut buf, off + 32)
+    std.simd.u8x16.store(std.simd.u8x16.load(buf, off + 48) ^ mask, mut buf, off + 48)
+}
+
+@inline @overflow(wrap)
+priv fn hmac_store_u32_5_be(st: [u32; 5], mut out: [u8], off: u64) requires off + 20 <= out.len {
+    std.bytes.store_u64_le_slice(mut out, off, st[0].swap_bytes().to_u64() | (st[1].swap_bytes().to_u64() << 32))
+    std.bytes.store_u64_le_slice(mut out, off + 8, st[2].swap_bytes().to_u64() | (st[3].swap_bytes().to_u64() << 32))
+    std.bytes.store_u32_le_slice(mut out, off + 16, st[4].swap_bytes())
+}
+
+@inline @overflow(wrap)
+priv fn hmac_store_u32_8_be(st: [u32; 8], mut out: [u8], off: u64) requires off + 32 <= out.len {
+    std.bytes.store_u64_le_slice(mut out, off, st[0].swap_bytes().to_u64() | (st[1].swap_bytes().to_u64() << 32))
+    std.bytes.store_u64_le_slice(mut out, off + 8, st[2].swap_bytes().to_u64() | (st[3].swap_bytes().to_u64() << 32))
+    std.bytes.store_u64_le_slice(mut out, off + 16, st[4].swap_bytes().to_u64() | (st[5].swap_bytes().to_u64() << 32))
+    std.bytes.store_u64_le_slice(mut out, off + 24, st[6].swap_bytes().to_u64() | (st[7].swap_bytes().to_u64() << 32))
+}
+
+
+/// Writes `ipad`-XORed normalized SHA-256 key block into `buf[0..64]`.
+@inline @overflow(wrap)
+priv fn hmac_key_sha256(key: [u8], mut buf: [u8]) requires buf.len >= 64 {
+    let ipad: simd<u8, 16> = std.simd.u8x16.splat(HMAC_IPAD)
+    if key.len == 32 {
+        std.simd.u8x16.store(std.simd.u8x16.load(key, 0) ^ ipad, mut buf, 0)
+        std.simd.u8x16.store(std.simd.u8x16.load(key, 16) ^ ipad, mut buf, 16)
+        std.simd.u8x16.store(ipad, mut buf, 32)
+        std.simd.u8x16.store(ipad, mut buf, 48)
+    } else if key.len > 64 {
+        sha256_into(key, mut buf[0..32])
+        std.simd.u8x16.store(std.simd.u8x16.load(buf, 0) ^ ipad, mut buf, 0)
+        std.simd.u8x16.store(std.simd.u8x16.load(buf, 16) ^ ipad, mut buf, 16)
+        std.simd.u8x16.store(ipad, mut buf, 32)
+        std.simd.u8x16.store(ipad, mut buf, 48)
+    } else {
+        sha512_copy_lt128(mut buf, 0, key)
+        hmac_xor_64(mut buf, 0, ipad)
+    }
+}
+
+/// Writes `ipad`-XORed normalized SHA-384/512 key block into `buf[0..128]`.
+@inline @overflow(wrap)
+priv fn hmac_key_sha512(iv: [u64; 8], words: u64, key: [u8], mut buf: [u8])
+    requires (words == 6 || words == 8) && buf.len >= 128 {
+    let ipad: simd<u8, 16> = std.simd.u8x16.splat(HMAC_IPAD)
+    if key.len == 64 {
+        std.simd.u8x16.store(std.simd.u8x16.load(key, 0) ^ ipad, mut buf, 0)
+        std.simd.u8x16.store(std.simd.u8x16.load(key, 16) ^ ipad, mut buf, 16)
+        std.simd.u8x16.store(std.simd.u8x16.load(key, 32) ^ ipad, mut buf, 32)
+        std.simd.u8x16.store(std.simd.u8x16.load(key, 48) ^ ipad, mut buf, 48)
+        std.simd.u8x16.store(ipad, mut buf, 64)
+        std.simd.u8x16.store(ipad, mut buf, 80)
+        std.simd.u8x16.store(ipad, mut buf, 96)
+        std.simd.u8x16.store(ipad, mut buf, 112)
+    } else if key.len == 48 {
+        std.simd.u8x16.store(std.simd.u8x16.load(key, 0) ^ ipad, mut buf, 0)
+        std.simd.u8x16.store(std.simd.u8x16.load(key, 16) ^ ipad, mut buf, 16)
+        std.simd.u8x16.store(std.simd.u8x16.load(key, 32) ^ ipad, mut buf, 32)
+        std.simd.u8x16.store(ipad, mut buf, 48)
+        std.simd.u8x16.store(ipad, mut buf, 64)
+        std.simd.u8x16.store(ipad, mut buf, 80)
+        std.simd.u8x16.store(ipad, mut buf, 96)
+        std.simd.u8x16.store(ipad, mut buf, 112)
+    } else if key.len == 32 {
+        std.simd.u8x16.store(std.simd.u8x16.load(key, 0) ^ ipad, mut buf, 0)
+        std.simd.u8x16.store(std.simd.u8x16.load(key, 16) ^ ipad, mut buf, 16)
+        std.simd.u8x16.store(ipad, mut buf, 32)
+        std.simd.u8x16.store(ipad, mut buf, 48)
+        std.simd.u8x16.store(ipad, mut buf, 64)
+        std.simd.u8x16.store(ipad, mut buf, 80)
+        std.simd.u8x16.store(ipad, mut buf, 96)
+        std.simd.u8x16.store(ipad, mut buf, 112)
+    } else if key.len > 128 {
+        sha512_oneshot_into(iv, words, key, mut buf[0..words * 8])
+        hmac_xor_64(mut buf, 0, ipad)
+        std.simd.u8x16.store(ipad, mut buf, 64)
+        std.simd.u8x16.store(ipad, mut buf, 80)
+        std.simd.u8x16.store(ipad, mut buf, 96)
+        std.simd.u8x16.store(ipad, mut buf, 112)
+    } else {
+        sha512_copy_lt128(mut buf, 0, key)
+        hmac_xor_64(mut buf, 0, ipad)
+        hmac_xor_64(mut buf, 64, ipad)
+    }
+}
+
+/// Writes SHA-384/512 outer-block padding trailer into `buf[off + 48..off + 128]` (for `words == 6`)
+/// or `buf[off + 64..off + 128]` (for `words == 8`).
+@inline @overflow(wrap)
+priv fn hmac_sha512_outer_trailer(mut buf: [u8], off: u64, words: u64)
+    requires (words == 6 || words == 8) && off + 128 <= buf.len {
+    hmac_zero_64(mut buf, off + 64)
+    if words == 6 {
+        std.bytes.store_u64_le_slice(mut buf, off + 48, 0x80u64)
+        std.bytes.store_u64_le_slice(mut buf, off + 56, 0u64)
+    } else {
+        buf[off + 64] = 0x80u8
+    }
+    // Outer message is 128 + words * 8 bytes (1408 bits for SHA-384, 1536 bits for SHA-512).
+    let outer_bits: u64 = (128u64 + words * 8u64) * 8u64
+    std.bytes.store_u64_le_slice(mut buf, off + 120, outer_bits.swap_bytes())
+}
+
+/// Finishes an HMAC-SHA-256 outer block from chaining state `ost` and inner digest in `buf[0..32]`.
+@inline @overflow(wrap)
+priv fn hmac_sha256_finish_outer(mut ost: [u32; 8], mut buf: [u8; 64], mut out: [u8])
+    requires out.len >= HMAC_SHA256_LEN {
+    std.simd.u8x16.store(std.simd.u8x16.from_array(HMAC_PAD_FIRST_16), mut buf, 32)
+    std.simd.u8x16.store(std.simd.u8x16.from_array(HMAC_OUTER_PAD_HI_16), mut buf, 48)
+    sha256_blocks(mut ost, buf)
+    hmac_store_u32_8_be(ost, mut out, 0)
+}
+
+/// Finishes an HMAC-SHA-384/512 outer block from `ost` and inner digest in `buf[0..words * 8]`.
+@overflow(wrap)
+priv fn hmac_sha512_finish_outer(mut ost: [u64; 8], words: u64, mut buf: [u8; 128], mut out: [u8])
+    requires (words == 6 || words == 8) && out.len >= words * 8 {
+    hmac_sha512_outer_trailer(mut buf, 0, words)
+    sha512_compress_blocks(mut ost, buf)
+    sha512_store_digest(ost, words, mut out)
+}
+
+/// A running RFC 2104 HMAC-SHA-256 state (`H((K ^ opad) || H((K ^ ipad) || text))`).
+///
+/// Intentionally non-`Copy` so the 240-byte key-derived state is never copied implicitly; call
+/// [[HmacSha256.fork]] to clone explicitly or [[HmacSha256.finish_into]] to read an intermediate
+/// tag. Wiped in place by [[HmacSha256.finish]], [[HmacSha256.finish_into_wipe]], or
+/// [[HmacSha256.wipe]]. Callers that want linear non-discardable enforcement can wrap it in a
+/// linear wipe guard or [[Secret]] (via its [[Wipe]] impl).
+pub struct HmacSha256 {
+    priv inner: Sha256
+    priv outer: Sha256
+}
+
+/// Starts a streaming HMAC-SHA-256 keyed with `key` (empty keys are zero-padded; keys longer than
+/// 64 bytes are hashed first).
+pub fn HmacSha256.new(key: [u8]) -> HmacSha256 {
+    let inner: Sha256 = Sha256.new()
+    let outer: Sha256 = Sha256.new()
+    let k: [u8; 64] = [0u8; 64]
+    hmac_key_sha256(key, mut k)
+    sha256_blocks(mut inner.state, k)
+    inner.total = HMAC_SHA256_BLOCK
+    hmac_xor_64(mut k, 0, std.simd.u8x16.splat(HMAC_IPAD ^ HMAC_OPAD))
+    sha256_blocks(mut outer.state, k)
+    outer.total = HMAC_SHA256_BLOCK
+    std.mem.volatile_zero(mut k)
+    let m: HmacSha256 = HmacSha256 { inner, outer }
+    std.mem.volatile_zero_slice(mut inner.state)
+    std.mem.volatile_zero_slice(mut outer.state)
+    m
+}
+
+/// Absorbs `data` into the running HMAC-SHA-256 state. Refuses a wiped state.
+@inline
+pub fn HmacSha256.update(mut m: HmacSha256, data: [u8]) requires !m.inner.is_wiped() {
+    m.inner.update(data)
+}
+
+/// Overwrites both key-derived SHA-256 states of `m` in place.
+@inline
+pub fn HmacSha256.wipe(mut m: HmacSha256) {
+    m.inner.wipe()
+    m.outer.wipe()
+}
+
+/// Whether both key-derived states of `m` have been wiped.
+@inline
+pub fn HmacSha256.is_wiped(m: HmacSha256) -> bool {
+    m.inner.is_wiped() && m.outer.is_wiped()
+}
+
+/// Writes the 32-byte MAC into `out[0..32]` and wipes `m` in place; any bytes at `out[32..]` are
+/// left untouched so callers may reuse a larger scratch buffer.
+pub fn HmacSha256.finish_into_wipe(mut m: HmacSha256, mut out: [u8])
+    requires !m.inner.is_wiped() && !m.outer.is_wiped() && out.len >= HMAC_SHA256_LEN {
+    let buf: [u8; 64] = [0u8; 64]
+    m.inner.finish_into_wipe(mut buf[0..32])
+    hmac_sha256_finish_outer(mut m.outer.state, mut buf, mut out)
+    std.mem.volatile_zero(mut buf)
+    std.mem.volatile_zero_slice(mut m.outer.state)
+    m.outer.fill = 0; m.outer.total = 0; m.outer.wiped = true
+}
+
+/// Explicitly copies a running HMAC-SHA-256 state; the caller should wipe both copies.
+@inline
+pub fn HmacSha256.fork(m: HmacSha256) -> HmacSha256 {
+    HmacSha256 { inner: m.inner, outer: m.outer }
+}
+
+/// Writes the 32-byte MAC of everything absorbed so far into `out`, leaving `m` usable and wiping
+/// its temporary forked states.
+pub fn HmacSha256.finish_into(m: HmacSha256, mut out: [u8])
+    requires !m.inner.is_wiped() && !m.outer.is_wiped() && out.len == HMAC_SHA256_LEN {
+    let inner: Sha256 = m.inner
+    let ost: [u32; 8] = m.outer.state
+    let buf: [u8; 64] = [0u8; 64]
+    inner.finish_into_wipe(mut buf[0..32])
+    hmac_sha256_finish_outer(mut ost, mut buf, mut out)
+    std.mem.volatile_zero(mut buf)
+    std.mem.volatile_zero_slice(mut ost)
+}
+
+/// Finishes `m` in place, wipes `m`, and returns the 32-byte MAC.
+@inline
+pub fn HmacSha256.finish(mut m: HmacSha256) -> [u8; 32]
+    requires !m.inner.is_wiped() && !m.outer.is_wiped() {
+    let out: [u8; 32] = [0u8; 32]
+    m.finish_into_wipe(mut out)
+    out
+}
+
+impl Wipe for HmacSha256 {
+    @inline fn wipe_in_place(mut x: Self) { x.wipe() }
+    @inline fn wipe_blank() -> Self {
+        // Must match the post-wipe state of `Sha256.wipe()`.
+        let z: Sha256 = Sha256 { state: [0u32; 8], block: [0u8; 64], fill: 0, total: 0, wiped: true }
+        HmacSha256 { inner: z, outer: z }
+    }
+    @inline fn wipe_transfer(mut src: Self, mut dst: Self) {
+        dst.inner = src.inner
+        dst.outer = src.outer
+        src.wipe()
+    }
+}
+
+/// Initializes a streaming SHA-384/512 `(inner, outer)` pair in place from `key`.
+@inline @overflow(wrap)
+priv fn hmac_init_sha512_pair(iv: [u64; 8], words: u64, key: [u8], mut inner: Sha512, mut outer: Sha512)
+    requires words == 6 || words == 8 {
+    let k: [u8; 128] = [0u8; 128]
+    hmac_key_sha512(iv, words, key, mut k)
+    sha512_compress_blocks(mut inner.state, k)
+    inner.total = HMAC_SHA512_BLOCK
+    let diff: simd<u8, 16> = std.simd.u8x16.splat(HMAC_IPAD ^ HMAC_OPAD)
+    hmac_xor_64(mut k, 0, diff)
+    hmac_xor_64(mut k, 64, diff)
+    sha512_compress_blocks(mut outer.state, k)
+    outer.total = HMAC_SHA512_BLOCK
+    std.mem.volatile_zero(mut k)
+}
+
+/// Finishes a SHA-384/512 `(inner, outer)` HMAC pair into `out[0..words * 8]` and wipes both in place.
+@inline
+priv fn hmac_sha512_finish_pair_wipe(mut inner: Sha512, mut outer: Sha512, words: u64, mut out: [u8])
+    requires (words == 6 || words == 8) && !inner.wiped && !outer.wiped && out.len >= words * 8 {
+    let buf: [u8; 128] = [0u8; 128]
+    sha512_pad_write(mut inner, words, mut buf[0..words * 8])
+    hmac_sha512_finish_outer(mut outer.state, words, mut buf, mut out)
+    std.mem.volatile_zero(mut buf)
+    std.mem.volatile_zero_slice(mut outer.state)
+    outer.fill = 0; outer.total = 0; outer.wiped = true
+}
+
+/// Finishes a SHA-384/512 `(inner, outer)` HMAC pair into `out`, leaving the caller's states usable.
+@inline
+priv fn hmac_sha512_finish_pair(inner_in: Sha512, outer_in: Sha512, words: u64, mut out: [u8])
+    requires (words == 6 || words == 8) && !inner_in.wiped && !outer_in.wiped && out.len == words * 8 {
+    let inner: Sha512 = inner_in
+    let ost: [u64; 8] = outer_in.state
+    let buf: [u8; 128] = [0u8; 128]
+    sha512_pad_write(mut inner, words, mut buf[0..words * 8])
+    hmac_sha512_finish_outer(mut ost, words, mut buf, mut out)
+    std.mem.volatile_zero(mut buf)
+    std.mem.volatile_zero_slice(mut ost)
+}
+
+/// A running RFC 2104 HMAC-SHA-384 state (48-byte tag, 128-byte key block); non-`Copy`, see [[HmacSha256]].
+pub struct HmacSha384 {
+    priv inner: Sha384
+    priv outer: Sha384
+}
+
+/// Starts a streaming HMAC-SHA-384 keyed with `key` (empty keys are zero-padded; keys longer than
+/// 128 bytes are hashed first).
+pub fn HmacSha384.new(key: [u8]) -> HmacSha384 {
+    let inner: Sha384 = Sha384.new()
+    let outer: Sha384 = Sha384.new()
+    hmac_init_sha512_pair(SHA384_IV, 6, key, mut inner.inner, mut outer.inner)
+    let m: HmacSha384 = HmacSha384 { inner, outer }
+    std.mem.volatile_zero_slice(mut inner.inner.state)
+    std.mem.volatile_zero_slice(mut outer.inner.state)
+    m
+}
+
+/// Absorbs `data` into the running HMAC-SHA-384 state. Refuses a wiped state.
+@inline
+pub fn HmacSha384.update(mut m: HmacSha384, data: [u8]) requires !m.inner.is_wiped() {
+    m.inner.update(data)
+}
+
+/// Overwrites both key-derived SHA-384 states of `m` in place.
+@inline
+pub fn HmacSha384.wipe(mut m: HmacSha384) {
+    m.inner.wipe()
+    m.outer.wipe()
+}
+
+/// Whether both key-derived states of `m` have been wiped.
+@inline
+pub fn HmacSha384.is_wiped(m: HmacSha384) -> bool {
+    m.inner.is_wiped() && m.outer.is_wiped()
+}
+
+/// Writes the 48-byte MAC into `out[0..48]` and wipes `m` in place; bytes at `out[48..]` stay intact.
+pub fn HmacSha384.finish_into_wipe(mut m: HmacSha384, mut out: [u8])
+    requires !m.inner.is_wiped() && !m.outer.is_wiped() && out.len >= HMAC_SHA384_LEN {
+    hmac_sha512_finish_pair_wipe(mut m.inner.inner, mut m.outer.inner, 6, mut out)
+}
+
+/// Explicitly copies a running HMAC-SHA-384 state; the caller should wipe both copies.
+@inline
+pub fn HmacSha384.fork(m: HmacSha384) -> HmacSha384 {
+    HmacSha384 { inner: m.inner, outer: m.outer }
+}
+
+/// Writes the 48-byte MAC of everything absorbed so far into `out`, leaving `m` usable.
+pub fn HmacSha384.finish_into(m: HmacSha384, mut out: [u8])
+    requires !m.inner.is_wiped() && !m.outer.is_wiped() && out.len == HMAC_SHA384_LEN {
+    hmac_sha512_finish_pair(m.inner.inner, m.outer.inner, 6, mut out)
+}
+
+/// Finishes `m` in place, wipes `m`, and returns the 48-byte MAC.
+@inline
+pub fn HmacSha384.finish(mut m: HmacSha384) -> [u8; 48]
+    requires !m.inner.is_wiped() && !m.outer.is_wiped() {
+    let out: [u8; 48] = [0u8; 48]
+    m.finish_into_wipe(mut out)
+    out
+}
+
+impl Wipe for HmacSha384 {
+    @inline fn wipe_in_place(mut x: Self) { x.wipe() }
+    @inline fn wipe_blank() -> Self {
+        // Must match the post-wipe state of `Sha384.wipe()` (`Sha512.wipe()`).
+        let z: Sha384 = Sha384 { inner: Sha512 { state: [0u64; 8], block: [0u8; 128], fill: 0, total: 0, wiped: true } }
+        HmacSha384 { inner: z, outer: z }
+    }
+    @inline fn wipe_transfer(mut src: Self, mut dst: Self) {
+        dst.inner = src.inner
+        dst.outer = src.outer
+        src.wipe()
+    }
+}
+
+/// A running RFC 2104 HMAC-SHA-512 state (64-byte tag, 128-byte key block); non-`Copy`, see [[HmacSha256]].
+pub struct HmacSha512 {
+    priv inner: Sha512
+    priv outer: Sha512
+}
+
+/// Starts a streaming HMAC-SHA-512 keyed with `key` (empty keys are zero-padded; keys longer than
+/// 128 bytes are hashed first).
+pub fn HmacSha512.new(key: [u8]) -> HmacSha512 {
+    let inner: Sha512 = Sha512.new()
+    let outer: Sha512 = Sha512.new()
+    hmac_init_sha512_pair(SHA512_IV, 8, key, mut inner, mut outer)
+    let m: HmacSha512 = HmacSha512 { inner, outer }
+    std.mem.volatile_zero_slice(mut inner.state)
+    std.mem.volatile_zero_slice(mut outer.state)
+    m
+}
+
+/// Absorbs `data` into the running HMAC-SHA-512 state. Refuses a wiped state.
+@inline
+pub fn HmacSha512.update(mut m: HmacSha512, data: [u8]) requires !m.inner.is_wiped() {
+    m.inner.update(data)
+}
+
+/// Overwrites both key-derived SHA-512 states of `m` in place.
+@inline
+pub fn HmacSha512.wipe(mut m: HmacSha512) {
+    m.inner.wipe()
+    m.outer.wipe()
+}
+
+/// Whether both key-derived states of `m` have been wiped.
+@inline
+pub fn HmacSha512.is_wiped(m: HmacSha512) -> bool {
+    m.inner.is_wiped() && m.outer.is_wiped()
+}
+
+/// Writes the 64-byte MAC into `out[0..64]` and wipes `m` in place; bytes at `out[64..]` stay intact.
+pub fn HmacSha512.finish_into_wipe(mut m: HmacSha512, mut out: [u8])
+    requires !m.inner.is_wiped() && !m.outer.is_wiped() && out.len >= HMAC_SHA512_LEN {
+    hmac_sha512_finish_pair_wipe(mut m.inner, mut m.outer, 8, mut out)
+}
+
+/// Explicitly copies a running HMAC-SHA-512 state; the caller should wipe both copies.
+@inline
+pub fn HmacSha512.fork(m: HmacSha512) -> HmacSha512 {
+    HmacSha512 { inner: m.inner, outer: m.outer }
+}
+
+/// Writes the 64-byte MAC of everything absorbed so far into `out`, leaving `m` usable.
+pub fn HmacSha512.finish_into(m: HmacSha512, mut out: [u8])
+    requires !m.inner.is_wiped() && !m.outer.is_wiped() && out.len == HMAC_SHA512_LEN {
+    hmac_sha512_finish_pair(m.inner, m.outer, 8, mut out)
+}
+
+/// Finishes `m` in place, wipes `m`, and returns the 64-byte MAC.
+@inline
+pub fn HmacSha512.finish(mut m: HmacSha512) -> [u8; 64]
+    requires !m.inner.is_wiped() && !m.outer.is_wiped() {
+    let out: [u8; 64] = [0u8; 64]
+    m.finish_into_wipe(mut out)
+    out
+}
+
+impl Wipe for HmacSha512 {
+    @inline fn wipe_in_place(mut x: Self) { x.wipe() }
+    @inline fn wipe_blank() -> Self {
+        // Must match the post-wipe state of `Sha512.wipe()`.
+        let z: Sha512 = Sha512 { state: [0u64; 8], block: [0u8; 128], fill: 0, total: 0, wiped: true }
+        HmacSha512 { inner: z, outer: z }
+    }
+    @inline fn wipe_transfer(mut src: Self, mut dst: Self) {
+        dst.inner = src.inner
+        dst.outer = src.outer
+        src.wipe()
+    }
+}
+
+/// Prepares `buf[0..128]` for the 2-block HMAC-SHA-1 outer hash (`opad || inner_digest || pad`,
+/// 64 + 20 = 84 bytes = 672 = `0x02a0` bits) given `ipad` in `buf[0..64]` and inner state `st`.
+@inline(always) @overflow(wrap)
+priv fn hmac_sha1_prep_outer(st: [u32; 5], mut buf: [u8; 128]) {
+    hmac_zero_64(mut buf, 64)
+    hmac_store_u32_5_be(st, mut buf, 64)
+    buf[84] = 0x80u8
+    buf[126] = 0x02u8
+    buf[127] = 0xa0u8
+    hmac_xor_64(mut buf, 0, std.simd.u8x16.splat(HMAC_IPAD ^ HMAC_OPAD))
+}
+
+/// Computes HMAC-SHA-1(`key`, `data`) directly into `out`, wiping all temporary stack state
+/// (RFC 2104 / RFC 2202, for protocol requirements such as STUN/TURN `MESSAGE-INTEGRITY` in
+/// RFC 5389 / RFC 8489; prefer [[hmac_sha256_into]] for new designs).
+@overflow(wrap)
+pub fn hmac_sha1_into(key: [u8], data: [u8], mut out: [u8]) requires out.len == HMAC_SHA1_LEN {
+    let n: u64 = data.len
+    sha256_len_ok(n)
+    let total_in: u64 = HMAC_SHA1_BLOCK + n
+    sha256_len_ok(total_in)
+    let buf: [u8; 128] = [0u8; 128]
+    if key.len > HMAC_SHA1_BLOCK {
+        sha1_into(key, mut buf[0..20])
+    } else {
+        sha512_copy_lt128(mut buf, 0, key)
+    }
+    hmac_xor_64(mut buf, 0, std.simd.u8x16.splat(HMAC_IPAD))
+    let st: [u32; 5] = SHA1_IV
+    let bits: u64 = total_in.wrapping_mul(8)
+    if n < 56 {
+        sha512_copy_lt128(mut buf, 64, data)
+        buf[64 + n] = 0x80u8
+        std.bytes.store_u64_le_slice(mut buf, 120, bits.swap_bytes())
+        if sha1_compress_hw(mut st, buf) {
+            hmac_sha1_prep_outer(st, mut buf)
+            st = SHA1_IV
+            if !sha1_compress_hw(mut st, buf) {
+                let wk0: [u32; 80] = [0u32; 80]
+                sha1_compress_soft(mut st, mut wk0, buf)
+                std.mem.volatile_zero_slice(mut wk0)
+            }
+            hmac_store_u32_5_be(st, mut out, 0)
+            std.mem.volatile_zero(mut buf)
+            std.mem.volatile_zero_slice(mut st)
+            return
+        }
+        let wk0: [u32; 80] = [0u32; 80]
+        sha1_compress_soft(mut st, mut wk0, buf)
+        hmac_sha1_prep_outer(st, mut buf)
+        st = SHA1_IV
+        sha1_compress_soft(mut st, mut wk0, buf)
+        hmac_store_u32_5_be(st, mut out, 0)
+        std.mem.volatile_zero(mut buf)
+        std.mem.volatile_zero_slice(mut wk0)
+        std.mem.volatile_zero_slice(mut st)
+        return
+    }
+    let wk0: [u32; 80] = [0u32; 80]
+    if n < 64 {
+        sha512_copy_lt128(mut buf, 64, data)
+        buf[64 + n] = 0x80u8
+        sha1_compress_blocks(mut st, mut wk0, buf)
+        hmac_zero_64(mut buf, 64)
+        std.bytes.store_u64_le_slice(mut buf, 120, bits.swap_bytes())
+        sha1_block_one_roll(mut st, buf[64..128])
+    } else {
+        let full: u64 = n & ~63u64
+        if (full & 64u64) != 0 {
+            sha512_copy_lt128(mut buf, 64, data[0..64])
+            sha1_compress_blocks(mut st, mut wk0, buf)
+            if full > 64 { sha1_compress_blocks(mut st, mut wk0, data[64..full]) }
+            hmac_zero_64(mut buf, 64)
+        } else {
+            sha1_block_one_roll(mut st, buf[0..64])
+            sha1_compress_blocks(mut st, mut wk0, data[0..full])
+        }
+        let tail: u64 = n - full
+        if tail >= 56 {
+            let pair: [u8; 128] = [0u8; 128]
+            sha512_copy_lt128(mut pair, 0, data[full..n])
+            pair[tail] = 0x80u8
+            std.bytes.store_u64_le_slice(mut pair, 120, bits.swap_bytes())
+            sha1_compress_blocks(mut st, mut wk0, pair)
+            std.mem.volatile_zero(mut pair)
+        } else {
+            sha512_copy_lt128(mut buf, 64, data[full..n])
+            buf[64 + tail] = 0x80u8
+            std.bytes.store_u64_le_slice(mut buf, 120, bits.swap_bytes())
+            sha1_block_one_roll(mut st, buf[64..128])
+        }
+    }
+    hmac_sha1_prep_outer(st, mut buf)
+    st = SHA1_IV
+    sha1_compress_blocks(mut st, mut wk0, buf)
+    hmac_store_u32_5_be(st, mut out, 0)
+    std.mem.volatile_zero(mut buf)
+    std.mem.volatile_zero_slice(mut wk0)
+    std.mem.volatile_zero_slice(mut st)
+}
+
+/// Computes HMAC-SHA-256(`key`, `data`) directly into `out`, wiping all temporary stack state.
+///
+/// Packs `ipad` and the first padded inner block (for messages `< 64` bytes) into one contiguous
+/// 128-byte scratch buffer so `< 56`-byte inputs execute a single two-block `sha256_blocks` call
+/// (`56..63`-byte inputs follow with one trailing length-block call), and reuses the same buffer
+/// for the two-block outer `opad || inner_digest || pad` call.
+@overflow(wrap)
+pub fn hmac_sha256_into(key: [u8], data: [u8], mut out: [u8]) requires out.len == HMAC_SHA256_LEN {
+    let n: u64 = data.len
+    sha256_len_ok(n)
+    let total_in: u64 = HMAC_SHA256_BLOCK + n
+    sha256_len_ok(total_in)
+    let buf: [u8; 128] = [0u8; 128]
+    hmac_key_sha256(key, mut buf)
+    let st: [u32; 8] = SHA256_IV
+    let bits: u64 = total_in.wrapping_mul(8)
+    if n < 64 {
+        sha512_copy_lt128(mut buf, 64, data)
+        buf[64 + n] = 0x80u8
+        if n < 56 { std.bytes.store_u64_le_slice(mut buf, 120, bits.swap_bytes()) }
+        sha256_blocks(mut st, buf)
+        if n >= 56 {
+            hmac_zero_64(mut buf, 64)
+            std.bytes.store_u64_le_slice(mut buf, 120, bits.swap_bytes())
+            sha256_blocks(mut st, buf[64..128])
+        }
+    } else {
+        let full: u64 = n & ~63u64
+        sha256_blocks(mut st, buf[0..64])
+        sha256_blocks(mut st, data[0..full])
+        let tail: u64 = n - full
+        sha512_copy_lt128(mut buf, 64, data[full..n])
+        buf[64 + tail] = 0x80u8
+        if tail >= 56 {
+            sha256_blocks(mut st, buf[64..128])
+            hmac_zero_64(mut buf, 64)
+        }
+        std.bytes.store_u64_le_slice(mut buf, 120, bits.swap_bytes())
+        sha256_blocks(mut st, buf[64..128])
+    }
+    hmac_store_u32_8_be(st, mut buf, 64)
+    // Outer message is 64 (opad) + 32 (inner digest) = 96 bytes = 768 (0x0300) bits.
+    std.simd.u8x16.store(std.simd.u8x16.from_array(HMAC_PAD_FIRST_16), mut buf, 96)
+    std.simd.u8x16.store(std.simd.u8x16.from_array(HMAC_OUTER_PAD_HI_16), mut buf, 112)
+    hmac_xor_64(mut buf, 0, std.simd.u8x16.splat(HMAC_IPAD ^ HMAC_OPAD))
+    st = SHA256_IV
+    sha256_blocks(mut st, buf)
+    hmac_store_u32_8_be(st, mut out, 0)
+    std.mem.volatile_zero(mut buf)
+    std.mem.volatile_zero_slice(mut st)
+}
+
+/// Computes one-shot HMAC-SHA-384 (`words == 6`) or HMAC-SHA-512 (`words == 8`) over a single
+/// 256-byte scratch buffer, batching `ipad || padded_tail` for `< 112`-byte messages and wiping
+/// `buf` and `st` once before return.
+@inline @overflow(wrap)
+priv fn hmac_sha512_oneshot_into(iv: [u64; 8], words: u64, key: [u8], data: [u8], mut out: [u8])
+    requires (words == 6 || words == 8) && out.len >= words * 8 {
+    let n: u64 = data.len
+    let total_lo: u64 = n.wrapping_add(HMAC_SHA512_BLOCK)
+    let carry: u64 = if total_lo < n { 8u64 } else { 0u64 }
+    let bits_hi: u64 = (total_lo >> 61) | carry
+    let bits_lo: u64 = total_lo.wrapping_mul(8)
+    let buf: [u8; 256] = [0u8; 256]
+    hmac_key_sha512(iv, words, key, mut buf)
+    let st: [u64; 8] = iv
+    if n < 128 {
+        sha512_copy_lt128(mut buf, 128, data)
+        buf[128 + n] = 0x80u8
+        if n < 112 {
+            std.bytes.store_u64_le_slice(mut buf, 240, bits_hi.swap_bytes())
+            std.bytes.store_u64_le_slice(mut buf, 248, bits_lo.swap_bytes())
+        }
+        sha512_compress_blocks(mut st, buf)
+        if n >= 112 {
+            hmac_zero_64(mut buf, 128); hmac_zero_64(mut buf, 192)
+            std.bytes.store_u64_le_slice(mut buf, 240, bits_hi.swap_bytes())
+            std.bytes.store_u64_le_slice(mut buf, 248, bits_lo.swap_bytes())
+            sha512_compress_blocks(mut st, buf[128..256])
+        }
+    } else {
+        sha512_compress_blocks(mut st, buf[0..128])
+        let full: u64 = n & ~127u64
+        sha512_compress_blocks(mut st, data[0..full])
+        let tail: u64 = n - full
+        sha512_copy_lt128(mut buf, 128, data[full..n])
+        buf[128 + tail] = 0x80u8
+        if tail >= 112 {
+            sha512_compress_blocks(mut st, buf[128..256])
+            hmac_zero_64(mut buf, 128); hmac_zero_64(mut buf, 192)
+        }
+        std.bytes.store_u64_le_slice(mut buf, 240, bits_hi.swap_bytes())
+        std.bytes.store_u64_le_slice(mut buf, 248, bits_lo.swap_bytes())
+        sha512_compress_blocks(mut st, buf[128..256])
+    }
+    sha512_store_digest(st, words, mut buf[128..256])
+    hmac_sha512_outer_trailer(mut buf, 128, words)
+    let diff: simd<u8, 16> = std.simd.u8x16.splat(HMAC_IPAD ^ HMAC_OPAD)
+    hmac_xor_64(mut buf, 0, diff)
+    hmac_xor_64(mut buf, 64, diff)
+    st = iv
+    sha512_compress_blocks(mut st, buf)
+    sha512_store_digest(st, words, mut out)
+    std.mem.volatile_zero(mut buf)
+    std.mem.volatile_zero_slice(mut st)
+}
+
+/// Computes HMAC-SHA-384(`key`, `data`) directly into `out`, wiping all temporary stack state.
+pub fn hmac_sha384_into(key: [u8], data: [u8], mut out: [u8]) requires out.len == HMAC_SHA384_LEN {
+    hmac_sha512_oneshot_into(SHA384_IV, 6, key, data, mut out)
+}
+
+/// Computes HMAC-SHA-512(`key`, `data`) directly into `out`, wiping all temporary stack state.
+pub fn hmac_sha512_into(key: [u8], data: [u8], mut out: [u8]) requires out.len == HMAC_SHA512_LEN {
+    hmac_sha512_oneshot_into(SHA512_IV, 8, key, data, mut out)
+}
+
+/// Computes HMAC-SHA-1(`key`, `data`) in one call, wiping all temporary stack state.
+/// For protocol requirements such as STUN/TURN `MESSAGE-INTEGRITY`; prefer [[hmac_sha256]] for
+/// new designs.
+@inline
+pub fn hmac_sha1(key: [u8], data: [u8]) -> [u8; 20] {
+    let out: [u8; 20] = [0; 20]
+    hmac_sha1_into(key, data, mut out)
+    out
+}
+
+/// Computes HMAC-SHA-256(`key`, `data`) in one call, wiping all temporary stack state.
+@inline
+pub fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    hmac_sha256_into(key, data, mut out)
+    out
+}
+
+/// Computes HMAC-SHA-384(`key`, `data`) in one call, wiping all temporary stack state.
+@inline
+pub fn hmac_sha384(key: [u8], data: [u8]) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    hmac_sha384_into(key, data, mut out)
+    out
+}
+
+/// Computes HMAC-SHA-512(`key`, `data`) in one call, wiping all temporary stack state.
+@inline
+pub fn hmac_sha512(key: [u8], data: [u8]) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    hmac_sha512_into(key, data, mut out)
+    out
+}
+
+/// Verifies `tag` against HMAC-SHA-1(`key`, `data`) in constant time via [[ct_eq_fixed]], wiping
+/// the expected tag before returning. Returns `false` if `tag.len() != 20` (the tag length is
+/// public).
+pub fn hmac_sha1_verify(key: [u8], data: [u8], tag: [u8]) -> bool {
+    if tag.len != HMAC_SHA1_LEN { return false }
+    let expected: [u8; 20] = [0; 20]
+    hmac_sha1_into(key, data, mut expected)
+    let ok: bool = ct_eq_fixed(tag, expected)
+    std.mem.volatile_zero(mut expected)
+    ok
+}
+
+/// Verifies `tag` against HMAC-SHA-256(`key`, `data`) in constant time via [[ct_eq_fixed]], wiping
+/// the expected tag before returning. Returns `false` if `tag.len != 32` (the tag length is public).
+pub fn hmac_sha256_verify(key: [u8], data: [u8], tag: [u8]) -> bool {
+    if tag.len != HMAC_SHA256_LEN { return false }
+    let expected: [u8; 32] = [0u8; 32]
+    hmac_sha256_into(key, data, mut expected)
+    let ok: bool = ct_eq_fixed(tag, expected)
+    std.mem.volatile_zero(mut expected)
+    ok
+}
+
+/// Verifies `tag` against HMAC-SHA-384(`key`, `data`) in constant time via [[ct_eq_fixed]], wiping
+/// the expected tag before returning. Returns `false` if `tag.len != 48` (the tag length is public).
+pub fn hmac_sha384_verify(key: [u8], data: [u8], tag: [u8]) -> bool {
+    if tag.len != HMAC_SHA384_LEN { return false }
+    let expected: [u8; 48] = [0u8; 48]
+    hmac_sha384_into(key, data, mut expected)
+    let ok: bool = ct_eq_fixed(tag, expected)
+    std.mem.volatile_zero(mut expected)
+    ok
+}
+
+/// Verifies `tag` against HMAC-SHA-512(`key`, `data`) in constant time via [[ct_eq_fixed]], wiping
+/// the expected tag before returning. Returns `false` if `tag.len != 64` (the tag length is public).
+pub fn hmac_sha512_verify(key: [u8], data: [u8], tag: [u8]) -> bool {
+    if tag.len != HMAC_SHA512_LEN { return false }
+    let expected: [u8; 64] = [0u8; 64]
+    hmac_sha512_into(key, data, mut expected)
+    let ok: bool = ct_eq_fixed(tag, expected)
+    std.mem.volatile_zero(mut expected)
+    ok
+}

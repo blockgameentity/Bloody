@@ -1,0 +1,879 @@
+/// DST-2 trial execution, epoch tape setup, and `run_dst2` driver for `bsqlite_dst`.
+namespace bsqlite_dst;
+
+priv fn run_dst2_trial_inner(
+    mut t: std.Tape,
+    epoch_id: u64,
+    cfg: Dst2Cfg,
+    mut rt: verify.ReachTracker,
+    record_log: bool,
+    crash_counter: u64,
+) -> Dst2Trial needs { std.sim.Disk, std.sys.Fs } {
+    let tr = empty_trial(crash_counter)
+    let _ = try std.sim.Disk.run(std.sim.SimOp.Reset)
+
+    // Slot 0: planned step count (decremented when ShrinkCursor deletes a marked span).
+    let planned = t.uint_span(0u64, cfg.steps)
+
+    // Groce swarm masks (fixed draw width for width-invariant shrinking).
+    let raw_feats = verify.swarm_mask(mut t, FEAT_COUNT)
+    let raw_flts = verify.swarm_fault_mask(mut t, FLT_COUNT)
+    let feats = if cfg.drop_sync {
+        verify.SwarmMask.from_bits(0u64, FEAT_COUNT)
+    } else {
+        raw_feats
+    }
+    let flts = if cfg.drop_sync {
+        verify.SwarmMask.from_bits(0u64, FLT_COUNT)
+    } else {
+        raw_flts
+    }
+    let use_small_ps = t.pick(4u64) == 1u64 && !cfg.drop_sync
+    let start_wal = t.pick(2u64) == 1u64 && feats.enabled(FEAT_WAL)
+    let start_norm = t.pick(2u64) == 1u64 && start_wal && feats.enabled(FEAT_SYNC_NORMAL)
+    let start_fullfsync = t.pick(2u64) == 1u64
+    let auto_ckpt = t.pick(3u64)
+
+    let m = ModelState {
+        is_wal: false,
+        sync_normal: false,
+        fullfsync: false,
+        ordered_volatile: flts.enabled(FLT_ORDERED_VOL),
+        subsector_tear: flts.enabled(FLT_SUBSECTOR),
+        drop_dirty: flts.enabled(FLT_DROP_DIRTY),
+        small_cache: false,
+        page_size: if use_small_ps { 1024u64 } else { 4096u64 },
+        explicit_tx: false,
+        sp_stack: [],
+        next_sp: 1u64,
+        live: table_empty(),
+        committed: table_empty(),
+        durable: [table_empty()],
+    }
+    std.sim.Disk.faults(base_faults(m))
+
+    let db_opt: Option<bsqlite.Database> = match (try bsqlite.Database.open_writer("/db", "/")) {
+        .Ok(d) => .Some(d)
+        .Err(e) => {
+            tr.failed = true
+            tr.kind = "setup_open"
+            tr.detail = "initial open_writer failed: ${bsqlite.error_text(e)}"
+            return tr
+        }
+    }
+    // Initialize schema and starting PRAGMAs with faults off.
+    let setup_ok = false
+    let db = match move db_opt { .Some(d) => d, .None => return tr }
+    let init_res: Result<(), bsqlite.Error> = try {
+        if use_small_ps {
+            let _ = db.exec("PRAGMA page_size=1024")?
+        }
+        let _ = db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v INTEGER, pad TEXT)")?
+        if cfg.drop_sync {
+            let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA fullfsync=ON; PRAGMA synchronous=FULL; INSERT INTO t VALUES(1, 0, '')")?
+            m.is_wal = true
+            m.fullfsync = true
+            let seed_st = table_empty()
+            seed_st.cells[1u64] = encode_cell(0u64, 0u64, 0u64)
+            m.live = table_clone(seed_st)
+            m.committed = table_clone(seed_st)
+            m.durable = [seed_st]
+        } else {
+            if start_wal {
+                let _ = db.exec("PRAGMA journal_mode=WAL")?
+                m.is_wal = true
+            }
+            if start_norm {
+                let _ = db.exec("PRAGMA synchronous=NORMAL")?
+                m.sync_normal = true
+            }
+            if start_fullfsync {
+                let _ = db.exec("PRAGMA fullfsync=ON")?
+                m.fullfsync = true
+            }
+            if auto_ckpt == 0u64 {
+                let _ = db.exec("PRAGMA wal_autocheckpoint=0")?
+            } else if auto_ckpt == 1u64 {
+                let _ = db.exec("PRAGMA wal_autocheckpoint=4")?
+            }
+        }
+        ()
+    }
+    match init_res {
+        .Ok(_) => { setup_ok = true }
+        .Err(e) => {
+            tr.failed = true
+            tr.kind = "setup_sql"
+            tr.detail = "initial setup failed: ${bsqlite.error_text(e)}"
+            bsqlite.Database.close(move db)
+            return tr
+        }
+    }
+    if !setup_ok {
+        bsqlite.Database.close(move db)
+        return tr
+    }
+    // Enable sync-dropping only after schema setup is durable so --selftest-drop-sync
+    // proves the DML durability oracle rather than a missing-table read_corrupt.
+    if cfg.drop_sync {
+        disk_enable_drop_sync()
+    }
+    if m.is_wal { let _ = rt.sometimes("wal_mode", true) }
+    else { let _ = rt.sometimes("delete_mode", true) }
+    push_log(mut tr.log, record_log, 0u64, "setup ps=${m.page_size} wal=${m.is_wal} norm=${m.sync_normal} ff=${m.fullfsync} ord=${m.ordered_volatile} tear=${m.subsector_tear}")
+
+    let cur_opt: Option<bsqlite.Database> = .Some(db)
+    let prev_stats = disk_stats()
+
+    for step in 0u64..planned {
+        if tr.failed { break }
+        let span_start = t.at
+        let op = t.pick(NUM_OPS)
+        let k = 1u64 + t.pick(K_MAX)
+        let v = t.pick(1_000_000u64)
+        let pad_idx = t.pick(8u64)
+        let pad_tag = t.pick(26u64)
+        let sub_pick = t.pick(8u64)
+        let crash_seed = std.hash.mix64(t.pick(1_000_000u64) ^ epoch_id)
+        let dc_cut_at = 1u64 + t.pick(4u64)
+        let dc_before = t.pick(2u64) == 0u64
+        let dc_seed = std.hash.mix64(crash_seed ^ 0xdeadbeefcafe1234u64)
+        let try_dc = t.pick(3u64) == 0u64 && flts.enabled(FLT_DOUBLE_CRASH)
+        let fault_scope: FaultScope = if op <= 3u64 || op == 5u64 || op == 9u64 || op == 11u64 || op == 12u64 {
+            .AllowAll
+        } else {
+            .Disabled
+        }
+        let (armed, cut_armed) = arm_optional_fault(m, flts, mut t, fault_scope, mut tr.log, record_log, step)
+        t.mark(0u64, span_start)
+
+        tr.steps_run = tr.steps_run + 1u64
+        let cur_db = match move cur_opt { .Some(d) => d, .None => return tr }
+        let need_reopen = false
+        let reopen_kind: ReopenKind = .Clean
+        let need_crash = false
+        let allowed_after: Vec<TableState> = []
+        let reopen_label = "step ${step}"
+
+        // 0: INSERT, 1: INSERT OR REPLACE, 2: UPDATE, 3: DELETE
+        if op <= 3u64 {
+            let plen = pad_len_of(pad_idx, feats.enabled(FEAT_OVERFLOW_PAD))
+            let pad = make_pad(plen, pad_tag)
+            let is_auto = !model_in_tx(m)
+            let cand = table_clone(m.live)
+            let exists = cand.cells[k] != 0u64
+            let sql = ""
+            let expect_constraint = false
+            if op == 0u64 {
+                sql = "INSERT INTO t VALUES(${k}, ${v}, '${pad}')"
+                if exists { expect_constraint = true }
+                else { cand.cells[k] = encode_cell(v, plen, pad_tag) }
+            } else if op == 1u64 {
+                sql = "INSERT OR REPLACE INTO t VALUES(${k}, ${v}, '${pad}')"
+                cand.cells[k] = encode_cell(v, plen, pad_tag)
+            } else if op == 2u64 {
+                sql = "UPDATE t SET v=${v}, pad='${pad}' WHERE k=${k}"
+                if exists { cand.cells[k] = encode_cell(v, plen, pad_tag) }
+            } else {
+                sql = "DELETE FROM t WHERE k=${k}"
+                cand.cells[k] = 0u64
+            }
+            push_log(mut tr.log, record_log, step, "dml op=${op} k=${k} v=${v} plen=${plen} auto=${is_auto}")
+            let res = try cur_db.exec(sql)
+            let (hit, fault_fired, dirty_dropped) = finish_faulted_op(m, cut_armed, mut prev_stats, mut tr, mut rt)
+            match res {
+                .Ok(_) => {
+                    if expect_constraint {
+                        tr.failed = true
+                        tr.kind = "constraint_missed"
+                        tr.detail = "step ${step}: INSERT duplicate k=${k} succeeded"
+                        tr.fail_step = step
+                        bsqlite.Database.close(move cur_db)
+                        return tr
+                    }
+                    if plen >= 4000u64 && (op == 0u64 || op == 1u64 || (op == 2u64 && exists)) {
+                        let _ = rt.sometimes("overflow_row_ok", true)
+                    }
+                    if is_auto {
+                        record_commit_durable(mut m, cand, mut rt)
+                    } else {
+                        m.live = cand
+                    }
+                    if hit {
+                        let _ = rt.sometimes("mid_op_cut", true)
+                        for ds in m.durable { allowed_after.push(table_clone(ds)) }
+                        need_crash = true
+                        reopen_label = "step ${step} mid-dml cut (after ok)"
+                    } else {
+                        check_spill_reach(mut cur_db, m, mut rt)
+                    }
+                }
+                .Err(e) => {
+                    if e is .Constraint {
+                        if !expect_constraint {
+                            tr.failed = true
+                            tr.kind = "unexpected_constraint"
+                            tr.detail = "step ${step}: unexpected constraint on op=${op} k=${k}"
+                            tr.fail_step = step
+                            bsqlite.Database.close(move cur_db)
+                            return tr
+                        }
+                    } else if hit {
+                        let _ = rt.sometimes("mid_op_cut", true)
+                        fill_allowed_for_fault(m, true, mut allowed_after)
+                        if is_auto && !expect_constraint { allowed_after.push(table_clone(cand)) }
+                        need_crash = true
+                        reopen_label = "step ${step} mid-dml cut"
+                    } else if fault_fired && (e is .Io | .Full) {
+                        fill_allowed_for_fault(m, dirty_dropped, mut allowed_after)
+                        if is_auto && !expect_constraint { allowed_after.push(table_clone(cand)) }
+                        need_reopen = true
+                        reopen_kind = if dirty_dropped { .AfterFaultDropDirty } else { .AfterFaultKeep }
+                        reopen_label = "step ${step} dml fault (${bsqlite.error_text(e)})"
+                    } else {
+                        tr.failed = true
+                        tr.kind = "dml_err"
+                        tr.detail = "step ${step}: unexpected error ${bsqlite.error_text(e)} on op=${op} (armed=${armed}, fault_fired=${fault_fired})"
+                        tr.fail_step = step
+                        tr.fail_dump = .Some(DiskDump { name: "fail", files: dump_live() })
+                        bsqlite.Database.close(move cur_db)
+                        return tr
+                    }
+                }
+            }
+        } else if op == 4u64 {
+            // BEGIN
+            clear_cut()
+            std.sim.Disk.faults(base_faults(m))
+            if !model_in_tx(m) {
+                let kind_sql = match sub_pick % 3u64 {
+                    0u64 => "BEGIN DEFERRED"
+                    1u64 => "BEGIN IMMEDIATE"
+                    _ => "BEGIN EXCLUSIVE"
+                }
+                push_log(mut tr.log, record_log, step, kind_sql)
+                match (try cur_db.exec(kind_sql)) {
+                    .Ok(_) => { m.explicit_tx = true }
+                    .Err(e) => {
+                        tr.failed = true
+                        tr.kind = "begin_err"
+                        tr.detail = "step ${step}: ${kind_sql} failed: ${bsqlite.error_text(e)}"
+                        tr.fail_step = step
+                        bsqlite.Database.close(move cur_db)
+                        return tr
+                    }
+                }
+            }
+        } else if op == 5u64 {
+            // COMMIT
+            if model_in_tx(m) {
+                let cand = table_clone(m.live)
+                push_log(mut tr.log, record_log, step, "COMMIT")
+                let res = try cur_db.exec("COMMIT")
+                let (hit, fault_fired, dirty_dropped) = finish_faulted_op(m, cut_armed, mut prev_stats, mut tr, mut rt)
+                match res {
+                    .Ok(_) => {
+                        m.explicit_tx = false
+                        m.sp_stack.clear()
+                        record_commit_durable(mut m, cand, mut rt)
+                        if hit {
+                            let _ = rt.sometimes("mid_op_cut", true)
+                            for ds in m.durable { allowed_after.push(table_clone(ds)) }
+                            need_crash = true
+                            reopen_label = "step ${step} mid-commit cut (after ok)"
+                        } else {
+                            check_spill_reach(mut cur_db, m, mut rt)
+                        }
+                    }
+                    .Err(e) => {
+                        if hit {
+                            let _ = rt.sometimes("mid_op_cut", true)
+                            fill_allowed_for_fault(m, true, mut allowed_after)
+                            allowed_after.push(table_clone(cand))
+                            need_crash = true
+                            reopen_label = "step ${step} mid-commit cut"
+                        } else if fault_fired && (e is .Io | .Full) {
+                            fill_allowed_for_fault(m, dirty_dropped, mut allowed_after)
+                            allowed_after.push(table_clone(cand))
+                            need_reopen = true
+                            reopen_kind = if dirty_dropped { .AfterFaultDropDirty } else { .AfterFaultKeep }
+                            reopen_label = "step ${step} commit fault (${bsqlite.error_text(e)})"
+                        } else {
+                            tr.failed = true
+                            tr.kind = "commit_err"
+                            tr.detail = "step ${step}: COMMIT failed: ${bsqlite.error_text(e)} (armed=${armed}, fault_fired=${fault_fired})"
+                            tr.fail_step = step
+                            bsqlite.Database.close(move cur_db)
+                            return tr
+                        }
+                    }
+                }
+            } else {
+                clear_cut()
+                std.sim.Disk.faults(base_faults(m))
+            }
+        } else if op == 6u64 {
+            // ROLLBACK
+            clear_cut()
+            std.sim.Disk.faults(base_faults(m))
+            if model_in_tx(m) {
+                push_log(mut tr.log, record_log, step, "ROLLBACK")
+                match (try cur_db.exec("ROLLBACK")) {
+                    .Ok(_) => {
+                        let _ = rt.sometimes("rollback_ok", true)
+                        m.explicit_tx = false
+                        m.sp_stack.clear()
+                        m.live = table_clone(m.committed)
+                    }
+                    .Err(e) => {
+                        tr.failed = true
+                        tr.kind = "rollback_err"
+                        tr.detail = "step ${step}: ROLLBACK failed: ${bsqlite.error_text(e)}"
+                        tr.fail_step = step
+                        bsqlite.Database.close(move cur_db)
+                        return tr
+                    }
+                }
+            }
+        } else if op == 7u64 {
+            // SAVEPOINT
+            clear_cut()
+            std.sim.Disk.faults(base_faults(m))
+            if feats.enabled(FEAT_SAVEPOINT) && m.sp_stack.len() < 4u64 {
+                let id = m.next_sp
+                m.next_sp = m.next_sp + 1u64
+                push_log(mut tr.log, record_log, step, "SAVEPOINT s${id}")
+                match (try cur_db.exec("SAVEPOINT s${id}")) {
+                    .Ok(_) => {
+                        m.sp_stack.push(SpEntry { id, state: table_clone(m.live) })
+                    }
+                    .Err(e) => {
+                        tr.failed = true
+                        tr.kind = "savepoint_err"
+                        tr.detail = "step ${step}: SAVEPOINT s${id} failed: ${bsqlite.error_text(e)}"
+                        tr.fail_step = step
+                        bsqlite.Database.close(move cur_db)
+                        return tr
+                    }
+                }
+            }
+        } else if op == 8u64 {
+            // ROLLBACK TO SAVEPOINT
+            clear_cut()
+            std.sim.Disk.faults(base_faults(m))
+            if feats.enabled(FEAT_SAVEPOINT) && m.sp_stack.len() > 0u64 {
+                let idx = sub_pick % m.sp_stack.len()
+                let id = m.sp_stack[idx].id
+                push_log(mut tr.log, record_log, step, "ROLLBACK TO s${id}")
+                match (try cur_db.exec("ROLLBACK TO s${id}")) {
+                    .Ok(_) => {
+                        let _ = rt.sometimes("savepoint_rollback", true)
+                        m.live = table_clone(m.sp_stack[idx].state)
+                        m.sp_stack.truncate(idx + 1u64)
+                    }
+                    .Err(e) => {
+                        tr.failed = true
+                        tr.kind = "rollback_to_err"
+                        tr.detail = "step ${step}: ROLLBACK TO s${id} failed: ${bsqlite.error_text(e)}"
+                        tr.fail_step = step
+                        bsqlite.Database.close(move cur_db)
+                        return tr
+                    }
+                }
+            }
+        } else if op == 9u64 {
+            // RELEASE SAVEPOINT
+            if feats.enabled(FEAT_SAVEPOINT) && m.sp_stack.len() > 0u64 {
+                let idx = sub_pick % m.sp_stack.len()
+                let id = m.sp_stack[idx].id
+                let is_commit = !m.explicit_tx && idx == 0u64
+                if !is_commit {
+                    clear_cut()
+                    std.sim.Disk.faults(base_faults(m))
+                }
+                let cand = table_clone(m.live)
+                push_log(mut tr.log, record_log, step, "RELEASE s${id} commit=${is_commit}")
+                let rel_armed = is_commit && armed
+                let res = try cur_db.exec("RELEASE s${id}")
+                let (hit, raw_fired, raw_dropped) = finish_faulted_op(m, is_commit && cut_armed, mut prev_stats, mut tr, mut rt)
+                let fault_fired = is_commit && raw_fired
+                let dirty_dropped = is_commit && raw_dropped
+                match res {
+                    .Ok(_) => {
+                        let _ = rt.sometimes("savepoint_release", true)
+                        m.sp_stack.truncate(idx)
+                        if is_commit {
+                            record_commit_durable(mut m, cand, mut rt)
+                        }
+                        if hit {
+                            let _ = rt.sometimes("mid_op_cut", true)
+                            for ds in m.durable { allowed_after.push(table_clone(ds)) }
+                            need_crash = true
+                            reopen_label = "step ${step} mid-release cut (after ok)"
+                        }
+                    }
+                    .Err(e) => {
+                        if hit {
+                            let _ = rt.sometimes("mid_op_cut", true)
+                            fill_allowed_for_fault(m, true, mut allowed_after)
+                            if is_commit { allowed_after.push(table_clone(cand)) }
+                            need_crash = true
+                            reopen_label = "step ${step} mid-release cut"
+                        } else if fault_fired && (e is .Io | .Full) {
+                            fill_allowed_for_fault(m, dirty_dropped, mut allowed_after)
+                            if is_commit { allowed_after.push(table_clone(cand)) }
+                            need_reopen = true
+                            reopen_kind = if dirty_dropped { .AfterFaultDropDirty } else { .AfterFaultKeep }
+                            reopen_label = "step ${step} release fault (${bsqlite.error_text(e)})"
+                        } else {
+                            tr.failed = true
+                            tr.kind = "release_err"
+                            tr.detail = "step ${step}: RELEASE s${id} failed: ${bsqlite.error_text(e)} (armed=${rel_armed}, fault_fired=${fault_fired})"
+                            tr.fail_step = step
+                            bsqlite.Database.close(move cur_db)
+                            return tr
+                        }
+                    }
+                }
+            } else {
+                clear_cut()
+                std.sim.Disk.faults(base_faults(m))
+            }
+        } else if op == 10u64 {
+            // PRAGMA journal_mode / synchronous / cache_size
+            clear_cut()
+            std.sim.Disk.faults(base_faults(m))
+            if !model_in_tx(m) {
+                let which = sub_pick % 4u64
+                if which == 0u64 && feats.enabled(FEAT_WAL) {
+                    let want_wal = !m.is_wal
+                    // Keep DELETE mode at synchronous=FULL; DELETE+NORMAL skips pre-arm journal sync.
+                    if !want_wal && m.sync_normal {
+                        match (try cur_db.exec("PRAGMA synchronous=FULL")) {
+                            .Ok(_) => { m.sync_normal = false }
+                            .Err(e) => {
+                                tr.failed = true
+                                tr.kind = "pragma_err"
+                                tr.detail = "step ${step}: PRAGMA synchronous=FULL failed before WAL->DELETE: ${bsqlite.error_text(e)}"
+                                tr.fail_step = step
+                                bsqlite.Database.close(move cur_db)
+                                return tr
+                            }
+                        }
+                    }
+                    let sql = if want_wal { "PRAGMA journal_mode=WAL" } else { "PRAGMA journal_mode=DELETE" }
+                    push_log(mut tr.log, record_log, step, sql)
+                    match (try cur_db.exec(sql)) {
+                        .Ok(_) => {
+                            m.is_wal = want_wal
+                            if want_wal { let _ = rt.sometimes("wal_mode", true) }
+                            else {
+                                let _ = rt.sometimes("delete_mode", true)
+                                m.durable = [table_clone(m.committed)]
+                            }
+                        }
+                        .Err(e) => {
+                            tr.failed = true
+                            tr.kind = "journal_mode_err"
+                            tr.detail = "step ${step}: ${sql} failed: ${bsqlite.error_text(e)}"
+                            tr.fail_step = step
+                            bsqlite.Database.close(move cur_db)
+                            return tr
+                        }
+                    }
+                } else if which == 1u64 && m.is_wal && feats.enabled(FEAT_SYNC_NORMAL) && !cfg.drop_sync {
+                    let want_norm = !m.sync_normal
+                    let sql = if want_norm { "PRAGMA synchronous=NORMAL" } else { "PRAGMA synchronous=FULL" }
+                    push_log(mut tr.log, record_log, step, sql)
+                    match (try cur_db.exec(sql)) {
+                        .Ok(_) => { m.sync_normal = want_norm }
+                        .Err(e) => {
+                            tr.failed = true
+                            tr.kind = "pragma_err"
+                            tr.detail = "step ${step}: ${sql} failed: ${bsqlite.error_text(e)}"
+                            tr.fail_step = step
+                            bsqlite.Database.close(move cur_db)
+                            return tr
+                        }
+                    }
+                } else if which == 2u64 && feats.enabled(FEAT_SMALL_CACHE) {
+                    let want_small = !m.small_cache
+                    let sql = if want_small { "PRAGMA cache_size=10" } else { "PRAGMA cache_size=200" }
+                    push_log(mut tr.log, record_log, step, sql)
+                    match (try cur_db.exec(sql)) {
+                        .Ok(_) => {
+                            m.small_cache = want_small
+                            check_spill_reach(mut cur_db, m, mut rt)
+                        }
+                        .Err(e) => {
+                            tr.failed = true
+                            tr.kind = "pragma_err"
+                            tr.detail = "step ${step}: ${sql} failed: ${bsqlite.error_text(e)}"
+                            tr.fail_step = step
+                            bsqlite.Database.close(move cur_db)
+                            return tr
+                        }
+                    }
+                } else if which == 3u64 && !cfg.drop_sync {
+                    let want_ff = !m.fullfsync
+                    let sql = if want_ff { "PRAGMA fullfsync=ON" } else { "PRAGMA fullfsync=OFF" }
+                    push_log(mut tr.log, record_log, step, sql)
+                    match (try cur_db.exec(sql)) {
+                        .Ok(_) => { m.fullfsync = want_ff }
+                        .Err(e) => {
+                            tr.failed = true
+                            tr.kind = "pragma_err"
+                            tr.detail = "step ${step}: ${sql} failed: ${bsqlite.error_text(e)}"
+                            tr.fail_step = step
+                            bsqlite.Database.close(move cur_db)
+                            return tr
+                        }
+                    }
+                }
+            }
+        } else if op == 11u64 {
+            // PRAGMA wal_checkpoint
+            if feats.enabled(FEAT_CHECKPOINT) && !model_in_tx(m) && m.is_wal {
+                let cmode = sub_pick % 4u64
+                let sql = match cmode {
+                    0u64 => "PRAGMA wal_checkpoint(PASSIVE)"
+                    1u64 => "PRAGMA wal_checkpoint(FULL)"
+                    2u64 => "PRAGMA wal_checkpoint(RESTART)"
+                    _ => "PRAGMA wal_checkpoint(TRUNCATE)"
+                }
+                push_log(mut tr.log, record_log, step, sql)
+                let res = query_checkpoint(mut cur_db, sql)
+                let (hit, fault_fired, dirty_dropped) = finish_faulted_op(m, cut_armed, mut prev_stats, mut tr, mut rt)
+                match res {
+                    .Ok(triple) => {
+                        let busy = triple.0
+                        let log_n = triple.1
+                        let done_n = triple.2
+                        if cmode <= 1u64 { let _ = rt.sometimes("checkpoint_passive_or_full", true) }
+                        else { let _ = rt.sometimes("checkpoint_restart_or_truncate", true) }
+                        if !hit && !fault_fired && busy == 0i64 && log_n == done_n && log_n >= 0i64 {
+                            m.durable = [table_clone(m.committed)]
+                        }
+                        if hit {
+                            let _ = rt.sometimes("mid_op_cut", true)
+                            for ds in m.durable { allowed_after.push(table_clone(ds)) }
+                            need_crash = true
+                            reopen_label = "step ${step} mid-checkpoint cut (after ok)"
+                        }
+                    }
+                    .Err(e) => {
+                        if hit {
+                            let _ = rt.sometimes("mid_op_cut", true)
+                            fill_allowed_for_fault(m, true, mut allowed_after)
+                            need_crash = true
+                            reopen_label = "step ${step} mid-checkpoint cut"
+                        } else if fault_fired && (e is .Io | .Full) {
+                            fill_allowed_for_fault(m, dirty_dropped, mut allowed_after)
+                            need_reopen = true
+                            reopen_kind = if dirty_dropped { .AfterFaultDropDirty } else { .AfterFaultKeep }
+                            reopen_label = "step ${step} checkpoint fault (${bsqlite.error_text(e)})"
+                        } else {
+                            tr.failed = true
+                            tr.kind = "checkpoint_err"
+                            tr.detail = "step ${step}: ${sql} failed: ${bsqlite.error_text(e)} (armed=${armed}, fault_fired=${fault_fired})"
+                            tr.fail_step = step
+                            bsqlite.Database.close(move cur_db)
+                            return tr
+                        }
+                    }
+                }
+            } else {
+                clear_cut()
+                std.sim.Disk.faults(base_faults(m))
+            }
+        } else if op == 12u64 {
+            // VACUUM MAIN
+            if feats.enabled(FEAT_VACUUM) && !model_in_tx(m) {
+                push_log(mut tr.log, record_log, step, "VACUUM MAIN")
+                let res = try cur_db.exec("VACUUM MAIN")
+                let (hit, fault_fired, dirty_dropped) = finish_faulted_op(m, cut_armed, mut prev_stats, mut tr, mut rt)
+                match res {
+                    .Ok(_) => {
+                        let _ = rt.sometimes("vacuum_ok", true)
+                        // bk_compact publishes with fullfsync=false and swallows trailing
+                        // checkpoint errors; only collapse m.durable when no fault/cut fired.
+                        if !hit && !fault_fired {
+                            m.durable = [table_clone(m.committed)]
+                        }
+                        if hit {
+                            let _ = rt.sometimes("mid_op_cut", true)
+                            for ds in m.durable { allowed_after.push(table_clone(ds)) }
+                            need_crash = true
+                            reopen_label = "step ${step} mid-vacuum cut (after ok)"
+                        }
+                    }
+                    .Err(e) => {
+                        if hit {
+                            let _ = rt.sometimes("mid_op_cut", true)
+                            fill_allowed_for_fault(m, true, mut allowed_after)
+                            need_crash = true
+                            reopen_label = "step ${step} mid-vacuum cut"
+                        } else if fault_fired && (e is .Io | .Full) {
+                            fill_allowed_for_fault(m, dirty_dropped, mut allowed_after)
+                            need_reopen = true
+                            reopen_kind = if dirty_dropped { .AfterFaultDropDirty } else { .AfterFaultKeep }
+                            reopen_label = "step ${step} vacuum fault (${bsqlite.error_text(e)})"
+                        } else {
+                            tr.failed = true
+                            tr.kind = "vacuum_err"
+                            tr.detail = "step ${step}: VACUUM MAIN failed: ${bsqlite.error_text(e)} (armed=${armed}, fault_fired=${fault_fired})"
+                            tr.fail_step = step
+                            bsqlite.Database.close(move cur_db)
+                            return tr
+                        }
+                    }
+                }
+            } else {
+                clear_cut()
+                std.sim.Disk.faults(base_faults(m))
+            }
+        } else if op == 13u64 {
+            // Clean close & reopen (or live readback verify)
+            clear_cut()
+            std.sim.Disk.faults(base_faults(m))
+            if feats.enabled(FEAT_REOPEN) {
+                push_log(mut tr.log, record_log, step, "reopen")
+                allowed_after.push(table_clone(m.committed))
+                need_reopen = true
+                reopen_kind = .Clean
+                reopen_label = "step ${step} reopen"
+            } else if !model_in_tx(m) {
+                match read_table(mut cur_db) {
+                    .Ok(got) => {
+                        if got != m.committed {
+                            tr.failed = true
+                            tr.kind = "live_mismatch"
+                            tr.detail = "step ${step}: live=${table_summary(got)} != committed=${table_summary(m.committed)}"
+                            tr.fail_step = step
+                            bsqlite.Database.close(move cur_db)
+                            return tr
+                        }
+                        tr.digest = mix_digest(tr.digest, table_digest(got))
+                    }
+                    .Err(msg) => {
+                        tr.failed = true
+                        tr.kind = "live_read_err"
+                        tr.detail = "step ${step}: ${msg}"
+                        tr.fail_step = step
+                        bsqlite.Database.close(move cur_db)
+                        return tr
+                    }
+                }
+            }
+        } else {
+            // op == 14: direct simulated power loss (possibly with open uncommitted tx)
+            clear_cut()
+            std.sim.Disk.faults(base_faults(m))
+            push_log(mut tr.log, record_log, step, "crash(seed=${crash_seed}, in_tx=${model_in_tx(m)}, dc=${try_dc})")
+            for ds in m.durable { allowed_after.push(table_clone(ds)) }
+            need_crash = true
+            reopen_label = "step ${step} crash"
+        }
+
+        if need_crash {
+            let plan = CrashPlan {
+                crash_seed, try_double: try_dc, dc_cut_at, dc_before, dc_seed,
+                epoch_id, step, drop_sync: cfg.drop_sync, want_dumps: cfg.want_dumps, dump_every: cfg.dump_every,
+            }
+            cur_opt = do_crash_and_recover(.Some(cur_db), mut m, allowed_after, plan, reopen_label, mut tr, mut rt)
+        } else if need_reopen {
+            bsqlite.Database.close(move cur_db)
+            cur_opt = reopen_and_verify(mut m, allowed_after, reopen_kind, cfg.drop_sync, step, reopen_label, mut tr, mut rt, .None)
+        } else {
+            cur_opt = .Some(cur_db)
+        }
+    }
+
+    // End-of-epoch final crash verification when not failed yet (guarantees every epoch crashes >= 1x if non-empty).
+    if move cur_opt is .Some(end_db) {
+        if !tr.failed && planned > 0u64 && tr.crashes == 0u64 {
+            let allowed_end: Vec<TableState> = []
+            for ds in m.durable { allowed_end.push(table_clone(ds)) }
+            let end_seed = std.hash.mix64(epoch_id ^ 0x13579bdf2468ace0u64)
+            let end_plan = CrashPlan {
+                crash_seed: end_seed, try_double: false, dc_cut_at: 1u64, dc_before: true, dc_seed: end_seed,
+                epoch_id, step: planned, drop_sync: cfg.drop_sync, want_dumps: cfg.want_dumps, dump_every: cfg.dump_every,
+            }
+            let rec_opt = do_crash_and_recover(.Some(end_db), mut m, allowed_end, end_plan, "end-of-epoch crash", mut tr, mut rt)
+            close_db_opt(move rec_opt, false)
+        } else {
+            bsqlite.Database.close(move end_db)
+        }
+    }
+    tr
+}
+
+priv fn run_dst2_trial(
+    mut t: std.Tape,
+    epoch_id: u64,
+    cfg: Dst2Cfg,
+    mut rt: verify.ReachTracker,
+    record_log: bool,
+    crash_counter: u64,
+) -> Dst2Trial {
+    provide { DstDisk, std.sys.SimFs } {
+        run_dst2_trial_inner(mut t, epoch_id, cfg, mut rt, record_log, crash_counter)
+    }
+}
+
+priv fn fresh_epoch_tape(seed: u64, steps: u64) -> std.Tape {
+    let t = std.tape.fresh(seed)
+    t.draws.push(steps)
+    t
+}
+
+priv fn shrink_dst2(
+    fail_draws: Vec<u64>,
+    fail_kind: str,
+    fail_epoch: u64,
+    cfg: Dst2Cfg,
+) -> (Vec<u64>, u64) {
+    let shrink_cfg = Dst2Cfg {
+        epochs: 1u64,
+        steps: cfg.steps,
+        seed: cfg.seed,
+        dump_every: 0u64,
+        want_dumps: false,
+        drop_sync: cfg.drop_sync,
+        check_reach: false,
+        max_failures: 1u64,
+    }
+    let init_tape = std.Tape.replaying_strict(fail_draws.clone())
+    let cursor = std.tape.ShrinkCursor.new(move init_tape, 200)
+    loop {
+        let .Some(cand) = cursor.next_candidate() else { break }
+        let dummy = verify.ReachTracker.new()
+        let res = run_dst2_trial(mut cand, fail_epoch, shrink_cfg, mut dummy, false, 0u64)
+        if res.failed && res.kind == fail_kind && !cand.rejected && cand.bad.is_none() {
+            let _ = cursor.record_tape(move cand)
+        } else {
+            cursor.record_reject()
+        }
+    }
+    let best = std.tape.ShrinkCursor.best(cursor).draws.clone()
+    let stats = cursor.stats()
+    (best, stats.steps)
+}
+
+pub fn run_dst2(cfg: Dst2Cfg) -> Dst2Summary {
+    let rt = verify.ReachTracker.new()
+    init_reach(mut rt)
+    let total_steps: u64 = 0u64
+    let total_crashes: u64 = 0u64
+    let total_faults: u64 = 0u64
+    let crash_counter: u64 = 0u64
+    let digest: u64 = mix_digest(0x94d049bb133111ebu64, cfg.seed)
+    let all_dumps: Vec<DiskDump> = []
+    let max_f: u64 = if cfg.max_failures == 0u64 { 1u64 } else { cfg.max_failures }
+    let fail_count: u64 = 0u64
+    let fail_notes: Vec<str> = []
+    let first_seed: u64 = 0u64
+    let first_epoch: u64 = 0u64
+    let first_kind: str = ""
+    let first_detail: str = ""
+    let first_token: str = ""
+    let first_min_steps: u64 = 0u64
+    let first_min_log: Vec<str> = []
+    let first_replays: u64 = 0u64
+    let first_before: u64 = 0u64
+    let first_after: u64 = 0u64
+    let epochs_done: u64 = 0u64
+
+    for e in 0u64..cfg.epochs {
+        if cfg.only_epoch is .Some(want_e) && e != want_e { continue }
+        epochs_done = epochs_done + 1u64
+        let epoch_seed = std.hash.mix64(cfg.seed ^ (e.wrapping_mul(0x9e3779b97f4a7c15u64)))
+        let tape = fresh_epoch_tape(epoch_seed, cfg.steps)
+        let tr = run_dst2_trial(mut tape, e, cfg, mut rt, false, crash_counter)
+        total_steps = total_steps + tr.steps_run
+        total_crashes = total_crashes + tr.crashes
+        total_faults = total_faults + tr.faults
+        crash_counter = tr.crash_counter
+        digest = mix_digest(digest, tr.digest)
+        append_dumps(mut all_dumps, tr.dumps)
+
+        if tr.failed {
+            fail_count = fail_count + 1u64
+            fail_notes.push("epoch=${e} seed=${epoch_seed} kind=${tr.kind} ${tr.detail}")
+            if fail_count == 1u64 {
+                let trimmed: Vec<u64> = []
+                for i in 0u64..tape.at {
+                    trimmed.push(tape.draws[i])
+                }
+                if trimmed.len() > 0u64 && tr.steps_run < trimmed[0] {
+                    trimmed[0] = tr.steps_run
+                }
+                first_before = trimmed.len()
+                let (best_draws, replays) = shrink_dst2(trimmed, tr.kind.clone(), e, cfg)
+                let rep_tape = std.Tape.replaying_strict(best_draws.clone())
+                let replay_cfg = Dst2Cfg {
+                    epochs: 1u64, steps: cfg.steps, seed: cfg.seed,
+                    dump_every: 0u64, want_dumps: false, drop_sync: cfg.drop_sync,
+                    check_reach: false, max_failures: 1u64,
+                }
+                let dummy = verify.ReachTracker.new()
+                let min_tr = run_dst2_trial(mut rep_tape, e, replay_cfg, mut dummy, true, 0u64)
+                first_min_log = if min_tr.failed { min_tr.log } else { tr.log }
+                first_min_steps = if min_tr.failed { min_tr.steps_run } else { tr.steps_run }
+                first_detail = if min_tr.failed { min_tr.detail } else { tr.detail }
+                if min_tr.failed && min_tr.fail_dump is .Some(fd) {
+                    all_dumps.push(DiskDump { name: fd.name.clone(), files: fd.files.clone() })
+                } else if tr.fail_dump is .Some(fd2) {
+                    all_dumps.push(DiskDump { name: fd2.name.clone(), files: fd2.files.clone() })
+                }
+                first_token = std.tape.replay_token("bsqlite_dst2", epoch_seed, best_draws.clone())
+                first_seed = epoch_seed
+                first_epoch = e
+                first_kind = tr.kind
+                first_replays = replays
+                first_after = best_draws.len()
+            } else if fail_count <= 20u64 {
+                if tr.fail_dump is .Some(fd3) {
+                    all_dumps.push(DiskDump { name: "fail_e${e}", files: fd3.files.clone() })
+                }
+            }
+            if fail_count >= max_f { break }
+        }
+    }
+
+    let r_fails = rt.check_all()
+    let r_total = rt.sites_len()
+    let r_passed = if r_total >= r_fails.len() { r_total - r_fails.len() } else { 0u64 }
+    let reach_bad = fail_count == 0u64 && cfg.check_reach && !cfg.drop_sync && cfg.only_epoch.is_none() && cfg.epochs >= 20u64 && r_fails.len() > 0u64
+    let r_detail = ""
+    if reach_bad {
+        for rf in r_fails {
+            if r_detail.len > 0u64 { r_detail.push("; ") }
+            r_detail.push(rf.detail())
+        }
+    }
+    Dst2Summary {
+        failed: fail_count > 0u64 || reach_bad,
+        epochs: epochs_done,
+        steps: total_steps,
+        crashes: total_crashes,
+        faults: total_faults,
+        digest,
+        reach_passed: r_passed,
+        reach_total: r_total,
+        reach_report: rt.summary(),
+        fail_seed: first_seed,
+        fail_epoch: first_epoch,
+        fail_kind: if reach_bad { "reachability" } else { first_kind },
+        fail_detail: if reach_bad { r_detail } else { first_detail },
+        fail_token: first_token,
+        fail_min_steps: first_min_steps,
+        fail_min_log: first_min_log,
+        shrink_replays: first_replays,
+        shrink_before: first_before,
+        shrink_after: first_after,
+        fail_count,
+        fail_notes,
+        dumps: all_dumps,
+    }
+}

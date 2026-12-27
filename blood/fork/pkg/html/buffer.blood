@@ -1,0 +1,1205 @@
+/// `Buffer`: an HTML document built in one doubling buffer, where text and attribute values are
+/// escaped as written and `finish` seals the bytes into `Html` without copying valid UTF-8 again.
+/// Static markup goes through `raw_trusted` (or `Html.raw_trusted` + `html`); never pass untrusted
+/// strings to `raw_trusted`. Choose element names, attribute names, and markup contexts from
+/// trusted program logic; name and URL checks are defense in depth, not a general HTML sanitizer.
+namespace html
+
+/// Blocked in generic element helpers: `script`/`style` have dedicated helpers, `plaintext` cannot
+/// be closed, and obsolete `frameset` permanently shifts parsing into frameset modes that ignore
+/// `style` and `script`.
+priv const BLOCKED_TAGS: [str; 4] = ["script", "style", "plaintext", "frameset"]
+
+/// HTML elements whose insertion modes can ignore `style`, `script`, or foreign roots (classic
+/// `in select` parsers ignore `style`/`svg`/`math`; `template` + `col` enters `in column group`
+/// with `template` as current node and ignores `style`/`script`/`svg`/`math`). Scoped-only; inside
+/// them, raw-text helpers, foreign roots, and unclassified `Html` (outside text-only elements) are
+/// refused.
+priv const RESTRICTED_HTML_TAGS: [str; 2] = ["select", "template"]
+
+/// SVG SMIL elements that assign arbitrary attributes via `attributeName` (including `href`,
+/// `xlink:href`, and `style`) from `from`/`to`/`by`/`values`, bypassing URL/CSS checks.
+priv const FOREIGN_BLOCKED_TAGS: [str; 2] = ["animate", "set"]
+
+/// WHATWG HTML §13.1.2 void elements allowed in [[Buffer.void_element]] and
+/// [[Buffer.void_element_with]] in HTML outside integration points (alongside empty `svg`/`math`
+/// roots in unrestricted HTML; integration points allow only `INTEGRATION_VOID_PHRASING_TAGS`, `hr`
+/// in flow context, and empty `svg`/`math` roots).
+priv const HTML_VOID_TAGS: [str; 13] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track",
+    "wbr",
+]
+
+/// HTML RCDATA and RAWTEXT elements. [[Buffer]] conservatively restricts these tag names to escaped
+/// text in all contexts (including SVG `title`, where `text_only` takes precedence over
+/// `MarkupContext.ForeignFlow`) so namespace/insertion-mode quirks cannot expose a raw-text
+/// breakout.
+priv const TEXT_ONLY_TAGS: [str; 7] = [
+    "title",
+    "textarea",
+    "iframe",
+    "noscript",
+    "noembed",
+    "noframes",
+    "xmp",
+]
+
+/// SVG HTML integration points (WHATWG §13.2.4.2). [[child_context]] maps all three to
+/// `ForeignFlow` so [[Interpolator]] scans static `<svg><title>` children in Data state rather than
+/// RCDATA; [[Buffer.element_with]] additionally applies `TEXT_ONLY_TAGS` to `title`.
+priv const SVG_HTML_INTEGRATION_TAGS: [str; 3] = ["foreignObject", "desc", "title"]
+priv const MATH_TEXT_INTEGRATION_TAGS: [str; 5] = ["mi", "mo", "mn", "ms", "mtext"]
+
+/// Stack-balanced HTML subset allowed inside SVG/MathML integration points (alongside nested
+/// `svg`/`math` roots). None of these tags have special rules in HTML table insertion modes, touch
+/// the `form` pointer or active formatting elements (avoiding adoption-agency/Noah's Ark quirks),
+/// switch insertion modes, or get ignored on start. Flow containers only close `p`, which enters
+/// `ForeignPhrasing` so no descendant can implicitly close an open `p` or heading or leave a stray
+/// end tag that could pop an enclosing foreign ancestor.
+priv const INTEGRATION_FLOW_TAGS: [str; 16] = [
+    "address", "article", "aside", "blockquote", "details", "div", "figcaption", "figure",
+    "footer", "header", "hgroup", "main", "nav", "pre", "section", "summary",
+]
+priv const INTEGRATION_PHRASING_BLOCK_TAGS: [str; 7] = ["p", "h1", "h2", "h3", "h4", "h5", "h6"]
+priv const INTEGRATION_PHRASING_TAGS: [str; 17] = [
+    "abbr", "bdi", "bdo", "cite", "data", "del", "dfn", "ins", "kbd", "mark", "q", "samp", "span",
+    "sub", "sup", "time", "var",
+]
+/// Void-only phrasing tags inside integration points (`hr` is also allowed in `ForeignFlow` only).
+priv const INTEGRATION_VOID_PHRASING_TAGS: [str; 3] = ["br", "img", "wbr"]
+
+/// WHATWG HTML §13.2.6.5 foreign-content breakout start tags (plus `font` unconditionally,
+/// since §13.2.6.5 breaks out on `font` with `color`, `face`, or `size`).
+priv const FOREIGN_BREAKOUT_TAGS: [str; 45] = [
+    "b", "big", "blockquote", "body", "br", "center", "code", "dd", "div", "dl", "dt", "em",
+    "embed", "font", "h1", "h2", "h3", "h4", "h5", "h6", "head", "hr", "i", "img", "li", "listing",
+    "menu", "meta", "nobr", "ol", "p", "pre", "ruby", "s", "small", "span", "strike", "strong",
+    "sub", "sup", "table", "tt", "u", "ul", "var",
+]
+
+/// Attributes that cause a `<font>` start tag to break out of foreign content (WHATWG §13.2.6.5).
+priv const FONT_BREAKOUT_ATTRS: [str; 3] = ["color", "face", "size"]
+
+@derive(Copy, Eq)
+priv enum MarkupContext {
+    /// Unrestricted HTML outside `<svg>`, `<math>`, `<select>`, and `<template>`.
+    Html,
+    /// HTML inside `<select>` or `<template>` (disallows foreign roots and raw-text helpers).
+    RestrictedHtml,
+    /// SVG namespace outside an integration point.
+    Svg,
+    /// MathML namespace outside an integration point or `annotation-xml`.
+    Math,
+    /// MathML `annotation-xml` without an HTML `encoding`: `svg` enters SVG; other children stay
+    /// in MathML.
+    MathAnnotationXml,
+    /// SVG/MathML integration point (`foreignObject`, `desc`, `title`, `mi`/`mo`/`mn`/`ms`/`mtext`,
+    /// or `annotation-xml` whose first `encoding` is `text/html` or `application/xhtml+xml`) and
+    /// its flow-container descendants: allows only the stack-balanced flow/phrasing subset.
+    ForeignFlow,
+    /// `p` or `h1`..`h6` (and phrasing descendants) inside an integration point: allows only
+    /// phrasing tags and nested `svg`/`math` so no child implicitly closes the `p` or heading.
+    ForeignPhrasing,
+}
+
+@derive(Copy, Eq, Show)
+priv enum TextOnly {
+    Open { index: u64 },
+    Scoped { index: u64 },
+}
+
+/// An opaque, zero-allocation checkpoint returned by [[Buffer.mark]] for [[Buffer.rollback]].
+///
+/// Valid only on the same [[Buffer]] (not checked across distinct buffers because [[Buffer.mark]]
+/// takes a shared borrow without minting an ID), within the same callback scope, and until the next
+/// [[Buffer.clear]], callback replacement, or state-changing [[Buffer.rollback]] (truncating bytes
+/// or clearing a latched error) in that scope. Use [[Buffer.with_rollback]] for nested checkpoints.
+@derive(Copy, Eq, Show)
+pub struct Buffer.Mark {
+    priv len: u64
+    priv text_only: Option<TextOnly>
+    priv had_error: bool
+    priv scope_id: u64
+    priv epoch: u64
+}
+
+@derive(Copy, Eq)
+priv enum Buffer.ScopeExit {
+    Normal,
+    Cleared,
+    Replaced,
+}
+
+priv struct Buffer.Scope {
+    priv id: u64
+    priv len: u64
+    priv context: MarkupContext
+    priv text_only: Option<TextOnly>
+    priv scope_id: u64
+    priv inner_scope_id: u64
+    priv epoch: u64
+    priv clear_epoch: u64
+}
+
+/// A document written into one buffer that doubles as it fills, with conservative HTML/SVG/MathML
+/// context tracking (not a full HTML5 tree builder) and text-only (RCDATA/RAWTEXT) guards, latching
+/// the first refused tag, attribute, URL, CSS, or media type error.
+///
+/// Scoped `mut` callbacks lazily mint a nonzero `u64` ID via [[std.sync.next_unique_id]] (unique
+/// until 64-bit wraparound; `Buffer.new` and hole-free templates leave it `0`) to detect replacing
+/// a callback's `mut` builder with a distinct builder. Because `std.Clone` is structural in Blood
+/// 0.0.22, cloning a builder duplicates its ID; this guards against swapping in a distinct builder,
+/// not adversarial cloning (callbacks are trusted code with [[Buffer.raw_trusted]] in scope).
+pub struct Buffer {
+    priv bytes: std.bytes.Bytes
+    priv context: MarkupContext
+    priv text_only: Option<TextOnly>
+    priv id: u64
+    priv scope_id: u64
+    priv epoch: u64
+    priv clear_epoch: u64
+    priv error: Option<Error>
+}
+
+/// A scoped start-tag attribute writer passed to [[Buffer.element_with]] and
+/// [[Buffer.void_element_with]]. Writes straight into the parent [[Buffer]]'s backing storage with
+/// zero heap allocations on valid writes when the buffer already has capacity, even for strings
+/// longer than 23 B (a refused write may allocate to clone the latched [[Error]]).
+pub struct Tag {
+    priv bytes: std.bytes.Bytes
+    priv error: Option<Error>
+    priv encoding: EncodingAttr
+    priv id: u64
+}
+
+/// Appends ` name="value"` under the same policy as [[Buffer.attr]], latching the first [[Error]]
+/// on refusal and writing nothing.
+pub fn Tag.attr(mut t: Tag, name: str, value: str) {
+    if push_checked_attr(mut t.bytes, mut t.error, name, value, .ByName) {
+        t.encoding = next_encoding(t.encoding, name, value)
+    }
+}
+
+/// Appends a boolean attribute ` name` when `on` is true and `name` passes the attribute-name
+/// policy; latches `Error.InvalidAttr` on refusal.
+pub fn Tag.flag(mut t: Tag, name: str, on: bool = true) {
+    if !on { return }
+    if !is_allowed_attr_name(name) {
+        latch_error(mut t.error) { => .InvalidAttr(name.clone()) }
+        return
+    }
+    push_flag(mut t.bytes, name)
+    t.encoding = next_encoding(t.encoding, name, "")
+}
+
+/// Appends ` name="url"` from a sealed [[Url]] (including `data:`, `cid:`, and `about:invalid`).
+/// Rejects blocked/invalid names (`Error.InvalidAttr`) and `ping` URLs containing ASCII whitespace
+/// (`Error.UnsafeUrl`).
+pub fn Tag.url(mut t: Tag, name: str, url: Url) {
+    if !check_sealed_url_attr(mut t.error, name, url) { return }
+    push_attr(mut t.bytes, name, url.as_str())
+    t.encoding = next_encoding(t.encoding, name, url.as_str())
+}
+
+/// Appends all attributes in `attrs` and propagates any latched error from `attrs`.
+pub fn Tag.attrs(mut t: Tag, attrs: Attrs) {
+    push_attrs(mut t.bytes, mut t.error, attrs, .All)
+    t.encoding = next_attrs_encoding(t.encoding, attrs)
+}
+
+@inline
+priv fn next_builder_id() -> u64 {
+    let id = std.sync.next_unique_id()
+    if id == 0 { std.sync.next_unique_id() } else { id }
+}
+
+priv fn Tag.from_parts(move bytes: std.bytes.Bytes, id: u64) -> Tag {
+    Tag { bytes, error: .None, encoding: .Absent, id }
+}
+
+priv fn Tag.into_parts(move t: Tag) -> (std.bytes.Bytes, Option<Error>, EncodingAttr, u64) {
+    let Tag { bytes, error, encoding, id } = t
+    (bytes, error, encoding, id)
+}
+
+priv fn Buffer.from_bytes(move bytes: std.bytes.Bytes) -> Buffer {
+    Buffer {
+        bytes,
+        context: .Html,
+        text_only: .None,
+        id: 0,
+        scope_id: 0,
+        epoch: 0,
+        clear_epoch: 0,
+        error: .None,
+    }
+}
+
+/// Returns `b`'s nonzero runtime-unique ID, minting it on first `mut` scoped-callback entry so
+/// `Buffer.new` and hole-free templates skip the global counter.
+priv fn ensure_builder_id(mut b: Buffer) -> u64 {
+    if b.id == 0 { b.id = next_builder_id() }
+    b.id
+}
+
+/// An empty document, with no allocation until the first write.
+pub fn Buffer.new() -> Buffer {
+    Buffer.from_bytes(std.bytes.Bytes.new())
+}
+
+/// An empty document that starts with room for `capacity` bytes.
+pub fn Buffer.with_capacity(capacity: u64) -> Buffer {
+    Buffer.from_bytes(std.bytes.Bytes.with_capacity(capacity))
+}
+
+/// Clears written bytes, markup context, text-only state, and any latched error while retaining
+/// capacity, and invalidates all previously captured [[Buffer.Mark]] values.
+pub fn Buffer.clear(mut b: Buffer) {
+    b.bytes.clear()
+    b.context = .Html
+    b.text_only = .None
+    b.epoch += 1
+    b.clear_epoch += 1
+    b.error = .None
+}
+
+/// Returns the number of UTF-8 bytes written so far.
+pub fn Buffer.len(b: Buffer) -> u64 {
+    b.bytes.len()
+}
+
+/// Returns true when no bytes have been written. Does not reflect a latched [[Buffer.error]].
+pub fn Buffer.is_empty(b: Buffer) -> bool {
+    b.bytes.is_empty()
+}
+
+/// Borrows the written UTF-8 bytes without copying.
+pub fn Buffer.as_bytes(b: Buffer) -> [u8] {
+    b.bytes.view_of()
+}
+
+/// Copies the written bytes into an owned `str` without consuming `b` (matching
+/// [[std.text.Builder.to_str]]; `std.bytes.Bytes` cannot borrow a `view str` without copying).
+pub fn Buffer.to_str(b: Buffer) -> str {
+    std.text.from_utf8_lossy(b.bytes.view_of())
+}
+
+/// Returns the first validation error latched on `b`, or `.None`.
+pub fn Buffer.error(b: Buffer) -> Option<Error> {
+    b.error.clone()
+}
+
+/// Captures a zero-allocation checkpoint for a later [[Buffer.rollback]] in the same scope.
+pub fn Buffer.mark(b: Buffer) -> Buffer.Mark {
+    Buffer.Mark {
+        len: b.bytes.len(),
+        text_only: b.text_only,
+        had_error: b.error is .Some,
+        scope_id: b.scope_id,
+        epoch: b.epoch,
+    }
+}
+
+/// Rewinds `b` to `mark` without freeing capacity, restoring the saved text-only guard and clearing
+/// any error latched after `mark`, and returns `true`.
+///
+/// Returns `false` and leaves `b` unchanged when `mark` belongs to a different callback scope
+/// (such as an outer scope or a completed [[Buffer.element_with]] / [[Buffer.with_rollback]]), was
+/// invalidated by [[Buffer.clear]], callback replacement, or an earlier state-changing
+/// [[Buffer.rollback]] in this scope, or lies past [[Buffer.len]]. `mark` must come from
+/// [[Buffer.mark]] on this same `Buffer` (UTF-8 truncation is still clamped to a scalar boundary).
+/// Any rollback that truncates bytes or clears a latched error invalidates marks in the current
+/// scope; use [[Buffer.with_rollback]] for nested checkpoints.
+pub fn Buffer.rollback(mut b: Buffer, mark: Buffer.Mark) -> bool {
+    if mark.scope_id != b.scope_id || mark.epoch != b.epoch || mark.len > b.bytes.len() {
+        return false
+    }
+    let truncated = mark.len < b.bytes.len()
+    let cleared_error = !mark.had_error && b.error is .Some
+    if truncated {
+        let safe = std.bytes.utf8_safe_prefix_len(b.bytes.view_of(), mark.len)
+        b.bytes.truncate(safe)
+    }
+    b.text_only = mark.text_only
+    if cleared_error { b.error = .None }
+    if truncated || cleared_error { b.epoch += 1 }
+    true
+}
+
+/// Runs `body` in a nested mark scope; if `body` fails, restores `b`'s byte length, markup context,
+/// text-only state, and latched error before propagating `E`. Outer [[Buffer.Mark]] values cannot
+/// be rolled back from inside `body`. If `body` calls [[Buffer.clear]] and then fails, the cleared
+/// prefix cannot be regrown: `b` is left empty in top-level HTML context with the saved error.
+/// Replacing `body`'s `mut Buffer` with a distinct builder (directly or in a nested callback)
+/// discards the swapped-in bytes and any error recorded during `body`, leaves `b` empty in
+/// top-level HTML context, rotates `b`'s ID (invalidating outer marks and notifying enclosing
+/// scopes), restores any error latched before `with_rollback`, and otherwise latches
+/// `Error.MalformedTemplate(0)`.
+pub fn Buffer.with_rollback(mut b: Buffer, body: (mut Buffer) -> () fails E) fails E {
+    let scope = enter_scope(mut b)
+    let saved_error = b.error.clone()
+    errdefer { b.restore(scope, std.mem.take(mut saved_error)) }
+    body(mut b)?
+    if leave_scope(mut b, scope) == .Replaced {
+        b.error = std.mem.take(mut saved_error)
+        latch_error(mut b.error) { => .MalformedTemplate(0) }
+    }
+}
+
+/// Appends the HTML5 doctype `<!DOCTYPE html>`. Refused inside text-only elements and
+/// `<svg>`/`<math>`/`<select>`/`<template>` subtrees (writes nothing, latches `Error.InvalidTag`).
+pub fn Buffer.doctype(mut b: Buffer) {
+    if !check_unrestricted_html(mut b, "!DOCTYPE") { return }
+    b.bytes.push_str("<!DOCTYPE html>")
+}
+
+/// Appends `s` as markup, unescaped: static tags and fragments, never untrusted input.
+pub fn Buffer.raw_trusted(mut b: Buffer, s: str) {
+    b.bytes.push_str(s)
+}
+
+/// Appends `s` as text via [[escape_text_into]]: `& < > " '` become
+/// `&amp; &lt; &gt; &quot; &#39;`, leaving every other byte unchanged.
+pub fn Buffer.text(mut b: Buffer, s: str) {
+    escape_text_into(s, mut b.bytes)
+}
+
+/// Appends `s` escaped for inside an existing JS `'...'`, `"..."`, or `` `...` `` literal via
+/// [[escape_js_string_into]] (does not emit surrounding quotes). Intended for inline `<script>`
+/// content; inside an HTML attribute value, also HTML-attribute-escape the result with
+/// [[escape_attr]].
+pub fn Buffer.js_string(mut b: Buffer, s: str) {
+    escape_js_string_into(s, mut b.bytes)
+}
+
+/// Appends script-safe JSON text for `v` via [[escape_js_value_into]], escaping `<`, `>`, `&`,
+/// `U+2028`, and `U+2029` as `\uXXXX` to prevent `<script>` breakouts and JS line-separator
+/// hazards.
+///
+/// Assumes `T`'s `std.Json` impl produces valid JSON; does not validate arbitrary serializer
+/// output. Object keys such as `"__proto__"` are preserved as JSON text rather than rewritten
+/// for an executable JS object literal (where `"__proto__"` sets the prototype and duplicate
+/// `"__proto__"` keys are a syntax error). For arbitrary or untrusted keys, place the output in
+/// `<script type="application/json">` (see [[Buffer.json_script]]) and read it with `JSON.parse`,
+/// or escape it with [[escape_js_string]] inside `JSON.parse('...')`. Wrap with [[escape_attr]]
+/// when placing the JSON text inside a quoted HTML attribute (such as `data-*`).
+pub fn Buffer.js_value<T: std.Json>(mut b: Buffer, v: T) {
+    escape_js_value_into(v, mut b.bytes)
+}
+
+/// Appends `s` escaped for inside a quoted CSS `'...'` or `"..."` string via
+/// [[escape_css_string_into]] (does not emit surrounding quotes). Intended for `<style>` content;
+/// for `url('...')`, filter with [[escape_url]] first, and inside an HTML `style` attribute value,
+/// also HTML-attribute-escape the result with [[escape_attr]].
+pub fn Buffer.css_string(mut b: Buffer, s: str) {
+    escape_css_string_into(s, mut b.bytes)
+}
+
+/// Appends `<tag ...>` with `attrs` in unrestricted HTML when `tag` is allowed, and writes nothing
+/// (latching `Error.InvalidTag`) otherwise. `tag` is an ASCII letter followed by letters, digits,
+/// or `-`, never `script`, `style`, `plaintext`, or `frameset` (case-insensitive; use
+/// [[Buffer.script]] or [[Buffer.style]]). Each attribute follows the [[Buffer.attr]] policy.
+///
+/// Unpaired `open` and `close` refuse `svg`, `math`, `select`, and `template`, and are refused
+/// anywhere inside their subtrees (including integration points) so context tracking stays
+/// consistent without allocating an open-element stack; use [[Buffer.element_with]] there. Keep
+/// `open`/`close` calls balanced. Opening a text-only element (`title`, `textarea`, `iframe`,
+/// `noscript`, `noembed`, `noframes`, `xmp`) restricts subsequent writes to escaped text until the
+/// matching [[Buffer.close]].
+pub fn Buffer.open(mut b: Buffer, tag: str, attrs: [(str, str)]) {
+    if b.context != .Html || is_scoped_only_tag(tag) {
+        latch_error(mut b.error) { => .InvalidTag(tag.clone()) }
+        return
+    }
+    if !b.check_element_tag(tag) { return }
+    b.push_open_pairs(tag, attrs)
+    b.bytes.push_byte('>')
+    if text_only_tag_index(tag) is .Some(index) {
+        b.text_only = .Some(.Open(index))
+    }
+}
+
+/// Appends `</tag>` when `tag` is allowed, and writes nothing (latching `Error.InvalidTag`)
+/// otherwise. Refuses `svg`, `math`, `select`, and `template`, and any call inside their subtrees
+/// (matching [[Buffer.open]]). Inside a text-only element opened via [[Buffer.open]], only the
+/// matching closing tag is accepted; inside one opened via [[Buffer.element_with]], manual closes
+/// are refused.
+pub fn Buffer.close(mut b: Buffer, tag: str) {
+    if b.context != .Html || is_scoped_only_tag(tag) {
+        latch_error(mut b.error) { => .InvalidTag(tag.clone()) }
+        return
+    }
+    if b.text_only is .Some(mode) {
+        if mode is .Open { index } && std.text.eq_ignore_ascii_case(tag, TEXT_ONLY_TAGS[index]) {
+            push_close_tag(mut b, tag)
+            b.text_only = .None
+        } else {
+            latch_error(mut b.error) { => .InvalidTag(tag.clone()) }
+        }
+        return
+    }
+    if !b.check_element_tag(tag) { return }
+    push_close_tag(mut b, tag)
+}
+
+/// Appends a void element `<tag ...>`, self-closing (`/>`) for foreign elements (inside SVG/MathML
+/// and empty `svg`/`math` roots) so the browser stays in the parent namespace. In HTML outside
+/// integration points, accepts only the 13 WHATWG HTML §13.1.2 void elements (`area`, `base`,
+/// `br`, `col`, `embed`, `hr`, `img`, `input`, `link`, `meta`, `source`, `track`, `wbr`) plus empty
+/// `svg`/`math` roots (outside `select`/`template`). Inside SVG/MathML integration points, accepts
+/// only `br`, `img`, `wbr`, empty `svg`/`math` roots, and (outside `p`/`h1`..`h6`) `hr`. In
+/// foreign content, refuses text-only elements (`title`, `textarea`, `iframe`, `noscript`,
+/// `noembed`, `noframes`, `xmp`), `animate`/`set`, WHATWG §13.2.6.5 breakout tags (including
+/// `font`), and invalid/blocked tags. On refusal, writes nothing and latches `Error.InvalidTag`.
+/// Does not change markup context.
+pub fn Buffer.void_element(mut b: Buffer, tag: str, attrs: [(str, str)]) {
+    if !b.check_void_tag(tag) { return }
+    b.push_open_pairs(tag, attrs)
+    b.push_void_end(tag)
+}
+
+/// Appends a void element whose attributes are written through a scoped [[Tag]] writer,
+/// following the same self-closing and tag rules as [[Buffer.void_element]]. Writes nothing, skips
+/// `head`, and latches `Error.InvalidTag` when refused. Replacing `head`'s `mut Tag` with a
+/// distinct builder discards the swapped-in bytes and any forged error, leaves `b` empty in
+/// top-level HTML context, rotates `b`'s ID, restores any prior latched error, and otherwise
+/// latches `Error.MalformedTemplate(0)`.
+pub fn Buffer.void_element_with(mut b: Buffer, tag: str, head: (mut Tag) -> ()) {
+    if !b.check_void_tag(tag) { return }
+    if b.push_open_with(tag, head) is .None { return }
+    b.push_void_end(tag)
+}
+
+/// Appends `<tag ...>` with `attrs`, `text` escaped by [[Buffer.text]], and `</tag>` when `tag` is
+/// allowed in the current context (same tag policy as [[Buffer.element_with]], including refusing
+/// void tags inside SVG/MathML integration points); writes nothing and latches `Error.InvalidTag`
+/// otherwise.
+pub fn Buffer.element(mut b: Buffer, tag: str, attrs: [(str, str)], text: str) {
+    if !b.check_element_tag(tag) { return }
+    b.push_open_pairs(tag, attrs)
+    b.bytes.push_byte('>')
+    b.text(text)
+    push_close_tag(mut b, tag)
+}
+
+/// Appends `<tag ...>`, runs `body`, and appends `</tag>`, writing attributes through a scoped
+/// [[Tag]] writer (via [[std.mem.take]]).
+///
+/// Preserves camelCase tag names (such as `linearGradient`) and blocks `script`, `style`,
+/// `plaintext`, and `frameset` (writing nothing, skipping `head` and `body`, and latching
+/// `Error.InvalidTag`). Conservatively tracks SVG/MathML namespaces, integration points, and
+/// restricted HTML insertion contexts (not a full HTML5 tree builder): from HTML dispatch
+/// (unrestricted HTML and integration points), `svg`/`math` enter SVG/MathML, while HTML
+/// `<select>`/`<template>` subtrees refuse `svg`/`math` (in foreign content, `svg`, `math`,
+/// `select`, and `template` stay in the enclosing foreign namespace, except `svg` directly inside
+/// non-HTML MathML `annotation-xml`, which enters SVG while other children stay in MathML); foreign
+/// content refuses WHATWG §13.2.6.5 breakout start tags (including `font`) and `animate`/`set`
+/// (since `attributeName` can target `href`/`xlink:href`/`style`).
+///
+/// Inside SVG/MathML integration points (SVG `foreignObject`/`desc`, plus `title` which is further
+/// restricted to escaped text below; MathML `mi`/`mo`/`mn`/`ms`/`mtext`; and MathML
+/// `annotation-xml` whose first `encoding` is `text/html` or `application/xhtml+xml`, ASCII
+/// case-insensitive), only a stack-balanced HTML subset plus nested `svg`/`math` is accepted so
+/// descendants cannot pop enclosing foreign elements (for
+/// example via table insertion modes, `form`, implicit `p`/heading closes, or stray void end tags):
+/// flow containers (`address`, `article`, `aside`, `blockquote`, `details`, `div`, `figcaption`,
+/// `figure`, `footer`, `header`, `hgroup`, `main`, `nav`, `pre`, `section`, `summary`),
+/// phrasing-only blocks (`p`, `h1`..`h6`, whose descendants are limited to phrasing tags and
+/// `svg`/`math`), non-formatting phrasing tags (`abbr`, `bdi`, `bdo`, `cite`, `data`, `del`, `dfn`,
+/// `ins`, `kbd`, `mark`, `q`, `samp`, `span`, `sub`, `sup`, `time`, `var`), and void tags only via
+/// [[Buffer.void_element]] / [[Buffer.void_element_with]] (`br`, `img`, `wbr`, plus `hr` outside
+/// `p`/`h1`..`h6`). Table, form, `select`, `template`, list/ruby auto-closing, scoping, document,
+/// text-only, `mglyph`/`malignmark`, and active-formatting tags (such as `a`, `b`, `em`, `strong`,
+/// `code`) are refused there.
+///
+/// Anywhere inside `<svg>`, `<math>`, `<select>`, or `<template>` subtrees (including integration
+/// points), `open`, `close`, `attr`, `attr_url`, `doctype`, `style`, `script`, `script_src`, and
+/// `json_script` are refused. Unclassified [[Buffer.html]] fragments are also refused there, except
+/// inside text-only elements (such as `svg` -> `title`), where text-only escaping takes precedence
+/// without latching an error.
+///
+/// In all contexts where allowed (including SVG/MathML, such as SVG `title`), text-only elements
+/// (`title`, `textarea`, `iframe`, `noscript`, `noembed`, `noframes`, `xmp`) restrict `body` to
+/// escaped text: nested tags, comments, `attr`, `attr_url`, `doctype`, `style`, and script helpers
+/// are refused, and [[Buffer.html]] is escaped via [[escape_text_into]] (RAWTEXT elements do not
+/// decode entities; [[Buffer.raw_trusted]] remains unchecked).
+///
+/// Runs `body` in a nested mark scope (marks cannot cross into or out of `body`). If `body` fails,
+/// discards this element's partial bytes and restores markup context, text-only state, and latched
+/// error before propagating `E` (if `body` called [[Buffer.clear]], `b` is left empty in top-level
+/// HTML context with the saved error, as in [[Buffer.with_rollback]]). If `body` returns after
+/// calling [[Buffer.clear]] or leaving a [[Buffer.open]] text-only element unclosed, the current
+/// state stays active and `</tag>` is omitted (latching `Error.InvalidTag`). Replacing `head`'s
+/// `mut Tag` or `body`'s `mut Buffer` with a distinct builder (directly or in a nested callback)
+/// discards the swapped-in bytes and any error recorded during `element_with`, omits `</tag>`,
+/// leaves `b` empty in top-level HTML context, rotates `b`'s ID, restores any error latched before
+/// `element_with`, and otherwise latches `Error.MalformedTemplate(0)`.
+pub fn Buffer.element_with(
+    mut b: Buffer,
+    tag: str,
+    head: (mut Tag) -> (),
+    body: (mut Buffer) -> () fails E,
+) fails E {
+    if !b.check_element_tag(tag) { return }
+    let scope = enter_scope(mut b)
+    let saved_error = b.error.clone()
+    let encoding = match b.push_open_with(tag, head) {
+        .Some(enc) => enc,
+        .None => return,
+    }
+    errdefer { b.restore(scope, std.mem.take(mut saved_error)) }
+    b.bytes.push_byte('>')
+    b.context = child_context(scope.context, tag, encoding)
+    let scoped_text_only = text_only_tag_index(tag)
+    if scoped_text_only is .Some(index) { b.text_only = .Some(.Scoped(index)) }
+    body(mut b)?
+    match leave_scope(mut b, scope) {
+        .Replaced => {
+            b.error = std.mem.take(mut saved_error)
+            latch_error(mut b.error) { => .MalformedTemplate(0) }
+            return
+        },
+        .Cleared => {
+            latch_error(mut b.error) { => .InvalidTag(tag.clone()) }
+            return
+        },
+        .Normal => {
+            if b.text_only is .Some(.Open) {
+                latch_error(mut b.error) { => .InvalidTag(tag.clone()) }
+                return
+            }
+        },
+    }
+    push_close_tag(mut b, tag)
+    b.context = scope.context
+    if scoped_text_only is .Some { b.text_only = .None }
+}
+
+/// Appends ` name="value"` with `value` escaped via [[escape_attr_into]] (intended for inside a
+/// start tag opened via [[Buffer.raw_trusted]] in unrestricted HTML), returning whether it wrote.
+/// Refused inside text-only elements and `<svg>`/`<math>`/`<select>`/`<template>` subtrees (use
+/// [[Tag]] there). Also refuses any `name` that fails [[is_valid_attr_name]], `on*` handlers,
+/// JS-expression attributes (`data-on-*`, `data-on:*`, `hx-on:*`, `hx-on-*`, `data-hx-on:*`,
+/// `data-hx-on-*`, `x-on:*`, `@*`), typed-only attributes (`srcdoc`, `srcset`, `imagesrcset`,
+/// `style`), and URL-bearing local names (`href`, `src`, `action`, `formaction`, `poster`, `cite`,
+/// `data`, `background`, `ping`, including `xlink:href`) whose `value` fails [[is_safe_url]] (every
+/// ASCII-whitespace-separated token for `ping`), all matched ASCII case-insensitively. On refusal,
+/// leaves written bytes unchanged, latches the first [[Error]], and returns `false`.
+pub fn Buffer.attr(mut b: Buffer, name: str, value: str) -> bool {
+    b.push_standalone_attr(name, value, .ByName)
+}
+
+/// Appends ` name="value"` with `value` checked by [[is_safe_url]] regardless of `name` (allowing
+/// relative URLs with no `:` before `/`, `?`, or `#`, plus `http:`, `https:`, `mailto:`, and
+/// `tel:`; every ASCII-whitespace-separated token for `ping`), enforcing the same context and
+/// attribute-name rules as [[Buffer.attr]]. On refusal, leaves written bytes unchanged, latches
+/// the first [[Error]], and returns `false`.
+pub fn Buffer.attr_url(mut b: Buffer, name: str, value: str) -> bool {
+    b.push_standalone_attr(name, value, .Always)
+}
+
+/// Appends `h`'s markup without double-escaping in unrestricted HTML (assuming `h` is a balanced
+/// HTML fragment; `Buffer` does not scan `h`). Text-only escaping takes precedence over
+/// restricted-subtree refusal: inside text-only elements (`title`, `textarea`, `iframe`,
+/// `noscript`, `noembed`, `noframes`, `xmp`), even within `<svg>`, `<math>`, `<select>`, or
+/// `<template>` (such as `svg` -> `title`), `h` is escaped via [[escape_text_into]] without
+/// latching an error so it cannot close the enclosing element. Otherwise, inside `<svg>`, `<math>`,
+/// `<select>`, and `<template>` subtrees (including integration points), unclassified `Html`
+/// fragments are refused, writing nothing and latching `Error.InvalidTag("html")`, because
+/// HTML-balanced fragments (such as `<script>` or `<style>`) can parse differently or be ignored
+/// in those insertion modes.
+pub fn Buffer.html(mut b: Buffer, h: Html) {
+    if b.text_only is .Some {
+        escape_text_into(h.as_str(), mut b.bytes)
+        return
+    }
+    if !check_unrestricted_html(mut b, "html") { return }
+    b.bytes.push_str(h.as_str())
+}
+
+/// Renders `value` straight into `b` via [[Render]] in `b`'s current context, preserving `b`'s
+/// latched [[Error]], text-only guard, and [[Buffer.Mark]] / [[Buffer.with_rollback]] semantics.
+///
+/// Inside a text-only element (`TEXT_ONLY_TAGS`), `value` renders in RCDATA/text-only context
+/// (escaping [[Html]] without latching an error and refusing [[Attr]], [[Attrs]], and
+/// [[Interpolator.with_buffer]]). Otherwise `value` renders in data context with `b`'s current
+/// markup context, so [[Html]] is refused inside `<svg>`, `<math>`, `<select>`, and `<template>`
+/// subtrees (latching `Error.InvalidTag("html")`, matching [[Buffer.html]]) and
+/// [[Interpolator.with_buffer]] inherits the same guards in a nested mark scope (with any prior
+/// latched error held outside the callback without cloning and restored on return unless
+/// [[Buffer.clear]] was called without replacing the builder, including inside a failing inner
+/// rollback). Raw NUL bytes emitted by `value` are replaced with `U+FFFD`.
+pub fn Buffer.render<T: Render>(mut b: Buffer, value: T) {
+    let state: TokenizerState = match b.text_only {
+        .Some(mode) => .Rcdata { tag_index: mode.index(), host: .Normal },
+        .None => .Data,
+    }
+    let owned = std.mem.replace(mut b, Buffer.new())
+    let interp = interpolator_from_buffer(move owned, state)
+    interp.val(value)
+    b = interpolator_into_buffer(move interp)
+}
+
+/// Appends `n` in decimal, straight into the buffer.
+pub fn Buffer.u64(mut b: Buffer, n: u64) {
+    b.bytes.push_u64(n)
+}
+
+/// Appends `n` in decimal with its sign, straight into the buffer.
+pub fn Buffer.i64(mut b: Buffer, n: i64) {
+    b.bytes.push_i64(n)
+}
+
+/// Appends `n` formatted with `decimals` fixed fractional digits (via [[format_f64]], clamped to
+/// 18) when `.Some`, or shortest compact decimal (via [[std.text.push_f64_shortest_compact]]) when
+/// `.None`. Non-finite values print `NaN`, `inf`, or `-inf`.
+pub fn Buffer.f64(mut b: Buffer, n: f64, decimals: Option<u8> = .None) {
+    match decimals {
+        .Some(d) => b.bytes.push_str(format_f64(n, d)),
+        .None => {
+            let tmp = ""
+            std.text.push_f64_shortest_compact(mut tmp, n)
+            b.bytes.push_str(tmp)
+        },
+    }
+}
+
+/// Appends a safe HTML comment `<!--...-->` obeying WHATWG HTML §13.1.6: replaces NUL with
+/// `U+FFFD`, inserts a space to break `<!--`, `-->`, and `--!>`, prefixes a space before leading
+/// `>` or `->`, and suffixes a space after a trailing `-` (which also prevents trailing `<!-`).
+/// Refused inside text-only elements (where `<!--` is not parsed as a comment), writing nothing and
+/// latching `Error.InvalidTag` with the enclosing element name.
+pub fn Buffer.comment(mut b: Buffer, text: str) {
+    if b.text_only is .Some(mode) {
+        latch_error(mut b.error) { => .InvalidTag(mode.tag_name()) }
+        return
+    }
+    push_comment(mut b.bytes, text)
+}
+
+/// Appends an HTML `<style ...>...</style>` for sealed [[Css]], rewriting `</` before ASCII
+/// case-insensitive `style` (when followed by ASCII whitespace, `/`, `>`, or end of input) to
+/// `<\2f ` (preserving the tag letters' case) to prevent closing the element early. Refused inside
+/// text-only elements and `<svg>`/`<math>`/`<select>`/`<template>` subtrees (including integration
+/// points, since `<style>` can parse in data state or be ignored there), writing nothing and
+/// latching `Error.InvalidTag("style")`.
+pub fn Buffer.style(mut b: Buffer, css: Css, attrs: Attrs = Attrs.new()) {
+    if !check_unrestricted_html(mut b, "style") { return }
+    b.bytes.push_str("<style")
+    push_attrs(mut b.bytes, mut b.error, attrs, .All)
+    b.bytes.push_byte('>')
+    push_raw_style(mut b.bytes, css.as_str())
+    b.bytes.push_str("</style>")
+}
+
+/// Appends an inline HTML `<script ...>...</script>` for sealed [[Js]], rewriting `</` before
+/// ASCII case-insensitive `script` (when followed by ASCII whitespace, `/`, `>`, or end of input)
+/// to `<\/` and `<!--` to `<\!--` so the element cannot close early or enter script-data-escaped
+/// state. Longer names such as `</scripture` stay untouched. These escapes preserve meaning only
+/// inside ordinary cooked JS string literals and `//` or `/* ... */` comments; they do not preserve
+/// bare code tokens (such as `0</script/` or `a<!--b`), regex literals (such as `/<!--/u`),
+/// Annex B HTML-like comments (`<!-- ...`), or tagged-template raw contents (such as
+/// ``String.raw`</script>` ``).
+///
+/// Refused inside `<svg>`/`<math>`/`<select>`/`<template>` subtrees (including integration points)
+/// and text-only elements, writing nothing and latching `Error.InvalidTag("script")`. Strips
+/// conflicting `src`, `href`, and `xlink:href` attributes from `attrs` and latches
+/// `Error.InvalidAttr`.
+pub fn Buffer.script(mut b: Buffer, js: Js, attrs: Attrs = Attrs.new()) {
+    if !check_unrestricted_html(mut b, "script") { return }
+    b.bytes.push_str("<script")
+    push_attrs(mut b.bytes, mut b.error, attrs, .Script)
+    b.bytes.push_byte('>')
+    push_raw_script(mut b.bytes, js.as_str())
+    b.bytes.push_str("</script>")
+}
+
+/// Appends an external HTML `<script src="..."></script>` for a sealed [[Url]]. Refused inside
+/// `<svg>`/`<math>`/`<select>`/`<template>` subtrees (including integration points; SVG uses
+/// `href`/`xlink:href` rather than `src`) and text-only elements, writing nothing and latching
+/// `Error.InvalidTag("script")`. Strips conflicting `src`, `href`, and `xlink:href` attributes
+/// from `attrs` and latches `Error.InvalidAttr`. [[Url]] checks only the scheme allowlist, not
+/// origin trust: pass only trusted script URLs.
+pub fn Buffer.script_src(mut b: Buffer, src: Url, attrs: Attrs = Attrs.new()) {
+    if !check_unrestricted_html(mut b, "script") { return }
+    b.bytes.push_str("<script")
+    push_attr(mut b.bytes, "src", src.as_str())
+    push_attrs(mut b.bytes, mut b.error, attrs, .Script)
+    b.bytes.push_str("></script>")
+}
+
+/// Appends a JSON HTML `<script type="...">...</script>` block encoded via
+/// [[escape_js_value_into]].
+///
+/// Refused inside `<svg>`/`<math>`/`<select>`/`<template>` subtrees (including integration points)
+/// and text-only elements, writing nothing and latching `Error.InvalidTag("script")`. `media_type`
+/// (ASCII case-insensitive, no whitespace or parameters) must be `application/json`, `importmap`,
+/// `speculationrules`, or `application/<subtype>+json` where `<subtype>` matches
+/// `[a-zA-Z0-9][a-zA-Z0-9._-]*` (such as `application/ld+json`). Other types (such as
+/// `text/javascript` or `module`) write nothing and latch `Error.InvalidMediaType`. Note that
+/// `importmap` and `speculationrules` are interpreted by the browser, so pass only trusted values
+/// for them. Conflicting `type`, `src`, `href`, and `xlink:href` attributes in `attrs` are
+/// stripped and latch `Error.InvalidAttr`.
+pub fn Buffer.json_script<T: std.Json>(
+    mut b: Buffer,
+    media_type: str,
+    value: T,
+    attrs: Attrs = Attrs.new(),
+) {
+    if !check_unrestricted_html(mut b, "script") { return }
+    if !is_json_script_media_type(media_type) {
+        latch_error(mut b.error) { => .InvalidMediaType(media_type.clone()) }
+        return
+    }
+    b.bytes.push_str("<script")
+    push_attr(mut b.bytes, "type", media_type)
+    push_attrs(mut b.bytes, mut b.error, attrs, .JsonScript)
+    b.bytes.push_byte('>')
+    escape_js_value_into(value, mut b.bytes)
+    b.bytes.push_str("</script>")
+}
+
+/// Ends the document, returning its bytes as one `Html` without copying valid UTF-8 again.
+/// Ignores any latched error (refused inputs were already omitted fail-closed), and appends the
+/// matching closing tag if a text-only element opened via [[Buffer.open]] was left unclosed so the
+/// returned fragment cannot swallow following markup.
+pub fn Buffer.finish(move b: Buffer) -> Html {
+    if b.text_only is .Some(mode) {
+        push_close_tag(mut b, mode.tag_name())
+    }
+    let Buffer { bytes, .. } = b
+    Html.raw_trusted(bytes.into_str_lossy())
+}
+
+/// Strict twin of [[Buffer.finish]]: fails with the first latched [[Error]] if any write was
+/// refused, or `Error.InvalidTag` if a text-only element opened via [[Buffer.open]] was left
+/// unclosed; otherwise returns the sealed `Html` without copying valid UTF-8 again.
+pub fn Buffer.finish_strict(move b: Buffer) -> Html fails { Error } {
+    let Buffer { bytes, text_only, error, .. } = b
+    if error is .Some(err) { fail err }
+    if text_only is .Some(mode) { fail .InvalidTag(mode.tag_name()) }
+    Html.raw_trusted(bytes.into_str_lossy())
+}
+
+priv fn check_unrestricted_html(mut b: Buffer, tag: str) -> bool {
+    if b.text_only is .Some || b.context != .Html {
+        latch_error(mut b.error) { => .InvalidTag(tag.clone()) }
+        return false
+    }
+    true
+}
+
+priv fn Buffer.push_standalone_attr(
+    mut b: Buffer,
+    name: str,
+    value: str,
+    url_check: UrlCheck,
+) -> bool {
+    if b.text_only is .Some || b.context != .Html {
+        latch_error(mut b.error) { => .InvalidAttr(name.clone()) }
+        return false
+    }
+    push_checked_attr(mut b.bytes, mut b.error, name, value, url_check)
+}
+
+/// Resets `b` to an empty top-level HTML buffer after a callback replaced its `mut` builder,
+/// discarding swapped-in bytes and errors, rotating `b.id` and `b.scope_id` to fresh nonzero IDs
+/// (from [[next_builder_id]], matching [[enter_scope]]) so enclosing scopes observe the mismatch
+/// and no outer, mid-scope, or completed-scope mark can match again (until 64-bit wraparound),
+/// advancing `epoch`/`clear_epoch` past both the prior and current values, and restoring
+/// `saved_error`. Callers latch `Error.MalformedTemplate` (with their own offset) if still `.None`.
+priv fn reset_replaced(
+    mut b: Buffer,
+    prev_epoch: u64,
+    prev_clear: u64,
+    move saved_error: Option<Error>,
+) {
+    let base_epoch = if b.epoch > prev_epoch { b.epoch } else { prev_epoch }
+    let base_clear = if b.clear_epoch > prev_clear { b.clear_epoch } else { prev_clear }
+    b.bytes.clear()
+    b.context = .Html
+    b.text_only = .None
+    b.id = next_builder_id()
+    b.scope_id = next_builder_id()
+    b.epoch = base_epoch + 1
+    b.clear_epoch = base_clear + 1
+    b.error = move saved_error
+}
+
+priv fn enter_scope(mut b: Buffer) -> Buffer.Scope {
+    let id = ensure_builder_id(mut b)
+    let inner_scope_id = next_builder_id()
+    let scope = Buffer.Scope {
+        id,
+        len: b.bytes.len(),
+        context: b.context,
+        text_only: b.text_only,
+        scope_id: b.scope_id,
+        inner_scope_id,
+        epoch: b.epoch,
+        clear_epoch: b.clear_epoch,
+    }
+    b.scope_id = inner_scope_id
+    scope
+}
+
+priv fn Buffer.is_same_scope(b: Buffer, scope: Buffer.Scope) -> bool {
+    b.id == scope.id && b.scope_id == scope.inner_scope_id
+}
+
+/// Validates callback identity before restoring outer scope counters. On mismatch, resets `b` with
+/// a rotated ID and `.None` error so the caller can restore its saved error and latch
+/// `Error.MalformedTemplate`.
+priv fn leave_scope(mut b: Buffer, scope: Buffer.Scope) -> Buffer.ScopeExit {
+    if !b.is_same_scope(scope) {
+        reset_replaced(mut b, scope.epoch, scope.clear_epoch, .None)
+        return .Replaced
+    }
+    b.scope_id = scope.scope_id
+    if b.clear_epoch != scope.clear_epoch {
+        return .Cleared
+    }
+    b.epoch = scope.epoch
+    .Normal
+}
+
+priv fn Buffer.restore(mut b: Buffer, scope: Buffer.Scope, move saved_error: Option<Error>) {
+    if !b.is_same_scope(scope) {
+        reset_replaced(mut b, scope.epoch, scope.clear_epoch, move saved_error)
+        latch_error(mut b.error) { => .MalformedTemplate(0) }
+        return
+    }
+    b.scope_id = scope.scope_id
+    b.error = move saved_error
+    if b.clear_epoch != scope.clear_epoch {
+        b.bytes.clear()
+        b.context = .Html
+        b.text_only = .None
+        b.epoch += 1
+        return
+    }
+    b.bytes.truncate(scope.len)
+    b.context = scope.context
+    b.text_only = scope.text_only
+    b.epoch = scope.epoch
+}
+
+priv fn Buffer.check_element_tag(mut b: Buffer, tag: str) -> bool {
+    if b.text_only is .None && is_allowed_tag(tag) && is_element_tag_allowed(b.context, tag) {
+        return true
+    }
+    latch_error(mut b.error) { => .InvalidTag(tag.clone()) }
+    false
+}
+
+priv fn Buffer.check_void_tag(mut b: Buffer, tag: str) -> bool {
+    if b.text_only is .None && is_allowed_tag(tag) && is_void_tag_allowed(b.context, tag) {
+        return true
+    }
+    latch_error(mut b.error) { => .InvalidTag(tag.clone()) }
+    false
+}
+
+priv fn Buffer.push_open_pairs(mut b: Buffer, tag: str, attrs: [(str, str)]) {
+    b.bytes.reserve(tag.len() + 3)
+    b.bytes.push_byte('<')
+    b.bytes.push_str(tag)
+    for pair in attrs {
+        let _ = push_checked_attr(mut b.bytes, mut b.error, pair.0, pair.1, .ByName)
+    }
+}
+
+priv fn Buffer.push_open_with(
+    mut b: Buffer,
+    tag: str,
+    head: (mut Tag) -> (),
+) -> Option<EncodingAttr> {
+    let prev_id = ensure_builder_id(mut b)
+    b.bytes.reserve(tag.len() + 3)
+    b.bytes.push_byte('<')
+    b.bytes.push_str(tag)
+    let prev_error = std.mem.take(mut b.error)
+    let tag_head = Tag.from_parts(std.mem.take(mut b.bytes), prev_id)
+    head(mut tag_head)
+    let (bytes, tag_error, encoding, tag_id) = tag_head.into_parts()
+    if tag_id != prev_id {
+        let prev_epoch = b.epoch
+        let prev_clear = b.clear_epoch
+        reset_replaced(mut b, prev_epoch, prev_clear, move prev_error)
+        latch_error(mut b.error) { => .MalformedTemplate(0) }
+        return .None
+    }
+    b.bytes = move bytes
+    b.error = if prev_error is .Some { move prev_error } else { move tag_error }
+    .Some(encoding)
+}
+
+priv fn Buffer.push_void_end(mut b: Buffer, tag: str) {
+    if is_self_closing_void(b.context, tag) {
+        b.bytes.push_str("/>")
+    } else {
+        b.bytes.push_byte('>')
+    }
+}
+
+priv fn push_close_tag(mut b: Buffer, tag: str) {
+    b.bytes.reserve(tag.len() + 3)
+    b.bytes.push_str("</")
+    b.bytes.push_str(tag)
+    b.bytes.push_byte('>')
+}
+
+priv fn TextOnly.index(m: TextOnly) -> u64 {
+    match m {
+        .Open { index } | .Scoped { index } => index,
+    }
+}
+
+priv fn TextOnly.tag_name(m: TextOnly) -> str {
+    TEXT_ONLY_TAGS[m.index()]
+}
+
+priv fn text_only_tag_index(tag: str) -> Option<u64> {
+    for i in 0..TEXT_ONLY_TAGS.len() {
+        if std.text.eq_ignore_ascii_case(tag, TEXT_ONLY_TAGS[i]) { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether `tag` is a safe element name: an ASCII letter, then letters, digits, or `-`, and not in
+/// `BLOCKED_TAGS`.
+priv fn is_allowed_tag(tag: str) -> bool {
+    let n = tag.len()
+    if n == 0 || !std.text.is_ascii_alpha(tag.byte(0)) { return false }
+    for i in 1..n {
+        let c = tag.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' { return false }
+    }
+    !matches_ascii_name(tag, BLOCKED_TAGS)
+}
+
+priv fn foreign_root_context(tag: str) -> Option<MarkupContext> {
+    if std.text.eq_ignore_ascii_case(tag, "svg") { return .Some(.Svg) }
+    if std.text.eq_ignore_ascii_case(tag, "math") { return .Some(.Math) }
+    .None
+}
+
+priv fn is_foreign_root(tag: str) -> bool {
+    foreign_root_context(tag) is .Some
+}
+
+priv fn is_scoped_only_tag(tag: str) -> bool {
+    is_foreign_root(tag) || matches_ascii_name(tag, RESTRICTED_HTML_TAGS)
+}
+
+priv fn is_foreign_tag_allowed(tag: str) -> bool {
+    !matches_ascii_name(tag, FOREIGN_BLOCKED_TAGS)
+        && !matches_ascii_name(tag, FOREIGN_BREAKOUT_TAGS)
+}
+
+priv fn is_element_tag_allowed(context: MarkupContext, tag: str) -> bool {
+    match context {
+        .Html => true,
+        .RestrictedHtml => !is_foreign_root(tag),
+        .Svg | .Math | .MathAnnotationXml => is_foreign_tag_allowed(tag),
+        .ForeignFlow => is_foreign_root(tag)
+            || matches_ascii_name(tag, INTEGRATION_PHRASING_TAGS)
+            || matches_ascii_name(tag, INTEGRATION_FLOW_TAGS)
+            || matches_ascii_name(tag, INTEGRATION_PHRASING_BLOCK_TAGS),
+        .ForeignPhrasing => is_foreign_root(tag)
+            || matches_ascii_name(tag, INTEGRATION_PHRASING_TAGS),
+    }
+}
+
+priv fn is_void_tag_allowed(context: MarkupContext, tag: str) -> bool {
+    if text_only_tag_index(tag) is .Some { return false }
+    match context {
+        .Html => is_foreign_root(tag) || matches_ascii_name(tag, HTML_VOID_TAGS),
+        .RestrictedHtml => matches_ascii_name(tag, HTML_VOID_TAGS),
+        .Svg | .Math | .MathAnnotationXml => is_foreign_tag_allowed(tag),
+        .ForeignFlow => is_foreign_root(tag)
+            || matches_ascii_name(tag, INTEGRATION_VOID_PHRASING_TAGS)
+            || std.text.eq_ignore_ascii_case(tag, "hr"),
+        .ForeignPhrasing => is_foreign_root(tag)
+            || matches_ascii_name(tag, INTEGRATION_VOID_PHRASING_TAGS),
+    }
+}
+
+priv fn is_foreign_context(context: MarkupContext) -> bool {
+    context is .Svg | .Math | .MathAnnotationXml
+}
+
+priv fn is_self_closing_void(context: MarkupContext, tag: str) -> bool {
+    is_foreign_context(context) || is_foreign_root(tag)
+}
+
+priv fn child_context(parent: MarkupContext, tag: str, encoding: EncodingAttr) -> MarkupContext {
+    match parent {
+        .Html => {
+            if foreign_root_context(tag) is .Some(root) { return root }
+            if matches_ascii_name(tag, RESTRICTED_HTML_TAGS) { return .RestrictedHtml }
+            .Html
+        },
+        .RestrictedHtml => .RestrictedHtml,
+        .ForeignFlow | .ForeignPhrasing => {
+            if foreign_root_context(tag) is .Some(root) { return root }
+            if matches_ascii_name(tag, INTEGRATION_PHRASING_BLOCK_TAGS) {
+                return .ForeignPhrasing
+            }
+            parent
+        },
+        .Svg => {
+            if matches_ascii_name(tag, SVG_HTML_INTEGRATION_TAGS) { .ForeignFlow } else { .Svg }
+        },
+        .Math | .MathAnnotationXml => {
+            if parent == .MathAnnotationXml && std.text.eq_ignore_ascii_case(tag, "svg") {
+                return .Svg
+            }
+            if matches_ascii_name(tag, MATH_TEXT_INTEGRATION_TAGS) { return .ForeignFlow }
+            if std.text.eq_ignore_ascii_case(tag, "annotation-xml") {
+                return if encoding == .Html { .ForeignFlow } else { .MathAnnotationXml }
+            }
+            .Math
+        },
+    }
+}
+
+priv fn is_json_script_media_type(media_type: str) -> bool {
+    if std.text.eq_ignore_ascii_case(media_type, "application/json")
+        || std.text.eq_ignore_ascii_case(media_type, "importmap")
+        || std.text.eq_ignore_ascii_case(media_type, "speculationrules")
+    {
+        return true
+    }
+    let sb: [u8] = media_type
+    let n = sb.len()
+    if n <= 17 { return false }
+    if !std.bytes.eq_ignore_ascii_case(sb, 0, 12, "application/") { return false }
+    if !std.bytes.eq_ignore_ascii_case(sb, n - 5, n, "+json") { return false }
+    if !std.text.is_ascii_alnum(sb[12]) { return false }
+    for i in 13..(n - 5) {
+        let b = sb[i]
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn is_html_comment_open_at(sb: [u8], pos: u64, n: u64) -> bool {
+    n - pos >= 4 && sb[pos] == '<' && sb[pos + 1] == '!' && sb[pos + 2] == '-' && sb[pos + 3] == '-'
+}
+
+priv fn is_comment_close_at(sb: [u8], pos: u64, n: u64) -> bool {
+    if n - pos < 3 || sb[pos + 1] != '-' { return false }
+    sb[pos + 2] == '>' || (sb[pos + 2] == '!' && n - pos >= 4 && sb[pos + 3] == '>')
+}
+
+priv fn push_comment(mut out: std.bytes.Bytes, text: str) {
+    let sb: [u8] = text
+    let n = sb.len()
+    out.reserve(n + 7)
+    out.push_str("<!--")
+    if n > 0 {
+        if sb[0] == '>' || (sb[0] == '-' && n >= 2 && sb[1] == '>') {
+            out.push_byte(' ')
+        }
+        let at: u64 = 0
+        let i: u64 = 0
+        while i < n {
+            let pos = std.bytes.find_byte3(sb, i, n, 0, '<', '-')
+            if pos == n { break }
+            let c = sb[pos]
+            if c == 0 {
+                if at < pos { out.push_bytes(sb[at..pos]) }
+                out.push_str("\u{FFFD}")
+                at = pos + 1
+                i = pos + 1
+            } else if c == '<' && is_html_comment_open_at(sb, pos, n) {
+                if at < pos { out.push_bytes(sb[at..pos]) }
+                out.push_str("<!- ")
+                // Re-scan from the second `-` so `<!--->` and `<!---!>` cannot form a closer.
+                at = pos + 3
+                i = pos + 3
+            } else if c == '-' && is_comment_close_at(sb, pos, n) {
+                if at < pos { out.push_bytes(sb[at..pos]) }
+                out.push_str("- ")
+                at = pos + 1
+                i = pos + 1
+            } else {
+                i = pos + 1
+            }
+        }
+        if at < n { out.push_bytes(sb[at..n]) }
+        if out.byte(out.len() - 1) == '-' {
+            out.push_byte(' ')
+        }
+    }
+    out.push_str("-->")
+}
+
+@inline(always)
+priv fn is_end_tag_delimiter(b: u8) -> bool {
+    std.text.is_ascii_space(b) || b == '/' || b == '>'
+}
+
+/// Matches `</<name>` (ASCII case-insensitive) followed by a WHATWG end-tag delimiter (ASCII
+/// whitespace, `/`, or `>`) or end of input, so longer names such as `</scripture` are untouched.
+priv fn is_end_tag_at(sb: [u8], pos: u64, n: u64, name: str) -> bool {
+    let tag_len = 2 + name.len()
+    if n - pos < tag_len || sb[pos + 1] != '/' { return false }
+    if !std.bytes.eq_ignore_ascii_case(sb, pos + 2, pos + tag_len, name) { return false }
+    pos + tag_len == n || is_end_tag_delimiter(sb[pos + tag_len])
+}
+
+/// Like [[is_end_tag_at]], but requires an explicit delimiter byte rather than end of input.
+priv fn is_closed_end_tag_at(sb: [u8], pos: u64, n: u64, name: str) -> bool {
+    n - pos > 2 + name.len() && is_end_tag_at(sb, pos, n, name)
+}
+
+priv fn push_raw_style(mut out: std.bytes.Bytes, css: str) {
+    let sb: [u8] = css
+    let n = sb.len()
+    out.reserve(n)
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let pos = std.bytes.find_byte(sb, i, n, '<')
+        if pos == n { break }
+        if is_end_tag_at(sb, pos, n, "style") {
+            if at < pos { out.push_bytes(sb[at..pos]) }
+            out.push_str("<\\2f ")
+            out.push_bytes(sb[pos + 2..pos + 7])
+            at = pos + 7
+            i = pos + 7
+        } else {
+            i = pos + 1
+        }
+    }
+    if at < n { out.push_bytes(sb[at..n]) }
+}
+
+priv fn push_raw_script(mut out: std.bytes.Bytes, js: str) {
+    let sb: [u8] = js
+    let n = sb.len()
+    out.reserve(n)
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let pos = std.bytes.find_byte(sb, i, n, '<')
+        if pos == n { break }
+        if is_end_tag_at(sb, pos, n, "script") {
+            if at < pos { out.push_bytes(sb[at..pos]) }
+            out.push_str("<\\/")
+            out.push_bytes(sb[pos + 2..pos + 8])
+            at = pos + 8
+            i = pos + 8
+        } else if is_html_comment_open_at(sb, pos, n) {
+            if at < pos { out.push_bytes(sb[at..pos]) }
+            out.push_str("<\\!--")
+            at = pos + 4
+            i = pos + 4
+        } else {
+            i = pos + 1
+        }
+    }
+    if at < n { out.push_bytes(sb[at..n]) }
+}

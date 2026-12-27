@@ -1,0 +1,793 @@
+/// Atomic executable shim publishing, installation, log counting, and status rendering.
+namespace blood_tools
+
+/// Metadata snapshot of a staging file captured through its open descriptor and compared against
+/// `lstat` (`stat_os`) before `link_os`/`rename_os` and before guarded cleanup. On POSIX, a
+/// read-only descriptor pins the file open across verification, publication, and cleanup so
+/// `file_id` stays within its open-lifetime guarantee (see [[std.sys.FileId]]); on Windows, the
+/// descriptor is closed before publication and removal, so the check right after close compares
+/// regular-file `kind`, `file_id`, `len`, and `mode` (ignoring deferred `modified`/`changed`
+/// updates across close) and refreshes `modified` and `changed` from that verified `lstat` for all
+/// subsequent checks. Comparing regular-file `kind`, `file_id`, `len`, `mode`, `modified`, and
+/// `changed` still cannot attest unchanged contents (for example, a same-size, same-mode overwrite
+/// within the same timestamp tick or on a layer with zero timestamps).
+@derive(Copy, Eq)
+priv struct StagedId {
+    priv file_id: std.sys.FileId,
+    priv len: u64,
+    priv mode: u16,
+    priv modified: std.time.Timestamp,
+    priv changed: std.time.Timestamp,
+}
+
+/// How [[write_exec_with]] publishes a staged sibling file to its final path.
+@derive(Copy, Eq)
+priv enum Publish {
+    /// Publish via hard link (`link_os`), failing `Exists` if any entry is present at the target,
+    /// including one appearing concurrently up to and including publication. The staging pathname
+    /// still carries a residual window between its `lstat` check and `link_os` (see the
+    /// trusted-directory boundary in `README.md`).
+    CreateOnly,
+    /// Atomically replace an existing blood-tools shim via `rename_os` (or fall back to `link_os`
+    /// if the shim vanished before publication), refusing foreign or non-regular targets observed
+    /// before `rename_os`. Neither POSIX nor `std.sys.Fs` provides an atomic compare-and-rename or
+    /// descriptor-bound publication across unprivileged Linux/macOS, leaving two distinct intervals
+    /// when a concurrent writer can mutate the directory (or its parent chain): (1) the target
+    /// lookup (`is_shim` `open` with `O_NONBLOCK | O_NOFOLLOW` on the final component) precedes
+    /// descriptor inspection, reads (up to 16 KiB plus one probe byte), `close`, and the separate
+    /// staging `lstat` before `rename_os` (or a target `lstat` plus staging `lstat` before
+    /// `link_os`), and (2) only the staging `lstat` immediately precedes `link_os`/`rename_os`
+    /// (see the trusted-directory boundary in `README.md`).
+    ReplaceShim,
+}
+
+/// Failure reported by [[write_exec_with]] and [[publish_staged]].
+priv enum WriteError {
+    /// Failed before or during publication; the target path was not replaced.
+    Io { error: std.sys.IoError },
+    /// Published the target via hard link, then failed to verify or unlink staging sibling `tmp`.
+    Cleanup { tmp: str, kind: std.sys.IoKind },
+    /// Published the target, then failed to flush its parent directory `dir`.
+    SyncDir { dir: str, kind: std.sys.IoKind },
+}
+
+/// Parent directory of `target` in the shape [[std.sys.Fs.sync_dir_os]] expects (`""` means `.`).
+priv fn parent_dir(target: std.path.OsPath) -> std.path.OsPath {
+    match target.parent_in(std.path.host_flavor()) {
+        Option.Some(d) => std.path.OsPath.from_bytes(d),
+        Option.None => std.path.OsPath.from_str(""),
+    }
+}
+
+/// Metadata for `path` without following symlinks (`lstat`), or `None` when absent.
+priv fn stat_optional(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        Option.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        e => {
+            if e.kind is std.sys.IoKind.NotFound {
+                Option<std.sys.Stat>.None
+            } else {
+                fail e
+            }
+        },
+    }
+}
+
+/// Extract a regular-file metadata snapshot from `st`, failing `Invalid` for non-regular entries
+/// or files without a usable `FileId`.
+priv fn staged_id_of(st: std.sys.Stat, path: str) -> StagedId fails { std.sys.IoError } {
+    if !(st.kind is std.sys.FileKind.File) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+    let file_id: std.sys.FileId = match st.file_id() {
+        Option.Some(id) => id,
+        Option.None => fail std.sys.io(std.sys.IoKind.Invalid, path),
+    }
+    StagedId {
+        file_id,
+        len: st.len,
+        mode: st.mode,
+        modified: st.modified,
+        changed: st.changed,
+    }
+}
+
+/// Whether `cur` is a regular file with `file_id == want` (ignoring timestamps such as `changed`,
+/// which `link_os` updates when adding a hard link). `FileId` identifies the same underlying file
+/// only while a descriptor remains open on it (see [[std.sys.FileId]]).
+priv fn staged_same_file(cur: std.sys.Stat, want: std.sys.FileId) -> bool {
+    (cur.kind is std.sys.FileKind.File) && cur.file_id() == Option.Some(want)
+}
+
+/// Whether `cur` is a regular file whose `FileId`, length, and mode match `want`, ignoring
+/// `modified` and `changed` timestamps. Used across closing the writable handle on Windows, where
+/// Win32 may defer updating last-write and change timestamps until all writing handles close.
+priv fn staged_matches_stable(cur: std.sys.Stat, want: StagedId) -> bool {
+    staged_same_file(cur, want.file_id)
+        && cur.len == want.len
+        && cur.mode == want.mode
+}
+
+/// Whether `cur` is a regular file whose `FileId`, length, mode, `modified`, and `changed`
+/// timestamps match `want`. `FileId` identifies the same underlying file only while a descriptor
+/// remains open on it (see [[std.sys.FileId]]); metadata equality cannot attest unchanged contents.
+priv fn staged_matches(cur: std.sys.Stat, want: StagedId) -> bool {
+    staged_matches_stable(cur, want)
+        && cur.modified == want.modified
+        && cur.changed == want.changed
+}
+
+/// Capture a [[StagedId]] from still-open descriptor `fd`, or `None` if `stat_fd` fails or yields
+/// a non-regular entry or no usable `FileId`.
+priv fn fd_staged_id(fd: std.os.Fd, path: str) -> Option<StagedId> needs { std.sys.Fs } {
+    try {
+        Option.Some(staged_id_of(std.sys.Fs.stat_fd(fd)?, path)?)
+    } catch {
+        std.sys.IoError { .. } => Option<StagedId>.None,
+    }
+}
+
+/// Read `lstat` (`stat_os`) metadata for `tmp`, returning `None` on any I/O error.
+priv fn stat_os_quiet(tmp: std.path.OsPath) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.sys.Fs.stat_os(tmp)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Stat>.None,
+    }
+}
+
+/// Whether `lstat` (`stat_os`) of `tmp` succeeds and matches `want`.
+priv fn matches_staged(tmp: std.path.OsPath, want: StagedId) -> bool needs { std.sys.Fs } {
+    match stat_os_quiet(tmp) {
+        Option.Some(st) => staged_matches(st, want),
+        Option.None => false,
+    }
+}
+
+/// Remove `tmp` only if `lstat` (`stat_os`) still matches `want`, ignoring secondary errors.
+/// Leaves missing, unreadable, or changed/substituted entries untouched.
+priv fn remove_if_staged(tmp: std.path.OsPath, want: StagedId) needs { std.sys.Fs } {
+    if matches_staged(tmp, want) {
+        std.sys.Fs.remove_os(tmp) ?? ()
+    }
+}
+
+/// Remove `tmp` only if `lstat` (`stat_os`) still matches `want`'s stable regular-file `FileId`,
+/// length, and mode (ignoring `modified`/`changed`), ignoring secondary errors. Used when closing
+/// the writable handle fails on Windows, where close may have finalized deferred timestamps.
+priv fn remove_if_staged_stable(tmp: std.path.OsPath, want: StagedId) needs { std.sys.Fs } {
+    let matched: bool = match stat_os_quiet(tmp) {
+        Option.Some(st) => staged_matches_stable(st, want),
+        Option.None => false,
+    }
+    if matched {
+        std.sys.Fs.remove_os(tmp) ?? ()
+    }
+}
+
+/// Publish the synced staging sibling `tmp` at `target`, returning `true` when `link_os` was used
+/// (leaving `tmp` to unlink) and `false` when `rename_os` consumed `tmp`. `ReplaceShim` validates
+/// `target` first: `is_shim`'s `fstat`, reads, and `close` precede the separate staging `lstat`,
+/// and when `is_shim` returns false the `stat_optional` fallback refuses an existing non-shim.
+/// `CreateOnly` performs no target lookup. Re-checks `tmp` via `lstat` against `staged` immediately
+/// before `link_os`/`rename_os`. Fails closed without publishing on any mismatch; every failure
+/// exit (including target refusal and `link_os`/`rename_os` errors) removes `tmp` only when
+/// `lstat` still matches `staged`, while always leaving `target` untouched.
+priv fn publish_name(tmp: std.path.OsPath, target: std.path.OsPath, path: str, how: Publish, staged: StagedId) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let check_before_remove: bool = true
+    errdefer {
+        if check_before_remove {
+            remove_if_staged(tmp, staged)
+        }
+    }
+    let exclusive: bool = match how {
+        Publish.CreateOnly => true,
+        Publish.ReplaceShim => {
+            if is_shim(path) {
+                false
+            } else {
+                match stat_optional(path)? {
+                    Option.Some { .. } => fail std.sys.io(std.sys.IoKind.Exists, path),
+                    Option.None => true,
+                }
+            }
+        },
+    }
+    let cur: std.sys.Stat = try {
+        std.sys.Fs.stat_os(tmp)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            check_before_remove = false
+            fail std.sys.io(kind, path)
+        },
+    }
+    if !staged_matches(cur, staged) {
+        check_before_remove = false
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+    if exclusive {
+        try {
+            std.sys.Fs.link_os(tmp, target)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail std.sys.io(kind, path),
+        }
+        true
+    } else {
+        try {
+            std.sys.Fs.rename_os(tmp, target)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail std.sys.io(kind, path),
+        }
+        false
+    }
+}
+
+/// Atomically publish the synced staging sibling `tmp` at `target`, unlink `tmp` when published via
+/// hard link (only after checking `staged_same_file`, ignoring `changed` which `link_os` updates),
+/// and flush parent directory `dir`. The published `target` is never removed on a post-publication
+/// verification, unlink, or directory-sync failure; if both cleanup and sync fail, the cleanup
+/// failure is reported after still attempting `sync_dir_os`.
+priv fn publish_staged(tmp: std.path.OsPath, target: std.path.OsPath, dir: std.path.OsPath, path: str, how: Publish, staged: StagedId) needs { std.sys.Fs } fails { WriteError } {
+    let exclusive: bool = try {
+        publish_name(tmp, target, path, how, staged)?
+    } catch {
+        e => fail WriteError.Io { error: e },
+    }
+    let cleanup_err: Option<std.sys.IoKind> = if exclusive {
+        try {
+            let cur: std.sys.Stat = std.sys.Fs.stat_os(tmp)?
+            if !staged_same_file(cur, staged.file_id) {
+                Option<std.sys.IoKind>.Some(std.sys.IoKind.Invalid)
+            } else {
+                std.sys.Fs.remove_os(tmp)?
+                Option<std.sys.IoKind>.None
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => Option<std.sys.IoKind>.Some(kind),
+        }
+    } else {
+        Option<std.sys.IoKind>.None
+    }
+    let sync_err: Option<std.sys.IoKind> = try {
+        std.sys.Fs.sync_dir_os(dir)?
+        Option<std.sys.IoKind>.None
+    } catch {
+        std.sys.IoError { kind, .. } => Option<std.sys.IoKind>.Some(kind),
+    }
+    match cleanup_err {
+        Option.Some(kind) => fail WriteError.Cleanup { tmp: tmp.display_safe(), kind },
+        Option.None => (),
+    }
+    match sync_err {
+        Option.Some(kind) => fail WriteError.SyncDir { dir: dir.display_safe(), kind },
+        Option.None => (),
+    }
+}
+
+/// Pin `tmp` open on POSIX via a read-only `O_NONBLOCK | O_NOFOLLOW` descriptor verified against
+/// the still-open writable `fd`'s `staged_id`, then close `fd` (so close errors still block
+/// publication and no writable descriptor remains open during publication), and publish while the
+/// read-only pin holds `FileId` within its open lifetime. Any failure removes `tmp` only if `lstat`
+/// still matches `staged_id` while a descriptor remains open on the staged file.
+priv fn publish_pinned(
+    move fd: std.os.Fd,
+    tmp: std.path.OsPath,
+    target: std.path.OsPath,
+    dir: std.path.OsPath,
+    path: str,
+    how: Publish,
+    staged_id: StagedId,
+) needs { std.sys.Fs } fails { WriteError } {
+    let opened: Result<std.os.Fd, std.sys.IoKind> = try {
+        Result<std.os.Fd, std.sys.IoKind>.Ok {
+            value: std.sys.Fs.open_mode_os(tmp, std.sys.OpenHow.ReadNonBlockNoFollow, 0u32)?,
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => Result<std.os.Fd, std.sys.IoKind>.Err { error: kind },
+    }
+    let pin: std.os.Fd = match move opened {
+        .Err(kind) => {
+            remove_if_staged(tmp, staged_id)
+            std.sys.close_quiet(move fd)
+            fail WriteError.Io { error: std.sys.io(kind, path) }
+        },
+        .Ok(p) => move p,
+    }
+    defer { std.sys.close_quiet(move pin) }
+    let pin_err: Option<std.sys.IoKind> = try {
+        let pin_st: std.sys.Stat = std.sys.Fs.stat_fd(pin)?
+        if !staged_matches(pin_st, staged_id) {
+            Option<std.sys.IoKind>.Some(std.sys.IoKind.Invalid)
+        } else {
+            Option<std.sys.IoKind>.None
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => Option<std.sys.IoKind>.Some(kind),
+    }
+    match pin_err {
+        Option.Some(kind) => {
+            remove_if_staged(tmp, staged_id)
+            std.sys.close_quiet(move fd)
+            fail WriteError.Io { error: std.sys.io(kind, path) }
+        },
+        Option.None => {
+            try {
+                std.sys.Fs.close(move fd)?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    remove_if_staged(tmp, staged_id)
+                    fail WriteError.Io { error: std.sys.io(kind, path) }
+                },
+            }
+            publish_staged(tmp, target, dir, path, how, staged_id)?
+        },
+    }
+}
+
+/// Close the writable descriptor `fd` on Windows (where an open handle blocks replacing or
+/// unlinking `tmp`, and Win32 may defer updating `modified`/`changed` until close), verify via
+/// `lstat` immediately after close that `tmp` still matches `staged_id`'s regular-file `FileId`,
+/// length, and mode, adopt the post-close `modified`/`changed` baseline, and publish via
+/// [[publish_staged]]. On a failed `close`, removes `tmp` only if `lstat` still matches that
+/// stable identity (so a close-time timestamp update does not leak the staging sibling); on a
+/// post-close `lstat` error or stable-identity mismatch, leaves `tmp` untouched.
+priv fn publish_unpinned(
+    move fd: std.os.Fd,
+    tmp: std.path.OsPath,
+    target: std.path.OsPath,
+    dir: std.path.OsPath,
+    path: str,
+    how: Publish,
+    staged_id: StagedId,
+) needs { std.sys.Fs } fails { WriteError } {
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            remove_if_staged_stable(tmp, staged_id)
+            fail WriteError.Io { error: std.sys.io(kind, path) }
+        },
+    }
+    let post_st: std.sys.Stat = try {
+        std.sys.Fs.stat_os(tmp)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail WriteError.Io { error: std.sys.io(kind, path) },
+    }
+    if !staged_matches_stable(post_st, staged_id) {
+        fail WriteError.Io { error: std.sys.io(std.sys.IoKind.Invalid, path) }
+    }
+    let post_id: StagedId = StagedId {
+        file_id: staged_id.file_id,
+        len: staged_id.len,
+        mode: staged_id.mode,
+        modified: post_st.modified,
+        changed: post_st.changed,
+    }
+    publish_staged(tmp, target, dir, path, how, post_id)?
+}
+
+/// Stage `content` in an exclusive private sibling (`0o600`), apply `0o755` on POSIX, flush the
+/// file with `SyncMode.Stable`, and record its descriptor metadata snapshot ([[StagedId]]). On
+/// POSIX, opens and verifies a read-only `O_NONBLOCK | O_NOFOLLOW` pin descriptor while the write
+/// descriptor is still open, closes the write descriptor, and keeps the pin open through `lstat`
+/// verification, atomic publication, and staging cleanup so `FileId` stays within its open
+/// lifetime. On Windows, closes the descriptor before publication and cleanup, verifies stable
+/// regular-file `FileId`, length, and mode via `lstat` right after close (since Win32 may defer
+/// `modified`/`changed` updates until close), refreshes `modified`/`changed` from that verified
+/// `lstat` for subsequent checks, and guards failed-close cleanup with that same stable-identity
+/// check (a weaker post-close metadata comparison). Closes descriptors on all paths and removes the
+/// staging sibling on failure only when a verified `StagedId` is available and still matches
+/// `lstat` (leaving unavailable or changed/substituted entries untouched).
+priv fn write_exec_with(path: str, content: str, how: Publish) needs { std.sys.Fs } fails { WriteError } {
+    let staged: std.sys.AtomicFile = try {
+        match how {
+            Publish.CreateOnly => {
+                match stat_optional(path)? {
+                    Option.Some { .. } => fail std.sys.io(std.sys.IoKind.Exists, path),
+                    Option.None => (),
+                }
+            },
+            Publish.ReplaceShim => (),
+        }
+        std.sys.AtomicFile.create(path, STAGE_MODE)?
+    } catch {
+        e => fail WriteError.Io { error: e },
+    }
+    let (tmp, fd): (std.path.OsPath, std.os.Fd) = std.sys.AtomicFile.into_parts(move staged)
+    let bytes: Vec<u8> = std.bytes.of_str(content)
+    let want_len: u64 = bytes.len()
+    let is_win: bool = std.path.host_flavor() is std.path.PathFlavor.Windows
+    let stage_res: Result<StagedId, std.sys.IoKind> = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        if !is_win {
+            std.sys.set_file_mode(fd, EXEC_MODE)?
+        }
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        let id: StagedId = staged_id_of(st, path)?
+        if id.len != want_len || (!is_win && (id.mode & FILE_MODE_BITS).to_u32() != EXEC_MODE) {
+            fail std.sys.io(std.sys.IoKind.Invalid, path)
+        }
+        Result<StagedId, std.sys.IoKind>.Ok { value: id }
+    } catch {
+        std.sys.IoError { kind, .. } => Result<StagedId, std.sys.IoKind>.Err { error: kind },
+    }
+    match stage_res {
+        .Err(kind) => {
+            let cleanup_id: Option<StagedId> = fd_staged_id(fd, path)
+            let ok_rm: bool = match cleanup_id {
+                Option.Some(id) => matches_staged(tmp, id),
+                Option.None => false,
+            }
+            if !is_win {
+                if ok_rm {
+                    std.sys.Fs.remove_os(tmp) ?? ()
+                }
+                std.sys.close_quiet(move fd)
+            } else {
+                std.sys.close_quiet(move fd)
+                if ok_rm {
+                    std.sys.Fs.remove_os(tmp) ?? ()
+                }
+            }
+            fail WriteError.Io { error: std.sys.io(kind, path) }
+        },
+        .Ok(staged_id) => {
+            let target: std.path.OsPath = std.path.OsPath.from_str(path)
+            let dir: std.path.OsPath = parent_dir(target)
+            if !is_win {
+                publish_pinned(move fd, tmp, target, dir, path, how, staged_id)?
+            } else {
+                publish_unpinned(move fd, tmp, target, dir, path, how, staged_id)?
+            }
+        },
+    }
+}
+
+/// The largest file [[is_shim]] accepts (16 KiB). Line 2 of a shim we write ends well within the
+/// first KiB, and even the longest shim (jq, fallback on, stderr capture included) stays a few KiB,
+/// so anything larger is not ours, and refusing before the read keeps a planted multi-gigabyte file
+/// out of memory. [[is_shim]] reads up to `SHIM_MAX_BYTES + 1` bytes (one extra probe byte) to
+/// detect concurrent growth past this limit.
+priv const SHIM_MAX_BYTES: u64 = 16384u64
+
+/// Whether path is a blood-tools shim: a small regular file whose second line carries MARKER. Opens
+/// `path` once with `OpenHow.ReadNonBlockNoFollow` (refusing a final-component symlink via
+/// `O_NOFOLLOW` without blocking on a writerless FIFO), verifies on that open descriptor via
+/// `stat_fd` that it is a regular file within `SHIM_MAX_BYTES` (16 KiB), reads at most
+/// `SHIM_MAX_BYTES + 1` bytes (16 KiB plus one probe byte) directly from the descriptor with no
+/// second path lookup, checks UTF-8, and closes the descriptor via `defer`.
+pub fn is_shim(path: str) -> bool needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    defer { std.sys.close_quiet(move fd) }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if !(st.kind is std.sys.FileKind.File) || st.len > SHIM_MAX_BYTES { return false }
+    let limit: u64 = SHIM_MAX_BYTES + 1u64
+    let hint: u64 = st.len + 1u64
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hint)
+    let total: u64 = 0u64
+    while total < limit {
+        let before: u64 = buf.len()
+        let rem: u64 = limit - total
+        let want: u64 = if total < hint { hint - total } else { rem }
+        let n: u64 = try {
+            std.sys.Fs.read_at(fd, total, want, mut buf)?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+        if n == 0u64 { break }
+        if n > want || buf.len() != before + n { return false }
+        total = total + n
+    }
+    if total > SHIM_MAX_BYTES { return false }
+    let content: str = try {
+        std.bytes.Bytes.into_str(move buf)?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    is_shim_header(second_line(content))
+}
+
+/// The line after the first newline in s, or "" when s has no second line.
+priv fn second_line(s: str) -> str {
+    let n: u64 = s.len
+    let i: u64 = 0
+    while i < n && s.byte(i) != 10 { i += 1 }
+    if i >= n { return "" }
+    i += 1
+    let start: u64 = i
+    while i < n && s.byte(i) != 10 { i += 1 }
+    s[start..i].clone()
+}
+
+/// Whether line is a shim header: MARKER alone, or MARKER and the version note after one space.
+priv fn is_shim_header(line: str) -> bool {
+    if !line.starts_with(MARKER) { return false }
+    line.len == MARKER.len || (line.len > MARKER.len && line.byte(MARKER.len) == 32)
+}
+
+/// The absolute form of dir when it resolves, else dir unchanged.
+pub fn absolute_dir(dir: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(dir)? } catch { std.sys.IoError { .. } => dir.clone() }
+}
+
+/// The default shim dir: --dir, else BLOOD_SHIM_DIR, else HOME/.blood/shims.
+pub fn resolve_dir(opt: Option<str>) -> Option<str> needs { std.sys.Env } {
+    match opt {
+        Option.Some(d) => if d.len > 0 { Option.Some(d.clone()) } else { Option.None },
+        Option.None => match std.sys.Env.var("BLOOD_SHIM_DIR") {
+            Option.Some(d) => if d.len > 0 { Option.Some(d.clone()) } else { home_shims() },
+            Option.None => home_shims(),
+        },
+    }
+}
+
+priv fn home_shims() -> Option<str> needs { std.sys.Env } {
+    match std.sys.home_dir() {
+        Option.Some(h) => if h.len > 0 { Option.Some { value: "$h/.blood/shims" } } else { Option.None },
+        Option.None => Option.None,
+    }
+}
+
+/// Install shims for ids into dir: create it, then write each shim durably, refusing to overwrite
+/// a file that is not one of ours (see [[Publish]] for the concurrent-replacement boundary:
+/// missing targets publish exclusively via `link_os`, while existing shims are re-checked via
+/// `is_shim` (open, inspect, read, close) followed by the staging `lstat` before `rename_os`,
+/// leaving separate target and staging race windows if another writer can mutate `dir`). Returns 0
+/// on full success, 1 when any tool was refused or failed (including post-publication staging
+/// verification/cleanup or directory sync failures, which leave the published shim intact).
+pub fn shim_apply(dir: str, ids: Vec<ToolId>, fallback: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    std.sys.Fs.make_dir_all(dir.clone()) ?? ()
+    let abs: str = absolute_dir(dir)
+    let made: u64 = 0
+    let bad: bool = false
+    for id in ids {
+        let sname: str = id.standard()
+        let path: str = "$abs/$sname"
+        let exists: bool = std.sys.Fs.exists(path.clone()) ?? false
+        if exists && !is_shim(path.clone()) {
+            std.sys.Stdio.eprintln("blood-tools: refusing to overwrite non-shim file: $path")
+            bad = true
+            continue
+        }
+        let content: str = shim_script(id, abs, fallback)
+        let how: Publish = if exists { Publish.ReplaceShim } else { Publish.CreateOnly }
+        try {
+            write_exec_with(path, content, how)?
+            made += 1
+        } catch {
+            WriteError.Io { error } => {
+                let kind: std.sys.IoKind = error.kind
+                if (kind is std.sys.IoKind.Exists) && (std.sys.Fs.exists(path) ?? false) && !is_shim(path) {
+                    std.sys.Stdio.eprintln("blood-tools: refusing to overwrite non-shim file: $path")
+                } else {
+                    std.sys.Stdio.eprintln("blood-tools: cannot write $path: $kind")
+                }
+                bad = true
+            },
+            WriteError.Cleanup { tmp, kind } => {
+                std.sys.Stdio.eprintln("blood-tools: wrote $path, but could not remove staging file $tmp: $kind")
+                bad = true
+            },
+            WriteError.SyncDir { dir: sync_dir, kind } => {
+                let shown: str = if sync_dir.len == 0 { "." } else { sync_dir.clone() }
+                std.sys.Stdio.eprintln("blood-tools: wrote $path, but could not sync $shown: $kind")
+                bad = true
+            },
+        }
+    }
+    if made > 0 {
+        let msg: str = "installed $made shim(s) in $abs\n"
+        let _ = emit(msg)
+        if !path_is_first(abs.clone()) {
+            // A dir whose name holds $(...) or a quote must not run or break when the hint is eval'd,
+            // and $PATH stays double-quoted so the one being replaced is expanded by the shell.
+            let qabs: str = shell_quote(abs.clone())
+            let hint: str = "hint: put $abs first on PATH for these to take effect, e.g.:\n  export PATH=$qabs:"
+            hint.push(r#""$PATH""#)
+            hint.push("\n")
+            let _ = emit(hint)
+        }
+    }
+    if bad { 1u8 } else { 0u8 }
+}
+
+priv fn path_is_first(dir: str) -> bool needs { std.sys.Env } {
+    let p: str = std.sys.Env.var("PATH") ?? ""
+    if p == dir { return true }
+    let pref: str = "$dir:"
+    p.starts_with(pref)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Log / status
+// ---------------------------------------------------------------------------------------------
+
+/// The fallback log path: --log, else BLOOD_SHIM_LOG, else HOME/.local/state/blood/shim-fallback.log.
+pub fn resolve_log(opt: Option<str>) -> str needs { std.sys.Env } {
+    match opt {
+        Option.Some(p) => if p.len > 0 { p.clone() } else { default_log() },
+        Option.None => default_log(),
+    }
+}
+
+priv fn default_log() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("BLOOD_SHIM_LOG") {
+        Option.Some(p) => if p.len > 0 { p.clone() } else { home_log() },
+        Option.None => home_log(),
+    }
+}
+
+priv fn home_log() -> str needs { std.sys.Env } {
+    match std.sys.home_dir() {
+        Option.Some(h) => if h.len > 0 { "$h/.local/state/blood/shim-fallback.log" } else { "" },
+        Option.None => "",
+    }
+}
+
+/// The file at path as text, or the empty string when it is missing or unreadable.
+pub fn read_optional(path: str) -> str needs { std.sys.Fs } {
+    if path.len == 0 { return "" }
+    if !(std.sys.Fs.exists(path) ?? false) { return "" }
+    let got: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    match got {
+        Option.Some(content) => content,
+        Option.None => "",
+    }
+}
+
+/// How many fallback-log lines name sname in a leading tool=<sname> field.
+pub fn count_tool(log_text: str, sname: str) -> u64 {
+    if log_text.len == 0 { return 0 }
+    let needle: str = " tool=$sname "
+    let n: u64 = 0
+    let i: u64 = 0
+    let start: u64 = 0
+    loop {
+        if i > log_text.len { break }
+        let at_end: bool = i == log_text.len
+        let is_nl: bool = if at_end { false } else { log_text.byte(i) == 10 }
+        if at_end || is_nl {
+            let line: str = log_text[start..i]
+            if line.contains(needle) { n += 1 }
+            start = i + 1
+        }
+        i += 1
+    }
+    n
+}
+
+/// Build one StatusRow per registry tool from the shim dir and the fallback log text.
+pub fn build_rows(dir: str, log_text: str) -> Vec<StatusRow> needs { std.sys.Fs, std.sys.Env } {
+    let rows: Vec<StatusRow> = Vec.new()
+    for id in ToolId.all() {
+        let sname: str = id.standard()
+        let bname: str = id.blood()
+        let inst_path: str = std.sys.which(bname.clone(), std.sys.WhichMode.BinaryOnly) ?? ""
+        let installed: bool = inst_path.len > 0
+        let path: str = "$dir/$sname"
+        let shimmed: bool = dir.len > 0 && (std.sys.Fs.exists(path.clone()) ?? false) && is_shim(path.clone())
+        let fb: u64 = count_tool(log_text, sname)
+        rows.push(StatusRow {
+            standard: sname,
+            blood: bname,
+            tier: tier_label(id.tier()),
+            installed: installed,
+            shimmed: shimmed,
+            fallbacks: fb,
+        })
+    }
+    rows
+}
+
+priv fn pad_right(s: str, w: u64) -> str {
+    let out: str = s.clone()
+    let n: u64 = s.len
+    while n < w {
+        out.push(" ")
+        n += 1
+    }
+    out
+}
+
+priv fn pad_left(s: str, w: u64) -> str {
+    let out: str = ""
+    let n: u64 = s.len
+    while n < w {
+        out.push(" ")
+        n += 1
+    }
+    out.push(s.clone())
+    out
+}
+
+priv fn max_len(vals: Vec<str>, floor: u64) -> u64 {
+    let w: u64 = floor
+    for v in vals {
+        if v.len > w { w = v.len }
+    }
+    w
+}
+
+priv fn yn(b: bool) -> str {
+    if b { "yes" } else { "no" }
+}
+
+/// Render the human-readable aligned status table.
+pub fn render_table(rows: Vec<StatusRow>) -> str {
+    let names: Vec<str> = Vec.new()
+    let bloods: Vec<str> = Vec.new()
+    for r in rows {
+        names.push(r.standard.clone())
+        bloods.push(r.blood.clone())
+    }
+    let wname: u64 = max_len(names, 4)
+    let wblood: u64 = max_len(bloods, 5)
+    let wtier: u64 = 7
+    let winst: u64 = 9
+    let wshim: u64 = 7
+    let wfb: u64 = 9
+    let out: str = ""
+    out.push(pad_right("TOOL", wname))
+    out.push("  ")
+    out.push(pad_right("BLOOD", wblood))
+    out.push("  ")
+    out.push(pad_right("TIER", wtier))
+    out.push("  ")
+    out.push(pad_right("INSTALLED", winst))
+    out.push("  ")
+    out.push(pad_right("SHIMMED", wshim))
+    out.push("  ")
+    out.push(pad_left("FALLBACKS", wfb))
+    out.push("\n")
+    for r in rows {
+        let fbv: u64 = r.fallbacks
+        let fb: str = "$fbv"
+        out.push(pad_right(r.standard.clone(), wname))
+        out.push("  ")
+        out.push(pad_right(r.blood.clone(), wblood))
+        out.push("  ")
+        out.push(pad_right(r.tier.clone(), wtier))
+        out.push("  ")
+        out.push(pad_right(yn(r.installed), winst))
+        out.push("  ")
+        out.push(pad_right(yn(r.shimmed), wshim))
+        out.push("  ")
+        out.push(pad_left(fb, wfb))
+        out.push("\n")
+    }
+    out
+}
+
+/// The `status --json` document: one [[StatusRow]] per tool, under the release, the shim dir and
+/// the fallback log it was read from. std.json quotes and escapes every string, so a tab, newline,
+/// quote or backslash in --dir/--log cannot break it.
+@derive(std.Json)
+pub struct StatusDoc {
+    version: str,
+    dir: str,
+    log: str,
+    tools: Vec<StatusRow>,
+}
+
+/// Render the status document as indented RFC 8259 JSON ending in a newline.
+pub fn render_json(move rows: Vec<StatusRow>, move dir: str, move log: str) -> str {
+    let doc: StatusDoc = StatusDoc { version: VERSION.clone(), dir: dir, log: log, tools: rows }
+    let out: str = std.json.encode_pretty<StatusDoc>(doc)
+    out.push("\n")
+    out
+}

@@ -1,0 +1,650 @@
+/// `BitWriter`, reusable `CompressScratch`, and compact u16 hash-link tables.
+namespace std.compress.deflate
+
+// ------------------------------- the encoder -------------------------------
+
+// Compact u32 token encoding shared by all encoder tiers and the branchless emitter:
+// - single literal:  b (0..=255); low 9 bits = b, high 9 bits = 0.
+// - literal pair:    b1 | (b2 << 23) | TOK_PAIR; low 9 bits = b1, high 9 bits = 256 + b2.
+// - match:           (253 + len) | ((dist - 1) << 9) | ((dist_idx + 1) << 24);
+//                    low 9 bits = 256..=511, bits 9..24 = dist - 1, high 9 bits = 2*(di+1)+{0,1}.
+priv const TOK_PAIR: u32 = 0x8000_0000
+priv const MAX_MATCH: u64 = 258
+priv const MAX_STORED: u64 = 65_535
+priv const ENC_STRETCH: u64 = 1_024
+priv const ENC_TAIL: u64 = 17
+priv const ENC_HASH_MUL: u64 = 0x9e37_79b1_85eb_ca87u64
+priv const ONE_SPARSE: u64 = 121
+priv const ONE_SPARSE_15: u64 = 116
+priv const ONE_SPARSE_16: u64 = 126
+priv const ENC_TAIL_32: u64 = 33
+
+
+// Symbol histogram layout shared by TokStream, Marks, and Counts:
+// 0..256 literals, 256 EOB, 257..286 lengths, 288..318 distances (padded to 320).
+priv const SYM_DIST: u64 = 288
+priv const SYM_STRIDE: u64 = 320
+
+// Block-splitter header estimate in 256ths of a bit (base header + per distinct symbol).
+priv const CUT_HEADER: u32 = 150 * 256
+priv const CUT_SYMBOL: u32 = 870
+
+// Compact u16 Links and 4 KiB backward-DP u64 table layout (packed (cost << 32) | step so
+// each DP min/cmov stays in one register with zero stack spills).
+priv const LINK_PART: u64 = 4_096
+priv const PLAN_HERE: u64 = WINDOW + 16
+priv const PLAN_WINDOW: u64 = LINK_PART + 65_536 + 24
+priv const PLAN_LENGTHS: u64 = 258
+priv const PLAN_DOWN: u64 = PLAN_LENGTHS + 520
+priv const PLAN_CLASSES: u64 = PLAN_DOWN + 264
+priv const PLAN_PRICES: u64 = PLAN_CLASSES + 256
+priv const PLAN_COSTS: u64 = PLAN_PRICES + 2
+priv const PLAN_STEPS: u64 = PLAN_COSTS + LINK_PART + 520
+priv const PLAN_TABLE: u64 = PLAN_STEPS + LINK_PART + 520
+priv const PLAN_HIGH: u64 = 0xffff_ffff_0000_0000u64
+priv const PLAN_NEVER: u64 = 1u64 << 60
+
+priv fn build_len_sym() -> [u8; 260] {
+    let t = [0u8; 260]
+    for l in 3..259u64 {
+        t[l] = length_index(l).to_u8()
+    }
+    t
+}
+
+priv const LEN_SYM: [u8; 260] = build_len_sym()
+
+// Exact RFC 1951 distance symbol lookup for back = dist - 1 in 0..=32,767.
+// Indices 0..256 map back directly; indices 256..512 map 256 + (back >> 7).
+priv const DIST_SYM: [u8; 512] = [
+    0u8, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7,
+    8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9,
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+    11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
+    13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
+    14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+    14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+    14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+    14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    0, 0, 16, 17, 18, 18, 19, 19, 20, 20, 20, 20, 21, 21, 21, 21,
+    22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
+    26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
+    26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
+    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+    28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
+    29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
+    29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
+    29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
+]
+
+@inline
+@overflow(wrap)
+priv fn pack_match(len: u64, di: u64, dist: u64) -> u32 {
+    ((253 + len) | ((dist - 1) << 9) | ((di + 1) << 24)).to_u32()
+}
+
+@inline
+@overflow(wrap)
+priv fn pack_pair(b0: u64, b1: u64) -> u32 {
+    (b0 | (b1 << 23)).to_u32() | TOK_PAIR
+}
+
+/// LSB-first bit writer. acc holds fewer than eight pending bits after every write, so a code of
+/// at most sixteen bits and a shift of at most seven never leave the 64-bit word.
+@derive(Copy)
+pub struct BitWriter { pub acc: u64, pub nb: u64 }
+
+pub fn BitWriter.new() -> BitWriter { BitWriter { acc: 0, nb: 0 } }
+
+@overflow(wrap)
+priv fn put_bits(mut w: BitWriter, mut out: Vec<u8>, value: u64, n: u64) {
+    if n == 0 { return }
+    w.acc |= value << (w.nb & 63)
+    w.nb += n
+    while w.nb >= 8 {
+        out.push(w.acc.to_u8())
+        w.acc >>= 8
+        w.nb -= 8
+    }
+}
+
+priv fn flush_bits(mut w: BitWriter, mut out: Vec<u8>) {
+    if w.nb > 0 {
+        out.push(w.acc.to_u8())
+        w.acc = 0
+        w.nb = 0
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn length_index(length: u64) -> u64 {
+    let n: u64 = length - 3
+    if n < 8 { return n }
+    if n >= 255 { return 28 }
+    let extra: u64 = 61 - n.leading_zeros()
+    (extra << 2) + (n >> (extra & 63))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn back_dist_index(back: u64) -> u64 {
+    let b: u64 = back & 0x7fffu64
+    let idx: u64 = if b < 256u64 { b } else { 256u64 + (b >> 7u64) }
+    DIST_SYM[idx & 511u64].to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn distance_index(distance: u64) -> u64 {
+    back_dist_index(distance - 1)
+}
+
+/// Multiplier whose product places a hash of the first `key` little-endian bytes (`1..=8`)
+/// in the highest bits of a `u64`.
+@inline
+@overflow(wrap)
+priv fn hash_factor(key: u32) -> u64 {
+    ENC_HASH_MUL << ((64u32 - key * 8u32) & 63u32)
+}
+
+/// Approximate `log2(x)` in 256ths of a bit for `0 <= x < 2^24` via IEEE-754 exponent/mantissa.
+@inline
+@overflow(wrap)
+priv fn approx_log2_u32(x: u32) -> u32 {
+    if x <= 1u32 { return 0u32 }
+    let clamped: u32 = if x > 0x00ff_ffffu32 { 0x00ff_ffffu32 } else { x }
+    let line: u32 = (std.f32.to_bits(clamped.to_i32().to_f32()) >> 15) - (127u32 << 8)
+    let part: u32 = line & 255u32
+    line + ((part * (256u32 - part) * 88u32) >> 16)
+}
+
+@inline
+priv fn sel_u64(cond: bool, a: u64, b: u64) -> u64 { if cond { a } else { b } }
+
+/// Shared `u8x32` match extension body starting at byte 32; inlined into `two_stretch_slab` to
+/// keep it a frameless leaf (`frame = 0`), and wrapped by `@cold extend_match_32` for L1 callers.
+@inline(always)
+@overflow(wrap)
+priv fn extend_match_32_body(data: [u8], place: u64, from: u64) -> u64 {
+    let dlen: u64 = data.len()
+    if dlen > (1u64 << 60) || place >= dlen || from >= dlen { return 32u64 }
+    if dlen >= 258u64 && place <= dlen - 258u64 && from <= dlen - 258u64 {
+        let l: u64 = 32u64
+        while l <= 224u64 {
+            let eq: u32 = (std.simd.u8x32.load(data, place + l) == std.simd.u8x32.load(data, from + l)).bitmask()
+            if eq != 0xffff_ffffu32 { return l + (eq ^ 0xffff_ffffu32).trailing_zeros().to_u64() }
+            l += 32u64
+        }
+        let eq: u32 = (std.simd.u8x32.load(data, place + 226u64) == std.simd.u8x32.load(data, from + 226u64)).bitmask()
+        if eq != 0xffff_ffffu32 { return 226u64 + (eq ^ 0xffff_ffffu32).trailing_zeros().to_u64() }
+        return 258u64
+    }
+    let rem_p: u64 = dlen - place
+    let rem_f: u64 = dlen - from
+    let rem: u64 = if rem_p < rem_f { rem_p } else { rem_f }
+    let cap: u64 = if rem > MAX_MATCH { MAX_MATCH } else { rem }
+    let l: u64 = 32u64
+    while l < cap && l < dlen - place && l < dlen - from && data[place + l] == data[from + l] { l += 1u64 }
+    l
+}
+
+/// Out-of-line `u8x32` match extension starting at byte 32; kept `@cold` so the hot 15-bit L1
+/// matcher stays compact without spilling `key` or `dlen` in the `4..=31` B common path.
+@cold
+@overflow(wrap)
+priv fn extend_match_32(data: [u8], place: u64, from: u64) -> u64 {
+    extend_match_32_body(data, place, from)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn extend_match_16(data: [u8], place: u64, from: u64) -> u64 {
+    let dlen: u64 = data.len()
+    if dlen > (1u64 << 60) || place >= dlen || from >= dlen { return 16u64 }
+    if dlen >= 258u64 && place <= dlen - 258u64 && from <= dlen - 258u64 {
+        let l: u64 = 16u64
+        while l <= 208u64 {
+            let eq: u32 = (std.simd.u8x32.load(data, place + l) == std.simd.u8x32.load(data, from + l)).bitmask()
+            if eq != 0xffff_ffffu32 { return l + (eq ^ 0xffff_ffffu32).trailing_zeros().to_u64() }
+            l += 32u64
+        }
+        let eq: u32 = (std.simd.u8x32.load(data, place + 226u64) == std.simd.u8x32.load(data, from + 226u64)).bitmask()
+        if eq != 0xffff_ffffu32 { return 226u64 + (eq ^ 0xffff_ffffu32).trailing_zeros().to_u64() }
+        return 258u64
+    }
+    let rem_p: u64 = dlen - place
+    let rem_f: u64 = dlen - from
+    let rem: u64 = if rem_p < rem_f { rem_p } else { rem_f }
+    let cap: u64 = if rem > MAX_MATCH { MAX_MATCH } else { rem }
+    let l: u64 = 16u64
+    while l < cap && l < dlen - place && l < dlen - from && data[place + l] == data[from + l] { l += 1u64 }
+    l
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn match8(data: [u8], a: u64, b: u64) -> u64 {
+    (std.bytes.load_u64_le(data, a) ^ std.bytes.load_u64_le(data, b)).trailing_zeros() >> 3
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn extend_match(data: [u8], a: u64, b: u64, start: u64, maxlen: u64) -> u64 {
+    let dlen: u64 = data.len()
+    if dlen > (1u64 << 60) || a > dlen || b > dlen { return start }
+    if maxlen > dlen - a || maxlen > dlen - b { return start }
+    let l: u64 = start
+    if maxlen >= 8u64 && a <= dlen - 8u64 && b <= dlen - 8u64 {
+        let lim_a: u64 = dlen - 8u64 - a
+        let lim_b: u64 = dlen - 8u64 - b
+        let safe8: u64 = maxlen - 8u64
+        let limit: u64 = if safe8 < lim_a { safe8 } else { lim_a }
+        let limit2: u64 = if limit < lim_b { limit } else { lim_b }
+        while l <= limit2 {
+            let diff: u64 = std.bytes.load_u64_le(data, a + l) ^ std.bytes.load_u64_le(data, b + l)
+            if diff != 0 { return l + (diff.trailing_zeros() >> 3) }
+            l += 8u64
+        }
+    }
+    while l < maxlen && data[a + l] == data[b + l] { l += 1 }
+    l
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn match_len_fast(data: [u8], at: u64, dist: u64) -> u64 {
+    let from: u64 = at - dist
+    let d0: u64 = std.bytes.load_u64_le(data, at) ^ std.bytes.load_u64_le(data, from)
+    let d1: u64 = std.bytes.load_u64_le(data, at + 8) ^ std.bytes.load_u64_le(data, from + 8)
+    let tz0: u64 = d0.trailing_zeros()
+    let tz1: u64 = d1.trailing_zeros()
+    let len16: u64 = (tz0 >> 3) + ((tz1 >> 3) & (0u64 - (tz0 >> 6)))
+    if len16 < 16 { len16 } else { extend_match_16(data, at, from) }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn is_all_byte_simd(data: [u8], from: u64, len: u64, b0: u8) -> bool {
+    if from > data.len() || len > data.len() - from { return false }
+    let target = std.simd.u8x32.splat(b0)
+    let i: u64 = 0
+    while i + 32 <= len {
+        if (std.simd.u8x32.load(data, from + i) != target).bitmask() != 0u32 { return false }
+        i += 32
+    }
+    while i < len {
+        if data[from + i] != b0 { return false }
+        i += 1
+    }
+    true
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn fill_u8_range(mut dst: [u8], from: u64, to: u64, val: u8) {
+    if from >= to || to > dst.len() { return }
+    let v = std.simd.u8x32.splat(val)
+    let i: u64 = from
+    while i + 32 <= to {
+        std.simd.u8x32.store(v, mut dst, i)
+        i += 32
+    }
+    while i < to {
+        dst[i] = val
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn zero_u16_range(mut dst: [u16], from: u64, to: u64) {
+    if from >= to || to > dst.len() { return }
+    let i: u64 = from
+    while i < to {
+        dst[i] = 0u16
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn zero_u32_range(mut dst: [u32], from: u64, to: u64) {
+    if from >= to || to > dst.len() { return }
+    let i: u64 = from
+    while i < to {
+        dst[i] = 0u32
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn copy_window_bytes(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64, len: u64) {
+    let i: u64 = 0
+    while i + 32 <= len {
+        std.simd.u8x32.store(std.simd.u8x32.load(src, src_off + i), mut dst, dst_off + i)
+        i += 32
+    }
+    while i + 8 <= len {
+        std.bytes.store_u64_le_slice(mut dst, dst_off + i, std.bytes.load_u64_le(src, src_off + i))
+        i += 8
+    }
+    while i < len {
+        dst[dst_off + i] = src[src_off + i]
+        i += 1
+    }
+}
+
+// --------------------- reusable encoder scratch ---------------------
+
+priv struct EncScratch {
+    priv uslab_u16: Vec<u16>,
+    priv slab_u32: Vec<u32>,
+    priv table_u64: Vec<u64>,
+    priv table_init: bool,
+    priv entries_u32: Vec<u32>,
+    priv longs_u32: Vec<u32>,
+    priv copy_u8: Vec<u8>,
+    priv copy_init: bool,
+    priv copy_dirty_lo: u64,
+    priv copy_dirty_hi: u64,
+}
+
+priv fn enc_scratch_new() -> EncScratch {
+    EncScratch {
+        uslab_u16: [],
+        slab_u32: [],
+        table_u64: [],
+        table_init: false,
+        entries_u32: [],
+        longs_u32: [],
+        copy_u8: [],
+        copy_init: false,
+        copy_dirty_lo: PLAN_HERE,
+        copy_dirty_hi: PLAN_HERE,
+    }
+}
+
+/// Reusable compression tables and block workspace for [[deflate_with_scratch_into]],
+/// [[deflate_level_with_scratch_into]], and [[deflate_zlib_level_with_scratch_into]].
+/// Keeping one scratch across calls avoids reallocating the hash, link, token, and DP buffers;
+/// each call clears only the active hash-head slice in place via `memset` and produces output
+/// byte-identical to one-shot `deflate_level_into` across all levels and input sizes.
+pub struct CompressScratch {
+    priv sc: EncScratch,
+}
+
+/// Creates an empty compression scratch workspace whose internal buffers grow on demand.
+pub fn CompressScratch.new() -> CompressScratch {
+    CompressScratch { sc: enc_scratch_new() }
+}
+
+/// Invalidates cached table sentinels while retaining all allocated backing storage.
+pub fn CompressScratch.reset(mut s: CompressScratch) {
+    s.sc.table_init = false
+    s.sc.copy_init = false
+}
+
+/// Allocates a fresh zero-filled buffer when `v.len() < need`; leaves an existing buffer untouched.
+@cold
+priv fn grow_u16_zeroed(mut v: Vec<u16>, need: u64) {
+    if v.len() < need {
+        v = Vec.filled<u16>(need, 0u16)
+    }
+}
+
+@cold
+priv fn ensure_u32_raw(mut v: Vec<u32>, need: u64) -> bool {
+    if v.len() < need {
+        v = Vec.filled<u32>(need, 0u32)
+        true
+    } else {
+        false
+    }
+}
+
+/// Allocates a fresh zero-filled buffer when `v.len() < need`; leaves an existing buffer untouched.
+@cold
+priv fn grow_u32_zeroed(mut v: Vec<u32>, need: u64) {
+    if v.len() < need {
+        v = Vec.filled<u32>(need, 0u32)
+    }
+}
+
+@cold
+priv fn ensure_table_u64(mut sc: EncScratch) {
+    if sc.table_u64.len() < PLAN_TABLE {
+        sc.table_u64 = Vec.filled<u64>(PLAN_TABLE, PLAN_NEVER)
+        sc.table_init = true
+    } else if !sc.table_init {
+        let s = sc.table_u64.slice_mut(0, PLAN_TABLE)
+        for i in 0..PLAN_TABLE { s[i] = PLAN_NEVER }
+        sc.table_init = true
+    }
+}
+
+@cold
+priv fn ensure_copy_window(mut sc: EncScratch) {
+    if sc.copy_u8.len() < PLAN_WINDOW {
+        sc.copy_u8 = Vec.filled<u8>(PLAN_WINDOW, 0xf7u8)
+        sc.copy_init = true
+        sc.copy_dirty_lo = PLAN_HERE
+        sc.copy_dirty_hi = PLAN_HERE
+    } else if !sc.copy_init {
+        let s = sc.copy_u8.slice_mut(0, PLAN_WINDOW)
+        fill_u8_range(mut s, 0, PLAN_WINDOW, 0xf7u8)
+        sc.copy_init = true
+        sc.copy_dirty_lo = PLAN_HERE
+        sc.copy_dirty_hi = PLAN_HERE
+    }
+}
+
+// --------------------- compact u16 Links ---------------------
+
+/// Power-of-two `(head_bits, head_len, places)` for a compact `u16` link table.
+/// At `n > 262_144`, `heads` (`131_072` `u16` = 256 KiB) plus `earlier`
+/// (`65_536 + 4_096` `u16` = 136 KiB) occupy `392 KiB` total.
+@inline
+priv fn links_layout(n: u64) -> (u32, u64, u64) {
+    if n <= 2_048 { (12u32, 4_096u64, 4_096u64) }
+    else if n <= 4_096 { (14u32, 16_384u64, 16_384u64) }
+    else if n <= 16_384 { (15u32, 32_768u64, 32_768u64) }
+    else if n <= 262_144 { (16u32, 65_536u64, 65_536u64) }
+    else { (17u32, 131_072u64, 65_536u64) }
+}
+
+/// Descriptor for one compact `u16` hash-chain table: `heads` holds hash heads (low 16 bits of
+/// position) and `earlier` holds `places + LINK_PART` previous links so every `LINK_PART`-aligned
+/// slice lies contiguously. `head_off` and `earlier_off` give the combined layout offsets.
+@derive(Copy)
+priv struct LinksMeta {
+    priv head_off: u64,
+    priv head_len: u64,
+    priv head_mask: u64,
+    priv earlier_off: u64,
+    priv earlier_len: u64,
+    priv mask: u64,
+    priv shift: u64,
+    priv next: u64,
+}
+
+priv fn links_meta_new(n: u64, base: u64) -> (LinksMeta, u64) {
+    let (bits, hlen, places) = links_layout(n)
+    let eoff: u64 = base + hlen
+    let elen: u64 = places + LINK_PART
+    let total: u64 = hlen + elen
+    let m = LinksMeta {
+        head_off: base,
+        head_len: hlen,
+        head_mask: hlen - 1,
+        earlier_off: eoff,
+        earlier_len: elen,
+        mask: places - 1,
+        shift: (64u32 - bits).to_u64(),
+        next: 0,
+    }
+    (m, total)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn links_add_slab_k5_core(
+    mut slab: [u16], base: u64, hmask: u64, shift: u64, emask: u64, eoff: u64, min_slen: u64,
+    data: [u8], from_in: u64, to: u64, factor: u64,
+) {
+    if slab.len() < min_slen { return }
+    let dlen: u64 = data.len()
+    if to <= from_in || dlen < 8u64 || dlen > (1u64 << 60) || to > dlen - 8u64 { return }
+    let lim_d: u64 = dlen - 8u64
+    let max_ebase: u64 = min_slen - 4_096u64
+    let from: u64 = from_in
+    while from < to {
+        let row_rem: u64 = 4_096u64 - (from & 4_095u64)
+        let rem: u64 = to - from
+        let count: u64 = if rem < row_rem { rem } else { row_rem }
+        let ebase: u64 = eoff + (from & emask)
+        if count == 0u64 || count > 4_096u64 || ebase > max_ebase || from > lim_d || count > lim_d - from { break }
+        let d: [u8] = data[from..from + count + 8u64]
+        if d.len() >= count + 8u64 {
+            let fast_end: u64 = count & 0xffff_ffff_ffff_fffcu64
+            let i: u64 = 0u64
+            let pos: u64 = from
+            while i < fast_end {
+                let ep: u64 = ebase + i
+                let s0: u64 = base + (((std.bytes.load_u64_le(d, i) * factor) >> shift) & hmask)
+                let p0: u16 = pos.to_u16()
+                slab[ep] = slab[s0]; slab[s0] = p0
+                let s1: u64 = base + (((std.bytes.load_u64_le(d, i + 1u64) * factor) >> shift) & hmask)
+                slab[ep + 1u64] = slab[s1]; slab[s1] = p0 + 1u16
+                let s2: u64 = base + (((std.bytes.load_u64_le(d, i + 2u64) * factor) >> shift) & hmask)
+                slab[ep + 2u64] = slab[s2]; slab[s2] = p0 + 2u16
+                let s3: u64 = base + (((std.bytes.load_u64_le(d, i + 3u64) * factor) >> shift) & hmask)
+                slab[ep + 3u64] = slab[s3]; slab[s3] = p0 + 3u16
+                pos += 4u64
+                i += 4u64
+            }
+            while i < count {
+                let s0: u64 = base + (((std.bytes.load_u64_le(d, i) * factor) >> shift) & hmask)
+                slab[ebase + i] = slab[s0]
+                slab[s0] = (from + i).to_u16()
+                i += 1u64
+            }
+        }
+        from += count
+    }
+}
+
+@overflow(wrap)
+priv fn links_add_slab_17_k5(mut slab: [u16], hoff: u64, data: [u8], from_in: u64, to: u64, key: u64, factor: u64) {
+    if hoff == 0u64 && key <= 6u64 {
+        links_add_slab_k5_core(mut slab, 0u64, 131_071u64, 47u64, 65_535u64, 131_072u64, 200_704u64, data, from_in, to, factor)
+    } else if hoff == 200_704u64 && key <= 5u64 {
+        links_add_slab_k5_core(mut slab, 200_704u64, 131_071u64, 47u64, 65_535u64, 331_776u64, 401_408u64, data, from_in, to, factor)
+    }
+}
+
+@overflow(wrap)
+priv fn links_add_slab_16_k5(mut slab: [u16], hoff: u64, data: [u8], from_in: u64, to: u64, key: u64, factor: u64) {
+    if hoff == 0u64 && key <= 7u64 {
+        links_add_slab_k5_core(mut slab, 0u64, 65_535u64, 48u64, 65_535u64, 65_536u64, 135_168u64, data, from_in, to, factor)
+    } else if hoff == 135_168u64 && key <= 5u64 {
+        links_add_slab_k5_core(mut slab, 135_168u64, 65_535u64, 48u64, 65_535u64, 200_704u64, 270_336u64, data, from_in, to, factor)
+    }
+}
+
+@overflow(wrap)
+priv fn links_add_slab_14_k5(mut slab: [u16], data: [u8], from_in: u64, to: u64, factor: u64) {
+    links_add_slab_k5_core(mut slab, 0u64, 16_383u64, 50u64, 16_383u64, 16_384u64, 36_864u64, data, from_in, to, factor)
+}
+
+@overflow(wrap)
+priv fn links_add(mut slab: [u16], mut m: LinksMeta, data: [u8], from_in: u64, to: u64, key: u32) {
+    let factor: u64 = hash_factor(key)
+    let hoff: u64 = m.head_off
+    let hmask: u64 = m.head_mask
+    let eoff: u64 = m.earlier_off
+    let pmask: u64 = m.mask
+    let slen: u64 = slab.len()
+    let dlen: u64 = data.len()
+    if to <= from_in || dlen < 8 || dlen > (1u64 << 60) || to > dlen - 8 || slen > (1u64 << 60) { return }
+    if pmask == 65_535 {
+        if m.shift == 47 {
+            if hoff == 0 && eoff == 131_072 && key <= 6u32 && slen >= 200_704 {
+                links_add_slab_17_k5(mut slab, 0u64, data, from_in, to, key.to_u64(), factor)
+                m.next = to
+                return
+            }
+            if hoff == 200_704 && eoff == 331_776 && key <= 5u32 && slen >= 401_408 {
+                links_add_slab_17_k5(mut slab, 200_704u64, data, from_in, to, key.to_u64(), factor)
+                m.next = to
+                return
+            }
+        }
+        if m.shift == 48 {
+            if hoff == 0 && eoff == 65_536 && key <= 7u32 && slen >= 135_168 {
+                links_add_slab_16_k5(mut slab, 0u64, data, from_in, to, key.to_u64(), factor)
+                m.next = to
+                return
+            }
+            if hoff == 135_168 && eoff == 200_704 && key <= 5u32 && slen >= 270_336 {
+                links_add_slab_16_k5(mut slab, 135_168u64, data, from_in, to, key.to_u64(), factor)
+                m.next = to
+                return
+            }
+        }
+    }
+    if hoff == 0 && key <= 5u32 {
+        if m.shift == 50 && eoff == 16_384 && pmask == 16_383 && slen >= 36_864 {
+            links_add_slab_14_k5(mut slab, data, from_in, to, factor)
+            m.next = to
+            return
+        }
+    }
+    let sh: u64 = m.shift & 63
+    if hoff >= slen || hmask >= slen - hoff || eoff >= slen || pmask >= slen - eoff { return }
+    let from: u64 = from_in
+    while from < to {
+        let row_rem: u64 = LINK_PART - (from & (LINK_PART - 1))
+        let count: u64 = if to - from < row_rem { to - from } else { row_rem }
+        let ebase: u64 = eoff + (from & pmask)
+        if ebase <= slen && count <= slen - ebase && from <= dlen - 8 && count <= dlen - 8 - from {
+            let d: [u8] = data[from..from + count + 8]
+            let i: u64 = 0
+            while i < count {
+                let slot: u64 = hoff + (((std.bytes.load_u64_le(d, i) * factor) >> sh) & hmask)
+                let old: u16 = slab[slot]
+                slab[ebase + i] = old
+                slab[slot] = ((from + i) & 0xffff).to_u16()
+                i += 1
+            }
+        }
+        from += count
+    }
+    m.next = to
+}
+
+/// Samples every 61st position in `from..to`. When every sampled link is within 128 bytes,
+/// input is highly repetitive and expanding the chain walk to 64 captures longer matches.
+@overflow(wrap)
+priv fn links_depth(earlier: [u16], pmask: u64, from: u64, to: u64, usual: u64) -> u64 {
+    if pmask >= earlier.len() || to <= from + 61 { return 64 }
+    let at: u64 = to
+    while at > from + 61 {
+        at -= 61
+        let prev: u64 = earlier[at & pmask].to_u64()
+        if ((at - prev) & 0xffff) > 128 { return usual }
+    }
+    64
+}

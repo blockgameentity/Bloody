@@ -1,0 +1,586 @@
+/// Cross-thread and short-lived-thread torture tests for `std/rt/slab.blood`.
+///
+/// Exercises raw OS threads (`pthread_create` with `ThreadAttrSys`), full-slab `CUR`/`FULL`/`AVAIL`
+/// transitions, concurrent owner+remote frees, abandon-before/during-remote-free, and burst waves
+/// crossing `slab_keep_limit`'s 256-slab floor and proportional ramp (1,028 slabs -> 257 kept).
+/// Exact `ROOT_SLAB_LIVE` and `std.perf.rss_bytes` checks run in forked children via
+/// `std.test.child_report` so sibling JIT test workers cannot perturb counts.
+namespace std.rt;
+
+priv const ST_STACK_BYTES: u64 = 1048576u64
+priv const ST_C0_PER_SLAB: u64 = (SLAB_BYTES - SLAB_HEADER) / slab_block_bytes(0u64)
+priv const ST_C1_PER_SLAB: u64 = (SLAB_BYTES - SLAB_HEADER) / slab_block_bytes(1u64)
+priv const ST_SPIKE_SLABS: u64 = 1028u64
+priv const ST_SPIKE_LIMIT: u64 = 257u64
+priv const ST_CONC_SLABS: u64 = 260u64
+priv const ST_RSS_SLACK: u64 = 16777216u64
+
+priv const ST_SPEC_C0: u64 = 0u64
+priv const ST_SPEC_C1: u64 = 1u64
+priv const ST_SPEC_MIX: u64 = 2u64
+
+priv const ST_K_RING: u64 = 1u64
+priv const ST_K_MPSC: u64 = 2u64
+priv const ST_K_SPMC: u64 = 3u64
+priv const ST_K_ABANDON_PROD: u64 = 4u64
+priv const ST_K_ABANDON_CONS: u64 = 5u64
+priv const ST_K_RACE_PROD: u64 = 6u64
+priv const ST_K_RACE_CONS: u64 = 7u64
+priv const ST_K_SPIKE: u64 = 8u64
+priv const ST_K_PROBE: u64 = 9u64
+
+/// Per-worker host argument block (128 bytes to avoid cache-line false sharing).
+priv const ST_A_BYTES: u64 = 128u64
+priv const ST_A_KIND: u64 = 0u64
+priv const ST_A_ID: u64 = 8u64
+priv const ST_A_N: u64 = 16u64
+priv const ST_A_BATCH: u64 = 24u64
+priv const ST_A_P0: u64 = 32u64
+priv const ST_A_SLOTS: u64 = 40u64
+priv const ST_A_BAR: u64 = 48u64
+priv const ST_A_FLAGS: u64 = 56u64
+priv const ST_A_P1: u64 = 64u64
+priv const ST_A_P2: u64 = 72u64
+
+priv const ST_F_NOCACHE: u64 = 1u64
+priv const ST_F_GUARD: u64 = 2u64
+
+@target(os: "linux", os: "macos")
+priv shareable extern service StSlabTortureSym {
+    @c_symbol("blood_rt_slab_torture_pthread_entry") fn entry() -> std.ffi.CFn<u64>;
+}
+
+@overflow(trap)
+priv fn st_host_zero(bytes: u64) -> u64 {
+    let p: u64 = rt_alloc_host(bytes)
+    assert p != 0u64
+    let i: u64 = 0u64
+    while i + 8u64 <= bytes { rt_store_u64(p, i, 0u64); i = i + 8u64 }
+    while i < bytes { rt_store_u8(p, i, 0u8); i = i + 1u64 }
+    p
+}
+
+@overflow(trap)
+priv fn st_slab_live() -> u64 { rt_atomic_load_u64(root_at(ROOT_SLAB_LIVE), 0u64) }
+
+@overflow(trap)
+priv fn st_assert_child(label: str, status: i32, msg: str) needs { std.test.Asserts } {
+    let sig: i32 = status & 127i32
+    let code: i32 = (status >> 8i32) & 255i32
+    if sig != 0i32 || code != 0i32 || msg.len() != 0u64 {
+        std.test.fail_msg("${label}: child failed (code=${code}, sig=${sig}): ${msg}")
+    }
+}
+
+@overflow(trap)
+priv fn st_child_begin(secs: u32) -> (u64, u64) {
+    provide { std.r#test.TrapChild } { let _ = std.r#test.TrapChild.alarm(secs) }
+    let san: u64 = rt_sanitize_flags()
+    buf_flush()
+    (san, st_slab_live())
+}
+
+@overflow(trap)
+priv fn st_assert_live(san: u64, base: u64, prev: u64, scrub_max: u64) -> u64 {
+    let live: u64 = st_slab_live()
+    if (san & CACHE_NOCACHE_ON) != 0u64 || (san & CACHE_SCRUB_ON) == 0u64 {
+        assert live == base
+    } else {
+        assert live >= prev && live <= scrub_max
+    }
+    live
+}
+
+@overflow(wrap)
+priv fn st_barrier_wait(bar: u64, total: u32) {
+    if total <= 1u32 { return () }
+    let my_gen: u32 = std.rt.atomic_load_at<u32>(bar + 4u64, std.sync.Ordering.Acquire)
+    if std.rt.atomic_fetch_add_at<u32>(bar, 1u32, std.sync.Ordering.AcqRel) + 1u32 == total {
+        std.rt.atomic_store_at<u32>(bar, 0u32, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u32>(bar + 4u64, my_gen + 1u32, std.sync.Ordering.Release)
+        std.rt.wake_all_u32_raw(bar + 4u64)
+        return ()
+    }
+    while std.rt.atomic_load_at<u32>(bar + 4u64, std.sync.Ordering.Acquire) == my_gen {
+        std.rt.park_u32_raw(bar + 4u64, my_gen)
+    }
+}
+
+@overflow(wrap)
+priv fn st_pattern(seed: u64, off: u64) -> u64 {
+    ((seed | 1u64) ^ 0x9E37_79B9_7F4A_7C15u64) * 0xBF58_476D_1CE4_E5B9u64 ^ (off * 0x94D0_49BB_1331_11EBu64)
+}
+
+@overflow(wrap)
+priv fn st_seed(round: u64, owner: u64, idx: u64) -> u64 {
+    (round + 1u64) * 0x1000_0000_01B3u64 ^ (owner + 17u64) * 0x517C_C1B7_2722_0A95u64 ^ idx
+}
+
+@overflow(wrap)
+priv fn st_fill(p: u64, size: u64, seed: u64) {
+    let i: u64 = 0u64
+    while i + 8u64 <= size { rt_store_u64(p, i, st_pattern(seed, i)); i = i + 8u64 }
+    while i < size { rt_store_u8(p, i, (st_pattern(seed, i) & 0xFFu64).to_u8()); i = i + 1u64 }
+}
+
+@overflow(wrap)
+priv fn st_check(p: u64, size: u64, seed: u64) {
+    let i: u64 = 0u64
+    while i + 8u64 <= size { assert rt_load_u64(p, i) == st_pattern(seed, i); i = i + 8u64 }
+    while i < size { assert rt_load_u8(p, i) == (st_pattern(seed, i) & 0xFFu64).to_u8(); i = i + 1u64 }
+}
+
+@overflow(trap)
+priv fn st_spec(mode: u64, idx: u64) -> (u64, u64) {
+    if mode == ST_SPEC_C0 {
+        let m: u64 = idx % 5u64
+        if m == 0u64 { (1u64, 1u64) } else if m == 1u64 { (8u64, 1u64) }
+        else if m == 2u64 { (16u64, 1u64) } else if m == 3u64 { (24u64, 1u64) } else { (32u64, 1u64) }
+    } else if mode == ST_SPEC_C1 {
+        let m: u64 = idx % 5u64
+        if m == 0u64 { (33u64, 1u64) } else if m == 1u64 { (40u64, 1u64) }
+        else if m == 2u64 { (48u64, 64u64) } else if m == 3u64 { (56u64, 1u64) } else { (64u64, 1u64) }
+    } else {
+        let m: u64 = idx % 11u64
+        if m == 0u64 { (1u64, 1u64) } else if m == 1u64 { (8u64, 1u64) }
+        else if m == 2u64 { (24u64, 1u64) } else if m == 3u64 { (24u64, 64u64) }
+        else if m == 4u64 { (32u64, 1u64) } else if m == 5u64 { (48u64, 1u64) }
+        else if m == 6u64 { (56u64, 64u64) } else if m == 7u64 { (128u64, 1u64) }
+        else if m == 8u64 { (256u64, 128u64) } else if m == 9u64 { (4096u64, 1u64) } else { (8192u64, 64u64) }
+    }
+}
+
+@overflow(trap)
+priv fn st_abandon_spec(idx: u64, n0: u64, n1: u64) -> (u64, u64) {
+    if idx < n0 { st_spec(ST_SPEC_C0, idx) }
+    else if idx < n0 + n1 { st_spec(ST_SPEC_C1, idx - n0) }
+    else { st_spec(ST_SPEC_MIX, idx - n0 - n1) }
+}
+
+@overflow(trap)
+priv fn st_alloc_checked(size: u64, align: u64, nocache: bool, strict_slab: bool) -> u64 {
+    let p: u64 = buf_block(size, align)
+    assert p != 0u64
+    let eff: u64 = if align <= 16u64 { 16u64 } else { align }
+    assert (p & (eff - 1u64)) == 0u64
+    // Wide-aligned small requests may reuse a naturally aligned cached slab block (cache_take_slow).
+    if nocache || size > 64u64 { assert !slab_holds(p) }
+    else if strict_slab { assert slab_holds(p) }
+    p
+}
+
+@overflow(trap)
+priv fn st_put(slots: u64, at: u64, sz: u64, al: u64, seed: u64, nocache: bool, strict_slab: bool) {
+    let p: u64 = st_alloc_checked(sz, al, nocache, strict_slab)
+    st_fill(p, sz, seed)
+    rt_store_u64(slots, at << 3u64, p)
+}
+
+@overflow(trap)
+priv fn st_take_free(slots: u64, at: u64, sz: u64, seed: u64) {
+    let p: u64 = rt_load_u64(slots, at << 3u64)
+    st_check(p, sz, seed)
+    buf_free_bytes(p, sz)
+}
+
+@overflow(trap)
+priv fn st_ring_round(id: u64, n: u64, batch: u64, stride: u64, round: u64, mode: u64, mixed_free: bool, slots: u64, bar: u64, nocache: bool) {
+    let strict_slab: bool = mode != ST_SPEC_MIX
+    let my_base: u64 = id * stride
+    for i: u64 in 0..batch {
+        let (sz, al): (u64, u64) = st_spec(mode, i)
+        st_put(slots, my_base + i, sz, al, st_seed(round, id, i), nocache, strict_slab)
+    }
+    st_barrier_wait(bar, n.to_u32())
+    let src: u64 = if n == 1u64 { 0u64 } else { (id + 1u64) % n }
+    let src_base: u64 = src * stride
+    for j: u64 in 0..batch {
+        let (sz, _): (u64, u64) = st_spec(mode, j)
+        // On mixed rounds, race owner frees (j % 4 == 0) against peer remote frees on the same slabs.
+        if n > 1u64 && mixed_free && (j & 3u64) == 0u64 {
+            st_take_free(slots, my_base + j, sz, st_seed(round, id, j))
+        } else {
+            st_take_free(slots, src_base + j, sz, st_seed(round, src, j))
+        }
+    }
+    st_barrier_wait(bar, n.to_u32())
+}
+
+@overflow(trap)
+priv fn st_worker_ring(id: u64, n: u64, stride: u64, slots: u64, bar: u64, nocache: bool, guard: bool) {
+    let b0: u64 = if guard { 24u64 } else { ST_C0_PER_SLAB + 16u64 }
+    let b1: u64 = if guard { 24u64 } else { ST_C1_PER_SLAB + 16u64 }
+    let bm: u64 = if guard { 22u64 } else { 132u64 }
+    st_ring_round(id, n, b0, stride, 0u64, ST_SPEC_C0, false, slots, bar, nocache)
+    st_ring_round(id, n, b0, stride, 1u64, ST_SPEC_C0, true, slots, bar, nocache)
+    st_ring_round(id, n, b1, stride, 2u64, ST_SPEC_C1, true, slots, bar, nocache)
+    st_ring_round(id, n, bm, stride, 3u64, ST_SPEC_MIX, false, slots, bar, nocache)
+}
+
+@overflow(trap)
+priv fn st_worker_mpsc(id: u64, n: u64, stride: u64, slots: u64, bar: u64, nocache: bool, guard: bool) {
+    for r: u64 in 0..3u64 {
+        let batch: u64 = if r == 0u64 { if guard { 12u64 } else { ST_C0_PER_SLAB + 16u64 } }
+            else if r == 1u64 { if guard { 12u64 } else { ST_C1_PER_SLAB + 16u64 } }
+            else if guard { 11u64 } else { 44u64 }
+        if id > 0u64 {
+            for i: u64 in 0..batch {
+                let (sz, al): (u64, u64) = st_spec(r, i)
+                st_put(slots, id * stride + i, sz, al, st_seed(r + 10u64, id, i), nocache, r != ST_SPEC_MIX)
+            }
+        }
+        st_barrier_wait(bar, n.to_u32())
+        if id == 0u64 {
+            for prod: u64 in 1..n {
+                for i: u64 in 0..batch {
+                    let (sz, _): (u64, u64) = st_spec(r, i)
+                    st_take_free(slots, prod * stride + i, sz, st_seed(r + 10u64, prod, i))
+                }
+            }
+        }
+        st_barrier_wait(bar, n.to_u32())
+    }
+}
+
+@overflow(trap)
+priv fn st_spmc_total(cons: u64, r: u64, guard: bool) -> u64 {
+    if r == 0u64 { if guard { cons * 8u64 } else if cons * 64u64 > 1040u64 { cons * 64u64 } else { 1040u64 } }
+    else if r == 1u64 { if guard { cons * 8u64 } else if cons * 64u64 > 540u64 { cons * 64u64 } else { 540u64 } }
+    else if guard { cons * 4u64 } else { cons * 22u64 }
+}
+
+@overflow(trap)
+priv fn st_worker_spmc(id: u64, n: u64, slots: u64, bar: u64, nocache: bool, guard: bool) {
+    let cons: u64 = n - 1u64
+    for r: u64 in 0..3u64 {
+        let total: u64 = st_spmc_total(cons, r, guard)
+        if id == 0u64 {
+            for i: u64 in 0..total {
+                let (sz, al): (u64, u64) = st_spec(r, i)
+                st_put(slots, i, sz, al, st_seed(r + 20u64, 0u64, i), nocache, r != ST_SPEC_MIX)
+            }
+        }
+        st_barrier_wait(bar, n.to_u32())
+        if id > 0u64 {
+            // Stride across `slots` so adjacent blocks in the same slab contend across consumers.
+            let i: u64 = id - 1u64
+            while i < total {
+                let (sz, _): (u64, u64) = st_spec(r, i)
+                st_take_free(slots, i, sz, st_seed(r + 20u64, 0u64, i))
+                i = i + cons
+            }
+        }
+        st_barrier_wait(bar, n.to_u32())
+    }
+}
+
+@overflow(trap)
+priv fn st_worker_abandon_prod(slots: u64, n0: u64, n1: u64, nm: u64, round: u64, nocache: bool) {
+    let total: u64 = n0 + n1 + nm
+    for i: u64 in 0..total {
+        let (sz, al): (u64, u64) = st_abandon_spec(i, n0, n1)
+        st_put(slots, i, sz, al, st_seed(round + 30u64, 0u64, i), nocache, i < n0 + n1)
+    }
+    // Free every 10th block before exit so `SLAB_AVAIL` and `SLAB_BITS` are exercised on abandon.
+    let j: u64 = 0u64
+    while j < total {
+        let (sz, _): (u64, u64) = st_abandon_spec(j, n0, n1)
+        st_take_free(slots, j, sz, st_seed(round + 30u64, 0u64, j))
+        rt_store_u64(slots, j << 3u64, 0u64)
+        j = j + 10u64
+    }
+}
+
+@overflow(trap)
+priv fn st_worker_abandon_cons(id: u64, cons: u64, slots: u64, n0: u64, n1: u64, nm: u64, round: u64, skip_mod4: bool) {
+    let total: u64 = n0 + n1 + nm
+    let i: u64 = id
+    while i < total {
+        if (!skip_mod4 || (i & 3u64) != 0u64) && rt_load_u64(slots, i << 3u64) != 0u64 {
+            let (sz, _): (u64, u64) = st_abandon_spec(i, n0, n1)
+            st_take_free(slots, i, sz, st_seed(round + 30u64, 0u64, i))
+        }
+        i = i + cons
+    }
+}
+
+@overflow(trap)
+priv fn st_worker_race_prod(n: u64, slots: u64, bar: u64, n0: u64, n1: u64, nm: u64, round: u64, nocache: bool) {
+    let total: u64 = n0 + n1 + nm
+    for i: u64 in 0..total {
+        let (sz, al): (u64, u64) = st_abandon_spec(i, n0, n1)
+        st_put(slots, i, sz, al, st_seed(round + 30u64, 0u64, i), nocache, i < n0 + n1)
+    }
+    st_barrier_wait(bar, n.to_u32())
+    let j: u64 = 0u64
+    while j < total {
+        let (sz, _): (u64, u64) = st_abandon_spec(j, n0, n1)
+        st_take_free(slots, j, sz, st_seed(round + 30u64, 0u64, j))
+        j = j + 4u64
+    }
+    // Caller entrypoint flushes on return, racing `slab_abandon` against remote `slab_give`.
+}
+
+@overflow(trap)
+priv fn st_worker_spike(id: u64, n: u64, slabs: u64, want_limit: u64, wave: u64, bar: u64) {
+    assert (tls_get(TLS_FLAGS) & POOL_WORKER_BIT) == 0u64
+    let count: u64 = slabs * ST_C1_PER_SLAB
+    let ptrs: u64 = rt_alloc_host(count << 3u64)
+    assert ptrs != 0u64
+    for i: u64 in 0..count {
+        let p: u64 = buf_block(56u64, 1u64)
+        assert p != 0u64 && (p & 15u64) == 0u64 && slab_holds(p)
+        let tag: u64 = st_seed(wave + 50u64, id, i)
+        rt_store_u64(p, 0u64, tag)
+        rt_store_u64(p, 48u64, tag ^ 0x5555_5555_AAAA_AAAAu64)
+        rt_store_u64(ptrs, i << 3u64, p)
+    }
+    if bar != 0u64 { st_barrier_wait(bar, n.to_u32()) }
+    let table: u64 = tls_get(TLS_BUF_EXT)
+    assert table >= 8u64 && rt_load_u64(table, SLAB_OWNED_AT) == slabs && rt_load_u64(table, SLAB_KEPT_N_AT) == 0u64
+    let peak_limit: u64 = slab_keep_limit(table)
+    assert peak_limit == want_limit
+    for j: u64 in 0..count {
+        let p: u64 = rt_load_u64(ptrs, j << 3u64)
+        let tag: u64 = st_seed(wave + 50u64, id, j)
+        assert rt_load_u64(p, 0u64) == tag && rt_load_u64(p, 48u64) == (tag ^ 0x5555_5555_AAAA_AAAAu64)
+        buf_free_bytes(p, 56u64)
+    }
+    let kept: u64 = rt_load_u64(table, SLAB_KEPT_N_AT)
+    assert kept <= peak_limit
+    if want_limit > SLAB_KEEP {
+        assert kept == want_limit && rt_load_u64(table, SLAB_OWNED_AT) < 300u64
+    }
+    rt_free_host(ptrs)
+}
+
+@overflow(trap)
+priv fn st_worker_probe(id: u64, count: u64) {
+    for i: u64 in 0..count {
+        let (sz, al): (u64, u64) = st_spec(ST_SPEC_MIX, i)
+        let p: u64 = st_alloc_checked(sz, al, true, false)
+        st_fill(p, sz, st_seed(90u64, id, i))
+        st_check(p, sz, st_seed(90u64, id, i))
+        buf_free_bytes(p, sz)
+    }
+}
+
+@c_fn("blood_rt_slab_torture_pthread_entry")
+@overflow(trap)
+priv fn blood_rt_slab_torture_pthread_entry(arg: u64) -> u64 {
+    if arg == 0u64 { return 0u64 }
+    let kind: u64 = rt_load_u64(arg, ST_A_KIND)
+    let id: u64 = rt_load_u64(arg, ST_A_ID)
+    let n: u64 = rt_load_u64(arg, ST_A_N)
+    let batch: u64 = rt_load_u64(arg, ST_A_BATCH)
+    let p0: u64 = rt_load_u64(arg, ST_A_P0)
+    let slots: u64 = rt_load_u64(arg, ST_A_SLOTS)
+    let bar: u64 = rt_load_u64(arg, ST_A_BAR)
+    let flags: u64 = rt_load_u64(arg, ST_A_FLAGS)
+    let p1: u64 = rt_load_u64(arg, ST_A_P1)
+    let p2: u64 = rt_load_u64(arg, ST_A_P2)
+    let nocache: bool = (flags & ST_F_NOCACHE) != 0u64
+    let guard: bool = (flags & ST_F_GUARD) != 0u64
+    if kind == ST_K_RING { st_worker_ring(id, n, batch, slots, bar, nocache, guard) }
+    else if kind == ST_K_MPSC { st_worker_mpsc(id, n, batch, slots, bar, nocache, guard) }
+    else if kind == ST_K_SPMC { st_worker_spmc(id, n, slots, bar, nocache, guard) }
+    else if kind == ST_K_ABANDON_PROD { st_worker_abandon_prod(slots, batch, p0, p1, p2, nocache) }
+    else if kind == ST_K_ABANDON_CONS { st_worker_abandon_cons(id, n, slots, batch, p0, p1, p2, false) }
+    else if kind == ST_K_RACE_PROD { st_worker_race_prod(n, slots, bar, batch, p0, p1, p2, nocache) }
+    else if kind == ST_K_RACE_CONS { st_barrier_wait(bar, n.to_u32()); st_worker_abandon_cons(id - 1u64, n - 1u64, slots, batch, p0, p1, p2, true) }
+    else if kind == ST_K_SPIKE { st_worker_spike(id, n, batch, p0, p1, bar) }
+    else if kind == ST_K_PROBE { st_worker_probe(id, batch) }
+    // Foreign raw threads in Program mode lack a pthread_key destructor, so flush explicitly.
+    buf_flush()
+    assert tls_get(TLS_BUF_EXT) == 0u64
+    0u64
+}
+
+@overflow(trap)
+priv fn st_spawn(arg: u64) -> u64 {
+    if false { let _ = blood_rt_slab_torture_pthread_entry(0u64) }
+    let entry: u64 = std.ffi.CFn.raw(provide { StSlabTortureSym } { StSlabTortureSym.entry() })
+    let attr_mem: u64 = rt_alloc_host(THREAD_ATTR_BYTES)
+    assert attr_mem != 0u64
+    let tid: u64 = 0u64
+    provide { ThreadSys, ThreadAttrSys } {
+        let attr: ThreadPtr = thread_ptr(attr_mem)
+        assert ThreadAttrSys.init(attr) == 0i32
+        assert ThreadAttrSys.stack(attr, ST_STACK_BYTES) == 0i32
+        assert ThreadAttrSys.guard(attr, WORKER_GUARD_BYTES) == 0i32
+        let opts: std.Option<ThreadPtr> = std.Option<ThreadPtr>.Some { value: attr }
+        let rc: i32 = ThreadSys.create(mut tid, opts, thread_ptr(entry), thread_ptr(arg))
+        let _ = ThreadAttrSys.destroy(attr)
+        assert rc == 0i32
+    }
+    rt_free_host(attr_mem)
+    tid
+}
+
+@overflow(trap)
+priv fn st_spawn_join(args: u64, n: u64) {
+    let tids: u64 = st_host_zero(n << 3u64)
+    for i: u64 in 0..n { rt_store_u64(tids, i << 3u64, st_spawn(args + i * ST_A_BYTES)) }
+    for i: u64 in 0..n {
+        let rc: i32 = provide { ThreadSys } { ThreadSys.join(thread_ptr(rt_load_u64(tids, i << 3u64)), std.Option.None) }
+        assert rc == 0i32
+    }
+    rt_free_host(tids)
+}
+
+@overflow(trap)
+priv fn st_set_arg(args: u64, i: u64, kind: u64, id: u64, n: u64, batch: u64, p0: u64, slots: u64, bar: u64, flags: u64, p1: u64, p2: u64) {
+    let a: u64 = args + i * ST_A_BYTES
+    rt_store_u64(a, ST_A_KIND, kind); rt_store_u64(a, ST_A_ID, id); rt_store_u64(a, ST_A_N, n)
+    rt_store_u64(a, ST_A_BATCH, batch); rt_store_u64(a, ST_A_P0, p0); rt_store_u64(a, ST_A_SLOTS, slots)
+    rt_store_u64(a, ST_A_BAR, bar); rt_store_u64(a, ST_A_FLAGS, flags); rt_store_u64(a, ST_A_P1, p1); rt_store_u64(a, ST_A_P2, p2)
+}
+
+@overflow(trap)
+priv fn st_mode_flags(san: u64) -> u64 {
+    (if (san & CACHE_NOCACHE_ON) != 0u64 { ST_F_NOCACHE } else { 0u64 })
+        | (if (san & CACHE_GUARD_ON) != 0u64 { ST_F_GUARD } else { 0u64 })
+}
+
+@overflow(trap)
+priv fn st_run_group(kind: u64, n: u64, stride: u64, total_slots: u64, san: u64) {
+    let slots: u64 = st_host_zero(total_slots << 3u64)
+    let bar: u64 = st_host_zero(8u64)
+    let args: u64 = st_host_zero(n * ST_A_BYTES)
+    let mflags: u64 = st_mode_flags(san)
+    for i: u64 in 0..n { st_set_arg(args, i, kind, i, n, stride, 0u64, slots, bar, mflags, 0u64, 0u64) }
+    st_spawn_join(args, n)
+    rt_free_host(args); rt_free_host(bar); rt_free_host(slots)
+}
+
+@overflow(trap)
+priv fn st_body_ring() {
+    let (san, base): (u64, u64) = st_child_begin(120u32)
+    let stride: u64 = if (san & CACHE_GUARD_ON) != 0u64 { 24u64 } else { ST_C0_PER_SLAB + 16u64 }
+    let prev: u64 = base
+    let n: u64 = 1u64
+    while n <= 64u64 {
+        st_run_group(ST_K_RING, n, stride, n * stride, san)
+        prev = st_assert_live(san, base, prev, prev + n)
+        n = n * 2u64
+    }
+}
+
+@overflow(trap)
+priv fn st_body_mpsc_spmc() {
+    let (san, base): (u64, u64) = st_child_begin(120u32)
+    let guard: bool = (san & CACHE_GUARD_ON) != 0u64
+    let mstride: u64 = if guard { 12u64 } else { ST_C0_PER_SLAB + 16u64 }
+    let counts: [u64; 3] = [8u64, 16u64, 64u64]
+    let prev: u64 = base
+    for ci: u64 in 0..3u64 {
+        let n: u64 = counts[ci]
+        st_run_group(ST_K_MPSC, n, mstride, n * mstride, san)
+        prev = st_assert_live(san, base, prev, prev + (n - 1u64))
+        st_run_group(ST_K_SPMC, n, 0u64, st_spmc_total(n - 1u64, 0u64, guard), san)
+        prev = st_assert_live(san, base, prev, prev + 2u64)
+    }
+}
+
+@overflow(trap)
+priv fn st_body_abandon() {
+    let (san, base): (u64, u64) = st_child_begin(120u32)
+    let nocache: bool = (san & CACHE_NOCACHE_ON) != 0u64
+    let guard: bool = (san & CACHE_GUARD_ON) != 0u64
+    let mflags: u64 = st_mode_flags(san)
+    let n0: u64 = if guard { 64u64 } else { 2u64 * ST_C0_PER_SLAB + 17u64 }
+    let n1: u64 = if guard { 64u64 } else { 2u64 * ST_C1_PER_SLAB + 13u64 }
+    let nm: u64 = if guard { 22u64 } else { 66u64 }
+    let cons_list: [u64; 3] = [1u64, 8u64, 16u64]
+    let prev: u64 = base
+    for ci: u64 in 0..3u64 {
+        let cons: u64 = cons_list[ci]
+        let slots: u64 = st_host_zero((n0 + n1 + nm) << 3u64)
+        let parg: u64 = st_host_zero(ST_A_BYTES)
+        st_set_arg(parg, 0u64, ST_K_ABANDON_PROD, 0u64, 1u64, n0, n1, slots, 0u64, mflags, nm, ci)
+        st_spawn_join(parg, 1u64)
+        rt_free_host(parg)
+        if !nocache { assert st_slab_live() > prev }
+        let cargs: u64 = st_host_zero(cons * ST_A_BYTES)
+        for i: u64 in 0..cons { st_set_arg(cargs, i, ST_K_ABANDON_CONS, i, cons, n0, n1, slots, 0u64, mflags, nm, ci) }
+        st_spawn_join(cargs, cons)
+        rt_free_host(cargs); rt_free_host(slots)
+        prev = st_assert_live(san, base, prev, prev + 2u64)
+    }
+    // Race producer `buf_flush` (`slab_abandon`) against 8 consumers executing remote `slab_give`.
+    let r0: u64 = if guard { 64u64 } else { 4u64 * ST_C0_PER_SLAB + 16u64 }
+    let r1: u64 = if guard { 64u64 } else { 4u64 * ST_C1_PER_SLAB + 16u64 }
+    for r: u64 in 0..3u64 {
+        let slots: u64 = st_host_zero((r0 + r1 + nm) << 3u64)
+        let bar: u64 = st_host_zero(8u64)
+        let args: u64 = st_host_zero(9u64 * ST_A_BYTES)
+        st_set_arg(args, 0u64, ST_K_RACE_PROD, 0u64, 9u64, r0, r1, slots, bar, mflags, nm, r + 10u64)
+        for i: u64 in 1..9u64 { st_set_arg(args, i, ST_K_RACE_CONS, i, 9u64, r0, r1, slots, bar, mflags, nm, r + 10u64) }
+        st_spawn_join(args, 9u64)
+        rt_free_host(args); rt_free_host(bar); rt_free_host(slots)
+        prev = st_assert_live(san, base, prev, prev + 2u64)
+    }
+}
+
+@overflow(trap)
+priv fn st_run_spike_waves(threads: u64, slabs: u64, want_limit: u64, waves: u64, chunks_per_wave: u64) {
+    let (san, base): (u64, u64) = st_child_begin(120u32)
+    if (san & CACHE_NOCACHE_ON) != 0u64 {
+        let args: u64 = st_host_zero(threads * ST_A_BYTES)
+        for i: u64 in 0..threads { st_set_arg(args, i, ST_K_PROBE, i, threads, 44u64, 0u64, 0u64, 0u64, ST_F_NOCACHE, 0u64, 0u64) }
+        st_spawn_join(args, threads)
+        rt_free_host(args)
+        assert st_slab_live() == base
+        return ()
+    }
+    let check_rss: bool = (san & CACHE_SCRUB_ON) == 0u64 && rt_page_bytes() > 0u64 && rt_page_bytes() <= SLAB_BYTES
+    let rss_first: u64 = 0u64
+    let have_rss: bool = false
+    let prev: u64 = base
+    for w: u64 in 0..waves {
+        let bar: u64 = if threads > 1u64 { st_host_zero(8u64) } else { 0u64 }
+        let args: u64 = st_host_zero(threads * ST_A_BYTES)
+        for i: u64 in 0..threads { st_set_arg(args, i, ST_K_SPIKE, i, threads, slabs, want_limit, 0u64, bar, 0u64, w, 0u64) }
+        st_spawn_join(args, threads)
+        rt_free_host(args)
+        if bar != 0u64 { rt_free_host(bar) }
+        prev = st_assert_live(san, base, prev, base + (w + 1u64) * chunks_per_wave)
+        if check_rss {
+            match std.perf.rss_bytes() {
+                .Some(cur) => {
+                    if !have_rss { rss_first = cur; have_rss = true }
+                    else if w + 1u64 == waves { assert cur <= rss_first + ST_RSS_SLACK }
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+// Latch sanitizer flags before fork: under --tsan, a post-fork child reports host_multi_threaded()
+// true and skips reading environ unless the parent already initialized ROOT_SAN_ONCE.
+test "slab torture: ring cross-thread churn across 1 to 64 threads" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    let _ = rt_sanitize_flags()
+    provide { std.os.Libc, std.r#test.TrapChild } { let (s, m) = std.r#test.child_report(|| { st_body_ring() })?; st_assert_child("ring", s, m) }
+}
+test "slab torture: MPSC and SPMC cross-thread churn across 8, 16, and 64 threads" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    let _ = rt_sanitize_flags()
+    provide { std.os.Libc, std.r#test.TrapChild } { let (s, m) = std.r#test.child_report(|| { st_body_mpsc_spmc() })?; st_assert_child("mpsc_spmc", s, m) }
+}
+test "slab torture: owner abandons before and during remote frees" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    let _ = rt_sanitize_flags()
+    provide { std.os.Libc, std.r#test.TrapChild } { let (s, m) = std.r#test.child_report(|| { st_body_abandon() })?; st_assert_child("abandon", s, m) }
+}
+test "slab torture: single-thread spike waves exceed slab_keep_limit and reclaim on flush" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    let _ = rt_sanitize_flags()
+    provide { std.os.Libc, std.r#test.TrapChild } { let (s, m) = std.r#test.child_report(|| { st_run_spike_waves(1u64, ST_SPIKE_SLABS, ST_SPIKE_LIMIT, 4u64, 17u64) })?; st_assert_child("spike_single", s, m) }
+}
+test "slab torture: concurrent 4-thread spike waves hold 256-slab floor and reclaim" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    let _ = rt_sanitize_flags()
+    provide { std.os.Libc, std.r#test.TrapChild } { let (s, m) = std.r#test.child_report(|| { st_run_spike_waves(4u64, ST_CONC_SLABS, SLAB_KEEP, 3u64, 20u64) })?; st_assert_child("spike_concurrent", s, m) }
+}

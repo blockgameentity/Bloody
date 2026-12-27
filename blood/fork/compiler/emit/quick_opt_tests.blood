@@ -1,0 +1,2723 @@
+/// Tests for BIR rewrite validation and the quick-optimizer pipeline.
+namespace blood.emit;
+
+priv fn check_bir_rewrite(
+    m: compiler.BirModule,
+    before: compiler.BirFunction,
+    after: compiler.BirFunction,
+    witnesses: Vec<RewriteWitness>,
+) -> Option<RewriteRefusal> {
+    let .Some(vm) = cbr_open_vm(m) else { return .Some(.VerifierFailed) }
+    check_bir_rewrite_vm(m, mut vm, before, after, witnesses)
+}
+
+priv fn quick_opt_jump_to_match(m: compiler.BirModule, mut f: compiler.BirFunction) -> QuickOptResult {
+    if !qo_jtm_can_run(f) { return qo_no_change() }
+    let .Some(vm) = cbr_open_vm(m) else { return qo_no_change() }
+    quick_opt_jump_to_match_vm(m, mut vm, mut f)
+}
+
+priv fn run_quick_opt(m: compiler.BirModule, mut f: compiler.BirFunction) -> QuickOptResult {
+    if !(f.counted is .Some(_)) { return qo_no_change() }
+    let .Some(vm) = cbr_open_vm(m) else { return qo_no_change() }
+    run_quick_opt_in(m, mut vm, mut f, false)
+}
+
+priv fn qo_t_rc() -> compiler.RcFlags {
+    compiler.RcFlags { borrowed: false, needs_zero: false }
+}
+
+priv fn qo_t_io() -> compiler.InstOwnership {
+    compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] }
+}
+
+priv fn qo_t_inst(move op: compiler.BirOp) -> compiler.BirInst {
+    compiler.BirInst { ownership: .None, origin: .None, op, body_start: 0u64, body_len: 0u64 }
+}
+
+priv fn qo_t_block(id: u32, move insts: Vec<compiler.BirInst>, move term: compiler.BirTerminator) -> compiler.BirBlock {
+    compiler.BirBlock { id, label: "", insts, term, loop_origin: .None }
+}
+
+priv fn qo_t_slot(id: u32, move name: str, ty: u32, kind: compiler.BirSlotKind) -> compiler.BirSlot {
+    compiler.BirSlot { id, name, ty, kind }
+}
+
+priv fn qo_t_place(root: u32) -> compiler.BirPlace {
+    compiler.BirPlace { root, projections: [] }
+}
+
+priv fn qo_t_field(root: u32, idx: u64, ty: u32) -> compiler.BirPlace {
+    compiler.BirPlace { root, projections: [.Field { field_idx: idx, field_ty: ty }] }
+}
+
+priv fn refusal_label(refusal: Option<RewriteRefusal>) -> str {
+    match refusal {
+        .None => "None"
+        .Some(.VerifierFailed) => "VerifierFailed"
+        .Some(.SignatureMismatch) => "SignatureMismatch"
+        .Some(.ContractMismatch) => "ContractMismatch"
+        .Some(.BlockCountMismatch) => "BlockCountMismatch"
+        .Some(.TerminatorMismatch) => "TerminatorMismatch"
+        .Some(.InvalidWitness) => "InvalidWitness"
+        .Some(.SlotMismatch) => "SlotMismatch"
+        .Some(.OwnershipMismatch) => "OwnershipMismatch"
+        .Some(.SideEffectMismatch) => "SideEffectMismatch"
+    }
+}
+
+priv fn run_verified_quick_opt(
+    m: compiler.BirModule,
+    before: compiler.BirFunction,
+    want_witnesses: Option<u64>,
+) -> (compiler.BirFunction, QuickOptResult) needs { std.test.Asserts } {
+    let after = before.clone()
+    let res = run_quick_opt(m, mut after)
+    std.test.assert_msg(res.changed, "run_quick_opt: got changed=false, want true")
+    if want_witnesses is .Some(want) {
+        let got_len = res.witnesses.len()
+        std.test.assert_msg(got_len == want, "run_quick_opt witnesses: got ${got_len}, want ${want}")
+    }
+    let got = refusal_label(check_bir_rewrite(m, before, after, res.witnesses))
+    std.test.assert_msg(got == "None", "check_bir_rewrite: got ${got}, want None")
+    (after, res)
+}
+
+priv fn take_counted(mut f: compiler.BirFunction) -> compiler.FnOwnership needs { std.test.Asserts } {
+    std.test.assert_msg(f.counted is .Some, "take_counted: got counted=None, want Some")
+    cbr_jtm_t_take_own(mut f)
+}
+
+priv fn set_inst_changes(
+    mut f: compiler.BirFunction, bb: u64, ii: u64, move changes: Vec<compiler.SlotChange>,
+) needs { std.test.Asserts } {
+    let own = take_counted(mut f)
+    own.blocks[bb].insts[ii].changes = changes
+    f.counted = .Some(own)
+}
+
+priv fn set_block_entry(
+    mut f: compiler.BirFunction, bb: u64, slot: u64, state: compiler.SlotState,
+) needs { std.test.Asserts } {
+    let own = take_counted(mut f)
+    own.blocks[bb].entry[slot] = state
+    f.counted = .Some(own)
+}
+
+priv fn set_dead_uses(
+    mut f: compiler.BirFunction, bb: u64, ii: u64, move dead_uses: Vec<u32>,
+) needs { std.test.Asserts } {
+    let own = take_counted(mut f)
+    own.blocks[bb].insts[ii].dead_uses = dead_uses
+    f.counted = .Some(own)
+}
+
+priv fn append_counted_inst(
+    mut f: compiler.BirFunction, bb: u64, reg_ty: Option<u32>, move op: compiler.BirOp,
+) needs { std.test.Asserts } {
+    let own = take_counted(mut f)
+    if reg_ty is .Some(ty) {
+        f.reg_types.push(ty)
+        own.regs.push(qo_t_rc())
+    }
+    f.blocks[bb].insts.push(qo_t_inst(move op))
+    own.blocks[bb].insts.push(qo_t_io())
+    f.counted = .Some(own)
+}
+
+priv fn insert_counted_inst(
+    mut f: compiler.BirFunction,
+    bb: u64,
+    at: u64,
+    reg_ty: u32,
+    move op: compiler.BirOp,
+    move io: compiler.InstOwnership,
+) needs { std.test.Asserts } fails { std.NotFound } {
+    let own = take_counted(mut f)
+    f.reg_types.push(reg_ty)
+    own.regs.push(qo_t_rc())
+    f.blocks[bb].insts.insert(at, qo_t_inst(move op))?
+    own.blocks[bb].insts.insert(at, move io)?
+    f.counted = .Some(own)
+}
+
+priv fn make_variant(move name: str, tys: Vec<u32>) -> compiler.BirVariantDef {
+    let n = tys.len()
+    compiler.BirVariantDef {
+        name,
+        fields: [compiler.BirField { name: "${i}", ty: tys[i] } for i in 0u64..n],
+        field_ranges: Vec.filled(n, .None),
+    }
+}
+
+priv fn make_enum_def(def: u32, move variants: Vec<compiler.BirVariantDef>) -> compiler.BirEnumDef {
+    compiler.BirEnumDef { def, variants, group: [] }
+}
+
+priv fn make_unit_symbols(
+    name: str, prefix: str, dispose: str,
+) -> compiler.UnitFnSyms fails { compiler.BodyGap } {
+    compiler.UnitFnSyms {
+        fn_sym: compiler.unit_sym("@${name}")?,
+        unit_name: name.clone(),
+        closure_thunk_sym: compiler.unit_sym("@${prefix}thunk")?,
+        closure_dispose_sym: compiler.unit_sym("@${prefix}${dispose}")?,
+        cbenc_sym: compiler.unit_sym("@${prefix}cbenc")?,
+        blame_sym: compiler.unit_sym("@${prefix}blame")?,
+        fail_exit_sym: .None,
+    }
+}
+
+priv fn make_unit_input(
+    move target: str,
+    move function: compiler.BirFunction,
+    move self_sym: compiler.UnitFnSyms,
+    steps: compiler.StepCount,
+    move types: Vec<compiler.BirTypeNode>,
+    move structs: Vec<compiler.UnitStructDef>,
+    move enums: Vec<compiler.UnitEnumDef>,
+    move callees: Vec<compiler.UnitCallee>,
+) -> compiler.UnitInput {
+    compiler.UnitInput {
+        target,
+        function,
+        self_sym,
+        steps,
+        located: false,
+        unchecked_bounds: false,
+        recoverable_handles: false,
+        types,
+        structs,
+        enums,
+        callees,
+        consts: [],
+        runtime: [],
+        services: [],
+        rt_decls: [],
+        leaves: [],
+        never_static_params: 0u64,
+        apple_objc: false,
+    }
+}
+
+priv fn make_pair_unit_input(
+    move target: str,
+    move function: compiler.BirFunction,
+    move self_sym: compiler.UnitFnSyms,
+    steps: compiler.StepCount,
+    move callees: Vec<compiler.UnitCallee>,
+) -> compiler.UnitInput {
+    let types = qo_t_module().types
+    types.truncate(9u64)
+    let pair = compiler.UnitStructDef {
+        def: 1u32,
+        hash: compiler.LayoutHash { a: 1u64, b: 0u64, c: 0u64, d: 0u64 },
+        fields: [
+            compiler.BirField { name: "x", ty: 2u32 },
+            compiler.BirField { name: "y", ty: 2u32 },
+        ],
+        field_ranges: [.None, .None],
+    }
+    make_unit_input(target, function, self_sym, steps, types, [pair], [], callees)
+}
+
+priv fn verify_and_emit_unit(
+    ctx: DirectWorkerCtx,
+    u: DirectFnUnit,
+    uin: compiler.UnitInput,
+    before: compiler.BirFunction,
+    witnesses: Vec<RewriteWitness>,
+) needs { std.test.Asserts } fails { blood.prove.BirFault, EmitFault, DevGap } {
+    let vm = compiler.unit_input_own_module(uin, uin.function)
+    compiler.populate_unit_const_scalars(mut vm, uin.consts)
+    let got = refusal_label(check_bir_rewrite(vm, before, uin.function, witnesses))
+    std.test.assert_msg(got == "None", "check_bir_rewrite: got ${got}, want None")
+    blood.prove.check_direct_unit(uin)?
+    let (mut_uin, _) = dev_unit_input(ctx, u)?
+    let img = dev_unit_image(mut mut_uin)?
+    let text_len = img.text.len()
+    std.test.assert_msg(text_len > 0u64, "emitted text len: got ${text_len}, want > 0")
+}
+
+/// Shared module fixture for SROA tests:
+/// types:
+///   0: (), 1: bool, 2: i64, 3: u8, 4: f64, 5: f16, 6: str, 7: view i64
+///   8: struct Pair { x: i64, y: i64 }           (def 1)
+///   9: tuple (u8, f64, bool)
+///  10: struct UnionPair { x: i64, y: i64 }      (def 2, repr = Union)
+///  11: enum TagEnum { A, B }                    (def 3)
+///  12: struct Nine { f0..f8: i64 }              (def 4)
+///  13: struct HasF16 { a: i64, b: f16 }         (def 5)
+///  14: struct Nested { p: Pair, z: i64 }        (def 6)
+///  15: struct Owns { s: str, n: i64 }           (def 7)
+///  16: struct Packed { x: i64, y: i64 }         (def 8, repr = C { nopad: true })
+///  17: struct Aligned32 { x: i64, y: i64 }      (def 9, align = 32)
+///  18: struct Lin { x: i64 }                    (def 10, linear = true)
+///  19: struct IntMut { x: i64 }                 (def 11, interior_mut = true)
+/// refs:
+///   0: Callee (self fn def 0)
+///   1..=11: Layout (nominals above)
+priv fn qo_t_module() -> compiler.BirModule {
+    let m = compiler.empty_module()
+    m.entry = 0u32
+    m.refs.push(.Callee { sym: compiler.SymbolHash { a: 1u64, b: 0u64, c: 0u64, d: 0u64 } })
+    for d in 1u64..12u64 {
+        m.refs.push(.Layout { id: compiler.LayoutHash { a: d, b: 0u64, c: 0u64, d: 0u64 } })
+    }
+    m.types = [
+        .Unit,
+        .Bool,
+        .Scalar { scalar: .I64 },
+        .Scalar { scalar: .U8 },
+        .Scalar { scalar: .F64 },
+        .Scalar { scalar: .F16 },
+        .Str,
+        .View { elem: 2u32 },
+        .Struct { def: 1u32 },
+        .Tuple { items: [3u32, 4u32, 1u32] },
+        .Struct { def: 2u32 },
+        .Enum { def: 3u32 },
+        .Struct { def: 4u32 },
+        .Struct { def: 5u32 },
+        .Struct { def: 6u32 },
+        .Struct { def: 7u32 },
+        .Struct { def: 8u32 },
+        .Struct { def: 9u32 },
+        .Struct { def: 10u32 },
+        .Struct { def: 11u32 },
+    ]
+    let pair_fields: Vec<compiler.BirField> = [
+        compiler.BirField { name: "x", ty: 2u32 },
+        compiler.BirField { name: "y", ty: 2u32 },
+    ]
+    m.structs.push(compiler.BirStructDef { def: 1u32, fields: pair_fields.clone(), field_ranges: [.None, .None] })
+    m.structs.push(compiler.BirStructDef { def: 2u32, fields: pair_fields.clone(), field_ranges: [.None, .None], repr: .Union })
+    let nine_fields = [compiler.BirField { name: "f${i}", ty: 2u32 } for i in 0u64..9u64]
+    m.structs.push(compiler.BirStructDef { def: 4u32, fields: nine_fields, field_ranges: Vec.filled(9u64, .None) })
+    for (def, n0, t0, n1, t1) in [
+        (5u32, "a", 2u32, "b", 5u32),
+        (6u32, "p", 8u32, "z", 2u32),
+        (7u32, "s", 6u32, "n", 2u32),
+    ] {
+        let fields: Vec<compiler.BirField> = [
+            compiler.BirField { name: n0.clone(), ty: t0 },
+            compiler.BirField { name: n1.clone(), ty: t1 },
+        ]
+        m.structs.push(compiler.BirStructDef { def, fields, field_ranges: [.None, .None] })
+    }
+    m.structs.push(compiler.BirStructDef {
+        def: 8u32, fields: pair_fields.clone(), field_ranges: [.None, .None], repr: .C { nopad: true },
+    })
+    m.structs.push(compiler.BirStructDef {
+        def: 9u32, fields: pair_fields, field_ranges: [.None, .None], align: 32u32,
+    })
+    m.structs.push(compiler.BirStructDef {
+        def: 10u32, fields: [compiler.BirField { name: "x", ty: 2u32 }], field_ranges: [.None], linear: true,
+    })
+    m.structs.push(compiler.BirStructDef {
+        def: 11u32, fields: [compiler.BirField { name: "x", ty: 2u32 }], field_ranges: [.None], interior_mut: true,
+    })
+    m.struct_order = [1u32, 2u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32]
+    m.enums.push(make_enum_def(3u32, [make_variant("A", []), make_variant("B", [])]))
+    m.enum_order = [3u32]
+    m
+}
+
+priv fn qo_t_mentions_slot(f: compiler.BirFunction, target: u32) -> bool {
+    let loc = compiler.LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+    for blk in f.blocks {
+        for inst in blk.insts {
+            loc.slots.clear(); loc.writes.clear(); loc.defs.clear(); loc.reads.clear(); loc.places.clear()
+            compiler.BirIds.push_locals(inst.op, mut loc)
+            if inst.ownership is .Some(own_op) { compiler.BirIds.push_locals(own_op, mut loc) }
+            for s in loc.slots { if s == target { return true } }
+            for s in loc.writes { if s == target { return true } }
+        }
+        loc.slots.clear(); loc.writes.clear(); loc.defs.clear(); loc.reads.clear(); loc.places.clear()
+        compiler.BirIds.push_locals(blk.term, mut loc)
+        for s in loc.slots { if s == target { return true } }
+        for s in loc.writes { if s == target { return true } }
+    }
+    false
+}
+
+/// Valid `Pair { x, y }` function: r0=10, r1=20, r2=MakeStruct(Pair, r0, r1), store p=r2,
+/// r3=p.x, r4=r3+r0, store p.x=r4, r5=p.x, r6=p.y, r7=r5+r6, return r7.
+priv fn qo_t_pair_fn() -> compiler.BirFunction {
+    let insts: Vec<compiler.BirInst> = [
+        qo_t_inst(.Const { dst: 0u32, value: .Scalar { scalar: .I64, bits: 10u64 } }),
+        qo_t_inst(.Const { dst: 1u32, value: .Scalar { scalar: .I64, bits: 20u64 } }),
+        qo_t_inst(.MakeStruct { dst: 2u32, struct_hash: 1u32, fields: [0u32, 1u32] }),
+        qo_t_inst(.StorePlace { place: qo_t_place(0u32), src: 2u32 }),
+        qo_t_inst(.LoadPlace { dst: 3u32, place: qo_t_field(0u32, 0u64, 2u32) }),
+        qo_t_inst(.Binary { dst: 4u32, operand_ty: 2u32, op: .IntAddWrap, lhs: 3u32, rhs: 0u32 }),
+        qo_t_inst(.StorePlace { place: qo_t_field(0u32, 0u64, 2u32), src: 4u32 }),
+        qo_t_inst(.LoadPlace { dst: 5u32, place: qo_t_field(0u32, 0u64, 2u32) }),
+        qo_t_inst(.LoadPlace { dst: 6u32, place: qo_t_field(0u32, 1u64, 2u32) }),
+        qo_t_inst(.Binary { dst: 7u32, operand_ty: 2u32, op: .IntAddWrap, lhs: 5u32, rhs: 6u32 }),
+    ]
+    let ios: Vec<compiler.InstOwnership> = Vec.filled(insts.len(), qo_t_io())
+    ios[3].changes = [compiler.SlotChange { slot: 0u32, state: .Init }]
+    cbr_jtm_t_fn(
+        [qo_t_slot(0u32, "p", 8u32, .Local)],
+        [2u32, 2u32, 8u32, 2u32, 2u32, 2u32, 2u32, 2u32],
+        [qo_t_block(0u32, move insts, .Return { value: 7u32, origin: .None })],
+        [compiler.BlockOwnership { dead_on_entry: [], entry: [.Uninit], insts: ios }],
+    )
+}
+
+test "quick_opt sroa: splits scalar Pair struct and eliminates MakeStruct" {
+    let m = qo_t_module()
+    let before = qo_t_pair_fn()
+    let (f, res) = run_verified_quick_opt(m, before, .Some(1u64))
+    let .Sroa(w) = res.witnesses[0] else { assert false; return }
+    assert w.old_slot == 0u32
+    assert w.field_slots.len() == 2u64
+    assert w.field_slots[0] == 1u32 && w.field_slots[1] == 2u32
+    assert f.slots.len() == 3u64
+    assert !qo_t_mentions_slot(f, 0u32)
+    let has_make = for inst in f.blocks[0].insts {
+        if inst.op is .MakeStruct { break true }
+    } else { false }
+    assert !has_make
+}
+
+test "quick_opt sroa: splits heterogeneous scalar Tuple (u8, f64, bool)" {
+    let m = qo_t_module()
+    let insts: Vec<compiler.BirInst> = [
+        qo_t_inst(.Const { dst: 0u32, value: .Scalar { scalar: .U8, bits: 7u64 } }),
+        qo_t_inst(.Const { dst: 1u32, value: .Scalar { scalar: .F64, bits: 0x3ff0_0000_0000_0000u64 } }),
+        qo_t_inst(.Const { dst: 2u32, value: .Bool { value: true } }),
+        qo_t_inst(.MakeTuple { dst: 3u32, ty: 9u32, elems: [0u32, 1u32, 2u32] }),
+        qo_t_inst(.StorePlace { place: qo_t_place(0u32), src: 3u32 }),
+        qo_t_inst(.LoadPlace { dst: 4u32, place: qo_t_field(0u32, 0u64, 3u32) }),
+        qo_t_inst(.LoadPlace { dst: 5u32, place: qo_t_field(0u32, 1u64, 4u32) }),
+        qo_t_inst(.LoadPlace { dst: 6u32, place: qo_t_field(0u32, 2u64, 1u32) }),
+    ]
+    let ios = Vec.filled(insts.len(), qo_t_io())
+    ios[4].changes = [compiler.SlotChange { slot: 0u32, state: .Init }]
+    let before = il_t_fn(
+        0u32,
+        [],
+        4u32,
+        [qo_t_slot(0u32, "t", 9u32, .Temp)],
+        [3u32, 4u32, 1u32, 9u32, 3u32, 4u32, 1u32],
+        [qo_t_block(0u32, move insts, .Return { value: 5u32, origin: .None })],
+        [compiler.BlockOwnership { dead_on_entry: [], entry: [.Uninit], insts: ios }],
+    )
+    let (f, res) = run_verified_quick_opt(m, before, .Some(1u64))
+    let .Sroa(w) = res.witnesses[0] else { assert false; return }
+    assert w.field_slots.len() == 3u64
+    assert f.slots.len() == 4u64
+    assert f.slots[1].ty == 3u32 && f.slots[2].ty == 4u32 && f.slots[3].ty == 1u32
+    assert !qo_t_mentions_slot(f, 0u32)
+}
+
+test "quick_opt sroa: splits struct in a counted loop and updates block entry states" {
+    let m = qo_t_module()
+    let b0_insts: Vec<compiler.BirInst> = [
+        qo_t_inst(.Const { dst: 0u32, value: .Scalar { scalar: .I64, bits: 0u64 } }),
+        qo_t_inst(.Const { dst: 1u32, value: .Scalar { scalar: .I64, bits: 1u64 } }),
+        qo_t_inst(.MakeStruct { dst: 2u32, struct_hash: 1u32, fields: [0u32, 1u32] }),
+        qo_t_inst(.StorePlace { place: qo_t_place(0u32), src: 2u32 }),
+    ]
+    let b0_ios = Vec.filled(4u64, qo_t_io())
+    b0_ios[3].changes = [compiler.SlotChange { slot: 0u32, state: .Init }]
+    let b1_insts: Vec<compiler.BirInst> = [
+        qo_t_inst(.LoadPlace { dst: 3u32, place: qo_t_field(0u32, 0u64, 2u32) }),
+        qo_t_inst(.LoadPlace { dst: 4u32, place: qo_t_field(0u32, 1u64, 2u32) }),
+        qo_t_inst(.Const { dst: 7u32, value: .Scalar { scalar: .I64, bits: 10u64 } }),
+        qo_t_inst(.Binary { dst: 5u32, operand_ty: 2u32, op: .Lt, lhs: 3u32, rhs: 7u32 }),
+    ]
+    let b2_insts: Vec<compiler.BirInst> = [
+        qo_t_inst(.Binary { dst: 6u32, operand_ty: 2u32, op: .IntAddWrap, lhs: 3u32, rhs: 4u32 }),
+        qo_t_inst(.StorePlace { place: qo_t_field(0u32, 0u64, 2u32), src: 6u32 }),
+    ]
+    let before = cbr_jtm_t_fn(
+        [qo_t_slot(0u32, "p", 8u32, .Local)],
+        [2u32, 2u32, 8u32, 2u32, 2u32, 1u32, 2u32, 2u32],
+        [
+            qo_t_block(0u32, move b0_insts, .Jump { target: 1u32 }),
+            qo_t_block(1u32, move b1_insts, .Branch { cond: 5u32, then_bb: 2u32, else_bb: 3u32, weights: .None }),
+            qo_t_block(2u32, move b2_insts, .Jump { target: 1u32 }),
+            qo_t_block(3u32, [], .Return { value: 3u32, origin: .None }),
+        ],
+        [
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Uninit], insts: b0_ios },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Init], insts: Vec.filled(4u64, qo_t_io()) },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Init], insts: Vec.filled(2u64, qo_t_io()) },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Init], insts: [] },
+        ],
+    )
+    let (f, _) = run_verified_quick_opt(m, before, .None)
+    assert !qo_t_mentions_slot(f, 0u32)
+    let .Some(own) = f.counted else { assert false; return }
+    assert own.slots.len() == 3u64
+    assert own.blocks[1].entry[0] is .Uninit
+    assert own.blocks[1].entry[1] is .Init && own.blocks[1].entry[2] is .Init
+}
+
+test "quick_opt sroa: rejects disqualified aggregate shapes and slot kinds" {
+    let m = qo_t_module()
+    // Union, Enum, 9-field struct, F16 field, nested struct, owning struct, packed, align 32, linear, interior_mut.
+    for bad_ty in [10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32, 18u32, 19u32] {
+        let f = cbr_jtm_t_fn(
+            [qo_t_slot(0u32, "x", bad_ty, .Local)],
+            [2u32],
+            [qo_t_block(0u32, [qo_t_inst(.Const { dst: 0u32, value: .Scalar { scalar: .I64, bits: 1u64 } })], .Return { value: 0u32, origin: .None })],
+            [compiler.BlockOwnership { dead_on_entry: [], entry: [.Uninit], insts: [qo_t_io()] }],
+        )
+        assert !run_quick_opt(m, mut f).changed
+        assert f.slots.len() == 1u64
+    }
+
+    // ParamValue, ParamInout, ParamBorrow.
+    for kind in [compiler.BirSlotKind.ParamValue, compiler.BirSlotKind.ParamInout, compiler.BirSlotKind.ParamBorrow] {
+        let f = qo_t_pair_fn()
+        f.slots[0].kind = kind
+        assert !run_quick_opt(m, mut f).changed
+        assert f.slots.len() == 1u64
+    }
+
+    // guarded == true.
+    let fg = qo_t_pair_fn()
+    fg.slots[0].guarded = true
+    assert !run_quick_opt(m, mut fg).changed
+    assert fg.slots.len() == 1u64
+
+    // counted borrowed == true or needs_zero == true.
+    let fb = qo_t_pair_fn()
+    let ob = take_counted(mut fb)
+    ob.slots[0].borrowed = true
+    fb.counted = .Some(ob)
+    assert !run_quick_opt(m, mut fb).changed
+
+    let fz = qo_t_pair_fn()
+    let oz = take_counted(mut fz)
+    oz.slots[0].needs_zero = true
+    fz.counted = .Some(oz)
+    assert !run_quick_opt(m, mut fz).changed
+}
+
+test "quick_opt sroa: rejects whole-slot load, LendPlace, Call ByPlace, multi-use MakeStruct, and ownership row" {
+    let m = qo_t_module()
+
+    for (reg_ty, op) in [
+        // Whole-slot LoadPlace.
+        (8u32, compiler.BirOp.LoadPlace { dst: 8u32, place: qo_t_place(0u32) }),
+        // LendPlace.
+        (7u32, compiler.BirOp.LendPlace { dst: 8u32, place: qo_t_field(0u32, 0u64, 2u32) }),
+        // Call ByPlace.
+        (0u32, compiler.BirOp.Call {
+            dst: 8u32, callee: 0u32, args: [.ByPlace { place: qo_t_place(0u32), convention: .Read }],
+        }),
+        // Multi-use MakeStruct (r2 used twice: stored to slot 0 and copied to r8).
+        (8u32, compiler.BirOp.Copy { dst: 8u32, src: 2u32 }),
+    ] {
+        let f = qo_t_pair_fn()
+        append_counted_inst(mut f, 0u64, .Some(reg_ty), op.clone())
+        assert !run_quick_opt(m, mut f).changed
+    }
+
+    // Non-Copy or mismatched Copy ownership rows on a field load of slot 0 are rejected.
+    for bad_own in [
+        compiler.OwnershipOp.Read { dst: 3u32, access: .Root { at: qo_t_field(0u32, 0u64, 2u32) }, loan: 0u32 },
+        compiler.OwnershipOp.Take { dst: 3u32, access: .Root { at: qo_t_field(0u32, 0u64, 2u32) } },
+        compiler.OwnershipOp.Copy { dst: 99u32, access: .Root { at: qo_t_field(0u32, 0u64, 2u32) } },
+        compiler.OwnershipOp.Copy { dst: 3u32, access: .Through { at: qo_t_field(0u32, 0u64, 2u32), loan: 0u32, path: [] } },
+        compiler.OwnershipOp.Copy { dst: 3u32, access: .Root { at: qo_t_field(0u32, 1u64, 2u32) } },
+    ] {
+        let fo = qo_t_pair_fn()
+        fo.blocks[0].insts[4].ownership = .Some(bad_own.clone())
+        assert !run_quick_opt(m, mut fo).changed
+    }
+
+    // single_use_dead naming a MakeStruct field reg between MakeStruct and StorePlace disqualifies.
+    let fsu = qo_t_pair_fn()
+    // Insert a harmless Const between MakeStruct (2) and StorePlace (3) with single_use_dead: [0].
+    let mid_io = qo_t_io()
+    mid_io.single_use_dead = [0u32]
+    let mid_op = compiler.BirOp.Const { dst: 8u32, value: .Scalar { scalar: .I64, bits: 0u64 } }
+    insert_counted_inst(mut fsu, 0u64, 3u64, 2u32, mid_op, mid_io)?
+    assert !run_quick_opt(m, mut fsu).changed
+
+    // Uncounted function (`counted: .None`) is left unchanged.
+    let fu = qo_t_pair_fn()
+    fu.counted = .None
+    assert !run_quick_opt(m, mut fu).changed
+}
+
+test "check_bir_rewrite: adversarial mutations return expected refusals" {
+    let m = qo_t_module()
+    let before = qo_t_pair_fn()
+    let after = before.clone()
+    let res = run_quick_opt(m, mut after)
+    assert res.changed
+    let w = res.witnesses
+
+    // Mutated budget, signal_safe, overflow -> ContractMismatch.
+    let b_bud = after.clone()
+    b_bud.budget = .Some(compiler.BirBudget { max_buffer_copies: .Some(1u64), max_heap_allocs: .None, max_steps: .None })
+    assert check_bir_rewrite(m, before, b_bud, w) == .Some(.ContractMismatch)
+
+    let b_sig = after.clone()
+    b_sig.signal_safe = true
+    assert check_bir_rewrite(m, before, b_sig, w) == .Some(.ContractMismatch)
+
+    let b_ov = after.clone()
+    b_ov.overflow = .Some(.Wrap)
+    assert check_bir_rewrite(m, before, b_ov, w) == .Some(.ContractMismatch)
+
+    // Mutated return_type -> SignatureMismatch.
+    let b_ret = after.clone()
+    b_ret.return_type = 0u32
+    assert check_bir_rewrite(m, before, b_ret, w) == .Some(.SignatureMismatch)
+
+    // Mutated terminator -> TerminatorMismatch.
+    let b_term = after.clone()
+    b_term.blocks[0].term = .Trap { kind: .AssertionFailed, origin: .None }
+    assert check_bir_rewrite(m, before, b_term, w) == .Some(.TerminatorMismatch)
+
+    // Duplicate old_slot -> InvalidWitness.
+    let dup_w: Vec<RewriteWitness> = [
+        .Sroa(SroaWitness { old_slot: 0u32, field_slots: [1u32, 2u32] }),
+        .Sroa(SroaWitness { old_slot: 0u32, field_slots: [1u32, 2u32] }),
+    ]
+    assert check_bir_rewrite(m, before, after, dup_w) == .Some(.InvalidWitness)
+
+    // Overlapping field_slots -> InvalidWitness.
+    let ov_w: Vec<RewriteWitness> = [.Sroa(SroaWitness { old_slot: 0u32, field_slots: [1u32, 1u32] })]
+    assert check_bir_rewrite(m, before, after, ov_w) == .Some(.InvalidWitness)
+
+    // Out-of-bounds field_slot -> InvalidWitness.
+    let oob_w: Vec<RewriteWitness> = [.Sroa(SroaWitness { old_slot: 0u32, field_slots: [1u32, 99u32] })]
+    assert check_bir_rewrite(m, before, after, oob_w) == .Some(.InvalidWitness)
+
+    // Missing unchanged instruction -> SideEffectMismatch.
+    let b_miss = after.clone()
+    let last_i = b_miss.blocks[0].insts.len() - 1u64
+    b_miss.blocks[0].insts.truncate(last_i)
+    let o_miss = take_counted(mut b_miss)
+    o_miss.blocks[0].insts.truncate(last_i)
+    b_miss.counted = .Some(o_miss)
+    assert check_bir_rewrite(m, before, b_miss, w) == .Some(.SideEffectMismatch)
+
+    // Reordered unchanged instructions -> SideEffectMismatch.
+    let b_reord = after.clone()
+    let tmp = b_reord.blocks[0].insts[0].clone()
+    b_reord.blocks[0].insts[0] = b_reord.blocks[0].insts[1].clone()
+    b_reord.blocks[0].insts[1] = tmp
+    assert check_bir_rewrite(m, before, b_reord, w) == .Some(.SideEffectMismatch)
+
+    // Leftover reference to old_slot in after -> SlotMismatch.
+    let b_left = after.clone()
+    b_left.blocks[0].insts[4] = qo_t_inst(.LoadPlace { dst: 3u32, place: qo_t_field(0u32, 0u64, 2u32) })
+    assert check_bir_rewrite(m, before, b_left, w) == .Some(.SlotMismatch)
+
+    // Wrong field_slot type -> SlotMismatch.
+    let b_fty = after.clone()
+    b_fty.slots[1].ty = 1u32
+    assert check_bir_rewrite(m, before, b_fty, w) == .Some(.SlotMismatch)
+
+    // Forged witness on Union old_slot -> InvalidWitness.
+    let bef_u = before.clone()
+    bef_u.slots[0].ty = 10u32
+    let aft_u = after.clone()
+    aft_u.slots[0].ty = 10u32
+    assert check_bir_rewrite(m, bef_u, aft_u, w) == .Some(.InvalidWitness)
+
+    // Forged witness on guarded old_slot -> InvalidWitness.
+    let bef_g = before.clone()
+    bef_g.slots[0].guarded = true
+    let aft_g = after.clone()
+    aft_g.slots[0].guarded = true
+    assert check_bir_rewrite(m, bef_g, aft_g, w) == .Some(.InvalidWitness)
+
+    // Uncounted pair fails full layered verifier -> VerifierFailed.
+    let bef_nc = before.clone()
+    bef_nc.counted = .None
+    let aft_nc = after.clone()
+    aft_nc.counted = .None
+    assert check_bir_rewrite(m, bef_nc, aft_nc, w) == .Some(.VerifierFailed)
+}
+
+test "dev_lower_program: runs SROA and emits cleanly for scalar struct function" {
+    let f = qo_t_pair_fn()
+    let self_syms = make_unit_symbols("qo_pair_fn", "qo_pair_", "dispose")?
+    let uin = make_pair_unit_input("x86_64-unknown-linux-gnu", f, self_syms, .Off, [])
+    let img = dev_unit_image(mut uin)?
+    assert img.text.len() > 0u64
+    assert uin.function.slots.len() == 3u64
+    assert !qo_t_mentions_slot(uin.function, 0u32)
+}
+test "quick_opt sroa: rolls back unchanged when verifier refuses rewritten body" {
+    let m = qo_t_module()
+    // Valid Pair, plus an unproved `IntAddNoWrap` of `i64.MAX + 1` so `check_unit_with_memo` fails.
+    let before = qo_t_pair_fn()
+    before.blocks[0].insts[0] = qo_t_inst(.Const { dst: 0u32, value: .Scalar { scalar: .I64, bits: std.i64.MAX.to_u64() } })
+    before.blocks[0].insts[5] = qo_t_inst(.Binary { dst: 4u32, operand_ty: 2u32, op: .IntAddNoWrap, lhs: 3u32, rhs: 0u32 })
+    let f = before.clone()
+    let res = run_quick_opt(m, mut f)
+    assert !res.changed
+    assert res.witnesses.len() == 0u64
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    bind.Pack.pack(before, mut a.items)
+    bind.Pack.pack(f, mut b.items)
+    assert a.len() == b.len()
+    for i in 0..a.len() { assert a[i] == b[i] }
+}
+
+test "quick_opt sroa: diamond CFG computes Maybe entry, ignores unused slot, preserves disqualified sibling" {
+    let m = qo_t_module()
+    // slot 0: Pair (eligible, non-adjacent MakeStruct, initialized only on then-branch, read in then-branch,
+    //         merged as Maybe in bb3 where neither field is read)
+    // slot 1: Pair (completely unused -> must not be split)
+    // slot 2: Pair (disqualified by whole-slot LoadPlace -> must not be split, MakeStruct preserved)
+    let b0_insts: Vec<compiler.BirInst> = [
+        qo_t_inst(.Const { dst: 0u32, value: .Bool { value: true } }),
+        qo_t_inst(.Const { dst: 1u32, value: .Scalar { scalar: .I64, bits: 3u64 } }),
+        qo_t_inst(.Const { dst: 2u32, value: .Scalar { scalar: .I64, bits: 4u64 } }),
+        qo_t_inst(.MakeStruct { dst: 3u32, struct_hash: 1u32, fields: [1u32, 2u32] }),
+        qo_t_inst(.StorePlace { place: qo_t_place(2u32), src: 3u32 }),
+        qo_t_inst(.LoadPlace { dst: 4u32, place: qo_t_place(2u32) }),
+    ]
+    let b0_ios = Vec.filled(6u64, qo_t_io())
+    b0_ios[4].changes = [compiler.SlotChange { slot: 2u32, state: .Init }]
+
+    let b1_insts: Vec<compiler.BirInst> = [
+        qo_t_inst(.MakeStruct { dst: 5u32, struct_hash: 1u32, fields: [1u32, 2u32] }),
+        qo_t_inst(.Binary { dst: 6u32, operand_ty: 2u32, op: .IntAddWrap, lhs: 1u32, rhs: 2u32 }),
+        qo_t_inst(.StorePlace { place: qo_t_place(0u32), src: 5u32 }),
+        qo_t_inst(.LoadPlace { dst: 7u32, place: qo_t_field(0u32, 0u64, 2u32) }),
+    ]
+    let b1_ios = Vec.filled(4u64, qo_t_io())
+    b1_ios[2].changes = [compiler.SlotChange { slot: 0u32, state: .Init }]
+
+    let before = cbr_jtm_t_fn(
+        [
+            qo_t_slot(0u32, "ok", 8u32, .Local),
+            qo_t_slot(1u32, "dead", 8u32, .Local),
+            qo_t_slot(2u32, "esc", 8u32, .Local),
+        ],
+        [1u32, 2u32, 2u32, 8u32, 8u32, 8u32, 2u32, 2u32],
+        [
+            qo_t_block(0u32, move b0_insts, .Branch { cond: 0u32, then_bb: 1u32, else_bb: 2u32, weights: .None }),
+            qo_t_block(1u32, move b1_insts, .Jump { target: 3u32 }),
+            qo_t_block(2u32, [], .Jump { target: 3u32 }),
+            qo_t_block(3u32, [], .Return { value: 1u32, origin: .None }),
+        ],
+        [
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Uninit, .Uninit, .Uninit], insts: b0_ios },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Uninit, .Uninit, .Init], insts: b1_ios },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Uninit, .Uninit, .Init], insts: [] },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Maybe, .Uninit, .Init], insts: [] },
+        ],
+    )
+    let (f, res) = run_verified_quick_opt(m, before, .Some(1u64))
+    let .Sroa(w) = res.witnesses[0] else { assert false; return }
+    assert w.old_slot == 0u32
+    assert f.slots.len() == 5u64
+    assert !qo_t_mentions_slot(f, 0u32)
+    assert qo_t_mentions_slot(f, 2u32)
+    let .Some(own) = f.counted else { assert false; return }
+    assert own.blocks[3].entry[0] is .Uninit
+    assert own.blocks[3].entry[2] is .Init
+    assert own.blocks[3].entry[3] is .Maybe && own.blocks[3].entry[4] is .Maybe
+}
+
+test "check_bir_rewrite: rejects block count, ownership entry, and swapped store slot mismatches" {
+    let m = qo_t_module()
+    let before = qo_t_pair_fn()
+    let after = before.clone()
+    let res = run_quick_opt(m, mut after)
+    assert res.changed
+    let w = res.witnesses
+
+    // Block count mismatch -> BlockCountMismatch.
+    let b_blk = after.clone()
+    b_blk.blocks.push(qo_t_block(1u32, [], .Trap { kind: .AssertionFailed, origin: .None }))
+    assert check_bir_rewrite(m, before, b_blk, w) == .Some(.BlockCountMismatch)
+
+    // Wrong field_slot ordering inside expanded whole-slot store -> SlotMismatch.
+    let b_swap = after.clone()
+    b_swap.blocks[0].insts[2] = qo_t_inst(.StorePlace { place: qo_t_place(2u32), src: 0u32 })
+    b_swap.blocks[0].insts[3] = qo_t_inst(.StorePlace { place: qo_t_place(1u32), src: 1u32 })
+    assert check_bir_rewrite(m, before, b_swap, w) == .Some(.SlotMismatch)
+
+    // Missing SlotChange on first init of new field slot -> VerifierFailed.
+    let b_chg = after.clone()
+    set_inst_changes(mut b_chg, 0u64, 2u64, [])
+    assert check_bir_rewrite(m, before, b_chg, w) == .Some(.VerifierFailed)
+}
+
+test "dev_lower_program: skips SROA when StepCount.Own, handles callee ref on x64 and arm64" {
+    let self_syms = make_unit_symbols("qo_pair_cself", "qo_pair_c", "disp")?
+    let callee_syms = make_unit_symbols("qo_pair_helper", "qo_pair_h", "disp")?
+    let f = qo_t_pair_fn()
+    append_counted_inst(mut f, 0u64, .Some(2u32), .Call {
+        dst: 8u32, callee: 2u32, args: [.ByValue { reg: 7u32, convention: .Read }],
+    })
+    f.blocks[0].term = .Return { value: 8u32, origin: .None }
+    let callee = compiler.UnitCallee {
+        def: 2u32,
+        syms: callee_syms,
+        params: [compiler.BirFnParam { ty: 2u32, convention: .Read }],
+        return_type: 2u32,
+        fails: .None,
+        caller_site: false,
+    }
+    for triple in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+        let uin = make_pair_unit_input(
+            triple.clone(), f.clone(), self_syms.clone(), .Off, [callee.clone()],
+        )
+        let img = dev_unit_image(mut uin)?
+        assert img.text.len() > 0u64
+        assert uin.function.slots.len() == 3u64
+        assert !qo_t_mentions_slot(uin.function, 0u32)
+    }
+
+    // With StepCount.Own, dev_lower_program must skip SROA.
+    let uin_steps = make_pair_unit_input(
+        "x86_64-unknown-linux-gnu", qo_t_pair_fn(), self_syms, .Own { limit: 100u64 }, [],
+    )
+    let img_steps = dev_unit_image(mut uin_steps)?
+    assert img_steps.text.len() > 0u64
+    assert uin_steps.function.slots.len() == 1u64
+}
+test "quick_opt sroa: rewrites OwnershipOp.Copy on field LoadPlace and rejects mismatched Copy rows" {
+    let m = qo_t_module()
+    let before = qo_t_pair_fn()
+    // Attach solved-BIR OwnershipOp.Copy { dst, access: .Root { at: place } } to all 3 field loads.
+    before.blocks[0].insts[4].ownership = .Some(.Copy { dst: 3u32, access: .Root { at: qo_t_field(0u32, 0u64, 2u32) } })
+    before.blocks[0].insts[7].ownership = .Some(.Copy { dst: 5u32, access: .Root { at: qo_t_field(0u32, 0u64, 2u32) } })
+    before.blocks[0].insts[8].ownership = .Some(.Copy { dst: 6u32, access: .Root { at: qo_t_field(0u32, 1u64, 2u32) } })
+    let (after, res) = run_verified_quick_opt(m, before, .None)
+    assert !qo_t_mentions_slot(after, 0u32)
+    assert after.blocks[0].insts[4].ownership is .Some(.Copy { dst: 3u32, access: .Root { at } }) && at.root == 1u32 && at.projections.len() == 0u64
+    assert after.blocks[0].insts[7].ownership is .Some(.Copy { dst: 5u32, access: .Root { at } }) && at.root == 1u32 && at.projections.len() == 0u64
+    assert after.blocks[0].insts[8].ownership is .Some(.Copy { dst: 6u32, access: .Root { at } }) && at.root == 2u32 && at.projections.len() == 0u64
+
+    let w = res.witnesses
+    let bad_after_owns: Vec<Option<compiler.OwnershipOp>> = [
+        // Validator rejects dropping Copy ownership to None in `after`.
+        .None,
+        // Validator rejects mismatched dst in `after` Copy ownership.
+        .Some(.Copy { dst: 5u32, access: .Root { at: qo_t_place(1u32) } }),
+        // Validator rejects mismatched access.root (pointing at sibling field slot or old slot).
+        .Some(.Copy { dst: 3u32, access: .Root { at: qo_t_place(2u32) } }),
+        .Some(.Copy { dst: 3u32, access: .Root { at: qo_t_place(0u32) } }),
+        // Validator rejects BirMem.Through in `after` Copy ownership.
+        .Some(.Copy { dst: 3u32, access: .Through { at: qo_t_place(1u32), loan: 0u32, path: [] } }),
+    ]
+    for bad_own in bad_after_owns {
+        let a_bad = after.clone()
+        a_bad.blocks[0].insts[4].ownership = bad_own.clone()
+        assert check_bir_rewrite(m, before, a_bad, w) == .Some(.SlotMismatch)
+    }
+
+    // Validator rejects mismatched dst or access.root in `before` Copy ownership.
+    let b_dst = before.clone()
+    b_dst.blocks[0].insts[4].ownership = .Some(.Copy { dst: 5u32, access: .Root { at: qo_t_field(0u32, 0u64, 2u32) } })
+    assert check_bir_rewrite(m, b_dst, after, w) == .Some(.SlotMismatch)
+
+    let b_root = before.clone()
+    b_root.blocks[0].insts[4].ownership = .Some(.Copy { dst: 3u32, access: .Root { at: qo_t_field(9u32, 0u64, 2u32) } })
+    assert check_bir_rewrite(m, b_root, after, w) == .Some(.SlotMismatch)
+
+    // Validator rejects forging Copy ownership when `before` had None.
+    let b_none = qo_t_pair_fn()
+    let a_forge = b_none.clone()
+    let r_none = run_quick_opt(m, mut a_forge)
+    assert r_none.changed
+    a_forge.blocks[0].insts[4].ownership = .Some(.Copy { dst: 3u32, access: .Root { at: qo_t_place(1u32) } })
+    assert check_bir_rewrite(m, b_none, a_forge, r_none.witnesses) == .Some(.SlotMismatch)
+}
+
+test "check_bir_rewrite: validates unreachable non-trap block entries and changes" {
+    let m = qo_t_module()
+    let before = qo_t_pair_fn()
+    // Append an unreachable non-trap block bb1 with two field stores to p.x.
+    before.blocks.push(qo_t_block(1u32, [
+        qo_t_inst(.Const { dst: 8u32, value: .Scalar { scalar: .I64, bits: 1u64 } }),
+        qo_t_inst(.StorePlace { place: qo_t_field(0u32, 0u64, 2u32), src: 8u32 }),
+        qo_t_inst(.StorePlace { place: qo_t_field(0u32, 0u64, 2u32), src: 8u32 }),
+    ], .Trap { kind: .AssertionFailed, origin: .None }))
+    before.reg_types.push(2u32)
+    let o = take_counted(mut before)
+    o.regs.push(qo_t_rc())
+    o.blocks.push(compiler.BlockOwnership {
+        dead_on_entry: [], entry: [.Uninit], insts: Vec.filled(3u64, qo_t_io()),
+    })
+    before.counted = .Some(o)
+    let (after, res) = run_verified_quick_opt(m, before, .None)
+
+    // Bogus non-Uninit entry on unreachable non-trap block -> OwnershipMismatch.
+    let bad_ent = after.clone()
+    set_block_entry(mut bad_ent, 1u64, 1u64, .Init)
+    assert check_bir_rewrite(m, before, bad_ent, res.witnesses) == .Some(.OwnershipMismatch)
+
+    // Missing SlotChange on first store in unreachable non-trap block -> OwnershipMismatch.
+    let bad_chg1 = after.clone()
+    set_inst_changes(mut bad_chg1, 1u64, 1u64, [])
+    assert check_bir_rewrite(m, before, bad_chg1, res.witnesses) == .Some(.OwnershipMismatch)
+
+    // Redundant SlotChange on second store in unreachable non-trap block -> OwnershipMismatch.
+    let bad_chg2 = after.clone()
+    set_inst_changes(mut bad_chg2, 1u64, 2u64, [compiler.SlotChange { slot: 1u32, state: .Init }])
+    assert check_bir_rewrite(m, before, bad_chg2, res.witnesses) == .Some(.OwnershipMismatch)
+}
+
+test "quick_opt sroa: fires on real source-to-solved-BIR Pair, tuple, and loop functions" {
+    provide { std.os.Libc } {
+        let src = """
+namespace sroa_real;
+struct Pair { x: i64, y: i64 }
+fn f_pair(a: i64, b: i64) -> i64 {
+    let p = Pair { x: a, y: b }
+    p.x = p.x + 1
+    p.x + p.y
+}
+fn f_tup(a: i64, b: i64) -> i64 {
+    let t = (a, b)
+    t.0 = t.0 + 2
+    t.0 + t.1
+}
+fn f_loop(n: i64) -> i64 {
+    let p = Pair { x: 0, y: 1 }
+    let i: i64 = 0
+    while i < n {
+        p.x = p.x + p.y
+        i = i + 1
+    }
+    p.x
+}
+fn main() -> u8 {
+    let r = f_pair(1, 2) + f_tup(3, 4) + f_loop(5)
+    if r == 18 { 0u8 } else { 1u8 }
+}
+"""
+        let target = "x86_64-unknown-linux-gnu"
+        let (closed, _) = ed_k2_close_files([("src/main.blood", src)], "sroa_real.main", target)?
+        closed.rt_mode = .Resident
+        let labels = dev_closure_labels(closed)?
+        let cc = CcIdentity { version: "0", target: target.clone(), flags: [] }
+        let emitter = compiler.unit_emitter_id(blood.Hash.def(ed_hash(9902)), "")?
+        let (_, inp, _, _) = emit_build_direct_input(closed, blood.drive_core.EmitPurpose.Dev, "/usr/bin/clang", cc, "/tmp/qo-real-unused", emitter, 1, .None)?
+        let ctx = emit_direct_worker_ctx_from_table(move inp.table.clone())?
+        let seen_pair = false
+        let seen_tup = false
+        let seen_loop = false
+        for u in inp.fn_units.values_view() {
+            let owner = labels.owner.get(u.id) ?? ""
+            let is_pair = owner == "app:sroa_real.f_pair"
+            let is_tup = owner == "app:sroa_real.f_tup"
+            let is_loop = owner == "app:sroa_real.f_loop"
+            if !is_pair && !is_tup && !is_loop { continue }
+            let (uin, _) = dev_unit_input(ctx, u)?
+            let before = uin.function.clone()
+            let opt = run_quick_opt_unit(mut uin)
+            assert opt.changed
+            assert opt.witnesses.len() == 1u64
+            let .Sroa(w) = opt.witnesses[0] else { assert false; return }
+            assert w.field_slots.len() == 2u64
+            assert !qo_t_mentions_slot(uin.function, w.old_slot)
+            let saw_copy_load = false
+            for blk in uin.function.blocks {
+                for inst in blk.insts {
+                    assert !(inst.op is .MakeStruct || inst.op is .MakeTuple)
+                    if inst.op is .LoadPlace { dst, place } && (place.root == w.field_slots[0] || place.root == w.field_slots[1]) {
+                        assert inst.ownership is .Some(.Copy { dst: cdst, access: .Root { at } }) && cdst == dst && at.root == place.root && at.projections.len() == 0u64
+                        saw_copy_load = true
+                    }
+                }
+            }
+            assert saw_copy_load
+            verify_and_emit_unit(ctx, u, uin, before, opt.witnesses)?
+            if is_pair { seen_pair = true }
+            if is_tup { seen_tup = true }
+            if is_loop { seen_loop = true }
+        }
+        assert seen_pair && seen_tup && seen_loop
+    }
+}
+
+// ============================================================================
+// Jump-to-match tests
+// ============================================================================
+
+priv fn make_u8_switch(
+    discr: u32, pairs: Vec<(u64, u32)>, default_bb: u32,
+) -> compiler.BirTerminator {
+    .Switch {
+        discr,
+        discr_ty: .U8,
+        cases: [compiler.BirSwitchCase { case: c, block: b } for (c, b) in pairs],
+        default_bb,
+    }
+}
+
+priv fn make_register_switch_fn(
+    enum_ty: u32, enum_hash: u32, variant_idx: u32, case_val: u64, ret_a: u64, ret_b: u64,
+) -> compiler.BirFunction {
+    let make_op = qo_t_inst(.MakeEnum { dst: 0u32, enum_hash, variant_idx, fields: [] })
+    let tag_op = qo_t_inst(.ExtractEnumTag { dst: 1u32, enum_hash, src: 0u32 })
+    let one_own = compiler.BlockOwnership { dead_on_entry: [], entry: [], insts: [qo_t_io()] }
+    cbr_jtm_t_fn(
+        [],
+        [enum_ty, 3u32, 2u32, 2u32],
+        [
+            qo_t_block(0u32, [make_op], .Jump { target: 1u32 }),
+            qo_t_block(1u32, [tag_op], make_u8_switch(1u32, [(case_val, 2u32)], 3u32)),
+            qo_t_block(2u32, [cbr_sroa_t_const(2u32, ret_a)], .Return { value: 2u32, origin: .None }),
+            qo_t_block(3u32, [cbr_sroa_t_const(3u32, ret_b)], .Return { value: 3u32, origin: .None }),
+        ],
+        Vec.filled(4u64, one_own),
+    )
+}
+
+priv fn jump_to_match_witness(
+    pred_bb: u32, join_bb: u32, target_bb: u32, variant_idx: u32,
+) -> RewriteWitness {
+    .JumpToMatch(JumpToMatchWitness { pred_bb, join_bb, target_bb, variant_idx })
+}
+
+priv fn assert_forged_jump_to_match(
+    m: compiler.BirModule,
+    before: compiler.BirFunction,
+    pred_bb: u32,
+    join_bb: u32,
+    target_bb: u32,
+    variant_idx: u32,
+) needs { std.test.Asserts } {
+    let after = before.clone()
+    after.blocks[pred_bb.to_u64()].term = .Jump { target: target_bb }
+    let witness: Vec<RewriteWitness> = [jump_to_match_witness(pred_bb, join_bb, target_bb, variant_idx)]
+    let got = refusal_label(check_bir_rewrite(m, before, after, witness))
+    std.test.assert_msg(got == "InvalidWitness", "forged witness: got ${got}, want InvalidWitness")
+}
+
+/// Shared module fixture for jump-to-match tests:
+/// types:
+///   0: (), 1: bool, 2: i64, 3: u8, 4: str, 5: view i64
+///   6: enum OptI64 { Some(i64), None }          (def 1)
+///   7: enum Tri { A, B, C }                     (def 2)
+///   8: enum OptStr { Some(str), None }          (def 3, owns_buf)
+///   9: enum LinE { X, Y }                       (def 4, linear)
+///  10: enum ViewE { V(view i64), N }            (def 5, borrow_types)
+///  11: enum PairE { Pair(i64, i64), Empty }     (def 6)
+/// refs:
+///   0: Callee (self fn def 0), 1..=6: Layout (enums above), 7: Callee (helper fn def 7)
+priv fn qo_jtm_t_module() -> compiler.BirModule {
+    let m = compiler.empty_module()
+    m.entry = 0u32
+    m.refs.push(.Callee { sym: compiler.SymbolHash { a: 1u64, b: 0u64, c: 0u64, d: 0u64 } })
+    for d in 1u64..7u64 {
+        m.refs.push(.Layout { id: compiler.LayoutHash { a: d, b: 0u64, c: 0u64, d: 0u64 } })
+    }
+    m.refs.push(.Callee { sym: compiler.SymbolHash { a: 7u64, b: 0u64, c: 0u64, d: 0u64 } })
+    m.types = [
+        .Unit,
+        .Bool,
+        .Scalar { scalar: .I64 },
+        .Scalar { scalar: .U8 },
+        .Str,
+        .View { elem: 2u32 },
+        .Enum { def: 1u32 },
+        .Enum { def: 2u32 },
+        .Enum { def: 3u32 },
+        .Enum { def: 4u32 },
+        .Enum { def: 5u32 },
+        .Enum { def: 6u32 },
+    ]
+    m.enums.push(make_enum_def(1u32, [make_variant("Some", [2u32]), make_variant("None", [])]))
+    m.enums.push(make_enum_def(2u32, [make_variant("A", []), make_variant("B", []), make_variant("C", [])]))
+    m.enums.push(make_enum_def(3u32, [make_variant("Some", [4u32]), make_variant("None", [])]))
+    m.enums.push(compiler.BirEnumDef {
+        def: 4u32, variants: [make_variant("X", []), make_variant("Y", [])], group: [], linear: true,
+    })
+    m.enums.push(make_enum_def(5u32, [make_variant("V", [5u32]), make_variant("N", [])]))
+    m.enums.push(make_enum_def(6u32, [make_variant("Pair", [2u32, 2u32]), make_variant("Empty", [])]))
+    m.enum_order = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32]
+    m
+}
+
+/// Slot-carried Tri switch with 2 preds (bb1 -> variant 0, bb2 -> variant 2) -> bb3 (LoadPlace + ExtractEnumTag + Switch [0->bb4, 1->bb5], def=bb6).
+priv fn qo_jtm_t_slot_switch(with_copy_own: bool) -> compiler.BirFunction {
+    let b0_insts: Vec<compiler.BirInst> = [
+        qo_t_inst(.Const { dst: 0u32, value: .Bool { value: true } }),
+    ]
+    let b1_insts: Vec<compiler.BirInst> = [
+        qo_t_inst(.MakeEnum { dst: 1u32, enum_hash: 2u32, variant_idx: 0u32, fields: [] }),
+        qo_t_inst(.StorePlace { place: qo_t_place(0u32), src: 1u32 }),
+    ]
+    let b1_ios: Vec<compiler.InstOwnership> = [qo_t_io(), il_t_io_ch(0u32, .Init)]
+    let b2_insts: Vec<compiler.BirInst> = [
+        qo_t_inst(.MakeEnum { dst: 2u32, enum_hash: 2u32, variant_idx: 2u32, fields: [] }),
+        qo_t_inst(.StorePlace { place: qo_t_place(0u32), src: 2u32 }),
+    ]
+    let load_inst = qo_t_inst(.LoadPlace { dst: 3u32, place: qo_t_place(0u32) })
+    if with_copy_own {
+        load_inst.ownership = .Some(.Copy { dst: 3u32, access: .Root { at: qo_t_place(0u32) } })
+    }
+    let b3_insts: Vec<compiler.BirInst> = [
+        load_inst,
+        qo_t_inst(.ExtractEnumTag { dst: 4u32, enum_hash: 2u32, src: 3u32 }),
+    ]
+    cbr_jtm_t_fn(
+        [qo_t_slot(0u32, "t", 7u32, .Local)],
+        [1u32, 7u32, 7u32, 7u32, 3u32, 2u32, 2u32, 2u32],
+        [
+            qo_t_block(0u32, move b0_insts, .Branch { cond: 0u32, then_bb: 1u32, else_bb: 2u32, weights: .None }),
+            qo_t_block(1u32, move b1_insts, .Jump { target: 3u32 }),
+            qo_t_block(2u32, move b2_insts, .Jump { target: 3u32 }),
+            qo_t_block(3u32, move b3_insts, make_u8_switch(4u32, [(0u64, 4u32), (1u64, 5u32)], 6u32)),
+            qo_t_block(4u32, [qo_t_inst(.Const { dst: 5u32, value: .Scalar { scalar: .I64, bits: 10u64 } })], .Return { value: 5u32, origin: .None }),
+            qo_t_block(5u32, [qo_t_inst(.Const { dst: 6u32, value: .Scalar { scalar: .I64, bits: 20u64 } })], .Return { value: 6u32, origin: .None }),
+            qo_t_block(6u32, [qo_t_inst(.Const { dst: 7u32, value: .Scalar { scalar: .I64, bits: 30u64 } })], .Return { value: 7u32, origin: .None }),
+        ],
+        [
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Uninit], insts: [qo_t_io()] },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Uninit], insts: b1_ios.clone() },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Uninit], insts: b1_ios },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Init], insts: Vec.filled(2u64, qo_t_io()) },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Init], insts: [qo_t_io()] },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Init], insts: [qo_t_io()] },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Init], insts: [qo_t_io()] },
+        ],
+    )
+}
+
+/// Slot-carried Tri Branch via LoadPlace + ExtractEnumTag + Const(cmp_k) + Binary(op) + Branch.
+priv fn qo_jtm_t_slot_branch(bop: compiler.BirBinOp, cmp_k: u64, flip_ops: bool) -> compiler.BirFunction {
+    let b1_ios: Vec<compiler.InstOwnership> = [qo_t_io(), il_t_io_ch(0u32, .Init)]
+    let lhs = if flip_ops { 5u32 } else { 4u32 }
+    let rhs = if flip_ops { 4u32 } else { 5u32 }
+    cbr_jtm_t_fn(
+        [qo_t_slot(0u32, "t", 7u32, .Local)],
+        [1u32, 7u32, 7u32, 7u32, 3u32, 3u32, 1u32, 2u32, 2u32],
+        [
+            qo_t_block(0u32, [qo_t_inst(.Const { dst: 0u32, value: .Bool { value: false } })], .Branch { cond: 0u32, then_bb: 1u32, else_bb: 2u32, weights: .None }),
+            qo_t_block(1u32, [
+                qo_t_inst(.MakeEnum { dst: 1u32, enum_hash: 2u32, variant_idx: 0u32, fields: [] }),
+                qo_t_inst(.StorePlace { place: qo_t_place(0u32), src: 1u32 }),
+            ], .Jump { target: 3u32 }),
+            qo_t_block(2u32, [
+                qo_t_inst(.MakeEnum { dst: 2u32, enum_hash: 2u32, variant_idx: 1u32, fields: [] }),
+                qo_t_inst(.StorePlace { place: qo_t_place(0u32), src: 2u32 }),
+            ], .Jump { target: 3u32 }),
+            qo_t_block(3u32, [
+                qo_t_inst(.LoadPlace { dst: 3u32, place: qo_t_place(0u32) }),
+                qo_t_inst(.ExtractEnumTag { dst: 4u32, enum_hash: 2u32, src: 3u32 }),
+                qo_t_inst(.Const { dst: 5u32, value: .Scalar { scalar: .U8, bits: cmp_k } }),
+                qo_t_inst(.Binary { dst: 6u32, operand_ty: 3u32, op: bop, lhs, rhs }),
+            ], .Branch { cond: 6u32, then_bb: 4u32, else_bb: 5u32, weights: .None }),
+            qo_t_block(4u32, [qo_t_inst(.Const { dst: 7u32, value: .Scalar { scalar: .I64, bits: 11u64 } })], .Return { value: 7u32, origin: .None }),
+            qo_t_block(5u32, [qo_t_inst(.Const { dst: 8u32, value: .Scalar { scalar: .I64, bits: 22u64 } })], .Return { value: 8u32, origin: .None }),
+        ],
+        [
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Uninit], insts: [qo_t_io()] },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Uninit], insts: b1_ios.clone() },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Uninit], insts: b1_ios },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Init], insts: Vec.filled(4u64, qo_t_io()) },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Init], insts: [qo_t_io()] },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Init], insts: [qo_t_io()] },
+        ],
+    )
+}
+
+/// 2-hop TakeSlot chain + 2-field PairE payload trampoline.
+priv fn qo_jtm_t_take_chain() -> compiler.BirFunction {
+    let b1_ios: Vec<compiler.InstOwnership> = [qo_t_io(), qo_t_io(), qo_t_io(), il_t_io_ch(0u32, .Init)]
+    let b2_ios: Vec<compiler.InstOwnership> = [qo_t_io(), il_t_io_ch(0u32, .Init)]
+    let b3_ios: Vec<compiler.InstOwnership> = [
+        il_t_io_ch(0u32, .Uninit), il_t_io_ch(1u32, .Init), il_t_io_ch(1u32, .Uninit), qo_t_io(),
+    ]
+    let b4_ios: Vec<compiler.InstOwnership> = [
+        qo_t_io(), il_t_io_ch(2u32, .Init), qo_t_io(), il_t_io_ch(3u32, .Init),
+    ]
+    let t0 = qo_t_inst(.TakeSlot { dst: 5u32, slot: 0u32 })
+    t0.ownership = .Some(.Take { dst: 5u32, access: .Root { at: qo_t_place(0u32) } })
+    let t1 = qo_t_inst(.TakeSlot { dst: 6u32, slot: 1u32 })
+    t1.ownership = .Some(.Take { dst: 6u32, access: .Root { at: qo_t_place(1u32) } })
+    let u4: Vec<compiler.SlotState> = [.Uninit, .Uninit, .Uninit, .Uninit]
+    cbr_jtm_t_fn(
+        [
+            qo_t_slot(0u32, "s0", 11u32, .Temp),
+            qo_t_slot(1u32, "s1", 11u32, .Temp),
+            qo_t_slot(2u32, "a", 2u32, .Local),
+            qo_t_slot(3u32, "b", 2u32, .Local),
+        ],
+        [1u32, 2u32, 2u32, 11u32, 11u32, 11u32, 11u32, 3u32, 2u32, 2u32, 2u32, 2u32, 2u32, 2u32],
+        [
+            qo_t_block(0u32, [qo_t_inst(.Const { dst: 0u32, value: .Bool { value: true } })], .Branch { cond: 0u32, then_bb: 1u32, else_bb: 2u32, weights: .None }),
+            qo_t_block(1u32, [
+                qo_t_inst(.Const { dst: 1u32, value: .Scalar { scalar: .I64, bits: 3u64 } }),
+                qo_t_inst(.Const { dst: 2u32, value: .Scalar { scalar: .I64, bits: 4u64 } }),
+                qo_t_inst(.MakeEnum { dst: 3u32, enum_hash: 6u32, variant_idx: 0u32, fields: [1u32, 2u32] }),
+                qo_t_inst(.StorePlace { place: qo_t_place(0u32), src: 3u32 }),
+            ], .Jump { target: 3u32 }),
+            qo_t_block(2u32, [
+                qo_t_inst(.MakeEnum { dst: 4u32, enum_hash: 6u32, variant_idx: 1u32, fields: [] }),
+                qo_t_inst(.StorePlace { place: qo_t_place(0u32), src: 4u32 }),
+            ], .Jump { target: 3u32 }),
+            qo_t_block(3u32, [
+                t0,
+                qo_t_inst(.StorePlace { place: qo_t_place(1u32), src: 5u32 }),
+                t1,
+                qo_t_inst(.ExtractEnumTag { dst: 7u32, enum_hash: 6u32, src: 6u32 }),
+            ], make_u8_switch(7u32, [(0u64, 4u32)], 5u32)),
+            qo_t_block(4u32, [
+                qo_t_inst(.ExtractEnumField { dst: 8u32, enum_hash: 6u32, variant_idx: 0u32, field_idx: 0u64, src: 6u32 }),
+                qo_t_inst(.StorePlace { place: qo_t_place(2u32), src: 8u32 }),
+                qo_t_inst(.ExtractEnumField { dst: 9u32, enum_hash: 6u32, variant_idx: 0u32, field_idx: 1u64, src: 6u32 }),
+                qo_t_inst(.StorePlace { place: qo_t_place(3u32), src: 9u32 }),
+            ], .Jump { target: 6u32 }),
+            qo_t_block(5u32, [], .Jump { target: 7u32 }),
+            qo_t_block(6u32, [
+                qo_t_inst(.LoadPlace { dst: 10u32, place: qo_t_place(2u32) }),
+                qo_t_inst(.LoadPlace { dst: 11u32, place: qo_t_place(3u32) }),
+                qo_t_inst(.Binary { dst: 12u32, operand_ty: 2u32, op: .IntAddWrap, lhs: 10u32, rhs: 11u32 }),
+            ], .Return { value: 12u32, origin: .None }),
+            qo_t_block(7u32, [qo_t_inst(.Const { dst: 13u32, value: .Scalar { scalar: .I64, bits: 0u64 } })], .Return { value: 13u32, origin: .None }),
+        ],
+        [
+            compiler.BlockOwnership { dead_on_entry: [], entry: u4.clone(), insts: [qo_t_io()] },
+            compiler.BlockOwnership { dead_on_entry: [], entry: u4.clone(), insts: b1_ios },
+            compiler.BlockOwnership { dead_on_entry: [], entry: u4.clone(), insts: b2_ios },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Init, .Uninit, .Uninit, .Uninit], insts: b3_ios },
+            compiler.BlockOwnership { dead_on_entry: [], entry: u4.clone(), insts: b4_ios },
+            compiler.BlockOwnership { dead_on_entry: [], entry: u4.clone(), insts: [] },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Uninit, .Uninit, .Init, .Init], insts: Vec.filled(3u64, qo_t_io()) },
+            compiler.BlockOwnership { dead_on_entry: [], entry: u4, insts: [qo_t_io()] },
+        ],
+    )
+}
+
+test "quick_opt jtm: register-carried, slot Switch/default, Copy load, trailing inst, and Branch Eq/Ne" {
+    let m = qo_jtm_t_module()
+
+    // 1. Register-carried (zero slots!) matched variant -> bb2, default variant -> bb3.
+    for vi in [0u32, 2u32] {
+        let want: u32 = if vi == 0u32 { 2u32 } else { 3u32 }
+        let before = make_register_switch_fn(7u32, 2u32, vi, 0u64, 1u64, 2u64)
+        let (f, res) = run_verified_quick_opt(m, before, .Some(1u64))
+        let .JumpToMatch(w) = res.witnesses[0] else { assert false; return }
+        assert w.pred_bb == 0u32 && w.join_bb == 1u32 && w.target_bb == want && w.variant_idx == vi
+        assert f.blocks[0].term is .Jump { target } && target == want
+    }
+
+    // 2. Slot-carried Switch (both plain and solved OwnershipOp.Copy on LoadPlace) + unrelated trailing inst.
+    for with_copy in [false, true] {
+        let before = qo_jtm_t_slot_switch(with_copy)
+        append_counted_inst(mut before, 1u64, .Some(2u32), .Const {
+            dst: 8u32, value: .Scalar { scalar: .I64, bits: 99u64 },
+        })
+        let (f, _) = run_verified_quick_opt(m, before, .Some(2u64))
+        assert f.blocks[1].term is .Jump { target: t1 } && t1 == 4u32
+        assert f.blocks[2].term is .Jump { target: t2 } && t2 == 6u32
+    }
+
+    // 3. Branch Eq and Ne (including flipped operand order).
+    for flip in [false, true] {
+        let (feq, _) = run_verified_quick_opt(m, qo_jtm_t_slot_branch(.Eq, 0u64, flip), .Some(2u64))
+        assert feq.blocks[1].term is .Jump { target: t1 } && t1 == 4u32
+        assert feq.blocks[2].term is .Jump { target: t2 } && t2 == 5u32
+
+        let (fne, _) = run_verified_quick_opt(m, qo_jtm_t_slot_branch(.Ne, 0u64, flip), .Some(2u64))
+        assert fne.blocks[1].term is .Jump { target: t1 } && t1 == 5u32
+        assert fne.blocks[2].term is .Jump { target: t2 } && t2 == 4u32
+    }
+
+    // 4. TakeSlot 2-hop chain + 2-field trampoline + empty trampoline, plus multi-use MakeEnum retention.
+    let (ft, _) = run_verified_quick_opt(m, qo_jtm_t_take_chain(), .Some(2u64))
+    assert ft.blocks[1].term is .Jump { target: t1 } && t1 == 6u32
+    assert ft.blocks[2].term is .Jump { target: t2 } && t2 == 7u32
+    assert ft.blocks[2].insts.len() == 0u64
+    let b1_has_make = for inst in ft.blocks[1].insts { if inst.op is .MakeEnum { break true } } else { false }
+    assert !b1_has_make
+
+    let btm = qo_jtm_t_take_chain()
+    append_counted_inst(mut btm, 1u64, .Some(11u32), .Copy { dst: 14u32, src: 3u32 })
+    let (ftm, _) = run_verified_quick_opt(m, btm, .Some(2u64))
+    let b1m_has_make = for inst in ftm.blocks[1].insts { if inst.op is .MakeEnum { break true } } else { false }
+    assert b1m_has_make
+
+    // 5. TakeSlot chain where arm_bb returns directly (no trampoline, arm doesn't read r_enum).
+    let btr = qo_jtm_t_take_chain()
+    btr.blocks[5] = qo_t_block(5u32, [qo_t_inst(.Const { dst: 13u32, value: .Scalar { scalar: .I64, bits: 7u64 } })], .Return { value: 13u32, origin: .None })
+    btr.blocks[7] = qo_t_block(7u32, [], .Trap { kind: .AssertionFailed, origin: .None })
+    let o_tr = take_counted(mut btr)
+    o_tr.blocks[5].insts = [qo_t_io()]
+    o_tr.blocks[7].insts = []
+    btr.counted = .Some(o_tr)
+    let (ftr, _) = run_verified_quick_opt(m, btr, .Some(2u64))
+    assert ftr.blocks[2].term is .Jump { target: t2 } && t2 == 5u32
+}
+
+test "quick_opt jtm: rejects clobbered slot, impure join, escaping reg, ownership noise, bad enum, and Branch pred" {
+    let m = qo_jtm_t_module()
+
+    // Clobbered slot in pred_bb (Call ByPlace and LendPlace and second StorePlace).
+    let f_call = qo_jtm_t_slot_switch(false)
+    append_counted_inst(mut f_call, 1u64, .Some(0u32), .Call {
+        dst: 8u32, callee: 7u32, args: [.ByPlace { place: qo_t_place(0u32), convention: .Read }],
+    })
+    append_counted_inst(mut f_call, 2u64, .None, .StorePlace { place: qo_t_place(0u32), src: 3u32 })
+    assert !run_quick_opt(m, mut f_call).changed
+
+    for (bb, reg_ty, op) in [
+        // Impure join_bb (Call and TestCheck).
+        (3u64, 0u32, compiler.BirOp.Call { dst: 8u32, callee: 7u32, args: [] }),
+        (3u64, 2u32, compiler.BirOp.TestCheck { site: 8u32, ok: 0u32 }),
+        // r_tag escapes join_bb (used in bb4).
+        (4u64, 3u32, compiler.BirOp.Copy { dst: 8u32, src: 4u32 }),
+        // r_enum (from LoadPlace in join_bb) escapes join_bb (used in bb4).
+        (4u64, 7u32, compiler.BirOp.Copy { dst: 8u32, src: 3u32 }),
+    ] {
+        let f_bad = qo_jtm_t_slot_switch(false)
+        append_counted_inst(mut f_bad, bb, .Some(reg_ty), op.clone())
+        assert !run_quick_opt(m, mut f_bad).changed
+    }
+
+    // Non-empty dead_on_entry, dead_uses, and changes on join_bb.
+    let f_di = qo_jtm_t_slot_switch(false)
+    let o_di = take_counted(mut f_di)
+    o_di.blocks[3].dead_on_entry = [0u32]
+    f_di.counted = .Some(o_di)
+    assert !run_quick_opt(m, mut f_di).changed
+
+    let f_du = qo_jtm_t_slot_switch(false)
+    set_dead_uses(mut f_du, 3u64, 1u64, [3u32])
+    assert !run_quick_opt(m, mut f_du).changed
+
+    let f_ch = qo_jtm_t_slot_switch(false)
+    set_inst_changes(mut f_ch, 3u64, 0u64, [compiler.SlotChange { slot: 0u32, state: .Init }])
+    assert !run_quick_opt(m, mut f_ch).changed
+
+    // enum_hash mismatch between MakeEnum and ExtractEnumTag.
+    let f_eh = qo_jtm_t_slot_switch(false)
+    f_eh.blocks[3].insts[1] = qo_t_inst(.ExtractEnumTag { dst: 4u32, enum_hash: 1u32, src: 3u32 })
+    assert !run_quick_opt(m, mut f_eh).changed
+
+    // Owning enum (OptStr, ty 8, def 3), linear enum (LinE, ty 9, def 4), borrow enum (ViewE, ty 10, def 5).
+    for (bad_ty, bad_def) in [(8u32, 3u32), (9u32, 4u32), (10u32, 5u32)] {
+        let fb = cbr_jtm_t_fn(
+            [qo_t_slot(0u32, "e", bad_ty, .Local)],
+            [bad_ty, bad_ty, 3u32, 2u32],
+            [
+                qo_t_block(0u32, [
+                    qo_t_inst(.MakeEnum { dst: 0u32, enum_hash: bad_def, variant_idx: 1u32, fields: [] }),
+                    qo_t_inst(.StorePlace { place: qo_t_place(0u32), src: 0u32 }),
+                ], .Jump { target: 1u32 }),
+                qo_t_block(1u32, [
+                    qo_t_inst(.LoadPlace { dst: 1u32, place: qo_t_place(0u32) }),
+                    qo_t_inst(.ExtractEnumTag { dst: 2u32, enum_hash: bad_def, src: 1u32 }),
+                ], .Switch { discr: 2u32, discr_ty: .U8, cases: [], default_bb: 2u32 }),
+                qo_t_block(2u32, [qo_t_inst(.Const { dst: 3u32, value: .Scalar { scalar: .I64, bits: 0u64 } })], .Return { value: 3u32, origin: .None }),
+            ],
+            [
+                compiler.BlockOwnership { dead_on_entry: [], entry: [.Uninit], insts: [qo_t_io(), compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [compiler.SlotChange { slot: 0u32, state: .Init }] }] },
+                compiler.BlockOwnership { dead_on_entry: [], entry: [.Init], insts: Vec.filled(2u64, qo_t_io()) },
+                compiler.BlockOwnership { dead_on_entry: [], entry: [.Init], insts: [qo_t_io()] },
+            ],
+        )
+        assert !run_quick_opt(m, mut fb).changed
+    }
+
+    // pred_bb ends in Branch (not Jump).
+    let f_br = qo_jtm_t_slot_switch(false)
+    f_br.blocks[1].term = .Branch { cond: 0u32, then_bb: 3u32, else_bb: 4u32, weights: .None }
+    f_br.blocks[2].term = .Branch { cond: 0u32, then_bb: 3u32, else_bb: 5u32, weights: .None }
+    assert !run_quick_opt(m, mut f_br).changed
+
+    // TakeChain with dead_uses on payload field reg between MakeEnum and exit disqualifies bb1.
+    let f_kd = qo_jtm_t_take_chain()
+    set_dead_uses(mut f_kd, 1u64, 2u64, [1u32])
+    let r_kd = run_quick_opt(m, mut f_kd)
+    assert r_kd.changed && r_kd.witnesses.len() == 1u64
+    assert f_kd.blocks[1].term is .Jump { target: t1 } && t1 == 3u32
+
+    // Uncounted function is left unchanged.
+    let f_nc = qo_jtm_t_slot_switch(false)
+    f_nc.counted = .None
+    assert !run_quick_opt(m, mut f_nc).changed
+}
+
+test "check_bir_rewrite jtm: adversarial mutations return expected refusals" {
+    let m = qo_jtm_t_module()
+    let before = qo_jtm_t_slot_switch(false)
+    let after = before.clone()
+    let res = run_quick_opt(m, mut after)
+    assert res.changed && res.witnesses.len() == 2u64
+    let w = res.witnesses
+
+    // Forged target_bb pointing to wrong Switch arm -> InvalidWitness.
+    assert_forged_jump_to_match(m, before, 1u32, 3u32, 5u32, 0u32)
+
+    // Forged target_bb pointing to wrong Branch arm -> InvalidWitness.
+    let b_br = qo_jtm_t_slot_branch(.Eq, 0u64, false)
+    assert_forged_jump_to_match(m, b_br, 1u32, 3u32, 5u32, 0u32)
+
+    // Duplicate pred_bb witness -> InvalidWitness.
+    let w_dup: Vec<RewriteWitness> = Vec.filled(2u64, jump_to_match_witness(1u32, 3u32, 4u32, 0u32))
+    assert check_bir_rewrite(m, before, after, w_dup) == .Some(.InvalidWitness)
+
+    // Mixed Sroa + JumpToMatch witnesses -> InvalidWitness.
+    let w_mix: Vec<RewriteWitness> = [
+        .Sroa(SroaWitness { old_slot: 0u32, field_slots: [] }),
+        .JumpToMatch(JumpToMatchWitness { pred_bb: 1u32, join_bb: 3u32, target_bb: 4u32, variant_idx: 0u32 }),
+    ]
+    assert check_bir_rewrite(m, before, after, w_mix) == .Some(.InvalidWitness)
+
+    // Mutated instruction inside pred_bb -> SideEffectMismatch.
+    let a_mp = after.clone()
+    a_mp.blocks[1].insts[0] = qo_t_inst(.MakeEnum { dst: 1u32, enum_hash: 2u32, variant_idx: 1u32, fields: [] })
+    assert check_bir_rewrite(m, before, a_mp, w) == .Some(.SideEffectMismatch)
+
+    // Mutated instruction inside join_bb -> SideEffectMismatch.
+    let a_mj = after.clone()
+    a_mj.blocks[3].insts[1] = qo_t_inst(.Const { dst: 4u32, value: .Scalar { scalar: .U8, bits: 0u64 } })
+    assert check_bir_rewrite(m, before, a_mj, w) == .Some(.SideEffectMismatch)
+
+    // Mutated appended StorePlace inside TakeChain pred_bb -> SideEffectMismatch.
+    let bt = qo_jtm_t_take_chain()
+    let at = bt.clone()
+    let rt = run_quick_opt(m, mut at)
+    assert rt.changed
+    let at_bad = at.clone()
+    let last_i = at_bad.blocks[1].insts.len() - 1u64
+    at_bad.blocks[1].insts[last_i] = qo_t_inst(.StorePlace { place: qo_t_place(3u32), src: 1u32 })
+    assert check_bir_rewrite(m, bt, at_bad, rt.witnesses) == .Some(.SideEffectMismatch)
+
+    // Mutated terminator on non-witnessed block -> TerminatorMismatch.
+    let a_tnw = after.clone()
+    a_tnw.blocks[0].term = .Jump { target: 1u32 }
+    assert check_bir_rewrite(m, before, a_tnw, w) == .Some(.TerminatorMismatch)
+
+    // Mutated terminator on witnessed pred_bb (valid witness) -> TerminatorMismatch.
+    let a_tw = after.clone()
+    a_tw.blocks[1].term = .Jump { target: 5u32 }
+    assert check_bir_rewrite(m, before, a_tw, w) == .Some(.TerminatorMismatch)
+
+    // Forged witness when join_bb has a Call -> InvalidWitness.
+    let b_jc = before.clone()
+    let a_jc = after.clone()
+    append_counted_inst(mut b_jc, 3u64, .Some(0u32), .Call { dst: 8u32, callee: 7u32, args: [] })
+    append_counted_inst(mut a_jc, 3u64, .Some(0u32), .Call { dst: 8u32, callee: 7u32, args: [] })
+    assert check_bir_rewrite(m, b_jc, a_jc, w) == .Some(.InvalidWitness)
+
+    // Forged witness when join_bb has dead_on_entry -> InvalidWitness.
+    let b_di = before.clone()
+    let a_di = after.clone()
+    if b_di.counted is .Some && a_di.counted is .Some {
+        let ob = match std.mem.replace<Option<compiler.FnOwnership>>(mut b_di.counted, .None) { .Some(v) => v, .None => return }
+        let oa = match std.mem.replace<Option<compiler.FnOwnership>>(mut a_di.counted, .None) { .Some(v) => v, .None => return }
+        ob.blocks[3].dead_on_entry = [0u32]; oa.blocks[3].dead_on_entry = [0u32]
+        b_di.counted = .Some(ob); a_di.counted = .Some(oa)
+    }
+    assert check_bir_rewrite(m, b_di, a_di, w) == .Some(.InvalidWitness)
+
+    // Forged witness when r_tag escapes join_bb -> InvalidWitness.
+    let b_et = before.clone()
+    let a_et = after.clone()
+    append_counted_inst(mut b_et, 4u64, .Some(3u32), .Copy { dst: 8u32, src: 4u32 })
+    append_counted_inst(mut a_et, 4u64, .Some(3u32), .Copy { dst: 8u32, src: 4u32 })
+    assert check_bir_rewrite(m, b_et, a_et, w) == .Some(.InvalidWitness)
+
+    // Forged witness when pred_bb clobbers slot after StorePlace -> InvalidWitness.
+    let b_cl = before.clone()
+    let a_cl = after.clone()
+    append_counted_inst(mut b_cl, 1u64, .None, .StorePlace { place: qo_t_place(0u32), src: 2u32 })
+    append_counted_inst(mut a_cl, 1u64, .None, .StorePlace { place: qo_t_place(0u32), src: 2u32 })
+    assert check_bir_rewrite(m, b_cl, a_cl, w) == .Some(.InvalidWitness)
+
+    // Forged witness with wrong variant_idx (disagreeing with Switch or with MakeEnum) or enum_hash -> InvalidWitness.
+    assert_forged_jump_to_match(m, before, 1u32, 3u32, 4u32, 1u32)
+    assert_forged_jump_to_match(m, before, 1u32, 3u32, 5u32, 1u32)
+    // Omitting a modified pred_bb from witnesses -> TerminatorMismatch.
+    let w_vi: Vec<RewriteWitness> = [jump_to_match_witness(1u32, 3u32, 4u32, 1u32)]
+    assert check_bir_rewrite(m, before, after, w_vi) == .Some(.TerminatorMismatch)
+
+    let b_eh = before.clone()
+    let a_eh = after.clone()
+    b_eh.blocks[3].insts[1] = qo_t_inst(.ExtractEnumTag { dst: 4u32, enum_hash: 1u32, src: 3u32 })
+    a_eh.blocks[3].insts[1] = qo_t_inst(.ExtractEnumTag { dst: 4u32, enum_hash: 1u32, src: 3u32 })
+    assert check_bir_rewrite(m, b_eh, a_eh, w) == .Some(.InvalidWitness)
+
+    // Illegal entry mutation on unreachable join_bb -> OwnershipMismatch.
+    let a_ue = after.clone()
+    set_block_entry(mut a_ue, 3u64, 0u64, .Uninit)
+    assert check_bir_rewrite(m, before, a_ue, w) == .Some(.OwnershipMismatch)
+
+    // Illegal entry widening (Init -> Maybe) on reachable bb4 -> OwnershipMismatch.
+    let a_wide = after.clone()
+    set_block_entry(mut a_wide, 4u64, 0u64, .Maybe)
+    assert check_bir_rewrite(m, before, a_wide, w) == .Some(.OwnershipMismatch)
+
+    // Forged TakeChain witness targeting arm_bb directly while arm_bb still reads r_enum -> InvalidWitness.
+    assert_forged_jump_to_match(m, bt, 1u32, 3u32, 4u32, 0u32)
+
+    // TakeChain pred_bb where s0 is already Init before StorePlace (second store) is left unchanged.
+    let f_init = qo_jtm_t_take_chain()
+    append_counted_inst(mut f_init, 2u64, .None, .StorePlace { place: qo_t_place(0u32), src: 4u32 })
+    let r_init = run_quick_opt(m, mut f_init)
+    assert r_init.changed && r_init.witnesses.len() == 1u64
+    assert f_init.blocks[2].term is .Jump { target: t2i } && t2i == 3u32
+
+    // Uncounted pair -> VerifierFailed.
+    let b_nc = before.clone()
+    let a_nc = after.clone()
+    b_nc.counted = .None
+    a_nc.counted = .None
+    assert check_bir_rewrite(m, b_nc, a_nc, w) == .Some(.VerifierFailed)
+}
+
+test "quick_opt jtm: fires on real source-to-solved-BIR enum match, is, let-else, pair, partial, and if-local" {
+    provide { std.os.Libc } {
+        let src = """
+namespace jtm_real;
+enum O {
+    Some(i64)
+    None
+}
+enum R {
+    Ok(i64)
+    Err(i64)
+}
+enum U {
+    A
+    B
+    C
+}
+enum P {
+    Pair(i64, i64)
+    Empty
+}
+fn opt_match(c: bool, x: i64) -> i64 {
+    let o = if c { O.Some(x) } else { O.None }
+    match o { .Some(v) => v + 1, .None => 0 }
+}
+fn opt_is(c: bool, x: i64) -> i64 {
+    let o = if c { O.Some(x) } else { O.None }
+    if o is .Some(v) { v + 1 } else { 0 }
+}
+fn opt_let_else(c: bool, x: i64) -> i64 {
+    let o = if c { O.Some(x) } else { O.None }
+    let .Some(v) = o else { return 0 }
+    v + 1
+}
+fn res_match(c: bool, x: i64) -> i64 {
+    let r = if c { R.Ok(x) } else { R.Err(9) }
+    match r { .Ok(v) => v + 1, .Err(e) => e }
+}
+fn res_direct(c: bool, x: i64) -> i64 {
+    match if c { R.Ok(x) } else { R.Err(9) } { .Ok(v) => v + 1, .Err(e) => e }
+}
+fn unit_match(c: bool) -> i64 {
+    let u = if c { U.A } else { U.B }
+    match u { .A => 10, .B => 20, .C => 30 }
+}
+fn pair_match(c: bool, x: i64, y: i64) -> i64 {
+    let p = if c { P.Pair(x, y) } else { P.Empty }
+    match p { .Pair(a, b) => a + b, .Empty => 0 }
+}
+fn partial_match(c: bool, r_in: R, x: i64) -> i64 {
+    let r = if c { R.Ok(x) } else { r_in }
+    match r { .Ok(v) => v + 1, .Err(e) => e }
+}
+fn opt_if_local(c: bool, x: i64) -> i64 {
+    let o = if c {
+        let y = x + 2
+        O.Some(y)
+    } else {
+        O.None
+    }
+    match o { .Some(v) => v + 1, .None => 0 }
+}
+fn main() -> u8 {
+    let r = opt_match(true, 1) + opt_is(false, 2) + opt_let_else(true, 3)
+        + res_match(false, 4) + res_direct(true, 5) + unit_match(true)
+        + pair_match(true, 6, 7) + partial_match(true, R.Err(8), 9) + opt_if_local(true, 10)
+    if r > 0 { 0u8 } else { 1u8 }
+}
+"""
+        for target in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            let (closed, _) = ed_k2_close_files([("src/main.blood", src.clone())], "jtm_real.main", target)?
+            closed.rt_mode = .Resident
+            let labels = dev_closure_labels(closed)?
+            let cc = CcIdentity { version: "0", target: target.clone(), flags: [] }
+            let emitter = compiler.unit_emitter_id(blood.Hash.def(ed_hash(9906)), "")?
+            let (_, inp, _, _) = emit_build_direct_input(closed, blood.drive_core.EmitPurpose.Dev, "/usr/bin/clang", cc, "/tmp/qo-jtm-unused", emitter, 1, .None)?
+            let ctx = emit_direct_worker_ctx_from_table(move inp.table.clone())?
+            let checked_count: u64 = 0u64
+            for u in inp.fn_units.values_view() {
+                let owner = labels.owner.get(u.id) ?? ""
+                let want: u64 = if owner == "app:jtm_real.partial_match" {
+                    1u64
+                } else if owner == "app:jtm_real.opt_match"
+                    || owner == "app:jtm_real.opt_is"
+                    || owner == "app:jtm_real.opt_let_else"
+                    || owner == "app:jtm_real.res_match"
+                    || owner == "app:jtm_real.res_direct"
+                    || owner == "app:jtm_real.unit_match"
+                    || owner == "app:jtm_real.pair_match"
+                    || owner == "app:jtm_real.opt_if_local"
+                {
+                    2u64
+                } else {
+                    continue
+                }
+                let (uin, _) = dev_unit_input(ctx, u)?
+                let before = uin.function.clone()
+                let opt = run_quick_opt_unit(mut uin)
+                assert opt.changed
+                assert opt.witnesses.len() == want
+                for w in opt.witnesses {
+                    assert w is .JumpToMatch
+                }
+                verify_and_emit_unit(ctx, u, uin, before, opt.witnesses)?
+                // StepCount.Own must skip jump-to-match in dev_lower_program.
+                let (step_uin, _) = dev_unit_input(ctx, u)?
+                step_uin.steps = .Own { limit: 1000u64 }
+                let step_before = step_uin.function.clone()
+                let _ = dev_unit_image(mut step_uin)?
+                let ba: Vec<u8> = []
+                let bb: Vec<u8> = []
+                bind.Pack.pack(step_before, mut ba.items)
+                bind.Pack.pack(step_uin.function, mut bb.items)
+                assert ba.len() == bb.len()
+                checked_count += 1u64
+            }
+            assert checked_count == 9u64
+        }
+    }
+}
+
+test "dev_lower_program: runs zero-slot register-carried JTM and emits cleanly" {
+    let f = make_register_switch_fn(4u32, 1u32, 0u32, 0u64, 42u64, 99u64)
+    let self_syms = make_unit_symbols("qo_jtm_zslot", "qo_jtm_z", "disp")?
+    let uin = make_unit_input(
+        "x86_64-unknown-linux-gnu",
+        f,
+        self_syms,
+        .Off,
+        [.Unit, .Bool, .Scalar { scalar: .I64 }, .Scalar { scalar: .U8 }, .Enum { def: 1u32 }],
+        [],
+        [compiler.UnitEnumDef {
+            def: 1u32,
+            hash: .Some(compiler.LayoutHash { a: 1u64, b: 0u64, c: 0u64, d: 0u64 }),
+            group: [],
+            variants: [make_variant("A", []), make_variant("B", [])],
+        }],
+        [],
+    )
+    let img = dev_unit_image(mut uin)?
+    assert img.text.len() > 0u64
+    assert uin.function.blocks[0].term is .Jump { target } && target == 2u32
+}
+
+test "quick_opt jtm: rejects non-representable Switch cases and variant_idx for narrow U8 tag" {
+    let m = qo_jtm_t_module()
+
+    // 1. U8 tag 0 with Switch case 256 (truncates to 0 at native emit) -> rejected by both optimizer and validator.
+    let sw_before = make_register_switch_fn(7u32, 2u32, 0u32, 256u64, 1u64, 2u64)
+    let sw_opt = sw_before.clone()
+    assert !quick_opt_jump_to_match(m, mut sw_opt).changed
+    for tgt in [2u32, 3u32] {
+        assert_forged_jump_to_match(m, sw_before, 0u32, 1u32, tgt, 0u32)
+    }
+
+    // 2. U8 tag with 257-variant enum and variant_idx = 256 in Branch Eq(0) -> rejected by both optimizer and validator.
+    let mw = compiler.empty_module()
+    mw.entry = 0u32
+    mw.refs.push(.Callee { sym: compiler.SymbolHash { a: 1u64, b: 0u64, c: 0u64, d: 0u64 } })
+    mw.refs.push(.Layout { id: compiler.LayoutHash { a: 1u64, b: 0u64, c: 0u64, d: 0u64 } })
+    mw.types = [.Unit, .Bool, .Scalar { scalar: .I64 }, .Scalar { scalar: .U8 }, .Enum { def: 1u32 }]
+    let vars: Vec<compiler.BirVariantDef> = Vec.with_capacity(257u64)
+    for i in 0u64..257u64 {
+        vars.push(compiler.BirVariantDef { name: "V${i}", fields: [], field_ranges: [] })
+    }
+    mw.enums.push(compiler.BirEnumDef { def: 1u32, variants: vars, group: [] })
+    mw.enum_order = [1u32]
+
+    let br_before = cbr_jtm_t_fn(
+        [],
+        [4u32, 3u32, 3u32, 1u32, 2u32, 2u32],
+        [
+            qo_t_block(0u32, [qo_t_inst(.MakeEnum { dst: 0u32, enum_hash: 1u32, variant_idx: 256u32, fields: [] })], .Jump { target: 1u32 }),
+            qo_t_block(1u32, [
+                qo_t_inst(.ExtractEnumTag { dst: 1u32, enum_hash: 1u32, src: 0u32 }),
+                qo_t_inst(.Const { dst: 2u32, value: .Scalar { scalar: .U8, bits: 0u64 } }),
+                qo_t_inst(.Binary { dst: 3u32, operand_ty: 3u32, op: .Eq, lhs: 1u32, rhs: 2u32 }),
+            ], .Branch { cond: 3u32, then_bb: 2u32, else_bb: 3u32, weights: .None }),
+            qo_t_block(2u32, [qo_t_inst(.Const { dst: 4u32, value: .Scalar { scalar: .I64, bits: 1u64 } })], .Return { value: 4u32, origin: .None }),
+            qo_t_block(3u32, [qo_t_inst(.Const { dst: 5u32, value: .Scalar { scalar: .I64, bits: 2u64 } })], .Return { value: 5u32, origin: .None }),
+        ],
+        [
+            compiler.BlockOwnership { dead_on_entry: [], entry: [], insts: [qo_t_io()] },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [], insts: Vec.filled(3u64, qo_t_io()) },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [], insts: [qo_t_io()] },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [], insts: [qo_t_io()] },
+        ],
+    )
+    let br_opt = br_before.clone()
+    assert !quick_opt_jump_to_match(mw, mut br_opt).changed
+    for tgt in [2u32, 3u32] {
+        assert_forged_jump_to_match(mw, br_before, 0u32, 1u32, tgt, 256u32)
+    }
+}
+
+// ============================================================================
+// Byte-load merge (`LoadLe`) tests
+// ============================================================================
+
+/// Shared module fixture for byte-load merge tests:
+/// types:
+///   0: (), 1: bool, 2: u8, 3: u32, 4: u64, 5: i8, 6: u16, 7: str,
+///   8: [u8], 9: view [u8], 10: [u16], 11: buf<u8>, 12: view str, 13: [u8; 8]
+/// refs:
+///   0: Callee (self fn def 0), 1: Callee (helper `fn() -> ()`)
+priv fn qo_bl_module() -> compiler.BirModule {
+    let m = compiler.empty_module()
+    m.entry = 0u32
+    m.refs.push(.Callee { sym: compiler.SymbolHash { a: 1u64, b: 0u64, c: 0u64, d: 0u64 } })
+    m.refs.push(.Callee { sym: compiler.SymbolHash { a: 2u64, b: 0u64, c: 0u64, d: 0u64 } })
+    m.types = [
+        .Unit,
+        .Bool,
+        .Scalar { scalar: .U8 },
+        .Scalar { scalar: .U32 },
+        .Scalar { scalar: .U64 },
+        .Scalar { scalar: .I8 },
+        .Scalar { scalar: .U16 },
+        .Str,
+        .Slice { elem: 2u32 },
+        .View { elem: 8u32 },
+        .Slice { elem: 6u32 },
+        .Buf { elem: 2u32 },
+        .View { elem: 7u32 },
+        .Array { elem: 2u32, len: 8u32 },
+    ]
+    m.functions.push(compiler.BirFunctionEntry {
+        def: 1u32,
+        function: il_t_fn(1u32, [], 0u32, [], [], [], []),
+    })
+    m.functions[0].function.counted = .None
+    m
+}
+
+priv fn push_string_read_load(
+    mut insts: Vec<compiler.BirInst>,
+    mut ios: Vec<compiler.InstOwnership>,
+    dst: u32,
+    loan: Option<u32>,
+) {
+    let sp = qo_t_place(0u32)
+    let inst = qo_t_inst(.LoadPlace { dst, place: sp.clone() })
+    if loan is .Some(id) {
+        inst.ownership = .Some(.Read { dst, access: .Root { at: sp }, loan: id })
+    }
+    insts.push(inst)
+    ios.push(qo_t_io())
+}
+
+priv fn xor_return_with_byte(mut f: compiler.BirFunction, byte_reg: u32) needs { std.test.Asserts } {
+    let .Return { value: orig_ret, .. } = f.blocks[1].term else {
+        std.test.fail_msg("xor_return_with_byte: got non-Return terminator in bb1, want Return")
+        return
+    }
+    let r_ext = f.reg_types.len().to_u32()
+    append_counted_inst(mut f, 1u64, .Some(3u32), .Cast {
+        dst: r_ext, src_ty: 2u32, dst_ty: 3u32, kind: .IntExtendUnsigned, src: byte_reg,
+    })
+    let r_xor = f.reg_types.len().to_u32()
+    append_counted_inst(mut f, 1u64, .Some(3u32), .Binary {
+        dst: r_xor, operand_ty: 3u32, op: .BitXor, lhs: orig_ret, rhs: r_ext,
+    })
+    f.blocks[1].term = .Return { value: r_xor, origin: .None }
+}
+
+priv fn qo_bl_push_reg(mut regs: Vec<u32>, mut rcs: Vec<compiler.RcFlags>, ty: u32, borrowed: bool) -> u32 {
+    let r = regs.len().to_u32()
+    regs.push(ty)
+    rcs.push(compiler.RcFlags { borrowed, needs_zero: false })
+    r
+}
+
+priv fn qo_bl_push_or(
+    mut regs: Vec<u32>,
+    mut rcs: Vec<compiler.RcFlags>,
+    mut b: Vec<compiler.BirInst>,
+    mut io: Vec<compiler.InstOwnership>,
+    word_ty: u32,
+    a: u32,
+    rhs: u32,
+) -> u32 {
+    let ro = qo_bl_push_reg(mut regs, mut rcs, word_ty, false)
+    b.push(qo_t_inst(.Binary { dst: ro, operand_ty: word_ty, op: .BitOr, lhs: a, rhs }))
+    io.push(qo_t_io())
+    ro
+}
+
+/// Build a guarded synthetic function performing a 4- or 8-byte LE shift-or merge in `bb1`.
+/// `src_kind`: 0 = `[u8]` (`LoadPlace` with `[Index]`), 1 = `str` (`StrByte` sharing one `Read` reg),
+///             2 = `str` (`StrByte` with per-lane `Read` reg + `dead=[r] sud=[r]`),
+///             3 = `view str` (`StrByte` sharing one untracked `LoadPlace` reg),
+///             4 = `[u16]`, 5 = `buf<u8>`.
+/// `tree_shape`: 0 = left `(((0|1)|2)|3)`, 1 = right `(0|(1|(2|3)))`,
+///               2 = balanced `((0|1)|(2|3))`, 3 = reversed `(((3|2)|1)|0)`.
+/// Returns `(func, root_ii_in_bb1, lane0_load_ii, lane0_byte_reg, src_reg_lane0, index_reg_lane0)`.
+priv fn qo_bl_build(
+    is_u64: bool,
+    src_kind: u8,
+    use_const: bool,
+    const_base: u64,
+    tree_shape: u8,
+    add_op: compiler.BirBinOp,
+    copy_own: bool,
+) -> (compiler.BirFunction, u64, u64, u32, u32, u32) {
+    let width: u64 = if is_u64 { 8u64 } else { 4u64 }
+    let word_ty: u32 = if is_u64 { 4u32 } else { 3u32 }
+    let word_sc: compiler.BirScalar = if is_u64 { .U64 } else { .U32 }
+    let src_ty: u32 = match src_kind {
+        0u8 => 8u32
+        1u8 | 2u8 => 7u32
+        3u8 => 12u32
+        4u8 => 10u32
+        _ => 11u32
+    }
+    let is_str = src_kind == 1u8 || src_kind == 2u8 || src_kind == 3u8
+    let slots: Vec<compiler.BirSlot> = [qo_t_slot(0u32, "src", src_ty, .ParamBorrow)]
+    let params: Vec<compiler.BirParam> = [compiler.BirParam { name: "src", slot: 0u32, ty: src_ty, convention: .Read }]
+    let entry_st: Vec<compiler.SlotState> = [.Init]
+    if !use_const {
+        slots.push(qo_t_slot(1u32, "i", 4u32, .ParamValue))
+        params.push(compiler.BirParam { name: "i", slot: 1u32, ty: 4u32, convention: .Read })
+        entry_st.push(.Init)
+    }
+    let regs: Vec<u32> = []
+    let rcs: Vec<compiler.RcFlags> = []
+    let b0: Vec<compiler.BirInst> = []
+    let io0: Vec<compiler.InstOwnership> = []
+
+    // Guard block bb0: require `idx + width <= len(src)` (or `const_base + width <= len(src)`).
+    let r_w = qo_bl_push_reg(mut regs, mut rcs, 4u32, false)
+    b0.push(qo_t_inst(.Const { dst: r_w, value: .Scalar { scalar: .U64, bits: if use_const { const_base + width } else { width } } }))
+    io0.push(qo_t_io())
+    let r_need = if use_const {
+        r_w
+    } else {
+        let r_i0 = qo_bl_push_reg(mut regs, mut rcs, 4u32, false)
+        b0.push(qo_t_inst(.LoadPlace { dst: r_i0, place: qo_t_place(1u32) }))
+        io0.push(qo_t_io())
+        let r_sum = qo_bl_push_reg(mut regs, mut rcs, 4u32, false)
+        b0.push(qo_t_inst(.Binary { dst: r_sum, operand_ty: 4u32, op: .IntAddChecked, lhs: r_i0, rhs: r_w }))
+        io0.push(qo_t_io())
+        r_sum
+    }
+    let r_len = qo_bl_push_reg(mut regs, mut rcs, 4u32, false)
+    if is_str {
+        let r_s0 = qo_bl_push_reg(mut regs, mut rcs, src_ty, src_kind != 3u8)
+        push_string_read_load(mut b0, mut io0, r_s0, if src_kind == 3u8 { .None } else { .Some(0u32) })
+        b0.push(qo_t_inst(.StrLen { dst: r_len, src: r_s0 }))
+        io0.push(if src_kind == 3u8 { qo_t_io() } else { compiler.InstOwnership { dead_uses: [r_s0], single_use_dead: [r_s0], unused_def: .None, changes: [] } })
+    } else if src_kind == 5u8 {
+        b0.push(qo_t_inst(.BufLen { dst: r_len, source: .Place { place: qo_t_place(0u32) } }))
+        io0.push(qo_t_io())
+    } else {
+        b0.push(qo_t_inst(.SliceLen { dst: r_len, place: qo_t_place(0u32) }))
+        io0.push(qo_t_io())
+    }
+    let r_cond = qo_bl_push_reg(mut regs, mut rcs, 1u32, false)
+    b0.push(qo_t_inst(.Binary { dst: r_cond, operand_ty: 4u32, op: .Le, lhs: r_need, rhs: r_len }))
+    io0.push(qo_t_io())
+
+    // Body block bb1.
+    let b1: Vec<compiler.BirInst> = []
+    let io1: Vec<compiler.InstOwnership> = []
+    let shared_src: u32 = std.u32.MAX
+    if src_kind == 1u8 || src_kind == 3u8 {
+        shared_src = qo_bl_push_reg(mut regs, mut rcs, src_ty, src_kind != 3u8)
+        push_string_read_load(mut b1, mut io1, shared_src, if src_kind == 3u8 { .None } else { .Some(1u32) })
+    }
+    let base_idx_r: u32 = std.u32.MAX
+    if !use_const {
+        base_idx_r = qo_bl_push_reg(mut regs, mut rcs, 4u32, false)
+        b1.push(qo_t_inst(.LoadPlace { dst: base_idx_r, place: qo_t_place(1u32) }))
+        io1.push(qo_t_io())
+    }
+
+    let lane_regs: Vec<u32> = Vec.with_capacity(width)
+    let lane0_load_ii: u64 = 0u64
+    let lane0_byte_r: u32 = 0u32
+    let lane0_src_r: u32 = 0u32
+    let lane0_idx_r: u32 = 0u32
+    for l in 0..width {
+        let ir = if use_const {
+            let rk = qo_bl_push_reg(mut regs, mut rcs, 4u32, false)
+            b1.push(qo_t_inst(.Const { dst: rk, value: .Scalar { scalar: .U64, bits: const_base + l } }))
+            io1.push(qo_t_io())
+            rk
+        } else if l == 0u64 {
+            base_idx_r
+        } else {
+            let rk = qo_bl_push_reg(mut regs, mut rcs, 4u32, false)
+            b1.push(qo_t_inst(.Const { dst: rk, value: .Scalar { scalar: .U64, bits: l } }))
+            io1.push(qo_t_io())
+            let ri = qo_bl_push_reg(mut regs, mut rcs, 4u32, false)
+            b1.push(qo_t_inst(.Binary { dst: ri, operand_ty: 4u32, op: add_op, lhs: base_idx_r, rhs: rk }))
+            io1.push(qo_t_io())
+            ri
+        }
+        let sreg = if src_kind == 1u8 || src_kind == 3u8 {
+            shared_src
+        } else if src_kind == 2u8 {
+            let sr = qo_bl_push_reg(mut regs, mut rcs, src_ty, true)
+            push_string_read_load(mut b1, mut io1, sr, .Some((2u64 + l).to_u32()))
+            sr
+        } else { std.u32.MAX }
+
+        let rb = qo_bl_push_reg(mut regs, mut rcs, if src_kind == 4u8 { 6u32 } else { 2u32 }, false)
+        let load_ii = b1.len()
+        if is_str {
+            b1.push(qo_t_inst(.StrByte { dst: rb, src: sreg, index: ir, bounds: .Proved }))
+            if src_kind == 2u8 {
+                io1.push(compiler.InstOwnership { dead_uses: [sreg], single_use_dead: [sreg], unused_def: .None, changes: [] })
+            } else if l == width - 1u64 && src_kind == 1u8 {
+                io1.push(compiler.InstOwnership { dead_uses: [sreg], single_use_dead: [], unused_def: .None, changes: [] })
+            } else {
+                io1.push(qo_t_io())
+            }
+        } else {
+            let elem_ty: u32 = if src_kind == 4u8 { 6u32 } else { 2u32 }
+            let pl = compiler.BirPlace { root: 0u32, projections: [.Index { index: ir, elem_ty, bounds: .Proved }] }
+            let own_op: Option<compiler.OwnershipOp> = if copy_own {
+                .Some(.Copy { dst: rb, access: .Root { at: pl.clone() } })
+            } else { .None }
+            let load_inst = qo_t_inst(.LoadPlace { dst: rb, place: pl })
+            load_inst.ownership = own_op
+            b1.push(load_inst)
+            io1.push(qo_t_io())
+        }
+        if l == 0u64 {
+            lane0_load_ii = load_ii
+            lane0_byte_r = rb
+            lane0_src_r = sreg
+            lane0_idx_r = ir
+        }
+        let rc = qo_bl_push_reg(mut regs, mut rcs, word_ty, false)
+        b1.push(qo_t_inst(.Cast { dst: rc, src_ty: if src_kind == 4u8 { 6u32 } else { 2u32 }, dst_ty: word_ty, kind: .IntExtendUnsigned, src: rb }))
+        io1.push(qo_t_io())
+        let out_r = if l == 0u64 {
+            rc
+        } else {
+            let rsh_k = qo_bl_push_reg(mut regs, mut rcs, word_ty, false)
+            b1.push(qo_t_inst(.Const { dst: rsh_k, value: .Scalar { scalar: word_sc, bits: l * 8u64 } }))
+            io1.push(qo_t_io())
+            let rsh = qo_bl_push_reg(mut regs, mut rcs, word_ty, false)
+            b1.push(qo_t_inst(.Binary { dst: rsh, operand_ty: word_ty, op: .ShlInRange, lhs: rc, rhs: rsh_k }))
+            io1.push(qo_t_io())
+            rsh
+        }
+        lane_regs.push(out_r)
+    }
+
+    let root_r = if !is_u64 && tree_shape == 1u8 {
+        let t23 = qo_bl_push_or(mut regs, mut rcs, mut b1, mut io1, word_ty, lane_regs[2], lane_regs[3])
+        let t123 = qo_bl_push_or(mut regs, mut rcs, mut b1, mut io1, word_ty, lane_regs[1], t23)
+        qo_bl_push_or(mut regs, mut rcs, mut b1, mut io1, word_ty, lane_regs[0], t123)
+    } else if !is_u64 && tree_shape == 2u8 {
+        let t01 = qo_bl_push_or(mut regs, mut rcs, mut b1, mut io1, word_ty, lane_regs[0], lane_regs[1])
+        let t23 = qo_bl_push_or(mut regs, mut rcs, mut b1, mut io1, word_ty, lane_regs[2], lane_regs[3])
+        qo_bl_push_or(mut regs, mut rcs, mut b1, mut io1, word_ty, t01, t23)
+    } else if !is_u64 && tree_shape == 3u8 {
+        let t32 = qo_bl_push_or(mut regs, mut rcs, mut b1, mut io1, word_ty, lane_regs[3], lane_regs[2])
+        let t321 = qo_bl_push_or(mut regs, mut rcs, mut b1, mut io1, word_ty, t32, lane_regs[1])
+        qo_bl_push_or(mut regs, mut rcs, mut b1, mut io1, word_ty, t321, lane_regs[0])
+    } else {
+        let acc = lane_regs[0]
+        for l in 1..width { acc = qo_bl_push_or(mut regs, mut rcs, mut b1, mut io1, word_ty, acc, lane_regs[l]) }
+        acc
+    }
+    let root_ii = b1.len() - 1u64
+
+    let f = il_t_fn(
+        0u32,
+        params,
+        word_ty,
+        slots,
+        regs,
+        [
+            qo_t_block(0u32, b0, .Branch { cond: r_cond, then_bb: 1u32, else_bb: 2u32, weights: .None }),
+            qo_t_block(1u32, b1, .Return { value: root_r, origin: .None }),
+            qo_t_block(2u32, [], .Trap { kind: .BoundsCheck, origin: .None }),
+        ],
+        [
+            compiler.BlockOwnership { dead_on_entry: [], entry: entry_st.clone(), insts: io0 },
+            compiler.BlockOwnership { dead_on_entry: [], entry: entry_st.clone(), insts: io1 },
+            compiler.BlockOwnership { dead_on_entry: [], entry: entry_st, insts: [] },
+        ],
+    )
+    if std.mem.replace<Option<compiler.FnOwnership>>(mut f.counted, .None) is .Some(co) {
+        co.regs = rcs
+        f.counted = .Some(co)
+    }
+    (f, root_ii, lane0_load_ii, lane0_byte_r, lane0_src_r, lane0_idx_r)
+}
+
+test "quick_opt byte_load_merge: positive 4/8-byte LE merges across shapes, str, const, view, multi-use, and dual" {
+    let m = qo_bl_module()
+
+    // 1. All 4 tree shapes on `[u8]` (left, right, balanced, reversed) with Copy ownership.
+    for shape in 0u8..4u8 {
+        let (before, root_ii, _, _, _, idx0) =
+            qo_bl_build(false, 0u8, false, 0u64, shape, .IntAddNoWrap, true)
+        let old_nr = before.reg_types.len().to_u32()
+        let (f, res) = run_verified_quick_opt(m, before, .Some(1u64))
+        assert res.witnesses[0] is .ByteLoadMerge(w)
+            && w.block == 1u32 && w.root_inst == root_ii.to_u32()
+            && !w.is_u64 && w.src_reg == old_nr && w.index_reg == idx0
+        assert blc_t_count_load_le(f) == 1u64
+        assert f.reg_types.len() == before.reg_types.len() + 1u64
+        assert f.blocks[1].insts.len() < before.blocks[1].insts.len()
+    }
+
+    // 2. 4-byte `[u8]` with `ownership: .None` + `IntAddChecked`, and `view str` (`StrByte`).
+    for sk in [0u8, 3u8] {
+        let (before, _, _, _, _, _) = qo_bl_build(false, sk, false, 0u64, 0u8, .IntAddChecked, false)
+        let (f, _) = run_verified_quick_opt(m, before, .None)
+        assert blc_t_count_load_le(f) == 1u64
+    }
+
+    // 3. 8-byte `u64` LE merge on `[u8]`.
+    let (b64, r64, _, _, _, i64_r) = qo_bl_build(true, 0u8, false, 0u64, 0u8, .IntAddNoWrap, true)
+    let (f64, res64) = run_verified_quick_opt(m, b64, .Some(1u64))
+    assert res64.witnesses[0] is .ByteLoadMerge(w64) && w64.is_u64 && w64.root_inst == r64.to_u32() && w64.index_reg == i64_r
+    assert blc_t_count_load_le(f64) == 1u64
+
+    // 4. `str` (`StrByte`) — both shared `Read` register and per-lane `Read` register (no reg appended).
+    for sk in [1u8, 2u8] {
+        let (bs, _, _, _, sr0, _) = qo_bl_build(false, sk, false, 0u64, 0u8, .IntAddNoWrap, false)
+        let (fs, ress) = run_verified_quick_opt(m, bs, .Some(1u64))
+        assert ress.witnesses[0] is .ByteLoadMerge(ws) && ws.src_reg == sr0
+        assert fs.reg_types.len() == bs.reg_types.len()
+        assert blc_t_count_load_le(fs) == 1u64
+    }
+
+    // 5. Constant-index `b[0..4]` and `b[2..6]`.
+    for cb in [0u64, 2u64] {
+        let (bc, _, _, _, _, ic0) = qo_bl_build(false, 0u8, true, cb, 0u8, .IntAddNoWrap, true)
+        let (fc, resc) = run_verified_quick_opt(m, bc, .Some(1u64))
+        assert resc.witnesses[0] is .ByteLoadMerge(wc) && wc.index_reg == ic0
+        assert blc_t_count_load_le(fc) == 1u64
+    }
+
+    // 6. Multi-use `b[0]` leaf stays in `after` while root still becomes `LoadLe`.
+    let (bm, _, _, b0_reg, _, _) = qo_bl_build(false, 0u8, true, 0u64, 0u8, .IntAddNoWrap, true)
+    xor_return_with_byte(mut bm, b0_reg)
+    let (fm, _) = run_verified_quick_opt(m, bm, .None)
+    assert blc_t_count_load_le(fm) == 1u64
+    let kept_b0 = for inst in fm.blocks[1].insts {
+        if inst.op is .LoadPlace { dst, .. } && dst == b0_reg { break true }
+    } else { false }
+    assert kept_b0
+
+    // 6b. Multi-use `s.byte(i)` leaf on per-lane `str` (`keep_lane` skips kept lane 0, picks lane 1).
+    let (bms, _, _, s0_b, sr0_b, _) = qo_bl_build(false, 2u8, true, 0u64, 0u8, .IntAddNoWrap, false)
+    xor_return_with_byte(mut bms, s0_b)
+    let (fms, resms) = run_verified_quick_opt(m, bms, .None)
+    assert blc_t_count_load_le(fms) == 1u64
+    assert resms.witnesses[0] is .ByteLoadMerge(wms) && wms.src_reg != sr0_b
+
+    // 7. Two independent 4-byte merges in the same block (`b[0..4]` and `b[4..8]`).
+    let (fd, _, _, _, _, _) = qo_bl_build(false, 0u8, true, 0u64, 0u8, .IntAddNoWrap, true)
+    // Raise guard in bb0 from 4 to 8.
+    fd.blocks[0].insts[0].op = .Const { dst: 0u32, value: .Scalar { scalar: .U64, bits: 8u64 } }
+    let .Return { value: ret1, .. } = fd.blocks[1].term else { assert false; return }
+    let .Some(dco) = std.mem.replace<Option<compiler.FnOwnership>>(mut fd.counted, .None) else { assert false; return }
+    let d_insts = std.mem.replace<Vec<compiler.BirInst>>(mut fd.blocks[1].insts, [])
+    let d_ios = std.mem.replace<Vec<compiler.InstOwnership>>(mut dco.blocks[1].insts, [])
+    let acc2 = blc_t_append_le32(mut fd.reg_types, mut dco.regs, mut d_insts, mut d_ios, 4u64)
+    fd.blocks[1].insts = d_insts
+    dco.blocks[1].insts = d_ios
+    let r_sum = qo_bl_push_reg(mut fd.reg_types, mut dco.regs, 3u32, false)
+    fd.blocks[1].insts.push(qo_t_inst(.Binary { dst: r_sum, operand_ty: 3u32, op: .BitXor, lhs: ret1, rhs: acc2 }))
+    dco.blocks[1].insts.push(qo_t_io())
+    fd.blocks[1].term = .Return { value: r_sum, origin: .None }
+    fd.counted = .Some(dco)
+    let (fd_after, _) = run_verified_quick_opt(m, fd, .Some(2u64))
+    assert blc_t_count_load_le(fd_after) == 2u64
+}
+
+test "quick_opt byte_load_merge: negative disqualifications" {
+    let m = qo_bl_module()
+
+    // 1. Any leaf `bounds: .Checked` -> unchanged.
+    let (fc, _, l0_ii, _, _, _) = qo_bl_build(false, 0u8, true, 0u64, 0u8, .IntAddNoWrap, false)
+    if fc.blocks[1].insts[l0_ii].op is .LoadPlace { dst, place } {
+        let .Index { index, elem_ty, .. } = place.projections[0] else { assert false; return }
+        fc.blocks[1].insts[l0_ii].op = .LoadPlace { dst, place: compiler.BirPlace { root: place.root, projections: [.Index { index, elem_ty, bounds: .Checked }] } }
+    }
+    assert !quick_opt_byte_load_merge(m, mut fc).changed
+
+    // 2. Wrapping offset `IntAddWrap` -> unchanged.
+    let (fw, _, _, _, _, _) = qo_bl_build(false, 0u8, false, 0u64, 0u8, .IntAddWrap, false)
+    assert !quick_opt_byte_load_merge(m, mut fw).changed
+
+    // 3. Constant offset overflow (`u64.MAX, 0, 1, 2`) -> unchanged.
+    let (fov, _, _, _, _, iov0) = qo_bl_build(false, 0u8, true, 0u64, 0u8, .IntAddNoWrap, false)
+    for ii in 0..fov.blocks[1].insts.len() {
+        if fov.blocks[1].insts[ii].op is .Const { dst, .. } && dst == iov0 {
+            fov.blocks[1].insts[ii].op = .Const { dst, value: .Scalar { scalar: .U64, bits: std.u64.MAX } }
+        }
+    }
+    assert !quick_opt_byte_load_merge(m, mut fov).changed
+
+    // 4. Duplicate lane index (`0, 1, 2, 2`) -> unchanged.
+    let (fdup, _, _, _, _, _) = qo_bl_build(false, 0u8, true, 0u64, 0u8, .IntAddNoWrap, false)
+    for ii in 0..fdup.blocks[1].insts.len() {
+        if fdup.blocks[1].insts[ii].op is .Const { dst, value: .Scalar { scalar: .U64, bits: 3u64 } } {
+            fdup.blocks[1].insts[ii].op = .Const { dst, value: .Scalar { scalar: .U64, bits: 2u64 } }
+        }
+    }
+    assert !quick_opt_byte_load_merge(m, mut fdup).changed
+
+    // 5. Wrong shift (`<< 7` instead of `<< 8`) -> unchanged.
+    let (fsh, _, _, _, _, _) = qo_bl_build(false, 0u8, true, 0u64, 0u8, .IntAddNoWrap, false)
+    for ii in 0..fsh.blocks[1].insts.len() {
+        if fsh.blocks[1].insts[ii].op is .Const { dst, value: .Scalar { scalar: .U32, bits: 8u64 } } {
+            fsh.blocks[1].insts[ii].op = .Const { dst, value: .Scalar { scalar: .U32, bits: 7u64 } }
+        }
+    }
+    assert !quick_opt_byte_load_merge(m, mut fsh).changed
+
+    // 6. Big-endian order (`b[3], b[2], b[1], b[0]` with shifts `0, 8, 16, 24`) -> unchanged.
+    let (fbe, _, _, _, _, _) = qo_bl_build(false, 0u8, true, 0u64, 0u8, .IntAddNoWrap, false)
+    for ii in 0..fbe.blocks[1].insts.len() {
+        if fbe.blocks[1].insts[ii].op is .Const { dst, value: .Scalar { scalar: .U64, bits } } && bits <= 3u64 {
+            fbe.blocks[1].insts[ii].op = .Const { dst, value: .Scalar { scalar: .U64, bits: 3u64 - bits } }
+        }
+    }
+    assert !quick_opt_byte_load_merge(m, mut fbe).changed
+
+    // 7. Different `src` slot on lane 0 -> unchanged.
+    let (fds, _, l0_ds, _, _, _) = qo_bl_build(false, 0u8, true, 0u64, 0u8, .IntAddNoWrap, false)
+    fds.slots.push(qo_t_slot(1u32, "other", 8u32, .ParamBorrow))
+    fds.params.push(compiler.BirParam { name: "other", slot: 1u32, ty: 8u32, convention: .Read })
+    let ds_co = take_counted(mut fds)
+    ds_co.slots.push(qo_t_rc())
+    for bi in 0..ds_co.blocks.len() { ds_co.blocks[bi].entry.push(.Init) }
+    fds.counted = .Some(ds_co)
+    if fds.blocks[1].insts[l0_ds].op is .LoadPlace { dst, place } {
+        fds.blocks[1].insts[l0_ds].op = .LoadPlace { dst, place: compiler.BirPlace { root: 1u32, projections: place.projections.clone() } }
+    }
+    assert !quick_opt_byte_load_merge(m, mut fds).changed
+
+    // 8. Intervening `Call` -> unchanged.
+    let (fcall, r_call, _, _, _, _) = qo_bl_build(false, 0u8, true, 0u64, 0u8, .IntAddNoWrap, false)
+    let ru_call = fcall.reg_types.len().to_u32()
+    let call_op = compiler.BirOp.Call { dst: ru_call, callee: 1u32, args: [] }
+    insert_counted_inst(mut fcall, 1u64, r_call, 0u32, call_op, qo_t_io())?
+    assert !quick_opt_byte_load_merge(m, mut fcall).changed
+
+    // 9. Intervening `StorePlace` -> unchanged.
+    let (fst, r_st, _, _, _, _) = qo_bl_build(false, 0u8, true, 0u64, 0u8, .IntAddNoWrap, false)
+    fst.slots.push(qo_t_slot(1u32, "tmp", 4u32, .Local))
+    let rk_st = fst.reg_types.len().to_u32()
+    fst.reg_types.push(4u32)
+    fst.blocks[1].insts.insert(r_st, qo_t_inst(.StorePlace { place: qo_t_place(1u32), src: rk_st }))?
+    fst.blocks[1].insts.insert(r_st, qo_t_inst(.Const { dst: rk_st, value: .Scalar { scalar: .U64, bits: 1u64 } }))?
+    let st_co = take_counted(mut fst)
+    st_co.slots.push(qo_t_rc())
+    st_co.regs.push(qo_t_rc())
+    for bi in 0..st_co.blocks.len() { st_co.blocks[bi].entry.push(.Init) }
+    st_co.blocks[1].insts.insert(r_st, qo_t_io())?
+    st_co.blocks[1].insts.insert(r_st, qo_t_io())?
+    fst.counted = .Some(st_co)
+    assert !quick_opt_byte_load_merge(m, mut fst).changed
+
+    // 10. `index_reg` in `dead_uses` before `root_inst` -> unchanged.
+    let (fdi, r_di, _, _, _, idx_di) = qo_bl_build(false, 0u8, true, 0u64, 0u8, .IntAddNoWrap, false)
+    set_dead_uses(mut fdi, 1u64, r_di - 1u64, [idx_di])
+    assert !quick_opt_byte_load_merge(m, mut fdi).changed
+
+    // 11. `src_reg` in `dead_uses` of an intervening non-elided `StrLen` -> unchanged.
+    let (fdsr, r_dsr, _, _, sr_dsr, _) = qo_bl_build(false, 1u8, true, 0u64, 0u8, .IntAddNoWrap, false)
+    let rl_tmp = fdsr.reg_types.len().to_u32()
+    let dsr_io = qo_t_io()
+    dsr_io.dead_uses = [sr_dsr]
+    insert_counted_inst(mut fdsr, 1u64, r_dsr, 4u32, .StrLen { dst: rl_tmp, src: sr_dsr }, dsr_io)?
+    assert !quick_opt_byte_load_merge(m, mut fdsr).changed
+
+    // 12. Unsupported source types `[u16]` and `buf<u8>` -> unchanged.
+    let (fu16, _, _, _, _, _) = qo_bl_build(false, 4u8, true, 0u64, 0u8, .IntAddNoWrap, false)
+    assert !quick_opt_byte_load_merge(m, mut fu16).changed
+    let (fbuf, _, _, _, _, _) = qo_bl_build(false, 5u8, true, 0u64, 0u8, .IntAddNoWrap, false)
+    assert !quick_opt_byte_load_merge(m, mut fbuf).changed
+}
+
+test "quick_opt byte_load_merge: adversarial validator checks" {
+    let m = qo_bl_module()
+    let (before, root_ii, l0_ii, _, _, idx0) = qo_bl_build(false, 0u8, true, 0u64, 0u8, .IntAddNoWrap, true)
+    let after = before.clone()
+    let res = quick_opt_byte_load_merge(m, mut after)
+    assert res.changed
+    let .ByteLoadMerge(good_w) = res.witnesses[0] else { assert false; return }
+
+    // 1. Forged `src_reg`, `index_reg`, `is_u64` mismatch -> InvalidWitness.
+    let w_bad_src: Vec<RewriteWitness> = [.ByteLoadMerge(ByteLoadMergeWitness { src_reg: 0u32, ..good_w })]
+    assert check_bir_rewrite(m, before, after, w_bad_src) == .Some(.InvalidWitness)
+    let w_bad_idx: Vec<RewriteWitness> = [.ByteLoadMerge(ByteLoadMergeWitness { index_reg: 0u32, ..good_w })]
+    assert check_bir_rewrite(m, before, after, w_bad_idx) == .Some(.InvalidWitness)
+    let w_bad_u64: Vec<RewriteWitness> = [.ByteLoadMerge(ByteLoadMergeWitness { is_u64: true, ..good_w })]
+    assert check_bir_rewrite(m, before, after, w_bad_u64) == .Some(.InvalidWitness)
+
+    // 1b. Forged `src_reg` mismatch on `StrByte` mode -> InvalidWitness.
+    let (bs_adv, _, _, _, sr_adv, _) = qo_bl_build(false, 1u8, true, 0u64, 0u8, .IntAddNoWrap, false)
+    let as_adv = bs_adv.clone()
+    let ress_adv = quick_opt_byte_load_merge(m, mut as_adv)
+    assert ress_adv.changed
+    let .ByteLoadMerge(ws_good) = ress_adv.witnesses[0] else { assert false; return }
+    assert ws_good.src_reg == sr_adv
+    let ws_bad: Vec<RewriteWitness> = [.ByteLoadMerge(ByteLoadMergeWitness { src_reg: sr_adv + 1u32, ..ws_good })]
+    assert check_bir_rewrite(m, bs_adv, as_adv, ws_bad) == .Some(.InvalidWitness)
+
+    // 2. Wrong type on appended `src_reg` -> SlotMismatch; extra unwitnessed reg -> InvalidWitness.
+    let a_ty = after.clone()
+    a_ty.reg_types[good_w.src_reg.to_u64()] = 4u32
+    assert check_bir_rewrite(m, before, a_ty, res.witnesses) == .Some(.SlotMismatch)
+    let a_extra = after.clone()
+    a_extra.reg_types.push(4u32)
+    if std.mem.replace<Option<compiler.FnOwnership>>(mut a_extra.counted, .None) is .Some(co) { co.regs.push(qo_t_rc()); a_extra.counted = .Some(co) }
+    assert check_bir_rewrite(m, before, a_extra, res.witnesses) == .Some(.InvalidWitness)
+
+    // 3. Forged elision of a non-DAG instruction -> SideEffectMismatch.
+    let a_drop = after.clone()
+    let _ = a_drop.blocks[1].insts.remove(0u64)?
+    if std.mem.replace<Option<compiler.FnOwnership>>(mut a_drop.counted, .None) is .Some(co) { let _ = co.blocks[1].insts.remove(0u64)?; a_drop.counted = .Some(co) }
+    assert check_bir_rewrite(m, before, a_drop, res.witnesses) == .Some(.SideEffectMismatch)
+
+    // 4. Forged elision of a 2-use leaf -> SideEffectMismatch.
+    let (bm, _, _, b0_reg, _, _) = qo_bl_build(false, 0u8, true, 0u64, 0u8, .IntAddNoWrap, true)
+    xor_return_with_byte(mut bm, b0_reg)
+    let am = bm.clone()
+    let resm = quick_opt_byte_load_merge(m, mut am)
+    assert resm.changed
+    let drop_idx: u64 = for ii in 0..am.blocks[1].insts.len() {
+        if am.blocks[1].insts[ii].op is .LoadPlace { dst, .. } && dst == b0_reg { break ii }
+    } else { assert false; 0u64 }
+    let _ = am.blocks[1].insts.remove(drop_idx)?
+    if std.mem.replace<Option<compiler.FnOwnership>>(mut am.counted, .None) is .Some(co) { let _ = co.blocks[1].insts.remove(drop_idx)?; am.counted = .Some(co) }
+    assert check_bir_rewrite(m, bm, am, resm.witnesses) == .Some(.SideEffectMismatch)
+
+    // 5. Forged witness when a leaf is `bounds: .Checked` -> InvalidWitness.
+    let b_chk = before.clone()
+    if b_chk.blocks[1].insts[l0_ii].op is .LoadPlace { dst, place } {
+        let .Index { index, elem_ty, .. } = place.projections[0] else { assert false; return }
+        b_chk.blocks[1].insts[l0_ii].op = .LoadPlace { dst, place: compiler.BirPlace { root: place.root, projections: [.Index { index, elem_ty, bounds: .Checked }] } }
+    }
+    assert check_bir_rewrite(m, b_chk, after, res.witnesses) == .Some(.InvalidWitness)
+
+    // 6. Forged witness with intervening `Call` -> InvalidWitness.
+    let b_call = before.clone()
+    let ru = b_call.reg_types.len().to_u32()
+    let b_call_op = compiler.BirOp.Call { dst: ru, callee: 1u32, args: [] }
+    insert_counted_inst(mut b_call, 1u64, root_ii, 0u32, b_call_op, qo_t_io())?
+    let a_call = b_call.clone()
+    let w_call: Vec<RewriteWitness> = [.ByteLoadMerge(ByteLoadMergeWitness {
+        block: 1u32, root_inst: (root_ii + 1u64).to_u32(), is_u64: false, src_reg: ru + 1u32, index_reg: idx0,
+    })]
+    assert check_bir_rewrite(m, b_call, a_call, w_call) == .Some(.InvalidWitness)
+
+    // 7. Mixed `Sroa` + `ByteLoadMerge` -> InvalidWitness; duplicate witness -> InvalidWitness.
+    let w_mix: Vec<RewriteWitness> = [
+        .Sroa(SroaWitness { old_slot: 0u32, field_slots: [] }),
+        .ByteLoadMerge(good_w),
+    ]
+    assert check_bir_rewrite(m, before, after, w_mix) == .Some(.InvalidWitness)
+    let w_mix_jtm: Vec<RewriteWitness> = [
+        jump_to_match_witness(0u32, 1u32, 2u32, 0u32), .ByteLoadMerge(good_w),
+    ]
+    assert check_bir_rewrite(m, before, after, w_mix_jtm) == .Some(.InvalidWitness)
+    let w_dup: Vec<RewriteWitness> = [.ByteLoadMerge(good_w), .ByteLoadMerge(good_w)]
+    assert check_bir_rewrite(m, before, after, w_dup) == .Some(.InvalidWitness)
+
+    // 7b. Mixed per-lane `str` `.Read` + owning `.Copy` lane: never elide the `.Copy` lane's
+    // `StrByte` (which carries its `dead_uses`/`single_use_dead` release), and reject a forged
+    // `after` that drops that `StrByte` while keeping its `.Copy` `LoadPlace`.
+    for copy_lane in [0u64, 3u64] {
+        let (bmix, _, _, _, _, _) = qo_bl_build(false, 2u8, true, 0u64, 0u8, .IntAddNoWrap, false)
+        let r_own: u32 = std.u32.MAX
+        let sb_seen: u64 = 0u64
+        for ii in 0..bmix.blocks[1].insts.len() {
+            if bmix.blocks[1].insts[ii].op is .StrByte { src, .. } {
+                if sb_seen == copy_lane {
+                    r_own = src
+                    break
+                }
+                sb_seen += 1u64
+            }
+        }
+        assert r_own != std.u32.MAX
+        let sp = qo_t_place(0u32)
+        for ii in 0..bmix.blocks[1].insts.len() {
+            if bmix.blocks[1].insts[ii].op is .LoadPlace { dst, .. } && dst == r_own {
+                bmix.blocks[1].insts[ii].ownership = .Some(.Copy { dst: r_own, access: .Root { at: sp } })
+                break
+            }
+        }
+        let .Some(mco) = std.mem.replace<Option<compiler.FnOwnership>>(mut bmix.counted, .None) else { assert false; return }
+        mco.regs[r_own.to_u64()] = compiler.RcFlags { borrowed: false, needs_zero: false }
+        bmix.counted = .Some(mco)
+
+        let (amix, resmix) = run_verified_quick_opt(m, bmix, .None)
+        assert blc_t_count_load_le(amix) == 1u64
+        assert resmix.witnesses[0] is .ByteLoadMerge(wmix) && wmix.src_reg != r_own
+        let .Some(amco) = amix.counted else { assert false; return }
+        let kept_copy_load = false
+        let kept_copy_sb_ii: u64 = std.u64.MAX
+        for ii in 0..amix.blocks[1].insts.len() {
+            match amix.blocks[1].insts[ii].op {
+                .LoadPlace { dst, .. } if dst == r_own => { kept_copy_load = true }
+                .StrByte { src, .. } if src == r_own => {
+                    let io = amco.blocks[1].insts[ii]
+                    assert cbr_u32_vec_contains(io.dead_uses, r_own)
+                    assert cbr_u32_vec_contains(io.single_use_dead, r_own)
+                    kept_copy_sb_ii = ii
+                }
+                _ => ()
+            }
+        }
+        assert kept_copy_load && kept_copy_sb_ii != std.u64.MAX
+
+        // Forged `after` dropping the owning `.Copy` lane's `StrByte` while keeping its `LoadPlace`.
+        let a_leak = amix.clone()
+        let _ = a_leak.blocks[1].insts.remove(kept_copy_sb_ii)?
+        let lco = take_counted(mut a_leak)
+        let _ = lco.blocks[1].insts.remove(kept_copy_sb_ii)?
+        a_leak.counted = .Some(lco)
+        assert check_bir_rewrite(m, bmix, a_leak, resmix.witnesses) == .Some(.SideEffectMismatch)
+    }
+
+    // 8. Forged `LoadLe { bounds: .Checked }` -> SideEffectMismatch; uncounted -> VerifierFailed.
+    let a_chk = after.clone()
+    let last_ii = a_chk.blocks[1].insts.len() - 1u64
+    if a_chk.blocks[1].insts[last_ii].op is .LoadLe { dst, is_u64, src, index, .. } {
+        a_chk.blocks[1].insts[last_ii].op = .LoadLe { dst, is_u64, src, index, bounds: .Checked }
+    }
+    assert check_bir_rewrite(m, before, a_chk, res.witnesses) == .Some(.SideEffectMismatch)
+    let b_nc = before.clone()
+    let a_nc = after.clone()
+    b_nc.counted = .None
+    a_nc.counted = .None
+    assert check_bir_rewrite(m, b_nc, a_nc, res.witnesses) == .Some(.VerifierFailed)
+}
+
+test "quick_opt byte_load_merge: fires on real K2-compiled rd32, rd64, rd32_const, rd32_if, rd32_str and emits on x86_64 + aarch64" {
+    provide { std.os.Libc } {
+        let std_rt = "namespace std.rt;\nfn buf_copy_val_aligned(old_data: u64, alloc_len: u64, copy_len: u64, elem_size: u64, elem_align: u64, site: u64) -> (u64, u64, u64) { (0u64, 0u64, 0u64) }\nfn buf_flush() {}\nfn buf_free_sized(a: u64, b: u64) { let _ = a; let _ = b }\nfn str_clone_val(data: u64, len: u64, cap: u64) -> (u64, u64, u64) { (0u64, 0u64, 0u64) }\nfn str_free_val(data: u64, cap: u64) {}\n"
+        let std_num = "namespace std.u8;\npub fn std.u8.to_u32(x: u8) -> u32 = @intrinsic(\"cast\");\npub fn std.u8.to_u64(x: u8) -> u64 = @intrinsic(\"cast\");\n"
+        let std_text = "namespace std.text;\npub fn std.text.byte(s: str, i: u64) -> u8 = @intrinsic(\"str_byte\");\n"
+        let src_slice = """
+namespace bl_real;
+fn rd32(b: [u8], i: u64) -> u32 requires i + 4u64 <= b.len {
+    b[i].to_u32() | (b[i + 1u64].to_u32() << 8u32) | (b[i + 2u64].to_u32() << 16u32) | (b[i + 3u64].to_u32() << 24u32)
+}
+fn rd32_if(b: [u8], i: u64) -> u32 {
+    if b.len >= 4u64 && i <= b.len - 4u64 {
+        b[i].to_u32() | (b[i + 1u64].to_u32() << 8u32) | (b[i + 2u64].to_u32() << 16u32) | (b[i + 3u64].to_u32() << 24u32)
+    } else { 0u32 }
+}
+fn rd64(b: [u8], i: u64) -> u64 requires i + 8u64 <= b.len {
+    b[i].to_u64() | (b[i + 1u64].to_u64() << 8u64) | (b[i + 2u64].to_u64() << 16u64) | (b[i + 3u64].to_u64() << 24u64)
+        | (b[i + 4u64].to_u64() << 32u64) | (b[i + 5u64].to_u64() << 40u64) | (b[i + 6u64].to_u64() << 48u64) | (b[i + 7u64].to_u64() << 56u64)
+}
+fn rd32_const(b: [u8]) -> u32 requires 4u64 <= b.len {
+    b[0u64].to_u32() | (b[1u64].to_u32() << 8u32) | (b[2u64].to_u32() << 16u32) | (b[3u64].to_u32() << 24u32)
+}
+fn rd32_off(b: [u8], i: u64) -> u32 requires i + 8u64 <= b.len {
+    b[i + 4u64].to_u32() | (b[i + 5u64].to_u32() << 8u32) | (b[i + 6u64].to_u32() << 16u32) | (b[i + 7u64].to_u32() << 24u32)
+}
+fn rd32_lt3(b: [u8], i: u64) -> u32 requires i + 3u64 < b.len {
+    b[i].to_u32() | (b[i + 1u64].to_u32() << 8u32) | (b[i + 2u64].to_u32() << 16u32) | (b[i + 3u64].to_u32() << 24u32)
+}
+@export("bl_real_entry") fn entry(b: [u8]) -> u8 {
+    if b.len < 8u64 { return 1u8 }
+    let x = rd32(b, 0u64) + rd32_if(b, 0u64) + rd32_const(b) + rd32_off(b, 0u64) + rd32_lt3(b, 0u64)
+    let y = rd64(b, 0u64)
+    if x > 0u32 && y > 0u64 { 0u8 } else { 1u8 }
+}
+"""
+        let src_str = """
+namespace bl_real_s;
+fn rd32_str(s: str, i: u64) -> u32 requires i + 4u64 <= s.len {
+    std.text.byte(s, i).to_u32() | (std.text.byte(s, i + 1u64).to_u32() << 8u32) | (std.text.byte(s, i + 2u64).to_u32() << 16u32) | (std.text.byte(s, i + 3u64).to_u32() << 24u32)
+}
+fn rd32_str_const(s: str) -> u32 requires 4u64 <= s.len {
+    std.text.byte(s, 0u64).to_u32() | (std.text.byte(s, 1u64).to_u32() << 8u32) | (std.text.byte(s, 2u64).to_u32() << 16u32) | (std.text.byte(s, 3u64).to_u32() << 24u32)
+}
+fn main() -> u8 {
+    if rd32_str("abcdefgh", 0u64) + rd32_str_const("abcdefgh") > 0u32 { 0u8 } else { 1u8 }
+}
+"""
+        for target in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            let HdrClosed { bundle: closed_b, .. } = hdr_k2_close([
+                ("std/rt_stubs.blood", std_rt.clone()),
+                ("std/num.blood", std_num.clone()),
+                ("src/main.blood", src_slice.clone()),
+            ], "bl_real", target, [])?
+            closed_b.rt_mode = .Resident
+            let labels_b = dev_closure_labels(closed_b)?
+            let cc = CcIdentity { version: "0", target: target.clone(), flags: [] }
+            let emitter = compiler.unit_emitter_id(blood.Hash.def(ed_hash(9908)), "")?
+            let (_, inp_b, _, _) = emit_build_direct_input(closed_b, blood.drive_core.EmitPurpose.Dev, "/usr/bin/clang", cc, "/tmp/qo-bl-unused", emitter, 1, .None)?
+            let ctx_b = emit_direct_worker_ctx_from_table(move inp_b.table.clone())?
+            let seen_b: u64 = 0u64
+            for u in inp_b.fn_units.values_view() {
+                let owner = labels_b.owner.get(u.id) ?? ""
+                if !std.text.contains(owner, "bl_real.rd") { continue }
+                let want_u64 = owner == "app:bl_real.rd64"
+                let (uin, _) = dev_unit_input(ctx_b, u)?
+                let before = uin.function.clone()
+                let opt = run_quick_opt_unit(mut uin)
+                assert opt.changed && opt.witnesses.len() == 1u64
+                assert opt.witnesses[0] is .ByteLoadMerge(w) && w.is_u64 == want_u64
+                assert blc_t_count_load_le(uin.function) == 1u64
+                verify_and_emit_unit(ctx_b, u, uin, before, opt.witnesses)?
+                let (step_uin, _) = dev_unit_input(ctx_b, u)?
+                step_uin.steps = .Own { limit: 1000u64 }
+                let step_before = step_uin.function.clone()
+                let _ = dev_unit_image(mut step_uin)?
+                let ba: Vec<u8> = []
+                let bb: Vec<u8> = []
+                bind.Pack.pack(step_before, mut ba.items)
+                bind.Pack.pack(step_uin.function, mut bb.items)
+                assert ba.len() == bb.len()
+                seen_b += 1u64
+            }
+            assert seen_b == 6u64
+
+            let (closed_s, _) = ed_k2_close_files([
+                ("std/rt_stubs.blood", std_rt.clone()),
+                ("std/num.blood", std_num.clone()),
+                ("std/text.blood", std_text.clone()),
+                ("src/main.blood", src_str.clone()),
+            ], "bl_real_s.main", target)?
+            closed_s.rt_mode = .Resident
+            let labels_s = dev_closure_labels(closed_s)?
+            let (_, inp_s, _, _) = emit_build_direct_input(closed_s, blood.drive_core.EmitPurpose.Dev, "/usr/bin/clang", cc, "/tmp/qo-bl-unused", emitter, 1, .None)?
+            let ctx_s = emit_direct_worker_ctx_from_table(move inp_s.table.clone())?
+            let seen_s: u64 = 0u64
+            for u in inp_s.fn_units.values_view() {
+                let owner = labels_s.owner.get(u.id) ?? ""
+                if !std.text.contains(owner, "bl_real_s.rd32_str") { continue }
+                let (uin, _) = dev_unit_input(ctx_s, u)?
+                let before = uin.function.clone()
+                let opt = run_quick_opt_unit(mut uin)
+                assert opt.changed && opt.witnesses.len() == 1u64
+                assert opt.witnesses[0] is .ByteLoadMerge(w) && !w.is_u64
+                assert uin.function.reg_types.len() == before.reg_types.len()
+                assert blc_t_count_load_le(uin.function) == 1u64
+                verify_and_emit_unit(ctx_s, u, uin, before, opt.witnesses)?
+                seen_s += 1u64
+            }
+            assert seen_s == 2u64
+        }
+    }
+}
+
+test "quick_opt jtm: deduplicates >= 32 narrow Maybe slots across multiple threaded preds" {
+    let m = qo_jtm_t_module()
+    let before = qo_jtm_t_slot_switch(false)
+    let n_narrow: u64 = 40u64
+    let half: u64 = 20u64
+    // Extra i64 constant regs for bb1 (r8) and bb2 (r9).
+    append_counted_inst(mut before, 1u64, .Some(2u32), .Const {
+        dst: 8u32, value: .Scalar { scalar: .I64, bits: 1u64 },
+    })
+    append_counted_inst(mut before, 2u64, .Some(2u32), .Const {
+        dst: 9u32, value: .Scalar { scalar: .I64, bits: 2u64 },
+    })
+    let o = take_counted(mut before)
+    // Slots 1..=20 are initialized only in bb1; slots 21..=40 only in bb2; all 40 are Maybe at bb3.
+    for k in 0u64..n_narrow {
+        let sid = (1u64 + k).to_u32()
+        before.slots.push(qo_t_slot(sid, "n${k}", 2u32, .Local))
+        o.slots.push(qo_t_rc())
+        for bi in 0u64..3u64 { o.blocks[bi].entry.push(.Uninit) }
+        for bi in 3u64..7u64 { o.blocks[bi].entry.push(.Maybe) }
+        let sio = il_t_io_ch(sid, .Init)
+        if k < half {
+            before.blocks[1].insts.push(qo_t_inst(.StorePlace { place: qo_t_place(sid), src: 8u32 }))
+            o.blocks[1].insts.push(sio)
+        } else {
+            before.blocks[2].insts.push(qo_t_inst(.StorePlace { place: qo_t_place(sid), src: 9u32 }))
+            o.blocks[2].insts.push(sio)
+        }
+    }
+    // Slot 41 stays Uninit everywhere and must not be altered.
+    let keep_sid = (1u64 + n_narrow).to_u32()
+    before.slots.push(qo_t_slot(keep_sid, "keep", 2u32, .Local))
+    o.slots.push(qo_t_rc())
+    for bi in 0u64..7u64 { o.blocks[bi].entry.push(.Uninit) }
+    before.counted = .Some(o)
+
+    let f = before.clone()
+    let res = quick_opt_jump_to_match(m, mut f)
+    assert res.changed && res.witnesses.len() == 2u64
+    assert f.blocks[1].term is .Jump { target: t1 } && t1 == 4u32
+    assert f.blocks[2].term is .Jump { target: t2 } && t2 == 6u32
+    let .Some(own) = f.counted else { assert false; return }
+    assert own.blocks[4].entry[0] is .Init && own.blocks[6].entry[0] is .Init
+    for k in 0u64..n_narrow {
+        let su = 1u64 + k
+        if k < half {
+            assert own.blocks[4].entry[su] is .Init
+            assert own.blocks[6].entry[su] is .Uninit
+        } else {
+            assert own.blocks[4].entry[su] is .Uninit
+            assert own.blocks[6].entry[su] is .Init
+        }
+    }
+    assert own.blocks[4].entry[1u64 + n_narrow] is .Uninit
+    assert own.blocks[6].entry[1u64 + n_narrow] is .Uninit
+    assert check_bir_rewrite(m, before, f, res.witnesses) is .None
+}
+
+priv fn qo_jtm_t_plan(
+    pred_bb: u32, join_bb: u32, arm_bb: u32, target_bb: u32, is_take_chain: bool, used_tramp: bool,
+) -> QoJtmPlan {
+    QoJtmPlan {
+        pred_bb,
+        join_bb,
+        arm_bb,
+        target_bb,
+        variant_idx: 0u32,
+        is_take_chain,
+        used_tramp,
+        elide_make: false,
+        make_ii: 0u64,
+        store_ii: 0u64,
+        field_regs: [],
+        binds: [],
+        narrow_slots: [],
+    }
+}
+
+test "quick_opt jtm: incremental filter preserves cascading conflicts, snapshots, and enum cache" {
+    let m = qo_jtm_t_module()
+
+    // 1. Round-snapshot `join_cnt` chain (`bb1->bb2->bb3->bb4`), empty input, `.None` join, and
+    // mutual `tramp_cnt` cycle. Both middle plans drop in round 1 because `join_cnt` is updated
+    // only after scanning the full round.
+    let f_snap = il_t_fn(
+        0u32,
+        [],
+        0u32,
+        [],
+        [],
+        [
+            qo_t_block(0u32, [], .Jump { target: 1u32 }),
+            qo_t_block(1u32, [], .Jump { target: 2u32 }),
+            qo_t_block(2u32, [], .Jump { target: 3u32 }),
+            qo_t_block(3u32, [], .Jump { target: 4u32 }),
+            qo_t_block(4u32, [], .Trap { kind: .AssertionFailed, origin: .None }),
+            qo_t_block(5u32, [], .Trap { kind: .AssertionFailed, origin: .None }),
+            qo_t_block(6u32, [], .Jump { target: 4u32 }),
+        ],
+        [compiler.BlockOwnership { dead_on_entry: [], entry: [], insts: [] } for _ in 0u64..7u64],
+    )
+    let .Some(own_snap) = f_snap.counted else { assert false; return }
+    let st_snap = cbr_jtm_t_stats([])
+    let ctx_snap = QoJtmCtx { m, f: f_snap, own: own_snap, stats: st_snap }
+    let joins_snap: Vec<Option<CbrJtmJoin>> = Vec.filled(7u64, .None)
+    joins_snap[2] = .Some(cbr_jtm_t_join(.Reg, 0u32, std.u32.MAX))
+    joins_snap[3] = .Some(cbr_jtm_t_join(.Reg, 0u32, std.u32.MAX))
+    joins_snap[4] = .Some(cbr_jtm_t_join(.Reg, 0u32, std.u32.MAX))
+    assert qo_jtm_filter_plans(ctx_snap, joins_snap, []) is .None
+    assert qo_jtm_filter_plans(
+        ctx_snap,
+        joins_snap,
+        [qo_jtm_t_plan(0u32, 1u32, 5u32, 5u32, false, false)],
+    ) is .None
+    let plans_snap: Vec<QoJtmPlan> = [
+        qo_jtm_t_plan(1u32, 2u32, 5u32, 5u32, false, false),
+        qo_jtm_t_plan(2u32, 3u32, 5u32, 5u32, false, false),
+        qo_jtm_t_plan(3u32, 4u32, 5u32, 5u32, false, false),
+        qo_jtm_t_plan(6u32, 4u32, 5u32, 5u32, false, false),
+    ]
+    let .Some((act_s, kept_s)) = qo_jtm_filter_plans(ctx_snap, joins_snap, plans_snap) else { assert false; return }
+    assert kept_s == 2u64 && act_s[0] && !act_s[1] && !act_s[2] && act_s[3]
+    let plans_cyc: Vec<QoJtmPlan> = [
+        qo_jtm_t_plan(1u32, 2u32, 3u32, 5u32, false, true),
+        qo_jtm_t_plan(3u32, 4u32, 1u32, 5u32, false, true),
+    ]
+    assert qo_jtm_filter_plans(ctx_snap, joins_snap, plans_cyc) is .None
+
+    // 2. Three-round cascading drop driven by `pred_count_after` reverting `1 -> 2` across
+    // multi-arm `.TakeChain` `Switch` joins with duplicate targets, entry/self/OOB targets, and
+    // mismatched `ExtractEnumField` operands. Plan 3 (`arm=1`) drops plan 0 in round 1; reverting
+    // plan 0 bumps `bb2` to 2 preds and drops plan 1 in round 2; reverting plan 1 bumps `bb4` to
+    // 2 preds and drops plan 2 in round 3; plan 3 survives.
+    let f_casc = il_t_fn(
+        0u32,
+        [],
+        0u32,
+        [],
+        [3u32, 3u32, 3u32, 3u32, 3u32],
+        [
+            qo_t_block(0u32, [
+                qo_t_inst(.ExtractEnumField { dst: 4u32, enum_hash: 1u32, variant_idx: 0u32, field_idx: 0u64, src: 1u32 }),
+            ], .Trap { kind: .AssertionFailed, origin: .None }),
+            qo_t_block(1u32, [], .Jump { target: 2u32 }),
+            qo_t_block(2u32, [
+                qo_t_inst(.ExtractEnumField { dst: 4u32, enum_hash: 1u32, variant_idx: 0u32, field_idx: 0u64, src: 1u32 }),
+                qo_t_inst(.ExtractEnumField { dst: 4u32, enum_hash: 1u32, variant_idx: 0u32, field_idx: 1u64, src: 1u32 }),
+            ], .Trap { kind: .AssertionFailed, origin: .None }),
+            qo_t_block(3u32, [], .Jump { target: 4u32 }),
+            qo_t_block(4u32, [
+                qo_t_inst(.ExtractEnumField { dst: 4u32, enum_hash: 2u32, variant_idx: 0u32, field_idx: 0u64, src: 2u32 }),
+            ], make_u8_switch(0u32, [(0u64, 0u32), (1u64, 2u32), (2u64, 2u32), (3u64, 99u32)], 2u32)),
+            qo_t_block(5u32, [], .Jump { target: 6u32 }),
+            qo_t_block(6u32, [], make_u8_switch(
+                0u32, [(0u64, 4u32), (1u64, 4u32), (2u64, 6u32), (3u64, 0u32)], 4u32,
+            )),
+            qo_t_block(7u32, [], .Jump { target: 8u32 }),
+            qo_t_block(8u32, [
+                qo_t_inst(.ExtractEnumField { dst: 4u32, enum_hash: 3u32, variant_idx: 0u32, field_idx: 0u64, src: 3u32 }),
+            ], make_u8_switch(0u32, [(0u64, 8u32), (1u64, 9u32), (2u64, 9u32)], 10u32)),
+            qo_t_block(9u32, [
+                qo_t_inst(.ExtractEnumField { dst: 4u32, enum_hash: 3u32, variant_idx: 0u32, field_idx: 0u64, src: 3u32 }),
+                qo_t_inst(.ExtractEnumField { dst: 4u32, enum_hash: 1u32, variant_idx: 0u32, field_idx: 0u64, src: 3u32 }),
+                qo_t_inst(.ExtractEnumField { dst: 4u32, enum_hash: 3u32, variant_idx: 0u32, field_idx: 0u64, src: 1u32 }),
+            ], .Trap { kind: .AssertionFailed, origin: .None }),
+            qo_t_block(10u32, [], .Trap { kind: .AssertionFailed, origin: .None }),
+        ],
+        [compiler.BlockOwnership { dead_on_entry: [], entry: [], insts: [] } for _ in 0u64..11u64],
+    )
+    let .Some(own_c) = f_casc.counted else { assert false; return }
+    let stats_c = cbr_jtm_t_stats([0u32, 3u32, 2u32, 2u32, 0u32])
+    let ctx_c = QoJtmCtx { m, f: f_casc, own: own_c, stats: stats_c }
+    let joins_c: Vec<Option<CbrJtmJoin>> = Vec.filled(11u64, .None)
+    joins_c[2] = .Some(cbr_jtm_t_join(.Reg, 0u32, std.u32.MAX))
+    joins_c[4] = .Some(cbr_jtm_t_join(.TakeChain, 1u32, 1u32))
+    joins_c[6] = .Some(cbr_jtm_t_join(.TakeChain, 2u32, 2u32))
+    joins_c[8] = .Some(cbr_jtm_t_join(.TakeChain, 3u32, 3u32))
+    let plans_c: Vec<QoJtmPlan> = [
+        qo_jtm_t_plan(1u32, 2u32, 10u32, 10u32, false, false),
+        qo_jtm_t_plan(3u32, 4u32, 10u32, 10u32, true, false),
+        qo_jtm_t_plan(5u32, 6u32, 10u32, 10u32, true, false),
+        qo_jtm_t_plan(7u32, 8u32, 1u32, 10u32, true, true),
+    ]
+    let .Some((act_c, kept_c)) = qo_jtm_filter_plans(ctx_c, joins_c, plans_c) else { assert false; return }
+    assert kept_c == 1u64 && !act_c[0] && !act_c[1] && !act_c[2] && act_c[3]
+
+    // 3. `QoJtmEnumCache` stays unallocated for `.Reg`/`.Load`/saturated uses, survives
+    // `pred_count_after` dropping `2 -> 1`, excludes `pred_bb`/`target_bb`, and caches empty spans.
+    let cache = qo_jtm_enum_cache()
+    let preds: Vec<u32> = [1u32, 1u32, 2u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32]
+    let j_reg = cbr_jtm_t_join(.Reg, 1u32, 1u32)
+    let j_load = cbr_jtm_t_join(.Load, 1u32, 1u32)
+    assert qo_jtm_enum_reg_ok(f_casc, 4u64, j_reg, stats_c, 3u32, 10u32, preds, mut cache)
+    assert !qo_jtm_enum_reg_ok(f_casc, 4u64, j_load, stats_c, 3u32, 10u32, preds, mut cache)
+    assert cache.offsets.len() == 0u64 && cache.seen_epoch.len() == 0u64
+    let st_max = cbr_jtm_t_stats([0u32, std.u32.MAX, 2u32, 2u32, 0u32])
+    let j_b = cbr_jtm_t_join(.TakeChain, 1u32, 1u32)
+    assert !qo_jtm_enum_reg_ok(f_casc, 4u64, j_b, st_max, 3u32, 10u32, preds, mut cache)
+    assert cache.offsets.len() == 0u64
+    assert !qo_jtm_enum_reg_ok(f_casc, 4u64, j_b, stats_c, 3u32, 10u32, preds, mut cache)
+    assert cache.entries.len() == 1u64
+    preds[2] = 1u32
+    assert qo_jtm_enum_reg_ok(f_casc, 4u64, j_b, stats_c, 3u32, 10u32, preds, mut cache)
+    assert !qo_jtm_enum_reg_ok(f_casc, 4u64, j_b, stats_c, 2u32, 10u32, preds, mut cache)
+    assert !qo_jtm_enum_reg_ok(f_casc, 4u64, j_b, stats_c, 3u32, 2u32, preds, mut cache)
+    assert qo_jtm_enum_reg_ok(f_casc, 4u64, j_b, stats_c, std.u32.MAX, 99u32, preds, mut cache)
+    assert cache.entries.len() == 1u64
+    let st_one = cbr_jtm_t_stats([0u32, 1u32, 1u32, 1u32, 0u32])
+    assert qo_jtm_enum_reg_ok(f_casc, 10u64, j_b, st_one, 3u32, 5u32, preds, mut cache)
+    assert cache.offsets[10] != std.u64.MAX && cache.lens[10] == 0u64
+    assert qo_jtm_enum_reg_ok(f_casc, 10u64, j_b, st_one, 3u32, 5u32, preds, mut cache)
+    assert cache.entries.len() == 1u64
+}
+
+test "quick_opt jtm: duplicate-arm TakeChain switch and worklist entry narrowing" {
+    let m = qo_jtm_t_module()
+
+    // 1. End-to-end `TakeChain` join with repeated `Switch` target blocks (`bb4` and `bb5`) plus
+    // a plain `Maybe` slot (`s4`) initialized only on `bb1`.
+    let before = qo_jtm_t_take_chain()
+    let cases: Vec<compiler.BirSwitchCase> = Vec.with_capacity(9u64)
+    cases.push(compiler.BirSwitchCase { case: 0u64, block: 4u32 })
+    for k in 0u64..8u64 {
+        let tgt: u32 = if (k & 1u64) == 0u64 { 4u32 } else { 5u32 }
+        cases.push(compiler.BirSwitchCase { case: 2u64 + k, block: tgt })
+    }
+    before.blocks[3].term = .Switch { discr: 7u32, discr_ty: .U8, cases, default_bb: 5u32 }
+    before.slots.push(qo_t_slot(4u32, "m", 2u32, .Local))
+    before.blocks[1].insts.push(qo_t_inst(.StorePlace { place: qo_t_place(4u32), src: 1u32 }))
+    let o = take_counted(mut before)
+    o.slots.push(qo_t_rc())
+    for bi in 0u64..3u64 { o.blocks[bi].entry.push(.Uninit) }
+    for bi in 3u64..8u64 { o.blocks[bi].entry.push(.Maybe) }
+    o.blocks[1].insts.push(il_t_io_ch(4u32, .Init))
+    before.counted = .Some(o)
+
+    let f = before.clone()
+    let res = quick_opt_jump_to_match(m, mut f)
+    assert res.changed && res.witnesses.len() == 2u64
+    assert f.blocks[1].term is .Jump { target: t1 } && t1 == 6u32
+    assert f.blocks[2].term is .Jump { target: t2 } && t2 == 7u32
+    let .Some(own) = f.counted else { assert false; return }
+    assert own.blocks[6].entry[4] is .Init && own.blocks[7].entry[4] is .Uninit
+    assert own.blocks[3].entry[4] is .Maybe && own.blocks[4].entry[4] is .Maybe && own.blocks[5].entry[4] is .Maybe
+    assert check_bir_rewrite(m, before, f, res.witnesses) is .None
+
+    // 2. Worklist narrowing re-queues `bb4`/`bb5`/`bb6` when `bb1 -> bb3 -> bb4` widens `Uninit`
+    // to `Maybe` across a cycle with duplicate switch edges, keeps `bb3`/`bb8` narrowed to `Init`,
+    // and leaves unreachable `bb7` untouched.
+    let f_nar = il_t_fn(
+        0u32,
+        [],
+        1u32,
+        [qo_t_slot(0u32, "m", 2u32, .Local)],
+        [1u32, 3u32],
+        [
+            qo_t_block(0u32, [], .Branch { cond: 0u32, then_bb: 1u32, else_bb: 2u32, weights: .None }),
+            qo_t_block(1u32, [qo_t_inst(.Const { dst: 0u32, value: .Bool { value: true } })], .Jump { target: 3u32 }),
+            qo_t_block(2u32, [], .Jump { target: 5u32 }),
+            qo_t_block(3u32, [], .Branch { cond: 0u32, then_bb: 4u32, else_bb: 8u32, weights: .None }),
+            qo_t_block(4u32, [], make_u8_switch(1u32, [(0u64, 5u32), (1u64, 5u32)], 5u32)),
+            qo_t_block(5u32, [], .Branch { cond: 0u32, then_bb: 4u32, else_bb: 6u32, weights: .None }),
+            qo_t_block(6u32, [], .Return { value: 0u32, origin: .None }),
+            qo_t_block(7u32, [], .Return { value: 0u32, origin: .None }),
+            qo_t_block(8u32, [], .Return { value: 0u32, origin: .None }),
+        ],
+        [
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Uninit], insts: [] },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Uninit], insts: [il_t_io_ch(0u32, .Init)] },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Uninit], insts: [] },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Maybe], insts: [] },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Maybe], insts: [] },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Maybe], insts: [] },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Maybe], insts: [] },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Maybe], insts: [] },
+            compiler.BlockOwnership { dead_on_entry: [], entry: [.Maybe], insts: [] },
+        ],
+    )
+    let f_nar_after = f_nar.clone()
+    let after_nar = take_counted(mut f_nar_after)
+    let .Some(before_nar) = f_nar.counted else { assert false; return }
+    assert qo_jtm_narrow_entries(f_nar_after, before_nar, mut after_nar, [])
+    assert qo_jtm_narrow_entries(f_nar_after, before_nar, mut after_nar, [0u32])
+    assert after_nar.blocks[0].entry[0] is .Uninit
+    assert after_nar.blocks[3].entry[0] is .Init && after_nar.blocks[8].entry[0] is .Init
+    assert after_nar.blocks[4].entry[0] is .Maybe
+    assert after_nar.blocks[5].entry[0] is .Maybe
+    assert after_nar.blocks[6].entry[0] is .Maybe
+    assert after_nar.blocks[7].entry[0] is .Maybe
+    let f_empty = il_t_fn(0u32, [], 0u32, [qo_t_slot(0u32, "m", 2u32, .Local)], [], [], [])
+    let empty_own = compiler.FnOwnership { regs: [], slots: [qo_t_rc()], blocks: [] }
+    let empty_after = compiler.FnOwnership { regs: [], slots: [qo_t_rc()], blocks: [] }
+    assert qo_jtm_narrow_entries(f_empty, empty_own, mut empty_after, [0u32])
+}

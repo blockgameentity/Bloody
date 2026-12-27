@@ -1,0 +1,916 @@
+/// Unit, edge-case, expiration, weighted-eviction, W-TinyLFU quality, differential reference-model,
+/// and concurrent tests for `cache.Cache<K, V>`.
+namespace cache
+
+priv fn must_cache<K: Eq + Hash, V>(cfg: Config) -> Cache<K, V> {
+    match (try Cache.new<K, V>(cfg)) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            must_cache<K, V>(Config { max_entries: 1u64 })
+        },
+    }
+}
+
+// ---- Trivial O(N) Reference Model for Policy.Lru + Weights + TTL + TTI + Custom TTL ----
+
+@derive(Copy)
+priv struct RefEntry {
+    priv key: u64,
+    priv val: u64,
+    priv weight: u64,
+    priv written_at: u64,
+    priv accessed_at: u64,
+    priv has_custom: bool,
+    priv custom_deadline: u64,
+}
+
+priv struct RefCache {
+    priv cfg: Config,
+    priv items: Vec<RefEntry>, // index 0 = MRU, last = LRU
+}
+
+priv fn ref_cache_new(cfg: Config) -> RefCache {
+    RefCache { cfg, items: Vec.new<RefEntry>() }
+}
+
+priv fn ref_entry_expired(cfg: Config, e: RefEntry, now_ns: u64) -> bool {
+    if e.has_custom {
+        if now_ns >= e.custom_deadline { return true }
+    } else if cfg.ttl_ns > 0u64 {
+        if std.u64.saturating_sub(now_ns, e.written_at) >= cfg.ttl_ns { return true }
+    }
+    if cfg.tti_ns > 0u64 {
+        if std.u64.saturating_sub(now_ns, e.accessed_at) >= cfg.tti_ns { return true }
+    }
+    false
+}
+
+priv fn ref_cache_find(r: RefCache, k: u64) -> Option<u64> {
+    for i in 0u64..r.items.len() {
+        if r.items[i].key == k { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ref_cache_erase_at(mut r: RefCache, pos: u64) -> RefEntry {
+    let e: RefEntry = r.items[pos]
+    let n: u64 = r.items.len()
+    for i in pos..(n - 1u64) {
+        r.items[i] = r.items[i + 1u64]
+    }
+    let _ = try r.items.pop()
+    e
+}
+
+priv fn ref_cache_move_front(mut r: RefCache, pos: u64) {
+    let e: RefEntry = r.items[pos]
+    let i: u64 = pos
+    while i > 0u64 {
+        r.items[i] = r.items[i - 1u64]
+        i = i - 1u64
+    }
+    r.items[0] = e
+}
+
+priv fn ref_cache_total_weight(r: RefCache) -> u64 {
+    if r.cfg.max_weight == 0u64 { return r.items.len() }
+    let sum: u64 = 0u64
+    for i in 0u64..r.items.len() { sum = sum + r.items[i].weight }
+    sum
+}
+
+priv fn ref_cache_purge(mut r: RefCache, now_ns: u64) -> u64 {
+    let dropped: u64 = 0u64
+    let i: u64 = 0u64
+    while i < r.items.len() {
+        if ref_entry_expired(r.cfg, r.items[i], now_ns) {
+            let _ = ref_cache_erase_at(mut r, i)
+            dropped = dropped + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    dropped
+}
+
+priv fn ref_cache_evict_to_fit(mut r: RefCache, now_ns: u64) {
+    let over: bool = (r.cfg.max_entries > 0u64 && r.items.len() > r.cfg.max_entries)
+        || (r.cfg.max_weight > 0u64 && ref_cache_total_weight(r) > r.cfg.max_weight)
+    if !over { return }
+    let _ = ref_cache_purge(mut r, now_ns)
+    while ((r.cfg.max_entries > 0u64 && r.items.len() > r.cfg.max_entries)
+        || (r.cfg.max_weight > 0u64 && ref_cache_total_weight(r) > r.cfg.max_weight))
+        && !r.items.is_empty()
+    {
+        let _ = try r.items.pop()
+    }
+}
+
+priv fn ref_cache_get(mut r: RefCache, k: u64, now_ns: u64) -> Option<u64> {
+    if ref_cache_find(r, k) is .Some(pos) {
+        if ref_entry_expired(r.cfg, r.items[pos], now_ns) {
+            let _ = ref_cache_erase_at(mut r, pos)
+            return .None
+        }
+        r.items[pos].accessed_at = now_ns
+        let v: u64 = r.items[pos].val
+        ref_cache_move_front(mut r, pos)
+        .Some(v)
+    } else {
+        .None
+    }
+}
+
+priv fn ref_cache_peek(r: RefCache, k: u64, now_ns: u64) -> Option<u64> {
+    if ref_cache_find(r, k) is .Some(pos) {
+        if ref_entry_expired(r.cfg, r.items[pos], now_ns) { .None } else { .Some(r.items[pos].val) }
+    } else {
+        .None
+    }
+}
+
+priv fn ref_cache_remove(mut r: RefCache, k: u64, now_ns: u64) -> Option<u64> {
+    if ref_cache_find(r, k) is .Some(pos) {
+        let e: RefEntry = ref_cache_erase_at(mut r, pos)
+        if ref_entry_expired(r.cfg, e, now_ns) { .None } else { .Some(e.val) }
+    } else {
+        .None
+    }
+}
+
+priv fn ref_cache_put(
+    mut r: RefCache,
+    k: u64,
+    v: u64,
+    weight_in: u64,
+    use_custom: bool,
+    custom_ttl: u64,
+    now_ns: u64,
+) -> Option<u64> {
+    let w: u64 = if r.cfg.max_weight > 0u64 { weight_in } else { 1u64 }
+    if r.cfg.max_weight > 0u64 && w > r.cfg.max_weight {
+        return ref_cache_remove(mut r, k, now_ns)
+    }
+    if use_custom && custom_ttl == 0u64 {
+        return ref_cache_remove(mut r, k, now_ns)
+    }
+    let has_c: bool = use_custom && custom_ttl <= std.u64.MAX - now_ns
+    let c_dead: u64 = if has_c { now_ns + custom_ttl } else { 0u64 }
+    let prev: Option<u64> = if ref_cache_find(r, k) is .Some(pos) {
+        let old: RefEntry = ref_cache_erase_at(mut r, pos)
+        if ref_entry_expired(r.cfg, old, now_ns) { .None } else { .Some(old.val) }
+    } else {
+        .None
+    }
+    r.items.push(RefEntry {
+        key: k,
+        val: v,
+        weight: w,
+        written_at: now_ns,
+        accessed_at: now_ns,
+        has_custom: has_c,
+        custom_deadline: c_dead,
+    })
+    ref_cache_move_front(mut r, r.items.len() - 1u64)
+    ref_cache_evict_to_fit(mut r, now_ns)
+    prev
+}
+
+// ---- Tests ----
+
+test "Cache validates Config bounds" {
+    assert_portable<Cache<u64, u64>>()
+    assert_portable<Cache<str, Vec<u8>>>()
+
+    assert (try Cache.new<u64, u64>(Config {})) is .Err(Error.InvalidConfig)
+    assert (try Cache.new<u64, u64>(Config { max_entries: MAX_ENTRIES + 1u64 })) is .Err(Error.InvalidConfig)
+
+    let c1: Cache<u64, u64> = must_cache<u64, u64>(Config { max_entries: 4u64 })
+    let c2: Cache<u64, u64> = must_cache<u64, u64>(Config { max_weight: 100u64 })
+    let c3: Cache<u64, u64> = must_cache<u64, u64>(Config { max_entries: 4u64, max_weight: 100u64, policy: .TinyLfu })
+    assert c1.is_empty() && c2.is_empty() && c3.is_empty()
+}
+
+test "Cache enforces weighted eviction, oversized rejection, weight=0, and resize" {
+    let c: Cache<u64, u64> = must_cache<u64, u64>(Config { max_entries: 5u64, max_weight: 10u64 })
+    assert c.put_weighted(1u64, 10u64, 4u64) is .None
+    assert c.put_weighted(2u64, 20u64, 4u64) is .None
+    assert c.put_weighted(3u64, 30u64, 0u64) is .None
+    assert c.len() == 3u64 && c.weight() == 8u64
+
+    // Oversized entry (weight 11 > max_weight 10) is rejected without evicting existing entries.
+    assert c.put_weighted(99u64, 999u64, 11u64) is .None
+    assert c.len() == 3u64 && c.weight() == 8u64 && c.stats().rejected_oversized == 1u64
+    // Oversized update on existing key 2 removes & returns 2's prior value while keeping 1 and 3.
+    assert c.put_weighted(2u64, 200u64, 11u64) is .Some(20u64)
+    assert !c.contains(2u64) && c.contains(1u64) && c.contains(3u64) && c.weight() == 4u64
+
+    // Heavy entry (weight 7) evicts LRU 1 (weight 4) so total weight 7 <= 10.
+    assert c.put_weighted(4u64, 40u64, 7u64) is .None
+    assert !c.contains(1u64) && c.contains(3u64) && c.contains(4u64) && c.weight() == 7u64
+
+    // Updating 3 from weight 0 -> weight 6 triggers eviction of 4? No, 3 is promoted to MRU,
+    // total weight = 7 + 6 = 13 > 10 -> evicts LRU 4 (weight 7), leaving 3 (weight 6).
+    assert c.put_weighted(3u64, 31u64, 6u64) is .Some(30u64)
+    assert c.len() == 1u64 && c.weight() == 6u64 && c.peek(3u64) is .Some(31u64)
+
+    // Zero-weight entries are still bounded by max_entries=5.
+    for k in 10u64..18u64 {
+        let _ = c.put_weighted(k, k, 0u64)
+    }
+    assert c.len() == 5u64 && c.weight() == 0u64
+
+    // Resize switches to weight-only and shrinks.
+    let _ = c.put_weighted(20u64, 20u64, 5u64)
+    let _ = c.put_weighted(21u64, 21u64, 5u64)
+    let dropped: u64 = match (try c.resize(0u64, 5u64, 0u64)) { .Ok(d) => d, .Err(_) => 99u64 }
+    assert dropped >= 1u64 && c.weight() <= 5u64 && c.contains(21u64)
+}
+
+test "Cache handles TTL, TTI, per-entry custom TTL, backwards clocks, and u64.MAX safely" {
+    let c: Cache<u64, u64> = must_cache<u64, u64>(Config {
+        max_entries: 8u64,
+        ttl_ns: 100u64,
+        tti_ns: 40u64,
+    })
+    assert c.put_at(1u64, 10u64, 1000u64) is .None
+    assert c.next_expiry_ns() is .Some(1040u64)
+
+    // Backwards clock does not expire or trap.
+    assert c.get_at(1u64, 500u64) is .Some(10u64)
+    assert c.purge_expired(500u64) == 0u64
+
+    // Reading at 1030 resets TTI (1030+40=1070), while TTL remains 1000+100=1100.
+    assert c.get_at(1u64, 1030u64) is .Some(10u64)
+    assert c.peek_at(1u64, 1069u64) is .Some(10u64)
+    assert c.peek_at(1u64, 1070u64) is .None
+
+    // Reading at 1065 keeps TTI alive (1065+40=1105), so TTL at 1100 expires first!
+    assert c.get_at(1u64, 1065u64) is .Some(10u64)
+    assert c.next_expiry_ns() is .Some(1100u64)
+    assert c.get_at(1u64, 1099u64) is .Some(10u64)
+    assert c.get_at(1u64, 1100u64) is .None
+    assert c.stats().evicted_expired == 1u64
+
+    // Per-entry custom TTL overrides default ttl_ns (both shorter and longer!).
+    let c2: Cache<u64, u64> = must_cache<u64, u64>(Config { max_entries: 8u64, ttl_ns: 100u64 })
+    assert c2.put_at(1u64, 10u64, 1000u64) is .None               // expires at 1100
+    assert c2.put_with_ttl(2u64, 20u64, 25u64, 1000u64) is .None  // expires at 1025 (shorter)
+    assert c2.put_with_ttl(3u64, 30u64, 250u64, 1000u64) is .None // expires at 1250 (longer)
+    assert c2.put_with_ttl(4u64, 40u64, 0u64, 1000u64) is .None   // ttl=0 expires immediately
+    assert !c2.contains_at(4u64, 1000u64)
+    assert c2.next_expiry_ns() is .Some(1025u64)
+
+    assert c2.purge_expired(1025u64) == 1u64
+    assert !c2.contains_at(2u64, 1025u64) && c2.contains_at(1u64, 1025u64) && c2.contains_at(3u64, 1025u64)
+    assert c2.purge_expired(1100u64) == 1u64
+    assert !c2.contains_at(1u64, 1100u64) && c2.contains_at(3u64, 1100u64)
+    assert c2.purge_expired(1250u64) == 1u64
+    assert c2.is_empty()
+
+    // Backwards-timestamped write still expires accurately via purge_expired.
+    assert c2.put_at(10u64, 100u64, 5000u64) is .None
+    assert c2.put_at(11u64, 110u64, 4950u64) is .None // expires at 5050, before key 10 (5100)
+    assert c2.next_expiry_ns() is .Some(5050u64)
+    assert c2.purge_expired(5050u64) == 1u64
+    assert !c2.contains_at(11u64, 5050u64) && c2.contains_at(10u64, 5050u64)
+
+    // Near u64.MAX timestamps never wrap or trap.
+    let near_max: u64 = std.u64.MAX - 10u64
+    assert c2.put_at(20u64, 200u64, near_max) is .None
+    assert c2.put_with_ttl(21u64, 210u64, 100u64, near_max) is .None
+    assert c2.get_at(20u64, std.u64.MAX) is .Some(200u64)
+    assert c2.get_at(21u64, std.u64.MAX) is .Some(210u64)
+    assert c2.purge_expired(std.u64.MAX) == 1u64 // only key 10 (deadline 5100) expires
+}
+
+test "TinyLfuSketch saturates at 15 and halves on periodic reset" {
+    let s: TinyLfuSketch = sketch_new(16u64)
+    let h: u64 = mix_hash(42u64).to_u32().to_u64()
+    assert sketch_estimate(s, h) == 0u8
+    for _i in 0u64..20u64 {
+        sketch_increment(mut s, h)
+    }
+    assert sketch_estimate(s, h) == 15u8
+    // Trigger periodic halving reset (sample_size = 160).
+    for k in 100u64..280u64 {
+        sketch_increment(mut s, mix_hash(k).to_u32().to_u64())
+    }
+    let after_decay: u8 = sketch_estimate(s, h)
+    assert after_decay < 15u8 && after_decay >= 7u8
+}
+
+test "Cache Policy.TinyLfu resists sequential scans and beats Policy.Lru on skewed Zipfian traffic" {
+    // 1. Scan resistance: warm 256 hot keys (4x accesses), stream 1024 one-hit scan keys.
+    let lru_c: Cache<u64, u64> = must_cache<u64, u64>(Config { max_entries: 256u64, policy: .Lru })
+    let lfu_c: Cache<u64, u64> = must_cache<u64, u64>(Config { max_entries: 256u64, policy: .TinyLfu })
+    for k in 0u64..256u64 {
+        let _ = lru_c.put(k, k)
+        let _ = lfu_c.put(k, k)
+    }
+    for _r in 0u64..4u64 {
+        for k in 0u64..256u64 {
+            let _ = lru_c.get(k)
+            let _ = lfu_c.get(k)
+        }
+    }
+    for k in 10_000u64..11_024u64 {
+        let _ = lru_c.put(k, k)
+        let _ = lfu_c.put(k, k)
+    }
+    let lru_kept: u64 = 0u64
+    let lfu_kept: u64 = 0u64
+    for k in 0u64..256u64 {
+        if lru_c.peek(k).is_some() { lru_kept = lru_kept + 1u64 }
+        if lfu_c.peek(k).is_some() { lfu_kept = lfu_kept + 1u64 }
+    }
+    assert lru_kept == 0u64
+    assert lfu_kept >= 245u64
+    assert lfu_c.stats().rejected_admission > 900u64
+
+    // 2. Skewed hot/cold stream: 120 hot keys (60% of traffic) + 2000 cold keys (40% of traffic) in cap=128.
+    let lru2: Cache<u64, u64> = must_cache<u64, u64>(Config { max_entries: 128u64, policy: .Lru })
+    let lfu2: Cache<u64, u64> = must_cache<u64, u64>(Config { max_entries: 128u64, policy: .TinyLfu })
+    let rng: TestRng = TestRng { s: 0x1234_9876_abcd_ef01u64 }
+    let lru_hits: u64 = 0u64
+    let lfu_hits: u64 = 0u64
+    for _step in 0u64..6000u64 {
+        let r: u64 = trng_next(mut rng)
+        let key: u64 = if (r % 100u64) < 60u64 {
+            (r >> 8) % 120u64
+        } else {
+            1000u64 + ((r >> 8) % 2000u64)
+        }
+        if lru2.get(key).is_some() { lru_hits = lru_hits + 1u64 } else { let _ = lru2.put(key, key) }
+        if lfu2.get(key).is_some() { lfu_hits = lfu_hits + 1u64 } else { let _ = lfu2.put(key, key) }
+    }
+    assert lfu_hits > lru_hits + 500u64
+}
+
+test "Cache matches O(N) reference model across 5,000 weighted + TTL + TTI + custom-TTL ops" {
+    let cfg: Config = Config {
+        max_entries: 12u64,
+        max_weight: 40u64,
+        ttl_ns: 200u64,
+        tti_ns: 90u64,
+        policy: .Lru,
+    }
+    let c: Cache<u64, u64> = must_cache<u64, u64>(cfg)
+    let r: RefCache = ref_cache_new(cfg)
+    let rng: TestRng = TestRng { s: 0x0bad_c0de_1357_2468u64 }
+    let now: u64 = 1000u64
+
+    for step in 0u64..5000u64 {
+        // Mostly monotonic clock advancement with occasional +0 or brief jitter.
+        let dt: u64 = trng_next(mut rng) % 25u64
+        now = now + dt
+        let op: u64 = trng_next(mut rng) % 100u64
+        let k: u64 = trng_next(mut rng) % 22u64
+        let v: u64 = step * 31u64 + 7u64
+        let w: u64 = trng_next(mut rng) % 16u64 // includes weight=0 and oversized? Add rare 45 below.
+
+        if op < 28u64 {
+            let eff_w: u64 = if (step % 37u64) == 0u64 { 45u64 } else { w }
+            assert c.put_weighted_at(k, v, eff_w, now) == ref_cache_put(mut r, k, v, eff_w, false, 0u64, now)
+        } else if op < 44u64 {
+            let cttl: u64 = trng_next(mut rng) % 300u64 // includes 0, shorter, and longer than ttl_ns
+            assert c.put_weighted_with_ttl(k, v, w, cttl, now) == ref_cache_put(mut r, k, v, w, true, cttl, now)
+        } else if op < 72u64 {
+            assert c.get_at(k, now) == ref_cache_get(mut r, k, now)
+        } else if op < 84u64 {
+            assert c.peek_at(k, now) == ref_cache_peek(r, k, now)
+            assert c.contains_at(k, now) == ref_cache_peek(r, k, now).is_some()
+        } else if op < 92u64 {
+            assert c.remove_at(k, now) == ref_cache_remove(mut r, k, now)
+        } else {
+            assert c.purge_expired(now) == ref_cache_purge(mut r, now)
+        }
+
+        assert c.len() == r.items.len()
+        assert c.weight() == ref_cache_total_weight(r)
+        assert c.len() <= cfg.max_entries
+        assert c.weight() <= cfg.max_weight
+    }
+}
+
+test "Cache Policy.TinyLfu preserves bounds under weighted + TTL + TTI + collision churn" {
+    let cfg: Config = Config {
+        max_entries: 16u64,
+        max_weight: 60u64,
+        ttl_ns: 150u64,
+        tti_ns: 70u64,
+        policy: .TinyLfu,
+    }
+    let c: Cache<CollideKey, u64> = match (try Cache.with_capacity<CollideKey, u64>(cfg, 16u64)) {
+        .Ok(v) => move v,
+        .Err(_) => must_cache<CollideKey, u64>(cfg),
+    }
+    let rng: TestRng = TestRng { s: 0x5151_6262_7373_8484u64 }
+    let now: u64 = 500u64
+    for step in 0u64..2500u64 {
+        now = now + (trng_next(mut rng) % 15u64)
+        let k: CollideKey = CollideKey { id: trng_next(mut rng) % 40u64 }
+        let w: u64 = (trng_next(mut rng) % 12u64) + 1u64
+        let op: u64 = trng_next(mut rng) % 10u64
+        if op < 4u64 {
+            let _ = c.put_weighted_at(k, step, w, now)
+        } else if op < 5u64 {
+            let _ = c.put_weighted_with_ttl(k, step, w, (trng_next(mut rng) % 180u64) + 1u64, now)
+        } else if op < 8u64 {
+            let _ = c.get_at(k, now)
+        } else if op < 9u64 {
+            let _ = c.remove_at(k, now)
+        } else {
+            let _ = c.purge_expired(now)
+        }
+        assert c.len() <= 16u64
+        assert c.weight() <= 60u64
+    }
+    // Advance past every possible deadline and confirm purge drains completely.
+    let _ = c.purge_expired(now + 10_000u64)
+    assert c.is_empty() && c.weight() == 0u64
+}
+
+priv fn cache_worker(sh: std.sync.Shared<std.sync.Mutex<Cache<u64, u64>>>, tid: u64) -> u64 {
+    for i in 0u64..300u64 {
+        let k: u64 = (i * 5u64 + tid * 17u64) % 96u64
+        let w: u64 = (k % 12u64) + 1u64
+        let _ = std.sync.Shared.with_mutex<Cache<u64, u64>, Option<u64>>(
+            sh,
+            |mut c: Cache<u64, u64>| -> Option<u64> {
+                if (i & 1u64) == 0u64 {
+                    c.put_weighted_at(k, i, w, i * 10u64)
+                } else {
+                    c.get_at(k, i * 10u64)
+                }
+            },
+        )
+    }
+    300u64
+}
+
+test "Cache covers with_get_mut_at, peek_view_at, pop_victim, get_or_insert_at, clear, and reset_stats" {
+    let cfg: Config = Config { max_entries: 4u64, ttl_ns: 100u64, policy: .Lru }
+    let c: Cache<u64, Vec<u64>> = match (try Cache.with_capacity<u64, Vec<u64>>(cfg, 4u64)) {
+        .Ok(v) => move v,
+        .Err(_) => must_cache<u64, Vec<u64>>(cfg),
+    }
+    assert c.config() == cfg
+    let _ = c.put_at(1u64, [10u64], 100u64)
+    let _ = c.put_at(2u64, [20u64], 100u64)
+    let got_len: Option<u64> = c.with_get_mut_at(1u64, 120u64, |mut xs: Vec<u64>| -> u64 {
+        xs.push(11u64)
+        xs.len()
+    })
+    assert got_len is .Some(2u64)
+    assert c.peek_view_at(1u64, 150u64) is .Some(v) && v.len() == 2u64 && v[1] == 11u64
+    // Expired view returns None.
+    assert c.peek_view_at(1u64, 200u64) is .None
+    assert c.with_get_mut_at(1u64, 200u64, |mut xs: Vec<u64>| -> u64 { xs.len() }) is .None
+
+    // pop_victim removes LRU tail (key 2).
+    assert c.pop_victim() is .Some((vk, _)) && vk == 2u64
+    assert c.pop_victim() is .None
+
+    // get_or_insert_at on Cache<u64, u64>
+    let c2: Cache<u64, u64> = must_cache<u64, u64>(Config { max_entries: 4u64, ttl_ns: 50u64 })
+    let calls: u64 = 0u64
+    let v1: u64 = c2.get_or_insert_at(5u64, 100u64, || -> u64 { calls = calls + 1u64; 55u64 })
+    let v2: u64 = c2.get_or_insert_at(5u64, 120u64, || -> u64 { calls = calls + 1u64; 99u64 })
+    // After TTL expires at 150, factory runs again.
+    let v3: u64 = c2.get_or_insert_at(5u64, 150u64, || -> u64 { calls = calls + 1u64; 77u64 })
+    assert v1 == 55u64 && v2 == 55u64 && v3 == 77u64 && calls == 2u64
+    c2.reset_stats()
+    assert c2.stats().hits == 0u64 && c2.stats().entries == 1u64
+    c2.clear()
+    assert c2.is_empty()
+}
+
+test "Cache prevents u64 weight wraparound near u64.MAX under Lru and TinyLfu" {
+    let half_plus: u64 = 0x8000_0000_0000_0010u64
+    let policies: [Policy; 2] = [Policy.Lru, Policy.TinyLfu]
+    for pi in 0u64..2u64 {
+        let c: Cache<u64, u64> = must_cache<u64, u64>(Config {
+            max_weight: std.u64.MAX,
+            policy: policies[pi],
+        })
+        assert c.put_weighted(1u64, 10u64, half_plus) is .None
+        assert c.weight() == half_plus && c.len() == 1u64
+        // Second half_plus would wrap u64 if added naively.
+        assert c.put_weighted(2u64, 20u64, half_plus) is .None
+        if policies[pi] is Policy.TinyLfu {
+            // key 1 sits in Probation with frequency 1; equal-frequency key 2 is rejected by
+            // TinyLFU admission instead of evicting key 1.
+            assert c.peek(1u64) is .Some(10u64) && !c.contains(2u64)
+            assert c.len() == 1u64 && c.weight() == half_plus
+            assert c.stats().rejected_admission == 1u64
+            assert c.stats().inserts == 1u64
+        } else {
+            // Key 1 is evicted cleanly so adding key 2 does not wrap u64.
+            assert c.len() == 1u64 && c.weight() == half_plus
+            assert !c.contains(1u64) && c.peek(2u64) is .Some(20u64)
+        }
+
+        // Update existing entry from small weight up to u64.MAX while another entry exists.
+        assert c.put_weighted(3u64, 30u64, 100u64) is .None
+        assert c.len() == 2u64 && c.weight() == half_plus + 100u64
+        assert c.put_weighted(3u64, 31u64, std.u64.MAX) is .Some(30u64)
+        assert c.len() == 1u64 && c.weight() == std.u64.MAX
+        assert !c.contains(2u64) && c.peek(3u64) is .Some(31u64)
+        assert c.stats().updates == 1u64
+        if policies[pi] is Policy.TinyLfu {
+            assert c.stats().inserts == 2u64
+        }
+    }
+}
+
+test "Cache TTI purge_expired and next_expiry_ns stay exact under TinyLfu demotions and backwards clocks" {
+    // 1. Strictly monotonic TinyLFU: demoting Protected tail to Probation head puts an older
+    //    accessed_at ahead of newer Probation entries; global access_links must still purge it.
+    let c: Cache<u64, u64> = must_cache<u64, u64>(Config {
+        max_entries: 10u64,
+        tti_ns: 100u64,
+        policy: .TinyLfu,
+    })
+    // Insert 10 keys at t=100..109 and promote keys 0..8 into Protected (cap=7), causing older
+    // Protected entries to demote into Probation ahead of newer ones.
+    for k in 0u64..10u64 {
+        let _ = c.put_at(k, k * 10u64, 100u64 + k)
+    }
+    for k in 0u64..9u64 {
+        let _ = c.get_at(k, 110u64 + k)
+    }
+    // Key 9 was last accessed at 109 (earliest deadline = 209); key 0 at 110 (deadline 210).
+    assert c.next_expiry_ns() is .Some(209u64)
+    // At t=212, keys with accessed_at <= 112 (keys 9, 0, 1, 2) must ALL be purged.
+    let purged: u64 = c.purge_expired(212u64)
+    assert purged == 4u64
+    assert !c.contains_at(9u64, 212u64)
+    assert !c.contains_at(0u64, 212u64)
+    assert !c.contains_at(1u64, 212u64)
+    assert !c.contains_at(2u64, 212u64)
+    assert c.contains_at(3u64, 212u64)
+    assert c.next_expiry_ns() is .Some(213u64)
+
+    // 2. Backwards clock write with tti_ns > 0 under both Lru and TinyLfu.
+    let policies: [Policy; 2] = [Policy.Lru, Policy.TinyLfu]
+    for pi in 0u64..2u64 {
+        let cb: Cache<u64, u64> = must_cache<u64, u64>(Config {
+            max_entries: 8u64,
+            tti_ns: 100u64,
+            policy: policies[pi],
+        })
+        assert cb.put_at(1u64, 10u64, 1000u64) is .None
+        assert cb.put_at(2u64, 20u64, 500u64) is .None // backwards write: expires at 600 < 1100
+        assert cb.next_expiry_ns() is .Some(600u64)
+        assert cb.purge_expired(1050u64) == 1u64
+        assert !cb.contains_at(2u64, 1050u64) && cb.contains_at(1u64, 1050u64)
+        assert cb.next_expiry_ns() is .Some(1100u64)
+        assert cb.purge_expired(1100u64) == 1u64
+        assert cb.is_empty()
+    }
+}
+
+test "Cache Policy.TinyLfu blocks heavy cold entries from bypassing admission and scales sketch on resize" {
+    let c: Cache<u64, u64> = must_cache<u64, u64>(Config {
+        max_weight: 1000u64,
+        policy: .TinyLfu,
+    })
+    // Fill with 10 hot entries of weight 100 (total weight 1000), warmed 5x each.
+    for k in 0u64..10u64 {
+        let _ = c.put_weighted(k, k, 100u64)
+    }
+    for _r in 0u64..5u64 {
+        for k in 0u64..10u64 {
+            let _ = c.get(k)
+        }
+    }
+    // Stream 50 cold heavy entries (weight 200 each); TinyLFU admission filter must reject them
+    // instead of letting them bypass Window and wipe out the hot entries.
+    for k in 100u64..150u64 {
+        let _ = c.put_weighted(k, k, 200u64)
+    }
+    let kept: u64 = 0u64
+    for k in 0u64..10u64 {
+        if c.peek(k).is_some() { kept = kept + 1u64 }
+    }
+    assert kept >= 8u64 && c.weight() <= 1000u64 && c.stats().rejected_admission >= 40u64
+
+    // Resize growth on Policy.TinyLfu updates sketch target and bounds cleanly.
+    let cg: Cache<u64, u64> = must_cache<u64, u64>(Config { max_entries: 16u64, policy: .TinyLfu })
+    for k in 0u64..16u64 { let _ = cg.put(k, k) }
+    let d: u64 = match (try cg.resize(256u64, 0u64, 0u64)) { .Ok(v) => v, .Err(_) => 99u64 }
+    assert d == 0u64 && cg.config().max_entries == 256u64
+    for k in 16u64..256u64 { let _ = cg.put(k, k) }
+    assert cg.len() == 256u64
+}
+
+test "Cache works safely across threads inside Shared<Mutex<Cache>>" {
+    let cfg: Config = Config { max_entries: 64u64, max_weight: 512u64, ttl_ns: 1000u64, policy: .TinyLfu }
+    let sh: std.sync.Shared<std.sync.Mutex<Cache<u64, u64>>> =
+        std.sync.Shared.new<std.sync.Mutex<Cache<u64, u64>>>(
+            std.sync.Mutex.new<Cache<u64, u64>>(must_cache<u64, u64>(cfg)),
+        )
+    let total_done: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let f1 = fork { cache_worker(sh, 1u64) }
+            let f2 = fork { cache_worker(sh, 2u64) }
+            let f3 = fork { cache_worker(sh, 3u64) }
+            let f4 = fork { cache_worker(sh, 4u64) }
+            let r1: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f1).ok() ?? 0u64
+            let r2: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f2).ok() ?? 0u64
+            let r3: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f3).ok() ?? 0u64
+            let r4: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f4).ok() ?? 0u64
+            r1 + r2 + r3 + r4
+        }
+    }
+    assert total_done == 1200u64
+    let ok: bool = std.sync.Shared.with_mutex<Cache<u64, u64>, bool>(
+        sh,
+        |mut c: Cache<u64, u64>| -> bool { c.len() <= 64u64 && c.weight() <= 512u64 },
+    )
+    assert ok
+    std.sync.Shared.release_mutex<Cache<u64, u64>>(move sh)
+}
+
+test "Cache enforces MAX_ENTRIES in weight-only mode, purges on resize, and fixes ttl=0 and expired-overwrite stats/placement" {
+    // 1. Weight-only cache (max_entries == 0) still enforces MAX_ENTRIES.
+    assert !cache_entries_over_cap(MAX_ENTRIES, 0u64)
+    assert cache_entries_over_cap(MAX_ENTRIES + 1u64, 0u64)
+    assert !cache_entries_over_cap(4u64, 4u64)
+    assert cache_entries_over_cap(5u64, 4u64)
+
+    // 2. Cache.resize purges expired entries even when already within the new bounds (grow and same-size).
+    let cr: Cache<u64, u64> = must_cache<u64, u64>(Config { max_entries: 4u64, ttl_ns: 100u64 })
+    assert cr.put_at(1u64, 10u64, 0u64) is .None
+    assert cr.put_at(2u64, 20u64, 50u64) is .None
+    assert cr.resize(8u64, 0u64, 100u64)? == 1u64
+    assert cr.len() == 1u64 && !cr.contains_at(1u64, 100u64) && cr.peek_at(2u64, 100u64) is .Some(20u64)
+    assert cr.stats().evicted_expired == 1u64 && cr.stats().evicted_capacity == 0u64
+
+    assert cr.put_with_ttl(3u64, 30u64, 10u64, 100u64) is .None
+    assert cr.resize(8u64, 0u64, 110u64)? == 1u64
+    assert cr.len() == 1u64 && !cr.contains_at(3u64, 110u64)
+    assert cr.stats().evicted_expired == 2u64 && cr.stats().evicted_capacity == 0u64
+
+    // 3. put_with_ttl(ttl_ns = 0) does not count the unstored entry as evicted_expired.
+    let ct: Cache<u64, u64> = must_cache<u64, u64>(Config { max_entries: 8u64, ttl_ns: 100u64 })
+    assert ct.put_with_ttl(1u64, 10u64, 0u64, 10u64) is .None
+    assert ct.stats().evicted_expired == 0u64 && ct.len() == 0u64
+    assert ct.put_at(2u64, 20u64, 10u64) is .None
+    assert ct.put_with_ttl(2u64, 21u64, 0u64, 20u64) is .Some(20u64)
+    assert ct.stats().evicted_expired == 0u64 && ct.len() == 0u64
+    assert ct.put_at(3u64, 30u64, 10u64) is .None
+    assert ct.put_with_ttl(3u64, 31u64, 0u64, 200u64) is .None
+    assert ct.stats().evicted_expired == 1u64 && ct.len() == 0u64
+
+    // 4. Overwriting a lazily expired TinyLFU entry inserts fresh into SEG_WINDOW (no promotion to SEG_PROTECTED)
+    //    and refreshes accessed_at.
+    let cw: Cache<u64, u64> = must_cache<u64, u64>(Config { max_entries: 100u64, ttl_ns: 100u64, tti_ns: 80u64, policy: Policy.TinyLfu })
+    assert cw.put_at(1u64, 10u64, 0u64) is .None
+    assert cw.put_at(2u64, 20u64, 0u64) is .None
+    let m1: u64 = mix_hash(std.Hash.hash(1u64)).to_u32().to_u64()
+    let s_before: u32 = cache_probe<u64, u64>(cw, 1u64, m1)
+    assert s_before != NO_SLOT && cw.slots.get(s_before.to_u64()).seg == SEG_PROBATION
+    assert cw.put_at(1u64, 99u64, 120u64) is .None
+    let s_after: u32 = cache_probe<u64, u64>(cw, 1u64, m1)
+    assert s_after != NO_SLOT
+    assert cw.slots.get(s_after.to_u64()).seg == SEG_WINDOW
+    assert cw.accessed_at.get(s_after.to_u64()) == 120u64
+    let stw: Stats = cw.stats()
+    assert stw.evicted_expired == 1u64 && stw.inserts == 3u64 && stw.updates == 0u64
+}
+
+test "TinyLfuSketch clamps effective capacity and sample_size" {
+    assert sketch_effective_cap(0u64) == 16u64
+    assert sketch_effective_cap(15u64) == 16u64
+    assert sketch_effective_cap(16u64) == 16u64
+    assert sketch_effective_cap(500u64) == 500u64
+    assert sketch_effective_cap(SKETCH_MAX_WORDS) == SKETCH_MAX_WORDS
+    assert sketch_effective_cap(MAX_ENTRIES) == SKETCH_MAX_WORDS
+    assert sketch_effective_cap(std.u64.MAX) == SKETCH_MAX_WORDS
+    let s0: TinyLfuSketch = sketch_new(0u64)
+    assert s0.table.len() == SKETCH_MIN_WORDS
+    assert s0.target_cap == 16u64
+    assert s0.sample_size == 160u64
+    let smax: TinyLfuSketch = sketch_new(MAX_ENTRIES)
+    assert smax.table.len() == SKETCH_MAX_WORDS
+    assert smax.target_cap == SKETCH_MAX_WORDS
+    assert smax.sample_size == SKETCH_MAX_WORDS * 10u64
+}
+
+test "Cache.resize grows, shrinks, and in-place-halves TinyLfuSketch" {
+    let c: Cache<u64, u64> = must_cache<u64, u64>(Config { max_entries: 16u64, policy: .TinyLfu })
+    assert c.sketch.table.len() == SKETCH_MIN_WORDS
+    assert c.sketch.sample_size == 160u64
+    assert c.resize(1024u64, 0u64, 0u64)? == 0u64
+    assert c.sketch.table.len() == 1024u64
+    assert c.sketch.target_cap == 1024u64
+    assert c.sketch.sample_size == 10_240u64
+    assert c.resize(64u64, 0u64, 0u64)? == 0u64
+    assert c.sketch.table.len() == 64u64
+    assert c.sketch.target_cap == 64u64
+    assert c.sketch.sample_size == 640u64
+
+    // Same-word-count shrink (64 -> 16) halves accumulated size below 160 without wiping hot counts.
+    let hk: u64 = mix_hash(7u64).to_u32().to_u64()
+    for _i in 0u64..15u64 { sketch_increment(mut c.sketch, hk) }
+    for k in 100u64..420u64 { sketch_increment(mut c.sketch, mix_hash(k).to_u32().to_u64()) }
+    assert c.sketch.size == 335u64
+    assert c.resize(16u64, 0u64, 0u64)? == 0u64
+    assert c.sketch.table.len() == 64u64
+    assert c.sketch.sample_size == 160u64
+    assert c.sketch.size < 160u64
+    assert sketch_estimate(c.sketch, hk) > 0u8
+
+    // Transitioning from 1024 count-bounded to weight-only with 2 live entries shrinks to min words.
+    assert c.resize(1024u64, 0u64, 0u64)? == 0u64
+    assert c.sketch.table.len() == 1024u64
+    assert c.put(1u64, 10u64) is .None
+    assert c.put(2u64, 20u64) is .None
+    assert c.resize(0u64, 100u64, 0u64)? == 0u64
+    assert c.sketch.table.len() == SKETCH_MIN_WORDS
+    assert c.sketch.target_cap == 16u64
+    assert c.sketch.sample_size == 160u64
+    sketch_increment(mut c.sketch, hk)
+    sketch_maybe_grow(mut c.sketch, 20u64)
+    assert c.sketch.table.len() == SKETCH_MIN_WORDS
+    assert c.sketch.target_cap == 32u64
+    assert c.sketch.sample_size == 320u64
+    assert sketch_estimate(c.sketch, hk) > 0u8
+}
+
+test "Cache.resize demotes TinyLfu Protected entries including disabled 1..=3 budgets" {
+    let cp: Cache<u64, u64> = must_cache<u64, u64>(Config { max_entries: 100u64, policy: .TinyLfu })
+    for k in 0u64..8u64 { assert cp.put(k, k) is .None }
+    for k in 0u64..7u64 { assert cp.get(k) is .Some(_) }
+    assert cp.seg_count[2] > 5u64
+    assert cp.resize(8u64, 0u64, 0u64)? == 0u64
+    assert cp.len() == 8u64
+    assert cp.prot_max_entries == 5u64
+    assert cp.seg_count[2] <= 5u64
+    assert cp.resize(3u64, 0u64, 0u64)? == 5u64
+    assert cp.len() == 3u64
+    assert cp.prot_max_entries == 0u64
+    assert cp.seg_count[2] == 0u64
+
+    let cd: Cache<u64, u64> = must_cache<u64, u64>(Config { max_entries: 100u64, max_weight: 100u64, policy: .TinyLfu })
+    for k in 0u64..3u64 { assert cd.put(k, k) is .None }
+    assert cd.get(0u64) is .Some(0u64)
+    assert cd.seg_count[2] == 1u64
+    assert cd.resize(3u64, 100u64, 0u64)? == 0u64
+    assert cd.prot_max_entries == 0u64
+    assert cd.seg_count[2] == 0u64
+    assert cd.get(0u64) is .Some(0u64)
+    assert cd.seg_count[2] == 0u64
+
+    let czw: Cache<u64, u64> = must_cache<u64, u64>(Config { max_entries: 100u64, max_weight: 100u64, policy: .TinyLfu })
+    assert czw.put_weighted(1u64, 1u64, 0u64) is .None
+    assert czw.put_weighted(2u64, 2u64, 1u64) is .None
+    assert czw.put_weighted(3u64, 3u64, 1u64) is .None
+    assert czw.get(1u64) is .Some(1u64)
+    assert czw.get(2u64) is .Some(2u64)
+    assert czw.seg_count[2] == 2u64
+    assert czw.resize(100u64, 3u64, 0u64)? == 0u64
+    assert czw.prot_max_weight == 0u64
+    assert czw.seg_count[2] == 0u64
+    assert czw.get(1u64) is .Some(1u64)
+    assert czw.seg_count[2] == 0u64
+    assert czw.resize(0u64, 100u64, 0u64)? == 0u64
+    assert czw.get(1u64) is .Some(1u64)
+    assert czw.seg_count[2] == 1u64
+    assert czw.resize(0u64, 3u64, 0u64)? == 0u64
+    assert czw.prot_max_weight == 0u64
+    assert czw.seg_count[2] == 0u64
+}
+
+test "Cache.resize expiry purge drains Window and matches pre-purged Probation order" {
+    let ce: Cache<u64, u64> = must_cache<u64, u64>(Config { max_entries: 10u64, ttl_ns: 50u64, policy: .TinyLfu })
+    assert ce.put_at(1u64, 1u64, 0u64) is .None
+    assert ce.put_at(2u64, 2u64, 0u64) is .None
+    assert ce.put_at(3u64, 3u64, 60u64) is .None
+    assert ce.resize(2u64, 0u64, 60u64)? == 2u64
+    assert ce.len() == 1u64
+    assert ce.stats().evicted_expired == 2u64
+    assert ce.stats().evicted_capacity == 0u64
+
+    // Over-capacity shrink where expiry purge alone restores capacity still drains Window to budget.
+    let cw2: Cache<u64, u64> = must_cache<u64, u64>(Config { max_entries: 1000u64, ttl_ns: 50u64, policy: .TinyLfu })
+    for k in 0u64..3u64 { assert cw2.put_at(k, k, 0u64) is .None }
+    for k in 3u64..8u64 { assert cw2.put_at(k, k, 40u64) is .None }
+    assert cw2.seg_count[0] == 8u64
+    assert cw2.resize(5u64, 0u64, 60u64)? == 3u64
+    assert cw2.len() == 5u64
+    assert cw2.stats().evicted_expired == 3u64
+    assert cw2.stats().evicted_capacity == 0u64
+    assert cw2.win_max_entries == 1u64
+    assert cw2.seg_count[0] <= cw2.win_max_entries
+    assert cw2.seg_count[1] == 4u64
+
+    let co1: Cache<u64, u64> = must_cache<u64, u64>(Config { max_entries: 200u64, ttl_ns: 50u64, policy: .TinyLfu })
+    let co2: Cache<u64, u64> = must_cache<u64, u64>(Config { max_entries: 200u64, ttl_ns: 50u64, policy: .TinyLfu })
+    assert co1.put_at(99u64, 99u64, 0u64) is .None
+    assert co2.put_at(99u64, 99u64, 0u64) is .None
+    for k in 0u64..8u64 {
+        assert co1.put_at(k, k, 40u64) is .None
+        assert co2.put_at(k, k, 40u64) is .None
+    }
+    assert co1.put_at(10u64, 10u64, 40u64) is .None
+    assert co2.put_at(10u64, 10u64, 40u64) is .None
+    assert co1.put_at(11u64, 11u64, 40u64) is .None
+    assert co2.put_at(11u64, 11u64, 40u64) is .None
+    for k in 0u64..8u64 {
+        assert co1.get_at(k, 40u64) is .Some(_)
+        assert co2.get_at(k, 40u64) is .Some(_)
+    }
+    assert co1.seg_count[2] == 8u64
+    assert co1.seg_count[0] == 2u64
+    assert co1.resize(10u64, 0u64, 60u64)? == 1u64
+    assert co2.purge_expired(60u64) == 1u64
+    assert co2.resize(10u64, 0u64, 60u64)? == 0u64
+    assert co1.seg_tail[1] != NO_SLOT
+    assert co2.seg_tail[1] != NO_SLOT
+    assert co1.slots.get(co1.seg_tail[1].to_u64()).key == 10u64
+    assert co2.slots.get(co2.seg_tail[1].to_u64()).key == 10u64
+    assert co1.slots.get(co1.seg_head[1].to_u64()).key == 0u64
+    assert co2.slots.get(co2.seg_head[1].to_u64()).key == 0u64
+}
+
+/// Non-`Copy`, non-`Clone` payload (`Atomic` is `@interior_mut`, matching `NonClonePayload`).
+priv struct LookupNoClone {
+    priv items: Vec<u64>,
+    priv marker: std.sync.Atomic<u64>,
+}
+
+test "cache_get_evicting, get_at, and with_get_mut_at share lookup semantics" {
+    let cfg = Config { max_entries: 4, ttl_ns: 100, tti_ns: 40, policy: .Lru }
+    let a = Cache.new<u64, u64>(cfg)?
+    let b = Cache.new<u64, u64>(cfg)?
+    assert a.put_at(1, 10, 0) is .None
+    assert b.put_at(1, 10, 0) is .None
+    assert a.put_at(2, 20, 0) is .None
+    assert b.put_at(2, 20, 0) is .None
+
+    let evicted: Vec<u64> = [999]
+    assert cache_get_evicting(mut a, 99, 10, mut evicted) is .None
+    assert b.get_at(99, 10) is .None
+    assert evicted == [999]
+
+    assert cache_get_evicting(mut a, 1, 30, mut evicted) == .Some(10)
+    assert b.get_at(1, 30) == .Some(10)
+    assert evicted == [999]
+    assert a.contains_at(1, 69)
+    assert b.contains_at(1, 69)
+    let .Some(v1) = a.peek_view_at(1, 69) else {
+        assert false
+        return
+    }
+    assert v1 == 10
+    assert !a.contains_at(99, 10)
+    assert a.peek_view_at(99, 10) is .None
+    assert !a.contains_at(2, 40)
+    assert a.peek_view_at(2, 40) is .None
+    assert a.len() == 2
+
+    let sa0 = a.stats()
+    assert sa0.hits == 1
+    assert sa0.misses == 1
+    assert sa0.evicted_expired == 0
+
+    assert cache_get_evicting(mut a, 2, 40, mut evicted) is .None
+    assert b.get_at(2, 40) is .None
+    assert evicted == [999, 20]
+    assert a.len() == 1
+    assert b.len() == 1
+
+    assert cache_get_evicting(mut a, 2, 40, mut evicted) is .None
+    assert b.get_at(2, 40) is .None
+    assert evicted == [999, 20]
+
+    assert cache_get_evicting(mut a, 1, 70, mut evicted) is .None
+    assert b.get_at(1, 70) is .None
+    assert evicted == [999, 20, 10]
+    assert a.len() == 0
+    assert a.stats() == b.stats()
+    let sa1 = a.stats()
+    assert sa1.hits == 1
+    assert sa1.misses == 4
+    assert sa1.evicted_expired == 2
+
+    let nc = Cache.new<u64, LookupNoClone>(cfg)?
+    assert nc.put_at(1, LookupNoClone { items: [5], marker: std.sync.Atomic.new(0) }, 0) is .None
+    assert nc.with_get_mut_at(99, 10) { mut x => assert false; x.items.len() } is .None
+    assert nc.with_get_mut_at(1, 30) { mut x => x.items.push(7); x.items.len() } == .Some(2)
+    let .Some(vn) = nc.peek_view_at(1, 69) else {
+        assert false
+        return
+    }
+    assert vn.items.view_of() == [5, 7]
+    assert nc.with_get_mut_at(1, 70) { mut x => assert false; x.items.len() } is .None
+    assert nc.len() == 0
+    let snc = nc.stats()
+    assert snc.hits == 1
+    assert snc.misses == 2
+    assert snc.evicted_expired == 1
+}

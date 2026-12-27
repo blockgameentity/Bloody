@@ -1,0 +1,653 @@
+/// Unified parallel descriptor-relative (`DirFd` + `DirCursor` / Darwin `getattrlistbulk` + `DirPinPool` + `walk.StealWorker`)
+/// filesystem scanner with `trait WalkSink`, `WorkerScratch`, and slow-scan stderr progress.
+namespace bdu
+
+pub const STAT_FLAGS: i32 = if std.os.target_os() == 1u8 { std.os.AT_SYMLINK_NOFOLLOW | std.os.AT_REALDEV } else { std.os.AT_SYMLINK_NOFOLLOW }
+pub const STATX_FLAGS: i32 = std.os.AT_SYMLINK_NOFOLLOW | std.os.AT_STATX_DONT_SYNC
+pub const DENT_BUF_BYTES: u64 = 32768u64
+pub const DARWIN_UF_COMPRESSED: u32 = 0x0000_0020u32
+pub const DARWIN_SF_FIRMLINK: u32 = 0x0080_0000u32
+pub const DARWIN_SF_DATALESS: u32 = 0x4000_0000u32
+pub const CACHEDIR_SIG: str = "Signature: 8a477f597d28d172789f06886806bc55"
+pub const SLOW_SCAN_INTERVAL_NS: u64 = 2_000_000_000u64
+
+/// The Darwin bulk request and its record decoder are `walk`'s (one source of truth for Apple's
+/// record layout); this scanner only maps their neutral result onto its own tree model.
+@derive(Copy)
+pub struct RawEntry {
+    name_off: u32, name_len: u16, kind: EntryKind, exclude: ExcludeKind,
+    dsize: u64, asize: u64, dev: u64, ino: u64, nlink: u32, mtime: i64,
+    read_err: bool, flags_extra: u16, child_ticket: u32 = 0u32, errno_code: i32 = 0,
+}
+
+@derive(Copy)
+pub struct RawDirMeta {
+    own_dsize: u64, own_asize: u64, dev: u64, mtime: i64,
+    read_err: bool, flags_extra: u16 = 0u16, has_own: bool = false, errno_code: i32 = 0,
+    ino: u64 = 0u64,
+}
+
+pub struct ScanOpts {
+    one_file_system: bool, exclude_caches: bool, exclude_kernfs: bool,
+    threads: u64 = 0u64, excludes: Vec<walk.Glob>, force_dt_unknown: bool = false,
+    show_progress: bool = false, kern_dev: Option<u64> = .None,
+    count_links: bool = false, deref: bool = false, deref_args: bool = false,
+    /// Record every non-directory entry's `(dev, ino, node)` for cross-operand dedup.
+    track_inodes: bool = false,
+    /// Stat helpers one directory may fan out to while no sibling worker runs. The root-chain peel
+    /// sets it to the plan's worker count and every forked worker sets it back to `1`, so one huge
+    /// flat directory is statted on every core without oversubscribing a wide tree.
+    stat_workers: u64 = 1u64,
+}
+
+pub fn ScanOpts.default() -> ScanOpts {
+    ScanOpts { one_file_system: false, exclude_caches: false, exclude_kernfs: false, threads: 0u64, excludes: [], force_dt_unknown: false, show_progress: false, kern_dev: .None, count_links: false, deref: false, deref_args: false, track_inodes: false, stat_workers: 1u64 }
+}
+/// Worker count for one scan. `-L` walks serially so the per-worker ancestor/visited guard sees
+/// the whole walk; the CLI plan and the TUI plan both resolve through this one rule.
+pub fn scan_threads(opts: ScanOpts) -> u64 { if opts.deref { 1u64 } else { opts.threads } }
+pub fn ScanOpts.clone_opts(s: ScanOpts) -> ScanOpts {
+    ScanOpts { one_file_system: s.one_file_system, exclude_caches: s.exclude_caches, exclude_kernfs: s.exclude_kernfs, threads: s.threads, excludes: s.excludes.clone(), force_dt_unknown: s.force_dt_unknown, show_progress: s.show_progress, kern_dev: s.kern_dev, count_links: s.count_links, deref: s.deref, deref_args: s.deref_args, track_inodes: s.track_inodes, stat_workers: s.stat_workers }
+}
+
+@derive(Copy)
+pub struct ScanStats { files: u64, symlinks: u64, dirs: u64, errors: u64, excluded: u64, elapsed_ms: u64, done: bool }
+@inline
+pub fn mode_to_kind(mode: u16) -> EntryKind {
+    let ft: u16 = mode & 0xF000u16
+    if ft == 0x8000u16 { EntryKind.File } else if ft == 0x4000u16 { EntryKind.Dir }
+    else if ft == 0xA000u16 { EntryKind.Symlink } else { EntryKind.Other }
+}
+@inline
+pub fn dtype_to_kind(dtype: u8) -> EntryKind {
+    if dtype == 8u8 { EntryKind.File } else if dtype == 4u8 { EntryKind.Dir }
+    else if dtype == 10u8 { EntryKind.Symlink } else { EntryKind.Other }
+}
+@inline
+priv fn entry_kind_of_file_kind(kind: std.sys.FileKind) -> EntryKind {
+    match kind {
+        std.sys.FileKind.File => EntryKind.File,
+        std.sys.FileKind.Dir => EntryKind.Dir,
+        std.sys.FileKind.Symlink => EntryKind.Symlink,
+        std.sys.FileKind.Other => EntryKind.Other,
+    }
+}
+pub fn darwin_stat_extra_flags(flags: u32) -> u16 {
+    (if (flags & DARWIN_SF_DATALESS) != 0u32 { FLAG_DATALESS } else { 0u16 })
+        | (if (flags & DARWIN_UF_COMPRESSED) != 0u32 { FLAG_COMPRESSED } else { 0u16 })
+}
+priv fn is_darwin_firmlink(st_flags: u32, one_file_system: bool) -> bool { one_file_system && (st_flags & DARWIN_SF_FIRMLINK) != 0u32 }
+@inline pub fn is_other_fs(one_file_system: bool, entry_dev: u64, root_dev: u64) -> bool { one_file_system && entry_dev != root_dev }
+@inline pub fn u64_blocks_to_disk_bytes(bu: u64) -> u64 { if bu > std.u64.MAX / 512u64 { std.u64.MAX } else { bu * 512u64 } }
+pub fn blocks_to_disk_bytes(b: i64) -> u64 { if b <= 0i64 { 0u64 } else { u64_blocks_to_disk_bytes(b.to_u64()) } }
+pub fn stat_disk_bytes(st: std.sys.CStat) -> u64 { blocks_to_disk_bytes(std.sys.stat_blocks(st)) }
+pub fn stat_apparent_bytes(st: std.sys.CStat) -> u64 { let sz: i64 = std.sys.stat_size(st); if sz > 0i64 { sz.to_u64() } else { 0u64 } }
+pub fn clamp_nlink_u32(nl: u64) -> u32 { if nl == 0u64 { 1u32 } else if nl > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { nl.to_u32() } }
+pub fn stat_extra_flags(st: std.sys.CStat) -> u16 {
+    if std.os.target_os() == 1u8 { darwin_stat_extra_flags(std.sys.stat_flags(st)) } else { 0u16 }
+}
+pub fn job_path_str(job: walk.DirJob) -> str { bytes_to_str_lossy(job.path_cstr, 0u64, job.full_len()) }
+pub fn job_child_path_str(job: walk.DirJob, raw_leaf: [u8]) -> str {
+    let plen: u64 = job.full_len()
+    if raw_leaf.len == 0u64 { return bytes_to_str_lossy(job.path_cstr, 0u64, plen) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plen + raw_leaf.len + 1u64)
+    if plen > 0u64 { out.push_bytes(job.path_cstr.view_range(0u64, plen)) }
+    push_path_sep_if_needed(mut out)
+    out.push_bytes(raw_leaf)
+    bytes_to_str_lossy(out, 0u64, out.len())
+}
+
+priv fn is_win_sep_mode(verbatim: bool, b: u8) -> bool {
+    if verbatim { b == '\\' } else { b == '/' || b == '\\' }
+}
+pub fn has_trailing_sep_bytes_in(flavor: std.path.PathFlavor, raw: [u8]) -> bool {
+    match flavor {
+        std.path.PathFlavor.Posix => raw.len > 1u64 && raw[raw.len - 1u64] == '/',
+        std.path.PathFlavor.Windows => {
+            if raw.len <= 1u64 { return false }
+            let wp: std.path.WinPrefix = std.path.parse_win_prefix(raw)
+            let verb: bool = std.path.win_kind_seps_literal(wp.kind)
+            let min_end: u64 = if wp.has_root { wp.root_end } else if wp.prefix_end > 0u64 { wp.prefix_end } else { 1u64 }
+            raw.len > min_end && is_win_sep_mode(verb, raw[raw.len - 1u64])
+        },
+    }
+}
+pub fn has_trailing_slash_bytes(raw: [u8]) -> bool { has_trailing_sep_bytes_in(std.path.host_flavor(), raw) }
+pub fn clean_root_bytes_in(flavor: std.path.PathFlavor, raw: [u8]) -> std.bytes.Bytes {
+    let end: u64 = raw.len
+    match flavor {
+        std.path.PathFlavor.Posix => {
+            while end > 1u64 && raw[end - 1u64] == '/' { end -= 1u64 }
+        },
+        std.path.PathFlavor.Windows => {
+            let wp: std.path.WinPrefix = std.path.parse_win_prefix(raw)
+            let verb: bool = std.path.win_kind_seps_literal(wp.kind)
+            let min_end: u64 = if wp.has_root { wp.root_end } else if wp.prefix_end > 0u64 { wp.prefix_end } else { 1u64 }
+            while end > min_end && is_win_sep_mode(verb, raw[end - 1u64]) { end -= 1u64 }
+        },
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end)
+    if end > 0u64 { out.push_bytes(raw[0..end]) }
+    out
+}
+pub fn clean_root_bytes(raw: [u8]) -> std.bytes.Bytes { clean_root_bytes_in(std.path.host_flavor(), raw) }
+
+pub fn is_exact_dev_bytes(raw: [u8]) -> bool {
+    let i: u64 = 0u64; while i < raw.len && raw[i] == '/' { i += 1u64 }
+    if i == 0u64 { return false }
+    let end: u64 = raw.len; while end > i && raw[end - 1u64] == '/' { end -= 1u64 }
+    end - i == 3u64 && raw[i] == 'd' && raw[i + 1u64] == 'e' && raw[i + 2u64] == 'v'
+}
+priv fn is_dev_child_of_root(job: walk.DirJob, leaf: [u8]) -> bool {
+    let plen: u64 = job.full_len()
+    if plen == 0u64 || leaf.len != 3u64 || leaf[0] != 'd' || leaf[1] != 'e' || leaf[2] != 'v' { return false }
+    for i in 0..plen { if job.path_cstr.byte(i) != '/' { return false } }
+    true
+}
+priv fn probe_dev_fs_dev() -> Option<u64> needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return .None }
+    let stx: std.os.StatxBuf = std.os.zero_statx()
+    try {
+        let rdir: std.os.DirFd = std.os.DirFd.open_dir_nofollow("/")?; defer std.os.DirFd.close_quiet(move rdir)
+        let ddir: std.os.DirFd = std.os.DirFd.open_dir_nofollow("/dev")?; defer std.os.DirFd.close_quiet(move ddir)
+        let rd: u64 = stat_open_dir(rdir, mut stx, false)?.dev; let dd: u64 = stat_open_dir(ddir, mut stx, false)?.dev
+        if dd != rd { .Some(dd) } else { .None }
+    } catch { std.os.Errno { .. } => .None }
+}
+
+pub fn stat_open_dir(dir: std.os.DirFd, mut stx: std.os.StatxBuf, want_mtime: bool) -> RawDirMeta needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target_os() == 0u8 {
+        dir.statx_self(if want_mtime { std.os.STATX_BLOCKS | std.os.STATX_MTIME } else { std.os.STATX_BLOCKS }, mut stx)?
+        RawDirMeta { own_dsize: u64_blocks_to_disk_bytes(stx.blocks), own_asize: 0u64, dev: stx.dev(), mtime: if want_mtime { stx.mtime_sec } else { 0i64 }, read_err: false, has_own: true, ino: stx.ino }
+    } else if std.os.target_os() == 1u8 {
+        let st: std.sys.CStat = try { dir.fstatat(".", STAT_FLAGS)? } catch {
+            std.os.Errno { code } => if code == std.os.EACCES { dir.borrow().fstat()? } else { fail std.os.Errno { code } },
+        }
+        RawDirMeta { own_dsize: stat_disk_bytes(st), own_asize: 0u64, dev: std.sys.stat_dev(st), mtime: std.sys.stat_mtime(st).sec, read_err: false, flags_extra: darwin_stat_extra_flags(std.sys.stat_flags(st)), has_own: true, ino: std.sys.stat_ino(st) }
+    } else if std.os.target_os() == 2u8 {
+        let st: std.sys.CStat = dir.borrow().fstat()?
+        RawDirMeta { own_dsize: stat_disk_bytes(st), own_asize: 0u64, dev: std.sys.stat_dev(st), mtime: if want_mtime { std.sys.stat_mtime(st).sec } else { 0i64 }, read_err: false, flags_extra: 0u16, has_own: true, ino: std.sys.stat_ino(st) }
+    } else {
+        let st: std.sys.CStat = try { dir.fstatat(".", STAT_FLAGS)? } catch {
+            std.os.Errno { code } => if code == std.os.EACCES { dir.borrow().fstat()? } else { fail std.os.Errno { code } },
+        }
+        RawDirMeta { own_dsize: stat_disk_bytes(st), own_asize: 0u64, dev: std.sys.stat_dev(st), mtime: if want_mtime { std.sys.stat_mtime(st).sec } else { 0i64 }, read_err: false, flags_extra: 0u16, has_own: true, ino: std.sys.stat_ino(st) }
+    }
+}
+
+/// Same-parent lstat with optional follow, so -L resolves a symlink operand to its target.
+priv fn follow_stat_flags() -> i32 { if std.os.target_os() == 1u8 { std.os.AT_REALDEV } else { 0 } }
+
+priv fn lstat_via_parent_bytes_follow(raw_path: [u8], follow: bool) -> Result<std.sys.CStat, i32> needs { std.os.Libc } {
+    let flags: i32 = if follow { follow_stat_flags() } else { STAT_FLAGS }
+    if raw_path.len == 0u64 { return .Err(std.os.ENOENT) }
+    let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let direct: Result<std.sys.CStat, i32> = try { .Ok(cwd.fstatat_bytes(raw_path, flags)?) } catch { std.os.Errno { code } => .Err(code) }
+    let _: i32 = std.os.DirFd.into_raw(move cwd)
+    match direct {
+        .Ok(st) => return .Ok(st),
+        .Err(code) => if std.os.target_os() == 2u8 || code != std.os.ENAMETOOLONG { return .Err(code) },
+    }
+    if raw_path.len == 1u64 && raw_path[0] == '/' {
+        return try {
+            let pdir: std.os.DirFd = std.os.DirFd.open_dir_bytes("/")?
+            defer std.os.DirFd.close_quiet(move pdir)
+            .Ok(pdir.fstatat(".", flags)?)
+        } catch { std.os.Errno { code } => .Err(code) }
+    }
+    let (p_slice, l_slice) = match std.bytes.rfind_byte(raw_path, '/') {
+        .None => (raw_path[0..0], raw_path),
+        .Some(last_sl) => if last_sl == 0u64 {
+            (raw_path[0..1], raw_path[1..raw_path.len])
+        } else {
+            (raw_path[0..last_sl], raw_path[(last_sl + 1u64)..raw_path.len])
+        },
+    }
+    try {
+        let pdir: std.os.DirFd = if p_slice.len == 0u64 { std.os.DirFd.open_dir_bytes(".")? } else { std.os.DirFd.open_path_bytes(p_slice, true)? }
+        defer std.os.DirFd.close_quiet(move pdir)
+        .Ok(pdir.fstatat_bytes(l_slice, flags)?)
+    } catch { std.os.Errno { code } => .Err(code) }
+}
+
+pub fn lstat_via_parent_bytes(raw_path: [u8]) -> Result<std.sys.CStat, i32> needs { std.os.Libc } {
+    lstat_via_parent_bytes_follow(raw_path, false)
+}
+
+/// Cheap `(dev, ino, kind)` for an operand, used to skip a root already walked inside an
+/// earlier operand without opening or scanning it twice. With `-L` or `-H` the stat follows a
+/// symlink operand, so `bdu -H link real` sees the shared target directory inode.
+pub fn probe_root_ident(raw: [u8], follow: bool) -> (u64, u64, EntryKind) needs { std.os.Libc } {
+    let clean: std.bytes.Bytes = clean_root_bytes(raw)
+    match lstat_via_parent_bytes_follow(clean.view_of(), follow) {
+        .Ok(st) => (std.sys.stat_dev(st), std.sys.stat_ino(st), mode_to_kind(std.sys.stat_mode(st))),
+        .Err(_) => (0u64, 0u64, EntryKind.Other),
+    }
+}
+
+priv fn failed_dir_meta_from_cstat(opts: ScanOpts, st: std.sys.CStat, root_dev: u64, err_code: i32) -> RawDirMeta {
+    if mode_to_kind(std.sys.stat_mode(st)) is EntryKind.Dir {
+        let dev: u64 = std.sys.stat_dev(st)
+        let fl: u32 = if std.os.target_os() == 1u8 { std.sys.stat_flags(st) } else { 0u32 }
+        if !(std.os.target_os() == 1u8 && is_darwin_firmlink(fl, opts.one_file_system)) && !is_other_fs(opts.one_file_system, dev, root_dev) {
+            return RawDirMeta { own_dsize: stat_disk_bytes(st), own_asize: 0u64, dev, mtime: std.sys.stat_mtime(st).sec, read_err: true, flags_extra: stat_extra_flags(st), has_own: true, errno_code: err_code, ino: std.sys.stat_ino(st) }
+        }
+    }
+    RawDirMeta { own_dsize: 0u64, own_asize: 0u64, dev: root_dev, mtime: 0i64, read_err: true, errno_code: err_code }
+}
+
+priv fn open_active_job(
+    opts: ScanOpts, move active: walk.ActiveDirJob, root_dev: u64,
+    pins: std.os.DirPinPool, mut st: std.sys.CStat,
+) -> (walk.DirJob, Result<std.os.DirFd, RawDirMeta>) needs { std.os.Libc } {
+    let walk.ActiveDirJob { job, parent_dir } = move active
+    match move parent_dir {
+        .Some(pdir) => {
+            let loff: u64 = job.leaf_off.to_u64(); let nlen: u64 = job.leaf_len()
+            let res: Result<std.os.DirFd, i32> = try { .Ok(if job.follow_self { pdir.open_dir_at_in(job.path_cstr, loff, nlen)? } else { pdir.open_dir_at_nofollow_in(job.path_cstr, loff, nlen)? }) } catch { std.os.Errno { code } => .Err(code) }
+            match move res {
+                .Ok(dir) => { std.os.DirFd.close_quiet(move pdir); return (job, .Ok(dir)) },
+                .Err(code) => if code == std.os.EMFILE {
+                    std.os.DirFd.close_quiet(move pdir)
+                } else {
+                    let err_own: RawDirMeta = if job.need_own_stat {
+                        if (try { pdir.fstatat_in(job.path_cstr, loff, nlen, mut st, STAT_FLAGS)?; true } catch { std.os.Errno { .. } => false }) {
+                            failed_dir_meta_from_cstat(opts, st, root_dev, code)
+                        } else { RawDirMeta { own_dsize: 0u64, own_asize: 0u64, dev: root_dev, mtime: 0i64, read_err: true, errno_code: code } }
+                    } else { RawDirMeta { own_dsize: job.pre_own_dsize, own_asize: 0u64, dev: job.known_dev, mtime: 0i64, read_err: true, has_own: false, errno_code: code, ino: job.known_ino } }
+                    std.os.DirFd.close_quiet(move pdir)
+                    return (job, .Err(err_own))
+                },
+            }
+        }
+        .None => (),
+    }
+    if job.follow_self && job.parent_pin is .Some(pin) {
+        // A symlinked directory has to be opened through its link, so the pinned nofollow handle
+        // cannot be used; release it and take the following path open below.
+        pins.release(pin); job.parent_pin = .None
+    }
+    if job.parent_pin is .Some(pin) {
+        job.parent_pin = .None
+        let loff: u64 = job.leaf_off.to_u64(); let nlen: u64 = job.leaf_len()
+        let res: Result<std.os.DirFd, i32> = try { .Ok(pins.open_dir_at_nofollow_in(pin, job.path_cstr, loff, nlen)?) } catch { std.os.Errno { code } => .Err(code) }
+        match res {
+            .Ok(dir) => { pins.release(pin); return (job, .Ok(dir)) },
+            .Err(code) => if code == std.os.EMFILE {
+                pins.release(pin)
+            } else {
+                let err_own: RawDirMeta = if job.need_own_stat {
+                    if (try { pins.fstatat_in(pin, job.path_cstr, loff, nlen, mut st, STAT_FLAGS)?; true } catch { std.os.Errno { .. } => false }) {
+                        failed_dir_meta_from_cstat(opts, st, root_dev, code)
+                    } else { RawDirMeta { own_dsize: 0u64, own_asize: 0u64, dev: root_dev, mtime: 0i64, read_err: true, errno_code: code } }
+                } else { RawDirMeta { own_dsize: job.pre_own_dsize, own_asize: 0u64, dev: job.known_dev, mtime: 0i64, read_err: true, has_own: false, errno_code: code, ino: job.known_ino } }
+                pins.release(pin)
+                return (job, .Err(err_own))
+            },
+        }
+    }
+    let flen: u64 = job.full_len()
+    let res: Result<std.os.DirFd, i32> = try { .Ok(std.os.DirFd.open_path_bytes(job.path_cstr.view_range(0u64, flen), job.follow_self)?) } catch { std.os.Errno { code } => .Err(code) }
+    match res {
+        .Ok(dir) => (job, .Ok(dir)),
+        .Err(code) => {
+            let err_own: RawDirMeta = if job.need_own_stat {
+                match lstat_via_parent_bytes(job.path_cstr.view_range(0u64, flen)) {
+                    .Ok(st_f) => failed_dir_meta_from_cstat(opts, st_f, root_dev, code),
+                    .Err(_) => RawDirMeta { own_dsize: 0u64, own_asize: 0u64, dev: root_dev, mtime: 0i64, read_err: true, errno_code: code },
+                }
+            } else { RawDirMeta { own_dsize: job.pre_own_dsize, own_asize: 0u64, dev: job.known_dev, mtime: 0i64, read_err: true, has_own: false, errno_code: code, ino: job.known_ino } }
+            (job, .Err(err_own))
+        },
+    }
+}
+
+pub struct RootProbe {
+    clean: str, clean_raw: std.bytes.Bytes, kern_dev: Option<u64>,
+    follow_root: bool, can_open_dir: bool, root_is_kernfs: bool, root_is_cache: bool,
+    root_err: bool, root_errno: i32, root_kind: EntryKind,
+    own_d: u64, own_a: u64, mtime: i64, root_dev: u64, extra: u16, root_ino: u64,
+}
+
+/// Zero-cost hook invoked strictly after active-path recording and before each directory `openat`.
+pub trait OpenHook {
+    fn before_open(h: Self, path: [u8]);
+}
+
+@derive(Copy)
+pub struct NoOpenHook {}
+
+impl OpenHook for NoOpenHook {
+    fn before_open(h: Self, path: [u8]) { let _ = h; let _ = path }
+}
+
+/// Pure sink notified on each 0-FD timed progress heartbeat on the waiting thread.
+pub trait ProgressSink {
+    fn emit_line(mut s: Self, msg: [u8], fired_ns: u64);
+}
+
+/// No-op pure progress sink used as the type argument when `ProgressOut` writes to stderr.
+@derive(Copy)
+pub struct NoProgressSink {}
+
+impl ProgressSink for NoProgressSink {
+    fn emit_line(mut s: Self, msg: [u8], fired_ns: u64) { let _ = s; let _ = msg; let _ = fired_ns }
+}
+
+/// Closed dispatch between writing heartbeats to stderr and forwarding to a pure `ProgressSink`.
+pub enum ProgressOut<P> {
+    Stderr,
+    Sink { sink: P },
+}
+
+pub fn ProgressOut.emit<P: ProgressSink>(mut out: ProgressOut<P>, msg: [u8], fired_ns: u64) needs { std.os.Libc } {
+    let cur: ProgressOut<P> = move out
+    out = ProgressOut<P>.Stderr
+    match move cur {
+        ProgressOut.Stderr => std.os.write_stderr(msg),
+        ProgressOut.Sink { sink } => {
+            sink.emit_line(msg, fired_ns)
+            out = ProgressOut<P>.Sink { sink }
+        },
+    }
+}
+
+pub fn probe_root_bytes_with_hook<H: OpenHook + ?Discard>(raw_root: [u8], opts: view ScanOpts, want_mtime: bool, hook: H) -> RootProbe needs { std.os.Libc } {
+    let has_trail: bool = has_trailing_slash_bytes(raw_root)
+    let follow_root: bool = has_trail || opts.deref || opts.deref_args
+    let clean_raw: std.bytes.Bytes = clean_root_bytes(raw_root)
+    let clean: str = bytes_to_str_lossy(clean_raw, 0u64, clean_raw.len())
+    let kern_dev: Option<u64> = if opts.exclude_kernfs { probe_dev_fs_dev() } else { .None }
+    let can_open_dir: bool = false; let root_is_kernfs: bool = false; let root_is_cache: bool = false; let open_errno: i32 = 0; let stat_errno: i32 = 0
+    let stx: std.os.StatxBuf = std.os.zero_statx(); let root_meta_opt: Option<RawDirMeta> = .None; let root_kind: EntryKind = EntryKind.Dir
+    let root_ino: u64 = 0u64
+    hook.before_open(if follow_root { raw_root } else { clean_raw.view_of() })
+    try {
+        let rdir: std.os.DirFd = if follow_root { std.os.DirFd.open_dir_bytes(raw_root)? } else { std.os.DirFd.open_dir_nofollow_bytes(clean_raw.view_of())? }
+        can_open_dir = true
+        let r: Option<RawDirMeta> = try { .Some(stat_open_dir(rdir, mut stx, want_mtime)?) } catch { std.os.Errno { code } => { stat_errno = code; .None } }
+        if r is .Some(rm) { root_ino = rm.ino; root_kind = EntryKind.Dir }
+        if opts.exclude_kernfs && std.os.target_os() < 2u8 && (rdir.is_linux_kernfs() || is_exact_dev_bytes(clean_raw.view_of()) || (match r { .Some(rm) => kern_dev == .Some(rm.dev), .None => false })) { root_is_kernfs = true }
+        // `--exclude-caches` excludes a cache directory itself, so the scan root has to be asked
+        // the same question the parent of every other directory asks.
+        if opts.exclude_caches && (r is .Some(_)) && verify_cachedir_tag(rdir) { root_is_cache = true }
+        std.os.DirFd.close_quiet(move rdir); root_meta_opt = r
+    } catch {
+        std.os.Errno { code } => {
+            open_errno = code
+            if has_trail && code != std.os.EACCES && code != std.os.EPERM { stat_errno = code } else {
+                match lstat_via_parent_bytes_follow(clean_raw.view_of(), follow_root) {
+                    .Ok(st) => {
+                        root_kind = mode_to_kind(std.sys.stat_mode(st))
+                        root_ino = std.sys.stat_ino(st)
+                        root_meta_opt = .Some(RawDirMeta {
+                            own_dsize: stat_disk_bytes(st), own_asize: if root_kind is EntryKind.Dir { 0u64 } else { stat_apparent_bytes(st) },
+                            dev: std.sys.stat_dev(st), mtime: std.sys.stat_mtime(st).sec, read_err: false, flags_extra: stat_extra_flags(st), has_own: true, ino: root_ino,
+                        })
+                    },
+                    .Err(p_code) => { stat_errno = if p_code != 0 { p_code } else { code } },
+                }
+            }
+        },
+    }
+    let skipped_root: bool = root_is_kernfs || root_is_cache
+    let (own_d, own_a, mtime, root_dev, extra, root_err) = match root_meta_opt {
+        .Some(rm) => (if skipped_root { 0u64 } else { rm.own_dsize }, if skipped_root { 0u64 } else { rm.own_asize }, rm.mtime, rm.dev, rm.flags_extra, false),
+        .None => (0u64, 0u64, 0i64, 0u64, 0u16, true),
+    }
+    let root_errno: i32 = if root_err { if stat_errno != 0 { stat_errno } else { std.os.ENOENT } }
+        else if (root_kind is EntryKind.Dir) && !skipped_root && !can_open_dir { if open_errno != 0 { open_errno } else { std.os.EACCES } }
+        else { 0 }
+    RootProbe { clean, clean_raw, kern_dev, follow_root, can_open_dir, root_is_kernfs, root_is_cache, root_err, root_errno, root_kind, own_d, own_a, mtime, root_dev, extra, root_ino }
+}
+
+pub fn make_root_job_bytes(raw_root: [u8], p: view RootProbe) -> walk.DirJob {
+    let pc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_root.len + 1u64)
+    if p.follow_root { pc.push_bytes(raw_root) } else { pc.push_bytes(p.clean_raw.view_of()) }
+    let end: u32 = pc.len().to_u32(); pc.push_byte(0u8)
+    walk.DirJob { ticket: 0u32, parent_ticket: 0u32, entry_ord: 0u32, depth: 0u32, parent_pin: .None, known_dev: p.root_dev, pre_own_dsize: p.own_d, path_cstr: pc, leaf_off: end, rel_off: end, need_own_stat: false, follow_self: p.follow_root, known_ino: p.root_ino }
+}
+
+pub fn format_slow_scan_line(active_path: [u8], elapsed_secs: u64, files: u64, mut out: std.bytes.Bytes) {
+    out.push_str("bdu: still scanning ")
+    if active_path.len == 0u64 { out.push_byte('.') } else { push_human_sanitized(active_path, 1024u64, mut out) }
+    out.push_str(" ("); out.push_u64(elapsed_secs); out.push_str("s, "); out.push_u64(files); out.push_str(" files)...\n")
+}
+
+pub const SLOW_SLOT_CAP: u64 = 512u64
+pub const CLI_FD_RESERVE: u64 = 4u64
+pub const TUI_FD_RESERVE: u64 = 7u64
+
+@align(64)
+pub struct WorkerActiveSlot {
+    path: std.bytes.Bytes,
+    entered_ns: u64,
+    active: bool,
+}
+
+priv fn mk_worker_slot(prealloc: bool) -> std.sync.Mutex<WorkerActiveSlot> {
+    let p: std.bytes.Bytes = if prealloc { std.bytes.Bytes.with_capacity(SLOW_SLOT_CAP) } else { std.bytes.Bytes.new() }
+    std.sync.Mutex.new<WorkerActiveSlot>(WorkerActiveSlot { path: p, entered_ns: 0u64, active: false })
+}
+
+pub struct SlowQuad {
+    s0: std.sync.Mutex<WorkerActiveSlot>,
+    s1: std.sync.Mutex<WorkerActiveSlot>,
+    s2: std.sync.Mutex<WorkerActiveSlot>,
+    s3: std.sync.Mutex<WorkerActiveSlot>,
+}
+
+priv fn mk_slow_quad(enabled: bool, base: u64, w: u64) -> SlowQuad {
+    SlowQuad {
+        s0: mk_worker_slot(enabled && w > base),
+        s1: mk_worker_slot(enabled && w > base + 1u64),
+        s2: mk_worker_slot(enabled && w > base + 2u64),
+        s3: mk_worker_slot(enabled && w > base + 3u64),
+    }
+}
+
+priv fn close_slow_quad(move q: SlowQuad) {
+    let SlowQuad { s0, s1, s2, s3 } = move q
+    let _ = std.sync.Mutex.into_inner<WorkerActiveSlot>(move s0)
+    let _ = std.sync.Mutex.into_inner<WorkerActiveSlot>(move s1)
+    let _ = std.sync.Mutex.into_inner<WorkerActiveSlot>(move s2)
+    let _ = std.sync.Mutex.into_inner<WorkerActiveSlot>(move s3)
+}
+
+priv fn quad_slot(q: SlowQuad, sub: u64) -> view std.sync.Mutex<WorkerActiveSlot> {
+    match sub { 0u64 => q.s0, 1u64 => q.s1, 2u64 => q.s2, _ => q.s3 }
+}
+
+@derive(Copy)
+pub struct SlowCfg { enabled: bool, workers: u64, start_ns: u64, interval_ns: u64 }
+
+/// Cache-line-isolated per-worker active-path tracker (`walk.MAX_WORKERS = 32` inline slots;
+/// zero heap allocation when `enabled == false`, 512 B pre-sized per active worker when enabled).
+/// Structurally linear via its atomic/mutex fields and `Portable + Shareable` across `fork`.
+pub struct SlowProgress {
+    cfg: SlowCfg,
+    next_report_ns: std.sync.Atomic<u64>,
+    scanned_files: std.sync.Atomic<u64>,
+    scanned_dirs: std.sync.Atomic<u64>,
+    scanned_bytes: std.sync.Atomic<u64>,
+    /// Set by a TUI quit or rescan: every worker stops before its next directory.
+    cancelled: std.sync.Atomic<u32>,
+    /// `1` while no scan runs: a TUI scan clears it at its start and its thread sets it at the end.
+    finished: std.sync.Atomic<u32>,
+    q0: SlowQuad,
+    q1: SlowQuad,
+    q2: SlowQuad,
+    q3: SlowQuad,
+    q4: SlowQuad,
+    q5: SlowQuad,
+    q6: SlowQuad,
+    q7: SlowQuad,
+}
+
+priv fn slow_slot(prog: SlowProgress, idx: u64) -> view std.sync.Mutex<WorkerActiveSlot> {
+    let sub: u64 = idx & 3u64
+    match idx >> 2u64 {
+        0u64 => quad_slot(prog.q0, sub), 1u64 => quad_slot(prog.q1, sub),
+        2u64 => quad_slot(prog.q2, sub), 3u64 => quad_slot(prog.q3, sub),
+        4u64 => quad_slot(prog.q4, sub), 5u64 => quad_slot(prog.q5, sub),
+        6u64 => quad_slot(prog.q6, sub), _ => quad_slot(prog.q7, sub),
+    }
+}
+
+pub fn SlowProgress.new(workers: u64, start_ns: u64, interval_ns: u64, enabled: bool) -> SlowProgress {
+    let w: u64 = if workers > walk.MAX_WORKERS { walk.MAX_WORKERS } else { workers }
+    SlowProgress {
+        cfg: SlowCfg { enabled, workers: w, start_ns, interval_ns },
+        next_report_ns: std.sync.Atomic.new<u64>(start_ns + interval_ns),
+        scanned_files: std.sync.Atomic.new<u64>(0u64),
+        scanned_dirs: std.sync.Atomic.new<u64>(0u64),
+        scanned_bytes: std.sync.Atomic.new<u64>(0u64),
+        cancelled: std.sync.Atomic.new<u32>(0u32),
+        finished: std.sync.Atomic.new<u32>(1u32),
+        q0: mk_slow_quad(enabled, 0u64, w),
+        q1: mk_slow_quad(enabled, 4u64, w),
+        q2: mk_slow_quad(enabled, 8u64, w),
+        q3: mk_slow_quad(enabled, 12u64, w),
+        q4: mk_slow_quad(enabled, 16u64, w),
+        q5: mk_slow_quad(enabled, 20u64, w),
+        q6: mk_slow_quad(enabled, 24u64, w),
+        q7: mk_slow_quad(enabled, 28u64, w),
+    }
+}
+
+pub fn SlowProgress.close(move prog: SlowProgress) {
+    let SlowProgress {
+        cfg: _, next_report_ns, scanned_files, scanned_dirs, scanned_bytes, cancelled, finished,
+        q0, q1, q2, q3, q4, q5, q6, q7,
+    } = move prog
+    let _ = std.sync.Atomic.into_inner<u64>(move next_report_ns)
+    let _ = std.sync.Atomic.into_inner<u64>(move scanned_files)
+    let _ = std.sync.Atomic.into_inner<u64>(move scanned_dirs)
+    let _ = std.sync.Atomic.into_inner<u64>(move scanned_bytes)
+    let _ = std.sync.Atomic.into_inner<u32>(move cancelled)
+    let _ = std.sync.Atomic.into_inner<u32>(move finished)
+    close_slow_quad(move q0); close_slow_quad(move q1); close_slow_quad(move q2); close_slow_quad(move q3)
+    close_slow_quad(move q4); close_slow_quad(move q5); close_slow_quad(move q6); close_slow_quad(move q7)
+}
+
+/// Counts one finished directory holding `files` regular files and `bytes` disk bytes.
+pub fn SlowProgress.add_dir(prog: SlowProgress, files: u64, bytes: u64) {
+    if prog.cfg.enabled {
+        if files > 0u64 { let _ = prog.scanned_files.fetch_add(files, std.sync.Ordering.Relaxed) }
+        if bytes > 0u64 { let _ = prog.scanned_bytes.fetch_add(bytes, std.sync.Ordering.Relaxed) }
+        let _ = prog.scanned_dirs.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    }
+}
+
+/// Live `(files, dirs, disk bytes)` counted so far by the running scan.
+pub fn SlowProgress.live(prog: SlowProgress) -> (u64, u64, u64) {
+    (prog.scanned_files.load(std.sync.Ordering.Relaxed), prog.scanned_dirs.load(std.sync.Ordering.Relaxed), prog.scanned_bytes.load(std.sync.Ordering.Relaxed))
+}
+
+/// Readies `prog` for a new scan starting at `start_ns`: counters, slots and both flags reset.
+pub fn SlowProgress.restart(mut prog: SlowProgress, start_ns: u64) {
+    prog.cfg.start_ns = start_ns
+    prog.next_report_ns.store(start_ns + prog.cfg.interval_ns, std.sync.Ordering.Relaxed)
+    prog.scanned_files.store(0u64, std.sync.Ordering.Relaxed)
+    prog.scanned_dirs.store(0u64, std.sync.Ordering.Relaxed)
+    prog.scanned_bytes.store(0u64, std.sync.Ordering.Relaxed)
+    for i in 0..prog.cfg.workers { SlowProgress.clear_active(prog, i) }
+    prog.cancelled.store(0u32, std.sync.Ordering.Release)
+    prog.finished.store(0u32, std.sync.Ordering.Release)
+}
+
+pub fn SlowProgress.cancel(prog: SlowProgress) { prog.cancelled.store(1u32, std.sync.Ordering.Release) }
+pub fn SlowProgress.is_cancelled(prog: SlowProgress) -> bool { prog.cancelled.load(std.sync.Ordering.Relaxed) != 0u32 }
+pub fn SlowProgress.finish(prog: SlowProgress) { prog.finished.store(1u32, std.sync.Ordering.Release) }
+pub fn SlowProgress.is_finished(prog: SlowProgress) -> bool { prog.finished.load(std.sync.Ordering.Acquire) != 0u32 }
+
+pub fn SlowProgress.set_active(prog: SlowProgress, worker_idx: u64, raw_path: [u8], now_ns: u64) {
+    if !prog.cfg.enabled || worker_idx >= prog.cfg.workers { return }
+    slow_slot(prog, worker_idx).with(|mut sl: WorkerActiveSlot| {
+        sl.path.clear()
+        sl.path.push_bytes(raw_path)
+        sl.entered_ns = now_ns
+        sl.active = true
+    })
+}
+
+pub fn SlowProgress.clear_active(prog: SlowProgress, worker_idx: u64) {
+    if !prog.cfg.enabled || worker_idx >= prog.cfg.workers { return }
+    slow_slot(prog, worker_idx).with(|mut sl: WorkerActiveSlot| {
+        sl.active = false
+        sl.entered_ns = 0u64
+        sl.path.clear()
+    })
+}
+
+/// Copies the path of the oldest currently active worker (`min(entered_ns)`) into `chosen` using
+/// non-blocking `Mutex.try_with` (falling back to `.with` only if every active slot was briefly
+/// mid-update). Returns `Some(entered_ns)` or `None`.
+pub fn SlowProgress.oldest_active(prog: SlowProgress, mut chosen: std.bytes.Bytes) -> Option<u64> {
+    chosen.clear()
+    if !prog.cfg.enabled { return .None }
+    let has_best: bool = false
+    let best_ns: u64 = 0u64
+    let skipped: bool = false
+    let n_slots: u64 = prog.cfg.workers
+    for i in 0..n_slots {
+        let got: Option<()> = slow_slot(prog, i).try_with(|mut sl: WorkerActiveSlot| {
+            if sl.active && sl.path.len() > 0u64 && (!has_best || sl.entered_ns < best_ns) {
+                best_ns = sl.entered_ns
+                has_best = true
+                chosen.clear()
+                chosen.push_bytes(sl.path.view_of())
+            }
+        })
+        if got is .None { skipped = true }
+    }
+    if !has_best && skipped {
+        for i in 0..n_slots {
+            slow_slot(prog, i).with(|mut sl: WorkerActiveSlot| {
+                if sl.active && sl.path.len() > 0u64 && (!has_best || sl.entered_ns < best_ns) {
+                    best_ns = sl.entered_ns
+                    has_best = true
+                    chosen.clear()
+                    chosen.push_bytes(sl.path.view_of())
+                }
+            })
+        }
+    }
+    if has_best { .Some(best_ns) } else { .None }
+}
+
+pub fn SlowProgress.maybe_take_line(prog: SlowProgress, now_ns: u64, mut out: std.bytes.Bytes) -> bool {
+    if !prog.cfg.enabled { return false }
+    let due: u64 = prog.next_report_ns.load(std.sync.Ordering.Relaxed)
+    if now_ns < due { return false }
+    let (_prev, won) = prog.next_report_ns.compare_exchange(due, now_ns + prog.cfg.interval_ns, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed)
+    if !won { return false }
+    let chosen: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SLOW_SLOT_CAP)
+    let _ = SlowProgress.oldest_active(prog, mut chosen)
+    let elapsed_s: u64 = if now_ns > prog.cfg.start_ns { (now_ns - prog.cfg.start_ns) / 1_000_000_000u64 } else { 0u64 }
+    format_slow_scan_line(chosen.view_of(), elapsed_s, prog.scanned_files.load(std.sync.Ordering.Relaxed), mut out)
+    true
+}
+
+/// Parks the caller in 0-FD `WaitFlag.wait_timeout` until either `done` is set (`None`) or the
+/// next heartbeat line is due and written into `line` (`Some(fired_ns)`).
+pub fn wait_progress_next(done: std.sync.WaitFlag, prog: SlowProgress, mut line: std.bytes.Bytes) -> Option<u64> {
+    loop {
+        if done.is_set() { return .None }
+        let now: u64 = std.perf.now_ns()
+        let due: u64 = prog.next_report_ns.load(std.sync.Ordering.Relaxed)
+        let wait_ns: u64 = if due > now { due - now } else { 0u64 }
+        if wait_ns > 0u64 && done.wait_timeout(wait_ns) { return .None }
+        if done.is_set() { return .None }
+        let fired_ns: u64 = std.perf.now_ns()
+        line.clear()
+        if SlowProgress.maybe_take_line(prog, fired_ns, mut line) { return .Some(fired_ns) }
+    }
+}
+
+pub fn wait_progress_stderr(done: std.sync.WaitFlag, prog: SlowProgress) needs { std.os.Libc } {
+    let line: std.bytes.Bytes = std.bytes.Bytes.new()
+    while wait_progress_next(done, prog, mut line) is .Some(_) {
+        std.os.write_stderr(line.view_of())
+    }
+}

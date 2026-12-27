@@ -1,0 +1,338 @@
+/// Fast-plan analysis for `fast.blood`: LUT helpers, plan recognizers, and `analyze_fast_plan`.
+namespace bsed
+
+// ---------------------------------------------------------------------------
+// Plan analysis
+// ---------------------------------------------------------------------------
+
+/// The LUT a whole-buffer translit may apply: the line separator is never part of a pattern space,
+/// so its translation is ignored (GNU sed leaves the terminating separator alone).
+priv fn fast_effective_lut(lut: [u8; 256], sep: u8) -> [u8; 256] {
+    let out: [u8; 256] = lut
+    out[sep.to_u64()] = sep
+    out
+}
+
+/// Recognizes a LUT that is identity everywhere except one contiguous range shifted by one delta
+/// (`a..z -> A..Z` is `lo=97, hi=122, delta=224`), the shape SIMD `in_range`/`select` blasts.
+priv fn fast_detect_shift(lut: [u8; 256]) -> Option<FastShift> {
+    let lo: u64 = 256u64
+    let hi: u64 = 0u64
+    let any: bool = false
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let b: u8 = i.to_u8()
+        if lut[i] != b {
+            if !any {
+                lo = i
+                any = true
+            }
+            hi = i
+        }
+        i += 1
+    }
+    if !any {
+        return .None
+    }
+    let b_lo: u8 = lo.to_u8()
+    let delta: u8 = lut[lo].wrapping_sub(b_lo)
+    if delta == 0u8 {
+        return .None
+    }
+    let j: u64 = lo
+    while j <= hi {
+        let b: u8 = j.to_u8()
+        if lut[j] != b.wrapping_add(delta) {
+            return .None
+        }
+        j += 1
+    }
+    .Some(FastShift { lo: b_lo, hi: hi.to_u8(), delta })
+}
+
+/// True when every instruction is an unaddressed global plain-literal `s/pat/repl/g` whose needle
+/// is a non-empty separator-free literal (path A).
+priv fn fast_all_literal_chain(prog: Program, sep: u8) -> bool {
+    let n: u64 = prog.instrs.len()
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let ins: Instr = prog.instrs[i]
+        if !ins.addr.is_unaddressed() {
+            return false
+        }
+        match ins.op {
+            .Subst { subst_id } => {
+                let sid: u64 = subst_id.raw.to_u64()
+                if sid >= prog.substs.len() {
+                    return false
+                }
+                if !prog.substs[sid].global || prog.substs[sid].nth > 1u64 {
+                    return false
+                }
+                if prog.substs[sid].print || (prog.substs[sid].write_file is .Some(_)) || !prog.substs[sid].is_plain_literal {
+                    return false
+                }
+                let .Some(re) = prog.substs[sid].re else {
+                    return false
+                }
+                let rid: u64 = re.raw.to_u64()
+                if rid >= prog.regexes.len() {
+                    return false
+                }
+                let ok: bool = match prog.regexes[rid].engine {
+                    .Literal { needle, icase } => {
+                        !icase && needle.len() > 0u64
+                            && std.bytes.find_byte(needle.view_of(), 0u64, needle.len(), sep) == needle.len()
+                    },
+                    _ => false,
+                }
+                if !ok {
+                    return false
+                }
+            },
+            _ => return false,
+        }
+        i += 1
+    }
+    true
+}
+
+/// True when `re` can answer "does this pattern space match" from a byte slice alone:
+/// bre.blood's `regex_is_match` owns every engine's anchors, case flag and line semantics.
+priv fn fast_engine_filterable(prog: Program, rid: u64) -> bool {
+    rid < prog.regexes.len()
+}
+
+/// The action a single-address regex instruction performs under path C, when it is one.
+/// `quiet` is `-n` / `--quiet` / `#n` (the VM's `prog.quiet || cfg.quiet`).
+priv fn fast_line_filter_action(prog: Program, ins: Instr, re: RegexId, quiet: bool) -> Option<FilterAction> {
+    if !fast_engine_filterable(prog, re.raw.to_u64()) {
+        return .None
+    }
+    match ins.op {
+        .Delete => {
+            if quiet {
+                return .None
+            }
+            let act: FilterAction = if ins.addr.negated { .PrintMatch } else { .DeleteMatch };
+            .Some(act)
+        },
+        .Print => {
+            if !quiet { return .None }
+            let act: FilterAction = if ins.addr.negated { .DeleteMatch } else { .PrintMatch };
+            .Some(act)
+        },
+        _ => .None,
+    }
+}
+
+priv fn fast_is_sep_free_lit(prog: Program, re: RegexId, sep: u8) -> bool {
+    let rid: u64 = re.raw.to_u64()
+    if rid >= prog.regexes.len() { return false }
+    match prog.regexes[rid].engine {
+        .Literal { needle, .. } => needle.len() > 0u64 && std.bytes.find_byte(needle.view_of(), 0u64, needle.len(), sep) == needle.len(),
+        _ => false,
+    }
+}
+
+/// Path C/H: one instruction, one addressed regex or literal regex range, nothing written to files.
+priv fn fast_line_filter_plan(prog: Program, quiet: bool, sep: u8) -> Option<FastPlan> {
+    if prog.instrs.len() != 1u64 { return .None }
+    let ins: Instr = prog.instrs[0]
+    match ins.addr.spec {
+        .One { addr: .Regex { re: .Some(re) } } => match fast_line_filter_action(prog, ins, re, quiet) {
+            .None => .None,
+            .Some(action) => .Some(.LineFilter { re, action }),
+        },
+        .Range { a1: .Regex { re: .Some(r1) }, a2: .Regex { re: .Some(r2) }, .. } => {
+            if !fast_is_sep_free_lit(prog, r1, sep) || !fast_is_sep_free_lit(prog, r2, sep) { return .None }
+            match fast_line_filter_action(prog, ins, r1, quiet) {
+                .None => .None,
+                .Some(action) => .Some(.LineRangeFilter { re1: r1, re2: r2, action }),
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn fast_line_range(spec: AddrSpec, allow_range: bool, allow_rel: bool) -> Option<(u64, u64)> {
+    match spec {
+        .One { addr: .Line { n } } if n >= 1u64 => .Some((n, n)),
+        .Range { a1: .Line { n: n1 }, a2: .Line { n: n2 }, .. } if allow_range && n1 >= 1u64 => {
+            .Some((n1, if n2 < n1 { n1 } else { n2 }))
+        },
+        .Range { a1: .Line { n: n1 }, a2: .RelPlus { offset }, .. } if allow_rel && n1 >= 1u64 => {
+            .Some((n1, std.u64.saturating_add(n1, offset)))
+        },
+        _ => .None,
+    }
+}
+
+priv fn fast_sole_unaddressed(prog: Program) -> Option<Instr> {
+    if prog.instrs.len() != 1u64 || !prog.instrs[0].addr.is_unaddressed() { return .None }
+    .Some(prog.instrs[0])
+}
+
+priv fn fast_subst_ids(prog: Program, subst_id: SubstId) -> Option<(u64, u64)> {
+    let sid: u64 = subst_id.raw.to_u64()
+    if sid >= prog.substs.len() || (prog.substs[sid].write_file is .Some(_)) { return .None }
+    let .Some(re) = prog.substs[sid].re else { return .None }
+    let rid: u64 = re.raw.to_u64()
+    if rid >= prog.regexes.len() { return .None }
+    .Some((sid, rid))
+}
+
+priv fn fast_subst_regex(prog: Program, subst_id: SubstId, max_once: bool) -> Option<(u64, u64)> {
+    let .Some((sid, rid)) = fast_subst_ids(prog, subst_id) else { return .None }
+    if prog.substs[sid].print { return .None }
+    if max_once && prog.substs[sid].nth > 1u64 { return .None }
+    .Some((sid, rid))
+}
+
+/// Path E1 (quiet): one unaddressed `-n s///p` (any `g` or `nth` flag, no `w`).
+priv fn fast_quiet_subst_plan(prog: Program) -> Option<FastPlan> {
+    let .Some(ins) = fast_sole_unaddressed(prog) else { return .None }
+    let .Subst { subst_id } = ins.op else { return .None }
+    let .Some((sid, _)) = fast_subst_ids(prog, subst_id) else { return .None }
+    if !prog.substs[sid].print { return .None }
+    .Some(.SingleRegexSubst { subst_id })
+}
+
+/// Path D: one whole-buffer line-number slice. Combined line numbers only hold for one stream, so a
+/// multi-file `Combined` run without `-s` stays on the VM.
+priv fn fast_line_slice_plan(prog: Program, cfg: CliConfig) -> Option<FastPlan> {
+    if prog.instrs.len() != 1u64 || (!(cfg.mode is .Separate) && cfg.files.len() > 1u64) { return .None }
+    let quiet: bool = prog.quiet || cfg.quiet
+    let ins: Instr = prog.instrs[0]
+    if ins.addr.negated { return .None }
+    let (op, quit_code, allow_range, allow_rel) = match ins.op {
+        .Print if quiet => (LineSliceOp.PrintRange, 0u8, true, true),
+        .Delete if !quiet => (LineSliceOp.DeleteRange, 0u8, true, false),
+        .Quit { code } if !quiet => (LineSliceOp.QuitAt, code, false, false),
+        _ => return .None,
+    }
+    let .Some((start_line, end_line)) = fast_line_range(ins.addr.spec, allow_range, allow_rel) else { return .None }
+    .Some(.LineSlice { op, start_line, end_line, quit_code })
+}
+
+/// Path B: one unaddressed `y///`.
+priv fn fast_translit_plan(prog: Program, sep: u8) -> Option<FastPlan> {
+    let .Some(ins) = fast_sole_unaddressed(prog) else { return .None }
+    let .Translit { lut_id } = ins.op else { return .None }
+    let lid: u64 = lut_id.raw.to_u64()
+    if lid >= prog.luts.len() { return .None }
+    let lut: [u8; 256] = fast_effective_lut(prog.luts[lid], sep);
+    .Some(.WholeTranslit { lut_id, shift: fast_detect_shift(lut) })
+}
+
+/// Path E1: one unaddressed global substitution, or one non-global plain literal `s/lit/repl/`.
+priv fn fast_single_subst_plan(prog: Program) -> Option<FastPlan> {
+    let .Some(ins) = fast_sole_unaddressed(prog) else { return .None }
+    let .Subst { subst_id } = ins.op else { return .None }
+    let .Some((sid, rid)) = fast_subst_regex(prog, subst_id, true) else { return .None }
+    if !prog.substs[sid].global {
+        let lit_ok: bool = prog.substs[sid].is_plain_literal && match prog.regexes[rid].engine {
+            .Literal { needle, .. } => needle.len() > 0u64,
+            .AnchorStart | .AnchorEnd => !prog.regexes[rid].multiline,
+            .Dfa { .. } => prog.regexes[rid].trim_mode > 0u8 && prog.substs[sid].plain_repl.len() == 0u64,
+            _ => false,
+        }
+        if !lit_ok { return .None }
+    }
+    .Some(.SingleRegexSubst { subst_id })
+}
+
+/// Path E3: one regex-addressed substitution (`/re/s/.../` or `/re/!s/.../`), any `g`/nth flag.
+priv fn fast_addressed_subst_plan(prog: Program) -> Option<FastPlan> {
+    if prog.instrs.len() != 1u64 { return .None }
+    let ins: Instr = prog.instrs[0]
+    let .One { addr: .Regex { re: .Some(addr_re) } } = ins.addr.spec else { return .None }
+    if addr_re.raw.to_u64() >= prog.regexes.len() { return .None }
+    let .Subst { subst_id } = ins.op else { return .None }
+    if fast_subst_regex(prog, subst_id, false) is .None { return .None }
+    .Some(.AddressedSingleSubst { subst_id, addr_re, negated: ins.addr.negated })
+}
+
+priv fn fast_pipeline_op_ok(prog: Program, op: Op) -> bool {
+    match op {
+        .Subst { subst_id } => fast_subst_regex(prog, subst_id, false) is .Some(_),
+        .Translit { lut_id } => lut_id.raw.to_u64() < prog.luts.len(),
+        _ => false,
+    }
+}
+
+/// Path E2: 2..16 linear single-line commands (`s///`, `y///`, `/re/d`, plus line/range-addressed `s///`/`y///`).
+priv fn fast_linear_pipeline_plan(prog: Program, cfg: CliConfig) -> Option<FastPlan> {
+    let n: u64 = prog.instrs.len()
+    if n < 2u64 || n > 16u64 { return .None }
+    let line_ok: bool = (cfg.mode is .Separate) || cfg.files.len() <= 1u64
+    let k: u64 = 0u64
+    while k < n {
+        let ins: Instr = prog.instrs[k]
+        if ins.addr.negated { return .None }
+        let ok: bool = match ins.addr.spec {
+            .One { addr: .Regex { re: .Some(re) } } => (ins.op is .Delete) && fast_engine_filterable(prog, re.raw.to_u64()),
+            .One { addr: .Line { n: ln } } => line_ok && ln >= 1u64 && fast_pipeline_op_ok(prog, ins.op),
+            .Range { a1: .Line { n: n1 }, a2: .Line { .. }, .. } => line_ok && n1 >= 1u64 && fast_pipeline_op_ok(prog, ins.op),
+            .Any => fast_pipeline_op_ok(prog, ins.op),
+            _ => false,
+        }
+        if !ok { return .None }
+        k += 1u64
+    }
+    .Some(.LinearPipeline)
+}
+
+/// Path F: `N;s/\n/repl/` over one stream. `N` consumes the following line and inserts the
+/// separator, so the substitution has exactly one match per pair; joining pair by pair reproduces
+/// the VM's cycle, including GNU's print of an unpaired last line and POSIX's silence.
+///
+/// One stream only (`files.len() <= 1`): under `Combined` a `N` at a file's end reads into the
+/// next file, which a per-file fast run never sees, and multi-file `N` stays on the VM.
+priv fn fast_pair_join_plan(prog: Program, cfg: CliConfig, sep: u8, quiet: bool) -> Option<FastPlan> {
+    if quiet || prog.write_files.len() > 0u64 || cfg.files.len() > 1u64 || prog.instrs.len() != 2u64 { return .None }
+    let app: Instr = prog.instrs[0]
+    let ins: Instr = prog.instrs[1]
+    if !app.addr.is_unaddressed() || !(app.op is .NextAppend) || !ins.addr.is_unaddressed() { return .None }
+    let .Subst { subst_id } = ins.op else { return .None }
+    let .Some((sid, rid)) = fast_subst_regex(prog, subst_id, true) else { return .None }
+    if !prog.substs[sid].is_plain_literal { return .None }
+    // The joined separator is the very byte `N` inserts, so the pattern must be that one
+    // literal byte (`s/\n/x/`, or `s/x/x/` under `-z`); anything else needs the engine.
+    let ok: bool = match prog.regexes[rid].engine {
+        .Literal { needle, icase } => !icase && needle.len() == 1u64 && needle.byte(0u64) == sep,
+        _ => false,
+    }
+    if ok { .Some(.PairJoin { subst_id }) } else { .None }
+}
+
+/// Picks the best whole-buffer plan for `prog`, or `.None` so the VM keeps full semantics.
+priv fn analyze_fast_plan(prog: Program, cfg: CliConfig) -> FastPlan {
+    if prog.write_files.len() > 0u64 || (cfg.buffering is .Unbuffered) { return .None }
+    let sep: u8 = sep_byte(cfg.sep)
+    let quiet: bool = prog.quiet || cfg.quiet
+    if prog.instrs.len() == 0u64 {
+        return if !quiet { .Identity { dup: false } } else { .None }
+    }
+    if prog.instrs.len() == 1u64 && prog.instrs[0].addr.is_unaddressed() && (prog.instrs[0].op is .Print) {
+        return .Identity { dup: !quiet }
+    }
+    if !quiet {
+        if fast_all_literal_chain(prog, sep) { return .GlobalLiteralChain }
+        if fast_translit_plan(prog, sep) is .Some(plan) { return plan }
+    }
+    if fast_line_filter_plan(prog, quiet, sep) is .Some(plan) { return plan }
+    if fast_line_slice_plan(prog, cfg) is .Some(plan) { return plan }
+    if !quiet {
+        if fast_single_subst_plan(prog) is .Some(plan) { return plan }
+        if fast_addressed_subst_plan(prog) is .Some(plan) { return plan }
+        if fast_linear_pipeline_plan(prog, cfg) is .Some(plan) { return plan }
+        if fast_pair_join_plan(prog, cfg, sep, quiet) is .Some(plan) { return plan }
+    } else if fast_quiet_subst_plan(prog) is .Some(plan) {
+        return plan
+    }
+    .None
+}

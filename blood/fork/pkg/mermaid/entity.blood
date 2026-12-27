@@ -1,0 +1,983 @@
+/// Header sniffing, label text/entity decoding, and CSS color/style parsing.
+namespace mermaid
+
+priv fn ent_is_hspace(b: u8) -> bool { b == ' ' || b == '\t' }
+priv fn ent_is_nl(b: u8) -> bool { b == '\n' || b == '\r' }
+priv fn ent_is_ws(b: u8) -> bool { ent_is_hspace(b) || ent_is_nl(b) }
+priv fn ent_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn ent_lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ent_eq_ascii_at(s: str, at: u64, lit: str) -> bool {
+    let k = lit.len()
+    if at + k > s.len() { return false }
+    for i in 0..k {
+        if ent_lower_ascii(s.byte(at + i)) != ent_lower_ascii(lit.byte(i)) { return false }
+    }
+    true
+}
+
+/// True when `s` starts at `at` with ASCII keyword `kw` (case-insensitive) followed by
+/// end-of-string or horizontal space.
+priv fn ent_starts_keyword(s: str, at: u64, kw: str) -> bool {
+    if !ent_eq_ascii_at(s, at, kw) { return false }
+    let end = at + kw.len()
+    end == s.len() || ent_is_hspace(s.byte(end))
+}
+
+/// Borrows the trimmed tail after a leading ASCII keyword (case-insensitive) followed by
+/// end-of-string or horizontal space, without cloning.
+priv fn kw_tail(s: str, kw: str) -> Option<view str> from { s } {
+    if !ent_starts_keyword(s, 0, kw) { return .None }
+    .Some(std.text.trim_view(s[kw.len()..s.len()]))
+}
+
+priv fn ent_advance_nl(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if pos >= n { return n }
+    if src.byte(pos) == '\r' && pos + 1 < n && src.byte(pos + 1) == '\n' {
+        pos + 2
+    } else {
+        pos + 1
+    }
+}
+
+priv fn ent_skip_directive(src: str, start: u64, start_line: u32, start_col: u32, init_line_start: u64) -> (u64, u32, u64) fails { Error } {
+    let n = src.len()
+    let i = start + 3
+    let line = start_line
+    let line_start = init_line_start
+    while i + 2 < n {
+        let b = src.byte(i)
+        if b == '}' && src.byte(i + 1) == '%' && src.byte(i + 2) == '%' {
+            return (i + 3, line, line_start)
+        }
+        if ent_is_nl(b) {
+            i = ent_advance_nl(src, i)
+            line += 1
+            line_start = i
+        } else {
+            i += 1
+        }
+    }
+    fail .Syntax { line: start_line, col: start_col, message: "unclosed directive" }
+}
+
+priv fn source_col(pos: u64, line_start: u64) -> u32 {
+    if pos >= line_start { (pos - line_start).to_u32() + 1 } else { 1 }
+}
+
+priv fn skip_stmt_trivia(src: str, start: u64, start_line: u32, start_line_start: u64) -> (u64, u32, u64) fails { Error } {
+    let total_len = src.len()
+    let cursor = start
+    let line = start_line
+    let line_start = start_line_start
+    while cursor < total_len {
+        let byte = src.byte(cursor)
+        if ent_is_hspace(byte) || byte == 0x0cu8 || byte == ';' {
+            cursor += 1
+        } else if ent_is_nl(byte) {
+            cursor = ent_advance_nl(src, cursor)
+            line += 1
+            line_start = cursor
+        } else if byte == '%' && cursor + 1 < total_len && src.byte(cursor + 1) == '%' {
+            if cursor + 2 < total_len && src.byte(cursor + 2) == '{' {
+                let col = source_col(cursor, line_start)
+                let (next_cursor, next_line, next_line_start) = ent_skip_directive(src, cursor, line, col, line_start)?
+                cursor = next_cursor
+                line = next_line
+                line_start = next_line_start
+            } else {
+                let bytes: [u8] = src
+                cursor = std.bytes.find_byte2(bytes, cursor, total_len, 10u8, 13u8)
+            }
+        } else {
+            break
+        }
+    }
+    (cursor, line, line_start)
+}
+
+/// Skips an `accDescr { ... }` block starting at `start` (case-insensitive keyword match).
+/// Returns `.None` when `start` is not `accDescr` followed by optional horizontal space and `{`.
+priv fn skip_acc_descr_block(src: str, start: u64, start_line: u32, start_line_start: u64) -> Option<(u64, u32, u64)> fails { Error } {
+    if !ent_eq_ascii_at(src, start, "accDescr") { return .None }
+    let total_len = src.len()
+    let cursor = start + 8
+    while cursor < total_len && ent_is_hspace(src.byte(cursor)) { cursor += 1 }
+    if cursor >= total_len || src.byte(cursor) != '{' { return .None }
+    cursor += 1
+    let line = start_line
+    let line_start = start_line_start
+    while cursor < total_len {
+        let byte = src.byte(cursor)
+        if byte == '}' {
+            return .Some((cursor + 1, line, line_start))
+        }
+        if ent_is_nl(byte) {
+            cursor = ent_advance_nl(src, cursor)
+            line += 1
+            line_start = cursor
+        } else {
+            cursor += 1
+        }
+    }
+    fail .Syntax { line: start_line, col: source_col(start, start_line_start), message: "unclosed 'accDescr {' block" }
+}
+
+@derive(Copy, Eq)
+priv enum QuotedNewlines {
+    Allow
+    Reject
+}
+
+@derive(Copy, Eq)
+priv enum QuotedLimit {
+    Unbounded
+    Label
+}
+
+/// Maximum raw (pre-decode) label byte length allowed before cloning or entity decoding.
+priv const MAX_RAW_LABEL_BYTES: u64 = MAX_LABEL_BYTES * 4
+
+/// Rejects a raw (pre-decode) label exceeding `MAX_RAW_LABEL_BYTES` before cloning or decoding it.
+priv fn check_raw_label_len(raw_len: u64, line: u32, col: u32) fails { Error } {
+    if raw_len > MAX_RAW_LABEL_BYTES {
+        fail .LimitExceeded { kind: .Labels, limit: MAX_LABEL_BYTES, line, col }
+    }
+}
+
+priv fn QuotedLimit.check_raw_len(limit: QuotedLimit, current: u64, added: u64, line: u32, col: u32) fails { Error } {
+    if limit is .Label {
+        if added > MAX_RAW_LABEL_BYTES || current > MAX_RAW_LABEL_BYTES - added {
+            fail .LimitExceeded { kind: .Labels, limit: MAX_LABEL_BYTES, line, col }
+        }
+    }
+}
+
+/// Reads a double-quoted string starting at `start` (the opening `"`), unescaping `\"`, `\\`,
+/// and `\n`, and returns `(unescaped, next_pos, next_line, next_line_start)`.
+priv fn read_quoted_text(
+    src: str,
+    start: u64,
+    start_line: u32,
+    start_line_start: u64,
+    newlines: QuotedNewlines,
+    limit: QuotedLimit,
+) -> (str, u64, u32, u64) fails { Error } {
+    let bytes: [u8] = src
+    let total_len = bytes.len()
+    let open_col = source_col(start, start_line_start)
+    let cursor = start + 1
+    let line = start_line
+    let line_start = start_line_start
+    let first_end = flw_quoted_plain_end(bytes, cursor, total_len)
+    if first_end < total_len && bytes[first_end] == '"' {
+        limit.check_raw_len(0, first_end - cursor, start_line, open_col)?
+        return (src[cursor..first_end].clone(), first_end + 1, line, line_start)
+    }
+    let out = std.bytes.Bytes.new()
+    while cursor < total_len {
+        let next = flw_quoted_plain_end(bytes, cursor, total_len)
+        if next > cursor {
+            let chunk_len = next - cursor
+            limit.check_raw_len(out.len(), chunk_len, start_line, open_col)?
+            out.push_bytes(bytes[cursor..next])
+            cursor = next
+            if cursor >= total_len { break }
+        }
+        let byte = bytes[cursor]
+        if byte == '"' {
+            return (std.bytes.Bytes.into_str_lossy(move out), cursor + 1, line, line_start)
+        }
+        if ent_is_nl(byte) {
+            if newlines is .Reject {
+                fail .Syntax { line: start_line, col: open_col, message: "unclosed quoted string" }
+            }
+            limit.check_raw_len(out.len(), 1, start_line, open_col)?
+            out.push_byte('\n')
+            cursor = ent_advance_nl(src, cursor)
+            line += 1
+            line_start = cursor
+        } else if byte == '\\' && cursor + 1 < total_len {
+            limit.check_raw_len(out.len(), 1, start_line, open_col)?
+            let next_byte = bytes[cursor + 1]
+            if next_byte == '"' || next_byte == '\\' {
+                out.push_byte(next_byte)
+                cursor += 2
+            } else if next_byte == 'n' {
+                out.push_byte('\n')
+                cursor += 2
+            } else {
+                out.push_byte(byte)
+                cursor += 1
+            }
+        } else if byte < 128 {
+            limit.check_raw_len(out.len(), 1, start_line, open_col)?
+            out.push_byte(byte)
+            cursor += 1
+        } else {
+            let step = std.text.scalar_len(byte)
+            let take = if cursor + step <= total_len && step > 0 { step } else { 1 }
+            limit.check_raw_len(out.len(), take, start_line, open_col)?
+            out.push_str_range(src, cursor, take)
+            cursor += take
+        }
+    }
+    fail .Syntax { line: start_line, col: open_col, message: "unclosed quoted string" }
+}
+
+priv fn read_nonblank_quoted(
+    src: str,
+    start: u64,
+    line: u32,
+    line_start: u64,
+    empty_message: str,
+) -> (str, u64) fails { Error } {
+    let col = source_col(start, line_start)
+    let (unescaped, next_cursor, _, _) = read_quoted_text(src, start, line, line_start, .Reject, .Label)?
+    let decoded = flw_decode_checked_quoted(unescaped, line, col)?
+    if decoded.trim_view().is_empty() {
+        fail .Syntax { line, col, message: empty_message.clone() }
+    }
+    (move decoded, next_cursor)
+}
+
+priv fn parse_title_text(
+    raw_title: str,
+    line: u32,
+    col: u32,
+    message: str,
+    mut budget: ParseBudget,
+) -> str fails { Error } {
+    if raw_title.is_empty() {
+        fail .Syntax { line, col, message: message.clone() }
+    }
+    let decoded = flw_decode_checked(raw_title, line, col)?
+    if decoded.trim_view().is_empty() {
+        fail .Syntax { line, col, message: message.clone() }
+    }
+    charge_label(mut budget, decoded, line, col)?
+    decoded
+}
+
+@derive(Copy, Eq)
+priv enum StmtSemicolon {
+    Stop
+    AllowEntity
+}
+
+@derive(Copy, Eq)
+priv enum StmtBrace {
+    Ignore
+    StopAtClose
+}
+
+@derive(Copy, Eq)
+priv enum QuoteScan {
+    Closed(u64)
+    Unclosed(u64)
+}
+
+/// Scans a single-line double-quoted span starting at `start` (the opening `"`), skipping
+/// backslash-escaped non-newline bytes.
+priv fn scan_quoted_span(src: str, start: u64) -> QuoteScan {
+    let total_len = src.len()
+    let cursor = start + 1
+    while cursor < total_len {
+        let byte = src.byte(cursor)
+        if byte == '\\' && cursor + 1 < total_len && !ent_is_nl(src.byte(cursor + 1)) {
+            cursor += 2
+        } else if byte == '"' {
+            return .Closed(cursor + 1)
+        } else if ent_is_nl(byte) {
+            return .Unclosed(cursor)
+        } else {
+            cursor += 1
+        }
+    }
+    .Unclosed(cursor)
+}
+
+priv fn scan_stmt_end(src: str, start: u64, semicolon: StmtSemicolon, brace: StmtBrace) -> u64 {
+    let total_len = src.len()
+    let cursor = start
+    while cursor < total_len {
+        let byte = src.byte(cursor)
+        if byte == '"' {
+            match scan_quoted_span(src, cursor) {
+                .Closed(next) => {
+                    cursor = next
+                    continue
+                },
+                .Unclosed(stop) => return stop,
+            }
+        }
+        if semicolon is .AllowEntity && byte == ';' && ent_is_entity_semi(src, cursor, start) {
+            cursor += 1
+            continue
+        }
+        if flw_is_stmt_end(src, cursor) { break }
+        if brace is .StopAtClose && byte == '}' { break }
+        cursor += 1
+    }
+    cursor
+}
+
+priv fn ent_parse_dir(tok: str) -> Option<Dir> {
+    if std.text.eq_ignore_ascii_case(tok, "TD") || std.text.eq_ignore_ascii_case(tok, "TB") {
+        .Some(.Down)
+    } else if std.text.eq_ignore_ascii_case(tok, "BT") {
+        .Some(.Up)
+    } else if std.text.eq_ignore_ascii_case(tok, "LR") {
+        .Some(.Right)
+    } else if std.text.eq_ignore_ascii_case(tok, "RL") {
+        .Some(.Left)
+    } else {
+        .None
+    }
+}
+
+priv fn ent_clamp_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = std.text.floor_char_boundary(s, max_bytes)
+    s[0..cut].clone()
+}
+
+priv fn ent_parse_front_matter(src: str, start: u64, start_line: u32, start_col: u32) -> (u64, u32, Option<str>) fails { Error } {
+    let n = src.len()
+    let i = start
+    while i < n && !ent_is_nl(src.byte(i)) { i += 1 }
+    if i < n { i = ent_advance_nl(src, i) }
+    let line = start_line + 1
+    let title: Option<str> = .None
+    while i < n {
+        let ls = i
+        while i < n && !ent_is_nl(src.byte(i)) { i += 1 }
+        let le = i
+        let raw_line = src[ls..le].trim()
+        let next_i = if i < n { ent_advance_nl(src, i) } else { n }
+        if raw_line == "---" {
+            return (next_i, line + 1, move title)
+        }
+        if ent_eq_ascii_at(raw_line, 0, "title:") {
+            let val = raw_line[6..raw_line.len()].trim()
+            if val.len() >= 2 {
+                let first = val.byte(0)
+                let last = val.byte(val.len() - 1)
+                if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+                    val = val[1..(val.len() - 1)].clone()
+                }
+            }
+            if val.len() > 0 {
+                check_raw_label_len(val.len(), line, 1)?
+                title = .Some(ent_decode_label(val))
+            }
+        }
+        i = next_i
+        line += 1
+    }
+    fail .Syntax { line: start_line, col: start_col, message: "unclosed front matter" }
+}
+
+priv fn ent_is_dashes_line(src: str, i: u64) -> bool {
+    let n = src.len()
+    if i + 3 > n { return false }
+    if src.byte(i) != '-' || src.byte(i + 1) != '-' || src.byte(i + 2) != '-' { return false }
+    let j = i + 3
+    while j < n && ent_is_hspace(src.byte(j)) { j += 1 }
+    j >= n || ent_is_nl(src.byte(j))
+}
+
+priv fn HeaderInfo.parse_pie_tail(src: str, start: u64, seg_end: u64, line: u32, line_start: u64) -> (bool, Option<str>) fails { Error } {
+    let cursor = start
+    let show_data = false
+    while cursor < seg_end {
+        while cursor < seg_end && ent_is_hspace(src.byte(cursor)) { cursor += 1 }
+        if cursor >= seg_end { break }
+        let token_col = source_col(cursor, line_start)
+        let token_end = cursor
+        while token_end < seg_end && !ent_is_hspace(src.byte(token_end)) { token_end += 1 }
+        let token = src[cursor..token_end]
+        if !show_data && std.text.eq_ignore_ascii_case(token, "showData") {
+            show_data = true
+            cursor = token_end
+            continue
+        }
+        if std.text.eq_ignore_ascii_case(token, "title") {
+            let title_start = token_end
+            while title_start < seg_end && ent_is_hspace(src.byte(title_start)) { title_start += 1 }
+            let title_end = seg_end
+            while title_end > title_start && ent_is_hspace(src.byte(title_end - 1)) { title_end -= 1 }
+            if title_start >= title_end {
+                fail .Syntax { line, col: token_col, message: "expected pie chart title" }
+            }
+            let decoded = flw_decode_checked(src[title_start..title_end], line, token_col)?
+            if decoded.trim_view().is_empty() {
+                fail .Syntax { line, col: token_col, message: "expected pie chart title" }
+            }
+            return (show_data, .Some(move decoded))
+        }
+        fail .Syntax { line, col: token_col, message: "unexpected trailing token on diagram header" }
+    }
+    (show_data, .None)
+}
+
+priv fn ent_sniff_header(src: str) -> Option<HeaderInfo> fails { Error } {
+    let n = src.len()
+    if n > MAX_INPUT_BYTES_CEILING {
+        fail .LimitExceeded { kind: .InputBytes, limit: MAX_INPUT_BYTES_CEILING, line: 1, col: 1 }
+    }
+    let i: u64 = 0
+    if n >= 3 && src.byte(0) == 0xef && src.byte(1) == 0xbb && src.byte(2) == 0xbf {
+        i = 3
+    }
+    let line: u32 = 1
+    let line_start: u64 = i
+    let title: Option<str> = .None
+    let saw_fm = false
+    while i < n {
+        let b = src.byte(i)
+        if ent_is_hspace(b) || b == 0x0cu8 {
+            i += 1
+            continue
+        }
+        if ent_is_nl(b) {
+            i = ent_advance_nl(src, i)
+            line += 1
+            line_start = i
+            continue
+        }
+        if b == '%' && i + 1 < n && src.byte(i + 1) == '%' {
+            let col = (i - line_start).to_u32() + 1
+            if i + 2 < n && src.byte(i + 2) == '{' {
+                let (ni, nl, nls) = ent_skip_directive(src, i, line, col, line_start)?
+                i = ni
+                line = nl
+                line_start = nls
+            } else {
+                while i < n && !ent_is_nl(src.byte(i)) { i += 1 }
+            }
+            continue
+        }
+        if !saw_fm && ent_is_dashes_line(src, i) {
+            let col = (i - line_start).to_u32() + 1
+            saw_fm = true
+            let (ni, nl, fm_title) = ent_parse_front_matter(src, i, line, col)?
+            if fm_title is .Some(t) { title = .Some(move t) }
+            i = ni
+            line = nl
+            line_start = ni
+            continue
+        }
+        break
+    }
+    if i >= n { return .None }
+
+    let kw_col = source_col(i, line_start)
+    let kw_end = i
+    while kw_end < n {
+        let b = src.byte(kw_end)
+        if ent_is_ws(b) || b == ';' { break }
+        if b == '%' && kw_end + 1 < n && src.byte(kw_end + 1) == '%' { break }
+        kw_end += 1
+    }
+    let kw = src[i..kw_end].clone()
+    let is_flow = std.text.eq_ignore_ascii_case(kw, "flowchart")
+        || std.text.eq_ignore_ascii_case(kw, "graph")
+        || std.text.eq_ignore_ascii_case(kw, "flowchart-v2")
+    let is_seq = std.text.eq_ignore_ascii_case(kw, "sequenceDiagram")
+    let is_state = std.text.eq_ignore_ascii_case(kw, "stateDiagram")
+        || std.text.eq_ignore_ascii_case(kw, "stateDiagram-v2")
+    let is_pie = std.text.eq_ignore_ascii_case(kw, "pie")
+    let is_class = std.text.eq_ignore_ascii_case(kw, "classDiagram")
+        || std.text.eq_ignore_ascii_case(kw, "classDiagram-v2")
+    let kind = if is_flow {
+        DiagramKind.Flowchart
+    } else if is_seq {
+        DiagramKind.Sequence
+    } else if is_state {
+        DiagramKind.State
+    } else if is_pie {
+        DiagramKind.Pie
+    } else if is_class {
+        DiagramKind.Class
+    } else {
+        fail .UnsupportedDiagram { header: ent_clamp_utf8(kw, 64), line, col: kw_col }
+    }
+    let seg_end = kw_end
+    while seg_end < n {
+        let b = src.byte(seg_end)
+        if ent_is_nl(b) { break }
+        if b == ';' && !(is_pie && ent_is_entity_semi(src, seg_end, kw_end)) { break }
+        if b == '%' && seg_end + 1 < n && src.byte(seg_end + 1) == '%' { break }
+        seg_end += 1
+    }
+
+    let j = kw_end
+    while j < seg_end && ent_is_hspace(src.byte(j)) { j += 1 }
+    let dir = Dir.Down
+    let show_data = false
+    if j < seg_end {
+        if kind == .Pie {
+            let (parsed_show_data, header_title) = HeaderInfo.parse_pie_tail(src, j, seg_end, line, line_start)?
+            show_data = parsed_show_data
+            if header_title is .Some(parsed_title) { title = .Some(move parsed_title) }
+        } else {
+            if kind != .Flowchart {
+                fail .Syntax { line, col: (j - line_start).to_u32() + 1, message: "unexpected trailing token on diagram header" }
+            }
+            let d_col = (j - line_start).to_u32() + 1
+            let d_end = j
+            while d_end < seg_end && !ent_is_hspace(src.byte(d_end)) { d_end += 1 }
+            let d_tok = src[j..d_end].clone()
+            let .Some(parsed_dir) = ent_parse_dir(d_tok) else {
+                fail .Syntax { line, col: d_col, message: "expected flowchart direction (TD, TB, BT, LR, or RL)" }
+            }
+            dir = parsed_dir
+            let k = d_end
+            while k < seg_end && ent_is_hspace(src.byte(k)) { k += 1 }
+            if k < seg_end {
+                fail .Syntax { line, col: (k - line_start).to_u32() + 1, message: "unexpected trailing token on diagram header" }
+            }
+        }
+    }
+    if kind is .Pie | .Class {
+        if title is .Some(effective_title) {
+            if effective_title.trim_view().is_empty() {
+                let message = if kind == .Pie { "expected pie chart title" } else { "expected class diagram title" }
+                fail .Syntax { line, col: kw_col, message }
+            }
+        }
+    }
+
+    let body_start = seg_end
+    let body_line = line
+    let body_line_start = line_start
+    if body_start < n {
+        let eb = src.byte(body_start)
+        if eb == ';' {
+            body_start += 1
+        } else if ent_is_nl(eb) {
+            body_start = ent_advance_nl(src, body_start)
+            body_line += 1
+            body_line_start = body_start
+        } else if eb == '%' && body_start + 1 < n && src.byte(body_start + 1) == '%' {
+            if body_start + 2 < n && src.byte(body_start + 2) == '{' {
+                let col = (body_start - body_line_start).to_u32() + 1
+                let (ni, nl, nls) = ent_skip_directive(src, body_start, body_line, col, body_line_start)?
+                body_start = ni
+                body_line = nl
+                body_line_start = nls
+            } else {
+                while body_start < n && !ent_is_nl(src.byte(body_start)) { body_start += 1 }
+                if body_start < n {
+                    body_start = ent_advance_nl(src, body_start)
+                    body_line += 1
+                    body_line_start = body_start
+                }
+            }
+        }
+    }
+    .Some(HeaderInfo { kind, dir, title: move title, header_text: ent_clamp_utf8(kw, 64), header_line: line, header_col: kw_col, body_start, body_line, body_line_start, show_data })
+}
+
+priv fn ent_match_br(src: [u8], i: u64) -> Option<u64> {
+    let n = src.len()
+    if i + 4 > n { return .None }
+    if src[i] != '<' || ent_lower_ascii(src[i + 1]) != 'b' || ent_lower_ascii(src[i + 2]) != 'r' {
+        return .None
+    }
+    let j = i + 3
+    while j < n && ent_is_hspace(src[j]) { j += 1 }
+    if j < n && src[j] == '/' { j += 1 }
+    while j < n && ent_is_hspace(src[j]) { j += 1 }
+    if j < n && src[j] == '>' { .Some(j + 1) } else { .None }
+}
+
+priv fn ent_named_entity(name: str) -> Option<u32> {
+    match name.len {
+        2u64 => if name == "le" { .Some(0x2264) }
+            else if name == "ge" { .Some(0x2265) }
+            else if name == "ne" { .Some(0x2260) }
+            else { .None },
+        3u64 => if name == "reg" { .Some(0x00AE) }
+            else if name == "deg" { .Some(0x00B0) }
+            else { .None },
+        4u64 => {
+            let nb: [u8] = name
+            match std.bytes.load_u32_le(nb, 0u64) {
+                0x7073626eu32 => .Some(0x20),
+                0x72726172u32 => .Some(0x2192),
+                0x7272616cu32 => .Some(0x2190),
+                0x72726175u32 => .Some(0x2191),
+                0x72726164u32 => .Some(0x2193),
+                0x72726168u32 => .Some(0x2194),
+                0x79706f63u32 => .Some(0x00A9),
+                0x6c6c7562u32 => .Some(0x2022),
+                0x61726170u32 => .Some(0x00B6),
+                0x74636573u32 => .Some(0x00A7),
+                _ => .None,
+            }
+        },
+        5u64 => if name == "mdash" { .Some(0x2014) }
+            else if name == "ndash" { .Some(0x2013) }
+            else if name == "trade" { .Some(0x2122) }
+            else if name == "times" { .Some(0x00D7) }
+            else if name == "laquo" { .Some(0x00AB) }
+            else if name == "raquo" { .Some(0x00BB) }
+            else { .None },
+        6u64 => if name == "hellip" { .Some(0x2026) }
+            else if name == "divide" { .Some(0x00F7) }
+            else if name == "plusmn" { .Some(0x00B1) }
+            else if name == "middot" { .Some(0x00B7) }
+            else { .None },
+        _ => .None,
+    }
+}
+
+priv const ENT_LABEL_STOP: std.bytes.ByteSet = std.bytes.ByteSet.from_bitmap([0x10000048ffffffffu64, 0x8000000010000000u64, 0xffffffffffffffffu64, 0xffffffffffffffffu64])
+
+priv fn ent_is_valid_scalar(cp: u32) -> bool {
+    cp > 0 && cp <= 0x10_FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)
+}
+
+priv fn ent_decode_hash_escape(raw: str, i: u64) -> Option<(u32, u64)> {
+    let n = raw.len()
+    let semi = i + 1
+    while semi < n && semi - i <= 12 {
+        let b = raw.byte(semi)
+        if b == ';' { break }
+        if ent_is_ws(b) || b == '#' || b == '&' { return .None }
+        semi += 1
+    }
+    if semi >= n || raw.byte(semi) != ';' || semi == i + 1 { return .None }
+    let body = raw[(i + 1)..semi].clone()
+    if body == "quot" { return .Some(('"', semi + 1)) }
+    if body == "amp" { return .Some(('&', semi + 1)) }
+    if body == "lt" { return .Some(('<', semi + 1)) }
+    if body == "gt" { return .Some(('>', semi + 1)) }
+    if body == "apos" { return .Some(('\'', semi + 1)) }
+    if body == "nbsp" { return .Some((' ', semi + 1)) }
+    let b0 = body.byte(0)
+    if (b0 == 'x' || b0 == 'X') && body.len() >= 2 && body.len() <= 7 {
+        let acc: u32 = 0
+        for k in 1..body.len() {
+            let .Some(nib) = std.enc.hex_nibble(body.byte(k)) else { return .None }
+            acc = (acc << 4) | nib.to_u32()
+        }
+        if ent_is_valid_scalar(acc) { return .Some((acc, semi + 1)) }
+        return .None
+    }
+    if body.len() <= 7 {
+        let acc: u32 = 0
+        for k in 0..body.len() {
+            let c = body.byte(k)
+            if !ent_is_digit(c) { return .None }
+            acc = acc * 10 + (c - '0').to_u32()
+            if acc > 0x10_FFFF { return .None }
+        }
+        if ent_is_valid_scalar(acc) { return .Some((acc, semi + 1)) }
+    }
+    .None
+}
+
+priv fn ent_decode_amp_escape(raw: str, i: u64, mut out: std.bytes.Bytes) -> u64 {
+    let n = raw.len()
+    let semi = i + 1
+    while semi < n && semi - i <= 16 {
+        let b = raw.byte(semi)
+        if b == ';' { break }
+        if ent_is_ws(b) || b == '&' || b == '<' { break }
+        semi += 1
+    }
+    if semi < n && raw.byte(semi) == ';' && semi > i + 1 {
+        let name = raw[(i + 1)..semi].clone()
+        if ent_named_entity(name) is .Some(cp) {
+            let _ = out.push_scalar(cp)
+            return semi + 1
+        }
+        let seg: [u8] = raw[i..(semi + 1)]
+        xml.decode_into(seg, mut out)
+        return semi + 1
+    }
+    out.push_byte('&')
+    i + 1
+}
+
+/// True when the `;` at `semi` closes a Mermaid `#...;` escape, a valid XML numeric reference
+/// `&#...;`, or a named `&name;` entity starting at or after `floor`.
+/// Named `&name;` stays permissive (ASCII letter followed by alphanumerics) so HTML entities
+/// outside `ent_named_entity` (such as `&hearts;`) do not split labels; `#...;` and `&#...;`
+/// delegate to `ent_decode_hash_escape` and `xml.decode_into` respectively.
+priv fn ent_is_entity_semi(src: str, semi: u64, floor: u64) -> bool {
+    if semi <= floor || semi >= src.len() || src.byte(semi) != ';' { return false }
+    let lo = if semi > floor + 16 { semi - 16 } else { floor }
+    let i = semi
+    while i > lo {
+        i -= 1
+        let b = src.byte(i)
+        if b == '#' {
+            if i > floor && src.byte(i - 1) == '&' {
+                let segment: [u8] = src[(i - 1)..(semi + 1)]
+                let decoded = std.bytes.Bytes.with_capacity(segment.len())
+                xml.decode_into(segment, mut decoded)
+                return decoded.len() < segment.len()
+            }
+            return ent_decode_hash_escape(src, i) is .Some
+        }
+        if b == '&' {
+            return semi > i + 1 && std.text.is_ascii_alpha(src.byte(i + 1))
+        }
+        if !std.text.is_ascii_alnum(b) { return false }
+    }
+    false
+}
+
+priv fn ent_trim_lines(s: str) -> str {
+    let bs: [u8] = s
+    let n = bs.len()
+    let out: str = std.text.with_capacity(n)
+    let i: u64 = 0
+    while i <= n {
+        let ls = i
+        i = std.bytes.find_byte(bs, i, n, '\n')
+        let a = ls
+        let b = i
+        while a < b && ent_is_hspace(bs[a]) { a += 1 }
+        while b > a && ent_is_hspace(bs[b - 1]) { b -= 1 }
+        if ls > 0 { out.push("\n") }
+        if b > a { out.push(s[a..b]) }
+        if i >= n { break }
+        i += 1
+    }
+    out
+}
+
+priv fn ent_decode_label(raw: str) -> str {
+    ent_decode_label_inner(raw, true)
+}
+
+priv fn ent_decode_label_inner(raw: str, decode_bs_n: bool) -> str {
+    let n = raw.len()
+    if n == 0 { return "" }
+    let bytes: [u8] = raw
+    if bytes[0] != ' ' && bytes[n - 1] != ' ' {
+        let plain: bool = if n >= 24u64 {
+            ENT_LABEL_STOP.find_first(bytes, 0u64) is Option.None
+        } else {
+            for k in 0..n {
+                let b = bytes[k]
+                if b < 32u8 || b >= 127u8 || b == '\\' || b == '<' || b == '#' || b == '&' {
+                    break false
+                }
+            } else { true }
+        }
+        if plain {
+            let plain_view: view str = raw[0..n]
+            return plain_view.to_owned()
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let next = ent_decode_plain_end(bytes, i, n)
+        if next > i {
+            out.push_bytes(bytes[i..next])
+            i = next
+            if i >= n { break }
+        }
+        let b = bytes[i]
+        if b == '\r' {
+            out.push_byte('\n')
+            i = if i + 1 < n && bytes[i + 1] == '\n' { i + 2 } else { i + 1 }
+        } else if decode_bs_n && b == '\\' && i + 1 < n && bytes[i + 1] == 'n' {
+            out.push_byte('\n')
+            i += 2
+        } else if b == '<' {
+            if ent_match_br(bytes, i) is .Some(next_i) {
+                out.push_byte('\n')
+                i = next_i
+            } else {
+                out.push_byte('<')
+                i += 1
+            }
+        } else if b == '#' {
+            if ent_decode_hash_escape(raw, i) is .Some((cp, next_i)) {
+                let _ = out.push_scalar(cp)
+                i = next_i
+            } else {
+                out.push_byte('#')
+                i += 1
+            }
+        } else if b == '&' {
+            i = ent_decode_amp_escape(raw, i, mut out)
+        } else if b < 128 {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let step = std.text.scalar_len(b)
+            let take = if i + step <= n && step > 0 { step } else { 1 }
+            out.push_str_range(raw, i, take)
+            i += take
+        }
+    }
+    let decoded = std.bytes.Bytes.into_str_lossy(move out)
+    ent_trim_lines(decoded)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ent_decode_plain_end(bs: [u8], from: u64, n: u64) -> u64 {
+    let i: u64 = from
+    if n >= 32u64 {
+        let vcr = std.simd.u8x32.splat('\r')
+        let vbs = std.simd.u8x32.splat('\\')
+        let vlt = std.simd.u8x32.splat('<')
+        let vhs = std.simd.u8x32.splat('#')
+        let vam = std.simd.u8x32.splat('&')
+        let vh = std.simd.u8x32.splat(128u8)
+        let lim: u64 = n - 32u64
+        while i <= lim {
+            let v = std.simd.u8x32.load(bs, i)
+            let m: u32 = ((v == vcr) | (v == vbs) | (v == vlt) | (v == vhs) | (v == vam) | (v >= vh)).bitmask()
+            if m != 0u32 { return i + m.to_u64().trailing_zeros() }
+            i += 32u64
+        }
+    }
+    while i < n {
+        let b: u8 = bs[i]
+        if b == '\r' || b == '\\' || b == '<' || b == '#' || b == '&' || b >= 128u8 { return i }
+        i += 1u64
+    }
+    n
+}
+
+priv fn ent_parse_f32_simple(s: str) -> Option<f32> {
+    let t = s.trim()
+    if t.len() == 0 { return .None }
+    let neg = false
+    let i: u64 = 0
+    if t.byte(0) == '-' { neg = true; i = 1 } else if t.byte(0) == '+' { i = 1 }
+    if i >= t.len() { return .None }
+    let int_part: f64 = 0.0
+    let frac_part: f64 = 0.0
+    let frac_div: f64 = 1.0
+    let seen_dot = false
+    let seen_digit = false
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == '.' && !seen_dot {
+            seen_dot = true
+        } else if ent_is_digit(b) {
+            seen_digit = true
+            let d = (b - '0').to_f64()
+            if seen_dot {
+                if frac_div < 1e9 {
+                    frac_part = frac_part * 10.0 + d
+                    frac_div *= 10.0
+                }
+            } else {
+                if int_part < 1e9 {
+                    int_part = int_part * 10.0 + d
+                }
+            }
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    if !seen_digit { return .None }
+    let v = int_part + frac_part / frac_div
+    .Some(if neg { (-v).to_f32() } else { v.to_f32() })
+}
+
+priv const ENT_NAMED_COLORS: [str; 27] = [
+    "aqua", "black", "blue", "coral", "cyan", "darkgray", "darkgrey", "fuchsia", "gold",
+    "gray", "green", "grey", "lightgray", "lightgrey", "lime", "magenta", "maroon", "navy",
+    "olive", "orange", "pink", "purple", "red", "silver", "teal", "white", "yellow",
+]
+
+priv fn ent_named_color(name: str) -> Option<u32> {
+    if std.text.eq_ignore_ascii_case(name, "none") || std.text.eq_ignore_ascii_case(name, "transparent") {
+        return .Some(0x0000_0000)
+    }
+    for entry in ENT_NAMED_COLORS {
+        if std.text.eq_ignore_ascii_case(name, entry) {
+            return color.lookup_named(entry)
+        }
+    }
+    .None
+}
+
+priv fn ent_parse_color(raw: str) -> Option<color.Rgba> {
+    let t = raw.trim_view()
+    let bytes: [u8] = t
+    let n = bytes.len()
+    if n == 0 { return .None }
+    if bytes[0] == '#' {
+        return if color.parse_hex(bytes) is .Some(bits) { .Some(color.from_rgba_u32(bits)) } else { .None }
+    }
+    if bytes[n - 1] == ')' {
+        return color.parse_rgb_strict(bytes)
+    }
+    if ent_named_color(t) is .Some(bits) {
+        return .Some(color.from_rgba_u32(bits))
+    }
+    .None
+}
+
+priv fn ent_parse_style_decls(raw: str) -> NodeStyle {
+    let st = NodeStyle {}
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        let depth: u32 = 0
+        while i < n {
+            let b = raw.byte(i)
+            if b == '(' { depth += 1 }
+            else if b == ')' && depth > 0 { depth -= 1 }
+            else if b == ',' && depth == 0 { break }
+            i += 1
+        }
+        let item = raw[start..i].trim()
+        if i < n && raw.byte(i) == ',' { i += 1 }
+        let colon = item.len()
+        for k in 0..item.len() {
+            if item.byte(k) == ':' { colon = k; break }
+        }
+        if colon >= item.len() { continue }
+        let key = item[0..colon].trim()
+        let val = item[(colon + 1)..item.len()].trim()
+        if val.len() >= 10 && ent_eq_ascii_at(val, val.len() - 10, "!important") {
+            val = val[0..(val.len() - 10)].trim()
+        }
+        if std.text.eq_ignore_ascii_case(key, "fill") {
+            if ent_parse_color(val) is .Some(c) { st.fill = .Some(c) }
+        } else if std.text.eq_ignore_ascii_case(key, "stroke") {
+            if ent_parse_color(val) is .Some(c) { st.stroke = .Some(c) }
+        } else if std.text.eq_ignore_ascii_case(key, "color") {
+            if ent_parse_color(val) is .Some(c) { st.text_color = .Some(c) }
+        } else if std.text.eq_ignore_ascii_case(key, "stroke-width") {
+            let num_s = val
+            if num_s.len() >= 2 && (ent_eq_ascii_at(num_s, num_s.len() - 2, "px") || ent_eq_ascii_at(num_s, num_s.len() - 2, "pt")) {
+                num_s = num_s[0..(num_s.len() - 2)].trim()
+            }
+            if ent_parse_f32_simple(num_s) is .Some(w) {
+                st.stroke_width = .Some(clamp_finite(w, 0.25, 16.0, 1.5))
+            }
+        } else if std.text.eq_ignore_ascii_case(key, "stroke-dasharray") {
+            if val.len() > 0 {
+                if std.text.eq_ignore_ascii_case(val, "none") || val == "0" {
+                    st.dashed = .Some(false)
+                } else {
+                    st.dashed = .Some(true)
+                }
+            }
+        }
+    }
+    st
+}

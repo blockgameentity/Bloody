@@ -1,0 +1,214 @@
+/// Raw GBNF/EBNF compiler (with right-recursion TCO, left-recursion elimination, and literal
+/// ChoiceTrie fusion) plus full `StructuralTag` compiler (flat `{triggers, tags}` + typed
+/// `triggered_tags` / `ebnf_grammar` / `regex` / `qwen_xml_parameter` / DeepSeek DSML).
+/// Pure safe Blood: no unchecked blocks, no implicit copies, no capabilities.
+namespace grammar;
+
+// ============================================================================
+// Builder Finalizer & Preallocated Matcher Constructor
+// ============================================================================
+
+priv fn finalize_builder(move b: Builder, entry_pc: u32) -> Option<CompiledGrammar> {
+    if b.err_code != 0i32 { return .None };
+    .Some(CompiledGrammar {
+        vocab_h: b.vocab_h,
+        dialect: b.dialect,
+        any_whitespace: b.any_whitespace,
+        has_forks: b.has_forks,
+        entry_pc,
+        insts: b.insts,
+        lits: b.lits,
+        ct_nodes: b.ct_nodes,
+        ct_edges: b.ct_edges,
+        ct_node_props: b.ct_node_props,
+        pats: b.pats,
+        tds: b.tds,
+        dfas: b.dfas,
+        dyn_objs: b.dyn_objs,
+        dyn_extras: b.dyn_extras,
+        dep_reqs: b.dep_reqs,
+        ord_stops: b.ord_stops,
+        ord_has_later_req: b.ord_has_later_req,
+    })
+}
+
+priv fn build_new_matcher(
+    v: VocabIndex,
+    g: CompiledGrammar,
+    vocab_h: u64,
+    grammar_h: u64,
+    override_stops: [u32],
+    has_override: bool,
+    terminate_without_stop: bool,
+) -> Option<Matcher> {
+    let flags: u32 = (if has_override { 1u32 } else { 0u32 })
+        | (if terminate_without_stop { 2u32 } else { 0u32 });
+    build_new_matcher_n(v.n_tokens, g, vocab_h, grammar_h, override_stops, flags)
+}
+
+/// Construct a new `Matcher` without borrowing `VocabIndex` (only `n_tokens` is needed for
+/// override stop validation). `flags`: bit 0 = `has_override`, bit 1 = `terminate_without_stop`.
+priv fn build_new_matcher_n(
+    n_tokens: u32,
+    g: CompiledGrammar,
+    vocab_h: u64,
+    grammar_h: u64,
+    override_stops: [u32],
+    flags: u32,
+) -> Option<Matcher> {
+    if g.vocab_h != vocab_h { return .None };
+    let has_override: bool = (flags & 1u32) != 0u32;
+    let terminate_without_stop: bool = (flags & 2u32) != 0u32;
+
+    let init_st = MachineState {
+        pc: g.entry_pc,
+        sub: 0u32,
+        depth: 0u16,
+        utf8_state: 0u8,
+        terminated: false,
+        trig: 0u16,
+        esc_acc: 0u16,
+        min_rem: 0u32,
+        max_rem: 0u32,
+        cur_cnt: 0u64,
+        aux_cnt: 0u32,
+        stack_id: STACK_EMPTY,
+    };
+
+    let arena: VmArena = new_vm_arena();
+    let init_set: Vec<MachineState> = [];
+    let cur_set: Vec<MachineState> = [];
+    if !g.has_forks {
+        if !normalize_eps_det(g, mut arena, mut init_st) || arena.limit_hit { return .None };
+        let fmark: u64 = arena.frames.len();
+        let eof0: bool = terminate_without_stop && can_eof_det(g, mut arena, init_st);
+        truncate_frames(mut arena, fmark);
+        if arena.limit_hit { return .None };
+        if eof0 { init_st.terminated = true; };
+    } else {
+        expand_eps_into(g, mut arena, init_st, mut init_set);
+        if arena.limit_hit || init_set.len() == 0u64 { return .None };
+        for i in 0..init_set.len() { cur_set.push(init_set[i]); };
+        if terminate_without_stop {
+            let fmark: u64 = arena.frames.len();
+            let any_eof: bool = for i in 0..cur_set.len() {
+                if can_eof_single(g, mut arena, cur_set[i]) { break true };
+                if arena.limit_hit { break false };
+            } else { false };
+            truncate_frames(mut arena, fmark);
+            if arena.limit_hit { return .None };
+            if any_eof { init_st.terminated = true; };
+        };
+    };
+
+    // Lazy circular rollback ring (`HIST_CAP = 256`) and lazy L1 memo tables: allocated on first
+    // write so matcher creation and single-visit L2 hits perform zero extra heap allocations.
+    let ring_hist: Vec<MachineState> = [];
+    let ring_set_off: Vec<u32> = [];
+    let ring_set_cnt: Vec<u32> = [];
+    let ring_set_trig: Vec<u16> = [];
+    let ring_set_term: Vec<u8> = [];
+    let ring_set_items: Vec<MachineState> = [];
+
+    let dfs_u: Vec<u32> = [];
+    let dfs_st: Vec<MachineState> = [];
+
+    let memo_row: Vec<i32> = [];
+    let memo_st: Vec<MachineState> = [];
+    let memo_masks: Vec<u32> = [];
+
+    let set_memo_hash: Vec<u64> = [];
+    let set_memo_off: Vec<u32> = [];
+    let set_memo_cnt: Vec<u32> = [];
+    let set_memo_row: Vec<i32> = [];
+
+    let lazy_pat_slot: Vec<i32> = Vec.with_capacity<i32>(g.pats.len());
+    for _ in 0..g.pats.len() { lazy_pat_slot.push(-1i32); };
+    let lazy_pats: Vec<BuiltPatTable> = [];
+
+    let multi_mask_scratch: Vec<u32> = [];
+    let step_scratch: Vec<MachineState> = [];
+    let cur_scratch: Vec<MachineState> = [];
+    let nxt_scratch: Vec<MachineState> = [];
+
+    let ov_ids: Vec<u32> = [];
+    let ov_is_stop: Vec<u8> = [];
+    if has_override {
+        let n_tok: u64 = n_tokens.to_u64();
+        ov_is_stop = Vec.filled<u8>(n_tok, 0u8);
+        for i in 0..override_stops.len {
+            let sid: u32 = override_stops[i];
+            if sid < n_tokens && ov_is_stop[sid.to_u64()] == 0u8 {
+                ov_is_stop[sid.to_u64()] = 1u8;
+                ov_ids.push(sid);
+            };
+        };
+    };
+
+    .Some(Matcher {
+        vocab_h,
+        grammar_h,
+        init: init_st,
+        cur: init_st,
+        init_set,
+        cur_set,
+        arena,
+        frame_compact_at: COMPACT_WATERMARK_MIN,
+        frame_compact_deferred: false,
+        ring_hist,
+        hist_head: 0u32,
+        hist_len: 0u32,
+        ring_set_off,
+        ring_set_cnt,
+        ring_set_trig,
+        ring_set_term,
+        ring_set_items,
+        ring_set_compact_at: COMPACT_WATERMARK_MIN,
+        terminate_without_stop,
+        has_override_stops: has_override,
+        override_stop_ids: ov_ids,
+        override_is_stop: ov_is_stop,
+        has_trigger: false,
+        trigger_ids: [],
+        trigger_kmp_fail: [],
+        bound_token_id: -1i32,
+        dfs_u,
+        dfs_st,
+        dfs_dfa_u: [],
+        dfs_dfa_s: [],
+        close_hits_scratch: [],
+        step_scratch,
+        cur_scratch,
+        nxt_scratch,
+        multi_mask_scratch,
+        out_scratch: [],
+        fork_out_scratch: [],
+        speculative_mask_scratch: [],
+        memo_row,
+        memo_st,
+        memo_masks,
+        memo_next_row: 0u32,
+        set_memo_hash,
+        set_memo_off,
+        set_memo_cnt,
+        set_memo_row,
+        set_memo_items: [],
+        set_memo_masks: [],
+        set_memo_next_row: 0u32,
+        spec_depth: 0u32,
+        lazy_pat_slot,
+        lazy_pats,
+        fb_valid: false,
+        fb_bounded: false,
+        fb_st: init_st,
+        fb_passed: [0u64; 4],
+        state_gen: 1u64,
+        last_l1_gen: 0u64,
+        last_l1_row: -1i32,
+        last_l1_is_set: false,
+        last_trans_gen: 0u64,
+        last_trans_seen_gen: 0u64,
+        last_trans_mask: [],
+        patseg_cache: [],
+    })
+}

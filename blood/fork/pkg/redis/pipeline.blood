@@ -1,0 +1,483 @@
+/// Linear Redis command pipeline (`Pipeline`) that pre-encodes commands directly into a contiguous
+/// wire buffer (`std.bytes.Bytes`) and executes them in a single network round-trip with
+/// interleaved non-blocking flush to prevent TCP send/receive deadlocks on large batches.
+namespace redis
+
+/// First deferred validation fault recorded while queuing commands into a [[Pipeline]].
+@derive(Copy)
+priv enum PipelineFault {
+    Clean,
+    EmptyCmd,
+    PubSubCmd,
+}
+
+/// Linear batch of pre-encoded Redis commands.
+/// Consume via [[Client.exec_pipeline]], [[Client.exec_pipeline_tape]], [[Client.exec_pipeline_ok]],
+/// or drop via [[Pipeline.discard]].
+pub linear struct Pipeline {
+    priv buf: std.bytes.Bytes,
+    priv count: u64,
+    priv fault: PipelineFault,
+}
+
+/// Creates an empty `Pipeline`.
+pub fn Pipeline.new() -> Pipeline {
+    Pipeline { buf: std.bytes.Bytes.new(), count: 0, fault: .Clean }
+}
+
+/// Creates an empty `Pipeline` with pre-reserved wire buffer capacity.
+pub fn Pipeline.with_capacity(byte_cap: u64) -> Pipeline {
+    Pipeline { buf: std.bytes.Bytes.with_capacity(byte_cap), count: 0, fault: .Clean }
+}
+
+/// Number of queued non-empty commands in `p`.
+///
+/// Empty slices and Pub/Sub subscription commands passed to [[Pipeline.cmd]] or
+/// [[Pipeline.cmd_strs]] are excluded from `len` and `wire_bytes`, while still causing
+/// [[Pipeline.is_empty]] to return `false` and `exec_pipeline*` to fail without sending bytes.
+@inline
+pub fn Pipeline.len(p: Pipeline) -> u64 { p.count }
+
+/// True when `p` contains no queued commands and has not been poisoned by an invalid
+/// [[Pipeline.cmd]] or [[Pipeline.cmd_strs]] call.
+///
+/// Returns `false` when `p` is poisoned even if `len() == 0`, so callers guarding execution on
+/// `is_empty()` do not discard it before `exec_pipeline*` surfaces the error.
+@inline
+pub fn Pipeline.is_empty(p: Pipeline) -> bool { p.count == 0 && p.fault is .Clean }
+
+/// Encoded wire byte length currently buffered in `p`.
+@inline
+pub fn Pipeline.wire_bytes(p: Pipeline) -> u64 { p.buf.len() }
+
+/// Discards an unexecuted `Pipeline` without touching any connection.
+pub fn Pipeline.discard(move p: Pipeline) {
+    let Pipeline { buf: _, count: _, fault: _ } = move p
+}
+
+priv fn pipeline_into_parts(move p: Pipeline) -> (std.bytes.Bytes, u64, PipelineFault) {
+    let Pipeline { buf, count, fault } = move p
+    (buf, count, fault)
+}
+
+priv fn pipeline_record_fault(mut p: Pipeline, next: PipelineFault) {
+    if p.fault is .Clean { p.fault = next }
+}
+
+priv fn pipeline_check_fault(fault: PipelineFault) fails { Error } {
+    match fault {
+        .Clean => (),
+        .EmptyCmd => fail Error.Config("command cannot be empty"),
+        .PubSubCmd => fail Error.Unsupported("pub/sub commands are not supported in pipelines"),
+    }
+}
+
+/// Queues an arbitrary command from `Arg` values.
+///
+/// An empty `args` slice (failing with `Error.Config`) or a Pub/Sub subscription command (failing
+/// with `Error.Unsupported`) is not encoded and does not increment `len` or `wire_bytes`, but
+/// marks `p` as non-empty (`is_empty()` returns `false`) so `exec_pipeline*` fails without sending
+/// any bytes. When multiple invalid commands are queued, the first fault determines the error.
+pub fn Pipeline.cmd(mut p: Pipeline, args: [Arg]) {
+    if args.len() == 0 {
+        pipeline_record_fault(mut p, .EmptyCmd)
+        return
+    }
+    if parse_pubsub_arg(args[0]) is .Some {
+        pipeline_record_fault(mut p, .PubSubCmd)
+        return
+    }
+    encode_cmd_args(mut p.buf, args)
+    p.count += 1
+}
+
+/// Queues an arbitrary command from string slices.
+///
+/// Follows the same empty-command, Pub/Sub rejection, and first-fault rules as [[Pipeline.cmd]].
+pub fn Pipeline.cmd_strs(mut p: Pipeline, args: [str]) {
+    if args.len() == 0 {
+        pipeline_record_fault(mut p, .EmptyCmd)
+        return
+    }
+    let name: [u8] = args[0]
+    if parse_pubsub_cmd(name) is .Some {
+        pipeline_record_fault(mut p, .PubSubCmd)
+        return
+    }
+    encode_cmd_strs(mut p.buf, args)
+    p.count += 1
+}
+
+/// Queues `PING`.
+@inline
+pub fn Pipeline.ping(mut p: Pipeline) {
+    p.buf.push_bytes("*1\r\n$4\r\nPING\r\n")
+    p.count += 1
+}
+
+/// Queues `GET <key>`.
+@inline
+pub fn Pipeline.get(mut p: Pipeline, key: str) {
+    let kbs: [u8] = key
+    encode_prefixed_1(mut p.buf, "*2\r\n$3\r\nGET\r\n", kbs)
+    p.count += 1
+}
+
+/// Queues `SET <key> <value>`.
+@inline
+pub fn Pipeline.set(mut p: Pipeline, key: str, value: str) {
+    let kbs: [u8] = key
+    let vbs: [u8] = value
+    encode_prefixed_2(mut p.buf, "*3\r\n$3\r\nSET\r\n", kbs, vbs)
+    p.count += 1
+}
+
+/// Queues `SET <key> <value>` with binary bytes.
+@inline
+pub fn Pipeline.set_bytes(mut p: Pipeline, key: str, value: [u8]) {
+    let kbs: [u8] = key
+    encode_prefixed_2(mut p.buf, "*3\r\n$3\r\nSET\r\n", kbs, value)
+    p.count += 1
+}
+
+/// Queues `SET <key> <value> EX <seconds>`.
+@inline
+pub fn Pipeline.set_ex(mut p: Pipeline, key: str, value: str, seconds: u64) {
+    let kbs: [u8] = key
+    let vbs: [u8] = value
+    encode_set_ex_cmd(mut p.buf, kbs, vbs, seconds)
+    p.count += 1
+}
+
+/// Queues `INCR <key>`.
+@inline
+pub fn Pipeline.incr(mut p: Pipeline, key: str) {
+    let kbs: [u8] = key
+    encode_prefixed_1(mut p.buf, "*2\r\n$4\r\nINCR\r\n", kbs)
+    p.count += 1
+}
+
+/// Queues `INCRBY <key> <delta>`.
+@inline
+pub fn Pipeline.incr_by(mut p: Pipeline, key: str, delta: i64) {
+    let kbs: [u8] = key
+    encode_prefixed_1_i64(mut p.buf, "*3\r\n$6\r\nINCRBY\r\n", kbs, delta)
+    p.count += 1
+}
+
+/// Queues `DECR <key>`.
+@inline
+pub fn Pipeline.decr(mut p: Pipeline, key: str) {
+    let kbs: [u8] = key
+    encode_prefixed_1(mut p.buf, "*2\r\n$4\r\nDECR\r\n", kbs)
+    p.count += 1
+}
+
+/// Queues `DEL <key>`.
+@inline
+pub fn Pipeline.del(mut p: Pipeline, key: str) {
+    let kbs: [u8] = key
+    encode_prefixed_1(mut p.buf, "*2\r\n$3\r\nDEL\r\n", kbs)
+    p.count += 1
+}
+
+/// Queues `EXISTS <key>`.
+@inline
+pub fn Pipeline.exists(mut p: Pipeline, key: str) {
+    let kbs: [u8] = key
+    encode_prefixed_1(mut p.buf, "*2\r\n$6\r\nEXISTS\r\n", kbs)
+    p.count += 1
+}
+
+/// Queues `EXPIRE <key> <seconds>`.
+@inline
+pub fn Pipeline.expire(mut p: Pipeline, key: str, seconds: i64) {
+    let kbs: [u8] = key
+    encode_prefixed_1_i64(mut p.buf, "*3\r\n$6\r\nEXPIRE\r\n", kbs, seconds)
+    p.count += 1
+}
+
+/// Queues `TTL <key>`.
+@inline
+pub fn Pipeline.ttl(mut p: Pipeline, key: str) {
+    let kbs: [u8] = key
+    encode_prefixed_1(mut p.buf, "*2\r\n$3\r\nTTL\r\n", kbs)
+    p.count += 1
+}
+
+/// Queues `HGET <key> <field>`.
+@inline
+pub fn Pipeline.hget(mut p: Pipeline, key: str, field: str) {
+    let kbs: [u8] = key
+    let fbs: [u8] = field
+    encode_prefixed_2(mut p.buf, "*3\r\n$4\r\nHGET\r\n", kbs, fbs)
+    p.count += 1
+}
+
+/// Queues `HSET <key> <field> <value>`.
+@inline
+pub fn Pipeline.hset(mut p: Pipeline, key: str, field: str, value: str) {
+    let kbs: [u8] = key
+    let fbs: [u8] = field
+    let vbs: [u8] = value
+    encode_prefixed_3(mut p.buf, "*4\r\n$4\r\nHSET\r\n", kbs, fbs, vbs)
+    p.count += 1
+}
+
+/// Queues `LPUSH <key> <value>`.
+@inline
+pub fn Pipeline.lpush(mut p: Pipeline, key: str, value: str) {
+    let kbs: [u8] = key
+    let vbs: [u8] = value
+    encode_prefixed_2(mut p.buf, "*3\r\n$5\r\nLPUSH\r\n", kbs, vbs)
+    p.count += 1
+}
+
+/// Queues `RPUSH <key> <value>`.
+@inline
+pub fn Pipeline.rpush(mut p: Pipeline, key: str, value: str) {
+    let kbs: [u8] = key
+    let vbs: [u8] = value
+    encode_prefixed_2(mut p.buf, "*3\r\n$5\r\nRPUSH\r\n", kbs, vbs)
+    p.count += 1
+}
+
+/// Queues `SADD <key> <member>`.
+@inline
+pub fn Pipeline.sadd(mut p: Pipeline, key: str, member: str) {
+    let kbs: [u8] = key
+    let mbs: [u8] = member
+    encode_prefixed_2(mut p.buf, "*3\r\n$4\r\nSADD\r\n", kbs, mbs)
+    p.count += 1
+}
+
+/// Queues `ZADD <key> <score> <member>`.
+@inline
+pub fn Pipeline.zadd(mut p: Pipeline, key: str, score: f64, member: str) {
+    let kbs: [u8] = key
+    let sstr = format_resp_f64(score)
+    let sbs: [u8] = sstr
+    let mbs: [u8] = member
+    encode_prefixed_3(mut p.buf, "*4\r\n$4\r\nZADD\r\n", kbs, sbs, mbs)
+    p.count += 1
+}
+
+/// Flushes a pipeline's wire buffer using interleaved non-blocking reads when needed.
+priv fn client_flush_pipeline_bytes(mut c: Client, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if data.len() == 0 { return }
+    client_compact_rx_all(mut c)
+    let deadline_ns = compute_deadline_ns(c.write_timeout_ms)
+    let res: Result<(), Error> = try {
+        transport_flush_interleaved(mut c.transport, data, mut c.rx, c.max_pipeline_rx_bytes, deadline_ns)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    if res is .Err(err) {
+        c.closed = true
+        fail err
+    }
+}
+
+/// Executes every command in `p` in one pipelined batch, returning one `Result<Value, ServerError>`
+/// per queued command in submission order.
+///
+/// Server-level command errors (such as `WRONGTYPE` or `ERR`) are captured in their individual
+/// `Result.Err(ServerError)` slots without aborting subsequent commands or closing the connection.
+/// Transport, timeout, buffer-limit, and protocol errors close the connection and fail with `Error`.
+pub fn Client.exec_pipeline(mut c: Client, move p: Pipeline) -> Vec<Result<Value, ServerError>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let (buf, count, fault) = pipeline_into_parts(move p)
+    pipeline_check_fault(fault)?
+    if count == 0 { return [] }
+    client_ensure_open(c)?
+    client_flush_pipeline_bytes(mut c, buf.view_of())?
+    let read_deadline = compute_deadline_ns(c.read_timeout_ms)
+    let out: Vec<Result<Value, ServerError>> = Vec.with_capacity(count)
+    let remaining = count
+    while remaining > 0 {
+        while remaining > 0 && c.rx_pos < c.rx.len() {
+            let pos = c.rx_pos
+            let maybe_val = try {
+                c.decoder.decode_value(c.rx.view_of(), mut pos)?
+            } catch {
+                err => {
+                    c.closed = true
+                    fail err
+                }
+            }
+            c.rx_pos = pos
+            match move maybe_val {
+                .None => break,
+                .Some(val) => {
+                    let inner = val.unwrap_attributed()
+                    match move inner {
+                        .Push(items) => push_inbox_record(mut c, move items),
+                        .SimpleError(e) => {
+                            out.push(.Err(move e))
+                            remaining -= 1
+                        }
+                        .BulkError(e) => {
+                            out.push(.Err(move e))
+                            remaining -= 1
+                        }
+                        ok_val => {
+                            out.push(.Ok(move ok_val))
+                            remaining -= 1
+                        }
+                    }
+                }
+            }
+        }
+        if c.rx_pos >= c.rx.len() {
+            c.rx.clear()
+            c.rx_pos = 0
+        }
+        if remaining > 0 {
+            let chunk = if remaining >= 8 { READ_CHUNK_PIPE } else { READ_CHUNK_SINGLE }
+            client_read_more_sized(mut c, chunk, read_deadline)?
+        }
+    }
+    out
+}
+
+/// Executes every command in `p` in one pipelined batch, decoding all replies directly into the
+/// reusable flat [[RespTape]] `tape` and returning the root node index of each reply in submission
+/// order.
+///
+/// Clears `tape` before decoding (retaining its capacities). Zero per-reply heap allocations occur
+/// once `tape` is warmed. Out-of-band RESP3 `Push` frames are routed to `c`'s push queue; outer
+/// `Attribute` frames are unwrapped to their value node index. Server errors remain inspectable as
+/// `TapeKind.SimpleError` / `TapeKind.BulkError` nodes inside `tape`.
+pub fn Client.exec_pipeline_tape(mut c: Client, move p: Pipeline, mut tape: RespTape) -> Vec<u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let (buf, count, fault) = pipeline_into_parts(move p)
+    pipeline_check_fault(fault)?
+    tape.clear()
+    if count == 0 { return [] }
+    client_ensure_open(c)?
+    client_flush_pipeline_bytes(mut c, buf.view_of())?
+    let read_deadline = compute_deadline_ns(c.read_timeout_ms)
+    let roots: Vec<u64> = Vec.with_capacity(count)
+    let remaining = count
+    let frame_nodes: u64 = tape.nodes.len()
+    let frame_data: u64 = tape.data.len()
+    while remaining > 0 {
+        while remaining > 0 && c.rx_pos < c.rx.len() {
+            let pos = c.rx_pos
+            if c.decoder.active is .Idle {
+                frame_nodes = tape.nodes.len()
+                frame_data = tape.data.len()
+            }
+            let step = try {
+                c.decoder.decode_tape(c.rx.view_of(), mut pos, mut tape)?
+            } catch {
+                err => {
+                    c.closed = true
+                    fail err
+                }
+            }
+            c.rx_pos = pos
+            match step {
+                .NeedMore => break,
+                .Complete(root) => {
+                    let inner = tape_unwrap_attr(tape, root)
+                    if tape.node(inner).kind() is .Push {
+                        let val_res: Result<Value, Error> = try { .Ok(tape.to_value(inner)?) } catch { err => .Err(err) }
+                        tape.nodes.truncate(frame_nodes)
+                        tape.data.truncate(frame_data)
+                        match move val_res {
+                            .Ok(val) => {
+                                if val is .Push(items) {
+                                    push_inbox_record(mut c, move items)
+                                }
+                            }
+                            .Err(err) => {
+                                if err is .Protocol(_) { c.closed = true }
+                                fail err
+                            }
+                        }
+                    } else {
+                        roots.push(inner)
+                        remaining -= 1
+                    }
+                }
+            }
+        }
+        if c.rx_pos >= c.rx.len() {
+            c.rx.clear()
+            c.rx_pos = 0
+        }
+        if remaining > 0 {
+            let chunk = if remaining >= 8 { READ_CHUNK_PIPE } else { READ_CHUNK_SINGLE }
+            client_read_more_sized(mut c, chunk, read_deadline)?
+        }
+    }
+    roots
+}
+
+/// Executes every command in `p` in one pipelined batch, draining all replies to keep the
+/// connection synchronized and failing with the first `Error.Server` if any slot returned an error.
+pub fn Client.exec_pipeline_ok(mut c: Client, move p: Pipeline)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let (buf, count, fault) = pipeline_into_parts(move p)
+    pipeline_check_fault(fault)?
+    if count == 0 { return }
+    client_ensure_open(c)?
+    client_flush_pipeline_bytes(mut c, buf.view_of())?
+    let read_deadline = compute_deadline_ns(c.read_timeout_ms)
+    let first_err: Option<ServerError> = .None
+    let remaining = count
+    if c.decoder.active is .Idle {
+        c.tape.clear()
+    }
+    while remaining > 0 {
+        while remaining > 0 && c.rx_pos < c.rx.len() {
+            let pos = c.rx_pos
+            let step = try {
+                c.decoder.decode_tape(c.rx.view_of(), mut pos, mut c.tape)?
+            } catch {
+                err => {
+                    c.closed = true
+                    fail err
+                }
+            }
+            c.rx_pos = pos
+            match step {
+                .NeedMore => break,
+                .Complete(root) => {
+                    let inner = tape_unwrap_attr(c.tape, root)
+                    let ik = c.tape.node(inner).kind()
+                    if ik is .Push {
+                        let val = client_tape_value(mut c, inner)?
+                        if val is .Push(items) {
+                            push_inbox_record(mut c, move items)
+                        }
+                    } else {
+                        if (ik is .SimpleError | .BulkError) && first_err is .None {
+                            let msg = client_tape_str(mut c, inner)?
+                            first_err = .Some(ServerError.from_owned(move msg))
+                        }
+                        remaining -= 1
+                    }
+                    c.tape.clear()
+                }
+            }
+        }
+        if c.rx_pos >= c.rx.len() {
+            c.rx.clear()
+            c.rx_pos = 0
+        }
+        if remaining > 0 {
+            let chunk = if remaining >= 8 { READ_CHUNK_PIPE } else { READ_CHUNK_SINGLE }
+            client_read_more_sized(mut c, chunk, read_deadline)?
+        }
+    }
+    if first_err is .Some(err) {
+        fail Error.Server(move err)
+    }
+}

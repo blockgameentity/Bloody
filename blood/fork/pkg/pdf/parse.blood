@@ -1,0 +1,916 @@
+/// PDF document parser (accepts `%PDF-1.0`-`1.9` and `%PDF-2.0`-`2.9` headers;
+/// targets PDF 1.4-1.7): header, startxref, classic xref, XRef streams
+/// (FlateDecode + PNG/TIFF predictors), /Prev incremental updates, indirect
+/// objects, /Type /ObjStm compressed object streams, and full `check` validation.
+namespace pdf
+
+@derive(Copy, Eq, Show)
+pub struct Version {
+    pub major: u8,
+    pub minor: u8,
+}
+
+@derive(Copy)
+priv struct Header {
+    priv version: Version,
+    priv offset: u64,
+}
+
+@derive(Copy, Eq, Show)
+priv enum XrefKind {
+    Unset,
+    Free,
+    InUse,
+    Compressed,
+}
+
+@derive(Copy, Eq, Show)
+priv struct XrefEntry {
+    pub kind: XrefKind,
+    pub field2: u64,
+    pub field3: u32,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ObjStmSlot {
+    pub obj_num: u32,
+    pub start: u64,
+    pub end: u64,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ObjStmCache {
+    pub stm_num: u32,
+    pub slots_start: u64,
+    pub slots_len: u64,
+}
+
+pub struct Doc {
+    pub version: Version,
+    pub file_size: u64,
+    priv header_offset: u64,
+    priv xref: Vec<XrefEntry>,
+    priv obj_cache: Vec<u32>,
+    priv obj_cache_dirty: Vec<u32>,
+    pub root_ref: Option<(u32, u16)>,
+    pub info_ref: Option<(u32, u16)>,
+    pub declared_size: u64,
+    pub xref_count: u64,
+    pub has_xref_stream: bool,
+    pub arena: ObjArena,
+    pub objstm_pool: std.bytes.Bytes,
+    priv objstm_slots: Vec<ObjStmSlot>,
+    priv objstm_map: Vec<u32>,
+    priv objstms: Vec<ObjStmCache>,
+    priv in_flight_objstm: Vec<u32>,
+    priv tree_nodes: Vec<u32>,
+    priv inf_scratch: std.compress.deflate.InflateScratch,
+    priv dec_buf: Vec<u8>,
+    priv dec_buf_hi: u64,
+}
+
+priv fn empty_doc(file_size: u64) -> Doc {
+    Doc {
+        version: Version { major: 1, minor: 4 },
+        file_size,
+        header_offset: 0,
+        xref: [],
+        obj_cache: [],
+        obj_cache_dirty: [],
+        root_ref: .None,
+        info_ref: .None,
+        declared_size: 0,
+        xref_count: 0,
+        has_xref_stream: false,
+        arena: ObjArena.new(),
+        objstm_pool: std.bytes.Bytes.new(),
+        objstm_slots: [],
+        objstm_map: [],
+        objstms: [],
+        in_flight_objstm: [],
+        tree_nodes: [],
+        inf_scratch: std.compress.deflate.InflateScratch.new(),
+        dec_buf: [],
+        dec_buf_hi: 0u64,
+    }
+}
+
+/// Max FlateDecode high-water length retained on `Doc.dec_buf` (512 KiB, paired with `raw.len() <= 209_715` and explicit 5x `size_hint` so backing cap stays <= 1 MiB).
+/// Tracked purely without `Vec.cap()` so `parse_doc` callers remain in the `Pure` test tier.
+priv const DEC_BUF_RETAIN_LEN: u64 = 524_288u64
+
+priv fn take_dec_buf(mut doc: Doc) -> (std.compress.deflate.InflateScratch, Vec<u8>, u64) {
+    let hi = doc.dec_buf_hi; doc.dec_buf_hi = 0u64
+    (std.mem.replace(mut doc.inf_scratch, std.compress.deflate.InflateScratch.new()), std.mem.replace(mut doc.dec_buf, []), hi)
+}
+
+priv fn note_dec_hi(hi: u64, kind: u8, dlen: u64) -> u64 {
+    if kind == 1u8 { hi } else if kind == 2u8 { std.u64.MAX } else { std.num.max<u64>(hi, dlen) }
+}
+
+priv fn return_decode_scratch(mut doc: Doc, move scratch: std.compress.deflate.InflateScratch, move buf: Vec<u8>, hi: u64) {
+    doc.inf_scratch = move scratch
+    if hi > 0u64 && hi <= DEC_BUF_RETAIN_LEN && (doc.dec_buf_hi > DEC_BUF_RETAIN_LEN || hi > doc.dec_buf_hi) {
+        buf.clear(); doc.dec_buf = move buf; doc.dec_buf_hi = hi
+    } else if doc.dec_buf_hi > DEC_BUF_RETAIN_LEN { doc.dec_buf = []; doc.dec_buf_hi = 0u64 }
+}
+
+pub fn parse_doc(data: [u8]) -> Doc fails { Error } {
+    if data.len() > MAX_FILE_SIZE {
+        fail .LimitExceeded { what: "file size" }
+    }
+    if data.len() < 16 {
+        fail .InvalidHeader
+    }
+    let header = parse_header(data)?
+    let raw_start = find_startxref(data, header.offset + 8)?
+    let decode_budget: u64 = MAX_STREAM_DECODE
+    if header.offset == 0 {
+        let base = OffsetBase { shift: 0, floor: 0 }
+        let (doc, _) = load_doc_at(data, header.version, raw_start, base, mut decode_budget)?
+        return doc
+    }
+
+    let shifted_base = OffsetBase { shift: header.offset, floor: header.offset }
+    let raw_base = OffsetBase { shift: 0, floor: header.offset }
+    let shifted_off = shift_offset(raw_start, shifted_base, data.len())
+    let can_try_raw = raw_start >= header.offset && is_xref_start(data, raw_start)
+    let shifted_error: Option<Error> = .None
+
+    if shifted_off is .Some(off) && is_xref_start(data, off) {
+        match try load_doc_at(data, header.version, off, shifted_base, mut decode_budget) {
+            .Ok((doc, _)) => {
+                if !can_try_raw { return doc }
+                let shifted_ok = root_header_matches(data, doc, header.offset)
+                match try load_doc_at(
+                    data, header.version, raw_start, raw_base, mut decode_budget,
+                ) {
+                    .Ok((raw_doc, raw_end)) => {
+                        let raw_ok = root_header_matches(data, raw_doc, header.offset)
+                        // Prefer base 0 when shifted misses its root or sits inside raw's
+                        // primary xref/trailer (e.g. a complete fake xref in a trailer string).
+                        if raw_ok && (!shifted_ok || off < raw_end) {
+                            return raw_doc
+                        }
+                        return doc
+                    },
+                    .Err(err) => {
+                        if !shifted_ok && is_limit_error(err) { fail err }
+                        return doc
+                    },
+                }
+            },
+            .Err(err) => {
+                if is_limit_error(err) { fail err }
+                shifted_error = .Some(err)
+            },
+        }
+    }
+
+    if can_try_raw {
+        match try load_doc_at(data, header.version, raw_start, raw_base, mut decode_budget) {
+            .Ok((doc, _)) => return doc,
+            .Err(err) => {
+                if is_limit_error(err) { fail err }
+                match move shifted_error {
+                    .Some(first_error) => fail first_error,
+                    .None => fail err,
+                }
+            },
+        }
+    }
+    match move shifted_error {
+        .Some(first_error) => fail first_error,
+        .None => fail .InvalidXref { at: shifted_off ?? raw_start },
+    }
+}
+
+priv fn is_limit_error(err: Error) -> bool {
+    err is .DepthLimitExceeded || err is .LimitExceeded
+}
+
+/// Returns true when `doc.root_ref` (or its containing `ObjStm` for a compressed catalog)
+/// points at or after `min_off` to an indirect object header matching its number and generation.
+priv fn root_header_matches(data: [u8], doc: Doc, min_off: u64) -> bool {
+    let .Some((root_num, root_gen)) = doc.root_ref else { return false }
+    if !xref_gen_matches(doc, root_num, root_gen) { return false }
+    let entry = doc.xref[root_num.to_u64()]
+    let (obj_num, target) = match entry.kind {
+        .InUse => (root_num, entry),
+        .Compressed => {
+            let stm_idx = entry.field2
+            if stm_idx == 0 || stm_idx >= doc.xref.len() || stm_idx > 0xFFFF_FFFF {
+                return false
+            }
+            let stm = doc.xref[stm_idx]
+            if !(stm.kind is .InUse) { return false }
+            (stm_idx.to_u32(), stm)
+        },
+        .Unset | .Free => return false,
+    }
+    let off = target.field2
+    if off < min_off || !is_xref_start(data, off) { return false }
+    (try read_indirect_header(data, off, obj_num, target.field3, true)) is .Ok
+}
+
+priv fn load_doc_at(
+    data: [u8],
+    version: Version,
+    start_off: u64,
+    base: OffsetBase,
+    mut decode_budget: u64,
+) -> (Doc, u64) fails { Error } {
+    let doc = empty_doc(data.len())
+    doc.version = version
+    doc.header_offset = base.floor
+
+    let seen: Vec<u64> = Vec.with_capacity(4)
+    let cur: Option<u64> = .Some(start_off)
+    let is_first = true
+    let primary_end: u64 = start_off
+    while cur is .Some(off) {
+        if doc.xref_count >= MAX_XREF_CHAIN {
+            fail .LimitExceeded { what: "xref /Prev chain length" }
+        }
+        for i in 0..seen.len() {
+            if seen[i] == off {
+                fail .CycleDetected { obj_num: 0 }
+            }
+        }
+        if off >= data.len() {
+            fail .InvalidXref { at: off }
+        }
+        seen.push(off)
+        doc.xref_count += 1
+        let (next, sec_end) =
+            load_xref_section(data, mut doc, off, is_first, base, mut seen, mut decode_budget)?
+        if is_first { primary_end = sec_end }
+        cur = next
+        is_first = false
+    }
+
+    if doc.root_ref is .None {
+        fail .InvalidTrailer
+    }
+    let n = doc.xref.len()
+    if base.shift > 0 {
+        for i in 0..n {
+            let e = doc.xref[i]
+            if e.kind is .InUse {
+                doc.xref[i] = XrefEntry {
+                    kind: .InUse,
+                    field2: std.u64.saturating_add(e.field2, base.shift),
+                    field3: e.field3,
+                }
+            }
+        }
+    }
+    doc.obj_cache = Vec.filled(n, 0u32)
+    doc.obj_cache_dirty.clear()
+    doc.objstm_map = Vec.filled(n, 0u32)
+    (doc, primary_end)
+}
+
+priv fn parse_header(data: [u8]) -> Header fails { Error } {
+    let lim = std.num.min<u64>(data.len(), 1024)
+    if lim < 8 { fail .InvalidHeader }
+    let i: u64 = 0
+    while i + 8 <= lim {
+        if data[i] == '%' && data[i + 1] == 'P' && data[i + 2] == 'D' && data[i + 3] == 'F' && data[i + 4] == '-' {
+            let maj = data[i + 5]
+            let dot = data[i + 6]
+            let min = data[i + 7]
+            if (maj == '1' || maj == '2') && dot == '.' && min >= '0' && min <= '9' {
+                let version = Version { major: maj - '0', minor: min - '0' }
+                return Header { version, offset: i }
+            }
+            fail .InvalidHeader
+        }
+        i += 1
+    }
+    fail .InvalidHeader
+}
+
+priv fn expect_stream_keyword(data: [u8], mut lex: Lexer, obj_num: u64) -> u64 fails { Error } {
+    let tok = next_token(data, mut lex) catch { _ => fail .InvalidStream { obj_num } }
+    if !(tok.kind is .Kw && tok_eq(data, tok, "stream")) {
+        fail .InvalidStream { obj_num }
+    }
+    // PDF 1.7 7.3.8.1: `stream` must be followed by CRLF or LF (not bare CR).
+    advance_stream_eol(data, lex.pos, obj_num)?
+}
+
+priv fn verify_endstream(data: [u8], after: u64, obj_num: u64) -> u64 fails { Error } {
+    let p = after
+    if p < data.len() && data[p] == '\r' { p += 1 }
+    if p < data.len() && data[p] == '\n' { p += 1 }
+    let lex = Lexer.new(p, data.len())
+    let tok = next_token(data, mut lex) catch { _ => fail .InvalidStream { obj_num } }
+    if !(tok.kind is .Kw && tok_eq(data, tok, "endstream")) {
+        fail .InvalidStream { obj_num }
+    }
+    lex.pos
+}
+
+pub fn parse_value(
+    main: [u8],
+    objstm: [u8],
+    src_kind: SpanSrc,
+    mut lex: Lexer,
+    mut arena: ObjArena,
+    depth: u64,
+) -> ObjId fails { Error } {
+    if depth > MAX_DEPTH { fail .DepthLimitExceeded }
+    let src: [u8] = match src_kind {
+        .Main => main,
+        .ObjStm => objstm,
+        .Pool => fail .Syntax { at: lex.pos, msg: "unexpected pool source" },
+    }
+    let tok = next_token(src, mut lex)?
+    parse_val_tok(src, src_kind, tok, mut lex, mut arena, depth)?
+}
+
+/// Reads a `<num> <gen> obj` header at `off`, fast-matching canonical single-space ASCII headers.
+@overflow(wrap)
+priv fn read_indirect_header(data: [u8], off: u64, expected_num: u32, expected_gen: u32, wrap_err: bool) -> Lexer fails { Error } {
+    let n = data.len(); let p = off
+    if p < n && (data[p] - 48u8) < 10u8 {
+        let acc: u64 = 0u64; let safe = p + std.num.min<u64>(n - p, 10u64)
+        while p < safe && (data[p] - 48u8) < 10u8 { acc = acc * 10u64 + (data[p] - 48u8).to_u64(); p += 1u64 }
+        if acc == expected_num.to_u64() && p < n && data[p] == ' ' {
+            p += 1u64
+            let g0 = p; let gacc: u64 = 0u64; let gsafe = p + std.num.min<u64>(n - p, 10u64)
+            while p < gsafe && (data[p] - 48u8) < 10u8 { gacc = gacc * 10u64 + (data[p] - 48u8).to_u64(); p += 1u64 }
+            if p > g0 && gacc == expected_gen.to_u64() && n - p >= 4u64 && std.bytes.eq(data[p..p + 4u64], b" obj") && (n - p == 4u64 || !is_pdf_regular(data[p + 4u64])) {
+                return Lexer.new(p + 4u64, n)
+            }
+        }
+    }
+    let lx = Lexer.new(off, n); let on = expected_num.to_u64()
+    let nt = next_token(data, mut lx) catch { e => fail if wrap_err { Error.InvalidObject { obj_num: on, at: off } } else { e } }
+    let gt = next_token(data, mut lx) catch { e => fail if wrap_err { Error.InvalidObject { obj_num: on, at: off } } else { e } }
+    let kt = next_token(data, mut lx) catch { e => fail if wrap_err { Error.InvalidObject { obj_num: on, at: off } } else { e } }
+    if nt.kind is .Int(ni) && gt.kind is .Int(gi) && ni == expected_num.to_i64() && gi == expected_gen.to_i64() && kt.kind is .Kw && tok_eq(data, kt, "obj") {
+        return lx
+    }
+    fail .InvalidObject { obj_num: on, at: off }
+}
+
+/// Validates the mandatory CRLF or LF immediately following the `stream` keyword.
+@inline(always)
+priv fn advance_stream_eol(data: [u8], p: u64, obj_num: u64) -> u64 fails { Error } {
+    let n = data.len()
+    if p < n && n - p >= 2u64 && data[p] == '\r' && data[p + 1u64] == '\n' { return p + 2u64 }
+    if p < n && data[p] == '\n' { return p + 1u64 }
+    fail .InvalidStream { obj_num }
+}
+
+priv fn parse_val_tok(src: [u8], src_kind: SpanSrc, tok: Token, mut lex: Lexer, mut arena: ObjArena, depth: u64) -> ObjId fails { Error } {
+    if depth > MAX_DEPTH { fail .DepthLimitExceeded }
+    match tok.kind {
+        .Eof => fail .UnexpectedEof { at: tok.tok_start },
+        .Int(v) => {
+            if v >= 0 && v <= 0xFFFF_FFFF {
+                if try_read_ref_tail(src, mut lex) is .Some((g, _)) {
+                    return arena_push(mut arena, .Ref { num: v.to_u32(), gen: g })?
+                }
+            }
+            arena_push(mut arena, .Int(v))?
+        },
+        .Real => {
+            let sp = ByteSpan { src: src_kind, start: tok.start, len: tok.end - tok.start }
+            arena_push(mut arena, .Real(sp))?
+        },
+        .LitStr { needs_decode } => {
+            if !needs_decode {
+                let sp = ByteSpan { src: src_kind, start: tok.start, len: tok.end - tok.start }
+                arena_push(mut arena, .Str(sp))?
+            } else {
+                let pstart = arena.pool.len()
+                decode_lit_str_into(src, tok.start, tok.end, mut arena.pool)?
+                let sp = ByteSpan { src: .Pool, start: pstart, len: arena.pool.len() - pstart }
+                arena_push(mut arena, .Str(sp))?
+            }
+        },
+        .HexStr => {
+            let pstart = arena.pool.len()
+            decode_hex_str_into(src, tok.start, tok.end, mut arena.pool)?
+            let sp = ByteSpan { src: .Pool, start: pstart, len: arena.pool.len() - pstart }
+            arena_push(mut arena, .Str(sp))?
+        },
+        .Name { has_hash } => {
+            if !has_hash {
+                let sp = ByteSpan { src: src_kind, start: tok.start, len: tok.end - tok.start }
+                arena_push(mut arena, .Name(sp))?
+            } else {
+                let pstart = arena.pool.len()
+                decode_name_into(src, tok.start, tok.end, mut arena.pool)?
+                let sp = ByteSpan { src: .Pool, start: pstart, len: arena.pool.len() - pstart }
+                arena_push(mut arena, .Name(sp))?
+            }
+        },
+        .LBracket => {
+            let base = arena.tmp_items.len()
+            errdefer arena.tmp_items.truncate(base)
+            while true {
+                let nt = next_token(src, mut lex)?
+                if nt.kind is .RBracket { break }
+                if arena.tmp_items.len() >= MAX_ARENA_ITEMS || arena.tmp_items.len() - base >= MAX_COLLECTION_ELEMS {
+                    fail .LimitExceeded { what: "array element count" }
+                }
+                let item = parse_val_tok(src, src_kind, nt, mut lex, mut arena, depth + 1)?
+                arena.tmp_items.push(item)
+            }
+            let cnt = arena.tmp_items.len() - base
+            let out_start = arena.items.len()
+            if out_start > MAX_ARENA_ITEMS || cnt > MAX_ARENA_ITEMS - out_start {
+                fail .LimitExceeded { what: "array arena size" }
+            }
+            if cnt > 0u64 {
+                arena.items.reserve(cnt)
+                let src_it = arena.tmp_items.view_of()
+                std.buf.copy_from_slice(mut arena.items.items, out_start, src_it, base, cnt)
+            }
+            arena.tmp_items.truncate(base)
+            arena_push(mut arena, .Array { start: out_start.to_u32(), len: cnt.to_u32() })?
+        },
+        .LDict => {
+            let base = arena.tmp_entries.len(); let lim = std.num.min<u64>(lex.end, src.len())
+            errdefer arena.tmp_entries.truncate(base)
+            while true {
+                let kp = skip_ws_at(src, lex.pos, lim)
+                let kt = if kp < lim && src[kp] == '/' {
+                    lex_name(src, kp, lim, mut lex)
+                } else if kp < lim && lim - kp >= 2u64 && src[kp] == '>' && src[kp + 1u64] == '>' {
+                    lex.pos = kp + 2u64; break
+                } else { lex.pos = kp; next_token(src, mut lex)? }
+                if kt.kind is .RDict { break }
+                if arena.tmp_entries.len() >= MAX_ARENA_ITEMS || arena.tmp_entries.len() - base >= MAX_COLLECTION_ELEMS {
+                    fail .LimitExceeded { what: "dict entry count" }
+                }
+                let .Name { has_hash } = kt.kind else {
+                    fail .Syntax { at: kt.tok_start, msg: "dictionary key must be a name" }
+                }
+                let kspan: ByteSpan = if !has_hash {
+                    ByteSpan { src: src_kind, start: kt.start, len: kt.end - kt.start }
+                } else {
+                    let pstart = arena.pool.len()
+                    decode_name_into(src, kt.start, kt.end, mut arena.pool)?
+                    ByteSpan { src: .Pool, start: pstart, len: arena.pool.len() - pstart }
+                }
+                if depth >= MAX_DEPTH { fail .DepthLimitExceeded }
+                let vt = next_token(src, mut lex)?
+                let val = parse_val_tok(src, src_kind, vt, mut lex, mut arena, depth + 1)?
+                arena.tmp_entries.push(DictEntry { key: kspan, val })
+            }
+            let cnt = arena.tmp_entries.len() - base
+            let out_start = arena.entries.len()
+            if out_start > MAX_ARENA_ITEMS || cnt > MAX_ARENA_ITEMS - out_start {
+                fail .LimitExceeded { what: "dict arena size" }
+            }
+            if cnt > 0u64 {
+                arena.entries.reserve(cnt)
+                let src_en = arena.tmp_entries.view_of()
+                std.buf.copy_from_slice(mut arena.entries.items, out_start, src_en, base, cnt)
+            }
+            arena.tmp_entries.truncate(base)
+            arena_push(mut arena, .Dict { start: out_start.to_u32(), len: cnt.to_u32() })?
+        },
+        .RBracket => fail .Syntax { at: tok.tok_start, msg: "unexpected ']'" },
+        .RDict => fail .Syntax { at: tok.tok_start, msg: "unexpected '>>'" },
+        .Kw => {
+            if tok_eq(src, tok, "true") {
+                arena_push(mut arena, .Bool(true))?
+            } else if tok_eq(src, tok, "false") {
+                arena_push(mut arena, .Bool(false))?
+            } else if tok_eq(src, tok, "null") {
+                arena_push(mut arena, .Null)?
+            } else {
+                fail .Syntax { at: tok.tok_start, msg: "unexpected keyword in object" }
+            }
+        },
+    }
+}
+
+pub fn get_obj(data: [u8], mut doc: Doc, obj_num: u32) -> ObjId fails { Error } {
+    get_obj_depth(data, mut doc, obj_num, 0)?
+}
+
+priv fn get_obj_depth(data: [u8], mut doc: Doc, obj_num: u32, depth: u64) -> ObjId fails { Error } {
+    if depth > MAX_DEPTH { fail .DepthLimitExceeded }
+    let idx = obj_num.to_u64()
+    if idx >= doc.xref.len() {
+        return arena_push(mut doc.arena, .Null)?
+    }
+    let cached = doc.obj_cache[idx]
+    if cached != 0 {
+        return ObjId { idx: cached - 1 }
+    }
+    let entry = doc.xref[idx]
+    let id = match entry.kind {
+        .Unset | .Free => arena_push(mut doc.arena, .Null)?,
+        .InUse => parse_indirect_at(data, mut doc, obj_num, entry.field2, entry.field3, depth)?,
+        .Compressed => {
+            let stm_num = clamp_u32(entry.field2)
+            let slot_idx = entry.field3.to_u64()
+            let (sstart, send) = locate_objstm_slot(data, mut doc, stm_num, slot_idx, obj_num, depth + 1)?
+            let lex = Lexer.new(sstart, send)
+            parse_value(data, doc.objstm_pool.view_of(), .ObjStm, mut lex, mut doc.arena, 0)?
+        },
+    }
+    if doc.obj_cache[idx] == 0u32 {
+        doc.obj_cache_dirty.push(obj_num)
+    }
+    doc.obj_cache[idx] = id.idx + 1
+    id
+}
+
+priv fn parse_indirect_at(
+    data: [u8],
+    mut doc: Doc,
+    expected_num: u32,
+    off: u64,
+    expected_gen: u32,
+    depth: u64,
+) -> ObjId fails { Error } {
+    if off < doc.header_offset || off >= data.len() {
+        fail .InvalidObject { obj_num: expected_num.to_u64(), at: off }
+    }
+    let dlen = data.len()
+    let lex = read_indirect_header(data, off, expected_num, expected_gen, true)?
+    let val_id = parse_value(data, doc.objstm_pool.view_of(), .Main, mut lex, mut doc.arena, 0)?
+    let ap = lex.pos
+    if dlen - ap >= 7u64 && data[ap] == '\n' && std.bytes.eq(data[ap + 1u64..ap + 7u64], b"endobj") && (dlen - ap == 7u64 || !is_pdf_regular(data[ap + 7u64])) {
+        return val_id
+    }
+    let after = next_token(data, mut lex) catch { _ => fail .InvalidObject { obj_num: expected_num.to_u64(), at: ap } }
+    if after.kind is .Kw && tok_eq(data, after, "stream") {
+        if !(arena_get(doc.arena, val_id) is .Dict { .. }) {
+            fail .InvalidStream { obj_num: expected_num.to_u64() }
+        }
+        let st_start = advance_stream_eol(data, lex.pos, expected_num.to_u64())?
+        let slen = resolve_stream_length(data, mut doc, val_id, expected_num.to_u64(), depth + 1)?
+        if slen > dlen || st_start > dlen - slen {
+            fail .InvalidStream { obj_num: expected_num.to_u64() }
+        }
+        let end_p = st_start + slen
+        if !(dlen - end_p >= 17u64 && std.bytes.eq(data[end_p..end_p + 17u64], b"\nendstream\nendobj") && (dlen - end_p == 17u64 || !is_pdf_regular(data[end_p + 17u64]))) {
+            let after_es = verify_endstream(data, end_p, expected_num.to_u64())?
+            let elex = Lexer.new(after_es, dlen)
+            let et = next_token(data, mut elex) catch { _ => fail .InvalidObject { obj_num: expected_num.to_u64(), at: after_es } }
+            if !(et.kind is .Kw && tok_eq(data, et, "endobj")) {
+                fail .InvalidObject { obj_num: expected_num.to_u64(), at: after_es }
+            }
+        }
+        return arena_push(mut doc.arena, .Stream { dict: val_id, data_src: .Main, data_start: st_start, data_len: slen })?
+    }
+    if !(after.kind is .Kw && tok_eq(data, after, "endobj")) {
+        fail .InvalidObject { obj_num: expected_num.to_u64(), at: ap }
+    }
+    val_id
+}
+
+priv fn resolve_stream_length(
+    data: [u8],
+    mut doc: Doc,
+    dict_id: ObjId,
+    obj_num: u64,
+    depth: u64,
+) -> u64 fails { Error } {
+    if depth > MAX_DEPTH { fail .DepthLimitExceeded }
+    let .Some(lid) = dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict_id, "Length") else {
+        fail .InvalidStream { obj_num }
+    }
+    match arena_get(doc.arena, lid) {
+        .Int(v) => if v >= 0 { v.to_u64() } else { fail .InvalidStream { obj_num } },
+        .Ref { num, gen } => {
+            if num.to_u64() == obj_num { fail .CycleDetected { obj_num } }
+            if !xref_gen_matches(doc, num, gen) { fail .InvalidStream { obj_num } }
+            let target = get_obj_depth(data, mut doc, num, depth + 1)?
+            match arena_get(doc.arena, target) {
+                .Int(v) => if v >= 0 { v.to_u64() } else { fail .InvalidStream { obj_num } },
+                _ => fail .InvalidStream { obj_num },
+            }
+        },
+        _ => fail .InvalidStream { obj_num },
+    }
+}
+
+/// Returns true when `obj_num` resolves to an active xref entry matching `gen`
+/// (compressed entries carry implicit generation 0 per ISO 32000-1 section 7.5.7).
+priv fn xref_gen_matches(doc: Doc, obj_num: u32, gen: u16) -> bool {
+    let idx = obj_num.to_u64()
+    if idx == 0 || idx >= doc.xref.len() { return false }
+    let entry = doc.xref[idx]
+    match entry.kind {
+        .InUse => entry.field3 == gen.to_u32(),
+        .Compressed => gen == 0u16,
+        .Unset | .Free => false,
+    }
+}
+pub fn resolve_obj(data: [u8], mut doc: Doc, id: ObjId) -> ObjId fails { Error } {
+    if resolve_existing(data, mut doc, id)? is .Some(found) { return found }
+    arena_push(mut doc.arena, .Null)?
+}
+
+/// Optional dictionary lookups need no new arena object for a dangling reference.
+priv fn resolve_existing(data: [u8], mut doc: Doc, id: ObjId) -> Option<ObjId> fails { Error } {
+    let limit: u64 = MAX_DEPTH
+    resolve_existing_counted(data, mut doc, id, mut limit, "")?
+}
+
+/// Like `resolve_existing`, charging each indirect-reference hop (including cached
+/// or dangling references) against `remaining` before following it.
+priv fn resolve_existing_counted(
+    data: [u8],
+    mut doc: Doc,
+    id: ObjId,
+    mut remaining: u64,
+    limit_what: str,
+) -> Option<ObjId> fails { Error } {
+    let cur = id
+    for _ in 0..MAX_DEPTH {
+        match arena_get(doc.arena, cur) {
+            .Ref { num, gen } => {
+                if remaining == 0u64 {
+                    fail .LimitExceeded { what: limit_what.clone() }
+                }
+                remaining -= 1u64
+                if !xref_gen_matches(doc, num, gen) {
+                    return .None
+                }
+                cur = get_obj(data, mut doc, num)?
+            },
+            _ => return .Some(cur),
+        }
+    }
+    fail .DepthLimitExceeded
+}
+
+priv fn locate_objstm_slot(
+    data: [u8],
+    mut doc: Doc,
+    stm_num: u32,
+    slot_idx: u64,
+    expected_obj_num: u32,
+    depth: u64,
+) -> (u64, u64) fails { Error } {
+    if depth > MAX_DEPTH { fail .DepthLimitExceeded }
+    let cache_idx = ensure_objstm_loaded(data, mut doc, stm_num, depth)?
+    let cache = doc.objstms[cache_idx]
+    if slot_idx >= cache.slots_len {
+        fail .InvalidObject { obj_num: expected_obj_num.to_u64(), at: 0 }
+    }
+    let slot = doc.objstm_slots[cache.slots_start + slot_idx]
+    if slot.obj_num != expected_obj_num {
+        fail .InvalidObject { obj_num: expected_obj_num.to_u64(), at: 0 }
+    }
+    (slot.start, slot.end)
+}
+
+priv fn ensure_objstm_loaded(data: [u8], mut doc: Doc, stm_num: u32, depth: u64) -> u64 fails { Error } {
+    if stm_num.to_u64() >= doc.xref.len() {
+        fail .ObjectNotFound { obj_num: stm_num.to_u64() }
+    }
+    let existing = doc.objstm_map[stm_num.to_u64()]
+    if existing != 0 {
+        return (existing - 1).to_u64()
+    }
+    for i in 0..doc.in_flight_objstm.len() {
+        if doc.in_flight_objstm[i] == stm_num {
+            fail .CycleDetected { obj_num: stm_num.to_u64() }
+        }
+    }
+    if !(doc.xref[stm_num.to_u64()].kind is .InUse) {
+        fail .InvalidObject { obj_num: stm_num.to_u64(), at: 0 }
+    }
+    doc.in_flight_objstm.push(stm_num)
+    let entry = doc.xref[stm_num.to_u64()]
+    let stm_id = parse_indirect_at(data, mut doc, stm_num, entry.field2, entry.field3, depth + 1) catch {
+        e => {
+            doc.in_flight_objstm.truncate(doc.in_flight_objstm.len() - 1)
+            fail e
+        },
+    }
+    doc.in_flight_objstm.truncate(doc.in_flight_objstm.len() - 1)
+
+    let .Stream { dict, data_src: .Main, data_start, data_len } = arena_get(doc.arena, stm_id) else {
+        fail .InvalidStream { obj_num: stm_num.to_u64() }
+    }
+    let os = doc.objstm_pool.view_of()
+    let .Some(type_id) = dict_get(data, doc.arena, os, dict, "Type") else {
+        fail .InvalidStream { obj_num: stm_num.to_u64() }
+    }
+    if !obj_is_name(data, doc.arena, os, type_id, "ObjStm") {
+        fail .InvalidStream { obj_num: stm_num.to_u64() }
+    }
+    let .Some(n_id) = dict_get(data, doc.arena, os, dict, "N") else {
+        fail .InvalidStream { obj_num: stm_num.to_u64() }
+    }
+    let .Some(f_id) = dict_get(data, doc.arena, os, dict, "First") else {
+        fail .InvalidStream { obj_num: stm_num.to_u64() }
+    }
+    let .Int(ni) = arena_get(doc.arena, n_id) else { fail .InvalidStream { obj_num: stm_num.to_u64() } }
+    let .Int(fi) = arena_get(doc.arena, f_id) else { fail .InvalidStream { obj_num: stm_num.to_u64() } }
+    if ni < 0 || fi < 0 || ni.to_u64() > MAX_OBJSTM_N {
+        fail .InvalidStream { obj_num: stm_num.to_u64() }
+    }
+    let n = ni.to_u64()
+    let first = fi.to_u64()
+    if doc.objstm_slots.len() > MAX_TOTAL_OBJSTM_SLOTS - n {
+        fail .LimitExceeded { what: "total object stream entries" }
+    }
+    if data_len > data.len() || data_start > data.len() - data_len {
+        fail .InvalidStream { obj_num: stm_num.to_u64() }
+    }
+    let raw = data[data_start..(data_start + data_len)]
+    let (scratch, dec_buf, dec_hi) = take_dec_buf(mut doc)
+    defer return_decode_scratch(mut doc, move scratch, move dec_buf, dec_hi)
+    errdefer dec_hi = std.u64.MAX
+    let dkind = decode_stream_fast(data, doc.arena, os, dict, raw, MAX_OBJSTM_SIZE, mut scratch, mut dec_buf)?
+    let is_raw = dkind == 1u8; let dlen = if is_raw { data_len } else { dec_buf.len() }; dec_hi = note_dec_hi(dec_hi, dkind, dlen)
+    if first > dlen {
+        fail .InvalidStream { obj_num: stm_num.to_u64() }
+    }
+    if doc.objstm_pool.len() > MAX_STREAM_DECODE - dlen {
+        fail .LimitExceeded { what: "total decompressed object stream bytes" }
+    }
+    if n > 0u64 && (first < 3u64 || (first - 3u64) / 4u64 < n - 1u64) {
+        fail .InvalidStream { obj_num: stm_num.to_u64() }
+    }
+    let base = doc.objstm_pool.len()
+    let body_len = dlen - first
+    let body_base = base + first
+
+    let hlex = Lexer.new(0u64, first)
+    let hdr_view = if is_raw { raw } else { dec_buf.view_of() }
+    let slots_start = doc.objstm_slots.len()
+    doc.objstm_slots.reserve(n)
+    errdefer doc.objstm_slots.truncate(slots_start)
+    for i in 0u64..n {
+        let on_u = read_objstm_uint(hdr_view, mut hlex, stm_num.to_u64())?
+        let oo_u = read_objstm_uint(hdr_view, mut hlex, stm_num.to_u64())?
+        if on_u > 0xFFFF_FFFFu64 || oo_u > body_len {
+            fail .InvalidStream { obj_num: stm_num.to_u64() }
+        }
+        let abs_start = body_base + oo_u
+        if i > 0u64 {
+            let prev_idx = slots_start + i - 1u64
+            let ps = doc.objstm_slots[prev_idx]
+            if abs_start >= ps.start {
+                doc.objstm_slots[prev_idx] = ObjStmSlot { obj_num: ps.obj_num, start: ps.start, end: abs_start }
+            }
+        }
+        doc.objstm_slots.push(ObjStmSlot { obj_num: on_u.to_u32(), start: abs_start, end: body_base + body_len })
+    }
+    doc.objstm_pool.push_bytes(hdr_view)
+    let cidx = doc.objstms.len()
+    doc.objstms.push(ObjStmCache { stm_num, slots_start, slots_len: n })
+    doc.objstm_map[stm_num.to_u64()] = (cidx + 1).to_u32()
+    cidx
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_objstm_uint(src: [u8], mut lex: Lexer, stm_num: u64) -> u64 fails { Error } {
+    let lim = lex.end; let p = lex.pos
+    while p < lim && is_pdf_ws(src[p]) { p += 1u64 }
+    if p < lim && (src[p] - 48u8) < 10u8 {
+        let acc: u64 = 0u64; let safe = if lim - p > 18u64 { p + 18u64 } else { lim }
+        while p < safe && (src[p] - 48u8) < 10u8 { acc = acc * 10u64 + (src[p] - 48u8).to_u64(); p += 1u64 }
+        if p == lim || !is_pdf_regular(src[p]) { lex.pos = p; return acc }
+    }
+    let t = next_token(src, mut lex) catch { _ => fail .InvalidStream { obj_num: stm_num } }
+    let .Int(v) = t.kind else { fail .InvalidStream { obj_num: stm_num } }
+    if v < 0i64 { fail .InvalidStream { obj_num: stm_num } }
+    v.to_u64()
+}
+
+@derive(Copy, Eq, Show)
+pub struct CheckSummary {
+    pub version: Version,
+    pub pages: u64,
+    pub objects: u64,
+    pub streams: u64,
+    pub compressed_objects: u64,
+}
+
+priv fn clear_dirty_cache_from(mut doc: Doc, from: u64) {
+    for ci in from..doc.obj_cache_dirty.len() {
+        let idx = doc.obj_cache_dirty[ci].to_u64()
+        if idx < doc.obj_cache.len() { doc.obj_cache[idx] = 0u32 }
+    }
+    doc.obj_cache_dirty.truncate(from)
+}
+
+priv fn reset_check_arena_from(mut doc: Doc, mark: ArenaMark, from: u64) {
+    if doc.arena.objs.len() > mark.objs + 16_384 {
+        arena_restore(mut doc.arena, mark)
+        clear_dirty_cache_from(mut doc, from)
+    }
+}
+
+priv fn reset_check_arena(mut doc: Doc, mark: ArenaMark) { reset_check_arena_from(mut doc, mark, 0u64) }
+
+pub fn check_doc(data: [u8], mut doc: Doc) -> CheckSummary fails { Error } {
+    let n_xref = doc.xref.len()
+    for i in 0..n_xref { doc.obj_cache[i] = 0u32 }
+    doc.obj_cache_dirty.clear()
+    defer clear_dirty_cache_from(mut doc, 0u64)
+    // 1. Verify /Root catalog and walk full /Pages tree with /Count verification.
+    let pages = collect_pages_strict(data, mut doc)?
+    let page_count = pages.len()
+    // Verify every page's /Contents resolves cleanly (stream or array of streams).
+    let checked_arrays: Set<ObjId> = Set.new()
+    for i in 0..page_count {
+        let p = pages[i]
+        let pid = get_obj(data, mut doc, p.obj_num)?
+        let os = doc.objstm_pool.view_of()
+        if dict_get(data, doc.arena, os, pid, "Contents") is .Some(cid) {
+            let resolved = resolve_obj(data, mut doc, cid)?
+            match arena_get(doc.arena, resolved) {
+                .Stream { .. } => {},
+                .Array { start, len } => {
+                    if checked_arrays.insert(resolved) {
+                        let s = start.to_u64()
+                        let n = len.to_u64()
+                        for k in 0..n {
+                            let item = doc.arena.items[s + k]
+                            let ri = resolve_obj(data, mut doc, item)?
+                            if !(arena_get(doc.arena, ri) is .Stream { .. }) {
+                                fail .InvalidPageTree { msg: "page /Contents array element is not a stream" }
+                            }
+                        }
+                    }
+                },
+                .Null => {},
+                _ => fail .InvalidPageTree { msg: "page /Contents must be a stream or array" },
+            }
+        }
+    }
+
+    // 2. Validate every InUse and Compressed xref entry, reusing entries already parsed in step 1.
+    let in_use_count: u64 = 0
+    let stream_count: u64 = 0
+    let comp_count: u64 = 0
+    let rem_decode: u64 = MAX_DOC_TEXT_DECODE
+    let (inf_scratch, dec_buf, dec_hi) = take_dec_buf(mut doc)
+    defer return_decode_scratch(mut doc, move inf_scratch, move dec_buf, dec_hi)
+    errdefer dec_hi = std.u64.MAX
+    let offsets: Vec<u64> = Vec.with_capacity(n_xref)
+    let strictly_sorted = true
+    let prev_off: u64 = 0u64
+    let mark = arena_mark(doc.arena)
+    let dirty_base = doc.obj_cache_dirty.len()
+    for i in 0..n_xref {
+        let e = doc.xref[i]
+        match e.kind {
+            .Unset | .Free => {},
+            .InUse => {
+                in_use_count += 1
+                if offsets.len() > 0u64 && e.field2 <= prev_off { strictly_sorted = false }
+                prev_off = e.field2
+                offsets.push(e.field2)
+                let cached = doc.obj_cache[i]
+                let oid = if cached != 0u32 { ObjId { idx: cached - 1u32 } } else { parse_indirect_at(data, mut doc, i.to_u32(), e.field2, e.field3, 0)? }
+                if arena_get(doc.arena, oid) is .Stream { dict, data_src: .Main, data_start, data_len } {
+                    stream_count += 1
+                    let raw = data[data_start..(data_start + data_len)]
+                    let dec_cap = std.num.min<u64>(MAX_STREAM_DECODE, rem_decode)
+                    let dkind = decode_stream_fast(data, doc.arena, doc.objstm_pool.view_of(), dict, raw, dec_cap, mut inf_scratch, mut dec_buf)?
+                    let dlen = if dkind == 1u8 { data_len } else { dec_buf.len() }; dec_hi = note_dec_hi(dec_hi, dkind, dlen)
+                    if dlen > rem_decode { fail .LimitExceeded { what: "cumulative stream decoded size" } }
+                    rem_decode -= dlen
+                }
+                reset_check_arena_from(mut doc, mark, dirty_base)
+            },
+            .Compressed => {
+                comp_count += 1
+                if doc.obj_cache[i] == 0u32 {
+                    let stm_num = clamp_u32(e.field2)
+                    let slot_idx = e.field3.to_u64()
+                    let (sstart, send) = locate_objstm_slot(data, mut doc, stm_num, slot_idx, i.to_u32(), 0)?
+                    let lex = Lexer.new(sstart, send)
+                    let _ = parse_value(data, doc.objstm_pool.view_of(), .ObjStm, mut lex, mut doc.arena, 0)?
+                    reset_check_arena_from(mut doc, mark, dirty_base)
+                }
+            },
+        }
+    }
+    // Verify no two InUse objects claim the exact same byte offset.
+    if !strictly_sorted && offsets.len() > 1 {
+        offsets.sort_unstable()
+        for i in 1..offsets.len() {
+            if offsets[i] == offsets[i - 1] {
+                fail .InvalidXref { at: offsets[i] }
+            }
+        }
+    }
+    CheckSummary {
+        version: doc.version,
+        pages: page_count,
+        objects: in_use_count + comp_count,
+        streams: stream_count,
+        compressed_objects: comp_count,
+    }
+}

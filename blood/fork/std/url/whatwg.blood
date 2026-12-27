@@ -1,0 +1,787 @@
+/// Full WHATWG URL Standard basic parser state machine, serializer, and `Url` accessors.
+namespace std;
+
+@derive(Copy, std.Eq)
+priv enum WhatwgState {
+    SchemeStart,
+    Scheme,
+    NoScheme,
+    SpecialRelativeOrAuthority,
+    PathOrAuthority,
+    Relative,
+    RelativeSlash,
+    SpecialAuthoritySlashes,
+    SpecialAuthorityIgnoreSlashes,
+    Authority,
+    Host,
+    Port,
+    File,
+    FileSlash,
+    FileHost,
+    PathStart,
+    Path,
+    OpaquePath,
+    Query,
+    Fragment,
+}
+
+/// Contiguous `/seg0/seg1/...` path-list builder with inline 32-segment offset stack.
+priv struct PathSegs {
+    buf: UrlBuf,
+    starts: [u64; 32],
+    spill: Vec<u64>,
+    count: u64,
+}
+
+@inline
+priv fn PathSegs.new() -> PathSegs {
+    PathSegs { buf: ub_new(), starts: [0u64; 32], spill: Vec.new<u64>(), count: 0u64 }
+}
+
+priv fn PathSegs.clear(mut p: PathSegs) {
+    ub_clear(mut p.buf)
+    p.spill.clear()
+    p.count = 0u64
+}
+
+priv fn PathSegs.push_seg(mut p: PathSegs, seg: [u8]) {
+    let at: u64 = p.buf.len
+    if p.count < 32u64 { p.starts[p.count] = at } else { p.spill.push(at) }
+    ub_push_b(mut p.buf, '/')
+    ub_push(mut p.buf, seg)
+    p.count += 1u64
+}
+
+priv fn PathSegs.push_from_buf(mut p: PathSegs, src: UrlBuf) {
+    if src.is_hp {
+        p.push_seg(src.hp.slice_u8(0u64, src.len))
+    } else {
+        p.push_seg(src.st[0u64..src.len])
+    }
+}
+
+priv fn PathSegs.push_empty(mut p: PathSegs) {
+    let at: u64 = p.buf.len
+    if p.count < 32u64 { p.starts[p.count] = at } else { p.spill.push(at) }
+    ub_push_b(mut p.buf, '/')
+    p.count += 1u64
+}
+
+priv fn PathSegs.pop(mut p: PathSegs) {
+    if p.count == 0u64 { return }
+    p.count -= 1u64
+    let prev: u64 = if p.count < 32u64 { p.starts[p.count] } else { p.spill.pop() ?? 0u64 }
+    ub_truncate(mut p.buf, prev)
+}
+
+@inline
+priv fn PathSegs.first_is_empty(p: PathSegs) -> bool {
+    if p.count == 0u64 { return false }
+    if p.count == 1u64 { p.buf.len == 1u64 } else { ub_byte_at(p.buf, 1u64) == '/' }
+}
+
+/// Returns whether the path is a single normalized Windows drive letter (e.g. `["C:"]`).
+@inline
+priv fn PathSegs.is_only_norm_drive(p: PathSegs) -> bool {
+    p.count == 1u64 && p.buf.len == 3u64
+        && std.text.is_ascii_alpha(ub_byte_at(p.buf, 1u64))
+        && ub_byte_at(p.buf, 2u64) == ':'
+}
+
+priv fn PathSegs.shorten(mut p: PathSegs, scheme_kind: UrlSchemeKind) {
+    if scheme_kind is .File && p.is_only_norm_drive() { return }
+    p.pop()
+}
+
+/// Populates `p` from a serialized list path (`""` -> empty, `"/a/b"` -> `["a", "b"]`).
+priv fn PathSegs.load_serialized(mut p: PathSegs, path_bs: [u8]) {
+    p.clear()
+    let n: u64 = path_bs.len
+    if n == 0u64 || path_bs[0u64] != '/' { return }
+    let i: u64 = 1u64
+    while true {
+        let slash: u64 = url_find1(path_bs, i, n, '/')
+        p.push_seg(path_bs[i..slash])
+        if slash == n { break }
+        i = slash + 1u64
+    }
+}
+
+/// Returns whether `path_bs` (serialized list path) has a first segment that is a normalized
+/// Windows drive letter, returning its two bytes if so.
+priv fn path_first_norm_drive(path_bs: [u8]) -> Option<[u8; 2]> {
+    let n: u64 = path_bs.len
+    if n < 3u64 || path_bs[0u64] != '/' { return .None }
+    if n > 3u64 && path_bs[3u64] != '/' { return .None }
+    if std.text.is_ascii_alpha(path_bs[1u64]) && path_bs[2u64] == ':' {
+        .Some([path_bs[1u64], ':'])
+    } else {
+        .None
+    }
+}
+
+@inline
+priv fn is_win_drive_2(b0: u8, b1: u8) -> bool {
+    std.text.is_ascii_alpha(b0) && (b1 == ':' || b1 == '|')
+}
+
+@inline
+priv fn is_win_drive_buf(b: UrlBuf) -> bool {
+    b.len == 2u64 && is_win_drive_2(ub_byte_at(b, 0u64), ub_byte_at(b, 1u64))
+}
+
+@inline
+priv fn starts_with_win_drive(bs: [u8], pos: u64) -> bool {
+    let n: u64 = bs.len
+    if n - pos < 2u64 { return false }
+    if !is_win_drive_2(bs[pos], bs[pos + 1u64]) { return false }
+    if n - pos == 2u64 { return true }
+    let c2: u8 = bs[pos + 2u64]
+    c2 == '/' || c2 == '\\' || c2 == '?' || c2 == '#'
+}
+
+@inline
+priv fn is_single_dot_slice(bs: [u8]) -> bool {
+    (bs.len == 1u64 && bs[0u64] == '.')
+        || (bs.len == 3u64 && bs[0u64] == '%' && bs[1u64] == '2' && (bs[2u64] | 32u8) == 'e')
+}
+
+@inline
+priv fn is_double_dot_slice(bs: [u8]) -> bool {
+    let n: u64 = bs.len
+    if n == 2u64 {
+        bs[0u64] == '.' && bs[1u64] == '.'
+    } else if n == 4u64 {
+        (bs[0u64] == '.' && bs[1u64] == '%' && bs[2u64] == '2' && (bs[3u64] | 32u8) == 'e')
+            || (bs[0u64] == '%' && bs[1u64] == '2' && (bs[2u64] | 32u8) == 'e' && bs[3u64] == '.')
+    } else if n == 6u64 {
+        bs[0u64] == '%' && bs[1u64] == '2' && (bs[2u64] | 32u8) == 'e'
+            && bs[3u64] == '%' && bs[4u64] == '2' && (bs[5u64] | 32u8) == 'e'
+    } else {
+        false
+    }
+}
+
+@inline
+priv fn is_single_dot_buf(b: UrlBuf) -> bool {
+    if b.is_hp { is_single_dot_slice(b.hp.slice_u8(0u64, b.len)) } else { is_single_dot_slice(b.st[0u64..b.len]) }
+}
+
+@inline
+priv fn is_double_dot_buf(b: UrlBuf) -> bool {
+    if b.is_hp { is_double_dot_slice(b.hp.slice_u8(0u64, b.len)) } else { is_double_dot_slice(b.st[0u64..b.len]) }
+}
+
+/// Returns whether a parsed `Url` has a non-null WHATWG host (distinguishing `foo://` from `foo:`).
+@inline
+priv fn url_has_host(u: std.url.Url) -> bool {
+    let tb: [u8] = u.text
+    let sl: u64 = u.scheme.len
+    tb.len >= sl + 3u64 && tb[sl] == ':' && tb[sl + 1u64] == '/' && tb[sl + 2u64] == '/'
+}
+
+/// Returns whether a parsed `Url` has an opaque WHATWG path.
+@inline
+priv fn url_is_opaque_path(u: std.url.Url) -> bool {
+    if url_has_host(u) { return false }
+    let pb: [u8] = u.path
+    pb.len == 0u64 || pb[0u64] != '/'
+}
+
+/// Splits `u.userinfo` at its first `:` (since `:` inside password is `%3A`-encoded).
+priv fn url_copy_base_creds(userinfo: str, mut user: UrlBuf, mut pass: UrlBuf) {
+    let ub: [u8] = userinfo
+    let n: u64 = ub.len
+    ub_clear(mut user)
+    ub_clear(mut pass)
+    if n == 0u64 { return }
+    let colon: u64 = url_find1(ub, 0u64, n, ':')
+    ub_push(mut user, ub[0u64..colon])
+    if colon < n { ub_push(mut pass, ub[colon + 1u64..n]) }
+}
+
+/// Strips leading/trailing C0+space (`<= 0x20`) and removes ASCII tab/LF/CR anywhere in `raw`.
+priv fn whatwg_preprocess(raw: [u8], mut out: UrlBuf) -> (u64, u64, bool) {
+    let n: u64 = raw.len
+    let lo: u64 = 0u64
+    while lo < n && raw[lo] <= 0x20u8 { lo += 1u64 }
+    let hi: u64 = n
+    while hi > lo && raw[hi - 1u64] <= 0x20u8 { hi -= 1u64 }
+    let has_tn: bool = false
+    let i: u64 = lo
+    while i < hi {
+        let b: u8 = raw[i]
+        if b == 9u8 || b == 10u8 || b == 13u8 { has_tn = true; break }
+        i += 1u64
+    }
+    if !has_tn { return (lo, hi, false) }
+    ub_push(mut out, raw[lo..i])
+    let start: u64 = i + 1u64
+    let j: u64 = start
+    while j < hi {
+        let b: u8 = raw[j]
+        if b == 9u8 || b == 10u8 || b == 13u8 {
+            if j > start { ub_push(mut out, raw[start..j]) }
+            start = j + 1u64
+        }
+        j += 1u64
+    }
+    if start < hi { ub_push(mut out, raw[start..hi]) }
+    (lo, hi, true)
+}
+
+/// Core WHATWG basic URL parser over already-preprocessed valid UTF-8 `input`.
+priv fn whatwg_run(input: [u8], base: Option<std.url.Url>) -> std.url.Url fails { std.Malformed } {
+    let n: i64 = input.len.to_i64()
+    let has_base: bool = base is .Some(_)
+    let base_scheme_kind: UrlSchemeKind = .Other
+    let base_has_host: bool = false
+    let base_opaque: bool = false
+    if base is .Some(b) {
+        let bsb: [u8] = b.scheme
+        base_scheme_kind = whatwg_scheme_kind(bsb)
+        base_has_host = url_has_host(b)
+        base_opaque = url_is_opaque_path(b)
+    }
+
+    let scheme: UrlBuf = ub_new()
+    let scheme_kind: UrlSchemeKind = .Other
+    let user: UrlBuf = ub_new()
+    let pass: UrlBuf = ub_new()
+    let host: UrlBuf = ub_new()
+    let has_host: bool = false
+    let port: Option<u16> = .None
+    let path_segs: PathSegs = PathSegs.new()
+    let opaque_path: UrlBuf = ub_new()
+    let is_opaque_path: bool = false
+    let has_query: bool = false
+    let query: UrlBuf = ub_new()
+    let has_frag: bool = false
+    let frag: UrlBuf = ub_new()
+
+    let buf: UrlBuf = ub_new()
+    let at_sign_seen: bool = false
+    let inside_brackets: bool = false
+    let password_token_seen: bool = false
+    let state: WhatwgState = .SchemeStart
+    let ptr: i64 = 0i64
+
+    while ptr <= n {
+        let is_eof: bool = ptr == n
+        let c: u8 = if is_eof { 0u8 } else { input[ptr.to_u64()] }
+        let is_special: bool = scheme_kind != .Other
+        let err_at: u64 = if ptr >= 0i64 { ptr.to_u64() } else { 0u64 }
+
+        match state {
+            .SchemeStart => {
+                if !is_eof && std.text.is_ascii_alpha(c) {
+                    ub_push_b(mut buf, std.text.ascii_lower(c))
+                    state = .Scheme
+                } else {
+                    state = .NoScheme
+                    ptr -= 1i64
+                }
+            },
+            .Scheme => {
+                if !is_eof && (URL_LUT[c.to_u64()] & URL_LUT_SCHEME) != 0u8 {
+                    ub_push_b(mut buf, std.text.ascii_lower(c))
+                } else if !is_eof && c == ':' {
+                    ub_clear(mut scheme)
+                    ub_push_from(mut scheme, buf)
+                    scheme_kind = whatwg_scheme_kind_buf(scheme)
+                    is_special = scheme_kind != .Other
+                    ub_clear(mut buf)
+                    let next_is_slash: bool = ptr + 1i64 < n && input[(ptr + 1i64).to_u64()] == '/'
+                    if scheme_kind is .File {
+                        state = .File
+                    } else if is_special && (base is .Some(b) && ub_eq(scheme, b.scheme)) {
+                        state = .SpecialRelativeOrAuthority
+                    } else if is_special {
+                        state = .SpecialAuthoritySlashes
+                    } else if next_is_slash {
+                        state = .PathOrAuthority
+                        ptr += 1i64
+                    } else {
+                        is_opaque_path = true
+                        ub_clear(mut opaque_path)
+                        state = .OpaquePath
+                    }
+                } else {
+                    ub_clear(mut buf)
+                    state = .NoScheme
+                    ptr = -1i64
+                }
+            },
+            .NoScheme => {
+                if !has_base || (base_opaque && (is_eof || c != '#')) {
+                    fail std.Malformed { at: err_at }
+                } else if base_opaque && !is_eof && c == '#' {
+                    if base is .Some(b) {
+                        ub_clear(mut scheme); ub_push(mut scheme, b.scheme)
+                        scheme_kind = base_scheme_kind
+                        is_opaque_path = true
+                        ub_clear(mut opaque_path); ub_push(mut opaque_path, b.path)
+                        has_query = false; ub_clear(mut query)
+                        if b.query is .Some(bq) { has_query = true; ub_push(mut query, bq) }
+                    }
+                    has_frag = true; ub_clear(mut frag)
+                    state = .Fragment
+                } else if base_scheme_kind != .File {
+                    state = .Relative
+                    ptr -= 1i64
+                } else {
+                    state = .File
+                    ptr -= 1i64
+                }
+            },
+            .SpecialRelativeOrAuthority => {
+                if !is_eof && c == '/' && ptr + 1i64 < n && input[(ptr + 1i64).to_u64()] == '/' {
+                    state = .SpecialAuthorityIgnoreSlashes
+                    ptr += 1i64
+                } else {
+                    state = .Relative
+                    ptr -= 1i64
+                }
+            },
+            .PathOrAuthority => {
+                if !is_eof && c == '/' {
+                    state = .Authority
+                } else {
+                    state = .Path
+                    ptr -= 1i64
+                }
+            },
+            .Relative => {
+                if base is .Some(b) {
+                    ub_clear(mut scheme); ub_push(mut scheme, b.scheme)
+                    scheme_kind = base_scheme_kind
+                    is_special = scheme_kind != .Other
+                }
+                if !is_eof && (c == '/' || (is_special && c == '\\')) {
+                    state = .RelativeSlash
+                } else {
+                    if base is .Some(b) {
+                        url_copy_base_creds(b.userinfo, mut user, mut pass)
+                        ub_clear(mut host); ub_push(mut host, b.host); has_host = base_has_host
+                        port = b.port
+                        is_opaque_path = false
+                        path_segs.load_serialized(b.path)
+                        has_query = false; ub_clear(mut query)
+                        if b.query is .Some(bq) { has_query = true; ub_push(mut query, bq) }
+                    }
+                    if !is_eof && c == '?' {
+                        has_query = true; ub_clear(mut query)
+                        state = .Query
+                    } else if !is_eof && c == '#' {
+                        has_frag = true; ub_clear(mut frag)
+                        state = .Fragment
+                    } else if !is_eof {
+                        has_query = false; ub_clear(mut query)
+                        path_segs.shorten(scheme_kind)
+                        state = .Path
+                        ptr -= 1i64
+                    }
+                }
+            },
+            .RelativeSlash => {
+                if is_special && !is_eof && (c == '/' || c == '\\') {
+                    state = .SpecialAuthorityIgnoreSlashes
+                } else if !is_eof && c == '/' {
+                    state = .Authority
+                } else {
+                    if base is .Some(b) {
+                        url_copy_base_creds(b.userinfo, mut user, mut pass)
+                        ub_clear(mut host); ub_push(mut host, b.host); has_host = base_has_host
+                        port = b.port
+                    }
+                    state = .Path
+                    ptr -= 1i64
+                }
+            },
+            .SpecialAuthoritySlashes => {
+                if !is_eof && c == '/' && ptr + 1i64 < n && input[(ptr + 1i64).to_u64()] == '/' {
+                    state = .SpecialAuthorityIgnoreSlashes
+                    ptr += 1i64
+                } else {
+                    state = .SpecialAuthorityIgnoreSlashes
+                    ptr -= 1i64
+                }
+            },
+            .SpecialAuthorityIgnoreSlashes => {
+                if is_eof || (c != '/' && c != '\\') {
+                    state = .Authority
+                    ptr -= 1i64
+                }
+            },
+            .Authority => {
+                if !is_eof && c == '@' {
+                    if at_sign_seen {
+                        if password_token_seen { ub_push(mut pass, b"%40") } else { ub_push(mut user, b"%40") }
+                    }
+                    at_sign_seen = true
+                    let blen: u64 = buf.len
+                    for k in 0u64..blen {
+                        let b: u8 = ub_byte_at(buf, k)
+                        if b == ':' && !password_token_seen {
+                            password_token_seen = true
+                            continue
+                        }
+                        if password_token_seen {
+                            ub_push_encoded_byte(mut pass, b, URL_PE_USER)
+                        } else {
+                            ub_push_encoded_byte(mut user, b, URL_PE_USER)
+                        }
+                    }
+                    ub_clear(mut buf)
+                } else if is_eof || c == '/' || c == '?' || c == '#' || (is_special && c == '\\') {
+                    if at_sign_seen && ub_is_empty(buf) { fail std.Malformed { at: err_at } }
+                    ptr -= buf.len.to_i64() + 1i64
+                    ub_clear(mut buf)
+                    state = .Host
+                } else {
+                    ub_push_b(mut buf, c)
+                }
+            },
+            .Host => {
+                if !is_eof && c == ':' && !inside_brackets {
+                    if ub_is_empty(buf) { fail std.Malformed { at: err_at } }
+                    ub_clear(mut host)
+                    whatwg_parse_host_buf(buf, !is_special, err_at, mut host)?
+                    has_host = true
+                    ub_clear(mut buf)
+                    state = .Port
+                } else if is_eof || c == '/' || c == '?' || c == '#' || (is_special && c == '\\') {
+                    ptr -= 1i64
+                    if is_special && ub_is_empty(buf) { fail std.Malformed { at: err_at } }
+                    ub_clear(mut host)
+                    whatwg_parse_host_buf(buf, !is_special, err_at, mut host)?
+                    has_host = true
+                    ub_clear(mut buf)
+                    state = .PathStart
+                } else {
+                    if c == '[' { inside_brackets = true }
+                    if c == ']' { inside_brackets = false }
+                    ub_push_b(mut buf, c)
+                }
+            },
+            .Port => {
+                if !is_eof && std.text.is_ascii_digit(c) {
+                    ub_push_b(mut buf, c)
+                } else if is_eof || c == '/' || c == '?' || c == '#' || (is_special && c == '\\') {
+                    if !ub_is_empty(buf) {
+                        let pv: u64 = 0u64
+                        let blen: u64 = buf.len
+                        for k in 0u64..blen {
+                            let d: u64 = (ub_byte_at(buf, k) - '0').to_u64()
+                            if pv > 6553u64 || (pv == 6553u64 && d > 5u64) {
+                                fail std.Malformed { at: err_at - (blen - k) }
+                            }
+                            pv = pv * 10u64 + d
+                        }
+                        let pu: u16 = pv.to_u16()
+                        port = match whatwg_default_port(scheme_kind) {
+                            .Some(dp) => if pu == dp { .None } else { .Some(pu) },
+                            .None => .Some(pu),
+                        }
+                        ub_clear(mut buf)
+                    }
+                    state = .PathStart
+                    ptr -= 1i64
+                } else {
+                    fail std.Malformed { at: err_at }
+                }
+            },
+            .File => {
+                ub_clear(mut scheme); ub_push(mut scheme, b"file")
+                scheme_kind = .File
+                ub_clear(mut host); has_host = true
+                if !is_eof && (c == '/' || c == '\\') {
+                    state = .FileSlash
+                } else if base_scheme_kind is .File && base is .Some(b) {
+                    ub_clear(mut host); ub_push(mut host, b.host); has_host = true
+                    is_opaque_path = false
+                    path_segs.load_serialized(b.path)
+                    has_query = false; ub_clear(mut query)
+                    if b.query is .Some(bq) { has_query = true; ub_push(mut query, bq) }
+                    if !is_eof && c == '?' {
+                        has_query = true; ub_clear(mut query)
+                        state = .Query
+                    } else if !is_eof && c == '#' {
+                        has_frag = true; ub_clear(mut frag)
+                        state = .Fragment
+                    } else if !is_eof {
+                        has_query = false; ub_clear(mut query)
+                        if !starts_with_win_drive(input, ptr.to_u64()) {
+                            path_segs.shorten(.File)
+                        } else {
+                            path_segs.clear()
+                        }
+                        state = .Path
+                        ptr -= 1i64
+                    }
+                } else {
+                    state = .Path
+                    ptr -= 1i64
+                }
+            },
+            .FileSlash => {
+                if !is_eof && (c == '/' || c == '\\') {
+                    state = .FileHost
+                } else {
+                    if base_scheme_kind is .File && base is .Some(b) {
+                        ub_clear(mut host); ub_push(mut host, b.host); has_host = true
+                        let at_u: u64 = ptr.to_u64()
+                        if !starts_with_win_drive(input, at_u) {
+                            if path_first_norm_drive(b.path) is .Some(drv) {
+                                path_segs.push_seg(drv)
+                            }
+                        }
+                    }
+                    state = .Path
+                    ptr -= 1i64
+                }
+            },
+            .FileHost => {
+                if is_eof || c == '/' || c == '\\' || c == '?' || c == '#' {
+                    ptr -= 1i64
+                    if is_win_drive_buf(buf) {
+                        state = .Path
+                    } else if ub_is_empty(buf) {
+                        ub_clear(mut host); has_host = true
+                        state = .PathStart
+                    } else {
+                        ub_clear(mut host)
+                        whatwg_parse_host_buf(buf, false, err_at, mut host)?
+                        if ub_eq(host, b"localhost") { ub_clear(mut host) }
+                        has_host = true
+                        ub_clear(mut buf)
+                        state = .PathStart
+                    }
+                } else {
+                    ub_push_b(mut buf, c)
+                }
+            },
+            .PathStart => {
+                if is_special {
+                    state = .Path
+                    if is_eof || (c != '/' && c != '\\') { ptr -= 1i64 }
+                } else if !is_eof && c == '?' {
+                    has_query = true; ub_clear(mut query)
+                    state = .Query
+                } else if !is_eof && c == '#' {
+                    has_frag = true; ub_clear(mut frag)
+                    state = .Fragment
+                } else if !is_eof {
+                    state = .Path
+                    if c != '/' { ptr -= 1i64 }
+                }
+            },
+            .Path => {
+                let is_sep: bool = !is_eof && (c == '/' || (is_special && c == '\\'))
+                if is_eof || is_sep || c == '?' || c == '#' {
+                    let is_dd: bool = is_double_dot_buf(buf)
+                    let is_sd: bool = !is_dd && is_single_dot_buf(buf)
+                    if is_dd {
+                        path_segs.shorten(scheme_kind)
+                        if !is_sep { path_segs.push_empty() }
+                    } else if is_sd && !is_sep {
+                        path_segs.push_empty()
+                    } else if !is_sd {
+                        if scheme_kind is .File && path_segs.count == 0u64
+                            && is_win_drive_buf(buf)
+                        {
+                            ub_set_byte(mut buf, 1u64, ':')
+                        }
+                        path_segs.push_from_buf(buf)
+                    }
+                    ub_clear(mut buf)
+                    if !is_eof && c == '?' {
+                        has_query = true; ub_clear(mut query)
+                        state = .Query
+                    } else if !is_eof && c == '#' {
+                        has_frag = true; ub_clear(mut frag)
+                        state = .Fragment
+                    }
+                } else {
+                    ub_push_encoded_byte(mut buf, c, URL_PE_PATH)
+                }
+            },
+            .OpaquePath => {
+                if !is_eof && (c == '?' || c == '#') {
+                    if opaque_path.len > 0u64 && ub_byte_at(opaque_path, opaque_path.len - 1u64) == ' ' {
+                        ub_truncate(mut opaque_path, opaque_path.len - 1u64)
+                        ub_push(mut opaque_path, b"%20")
+                    }
+                    if c == '?' {
+                        has_query = true; ub_clear(mut query)
+                        state = .Query
+                    } else {
+                        has_frag = true; ub_clear(mut frag)
+                        state = .Fragment
+                    }
+                } else if !is_eof {
+                    ub_push_encoded_byte(mut opaque_path, c, URL_PE_C0)
+                }
+            },
+            .Query => {
+                if !is_eof && c == '#' {
+                    has_frag = true; ub_clear(mut frag)
+                    state = .Fragment
+                } else if !is_eof {
+                    let mask: u8 = if is_special { URL_PE_SQUERY } else { URL_PE_QUERY }
+                    let q_start: u64 = ptr.to_u64()
+                    let hash_at: u64 = url_find1(input, q_start, input.len, '#')
+                    ub_push_encoded(mut query, input[q_start..hash_at], mask)
+                    ptr = hash_at.to_i64() - 1i64
+                }
+            },
+            .Fragment => {
+                if !is_eof {
+                    ub_push_encoded(mut frag, input[ptr.to_u64()..input.len], URL_PE_FRAG)
+                    ptr = n
+                }
+            },
+        }
+        ptr += 1i64
+    }
+
+    let href: UrlBuf = ub_new()
+    ub_push_from(mut href, scheme)
+    ub_push_b(mut href, ':')
+    let includes_creds: bool = !ub_is_empty(user) || !ub_is_empty(pass)
+    if has_host {
+        ub_push(mut href, b"//")
+        if includes_creds {
+            ub_push_from(mut href, user)
+            if !ub_is_empty(pass) {
+                ub_push_b(mut href, ':')
+                ub_push_from(mut href, pass)
+            }
+            ub_push_b(mut href, '@')
+        }
+        ub_push_from(mut href, host)
+        if port is .Some(pv) {
+            ub_push_b(mut href, ':')
+            ub_push_u64(mut href, pv.to_u64())
+        }
+    } else if !is_opaque_path && path_segs.count > 1u64 && path_segs.first_is_empty() {
+        ub_push(mut href, b"/.")
+    }
+    if is_opaque_path {
+        ub_push_from(mut href, opaque_path)
+    } else {
+        ub_push_from(mut href, path_segs.buf)
+    }
+    if has_query {
+        ub_push_b(mut href, '?')
+        ub_push_from(mut href, query)
+    }
+    if has_frag {
+        ub_push_b(mut href, '#')
+        ub_push_from(mut href, frag)
+    }
+
+    let userinfo_str: str = if !includes_creds {
+        ""
+    } else if ub_is_empty(pass) {
+        ub_finish(move user)
+    } else {
+        ub_push_b(mut user, ':')
+        ub_push_from(mut user, pass)
+        ub_finish(move user)
+    }
+    let path_str: str = if is_opaque_path { ub_finish(move opaque_path) } else { ub_finish(move path_segs.buf) }
+    let query_opt: Option<str> = if has_query { .Some(ub_finish(move query)) } else { .None }
+    let frag_opt: Option<str> = if has_frag { .Some(ub_finish(move frag)) } else { .None }
+
+    std.url.Url {
+        text: ub_finish(move href),
+        scheme: ub_finish(move scheme),
+        userinfo: userinfo_str,
+        host: if has_host { ub_finish(move host) } else { "" },
+        port,
+        path: path_str,
+        query: query_opt,
+        fragment: frag_opt,
+    }
+}
+
+/// Maps a byte offset in the preprocessed WHATWG input back to the raw input slice.
+@cold
+priv fn whatwg_remap_offset(raw: [u8], lo: u64, hi: u64, used_buf: bool, at: u64) -> u64 {
+    if !used_buf {
+        return if at <= hi - lo { lo + at } else { hi }
+    }
+    let kept: u64 = 0u64
+    let i: u64 = lo
+    while i < hi {
+        let b: u8 = raw[i]
+        if b != 9u8 && b != 10u8 && b != 13u8 {
+            if kept == at { return i }
+            kept += 1u64
+        }
+        i += 1u64
+    }
+    hi
+}
+
+/// Entry point for the full WHATWG basic URL parser (preprocesses C0/space/tab/LF/CR).
+@cold
+priv fn whatwg_parse(raw: [u8], base: Option<std.url.Url>) -> std.url.Url fails { std.Malformed } {
+    let clean: UrlBuf = ub_new()
+    let (lo, hi, used_buf) = whatwg_preprocess(raw, mut clean)
+    try {
+        if used_buf {
+            if clean.is_hp { whatwg_run(clean.hp.slice_u8(0u64, clean.len), base)? } else { whatwg_run(clean.st[0u64..clean.len], base)? }
+        } else {
+            whatwg_run(raw[lo..hi], base)?
+        }
+    } catch {
+        std.Malformed { at } => fail std.Malformed { at: whatwg_remap_offset(raw, lo, hi, used_buf, at) },
+    }
+}
+
+/// Returns the canonical WHATWG serialized URL string (`href`).
+pub fn std.url.Url.href(u: std.url.Url) -> str {
+    u.text.clone()
+}
+
+/// Returns the percent-encoded username component (empty when absent).
+pub fn std.url.Url.username(u: std.url.Url) -> view str from { u } {
+    let ub: [u8] = u.userinfo
+    let colon: u64 = url_find1(ub, 0u64, ub.len, ':')
+    u.userinfo[0u64..colon]
+}
+
+/// Returns the percent-encoded password component (empty when absent).
+pub fn std.url.Url.password(u: std.url.Url) -> view str from { u } {
+    let ub: [u8] = u.userinfo
+    let colon: u64 = url_find1(ub, 0u64, ub.len, ':')
+    if colon < ub.len { u.userinfo[colon + 1u64..ub.len] } else { "" }
+}
+
+/// Returns the serialized WHATWG origin of `u` (`"scheme://host[:port]"` for `ftp`, `http`,
+/// `https`, `ws`, `wss`, the inner `http`/`https` origin for `blob:`, or `"null"` otherwise).
+pub fn std.url.Url.origin(u: std.url.Url) -> str {
+    let sb: [u8] = u.scheme
+    let kind: UrlSchemeKind = whatwg_scheme_kind(sb)
+    if kind is .Http | .Https | .Ws | .Wss | .Ftp {
+        let out: UrlBuf = ub_new()
+        ub_push(mut out, sb)
+        ub_push(mut out, b"://")
+        ub_push(mut out, u.host)
+        if u.port is .Some(pv) {
+            ub_push_b(mut out, ':')
+            ub_push_u64(mut out, pv.to_u64())
+        }
+        return ub_finish(move out)
+    }
+    if std.bytes.eq(sb, b"blob") {
+        let inner_opt: Option<std.url.Url> = try { .Some(std.url.parse(u.path)?) } catch { std.Malformed { .. } => .None }
+        if inner_opt is .Some(inner) {
+            let ik: UrlSchemeKind = whatwg_scheme_kind(inner.scheme)
+            if ik is .Http | .Https { return inner.origin() }
+        }
+    }
+    "null"
+}

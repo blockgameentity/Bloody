@@ -1,0 +1,368 @@
+/// Native backend lowering, clobber-mask, and outside-judge tests for `UnwindBegin`/`UnwindEnd` and `InterruptTake`/`Interrupt`.
+namespace compiler
+
+priv fn nuw_module() -> BirModule {
+    let m = xt_base()
+    // 0: Unit, 1: U64, 2: Bool, 3: I32
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.I32 })
+    let f_begin = xt_fn(0, .None, [], 3, [], [3], [xt_res([
+        xt_inst(.UnwindBegin { dst: 0 }),
+    ], 0)])
+    let f_end = xt_fn(
+        1,
+        .None,
+        [BirParam { name: "prev", slot: 0, ty: 3, convention: .Move }],
+        0,
+        [xt_slot(0, "prev", 3, .ParamValue)],
+        [3, 0],
+        [xt_res([
+            xt_load(0, 0),
+            xt_inst(.UnwindEnd { prev: 0 }),
+            xt_inst(BirOp.Const { dst: 1, value: BirLiteral.Unit }),
+        ], 1)],
+    )
+    m.functions.push(BirFunctionEntry { def: 0, function: f_begin })
+    m.functions.push(BirFunctionEntry { def: 1, function: f_end })
+    m
+}
+
+test "op_clobber_mask treats both UnwindBegin and UnwindEnd as full call clobbers" {
+    let m = xt_base()
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.I32 })
+    let f = xt_fn(0, .None, [], 3, [], [3], [xt_res([
+        xt_inst(.UnwindBegin { dst: 0 }),
+        xt_inst(.UnwindEnd { prev: 0 }),
+    ], 0)])
+    assert cat_mask_eq(op_clobber_mask(m, f, 0, 0), CAT_ALL_GP, CAT_ALL_FP)
+    assert cat_mask_eq(op_clobber_mask(m, f, 0, 1), CAT_ALL_GP, CAT_ALL_FP)
+}
+
+/// File-scope tail-jump trampolines that poison caller-saved return registers before
+/// entering a target, so a callee that leaves a return lane unwritten is observable.
+priv fn nuw_poison_trampolines_c() -> str {
+    """
+        struct nuw_fpair { double a, b; };
+        extern uint64_t nuw_call_u64_poison(void (*fn)(void));
+        extern uintptr_t nuw_call_sret_poison(void (*fn)(void), uint64_t *buf);
+        extern struct nuw_fpair nuw_call_fpair_poison(void (*fn)(void));
+        extern void nuw_ss_take(void);
+        extern void nuw_ss_scalar(void);
+        extern void nuw_ss_sret(void);
+        extern void nuw_int_sret(void);
+        extern void nuw_int_fpair(void);
+        __asm__(
+            ".pushsection .text,\\"ax\\",@progbits\\n"
+            ".globl nuw_call_u64_poison\\n"
+            "nuw_call_u64_poison:\\n"
+            "  movq %rdi, %r11\\n"
+            "  movabsq $$0x5555555555555555, %rax\\n"
+            "  movq %rax, %rdx\\n"
+            "  movq %rax, %xmm0\\n"
+            "  movq %rax, %xmm1\\n"
+            "  jmp *%r11\\n"
+            ".globl nuw_call_sret_poison\\n"
+            "nuw_call_sret_poison:\\n"
+            "  movq %rdi, %r11\\n"
+            "  movq %rsi, %rdi\\n"
+            "  movabsq $$0x5555555555555555, %rax\\n"
+            "  movq %rax, %rdx\\n"
+            "  movq %rax, %xmm0\\n"
+            "  movq %rax, %xmm1\\n"
+            "  jmp *%r11\\n"
+            ".globl nuw_call_fpair_poison\\n"
+            "nuw_call_fpair_poison:\\n"
+            "  movq %rdi, %r11\\n"
+            "  movabsq $$0x5555555555555555, %rax\\n"
+            "  movq %rax, %rdx\\n"
+            "  movq %rax, %xmm0\\n"
+            "  movq %rax, %xmm1\\n"
+            "  jmp *%r11\\n"
+            ".popsection\\n"
+        );
+        """
+}
+
+priv fn nuw_run_c_driver(obj: Vec<u8>, c_src: str, label: str) fails { std.os.Errno, std.sys.IoError } {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "blood-nuw-$label")?
+        defer { std.os.remove_all(dir) ?? () }
+        std.sys.Fs.write("$dir/nuw.o", obj)?
+        shard_test_write("$dir/main.c", c_src)?
+        let cc = ir_judge_cc(); assert cc != ""
+        let build = std.sys.command(cc)
+        for a in ["-std=c11", "-Wall", "-Wextra", "-Werror", "-no-pie", "$dir/nuw.o", "$dir/main.c", "-o", "$dir/check"] {
+            std.sys.arg(mut build, a)
+        }
+        std.sys.timeout(mut build, 60_000_000_000u64)
+        let b = provide { std.sys.SystemProcess } { std.sys.Process.run_status(build)? }
+        if !(b.status is std.sys.Exit.Code { code: 0 }) {
+            std.os.print("clang refused native $label driver:\n${b.stderr}\n")?
+            assert false
+        }
+        let run = std.sys.command("$dir/check")
+        std.sys.timeout(mut run, 20_000_000_000u64)
+        let ran = provide { std.sys.SystemProcess } { std.sys.Process.run_status(run)? }
+        if !(ran.status is std.sys.Exit.Code { code: 0 }) {
+            std.os.print("native $label driver failed:\n${ran.stdout}${ran.stderr}\n")?
+            assert false
+        }
+    }
+}
+
+test "native backend refuses UnwindBegin/UnwindEnd without a dev TLS provider and encodes x64/arm64 with one" {
+    let m = nuw_module()
+    let syms: Vec<AsmSymbol> = [
+        AsmSymbol { def: 0, symbol: "nuw_begin" },
+        AsmSymbol { def: 1, symbol: "nuw_end" },
+    ]
+    let r0 = try { let _ = native_image(m, [0], syms, .X86_64Linux, .None)?; false } catch { e => e is NativeGap.Op(.NoTlsProvider) }
+    let r1 = try { let _ = native_image(m, [1], syms, .X86_64Linux, .None)?; false } catch { e => e is NativeGap.Op(.NoTlsProvider) }
+    assert r0 && r1
+
+    let x64_img = native_image(m, [0, 1], syms, .X86_64Linux, .Some(NativeProgram { owner: "nuw" }))?
+    let _ = native_image(m, [0, 1], syms, .Aarch64Linux, .Some(NativeProgram { owner: "nuw" }))?
+    let _ = native_image(m, [0, 1], syms, .Aarch64MacOs, .Some(NativeProgram { owner: "nuw" }))?
+    let obj = elf64_object(x64_img) ?? fail NativeGap.Inst(.Elf64WriteRefused)
+
+    if !std.os.linux() || !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return }
+    let c_src: str = """
+        #include <assert.h>
+        #include <stdint.h>
+        #include <string.h>
+        static uint64_t g_tls[64];
+        void *blood_dev_rt_tls_address(void) { return g_tls; }
+        extern int32_t nuw_begin(void);
+        extern void nuw_end(int32_t prev);
+        int main(void) {
+          const uint64_t PEND = ${std.rt.TLS_MASK_PENDING_BIT}ULL;
+          const uint64_t MASK = ${std.rt.TLS_MASK_DEPTH_MASK}ULL;
+          const int W = ${std.rt.TLS_MASK_DEPTH / 8u64};
+          memset(g_tls, 0, sizeof(g_tls));
+          g_tls[W] = PEND;
+          int32_t p0 = nuw_begin();
+          assert(p0 == 0 && g_tls[W] == (PEND | 1ULL));
+          int32_t p1 = nuw_begin();
+          assert(p1 == 1 && g_tls[W] == (PEND | 2ULL));
+          g_tls[W] = 2ULL;
+          nuw_end(p1);
+          assert(g_tls[W] == 1ULL);
+          g_tls[W] = PEND | 1ULL;
+          nuw_end(p0);
+          assert(g_tls[W] == PEND);
+          // Saturation and zero-extension of i32 -1 (no sign extension into upper bits).
+          g_tls[W] = PEND | MASK;
+          int32_t ps = nuw_begin();
+          assert((uint32_t)ps == 0xFFFFFFFFU && g_tls[W] == (PEND | MASK));
+          g_tls[W] = 5ULL;
+          nuw_end(ps);
+          assert(g_tls[W] == MASK && g_tls[0] == 0ULL);
+          return 0;
+        }
+        """
+    nuw_run_c_driver(obj, c_src, "unwind")?
+}
+
+priv fn nuw_ss_fn(def: u32, return_type: u32, move reg_types: Vec<u32>, move blocks: Vec<BirBlock>) -> BirFunction {
+    let f = xt_fn(def, .None, [], return_type, [], move reg_types, move blocks)
+    f.signal_safe = true
+    f
+}
+
+/// Scalar i64, sret, pair, FP, mixed, unit, FP-pair and InterruptTake-returning functions
+/// driven by InterruptTake and Interrupt, plus signal_safe variants that bypass TLS state.
+priv fn nuw_interrupt_module() -> BirModule {
+    let m = xt_base()
+    // 3: I64, 4: [I64; 4] (32 bytes, sret), 5: (I64, I64), 6: F64, 7: (I64, F64), 8: (F64, F64).
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.I64 })
+    m.types.push(BirTypeNode.Array { elem: 3, len: 4 })
+    m.types.push(BirTypeNode.Tuple { items: [3, 3] })
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.F64 })
+    m.types.push(BirTypeNode.Tuple { items: [3, 6] })
+    m.types.push(BirTypeNode.Tuple { items: [6, 6] })
+    let b_scalar = xt_block(0, [xt_inst(.InterruptTake { dst: 0 })], BirTerminator.Interrupt { origin: Option<u32>.None })
+    let b_sret = xt_block(0, [xt_inst(.InterruptTake { dst: 0 })], BirTerminator.Interrupt { origin: Option<u32>.None })
+    let b_term = xt_block(0, [], BirTerminator.Interrupt { origin: Option<u32>.None })
+    let b_take = xt_block(0, [xt_inst(.InterruptTake { dst: 0 })], BirTerminator.Return { value: 0, origin: Option<u32>.None })
+    let b_pair = xt_block(0, [], BirTerminator.Interrupt { origin: Option<u32>.None })
+    let b_f64 = xt_block(0, [], BirTerminator.Interrupt { origin: Option<u32>.None })
+    let b_fpair = xt_block(0, [], BirTerminator.Interrupt { origin: Option<u32>.None })
+    let b_mixed = xt_block(0, [], BirTerminator.Interrupt { origin: Option<u32>.None })
+    let b_unit = xt_block(0, [], BirTerminator.Interrupt { origin: Option<u32>.None })
+    let b_ss_take = xt_block(0, [xt_inst(.InterruptTake { dst: 0 })], BirTerminator.Return { value: 0, origin: Option<u32>.None })
+    let b_ss_scalar = xt_block(0, [], BirTerminator.Interrupt { origin: Option<u32>.None })
+    let b_ss_sret = xt_block(0, [], BirTerminator.Interrupt { origin: Option<u32>.None })
+    m.functions.push(BirFunctionEntry { def: 0, function: xt_fn(0, .None, [], 3, [], [2], [b_scalar]) })
+    m.functions.push(BirFunctionEntry { def: 1, function: xt_fn(1, .None, [], 4, [], [2], [b_sret]) })
+    m.functions.push(BirFunctionEntry { def: 2, function: xt_fn(2, .None, [], 3, [], [], [b_term]) })
+    m.functions.push(BirFunctionEntry { def: 3, function: xt_fn(3, .None, [], 2, [], [2], [b_take]) })
+    m.functions.push(BirFunctionEntry { def: 4, function: xt_fn(4, .None, [], 5, [], [], [b_pair]) })
+    m.functions.push(BirFunctionEntry { def: 5, function: xt_fn(5, .None, [], 6, [], [], [b_f64]) })
+    m.functions.push(BirFunctionEntry { def: 6, function: xt_fn(6, .None, [], 7, [], [], [b_mixed]) })
+    m.functions.push(BirFunctionEntry { def: 7, function: xt_fn(7, .None, [], 0, [], [], [b_unit]) })
+    m.functions.push(BirFunctionEntry { def: 8, function: nuw_ss_fn(8, 2, [2], [b_ss_take]) })
+    m.functions.push(BirFunctionEntry { def: 9, function: nuw_ss_fn(9, 3, [], [b_ss_scalar]) })
+    m.functions.push(BirFunctionEntry { def: 10, function: nuw_ss_fn(10, 4, [], [b_ss_sret]) })
+    m.functions.push(BirFunctionEntry { def: 11, function: xt_fn(11, .None, [], 8, [], [], [b_fpair]) })
+    m
+}
+
+test "native backend executes InterruptTake and Interrupt return lanes, sret, and signal-safe TLS bypass" {
+    let m = nuw_interrupt_module()
+    let memo = abi_memo_at(m, .B64)
+    assert return_abi(m, mut memo, 3) is RetAbi.Scalar
+    assert return_abi(m, mut memo, 4) is RetAbi.Sret
+    assert return_abi(m, mut memo, 5) is RetAbi.Scalar
+    assert return_abi(m, mut memo, 6) is RetAbi.Scalar
+    assert return_abi(m, mut memo, 7) is RetAbi.Scalar
+    assert return_abi(m, mut memo, 8) == RetAbi.Scalar { value: AbiValue.Words { lanes: [WordClass.Double, WordClass.Double] } }
+    let syms: Vec<AsmSymbol> = [
+        AsmSymbol { def: 0, symbol: "nuw_int_scalar" },
+        AsmSymbol { def: 1, symbol: "nuw_int_sret" },
+        AsmSymbol { def: 2, symbol: "nuw_int_term" },
+        AsmSymbol { def: 3, symbol: "nuw_int_take" },
+        AsmSymbol { def: 4, symbol: "nuw_int_pair" },
+        AsmSymbol { def: 5, symbol: "nuw_int_f64" },
+        AsmSymbol { def: 6, symbol: "nuw_int_mixed" },
+        AsmSymbol { def: 7, symbol: "nuw_int_unit" },
+        AsmSymbol { def: 8, symbol: "nuw_ss_take" },
+        AsmSymbol { def: 9, symbol: "nuw_ss_scalar" },
+        AsmSymbol { def: 10, symbol: "nuw_ss_sret" },
+        AsmSymbol { def: 11, symbol: "nuw_int_fpair" },
+    ]
+    for def in [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 11u32] {
+        assert try { let _ = native_image(m, [def], syms, .X86_64Linux, .None)?; false } catch {
+            e => e is NativeGap.Op(.NoTlsProvider)
+        }
+    }
+    for on in [LlvmTarget.Aarch64Linux, .Aarch64MacOs] {
+        let _ = native_image(m, [8, 9, 10], syms, on, .None)?
+        let _ = native_image(m, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], syms, on, .Some(NativeProgram { owner: "nuw" }))?
+    }
+    let x64_img = native_image(m, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], syms, .X86_64Linux, .Some(NativeProgram { owner: "nuw" }))?
+    let obj = elf64_object(x64_img) ?? fail NativeGap.Inst(.Elf64WriteRefused)
+    assert obj.view_of()[0..4].eq(b"\x7fELF")
+    let none_img = native_image(m, [8, 9, 10], syms, .X86_64Linux, .None)?
+    let none_obj = elf64_object(none_img) ?? fail NativeGap.Inst(.Elf64WriteRefused)
+    assert none_obj.view_of()[0..4].eq(b"\x7fELF")
+
+    if !std.os.linux() || !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return }
+    let c_src: str = """
+        #include <assert.h>
+        #include <stdint.h>
+        #include <string.h>
+        ${nuw_poison_trampolines_c()}
+        uint64_t g_tls[64];
+        int g_tls_calls;
+        __asm__(
+            ".pushsection .text,\\"ax\\",@progbits\\n"
+            ".globl blood_dev_rt_tls_address\\n"
+            ".type blood_dev_rt_tls_address, @function\\n"
+            "blood_dev_rt_tls_address:\\n"
+            "  movabsq $$0x5555555555555555, %r10\\n"
+            "  mov %r10, %rdx\\n"
+            "  mov %r10, %rcx\\n"
+            "  movq %r10, %xmm0\\n"
+            "  movq %r10, %xmm1\\n"
+            "  lea g_tls(%rip), %rax\\n"
+            "  incl g_tls_calls(%rip)\\n"
+            "  ret\\n"
+            ".size blood_dev_rt_tls_address, .-blood_dev_rt_tls_address\\n"
+            ".popsection\\n"
+        );
+        struct pair { int64_t a, b; };
+        struct mixed { int64_t a; double b; };
+        extern int64_t nuw_int_take(void);
+        extern int64_t nuw_int_scalar(void);
+        extern int64_t nuw_int_term(void);
+        extern struct pair nuw_int_pair(void);
+        extern double nuw_int_f64(void);
+        extern struct mixed nuw_int_mixed(void);
+        extern uint64_t nuw_int_unit(void);
+        int main(void) {
+            const uint64_t RUN = ${std.rt.CONT_STATE_RUNNING}ULL;
+            const uint64_t INT = ${std.rt.CONT_STATE_INTERRUPTED}ULL;
+            const int CW = ${std.rt.TLS_CONT_STATE / 8u64};
+            memset(g_tls, 0, sizeof(g_tls));
+            g_tls[CW] = RUN;
+            assert(nuw_int_take() == 0 && g_tls[CW] == RUN);
+            g_tls[CW] = INT;
+            assert(nuw_int_take() == 1 && g_tls[CW] == RUN);
+            assert(nuw_int_take() == 0 && g_tls[CW] == RUN);
+            g_tls[CW] = 0x1234ULL;
+            assert(nuw_int_take() == 0 && g_tls[CW] == 0x1234ULL);
+            assert(nuw_int_term() == 0 && g_tls[CW] == INT && g_tls[0] == 0ULL);
+
+            g_tls[CW] = RUN;
+            assert(nuw_int_scalar() == 0 && g_tls[CW] == INT);
+            g_tls[CW] = INT;
+            assert(nuw_int_scalar() == 0 && g_tls[CW] == INT);
+
+            g_tls[CW] = RUN;
+            struct pair p = nuw_int_pair();
+            assert(p.a == 0 && p.b == 0 && g_tls[CW] == INT);
+            g_tls[CW] = RUN;
+            double d = nuw_int_f64();
+            uint64_t db;
+            memcpy(&db, &d, 8);
+            assert(db == 0 && g_tls[CW] == INT);
+            g_tls[CW] = RUN;
+            struct nuw_fpair fpoison = nuw_call_fpair_poison(nuw_int_fpair);
+            uint64_t fa, fb;
+            memcpy(&fa, &fpoison.a, 8);
+            memcpy(&fb, &fpoison.b, 8);
+            assert(fa == 0 && fb == 0 && g_tls[CW] == INT);
+            g_tls[CW] = RUN;
+            struct mixed mx = nuw_int_mixed();
+            uint64_t mb;
+            memcpy(&mb, &mx.b, 8);
+            assert(mx.a == 0 && mb == 0 && g_tls[CW] == INT);
+            g_tls[CW] = RUN;
+            assert(nuw_int_unit() == 0 && g_tls[CW] == INT);
+
+            uint64_t sbuf[4] = {
+                0x1111111111111111ULL, 0x2222222222222222ULL,
+                0x3333333333333333ULL, 0x4444444444444444ULL,
+            };
+            g_tls[CW] = RUN;
+            assert(nuw_call_sret_poison(nuw_int_sret, sbuf) == (uintptr_t)sbuf && g_tls[CW] == INT);
+            assert(sbuf[0] == 0ULL && sbuf[1] == 0ULL);
+            assert(sbuf[2] == 0ULL && sbuf[3] == 0ULL);
+
+            g_tls[CW] = INT;
+            g_tls_calls = 0;
+            assert(nuw_call_u64_poison(nuw_ss_take) == 0ULL);
+            assert(g_tls_calls == 0 && g_tls[CW] == INT);
+            g_tls[CW] = RUN;
+            assert(nuw_call_u64_poison(nuw_ss_scalar) == 0ULL);
+            assert(g_tls_calls == 0 && g_tls[CW] == RUN);
+            uint64_t sbuf2[4] = {
+                0x5555555555555555ULL, 0x6666666666666666ULL,
+                0x7777777777777777ULL, 0x8888888888888888ULL,
+            };
+            assert(nuw_call_sret_poison(nuw_ss_sret, sbuf2) == (uintptr_t)sbuf2);
+            assert(sbuf2[0] == 0ULL && sbuf2[1] == 0ULL);
+            assert(sbuf2[2] == 0ULL && sbuf2[3] == 0ULL);
+            assert(g_tls_calls == 0 && g_tls[CW] == RUN);
+            return 0;
+        }
+        """
+    nuw_run_c_driver(obj, c_src, "interrupt")?
+    let c_src_none: str = """
+        #include <assert.h>
+        #include <stdint.h>
+        ${nuw_poison_trampolines_c()}
+        int main(void) {
+            assert(nuw_call_u64_poison(nuw_ss_take) == 0ULL);
+            assert(nuw_call_u64_poison(nuw_ss_scalar) == 0ULL);
+            uint64_t sbuf[4] = {
+                0x9999999999999999ULL, 0xAAAAAAAAAAAAAAAAULL,
+                0xBBBBBBBBBBBBBBBBULL, 0xCCCCCCCCCCCCCCCCULL,
+            };
+            assert(nuw_call_sret_poison(nuw_ss_sret, sbuf) == (uintptr_t)sbuf);
+            assert(sbuf[0] == 0ULL && sbuf[1] == 0ULL);
+            assert(sbuf[2] == 0ULL && sbuf[3] == 0ULL);
+            return 0;
+        }
+        """
+    nuw_run_c_driver(none_obj, c_src_none, "interrupt-nosig")?
+}

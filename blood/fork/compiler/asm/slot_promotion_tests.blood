@@ -1,0 +1,1612 @@
+/// Unit, encoding, and x86-64 runtime tests for whole-function
+/// loop-weighted `BirSlot` promotion and `check_slot_plan`.
+namespace compiler
+
+priv fn spt_empty_program() -> NativeProgram { NativeProgram { owner: "" } }
+
+priv fn spt_loc(p: NativeSlotPlan, slot: u32) -> NativeSlotLoc {
+    let i = slot.to_u64()
+    if i < p.slots.len() { p.slots[i] } else { .Stack }
+}
+
+priv fn spt_jump(target: u32) -> BirTerminator {
+    .Jump { target }
+}
+
+priv fn spt_br(cond: u32, then_bb: u32, else_bb: u32) -> BirTerminator {
+    .Branch { cond, then_bb, else_bb, weights: .None }
+}
+
+priv fn spt_ret(value: u32) -> BirTerminator {
+    .Return { value, origin: .None }
+}
+
+priv fn spt_bool(dst: u32, value: bool) -> BirInst {
+    xt_inst(.Const { dst, value: .Bool { value } })
+}
+
+priv fn spt_cast(dst: u32, src_ty: u32, dst_ty: u32, kind: BirCastKind, src: u32) -> BirInst {
+    xt_inst(.Cast { dst, src_ty, dst_ty, kind, src })
+}
+
+priv fn spt_counted_plain(f: BirFunction) -> FnOwnership {
+    let regs = Vec.filled(f.reg_types.len(), RcFlags { borrowed: false, needs_zero: false })
+    let slots = Vec.filled(f.slots.len(), RcFlags { borrowed: false, needs_zero: false })
+    let blocks: Vec<BlockOwnership> = []
+    for bi in 0..f.blocks.len() {
+        let entry = Vec.filled(f.slots.len(), SlotState.Init)
+        let insts: Vec<InstOwnership> = []
+        for _ in 0..f.blocks[bi].insts.len() {
+            insts.push(InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] })
+        }
+        blocks.push(BlockOwnership { dead_on_entry: [], entry, insts })
+    }
+    FnOwnership { regs, slots, blocks }
+}
+
+/// Builds `sum_to_n(n: u64) -> u64` = `1 + 2 + ... + n`:
+/// slots: 0 = n (ParamValue), 1 = i (Local), 2 = acc (Local).
+priv fn spt_sum_fn(def: u32) -> BirFunction {
+    let b0 = xt_block(0, [
+        xt_const(0, .U64, 1),
+        xt_store(1, 0),
+        xt_const(1, .U64, 0),
+        xt_store(2, 1),
+    ], spt_jump(1))
+    let b1 = xt_block(1, [
+        xt_load(2, 1),
+        xt_load(3, 0),
+        xt_bin(4, 1, .Le, 2, 3),
+    ], spt_br(4, 2, 3))
+    let b2 = xt_block(2, [
+        xt_load(5, 2),
+        xt_load(6, 1),
+        xt_bin(7, 1, .IntAddWrap, 5, 6),
+        xt_store(2, 7),
+        xt_const(8, .U64, 1),
+        xt_bin(9, 1, .IntAddWrap, 6, 8),
+        xt_store(1, 9),
+    ], spt_jump(1))
+    let b3 = xt_block(3, [
+        xt_load(10, 2),
+    ], spt_ret(10))
+    let regs: Vec<u32> = [1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1]
+    let slots: Vec<BirSlot> = [
+        xt_slot(0, "n", 1, .ParamValue),
+        xt_slot(1, "i", 1, .Local),
+        xt_slot(2, "acc", 1, .Local),
+    ]
+    let params: Vec<BirParam> = [BirParam { name: "n", slot: 0, ty: 1, convention: .Read }]
+    xt_fn(def, .None, params, 1, slots, regs, [b0, b1, b2, b3])
+}
+
+/// Builds a loop calling `callee` on every iteration:
+/// `acc += callee(i)` for `i = 1..=n`.
+priv fn spt_sum_call_fn(def: u32, callee: u32) -> BirFunction {
+    let b0 = xt_block(0, [
+        xt_const(0, .U64, 1),
+        xt_store(1, 0),
+        xt_const(1, .U64, 0),
+        xt_store(2, 1),
+    ], spt_jump(1))
+    let b1 = xt_block(1, [
+        xt_load(2, 1),
+        xt_load(3, 0),
+        xt_bin(4, 1, .Le, 2, 3),
+    ], spt_br(4, 2, 3))
+    let b2 = xt_block(2, [
+        xt_load(5, 1),
+        xt_call(6, callee, 5),
+        xt_load(7, 2),
+        xt_bin(8, 1, .IntAddWrap, 7, 6),
+        xt_store(2, 8),
+        xt_load(9, 1),
+        xt_const(10, .U64, 1),
+        xt_bin(11, 1, .IntAddWrap, 9, 10),
+        xt_store(1, 11),
+    ], spt_jump(1))
+    let b3 = xt_block(3, [
+        xt_load(12, 2),
+    ], spt_ret(12))
+    let regs: Vec<u32> = [1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1]
+    let slots: Vec<BirSlot> = [
+        xt_slot(0, "n", 1, .ParamValue),
+        xt_slot(1, "i", 1, .Local),
+        xt_slot(2, "acc", 1, .Local),
+    ]
+    let params: Vec<BirParam> = [BirParam { name: "n", slot: 0, ty: 1, convention: .Read }]
+    xt_fn(def, .None, params, 1, slots, regs, [b0, b1, b2, b3])
+}
+
+/// Builds a function with a single `u64` slot accessed 4 times (2 stores, 2 loads)
+/// in a single block (score = 4 >= 3, loads = 2 >= 1) so mutations stay compact.
+priv fn spt_hot_single_slot(ty: u32, kind: BirSlotKind, move init_op: BirInst) -> BirFunction {
+    let params: Vec<BirParam> = if kind is .ParamValue | .ParamSink | .ParamBorrow | .ParamInout {
+        [BirParam { name: "x", slot: 0, ty, convention: if kind is .ParamInout { .Inout } else { .Read } }]
+    } else { [] }
+    let b0 = xt_block(0, [
+        init_op,
+        xt_store(0, 0),
+        xt_load(1, 0),
+        xt_store(0, 1),
+        xt_load(2, 0),
+        xt_const(3, .U64, 7),
+    ], spt_ret(3))
+    xt_fn(0, .None, params, 1, [xt_slot(0, "x", ty, kind)], [ty, ty, ty, 1], [b0])
+}
+
+/// Helper for checking an `U64` slot that is hot (score = 4) and also passed
+/// to one extra instruction in `b0`.
+priv fn spt_with_extra(move extra_inst: BirInst, extra_regs: Vec<u32>) -> (BirModule, BirFunction) {
+    let m = xt_base()
+    let regs: Vec<u32> = [1, 1, 1, 1]
+    for r in extra_regs { regs.push(r) }
+    let b0 = xt_block(0, [
+        xt_const(0, .U64, 1),
+        xt_store(0, 0),
+        xt_load(1, 0),
+        xt_store(0, 1),
+        xt_load(2, 0),
+        extra_inst,
+        xt_const(3, .U64, 0),
+    ], spt_ret(3))
+    let f = xt_fn(0, .None, [], 1, [xt_slot(0, "x", 1, .Local)], regs, [b0])
+    (m, f)
+}
+
+test "slot planner promotes loop GP on x64/ARM64 and FP only on ARM64" {
+    let m = xt_base()
+    let f = spt_sum_fn(0)
+    let ind = Vec.filled(3, false)
+    // Scores: i = 1 + 8 + 8 + 8 = 25 (slot 1), acc = 1 + 8 + 8 + 1 = 18 (slot 2), n = 8 (slot 0).
+    let px = native_slot_plan(m, f, ind, false, true)
+    assert px.callee_gp == 0x0007u16 && px.callee_fp == 0u16
+    assert spt_loc(px, 1) == .Gp(0) && spt_loc(px, 2) == .Gp(1) && spt_loc(px, 0) == .Gp(2)
+    let pa = native_slot_plan(m, f, ind, false, false)
+    assert pa.callee_gp == 0x0007u16 && pa.callee_fp == 0u16
+    assert spt_loc(pa, 1) == .Gp(0) && spt_loc(pa, 2) == .Gp(1) && spt_loc(pa, 0) == .Gp(2)
+
+    // Mixed U64 + F64 + F32 in a loop: ARM64 promotes FP, x64 keeps FP on stack.
+    let mf = xt_base()
+    let f64_ty = mf.types.len().to_u32(); mf.types.push(.Scalar { scalar: .F64 })
+    let f32_ty = mf.types.len().to_u32(); mf.types.push(.Scalar { scalar: .F32 })
+    let b0 = xt_block(0, [
+        xt_const(0, .U64, 0), xt_store(0, 0),
+        xt_const(1, .F64, 0x3ff0_0000_0000_0000u64), xt_store(1, 1),
+        xt_const(2, .F32, 0x3f80_0000u64), xt_store(2, 2),
+    ], spt_jump(1))
+    let b1 = xt_block(1, [
+        xt_load(3, 0),
+        xt_const(4, .U64, 10),
+        xt_bin(5, 1, .Lt, 3, 4),
+    ], spt_br(5, 2, 3))
+    let b2 = xt_block(2, [
+        xt_load(6, 1),
+        xt_bin(7, f64_ty, .FloatAdd, 6, 1),
+        xt_store(1, 7),
+        xt_load(8, 2),
+        xt_bin(9, f32_ty, .FloatAdd, 8, 2),
+        xt_store(2, 9),
+        xt_load(10, 0),
+        xt_const(11, .U64, 1),
+        xt_bin(12, 1, .IntAddWrap, 10, 11),
+        xt_store(0, 12),
+    ], spt_jump(1))
+    let b3 = xt_block(3, [
+        xt_load(13, 0),
+        xt_load(14, 1),
+        xt_load(15, 2),
+    ], spt_ret(13))
+    let rts: Vec<u32> = [1, f64_ty, f32_ty, 1, 1, 2, f64_ty, f64_ty, f32_ty, f32_ty, 1, 1, 1, 1, f64_ty, f32_ty]
+    let sls: Vec<BirSlot> = [
+        xt_slot(0, "i", 1, .Local),
+        xt_slot(1, "d", f64_ty, .Local),
+        xt_slot(2, "s", f32_ty, .Local),
+    ]
+    let ff = xt_fn(0, .None, [], 1, sls, rts, [b0, b1, b2, b3])
+    let pfx = native_slot_plan(mf, ff, ind, false, true)
+    assert pfx.callee_gp == 0x0001u16 && pfx.callee_fp == 0u16
+    assert spt_loc(pfx, 0) == .Gp(0) && spt_loc(pfx, 1) == .Stack && spt_loc(pfx, 2) == .Stack
+    let pfa = native_slot_plan(mf, ff, ind, false, false)
+    assert pfa.callee_gp == 0x0001u16 && pfa.callee_fp == 0x0003u16
+    // Tie between slot 1 (F64) and slot 2 (F32) breaks by smaller slot index.
+    assert spt_loc(pfa, 0) == .Gp(0) && spt_loc(pfa, 1) == .Fp(0) && spt_loc(pfa, 2) == .Fp(1)
+}
+
+test "slot planner skips single-use, write-only, and empty functions" {
+    let m = xt_base()
+    // Empty slots.
+    let fe = xt_fn(0, .None, [], 1, [], [1], [xt_res([xt_const(0, .U64, 1)], 0)])
+    let pe = native_slot_plan(m, fe, [], false, true)
+    assert pe.slots.len() == 0 && pe.callee_gp == 0u16 && pe.callee_fp == 0u16
+
+    // Single-use: 1 store + 1 load -> score 2 < 3 -> stays Stack.
+    let f1 = xt_fn(0, .None, [], 1, [xt_slot(0, "x", 1, .Local)], [1, 1], [
+        xt_res([xt_const(0, .U64, 9), xt_store(0, 0), xt_load(1, 0)], 1),
+    ])
+    let p1 = native_slot_plan(m, f1, [false], false, true)
+    assert p1.slots.len() == 0 && p1.callee_gp == 0u16 && spt_loc(p1, 0) == .Stack
+
+    // Write-only: 4 stores, 0 loads -> stays Stack.
+    let fw = xt_fn(0, .None, [], 1, [xt_slot(0, "x", 1, .Local)], [1], [
+        xt_res([xt_const(0, .U64, 9), xt_store(0, 0), xt_store(0, 0), xt_store(0, 0), xt_store(0, 0)], 0),
+    ])
+    let pw = native_slot_plan(m, fw, [false], false, true)
+    assert pw.slots.len() == 0 && pw.callee_gp == 0u16
+
+    // Exact floor: 2 stores + 1 load -> score 3, loads 1 -> promoted.
+    let f3 = xt_fn(0, .None, [], 1, [xt_slot(0, "x", 1, .Temp)], [1, 1], [
+        xt_res([xt_const(0, .U64, 9), xt_store(0, 0), xt_store(0, 0), xt_load(1, 0)], 1),
+    ])
+    let p3 = native_slot_plan(m, f3, [false], false, true)
+    assert p3.callee_gp == 0x0001u16 && spt_loc(p3, 0) == .Gp(0)
+}
+
+test "slot planner disqualifies every unsafe slot shape and op" {
+    let m = xt_base()
+    // Baseline hot slot is promoted.
+    let base = spt_hot_single_slot(1, .Local, move xt_const(0, .U64, 1))
+    assert native_slot_plan(m, base, [false], false, true).callee_gp == 0x0001u16
+
+    // Parameter kinds: ParamInout, ParamBorrow, ParamSink rejected.
+    let p_in = spt_hot_single_slot(1, .ParamInout, move xt_const(0, .U64, 1))
+    assert native_slot_plan(m, p_in, [false], false, true).callee_gp == 0u16
+    let p_br = spt_hot_single_slot(1, .ParamBorrow, move xt_const(0, .U64, 1))
+    assert native_slot_plan(m, p_br, [false], false, true).callee_gp == 0u16
+    let p_sk = spt_hot_single_slot(1, .ParamSink, move xt_const(0, .U64, 1))
+    assert native_slot_plan(m, p_sk, [false], false, true).callee_gp == 0u16
+
+    // Indirect, guarded, has_scalar_glue, Lexical ownership.
+    assert native_slot_plan(m, base, [true], false, true).callee_gp == 0u16
+    assert native_slot_plan(m, base, [false], true, true).callee_gp == 0u16
+    let fg = spt_hot_single_slot(1, .Local, move xt_const(0, .U64, 1))
+    fg.slots[0].guarded = true
+    assert native_slot_plan(m, fg, [false], false, true).callee_gp == 0u16
+    let fl = spt_hot_single_slot(1, .Local, move xt_const(0, .U64, 1))
+    fl.slots[0].ownership = .Lexical
+    assert native_slot_plan(m, fl, [false], false, true).callee_gp == 0u16
+
+    // Counted ownership flags: needs_zero and borrowed.
+    let fcz = spt_hot_single_slot(1, .Local, move xt_const(0, .U64, 1))
+    let oz = spt_counted_plain(fcz)
+    oz.slots[0].needs_zero = true
+    fcz.counted = .Some(oz)
+    assert native_slot_plan(m, fcz, [false], false, true).callee_gp == 0u16
+
+    let fcb = spt_hot_single_slot(1, .Local, move xt_const(0, .U64, 1))
+    let ob = spt_counted_plain(fcb)
+    ob.slots[0].borrowed = true
+    fcb.counted = .Some(ob)
+    assert native_slot_plan(m, fcb, [false], false, true).callee_gp == 0u16
+
+    // ParamValue with Inout convention or mismatched param ty.
+    let fpi = spt_hot_single_slot(1, .ParamValue, move xt_const(0, .U64, 1))
+    fpi.params[0].convention = .Inout
+    assert native_slot_plan(m, fpi, [false], false, true).callee_gp == 0u16
+
+    // Orphan ParamValue (not referenced by f.params) is rejected by planner and check_slot_plan.
+    let f_orphan = spt_hot_single_slot(1, .ParamValue, move xt_const(0, .U64, 1))
+    f_orphan.params.clear()
+    assert native_slot_plan(m, f_orphan, [false], false, true).callee_gp == 0u16
+    let cx_o = NativeCode { on: .X86_64Linux, memo: abi_memo(m) }
+    let sig_o = cx_o.fn_sig(m, f_orphan)?
+    let fr_o = cx_o.frame_with_callee(m, f_orphan, sig_o, .None, 0x0001u16, 0u16)?
+    let bad_o = NativeSlotPlan { slots: [.Gp(0)], callee_gp: 0x0001u16, callee_fp: 0u16 }
+    assert check_slot_plan(m, f_orphan, [false], false, fr_o, bad_o, true) == .Some(.IneligibleSlot)
+
+    // Sibling hot Local next to an orphan ParamValue still promotes cleanly.
+    let f_sib = xt_fn(0, .None, [], 1, [
+        xt_slot(0, "ghost", 1, .ParamValue),
+        xt_slot(1, "live", 1, .Local),
+    ], [1, 1, 1], [xt_res([
+        xt_const(0, .U64, 3),
+        xt_store(0, 0), xt_load(1, 0), xt_load(1, 0),
+        xt_store(1, 0), xt_load(2, 1), xt_load(2, 1),
+    ], 2)])
+    let p_sib = native_slot_plan(m, f_sib, [false, false], false, true)
+    assert p_sib.callee_gp == 0x0001u16 && spt_loc(p_sib, 0) == .Stack && spt_loc(p_sib, 1) == .Gp(0)
+
+    // F16 rejected even on ARM64.
+    let m16 = xt_base()
+    let f16_ty = m16.types.len().to_u32(); m16.types.push(.Scalar { scalar: .F16 })
+    let f16 = spt_hot_single_slot(f16_ty, .Local, move xt_const(0, .F16, 0))
+    assert native_slot_plan(m16, f16, [false], false, false).callee_fp == 0u16
+    assert native_slot_plan(m16, f16, [false], false, false).callee_gp == 0u16
+
+    // Projected LoadPlace and StorePlace.
+    let proj_place = BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 1 }] }
+    let (mpl, fpl) = spt_with_extra(move xt_inst(.LoadPlace { dst: 4, place: proj_place }), [1])
+    assert native_slot_plan(mpl, fpl, [false], false, true).callee_gp == 0u16
+    let proj_place2 = BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 1 }] }
+    let (mps, fps) = spt_with_extra(move xt_inst(.StorePlace { place: proj_place2, src: 0 }), [])
+    assert native_slot_plan(mps, fps, [false], false, true).callee_gp == 0u16
+
+    // AtomicAddr, MakeStackFn capture, Call ByPlace, SwapPlaces, TakeSlot, DropSlot, LendPlace.
+    let root0 = BirPlace { root: 0, projections: [] }
+    let (ma, fa) = spt_with_extra(move xt_inst(.AtomicAddr { dst: 4, place: root0 }), [1])
+    assert native_slot_plan(ma, fa, [false], false, true).callee_gp == 0u16
+    let (mc, fc) = spt_with_extra(move xt_inst(.MakeStackFn { dst: 4, code: 1, captures: [.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: .Read }] }), [1])
+    assert native_slot_plan(mc, fc, [false], false, true).callee_gp == 0u16
+    let (mcall, fcall) = spt_with_extra(move xt_inst(.Call { dst: 4, callee: 1, args: [.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: .Inout }] }), [1])
+    assert native_slot_plan(mcall, fcall, [false], false, true).callee_gp == 0u16
+    let (mts, fts) = spt_with_extra(move xt_inst(.TakeSlot { dst: 4, slot: 0 }), [1])
+    assert native_slot_plan(mts, fts, [false], false, true).callee_gp == 0u16
+    let (mds, fds) = spt_with_extra(move xt_inst(.DropSlot { slot: 0 }), [])
+    assert native_slot_plan(mds, fds, [false], false, true).callee_gp == 0u16
+    let (mlp, flp) = spt_with_extra(move xt_inst(.LendPlace { dst: 4, place: BirPlace { root: 0, projections: [] } }), [1])
+    assert native_slot_plan(mlp, flp, [false], false, true).callee_gp == 0u16
+    let (msp, fsp) = spt_with_extra(move xt_inst(.SwapPlaces { a: BirPlace { root: 0, projections: [] }, b: BirPlace { root: 0, projections: [] } }), [])
+    assert native_slot_plan(msp, fsp, [false], false, true).callee_gp == 0u16
+
+    // Matching whole-slot Copy on LoadPlace stays eligible; Read still disqualifies.
+    let fo = spt_hot_single_slot(1, .Local, move xt_const(0, .U64, 1))
+    fo.blocks[0].insts[2].ownership = .Some(.Copy { dst: 1, access: .Root { at: BirPlace { root: 0, projections: [] } } })
+    assert native_slot_plan(m, fo, [false], false, true).callee_gp == 0x0001u16
+    fo.blocks[0].insts[2].ownership = .Some(.Read { dst: 1, access: .Root { at: BirPlace { root: 0, projections: [] } }, loan: 0 })
+    assert native_slot_plan(m, fo, [false], false, true).callee_gp == 0u16
+
+    // UnwindBegin disqualifies the whole function.
+    let fu = spt_sum_fn(0)
+    let ur = fu.reg_types.len().to_u32()
+    fu.reg_types.push(1)
+    fu.blocks[0].insts.push(xt_inst(.UnwindBegin { dst: ur }))
+    assert native_slot_plan(m, fu, Vec.filled(3, false), false, true).callee_gp == 0u16
+
+    // Type mismatch between dst/src and slot.ty.
+    let mm = xt_base()
+    let u32_ty = mm.types.len().to_u32(); mm.types.push(.Scalar { scalar: .U32 })
+    let fm = xt_fn(0, .None, [], 1, [xt_slot(0, "x", 1, .Local)], [1, u32_ty, 1], [
+        xt_res([xt_const(0, .U64, 1), xt_store(0, 0), xt_load(1, 0), xt_load(2, 0)], 2),
+    ])
+    assert native_slot_plan(mm, fm, [false], false, true).callee_gp == 0u16
+}
+
+test "slot planner ranks by loop weight, ties by slot index, and caps at mask width" {
+    let m = xt_base()
+    // 7 GP slots on x64 (cap = 5).
+    // Slot 0: 4 cold accesses (score 4)
+    // Slot 1: 1 loop load + 1 cold store (score 9)
+    // Slot 2: 2 loop loads + 1 cold store (score 17)
+    // Slot 3: 1 loop load + 1 cold store (score 9)  -- ties slot 1, loses by index
+    // Slot 4: 2 loop loads + 1 cold store (score 17) -- ties slot 2, loses by index
+    // Slot 5: 3 loop loads + 1 cold store (score 25) -- winner
+    // Slot 6: 1 loop load + 1 cold store (score 9)   -- ties slots 1 & 3, drops out
+    // Expected top 5: 5 -> Gp(0), 2 -> Gp(1), 4 -> Gp(2), 1 -> Gp(3), 3 -> Gp(4); 0 & 6 -> Stack.
+    let slots: Vec<BirSlot> = [xt_slot(i.to_u32(), "s$i", 1, .Local) for i in 0..7]
+    let b0_insts: Vec<BirInst> = [xt_const(0, .U64, 0)]
+    let regs: Vec<u32> = [1]
+    for i in 0..7 { b0_insts.push(xt_store(i.to_u32(), 0)) }
+    // Slot 0: 3 extra cold loads (total score 4).
+    for _ in 0..3 {
+        let r = regs.len().to_u32(); regs.push(1)
+        b0_insts.push(xt_load(r, 0))
+    }
+    let b0 = xt_block(0, b0_insts, spt_jump(1))
+    let b1_insts: Vec<BirInst> = []
+    let counts: [u64; 7] = [0, 1, 2, 1, 2, 3, 1]
+    for i in 0..7 {
+        for _ in 0..counts[i] {
+            let r = regs.len().to_u32(); regs.push(1)
+            b1_insts.push(xt_load(r, i.to_u32()))
+        }
+    }
+    let cond = regs.len().to_u32(); regs.push(2)
+    b1_insts.push(spt_bool(cond, false))
+    let b1 = xt_block(1, b1_insts, spt_br(cond, 1, 2))
+    let b2 = xt_block(2, [], spt_ret(0))
+    let f = xt_fn(0, .None, [], 1, slots, regs, [b0, b1, b2])
+    let ind = Vec.filled(7, false)
+
+    let px = native_slot_plan(m, f, ind, false, true)
+    assert px.callee_gp == CALLEE_GP_X64_MASK && px.callee_fp == 0u16
+    assert spt_loc(px, 5) == .Gp(0)
+    assert spt_loc(px, 2) == .Gp(1)
+    assert spt_loc(px, 4) == .Gp(2)
+    assert spt_loc(px, 1) == .Gp(3)
+    assert spt_loc(px, 3) == .Gp(4)
+    assert spt_loc(px, 6) == .Stack
+    assert spt_loc(px, 0) == .Stack
+
+    // On ARM64 (cap = 10), all 7 fit in deterministic order.
+    let pa = native_slot_plan(m, f, ind, false, false)
+    assert pa.callee_gp == 0x007fu16
+    assert spt_loc(pa, 6) == .Gp(5) && spt_loc(pa, 0) == .Gp(6)
+}
+
+test "check_slot_plan accepts valid plans and rejects every refusal" {
+    let m = xt_base()
+    let f64_ty = m.types.len().to_u32(); m.types.push(.Scalar { scalar: .F64 })
+    let f = spt_sum_fn(0)
+    let ind = Vec.filled(3, false)
+
+    let cx = NativeCode { on: .X86_64Linux, memo: abi_memo(m) }
+    let sigx = cx.fn_sig(m, f)?
+    let plan = native_slot_plan(m, f, ind, false, true)
+    let frame = cx.frame_with_callee(m, f, sigx, .None, plan.callee_gp, plan.callee_fp)?
+    assert check_slot_plan(m, f, ind, false, frame, plan, true) is .None
+
+    // Empty plan with zero masks accepted.
+    let f0 = cx.frame(m, f, sigx, .None)?
+    assert check_slot_plan(m, f, ind, false, f0, NativeSlotPlan {}, true) is .None
+
+    // LenMismatch: empty slots with non-zero mask; wrong non-zero len.
+    let bad_len1 = NativeSlotPlan { slots: [], callee_gp: 1u16, callee_fp: 0u16 }
+    assert check_slot_plan(m, f, ind, false, frame, bad_len1, true) == .Some(.LenMismatch)
+    let bad_len2 = NativeSlotPlan { slots: [.Stack], callee_gp: 0u16, callee_fp: 0u16 }
+    assert check_slot_plan(m, f, ind, false, f0, bad_len2, true) == .Some(.LenMismatch)
+
+    // ForbiddenMask: x64 GP bit 5, x64 FP bit 0, bit >= 16.
+    let bad_fm1 = NativeSlotPlan { slots: [.Gp(5), .Stack, .Stack], callee_gp: 0x0020u16, callee_fp: 0u16 }
+    assert check_slot_plan(m, f, ind, false, f0, bad_fm1, true) == .Some(.ForbiddenMask)
+    let bad_fm2 = NativeSlotPlan { slots: [.Fp(0), .Stack, .Stack], callee_gp: 0u16, callee_fp: 0x0001u16 }
+    assert check_slot_plan(m, f, ind, false, f0, bad_fm2, true) == .Some(.ForbiddenMask)
+    let bad_fm3 = NativeSlotPlan { slots: [.Gp(16), .Stack, .Stack], callee_gp: 0u16, callee_fp: 0u16 }
+    assert check_slot_plan(m, f, ind, false, f0, bad_fm3, true) == .Some(.ForbiddenMask)
+
+    // DuplicateLane.
+    let bad_dup = NativeSlotPlan { slots: [.Gp(0), .Gp(0), .Stack], callee_gp: 0x0001u16, callee_fp: 0u16 }
+    let fr1 = cx.frame_with_callee(m, f, sigx, .None, 0x0001u16, 0u16)?
+    assert check_slot_plan(m, f, ind, false, fr1, bad_dup, true) == .Some(.DuplicateLane)
+
+    // MaskMismatch: plan vs frame, and plan vs union of assigned lanes.
+    let bad_mm1 = NativeSlotPlan { slots: [.Gp(0), .Stack, .Stack], callee_gp: 0x0001u16, callee_fp: 0u16 }
+    assert check_slot_plan(m, f, ind, false, f0, bad_mm1, true) == .Some(.MaskMismatch)
+    let bad_mm2 = NativeSlotPlan { slots: [.Gp(0), .Stack, .Stack], callee_gp: 0x0003u16, callee_fp: 0u16 }
+    let fr3 = cx.frame_with_callee(m, f, sigx, .None, 0x0003u16, 0u16)?
+    assert check_slot_plan(m, f, ind, false, fr3, bad_mm2, true) == .Some(.MaskMismatch)
+
+    // UnwindPresent.
+    let fu = spt_sum_fn(0)
+    let ur = fu.reg_types.len().to_u32()
+    fu.reg_types.push(1)
+    fu.blocks[0].insts.push(xt_inst(.UnwindBegin { dst: ur }))
+    assert check_slot_plan(m, fu, ind, false, frame, plan, true) == .Some(.UnwindPresent)
+
+    // IneligibleSlot: guarded, has_scalar_glue.
+    assert check_slot_plan(m, f, ind, true, frame, plan, true) == .Some(.IneligibleSlot)
+    let fg = spt_sum_fn(0)
+    fg.slots[1].guarded = true
+    assert check_slot_plan(m, fg, ind, false, frame, plan, true) == .Some(.IneligibleSlot)
+
+    // InvalidBank: U64 assigned Fp(0) on ARM64; F64 assigned Gp(0) on x64.
+    let ca = NativeCode { on: .Aarch64Linux, memo: abi_memo(m) }
+    let siga = ca.fn_sig(m, f)?
+    let fra = ca.frame_with_callee(m, f, siga, .None, 0u16, 0x0001u16)?
+    let bad_ba = NativeSlotPlan { slots: [.Fp(0), .Stack, .Stack], callee_gp: 0u16, callee_fp: 0x0001u16 }
+    assert check_slot_plan(m, f, ind, false, fra, bad_ba, false) == .Some(.InvalidBank)
+
+    let ff = spt_hot_single_slot(f64_ty, .Local, move xt_const(0, .F64, 0))
+    let sigf = cx.fn_sig(m, ff)?
+    let frf = cx.frame_with_callee(m, ff, sigf, .None, 0x0001u16, 0u16)?
+    let bad_bx = NativeSlotPlan { slots: [.Gp(0)], callee_gp: 0x0001u16, callee_fp: 0u16 }
+    assert check_slot_plan(m, ff, [false], false, frf, bad_bx, true) == .Some(.InvalidBank)
+}
+
+test "callee_load_mem and callee_store_mem encode x64 narrow REX and ARM64 offsets" {
+    let m = xt_base()
+    // x64: Rbx (0, code 3) and R12 (1, code 12) at disp -8 (0xf8) for sizes 1, 2, 4, 8.
+    let cx = NativeCode { on: .X86_64Linux, memo: abi_memo(m) }
+    cx.callee_store_mem(.Gp(0), -8i32, 1) // 88 5d f8 (mov [rbp-8], bl)
+    cx.callee_load_mem(.Gp(0), -8i32, 1)  // 0f b6 5d f8 (movzx ebx, byte [rbp-8])
+    cx.callee_store_mem(.Gp(1), -8i32, 1) // 44 88 65 f8 (mov [rbp-8], r12b)
+    cx.callee_load_mem(.Gp(1), -8i32, 1)  // 44 0f b6 65 f8 (movzx r12d, byte [rbp-8])
+    cx.callee_store_mem(.Gp(2), -8i32, 2) // 66 44 89 6d f8 (mov [rbp-8], r13w)
+    cx.callee_load_mem(.Gp(2), -8i32, 2)  // 44 0f b7 6d f8 (movzx r13d, word [rbp-8])
+    cx.callee_store_mem(.Gp(3), -8i32, 4) // 44 89 75 f8 (mov [rbp-8], r14d)
+    cx.callee_load_mem(.Gp(4), -8i32, 8)  // 4c 8b 7d f8 (mov r15, [rbp-8])
+    assert x64_finish(mut cx.x)
+    let xb = cx.x.bytes.into_vec()
+    let want: Vec<u8> = [
+        0x88, 0x5d, 0xf8,
+        0x0f, 0xb6, 0x5d, 0xf8,
+        0x44, 0x88, 0x65, 0xf8,
+        0x44, 0x0f, 0xb6, 0x65, 0xf8,
+        0x66, 0x44, 0x89, 0x6d, 0xf8,
+        0x44, 0x0f, 0xb7, 0x6d, 0xf8,
+        0x44, 0x89, 0x75, 0xf8,
+        0x4c, 0x8b, 0x7d, 0xf8,
+    ]
+    assert xb.len() == want.len()
+    for i in 0..want.len() { assert xb[i] == want[i] }
+
+    // ARM64: large negative offsets (-300, -4200) go through x16 for X19 and S9/D8.
+    let ca = NativeCode { on: .Aarch64Linux, memo: abi_memo(m) }
+    ca.callee_load_mem(.Gp(0), -300i32, 8)  // ldr x19, [x16, #0] = 0xF940_0213
+    ca.callee_store_mem(.Gp(0), -4200i32, 1) // strb w19, [x16, #0] = 0x3900_0213
+    ca.callee_load_mem(.Fp(1), -300i32, 4)  // ldr s9, [x16, #0] = 0xBD40_0209
+    ca.callee_store_mem(.Fp(0), -4200i32, 8) // str d8, [x16, #0] = 0xFD00_0208
+    assert a64_finish(mut ca.a)
+    let ab = ca.a.bytes.into_vec()
+    assert cst_has_u32(ab, 0xF940_0213u32)
+    assert cst_has_u32(ab, 0x3900_0213u32)
+    assert cst_has_u32(ab, 0xBD40_0209u32)
+    assert cst_has_u32(ab, 0xFD00_0208u32)
+}
+
+test "ARM64 loop with U64 + F64 + F32 emits STUR/LDUR for X19, D8, D9/S9" {
+    let m = xt_base()
+    let f64_ty = m.types.len().to_u32(); m.types.push(.Scalar { scalar: .F64 })
+    let f32_ty = m.types.len().to_u32(); m.types.push(.Scalar { scalar: .F32 })
+    let b0 = xt_block(0, [
+        xt_const(0, .U64, 0), xt_store(0, 0),
+        xt_const(1, .F64, 0x3ff0_0000_0000_0000u64), xt_store(1, 1),
+        xt_const(2, .F32, 0x3f80_0000u64), xt_store(2, 2),
+    ], spt_jump(1))
+    let b1 = xt_block(1, [
+        xt_load(3, 0),
+        xt_const(4, .U64, 8),
+        xt_bin(5, 1, .Lt, 3, 4),
+    ], spt_br(5, 2, 3))
+    let b2 = xt_block(2, [
+        xt_load(6, 1),
+        xt_bin(7, f64_ty, .FloatAdd, 6, 1),
+        xt_store(1, 7),
+        xt_load(8, 2),
+        xt_bin(9, f32_ty, .FloatAdd, 8, 2),
+        xt_store(2, 9),
+        xt_load(10, 0),
+        xt_const(11, .U64, 1),
+        xt_bin(12, 1, .IntAddWrap, 10, 11),
+        xt_store(0, 12),
+    ], spt_jump(1))
+    let b3 = xt_block(3, [
+        xt_load(13, 1),
+        xt_load(14, 2),
+        xt_load(15, 0),
+    ], spt_ret(15))
+    let regs: Vec<u32> = [1, f64_ty, f32_ty, 1, 1, 2, f64_ty, f64_ty, f32_ty, f32_ty, 1, 1, 1, f64_ty, f32_ty, 1]
+    let slots: Vec<BirSlot> = [
+        xt_slot(0, "i", 1, .Local),
+        xt_slot(1, "d", f64_ty, .Local),
+        xt_slot(2, "s", f32_ty, .Local),
+    ]
+    let f = xt_fn(0, .None, [], 1, slots, regs, [b0, b1, b2, b3])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let syms: Vec<AsmSymbol> = [AsmSymbol { def: 0, symbol: "arm_fp_loop" }]
+    let mask = 0xFFE0_03FFu32
+    for on in [LlvmTarget.Aarch64Linux, .Aarch64MacOs] {
+        let img = native_image(m, [0], syms, on, .None)?
+        assert img.text.len() > 0
+        // X19 STUR/LDUR (rt=19=0x13, rn=29<<5=0x3A0)
+        assert nft_a64_has_masked(img.text, mask, 0xF800_03B3u32)
+        assert nft_a64_has_masked(img.text, mask, 0xF840_03B3u32)
+        // D8 STUR/LDUR (rt=8=0x08)
+        assert nft_a64_has_masked(img.text, mask, 0xFC00_03A8u32)
+        assert nft_a64_has_masked(img.text, mask, 0xFC40_03A8u32)
+        // D9 save/restore STUR/LDUR (rt=9=0x09); S9 load home writes STUR remain,
+        // while S9 LDUR is eliminated by direct fmov forwarding from cached FP lanes.
+        assert nft_a64_has_masked(img.text, mask, 0xFC00_03A9u32)
+        assert nft_a64_has_masked(img.text, mask, 0xFC40_03A9u32)
+        assert nft_a64_has_masked(img.text, mask, 0xBC00_03A9u32)
+        assert !nft_a64_has_masked(img.text, mask, 0xBC40_03A9u32)
+        // Direct FMOV Dd, Dn forwarding for D8 and D9.
+        assert nft_a64_has_masked(img.text, 0xFFFF_FFE0u32, 0x1E60_4100u32)
+        assert nft_a64_has_masked(img.text, 0xFFFF_FC1Fu32, 0x1E60_4008u32)
+        assert nft_a64_has_masked(img.text, 0xFFFF_FFE0u32, 0x1E60_4120u32)
+        assert nft_a64_has_masked(img.text, 0xFFFF_FC1Fu32, 0x1E60_4009u32)
+    }
+}
+
+test "slot_block_weights computes exact weights for nested, switch, and duplicate back-edges" {
+    // Empty function -> empty weights.
+    let f_empty = xt_fn(0, .None, [], 1, [], [1], [])
+    assert slot_block_weights(f_empty).len() == 0
+
+    // b0 -> b1 (forward)
+    // b1 -> b0 (back: covers 0..=1)
+    // b2: switch cases [0 -> b1, 1 -> b0], default b2 (back: 1..=2, 0..=2, 2..=2)
+    // b3: branch b3 (self: 3..=3), b4 (forward/exit)
+    // b4: branch b0 (outer: 0..=4), b1 (mid: 1..=4)
+    // Expected active counts:
+    //   k=0: (1->0) + (2->0) + (4->0) = 3 -> 22
+    //   k=1: (1->0) + (2->1) + (2->0) + (4->0) + (4->1) = 5 -> 36
+    //   k=2: (2->1) + (2->0) + (2->2) + (4->0) + (4->1) = 5 -> 36
+    //   k=3: (3->3) + (4->0) + (4->1) = 3 -> 22
+    //   k=4: (4->0) + (4->1) = 2 -> 15
+    let b0 = xt_block(0, [xt_const(0, .U64, 0), spt_bool(1, false)], spt_jump(1))
+    let b1 = xt_block(1, [], spt_jump(0))
+    let sw = BirTerminator.Switch {
+        discr: 0,
+        discr_ty: .U64,
+        cases: [BirSwitchCase { case: 0, block: 1 }, BirSwitchCase { case: 1, block: 0 }],
+        default_bb: 2,
+    }
+    let b2 = xt_block(2, [], move sw)
+    let b3 = xt_block(3, [], spt_br(1, 3, 4))
+    let b4 = xt_block(4, [], spt_br(1, 0, 1))
+    let f = xt_fn(0, .None, [], 1, [], [1, 2], [b0, b1, b2, b3, b4])
+    let w = slot_block_weights(f)
+    assert w.len() == 5
+    assert w[0] == 22u64 && w[1] == 36u64 && w[2] == 36u64 && w[3] == 22u64 && w[4] == 15u64
+}
+
+test "native_scan_with_promoted forwards GP, slot-to-slot, and ARM64 FP lanes" {
+    let m = xt_base()
+    let f64_ty = m.types.len().to_u32(); m.types.push(.Scalar { scalar: .F64 })
+    let f32_ty = m.types.len().to_u32(); m.types.push(.Scalar { scalar: .F32 })
+
+    // LoadPlace(s0) -> Binary -> StorePlace(s0)
+    let f_gp = xt_fn(0, .None, [], 1, [xt_slot(0, "x", 1, .Local)], [1, 1, 1], [xt_res([
+        xt_load(0, 0),
+        xt_const(1, .U64, 1),
+        xt_bin(2, 1, .IntAddWrap, 0, 1),
+        xt_store(0, 2),
+    ], 2)])
+    let s_gp = native_scan_with_promoted(m, f_gp, 0, [.Gp(0)])
+    assert check_alloc_with_promoted(m, f_gp, 0, s_gp, [.Gp(0)]) is .None
+    assert s_gp.rows[0].dst is .Gp
+    assert s_gp.phys[s_gp.rows[2].left.interval] is .Gp
+    assert s_gp.rows[2].dst is .Gp
+    assert s_gp.phys[s_gp.rows[3].left.interval] is .Gp
+    if s_gp.rows[0].dst is .Gp(g0) && s_gp.phys[s_gp.rows[2].left.interval] is .Gp(g1) { assert g0 == g1 } else { assert false }
+    if s_gp.rows[2].dst is .Gp(g2) && s_gp.phys[s_gp.rows[3].left.interval] is .Gp(g3) { assert g2 == g3 } else { assert false }
+
+    // Unpromoted stays .Home (both [] and [.Stack]).
+    let s_un1 = native_scan_with_promoted(m, f_gp, 0, [.Stack])
+    assert check_alloc_with_promoted(m, f_gp, 0, s_un1, [.Stack]) is .None
+    assert s_un1.rows[0].dst is .Home
+    assert s_un1.phys[s_un1.rows[3].left.interval] is .Home
+    let s_un0 = native_scan_with_promoted(m, f_gp, 0, [])
+    assert s_un0.rows[0].dst is .Home
+    assert s_un0.phys[s_un0.rows[3].left.interval] is .Home
+
+    // LoadPlace(s0) -> StorePlace(s1) direct forwarding.
+    let f_cp = xt_fn(0, .None, [], 1, [xt_slot(0, "a", 1, .Local), xt_slot(1, "b", 1, .Local)], [1], [xt_res([
+        xt_load(0, 0),
+        xt_store(1, 0),
+    ], 0)])
+    let s_cp = native_scan_with_promoted(m, f_cp, 0, [.Gp(0), .Gp(1)])
+    assert check_alloc_with_promoted(m, f_cp, 0, s_cp, [.Gp(0), .Gp(1)]) is .None
+    if s_cp.rows[0].dst is .Gp(ga) && s_cp.phys[s_cp.rows[1].left.interval] is .Gp(gb) { assert ga == gb } else { assert false }
+
+    // FP (F64 and F32) promoted LoadPlace -> FloatAdd -> StorePlace gets .Fp lanes.
+    let f_fp = xt_fn(0, .None, [], 1, [
+        xt_slot(0, "d", f64_ty, .Local),
+        xt_slot(1, "s", f32_ty, .Local),
+    ], [f64_ty, f64_ty, f64_ty, f32_ty, f32_ty, f32_ty, 1], [xt_res([
+        xt_load(0, 0),
+        xt_const(1, .F64, 0x3ff0_0000_0000_0000u64),
+        xt_bin(2, f64_ty, .FloatAdd, 0, 1),
+        xt_store(0, 2),
+        xt_load(3, 1),
+        xt_const(4, .F32, 0x3f80_0000u64),
+        xt_bin(5, f32_ty, .FloatAdd, 3, 4),
+        xt_store(1, 5),
+        xt_const(6, .U64, 0),
+    ], 6)])
+    let s_fp = native_scan_with_promoted(m, f_fp, 0, [.Fp(0), .Fp(1)])
+    assert check_alloc_with_promoted(m, f_fp, 0, s_fp, [.Fp(0), .Fp(1)]) is .None
+    if s_fp.rows[0].dst is .Fp(d0) && s_fp.phys[s_fp.rows[2].left.interval] is .Fp(d1) { assert d0 == d1 } else { assert false }
+    if s_fp.rows[2].dst is .Fp(d2) && s_fp.phys[s_fp.rows[3].left.interval] is .Fp(d3) { assert d2 == d3 } else { assert false }
+    if s_fp.rows[4].dst is .Fp(f0) && s_fp.phys[s_fp.rows[6].left.interval] is .Fp(f1) { assert f0 == f1 } else { assert false }
+    if s_fp.rows[6].dst is .Fp(f2) && s_fp.phys[s_fp.rows[7].left.interval] is .Fp(f3) { assert f2 == f3 } else { assert false }
+}
+
+/// Builds `narrow_loop(n: u64) -> u64` filling all 5 x64 callee-saved GPRs with
+/// U64, U8, I16, I32, and Bool slots (plus `n` left on stack since cap = 5).
+priv fn spt_narrow_loop_fn(def: u32, u8_ty: u32, i16_ty: u32, i32_ty: u32, i64_ty: u32) -> BirFunction {
+    // slots: 0 = b8 (U8), 1 = s16 (I16), 2 = s32 (I32), 3 = flag (Bool), 4 = i (U64), 5 = n (ParamValue U64)
+    let b0 = xt_block(0, [
+        xt_const(0, .U8, 0), xt_store(0, 0),
+        xt_const(1, .I16, 0xfffbu64), xt_store(1, 1),       // -5i16
+        xt_const(2, .I32, 0xffff_ff9cu64), xt_store(2, 2),  // -100i32
+        spt_bool(3, true), xt_store(3, 3),
+        xt_const(4, .U64, 0), xt_store(4, 4),
+    ], spt_jump(1))
+    let b1 = xt_block(1, [
+        xt_load(5, 4),
+        xt_load(6, 5),
+        xt_bin(7, 1, .Lt, 5, 6),
+    ], spt_br(7, 2, 5))
+    let b2 = xt_block(2, [
+        xt_load(8, 0),
+        xt_const(9, .U8, 7),
+        xt_bin(10, u8_ty, .IntAddWrap, 8, 9),
+        xt_store(0, 10),
+        xt_load(11, 1),
+        xt_const(12, .I16, 3),
+        xt_bin(13, i16_ty, .IntSubWrap, 11, 12),
+        xt_store(1, 13),
+        xt_load(14, 3),
+    ], spt_br(14, 3, 4))
+    // b3: flag true -> s32 += 17, flag = false
+    let b3 = xt_block(3, [
+        xt_load(15, 2),
+        xt_const(16, .I32, 17),
+        xt_bin(17, i32_ty, .IntAddWrap, 15, 16),
+        xt_store(2, 17),
+        spt_bool(18, false),
+        xt_store(3, 18),
+        xt_load(19, 4),
+        xt_const(20, .U64, 1),
+        xt_bin(21, 1, .IntAddWrap, 19, 20),
+        xt_store(4, 21),
+    ], spt_jump(1))
+    // b4: flag false -> s32 += -11, flag = true
+    let b4 = xt_block(4, [
+        xt_load(22, 2),
+        xt_const(23, .I32, 0xffff_fff5u64), // -11i32
+        xt_bin(24, i32_ty, .IntAddWrap, 22, 23),
+        xt_store(2, 24),
+        spt_bool(25, true),
+        xt_store(3, 25),
+        xt_load(26, 4),
+        xt_const(27, .U64, 1),
+        xt_bin(28, 1, .IntAddWrap, 26, 27),
+        xt_store(4, 28),
+    ], spt_jump(1))
+    // b5: pack (u64)b8 ^ ((u64)(i64)s16 << 8) ^ ((u64)(i64)s32 << 24) ^ (flag ? 1 : 0)
+    let b5 = xt_block(5, [
+        xt_load(29, 0),
+        spt_cast(30, u8_ty, 1, .IntExtendUnsigned, 29),
+        xt_load(31, 1),
+        spt_cast(32, i16_ty, i64_ty, .IntExtendSigned, 31),
+        spt_cast(33, i64_ty, 1, .Bitcast, 32),
+        xt_const(34, .U64, 8),
+        xt_bin(35, 1, .ShlWrap, 33, 34),
+        xt_bin(36, 1, .BitXor, 30, 35),
+        xt_load(37, 2),
+        spt_cast(38, i32_ty, i64_ty, .IntExtendSigned, 37),
+        spt_cast(39, i64_ty, 1, .Bitcast, 38),
+        xt_const(40, .U64, 24),
+        xt_bin(41, 1, .ShlWrap, 39, 40),
+        xt_bin(42, 1, .BitXor, 36, 41),
+        xt_load(43, 3),
+    ], spt_br(43, 6, 7))
+    let b6 = xt_block(6, [
+        xt_const(44, .U64, 1),
+        xt_bin(45, 1, .BitXor, 42, 44),
+    ], spt_ret(45))
+    let b7 = xt_block(7, [], spt_ret(42))
+    let regs: Vec<u32> = [
+        u8_ty, i16_ty, i32_ty, 2, 1,                 // 0..4
+        1, 1, 2,                                     // 5..7
+        u8_ty, u8_ty, u8_ty, i16_ty, i16_ty, i16_ty, 2, // 8..14
+        i32_ty, i32_ty, i32_ty, 2, 1, 1, 1,          // 15..21
+        i32_ty, i32_ty, i32_ty, 2, 1, 1, 1,          // 22..28
+        u8_ty, 1, i16_ty, i64_ty, 1, 1, 1, 1,        // 29..36
+        i32_ty, i64_ty, 1, 1, 1, 1, 2,               // 37..43
+        1, 1,                                        // 44..45
+    ]
+    let slots: Vec<BirSlot> = [
+        xt_slot(0, "b8", u8_ty, .Local),
+        xt_slot(1, "s16", i16_ty, .Local),
+        xt_slot(2, "s32", i32_ty, .Local),
+        xt_slot(3, "flag", 2, .Local),
+        xt_slot(4, "i", 1, .Local),
+        xt_slot(5, "n", 1, .ParamValue),
+    ]
+    let params: Vec<BirParam> = [BirParam { name: "n", slot: 5, ty: 1, convention: .Read }]
+    xt_fn(def, .None, params, 1, slots, regs, [b0, b1, b2, b3, b4, b5, b6, b7])
+}
+
+/// Builds `atomic_sibling(n: u64) -> u64` where slot 3 (`shared`) is mutated via
+/// `AtomicAddr` + `callee_inc(ptr)` while sibling slots 0, 1, 2 are promoted.
+priv fn spt_atomic_sibling_fn(def: u32, callee_inc: u32) -> BirFunction {
+    let b0 = xt_block(0, [
+        xt_const(0, .U64, 0), xt_store(1, 0),
+        xt_const(1, .U64, 0), xt_store(2, 1),
+        xt_const(2, .U64, 5), xt_store(3, 2),
+    ], spt_jump(1))
+    let b1 = xt_block(1, [
+        xt_load(3, 1),
+        xt_load(4, 0),
+        xt_bin(5, 1, .Lt, 3, 4),
+    ], spt_br(5, 2, 3))
+    let b2 = xt_block(2, [
+        xt_inst(.AtomicAddr { dst: 6, place: BirPlace { root: 3, projections: [] } }),
+        xt_call(7, callee_inc, 6),
+        xt_load(8, 3),
+        xt_load(9, 1),
+        xt_bin(10, 1, .IntAddWrap, 8, 9),
+        xt_load(11, 2),
+        xt_bin(12, 1, .IntAddWrap, 11, 10),
+        xt_store(2, 12),
+        xt_const(13, .U64, 1),
+        xt_bin(14, 1, .IntAddWrap, 9, 13),
+        xt_store(1, 14),
+    ], spt_jump(1))
+    let b3 = xt_block(3, [
+        xt_load(15, 2),
+        xt_load(16, 3),
+        xt_bin(17, 1, .IntAddWrap, 15, 16),
+    ], spt_ret(17))
+    let regs: Vec<u32> = [1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+    let slots: Vec<BirSlot> = [
+        xt_slot(0, "n", 1, .ParamValue),
+        xt_slot(1, "i", 1, .Local),
+        xt_slot(2, "acc", 1, .Local),
+        xt_slot(3, "shared", 1, .Local),
+    ]
+    let params: Vec<BirParam> = [BirParam { name: "n", slot: 0, ty: 1, convention: .Read }]
+    xt_fn(def, .None, params, 1, slots, regs, [b0, b1, b2, b3])
+}
+
+/// Builds `u8_wrap_and_signed(start: u8) -> u64` filling all 5 x64 callee-saved
+/// GPRs: exercises `250u8 + 10u8 = 4u8` wrapping + direct equality + `s2 = s1`
+/// copy, plus negative `I8`, `I16`, and `I32` values via forwarded lanes.
+priv fn spt_u8_wrap_signed_fn(def: u32, u8_ty: u32, i8_ty: u32, i16_ty: u32, i32_ty: u32, i64_ty: u32) -> BirFunction {
+    let b0 = xt_block(0, [
+        xt_load(0, 0),
+        xt_const(1, .U8, 10),
+        xt_bin(2, u8_ty, .IntAddWrap, 0, 1),
+        xt_store(0, 2),
+        xt_load(3, 0),
+        xt_store(1, 3),
+        xt_load(4, 1),
+        xt_load(5, 1),
+        xt_const(6, .U8, 4),
+        xt_bin(7, u8_ty, .Eq, 4, 6),
+        spt_cast(9, u8_ty, 1, .IntExtendUnsigned, 5),
+        xt_const(10, .I8, 120),
+        xt_store(2, 10),
+        xt_load(11, 2),
+        xt_const(12, .I8, 20),
+        xt_bin(13, i8_ty, .IntAddWrap, 11, 12),
+        xt_store(2, 13),
+        xt_load(14, 2),
+        spt_cast(15, i8_ty, i64_ty, .IntExtendSigned, 14),
+        xt_const(16, .I16, 0xffff_ffff_ffff_fed4u64),
+        xt_store(3, 16),
+        xt_load(17, 3),
+        xt_const(18, .I16, 5),
+        xt_bin(19, i16_ty, .IntSubWrap, 17, 18),
+        xt_store(3, 19),
+        xt_load(20, 3),
+        spt_cast(21, i16_ty, i64_ty, .IntExtendSigned, 20),
+        xt_const(22, .I32, 0xffff_ffff_fffe_ee90u64),
+        xt_store(4, 22),
+        xt_load(23, 4),
+        xt_const(24, .I32, 100),
+        xt_bin(25, i32_ty, .IntSubWrap, 23, 24),
+        xt_store(4, 25),
+        xt_load(26, 4),
+        spt_cast(27, i32_ty, i64_ty, .IntExtendSigned, 26),
+        xt_const(28, .I8, 0),
+        xt_bin(29, i8_ty, .Lt, 14, 28),
+    ], spt_br(7, 1, 2))
+    let b1 = xt_block(1, [xt_const(49, .U64, 1), xt_store(5, 49)], spt_jump(3))
+    let b2 = xt_block(2, [xt_const(50, .U64, 0), xt_store(5, 50)], spt_jump(3))
+    let b3 = xt_block(3, [], spt_br(29, 4, 5))
+    let b4 = xt_block(4, [xt_const(51, .U64, 1), xt_store(6, 51)], spt_jump(6))
+    let b5 = xt_block(5, [xt_const(52, .U64, 0), xt_store(6, 52)], spt_jump(6))
+    let b6 = xt_block(6, [
+        xt_load(8, 5),
+        xt_load(30, 6),
+        spt_cast(31, i64_ty, 1, .Bitcast, 15),
+        spt_cast(32, i64_ty, 1, .Bitcast, 21),
+        spt_cast(33, i64_ty, 1, .Bitcast, 27),
+        xt_const(34, .U64, 8),
+        xt_bin(35, 1, .ShlWrap, 8, 34),
+        xt_bin(36, 1, .BitXor, 9, 35),
+        xt_const(37, .U64, 9),
+        xt_bin(38, 1, .ShlWrap, 30, 37),
+        xt_bin(39, 1, .BitXor, 36, 38),
+        xt_const(40, .U64, 16),
+        xt_bin(41, 1, .ShlWrap, 31, 40),
+        xt_bin(42, 1, .BitXor, 39, 41),
+        xt_const(43, .U64, 24),
+        xt_bin(44, 1, .ShlWrap, 32, 43),
+        xt_bin(45, 1, .BitXor, 42, 44),
+        xt_const(46, .U64, 32),
+        xt_bin(47, 1, .ShlWrap, 33, 46),
+        xt_bin(48, 1, .BitXor, 45, 47),
+    ], spt_ret(48))
+    let regs: Vec<u32> = [
+        u8_ty, u8_ty, u8_ty, u8_ty, u8_ty, u8_ty, u8_ty, 2, 1, 1,
+        i8_ty, i8_ty, i8_ty, i8_ty, i8_ty, i64_ty,
+        i16_ty, i16_ty, i16_ty, i16_ty, i16_ty, i64_ty,
+        i32_ty, i32_ty, i32_ty, i32_ty, i32_ty, i64_ty,
+        i8_ty, 2, 1,
+        1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1,
+    ]
+    let slots: Vec<BirSlot> = [
+        xt_slot(0, "u8_a", u8_ty, .ParamValue),
+        xt_slot(1, "u8_b", u8_ty, .Local),
+        xt_slot(2, "i8_s", i8_ty, .Local),
+        xt_slot(3, "i16_s", i16_ty, .Local),
+        xt_slot(4, "i32_s", i32_ty, .Local),
+        BirSlot { id: 5, name: "b1", ty: 1, kind: .Local, guarded: true },
+        BirSlot { id: 6, name: "b2", ty: 1, kind: .Local, guarded: true },
+    ]
+    let params: Vec<BirParam> = [BirParam { name: "start", slot: 0, ty: u8_ty, convention: .Read }]
+    xt_fn(def, .None, params, 1, slots, regs, [b0, b1, b2, b3, b4, b5, b6])
+}
+
+/// Builds `copy_loop(n: u64) -> u64` filling all 5 x64 callee-saved GPRs with
+/// an `s2 = s1` slot-to-slot copy and `i = i + 1` / `sum += s2` loop.
+priv fn spt_copy_loop_fn(def: u32) -> BirFunction {
+    // slots: 0 = n (ParamValue), 1 = i, 2 = s1, 3 = s2, 4 = sum
+    let b0 = xt_block(0, [
+        xt_const(0, .U64, 0), xt_store(1, 0),
+        xt_const(1, .U64, 1), xt_store(2, 1),
+        xt_const(2, .U64, 0), xt_store(3, 2),
+        xt_const(3, .U64, 0), xt_store(4, 3),
+    ], spt_jump(1))
+    let b1 = xt_block(1, [
+        xt_load(4, 1),
+        xt_load(5, 0),
+        xt_bin(6, 1, .Lt, 4, 5),
+    ], spt_br(6, 2, 3))
+    let b2 = xt_block(2, [
+        xt_load(7, 2),
+        xt_store(3, 7),
+        xt_load(8, 3),
+        xt_load(9, 4),
+        xt_bin(10, 1, .IntAddWrap, 9, 8),
+        xt_store(4, 10),
+        xt_const(11, .U64, 2),
+        xt_bin(12, 1, .IntAddWrap, 7, 11),
+        xt_store(2, 12),
+        xt_load(13, 1),
+        xt_const(14, .U64, 1),
+        xt_bin(15, 1, .IntAddWrap, 13, 14),
+        xt_store(1, 15),
+    ], spt_jump(1))
+    let b3 = xt_block(3, [
+        xt_load(16, 4),
+        xt_load(17, 3),
+        xt_const(18, .U64, 32),
+        xt_bin(19, 1, .ShlWrap, 17, 18),
+        xt_bin(20, 1, .BitXor, 16, 19),
+    ], spt_ret(20))
+    let regs: Vec<u32> = [1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+    let slots: Vec<BirSlot> = [
+        xt_slot(0, "n", 1, .ParamValue),
+        xt_slot(1, "i", 1, .Local),
+        xt_slot(2, "s1", 1, .Local),
+        xt_slot(3, "s2", 1, .Local),
+        xt_slot(4, "sum", 1, .Local),
+    ]
+    let params: Vec<BirParam> = [BirParam { name: "n", slot: 0, ty: 1, convention: .Read }]
+    xt_fn(def, .None, params, 1, slots, regs, [b0, b1, b2, b3])
+}
+
+test "slot promotion x64 runtime: loops, calls, narrow widths, atomic sibling, counted" {
+    if !std.os.linux() || !(provide { std.sys.SystemEnv } { std.os.host_arch() == .Some(.X86_64) }) { return }
+    let m = xt_base()
+    let u8_ty = m.types.len().to_u32(); m.types.push(.Scalar { scalar: .U8 })
+    let i8_ty = m.types.len().to_u32(); m.types.push(.Scalar { scalar: .I8 })
+    let i16_ty = m.types.len().to_u32(); m.types.push(.Scalar { scalar: .I16 })
+    let i32_ty = m.types.len().to_u32(); m.types.push(.Scalar { scalar: .I32 })
+    let i64_ty = m.types.len().to_u32(); m.types.push(.Scalar { scalar: .I64 })
+
+    let f_sum = spt_sum_fn(0)
+    let f_call = spt_sum_call_fn(1, 90)
+    let f_narrow = spt_narrow_loop_fn(2, u8_ty, i16_ty, i32_ty, i64_ty)
+    let f_atom = spt_atomic_sibling_fn(3, 91)
+    let f_wrap = spt_u8_wrap_signed_fn(4, u8_ty, i8_ty, i16_ty, i32_ty, i64_ty)
+    let f_copy = spt_copy_loop_fn(5)
+
+    // Verify expected promotion masks directly on the compiled functions.
+    assert native_slot_plan(m, f_sum, Vec.filled(3, false), false, true).callee_gp == 0x0007u16
+    assert native_slot_plan(m, f_call, Vec.filled(3, false), false, true).callee_gp == 0x0007u16
+    let pn = native_slot_plan(m, f_narrow, Vec.filled(6, false), false, true)
+    assert pn.callee_gp == CALLEE_GP_X64_MASK && spt_loc(pn, 5) == .Stack
+    let pa = native_slot_plan(m, f_atom, Vec.filled(4, false), false, true)
+    assert pa.callee_gp == 0x0007u16 && spt_loc(pa, 3) == .Stack
+    let pw = native_slot_plan(m, f_wrap, Vec.filled(f_wrap.slots.len(), false), false, true)
+    assert pw.callee_gp == CALLEE_GP_X64_MASK
+    let sw = native_scan_with_promoted(m, f_wrap, 0, pw.slots)
+    assert check_alloc_with_promoted(m, f_wrap, 0, sw, pw.slots) is .None
+    assert sw.phys[sw.rows[3].left.interval] is .Gp
+    assert sw.phys[sw.rows[5].left.interval] is .Gp
+    assert sw.phys[sw.rows[16].left.interval] is .Gp
+    let pc = native_slot_plan(m, f_copy, Vec.filled(5, false), false, true)
+    assert pc.callee_gp == CALLEE_GP_X64_MASK
+    let sc = native_scan_with_promoted(m, f_copy, 2, pc.slots)
+    assert check_alloc_with_promoted(m, f_copy, 2, sc, pc.slots) is .None
+    assert sc.rows[0].dst is .Gp && sc.phys[sc.rows[1].left.interval] is .Gp
+
+    let p_sum = native_slot_plan(m, f_sum, Vec.filled(3, false), false, true)
+    let (u_sum, d_sum) = spt_use_defs(m, f_sum, .X86_64Linux, .None)?
+    let s_sum_b2 = native_scan_full(m, f_sum, 2, p_sum.slots, u_sum, d_sum)
+    assert check_alloc_full(m, f_sum, 2, s_sum_b2, p_sum.slots, u_sum, d_sum) is .None
+    assert s_sum_b2.rows[0].skip_home && s_sum_b2.rows[1].skip_home && s_sum_b2.rows[2].skip_home
+    assert s_sum_b2.rows[4].skip_home && s_sum_b2.rows[5].skip_home
+
+    m.functions.push(BirFunctionEntry { def: 0, function: f_sum })
+    m.functions.push(BirFunctionEntry { def: 1, function: f_call })
+    m.functions.push(BirFunctionEntry { def: 2, function: f_narrow })
+    m.functions.push(BirFunctionEntry { def: 3, function: f_atom })
+    m.functions.push(BirFunctionEntry { def: 4, function: f_wrap })
+    let f64_ty = m.types.len().to_u32(); m.types.push(.Scalar { scalar: .F64 })
+    let f32_ty = m.types.len().to_u32(); m.types.push(.Scalar { scalar: .F32 })
+    let f_skip = spt_skip_home_runtime_fn(6, u8_ty, i8_ty, i16_ty, i32_ty, i64_ty, f64_ty, f32_ty)
+    let p_sk = native_slot_plan(m, f_skip, Vec.filled(f_skip.slots.len(), false), false, true)
+    let (u_sk, d_sk) = spt_use_defs(m, f_skip, .X86_64Linux, .None)?
+    let s_sk0 = native_scan_full(m, f_skip, 0, p_sk.slots, u_sk, d_sk)
+    assert check_alloc_full(m, f_skip, 0, s_sk0, p_sk.slots, u_sk, d_sk) is .None
+    assert s_sk0.rows[0].skip_home && s_sk0.rows[1].skip_home && s_sk0.rows[2].skip_home && s_sk0.rows[3].skip_home
+
+    m.functions.push(BirFunctionEntry { def: 5, function: f_copy })
+    m.functions.push(BirFunctionEntry { def: 6, function: f_skip })
+    let syms: Vec<AsmSymbol> = [
+        AsmSymbol { def: 0, symbol: "sp_sum" },
+        AsmSymbol { def: 1, symbol: "sp_sum_call" },
+        AsmSymbol { def: 2, symbol: "sp_narrow" },
+        AsmSymbol { def: 3, symbol: "sp_atomic" },
+        AsmSymbol { def: 4, symbol: "sp_wrap" },
+        AsmSymbol { def: 5, symbol: "sp_copy" },
+        AsmSymbol { def: 6, symbol: "sp_skip" },
+        AsmSymbol { def: 90, symbol: "c_bump" },
+        AsmSymbol { def: 91, symbol: "c_inc_ptr" },
+    ]
+    let obj = elf64_object(native_image(m, [0, 1, 2, 3, 4, 5, 6], syms, .X86_64Linux, .None)?)?
+
+    // Second object: counted dev mode exercising own.blood promoted StorePlace and
+    // solved-BIR .Some(.Copy) LoadPlace (with skip_home) dispatch.
+    let mc = xt_base()
+    let fc = spt_sum_fn(0)
+    fc.counted = .Some(spt_counted_plain(fc))
+    assert native_slot_plan(mc, fc, Vec.filled(3, false), false, true).callee_gp == 0x0007u16
+    let fc_copy = spt_solve_copy_loads(spt_sum_fn(1))
+    let p_fcc = native_slot_plan(mc, fc_copy, Vec.filled(3, false), false, true)
+    assert p_fcc.callee_gp == 0x0007u16
+    let (u_fcc, d_fcc) = spt_use_defs(mc, fc_copy, .X86_64Linux, .Some(spt_empty_program()))?
+    let s_fcc2 = native_scan_full(mc, fc_copy, 2, p_fcc.slots, u_fcc, d_fcc)
+    assert check_alloc_full(mc, fc_copy, 2, s_fcc2, p_fcc.slots, u_fcc, d_fcc) is .None
+    assert s_fcc2.rows[0].skip_home && s_fcc2.rows[1].skip_home
+    mc.functions.push(BirFunctionEntry { def: 0, function: fc })
+    mc.functions.push(BirFunctionEntry { def: 1, function: fc_copy })
+    let syms_c: Vec<AsmSymbol> = [
+        AsmSymbol { def: 0, symbol: "sp_counted" },
+        AsmSymbol { def: 1, symbol: "sp_counted_copy" },
+    ]
+    let obj_c = elf64_object(native_image(mc, [0, 1], syms_c, .X86_64Linux, .Some(spt_empty_program()))?)?
+
+    let c_src = """
+        #include <stdint.h>
+        extern uint64_t sp_sum(uint64_t n);
+        extern uint64_t sp_sum_call(uint64_t n);
+        extern uint64_t sp_narrow(uint64_t n);
+        extern uint64_t sp_atomic(uint64_t n);
+        extern uint64_t sp_wrap(uint64_t n);
+        extern uint64_t sp_copy(uint64_t n);
+        extern uint64_t sp_skip(uint64_t n);
+        extern uint64_t sp_counted(uint64_t n);
+        extern uint64_t sp_counted_copy(uint64_t n);
+        typedef uint64_t (*fn_t)(uint64_t);
+        extern uint64_t sp_tramp(fn_t fn, uint64_t arg, uint64_t out[5]);
+
+        __asm__(
+            ".text; .globl sp_tramp; .type sp_tramp, @function; sp_tramp:"
+            "pushq %rbx; pushq %r12; pushq %r13; pushq %r14; pushq %r15;"
+            "pushq %rdx; subq $$8, %rsp;"
+            "movq %rdi, %rax; movq %rsi, %rdi;"
+            "movabsq $$0x1111111111111111, %rbx;"
+            "movabsq $$0x2222222222222222, %r12;"
+            "movabsq $$0x3333333333333333, %r13;"
+            "movabsq $$0x4444444444444444, %r14;"
+            "movabsq $$0x5555555555555555, %r15;"
+            "call *%rax;"
+            "addq $$8, %rsp; popq %rdx;"
+            "movq %rbx, 0(%rdx); movq %r12, 8(%rdx); movq %r13, 16(%rdx);"
+            "movq %r14, 24(%rdx); movq %r15, 32(%rdx);"
+            "popq %r15; popq %r14; popq %r13; popq %r12; popq %rbx;"
+            "ret;"
+        );
+
+        uint64_t c_bump(uint64_t x) {
+            return x * 3ULL + 1ULL;
+        }
+
+        uint64_t c_inc_ptr(uint64_t addr) {
+            uint64_t *p = (uint64_t *)(uintptr_t)addr;
+            *p += 10ULL;
+            return *p;
+        }
+
+        static uint64_t ref_narrow(uint64_t n) {
+            uint8_t b8 = 0;
+            int16_t s16 = -5;
+            int32_t s32 = -100;
+            int flag = 1;
+            for (uint64_t i = 0; i < n; i++) {
+                b8 = (uint8_t)(b8 + 7u);
+                s16 = (int16_t)((uint16_t)s16 - 3u);
+                if (flag) { s32 = (int32_t)((uint32_t)s32 + 17u); flag = 0; }
+                else { s32 = (int32_t)((uint32_t)s32 - 11u); flag = 1; }
+            }
+            return (uint64_t)b8
+                ^ (((uint64_t)(int64_t)s16) << 8)
+                ^ (((uint64_t)(int64_t)s32) << 24)
+                ^ (uint64_t)(flag ? 1 : 0);
+        }
+
+        static uint64_t ref_atomic(uint64_t n) {
+            uint64_t shared = 5, acc = 0;
+            for (uint64_t i = 0; i < n; i++) {
+                shared += 10;
+                acc += shared + i;
+            }
+            return acc + shared;
+        }
+
+        static uint64_t ref_wrap(uint8_t start) {
+            uint8_t u8a = (uint8_t)(start + 10u);
+            uint8_t u8b = u8a;
+            uint64_t eq4 = (u8b == 4u) ? 1ULL : 0ULL;
+            int8_t s8 = (int8_t)((uint8_t)120u + 20u);
+            int16_t s16 = (int16_t)(-300 - 5);
+            int32_t s32 = (int32_t)(-70000 - 100);
+            uint64_t neg8 = (s8 < 0) ? 1ULL : 0ULL;
+            return (uint64_t)u8b
+                ^ (eq4 << 8)
+                ^ (neg8 << 9)
+                ^ (((uint64_t)(int64_t)s8) << 16)
+                ^ (((uint64_t)(int64_t)s16) << 24)
+                ^ (((uint64_t)(int64_t)s32) << 32);
+        }
+
+        static uint64_t ref_copy(uint64_t n) {
+            uint64_t s1 = 1, s2 = 0, sum = 0;
+            for (uint64_t i = 0; i < n; i++) {
+                s2 = s1;
+                sum += s2;
+                s1 += 2;
+            }
+            return sum ^ (s2 << 32);
+        }
+
+        static int check_one(fn_t fn, uint64_t arg, uint64_t want, int base) {
+            uint64_t out[5] = {0, 0, 0, 0, 0};
+            uint64_t got = sp_tramp(fn, arg, out);
+            if (got != want) return base + 1;
+            if (out[0] != 0x1111111111111111ULL) return base + 2;
+            if (out[1] != 0x2222222222222222ULL) return base + 3;
+            if (out[2] != 0x3333333333333333ULL) return base + 4;
+            if (out[3] != 0x4444444444444444ULL) return base + 5;
+            if (out[4] != 0x5555555555555555ULL) return base + 6;
+            return 0;
+        }
+
+        int main(void) {
+            int rc;
+            uint64_t ns[5] = {0, 1, 2, 13, 40};
+            if ((rc = check_one(sp_sum, 0, 0, 10))) return rc;
+            if ((rc = check_one(sp_sum, 1, 1, 10))) return rc;
+            if ((rc = check_one(sp_sum, 100, 5050, 10))) return rc;
+            if ((rc = check_one(sp_sum_call, 0, 0, 20))) return rc;
+            if ((rc = check_one(sp_sum_call, 20, 650, 20))) return rc;
+            for (int k = 0; k < 5; k++) {
+                if ((rc = check_one(sp_narrow, ns[k], ref_narrow(ns[k]), 30))) return rc;
+            }
+            if ((rc = check_one(sp_atomic, 0, ref_atomic(0), 40))) return rc;
+            if ((rc = check_one(sp_atomic, 10, ref_atomic(10), 40))) return rc;
+            if ((rc = check_one(sp_counted, 0, 0, 50))) return rc;
+            if ((rc = check_one(sp_counted, 50, 1275, 50))) return rc;
+            if ((rc = check_one(sp_counted_copy, 0, 0, 90))) return rc;
+            if ((rc = check_one(sp_counted_copy, 1, 1, 90))) return rc;
+            if ((rc = check_one(sp_counted_copy, 100, 5050, 90))) return rc;
+            if ((rc = check_one(sp_wrap, 0xDEADBEEF123400FAULL, ref_wrap(250u), 60))) return rc;
+            if ((rc = check_one(sp_wrap, 0x0000000000000005ULL, ref_wrap(5u), 60))) return rc;
+            if ((rc = check_one(sp_copy, 0, ref_copy(0), 70))) return rc;
+            if ((rc = check_one(sp_copy, 1, ref_copy(1), 70))) return rc;
+            if ((rc = check_one(sp_copy, 15, ref_copy(15), 70))) return rc;
+            // sp_skip(n): dup add (n+1)+(n+1) = 2n+2; fused cmp (2n+2) < 20;
+            // u8(250)+10=4, i8(120)+20=-116, i16(-10)-5=-15, i32(-70000)-100=-70100, bool !false=1,
+            // f64 (1.5+1.5)+1.0=4.0, f32 (2.25f+2.25f)+0.5f=5.0f -> 4+5=9, +100 if <20 else +200.
+            uint64_t sk_base = (uint64_t)4u
+                ^ (((uint64_t)(int64_t)(int8_t)-116) << 8)
+                ^ (((uint64_t)(int64_t)(int16_t)-15) << 16)
+                ^ (((uint64_t)(int64_t)(int32_t)-70100) << 24)
+                ^ 1ULL ^ (9ULL << 56);
+            if ((rc = check_one(sp_skip, 5, sk_base + 112ULL, 80))) return rc;
+            if ((rc = check_one(sp_skip, 10, sk_base + 222ULL, 80))) return rc;
+            return 0;
+        }
+        """
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "blood-sp")?
+        defer { let _ = try std.os.remove_all(dir) }
+        std.sys.Fs.write("${dir}/sp.o", obj)?
+        std.sys.Fs.write("${dir}/sp_c.o", obj_c)?
+        shard_test_write("${dir}/main.c", c_src)?
+        let _ = shard_test_command(["-c", "cd \"$$1\" && \"$$2\" -no-pie sp.o sp_c.o main.c -o check && ./check", "sh", dir.clone(), ir_judge_cc()])?
+    }
+}
+
+priv fn spt_use_defs(
+    m: BirModule,
+    f: BirFunction,
+    on: LlvmTarget,
+    program: Option<NativeProgram>,
+) -> (Vec<u8>, Vec<u8>) fails { NativeGap } {
+    let c = NativeCode { on, memo: abi_memo_at(m, .B64) }
+    let sig = c.fn_sig(m, f)?
+    let frame = c.frame(m, f, sig, program)?
+    let empty = NativeProgram { owner: "" }
+    let syms: Vec<AsmSymbol> = []
+    let entries: Vec<Label> = []
+    let defs: Vec<u32> = []
+    match program {
+        .Some(sites) => native_reg_use_def_counts(NativeBody { m, f, sites, syms, entries, defs, frame, dev: true })
+        .None => native_reg_use_def_counts(NativeBody { m, f, sites: empty, syms, entries, defs, frame, dev: false })
+    }
+}
+
+priv fn spt_emit_block_len(
+    m: BirModule,
+    f: BirFunction,
+    bi: u64,
+    on: LlvmTarget,
+    promoted: Vec<NativeSlotLoc>,
+    scan: NativeScan,
+) -> Vec<u8> fails { NativeGap } {
+    let c = NativeCode { on, memo: abi_memo_at(m, .B64) }
+    let sig = c.fn_sig(m, f)?
+    let gp = 0u16
+    let fp = 0u16
+    for loc in promoted {
+        match loc {
+            .Gp(bit) => gp |= 1u16 << bit.to_u16()
+            .Fp(bit) => fp |= 1u16 << bit.to_u16()
+            .Stack => ()
+        }
+    }
+    let frame = if gp == 0u16 && fp == 0u16 {
+        c.frame(m, f, sig, .None)?
+    } else {
+        c.frame_with_callee(m, f, sig, .None, gp, fp)?
+    }
+    frame.promoted = promoted.clone()
+    let sites = spt_empty_program()
+    let syms: Vec<AsmSymbol> = []
+    let entries: Vec<Label> = []
+    let defs: Vec<u32> = []
+    let b = NativeBody { m, f, sites, syms, entries, defs, frame, dev: false }
+    c.bi = bi
+    c.scan = scan.clone()
+    let block = f.blocks[bi]
+    for ii in 0..block.insts.len() {
+        c.ii = ii
+        c.instruction(b, block.insts[ii].op)?
+    }
+    if c.x86() {
+        assert x64_finish(mut c.x)
+        c.x.bytes.into_vec()
+    } else {
+        assert a64_finish(mut c.a)
+        c.a.bytes.into_vec()
+    }
+}
+
+priv fn spt_skip_home_runtime_fn(
+    def: u32,
+    u8_ty: u32,
+    i8_ty: u32,
+    i16_ty: u32,
+    i32_ty: u32,
+    i64_ty: u32,
+    f64_ty: u32,
+    f32_ty: u32,
+) -> BirFunction {
+    // slot 0 = n (ParamValue U64, promoted via 2 loads + 1 store to copy slot or direct param loads).
+    let b0 = xt_block(0, [
+        xt_load(0, 0),
+        xt_const(1, .U64, 1),
+        xt_bin(2, 1, .IntAddWrap, 0, 1),        // n + 1 (dup operand)
+        xt_bin(3, 1, .IntAddWrap, 2, 2),        // (n + 1) + (n + 1) = 2n + 2 (used in store + fused cmp)
+        xt_store(1, 3),
+        xt_const(4, .U64, 20),
+        xt_bin(5, 1, .Lt, 3, 4),                // fused cmp-branch: both r3 and r4 skip_home
+    ], spt_br(5, 1, 2))
+    let b1 = xt_block(1, [
+        xt_const(6, .U64, 100),
+        xt_store(2, 6),
+    ], spt_jump(3))
+    let b2 = xt_block(2, [
+        xt_const(7, .U64, 200),
+        xt_store(2, 7),
+    ], spt_jump(3))
+    let b3 = xt_block(3, [
+        xt_const(8, .U8, 250), xt_const(9, .U8, 10),
+        xt_bin(10, u8_ty, .IntAddWrap, 8, 9),
+        spt_cast(11, u8_ty, 1, .IntExtendUnsigned, 10),
+        xt_const(12, .I8, 120), xt_const(13, .I8, 20),
+        xt_bin(14, i8_ty, .IntAddWrap, 12, 13),
+        spt_cast(15, i8_ty, i64_ty, .IntExtendSigned, 14),
+        spt_cast(16, i64_ty, 1, .Bitcast, 15),
+        xt_const(17, .U64, 8), xt_bin(18, 1, .ShlWrap, 16, 17),
+        xt_bin(19, 1, .BitXor, 11, 18),
+        xt_const(20, .I16, 0xffff_ffff_ffff_fff6u64), xt_const(21, .I16, 5),
+        xt_bin(22, i16_ty, .IntSubWrap, 20, 21),
+        spt_cast(23, i16_ty, i64_ty, .IntExtendSigned, 22),
+        spt_cast(24, i64_ty, 1, .Bitcast, 23),
+        xt_const(25, .U64, 16), xt_bin(26, 1, .ShlWrap, 24, 25),
+        xt_bin(27, 1, .BitXor, 19, 26),
+        xt_const(28, .I32, 0xffff_ffff_fffe_ee90u64), xt_const(29, .I32, 100),
+        xt_bin(30, i32_ty, .IntSubWrap, 28, 29),
+        spt_cast(31, i32_ty, i64_ty, .IntExtendSigned, 30),
+        spt_cast(32, i64_ty, 1, .Bitcast, 31),
+        xt_const(33, .U64, 24), xt_bin(34, 1, .ShlWrap, 32, 33),
+        xt_bin(35, 1, .BitXor, 27, 34),
+        spt_bool(36, false),
+        xt_inst(.Unary { dst: 37, ty: 2, op: .BoolNot, src: 36 }),
+    ], spt_br(37, 4, 5))
+    let b4 = xt_block(4, [xt_const(65, .U64, 1), xt_store(3, 65)], spt_jump(6))
+    let b5 = xt_block(5, [xt_const(66, .U64, 0), xt_store(3, 66)], spt_jump(6))
+    let b6 = xt_block(6, [
+        xt_load(38, 3),
+        xt_bin(39, 1, .BitXor, 35, 38),
+        xt_const(40, .F64, 0x3ff8_0000_0000_0000u64), // 1.5
+        xt_bin(41, f64_ty, .FloatAdd, 40, 40),        // 3.0 (dup + fp_put skip_home)
+        xt_const(42, .F64, 0x3ff0_0000_0000_0000u64), // 1.0
+        xt_bin(43, f64_ty, .FloatAdd, 41, 42),        // 4.0
+        spt_cast(44, f64_ty, 1, .FloatToIntSatUnsigned, 43),
+        xt_const(45, .F32, 0x4010_0000u64),           // 2.25f
+        xt_bin(46, f32_ty, .FloatAdd, 45, 45),        // 4.5f (dup + fp_put skip_home)
+        xt_const(47, .F32, 0x3f00_0000u64),           // 0.5f
+        xt_bin(48, f32_ty, .FloatAdd, 46, 47),        // 5.0f
+        spt_cast(49, f32_ty, 1, .FloatToIntSatUnsigned, 48),
+        xt_bin(50, 1, .IntAddWrap, 44, 49),           // 9
+        xt_const(51, .U64, 56), xt_bin(52, 1, .ShlWrap, 50, 51),
+        xt_bin(53, 1, .BitXor, 39, 52),
+        xt_load(54, 1), xt_load(55, 2),
+        xt_bin(56, 1, .IntAddWrap, 54, 55),
+        xt_bin(57, 1, .IntAddWrap, 53, 56),
+        xt_load(58, 0), xt_load(59, 0),
+        xt_bin(60, 1, .IntSubWrap, 58, 59),           // 0 (keeps slot 0 promoted)
+        xt_load(61, 1),
+        xt_bin(62, 1, .IntSubWrap, 61, 54),           // 0 (keeps slot 1 promoted)
+        xt_bin(63, 1, .IntAddWrap, 57, 60),
+        xt_bin(64, 1, .IntAddWrap, 63, 62),
+    ], spt_ret(64))
+    let regs: Vec<u32> = [
+        1, 1, 1, 1, 1, 2,
+        1, 1,
+        u8_ty, u8_ty, u8_ty, 1,
+        i8_ty, i8_ty, i8_ty, i64_ty, 1, 1, 1, 1,
+        i16_ty, i16_ty, i16_ty, i64_ty, 1, 1, 1, 1,
+        i32_ty, i32_ty, i32_ty, i64_ty, 1, 1, 1, 1,
+        2, 2, 1, 1,
+        f64_ty, f64_ty, f64_ty, f64_ty, 1,
+        f32_ty, f32_ty, f32_ty, f32_ty, 1,
+        1, 1, 1, 1,
+        1, 1, 1, 1,
+        1, 1, 1, 1,
+        1, 1, 1, 1, 1,
+    ]
+    let slots: Vec<BirSlot> = [
+        xt_slot(0, "n", 1, .ParamValue),
+        xt_slot(1, "dbl", 1, .Local),
+        xt_slot(2, "tag", 1, .Local),
+        BirSlot { id: 3, name: "b", ty: 1, kind: .Local, guarded: true },
+    ]
+    let params: Vec<BirParam> = [BirParam { name: "n", slot: 0, ty: 1, convention: .Read }]
+    xt_fn(def, .None, params, 1, slots, regs, [b0, b1, b2, b3, b4, b5, b6])
+}
+
+test "skip_home shrinks promoted i=i+1 and FP loop bodies and preserves Return/Call/dead_uses/cross-block stores" {
+    let m = xt_base()
+    let i8_ty = m.types.len().to_u32(); m.types.push(.Scalar { scalar: .I8 })
+    let f64_ty = m.types.len().to_u32(); m.types.push(.Scalar { scalar: .F64 })
+    let f32_ty = m.types.len().to_u32(); m.types.push(.Scalar { scalar: .F32 })
+
+    // Promoted `i = i + 1` loop body: LoadPlace -> Const -> IntAddWrap -> StorePlace.
+    let f_inc = xt_fn(0, .None, [], 1, [xt_slot(0, "i", 1, .Local)], [1, 1, 1, 1], [xt_res([
+        xt_load(0, 0),
+        xt_const(1, .U64, 1),
+        xt_bin(2, 1, .IntAddWrap, 0, 1),
+        xt_store(0, 2),
+        xt_const(3, .U64, 0),
+    ], 3)])
+    let (u_inc, d_inc) = spt_use_defs(m, f_inc, .X86_64Linux, .None)?
+    let prom_gp: Vec<NativeSlotLoc> = [.Gp(0)]
+    let s_with = native_scan_full(m, f_inc, 0, prom_gp, u_inc, d_inc)
+    let s_without = native_scan_with_promoted(m, f_inc, 0, prom_gp)
+    assert check_alloc_full(m, f_inc, 0, s_with, prom_gp, u_inc, d_inc) is .None
+    assert s_with.rows[0].skip_home && s_with.rows[1].skip_home && s_with.rows[2].skip_home
+    assert !s_with.rows[3].skip_home && !s_with.rows[4].skip_home // r3 returned
+    for on in [LlvmTarget.X86_64Linux, .Aarch64Linux] {
+        let b_with = spt_emit_block_len(m, f_inc, 0, on, prom_gp, s_with)?
+        let b_without = spt_emit_block_len(m, f_inc, 0, on, prom_gp, s_without)?
+        assert b_with.len() < b_without.len()
+    }
+
+    // ARM64 promoted F64 + F32 loop body: callee_to_dst + fp_put both skip dead home stores.
+    let f_fp = xt_fn(0, .None, [], 1, [
+        xt_slot(0, "d", f64_ty, .Local),
+        xt_slot(1, "s", f32_ty, .Local),
+    ], [f64_ty, f64_ty, f64_ty, f32_ty, f32_ty, f32_ty], [xt_res([
+        xt_load(0, 0),
+        xt_const(1, .F64, 0x3ff0_0000_0000_0000u64),
+        xt_bin(2, f64_ty, .FloatAdd, 0, 1),
+        xt_store(0, 2),
+        xt_load(3, 1),
+        xt_const(4, .F32, 0x3f80_0000u64),
+        xt_bin(5, f32_ty, .FloatAdd, 3, 4),
+        xt_store(1, 5),
+    ], 0)])
+    let (u_fp, d_fp) = spt_use_defs(m, f_fp, .Aarch64Linux, .None)?
+    let prom_fp: Vec<NativeSlotLoc> = [.Fp(0), .Fp(1)]
+    let sf_with = native_scan_full(m, f_fp, 0, prom_fp, u_fp, d_fp)
+    let sf_without = native_scan_with_promoted(m, f_fp, 0, prom_fp)
+    assert check_alloc_full(m, f_fp, 0, sf_with, prom_fp, u_fp, d_fp) is .None
+    assert !sf_with.rows[0].skip_home // r0 also returned
+    assert sf_with.rows[1].skip_home && sf_with.rows[2].skip_home
+    assert sf_with.rows[4].skip_home && sf_with.rows[5].skip_home && sf_with.rows[6].skip_home
+    let bf_with = spt_emit_block_len(m, f_fp, 0, .Aarch64Linux, prom_fp, sf_with)?
+    let bf_without = spt_emit_block_len(m, f_fp, 0, .Aarch64Linux, prom_fp, sf_without)?
+    assert bf_with.len() < bf_without.len()
+
+    // Non-candidate Call reader keeps skip_home = false.
+    let f_call = spt_sum_call_fn(0, 90)
+    let p_call = native_slot_plan(m, f_call, Vec.filled(3, false), false, true)
+    let (u_call, d_call) = spt_use_defs(m, f_call, .X86_64Linux, .None)?
+    let s_call = native_scan_full(m, f_call, 2, p_call.slots, u_call, d_call)
+    assert check_alloc_full(m, f_call, 2, s_call, p_call.slots, u_call, d_call) is .None
+    assert !s_call.rows[0].skip_home // r5 read by Call
+
+    // Cross-block read keeps skip_home = false; fused branch lhs/rhs in same block keep skip_home = true.
+    let f_xb = xt_fn(0, .None, [], 1, [xt_slot(0, "x", 1, .Local)], [1, 1, 2, 1], [
+        xt_block(0, [
+            xt_const(0, .U64, 3),
+            xt_const(1, .U64, 5),
+            xt_bin(2, 1, .Lt, 0, 1),
+        ], spt_br(2, 1, 1)),
+        xt_block(1, [xt_bin(3, 1, .IntAddWrap, 0, 0)], spt_ret(3)),
+    ])
+    let (u_xb, d_xb) = spt_use_defs(m, f_xb, .X86_64Linux, .None)?
+    let s_xb = native_scan_full(m, f_xb, 0, [], u_xb, d_xb)
+    assert check_alloc_full(m, f_xb, 0, s_xb, [], u_xb, d_xb) is .None
+    assert !s_xb.rows[0].skip_home // r0 also read in b1
+    assert s_xb.rows[1].skip_home  // r1 only read in fused cmp in b0
+    assert !s_xb.rows[2].skip_home // r2 read by Branch
+
+    // Counted mode: empty dead_uses enables skip_home; synthetic scalar dead_uses stays conservative.
+    let f_cnt = xt_fn(0, .None, [], 1, [xt_slot(0, "i", 1, .Local)], [1, 1, 1], [xt_res([
+        xt_load(0, 0),
+        xt_const(1, .U64, 1),
+        xt_bin(2, 1, .IntAddWrap, 0, 1),
+    ], 2)])
+    f_cnt.counted = .Some(spt_counted_plain(f_cnt))
+    let (u_c0, d_c0) = spt_use_defs(m, f_cnt, .X86_64Linux, .Some(spt_empty_program()))?
+    let s_c0 = native_scan_full(m, f_cnt, 0, [.Gp(0)], u_c0, d_c0)
+    assert check_alloc_full(m, f_cnt, 0, s_c0, [.Gp(0)], u_c0, d_c0) is .None
+    assert s_c0.rows[0].skip_home && s_c0.rows[1].skip_home && !s_c0.rows[2].skip_home
+
+    let own_dead = spt_counted_plain(f_cnt)
+    own_dead.blocks[0].insts[2].dead_uses = [0]
+    f_cnt.counted = .Some(move own_dead)
+    let (u_c1, d_c1) = spt_use_defs(m, f_cnt, .X86_64Linux, .Some(spt_empty_program()))?
+    let s_c1 = native_scan_full(m, f_cnt, 0, [.Gp(0)], u_c1, d_c1)
+    assert check_alloc_full(m, f_cnt, 0, s_c1, [.Gp(0)], u_c1, d_c1) is .None
+    assert !s_c1.rows[0].skip_home && s_c1.rows[1].skip_home
+
+    // callee_to_dst canonicalizes signed narrow GP lanes (I8 -> movsx8 on x64, sxtb on ARM64).
+    let f_s8 = xt_fn(0, .None, [], 1, [xt_slot(0, "s", i8_ty, .Local)], [i8_ty, i8_ty, i8_ty, 1], [xt_res([
+        xt_load(0, 0),
+        xt_const(1, .I8, 1),
+        xt_bin(2, i8_ty, .IntAddWrap, 0, 1),
+        xt_store(0, 2),
+        xt_const(3, .U64, 0),
+    ], 3)])
+    let (u_s8, d_s8) = spt_use_defs(m, f_s8, .X86_64Linux, .None)?
+    let s_s8 = native_scan_full(m, f_s8, 0, [.Gp(0)], u_s8, d_s8)
+    assert s_s8.rows[0].skip_home
+    let bx_s8 = spt_emit_block_len(m, f_s8, 0, .X86_64Linux, [.Gp(0)], s_s8)?
+    // movsx r64, r/m8 = 48 0F BE ... (canonicalizes forwarded I8 GP lane)
+    assert nft_has_seq(bx_s8, [0x48u8, 0x0Fu8, 0xBEu8])
+    let ba_s8 = spt_emit_block_len(m, f_s8, 0, .Aarch64Linux, [.Gp(0)], s_s8)?
+    // sxtb Xd, Wn = 0x9340_1C00
+    assert nft_a64_has_masked(ba_s8, 0xFFFF_FC00u32, 0x9340_1C00u32)
+}
+
+priv fn spt_solve_copy_loads(f: BirFunction) -> BirFunction {
+    let out = f.clone()
+    for bi in 0..out.blocks.len() {
+        for ii in 0..out.blocks[bi].insts.len() {
+            if out.blocks[bi].insts[ii].op is .LoadPlace { dst, place } {
+                out.blocks[bi].insts[ii].ownership = .Some(.Copy { dst, access: .Root { at: place.clone() } })
+            }
+        }
+    }
+    out.counted = .Some(spt_counted_plain(out))
+    out
+}
+
+priv fn spt_assert_slot0_rejected(m: BirModule, f: BirFunction) fails { NativeGap } {
+    let ind = Vec.filled(f.slots.len(), false)
+    assert spt_loc(native_slot_plan(m, f, ind, false, true), 0) == .Stack
+    let cx = NativeCode { on: .X86_64Linux, memo: abi_memo(m) }
+    let sig = cx.fn_sig(m, f)?
+    let frame = cx.frame_with_callee(m, f, sig, .None, 0x0001u16, 0u16)?
+    let slots = Vec.filled(f.slots.len(), NativeSlotLoc.Stack)
+    slots[0] = .Gp(0)
+    let forged = NativeSlotPlan { slots, callee_gp: 0x0001u16, callee_fp: 0u16 }
+    assert check_slot_plan(m, f, ind, false, frame, forged, true) == .Some(.IneligibleSlot)
+}
+
+test "solved-BIR whole-slot Copy on LoadPlace promotes, skips home, and rejects mismatches" {
+    let m = xt_base()
+    let fc = spt_solve_copy_loads(spt_sum_fn(0))
+    let ind = Vec.filled(3, false)
+    let plan = native_slot_plan(m, fc, ind, false, true)
+    assert plan.callee_gp == 0x0007u16 && plan.callee_fp == 0u16
+
+    let cx = NativeCode { on: .X86_64Linux, memo: abi_memo(m) }
+    let sig = cx.fn_sig(m, fc)?
+    let frame = cx.frame_with_callee(m, fc, sig, .Some(spt_empty_program()), plan.callee_gp, plan.callee_fp)?
+    assert check_slot_plan(m, fc, ind, false, frame, plan, true) is .None
+    assert native_slot_plan(m, fc, ind, true, true).callee_gp == 0u16
+    assert check_slot_plan(m, fc, ind, true, frame, plan, true) == .Some(.IneligibleSlot)
+
+    // native_reg_use_def_counts must not double-count LoadPlace + matching Copy defs.
+    let (u, d) = spt_use_defs(m, fc, .X86_64Linux, .Some(spt_empty_program()))?
+    assert d[2] == 1u8 && d[3] == 1u8 && d[5] == 1u8 && d[6] == 1u8 && d[10] == 1u8
+    assert u[2] == 1u8 && u[3] == 1u8 && u[5] == 1u8 && u[6] == 2u8 && u[10] == 1u8
+
+    let cm10 = op_clobber_mask(m, fc, 1, 0)
+    let cm20 = op_clobber_mask(m, fc, 2, 0)
+    let cm21 = op_clobber_mask(m, fc, 2, 1)
+    assert cm10.0 == 0u16 && cm10.1 == 0u16
+    assert cm20.0 == 0u16 && cm20.1 == 0u16
+    assert cm21.0 == 0u16 && cm21.1 == 0u16
+
+    let s1 = native_scan_full(m, fc, 1, plan.slots, u, d)
+    assert check_alloc_full(m, fc, 1, s1, plan.slots, u, d) is .None
+    assert s1.rows[0].dst is .Gp && s1.rows[0].skip_home
+    assert s1.rows[1].dst is .Gp && s1.rows[1].skip_home
+
+    let s2 = native_scan_full(m, fc, 2, plan.slots, u, d)
+    assert check_alloc_full(m, fc, 2, s2, plan.slots, u, d) is .None
+    assert s2.rows[0].skip_home && s2.rows[1].skip_home && s2.rows[2].skip_home
+    assert s2.rows[4].skip_home && s2.rows[5].skip_home
+
+    let p0 = BirPlace { root: 0, projections: [] }
+    let p1 = BirPlace { root: 1, projections: [] }
+    let p0_proj = BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 1 }] }
+
+    let bad_read = spt_hot_single_slot(1, .Local, move xt_const(0, .U64, 1))
+    bad_read.blocks[0].insts[2].ownership = .Some(.Read { dst: 1, access: .Root { at: p0.clone() }, loan: 0 })
+    spt_assert_slot0_rejected(m, bad_read)?
+
+    let bad_take = spt_hot_single_slot(1, .Local, move xt_const(0, .U64, 1))
+    bad_take.blocks[0].insts[2].ownership = .Some(.Take { dst: 1, access: .Root { at: p0.clone() } })
+    spt_assert_slot0_rejected(m, bad_take)?
+
+    let bad_dst = spt_hot_single_slot(1, .Local, move xt_const(0, .U64, 1))
+    bad_dst.blocks[0].insts[2].ownership = .Some(.Copy { dst: 2, access: .Root { at: p0.clone() } })
+    spt_assert_slot0_rejected(m, bad_dst)?
+
+    let bad_through = spt_hot_single_slot(1, .Local, move xt_const(0, .U64, 1))
+    bad_through.blocks[0].insts[2].ownership = .Some(.Copy { dst: 1, access: .Through { at: p0.clone(), loan: 0, path: [] } })
+    spt_assert_slot0_rejected(m, bad_through)?
+
+    let bad_proj = spt_hot_single_slot(1, .Local, move xt_const(0, .U64, 1))
+    bad_proj.blocks[0].insts[2].ownership = .Some(.Copy { dst: 1, access: .Root { at: p0_proj } })
+    spt_assert_slot0_rejected(m, bad_proj)?
+
+    // Mismatched at.root disqualifies both the LoadPlace root (0) and the Copy root (1).
+    let bad_root = xt_fn(0, .None, [], 1, [xt_slot(0, "a", 1, .Local), xt_slot(1, "b", 1, .Local)], [1, 1, 1, 1, 1], [xt_res([
+        xt_const(0, .U64, 1),
+        xt_store(0, 0),
+        xt_load(1, 0),
+        xt_store(0, 1),
+        xt_load(2, 0),
+        xt_store(1, 0),
+        xt_load(3, 1),
+        xt_store(1, 3),
+        xt_load(4, 1),
+    ], 4)])
+    bad_root.blocks[0].insts[2].ownership = .Some(.Copy { dst: 1, access: .Root { at: p1 } })
+    assert native_slot_plan(m, bad_root, [false, false], false, true).callee_gp == 0u16
+    spt_assert_slot0_rejected(m, bad_root)?
+    let sig_r = cx.fn_sig(m, bad_root)?
+    let fr_r = cx.frame_with_callee(m, bad_root, sig_r, .None, 0x0001u16, 0u16)?
+    let forged_r1 = NativeSlotPlan { slots: [.Stack, .Gp(0)], callee_gp: 0x0001u16, callee_fp: 0u16 }
+    assert check_slot_plan(m, bad_root, [false, false], false, fr_r, forged_r1, true) == .Some(.IneligibleSlot)
+
+    // StorePlace with any ownership row (.Fill or .Copy) remains disqualified.
+    let bad_st_fill = spt_hot_single_slot(1, .Local, move xt_const(0, .U64, 1))
+    bad_st_fill.blocks[0].insts[1].ownership = .Some(.Fill { access: .Root { at: p0.clone() }, src: .Consume { reg: 0 } })
+    spt_assert_slot0_rejected(m, bad_st_fill)?
+
+    let bad_st_copy = spt_hot_single_slot(1, .Local, move xt_const(0, .U64, 1))
+    bad_st_copy.blocks[0].insts[1].ownership = .Some(.Copy { dst: 0, access: .Root { at: p0 } })
+    spt_assert_slot0_rejected(m, bad_st_copy)?
+}

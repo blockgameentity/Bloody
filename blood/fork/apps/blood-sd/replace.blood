@@ -1,0 +1,499 @@
+/// Public find-and-replace contract, shared byte/SIMD write helpers, and the unified
+/// apply/preview/stream/in-place seam dispatching across `literal`, `class`, `pivot`, and
+/// `regex` engine families (compiled in `compile`).
+namespace blood_sd
+
+priv const NO_END: u64 = std.u64.MAX
+
+@derive(Copy)
+pub struct Flags {
+    ignore_case: bool = false,
+    whole_word: bool = false,
+    multiline: bool = true,
+    dot_all: bool = false,
+}
+@derive(Copy)
+pub enum WorkMode { Apply, Preview }
+pub enum ReplPart { Literal { text: str }, FullMatch }
+pub enum CapPart { Literal { text: str }, Group { idx: u64 } }
+@derive(Copy)
+pub struct StreamMeta { line_safe: bool, strip_nl: bool, can_match_empty: bool, span_local: bool }
+pub enum SdError {
+    Help, Version, Usage { detail: str }, BadFlag { flag: str },
+    BadRegex { from: u64, to: u64, why: str }, BadTemplate { detail: str },
+    Completion { script: str },
+}
+pub enum Engine {
+    Fixed { needle: str, repl: str, whole_word: bool, k1: u64, k2: u64, c1: u8, c2: u8 },
+    FixedCi { needle_lo: str, repl: str, whole_word: bool, has_ks: bool, k1: u64, k2: u64, c1: u8, m1: u8, c2: u8, m2: u8, fallback: Option<regex.Matcher> },
+    LineLit { needle: str, repl: str, start: bool, end: bool, k1: u64, k2: u64, c1: u8, c2: u8 },
+    ClassRange { lo: u8, hi: u8, repl: str },
+    ClassAscii { lo: u64, hi: u64, repl: str },
+    PivotPair { l_lo: u64, l_hi: u64, r_lo: u64, r_hi: u64, pivot: u8, swap_byte: Option<u8>, parts: Vec<CapPart> },
+    PivotAscii { l_lo: u64, l_hi: u64, r_lo: u64, r_hi: u64, pivot: u8, swap_byte: Option<u8>, parts: Vec<CapPart>, matcher: regex.Matcher, pike: regex.Pike, tpl_len: u64, meta: StreamMeta },
+    LitChain { lead: str, k1: u64, k2: u64, c1: u8, c2: u8, seg_cnt: u64, c_lo: [u64; 4], c_hi: [u64; 4], seg_cap: [u64; 4], seps: Vec<str>, parts: Vec<CapPart>, min_len: u64 },
+    Regex { matcher: regex.Matcher, choice_pike: Option<regex.Pike>, template: Vec<ReplPart>, meta: StreamMeta },
+    RegexCap { matcher: regex.Matcher, pike: regex.Pike, parts: Vec<CapPart>, tpl_len: u64, lead: str, meta: StreamMeta, cap1_wrap: Option<(u64, u64)> },
+}
+
+pub struct ReplaceOut { bytes: std.bytes.Bytes, spans: buf<regex.Span>, caps: Vec<regex.Captures>, count: u64 }
+/// Reusable scratch buffers for repeated regex replacements across streaming chunks, lines, or files.
+pub struct ReplaceScratch {
+    spans: buf<regex.Span>,
+    raw: buf<regex.Span>,
+    regex: regex.Scratch,
+}
+pub fn ReplaceScratch.for_engine(engine: Engine) -> ReplaceScratch {
+    let re_sc: regex.Scratch = match engine {
+        Engine.FixedCi { fallback: Option.Some(matcher), .. } => matcher.scratch(),
+        Engine.PivotAscii { matcher, .. } => matcher.scratch(),
+        Engine.Regex { matcher, .. } => matcher.scratch(),
+        Engine.RegexCap { matcher, .. } => matcher.scratch(),
+        _ => regex.Scratch.new(),
+    }
+    ReplaceScratch { spans: std.buf.new<regex.Span>(), raw: std.buf.new<regex.Span>(), regex: re_sc }
+}
+@derive(Copy)
+pub struct ChunkStep { count: u64, emitted_to: u64 }
+@derive(Copy)
+pub enum WordEdge { Any, Boundary { prev_word: bool } }
+
+@inline(always)
+priv fn is_ident(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || (b >= '0' && b <= '9')
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ascii_bits_has(lo: u64, hi: u64, b: u8) -> bool {
+    if b < 64u8 {
+        ((lo >> b.to_u64()) & 1u64) != 0u64
+    } else if b < 128u8 {
+        ((hi >> (b - 64u8).to_u64()) & 1u64) != 0u64
+    } else {
+        false
+    }
+}
+
+@inline
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_meta(b: u8) -> bool {
+    b == '\\' || b == '.' || b == 94u8 || b == 36u8 || b == 42u8 || b == '+' || b == 63u8
+        || b == 40u8 || b == 41u8 || b == '[' || b == ']' || b == '{' || b == '}' || b == 124u8
+}
+
+priv fn empty_out() -> ReplaceOut {
+    ReplaceOut { bytes: std.bytes.Bytes.new(), spans: std.buf.new<regex.Span>(), caps: Vec.new(), count: 0 }
+}
+
+@inline
+priv fn preview_out(move spans: buf<regex.Span>) -> ReplaceOut {
+    let n: u64 = spans.len()
+    if n == 0u64 { return empty_out() }
+    ReplaceOut { bytes: std.bytes.Bytes.new(), spans: move spans, caps: Vec.new(), count: n }
+}
+
+@inline
+priv fn apply_out(move bytes: std.bytes.Bytes, count: u64) -> ReplaceOut {
+    if count == 0u64 { return empty_out() }
+    ReplaceOut { bytes: move bytes, spans: std.buf.new<regex.Span>(), caps: Vec.new(), count }
+}
+
+priv fn ensure_out_buf(mut out: std.bytes.Bytes, need: u64) {
+    let total: u64 = need + 96u64
+    if out.len() < total { out.resize(total, 0u8) }
+}
+
+@inline
+@overflow(wrap)
+priv fn copy_slice_exact(mut dst: [u8], wp: u64, src: [u8], from: u64, len: u64) {
+    if len == 0u64 || wp > dst.len || len > dst.len - wp || from > src.len || len > src.len - from { return }
+    if len > 128u64 {
+        let _ = std.slice.copy_from(mut dst[wp..wp + len], src[from..from + len])
+    } else if len > 64u64 {
+        let t: u64 = len - 64u64
+        std.simd.u8x32.store(std.simd.u8x32.load(src, from), mut dst, wp)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, from + 32u64), mut dst, wp + 32u64)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, from + t), mut dst, wp + t)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, from + t + 32u64), mut dst, wp + t + 32u64)
+    } else if len >= 32u64 {
+        let t: u64 = len - 32u64
+        std.simd.u8x32.store(std.simd.u8x32.load(src, from), mut dst, wp)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, from + t), mut dst, wp + t)
+    } else if len >= 16u64 {
+        let t: u64 = len - 16u64
+        std.simd.u8x16.store(std.simd.u8x16.load(src, from), mut dst, wp)
+        std.simd.u8x16.store(std.simd.u8x16.load(src, from + t), mut dst, wp + t)
+    } else if len >= 8u64 {
+        let t: u64 = len - 8u64
+        std.bytes.store_u64_le_slice(mut dst, wp, std.bytes.load_u64_le(src, from))
+        std.bytes.store_u64_le_slice(mut dst, wp + t, std.bytes.load_u64_le(src, from + t))
+    } else if len >= 4u64 {
+        let t: u64 = len - 4u64
+        std.bytes.store_u32_le_slice(mut dst, wp, std.bytes.load_u32_le(src, from))
+        std.bytes.store_u32_le_slice(mut dst, wp + t, std.bytes.load_u32_le(src, from + t))
+    } else {
+        let i: u64 = 0u64
+        while i < len { dst[wp + i] = src[from + i]; i = i + 1u64 }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn write_gap_and_repl_slow(
+    mut dst: [u8], wp: u64, src: [u8], pos: u64, gap: u64, rv: simd<u8, 32>, rlen: u64,
+) -> u64 {
+    copy_slice_exact(mut dst, wp, src, pos, gap)
+    let wp2: u64 = wp + gap
+    if rlen > 0u64 && wp2 <= dst.len && dst.len - wp2 >= 32u64 { std.simd.u8x32.store(rv, mut dst, wp2) }
+    wp2 + rlen
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_gap_and_repl32(
+    mut dst: [u8], wp: u64, src: [u8], pos: u64, gap: u64, rv: simd<u8, 32>, rlen: u64,
+) -> u64 {
+    if gap <= 32u64 && pos <= src.len && src.len - pos >= 32u64 && wp <= dst.len && dst.len - wp >= 64u64 {
+        std.simd.u8x32.store(std.simd.u8x32.load(src, pos), mut dst, wp)
+        let wp2: u64 = wp + gap
+        if rlen > 0u64 { std.simd.u8x32.store(rv, mut dst, wp2) }
+        wp2 + rlen
+    } else if gap <= 64u64 && pos <= src.len && src.len - pos >= 64u64 && wp <= dst.len && dst.len - wp >= 96u64 {
+        std.simd.u8x32.store(std.simd.u8x32.load(src, pos), mut dst, wp)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, pos + 32u64), mut dst, wp + 32u64)
+        let wp2: u64 = wp + gap
+        if rlen > 0u64 { std.simd.u8x32.store(rv, mut dst, wp2) }
+        wp2 + rlen
+    } else {
+        write_gap_and_repl_slow(mut dst, wp, src, pos, gap, rv, rlen)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_slice32(mut dst: [u8], wp: u64, src: [u8], from: u64, len: u64) -> u64 {
+    if len <= 32u64 && from <= src.len && src.len - from >= 32u64 && wp <= dst.len && dst.len - wp >= 32u64 {
+        std.simd.u8x32.store(std.simd.u8x32.load(src, from), mut dst, wp)
+    } else {
+        copy_slice_exact(mut dst, wp, src, from, len)
+    }
+    wp + len
+}
+
+pub fn push_engine_repl(mut out: std.bytes.Bytes, engine: Engine, orig: [u8], sp: regex.Span, caps: Vec<regex.Captures>, idx: u64) {
+    match engine {
+        Engine.Fixed { repl, .. } => out.push_str(repl),
+        Engine.FixedCi { repl, .. } => out.push_str(repl),
+        Engine.LineLit { repl, .. } => out.push_str(repl),
+        Engine.ClassRange { repl, .. } => out.push_str(repl),
+        Engine.ClassAscii { repl, .. } => out.push_str(repl),
+        Engine.PivotPair { pivot, parts, .. } => push_pivot_parts(mut out, parts, orig, sp.lo, std.bytes.find_byte(orig, sp.lo, sp.hi, pivot), sp.hi),
+        Engine.PivotAscii { pivot, parts, .. } => if idx < caps.len() {
+            push_cap_parts(mut out, parts, orig, caps[idx])
+        } else {
+            push_pivot_parts(mut out, parts, orig, sp.lo, std.bytes.find_byte(orig, sp.lo, sp.hi, pivot), sp.hi)
+        },
+        Engine.LitChain { lead, seg_cnt, c_lo, c_hi, seg_cap, seps, parts, .. } => push_litchain_parts(mut out, orig, sp.lo, sp.hi, lead.len, seg_cnt, c_lo, c_hi, seg_cap, seps, parts),
+        Engine.Regex { template, .. } => for p in template {
+            match p { ReplPart.Literal { text } => out.push_str(text), ReplPart.FullMatch => out.push_bytes(orig[sp.lo..sp.hi]) }
+        },
+        Engine.RegexCap { parts, .. } => push_cap_parts(mut out, parts, orig, caps[idx]),
+    }
+}
+
+priv fn can_stream_engine(engine: Engine) -> bool {
+    match engine {
+        Engine.Fixed { needle, .. } => needle.len > 0u64,
+        Engine.FixedCi { needle_lo, .. } => needle_lo.len > 0u64,
+        Engine.Regex { meta, .. } => meta.line_safe,
+        Engine.RegexCap { meta, .. } => meta.line_safe,
+        _ => true,
+    }
+}
+
+priv fn engine_can_match_empty(engine: Engine) -> bool {
+    match engine {
+        Engine.Fixed { needle, .. } => needle.len == 0u64,
+        Engine.Regex { meta, .. } => meta.can_match_empty,
+        Engine.RegexCap { meta, .. } => meta.can_match_empty,
+        _ => false,
+    }
+}
+
+priv fn rfind_nl_end(d: [u8], min_pos: u64) -> u64 {
+    if min_pos >= d.len { return 0u64 }
+    match std.bytes.rfind_byte(d[min_pos..d.len], NL) {
+        .Some(off) => min_pos + off + 1u64,
+        .None => 0u64,
+    }
+}
+
+@derive(Copy)
+priv struct StreamRes { count: u64, consumed: u64, out_len: u64 = 0u64, used_out: bool, set_pending_eof: bool }
+
+priv fn empty_stream_res() -> StreamRes {
+    StreamRes { count: 0u64, consumed: 0u64, out_len: 0u64, used_out: false, set_pending_eof: false }
+}
+
+priv fn line_chunk_end(d: [u8], eof: bool, no_nl_to: u64) -> Option<u64> {
+    let slice_end: u64 = if eof { d.len } else { rfind_nl_end(d, no_nl_to) }
+    if !eof && slice_end == 0u64 { .None } else { .Some(slice_end) }
+}
+
+@inline
+priv fn line_buf_step(cnt: u64, slice_end: u64, written: u64) -> StreamRes {
+    StreamRes { count: cnt, consumed: slice_end, out_len: written, used_out: cnt > 0u64, set_pending_eof: false }
+}
+
+@inline
+priv fn finish_line_regex_step(cnt: u64, slice_end: u64, strip: bool, can_match_empty: bool, mut out_buf: std.bytes.Bytes) -> StreamRes {
+    if cnt > 0u64 && strip { out_buf.push_byte(NL) }
+    StreamRes { count: cnt, consumed: slice_end, out_len: if cnt > 0u64 { out_buf.len() } else { 0u64 }, used_out: cnt > 0u64, set_pending_eof: strip && can_match_empty }
+}
+
+/// Patches `input` in place when `engine` supports equal-length direct mutation (non-empty `Fixed`,
+/// non-empty `FixedCi` when no `U+017F`/`U+212A` fallback applies, `LineLit`, `PivotPair` with a
+/// single-byte swap, or `PivotAscii` with a single-byte swap on ASCII); returns `.None` otherwise.
+priv fn try_patch_in_place(engine: Engine, mut input: std.bytes.Bytes, max_repl: u64) -> Option<u64> {
+    match engine {
+        Engine.Fixed { needle, repl, whole_word, k1, k2, c1, c2 } if needle.len > 0u64 && repl.len == needle.len =>
+            .Some(patch_fixed_in_place(mut input, needle, k1, k2, c1, c2, repl, whole_word, max_repl)),
+        Engine.FixedCi { needle_lo, repl, whole_word, has_ks, k1, k2, c1, m1, c2, m2, .. }
+            if needle_lo.len > 0u64 && repl.len == needle_lo.len && (!has_ks || !has_ks_utf8(input.view_of())) =>
+            .Some(patch_fixed_ci_chunk(mut input, if input.len() >= needle_lo.len { input.len() - needle_lo.len + 1u64 } else { 0u64 }, input.len(), needle_lo, k1, k2, c1, m1, c2, m2, repl, if whole_word { WordEdge.Boundary { prev_word: false } } else { WordEdge.Any }, max_repl).0.count),
+        Engine.LineLit { needle, repl, start, end, k1, k2, c1, c2 } if repl.len == needle.len =>
+            .Some(patch_line_lit_in_place(mut input, input.len(), needle, start, end, k1, k2, c1, c2, repl, max_repl)),
+        Engine.PivotPair { l_lo, l_hi, r_lo, r_hi, pivot, swap_byte: .Some(rb), .. } =>
+            .Some(patch_pivot_byte_in_place(mut input, input.len(), l_lo, l_hi, pivot, r_lo, r_hi, rb, max_repl)),
+        Engine.PivotAscii { l_lo, l_hi, r_lo, r_hi, pivot, swap_byte: .Some(rb), .. } if std.bytes.is_ascii(input.view_of()) =>
+            .Some(patch_pivot_byte_in_place(mut input, input.len(), l_lo, l_hi, pivot, r_lo, r_hi, rb, max_repl)),
+        _ => .None,
+    }
+}
+
+priv fn step_stream_chunk(
+    engine: Engine, mut in_buf: std.bytes.Bytes, eof: bool, no_nl_to: u64, rem: u64, mut prev_word: bool,
+    mut hits_buf: buf<u64>, mut pike_work: Option<regex.PikeWork>, mut re_scratch: ReplaceScratch,
+    mut out_buf: std.bytes.Bytes,
+) -> StreamRes {
+    if engine is Engine.Fixed { needle, repl, whole_word, k1, k2, c1, c2 } {
+        return step_fixed_chunk(mut in_buf, eof, rem, mut prev_word, needle, repl, whole_word, k1, k2, c1, c2, mut hits_buf, mut out_buf)
+    }
+    if engine is Engine.FixedCi { needle_lo, repl, whole_word, has_ks: false, k1, k2, c1, m1, c2, m2, .. } {
+        return step_fixed_ci_chunk(mut in_buf, eof, rem, mut prev_word, needle_lo, repl, whole_word, k1, k2, c1, m1, c2, m2, mut hits_buf, mut out_buf)
+    }
+    let .Some(slice_end) = line_chunk_end(in_buf.view_of(), eof, no_nl_to) else {
+        return empty_stream_res()
+    }
+    match engine {
+        Engine.Fixed { .. } => empty_stream_res(),
+        Engine.FixedCi { needle_lo, repl, whole_word, k1, k2, c1, m1, c2, m2, fallback, .. } => {
+            if slice_end == 0u64 { return empty_stream_res() }
+            if !has_ks_utf8(in_buf.view_of()[0..slice_end]) {
+                let starts: u64 = if slice_end >= needle_lo.len { slice_end - needle_lo.len + 1u64 } else { 0u64 }
+                let edge: WordEdge = if whole_word { WordEdge.Boundary { prev_word: false } } else { WordEdge.Any }
+                if repl.len == needle_lo.len {
+                    let (step, _) = patch_fixed_ci_chunk(mut in_buf, starts, slice_end, needle_lo, k1, k2, c1, m1, c2, m2, repl, edge, rem)
+                    return StreamRes { count: step.count, consumed: slice_end, out_len: 0u64, used_out: false, set_pending_eof: false }
+                }
+                let d: [u8] = in_buf.view_of()
+                let (step, written) = replace_fixed_ci_chunk_buf(d[0..slice_end], starts, slice_end, needle_lo, k1, k2, c1, m1, c2, m2, repl, edge, rem, mut hits_buf, mut out_buf)
+                return line_buf_step(step.count, slice_end, written)
+            }
+            if fallback is Option.Some(matcher) {
+                let tpl: Vec<ReplPart> = if repl.len > 0u64 { [ReplPart.Literal { text: repl.clone() }] } else { Vec.new() }
+                let cnt: u64 = replace_regex_into(matcher, Option.None, !whole_word, tpl, in_buf.view_of()[0..slice_end], rem, mut re_scratch, mut out_buf)
+                line_buf_step(cnt, slice_end, if cnt > 0u64 { out_buf.len() } else { 0u64 })
+            } else { empty_stream_res() }
+        },
+        Engine.LineLit { needle, repl, start, end, k1, k2, c1, c2 } => {
+            if slice_end == 0u64 { return empty_stream_res() }
+            if repl.len == needle.len {
+                let cnt: u64 = patch_line_lit_in_place(mut in_buf, slice_end, needle, start, end, k1, k2, c1, c2, repl, rem)
+                return StreamRes { count: cnt, consumed: slice_end, out_len: 0u64, used_out: false, set_pending_eof: false }
+            }
+            let cnt: u64 = replace_line_lit_into(in_buf.view_of()[0..slice_end], needle, start, end, k1, k2, c1, c2, repl, rem, mut hits_buf, mut out_buf)
+            line_buf_step(cnt, slice_end, if cnt > 0u64 { out_buf.len() } else { 0u64 })
+        },
+        Engine.LitChain { lead, k1, k2, c1, c2, seg_cnt, c_lo, c_hi, seg_cap, seps, parts, min_len } => {
+            if slice_end == 0u64 { return empty_stream_res() }
+            let cnt: u64 = replace_litchain_into(in_buf.view_of()[0..slice_end], lead, k1, k2, c1, c2, seg_cnt, c_lo, c_hi, seg_cap, seps, parts, min_len, rem, mut out_buf)
+            line_buf_step(cnt, slice_end, if cnt > 0u64 { out_buf.len() } else { 0u64 })
+        },
+        Engine.ClassRange { lo, hi, repl } => {
+            if slice_end == 0u64 { return empty_stream_res() }
+            let d: [u8] = in_buf.view_of()
+            let (cnt, written) = replace_class_range_buf(d[0..slice_end], lo, hi, repl, rem, mut out_buf)
+            line_buf_step(cnt, slice_end, written)
+        },
+        Engine.ClassAscii { lo, hi, repl } => {
+            if slice_end == 0u64 { return empty_stream_res() }
+            let d: [u8] = in_buf.view_of()
+            let (cnt, written) = replace_class_ascii_buf(d[0..slice_end], lo, hi, repl, rem, mut out_buf)
+            line_buf_step(cnt, slice_end, written)
+        },
+        Engine.PivotPair { l_lo, l_hi, r_lo, r_hi, pivot, swap_byte, parts } =>
+            step_pivot_chunk(mut in_buf, slice_end, l_lo, l_hi, pivot, r_lo, r_hi, swap_byte, parts, rem, mut out_buf),
+        Engine.PivotAscii { l_lo, l_hi, r_lo, r_hi, pivot, swap_byte, parts, matcher, pike, tpl_len, meta } => {
+            if slice_end == 0u64 { return empty_stream_res() }
+            if std.bytes.is_ascii(in_buf.view_of()[0..slice_end]) {
+                return step_pivot_chunk(mut in_buf, slice_end, l_lo, l_hi, pivot, r_lo, r_hi, swap_byte, parts, rem, mut out_buf)
+            }
+            let cnt: u64 = step_cap_with_work(matcher, pike, parts, tpl_len, "", meta.span_local, Option.None, in_buf.view_of()[0..slice_end], rem, mut pike_work, mut re_scratch, mut out_buf)
+            line_buf_step(cnt, slice_end, if cnt > 0u64 { out_buf.len() } else { 0u64 })
+        },
+        Engine.Regex { matcher, choice_pike, template, meta } => {
+            let strip: bool = !eof && meta.strip_nl && slice_end > 0u64
+            let seg_end: u64 = if strip { slice_end - 1u64 } else { slice_end }
+            let d: [u8] = in_buf.view_of()
+            let cnt: u64 = replace_regex_into(matcher, choice_pike, meta.span_local, template, d[0..seg_end], rem, mut re_scratch, mut out_buf)
+            finish_line_regex_step(cnt, slice_end, strip, meta.can_match_empty, mut out_buf)
+        },
+        Engine.RegexCap { matcher, pike, parts, tpl_len, lead, meta, cap1_wrap } => {
+            let strip: bool = !eof && meta.strip_nl && slice_end > 0u64
+            let seg_end: u64 = if strip { slice_end - 1u64 } else { slice_end }
+            let d: [u8] = in_buf.view_of()
+            let cnt: u64 = step_cap_with_work(matcher, pike, parts, tpl_len, lead, meta.span_local, cap1_wrap, d[0..seg_end], rem, mut pike_work, mut re_scratch, mut out_buf)
+            finish_line_regex_step(cnt, slice_end, strip, meta.can_match_empty, mut out_buf)
+        },
+    }
+}
+
+priv fn step_pivot_chunk(
+    mut in_buf: std.bytes.Bytes, slice_end: u64,
+    l_lo: u64, l_hi: u64, pivot: u8, r_lo: u64, r_hi: u64,
+    swap_byte: Option<u8>, parts: Vec<CapPart>, rem: u64, mut out_buf: std.bytes.Bytes,
+) -> StreamRes {
+    if slice_end == 0u64 { return empty_stream_res() }
+    if swap_byte is .Some(rb) {
+        let cnt: u64 = patch_pivot_byte_in_place(mut in_buf, slice_end, l_lo, l_hi, pivot, r_lo, r_hi, rb, rem)
+        return StreamRes { count: cnt, consumed: slice_end, out_len: 0u64, used_out: false, set_pending_eof: false }
+    }
+    let d: [u8] = in_buf.view_of()
+    let (cnt, written) = replace_pivot_buf(d[0..slice_end], l_lo, l_hi, pivot, r_lo, r_hi, parts, rem, mut out_buf)
+    line_buf_step(cnt, slice_end, written)
+}
+
+priv fn step_cap_with_work(
+    matcher: regex.Matcher, pike: regex.Pike, parts: Vec<CapPart>, tpl_len: u64, lead: str,
+    span_local: bool, cap1_wrap: Option<(u64, u64)>, input: [u8], rem: u64,
+    mut pike_work: Option<regex.PikeWork>, mut re_scratch: ReplaceScratch, mut out_buf: std.bytes.Bytes,
+) -> u64 {
+    let pw: Option<regex.PikeWork> = move pike_work
+    match move pw {
+        .Some(value) => {
+            let w: regex.PikeWork = move value
+            let c: u64 = replace_captures_into(matcher, pike, parts, tpl_len, lead, span_local, cap1_wrap, input, rem, mut w, mut re_scratch, mut out_buf)
+            pike_work = .Some(move w)
+            c
+        },
+        .None => { pike_work = .None; 0u64 },
+    }
+}
+
+priv fn preview_engine(
+    engine: Engine, input: [u8], max_repl: u64, mut sc: ReplaceScratch,
+) -> ReplaceOut {
+    match engine {
+        Engine.Fixed { needle, repl, whole_word, k1, k2, c1, c2 } => {
+            if needle.len == 0u64 { return replace_empty_needle(input, repl, max_repl, false) }
+            preview_out(collect_fixed_spans(input, needle, k1, k2, c1, c2, whole_word, max_repl))
+        },
+        Engine.FixedCi { needle_lo, whole_word, has_ks, k1, k2, c1, m1, c2, m2, fallback, .. } => {
+            if has_ks && has_ks_utf8(input) && fallback is Option.Some(matcher) {
+                let spans: buf<regex.Span> = std.buf.new<regex.Span>()
+                collect_regex_spans_into(matcher, Option.None, !whole_word, input, max_repl, mut sc.raw, mut sc.regex, mut spans)
+                return preview_out(move spans)
+            }
+            preview_out(collect_fixed_ci_spans(input, needle_lo, k1, k2, c1, m1, c2, m2, whole_word, max_repl))
+        },
+        Engine.LineLit { needle, start, end, k1, k2, c1, c2, .. } =>
+            preview_out(collect_line_lit_spans(input, needle, start, end, k1, k2, c1, c2, max_repl)),
+        Engine.LitChain { lead, k1, k2, c1, c2, seg_cnt, c_lo, c_hi, seg_cap, seps, .. } =>
+            preview_out(collect_litchain_spans(input, lead, k1, k2, c1, c2, seg_cnt, c_lo, c_hi, seg_cap, seps, max_repl)),
+        Engine.ClassRange { lo, hi, .. } =>
+            preview_out(collect_class_spans(input, max_repl, |b: u8| -> bool { b >= lo && b <= hi })),
+        Engine.ClassAscii { lo, hi, .. } =>
+            preview_out(collect_class_spans(input, max_repl, |b: u8| -> bool { ascii_bits_has(lo, hi, b) })),
+        Engine.PivotPair { l_lo, l_hi, r_lo, r_hi, pivot, .. } =>
+            preview_out(collect_pivot_spans(input, l_lo, l_hi, pivot, r_lo, r_hi, max_repl)),
+        Engine.PivotAscii { l_lo, l_hi, r_lo, r_hi, pivot, matcher, pike, meta, .. } => if std.bytes.is_ascii(input) {
+            preview_out(collect_pivot_spans(input, l_lo, l_hi, pivot, r_lo, r_hi, max_repl))
+        } else {
+            preview_captures(matcher, pike, "", meta.span_local, input, max_repl, mut sc)
+        },
+        Engine.Regex { matcher, choice_pike, meta, .. } => {
+            let spans: buf<regex.Span> = std.buf.new<regex.Span>()
+            collect_regex_spans_into(matcher, choice_pike, meta.span_local, input, max_repl, mut sc.raw, mut sc.regex, mut spans)
+            preview_out(move spans)
+        },
+        Engine.RegexCap { matcher, pike, lead, meta, .. } =>
+            preview_captures(matcher, pike, lead, meta.span_local, input, max_repl, mut sc),
+    }
+}
+
+priv fn apply_engine_into(
+    engine: Engine, input: [u8], max_repl: u64, mut sc: ReplaceScratch, mut out: std.bytes.Bytes,
+) -> u64 {
+    match engine {
+        Engine.Fixed { needle, repl, whole_word, k1, k2, c1, c2 } =>
+            replace_fixed_into(input, needle, k1, k2, c1, c2, repl, whole_word, max_repl, mut out),
+        Engine.FixedCi { needle_lo, repl, whole_word, has_ks, k1, k2, c1, m1, c2, m2, fallback } => {
+            if has_ks && has_ks_utf8(input) && fallback is Option.Some(matcher) {
+                let tpl: Vec<ReplPart> = if repl.len > 0u64 { [ReplPart.Literal { text: repl.clone() }] } else { Vec.new() }
+                return replace_regex_into(matcher, Option.None, !whole_word, tpl, input, max_repl, mut sc, mut out)
+            }
+            if needle_lo.len == 0u64 || input.len < needle_lo.len { return 0u64 }
+            let hits: buf<u64> = std.buf.new<u64>()
+            let (step, written) = replace_fixed_ci_chunk_buf(input, input.len - needle_lo.len + 1u64, input.len, needle_lo, k1, k2, c1, m1, c2, m2, repl, if whole_word { WordEdge.Boundary { prev_word: false } } else { WordEdge.Any }, max_repl, mut hits, mut out)
+            if step.count > 0u64 { out.truncate(written) }
+            step.count
+        },
+        Engine.LineLit { needle, repl, start, end, k1, k2, c1, c2 } => {
+            let hits: buf<u64> = std.buf.new<u64>()
+            replace_line_lit_into(input, needle, start, end, k1, k2, c1, c2, repl, max_repl, mut hits, mut out)
+        },
+        Engine.LitChain { lead, k1, k2, c1, c2, seg_cnt, c_lo, c_hi, seg_cap, seps, parts, min_len } =>
+            replace_litchain_into(input, lead, k1, k2, c1, c2, seg_cnt, c_lo, c_hi, seg_cap, seps, parts, min_len, max_repl, mut out),
+        Engine.ClassRange { lo, hi, repl } =>
+            replace_class_range_into(input, lo, hi, repl, max_repl, mut out),
+        Engine.ClassAscii { lo, hi, repl } =>
+            replace_class_ascii_into(input, lo, hi, repl, max_repl, mut out),
+        Engine.PivotPair { l_lo, l_hi, r_lo, r_hi, pivot, parts, .. } =>
+            replace_pivot_into(input, l_lo, l_hi, pivot, r_lo, r_hi, parts, max_repl, mut out),
+        Engine.PivotAscii { l_lo, l_hi, r_lo, r_hi, pivot, parts, matcher, pike, tpl_len, meta, .. } => if std.bytes.is_ascii(input) {
+            replace_pivot_into(input, l_lo, l_hi, pivot, r_lo, r_hi, parts, max_repl, mut out)
+        } else {
+            let w: regex.PikeWork = pike.work()
+            replace_captures_into(matcher, pike, parts, tpl_len, "", meta.span_local, Option.None, input, max_repl, mut w, mut sc, mut out)
+        },
+        Engine.Regex { matcher, choice_pike, template, meta } =>
+            replace_regex_into(matcher, choice_pike, meta.span_local, template, input, max_repl, mut sc, mut out),
+        Engine.RegexCap { matcher, pike, parts, tpl_len, lead, meta, cap1_wrap } => {
+            let w: regex.PikeWork = pike.work()
+            replace_captures_into(matcher, pike, parts, tpl_len, lead, meta.span_local, cap1_wrap, input, max_repl, mut w, mut sc, mut out)
+        },
+    }
+}
+
+/// Non-overlapping left-to-right replace; allocates no output buffer when `count == 0` or `Preview`.
+priv fn replace_bytes(engine: Engine, input: [u8], max_repl: u64, mode: WorkMode) -> ReplaceOut {
+    let sc: ReplaceScratch = ReplaceScratch.for_engine(engine)
+    replace_bytes_scratch(engine, input, max_repl, mode, mut sc)
+}
+
+/// Like [[replace_bytes]], reusing `sc`'s span and regex scratch buffers across calls.
+pub fn replace_bytes_scratch(
+    engine: Engine, input: [u8], max_repl: u64, mode: WorkMode, mut sc: ReplaceScratch,
+) -> ReplaceOut {
+    if engine is Engine.Fixed { needle, repl, .. } && needle.len == 0u64 {
+        return replace_empty_needle(input, repl, max_repl, mode is WorkMode.Apply)
+    }
+    if mode is WorkMode.Preview {
+        return preview_engine(engine, input, max_repl, mut sc)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let count: u64 = apply_engine_into(engine, input, max_repl, mut sc, mut out)
+    apply_out(move out, count)
+}

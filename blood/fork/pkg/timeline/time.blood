@@ -1,0 +1,541 @@
+/// Exact nanosecond timebase, rational frame and shutter math, choreographic `Span` / `Stagger`
+/// combinators, and pure scalar envelopes over that time (`ramp`, `smoother`, `flash`, motion
+/// looseness). Everything here is deterministic, allocation-free and free of capabilities.
+namespace timeline
+
+pub const NS_PER_MS: u64 = 1_000_000
+pub const NS_PER_S: u64 = 1_000_000_000
+
+/// Converts `n` milliseconds to exact nanoseconds (saturating at `u64.MAX`).
+@inline
+pub fn ms(n: u64) -> u64 { std.u64.saturating_mul(n, NS_PER_MS) }
+
+/// Converts `s` seconds to exact nanoseconds (clamping non-positive / NaN to 0).
+@inline
+pub fn sec(s: f64) -> u64 {
+    if !(s > 0.0) { 0 } else { (s * NS_PER_S.to_f64() + 0.5).to_u64() }
+}
+
+/// Output frame rate (1..=240 fps).
+pub type Fps = u32 where self >= 1 && self <= 240
+
+/// Sub-frame shutter accumulation count (1 = crisp single sample; 2..=16 = linear-light motion blur).
+pub type SubSamples = u8 where self >= 1 && self <= 16
+
+/// Shutter angle in degrees (0..=360; 180 = standard half-frame cinema shutter).
+pub type ShutterDeg = u16 where self <= 360
+
+/// Temporal shutter exposure kernel used to weight sub-frame samples inside a frame window.
+@derive(Eq, Show, Copy)
+pub enum ShutterKernel {
+    /// Uniform box window (`w(u) = 1.0`).
+    Box
+    /// Rotary-blade trapezoid window with feathered entry/exit ramps (`r = max(0.20, 1/n)`).
+    Trapezoid
+    /// Raised-cosine Hann window (`w(u) = sin^2(pi * u)`, -31.5 dB first sidelobe).
+    Hann
+}
+
+/// Why a timebase, edit clock or time ramp refused its input.
+@derive(Eq, Show)
+pub enum Error {
+    /// A timebase, capture, take, speed change or ramp would break the clock's contract.
+    Timeline { detail: str }
+}
+
+/// Strictly positive canonical rational frame rate (`num / den` frames per second).
+/// Reduced by `gcd(num, den)` on construction so `num >= 1`, `den >= 1`, and `gcd(num, den) == 1`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Timebase {
+    priv num: u64
+    priv den: u64
+}
+
+/// Standard NTSC film frame rate (`24000 / 1001` fps).
+pub const Timebase.NTSC_23_976: Timebase = Timebase { num: 24_000, den: 1_001 }
+
+/// Standard NTSC video frame rate (`30000 / 1001` fps).
+pub const Timebase.NTSC_29_97: Timebase = Timebase { num: 30_000, den: 1_001 }
+
+/// Standard NTSC high frame rate (`60000 / 1001` fps).
+pub const Timebase.NTSC_59_94: Timebase = Timebase { num: 60_000, den: 1_001 }
+
+impl Ord for Timebase {
+    @inline
+    fn cmp(a: Self, b: Self) -> Ordering {
+        cmp_wide(a.num.mul_wide(b.den), b.num.mul_wide(a.den))
+    }
+
+    @inline
+    fn unordered(_v: Self) -> bool { false }
+}
+
+priv fn gcd_u64(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+@inline
+priv fn cmp_wide(a: std.u64.Wide, b: std.u64.Wide) -> Ordering {
+    if a.hi < b.hi {
+        Ordering.Less
+    } else if a.hi > b.hi {
+        Ordering.Greater
+    } else if a.lo < b.lo {
+        Ordering.Less
+    } else if a.lo > b.lo {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+@inline
+priv fn cmp_u192(a: (u64, u64, u64), b: (u64, u64, u64)) -> Ordering {
+    if a.0 < b.0 {
+        Ordering.Less
+    } else if a.0 > b.0 {
+        Ordering.Greater
+    } else if a.1 < b.1 {
+        Ordering.Less
+    } else if a.1 > b.1 {
+        Ordering.Greater
+    } else if a.2 < b.2 {
+        Ordering.Less
+    } else if a.2 > b.2 {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+@inline
+priv fn mul_wide_u64(w: std.u64.Wide, c: u64) -> (u64, u64, u64) {
+    let lo = w.lo.mul_wide(c)
+    let hi = w.hi.mul_wide(c)
+    let (p1, carry) = std.u64.add_carry(hi.lo, lo.hi, 0)
+    (hi.hi + carry, p1, lo.lo)
+}
+
+/// Exact `floor(a * b * c / d)` for `d > 0`, returning `.None` if the quotient exceeds `u64.MAX`.
+priv fn mul_div3_floor(a: u64, b: u64, c: u64, d: u64) -> Option<u64> {
+    if a == 0 || b == 0 || c == 0 {
+        return .Some(0)
+    }
+    let (p2, p1, p0) = mul_wide_u64(a.mul_wide(b), c)
+    if p2 != 0 || p1 >= d {
+        return .None
+    }
+    try { .Some(std.u64.div_rem_wide(std.u64.Wide { hi: p1, lo: p0 }, d)?.0) } catch {
+        std.DivByZero {} => .None
+        std.Overflow {} => .None
+    }
+}
+
+/// Exact `floor(x / d)` for 128-bit unsigned `x` and `d > 0`, returning `.None` on `u64` overflow.
+priv fn div_wide_floor(x: std.u64.Wide, d: std.u64.Wide) -> Option<u64> {
+    if d.hi == 0 {
+        return try { .Some(std.u64.div_rem_wide(x, d.lo)?.0) } catch {
+            std.DivByZero {} => .None
+            std.Overflow {} => .None
+        }
+    }
+    if cmp_wide(x, d) == Ordering.Less {
+        return .Some(0)
+    }
+    // Since `d >= 2^64` and `x < 2^128`, the exact quotient fits in `u64`.
+    // Normalizing so `dn_hi >= 2^63` ensures `x2 < dn_hi` and `q - 2 <= floor(x / d) <= q`.
+    let s = d.hi.leading_zeros()
+    let dn_hi = if s == 0 { d.hi } else { (d.hi << s) | (d.lo >> (64 - s)) }
+    let x2 = if s == 0 { 0u64 } else { x.hi >> (64 - s) }
+    let x1 = if s == 0 { x.hi } else { (x.hi << s) | (x.lo >> (64 - s)) }
+    let q = try { std.u64.div_rem_wide(std.u64.Wide { hi: x2, lo: x1 }, dn_hi)?.0 } catch {
+        std.DivByZero {} => 0
+        std.Overflow {} => std.u64.MAX
+    }
+    let target = (0u64, x.hi, x.lo)
+    while cmp_u192(mul_wide_u64(d, q), target) == Ordering.Greater {
+        q -= 1
+    }
+    .Some(q)
+}
+
+priv fn ns_to_frame_opt(tb: Timebase, t_ns: u64) -> Option<u64> {
+    // `(t_ns + 1) * num - 1 = t_ns * num + (num - 1)` fits in 128 bits even when both are `u64.MAX`.
+    let prod = t_ns.mul_wide(tb.num)
+    let (lo, carry) = std.u64.add_carry(prod.lo, tb.num - 1, 0)
+    let numer = std.u64.Wide { hi: prod.hi + carry, lo }
+    div_wide_floor(numer, tb.den.mul_wide(NS_PER_S))
+}
+
+/// Constructs a canonical rational timebase `num / den` frames per second.
+/// Fails `Error.Timeline` when `num == 0` or `den == 0`.
+pub fn Timebase.new(num: u64, den: u64) -> Timebase fails { Error } {
+    if num == 0 || den == 0 {
+        fail Error.Timeline { detail: "timebase numerator and denominator must be nonzero" }
+    }
+    let g = gcd_u64(num, den)
+    Timebase { num: num / g, den: den / g }
+}
+
+/// Converts a refined integer frame rate `fps` to the canonical timebase `fps / 1`.
+@inline
+pub fn Timebase.from_fps(fps: Fps) -> Timebase {
+    Timebase { num: fps.to_u64(), den: 1 }
+}
+
+/// Canonical reduced numerator (frames).
+@inline
+pub fn Timebase.num(tb: Timebase) -> u64 { tb.num }
+
+/// Canonical reduced denominator (seconds).
+@inline
+pub fn Timebase.den(tb: Timebase) -> u64 { tb.den }
+
+/// Exact drift-free timestamp for `frame`: `floor(frame * den * 1_000_000_000 / num)`.
+/// Fails `Error.Timeline` when the result exceeds `std.u64.MAX`.
+pub fn Timebase.frame_to_ns_checked(tb: Timebase, frame: u64) -> u64 fails { Error } {
+    let .Some(ns) = mul_div3_floor(frame, tb.den, NS_PER_S, tb.num) else {
+        fail Error.Timeline { detail: "frame timestamp overflows u64" }
+    }
+    ns
+}
+
+/// Exact drift-free timestamp for `frame`: `floor(frame * den * 1_000_000_000 / num)`,
+/// saturating at `std.u64.MAX`.
+pub fn Timebase.frame_to_ns(tb: Timebase, frame: u64) -> u64 {
+    mul_div3_floor(frame, tb.den, NS_PER_S, tb.num) ?? std.u64.MAX
+}
+
+/// Exact floored duration of one frame (`floor(den * 1_000_000_000 / num)`).
+/// Fails `Error.Timeline` when the result exceeds `std.u64.MAX`.
+pub fn Timebase.frame_step_ns_checked(tb: Timebase) -> u64 fails { Error } {
+    tb.frame_to_ns_checked(1)?
+}
+
+/// Exact floored duration of one frame (`floor(den * 1_000_000_000 / num)`),
+/// saturating at `std.u64.MAX`.
+pub fn Timebase.frame_step_ns(tb: Timebase) -> u64 {
+    tb.frame_to_ns(1)
+}
+
+/// Last frame whose exact floored nanosecond boundary is `<= t_ns`:
+/// `floor(((t_ns + 1) * num - 1) / (den * 1_000_000_000))`.
+/// Fails `Error.Timeline` when the result exceeds `std.u64.MAX`.
+pub fn Timebase.ns_to_frame_checked(tb: Timebase, t_ns: u64) -> u64 fails { Error } {
+    let .Some(frame) = ns_to_frame_opt(tb, t_ns) else {
+        fail Error.Timeline { detail: "frame index overflows u64" }
+    }
+    frame
+}
+
+/// Last frame whose exact floored nanosecond boundary is `<= t_ns`, saturating at `std.u64.MAX`.
+pub fn Timebase.ns_to_frame(tb: Timebase, t_ns: u64) -> u64 {
+    ns_to_frame_opt(tb, t_ns) ?? std.u64.MAX
+}
+
+/// Total frame count covering `duration_ns` (at least 1 frame).
+/// Fails `Error.Timeline` when the count exceeds `std.u64.MAX`.
+pub fn Timebase.total_frames_for_checked(tb: Timebase, duration_ns: u64) -> u64 fails { Error } {
+    if duration_ns == 0 {
+        1
+    } else {
+        let last = tb.ns_to_frame_checked(duration_ns - 1)?
+        try { last.checked_add(1)? } catch {
+            std.Overflow {} => fail Error.Timeline { detail: "frame count overflows u64" }
+        }
+    }
+}
+
+/// Total frame count covering `duration_ns` (at least 1 frame), saturating at `std.u64.MAX`.
+pub fn Timebase.total_frames_for(tb: Timebase, duration_ns: u64) -> u64 {
+    if duration_ns == 0 { 1 } else { std.u64.saturating_add(tb.ns_to_frame(duration_ns - 1), 1) }
+}
+
+@inline
+priv fn clamp01(x: f32) -> f32 {
+    if !(x > 0.0) { 0.0 } else if x >= 1.0 { 1.0 } else { x }
+}
+
+/// Maps a finite `f64` to a contiguous order-preserving `u64` key, collapsing `-0.0` to `+0.0`.
+@inline
+priv fn f64_order_key(x: f64) -> u64 {
+    let b = x.to_bits()
+    if (b & std.f64.SIGN) != 0 { (~b) + 1 } else { b | std.f64.SIGN }
+}
+
+/// Inverts `f64_order_key` for finite keys, normalizing `-0.0` to `+0.0`.
+@inline
+priv fn f64_from_order_key(k: u64) -> f64 {
+    let b = if (k & std.f64.SIGN) != 0 { k ^ std.f64.SIGN } else { ~(k - 1) }
+    std.f64.from_bits(b)
+}
+
+/// Earliest finite `f64` in `(lo, hi]` with `!before(t)` for a monotone predicate `before`,
+/// converging to 1 ULP in at most 64 steps without midpoint overflow or stalling.
+priv fn bisect_first_f64(lo: f64, hi: f64, before: f64 -> bool) -> f64 {
+    let lo_k = f64_order_key(lo)
+    let hi_k = f64_order_key(hi)
+    if hi_k <= lo_k { return f64_from_order_key(hi_k) }
+    while hi_k - lo_k > 1 {
+        let mid_k = lo_k + (hi_k - lo_k) / 2
+        if before(f64_from_order_key(mid_k)) { lo_k = mid_k } else { hi_k = mid_k }
+    }
+    f64_from_order_key(hi_k)
+}
+
+/// Exact drift-free timestamp for `frame` at `fps`: `floor(frame * 1_000_000_000 / fps)`,
+/// saturating at `std.u64.MAX`.
+pub fn frame_to_ns(frame: u64, fps: Fps) -> u64 {
+    Timebase.from_fps(fps).frame_to_ns(frame)
+}
+
+/// Exact frame duration in nanoseconds (`floor(1_000_000_000 / fps)`).
+pub fn frame_step_ns(fps: Fps) -> u64 {
+    Timebase.from_fps(fps).frame_step_ns()
+}
+
+/// Total frame count covering `duration_ns` at `fps` (at least 1 frame for positive durations).
+pub fn total_frames_for(duration_ns: u64, fps: Fps) -> u64 {
+    Timebase.from_fps(fps).total_frames_for(duration_ns)
+}
+
+/// Last frame whose integer nanosecond boundary is `<= t_ns`, exact through `std.u64.MAX`.
+pub fn ns_to_frame(t_ns: u64, fps: Fps) -> u64 {
+    Timebase.from_fps(fps).ns_to_frame(t_ns)
+}
+
+/// Shutter sub-sample timestamp for `sub_ix` in `0..samples` placed at centered midpoints
+/// `u_k = (k + 0.5) / n` inside `[base - open/2, base + open/2]` for `shutter_deg` of one frame
+/// at `fps` (clamped at `0` when `base < open/2` and saturated at `std.u64.MAX`).
+priv fn subsample_at_ns(base: u64, fps: Fps, sub_ix: u8, samples: SubSamples, shutter_deg: ShutterDeg) -> u64 {
+    let n = samples.to_u64()
+    if n <= 1 || shutter_deg == 0 {
+        base
+    } else {
+        let step = frame_step_ns(fps)
+        let open_ns = std.u64.saturating_mul(step, shutter_deg.to_u64()) / 360
+        let raw_k = sub_ix.to_u64()
+        let k = if raw_k >= n { n - 1 } else { raw_k }
+        let two_k_plus_1 = std.u64.saturating_add(std.u64.saturating_mul(k, 2), 1)
+        let denom = std.u64.saturating_mul(n, 2)
+        if two_k_plus_1 == n {
+            base
+        } else if two_k_plus_1 < n {
+            let num = n - two_k_plus_1
+            let mag = std.u64.saturating_add(std.u64.saturating_mul(open_ns, num), n) / denom
+            std.u64.saturating_sub(base, mag)
+        } else {
+            let num = two_k_plus_1 - n
+            let mag = std.u64.saturating_add(std.u64.saturating_mul(open_ns, num), n) / denom
+            std.u64.saturating_add(base, mag)
+        }
+    }
+}
+
+/// Shutter sub-sample timestamp for `sub_ix` in `0..samples` placed at centered midpoints
+/// `u_k = (k + 0.5) / n` inside `[base - open/2, base + open/2]` for `shutter_deg` of frame
+/// `frame` at `fps` (clamped at `0` when `base < open/2` without `u64` underflow).
+pub fn subsample_ns(frame: u64, fps: Fps, sub_ix: u8, samples: SubSamples, shutter_deg: ShutterDeg) -> u64 {
+    subsample_at_ns(frame_to_ns(frame, fps), fps, sub_ix, samples, shutter_deg)
+}
+
+priv fn shutter_raw_weight(kernel: ShutterKernel, k: u64, n: u64) -> f64 {
+    let mirror = n - 1 - k
+    let sk = if k < mirror { k } else { mirror }
+    let u = (sk.to_f64() + 0.5) / n.to_f64()
+    match kernel {
+        ShutterKernel.Box => 1.0
+        ShutterKernel.Trapezoid => {
+            let inv_n = 1.0 / n.to_f64()
+            let r = if inv_n > 0.20 { inv_n } else { 0.20 }
+            let rise = u / r
+            if rise < 1.0 { rise } else { 1.0 }
+        }
+        ShutterKernel.Hann => {
+            let s = std.f64.sin(std.f64.PI * u)
+            s * s
+        }
+    }
+}
+
+/// Closed-form raw-weight total for `n` taps. `n <= 1` returns before calling this.
+/// For Hann, `sum sin^2(pi * (i + 0.5) / n) == n / 2` once `n >= 2`. For Trapezoid,
+/// `r = 1/n` for `n <= 5` feathers only the outermost mirrored pair to 1/2, giving
+/// `n - 1`; for `n > 5` (`r = 1/5`) the first `m = (n + 2) / 5` mirrored pairs are
+/// unsaturated (sum `5m^2 / n`) and the other `n - 2m` taps are 1, giving
+/// `(n - 2m) + 5m^2 / n`.
+priv fn shutter_total_weight(kernel: ShutterKernel, n: u64) -> f64 {
+    match kernel {
+        ShutterKernel.Box => n.to_f64()
+        ShutterKernel.Trapezoid => {
+            if n <= 5 {
+                (n - 1).to_f64()
+            } else {
+                let m = ((n - 3) / 5 + 1).to_f64()
+                (n.to_f64() - 2.0 * m) + 5.0 * m * m / n.to_f64()
+            }
+        }
+        ShutterKernel.Hann => n.to_f64() * 0.5
+    }
+}
+
+priv fn shutter_weight_n(kernel: ShutterKernel, k: u64, n: u64) -> f32 {
+    if k >= n {
+        return 0.0
+    }
+    if n <= 1 {
+        return 1.0
+    }
+    let total = shutter_total_weight(kernel, n)
+    if !(total > 0.0) {
+        (1.0 / n.to_f64()).to_f32()
+    } else {
+        (shutter_raw_weight(kernel, k, n) / total).to_f32()
+    }
+}
+
+/// Normalized shutter sample weight for tap `k` in `0..n` (`0.0` when `k >= n`).
+/// Guaranteed bit-for-bit symmetric (`w(k) == w(n - 1 - k)`) and normalized so
+/// `sum_{k=0..n-1} w(k) == 1.0` (exact in `f64`, within 1 ULP in `f32`).
+pub fn shutter_weight(kernel: ShutterKernel, k: u8, n: SubSamples) -> f32 {
+    shutter_weight_n(kernel, k.to_u64(), n.to_u64())
+}
+
+/// Choreographic beat interval: `end_ns` is when the next sequential beat may begin,
+/// independent of how long background springs continue settling (`end_ns == start_ns` for impulses).
+@derive(Eq, Show, Copy)
+pub struct Span {
+    pub start_ns: u64
+    pub end_ns: u64
+}
+
+pub fn Span.new(start_ns: u64, end_ns: u64) -> Span {
+    Span { start_ns, end_ns: if end_ns < start_ns { start_ns } else { end_ns } }
+}
+
+pub fn Span.impulse(at_ns: u64) -> Span {
+    Span { start_ns: at_ns, end_ns: at_ns }
+}
+
+pub fn Span.duration_ns(s: Span) -> u64 {
+    if s.end_ns > s.start_ns { s.end_ns - s.start_ns } else { 0 }
+}
+
+pub fn Span.after(s: Span, gap_ns: u64) -> u64 {
+    std.u64.saturating_add(s.end_ns, gap_ns)
+}
+
+pub fn Span.early(s: Span, lead_ns: u64) -> u64 {
+    if s.start_ns > lead_ns { s.start_ns - lead_ns } else { 0 }
+}
+
+pub fn Span.not_before(at_ns: u64, floor: Span) -> u64 {
+    if at_ns >= floor.end_ns { at_ns } else { floor.end_ns }
+}
+
+pub fn Span.join(a: Span, b: Span) -> Span {
+    Span {
+        start_ns: if a.start_ns < b.start_ns { a.start_ns } else { b.start_ns }
+        end_ns: if a.end_ns > b.end_ns { a.end_ns } else { b.end_ns }
+    }
+}
+
+/// Ripple timing helper: `stagger.at(i)` spaces `count` items by `gap_ns`.
+@derive(Eq, Show, Copy)
+pub struct Stagger {
+    pub start_ns: u64
+    pub gap_ns: u64
+    pub count: u32
+}
+
+pub fn Stagger.new(start_ns: u64, gap_ns: u64, count: u32) -> Stagger {
+    Stagger { start_ns, gap_ns, count }
+}
+
+pub fn Stagger.at(s: Stagger, ix: u64) -> u64 {
+    std.u64.saturating_add(s.start_ns, std.u64.saturating_mul(ix, s.gap_ns))
+}
+
+pub fn Stagger.span(s: Stagger, item_dur_ns: u64) -> Span {
+    if s.count == 0 {
+        Span.impulse(s.start_ns)
+    } else {
+        let last = std.u64.saturating_add(s.start_ns, std.u64.saturating_mul(s.count.to_u64() - 1, s.gap_ns))
+        Span { start_ns: s.start_ns, end_ns: std.u64.saturating_add(last, item_dur_ns) }
+    }
+}
+
+// ── Scalar envelopes ──────────────────────────────────────────────────────────────────────────
+
+/// Linear progress of `t_ns` through `[start_ns, start_ns + dur_ns]`, clamped to `[0, 1]`.
+pub fn ramp(t_ns: u64, start_ns: u64, dur_ns: u64) -> f32 {
+    if t_ns <= start_ns {
+        0.0
+    } else if dur_ns == 0 || t_ns - start_ns >= dur_ns {
+        1.0
+    } else {
+        ((t_ns - start_ns).to_f64() / dur_ns.to_f64()).to_f32()
+    }
+}
+
+/// Minimum-jerk quintic smootherstep: continuous velocity and acceleration at both rests.
+pub fn smoother(u: f32) -> f32 {
+    let x = clamp01(u)
+    x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
+}
+
+/// Eased window: `smoother(ramp(t_ns, start_ns, dur_ns))`.
+pub fn ease_window(t_ns: u64, start_ns: u64, dur_ns: u64) -> f32 {
+    smoother(ramp(t_ns, start_ns, dur_ns))
+}
+
+/// A flash: zero before `at_ns`, instant attack to 1, then a convex decay to 0 over `decay_ns`.
+pub fn flash(t_ns: u64, at_ns: u64, decay_ns: u64) -> f32 {
+    if t_ns < at_ns {
+        0.0
+    } else {
+        let w = 1.0 - ramp(t_ns, at_ns, decay_ns)
+        w * w * w
+    }
+}
+
+/// Seconds since the scene start, as `f32`.
+pub fn to_secs_f32(t_ns: u64) -> f32 {
+    (t_ns.to_f64() / NS_PER_S.to_f64()).to_f32()
+}
+
+// ── Looseness: how far a value moves across the 9 frames around `t_ns` ─────────────────────────
+
+/// `loose` from sampled motion: `moved[k]` says whether the text moved into frame `k - 4`
+/// (relative to now); the nearest moving frame sets how far the run has let go of the grid.
+pub fn loose_of_moves(moved: [bool; 9]) -> f32 {
+    let best: f32 = 0.0
+    for k in 0..9 {
+        if moved[k] {
+            let d = if k >= 4 { k - 4 } else { 4 - k }
+            best = std.num.max<f32>(best, 1.0 - 0.2 * d.to_f32())
+        }
+    }
+    best
+}
+
+/// Shutter-safe `loose` envelope: holds `1.0` whenever a run moves across either side of the
+/// current frame's shutter window (`moved[4]` = `f-1 -> f` or `moved[5]` = `f -> f+1`), ramping
+/// at `0.25` per frame on either side (well under the `0.35` `text_loose_pop` threshold).
+pub fn loose_of_moves_shutter(moved: [bool; 9]) -> f32 {
+    let best: f32 = 0.0
+    for k in 0..9 {
+        if moved[k] {
+            let d = if k < 4 { 4 - k } else if k > 5 { k - 5 } else { 0 }
+            best = std.num.max<f32>(best, clamp01(1.0 - 0.25 * d.to_f32()))
+        }
+    }
+    best
+}

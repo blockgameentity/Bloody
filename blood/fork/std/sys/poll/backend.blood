@@ -1,0 +1,1535 @@
+/// Linux `epoll` and Darwin `kqueue` readiness helpers and cancellable wait slicing.
+namespace std.sys;
+
+/// Whether `errno` from a raw Linux `syscall(2)` means the kernel or seccomp filter refuses it
+/// (`ENOSYS` on older kernels, `EPERM` under restricted seccomp allowlists).
+priv fn std.is_linux_syscall_unsupported(errno: i32) -> bool {
+    errno == std.os.ENOSYS || errno == std.os.EPERM
+}
+
+/// Whether `errno` from `SYS_epoll_pwait2` means the kernel or seccomp filter does not allow it
+/// (`ENOSYS` on Linux < 5.11, `EPERM` under legacy seccomp allowlists) and `wait` should fall
+/// back to `epoll_wait`.
+pub fn std.sys.is_pwait2_unsupported(errno: i32) -> bool {
+    std.is_linux_syscall_unsupported(errno)
+}
+
+/// Whether a Linux syscall whose Bionic wrapper is `symbol` may be probed directly from the
+/// process's global symbol scope (`global_lookup`) and Bionic's own `libc.so` (`libc_lookup`,
+/// `.None` when `libc.so` is not loaded).
+///
+/// Android's app seccomp filter kills the process on a syscall its release does not list, so raw
+/// syscalls cannot be probed there. Checking `symbol` inside `libc.so` (and its `DT_NEEDED` tree)
+/// prevents an interposed wrapper in the global scope from sending older Bionic into a raw
+/// `syscall(2)`. When Bionic is detected and `libc.so` cannot be opened, this fails safe to
+/// `false`. Non-Bionic Linux (glibc/musl) skips `libc_lookup` and returns `true`.
+priv fn std.linux_syscall_probeable(
+    symbol: str,
+    global_lookup: str -> u64,
+    libc_lookup: str -> Option<u64>,
+) -> bool {
+    if global_lookup(BIONIC_MARKER_SYMBOL) == 0 {
+        return true
+    }
+    linux_libc_has_symbol(symbol, libc_lookup)
+}
+
+/// Symbol exported by Android Bionic's `libc.so` (absent on glibc and musl).
+priv const BIONIC_MARKER_SYMBOL: str = "android_set_abort_message"
+
+/// Whether `libc_lookup` reports `symbol` as present (non-zero) inside an opened `libc.so`.
+priv fn linux_libc_has_symbol(symbol: str, libc_lookup: str -> Option<u64>) -> bool {
+    match libc_lookup(symbol) {
+        .Some(addr) => addr != 0,
+        .None => false,
+    }
+}
+
+/// [[std.linux_syscall_probeable]] wired to live Linux global and `libc.so` dynamic symbol lookup.
+priv fn std.linux_syscall_probeable_live(symbol: str) -> bool {
+    std.linux_syscall_probeable(
+        symbol,
+        { name => linux_symbol(name) },
+        { name => linux_lib_symbol("libc.so", name) },
+    )
+}
+
+/// Raw Linux `syscall(2)` families gated against Android's app seccomp filter (`SIGSYS`).
+/// Each variant owns one 2-bit slot in `RtRoot[ROOT_LINUX_SYSCALL_GATE]`.
+@derive(Copy, Eq)
+priv enum LinuxSyscallGate {
+    /// `io_uring_setup`, `io_uring_enter`, and `io_uring_register` (absent from Bionic's filter).
+    IoUring,
+    /// `membarrier` (added to Bionic's common seccomp allowlist in API 29 / Android 10).
+    Membarrier,
+    /// `statx` (added to Bionic's `SYSCALLS.TXT` and `libc.so` in API 30 / Android 11).
+    Statx,
+}
+
+/// Even bit offset (`0..=30`) of `gate` in `RtRoot[ROOT_LINUX_SYSCALL_GATE]`.
+@inline
+priv fn linux_syscall_gate_shift(gate: LinuxSyscallGate) -> u32 {
+    match gate {
+        .IoUring => 0,
+        .Membarrier => 2,
+        .Statx => 4,
+    }
+}
+
+/// Whether `gate` may be invoked via raw `syscall(2)` given global and `libc.so` symbol lookups.
+///
+/// Assumes dynamic Bionic on Android (detected via `android_set_abort_message`; static Android is
+/// unsupported). `IoUring` returns `false` unconditionally on Bionic because Android excludes it
+/// from the app seccomp filter (and a future `libc.so` export could still stay blocklisted for
+/// apps). Bionic never exports a `membarrier` wrapper, so `Membarrier` checks
+/// `android_get_device_api_level` (introduced in `LIBC_Q`, API 29, the same release that added
+/// `membarrier` to Bionic's common seccomp allowlist). Non-Bionic Linux (glibc/musl) skips
+/// `libc_lookup` and returns `true`.
+priv fn linux_syscall_gate_probeable(
+    gate: LinuxSyscallGate,
+    global_lookup: str -> u64,
+    libc_lookup: str -> Option<u64>,
+) -> bool {
+    if global_lookup(BIONIC_MARKER_SYMBOL) == 0 {
+        return true
+    }
+    match gate {
+        .IoUring => false,
+        .Membarrier => linux_libc_has_symbol("android_get_device_api_level", libc_lookup),
+        .Statx => linux_libc_has_symbol("statx", libc_lookup),
+    }
+}
+
+/// Live probe for `gate` via global and `libc.so` dynamic symbol lookup (not async-signal-safe).
+@cold
+priv fn linux_syscall_gate_probe_live(gate: LinuxSyscallGate) -> bool {
+    linux_syscall_gate_probeable(
+        gate,
+        { name => linux_symbol(name) },
+        { name => linux_lib_symbol("libc.so", name) },
+    )
+}
+
+/// Whether this process may invoke `gate` via raw Linux `syscall(2)`, probed once per gate and
+/// cached in `RtRoot[ROOT_LINUX_SYSCALL_GATE]` (always `false` off Linux).
+@inline
+priv fn linux_syscall_allowed(gate: LinuxSyscallGate) -> bool {
+    if !std.os.linux() { return false }
+    linux_syscall_gate_cached(
+        linux_syscall_gate_shift(gate),
+        { => linux_syscall_gate_probe_live(gate) },
+    )
+}
+
+/// Whether raw `io_uring_setup` may be probed, for `namespace std` callers.
+@inline
+priv fn std.linux_io_uring_allowed() -> bool { linux_syscall_allowed(.IoUring) }
+
+/// Whether raw `membarrier` may be probed, for `namespace std` callers.
+@inline
+priv fn std.linux_membarrier_allowed() -> bool { linux_syscall_allowed(.Membarrier) }
+
+/// Whether raw `statx` may be invoked, for `namespace std` callers.
+@inline
+priv fn std.linux_statx_allowed() -> bool { linux_syscall_allowed(.Statx) }
+
+/// How a new Linux queue waits, from `global_lookup` and Bionic's own `libc.so` (`libc_lookup`).
+/// Bionic exports `epoll_pwait2` from API 35, matching the seccomp allowlist.
+priv fn linux_wait_mode(
+    global_lookup: str -> u64,
+    libc_lookup: str -> Option<u64>,
+) -> std.sys.LinuxWaitMode {
+    if std.linux_syscall_probeable("epoll_pwait2", global_lookup, libc_lookup) {
+        .Pwait2
+    } else {
+        .WaitMs
+    }
+}
+
+/// Process-wide initial Linux wait mode, probed once and cached in `RtRoot`.
+priv fn linux_default_wait_mode() -> std.sys.LinuxWaitMode {
+    if !std.os.linux() { return .Pwait2 }
+    let tag = linux_wait_mode_cached({ =>
+        if std.linux_syscall_probeable_live("epoll_pwait2") { 1 } else { 2 }
+    })
+    if tag == 2 { .WaitMs } else { .Pwait2 }
+}
+
+/// Darwin `Kevent64` change installing the persistent edge-cleared `EVFILT_USER` wake knote.
+pub fn std.sys.darwin_wake_register_change(token: std.sys.Token) -> std.os.Kevent64 {
+    std.os.Kevent64 {
+        ident: WAKE_KQUEUE_IDENT,
+        filter: std.os.EVFILT_USER,
+        flags: std.os.EV_ADD | std.os.EV_CLEAR,
+        fflags: std.os.NOTE_FFNOP,
+        data: 0,
+        udata: token.raw,
+    }
+}
+
+/// Uncounted Darwin `Kevent64` change shared by [[std.sys.darwin_wake_trigger_change]] and the
+/// `std.rt` wake path.
+@inline
+priv fn std.rt.darwin_wake_trigger_change(token: std.sys.Token) -> std.os.Kevent64 {
+    std.os.Kevent64 {
+        ident: WAKE_KQUEUE_IDENT,
+        filter: std.os.EVFILT_USER,
+        flags: 0,
+        fflags: std.os.NOTE_TRIGGER,
+        data: 0,
+        udata: token.raw,
+    }
+}
+
+/// Darwin `Kevent64` change triggering the registered `EVFILT_USER` wake knote cross-thread.
+pub fn std.sys.darwin_wake_trigger_change(token: std.sys.Token) -> std.os.Kevent64 {
+    std.rt.darwin_wake_trigger_change(token)
+}
+
+/// Opens a Linux `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` and adds it to `ep` under `token`.
+/// Closes the `eventfd` on any registration error so no descriptor leaks.
+priv fn linux_open_eventfd(ep: i32, shape: std.sys.EpollShape, token: std.sys.Token) -> i32 fails { std.sys.IoError } {
+    if !std.os.linux() { fail std.sys.io_of(std.os.ENOSYS, "") }
+    provide { std.os.EpollSys, std.os.Libc } {
+        let efd: i32 = loop (tries: u64 = 0) {
+            let got: std.Option<i32> = try {
+                std.Option.Some { value: std.os.EpollSys.eventfd(0u32, std.os.EFD_NONBLOCK_CLOEXEC)? }
+            } catch {
+                std.os.Errno { code } => if code == std.os.EINTR && tries < 8 {
+                    std.Option.None
+                } else {
+                    fail std.sys.io_of(code, "")
+                },
+            };
+            if got is std.Option.Some { value } { break value } else { continue(tries + 1) }
+        };
+        let ev: std.os.EpollEntry = ep_entry(shape, std.os.EPOLLIN, token.raw);
+        let add_code: i32 = try {
+            std.os.EpollSys.epoll_ctl(ep, std.os.EPOLL_CTL_ADD, efd, ev)?;
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        };
+        if add_code != 0 {
+            std.os.close_quiet(move std.os.from_raw(efd));
+            fail std.sys.io_of(add_code, "")
+        };
+        efd
+    }
+}
+
+/// Writes `1u64` to Linux `eventfd` `efd` from the stack, retrying `EINTR` and treating `EAGAIN`
+/// (counter already saturated at `u64::MAX - 1`, so already readable) as success.
+pub fn std.rt.linux_trigger_eventfd(efd: i32) -> bool {
+    if !std.os.linux() { return false }
+    let one = std.os.EventFdBuf { value: 1 }
+    provide { std.os.EpollSys } {
+        loop {
+            let sent = try {
+                std.os.EpollSys.eventfd_write(efd, one, 8)? == 8
+            } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR { continue }
+                    code == std.os.EAGAIN
+                },
+            }
+            break sent
+        }
+    }
+}
+
+/// Drains Linux `eventfd` `efd` into a stack `u64`, returning `true` when 8 bytes were read and
+/// `false` on `EAGAIN` (e.g. a user descriptor registered under the same `Token`).
+priv fn linux_drain_eventfd(efd: i32) -> bool needs { std.os.EpollSys } {
+    if !std.os.linux() { return false }
+    let buf: std.os.EventFdBuf = std.os.EventFdBuf { value: 0u64 };
+    loop {
+        let step: std.Option<bool> = try {
+            let n: i64 = std.os.EpollSys.eventfd_read(efd, mut buf, 8u64)?;
+            std.Option.Some { value: n == 8 }
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR {
+                std.Option.None
+            } else {
+                std.Option.Some { value: false }
+            },
+        };
+        if step is std.Option.Some { value } { break value };
+    }
+}
+
+/// Applies a single `Kevent64` change via `kevent64_one` with `EV_ERROR` receipt; `0` or errno.
+priv fn std.darwin_kevent_one(
+    kq: i32,
+    change: std.os.Kevent64,
+) -> i32 needs { std.os.KqueueSys } {
+    std.rt.darwin_kevent_one(kq, change)
+}
+
+priv fn std.rt.darwin_kevent_one(
+    kq: i32,
+    change: std.os.Kevent64,
+) -> i32 needs { std.os.KqueueSys } {
+    if !(std.os.target() is .MacOs) { return std.os.ENOSYS }
+    let receipt = std.os.Kevent64 { ident: 0, filter: 0, flags: 0, udata: 0 }
+    try {
+        let n: i32 = std.os.KqueueSys.kevent64_one(kq, change, 1, mut receipt, 1, std.os.KEVENT_FLAG_ERROR_EVENTS, std.Option.None)?;
+        if n > 0 && (receipt.flags & std.os.EV_ERROR) != 0 {
+            receipt.data.to_i32()
+        } else {
+            0
+        }
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+/// Registers the persistent edge-cleared `EVFILT_USER` wake knote on Darwin `kq`.
+priv fn darwin_register_wake(kq: i32, token: std.sys.Token) fails { std.sys.IoError } {
+    let ch: std.os.Kevent64 = std.sys.darwin_wake_register_change(token);
+    let code: i32 = provide { std.os.KqueueSys } {
+        loop (tries: u64 = 0) {
+            let c = std.rt.darwin_kevent_one(kq, ch)
+            if c == std.os.EINTR && tries < 8 { continue(tries + 1) } else { break c }
+        }
+    };
+    if code != 0 { fail std.sys.io_of(code, "") }
+}
+
+/// Triggers the registered Darwin `EVFILT_USER` wake knote, retrying `EINTR`.
+pub fn std.rt.darwin_trigger_wake(kq: i32, token: std.sys.Token) -> bool {
+    let ch = std.rt.darwin_wake_trigger_change(token)
+    provide { std.os.KqueueSys } {
+        loop {
+            let c = std.rt.darwin_kevent_one(kq, ch)
+            if c != std.os.EINTR { break c == 0 }
+        }
+    }
+}
+
+/// The 32-bit words a timeout of `timeout_ns` is worth to `epoll_wait`, which counts whole
+/// milliseconds: `-1` waits for ever, and a non-zero ask rounds up so a sub-millisecond timeout
+/// never spin-loops at `0` ms when `epoll_pwait2` is unavailable.
+pub fn std.sys.poll_timeout_ms(timeout_ns: std.Option<u64>) -> i32 {
+    match timeout_ns {
+        std.Option.None {} => -1,
+        std.Option.Some { value: ns } => {
+            let whole: u64 = ns / 1000000;
+            let ms: u64 = if ns % 1000000 > 0 { whole + 1 } else { whole };
+            if ms > 2147483647 { 2147483647 } else { ms.to_i32() }
+        }
+    }
+}
+
+/// `timeout_ns` as the `timespec` `kevent64` and `epoll_pwait2` count: whole seconds and the
+/// nanoseconds after, capped at `2^31 - 1` seconds (about 68 years) because Darwin's `kevent64`
+/// fails `EINVAL` on a longer one, as `poll_timeout_ms` caps its milliseconds.
+pub fn std.sys.poll_timespec(timeout_ns: std.Option<u64>) -> std.Option<std.os.Timespec> {
+    match timeout_ns {
+        std.Option.None {} => std.Option.None,
+        std.Option.Some { value: ns } => {
+            let sec: u64 = ns / 1000000000;
+            let ts: std.os.Timespec = if sec > 2147483647 {
+                std.os.Timespec { sec: 2147483647, nsec: 999999999 }
+            } else {
+                std.os.Timespec { sec: sec.to_i64(), nsec: (ns % 1000000000).to_i64() }
+            };
+            std.Option.Some { value: ts }
+        },
+    }
+}
+
+/// The `epoll` events an `Interest` asks for: `EPOLLIN` with `EPOLLRDHUP` (so a closed peer is
+/// reported as readiness to read), `EPOLLOUT`, and `EPOLLET` for an edge-triggered register.
+pub fn std.sys.epoll_flags(interest: std.sys.Interest) -> u32 {
+    let want: u32 = 0;
+    if interest.contains(.Readable) { want = want | std.os.EPOLLIN | std.os.EPOLLRDHUP };
+    if interest.contains(.Writable) { want = want | std.os.EPOLLOUT };
+    if interest.contains(.Edge) { want = want | std.os.EPOLLET };
+    want
+}
+
+/// One `epoll_event` in the words this queue's kernel reads: `events` first, then `data` at
+/// `shape.data_word` with its high half after (the pad word on arm64 stays zero).
+priv fn ep_entry(shape: std.sys.EpollShape, want: u32, data: u64) -> std.os.EpollEntry {
+    let words: [u32; 4] = [0; 4];
+    words[0] = want;
+    words[shape.data_word.to_u64()] = (data & 4294967295).to_u32();
+    words[shape.data_word.to_u64() + 1] = (data >> 32).to_u32();
+    std.os.EpollEntry { words }
+}
+
+/// The event one `epoll` entry reports, tagged `data`: `EPOLLIN`, `EPOLLRDHUP`, `EPOLLHUP` and
+/// `EPOLLERR` all read as readiness to read, because a read after a hangup returns `0` at once and
+/// one on an errored descriptor returns its error at once; `EPOLLOUT` and `EPOLLERR` read as
+/// readiness to write, the same both-directions answer `kevent_event_of` gives `EV_ERROR`.
+pub fn std.sys.epoll_event_of(data: u64, flags: u32) -> std.sys.PollEvent {
+    let hangup: bool = (flags & (std.os.EPOLLRDHUP | std.os.EPOLLHUP)) != 0;
+    let failed: bool = (flags & std.os.EPOLLERR) != 0;
+    std.sys.PollEvent {
+        token: std.sys.Token { raw: data },
+        readable: (flags & (std.os.EPOLLIN | std.os.EPOLLRDHUP | std.os.EPOLLHUP | std.os.EPOLLERR)) != 0,
+        writable: (flags & (std.os.EPOLLOUT | std.os.EPOLLERR)) != 0,
+        hangup,
+        error: failed,
+    }
+}
+
+/// The event one `kqueue` `Kevent64` reports: its filter says which readiness (`EVFILT_USER`
+/// reports as `readable`), `EV_EOF` that the peer closed, and `EV_ERROR` that the queue refused
+/// the descriptor (`data` is the errno).
+pub fn std.sys.kevent_event_of(ev: std.os.Kevent64) -> std.sys.PollEvent {
+    let failed: bool = (ev.flags & std.os.EV_ERROR) != 0;
+    let hangup: bool = (ev.flags & std.os.EV_EOF) != 0;
+    std.sys.PollEvent {
+        token: std.sys.Token { raw: ev.udata },
+        readable: ev.filter == std.os.EVFILT_READ || ev.filter == std.os.EVFILT_USER || hangup || failed,
+        writable: ev.filter == std.os.EVFILT_WRITE || failed,
+        hangup,
+        error: failed,
+    }
+}
+
+/// A fresh queue over kernel descriptor `fd`, with the `epoll` shape of the host CPU it recorded
+/// at `open`: `std.os.epoll_layout` answers it from the kernel's `machine` field.
+priv fn poller_of(fd: i32) -> std.sys.Poller {
+    let shape: std.sys.EpollShape = if std.os.linux() {
+        let layout: std.os.EpollLayout = std.os.epoll_layout(std.os.host_cpu());
+        std.sys.EpollShape { stride: layout.stride.to_u8(), data_word: layout.data_at.to_u8() }
+    } else {
+        std.sys.EpollShape { stride: 0, data_word: 0 }
+    };
+    std.sys.Poller {
+        fd,
+        shape,
+        regs: std.Vec.new<std.sys.PollReg>(),
+        waits: 0,
+        last_timeout: std.Option.None,
+        wake_cell: 0u64,
+        wait_mode: linux_default_wait_mode(),
+        win_fds: std.Vec.new<std.sys.WsaPollFd>(),
+        win_meta: std.Vec.new<std.sys.WinPollMeta>(),
+        win_cursor: 0u64,
+    }
+}
+
+/// The kernel's queue descriptor: `epoll_create1(EPOLL_CLOEXEC)` on Linux, `kqueue()` on Darwin,
+/// retrying `EINTR` a few times.
+priv fn poll_open_raw() -> i32 fails { std.sys.IoError } {
+    if std.os.linux() {
+        provide { std.os.EpollSys } {
+            loop (tries: u64 = 0) {
+                let got: std.Option<i32> = try {
+                    std.Option.Some { value: std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC)? }
+                } catch {
+                    std.os.Errno { code } => if code == std.os.EINTR && tries < 8 {
+                        std.Option.None
+                    } else {
+                        fail std.sys.io_of(code, "")
+                    },
+                };
+                if got is std.Option.Some { value } { break value } else { continue(tries + 1) }
+            }
+        }
+    } else if std.os.target() is .MacOs {
+        provide { std.os.KqueueSys, std.os.Libc } {
+            loop (tries: u64 = 0) {
+                let got: std.Option<i32> = try {
+                    std.Option.Some { value: std.keep_out_of_child(std.os.KqueueSys.kqueue()?)? }
+                } catch {
+                    std.os.Errno { code } => if code == std.os.EINTR && tries < 8 {
+                        std.Option.None
+                    } else {
+                        fail std.sys.io_of(code, "")
+                    },
+                };
+                if got is std.Option.Some { value } { break value } else { continue(tries + 1) }
+            }
+        }
+    } else {
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    }
+}
+
+/// `raw` close-on-exec: Darwin's `kqueue()` has no `EPOLL_CLOEXEC` twin to ask for it, so a
+/// queue a `posix_spawn` child would otherwise keep open past its own actions is marked here.
+/// Retries `EINTR` on `fcntl` and closes `raw` on any other failure so `kqueue()` never leaks.
+priv fn std.keep_out_of_child(raw: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    try {
+        std.sys.close_on_exec(raw)?
+        raw
+    } catch {
+        std.os.Errno { code } => {
+            std.os.close_quiet(move std.os.from_raw(raw))
+            fail std.os.Errno { code }
+        },
+    }
+}
+
+/// `epoll_ctl` `op` on `fd`, as `0` or the errno it failed with.
+priv fn linux_ctl(ep: i32, shape: std.sys.EpollShape, op: i32, fd: i32, token: std.sys.Token, interest: std.sys.Interest) -> i32 needs { std.os.EpollSys } {
+    if !std.os.linux() { return std.os.ENOSYS }
+    let want: u32 = std.sys.epoll_flags(interest);
+    try {
+        std.os.EpollSys.epoll_ctl(ep, op, fd, ep_entry(shape, want, token.raw))?;
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+/// Applies `flags` (`EV_ADD` or `EV_DELETE`) to `fd`'s read and write interest in `kq`, as `0`
+/// or the errno the last refused change left. Receipts are asked for, so a change the host refuses
+/// is answered here rather than reading as applied. One call submits two changes at most, so both
+/// batches are 8 slots (`384` B) instead of a 64-slot pair.
+priv fn darwin_apply(kq: i32, fd: i32, token: std.sys.Token, interest: std.sys.Interest, flags: u16) -> i32 needs { std.os.KqueueSys } {
+    if !(std.os.target() is .MacOs) { return std.os.ENOSYS }
+    let changes: std.os.KeventBatch8 = std.os.KeventBatch8 { items: [std.os.Kevent64.zero(); 8] };
+    let asked: i32 = 0;
+    let edge: u16 = if interest.contains(.Edge) { std.os.EV_CLEAR } else { 0 };
+    if interest.contains(.Readable) {
+        changes.items[asked.to_u64()] = std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_READ, flags | edge, token.raw);
+        asked = asked + 1;
+    }
+    if interest.contains(.Writable) {
+        changes.items[asked.to_u64()] = std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_WRITE, flags | edge, token.raw);
+        asked = asked + 1;
+    }
+    if asked == 0 { return std.os.EINVAL };
+    let events: std.os.KeventBatch8 = std.os.KeventBatch8 { items: [std.os.Kevent64.zero(); 8] };
+    try {
+        let n: i32 = std.os.KqueueSys.kevent64_8(kq, changes, asked, mut events, asked, std.os.KEVENT_FLAG_ERROR_EVENTS, std.Option.None)?;
+        let count: u64 = if n > 0 { std.num.min<u64>(n.to_u64(), 8) } else { 0 };
+        let refused: i32 = 0;
+        for j: u64 in 0..count {
+            if (events.items[j].flags & std.os.EV_ERROR) != 0 {
+                let code: i32 = events.items[j].data.to_i32();
+                if code != 0 && (refused == 0 || refused == std.os.ENOENT) {
+                    refused = code
+                }
+            }
+        };
+        refused
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+/// Removes either of `fd`'s filters from `kq`, ignoring the `ENOENT` a filter that was never
+/// added leaves: the answer is the same whether it was registered or not.
+priv fn darwin_forget(kq: i32, fd: i32) -> i32 needs { std.os.KqueueSys } {
+    let both: std.sys.Interest = std.sys.Interest.of(.Readable).with(.Writable);
+    let code: i32 = darwin_apply(kq, fd, std.sys.Token { raw: 0 }, both, std.os.EV_DELETE);
+    if code == std.os.ENOENT { 0 } else { code }
+}
+
+/// How many events one Linux `epoll` wait asks the kernel for (`EpollEvents512`, 2048 words: 3
+/// words per event on x86_64 or 4 on arm64), keeping [[std.sys.POLL_BATCH]] at 64 for Darwin,
+/// Windows, and shared callers.
+priv const LINUX_POLL_BATCH: u64 = 512;
+
+/// Runs one Linux epoll wait syscall: direct `epoll_wait` for infinite (`None`) and immediate
+/// (`Some(0)`) polls, and nanosecond `epoll_pwait2` for positive finite timeouts (latching `mode`
+/// to `WaitMs` on `ENOSYS` / `EPERM` so Linux < 5.11 and strict seccomp filters pay one probe).
+priv fn linux_wait_raw(ep: i32, mut mode: std.sys.LinuxWaitMode, mut batch: std.os.EpollEvents512, timeout_ns: std.Option<u64>) -> i32 needs { std.os.EpollSys } fails { std.sys.IoError } {
+    if !std.os.linux() { fail std.sys.io_of(std.os.ENOSYS, "") }
+    let use_pwait2: bool = match timeout_ns {
+        std.Option.Some { value: ns } => ns > 0u64 && mode is std.sys.LinuxWaitMode.Pwait2,
+        std.Option.None {} => false,
+    };
+    if use_pwait2 {
+        let ts: std.os.Timespec = match std.sys.poll_timespec(timeout_ns) {
+            std.Option.Some { value } => value,
+            std.Option.None {} => std.os.Timespec { sec: 0, nsec: 0 },
+        };
+        let got: std.Option<i32> = try {
+            let r: i64 = std.os.EpollSys.epoll_pwait2_ts_512(
+                std.os.SYS_EPOLL_PWAIT2,
+                ep.to_i64(),
+                mut batch,
+                LINUX_POLL_BATCH.to_i64(),
+                ts,
+                0i64,
+                std.os.LINUX_SIGSET_BYTES,
+            )?;
+            std.Option.Some { value: r.to_i32() }
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR {
+                std.Option.Some { value: -1 }
+            } else if std.sys.is_pwait2_unsupported(code) {
+                mode = std.sys.LinuxWaitMode.WaitMs;
+                std.Option.None
+            } else {
+                fail std.sys.io_of(code, "")
+            },
+        };
+        if got is std.Option.Some { value } { return value };
+    };
+    try {
+        std.os.EpollSys.epoll_wait_512(ep, mut batch, LINUX_POLL_BATCH.to_i32(), std.sys.poll_timeout_ms(timeout_ns))?
+    } catch {
+        std.os.Errno { code } => if code == std.os.EINTR { -1 } else { fail std.sys.io_of(code, "") },
+    }
+}
+
+/// Allocates and zeroes one 512-event Linux `epoll` buffer out of line so `linux_wait` keeps no
+/// 8 KiB stack slot on the warm path.
+@cold
+priv fn linux_alloc_batch() -> std.Box<std.os.EpollEvents512> {
+    std.Box.new(std.os.EpollEvents512 { words: [0; 2048] })
+}
+
+/// `wait` on an `epoll` queue: clears `out`, waits, and appends one event per ready entry. The
+/// queue's own wake channel is the entry tagged [[std.sys.WAKE_CHANNEL_TOKEN]] (no descriptor may
+/// use it): its `eventfd` is drained and a pending [[std.sys.Waker]] wake reported under the
+/// Waker's token ([[wake_consume]], clearing `WAKE_STATE_PENDING` after draining so no concurrent
+/// wake is lost); every other entry is a descriptor's and is reported as it came.
+priv fn linux_wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 needs { std.os.EpollSys } fails { std.sys.IoError } {
+    out.truncate(0);
+    let boxed: std.Box<std.os.EpollEvents512> = match p.epoll_batch.take() {
+        .Some(b) => move b,
+        .None => linux_alloc_batch(),
+    };
+    let mode: std.sys.LinuxWaitMode = p.wait_mode;
+    let res: Result<i32, std.sys.IoError> = {
+        let slot = boxed.view_of_mut();
+        try {
+            .Ok(linux_wait_raw(p.fd, mut mode, mut slot[0], timeout_ns)?)
+        } catch {
+            std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+        }
+    };
+    p.epoll_batch = .Some(move boxed);
+    let rc: i32 = match move res {
+        .Ok(v) => v,
+        .Err(err) => fail move err,
+    };
+    p.wait_mode = mode;
+    p.interrupted = rc < 0;
+    p.timed_out_ns = if rc == 0 { poll_served_cap_ns(timeout_ns) } else { .None }
+    let n: u64 = if rc <= 0 { 0 } else { std.num.min<u64>(rc.to_u64(), LINUX_POLL_BATCH) };
+    if n == 0 { return 0 };
+    let layout: std.os.EpollLayout = std.os.EpollLayout { stride: p.shape.stride.to_u64(), data_at: p.shape.data_word.to_u64() };
+    let cell: u64 = p.wake_cell;
+    let has_wake: bool = cell != 0u64 && wake_cell_kind(cell) == WAKE_KIND_EVENTFD;
+    let w_fd: i32 = if has_wake { wake_cell_fd(cell) } else { -1 };
+    let .Some(batch_box) = p.epoll_batch else { return 0 };
+    let batch_s = batch_box.view_of();
+    let words: [u32] = batch_s[0].words;
+    for j: u64 in 0..n {
+        let data: u64 = std.os.ep_event_data_in(words, layout, j);
+        let flags: u32 = std.os.ep_event_flags_in(words, layout, j);
+        if has_wake && data == std.sys.WAKE_CHANNEL_TOKEN.raw {
+            if linux_drain_eventfd(w_fd) && wake_consume(cell) {
+                out.push(std.sys.epoll_event_of(wake_cell_token(cell), flags));
+            };
+        } else {
+            out.push(std.sys.epoll_event_of(data, flags));
+        };
+    }
+    out.len()
+}
+
+/// `kevent64` `flags` bit (`<sys/event.h>`): poll ready events without arming a wait.
+priv const DARWIN_KEVENT_FLAG_IMMEDIATE: u32 = 1
+
+/// `kevent64` `flags` and `timeout` arguments paired for one Darwin poll call.
+@derive(Copy)
+priv struct DarwinWaitArgs {
+    priv flags: u32,
+    priv timeout: Option<std.os.Timespec>,
+}
+
+/// Maps `timeout_ns` to Darwin `kevent64` wait arguments: `.Some(0)` sets
+/// `KEVENT_FLAG_IMMEDIATE` with a `NULL` timeout so Darwin skips its zero-`timespec` wait path.
+/// Positive and unbounded timeouts pass `0` and [[std.sys.poll_timespec]].
+@inline
+priv fn darwin_wait_args(timeout_ns: Option<u64>) -> DarwinWaitArgs {
+    if timeout_ns is .Some(0) {
+        DarwinWaitArgs { flags: DARWIN_KEVENT_FLAG_IMMEDIATE, timeout: .None }
+    } else {
+        DarwinWaitArgs { flags: 0, timeout: std.sys.poll_timespec(timeout_ns) }
+    }
+}
+
+/// `wait` on a `kqueue` queue: clears `out`, waits once into a 64-slot stack batch (`3072` B,
+/// matching [[std.sys.POLL_BATCH]]), and appends one event per returned change. `changelist` is `NULL`
+/// (`nchanges = 0`) so no change array is cleared on wait, and `.Some(0)` polls with
+/// `KEVENT_FLAG_IMMEDIATE` via [[darwin_wait_args]]. One kernel call however few events come
+/// back: `kqueue` reports level-triggered readiness, so asking again with a zero timeout without
+/// reading the descriptor in between would spin on the very knotes just delivered.
+priv fn darwin_wait(
+    kq: i32,
+    wake_cell: u64,
+    mut out: std.Vec<std.sys.PollEvent>,
+    timeout_ns: std.Option<u64>,
+    mut interrupted: bool,
+    mut timed_out_ns: Option<u64>,
+) -> u64 needs { std.os.KqueueSys } fails { std.sys.IoError } {
+    out.truncate(0);
+    if !(std.os.target() is .MacOs) { fail std.sys.io_of(std.os.ENOSYS, "") }
+    let wait = darwin_wait_args(timeout_ns)
+    let events: std.os.KeventBatch64 = std.os.KeventBatch64 { items: [std.os.Kevent64.zero(); 64] };
+    let rc: i32 = try {
+        std.os.KqueueSys.kevent64_64(
+            kq,
+            .None,
+            0,
+            mut events,
+            std.sys.POLL_BATCH.to_i32(),
+            wait.flags,
+            wait.timeout,
+        )?
+    } catch {
+        std.os.Errno { code } => if code == std.os.EINTR { -1 } else { fail std.sys.io_of(code, "") },
+    };
+    interrupted = rc < 0;
+    timed_out_ns = if rc == 0 { poll_served_cap_ns(timeout_ns) } else { .None }
+    let n: u64 = if rc <= 0 { 0 } else { std.num.min<u64>(rc.to_u64(), std.sys.POLL_BATCH) };
+    for j: u64 in 0..n {
+        let ev: std.os.Kevent64 = events.items[j];
+        if ev.filter == std.os.EVFILT_USER && wake_cell != 0u64 {
+            // The cell's token, not `udata`: an adopted internal channel keeps its first knote.
+            if wake_consume(wake_cell) {
+                let e: std.sys.PollEvent = std.sys.kevent_event_of(ev);
+                out.push(std.sys.PollEvent { token: std.sys.Token { raw: wake_cell_token(wake_cell) }, readable: e.readable, writable: e.writable, hangup: e.hangup, error: e.error });
+            };
+        } else {
+            out.push(std.sys.kevent_event_of(ev));
+        };
+    };
+    out.len()
+}
+
+/// Whether `interest` requests at least one readiness direction (`Readable` or `Writable`).
+priv fn interest_has_rw(interest: std.sys.Interest) -> bool {
+    interest.contains(.Readable) || interest.contains(.Writable)
+}
+
+/// A successful add records the original tag and filters. Roll back partial two-filter adds.
+fn darwin_add(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) -> i32 needs { std.os.KqueueSys } {
+    let code = darwin_apply(p.fd, fd, token, interest, std.os.EV_ADD)
+    if code == 0 {
+        p.darwin_regs.insert(fd, std.sys.PollReg { fd, token, interest, ready: std.sys.ReadySet.empty() })
+    } else {
+        let _ = darwin_forget(p.fd, fd)
+    }
+    code
+}
+
+/// Closing an fd removes its filters automatically (e.g. batch child pipes). On a cache hit,
+/// check a previously installed filter without EV_ADD, retaining its original token. ENOENT
+/// means the descriptor number was reused and the old registration is gone.
+fn darwin_register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) -> i32 needs { std.os.KqueueSys } {
+    if p.darwin_regs.get_cloned(fd) is .Some(old) {
+        let filter = if old.interest.contains(.Readable) { std.os.EVFILT_READ } else { std.os.EVFILT_WRITE }
+        let probe = std.os.Kevent64.change(fd.to_u64(), filter, std.os.EV_ENABLE, old.token.raw)
+        let code = std.rt.darwin_kevent_one(p.fd, probe)
+        if code == 0 { return std.os.EEXIST }
+        if code != std.os.ENOENT { return code }
+        let _ = p.darwin_regs.remove(fd)
+    }
+    darwin_add(mut p, fd, token, interest)
+}
+
+priv fn system_register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+    validate_poll_reg(fd, token, interest)?;
+    if std.os.target() is .Windows {
+        return win_poll_register(mut p, fd, token, interest)?
+    };
+    if wake_owns_fd(p.wake_cell, fd) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "internal wake descriptor")
+    };
+    let code: i32 = if std.os.linux() {
+        provide { std.os.EpollSys } { linux_ctl(p.fd, p.shape, std.os.EPOLL_CTL_ADD, fd, token, interest) }
+    } else if std.os.target() is .MacOs {
+        provide { std.os.KqueueSys } { darwin_register(mut p, fd, token, interest) }
+    } else {
+        std.os.ENOSYS
+    };
+    if code != 0 { fail std.sys.io_of(code, "") }
+}
+
+/// Validates descriptor, readiness interest, and reserved-token checks shared by `register`
+/// and `modify` on [[std.sys.Poll.Live]] and [[std.sys.Poll.Test]].
+priv fn validate_poll_reg(fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+    if fd < 0 { fail std.sys.io_of(std.os.EBADF, "") };
+    if !interest_has_rw(interest) { fail std.sys.io_of(std.os.EINVAL, "") };
+    reserved_token_check(token)?
+}
+
+/// Refuses [[std.sys.WAKE_CHANNEL_TOKEN]] for a descriptor: it names the queue's own wake channel.
+priv fn reserved_token_check(token: std.sys.Token) fails { std.sys.IoError } {
+    if token.raw == std.sys.WAKE_CHANNEL_TOKEN.raw {
+        fail std.sys.io(std.sys.IoKind.Invalid, "token reserved for the queue's cancellation wake")
+    }
+}
+
+/// Combines the two `EV_DELETE` results (read and write filters) for `modify`:
+/// any non-`ENOENT` failure wins; `ENOENT` on both means `fd` was unregistered; deleting at
+/// least one filter succeeds with `0`.
+pub fn std.sys.darwin_modify_delete_code(del_r: i32, del_w: i32) -> i32 {
+    if del_r != 0 && del_r != std.os.ENOENT { return del_r }
+    if del_w != 0 && del_w != std.os.ENOENT { return del_w }
+    if del_r == std.os.ENOENT && del_w == std.os.ENOENT { std.os.ENOENT } else { 0 }
+}
+
+/// Single-syscall macOS `modify` when `fd` is tracked in `darwin_regs`: emits `EV_DELETE` for
+/// dropped filters, `EV_ENABLE` for every kept filter when `InterestFlag.Edge` stays enabled with the same token
+/// (rearming already-delivered edges to match Linux `epoll_ctl(EPOLL_CTL_MOD)` while preserving
+/// `EV_CLEAR`, or for one kept filter when level-triggered and no filter is dropped to verify the
+/// registration still exists), followed by `EV_ADD` for added filters or changed token/edge, all
+/// in one `kevent64_8` batch. On any error (including `ENOENT` from a closed-and-reused fd), rolls
+/// back with `darwin_forget` and drops the `darwin_regs` entry. Falls back to the untracked
+/// delete-then-add path when `darwin_regs` misses.
+fn darwin_modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) -> i32 needs { std.os.KqueueSys } {
+    if !(std.os.target() is .MacOs) { return std.os.ENOSYS }
+    if p.darwin_regs.get_cloned(fd) is .Some(old) {
+        let old_r: bool = old.interest.contains(.Readable);
+        let old_w: bool = old.interest.contains(.Writable);
+        let new_r: bool = interest.contains(.Readable);
+        let new_w: bool = interest.contains(.Writable);
+        let is_edge: bool = interest.contains(.Edge);
+        let same_meta: bool = old.token.raw == token.raw && old.interest.contains(.Edge) == is_edge;
+        let edge: u16 = if is_edge { std.os.EV_CLEAR } else { 0 };
+        let changes: std.os.KeventBatch8 = std.os.KeventBatch8 { items: [std.os.Kevent64.zero(); 8] };
+        let asked: i32 = 0;
+        // Delete dropped filters first (or a kept filter whose token/edge changed, before re-adding).
+        if old_r && (!new_r || !same_meta) {
+            changes.items[asked.to_u64()] = std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_READ, std.os.EV_DELETE, 0);
+            asked = asked + 1;
+        };
+        if old_w && (!new_w || !same_meta) {
+            changes.items[asked.to_u64()] = std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_WRITE, std.os.EV_DELETE, 0);
+            asked = asked + 1;
+        };
+        // Re-enable every kept filter when InterestFlag.Edge stays set with unchanged token so delivered edges
+        // rearm (including when dropping the sibling filter or keeping both).
+        if same_meta && is_edge {
+            if old_r && new_r {
+                changes.items[asked.to_u64()] = std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_READ, std.os.EV_ENABLE, old.token.raw);
+                asked = asked + 1;
+            };
+            if old_w && new_w {
+                changes.items[asked.to_u64()] = std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_WRITE, std.os.EV_ENABLE, old.token.raw);
+                asked = asked + 1;
+            };
+        };
+        // If no filter was deleted or re-enabled, probe one kept filter via EV_ENABLE to detect closed/reused fds.
+        if asked == 0 {
+            let probe_f: i16 = if old_r { std.os.EVFILT_READ } else { std.os.EVFILT_WRITE };
+            changes.items[0u64] = std.os.Kevent64.change(fd.to_u64(), probe_f, std.os.EV_ENABLE, old.token.raw);
+            asked = 1;
+        };
+        // Add newly requested filters (or re-add when token/edge changed).
+        if new_r && (!old_r || !same_meta) {
+            changes.items[asked.to_u64()] = std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_READ, std.os.EV_ADD | edge, token.raw);
+            asked = asked + 1;
+        };
+        if new_w && (!old_w || !same_meta) {
+            changes.items[asked.to_u64()] = std.os.Kevent64.change(fd.to_u64(), std.os.EVFILT_WRITE, std.os.EV_ADD | edge, token.raw);
+            asked = asked + 1;
+        };
+        let events: std.os.KeventBatch8 = std.os.KeventBatch8 { items: [std.os.Kevent64.zero(); 8] };
+        let rc: i32 = try {
+            let n: i32 = std.os.KqueueSys.kevent64_8(p.fd, changes, asked, mut events, asked, std.os.KEVENT_FLAG_ERROR_EVENTS, std.Option.None)?;
+            let count: u64 = if n > 0 { std.num.min<u64>(n.to_u64(), 8) } else { 0 };
+            let refused: i32 = 0;
+            for j: u64 in 0..count {
+                if (events.items[j].flags & std.os.EV_ERROR) != 0 {
+                    let code: i32 = events.items[j].data.to_i32();
+                    if code != 0 && (refused == 0 || refused == std.os.ENOENT) { refused = code }
+                }
+            };
+            refused
+        } catch {
+            std.os.Errno { code } => code,
+        };
+        if rc == 0 {
+            p.darwin_regs.insert(fd, std.sys.PollReg { fd, token, interest, ready: std.sys.ReadySet.empty() });
+            return 0
+        };
+        let _ = darwin_forget(p.fd, fd);
+        let _ = p.darwin_regs.remove(fd);
+        return rc
+    };
+    let del_r: i32 = darwin_apply(p.fd, fd, token, std.sys.Interest.of(.Readable), std.os.EV_DELETE);
+    let del_w: i32 = darwin_apply(p.fd, fd, token, std.sys.Interest.of(.Writable), std.os.EV_DELETE);
+    let gone: i32 = std.sys.darwin_modify_delete_code(del_r, del_w);
+    if gone == 0 || gone == std.os.ENOENT { let _ = p.darwin_regs.remove(fd) }
+    if gone != 0 { gone } else { darwin_add(mut p, fd, token, interest) }
+}
+
+/// Replaces `fd`'s registration, or fails `NotFound` when it has none. On macOS, [[darwin_modify]]
+/// batches dropped-filter deletes, kept-`InterestFlag.Edge` `EV_ENABLE` rearms, and new-filter adds into one
+/// `kevent64` call when `fd` is tracked in `darwin_regs`, so a cleared `InterestFlag.Writable` filter never
+/// stays armed and kept edge-triggered filters match Linux `epoll_ctl(EPOLL_CTL_MOD)`.
+priv fn system_modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+    validate_poll_reg(fd, token, interest)?;
+    if std.os.target() is .Windows {
+        return win_poll_modify(mut p, fd, token, interest)?
+    };
+    if wake_owns_fd(p.wake_cell, fd) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "internal wake descriptor")
+    };
+    let code: i32 = if std.os.linux() {
+        provide { std.os.EpollSys } { linux_ctl(p.fd, p.shape, std.os.EPOLL_CTL_MOD, fd, token, interest) }
+    } else if std.os.target() is .MacOs {
+        provide { std.os.KqueueSys } { darwin_modify(mut p, fd, token, interest) }
+    } else {
+        std.os.ENOSYS
+    };
+    if code != 0 { fail std.sys.io_of(code, "") }
+}
+
+/// Stops watching `fd`; a descriptor with no registration is not an error.
+priv fn system_deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+    if fd < 0 { fail std.sys.io_of(std.os.EBADF, "") };
+    if std.os.target() is .Windows {
+        return win_poll_deregister(mut p, fd)?
+    };
+    if wake_owns_fd(p.wake_cell, fd) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "internal wake descriptor")
+    };
+    let code: i32 = if std.os.linux() {
+        provide { std.os.EpollSys } { linux_ctl(p.fd, p.shape, std.os.EPOLL_CTL_DEL, fd, std.sys.Token { raw: 0 }, std.sys.Interest.empty()) }
+    } else if std.os.target() is .MacOs {
+        let removed = provide { std.os.KqueueSys } { darwin_forget(p.fd, fd) }
+        if removed == 0 { let _ = p.darwin_regs.remove(fd) }
+        removed
+    } else {
+        std.os.ENOSYS
+    };
+    if code != 0 && code != std.os.ENOENT { fail std.sys.io_of(code, "") }
+}
+
+/// Closes a system queue's kernel descriptor; a mock queue has none.
+priv fn system_close(fd: i32) fails { std.sys.IoError } {
+    if fd >= 0 {
+        let failed: std.Option<i32> = provide { std.os.Libc } {
+            try {
+                std.os.close(move std.os.from_raw(fd))?;
+                std.Option.None
+            } catch {
+                std.os.Errno { code } => std.Option.Some { value: code },
+            }
+        };
+        if failed is std.Option.Some { value } { fail std.sys.io_of(value, "") }
+    }
+}
+
+/// Credit for one finite kernel wait that returned `0` directly from the OS (or completed a Windows
+/// empty-set sleep), capped at [[std.sys.poll_timeout_ms]]'s single-call ceiling so a clamped wait
+/// (`epoll_wait` or `WSAPoll`) is never over-credited. Returns `.None` for an unbounded wait.
+@overflow(trap)
+@inline
+priv fn poll_served_cap_ns(timeout_ns: Option<u64>) -> Option<u64> {
+    let .Some(ns) = timeout_ns else { return .None }
+    let cap_ns = std.sys.poll_timeout_ms(.Some(ns)).to_u64() * 1_000_000
+    .Some(std.num.min(ns, cap_ns))
+}
+
+/// Combines kernel-timeout credits across slices of one `Poll.Live.wait`, keeping `.None` when
+/// neither slice returned a genuine OS timeout.
+@inline
+@overflow(trap)
+priv fn poll_timeout_add(acc: Option<u64>, slice: Option<u64>) -> Option<u64> {
+    match (acc, slice) {
+        (.None, .None) => .None,
+        (.Some(a), .None) => .Some(a),
+        (.None, .Some(b)) => .Some(b),
+        (.Some(a), .Some(b)) => .Some(std.rt.add_sat_u64(a, b)),
+    }
+}
+
+/// Clamps accumulated timeout credit `served` to a finite `timeout_ns` (not the single-call
+/// [[poll_served_cap_ns]] ceiling, so multi-slice waits above `std.i32.MAX` ms can still credit up
+/// to `timeout_ns`). Unbounded waits keep `served` as-is.
+@inline
+priv fn poll_timeout_finish(served: Option<u64>, timeout_ns: Option<u64>) -> Option<u64> {
+    let .Some(total) = served else { return .None }
+    let .Some(ns) = timeout_ns else { return .Some(total) }
+    .Some(std.num.min(total, ns))
+}
+
+/// One kernel wait on a live system queue. Its kernel services come from [[std.sys.Poll.Live]]'s
+/// `wait`, whose own body must provide them: a layer is charged for the services it answers only
+/// when its body holds a `provide`, so moving that `provide` into a helper would make the layer free.
+priv fn system_wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 needs { std.os.EpollSys, std.os.KqueueSys } fails { std.sys.IoError } {
+    poll_clear_wait_status(mut p)
+    if std.os.linux() {
+        linux_wait(mut p, mut out, timeout_ns)?
+    } else if std.os.target() is .MacOs {
+        let intr: bool = false;
+        let timed: Option<u64> = .None
+        let n = darwin_wait(p.fd, p.wake_cell, mut out, timeout_ns, mut intr, mut timed)?
+        p.interrupted = intr;
+        p.timed_out_ns = timed
+        n
+    } else if std.os.target() is .Windows {
+        win_poll_wait(mut p, mut out, timeout_ns)?
+    } else {
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    }
+}
+
+/// Selects the unscoped wait mode for `wake_cell` and `timeout_ns`: `.Unscoped` when the wake
+/// channel may suppress a kernel wakeup ([[wake_cell_may_suppress]]) or when a queue with a wake
+/// channel asks for a finite timeout above [[poll_served_cap_ns]]'s single-call ceiling (so
+/// millisecond fallback backends keep looping past `std.i32.MAX` ms); `.Plain` otherwise.
+@inline
+priv fn poll_unscoped_mode(wake_cell: u64, timeout_ns: Option<u64>) -> PollMode {
+    if wake_cell_may_suppress(wake_cell) { return .Unscoped }
+    if wake_cell != 0u64 {
+        if timeout_ns is .Some(ns) {
+            let cap = poll_served_cap_ns(.Some(std.u64.MAX)) ?? std.u64.MAX
+            if ns > cap { return .Unscoped }
+        }
+    }
+    .Plain
+}
+
+/// A blocking wait that a task scope's cancellation ends early. Outside any scope (or under the
+/// VM) it is the plain wait, attaching nothing. In a live scope it links a stack wait node on the
+/// scope's cancellation hub ([[std.rt.cancel_poll_arm]]) whose native fire signals the queue's own
+/// wake channel ([[std.rt.poll_cancel_wake]]): the [[std.sys.Waker]] channel when one is attached,
+/// else one opened here once per queue and kept until `close` ([[std.sys.WAKE_CHANNEL_TOKEN]]). The
+/// arm checks cancellation under the hub's lock, and a fire after it leaves the channel signalled,
+/// so a cancel racing the wait is never lost; the channel's cancellation signal is drained and never
+/// reported. The node is unlinked (and any fire still waking it waited out) before the wait returns,
+/// and a host trap that skips that `defer` unlinks it in trap unwind ([[std.rt.cancel_wait_unwind]]).
+/// The armed wait still re-checks its scope every [[CANCEL_POLL_BACKSTOP_NS]] as a defensive
+/// backstop; both native (`PoolTasks` or the off-pool blocking scheduler) and native `Tasks.Deterministic` fires
+/// detach the node and signal the wake channel immediately. A queue that cannot open a channel,
+/// or a wait inside an `@export` frame ([[std.rt.cancel_poll_trackable]]: its trap unwind would
+/// have to run the unlink), waits in [[CANCEL_POLL_SLICE_NS]] slices with nothing armed. Once the scope is cancelled, each wait is one kernel
+/// wait of at most [[CANCEL_POLL_SLICE_NS]]: it still reports what is ready, and a loop that keeps
+/// waiting (draining a child's output, say) is throttled, never spun.
+/// While the pool has no confirmed-running rescue thread ([[std.rt.pool_host_wait_slice_ns]]
+/// non-zero, re-read before every step), [[system_wait_loop]] also caps each kernel wait to that
+/// slice and calls [[std.rt.pool_block_hint]] after each empty one, sharing a single [[PollBudget]]
+/// so queued work is never stranded and a stalled clock's watermark is never dropped across slices.
+priv fn system_wait_rescued(
+    mut p: std.sys.Poller,
+    mut out: Vec<std.sys.PollEvent>,
+    timeout_ns: Option<u64>,
+) -> u64 needs { std.os.EpollSys, std.os.KqueueSys } fails { std.sys.IoError } {
+    let state = std.rt.cancel_scope_state()
+    if state == std.rt.CANCEL_SCOPE_NONE {
+        let mode = poll_unscoped_mode(p.wake_cell, timeout_ns)
+        if mode is .Plain && std.rt.pool_host_wait_slice_ns() == 0 {
+            return system_wait(mut p, mut out, timeout_ns)?
+        }
+        return system_wait_loop(mut p, mut out, timeout_ns, mode, poll_budget_now(timeout_ns))?
+    }
+    if state == std.rt.CANCEL_SCOPE_CANCELLED {
+        return system_wait_cancelled(mut p, mut out, timeout_ns)?
+    }
+    let cell = if std.rt.cancel_poll_trackable() { poll_cancel_cell(mut p) } else { 0 }
+    if cell == 0 {
+        let mode: PollMode = .Live { slice_ns: CANCEL_POLL_SLICE_NS }
+        return system_wait_loop(mut p, mut out, timeout_ns, mode, poll_budget_now(timeout_ns))?
+    }
+    let node = std.rt.cancel_poll_node(cell)
+    if !std.rt.cancel_poll_arm(node) {
+        return system_wait_cancelled(mut p, mut out, timeout_ns)?
+    }
+    defer std.rt.cancel_wait_unregister(node)
+    let mode: PollMode = .Live { slice_ns: CANCEL_POLL_BACKSTOP_NS }
+    system_wait_loop(mut p, mut out, timeout_ns, mode, poll_budget_now(timeout_ns))?
+}
+
+/// One throttled kernel wait for an already-cancelled scope, capped at [[CANCEL_POLL_SLICE_NS]] and
+/// any active pool rescue slice; always clears `p.timed_out_ns`.
+priv fn system_wait_cancelled(
+    mut p: std.sys.Poller,
+    mut out: Vec<std.sys.PollEvent>,
+    timeout_ns: Option<u64>,
+) -> u64 needs { std.os.EpollSys, std.os.KqueueSys } fails { std.sys.IoError } {
+    let s = std.rt.pool_host_wait_slice_ns()
+    let cap = if s == 0 { CANCEL_POLL_SLICE_NS } else { std.num.min(CANCEL_POLL_SLICE_NS, s) }
+    let n = system_wait(mut p, mut out, poll_cap_ns(timeout_ns, cap))?
+    p.timed_out_ns = .None
+    n
+}
+
+/// The longest kernel wait a queue with no wake channel makes before re-checking its scope, and
+/// the most any wait in a cancelled scope blocks.
+priv const CANCEL_POLL_SLICE_NS: u64 = 20000000u64;
+/// Defensive upper bound on an armed kernel wait before re-checking its scope (one second).
+priv const CANCEL_POLL_BACKSTOP_NS: u64 = 1000000000u64;
+
+/// `timeout_ns` capped at `cap_ns`.
+@inline
+priv fn poll_cap_ns(timeout_ns: Option<u64>, cap_ns: u64) -> Option<u64> {
+    match timeout_ns {
+        .None => .Some(cap_ns),
+        .Some(ns) => .Some(std.num.min(ns, cap_ns)),
+    }
+}
+
+/// Re-wait and cancellation policy for [[system_wait_loop]].
+@derive(Copy)
+priv enum PollMode {
+    /// Outside any task scope with no suppressible wake channel or clamped timeout
+    /// ([[poll_unscoped_mode]]): slice only while a pool rescue slice is active; once it drops to
+    /// `0`, finish with one direct [[system_wait]].
+    Plain,
+    /// Outside any task scope with a suppressible wake channel or a finite timeout above
+    /// [[poll_served_cap_ns]] ([[poll_unscoped_mode]]): re-wait after a drained stale cancellation
+    /// signal, a suppressed concurrently closed socket, or a capped or early kernel timeout.
+    Unscoped,
+    /// Inside a live task scope: cap each kernel wait at `slice_ns` and stop once no longer live.
+    Live { slice_ns: u64 },
+}
+
+/// Remaining deadline and OS-timed sleep credit for one `Poll.Live` re-wait loop. `inner` is
+/// `.None` for an unbounded wait (skipping clock reads and stalled-clock naps even during pool
+/// rescue slicing). `served` sums genuine OS kernel timeouts and completed bounded stalled-clock
+/// naps so outer callers such as `wait_any` do not multiply inner naps on a frozen clock.
+@derive(Copy)
+priv struct PollBudget {
+    priv inner: Option<std.rt.WaitBudget>,
+    priv served: Option<u64>,
+}
+
+/// Seeds a [[PollBudget]] from an already-sampled monotonic clock reading `now` (`0` pins
+/// sleep-only accounting with `last_now == std.u64.MAX`).
+@inline
+@overflow(trap)
+priv fn poll_budget_start(timeout_ns: Option<u64>, now: u64) -> PollBudget {
+    let inner: Option<std.rt.WaitBudget> = match timeout_ns {
+        .None => .None,
+        .Some(ns) => .Some(std.rt.wait_budget_start(ns, now, 0)),
+    }
+    PollBudget { inner, served: .None }
+}
+
+/// Seeds a [[PollBudget]], sampling `std.rt.monotonic_ns()` only for finite waits.
+@inline
+@overflow(trap)
+priv fn poll_budget_now(timeout_ns: Option<u64>) -> PollBudget {
+    let now = if timeout_ns is .Some { std.rt.monotonic_ns() } else { 0 }
+    poll_budget_start(timeout_ns, now)
+}
+
+/// Remaining timeout in nanoseconds, or `.None` for an unbounded wait.
+@inline
+priv fn poll_budget_left(b: PollBudget) -> Option<u64> {
+    match b.inner {
+        .None => .None,
+        .Some(wb) => .Some(wb.rem),
+    }
+}
+
+/// Samples `std.rt.monotonic_ns()` unless `wb` is pinned to sleep-only accounting (`std.u64.MAX`).
+@inline
+priv fn poll_budget_sample(wb: std.rt.WaitBudget) -> u64 {
+    if wb.last_now == std.u64.MAX { 0 } else { std.rt.monotonic_ns() }
+}
+
+/// Records one empty, non-interrupted wait or completed nap ending at monotonic reading `now`.
+/// `credit_ns` is added to `served` and debited from `inner` when the clock failed, stood still, or
+/// moved backward.
+@inline
+@overflow(trap)
+priv fn poll_budget_charge(b: PollBudget, now: u64, credit_ns: Option<u64>) -> PollBudget {
+    let served = poll_timeout_add(b.served, credit_ns)
+    let inner: Option<std.rt.WaitBudget> = match b.inner {
+        .None => .None,
+        .Some(wb) => .Some(std.rt.wait_budget_charge(wb, now, credit_ns ?? 0)),
+    }
+    PollBudget { inner, served }
+}
+
+/// Debits only strict forward clock progress (e.g. after [[std.rt.pool_block_hint]]) without
+/// incrementing `stalled_retries` when the clock did not advance.
+@inline
+@overflow(trap)
+priv fn poll_budget_observe(b: PollBudget) -> PollBudget {
+    let .Some(wb) = b.inner else { return b }
+    let now = poll_budget_sample(wb)
+    if now > wb.last_now { poll_budget_charge(b, now, .None) } else { b }
+}
+
+/// Charges one empty wait step against `std.rt.monotonic_ns()`. After repeated prompt zero-credit
+/// returns with no clock progress, sleeps one bounded nap on a private stack word (already inside
+/// `Poll.Live.wait`'s `enter_blocking(.Syscall)`), credits `.Some(nap)` into `served` (a completed
+/// OS-timed sleep, never woken), and returns `true` for `napped`.
+@overflow(trap)
+priv fn poll_budget_step(b: PollBudget, timed_out_ns: Option<u64>) -> (PollBudget, bool) {
+    let .Some(wb) = b.inner else {
+        return (poll_budget_charge(b, 0, timed_out_ns), false)
+    }
+    let next = poll_budget_charge(b, poll_budget_sample(wb), timed_out_ns)
+    let .Some(nwb) = next.inner else { return (next, false) }
+    let nap = std.rt.wait_stalled_nap_ns(nwb)
+    if nap == 0 { return (next, false) }
+    let nap_word = std.sync.Atomic.new<u32>(0)
+    std.rt.park_u32_timeout(std.rt.atomic_addr(nap_word), 0, nap, nwb.last_now)
+    let _ = std.sync.Atomic.into_inner(move nap_word)
+    (poll_budget_charge(next, poll_budget_sample(nwb), .Some(nap)), true)
+}
+
+/// Timeout passed to one [[system_wait]] step. Every looping step is capped by
+/// [[poll_served_cap_ns]] (`std.i32.MAX` ms) so a stalled clock cannot oversleep a single
+/// `epoll_pwait2`/`kevent64` call beyond the credit it can record; a final `.Plain` call with
+/// `rescue_ns == 0` passes `left` straight through.
+@inline
+@overflow(trap)
+priv fn poll_step_timeout(left: Option<u64>, mode: PollMode, rescue_ns: u64) -> Option<u64> {
+    let base = match mode {
+        .Plain | .Unscoped => left,
+        .Live { slice_ns } => poll_cap_ns(left, slice_ns),
+    }
+    let capped = if rescue_ns == 0 { base } else { poll_cap_ns(base, rescue_ns) }
+    if mode is .Plain && rescue_ns == 0 { capped } else { poll_served_cap_ns(capped) }
+}
+
+/// Single-budget kernel wait loop until an event, `EINTR`, timeout expiry, a final unsliced
+/// [[PollMode.Plain]] return, or (under [[PollMode.Live]]) leaving the live task scope. The first
+/// wait runs with the full initial slice so already-ready events are reported even for tiny
+/// timeouts; pool rescue slicing runs inline (safe with a `CancelWaitNode` armed, matching
+/// `std.rt.park_cancel`) and re-checks cancellation and forward clock progress after each hint.
+priv fn system_wait_loop(
+    mut p: std.sys.Poller,
+    mut out: Vec<std.sys.PollEvent>,
+    timeout_ns: Option<u64>,
+    mode: PollMode,
+    init: PollBudget,
+) -> u64 needs { std.os.EpollSys, std.os.KqueueSys } fails { std.sys.IoError } {
+    loop (b: PollBudget = init) {
+        let s = std.rt.pool_host_wait_slice_ns()
+        let wait_ns = poll_step_timeout(poll_budget_left(b), mode, s)
+        let n = system_wait(mut p, mut out, wait_ns)?
+        let stop = n > 0
+            || p.interrupted
+            || (mode is .Live && std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_LIVE)
+        if stop {
+            p.timed_out_ns = .None
+            break n
+        }
+        if mode is .Plain && s == 0 {
+            let total = poll_timeout_add(b.served, p.timed_out_ns)
+            p.timed_out_ns = poll_timeout_finish(total, timeout_ns)
+            break 0
+        }
+        let (next, napped) = poll_budget_step(b, p.timed_out_ns)
+        if napped && mode is .Live && std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_LIVE {
+            p.timed_out_ns = .None
+            break 0
+        }
+        if poll_budget_left(next) is .Some(0) {
+            p.timed_out_ns = poll_timeout_finish(next.served, timeout_ns)
+            break 0
+        }
+        if s == 0 { continue(next) }
+        std.rt.pool_block_hint()
+        if mode is .Live && std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_LIVE {
+            p.timed_out_ns = .None
+            break 0
+        }
+        let after_hint = poll_budget_observe(next)
+        if poll_budget_left(after_hint) is .Some(0) {
+            p.timed_out_ns = poll_timeout_finish(after_hint.served, timeout_ns)
+            break 0
+        }
+        continue(after_hint)
+    }
+}
+
+/// `p`'s wake cell, opening an internal-only one on first use (`WAKE_FLAG_INTERNAL`, `p`'s single
+/// reference, under [[std.sys.WAKE_CHANNEL_TOKEN]]); `0` when the queue cannot open one.
+priv fn poll_cancel_cell(mut p: std.sys.Poller) -> u64 {
+    if p.wake_cell != 0u64 { return p.wake_cell };
+    let cell: u64 = try {
+        wake_attach(mut p, std.sys.WAKE_CHANNEL_TOKEN)?
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    };
+    if cell != 0u64 { wake_cell_make_internal(cell) }
+    cell
+}
+
+/// Marks a freshly created 2-ref wake cell internal-only (`WAKE_FLAG_INTERNAL`) and drops the
+/// unused `Waker` reference, leaving the owner's single reference.
+priv fn wake_cell_make_internal(cell: u64) {
+    let _ = std.rt.atomic_fetch_or_at<u32>(cell + WAKE_OFF_FLAGS, WAKE_FLAG_INTERNAL, .Release)
+    wake_cell_dec(cell)
+}
+
+/// Opens a standalone Linux `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)`, retrying `EINTR` up to 8
+/// times; returns `-1` on failure or non-Linux targets. Shared by `Uring` and `Net.Live`.
+priv fn linux_open_eventfd_raw() -> i32 {
+    if !std.os.linux() { return -1i32 }
+    provide { std.os.EpollSys } {
+        loop (tries: u64 = 0u64) {
+            if tries >= 8u64 { break -1i32 }
+            match (try std.os.EpollSys.eventfd(0u32, std.os.EFD_NONBLOCK_CLOEXEC)) {
+                .Ok(efd) => break efd,
+                .Err(err) => if err.code != std.os.EINTR { break -1i32 } else { continue(tries + 1u64) },
+            }
+        }
+    }
+}
+
+/// Outcome of one cancellation-armed POSIX socket wait ([[std.os.net_poll_armed]]).
+@derive(Copy)
+priv enum std.os.NetPollArmed {
+    /// No wake channel could be used (or the wake descriptor failed); run the sliced fallback.
+    Fallback,
+    /// The wait returned empty or on `EINTR` while the scope stayed live.
+    Empty,
+    /// The target socket reported non-zero `revents`.
+    Ready,
+}
+
+/// Returns the calling thread's standalone internal cancellation wake cell (reusing the 64-byte
+/// [[std.rt.poll_cancel_wake]] layout with a single reference, separate from any `Poller`),
+/// opening it on first use. Returns `0` under the VM, on Wasm, on unmanaged Windows threads (so
+/// `closesocket` never runs inside an `FlsAlloc` callback under the loader lock), when the thread's
+/// heap-allocation budget is exhausted, or when the OS cannot open a descriptor (e.g. `EMFILE`).
+priv fn std.net_wake_cell_get() -> u64 {
+    if std.perf.steps() != 0 || std.os.target() is .Wasm { return 0 }
+    let tag = if std.os.target() is .Windows {
+        std.sys.WAKE_CHANNEL_TOKEN.raw
+    } else {
+        std.rt.net_wake_pid()
+    }
+    let cur = std.net_wake_tls_get()
+    if cur != 0 {
+        if std.os.target() is .Windows || wake_cell_token(cur) == tag { return cur }
+        // Inherited across POSIX `fork(2)`: close the child's `eventfd` copy on Linux so it never
+        // drains the parent's wake; leave Darwin's un-inherited `kqueue` number untouched.
+        if std.os.linux() { std.net_wake_discard(cur) } else { std.net_wake_discard_skip_read(cur) }
+    }
+    if !std.net_wake_can_open() { return 0 }
+    let cell = if std.os.linux() {
+        let efd = linux_open_eventfd_raw()
+        if efd < 0 { return 0 }
+        wake_cell_new(WAKE_KIND_EVENTFD, efd, tag)
+    } else if std.os.target() is .MacOs {
+        let kq = match (try poll_open_raw()) {
+            .Ok(fd) => fd,
+            .Err(_) => return 0,
+        }
+        if (try darwin_register_wake(kq, std.sys.Token { raw: tag })) is .Err(_) {
+            provide { std.os.Libc } { std.os.close_quiet(move std.os.from_raw(kq)) }
+            return 0
+        }
+        wake_cell_new(WAKE_KIND_KQUEUE, kq, tag)
+    } else if std.os.target() is .Windows {
+        let (rd, wr) = match (try win_waker_open_pair()) {
+            .Ok(pair) => pair,
+            .Err(_) => return 0,
+        }
+        wake_cell_new_win(rd, wr, tag)
+    } else {
+        return 0
+    }
+    wake_cell_make_internal(cell)
+    std.rt.net_wake_tls_install(cell)
+    cell
+}
+
+/// Windows loopback wake read `SOCKET` for a [[std.net_wake_cell_get]] cell.
+priv fn std.net_wake_win_sock(cell: u64) -> u64 {
+    wake_cell_win_read_sock(cell)
+}
+
+/// Whether [[std.rt.poll_cancel_wake]] has set `WAKE_FLAG_CANCEL` on `cell` since its last drain.
+priv fn std.wake_cell_has_cancel(cell: u64) -> bool {
+    cell != 0 && (std.rt.atomic_load_at<u32>(cell + WAKE_OFF_FLAGS, .Acquire) & WAKE_FLAG_CANCEL) != 0
+}
+
+priv fn wake_cell_has_cancel(cell: u64) -> bool { std.wake_cell_has_cancel(cell) }
+
+/// Pops the single `EV_CLEAR` `EVFILT_USER` wake event from standalone Darwin `kq` without waiting.
+/// Returns `false` on a non-`EINTR` `kevent64` error.
+priv fn darwin_drain_wake(kq: i32) -> bool {
+    if !(std.os.target() is .MacOs) { return true }
+    let zero = std.os.Kevent64.zero()
+    let ev = std.os.Kevent64.zero()
+    let ts = std.os.Timespec { sec: 0, nsec: 0 }
+    provide { std.os.KqueueSys } {
+        loop {
+            match (try std.os.KqueueSys.kevent64_one(kq, zero, 0, mut ev, 1, 0, .Some(ts))) {
+                .Ok(_) => break true,
+                .Err(e) if e.code == std.os.EINTR => continue,
+                .Err(_) => break false,
+            }
+        }
+    }
+}
+
+/// Drains an internal cancellation wake cell's kernel signal and clears `WAKE_FLAG_CANCEL`.
+/// Returns `false` when a POSIX drain failed (or found a Linux `eventfd` already empty). Call only
+/// while no `CancelWaitNode` is armed on `cell`. Shared by `Uring` and `Net.Live`.
+priv fn std.wake_cell_drain(cell: u64) -> bool {
+    if cell == 0 { return true }
+    let ok = if std.os.linux() {
+        let efd = wake_cell_fd(cell)
+        if efd >= 0 { provide { std.os.EpollSys } { linux_drain_eventfd(efd) } } else { true }
+    } else if std.os.target() is .MacOs {
+        let kq = wake_cell_fd(cell)
+        if kq >= 0 { darwin_drain_wake(kq) } else { true }
+    } else if std.os.target() is .Windows {
+        let rd = wake_cell_win_read_sock(cell)
+        if rd != WAKE_NO_SOCK { win_waker_drain(rd) }
+        true
+    } else {
+        true
+    }
+    let _ = wake_consume(cell)
+    ok
+}
+
+priv fn wake_cell_drain(cell: u64) -> bool { std.wake_cell_drain(cell) }
+
+/// Millisecond timeout for an armed socket wait: `left_ms` (`-1` for none) capped by
+/// [[CANCEL_POLL_BACKSTOP_NS]] and any active pool rescue slice `pool_ns`.
+priv fn std.net_wake_step_ms(left_ms: i32, pool_ns: u64) -> i32 {
+    let slice_ns = if pool_ns == 0 {
+        CANCEL_POLL_BACKSTOP_NS
+    } else {
+        std.num.min<u64>(pool_ns, CANCEL_POLL_BACKSTOP_NS)
+    }
+    let cap = std.sys.poll_timeout_ms(.Some(slice_ns))
+    if left_ms < 0 || left_ms > cap { cap } else { left_ms }
+}
+
+/// One POSIX `poll(2)` on `raw` paired with the calling thread's cancellation wake descriptor.
+/// Callers must have just observed `CANCEL_SCOPE_LIVE` and [[std.rt.cancel_poll_trackable]] while
+/// holding an active `std.rt.enter_blocking` bracket, with `left_ms != 0`.
+priv fn std.os.net_poll_armed(
+    raw: i32,
+    events: i16,
+    left_ms: i32,
+    pool_ns: u64,
+) -> std.os.NetPollArmed needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { return .Fallback }
+    let cell = std.net_wake_cell_get()
+    if cell == 0 { return .Fallback }
+    let wake_fd = wake_cell_fd(cell)
+    if wake_fd < 0 { return .Fallback }
+    if std.wake_cell_has_cancel(cell) { let _ = std.wake_cell_drain(cell) }
+    let step = std.net_wake_step_ms(left_ms, pool_ns)
+    let pfd = std.os.poll_batch(raw, events)
+    pfd.items[1] = std.os.PollFd { fd: wake_fd, events: std.os.POLLIN, revents: 0 }
+    let node = std.rt.cancel_poll_node(cell)
+    if !std.rt.cancel_poll_arm(node) {
+        // Scope flipped live -> cancelled mid-entry: still deliver an already-ready socket, else
+        // fail at once instead of paying the 20 ms already-cancelled throttle.
+        let ready = try {
+            std.os.Libc.poll(mut pfd, std.ffi.CNfds.from_u64(1), 0)? > 0
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        if ready { return .Ready }
+        fail std.os.Errno { code: std.os.ECANCELED }
+    }
+    let got: std.os.Attempt<i32> = {
+        defer std.rt.cancel_wait_unregister(node)
+        try {
+            .Done(std.os.Libc.poll(mut pfd, std.ffi.CNfds.from_u64(2), step)?)
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        }
+    }
+    // `node` is now unlinked and any in-flight `poll_cancel_wake` has returned before draining.
+    let (sock_rev, wake_rev) = match got {
+        .Done(rc) if rc > 0 => (pfd.items[0].revents, pfd.items[1].revents),
+        _ => (0i16, 0i16),
+    }
+    let wake_bad = (wake_rev & (std.os.POLLERR | std.os.POLLHUP | std.rt.TH_POLLNVAL)) != 0
+    if wake_bad {
+        if (wake_rev & std.rt.TH_POLLNVAL) != 0 {
+            std.net_wake_discard_skip_read(cell)
+        } else {
+            std.net_wake_discard(cell)
+        }
+    } else if wake_rev != 0 || std.wake_cell_has_cancel(cell) {
+        if !std.wake_cell_drain(cell) && wake_rev != 0 {
+            // Wake fd reported readable but draining failed (non-EINTR error or another reader
+            // after a PID-namespace fork); drop it so the caller cannot spin on POLLIN.
+            std.net_wake_discard(cell)
+            wake_bad = true
+        }
+    }
+    let settled = std.os.settle(got)?
+    if settled is .Some(rc) && rc > 0 && sock_rev != 0 {
+        return .Ready
+    }
+    if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
+        fail std.os.Errno { code: std.os.ECANCELED }
+    }
+    if settled is .Some(rc) && rc == 0 && pool_ns != 0 {
+        std.rt.pool_block_hint()
+    }
+    if wake_bad { .Fallback } else { .Empty }
+}
+
+namespace std.rt;
+
+@inline
+priv fn std.net_wake_tls_get() -> u64 { tls_get(TLS_NET_WAKE) }
+
+/// Drops `cell` from [[TLS_NET_WAKE]] (if still installed) and closes it with `mode`.
+priv fn net_wake_discard_mode(cell: u64, mode: WakeCloseMode) {
+    if cell == 0 { return }
+    if tls_get(TLS_NET_WAKE) == cell { tls_set(TLS_NET_WAKE, 0) }
+    wake_close_and_release(cell, mode)
+}
+
+/// Drops `cell` from [[TLS_NET_WAKE]] and closes all of its OS handles.
+priv fn std.net_wake_discard(cell: u64) { net_wake_discard_mode(cell, .Standalone) }
+
+/// Drops `cell` from [[TLS_NET_WAKE]], skipping its invalid or un-inherited read/POSIX handle.
+priv fn std.net_wake_discard_skip_read(cell: u64) { net_wake_discard_mode(cell, .SkipReadHandle) }
+
+/// Whether the calling thread may allocate and cache a new [[TLS_NET_WAKE]] cell. On Windows, only
+/// runtime-managed workers (which run `worker_teardown` outside `FlsAlloc`) cache a loopback pair;
+/// on all targets, an exhausted `@budget(max_heap_allocs)` falls back instead of trapping.
+@inline
+priv fn std.net_wake_can_open() -> bool {
+    if std.os.target() is .Windows && (tls_get(TLS_FLAGS) & MANAGED_WORKER_BITS) == 0 {
+        return false
+    }
+    rt_state_get(STATE_HEAP_ALLOCS) < rt_state_get(STATE_HEAP_DEADLINE)
+}
+
+/// Stores `cell` into [[TLS_NET_WAKE]] and, on unmanaged POSIX threads, ensures the native
+/// thread-exit hook (`@__blood_arena_thread_dtor` -> `buf_flush`) is registered even when
+/// `BLOOD_RT_NOCACHE=1` or `BLOOD_RT_GUARD=1` skipped `tls_set_flags_attach` in `rt_sanitize_init`.
+priv fn net_wake_tls_install(cell: u64) {
+    tls_set(TLS_NET_WAKE, cell)
+    if std.os.target() is .Linux | .MacOs {
+        if (tls_get(TLS_FLAGS) & MANAGED_WORKER_BITS) == 0 {
+            tls_set_flags_attach(rt_sanitize_flags())
+        }
+    }
+}
+
+/// Current POSIX process id for tagging [[TLS_NET_WAKE]] across `fork(2)`.
+priv fn net_wake_pid() -> u64 {
+    if !(std.os.target() is .Linux | .MacOs) { return 0 }
+    let pid = provide { RtProfPosix } { RtProfPosix.getpid() }
+    if pid > 0 { pid.to_u64() } else { 0 }
+}
+
+/// Releases the calling thread's cached [[TLS_NET_WAKE]] cell, if any. Idempotent and
+/// step-uncounted for `worker_teardown` and POSIX `buf_flush`.
+priv fn net_wake_thread_exit() {
+    if std.os.target() is .Wasm { return }
+    let cell = tls_get(TLS_NET_WAKE)
+    if cell == 0 { return }
+    tls_set(TLS_NET_WAKE, 0)
+    // Darwin does not inherit `kqueue` descriptors across `fork(2)`, so avoid closing a descriptor
+    // number a child may have reused. Linux inherits its own copy of `eventfd`, so close it.
+    let mode: WakeCloseMode = if std.os.target() is .MacOs && wake_cell_token(cell) != net_wake_pid() {
+        .SkipReadHandle
+    } else {
+        .Standalone
+    }
+    wake_close_and_release(cell, mode)
+}

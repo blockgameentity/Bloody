@@ -1,0 +1,1770 @@
+namespace bjq;
+
+// bjq's engine contract: the scanner and framer that cut input into documents, the zero-DOM fast
+// paths that must answer like the general evaluator, the streaming and slurp roads, the owned
+// update/fold writers, and the ceilings that turn runaway work into typed faults.
+
+// --- Input scanning and framing ---
+
+test "unbalanced or empty input is a parse error" {
+    assert fault_kind(".", "{\"a\":1") is FaultKind.Parse
+    assert fault_kind(".", "x") is FaultKind.Parse
+    assert fault_kind(".", "") is FaultKind.Parse
+}
+
+test "the scanner finds each document's end and enforces delimiters" {
+    let text: str = "{\"a\":1}\n[1,2]  3"
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let data: [u8] = bytes.view_of()
+    assert scan_value(data, 0u64, false) is std.json.FeedResult.Value { consumed: 7, .. }
+    assert scan_value(data, 8u64, false) is std.json.FeedResult.Value { consumed: 5, .. }
+    assert scan_value(data, 15u64, true) is std.json.FeedResult.Value { consumed: 1, .. }
+    assert scan_value(data, 15u64, false) is std.json.FeedResult.NeedMore
+    let one: Vec<u8> = std.bytes.of_str("1")
+    assert scan_value(one.view_of(), 0u64, true) is std.json.FeedResult.Value { consumed: 1, .. }
+    assert scan_value(one.view_of(), 0u64, false) is std.json.FeedResult.NeedMore
+
+    // Fused literals and numbers must be refused, never split into two docs
+    assert scan_value(b"truefalse", 0u64, true) is std.json.FeedResult.Invalid { .. }
+    assert scan_value(b"truefalse", 0u64, false) is std.json.FeedResult.Invalid { .. }
+    assert scan_value(b"true1", 0u64, true) is std.json.FeedResult.Invalid { .. }
+    assert scan_value(b"false-1", 0u64, true) is std.json.FeedResult.Invalid { .. }
+    assert scan_value(b"null.1", 0u64, true) is std.json.FeedResult.Invalid { .. }
+    assert scan_value(b"1true", 0u64, true) is std.json.FeedResult.Invalid { .. }
+    assert scan_value(b"1-2", 0u64, true) is std.json.FeedResult.Invalid { .. }
+    assert scan_value(b"01", 0u64, true) is std.json.FeedResult.Invalid { .. }
+    assert scan_value(b"1.", 0u64, true) is std.json.FeedResult.Invalid { .. }
+    assert scan_value(b"1e+", 0u64, true) is std.json.FeedResult.Invalid { .. }
+    assert scan_value(b"true", 0u64, false) is std.json.FeedResult.NeedMore
+    assert scan_value(b"true", 0u64, true) is std.json.FeedResult.Value { consumed: 4, .. }
+    assert scan_value(b"tx", 0u64, false) is std.json.FeedResult.Invalid { .. }
+
+    // Vertical tab and form feed are NOT JSON whitespace
+    let vt: std.bytes.Bytes = std.bytes.Bytes.new()
+    vt.push_str("true")
+    vt.push_byte(11u8)
+    vt.push_str("true")
+    assert scan_value(vt.view_of(), 0u64, true) is std.json.FeedResult.Invalid { .. }
+
+    // Adjacent self-delimiting jq stream tokens ARE allowed
+    assert scan_value(b"true{}", 0u64, false) is std.json.FeedResult.Value { consumed: 4, .. }
+    assert scan_value(b"true[]", 0u64, false) is std.json.FeedResult.Value { consumed: 4, .. }
+    assert scan_value(b"true\"a\"", 0u64, false) is std.json.FeedResult.Value { consumed: 4, .. }
+    assert scan_value(b"1{}", 0u64, false) is std.json.FeedResult.Value { consumed: 1, .. }
+    assert scan_value(b"1[]", 0u64, false) is std.json.FeedResult.Value { consumed: 1, .. }
+    assert scan_value(b"1\"a\"", 0u64, false) is std.json.FeedResult.Value { consumed: 1, .. }
+}
+
+test "bad object keys fail before EOF" {
+    assert scan_value(b"{1:2}", 0u64, false) is std.json.FeedResult.Invalid { .. }
+    assert scan_value(b"{foo:1}", 0u64, false) is std.json.FeedResult.Invalid { .. }
+    assert scan_value(b"{\"a\":1,}", 0u64, false) is std.json.FeedResult.Invalid { .. }
+    assert scan_value(b"{\"a\":1, 2:3}", 0u64, false) is std.json.FeedResult.Invalid { .. }
+    assert scan_value(b"{\"a\":1 \"b\":2}", 0u64, false) is std.json.FeedResult.Invalid { .. }
+    assert scan_value(b"{\"a\":\"\\x\"}", 0u64, false) is std.json.FeedResult.Invalid { .. }
+}
+
+test "the framer handles cross-chunk delimiters, surrogates and bounded carry" {
+    provide { NoWriteStdio, TestHost } {
+        // 1. Cross-chunk scalar delimited by next value's opening brace (consumed == 0 path).
+        let c1: Ctx = make_test_ctx(".")?
+        let cur1: Cursor = Cursor.new()
+        cur1.buf.push_bytes(b"123")
+        pump(mut cur1, false, mut c1)?
+        assert !cur1.framer.is_idle()
+        cur1.buf.push_bytes(b"{\"a\":4}")
+        pump(mut cur1, true, mut c1)?
+        assert cur1.framer.is_idle()
+        assert cur1.buf.len() == 0u64
+        assert ((c1.out).to_str() ?? "") == "123\n{\"a\":4}\n"
+
+        // 2. Cross-chunk fused scalar "true" + "false" is rejected cleanly as Parse.
+        let c2: Ctx = make_test_ctx(".")?
+        let cur2: Cursor = Cursor.new()
+        cur2.buf.push_bytes(b"true")
+        pump(mut cur2, false, mut c2)?
+        cur2.buf.push_bytes(b"false")
+        let fk: FaultKind = try { pump(mut cur2, true, mut c2)?; FaultKind.Usage } catch {
+            Fault { kind, .. } => kind,
+        }
+        assert fk is FaultKind.Parse
+
+        // 3. Cross-chunk "tr" + "ue" + empty EOF flushes buffered scalar.
+        let c3: Ctx = make_test_ctx(".")?
+        let cur3: Cursor = Cursor.new()
+        cur3.buf.push_bytes(b"tr")
+        pump(mut cur3, false, mut c3)?
+        cur3.buf.push_bytes(b"ue")
+        pump(mut cur3, false, mut c3)?
+        pump(mut cur3, true, mut c3)?
+        assert cur3.framer.is_idle()
+        assert ((c3.out).to_str() ?? "") == "true\n"
+
+        // 4. Byte-by-byte UTF-8 and UTF-16 surrogate pair across chunk boundaries.
+        let c4: Ctx = make_test_ctx(".s")?
+        let cur4: Cursor = Cursor.new()
+        let surr: Vec<u8> = std.bytes.of_str("{\"s\":\"café \\uD83D\\uDE00\"}\n")
+        let sb: [u8] = surr.view_of()
+        for k in 0..sb.len {
+            cur4.buf.push_bytes(sb[k..k + 1u64])
+            pump(mut cur4, false, mut c4)?
+        }
+        pump(mut cur4, true, mut c4)?
+        assert ((c4.out).to_str() ?? "") == "\"café 😀\"\n"
+
+        // 5. Bounded O(1) memory across 1,000 NDJSON records streamed in 64-byte chunks.
+        let stream_in: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in 0..1000u64 {
+            stream_in.push_str("{\"id\":")
+            stream_in.push_str(u64_text(i))
+            stream_in.push_str(",\"v\":\"row\"}\n")
+        }
+        let raw: [u8] = stream_in.view_of()
+        let vars: Vec<Var> = Vec.new()
+        let ast: Ast = parse_query("length", move vars)?
+        let opts: RunOptions = RunOptions {
+            fmt: Format { compact: true, sorted: false },
+            style: EmitStyle.Json,
+            slurp: true,
+        }
+        let c5: Ctx = make_ctx(move ast, opts)
+        let cur5: Cursor = Cursor.new()
+        let off: u64 = 0u64
+        while off < raw.len {
+            let end: u64 = if off + 64u64 < raw.len { off + 64u64 } else { raw.len }
+            cur5.buf.push_bytes(raw[off..end])
+            pump(mut cur5, false, mut c5)?
+            assert cur5.buf.len() == 0u64
+            assert cur5.framer.buffered_len() <= 64u64
+            off = end
+        }
+        pump(mut cur5, true, mut c5)?
+        slurped(mut c5)?
+        assert cur5.framer.is_idle()
+        assert cur5.framer.buffered_len() == 0u64
+        assert ((c5.out).to_str() ?? "") == "1000\n"
+    }
+}
+
+test "a parse error after framed documents reports its own line and column" {
+    provide { NoWriteStdio, TestHost } {
+        let vars: Vec<Var> = Vec.new()
+        let ast: Ast = parse_query(".", move vars)?
+        // `sorted` keeps the byte fast paths down, so both earlier documents are framed by the
+        // framer; the error's offset then has to be read against its stream position, not
+        // against the tail the last chunk happened to leave.
+        let opts: RunOptions = RunOptions { fmt: Format { compact: true, sorted: true }, style: EmitStyle.Json, slurp: false }
+        let ctx: Ctx = make_ctx(move ast, opts)
+        let cur: Cursor = Cursor.new()
+        cur.buf.push_bytes(std.bytes.of_str("{\"a\":1}\n{\"b\":2}\n[1,]"))
+        try { pump(mut cur, true, mut ctx)?; assert false } catch {
+            Fault { kind, msg, .. } => {
+                assert kind is FaultKind.Parse
+                assert msg == "Expected another array element at line 3, column 4"
+            },
+        }
+    }
+}
+
+test "deep input reaches jq's 10000-array limit and refuses the next container" {
+    provide { std.sys.MemFs } {
+        let at = std.text.repeat("[", 10000).concat("0").concat(std.text.repeat("]", 10000))
+        let (ok, value, diag) = cli_text(at, ["-c", "."])?
+        assert ok == 0 && value == at.concat("\n") && diag == ""
+        let (code, out, err) = cli_text("[${at}]", ["-c", "."])?
+        assert code == 5 && out == "" && err == "jq: parse error: Exceeds depth limit for parsing at line 1, column 10001\n"
+    }
+}
+
+test "the parsing limit counts pending object keys and releases them between siblings" {
+    provide { std.sys.MemFs } {
+        let open = std.text.repeat("{\"a\":", 5000)
+        let close = std.text.repeat("}", 5000)
+        let row = open.concat("0").concat(close)
+        let (ok, lens, diag) = cli_text("[${row},${row}]", ["-c", "map(length)"])?
+        assert ok == 0 && lens == "[1,1]\n" && diag == ""
+        let past = open.concat("[]").concat(close)
+        let (code, out, err) = cli_text(past, ["-c", "."])?
+        assert code == 5 && out == ""
+        assert err == "jq: parse error: Exceeds depth limit for parsing at line 1, column 25001\n"
+        let (status, text, _) = cli_text(past, ["-R", "try fromjson catch \"refused\""])?
+        assert status == 0 && text == "\"refused\"\n"
+    }
+}
+
+// --- Zero-DOM fast paths ---
+
+test "fast scalars require strict JSON numbers at the supplied byte" {
+    let bad: Vec<str> = [
+        "", " 1", "+1", "-", "--1", "01", "-00", "00.1", ".5", "-.1", "1.", "1.e3",
+        "1e", "1e+", "1E-", "1e1.2", "1e2e3", "NaN", "Infinity", "0x1", "1-2",
+        "1true", "1:", "truefalse", "null0", "false-1",
+    ]
+    for token in bad {
+        let clean = true
+        assert skip_scalar_fast(token, 0, .Ignore, true, mut clean) is .None
+    }
+    let clean = true
+    assert skip_scalar_fast(b"1", 1, .Track, true, mut clean) is .None
+    assert skip_scalar_fast(b"1", 2, .Track, true, mut clean) is .None
+    assert skip_scalar_fast(b"1\x0b", 0, .Track, true, mut clean) is .None
+    assert skip_scalar_fast(b"1\x0c", 0, .Track, true, mut clean) is .None
+    assert skip_scalar_fast(b"-0,", 0, .Track, false, mut clean) == .Some(2)
+    assert skip_scalar_fast(b"[2.30]", 1, .Track, false, mut clean) == .Some(5)
+    assert skip_scalar_fast(b"1}", 0, .Track, false, mut clean) == .Some(1)
+    assert clean
+}
+
+test "fast scalars distinguish a partial chunk from EOF and adjacent documents" {
+    let valid: Vec<str> = ["0", "-0", "1.20", "2E+03", "-1.23e-4", "123456789012345678901234567890", "1e9999999999999999999", "null", "true", "false"]
+    for token in valid {
+        let clean = true
+        assert skip_scalar_fast(token, 0, .Ignore, false, mut clean) is .None
+        assert skip_scalar_fast(token, 0, .Ignore, true, mut clean) == .Some(token.len())
+        assert clean
+    }
+    let clean = true
+    assert skip_scalar_fast(b" -2.5e+7{}", 1, .Track, false, mut clean) == .Some(8)
+    assert !clean
+    assert skip_scalar_fast(b"0[]", 0, .Ignore, false, mut clean) == .Some(1)
+    assert skip_scalar_fast(b"true\"x\"", 0, .Ignore, false, mut clean) == .Some(4)
+    assert skip_scalar_fast(b"01{}", 0, .Ignore, false, mut clean) is .None
+    assert skip_scalar_fast(b"1e+[]", 0, .Ignore, false, mut clean) is .None
+}
+
+test "fast scalars only flag numbers needing jq layout when tracking" {
+    let clean = true
+    assert skip_scalar_fast(b"0.000001 ", 0, .Track, false, mut clean) == .Some(8)
+    assert clean
+    assert skip_scalar_fast(b"-0.0000001\n", 0, .Track, false, mut clean) == .Some(10)
+    assert !clean
+    clean = true
+    assert skip_scalar_fast(b"1E2", 0, .DupOnly, true, mut clean) == .Some(3)
+    assert clean
+    assert skip_scalar_fast(b"1E2", 0, .Track, true, mut clean) == .Some(3)
+    assert !clean
+}
+
+test "a fast path can capture both a prefix and a descendant without aliasing" {
+    let fmt = Format { compact: true, sorted: false }
+    let filter = "select(.user) | .user.id"
+    let ast = parse_query(filter.clone(), [])?
+    let .Some(plan) = fast_plan_of(ast, ast.root, fmt, .Json) else { fail runtime("missing plan") }
+    assert plan.slot_count == 2
+    let .Some(parent) = find_trie_edge(b"user", 0, 4, plan, plan.nodes[0]) else { fail runtime("missing prefix") }
+    let .Some(child) = parent.child else { fail runtime("missing child") }
+    let .Some(prefix) = parent.slot else { fail runtime("missing prefix slot") }
+    let .Some(leaf) = find_trie_edge(b"id", 0, 2, plan, plan.nodes[child.raw.to_u64()]) else { fail runtime("missing leaf") }
+    assert leaf.child is .None
+    let .Some(slot) = leaf.slot else { fail runtime("missing leaf slot") }
+    assert slot != prefix
+    assert parent.sub_mask == slot.bit()
+    assert plan.emit is .SingleField(id) && id == slot
+    let out = std.bytes.Bytes.new()
+    let doc: [u8] = b"{\"user\":{\"id\":1},\"user\":{\"other\":2}}"
+    assert run_fast_plan(filter, doc, fmt, .Json, mut out)? is .Emitted { truthy: false, .. }
+    assert (out.to_str() ?? "") == "null\n"
+}
+
+test "fast plans use all 64 slot bits, reuse a full slot and decline a 65th" {
+    let b = new_builder()
+    let mask: u64 = 0
+    for i in 0..MAX_FAST_SLOTS {
+        let keys: Vec<str> = ["key$i"]
+        let .Some(slot) = intern_path(mut b, keys) else { fail runtime("missing slot") }
+        assert (mask & slot.bit()) == 0
+        mask |= slot.bit()
+    }
+    assert mask == 0xffff_ffff_ffff_ffffu64
+    let first: Vec<str> = ["key0"]
+    let .Some(reused) = intern_path(mut b, first) else { fail runtime("slot not reused") }
+    assert reused.bit() == 1
+    let extra: Vec<str> = ["extra"]
+    assert intern_path(mut b, extra) is .None
+}
+
+test "the fast path recognises a plain field chain and nothing else" {
+    let vars: Vec<Var> = Vec.new()
+    let ast: Ast = parse_query(".user.name", move vars)?
+    let root: NodeId = ast.root
+    match fast_path_of(ast, root) {
+        Option.Some(path) => {
+            assert path.keys.len() == 2u64
+            assert path.keys[0u64] == "user"
+            assert path.keys[1u64] == "name"
+        },
+        Option.None => fail runtime("a plain field chain should take the fast path"),
+    }
+    let vars2: Vec<Var> = Vec.new()
+    let other: Ast = parse_query(".a | select(.b)", move vars2)?
+    let other_root: NodeId = other.root
+    assert fast_path_of(other, other_root) is Option.None
+}
+
+test "the byte plan emits, skips and falls back correctly" {
+    let fmt: Format = Format { compact: true, sorted: false }
+    let doc: [u8] = b"{\"user\":{\"name\":\"ada\",\"id\":7},\"x\":1}"
+    let out1: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan(".user.name", doc, fmt, EmitStyle.Json, mut out1)? is StepOutcome.Emitted { truthy: true, .. }
+    assert ((out1).to_str() ?? "") == "\"ada\"\n"
+
+    let out2: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan(".user.name", doc, fmt, EmitStyle.Join, mut out2)? is StepOutcome.Emitted { truthy: true, .. }
+    assert ((out2).to_str() ?? "") == "ada"
+
+    // Escaped string: raw decodes via std.json.get_str; quoted falls back to evaluator
+    let esc_doc: [u8] = b"{\"a\":\"hi\\n\\u00e9\\ud83d\\ude00\"}"
+    let out3: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan(".a", esc_doc, fmt, EmitStyle.Raw, mut out3)? is StepOutcome.Emitted { truthy: true, .. }
+    assert ((out3).to_str() ?? "") == "hi\né😀\n"
+
+    let out4: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan(".a", esc_doc, fmt, EmitStyle.Json, mut out4)? is StepOutcome.Emitted { truthy: true, .. }
+    assert ((out4).to_str() ?? "") == "\"hi\\né😀\"\n"
+
+    // Missing key and false/null truthiness
+    let out5: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan(".nope", doc, fmt, EmitStyle.Json, mut out5)? is StepOutcome.Emitted { truthy: false, .. }
+    assert ((out5).to_str() ?? "") == "null\n"
+
+    let out6: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan(".f", b"{\"f\":false}", fmt, EmitStyle.Json, mut out6)? is StepOutcome.Emitted { truthy: false, .. }
+    assert ((out6).to_str() ?? "") == "false\n"
+
+    // Duplicate key: last wins, even when nested path becomes missing
+    let out7: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan(".a.b", b"{\"a\":{\"b\":1},\"a\":{\"c\":2}}", fmt, EmitStyle.Json, mut out7)? is StepOutcome.Emitted { truthy: false, .. }
+    assert ((out7).to_str() ?? "") == "null\n"
+
+    // Escaped key, container value, exponent number all fall back
+    assert !fast_accepts(".a", b"{\"\\u0061\":1}")?
+    assert !fast_accepts(".user", doc)?
+    assert !fast_accepts(".a", b"{\"a\":1e2}")?
+}
+
+test "the byte plan rejects invalid UTF-8, bad commas and depth 129" {
+    // Trailing and missing commas, bad escapes, and bad tail after a non-matching select predicate
+    assert !fast_accepts(".a", b"{\"a\":1,}")?
+    assert !fast_accepts(".a", b"{\"a\":1 \"b\":2}")?
+    assert !fast_accepts(".a", b"{\"a\":1,,\"b\":2}")?
+    assert !fast_accepts(".a", b"{,\"a\":1}")?
+    assert !fast_accepts(".a", b"{\"x\":[1,],\"a\":1}")?
+    assert !fast_accepts(".a", b"{\"x\":[1 2],\"a\":1}")?
+    assert !fast_accepts(".a", b"{\"a\":\"\\uZZZZ\"}")?
+    // A lone low surrogate decodes to U+FFFD; a high one that no low escape completes is jq's
+    // surrogate-pair refusal. Whether a document with escapes takes the byte plan or the general
+    // reader, both must agree.
+    assert std_json_accepts(b"{\"a\":\"\\uDC00\"}")
+    assert bad_pair(b"{\"a\":\"\\uD800\"}").is_some()
+    assert bad_pair(b"{\"a\":\"\\uD800\\u0041\"}").is_some()
+    assert bad_pair(b"{\"a\":\"\\uD800\\uDC0Z\"}").is_some()
+    assert bad_pair(b"{\"a\":\"\\uD80Z\"}").is_none()
+    assert bad_pair(b"{\"a\":\"\\\\uD800\"}").is_none()
+    assert !fast_accepts("select(.status >= 400) | {id}", b"{\"status\":200,\"id\":1,\"bad\":[1,]}")?
+    let vtab: std.bytes.Bytes = std.bytes.Bytes.new()
+    vtab.push_str("{\"status\":")
+    vtab.push_byte(0x0bu8)
+    vtab.push_str("200}")
+    assert !fast_accepts("select(.status >= 400)", vtab.view_of())?
+    let ff: std.bytes.Bytes = std.bytes.Bytes.new()
+    ff.push_str("{\"status\":")
+    ff.push_byte(0x0cu8)
+    ff.push_str("200}")
+    assert !fast_accepts("select(.status >= 400)", ff.view_of())?
+    let tvtab: std.bytes.Bytes = std.bytes.Bytes.new()
+    tvtab.push_str("{\"a\":200")
+    tvtab.push_byte(0x0bu8)
+    tvtab.push_byte(125u8)
+    assert !fast_accepts(".a", tvtab.view_of())?
+
+    // Invalid UTF-8 sequences rejected identically to std.json
+    let bad_utf8s: [[u8; 2]; 4] = [
+        [0x82u8, 0x80u8],
+        [0xc0u8, 0x80u8],
+        [0xf9u8, 0x80u8],
+        [0xfcu8, 0x80u8],
+    ]
+    for idx in 0..4u64 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str("{\"x\":\"")
+        b.push_byte(bad_utf8s[idx][0u64])
+        b.push_byte(bad_utf8s[idx][1u64])
+        b.push_str("\",\"a\":1}")
+        assert !std_json_accepts(b.view_of())
+        assert !fast_accepts(".a", b.view_of())?
+        assert !fast_accepts("select(.a == 1) | {a}", b.view_of())?
+    }
+    let bad_4: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_4.push_str("{\"x\":\"")
+    bad_4.push_byte(0xf9u8)
+    bad_4.push_byte(0x88u8)
+    bad_4.push_byte(0x80u8)
+    bad_4.push_byte(0x80u8)
+    bad_4.push_str("\",\"a\":1}")
+    assert !std_json_accepts(bad_4.view_of())
+    assert !fast_accepts(".a", bad_4.view_of())?
+
+    let bad_surr: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_surr.push_str("{\"a\":\"")
+    bad_surr.push_byte(0xedu8)
+    bad_surr.push_byte(0xa0u8)
+    bad_surr.push_byte(0x80u8)
+    bad_surr.push_str("\"}")
+    assert !std_json_accepts(bad_surr.view_of())
+    assert !fast_accepts(".a", bad_surr.view_of())?
+
+    // The fast byte scan follows MAX_FAST_DEPTH containers; a document nested past it is still
+    // read by the general parser, which goes to std.json.MAX_VALUE_DEPTH (10,000, jq 1.7.1's
+    // ceiling), so the fast paths only ever stand aside — they never refuse a document.
+    let d128: std.bytes.Bytes = std.bytes.Bytes.new()
+    d128.push_str("{\"x\":")
+    for i in 0..127u64 { d128.push_byte(91u8) }
+    d128.push_byte(49u8)
+    for i in 0..127u64 { d128.push_byte(93u8) }
+    d128.push_str(",\"a\":7}")
+    assert std_json_accepts(d128.view_of())
+    assert scan_value(d128.view_of(), 0u64, true) is std.json.FeedResult.Value { .. }
+    assert fast_accepts(".a", d128.view_of())?
+    assert fast_accepts("select(.a == 7) | {a}", d128.view_of())?
+
+    let d129: std.bytes.Bytes = std.bytes.Bytes.new()
+    d129.push_str("{\"x\":")
+    for i in 0..128u64 { d129.push_byte(91u8) }
+    d129.push_byte(49u8)
+    for i in 0..128u64 { d129.push_byte(93u8) }
+    d129.push_str(",\"a\":7}")
+    // The framer and the fast scan still refuse depth 129: both default to std.json.MAX_DEPTH
+    // (128), the ceiling every shared-stack caller keeps.
+    assert !std_json_accepts(d129.view_of())
+    assert scan_value(d129.view_of(), 0u64, true) is std.json.FeedResult.Invalid { reason: .MaxDepth, .. }
+    assert !fast_accepts(".a", d129.view_of())?
+    assert !fast_accepts("select(.a == 7) | {a}", d129.view_of())?
+    // A reader told how much stack it has takes the same document: that is how bjq reads what
+    // jq 1.7.1 reads, and how a run under `ulimit -Hs 8192` still refuses honestly.
+    let d129v: std.json.Value = std.json.decode_value_bytes(d129.view_of(), std.json.MAX_VALUE_DEPTH)?
+    assert d129v is std.json.Value.Object { .. }
+    let d129w: std.json.Value = std.json.decode_value_bytes(d129.view_of(), 128u64) ?? std.json.Value.Null
+    assert d129w is std.json.Value.Null
+}
+
+test "the byte plan projects objects, respects formatting and compares numbers" {
+    let c_fmt: Format = Format { compact: true, sorted: false }
+    let cs_fmt: Format = Format { compact: true, sorted: true }
+    let p_fmt: Format = Format { compact: false, sorted: false }
+
+    // Duplicate keys (last-wins) in both predicate and nested object projection
+    let dup: [u8] = b"{\"status\":500,\"id\":1,\"path\":\"/old\",\"status\":404,\"id\":2,\"path\":\"/new\",\"ms\":12.5}"
+    let o1: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan("select(.status == 404) | {id, path, ms}", dup, c_fmt, EmitStyle.Json, mut o1)? is StepOutcome.Emitted { truthy: true, .. }
+    assert ((o1).to_str() ?? "") == "{\"id\":2,\"path\":\"/new\",\"ms\":12.5}\n"
+
+    let o2: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan("select(.status == 500)", dup, c_fmt, EmitStyle.Json, mut o2)? is StepOutcome.Skipped { .. }
+    assert o2.len() == 0u64
+
+    // Nested duplicate object resets previous sub-fields to null
+    let ndup: [u8] = b"{\"user\":{\"id\":1,\"name\":\"ada\"},\"user\":{\"id\":2}}"
+    let o3: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan("{id: .user.id, name: .user.name}", ndup, c_fmt, EmitStyle.Json, mut o3)? is StepOutcome.Emitted { truthy: true, .. }
+    assert ((o3).to_str() ?? "") == "{\"id\":2,\"name\":null}\n"
+
+    // Null intermediate yields null; non-object intermediate falls back
+    let o4: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan("{id: .user.id}", b"{\"user\":null}", c_fmt, EmitStyle.Json, mut o4)? is StepOutcome.Emitted { truthy: true, .. }
+    assert ((o4).to_str() ?? "") == "{\"id\":null}\n"
+    assert !fast_accepts("{id: .user.id}", b"{\"user\":5}")?
+
+    // Missing keys become null; missing < number in jq order
+    let o5: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan("select(.status < 400) | {id, path, ms}", b"{\"id\":9}", c_fmt, EmitStyle.Json, mut o5)? is StepOutcome.Emitted { truthy: true, .. }
+    assert ((o5).to_str() ?? "") == "{\"id\":9,\"path\":null,\"ms\":null}\n"
+
+    let o6: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan("select(.status >= 400)", b"{}", c_fmt, EmitStyle.Json, mut o6)? is StepOutcome.Skipped { .. }
+
+    // -S sorted keys, pretty 2-space formatting, and -j no trailing newline
+    let row: [u8] = b"{\"id\":7,\"path\":\"/x\",\"ms\":3.5}"
+    let o7: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan("{path, ms, id}", row, cs_fmt, EmitStyle.Json, mut o7)? is StepOutcome.Emitted { truthy: true, .. }
+    assert ((o7).to_str() ?? "") == "{\"id\":7,\"ms\":3.5,\"path\":\"/x\"}\n"
+
+    let o8: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan("{id, ms}", row, p_fmt, EmitStyle.Json, mut o8)? is StepOutcome.Emitted { truthy: true, .. }
+    assert ((o8).to_str() ?? "") == "{\n  \"id\": 7,\n  \"ms\": 3.5\n}\n"
+
+    let o9: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan("{id}", row, c_fmt, EmitStyle.Join, mut o9)? is StepOutcome.Emitted { truthy: true, .. }
+    assert ((o9).to_str() ?? "") == "{\"id\":7}"
+
+    // -0 and int/float equality, negative literals, flipped comparisons, huge ints
+    let o10: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan("select(.a == 0) | {a}", b"{\"a\":-0}", c_fmt, EmitStyle.Json, mut o10)? is StepOutcome.Emitted { truthy: true, .. }
+    assert ((o10).to_str() ?? "") == "{\"a\":-0}\n"
+
+    let o11: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan("select(.a == 400) | {a}", b"{\"a\":400.0}", c_fmt, EmitStyle.Json, mut o11)? is StepOutcome.Emitted { truthy: true, .. }
+    assert ((o11).to_str() ?? "") == "{\"a\":400.0}\n"
+
+    let o12: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan("select(.a == 400.0 and -5 > .b) | {a, b}", b"{\"a\":400,\"b\":-10}", c_fmt, EmitStyle.Json, mut o12)? is StepOutcome.Emitted { truthy: true, .. }
+    assert ((o12).to_str() ?? "") == "{\"a\":400,\"b\":-10}\n"
+
+    let o13: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan("select(.id > 9007199254740992) | {id}", b"{\"id\":9007199254740993}", c_fmt, EmitStyle.Json, mut o13)? is StepOutcome.Emitted { truthy: true, .. }
+    assert ((o13).to_str() ?? "") == "{\"id\":9007199254740993}\n"
+    assert run_filter(".id > 9007199254740992", "{\"id\":9007199254740993}", true)? == "true"
+
+    // Escaped key, non-object row, scientific-notation output, and spaced WholeObject match fall back
+    assert !fast_accepts("select(.status >= 400) | {id}", b"{\"\\u0073tatus\":500,\"id\":1}")?
+    assert !fast_accepts("{id}", b"[1,2,3]")?
+    assert !fast_accepts("{id}", b"null")?
+    assert !fast_accepts("{id}", b"42")?
+    assert !fast_accepts("{a}", b"{\"a\":1.10e2}")?
+    assert !fast_accepts("select(.status >= 400)", b"{\"status\": 500}")?
+
+    // Escaped string values re-encode canonically inline in projections and predicates
+    let o14: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan("select(.path == \"a/b\") | {path}", b"{\"path\":\"a\\/b\"}", c_fmt, EmitStyle.Json, mut o14)? is StepOutcome.Emitted { truthy: true, .. }
+    assert ((o14).to_str() ?? "") == "{\"path\":\"a/b\"}\n"
+
+    // WholeObject fast copy on clean compact row; non-matching pretty row still skips zero-alloc
+    let o15: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan("select(.status >= 400)", b"{\"status\":503,\"ok\":false}", c_fmt, EmitStyle.Json, mut o15)? is StepOutcome.Emitted { truthy: true, .. }
+    assert ((o15).to_str() ?? "") == "{\"status\":503,\"ok\":false}\n"
+
+    let o16: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan("select(.status >= 400)", b"{\n  \"status\": 200\n}", p_fmt, EmitStyle.Json, mut o16)? is StepOutcome.Skipped { .. }
+
+    // and / or / not / empty key / empty object / chained select
+    let o17: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan("select((.ok | not) or .ms > 50) | select(.id == 3) | {id}", b"{\"id\":3,\"ok\":true,\"ms\":99.5}", c_fmt, EmitStyle.Json, mut o17)? is StepOutcome.Emitted { truthy: true, .. }
+    assert ((o17).to_str() ?? "") == "{\"id\":3}\n"
+
+    let o18: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert run_fast_plan("{k: .\"\"}", b"{\"\":42}", c_fmt, EmitStyle.Json, mut o18)? is StepOutcome.Emitted { truthy: true, .. }
+    assert ((o18).to_str() ?? "") == "{\"k\":42}\n"
+}
+
+test "the document fast path rejects trailing garbage without flushing" {
+    provide { NoWriteStdio, TestHost } {
+        // Small object with trailing garbage: output rolled back, produced/last_truthy untouched.
+        let ctx: Ctx = make_test_ctx(".a")?
+        assert ctx.direct is .Fields
+        ctx.out.push_str("keep\n")
+        let bad_small: Vec<u8> = std.bytes.of_str("{\"a\":1} garbage")
+        let kind_small: FaultKind = try { document(mut ctx, bad_small.view_of(), true)?; FaultKind.Usage } catch {
+            Fault { kind, .. } => kind,
+        }
+        assert kind_small is FaultKind.Parse
+        assert ((ctx.out).to_str() ?? "") == "keep\n"
+        assert !ctx.produced
+        assert !ctx.last_truthy
+
+        // Oversized payload (>= std.io.STDOUT_BUFFER_BYTES) with trailing garbage must not flush stdout.
+        let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.io.STDOUT_BUFFER_BYTES + 64u64)
+        big.push_str("{\"a\":\"")
+        for _ in 0..std.io.STDOUT_BUFFER_BYTES { big.push_byte(120u8) }
+        big.push_str("\"} trailing")
+        let kind_big: FaultKind = try { document(mut ctx, big.view_of(), true)?; FaultKind.Usage } catch {
+            Fault { kind, .. } => kind,
+        }
+        assert kind_big is FaultKind.Parse
+        assert ((ctx.out).to_str() ?? "") == "keep\n"
+        assert !ctx.produced
+        assert !ctx.last_truthy
+
+        // Skipped fast-path predicate with trailing garbage still fails parse cleanly.
+        let sctx: Ctx = make_test_ctx("select(.a == 2)")?
+        assert sctx.direct is .Fields
+        let kind_skip: FaultKind = try { document(mut sctx, bad_small.view_of(), true)?; FaultKind.Usage } catch {
+            Fault { kind, .. } => kind,
+        }
+        assert kind_skip is FaultKind.Parse
+        assert sctx.out.len() == 0u64
+        assert !sctx.produced
+
+        // Valid trailing JSON whitespace succeeds and updates produced/last_truthy.
+        let good: Vec<u8> = std.bytes.of_str("{\"a\":1} \t\r\n")
+        document(mut ctx, good.view_of(), true)?
+        assert ((ctx.out).to_str() ?? "") == "keep\n1\n"
+        assert ctx.produced
+        assert ctx.last_truthy
+    }
+}
+
+test "zero-DOM identity preserves jq's formatting" {
+    provide { TestHost } {
+        let raw_in: str = "  { \"a\" : \"\\/\\u0041\\u000A\\ud83d\\ude00\" , \"u\" : \"café\" , \"n\" : 1.10 , \"e\" : 1.10e2 , \"e2\" : 1e-7 , \"empty\" : [ ] , \"obj\" : { } }  "
+        let compact_out: str = run_doc_with(".", raw_in, Format { compact: true, sorted: false }, EmitStyle.Json)?
+        assert compact_out == "{\"a\":\"/A\\n😀\",\"u\":\"café\",\"n\":1.10,\"e\":110,\"e2\":1E-7,\"empty\":[],\"obj\":{}}\n"
+        let pretty_out: str = run_doc_with(".", raw_in, Format { compact: false, sorted: false }, EmitStyle.Json)?
+        assert pretty_out == "{\n  \"a\": \"/A\\n😀\",\n  \"u\": \"café\",\n  \"n\": 1.10,\n  \"e\": 110,\n  \"e2\": 1E-7,\n  \"empty\": [],\n  \"obj\": {}\n}\n"
+        let sorted_out: str = run_doc_with(".", "{\"b\":1,\"a\":2}", Format { compact: true, sorted: true }, EmitStyle.Json)?
+        assert sorted_out == "{\"a\":2,\"b\":1}\n"
+        assert run_doc_with(".", "\"hi\\n\"", Format { compact: true, sorted: false }, EmitStyle.Raw)? == "hi\n\n"
+        assert run_doc_with(".", "\"hi\"", Format { compact: true, sorted: false }, EmitStyle.Join)? == "hi"
+        assert run_doc_with(".", "1e2", Format { compact: true, sorted: false }, EmitStyle.Json)? == "1E+2\n"
+        assert fault_kind(".", "{\"a\":1,}") is FaultKind.Parse
+        assert run_filter(".", "{\"a\":\"\\udc00\"}", true)? == "{\"a\":\"�\"}"
+        assert fault_kind(".", "{\"a\":\"\\ud800\"}") is FaultKind.Parse
+        let bad_utf8: std.bytes.Bytes = std.bytes.Bytes.new()
+        bad_utf8.push_str("{\"a\":\"")
+        bad_utf8.push_byte(0xffu8)
+        bad_utf8.push_str("\"}")
+        let ctx: Ctx = make_test_ctx(".")?
+        assert ctx.direct is .Identity
+        provide { NoWriteStdio, TestHost } { document(mut ctx, bad_utf8.view_of(), true)? }
+        assert (ctx.out.to_str() ?? "") == "{\"a\":\"�\"}\n"
+        let ctx2: Ctx = make_test_ctx(".")?
+        let fk_junk: FaultKind = provide { NoWriteStdio, TestHost } {
+            try { document(mut ctx2, b"{\"a\":1} junk", true)?; FaultKind.Usage } catch { Fault { kind, .. } => kind }
+        }
+        assert fk_junk is FaultKind.Parse
+        assert ctx2.out.len() == 0u64
+    }
+}
+
+test "zero-DOM array plans match jq" {
+    provide { TestHost } {
+        let doc: str = "{\"items\":[{\"name\":\"a\",\"active\":true,\"score\":1.10},{\"name\":\"b\",\"active\":false,\"score\":2.90},{\"name\":\"c\",\"active\":true,\"score\":null},{\"name\":\"d\",\"active\":true,\"score\":6}]}"
+        assert run_doc_with(".items[].name", doc, Format { compact: false, sorted: false }, EmitStyle.Raw)? == "a\nb\nc\nd\n"
+        assert run_doc_with(".items[].name", doc, Format { compact: false, sorted: false }, EmitStyle.Json)? == "\"a\"\n\"b\"\n\"c\"\n\"d\"\n"
+        assert run_doc_with(".items[] | select(.active == true) | .score", doc, Format { compact: true, sorted: false }, EmitStyle.Json)? == "1.10\nnull\n6\n"
+        assert run_doc_with("[.items[].score] | length", doc, Format { compact: true, sorted: false }, EmitStyle.Json)? == "4\n"
+        assert run_doc_with("[.items[] | select(.active == true)] | length", doc, Format { compact: true, sorted: false }, EmitStyle.Json)? == "3\n"
+        assert run_doc_with(".items | map(select(.active == true)) | length", doc, Format { compact: true, sorted: false }, EmitStyle.Json)? == "3\n"
+        assert run_doc_with("[.items[].score] | add", doc, Format { compact: true, sorted: false }, EmitStyle.Json)? == "10\n"
+        assert run_doc_with("[.items[] | select(.active == true) | .score] | add", doc, Format { compact: true, sorted: false }, EmitStyle.Json)? == "7.1\n"
+        let dup: str = "{\"items\":[{\"score\":99}],\"items\":[{\"score\":1.50},{\"score\":2.50}]}"
+        assert run_doc_with("[.items[].score] | add", dup, Format { compact: true, sorted: false }, EmitStyle.Json)? == "4\n"
+        assert run_doc_with("[.items[].score] | length", dup, Format { compact: true, sorted: false }, EmitStyle.Json)? == "2\n"
+        assert run_doc_with("[.items[].score] | add", "{\"items\":[{\"score\":null},{\"score\":1.10}]}", Format { compact: true, sorted: false }, EmitStyle.Json)? == "1.10\n"
+        assert run_doc_with("[.items[].score] | add", "{\"items\":[]}", Format { compact: true, sorted: false }, EmitStyle.Json)? == "null\n"
+        assert run_doc_with("[.items[].score] | length", "{\"items\":[]}", Format { compact: true, sorted: false }, EmitStyle.Json)? == "0\n"
+        assert run_doc_with("[.items[].name] | add", doc, Format { compact: true, sorted: false }, EmitStyle.Json)? == "\"abcd\"\n"
+        assert run_doc_with("[.[].x] | add", "[{\"x\":10},{\"x\":20}]", Format { compact: true, sorted: false }, EmitStyle.Json)? == "30\n"
+        assert fault_kind(".items[].name", "{}") is FaultKind.Runtime
+        assert fault_kind("[.items[].score] | length", "{\"items\":[1]}") is FaultKind.Runtime
+        assert fault_kind("[.items[].score] | add", "{\"items\":[{\"score\":1},{\"score\":\"x\"}]}") is FaultKind.Runtime
+        let vars: Vec<Var> = Vec.new()
+        let ast: Ast = parse_query(".items[].name", move vars)?
+        let ctx: Ctx = make_ctx(move ast, RunOptions {
+            fmt: Format { compact: true, sorted: false },
+            style: EmitStyle.Raw,
+            slurp: false,
+        })
+        assert ctx.direct is .Array
+        provide { NoWriteStdio, TestHost } { document(mut ctx, b"{\"items\":[]}", true)? }
+        assert !ctx.produced
+    }
+}
+
+test "duplicate keys collapse on every DOM path" {
+    let dup: [u8] = b"{\"a\":1,\"b\":2,\"a\":3}"
+    assert run_doc_bytes(".", dup, Format { compact: true, sorted: false }, EmitStyle.Json)? == "{\"a\":3,\"b\":2}\n"
+    assert run_doc_bytes("length", dup, Format { compact: true, sorted: false }, EmitStyle.Json)? == "2\n"
+    assert run_doc_bytes("keys", dup, Format { compact: true, sorted: false }, EmitStyle.Json)? == "[\"a\",\"b\"]\n"
+    assert run_doc_bytes("keys_unsorted", dup, Format { compact: true, sorted: false }, EmitStyle.Json)? == "[\"a\",\"b\"]\n"
+    assert run_doc_bytes("select(.a == 2)", b"{\"a\":1,\"a\":2}", Format { compact: true, sorted: false }, EmitStyle.Json)? == "{\"a\":2}\n"
+    assert run_doc_bytes(".", b"{\"a\":1,\"\\u0061\":2}", Format { compact: true, sorted: false }, EmitStyle.Json)? == "{\"a\":2}\n"
+
+    // --argjson collapses duplicate keys on parse.
+    let cli_args: Vec<str> = ["-n", "-c", "--argjson", "x", "{\"a\":1,\"b\":2,\"a\":3}", "$$x"]
+    let cli: Cli = provide { std.sys.MemFs } { parse_args_from(cli_args.view_of())? }
+    let ast: Ast = parse_query(cli.filter.clone(), move cli.vars)?
+    let out: buf<Value> = provide { TestHost } { eval(mut ast, ast.root, Value.Null)? }
+    assert to_json_text(out.get(0u64)) == "{\"a\":3,\"b\":2}"
+
+    // Wide object (> 16 keys) promotes DupScratch to packed open-addressing table and detects duplicates.
+    let wide_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    wide_b.push_byte('{')
+    for i in 0..40u64 {
+        if i > 0u64 { wide_b.push_byte(',') }
+        wide_b.push_str("\"k")
+        wide_b.push_u64(i)
+        wide_b.push_str("\":")
+        wide_b.push_u64(i)
+    }
+    wide_b.push_str(",\"k0\":999}")
+    assert run_doc_bytes("length", wide_b.view_of(), Format { compact: true, sorted: false }, EmitStyle.Json)? == "40\n"
+
+    // Zero-DOM radix sort/unique, add, and map fast paths.
+    assert run_doc_bytes("sort", b"[3,-1,0,999999999999999999,-999999999999999999,2,-1]", Format { compact: true, sorted: false }, EmitStyle.Json)?
+        == "[-999999999999999999,-1,-1,0,2,3,999999999999999999]\n"
+    assert run_doc_bytes("unique", b"[3,-1,0,0,3,-1,2]", Format { compact: true, sorted: false }, EmitStyle.Json)? == "[-1,0,2,3]\n"
+    assert run_doc_bytes("sort", b"[0,-0,1]", Format { compact: true, sorted: false }, EmitStyle.Json)? == "[0,-0,1]\n"
+    assert run_doc_bytes("add", b"[1,null,2,3,4]", Format { compact: true, sorted: false }, EmitStyle.Json)? == "10\n"
+    assert run_doc_bytes("map(.id)", b"[{\"id\":1},{\"id\":\"a\\nb\"},{}]", Format { compact: true, sorted: false }, EmitStyle.Json)?
+        == "[1,\"a\\nb\",null]\n"
+    assert run_doc_bytes("map(.id)", b"[{\"id\":\"hi\"}]", Format { compact: true, sorted: false }, EmitStyle.Raw)? == "[\"hi\"]\n"
+    assert run_doc_bytes(".a", b"{\"a\":\"x\\u007fy\"}", Format { compact: true, sorted: false }, EmitStyle.Json)? == "\"x\\u007fy\"\n"
+}
+
+test "0x7F DEL escapes to \\u007f on every output path while -r stays raw" {
+    provide { TestHost } {
+        assert run_filter("\"\\u007f\"", "null", true)? == "\"\\u007f\""
+        let raw_str: std.bytes.Bytes = std.bytes.Bytes.new()
+        raw_str.push_str("\"a")
+        raw_str.push_byte(127u8)
+        raw_str.push_str("b\"")
+        let raw_s: str = (raw_str).to_str() ?? ""
+        assert run_doc_with(".", raw_s, Format { compact: true, sorted: false }, EmitStyle.Json)? == "\"a\\u007fb\"\n"
+        assert run_doc_with(".", raw_s, Format { compact: false, sorted: false }, EmitStyle.Json)? == "\"a\\u007fb\"\n"
+
+        let raw_obj: std.bytes.Bytes = std.bytes.Bytes.new()
+        raw_obj.push_str("{\"k")
+        raw_obj.push_byte(127u8)
+        raw_obj.push_str("\":\"x")
+        raw_obj.push_byte(127u8)
+        raw_obj.push_str("y\",\"a\":\"p")
+        raw_obj.push_byte(127u8)
+        raw_obj.push_str("q\"}")
+        let obj_s: str = (raw_obj).to_str() ?? ""
+        assert run_doc_with(".", obj_s, Format { compact: true, sorted: false }, EmitStyle.Json)?
+            == "{\"k\\u007f\":\"x\\u007fy\",\"a\":\"p\\u007fq\"}\n"
+        assert run_doc_with(".a", obj_s, Format { compact: true, sorted: false }, EmitStyle.Json)?
+            == "\"p\\u007fq\"\n"
+        assert run_doc_with("{a:.a}", obj_s, Format { compact: true, sorted: false }, EmitStyle.Json)?
+            == "{\"a\":\"p\\u007fq\"}\n"
+        let want_raw: std.bytes.Bytes = std.bytes.Bytes.new()
+        want_raw.push_byte('p')
+        want_raw.push_byte(127u8)
+        want_raw.push_str("q\n")
+        assert run_doc_with(".a", obj_s, Format { compact: true, sorted: false }, EmitStyle.Raw)?
+            == ((want_raw).to_str() ?? "")
+
+        // UTF-8 and standard escapes mixed with DEL.
+        let mixed: std.bytes.Bytes = std.bytes.Bytes.new()
+        mixed.push_str("\"é")
+        mixed.push_byte(127u8)
+        mixed.push_str("\\\"\\n\"")
+        let mixed_s: str = (mixed).to_str() ?? ""
+        assert run_doc_with(".", mixed_s, Format { compact: true, sorted: false }, EmitStyle.Json)?
+            == "\"é\\u007f\\\"\\n\"\n"
+
+        // Streaming pump escapes raw 0x7f even when split across read chunk boundaries.
+        let frame_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        frame_bytes.push_str("{\"a\":\"x")
+        frame_bytes.push_byte(127u8)
+        frame_bytes.push_str("y\"}\n")
+        let raw_fb: [u8] = frame_bytes.view_of()
+        provide { NoWriteStdio, TestHost } {
+            let cur: Cursor = Cursor.new()
+            let ctx: Ctx = make_test_ctx(".")?
+            cur.buf.push_bytes(raw_fb[0u64..9u64])
+            pump(mut cur, false, mut ctx)?
+            cur.buf.push_bytes(raw_fb[9u64..raw_fb.len])
+            pump(mut cur, true, mut ctx)?
+            assert ((ctx.out).to_str() ?? "") == "{\"a\":\"x\\u007fy\"}\n"
+
+            // Second doc in a chunk containing 0x7f split into a clean follow-up chunk.
+            let two_docs: std.bytes.Bytes = std.bytes.Bytes.new()
+            two_docs.push_str("{\"ok\":1}\n{\"b\":\"x")
+            two_docs.push_byte(127u8)
+            two_docs.push_str("y\"}\n")
+            let td: [u8] = two_docs.view_of()
+            let cur2: Cursor = Cursor.new()
+            let ctx2: Ctx = make_test_ctx(".")?
+            cur2.buf.push_bytes(td[0u64..18u64])
+            pump(mut cur2, false, mut ctx2)?
+            cur2.buf.push_bytes(td[18u64..td.len])
+            pump(mut cur2, true, mut ctx2)?
+            assert ((ctx2.out).to_str() ?? "") == "{\"ok\":1}\n{\"b\":\"x\\u007fy\"}\n"
+        }    }
+}
+
+// --- Slurp streaming ---
+
+test "chunked pumping handles every split boundary on both roads" {
+    provide { NoWriteStdio, TestHost } {
+        let payload: Vec<u8> = std.bytes.of_str("  {\"a\":1,\"s\":\"café\"}\n{\"a\":2,\"s\":\"hi\"}{\"a\":3,\"s\":\"ok\"}  \n")
+        let raw: [u8] = payload.view_of()
+        let steps: [u64; 3] = [1u64, 3u64, 7u64]
+        for si in 0..3u64 {
+            let step: u64 = steps[si]
+            // Fast path: `.a`
+            let cf: Ctx = make_test_ctx(".a")?
+            let curf: Cursor = Cursor.new()
+            let at: u64 = 0u64
+            while at < raw.len {
+                let end: u64 = if at + step < raw.len { at + step } else { raw.len }
+                curf.buf.push_bytes(raw[at..end])
+                pump(mut curf, false, mut cf)?
+                at = end
+            }
+            pump(mut curf, true, mut cf)?
+            assert ((cf.out).to_str() ?? "") == "1\n2\n3\n"
+
+            // Fallback path: `.a + 10`
+            let cb: Ctx = make_test_ctx(".a + 10")?
+            let curb: Cursor = Cursor.new()
+            let at2: u64 = 0u64
+            while at2 < raw.len {
+                let end: u64 = if at2 + step < raw.len { at2 + step } else { raw.len }
+                curb.buf.push_bytes(raw[at2..end])
+                pump(mut curb, false, mut cb)?
+                at2 = end
+            }
+            pump(mut curb, true, mut cb)?
+            assert ((cb.out).to_str() ?? "") == "11\n12\n13\n"
+        }
+    }
+}
+
+test "slurp folds match whole-array semantics" {
+    provide { TestHost } {
+        let rows: str = "{\"a\":1,\"b\":10,\"status\":200}\n{\"a\":2,\"b\":20,\"status\":404}\n{\"a\":1,\"b\":30,\"status\":500}\n{\"a\":3,\"b\":10,\"status\":200}\n"
+
+        // Core slurp aggregations (with and without tail pipes / identity wrappers).
+        assert run_slurp_stream("map(select(.status>=400)) | length", rows)? == "2\n"
+        assert run_slurp_stream("map(select(.status>=400)) | length | . * 3", rows)? == "6\n"
+        assert run_slurp_stream("map(select(.status>=400))", rows)? == "[{\"a\":2,\"b\":20,\"status\":404},{\"a\":1,\"b\":30,\"status\":500}]\n"
+        assert run_slurp_stream("[.[] | .status] | unique | length", rows)? == "3\n"
+        assert run_slurp_stream("[.[] | .status] | unique", rows)? == "[200,404,500]\n"
+        assert run_slurp_stream("[. | .[] | . | .status] | unique | length", rows)? == "3\n"
+        assert run_slurp_stream("[.[]? | .status] | unique", rows)? == "[200,404,500]\n"
+        assert run_slurp_stream("length", rows)? == "4\n"
+        assert run_slurp_stream("[.[]] | length", rows)? == "4\n"
+        assert run_slurp_stream(". | . | length", rows)? == "4\n"
+
+        // Empty slurp input.
+        assert run_slurp_stream("length", "")? == "0\n"
+        assert run_slurp_stream("map(select(.status>=400)) | length", "")? == "0\n"
+        assert run_slurp_stream("[.[] | .status] | unique | length", "")? == "0\n"
+        assert run_slurp_stream("[.[]] | length", "")? == "0\n"
+        assert run_slurp_stream("map(.a)", "")? == "[]\n"
+        assert run_slurp_stream("[.[] | .a]", "")? == "[]\n"
+
+        // Multi-output, comma ordering, and Hold fallbacks.
+        assert run_slurp_stream("[.[] | .a, .b] | unique", rows)? == "[1,2,3,10,20,30]\n"
+        assert run_slurp_stream("[(.[] | .a), (.[] | .b)]", rows)? == "[1,2,1,3,10,20,30,10]\n"
+        assert run_slurp_stream("map(empty) | length", rows)? == "0\n"
+        assert run_slurp_stream("map(select(true, true)) | length", rows)? == "8\n"
+        assert run_slurp_stream("map(select(false, true, 1) | .a)", rows)? == "[1,1,2,2,1,1,3,3]\n"
+        assert run_slurp_stream("map(.a), map(.b)", rows)? == "[1,2,1,3]\n[10,20,30,10]\n"
+        assert run_slurp_stream("[.]", "1\n2\n")? == "[[1,2]]\n"
+        assert run_slurp_stream(". | .", "1\n2\n")? == "[1,2]\n"
+
+        // Nested `.[] | .[]` and optional inner iteration.
+        assert run_slurp_stream("[.[] | .[] | . * 10] | unique", "[3,1]\n[2,1]\n[4]\n")? == "[10,20,30,40]\n"
+        assert run_slurp_stream("[.[] | .[]?] | length", "[1,2]\n42\n[3]\n")? == "3\n"
+        assert run_slurp_stream("map(.[] | .x) | length", "[{\"x\":1},{\"x\":2}]\n[{\"x\":3}]\n")? == "3\n"
+
+        // Numeric & duplicate-key ordering in zero-alloc value_cmp / unique.
+        assert run_slurp_stream("unique", "0\n-0\n1\n1.0\n-2\n-10\n2\n")? == "[-10,-2,0,1,2]\n"
+        assert run_slurp_stream("unique", "9007199254740993\n9007199254740992\n9007199254740993\n")? == "[9007199254740992,9007199254740993]\n"
+        assert run_slurp_stream("unique | length", "{\"a\":1,\"a\":2}\n{\"a\":2}\n{\"a\":1}\n")? == "2\n"
+        assert run_filter(". | unique", "[3,1,2,1]", true)? == "[1,2,3]"
+        assert run_filter(". | reverse", "[1,2,3]", true)? == "[3,2,1]"
+
+        // Short-circuit select skips RHS error; genuine runtime & parse errors abort without stdout.
+        assert run_slurp_stream("map(select(.a > 0) | (1/0)) | length", "{\"a\":0}\n")? == "0\n"
+        assert slurp_fault_kind("map(.a) | length", "{\"a\":1}\n42\n") is FaultKind.Runtime
+        assert slurp_fault_kind("[.[] | .a] | unique | length", "{\"a\":1}\n42\n") is FaultKind.Runtime
+        assert slurp_fault_kind("map(select(.a > 0)) | length", "{\"a\":1}\n42\n") is FaultKind.Runtime
+        assert slurp_fault_kind("map(select(.a > 0) | (1/0)) | length", "{\"a\":1}\n") is FaultKind.Runtime
+        assert slurp_fault_kind("map(.a) | length", "{\"a\":1}\n{bad\n") is FaultKind.Parse
+        assert slurp_fault_kind("[.[] | .status] | unique | length", "{\"status\":200}\n{bad\n") is FaultKind.Parse
+        assert slurp_fault_kind("length", "{\"status\":200}\n{bad\n") is FaultKind.Parse
+    }
+}
+
+test "slurp defers runtime faults so missing files and trailing parse errors win" {
+    provide { TestHost } {
+        // 1. Runtime error followed by trailing invalid JSON -> Parse error (both MapInto and MapCount).
+        let p_map: Fault = slurp_fault("map(.a)", "\"hi\"\n{bad\n")
+        assert (p_map.kind is FaultKind.Parse) && p_map.code() == 5u8
+        let p_cnt: Fault = slurp_fault("map(.a) | length", "\"hi\"\n{bad\n")
+        assert (p_cnt.kind is FaultKind.Parse) && p_cnt.code() == 5u8
+        let p_arr: Fault = slurp_fault("[.[] | .a] | unique", "\"hi\"\n{bad\n")
+        assert (p_arr.kind is FaultKind.Parse) && p_arr.code() == 5u8
+        let p_acnt: Fault = slurp_fault("[.[] | .a] | length", "\"hi\"\n{bad\n")
+        assert (p_acnt.kind is FaultKind.Parse) && p_acnt.code() == 5u8
+
+        // 2. Clean inputs with runtime error -> Runtime error (exit 5), preserving the FIRST error.
+        let r_map: Fault = slurp_fault("map(.a)", "\"hi\"\n")
+        assert (r_map.kind is FaultKind.Runtime) && r_map.code() == 5u8
+        let r_cnt: Fault = slurp_fault("map(.a) | length", "\"hi\"\n")
+        assert (r_cnt.kind is FaultKind.Runtime) && r_cnt.code() == 5u8
+        let r_first: Fault = slurp_fault("map(.a)", "42\n\"hi\"\n")
+        assert (r_first.kind is FaultKind.Runtime) && r_first.msg == "Cannot index number with string (\"a\")"
+        let r_first_cnt: Fault = slurp_fault("map(.a) | length", "42\n\"hi\"\n")
+        assert (r_first_cnt.kind is FaultKind.Runtime) && r_first_cnt.msg == "Cannot index number with string (\"a\")"
+        // Empty tail still surfaces deferred map fault (jq: `map(.a) | empty` exits 5).
+        let r_tail: Fault = slurp_fault("map(.a) | empty", "\"hi\"\n")
+        assert (r_tail.kind is FaultKind.Runtime) && r_tail.code() == 5u8
+
+        // 3. Multi-file: runtime fault in first file + missing second file -> Io error (exit 2!).
+        provide { std.sys.SystemEnv, std.sys.SystemFs } {
+            let dir: str = fresh_dir("slurp_err")?
+            defer { let _ok: bool = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }; () }
+            let str_path: str = std.path.join(dir, "str.json")
+            let missing_path: str = std.path.join(dir, "missing.json")
+            let bad_path: str = std.path.join(dir, "bad.json")
+            std.sys.Fs.write(str_path, std.bytes.of_str("\"hi\"\n"))?
+            std.sys.Fs.write(bad_path, std.bytes.of_str("{bad\n"))?
+
+            let f_io_map: Fault = slurp_files_fault("map(.a)", [str_path.clone(), missing_path.clone()])
+            assert (f_io_map.kind is FaultKind.Io) && f_io_map.code() == 2u8
+            let f_io_cnt: Fault = slurp_files_fault("map(.a) | length", [str_path.clone(), missing_path.clone()])
+            assert (f_io_cnt.kind is FaultKind.Io) && f_io_cnt.code() == 2u8
+            let f_bad_map: Fault = slurp_files_fault("map(.a)", [str_path.clone(), bad_path.clone()])
+            assert (f_bad_map.kind is FaultKind.Parse) && f_bad_map.code() == 5u8
+            let f_ok_map: Fault = slurp_files_fault("map(.a)", [str_path.clone()])
+            assert (f_ok_map.kind is FaultKind.Runtime) && f_ok_map.code() == 5u8
+        }
+
+        // 4. Buffered outputs in MapInto are dropped once a runtime fault is latched (O(1) memory).
+        provide { NoWriteStdio, TestHost } {
+            let vars: Vec<Var> = Vec.new()
+            let ast: Ast = parse_query("map(.a)", move vars)?
+            let opts: RunOptions = RunOptions {
+                fmt: Format { compact: true, sorted: false },
+                style: EmitStyle.Json,
+                slurp: true,
+            }
+            let ctx: Ctx = make_ctx(move ast, opts)
+            let payload: Vec<u8> = std.bytes.of_str("{\"a\":1}\n{\"a\":2}\n\"boom\"\n{\"a\":3}\n")
+            let cur: Cursor = Cursor.new()
+            cur.buf.push_bytes(payload.view_of())
+            pump(mut cur, true, mut ctx)?
+            assert ctx.held.items.len() == 0u64
+            let fin: FaultKind = try { slurped(mut ctx)?; FaultKind.Usage } catch {
+                Fault { kind, .. } => kind,
+            }
+            assert fin is FaultKind.Runtime
+        }
+    }
+}
+
+test "slurp zero-DOM paths handle empty input, pretty JSON, chunks and errors" {
+    provide { TestHost } {
+        // 1. Empty & whitespace-only inputs across Hold, Count, Nth, Last, MapCount, MapInto.
+        for empty_in in ["", "   \n\t\r\n  "] {
+            assert run_slurp_stream(".", empty_in)? == "[]\n"
+            assert run_slurp_stream("length", empty_in)? == "0\n"
+            assert run_slurp_stream("map(.) | length", empty_in)? == "0\n"
+            assert run_slurp_stream(".[0]", empty_in)? == "null\n"
+            assert run_slurp_stream(".[5]", empty_in)? == "null\n"
+            assert run_slurp_stream(".[-1]", empty_in)? == "null\n"
+            assert run_slurp_stream("first", empty_in)? == "null\n"
+            assert run_slurp_stream("last", empty_in)? == "null\n"
+            assert run_slurp_stream(".[0] | .id", empty_in)? == "null\n"
+            assert run_slurp_stream("last | .id", empty_in)? == "null\n"
+            assert run_slurp_stream("map(.id) | length", empty_in)? == "0\n"
+            assert run_slurp_stream("[.[] | .x]", empty_in)? == "[]\n"
+        }
+
+        // 2. Trailing newlines, missing trailing newline, unspaced adjacent scalars, and 1-byte chunking.
+        assert run_slurp_stream("length", "42")? == "1\n"
+        assert run_slurp_stream(".[0]", "42")? == "42\n"
+        assert run_slurp_stream(".[-1]", "42\n\n")? == "42\n"
+        let adj: str = "123\"hi\"{\"a\":1}{\"a\":2}true[1,2]"
+        assert run_slurp_stream("length", adj)? == "6\n"
+        assert run_slurp_stream(".[0]", adj)? == "123\n"
+        assert run_slurp_stream(".[1]", adj)? == "\"hi\"\n"
+        assert run_slurp_stream(".[2] | .a", adj)? == "1\n"
+        assert run_slurp_stream(".[-1]", adj)? == "[1,2]\n"
+        assert run_slurp_stream(".[-2]", adj)? == "true\n"
+        assert run_slurp_stream(".[6]", adj)? == "null\n"
+        assert run_slurp_stream(".[9223372036854775807]", adj)? == "null\n"
+        let split_num: Vec<u8> = std.bytes.of_str("12345\n67890")
+        assert run_slurp_chunked("length", split_num.view_of(), 1u64)? == "2\n"
+        assert run_slurp_chunked(".[0]", split_num.view_of(), 1u64)? == "12345\n"
+        assert run_slurp_chunked(".[-1]", split_num.view_of(), 1u64)? == "67890\n"
+        assert run_slurp_chunked("first", split_num.view_of(), 2u64)? == "12345\n"
+        assert run_slurp_chunked("last", split_num.view_of(), 2u64)? == "67890\n"
+
+        // 3. Multi-line pretty JSON, escapes, UTF-8, duplicate keys, nested null override, and 7-byte splits.
+        let pretty: str = "{\n  \"id\": 1,\n  \"x\": 10,\n  \"x\": 20,\n  \"u\": { \"id\": 7 },\n  \"name\": \"café\"\r\n}\n{\n  \"id\": 2,\n  \"\\u0078\": 30,\n  \"u\": { \"id\": 8 },\n  \"u\": null\n}\n{\n  \"id\": 3,\n  \"status\": 500\n}"
+        let pretty_bs: Vec<u8> = std.bytes.of_str(pretty)
+        for step in [7u64, 64u64, 1024u64] {
+            assert run_slurp_chunked("length", pretty_bs.view_of(), step)? == "3\n"
+            assert run_slurp_chunked(".[0] | .x", pretty_bs.view_of(), step)? == "20\n"
+            assert run_slurp_chunked(".[0] | .name", pretty_bs.view_of(), step)? == "\"café\"\n"
+            assert run_slurp_chunked(".[1] | .x", pretty_bs.view_of(), step)? == "30\n"
+            assert run_slurp_chunked(".[-1] | .id", pretty_bs.view_of(), step)? == "3\n"
+            assert run_slurp_chunked("first | .id", pretty_bs.view_of(), step)? == "1\n"
+            assert run_slurp_chunked("last | .status", pretty_bs.view_of(), step)? == "500\n"
+            assert run_slurp_chunked("map(.id) | length", pretty_bs.view_of(), step)? == "3\n"
+            assert run_slurp_chunked("map(.) | length", pretty_bs.view_of(), step)? == "3\n"
+            assert run_slurp_chunked("[.[] | .x]", pretty_bs.view_of(), step)? == "[20,30,null]\n"
+            assert run_slurp_chunked("[.[] | .u.id]", pretty_bs.view_of(), step)? == "[7,null,null]\n"
+            assert run_slurp_chunked("map(select(.status>=400)) | length", pretty_bs.view_of(), step)? == "1\n"
+            assert run_slurp_chunked("map(select(.status>=400))", pretty_bs.view_of(), step)? == "[{\"id\":3,\"status\":500}]\n"
+        }
+
+        // 4. Large stream (1,500 objects across multiple 64 KiB read chunks).
+        let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96000u64)
+        for i in 0..1500u64 {
+            let st: u64 = if i % 10u64 == 0u64 { 500u64 } else { 200u64 }
+            big.push_str("{\"id\":")
+            big.push_str(u64_text(i))
+            big.push_str(",\"x\":")
+            big.push_str(u64_text(i % 10u64))
+            big.push_str(",\"status\":")
+            big.push_str(u64_text(st))
+            big.push_str(",\"pad\":\"abcdefghijklmnopqrstuvwxyz0123456789\"}\n")
+        }
+        let bv: [u8] = big.view_of()
+        assert run_slurp_chunked("length", bv, 4096u64)? == "1500\n"
+        assert run_slurp_chunked(".[0] | .id", bv, 4096u64)? == "0\n"
+        assert run_slurp_chunked(".[749] | .id", bv, 4096u64)? == "749\n"
+        assert run_slurp_chunked(".[1499] | .id", bv, 4096u64)? == "1499\n"
+        assert run_slurp_chunked(".[1500]", bv, 4096u64)? == "null\n"
+        assert run_slurp_chunked(".[-1] | .id", bv, 4096u64)? == "1499\n"
+        assert run_slurp_chunked("map(.id) | length", bv, 4096u64)? == "1500\n"
+        assert run_slurp_chunked("[.[] | .x] | length", bv, 4096u64)? == "1500\n"
+        assert run_slurp_chunked("map(select(.status>=400)) | length", bv, 4096u64)? == "150\n"
+
+        // A skipped slurp row must still validate every escape.
+        assert run_slurp_stream(".[1].s", "{\"id\":1}\n{\"id\":2,\"s\":\"\\uDC00\"}\n")? == "\"\u{fffd}\"\n"
+        for q in ["length", ".[0]", "first", ".[1].s", "map(.id) | length"] {
+            assert slurp_fault_kind(q, "{\"id\":1}\n{\"id\":2,\"s\":\"\\uD800\"}\n") is FaultKind.Parse
+        }
+        for q in ["length", ".[0]", ".[-1]", "first", "last", "map(.id) | length", "[.[] | .x]", "map(select(.status>=400))"] {
+            assert slurp_fault_kind(q, "{\"id\":1}\n{bad\n") is FaultKind.Parse
+            let bad_utf8: Vec<u8> = [
+                123u8, 34u8, 105u8, 100u8, 34u8, 58u8, 49u8, 125u8, 10u8,
+                123u8, 34u8, 107u8, 34u8, 58u8, 34u8, 0xffu8, 34u8, 125u8, 10u8,
+            ]
+            // jq repairs invalid bytes in string data, including a skipped row.
+            let repaired = run_slurp_chunked(q, bad_utf8.view_of(), 64)?
+            assert repaired == run_slurp_stream(q, "{\"id\":1}\n{\"k\":\"�\"}\n")?
+        }
+        assert slurp_fault_kind(".[0] | .a", "42\n{bad\n") is FaultKind.Parse
+        assert slurp_fault_kind(".[0] | .a", "42\n") is FaultKind.Runtime
+        assert slurp_fault_kind("map(.u.id) | length", "{\"u\":{\"id\":1}}\n{\"u\":42}\n") is FaultKind.Runtime
+        assert slurp_fault_kind("[.[] | .u.id]", "{\"u\":{\"id\":1}}\n{\"u\":42}\n") is FaultKind.Runtime
+        assert slurp_fault_kind("map(.u.id) | length", "{\"u\":42}\n{bad\n") is FaultKind.Parse
+
+        // 6. O(1) held buffer bound on Nth (<= 1) and Count/Last (0) across large stream.
+        provide { NoWriteStdio, TestHost } {
+            for q in ["length", ".[-1]", ".[749]"] {
+                let vars: Vec<Var> = Vec.new()
+                let ast: Ast = parse_query(q.clone(), move vars)?
+                let opts: RunOptions = RunOptions { fmt: Format { compact: true, sorted: false }, style: EmitStyle.Json, slurp: true }
+                let ctx: Ctx = make_ctx(move ast, opts)
+                let cur: Cursor = Cursor.new()
+                cur.buf.push_bytes(bv)
+                pump(mut cur, true, mut ctx)?
+                if q == ".[749]" { assert ctx.held.items.len() == 1u64 } else { assert ctx.held.items.len() == 0u64 }
+            }
+        }
+
+        // 7. Direct document() call with trailing garbage under slurp rejects without passing.
+        provide { NoWriteStdio, TestHost } {
+            let vars: Vec<Var> = Vec.new()
+            let ast: Ast = parse_query("length", move vars)?
+            let opts: RunOptions = RunOptions { fmt: Format { compact: true, sorted: false }, style: EmitStyle.Json, slurp: true }
+            let ctx: Ctx = make_ctx(move ast, opts)
+            let junk: Vec<u8> = std.bytes.of_str("{\"a\":1} {\"b\":2}")
+            let dk: FaultKind = try { document(mut ctx, junk.view_of(), true)?; FaultKind.Usage } catch { Fault { kind, .. } => kind }
+            assert dk is FaultKind.Parse
+        }
+    }
+}
+
+// --- Fold and keyed-update roads ---
+
+test "a fallback rewrite inside a keyed reduce clears the stale key index" {
+    // The key reads the document (`length | tostring | .[0:0]` is always `""`), which keeps the
+    // whole update on the shared-key-index road instead of the one-member keyed road.
+    // `.["0","zz"] |= empty` names two members, which the owned writer does not plan, so that
+    // step goes through the general writer and drops `"0"`: every surviving member slides down
+    // one position. The next step writes `"1"` through the index; a stale position would bump
+    // `"2"` instead, and a shorter object would read past its end.
+    let q: str = "reduce range(30) as \u{24}k ({}; .[((if \u{24}k == 20 then (\"0\",\"zz\") elif \u{24}k == 21 then \"1\" else (\u{24}k|tostring) end) + (length|tostring|.[0:0]))] |= (if \u{24}k == 20 then empty elif . == null then 1 else . + 1 end))"
+    assert run_filter(q, "null", true)? == "{\"1\":2,\"2\":1,\"3\":1,\"4\":1,\"5\":1,\"6\":1,\"7\":1,\"8\":1,\"9\":1,\"10\":1,\"11\":1,\"12\":1,\"13\":1,\"14\":1,\"15\":1,\"16\":1,\"17\":1,\"18\":1,\"19\":1,\"22\":1,\"23\":1,\"24\":1,\"25\":1,\"26\":1,\"27\":1,\"28\":1,\"29\":1}"
+}
+
+test "a keyed reduce carries null past an empty right side" {
+    // jq: an update that makes no value leaves the accumulator `null`, and the next step builds
+    // on it instead of ending the fold.
+    assert run_filter("reduce range(3) as \u{24}k ({}; .[\u{24}k|tostring] = (\u{24}k | select(. != 1)))", "null", true)? == "{\"2\":2}"
+    assert run_filter("reduce range(4) as \u{24}k ({}; .[\u{24}k|tostring] = (\u{24}k | select(. != 2)))", "null", true)? == "{\"3\":3}"
+    assert run_filter("reduce range(2) as \u{24}k ({}; .[\u{24}k] = (1|empty))", "null", true)? == "null"
+    assert run_filter("reduce (1,2) as \u{24}k ({}; .[\u{24}k] += (1|empty))", "null", true)? == "null"
+    // An empty member list names no path, so the document is left alone (`{} | .[empty] = 1`).
+    assert run_filter("reduce range(3) as \u{24}k ({}; .[(\u{24}k|tostring) | select(false)] = \u{24}k)", "null", true)? == "{}"
+    // The last value the right side makes is the one that lands.
+    assert run_filter("reduce range(2) as \u{24}k ({}; .[\u{24}k|tostring] = (if \u{24}k == 0 then (1,2) else 3 end))", "null", true)? == "{\"0\":2,\"1\":3}"
+}
+
+test "keyed assignment reads its right side and names its member in jq's order" {
+    // `=`/`op=` read the right side before they name the member, so a key filter that would
+    // fault is never run when the right side makes no value...
+    assert run_filter("reduce (1,2) as \u{24}k ({}; .[(\u{24}k | if . == 1 then error(\"key\") else tostring end)] = (1|empty))", "null", true)? == "null"
+    // ...and when both sides fault, the right side is the one that surfaces.
+    try { let _: str = run_filter("reduce (1,2) as \u{24}k ({}; .[(\u{24}k | error(\"key\"))] = (1|error(\"rhs\")))", "null", true)?; assert false } catch {
+        Fault { msg, .. } => assert msg == "rhs",
+    }
+    // `|=` names the member first, so an empty member list never runs the filter.
+    assert run_filter("reduce range(3) as \u{24}k ({}; .[(\u{24}k|tostring) | select(false)] |= (1|error(\"boom\")))", "null", true)? == "{}"
+}
+
+test "an owned assignment reads its right side before it names the path" {
+    // The owned writer plans `.[$k]` by running the key filter, so `=`/`op=` read the right
+    // side first: an `empty` right side makes nothing and a faulting one is the fault that
+    // surfaces, even when the key filter would fault too.
+    assert run_filter(".[error(\"key\")] = empty", "{}", true)? == ""
+    assert run_filter(".[error(\"key\")] = empty", "[]", true)? == ""
+    assert run_filter(".[error(\"key\")] += empty", "{}", true)? == ""
+    try { let _: str = run_filter(".[error(\"key\")] = error(\"rhs\")", "{}", true)?; assert false } catch {
+        Fault { msg, .. } => assert msg == "rhs",
+    }
+    try { let _: str = run_filter(".[error(\"key\")] += error(\"rhs\")", "{}", true)?; assert false } catch {
+        Fault { msg, .. } => assert msg == "rhs",
+    }
+    // `reduce` carries `null` past the empty update, and `foreach` emits nothing for one.
+    assert run_filter("reduce range(1) as \u{24}k ({}; .[error(\"key\")] = empty)", "null", true)? == "null"
+    assert run_filter("reduce range(1) as \u{24}k ([]; .[error(\"key\")] = empty)", "null", true)? == "null"
+    assert run_filter("foreach (1,2) as \u{24}x ({}; .[error(\"key\")] = empty)", "null", true)? == ""
+    try { let _: str = run_filter("foreach (1,2) as \u{24}x ({}; .[error(\"key\")] = error(\"rhs\"))", "null", true)?; assert false } catch {
+        Fault { msg, .. } => assert msg == "rhs",
+    }
+}
+
+test "a keyed op= runs every right-side value and keeps the last" {
+    // `+=` with a generator applies every value in order; an earlier one that cannot be added
+    // faults as jq does instead of being skipped in favour of the last.
+    try { let _: str = run_filter("reduce range(1) as \u{24}k ({\"a\":10}; .a += (\"bad\",2))", "null", true)?; assert false } catch {
+        Fault { msg, .. } => assert msg == "number (10) and string (\"bad\") cannot be added",
+    }
+    try { let _: str = run_filter("reduce range(1) as \u{24}k ({\"a\":10}; .a += (2,\"bad\"))", "null", true)?; assert false } catch {
+        Fault { msg, .. } => assert msg == "number (10) and string (\"bad\") cannot be added",
+    }
+    // Each value combines with the member's old value, never with the one before it, and
+    // `reduce` keeps the last: `10 + 2`, then `12 + 2`.
+    assert run_filter("reduce range(1) as \u{24}k ({\"a\":10}; .a += (1,2))", "null", true)? == "{\"a\":12}"
+    assert run_filter("reduce range(2) as \u{24}k ({\"a\":10}; .a += (1,2))", "null", true)? == "{\"a\":14}"
+}
+
+test "reduce nesting is O(n) and keeps multi-reference value semantics" {
+    provide { TestHost, std.os.Libc } {
+        let stack_bytes: u64 = ensure_stack()
+        assert run_filter_deep("reduce range(10000) as \u{24}i (null; [.]) | length", "null", true, stack_bytes)? == "1"
+    }
+    // Multi-reference accumulator `[., .]` must still clone cleanly without losing either copy.
+    assert run_filter("reduce range(4) as \u{24}i (1; [., .])", "null", true)? == "[[[[1,1],[1,1]],[[1,1],[1,1]]],[[[1,1],[1,1]],[[1,1],[1,1]]]]"
+    // `foreach` nesting stays correct as well.
+    assert run_filter("foreach range(3) as \u{24}i (null; [.]; length)", "null", true)? == "1\n1\n1"
+}
+
+/// Folds that build one value from `N` items, and what each gives for 2,000 of them.
+priv const FOLDS: [(str, str); 18] = [
+    (r#"reduce range(N) as $i ([]; . + [$i]) | [length, .[0], .[-1]]"#, "[2000,0,1999]"),
+    (r#"foreach range(N) as $i ({}; .["k\($i)"] = $i; empty)"#, ""),
+    (r#"[foreach range(N) as $i ({}; .["k\($i)"] = $i; length)] | last"#, "2000"),
+    (r#"[foreach range(N) as $i ([]; .[$i] = $i; length)] | last"#, "2000"),
+    (r#"[foreach range(N) as $i ({}; .["k\($i)"] = (.k0 // 0) + $i; length)] | last"#, "2000"),
+    (r#"[foreach range(N) as $i ({}; .["k\($i)"] = $i; {n: length})] | last"#, r#"{"n":2000}"#),
+    (r#"[foreach range(N) as $i ({}; .["k\($i)"] = (. | length); length)] | last"#, "2000"),
+    (r#"[foreach range(N) as $i ({a:{}}; .a["k\($i)"] = $i; .a | length)] | last"#, "2000"),
+    (r#"reduce range(N) as $i ({}; .["k\($i)"] = (. | length)) | length"#, "2000"),
+    (r#"def outer(g): def a: g; def b: a; [foreach range(N) as $i ({}; .["k\($i)"] = $i; b)] | last; outer(length)"#, "2000"),
+    // The step is a function: by value, by filter, nested, piped, with a bind, `?` and a path.
+    (r#"def step($i): .["k\($i)"] = $i; [foreach range(N) as $i ({}; step($i); {n: length})] | last"#, r#"{"n":2000}"#),
+    (r#"def step(f): .["k\(f)"] = f; [foreach range(N) as $i ({}; step($i); {n: length})] | last"#, r#"{"n":2000}"#),
+    (r#"def inner($k; $v): .[$k] = $v; def outer($i): inner("k\($i)"; $i); [foreach range(N) as $i ({}; outer($i); {n: length})] | last"#, r#"{"n":2000}"#),
+    (r#"def s1($i): .["a\($i)"] = $i; def s2($i): .n = ($i + 1); reduce range(N) as $i ({}; s1($i) | s2($i)) | [length, .n]"#, "[2001,2000]"),
+    (r#"def step($i): "k\($i)" as $k | .[$k] = $i; reduce range(N) as $i ({}; step($i)) | length"#, "2000"),
+    (r#"def step($i): (.["k\($i)"] = $i)?; reduce range(N) as $i ({}; step($i)) | length"#, "2000"),
+    (r#"def bucket: .a.b; reduce range(N) as $i ({}; (bucket | .["k\($i)"]) = $i) | .a.b | length"#, "2000"),
+    // Deletes as it goes (holds at most 33 members), so the memory-ratio check won't show a
+    // copy; the step budget still catches a non-allocating linear scan or tombstone buildup.
+    (r#"def step($i): .["k\($i)"] = $i | if $i >= 32 then del(.["k\($i - 32)"]) else . end; reduce range(N) as $i ({}; step($i)) | length"#, "32"),
+]
+
+priv fn run_fold(fold: str, items: str, streamed: bool) -> str fails { Fault } {
+    let filter = fold.replace("range(N)", "range($items)")
+    if streamed { run_stream(filter, "null", .None)? } else { run_filter(filter, "null", true)? }
+}
+
+/// What `fold` gives, and how many heap bytes that takes. Over 2,000 items, none here needs more than
+/// 34,000 allocations.
+@budget(max_heap_allocs: 100_000)
+priv fn run_counted(fold: str, items: str, streamed: bool) -> (str, u64) fails { Fault } {
+    let before = std.perf.heap_bytes()
+    let out = run_fold(fold, items, streamed)?
+    (out, std.perf.heap_bytes() - before)
+}
+
+test "a fold over twice the items takes twice the memory" {
+    for (fold, answer) in FOLDS {
+        for streamed in [false, true] {
+            let (_, once) = run_counted(fold, "1000", streamed)?
+            let (out, twice) = run_counted(fold, "2000", streamed)?
+            std.r#test.assert_msg(out == answer, "$fold (streamed: $streamed) gave $out, not $answer")
+            // Copying a value that grows at every step would take four times the memory.
+            std.r#test.assert_msg(twice < once * 3, "$fold (streamed: $streamed) took $once bytes, then $twice")
+        }
+    }
+}
+
+/// None of the 17 growing folds takes more than 100 million steps over 8,000 items, and the
+/// deleting fold finishes under 200 million. A fold whose every step searches the other keys takes
+/// over 550 million.
+@budget(max_steps: 250_000_000)
+priv fn run_8k(fold: str) -> str fails { Fault } { run_fold(fold, "8000", fold.contains("foreach"))? }
+
+test "a fold finds each key it reads or writes without searching the others" {
+    // `@budget(max_steps)` aborts via a trap without returning a `Fault` or running `defer`, so
+    // neither `try/catch` nor `defer` can print on failure only. The test runner captures and hides
+    // stderr on passing runs unless `--show-output` is passed; on a trap in a default
+    // (non-`--release`) test run, the last `dbg` line just before the trap report names the fold
+    // that ran out of steps.
+    for (fold, _) in FOLDS { let _ = run_8k(dbg(fold.clone()))? }
+}
+
+test "a streamed foreach keeps jq's values on every update shape" {
+    // `jq 1.7`'s answers for the same queries, on the road that now moves its state: a keyed
+    // `+=`, `|=` on a member that exists, an update that makes no value (it emits nothing and
+    // carries `null` on), a `null` seed, and a `foreach` nested in the source of another.
+    assert run_stream("foreach range(4) as \u{24}i ({}; .[\u{22}k\u{5c}(\u{24}i % 2)\u{22}] += 1; .[\u{22}k0\u{22}])", "null", .None)? == "1\n1\n2\n2"
+    assert run_stream("foreach range(3) as \u{24}i ({\u{22}a\u{22}:0}; .a |= (. + 1); .a)", "null", .None)? == "1\n2\n3"
+    assert run_stream("[foreach range(3) as \u{24}i ({}; .[(\u{24}i|tostring)] = (\u{24}i | select(. != 1)))]", "null", .None)? == "[{\u{22}0\u{22}:0},{\u{22}2\u{22}:2}]"
+    assert run_stream("[foreach range(3) as \u{24}i ({}; .[(\u{24}i|tostring)] = \u{24}i)]", "null", .None)? == "[{\u{22}0\u{22}:0},{\u{22}0\u{22}:0,\u{22}1\u{22}:1},{\u{22}0\u{22}:0,\u{22}1\u{22}:1,\u{22}2\u{22}:2}]"
+    assert run_stream("[foreach range(2) as \u{24}i (null; .[(\u{24}i|tostring)] = \u{24}i)]", "null", .None)? == "[{\u{22}0\u{22}:0},{\u{22}0\u{22}:0,\u{22}1\u{22}:1}]"
+    assert run_stream("[foreach (foreach range(2) as \u{24}j (0; . + \u{24}j)) as \u{24}i (0; . + \u{24}i + 1)]", "null", .None)? == "[1,3]"
+}
+
+test "a streamed foreach keeps the general writer's answers for a non-object seed" {
+    // The keyed road starts only from an object, as `reduce_one_into` does: a `null` seed and a
+    // string seed keep the general writer's jq answers, including its fault. jq 1.7 printed each
+    // byte below for the same query.
+    assert run_stream("[foreach range(2) as \u{24}i (null; .[\u{22}k\u{5c}(\u{24}i)\u{22}] = \u{24}i; empty)]", "null", .None)? == "[]"
+    assert run_stream("[foreach range(2) as \u{24}i (null; .[\u{22}k\u{5c}(\u{24}i)\u{22}] = \u{24}i; .)]", "null", .None)? == "[{\u{22}k0\u{22}:0},{\u{22}k0\u{22}:0,\u{22}k1\u{22}:1}]"
+    assert run_stream("[foreach range(1) as \u{24}i (null; .a |= empty; .)]", "null", .None)? == "[null]"
+    assert run_stream("[foreach range(2) as \u{24}i ({\u{22}a\u{22}:0}; .a |= (. + 1); empty)]", "null", .None)? == "[]"
+    try {
+        let _: str = run_stream("[foreach range(2) as \u{24}i (\u{22}s\u{22}; .[\u{22}k\u{5c}(\u{24}i)\u{22}] = \u{24}i; empty)]", "null", .None)?
+        assert false
+    } catch {
+        Fault { msg, .. } => assert msg.contains("Cannot index"),
+    }
+}
+
+test "owned updates and group_by keep the in-place fast path" {
+    // These are whole nodes: the evaluator moves the array instead of cloning it, and a
+    // successful run never takes the streaming walker.
+    assert run_filter("[range(0; 100000)] | .[] |= . + 1 | .[0] + .[99999]", "null", true)? == "100001"
+    assert run_filter("[range(0; 2000)] | group_by(. % 3) | length", "null", true)? == "3"
+    assert run_filter("[range(0; 1000)] | .[] |= . * 2 | add", "null", true)? == "999000"
+    provide { std.sys.MemFs, TestHost } {
+        let (scode, sout, _) = cli_text("[1]\n[2]\n", ["-s", "-c", ".[] |= . + [7]"])?
+        assert scode == 0u8 && sout == "[[1,7],[2,7]]\n"
+    }
+}
+
+// --- Performance and memory ceilings ---
+
+test "large from_entries objects stay linear and keep their order" {
+    let json_arr: std.bytes.Bytes = std.bytes.Bytes.new()
+    json_arr.push_byte(91u8)
+    for i in 0..500u64 {
+        if i > 0u64 { json_arr.push_byte(44u8) }
+        json_arr.push_str("{\"key\":\"k")
+        json_arr.push_u64(i)
+        json_arr.push_str("\",\"value\":")
+        json_arr.push_u64(i)
+        json_arr.push_byte(125u8)
+    }
+    // Overwrite an early key and check it updates in place without duplicating.
+    json_arr.push_str(",{\"key\":\"k3\",\"value\":9999}]")
+    let s: str = (json_arr).to_str() ?? "[]"
+    assert run_filter("from_entries | length", s, true)? == "500"
+    assert run_filter("from_entries | .k3", s, true)? == "9999"
+    assert run_filter("from_entries | keys_unsorted | .[3]", s, true)? == "\"k3\""
+    assert run_filter("from_entries | . + {\"k499\": 7777, \"k500\": 500} | length", s, true)? == "501"
+    assert run_filter("from_entries | . * {\"k10\": 42} | .k10", s, true)? == "42"
+}
+
+// A one-value slurp pipeline moves the held array instead of cloning it.
+test "slurp pipelines that make one value move the held array instead of cloning it" {
+    provide { TestHost } {
+        // Every query below is one `-s` pipeline: it can make at most one value, so the held array is
+        // evaluated in place. jq 1.7's bytes for the same input are the expected strings.
+        let rows: str = "{\"k\":\"b\",\"n\":1,\"a\":2,\"b\":1}\n{\"k\":\"a\",\"n\":2,\"a\":1,\"b\":2}\n{\"k\":\"b\",\"n\":3,\"a\":1,\"b\":1}\n{\"k\":\"a\",\"n\":4,\"a\":1,\"b\":2}\n"
+        assert run_slurp_stream("group_by(.k) | map(map(.n))", rows)? == "[[2,4],[1,3]]\n"
+        assert run_slurp_stream("sort_by(.k) | map(.n)", rows)? == "[2,4,1,3]\n"
+        assert run_slurp_stream("sort_by([.a, .b]) | map(.n)", rows)? == "[3,2,4,1]\n"
+        assert run_slurp_stream("sort_by([.a, .b]) | map(.n)", rows)? == run_slurp_stream("sort_by(.a, .b) | map(.n)", rows)?
+        assert run_slurp_stream("unique_by([.a, .b]) | length", rows)? == "3\n"
+
+        // jq's total order: null < false < true < number < string < array < object.
+        let mixed: str = "{\"v\":{}}\n{\"v\":[]}\n{\"v\":\"x\"}\n{\"v\":1}\n{\"v\":true}\n{\"v\":false}\n{\"v\":null}\n"
+        assert run_slurp_stream("sort_by(.v) | map(.v | type)", mixed)? == "[\"null\",\"boolean\",\"boolean\",\"number\",\"string\",\"array\",\"object\"]\n"
+
+        // Empty held array: both orders make an empty array, and `length` is 0.
+        assert run_slurp_stream("group_by(.k)", "")? == "[]\n"
+        assert run_slurp_stream("group_by(.k) | length", "")? == "0\n"
+        assert run_slurp_stream("sort_by(.ms) | length", "")? == "0\n"
+        assert run_slurp_stream("sort_by([.a, .b]) | length", " \n\t")? == "0\n"
+
+        // 20,000 records: stable order on equal keys, groups in key order, and multi-key sort.
+        let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1_000_000u64)
+        for i in 0..20000u64 {
+            big.push_str("{\"k\":")
+            big.push_str(u64_text(i % 3u64))
+            big.push_str(",\"ms\":")
+            big.push_str(u64_text(i % 7u64))
+            big.push_str(",\"n\":")
+            big.push_str(u64_text(i))
+            big.push_str("}\n")
+        }
+        let bv: [u8] = big.view_of()
+        assert run_slurp_chunked("group_by(.k) | map(length)", bv, 65536u64)? == "[6667,6667,6666]\n"
+        assert run_slurp_chunked("sort_by(.k) | map(.n) | .[0:6]", bv, 65536u64)? == "[0,3,6,9,12,15]\n"
+        assert run_slurp_chunked("sort_by([.k, .ms]) | map(.n) | .[0:8]", bv, 65536u64)? == "[0,21,42,63,84,105,126,147]\n"
+        assert run_slurp_chunked("sort_by(.ms) | length", bv, 65536u64)? == "20000\n"
+        assert run_slurp_chunked("group_by([.k, .ms]) | map(length) | add", bv, 65536u64)? == "20000\n"
+        // The same held array read in 4 KiB pieces makes the same bytes as one 64 KiB piece.
+        let q: str = "sort_by([.k, .ms]) | map(.n) | .[0:12]"
+        assert run_slurp_chunked(q, bv, 4096u64)? == run_slurp_chunked(q, bv, 65536u64)?
+
+        // The walker used to clone the held array and every element: ~3.0 KB per record. Moving the
+        // array in place costs the parsed values only (~0.9 KB per record), well under this ceiling.
+        let h0: u64 = std.perf.heap_bytes()
+        assert run_slurp_chunked("group_by(.k) | length", bv, 65536u64)? == "3\n"
+        let h1: u64 = std.perf.heap_bytes()
+        assert (if h1 >= h0 { h1 - h0 } else { 0u64 }) < 30_000_000u64
+        let s0: u64 = std.perf.heap_bytes()
+        assert run_slurp_chunked("sort_by([.k, .ms]) | length", bv, 65536u64)? == "20000\n"
+        let s1: u64 = std.perf.heap_bytes()
+        assert (if s1 >= s0 { s1 - s0 } else { 0u64 }) < 30_000_000u64
+    }
+}
+
+// --- Depth and recursion guards ---
+
+test "the recursion cap is computed from the real stack bytes" {
+    // 8 MiB — the fixed-platform default and what `ulimit -Hs 8192` leaves — holds 179
+    // evaluator frames; only a genuinely larger limit reaches MAX_CALL_DEPTH.
+    assert call_depth_cap(8_388_608u64) == 179u64
+    assert call_depth_cap(0u64) == 179u64
+    assert call_depth_cap(1_048_576u64) == 1u64
+    assert call_depth_cap(1_048_576u64 + 40_960u64 * 10u64) == 10u64
+    assert call_depth_cap(268_435_456u64) == 4096u64
+    // A cap from an 8 MiB budget is a typed fault, never the guard page.
+    assert fault_kind_deep(
+        "def f(\u{24}n): if \u{24}n <= 0 then 0 else 1 + f(\u{24}n - 1) end; 0 | f(1000)",
+        "null",
+        DEFAULT_STACK_BYTES,
+    ) is FaultKind.Runtime
+}
+
+test "a caught fault leaves no recursion depth behind" {
+    // Every one of these 300 iterations enters a user call that faults and is caught. If
+    // `ast.depth` leaked on the error path the 257th would report "recursion limit exceeded".
+    assert run_filter("[range(300) | try (def f: error(\"e\"); f) catch \"ok\"] | length", "null", true)? == "300"
+    assert run_filter("[range(300) | try (def g(\u{24}x): error(\u{24}x); g(\"e\")) catch \"ok\"] | length", "null", true)? == "300"
+    assert run_filter("def f: error(\"e\"); [range(300) | try f catch \"ok\"] | length", "null", true)? == "300"
+}
+
+test "crash guards: idempotent ?, deep predicates, wrap cap, repeat cap and UTF-8 keywords" {
+    // Consecutive ? deduplicates to a single Node.Try so long chains never blow the stack.
+    let q_try: str = "(1/0)".concat(std.text.repeat("?", 500u64))
+    assert run_filter(q_try, "null", true)? == ""
+
+    // Deep and/or/not predicate chains bail out of compile_pred at MAX_PRED_DEPTH and evaluate iteratively.
+    let q_and: str = "select(.a == 1"
+    let q_or: str = "select(.a == 2"
+    let q_not: str = "select(.a"
+    for _ in 0..200u64 {
+        q_and.push(" and .a == 1")
+        q_or.push(" or .a == 2")
+        q_not.push(" | not")
+    }
+    q_and.push(")")
+    q_or.push(")")
+    q_not.push(")")
+    let ast_and: Ast = parse_query(q_and.clone(), Vec.new())?
+    assert fast_plan_of(ast_and, ast_and.root, Format { compact: true, sorted: false }, EmitStyle.Json) is .None
+    assert run_filter(q_and, "{\"a\":1}", true)? == "{\"a\":1}"
+    assert run_filter(q_or, "{\"a\":1}", true)? == ""
+    assert run_filter(q_not, "{\"a\":1}", true)? == "{\"a\":1}"
+
+    // Deep field chain (> MAX_DEPTH) refuses fast path without blowing trie depth.
+    let deep_path: str = std.text.repeat(".a", 140u64)
+    let ast_dp: Ast = parse_query(deep_path.clone(), Vec.new())?
+    assert fast_plan_of(ast_dp, ast_dp.root, Format { compact: true, sorted: false }, EmitStyle.Json) is .None
+    assert fault_kind(deep_path, "{\"a\":1}") is FaultKind.Runtime
+
+    // Container constructor cap blocks pathological `1 | [.] | [.] | ...` value nesting.
+    let ok_wrap: str = "1".concat(std.text.repeat(" | [.]", 512u64))
+    let bad_wrap: str = "1".concat(std.text.repeat(" | [.]", 513u64))
+    assert run_filter(ok_wrap, "null", true)?.len == 1025u64
+    assert fault_kind(bad_wrap, "null") is FaultKind.Compile
+
+    // String repeat limit matches jq 1.7 INT32_MAX ceiling.
+    assert fault_kind("\"a\" * 2147483648", "null") is FaultKind.Runtime
+    assert fault_kind("\"ab\" * 1073741824", "null") is FaultKind.Runtime
+
+    // Multi-byte UTF-8 never traps utf8_boundary in Parser.at_word.
+    assert fault_kind("é", "null") is FaultKind.Compile
+    assert fault_kind("😀", "null") is FaultKind.Compile
+    assert fault_kind(".é", "null") is FaultKind.Compile
+    assert run_filter("\"é\" | try .a catch \"ok\"", "null", true)? == "\"ok\""
+}
+
+/// Runs the zero-DOM byte plan over `data` when `filter` has one, else `Fallback`.
+priv fn run_fast_plan(
+    filter: str,
+    data: [u8],
+    fmt: Format,
+    style: EmitStyle,
+    mut out: std.bytes.Bytes,
+) -> StepOutcome fails { Fault } {
+    let vars: Vec<Var> = Vec.new()
+    let ast: Ast = parse_query(filter.clone(), move vars)?
+    let root: NodeId = ast.root
+    let plan: FastPlan = match fast_plan_of(ast, root, fmt, style) {
+        Option.Some { value } => value,
+        Option.None => return StepOutcome.Fallback,
+    }
+    let at: u64 = skip_json_space(data, 0u64)
+    if at >= data.len || data[at] != 123u8 { return StepOutcome.Fallback }
+    let slots: Vec<Span> = make_slots(plan.slot_count)
+    let dup: DupScratch = make_dup_scratch()
+    let outcome = fast_plan_at_mode(mut out, mut slots, mut dup, data, at, plan, fmt, style, false)
+    match outcome {
+        StepOutcome.Emitted { end, truthy } => if skip_json_space(data, end) == data.len {
+            StepOutcome.Emitted { end, truthy }
+        } else {
+            StepOutcome.Fallback
+        },
+        StepOutcome.Skipped { end } => if skip_json_space(data, end) == data.len {
+            StepOutcome.Skipped { end }
+        } else {
+            StepOutcome.Fallback
+        },
+        StepOutcome.Fallback => StepOutcome.Fallback,
+    }
+}
+
+/// Whether the byte plan accepts `data` as one complete document.
+priv fn fast_accepts(filter: str, data: [u8]) -> bool fails { Fault } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new();
+    !(run_fast_plan(filter, data, Format { compact: true, sorted: false }, EmitStyle.Json, mut out)? is StepOutcome.Fallback)
+}
+
+/// Feeds `data[at..]` to a fresh framer and reports what it found.
+priv fn scan_value(data: [u8], at: u64, complete: bool) -> std.json.FeedResult {
+    let f: std.json.Framer = std.json.Framer.new()
+    f.feed_eof(data[at..data.len], complete)
+}
+
+/// Whether std.json reads `data` as one document.
+priv fn std_json_accepts(data: [u8]) -> bool {
+    try { let _: std.json.Value = std.json.decode_bytes<std.json.Value>(data)?; true } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// Runs `filter` in slurp mode over in-memory `input`, returning the rendered bytes.
+priv fn run_slurp_stream(filter: str, input: str) -> str fails { Fault } {
+    provide { NoWriteStdio, TestHost } {
+        let vars: Vec<Var> = Vec.new()
+        let ast: Ast = parse_query(filter.clone(), move vars)?
+        let opts: RunOptions = RunOptions {
+            fmt: Format { compact: true, sorted: false },
+            style: EmitStyle.Json,
+            slurp: true,
+        }
+        let ctx: Ctx = make_ctx(move ast, opts)
+        let bytes: Vec<u8> = std.bytes.of_str(input)
+        let cur: Cursor = Cursor.new()
+        cur.buf.push_bytes(bytes.view_of())
+        pump(mut cur, true, mut ctx)?
+        slurped(mut ctx)?;
+        (ctx.out).to_str() ?? ""
+    }
+}
+
+/// The fault kind a slurp run raises, or `Usage` when it succeeds.
+priv fn slurp_fault_kind(filter: str, input: str) -> FaultKind {
+    try { let _: str = run_slurp_stream(filter, input)?; FaultKind.Usage } catch {
+        Fault { kind, .. } => kind,
+    }
+}
+
+/// The typed fault a slurp run raises; the test compares its kind, message and code.
+priv fn slurp_fault(filter: str, input: str) -> Fault {
+    try { let _: str = run_slurp_stream(filter, input)?; usage() } catch {
+        Fault { kind, msg, path } => Fault { kind, msg, path },
+    }
+}
+
+/// The typed fault a multi-file slurp run raises.
+priv fn slurp_files_fault(filter: str, paths: Vec<str>) -> Fault needs { std.sys.Fs } {
+    provide { NoWriteStdio, TestHost } {
+        try {
+            let vars: Vec<Var> = Vec.new()
+            let ast: Ast = parse_query(filter.clone(), move vars)?
+            let opts: RunOptions = RunOptions {
+                fmt: Format { compact: true, sorted: false },
+                style: EmitStyle.Json,
+                slurp: true,
+            }
+            let ctx: Ctx = make_ctx(move ast, opts)
+            for i in 0..paths.len() {
+                let cur: Cursor = Cursor.new()
+                read_file(std.path.OsPath.from_str(paths[i]), mut cur, mut ctx)?
+            }
+            slurped(mut ctx)?
+            usage()
+        } catch {
+            Fault { kind, msg, path } => Fault { kind, msg, path },
+        }
+    }
+}
+
+/// `run_slurp_stream` with `input` fed in `chunk`-byte pieces, pinning chunk boundaries.
+priv fn run_slurp_chunked(filter: str, input: [u8], chunk: u64) -> str fails { Fault } {
+    provide { NoWriteStdio, TestHost } {
+        let vars: Vec<Var> = Vec.new()
+        let ast: Ast = parse_query(filter.clone(), move vars)?
+        let opts: RunOptions = RunOptions {
+            fmt: Format { compact: true, sorted: false },
+            style: EmitStyle.Json,
+            slurp: true,
+        }
+        let ctx: Ctx = make_ctx(move ast, opts)
+        let cur: Cursor = Cursor.new()
+        let i: u64 = 0u64
+        while i < input.len {
+            let end: u64 = if i + chunk < input.len { i + chunk } else { input.len }
+            cur.buf.push_bytes(input[i..end])
+            pump(mut cur, false, mut ctx)?
+            i = end
+        }
+        pump(mut cur, true, mut ctx)?
+        slurped(mut ctx)?;
+        (ctx.out).to_str() ?? ""
+    }
+}
+
+/// Runs `filter` over one document through the document pipeline, rendering with `fmt`/`style`.
+priv fn run_doc_with(filter: str, doc: str, fmt: Format, style: EmitStyle) -> str fails { Fault } {
+    run_doc_bytes(filter, doc, fmt, style)?
+}
+
+/// Runs `filter` through the streaming evaluator (the road a top-level `foreach` takes).
+priv fn run_stream(filter: str, input: str, stop: Option<u64>) -> str fails { Fault } {
+    let vars: Vec<Var> = Vec.new()
+    let ast: Ast = parse_query_for_stack(filter.clone(), move vars, DEFAULT_STACK_BYTES)?
+    let root: NodeId = ast.root
+    let value: Value = try { decode_strict_str(input)? } catch {
+        std.json.Bad { .. } => fail parse_fault("invalid JSON"),
+    }
+    let results: buf<Value> = std.buf.new<Value>()
+    defer { drain_buf_iter(mut results) }
+    provide { TestHost } { eval_limited_buf(mut ast, root, value, stop, mut results)? }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let fmt: Format = Format { compact: true, sorted: false }
+    for i in 0..results.len() {
+        if i > 0u64 { out.push_byte(10u8) }
+        render(clone_value(results.get(i)), fmt, 0u64, mut out)
+    }
+    (out).to_str() ?? ""
+}
+
+test "counting a selection preserves alternative values and skips the unused branch" {
+    assert run_filter("[.[] | select(.a // true)] | length", "[{}, {\"a\":false}, {\"a\":0}]", true)? == "3"
+    assert run_filter("[select(. // true)] | length", "null", true)? == "1"
+    assert run_filter("[select(. // error(\"unused\"))] | length", "3", true)? == "1"
+    assert run_filter("[select((false,true,2) // 0)] | length", "{}", true)? == "2"
+}
+
+test "a streamed fold keeps sibling defs apart, and first(...) stops it before a later branch faults" {
+    // Sibling lexical defs capturing an outer filter parameter (including shadowing `length`).
+    assert run_stream("def outer(g): [foreach range(3) as \u{24}i ({}; .[\u{22}k\u{5c}(\u{24}i)\u{22}] = \u{24}i; g)]; outer(.)", "null", .None)? == "[{\u{22}k0\u{22}:0},{\u{22}k0\u{22}:0,\u{22}k1\u{22}:1},{\u{22}k0\u{22}:0,\u{22}k1\u{22}:1,\u{22}k2\u{22}:2}]"
+    assert run_stream(
+        "def outer(g): def a: g; def b: a; [foreach range(3) as \u{24}i ({}; .[\u{22}k\u{5c}(\u{24}i)\u{22}] = \u{24}i; b)]; outer(.)",
+        "null",
+        .None,
+    )? == "[{\u{22}k0\u{22}:0},{\u{22}k0\u{22}:0,\u{22}k1\u{22}:1},{\u{22}k0\u{22}:0,\u{22}k1\u{22}:1,\u{22}k2\u{22}:2}]"
+    assert run_stream(
+        "def outer(g): def a: g; def length: a; [foreach range(3) as \u{24}i ({}; .[\u{22}k\u{5c}(\u{24}i)\u{22}] = \u{24}i; length)]; outer(.)",
+        "null",
+        .None,
+    )? == "[{\u{22}k0\u{22}:0},{\u{22}k0\u{22}:0,\u{22}k1\u{22}:1},{\u{22}k0\u{22}:0,\u{22}k1\u{22}:1,\u{22}k2\u{22}:2}]"
+
+    // `first(...)` short-circuits generator branches inside `foreach` extract before later branches fault.
+    assert run_stream("first(foreach (0, 1) as \u{24}i ({a: 1, b: \u{22}x\u{22}}; .[\u{22}k\u{5c}(\u{24}i)\u{22}] = \u{24}i; (.a, .b) + 1))", "null", .None)? == "2"
+    assert run_stream("first(foreach (0, 1) as \u{24}i ({a: 10}; .[\u{22}k\u{5c}(\u{24}i)\u{22}] = \u{24}i; .[(\u{22}a\u{22}, 1)]))", "null", .None)? == "10"
+    assert run_stream("first(foreach (0, 1) as \u{24}i ({a: 10}; .[\u{22}k\u{5c}(\u{24}i)\u{22}] = \u{24}i; has(\u{22}a\u{22}, 1)))", "null", .None)? == "true"
+}
+
+test "owned user-def evaluation preserves lexical scoping, value/snapshot aliasing, fault rollback, and late errors" {
+    assert run_filter(
+        "{a: 0, b: {c: 1}} | def f(\u{24}snap; \u{24}i): .a = \u{24}i | .b.c = (\u{24}i + 1) | {now: ., snap: \u{24}snap}; f(.; 9)",
+        "null",
+        true,
+    )? == "{\u{22}now\u{22}:{\u{22}a\u{22}:9,\u{22}b\u{22}:{\u{22}c\u{22}:10}},\u{22}snap\u{22}:{\u{22}a\u{22}:0,\u{22}b\u{22}:{\u{22}c\u{22}:1}}}"
+    assert run_filter(
+        "{a: {b: {k0: 0}}} | . as \u{24}root | .a.b as \u{24}sb | def step(\u{24}i): .a.b[\u{22}k\u{5c}(\u{24}i)\u{22}] = \u{24}i; (reduce range(1, 10) as \u{24}i (.; step(\u{24}i))) as \u{24}end | [(\u{24}root.a.b | length), (\u{24}sb | length), (\u{24}end.a.b | length)]",
+        "null",
+        true,
+    )? == "[1,1,10]"
+    assert run_filter(
+        "{} | def outer(\u{24}x): def apply(f): 999 as \u{24}x | f; apply(.[\u{22}k\u{5c}(\u{24}x)\u{22}] = \u{24}x); outer(42)",
+        "null",
+        true,
+    )? == "{\u{22}k42\u{22}:42}"
+    assert run_filter(
+        "def a(\u{24}i): .[\u{22}a\u{5c}(\u{24}i)\u{22}] = \u{24}i; def b(\u{24}i): def a(\u{24}j): .[\u{22}s\u{5c}(\u{24}j)\u{22}] = (\u{24}j * 10); a(\u{24}i); def c(\u{24}i): a(\u{24}i); reduce range(2) as \u{24}i ({}; b(\u{24}i) | c(\u{24}i))",
+        "null",
+        true,
+    )? == "{\u{22}s0\u{22}:0,\u{22}a0\u{22}:0,\u{22}s1\u{22}:10,\u{22}a1\u{22}:1}"
+    assert run_filter(
+        "{a: 1} | def sn(\u{24}k): .[\u{24}k] = .; sn(\u{22}s1\u{22}) | sn(\u{22}s2\u{22}) | [.a, .s1.a, .s2.s1.a]",
+        "null",
+        true,
+    )? == "[1,1,1]"
+    assert run_stream(
+        "def step(\u{24}i): .[\u{22}k\u{5c}(\u{24}i)\u{22}] = \u{24}i; [foreach range(3) as \u{24}i ({}; step(\u{24}i); .)]",
+        "null",
+        .None,
+    )? == "[{\u{22}k0\u{22}:0},{\u{22}k0\u{22}:0,\u{22}k1\u{22}:1},{\u{22}k0\u{22}:0,\u{22}k1\u{22}:1,\u{22}k2\u{22}:2}]"
+    assert run_filter(
+        "{a: {x: 1}} | def bad: (.a.x = 99 | .a.y = (1/0)); [(try bad catch \u{22}caught\u{22}), (try (bad // .) catch .)]",
+        "null",
+        true,
+    )? == "[\u{22}caught\u{22},\u{22}number (1) and number (0) cannot be divided because the divisor is zero\u{22}]"
+    assert run_filter(
+        "def step(\u{24}i): if \u{24}i == 19999 then error(\u{22}late-\u{5c}(length)\u{22}) else .[\u{22}k\u{5c}(\u{24}i)\u{22}] = \u{24}i end; try (reduce range(20000) as \u{24}i ({}; step(\u{24}i))) catch .",
+        "null",
+        true,
+    )? == "\u{22}late-19999\u{22}"
+}
+
+test "integer sort/group_by and streaming with_entries preserve jq semantics" {
+    // Mixed literal and computed integers >= 32 items preserve stability and literal-zero negation.
+    assert run_filter("[range(40) | -.] | sort | [length, first, last, (last | -.)]", "null", true)? == "[40,-39,0,0]"
+    assert run_filter("([range(32) | 1] + [0, (0 + 0)]) | sort | [(.[0] | -.), (.[1] | -.)]", "null", true)? == "[0,-0]"
+    assert run_filter("([range(32) | 1] + [(0 + 0), 0]) | sort | [(.[0] | -.), (.[1] | -.)]", "null", true)? == "[-0,0]"
+    assert run_filter("([range(32) | 1] + [9007199254740993, (9007199254740992 + 0)]) | unique | length", "null", true)? == "2"
+    // Counting/radix int keys for group_by, unique_by, sort_by, plus fallback to empty/decimal keys.
+    assert run_filter("[range(100)] | group_by(. % 3) | map([length, first, last])", "null", true)? == "[[34,0,99],[33,1,97],[33,2,98]]"
+    assert run_filter("[range(100)] | unique_by(. % 4)", "null", true)? == "[0,1,2,3]"
+    assert run_filter("[range(64)] | sort_by(-.) | [first, last]", "null", true)? == "[63,0]"
+    assert run_filter("[range(40)] | group_by(if . == 20 then empty else . % 2 end) | map(length)", "null", true)? == "[1,19,20]"
+    assert run_filter("([range(32) | . + 10] + [5, 5.00000000000000000001]) | unique_by(.) | length", "null", true)? == "34"
+    assert run_filter("([range(32) | . + 10] + [(2 + 3), 5.00000000000000000001]) | unique_by(.) | length", "null", true)? == "33"
+    // Wide-span (> 65536 and > 2^32) integer keys stay sorted and stable.
+    assert run_filter("[range(40) | . * 100000] | reverse | sort_by(.) | [first, last]", "null", true)? == "[0,3900000]"
+    assert run_filter("[range(40) | . * 10000000000] | reverse | group_by(.) | [length, first[0], last[0]]", "null", true)? == "[40,0,390000000000]"
+    assert run_filter("([range(40) | . * 10000000000] + [0, (0 + 0)]) | reverse | sort | [length, (.[0] | -.), (.[1] | -.), last]", "null", true)? == "[42,-0,0,390000000000]"
+    assert run_filter("([range(40) | . * 10000000000] + [10000000000]) | unique | length", "null", true)? == "40"
+    // Streaming with_entries, direct `.value` update, deferred from_entries error, and depth guard.
+    assert run_filter("with_entries(.value += 1)", "{\"a\":1,\"\":2}", true)? == "{\"a\":2,\"\":3}"
+    assert run_filter("with_entries(.value //= 9)", "{\"a\":null,\"b\":false,\"c\":2}", true)? == "{\"a\":9,\"b\":9,\"c\":2}"
+    assert run_filter("with_entries(.value |= empty)", "{\"a\":1}", true)? == "{\"a\":null}"
+    assert run_filter("with_entries(.value += empty)", "{\"a\":1}", true)? == "{}"
+    assert run_filter("with_entries(.value += (1/0))", "{}", true)? == "{}"
+    // FreshLabel RHS must run per entry (not hoisted), matching unfused `to_entries | map(f) | from_entries`.
+    let lbl = ".value = (1 | label \u{24}x | try break \u{24}x catch .)"
+    assert run_filter("with_entries(${lbl})", "{\"a\":0,\"b\":0}", true)? == "{\"a\":{\"__jq\":0},\"b\":{\"__jq\":1}}"
+    assert run_filter("with_entries(${lbl})", "{\"a\":0,\"b\":0}", true)? == run_filter("to_entries | map(${lbl}) | from_entries", "{\"a\":0,\"b\":0}", true)?
+    // Deep compound assignment with an EnvVar RHS enters the direct branch and borrows the existing slot.
+    assert run_filter("[2] as \u{24}x | {a: (null | setpath([range(65530)|0]; 1))} | with_entries(.value += \u{24}x) | .a | length", "null", true)? == "2"
+    // Trailing empty `[]` at MAX_TREE_DEPTH matches unfused `to_entries | map(...) | from_entries`.
+    assert run_filter("{a: 1} | with_entries(.value = (null | setpath([range(65534)|0]; []))) | length", "null", true)? == "1"
+    assert run_filter("{a: 1} | with_entries(.value |= (null | setpath([range(65534)|0]; []))) | length", "null", true)? == "1"
+    assert run_filter("{a: 1} | with_entries({key: .key, value: (null | setpath([range(65534)|0]; []))}) | length", "null", true)? == "1"
+    assert run_filter("try (with_entries(if .key == \"a\" then 5 else error(\"boom\") end)) catch .", "{\"a\":1,\"b\":2}", true)? == "\"boom\""
+    assert r2_msg("{a: 1} | with_entries({key: .key, value: (null | setpath([range(65535)|0]; 1))})", "null") == "Path too deep"
+    assert run_filter("try ({a: 1, b: 2} | with_entries(if .key == \"a\" then {key: \"a\", value: (null | setpath([range(65535)|0]; 1))} else error(\"boom\") end)) catch .", "null", true)? == "\"boom\""
+    assert run_filter("try ({a: 1, b: 2} | with_entries(.value |= if . == 1 then (null | setpath([range(65535)|0]; 1)) else error(\"boom\") end)) catch .", "null", true)? == "\"boom\""
+}
+
+test "typed Option<u64> stream stops distinguish Some(0), Some(2), and None" {
+    assert run_stream("1, 2, 3, error(\u{22}stop\u{22})", "null", .Some(0))? == ""
+    assert run_stream("1, 2, 3, error(\u{22}stop\u{22})", "null", .Some(2))? == "1\n2"
+    assert run_stream("1, 2, 3", "null", .None)? == "1\n2\n3"
+    assert run_stream("limit(0; repeat(1))", "null", .None)? == ""
+    assert run_stream("limit(2; repeat(1))", "null", .None)? == "1\n1"
+    assert run_stream("limit(infinite; 1, 2, 3)", "null", .Some(2))? == "1\n2"
+    assert run_stream("limit(infinite; 1, 2, 3)", "null", .None)? == "1\n2\n3"
+    assert run_stream("skip(infinite; 1, 2, 3)", "null", .None)? == ""
+    assert run_stream("nth(infinite; 1, 2, 3)", "null", .None)? == ""
+    assert run_filter("[path(limit(infinite; .a, .b))]", "{\"a\":1,\"b\":2}", true)? == "[[\"a\"],[\"b\"]]"
+    assert run_filter("[path(skip(infinite; .a, .b))]", "{\"a\":1,\"b\":2}", true)? == "[]"
+    assert run_filter("[path(nth(infinite; .a, .b))]", "{\"a\":1,\"b\":2}", true)? == "[]"
+}
+
+test "deep recursive generators, bounded repeat, and exact integer range sinks" {
+    // Both tail-recursive and bracketed recursive generators exceed the 8 MiB native-stack cap.
+    assert run_filter(
+        "def upto(\u{24}m): if . < \u{24}m then ., (. + 1 | upto(\u{24}m)) end; 0 | [upto(8192)] | [length, first, last]",
+        "null", true,
+    )? == "[8193,0,8192]"
+    assert run_filter(
+        "def pyr(\u{24}m): def rec: if . < \u{24}m then ., (. + 1 | rec), . end; rec; 0 | [pyr(10000)] | [length, .[0], .[10000], .[-1]]",
+        "null", true,
+    )? == "[20001,0,10000,0]"
+    assert run_filter(
+        "def down(\u{24}n): if \u{24}n <= 0 then 0 else down(\u{24}n - 1) end; [down(10000), (0 | down(10000))]",
+        "null", true,
+    )? == "[0,0]"
+    // Container-reading recursion stays borrowed instead of cloning at each level.
+    assert run_filter(
+        "def leaves: if type == \"array\" then .[] | leaves else . end; null | setpath([range(40)|0]; [range(100)]) | [leaves] | length",
+        "null", true,
+    )? == "100"
+    // Bounded repeat past MAX_LOOP_STEPS succeeds; silent, nested-limit, and unbounded loops still fault.
+    assert run_filter("[limit(1048576; repeat(1))] | length", "null", true)? == "1048576"
+    assert run_filter("[limit(1000005; repeat(1) | . + 1)] | [length, last]", "null", true)? == "[1000005,2]"
+    assert fault_kind_deep("[limit(1; repeat(empty))]", "null", DEFAULT_STACK_BYTES) is .Runtime
+    assert fault_kind_deep("[limit(1; repeat(limit(1; 1) | empty))]", "null", DEFAULT_STACK_BYTES) is .Runtime
+    assert fault_kind_deep("[limit(1; def f: (limit(1; 1) | empty), f; f)]", "null", DEFAULT_STACK_BYTES) is .Runtime
+    assert fault_kind_deep("[nth(infinite; repeat(1))]", "null", DEFAULT_STACK_BYTES) is .Runtime
+    assert fault_kind_deep("def f: 1, f; last(f)", "null", DEFAULT_STACK_BYTES) is .Runtime
+    assert fault_kind_deep("def f: 1, f; [f] | length", "null", DEFAULT_STACK_BYTES) is .Runtime
+    // Exact integer range sinks preserve literal-zero first element and guard u64 count overflow.
+    assert run_filter("[last(range(0; 1)) | -., (last(range(0; 5)))]", "null", true)? == "[0,4]"
+    assert run_filter("[last(range(10; 0; -3)), ([range(10; 0; -3)] | length)]", "null", true)? == "[1,4]"
+    assert run_filter("last(range(0; 0))", "null", true)? == ""
+    assert run_filter("try ([range(18447) | range(999999999999999)] | length) catch .", "null", true)? == "\"array length overflow\""
+    assert run_filter("last(range(18447) | range(999999999999999))", "null", true)? == "999999999999998"
+    assert run_filter("last((range(18447) | range(999999999999999)), limit(2; 5, 7, 9))", "null", true)? == "7"
+    assert run_filter("last((range(18447) | range(999999999999999)), try limit(5; 1, error(\"x\")))", "null", true)? == "1"
+    assert run_filter("try ([range(2049) | limit(9007199254740991; repeat(1))] | length) catch .", "null", true)? == "\"array length overflow\""
+    assert run_filter("try ([range(2049)] | map(limit(9007199254740991; repeat(1))) | length) catch .", "null", true)? == "\"array length overflow\""
+}
+
+test "trampoline bounds call-chain depth, keeps nested containers borrowed, and guards slurp/limit overflow" {
+    // Wide shallow branching generator (2^20 - 1 = 1,048,575 calls, depth 20) succeeds both unbounded and bounded.
+    let wide = "def f(\u{24}n): if \u{24}n <= 0 then . else f(\u{24}n - 1), f(\u{24}n - 1) end; "
+    assert run_filter("${wide}0 | [f(19)] | length", "null", true)? == "524288"
+    assert run_filter("${wide}0 | first(f(19) | select(. == 2))", "null", true)? == ""
+    // Progress in a left sibling branch resets the deferred right sibling's depth even after a nested call.
+    assert run_filter("def b: empty; def a: 1, b; def f: a, f; [limit(1000005; f)] | length", "null", true)? == "1000005"
+    // Nested container-reading calls, bracketed/chained pure accesses, and dot-reading commas avoid cloning.
+    assert run_filter(
+        "def walk0: if type == \"array\" and length == 1 then .[0] | walk0 else .[] end; def go: setpath([range(40)|0]; [range(100)]) | walk0; [go] | length",
+        "null", true,
+    )? == "100"
+    assert run_filter(
+        "def h: if . == null then empty else .v, (.next | h) end; def main: reduce range(40) as \u{24}i (null; {v: \u{24}i, next: .}) | h; [main] | [length, first, last]",
+        "null", true,
+    )? == "[40,39,0]"
+    assert run_filter("def p: {a: {b: [10, 20]}} | (.a.b | (.[1], length)); [p]", "null", true)? == "[20,2]"
+    assert run_filter("def q: {a: {b: [10, 20]}} | ((.a.b | length) | ., . + 1); [q]", "null", true)? == "[2,3]"
+    // Near-u64::MAX limit sub-sink stops at rem + 1, preserves prefix count, and drops trailing error/break payloads.
+    let near_max = "(range(18446) | range(999999999999999)), range(744073709570060)"
+    assert run_filter("try ([${near_max}, (label \u{24}out | limit(5; 1, 2, break \u{24}out))] | length) catch .", "null", true)? == "\"array length overflow\""
+    assert run_filter("try ([${near_max}, limit(5; 1, 2, error(\"x\"))] | length) catch .", "null", true)? == "\"array length overflow\""
+    assert run_filter("try ([${near_max}, limit(9007199254740991; repeat(1) | . + 1)] | length) catch .", "null", true)? == "\"array length overflow\""
+    assert run_filter("[${near_max}, (try limit(5; 1, 2) catch empty)] | length", "null", true)? == "18446744073709551615"
+    assert run_filter("[${near_max}, (try range(10) catch empty)] | length", "null", true)? == "18446744073709551615"
+    assert run_filter("try ([${near_max}, limit(5; 1, error(\"x\"))] | length) catch .", "null", true)? == "\"x\""
+    // Slurped MapCount guards u64 overflow, preserves parse-error precedence, and keeps exact > 2^53 counts and -0.
+    let sf = slurp_fault("map(range(10000) | range(999999999999999)) | length", "null\nnull\n")
+    assert sf.kind is .Runtime && sf.msg == "array length overflow"
+    assert slurp_fault_kind("map(range(10000) | range(999999999999999)) | length", "null\nnull\n{bad\n") is .Parse
+    assert run_slurp_stream("map(range(11) | range(999999999999999)) | length", "null\n")? == "10999999999999989\n"
+    assert run_slurp_stream("map(empty) | length | -.", "")? == "-0\n"
+}

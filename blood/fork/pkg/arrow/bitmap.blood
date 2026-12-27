@@ -1,0 +1,771 @@
+/// Apache Arrow LSB-first validity and boolean bitmaps.
+///
+/// Bit `i` lives at byte `(offset + i) >> 3`, bit position `(offset + i) & 7`.
+/// For validity bitmaps, `1` = valid (non-null) and `0` = null.
+/// Provides SIMD (`u8x32.popcount`) + 64-bit word popcount, word-level bit-slice
+/// compaction for non-byte-aligned IPC serialization, and a lazy-allocating builder.
+namespace arrow
+
+/// Minimum byte length required to store `bit_count` bits.
+@inline(always)
+pub fn bit_ceil_bytes(bit_count: u64) -> u64 {
+    if bit_count == 0u64 {
+        0u64
+    } else {
+        ((bit_count - 1u64) >> 3u64) + 1u64
+    }
+}
+
+/// Read bit `bit_idx` from raw LSB-first `bytes`.
+@inline(always)
+pub fn get_bit(bytes: [u8], bit_idx: u64) -> bool {
+    let byte_idx: u64 = bit_idx >> 3u64
+    let bit_pos: u64 = bit_idx & 7u64
+    ((bytes[byte_idx] >> bit_pos.to_u8()) & 1u8) != 0u8
+}
+
+/// Set bit `bit_idx` in `bytes` to `val`.
+@inline(always)
+pub fn set_bit(mut bytes: [u8], bit_idx: u64, val: bool) {
+    let byte_idx: u64 = bit_idx >> 3u64
+    let mask: u8 = 1u8 << (bit_idx & 7u64).to_u8()
+    if val {
+        bytes[byte_idx] = bytes[byte_idx] | mask
+    } else {
+        bytes[byte_idx] = bytes[byte_idx] & (mask ^ 0xffu8)
+    }
+}
+
+/// Assert the bit range `[bit_offset, bit_offset + bit_len)` fits within `bytes` without overflow.
+@inline(always)
+priv fn assert_bit_range(byte_len: u64, bit_offset: u64, bit_len: u64) {
+    assert bit_len <= std.u64.MAX - bit_offset
+    assert bit_ceil_bytes(bit_offset + bit_len) <= byte_len
+}
+
+/// Count set (1) bits in `bytes` over the bit range `[bit_offset, bit_offset + bit_len)`.
+/// Uses 32-byte SIMD `u8x32.popcount` for large bodies and 64-bit `popcount` for words.
+/// Traps if `bit_offset + bit_len` overflows `u64` or exceeds `bytes.len() * 8`.
+@overflow(wrap)
+pub fn count_set_bits(bytes: [u8], bit_offset: u64, bit_len: u64) -> u64 {
+    assert_bit_range(bytes.len(), bit_offset, bit_len)
+    if bit_len == 0u64 {
+        return 0u64
+    }
+    let start_byte: u64 = bit_offset >> 3u64
+    let start_bit: u64 = bit_offset & 7u64
+    let end_bit_abs: u64 = bit_offset + bit_len
+    let end_byte: u64 = end_bit_abs >> 3u64
+    let end_rem: u64 = end_bit_abs & 7u64
+
+    // Entire range fits inside a single byte.
+    if start_byte == end_byte || (start_byte + 1u64 == end_byte && end_rem == 0u64) {
+        let mask: u8 = if bit_len == 8u64 {
+            0xffu8
+        } else {
+            (((1u32 << bit_len.to_u32()) - 1u32) << start_bit.to_u32()).to_u8()
+        }
+        return (bytes[start_byte] & mask).popcount().to_u64()
+    }
+
+    let total: u64 = 0u64
+    let cur: u64 = start_byte
+
+    // Partial leading byte.
+    if start_bit != 0u64 {
+        let lead_mask: u8 = (0xffu32 << start_bit.to_u32()).to_u8()
+        total += (bytes[cur] & lead_mask).popcount().to_u64()
+        cur += 1u64
+    }
+
+    // Full middle bytes: SIMD 32 bytes at a time, then 8-byte words, then bytes.
+    // Accumulate u8x32 popcounts in batches of up to 31 chunks (31 * 8 = 248 <= 255)
+    // to avoid u8 lane overflow before horizontal reduction.
+    while end_byte - cur >= 32u64 {
+        let acc: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+        let iters: u64 = (end_byte - cur) >> 5u64
+        let batch: u64 = if iters > 31u64 { 31u64 } else { iters }
+        let k: u64 = 0u64
+        while k < batch {
+            let v: simd<u8, 32> = std.simd.u8x32.load(bytes, cur)
+            acc = acc + std.simd.u8x32.popcount(v)
+            cur += 32u64
+            k += 1u64
+        }
+        let lanes: [u8; 32] = std.simd.u8x32.to_array(acc)
+        let s: u64 = 0u64
+        for j in 0u64..32u64 {
+            s += lanes[j].to_u64()
+        }
+        total += s
+    }
+
+    while end_byte - cur >= 8u64 {
+        let w: u64 = std.bytes.load_u64_le(bytes, cur)
+        total += w.popcount()
+        cur += 8u64
+    }
+
+    while cur < end_byte {
+        total += bytes[cur].popcount().to_u64()
+        cur += 1u64
+    }
+
+    // Partial trailing byte.
+    if end_rem != 0u64 {
+        let tail_mask: u8 = ((1u32 << end_rem.to_u32()) - 1u32).to_u8()
+        total += (bytes[end_byte] & tail_mask).popcount().to_u64()
+    }
+
+    total
+}
+
+/// Copy `bit_len` bits starting at `src_bit_off` in `src` into a fresh `std.bytes.Bytes`
+/// aligned to bit offset 0, zeroing any unused trailing bits in the last byte.
+/// Traps if `src_bit_off + bit_len` overflows `u64` or exceeds `src.len() * 8`.
+@overflow(wrap)
+pub fn copy_bit_slice(src: [u8], src_bit_off: u64, bit_len: u64) -> std.bytes.Bytes {
+    assert_bit_range(src.len(), src_bit_off, bit_len)
+    if bit_len == 0u64 {
+        return std.bytes.Bytes.new()
+    }
+    let out_bytes: u64 = bit_ceil_bytes(bit_len)
+    let start_byte: u64 = src_bit_off >> 3u64
+    let bit_shift: u64 = src_bit_off & 7u64
+
+    if bit_shift == 0u64 {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(out_bytes)
+        out.push_bytes(src[start_byte..start_byte + out_bytes])
+        let rem: u64 = bit_len & 7u64
+        if rem != 0u64 {
+            let mask: u8 = ((1u32 << rem.to_u32()) - 1u32).to_u8()
+            let last: u64 = out_bytes - 1u64
+            out.set(last, out.byte(last) & mask)
+        }
+        return out
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(out_bytes)
+    let dst: [u8] = out.slice_mut(0u64, out_bytes)
+    let rshift: u64 = bit_shift
+    let lshift: u64 = 64u64 - rshift
+    let src_len: u64 = src.len()
+
+    // Word-level shifted copy (8 output bytes per iteration when 9 input bytes are available).
+    let i: u64 = 0u64
+    while out_bytes - i >= 8u64 && start_byte + i + 9u64 <= src_len {
+        let lo: u64 = std.bytes.load_u64_le(src, start_byte + i)
+        let hi_b: u64 = src[start_byte + i + 8u64].to_u64()
+        let merged: u64 = (lo >> rshift) | (hi_b << lshift)
+        std.bytes.store_u64_le_slice(mut dst, i, merged)
+        i += 8u64
+    }
+
+    let rshift8: u8 = bit_shift.to_u8()
+    let lshift8: u8 = (8u64 - bit_shift).to_u8()
+    while i < out_bytes {
+        let b0: u8 = src[start_byte + i] >> rshift8
+        let b1: u8 = if start_byte + i + 1u64 < src_len {
+            src[start_byte + i + 1u64] << lshift8
+        } else {
+            0u8
+        }
+        dst[i] = b0 | b1
+        i += 1u64
+    }
+
+    let rem: u64 = bit_len & 7u64
+    if rem != 0u64 {
+        let mask: u8 = ((1u32 << rem.to_u32()) - 1u32).to_u8()
+        dst[out_bytes - 1u64] = dst[out_bytes - 1u64] & mask
+    }
+    out
+}
+
+/// Owned Arrow validity bitmap with bit-level offset and cached null count.
+/// When `has_bitmap` is false, all elements are valid and zero heap bytes are allocated.
+pub struct NullBuffer {
+    priv has_bitmap: bool
+    priv buf: Buffer
+    priv bit_offset: u64
+    priv bit_len: u64
+    priv null_count: u64
+}
+
+/// Zero-copy borrowed Arrow validity bitmap view.
+/// When `has_bitmap` is false, all elements are valid.
+@derive(Copy)
+pub struct NullView {
+    priv has_bitmap: bool
+    priv bytes: [u8]
+    priv bit_offset: u64
+    priv bit_len: u64
+    priv null_count: u64
+}
+
+/// An absent validity bitmap (all elements valid, zero allocation).
+@inline
+pub fn NullBuffer.none(len: u64) -> NullBuffer {
+    NullBuffer { has_bitmap: false, buf: Buffer.empty(), bit_offset: 0u64, bit_len: len, null_count: 0u64 }
+}
+
+/// Construct a `NullBuffer` from an owned `Buffer`, validating size and computing null count.
+pub fn NullBuffer.from_buffer(move buf: Buffer, bit_offset: u64, bit_len: u64) -> NullBuffer fails { Error } {
+    let need_bits: u64 = checked_add_u64(bit_offset, bit_len)?
+    let need_bytes: u64 = bit_ceil_bytes(need_bits)
+    if buf.len() < need_bytes {
+        fail Error.InvalidBuffer
+    }
+    let valid: u64 = count_set_bits(buf.as_bytes(), bit_offset, bit_len)
+    let null_count: u64 = bit_len - valid
+    if null_count == 0u64 {
+        return NullBuffer.none(bit_len)
+    }
+    NullBuffer { has_bitmap: true, buf: move buf, bit_offset, bit_len, null_count }
+}
+
+/// Construct a `NullBuffer`, validating buffer length and that `null_count` matches the bitmap.
+pub fn NullBuffer.from_parts(move buf: Buffer, bit_offset: u64, bit_len: u64, null_count: u64) -> NullBuffer fails { Error } {
+    let _ = checked_add_u64(bit_offset, bit_len)?
+    if null_count > bit_len {
+        fail Error.InvalidBuffer
+    }
+    let out: NullBuffer = NullBuffer.from_buffer(move buf, bit_offset, bit_len)?
+    if out.null_count != null_count {
+        fail Error.InvalidBuffer
+    }
+    out
+}
+
+/// All-valid bitmap of length `len` (every bit explicitly materialized as 1).
+pub fn NullBuffer.new_valid(len: u64) -> NullBuffer {
+    let nb: u64 = bit_ceil_bytes(len)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(nb)
+    b.resize(nb, 0xffu8)
+    let rem: u64 = len & 7u64
+    if rem != 0u64 && nb > 0u64 {
+        let mask: u8 = ((1u32 << rem.to_u32()) - 1u32).to_u8()
+        b.set(nb - 1u64, mask)
+    }
+    NullBuffer { has_bitmap: true, buf: Buffer.from_bytes(move b), bit_offset: 0u64, bit_len: len, null_count: 0u64 }
+}
+
+/// All-null bitmap of length `len` (every bit set to 0).
+pub fn NullBuffer.new_null(len: u64) -> NullBuffer {
+    if len == 0u64 {
+        return NullBuffer.none(0u64)
+    }
+    let nb: u64 = bit_ceil_bytes(len)
+    NullBuffer { has_bitmap: true, buf: Buffer.zeroed(nb), bit_offset: 0u64, bit_len: len, null_count: len }
+}
+
+@inline(always)
+pub fn NullBuffer.has_bitmap(nb: NullBuffer) -> bool { nb.has_bitmap }
+
+@inline(always)
+pub fn NullBuffer.len(nb: NullBuffer) -> u64 { nb.bit_len }
+
+@inline(always)
+pub fn NullBuffer.bit_offset(nb: NullBuffer) -> u64 { nb.bit_offset }
+
+@inline(always)
+pub fn NullBuffer.null_count(nb: NullBuffer) -> u64 { nb.null_count }
+
+@inline(always)
+pub fn NullBuffer.valid_count(nb: NullBuffer) -> u64 { nb.bit_len - nb.null_count }
+
+@inline(always)
+pub fn NullBuffer.is_valid(nb: NullBuffer, i: u64) -> bool requires i < nb.bit_len {
+    if !nb.has_bitmap { true } else { get_bit(nb.buf.as_bytes(), nb.bit_offset + i) }
+}
+
+@inline(always)
+pub fn NullBuffer.is_null(nb: NullBuffer, i: u64) -> bool requires i < nb.bit_len {
+    if !nb.has_bitmap { false } else { !get_bit(nb.buf.as_bytes(), nb.bit_offset + i) }
+}
+
+@inline(always)
+pub fn NullBuffer.raw_bytes(nb: NullBuffer) -> [u8] from { nb } {
+    nb.buf.as_bytes()
+}
+
+/// Borrow as a zero-copy `NullView`.
+@inline(always)
+pub fn NullBuffer.view(nb: NullBuffer) -> NullView from { nb } {
+    NullView {
+        has_bitmap: nb.has_bitmap,
+        bytes: nb.buf.as_bytes(),
+        bit_offset: nb.bit_offset,
+        bit_len: nb.bit_len,
+        null_count: nb.null_count,
+    }
+}
+
+/// Zero-copy owned bit-slice (O(1) when all-valid or all-null; O(len) when partially null).
+pub fn NullBuffer.into_slice(move nb: NullBuffer, offset: u64, len: u64) -> NullBuffer fails { Error } {
+    if offset > nb.bit_len || len > nb.bit_len - offset {
+        fail Error.OutOfBounds
+    }
+    if !nb.has_bitmap || nb.null_count == 0u64 {
+        return NullBuffer.none(len)
+    }
+    let new_off: u64 = nb.bit_offset + offset
+    let nc: u64 = if nb.null_count == nb.bit_len {
+        len
+    } else {
+        len - count_set_bits(nb.buf.as_bytes(), new_off, len)
+    }
+    if nc == 0u64 {
+        return NullBuffer.none(len)
+    }
+    NullBuffer { has_bitmap: true, buf: move nb.buf, bit_offset: new_off, bit_len: len, null_count: nc }
+}
+
+/// Compact owned bit-slice shifted to bit offset 0.
+pub fn NullBuffer.slice(nb: NullBuffer, offset: u64, len: u64) -> NullBuffer fails { Error } {
+    if offset > nb.bit_len || len > nb.bit_len - offset {
+        fail Error.OutOfBounds
+    }
+    if !nb.has_bitmap || nb.null_count == 0u64 {
+        return NullBuffer.none(len)
+    }
+    let new_off: u64 = nb.bit_offset + offset
+    let compacted: std.bytes.Bytes = copy_bit_slice(nb.buf.as_bytes(), new_off, len)
+    let nc: u64 = if nb.null_count == nb.bit_len {
+        len
+    } else {
+        len - count_set_bits(compacted.view_of(), 0u64, len)
+    }
+    if nc == 0u64 {
+        return NullBuffer.none(len)
+    }
+    NullBuffer { has_bitmap: true, buf: Buffer.from_bytes(move compacted), bit_offset: 0u64, bit_len: len, null_count: nc }
+}
+
+/// Compact to a 0-offset byte buffer suitable for Arrow IPC serialization (empty when no nulls).
+pub fn NullBuffer.to_ipc_bytes(nb: NullBuffer) -> std.bytes.Bytes {
+    if !nb.has_bitmap || nb.null_count == 0u64 {
+        return std.bytes.Bytes.new()
+    }
+    copy_bit_slice(nb.buf.as_bytes(), nb.bit_offset, nb.bit_len)
+}
+
+/// Bitwise AND `lhs[0..len]` and `rhs[0..len]` into `dst[0..len]` using 32-byte SIMD chunks.
+@overflow(wrap)
+priv fn and_bitmaps_into(lhs: [u8], rhs: [u8], len: u64, mut dst: [u8])
+    requires lhs.len() >= len && rhs.len() >= len && dst.len() >= len
+{
+    let i: u64 = 0u64
+    while len - i >= 32u64 {
+        let va: simd<u8, 32> = std.simd.u8x32.load(lhs, i)
+        let vb: simd<u8, 32> = std.simd.u8x32.load(rhs, i)
+        std.simd.u8x32.store(va & vb, mut dst, i)
+        i += 32u64
+    }
+    while i < len {
+        dst[i] = lhs[i] & rhs[i]
+        i += 1u64
+    }
+}
+
+/// Bitwise AND `rhs[0..len]` into `dst[0..len]` in place using 32-byte SIMD chunks.
+@overflow(wrap)
+priv fn and_bitmaps_in_place(rhs: [u8], len: u64, mut dst: [u8])
+    requires dst.len() >= len && rhs.len() >= len
+{
+    let i: u64 = 0u64
+    while len - i >= 32u64 {
+        let va: simd<u8, 32> = std.simd.u8x32.load(dst, i)
+        let vb: simd<u8, 32> = std.simd.u8x32.load(rhs, i)
+        std.simd.u8x32.store(va & vb, mut dst, i)
+        i += 32u64
+    }
+    while i < len {
+        dst[i] = dst[i] & rhs[i]
+        i += 1u64
+    }
+}
+
+/// Bitwise AND of two `NullBuffer`s of equal length (valid iff both are valid).
+@overflow(wrap)
+pub fn NullBuffer.and(a: NullBuffer, b: NullBuffer) -> NullBuffer fails { Error } {
+    if a.bit_len != b.bit_len {
+        fail Error.LengthMismatch
+    }
+    let n: u64 = a.bit_len
+    if n == 0u64 {
+        return NullBuffer.none(0u64)
+    }
+    if !a.has_bitmap || a.null_count == 0u64 {
+        return b.slice(0u64, n)?
+    }
+    if !b.has_bitmap || b.null_count == 0u64 {
+        return a.slice(0u64, n)?
+    }
+    let ab: std.bytes.Bytes = copy_bit_slice(a.buf.as_bytes(), a.bit_offset, n)
+    let bb: std.bytes.Bytes = copy_bit_slice(b.buf.as_bytes(), b.bit_offset, n)
+    let nb: u64 = bit_ceil_bytes(n)
+    let dst: [u8] = ab.slice_mut(0u64, nb)
+    let rhs: [u8] = bb.view_of()
+    and_bitmaps_in_place(rhs, nb, mut dst)
+    let valid: u64 = count_set_bits(ab.view_of(), 0u64, n)
+    let nc: u64 = n - valid
+    if nc == 0u64 {
+        return NullBuffer.none(n)
+    }
+    NullBuffer { has_bitmap: true, buf: Buffer.from_bytes(move ab), bit_offset: 0u64, bit_len: n, null_count: nc }
+}
+
+/// Construct an absent `NullView` (all elements valid), borrowing an empty subslice from `anchor`.
+@inline(always)
+pub fn NullView.none(anchor: [u8], len: u64) -> NullView from { anchor } {
+    NullView { has_bitmap: false, bytes: anchor[0u64..0u64], bit_offset: 0u64, bit_len: len, null_count: 0u64 }
+}
+
+/// Construct a `NullView` directly over a borrowed slice.
+pub fn NullView.from_slice(bytes: [u8], bit_offset: u64, bit_len: u64) -> NullView from { bytes } fails { Error } {
+    let need_bits: u64 = checked_add_u64(bit_offset, bit_len)?
+    if bytes.len() < bit_ceil_bytes(need_bits) {
+        fail Error.InvalidBuffer
+    }
+    let valid: u64 = count_set_bits(bytes, bit_offset, bit_len)
+    let nc: u64 = bit_len - valid
+    if nc == 0u64 {
+        return NullView.none(bytes, bit_len)
+    }
+    NullView { has_bitmap: true, bytes, bit_offset, bit_len, null_count: nc }
+}
+
+/// Construct a `NullView`, validating slice length and that `null_count` matches the bitmap.
+pub fn NullView.from_parts(bytes: [u8], bit_offset: u64, bit_len: u64, null_count: u64) -> NullView from { bytes } fails { Error } {
+    let _ = checked_add_u64(bit_offset, bit_len)?
+    if null_count > bit_len {
+        fail Error.InvalidBuffer
+    }
+    let out: NullView = NullView.from_slice(bytes, bit_offset, bit_len)?
+    if out.null_count != null_count {
+        fail Error.InvalidBuffer
+    }
+    out
+}
+
+@inline(always)
+pub fn NullView.has_bitmap(v: NullView) -> bool { v.has_bitmap }
+
+@inline(always)
+pub fn NullView.len(v: NullView) -> u64 { v.bit_len }
+
+@inline(always)
+pub fn NullView.bit_offset(v: NullView) -> u64 { v.bit_offset }
+
+@inline(always)
+pub fn NullView.null_count(v: NullView) -> u64 { v.null_count }
+
+@inline(always)
+pub fn NullView.raw_bytes(v: NullView) -> [u8] from { v } { v.bytes }
+
+@inline(always)
+pub fn NullView.is_valid(v: NullView, i: u64) -> bool requires i < v.bit_len {
+    if !v.has_bitmap { true } else { get_bit(v.bytes, v.bit_offset + i) }
+}
+
+/// Return the first absolute bit index in `[abs_start, abs_end)` whose bit after XOR with
+/// `invert_mask` (`0` for set bits, `std.u64.MAX` for clear bits) is `1`, or `abs_end` if none.
+@overflow(wrap)
+priv fn find_bit_in_range(bytes: [u8], abs_start: u64, abs_end: u64, invert_mask: u64) -> u64 {
+    if abs_start >= abs_end { return abs_end }
+    assert_bit_range(bytes.len(), abs_start, abs_end - abs_start)
+    let inv_b: u8 = invert_mask.to_u8()
+    let cur_byte: u64 = abs_start >> 3u64
+    let start_bit: u64 = abs_start & 7u64
+    if start_bit != 0u64 {
+        let b: u8 = (bytes[cur_byte] ^ inv_b) >> start_bit.to_u8()
+        if b != 0u8 {
+            let hit: u64 = abs_start + b.trailing_zeros().to_u64()
+            return if hit < abs_end { hit } else { abs_end }
+        }
+        cur_byte += 1u64
+        if (cur_byte << 3u64) >= abs_end { return abs_end }
+    }
+    let end_full_byte: u64 = abs_end >> 3u64
+    while end_full_byte - cur_byte >= 8u64 {
+        let w: u64 = std.bytes.load_u64_le(bytes, cur_byte) ^ invert_mask
+        if w != 0u64 { return (cur_byte << 3u64) + w.trailing_zeros() }
+        cur_byte += 8u64
+    }
+    let end_ceil_byte: u64 = bit_ceil_bytes(abs_end)
+    while cur_byte < end_ceil_byte {
+        let b: u8 = bytes[cur_byte] ^ inv_b
+        if b != 0u8 {
+            let hit: u64 = (cur_byte << 3u64) + b.trailing_zeros().to_u64()
+            return if hit < abs_end { hit } else { abs_end }
+        }
+        cur_byte += 1u64
+    }
+    abs_end
+}
+
+/// Return the next maximal contiguous `[run_start, run_end)` of valid (`1`) bits in `nulls`
+/// within `[start, end)`, or `.None` when every bit in `[start, end)` is null.
+@overflow(wrap)
+priv fn next_valid_run(nulls: NullView, start: u64, end: u64) -> Option<(u64, u64)>
+    requires start <= end && end <= nulls.bit_len
+{
+    if start == end || nulls.null_count == nulls.bit_len { return .None }
+    if !nulls.has_bitmap || nulls.null_count == 0u64 { return .Some((start, end)) }
+    let off: u64 = nulls.bit_offset
+    let abs_end: u64 = off + end
+    let abs_rs: u64 = find_bit_in_range(nulls.bytes, off + start, abs_end, 0u64)
+    if abs_rs == abs_end { return .None }
+    let abs_re: u64 = find_bit_in_range(nulls.bytes, abs_rs + 1u64, abs_end, std.u64.MAX)
+    .Some((abs_rs - off, abs_re - off))
+}
+
+@inline(always)
+pub fn NullView.is_null(v: NullView, i: u64) -> bool requires i < v.bit_len {
+    if !v.has_bitmap { false } else { !get_bit(v.bytes, v.bit_offset + i) }
+}
+
+/// Zero-copy sub-view of `NullView` (O(1) when all-valid or all-null; O(len) when partially null).
+pub fn NullView.slice(v: NullView, offset: u64, len: u64) -> NullView from { v } fails { Error } {
+    if offset > v.bit_len || len > v.bit_len - offset {
+        fail Error.OutOfBounds
+    }
+    if !v.has_bitmap || v.null_count == 0u64 {
+        return NullView { has_bitmap: false, bytes: v.bytes[0u64..0u64], bit_offset: 0u64, bit_len: len, null_count: 0u64 }
+    }
+    let new_off: u64 = v.bit_offset + offset
+    let nc: u64 = if v.null_count == v.bit_len {
+        len
+    } else {
+        len - count_set_bits(v.bytes, new_off, len)
+    }
+    if nc == 0u64 {
+        return NullView { has_bitmap: false, bytes: v.bytes[0u64..0u64], bit_offset: 0u64, bit_len: len, null_count: 0u64 }
+    }
+    NullView { has_bitmap: true, bytes: v.bytes, bit_offset: new_off, bit_len: len, null_count: nc }
+}
+
+/// Materialize a `NullView` into a compact 0-offset owned `NullBuffer`.
+pub fn NullView.to_owned(v: NullView) -> NullBuffer {
+    if !v.has_bitmap || v.null_count == 0u64 {
+        return NullBuffer.none(v.bit_len)
+    }
+    let bytes: std.bytes.Bytes = copy_bit_slice(v.bytes, v.bit_offset, v.bit_len)
+    NullBuffer {
+        has_bitmap: true,
+        buf: Buffer.from_bytes(move bytes),
+        bit_offset: 0u64,
+        bit_len: v.bit_len,
+        null_count: v.null_count,
+    }
+}
+
+/// Growable LSB-first bit buffer builder (used for Boolean arrays and lazy validity bitmaps).
+/// Keeps an in-register partial byte (`cur_byte` + `cur_bits` in `0..7`) so appending a bit
+/// is a shift/OR without byte-indexing `Bytes` on every row.
+pub struct BitmapBuilder {
+    priv data: std.bytes.Bytes
+    priv cur_byte: u8
+    priv cur_bits: u8
+    priv len: u64
+    priv set_count: u64
+}
+
+@inline
+pub fn BitmapBuilder.new() -> BitmapBuilder {
+    BitmapBuilder {
+        data: std.bytes.Bytes.new(),
+        cur_byte: 0u8,
+        cur_bits: 0u8,
+        len: 0u64,
+        set_count: 0u64,
+    }
+}
+
+@inline
+pub fn BitmapBuilder.with_capacity(bit_cap: u64) -> BitmapBuilder {
+    BitmapBuilder {
+        data: std.bytes.Bytes.with_capacity(bit_ceil_bytes(bit_cap)),
+        cur_byte: 0u8,
+        cur_bits: 0u8,
+        len: 0u64,
+        set_count: 0u64,
+    }
+}
+
+@inline(always)
+pub fn BitmapBuilder.len(b: BitmapBuilder) -> u64 { b.len }
+
+@inline(always)
+pub fn BitmapBuilder.set_count(b: BitmapBuilder) -> u64 { b.set_count }
+
+/// Append a single bit (`true` = 1, `false` = 0).
+@inline(always)
+@overflow(wrap)
+pub fn BitmapBuilder.append(mut b: BitmapBuilder, val: bool) {
+    if val {
+        b.cur_byte = b.cur_byte | (1u8 << b.cur_bits)
+        b.set_count += 1u64
+    }
+    b.cur_bits += 1u8
+    b.len += 1u64
+    if b.cur_bits == 8u8 {
+        b.data.push_byte(b.cur_byte)
+        b.cur_byte = 0u8
+        b.cur_bits = 0u8
+    }
+}
+
+/// Bulk-append `n` copies of `val` (`true` = 1s, `false` = 0s).
+@overflow(wrap)
+pub fn BitmapBuilder.append_n(mut b: BitmapBuilder, n: u64, val: bool) {
+    if n == 0u64 {
+        return
+    }
+    let rem: u64 = n
+    // Finish any partial byte first.
+    if b.cur_bits != 0u8 {
+        let space: u64 = (8u8 - b.cur_bits).to_u64()
+        let take: u64 = if rem < space { rem } else { space }
+        if val {
+            let mask: u8 = (((1u32 << take.to_u32()) - 1u32) << b.cur_bits.to_u32()).to_u8()
+            b.cur_byte = b.cur_byte | mask
+            b.set_count += take
+        }
+        b.cur_bits += take.to_u8()
+        b.len += take
+        rem -= take
+        if b.cur_bits == 8u8 {
+            b.data.push_byte(b.cur_byte)
+            b.cur_byte = 0u8
+            b.cur_bits = 0u8
+        }
+    }
+    if rem == 0u64 {
+        return
+    }
+    // Bulk-fill full bytes.
+    let full_bytes: u64 = rem >> 3u64
+    if full_bytes > 0u64 {
+        let fill: u8 = if val { 0xffu8 } else { 0u8 }
+        let cur: u64 = b.data.len()
+        b.data.resize(cur + full_bytes, fill)
+        let bits_added: u64 = full_bytes << 3u64
+        b.len += bits_added
+        if val {
+            b.set_count += bits_added
+        }
+        rem -= bits_added
+    }
+    // Store leftover < 8 bits in `cur_byte`.
+    if rem > 0u64 {
+        if val {
+            b.cur_byte = ((1u32 << rem.to_u32()) - 1u32).to_u8()
+            b.set_count += rem
+        }
+        b.cur_bits = rem.to_u8()
+        b.len += rem
+    }
+}
+
+/// Finalize into a `Buffer` (flush partial trailing byte if present).
+pub fn BitmapBuilder.finish_buffer(move b: BitmapBuilder) -> Buffer {
+    if b.cur_bits != 0u8 {
+        b.data.push_byte(b.cur_byte)
+    }
+    Buffer.from_bytes(move b.data)
+}
+
+/// Finalize into a `NullBuffer`.
+pub fn BitmapBuilder.finish_nulls(move b: BitmapBuilder) -> NullBuffer {
+    let n: u64 = b.len
+    let nulls: u64 = n - b.set_count
+    if nulls == 0u64 {
+        return NullBuffer.none(n)
+    }
+    if b.cur_bits != 0u8 {
+        b.data.push_byte(b.cur_byte)
+    }
+    NullBuffer {
+        has_bitmap: true,
+        buf: Buffer.from_bytes(move b.data),
+        bit_offset: 0u64,
+        bit_len: n,
+        null_count: nulls,
+    }
+}
+
+/// Lazy validity bitmap builder: allocates ZERO bytes until the first null is appended.
+pub struct NullBuilder {
+    priv bitmap: BitmapBuilder
+    priv active: bool
+    priv len: u64
+    priv initial_cap: u64
+}
+
+@inline
+pub fn NullBuilder.new() -> NullBuilder {
+    NullBuilder { bitmap: BitmapBuilder.new(), active: false, len: 0u64, initial_cap: 0u64 }
+}
+
+@inline
+pub fn NullBuilder.with_capacity(cap: u64) -> NullBuilder {
+    NullBuilder { bitmap: BitmapBuilder.new(), active: false, len: 0u64, initial_cap: cap }
+}
+
+@inline(always)
+pub fn NullBuilder.len(nb: NullBuilder) -> u64 { nb.len }
+
+@inline(always)
+pub fn NullBuilder.append_valid(mut nb: NullBuilder) {
+    if nb.active {
+        nb.bitmap.append(true)
+    }
+    nb.len += 1u64
+}
+
+@inline
+pub fn NullBuilder.append_n_valid(mut nb: NullBuilder, n: u64) {
+    if nb.active {
+        nb.bitmap.append_n(n, true)
+    }
+    nb.len += n
+}
+
+@inline
+pub fn NullBuilder.append_null(mut nb: NullBuilder) {
+    if !nb.active {
+        let cap: u64 = if nb.initial_cap > nb.len + 1u64 { nb.initial_cap } else { nb.len + 1u64 }
+        nb.bitmap = BitmapBuilder.with_capacity(cap)
+        nb.bitmap.append_n(nb.len, true)
+        nb.active = true
+    }
+    nb.bitmap.append(false)
+    nb.len += 1u64
+}
+
+@inline
+pub fn NullBuilder.append_n_null(mut nb: NullBuilder, n: u64) {
+    if n == 0u64 {
+        return
+    }
+    if !nb.active {
+        let cap: u64 = if nb.initial_cap > nb.len + n { nb.initial_cap } else { nb.len + n }
+        nb.bitmap = BitmapBuilder.with_capacity(cap)
+        nb.bitmap.append_n(nb.len, true)
+        nb.active = true
+    }
+    nb.bitmap.append_n(n, false)
+    nb.len += n
+}
+
+/// Returns an absent `NullBuffer` (0 bytes allocated) if no nulls were appended,
+/// or the materialized bitmap otherwise.
+pub fn NullBuilder.finish(move nb: NullBuilder) -> NullBuffer {
+    if !nb.active {
+        NullBuffer.none(nb.len)
+    } else {
+        nb.bitmap.finish_nulls()
+    }
+}

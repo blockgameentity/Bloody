@@ -1,0 +1,3829 @@
+/// Unit tests for `blood toolchain` install, SHA-256 verification, list, default, use, and auto-install policy.
+namespace blood.drive_core;
+
+priv fn tcm_write(path: str, text: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+    }
+}
+
+priv fn tcm_read(path: str) -> str needs { std.os.Libc } fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.SystemFs } { std.sys.Fs.read_text(path)? }
+}
+
+priv fn tcm_sha256_file_hex(path: str) -> str needs { std.os.Libc } fails { std.sys.IoError } {
+    let data = provide { std.sys.SystemFs } { std.sys.Fs.read(path)? }
+    std.enc.hex_32(std.crypto.sha256(data.view_of()))
+}
+
+priv fn tcm_rm_rf(path: str) needs { std.os.Libc } {
+    if !(std.os.target() is .Windows | .Wasm) {
+        let cmd = std.sys.argv_command(["chmod", "-R", "u+rwX", path.clone()])
+        let _ = provide { std.sys.SystemProcess } { (try std.sys.Process.run_status(cmd)).ok() }
+    }
+    let _ = provide { std.sys.SystemFs } { (try std.sys.Fs.remove_tree(path)).ok() }
+}
+
+priv fn tcm_env_var(name: str) -> Option<str> needs { std.os.Libc } {
+    provide { std.sys.SystemEnv } { std.sys.Env.var(name) }
+}
+
+priv fn tcm_restore_env(name: str, prev: Option<str>) needs { std.os.Libc } {
+    match prev {
+        Option.Some(v) => host_setenv(name, v)
+        Option.None => host_unsetenv(name)
+    }
+}
+
+/// Whether `path` resolves to an existing regular file executable by the host (following symlinks).
+priv fn tc_bin_executable(path: str) -> bool needs { std.os.Libc } {
+    if path == "" { return false }
+    provide { std.sys.SystemFs } {
+        let resolved = (try std.sys.Fs.resolve(path)).ok() ?? return false
+        let st = (try std.sys.Fs.stat(resolved)).ok() ?? return false
+        if !(st.kind is std.sys.FileKind.File) { return false }
+        std.os.target() is .Windows || (st.mode & 73u16) != 0u16
+    }
+}
+
+/// Return whether `tc_root/toolchains/v<ver>/.archive-sha256` is a regular non-symlink file
+/// whose trimmed content equals `want_hex`, after no-follow directory checks on the root, its
+/// `toolchains` directory, and `v<ver>`.
+priv fn tc_install_matches_sha256(tc_root: str, ver: str, want_hex: str) -> bool needs { std.os.Libc } {
+    tc_install_check_sha256(tc_root, ver, want_hex) is TcShaReceipt.Match
+}
+
+test "toolchain_repo_slug_ok and release repo precedence" {
+    assert toolchain_repo_slug_ok("anomalyco/blood")
+    assert toolchain_repo_slug_ok("example-org/blood-mirror")
+    assert toolchain_repo_slug_ok("org.name/repo_1")
+    for bad in ["", "blood", "a/b/c", "https://github.com/a/b", "../a/b", "a/..", "a/b c", "/a", "a/"] {
+        assert !toolchain_repo_slug_ok(bad)
+    }
+
+    provide { std.os.Libc } {
+        let prev_tc = provide { std.sys.SystemEnv } { std.sys.Env.var(TOOLCHAIN_REPO_ENV) }
+        let prev_rel = provide { std.sys.SystemEnv } { std.sys.Env.var(TOOLCHAIN_RELEASE_REPO_ALIAS_ENV) }
+        defer {
+            match prev_tc {
+                Option.Some(v) => host_setenv(TOOLCHAIN_REPO_ENV, v)
+                Option.None => host_unsetenv(TOOLCHAIN_REPO_ENV)
+            }
+            match prev_rel {
+                Option.Some(v) => host_setenv(TOOLCHAIN_RELEASE_REPO_ALIAS_ENV, v)
+                Option.None => host_unsetenv(TOOLCHAIN_RELEASE_REPO_ALIAS_ENV)
+            }
+        }
+        host_unsetenv(TOOLCHAIN_REPO_ENV)
+        host_unsetenv(TOOLCHAIN_RELEASE_REPO_ALIAS_ENV)
+        assert toolchain_release_repo() == Result.Ok("anomalyco/blood")
+
+        host_setenv(TOOLCHAIN_RELEASE_REPO_ALIAS_ENV, "org/alias-repo")
+        assert toolchain_release_repo() == Result.Ok("org/alias-repo")
+
+        host_setenv(TOOLCHAIN_REPO_ENV, "org/primary-repo")
+        assert toolchain_release_repo() == Result.Ok("org/primary-repo")
+
+        host_setenv(TOOLCHAIN_REPO_ENV, "https://bad.example/a/b")
+        assert toolchain_release_repo() is Result.Err { .. }
+    }
+}
+
+test "toolchain_bin_path joins roots without doubling a leading separator" {
+    let suffix = if std.os.target() is .Windows { "bin/blood.exe" } else { "blood" }
+    assert toolchain_bin_path("/", "0.0.99") == "/toolchains/v0.0.99/$suffix"
+    assert toolchain_bin_path("/opt/tc/", "0.0.99") == "/opt/tc/toolchains/v0.0.99/$suffix"
+    assert toolchain_bin_path("/opt/tc", "0.0.99") == "/opt/tc/toolchains/v0.0.99/$suffix"
+    assert toolchain_bin_path("", "0.0.99") == "toolchains/v0.0.99/$suffix"
+}
+
+test "toolchain directory joins preserve Windows verbatim roots and POSIX paths" {
+    assert tc_toolchains_dir_for(PathStyle.Windows, "\\\\?\\C:\\Blood") == "\\\\?\\C:\\Blood\\toolchains"
+    assert tc_version_dir_for(PathStyle.Windows, "\\\\?\\C:\\Blood", "0.1.0") == "\\\\?\\C:\\Blood\\toolchains\\v0.1.0"
+    assert tc_bin_dir_for(PathStyle.Windows, "\\\\?\\C:\\Blood") == "\\\\?\\C:\\Blood\\bin"
+    assert tc_toolchains_dir_for(PathStyle.Windows, "\\\\?\\C:\\a/") == "\\\\?\\C:\\a/\\toolchains"
+    assert tc_toolchains_dir_for(PathStyle.Windows, "C:\\Blood") == "C:\\Blood/toolchains"
+    assert tc_version_dir_for(PathStyle.Windows, "C:\\Blood", "0.1.0") == "C:\\Blood/toolchains/v0.1.0"
+    assert tc_bin_dir_for(PathStyle.Windows, "C:\\Blood") == "C:\\Blood/bin"
+    assert tc_toolchains_dir_for(PathStyle.Posix, "/opt/blood") == "/opt/blood/toolchains"
+    assert tc_version_dir_for(PathStyle.Posix, "/opt/blood", "0.1.0") == "/opt/blood/toolchains/v0.1.0"
+    assert tc_bin_dir_for(PathStyle.Posix, "/opt/blood") == "/opt/blood/bin"
+}
+
+test "toolchain_maybe_dispatch skips local, active, and self verbs" {
+    provide { std.os.Libc } {
+        let prev_tc = tcm_env_var(TOOLCHAIN_ENV)
+        let prev_active = tcm_env_var(TOOLCHAIN_ACTIVE_ENV)
+        defer {
+            tcm_restore_env(TOOLCHAIN_ENV, prev_tc)
+            tcm_restore_env(TOOLCHAIN_ACTIVE_ENV, prev_active)
+        }
+
+        host_setenv(TOOLCHAIN_ENV, "local")
+        host_setenv(TOOLCHAIN_ACTIVE_ENV, "")
+        assert toolchain_maybe_dispatch(["check"]) is Option.None
+
+        host_setenv(TOOLCHAIN_ENV, "invalid")
+        host_setenv(TOOLCHAIN_ACTIVE_ENV, "1")
+        assert toolchain_maybe_dispatch(["check"]) is Option.None
+
+        host_setenv(TOOLCHAIN_ACTIVE_ENV, "")
+        assert toolchain_maybe_dispatch(["toolchain", "list"]) is Option.None
+        assert toolchain_maybe_dispatch(["update"]) is Option.None
+    }
+}
+
+test "toolchain_maybe_dispatch rejects symlinked toolchain roots before download notice" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-dispatch-symlink")?
+        defer tcm_rm_rf(root)
+        let prev_tc = tcm_env_var(TOOLCHAIN_ENV)
+        let prev_active = tcm_env_var(TOOLCHAIN_ACTIVE_ENV)
+        let prev_auto = tcm_env_var(TOOLCHAIN_AUTO_ENV)
+        let prev_offline = tcm_env_var(TOOLCHAIN_OFFLINE_ENV)
+        let prev_repo = tcm_env_var(TOOLCHAIN_REPO_ENV)
+        let prev_alias = tcm_env_var(TOOLCHAIN_RELEASE_REPO_ALIAS_ENV)
+        let prev_home = tcm_env_var("HOME")
+        let prev_path = tcm_env_var("PATH")
+        defer {
+            tcm_restore_env(TOOLCHAIN_ENV, prev_tc)
+            tcm_restore_env(TOOLCHAIN_ACTIVE_ENV, prev_active)
+            tcm_restore_env(TOOLCHAIN_AUTO_ENV, prev_auto)
+            tcm_restore_env(TOOLCHAIN_OFFLINE_ENV, prev_offline)
+            tcm_restore_env(TOOLCHAIN_REPO_ENV, prev_repo)
+            tcm_restore_env(TOOLCHAIN_RELEASE_REPO_ALIAS_ENV, prev_alias)
+            tcm_restore_env("HOME", prev_home)
+            tcm_restore_env("PATH", prev_path)
+        }
+        host_setenv(TOOLCHAIN_ENV, "0.0.99")
+        host_setenv(TOOLCHAIN_ACTIVE_ENV, "")
+        host_setenv(TOOLCHAIN_AUTO_ENV, "1")
+        host_setenv(TOOLCHAIN_OFFLINE_ENV, "0")
+        host_unsetenv(TOOLCHAIN_REPO_ENV)
+        host_unsetenv(TOOLCHAIN_RELEASE_REPO_ALIAS_ENV)
+
+        // Symlinked .blood root pointing at a complete install still fails preflight (exit 2).
+        let real_blood = "$root/real-blood"
+        tcm_make_complete_dir("$real_blood/toolchains/v0.0.99", false)?
+        let home_link_root = "$root/home-link-root"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all(home_link_root)?
+            std.sys.Fs.symlink(real_blood, "$home_link_root/.blood")?
+        }
+
+        // Symlinked .blood/toolchains directory also fails preflight before any download.
+        let real_tc = "$root/real-tc"
+        tcm_make_complete_dir("$real_tc/v0.0.99", false)?
+        let home_link_toolchains = "$root/home-link-toolchains"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all("$home_link_toolchains/.blood")?
+            std.sys.Fs.symlink(real_tc, "$home_link_toolchains/.blood/toolchains")?
+        }
+
+        // Point PATH at an empty directory so a regression cannot invoke curl or gh.
+        let empty_path = "$root/empty-path"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(empty_path)? }
+        host_setenv("PATH", empty_path)
+
+        host_setenv("HOME", home_link_root)
+        assert toolchain_maybe_dispatch(["check"], .NonInteractive) is .Some(2)
+        let Result.Err(root_err) = toolchain_install_inner("$home_link_root/.blood", "0.0.99", "anomalyco/blood", Option<str>.None, false, "notice\n") else {
+            assert false
+            return
+        }
+        assert root_err.contains("not a symlink")
+
+        host_setenv("HOME", home_link_toolchains)
+        assert toolchain_maybe_dispatch(["check"], .NonInteractive) is .Some(2)
+        let Result.Err(tc_err) = toolchain_install_inner("$home_link_toolchains/.blood", "0.0.99", "anomalyco/blood", Option<str>.None, false, "notice\n") else {
+            assert false
+            return
+        }
+        assert tc_err.contains("not a symlink")
+    }
+}
+
+test "toolchain_maybe_dispatch does not download without a terminal by default for check or lsp" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-dispatch-noninteractive")?
+        defer tcm_rm_rf(root)
+        let home = "$root/home"
+        let spy_bin = "$root/spy-bin"
+        let marker = "$root/downloader-called"
+        let old_ws = "$root/old-ws"
+        let missing_ws = "$root/missing-ws"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all(home)?
+            std.sys.Fs.make_dir_all(spy_bin)?
+            std.sys.Fs.make_dir_all(old_ws)?
+            std.sys.Fs.make_dir_all(missing_ws)?
+        }
+        tcm_write("$old_ws/workspace.blood", "Workspace { toolchain: \"0.0.17\", members: [] }\n")?
+        tcm_write("$missing_ws/workspace.blood", "Workspace { toolchain: \"99.99.99\", members: [] }\n")?
+        let spy_script = "#!/bin/sh\n: > '$marker'\nexit 1\n"
+        tcm_write("$spy_bin/curl", spy_script)?
+        tcm_write("$spy_bin/gh", spy_script)?
+        tcm_chmod("0755", "$spy_bin/curl")?
+        tcm_chmod("0755", "$spy_bin/gh")?
+
+        let prev_tc = tcm_env_var(TOOLCHAIN_ENV)
+        let prev_active = tcm_env_var(TOOLCHAIN_ACTIVE_ENV)
+        let prev_auto = tcm_env_var(TOOLCHAIN_AUTO_ENV)
+        let prev_offline = tcm_env_var(TOOLCHAIN_OFFLINE_ENV)
+        let prev_repo = tcm_env_var(TOOLCHAIN_REPO_ENV)
+        let prev_alias = tcm_env_var(TOOLCHAIN_RELEASE_REPO_ALIAS_ENV)
+        let prev_home = tcm_env_var("HOME")
+        let prev_path = tcm_env_var("PATH")
+        defer {
+            tcm_restore_env(TOOLCHAIN_ENV, prev_tc)
+            tcm_restore_env(TOOLCHAIN_ACTIVE_ENV, prev_active)
+            tcm_restore_env(TOOLCHAIN_AUTO_ENV, prev_auto)
+            tcm_restore_env(TOOLCHAIN_OFFLINE_ENV, prev_offline)
+            tcm_restore_env(TOOLCHAIN_REPO_ENV, prev_repo)
+            tcm_restore_env(TOOLCHAIN_RELEASE_REPO_ALIAS_ENV, prev_alias)
+            tcm_restore_env("HOME", prev_home)
+            tcm_restore_env("PATH", prev_path)
+        }
+        host_unsetenv(TOOLCHAIN_ENV)
+        host_unsetenv(TOOLCHAIN_ACTIVE_ENV)
+        host_unsetenv(TOOLCHAIN_OFFLINE_ENV)
+        host_unsetenv(TOOLCHAIN_REPO_ENV)
+        host_unsetenv(TOOLCHAIN_RELEASE_REPO_ALIAS_ENV)
+        host_setenv("HOME", home)
+        host_setenv("PATH", spy_bin)
+
+        let saved_cwd = provide { std.sys.FsSys } { std.sys.cwd()? }
+        defer { let _ = try { provide { TcmPosixCwd } { TcmPosixCwd.chdir(saved_cwd)? } } }
+
+        let toolchains_dir = "$home/.blood/toolchains"
+        for checkout in [old_ws, missing_ws] {
+            provide { TcmPosixCwd } { let _ = TcmPosixCwd.chdir(checkout)? }
+            host_unsetenv(TOOLCHAIN_AUTO_ENV)
+            assert toolchain_maybe_dispatch(["check"], .NonInteractive) is .Some(2)
+            assert toolchain_maybe_dispatch(["lsp"], .NonInteractive) is .None
+            host_setenv(TOOLCHAIN_AUTO_ENV, "1")
+            assert toolchain_maybe_dispatch(["lsp"], .NonInteractive) is .None
+            assert toolchain_maybe_dispatch(["check"]) is .Some(2)
+            provide { std.sys.SystemFs } {
+                assert (try std.sys.Fs.stat(marker)).ok() is .None
+                assert (try std.sys.Fs.stat(toolchains_dir)).ok() is .None
+            }
+        }
+    }
+}
+
+test "toolchain_parse_sha256sums handles valid, binary mode, leading dot-slash, and rejects missing/conflict/malformed" {
+    let h1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let h1_upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    let h2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+    let sums = "$h1  blood-0.0.16-linux-x86_64.tar.gz\r\n$h2 *./blood-0.0.16-macos-arm64.tar.gz\n"
+    assert toolchain_parse_sha256sums(sums, "blood-0.0.16-linux-x86_64.tar.gz") == Result.Ok(h1.clone())
+    assert toolchain_parse_sha256sums(sums, "blood-0.0.16-macos-arm64.tar.gz") == Result.Ok(h2.clone())
+    assert toolchain_parse_sha256sums(sums, "blood-0.0.16-windows-x86_64.zip") is Result.Err { .. }
+
+    // Identical duplicate (case-insensitive) is accepted.
+    let dup_ok = "$h1  a.tar.gz\n$h1_upper  a.tar.gz\n"
+    assert toolchain_parse_sha256sums(dup_ok, "a.tar.gz") == Result.Ok(h1.clone())
+
+    // Conflicting duplicate is rejected fail-closed.
+    let dup_bad = "$h1  a.tar.gz\n$h2  a.tar.gz\n"
+    assert toolchain_parse_sha256sums(dup_bad, "a.tar.gz") is Result.Err { .. }
+
+    // Malformed lines (bad hex or truncated) are rejected fail-closed.
+    let bad_hex = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  a.tar.gz\n"
+    assert toolchain_parse_sha256sums(bad_hex, "a.tar.gz") is Result.Err { .. }
+    assert toolchain_parse_sha256sums("not-a-checksum\n$h1  a.tar.gz\n", "a.tar.gz") is Result.Err { .. }
+
+    // Multibyte UTF-8 characters straddling byte 64 or 66 return Err instead of panicking on slice.
+    let p62 = h1[0u64..62u64]
+    let p63 = h1[0u64..63u64]
+    let malformed = Result<str, str>.Err("malformed SHA256SUMS.txt line")
+    assert toolchain_parse_sha256sums("${p63}\u{00e9}  a.tar.gz\n", "a.tar.gz") == malformed
+    assert toolchain_parse_sha256sums("${p62}\u{20ac}  a.tar.gz\n", "a.tar.gz") == malformed
+    assert toolchain_parse_sha256sums("${p62}\u{00e9}  a.tar.gz\n", "a.tar.gz") == malformed
+    assert toolchain_parse_sha256sums("${h1} \u{00e9}a.tar.gz\n", "a.tar.gz") == malformed
+    assert toolchain_parse_sha256sums("${h1}  \u{00e9}.tar.gz\n", "\u{00e9}.tar.gz") == Result.Ok(h1.clone())
+}
+
+test "toolchain_install_policy honors install mode, BLOOD_TOOLCHAIN_AUTO, and BLOOD_OFFLINE" {
+    for mode in [ToolchainInstallMode.Interactive, .NonInteractive] {
+        assert toolchain_install_policy(mode, "", "") is .Prompt
+        assert toolchain_install_policy(mode, "  ", "") is .Prompt
+        for enabled in ["1", "true", "on", "yes", "TRUE", " Yes "] {
+            assert toolchain_install_policy(mode, enabled, "") is .Auto
+        }
+        for disabled in ["0", "off", "none", "false", "no", "bogus"] {
+            assert toolchain_install_policy(mode, disabled, "") is .Deny
+        }
+        assert toolchain_install_policy(mode, "", "1") is .Deny
+        assert toolchain_install_policy(mode, "", "true") is .Deny
+        assert toolchain_install_policy(mode, "1", "1") is .Deny
+    }
+    assert toolchain_install_policy(.Deny, "", "") is .Deny
+    assert toolchain_install_policy(.Deny, "1", "") is .Deny
+
+    // Archive path safety (Unix, Windows drive letters, mixed separators, traversal).
+    assert toolchain_archive_member_safe("blood")
+    assert toolchain_archive_member_safe("./std-store/sysroot.k2")
+    assert !toolchain_archive_member_safe("/etc/passwd")
+    assert !toolchain_archive_member_safe("\\server\\share\\x")
+    assert !toolchain_archive_member_safe("C:/Windows/win.ini")
+    assert !toolchain_archive_member_safe("c:\\evil")
+    assert !toolchain_archive_member_safe("../escape")
+    assert !toolchain_archive_member_safe("a/..\\escape")
+    assert !toolchain_archive_member_safe("a\\../escape")
+
+    // Huge semver segment (> u64::MAX) does not overflow during sorting.
+    assert tc_ver_lt("0.0.99", "18446744073709551616.0.0")
+    assert tc_ver_lt("18446744073709551616.0.0", "18446744073709551617.0.0")
+
+    // toolchain_exec usage and error paths.
+    provide { std.os.Libc } {
+        assert toolchain_exec([]).1 == 2u8
+        assert toolchain_exec(["bogus"]).1 == 2u8
+        assert toolchain_exec(["install"]).1 == 2u8
+        assert toolchain_exec(["list", "extra"]).1 == 2u8
+        assert toolchain_exec(["default"]).1 == 2u8
+        assert toolchain_exec(["use"]).1 == 2u8
+    }
+}
+
+test "manifest_set_toolchain inserts, updates, and is idempotent while preserving comments" {
+    let ws0 = "// keep comment\nWorkspace {\n    members: [\"src\"]\n}\n"
+    let r1 = manifest_set_toolchain(ws0, "0.0.16")?
+    assert r1.changed
+    assert r1.text.contains("// keep comment")
+    assert r1.text.contains("toolchain: \"0.0.16\"")
+    assert pkg_workspace_decode(r1.text)?.toolchain == "0.0.16"
+
+    // Idempotent when already matching.
+    let r2 = manifest_set_toolchain(r1.text, "0.0.16")?
+    assert !r2.changed
+    assert r2.text == r1.text
+
+    // Updates existing pin in place.
+    let r3 = manifest_set_toolchain(r1.text, "0.0.17")?
+    assert r3.changed
+    assert pkg_workspace_decode(r3.text)?.toolchain == "0.0.17"
+    assert !r3.text.contains("0.0.16")
+
+    // Standalone Package with trailing commas.
+    let pkg0 = "Package { name: \"app\", version: \"0.1.0\", }\n"
+    let p1 = manifest_set_toolchain(pkg0, "0.0.16")?
+    assert p1.changed
+    assert pkg_decode(p1.text)?.toolchain == "0.0.16"
+
+    // Rejects invalid version.
+    let bad = try { let _ = manifest_set_toolchain(ws0, "v0.0.16")?; false } catch {
+        ManifestError.WrongShape { field, .. } => field == "toolchain"
+        err => fail err
+    }
+    assert bad
+}
+
+test "toolchain_install_from_local, toolchain_set_default, toolchain_list, and toolchain_use end-to-end" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-manage-e2e")?
+        defer tcm_rm_rf(root)
+        let tc_root = "$root/blood-home"
+        let src_dir = "$root/payload"
+        let ws_dir = "$root/repo/sub"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all("$src_dir/std-store")?
+            std.sys.Fs.make_dir_all(ws_dir.clone())?
+        }
+        tcm_write("$src_dir/blood", "#!/bin/sh\necho blood-fake\n")?
+        tcm_write("$src_dir/blood-dev", "#!/bin/sh\necho blood-dev-fake\n")?
+        tcm_write("$src_dir/std-store/sysroot.k2", "k2\n")?
+        let _ = provide { std.sys.SystemProcess } {
+            std.sys.Process.run_status(std.sys.argv_command(["chmod", "+x", "$src_dir/blood", "$src_dir/blood-dev"]))?
+        }
+
+        let archive_name = "blood-0.0.99-linux-x86_64.tar.gz"
+        let archive_path = "$root/$archive_name"
+        let tar_res = provide { std.sys.SystemProcess } {
+            std.sys.Process.run_status(std.sys.argv_command(["tar", "-czf", archive_path.clone(), "-C", src_dir.clone(), "blood", "blood-dev", "std-store"]))?
+        }
+        assert exit_code(tar_res.status) == 0u32
+
+        let sha = tcm_sha256_file_hex(archive_path)?
+        let sums = "$sha  $archive_name\n"
+
+        // Tampered checksum fails closed before extracting anything.
+        let bad_sums = "0000000000000000000000000000000000000000000000000000000000000000  $archive_name\n"
+        assert toolchain_install_from_local(tc_root, "0.0.99", "linux-x86_64", archive_path, bad_sums, "") is Result.Err { .. }
+        assert !tc_bin_executable(toolchain_bin_path(tc_root, "0.0.99"))
+
+        // Valid checksum installs atomically.
+        let Result.Ok(installed) = toolchain_install_from_local(tc_root, "0.0.99", "linux-x86_64", archive_path, sums, "example-org/mirror") else {
+            assert false
+            return
+        }
+        assert installed == toolchain_bin_path(tc_root, "0.0.99")
+        assert tc_bin_executable(installed)
+        let installed_dir = "$tc_root/toolchains/v0.0.99"
+        assert tcm_read("$installed_dir/.archive-sha256")? == "$sha\n"
+        assert tcm_read("$installed_dir/.source-repo")? == "example-org/mirror\n"
+        provide { std.sys.SystemFs } {
+            assert std.sys.Fs.lstat("$installed_dir/.archive-sha256")?.kind is std.sys.FileKind.File
+            assert std.sys.Fs.lstat("$installed_dir/.source-repo")?.kind is std.sys.FileKind.File
+        }
+
+        // Second call is idempotent even with empty sums (short-circuits on already installed).
+        assert toolchain_install_from_local(tc_root, "0.0.99", "linux-x86_64", archive_path, "", "") == Result.Ok(installed)
+
+        // Set default swaps ~/.blood/default and ~/.blood/bin/blood symlinks.
+        assert toolchain_set_default(tc_root, "0.0.100") is Result.Err { .. }
+        assert toolchain_set_default(tc_root, "0.0.99") is Result.Ok
+        provide { std.sys.SystemFs } {
+            assert std.sys.Fs.read_link("$tc_root/default")? == "toolchains/v0.0.99"
+            assert std.sys.Fs.read_link("$tc_root/bin/blood")? == "../default/blood"
+            assert std.sys.Fs.read_link("$tc_root/bin/blood-dev")? == "../default/blood-dev"
+        }
+
+        // Add an older complete version 0.0.9 and an incomplete 0.0.98 missing sysroot.k2;
+        // list sorts ascending and omits the incomplete install.
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all("$tc_root/toolchains/v0.0.9/std-store")?
+            std.sys.Fs.make_dir_all("$tc_root/toolchains/v0.0.98")?
+        }
+        tcm_write("$tc_root/toolchains/v0.0.9/blood", "#!/bin/sh\n")?
+        tcm_write("$tc_root/toolchains/v0.0.9/std-store/sysroot.k2", "k2\n")?
+        tcm_write("$tc_root/toolchains/v0.0.98/blood", "#!/bin/sh\n")?
+        let _ = provide { std.sys.SystemProcess } {
+            std.sys.Process.run_status(std.sys.argv_command(["chmod", "+x", "$tc_root/toolchains/v0.0.9/blood", "$tc_root/toolchains/v0.0.98/blood"]))?
+        }
+        let Result.Ok(entries) = toolchain_list(tc_root, "0.0.9") else {
+            assert false
+            return
+        }
+        assert entries.len() == 2u64
+        assert entries[0u64] == ToolchainEntry { version: "0.0.9", is_default: false, is_active: true }
+        assert entries[1u64] == ToolchainEntry { version: "0.0.99", is_default: true, is_active: false }
+        let formatted = toolchain_format_list(entries)
+        assert formatted == "* 0.0.9\n  0.0.99 (default)\n"
+
+        // toolchain_use updates workspace.blood from a nested member directory.
+        tcm_write("$root/repo/workspace.blood", "Workspace {\n    members: [\"sub\"]\n}\n")?
+        tcm_write("$ws_dir/package.blood", "Package { name: \"sub\" }\n")?
+        let real_root = provide { std.sys.SystemFs } { std.sys.Fs.resolve(root.clone())? }
+        let Result.Ok((path1, changed1)) = toolchain_use(ws_dir, "0.0.99") else {
+            assert false
+            return
+        }
+        assert path1 == "$real_root/repo/workspace.blood" && changed1
+        assert pkg_workspace_decode(tcm_read(path1))?.toolchain == "0.0.99"
+        let Result.Ok((_, changed2)) = toolchain_use(ws_dir, "0.0.99") else {
+            assert false
+            return
+        }
+        assert !changed2
+
+        // toolchain_set_default refuses a symlinked bin/ directory.
+        let sym_root = "$root/sym-home"
+        let victim_dir = "$root/victim-bin"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all("$sym_root/toolchains/v0.0.99/std-store")?
+            std.sys.Fs.make_dir_all(victim_dir.clone())?
+            std.sys.Fs.symlink(victim_dir.clone(), "$sym_root/bin")?
+        }
+        tcm_write("$sym_root/toolchains/v0.0.99/blood", "#!/bin/sh\n")?
+        tcm_write("$sym_root/toolchains/v0.0.99/std-store/sysroot.k2", "k2\n")?
+        let _ = provide { std.sys.SystemProcess } {
+            std.sys.Process.run_status(std.sys.argv_command(["chmod", "+x", "$sym_root/toolchains/v0.0.99/blood"]))?
+        }
+        assert tc_install_complete(sym_root, "0.0.99")
+        assert toolchain_set_default(sym_root, "0.0.99") is Result.Err { .. }
+        assert !tc_is_symlink("$sym_root/default")
+    }
+}
+
+test "toolchain_install_from_local validates source_repo and omits .source-repo when empty" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-source-repo")?
+        defer tcm_rm_rf(root)
+        let (archive_path, sums) = tcm_make_archive(root, "0.0.99")?
+        let sha = tcm_sha256_file_hex(archive_path)?
+
+        // Invalid source_repo is rejected before creating any install directory.
+        let bad_root = "$root/bad-home"
+        let Result.Err(space_err) = toolchain_install_from_local(bad_root, "0.0.99", "linux-x86_64", archive_path, sums, "bad repo") else {
+            assert false
+            return
+        }
+        assert space_err.contains("invalid toolchain release repository")
+        let Result.Err(evil_err) = toolchain_install_from_local(bad_root, "0.0.99", "linux-x86_64", archive_path, sums, "../evil") else {
+            assert false
+            return
+        }
+        assert evil_err.contains("invalid toolchain release repository")
+        provide { std.sys.SystemFs } {
+            assert (try std.sys.Fs.lstat("$bad_root/toolchains/v0.0.99")).ok() is Option.None
+        }
+
+        // Empty source_repo installs without writing .source-repo, keeping .archive-sha256.
+        let ok_root = "$root/ok-home"
+        let Result.Ok(installed) = toolchain_install_from_local(ok_root.clone(), "0.0.99", "linux-x86_64", archive_path, sums, "") else {
+            assert false
+            return
+        }
+        assert installed == toolchain_bin_path(ok_root, "0.0.99")
+        let ver_dir = "$ok_root/toolchains/v0.0.99"
+        assert tcm_read("$ver_dir/.archive-sha256")? == "$sha\n"
+        provide { std.sys.SystemFs } {
+            assert std.sys.Fs.lstat("$ver_dir/.archive-sha256")?.kind is std.sys.FileKind.File
+            assert (try std.sys.Fs.lstat("$ver_dir/.source-repo")).ok() is Option.None
+        }
+    }
+}
+
+priv fn tcm_chmod(mode: str, path: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    let res = provide { std.sys.SystemProcess } {
+        std.sys.Process.run_status(std.sys.argv_command(["chmod", mode.clone(), path.clone()]))?
+    }
+    assert exit_code(res.status) == 0u32
+}
+
+priv fn tcm_has_tmp_link(dir: str) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    let entries = provide { std.sys.SystemFs } { std.sys.Fs.list(dir)? }
+    for e in entries {
+        if e.name.starts_with(".tc-link") { return true }
+    }
+    false
+}
+
+priv fn tcm_has_verify_dir(dir: str) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    let entries = provide { std.sys.SystemFs } { std.sys.Fs.list(dir)? }
+    for e in entries {
+        if e.name.starts_with(".verify-") { return true }
+    }
+    false
+}
+
+priv fn tcm_make_complete_dir(dir: str, with_dev: bool) needs { std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all("$dir/std-store")? }
+    tcm_write("$dir/blood", "#!/bin/sh\necho ok\n")?
+    tcm_chmod("0755", "$dir/blood")?
+    tcm_write("$dir/std-store/sysroot.k2", "k2\n")?
+    if with_dev {
+        tcm_write("$dir/blood-dev", "#!/bin/sh\necho dev\n")?
+        tcm_chmod("0755", "$dir/blood-dev")?
+    }
+}
+
+priv fn tcm_make_archive(root: str, ver: str) -> (str, str) needs { std.os.Libc } fails { std.sys.IoError } {
+    let src_dir = "$root/archive-src-$ver"
+    tcm_make_complete_dir(src_dir, false)?
+    let archive_name = "blood-$ver-linux-x86_64.tar.gz"
+    let archive_path = "$root/$archive_name"
+    let tar_res = provide { std.sys.SystemProcess } {
+        std.sys.Process.run_status(std.sys.argv_command(["tar", "-czf", archive_path.clone(), "-C", src_dir.clone(), "blood", "std-store"]))?
+    }
+    assert exit_code(tar_res.status) == 0u32
+    let sha = tcm_sha256_file_hex(archive_path)?
+    (archive_path, "$sha  $archive_name\n")
+}
+
+priv fn tcm_is_root() -> bool needs { std.os.Libc } {
+    provide { std.sys.SystemProcess } {
+        let Option.Some(out) = (try std.sys.Process.run_status(std.sys.argv_command(["id", "-u"]))).ok() else {
+            return false
+        }
+        exit_code(out.status) == 0u32 && out.stdout.trim() == "0"
+    }
+}
+
+test "tc_swap_symlink_at allows absent, existing, and dangling symlinks and rejects non-symlinks" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-swap-guard")?
+        defer tcm_rm_rf(root)
+        let dir_fd = std.os.DirFd.open_dir_nofollow(root)?
+        defer std.os.DirFd.close_quiet(move dir_fd)
+
+        // Absent target succeeds.
+        let link = "$root/link"
+        assert tc_swap_symlink_at(dir_fd.borrow_dir(), "link", "first-target", link) is Result.Ok
+        provide { std.sys.SystemFs } {
+            assert std.sys.Fs.read_link(link)? == "first-target"
+        }
+        assert !tcm_has_tmp_link(root)?
+
+        // Existing symlink pointing to a real file succeeds.
+        let real_a = "$root/real-a"
+        let real_b = "$root/real-b"
+        tcm_write(real_a, "a")?
+        tcm_write(real_b, "b")?
+        assert tc_swap_symlink_at(dir_fd.borrow_dir(), "link", real_a, link) is Result.Ok
+        assert tc_swap_symlink_at(dir_fd.borrow_dir(), "link", real_b, link) is Result.Ok
+        provide { std.sys.SystemFs } {
+            assert std.sys.Fs.read_link(link)? == real_b
+        }
+
+        // Dangling symlink succeeds (fstatat reports Symlink even when target is missing).
+        let dangling = "$root/dangling"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.symlink("$root/no-such-target", dangling)?
+        }
+        assert tc_swap_symlink_at(dir_fd.borrow_dir(), "dangling", real_a, dangling) is Result.Ok
+        provide { std.sys.SystemFs } {
+            assert std.sys.Fs.read_link(dangling)? == real_a
+        }
+
+        // Regular file is refused without modifying contents or leaving temp dirs behind.
+        let reg = "$root/regular"
+        tcm_write(reg, "keep-regular")?
+        let Result.Err(reg_err) = tc_swap_symlink_at(dir_fd.borrow_dir(), "regular", real_a, reg) else {
+            assert false
+            return
+        }
+        assert reg_err.contains("non-symlink")
+        assert !tc_is_symlink(reg)
+        assert tcm_read(reg)? == "keep-regular"
+        assert !tcm_has_tmp_link(root)?
+
+        // Existing directory is refused without modifying directory contents or leaving temp dirs.
+        let dir_target = "$root/existing-dir"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(dir_target)? }
+        tcm_write("$dir_target/inside", "keep-dir")?
+        let Result.Err(dir_err) = tc_swap_symlink_at(dir_fd.borrow_dir(), "existing-dir", real_a, dir_target) else {
+            assert false
+            return
+        }
+        assert dir_err.contains("non-symlink")
+        assert !tc_is_symlink(dir_target)
+        assert tcm_read("$dir_target/inside")? == "keep-dir"
+        assert !tcm_has_tmp_link(root)?
+    }
+}
+
+test "toolchain_set_default pre-checks all swap targets before mutating earlier shims" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-default-precheck")?
+        defer tcm_rm_rf(root)
+
+        // Case 1: bin/blood is a regular file -> refused, contents preserved, default absent.
+        let r1 = "$root/r1"
+        tcm_make_complete_dir("$r1/toolchains/v0.0.99", true)?
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all("$r1/bin")? }
+        tcm_write("$r1/bin/blood", "user-blood")?
+        let Result.Err(e1) = toolchain_set_default(r1, "0.0.99") else {
+            assert false
+            return
+        }
+        assert e1.contains("non-symlink")
+        assert !tc_is_symlink("$r1/bin/blood")
+        assert tcm_read("$r1/bin/blood")? == "user-blood"
+        assert provide { std.sys.SystemFs } { (try std.sys.Fs.lstat("$r1/default")).ok() is Option.None }
+
+        // Case 2: bin/blood is an existing symlink and default is a regular file -> bin/blood untouched.
+        let r2 = "$root/r2"
+        tcm_make_complete_dir("$r2/toolchains/v0.0.99", false)?
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all("$r2/bin")?
+            std.sys.Fs.symlink("prev-blood-target", "$r2/bin/blood")?
+        }
+        tcm_write("$r2/default", "user-default")?
+        let Result.Err(e2) = toolchain_set_default(r2, "0.0.99") else {
+            assert false
+            return
+        }
+        assert e2.contains("non-symlink")
+        provide { std.sys.SystemFs } {
+            assert std.sys.Fs.read_link("$r2/bin/blood")? == "prev-blood-target"
+        }
+        assert tcm_read("$r2/default")? == "user-default"
+
+        // Case 3: bin/blood absent and default is a directory -> bin/blood remains absent, dir intact.
+        let r3 = "$root/r3"
+        tcm_make_complete_dir("$r3/toolchains/v0.0.99", false)?
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all("$r3/default")? }
+        tcm_write("$r3/default/keep", "stay")?
+        let Result.Err(e3) = toolchain_set_default(r3, "0.0.99") else {
+            assert false
+            return
+        }
+        assert e3.contains("non-symlink")
+        assert provide { std.sys.SystemFs } { (try std.sys.Fs.lstat("$r3/bin/blood")).ok() is Option.None }
+        assert tcm_read("$r3/default/keep")? == "stay"
+
+        // Case 4: bin/blood is a symlink, bin/blood-dev is a regular file, toolchain has blood-dev -> untouched.
+        let r4 = "$root/r4"
+        tcm_make_complete_dir("$r4/toolchains/v0.0.99", true)?
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all("$r4/bin")?
+            std.sys.Fs.symlink("prev-blood-target", "$r4/bin/blood")?
+        }
+        tcm_write("$r4/bin/blood-dev", "user-dev")?
+        let Result.Err(e4) = toolchain_set_default(r4, "0.0.99") else {
+            assert false
+            return
+        }
+        assert e4.contains("non-symlink")
+        provide { std.sys.SystemFs } {
+            assert std.sys.Fs.read_link("$r4/bin/blood")? == "prev-blood-target"
+        }
+        assert !tc_is_symlink("$r4/bin/blood-dev")
+        assert tcm_read("$r4/bin/blood-dev")? == "user-dev"
+        assert provide { std.sys.SystemFs } { (try std.sys.Fs.lstat("$r4/default")).ok() is Option.None }
+
+        // Case 5: bin/blood-dev is a regular file, toolchain has no blood-dev -> succeeds and keeps file.
+        let r5 = "$root/r5"
+        tcm_make_complete_dir("$r5/toolchains/v0.0.99", false)?
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all("$r5/bin")? }
+        tcm_write("$r5/bin/blood-dev", "user-dev-untouched")?
+        assert toolchain_set_default(r5, "0.0.99") is Result.Ok
+        assert !tc_is_symlink("$r5/bin/blood-dev")
+        assert tcm_read("$r5/bin/blood-dev")? == "user-dev-untouched"
+    }
+}
+
+test "tc_install_complete checks every component without following symlinks and rejects root symlinks first" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-complete-guard")?
+        defer tcm_rm_rf(root)
+
+        // Genuine complete install succeeds.
+        let good = "$root/good"
+        tcm_make_complete_dir("$good/toolchains/v0.0.99", false)?
+        assert tc_install_complete(good, "0.0.99")
+
+        // External valid files/dirs used as symlink targets.
+        let ext = "$root/ext"
+        tcm_make_complete_dir(ext, false)?
+
+        // Missing, empty, non-executable, or symlinked blood.
+        let miss_bin = "$root/miss-bin"
+        tcm_make_complete_dir("$miss_bin/toolchains/v0.0.99", false)?
+        provide { std.sys.SystemFs } { std.sys.Fs.remove("$miss_bin/toolchains/v0.0.99/blood")? }
+        assert !tc_install_complete(miss_bin, "0.0.99")
+
+        let empty_bin = "$root/empty-bin"
+        tcm_make_complete_dir("$empty_bin/toolchains/v0.0.99", false)?
+        tcm_write("$empty_bin/toolchains/v0.0.99/blood", "")?
+        tcm_chmod("0755", "$empty_bin/toolchains/v0.0.99/blood")?
+        assert !tc_install_complete(empty_bin, "0.0.99")
+
+        let nonexec_bin = "$root/nonexec-bin"
+        tcm_make_complete_dir("$nonexec_bin/toolchains/v0.0.99", false)?
+        tcm_chmod("0644", "$nonexec_bin/toolchains/v0.0.99/blood")?
+        assert !tc_install_complete(nonexec_bin, "0.0.99")
+
+        let sym_bin = "$root/sym-bin"
+        tcm_make_complete_dir("$sym_bin/toolchains/v0.0.99", false)?
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.remove("$sym_bin/toolchains/v0.0.99/blood")?
+            std.sys.Fs.symlink("$ext/blood", "$sym_bin/toolchains/v0.0.99/blood")?
+        }
+        assert !tc_install_complete(sym_bin, "0.0.99")
+
+        // Symlinked std-store directory.
+        let sym_store = "$root/sym-store"
+        tcm_make_complete_dir("$sym_store/toolchains/v0.0.99", false)?
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.remove_tree("$sym_store/toolchains/v0.0.99/std-store")?
+            std.sys.Fs.symlink("$ext/std-store", "$sym_store/toolchains/v0.0.99/std-store")?
+        }
+        assert !tc_install_complete(sym_store, "0.0.99")
+
+        // Missing, empty, or symlinked sysroot.k2.
+        let miss_sys = "$root/miss-sys"
+        tcm_make_complete_dir("$miss_sys/toolchains/v0.0.99", false)?
+        provide { std.sys.SystemFs } { std.sys.Fs.remove("$miss_sys/toolchains/v0.0.99/std-store/sysroot.k2")? }
+        assert !tc_install_complete(miss_sys, "0.0.99")
+
+        let empty_sys = "$root/empty-sys"
+        tcm_make_complete_dir("$empty_sys/toolchains/v0.0.99", false)?
+        tcm_write("$empty_sys/toolchains/v0.0.99/std-store/sysroot.k2", "")?
+        assert !tc_install_complete(empty_sys, "0.0.99")
+
+        let sym_sys = "$root/sym-sys"
+        tcm_make_complete_dir("$sym_sys/toolchains/v0.0.99", false)?
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.remove("$sym_sys/toolchains/v0.0.99/std-store/sysroot.k2")?
+            std.sys.Fs.symlink("$ext/std-store/sysroot.k2", "$sym_sys/toolchains/v0.0.99/std-store/sysroot.k2")?
+        }
+        assert !tc_install_complete(sym_sys, "0.0.99")
+
+        // Symlinked target_dir pointing to a complete external install.
+        let sym_target = "$root/sym-target"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all("$sym_target/toolchains")?
+            std.sys.Fs.symlink(ext, "$sym_target/toolchains/v0.0.99")?
+        }
+        assert !tc_install_complete(sym_target, "0.0.99")
+
+        // Symlinked tc_root pointing to a complete install is rejected before tc_install_complete.
+        let sym_root = "$root/sym-root"
+        provide { std.sys.SystemFs } { std.sys.Fs.symlink(good, sym_root)? }
+        assert !tc_install_complete(sym_root, "0.0.99")
+        let Result.Err(sr_local) = toolchain_install_from_local("$sym_root/", "0.0.99", "linux-x86_64", "$root/unused", "", "") else {
+            assert false
+            return
+        }
+        assert sr_local.contains("not a symlink")
+        let Result.Err(sr_dl) = toolchain_install(sym_root, "0.0.99", "anomalyco/blood", true) else {
+            assert false
+            return
+        }
+        assert sr_dl.contains("not a symlink")
+
+        // Symlinked tc_root/toolchains pointing to a complete install is rejected before tc_install_complete.
+        let sym_tc = "$root/sym-tc"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all(sym_tc)?
+            std.sys.Fs.symlink("$good/toolchains", "$sym_tc/toolchains")?
+        }
+        assert !tc_install_complete(sym_tc, "0.0.99")
+        let Result.Err(st_local) = toolchain_install_from_local(sym_tc, "0.0.99", "linux-x86_64", "$root/unused", "", "") else {
+            assert false
+            return
+        }
+        assert st_local.contains("not a symlink")
+        let Result.Err(st_dl) = toolchain_install(sym_tc, "0.0.99", "anomalyco/blood", true) else {
+            assert false
+            return
+        }
+        assert st_dl.contains("not a symlink")
+
+        // Dangling tc_root and tc_root/toolchains symlinks are also rejected cleanly.
+        let dangle_root = "$root/dangle-root"
+        let dangle_tc = "$root/dangle-tc"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.symlink("$root/missing-root", dangle_root)?
+            std.sys.Fs.make_dir_all(dangle_tc)?
+            std.sys.Fs.symlink("$root/missing-tc", "$dangle_tc/toolchains")?
+        }
+        let Result.Err(dr_err) = toolchain_install(dangle_root, "0.0.99", "anomalyco/blood", true) else {
+            assert false
+            return
+        }
+        assert dr_err.contains("not a symlink")
+        let Result.Err(dt_err) = toolchain_install_from_local(dangle_tc, "0.0.99", "linux-x86_64", "$root/unused", "", "") else {
+            assert false
+            return
+        }
+        assert dt_err.contains("not a symlink")
+    }
+}
+
+test "toolchain_install_from_local unlinks symlinked target_dir without modifying external directory" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-symlink-target-dir")?
+        defer tcm_rm_rf(root)
+        let (archive_path, sums) = tcm_make_archive(root, "0.0.99")?
+
+        // External read-only directory containing a read-only sentinel file and complete-looking payload.
+        let ext_dir = "$root/ext-readonly"
+        tcm_make_complete_dir(ext_dir, false)?
+        tcm_write("$ext_dir/sentinel.txt", "keep-sentinel")?
+        tcm_chmod("0444", "$ext_dir/sentinel.txt")?
+        tcm_chmod("0555", ext_dir)?
+        defer {
+            let _ = provide { std.sys.SystemProcess } {
+                (try std.sys.Process.run_status(std.sys.argv_command(["chmod", "-R", "u+rwX", ext_dir.clone()]))).ok()
+            }
+        }
+
+        let tc_root = "$root/home-live"
+        let target_dir = "$tc_root/toolchains/v0.0.99"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all("$tc_root/toolchains")?
+            std.sys.Fs.symlink(ext_dir, target_dir)?
+        }
+
+        let Result.Ok(installed) = toolchain_install_from_local(tc_root, "0.0.99", "linux-x86_64", archive_path, sums, "") else {
+            assert false
+            return
+        }
+        assert installed == toolchain_bin_path(tc_root, "0.0.99")
+        assert !tc_is_symlink(target_dir)
+        assert tc_install_complete(tc_root, "0.0.99")
+        assert provide { std.sys.SystemFs } { (try std.sys.Fs.lstat("$target_dir/sentinel.txt")).ok() is Option.None }
+
+        // External directory and sentinel file still exist with unchanged content and mode bits.
+        provide { std.sys.SystemFs } {
+            let ext_st = std.sys.Fs.lstat(ext_dir)?
+            assert ext_st.kind is std.sys.FileKind.Dir
+            assert (ext_st.mode & 511u16) == 365u16
+            let sent_st = std.sys.Fs.lstat("$ext_dir/sentinel.txt")?
+            assert sent_st.kind is std.sys.FileKind.File
+            assert (sent_st.mode & 511u16) == 292u16
+        }
+        assert tcm_read("$ext_dir/sentinel.txt")? == "keep-sentinel"
+
+        // Dangling target_dir symlink is also unlinked and replaced cleanly.
+        let dangle_home = "$root/home-dangle"
+        let dangle_target = "$dangle_home/toolchains/v0.0.99"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all("$dangle_home/toolchains")?
+            std.sys.Fs.symlink("$root/nowhere", dangle_target)?
+        }
+        assert toolchain_install_from_local(dangle_home, "0.0.99", "linux-x86_64", archive_path, sums, "") is Result.Ok
+        assert !tc_is_symlink(dangle_target)
+        assert tc_install_complete(dangle_home, "0.0.99")
+    }
+}
+
+test "toolchain_set_default rejects symlinked blood and incomplete toolchains without touching default or shims" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-default-incomplete")?
+        defer tcm_rm_rf(root)
+
+        // Symlinked blood pointing at an executable external file is refused.
+        let external = "$root/external-install"
+        tcm_make_complete_dir(external, false)?
+        let sym_root = "$root/sym-blood-home"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all("$sym_root/toolchains/v0.0.99/std-store")?
+            std.sys.Fs.make_dir_all("$sym_root/bin")?
+            std.sys.Fs.symlink("$external/blood", "$sym_root/toolchains/v0.0.99/blood")?
+            std.sys.Fs.symlink("toolchains/v0.0.98", "$sym_root/default")?
+            std.sys.Fs.symlink("../default/blood", "$sym_root/bin/blood")?
+        }
+        tcm_write("$sym_root/toolchains/v0.0.99/std-store/sysroot.k2", "k2\n")?
+        assert tc_bin_executable("$sym_root/toolchains/v0.0.99/blood")
+        assert !tc_install_complete(sym_root, "0.0.99")
+        let Result.Err(sym_err) = toolchain_set_default(sym_root, "0.0.99") else {
+            assert false
+            return
+        }
+        assert sym_err.contains("not installed")
+        provide { std.sys.SystemFs } {
+            assert std.sys.Fs.read_link("$sym_root/default")? == "toolchains/v0.0.98"
+            assert std.sys.Fs.read_link("$sym_root/bin/blood")? == "../default/blood"
+        }
+
+        // Missing std-store/sysroot.k2 is refused even with an executable blood binary.
+        let inc_root = "$root/incomplete-home"
+        tcm_make_complete_dir("$inc_root/toolchains/v0.0.99", false)?
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.remove("$inc_root/toolchains/v0.0.99/std-store/sysroot.k2")?
+            std.sys.Fs.make_dir_all("$inc_root/bin")?
+            std.sys.Fs.symlink("toolchains/v0.0.98", "$inc_root/default")?
+            std.sys.Fs.symlink("../default/blood", "$inc_root/bin/blood")?
+        }
+        assert tc_bin_executable("$inc_root/toolchains/v0.0.99/blood")
+        assert !tc_install_complete(inc_root, "0.0.99")
+        let Result.Err(inc_err) = toolchain_set_default(inc_root, "0.0.99") else {
+            assert false
+            return
+        }
+        assert inc_err.contains("not installed")
+        provide { std.sys.SystemFs } {
+            assert std.sys.Fs.read_link("$inc_root/default")? == "toolchains/v0.0.98"
+            assert std.sys.Fs.read_link("$inc_root/bin/blood")? == "../default/blood"
+        }
+    }
+}
+
+test "toolchain_use preserves exact POSIX mode bits and refuses symlinked package.blood" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-use-mode")?
+        defer tcm_rm_rf(root)
+
+        let dir600 = "$root/pkg-0600"
+        let dir640 = "$root/pkg-0640"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all(dir600.clone())?
+            std.sys.Fs.make_dir_all(dir640.clone())?
+        }
+        tcm_write("$dir600/package.blood", "Package { name: \"pkg600\" }\n")?
+        tcm_write("$dir640/package.blood", "Package { name: \"pkg640\" }\n")?
+        tcm_chmod("0600", "$dir600/package.blood")?
+        tcm_chmod("0640", "$dir640/package.blood")?
+        assert toolchain_use(dir600, "0.0.99") is Result.Ok
+        assert toolchain_use(dir640, "0.0.99") is Result.Ok
+        provide { std.sys.SystemFs } {
+            assert (std.sys.Fs.lstat("$dir600/package.blood")?.mode & 511u16) == 384u16
+            assert (std.sys.Fs.lstat("$dir640/package.blood")?.mode & 511u16) == 416u16
+        }
+        assert pkg_decode(tcm_read("$dir600/package.blood")?)?.toolchain == "0.0.99"
+        assert pkg_decode(tcm_read("$dir640/package.blood")?)?.toolchain == "0.0.99"
+
+        // Symlinked package.blood is refused and its target stays unchanged.
+        let sym_dir = "$root/pkg-symlink"
+        let target = "$root/real-package.blood"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(sym_dir.clone())? }
+        tcm_write(target, "Package { name: \"real\" }\n")?
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.symlink(target.clone(), "$sym_dir/package.blood")?
+        }
+        let Result.Err(sym_err) = toolchain_use(sym_dir, "0.0.99") else {
+            assert false
+            return
+        }
+        assert sym_err.contains("symlinked manifest")
+        assert tcm_read(target)? == "Package { name: \"real\" }\n"
+        provide { std.sys.SystemFs } {
+            assert std.sys.Fs.lstat("$sym_dir/package.blood")?.kind is std.sys.FileKind.Symlink
+        }
+    }
+}
+
+test "toolchain_install_from_local rejects symlinked archives and bad sums without creating toolchains dir" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-install-preflight")?
+        defer tcm_rm_rf(root)
+        let (archive_path, sums) = tcm_make_archive(root, "0.0.99")?
+        let tc_root = "$root/home"
+        let tc_dir = "$tc_root/toolchains"
+
+        // Symlinked archive path is refused before creating the toolchains directory.
+        let link_archive = "$root/archive-link.tar.gz"
+        provide { std.sys.SystemFs } { std.sys.Fs.symlink(archive_path.clone(), link_archive.clone())? }
+        let Result.Err(sym_err) = toolchain_install_from_local(tc_root.clone(), "0.0.99", "linux-x86_64", link_archive.clone(), sums.clone(), "") else {
+            assert false
+            return
+        }
+        assert sym_err.contains("failed to read")
+        assert provide { std.sys.SystemFs } { (try std.sys.Fs.lstat(tc_dir.clone())).ok() is Option.None }
+
+        // Mismatched digest is refused before creating the toolchains directory.
+        let bad_sums = "0000000000000000000000000000000000000000000000000000000000000000  blood-0.0.99-linux-x86_64.tar.gz\n"
+        let Result.Err(sum_err) = toolchain_install_from_local(tc_root.clone(), "0.0.99", "linux-x86_64", archive_path.clone(), bad_sums, "") else {
+            assert false
+            return
+        }
+        assert sum_err.contains("SHA-256 mismatch")
+        assert provide { std.sys.SystemFs } { (try std.sys.Fs.lstat(tc_dir.clone())).ok() is Option.None }
+
+        // Missing SHA256SUMS entry is refused before creating the toolchains directory.
+        let Result.Err(missing_err) = toolchain_install_from_local(tc_root.clone(), "0.0.99", "linux-x86_64", archive_path.clone(), "", "") else {
+            assert false
+            return
+        }
+        assert missing_err.contains("SHA256SUMS.txt")
+        assert provide { std.sys.SystemFs } { (try std.sys.Fs.lstat(tc_dir.clone())).ok() is Option.None }
+    }
+}
+
+test "toolchain_list includes complete installs and omits incomplete ones missing sysroot.k2" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-list-complete")?
+        defer tcm_rm_rf(root)
+        tcm_make_complete_dir("$root/toolchains/v0.0.99", false)?
+        tcm_make_complete_dir("$root/toolchains/v0.0.98", false)?
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.remove("$root/toolchains/v0.0.98/std-store/sysroot.k2")?
+            std.sys.Fs.make_dir_all("$root/toolchains/v0.0.97")?
+        }
+        tcm_write("$root/toolchains/v0.0.97/blood", "#!/bin/sh\n")?
+        tcm_chmod("0755", "$root/toolchains/v0.0.97/blood")?
+        let Result.Ok(entries) = toolchain_list(root, "0.0.99") else {
+            assert false
+            return
+        }
+        assert entries.len() == 1u64
+        assert entries[0u64] == ToolchainEntry { version: "0.0.99", is_default: false, is_active: true }
+    }
+}
+
+test "toolchain_set_default retargets a stale bin/blood-dev symlink when the toolchain ships blood-dev" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-default-dev-retarget")?
+        defer tcm_rm_rf(root)
+        tcm_make_complete_dir("$root/toolchains/v0.0.99", true)?
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all("$root/bin")?
+            std.sys.Fs.symlink("stale-dev-target", "$root/bin/blood-dev")?
+        }
+        assert toolchain_set_default(root, "0.0.99") is Result.Ok
+        provide { std.sys.SystemFs } {
+            assert std.sys.Fs.read_link("$root/default")? == "toolchains/v0.0.99"
+            assert std.sys.Fs.read_link("$root/bin/blood")? == "../default/blood"
+            assert std.sys.Fs.read_link("$root/bin/blood-dev")? == "../default/blood-dev"
+        }
+    }
+}
+
+test "toolchain_use chooses the manifest and updates it under the package mutation lock" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-use-lock")?
+        defer tcm_rm_rf(root)
+
+        let ws_dir = "$root/ws"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(ws_dir.clone())? }
+        tcm_write("$ws_dir/workspace.blood", "Workspace {\n    members: [\"a\"]\n}\n")?
+        tcm_write("$ws_dir/package.blood", "Package { name: \"ws-pkg\" }\n")?
+        let expected_ws = provide { std.sys.SystemFs } { std.sys.Fs.resolve(ws_dir.clone())? }
+        let Result.Ok((path1, changed1)) = toolchain_use(ws_dir.clone(), "0.0.99") else {
+            assert false
+            return
+        }
+        assert path1 == "$expected_ws/workspace.blood" && changed1
+        assert pkg_workspace_decode(tcm_read(path1)?)?.toolchain == "0.0.99"
+        assert tcm_read("$ws_dir/package.blood")? == "Package { name: \"ws-pkg\" }\n"
+        let ws_lock = resolve_workspace_lock_path(ws_dir, "pkg-mutation")?
+        defer { std.os.unlink(ws_lock) ?? () }
+        provide { std.sys.SystemFs } {
+            assert std.sys.Fs.lstat(ws_lock)?.kind is .File
+            assert !has_dot_blood_entry(ws_dir)
+        }
+
+        let pkg_dir = "$root/pkg"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(pkg_dir.clone())? }
+        tcm_write("$pkg_dir/package.blood", "Package { name: \"solo\" }\n")?
+        let expected_pkg = provide { std.sys.SystemFs } { std.sys.Fs.resolve(pkg_dir.clone())? }
+        let Result.Ok((path2, changed2)) = toolchain_use(pkg_dir.clone(), "0.0.100") else {
+            assert false
+            return
+        }
+        assert path2 == "$expected_pkg/package.blood" && changed2
+        assert pkg_decode(tcm_read(path2)?)?.toolchain == "0.0.100"
+
+        // A Blood source file named workspace.blood inside a subdirectory resolves to package.blood.
+        let src_ws = "namespace solo\n\npub fn ok() -> u64 { 1 }\n"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all("$pkg_dir/src")? }
+        tcm_write("$pkg_dir/src/workspace.blood", src_ws)?
+        let .Ok((path2b, changed2b)) = toolchain_use("$pkg_dir/src", "0.0.101") else {
+            assert false
+            return
+        }
+        assert path2b == "$expected_pkg/package.blood" && changed2b
+        assert pkg_decode(tcm_read(path2b)?)?.toolchain == "0.0.101"
+        assert tcm_read("$pkg_dir/src/workspace.blood")? == src_ws
+        // Checkout-root workspace.blood follows the same root contract as pkg_shape/blood check:
+        // a non-Workspace file at checkout root is refused instead of silently editing package.blood.
+        tcm_write("$pkg_dir/workspace.blood", src_ws)?
+        assert toolchain_use(pkg_dir, "0.0.102") is .Err(msg) && msg.contains("workspace.blood") && msg.contains("not a valid Workspace or Package manifest")
+        assert pkg_decode(tcm_read("$pkg_dir/package.blood")?)?.toolchain == "0.0.101"
+        provide { std.sys.SystemFs } { std.sys.Fs.remove("$pkg_dir/workspace.blood")? }
+        let pkg_lock = resolve_workspace_lock_path(pkg_dir, "pkg-mutation")?
+        defer { std.os.unlink(pkg_lock) ?? () }
+        provide { std.sys.SystemFs } {
+            assert std.sys.Fs.lstat(pkg_lock)?.kind is .File
+            assert !has_dot_blood_entry(pkg_dir)
+        }
+
+        let sym_root = "$root/sym"
+        let real_blood = "$root/real-blood"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all(sym_root.clone())?
+            std.sys.Fs.make_dir_all(real_blood)?
+            std.sys.Fs.symlink(real_blood, "$sym_root/.blood")?
+        }
+        tcm_write("$sym_root/package.blood", "Package { name: \"sym\" }\n")?
+        assert toolchain_use(sym_root.clone(), "0.0.99") is .Ok
+        let sym_lock = resolve_workspace_lock_path(sym_root, "pkg-mutation")?
+        defer { std.os.unlink(sym_lock) ?? () }
+        provide { std.sys.SystemFs } {
+            assert std.sys.Fs.lstat(sym_lock)?.kind is .File
+            assert std.sys.Fs.list(real_blood)?.is_empty()
+        }
+    }
+}
+@derive(Copy) priv struct TcmLockState {
+    lstat_mode: u8 = 0u8,
+    skip_first: u64 = 0u64,
+    lstat_calls: u64 = 0u64,
+    open_calls: u64 = 0u64,
+    deny_open_from: u64 = 0u64,
+    deny_open_to: u64 = 0u64,
+    fd_zero: bool = false,
+    lock_fails: bool = false,
+    sleep_calls: u64 = 0u64,
+    sleep_ms_sum: u64 = 0u64,
+}
+
+priv shareable service TcmLockCtrl {
+    fn reset(mode: u8, skip_first: u64, zero_fd: bool, fail_lock: bool);
+    fn deny_opens(from: u64, to: u64);
+    fn deny_open(ordinal: u64) -> bool;
+    fn note_open();
+    fn note_sleep(ms: u64);
+    fn open_count() -> u64;
+    fn lstat_count() -> u64;
+    fn sleep_calls() -> u64;
+    fn sleep_ms_sum() -> u64;
+    fn next_lstat_action() -> u8;
+    fn fd_zero() -> bool;
+    fn lock_fails() -> bool;
+}
+
+priv layer TcmLockMem: TcmLockCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<TcmLockState>> = std.sync.Shared.new_mutex(TcmLockState {});
+    fn reset(mode: u8, skip_first: u64, zero_fd: bool, fail_lock: bool) {
+        state.with_mutex(|mut s: TcmLockState| {
+            s.lstat_mode = mode;
+            s.skip_first = skip_first;
+            s.lstat_calls = 0u64;
+            s.open_calls = 0u64;
+            s.deny_open_from = 0u64;
+            s.deny_open_to = 0u64;
+            s.fd_zero = zero_fd;
+            s.lock_fails = fail_lock;
+            s.sleep_calls = 0u64;
+            s.sleep_ms_sum = 0u64;
+        });
+    }
+    fn deny_opens(from: u64, to: u64) {
+        state.with_mutex(|mut s: TcmLockState| {
+            s.deny_open_from = from;
+            s.deny_open_to = to;
+        });
+    }
+    fn deny_open(ordinal: u64) -> bool {
+        state.with_mutex(|mut s: TcmLockState| -> bool {
+            s.deny_open_from != 0u64 && ordinal >= s.deny_open_from && ordinal <= s.deny_open_to
+        })
+    }
+    fn note_open() {
+        state.with_mutex(|mut s: TcmLockState| { s.open_calls += 1u64; });
+    }
+    fn note_sleep(ms: u64) {
+        state.with_mutex(|mut s: TcmLockState| {
+            s.sleep_calls += 1u64;
+            s.sleep_ms_sum += ms;
+        });
+    }
+    fn open_count() -> u64 {
+        state.with_mutex(|mut s: TcmLockState| -> u64 { s.open_calls })
+    }
+    fn lstat_count() -> u64 {
+        state.with_mutex(|mut s: TcmLockState| -> u64 { s.lstat_calls })
+    }
+    fn sleep_calls() -> u64 {
+        state.with_mutex(|mut s: TcmLockState| -> u64 { s.sleep_calls })
+    }
+    fn sleep_ms_sum() -> u64 {
+        state.with_mutex(|mut s: TcmLockState| -> u64 { s.sleep_ms_sum })
+    }
+    fn next_lstat_action() -> u8 {
+        state.with_mutex(|mut s: TcmLockState| -> u8 {
+            let idx: u64 = s.lstat_calls;
+            s.lstat_calls += 1u64;
+            if s.lstat_mode == 1u8 { 1u8 }
+            else if s.lstat_mode == 2u8 { 2u8 }
+            else if s.lstat_mode == 3u8 { 3u8 }
+            else if s.lstat_mode == 4u8 { if idx < s.skip_first { 1u8 } else { 0u8 } }
+            else if s.lstat_mode == 5u8 { if idx == 0u64 { 1u8 } else if idx == 1u64 { 2u8 } else { 0u8 } }
+            else { 0u8 }
+        })
+    }
+    fn fd_zero() -> bool {
+        state.with_mutex(|mut s: TcmLockState| -> bool { s.fd_zero })
+    }
+    fn lock_fails() -> bool {
+        state.with_mutex(|mut s: TcmLockState| -> bool { s.lock_fails })
+    }
+}
+
+priv fn tcm_zero_id_stat(st: std.sys.Stat) -> std.sys.Stat {
+    std.sys.Stat {
+        kind: st.kind,
+        len: st.len,
+        modified: st.modified,
+        inode: 0u64,
+        inode_hi: 0u64,
+        mode: st.mode,
+        dev: st.dev,
+        changed: st.changed,
+    }
+}
+
+priv fn tcm_mismatch_id_stat(st: std.sys.Stat) -> std.sys.Stat {
+    let other: u64 = if st.inode == 1u64 { 2u64 } else { st.inode + 1u64 }
+    std.sys.Stat {
+        kind: st.kind,
+        len: st.len,
+        modified: st.modified,
+        inode: other,
+        inode_hi: st.inode_hi,
+        mode: st.mode,
+        dev: st.dev,
+        changed: st.changed,
+    }
+}
+
+priv layer TcmLockFs: std.sys.Fs needs { std.sys.Fs, TcmLockCtrl } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> {
+        Option.None
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?;
+        match TcmLockCtrl.next_lstat_action() {
+            0u8 => st,
+            1u8 => tcm_zero_id_stat(st),
+            2u8 => tcm_mismatch_id_stat(st),
+            _ => fail std.sys.io(std.sys.IoKind.NotFound, path),
+        }
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?;
+        if TcmLockCtrl.fd_zero() { tcm_zero_id_stat(st) } else { st }
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        TcmLockCtrl.note_open();
+        if TcmLockCtrl.deny_open(TcmLockCtrl.open_count()) {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if TcmLockCtrl.lock_fails() {
+            fail std.sys.io(std.sys.IoKind.WouldBlock, "")
+        }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+priv fn tcm_lock_in_error(lock_path: str) -> str needs { std.sys.Fs } {
+    match acquire_lock_file_in(lock_path) {
+        Result.Err(msg) => msg
+        Result.Ok(fd) => {
+            std.sys.Fs.close_quiet(move fd)
+            ""
+        }
+    }
+}
+
+priv fn tcm_lock_in_mode_error(lock_path: str, retry_denied_on_delete_pending: bool) -> str needs { std.sys.Fs, TcmLockCtrl } {
+    match acquire_lock_file_in_mode(lock_path, retry_denied_on_delete_pending, { ms => TcmLockCtrl.note_sleep(ms) }) {
+        Result.Err(msg) => msg
+        Result.Ok(fd) => {
+            std.sys.Fs.close_quiet(move fd)
+            ""
+        }
+    }
+}
+
+priv extern service TcmPosixCwd {
+    @target(os = "linux", os = "macos") fn chdir(dir: str) -> i32 fails { std.os.Errno } = "chdir";
+}
+
+priv extern service TcmFifo {
+    @target(os = "linux", os = "macos") fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
+}
+
+test "tc_ensure_real_dir rejects symlink, dangling symlink, and non-directory paths" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-ensure-real-dir")?
+        defer tcm_rm_rf(root)
+        let real = "$root/real"
+        assert tc_ensure_real_dir(real.clone(), "test directory") is Result.Ok
+        assert tc_is_dir_nofollow(real.clone())
+
+        let sym = "$root/sym"
+        provide { std.sys.SystemFs } { std.sys.Fs.symlink(real.clone(), sym.clone())? }
+        let Result.Err(sym_err) = tc_ensure_real_dir(sym.clone(), "test directory") else {
+            assert false
+            return
+        }
+        assert sym_err.contains("symlink")
+        assert tc_is_symlink(sym)
+
+        let dangling = "$root/dangling"
+        provide { std.sys.SystemFs } { std.sys.Fs.symlink("$root/nowhere", dangling.clone())? }
+        let Result.Err(dangling_err) = tc_ensure_real_dir(dangling.clone(), "test directory") else {
+            assert false
+            return
+        }
+        assert dangling_err.contains("symlink")
+        assert tc_is_symlink(dangling)
+
+        let file_path = "$root/not-a-dir"
+        tcm_write(file_path.clone(), "x")?
+        let Result.Err(file_err) = tc_ensure_real_dir(file_path.clone(), "test directory") else {
+            assert false
+            return
+        }
+        assert file_err != ""
+
+        let nested = "$root/a/b/c"
+        assert tc_ensure_real_dir(nested.clone(), "nested directory") is Result.Ok
+        assert tc_is_dir_nofollow(nested)
+    }
+}
+
+test "tc_ensure_real_dir rejects symlink ancestors and creates nested real directories" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-ensure-real-ancestor")?
+        defer tcm_rm_rf(root)
+        let outside = "$root/outside"
+        assert tc_ensure_real_dir(outside.clone(), "outside directory") is Result.Ok
+        assert tc_is_dir_nofollow(outside.clone())
+
+        let sym_mid = "$root/sym_mid"
+        provide { std.sys.SystemFs } { std.sys.Fs.symlink(outside, sym_mid)? }
+        let Result.Err(child_err) = tc_ensure_real_dir("$root/sym_mid/child", "test directory") else {
+            assert false
+            return
+        }
+        assert child_err.contains("symlink")
+        assert tc_lstat_opt("$outside/child") is Option.None
+
+        let Result.Err(deep_err) = tc_ensure_real_dir("$root/sym_mid/deep/child", "test directory") else {
+            assert false
+            return
+        }
+        assert deep_err.contains("symlink")
+        assert tc_lstat_opt("$outside/deep") is Option.None
+
+        let dangling = "$root/dangling"
+        provide { std.sys.SystemFs } { std.sys.Fs.symlink("$root/nowhere", dangling)? }
+        let Result.Err(dangling_child_err) = tc_ensure_real_dir("$root/dangling/child", "test directory") else {
+            assert false
+            return
+        }
+        assert dangling_child_err.contains("symlink")
+        assert tc_lstat_opt("$root/nowhere/child") is Option.None
+
+        let nested = "$root/a/b/c"
+        assert tc_ensure_real_dir(nested.clone(), "nested directory") is Result.Ok
+        assert tc_is_dir_nofollow("$root/a")
+        assert tc_is_dir_nofollow("$root/a/b")
+        assert tc_is_dir_nofollow(nested)
+    }
+}
+
+test "tc_ensure_real_dir allows creating beneath an existing real directory under a symlinked ancestor" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-ensure-real-symprefix")?
+        defer tcm_rm_rf(root)
+        let real_outside = "$root/real_outside"
+        assert tc_ensure_real_dir(real_outside.clone(), "outside directory") is Result.Ok
+        let real_base = "$real_outside/real_base"
+        assert tc_ensure_real_dir(real_base.clone(), "base directory") is Result.Ok
+        let sym_prefix = "$root/sym_prefix"
+        provide { std.sys.SystemFs } { std.sys.Fs.symlink(real_outside.clone(), sym_prefix)? }
+        let under_sym = "$root/sym_prefix/real_base/a/b"
+        assert tc_ensure_real_dir(under_sym.clone(), "test directory") is Result.Ok
+        assert tc_is_dir_nofollow("$real_outside/real_base/a")
+        assert tc_is_dir_nofollow("$real_outside/real_base/a/b")
+        assert tc_is_dir_nofollow(under_sym)
+    }
+}
+
+test "tc_ensure_real_dir rejects dotdot and normalized symlink variants and handles edge paths" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-ensure-real-edges")?
+        defer tcm_rm_rf(root)
+
+        let outside = "$root/outside"
+        assert tc_ensure_real_dir(outside.clone(), "outside directory") is Result.Ok
+        let sym_mid = "$root/sym_mid"
+        provide { std.sys.SystemFs } { std.sys.Fs.symlink(outside.clone(), sym_mid.clone())? }
+
+        let Result.Err(double_sep_err) = tc_ensure_real_dir("$root/sym_mid//child", "test directory") else {
+            assert false
+            return
+        }
+        assert double_sep_err.contains("symlink")
+        assert tc_lstat_opt("$outside/child") is Option.None
+
+        let Result.Err(dot_sep_err) = tc_ensure_real_dir("$root/sym_mid/./child", "test directory") else {
+            assert false
+            return
+        }
+        assert dot_sep_err.contains("symlink")
+        assert tc_lstat_opt("$outside/child") is Option.None
+
+        let Result.Err(dot_dir_err) = tc_ensure_real_dir("$root/sym_mid/.", "test directory") else {
+            assert false
+            return
+        }
+        assert dot_dir_err.contains("symlink")
+        assert tc_lstat_opt("$outside/child") is Option.None
+
+        let Result.Err(dotdot_err) = tc_ensure_real_dir("$root/missing/../x", "test directory") else {
+            assert false
+            return
+        }
+        assert dotdot_err.contains("..")
+        assert tc_lstat_opt("$root/missing") is Option.None
+
+        let Result.Err(bare_dotdot_err) = tc_ensure_real_dir("..", "test directory") else {
+            assert false
+            return
+        }
+        assert bare_dotdot_err.contains("..")
+
+        let file_path = "$root/not-a-dir"
+        tcm_write(file_path.clone(), "x")?
+        let Result.Err(intermediate_err) = tc_ensure_real_dir("$root/not-a-dir/child", "test directory") else {
+            assert false
+            return
+        }
+        assert intermediate_err != ""
+        assert tc_lstat_opt("$root/not-a-dir/child") is Option.None
+
+        let Result.Err(empty_err) = tc_ensure_real_dir("", "test directory") else {
+            assert false
+            return
+        }
+        assert empty_err.contains("empty")
+
+        assert tc_ensure_real_dir("/", "test directory") is Result.Ok
+
+        let trailing = "$root/trail/"
+        assert tc_ensure_real_dir(trailing.clone(), "test directory") is Result.Ok
+        assert tc_is_dir_nofollow("$root/trail")
+    }
+}
+
+test "acquire_lock_file_in fast-fails permanent failures and retries post-lock races" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-lock-race")?
+        defer tcm_rm_rf(root)
+        let lock_path = "$root/race.lock"
+        tcm_write(lock_path.clone(), "")?
+
+        provide { std.sys.SystemFs, TcmLockMem } {
+            provide { TcmLockFs } {
+                // st.file_id() == None is permanent: fail on attempt 1 with its own cause.
+                TcmLockCtrl.reset(0u8, 0u64, true, false)
+                let fd_err = tcm_lock_in_error(lock_path.clone())
+                assert fd_err.contains("has no file id") && !fd_err.contains("after 4 attempts")
+                assert TcmLockCtrl.open_count() == 1u64
+
+                // Lock contention fails immediately with the lock cause, never retrying.
+                TcmLockCtrl.reset(0u8, 0u64, false, true)
+                let lock_err = tcm_lock_in_error(lock_path.clone())
+                assert lock_err.contains("failed to lock") && !lock_err.contains("after 4 attempts")
+                assert TcmLockCtrl.open_count() == 1u64
+
+                // Post-lock lstat with no file id retries and succeeds once a later attempt matches.
+                TcmLockCtrl.reset(4u8, 2u64, false, false)
+                let .Ok(fd) = acquire_lock_file_in(lock_path.clone()) else {
+                    assert false
+                    return
+                }
+                provide { std.sys.SystemFs } { std.sys.Fs.close_quiet(move fd) }
+                assert TcmLockCtrl.open_count() == 3u64
+                assert TcmLockCtrl.lstat_count() == 3u64
+
+                // Persistent post-lock lstat None id exhausts all 4 attempts.
+                TcmLockCtrl.reset(1u8, 0u64, false, false)
+                let none_err = tcm_lock_in_error(lock_path.clone())
+                assert none_err.contains("after 4 attempts")
+                assert TcmLockCtrl.open_count() == 4u64
+                assert TcmLockCtrl.lstat_count() == 4u64
+
+                // Mismatched post-lock file id retries and exhausts after 4 attempts.
+                TcmLockCtrl.reset(2u8, 0u64, false, false)
+                let mismatch_err = tcm_lock_in_error(lock_path.clone())
+                assert mismatch_err.contains("after 4 attempts")
+                assert TcmLockCtrl.open_count() == 4u64
+                assert TcmLockCtrl.lstat_count() == 4u64
+
+                // NotFound post-lock lstat retries and exhausts after 4 attempts.
+                TcmLockCtrl.reset(3u8, 0u64, false, false)
+                let not_found_err = tcm_lock_in_error(lock_path.clone())
+                assert not_found_err.contains("after 4 attempts")
+                assert TcmLockCtrl.open_count() == 4u64
+                assert TcmLockCtrl.lstat_count() == 4u64
+
+                // Permanent open Denied without a delete-pending transition fails on attempt 1.
+                TcmLockCtrl.reset(0u8, 0u64, false, false)
+                TcmLockCtrl.deny_opens(1u64, 4u64)
+                let denied_err = tcm_lock_in_error(lock_path)
+                assert denied_err.contains("failed to open lock") && denied_err.contains("Permission denied")
+                assert TcmLockCtrl.open_count() == 1u64
+
+                // Windows delete-pending (post-lock file_id None) retries a follow-up Denied reopen
+                // after one bounded backoff sleep.
+                TcmLockCtrl.reset(4u8, 1u64, false, false)
+                TcmLockCtrl.deny_opens(2u64, 2u64)
+                let .Ok(fd) = acquire_lock_file_in_mode(lock_path.clone(), true, { ms => TcmLockCtrl.note_sleep(ms) }) else {
+                    assert false
+                    return
+                }
+                provide { std.sys.SystemFs } { std.sys.Fs.close_quiet(move fd) }
+                assert TcmLockCtrl.open_count() == 3u64
+                assert TcmLockCtrl.lstat_count() == 2u64
+                assert TcmLockCtrl.sleep_calls() == 1u64
+                assert TcmLockCtrl.sleep_ms_sum() == 1u64
+
+                // POSIX mode never retries Denied after a delete-pending transition: fails on attempt 2
+                // without sleeping.
+                TcmLockCtrl.reset(4u8, 1u64, false, false)
+                TcmLockCtrl.deny_opens(2u64, 4u64)
+                let posix_denied = tcm_lock_in_mode_error(lock_path.clone(), false)
+                assert posix_denied.contains("failed to open lock") && posix_denied.contains("Permission denied")
+                assert TcmLockCtrl.open_count() == 2u64
+                assert TcmLockCtrl.lstat_count() == 1u64
+                assert TcmLockCtrl.sleep_calls() == 0u64
+                assert TcmLockCtrl.sleep_ms_sum() == 0u64
+
+                // A live-file Ok (id mismatch) clears saw_delete_pending, so a later Denied fails fast.
+                TcmLockCtrl.reset(5u8, 0u64, false, false)
+                TcmLockCtrl.deny_opens(3u64, 4u64)
+                let cleared_denied = tcm_lock_in_mode_error(lock_path.clone(), true)
+                assert cleared_denied.contains("failed to open lock") && cleared_denied.contains("Permission denied")
+                assert TcmLockCtrl.open_count() == 3u64
+                assert TcmLockCtrl.lstat_count() == 2u64
+                assert TcmLockCtrl.sleep_calls() == 0u64
+
+                // Delete-pending Denied persisting through the 12-attempt bound fails cleanly after
+                // ten bounded backoff sleeps (1+2+4+8+16+25*5 = 156 ms).
+                TcmLockCtrl.reset(4u8, 1u64, false, false)
+                TcmLockCtrl.deny_opens(2u64, 12u64)
+                let stuck_err = tcm_lock_in_mode_error(lock_path, true)
+                assert stuck_err.contains("failed to open lock") && stuck_err.contains("Permission denied")
+                assert TcmLockCtrl.open_count() == 12u64
+                assert TcmLockCtrl.lstat_count() == 1u64
+                assert TcmLockCtrl.sleep_calls() == 10u64
+                assert TcmLockCtrl.sleep_ms_sum() == 156u64
+            }
+        }
+    }
+}
+
+test "acquire_lock_file_in_mode backs off on delete-pending Denied retries and succeeds past four attempts" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-lock-backoff")?
+        defer tcm_rm_rf(root)
+        let lock_path = "$root/backoff.lock"
+        tcm_write(lock_path.clone(), "")?
+
+        provide { std.sys.SystemFs, TcmLockMem } {
+            provide { TcmLockFs } {
+                // Delete-pending Denied on attempts 2-5 sleeps with growing backoff and succeeds on attempt 6.
+                TcmLockCtrl.reset(4u8, 1u64, false, false)
+                TcmLockCtrl.deny_opens(2u64, 5u64)
+                let ok_res = acquire_lock_file_in_mode(lock_path.clone(), true, { ms => TcmLockCtrl.note_sleep(ms) })
+                match ok_res {
+                    Result.Ok(fd) => provide { std.sys.SystemFs } { std.sys.Fs.close_quiet(move fd) },
+                    Result.Err(_) => assert false,
+                }
+                assert TcmLockCtrl.open_count() == 6u64
+                assert TcmLockCtrl.lstat_count() == 2u64
+                assert TcmLockCtrl.sleep_calls() == 4u64
+                assert TcmLockCtrl.sleep_ms_sum() == 15u64
+
+                // Without a delete-pending transition, Denied still fails on attempt 1 with no sleep.
+                TcmLockCtrl.reset(0u8, 0u64, false, false)
+                TcmLockCtrl.deny_opens(1u64, 4u64)
+                let plain_err = tcm_lock_in_mode_error(lock_path.clone(), true)
+                assert plain_err.contains("failed to open lock") && plain_err.contains("Permission denied")
+                assert TcmLockCtrl.open_count() == 1u64
+                assert TcmLockCtrl.sleep_calls() == 0u64
+                assert TcmLockCtrl.sleep_ms_sum() == 0u64
+
+                // Exhausting the 12-attempt budget records the capped schedule and fails cleanly.
+                TcmLockCtrl.reset(4u8, 1u64, false, false)
+                TcmLockCtrl.deny_opens(2u64, 12u64)
+                let budget_err = tcm_lock_in_mode_error(lock_path, true)
+                assert budget_err.contains("failed to open lock") && budget_err.contains("Permission denied")
+                assert TcmLockCtrl.open_count() == 12u64
+                assert TcmLockCtrl.lstat_count() == 1u64
+                assert TcmLockCtrl.sleep_calls() == 10u64
+                assert TcmLockCtrl.sleep_ms_sum() == 156u64
+            }
+        }
+    }
+}
+
+test "tc_stage_verified_archive enforces cap, verifies SHA-256, and rejects symlinks and non-files" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-stage-archive")?
+        defer tcm_rm_rf(root)
+        let text16 = "0123456789abcdef"
+        let src = "$root/exact.bin"
+        tcm_write(src.clone(), text16.clone())?
+        let sha16 = tcm_sha256_file_hex(src.clone())?
+        let dest = "$root/staged.bin"
+        assert tc_stage_verified_archive(src.clone(), dest.clone(), sha16.clone(), 16u64) is Result.Ok
+        assert tcm_read(dest.clone())? == text16
+        provide { std.sys.SystemFs } {
+            assert (std.sys.Fs.lstat(dest.clone())?.mode & 511u16) == 384u16
+        }
+
+        // 17 bytes under a 16-byte cap is refused before staging anything.
+        let too_big = "$root/too-big.bin"
+        tcm_write(too_big.clone(), "0123456789abcdefg")?
+        let big_sha = tcm_sha256_file_hex(too_big.clone())?
+        let big_dest = "$root/too-big-out.bin"
+        let Result.Err(cap_err) = tc_stage_verified_archive(too_big.clone(), big_dest.clone(), big_sha, 16u64) else {
+            assert false
+            return
+        }
+        assert cap_err.contains("exceeds maximum size")
+        assert provide { std.sys.SystemFs } { (try std.sys.Fs.lstat(big_dest)).ok() is Option.None }
+
+        // SHA-256 mismatch removes the partial staged file.
+        let wrong = "0000000000000000000000000000000000000000000000000000000000000000"
+        let bad_dest = "$root/bad-out.bin"
+        let Result.Err(sum_err) = tc_stage_verified_archive(src.clone(), bad_dest.clone(), wrong, 16u64) else {
+            assert false
+            return
+        }
+        assert sum_err.contains("SHA-256 mismatch")
+        assert provide { std.sys.SystemFs } { (try std.sys.Fs.lstat(bad_dest)).ok() is Option.None }
+
+        // Symlinked archive path is refused without following it.
+        let link_src = "$root/link.bin"
+        provide { std.sys.SystemFs } { std.sys.Fs.symlink(src.clone(), link_src.clone())? }
+        let link_dest = "$root/link-out.bin"
+        let Result.Err(link_err) = tc_stage_verified_archive(link_src, link_dest.clone(), sha16.clone(), 16u64) else {
+            assert false
+            return
+        }
+        assert link_err.contains("failed to read")
+        assert provide { std.sys.SystemFs } { (try std.sys.Fs.lstat(link_dest)).ok() is Option.None }
+
+        // Directories are rejected by the fstat regular-file check.
+        let dir_src = "$root/dir-src"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(dir_src.clone())? }
+        let dir_dest = "$root/dir-out.bin"
+        let Result.Err(dir_err) = tc_stage_verified_archive(dir_src, dir_dest.clone(), sha16, 16u64) else {
+            assert false
+            return
+        }
+        assert dir_err.contains("failed to read")
+        assert provide { std.sys.SystemFs } { (try std.sys.Fs.lstat(dir_dest)).ok() is Option.None }
+
+        // Multi-chunk source (70,000 bytes > TC_ARCHIVE_CHUNK_BYTES) stages verbatim under
+        // max_bytes 70000, and 69999 refuses it without leaving a destination.
+        let chunked_len: u64 = 70000u64
+        let chunked_pattern: Vec<u8> = Vec.with_capacity(256u64)
+        for i in 0..256u64 {
+            chunked_pattern.push((65u64 + (i % 26u64)).to_u8())
+        }
+        let chunked_bytes = std.bytes.Bytes.with_capacity(chunked_len)
+        while chunked_bytes.len() < chunked_len {
+            let rem: u64 = chunked_len - chunked_bytes.len()
+            let step: u64 = if rem < 256u64 { rem } else { 256u64 }
+            chunked_bytes.push_bytes(chunked_pattern.view_of()[0u64..step])
+        }
+        let chunked_sha = std.enc.hex_32(std.crypto.sha256(chunked_bytes.view_of()))
+        let chunked_text = chunked_bytes.to_str()?
+        let chunked_src = "$root/chunked.bin"
+        tcm_write(chunked_src.clone(), chunked_text.clone())?
+        assert chunked_sha == tcm_sha256_file_hex(chunked_src.clone())?
+        let chunked_out = "$root/chunked-out.bin"
+        assert tc_stage_verified_archive(chunked_src.clone(), chunked_out.clone(), chunked_sha.clone(), chunked_len) is Result.Ok
+        assert tcm_read(chunked_out.clone())? == chunked_text
+        assert tcm_read(chunked_out.clone())?.len() == chunked_len
+        let chunked_over_out = "$root/chunked-over-out.bin"
+        let Result.Err(chunked_cap_err) = tc_stage_verified_archive(chunked_src.clone(), chunked_over_out.clone(), chunked_sha.clone(), chunked_len - 1u64) else {
+            assert false
+            return
+        }
+        assert chunked_cap_err.contains("exceeds maximum size")
+        assert provide { std.sys.SystemFs } { (try std.sys.Fs.lstat(chunked_over_out)).ok() is Option.None }
+
+        // max_bytes == 0: an empty file succeeds, while one byte fails before leaving a destination.
+        let empty_src = "$root/empty.bin"
+        tcm_write(empty_src, "")?
+        let empty_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        let empty_dest = "$root/empty-out.bin"
+        assert tc_stage_verified_archive(empty_src, empty_dest, empty_sha, 0u64) is Result.Ok
+        assert tcm_read(empty_dest)? == ""
+        let one_src = "$root/one.bin"
+        tcm_write(one_src, "x")?
+        let one_sha = tcm_sha256_file_hex(one_src)?
+        let one_dest = "$root/one-out.bin"
+        let Result.Err(zero_cap_err) = tc_stage_verified_archive(one_src, one_dest, one_sha, 0u64) else {
+            assert false
+            return
+        }
+        assert zero_cap_err.contains("exceeds maximum size")
+        assert provide { std.sys.SystemFs } { (try std.sys.Fs.lstat(one_dest)).ok() is Option.None }
+
+        // Exact TC_ARCHIVE_CHUNK_BYTES succeeds; one byte past the chunk boundary fails.
+        let boundary_len: u64 = TC_ARCHIVE_CHUNK_BYTES
+        let boundary_bytes = std.bytes.Bytes.with_capacity(boundary_len + 1u64)
+        while boundary_bytes.len() < boundary_len + 1u64 {
+            let rem: u64 = boundary_len + 1u64 - boundary_bytes.len()
+            let step: u64 = if rem < 256u64 { rem } else { 256u64 }
+            boundary_bytes.push_bytes(chunked_pattern.view_of()[0u64..step])
+        }
+        let boundary_slice = boundary_bytes.view_range(0u64, boundary_len)
+        let boundary_sha = std.enc.hex_32(std.crypto.sha256(boundary_slice))
+        let boundary_exact_text = std.bytes.to_str(boundary_slice)?
+        let boundary_exact_src = "$root/chunk-exact.bin"
+        tcm_write(boundary_exact_src, boundary_exact_text)?
+        let boundary_out = "$root/chunk-exact-out.bin"
+        assert tc_stage_verified_archive(boundary_exact_src, boundary_out, boundary_sha, boundary_len) is Result.Ok
+        assert tcm_read(boundary_out)?.len() == boundary_len
+        let boundary_over_src = "$root/chunk-over.bin"
+        tcm_write(boundary_over_src, boundary_bytes.to_str()?)?
+        let boundary_over_out = "$root/chunk-over-out.bin"
+        let Result.Err(boundary_cap_err) = tc_stage_verified_archive(boundary_over_src, boundary_over_out, boundary_sha, boundary_len) else {
+            assert false
+            return
+        }
+        assert boundary_cap_err.contains("exceeds maximum size")
+        assert provide { std.sys.SystemFs } { (try std.sys.Fs.lstat(boundary_over_out)).ok() is Option.None }
+
+        // A POSIX FIFO source is rejected non-blocking as a non-regular file.
+        let fifo = "$root/stage-fifo"
+        provide { TcmFifo } { let _ = TcmFifo.mkfifo(fifo, 384u32)? }
+        defer std.os.unlink_quiet(fifo)
+        let fifo_dest = "$root/stage-fifo-out.bin"
+        let Result.Err(fifo_err) = tc_stage_verified_archive(fifo, fifo_dest, chunked_sha, 16u64) else {
+            assert false
+            return
+        }
+        assert fifo_err.contains("failed to read")
+        assert provide { std.sys.SystemFs } { (try std.sys.Fs.lstat(fifo_dest)).ok() is Option.None }
+
+        // tc_stage_archive_chunks enforces max_bytes on each read even when fstat is bypassed.
+        let chunk_cap_src = "$root/chunks-cap-src.bin"
+        tcm_write(chunk_cap_src, "0123456789abcdefghij")?
+        let chunk_cap_dst = "$root/chunks-cap-dst.bin"
+        let chunk_cap_src_fd: std.os.Fd = std.os.open(chunk_cap_src, std.os.O_RDONLY, 0u32)?
+        defer std.os.close_quiet(move chunk_cap_src_fd)
+        let chunk_cap_dst_fd: std.os.Fd = std.os.open(chunk_cap_dst, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 384u32)?
+        defer std.os.close_quiet(move chunk_cap_dst_fd)
+        let Result.Err(read_cap_err) = tc_stage_archive_chunks(chunk_cap_src_fd.borrow(), chunk_cap_dst_fd.borrow(), chunk_cap_src, chunk_cap_dst, 16u64) else {
+            assert false
+            return
+        }
+        assert read_cap_err.contains("exceeds maximum size")
+
+        let big_read_src_fd: std.os.Fd = std.os.open(chunked_src, std.os.O_RDONLY, 0u32)?
+        defer std.os.close_quiet(move big_read_src_fd)
+        let big_read_dst = "$root/chunked-chunks-dst.bin"
+        let big_read_dst_fd: std.os.Fd = std.os.open(big_read_dst, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 384u32)?
+        defer std.os.close_quiet(move big_read_dst_fd)
+        let Result.Err(big_read_cap_err) = tc_stage_archive_chunks(big_read_src_fd.borrow(), big_read_dst_fd.borrow(), chunked_src, big_read_dst, chunked_len - 1u64) else {
+            assert false
+            return
+        }
+        assert big_read_cap_err.contains("exceeds maximum size")
+
+        // An existing destination fails O_EXCL without being overwritten or unlinked.
+        let excl_dest = "$root/existing-out.bin"
+        tcm_write(excl_dest.clone(), "sentinel")?
+        let Result.Err(excl_err) = tc_stage_verified_archive(src.clone(), excl_dest.clone(), sha16.clone(), 16u64) else {
+            assert false
+            return
+        }
+        assert excl_err.contains("failed to stage verified archive")
+        assert tcm_read(excl_dest.clone())? == "sentinel"
+    }
+}
+
+test "tc_read_small_file_nofollow caps reads and tc_install_matches_sha256 rejects symlinked ancestors and special files" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-read-small")?
+        defer tcm_rm_rf(root)
+
+        let small = "$root/small.txt"
+        tcm_write(small, "ok\n")?
+        let Result.Ok(text) = tc_read_small_file_nofollow(small, 3u64) else {
+            assert false
+            return
+        }
+        assert text == "ok\n"
+
+        let empty = "$root/empty.txt"
+        tcm_write(empty, "")?
+        let Result.Ok(empty_text) = tc_read_small_file_nofollow(empty, 0u64) else {
+            assert false
+            return
+        }
+        assert empty_text == ""
+
+        // Multi-chunk reads: exact 4096 and 5000 bytes succeed under matching caps.
+        let raw4096: Vec<u8> = Vec.filled(4096u64, 97u8)
+        let buf4096 = std.bytes.Bytes.with_capacity(4096u64)
+        buf4096.push_bytes(raw4096.view_of())
+        let text4096 = buf4096.to_str()?
+        let file4096 = "$root/exact-4096.txt"
+        tcm_write(file4096.clone(), text4096.clone())?
+        let Result.Ok(read4096) = tc_read_small_file_nofollow(file4096, 4096u64) else {
+            assert false
+            return
+        }
+        assert read4096.len() == 4096u64
+        assert read4096 == text4096
+
+        let raw5000: Vec<u8> = Vec.filled(5000u64, 98u8)
+        let buf5000 = std.bytes.Bytes.with_capacity(5000u64)
+        buf5000.push_bytes(raw5000.view_of())
+        let text5000 = buf5000.to_str()?
+        let file5000 = "$root/exact-5000.txt"
+        tcm_write(file5000.clone(), text5000.clone())?
+        let Result.Ok(read5000) = tc_read_small_file_nofollow(file5000, 5000u64) else {
+            assert false
+            return
+        }
+        assert read5000.len() == 5000u64
+        assert read5000 == text5000
+
+        let raw4097: Vec<u8> = Vec.filled(4097u64, 99u8)
+        let file4097 = "$root/over-4096.txt"
+        provide { std.sys.SystemFs } { std.sys.Fs.write(file4097.clone(), raw4097)? }
+        let Result.Err(over4096_err) = tc_read_small_file_nofollow(file4097, 4096u64) else {
+            assert false
+            return
+        }
+        assert over4096_err.contains("exceeds maximum size")
+
+        let over = "$root/over.txt"
+        tcm_write(over, "abcd")?
+        let Result.Err(over_err) = tc_read_small_file_nofollow(over, 3u64) else {
+            assert false
+            return
+        }
+        assert over_err.contains("exceeds maximum size")
+
+        let invalid = "$root/invalid.txt"
+        provide { std.sys.SystemFs } { std.sys.Fs.write(invalid, Vec.filled(1u64, 255u8))? }
+        let Result.Err(utf8_err) = tc_read_small_file_nofollow(invalid, 8u64) else {
+            assert false
+            return
+        }
+        assert utf8_err.contains("not valid UTF-8")
+
+        let dir = "$root/dir"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(dir)? }
+        let Result.Err(dir_err) = tc_read_small_file_nofollow(dir, 64u64) else {
+            assert false
+            return
+        }
+        assert dir_err.contains("failed to read")
+
+        let link = "$root/link.txt"
+        provide { std.sys.SystemFs } { std.sys.Fs.symlink(small, link)? }
+        let Result.Err(link_err) = tc_read_small_file_nofollow(link, 64u64) else {
+            assert false
+            return
+        }
+        assert link_err.contains("failed to read")
+
+        let fifo = "$root/pipe.fifo"
+        provide { TcmFifo } { let _ = TcmFifo.mkfifo(fifo, 384u32)? }
+        defer std.os.unlink_quiet(fifo)
+        let Result.Err(fifo_err) = tc_read_small_file_nofollow(fifo, 64u64) else {
+            assert false
+            return
+        }
+        assert fifo_err.contains("failed to read")
+
+        let receipt_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let real_root = "$root/tc-real"
+        let real_ver = "$real_root/toolchains/v0.0.99"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(real_ver)? }
+        tcm_write("$real_ver/.archive-sha256", "$receipt_hex\n")?
+        assert tc_install_matches_sha256(real_root, "0.0.99", receipt_hex)
+        assert tc_install_check_sha256(real_root, "0.0.99", receipt_hex) is TcShaReceipt.Match
+        let other_hex = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        assert !tc_install_matches_sha256(real_root, "0.0.99", other_hex)
+        assert tc_install_check_sha256(real_root, "0.0.99", other_hex) is TcShaReceipt.Mismatch
+
+        // Missing receipt is .Missing only when the ancestor chain is real directories.
+        let missing_root = "$root/tc-missing"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all("$missing_root/toolchains/v0.0.99")? }
+        assert tc_install_check_sha256(missing_root, "0.0.99", receipt_hex) is TcShaReceipt.Missing
+        assert tc_install_check_sha256("$root/no-such-tc", "0.0.99", receipt_hex) is TcShaReceipt.Mismatch
+        let diff_root = "$root/tc-diff"
+        let diff_ver = "$diff_root/toolchains/v0.0.99"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(diff_ver)? }
+        tcm_write("$diff_ver/.archive-sha256", "$other_hex\n")?
+        assert tc_install_check_sha256(diff_root, "0.0.99", receipt_hex) is TcShaReceipt.Mismatch
+        assert !tc_install_matches_sha256(diff_root, "0.0.99", receipt_hex)
+
+        let sym_root = "$root/tc-link-root"
+        provide { std.sys.SystemFs } { std.sys.Fs.symlink(real_root.clone(), sym_root.clone())? }
+        assert !tc_install_matches_sha256(sym_root, "0.0.99", receipt_hex)
+        assert tc_install_check_sha256(sym_root, "0.0.99", receipt_hex) is TcShaReceipt.Mismatch
+
+        let sym_toolchains = "$root/tc-link-toolchains"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all(sym_toolchains)?
+            std.sys.Fs.symlink("$real_root/toolchains", "$sym_toolchains/toolchains")?
+        }
+        assert !tc_install_matches_sha256(sym_toolchains, "0.0.99", receipt_hex)
+        assert tc_install_check_sha256(sym_toolchains, "0.0.99", receipt_hex) is TcShaReceipt.Mismatch
+
+        let sym_ver = "$root/tc-link-ver"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all("$sym_ver/toolchains")?
+            std.sys.Fs.symlink(real_ver, "$sym_ver/toolchains/v0.0.99")?
+        }
+        assert !tc_install_matches_sha256(sym_ver, "0.0.99", receipt_hex)
+        assert tc_install_check_sha256(sym_ver, "0.0.99", receipt_hex) is TcShaReceipt.Mismatch
+
+        let leaf_root = "$root/tc-link-leaf"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all("$leaf_root/toolchains/v0.0.99")?
+            std.sys.Fs.symlink("$real_ver/.archive-sha256", "$leaf_root/toolchains/v0.0.99/.archive-sha256")?
+        }
+        assert !tc_install_matches_sha256(leaf_root, "0.0.99", receipt_hex)
+        assert tc_install_check_sha256(leaf_root, "0.0.99", receipt_hex) is TcShaReceipt.Mismatch
+
+        // Dangling receipt symlink is .Mismatch, never .Missing.
+        let dangle_root = "$root/tc-dangle-leaf"
+        let dangle_ver = "$dangle_root/toolchains/v0.0.99"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all(dangle_ver)?
+            std.sys.Fs.symlink("$root/missing-receipt-target", "$dangle_ver/.archive-sha256")?
+        }
+        assert tc_install_check_sha256(dangle_root, "0.0.99", receipt_hex) is TcShaReceipt.Mismatch
+
+        let fifo_root = "$root/tc-fifo"
+        let fifo_ver = "$fifo_root/toolchains/v0.0.99"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(fifo_ver)? }
+        let fifo_receipt = "$fifo_ver/.archive-sha256"
+        provide { TcmFifo } { let _ = TcmFifo.mkfifo(fifo_receipt, 384u32)? }
+        assert !tc_install_matches_sha256(fifo_root, "0.0.99", receipt_hex)
+        assert tc_install_check_sha256(fifo_root, "0.0.99", receipt_hex) is TcShaReceipt.Mismatch
+    }
+}
+
+test "tc_read_small_file_at_nofollow reads bare leaves and rejects missing, oversized, symlink, and slash names" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-read-at")?
+        defer tcm_rm_rf(root)
+        let dir_fd = std.os.DirFd.open_dir_nofollow(root.clone())?
+        defer std.os.DirFd.close_quiet(move dir_fd)
+
+        tcm_write("$root/leaf.txt", "ok\n")?
+        assert tc_read_small_file_at_nofollow(dir_fd.borrow_dir(), "leaf.txt", 3u64) == Option<str>.Some("ok\n")
+        assert tc_read_small_file_at_nofollow_res(dir_fd.borrow_dir(), "leaf.txt", 3u64) == Result.Ok(Option<str>.Some("ok\n"))
+        assert tc_read_small_file_at_nofollow(dir_fd.borrow_dir(), "missing.txt", 64u64) is Option.None
+        assert tc_read_small_file_at_nofollow_res(dir_fd.borrow_dir(), "missing.txt", 64u64) == Result.Ok(Option<str>.None)
+
+        tcm_write("$root/over.txt", "abcd")?
+        assert tc_read_small_file_at_nofollow(dir_fd.borrow_dir(), "over.txt", 3u64) is Option.None
+        assert tc_read_small_file_at_nofollow_res(dir_fd.borrow_dir(), "over.txt", 3u64) is Result.Err { .. }
+
+        provide { std.sys.SystemFs } { std.sys.Fs.symlink("$root/leaf.txt", "$root/link.txt")? }
+        assert tc_read_small_file_at_nofollow(dir_fd.borrow_dir(), "link.txt", 64u64) is Option.None
+        assert tc_read_small_file_at_nofollow_res(dir_fd.borrow_dir(), "link.txt", 64u64) is Result.Err { .. }
+
+        // Create real entries for every rejected leaf spelling so the leaf-name guard itself
+        // rejects them rather than ENOENT.
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all("$root/sub")? }
+        tcm_write("$root/sub/leaf.txt", "ok\n")?
+        tcm_write("$root/sub\\leaf.txt", "ok\n")?
+        tcm_write("$root/leaf:stream", "ok\n")?
+        tcm_write("$root/C:leaf", "ok\n")?
+        assert tc_read_small_file_at_nofollow(dir_fd.borrow_dir(), "sub/leaf.txt", 64u64) is Option.None
+        assert tc_read_small_file_at_nofollow(dir_fd.borrow_dir(), "sub\\leaf.txt", 64u64) is Option.None
+        assert tc_read_small_file_at_nofollow(dir_fd.borrow_dir(), "leaf:stream", 64u64) is Option.None
+        assert tc_read_small_file_at_nofollow(dir_fd.borrow_dir(), "C:leaf", 64u64) is Option.None
+        assert tc_read_small_file_at_nofollow_res(dir_fd.borrow_dir(), "sub/leaf.txt", 64u64) is Result.Err { .. }
+        assert tc_read_small_file_at_nofollow_res(dir_fd.borrow_dir(), "leaf:stream", 64u64) is Result.Err { .. }
+        assert tc_read_small_file_at_nofollow(dir_fd.borrow_dir(), "..", 64u64) is Option.None
+        assert tc_read_small_file_at_nofollow(dir_fd.borrow_dir(), ".", 64u64) is Option.None
+        assert tc_read_small_file_at_nofollow(dir_fd.borrow_dir(), "", 64u64) is Option.None
+    }
+}
+
+test "toolchain_install_from_local handles relative, colon, and leading-dash roots" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-rel-paths")?
+        defer tcm_rm_rf(root)
+        let (archive_path, sums) = tcm_make_archive(root.clone(), "0.0.99")?
+        let archive_name = "blood-0.0.99-linux-x86_64.tar.gz"
+        let _ = archive_path
+        let saved_cwd = provide { std.sys.FsSys } { std.sys.cwd()? }
+        defer { let _ = try { provide { TcmPosixCwd } { TcmPosixCwd.chdir(saved_cwd)? } } }
+        provide { TcmPosixCwd } { let _ = TcmPosixCwd.chdir(root.clone())? }
+
+        // "./" relative root and archive path exercise the local "./" tar prefix branch.
+        let Result.Ok(bin_rel) = toolchain_install_from_local("./rel-home", "0.0.99", "linux-x86_64", "./$archive_name", sums.clone(), "") else {
+            assert false
+            return
+        }
+        assert bin_rel == toolchain_bin_path("./rel-home", "0.0.99")
+        assert tc_bin_executable(bin_rel)
+
+        // A colon in a relative root is safe because tar receives a "./"-prefixed path.
+        let Result.Ok(bin_colon) = toolchain_install_from_local("dir:colon", "0.0.99", "linux-x86_64", "./$archive_name", sums.clone(), "") else {
+            assert false
+            return
+        }
+        assert tc_bin_executable(bin_colon)
+
+        // A leading-dash relative root is never parsed as a tar/chmod option.
+        let Result.Ok(bin_dash) = toolchain_install_from_local("-dash-home", "0.0.99", "linux-x86_64", "./$archive_name", sums.clone(), "") else {
+            assert false
+            return
+        }
+        assert tc_bin_executable(bin_dash)
+    }
+}
+
+test "toolchain_set_default rolls back blood and blood-dev shims when default swap fails" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-default-rollback")?
+        defer tcm_rm_rf(root)
+        let tc_root = "$root/home"
+        tcm_make_complete_dir("$tc_root/toolchains/v0.0.99", true)?
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all("$tc_root/bin")?
+            std.sys.Fs.symlink("toolchains/v0.0.98", "$tc_root/default")?
+            std.sys.Fs.symlink("old-blood-target", "$tc_root/bin/blood")?
+            std.sys.Fs.symlink("old-dev-target", "$tc_root/bin/blood-dev")?
+        }
+        tcm_write("$tc_root/.default.lock", "")?
+        if !tcm_is_root() {
+            tcm_chmod("0555", tc_root.clone())?
+            defer {
+                let _ = provide { std.sys.SystemProcess } {
+                    (try std.sys.Process.run_status(std.sys.argv_command(["chmod", "0755", tc_root.clone()]))).ok()
+                }
+            }
+            let Result.Err(err) = toolchain_set_default(tc_root.clone(), "0.0.99") else {
+                assert false
+                return
+            }
+            assert err.contains("failed to create temp dir for symlink")
+            provide { std.sys.SystemFs } {
+                assert std.sys.Fs.read_link("$tc_root/default")? == "toolchains/v0.0.98"
+                assert std.sys.Fs.read_link("$tc_root/bin/blood")? == "old-blood-target"
+                assert std.sys.Fs.read_link("$tc_root/bin/blood-dev")? == "old-dev-target"
+            }
+            assert !tcm_has_tmp_link("$tc_root/bin")?
+            assert !tcm_has_tmp_link(tc_root)?
+        }
+    }
+}
+
+test "tc_parse_host_path_for handles Windows drive, UNC, device, and verbatim prefixes" {
+    let Result.Ok(drive_root) = tc_parse_host_path_for(PathStyle.Windows, "C:\\", "test") else { assert false; return }
+    assert drive_root.root_prefix == "C:\\"
+    assert drive_root.segments.len() == 0u64
+    assert !drive_root.is_drive_rel
+    assert !drive_root.is_verbatim
+    assert tc_join_prefix_for(PathStyle.Windows, drive_root.root_prefix, drive_root.is_drive_rel, drive_root.is_verbatim, drive_root.segments.view_of(), 0u64) == "C:\\"
+
+    let Result.Ok(drive_abs) = tc_parse_host_path_for(PathStyle.Windows, "C:\\a\\b", "test") else { assert false; return }
+    assert drive_abs.root_prefix == "C:\\"
+    assert drive_abs.segments.len() == 2u64
+    assert tc_join_prefix_for(PathStyle.Windows, drive_abs.root_prefix, drive_abs.is_drive_rel, drive_abs.is_verbatim, drive_abs.segments.view_of(), 1u64) == "C:\\a"
+    assert tc_join_prefix_for(PathStyle.Windows, drive_abs.root_prefix, drive_abs.is_drive_rel, drive_abs.is_verbatim, drive_abs.segments.view_of(), 2u64) == "C:\\a\\b"
+
+    assert tc_parse_host_path_for(PathStyle.Windows, "C:..\\x", "test") is Result.Err { .. }
+    assert tc_parse_host_path_for(PathStyle.Windows, "C:..", "test") is Result.Err { .. }
+
+    let Result.Ok(drive_rel) = tc_parse_host_path_for(PathStyle.Windows, "C:foo\\bar", "test") else { assert false; return }
+    assert drive_rel.root_prefix == "C:"
+    assert drive_rel.is_drive_rel
+    assert drive_rel.segments.len() == 2u64
+    assert tc_join_prefix_for(PathStyle.Windows, drive_rel.root_prefix, drive_rel.is_drive_rel, drive_rel.is_verbatim, drive_rel.segments.view_of(), 0u64) == "C:."
+    assert tc_join_prefix_for(PathStyle.Windows, drive_rel.root_prefix, drive_rel.is_drive_rel, drive_rel.is_verbatim, drive_rel.segments.view_of(), 1u64) == "C:foo"
+    assert tc_join_prefix_for(PathStyle.Windows, drive_rel.root_prefix, drive_rel.is_drive_rel, drive_rel.is_verbatim, drive_rel.segments.view_of(), 2u64) == "C:foo\\bar"
+
+    let Result.Ok(unc_bs) = tc_parse_host_path_for(PathStyle.Windows, "\\\\srv\\share\\", "test") else { assert false; return }
+    assert unc_bs.root_prefix == "\\\\srv\\share\\"
+    assert unc_bs.segments.len() == 0u64
+    assert !unc_bs.is_verbatim
+    assert tc_join_prefix_for(PathStyle.Windows, unc_bs.root_prefix, unc_bs.is_drive_rel, unc_bs.is_verbatim, unc_bs.segments.view_of(), 0u64) == "\\\\srv\\share\\"
+
+    let Result.Ok(unc_slash) = tc_parse_host_path_for(PathStyle.Windows, "//srv/share/x", "test") else { assert false; return }
+    assert unc_slash.root_prefix == "//srv/share/"
+    assert unc_slash.segments.len() == 1u64
+    assert unc_slash.segments[0u64] == "x"
+    assert tc_join_prefix_for(PathStyle.Windows, unc_slash.root_prefix, unc_slash.is_drive_rel, unc_slash.is_verbatim, unc_slash.segments.view_of(), 1u64) == "//srv/share/x"
+
+    let Result.Ok(unc_slash_root) = tc_parse_host_path_for(PathStyle.Windows, "//srv/share/", "test") else { assert false; return }
+    assert unc_slash_root.root_prefix == "//srv/share/"
+    assert unc_slash_root.segments.len() == 0u64
+    assert !unc_slash_root.is_verbatim
+    assert tc_join_prefix_for(PathStyle.Windows, unc_slash_root.root_prefix, unc_slash_root.is_drive_rel, unc_slash_root.is_verbatim, unc_slash_root.segments.view_of(), 0u64) == "//srv/share/"
+
+    let Result.Ok(device) = tc_parse_host_path_for(PathStyle.Windows, "//?/C:/sub", "test") else { assert false; return }
+    assert device.root_prefix == "//?/C:/"
+    assert device.segments.len() == 1u64
+    assert device.segments[0u64] == "sub"
+    assert !device.is_verbatim
+    assert tc_join_prefix_for(PathStyle.Windows, device.root_prefix, device.is_drive_rel, device.is_verbatim, device.segments.view_of(), 1u64) == "//?/C:/sub"
+
+    let Result.Ok(device_root) = tc_parse_host_path_for(PathStyle.Windows, "//?/C:/", "test") else { assert false; return }
+    assert device_root.root_prefix == "//?/C:/" && device_root.root_prefix != "//?/C:"
+    assert device_root.segments.len() == 0u64
+    assert !device_root.is_verbatim
+    assert tc_join_prefix_for(PathStyle.Windows, device_root.root_prefix, device_root.is_drive_rel, device_root.is_verbatim, device_root.segments.view_of(), 0u64) == "//?/C:/"
+
+    let Result.Ok(device_dot_root) = tc_parse_host_path_for(PathStyle.Windows, "//./C:/", "test") else { assert false; return }
+    assert device_dot_root.root_prefix == "//./C:/" && device_dot_root.root_prefix != "//./C:"
+    assert device_dot_root.segments.len() == 0u64
+    assert !device_dot_root.is_verbatim
+    assert tc_join_prefix_for(PathStyle.Windows, device_dot_root.root_prefix, device_dot_root.is_drive_rel, device_dot_root.is_verbatim, device_dot_root.segments.view_of(), 0u64) == "//./C:/"
+
+    let Result.Ok(vunc) = tc_parse_host_path_for(PathStyle.Windows, "\\\\?\\UNC\\srv\\share\\x", "test") else { assert false; return }
+    assert vunc.root_prefix == "\\\\?\\UNC\\srv\\share\\"
+    assert vunc.segments.len() == 1u64
+    assert vunc.segments[0u64] == "x"
+    assert vunc.is_verbatim
+    assert tc_join_prefix_for(PathStyle.Windows, vunc.root_prefix, vunc.is_drive_rel, vunc.is_verbatim, vunc.segments.view_of(), 1u64) == "\\\\?\\UNC\\srv\\share\\x"
+
+    let Result.Ok(vunc_lower) = tc_parse_host_path_for(PathStyle.Windows, "\\\\?\\unc\\srv\\share\\x", "test") else { assert false; return }
+    assert vunc_lower.root_prefix == "\\\\?\\unc\\srv\\share\\"
+    assert vunc_lower.segments.len() == 1u64
+    assert vunc_lower.segments[0u64] == "x"
+
+    let Result.Ok(vunc_root) = tc_parse_host_path_for(PathStyle.Windows, "\\\\?\\unc\\srv\\share\\", "test") else { assert false; return }
+    assert vunc_root.root_prefix == "\\\\?\\unc\\srv\\share\\"
+    assert vunc_root.segments.len() == 0u64
+    assert vunc_root.is_verbatim
+    assert tc_join_prefix_for(PathStyle.Windows, vunc_root.root_prefix, vunc_root.is_drive_rel, vunc_root.is_verbatim, vunc_root.segments.view_of(), 0u64) == "\\\\?\\unc\\srv\\share\\"
+
+    let Result.Ok(vdrive_root) = tc_parse_host_path_for(PathStyle.Windows, "\\\\?\\C:\\", "test") else { assert false; return }
+    assert vdrive_root.root_prefix == "\\\\?\\C:\\"
+    assert vdrive_root.segments.len() == 0u64
+    assert vdrive_root.is_verbatim
+    assert tc_join_prefix_for(PathStyle.Windows, vdrive_root.root_prefix, vdrive_root.is_drive_rel, vdrive_root.is_verbatim, vdrive_root.segments.view_of(), 0u64) == "\\\\?\\C:\\"
+
+    let Result.Ok(vdrive) = tc_parse_host_path_for(PathStyle.Windows, "\\\\?\\C:\\a/b", "test") else { assert false; return }
+    assert vdrive.root_prefix == "\\\\?\\C:\\"
+    assert vdrive.segments.len() == 1u64
+    assert vdrive.segments[0u64] == "a/b"
+    assert vdrive.is_verbatim
+    assert tc_join_prefix_for(PathStyle.Windows, vdrive.root_prefix, vdrive.is_drive_rel, vdrive.is_verbatim, vdrive.segments.view_of(), 1u64) == "\\\\?\\C:\\a/b"
+
+    let Result.Ok(vdrive_slash) = tc_parse_host_path_for(PathStyle.Windows, "\\\\?\\C:\\a/", "test") else { assert false; return }
+    assert vdrive_slash.root_prefix == "\\\\?\\C:\\"
+    assert vdrive_slash.segments.len() == 1u64
+    assert vdrive_slash.segments[0u64] == "a/"
+    assert vdrive_slash.is_verbatim
+    assert tc_join_prefix_for(PathStyle.Windows, vdrive_slash.root_prefix, vdrive_slash.is_drive_rel, vdrive_slash.is_verbatim, vdrive_slash.segments.view_of(), 1u64) == "\\\\?\\C:\\a/"
+
+    let Result.Ok(vdrive_mixed) = tc_parse_host_path_for(PathStyle.Windows, "\\\\?\\C:\\a/\\b", "test") else { assert false; return }
+    assert vdrive_mixed.root_prefix == "\\\\?\\C:\\"
+    assert vdrive_mixed.segments.len() == 2u64
+    assert vdrive_mixed.segments[0u64] == "a/"
+    assert vdrive_mixed.segments[1u64] == "b"
+    assert vdrive_mixed.is_verbatim
+    assert tc_join_prefix_for(PathStyle.Windows, vdrive_mixed.root_prefix, vdrive_mixed.is_drive_rel, vdrive_mixed.is_verbatim, vdrive_mixed.segments.view_of(), 1u64) == "\\\\?\\C:\\a/"
+    assert tc_join_prefix_for(PathStyle.Windows, vdrive_mixed.root_prefix, vdrive_mixed.is_drive_rel, vdrive_mixed.is_verbatim, vdrive_mixed.segments.view_of(), 2u64) == "\\\\?\\C:\\a/\\b"
+
+    assert tc_parse_host_path_for(PathStyle.Windows, "\\\\", "test") is Result.Err { .. }
+    assert tc_parse_host_path_for(PathStyle.Windows, "//", "test") is Result.Err { .. }
+}
+
+test "tc_parse_host_path_for handles POSIX roots, dot segments, and literal backslashes" {
+    let Result.Ok(slashes) = tc_parse_host_path_for(PathStyle.Posix, "///", "test") else { assert false; return }
+    assert slashes.root_prefix == "/"
+    assert slashes.segments.len() == 0u64
+    assert tc_join_prefix_for(PathStyle.Posix, slashes.root_prefix, slashes.is_drive_rel, slashes.is_verbatim, slashes.segments.view_of(), 0u64) == "/"
+
+    let Result.Ok(trailing) = tc_parse_host_path_for(PathStyle.Posix, "/a/b//", "test") else { assert false; return }
+    assert trailing.root_prefix == "/"
+    assert trailing.segments.len() == 2u64
+    assert trailing.segments[0u64] == "a" && trailing.segments[1u64] == "b"
+    assert tc_join_prefix_for(PathStyle.Posix, trailing.root_prefix, trailing.is_drive_rel, trailing.is_verbatim, trailing.segments.view_of(), 2u64) == "/a/b"
+
+    let Result.Ok(dot) = tc_parse_host_path_for(PathStyle.Posix, ".", "test") else { assert false; return }
+    assert dot.root_prefix == ""
+    assert dot.segments.len() == 0u64
+    assert tc_join_prefix_for(PathStyle.Posix, dot.root_prefix, dot.is_drive_rel, dot.is_verbatim, dot.segments.view_of(), 0u64) == "."
+
+    let Result.Ok(dot_slash) = tc_parse_host_path_for(PathStyle.Posix, "./", "test") else { assert false; return }
+    assert dot_slash.root_prefix == ""
+    assert dot_slash.segments.len() == 0u64
+    assert tc_join_prefix_for(PathStyle.Posix, dot_slash.root_prefix, dot_slash.is_drive_rel, dot_slash.is_verbatim, dot_slash.segments.view_of(), 0u64) == "."
+
+    let Result.Ok(bs_only) = tc_parse_host_path_for(PathStyle.Posix, "/foo\\", "test") else { assert false; return }
+    assert bs_only.root_prefix == "/"
+    assert bs_only.segments.len() == 1u64
+    assert bs_only.segments[0u64] == "foo\\"
+    assert tc_join_prefix_for(PathStyle.Posix, bs_only.root_prefix, bs_only.is_drive_rel, bs_only.is_verbatim, bs_only.segments.view_of(), 1u64) == "/foo\\"
+
+    let Result.Ok(literal_bs) = tc_parse_host_path_for(PathStyle.Posix, "/tmp/foo\\", "test") else { assert false; return }
+    assert literal_bs.segments.len() == 2u64
+    assert literal_bs.segments[1u64] == "foo\\"
+    assert tc_join_prefix_for(PathStyle.Posix, literal_bs.root_prefix, literal_bs.is_drive_rel, literal_bs.is_verbatim, literal_bs.segments.view_of(), 2u64) == "/tmp/foo\\"
+
+    let Result.Ok(dots) = tc_parse_host_path_for(PathStyle.Posix, "a//b/./c", "test") else { assert false; return }
+    assert dots.root_prefix == ""
+    assert dots.segments.len() == 3u64
+    assert tc_join_prefix_for(PathStyle.Posix, dots.root_prefix, dots.is_drive_rel, dots.is_verbatim, dots.segments.view_of(), 3u64) == "a/b/c"
+
+    assert tc_parse_host_path_for(PathStyle.Posix, "/a/../b", "test") is Result.Err { .. }
+}
+
+test "toolchain_use resolves a relative workspace root from a nested subdirectory" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-use-subdir")?
+        defer tcm_rm_rf(root)
+        let ws_dir = "$root/ws"
+        let nested = "$ws_dir/a/b"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(nested.clone())? }
+        tcm_write("$ws_dir/package.blood", "Package { name: \"nested\" }\n")?
+        let expected_ws = provide { std.sys.SystemFs } { std.sys.Fs.resolve(ws_dir.clone())? }
+        let saved_cwd = provide { std.sys.FsSys } { std.sys.cwd()? }
+        defer { let _ = try { provide { TcmPosixCwd } { TcmPosixCwd.chdir(saved_cwd)? } } }
+        provide { TcmPosixCwd } { let _ = TcmPosixCwd.chdir(nested.clone())? }
+
+        let Result.Ok((path, changed)) = toolchain_use(".", "0.0.99") else {
+            assert false
+            return
+        }
+        assert changed
+        assert path == "$expected_ws/package.blood"
+        assert pkg_decode(tcm_read(path)?)?.toolchain == "0.0.99"
+        let expected_lock = resolve_workspace_lock_path(expected_ws, "pkg-mutation")?
+        defer { std.os.unlink(expected_lock) ?? () }
+        provide { std.sys.SystemFs } {
+            assert std.sys.Fs.lstat(expected_lock)?.kind is .File
+            assert !has_dot_blood_entry(expected_ws)
+        }
+    }
+}
+
+test "toolchain_set_default removes a stale blood-dev shim when target lacks blood-dev" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-default-drop-dev")?
+        defer tcm_rm_rf(root)
+        let tc_root = "$root/home"
+        tcm_make_complete_dir("$tc_root/toolchains/v0.0.99", false)?
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all("$tc_root/bin")?
+            std.sys.Fs.symlink("stale-dev-target", "$tc_root/bin/blood-dev")?
+        }
+        assert toolchain_set_default(tc_root.clone(), "0.0.99") is Result.Ok
+        provide { std.sys.SystemFs } {
+            assert std.sys.Fs.read_link("$tc_root/default")? == "toolchains/v0.0.99"
+            assert std.sys.Fs.read_link("$tc_root/bin/blood")? == "../default/blood"
+            assert (try std.sys.Fs.lstat("$tc_root/bin/blood-dev")).ok() is Option.None
+        }
+    }
+}
+
+test "toolchain_install_verified distinguishes missing archive receipt from digest mismatch" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-verified-receipt")?
+        defer tcm_rm_rf(root)
+        let prev_path = tcm_env_var("PATH")
+        let prev_sums = tcm_env_var("TCM_FAKE_SUMS")
+        let prev_log = tcm_env_var("TCM_FAKE_CURL_LOG")
+        let prev_offline = tcm_env_var(TOOLCHAIN_OFFLINE_ENV)
+        defer {
+            tcm_restore_env("PATH", prev_path)
+            tcm_restore_env("TCM_FAKE_SUMS", prev_sums)
+            tcm_restore_env("TCM_FAKE_CURL_LOG", prev_log)
+            tcm_restore_env(TOOLCHAIN_OFFLINE_ENV, prev_offline)
+        }
+        host_unsetenv(TOOLCHAIN_OFFLINE_ENV)
+        let platform = match toolchain_host_platform() {
+            Result.Ok(p) => p,
+            Result.Err(_) => return,
+        }
+        let archive_name = toolchain_archive_name("0.0.99", platform)
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let sums_path = "$root/SHA256SUMS.txt"
+        tcm_write(sums_path.clone(), "$sha  $archive_name\n")?
+        let fake_bin = "$root/fake-bin"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(fake_bin.clone())? }
+        let curl_script = r#"#!/bin/sh
+out=""
+prev=""
+max=""
+url=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$a"; fi
+  if [ "$prev" = "--max-filesize" ]; then max="$a"; fi
+  prev="$a"
+  url="$a"
+done
+case "$url" in
+  */SHA256SUMS.txt) ;;
+  *) exit 99 ;;
+esac
+[ "$max" = "1048576" ] || exit 98
+[ -n "$out" ] || exit 22
+printf '%s %s\n' "$max" "$url" >> "$TCM_FAKE_CURL_LOG"
+cp "$TCM_FAKE_SUMS" "$out"
+exit 0
+"#
+        tcm_write("$fake_bin/curl", curl_script)?
+        tcm_write("$fake_bin/gh", "#!/bin/sh\nexit 1\n")?
+        let _ = provide { std.sys.SystemProcess } {
+            std.sys.Process.run_status(std.sys.argv_command(["chmod", "+x", "$fake_bin/curl", "$fake_bin/gh"]))?
+        }
+        let cur_path = env_text("PATH")
+        let new_path = if cur_path == "" { "$fake_bin:/usr/bin:/bin" } else { "$fake_bin:$cur_path" }
+        host_setenv("PATH", new_path)
+        host_setenv("TCM_FAKE_SUMS", sums_path)
+        host_setenv("TCM_FAKE_CURL_LOG", "$root/curl.log")
+
+        let tc_root = "$root/tc"
+        let ver_dir = "$tc_root/toolchains/v0.0.99"
+        tcm_make_complete_dir(ver_dir.clone(), false)?
+
+        // Missing receipt: distinct refusal names the missing receipt and still carries the digest.
+        let Result.Err(missing_err) = toolchain_install_verified(tc_root.clone(), "0.0.99", "example-org/blood", Option<str>.Some(sha.clone()), true) else {
+            assert false
+            return
+        }
+        assert missing_err.contains("is missing archive receipt .archive-sha256")
+        assert missing_err.contains("does not match verified SHA-256 $sha")
+
+        // Different receipt: digest mismatch does not claim the receipt is missing.
+        tcm_write("$ver_dir/.archive-sha256", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n")?
+        let Result.Err(mismatch_err) = toolchain_install_verified(tc_root.clone(), "0.0.99", "example-org/blood", Option<str>.Some(sha.clone()), true) else {
+            assert false
+            return
+        }
+        assert mismatch_err.contains("does not match verified SHA-256 $sha")
+        assert !mismatch_err.contains("is missing archive receipt")
+
+        // Matching receipt returns the existing install without downloading the archive.
+        tcm_write("$ver_dir/.archive-sha256", "$sha\n")?
+        let want_bin = toolchain_bin_path(tc_root.clone(), "0.0.99")
+        assert toolchain_install_verified(tc_root, "0.0.99", "example-org/blood", Option<str>.Some(sha), true) == Result.Ok(want_bin)
+
+        // Every curl invocation requested only SHA256SUMS.txt with the shared size cap.
+        let log_text = tcm_read("$root/curl.log")?
+        let requests = 0u64
+        for line in log_text.split("\n") {
+            let entry = line.trim()
+            if entry == "" { continue }
+            assert entry.starts_with("1048576 ")
+            assert entry.ends_with("/SHA256SUMS.txt")
+            requests += 1u64
+        }
+        assert requests == 3u64
+    }
+}
+
+test "toolchain_exec install honors BLOOD_OFFLINE before downloading" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-offline")?
+        defer tcm_rm_rf(root)
+        let (home, spy_bin, marker) = ("$root/home", "$root/bin", "$root/called")
+        std.sys.Fs.make_dir_all(spy_bin)?
+        for tool in ["curl", "gh"] {
+            tcm_write("$spy_bin/$tool", "#!/bin/sh\n: > '$marker'\nexit 1\n")?
+            tcm_chmod("0755", "$spy_bin/$tool")?
+        }
+        let (p_off, p_repo) = (tcm_env_var(TOOLCHAIN_OFFLINE_ENV), tcm_env_var(TOOLCHAIN_REPO_ENV))
+        let (p_home, p_path) = (tcm_env_var("HOME"), tcm_env_var("PATH"))
+        let p_tmp = tcm_env_var("TMPDIR")
+        defer tcm_restore_env(TOOLCHAIN_OFFLINE_ENV, p_off)
+        defer tcm_restore_env(TOOLCHAIN_REPO_ENV, p_repo)
+        defer tcm_restore_env("HOME", p_home)
+        defer tcm_restore_env("PATH", p_path)
+        defer tcm_restore_env("TMPDIR", p_tmp)
+        for (k, v) in [(TOOLCHAIN_REPO_ENV, "example-org/blood"), ("HOME", home.clone()),
+            ("PATH", "$spy_bin:/usr/bin:/bin"), ("TMPDIR", "$root/no-tmp"),
+            (TOOLCHAIN_OFFLINE_ENV, "1")] { host_setenv(k, v) }
+        let (off_out, off_code) = toolchain_exec(["install", "0.0.99"])
+        assert off_code == 2u8 && off_out.contains("BLOOD_OFFLINE") && off_out.contains("0.0.99")
+        assert !std.sys.Fs.exists(marker)? && !std.sys.Fs.exists("$home/.blood")?
+        assert !std.sys.Fs.exists("$root/no-tmp")?
+        tcm_make_complete_dir("$home/.blood/toolchains/v0.0.99", false)?
+        let (ok_out, ok_code) = toolchain_exec(["install", "0.0.99"])
+        assert ok_code == 0u8 && ok_out.contains("0.0.99") && !std.sys.Fs.exists(marker)?
+        host_setenv("TMPDIR", root)
+        host_setenv(TOOLCHAIN_OFFLINE_ENV, "0")
+        let (on_out, on_code) = toolchain_exec(["install", "0.0.98"])
+        assert on_code == 2u8 && !on_out.contains("BLOOD_OFFLINE")
+        if toolchain_host_platform() is Result.Ok { assert std.sys.Fs.exists(marker)? }
+    }
+}
+
+test "tc_download_file passes max-filesize and does not fall back to gh on CURLE_FILESIZE_EXCEEDED" {
+    assert TC_SHA256SUMS_MAX_BYTES == 1_048_576u64
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-download-cap")?
+        defer tcm_rm_rf(root)
+        let prev_path = tcm_env_var("PATH")
+        let prev_log = tcm_env_var("TCM_FAKE_CURL_LOG")
+        let prev_marker = tcm_env_var("TCM_FAKE_GH_MARKER")
+        defer {
+            tcm_restore_env("PATH", prev_path)
+            tcm_restore_env("TCM_FAKE_CURL_LOG", prev_log)
+            tcm_restore_env("TCM_FAKE_GH_MARKER", prev_marker)
+        }
+        let dl_dir = "$root/dl"
+        let fake_bin = "$root/fake-bin"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all(dl_dir.clone())?
+            std.sys.Fs.make_dir_all(fake_bin.clone())?
+        }
+        let log_path = "$root/curl-args.log"
+        let marker_path = "$root/gh-called"
+        let curl_script = r#"#!/bin/sh
+out=""
+prev=""
+max=""
+url=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$a"; fi
+  if [ "$prev" = "--max-filesize" ]; then max="$a"; fi
+  prev="$a"
+  url="$a"
+done
+printf '%s %s %s\n' "$max" "$url" "$out" >> "$TCM_FAKE_CURL_LOG"
+[ -n "$out" ] && printf 'partial' > "$out"
+exit 63
+"#
+        let gh_script = r#"#!/bin/sh
+printf 'called\n' > "$TCM_FAKE_GH_MARKER"
+exit 0
+"#
+        tcm_write("$fake_bin/curl", curl_script)?
+        tcm_write("$fake_bin/gh", gh_script)?
+        let _ = provide { std.sys.SystemProcess } {
+            std.sys.Process.run_status(std.sys.argv_command(["chmod", "+x", "$fake_bin/curl", "$fake_bin/gh"]))?
+        }
+        let cur_path = env_text("PATH")
+        let new_path = if cur_path == "" { "$fake_bin:/usr/bin:/bin" } else { "$fake_bin:$cur_path" }
+        host_setenv("PATH", new_path)
+        host_setenv("TCM_FAKE_CURL_LOG", log_path.clone())
+        host_setenv("TCM_FAKE_GH_MARKER", marker_path.clone())
+
+        let filename = "blood-0.0.99-linux-x86_64.tar.gz"
+        let dest = "$dl_dir/$filename"
+        let Result.Err(size_err) = tc_download_file("example-org/blood", "v0.0.99", filename, dl_dir.clone(), TC_SHA256SUMS_MAX_BYTES) else {
+            assert false
+            return
+        }
+        assert size_err.contains("exceeds maximum allowed size")
+        assert size_err.contains("1048576")
+        assert tc_lstat_opt(marker_path) is Option.None
+        assert tc_lstat_opt(dest.clone()) is Option.None
+        let args_log = tcm_read(log_path)?
+        let logged = args_log.trim()
+        assert logged.starts_with("1048576 ")
+        assert logged.contains("https://github.com/example-org/blood/releases/download/v0.0.99/$filename")
+        assert logged.ends_with(" $dest")
+    }
+}
+
+test "tc_download_file gh fallback streams stdout bounded by max_bytes and removes partial dest" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-gh-stream")?
+        defer tcm_rm_rf(root)
+        let prev_path = tcm_env_var("PATH")
+        let prev_mode = tcm_env_var("TCM_FAKE_GH_MODE")
+        let prev_args = tcm_env_var("TCM_FAKE_GH_ARGS")
+        let prev_curl_mode = tcm_env_var("TCM_FAKE_CURL_MODE")
+        defer {
+            tcm_restore_env("PATH", prev_path)
+            tcm_restore_env("TCM_FAKE_GH_MODE", prev_mode)
+            tcm_restore_env("TCM_FAKE_GH_ARGS", prev_args)
+            tcm_restore_env("TCM_FAKE_CURL_MODE", prev_curl_mode)
+        }
+        let dl_dir = "$root/dl"
+        let fake_bin = "$root/fake-bin"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all(dl_dir)?
+            std.sys.Fs.make_dir_all(fake_bin)?
+        }
+        let args_path = "$root/gh-args.log"
+        let curl_script = r#"#!/bin/sh
+mode="${TCM_FAKE_CURL_MODE:-fail}"
+if [ "$mode" = "missing" ]; then exit 0; fi
+if [ "$mode" = "oversize" ]; then
+  out=""
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+  done
+  [ -n "$out" ] && printf '0123456789abcdef' > "$out"
+  exit 0
+fi
+exit 22
+"#
+        let gh_script = r#"#!/bin/sh
+printf '%s\n' "$@" >> "$TCM_FAKE_GH_ARGS"
+want_out=0
+out_dash=0
+for a in "$@"; do
+  if [ "$want_out" = "1" ]; then
+    if [ "$a" = "-" ]; then out_dash=1; fi
+    want_out=0
+  fi
+  if [ "$a" = "--output" ]; then want_out=1; fi
+done
+if [ "$out_dash" != "1" ]; then exit 77; fi
+mode="${TCM_FAKE_GH_MODE:-ok}"
+case "$mode" in
+  ok) printf 'hello-ok'; exit 0 ;;
+  boundary) printf '0123456789abcdef'; exit 0 ;;
+  huge)
+    i=0
+    while [ "$i" -lt 64 ]; do
+      printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+      i=$((i+1))
+    done
+    exit 0
+    ;;
+  chunks)
+    i=0
+    while [ "$i" -lt 2048 ]; do
+      printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+      i=$((i+1))
+    done
+    exit 0
+    ;;
+  partial) printf 'part'; exit 1 ;;
+esac
+exit 1
+"#
+        tcm_write("$fake_bin/curl", curl_script)?
+        tcm_write("$fake_bin/gh", gh_script)?
+        let _ = provide { std.sys.SystemProcess } {
+            std.sys.Process.run_status(std.sys.argv_command(["chmod", "+x", "$fake_bin/curl", "$fake_bin/gh"]))?
+        }
+        let cur_path = env_text("PATH")
+        let new_path = if cur_path == "" { "$fake_bin:/usr/bin:/bin" } else { "$fake_bin:$cur_path" }
+        host_setenv("PATH", new_path)
+        host_setenv("TCM_FAKE_GH_ARGS", args_path)
+        host_setenv("TCM_FAKE_CURL_MODE", "fail")
+
+        // Case 1: valid payload below max_bytes succeeds and writes the streamed bytes.
+        host_setenv("TCM_FAKE_GH_MODE", "ok")
+        let name1 = "blood-0.0.99-ok.tar.gz"
+        let dest1 = "$dl_dir/$name1"
+        let Result.Ok(ok_msg) = tc_download_file("example-org/blood", "v0.0.99", name1, dl_dir, 16u64) else {
+            assert false
+            return
+        }
+        assert ok_msg == "gh release download v0.0.99 -R example-org/blood"
+        assert tcm_read(dest1)? == "hello-ok"
+        let logged_gh = tcm_read(args_path)?.replace("\n", " ").trim()
+        assert logged_gh == "release download v0.0.99 -R example-org/blood -p $name1 --output -"
+        assert !logged_gh.contains("--dir") && !logged_gh.contains("--clobber")
+
+        // Case 2: exact max_bytes boundary is accepted.
+        host_setenv("TCM_FAKE_GH_MODE", "boundary")
+        let name2 = "blood-0.0.99-boundary.tar.gz"
+        let dest2 = "$dl_dir/$name2"
+        let ok2: bool = match tc_download_file("example-org/blood", "v0.0.99", name2, dl_dir, 16u64) {
+            Result.Ok(_) => true,
+            Result.Err(_) => false,
+        }
+        assert ok2
+        assert tcm_read(dest2)? == "0123456789abcdef"
+
+        // Case 3: stream larger than max_bytes is rejected and dest is removed.
+        host_setenv("TCM_FAKE_GH_MODE", "huge")
+        let name3 = "blood-0.0.99-huge.tar.gz"
+        let dest3 = "$dl_dir/$name3"
+        let Result.Err(size_err) = tc_download_file("example-org/blood", "v0.0.99", name3, dl_dir, 64u64) else {
+            assert false
+            return
+        }
+        assert size_err.contains("exceeds maximum allowed size")
+        assert size_err.contains("64")
+        assert tc_lstat_opt(dest3) is Option.None
+
+        // Case 4: non-zero exit after partial stdout fails and removes dest.
+        host_setenv("TCM_FAKE_GH_MODE", "partial")
+        let name4 = "blood-0.0.99-partial.tar.gz"
+        let dest4 = "$dl_dir/$name4"
+        let Result.Err(part_err) = tc_download_file("example-org/blood", "v0.0.99", name4, dl_dir, 16u64) else {
+            assert false
+            return
+        }
+        assert !part_err.contains("exceeds maximum allowed size")
+        assert part_err.contains("could not download")
+        assert tc_lstat_opt(dest4) is Option.None
+
+        // Case 5: curl exit 0 with missing dest fails with a curl-only message.
+        host_setenv("TCM_FAKE_CURL_MODE", "missing")
+        let name5 = "blood-0.0.99-curl-missing.tar.gz"
+        let dest5 = "$dl_dir/$name5"
+        let Result.Err(curl_missing_err) = tc_download_file("example-org/blood", "v0.0.99", name5, dl_dir, 16u64) else {
+            assert false
+            return
+        }
+        assert curl_missing_err.contains("via curl")
+        assert !curl_missing_err.contains("gh release download")
+        assert tc_lstat_opt(dest5) is Option.None
+
+        // Case 6: curl exit 0 with oversized dest is rejected and dest is removed.
+        host_setenv("TCM_FAKE_CURL_MODE", "oversize")
+        let name6 = "blood-0.0.99-curl-oversize.tar.gz"
+        let dest6 = "$dl_dir/$name6"
+        let Result.Err(curl_size_err) = tc_download_file("example-org/blood", "v0.0.99", name6, dl_dir, 8u64) else {
+            assert false
+            return
+        }
+        assert curl_size_err.contains("exceeds maximum allowed size")
+        assert curl_size_err.contains("8")
+        assert tc_lstat_opt(dest6) is Option.None
+
+        // Case 7: multi-chunk gh overflow writes at least one 64 KiB chunk before failing.
+        host_setenv("TCM_FAKE_CURL_MODE", "fail")
+        host_setenv("TCM_FAKE_GH_MODE", "chunks")
+        let name7 = "blood-0.0.99-chunks.tar.gz"
+        let dest7 = "$dl_dir/$name7"
+        let Result.Err(chunk_err) = tc_download_file("example-org/blood", "v0.0.99", name7, dl_dir, 70000u64) else {
+            assert false
+            return
+        }
+        assert chunk_err.contains("exceeds maximum allowed size")
+        assert chunk_err.contains("70000")
+        assert tc_lstat_opt(dest7) is Option.None
+    }
+}
+
+test "tc_remove_bundled_entry strips bundled directory and read-only or write-only files so receipt writes succeed" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-bundled-entry")?
+        defer tcm_rm_rf(root)
+
+        let absent = "$root/absent"
+        assert tc_remove_bundled_entry(absent.clone()) is Result.Ok
+        assert tc_lstat_opt(absent) is Option.None
+
+        let bundled_dir = "$root/bundled-dir"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all("$bundled_dir/nested")? }
+        tcm_write("$bundled_dir/nested/entry", "bundled")?
+        tcm_chmod("0400", "$bundled_dir/nested/entry")?
+        tcm_chmod("0500", "$bundled_dir/nested")?
+        tcm_chmod("0500", bundled_dir.clone())?
+        assert tc_remove_bundled_entry(bundled_dir.clone()) is Result.Ok
+        assert tc_lstat_opt(bundled_dir) is Option.None
+
+        // Owner write-only (0200) bundled receipt is made owner-readable and writable by
+        // tc_remove_bundled_entry before removal, so the fresh receipt write succeeds.
+        let receipt_path = "$root/.archive-sha256"
+        tcm_write(receipt_path.clone(), "bundled\n")?
+        tcm_chmod("0200", receipt_path.clone())?
+        assert tc_lstat_opt(receipt_path.clone()) is Option.Some(_)
+        assert tc_remove_bundled_entry(receipt_path.clone()) is Result.Ok
+        assert tc_lstat_opt(receipt_path.clone()) is Option.None
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.write(receipt_path.clone(), std.bytes.of_str("fresh\n"))?
+        }
+        assert tcm_read(receipt_path)? == "fresh\n"
+
+        // Owner read-only (0400) bundled receipt is made owner-writable before removal too,
+        // so the fresh receipt write never fails on the bundled read-only file.
+        let receipt_ro = "$root/.archive-sha256-ro"
+        tcm_write(receipt_ro.clone(), "bundled-ro\n")?
+        tcm_chmod("0400", receipt_ro.clone())?
+        assert tc_lstat_opt(receipt_ro.clone()) is Option.Some(_)
+        assert tc_remove_bundled_entry(receipt_ro.clone()) is Result.Ok
+        assert tc_lstat_opt(receipt_ro.clone()) is Option.None
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.write(receipt_ro.clone(), std.bytes.of_str("fresh-ro\n"))?
+        }
+        assert tcm_read(receipt_ro)? == "fresh-ro\n"
+    }
+}
+
+test "tc_open_existing_real_dir_fd never creates missing roots and rejects symlinks" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-open-existing")?
+        defer tcm_rm_rf(root)
+
+        let missing = "$root/missing/tc-root"
+        let missing_ok = tc_open_existing_real_dir_fd(missing.clone(), "toolchain root")
+        let missing_is_none: bool = match missing_ok {
+            Result.Ok(fd_opt) => {
+                match fd_opt {
+                    Option.Some(fd) => {
+                        std.os.DirFd.close_quiet(move fd)
+                        false
+                    }
+                    Option.None => true
+                }
+            }
+            Result.Err(_) => false
+        }
+        assert missing_is_none
+        assert !tc_is_dir_nofollow("$root/missing")
+        let root_missing_ok = tc_open_existing_root_fd(missing.clone(), "0.0.99")
+        match root_missing_ok {
+            Result.Ok(fd) => {
+                std.os.DirFd.close_quiet(move fd)
+                assert false
+                return
+            }
+            Result.Err(root_missing_err) => assert root_missing_err.contains("not installed")
+        }
+        assert !tc_is_dir_nofollow("$root/missing")
+        let Result.Err(default_err) = toolchain_set_default(missing.clone(), "0.0.99") else {
+            assert false
+            return
+        }
+        assert default_err.contains("not installed")
+        assert tc_lstat_opt(missing) is Option.None
+
+        let existing = "$root/existing"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(existing.clone())? }
+        let existing_ok = tc_open_existing_real_dir_fd(existing, "toolchain root")
+        let existing_opened: bool = match existing_ok {
+            Result.Ok(fd_opt) => {
+                match fd_opt {
+                    Option.Some(existing_fd) => {
+                        std.os.DirFd.close_quiet(move existing_fd)
+                        true
+                    }
+                    Option.None => false
+                }
+            }
+            Result.Err(_) => false
+        }
+        assert existing_opened
+
+        let real_dir = "$root/real-dir"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(real_dir.clone())? }
+        let sym = "$root/sym-root"
+        provide { std.sys.SystemFs } { std.sys.Fs.symlink(real_dir.clone(), sym.clone())? }
+        let sym_open = tc_open_existing_real_dir_fd(sym.clone(), "toolchain root")
+        let sym_refused: str = match sym_open {
+            Result.Ok(fd_opt) => {
+                match fd_opt {
+                    Option.Some(fd) => std.os.DirFd.close_quiet(move fd),
+                    Option.None => {}
+                }
+                ""
+            }
+            Result.Err(sym_err) => sym_err
+        }
+        assert sym_refused.contains("symlink")
+        let sym_root_open = tc_open_existing_root_fd(sym.clone(), "0.0.99")
+        let sym_root_refused: str = match sym_root_open {
+            Result.Ok(fd) => {
+                std.os.DirFd.close_quiet(move fd)
+                ""
+            }
+            Result.Err(sym_root_err) => sym_root_err
+        }
+        assert sym_root_refused.contains("symlink")
+        let child_open = tc_open_existing_real_dir_fd("$sym/child", "toolchain root")
+        let child_refused: str = match child_open {
+            Result.Ok(fd_opt) => {
+                match fd_opt {
+                    Option.Some(fd) => std.os.DirFd.close_quiet(move fd),
+                    Option.None => {}
+                }
+                ""
+            }
+            Result.Err(child_err) => child_err
+        }
+        assert child_refused.contains("symlink")
+        assert tc_lstat_opt("$real_dir/child") is Option.None
+
+        // A symlink whose path literally contains "does not exist" must still report the
+        // symlink refusal, never the absent-root "not installed" guidance.
+        let tricky_sym = "$root/does not exist"
+        provide { std.sys.SystemFs } { std.sys.Fs.symlink(real_dir.clone(), tricky_sym.clone())? }
+        let tricky_open = tc_open_existing_root_fd(tricky_sym.clone(), "0.0.99")
+        let tricky_refused: str = match tricky_open {
+            Result.Ok(fd) => {
+                std.os.DirFd.close_quiet(move fd)
+                ""
+            }
+            Result.Err(tricky_err) => tricky_err
+        }
+        assert tricky_refused.contains("symlink")
+        assert !tricky_refused.contains("not installed")
+    }
+}
+
+test "tc_check_root_not_symlink normalizes and rejects root, dot-dot, and symlink variants" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-root-norm")?
+        defer tcm_rm_rf(root)
+        let real_root = "$root/real-root"
+        tcm_make_complete_dir("$real_root/toolchains/v0.0.99", false)?
+        let sym_root = "$root/sym-root"
+        provide { std.sys.SystemFs } { std.sys.Fs.symlink(real_root, sym_root)? }
+
+        assert tc_check_root_not_symlink("/") is Result.Err { .. }
+        assert tc_check_root_not_symlink("///") is Result.Err { .. }
+        let Result.Err(dot_err) = tc_check_root_not_symlink("$sym_root/.") else {
+            assert false
+            return
+        }
+        assert dot_err.contains("not a symlink")
+        let Result.Err(dot_slash_err) = tc_check_root_not_symlink("$sym_root/./") else {
+            assert false
+            return
+        }
+        assert dot_slash_err.contains("not a symlink")
+        let Result.Err(dotdot_err) = tc_check_root_not_symlink("$real_root/../x") else {
+            assert false
+            return
+        }
+        assert dotdot_err.contains("..")
+
+        assert tc_check_root_not_symlink(real_root) is Result.Ok
+        assert tc_check_root_not_symlink("$real_root/") is Result.Ok
+        assert tc_check_root_not_symlink("$real_root/./") is Result.Ok
+
+        // toolchain_set_default rejects "$sym_root/." even when bin/ exists in the target.
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all("$real_root/bin")? }
+        let Result.Err(set_err) = toolchain_set_default("$sym_root/.", "0.0.99") else {
+            assert false
+            return
+        }
+        assert set_err.contains("not a symlink")
+        assert !tc_is_symlink("$real_root/default")
+        provide { std.sys.SystemFs } {
+            assert (try std.sys.Fs.lstat("$real_root/bin/blood")).ok() is Option.None
+        }
+    }
+}
+
+test "toolchain_set_default rejects symlinked bin and lock and leaves no staging dirs" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-default-dirfd-guards")?
+        defer tcm_rm_rf(root)
+
+        // Symlinked tc_root/bin is rejected and its target stays untouched.
+        let bin_root = "$root/bin-symlinked"
+        tcm_make_complete_dir("$bin_root/toolchains/v0.0.99", false)?
+        let victim_bin = "$root/victim-bin"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all(victim_bin)?
+            std.sys.Fs.symlink(victim_bin, "$bin_root/bin")?
+        }
+        tcm_write("$victim_bin/keep", "stay")?
+        let Result.Err(bin_err) = toolchain_set_default(bin_root, "0.0.99") else {
+            assert false
+            return
+        }
+        assert bin_err.contains("symlinked bin directory")
+        assert tcm_read("$victim_bin/keep")? == "stay"
+        provide { std.sys.SystemFs } {
+            assert (try std.sys.Fs.lstat("$victim_bin/blood")).ok() is Option.None
+            assert (try std.sys.Fs.lstat("$bin_root/default")).ok() is Option.None
+            assert (try std.sys.Fs.lstat("$bin_root/.default.lock")).ok() is Option.None
+        }
+
+        // Symlinked tc_root/.default.lock is rejected without touching its target.
+        let lock_root = "$root/lock-symlinked"
+        tcm_make_complete_dir("$lock_root/toolchains/v0.0.99", false)?
+        let victim_lock = "$root/victim.lock"
+        tcm_write(victim_lock, "keep-lock")?
+        provide { std.sys.SystemFs } { std.sys.Fs.symlink(victim_lock, "$lock_root/.default.lock")? }
+        let Result.Err(lock_err) = toolchain_set_default(lock_root, "0.0.99") else {
+            assert false
+            return
+        }
+        assert lock_err.contains("failed to open lock")
+        assert tcm_read(victim_lock)? == "keep-lock"
+        provide { std.sys.SystemFs } {
+            assert (try std.sys.Fs.lstat("$lock_root/default")).ok() is Option.None
+            assert (try std.sys.Fs.lstat("$lock_root/bin")).ok() is Option.None
+        }
+
+        // Successful switch with blood-dev leaves no .tc-link* staging entries in root or bin.
+        let ok_root = "$root/ok-home"
+        tcm_make_complete_dir("$ok_root/toolchains/v0.0.99", true)?
+        assert toolchain_set_default(ok_root, "0.0.99") is Result.Ok
+        assert !tcm_has_tmp_link(ok_root)?
+        assert !tcm_has_tmp_link("$ok_root/bin")?
+    }
+}
+
+test "pinned root DirFd keeps lock and default operations inside the original moved directory" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir(host_temp_dir(), "tc-pinned-root")?
+        defer tcm_rm_rf(dir)
+        let orig = "$dir/orig"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(orig)? }
+        let Result.Ok(root_fd) = tc_ensure_real_dir_fd(orig, "toolchain root") else {
+            assert false
+            return
+        }
+        defer std.os.DirFd.close_quiet(move root_fd)
+        let moved = "$dir/moved"
+        provide { std.sys.SystemFs } { std.sys.Fs.rename(orig, moved)? }
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all("$dir/orig")? }
+
+        provide { std.sys.SystemFs } {
+            let r = tc_acquire_lock_at(root_fd.borrow_dir(), ".default.lock", "$orig/.default.lock")
+            let .Ok(lock) = move r else { assert false; return }
+            blood.host.Lock.release(move lock)
+        }
+        assert tc_swap_symlink_at(root_fd.borrow_dir(), "default", "toolchains/v0.0.99", "$dir/orig/default") is Result.Ok
+        provide { std.sys.SystemFs } {
+            assert std.sys.Fs.lstat("$dir/moved/.default.lock")?.kind is std.sys.FileKind.File
+            assert std.sys.Fs.read_link("$dir/moved/default")? == "toolchains/v0.0.99"
+            assert (try std.sys.Fs.lstat("$dir/orig/.default.lock")).ok() is Option.None
+            assert (try std.sys.Fs.lstat("$dir/orig/default")).ok() is Option.None
+        }
+        assert !tcm_has_tmp_link(moved)?
+        assert !tcm_has_tmp_link(orig)?
+    }
+}
+
+test "tc_ensure_real_dir_fd pins existing directories and creates missing nested ones" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-ensure-fd")?
+        defer tcm_rm_rf(root)
+        let nested = "$root/a/b/c"
+        let Result.Ok(made) = tc_ensure_real_dir_fd(nested, "nested directory") else {
+            assert false
+            return
+        }
+        std.os.DirFd.close_quiet(move made)
+        assert tc_is_dir_nofollow("$root/a")
+        assert tc_is_dir_nofollow("$root/a/b")
+        assert tc_is_dir_nofollow(nested)
+
+        let Result.Ok(existing) = tc_ensure_real_dir_fd(nested, "nested directory") else {
+            assert false
+            return
+        }
+        std.os.DirFd.close_quiet(move existing)
+
+        let sym = "$root/sym"
+        provide { std.sys.SystemFs } { std.sys.Fs.symlink(nested, sym)? }
+        match tc_ensure_real_dir_fd(sym, "nested directory") {
+            Result.Ok(fd) => {
+                std.os.DirFd.close_quiet(move fd)
+                assert false
+                return
+            }
+            Result.Err(msg) => assert msg.contains("symlink")
+        }
+    }
+}
+
+test "toolchain_install_from_local omits a bundled .source-repo when provenance is empty" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-bundled-source-repo")?
+        defer tcm_rm_rf(root)
+        let src_dir = "$root/src"
+        tcm_make_complete_dir(src_dir, false)?
+        tcm_write("$src_dir/.source-repo", "bundled/repo\n")?
+        let archive_name = "blood-0.0.99-linux-x86_64.tar.gz"
+        let archive_path = "$root/$archive_name"
+        let tar_res = provide { std.sys.SystemProcess } {
+            std.sys.Process.run_status(std.sys.argv_command(["tar", "-czf", archive_path.clone(), "-C", src_dir.clone(), "blood", "std-store", ".source-repo"]))?
+        }
+        assert exit_code(tar_res.status) == 0u32
+        let sha = tcm_sha256_file_hex(archive_path)?
+        let sums = "$sha  $archive_name\n"
+
+        let tc_root = "$root/home"
+        let Result.Ok(installed) = toolchain_install_from_local(tc_root, "0.0.99", "linux-x86_64", archive_path, sums, "") else {
+            assert false
+            return
+        }
+        assert installed == toolchain_bin_path(tc_root, "0.0.99")
+        let ver_dir = "$tc_root/toolchains/v0.0.99"
+        provide { std.sys.SystemFs } {
+            assert (try std.sys.Fs.lstat("$ver_dir/.source-repo")).ok() is Option.None
+            assert std.sys.Fs.lstat("$ver_dir/.archive-sha256")?.kind is std.sys.FileKind.File
+        }
+
+        // Validated provenance overwrites a bundled .source-repo instead of failing on it.
+        let repo_root = "$root/repo-home"
+        let Result.Ok(repo_installed) = toolchain_install_from_local(repo_root, "0.0.99", "linux-x86_64", archive_path, sums, "example-org/mirror") else {
+            assert false
+            return
+        }
+        assert repo_installed == toolchain_bin_path(repo_root, "0.0.99")
+        assert tcm_read("$repo_root/toolchains/v0.0.99/.source-repo")? == "example-org/mirror\n"
+    }
+}
+
+test "tc_normalize_root_path_for handles Windows roots, verbatim paths, and POSIX roots" {
+    let win_rejected = [
+        "C:\\", "C:/", "C:\\.", "C:\\\\", "C:", "C:.", "\\", "/", "//", "\\\\",
+        "\\\\?", "\\\\?\\", "\\\\?\\C:\\", "\\\\?\\C:",
+        "\\\\?\\C:\\.", "//?/C:/", "\\\\.\\C:\\", "\\\\srv\\share\\",
+        "\\\\?\\UNC\\srv\\share\\", "",
+    ]
+    for raw in win_rejected {
+        assert tc_normalize_root_path_for(PathStyle.Windows, raw) is Result.Err { .. }
+    }
+    assert tc_normalize_root_path_for(PathStyle.Windows, "C:\\tc\\..") is Result.Err { .. }
+    assert tc_normalize_root_path_for(PathStyle.Windows, "\\\\?\\C:\\a\\..\\b") is Result.Err { .. }
+
+    assert tc_normalize_root_path_for(PathStyle.Windows, "C:\\tc\\") == Result.Ok("C:\\tc")
+    assert tc_normalize_root_path_for(PathStyle.Windows, "C:/tc/.") == Result.Ok("C:/tc")
+    assert tc_normalize_root_path_for(PathStyle.Windows, "C:\\tc\\\\.") == Result.Ok("C:\\tc")
+    assert tc_normalize_root_path_for(PathStyle.Windows, "C:tc\\") == Result.Ok("C:tc")
+    assert tc_normalize_root_path_for(PathStyle.Windows, "//?/C:/tc/") == Result.Ok("//?/C:/tc")
+    assert tc_normalize_root_path_for(PathStyle.Windows, "\\\\srv\\share\\tc\\") == Result.Ok("\\\\srv\\share\\tc")
+
+    // Strict verbatim paths keep literal forward slashes while trimming backslashes.
+    assert tc_normalize_root_path_for(PathStyle.Windows, "\\\\?\\C:\\a/") == Result.Ok("\\\\?\\C:\\a/")
+    assert tc_normalize_root_path_for(PathStyle.Windows, "\\\\?\\C:\\a/.") == Result.Ok("\\\\?\\C:\\a/.")
+    assert tc_normalize_root_path_for(PathStyle.Windows, "\\\\?\\C:\\a\\") == Result.Ok("\\\\?\\C:\\a")
+    assert tc_normalize_root_path_for(PathStyle.Windows, "\\\\?\\C:\\a\\.") == Result.Ok("\\\\?\\C:\\a")
+
+    assert tc_normalize_root_path_for(PathStyle.Posix, "./rel-home") == Result.Ok("./rel-home")
+    assert tc_normalize_root_path_for(PathStyle.Posix, "./rel-home/.") == Result.Ok("./rel-home")
+    assert tc_normalize_root_path_for(PathStyle.Posix, ".") == Result.Ok(".")
+    assert tc_normalize_root_path_for(PathStyle.Posix, "./") == Result.Ok(".")
+    assert tc_normalize_root_path_for(PathStyle.Posix, "./.") == Result.Ok(".")
+    assert tc_normalize_root_path_for(PathStyle.Posix, "foo\\") == Result.Ok("foo\\")
+    assert tc_normalize_root_path_for(PathStyle.Posix, "foo\\/") == Result.Ok("foo\\")
+    assert tc_normalize_root_path_for(PathStyle.Posix, "/a/.") == Result.Ok("/a")
+
+    let posix_rejected = ["/", "//", "/.", "", "/a/.."]
+    for raw in posix_rejected {
+        assert tc_normalize_root_path_for(PathStyle.Posix, raw) is Result.Err { .. }
+    }
+}
+
+test "POSIX sibling roots keep literal trailing backslashes distinct across toolchain operations" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-posix-literal-backslash")?
+        defer tcm_rm_rf(root)
+        let (archive_path, sums) = tcm_make_archive(root, "0.0.99")?
+        let sha = tcm_sha256_file_hex(archive_path)?
+        let root_bs = "$root/foo\\"
+        let root_plain = "$root/foo"
+        assert tc_lstat_opt(root_plain) is Option.None
+
+        let Result.Ok(installed) = toolchain_install_from_local(root_bs, "0.0.99", "linux-x86_64", archive_path, sums, "") else {
+            assert false
+            return
+        }
+        assert installed == toolchain_bin_path(root_bs, "0.0.99")
+        assert installed == "$root_bs/toolchains/v0.0.99/blood"
+        assert installed != toolchain_bin_path(root_plain, "0.0.99")
+        assert tc_install_complete(root_bs, "0.0.99")
+        assert !tc_install_complete(root_plain, "0.0.99")
+        assert tc_install_check_sha256(root_bs, "0.0.99", sha) is TcShaReceipt.Match
+        assert tc_install_check_sha256(root_plain, "0.0.99", sha) is TcShaReceipt.Mismatch
+
+        let marker = "$root_bs/toolchains/v0.0.99/.keep"
+        tcm_write(marker, "keep")?
+        let Result.Ok(reinstalled) = toolchain_install_from_local(root_bs, "0.0.99", "linux-x86_64", archive_path, sums, "") else {
+            assert false
+            return
+        }
+        assert reinstalled == installed
+        assert tcm_read(marker)? == "keep"
+        assert tc_lstat_opt(root_plain) is Option.None
+
+        let Result.Ok(entries) = toolchain_list(root_bs, "") else {
+            assert false
+            return
+        }
+        assert entries.len() == 1u64
+        assert entries[0u64].version == "0.0.99"
+        let Result.Ok(plain_entries) = toolchain_list(root_plain, "") else {
+            assert false
+            return
+        }
+        assert plain_entries.len() == 0u64
+
+        assert toolchain_set_default(root_bs, "0.0.99") is Result.Ok
+        provide { std.sys.SystemFs } {
+            assert std.sys.Fs.read_link("$root_bs/default")? == "toolchains/v0.0.99"
+        }
+        assert tc_lstat_opt(root_plain) is Option.None
+
+        // A symlinked root with a normalized "/." suffix is never treated as a real directory.
+        let sym_root = "$root/sym-root"
+        provide { std.sys.SystemFs } { std.sys.Fs.symlink(root_bs, sym_root)? }
+        assert !tc_install_complete("$sym_root/.", "0.0.99")
+        assert tc_install_check_sha256("$sym_root/.", "0.0.99", sha) is TcShaReceipt.Mismatch
+        let Result.Ok(sym_entries) = toolchain_list("$sym_root/.", "") else {
+            assert false
+            return
+        }
+        assert sym_entries.len() == 0u64
+        assert toolchain_list("/", "") is Result.Err { .. }
+
+        // Missing std-store/sysroot.k2 is rejected rather than treated as an installed toolchain.
+        let broken_root = "$root/broken-home"
+        tcm_make_complete_dir("$broken_root/toolchains/v0.0.99", false)?
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.remove("$broken_root/toolchains/v0.0.99/std-store/sysroot.k2")?
+        }
+        let Result.Err(missing_sysroot_err) = toolchain_set_default(broken_root, "0.0.99") else {
+            assert false
+            return
+        }
+        assert missing_sysroot_err.contains("not installed")
+    }
+}
+
+test "toolchain_host_platform_for maps supported hosts including linux-arm64 and rejects others" {
+    assert toolchain_host_platform_for(std.os.Os.MacOs, Option.Some(std.os.CpuArch.Aarch64)) == Result.Ok("macos-arm64")
+    assert toolchain_host_platform_for(std.os.Os.Linux, Option.Some(std.os.CpuArch.X86_64)) == Result.Ok("linux-x86_64")
+    assert toolchain_host_platform_for(std.os.Os.Linux, Option.Some(std.os.CpuArch.Aarch64)) == Result.Ok("linux-arm64")
+    assert toolchain_archive_name("0.1.0", "linux-arm64") == "blood-0.1.0-linux-arm64.tar.gz"
+
+    let Result.Err(win_x64) = toolchain_host_platform_for(std.os.Os.Windows, Option.Some(std.os.CpuArch.X86_64)) else {
+        assert false
+        return
+    }
+    assert win_x64.contains("install.ps1")
+
+    let Result.Err(win_arm64) = toolchain_host_platform_for(std.os.Os.Windows, Option.Some(std.os.CpuArch.Aarch64)) else {
+        assert false
+        return
+    }
+    assert win_arm64.contains("install.ps1")
+
+    let Result.Err(mac_intel) = toolchain_host_platform_for(std.os.Os.MacOs, Option.Some(std.os.CpuArch.X86_64)) else {
+        assert false
+        return
+    }
+    assert mac_intel.contains("no prebuilt")
+
+    let Result.Err(win_none) = toolchain_host_platform_for(std.os.Os.Windows, Option.None) else {
+        assert false
+        return
+    }
+    assert win_none.contains("install.ps1")
+
+    let Result.Err(linux_none) = toolchain_host_platform_for(std.os.Os.Linux, Option.None) else {
+        assert false
+        return
+    }
+    assert linux_none.contains("no prebuilt")
+
+    let Result.Err(mac_none) = toolchain_host_platform_for(std.os.Os.MacOs, Option.None) else {
+        assert false
+        return
+    }
+    assert mac_none.contains("no prebuilt")
+}
+
+test "toolchain_install_from_local unpacks .tar.gz once via gzip, falls back to tar -z, and fails closed on corrupt gzip" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-gzip-once")?
+        defer tcm_rm_rf(root)
+        let prev_path = tcm_env_var("PATH")
+        let prev_log = tcm_env_var("TCM_GZIP_LOG")
+        let prev_skip = tcm_env_var("TCM_SKIP_PREUNPACK")
+        let prev_real_gzip = tcm_env_var("TCM_REAL_GZIP")
+        let prev_gzip = tcm_env_var("GZIP")
+        let prev_tar_log = tcm_env_var("TCM_TAR_LOG")
+        let prev_real_tar = tcm_env_var("TCM_REAL_TAR")
+        defer {
+            tcm_restore_env("PATH", prev_path)
+            tcm_restore_env("TCM_GZIP_LOG", prev_log)
+            tcm_restore_env("TCM_SKIP_PREUNPACK", prev_skip)
+            tcm_restore_env("TCM_REAL_GZIP", prev_real_gzip)
+            tcm_restore_env("GZIP", prev_gzip)
+            tcm_restore_env("TCM_TAR_LOG", prev_tar_log)
+            tcm_restore_env("TCM_REAL_TAR", prev_real_tar)
+        }
+        // Cases 1 and 2 need a host gzip for the fake gzip to forward to. Minimal hosts
+        // without gzip still run Case 3 below.
+        if host_tool_find_in_path_with("gzip", env_text("PATH"), "", [], host_path_style()) is Option.Some(real_gzip) {
+            let fake_bin = "$root/fake-bin"
+            provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(fake_bin)? }
+            let gzip_script = r#"#!/bin/sh
+if [ "$#" -eq 5 ] && [ "$1" = "-d" ] && [ "$2" = "-n" ] && [ "$3" = "-k" ] && [ "$4" = "--" ] && [ -n "${TCM_SKIP_PREUNPACK-}" ]; then
+  if [ -n "${TCM_GZIP_LOG-}" ]; then printf 'skip\n' >> "$TCM_GZIP_LOG"; fi
+  exit 1
+fi
+if [ -n "${TCM_GZIP_LOG-}" ]; then printf 'gzip\n' >> "$TCM_GZIP_LOG"; fi
+exec "$TCM_REAL_GZIP" "$@"
+"#
+            tcm_write("$fake_bin/gzip", gzip_script)?
+            tcm_chmod("0755", "$fake_bin/gzip")?
+            let real_tar_opt = host_tool_find_in_path_with("tar", env_text("PATH"), "", [], host_path_style())
+            if real_tar_opt is Option.Some(real_tar) {
+                let tar_script = r#"#!/bin/sh
+if [ -n "${TCM_TAR_LOG-}" ]; then
+  printf '%s\n' "${1-}" >> "$TCM_TAR_LOG"
+fi
+exec "$TCM_REAL_TAR" "$@"
+"#
+                tcm_write("$fake_bin/tar", tar_script)?
+                tcm_chmod("0755", "$fake_bin/tar")?
+                host_setenv("TCM_REAL_TAR", real_tar)
+            }
+            let src_dir = "$root/payload"
+            tcm_make_complete_dir(src_dir, true)?
+            let archive_name = "blood-0.0.99-linux-x86_64.tar.gz"
+            let archive_path = "$root/$archive_name"
+            let tar_res = provide { std.sys.SystemProcess } {
+                std.sys.Process.run_status(std.sys.argv_command(["tar", "-czf", archive_path.clone(), "-C", src_dir.clone(), "blood", "blood-dev", "std-store"]))?
+            }
+            assert exit_code(tar_res.status) == 0u32
+            let sha = tcm_sha256_file_hex(archive_path)?
+            let sums = "$sha  $archive_name\n"
+
+            let cur_path = env_text("PATH")
+            let new_path = if cur_path == "" { "$fake_bin:/usr/bin:/bin" } else { "$fake_bin:$cur_path" }
+            host_setenv("PATH", new_path)
+            host_setenv("TCM_REAL_GZIP", real_gzip)
+
+            // Case 1: gzip -d -n -k -- unpacks once in the verify dir; all tar calls read the plain .tar.
+            let tc_root1 = "$root/home1"
+            host_unsetenv("GZIP")
+            host_unsetenv("TCM_SKIP_PREUNPACK")
+            host_setenv("TCM_GZIP_LOG", "$root/gzip1.log")
+            host_setenv("TCM_TAR_LOG", "$root/tar1.log")
+            let Result.Ok(installed1) = toolchain_install_from_local(tc_root1, "0.0.99", "linux-x86_64", archive_path, sums, "") else {
+                assert false
+                return
+            }
+            assert tc_bin_executable(installed1)
+            assert tcm_read("$root/gzip1.log")?.trim() == "gzip"
+            assert tcm_read("$root/tar1.log")?.trim() == "-tf\n-tvf\n-xf"
+            assert !tcm_has_verify_dir(tc_root1)?
+
+            // Case 2: gzip -d -n -k -- fails, so inspection and extraction fall back to tar -z.
+            let tc_root2 = "$root/home2"
+            host_setenv("TCM_SKIP_PREUNPACK", "1")
+            host_setenv("TCM_GZIP_LOG", "$root/gzip2.log")
+            host_setenv("TCM_TAR_LOG", "$root/tar2.log")
+            let Result.Ok(installed2) = toolchain_install_from_local(tc_root2, "0.0.99", "linux-x86_64", archive_path, sums, "") else {
+                assert false
+                return
+            }
+            assert tc_bin_executable(installed2)
+            assert tcm_read("$root/gzip2.log")?.starts_with("skip")
+            assert tcm_read("$root/tar2.log")?.trim() == "-tzf\n-tvzf\n-xzf"
+            assert !tcm_has_verify_dir(tc_root2)?
+            host_unsetenv("TCM_SKIP_PREUNPACK")
+        }
+
+        // Case 3: corrupt gzip payload with matching SHA-256 fails closed during inspection.
+        let bad_name = "blood-0.0.95-linux-x86_64.tar.gz"
+        let bad_archive = "$root/$bad_name"
+        tcm_write(bad_archive, "not-a-gzip-stream")?
+        let bad_sha = tcm_sha256_file_hex(bad_archive)?
+        let bad_sums = "$bad_sha  $bad_name\n"
+        let tc_root3 = "$root/home3"
+        host_unsetenv("TCM_SKIP_PREUNPACK")
+        host_unsetenv("TCM_TAR_LOG")
+        host_setenv("TCM_GZIP_LOG", "$root/gzip3.log")
+        let Result.Err(bad_err) = toolchain_install_from_local(tc_root3, "0.0.95", "linux-x86_64", bad_archive, bad_sums, "") else {
+            assert false
+            return
+        }
+        assert bad_err.contains("failed to inspect")
+        assert tc_lstat_opt("$tc_root3/toolchains/v0.0.95") is Option.None
+        assert !tcm_has_verify_dir(tc_root3)?
+    }
+}
+
+test "toolchain_install_from_local ignores stored gzip FNAME under GZIP=-N and handles exit-2 gzip fallback" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-gzip-fname")?
+        defer tcm_rm_rf(root)
+        let prev_path = tcm_env_var("PATH")
+        let prev_gzip = tcm_env_var("GZIP")
+        let prev_real_gzip = tcm_env_var("TCM_REAL_GZIP")
+        let prev_exit2 = tcm_env_var("TCM_GZIP_EXIT2")
+        defer {
+            tcm_restore_env("PATH", prev_path)
+            tcm_restore_env("GZIP", prev_gzip)
+            tcm_restore_env("TCM_REAL_GZIP", prev_real_gzip)
+            tcm_restore_env("TCM_GZIP_EXIT2", prev_exit2)
+        }
+        let Option.Some(real_gzip) = host_tool_find_in_path_with("gzip", env_text("PATH"), "", [], host_path_style()) else { return }
+        host_setenv("GZIP", "-N")
+        let src_dir = "$root/payload"
+        tcm_make_complete_dir(src_dir, true)?
+        let raw_tar = "$root/custom-name.tar"
+        let tar_res = provide { std.sys.SystemProcess } {
+            std.sys.Process.run_status(std.sys.argv_command(["tar", "-cf", raw_tar.clone(), "-C", src_dir.clone(), "blood", "blood-dev", "std-store"]))?
+        }
+        assert exit_code(tar_res.status) == 0u32
+        let gzip_res = provide { std.sys.SystemProcess } {
+            std.sys.Process.run_status(std.sys.argv_command(["gzip", "-N", "--", raw_tar.clone()]))?
+        }
+        assert exit_code(gzip_res.status) == 0u32
+        let archive_name = "blood-0.0.94-linux-x86_64.tar.gz"
+        let archive_path = "$root/$archive_name"
+        provide { std.sys.SystemFs } { std.sys.Fs.rename("$raw_tar.gz", archive_path.clone())? }
+        let sha = tcm_sha256_file_hex(archive_path)?
+        let sums = "$sha  $archive_name\n"
+
+        // Case 1: stored FNAME must be ignored even under ambient GZIP=-N.
+        host_unsetenv("TCM_GZIP_EXIT2")
+        let tc_root1 = "$root/home-fname"
+        let Result.Ok(installed1) = toolchain_install_from_local(tc_root1, "0.0.94", "linux-x86_64", archive_path, sums, "") else {
+            assert false
+            return
+        }
+        assert tc_bin_executable(installed1)
+        assert !tcm_has_verify_dir(tc_root1)?
+
+        // Case 2: gzip exits 2 after writing the plain .tar; fallback still installs cleanly.
+        let fake_bin = "$root/fake-bin"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(fake_bin)? }
+        let gzip_script = r#"#!/bin/sh
+if [ "$#" -eq 5 ] && [ "$1" = "-d" ] && [ "$2" = "-n" ] && [ "$3" = "-k" ] && [ "$4" = "--" ] && [ -n "${TCM_GZIP_EXIT2-}" ]; then
+  "$TCM_REAL_GZIP" "$@"
+  exit 2
+fi
+exec "$TCM_REAL_GZIP" "$@"
+"#
+        tcm_write("$fake_bin/gzip", gzip_script)?
+        tcm_chmod("0755", "$fake_bin/gzip")?
+        let cur_path = env_text("PATH")
+        let new_path = if cur_path == "" { "$fake_bin:/usr/bin:/bin" } else { "$fake_bin:$cur_path" }
+        host_setenv("PATH", new_path)
+        host_setenv("TCM_REAL_GZIP", real_gzip)
+        host_unsetenv("GZIP")
+        host_setenv("TCM_GZIP_EXIT2", "1")
+        let tc_root2 = "$root/home-e2"
+        let Result.Ok(installed2) = toolchain_install_from_local(tc_root2, "0.0.94", "linux-x86_64", archive_path, sums, "") else {
+            assert false
+            return
+        }
+        assert tc_bin_executable(installed2)
+        assert !tcm_has_verify_dir(tc_root2)?
+    }
+}
+
+/// Create `store_dir` and write a `sysroot.k2` marker inside it.
+priv fn toolchain_write_sysroot(
+    store_dir: str,
+    body: str,
+) needs { std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(store_dir)? }
+    tcm_write("$store_dir/sysroot.k2", body)?
+}
+
+/// Write a Windows-style slot binary at `<tc_root>/toolchains/v<ver>/bin/blood.exe`.
+priv fn toolchain_write_win_bin(
+    tc_root: str,
+    ver: str,
+    body: str,
+) needs { std.os.Libc } fails { std.sys.IoError } {
+    let bin_dir = "$tc_root/toolchains/v$ver/bin"
+    provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(bin_dir)? }
+    tcm_write("$bin_dir/blood.exe", body)?
+}
+
+/// Populate a complete Windows slot using `share/blood/std-store.current` and `sysroot.k2`.
+priv fn toolchain_write_win_slot(
+    tc_root: str,
+    ver: str,
+) needs { std.os.Libc } fails { std.sys.IoError } {
+    toolchain_write_win_bin(tc_root, ver, "MZ")?
+    let leaf = "std-store-$ver-abcdef012345"
+    let share = "$tc_root/toolchains/v$ver/share/blood"
+    toolchain_write_sysroot("$share/$leaf", "k2\n")?
+    tcm_write("$share/std-store.current", "$leaf\r\n")?
+}
+
+test "read_std_store_current_with retries transient Windows sharing errors only" {
+    assert std_store_is_transient_sharing(2, std.os.EACCES)
+    assert std_store_is_transient_sharing(2, std.os.EBUSY)
+    assert std_store_is_transient_sharing(2, std.os.EPERM)
+    assert !std_store_is_transient_sharing(2, std.os.ENOENT)
+    assert !std_store_is_transient_sharing(0, std.os.EACCES)
+    assert !std_store_is_transient_sharing(1, std.os.EACCES)
+
+    let want_text = "std-store-${blood.BLOOD_VERSION}\n"
+    let rec_calls: u64 = 0
+    let rec_sleeps: Vec<u64> = []
+    let rec = read_std_store_current_with(
+        2,
+        { attempt =>
+            rec_calls += 1
+            if attempt == 0 { .Failed { path: "ptr", code: std.os.EACCES } }
+            else if attempt == 1 { .Failed { path: "ptr", code: std.os.EBUSY } }
+            else if attempt == 2 { .Failed { path: "ptr", code: std.os.EPERM } }
+            else { .Text { value: want_text.clone() } }
+        },
+        { ms => rec_sleeps.push(ms) },
+    )
+    assert rec == .Text { value: want_text }
+    assert rec_calls == 4
+    assert rec_sleeps == [5, 15, 30]
+
+    let exh_calls: u64 = 0
+    let exh_sleeps: Vec<u64> = []
+    let exh = read_std_store_current_with(
+        2,
+        { _attempt =>
+            exh_calls += 1
+            .Failed { path: "ptr", code: std.os.EACCES }
+        },
+        { ms => exh_sleeps.push(ms) },
+    )
+    assert exh == .Failed { path: "ptr", code: std.os.EACCES }
+    assert exh_calls == 6
+    assert exh_sleeps == [5, 15, 30, 60, 120]
+
+    let immediate: [(u8, i32); 3] = [(2, std.os.ENOENT), (0, std.os.EACCES), (1, std.os.EACCES)]
+    for (target_os, code) in immediate {
+        let calls: u64 = 0
+        let sleeps: Vec<u64> = []
+        let got = read_std_store_current_with(
+            target_os,
+            { _attempt =>
+                calls += 1
+                .Failed { path: "ptr", code }
+            },
+            { ms => sleeps.push(ms) },
+        )
+        assert got == .Failed { path: "ptr", code }
+        assert calls == 1
+        assert sleeps.is_empty()
+    }
+}
+
+test "tc_install_complete_for requires a valid Windows std-store beside bin/blood.exe" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-win-complete")?
+        defer tcm_rm_rf(root)
+        let style = host_path_style()
+        let leaf = "std-store-0.0.50-abcdef012345"
+
+        // Binary-only and empty-binary slots are rejected.
+        let bin_only = "$root/bin-only"
+        toolchain_write_win_bin(bin_only, "0.0.50", "MZ")?
+        assert !tc_install_complete_for(.Windows, style, bin_only, "0.0.50")
+
+        let empty_bin = "$root/empty-bin"
+        toolchain_write_win_slot(empty_bin, "0.0.50")?
+        tcm_write("$empty_bin/toolchains/v0.0.50/bin/blood.exe", "")?
+        assert !tc_install_complete_for(.Windows, style, empty_bin, "0.0.50")
+
+        // Empty or missing sysroot.k2 behind std-store.current is rejected.
+        let ptr_slot = "$root/ptr-slot"
+        toolchain_write_win_bin(ptr_slot, "0.0.50", "MZ")?
+        let share = "$ptr_slot/toolchains/v0.0.50/share/blood"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(share)? }
+        tcm_write("$share/std-store.current", "$leaf\r\n")?
+        assert !tc_install_complete_for(.Windows, style, ptr_slot, "0.0.50")
+        toolchain_write_sysroot("$share/$leaf", "")?
+        assert !tc_install_complete_for(.Windows, style, ptr_slot, "0.0.50")
+        tcm_write("$share/$leaf/sysroot.k2", "k2\n")?
+        assert tc_install_complete_for(.Windows, style, ptr_slot, "0.0.50")
+
+        // Invalid pointer leaves are rejected even when a real decoy sysroot.k2 sits at the target.
+        let bad_root = "$root/bad-leaf"
+        toolchain_write_win_bin(bad_root, "0.0.50", "MZ")?
+        let bad_share = "$bad_root/toolchains/v0.0.50/share/blood"
+        toolchain_write_sysroot("$bad_root/toolchains/v0.0.50/share/evil", "k2\n")?
+        toolchain_write_sysroot("$bad_share/std-store-a..b", "k2\n")?
+        for bad in ["../evil", "std-store-a..b"] {
+            tcm_write("$bad_share/std-store.current", "$bad\n")?
+            assert !tc_install_complete_for(.Windows, style, bad_root, "0.0.50")
+        }
+
+        // Generic share/blood/std-store, bin/std-store, and bin/std-store.current are accepted.
+        for (name, rel) in [
+            ("share-gen", "share/blood/std-store"),
+            ("bin-gen", "bin/std-store"),
+        ] {
+            let slot = "$root/$name"
+            toolchain_write_win_bin(slot, "0.0.50", "MZ")?
+            toolchain_write_sysroot("$slot/toolchains/v0.0.50/$rel", "k2\n")?
+            assert tc_install_complete_for(.Windows, style, slot, "0.0.50")
+        }
+        let bin_ptr = "$root/bin-ptr"
+        toolchain_write_win_bin(bin_ptr, "0.0.50", "MZ")?
+        let bp_dir = "$bin_ptr/toolchains/v0.0.50/bin"
+        toolchain_write_sysroot("$bp_dir/$leaf", "k2\n")?
+        tcm_write("$bp_dir/std-store.current", "$leaf\n")?
+        assert tc_install_complete_for(.Windows, style, bin_ptr, "0.0.50")
+
+        // Non-regular and empty-target pointers block fallback to legacy std-store.
+        let dir_ptr = "$root/dir-ptr"
+        toolchain_write_win_bin(dir_ptr, "0.0.50", "MZ")?
+        let dp_share = "$dir_ptr/toolchains/v0.0.50/share/blood"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all("$dp_share/std-store.current")? }
+        toolchain_write_sysroot("$dp_share/std-store", "k2\n")?
+        assert !tc_install_complete_for(.Windows, style, dir_ptr, "0.0.50")
+        // `.Follow` preserves runtime fallback when `std-store.current` is a directory (POSIX;
+        // on Windows `open` on a directory fails with a permission error).
+        if !(std.os.target() is .Windows) {
+            let dp_disk = system_disk()
+            let dp_roots = [StdStoreRoots {
+                bin_dir: "$dir_ptr/toolchains/v0.0.50/bin",
+                share_dir: dp_share.clone(),
+            }]
+            assert probe_std_store_layout(mut dp_disk, dp_roots, .Follow, style, .None) is .Found
+        }
+
+        let empty_tgt = "$root/empty-tgt"
+        toolchain_write_win_slot(empty_tgt, "0.0.50")?
+        let et_share = "$empty_tgt/toolchains/v0.0.50/share/blood"
+        tcm_write("$et_share/$leaf/sysroot.k2", "")?
+        toolchain_write_sysroot("$et_share/std-store", "k2\n")?
+        assert !tc_install_complete_for(.Windows, style, empty_tgt, "0.0.50")
+
+        // Oversized (even a valid leaf padded with spaces and a real target) and non-UTF-8 regular
+        // pointers act as absent, matching runtime resolution.
+        let big_ptr = "$root/big-ptr"
+        toolchain_write_win_bin(big_ptr, "0.0.50", "MZ")?
+        let bp_share = "$big_ptr/toolchains/v0.0.50/share/blood"
+        toolchain_write_sysroot("$bp_share/$leaf", "k2\n")?
+        let over = leaf.clone()
+        while over.len() <= STD_STORE_CURRENT_MAX_BYTES { over.push(" ") }
+        tcm_write("$bp_share/std-store.current", over)?
+        assert !tc_install_complete_for(.Windows, style, big_ptr, "0.0.50")
+        toolchain_write_sysroot("$bp_share/std-store", "k2\n")?
+        assert tc_install_complete_for(.Windows, style, big_ptr, "0.0.50")
+        let bad_utf8: Vec<u8> = [0xff, 0xfe]
+        provide { std.sys.SystemFs } { std.sys.Fs.write("$bp_share/std-store.current", bad_utf8)? }
+        assert tc_install_complete_for(.Windows, style, big_ptr, "0.0.50")
+
+        if std.os.target() is .Windows {
+            let inst_bad = toolchain_install_from_local(
+                bin_only, "0.0.50", "windows-x86_64", "$root/unused.zip", "", "",
+            )
+            let .Err(bad_msg) = inst_bad else {
+                assert false
+                return
+            }
+            assert bad_msg.contains("automatic install is not yet supported on Windows")
+            let inst_ok = toolchain_install_from_local(
+                ptr_slot, "0.0.50", "windows-x86_64", "$root/unused.zip", "", "",
+            )
+            assert inst_ok == .Ok(toolchain_bin_path(ptr_slot, "0.0.50"))
+            let mixed = "$root/mixed"
+            toolchain_write_win_bin(mixed, "0.0.49", "MZ")?
+            toolchain_write_win_slot(mixed, "0.0.50")?
+            let .Ok(entries) = toolchain_list(mixed, "0.0.50") else {
+                assert false
+                return
+            }
+            assert entries.len() == 1
+            assert entries[0] == ToolchainEntry {
+                version: "0.0.50",
+                is_default: false,
+                is_active: true,
+            }
+        } else {
+            // Symlinked pointer, slot, sysroot.k2, share, share/blood, and bin/std-store block.
+            let ext = "$root/ext-store"
+            toolchain_write_sysroot(ext, "k2\n")?
+            let ext_ptr = "$root/ext-ptr"
+            tcm_write(ext_ptr, "$leaf\n")?
+            for (name, rel, target) in [
+                ("sym-ptr", "std-store.current", ext_ptr.clone()),
+                ("sym-slot", leaf.clone(), ext.clone()),
+                ("sym-sys", "$leaf/sysroot.k2", "$ext/sysroot.k2"),
+            ] {
+                let slot = "$root/$name"
+                toolchain_write_win_slot(slot, "0.0.50")?
+                let sb = "$slot/toolchains/v0.0.50/share/blood"
+                let link = "$sb/$rel"
+                provide { std.sys.SystemFs } {
+                    if rel == leaf {
+                        std.sys.Fs.remove_tree(link)?
+                    } else {
+                        std.sys.Fs.remove(link)?
+                    }
+                    std.sys.Fs.symlink(target, link)?
+                }
+                toolchain_write_sysroot("$sb/std-store", "k2\n")?
+                assert !tc_install_complete_for(.Windows, style, slot, "0.0.50")
+            }
+            for (name, rel, fallback) in [
+                ("sym-share", "share", "bin/std-store"),
+                ("sym-sb", "share/blood", "bin/std-store"),
+                ("sym-bin-st", "bin/std-store", "share/blood/std-store"),
+            ] {
+                let slot = "$root/$name"
+                toolchain_write_win_bin(slot, "0.0.50", "MZ")?
+                let ver_dir = "$slot/toolchains/v0.0.50"
+                toolchain_write_sysroot("$ver_dir/$fallback", "k2\n")?
+                let link = "$ver_dir/$rel"
+                provide { std.sys.SystemFs } {
+                    std.sys.Fs.make_dir_all(path_parent_dir(link))?
+                    std.sys.Fs.symlink(ext, link)?
+                }
+                assert !tc_install_complete_for(.Windows, style, slot, "0.0.50")
+            }
+
+            // A valid bin/std-store.current wins before inspecting a lower-priority share symlink.
+            let bp_sym = "$root/bin-ptr-sym-share"
+            toolchain_write_win_bin(bp_sym, "0.0.50", "MZ")?
+            let bps_ver = "$bp_sym/toolchains/v0.0.50"
+            toolchain_write_sysroot("$bps_ver/bin/$leaf", "k2\n")?
+            tcm_write("$bps_ver/bin/std-store.current", "$leaf\n")?
+            provide { std.sys.SystemFs } { std.sys.Fs.symlink(ext, "$bps_ver/share")? }
+            assert tc_install_complete_for(.Windows, style, bp_sym, "0.0.50")
+
+            // Non-absence lstat errors (EACCES) fail closed instead of falling back.
+            let denied = "$root/denied-slot"
+            toolchain_write_win_slot(denied, "0.0.50")?
+            let d_ver = "$denied/toolchains/v0.0.50"
+            toolchain_write_sysroot("$d_ver/share/blood/std-store", "k2\n")?
+            toolchain_write_sysroot("$d_ver/bin/std-store", "k2\n")?
+            tcm_chmod("0000", "$d_ver/share/blood/$leaf")?
+            if tc_lstat_checked("$d_ver/share/blood/$leaf/sysroot.k2") is .Err {
+                assert !tc_install_complete_for(.Windows, style, denied, "0.0.50")
+                tcm_chmod("0755", "$d_ver/share/blood/$leaf")?
+                tcm_chmod("0000", "$d_ver/share")?
+                assert !tc_install_complete_for(.Windows, style, denied, "0.0.50")
+            }
+        }
+    }
+}
+
+test "toolchain_use_with rejects old pins and uninstalled Windows versions" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-win-use")?
+        defer tcm_rm_rf(root)
+        let style = host_path_style()
+        let tc_root = "$root/tc"
+        let pkg_dir = "$root/app"
+        let running = "9.9.8"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(pkg_dir)? }
+        let orig = "Package { name: \"app\" }\n"
+        tcm_write("$pkg_dir/package.blood", orig)?
+
+        // Pins below OLDEST_CHECKOUT_PIN fail without editing package.blood on every host.
+        for os in [std.os.Os.Linux, std.os.Os.Windows] {
+            let old_res = toolchain_use_with(pkg_dir, "0.0.17", os, style, tc_root, running)
+            let .Err(old_msg) = old_res else {
+                assert false
+                return
+            }
+            assert old_msg.contains(OLDEST_CHECKOUT_PIN)
+            assert tcm_read("$pkg_dir/package.blood")? == orig
+        }
+
+        // Windows reports an unset/invalid toolchain root distinctly when pinning another version.
+        let no_root = toolchain_use_with(pkg_dir, "9.9.9", .Windows, style, "", running)
+        let .Err(no_root_msg) = no_root else {
+            assert false
+            return
+        }
+        assert no_root_msg.contains("LOCALAPPDATA")
+        assert tcm_read("$pkg_dir/package.blood")? == orig
+
+        // Windows refuses missing and binary-only slots with install.ps1 -InstallRoot guidance.
+        toolchain_write_win_bin(tc_root, "9.9.6", "MZ")?
+        for missing_ver in ["9.9.9", "9.9.6"] {
+            let res = toolchain_use_with(pkg_dir, missing_ver, .Windows, style, tc_root, running)
+            let .Err(msg) = res else {
+                assert false
+                return
+            }
+            assert msg.contains("tools/install/install.ps1 -InstallRoot")
+            assert msg.contains(missing_ver)
+            assert !msg.contains("blood toolchain install")
+            assert tcm_read("$pkg_dir/package.blood")? == orig
+        }
+
+        // Windows allows pinning the already-running version even outside toolchains/.
+        let self_res = toolchain_use_with(pkg_dir, running, .Windows, style, tc_root, running)
+        assert self_res is .Ok((_, true))
+        assert pkg_decode(tcm_read("$pkg_dir/package.blood")?)?.toolchain == running
+
+        // Windows allows pinning a completely installed slot at the floor and above.
+        for ver in [OLDEST_CHECKOUT_PIN, "9.9.7"] {
+            toolchain_write_win_slot(tc_root, ver)?
+            let slot_res = toolchain_use_with(pkg_dir, ver, .Windows, style, tc_root, running)
+            assert slot_res is .Ok((_, true))
+            assert pkg_decode(tcm_read("$pkg_dir/package.blood")?)?.toolchain == ver
+        }
+
+        // POSIX still allows pinning an uninstalled version at or above OLDEST_CHECKOUT_PIN.
+        let posix_res = toolchain_use_with(pkg_dir, "9.9.9", .Linux, style, tc_root, running)
+        assert posix_res is .Ok((_, true))
+        assert pkg_decode(tcm_read("$pkg_dir/package.blood")?)?.toolchain == "9.9.9"
+    }
+}
+
+test "toolchain_set_default rejects invalid versions before platform refusal" {
+    provide { std.os.Libc } {
+        for os in [std.os.Os.Linux, std.os.Os.Windows, std.os.Os.Wasm] {
+            let .Err(msg) = toolchain_set_default_with("", "hello", os) else {
+                assert false
+                return
+            }
+            assert msg.contains("invalid toolchain version 'hello'")
+            assert !msg.contains("BLOOD_TOOLCHAIN=hello")
+        }
+        for os in [std.os.Os.Windows, std.os.Os.Wasm] {
+            let .Err(msg) = toolchain_set_default_with("", "9.9.9", os) else {
+                assert false
+                return
+            }
+            assert msg.contains("BLOOD_TOOLCHAIN=9.9.9")
+        }
+    }
+}

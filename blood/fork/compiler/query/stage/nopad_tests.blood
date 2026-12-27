@@ -1,0 +1,362 @@
+/// K2 check-time validation tests for `@repr(C, nopad)` struct declarations: internal and trailing
+/// padding, struct and field `@align(N)`, zero-sized fields, generic templates and leading
+/// concrete prefixes, cyclic and pointer-recursive structs, 64-bit vs 32-bit pointer width via
+/// `close_target_key()` (including absent-target deferral and consecutive target-switch
+/// invalidation), and incremental invalidation on nested edits.
+namespace blood.query
+
+priv const NOPAD_PTR_DECL: str = "@derive(Copy) @repr(transparent) pub struct Ptr<T> { priv addr: u64 }\n"
+
+priv struct NopadDiag {
+    priv item: str
+    priv code: blood.Code
+    priv site: blood.Site
+    priv text: str
+}
+
+priv fn nopad_request_for(cache_dir: str, triple: str) -> QueryRequest {
+    let req = cutoff_request()
+    req.cache_dir = cache_dir.clone()
+    if triple != "" {
+        req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: triple.clone() }))
+    }
+    req
+}
+
+priv fn nopad_init_store(cache_dir: str) needs { std.sys.Fs, std.sys.Process } fails { blood.store_v2.DiskFault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cache_dir)?
+    let cuts = blood.store_v2.Cuts {}
+    blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+}
+
+priv fn NopadDiag.from_session(cs: QuerySession) -> Vec<NopadDiag> fails { blood_core.ReadFault } {
+    NopadDiag.from_issues(cs.result.issues)?
+}
+
+priv fn NopadDiag.from_issues(issues: Vec<QueryIssue>) -> Vec<NopadDiag> fails { blood_core.ReadFault } {
+    let out: Vec<NopadDiag> = []
+    for issue in issues {
+        let fault = decode_answer<blood.drive_core.Fault>(issue.fault)?
+        if fault.why is .Rejected { diags } && diags.len() != 0 {
+            let d = diags[0].clone()
+            let text = if d.args.len() != 0 {
+                match d.args[0].clone() {
+                    .Word { text: w } => w
+                    _ => ""
+                }
+            } else { "" }
+            out.push(NopadDiag { item: fault.item, code: d.code, site: d.site, text })
+        }
+    }
+    out
+}
+
+priv fn NopadDiag.first_of(cs: QuerySession) -> NopadDiag fails { blood_core.ReadFault, NotFound } {
+    NopadDiag.first_issue(cs.result.issues)?
+}
+
+priv fn NopadDiag.first_issue(issues: Vec<QueryIssue>) -> NopadDiag fails { blood_core.ReadFault, NotFound } {
+    let fs = NopadDiag.from_issues(issues)?
+    if fs.len() == 0 { fail NotFound {} }
+    fs[0].clone()
+}
+
+priv fn nopad_reads_host_triple(mut cs: QuerySession, req: QueryRequest, reader: blood_core.DefId) -> bool needs { std.sys.Fs } fails { CacheFault, NotFound } {
+    let probe = blood_core.Probe { domain: req.domains.at(.Check), product: member_product(reader, .Check) }
+    let memo = read_memo(mut cs.reader.cache, probe)? ?? fail NotFound {}
+    let want = host_triple_key()
+    for ordinal in memo.reads {
+        if cs.reader.cache.ordinals.observation(ordinal)? is .Input(key) && key == want {
+            return true
+        }
+    }
+    false
+}
+
+/// Fails with `Inconsistent` if any `.Check` product observes `host_triple_key()`, letting tests
+/// assert target-read absence even on rejected structs whose memos are not stored in the cache.
+@derive(Copy)
+priv struct NopadForbidHostTripleStage {}
+
+impl blood_core.Stage<WaveRecorder> for NopadForbidHostTripleStage {
+    fn produce(stage: Self, mut ctx: WaveRecorder, product: blood_core.Product) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+        let _ = stage
+        let out = blood_core.Stage.produce(QueryStage<WaveRecorder> {}, mut ctx, product)?
+        if product.phase is .Check {
+            let want = host_triple_key()
+            for r in ctx.reads {
+                if r.selector == .Input(want) { fail blood_core.ReadFault.Inconsistent }
+            }
+        }
+        out
+    }
+}
+
+test "k2 check accepts valid @repr(C, nopad) structs and rejects internal, tail, and @align padding" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            nopad_init_store("/cache")?
+            let req = nopad_request_for("/cache", "x86_64-unknown-linux-gnu")
+
+            let valid = """
+                @repr(C, nopad) pub struct Tight { a: u64, b: u32, c: u32 }
+                @repr(C, nopad) pub struct Bytes { a: u8, b: u8 }
+                @repr(C, nopad) pub struct ExplicitPad { a: u8, _pad: [u8; 7], b: u64 }
+                @repr(C, nopad) pub struct InnerOk { x: u32, y: u32 }
+                @repr(C, nopad) pub struct OuterOk { inner: InnerOk, z: u64 }
+                @repr(C, nopad) pub struct Empty {}
+                @repr(C, nopad) @align(16) pub struct EmptyAligned {}
+                @repr(C, nopad) pub struct WithZst { a: u8, z: (), za: [u8; 0], b: u8 }
+                @repr(C, nopad) pub struct FieldAlignOk { a: u8, _pad: [u8; 7], @align(8) b: u64 }
+                @repr(C) pub struct PlainPadded { a: u8, b: u64 }
+            """
+            assert real_check(valid, req)?.is_clean()
+
+            let internal = real_check("@repr(C, nopad) pub struct BadInternal { a: u8, b: u64 }", req)?
+            assert !internal.is_clean()
+            let fi = NopadDiag.first_of(internal)?
+            assert fi.item == "app.BadInternal"
+            assert fi.code is .InvalidRepr
+            assert fi.site == .Decl { part: .StructField { index: 1 } }
+            assert fi.text == "@repr(C, nopad) struct `app.BadInternal` has 7 padding bytes, the first at offset 1 before field `b`: write them as explicit fields"
+
+            let tail = real_check("@repr(C, nopad) pub struct BadTail { a: u64, b: u8 }", req)?
+            assert !tail.is_clean()
+            let ft = NopadDiag.first_of(tail)?
+            assert ft.item == "app.BadTail"
+            assert ft.code is .InvalidRepr
+            assert ft.site == .Decl { part: .Header }
+            assert ft.text == "@repr(C, nopad) struct `app.BadTail` has 7 padding bytes, the first at offset 9 at the tail: write them as explicit fields"
+
+            let struct_align = real_check("@repr(C, nopad) @align(16) pub struct BadAlign { a: u64 }", req)?
+            assert !struct_align.is_clean()
+            let fa = NopadDiag.first_of(struct_align)?
+            assert fa.code is .InvalidRepr && fa.site == .Decl { part: .Header }
+            assert fa.text.contains("`app.BadAlign`") && fa.text.contains("8 padding bytes") && fa.text.contains("at the tail")
+
+            let field_align = real_check("@repr(C, nopad) pub struct BadFieldAlign { a: u8, @align(8) b: u8, _pad: [u8; 7] }", req)?
+            assert !field_align.is_clean()
+            let ffa = NopadDiag.first_of(field_align)?
+            assert ffa.code is .InvalidRepr && ffa.site == .Decl { part: .StructField { index: 1 } }
+            assert ffa.text.contains("`app.BadFieldAlign`") && ffa.text.contains("before field `b`")
+
+            let zst_align = real_check("@repr(C, nopad) pub struct BadZstAlign { a: u8, z: [u32; 0], b: u8 }", req)?
+            assert !zst_align.is_clean()
+            let fz = NopadDiag.first_of(zst_align)?
+            assert fz.code is .InvalidRepr && fz.site == .Decl { part: .StructField { index: 1 } }
+            assert fz.text.contains("before field `z`")
+
+            let nested_pad = real_check("@repr(C) pub struct Inner { a: u8, b: u32 }\n@repr(C, nopad) pub struct Outer { tag: u8, inner: Inner }", req)?
+            assert !nested_pad.is_clean()
+            let fn_pad = NopadDiag.first_of(nested_pad)?
+            assert fn_pad.item == "app.Outer" && fn_pad.code is .InvalidRepr
+            assert fn_pad.site == .Decl { part: .StructField { index: 1 } }
+            assert fn_pad.text.contains("`app.Outer`") && fn_pad.text.contains("3 padding bytes") && fn_pad.text.contains("before field `inner`")
+
+            let priv_bad = real_check("@repr(C, nopad) priv struct Secret { a: u8, b: u64 }", req)?
+            assert !priv_bad.is_clean()
+            let fp = NopadDiag.first_of(priv_bad)?
+            assert fp.code is .InvalidRepr && fp.text.contains("`app.Secret`")
+            assert !fp.text.contains("main.blood")
+        }
+    }
+}
+
+test "k2 check validates generic @repr(C, nopad) leading concrete prefixes and phantom templates" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            nopad_init_store("/cache-64")?
+            std.sys.Fs.make_dir_all("/cache-32")?
+            let req_wide = nopad_request_for("/cache-64", "x86_64-unknown-linux-gnu")
+            let req_narrow = nopad_request_for("/cache-32", "wasm32-unknown-unknown")
+
+            let templates = """
+                @repr(C, nopad) pub struct Boxed<T> { tag: u8, val: T }
+                @repr(C, nopad) pub struct Mid<T> { a: u8, val: T, b: u64 }
+                @repr(C, nopad) pub struct Tail<T> { a: u32, b: u8, val: T }
+                @repr(C, nopad) pub struct Aligned<T> { @align(8) a: u8, val: T }
+                pub struct Wrapper<A, B> { pub callback: fn() -> u8, pub value: B }
+                pub struct Holder<T> { pub wrapper: Wrapper<Boxed<u64>, T> }
+                pub struct GenHolder<T> { b: Boxed<T> }
+                pub fn gen_fn<T>(b: Boxed<T>) -> u8 { b.tag }
+                pub struct OkHolder { b: Boxed<u8> }
+                pub struct OkMid { m: Mid<[u8; 7]> }
+                pub struct OkTail { t: Tail<[u8; 3]> }
+            """
+            assert real_check(templates, req_wide)?.is_clean()
+
+            let bad_prefix = real_check("@repr(C, nopad) pub struct BadPrefix<T> { a: u8, b: u64, val: T }", req_wide)?
+            assert !bad_prefix.is_clean()
+            let fp = NopadDiag.first_of(bad_prefix)?
+            assert fp.item == "app.BadPrefix" && fp.code is .InvalidRepr
+            assert fp.site == .Decl { part: .StructField { index: 1 } }
+            assert fp.text.contains("at least 7 padding bytes") && fp.text.contains("before field `b`")
+
+            let bad_phantom = real_check("@repr(C, nopad) pub struct BadPhantom<T> { a: u64, b: u8 }", req_wide)?
+            assert !bad_phantom.is_clean()
+            let fph = NopadDiag.first_of(bad_phantom)?
+            assert fph.item == "app.BadPhantom" && fph.code is .InvalidRepr && fph.site == .Decl { part: .Header }
+            assert fph.text.contains("7 padding bytes") && fph.text.contains("at the tail")
+
+            let bad_align_phantom = real_check("@repr(C, nopad) @align(16) pub struct BadAlignPhantom<T> { a: u64 }", req_wide)?
+            assert !bad_align_phantom.is_clean()
+            let fap = NopadDiag.first_of(bad_align_phantom)?
+            assert fap.item == "app.BadAlignPhantom" && fap.code is .InvalidRepr && fap.site == .Decl { part: .Header }
+            assert fap.text.contains("8 padding bytes") && fap.text.contains("at the tail")
+
+            let tail_src = "@repr(C, nopad) pub struct BadPrefixTail<T> { a: u8, b: u64, c: u8, val: T }"
+            let decl_f = NopadDiag.first_of(real_check(tail_src, req_wide)?)?
+            assert decl_f.code is .InvalidRepr && decl_f.site == .Decl { part: .StructField { index: 1 } }
+            assert decl_f.text.contains("at least 7 padding bytes") && !decl_f.text.contains("14")
+
+            let align_src = "@repr(C, nopad) pub struct BadPrefixAlign<T> { a: u8, @align(8) b: u8, val: T }"
+            let align_f = NopadDiag.first_of(real_check(align_src, req_wide)?)?
+            assert align_f.code is .InvalidRepr && align_f.site == .Decl { part: .StructField { index: 1 } }
+            assert align_f.text.contains("at least 7 padding bytes") && !align_f.text.contains("14")
+
+            // Rejected memos are not written to cache, so run under NopadForbidHostTripleStage to
+            // prove BadPrefixPtr never reads host_triple_key() on either 64-bit or 32-bit.
+            let ptr_src = "${NOPAD_PTR_DECL}@repr(C, nopad) pub struct BadPrefixPtr<T> { a: u8, b: u64, p: Ptr<u8>, val: T }"
+            let ptr_wide = run_query(real_owner(ptr_src)?, NopadForbidHostTripleStage {}, req_wide, .ReadOnly)?
+            let ptr_narrow = run_query(real_owner(ptr_src)?, NopadForbidHostTripleStage {}, req_narrow, .ReadOnly)?
+            let pfw = NopadDiag.first_issue(ptr_wide.result.issues)?
+            let pfn = NopadDiag.first_issue(ptr_narrow.result.issues)?
+            assert pfw.code is .InvalidRepr && pfw.text.contains("at least 7 padding bytes") && !pfw.text.contains("11")
+            assert pfn.code is .InvalidRepr && pfn.text.contains("at least 7 padding bytes") && !pfn.text.contains("11")
+
+            let ok_ptr_src = "${NOPAD_PTR_DECL}@repr(C, nopad) pub struct OkPrefixPtr<T> { a: u64, p: Ptr<u8>, val: T }"
+            let ok_wide = real_check(ok_ptr_src, req_wide)?
+            let ok_narrow = real_check(ok_ptr_src, req_narrow)?
+            assert ok_wide.is_clean() && ok_narrow.is_clean()
+            let ok_id_w = shell_ids(mut ok_wide).get_cloned("OkPrefixPtr") ?? fail NotFound {}
+            let ok_id_n = shell_ids(mut ok_narrow).get_cloned("OkPrefixPtr") ?? fail NotFound {}
+            assert !nopad_reads_host_triple(mut ok_wide, req_wide, ok_id_w)?
+            assert !nopad_reads_host_triple(mut ok_narrow, req_narrow, ok_id_n)?
+
+            // When the internal hole itself depends on pointer width, target width is still observed.
+            let dep_src = "${NOPAD_PTR_DECL}@repr(C, nopad) pub struct DepPrefix<T> { a: u32, p: Ptr<u8>, val: T }"
+            assert (try run_query(real_owner(dep_src)?, NopadForbidHostTripleStage {}, req_wide, .ReadOnly)).is_err()
+            let dep_wide = NopadDiag.first_of(real_check(dep_src, req_wide)?)?
+            assert dep_wide.code is .InvalidRepr && dep_wide.text.contains("at least 4 padding bytes")
+            let dep_narrow = real_check(dep_src, req_narrow)?
+            assert dep_narrow.is_clean()
+            let dep_id = shell_ids(mut dep_narrow).get_cloned("DepPrefix") ?? fail NotFound {}
+            assert nopad_reads_host_triple(mut dep_narrow, req_narrow, dep_id)?
+        }
+    }
+}
+
+test "k2 check resolves pointer-width-dependent @repr(C, nopad) lazily, defers without target, and invalidates consecutively" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            nopad_init_store("/cache-64")?
+            std.sys.Fs.make_dir_all("/cache-32")?
+            std.sys.Fs.make_dir_all("/cache-none")?
+            std.sys.Fs.make_dir_all("/cache-switch-1")?
+            std.sys.Fs.make_dir_all("/cache-switch-2")?
+            let req_wide = nopad_request_for("/cache-64", "x86_64-unknown-linux-gnu")
+            let req_narrow = nopad_request_for("/cache-32", "wasm32-unknown-unknown")
+            let req_none = nopad_request_for("/cache-none", "")
+
+            let pair_src = "${NOPAD_PTR_DECL}@repr(C, nopad) pub struct PtrPair { tag: u32, p: Ptr<u8> }"
+            let pair_wide = real_check(pair_src, req_wide)?
+            assert !pair_wide.is_clean()
+            let fpw = NopadDiag.first_of(pair_wide)?
+            assert fpw.code is .InvalidRepr && fpw.text.contains("4 padding bytes") && fpw.text.contains("before field `p`")
+            let pair_narrow = real_check(pair_src, req_narrow)?
+            assert pair_narrow.is_clean()
+            let pair_id = shell_ids(mut pair_narrow).get_cloned("PtrPair") ?? fail NotFound {}
+            assert nopad_reads_host_triple(mut pair_narrow, req_narrow, pair_id)?
+
+            // Absent host_triple_key() defers pointer-width-dependent structs instead of assuming B64,
+            // while still rejecting target-independent padding.
+            assert real_check(pair_src, req_none)?.is_clean()
+            let none_to_wide = nopad_request_for("/cache-none", "x86_64-unknown-linux-gnu")
+            assert !real_check(pair_src, none_to_wide)?.is_clean()
+            assert !real_check("@repr(C, nopad) pub struct FixedBad { a: u8, b: u64 }", req_none)?.is_clean()
+
+            // Consecutive target-switch invalidation on identical PtrPair source against one cache.
+            let sw1_narrow = nopad_request_for("/cache-switch-1", "wasm32-unknown-unknown")
+            let sw1_wide = nopad_request_for("/cache-switch-1", "x86_64-unknown-linux-gnu")
+            let sw1_a = real_check(pair_src, sw1_narrow)?
+            assert sw1_a.is_clean()
+            let sw1_id = shell_ids(mut sw1_a).get_cloned("PtrPair") ?? fail NotFound {}
+            assert nopad_reads_host_triple(mut sw1_a, sw1_narrow, sw1_id)?
+            let sw1_b = real_check(pair_src, sw1_wide)?
+            assert !sw1_b.is_clean()
+            assert NopadDiag.first_of(sw1_b)?.code is .InvalidRepr
+
+            let tail_src = "${NOPAD_PTR_DECL}@repr(C, nopad) pub struct PtrTail { a: u64, p: Ptr<u8> }"
+            let sw2_wide = nopad_request_for("/cache-switch-2", "x86_64-unknown-linux-gnu")
+            let sw2_narrow = nopad_request_for("/cache-switch-2", "wasm32-unknown-unknown")
+            assert real_check(tail_src, sw2_wide)?.is_clean()
+            let sw2_b = real_check(tail_src, sw2_narrow)?
+            assert !sw2_b.is_clean()
+            let ftn = NopadDiag.first_of(sw2_b)?
+            assert ftn.code is .InvalidRepr && ftn.text.contains("4 padding bytes") && ftn.text.contains("at the tail")
+
+            // Pointer-width-independent structs do not record a host_triple_key() read.
+            let fixed = real_check("@repr(C, nopad) pub struct Fixed { a: u32, b: u32 }", req_wide)?
+            assert fixed.is_clean()
+            let fixed_id = shell_ids(mut fixed).get_cloned("Fixed") ?? fail NotFound {}
+            assert !nopad_reads_host_triple(mut fixed, req_wide, fixed_id)?
+
+            // Pointer-recursive structs succeed when unpadded and report padding with target width.
+            let node_ok = "${NOPAD_PTR_DECL}@repr(C, nopad) pub struct NodeOk { next: Ptr<NodeOk>, val: u64 }"
+            assert real_check(node_ok, req_wide)?.is_clean()
+            assert !real_check(node_ok, req_narrow)?.is_clean()
+
+            let node_bad = "${NOPAD_PTR_DECL}@repr(C, nopad) pub struct NodeBad { next: Ptr<NodeBad>, a: u8, b: u64 }"
+            let nbw = NopadDiag.first_of(real_check(node_bad, req_wide)?)?
+            let nbn = NopadDiag.first_of(real_check(node_bad, req_narrow)?)?
+            assert nbw.code is .InvalidRepr && nbw.text.contains("offset 9")
+            assert nbn.code is .InvalidRepr && nbn.text.contains("offset 5")
+
+            // Direct and mutual by-value cycles terminate cleanly without infinite recursion.
+            assert !real_check("@repr(C, nopad) pub struct Inf { next: Inf, a: u8, b: u64 }", req_wide)?.is_clean()
+            assert !real_check("@repr(C, nopad) pub struct MutA { b: MutB }\n@repr(C, nopad) pub struct MutB { a: MutA }", req_wide)?.is_clean()
+        }
+    }
+}
+
+test "k2 check invalidates @repr(C, nopad) Outer when nested Inner edits introduce or remove padding" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            nopad_init_store("/cache")?
+            let req = nopad_request_for("/cache", "x86_64-unknown-linux-gnu")
+
+            let outer = "@repr(C, nopad) pub struct Outer { tag: u8, inner: Inner }"
+            let first = real_check("@repr(C) pub struct Inner { a: u8 }\n$outer", req)?
+            assert first.is_clean()
+            let ids = shell_ids(mut first)
+            let outer_id = ids.get_cloned("Outer") ?? fail NotFound {}
+            let inner_id = ids.get_cloned("Inner") ?? fail NotFound {}
+            let (_, reads_fields) = shell_reads(mut first, req, outer_id, .Check, inner_id)?
+            assert reads_fields
+
+            // Editing Inner to gain 4-byte alignment wakes Outer without editing Outer.
+            let padded = real_check("@repr(C) pub struct Inner { a: u32 }\n$outer", req)?
+            assert !padded.is_clean()
+            let fp = NopadDiag.first_of(padded)?
+            assert fp.item == "app.Outer" && fp.code is .InvalidRepr
+            assert fp.text.contains("3 padding bytes") && fp.text.contains("before field `inner`")
+
+            // Editing Inner to @align(4) also invalidates Outer.
+            let aligned = real_check("@repr(C) @align(4) pub struct Inner { a: u8 }\n$outer", req)?
+            assert !aligned.is_clean()
+            let fa = NopadDiag.first_of(aligned)?
+            assert fa.item == "app.Outer" && fa.code is .InvalidRepr
+
+            // Reverting Inner clears Outer again.
+            assert real_check("@repr(C) pub struct Inner { a: u8 }\n$outer", req)?.is_clean()
+
+            // Two-level nesting: editing Leaf invalidates Deep through unchanged Mid.
+            let mid_outer = "@repr(C) pub struct Mid { leaf: Leaf }\n@repr(C, nopad) pub struct Deep { tag: u8, mid: Mid }"
+            assert real_check("@repr(C) pub struct Leaf { a: u8 }\n$mid_outer", req)?.is_clean()
+            let deep_bad = real_check("@repr(C) pub struct Leaf { a: u64 }\n$mid_outer", req)?
+            assert !deep_bad.is_clean()
+            let fd = NopadDiag.first_of(deep_bad)?
+            assert fd.item == "app.Deep" && fd.code is .InvalidRepr && fd.text.contains("7 padding bytes")
+        }
+    }
+}

@@ -1,0 +1,488 @@
+/// Regex and capture replacement engines (`Regex` and `RegexCap`) with flat-DFA resync and
+/// bounded match-slice capture extraction.
+namespace blood_sd
+
+@inline
+priv fn push_cap_parts(mut out: std.bytes.Bytes, parts: Vec<CapPart>, hay: [u8], cap: regex.Captures) {
+    for p in parts {
+        match p {
+            CapPart.Literal { text } => out.push_str(text),
+            CapPart.Group { idx } => if cap.get(idx) is Option.Some(gs) {
+                if gs.hi <= hay.len { out.push_bytes(hay[gs.lo..gs.hi]) }
+            },
+        }
+    }
+}
+
+@inline
+priv fn push_cap1_wrap(mut out: std.bytes.Bytes, parts: Vec<CapPart>, hay: [u8], sp: regex.Span, pre: u64, suf: u64) {
+    for p in parts {
+        match p {
+            CapPart.Literal { text } => out.push_str(text),
+            CapPart.Group { idx } => if idx == 0u64 { out.push_bytes(hay[sp.lo..sp.hi]) } else if idx == 1u64 { out.push_bytes(hay[sp.lo + pre..sp.hi - suf]) },
+        }
+    }
+}
+
+priv fn cap1_non_expanding(parts: Vec<CapPart>, wrap: u64) -> bool {
+    if wrap == 0u64 { return false }
+    let body_cnt: u64 = 0u64
+    let lit_len: u64 = 0u64
+    for p in parts {
+        match p {
+            CapPart.Literal { text } => {
+                if text.len > wrap - lit_len { return false }
+                lit_len = lit_len + text.len
+            },
+            CapPart.Group { idx } => {
+                if idx == 1u64 { body_cnt = body_cnt + 1u64 } else { return false }
+            },
+        }
+    }
+    body_cnt <= 1u64 && lit_len <= wrap
+}
+
+@inline(always)
+priv fn push_cap1_wrap_spare(mut w: std.bytes.SpareWriter, parts: Vec<CapPart>, hay: [u8], sp: regex.Span, pre: u64, suf: u64) {
+    for p in parts {
+        match p {
+            CapPart.Literal { text } => if text.len > 0u64 { w.push_bytes(text) },
+            CapPart.Group { idx } => if idx == 1u64 { w.push_bytes(hay[sp.lo + pre..sp.hi - suf]) },
+        }
+    }
+}
+
+priv fn exact_regex_len(input_len: u64, spans: buf<regex.Span>, n: u64, template: Vec<ReplPart>) -> u64 {
+    let lit_len: u64 = 0; let full_refs: u64 = 0
+    for p in template {
+        match p { ReplPart.Literal { text } => { lit_len = lit_len + text.len }, ReplPart.FullMatch => { full_refs = full_refs + 1 } }
+    }
+    let matched_len: u64 = 0
+    for i in 0..n { let sp: regex.Span = spans.get(i); matched_len = matched_len + (sp.hi - sp.lo) }
+    input_len - matched_len + n * lit_len + full_refs * matched_len
+}
+
+@inline
+priv fn step_empty(input: [u8], pos: u64) -> u64 {
+    if pos >= input.len { return input.len + 1u64 }
+    let step: u64 = try { std.bytes.utf8_step(input, pos)? } catch { std.Malformed { .. } => 1u64 }
+    pos + (if step == 0u64 { 1u64 } else { step })
+}
+
+@inline
+priv fn step_after_span(input: [u8], sp: regex.Span) -> u64 {
+    if sp.hi > sp.lo { sp.hi } else { step_empty(input, sp.lo) }
+}
+
+/// Suppresses an empty match immediately following `last_end` (advancing one UTF-8 scalar or past
+/// EOF via `step_empty`), otherwise records `last_end` and advances `at` past `sp`.
+@inline
+priv fn accept_match(input: [u8], sp: regex.Span, mut last_end: u64, mut at: u64) -> bool {
+    if sp.lo == sp.hi && sp.hi == last_end {
+        at = step_empty(input, sp.lo)
+        false
+    } else {
+        last_end = sp.hi
+        at = step_after_span(input, sp)
+        true
+    }
+}
+
+@derive(Copy)
+priv struct DfaResync {
+    priv idx: u64 = 0u64,
+    priv at: u64 = 0u64,
+    priv last_end: u64 = NO_END,
+    priv resync: bool = false,
+}
+
+@derive(Copy)
+priv enum DfaStep { Done, Direct { at: u64 }, Candidate { cur: regex.Span } }
+
+/// Advances a DFA-prefiltered scan cursor across `spans[0..sn]`. When `resync` is active,
+/// `span_local` flat-DFA matchers re-query `matcher.find_bytes_at` and rejoin `spans` once aligned;
+/// non-`span_local` or non-flat-DFA matchers return `Direct` so the caller scans with Pike from `at`.
+@inline
+priv fn dfa_resync_next(
+    mut st: DfaResync, matcher: regex.Matcher, spans: buf<regex.Span>, sn: u64,
+    span_local: bool, input: [u8],
+) -> DfaStep {
+    if st.at > input.len { return DfaStep.Done }
+    while st.idx < sn && spans.get(st.idx).lo < st.at { st.idx = st.idx + 1u64 }
+    if st.resync {
+        if !span_local || !matcher.has_flat_dfa() { return DfaStep.Direct { at: st.at } }
+        match matcher.find_bytes_at(input, st.at) {
+            Option.Some(s) => {
+                while st.idx < sn && spans.get(st.idx).lo < s.lo { st.idx = st.idx + 1u64 }
+                if st.idx < sn && spans.get(st.idx).lo == s.lo && spans.get(st.idx).hi == s.hi {
+                    st.idx = st.idx + 1u64
+                    st.resync = false
+                }
+                DfaStep.Candidate { cur: s }
+            },
+            Option.None => DfaStep.Done,
+        }
+    } else {
+        if st.idx >= sn { return DfaStep.Done }
+        let s: regex.Span = spans.get(st.idx)
+        st.idx = st.idx + 1u64
+        DfaStep.Candidate { cur: s }
+    }
+}
+
+/// Applies `accept_match` to `st` and triggers `resync` whenever a DFA `Candidate` span (`cand_hi`)
+/// produced a suppressed empty match or a shorter leftmost-first win (`sp.hi < hi`).
+@inline
+priv fn dfa_resync_accept(mut st: DfaResync, input: [u8], sp: regex.Span, cand_hi: Option<u64>) -> bool {
+    let last_end: u64 = st.last_end
+    let at: u64 = st.at
+    let ok: bool = accept_match(input, sp, mut last_end, mut at)
+    st.last_end = last_end
+    st.at = at
+    if cand_hi is Option.Some(hi) && (!ok || sp.hi < hi) { st.resync = true }
+    ok
+}
+
+/// Returns the next accepted capture along a flat-DFA-prefiltered `DfaResync` cursor.
+@inline
+priv fn dfa_resync_next_capture(
+    mut st: DfaResync, matcher: regex.Matcher, spans: buf<regex.Span>, sn: u64,
+    span_local: bool, pike: regex.Pike, mut w: regex.PikeWork, input: [u8],
+) -> Option<(regex.Span, regex.Captures)> {
+    loop {
+        let (from, cand_hi): (u64, Option<u64>) = match dfa_resync_next(mut st, matcher, spans, sn, span_local, input) {
+            DfaStep.Done => return Option.None,
+            DfaStep.Direct { at } => (at, Option.None),
+            DfaStep.Candidate { cur } => (cur.lo, Option.Some(cur.hi)),
+        }
+        let cap: regex.Captures = regex.captures_bytes(pike, mut w, input, from)?
+        let sp: regex.Span = cap.get(0) ?? regex.Span { lo: from, hi: from }
+        if dfa_resync_accept(mut st, input, sp, cand_hi) {
+            return Option.Some { value: (sp, cap) }
+        }
+    }
+}
+
+priv fn find_dfa_spans_into(
+    matcher: regex.Matcher, input: [u8], max_repl: u64,
+    mut re_sc: regex.Scratch, mut out: buf<regex.Span>,
+) {
+    out.clear()
+    if max_repl == 1u64 {
+        if matcher.find_bytes_at_scratch(input, 0u64, mut re_sc) is Option.Some { value } { out.push(value) }
+    } else {
+        matcher.find_all_bytes_into_scratch(input, mut re_sc, mut out)
+    }
+}
+
+/// Resolves leftmost-first non-overlapping spans for `has_choice` regexes. Flat-DFA matchers keep
+/// SIMD prefiltering and resync via the DFA (`span_local`) or Pike when a shorter alternative wins
+/// (`sp.hi < dfa_sp.hi`); non-flat matchers scan directly with Pike (matching `collect_captures_fast`)
+/// to avoid a redundant leftmost-longest pass and per-resync slow-DFA scans or allocations.
+priv fn collect_choice_spans_into(
+    matcher: regex.Matcher, pike: regex.Pike, span_local: bool, input: [u8], max_repl: u64,
+    mut spans: buf<regex.Span>, mut re_sc: regex.Scratch, mut out: buf<regex.Span>,
+) {
+    out.clear()
+    let flat: bool = matcher.has_flat_dfa()
+    let sn: u64 = if flat {
+        find_dfa_spans_into(matcher, input, max_repl, mut re_sc, mut spans)
+        let n: u64 = spans.len()
+        if n == 0u64 { return }
+        n
+    } else { 0u64 }
+    let w: regex.PikeWork = pike.work()
+    let st: DfaResync = DfaResync { resync: !flat }
+    while max_repl == 0u64 || out.len() < max_repl {
+        let (sp_opt, cand_hi): (Option<regex.Span>, Option<u64>) = match dfa_resync_next(mut st, matcher, spans, sn, span_local, input) {
+            DfaStep.Done => break,
+            DfaStep.Direct { at } => (regex.find_first_bytes(pike, mut w, input, at), Option.None),
+            DfaStep.Candidate { cur } => {
+                let r: Option<regex.Span> = if span_local {
+                    match regex.find_first_bytes(pike, mut w, input[cur.lo..cur.hi], 0u64) {
+                        Option.Some(sub) => Option.Some { value: regex.Span { lo: cur.lo + sub.lo, hi: cur.lo + sub.hi } },
+                        Option.None => Option.None,
+                    }
+                } else {
+                    regex.find_first_bytes(pike, mut w, input, cur.lo)
+                }
+                (r, Option.Some(cur.hi))
+            },
+        }
+        let sp: regex.Span = match sp_opt { Option.Some(v) => v, Option.None => break }
+        if dfa_resync_accept(mut st, input, sp, cand_hi) { out.push(sp) }
+    }
+}
+
+priv fn collect_regex_spans_into(
+    matcher: regex.Matcher, choice_pike: Option<regex.Pike>, span_local: bool, input: [u8], max_repl: u64,
+    mut raw_spans: buf<regex.Span>, mut re_sc: regex.Scratch, mut out: buf<regex.Span>,
+) {
+    if choice_pike is Option.Some(pike) {
+        collect_choice_spans_into(matcher, pike, span_local, input, max_repl, mut raw_spans, mut re_sc, mut out)
+        return
+    }
+    find_dfa_spans_into(matcher, input, max_repl, mut re_sc, mut out)
+    if max_repl > 0u64 && out.len() > max_repl { out.truncate(max_repl) }
+}
+
+priv fn collect_captures_fast(
+    matcher: regex.Matcher, pike: regex.Pike, lead: str, span_local: bool, input: [u8], max_repl: u64,
+    mut sc: ReplaceScratch,
+) -> Vec<regex.Captures> {
+    let out: Vec<regex.Captures> = Vec.new()
+    let w: regex.PikeWork = pike.work()
+    if matcher.has_flat_dfa() {
+        find_dfa_spans_into(matcher, input, max_repl, mut sc.regex, mut sc.spans)
+        let sn: u64 = sc.spans.len()
+        if sn == 0u64 { return out }
+        let st: DfaResync = DfaResync {}
+        while max_repl == 0u64 || out.len() < max_repl {
+            let (_sp, cap) = match dfa_resync_next_capture(mut st, matcher, sc.spans, sn, span_local, pike, mut w, input) {
+                Option.Some { value } => value,
+                Option.None => break,
+            }
+            out.push(move cap)
+        }
+        return out
+    }
+    let last_end: u64 = NO_END
+    let at: u64 = 0u64
+    while at <= input.len && (max_repl == 0u64 || out.len() < max_repl) {
+        let from: u64 = if lead.len > 0u64 {
+            let h: u64 = std.bytes.find(input, at, input.len, lead)
+            if h >= input.len { break }
+            h
+        } else { at }
+        match regex.captures_bytes(pike, mut w, input, from) {
+            Option.Some(cap) => {
+                let sp: regex.Span = cap.get(0) ?? regex.Span { lo: from, hi: from }
+                if accept_match(input, sp, mut last_end, mut at) { out.push(move cap) }
+            },
+            Option.None => break,
+        }
+    }
+    out
+}
+
+/// Streams regex capture replacements directly into `out` (zero `Vec<Captures>` allocation).
+/// When `matcher.has_flat_dfa()`, locates every match with the SIMD flat DFA and runs one reused
+/// `PikeWork` only on the bounded match slice `input[cur.lo..cur.hi]` whenever `span_local` holds,
+/// avoiding full-buffer prefilter setup and megabyte tail scans on shorter alternation wins.
+pub fn replace_captures_into(
+    matcher: regex.Matcher, pike: regex.Pike, parts: Vec<CapPart>, tpl_len: u64, lead: str,
+    span_local: bool, cap1_wrap: Option<(u64, u64)>, input: [u8], max_repl: u64,
+    mut w: regex.PikeWork, mut sc: ReplaceScratch, mut out: std.bytes.Bytes,
+) -> u64 {
+    let count: u64 = 0u64
+    let emit_at: u64 = 0u64
+    let last_end: u64 = NO_END
+    if matcher.has_flat_dfa() && span_local {
+        if cap1_wrap is .Some((pre, suf)) && max_repl == 0 && cap1_non_expanding(parts, pre + suf) && input.len() <= regex.FAST_SPARE_LIMIT {
+            let wrap: u64 = pre + suf
+            let first: regex.Span = match matcher.find_bytes_at(input, 0u64) {
+                Option.Some(s) => s,
+                Option.None => return 0u64,
+            }
+            if first.hi >= first.lo && first.hi - first.lo >= wrap {
+                out.clear()
+                let _ = out.write_spare(input.len, |mut sw: std.bytes.SpareWriter| {
+                    if first.lo > 0u64 { sw.push_bytes(input[0..first.lo]) }
+                    push_cap1_wrap_spare(mut sw, parts, input, first, pre, suf)
+                    emit_at = first.hi
+                    count = 1u64
+                    let at: u64 = first.hi
+                    while at <= input.len {
+                        let cur: regex.Span = match matcher.find_bytes_at(input, at) {
+                            Option.Some(s) => s,
+                            Option.None => break,
+                        }
+                        if cur.lo > emit_at { sw.push_bytes(input[emit_at..cur.lo]) }
+                        push_cap1_wrap_spare(mut sw, parts, input, cur, pre, suf)
+                        emit_at = cur.hi
+                        count = count + 1u64
+                        at = cur.hi
+                    }
+                    if input.len > emit_at { sw.push_bytes(input[emit_at..input.len]) }
+                })
+                return count
+            }
+        }
+        let at: u64 = 0u64
+        while at <= input.len && (max_repl == 0u64 || count < max_repl) {
+            let cur: regex.Span = match matcher.find_bytes_at(input, at) {
+                Option.Some(s) => s,
+                Option.None => break,
+            }
+            let used_wrap: bool = false
+            if cap1_wrap is Option.Some { value: (pre, suf) } {
+                let wrap: u64 = pre + suf
+                if cur.hi >= cur.lo && cur.hi - cur.lo >= wrap {
+                    used_wrap = true
+                    if accept_match(input, cur, mut last_end, mut at) {
+                        if count == 0u64 { out.clear(); out.reserve(input.len + tpl_len * 4u64) }
+                        out.push_bytes(input[emit_at..cur.lo])
+                        push_cap1_wrap(mut out, parts, input, cur, pre, suf)
+                        emit_at = cur.hi; count = count + 1u64
+                    }
+                }
+            }
+            if !used_wrap {
+                let sub: [u8] = input[cur.lo..cur.hi]
+                match regex.captures_bytes(pike, mut w, sub, 0u64) {
+                    Option.Some(cap) => {
+                        let rs: regex.Span = cap.get(0) ?? regex.Span { lo: 0u64, hi: 0u64 }
+                        let sp: regex.Span = regex.Span { lo: cur.lo + rs.lo, hi: cur.lo + rs.hi }
+                        if accept_match(input, sp, mut last_end, mut at) {
+                            if count == 0u64 { out.clear(); out.reserve(input.len + tpl_len * 4u64) }
+                            out.push_bytes(input[emit_at..sp.lo])
+                            push_cap_parts(mut out, parts, sub, cap)
+                            emit_at = sp.hi; count = count + 1u64
+                        }
+                    },
+                    Option.None => break,
+                }
+            }
+        }
+        if count > 0u64 { out.push_bytes(input[emit_at..input.len]) }
+        return count
+    }
+    if matcher.has_flat_dfa() {
+        find_dfa_spans_into(matcher, input, max_repl, mut sc.regex, mut sc.spans)
+        let sn: u64 = sc.spans.len()
+        if sn == 0u64 { return 0u64 }
+        out.clear()
+        out.reserve(input.len + sn * tpl_len)
+        let st: DfaResync = DfaResync {}
+        while max_repl == 0u64 || count < max_repl {
+            let (sp, cap) = match dfa_resync_next_capture(mut st, matcher, sc.spans, sn, false, pike, mut w, input) {
+                Option.Some { value } => value,
+                Option.None => break,
+            }
+            out.push_bytes(input[emit_at..sp.lo])
+            push_cap_parts(mut out, parts, input, cap)
+            emit_at = sp.hi; count = count + 1u64
+        }
+        if count > 0u64 { out.push_bytes(input[emit_at..input.len]) }
+        return count
+    }
+    let at: u64 = 0u64
+    while at <= input.len && (max_repl == 0u64 || count < max_repl) {
+        let from: u64 = if lead.len > 0u64 {
+            let h: u64 = std.bytes.find(input, at, input.len, lead)
+            if h >= input.len { break }
+            h
+        } else { at }
+        match regex.captures_bytes(pike, mut w, input, from) {
+            Option.Some(cap) => {
+                let sp: regex.Span = cap.get(0) ?? regex.Span { lo: from, hi: from }
+                if accept_match(input, sp, mut last_end, mut at) {
+                    if count == 0u64 {
+                        out.clear()
+                        out.reserve(input.len + tpl_len * 4u64)
+                    }
+                    out.push_bytes(input[emit_at..sp.lo])
+                    push_cap_parts(mut out, parts, input, cap)
+                    emit_at = sp.hi; count = count + 1u64
+                }
+            },
+            Option.None => break,
+        }
+    }
+    if count > 0u64 { out.push_bytes(input[emit_at..input.len]) }
+    count
+}
+
+/// Replaces non-capture regex matches into `out` (untouched when `count == 0`), reusing `sc`.
+pub fn replace_regex_into(
+    matcher: regex.Matcher, choice_pike: Option<regex.Pike>, span_local: bool, template: Vec<ReplPart>,
+    input: [u8], max_repl: u64, mut sc: ReplaceScratch, mut out: std.bytes.Bytes,
+) -> u64 {
+    if (choice_pike is Option.None) && span_local && matcher.has_flat_dfa() && !matcher.teddy_is_full() {
+        let count: u64 = 0u64
+        let emit_at: u64 = 0u64
+        let last_end: u64 = NO_END
+        let at: u64 = 0u64
+        let tlen: u64 = template.len()
+        while at <= input.len && (max_repl == 0u64 || count < max_repl) {
+            let sp: regex.Span = match matcher.find_bytes_at(input, at) {
+                Option.Some(s) => s,
+                Option.None => break,
+            }
+            if !accept_match(input, sp, mut last_end, mut at) { continue }
+            if count == 0u64 { out.clear(); out.reserve(input.len) }
+            out.push_bytes(input[emit_at..sp.lo])
+            if tlen == 1u64 && template[0u64] is ReplPart.Literal { text: lit } {
+                out.push_str(lit)
+            } else if tlen > 0u64 {
+                for p in template {
+                    match p { ReplPart.Literal { text } => out.push_str(text), ReplPart.FullMatch => out.push_bytes(input[sp.lo..sp.hi]) }
+                }
+            }
+            emit_at = sp.hi; count = count + 1u64
+        }
+        if count > 0u64 { out.push_bytes(input[emit_at..input.len]) }
+        return count
+    }
+    collect_regex_spans_into(matcher, choice_pike, span_local, input, max_repl, mut sc.raw, mut sc.regex, mut sc.spans)
+    let n: u64 = sc.spans.len()
+    if n == 0u64 { return 0u64 }
+    let exact: u64 = exact_regex_len(input.len, sc.spans, n, template)
+    if exact <= regex.FAST_SPARE_LIMIT && (template.len() == 0 || (template.len() == 1 && template[0] is .Literal(text) && text.len() <= 32)) {
+        let rlen: u64 = if template.len() == 1u64 && template[0u64] is ReplPart.Literal { text } { text.len } else { 0u64 }
+        let rv: simd<u8, 32> = if template.len() == 1u64 && template[0u64] is ReplPart.Literal { text } { std.simd.u8x32.load_tail(text, 0u64, 0u8) } else { std.simd.u8x32.splat(0u8) }
+        ensure_out_buf(mut out, exact)
+        let dst: [u8] = out.slice_mut(0u64, out.len())
+        let at: u64 = 0u64; let wp: u64 = 0u64
+        for i in 0..n {
+            let sp: regex.Span = sc.spans.get(i)
+            wp = write_gap_and_repl32(mut dst, wp, input, at, sp.lo - at, rv, rlen)
+            at = sp.hi
+        }
+        let _ = write_slice32(mut dst, wp, input, at, input.len - at)
+        out.truncate(exact)
+        return n
+    }
+    out.clear()
+    let _ = out.write_spare(exact, |mut w: std.bytes.SpareWriter| {
+        let at: u64 = 0u64
+        if template.len() == 0u64 {
+            for i in 0..n {
+                let sp: regex.Span = sc.spans.get(i)
+                if sp.lo > at { w.push_bytes(input[at..sp.lo]) }
+                at = sp.hi
+            }
+        } else if template.len() == 1u64 && template[0u64] is ReplPart.Literal { text: lit } {
+            let rlen: u64 = lit.len
+            for i in 0..n {
+                let sp: regex.Span = sc.spans.get(i)
+                if sp.lo > at { w.push_bytes(input[at..sp.lo]) }
+                if rlen > 0u64 { w.push_bytes(lit) }
+                at = sp.hi
+            }
+        } else {
+            for i in 0..n {
+                let sp: regex.Span = sc.spans.get(i)
+                if sp.lo > at { w.push_bytes(input[at..sp.lo]) }
+                for p in template {
+                    match p { ReplPart.Literal { text } => w.push_bytes(text), ReplPart.FullMatch => w.push_bytes(input[sp.lo..sp.hi]) }
+                }
+                at = sp.hi
+            }
+        }
+        if input.len > at { w.push_bytes(input[at..input.len]) }
+    })
+    n
+}
+
+priv fn preview_captures(
+    matcher: regex.Matcher, pike: regex.Pike, lead: str, span_local: bool, input: [u8], max_repl: u64,
+    mut sc: ReplaceScratch,
+) -> ReplaceOut {
+    let caps: Vec<regex.Captures> = collect_captures_fast(matcher, pike, lead, span_local, input, max_repl, mut sc)
+    let n: u64 = caps.len()
+    if n == 0u64 { return empty_out() }
+    let spans: buf<regex.Span> = std.buf.new<regex.Span>()
+    for i in 0..n { spans.push(caps[i].get(0) ?? regex.Span { lo: 0, hi: 0 }) }
+    ReplaceOut { bytes: std.bytes.Bytes.new(), spans, caps, count: n }
+}

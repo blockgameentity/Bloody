@@ -1,0 +1,381 @@
+/// MAC-authenticated entry-unit and plan-stamps cache I/O, private `plan.key` secret
+/// handling, entry cache keys, and incremental stamp resolution for
+/// `compiler/emit/shard/plan.blood`.
+namespace blood.emit;
+
+priv const EMIT_ENTRY_CACHE_MAGIC: [u8; 4] = [0x45u8, 0x45u8, 0x4Eu8, 0x33u8]
+priv const EMIT_PLAN_STAMPS_MAGIC: [u8; 4] = [0x45u8, 0x50u8, 0x53u8, 0x35u8]
+priv const EMIT_ENTRY_CACHE_DOMAIN: str = "k2.emit.entry-unit.v3"
+priv const EMIT_ENTRY_KEY_DOMAIN: str = "blood.emit.entry-unit-key.v4"
+priv const EMIT_PLAN_STAMPS_DOMAIN: str = "k2.emit.plan-stamps.v5"
+priv const EMIT_PLAN_NOM_KEY_DOMAIN: str = "k2.emit.plan-nom-key.v1"
+priv const EMIT_PLAN_REFS_KEY_DOMAIN: str = "k2.emit.plan-refs-key.v3"
+priv const EMIT_PLAN_REFS_KEY_CV: [u32; 8] = std.hash.derive_key_cv_short(EMIT_PLAN_REFS_KEY_DOMAIN)
+priv const EMIT_PLAN_CACHE_HEADER_BYTES: u64 = 36u64
+priv const EMIT_PLAN_CACHE_MAX_BYTES: u64 = 134217728u64
+/// Minimum packed wire bytes per `CachedPlanStamps` tuple: `UnitId` (1-byte tag + 4 varint
+/// `u64`s >= 5) plus one or two `blood.Hash`es (4 varint `u64`s each >= 4).
+priv const EMIT_PLAN_PAIR_MIN_WIRE_BYTES: u64 = 9u64
+priv const EMIT_PLAN_ROW_MIN_WIRE_BYTES: u64 = 13u64
+/// Absolute initial entry reservation ceiling per `Vec` in `CachedPlanStamps`: fits large plans
+/// (up to 524,288 entries per list) in one allocation while bounding pre-validation memory even on
+/// a malformed MAC-authenticated file (larger valid lists still grow normally).
+priv const EMIT_PLAN_STAMPS_RESERVE_MAX: u64 = 524_288u64
+/// `@derive(bind.Pack)` recursive inline record cost for `CachedPlanStamps`:
+/// `1 + Hash (5) + 3 * Vec (5) = 21`.
+priv const EMIT_PLAN_STAMPS_RECORD_COST: u64 = 21u64
+
+@derive(bind.Pack) priv struct CachedEntryUnit { key: blood.Hash, unit: EmittedUnit }
+@derive(bind.Pack) priv struct CachedPlanStamps { nom_key: blood.Hash, callees: Vec<(blood.link.UnitId, blood.Hash)>, consts: Vec<(blood.link.UnitId, blood.Hash)>, rows: Vec<(blood.link.UnitId, blood.Hash, blood.Hash)> }
+
+@derive(Copy)
+priv enum PlanKeyRead { Ok { key: [u8; 32] }, Missing, Invalid }
+
+/// Whether opened `plan.key` metadata describes a 32-byte regular file with private POSIX mode
+/// (no `0o077` group/other bits) and matching effective UID on Linux/macOS.
+priv fn emit_plan_key_stat_ok(os: std.os.Os, kind: std.sys.FileKind, len: u64, mode: u16, uid: u32, euid: Option<u32>) -> bool {
+    if !(kind is std.sys.FileKind.File) || len != 32u64 { return false }
+    if !(os is .Windows) && (mode & 63u16) != 0u16 { return false } // 0o077
+    if os is .Linux | .MacOs {
+        return match euid {
+            Option.Some { value } => uid == value
+            Option.None => false
+        }
+    }
+    true
+}
+
+priv fn emit_plan_cache_read_secret(key_path: str) -> PlanKeyRead needs { std.os.Libc } {
+    let flags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd: std.os.Fd = try { std.os.open(key_path, flags, 0u32)? } catch {
+        std.os.Errno { code } => return if code == std.os.ENOENT { PlanKeyRead.Missing } else { PlanKeyRead.Invalid }
+    }
+    let raw_fd: i32 = fd.borrow().raw_fd()
+    defer { std.os.close_quiet(move fd) }
+    let st: std.sys.CStat = try { fd.fstat()? } catch {
+        std.os.Errno { .. } => return PlanKeyRead.Invalid
+    }
+    let held = std.sys.stat_meta(st)
+    if !emit_plan_key_stat_ok(std.os.target(), held.kind, held.len, held.mode, std.sys.stat_uid(st), std.os.current_euid()) {
+        return PlanKeyRead.Invalid
+    }
+    let buf = std.bytes.Bytes.with_capacity(33u64)
+    defer buf.zeroize()
+    let off: u64 = 0u64
+    loop {
+        let rem: u64 = 33u64 - off
+        if rem == 0u64 { return PlanKeyRead.Invalid }
+        let got: u64 = try { buf.read_at(raw_fd, off, rem)? } catch {
+            std.os.Errno { .. } => return PlanKeyRead.Invalid
+        }
+        if got == 0u64 { break }
+        off = off + got
+        if off > 32u64 { return PlanKeyRead.Invalid }
+    }
+    if off != 32u64 { return PlanKeyRead.Invalid }
+    let key: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut key, buf.view_of())
+    PlanKeyRead.Ok { key }
+}
+
+priv fn emit_plan_cache_secret(create: bool) -> Option<[u8; 32]> needs { std.os.Libc } {
+    let Option.Some { value: base_dir } = emit_host_cache_base_dir() else { return Option.None }
+    let flavor = std.path.host_flavor()
+    let key_path = std.path.join_in(flavor, base_dir, "plan.key")
+    match emit_plan_cache_read_secret(key_path) {
+        PlanKeyRead.Ok { key } => return Option.Some { value: key }
+        PlanKeyRead.Invalid => return Option.None
+        PlanKeyRead.Missing => if !create { return Option.None }
+    }
+    let _ = try { blood.drive_core.ensure_cache_dir(base_dir)?; true } catch { std.os.Errno { .. } => return .None }
+    let rand_vec: Vec<u8> = try {
+        provide { std.sys.Random.Live } { std.sys.Random.bytes(48u64)? }
+    } catch {
+        std.os.Errno { .. } => return Option.None
+    }
+    let rand_bytes = std.bytes.Bytes.from_vec(move rand_vec)
+    defer rand_bytes.zeroize()
+    if rand_bytes.len() != 48u64 { return Option.None }
+    let secret: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut secret)
+    let _ = std.slice.copy_bytes(mut secret, rand_bytes.view_range(0u64, 32u64))
+    let nonce_hex = std.enc.hex_str(rand_bytes.view_range(32u64, 48u64))
+    let tmp = std.path.join_in(flavor, base_dir, "plan.key.tmp.${std.os.current_pid()}.${nonce_hex}")
+    let wflags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    let fd: std.os.Fd = try { std.os.open(tmp, wflags, 384u32)? } catch { // 0o600
+        std.os.Errno { .. } => return Option.None
+    }
+    defer { std.os.unlink_quiet(tmp) }
+    let wrote: bool = try { std.os.write_all(fd, secret)?; true } catch { std.os.Errno { .. } => false }
+    if !wrote {
+        std.os.close_quiet(move fd)
+        return Option.None
+    }
+    let closed: bool = try { std.os.close(move fd)?; true } catch { std.os.Errno { .. } => false }
+    if !closed { return Option.None }
+    // No overwrite fallback: filesystems without hard-link support safely fail closed (skipping plan caching).
+    let link_err: i32 = try { std.os.link(tmp, key_path)?; 0i32 } catch { std.os.Errno { code } => code }
+    if link_err == 0i32 {
+        return Option.Some { value: secret }
+    }
+    if link_err == std.os.EEXIST {
+        return match emit_plan_cache_read_secret(key_path) {
+            PlanKeyRead.Ok { key } => Option.Some { value: key }
+            PlanKeyRead.Missing => Option.None
+            PlanKeyRead.Invalid => Option.None
+        }
+    }
+    Option.None
+}
+
+priv fn emit_plan_cache_basename(path: str) -> str {
+    let bs = std.bytes.of_str(path)
+    let start: u64 = 0u64
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b == 47u8 || b == 92u8 { start = i + 1u64 }
+    }
+    path[start..path.len].clone()
+}
+
+priv fn emit_plan_cache_mac(magic: [u8; 4], domain: str, name: str, body: [u8], secret: [u8; 32]) -> [u8; 32] {
+    let kh = std.hash.Blake3.keyed(secret)
+    defer kh.volatile_zero()
+    let dom = std.bytes.of_str(domain)
+    kh.update(dom.view_of())
+    let subkey: [u8; 32] = kh.finish()
+    defer std.mem.volatile_zero(mut subkey)
+    let mh = std.hash.Blake3.keyed(subkey)
+    defer mh.volatile_zero()
+    mh.update(magic)
+    let nb = std.bytes.of_str(name)
+    let nlen: Vec<u8> = []; bind.Pack.pack(nb.len(), mut nlen.items)
+    mh.update(nlen.view_of())
+    mh.update(nb.view_of())
+    mh.update(body)
+    mh.finish()
+}
+
+priv fn emit_plan_cache_path(objs_dir: str, prefix: str, domain: str, roots: blood.query.RootSpec, entry_abi: compiler.EntryAbi, purpose: blood.drive_core.EmitPurpose) -> str {
+    let buf: Vec<u8> = []; bind.Pack.pack(roots, mut buf.items); bind.Pack.pack(entry_abi, mut buf.items)
+    buf.push(obj_receipt_purpose_tag(purpose))
+    let ext = if domain == EMIT_PLAN_STAMPS_DOMAIN { "v5" } else { "v3" }
+    "$objs_dir/$prefix-${compiler.hash_hex(blood.Hash.def(blood.digest(domain, buf.view_of())), 64)}.$ext"
+}
+
+priv fn emit_plan_cache_read_verified(path: str, magic: [u8; 4], domain: str, secret: [u8; 32]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let raw = obj_receipt_read_bounded(path, EMIT_PLAN_CACHE_MAX_BYTES) ?? return Option.None
+    if raw.len() < EMIT_PLAN_CACHE_HEADER_BYTES { return Option.None }
+    for i in 0u64..4u64 { if raw[i] != magic[i] { return Option.None } }
+    let ok: bool = {
+        let view = raw.view_of()
+        let body = view[EMIT_PLAN_CACHE_HEADER_BYTES..raw.len()]
+        let want_mac = emit_plan_cache_mac(magic, domain, emit_plan_cache_basename(path), body, secret)
+        std.crypto.ct_eq_fixed(view[4u64..EMIT_PLAN_CACHE_HEADER_BYTES], want_mac)
+    }
+    if !ok { return Option.None }
+    Option.Some(move raw)
+}
+
+priv fn emit_plan_cache_load<T: bind.Pack>(path: str, magic: [u8; 4], domain: str, secret: [u8; 32]) -> Option<T> needs { std.os.Libc } {
+    let raw = emit_plan_cache_read_verified(path, magic, domain, secret) ?? return Option.None
+    (try { blood.codec.unpack_bytes<T>(raw.view_of()[EMIT_PLAN_CACHE_HEADER_BYTES..raw.len()])? }).ok()
+}
+
+priv fn emit_plan_stamps_unpack(body: [u8], mut r: bind.Reader) -> CachedPlanStamps fails { std.Malformed } {
+    bind.enter_record(mut r, EMIT_PLAN_STAMPS_RECORD_COST)?
+    defer bind.leave(mut r)
+    let nom_key: blood.Hash = bind.Pack.unpack(body, mut r)?
+    let callees = blood.codec.unpack_vec_presized<(blood.link.UnitId, blood.Hash)>(body, mut r, EMIT_PLAN_PAIR_MIN_WIRE_BYTES, EMIT_PLAN_STAMPS_RESERVE_MAX, Option.None)?
+    let consts = blood.codec.unpack_vec_presized<(blood.link.UnitId, blood.Hash)>(body, mut r, EMIT_PLAN_PAIR_MIN_WIRE_BYTES, EMIT_PLAN_STAMPS_RESERVE_MAX, Option.None)?
+    let rows = blood.codec.unpack_vec_presized<(blood.link.UnitId, blood.Hash, blood.Hash)>(body, mut r, EMIT_PLAN_ROW_MIN_WIRE_BYTES, EMIT_PLAN_STAMPS_RESERVE_MAX, Option.None)?
+    bind.finished(body, r)?
+    CachedPlanStamps { nom_key, callees, consts, rows }
+}
+
+/// Load and MAC-verify `plan-stamps.v5`, pre-sizing its three `Vec` fields past `bind`'s 64 KiB
+/// `reserve_hint` cap while preserving exact wire, depth, budget, and trailing-byte parity.
+priv fn emit_plan_stamps_load(path: str, secret: [u8; 32]) -> Option<CachedPlanStamps> needs { std.os.Libc } {
+    let raw = emit_plan_cache_read_verified(path, EMIT_PLAN_STAMPS_MAGIC, EMIT_PLAN_STAMPS_DOMAIN, secret) ?? return Option.None
+    let body = raw.view_of()[EMIT_PLAN_CACHE_HEADER_BYTES..raw.len()]
+    let r = (try { bind.reader_with_limit(body, blood.codec.DERIVED_FRAME_MAX)? }).ok() ?? return Option.None
+    (try { emit_plan_stamps_unpack(body, mut r)? }).ok()
+}
+
+priv fn emit_plan_cache_cap(hint_bytes: u64) -> u64 {
+    if hint_bytes > EMIT_PLAN_CACHE_MAX_BYTES { EMIT_PLAN_CACHE_MAX_BYTES } else { hint_bytes }
+}
+
+priv fn emit_entry_unit_pack_hint(e: CachedEntryUnit) -> u64 {
+    emit_plan_cache_cap(sat_add_u64(sat_add_u64(4096u64, e.unit.ir.len()), e.unit.bytes_hex.len()))
+}
+
+/// Upper-bound packed-byte hint for `CachedPlanStamps` (at most 40 varint bytes per 4-word `Hash`
+/// plus the `UnitId` tag: <= 84 bytes per 2-tuple, <= 124 bytes per 3-tuple).
+priv fn emit_plan_stamps_pack_hint(s: CachedPlanStamps) -> u64 {
+    let c = std.u64.saturating_mul(s.callees.len(), 84u64)
+    let k = std.u64.saturating_mul(s.consts.len(), 84u64)
+    let r = std.u64.saturating_mul(s.rows.len(), 124u64)
+    emit_plan_cache_cap(sat_add_u64(sat_add_u64(sat_add_u64(64u64, c), k), r))
+}
+
+priv fn emit_plan_cache_save<T: bind.Pack>(objs_dir: str, path: str, magic: [u8; 4], domain: str, secret: [u8; 32], hint_bytes: u64, move value: T) -> bool needs { std.os.Libc } {
+    let frame: Vec<u8> = Vec.with_capacity_u8(EMIT_PLAN_CACHE_HEADER_BYTES + emit_plan_cache_cap(hint_bytes))
+    frame.push_bytes(magic)
+    let zero_mac: [u8; 32] = [0u8; 32]
+    frame.push_bytes(zero_mac)
+    bind.Pack.pack(value, mut frame.items)
+    if frame.len() > EMIT_PLAN_CACHE_MAX_BYTES { return false }
+    let mac = emit_plan_cache_mac(magic, domain, emit_plan_cache_basename(path), frame.items.slice_u8(EMIT_PLAN_CACHE_HEADER_BYTES, frame.len()), secret)
+    frame.copy_from_slice(4u64, mac, 0u64, 32u64)
+    let _ = try { std.os.mkdir_all(objs_dir)?; true } catch { std.os.Errno { .. } => false }
+    try { std.os.replace_file(path, frame.view_of(), std.os.Durability.RenameOnly)?; true } catch { std.os.Errno { .. } => false }
+}
+
+priv fn emit_cached_entry_valid(u: EmittedUnit, is_lib: bool, emitter: compiler.UnitEmitterId) -> bool {
+    let want_name = if is_lib { "library_metadata" } else { "entry" }
+    if u.name != want_name { return false }
+    if is_lib && u.shared.len() != 0u64 { return false }
+    let want_hex = emit_bytes_hex(u.ir)
+    if u.bytes_hex != want_hex { return false }
+    blood.Hash.of_def(u.key).eq(blood.Hash.of_def(emit_entry_unit_key(is_lib, emitter, want_hex)))
+}
+
+priv fn emit_rt_cold_flag(prog: blood.query.ClosedBundle, const_by_hash: Map<blood.Hash, blood.link.UnitId>, name: str, sym: Option<blood.link.UnitId>, mut cache: Map<blood.link.UnitId, ResolvedCallee>) -> u8 fails { EmitFault } {
+    if sym is Option.Some { for r in prog.runtime { if r.name == name { return if emit_resolve_callee_with(prog, r.unit_index, const_by_hash, mut cache)?.abi.cold { 1u8 } else { 0u8 } } } }
+    0u8
+}
+
+priv fn emit_entry_cache_key(prog: blood.query.ClosedBundle, const_by_hash: Map<blood.Hash, blood.link.UnitId>, rt_table: Vec<compiler.UnitRtDecl>, flags: EmitFlags, apple_objc: bool, target_attrs: compiler.TargetCpuAttrs, emitter: compiler.UnitEmitterId, workers: u64, mut cache: Map<blood.link.UnitId, ResolvedCallee>) -> Option<blood.Hash> fails { EmitFault } {
+    let h = std.hash.Blake3.derive_key(EMIT_ENTRY_KEY_DOMAIN)
+    let n_units = prog.units.len()
+    let w_n = emit_buf_worker_count(n_units, workers)
+    let rt_est: u64 = if prog.entry_abi is compiler.EntryAbi.Library { 0u64 } else if rt_table.len() > 256u64 { 16384u64 } else { rt_table.len() * 64u64 }
+    let unit_est: u64 = if w_n <= 1u64 { if n_units > 128u64 { 16384u64 } else { n_units * 128u64 } } else { 0u64 }
+    let buf: Vec<u8> = Vec.with_capacity_u8(4096u64 + rt_est + unit_est)
+    let flush_id = prog.rt_by_name.get_cloned("std.rt.buf_flush"); let arena_id = if flags.arena is ArenaUse.Used { prog.rt_by_name.get_cloned("std.rt.arena_release") } else { Option<blood.link.UnitId>.None }
+    bind.Pack.pack(prog.target, mut buf.items); bind.Pack.pack(emitter, mut buf.items); bind.Pack.pack(prog.entry_abi, mut buf.items); bind.Pack.pack(prog.rt_mode, mut buf.items)
+    bind.Pack.pack(flush_id, mut buf.items); bind.Pack.pack(arena_id, mut buf.items)
+    if prog.entry_abi is compiler.EntryAbi.Library { buf.push(0u8); buf.push(if apple_objc { 1u8 } else { 0u8 }) } else {
+        buf.push(emit_rt_cold_flag(prog, const_by_hash, "std.rt.buf_flush", flush_id, mut cache)?)
+        buf.push(emit_rt_cold_flag(prog, const_by_hash, "std.rt.arena_release", arena_id, mut cache)?)
+        bind.Pack.pack(rt_table, mut buf.items); bind.Pack.pack(target_attrs, mut buf.items)
+        buf.push(if flags.arena is ArenaUse.Used { 1u8 } else { 0u8 }); buf.push(if flags.process is blood.link.ProcessUse.Used { 1u8 } else { 0u8 })
+        buf.push(if flags.arena_pre_adopt { 1u8 } else { 0u8 }); buf.push(if apple_objc { 1u8 } else { 0u8 })
+        match prog.const_trap {
+            blood.query.ConstTrap.None => buf.push(0u8)
+            blood.query.ConstTrap.Trapped { trap } => { buf.push(1u8); bind.Pack.pack(trap.kind, mut buf.items); bind.Pack.pack(trap.def, mut buf.items); bind.Pack.pack(trap.expr, mut buf.items) }
+        }
+        match prog.entry {
+            blood.query.BundleEntry.Main { entry_unit, .. } => {
+                if entry_unit >= n_units { return Option.None }
+                let rc = emit_resolve_callee_with(prog, entry_unit, const_by_hash, mut cache)?
+                if rc.failure is Option.Some { return Option.None }
+                buf.push(1u8); bind.Pack.pack(prog.units[entry_unit].id, mut buf.items); bind.Pack.pack(rc, mut buf.items)
+            }
+            blood.query.BundleEntry.Tests { dispatch_unit, cases } => {
+                if dispatch_unit >= n_units { return Option.None }
+                buf.push(2u8); bind.Pack.pack(prog.units[dispatch_unit].id, mut buf.items); bind.Pack.pack(cases.len(), mut buf.items)
+                let any_tape = false
+                for tc in cases {
+                    let Option.Some(idx) = prog.unit_by_id.get_cloned(tc.unit_id) else { return Option.None }
+                    let rc = emit_resolve_callee_with(prog, idx, const_by_hash, mut cache)?
+                    bind.Pack.pack(tc.name, mut buf.items); bind.Pack.pack(tc.unit_id, mut buf.items); bind.Pack.pack(rc, mut buf.items)
+                    bind.Pack.pack(emit_test_error_names(prog, prog.units[idx], rc.failure)?, mut buf.items)
+                    let tc_tape = emit_test_case_tape_mutable(prog, prog.units[idx], rc.abi)
+                    buf.push(match tc_tape {
+                        Option.None => 0u8
+                        Option.Some(false) => 1u8
+                        Option.Some(true) => 2u8
+                    })
+                    if tc_tape is Option.Some { any_tape = true }
+                    if buf.len() >= 16384u64 { h.update(buf.view_of()); buf.clear() }
+                }
+                if any_tape {
+                    buf.push(1u8)
+                    for name in blood.link.RT_PROP_HELPERS {
+                        let pid = prog.rt_by_name.get_cloned(name)
+                        bind.Pack.pack(pid, mut buf.items)
+                        buf.push(emit_rt_cold_flag(prog, const_by_hash, name, pid, mut cache)?)
+                    }
+                } else {
+                    buf.push(0u8)
+                }
+                let nks = prog.nominals.keys(); nks.sort_by(|x: blood.link.LayoutId, y: blood.link.LayoutId| -> Ordering { emit_hash_cmp(x.hash, y.hash) })
+                bind.Pack.pack(nks.len(), mut buf.items)
+                for lh in nks { if prog.nominals.get_view(lh) is Option.Some(nom) { bind.Pack.pack(lh, mut buf.items); bind.Pack.pack(nom, mut buf.items) }; if buf.len() >= 16384u64 { h.update(buf.view_of()); buf.clear() } }
+            }
+            blood.query.BundleEntry.Exports { .. } => return Option.None
+        }
+    }
+    bind.Pack.pack(n_units, mut buf.items)
+    if w_n <= 1u64 {
+        for cu in prog.units { bind.Pack.pack(cu.id, mut buf.items); bind.Pack.pack(cu.unit.symbol, mut buf.items); if buf.len() >= 16384u64 { h.update(buf.view_of()); buf.clear() } }
+    } else {
+        // BLAKE3 hashes the byte stream whatever the `update` split, so the packed spans feed in order.
+        h.update(buf.view_of()); buf.clear()
+        for part in emit_pack_unit_symbols(prog.units, w_n) { h.update(part.view_of()) }
+    }
+    if buf.len() > 0u64 { h.update(buf.view_of()) }
+    Option.Some(blood.hash_from_bytes(h.finish()))
+}
+
+/// Each `units` span's packed `(id, symbol)` rows across `w_n` contiguous `PoolTasks` spans, in
+/// unit order: the bytes `emit_entry_cache_key`'s serial loop packs, cut at span edges.
+priv fn emit_pack_unit_symbols(units: Vec<blood.query.FinalUnit>, w_n: u64) -> Vec<Vec<u8>> {
+    let spans = partition_chunks(units.len(), w_n)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<u8> {
+            let part: Vec<u8> = Vec.with_capacity_u8((span.end - span.start).to_u64() * 96u64)
+            for i in span.start.to_u64()..span.end.to_u64() { bind.Pack.pack(units[i].id, mut part.items); bind.Pack.pack(units[i].unit.symbol, mut part.items) }
+            part
+        })
+    }
+}
+
+priv fn emit_dep_nom_key(dep: ShardDepIndex) -> blood.Hash {
+    let h = std.hash.Blake3.derive_key(EMIT_PLAN_NOM_KEY_DOMAIN); let buf: Vec<u8> = Vec.with_capacity_u8(4096u64)
+    let rts = dep.rt_callee_ids.items(); rts.sort_by(|x: blood.link.UnitId, y: blood.link.UnitId| -> Ordering { emit_unit_id_cmp(x, y) })
+    bind.Pack.pack(rts, mut buf.items)
+    let nks = dep.nom_dig.keys(); nks.sort_by(|x: blood.link.LayoutId, y: blood.link.LayoutId| -> Ordering { emit_hash_cmp(x.hash, y.hash) })
+    bind.Pack.pack(nks.len(), mut buf.items)
+    for lh in nks {
+        bind.Pack.pack(lh, mut buf.items); if dep.nom_dig.get_cloned(lh) is Option.Some(d) { bind.Pack.pack(d, mut buf.items) }
+        match dep.nom_edges.get_view(lh) { Option.Some(es) => { buf.push(1u8); bind.Pack.pack(es, mut buf.items) }, Option.None => buf.push(0u8) }
+        if buf.len() >= 16384u64 { h.update(buf.view_of()); buf.clear() }
+    }
+    if buf.len() > 0u64 { h.update(buf.view_of()) }
+    blood.hash_from_bytes(h.finish())
+}
+
+priv fn emit_dep_dirty_map(old: Vec<(blood.link.UnitId, blood.Hash)>, cur: Map<blood.link.UnitId, blood.Hash>, mut dirty: Set<blood.link.UnitId>) {
+    let seen: u64 = 0u64
+    for (id, od) in old { match cur.get_cloned(id) { Option.Some(nd) => { seen = seen + 1u64; if !od.eq(nd) { dirty.insert(id); () } }, Option.None => { dirty.insert(id); () } } }
+    if seen != cur.len() {
+        let old_set = Set.with_capacity<blood.link.UnitId>(old.len()); for (id, _) in old { old_set.insert(id); () }
+        for id in cur.keys_view() { if !old_set.contains(id) { dirty.insert(id); () } }
+    }
+}
+
+priv fn emit_plan_stamps_resolve(dep: ShardDepIndex, table: EmitFrozenTable, units: [DirectFnUnit], workers: u64, move cached: Option<CachedPlanStamps>) -> (Vec<blood.Hash>, Option<CachedPlanStamps>) {
+    let non_rt: u64 = 0u64
+    for ce in table.callees { if !dep.rt_callee_ids.contains(ce.id) { non_rt = non_rt + 1u64 } }
+    if non_rt != dep.callee_dig.len() || table.consts.len() != dep.const_dig.len() { return (emit_row_stamps(dep, units, workers), Option.None) }
+    let nom_key = emit_dep_nom_key(dep); let dirty = Set.new<blood.link.UnitId>()
+    let held = Map.new<blood.link.UnitId, (blood.Hash, blood.Hash)>(); let prev_rows: u64 = 0u64; let had_nom_hit = false
+    if cached is Option.Some(cs) && cs.nom_key.eq(nom_key) {
+        had_nom_hit = true; prev_rows = cs.rows.len()
+        emit_dep_dirty_map(cs.callees, dep.callee_dig, mut dirty); emit_dep_dirty_map(cs.consts, dep.const_dig, mut dirty)
+        held = Map.with_capacity<blood.link.UnitId, (blood.Hash, blood.Hash)>(prev_rows)
+        for (id, rh, rd) in cs.rows { held.insert(id, (rh, rd)); () }
+    }
+    let (stamps, rows, missed) = emit_row_stamps_impl(dep, units, held, dirty, true, workers)
+    if had_nom_hit && !missed && dirty.len() == 0u64 && rows.len() == prev_rows { return (stamps, Option.None) }
+    let cks = dep.callee_dig.keys_view(); let cvs = dep.callee_dig.values_view()
+    let callees: Vec<(blood.link.UnitId, blood.Hash)> = Vec.with_capacity(cks.len())
+    for i in 0u64..cks.len() { callees.push((cks[i], cvs[i])) }
+    let kks = dep.const_dig.keys_view(); let kvs = dep.const_dig.values_view()
+    let consts: Vec<(blood.link.UnitId, blood.Hash)> = Vec.with_capacity(kks.len())
+    for i in 0u64..kks.len() { consts.push((kks[i], kvs[i])) }
+    (stamps, Option.Some { value: CachedPlanStamps { nom_key, callees, consts, rows } })
+}

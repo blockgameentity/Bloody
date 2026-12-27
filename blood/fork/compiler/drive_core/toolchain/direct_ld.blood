@@ -1,0 +1,1691 @@
+/// Direct ELF and Darwin links. Probe the selected Clang driver for its exact linker recipe,
+/// cache it with the host inputs it depends on, then translate only flags we can preserve.
+namespace blood.drive_core;
+
+/// Whether direct POSIX `ld` / `ld.lld` invocation is enabled for `BLOOD_DIRECT_LD` (`"0"`,
+/// `"off"`, or `"false"` forces the `clang` driver, mirroring `BLOOD_WIN_DIRECT_LLD`).
+priv fn direct_ld_enabled_from(raw: str) -> bool {
+    let v = ascii_lower(raw.trim())
+    v != "0" && v != "off" && v != "false"
+}
+
+pub fn direct_ld_enabled() -> bool needs { std.os.Libc } {
+    direct_ld_enabled_from(env_text("BLOOD_DIRECT_LD"))
+}
+
+/// Environment knob selecting mold for eligible small native Linux GNU ELF `Dev` and `Test`
+/// executables. Defaults to off (`ld.lld`) when empty/unset because `mold 2.30` (shipped on
+/// Ubuntu 24.04) drops `SHF_WRITE` on mixed `.data.rel.ro.*` sections (fixed in `mold 2.31`).
+/// Explicit `auto`, `1`, `on`, or `true` enables `mold`; `Release` always stays on `ld.lld`
+/// (where `link_policy` emits `--icf=safe` and Release binary parity remains pinned to
+/// `ld.lld`), and `0`, `off`, `false`, empty/unset, or any other value keeps `ld.lld` (fail
+/// closed).
+pub const ELF_USE_MOLD_ENV: str = "BLOOD_USE_MOLD"
+/// Largest object count whose path list may ride the command line instead of a response file.
+pub const ELF_SMALL_LINK_MAX_OBJS: u64 = 32u64
+/// Largest cumulative object-path byte total inlined on the command line.
+pub const ELF_INLINE_ARGV_MAX_BYTES: u64 = 8192u64
+
+@derive(Eq, Copy)
+pub enum ElfMoldMode { Off, On }
+
+pub fn elf_mold_mode_from(raw: str) -> ElfMoldMode {
+    let v = ascii_lower(raw.trim())
+    if v == "auto" || v == "1" || v == "on" || v == "true" { return .On }
+    .Off // empty/unset, "0", "off", "false", or any unknown value fails closed to ld.lld
+}
+
+pub fn elf_mold_mode() -> ElfMoldMode needs { std.os.Libc } {
+    elf_mold_mode_from(env_text(ELF_USE_MOLD_ENV))
+}
+
+/// Whether `plan` can reach a Linux or macOS linker without the `clang` driver at all: Clang
+/// only, never COFF or WebAssembly (each has its own direct path), and on ELF an `lld` this box
+/// has. `BLOOD_DIRECT_LD=0` is the caller's decision and an untranslatable `ld_flags` entry is
+/// `unwrap_posix_driver_ld_argv`'s.
+pub fn link_can_use_direct_ld(target: Target, cc_prog: str, lld: LinkLld) -> bool {
+    if !link_cc_is_clang(cc_prog) { return false }
+    match target.obj_format() {
+        compiler.ObjFormat.MachO => true
+        compiler.ObjFormat.Elf => !target.is_android() && !(lld is LinkLld.Absent)
+        compiler.ObjFormat.Coff | compiler.ObjFormat.Wasm => false
+    }
+}
+
+/// The dry run's only input: a character device the driver treats as one linker object, so
+/// `clang -###` prints the linker line alone and every path it would have passed stays readable.
+priv const DIRECT_LD_PROBE_INPUT: str = "/dev/null"
+
+/// The `clang` driver flag that selects `lld`, so a dry run (and `link_lld_tlsdesc_for`) resolves
+/// the identical linker the clang path would have used.
+fn link_lld_driver_flag(lld: LinkLld) -> Option<str> {
+    match lld {
+        LinkLld.Absent => Option.None
+        LinkLld.Lld => Option.Some("-fuse-ld=lld")
+        LinkLld.Versioned { ver } => Option.Some("-fuse-ld=lld-${ver}")
+        LinkLld.At { path } => Option.Some("--ld-path=${path}")
+    }
+}
+
+/// Cache-key spelling of one `LinkLld` choice.
+priv fn link_lld_tag(lld: LinkLld) -> str {
+    match lld {
+        LinkLld.Absent => "absent"
+        LinkLld.Lld => "lld"
+        LinkLld.Versioned { ver } => "lld-${ver}"
+        LinkLld.At { path } => "at:${path}"
+    }
+}
+
+/// `args[i + 1]` for the first `args[i] == flag`.
+priv fn link_flag_value(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == flag { return Option.Some(args[i + 1].clone()) }
+        i += 1
+    }
+    Option.None
+}
+
+/// One linker command line split at the dry run's probe object: the linker program, its fixed
+/// prefix (mode, emulation, `-platform_version`), the CRT objects before the object list, the
+/// search dirs, and the library tail that follows it.
+@derive(Eq, bind.Pack)
+priv struct ClangLinkerProbe {
+    prog: str
+    prefix: Vec<str>
+    head_objs: Vec<str>
+    lib_dirs: Vec<str>
+    tail: Vec<str>
+}
+
+/// Parse the linker line of a `clang -###` dry run whose only input is `probe_input`: every token
+/// before `-o` is the fixed prefix, the non-flag paths after its value are CRT head objects, the
+/// `-L` run after them is the search path, and everything after `probe_input` is the library tail.
+/// Answers `None` for a line without `-o`, without the probe object, with a truncated
+/// prefix, or with a token between the search dirs and the probe object that belongs to no
+/// bucket: the recipe never drops an argument `clang` asked its linker for. Requires a single
+/// ` "`-prefixed job line via [[single_clang_dry_run_job_line]] and rejects unclosed quotes or
+/// partially quoted tokens on the job line or any `"`-prefixed line.
+priv fn parse_clang_link_dry_run(output: str, probe_input: str) -> Option<ClangLinkerProbe> {
+    let .Some(line) = single_clang_dry_run_job_line(output) else { return .None }
+    let .Some(tokens) = tokenize_clang_dry_run_line(line) else { return .None }
+    if tokens.len() < 4 { return .None }
+    let out_at: Option<u64> = .None
+    let seen_input = false
+    for i in 0..tokens.len() {
+        if tokens[i] == probe_input { seen_input = true }
+        if tokens[i] == "-o" && out_at is .None { out_at = .Some(i) }
+    }
+    if !seen_input { return .None }
+    let .Some(at) = out_at else { return .None }
+    if at < 2 || at + 1 >= tokens.len() { return .None }
+    let prefix: Vec<str> = [tokens[i].clone() for i in 1..at]
+    let head_objs: Vec<str> = []
+    let lib_dirs: Vec<str> = []
+    let i: u64 = at + 2
+    while i < tokens.len() && !tokens[i].starts_with("-") && tokens[i] != probe_input {
+        head_objs.push(tokens[i].clone())
+        i += 1
+    }
+    while i < tokens.len() && tokens[i].starts_with("-L") && tokens[i].len > 2 {
+        lib_dirs.push(tokens[i][2u64..tokens[i].len].clone())
+        i += 1
+    }
+    if i >= tokens.len() || tokens[i] != probe_input { return .None }
+    let tail: Vec<str> = [tokens[k].clone() for k in (i + 1)..tokens.len()]
+    .Some(ClangLinkerProbe { prog: tokens[0].clone(), prefix, head_objs, lib_dirs, tail })
+}
+
+/// Return the sole ` "`-prefixed quoted job line from `clang -###` output (Clang escapes literal
+/// `"` as `\"` inside quoted args), so embedded LFs in `LIBRARY_PATH`, `PATH`, or unquoted headers
+/// such as `InstalledDir:` cannot precede or spoof the real linker line. Also rejects any
+/// `"`-prefixed line with an unclosed quote or partially quoted token.
+priv fn single_clang_dry_run_job_line(output: str) -> Option<str> {
+    let job_line: Option<str> = .None
+    for raw_line in output.split("\n") {
+        if raw_line.starts_with(" \"") {
+            if job_line is .Some { return .None }
+            job_line = .Some(raw_line.clone())
+        } else if raw_line.starts_with("\"") && tokenize_clang_dry_run_line(raw_line) is .None {
+            return .None
+        }
+    }
+    job_line
+}
+
+/// One `clang -### -v` dry run of a link whose only input is the probe object: the parsed
+/// linker recipe when the output had one, beside the Clang default-config probe from it.
+priv struct ClangLinkerProbeRun {
+    priv probe: Option<ClangLinkerProbe>
+    priv config: ClangConfigProbe
+}
+
+/// Outcome of a bounded `clang -### -v` link dry run, keeping a clean non-zero `Exit.Code`
+/// distinct from spawn/timeout/signal/truncation/UTF-8/config rejections so [[probe_clang_linker]]
+/// can still confirm a failing driver's default-config state.
+priv enum ClangDryRun {
+    Ok { output: str }
+    NonZero
+    Rejected
+}
+
+/// Spawn one scrubbed, bounded (`CLANG_PROBE_TIMEOUT_NS`, `LINK_PROG_NAME_MAX_BYTES`)
+/// `clang -### -v` link dry run targeting `DIRECT_LD_PROBE_INPUT`, requiring strict UTF-8 on both
+/// streams and honoring `cfg_policy`.
+priv fn run_clang_linker_dry_run(
+    cc_prog: str, tf: str, extra: Vec<str>, out_tmp: str, cfg_policy: LinkDefaultConfigPolicy,
+) -> ClangDryRun needs { std.os.Libc } {
+    let cmd = std.sys.command(cc_prog)
+    cmd.env = .Some(cc_scrubbed_env())
+    cmd.timeout_ns = CLANG_PROBE_TIMEOUT_NS
+    std.sys.arg(mut cmd, "-###")
+    std.sys.arg(mut cmd, "-v")
+    if tf != "" { std.sys.arg(mut cmd, tf) }
+    for a in extra { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, safe_arg_path(out_tmp))
+    std.sys.arg(mut cmd, DIRECT_LD_PROBE_INPUT)
+    let out: std.sys.BytesOutput = provide { std.sys.SystemProcess } {
+        try { std.sys.run_bytes(cmd, LINK_PROG_NAME_MAX_BYTES)? } catch {
+            std.sys.IoError { .. } => return .Rejected
+        }
+    }
+    if out.truncated { return .Rejected }
+    let .Some(out_text) = (try std.bytes.to_str(out.stdout.view_of())).ok() else {
+        return .Rejected
+    }
+    let .Some(err_text) = (try std.bytes.to_str(out.stderr.view_of())).ok() else {
+        return .Rejected
+    }
+    if cfg_policy is .RejectActive
+        && (link_output_has_config_file(out_text) || link_output_has_config_file(err_text)) {
+        return .Rejected
+    }
+    match out.status {
+        .Code { code } => if code != 0 { return .NonZero }
+        .Signal { .. } | .Unknown => return .Rejected
+    }
+    .Ok { output: "$out_text\n$err_text" }
+}
+
+/// One `clang -### -v` dry run of a link whose only input is the probe object.
+priv fn probe_clang_linker(cc_prog: str, target: Target, extra: Vec<str>, out_tmp: str) -> ClangLinkerProbeRun needs { std.os.Libc } {
+    let pre = clang_config_pre_probe(cc_prog)
+    let tf = link_effective_target_flag(target)
+    let unverified = ClangConfigProbe { state: .Unverified, guard: .None }
+    let combined = match run_clang_linker_dry_run(cc_prog, tf, extra, out_tmp, .Allow) {
+        .Ok { output } => output
+        .Rejected => return ClangLinkerProbeRun { probe: .None, config: unverified }
+        .NonZero => {
+            // A failing `clang -### -v` can abort on a broken default config (such as a missing
+            // `@file`) before printing `Configuration file:`, so confirm with an independent
+            // zero-exit `clang -v` probe (zero-spawn when `CLANG_NO_DEFAULT_CONFIG` is non-empty)
+            // and verify files and non-pre-snapshotted watched dirs were settled before `pre`.
+            let confirmed = clang_config_probe_with(cc_prog, tf, CLANG_PROBE_TIMEOUT_NS, pre)
+            let cfg = if clang_config_confirmed_since(confirmed, pre) {
+                confirmed
+            } else { unverified }
+            return ClangLinkerProbeRun { probe: .None, config: cfg }
+        }
+    }
+    let config = clang_config_probe_from_output(cc_prog, combined, pre)
+    let needs_reconfirm = config.state is .Hashed && !clang_config_confirmed_since(config, pre)
+    if needs_reconfirm {
+        // Re-confirm the dry run when a selected `.cfg` is unsettled so an edit between
+        // `clang -### -v` and hashing the file cannot cache the old recipe under the new digest.
+        // Mark `.Unverified` (not just `guard: .None`) on mismatch so `clang_config_pair` cannot
+        // pair an unconfirmed PIE recipe with a later `-shared` probe's guard.
+        let same = if config.guard is .None {
+            false
+        } else {
+            match run_clang_linker_dry_run(cc_prog, tf, extra, out_tmp, .Allow) {
+                .Ok { output: out2 } => out2 == combined
+                    && direct_ld_config_valid(config.state, config.guard),
+                .NonZero | .Rejected => false,
+            }
+        }
+        if !same {
+            config = ClangConfigProbe { state: .Unverified, guard: .None }
+        }
+    }
+    let probe = parse_clang_link_dry_run(combined, DIRECT_LD_PROBE_INPUT)
+    ClangLinkerProbeRun { probe, config }
+}
+
+/// The dirs among `dirs` that exist here, in order and once each. Shared by the Darwin and
+/// Windows direct-linker probes: each names every search dir `clang` hands its linker, and
+/// Apple's includes `-L/usr/local/lib` even on a box that never installed Homebrew; a dir `ld`
+/// cannot open is not a reason to refuse the recipe, so it is dropped rather than fatal.
+priv fn existing_unique_dirs(dirs: Vec<str>) -> Vec<str> needs { std.os.Libc } {
+    partition_unique_dirs(dirs).0
+}
+
+/// Split the non-empty dirs among `dirs` into (existing, absent), once each in first-seen order,
+/// checking each unique dir with one `link_path_exists` call so both halves agree.
+priv fn partition_unique_dirs(dirs: Vec<str>) -> (Vec<str>, Vec<str>) needs { std.os.Libc } {
+    let existing: Vec<str> = []
+    let absent: Vec<str> = []
+    for d in dirs {
+        if d == "" || existing.contains(d) || absent.contains(d) { continue }
+        if link_path_exists(d) { existing.push(d.clone()) } else { absent.push(d.clone()) }
+    }
+    (existing, absent)
+}
+
+/// `probe -###` output is the second half of a toolchain cache key: it changes when the compiler
+/// binary, the target, the `lld` choice, or one of the driver variables that steers it changes.
+priv fn direct_ld_env_digest(salt: str, parts: Vec<str>) -> str {
+    let m = std.bytes.Bytes.new()
+    for p in parts { link_cache_field(mut m, p) }
+    blood.digest(salt, m.view_of()).hex()
+}
+
+/// Cache flavors of the direct-linker recipes; bumping one retires every older entry cleanly.
+priv const ELF_LLD_CACHE_VERSION: str = "elf-lld.v4"
+priv const DARWIN_LD_CACHE_VERSION: str = "darwin-ld.v3"
+
+priv fn direct_ld_cache_path(cache_dir: str, flavor: str, target: Target) -> str {
+    toolchain_derived_cache_path(cache_dir, "${flavor}-${sanitize_triple(target.triple())}.cache")
+}
+
+priv fn direct_ld_cache_key(flavor: str, target: Target, cc_stamp: str, lld_tag: str, env_digest: str) -> str {
+    "${flavor}|${target.triple()}|${cc_stamp}|${lld_tag}|${env_digest}"
+}
+
+/// The `-shared` half of an ELF recipe, probed only when a shared link first needs it:
+/// `Unprobed` keeps a valid PIE recipe cacheable without paying the second dry run.
+@derive(Eq, bind.Pack)
+priv enum ElfLldSharedProbe {
+    Unprobed
+    Available {
+        prefix: Vec<str>
+        head: Vec<str>
+        tail: Vec<str>
+        lib_dirs: Vec<str>
+        absent_lib_dirs: Vec<str>
+    }
+    Unavailable
+}
+
+/// The direct `ld.lld` recipe probed from `clang -###` on ELF: the resolved linker, the
+/// complete PIE prefix (mode flags, emulation, interpreter), the CRT sandwich on both sides of
+/// the object list, the lazily probed `-shared` shape, and the PIE search dirs clang passes
+/// (in clang's order) beside the dirs clang named that do not exist here (their later
+/// appearance invalidates the cache). The `-shared` shape carries its own
+/// `lib_dirs`/`absent_lib_dirs` pair, separate from the PIE `pie_lib_dirs` and
+/// `pie_absent_lib_dirs` pair, so neither shape's `-L` order leaks into the other.
+@derive(Eq, bind.Pack)
+priv struct ElfLldToolchain {
+    lld: str
+    pie_prefix: Vec<str>
+    pie_head: Vec<str>
+    pie_tail: Vec<str>
+    shared: ElfLldSharedProbe
+    pie_lib_dirs: Vec<str>
+    pie_absent_lib_dirs: Vec<str>
+}
+
+@derive(Eq, bind.Pack)
+priv enum ElfLldProbe {
+    Available { tc: ElfLldToolchain }
+    Unavailable
+}
+
+@derive(Eq, bind.Pack)
+priv struct ElfLldCacheEntry {
+    key: str, probe: ElfLldProbe,
+    priv config_state: ClangConfigState,
+    priv config_guard: Option<ClangConfigGuard>,
+}
+
+/// The direct Apple `ld` recipe probed once from `clang -###` on macOS: the system linker, the
+/// prefix `ld` needs for an executable and for a dylib (`-arch`, `-platform_version`,
+/// `-syslibroot`), the library tail, and clang's search dirs.
+@derive(Eq, bind.Pack)
+priv struct DarwinLdToolchain {
+    ld: str
+    exe_prefix: Vec<str>
+    exe_tail: Vec<str>
+    shared_prefix: Vec<str>
+    shared_tail: Vec<str>
+    lib_dirs: Vec<str>
+}
+
+@derive(Eq, bind.Pack)
+priv enum DarwinLdProbe {
+    Available { tc: DarwinLdToolchain }
+    Unavailable
+}
+
+@derive(Eq, bind.Pack)
+priv struct DarwinLdCacheEntry {
+    key: str, probe: DarwinLdProbe,
+    priv config_state: ClangConfigState,
+    priv config_guard: Option<ClangConfigGuard>,
+}
+
+/// Outcome of one ELF `ld.lld` probe. `Incomplete` carries no config because a missing,
+/// non-absolute, or wrong-architecture CRT object beside an existing `ld.lld` must not be cached.
+priv enum ElfLldProbeResult {
+    Found { tc: ElfLldToolchain, config: ClangConfigProbe }
+    Missing { config: ClangConfigProbe }
+    Incomplete
+}
+
+/// Outcome of one Darwin `ld` probe: the recipe when valid, beside the Clang config probe.
+priv struct DarwinLdProbeResult {
+    priv tc: Option<DarwinLdToolchain>
+    priv config: ClangConfigProbe
+}
+
+/// Expected little-endian ELF64 `e_machine` for a GNU/LLD `-m` emulation token.
+priv fn elf_emulation_machine(emul: str) -> Option<u16> {
+    match emul {
+        "elf_x86_64" => .Some(binfmt.EM_X86_64)
+        "aarch64linux" | "aarch64elf" => .Some(binfmt.EM_AARCH64)
+        _ => .None
+    }
+}
+
+/// Outcome of scanning ELF linker arguments for `-m <emul>` and joined `-m<emul>` flags.
+@derive(Copy, Eq)
+priv enum ElfEmulScan {
+    Absent
+    Agreed(u16)
+    Invalid
+}
+
+/// Fold every `-m <emul>` and joined `-m<emul>` token in `args` into `init`, skipping two-token
+/// flags from [[elf_ld_flag_takes_value]] and their operands. Returns `.Invalid` on `--m`, a
+/// trailing bare `-m` or value-taking flag, an unknown emulation, or two tokens naming different
+/// ELF64 machines, because `ld.lld` honors the last `-m` on the line.
+priv fn elf_args_emul_scan(args: Vec<str>, init: ElfEmulScan) -> ElfEmulScan {
+    let state = init
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        let got: Option<u16> = if a == "-m" {
+            if i + 1 >= args.len() { return .Invalid }
+            let m = elf_emulation_machine(args[i + 1])
+            i += 2
+            if m is .None { return .Invalid }
+            m
+        } else if a == "--m" {
+            return .Invalid
+        } else if elf_ld_flag_takes_value(a) {
+            if i + 1 >= args.len() { return .Invalid }
+            i += 2
+            continue
+        } else if a.starts_with("-m") && !a.starts_with("-mllvm=") {
+            let m = elf_emulation_machine(a[2..a.len()])
+            i += 1
+            if m is .None { return .Invalid }
+            m
+        } else {
+            i += 1
+            .None
+        }
+        if got is .Some(m) {
+            state = match state {
+                .Absent => .Agreed(m)
+                .Agreed(prev) => if prev == m { .Agreed(m) } else { return .Invalid }
+                .Invalid => return .Invalid
+            }
+        }
+    }
+    state
+}
+
+/// Scan all replayed argument slices of one ELF recipe shape (`prefix`, `head`, `tail`) for `-m`
+/// consistency, starting from `init`.
+priv fn elf_shape_emul_scan(
+    prefix: Vec<str>, head: Vec<str>, tail: Vec<str>, init: ElfEmulScan,
+) -> ElfEmulScan {
+    let s1 = elf_args_emul_scan(prefix, init)
+    if s1 is .Invalid { return .Invalid }
+    let s2 = elf_args_emul_scan(head, s1)
+    if s2 is .Invalid { return .Invalid }
+    elf_args_emul_scan(tail, s2)
+}
+
+/// Whether `path` exists as a regular file (following symlinks) and, when it begins with ELF
+/// magic, is a 64-bit little-endian ELF file matching `want_machine`. Non-ELF regular files
+/// (archives, GNU `ld` linker scripts, or empty stubs) remain accepted so tail entries like
+/// `libgcc.a` and `libc.so` scripts pass through.
+priv fn elf_lld_obj_matches_machine(
+    path: str, want_machine: Option<u16>,
+) -> bool needs { std.os.Libc } {
+    if !host_path_is_file(path) { return false }
+    let .Some(want) = want_machine else { return true }
+    provide { std.sys.SystemFs } {
+        let .Some(fd) = (try std.sys.Fs.open(path, .Read)).ok() else { return false }
+        defer { std.sys.Fs.close(move fd) ?? () }
+        let .Some(meta) = (try std.sys.Fs.stat_fd(fd)).ok() else { return false }
+        if !(meta.kind is .File) { return false }
+        if meta.len < 4 { return true }
+        let read_len = if meta.len < 64 { meta.len } else { 64 }
+        let buf = std.bytes.Bytes.with_capacity(read_len)
+        if !elf_deplibs_read_exact(fd, 0, read_len, mut buf) { return false }
+        let hv = buf.view_of()
+        if !has_elf_magic(hv) { return true }
+        elf64_le_machine_matches(hv, want)
+    }
+}
+
+
+/// Whether every CRT entry in `head` and every positional token in `tail` is an absolute path to
+/// an existing regular file matching `want_machine`. In `tail`, operands of two-token flags from
+/// [[elf_ld_flag_takes_value]] skip the object-machine check (absolute operands must still resolve,
+/// following symlinks, to an existing file or directory), ordinary `-` flags pass, and bare `"-"`,
+/// non-absolute positional tokens, or a trailing bare value-taking flag fail closed.
+priv fn elf_lld_objs_valid(
+    head: Vec<str>, tail: Vec<str>, want_machine: Option<u16>,
+) -> bool needs { std.os.Libc } {
+    for p in head {
+        if !p.starts_with("/") || !elf_lld_obj_matches_machine(p, want_machine) { return false }
+    }
+    let skip_value = false
+    for p in tail {
+        if skip_value {
+            skip_value = false
+            if p.starts_with("/") && !host_path_is_file(p) && !host_path_is_dir(p) {
+                return false
+            }
+            continue
+        }
+        if elf_ld_flag_takes_value(p) {
+            skip_value = true
+        } else if p.starts_with("-") && p != "-" {
+            continue
+        } else if !p.starts_with("/") || !elf_lld_obj_matches_machine(p, want_machine) {
+            return false
+        }
+    }
+    !skip_value
+}
+
+/// Whether every search dir a shape names still exists and every absent dir is still absent.
+priv fn elf_lld_dir_lists_valid(lib_dirs: Vec<str>, absent_lib_dirs: Vec<str>) -> bool needs { std.os.Libc } {
+    for d in lib_dirs { if !link_path_exists(d) { return false } }
+    for d in absent_lib_dirs { if link_path_exists(d) { return false } }
+    true
+}
+
+/// Whether a linker binary exists and its PIE CRT sandwich passes [[elf_lld_objs_valid]].
+priv fn elf_lld_linker_and_objs_valid(
+    lld: str, head: Vec<str>, tail: Vec<str>, want_machine: Option<u16>,
+) -> bool needs { std.os.Libc } {
+    if lld == "" || !link_path_exists(lld) { return false }
+    elf_lld_objs_valid(head, tail, want_machine)
+}
+
+/// Outcome of checking an ELF recipe's `-m` emulation, `ld.lld` binary, and CRT sandwiches.
+@derive(Copy, Eq)
+priv enum ElfLldBinsStatus {
+    Valid
+    Invalid
+    Incomplete
+}
+
+/// Check an ELF recipe's `-m` emulation, `ld.lld` binary, and both CRT sandwiches (via
+/// [[elf_lld_objs_valid]]). Emulation and `ld.lld` existence are checked before CRT objects so
+/// a missing linker or mismatched `-shared` emulation returns `.Invalid` rather than
+/// `.Incomplete` when a CRT object is also missing.
+priv fn elf_lld_bins_status(tc: ElfLldToolchain) -> ElfLldBinsStatus needs { std.os.Libc } {
+    let pie_emul = elf_shape_emul_scan(tc.pie_prefix, tc.pie_head, tc.pie_tail, .Absent)
+    let want: Option<u16> = match pie_emul {
+        .Agreed(m) => .Some(m)
+        .Absent => .None
+        .Invalid => return .Invalid
+    }
+    if tc.lld == "" || !link_path_exists(tc.lld) { return .Invalid }
+    if tc.shared is .Available { prefix, head, tail, .. }
+        && elf_shape_emul_scan(prefix, head, tail, pie_emul) is .Invalid {
+        return .Invalid
+    }
+    if !elf_lld_objs_valid(tc.pie_head, tc.pie_tail, want) { return .Incomplete }
+    if tc.shared is .Available { head, tail, .. }
+        && !elf_lld_objs_valid(head, tail, want) {
+        return .Incomplete
+    }
+    .Valid
+}
+
+/// Whether the PIE half of an ELF recipe still names every valid path it requires: the `ld.lld`
+/// binary, matching PIE CRT objects, the PIE search dirs (present) and its absent dirs (still
+/// absent). A stale PIE shape invalidates a cached entry even while its `-shared` upgrade is
+/// being computed.
+priv fn elf_lld_pie_valid(tc: ElfLldToolchain) -> bool needs { std.os.Libc } {
+    let want: Option<u16> = match elf_shape_emul_scan(
+        tc.pie_prefix, tc.pie_head, tc.pie_tail, .Absent,
+    ) {
+        .Agreed(m) => .Some(m)
+        .Absent => .None
+        .Invalid => return false
+    }
+    elf_lld_linker_and_objs_valid(tc.lld, tc.pie_head, tc.pie_tail, want)
+        && elf_lld_dir_lists_valid(tc.pie_lib_dirs, tc.pie_absent_lib_dirs)
+}
+
+/// Whether every path a cached ELF recipe names still exists and matches its `-m` emulation: an
+/// upgraded LLVM, a removed multiarch package, or a host-architecture CRT fallback invalidates
+/// the entry instead of handing `ld.lld` a missing or mismatched object. Every absent dir entry
+/// must also remain absent, so a newly created search directory triggers a re-probe. Each shape's
+/// search-dir pair is checked separately.
+priv fn elf_lld_paths_valid(tc: ElfLldToolchain) -> bool needs { std.os.Libc } {
+    if !elf_lld_pie_valid(tc) { return false }
+    let pie_emul = elf_shape_emul_scan(tc.pie_prefix, tc.pie_head, tc.pie_tail, .Absent)
+    let want: Option<u16> = match pie_emul {
+        .Agreed(m) => .Some(m)
+        .Absent => .None
+        .Invalid => return false
+    }
+    match tc.shared {
+        .Available { prefix, head, tail, lib_dirs, absent_lib_dirs } => {
+            !(elf_shape_emul_scan(prefix, head, tail, pie_emul) is .Invalid)
+                && elf_lld_objs_valid(head, tail, want)
+                && elf_lld_dir_lists_valid(lib_dirs, absent_lib_dirs)
+        }
+        .Unprobed | .Unavailable => true,
+    }
+}
+
+/// Whether every path a cached Apple recipe names still exists (the SDK a probe resolved can be
+/// removed or replaced by an Xcode update).
+priv fn darwin_ld_paths_valid(tc: DarwinLdToolchain) -> bool needs { std.os.Libc } {
+    if tc.ld == "" || !link_path_exists(tc.ld) { return false }
+    let Option.Some(sysroot) = link_flag_value(tc.exe_prefix, "-syslibroot") else { return false }
+    if sysroot == "" || !link_path_exists(sysroot) { return false }
+    for p in tc.exe_tail { if p.starts_with("/") && !link_path_exists(p) { return false } }
+    for p in tc.shared_tail { if p.starts_with("/") && !link_path_exists(p) { return false } }
+    for d in tc.lib_dirs { if !link_path_exists(d) { return false } }
+    true
+}
+
+/// One multi-run probe's Clang config when both runs observed the same state, otherwise an
+/// `.Unverified` config so a mid-probe `.cfg` change is never cached as one recipe.
+priv fn clang_config_pair(first: ClangConfigProbe, move second: ClangConfigProbe) -> ClangConfigProbe {
+    if !(first.state is .Unverified) && first.state == second.state { return second }
+    ClangConfigProbe { state: .Unverified, guard: .None }
+}
+
+/// Whether a Clang config probe is safe to persist with a direct-link cache entry: a verified
+/// config state with a guard that can revalidate it on later cache reads.
+priv fn direct_ld_config_cacheable(state: ClangConfigState, guard: Option<ClangConfigGuard>) -> bool {
+    !(state is .Unverified) && guard is .Some
+}
+
+/// Whether a cached direct-link entry's Clang config state is still valid here: an `.Unverified`
+/// state never hits, and a missing guard fails closed.
+priv fn direct_ld_config_valid(state: ClangConfigState, guard: Option<ClangConfigGuard>) -> bool needs { std.os.Libc } {
+    if state is .Unverified { return false }
+    let .Some(g) = guard else { return false }
+    match (try g.revalidate()) {
+        .Ok(.Some(cur)) => cur == state,
+        _ => false,
+    }
+}
+
+/// Read and validate a cached ELF `ld.lld` probe for `target` and `key`, failing closed when
+/// `target` has no ELF64 machine, the cached Clang default-config guard no longer matches, or a
+/// cached `Available` recipe's `-m` emulation or paths disagree with it.
+priv fn elf_lld_cache_read(
+    cache_path: str, key: str, target: Target,
+) -> Option<(ElfLldProbe, ClangConfigState)> needs { std.os.Libc } {
+    let .Some(want) = target_elf_machine(target) else { return .None }
+    let .Some(entry) = toolchain_cache_read<ElfLldCacheEntry>(cache_path) else { return .None }
+    if entry.key != key { return .None }
+    if !direct_ld_config_valid(entry.config_state, entry.config_guard) { return .None }
+    let ElfLldCacheEntry { probe, config_state, .. } = move entry
+    match probe {
+        .Available { tc } => {
+            if elf_args_emul_scan(tc.pie_prefix, .Absent) != .Agreed(want) {
+                return .None
+            }
+            if !elf_lld_paths_valid(tc) { return .None }
+            .Some((.Available { tc }, config_state))
+        }
+        .Unavailable => .Some((.Unavailable, config_state)),
+    }
+}
+
+priv fn elf_lld_cache_write(
+    cache_path: str, key: str, probe: ElfLldProbe,
+    config_state: ClangConfigState,
+    config_guard: Option<ClangConfigGuard>,
+) -> bool needs { std.os.Libc } {
+    let entry = ElfLldCacheEntry {
+        key: key.clone(),
+        probe: probe.clone(),
+        config_state: config_state.clone(),
+        config_guard: config_guard.clone(),
+    }
+    toolchain_cache_write<ElfLldCacheEntry>(cache_path, entry)
+}
+
+priv fn darwin_ld_cache_read(cache_path: str, key: str) -> Option<DarwinLdProbe> needs { std.os.Libc } {
+    let Option.Some(entry) = toolchain_cache_read<DarwinLdCacheEntry>(cache_path) else { return Option.None }
+    if entry.key != key { return Option.None }
+    if !direct_ld_config_valid(entry.config_state, entry.config_guard) { return Option.None }
+    match entry.probe {
+        DarwinLdProbe.Available { tc } => {
+            if !darwin_ld_paths_valid(tc) { return Option.None }
+            Option.Some(DarwinLdProbe.Available { tc })
+        }
+        DarwinLdProbe.Unavailable => Option.Some(DarwinLdProbe.Unavailable),
+    }
+}
+
+priv fn darwin_ld_cache_write(
+    cache_path: str, key: str, probe: DarwinLdProbe,
+    config_state: ClangConfigState,
+    config_guard: Option<ClangConfigGuard>,
+) -> bool needs { std.os.Libc } {
+    let entry = DarwinLdCacheEntry {
+        key: key.clone(),
+        probe: probe.clone(),
+        config_state: config_state.clone(),
+        config_guard: config_guard.clone(),
+    }
+    toolchain_cache_write<DarwinLdCacheEntry>(cache_path, entry)
+}
+
+/// Probe the `-shared` shape of an ELF recipe: one `clang -### -v` dry run with `-shared`
+/// appended, answered only when the resulting line still carries `-shared`.
+priv fn probe_elf_lld_shared(cc_prog: str, target: Target, lld_flag: str, out_so: str) -> ClangLinkerProbeRun needs { std.os.Libc } {
+    let run = probe_clang_linker(cc_prog, target, [lld_flag.clone(), "-shared"], out_so)
+    let parsed = run.probe.clone()
+    let shared: Option<ClangLinkerProbe> = match parsed {
+        .Some(shared) => {
+            if shared.prefix.contains("-shared") { .Some(shared) } else { .None }
+        }
+        .None => .None,
+    }
+    ClangLinkerProbeRun { probe: shared, config: run.config }
+}
+
+/// Outcome of attaching a probed `-shared` shape onto a PIE ELF recipe.
+priv enum ElfLldSharedAttach {
+    Attached(ElfLldToolchain)
+    Rejected
+    Incomplete
+}
+
+/// Attach a probed `-shared` shape to a validated PIE recipe, partitioning only the `-shared`
+/// search dirs into their own `(lib_dirs, absent_lib_dirs)` pair and leaving the PIE pair
+/// untouched. Answers `.Rejected` when the `-shared` line names a different or missing linker or
+/// disagrees on `-m` emulation, and `.Incomplete` when the linker exists and emulations agree yet
+/// a PIE or `-shared` CRT sandwich fails [[elf_lld_objs_valid]] (so callers avoid latching
+/// `ElfLldSharedProbe.Unavailable` on a missing, non-absolute, or wrong-architecture CRT object).
+priv fn elf_lld_attach_shared(
+    move tc: ElfLldToolchain, move shared: ClangLinkerProbe,
+) -> ElfLldSharedAttach needs { std.os.Libc } {
+    if shared.prog != tc.lld { return .Rejected }
+    let (s_lib, s_absent) = partition_unique_dirs(shared.lib_dirs)
+    let upgraded = ElfLldToolchain {
+        shared: ElfLldSharedProbe.Available {
+            prefix: shared.prefix
+            head: shared.head_objs
+            tail: shared.tail
+            lib_dirs: s_lib
+            absent_lib_dirs: s_absent
+        }
+        ..tc
+    }
+    match elf_lld_bins_status(upgraded) {
+        .Valid => .Attached(upgraded)
+        .Invalid => .Rejected
+        .Incomplete => .Incomplete
+    }
+}
+
+/// Probe `ld.lld` for the shape this link needs: always the PIE executable (`Scrt1.o` and
+/// friends), and only when `need_shared` is set the `-shared` library (`crti.o`/`crtbeginS.o`,
+/// never `Scrt1.o`). Returns `.Incomplete` (uncached) when `ld.lld` exists but the PIE CRT
+/// sandwich fails [[elf_lld_objs_valid]]. A rejected `-shared` probe records
+/// `ElfLldSharedProbe.Unavailable` around the valid PIE recipe; an incomplete `-shared` CRT leaves
+/// `shared` as `.Unprobed` so PIE stays usable and `-shared` can recover once installed.
+priv fn probe_elf_lld_toolchain(cc_prog: str, target: Target, lld: LinkLld, need_shared: bool) -> ElfLldProbeResult needs { std.os.Libc } {
+    let .Some(lld_flag) = link_lld_driver_flag(lld) else {
+        return .Missing { config: ClangConfigProbe { state: .Unverified, guard: .None } }
+    }
+    let pid: i64 = std.os.current_pid().to_i64()
+    let out = path_join_sep(host_temp_dir(), "blood-ld-probe-${pid}.bin")
+    let pie_run = probe_clang_linker(cc_prog, target, [lld_flag.clone()], out)
+    let pie_config = pie_run.config.clone()
+    let .Some(pie) = pie_run.probe.clone() else { return .Missing { config: pie_config } }
+    if !link_path_has_sep_for(pie.prog, host_path_style()) {
+        return .Missing { config: pie_config }
+    }
+    if link_flag_value(pie.prefix, "-dynamic-linker") is .None {
+        return .Missing { config: pie_config }
+    }
+    let .Some(want) = target_elf_machine(target) else { return .Missing { config: pie_config } }
+    if elf_args_emul_scan(pie.prefix, .Absent) != .Agreed(want) {
+        return .Missing { config: pie_config }
+    }
+    if elf_shape_emul_scan(pie.prefix, pie.head_objs, pie.tail, .Absent) != .Agreed(want) {
+        return .Missing { config: pie_config }
+    }
+    if pie.head_objs.len() == 0 { return .Missing { config: pie_config } }
+    let (lib_dirs, absent_lib_dirs) = partition_unique_dirs(pie.lib_dirs)
+    let base = ElfLldToolchain {
+        lld: pie.prog.clone()
+        pie_prefix: pie.prefix.clone()
+        pie_head: pie.head_objs.clone()
+        pie_tail: pie.tail.clone()
+        shared: ElfLldSharedProbe.Unprobed
+        pie_lib_dirs: lib_dirs
+        pie_absent_lib_dirs: absent_lib_dirs
+    }
+    match elf_lld_bins_status(base) {
+        .Valid => ()
+        .Invalid => return .Missing { config: pie_config }
+        .Incomplete => return .Incomplete
+    }
+    if !need_shared { return .Found { tc: base, config: pie_config } }
+    let shared_run = probe_elf_lld_shared(cc_prog, target, lld_flag, "${out}.so")
+    let shared_config = clang_config_pair(pie_config, move shared_run.config)
+    let attached: ElfLldSharedAttach = match shared_run.probe.clone() {
+        .Some(shared) => elf_lld_attach_shared(base.clone(), move shared),
+        .None => .Rejected,
+    }
+    match attached {
+        .Attached(tc) => .Found { tc, config: shared_config }
+        .Rejected => .Found {
+            tc: ElfLldToolchain { shared: .Unavailable, ..base },
+            config: shared_config,
+        }
+        .Incomplete => match elf_lld_bins_status(base) {
+            .Valid => .Found { tc: base, config: shared_config }
+            .Invalid => .Missing { config: shared_config }
+            .Incomplete => .Incomplete
+        }
+    }
+}
+
+priv fn probe_darwin_ld_toolchain(cc_prog: str, target: Target, macos_sdk: Option<str>) -> DarwinLdProbeResult needs { std.os.Libc } {
+    let pid: i64 = std.os.current_pid().to_i64()
+    let out = path_join_sep(host_temp_dir(), "blood-ld-probe-${pid}.bin")
+    let extra: Vec<str> = []
+    if macos_sdk is .Some(sdk) && sdk.trim() != "" { extra.push("-isysroot${sdk.trim()}") }
+    let exe_run = probe_clang_linker(cc_prog, target, extra, out)
+    let exe_config = exe_run.config.clone()
+    let Option.Some(exe) = exe_run.probe.clone() else {
+        return DarwinLdProbeResult { tc: .None, config: exe_config }
+    }
+    extra.push("-shared")
+    let shared_run = probe_clang_linker(cc_prog, target, extra, "${out}.dylib")
+    let shared_config = clang_config_pair(exe_config, move shared_run.config)
+    let Option.Some(shared) = shared_run.probe.clone() else {
+        return DarwinLdProbeResult { tc: .None, config: shared_config }
+    }
+    if link_flag_value(exe.prefix, "-syslibroot") is Option.None { return DarwinLdProbeResult { tc: .None, config: shared_config } }
+    if link_flag_value(exe.prefix, "-arch") is Option.None { return DarwinLdProbeResult { tc: .None, config: shared_config } }
+    if !shared.prefix.contains("-dylib") { return DarwinLdProbeResult { tc: .None, config: shared_config } }
+    let probed_dirs: Vec<str> = []
+    for d in move exe.lib_dirs { probed_dirs.push(move d) }
+    for d in move shared.lib_dirs { probed_dirs.push(move d) }
+    let lib_dirs = existing_unique_dirs(probed_dirs)
+    let tc = DarwinLdToolchain {
+        ld: move exe.prog
+        exe_prefix: move exe.prefix
+        exe_tail: move exe.tail
+        shared_prefix: move shared.prefix
+        shared_tail: move shared.tail
+        lib_dirs
+    }
+    if !darwin_ld_paths_valid(tc) { return DarwinLdProbeResult { tc: .None, config: shared_config } }
+    DarwinLdProbeResult { tc: .Some(tc), config: shared_config }
+}
+
+/// Resolved driver stamp, derived cache key, and cache path for the ELF `ld.lld` direct-link
+/// recipe cache.
+priv struct ElfLldCacheSlot {
+    priv resolved_cc: str
+    priv stamp: str
+    priv key: str
+    priv cache_path: str
+}
+
+/// Compute the stamped ELF `ld.lld` direct-link cache slot once, or `.None` when `cc_prog`
+/// cannot be resolved or stamped.
+priv fn elf_lld_cache_slot(
+    cache_dir: str, cc_prog: str, target: Target, lld: LinkLld, path_env: str, style: PathStyle,
+) -> Option<ElfLldCacheSlot> needs { std.os.Libc } {
+    let extra = if style is .Windows { windows_llvm_dirs() } else { [] }
+    let .Some(resolved_cc) = link_resolve_cc_path_in(cc_prog, path_env, extra, style) else { return .None }
+    let .Some(stamp) = link_file_stamp(resolved_cc) else { return .None }
+    let env_dig = direct_ld_env_digest("blood.elf.lld-env.v4", [
+        path_env.clone(),
+        env_text("LIBRARY_PATH"),
+        env_text("COMPILER_PATH"),
+        env_text("GCC_EXEC_PREFIX"),
+        if clang_default_config_disabled() { "1" } else { "0" },
+    ])
+    let key = direct_ld_cache_key(ELF_LLD_CACHE_VERSION, target, stamp, link_lld_tag(lld), env_dig)
+    let cache_path = direct_ld_cache_path(cache_dir, ELF_LLD_CACHE_VERSION, target)
+    .Some(ElfLldCacheSlot { resolved_cc, stamp, key, cache_path })
+}
+
+/// Return the cached `tc.lld` that [[discover_elf_lld_toolchain_cached]] would reuse without
+/// spawning `cc_prog`, or `.None` when the cache misses, is `Unavailable`, or fails
+/// [[elf_cached_direct_lld_valid]] (so the next link will re-probe or fall back to Clang).
+priv fn elf_lld_cached_available_program(
+    cache_dir: str, cc_prog: str, target: Target, lld: LinkLld, path_env: str, style: PathStyle,
+) -> Option<str> needs { std.os.Libc } {
+    let .Some(slot) = elf_lld_cache_slot(cache_dir, cc_prog, target, lld, path_env, style) else { return .None }
+    match elf_lld_cache_read(slot.cache_path, slot.key, target) {
+        .Some((.Available(tc), _)) => {
+            if elf_cached_direct_lld_valid(cc_prog, target, lld, tc.lld, path_env, style) {
+                .Some(tc.lld)
+            } else {
+                .None
+            }
+        }
+        .Some((.Unavailable, _)) | .None => .None
+    }
+}
+
+/// Probe once per `(compiler, target, lld, environment)` and cache the answer beside the Windows
+/// recipe: a warm cache pays one small file read, never the dry runs. A PIE link probes only the
+/// PIE shape; a shared link upgrades an `Unprobed` cached PIE entry with a single `-shared` dry
+/// run and persists the upgraded recipe in place when the PIE shape stays valid and the linker
+/// matches, otherwise it falls through to a cold probe. Cached `Available` recipes are also
+/// validated without spawning against the live linker selection
+/// ([[elf_cached_direct_lld_valid]]), falling through to a cold probe when shadowed in the modeled
+/// directories (`COMPILER_PATH`, `cc_dir`, `PATH`) or opaque.
+pub fn discover_elf_lld_toolchain_cached(cache_dir: str, cc_prog: str, target: Target, lld: LinkLld, need_shared: bool) -> Option<ElfLldToolchain> needs { std.os.Libc } {
+    let path_env = env_text("PATH")
+    let style = host_path_style()
+    let slot_opt = elf_lld_cache_slot(cache_dir, cc_prog, target, lld, path_env, style)
+    if slot_opt is .Some(slot) {
+        match elf_lld_cache_read(slot.cache_path, slot.key, target) {
+            .Some((.Available(tc), cached_cfg_state)) => {
+                if elf_cached_direct_lld_valid(cc_prog, target, lld, tc.lld, path_env, style) {
+                    if !need_shared { return .Some(tc) }
+                    match tc.shared {
+                        .Available => return .Some(tc),
+                        .Unavailable => return .None,
+                        .Unprobed => {
+                            let .Some(lld_flag) = link_lld_driver_flag(lld) else { return .None }
+                            let pid: i64 = std.os.current_pid().to_i64()
+                            let out_so = path_join_sep(host_temp_dir(), "blood-ld-probe-${pid}.bin.so")
+                            let shared_run = probe_elf_lld_shared(cc_prog, target, lld_flag, out_so)
+                            let shared_opt = shared_run.probe.clone()
+                            let stamp_unchanged = link_file_stamp(slot.resolved_cc) is .Some(a) && a == slot.stamp
+                            // `slot.stamp` is never re-read: a driver stamp that changed during the dry run
+                            // answers `None` without writing the cache or falling through to the cold probe.
+                            if !stamp_unchanged { return .None }
+                            let shared_cfg_drifted = !(shared_run.config.state is .Unverified)
+                                && shared_run.config.state != cached_cfg_state
+                            let shared_config = clang_config_pair(
+                                ClangConfigProbe { state: cached_cfg_state, guard: .None },
+                                move shared_run.config,
+                            )
+                            let shared_stale = shared_cfg_drifted
+                            let attached: ElfLldSharedAttach = .Rejected
+                            match shared_opt {
+                                .Some(shared) => {
+                                    if shared.prog != tc.lld {
+                                        shared_stale = true
+                                    } else {
+                                        attached = elf_lld_attach_shared(tc.clone(), move shared)
+                                    }
+                                }
+                                .None => ()
+                            }
+                            if elf_lld_pie_valid(tc) && !shared_stale && elf_cached_direct_lld_valid(cc_prog, target, lld, tc.lld, path_env, style) {
+                                let cacheable = direct_ld_config_cacheable(
+                                    shared_config.state, shared_config.guard,
+                                )
+                                match attached {
+                                    .Attached(u) => {
+                                        if cacheable {
+                                            let _ = elf_lld_cache_write(
+                                                slot.cache_path, slot.key, .Available(u.clone()),
+                                                shared_config.state, shared_config.guard,
+                                            )
+                                        }
+                                        return .Some(u)
+                                    }
+                                    .Rejected => {
+                                        if cacheable {
+                                            let fresh = ElfLldToolchain {
+                                                shared: .Unavailable, ..tc
+                                            }
+                                            let _ = elf_lld_cache_write(
+                                                slot.cache_path, slot.key, .Available(fresh),
+                                                shared_config.state, shared_config.guard,
+                                            )
+                                        }
+                                        return .None
+                                    }
+                                    .Incomplete => return .None,
+                                }
+                            }
+                            // The cached PIE shape went stale mid-probe (an absent dir appeared, a PIE
+                            // CRT or `tc.lld` vanished, or Clang's default config changed) or the
+                            // `-shared` line named another linker: do not persist a partial recipe or
+                            // latch Unavailable. Fall through to the cold probe, which keys its cache
+                            // write under the original `slot.stamp` and skips persisting when the
+                            // resolved `cc` stamp changed during that probe.
+                        }
+                    }
+                }
+            }
+            .Some((.Unavailable, _)) => return .None,
+            .None => ()
+        }
+    }
+    let probed = probe_elf_lld_toolchain(cc_prog, target, lld, need_shared)
+    let (found, config): (Option<ElfLldToolchain>, ClangConfigProbe) = match probed {
+        .Found { tc, config } => (.Some(tc), config),
+        .Missing { config } => (.None, config),
+        .Incomplete => return .None,
+    }
+    if slot_opt is .Some(slot) && link_file_stamp(slot.resolved_cc) is .Some(a) && a == slot.stamp
+        && direct_ld_config_cacheable(config.state, config.guard) {
+        let probe: ElfLldProbe = match found {
+            .Some(tc) => .Available(tc.clone()),
+            .None => .Unavailable,
+        }
+        let _ = elf_lld_cache_write(slot.cache_path, slot.key, probe, config.state, config.guard)
+    }
+    let .Some(tc) = found else { return .None }
+    if tc.shared is .Available || !need_shared { .Some(tc) } else { .None }
+}
+
+/// `xcode-select`'s link to the selected developer directory: the one file whose target names
+/// the Xcode that decides the SDK, `ld` and libSystem a probe resolves.
+priv const XCODE_SELECT_LINK: str = "/var/db/xcode_select_link"
+priv const DARWIN_CLANG_SHIM: str = "/usr/bin/clang"
+priv const DARWIN_CC_SHIM: str = "/usr/bin/cc"
+priv const DARWIN_XCODE_DEFAULT_DEV: str = "/Applications/Xcode.app/Contents/Developer"
+priv const DARWIN_CLT_DEV: str = "/Library/Developer/CommandLineTools"
+
+/// Canonical path of an existing file or symlink target, or `None` when `path` is missing,
+/// a dangling symlink, or unreadable (`std.path.resolve` alone keeps missing trailing paths).
+priv fn darwin_resolve_existing_opt(path: str) -> Option<str> needs { std.os.Libc } {
+    if path == "" { return Option.None }
+    provide { std.sys.SystemFs } {
+        let _ = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() ?? return Option.None
+        (try std.path.resolve(path)).ok()
+    }
+}
+
+/// Whether `path` has a directory entry (including a dangling symlink) or failed `lstat` with a
+/// non-`ENOENT` error.
+priv fn darwin_lstat_present(path: str) -> bool needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    std.os.lstat_code(path, mut st) != std.os.ENOENT
+}
+
+priv fn darwin_dev_tool_candidates(root: str, tool: str) -> Vec<str> {
+    let cd = trim_trailing_seps(root)
+    if cd == "" { return [] }
+    [
+        path_join_sep(cd, "Toolchains/XcodeDefault.xctoolchain/usr/bin/$tool"),
+        path_join_sep(cd, "Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/$tool"),
+        path_join_sep(cd, "usr/bin/$tool"),
+        path_join_sep(cd, "Contents/Developer/usr/bin/$tool"),
+    ]
+}
+
+priv fn darwin_pick_real_tool(cands: Vec<str>, shim_fid: Option<std.sys.FileId>) -> Option<str> needs { std.os.Libc } {
+    for tc in cands {
+        if !host_tool_is_executable(tc, PathStyle.Posix) { continue }
+        let Option.Some(tf) = host_path_file_id_follow(tc) else { continue }
+        if shim_fid is Option.Some(sf) && sf == tf { continue }
+        return Option.Some(darwin_resolve_existing_opt(tc) ?? tc.clone())
+    }
+    Option.None
+}
+
+/// Host snapshot used to build a Darwin direct-`ld` cache key without stamping an immutable
+/// `xcrun` shim (`/usr/bin/clang`, `/usr/bin/cc`, or links to them).
+priv struct DarwinStampEnv {
+    is_macos: bool
+    path_env: str
+    sdkroot: str
+    dev_dir: str
+    toolchains: str
+    library_path: str
+    deployment_target: str
+    select_link: str
+    shim_ref: str
+    shim_alt: str
+    default_roots: Vec<str>
+    xcrun_mode: XcrunProbe
+    priv no_default_config: str = ""
+    priv compiler_path: DarwinEnvPresence = .Unset
+    priv gcc_exec_prefix: DarwinEnvPresence = .Unset
+}
+
+/// Raw-byte presence state of an inherited driver-search environment variable.
+@derive(Copy, Eq)
+priv enum DarwinEnvPresence {
+    Unset,
+    Empty,
+    NonEmpty,
+}
+
+/// Classify `name` via [[env_bytes]] so non-UTF-8 values count as `.NonEmpty` and set-empty stays
+/// distinct from unset.
+priv fn darwin_env_presence(name: str) -> DarwinEnvPresence needs { std.os.Libc } {
+    match env_bytes(name) {
+        .None => .Unset
+        .Some(raw) => if raw.len() == 0u64 { .Empty } else { .NonEmpty }
+    }
+}
+
+priv fn darwin_is_shim_cc(resolved: str, env: DarwinStampEnv, shim_fid: Option<std.sys.FileId>) -> bool needs { std.os.Libc } {
+    darwin_is_shim_path(resolved, env.shim_ref, env.shim_alt, shim_fid)
+}
+
+priv fn darwin_is_shim_path(resolved: str, shim_ref: str, shim_alt: str, shim_fid: Option<std.sys.FileId>) -> bool needs { std.os.Libc } {
+    if resolved == shim_ref || (shim_alt != "" && resolved == shim_alt) { return true }
+    if shim_fid is Option.Some(sf) && host_path_file_id_follow(resolved) is Option.Some(rf) && rf == sf { return true }
+    false
+}
+
+/// Toolchain driver name to resolve behind Apple's `xcrun` shim for invocation basename `base`.
+priv fn darwin_shim_tool_name(base: str) -> str {
+    let low = ascii_lower(base)
+    if low == "clang++" || low.starts_with("clang++-") || low.ends_with("-clang++") || low.contains("-clang++-") || low == "c++" {
+        "clang++"
+    } else {
+        "clang"
+    }
+}
+
+/// Resolve the real underlying `tool` (`"clang"` or `"ld"`) behind Apple's `xcrun` shim without
+/// spawning `xcrun` on the default-toolchain path. Falls back to `host_probe_xcrun` only when
+/// `TOOLCHAINS` selects a non-default toolchain, and rejects candidates sharing `shim_fid` so a
+/// shim loop or missing CLT fails closed to `None`.
+priv fn darwin_resolve_shim_tool_for(
+    env: DarwinStampEnv, selected_dir: Option<str>, tool: str, shim_fid: Option<std.sys.FileId>,
+) -> Option<str> needs { std.os.Libc } {
+    if env.toolchains.trim() != "" {
+        let Option.Some(found) = host_probe_xcrun(tool, 1u8, env.xcrun_mode) else { return Option.None }
+        return darwin_pick_real_tool([found], shim_fid)
+    }
+    let dev = env.dev_dir.trim()
+    if dev != "" {
+        return darwin_pick_real_tool(darwin_dev_tool_candidates(dev, tool), shim_fid)
+    }
+    if selected_dir is Option.Some(selected) {
+        return darwin_pick_real_tool(darwin_dev_tool_candidates(selected, tool), shim_fid)
+    }
+    if darwin_lstat_present(env.select_link) {
+        return Option.None
+    }
+    for root in env.default_roots {
+        if darwin_pick_real_tool(darwin_dev_tool_candidates(root, tool), shim_fid) is Option.Some(found) {
+            return Option.Some(found)
+        }
+    }
+    Option.None
+}
+
+/// Build the Darwin probe cache key for `resolved` under `env`. On macOS, `/usr/bin/clang` (and
+/// `/usr/bin/cc`, `/usr/bin/clang++`, or symlinks/hardlinks sharing its file identity) are
+/// immutable `xcrun` shims whose own stamp never changes across `xcode-select` or in-place
+/// Xcode/CLT upgrades; we resolve and stamp the matching real driver binary (failing closed to
+/// `None` when unresolved or unstampable so an absent or unreadable toolchain never latches `Unavailable`) and also fold the
+/// invocation basename (preserving C vs C++ driver mode across hardlinked shims), the resolved
+/// `ld` stamp, and `TOOLCHAINS` into the key. A bare `SDKROOT` name on a non-shim macOS host
+/// also fails closed to `None` to bypass caching.
+priv fn darwin_cache_key_for(resolved: str, target: Target, env: DarwinStampEnv) -> Option<str> needs { std.os.Libc } {
+    // Non-empty COMPILER_PATH or GCC_EXEC_PREFIX can redirect Clang's `ld` lookup by cwd (such as
+    // `.` or `:`) or by later additions/chmod in the searched directory, and the per-user Darwin
+    // cache has no live candidate-shadowing revalidation yet; bypass caching when non-empty.
+    let cp_tag = match env.compiler_path {
+        .Unset => "0"
+        .Empty => "1"
+        .NonEmpty => return .None
+    }
+    let gp_tag = match env.gcc_exec_prefix {
+        .Unset => "0"
+        .Empty => "1"
+        .NonEmpty => return .None
+    }
+    let resolved_base = path_basename(resolved)
+    let selected_dir = darwin_resolve_existing_opt(env.select_link)
+    let cc_stamp = ""
+    let ld_stamp = ""
+    let is_shim = false
+    if env.is_macos {
+        let shim_fid = host_path_file_id_follow(env.shim_ref)
+        let .Some((cc_path, resolved_is_shim)) = darwin_resolve_shim_cc_with(resolved, env, selected_dir, shim_fid) else { return .None }
+        is_shim = resolved_is_shim
+        let Option.Some(st) = link_file_stamp(cc_path) else { return Option.None }
+        cc_stamp = st
+        if darwin_resolve_shim_tool_for(env, selected_dir, "ld", shim_fid) is Option.Some(real_ld) {
+            let Option.Some(ld_st) = link_file_stamp(real_ld) else { return Option.None }
+            ld_stamp = ld_st
+        }
+    } else {
+        let Option.Some(st) = link_file_stamp(resolved) else { return Option.None }
+        cc_stamp = st
+    }
+    let dev_dir = match move selected_dir {
+        Option.Some(dir) => dir,
+        Option.None => "unselected",
+    }
+    let sdk_stamp = if env.is_macos && target.os() is compiler.TargetOsKind.MacOs && !is_shim {
+        let Option.Some(st) = macos_sdk_cache_stamp(env.sdkroot, env.dev_dir, env.select_link, env.default_roots) else { return Option.None }
+        st
+    } else { "" }
+    let env_dig = direct_ld_env_digest("blood.darwin.ld-env.v7", [
+        resolved_base,
+        env.path_env.clone(),
+        env.sdkroot.clone(),
+        env.dev_dir.clone(),
+        env.toolchains.clone(),
+        env.library_path.clone(),
+        env.deployment_target.clone(),
+        dev_dir,
+        ld_stamp,
+        sdk_stamp,
+        env.no_default_config.clone(),
+        cp_tag,
+        gp_tag,
+    ])
+    Option.Some(direct_ld_cache_key(DARWIN_LD_CACHE_VERSION, target, cc_stamp, "ld64", env_dig))
+}
+
+priv fn discover_darwin_ld_toolchain_cached_for(
+    cache_dir: str, cc_prog: str, target: Target, env: DarwinStampEnv,
+) -> Option<DarwinLdToolchain> needs { std.os.Libc } {
+    let style = host_path_style()
+    let extra = if style is PathStyle.Windows { windows_llvm_dirs() } else { [] }
+    let resolved = link_resolve_cc_path_in(cc_prog, env.path_env, extra, style)
+    let before: Option<str> = match resolved {
+        Option.Some(p) => darwin_cache_key_for(p, target, env),
+        Option.None => Option.None,
+    }
+    let cache_path = direct_ld_cache_path(cache_dir, DARWIN_LD_CACHE_VERSION, target)
+    if before is Option.Some(key) {
+        match darwin_ld_cache_read(cache_path, key) {
+            Option.Some(DarwinLdProbe.Available { tc }) => return Option.Some(tc)
+            Option.Some(DarwinLdProbe.Unavailable) => return Option.None
+            Option.None => ()
+        }
+    }
+    let macos_sdk = if env.is_macos && target.os() is compiler.TargetOsKind.MacOs
+        && resolved is .Some(p) && !darwin_is_shim_cc(p, env, host_path_file_id_follow(env.shim_ref)) {
+        macos_host_sdk_path_with(MacOsSdkEnv {
+            sdkroot: env.sdkroot.clone(),
+            dev_dir: env.dev_dir.clone(),
+            select_link: env.select_link.clone(),
+            default_roots: env.default_roots.clone(),
+            xcrun_mode: env.xcrun_mode.clone(),
+        })
+    } else { Option<str>.None }
+    let probed = probe_darwin_ld_toolchain(cc_prog, target, macos_sdk)
+    let config_state = probed.config.state.clone()
+    let config_guard = probed.config.guard.clone()
+    if resolved is Option.Some(p) && before is Option.Some(b) && darwin_cache_key_for(p, target, env) is Option.Some(a) && a == b
+        && direct_ld_config_cacheable(config_state, config_guard) {
+        let probe = match probed.tc.clone() {
+            Option.Some(tc) => DarwinLdProbe.Available { tc: tc.clone() },
+            Option.None => DarwinLdProbe.Unavailable,
+        }
+        let _ = darwin_ld_cache_write(cache_path, b, probe, config_state, config_guard)
+    }
+    probed.tc
+}
+
+priv fn darwin_live_stamp_env(path_env: str) -> DarwinStampEnv needs { std.os.Libc } {
+    let is_macos = std.os.target() is .MacOs
+    DarwinStampEnv {
+        is_macos,
+        path_env: path_env.clone(),
+        sdkroot: env_text("SDKROOT"),
+        dev_dir: env_text("DEVELOPER_DIR"),
+        toolchains: env_text("TOOLCHAINS"),
+        library_path: env_text("LIBRARY_PATH"),
+        deployment_target: env_text("MACOSX_DEPLOYMENT_TARGET"),
+        select_link: XCODE_SELECT_LINK.clone(),
+        shim_ref: DARWIN_CLANG_SHIM.clone(),
+        shim_alt: DARWIN_CC_SHIM.clone(),
+        default_roots: [DARWIN_XCODE_DEFAULT_DEV.clone(), DARWIN_CLT_DEV.clone()],
+        xcrun_mode: if is_macos { .Live } else { .Disabled },
+        no_default_config: if clang_default_config_disabled() { "1" } else { "0" },
+        compiler_path: darwin_env_presence("COMPILER_PATH"),
+        gcc_exec_prefix: darwin_env_presence("GCC_EXEC_PREFIX"),
+    }
+}
+
+/// Resolve `resolved` through Apple's `/usr/bin/clang` (or `/usr/bin/cc`) `xcrun` shim using an
+/// already-fetched `selected_dir` and `shim_fid`, returning `(driver_path, is_shim)`. Returns
+/// `None` when `resolved` is a Darwin `xcrun` shim with no active Command Line Tools or Xcode
+/// toolchain behind it.
+priv fn darwin_resolve_shim_cc_with(
+    resolved: str,
+    env: DarwinStampEnv,
+    selected_dir: Option<str>,
+    shim_fid: Option<std.sys.FileId>,
+) -> Option<(str, bool)> needs { std.os.Libc } {
+    if !env.is_macos { return .Some((resolved.clone(), false)) }
+    if !darwin_is_shim_cc(resolved, env, shim_fid) {
+        return .Some((resolved.clone(), false))
+    }
+    if shim_fid is .None { return .None }
+    let tool = darwin_shim_tool_name(path_basename(resolved))
+    let .Some(real_cc) = darwin_resolve_shim_tool_for(env, selected_dir, tool, shim_fid) else { return .None }
+    .Some((real_cc, true))
+}
+
+/// Resolve `resolved` through Apple's `/usr/bin/clang` (or `/usr/bin/cc`) `xcrun` shim to the
+/// active toolchain driver binary under `env`, or return `Some(resolved)` unchanged when `resolved`
+/// is not a Darwin `xcrun` shim (including on non-macOS hosts). Returns `None` when `resolved` is
+/// a Darwin `xcrun` shim with no active Command Line Tools or Xcode toolchain behind it.
+priv fn darwin_resolve_shim_cc_for(resolved: str, env: DarwinStampEnv) -> Option<str> needs { std.os.Libc } {
+    if !env.is_macos { return .Some(resolved.clone()) }
+    let shim_fid = host_path_file_id_follow(env.shim_ref)
+    let selected_dir = darwin_resolve_existing_opt(env.select_link)
+    let .Some((real_cc, _)) = darwin_resolve_shim_cc_with(resolved, env, selected_dir, shim_fid) else { return .None }
+    .Some(real_cc)
+}
+
+pub fn discover_darwin_ld_toolchain_cached(
+    cache_dir: str,
+    cc_prog: str,
+    target: Target,
+) -> Option<DarwinLdToolchain> needs { std.os.Libc } {
+    let env = darwin_live_stamp_env(env_text("PATH"))
+    discover_darwin_ld_toolchain_cached_for(cache_dir, cc_prog, target, env)
+}
+
+/// One POSIX `clang` driver argv (as `link_argv` builds it) as the linker's own arguments:
+/// `-Wl,a,b` unwrapped, `-Xlinker` pairs flattened, the mode tokens the caller names itself
+/// dropped, and every driver-only flag (`--target=`, `-fuse-ld=`, `--ld-path=`) removed.
+/// Only the caller's own response-file token `own_rsp` at index 0 is dropped; any other `@...`
+/// token (including `own_rsp` repeated later via `ld_flags`) returns `None`.
+/// Paired operands and unwrapped `-Wl,` segments starting with `@` also return `None`, except
+/// `-install_name @rpath/...` (and a leading `-Wl,-install_name,@rpath/...`).
+/// Answers `None` for a flag only the driver can interpret (sanitizers, LTO, `-static`, an
+/// unknown `-...`), so an exotic link keeps the `clang` path.
+priv fn unwrap_posix_driver_ld_argv(argv: Vec<str>, own_rsp: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "" { i += 1; continue }
+        if a.starts_with("@") {
+            if i == 0 && a == own_rsp {
+                i += 1
+                continue
+            }
+            return Option.None
+        }
+        if a == "-o" {
+            if i + 1 >= argv.len() || argv[i + 1].starts_with("@") { return Option.None }
+            i += 2
+            continue
+        }
+        if a.starts_with("--target=") || a.starts_with("-fuse-ld=") || a.starts_with("--ld-path=") { i += 1; continue }
+        if a == "-dynamiclib" || a == "-shared" || a == "-pie" { i += 1; continue }
+        if a.starts_with("-Wl,") {
+            let rest = a[4u64..a.len()].clone()
+            if rest == "" { return Option.None }
+            let idx: u64 = 0
+            let first_install_name = false
+            for part in rest.split(",") {
+                if part != "" {
+                    if idx == 0 && part == "-install_name" { first_install_name = true }
+                    if part.starts_with("@") && !(idx == 1 && first_install_name && part.starts_with("@rpath/")) {
+                        return Option.None
+                    }
+                    out.push(part.clone())
+                }
+                idx += 1
+            }
+            i += 1
+            continue
+        }
+        if a == "-Xlinker" {
+            if i + 1 >= argv.len() || argv[i + 1].starts_with("@") { return Option.None }
+            out.push(argv[i + 1].clone())
+            i += 2
+            continue
+        }
+        if a == "-framework" || a == "-install_name" || a == "-undefined" || a == "-unexported_symbol" {
+            if i + 1 >= argv.len() { return Option.None }
+            let val = argv[i + 1]
+            if val.starts_with("@") && !(a == "-install_name" && val.starts_with("@rpath/")) {
+                return Option.None
+            }
+            if a == "-framework" && !link_framework_name_ok(val) { return Option.None }
+            out.push(a.clone())
+            out.push(val.clone())
+            i += 2
+            continue
+        }
+        if a == "-pthread" { out.push("-lpthread"); i += 1; continue }
+        if a.starts_with("-L") || a.starts_with("-F") { out.push(a.clone()); i += 1; continue }
+        if a == "-l" || (a.starts_with("-l") && !link_is_reserved_l_flag(a)) { out.push(a.clone()); i += 1; continue }
+        if a.starts_with("-") { return Option.None }
+        out.push(a.clone())
+        i += 1
+    }
+    link_fold_search_pairs(out)
+}
+
+/// Fold a translated list's two-token `-L <dir>`, `-F <dir>` and `-l <lib>` into the single
+/// tokens the linker itself reads (`-L<dir>`): a package's `ld_flags` may spell either form, and
+/// `-Wl,-L,<dir>` splits into two parts, so a pair must never reach `ld` as a bare `-L` followed
+/// by a directory `ld` thinks is an input. Answers `None` for a dangling flag or a flag-like
+/// operand, which keeps the `clang` driver.
+priv fn link_fold_search_pairs(tokens: Vec<str>) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < tokens.len() {
+        let a = tokens[i]
+        if a == "-L" || a == "-F" || a == "-l" {
+            if i + 1 >= tokens.len() { return Option.None }
+            let value = tokens[i + 1]
+            if value == "" || value.starts_with("-") { return Option.None }
+            if a == "-l" && !link_lib_name_ok(value) { return Option.None }
+            out.push("${a}${value}")
+            i += 2
+            continue
+        }
+        out.push(a.clone())
+        i += 1
+    }
+    Option.Some(out)
+}
+
+/// Split translated linker arguments into the search-path entries that precede the probed system
+/// dirs (clang gives a package's `-L`/`-F` precedence over its own) and everything else, which
+/// follows the object list.
+priv fn link_split_search_args(move args: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let search: Vec<str> = []
+    let rest: Vec<str> = Vec.with_capacity(args.len())
+    for a in move args {
+        if a.starts_with("-L") || a.starts_with("-F") { search.push(move a) } else { rest.push(move a) }
+    }
+    (search, rest)
+}
+
+/// Every object a direct ELF link names, deduplicated in first-seen order: plan.objects then
+/// inputs.native_objs, omitting native objects for a Dylib exactly like link_rsp_text.
+pub fn elf_direct_dedup_objects(plan: LinkPlan, inputs: LinkInputs) -> Vec<str> {
+    link_dedup_objects(plan, inputs)
+}
+
+/// Whether the direct ELF command line may carry every object path inline: bounded object count
+/// and cumulative bytes, and no empty, option-like, response-file, or dash-prefixed path that
+/// ld.lld or mold could parse as a flag or nested response file.
+pub fn elf_direct_can_inline(objs: [str]) -> bool {
+    if objs.len > ELF_SMALL_LINK_MAX_OBJS { return false }
+    let total: u64 = 0u64
+    for o in objs {
+        if o.len == 0u64 || o.starts_with("@") || o.starts_with("-") { return false }
+        if o.len > ELF_INLINE_ARGV_MAX_BYTES - total { return false }
+        total += o.len
+    }
+    true
+}
+
+/// Whether any argument already names a thread count, so a direct recipe never duplicates it.
+priv fn elf_args_set_threads(args: [str]) -> bool {
+    for a in args {
+        if a == "--threads" || a == "--no-threads" || a == "--thread-count" || a == "-threads"
+            || a == "-no-threads"
+            || a.starts_with("--threads=") || a.starts_with("--thread-count=") || a.starts_with("-threads=") {
+            return true
+        }
+    }
+    false
+}
+
+/// Shared direct ld.lld argv builder: inline_objs replaces the response file token and its
+/// quoting flag, and single_thread pins --threads=1 when no caller flag selects threads.
+priv fn elf_direct_lld_argv_core(
+    tc: ElfLldToolchain, plan: LinkPlan, inputs: LinkInputs, rsp: str, out_tmp: str, lld: LinkLld, ver_path: str,
+    move inline_objs: Option<Vec<str>>, single_thread: bool,
+) -> Option<Vec<str>> {
+    // A leading - on out_tmp is normalized with safe_arg_path; a leading @ still names a response file, so bail to Clang.
+    if out_tmp.starts_with("@") || link_inputs_refused(inputs) is .Some(_) { return Option.None }
+    let driver_argv = link_argv_with_ver(plan, inputs, rsp, out_tmp, lld, plan.knobs, ver_path)
+    let Option.Some(translated) = unwrap_posix_driver_ld_argv(driver_argv, "@${rsp}") else { return Option.None }
+    for t in translated { if t.starts_with("@") { return Option.None } }
+    let (search, rest) = link_split_search_args(move translated)
+    let shared = link_is_shared(plan.kind)
+    let (prefix, head, tail, shape_lib_dirs): (Vec<str>, Vec<str>, Vec<str>, Vec<str>) = if shared {
+        match tc.shared.clone() {
+            ElfLldSharedProbe.Available { prefix, head, tail, lib_dirs, .. } => (prefix, head, tail, lib_dirs)
+            ElfLldSharedProbe.Unprobed | ElfLldSharedProbe.Unavailable => return Option.None
+        }
+    } else {
+        (tc.pie_prefix.clone(), tc.pie_head.clone(), tc.pie_tail.clone(), tc.pie_lib_dirs.clone())
+    }
+    let (inline, use_rsp): (Vec<str>, bool) = match move inline_objs {
+        Option.Some(objs) => (objs, false),
+        Option.None => (Vec.with_capacity(0u64), true),
+    }
+    let add_threads = single_thread
+        && !elf_args_set_threads(prefix.view_of()) && !elf_args_set_threads(head.view_of())
+        && !elf_args_set_threads(rest.view_of()) && !elf_args_set_threads(tail.view_of())
+    let out: Vec<str> = Vec.with_capacity(4u64 + prefix.len() + head.len() + search.len() + shape_lib_dirs.len() + rest.len() + tail.len() + inline.len())
+    if use_rsp { out.push("--rsp-quoting=posix") }
+    for a in prefix { out.push(a.clone()) }
+    for a in head { out.push(a.clone()) }
+    if add_threads { out.push("--threads=1") }
+    out.append_move(move search)
+    for d in shape_lib_dirs { out.push("-L${d}") }
+    if use_rsp {
+        out.push("@${rsp}")
+    } else {
+        out.append_move(move inline)
+    }
+    out.append_move(move rest)
+    for a in tail { out.push(a.clone()) }
+    out.push("-o")
+    out.push(safe_arg_path(out_tmp))
+    Option.Some(out)
+}
+
+/// plan's direct ld.lld command line: the probed prefix and CRT sandwich for the kind's shape,
+/// the package's search dirs, the object response file, the translated driver flags and libraries,
+/// then the probed library tail and output. ver_path is the exact version-script file the
+/// caller staged. None when link_argv holds a driver-only flag.
+pub fn elf_direct_lld_argv(tc: ElfLldToolchain, plan: LinkPlan, inputs: LinkInputs, rsp: str, out_tmp: str, lld: LinkLld, ver_path: str) -> Option<Vec<str>> {
+    elf_direct_lld_argv_core(tc, plan, inputs, rsp, out_tmp, lld, ver_path, Option.None, false)
+}
+
+/// Small-link direct ld.lld argv: answers the argv and whether every object was inlined on the
+/// command line (so no response file was named or needed). A path the shell or linker could treat
+/// as a flag or response file keeps the response-file shape.
+pub fn elf_direct_lld_argv_with_inline(tc: ElfLldToolchain, plan: LinkPlan, inputs: LinkInputs, rsp: str, out_tmp: str, lld: LinkLld, ver_path: str) -> Option<(Vec<str>, bool)> {
+    let objs = elf_direct_dedup_objects(plan, inputs)
+    let inlined = elf_direct_can_inline(objs.view_of())
+    let single_thread = objs.len() <= ELF_SMALL_LINK_MAX_OBJS && (plan.knobs.lto is LtoMode.Off)
+    if !inlined && !single_thread {
+        let Option.Some(argv) = elf_direct_lld_argv(tc, plan, inputs, rsp, out_tmp, lld, ver_path) else { return Option.None }
+        return Option.Some((argv, false))
+    }
+    let inline_arg: Option<Vec<str>> = if inlined { Option.Some(move objs) } else { Option.None }
+    let Option.Some(argv) = elf_direct_lld_argv_core(tc, plan, inputs, rsp, out_tmp, lld, ver_path, move inline_arg, single_thread) else { return Option.None }
+    Option.Some((argv, inlined))
+}
+
+/// Whether mold is enabled for purpose: On keeps Dev and Test on mold, while Release always
+/// stays on ld.lld byte-identically.
+pub fn elf_mold_purpose_enabled(mode: ElfMoldMode, purpose: EmitPurpose) -> bool {
+    mode is ElfMoldMode.On && !(purpose is EmitPurpose.Release)
+}
+
+/// Whether this link may use mold directly: small native Linux GNU ELF executable with no
+/// LTO/PGO/sanitizer/emit-relocs, no BLOOD_LD override, and no explicit linker override in
+/// ld_flags (even -fuse-ld=lld is honored by staying on ld.lld).
+pub fn elf_mold_eligible(
+    mode: ElfMoldMode, on_linux: bool, native_host: bool, target: Target, kind: LinkKind, purpose: EmitPurpose,
+    knobs: LinkKnobs, blood_ld: str, ld_flags: [str],
+) -> bool {
+    if !on_linux || !native_host { return false }
+    if !elf_mold_purpose_enabled(mode, purpose) { return false }
+    if !(target.obj_format() is compiler.ObjFormat.Elf) { return false }
+    if !(target.os() is compiler.TargetOsKind.Linux) || !(target.env() is compiler.ParsedEnv.Gnu) { return false }
+    if !(kind is LinkKind.Executable) { return false }
+    if !(knobs.lto is LtoMode.Off) || !(knobs.pgo is PgoMode.Off) { return false }
+    if !(knobs.sanitizer is compiler.Sanitizer.None) || knobs.emit_relocs { return false }
+    if blood_ld.trim() != "" { return false }
+    for f in ld_flags {
+        if f == "-fuse-ld" || f == "--ld-path" || f.starts_with("-fuse-ld=") || f.starts_with("--ld-path=") { return false }
+    }
+    true
+}
+
+/// The first executable mold on this host's PATH, or None when absent.
+pub fn elf_mold_path() -> Option<str> needs { std.os.Libc } {
+    host_tool_find_in_path_with("mold", env_text("PATH"), "", [], host_path_style())
+}
+
+/// Pure predicate behind [[elf_mold_host_toolchain_ready]]: `target` and `host` agree, `lld` is
+/// present, and the raw `raw_cc` spelling reaches the Clang driver identity.
+fn elf_mold_toolchain_ready_for(target: Target, host: Target, raw_cc: str, lld: LinkLld) -> bool needs { std.os.Libc } {
+    if target != host { return false }
+    if lld is LinkLld.Absent { return false }
+    let cc_prog = link_cc_program(LinkKind.Executable, target, cc_resolve_for_target(raw_cc, target), LtoMode.Off)
+    link_cc_is_clang(cc_prog)
+}
+
+/// Whether `target` and the un-dereferenced host C compiler spelling (`raw_cc`, NOT an
+/// `Fs.resolve` canonical realpath) reach the direct ELF `lld` gate that `mold` selection
+/// requires, matching `link_objects_with` / `link_objects_staged`.
+pub fn elf_mold_host_toolchain_ready(target: Target, raw_cc: str) -> bool needs { std.os.Libc } {
+    let host = physical_host_target()
+    if target != host { return false }
+    let cc_prog = link_cc_program(LinkKind.Executable, target, cc_resolve_for_target(raw_cc, target), LtoMode.Off)
+    if !link_cc_is_clang(cc_prog) { return false }
+    let lld = link_elf_lld(ElfLldRequest { target, cc_path: cc_prog.clone(), raw_cc: .Some(raw_cc.clone()) })
+    elf_mold_toolchain_ready_for(target, host, raw_cc, lld)
+}
+
+/// Whether a translated linker token takes its value as the following token.
+priv fn elf_ld_flag_takes_value(tok: str) -> bool {
+    let norm: str = if tok.starts_with("--") { tok[1u64..tok.len].clone() } else { tok.clone() }
+    if norm == "-o" || norm == "-output" || norm == "-dynamic-linker" || norm == "-m" || norm == "-z" { return true }
+    if norm == "-rpath" || norm == "-rpath-link" || norm == "-soname" || norm == "-h" || norm == "-Map" { return true }
+    if norm == "-T" || norm == "-script" || norm == "-default-script" { return true }
+    if norm == "-u" || norm == "-undefined" || norm == "-e" || norm == "-entry" || norm == "-sysroot" { return true }
+    if norm == "-wrap" || norm == "-init" || norm == "-fini" || norm == "-defsym" { return true }
+    if norm == "-L" || norm == "-l" || norm == "-F" { return true }
+    if norm == "-version-script" || norm == "-dependency-file" { return true }
+    if norm == "-export-dynamic-symbol" || norm == "-export-dynamic-symbol-list" { return true }
+    if norm == "-retain-symbols-file" || norm == "-auxiliary" || norm == "-f" || norm == "-filter" { return true }
+    if norm == "-plugin" || norm == "-plugin-opt" || norm == "-mllvm" { return true }
+    if norm == "-threads" || norm == "-thread-count" || norm == "-pack-dyn-relocs" { return true }
+    if norm == "-format" || norm == "-b" || norm == "-oformat" { return true }
+    if norm == "-y" || norm == "-trace-symbol" || norm == "-Y" { return true }
+    false
+}
+
+/// Whether a translated linker token is a switch mold cannot honor for a Blood image; the
+/// caller falls back to ld.lld instead of dropping the flag.
+priv fn elf_mold_flag_rejected(tok: str) -> bool {
+    let norm: str = if tok.starts_with("--") { tok[1u64..tok.len].clone() } else { tok.clone() }
+    if norm.starts_with("-thinlto") || norm.starts_with("-lto") { return true }
+    if norm == "-mllvm" || norm.starts_with("-mllvm=") { return true }
+    if norm.starts_with("-plugin") || norm.starts_with("-icf") || norm.starts_with("-version-script") { return true }
+    if norm.starts_with("-export-dynamic-symbol-list") || norm.starts_with("-dependency-file") { return true }
+    if norm.starts_with("-rsp-quoting") { return true }
+    if norm == "-no-dependent-libraries" || norm == "-dependent-libraries" { return true }
+    if norm == "-threads" || norm.starts_with("-threads=") || norm == "-no-threads" { return true }
+    if norm == "-thread-count" || norm.starts_with("-thread-count=") { return true }
+    if norm.starts_with("-fuse-ld") || norm.starts_with("-ld-path") { return true }
+    if norm.starts_with("-T") || norm.starts_with("-script") || norm.starts_with("-default-script") { return true }
+    if norm == "-pack-dyn-relocs" { return true }
+    if norm.starts_with("-pack-dyn-relocs=") {
+        let value = norm[17u64..norm.len].clone()
+        if value != "relr" && value != "none" { return true }
+    }
+    false
+}
+
+/// Filter one argv segment into `out`, stripping only source-attributed defaults and falling
+/// back to ld.lld on any unsupported flag or dangling two-token option.
+priv fn elf_mold_filter_tokens(args: [str], strip_build_id: bool, strip_no_deplibs: bool, mut out: Vec<str>) -> bool {
+    let skip_value = false
+    for tok in args {
+        if skip_value {
+            skip_value = false
+            out.push(tok.clone())
+            continue
+        }
+        if strip_build_id && tok == "--build-id" { continue }
+        if strip_no_deplibs && tok == "--no-dependent-libraries" { continue }
+        if elf_mold_flag_rejected(tok) { return false }
+        out.push(tok.clone())
+        if elf_ld_flag_takes_value(tok) { skip_value = true }
+    }
+    !skip_value
+}
+
+/// mold argv for a small Linux ELF executable: every object path is inlined (never a response
+/// file), and ld.lld-only switches are dropped by source or rejected so an unsupported flag falls
+/// back to ld.lld. --gc-sections, the requested build ID, RELRO, and PIE flags are kept untouched.
+pub fn elf_direct_mold_argv(
+    tc: ElfLldToolchain, plan: LinkPlan, inputs: LinkInputs, out_tmp: str, lld: LinkLld, ver_path: str,
+) -> Option<Vec<str>> {
+    // A leading - on out_tmp is normalized with safe_arg_path; a leading @ still names a response file, so bail to Clang.
+    if out_tmp.starts_with("@") || link_inputs_refused(inputs) is .Some(_) { return Option.None }
+    if !(plan.kind is LinkKind.Executable) || plan.purpose is EmitPurpose.Release { return Option.None }
+    let objs = elf_direct_dedup_objects(plan, inputs)
+    if objs.len() == 0u64 || !elf_direct_can_inline(objs.view_of()) { return Option.None }
+    let base_inputs = LinkInputs { ld_flags: [], ..inputs.clone() }
+    let base_driver = link_argv_with_ver(plan, base_inputs, "mold.rsp", out_tmp, lld, plan.knobs, ver_path)
+    let Option.Some(base_translated) = unwrap_posix_driver_ld_argv(base_driver, "@mold.rsp") else { return Option.None }
+    let Option.Some(user_translated) = unwrap_posix_driver_ld_argv(inputs.ld_flags, "") else { return Option.None }
+    for t in user_translated { if t.starts_with("@") { return Option.None } }
+    let (base_search, base_rest) = link_split_search_args(move base_translated)
+    let (user_search, user_rest) = link_split_search_args(move user_translated)
+    let out: Vec<str> = Vec.with_capacity(16u64 + tc.pie_prefix.len() + tc.pie_head.len() + base_search.len() + user_search.len() + tc.pie_lib_dirs.len() + objs.len() + base_rest.len() + user_rest.len() + tc.pie_tail.len())
+    if !elf_mold_filter_tokens(tc.pie_prefix.view_of(), true, false, mut out) { return Option.None }
+    for a in tc.pie_head { out.push(a.clone()) }
+    out.append_move(move base_search)
+    out.append_move(move user_search)
+    for d in tc.pie_lib_dirs { out.push("-L${d}") }
+    out.append_move(move objs)
+    if !elf_mold_filter_tokens(base_rest.view_of(), false, true, mut out) { return Option.None }
+    if !elf_mold_filter_tokens(user_rest.view_of(), false, false, mut out) { return Option.None }
+    if !elf_mold_filter_tokens(tc.pie_tail.view_of(), false, false, mut out) { return Option.None }
+    out.push("-o")
+    out.push(safe_arg_path(out_tmp))
+    Option.Some(out)
+}
+
+/// `plan`'s direct Apple `ld` command line: the probed prefix for the kind's shape, header padding
+/// for an in-process signature, the `-filelist` of raw object paths, the translated driver flags
+/// and libraries, the probed library tail, then the output. `ver_path` is the staged
+/// exported-symbols list (`${rsp}.ver`), never `${filelist}.ver`. `None` when `link_argv`
+/// holds a driver-only flag.
+pub fn darwin_direct_ld_argv(tc: DarwinLdToolchain, plan: LinkPlan, inputs: LinkInputs, filelist: str, out_tmp: str, ver_path: str) -> Option<Vec<str>> {
+    // Leading - on filelist/out_tmp is normalized with safe_arg_path; a leading @ on filelist, out_tmp, ver_path, or thinlto_cache_dir still names a response file, so bail to Clang.
+    if filelist.starts_with("@") || out_tmp.starts_with("@") || ver_path.starts_with("@") || (plan.thinlto_cache_dir is Option.Some(cd) && cd.starts_with("@")) || link_inputs_refused(inputs) is .Some(_) { return Option.None }
+    let driver_argv = link_argv_with_ver(plan, inputs, filelist, out_tmp, LinkLld.Absent, plan.knobs, ver_path)
+    let Option.Some(translated) = unwrap_posix_driver_ld_argv(driver_argv, "@${filelist}") else { return Option.None }
+    let (search, rest) = link_split_search_args(move translated)
+    let shared = link_is_shared(plan.kind)
+    let prefix = if shared { tc.shared_prefix.view_of() } else { tc.exe_prefix.view_of() }
+    let tail = if shared { tc.shared_tail.view_of() } else { tc.exe_tail.view_of() }
+    let out: Vec<str> = Vec.with_capacity(6u64 + prefix.len + search.len() + tc.lib_dirs.len() + rest.len() + tail.len)
+    for a in prefix { out.push(a.clone()) }
+    out.push("-headerpad")
+    out.push("0x80")
+    out.push("-filelist")
+    out.push(safe_arg_path(filelist))
+    out.append_move(move search)
+    for d in tc.lib_dirs { out.push("-L${d}") }
+    out.append_move(move rest)
+    for a in tail { out.push(a.clone()) }
+    out.push("-o")
+    out.push(safe_arg_path(out_tmp))
+    Option.Some(out)
+}

@@ -1,0 +1,860 @@
+/// Per-function LLVM names and storage. Each call to emit a function starts with a fresh frame.
+namespace compiler;
+
+pub enum SlotStorage {
+    Ptr { name: str }
+    /// H4: a `LendingTemp` stored as `alloca ptr` (`%lptr_N`) holding the lender's address.
+    IndirectPtr { cell: str }
+    SsaSlice { ptr: str, len: str }
+    /// A thin `view T` read parameter: `ptr` is the caller's `T*` itself (`ParamAbi.RefPtr` with
+    /// `RefVia.ThinView`), so a leading `Deref` is no load. `cell` is an entry `alloca ptr` holding
+    /// it, read only where the view's own place is named (`view (view T)`); mem2reg deletes it otherwise.
+    SsaView { ptr: str, cell: str }
+    /// Dead slot (`SlotHome.Dead`): no entry `alloca` and no storage pointer.
+    Dead
+}
+
+pub struct ValueFrame {
+    slots: Vec<SlotStorage>
+    regs: Vec<str>
+    next: u64
+    /// Where each register's `%areg_` cell lives ([[home_function]]).
+    homes: Vec<RegHome> = Vec.new()
+    /// The registers a `StrConst` fills with one static literal, keyed by register id (first-wins):
+    /// a push of one is a `memcpy` of that literal's known length, so it needs no runtime-length
+    /// ladder.
+    pub str_lits: Map<u32, StrLit> = Map.new()
+    /// Post-push `i64` length SSA id (`%sp_outl_<tmp>`) produced by a literal `StrPush` and
+    /// forwarded to one same-block `StrLen` reading the same slot with no intervening mutation.
+    str_push_len: Option<ForwardedStrLen> = Option<ForwardedStrLen>.None
+    /// Typed compile-time constants bound to registers (`BirOp.Const` and baked scalar
+    /// `BirOp.LoadConstDef`), indexed by register id alongside `regs`.
+    consts: Vec<Option<BirLiteral>> = Vec.new()
+    /// Registers known to hold the address of `@__blood_rt_tls` (`BirOp.RtCellAddr(Tls)` and
+    /// copies), used to attach the `--cdylib` exit hook on direct buffer-cache TLS stores.
+    tls_addr_regs: Vec<u32> = Vec.new()
+}
+
+/// One static literal in a register: its symbol, and the byte count a `memcpy` takes.
+pub struct StrLit { pub sym: str, pub len: u64 }
+
+/// Targets one same-block `BirOp.StrLen` instruction consuming a literal `StrPush`'s post-push length.
+@derive(Copy)
+pub struct ForwardedStrLen { block: u32, index: u64, src: u32, tmp: u64 }
+
+/// An entry-block staging cell for an owning `ByValue` capture in `MakeStackFn`: dropped on
+/// overwrite (loop re-capture) and at frame return once its live flag is set. `unwind_node` names
+/// the entry-block `STACK_CAP_NODE_TY` node linked onto `@__blood_stack_cap_head` on the first
+/// `RetainUntilReturn` spill in trap-unwinding builds.
+pub struct OwnedStackCap { cell: str, live: str, head: Option<str> = Option.None, unwind_node: Option<str> = Option.None, ty: u32 }
+
+/// A mutable `MakeStackFn` capture or writable padded `BufSlice` aliasing a `@repr(C, union)`
+/// place or slice. For `MakeStackFn` (`is_buf_slice == false`), `env_slot` stores the closure's
+/// env pointer (initialized to `null` at entry) so a direct post-call freeze runs only when the
+/// invoked or passed closure is that instance. `root` holds the single underlying union/backing
+/// place whose subsequent access clears `ptr_slot` to `null` so wrapped freezes cannot UAF or race.
+pub struct UnionFnCap {
+    dst: u32
+    cap_idx: u64
+    env_slot: str
+    ptr_slot: str
+    len_slot: str = ""
+    align: u64
+    size: u64
+    is_slice: bool = false
+    is_buf_slice: bool = false
+    root: BirPlace
+}
+
+/// Associates a register or slot id with a row in [[FnEmitter.union_fn_caps]].
+/// `direct` stays `true` only while the id names the `MakeStackFn` closure value itself; wrapping
+/// into a composite, projecting, lending, capturing inside an outer `MakeStackFn`, or seeding from
+/// `BufSlice` sets `direct = false` monotonically so post-call freezing guards only on `%ufzp != null`.
+@derive(Copy)
+pub struct UnionCapRef { id: u32, cap: u64, direct: bool = true }
+
+@derive(Copy)
+pub struct InstPosition {
+    block: u32
+    index: u64
+    origin: Option<u32>
+}
+
+@derive(Copy)
+pub enum DebugInfo { Off, Dwarfd { location: u64 } }
+
+/// Returns the redirected `i64` NEON nibble-mask SSA name for `ssa`, or `.None` when unredirected.
+@inline
+priv fn nibble_mask_for(fe: FnEmitter, ssa: str) -> Option<str> {
+    if fe.nibble_masks.len() == 0 { return Option.None }
+    match fe.nibble_masks.lookup_str(ssa) {
+        Option.Some(id) => Option.Some("%lmm_nib_$id")
+        Option.None => Option.None
+    }
+}
+
+/// Lazily built two-pass consumer summary for `LaneOpKind.Movemask` lowering (`llvm_simd/movemask.blood`).
+/// Keeps `movemask_analyze` linear per function while also following one single-write `Local`/`Temp`
+/// slot per movemask (`let m = v.bitmask(); if m != 0 { m.trailing_zeros() }`).
+priv struct MovemaskCache {
+    priv flags: buf<u8>
+    priv def_blk: buf<u32>
+    /// `1 + slot` when register `r` is stored once into a validated movemask slot; `0` otherwise.
+    priv store_slot: buf<u32>
+    /// `1 + src_reg` when slot `s` is written solely by a same-block post-def `StorePlace(s, [], src_reg)`
+    /// and only accessed by `LoadPlace`/`TakeSlot`/`DropSlot`; `0` untouched; `0xffff_ffff` invalid.
+    priv slot_src: buf<u32>
+    /// Intrusive per-slot list of validated loads (`0` = empty, `1 + k` = index into `load_*`).
+    priv slot_load_head: buf<u32>
+    priv load_reg: Vec<u32>
+    priv load_blk: Vec<u32>
+    priv load_next: Vec<u32>
+    /// Intrusive per-register list of cross-block read sites for movemask dsts and their slot loads
+    /// (`0` = empty, `1 + k` = index into `xread_*`).
+    priv xread_head: buf<u32>
+    priv xread_blk: Vec<u32>
+    priv xread_next: Vec<u32>
+}
+
+/// `at` is the current instruction, or None between instructions and at terminators.
+pub struct FnEmitter {
+    steps: StepCount = StepCount.Off
+    /// Contract markers charge a step instead of suspending the countdown (`step_inst`).
+    monotonic_contracts: bool = false
+    /// The prologue saved `__blood_heap_deadline` and `__blood_copy_deadline`, and every return restores them.
+    saves_heap: bool = false
+    saves_copies: bool = false
+    traps: TrapSiteTable
+    glue: Vec<u32>
+    states: Vec<SlotState>
+    moved: Vec<u32>
+    call_slots: CallSlots = CallSlots { block: 0, inst: 0, next: 0 }
+    /// The thread-local locals this function has taken, numbered per function: every body line
+    /// that names a thread-local global localizes it at its site.
+    tls: u64 = 0
+    tls_refs: Vec<str> = Vec.new()
+    frame: ValueFrame
+    divisions: Vec<DivisionSite> = []
+    cycles: BlockCycles = BlockCycles { ids: BlockIdMap.Identity { len: 0 }, on_cycle: std.buf.new() }
+    /// Block IDs owned exclusively by arms of a large `Switch` (`>= SWITCH_COLD_ARMS_MIN` cases)
+    /// and small eligible callee defs whose direct calls in those blocks receive call-site
+    /// `alwaysinline` in optimized builds (issue #1308). Empty outside large switches.
+    switch_inline_blocks: Set<u32> = Set.new()
+    switch_inline_callees: Set<u32> = Set.new()
+    at: Option<InstPosition>
+    key: SymbolHash
+    bounds: BoundsPolicy = BoundsPolicy.Checked
+    /// The body of a `@c_fn("sym", signal_safe: true)`: every trap is the bare `@llvm.trap()`
+    /// ([[trap_ir]]), never the runtime's `@__blood_trap_*` diagnostic and unwind.
+    signal_safe: bool = false
+    /// Explicit blame symbol and check-global prefix supplied from `UnitInput` (empty in whole-module mode).
+    blame_sym: str = ""
+    chk_prefix: str = ""
+    /// Emit shared anonymous `@.site_anon` / `@.fn_anon` constants instead of per-site blame records.
+    strip_blame: bool = false
+    /// The debug location every body line names, and whether this function is emitted located
+    /// at all: the body's own text is finished when its last line is written.
+    debug: DebugInfo = DebugInfo.Off
+    /// This body branches to a block at or before the one it leaves, an inline expansion's own
+    /// loop included: the body holds a loop, so a shard gives its definition `align 64`.
+    looped: bool = false
+    /// The entry-block cells the walk took, rendered under the entry label ahead of the body.
+    allocas: Vec<IrAlloca> = Vec.new()
+    /// Owning by-value `MakeStackFn` capture cells allocated in the entry block and dropped at frame exit.
+    stack_caps: Vec<OwnedStackCap> = Vec.new()
+    /// `u32` `boolx16.bitmask()` SSA register names redirected to a 64-bit NEON nibble-mask
+    /// (`shrn.8b` -> `i64`, four identical bits `0x0`/`0xF` per lane `0..15`).
+    nibble_masks: Map<str, u64> = Map.new<str, u64>()
+    /// Registers and slots holding writable padded slices backed by a `@repr(C, union)`.
+    union_slice_regs: Vec<u32> = Vec.new()
+    union_slice_slots: Vec<u32> = Vec.new()
+    /// Mutable padded union captures of `MakeStackFn` closures and reg/slot provenance links.
+    union_fn_caps: Vec<UnionFnCap> = Vec.new()
+    union_fn_reg_caps: Vec<UnionCapRef> = Vec.new()
+    union_fn_slot_caps: Vec<UnionCapRef> = Vec.new()
+    ptr_width: PtrWidth = PtrWidth.B64
+    target: LlvmTarget = LlvmTarget.X86_64Linux
+    pub rt_mode: RtMode = .Program
+    simd_isa: SimdIsa = SimdIsa.Generic
+    target_attrs: TargetCpuAttrs = TargetCpuAttrs {}
+    source: Option<UnitSource> = Option<UnitSource>.None
+    /// Raw `UnitSource.file` for which `sanitized_file` was computed; empty until populated.
+    priv sanitized_file_src: str = ""
+    /// Lazily cached [[sanitize_profile_path]] result for `sanitized_file_src`; empty until populated.
+    priv sanitized_file: str = ""
+    /// Lazily populated per-function consumer summary for `movemask_analyze` / `movemask_pred_mode`.
+    movemask_preds: Option<MovemaskCache> = Option<MovemaskCache>.None
+    /// Lazily updated per-block nearest-def cache for `lane_prior_def_cached` (assumes `f` stays immutable for `fe`).
+    lane_defs: LaneDefCache = LaneDefCache {}
+    /// Lazily built per-function unique constant ordering index for `atom_const_order_cached` (assumes `f` stays immutable for `fe`).
+    atom_orders: AtomOrderCache = AtomOrderCache {}
+    /// Loop-hoisted static-buffer keys detached from `.rodata` for the block being emitted.
+    cow_active: Vec<CowBufKey> = Vec.new()
+    /// Whether the shared 24-byte `%buf_cow_tmp` entry alloca has been pushed since the last
+    /// [[take_entry_allocas]].
+    priv has_buf_cow_tmp: bool = false
+    /// Lazily populated type-to-index map for `glue` (assumes append-only; shrink triggers rebuild, in-place overwrite unsupported).
+    priv glue_index: GlueInternIndex = GlueInternIndex {}
+    /// Scoped `!alias.scope` / `!noalias` metadata suffix active for the current validated
+    /// triangular-loop element load or store; empty for all other instructions.
+    pub active_alias_md: str = ""
+    priv clmul_override: ClmulOverride = .Auto
+    priv clmul_twin_callees: Vec<u32> = []
+}
+
+@derive(Copy)
+priv enum AtomOrderSlot {
+    Unique { bi: u64, ii: u64, ord: u8 }
+    Ambiguous
+}
+
+@derive(Eq, std.Hash, Copy)
+priv struct AtomDomPair { priv def_bi: u64, priv use_bi: u64 }
+
+/// Lazily populated unique constant `std.sync.Ordering` (`0..=4`) table and dominance memo.
+priv struct AtomOrderCache {
+    priv ready: bool = false
+    /// `0` = unseen, `1..=5` = unique constant ordering `status - 1`, `6` = non-const or >= 2 defs.
+    priv status: Vec<u8> = []
+    priv pos: Map<u32, (u64, u64)> = Map.new<u32, (u64, u64)>()
+    priv extra: Map<u32, AtomOrderSlot> = Map.new<u32, AtomOrderSlot>()
+    priv dom: Map<AtomDomPair, bool> = Map.new<AtomDomPair, bool>()
+    priv dom_scratch: DomScratch = DomScratch {}
+}
+
+/// Incremental per-block last-definition index for lane operand lookups; resets when switching
+/// blocks or rewinding `fe.at.index`.
+priv struct LaneDefCache {
+    priv block: Option<u32> = Option.None
+    priv scanned: u64 = 0u64
+    priv last: Map<u32, u64> = Map.new<u32, u64>()
+}
+
+pub fn fresh_tmp(mut fe: FnEmitter) -> u64 {
+    let n: u64 = fe.frame.next
+    fe.frame.next = n + 1
+    n
+}
+
+/// The thread-local runtime global `name`, localized for one referencing line: bumps the
+/// per-function counter and writes the address call immediately before the line that uses the
+/// returned local — exactly where the deleted body-text pass (`llvm_tls.blood`) put it. One
+/// call per referencing line, so a line that names the same global twice keeps one local.
+pub fn tls_local(mut out: str, mut fe: FnEmitter, name: str) -> str {
+    let gsym = "@$name"
+    add_rt_sym(mut fe.tls_refs, gsym)
+    fe.tls = fe.tls + 1
+    let local = "%__tls.$name.${fe.tls}"
+    inst_ir2(mut out, fe, "  ~0 = ~1", local, rt_tls_addr_call(fe.rt_mode, fe.target, gsym))
+    local
+}
+
+/// Append one instruction with its optional debug location and a trailing newline.
+pub fn inst_push(mut out: str, fe: FnEmitter, line: str) {
+    out.push(line)
+    push_inst_end(mut out, fe)
+}
+
+/// An emitter for text that is not a function body - helper functions and name fragments -
+/// whose lines never carry locations.
+pub fn plain_frame() -> FnEmitter {
+    FnEmitter { traps: trap_table(), glue: Vec.new(), states: Vec.new(), moved: Vec.new(), key: SymbolHash { a: 0, b: 0, c: 0, d: 0 }, frame: ValueFrame { slots: Vec.new(), regs: Vec.new(), next: 0 }, at: Option<InstPosition>.None }
+}
+
+pub fn reg_ssa(fe: FnEmitter, reg: u32) -> str {
+    fe.frame.regs[reg.to_u64()].clone()
+}
+
+pub fn reg_const(fe: FnEmitter, reg: u32) -> Option<BirLiteral> {
+    let idx = reg.to_u64()
+    if idx < fe.frame.consts.len() { fe.frame.consts[idx] } else { .None }
+}
+
+/// Non-negative integer scalar constant bound to `reg` at its own scalar width, or `None` for
+/// dynamic values, units, booleans, floats, or negative signed integers.
+pub fn reg_uint_const(fe: FnEmitter, reg: u32) -> Option<u64> {
+    let .Some(lit) = reg_const(fe, reg) else { return .None }
+    let BirLiteral.Scalar { scalar, bits } = lit else { return .None }
+    if is_float(scalar) { return .None }
+    let w = bit_width(scalar)
+    let masked = if w >= 64 { bits } else { bits & ((1u64 << w) - 1) }
+    if is_signed_int(scalar) && ((masked >> (w - 1)) & 1) != 0 {
+        .None
+    } else {
+        .Some(masked)
+    }
+}
+
+/// Bind register `dst` to compile-time literal `lit` in `frame`: updates `regs[dst]` with its
+/// LLVM operand spelling and records `lit` in `consts[dst]`.
+pub fn bind_frame_const(mut frame: ValueFrame, dst: u32, lit: BirLiteral) {
+    let idx = dst.to_u64()
+    frame.regs[idx] = const_operand(dst, lit)
+    grow_to(mut frame.consts, idx + 1, Option<BirLiteral>.None)
+    frame.consts[idx] = .Some(lit)
+}
+
+pub fn int_literal(sc: BirScalar, bits: u64) -> str {
+    match sc {
+        BirScalar.I8 => "${bits.to_i8()}"
+        BirScalar.I16 => "${bits.to_i16()}"
+        BirScalar.I32 => "${bits.to_i32()}"
+        BirScalar.U8 => "${bits.to_u8()}"
+        BirScalar.U16 => "${bits.to_u16()}"
+        BirScalar.U32 => "${bits.to_u32()}"
+        _ => "${bits.to_i64()}"
+    }
+}
+
+pub fn const_operand(reg: u32, literal: BirLiteral) -> str {
+    match literal {
+        BirLiteral.Unit => "0"
+        BirLiteral.Bool { value } => if value { "true" } else { "false" }
+        BirLiteral.Scalar { scalar, bits } => if is_float(scalar) { "%r_$reg" } else { int_literal(scalar, bits) }
+    }
+}
+
+/// Register bindings are computed before walking blocks: a back edge may use a value whose
+/// definition has not been printed yet.
+priv fn static_reg_name(i: u64) -> str {
+    match i {
+        0u64 => "%r_0", 1u64 => "%r_1", 2u64 => "%r_2", 3u64 => "%r_3", 4u64 => "%r_4", 5u64 => "%r_5", 6u64 => "%r_6", 7u64 => "%r_7", 8u64 => "%r_8", 9u64 => "%r_9", 10u64 => "%r_10", 11u64 => "%r_11", 12u64 => "%r_12", 13u64 => "%r_13", 14u64 => "%r_14", 15u64 => "%r_15", 16u64 => "%r_16", 17u64 => "%r_17", 18u64 => "%r_18", 19u64 => "%r_19", 20u64 => "%r_20", 21u64 => "%r_21", 22u64 => "%r_22", 23u64 => "%r_23", 24u64 => "%r_24", 25u64 => "%r_25", 26u64 => "%r_26", 27u64 => "%r_27", 28u64 => "%r_28", 29u64 => "%r_29", 30u64 => "%r_30", 31u64 => "%r_31", 32u64 => "%r_32", 33u64 => "%r_33", 34u64 => "%r_34", 35u64 => "%r_35", 36u64 => "%r_36", 37u64 => "%r_37", 38u64 => "%r_38", 39u64 => "%r_39", 40u64 => "%r_40", 41u64 => "%r_41", 42u64 => "%r_42", 43u64 => "%r_43", 44u64 => "%r_44", 45u64 => "%r_45", 46u64 => "%r_46", 47u64 => "%r_47", 48u64 => "%r_48", 49u64 => "%r_49", 50u64 => "%r_50", 51u64 => "%r_51", 52u64 => "%r_52", 53u64 => "%r_53", 54u64 => "%r_54", 55u64 => "%r_55", 56u64 => "%r_56", 57u64 => "%r_57", 58u64 => "%r_58", 59u64 => "%r_59", 60u64 => "%r_60", 61u64 => "%r_61", 62u64 => "%r_62", 63u64 => "%r_63", 64u64 => "%r_64", 65u64 => "%r_65", 66u64 => "%r_66", 67u64 => "%r_67", 68u64 => "%r_68", 69u64 => "%r_69", 70u64 => "%r_70", 71u64 => "%r_71", 72u64 => "%r_72", 73u64 => "%r_73", 74u64 => "%r_74", 75u64 => "%r_75", 76u64 => "%r_76", 77u64 => "%r_77", 78u64 => "%r_78", 79u64 => "%r_79", 80u64 => "%r_80", 81u64 => "%r_81", 82u64 => "%r_82", 83u64 => "%r_83", 84u64 => "%r_84", 85u64 => "%r_85", 86u64 => "%r_86", 87u64 => "%r_87", 88u64 => "%r_88", 89u64 => "%r_89", 90u64 => "%r_90", 91u64 => "%r_91", 92u64 => "%r_92", 93u64 => "%r_93", 94u64 => "%r_94", 95u64 => "%r_95", 96u64 => "%r_96", 97u64 => "%r_97", 98u64 => "%r_98", 99u64 => "%r_99", 100u64 => "%r_100", 101u64 => "%r_101", 102u64 => "%r_102", 103u64 => "%r_103", 104u64 => "%r_104", 105u64 => "%r_105", 106u64 => "%r_106", 107u64 => "%r_107", 108u64 => "%r_108", 109u64 => "%r_109", 110u64 => "%r_110", 111u64 => "%r_111", 112u64 => "%r_112", 113u64 => "%r_113", 114u64 => "%r_114", 115u64 => "%r_115", 116u64 => "%r_116", 117u64 => "%r_117", 118u64 => "%r_118", 119u64 => "%r_119", 120u64 => "%r_120", 121u64 => "%r_121", 122u64 => "%r_122", 123u64 => "%r_123", 124u64 => "%r_124", 125u64 => "%r_125", 126u64 => "%r_126", 127u64 => "%r_127",
+        _ => { let s: str = "%r_"; s.push_u64(i); s }
+    }
+}
+
+priv fn static_slot_name(i: u64) -> str {
+    match i {
+        0u64 => "%slot_0", 1u64 => "%slot_1", 2u64 => "%slot_2", 3u64 => "%slot_3", 4u64 => "%slot_4", 5u64 => "%slot_5", 6u64 => "%slot_6", 7u64 => "%slot_7", 8u64 => "%slot_8", 9u64 => "%slot_9", 10u64 => "%slot_10", 11u64 => "%slot_11", 12u64 => "%slot_12", 13u64 => "%slot_13", 14u64 => "%slot_14", 15u64 => "%slot_15", 16u64 => "%slot_16", 17u64 => "%slot_17", 18u64 => "%slot_18", 19u64 => "%slot_19", 20u64 => "%slot_20", 21u64 => "%slot_21", 22u64 => "%slot_22", 23u64 => "%slot_23", 24u64 => "%slot_24", 25u64 => "%slot_25", 26u64 => "%slot_26", 27u64 => "%slot_27", 28u64 => "%slot_28", 29u64 => "%slot_29", 30u64 => "%slot_30", 31u64 => "%slot_31", 32u64 => "%slot_32", 33u64 => "%slot_33", 34u64 => "%slot_34", 35u64 => "%slot_35", 36u64 => "%slot_36", 37u64 => "%slot_37", 38u64 => "%slot_38", 39u64 => "%slot_39", 40u64 => "%slot_40", 41u64 => "%slot_41", 42u64 => "%slot_42", 43u64 => "%slot_43", 44u64 => "%slot_44", 45u64 => "%slot_45", 46u64 => "%slot_46", 47u64 => "%slot_47", 48u64 => "%slot_48", 49u64 => "%slot_49", 50u64 => "%slot_50", 51u64 => "%slot_51", 52u64 => "%slot_52", 53u64 => "%slot_53", 54u64 => "%slot_54", 55u64 => "%slot_55", 56u64 => "%slot_56", 57u64 => "%slot_57", 58u64 => "%slot_58", 59u64 => "%slot_59", 60u64 => "%slot_60", 61u64 => "%slot_61", 62u64 => "%slot_62", 63u64 => "%slot_63",
+        _ => { let s: str = "%slot_"; s.push_u64(i); s }
+    }
+}
+
+priv fn static_arg_name(i: u64) -> str {
+    match i {
+        0u64 => "%arg_0", 1u64 => "%arg_1", 2u64 => "%arg_2", 3u64 => "%arg_3", 4u64 => "%arg_4", 5u64 => "%arg_5", 6u64 => "%arg_6", 7u64 => "%arg_7", 8u64 => "%arg_8", 9u64 => "%arg_9", 10u64 => "%arg_10", 11u64 => "%arg_11", 12u64 => "%arg_12", 13u64 => "%arg_13", 14u64 => "%arg_14", 15u64 => "%arg_15",
+        _ => { let s: str = "%arg_"; s.push_u64(i); s }
+    }
+}
+
+pub fn value_frame(f: BirFunction, slots: Vec<SlotStorage>, ops: Vec<BirOp>, strings: StaticStrings) -> ValueFrame {
+    let nr = f.reg_types.len()
+    let regs: Vec<str> = Vec.filled(nr, "")
+    let consts: Vec<Option<BirLiteral>> = Vec.filled(nr, Option<BirLiteral>.None)
+    let lits: Map<u32, StrLit> = Map.new()
+    let tls_addr_regs: Vec<u32> = Vec.new()
+    for i in 0..ops.len() {
+        match ops[i] {
+            BirOp.Const { dst, value } => {
+                let idx = dst.to_u64()
+                regs[idx] = const_operand(dst, value)
+                consts[idx] = .Some(value)
+            }
+            .StrConst { dst, value } => str_lit_insert(mut lits, strings, dst, value)
+            BirOp.RtCellAddr { dst, ty: _, cell } => if cell is RtCell.Tls { tls_addr_regs.push(dst) }
+            BirOp.SliceLen { dst, place } => if place_is_whole_or_deref(place) {
+                match slots[place.root.to_u64()] {
+                    SlotStorage.SsaSlice { ptr: _, len } => {
+                        let idx = dst.to_u64()
+                        regs[idx] = len.clone()
+                        consts[idx] = .None
+                    }
+                    _ => ()
+                }
+            }
+            BirOp.CCall { dst, errno: _, sig, args: _ } => if sig.ret is CRet.Void {
+                let idx = dst.to_u64()
+                regs[idx] = "0"
+                consts[idx] = .None
+            }
+            _ => ()
+        }
+    }
+    if tls_addr_regs.len() > 0 {
+        let seen = Vec.filled<bool>(nr, false)
+        let work = Vec.with_capacity<u32>(tls_addr_regs.len())
+        for r in tls_addr_regs {
+            let ru = r.to_u64()
+            if ru < nr && !seen[ru] { seen[ru] = true; work.push(r) }
+        }
+        let edge_slot: Map<u32, u64> = Map.new()
+        let edge_lists: Vec<Vec<u32>> = []
+        for i in 0..ops.len() {
+            match ops[i] {
+                BirOp.Copy { dst, src } | BirOp.RtBindBorrow { dst, src, .. } if src.to_u64() < nr && dst.to_u64() < nr && src != dst => {
+                    match edge_slot.get_cloned(src) {
+                        Option.Some(si) => edge_lists[si].push(dst)
+                        Option.None => { edge_slot.insert(src, edge_lists.len()); edge_lists.push([dst]) }
+                    }
+                }
+                _ => ()
+            }
+        }
+        let wi: u64 = 0
+        while wi < work.len() {
+            let cur = work[wi]; wi += 1
+            if edge_slot.get_cloned(cur) is Option.Some(si) {
+                for nxt in edge_lists[si] {
+                    let nu = nxt.to_u64()
+                    if !seen[nu] { seen[nu] = true; work.push(nxt) }
+                }
+            }
+        }
+        tls_addr_regs = work
+    }
+    for i in 0..nr { if regs[i].len() == 0 { regs[i] = static_reg_name(i) } }
+    ValueFrame { slots: slots.clone(), regs, next: 0, str_lits: lits, consts, tls_addr_regs }
+}
+
+/// Records the symbol `push_str_literal` gives register `dst` for `text` (first-wins via
+/// `Map.ensure` when `dst` is already present): the literal is the one the unit interns, so a push
+/// reads its bytes straight from `.rodata`.
+priv fn str_lit_insert(mut lits: Map<u32, StrLit>, strings: StaticStrings, dst: u32, text: str) {
+    if string_row(strings, text) is .Some(at) {
+        let _ = lits.ensure(dst, StrLit { sym: strings.syms[at].clone(), len: text.len() })
+    }
+}
+
+/// How a definition asks LLVM to inline it. `Auto` is the body walk's own rule (`@inline`, then
+/// `INLINE_LINE`); a cross-unit `available_externally` leaf states its class outright, so a
+/// leaf's size alone never turns a hint into a hard demand.
+@derive(Copy)
+pub enum InlineAttr { Auto, Always, Hint }
+
+/// The typed header of a definition of `sym` with `abi`: its body and entry cells come later.
+/// Leaves `ret` as the bare [[render_ret_abi]] type; callers emitting a function definition or
+/// declaration overwrite `ret` with [[render_ret_signature]] (which checks the BIR return type so
+/// `noundef` is withheld from unit).
+pub fn ir_fn_head(abi: FnAbi, sret_ty: str, sym: str, linkage: IrLinkage, attrs: str, dbg: str) -> IrFnDef {
+    let params: str = ""
+    push_join(mut params, render_abi_params(abi, AbiNames.Definition, sret_ty))
+    let decl_params: str = ""
+    push_join(mut decl_params, render_abi_params(abi, AbiNames.Omitted, sret_ty))
+    IrFnDef { sym: sym.clone(), linkage, ret: render_ret_abi(abi.ret), params, decl_params, attrs: attrs.clone(), dbg: dbg.clone(), allocas: Vec.new(), body: "", looped: false }
+}
+
+pub fn whole_slot(place: BirPlace, slot: u32) -> bool {
+    place.root == slot && place.projections.len() == 0
+}
+
+pub fn passes_inout(args: Vec<BirCallArg>, slot: u32) -> bool {
+    for i in 0..args.len() {
+        match args[i] {
+            BirCallArg.ByPlace { place, convention } => if convention is ParamConvention.Inout && whole_slot(place, slot) { break true }
+            _ => ()
+        }
+    } else { false }
+}
+
+/// A moved slice parameter stays its `{ ptr, len }` registers unless an op rebinds the whole slot
+/// or needs its address: a store, a push, a swap, or any call that takes it `mut`.
+pub fn slice_stays_ssa(ops: Vec<BirOp>, slot: u32) -> bool {
+    for i in 0..ops.len() {
+        let rebound: bool = match ops[i] {
+            BirOp.StorePlace { place, src: _ } => whole_slot(place, slot)
+            BirOp.StrPush { place, src: _ } => whole_slot(place, slot)
+            BirOp.SwapPlaces { a, b } => whole_slot(a, slot) || whole_slot(b, slot)
+            BirOp.Call { args, .. } | BirOp.CallFn { args, .. } | BirOp.CCall { args, .. } => passes_inout(args, slot)
+            BirOp.MakeStackFn { captures, .. } => passes_inout(captures, slot)
+            _ => false
+        }
+        if rebound { break false }
+    } else { true }
+}
+
+/// The p-th parameter-kind slot in slot order is parameter p's slot. `fn_allocas` counts parameter
+/// slots in slot order and indexes `abi.params` in parameter order (`fn_bind_params` spells
+/// `%arg_$i` from the same list), so a stray parameter-kind slot or a swapped pair would hand a
+/// later by-reference parameter another parameter's `%arg_N`.
+pub fn params_in_slot_order(f: BirFunction) -> bool {
+    let p: u64 = 0
+    for i in 0..f.slots.len() {
+        let slot: BirSlot = f.slots[i]
+        let own: bool = slot.kind is BirSlotKind.ParamValue || slot.kind is BirSlotKind.ParamSink
+        let by_ref: bool = slot.kind is BirSlotKind.ParamBorrow || slot.kind is BirSlotKind.ParamInout
+        if own || by_ref {
+            if p >= f.params.len() || f.params[p].slot != slot.id { break false }
+            p = p + 1
+        }
+    } else { p == f.params.len() }
+}
+
+/// Worst-case stack frame size for running `(total, max_align)`, including tail rounding to
+/// `max_align` and realignment slack above the 16-byte ABI stack alignment.
+priv fn fn_frame_worst(total: u64, max_align: u64, site: str) -> u64 fails { BodyGap } {
+    let slack = if max_align > 16 { max_align - 16 } else { 0 }
+    let rounded = align_up(total, max_align) ?? fail BodyGap { reason: "$site: stack frame size overflow" }
+    checked_add(rounded, slack) ?? fail BodyGap { reason: "$site: stack frame size overflow" }
+}
+
+/// Charges one entry-block `alloca` against `total` using checked alignment and addition,
+/// refusing invalid alignments and any function whose combined local/register frame (including
+/// the realignment slack for the largest alignment) exceeds [[MAX_STACK_FRAME_BYTES]].
+priv fn fn_frame_charge(mut total: u64, mut max_align: u64, size: u64, align: u64, site: str) fails { BodyGap } {
+    if align == 0u64 || (align & (align - 1u64)) != 0u64 {
+        fail BodyGap { reason: "$site: invalid stack alignment ($align)" }
+    }
+    if align > MAX_STACK_FRAME_BYTES {
+        fail BodyGap { reason: "$site: stack alignment ($align bytes) exceeds limit ($MAX_STACK_FRAME_BYTES bytes)" }
+    }
+    let aligned = align_up(total, align) ?? fail BodyGap { reason: "$site: stack frame size overflow" }
+    let next = checked_add(aligned, size) ?? fail BodyGap { reason: "$site: stack frame size overflow" }
+    let new_max = if align > max_align { align } else { max_align }
+    let worst = fn_frame_worst(next, new_max, site)?
+    if worst > MAX_STACK_FRAME_BYTES {
+        fail BodyGap { reason: "$site: stack frame size ($worst bytes) exceeds limit ($MAX_STACK_FRAME_BYTES bytes)" }
+    }
+    total = next
+    max_align = new_max
+}
+
+/// Iteratively validates `root` and every reachable element/field type (through indirections and
+/// aggregates, skipping `Fn`/`Closure` signatures) has a representable layout so indirect/borrowed
+/// slots, wrapped buffers/views, return types, and registers never degrade to `{ 0, 1 }`.
+priv fn fn_check_type_layout(m: BirModule, mut memo: AbiMemo, mut seen: Set<u32>, root: u32, site: str) fails { BodyGap } {
+    if seen.contains(root) { return }
+    let stack: Vec<u32> = [root]
+    while stack.len() > 0 {
+        let .Some(ty) = stack.try_pop() else { break }
+        if !seen.insert(ty) { continue }
+        let _ = layout_or_gap(m, mut memo, ty, site)?
+        if ty.to_u64() >= m.types.len() { continue }
+        match m.types[ty.to_u64()] {
+            BirTypeNode.Slice { elem } | BirTypeNode.View { elem } | BirTypeNode.Mut { elem } | BirTypeNode.Buf { elem } | BirTypeNode.RuntimeCell { elem, .. } | BirTypeNode.Array { elem, .. } => {
+                if !seen.contains(elem) { stack.push(elem) }
+            }
+            BirTypeNode.Tuple { items } => {
+                for it in items { if !seen.contains(it) { stack.push(it) } }
+            }
+            BirTypeNode.Struct { def } => {
+                if memo_struct_row(memo, def) is Option.Some(row) {
+                    for fd in m.structs[row.to_u64()].fields {
+                        if !seen.contains(fd.ty) { stack.push(fd.ty) }
+                    }
+                }
+            }
+            BirTypeNode.Enum { def } => {
+                if memo_enum_row(memo, def) is Option.Some(row) {
+                    for v in m.enums[row.to_u64()].variants {
+                        for fd in v.fields {
+                            if !seen.contains(fd.ty) { stack.push(fd.ty) }
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, ops: Vec<BirOp>, homes: FrameHomes) -> Vec<SlotStorage> fails { BodyGap } {
+    if !params_in_slot_order(f) { fail BodyGap { reason: "parameter slots are not in parameter order" } }
+    let checked_tys: Set<u32> = Set.new()
+    fn_check_type_layout(m, mut memo.abi, mut checked_tys, f.return_type, "return type")?
+    let frame_bytes: u64 = 0u64
+    let frame_align: u64 = 16u64
+    let n_slots = f.slots.len()
+    let slots: Vec<SlotStorage> = Vec.with_capacity(n_slots)
+    for _i in 0..n_slots { slots.push(SlotStorage.Ptr { name: "" }) }
+    let p: u64 = 0
+    for i in 0..n_slots {
+        let slot: BirSlot = f.slots[i]
+        let id: u32 = slot.id
+        let idu = id.to_u64()
+        let own: bool = slot.kind is BirSlotKind.ParamValue || slot.kind is BirSlotKind.ParamSink
+        let by_ref: bool = slot.kind is BirSlotKind.ParamBorrow || slot.kind is BirSlotKind.ParamInout
+        fn_check_type_layout(m, mut memo.abi, mut checked_tys, slot.ty, "slot $id")?
+        if by_ref {
+            slots[idu] = if abi.params[p] is ParamAbi.UnpackedSlice { SlotStorage.SsaSlice { ptr: "%arg_${p}_ptr", len: "%arg_${p}_len" } }
+            else if abi.params[p] is ParamAbi.RefPtr { via: RefVia.ThinView, .. } {
+                let pal = ptr_bytes(memo.abi.ptr)
+                fn_frame_charge(mut frame_bytes, mut frame_align, pal, pal, "slot $id")?
+                out.push("  %vcell_"); out.push_u64(idu); out.push(" = alloca ptr, align "); out.push_u64(pal); push_inst_end(mut out, fe)
+                out.push("  store ptr "); out.push(static_arg_name(p)); out.push(", ptr %vcell_"); out.push_u64(idu); out.push(", align "); out.push_u64(pal); push_inst_end(mut out, fe)
+                let cell: str = "%vcell_"; cell.push_u64(idu)
+                SlotStorage.SsaView { ptr: static_arg_name(p), cell }
+            } else { SlotStorage.Ptr { name: static_arg_name(p) } }
+        } else if own && m.types[slot.ty.to_u64()] is BirTypeNode.Slice && slice_stays_ssa(ops, id) {
+            slots[idu] = SlotStorage.SsaSlice { ptr: "%arg_${p}_ptr", len: "%arg_${p}_len" }
+        } else {
+            if own && abi.params[p] is ParamAbi.Coerced {
+                fn_frame_charge(mut frame_bytes, mut frame_align, 16u64, 8u64, "param $p")?
+                out.push("  %pbuf_"); out.push_u64(p); out.push(" = alloca { i64, i64 }, align 8"); push_inst_end(mut out, fe)
+            }
+            if own && abi.params[p] is ParamAbi.AggregateByMovePtr { .. } {
+                // A moved aggregate is bound to the caller's own place: no entry cell and no copy, so
+                // a write or a volatile wipe through this slot reaches the caller's bytes.
+                slots[idu] = SlotStorage.Ptr { name: static_arg_name(p) }
+                if slot.guarded {
+                    fn_frame_charge(mut frame_bytes, mut frame_align, 1u64, 1u64, "slot $id guard")?
+                    out.push("  %full_"); out.push_u64(idu); out.push(" = alloca i1, align 1"); push_inst_end(mut out, fe)
+                    out.push("  store i1 false, ptr %full_"); out.push_u64(idu); out.push(", align 1"); push_inst_end(mut out, fe)
+                }
+            } else if homes.slots[idu] is SlotHome.Own {
+                let sl = layout_or_gap(m, mut memo.abi, slot.ty, "slot $id")?
+                let align = sl.align
+                fn_frame_charge(mut frame_bytes, mut frame_align, sl.size, align, "slot $id")?
+                let sname = static_slot_name(idu)
+                out.push("  "); out.push(sname); out.push(" = alloca "); push_mem_ty(mut out, m, mut memo, slot.ty); out.push(", align "); out.push_u64(align); push_inst_end(mut out, fe)
+                if slot.guarded {
+                    fn_frame_charge(mut frame_bytes, mut frame_align, 1u64, 1u64, "slot $id guard")?
+                    out.push("  %full_"); out.push_u64(idu); out.push(" = alloca i1, align 1"); push_inst_end(mut out, fe)
+                    out.push("  store i1 false, ptr %full_"); out.push_u64(idu); out.push(", align 1"); push_inst_end(mut out, fe)
+                }
+                slots[idu] = SlotStorage.Ptr { name: sname }
+            } else if homes.slots[idu] is SlotHome.BorrowPtr {
+                let cell: str = "%lptr_"; cell.push_u64(idu)
+                let pal = ptr_bytes(memo.abi.ptr)
+                fn_frame_charge(mut frame_bytes, mut frame_align, pal, pal, "slot $id")?
+                out.push("  "); out.push(cell); out.push(" = alloca ptr, align "); out.push_u64(pal); push_inst_end(mut out, fe)
+                slots[idu] = SlotStorage.IndirectPtr { cell }
+            } else if homes.slots[idu] is SlotHome.Staged {
+                slots[idu] = SlotStorage.Ptr { name: "" }
+            } else if homes.slots[idu] is .Dead {
+                if own { fail BodyGap { reason: "parameter slot $id cannot be dead" } }
+                slots[idu] = .Dead
+            } else {
+                // A join slot is its root's storage; the slot an sret return reads (H3) is `%__sret`.
+                let name: str = match homes.slots[idu] {
+                    .Join { root } => match homes.slots[root.to_u64()] {
+                        .SretOut => "%__sret"
+                        .Dead => fail BodyGap { reason: "dead slot $root has no storage" }
+                        _ => static_slot_name(root.to_u64())
+                    }
+                    _ => "%__sret"
+                }
+                slots[idu] = SlotStorage.Ptr { name }
+            }
+        }
+        if own || by_ref { p = p + 1 }
+    }
+    if abi.ret is RetAbi.Coerced {
+        let rsa: TypeLayout = type_size_align(m, mut memo.abi, f.return_type)
+        if rsa.size < 16 || rsa.align < 8 {
+            fn_frame_charge(mut frame_bytes, mut frame_align, 16u64, 8u64, "return buffer")?
+            out.push("  %retbuf = alloca { i64, i64 }, align 8"); push_inst_end(mut out, fe)
+        }
+    }
+    let n_regs = f.reg_types.len()
+    let pending_fields: Vec<u64> = []
+    for i in 0..n_regs {
+        let id: u32 = f.reg_types[i]
+        fn_check_type_layout(m, mut memo.abi, mut checked_tys, id, "register $i")?
+        if uses_reg_cell(m, mut memo.abi, id) {
+            let rl = layout_or_gap(m, mut memo.abi, id, "register $i")?
+            match homes.regs[i] {
+                RegHome.ScratchAlloca => {
+                    let (ty, align): (str, u64) = reg_alloca_ty_align(m, mut memo, id)
+                    let rsize = if rl.size < 16u64 && ty == WORD_PAIR_TY { 16u64 } else { rl.size }
+                    fn_frame_charge(mut frame_bytes, mut frame_align, rsize, align, "register $i")?
+                    out.push("  %areg_"); out.push_u64(i); out.push(" = alloca "); out.push(ty); out.push(", align "); out.push_u64(align); push_inst_end(mut out, fe)
+                }
+                RegHome.Dead | RegHome.BorrowPlace { .. } | RegHome.InlinePlace | RegHome.DestBuf { .. } => ()
+                RegHome.DestSret => {
+                    out.push("  %areg_"); out.push_u64(i); out.push(" = getelementptr inbounds i8, ptr %__sret, i64 0"); push_inst_end(mut out, fe)
+                }
+                RegHome.BorrowedPtr { slot } => match slots[slot.to_u64()] {
+                    SlotStorage.Ptr { name } => {
+                        out.push("  %areg_"); out.push_u64(i); out.push(" = getelementptr inbounds i8, ptr "); out.push(name); out.push(", i64 0"); push_inst_end(mut out, fe)
+                    }
+                    SlotStorage.IndirectPtr { .. } => ()
+                    .Dead => fail BodyGap { reason: "register $i is homed at dead slot $slot, which has no storage" }
+                    _ => fail BodyGap { reason: "register $i is homed at slot $slot, which has no storage pointer" }
+                }
+                RegHome.DestPlace { slot, .. } => match slots[slot.to_u64()] {
+                    SlotStorage.Ptr { name } => {
+                        out.push("  %areg_"); out.push_u64(i); out.push(" = getelementptr inbounds i8, ptr "); out.push(name); out.push(", i64 0"); push_inst_end(mut out, fe)
+                    }
+                    .Dead => fail BodyGap { reason: "register $i is homed at dead slot $slot, which has no storage" }
+                    _ => fail BodyGap { reason: "register $i is homed at slot $slot, which has no storage pointer" }
+                }
+                RegHome.DestField { .. } => {
+                    pending_fields.push(i)
+                }
+            }
+        }
+    }
+    if pending_fields.len() > 0 {
+        let reg_state = std.buf.filled<u8>(n_regs, 2u8)
+        for pi in pending_fields { reg_state.set(pi, 0u8) }
+        let chain: Vec<u64> = Vec.with_capacity(8u64)
+        for start_i in pending_fields {
+            if reg_state.get(start_i) != 0u8 { continue }
+            let cur = start_i
+            while reg_state.get(cur) == 0u8 {
+                let RegHome.DestField { parent, .. } = homes.regs[cur] else { break }
+                let pu = parent.to_u64()
+                if pu >= n_regs { fail BodyGap { reason: "out-of-range DestField parent" } }
+                reg_state.set(cur, 1u8)
+                chain.push(cur)
+                if reg_state.get(pu) == 1u8 { fail BodyGap { reason: "cyclic DestField home" } }
+                cur = pu
+            }
+            // H7 `DestBuf` roots bind `%areg_<root>` at the buffer-reserve point inside their block,
+            // so their `DestField` descendants emit GEPs there instead of in the entry block.
+            let deferred = reg_state.get(cur) == 3u8 || homes.regs[cur] is RegHome.DestBuf { .. }
+            while chain.len() > 0 {
+                let i = chain.pop() ?? break
+                if deferred {
+                    reg_state.set(i, 3u8)
+                    continue
+                }
+                let RegHome.DestField { parent, gep_slot, byte_offset, .. } = homes.regs[i] else { continue }
+                push_dest_field_gep(mut out, fe, m, mut memo, i.to_u32(), parent, gep_slot, byte_offset, f.reg_types[parent.to_u64()])
+                reg_state.set(i, 2u8)
+            }
+        }
+    }
+    // Charge entry-block staging allocas emitted during body lowering against the same frame as
+    // slots and registers: push_swap_places allocates %swtmp_ for every non-empty uses_reg_cell
+    // swap (non-union and union, including repeated swaps), and read_call_place widens projected
+    // 32-bit C handles or arrays. The wasm linker reserves 1 MiB for the entire stack.
+    let is_b32 = memo.abi.ptr is .B32
+    let wasm_stack_bytes: u64 = 1048576
+    for op in ops {
+        match op {
+            .SwapPlaces { a, .. } if a.root.to_u64() < f.slots.len() => {
+                let ty = place_type(f, a)
+                if uses_reg_cell(m, mut memo.abi, ty) {
+                    let compact: Option<u64> = if compact_place(m, memo.abi, f, a) {
+                        compact_c_words(m, memo.abi, .C { nopad: false }, ty)
+                    } else { .None }
+                    let sa = swap_storage_layout(m, mut memo.abi, ty, compact)?
+                    if sa.size > 0 {
+                        fn_frame_charge(mut frame_bytes, mut frame_align, sa.size, sa.align, "swap temporary")?
+                        if is_b32 && fn_frame_worst(frame_bytes, frame_align, "swap temporary")? >= wasm_stack_bytes {
+                            fail BodyGap { reason: "swap temporary exceeds the wasm32 stack; swap a smaller value" }
+                        }
+                    }
+                }
+            }
+            .Call { args, .. } | .CallFn { args, .. } | .CCall { args, .. } if is_b32 => {
+                for arg in args {
+                    if arg is .ByPlace { place, .. } && compact_place(m, memo.abi, f, place) {
+                        let sa = layout_or_gap(m, mut memo.abi, place_type(f, place), "C pointer argument")?
+                        fn_frame_charge(mut frame_bytes, mut frame_align, sa.size, sa.align, "C pointer argument")?
+                        if fn_frame_worst(frame_bytes, frame_align, "C pointer argument")? >= wasm_stack_bytes {
+                            fail BodyGap { reason: "widening a C pointer argument exceeds the wasm32 stack; copy a smaller range" }
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    slots
+}
+
+/// Binds `%areg_<reg>` to its H6 `DestField` offset inside `%areg_<parent>`.
+pub fn push_dest_field_gep(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo, reg: u32, parent: u32, gep_slot: Option<u32>, byte_offset: u64, parent_ty: u32) {
+    match gep_slot {
+        Option.Some(gs) => {
+            out.push("  %areg_"); out.push_u64(reg.to_u64()); out.push(" = getelementptr inbounds "); push_mem_ty(mut out, m, mut memo, parent_ty); out.push(", ptr %areg_"); out.push_u64(parent.to_u64()); out.push(", "); out.push(ptr_idx_ty(fe.ptr_width)); out.push(" 0, i32 "); out.push_u64(gs.to_u64()); push_inst_end(mut out, fe)
+        }
+        Option.None => {
+            out.push("  %areg_"); out.push_u64(reg.to_u64()); out.push(" = getelementptr inbounds i8, ptr %areg_"); out.push_u64(parent.to_u64()); out.push(", i64 "); out.push_u64(byte_offset); push_inst_end(mut out, fe)
+        }
+    }
+}
+
+pub fn push_memcpy(mut out: str, fe: FnEmitter, dst: str, da: u64, src: str, sa: u64, size: u64) {
+    if size != 0 {
+        out.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align "); out.push_u64(da); out.push(" "); out.push(dst)
+        out.push(", ptr nonnull align "); out.push_u64(sa); out.push(" "); out.push(src)
+        out.push(", i64 "); out.push_u64(size); out.push(", i1 false)"); push_inst_end(mut out, fe)
+    }
+}
+
+/// Whether one `{ i64, i64 }` access is exact for a cell of `size` bytes at `align`: only a cell
+/// that holds all 16 bytes at align 8 may be read or written as one pair. A compact tagged enum
+/// keeps its tag and payload in fewer bytes at align 4, so a pair access there reads or writes
+/// memory the cell does not own.
+pub fn pair_exact(size: u64, align: u64) -> bool { size >= 16 && align >= 8 }
+
+/// The borrowed IR names and cell of one [[push_pair_load]].
+@derive(Copy)
+priv struct PairLoadSpec { priv buf: view str, priv tmp: view str, priv src: view str }
+
+/// Reads the word pair at `spec.src` — a `size`-byte, `align`-aligned cell — into `spec.tmp` through
+/// `spec.buf`, a 16-byte slot of the caller's entry block. The zeroed slot and the exact-size copy
+/// leave `size` defined bytes and zeros everywhere else, where a direct pair load would read past
+/// a compact cell's end.
+pub fn push_pair_load(mut out: str, spec: PairLoadSpec, size: u64, align: u64) {
+    out.push("  store { i64, i64 } zeroinitializer, ptr ${spec.buf}, align 8\n")
+    out.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 ${spec.buf}, ptr nonnull align $align ${spec.src}, i64 $size, i1 false)\n")
+    out.push("  ${spec.tmp} = load { i64, i64 }, ptr ${spec.buf}, align 8\n")
+}
+
+/// The one way to read a `Coerced` word pair out of a cell of `size` bytes at `align`: a direct
+/// `{ i64, i64 }` load when the cell is a whole aligned pair, else through `scratch` (which the
+/// caller allocated only when `!pair_exact(size, align)`).
+pub fn load_word_pair(mut out: str, tmp: str, src: str, size: u64, align: u64, scratch: str) {
+    if pair_exact(size, align) { out.push("  $tmp = load { i64, i64 }, ptr $src, align 8\n") }
+    else { push_pair_load(mut out, PairLoadSpec { buf: scratch, tmp, src }, size, align) }
+}
+
+priv fn slice_param_elem_size(m: BirModule, mut memo: AbiMemo, ty: u32) -> Option<u64> {
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Slice { elem } => Option<u64>.Some(type_size_align(m, mut memo, elem).size)
+        BirTypeNode.View { elem } | BirTypeNode.Mut { elem } => match m.types[elem.to_u64()] {
+            BirTypeNode.Slice { elem: inner } => Option<u64>.Some(type_size_align(m, mut memo, inner).size)
+            BirTypeNode.Str => Option<u64>.Some(1u64)
+            _ => Option<u64>.None
+        }
+        _ => Option<u64>.None
+    }
+}
+
+/// Mirror [[compiler.slice_len_assumes]] for moved slice/pair-view parameters (`ParamAbi.Scalar { value: Slice }`),
+/// which arrive as `{ ptr, i64 }` and are skipped by `slice_len_assumes`'s `UnpackedSlice`-only walk.
+priv fn push_moved_slice_len_assume(mut out: str, fe: FnEmitter, m: BirModule, mut memo: AbiMemo, ty: u32, index: u64, len: str) {
+    if slice_param_elem_size(m, mut memo, ty) is Option.Some(elem_size) {
+        let max = slice_len_max(memo.ptr, elem_size)
+        out.push("  %mslen_"); out.push_u64(index); out.push(" = icmp ule i64 "); out.push(len); out.push(", "); out.push_u64(max); push_inst_end(mut out, fe)
+        out.push("  call void @llvm.assume(i1 %mslen_"); out.push_u64(index); out.push(")"); push_inst_end(mut out, fe)
+    }
+}
+
+pub fn fn_bind_params(mut out: str, fe: FnEmitter, m: BirModule, mut memo: AbiMemo, f: BirFunction, abi: FnAbi, slots: Vec<SlotStorage>) {
+    for i in 0..f.params.len() {
+        let p: BirParam = f.params[i]
+        let sa: TypeLayout = type_size_align(m, mut memo, p.ty)
+        match slots[p.slot.to_u64()] {
+            SlotStorage.SsaSlice { ptr, len } => if abi.params[i] is ParamAbi.Scalar {
+                let an = static_arg_name(i)
+                out.push("  "); out.push(ptr); out.push(" = extractvalue { ptr, i64 } "); out.push(an); out.push(", 0"); push_inst_end(mut out, fe)
+                out.push("  "); out.push(len); out.push(" = extractvalue { ptr, i64 } "); out.push(an); out.push(", 1"); push_inst_end(mut out, fe)
+                push_moved_slice_len_assume(mut out, fe, m, mut memo, p.ty, i, len)
+            }
+            .SsaView | .IndirectPtr | .Dead => ()
+            SlotStorage.Ptr { name } => match abi.params[i] {
+                ParamAbi.Scalar { value: av } => {
+                    let an = static_arg_name(i)
+                    let llvm_ty = llvm_value_ty(av)
+                    if sa.size != 0 { push_scalar_store(mut out, fe, llvm_ty, an, name, sa.align, if llvm_ty == "i1" { "%arg_${i}.z8" } else { "" }) }
+                    if av is AbiValue.Slice {
+                        let lv = "%mslen_v_${i}"
+                        out.push("  "); out.push(lv); out.push(" = extractvalue { ptr, i64 } "); out.push(an); out.push(", 1"); push_inst_end(mut out, fe)
+                        push_moved_slice_len_assume(mut out, fe, m, mut memo, p.ty, i, lv)
+                    }
+                }
+                ParamAbi.Coerced => {
+                    out.push("  store { i64, i64 } "); out.push(static_arg_name(i)); out.push(", ptr %pbuf_"); out.push_u64(i); out.push(", align 8"); push_inst_end(mut out, fe)
+                    let pbuf: str = "%pbuf_"; pbuf.push_u64(i)
+                    push_memcpy(mut out, fe, name, sa.align, pbuf, 8, sa.size)
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+/// The row an emitted name needs. A key the index cannot resolve is a refusal, never function 0's
+/// row: the name is spelled from the key's hash, so a default row would spell one function's name
+/// with another function's signature, `sret`, worker-argument layout or closure environment.
+pub fn fn_row_or_gap(index: FnIndex, key: u32) -> u64 fails { BodyGap } {
+    match fn_row(index, key) {
+        Option.Some(value) => value,
+        Option.None => fail BodyGap { reason: "no function row for an emitted name" },
+    }
+}

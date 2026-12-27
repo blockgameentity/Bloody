@@ -1,0 +1,695 @@
+/// Stripe-style webhook receiver (raw-body HMAC-SHA256 before JSON decode, replay window,
+/// key-rotation tags, idempotent SQLite claim, bounded channel handoff, worker drain) and
+/// signed outbound dispatcher (retry, `Retry-After`, circuit breaker, audit log).
+namespace bench.everyday.webhook_hub
+
+const MAX_BODY_BYTES: u64 = 1_048_576
+const REPLAY_WINDOW_SECS: i64 = 300
+const MAX_V1_TAGS: u64 = 8
+const MAX_RETRY_AFTER_SECS: u64 = 300
+const DEFAULT_MAX_ATTEMPTS: u32 = 5
+const BREAKER_THRESHOLD: u32 = 5
+const BREAKER_COOLDOWN_MS: i64 = 60_000
+
+const SCHEMA_EVENTS_SQL: str = "CREATE TABLE IF NOT EXISTS webhook_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, received_at_ms INTEGER NOT NULL, status TEXT NOT NULL)"
+const SCHEMA_AUDIT_SQL: str = "CREATE TABLE IF NOT EXISTS delivery_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, delivery_id TEXT NOT NULL, attempt INTEGER NOT NULL, status_code INTEGER NOT NULL, outcome TEXT NOT NULL, at_ms INTEGER NOT NULL)"
+
+@derive(std.Json)
+pub struct StripeEvent {
+    id: str,
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct AckBody {
+    received: bool,
+    duplicate: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct EventJob {
+    seq: i64,
+}
+
+pub struct SignatureHeader {
+    t_text: str,
+    v1_tags: Vec<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum IngestError {
+    TooLarge,
+    MissingSignature,
+    MalformedHeader,
+    BadTimestamp,
+    StaleTimestamp,
+    BadSignature,
+    BadJson,
+    QueueFull,
+    Store,
+}
+
+pub struct DeliveryPlan {
+    id: str,
+    endpoint: str,
+    body_json: str,
+}
+
+@derive(Eq, Show)
+pub enum AttemptResult {
+    Delivered { status: u16, attempt: u32 },
+    Retry { status: u16, wait_ms: i64, attempt: u32 },
+    Dead { status: u16, reason: str },
+    CircuitOpen { open_until_ms: i64 },
+}
+
+@derive(Copy, Eq, Show)
+pub struct Breaker {
+    failures: u32 = 0,
+    threshold: u32 = BREAKER_THRESHOLD,
+    open_until_ms: i64 = 0,
+    cooldown_ms: i64 = BREAKER_COOLDOWN_MS,
+}
+
+pub fn routes() -> Vec<http.Endpoint> {
+    [
+        http.post_route("/v1/webhooks/stripe"),
+        http.get_route("/healthz"),
+    ]
+}
+
+fn text_val(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+pub fn init_db(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(SCHEMA_EVENTS_SQL)?
+    let _ = db.exec(SCHEMA_AUDIT_SQL)?
+}
+
+pub fn valid_event_id(s: str) -> bool {
+    if s.len() == 0 || s.len() > 128 { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+@derive(Copy)
+struct QueueFullErr {}
+
+pub struct VerifiedEvent {
+    event_id: str,
+    payload: str,
+}
+
+/// Parses `t=<unix_s>,v1=<hex>[,v1=<hex>...]`, preserving up to `MAX_V1_TAGS` signatures for key rotation.
+pub fn parse_stripe_header(raw: str) -> SignatureHeader fails { IngestError } {
+    let t_text: str = ""
+    let v1_tags: Vec<str> = []
+    let parts: Vec<str> = raw.split(",")
+    for part in parts {
+        let trimmed: str = part.trim()
+        let pair: std.text.Pair = std.text.split_once(trimmed, "=") catch { std.NotFound {} => continue }
+        let key: str = pair.before.trim()
+        let val: str = pair.after.trim()
+        if key == "t" {
+            t_text = val
+        } else if key == "v1" && val.len() > 0 {
+            if v1_tags.len() >= MAX_V1_TAGS {
+                fail .BadSignature
+            }
+            v1_tags.push(val)
+        }
+    }
+    if t_text.len() == 0 || v1_tags.len() == 0 {
+        fail .MalformedHeader
+    }
+    SignatureHeader { t_text, v1_tags }
+}
+
+fn build_signed_payload(t_text: str, raw_body: [u8]) -> std.bytes.Bytes {
+    let signed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(t_text.len() + raw_body.len() + 1)
+    signed.push_str(t_text)
+    signed.push_byte('.')
+    signed.push_bytes(raw_body)
+    signed
+}
+
+/// Verifies the replay window (in Unix seconds, overflow-safe) and checks all `v1` tags in constant time.
+pub fn verify_stripe(secret: [u8], sig: SignatureHeader, raw_body: [u8], now_s: i64) fails { IngestError } {
+    let ts: i64 = std.text.parse_i64(sig.t_text) catch {
+        std.Malformed { .. } => fail .BadTimestamp,
+        std.Overflow => fail .BadTimestamp,
+    }
+    if ts < 0 {
+        fail .StaleTimestamp
+    }
+    let (hi, lo): (i64, i64) = if ts > now_s { (ts, now_s) } else { (now_s, ts) }
+    let skew: i64 = std.i64.checked_sub(hi, lo) catch {
+        std.Overflow => fail .StaleTimestamp,
+    }
+    if skew > REPLAY_WINDOW_SECS {
+        fail .StaleTimestamp
+    }
+    let signed: std.bytes.Bytes = build_signed_payload(sig.t_text, raw_body)
+    let matched: bool = false
+    for tag_hex in sig.v1_tags {
+        if tag_hex.len() != 64 { continue }
+        let tag: [u8; 32] = [0u8; 32]
+        let decoded: u64 = std.enc.hex_decode(tag_hex, mut tag) catch { std.Malformed { .. } => 0 }
+        if decoded == 32 && std.crypto.hmac_sha256_verify(secret, signed.view_of(), tag) {
+            matched = true
+        }
+    }
+    if !matched {
+        fail .BadSignature
+    }
+}
+
+pub fn verify_and_decode(
+    sig_header: Option<str>,
+    raw_body: [u8],
+    secret: [u8],
+    now_s: i64,
+) -> VerifiedEvent fails { IngestError } {
+    if raw_body.len() > MAX_BODY_BYTES { fail .TooLarge }
+    let .Some(header_val) = sig_header else { fail .MissingSignature }
+    let sig: SignatureHeader = parse_stripe_header(header_val)?
+    verify_stripe(secret, sig, raw_body, now_s)?
+
+    let payload: str = std.bytes.to_str(raw_body) catch { std.Malformed { .. } => fail .BadJson }
+    let event: StripeEvent = std.json.decode_bytes<StripeEvent>(raw_body) catch { _ => fail .BadJson }
+    if !valid_event_id(event.id) { fail .BadJson }
+    VerifiedEvent { event_id: event.id, payload }
+}
+
+/// Claims `event_id` idempotently and enqueues it inside one transaction so a full or closed queue rolls back
+/// the insert and a subsequent retry after HTTP 503 is accepted rather than dropped as a duplicate.
+pub fn claim_and_enqueue(
+    event_id: str,
+    payload: str,
+    mut db: bsqlite.Database,
+    jobs: std.sync.Sink<EventJob>,
+    now_ms: i64,
+) -> AckBody needs { std.sys.Fs } fails { IngestError } {
+    try {
+        db.transaction(|mut tx: bsqlite.Database| -> AckBody {
+            let params: Vec<bsqlite.OwnedVal> = [
+                text_val(event_id),
+                text_val(payload),
+                .Int(now_ms),
+            ]
+            let inserted: i64 = tx.exec_params(
+                "INSERT OR IGNORE INTO webhook_events(event_id, payload, received_at_ms, status) VALUES(?1, ?2, ?3, 'queued')",
+                params.view_of(),
+            )?
+            if inserted == 0 {
+                AckBody { received: true, duplicate: true }
+            } else {
+                let seq: i64 = tx.last_insert_rowid()
+                match jobs.try_send(move EventJob { seq }) {
+                    .Ok(_) => AckBody { received: true, duplicate: false },
+                    .Err(_) => fail QueueFullErr {},
+                }
+            }
+        })?
+    } catch {
+        QueueFullErr {} => fail .QueueFull,
+        _ => fail .Store,
+    }
+}
+
+pub fn answer_ingest_error(err: IngestError) -> http.Response {
+    match err {
+        .TooLarge => http.Response.error_json(413, "too_large", "payload exceeds 1 MiB limit"),
+        .MissingSignature => http.Response.error_json(401, "missing_signature", "missing Stripe-Signature header"),
+        .MalformedHeader => http.Response.error_json(401, "malformed_signature", "malformed Stripe-Signature header"),
+        .BadTimestamp => http.Response.error_json(401, "bad_timestamp", "invalid signature timestamp"),
+        .StaleTimestamp => http.Response.error_json(401, "stale_timestamp", "signature timestamp outside replay window"),
+        .BadSignature => http.Response.error_json(401, "bad_signature", "signature verification failed"),
+        .BadJson => http.Response.error_json(400, "bad_json", "invalid webhook event payload"),
+        .QueueFull => http.Response.error_json(503, "busy", "worker queue is full or closed"),
+        .Store => http.Response.error_json(500, "store", "failed to persist webhook event"),
+    }
+}
+
+fn mark_processed(mut db: bsqlite.Database, seq: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [.Int(seq)]
+    let _ = db.exec_params("UPDATE webhook_events SET status = 'processed' WHERE seq = ?1", params.view_of())?
+}
+
+fn count_status(mut db: bsqlite.Database, status: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [text_val(status)]
+    let rs: bsqlite.RowSet = db.query_params("SELECT count(*) FROM webhook_events WHERE status = ?1", params.view_of())?
+    if rs.cell(0, 0) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+}
+
+/// Drains queued jobs from `ch` until empty (non-blocking) or closed, marking each processed.
+pub fn drain_worker(ch: std.sync.Channel<EventJob>, mut db: bsqlite.Database) -> u64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let processed: u64 = 0
+    loop {
+        match ch.try_recv() {
+            .Ok(job) => {
+                mark_processed(mut db, job.seq)?
+                processed += 1
+            }
+            .Err(.Empty) | .Err(.Closed) => break processed,
+        }
+    }
+}
+
+/// Worker exit failure preserving the dequeued job sequence number so callers can recover it.
+@derive(Copy, Eq, Show)
+pub struct WorkerFailure {
+    failed_seq: i64,
+    err: bsqlite.Error,
+}
+
+/// Replays a dequeued job that failed before worker exit (if any), then drains remaining jobs
+/// from `ch`. Any job whose update fails stays `queued` in SQLite and the error is returned.
+pub fn recover_jobs(
+    failed_seq: Option<i64>,
+    ch: std.sync.Channel<EventJob>,
+    mut db: bsqlite.Database,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let processed: u64 = 0
+    if failed_seq is .Some(seq) {
+        mark_processed(mut db, seq)?
+        processed += 1
+    }
+    processed + drain_worker(ch, mut db)?
+}
+
+/// Control handle exposed by `WebhookStore` for transactional ingress, worker processing, and inspection.
+pub service WebhookCtrl {
+    fn claim_job(event_id: str, payload: str, jobs: std.sync.Sink<EventJob>, now_ms: i64) -> AckBody fails { IngestError };
+    fn process_job(seq: i64) fails { bsqlite.Error };
+    fn queue_stats() -> (i64, i64) fails { bsqlite.Error };
+}
+
+/// Receives jobs from `ch` until closed, marking each processed through `WebhookCtrl`.
+/// On a `process_job` error, closes `ch` immediately so new ingests fail closed (503, rolled back)
+/// and `serve_tick` stops `http.serve_with`, returning the dequeued `failed_seq` and error.
+pub fn run_worker(ch: std.sync.Channel<EventJob>) needs { WebhookCtrl } fails { WorkerFailure } {
+    loop {
+        let job: EventJob = ch.recv() catch {
+            std.sync.ChannelClosed {} => break,
+        }
+        WebhookCtrl.process_job(job.seq) catch {
+            err => {
+                ch.close()
+                fail WorkerFailure { failed_seq: job.seq, err }
+            }
+        }
+    }
+}
+
+/// Stops `http.serve_with` promptly once `ch` closes (for example after a worker error).
+pub fn serve_tick(ch: std.sync.Channel<EventJob>) -> http.TickAction {
+    if ch.is_closed() { http.TickAction.Stop } else { http.TickAction.Continue }
+}
+
+pub fn serve_options() -> http.ServeOptions {
+    http.ServeOptions {
+        config: http.Config { max_body: MAX_BODY_BYTES },
+        tick_ms: .Some(10),
+    }
+}
+
+fn close_db_mutex(move mu: std.sync.Mutex<bsqlite.Database>) needs { std.sys.Fs } {
+    let db: bsqlite.Database = std.sync.Mutex.into_inner(move mu)
+    bsqlite.Database.close(move db)
+}
+
+fn hold_jobs(move s: std.sync.Sink<EventJob>) -> std.sync.Sink<EventJob> { s }
+
+fn release_jobs(move s: std.sync.Sink<EventJob>) {
+    std.sync.Sink.release(move s)
+}
+
+fn hold_secret(move s: std.crypto.Secret<Vec<u8>>) -> std.crypto.Secret<Vec<u8>> { s }
+
+fn wipe_secret(move s: std.crypto.Secret<Vec<u8>>) {
+    std.crypto.Secret.wipe(move s)
+}
+
+pub layer WebhookStore(move db: bsqlite.Database): WebhookCtrl needs { std.sys.Fs } {
+    let mu: std.sync.Mutex<bsqlite.Database> = std.sync.Mutex.new(move db)
+    defer close_db_mutex(move mu)
+
+    fn claim_job(event_id: str, payload: str, jobs: std.sync.Sink<EventJob>, now_ms: i64) -> AckBody fails { IngestError } {
+        let res: Result<AckBody, IngestError> = mu.with(|mut conn: bsqlite.Database| -> Result<AckBody, IngestError> {
+            try claim_and_enqueue(event_id, payload, mut conn, jobs, now_ms)
+        })
+        match res {
+            .Ok(ack) => ack,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn process_job(seq: i64) fails { bsqlite.Error } {
+        let res: Result<(), bsqlite.Error> = mu.with(|mut conn: bsqlite.Database| -> Result<(), bsqlite.Error> {
+            try mark_processed(mut conn, seq)
+        })
+        match res {
+            .Ok(_) => (),
+            .Err(err) => fail err,
+        }
+    }
+
+    fn queue_stats() -> (i64, i64) fails { bsqlite.Error } {
+        let res: Result<(i64, i64), bsqlite.Error> = mu.with(|mut conn: bsqlite.Database| -> Result<(i64, i64), bsqlite.Error> {
+            try {
+                let queued: i64 = count_status(mut conn, "queued")?
+                let processed: i64 = count_status(mut conn, "processed")?
+                (queued, processed)
+            }
+        })
+        match res {
+            .Ok(pair) => pair,
+            .Err(err) => fail err,
+        }
+    }
+}
+
+/// HTTP handler layer separated from `WebhookStore` so background `fork` workers reach only the
+/// mutex-guarded database layer and HMAC verification runs without holding the SQLite mutex.
+pub layer WebhookService(
+    move jobs: std.sync.Sink<EventJob>,
+    move secret: std.crypto.Secret<Vec<u8>>,
+): http.App needs { WebhookCtrl, std.sys.Clock } {
+    let job_sink: std.sync.Sink<EventJob> = hold_jobs(move jobs)
+    defer release_jobs(move job_sink)
+    let sec: std.crypto.Secret<Vec<u8>> = hold_secret(move secret)
+    defer wipe_secret(move sec)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let rts: Vec<http.Endpoint> = routes()
+        for i in 0..rts.len() {
+            b.add(rts[i].method, rts[i].path.clone(), i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        if req.route_id() == 1u32 {
+            return http.Response.text(200, move "ok")
+        }
+        let raw_body: [u8] = req.body_bytes()
+        let sig_header: Option<str> = req.header("stripe-signature")
+        let now_ms: i64 = std.time.wall_ns() / 1_000_000
+        let key: [u8] = sec.expose_bytes()
+        let verified: VerifiedEvent = verify_and_decode(sig_header, raw_body, key, now_ms / 1_000) catch {
+            err => return answer_ingest_error(err),
+        }
+        let VerifiedEvent { event_id, payload } = move verified
+        let ack: AckBody = WebhookCtrl.claim_job(event_id, payload, job_sink, now_ms) catch {
+            err => return answer_ingest_error(err),
+        }
+        http.Response.json(200, ack)
+    }
+}
+
+/// Builds an outbound `Stripe-Signature: t=<unix_s>,v1=<hex>` header value.
+pub fn sign_outbound(secret: [u8], timestamp_s: i64, body_json: str) -> str {
+    let t_text: str = "$timestamp_s"
+    let signed: std.bytes.Bytes = build_signed_payload(t_text, body_json)
+    let mac: [u8; 32] = std.crypto.hmac_sha256(secret, signed.view_of())
+    let out: str = std.text.with_capacity(t_text.len() + 70)
+    out.push("t=$t_text,v1=")
+    std.enc.push_hex(mut out, mac, 32)
+    out
+}
+
+pub fn breaker_allow(b: Breaker, now_ms: i64) -> bool {
+    now_ms >= b.open_until_ms
+}
+
+pub fn breaker_record(b: Breaker, ok: bool, now_ms: i64) -> Breaker {
+    if ok {
+        return Breaker { failures: 0, threshold: b.threshold, open_until_ms: 0, cooldown_ms: b.cooldown_ms }
+    }
+    let next: u32 = b.failures + 1
+    let until: i64 = if next >= b.threshold { now_ms + b.cooldown_ms } else { b.open_until_ms }
+    Breaker { failures: next, threshold: b.threshold, open_until_ms: until, cooldown_ms: b.cooldown_ms }
+}
+
+fn retry_wait_ms(retry_after_secs: Option<u64>, attempt: u32) -> i64 {
+    if retry_after_secs is .Some(secs) {
+        let clamped: u64 = if secs > MAX_RETRY_AFTER_SECS { MAX_RETRY_AFTER_SECS } else { secs }
+        return clamped.to_i64() * 1_000
+    }
+    let policy: http.RetryPolicy = http.RetryPolicy {
+        max_attempts: 10,
+        base_delay_ms: 1_000,
+        max_delay_ms: 60_000,
+    }
+    let zero_based: u32 = if attempt == 0 { 0 } else { attempt - 1 }
+    let delay: u64 = http.retry_delay_ms(policy, zero_based, std.u64.MAX, .None) ?? 60_000
+    delay.to_i64()
+}
+
+fn invalid_header_reason(err: http.InvalidHeader) -> str {
+    match err {
+        .EmptyName => "empty_header_name",
+        .BadNameByte { .. } => "bad_header_name",
+        .BadValueByte { .. } => "bad_header_value",
+        .EmptyBearerToken => "empty_bearer_token",
+    }
+}
+
+pub fn deliver_once(plan: DeliveryPlan, secret: [u8], attempt: u32) -> AttemptResult
+    needs { http.Client, std.sys.Clock }
+{
+    let now_s: i64 = std.time.wall_ns() / 1_000_000_000
+    let sig: str = sign_outbound(secret, now_s, plan.body_json)
+    let req: http.ClientRequest = try {
+        http.ClientRequest.post(plan.endpoint)
+            .with_header("Stripe-Signature", sig)?
+            .with_json_body(plan.body_json)
+            .with_timeout(http.ClientTimeout { connect_ms: 2_000, headers_ms: 5_000, total_ms: 5_000, idle_ms: 5_000 })
+    } catch {
+        err => return .Dead { status: 0, reason: invalid_header_reason(err) },
+    }
+    let resp: http.ClientResponse = http.Client.execute(req) catch {
+        err => {
+            if err.is_retryable() {
+                return .Retry { status: 0, wait_ms: retry_wait_ms(.None, attempt), attempt }
+            }
+            return .Dead { status: 0, reason: err.describe() }
+        }
+    }
+    if resp.is_ok() {
+        return .Delivered { status: resp.status, attempt }
+    }
+    if http.is_retryable_status(resp.status) || (resp.status >= 500 && resp.status <= 599) {
+        return .Retry { status: resp.status, wait_ms: retry_wait_ms(resp.retry_after_secs(), attempt), attempt }
+    }
+    .Dead { status: resp.status, reason: "http_${resp.status}" }
+}
+
+fn record_audit(mut db: bsqlite.Database, delivery_id: str, attempt: u32, status: u16, outcome: str, at_ms: i64)
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [
+        text_val(delivery_id),
+        .Int(attempt.to_i64()),
+        .Int(status.to_i64()),
+        text_val(outcome),
+        .Int(at_ms),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO delivery_audit(delivery_id, attempt, status_code, outcome, at_ms) VALUES(?1, ?2, ?3, ?4, ?5)",
+        params.view_of(),
+    )?
+}
+
+/// Dispatches one webhook delivery with retry, `Retry-After`, circuit breaker, and SQLite audit rows.
+pub fn dispatch_one(
+    plan: DeliveryPlan,
+    secret: [u8],
+    mut db: bsqlite.Database,
+    mut breaker: Breaker,
+    max_attempts: u32,
+) -> AttemptResult needs { http.Client, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let limit: u32 = if max_attempts == 0 { DEFAULT_MAX_ATTEMPTS } else { max_attempts }
+    let attempt: u32 = 1
+    loop {
+        let now_ms: i64 = std.time.wall_ns() / 1_000_000
+        if !breaker_allow(breaker, now_ms) {
+            record_audit(mut db, plan.id, attempt, 0, "circuit_open", now_ms)?
+            break .CircuitOpen { open_until_ms: breaker.open_until_ms }
+        }
+        let res: AttemptResult = deliver_once(plan, secret, attempt)
+        match res {
+            .Delivered { status, attempt: a } => {
+                record_audit(mut db, plan.id, a, status, "delivered", now_ms)?
+                breaker = breaker_record(breaker, true, now_ms)
+                break .Delivered { status, attempt: a }
+            }
+            .Retry { status, wait_ms, attempt: a } => {
+                record_audit(mut db, plan.id, a, status, "retry", now_ms)?
+                breaker = breaker_record(breaker, false, now_ms)
+                if a >= limit {
+                    break .Dead { status, reason: "retries_exhausted" }
+                }
+                if !breaker_allow(breaker, now_ms) {
+                    break .CircuitOpen { open_until_ms: breaker.open_until_ms }
+                }
+                std.time.sleep(std.time.millis(wait_ms))
+                attempt += 1
+            }
+            .Dead { status, reason } => {
+                record_audit(mut db, plan.id, attempt, status, reason, now_ms)?
+                break .Dead { status, reason }
+            }
+            .CircuitOpen { open_until_ms } => break .CircuitOpen { open_until_ms },
+        }
+    }
+}
+
+const VERSION: str = "0.1.0"
+
+@derive(cli.Command)
+struct Cli {
+    @cli.Command(long: "db", help: "path to SQLite database") db_path: str = "webhooks.db",
+    @cli.Command(long: "secret", help: "HMAC signing secret (required)") secret: str = "",
+    @cli.Command(long: "port", help: "HTTP listen port") port: u16 = 3001,
+    @cli.Command(long: "dispatch-url", help: "optional URL for a single outbound delivery") dispatch_url: Option<str> = .None,
+    @cli.Command(long: "dispatch-id", help: "delivery id for --dispatch-url") dispatch_id: str = "del_cli",
+    @cli.Command(long: "dispatch-body", help: "JSON body for --dispatch-url") dispatch_body: str = "{}",
+}
+
+pub fn validate_secret(secret: str) -> bool {
+    secret.len() > 0
+}
+
+fn open_writer_db(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db: bsqlite.Database = bsqlite.Database.open_writer(path, "${path}.work")?
+    match (try init_db(mut db)) {
+        .Ok(_) => db,
+        .Err(err) => {
+            bsqlite.Database.close(move db)
+            fail err
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Cli = cli.try_parse_env_as<Cli>("bench-webhook-hub", VERSION) catch {
+            usage => return cli.report(move usage),
+        }
+        if !validate_secret(args.secret) {
+            std.sys.Stdio.eprintln("error: --secret is required and must be non-empty")
+            return 2
+        }
+        // Copy secret bytes into a wiped `Secret` and zeroize the owned CLI string copy before
+        // opening the database so DB open/init failures also wipe the parsed secret.
+        // Note: the OS process argument vector itself cannot be erased from userspace.
+        let raw_secret: Vec<u8> = std.bytes.of_str(args.secret)
+        std.text.zeroize(mut args.secret)
+        let secret: std.crypto.Secret<Vec<u8>> = std.crypto.Secret.new(move raw_secret)
+        let db: bsqlite.Database = open_writer_db(args.db_path) catch {
+            err => {
+                std.crypto.Secret.wipe(move secret)
+                std.sys.Stdio.eprintln("error: ${bsqlite.error_text(err)}")
+                return 1
+            }
+        }
+        if args.dispatch_url is .Some(endpoint) {
+            defer bsqlite.Database.close(move db)
+            defer std.crypto.Secret.wipe(move secret)
+            let breaker: Breaker = Breaker {}
+            let plan: DeliveryPlan = DeliveryPlan { id: args.dispatch_id, endpoint, body_json: args.dispatch_body }
+            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+                let res: AttemptResult = dispatch_one(plan, secret.expose_bytes(), mut db, mut breaker, DEFAULT_MAX_ATTEMPTS) catch {
+                    err => {
+                        std.sys.Stdio.eprintln("error: ${bsqlite.error_text(err)}")
+                        return 1
+                    }
+                }
+                return if res is .Delivered { .. } { 0 } else { 1 }
+            }
+        }
+        let ch: std.sync.Channel<EventJob> = std.sync.Channel.new<EventJob>(256)
+        defer std.sync.Channel.release(move ch)
+        let sink: std.sync.Sink<EventJob> = ch.sink()
+        // `http.serve_with`'s `on_tick` is a pure non-inline closure without `needs`, so a
+        // scoped `fork` worker drains `ch` concurrently while serving and closes `ch` on failure.
+        let (serve_ok, failed_seq): (bool, Option<i64>) = provide { std.tasks.PoolTasks, WebhookStore(move db), WebhookService(move sink, move secret) } {
+            let (sres, wres): (Option<str>, Result<(), WorkerFailure>) = scope {
+                let worker: std.tasks.Task<(), WorkerFailure> = fork {
+                    run_worker(ch)?
+                }
+                let sr: Option<str> = {
+                    defer ch.close()
+                    try {
+                        http.serve_with(
+                            args.port,
+                            serve_options(),
+                            |_ms: u64| -> http.TickAction { serve_tick(ch) },
+                        )?
+                        .None
+                    } catch {
+                        std.sys.IoError { .. } => .Some("error: failed to serve HTTP"),
+                        err => .Some("error: invalid HTTP routes: ${std.text.show(err)}"),
+                    }
+                }
+                let wr: Result<(), WorkerFailure> = std.tasks.Task.join(move worker)
+                (sr, wr)
+            }
+            let stats: Option<(i64, i64)> = try {
+                .Some(WebhookCtrl.queue_stats()?)
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("error: ${bsqlite.error_text(err)}")
+                    .None
+                }
+            }
+            if stats is .Some((queued, processed)) {
+                std.sys.Stdio.eprintln("webhook-hub: stopped (queued=$queued processed=$processed)")
+            }
+            let ok_s: bool = match sres {
+                .None => true,
+                .Some(msg) => {
+                    std.sys.Stdio.eprintln(msg)
+                    false
+                }
+            }
+            let (ok_w, failed): (bool, Option<i64>) = match wres {
+                .Ok(_) => (true, .None),
+                .Err(WorkerFailure { failed_seq: seq, err }) => {
+                    std.sys.Stdio.eprintln("error: worker failed on seq $seq: ${bsqlite.error_text(err)}")
+                    (false, .Some(seq))
+                }
+            }
+            (ok_s && ok_w, failed)
+        }
+        if failed_seq is .Some(_) || ch.len() > 0 {
+            let db_drain: bsqlite.Database = open_writer_db(args.db_path) catch {
+                err => {
+                    std.sys.Stdio.eprintln("error: ${bsqlite.error_text(err)}")
+                    return 1
+                }
+            }
+            defer bsqlite.Database.close(move db_drain)
+            let _ = recover_jobs(failed_seq, ch, mut db_drain) catch {
+                err => {
+                    std.sys.Stdio.eprintln("error: ${bsqlite.error_text(err)}")
+                    return 1
+                }
+            }
+        }
+        if serve_ok { 0 } else { 1 }
+    }
+}

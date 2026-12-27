@@ -1,0 +1,789 @@
+/// Byte-span indexing, last-good document snapshots, and pure LSP 3.17 payload builders.
+///
+/// Kept strictly on `std` and `blood.lsp` types so `compiler/lsp/` stays decoupled from `drive`,
+/// `query`, and V1 store modules. `compiler/drive/lsp/` maps K2 `K2Def`/`ExprSpan` rows
+/// into `IndexedDef` and `SymbolDraft` and converts answers with these builders.
+namespace blood.lsp;
+
+const LSP_BACKTICK: u8 = 96u8
+const MAX_SYMBOL_DEPTH: u64 = 64u64
+
+/// Maximum number of `SymbolInformation` entries returned by one `workspace/symbol` query.
+pub const WORKSPACE_SYMBOL_CAP: u64 = 200u64
+
+fn idx_sat_add(a: u64, b: u64) -> u64 {
+    let cap: u64 = std.u64.MAX
+    if b > cap - a { cap } else { a + b }
+}
+
+fn idx_cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b {
+        Ordering.Less
+    } else if a > b {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+fn idx_cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b {
+        Ordering.Less
+    } else if a > b {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+fn idx_cmp_opt_u32(a: Option<u32>, b: Option<u32>) -> Ordering {
+    match a {
+        .None => match b {
+            .None => Ordering.Equal,
+            .Some(_) => Ordering.Greater,
+        },
+        .Some(av) => match b {
+            .None => Ordering.Less,
+            .Some(bv) => idx_cmp_u32(av, bv),
+        },
+    }
+}
+
+fn idx_cmp_opt_str(a: Option<str>, b: Option<str>) -> Ordering {
+    match a {
+        .None => match b {
+            .None => Ordering.Equal,
+            .Some(_) => Ordering.Less,
+        },
+        .Some(av) => match b {
+            .None => Ordering.Greater,
+            .Some(bv) => std.text.cmp(av, bv),
+        },
+    }
+}
+
+fn idx_cmp_span_asc(a: ByteSpan, b: ByteSpan) -> Ordering {
+    match idx_cmp_u64(a.lo, b.lo) {
+        Ordering.Equal => idx_cmp_u64(b.hi, a.hi),
+        ord => ord,
+    }
+}
+
+fn idx_better_span(cand: ByteSpan, cand_id: u64, best: ByteSpan, best_id: u64) -> bool {
+    let cl: u64 = cand.len()
+    let bl: u64 = best.len()
+    if cl != bl {
+        return cl < bl
+    }
+    if cand.lo != best.lo {
+        return cand.lo > best.lo
+    }
+    cand_id > best_id
+}
+
+/// Half-open UTF-8 byte interval `[lo, hi)` within one document.
+@derive(std.Eq, std.Show, Copy)
+pub struct ByteSpan {
+    lo: u64,
+    hi: u64,
+}
+
+/// Builds a normalized `ByteSpan`, collapsing `hi < lo` to an empty span at `lo`.
+pub fn ByteSpan.new(lo: u64, hi: u64) -> ByteSpan {
+    if hi < lo {
+        ByteSpan { lo, hi: lo }
+    } else {
+        ByteSpan { lo, hi }
+    }
+}
+
+/// Width of `s` in bytes.
+pub fn ByteSpan.len(s: ByteSpan) -> u64 {
+    if s.hi > s.lo { s.hi - s.lo } else { 0u64 }
+}
+
+/// Whether `s` covers zero bytes.
+pub fn ByteSpan.is_empty(s: ByteSpan) -> bool {
+    s.hi <= s.lo
+}
+
+/// Whether `offset` lies strictly inside the half-open interval `[s.lo, s.hi)`.
+pub fn ByteSpan.contains(s: ByteSpan, offset: u64) -> bool {
+    s.lo <= offset && offset < s.hi
+}
+
+/// Whether `offset` lies inside or on the closing boundary `[s.lo, s.hi]`.
+pub fn ByteSpan.touches(s: ByteSpan, offset: u64) -> bool {
+    s.lo <= offset && offset <= s.hi
+}
+
+/// Clamps `inner` so it lies completely within `outer`.
+pub fn ByteSpan.clamp_within(inner: ByteSpan, outer: ByteSpan) -> ByteSpan {
+    let out: ByteSpan = ByteSpan.new(outer.lo, outer.hi)
+    let inn: ByteSpan = ByteSpan.new(inner.lo, inner.hi)
+    let lo: u64 = if inn.lo < out.lo {
+        out.lo
+    } else if inn.lo > out.hi {
+        out.hi
+    } else {
+        inn.lo
+    }
+    let hi: u64 = if inn.hi < lo {
+        lo
+    } else if inn.hi > out.hi {
+        out.hi
+    } else {
+        inn.hi
+    }
+    ByteSpan { lo, hi }
+}
+
+/// Converts `s` to an LSP `Range` using `index`, `text`, and `enc`.
+pub fn ByteSpan.to_range(s: ByteSpan, index: LineIndex, text: str, enc: PositionEncoding) -> Range {
+    index.span_to_range(text, s.lo, s.hi, enc)
+}
+
+/// Converts a post-prefix item-relative UTF-8 byte span (`rel_lo`, `len`) into a file-relative
+/// `ByteSpan` anchored at `item_file_lo` (such as `ItemAnchor.file_byte_lo`, which starts at any
+/// leading `///` doc comments on the item).
+///
+/// Matches `SourceMap.expr_spans`, whose offsets are already relative to the item text after any
+/// synthetic `namespace ...;\n` prefix (`prefix_bytes`); callers working on raw stored item text
+/// must strip `prefix_bytes` first rather than subtracting it here.
+///
+/// Returns `None` for the unmapped `(0, 0)` sentinel written for expressions without a source span
+/// (matching `resolve_site_in_sourcemap`), while preserving non-zero zero-width spans and
+/// non-empty spans starting at byte `0`. Offsets saturate at `std.u64.MAX` so `lo <= hi` holds.
+pub fn ByteSpan.from_item_rel(item_file_lo: u64, rel_lo: u64, len: u64) -> Option<ByteSpan> {
+    if rel_lo == 0u64 && len == 0u64 {
+        return .None
+    }
+    let lo: u64 = idx_sat_add(item_file_lo, rel_lo)
+    let hi: u64 = idx_sat_add(lo, len)
+    Option.Some(ByteSpan { lo, hi })
+}
+
+/// Converts an LSP `Range` into a normalized UTF-8 `ByteSpan`.
+pub fn range_to_span(index: LineIndex, text: str, range: Range, enc: PositionEncoding) -> ByteSpan {
+    let lo: u64 = index.position_to_offset(text, range.start, enc)
+    let hi: u64 = index.position_to_offset(text, range.end, enc)
+    ByteSpan.new(lo, hi)
+}
+
+/// Compares two LSP `Position` values lexicographically by `(line, character)`.
+pub fn compare_positions(a: Position, b: Position) -> Ordering {
+    match idx_cmp_u32(a.line, b.line) {
+        Ordering.Equal => idx_cmp_u32(a.character, b.character),
+        ord => ord,
+    }
+}
+
+/// Compares two LSP `Range` values by `start`, then `end`.
+pub fn compare_ranges(a: Range, b: Range) -> Ordering {
+    match compare_positions(a.start, b.start) {
+        Ordering.Equal => compare_positions(a.end, b.end),
+        ord => ord,
+    }
+}
+
+/// One expression span recorded inside an `IndexedDef`.
+@derive(std.Eq, std.Show, Copy)
+pub struct IndexedExpr {
+    expr_id: u32,
+    span: ByteSpan,
+}
+
+/// One definition's spans and child expression spans inside a single file.
+@derive(std.Eq)
+pub struct IndexedDef {
+    def_index: u64,
+    span: ByteSpan,
+    selection_span: ByteSpan,
+    parent_def_index: Option<u64>,
+    exprs: Vec<IndexedExpr>,
+}
+
+/// Innermost definition (and optional expression) matched by `FileIndex.lookup`.
+@derive(std.Eq, std.Show, Copy)
+pub struct LookupHit {
+    def_index: u64,
+    expr_id: Option<u32>,
+    span: ByteSpan,
+}
+
+/// Augmented sorted-interval index for `(file, byte_offset)` lookup over definitions and expressions.
+pub struct FileIndex {
+    defs: Vec<IndexedDef>,
+    max_hi: Vec<u64>,
+    expr_max_hi: Vec<Vec<u64>>,
+}
+
+fn idx_cmp_expr(a: IndexedExpr, b: IndexedExpr) -> Ordering {
+    match idx_cmp_span_asc(a.span, b.span) {
+        Ordering.Equal => idx_cmp_u32(a.expr_id, b.expr_id),
+        ord => ord,
+    }
+}
+
+fn idx_cmp_def(a: IndexedDef, b: IndexedDef) -> Ordering {
+    match idx_cmp_span_asc(a.span, b.span) {
+        Ordering.Equal => idx_cmp_u64(a.def_index, b.def_index),
+        ord => ord,
+    }
+}
+
+fn idx_prepare_exprs(mut exprs: Vec<IndexedExpr>) -> Vec<u64> {
+    let i: u64 = 0u64
+    let n: u64 = exprs.len()
+    while i < n {
+        exprs[i].span = ByteSpan.new(exprs[i].span.lo, exprs[i].span.hi)
+        i += 1u64
+    }
+    if n > 1u64 {
+        exprs.sort_by(|a: IndexedExpr, b: IndexedExpr| -> Ordering { idx_cmp_expr(a, b) })
+    }
+    let max_hi: Vec<u64> = Vec.with_capacity<u64>(n)
+    let running: u64 = 0u64
+    let j: u64 = 0u64
+    while j < n {
+        let hi: u64 = exprs[j].span.hi
+        if j == 0u64 || hi > running {
+            running = hi
+        }
+        max_hi.push(running)
+        j += 1u64
+    }
+    max_hi
+}
+
+/// Builds a `FileIndex` from unsorted definitions, normalizing spans and clamping each
+/// `selection_span` inside its enclosing definition `span`.
+pub fn FileIndex.build(move defs: Vec<IndexedDef>) -> FileIndex {
+    let cur_defs: Vec<IndexedDef> = defs
+    let n: u64 = cur_defs.len()
+    let i: u64 = 0u64
+    while i < n {
+        cur_defs[i].span = ByteSpan.new(cur_defs[i].span.lo, cur_defs[i].span.hi)
+        cur_defs[i].selection_span = ByteSpan.clamp_within(cur_defs[i].selection_span, cur_defs[i].span)
+        i += 1u64
+    }
+    if n > 1u64 {
+        cur_defs.sort_by(|a: IndexedDef, b: IndexedDef| -> Ordering { idx_cmp_def(a, b) })
+    }
+    let max_hi: Vec<u64> = Vec.with_capacity<u64>(n)
+    let expr_max_hi: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+    let running: u64 = 0u64
+    let j: u64 = 0u64
+    while j < n {
+        let hi: u64 = cur_defs[j].span.hi
+        if j == 0u64 || hi > running {
+            running = hi
+        }
+        max_hi.push(running)
+        expr_max_hi.push(idx_prepare_exprs(mut cur_defs[j].exprs))
+        j += 1u64
+    }
+    FileIndex { defs: cur_defs, max_hi, expr_max_hi }
+}
+
+priv fn idx_pick_pos(n: u64, max_hi: Vec<u64>, offset: u64, span_at: |u64| -> ByteSpan, id_at: |u64| -> u64) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if span_at(mid).lo <= offset {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let i: u64 = lo
+    let best_strict: Option<u64> = .None
+    let best_touch: Option<u64> = .None
+    while i > 0u64 {
+        let pos: u64 = i - 1u64
+        if max_hi[pos] < offset {
+            break
+        }
+        let sp: ByteSpan = span_at(pos)
+        let id: u64 = id_at(pos)
+        if sp.contains(offset) {
+            best_strict = match best_strict {
+                .None => Option.Some(pos),
+                .Some(cur) => if idx_better_span(sp, id, span_at(cur), id_at(cur)) {
+                    Option.Some(pos)
+                } else {
+                    Option.Some(cur)
+                },
+            }
+        } else if best_strict is .None && sp.touches(offset) {
+            best_touch = match best_touch {
+                .None => Option.Some(pos),
+                .Some(cur) => if idx_better_span(sp, id, span_at(cur), id_at(cur)) {
+                    Option.Some(pos)
+                } else {
+                    Option.Some(cur)
+                },
+            }
+        }
+        i = pos
+    }
+    match best_strict {
+        .Some(value) => .Some(value),
+        .None => best_touch,
+    }
+}
+
+fn idx_pick_def(defs: Vec<IndexedDef>, max_hi: Vec<u64>, offset: u64) -> Option<u64> {
+    idx_pick_pos(defs.len(), max_hi, offset, |i| defs[i].span, |i| defs[i].def_index)
+}
+
+fn idx_pick_expr(exprs: Vec<IndexedExpr>, max_hi: Vec<u64>, offset: u64) -> Option<IndexedExpr> {
+    match idx_pick_pos(exprs.len(), max_hi, offset, |i| exprs[i].span, |i| exprs[i].expr_id.to_u64()) {
+        .Some(pos) => .Some(exprs[pos]),
+        .None => .None,
+    }
+}
+
+/// Finds the innermost definition (and innermost expression within it) at `byte_offset`.
+///
+/// Strict half-open matches `[lo, hi)` take precedence over boundary touches `[lo, hi]`.
+/// Nested ties prefer the shortest span, then later start offset, then higher id.
+pub fn FileIndex.lookup(idx: FileIndex, byte_offset: u64) -> Option<LookupHit> {
+    let def_pos: u64 = match idx_pick_def(idx.defs, idx.max_hi, byte_offset) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let def_index: u64 = idx.defs[def_pos].def_index
+    let def_span: ByteSpan = idx.defs[def_pos].span
+    match idx_pick_expr(idx.defs[def_pos].exprs, idx.expr_max_hi[def_pos], byte_offset) {
+        .Some(e) => Option.Some {
+            value: LookupHit {
+                def_index,
+                expr_id: Option.Some { value: e.expr_id },
+                span: e.span,
+            },
+        },
+        .None => Option.Some {
+            value: LookupHit {
+                def_index,
+                expr_id: Option.None,
+                span: def_span,
+            },
+        },
+    }
+}
+
+/// Last cleanly parsed snapshot for one document URI (used as fallback during mid-edit parse errors).
+pub struct DocSnapshot {
+    uri: str,
+    version: i64,
+    text: str,
+    line_index: LineIndex,
+    index: FileIndex,
+}
+
+/// Map from document URI to its last-good `DocSnapshot`.
+pub struct SnapshotStore {
+    entries: Map<str, DocSnapshot>,
+}
+
+/// Creates an empty `SnapshotStore`.
+pub fn SnapshotStore.new() -> SnapshotStore {
+    SnapshotStore { entries: Map.new<str, DocSnapshot>() }
+}
+
+/// Stores or replaces the last-good snapshot for `doc`.
+pub fn SnapshotStore.record_doc(mut store: SnapshotStore, move doc: OpenDoc, move index: FileIndex) {
+    let OpenDoc { uri, version, text, index: line_index, .. } = move doc
+    let key: str = uri.clone()
+    store.entries.insert(key, DocSnapshot { uri, version, text, line_index, index })
+}
+
+/// Returns a cloned snapshot for `uri`, if cached.
+pub fn SnapshotStore.get_cloned(store: SnapshotStore, uri: str) -> Option<DocSnapshot> {
+    store.entries.get_cloned_str(uri)
+}
+
+/// Removes `uri`'s cached snapshot. Returns `true` if one was present.
+pub fn SnapshotStore.remove(mut store: SnapshotStore, uri: str) -> bool {
+    store.entries.remove(uri) is .Some(_)
+}
+
+/// Maps a Blood definition or member tag (`"fn"`, `"struct"`, `"enum"`, `"refined"`, `"trait"`,
+/// `"service"`, `"impl"`, `"layer"`, `"bundle"`, `"const"`, `"test"`, `"field"`, `"variant"`,
+/// `"method"`, `"op"`, `"namespace"`, `"mod"`) to an LSP `SymbolKind`.
+pub fn def_tag_to_symbol_kind(tag: str) -> u32 {
+    if tag == "fn" || tag == "test" {
+        return SYMBOL_FUNCTION
+    }
+    if tag == "method" || tag == "op" {
+        return SYMBOL_METHOD
+    }
+    if tag == "struct" {
+        return SYMBOL_STRUCT
+    }
+    if tag == "enum" {
+        return SYMBOL_ENUM
+    }
+    if tag == "refined" || tag == "type" {
+        return SYMBOL_TYPE_PARAMETER
+    }
+    if tag == "trait" || tag == "service" {
+        return SYMBOL_INTERFACE
+    }
+    if tag == "const" {
+        return SYMBOL_CONSTANT
+    }
+    if tag == "field" {
+        return SYMBOL_FIELD
+    }
+    if tag == "variant" {
+        return SYMBOL_ENUM_MEMBER
+    }
+    if tag == "namespace" || tag == "bundle" {
+        return SYMBOL_NAMESPACE
+    }
+    if tag == "property" {
+        return SYMBOL_PROPERTY
+    }
+    SYMBOL_MODULE
+}
+
+/// Flat symbol input converted into a hierarchical `DocumentSymbol` tree by `build_document_symbols`.
+@derive(std.Eq)
+pub struct SymbolDraft {
+    id: u64,
+    parent_id: Option<u64>,
+    name: str,
+    detail: Option<str>,
+    kind: u32,
+    span: ByteSpan,
+    selection_span: ByteSpan,
+}
+
+fn idx_cmp_symbol_draft(a: SymbolDraft, b: SymbolDraft) -> Ordering {
+    match idx_cmp_span_asc(ByteSpan.new(a.span.lo, a.span.hi), ByteSpan.new(b.span.lo, b.span.hi)) {
+        Ordering.Equal => idx_cmp_u64(a.id, b.id),
+        ord => ord,
+    }
+}
+
+fn idx_make_symbol_node(
+    rows: Vec<SymbolDraft>,
+    row_idx: u64,
+    index: LineIndex,
+    text: str,
+    enc: PositionEncoding,
+    move children: Vec<DocumentSymbol>,
+) -> DocumentSymbol {
+    let full_span: ByteSpan = ByteSpan.new(rows[row_idx].span.lo, rows[row_idx].span.hi)
+    let sel_span: ByteSpan = ByteSpan.clamp_within(rows[row_idx].selection_span, full_span)
+    let name: str = if rows[row_idx].name.trim() == "" {
+        "<anonymous>"
+    } else {
+        rows[row_idx].name.clone()
+    }
+    let detail: Option<str> = rows[row_idx].detail.clone()
+    let kind: u32 = rows[row_idx].kind
+    DocumentSymbol {
+        name,
+        detail,
+        kind,
+        range: index.span_to_range(text, full_span.lo, full_span.hi, enc),
+        selection_range: index.span_to_range(text, sel_span.lo, sel_span.hi, enc),
+        children,
+    }
+}
+
+fn idx_push_reversed(mut stack: Vec<u64>, items: Vec<u64>) {
+    let i: u64 = items.len()
+    while i > 0u64 {
+        i -= 1u64
+        stack.push(items[i])
+    }
+}
+
+fn idx_build_symbol_node(
+    rows: Vec<SymbolDraft>,
+    children_of: Vec<Vec<u64>>,
+    row_idx: u64,
+    index: LineIndex,
+    text: str,
+    enc: PositionEncoding,
+    depth: u64,
+) -> DocumentSymbol {
+    let kids: Vec<DocumentSymbol> = []
+    if depth < MAX_SYMBOL_DEPTH {
+        for kid in children_of[row_idx] {
+            kids.push(idx_build_symbol_node(rows, children_of, kid, index, text, enc, depth + 1u64))
+        }
+    } else {
+        // Flatten overflow descendants in pre-order as direct leaf children of the depth-64 node
+        // so the forest stays strictly lossless without unbounded recursion on build, drop, or JSON emit.
+        let stack: Vec<u64> = []
+        idx_push_reversed(mut stack, children_of[row_idx])
+        while stack.len() > 0u64 {
+            let cur: u64 = stack.pop() ?? break
+            let empty_kids: Vec<DocumentSymbol> = []
+            kids.push(idx_make_symbol_node(rows, cur, index, text, enc, empty_kids))
+            idx_push_reversed(mut stack, children_of[cur])
+        }
+    }
+    idx_make_symbol_node(rows, row_idx, index, text, enc, kids)
+}
+
+/// Converts flat `SymbolDraft` rows into a sorted, cycle-safe LSP `DocumentSymbol` forest.
+///
+/// Enforces LSP 3.17's client invariants: every `selectionRange` is clamped inside `range`,
+/// empty/whitespace-only names become `"<anonymous>"`, missing, self-referential, or cyclic
+/// parents are promoted cleanly without dropping symbols, and descendants deeper than
+/// `MAX_SYMBOL_DEPTH` (64) are flattened iteratively in pre-order as direct leaf children of
+/// their depth-64 ancestor so no symbol is lost and nesting stays bounded.
+pub fn build_document_symbols(
+    move drafts: Vec<SymbolDraft>,
+    index: LineIndex,
+    text: str,
+    enc: PositionEncoding,
+) -> Vec<DocumentSymbol> {
+    let rows: Vec<SymbolDraft> = drafts
+    let n: u64 = rows.len()
+    if n == 0u64 {
+        return []
+    }
+    if n > 1u64 {
+        rows.sort_by(|a: SymbolDraft, b: SymbolDraft| -> Ordering { idx_cmp_symbol_draft(a, b) })
+    }
+    let id_to_row: Map<u64, u64> = Map.with_capacity<u64, u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let rid: u64 = rows[i].id
+        let _ = id_to_row.ensure(rid, i)
+        i += 1u64
+    }
+    let parents: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let j: u64 = 0u64
+    while j < n {
+        let resolved: Option<u64> = match rows[j].parent_id {
+            .None => .None,
+            .Some(pid) => match id_to_row.get_cloned(pid) {
+                .Some(prow) => if prow == j { .None } else { .Some(prow) },
+                .None => .None,
+            },
+        }
+        parents.push(resolved)
+        j += 1u64
+    }
+    // Break any parent cycles with an iterative 3-state walk (0 = unvisited, 1 = visiting,
+    // 2 = done) so every draft lands in a finite tree without severing non-cycle tail nodes.
+    let state: Vec<u8> = Vec.with_capacity<u8>(n)
+    let s: u64 = 0u64
+    while s < n {
+        state.push(0u8)
+        s += 1u64
+    }
+    let k: u64 = 0u64
+    while k < n {
+        if state[k] == 0u8 {
+            let cur: u64 = k
+            let entry: Option<u64> = .None
+            while cur < n && state[cur] == 0u8 {
+                state[cur] = 1u8
+                match parents[cur] {
+                    .Some(p) => {
+                        if p >= n {
+                            break
+                        }
+                        if state[p] == 1u8 {
+                            entry = .Some(p)
+                            break
+                        }
+                        cur = p
+                    },
+                    .None => break,
+                }
+            }
+            let mark: u64 = k
+            while mark < n && state[mark] == 1u8 {
+                state[mark] = 2u8
+                match parents[mark] {
+                    .Some(p) => {
+                        mark = p
+                    },
+                    .None => break,
+                }
+            }
+            // Clear the cycle entry's parent only after marking every visiting node done.
+            match entry {
+                .Some(e) => {
+                    parents[e] = .None
+                },
+                .None => (),
+            }
+        }
+        k += 1u64
+    }
+    let children_of: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+    let c: u64 = 0u64
+    while c < n {
+        let empty_kids: Vec<u64> = []
+        children_of.push(empty_kids)
+        c += 1u64
+    }
+    let roots: Vec<u64> = []
+    let r: u64 = 0u64
+    while r < n {
+        match parents[r] {
+            .Some(p) => children_of[p].push(r),
+            .None => roots.push(r),
+        }
+        r += 1u64
+    }
+    let out: Vec<DocumentSymbol> = Vec.with_capacity<DocumentSymbol>(roots.len())
+    for root in roots {
+        out.push(idx_build_symbol_node(rows, children_of, root, index, text, enc, 0u64))
+    }
+    out
+}
+
+fn idx_cmp_workspace_symbol(a: SymbolInformation, b: SymbolInformation) -> Ordering {
+    match std.text.cmp(a.name, b.name) {
+        Ordering.Equal => match std.text.cmp(a.location.uri, b.location.uri) {
+            Ordering.Equal => match compare_ranges(a.location.range, b.location.range) {
+                Ordering.Equal => match idx_cmp_u32(a.kind, b.kind) {
+                    Ordering.Equal => idx_cmp_opt_str(a.container_name, b.container_name),
+                    ord => ord,
+                },
+                ord => ord,
+            },
+            ord => ord,
+        },
+        ord => ord,
+    }
+}
+
+/// Sorts workspace symbols deterministically by `(name, uri, range, kind, container_name)` and
+/// truncates `syms` to at most `limit` entries.
+pub fn sort_and_cap_workspace_symbols(mut syms: Vec<SymbolInformation>, limit: u64) {
+    if limit == 0u64 {
+        syms.truncate(0u64)
+        return
+    }
+    if syms.len() > 1u64 {
+        syms.sort_by(|a: SymbolInformation, b: SymbolInformation| -> Ordering { idx_cmp_workspace_symbol(a, b) })
+    }
+    if syms.len() > limit {
+        syms.truncate(limit)
+    }
+}
+
+/// Builds a `PublishDiagnosticsParams` payload for `uri`.
+pub fn build_publish_diagnostics(
+    uri: str,
+    version: Option<i64>,
+    move diagnostics: Vec<Diagnostic>,
+) -> PublishDiagnosticsParams {
+    PublishDiagnosticsParams {
+        uri: uri.clone(),
+        version,
+        diagnostics,
+    }
+}
+
+fn idx_cmp_diagnostic(a: Diagnostic, b: Diagnostic) -> Ordering {
+    match compare_ranges(a.range, b.range) {
+        Ordering.Equal => match idx_cmp_opt_u32(a.severity, b.severity) {
+            Ordering.Equal => match idx_cmp_opt_str(a.code, b.code) {
+                Ordering.Equal => std.text.cmp(a.message, b.message),
+                ord => ord,
+            },
+            ord => ord,
+        },
+        ord => ord,
+    }
+}
+
+/// Sorts diagnostics deterministically by range, severity, code, and message.
+pub fn sort_diagnostics(mut diags: Vec<Diagnostic>) {
+    if diags.len() > 1u64 {
+        diags.sort_by(|a: Diagnostic, b: Diagnostic| -> Ordering { idx_cmp_diagnostic(a, b) })
+    }
+}
+
+fn idx_markdown_fence(content: str) -> str {
+    let n: u64 = content.len()
+    let max_run: u64 = 0u64
+    let run: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if content.byte(i) == LSP_BACKTICK {
+            run += 1u64
+            if run > max_run {
+                max_run = run
+            }
+        } else {
+            run = 0u64
+        }
+        i += 1u64
+    }
+    let fence_len: u64 = if max_run >= 3u64 { max_run + 1u64 } else { 3u64 }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(fence_len)
+    let j: u64 = 0u64
+    while j < fence_len {
+        buf.push_byte(LSP_BACKTICK)
+        j += 1u64
+    }
+    buf.to_str() ?? "```"
+}
+
+/// Formats a Markdown `Hover` from optional signature, documentation, and trailing note text.
+///
+/// Returns `None` when all three text inputs are empty or whitespace-only.
+pub fn build_hover(
+    signature: str,
+    docs: str,
+    note: str,
+    span: Option<ByteSpan>,
+    index: LineIndex,
+    text: str,
+    enc: PositionEncoding,
+) -> Option<Hover> {
+    let sig: str = signature.trim()
+    let doc: str = docs.trim()
+    let extra: str = note.trim()
+    if sig == "" && doc == "" && extra == "" {
+        return .None
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    if sig != "" {
+        let fence: str = idx_markdown_fence(sig)
+        buf.push_str(fence)
+        buf.push_str("blood\n")
+        buf.push_str(sig)
+        buf.push_str("\n")
+        buf.push_str(fence)
+    }
+    if doc != "" {
+        if buf.len() > 0u64 {
+            buf.push_str("\n\n---\n\n")
+        }
+        buf.push_str(doc)
+    }
+    if extra != "" {
+        if buf.len() > 0u64 {
+            buf.push_str("\n\n")
+        }
+        buf.push_str(extra)
+    }
+    let value: str = buf.to_str() ?? ""
+    let range: Option<Range> = match span {
+        .Some(sp) => .Some(index.span_to_range(text, sp.lo, sp.hi, enc)),
+        .None => .None,
+    }
+    Option.Some {
+        value: Hover {
+            contents: MarkupContent { kind: MARKUP_MARKDOWN, value },
+            range,
+        },
+    }
+}

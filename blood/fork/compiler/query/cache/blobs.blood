@@ -1,0 +1,614 @@
+namespace blood.query
+
+/// Default combined resident budget for `cache.blocks` and `cache.objects` (256 MiB).
+/// Configured via `BLOOD_QUERY_CACHE_MB` (`0`, `off`, or `none` disables resident retention).
+pub const DEFAULT_QUERY_CACHE_BYTES: u64 = 268_435_456
+
+priv const QUERY_CACHE_MIB: u64 = 1_048_576
+priv const LRU_NONE: u64 = 18446744073709551615u64
+
+/// Parses `BLOOD_QUERY_CACHE_MB` into a byte cap (`0` disables resident retention).
+/// Trims surrounding whitespace and maps exact lowercase [[blood.drive_core.env_value_disabled]]
+/// spellings (`"0"`, `"off"`, `"none"`) and zero integers (such as `"00"`) to `0`.
+/// Unset, empty, malformed, or overflowing values fall back to `DEFAULT_QUERY_CACHE_BYTES`.
+pub fn parse_query_cache_cap_mb(raw: str) -> u64 {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0 { return DEFAULT_QUERY_CACHE_BYTES }
+    if blood.drive_core.env_value_disabled(trimmed) { return 0u64 }
+    let parsed: Option<u64> = try std.num.parse_u64(trimmed)
+    let .Some(mb) = parsed else { return DEFAULT_QUERY_CACHE_BYTES }
+    if mb == 0 { return 0u64 }
+    if mb > std.u64.MAX / QUERY_CACHE_MIB { return DEFAULT_QUERY_CACHE_BYTES }
+    mb * QUERY_CACHE_MIB
+}
+
+priv fn query_cache_cap_from_env() -> u64 {
+    let raw: str = provide { std.sys.SystemEnv } { std.sys.env_knob("QUERY_CACHE_MB") } ?? ""
+    parse_query_cache_cap_mb(raw)
+}
+
+/// Deterministic O(1) index-based doubly-linked LRU (`head` = MRU, `tail` = LRU).
+priv struct LruNode<K> {
+    priv key: Option<K>
+    priv prev: u64
+    priv next: u64
+    priv bytes: u64
+    priv tick: u64
+}
+
+priv struct Lru<K> {
+    priv nodes: Vec<LruNode<K>>
+    priv free: Vec<u64>
+    priv index: Map<K, u64>
+    priv head: u64
+    priv tail: u64
+    priv bytes: u64
+}
+
+priv fn lru_new<K: std.Eq + std.Hash>() -> Lru<K> {
+    Lru<K> { nodes: [], free: [], index: Map.new(), head: LRU_NONE, tail: LRU_NONE, bytes: 0 }
+}
+
+priv fn Lru.unlink<K>(mut lru: Lru<K>, slot: u64) {
+    let prev = lru.nodes[slot].prev
+    let next = lru.nodes[slot].next
+    if prev == LRU_NONE { lru.head = next } else { lru.nodes[prev].next = next }
+    if next == LRU_NONE { lru.tail = prev } else { lru.nodes[next].prev = prev }
+    lru.nodes[slot].prev = LRU_NONE
+    lru.nodes[slot].next = LRU_NONE
+}
+
+priv fn Lru.link_head<K>(mut lru: Lru<K>, slot: u64) {
+    let old_head = lru.head
+    lru.nodes[slot].prev = LRU_NONE
+    lru.nodes[slot].next = old_head
+    if old_head == LRU_NONE { lru.tail = slot } else { lru.nodes[old_head].prev = slot }
+    lru.head = slot
+}
+
+/// Stamps `slot` (already looked up in `lru.index`) with `tick` and moves it to the head.
+priv fn Lru.touch_slot<K>(mut lru: Lru<K>, slot: u64, tick: u64) {
+    lru.nodes[slot].tick = tick
+    if lru.head == slot { return }
+    lru.unlink(slot)
+    lru.link_head(slot)
+}
+
+priv fn Lru.put<K: std.Eq + std.Hash + std.Copy>(mut lru: Lru<K>, move key: K, bytes: u64, tick: u64) {
+    // One probe finds a resident key or places a new one; a new entry's slot is set below.
+    let node_key = key
+    let prev_len = lru.index.len()
+    let at = lru.index.ensure(move key, LRU_NONE)
+    if at < prev_len {
+        let slot = lru.index.values_view()[at]
+        lru.bytes = std.u64.saturating_sub(lru.bytes, lru.nodes[slot].bytes) + bytes
+        lru.nodes[slot].bytes = bytes
+        lru.nodes[slot].tick = tick
+        if lru.head != slot {
+            lru.unlink(slot)
+            lru.link_head(slot)
+        }
+        return
+    }
+    let slot = if lru.free.len() != 0 {
+        let idx = (try lru.free.pop()).ok() ?? lru.nodes.len()
+        if idx < lru.nodes.len() {
+            lru.nodes[idx] = LruNode<K> { key: .Some(node_key), prev: LRU_NONE, next: LRU_NONE, bytes, tick }
+            idx
+        } else {
+            let fresh = lru.nodes.len()
+            lru.nodes.push(LruNode<K> { key: .Some(node_key), prev: LRU_NONE, next: LRU_NONE, bytes, tick })
+            fresh
+        }
+    } else {
+        let fresh = lru.nodes.len()
+        lru.nodes.push(LruNode<K> { key: .Some(node_key), prev: LRU_NONE, next: LRU_NONE, bytes, tick })
+        fresh
+    }
+    let slots = lru.index.values_view_mut()
+    slots[at] = slot
+    lru.link_head(slot)
+    lru.bytes += bytes
+}
+
+priv fn Lru.evict_slot<K>(mut lru: Lru<K>, slot: u64) {
+    lru.unlink(slot)
+    lru.bytes = std.u64.saturating_sub(lru.bytes, lru.nodes[slot].bytes)
+    lru.nodes[slot].key = .None
+    lru.nodes[slot].bytes = 0
+    lru.nodes[slot].tick = 0
+    lru.free.push(slot)
+}
+
+priv fn Lru.remove<K: std.Eq + std.Hash + std.Copy>(mut lru: Lru<K>, key: K) {
+    let .Some(slot) = lru.index.remove(key) else { return }
+    lru.evict_slot(slot)
+}
+
+priv fn Lru.tail_tick<K>(lru: Lru<K>) -> Option<u64> {
+    if lru.tail == LRU_NONE { return .None }
+    .Some(lru.nodes[lru.tail].tick)
+}
+
+priv fn Lru.pop_tail<K: std.Eq + std.Hash + std.Copy>(mut lru: Lru<K>) -> Option<K> {
+    let slot = lru.tail
+    if slot == LRU_NONE { return .None }
+    let key = lru.nodes[slot].key
+    lru.evict_slot(slot)
+    if key is .Some(k) { let _ = lru.index.remove(k) }
+    key
+}
+
+priv fn lru_clear<K: std.Eq + std.Hash + std.Copy>(mut lru: Lru<K>) {
+    lru.nodes.clear()
+    lru.free.clear()
+    lru.index.clear()
+    lru.head = LRU_NONE
+    lru.tail = LRU_NONE
+    lru.bytes = 0
+}
+
+priv fn cache_next_tick(mut cache: Cache) -> u64 {
+    cache.lru_tick += 1
+    cache.lru_tick
+}
+
+priv fn cache_over_cap(cap: u64, blocks: u64, objects: u64) -> bool {
+    blocks > cap || objects > cap - blocks
+}
+
+/// When `cache_cap_bytes == 0`, clears both `cache.blocks` and `cache.objects`. Otherwise evicts
+/// the globally oldest entry across both until `blocks_bytes + objects_bytes <= cache_cap_bytes`
+/// or at most one entry remains (so a single entry larger than a non-zero `cap` stays usable
+/// without looping). Never evicts `cache.rows`.
+priv fn cache_evict(mut cache: Cache) {
+    if cache.cache_cap_bytes == 0 {
+        cache_blocks_clear(mut cache)
+        cache_objects_clear(mut cache)
+        return
+    }
+    while cache_over_cap(cache.cache_cap_bytes, cache.blocks_bytes, cache.objects_bytes) &&
+        cache.blocks_lru.index.len() + cache.objects_lru.index.len() > 1 {
+        let bt = cache.blocks_lru.tail_tick()
+        let ot = cache.objects_lru.tail_tick()
+        let pick_block = match (bt, ot) {
+            (.Some(a), .Some(b)) => a <= b
+            (.Some(_), .None) => true
+            (.None, .Some(_)) => false
+            (.None, .None) => break
+        }
+        if pick_block {
+            let .Some(id) = cache.blocks_lru.pop_tail() else { break }
+            let _ = cache.blocks.remove(id)
+            let _ = cache.verified_blocks.remove(id)
+            cache.blocks_bytes = cache.blocks_lru.bytes
+        } else {
+            let .Some(key) = cache.objects_lru.pop_tail() else { break }
+            let _ = cache.objects.remove(key)
+            cache.objects_bytes = cache.objects_lru.bytes
+        }
+    }
+}
+
+/// Sets the combined byte cap for `cache.blocks` and `cache.objects` (`0` disables resident
+/// retention and clears both caches) and immediately trims any excess entries in LRU order.
+pub fn Cache.set_cache_cap_bytes(mut cache: Cache, cap_bytes: u64) {
+    cache.cache_cap_bytes = cap_bytes
+    cache_evict(mut cache)
+}
+
+priv fn cache_block_size(bytes: [u8]) -> u64 {
+    if bytes.len == 0 { 1u64 } else { bytes.len }
+}
+
+priv fn cache_block_insert(mut cache: Cache, id: u32, move bytes: Vec<u8>, verified: bool) {
+    if cache.cache_cap_bytes == 0 { return }
+    let size = cache_block_size(bytes.view_of())
+    cache.blocks.insert(id, move bytes)
+    if verified { let _ = cache.verified_blocks.insert(id) } else { let _ = cache.verified_blocks.remove(id) }
+    let tick = cache_next_tick(mut cache)
+    cache.blocks_lru.put(id, size, tick)
+    cache.blocks_bytes = cache.blocks_lru.bytes
+    cache_evict(mut cache)
+}
+
+priv fn cache_block_touch(mut cache: Cache, id: u32) {
+    let .Some(slot) = cache.blocks_lru.index.get_cloned(id) else { return }
+    let tick = cache_next_tick(mut cache)
+    cache.blocks_lru.touch_slot(slot, tick)
+}
+
+priv fn cache_blocks_clear(mut cache: Cache) {
+    cache.blocks.clear()
+    cache.verified_blocks.clear()
+    lru_clear(mut cache.blocks_lru)
+    cache.blocks_bytes = 0
+}
+
+priv fn cache_blocks_retain_le(mut cache: Cache, keep: u64) {
+    let drop: Vec<u32> = []
+    let cur = cache.blocks_lru.head
+    while cur != LRU_NONE {
+        let next = cache.blocks_lru.nodes[cur].next
+        if cache.blocks_lru.nodes[cur].key is .Some(id) && id.to_u64() > keep {
+            drop.push(id)
+        }
+        cur = next
+    }
+    for id in drop {
+        cache.blocks_lru.remove(id)
+        let _ = cache.blocks.remove(id)
+        let _ = cache.verified_blocks.remove(id)
+    }
+    if cache.blocks.len() != cache.blocks_lru.index.len() {
+        cache.blocks.retain(|id: u32, _bytes: Vec<u8>| -> bool { id.to_u64() <= keep })
+        cache.verified_blocks.retain(|id: u32| -> bool { id.to_u64() <= keep })
+    }
+    cache.blocks_bytes = cache.blocks_lru.bytes
+}
+
+priv fn cache_object_size(out: blood_core.Output) -> u64 {
+    let n = answer_len(out.answer)
+    if n == 0 { 1u64 } else { n }
+}
+
+priv fn cache_object_get(mut cache: Cache, key: blood_core.OutputKey) -> Option<blood_core.Output> {
+    if cache.objects.get_cloned(key) is .Some(out) {
+        if cache.objects_lru.index.get_cloned(key) is .Some(slot) {
+            let tick = cache_next_tick(mut cache)
+            cache.objects_lru.touch_slot(slot, tick)
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn cache_object_insert(mut cache: Cache, key: blood_core.OutputKey, move out: blood_core.Output) {
+    if cache.cache_cap_bytes == 0 {
+        cache_object_remove(mut cache, key)
+        return
+    }
+    let size = cache_object_size(out)
+    cache.objects.insert(key, move out)
+    let tick = cache_next_tick(mut cache)
+    cache.objects_lru.put(key, size, tick)
+    cache.objects_bytes = cache.objects_lru.bytes
+    cache_evict(mut cache)
+}
+
+priv fn cache_object_remove(mut cache: Cache, key: blood_core.OutputKey) {
+    let _ = cache.objects.remove(key)
+    cache.objects_lru.remove(key)
+    cache.objects_bytes = cache.objects_lru.bytes
+}
+
+priv fn cache_objects_clear(mut cache: Cache) {
+    cache.objects.clear()
+    lru_clear(mut cache.objects_lru)
+    cache.objects_bytes = 0
+}
+
+/// One compressed block contains many facets. Block zero names the wave's
+/// materialized output and is never legal on disk. Projection identity does
+/// not depend on a block number, compression settings or the writing pin.
+@derive(Eq, bind.Pack, Copy)
+pub struct BlobRef {
+    block: u32 = 0
+    start: u32 = 0
+    len: u32 = 0
+    digest: blood_core.ContentDigest
+}
+
+priv fn answer_len(answer: blood_core.Answer) -> u64 {
+    match answer {
+        .Ready(bytes) | .Passed(bytes) | .Failed(bytes) | .Rejected(bytes) | .Blocked(bytes) => bytes.len()
+    }
+}
+
+/// Reads and authenticates `addr.block` from disk via `cache_read_block` (Run-root `block_digest`
+/// chain, plus `changes.digest` for splices) and checks `addr`'s byte span without inserting into
+/// `cache.blocks`.
+priv fn blob_load_verified(mut cache: Cache, addr: BlobRef) -> Vec<u8> needs { std.sys.Fs } fails { CacheFault } {
+    if addr.block == 0 || addr.len == 0 { fail CacheFault.Damaged }
+    load_directory(mut cache)?
+    let block = cache.graph.blocks.get_cloned(addr.block.to_u64() - 1) ?? fail CacheFault.Damaged
+    let image = cache.image ?? fail CacheFault.Invariant
+    let data = cache_read_block(mut cache, image, block)?
+    cache.stats.work.answer_blocks += 1
+    let start = addr.start.to_u64()
+    let len = addr.len.to_u64()
+    if start > data.len() || len > data.len() - start { fail CacheFault.Damaged }
+    data
+}
+
+/// Loads or touches `addr.block` and checks `addr`'s slice. Returns the block's entry index in
+/// `cache.blocks`, valid until the next write to `cache.blocks`. Callers must handle non-resident
+/// reads under `cache_cap_bytes == 0` via [[blob_load_verified]] directly.
+priv fn blob_ensure_verified(mut cache: Cache, addr: BlobRef) -> u64 needs { std.sys.Fs } fails { CacheFault } {
+    if addr.block == 0 || addr.len == 0 { fail CacheFault.Damaged }
+    let resident = cache.blocks.index_of_opt(addr.block)
+    let at = if resident is .Some(i) {
+        cache_block_touch(mut cache, addr.block)
+        i
+    } else {
+        let data = blob_load_verified(mut cache, addr)?
+        cache_block_insert(mut cache, addr.block, move data, true)
+        // Insertion can evict, which may move entries, so look the block up again.
+        cache.blocks.index_of_opt(addr.block) ?? fail CacheFault.Invariant
+    }
+    let block = cache.blocks.values_view()[at].view_of()
+    let start = addr.start.to_u64()
+    let len = addr.len.to_u64()
+    if start > block.len() || len > block.len() - start { fail CacheFault.Damaged }
+    // Blocks loaded via `cache_read_block` are already authenticated by the Run-root
+    // `block_digest` chain (plus `changes.digest` for splices), and every `BlobRef` from
+    // disk lives in an authenticated leaf page. Keep the per-slice check only when a block
+    // was placed in `cache.blocks` without passing through verified block loading.
+    if !cache.verified_blocks.contains(addr.block) &&
+        blood_core.facet_digest(block[start..start + len]) != addr.digest {
+        fail CacheFault.Damaged
+    }
+    at
+}
+
+priv fn blob_bytes(mut cache: Cache, addr: BlobRef, mut out: Vec<u8>) needs { std.sys.Fs } fails { CacheFault } {
+    let start = addr.start.to_u64()
+    let len = addr.len.to_u64()
+    if cache.cache_cap_bytes == 0 && !cache.blocks.contains(addr.block) {
+        let data = blob_load_verified(mut cache, addr)?
+        out.push_bytes(data.view_of()[start..start + len])
+        return
+    }
+    let at = blob_ensure_verified(mut cache, addr)?
+    let block = cache.blocks.values_view()[at].view_of()
+    out.push_bytes(block[start..start + len])
+}
+
+/// Sentinel `BlobRef.block` marking a canonical empty `Diagnostics` output
+/// (`Output { facet: .Diagnostics, answer: .Ready([0u8]) }`) omitted from answer
+/// blocks and leaf output tables (format 13+). Never a valid 1-based block index.
+priv const INLINE_EMPTY_DIAG_BLOCK: u32 = std.u32.MAX
+
+/// Packed bytes of `Output { facet: .Diagnostics, answer: .Ready([0u8]) }`
+/// (facet 15, answer 0, len 1, byte 0 — `blood_core.packed(Vec<T> [])`).
+priv const EMPTY_DIAG_VEC_BYTES: [u8; 4] = [15u8, 0u8, 1u8, 0u8]
+
+priv fn empty_diag_vec_digest() -> blood_core.ContentDigest {
+    blood_core.facet_digest(EMPTY_DIAG_VEC_BYTES)
+}
+
+priv fn empty_diag_vec_ref() -> BlobRef {
+    BlobRef { block: INLINE_EMPTY_DIAG_BLOCK, start: 0, len: 0, digest: empty_diag_vec_digest() }
+}
+
+priv fn cached_is_inline_empty_diag(cf: CachedFacet, empty_diag: blood_core.ContentDigest) -> bool {
+    cf.blob.block == INLINE_EMPTY_DIAG_BLOCK &&
+        cf.facet is .Diagnostics &&
+        cf.blob.start == 0 &&
+        cf.blob.len == 0 &&
+        cf.blob.digest == empty_diag
+}
+
+priv fn is_inline_empty_diag(cf: CachedFacet) -> bool {
+    cf.blob.block == INLINE_EMPTY_DIAG_BLOCK && cached_is_inline_empty_diag(cf, empty_diag_vec_digest())
+}
+
+/// Starts a bounded `bind.Reader` via `bind.reader_with_limit`, mapping `TooLarge` to
+/// `std.Malformed { at: 0 }`.
+priv fn query_reader_within(bytes: [u8], max_bytes: u64) -> bind.Reader fails { std.Malformed } {
+    bind.reader_with_limit(bytes, max_bytes) ?? fail std.Malformed { at: 0 }
+}
+
+/// Fixed-width 32-byte little-endian encoding for `ContentDigest` inside query pack files
+/// (format 13+ / intern format 5+), avoiding the ~38-byte LEB128 varint tax on random hashes.
+@inline
+priv fn pack_raw_digest(h: blood_core.ContentDigest, mut out: buf<u8>) {
+    bind.put_le(mut out, h.a, 8)
+    bind.put_le(mut out, h.b, 8)
+    bind.put_le(mut out, h.c, 8)
+    bind.put_le(mut out, h.d, 8)
+}
+
+@inline
+@overflow(wrap)
+priv fn unpack_raw_digest(bytes: [u8], mut r: bind.Reader) -> blood_core.ContentDigest fails { std.Malformed } {
+    let start = r.at
+    if start > bytes.len || bytes.len - start < 32 {
+        r.at = bytes.len
+        fail std.Malformed { at: bytes.len }
+    }
+    r.at = start + 32
+    blood_core.ContentDigest {
+        a: std.bytes.load_u64_le(bytes, start)
+        b: std.bytes.load_u64_le(bytes, start + 8)
+        c: std.bytes.load_u64_le(bytes, start + 16)
+        d: std.bytes.load_u64_le(bytes, start + 24)
+    }
+}
+
+/// Fixed-width 16-byte little-endian encoding for `DefId` inside query pack files.
+@inline
+priv fn pack_raw_defid(id: blood_core.DefId, mut out: buf<u8>) {
+    bind.put_le(mut out, id.hi, 8)
+    bind.put_le(mut out, id.lo, 8)
+}
+
+@inline
+@overflow(wrap)
+priv fn unpack_raw_defid(bytes: [u8], mut r: bind.Reader) -> blood_core.DefId fails { std.Malformed } {
+    let start = r.at
+    if start > bytes.len || bytes.len - start < 16 {
+        r.at = bytes.len
+        fail std.Malformed { at: bytes.len }
+    }
+    r.at = start + 16
+    blood_core.DefId {
+        hi: std.bytes.load_u64_le(bytes, start)
+        lo: std.bytes.load_u64_le(bytes, start + 8)
+    }
+}
+
+priv fn pack_raw_opt_digest(opt: Option<blood_core.ContentDigest>, mut out: buf<u8>) {
+    match opt {
+        .None => out.push(0u8)
+        .Some(h) => { out.push(1u8); pack_raw_digest(h, mut out) }
+    }
+}
+
+priv fn unpack_raw_opt_digest(bytes: [u8], mut r: bind.Reader) -> Option<blood_core.ContentDigest> fails { std.Malformed } {
+    let tag = bind.byte(bytes, mut r)?
+    if tag == 0u8 { .None }
+    else if tag == 1u8 { .Some(unpack_raw_digest(bytes, mut r)?) }
+    else { fail std.Malformed { at: r.at - 1 } }
+}
+
+priv fn pack_raw_subject(s: blood_core.Subject, mut out: buf<u8>) {
+    match s {
+        .Member(id) => { out.push(0u8); pack_raw_defid(id, mut out) }
+        .Bucket(h) => { out.push(1u8); pack_raw_digest(h, mut out) }
+        .Group(h) => { out.push(2u8); pack_raw_digest(h, mut out) }
+        .Root(h) => { out.push(3u8); pack_raw_digest(h, mut out) }
+        .Asset(h) => { out.push(4u8); pack_raw_digest(h, mut out) }
+    }
+}
+
+priv fn unpack_raw_subject(bytes: [u8], mut r: bind.Reader) -> blood_core.Subject fails { std.Malformed } {
+    let tag = bind.byte(bytes, mut r)?
+    if tag == 0u8 { .Member(unpack_raw_defid(bytes, mut r)?) }
+    else if tag == 1u8 { .Bucket(unpack_raw_digest(bytes, mut r)?) }
+    else if tag == 2u8 { .Group(unpack_raw_digest(bytes, mut r)?) }
+    else if tag == 3u8 { .Root(unpack_raw_digest(bytes, mut r)?) }
+    else if tag == 4u8 { .Asset(unpack_raw_digest(bytes, mut r)?) }
+    else { fail std.Malformed { at: r.at - 1 } }
+}
+
+priv fn pack_raw_input_key(k: blood_core.InputKey, mut out: buf<u8>) {
+    pack_raw_subject(k.subject, mut out)
+    bind.Pack.pack(k.kind, mut out)
+    pack_raw_opt_digest(k.argument, mut out)
+}
+
+priv fn unpack_raw_input_key(bytes: [u8], mut r: bind.Reader) -> blood_core.InputKey fails { std.Malformed } {
+    let subject = unpack_raw_subject(bytes, mut r)?
+    let kind: blood_core.InputKind = bind.Pack.unpack(bytes, mut r)?
+    let argument = unpack_raw_opt_digest(bytes, mut r)?
+    blood_core.InputKey { subject, kind, argument }
+}
+
+priv fn pack_raw_presence(p: blood_core.Presence, mut out: buf<u8>) {
+    match p {
+        .Absent => out.push(0u8)
+        .Present(h) => { out.push(1u8); pack_raw_digest(h, mut out) }
+    }
+}
+
+priv fn unpack_raw_presence(bytes: [u8], mut r: bind.Reader) -> blood_core.Presence fails { std.Malformed } {
+    let tag = bind.byte(bytes, mut r)?
+    if tag == 0u8 { .Absent }
+    else if tag == 1u8 { .Present(unpack_raw_digest(bytes, mut r)?) }
+    else { fail std.Malformed { at: r.at - 1 } }
+}
+
+priv fn pack_raw_domain(d: blood_core.DomainDigest, mut out: buf<u8>) {
+    pack_raw_digest(d.space.toolchain, mut out)
+    bind.Pack.pack(d.space.format, mut out)
+    pack_raw_digest(d.policy, mut out)
+}
+
+priv fn unpack_raw_domain(bytes: [u8], mut r: bind.Reader) -> blood_core.DomainDigest fails { std.Malformed } {
+    let toolchain = unpack_raw_digest(bytes, mut r)?
+    let format: u32 = bind.Pack.unpack(bytes, mut r)?
+    let policy = unpack_raw_digest(bytes, mut r)?
+    blood_core.DomainDigest { space: blood_core.CacheSpace { toolchain, format }, policy }
+}
+
+priv fn pack_raw_probe(p: blood_core.Probe, mut out: buf<u8>) {
+    pack_raw_domain(p.domain, mut out)
+    pack_raw_subject(p.product.subject, mut out)
+    bind.Pack.pack(p.product.phase, mut out)
+    pack_raw_opt_digest(p.product.specialization, mut out)
+}
+
+priv fn unpack_raw_probe(bytes: [u8], mut r: bind.Reader) -> blood_core.Probe fails { std.Malformed } {
+    let domain = unpack_raw_domain(bytes, mut r)?
+    let subject = unpack_raw_subject(bytes, mut r)?
+    let phase: blood_core.Phase = bind.Pack.unpack(bytes, mut r)?
+    let specialization = unpack_raw_opt_digest(bytes, mut r)?
+    blood_core.Probe { domain, product: blood_core.Product { subject, phase, specialization } }
+}
+
+priv fn pack_raw_blob_ref(b: BlobRef, mut out: buf<u8>) {
+    bind.Pack.pack(b.block, mut out)
+    bind.Pack.pack(b.start, mut out)
+    bind.Pack.pack(b.len, mut out)
+    pack_raw_digest(b.digest, mut out)
+}
+
+priv fn unpack_raw_blob_ref(bytes: [u8], mut r: bind.Reader) -> BlobRef fails { std.Malformed } {
+    let block: u32 = bind.Pack.unpack(bytes, mut r)?
+    let start: u32 = bind.Pack.unpack(bytes, mut r)?
+    let len: u32 = bind.Pack.unpack(bytes, mut r)?
+    let digest = unpack_raw_digest(bytes, mut r)?
+    BlobRef { block, start, len, digest }
+}
+
+priv fn read_blob_in(mut cache: Cache, key: blood_core.OutputKey, addr: BlobRef, cache_object: bool) -> blood_core.Output needs { std.sys.Fs } fails { CacheFault } {
+    if cache.mode is .Cold { fail CacheFault.Missing }
+    if addr.block == INLINE_EMPTY_DIAG_BLOCK {
+        if is_inline_empty_diag(CachedFacet { facet: key.facet, blob: addr }) {
+            return blood_core.Output { facet: .Diagnostics, answer: .Ready([0u8]) }
+        }
+        fail CacheFault.Damaged
+    }
+    if cache_object_get(mut cache, key) is .Some(out) { return out }
+    let start = addr.start.to_u64()
+    let len = addr.len.to_u64()
+    let out = if cache.cache_cap_bytes == 0 && !cache.blocks.contains(addr.block) {
+        let data = blob_load_verified(mut cache, addr)?
+        blood_core.unpacked_within<blood_core.Output>(data.view_of()[start..start + len], QUERY_UNPACK_LIMIT) ?? fail CacheFault.Damaged
+    } else {
+        let at = blob_ensure_verified(mut cache, addr)?
+        let block = cache.blocks.values_view()[at].view_of()
+        blood_core.unpacked_within<blood_core.Output>(block[start..start + len], QUERY_UNPACK_LIMIT) ?? fail CacheFault.Damaged
+    }
+    if out.facet != key.facet { fail CacheFault.Damaged }
+    cache.stats.work.blobs_read += 1
+    if cache_object && cache.cache_cap_bytes != 0 && out.answer is .Ready(_) {
+        cache_object_insert(mut cache, key, out.clone())
+    }
+    out
+}
+
+/// Reads `key` from `cache.objects` or the stored block. `unpack_memo_outputs` and
+/// `WaveRecorder.finish` reject duplicate facets in one memo; keeping `cache.objects` `.Ready`-only
+/// prevents non-`.Ready` answers from entering or shadowing on direct `read_blob` / `stage_blob`
+/// calls.
+pub fn read_blob(mut cache: Cache, key: blood_core.OutputKey, addr: BlobRef) -> blood_core.Output needs { std.sys.Fs } fails { CacheFault } {
+    read_blob_in(mut cache, key, addr, true)?
+}
+
+/// Like `read_blob`, but still serves existing `cache.objects` hits and retains the verified block
+/// in `cache.blocks` when `cache_cap_bytes > 0`, skipping only the duplicate `.Ready` `out.clone()`
+/// insertion into `cache.objects`.
+priv fn read_blob_nocache(mut cache: Cache, key: blood_core.OutputKey, addr: BlobRef) -> blood_core.Output needs { std.sys.Fs } fails { CacheFault } {
+    read_blob_in(mut cache, key, addr, false)?
+}
+
+priv fn stage_blob(mut cache: Cache, product: blood_core.Product, output: blood_core.Output, projection: blood_core.Projection, old: Option<BlobRef>) -> CachedFacet fails { CacheFault } {
+    let facet = output.facet
+    if projection.facet != facet { fail CacheFault.Invariant }
+    let key = output_key(product, facet)
+    if cache.objects.contains(key) {
+        if output.answer is .Ready(_) {
+            cache_object_insert(mut cache, key, output.clone())
+        } else {
+            cache_object_remove(mut cache, key)
+        }
+    }
+    let digest = projection.digest
+    if facet is .Diagnostics && output.answer is .Ready(bytes) && bytes.len() == 1 && bytes[0] == 0u8 && digest == empty_diag_vec_digest() {
+        return CachedFacet { facet, blob: empty_diag_vec_ref() }
+    }
+    if old is .Some(blob) && blob.digest == digest { return CachedFacet { facet, blob } }
+    CachedFacet { facet, blob: BlobRef { digest } }
+}

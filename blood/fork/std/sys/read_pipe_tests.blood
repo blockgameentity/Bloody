@@ -1,0 +1,197 @@
+namespace std;
+
+fn stdout_test_child(script: str) -> std.sys.ReadPipeChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.raw_shell_command_for(std.path.host_flavor(), script)?
+    std.sys.spawn_stdout_raw(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: true, reset_sigpipe: true,
+    })?
+}
+
+test "ReadPipeChild timeout preserves the buffer and a later read receives the pending output" {
+    if std.os.target_os() == 3 { return }
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        let script = if std.os.target_os() == 2 { "ping -n 2 127.0.0.1 >nul & echo x" } else { "sleep 1; printf x" }
+        let child = stdout_test_child(script)?
+        defer std.sys.ReadPipeChild.abort(move child)
+        assert child.pid() > 0
+        let buf = std.bytes.Bytes.new()
+        buf.push_byte('a')
+        for timeout_ns in [0u64, 20_000_000u64] {
+            let start = std.rt.monotonic_ns()
+            let timed_out = try {
+                let _ = child.read_within(mut buf, timeout_ns)?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is .TimedOut
+            }
+            assert timed_out && std.rt.monotonic_ns() - start >= timeout_ns
+            assert buf.len() == 1 && buf.byte(0) == 'a'
+        }
+        assert child.read_within(mut buf, 5_000_000_000)? > 0
+        assert buf.byte(1) == 'x'
+    }
+}
+
+test "ReadPipeChild reads stdout through hangup and zero-time polls preserve EOF" {
+    if std.os.target_os() == 3 { return }
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        let child = stdout_test_child("echo hello")?
+        defer std.sys.ReadPipeChild.abort(move child)
+        let buf = std.bytes.Bytes.new()
+        while child.read_within(mut buf, 5_000_000_000)? > 0 { () }
+        assert buf.to_str()?.starts_with("hello")
+        assert child.read_within(mut buf, 0)? == 0
+    }
+}
+
+fn posix_sh_child(script: str) -> std.sys.ReadPipeChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<std.bytes.Bytes> = []
+    for word in ["/bin/sh", "-c", script.clone()] {
+        let one = std.bytes.Bytes.with_capacity(word.len())
+        one.push_str(word)
+        argv.push(move one)
+    }
+    std.sys.spawn_stdout_raw(std.sys.RawCommand.new(move argv), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: true, reset_sigpipe: true,
+    })?
+}
+
+fn wait_fd_readable(fd: i32) -> bool needs { std.os.Libc } {
+    let fds = std.os.poll_batch(fd, std.os.POLLIN)
+    loop {
+        let rc: i32 = try {
+            std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 5000)?
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { -1i32 } else { return false }
+        }
+        if rc >= 0 { return rc > 0 }
+    }
+}
+
+fn probe_block_token() -> std.rt.BlockToken {
+    let tok = std.rt.enter_blocking(.Syscall)
+    std.rt.exit_blocking(tok)
+    tok
+}
+
+test "ReadPipeChild read_within preserves empty cap, handles nonblocking timeouts, and closes stdout on EOF" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemProcess, std.os.Libc } {
+        // Silent child: zero-timeout leaves empty buffer unallocated; O_NONBLOCK fails TimedOut, not WouldBlock.
+        let silent = posix_sh_child("sleep 2")?
+        defer std.sys.ReadPipeChild.abort(move silent)
+        let sbuf = std.bytes.Bytes.new()
+        let z_timeout = try {
+            let _ = silent.read_within(mut sbuf, 0)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .TimedOut
+        }
+        assert z_timeout && sbuf.is_empty() && sbuf.cap() == 0
+
+        let sfd = raw_of(silent.stdout)
+        std.os.fcntl_nonblocking(sfd, true)?
+        for timeout_ns in [0u64, 10_000_000u64] {
+            let timed_out = try {
+                let _ = silent.read_within(mut sbuf, timeout_ns)?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is .TimedOut
+            }
+            assert timed_out && sbuf.is_empty() && sbuf.cap() == 0
+        }
+
+        // Non-blocking fd still reads ready bytes and cleans up stdout on EOF.
+        let nb = posix_sh_child("printf ok")?
+        defer std.sys.ReadPipeChild.abort(move nb)
+        std.os.fcntl_nonblocking(raw_of(nb.stdout), true)?
+        let nbuf = std.bytes.Bytes.new()
+        while nb.read_within(mut nbuf, 5_000_000_000)? > 0 {}
+        assert nbuf.to_str()? == "ok" && nb.eof && raw_of(nb.stdout) < 0
+
+        // Ready bytes on a zero-timeout poll drain before EOF, and EOF marks and closes stdout.
+        let fast = posix_sh_child("printf hi")?
+        defer std.sys.ReadPipeChild.abort(move fast)
+        let ffd = raw_of(fast.stdout)
+        assert wait_fd_readable(ffd)
+        let fbuf = std.bytes.Bytes.new()
+        assert fast.read_within(mut fbuf, 0)? == 2
+        assert !fast.eof && raw_of(fast.stdout) == ffd
+        assert fast.read_within(mut fbuf, 5_000_000_000)? == 0
+        assert fast.eof && raw_of(fast.stdout) < 0
+        assert fast.read_within(mut fbuf, 0)? == 0
+        assert fbuf.to_str()? == "hi"
+    }
+}
+
+fn check_read_within_blocking_entries() -> i32 {
+    provide { std.sys.SystemProcess, std.os.Libc } {
+        let buf = std.bytes.Bytes.new()
+        let ok0: Result<std.sys.ReadPipeChild, std.sys.IoError> = try posix_sh_child("printf a; sleep 2")
+        let t0: std.rt.BlockToken = match move ok0 {
+            .Ok(c0) => {
+                defer std.sys.ReadPipeChild.abort(move c0)
+                if !wait_fd_readable(raw_of(c0.stdout)) { return 2 }
+                let b0 = probe_block_token()
+                let r0 = try c0.read_within(mut buf, 0)
+                if !(r0 is .Ok(1)) { return 3 }
+                let a0 = probe_block_token()
+                if std.rt.block_token_held(b0) && (a0.slot != b0.slot || a0.gen != b0.gen + 2) { return 11 }
+                let b_to = probe_block_token()
+                let r_to = try c0.read_within(mut buf, 10_000_000)
+                if !(r_to is .Err(std.sys.IoError { kind: .TimedOut, .. })) { return 15 }
+                let a_to = probe_block_token()
+                if std.rt.block_token_held(b_to) && (a_to.slot != b_to.slot || a_to.gen != b_to.gen + 4) { return 16 }
+                b0
+            }
+            .Err(_) => return 1
+        }
+        let ok1: Result<std.sys.ReadPipeChild, std.sys.IoError> = try posix_sh_child("printf b")
+        let status: i32 = match move ok1 {
+            .Ok(c1) => {
+                defer std.sys.ReadPipeChild.abort(move c1)
+                let fd1 = raw_of(c1.stdout)
+                if !wait_fd_readable(fd1) { return 5 }
+                let b1 = probe_block_token()
+                let r1 = try c1.read_within(mut buf, 5_000_000_000)
+                if !(r1 is .Ok(1)) { return 6 }
+                let a1 = probe_block_token()
+                if !wait_fd_readable(fd1) { return 7 }
+                let b2 = probe_block_token()
+                let reof = try c1.read_within(mut buf, 5_000_000_000)
+                if !(reof is .Ok(0)) { return 8 }
+                let a2 = probe_block_token()
+                let b3 = probe_block_token()
+                let ragain = try c1.read_within(mut buf, 5_000_000_000)
+                if !(ragain is .Ok(0)) { return 9 }
+                let a3 = probe_block_token()
+                if !std.rt.block_token_held(t0) || !std.rt.block_token_held(b1) { return 100 }
+                // Each enter_blocking/exit_blocking pair advances the slot's odd generation by 2:
+                // 0 calls during read_within => +2 (probe only); 1 call => +4 (not +6).
+                if a1.slot != b1.slot || a1.gen != b1.gen + 4 { return 12 }
+                if a2.slot != b2.slot || a2.gen != b2.gen + 4 { return 13 }
+                if a3.slot != b3.slot || a3.gen != b3.gen + 2 { return 14 }
+                0
+            }
+            .Err(_) => return 4
+        }
+        if status != 0 { return status }
+        let text = try buf.to_str()
+        if !(text is .Ok("ab")) { return 10 }
+        0
+    }
+}
+
+test "ReadPipeChild read_within enters blocking once for timed reads and zero times for zero-timeout reads" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let rc: i32 = scope {
+            let t = fork { check_read_within_blocking_entries() }
+            match std.tasks.Task.join(move t) {
+                .Ok(code) => code
+                .Err(_) => -1
+            }
+        }
+        if std.rt.pool_width() >= 2 { assert rc == 0 } else { assert rc == 0 || rc == 100 }
+    }
+}

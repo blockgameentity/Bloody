@@ -1,0 +1,538 @@
+/// Tests for link staging directory naming grammar, provenance/lease verification, and safe
+/// dead-PID sweeping in `compiler/drive_core/toolchain/link_publish.blood`.
+namespace blood.drive_core
+
+priv layer FakeSweepProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let _ = cmd
+        fail std.sys.io(.NotFound, "")
+    }
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(.NotFound, "")
+    }
+    fn pid() -> u32 { 100 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = sig
+        if pid == 100 || pid == 200 {
+            ()
+        } else if pid == 300 {
+            fail std.os.Errno { code: std.os.EPERM }
+        } else if pid == 400 {
+            fail std.os.Errno { code: std.os.ENOSYS }
+        } else {
+            fail std.os.Errno { code: std.os.ESRCH }
+        }
+    }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { let _ = code }
+}
+
+priv layer FailingHostEnv: std.sys.Env {
+    fn var(name: str) -> Option<str> { let _ = name; .None }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { let _ = name; .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(i: u64) -> Option<str> { let _ = i; .None }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { let _ = i; .None }
+    fn hostname() -> str fails { std.sys.IoError } {
+        fail std.sys.io(.NotFound, "no host")
+    }
+}
+
+priv layer OtherHostEnv: std.sys.Env {
+    fn var(name: str) -> Option<str> { let _ = name; .None }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { let _ = name; .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(i: u64) -> Option<str> { let _ = i; .None }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { let _ = i; .None }
+    fn hostname() -> str fails { std.sys.IoError } { "foreign-build-host" }
+}
+
+priv fn make_owned_stage(dir: str, leaf: str, kind: LinkStageKind, pid: u32, scope: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let path = path_join_sep(dir, leaf)
+    std.os.mkdir(path, 448)?
+    if !(std.os.target() is .Windows | .Wasm) {
+        let d = std.os.DirFd.open_dir_nofollow(path)?
+        defer std.os.DirFd.close_quiet(move d)
+        std.os.fchmod(d.raw_fd(), 448)?
+    }
+    write_file_bytes(path_join_sep(path, LINK_STAGE_OWNER_FILE), link_stage_owner_payload(kind, pid, scope))?
+    path
+}
+
+test "link_parse_stage_dir_leaf round-trips all LinkStageKind producers and rejects invalid names" {
+    let cases: Vec<(LinkPidNonceKind, LinkStageKind, i32, u64)> = [
+        (.Proof, .Proof, 1, 0),
+        (.Proof, .Proof, 12345, 9876543210),
+        (.Proof, .Proof, 2147483647, std.u64.MAX),
+        (.Dsym, .Dsym, 42, 99),
+        (.WinPe, .WinPe, 7, 0),
+    ]
+    for (leaf_kind, want_kind, pid, nonce) in cases {
+        let leaf = link_stage_dir_leaf(leaf_kind, pid, nonce)
+        assert link_parse_stage_dir_leaf(leaf) == .Some((want_kind, pid.to_u32()))
+    }
+    assert ascii_eq_ignore_case(link_trim_win_trailing_dots_spaces(".BLOOD-STAGE-OWNER. . "), LINK_STAGE_OWNER_FILE)
+
+    let pe = windows_pe_stage("dist/app.exe", .Executable, 55, 777, .Managed)
+    assert link_parse_stage_dir_leaf(path_basename(pe.stage_dir)) == .Some((.WinPe, 55))
+
+    let scratch_stem = link_scratch_stem("dist/app", 42, 0x0123_4567_89ab_cdef)
+    assert link_parse_stage_dir_leaf(path_basename(scratch_stem)) == .Some((.Scratch, 42))
+
+    for bad in [
+        "",
+        ".b2-link-",
+        ".b2-link-custom",
+        ".b2-link-foo-bar",
+        ".b2-link-0-1",
+        ".b2-link-012-1",
+        ".b2-link--1-1",
+        ".b2-link-123-",
+        ".b2-link-123-01",
+        ".b2-link-123-456-extra",
+        ".b2-link-123-456.tmp",
+        ".b2-link-2147483648-1",
+        ".b2-link-123-18446744073709551616",
+        ".blood-dsym-foo-1",
+        ".blood-stage-0-1",
+        ".blood-link-0123456789ABCDEF-42-fedcba9876543210",
+        ".blood-link-0123456789abcde-42-fedcba9876543210",
+        ".blood-link-0123456789abcdef-0-fedcba9876543210",
+        ".blood-link-0123456789abcdef-42-fedcba9876543210.rsp",
+        ".other-123-456",
+    ] {
+        assert link_parse_stage_dir_leaf(bad) == .None
+    }
+}
+
+test "link_dir_stat_ok fails closed on missing or mismatched FileId and non-0700 mode" {
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("link-dir-stat-ok")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        let target = path_join_sep(dir, "d")
+        std.os.mkdir(target, 448)?
+        let st = std.os.lstat(target)?
+        let is_posix = !(std.os.target() is .Windows | .Wasm)
+        let uid = if is_posix { host_geteuid() } else { 0 }
+        let .Some(real_id) = std.sys.stat_meta(st).file_id() else { assert false; return }
+
+        assert link_dir_stat_ok(st, is_posix, uid, real_id)
+
+        // Isolated missing-FileId check: preserve real Dir kind, 0700 mode, and owner UID,
+        // clearing both POSIX inode (`ino_at`) and Windows high ID (`WIN_STAT_ID_HIGH` = 17).
+        let no_id = st
+        no_id.words[std.sys.stat_layout().ino_at] = 0
+        no_id.words[17] = 0 // WIN_STAT_ID_HIGH
+        let no_id_meta = std.sys.stat_meta(no_id)
+        assert no_id_meta.kind is .Dir
+        if is_posix {
+            assert std.sys.stat_uid(no_id) == uid && (std.sys.stat_mode(no_id) & LINK_STAGE_MODE_MASK) == LINK_STAGE_MODE_PRIVATE
+        }
+        assert no_id_meta.file_id() is .None
+        assert !link_dir_stat_ok(no_id, is_posix, uid, real_id)
+
+        // Positive FileId equality: `.None` never equals `.None`, and `link_dir_matches_id` rejects missing or mismatched FileId.
+        let other = path_join_sep(dir, "other")
+        std.os.mkdir(other, 448)?
+        let .Some(wrong_id) = std.sys.stat_meta(std.os.lstat(other)?).file_id() else { assert false; return }
+        assert wrong_id != real_id
+        assert !link_file_id_eq(.None, .None)
+        assert !link_file_id_eq(.Some(real_id), .None)
+        assert !link_file_id_eq(.None, .Some(real_id))
+        assert link_file_id_eq(.Some(real_id), .Some(real_id))
+        assert !link_file_id_eq(.Some(real_id), .Some(wrong_id))
+        assert !link_dir_stat_ok(st, is_posix, uid, wrong_id)
+
+        assert !link_dir_matches_id(no_id, real_id)
+        assert !link_dir_matches_id(st, wrong_id)
+        assert link_dir_matches_id(st, real_id)
+
+        // Non-0700 mode on POSIX (e.g. 0755) must fail closed.
+        if is_posix {
+            let d = std.os.DirFd.open_dir_nofollow(target)?
+            defer std.os.DirFd.close_quiet(move d)
+            std.os.fchmod(d.raw_fd(), 493)?
+            let st_755 = std.os.lstat(target)?
+            assert !link_dir_stat_ok(st_755, true, uid, real_id)
+        }
+    }
+}
+
+test "link_sweep_stale_stage_dirs_with enforces provenance, private mode, lease lock, host/ns scope, liveness, and symlink safety" {
+    provide { std.os.Libc, FakeSweepProcess, std.sys.SystemEnv } {
+        if std.os.target() is .Wasm {
+            assert link_stage_scope_with() is .None
+            return
+        }
+        let .Some(cur_scope) = link_stage_scope_with() else { assert false; return }
+        let dir = scratch_work_dir("link-stage-sweep")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        // 1. Dead Blood-owned 0700 dirs across all four staging shapes -> swept.
+        let dead_b2 = make_owned_stage(dir, ".b2-link-500-1", .Proof, 500, cur_scope)?
+        let dead_b2_sub = path_join_sep(dead_b2, "nested")
+        std.os.mkdir_all(dead_b2_sub)?
+        write_file_bytes(path_join_sep(dead_b2_sub, "out"), b"stale-binary")?
+
+        let dead_dsym = make_owned_stage(dir, ".blood-dsym-500-2", .Dsym, 500, cur_scope)?
+        write_file_bytes(path_join_sep(dead_dsym, "out"), b"stale-dsym")?
+
+        let dead_win = make_owned_stage(dir, ".blood-stage-500-3", .WinPe, 500, cur_scope)?
+        write_file_bytes(path_join_sep(dead_win, "app.exe"), b"stale-pe")?
+
+        let dead_scratch = make_owned_stage(dir, ".blood-link-0123456789abcdef-500-fedcba9876543210", .Scratch, 500, cur_scope)?
+        write_file_bytes(path_join_sep(dead_scratch, "link.rsp"), b"stale-rsp")?
+
+        // 2. Own (100), live (200), EPERM (300), ENOSYS (400) -> preserved even with valid marker.
+        let own_dir = make_owned_stage(dir, ".b2-link-100-7", .Proof, 100, cur_scope)?
+        let live_dir = make_owned_stage(dir, ".b2-link-200-8", .Proof, 200, cur_scope)?
+        let eperm_dir = make_owned_stage(dir, ".b2-link-300-9", .Proof, 300, cur_scope)?
+        let enosys_dir = make_owned_stage(dir, ".b2-link-400-10", .Proof, 400, cur_scope)?
+
+        // 3. Unmarked 0755, unmarked 0700, marked-but-0755, wrong-magic, wrong-host, wrong-pidns -> preserved.
+        let unmarked_755 = path_join_sep(dir, ".b2-link-500-20")
+        std.os.mkdir(unmarked_755, 493)?
+        write_file_bytes(path_join_sep(unmarked_755, "keep"), b"alive")?
+
+        let unmarked_700 = path_join_sep(dir, ".b2-link-500-21")
+        std.os.mkdir(unmarked_700, 448)?
+        write_file_bytes(path_join_sep(unmarked_700, "keep"), b"alive")?
+
+        let marked_755 = make_owned_stage(dir, ".b2-link-500-22", .Proof, 500, cur_scope)?
+        write_file_bytes(path_join_sep(marked_755, "keep"), b"alive")?
+        if !(std.os.target() is .Windows | .Wasm) {
+            let d755 = std.os.DirFd.open_dir_nofollow(marked_755)?
+            defer std.os.DirFd.close_quiet(move d755)
+            std.os.fchmod(d755.raw_fd(), 493)?
+        }
+
+        let bad_magic = path_join_sep(dir, ".b2-link-500-23")
+        std.os.mkdir(bad_magic, 448)?
+        write_file_bytes(path_join_sep(bad_magic, LINK_STAGE_OWNER_FILE), b"not-blood\n")?
+        write_file_bytes(path_join_sep(bad_magic, "keep"), b"alive")?
+
+        let foreign_host = make_owned_stage(dir, ".b2-link-500-24", .Proof, 500, "other-host|host")?
+        write_file_bytes(path_join_sep(foreign_host, "keep"), b"alive")?
+
+        let cur_host = (try std.sys.Env.hostname()).ok() ?? "h"
+        let foreign_ns = make_owned_stage(dir, ".b2-link-500-25", .Proof, 500, "${cur_host}|${link_linux_host_id() ?? "hid"}|pid:[9999999999]")?
+        write_file_bytes(path_join_sep(foreign_ns, "keep"), b"alive")?
+        let foreign_mid = make_owned_stage(dir, ".b2-link-500-27", .Proof, 500, "${cur_host}|00000000000000000000000000000000|${link_linux_pid_ns() ?? "host"}")?
+        write_file_bytes(path_join_sep(foreign_mid, "keep"), b"alive")?
+
+        // 4. Actively flock-locked stage dir (even for dead PID 500) -> preserved.
+        let locked_dir = make_owned_stage(dir, ".b2-link-500-26", .Proof, 500, cur_scope)?
+        write_file_bytes(path_join_sep(locked_dir, "keep"), b"alive")?
+        let held_lock = std.os.open(path_join_sep(locked_dir, LINK_STAGE_OWNER_FILE), std.os.O_RDWR | std.os.O_CLOEXEC, 0)?
+        defer std.os.close_quiet(move held_lock)
+        std.os.flock(held_lock, .ExclusiveNonBlocking)?
+
+        // 5. Non-matching dirs and regular file with stage-dir name -> preserved.
+        let custom_dir = path_join_sep(dir, ".b2-link-custom")
+        let foobar_dir = path_join_sep(dir, ".b2-link-foo-bar")
+        for kd in [own_dir.clone(), live_dir.clone(), eperm_dir.clone(), enosys_dir.clone(), custom_dir.clone(), foobar_dir.clone()] {
+            std.os.mkdir_all(kd)?
+            write_file_bytes(path_join_sep(kd, "keep"), b"alive")?
+        }
+        let dead_reg = path_join_sep(dir, ".b2-link-500-99")
+        write_file_bytes(dead_reg, b"regular-file")?
+
+        // 6. Symlink checks (POSIX only).
+        let victim = path_join_sep(dir, "victim-target")
+        let victim_file = path_join_sep(victim, "precious.txt")
+        let top_sym = path_join_sep(dir, ".b2-link-500-77")
+        let inner_dead = make_owned_stage(dir, ".b2-link-500-78", .Proof, 500, cur_scope)?
+        let sym_owner_dir = path_join_sep(dir, ".b2-link-500-79")
+        if !(std.os.target() is .Windows | .Wasm) {
+            std.os.mkdir_all(victim)?
+            write_file_bytes(victim_file, b"do-not-delete")?
+            std.os.symlink(victim, top_sym)?
+            std.os.symlink(victim, path_join_sep(inner_dead, "escape"))?
+
+            // Symlinked `.blood-stage-owner` inside a 0700 dir must be refused.
+            let external_owner = path_join_sep(dir, "external-owner")
+            write_file_bytes(external_owner, link_stage_owner_payload(.Proof, 500, cur_scope))?
+            std.os.mkdir(sym_owner_dir, 448)?
+            std.os.symlink(external_owner, path_join_sep(sym_owner_dir, LINK_STAGE_OWNER_FILE))?
+            write_file_bytes(path_join_sep(sym_owner_dir, "keep"), b"alive")?
+        }
+
+        // 7. Nested-stage guard: stale stage dir inside a stage-named parent is skipped.
+        let nested_parent = path_join_sep(dir, ".b2-link-100-50")
+        std.os.mkdir(nested_parent, 448)?
+        let nested_child = make_owned_stage(nested_parent, ".b2-link-500-51", .Proof, 500, cur_scope)?
+        link_sweep_stale_stage_dirs_with(nested_parent)
+        assert std.os.exists(nested_child)?
+
+        // 8. Unreadable hostname fails closed (sweeps nothing).
+        provide { FailingHostEnv } { link_sweep_stale_stage_dirs_with(dir) }
+        assert std.os.exists(dead_b2)?
+
+        // 9. Foreign hostname fails closed (sweeps nothing created for local host).
+        provide { OtherHostEnv } { link_sweep_stale_stage_dirs_with(dir) }
+        assert std.os.exists(dead_b2)?
+
+        // 10. Real local host scope sweeps dead Blood-owned stages and preserves everything else.
+        link_sweep_stale_stage_dirs_with(dir)
+
+        assert !std.os.exists(dead_b2)?
+        assert !std.os.exists(dead_dsym)?
+        assert !std.os.exists(dead_win)?
+        assert !std.os.exists(dead_scratch)?
+        assert !std.os.exists(inner_dead)?
+
+        for kd in [own_dir, live_dir, eperm_dir, enosys_dir, unmarked_755, unmarked_700, bad_magic, foreign_host, foreign_ns, foreign_mid, locked_dir, custom_dir, foobar_dir] {
+            assert link_test_read_text(path_join_sep(kd, "keep"))? == "alive"
+        }
+        assert link_test_read_text(dead_reg)? == "regular-file"
+
+        if !(std.os.target() is .Windows | .Wasm) {
+            assert link_test_read_text(path_join_sep(marked_755, "keep"))? == "alive"
+            assert link_test_read_text(path_join_sep(sym_owner_dir, "keep"))? == "alive"
+            assert std.sys.stat_meta(std.os.lstat(top_sym)?).kind is .Symlink
+            assert link_test_read_text(victim_file)? == "do-not-delete"
+        }
+    }
+}
+
+test "link_open_stage_dir preserves a live child PID stage dir and sweeps it after SIGKILL" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let .Some(cur_scope) = link_stage_scope_with() else { assert false; return }
+        let dir = scratch_work_dir("link-stage-real-pid")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        let own_pid = std.os.current_pid()
+        let own_stage = make_owned_stage(dir, ".b2-link-${own_pid.to_u64()}-777", .Proof, own_pid, cur_scope)?
+        write_file_bytes(path_join_sep(own_stage, "keep"), b"own")?
+
+        let child_stage = {
+            let cmd = std.sys.command("/bin/sleep")
+            std.sys.arg(mut cmd, "30")
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            defer { std.sys.IoChild.abort(move child) }
+            let live_pid = child.pid()
+            assert live_pid != 0 && live_pid != own_pid
+
+            let cs = make_owned_stage(dir, ".b2-link-${live_pid.to_u64()}-11", .Proof, live_pid, cur_scope)?
+            write_file_bytes(path_join_sep(cs, "out"), b"in-flight")?
+
+            let stage1 = link_open_stage_dir(dir, .Proof)?
+            defer { LinkStageDir.cleanup(move stage1) }
+            assert link_test_read_text(path_join_sep(cs, "out"))? == "in-flight"
+            assert link_test_read_text(path_join_sep(own_stage, "keep"))? == "own"
+            cs
+        }
+
+        let stage2 = link_open_stage_dir(dir, .Proof)?
+        defer { LinkStageDir.cleanup(move stage2) }
+        assert !std.os.exists(child_stage)?
+        assert link_test_read_text(path_join_sep(own_stage, "keep"))? == "own"
+    }
+}
+
+test "LinkStageDir.cleanup preserves a replacement directory swapped into its path and skips nested out/ sweeps" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("link-stage-replace")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        let moved_away = path_join_sep(dir, "moved-away")
+        let stage_path = {
+            let stage = link_open_stage_dir(dir, .Proof)?
+            defer LinkStageDir.cleanup(move stage)
+            let sp = stage.path.clone()
+            let out_payload = stage.payload_path(".blood-stage-owner")
+            assert link_is_inside_stage_dir(path_parent_dir(out_payload))
+            write_file_bytes(out_payload, b"payload-ok")?
+
+            let victim = path_join_sep(dir, "victim")
+            std.os.mkdir(victim, 448)?
+            write_file_bytes(path_join_sep(victim, "precious"), b"do-not-delete")?
+
+            // Swap `sp` away and place `victim` at `sp` before cleanup runs on scope exit.
+            std.os.rename(sp, moved_away)?
+            std.os.rename(victim, sp)?
+            sp
+        }
+
+        // Cleanup cleared only the original pinned dir and left the replacement dir untouched.
+        assert link_test_read_text(path_join_sep(stage_path, "precious"))? == "do-not-delete"
+        assert !std.os.exists(path_join_sep(moved_away, "out"))?
+    }
+}
+
+test "LinkStageDir.cleanup removes own stage dir on synthetic 0755 mode, pins reject non-empty dirs untouched, and owner survives payload clear" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("link-stage-hardening")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        // 1. Creator's own cleanup must still succeed if the FS reports 0755 (vfat/CIFS/WSL).
+        let stage_path = {
+            let stage = link_open_stage_dir(dir, .Proof)?
+            defer LinkStageDir.cleanup(move stage)
+            let sp = stage.path.clone()
+            write_file_bytes(stage.payload_path("app"), b"bin")?
+            if !(std.os.target() is .Windows | .Wasm) {
+                let d = std.os.DirFd.open_dir_nofollow(sp)?
+                defer std.os.DirFd.close_quiet(move d)
+                std.os.fchmod(d.raw_fd(), 493)?
+            }
+            // Derived Linux host-instance token must not expose raw `/etc/machine-id`.
+            if std.os.linux() {
+                if link_read_trimmed_ascii_file("/etc/machine-id") is .Some(raw_mid) {
+                    let owner_txt = link_test_read_text(path_join_sep(sp, LINK_STAGE_OWNER_FILE))?
+                    assert !owner_txt.contains(raw_mid)
+                }
+            }
+            sp
+        }
+        assert !std.os.exists(stage_path)?
+
+        // 2. Creating a pinned stage dir fails EEXIST on a pre-existing non-empty 0755 directory
+        //    without modifying its permissions or contents.
+        let non_empty = path_join_sep(dir, ".b2-link-999-1")
+        std.os.mkdir(non_empty, 493)?
+        if !(std.os.target() is .Windows | .Wasm) {
+            let d = std.os.DirFd.open_dir_nofollow(non_empty)?
+            defer std.os.DirFd.close_quiet(move d)
+            std.os.fchmod(d.raw_fd(), 493)?
+        }
+        write_file_bytes(path_join_sep(non_empty, "precious"), b"keep")?
+        let pin_code: i32 = match (try link_create_pinned_stage_dir(dir, ".b2-link-999-1", non_empty, .None)) {
+            .Ok(pinned) => { link_pinned_stage_cleanup(move pinned); 0 }
+            .Err(std.os.Errno { code }) => code
+        }
+        assert pin_code == std.os.EEXIST
+        assert link_test_read_text(path_join_sep(non_empty, "precious"))? == "keep"
+        if !(std.os.target() is .Windows | .Wasm) {
+            assert (std.sys.stat_mode(std.os.lstat(non_empty)?) & LINK_STAGE_MODE_MASK) == 493
+        }
+
+        // 3. Mismatched UID fails closed (EPERM) on local FS (even when parent is non-sticky and
+        //    shares the foreign UID), succeeds unstamped only with positive synthetic FS magic on
+        //    a non-sticky parent, and still fails closed on a sticky parent.
+        if !(std.os.target() is .Windows | .Wasm) {
+            let fake_other_uid = if host_geteuid() == 65534 { 65533 } else { 65534 }
+
+            let local_parent = path_join_sep(dir, "local-reject")
+            std.os.mkdir(local_parent, 448)?
+            let local_code: i32 = match (try link_open_stage_dir_with(std.path.host_flavor(), local_parent, .Proof, fake_other_uid, .Some(0xef53))) {
+                .Ok(stage) => { LinkStageDir.cleanup(move stage); 0 }
+                .Err(std.os.Errno { code }) => code
+            }
+            assert local_code == std.os.EPERM
+            // Ownership rejection must stop on attempt 1 (never retry 64 times).
+            assert std.os.list_dir(local_parent)?.len() == 1
+
+            let synth_uid_dir = path_join_sep(dir, ".b2-link-999-3")
+            {
+                let pinned = link_create_pinned_stage_dir_with(dir, ".b2-link-999-3", synth_uid_dir, .Some("payload"), fake_other_uid, .Some(0x6969))?
+                defer link_pinned_stage_cleanup(move pinned)
+                assert !std.os.exists(path_join_sep(synth_uid_dir, LINK_STAGE_OWNER_FILE))?
+            }
+            assert !std.os.exists(synth_uid_dir)?
+
+            let sticky_parent = path_join_sep(dir, "sticky")
+            std.os.mkdir(sticky_parent, 448)?
+            {
+                let sp = std.os.DirFd.open_dir_nofollow(sticky_parent)?
+                defer std.os.DirFd.close_quiet(move sp)
+                std.os.fchmod(sp.raw_fd(), 960)?
+            }
+            let st_sticky = std.os.lstat(sticky_parent)?
+            // Root (`my_uid == 0`) and parent owner (`stat_uid == my_uid`) bypass S_ISVTX: must not unlink.
+            assert !link_sticky_unlink_safe(true, 0, st_sticky)
+            assert !link_sticky_unlink_safe(true, host_geteuid(), st_sticky)
+            assert link_sticky_unlink_safe(true, fake_other_uid, st_sticky)
+            assert !link_sticky_unlink_safe(true, fake_other_uid, std.os.lstat(dir)?)
+
+            if host_geteuid() != 0 {
+                let root_code: i32 = match (try link_open_stage_dir_with(std.path.host_flavor(), sticky_parent, .Proof, 0, .Some(0x6969))) {
+                    .Ok(stage) => { LinkStageDir.cleanup(move stage); 0 }
+                    .Err(std.os.Errno { code }) => code
+                }
+                assert root_code == std.os.EPERM
+                // Root bypasses S_ISVTX, so the dir is left untouched (1 entry).
+                assert std.os.list_dir(sticky_parent)?.len() == 1
+            }
+
+            let sticky_non_owner = path_join_sep(dir, "sticky-non-owner")
+            std.os.mkdir(sticky_non_owner, 448)?
+            {
+                let sp2 = std.os.DirFd.open_dir_nofollow(sticky_non_owner)?
+                defer std.os.DirFd.close_quiet(move sp2)
+                std.os.fchmod(sp2.raw_fd(), 960)?
+            }
+            let sticky_code: i32 = match (try link_open_stage_dir_with(std.path.host_flavor(), sticky_non_owner, .Proof, fake_other_uid, .Some(0x6969))) {
+                .Ok(stage) => { LinkStageDir.cleanup(move stage); 0 }
+                .Err(std.os.Errno { code }) => code
+            }
+            assert sticky_code == std.os.EPERM
+            // Non-root non-owner on a sticky parent relies on kernel owner-only unlink (0 entries left).
+            assert std.os.list_dir(sticky_non_owner)?.len() == 0
+        }
+
+        // 4. `link_clear_non_owner_entries` clears payload, re-checks emptiness via `link_dir_only_has_owner`,
+        //    and preserves `.blood-stage-owner` until last.
+        let keep_owner = path_join_sep(dir, "owner-last")
+        std.os.mkdir(keep_owner, 448)?
+        std.os.mkdir_all(path_join_sep(keep_owner, "out/sub"))?
+        write_file_bytes(path_join_sep(keep_owner, "out/sub/bin"), b"data")?
+        write_file_bytes(path_join_sep(keep_owner, LINK_STAGE_OWNER_FILE), b"marker")?
+        {
+            let fd = std.os.DirFd.open_dir_nofollow(keep_owner)?
+            defer std.os.DirFd.close_quiet(move fd)
+            assert !link_dir_only_has_owner(fd)
+            assert link_clear_non_owner_entries(fd)
+            assert link_dir_only_has_owner(fd)
+        }
+        assert !std.os.exists(path_join_sep(keep_owner, "out"))?
+        assert link_test_read_text(path_join_sep(keep_owner, LINK_STAGE_OWNER_FILE))? == "marker"
+    }
+}
+
+test "link_sweep_stale_stage_dirs_with sweeps a dead stage positioned past 64 non-eligible stage dirs in readdir order" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, FakeSweepProcess, std.sys.SystemEnv } {
+        let .Some(cur_scope) = link_stage_scope_with() else { assert false; return }
+        let dir = scratch_work_dir("link-stage-no-starve")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        // Populate 90 non-eligible stage-named directories (70 unmarked dead-PID + 20 live-PID),
+        // then inspect the actual kernel `readdir` order and stamp the LAST unmarked dead-PID dir
+        // in place so its directory slot is guaranteed past index 64 regardless of FS hash order.
+        let unmarked_count: u64 = 70
+        let live_count: u64 = 20
+        for i in 0..unmarked_count {
+            let u = path_join_sep(dir, ".b2-link-500-${1000 + i}")
+            std.os.mkdir(u, 448)?
+        }
+        for i in 0..live_count {
+            let _ = make_owned_stage(dir, ".b2-link-200-${2000 + i}", .Proof, 200, cur_scope)?
+        }
+
+        let listed = std.os.list_dir(dir)?
+        let chosen_idx: u64 = 0
+        let chosen_leaf = ""
+        for idx in 0..listed.len() {
+            let name = listed[idx].name
+            if name.starts_with(".b2-link-500-") {
+                chosen_idx = idx
+                chosen_leaf = name.clone()
+            }
+        }
+        assert chosen_leaf != "" && chosen_idx >= LINK_SWEEP_MAX_REMOVED
+
+        let target_dead = path_join_sep(dir, chosen_leaf)
+        write_file_bytes(path_join_sep(target_dead, LINK_STAGE_OWNER_FILE), link_stage_owner_payload(.Proof, 500, cur_scope))?
+        write_file_bytes(path_join_sep(target_dead, "out"), b"stale")?
+        assert std.os.exists(target_dead)?
+
+        link_sweep_stale_stage_dirs_with(dir)
+        assert !std.os.exists(target_dead)?
+        assert std.os.list_dir(dir)?.len() == unmarked_count + live_count - 1
+    }
+}

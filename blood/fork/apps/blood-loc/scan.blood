@@ -1,0 +1,2776 @@
+/// Streaming 256 KiB line/code/comment/blank scanner using 32-byte SIMD (`std.simd.u8x32`)
+/// for long scans and lean 8-byte SWAR for short token runs. Detects NUL (`\x00`) binary bytes
+/// inline alongside `\n` and language delimiters, and defers split multi-byte delimiters at
+/// partial chunk boundaries so streaming counts match full-file counts byte-for-byte.
+namespace blood_loc
+
+pub const READ_CHUNK: u64 = 262144u64
+priv const MAX_RAW_HASHES: u64 = 65535u64
+priv const ONES: u64 = 0x0101_0101_0101_0101u64
+priv const HIGHS: u64 = 0x8080_8080_8080_8080u64
+priv const PAT_NL: u64 = 0x0a0a_0a0a_0a0a_0a0au64
+priv const PAT_SP: u64 = 0x2020_2020_2020_2020u64
+
+/// Aggregated counters; invariant `lines == code + comments + blanks`.
+@derive(std.Eq, std.Show, Copy)
+pub struct Counts { files: u64, lines: u64, blanks: u64, comments: u64, code: u64, bytes: u64 }
+
+pub fn Counts.zero() -> Counts { Counts { files: 0u64, lines: 0u64, blanks: 0u64, comments: 0u64, code: 0u64, bytes: 0u64 } }
+
+@inline
+pub fn Counts.add(mut c: Counts, o: Counts) {
+    c.files = c.files + o.files; c.lines = c.lines + o.lines; c.blanks = c.blanks + o.blanks
+    c.comments = c.comments + o.comments; c.code = c.code + o.code; c.bytes = c.bytes + o.bytes
+}
+
+@derive(std.Eq, Copy) priv enum StrMode {
+    Double, Single, Backtick, TripleDouble, TripleSingle, RawHash, RawTriple, CppRaw, LuaLong,
+}
+
+/// What the scanner is inside at the current byte. Exactly one variant holds, so a block
+/// comment and a string (or a line comment and a string) can never be open at the same time.
+/// `StrEscaped` is a string whose last chunk byte was a backslash still to be consumed;
+/// `Regex` and `RegexEsc` track a JS/TS regex literal (and whether it is inside `[...]`);
+/// `YamlSqClose` is a YAML single-quoted scalar whose last chunk byte was `'` (a following `'`
+/// stays inside the scalar as an escaped apostrophe, anything else closes it and is re-scanned).
+@derive(Copy)
+priv enum Phase {
+    Code,
+    LineComment,
+    Block { depth: u32 },
+    Str { mode: StrMode },
+    StrEscaped { mode: StrMode },
+    Regex { in_class: bool },
+    RegexEsc { in_class: bool },
+    YamlSqClose,
+}
+
+/// How much of the current line has counted so far. `Blank` is a line with only whitespace
+/// so far; `Code` wins over `Comment` when both appear on one line.
+@derive(Copy)
+priv enum LineKind { Start, Blank, Comment, Code }
+
+/// Markup tag and raw-text element context for `F_MARKUP` (1 byte, fits inside the 64-byte `Cursor`).
+@derive(Copy)
+priv enum MarkupState { Text, Tag, OpenScript, OpenStyle, RawScript, RawStyle }
+
+@derive(Copy)
+priv enum PrefixMatch { NoMatch, NeedMore, Matched }
+
+@derive(Copy)
+priv enum RawTagMatch { NoMatch, NeedMore, Script, Style }
+
+/// Position within the current YAML node, so `"` and `'` only open strings at a real node start
+/// rather than inside plain scalars after whitespace or punctuation. `LineStart` and `DocDash1..3`
+/// track column-zero `---` document markers separately from indented or mid-line dashes.
+@derive(Copy)
+priv enum YamlNode { LineStart, Ready, DocDash1, DocDash2, DocDash3, AfterColon, AfterDash, Plain, Prop, Closed }
+
+/// Preceding token state for `F_JS_REGEX`, distinguishing regex literals from division `/` across
+/// chunk boundaries. Stored inside `ScanAux` so `Cursor` and `ScanState` both stay 64 bytes.
+@derive(Copy)
+enum RegexCtx {
+    AllowStmt, AllowExpr, Eq, Plus, Minus, Ques, Lt,
+    Deny, DenyNl, Dot,
+    IdentStmt, IdentExpr, IdentVal, IdentLong,
+    AfterLt,
+}
+
+/// Pending single-construct hint carried across whitespace, comments, and newlines for `F_JS_REGEX`.
+@derive(Copy)
+enum RegexPend {
+    None, Ctrl, CtrlFor, ForDecl, FnExpr, ClassExpr, BraceIsExpr, Arrow,
+    AsyncStmt, Export, ExportDefault, LabelIdent, DefaultKw, JsxExtends,
+}
+
+/// Streaming JS/TS/JSX/TSX lexical context (32 bytes, align 1): partial identifier buffer, token
+/// state, `case`/ternary counters (`flags`), and a 32-entry 4-bit scope stack plus overflow count.
+@derive(Copy)
+struct JsRegex {
+    buf: [u8; 10],
+    len: u8,
+    ctx: RegexCtx,
+    pend: RegexPend,
+    flags: u8,
+    depth: u8,
+    over: u8,
+    stack: [u8; 16],
+}
+
+/// Mutually exclusive per-language scanner state (C++ raw delimiter vs JS/TS regex context).
+@derive(Copy)
+enum ScanAux {
+    None,
+    CppRaw { delim: [u8; 16], len: u8 },
+    Js { r: JsRegex },
+}
+
+@derive(Copy)
+priv struct ScanState {
+    phase: Phase,
+    raw_hashes: u32,
+    /// Current YAML flow collection nesting depth (`[`/`{` vs `]`/`}`).
+    yaml_flow: u32,
+    /// Trailing JS/TS identifier bytes carried across a partial chunk for `F_SQ_JS_KW`
+    /// (`0..=10` exact bytes; `11` means longer than the 10-byte max keyword `instanceof`).
+    ident_buf: [u8; 10],
+    ident_len: u8,
+    line: LineKind,
+    /// The byte before the next chunk (or `' '` at line/file start), for lookback at byte 0.
+    prev: u8,
+    /// Current tag or `<script>`/`<style>` raw-text state for `F_MARKUP`.
+    markup: MarkupState,
+    /// Current YAML node-start state for `F_QUOTE_YAML`.
+    yaml_node: YamlNode,
+    /// C++ raw-string delimiter or `F_JS_REGEX` context (33 bytes, align 1; total `ScanState` = 64B).
+    aux: ScanAux,
+}
+
+fn js_regex_init() -> JsRegex {
+    JsRegex {
+        buf: [0u8; 10], len: 0u8,
+        ctx: RegexCtx.AllowStmt, pend: RegexPend.None,
+        flags: 0u8, depth: 0u8, over: 0u8, stack: [0u8; 16],
+    }
+}
+
+priv fn scan_state_init() -> ScanState {
+    ScanState {
+        phase: Phase.Code, raw_hashes: 0u32, yaml_flow: 0u32,
+        ident_buf: [0u8; 10], ident_len: 0u8,
+        line: LineKind.Start, prev: ' ',
+        markup: MarkupState.Text, yaml_node: YamlNode.LineStart,
+        aux: ScanAux.None,
+    }
+}
+
+@inline @overflow(wrap) priv fn splat(b: u8) -> u64 { b.to_u64() * ONES }
+@inline @overflow(wrap) priv fn z_raw(w: u64) -> u64 { (w - ONES) & ~w }
+@inline @overflow(wrap) priv fn b_raw(w: u64, pat: u64) -> u64 { let x: u64 = w ^ pat; (x - ONES) & ~x }
+@inline @overflow(wrap) priv fn first_hit(m: u64) -> u64 { m.trailing_zeros() >> 3u64 }
+
+@inline(always) priv fn is_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == 11u8 || b == 12u8 }
+@inline(always) priv fn is_ident(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+@inline(always) priv fn is_js_ident(b: u8) -> bool { is_ident(b) || b == '$' }
+@inline(always) priv fn is_sh_sep(b: u8) -> bool {
+    is_ws(b) || b == ';' || b == 38u8 || b == 124u8 || b == 40u8 || b == 41u8 || b == 60u8 || b == 62u8
+}
+@inline(always) priv fn is_ascii_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+@inline(always) priv fn is_markup_quote_sep(b: u8) -> bool { b == '=' || is_ws(b) }
+@inline(always) priv fn is_in_tag(m: MarkupState) -> bool {
+    m is MarkupState.Tag || m is MarkupState.OpenScript || m is MarkupState.OpenStyle
+}
+@inline priv fn is_tag_name_end(b: u8) -> bool { is_ws(b) || b == '\n' || b == '>' || b == '/' }
+@inline priv fn is_yaml_ready(n: YamlNode) -> bool { n is YamlNode.LineStart || n is YamlNode.Ready }
+@inline(always) @overflow(wrap) priv fn is_markup_tag_start(d: [u8], p: u64, end: u64) -> bool
+    requires p < end && end <= d.len {
+    let b: u8 = d[p]
+    is_ascii_alpha(b) || b == '/' || b == '?'
+        || (b == '!' && p + 1u64 < end && is_ascii_alpha(d[p + 1u64]))
+}
+
+/// Compares `d[p..end]` ASCII-case-insensitively against lowercase `name` plus a tag-name
+/// terminator (whitespace, `\n`, `>`, or `/`). Returns `NeedMore` only while the prefix still matches.
+@inline(always) @overflow(wrap) priv fn match_tag_name(d: [u8], p: u64, end: u64, name: [u8]) -> PrefixMatch
+    requires p <= end && end <= d.len {
+    let avail: u64 = end - p
+    let cmp: u64 = if avail < name.len { avail } else { name.len }
+    for i in 0..cmp {
+        if (d[p + i] | 32u8) != name[i] { return PrefixMatch.NoMatch }
+    }
+    if avail <= name.len { return PrefixMatch.NeedMore }
+    if is_tag_name_end(d[p + name.len]) { PrefixMatch.Matched } else { PrefixMatch.NoMatch }
+}
+
+/// Matches an ASCII-case-insensitive `script` or `style` tag name (plus terminator) at `d[p..end]`.
+/// Returns `NeedMore` only when the available bytes are still a valid prefix of either name.
+@inline(always) @overflow(wrap) priv fn match_raw_tag(d: [u8], p: u64, end: u64) -> RawTagMatch
+    requires p <= end && end <= d.len {
+    let st: PrefixMatch = match_tag_name(d, p, end, b"style")
+    if st is PrefixMatch.Matched { return RawTagMatch.Style }
+    let sc: PrefixMatch = match_tag_name(d, p, end, b"script")
+    if sc is PrefixMatch.Matched { return RawTagMatch.Script }
+    if (st is PrefixMatch.NeedMore) || (sc is PrefixMatch.NeedMore) {
+        RawTagMatch.NeedMore
+    } else {
+        RawTagMatch.NoMatch
+    }
+}
+
+priv fn build_yaml_cls() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    t[32u64] = 1u8; t[9u64] = 1u8; t[13u64] = 1u8; t[11u64] = 1u8; t[12u64] = 1u8
+    t[58u64] = 2u8; t[91u64] = 3u8; t[123u64] = 3u8; t[93u64] = 4u8; t[125u64] = 4u8
+    t[44u64] = 5u8; t[45u64] = 6u8; t[63u64] = 7u8; t[33u64] = 8u8; t[38u64] = 8u8
+    t[0u64] = 9u8; t[10u64] = 10u8; t[35u64] = 11u8; t[34u64] = 12u8; t[39u64] = 13u8
+    t
+}
+priv const YAML_CLS: [u8; 256] = build_yaml_cls()
+priv const YAML_LO: [u8; 32] = [
+    65u8, 0u8, 2u8, 8u8, 0u8, 0u8, 0u8, 2u8, 0u8, 32u8, 160u8, 36u8, 32u8, 36u8, 0u8, 0u8,
+    65u8, 0u8, 2u8, 8u8, 0u8, 0u8, 0u8, 2u8, 0u8, 32u8, 160u8, 36u8, 32u8, 36u8, 0u8, 0u8,
+]
+priv const YAML_HI: [u8; 32] = [
+    161u8, 0u8, 74u8, 0u8, 0u8, 4u8, 0u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    161u8, 0u8, 74u8, 0u8, 0u8, 4u8, 0u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+/// Single-pass YAML scanner for `Phase.Code` (`SH_LIT | F_QUOTE_YAML`, `LineStyle.Hash`, `BlockStyle.None`).
+@overflow(wrap)
+priv fn Cursor.scan_yaml_fast(mut k: Cursor, d: [u8], lx: Lexer, mut st: ScanState) -> Step
+    requires lx.end <= d.len {
+    let end: u64 = lx.end
+    let n: YamlNode = k.yaml_node
+    let flow: u32 = st.yaml_flow
+    let i: u64 = k.i
+    let (ylo, yhi) = (std.simd.u8x32.from_array(YAML_LO), std.simd.u8x32.from_array(YAML_HI))
+    let (v0f, vsh, vz) = (std.simd.u8x32.splat(15u8), std.simd.u8x32.splat(4u8), std.simd.u8x32.splat(0u8))
+    let (v07, v08, v60, v80) = (std.simd.u8x32.splat(7u8), std.simd.u8x32.splat(8u8), std.simd.u8x32.splat(96u8), std.simd.u8x32.splat(128u8))
+    while i < end {
+        if flow == 0u32 && (n is YamlNode.LineStart) && end >= 64u64 && i <= end - 64u64 {
+            let (lim, lc, lm, lb, moved): (u64, u64, u64, u64, bool) = (end - 64u64, k.code, k.comments, k.blanks, false)
+            let cin: u64 = if k.line is LineKind.Code { 1u64 } else { 0u64 }
+            while i <= lim {
+                let (v0, v1) = (std.simd.u8x32.load(d, i), std.simd.u8x32.load(d, i + 32u64))
+                let c0: simd<u8, 32> = std.simd.u8x32.swizzle(ylo, v0 & v0f) & std.simd.u8x32.swizzle(yhi, v0 >> vsh)
+                let c1: simd<u8, 32> = std.simd.u8x32.swizzle(ylo, v1 & v0f) & std.simd.u8x32.swizzle(yhi, v1 >> vsh)
+                let m_tok: u64 = (~((c0 & v07) == vz).bitmask()).to_u64() | ((~((c1 & v07) == vz).bitmask()).to_u64() << 32u64)
+                if m_tok != 0u64 && (((c0 | c1) & std.simd.u8x32.splat(1u8)) == vz).bitmask() != 0xffff_ffffu32 { return Step.Binary }
+                let m_nl: u64 = (c0 >= v80).bitmask().to_u64() | ((c1 >= v80).bitmask().to_u64() << 32u64)
+                let cut: u64 = if m_tok == 0u64 { m_nl } else { m_nl & ((1u64 << m_tok.trailing_zeros()) - 1u64) }
+                if cut == 0u64 { break }
+                let span: u64 = 64u64 - cut.leading_zeros()
+                let keep: u64 = if span == 64u64 { ~0u64 } else { (1u64 << span) - 1u64 }
+                let nws: u64 = (((c0 & v60) == vz).bitmask().to_u64() | (((c1 & v60) == vz).bitmask().to_u64() << 32u64)) & keep
+                let hm: u64 = ((~((c0 & v08) == vz).bitmask()).to_u64() | ((~((c1 & v08) == vz).bitmask()).to_u64() << 32u64)) & keep
+                let s2: u64 = nws + (~cut) + cin
+                let (tot, cn): (u64, u64) = (cut.popcount(), (s2 & cut).popcount())
+                let cm: u64 = if hm != 0u64 { (hm & (~s2)).popcount() } else { 0u64 }
+                lc = lc + (cn - cm); lm = lm + cm; lb = lb + (tot - cn); cin = 0u64; i = i + span; moved = true
+            }
+            if moved {
+                k.code = lc; k.comments = lm; k.blanks = lb; k.line = LineKind.Start; k.line_lo = i; k.seg_lo = i; k.prev = ' '
+                if i >= end { break }
+            }
+        }
+        if n is YamlNode.Plain {
+            if flow == 0u32 {
+                while i < end {
+                    let c: u8 = YAML_CLS[d[i].to_u64()]
+                    if c == 1u8 || c == 2u8 || c >= 9u8 { break }
+                    i = i + 1u64
+                }
+            } else {
+                while i < end {
+                    let c: u8 = YAML_CLS[d[i].to_u64()]
+                    if (c >= 1u8 && c <= 5u8) || c >= 9u8 { break }
+                    i = i + 1u64
+                }
+            }
+            if i >= end { k.line = LineKind.Code; break }
+        } else if n is YamlNode.Prop {
+            if flow == 0u32 {
+                while i < end {
+                    let c: u8 = YAML_CLS[d[i].to_u64()]
+                    if c == 1u8 || c >= 9u8 { break }
+                    i = i + 1u64
+                }
+            } else {
+                while i < end {
+                    let c: u8 = YAML_CLS[d[i].to_u64()]
+                    if c == 1u8 || (c >= 3u8 && c <= 5u8) || c >= 9u8 { break }
+                    i = i + 1u64
+                }
+            }
+            if i >= end { k.line = LineKind.Code; break }
+        }
+        let c: u8 = YAML_CLS[d[i].to_u64()]
+        if c == 1u8 {
+            if k.line is LineKind.Start { k.line = LineKind.Blank }
+            i = i + 1u64
+            while i < end && YAML_CLS[d[i].to_u64()] == 1u8 { i = i + 1u64 }
+            n = match n {
+                YamlNode.LineStart | YamlNode.Ready | YamlNode.DocDash1 | YamlNode.DocDash3
+                    | YamlNode.AfterColon | YamlNode.AfterDash | YamlNode.Prop => YamlNode.Ready,
+                _ => YamlNode.Plain,
+            }
+            continue
+        }
+        if c == 10u8 {
+            k.newline(i); n = YamlNode.LineStart; i = i + 1u64
+            continue
+        }
+        if c == 9u8 { return Step.Binary }
+        if c == 11u8 {
+            let prev_ws: bool = (k.line is LineKind.Start) || is_ws(byte_before(d, i, k.line_lo, lx.start, k.prev))
+            if prev_ws {
+                k.line = mark_comment(k.line)
+                let nl: u64 = find_nl_or_nul(d, i + 1u64, end)
+                if nl >= end { k.phase = Phase.LineComment; i = end; break }
+                if d[nl] == 0u8 { return Step.Binary }
+                k.newline(nl); n = YamlNode.LineStart; i = nl + 1u64
+            } else {
+                k.line = LineKind.Code
+                if !(n is YamlNode.Prop) { n = YamlNode.Plain }
+                i = i + 1u64
+            }
+            continue
+        }
+        if c == 12u8 || c == 13u8 {
+            k.line = LineKind.Code
+            if is_yaml_ready(n) {
+                if c == 12u8 {
+                    let hit: u64 = find_nn2(d, i + 1u64, end, 34u8, 92u8)
+                    if hit < end && d[hit] == 34u8 { n = YamlNode.Closed; i = hit + 1u64; k.seg_lo = i; continue }
+                    k.phase = Phase.Str { mode: StrMode.Double }; k.i = i + 1u64; k.yaml_node = n; st.yaml_flow = flow; return Step.Go
+                }
+                let hit: u64 = find_nn1(d, i + 1u64, end, 39u8)
+                if hit + 1u64 < end && d[hit] == 39u8 && d[hit + 1u64] != 39u8 { n = YamlNode.Closed; i = hit + 1u64; k.seg_lo = i; continue }
+                k.phase = Phase.Str { mode: StrMode.Single }; k.i = i + 1u64; k.yaml_node = n; st.yaml_flow = flow; return Step.Go
+            }
+            if !(n is YamlNode.Prop) { n = YamlNode.Plain }
+            i = i + 1u64
+            continue
+        }
+        if k.line is LineKind.Start || k.line is LineKind.Blank { k.line = LineKind.Code; k.line_lo = i; k.seg_lo = i }
+        else { k.line = LineKind.Code }
+        i = i + 1u64
+        match c {
+            0u8 => { n = YamlNode.Plain },
+            2u8 => { n = match n { YamlNode.Closed => YamlNode.Ready, YamlNode.Prop => YamlNode.Prop, _ => YamlNode.AfterColon } },
+            3u8 => if is_yaml_ready(n) || flow > 0u32 { if flow < 4294967295u32 { flow = flow + 1u32 }; n = YamlNode.Ready } else { n = YamlNode.Plain },
+            4u8 => if flow > 0u32 { flow = flow - 1u32; n = YamlNode.Closed } else { n = YamlNode.Plain },
+            5u8 => { n = if flow > 0u32 { YamlNode.Ready } else { YamlNode.Plain } },
+            6u8 => { n = match n { YamlNode.LineStart => YamlNode.DocDash1, YamlNode.DocDash1 => YamlNode.DocDash2, YamlNode.DocDash2 => YamlNode.DocDash3, YamlNode.Ready => YamlNode.AfterDash, _ => YamlNode.Plain } },
+            7u8 => { n = if is_yaml_ready(n) { YamlNode.AfterDash } else { YamlNode.Plain } },
+            _ => { n = if is_yaml_ready(n) { YamlNode.Prop } else { YamlNode.Plain } },
+        }
+    }
+    k.i = i; k.yaml_node = n; st.yaml_flow = flow
+    Step.Stop
+}
+@inline priv fn is_cpp_delim_char(b: u8) -> bool { b > ' ' && b != 40u8 && b != 41u8 && b != '\\' }
+@inline(always) priv fn mark_comment(l: LineKind) -> LineKind { if l is LineKind.Code { l } else { LineKind.Comment } }
+@inline(always) priv fn has_flag(spec: LangSpec, bit: u32) -> bool { (spec.flags & bit) != 0u32 }
+@inline @overflow(wrap) priv fn has_non_ws(d: [u8], from: u64, to: u64) -> bool requires from <= to && to <= d.len {
+    let i: u64 = from
+    while i + 8u64 <= to {
+        if std.bytes.load_u64_le(d, i) != PAT_SP { break }
+        i = i + 8u64
+    }
+    while i < to { if !is_ws(d[i]) { return true }; i = i + 1u64 }
+    false
+}
+@inline @overflow(wrap) priv fn need_defer(partial: bool, hit: u64, start: u64, end: u64, need: u64) -> bool {
+    partial && hit + need > end && (hit > start || end - start < need)
+}
+
+/// Fast leading-whitespace skip: jumps 8 spaces at a time via SWAR before checking tabs/CR.
+@inline @overflow(wrap)
+priv fn skip_ws(d: [u8], from: u64, end: u64) -> u64 requires from <= end && end <= d.len ensures |r| r >= from && r <= end {
+    let i: u64 = from
+    while i + 8u64 <= end {
+        let w: u64 = std.bytes.load_u64_le(d, i)
+        if w != PAT_SP {
+            i = i + ((w ^ PAT_SP).trailing_zeros() >> 3u64)
+            break
+        }
+        i = i + 8u64
+    }
+    while i < end {
+        let b: u8 = d[i]
+        if b == ' ' { i = i + 1u64 }
+        else if b <= '\r' && (b == '\t' || b == '\r' || b == 11u8 || b == 12u8) { i = i + 1u64 }
+        else { break }
+    }
+    i
+}
+
+/// First offset in `d[from..end]` equal to `\0` or `\n`, or `end` (64B SIMD + 32B SIMD + 8B SWAR + scalar tail).
+@inline(always) @overflow(wrap)
+priv fn find_nl_or_nul(d: [u8], from: u64, end: u64) -> u64 requires from <= end && end <= d.len ensures |r| r >= from && r <= end {
+    let i: u64 = from
+    let vz: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+    let vn: simd<u8, 32> = std.simd.u8x32.splat(10u8)
+    while i + 64u64 <= end {
+        let v0: simd<u8, 32> = std.simd.u8x32.load(d, i)
+        let v1: simd<u8, 32> = std.simd.u8x32.load(d, i + 32u64)
+        let h0: simd<bool, 32> = (v0 == vz) | (v0 == vn)
+        let h1: simd<bool, 32> = (v1 == vz) | (v1 == vn)
+        if (h0 | h1).bitmask() != 0u32 {
+            let m0: u32 = h0.bitmask()
+            if m0 != 0u32 { return i + m0.trailing_zeros().to_u64() }
+            return i + 32u64 + h1.bitmask().trailing_zeros().to_u64()
+        }
+        i = i + 64u64
+    }
+    if i + 32u64 <= end {
+        let v: simd<u8, 32> = std.simd.u8x32.load(d, i)
+        let m: u32 = ((v == vz) | (v == vn)).bitmask()
+        if m != 0u32 { return i + m.trailing_zeros().to_u64() }
+        i = i + 32u64
+    }
+    while i + 8u64 <= end {
+        let w: u64 = std.bytes.load_u64_le(d, i)
+        let m: u64 = (z_raw(w) | b_raw(w, PAT_NL)) & HIGHS
+        if m != 0u64 { return i + first_hit(m) }
+        i = i + 8u64
+    }
+    while i < end {
+        let b: u8 = d[i]
+        if b == '\n' || b == 0u8 { return i }
+        i = i + 1u64
+    }
+    end
+}
+
+/// First offset in `d[from..end]` equal to `\0`, `\n`, or `a`.
+@inline @overflow(wrap)
+priv fn find_nn1(d: [u8], from: u64, end: u64, a: u8) -> u64 requires from <= end && end <= d.len ensures |r| r >= from && r <= end {
+    let i: u64 = from
+    if i + 32u64 <= end {
+        let vz: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+        let vn: simd<u8, 32> = std.simd.u8x32.splat(10u8)
+        let va: simd<u8, 32> = std.simd.u8x32.splat(a)
+        while i + 32u64 <= end {
+            let v: simd<u8, 32> = std.simd.u8x32.load(d, i)
+            let m: u32 = ((v == vz) | (v == vn) | (v == va)).bitmask()
+            if m != 0u32 { return i + m.trailing_zeros().to_u64() }
+            i = i + 32u64
+        }
+    }
+    let pa: u64 = splat(a)
+    while i + 8u64 <= end {
+        let w: u64 = std.bytes.load_u64_le(d, i)
+        let m: u64 = (z_raw(w) | b_raw(w, PAT_NL) | b_raw(w, pa)) & HIGHS
+        if m != 0u64 { return i + first_hit(m) }
+        i = i + 8u64
+    }
+    while i < end {
+        let x: u8 = d[i]
+        if x == 10u8 || x == 0u8 || x == a { return i }
+        i = i + 1u64
+    }
+    end
+}
+
+/// First offset in `d[from..end]` equal to `\0`, `\n`, `a`, or `b`.
+@inline(always) @overflow(wrap)
+priv fn find_nn2(d: [u8], from: u64, end: u64, a: u8, b: u8) -> u64 requires from <= end && end <= d.len ensures |r| r >= from && r <= end {
+    let i: u64 = from
+    if i + 32u64 <= end {
+        let vz: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+        let vn: simd<u8, 32> = std.simd.u8x32.splat(10u8)
+        let va: simd<u8, 32> = std.simd.u8x32.splat(a)
+        let vb: simd<u8, 32> = std.simd.u8x32.splat(b)
+        while i + 32u64 <= end {
+            let v: simd<u8, 32> = std.simd.u8x32.load(d, i)
+            let m: u32 = (((v == vz) | (v == vn)) | ((v == va) | (v == vb))).bitmask()
+            if m != 0u32 { return i + m.trailing_zeros().to_u64() }
+            i = i + 32u64
+        }
+    }
+    let pa: u64 = splat(a)
+    let pb: u64 = splat(b)
+    while i + 8u64 <= end {
+        let w: u64 = std.bytes.load_u64_le(d, i)
+        let m: u64 = (z_raw(w) | b_raw(w, PAT_NL) | b_raw(w, pa) | b_raw(w, pb)) & HIGHS
+        if m != 0u64 { return i + first_hit(m) }
+        i = i + 8u64
+    }
+    while i < end {
+        let x: u8 = d[i]
+        if x == 10u8 || x == 0u8 || x == a || x == b { return i }
+        i = i + 1u64
+    }
+    end
+}
+
+/// First offset in `d[from..end]` equal to `\0`, `\n`, `a`, `b`, or `c`.
+@inline @overflow(wrap)
+priv fn find_nn3(d: [u8], from: u64, end: u64, a: u8, b: u8, c: u8) -> u64 requires from <= end && end <= d.len ensures |r| r >= from && r <= end {
+    let i: u64 = from
+    if i + 32u64 <= end {
+        let vz: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+        let vn: simd<u8, 32> = std.simd.u8x32.splat(10u8)
+        let va: simd<u8, 32> = std.simd.u8x32.splat(a)
+        let vb: simd<u8, 32> = std.simd.u8x32.splat(b)
+        let vc: simd<u8, 32> = std.simd.u8x32.splat(c)
+        while i + 32u64 <= end {
+            let v: simd<u8, 32> = std.simd.u8x32.load(d, i)
+            let m: u32 = (((v == vz) | (v == vn)) | ((v == va) | (v == vb)) | (v == vc)).bitmask()
+            if m != 0u32 { return i + m.trailing_zeros().to_u64() }
+            i = i + 32u64
+        }
+    }
+    let pa: u64 = splat(a)
+    let pb: u64 = splat(b)
+    let pc: u64 = splat(c)
+    while i + 8u64 <= end {
+        let w: u64 = std.bytes.load_u64_le(d, i)
+        let m: u64 = (z_raw(w) | b_raw(w, PAT_NL) | b_raw(w, pa) | b_raw(w, pb) | b_raw(w, pc)) & HIGHS
+        if m != 0u64 { return i + first_hit(m) }
+        i = i + 8u64
+    }
+    while i < end {
+        let x: u8 = d[i]
+        if x == 10u8 || x == 0u8 || x == a || x == b || x == c { return i }
+        i = i + 1u64
+    }
+    end
+}
+
+/// First offset in `d[from..end]` equal to `\0`, `\n`, `a`, `b`, `c`, or `e`.
+@inline @overflow(wrap)
+priv fn find_nn4(d: [u8], from: u64, end: u64, a: u8, b: u8, c: u8, e: u8) -> u64 requires from <= end && end <= d.len ensures |r| r >= from && r <= end {
+    let i: u64 = from
+    if i + 32u64 <= end {
+        let vz: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+        let vn: simd<u8, 32> = std.simd.u8x32.splat(10u8)
+        let va: simd<u8, 32> = std.simd.u8x32.splat(a)
+        let vb: simd<u8, 32> = std.simd.u8x32.splat(b)
+        let vc: simd<u8, 32> = std.simd.u8x32.splat(c)
+        let ve: simd<u8, 32> = std.simd.u8x32.splat(e)
+        while i + 32u64 <= end {
+            let v: simd<u8, 32> = std.simd.u8x32.load(d, i)
+            let m: u32 = (((v == vz) | (v == vn)) | ((v == va) | (v == vb)) | ((v == vc) | (v == ve))).bitmask()
+            if m != 0u32 { return i + m.trailing_zeros().to_u64() }
+            i = i + 32u64
+        }
+    }
+    let pa: u64 = splat(a)
+    let pb: u64 = splat(b)
+    let pc: u64 = splat(c)
+    let pe: u64 = splat(e)
+    while i + 8u64 <= end {
+        let w: u64 = std.bytes.load_u64_le(d, i)
+        let m: u64 = (z_raw(w) | b_raw(w, PAT_NL) | b_raw(w, pa) | b_raw(w, pb) | b_raw(w, pc) | b_raw(w, pe)) & HIGHS
+        if m != 0u64 { return i + first_hit(m) }
+        i = i + 8u64
+    }
+    while i < end {
+        let x: u8 = d[i]
+        if x == 10u8 || x == 0u8 || x == a || x == b || x == c || x == e { return i }
+        i = i + 1u64
+    }
+    end
+}
+@inline priv fn line_lead(s: LineStyle) -> u8 {
+    match s { LineStyle.None => 0u8, LineStyle.Slash => 47u8, LineStyle.Hash => 35u8, LineStyle.Dash => 45u8, LineStyle.Semi => 59u8, LineStyle.Percent => 37u8 }
+}
+@inline priv fn block_leads(b: BlockStyle) -> (u8, u8) {
+    match b { BlockStyle.None => (0u8, 0u8), BlockStyle.SlashStar => (47u8, 42u8), BlockStyle.Html => (60u8, 45u8), BlockStyle.BraceDash => (123u8, 45u8), BlockStyle.ParenStar => (40u8, 42u8), BlockStyle.Lua => (45u8, 93u8) }
+}
+@inline @overflow(wrap) priv fn at_line(d: [u8], i: u64, end: u64, s: LineStyle) -> bool {
+    match s {
+        LineStyle.None => false, LineStyle.Hash => d[i] == 35u8, LineStyle.Semi => d[i] == 59u8, LineStyle.Percent => d[i] == 37u8,
+        LineStyle.Slash => i + 1u64 < end && d[i] == 47u8 && d[i + 1u64] == 47u8,
+        LineStyle.Dash => i + 1u64 < end && d[i] == 45u8 && d[i + 1u64] == 45u8,
+    }
+}
+
+/// Checks a Lua `[=*[` opener at `pos` (`d[pos] == '['`). Returns `(kind, eq_count)` where
+/// `kind` is `1` (matched), `0` (not an opener), or `2` (incomplete at `end`, retry next chunk).
+@overflow(wrap)
+priv fn lua_bracket_open(d: [u8], pos: u64, end: u64) -> (u8, u32) requires pos <= end && end <= d.len {
+    if pos >= end || d[pos] != 91u8 { return (0u8, 0u32) }
+    let k: u64 = pos + 1u64
+    while k < end && d[k] == 61u8 && k - (pos + 1u64) < MAX_RAW_HASHES { k = k + 1u64 }
+    if k >= end { return (2u8, 0u32) }
+    if d[k] == 91u8 { (1u8, (k - (pos + 1u64)).to_u32()) } else { (0u8, 0u32) }
+}
+
+@overflow(wrap)
+priv fn lua_bracket_close(d: [u8], pos: u64, end: u64, eq: u32) -> bool requires pos <= end && end <= d.len {
+    let need: u64 = eq.to_u64()
+    if pos + 1u64 + need >= end || d[pos] != 93u8 || d[pos + 1u64 + need] != 93u8 { return false }
+    for h in 1..(need + 1u64) { if d[pos + h] != 61u8 { return false } }
+    true
+}
+
+@inline @overflow(wrap) priv fn open_len(d: [u8], i: u64, end: u64, b: BlockStyle) -> u64 {
+    match b {
+        BlockStyle.None => 0u64,
+        BlockStyle.SlashStar => if i + 1u64 < end && d[i] == 47u8 && d[i + 1u64] == 42u8 { 2u64 } else { 0u64 },
+        BlockStyle.BraceDash => if i + 1u64 < end && d[i] == 123u8 && d[i + 1u64] == 45u8 { 2u64 } else { 0u64 },
+        BlockStyle.ParenStar => if i + 1u64 < end && d[i] == 40u8 && d[i + 1u64] == 42u8 { 2u64 } else { 0u64 },
+        BlockStyle.Html => if i + 3u64 < end && d[i] == 60u8 && d[i + 1u64] == 33u8 && d[i + 2u64] == 45u8 && d[i + 3u64] == 45u8 { 4u64 } else { 0u64 },
+        BlockStyle.Lua => 0u64,
+    }
+}
+@inline priv fn close_len(d: [u8], i: u64, end: u64, b: BlockStyle, eq: u32) -> u64 {
+    match b {
+        BlockStyle.None => 0u64,
+        BlockStyle.SlashStar => if i + 1u64 < end && d[i] == 42u8 && d[i + 1u64] == 47u8 { 2u64 } else { 0u64 },
+        BlockStyle.BraceDash => if i + 1u64 < end && d[i] == 45u8 && d[i + 1u64] == 125u8 { 2u64 } else { 0u64 },
+        BlockStyle.ParenStar => if i + 1u64 < end && d[i] == 42u8 && d[i + 1u64] == 41u8 { 2u64 } else { 0u64 },
+        BlockStyle.Lua => if lua_bracket_close(d, i, end, eq) { 2u64 + eq.to_u64() } else { 0u64 },
+        BlockStyle.Html => if i + 2u64 < end && d[i] == 45u8 && d[i + 1u64] == 45u8 && d[i + 2u64] == 62u8 { 3u64 } else { 0u64 },
+    }
+}
+
+@inline priv fn min_open_need(b: BlockStyle) -> u64 {
+    match b { BlockStyle.None => 1u64, BlockStyle.Html | BlockStyle.Lua => 4u64, _ => 2u64 }
+}
+@inline priv fn min_close_need(b: BlockStyle, eq: u32) -> u64 {
+    match b { BlockStyle.None => 1u64, BlockStyle.Html => 3u64, BlockStyle.Lua => 2u64 + eq.to_u64(), _ => 2u64 }
+}
+
+priv fn skip_char(d: [u8], i: u64, end: u64) -> u64 {
+    if i + 2u64 < end && d[i + 1u64] != 92u8 && d[i + 1u64] != 39u8 && d[i + 1u64] != 10u8 && d[i + 1u64] != 0u8 && d[i + 2u64] == 39u8 {
+        return i + 3u64
+    }
+    if i + 3u64 < end && d[i + 1u64] == 92u8 && d[i + 2u64] != 10u8 && d[i + 2u64] != 0u8 {
+        let lim: u64 = if i + 13u64 < end { i + 13u64 } else { end }
+        for k in (i + 3u64)..lim {
+            let b: u8 = d[k]
+            if b == '\'' { return k + 1u64 }
+            if b == '\n' || b == 0u8 || is_ws(b) { break }
+        }
+    } else if i + 2u64 < end && d[i + 1u64] >= 128u8 {
+        let lim: u64 = if i + 6u64 < end { i + 6u64 } else { end }
+        for k in (i + 2u64)..lim {
+            let b: u8 = d[k]
+            if b == '\'' { return k + 1u64 }
+            if b == '\n' || b == 0u8 { break }
+        }
+    }
+    i + 1u64
+}
+
+@inline(always) @overflow(wrap)
+priv fn byte_before(d: [u8], pos: u64, line_lo: u64, start: u64, prev: u8) -> u8 {
+    if pos > line_lo { d[pos - 1u64] } else if pos == start { prev } else { ' ' }
+}
+
+@inline @overflow(wrap)
+priv fn ident_before(d: [u8], pos: u64, line_lo: u64, start: u64, prev: u8) -> bool {
+    is_ident(byte_before(d, pos, line_lo, start, prev))
+}
+
+priv fn is_js_quote_kw(w: [u8]) -> bool {
+    match w.len {
+        2u64 => std.bytes.eq(w, b"in") || std.bytes.eq(w, b"of") || std.bytes.eq(w, b"as"),
+        3u64 => std.bytes.eq(w, b"new"),
+        4u64 => std.bytes.eq(w, b"case") || std.bytes.eq(w, b"void") || std.bytes.eq(w, b"else") || std.bytes.eq(w, b"from"),
+        5u64 => std.bytes.eq(w, b"throw") || std.bytes.eq(w, b"yield") || std.bytes.eq(w, b"await"),
+        6u64 => std.bytes.eq(w, b"return") || std.bytes.eq(w, b"typeof") || std.bytes.eq(w, b"delete") || std.bytes.eq(w, b"export") || std.bytes.eq(w, b"import"),
+        7u64 => std.bytes.eq(w, b"default") || std.bytes.eq(w, b"extends"),
+        9u64 => std.bytes.eq(w, b"satisfies"),
+        10u64 => std.bytes.eq(w, b"instanceof"),
+        _ => false,
+    }
+}
+
+@overflow(wrap)
+priv fn js_kw_before(d: [u8], hit: u64, line_lo: u64, start: u64, st: ScanState) -> bool {
+    let p: u64 = hit
+    while p > line_lo && is_js_ident(d[p - 1u64]) && hit - p < 11u64 { p = p - 1u64 }
+    let local_len: u64 = hit - p
+    if local_len >= 11u64 { return false }
+    if p > start { return is_js_quote_kw(d[p..hit]) }
+    let prev_len: u64 = st.ident_len.to_u64()
+    let total: u64 = prev_len + local_len
+    if total > 10u64 { return false }
+    let buf: [u8; 10] = [0u8; 10]
+    for h in 0..prev_len { buf[h] = st.ident_buf[h] }
+    for h in 0..local_len { buf[prev_len + h] = d[start + h] }
+    is_js_quote_kw(buf[0..total])
+}
+
+@overflow(wrap)
+priv fn save_ident_tail(d: [u8], start: u64, line_lo: u64, end: u64, mut st: ScanState) {
+    let p: u64 = end
+    while p > line_lo && is_js_ident(d[p - 1u64]) && end - p < 11u64 { p = p - 1u64 }
+    let local_len: u64 = end - p
+    if local_len >= 11u64 { st.ident_len = 11u8; return }
+    if p == start {
+        let prev_len: u64 = st.ident_len.to_u64()
+        let total: u64 = prev_len + local_len
+        if total > 10u64 { st.ident_len = 11u8; return }
+        for h in 0..local_len { st.ident_buf[prev_len + h] = d[start + h] }
+        st.ident_len = total.to_u8()
+    } else {
+        for h in 0..local_len { st.ident_buf[h] = d[p + h] }
+        st.ident_len = local_len.to_u8()
+    }
+}
+
+const RX_STACK_CAP: u8 = 32u8
+const SC_NONE: u8 = 0u8
+const SC_BRACE_BLOCK: u8 = 1u8
+const SC_BRACE_EXPR: u8 = 2u8
+const SC_PAREN_EXPR: u8 = 3u8
+const SC_PAREN_FN_EXPR: u8 = 4u8
+const SC_PAREN_CTRL: u8 = 5u8
+const SC_PAREN_FOR_LHS: u8 = 6u8
+const SC_BRACKET: u8 = 7u8
+const SC_JSX_TAG: u8 = 8u8
+const SC_JSX_SELF: u8 = 9u8
+const SC_JSX_CLOSE: u8 = 10u8
+const SC_JSX_CHILD: u8 = 11u8
+const SC_TYPE_ANGLE: u8 = 12u8
+const SC_PAREN_CLASS_EXT: u8 = 13u8
+const SC_OVER: u8 = 15u8
+const FL_IN_CASE: u8 = 1u8
+
+@inline(always) fn is_open_jsx_frame(v: u8) -> bool {
+    v == SC_JSX_TAG || v == SC_JSX_SELF || v == SC_JSX_CLOSE || v == SC_TYPE_ANGLE
+}
+
+@inline @overflow(wrap) fn rx_top(rx: JsRegex) -> u8 {
+    if rx.over > 0u8 { return SC_OVER }
+    if rx.depth == 0u8 || rx.depth > RX_STACK_CAP { return SC_NONE }
+    let idx: u64 = (rx.depth - 1u8).to_u64()
+    let byte: u8 = rx.stack[idx >> 1u64]
+    if (idx & 1u64) == 0u64 { byte & 15u8 } else { byte >> 4u8 }
+}
+
+@inline @overflow(wrap) fn rx_set_top(mut rx: JsRegex, v: u8) {
+    if rx.over > 0u8 || rx.depth == 0u8 || rx.depth > RX_STACK_CAP { return }
+    let idx: u64 = (rx.depth - 1u8).to_u64()
+    let si: u64 = idx >> 1u64
+    let cur: u8 = rx.stack[si]
+    let nv: u8 = v & 15u8
+    rx.stack[si] = if (idx & 1u64) == 0u64 { (cur & 240u8) | nv } else { (cur & 15u8) | (nv << 4u8) }
+}
+
+@inline(always) fn rx_is_allow(ctx: RegexCtx) -> bool {
+    match ctx {
+        RegexCtx.AllowStmt | RegexCtx.AllowExpr | RegexCtx.Eq
+            | RegexCtx.Plus | RegexCtx.Minus | RegexCtx.Ques | RegexCtx.Lt => true,
+        _ => false,
+    }
+}
+
+priv fn build_js_cls() -> [u8; 256] {
+    let t: [u8; 256] = [22u8; 256]
+    t[32u64] = 0u8; t[9u64] = 0u8; t[13u64] = 0u8; t[11u64] = 0u8; t[12u64] = 0u8
+    for i in 48u64..58u64 { t[i] = 1u8 }
+    for i in 65u64..91u64 { t[i] = 1u8 }
+    for i in 97u64..123u64 { t[i] = 1u8 }
+    for i in 128u64..256u64 { t[i] = 1u8 }
+    t[95u64] = 1u8; t[36u64] = 1u8
+    t[43u64] = 2u8; t[45u64] = 3u8; t[63u64] = 4u8; t[46u64] = 5u8
+    t[61u64] = 6u8; t[62u64] = 7u8; t[60u64] = 8u8; t[123u64] = 9u8
+    t[125u64] = 10u8; t[40u64] = 11u8; t[41u64] = 12u8; t[91u64] = 13u8
+    t[93u64] = 14u8; t[59u64] = 15u8; t[44u64] = 16u8; t[58u64] = 17u8
+    t[33u64] = 18u8; t[42u64] = 19u8
+    t[37u64] = 20u8; t[38u64] = 20u8; t[124u64] = 20u8; t[94u64] = 20u8; t[126u64] = 20u8
+    t[35u64] = 21u8
+    t[0u64] = 23u8; t[10u64] = 24u8; t[47u64] = 25u8; t[34u64] = 26u8; t[39u64] = 27u8; t[96u64] = 28u8
+    t
+}
+priv const JS_CLS: [u8; 256] = build_js_cls()
+
+/// Classifies a JS/TS keyword (`d[lo..lo+n]`, `n in 2..=10, n != 9`) without loops (`0` = ordinary).
+@inline(always) @overflow(wrap)
+priv fn js_kw_tag(d: [u8], lo: u64, n: u64) -> u8 requires lo + n <= d.len {
+    let b0: u8 = d[lo]
+    if n == 10u64 {
+        return if b0 == 105u8 && std.bytes.load_u64_le(d, lo) == 0x65636e6174736e69u64
+            && d[lo + 8u64] == 111u8 && d[lo + 9u64] == 102u8 { 1u8 } else { 0u8 }
+    }
+    if b0 < 97u8 || b0 > 121u8 { return 0u8 }
+    let key: u64 = if lo + 8u64 <= d.len {
+        std.bytes.load_u64_le(d, lo) & ((1u64 << (n << 3u64)) - 1u64)
+    } else {
+        let k: u64 = 0u64
+        let j: u64 = n
+        while j > 0u64 { j = j - 1u64; k = (k << 8u64) | d[lo + j].to_u64() }
+        k
+    }
+    // Note: when n == 8, 1u64 << 64 wraps to 0 on x86_64 unless masked — handle n == 8 directly below.
+    let key8: u64 = if n == 8u64 { std.bytes.load_u64_le(d, lo) } else { key }
+    match key8 {
+        0x6e69u64 => 2u8, // in
+        0x666fu64 => 3u8, // of
+        0x6f64u64 | 0x797274u64 | 0x65736c65u64 | 0x796c6c616e6966u64 => 4u8, // do, try, else, finally
+        0x6669u64 | 0x68746977u64 | 0x656c696877u64 | 0x686374697773u64 => 5u8, // if, with, while, switch
+        0x726f66u64 => 6u8, // for
+        0x726176u64 | 0x74736e6f63u64 => 7u8, // var, const
+        0x74656cu64 => 8u8, // let
+        0x65736163u64 => 9u8, // case
+        0x6863746163u64 => 10u8, // catch
+        0x7469617761u64 => 11u8, // await
+        0x636e797361u64 => 12u8, // async
+        0x7373616c63u64 => 13u8, // class
+        0x74726f707865u64 => 14u8, // export
+        0x746c7561666564u64 => 15u8, // default
+        0x73646e65747865u64 => 16u8, // extends
+        0x6e6f6974636e7566u64 => 17u8, // function
+        0x77656eu64 | 0x64696f76u64 | 0x776f726874u64 | 0x646c656979u64
+            | 0x6574656c6564u64 | 0x6e7275746572u64 | 0x666f65707974u64 => 1u8, // new, void, throw, yield, delete, return, typeof
+        _ => 0u8,
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn rx_apply_kw(
+    tag: u8, from_stmt: bool, from_val: bool, prev_pend: RegexPend, top: u8, is_jsx: bool,
+) -> (RegexCtx, RegexPend, u8, u8) {
+    let ord_pend: RegexPend = if (prev_pend is RegexPend.FnExpr) || (prev_pend is RegexPend.ClassExpr) {
+        prev_pend
+    } else if from_stmt { RegexPend.LabelIdent } else { RegexPend.None }
+    let decl_ok: bool = from_stmt || (prev_pend is RegexPend.Export) || (prev_pend is RegexPend.ExportDefault)
+    match tag {
+        1u8 => (RegexCtx.AllowExpr, RegexPend.None, 255u8, 255u8),
+        2u8 => (RegexCtx.AllowExpr, RegexPend.None, if top == SC_PAREN_FOR_LHS { SC_PAREN_CTRL } else { 255u8 }, 255u8),
+        3u8 => if top == SC_PAREN_FOR_LHS && from_val && !(prev_pend is RegexPend.ForDecl) {
+            (RegexCtx.AllowExpr, RegexPend.None, SC_PAREN_CTRL, 255u8)
+        } else { (RegexCtx.Deny, ord_pend, 255u8, 255u8) },
+        4u8 => (RegexCtx.AllowStmt, RegexPend.None, 255u8, 255u8),
+        5u8 => (RegexCtx.Deny, RegexPend.Ctrl, 255u8, 255u8),
+        6u8 => (RegexCtx.Deny, RegexPend.CtrlFor, 255u8, 255u8),
+        7u8 => (RegexCtx.Deny, if top == SC_PAREN_FOR_LHS && !from_val { RegexPend.ForDecl } else { RegexPend.None }, 255u8, 255u8),
+        8u8 => if top == SC_PAREN_FOR_LHS && !from_val { (RegexCtx.Deny, RegexPend.ForDecl, 255u8, 255u8) } else { (RegexCtx.Deny, ord_pend, 255u8, 255u8) },
+        9u8 => (RegexCtx.AllowExpr, RegexPend.None, 255u8, if top == SC_NONE || top == SC_BRACE_BLOCK { FL_IN_CASE } else { 255u8 }),
+        10u8 => (RegexCtx.AllowStmt, RegexPend.Ctrl, 255u8, 255u8),
+        11u8 => (RegexCtx.AllowExpr, if prev_pend is RegexPend.CtrlFor { RegexPend.CtrlFor } else { RegexPend.None }, 255u8, 255u8),
+        12u8 => if decl_ok { (RegexCtx.Deny, RegexPend.AsyncStmt, 255u8, 255u8) } else { (RegexCtx.Deny, ord_pend, 255u8, 255u8) },
+        13u8 => (RegexCtx.Deny, if !decl_ok { RegexPend.ClassExpr } else { RegexPend.None }, 255u8, 255u8),
+        14u8 => if from_stmt { (RegexCtx.AllowStmt, RegexPend.Export, 255u8, 255u8) } else { (RegexCtx.Deny, RegexPend.None, 255u8, 255u8) },
+        15u8 => (RegexCtx.AllowExpr, if prev_pend is RegexPend.Export { RegexPend.ExportDefault } else { RegexPend.DefaultKw }, 255u8, 255u8),
+        16u8 => if is_jsx && top == SC_JSX_TAG { (RegexCtx.Deny, RegexPend.JsxExtends, 255u8, 255u8) } else { (RegexCtx.Deny, ord_pend, 255u8, 255u8) },
+        _ => (RegexCtx.Deny, if !(decl_ok || (prev_pend is RegexPend.AsyncStmt)) { RegexPend.FnExpr } else { RegexPend.None }, 255u8, 255u8),
+    }
+}
+
+/// Finalizes any in-progress identifier or multi-byte operator at whitespace or a comment.
+@overflow(wrap) priv fn rx_finish_ident_buf(mut rx: JsRegex, is_jsx: bool) {
+    let prev_ctx: RegexCtx = rx.ctx
+    let prev_pend: RegexPend = rx.pend
+    let buf: [u8; 10] = rx.buf
+    let n: u64 = rx.len.to_u64()
+    rx.len = 0u8
+    let from_stmt: bool = prev_ctx is RegexCtx.IdentStmt
+    let tag: u8 = if n >= 2u64 && n <= 10u64 && n != 9u64 { js_kw_tag(buf[0..10], 0u64, n) } else { 0u8 }
+    if tag == 0u8 {
+        rx.ctx = RegexCtx.Deny
+        rx.pend = if (prev_pend is RegexPend.FnExpr) || (prev_pend is RegexPend.ClassExpr) { prev_pend }
+            else if from_stmt && n <= 10u64 { RegexPend.LabelIdent } else { RegexPend.None }
+        return
+    }
+    let (nc, np, st, sf) = rx_apply_kw(tag, from_stmt, prev_ctx is RegexCtx.IdentVal, prev_pend, rx_top(rx), is_jsx)
+    rx.ctx = nc; rx.pend = np
+    if st != 255u8 { rx_set_top(mut rx, st) }
+    if sf != 255u8 { rx.flags = sf }
+}
+
+@inline(always) @overflow(wrap) priv fn js_regex_finish_tok(mut rx: JsRegex, is_jsx: bool) {
+    match rx.ctx {
+        RegexCtx.IdentStmt | RegexCtx.IdentExpr | RegexCtx.IdentVal => rx_finish_ident_buf(mut rx, is_jsx),
+        RegexCtx.IdentLong => {
+            rx.len = 0u8; rx.ctx = RegexCtx.Deny
+            if !(rx.pend is RegexPend.FnExpr) && !(rx.pend is RegexPend.ClassExpr) { rx.pend = RegexPend.None }
+        },
+        RegexCtx.Plus | RegexCtx.Minus | RegexCtx.Eq | RegexCtx.Ques | RegexCtx.Lt => { rx.ctx = RegexCtx.AllowExpr },
+        RegexCtx.AfterLt => if rx_top(rx) == SC_JSX_CHILD { rx.ctx = RegexCtx.AllowExpr },
+        _ => {},
+    }
+}
+
+@inline(always) @overflow(wrap) priv fn rx_pack_save(mut rx: JsRegex, lo: u64, hi: u64, depth: u8, over: u8) {
+    rx.depth = depth; rx.over = over
+    rx.stack[0u64] = (lo & 255u64).to_u8(); rx.stack[1u64] = ((lo >> 8u64) & 255u64).to_u8()
+    rx.stack[2u64] = ((lo >> 16u64) & 255u64).to_u8(); rx.stack[3u64] = ((lo >> 24u64) & 255u64).to_u8()
+    rx.stack[4u64] = ((lo >> 32u64) & 255u64).to_u8(); rx.stack[5u64] = ((lo >> 40u64) & 255u64).to_u8()
+    rx.stack[6u64] = ((lo >> 48u64) & 255u64).to_u8(); rx.stack[7u64] = ((lo >> 56u64) & 255u64).to_u8()
+    if depth > 16u8 {
+        rx.stack[8u64] = (hi & 255u64).to_u8(); rx.stack[9u64] = ((hi >> 8u64) & 255u64).to_u8()
+        rx.stack[10u64] = ((hi >> 16u64) & 255u64).to_u8(); rx.stack[11u64] = ((hi >> 24u64) & 255u64).to_u8()
+        rx.stack[12u64] = ((hi >> 32u64) & 255u64).to_u8(); rx.stack[13u64] = ((hi >> 40u64) & 255u64).to_u8()
+        rx.stack[14u64] = ((hi >> 48u64) & 255u64).to_u8(); rx.stack[15u64] = ((hi >> 56u64) & 255u64).to_u8()
+    }
+}
+
+@inline(always) @overflow(wrap) priv fn reg_top(lo: u64, hi: u64, depth: u8, over: u8) -> u8 {
+    if over > 0u8 { return SC_OVER }
+    if depth == 0u8 || depth > RX_STACK_CAP { return SC_NONE }
+    let idx: u64 = (depth - 1u8).to_u64()
+    if idx < 16u64 { ((lo >> (idx << 2u64)) & 15u64).to_u8() } else { ((hi >> ((idx - 16u64) << 2u64)) & 15u64).to_u8() }
+}
+
+@inline(always) @overflow(wrap) priv fn reg_set(lo: u64, hi: u64, depth: u8, over: u8, v: u8) -> (u64, u64) {
+    if over > 0u8 || depth == 0u8 || depth > RX_STACK_CAP { return (lo, hi) }
+    let idx: u64 = (depth - 1u8).to_u64()
+    let nv: u64 = (v & 15u8).to_u64()
+    if idx < 16u64 { let sh: u64 = idx << 2u64; ((lo & ~(15u64 << sh)) | (nv << sh), hi) }
+    else { let sh: u64 = (idx - 16u64) << 2u64; (lo, (hi & ~(15u64 << sh)) | (nv << sh)) }
+}
+
+@inline(always) @overflow(wrap) priv fn reg_push(lo: u64, hi: u64, depth: u8, over: u8, v: u8, trk: bool) -> (u64, u64, u8, u8, u8) {
+    if over == 0u8 && depth < RX_STACK_CAP {
+        let idx: u64 = depth.to_u64()
+        let nv: u64 = (v & 15u8).to_u64()
+        if idx < 16u64 { let sh: u64 = idx << 2u64; ((lo & ~(15u64 << sh)) | (nv << sh), hi, depth + 1u8, over, nv.to_u8()) }
+        else { let sh: u64 = (idx - 16u64) << 2u64; (lo, (hi & ~(15u64 << sh)) | (nv << sh), depth + 1u8, over, nv.to_u8()) }
+    } else if trk && over < 255u8 { (lo, hi, depth, over + 1u8, SC_OVER) }
+    else { (lo, hi, depth, over, reg_top(lo, hi, depth, over)) }
+}
+
+@inline(always) @overflow(wrap) priv fn rx_fin_op(ctx: RegexCtx, top: u8) -> RegexCtx {
+    match ctx {
+        RegexCtx.Plus | RegexCtx.Minus | RegexCtx.Eq | RegexCtx.Ques | RegexCtx.Lt => RegexCtx.AllowExpr,
+        RegexCtx.AfterLt => if top == SC_JSX_CHILD { RegexCtx.AllowExpr } else { ctx },
+        _ => ctx,
+    }
+}
+
+/// Loads and saves `ScanAux.Js` around `Cursor.scan_js_fast`.
+priv fn Cursor.scan_js_entry(mut k: Cursor, d: [u8], lx: Lexer, mut st: ScanState) -> Step
+    requires lx.end <= d.len {
+    let rx: JsRegex = match st.aux { ScanAux.Js { r } => r, _ => js_regex_init() }
+    let s: Step = k.scan_js_fast(d, lx, st, mut rx)
+    if lx.partial || (s is Step.Go) { st.aux = ScanAux.Js { r: rx } } else { st.aux = ScanAux.None }
+    s
+}
+
+/// Fused single-pass `Phase.Code` scanner for JS/TS/JSX/TSX (`F_JS_REGEX`, `Slash`/`SlashStar`,
+/// `QUOTES | F_BT`), keeping `JsRegex` scope/token state in registers across newlines, comments,
+/// single-line strings, and divisions.
+@overflow(wrap)
+priv fn Cursor.scan_js_fast(mut k: Cursor, d: [u8], lx: Lexer, st: ScanState, mut rx: JsRegex) -> Step
+    requires lx.end <= d.len {
+    let end: u64 = lx.end
+    let is_jsx: bool = has_flag(lx.spec, F_SQ_JS_KW)
+    let i: u64 = k.i
+    // Finish any identifier split across the previous partial chunk once before entering the loop.
+    let c0: RegexCtx = rx.ctx
+    if (c0 is RegexCtx.IdentStmt) || (c0 is RegexCtx.IdentExpr) || (c0 is RegexCtx.IdentVal) || (c0 is RegexCtx.IdentLong) {
+        let saw: bool = false
+        while i < end && JS_CLS[d[i].to_u64()] == 1u8 {
+            saw = true
+            if !(rx.ctx is RegexCtx.IdentLong) {
+                let n: u64 = rx.len.to_u64()
+                if n < 10u64 { rx.buf[n] = d[i]; rx.len = (n + 1u64).to_u8() }
+                else { rx.len = 0u8; rx.ctx = RegexCtx.IdentLong }
+            }
+            i = i + 1u64
+        }
+        if saw {
+            if k.line is LineKind.Start || k.line is LineKind.Blank { k.line = LineKind.Code }
+        }
+        if i >= end { k.i = end; return Step.Stop }
+        js_regex_finish_tok(mut rx, is_jsx)
+    }
+    let ctx: RegexCtx = rx.ctx
+    let pend: RegexPend = rx.pend
+    let flags: u8 = rx.flags
+    let depth: u8 = rx.depth
+    let over: u8 = rx.over
+    let st_lo: u64 = if depth > 0u8 { std.bytes.load_u64_le(rx.stack[..], 0u64) } else { 0u64 }
+    let st_hi: u64 = if depth > 16u8 { std.bytes.load_u64_le(rx.stack[..], 8u64) } else { 0u64 }
+    let top: u8 = reg_top(st_lo, st_hi, depth, over)
+    let dirty: bool = false
+    let res: Step = Step.Stop
+    while i < end {
+        let b: u8 = d[i]
+        let cls: u8 = JS_CLS[b.to_u64()]
+        if cls == 0u8 {
+            if k.line is LineKind.Start { k.line = LineKind.Blank }
+            i = i + 1u64
+            while i < end && JS_CLS[d[i].to_u64()] == 0u8 { i = i + 1u64 }
+            ctx = rx_fin_op(ctx, top)
+            continue
+        }
+        if cls == 1u8 {
+            if k.line is LineKind.Start || k.line is LineKind.Blank { k.line = LineKind.Code; k.line_lo = i; k.seg_lo = i }
+            else { k.line = LineKind.Code }
+            let id_lo: u64 = i
+            i = i + 1u64
+            while i < end && JS_CLS[d[i].to_u64()] == 1u8 { i = i + 1u64 }
+            let n: u64 = i - id_lo
+            if ctx is RegexCtx.Dot {
+                if i < end || !lx.partial {
+                    ctx = RegexCtx.Deny
+                    if !(pend is RegexPend.FnExpr) && !(pend is RegexPend.ClassExpr) { pend = RegexPend.None }
+                } else { rx.len = 0u8; ctx = RegexCtx.IdentLong }
+                continue
+            }
+            let from_stmt: bool = false
+            let from_val: bool = false
+            if ctx is RegexCtx.AfterLt {
+                if b < '0' || b > '9' {
+                    let (nl, nh, nd, no, nt) = reg_push(st_lo, st_hi, depth, over, SC_JSX_TAG, false)
+                    st_lo = nl; st_hi = nh; depth = nd; over = no; top = nt; dirty = true
+                    pend = RegexPend.None
+                }
+            } else {
+                if is_jsx && (pend is RegexPend.JsxExtends) && top == SC_JSX_TAG {
+                    let (nl, nh) = reg_set(st_lo, st_hi, depth, over, SC_TYPE_ANGLE)
+                    st_lo = nl; st_hi = nh; top = SC_TYPE_ANGLE; dirty = true; pend = RegexPend.None
+                }
+                from_stmt = (ctx is RegexCtx.AllowStmt) || (ctx is RegexCtx.DenyNl)
+                from_val = ctx is RegexCtx.Deny
+            }
+            if i >= end && lx.partial {
+                if n <= 10u64 {
+                    let h: u64 = 0u64
+                    while h < n { rx.buf[h] = d[id_lo + h]; h = h + 1u64 }
+                    rx.len = n.to_u8()
+                    ctx = if from_stmt { RegexCtx.IdentStmt } else if from_val { RegexCtx.IdentVal } else { RegexCtx.IdentExpr }
+                } else { rx.len = 0u8; ctx = RegexCtx.IdentLong }
+                break
+            }
+            let tag: u8 = if n >= 2u64 && n <= 10u64 && n != 9u64 { js_kw_tag(d, id_lo, n) } else { 0u8 }
+            if tag == 0u8 {
+                ctx = RegexCtx.Deny
+                if !(pend is RegexPend.FnExpr) && !(pend is RegexPend.ClassExpr) {
+                    pend = if from_stmt && n <= 10u64 { RegexPend.LabelIdent } else { RegexPend.None }
+                }
+            } else {
+                let (nc, np, stv, sfv) = rx_apply_kw(tag, from_stmt, from_val, pend, top, is_jsx)
+                ctx = nc; pend = np
+                if stv != 255u8 { let (nl, nh) = reg_set(st_lo, st_hi, depth, over, stv); st_lo = nl; st_hi = nh; top = reg_top(st_lo, st_hi, depth, over); dirty = true }
+                if sfv != 255u8 { flags = sfv }
+            }
+            continue
+        }
+        if cls == 24u8 {
+            ctx = rx_fin_op(ctx, top)
+            if (ctx is RegexCtx.Deny) && over == 0u8 && (top == SC_NONE || top == SC_BRACE_BLOCK) { ctx = RegexCtx.DenyNl }
+            k.newline(i); i = i + 1u64
+            continue
+        }
+        if cls == 23u8 { return Step.Binary }
+        if cls == 25u8 {
+            if need_defer(lx.partial, i, lx.start, end, 2u64) { break }
+            if i + 1u64 < end && d[i + 1u64] == 42u8 {
+                ctx = rx_fin_op(ctx, top)
+                k.line = mark_comment(k.line)
+                let bp: u64 = i + 2u64
+                let bdone: bool = false
+                while bp < end {
+                    if k.line is LineKind.Start { k.line = LineKind.Blank }
+                    let bh: u64 = find_nn1(d, bp, end, 42u8)
+                    if bh > bp && (k.line is LineKind.Blank) && has_non_ws(d, bp, bh) { k.line = LineKind.Comment }
+                    if bh >= end { bp = end; break }
+                    let bb: u8 = d[bh]
+                    if bb == 0u8 { return Step.Binary }
+                    if bb == 10u8 { k.newline(bh); bp = bh + 1u64; continue }
+                    if bh + 1u64 >= end { bp = bh; break }
+                    k.line = mark_comment(k.line)
+                    if d[bh + 1u64] == 47u8 { i = bh + 2u64; k.seg_lo = i; bdone = true; break }
+                    bp = bh + 1u64
+                }
+                if bdone { continue }
+                k.phase = Phase.Block { depth: 1u32 }; i = bp
+                res = Step.Go; break
+            }
+            if i + 1u64 < end && d[i + 1u64] == 47u8 {
+                k.line = mark_comment(k.line)
+                let nl: u64 = find_nl_or_nul(d, i + 2u64, end)
+                ctx = rx_fin_op(ctx, top)
+                if (ctx is RegexCtx.Deny) && over == 0u8 && (top == SC_NONE || top == SC_BRACE_BLOCK) { ctx = RegexCtx.DenyNl }
+                if nl >= end { k.phase = Phase.LineComment; i = end; res = Step.Go; break }
+                if d[nl] == 0u8 { return Step.Binary }
+                k.newline(nl); i = nl + 1u64
+                continue
+            }
+            k.line = LineKind.Code
+            if is_jsx && (ctx is RegexCtx.AfterLt) {
+                let (nl, nh, nd, no, nt) = reg_push(st_lo, st_hi, depth, over, SC_JSX_CLOSE, false)
+                st_lo = nl; st_hi = nh; depth = nd; over = no; top = nt; dirty = true
+                ctx = RegexCtx.AllowExpr; pend = RegexPend.None; i = i + 1u64
+                continue
+            }
+            ctx = rx_fin_op(ctx, top)
+            if is_jsx && (top == SC_JSX_TAG || top == SC_JSX_SELF || top == SC_JSX_CLOSE) {
+                if top == SC_JSX_TAG { let (nl, nh) = reg_set(st_lo, st_hi, depth, over, SC_JSX_SELF); st_lo = nl; st_hi = nh; top = SC_JSX_SELF; dirty = true }
+                ctx = RegexCtx.AllowExpr; pend = RegexPend.None; i = i + 1u64
+                continue
+            }
+            let open: bool = rx_is_allow(ctx)
+            pend = RegexPend.None
+            if open {
+                ctx = RegexCtx.Deny
+                let rp: u64 = i + 1u64
+                let in_cls: bool = false
+                while rp < end {
+                    let rb: u8 = d[rp]
+                    if rb == 47u8 && !in_cls { i = rp + 1u64; k.seg_lo = i; break }
+                    if rb == 92u8 {
+                        if rp + 1u64 >= end { k.phase = Phase.RegexEsc { in_class: in_cls }; i = end; res = Step.Go; break }
+                        let eb: u8 = d[rp + 1u64]
+                        if eb == 0u8 { return Step.Binary }
+                        if eb == 10u8 { k.newline(rp + 1u64); i = rp + 2u64; break }
+                        rp = rp + 2u64; continue
+                    }
+                    if rb == 10u8 { k.newline(rp); i = rp + 1u64; break }
+                    if rb == 0u8 { return Step.Binary }
+                    if rb == 91u8 { in_cls = true } else if rb == 93u8 { in_cls = false }
+                    rp = rp + 1u64
+                }
+                if res is Step.Go { break }
+                if rp >= end { i = end; k.phase = Phase.Regex { in_class: in_cls }; break }
+                continue
+            }
+            if top == SC_PAREN_FOR_LHS { let (nl, nh) = reg_set(st_lo, st_hi, depth, over, SC_PAREN_CTRL); st_lo = nl; st_hi = nh; top = SC_PAREN_CTRL; dirty = true }
+            ctx = RegexCtx.AllowExpr; i = i + 1u64
+            continue
+        }
+        if cls >= 26u8 {
+            if k.line is LineKind.Start || k.line is LineKind.Blank { k.line = LineKind.Code; k.line_lo = i; k.seg_lo = i }
+            else { k.line = LineKind.Code }
+            ctx = rx_fin_op(ctx, top)
+            if is_jsx && (pend is RegexPend.JsxExtends) && top == SC_JSX_TAG {
+                let (nl, nh) = reg_set(st_lo, st_hi, depth, over, SC_TYPE_ANGLE)
+                st_lo = nl; st_hi = nh; top = SC_TYPE_ANGLE; dirty = true
+            }
+            ctx = RegexCtx.Deny; rx.len = 0u8; pend = RegexPend.None
+            if cls == 27u8 && is_jsx {
+                let pb: u8 = byte_before(d, i, k.line_lo, lx.start, k.prev)
+                if is_js_ident(pb) && !js_kw_before(d, i, k.line_lo, lx.start, st) {
+                    i = i + 1u64; continue
+                }
+            }
+            let hit: u64 = find_nn2(d, i + 1u64, end, b, 92u8)
+            if hit < end && d[hit] == b { i = hit + 1u64; k.seg_lo = i; continue }
+            k.phase = Phase.Str { mode: if cls == 26u8 { StrMode.Double } else if cls == 27u8 { StrMode.Single } else { StrMode.Backtick } }
+            i = i + 1u64; res = Step.Go; break
+        }
+        if k.line is LineKind.Start || k.line is LineKind.Blank { k.line = LineKind.Code; k.line_lo = i; k.seg_lo = i }
+        else { k.line = LineKind.Code }
+        i = i + 1u64
+        if (ctx is RegexCtx.AfterLt) && cls != 7u8 { ctx = RegexCtx.AllowExpr }
+        let fin_ctx: RegexCtx = rx_fin_op(ctx, top)
+        if is_jsx && (pend is RegexPend.JsxExtends) && top == SC_JSX_TAG && cls != 6u8 && cls != 7u8
+            && !(cls == 2u8 && (ctx is RegexCtx.Plus)) && !(cls == 3u8 && (ctx is RegexCtx.Minus))
+            && !((cls == 4u8 || cls == 5u8) && (ctx is RegexCtx.Ques)) {
+            let (nl, nh) = reg_set(st_lo, st_hi, depth, over, SC_TYPE_ANGLE)
+            st_lo = nl; st_hi = nh; top = SC_TYPE_ANGLE; dirty = true; pend = RegexPend.None
+        }
+        match cls {
+            2u8 => {
+                if ctx is RegexCtx.Plus { ctx = RegexCtx.Deny }
+                else { if top == SC_PAREN_FOR_LHS { let (nl, nh) = reg_set(st_lo, st_hi, depth, over, SC_PAREN_CTRL); st_lo = nl; st_hi = nh; top = SC_PAREN_CTRL; dirty = true }; ctx = RegexCtx.Plus }
+                pend = RegexPend.None
+            },
+            3u8 => {
+                if ctx is RegexCtx.Minus { ctx = RegexCtx.Deny }
+                else { if top == SC_PAREN_FOR_LHS { let (nl, nh) = reg_set(st_lo, st_hi, depth, over, SC_PAREN_CTRL); st_lo = nl; st_hi = nh; top = SC_PAREN_CTRL; dirty = true }; ctx = RegexCtx.Minus }
+                pend = RegexPend.None
+            },
+            4u8 => {
+                if ctx is RegexCtx.Ques { if (flags & FL_IN_CASE) != 0u8 && (flags >> 2u8) > 0u8 { flags = flags - 4u8 }; ctx = RegexCtx.AllowExpr }
+                else { if top == SC_PAREN_FOR_LHS { let (nl, nh) = reg_set(st_lo, st_hi, depth, over, SC_PAREN_CTRL); st_lo = nl; st_hi = nh; top = SC_PAREN_CTRL; dirty = true }; if (flags & FL_IN_CASE) != 0u8 && (flags >> 2u8) < 63u8 { flags = flags + 4u8 }; ctx = RegexCtx.Ques }
+                pend = RegexPend.None
+            },
+            5u8 => {
+                if (ctx is RegexCtx.Ques) && (flags & FL_IN_CASE) != 0u8 && (flags >> 2u8) > 0u8 { flags = flags - 4u8 }
+                ctx = RegexCtx.Dot; if !(pend is RegexPend.ClassExpr) { pend = RegexPend.None }
+            },
+            6u8 => {
+                let was_eq: bool = ctx is RegexCtx.Eq
+                if top == SC_PAREN_FOR_LHS { let (nl, nh) = reg_set(st_lo, st_hi, depth, over, SC_PAREN_CTRL); st_lo = nl; st_hi = nh; top = SC_PAREN_CTRL; dirty = true }
+                ctx = if was_eq { RegexCtx.AllowExpr } else { RegexCtx.Eq }; pend = RegexPend.None
+            },
+            7u8 => {
+                let was_eq: bool = ctx is RegexCtx.Eq
+                let was_al: bool = ctx is RegexCtx.AfterLt
+                if was_eq {
+                    if top == SC_PAREN_FOR_LHS { let (nl, nh) = reg_set(st_lo, st_hi, depth, over, SC_PAREN_CTRL); st_lo = nl; st_hi = nh; top = SC_PAREN_CTRL; dirty = true }
+                    ctx = RegexCtx.AllowExpr; pend = RegexPend.Arrow
+                } else if is_jsx && was_al {
+                    let (nl, nh, nd, no, nt) = reg_push(st_lo, st_hi, depth, over, SC_JSX_CHILD, false)
+                    st_lo = nl; st_hi = nh; depth = nd; over = no; top = nt; dirty = true; ctx = RegexCtx.Deny; pend = RegexPend.None
+                } else if is_jsx && top == SC_JSX_TAG {
+                    let (nl, nh) = reg_set(st_lo, st_hi, depth, over, SC_JSX_CHILD); st_lo = nl; st_hi = nh; top = SC_JSX_CHILD; dirty = true; ctx = RegexCtx.Deny; pend = RegexPend.None
+                } else if is_jsx && (top == SC_JSX_SELF || top == SC_TYPE_ANGLE) {
+                    if depth > 0u8 { depth = depth - 1u8; dirty = true }; top = reg_top(st_lo, st_hi, depth, over); ctx = RegexCtx.Deny; pend = RegexPend.None
+                } else if is_jsx && top == SC_JSX_CLOSE {
+                    if depth > 0u8 { depth = depth - 1u8; dirty = true }; top = reg_top(st_lo, st_hi, depth, over)
+                    if top == SC_JSX_CHILD && depth > 0u8 { depth = depth - 1u8; top = reg_top(st_lo, st_hi, depth, over) }
+                    ctx = RegexCtx.Deny; pend = RegexPend.None
+                } else {
+                    if top == SC_PAREN_FOR_LHS { let (nl, nh) = reg_set(st_lo, st_hi, depth, over, SC_PAREN_CTRL); st_lo = nl; st_hi = nh; top = SC_PAREN_CTRL; dirty = true }
+                    ctx = RegexCtx.AllowExpr; pend = RegexPend.None
+                }
+            },
+            8u8 => {
+                let was_lt: bool = ctx is RegexCtx.Lt; pend = RegexPend.None
+                if is_jsx {
+                    if top == SC_TYPE_ANGLE || (top == SC_JSX_TAG && !rx_is_allow(fin_ctx)) {
+                        let (nl, nh, nd, no, nt) = reg_push(st_lo, st_hi, depth, over, SC_TYPE_ANGLE, false)
+                        st_lo = nl; st_hi = nh; depth = nd; over = no; top = nt; dirty = true; ctx = RegexCtx.AllowExpr
+                    } else if top == SC_JSX_TAG || (!was_lt && (top == SC_JSX_CHILD || rx_is_allow(fin_ctx))) {
+                        ctx = RegexCtx.AfterLt
+                    } else {
+                        if top == SC_PAREN_FOR_LHS { let (nl, nh) = reg_set(st_lo, st_hi, depth, over, SC_PAREN_CTRL); st_lo = nl; st_hi = nh; top = SC_PAREN_CTRL; dirty = true }
+                        ctx = RegexCtx.Lt
+                    }
+                } else {
+                    if top == SC_PAREN_FOR_LHS { let (nl, nh) = reg_set(st_lo, st_hi, depth, over, SC_PAREN_CTRL); st_lo = nl; st_hi = nh; top = SC_PAREN_CTRL; dirty = true }
+                    ctx = RegexCtx.AllowExpr
+                }
+            },
+            9u8 => {
+                let is_e: bool = (is_jsx && (top == SC_JSX_TAG || top == SC_JSX_CHILD))
+                    || (pend is RegexPend.BraceIsExpr) || (pend is RegexPend.ClassExpr) || (pend is RegexPend.ForDecl)
+                    || (!(pend is RegexPend.Arrow) && (fin_ctx is RegexCtx.AllowExpr))
+                let (nl, nh, nd, no, nt) = reg_push(st_lo, st_hi, depth, over, if is_e { SC_BRACE_EXPR } else { SC_BRACE_BLOCK }, true)
+                st_lo = nl; st_hi = nh; depth = nd; over = no; top = nt; dirty = true
+                ctx = if is_e { RegexCtx.AllowExpr } else { RegexCtx.AllowStmt }; pend = RegexPend.None
+            },
+            10u8 => {
+                pend = RegexPend.None
+                if over > 0u8 { over = over - 1u8; dirty = true; top = reg_top(st_lo, st_hi, depth, over); ctx = RegexCtx.Deny }
+                else {
+                    if is_jsx && top >= SC_JSX_TAG {
+                        while depth > 0u8 && top >= SC_JSX_TAG && top <= SC_TYPE_ANGLE { depth = depth - 1u8; dirty = true; top = reg_top(st_lo, st_hi, depth, over) }
+                    }
+                    if top == SC_BRACE_BLOCK { depth = depth - 1u8; dirty = true; top = reg_top(st_lo, st_hi, depth, over); flags = 0u8; ctx = RegexCtx.AllowStmt }
+                    else if top == SC_BRACE_EXPR { depth = depth - 1u8; dirty = true; top = reg_top(st_lo, st_hi, depth, over); ctx = RegexCtx.Deny }
+                    else { ctx = RegexCtx.Deny }
+                }
+            },
+            11u8 => {
+                let fr: u8 = match pend { RegexPend.Ctrl => SC_PAREN_CTRL, RegexPend.CtrlFor => SC_PAREN_FOR_LHS, RegexPend.FnExpr => SC_PAREN_FN_EXPR, RegexPend.ClassExpr => SC_PAREN_CLASS_EXT, _ => SC_PAREN_EXPR }
+                let (nl, nh, nd, no, nt) = reg_push(st_lo, st_hi, depth, over, fr, true)
+                st_lo = nl; st_hi = nh; depth = nd; over = no; top = nt; dirty = true; ctx = RegexCtx.AllowExpr; pend = RegexPend.None
+            },
+            12u8 => {
+                pend = RegexPend.None
+                if over > 0u8 { over = over - 1u8; dirty = true; top = reg_top(st_lo, st_hi, depth, over); ctx = RegexCtx.Deny }
+                else {
+                    if is_jsx && top >= SC_JSX_TAG { while depth > 0u8 && is_open_jsx_frame(top) { depth = depth - 1u8; dirty = true; top = reg_top(st_lo, st_hi, depth, over) } }
+                    if top == SC_PAREN_CTRL || top == SC_PAREN_FOR_LHS { depth = depth - 1u8; dirty = true; top = reg_top(st_lo, st_hi, depth, over); ctx = RegexCtx.AllowStmt }
+                    else if top == SC_PAREN_FN_EXPR { depth = depth - 1u8; dirty = true; top = reg_top(st_lo, st_hi, depth, over); ctx = RegexCtx.Deny; pend = RegexPend.BraceIsExpr }
+                    else if top == SC_PAREN_CLASS_EXT { depth = depth - 1u8; dirty = true; top = reg_top(st_lo, st_hi, depth, over); ctx = RegexCtx.Deny; pend = RegexPend.ClassExpr }
+                    else if top == SC_PAREN_EXPR { depth = depth - 1u8; dirty = true; top = reg_top(st_lo, st_hi, depth, over); ctx = RegexCtx.Deny }
+                    else { ctx = RegexCtx.Deny }
+                }
+            },
+            13u8 => {
+                let (nl, nh, nd, no, nt) = reg_push(st_lo, st_hi, depth, over, SC_BRACKET, true)
+                st_lo = nl; st_hi = nh; depth = nd; over = no; top = nt; dirty = true; ctx = RegexCtx.AllowExpr; pend = RegexPend.None
+            },
+            14u8 => {
+                pend = RegexPend.None
+                if over > 0u8 { over = over - 1u8; dirty = true; top = reg_top(st_lo, st_hi, depth, over) }
+                else {
+                    if is_jsx && top >= SC_JSX_TAG { while depth > 0u8 && is_open_jsx_frame(top) { depth = depth - 1u8; dirty = true; top = reg_top(st_lo, st_hi, depth, over) } }
+                    if top == SC_BRACKET { depth = depth - 1u8; dirty = true; top = reg_top(st_lo, st_hi, depth, over) }
+                }
+                ctx = RegexCtx.Deny
+            },
+            15u8 => {
+                if is_jsx && top >= SC_JSX_TAG { while depth > 0u8 && is_open_jsx_frame(top) { depth = depth - 1u8; dirty = true; top = reg_top(st_lo, st_hi, depth, over) } }
+                if top == SC_PAREN_FOR_LHS { let (nl, nh) = reg_set(st_lo, st_hi, depth, over, SC_PAREN_CTRL); st_lo = nl; st_hi = nh; top = SC_PAREN_CTRL; dirty = true }
+                flags = 0u8; pend = RegexPend.None
+                ctx = if top == SC_NONE || top == SC_BRACE_BLOCK { RegexCtx.AllowStmt } else { RegexCtx.AllowExpr }
+            },
+            16u8 => {
+                if is_jsx && top == SC_JSX_TAG { let (nl, nh) = reg_set(st_lo, st_hi, depth, over, SC_TYPE_ANGLE); st_lo = nl; st_hi = nh; top = SC_TYPE_ANGLE; dirty = true }
+                if top == SC_PAREN_FOR_LHS { let (nl, nh) = reg_set(st_lo, st_hi, depth, over, SC_PAREN_CTRL); st_lo = nl; st_hi = nh; top = SC_PAREN_CTRL; dirty = true }
+                ctx = RegexCtx.AllowExpr; pend = RegexPend.None
+            },
+            17u8 => {
+                if top == SC_PAREN_FOR_LHS { let (nl, nh) = reg_set(st_lo, st_hi, depth, over, SC_PAREN_CTRL); st_lo = nl; st_hi = nh; top = SC_PAREN_CTRL; dirty = true }
+                let ss: bool = top == SC_NONE || top == SC_BRACE_BLOCK
+                let lbl: bool = ss && ((pend is RegexPend.LabelIdent) || (pend is RegexPend.DefaultKw) || (pend is RegexPend.AsyncStmt))
+                let cc: bool = false
+                if (flags & FL_IN_CASE) != 0u8 { if (flags >> 2u8) > 0u8 { flags = flags - 4u8 } else if ss { flags = 0u8; cc = true } }
+                pend = RegexPend.None
+                ctx = if lbl || cc { RegexCtx.AllowStmt } else { RegexCtx.AllowExpr }
+            },
+            18u8 => {
+                if (fin_ctx is RegexCtx.Deny) || (fin_ctx is RegexCtx.Dot) { ctx = RegexCtx.Deny }
+                else { if top == SC_PAREN_FOR_LHS { let (nl, nh) = reg_set(st_lo, st_hi, depth, over, SC_PAREN_CTRL); st_lo = nl; st_hi = nh; top = SC_PAREN_CTRL; dirty = true }; ctx = RegexCtx.AllowExpr }
+                pend = RegexPend.None
+            },
+            19u8 => {
+                let kf: bool = pend is RegexPend.FnExpr
+                if top == SC_PAREN_FOR_LHS { let (nl, nh) = reg_set(st_lo, st_hi, depth, over, SC_PAREN_CTRL); st_lo = nl; st_hi = nh; top = SC_PAREN_CTRL; dirty = true }
+                ctx = RegexCtx.AllowExpr; pend = if kf { RegexPend.FnExpr } else { RegexPend.None }
+            },
+            20u8 => {
+                if top == SC_PAREN_FOR_LHS { let (nl, nh) = reg_set(st_lo, st_hi, depth, over, SC_PAREN_CTRL); st_lo = nl; st_hi = nh; top = SC_PAREN_CTRL; dirty = true }
+                ctx = RegexCtx.AllowExpr; pend = RegexPend.None
+            },
+            21u8 => { ctx = RegexCtx.Dot; pend = RegexPend.None },
+            _ => { ctx = RegexCtx.Deny; pend = RegexPend.None },
+        }
+    }
+    k.i = i; rx.ctx = ctx; rx.pend = pend; rx.flags = flags
+    if dirty { rx_pack_save(mut rx, st_lo, st_hi, depth, over) }
+    res
+}
+
+@inline @overflow(wrap)
+priv fn raw_hash_before(d: [u8], seg_lo: u64, line_lo: u64, start: u64, prev: u8, quote_at: u64) -> Option<u32> {
+    let p: u64 = quote_at
+    while p > seg_lo && d[p - 1u64] == 35u8 && quote_at - p < MAX_RAW_HASHES { p = p - 1u64 }
+    if p <= seg_lo || d[p - 1u64] != 114u8 { return Option.None }
+    let r: u64 = p - 1u64
+    if ident_before(d, r, line_lo, start, prev) {
+        if r <= line_lo { return Option.None }
+        let pr: u8 = d[r - 1u64]
+        if !((pr == 98u8 || pr == 99u8) && !ident_before(d, r - 1u64, line_lo, start, prev)) {
+            return Option.None
+        }
+    }
+    Option.Some((quote_at - p).to_u32())
+}
+
+@inline @overflow(wrap)
+priv fn swift_hash_before(d: [u8], seg_lo: u64, quote_at: u64) -> u32 {
+    let p: u64 = quote_at
+    while p > seg_lo && d[p - 1u64] == 35u8 && quote_at - p < MAX_RAW_HASHES { p = p - 1u64 }
+    (quote_at - p).to_u32()
+}
+
+@overflow(wrap)
+priv fn try_open_cpp_raw(d: [u8], seg_lo: u64, line_lo: u64, start: u64, prev: u8, hit: u64, end: u64, mut st: ScanState) -> u64 {
+    if hit <= seg_lo || d[hit - 1u64] != 82u8 { return 0u64 }
+    let r: u64 = hit - 1u64
+    let ok_pfx: bool = if !ident_before(d, r, line_lo, start, prev) { true }
+        else if r <= line_lo { false }
+        else {
+            let p1: u8 = d[r - 1u64]
+            if (p1 == 76u8 || p1 == 117u8 || p1 == 85u8) && !ident_before(d, r - 1u64, line_lo, start, prev) { true }
+            else { p1 == 56u8 && r >= line_lo + 2u64 && d[r - 2u64] == 117u8 && !ident_before(d, r - 2u64, line_lo, start, prev) }
+        }
+    if !ok_pfx { return 0u64 }
+    let p: u64 = hit + 1u64
+    let lim: u64 = if hit + 17u64 < end { hit + 17u64 } else { end }
+    while p < lim && is_cpp_delim_char(d[p]) { p = p + 1u64 }
+    if p < end && d[p] == 40u8 {
+        let dl: u64 = p - (hit + 1u64)
+        let db: [u8; 16] = [0u8; 16]
+        for h in 0..dl { db[h] = d[hit + 1u64 + h] }
+        st.aux = ScanAux.CppRaw { delim: db, len: dl.to_u8() }
+        return p + 1u64
+    }
+    0u64
+}
+
+@overflow(wrap)
+priv fn match_cpp_raw_close(d: [u8], hit: u64, end: u64, st: ScanState) -> u64 {
+    match st.aux {
+        ScanAux.CppRaw { delim, len } => {
+            let dl: u64 = len.to_u64()
+            if hit + 1u64 + dl < end && d[hit + 1u64 + dl] == 34u8 {
+                for h in 0..dl { if d[hit + 1u64 + h] != delim[h] { return 0u64 } }
+                return 2u64 + dl
+            }
+            0u64
+        },
+        _ => 0u64,
+    }
+}
+
+/// Checks if a special raw string delimiter (`RawHash`, `RawTriple`, `CppRaw`, `LuaLong`) closes
+/// at `hit`. Returns `0` (defer partial), `1` (no close, advance 1), or `>= 2` (`close_len + 1`).
+@overflow(wrap)
+priv fn try_close_special(d: [u8], hit: u64, start: u64, end: u64, partial: bool, mode: StrMode, raw_hashes: u32, st: ScanState) -> u64 {
+    match mode {
+        StrMode.RawHash => {
+            let need: u64 = raw_hashes.to_u64()
+            if need_defer(partial, hit, start, end, 1u64 + need) { return 0u64 }
+            if hit + need < end {
+                let ok: bool = true
+                for h in 1..(need + 1u64) { if d[hit + h] != 35u8 { ok = false; break } }
+                if ok { return 2u64 + need }
+            }
+            1u64
+        },
+        StrMode.RawTriple => {
+            let need: u64 = raw_hashes.to_u64()
+            if need_defer(partial, hit, start, end, 3u64 + need) { return 0u64 }
+            if hit + 2u64 + need < end && d[hit + 1u64] == 34u8 && d[hit + 2u64] == 34u8 {
+                let ok: bool = true
+                for h in 0..need { if d[hit + 3u64 + h] != 35u8 { ok = false; break } }
+                if ok { return 4u64 + need }
+            }
+            1u64
+        },
+        StrMode.CppRaw => {
+            let dl: u64 = match st.aux { ScanAux.CppRaw { len, .. } => len.to_u64(), _ => 0u64 }
+            if need_defer(partial, hit, start, end, 2u64 + dl) { return 0u64 }
+            let cl: u64 = match_cpp_raw_close(d, hit, end, st)
+            if cl > 0u64 { cl + 1u64 } else { 1u64 }
+        },
+        StrMode.LuaLong => {
+            let need: u64 = raw_hashes.to_u64()
+            if need_defer(partial, hit, start, end, 2u64 + need) { return 0u64 }
+            if lua_bracket_close(d, hit, end, raw_hashes) { 3u64 + need } else { 1u64 }
+        },
+        _ => 1u64,
+    }
+}
+
+/// Rolls back `end` on a `Partial` chunk so a trailing raw-string prefix (`r###`, `br###`, `###`,
+/// `u8R`) stays contiguous with a `"` at byte 0 of the next chunk without re-scanning delimiters.
+@overflow(wrap)
+priv fn partial_prefix_cut(d: [u8], seg_lo: u64, end: u64, spec: LangSpec) -> u64 requires seg_lo <= end && end <= d.len {
+    if end <= seg_lo { return end }
+    if has_flag(spec, F_RAW_H) {
+        let p: u64 = end
+        while p > seg_lo && d[p - 1u64] == 35u8 && end - p < MAX_RAW_HASHES { p = p - 1u64 }
+        if p > seg_lo && d[p - 1u64] == 114u8 {
+            p = p - 1u64
+            if p > seg_lo && (d[p - 1u64] == 98u8 || d[p - 1u64] == 99u8) { p = p - 1u64 }
+            return p
+        }
+        if p == end {
+            let last: u8 = d[end - 1u64]
+            if last == 98u8 || last == 99u8 { return end - 1u64 }
+        }
+        return end
+    }
+    if has_flag(spec, F_SWIFT_RAW) {
+        let p: u64 = end
+        while p > seg_lo && d[p - 1u64] == 35u8 && end - p < MAX_RAW_HASHES { p = p - 1u64 }
+        return p
+    }
+    if has_flag(spec, F_CPP_RAW) {
+        let p: u64 = end
+        if p > seg_lo && d[p - 1u64] == 82u8 { p = p - 1u64 }
+        if p > seg_lo && d[p - 1u64] == 56u8 { p = p - 1u64 }
+        if p > seg_lo && (d[p - 1u64] == 76u8 || d[p - 1u64] == 117u8 || d[p - 1u64] == 85u8) { p = p - 1u64 }
+        return p
+    }
+    end
+}
+
+@derive(Copy)
+priv enum ChunkEnd { Partial, Eof }
+
+/// One chunk's fixed scanning context: its bounds, whether more bytes follow it, and the lead
+/// bytes of the comment delimiters `spec` implies.
+@derive(Copy)
+struct Lexer {
+    spec: LangSpec,
+    start: u64,
+    end: u64,
+    partial: bool,
+    /// First byte of a line comment (`0` when the language has none).
+    line_lead: u8,
+    /// First byte of a block comment's opener and of its closer (`0` when it has none).
+    open: u8,
+    close: u8,
+    /// First byte of any comment: the line lead, else the block opener (`0`: no comments).
+    lead: u8,
+    /// What else the code scanner stops at, chosen once per chunk.
+    stops: Stops,
+}
+
+/// The bytes the code scanner stops at besides `\0`, `\n` and the comment lead, fixed per chunk so
+/// each token search is one branch: both quotes (`Quotes`), plus `\` (`QuotesEsc`), a backtick
+/// (`Ticks`) or Lua's `[` (`Lua`); HTML/XML tags vs text (`Markup`); a block opener unlike the lead
+/// with both quotes (`Opener`) or `"` and `\` (`OpenerDoubleEsc`); `"` alone (`Double`); or
+/// nothing more (`Lead`).
+@derive(Copy)
+priv enum Stops { Quotes, QuotesEsc, Ticks, Lua, Markup, Opener, OpenerDoubleEsc, Double, Lead }
+
+@inline priv fn Lexer.of(spec: LangSpec, start: u64, end: u64, mode: ChunkEnd) -> Lexer {
+    let line_lead: u8 = line_lead(spec.line)
+    let (open, close) = block_leads(spec.block)
+    let lead: u8 = if line_lead != 0u8 { line_lead } else { open }
+    let quotes: bool = has_flag(spec, F_SQ | F_CHAR)
+    let stops: Stops = if has_flag(spec, F_LUA_LONG) { Stops.Lua }
+        else if has_flag(spec, F_MARKUP) { Stops.Markup }
+        else if open != 0u8 && open != lead { if quotes { Stops.Opener } else { Stops.OpenerDoubleEsc } }
+        else if has_flag(spec, F_BT) { Stops.Ticks }
+        else if quotes { if has_flag(spec, F_CODE_ESC) { Stops.QuotesEsc } else { Stops.Quotes } }
+        else if has_flag(spec, F_DQ) { Stops.Double }
+        else { Stops.Lead }
+    Lexer { spec, start, end, partial: mode is ChunkEnd.Partial, line_lead, open, close, lead, stops }
+}
+
+/// Whether a delimiter that starts at `at` and may still be incomplete at the chunk end waits for
+/// the next chunk: only when bytes before it can be consumed now, or the chunk is short.
+@inline @overflow(wrap) priv fn Lexer.defers_long(lx: Lexer, at: u64) -> bool {
+    lx.partial && (at > lx.start || lx.end - lx.start < MAX_RAW_HASHES + 4u64)
+}
+
+/// Where a partial chunk stops before `at` so a raw-string prefix stays whole: the prefix cut,
+/// unless that would consume nothing from a chunk longer than `slack` bytes.
+@inline @overflow(wrap) priv fn Lexer.cut_before(lx: Lexer, d: [u8], seg_lo: u64, at: u64, slack: u64) -> u64 {
+    let pc: u64 = partial_prefix_cut(d, seg_lo, at, lx.spec)
+    if pc > lx.start || lx.end - lx.start <= slack { pc } else { at }
+}
+
+/// Next byte the code scanner stops at: `\0`, `\n`, a comment lead, or a string opener.
+@inline priv fn Lexer.find_token(lx: Lexer, d: [u8], from: u64, markup: MarkupState) -> u64 requires from <= lx.end && lx.end <= d.len ensures |r| r >= from && r <= lx.end {
+    let end: u64 = lx.end
+    let c: u8 = lx.lead
+    match lx.stops {
+        Stops.Quotes => find_nn3(d, from, end, c, 34u8, 39u8),
+        Stops.QuotesEsc => find_nn4(d, from, end, c, 34u8, 39u8, 92u8),
+        Stops.Ticks => find_nn4(d, from, end, c, 34u8, 39u8, 96u8),
+        Stops.Lua => find_nn4(d, from, end, c, 34u8, 39u8, 91u8),
+        Stops.Markup => if is_in_tag(markup) { find_nn3(d, from, end, 62u8, 34u8, 39u8) } else { find_nn1(d, from, end, 60u8) },
+        Stops.Opener => find_nn4(d, from, end, c, lx.open, 34u8, 39u8),
+        Stops.OpenerDoubleEsc => find_nn4(d, from, end, c, lx.open, 34u8, 92u8),
+        Stops.Double => find_nn2(d, from, end, c, 34u8),
+        Stops.Lead => find_nn1(d, from, end, c),
+    }
+}
+
+/// What one scanner step asks of the chunk loop. `Pass` is a check that found nothing to open at
+/// its byte, so the caller tries its next rule.
+@derive(Copy)
+priv enum Step { Go, Stop, Binary, Pass }
+
+/// The scanner's moving state within one chunk, kept in registers: the position, the current
+/// line's start and segment start, the lexical phase, and the chunk's line tallies.
+@derive(Copy)
+struct Cursor {
+    i: u64,
+    line_lo: u64,
+    seg_lo: u64,
+    phase: Phase,
+    raw_hashes: u32,
+    line: LineKind,
+    prev: u8,
+    markup: MarkupState,
+    yaml_node: YamlNode,
+    code: u64,
+    comments: u64,
+    blanks: u64,
+}
+
+/// Counts the current line by its kind; the next line starts empty.
+@inline(always) @overflow(wrap) priv fn Cursor.tally(mut k: Cursor) {
+    match k.line {
+        LineKind.Code => { k.code = k.code + 1u64 },
+        LineKind.Comment => { k.comments = k.comments + 1u64 },
+        _ => { k.blanks = k.blanks + 1u64 },
+    }
+    k.line = LineKind.Start
+}
+
+/// Counts the current line and starts the next one after the `\n` at `nl`.
+@inline(always) @overflow(wrap) priv fn Cursor.newline(mut k: Cursor, nl: u64) {
+    k.tally()
+    k.prev = ' '
+    k.yaml_node = YamlNode.LineStart
+    k.i = nl + 1u64; k.line_lo = k.i; k.seg_lo = k.i
+}
+
+/// Ends a run whose line end `find_nl_or_nul` put at `nl`: counts the line at a `\n`, or leaves
+/// it running at the chunk end with the phase set to `open`.
+@inline @overflow(wrap) priv fn Cursor.close_line(mut k: Cursor, d: [u8], end: u64, nl: u64, open: Phase) -> Step {
+    if nl >= end { k.phase = open; k.i = end; return Step.Go }
+    if d[nl] == 0u8 { return Step.Binary }
+    k.phase = Phase.Code
+    k.newline(nl)
+    Step.Go
+}
+
+/// Opens a block comment at `at`, where `d[at]` is the block opener's lead byte.
+@inline @overflow(wrap) priv fn Cursor.open_block(mut k: Cursor, d: [u8], lx: Lexer, at: u64) -> Step {
+    if need_defer(lx.partial, at, lx.start, lx.end, min_open_need(lx.spec.block)) { k.i = at; return Step.Stop }
+    let len: u64 = if lx.spec.block is BlockStyle.Lua {
+        if at + 2u64 < lx.end && d[at + 1u64] == 45u8 && d[at + 2u64] == 91u8 {
+            let (lk, leq) = lua_bracket_open(d, at + 2u64, lx.end)
+            if lk == 2u8 && lx.defers_long(at) { k.i = at; return Step.Stop }
+            if lk == 1u8 { k.raw_hashes = leq; 4u64 + leq.to_u64() } else { 0u64 }
+        } else { 0u64 }
+    } else {
+        open_len(d, at, lx.end, lx.spec.block)
+    }
+    if len == 0u64 { return Step.Pass }
+    k.phase = Phase.Block { depth: 1u32 }; k.line = mark_comment(k.line); k.i = at + len
+    Step.Go
+}
+
+/// Opens a line comment at `at`, where `d[at]` is the line comment's lead byte; `word_ok` says
+/// whether a shell `#` there starts a word.
+@inline @overflow(wrap) priv fn Cursor.open_line_comment(mut k: Cursor, d: [u8], lx: Lexer, at: u64, word_ok: bool) -> Step {
+    if (lx.spec.line is LineStyle.Slash || lx.spec.line is LineStyle.Dash) && need_defer(lx.partial, at, lx.start, lx.end, 2u64) {
+        k.i = at; return Step.Stop
+    }
+    if !(word_ok && at_line(d, at, lx.end, lx.spec.line)) { return Step.Pass }
+    k.line = mark_comment(k.line)
+    k.close_line(d, lx.end, find_nl_or_nul(d, at + 1u64, lx.end), Phase.LineComment)
+}
+
+/// Opens a `q`-quoted string at `hit`: the tripled form when the language has one and it is there.
+@inline @overflow(wrap) priv fn Cursor.open_quote(mut k: Cursor, d: [u8], lx: Lexer, hit: u64, q: u8, one: StrMode, three: StrMode) -> Step {
+    let triples: bool = has_flag(lx.spec, F_TRIPLE)
+    if triples && need_defer(lx.partial, hit, lx.start, lx.end, 3u64) { k.i = hit; return Step.Stop }
+    k.line = LineKind.Code
+    let t: bool = triples && hit + 2u64 < lx.end && d[hit + 1u64] == q && d[hit + 2u64] == q
+    k.phase = Phase.Str { mode: if t { three } else { one } }; k.i = hit + (if t { 3u64 } else { 1u64 })
+    Step.Go
+}
+
+/// Opens the string a `"` at `hit` starts: a raw form when its prefix is there, else a plain one.
+@inline @overflow(wrap)
+priv fn Cursor.open_double(mut k: Cursor, d: [u8], lx: Lexer, hit: u64, mut st: ScanState) -> Step {
+    // A copy, so the out-of-line prefix checks never take the cursor's address and the cursor
+    // stays in registers.
+    let prev: u8 = k.prev
+    if has_flag(lx.spec, F_RAW_H) {
+        if raw_hash_before(d, k.seg_lo, k.line_lo, lx.start, prev, hit) is Option.Some(nh) {
+            k.line = LineKind.Code; k.phase = Phase.Str { mode: StrMode.RawHash }; k.raw_hashes = nh; k.i = hit + 1u64
+            return Step.Go
+        }
+    }
+    if has_flag(lx.spec, F_SWIFT_RAW) {
+        let nh: u32 = swift_hash_before(d, k.seg_lo, hit)
+        if nh > 0u32 {
+            if need_defer(lx.partial, hit, lx.start, lx.end, 3u64) {
+                k.i = lx.cut_before(d, k.seg_lo, hit, MAX_RAW_HASHES + 4u64); return Step.Stop
+            }
+            k.line = LineKind.Code
+            let t: bool = hit + 2u64 < lx.end && d[hit + 1u64] == 34u8 && d[hit + 2u64] == 34u8
+            k.phase = Phase.Str { mode: if t { StrMode.RawTriple } else { StrMode.RawHash } }
+            k.raw_hashes = nh; k.i = hit + (if t { 3u64 } else { 1u64 })
+            return Step.Go
+        }
+    }
+    if has_flag(lx.spec, F_CPP_RAW) {
+        if hit > k.seg_lo && d[hit - 1u64] == 82u8 && need_defer(lx.partial, hit, lx.start, lx.end, 18u64) {
+            k.i = lx.cut_before(d, k.seg_lo, hit, 24u64); return Step.Stop
+        }
+        let next_p: u64 = try_open_cpp_raw(d, k.seg_lo, k.line_lo, lx.start, prev, hit, lx.end, mut st)
+        if next_p > 0u64 { k.line = LineKind.Code; k.phase = Phase.Str { mode: StrMode.CppRaw }; k.i = next_p; return Step.Go }
+    }
+    k.open_quote(d, lx, hit, 34u8, StrMode.Double, StrMode.TripleDouble)
+}
+
+/// Scans inside a block comment of nesting `depth`, up to its line end, closer or nested opener.
+@inline @overflow(wrap) priv fn Cursor.in_block(mut k: Cursor, d: [u8], lx: Lexer, depth: u32) -> Step {
+    if k.line is LineKind.Start { k.line = LineKind.Blank }
+    let nested: bool = has_flag(lx.spec, F_NEST)
+    let hit: u64 = if nested { find_nn2(d, k.i, lx.end, lx.open, lx.close) } else { find_nn1(d, k.i, lx.end, lx.close) }
+    if k.line is LineKind.Blank && has_non_ws(d, k.i, hit) { k.line = LineKind.Comment }
+    if hit >= lx.end { k.i = lx.end; return Step.Stop }
+    let hb: u8 = d[hit]
+    if hb == 0u8 { return Step.Binary }
+    if hb == 10u8 { k.newline(hit); return Step.Go }
+    if lx.partial {
+        let need_c: u64 = if hb == lx.close { min_close_need(lx.spec.block, k.raw_hashes) } else { 1u64 }
+        let need_o: u64 = if nested && hb == lx.open { min_open_need(lx.spec.block) } else { 1u64 }
+        if need_defer(true, hit, lx.start, lx.end, std.num.max(need_c, need_o)) { k.i = hit; return Step.Stop }
+    }
+    k.line = mark_comment(k.line)
+    let cl: u64 = close_len(d, hit, lx.end, lx.spec.block, k.raw_hashes)
+    if cl > 0u64 {
+        k.phase = if depth > 1u32 { Phase.Block { depth: depth - 1u32 } } else { Phase.Code }
+        k.i = hit + cl; k.seg_lo = k.i
+        return Step.Go
+    }
+    let ol: u64 = if nested { open_len(d, hit, lx.end, lx.spec.block) } else { 0u64 }
+    if ol > 0u64 {
+        k.phase = Phase.Block { depth: if depth < 4294967295u32 { depth + 1u32 } else { depth } }
+        k.i = hit + ol
+        return Step.Go
+    }
+    k.i = hit + 1u64
+    Step.Go
+}
+
+/// Consumes the byte after a backslash that ended the previous chunk inside a string.
+@inline @overflow(wrap) priv fn Cursor.after_escape(mut k: Cursor, d: [u8], mode: StrMode) -> Step {
+    if k.line is LineKind.Start { k.line = LineKind.Blank }
+    let eb: u8 = d[k.i]
+    if eb == 0u8 { return Step.Binary }
+    k.phase = Phase.Str { mode }
+    if eb == 10u8 { k.newline(k.i); return Step.Go }
+    k.line = LineKind.Code; k.i = k.i + 1u64
+    Step.Go
+}
+
+/// Consumes the byte after a backslash that ended the previous chunk inside a JS/TS regex literal.
+@inline @overflow(wrap) fn Cursor.after_regex_escape(mut k: Cursor, d: [u8], in_class: bool) -> Step {
+    if k.line is LineKind.Start { k.line = LineKind.Blank }
+    let eb: u8 = d[k.i]
+    if eb == 0u8 { return Step.Binary }
+    if eb == 10u8 { k.phase = Phase.Code; k.newline(k.i); return Step.Go }
+    k.phase = Phase.Regex { in_class }
+    k.line = LineKind.Code; k.i = k.i + 1u64
+    Step.Go
+}
+
+/// Scans inside a JS/TS regex literal (or its `[...]` character class when `in_class` is true) up
+/// to its line end, escape, class transition, or closing `/`. Unclosed literals end at `\n`.
+@inline @overflow(wrap) fn Cursor.in_regex(mut k: Cursor, d: [u8], lx: Lexer, in_class: bool) -> Step {
+    if k.line is LineKind.Start { k.line = LineKind.Blank }
+    let end: u64 = lx.end
+    let hit: u64 = if in_class { find_nn2(d, k.i, end, 93u8, 92u8) } else { find_nn3(d, k.i, end, 47u8, 91u8, 92u8) }
+    if !(k.line is LineKind.Code) && has_non_ws(d, k.i, hit) { k.line = LineKind.Code }
+    if hit >= end { k.i = end; return Step.Stop }
+    let hb: u8 = d[hit]
+    if hb == 0u8 { return Step.Binary }
+    if hb == 10u8 { k.phase = Phase.Code; k.newline(hit); return Step.Go }
+    if hb == 92u8 {
+        k.line = LineKind.Code
+        if hit + 1u64 >= end { k.phase = Phase.RegexEsc { in_class }; k.i = end; return Step.Stop }
+        let nb: u8 = d[hit + 1u64]
+        if nb == 0u8 { return Step.Binary }
+        if nb == 10u8 { k.phase = Phase.Code; k.newline(hit + 1u64) } else { k.i = hit + 2u64 }
+        return Step.Go
+    }
+    k.line = LineKind.Code
+    if in_class {
+        k.phase = Phase.Regex { in_class: false }
+        k.i = hit + 1u64
+    } else if hb == 91u8 {
+        k.phase = Phase.Regex { in_class: true }
+        k.i = hit + 1u64
+    } else {
+        k.phase = Phase.Code
+        k.i = hit + 1u64
+        k.seg_lo = k.i
+    }
+    Step.Go
+}
+
+/// Scans inside a `mode` string, up to its line end, escape or closing delimiter.
+@inline @overflow(wrap) priv fn Cursor.in_string(mut k: Cursor, d: [u8], lx: Lexer, mode: StrMode, st: ScanState) -> Step {
+    let (q, esc, triple, no_nl): (u8, bool, bool, bool) = match mode {
+        StrMode.Double => (34u8, !has_flag(lx.spec, F_DQ_RAW), false, has_flag(lx.spec, F_STR_NO_NL)),
+        StrMode.Single => (39u8, !has_flag(lx.spec, F_SQ_RAW), false, has_flag(lx.spec, F_STR_NO_NL)),
+        StrMode.Backtick => (96u8, !has_flag(lx.spec, F_BT_RAW), false, false),
+        StrMode.TripleDouble => (34u8, !has_flag(lx.spec, F_DQ_RAW), true, false),
+        StrMode.TripleSingle => (39u8, !has_flag(lx.spec, F_SQ_RAW), true, false),
+        StrMode.CppRaw => (41u8, false, false, false),
+        StrMode.LuaLong => (93u8, false, false, false),
+        _ => (34u8, false, false, false),
+    }
+    let end: u64 = lx.end
+    while k.i < end {
+        if k.line is LineKind.Start { k.line = LineKind.Blank }
+        let hit: u64 = if esc { find_nn2(d, k.i, end, q, 92u8) } else { find_nn1(d, k.i, end, q) }
+        if !(k.line is LineKind.Code) && has_non_ws(d, k.i, hit) { k.line = LineKind.Code }
+        if hit >= end { k.i = end; return Step.Stop }
+        let hb: u8 = d[hit]
+        if hb == 0u8 { return Step.Binary }
+        if hb == 10u8 {
+            k.newline(hit)
+            if no_nl { k.phase = Phase.Code; return Step.Go }
+            continue
+        }
+        if esc && hb == 92u8 {
+            k.line = LineKind.Code
+            if hit + 1u64 >= end { k.phase = Phase.StrEscaped { mode }; k.i = end; return Step.Stop }
+            let nb: u8 = d[hit + 1u64]
+            if nb == 0u8 { return Step.Binary }
+            if nb == 10u8 { k.newline(hit + 1u64) } else { k.i = hit + 2u64 }
+            continue
+        }
+        if triple {
+            if need_defer(lx.partial, hit, lx.start, end, 6u64) { k.i = hit; return Step.Stop }
+            k.line = LineKind.Code
+            if hit + 2u64 < end && d[hit + 1u64] == q && d[hit + 2u64] == q {
+                let run: u64 = 3u64
+                while run < 6u64 && hit + run < end && d[hit + run] == q { run = run + 1u64 }
+                k.phase = Phase.Code; k.i = hit + (if run == 4u64 || run == 5u64 { run } else { 3u64 }); k.seg_lo = k.i
+                return Step.Go
+            }
+            k.i = hit + 1u64; continue
+        }
+        if mode is StrMode.RawHash || mode is StrMode.RawTriple || mode is StrMode.CppRaw || mode is StrMode.LuaLong {
+            let r: u64 = try_close_special(d, hit, lx.start, end, lx.partial, mode, k.raw_hashes, st)
+            if r == 0u64 { k.i = hit; return Step.Stop }
+            k.line = LineKind.Code
+            if r >= 2u64 { k.phase = Phase.Code; k.i = hit + (r - 1u64); k.seg_lo = k.i; return Step.Go }
+            k.i = hit + 1u64; continue
+        }
+        k.line = LineKind.Code
+        if (mode is StrMode.Single) && has_flag(lx.spec, F_QUOTE_YAML) {
+            if hit + 1u64 < end && d[hit + 1u64] == 39u8 { k.i = hit + 2u64; continue }
+            if hit + 1u64 >= end && lx.partial { k.phase = Phase.YamlSqClose; k.i = end; return Step.Stop }
+        }
+        if has_flag(lx.spec, F_QUOTE_YAML) { k.yaml_node = YamlNode.Closed }
+        k.phase = Phase.Code; k.i = hit + 1u64; k.seg_lo = k.i
+        return Step.Go
+    }
+    Step.Stop
+}
+
+/// Starts a line in code: skips leading whitespace, counts a blank line, and opens a comment that
+/// begins the line. `Pass` marks the line as code for `in_code` to scan from its first token.
+@inline @overflow(wrap) priv fn Cursor.line_start(mut k: Cursor, d: [u8], lx: Lexer) -> Step {
+    k.line = LineKind.Blank
+    let ws_start: u64 = k.i
+    k.i = skip_ws(d, k.i, lx.end)
+    if k.i > ws_start && (k.yaml_node is YamlNode.LineStart) { k.yaml_node = YamlNode.Ready }
+    if k.i >= lx.end { return Step.Stop }
+    let i: u64 = k.i
+    let b: u8 = d[i]
+    if b == '\n' { k.newline(i); return Step.Go }
+    if b == 0u8 { return Step.Binary }
+    if lx.lead == 0u8 {
+        k.line = LineKind.Code
+        return k.close_line(d, lx.end, find_nl_or_nul(d, i + 1u64, lx.end), Phase.Code)
+    }
+    if b == lx.open && (k.markup is MarkupState.Text) {
+        let s: Step = k.open_block(d, lx, i)
+        if s is Step.Stop { k.line = LineKind.Start }
+        if !(s is Step.Pass) { return s }
+    }
+    if b == lx.line_lead {
+        let s: Step = k.open_line_comment(d, lx, i, true)
+        if s is Step.Stop { k.line = LineKind.Start }
+        if !(s is Step.Pass) { return s }
+    }
+    k.line = LineKind.Code; k.line_lo = i; k.seg_lo = i
+    Step.Pass
+}
+
+/// Updates markup tag and `<script>`/`<style>` raw-text state at `d[hit]` (already past `open_block`).
+@inline @overflow(wrap)
+priv fn Cursor.step_markup(mut k: Cursor, d: [u8], lx: Lexer, hit: u64, b: u8) -> Step
+    requires hit < lx.end && lx.end <= d.len {
+    let end: u64 = lx.end
+    if b == '<' && (k.markup is MarkupState.Text) {
+        if hit + 1u64 >= end {
+            if lx.partial { k.i = hit; return Step.Stop }
+        } else {
+            let nb: u8 = d[hit + 1u64]
+            // Defer only while `<!` lacks its next byte, keeping lookahead chunk-safe even with non-HTML block styles.
+            if nb == '!' && hit + 2u64 >= end && lx.partial { k.i = hit; return Step.Stop }
+            if (nb | 32u8) == 's' {
+                match match_raw_tag(d, hit + 1u64, end) {
+                    RawTagMatch.NeedMore => if lx.partial { k.i = hit; return Step.Stop },
+                    RawTagMatch.Script => { k.markup = MarkupState.OpenScript; k.line = LineKind.Code; k.i = hit + 7u64; return Step.Go },
+                    RawTagMatch.Style => { k.markup = MarkupState.OpenStyle; k.line = LineKind.Code; k.i = hit + 6u64; return Step.Go },
+                    RawTagMatch.NoMatch => {},
+                }
+            }
+            if is_markup_tag_start(d, hit + 1u64, end) { k.markup = MarkupState.Tag }
+        }
+        k.line = LineKind.Code; k.i = hit + 1u64; return Step.Go
+    }
+    if b == '<' && (k.markup is MarkupState.RawScript || k.markup is MarkupState.RawStyle) {
+        let is_script: bool = k.markup is MarkupState.RawScript
+        if hit + 1u64 >= end {
+            if lx.partial { k.i = hit; return Step.Stop }
+        } else if d[hit + 1u64] == '/' {
+            let name: [u8] = if is_script { b"script" } else { b"style" }
+            match match_tag_name(d, hit + 2u64, end, name) {
+                PrefixMatch.NeedMore => if lx.partial { k.i = hit; return Step.Stop },
+                PrefixMatch.Matched => {
+                    k.markup = MarkupState.Tag; k.line = LineKind.Code; k.i = hit + 2u64 + name.len; return Step.Go
+                },
+                PrefixMatch.NoMatch => {},
+            }
+        }
+        k.line = LineKind.Code; k.i = hit + 1u64; return Step.Go
+    }
+    if b == '>' && is_in_tag(k.markup) {
+        k.markup = if byte_before(d, hit, k.line_lo, lx.start, k.prev) == '/' {
+            MarkupState.Text
+        } else {
+            match k.markup {
+                MarkupState.OpenScript => MarkupState.RawScript,
+                MarkupState.OpenStyle => MarkupState.RawStyle,
+                _ => MarkupState.Text,
+            }
+        }
+        k.line = LineKind.Code; k.i = hit + 1u64; return Step.Go
+    }
+    Step.Pass
+}
+
+/// Scans code after a line's first token, up to the next line end, comment or string.
+@inline @overflow(wrap) priv fn Cursor.in_code(mut k: Cursor, d: [u8], lx: Lexer, mut st: ScanState) -> Step {
+    let i: u64 = k.i
+    let end: u64 = lx.end
+    if lx.lead == 0u8 {
+        let nl: u64 = find_nl_or_nul(d, i, end)
+        if !(k.line is LineKind.Code) && has_non_ws(d, i, nl) { k.line = LineKind.Code }
+        return k.close_line(d, end, nl, Phase.Code)
+    }
+    let hit: u64 = lx.find_token(d, i, k.markup)
+    if hit >= end {
+        let cut: u64 = if lx.partial { lx.cut_before(d, k.seg_lo, end, MAX_RAW_HASHES + 4u64) } else { end }
+        if !(k.line is LineKind.Code) && cut > i && has_non_ws(d, i, cut) { k.line = LineKind.Code }
+        k.i = cut
+        return Step.Stop
+    }
+    k.in_code_hit(d, lx, i, hit, mut st)
+}
+
+@inline @overflow(wrap)
+priv fn Cursor.in_code_hit(mut k: Cursor, d: [u8], lx: Lexer, i: u64, hit: u64, mut st: ScanState) -> Step {
+    let end: u64 = lx.end
+    if !(k.line is LineKind.Code) && hit > i && has_non_ws(d, i, hit) { k.line = LineKind.Code }
+    let b: u8 = d[hit]
+    if b == 0u8 { return Step.Binary }
+    let is_yaml: bool = has_flag(lx.spec, F_QUOTE_YAML)
+    if b == '\n' {
+        k.newline(hit)
+        return Step.Go
+    }
+    if b == '\\' && has_flag(lx.spec, F_CODE_ESC) {
+        if need_defer(lx.partial, hit, lx.start, end, 2u64) { k.i = hit; return Step.Stop }
+        k.line = LineKind.Code
+        if hit + 1u64 >= end { k.i = end; return Step.Go }
+        let nb: u8 = d[hit + 1u64]
+        if nb == 0u8 { return Step.Binary }
+        if nb == 10u8 { k.newline(hit + 1u64); return Step.Go }
+        k.i = hit + 2u64; k.seg_lo = k.i
+        return Step.Go
+    }
+    if b == lx.open && (k.markup is MarkupState.Text) {
+        let s: Step = k.open_block(d, lx, hit)
+        if !(s is Step.Pass) { return s }
+    }
+    if has_flag(lx.spec, F_MARKUP) {
+        let s: Step = k.step_markup(d, lx, hit, b)
+        if !(s is Step.Pass) { return s }
+    }
+    if b == lx.line_lead {
+        let word_ok: bool = if has_flag(lx.spec, F_HASH_WORD) {
+            is_sh_sep(byte_before(d, hit, k.line_lo, lx.start, k.prev))
+        } else if is_yaml {
+            is_ws(byte_before(d, hit, k.line_lo, lx.start, k.prev))
+        } else {
+            true
+        }
+        let s: Step = k.open_line_comment(d, lx, hit, word_ok)
+        if !(s is Step.Pass) { return s }
+    }
+    if b == '[' && has_flag(lx.spec, F_LUA_LONG) {
+        let (lk, leq) = lua_bracket_open(d, hit, end)
+        if lk == 2u8 && lx.defers_long(hit) { k.i = hit; return Step.Stop }
+        k.line = LineKind.Code
+        if lk == 1u8 { k.phase = Phase.Str { mode: StrMode.LuaLong }; k.raw_hashes = leq; k.i = hit + 2u64 + leq.to_u64() }
+        else { k.i = hit + 1u64 }
+        return Step.Go
+    }
+    if b == '"' && has_flag(lx.spec, F_DQ) {
+        let ok: bool = if is_yaml {
+            is_yaml_ready(k.yaml_node)
+        } else if has_flag(lx.spec, F_MARKUP) {
+            is_in_tag(k.markup) && is_markup_quote_sep(byte_before(d, hit, k.line_lo, lx.start, k.prev))
+        } else {
+            true
+        }
+        if ok {
+            return k.open_double(d, lx, hit, mut st)
+        }
+        if is_yaml && !(k.yaml_node is YamlNode.Prop) { k.yaml_node = YamlNode.Plain }
+        k.line = LineKind.Code; k.i = hit + 1u64; return Step.Go
+    }
+    if b == '\'' && has_flag(lx.spec, F_SQ) {
+        let ok: bool = if is_yaml {
+            is_yaml_ready(k.yaml_node)
+        } else if has_flag(lx.spec, F_MARKUP) {
+            is_in_tag(k.markup) && is_markup_quote_sep(byte_before(d, hit, k.line_lo, lx.start, k.prev))
+        } else if has_flag(lx.spec, F_SQ_NO_IDENT) {
+            if has_flag(lx.spec, F_SQ_JS_KW) {
+                !is_js_ident(byte_before(d, hit, k.line_lo, lx.start, k.prev))
+                    || js_kw_before(d, hit, k.line_lo, lx.start, st)
+            } else {
+                !ident_before(d, hit, k.line_lo, lx.start, k.prev)
+            }
+        } else {
+            true
+        }
+        if ok {
+            return k.open_quote(d, lx, hit, 39u8, StrMode.Single, StrMode.TripleSingle)
+        }
+        if is_yaml && !(k.yaml_node is YamlNode.Prop) { k.yaml_node = YamlNode.Plain }
+        k.line = LineKind.Code; k.i = hit + 1u64; return Step.Go
+    }
+    if b == '\'' && has_flag(lx.spec, F_CHAR) {
+        if need_defer(lx.partial, hit, lx.start, end, 13u64) { k.i = hit; return Step.Stop }
+        k.line = LineKind.Code; k.i = skip_char(d, hit, end); k.seg_lo = k.i
+        return Step.Go
+    }
+    k.line = LineKind.Code
+    if is_yaml && !(k.yaml_node is YamlNode.Prop) { k.yaml_node = YamlNode.Plain }
+    if b == 96u8 && has_flag(lx.spec, F_BT) { k.phase = Phase.Str { mode: StrMode.Backtick } }
+    k.i = hit + 1u64
+    Step.Go
+}
+
+/// Single-table `u8x32.swizzle` exact-match LUTs (each target byte has a unique low nibble).
+priv const WS_LUT: [u8; 32] = [
+    32u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 9u8, 10u8, 11u8, 12u8, 13u8, 255u8, 1u8,
+    32u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 9u8, 10u8, 11u8, 12u8, 13u8, 255u8, 1u8,
+]
+priv const TOK_SLASH_Q: [u8; 32] = [
+    0u8, 2u8, 34u8, 4u8, 5u8, 6u8, 7u8, 39u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 47u8,
+    0u8, 2u8, 34u8, 4u8, 5u8, 6u8, 7u8, 39u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 47u8,
+]
+priv const TOK_HASH_Q: [u8; 32] = [
+    0u8, 2u8, 34u8, 35u8, 5u8, 6u8, 7u8, 39u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 0u8,
+    0u8, 2u8, 34u8, 35u8, 5u8, 6u8, 7u8, 39u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 0u8,
+]
+priv const TOK_MARKUP: [u8; 32] = [
+    0u8, 2u8, 34u8, 4u8, 5u8, 6u8, 7u8, 39u8, 9u8, 10u8, 11u8, 12u8, 60u8, 14u8, 62u8, 0u8,
+    0u8, 2u8, 34u8, 4u8, 5u8, 6u8, 7u8, 39u8, 9u8, 10u8, 11u8, 12u8, 60u8, 14u8, 62u8, 0u8,
+]
+
+@inline priv fn line_to_u8(l: LineKind) -> u8 {
+    match l { LineKind.Start => 0u8, LineKind.Blank => 1u8, LineKind.Comment => 2u8, LineKind.Code => 3u8 }
+}
+@inline priv fn u8_to_line(v: u8) -> LineKind {
+    match v { 0u8 => LineKind.Start, 1u8 => LineKind.Blank, 2u8 => LineKind.Comment, _ => LineKind.Code }
+}
+@inline @overflow(wrap) priv fn put_tok_slot(mut t: [u8; 32], b: u8, ex: u8) -> u8 {
+    let s: u64 = (b & 15u8).to_u64()
+    if t[s] == ((s + 1u64) & 15u64).to_u8() || t[s] == b { t[s] = b; t[s + 16u64] = b; ex } else { b }
+}
+/// Builds a repeated 16-byte `u8x32.swizzle` token LUT for `{0, c0, c1, c2, c3}` plus one
+/// collision byte (`` ` `` `0x60` shares low nibble 0 with `NUL`). Uses `const` LUTs for the hot shapes.
+@inline @overflow(wrap) priv fn build_tok_lut(stops: Stops, lead: u8, open: u8) -> (simd<u8, 32>, u8) {
+    if stops is Stops.Quotes {
+        if lead == 47u8 { return (std.simd.u8x32.from_array(TOK_SLASH_Q), 0u8) }
+        if lead == 35u8 { return (std.simd.u8x32.from_array(TOK_HASH_Q), 0u8) }
+    }
+    let (c1, c2, c3): (u8, u8, u8) = match stops {
+        Stops.Quotes => (34u8, 39u8, lead), Stops.QuotesEsc => (34u8, 39u8, 92u8),
+        Stops.Ticks => (34u8, 39u8, 96u8), Stops.Opener => (open, 34u8, 39u8),
+        Stops.OpenerDoubleEsc => (open, 34u8, 92u8), Stops.Double => (34u8, lead, lead),
+        _ => (lead, lead, lead),
+    }
+    let t: [u8; 32] = [
+        0u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 0u8,
+        0u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 0u8,
+    ]
+    let ex: u8 = put_tok_slot(mut t, lead, 0u8)
+    ex = put_tok_slot(mut t, c1, ex); ex = put_tok_slot(mut t, c2, ex); ex = put_tok_slot(mut t, c3, ex)
+    (std.simd.u8x32.from_array(t), ex)
+}
+@inline(always) @overflow(wrap) priv fn nws_lut64(v0: simd<u8, 32>, v1: simd<u8, 32>, lo0: simd<u8, 32>, lo1: simd<u8, 32>, ws: simd<u8, 32>) -> u64 {
+    (~(std.simd.u8x32.swizzle(ws, lo0) == v0).bitmask()).to_u64()
+        | ((~(std.simd.u8x32.swizzle(ws, lo1) == v1).bitmask()).to_u64() << 32u64)
+}
+@inline(always) @overflow(wrap) priv fn eq_mask64(v0: simd<u8, 32>, v1: simd<u8, 32>, b: simd<u8, 32>) -> u64 {
+    (v0 == b).bitmask().to_u64() | ((v1 == b).bitmask().to_u64() << 32u64)
+}
+/// Register-only accumulator shared by `scan_code_fast`, `scan_block_fast`, and `scan_markup_fast`.
+@derive(Copy) priv struct Tallies { code: u64, comments: u64, blanks: u64, line_lo: u64, seg_lo: u64, line: u8, prev: u8 }
+@inline priv fn Tallies.of(k: Cursor) -> Tallies {
+    Tallies { code: k.code, comments: k.comments, blanks: k.blanks, line_lo: k.line_lo, seg_lo: k.seg_lo, line: line_to_u8(k.line), prev: k.prev }
+}
+/// Branchless carry-propagated tally across `d[base..base+len]` (`1 <= len <= 64`) in code or block mode.
+@inline(always) @overflow(wrap) priv fn Tallies.span(mut t: Tallies, base: u64, len: u64, nl: u64, nws: u64, is_block: bool, track_lo: bool) {
+    let cin: u64 = if is_block { if t.line >= 2u8 { 1u64 } else { 0u64 } } else { if t.line == 3u8 { 1u64 } else { 0u64 } }
+    let s1: u64 = nws + (~nl); let s2: u64 = s1 + cin; let carry: bool = (s1 < nws) || (s2 < s1)
+    let tot: u64 = nl.popcount(); let active: u64 = (s2 & nl).popcount(); let bn: u64 = tot - active
+    let has_nl: bool = nl != 0u64
+    if is_block {
+        if has_nl && t.line == 3u8 { t.code = t.code + 1u64; active = active - 1u64 }
+        t.comments = t.comments + active
+    } else {
+        if t.line == 2u8 && has_nl && (s2 & (nl & (0u64 - nl))) == 0u64 { t.comments = t.comments + 1u64; bn = bn - 1u64 }
+        t.code = t.code + active
+    }
+    t.blanks = t.blanks + bn
+    if has_nl && track_lo { let lo: u64 = base + 64u64 - nl.leading_zeros(); t.line_lo = lo; t.seg_lo = lo; t.prev = ' ' }
+    let end_l: u8 = 1u8 - ((nl >> (len - 1u64)) & 1u64).to_u8()
+    let keep_l: u8 = if t.line == 0u8 { 1u8 } else { t.line }
+    let no_c: u8 = if has_nl { end_l } else { keep_l }
+    let hi_l: u8 = if is_block { if !has_nl && t.line == 3u8 { 3u8 } else { 2u8 } } else { 3u8 }
+    t.line = if carry { hi_l } else { no_c }
+}
+@inline(always) @overflow(wrap) priv fn Tallies.slice_span(mut t: Tallies, base: u64, pos: u64, len: u64, m_nl: u64, m_nws: u64, is_block: bool, track_lo: bool) {
+    let kp: u64 = if len == 64u64 { ~0u64 } else { (1u64 << len) - 1u64 }
+    t.span(base + pos, len, (m_nl >> pos) & kp, (m_nws >> pos) & kp, is_block, track_lo)
+}
+@inline priv fn str_mode_of_quote(b: u8) -> StrMode {
+    if b == 34u8 { StrMode.Double } else if b == 39u8 { StrMode.Single } else { StrMode.Backtick }
+}
+
+/// Scans comment-less languages (`lx.lead == 0`, e.g. Markdown, JSON) in 64-byte SIMD blocks.
+@overflow(wrap)
+priv fn Cursor.scan_plain_fast(mut k: Cursor, d: [u8], end: u64) -> Step requires end <= d.len {
+    let i: u64 = k.i
+    if end < 64u64 || i > end - 64u64 { return Step.Go }
+    let lim: u64 = end - 64u64
+    let (vz, vn, v0f, vws) = (std.simd.u8x32.splat(0u8), std.simd.u8x32.splat(10u8), std.simd.u8x32.splat(15u8), std.simd.u8x32.from_array(WS_LUT))
+    let (code, blanks, line): (u64, u64, u8) = (k.code, k.blanks, line_to_u8(k.line))
+    while i <= lim {
+        let (v0, v1) = (std.simd.u8x32.load(d, i), std.simd.u8x32.load(d, i + 32u64))
+        if ((v0 == vz) | (v1 == vz)).bitmask() != 0u32 { return Step.Binary }
+        let nl: u64 = eq_mask64(v0, v1, vn)
+        if nl != 0u64 {
+            let nws: u64 = nws_lut64(v0, v1, v0 & v0f, v1 & v0f, vws)
+            let s1: u64 = nws + (~nl); let s2: u64 = s1 + (if line == 3u8 { 1u64 } else { 0u64 })
+            let cn: u64 = (s2 & nl).popcount()
+            code = code + cn; blanks = blanks + (nl.popcount() - cn)
+            line = if (s1 < nws) || (s2 < s1) { 3u8 } else { 1u8 - (nl >> 63u64).to_u8() }
+        } else if line != 3u8 {
+            line = if nws_lut64(v0, v1, v0 & v0f, v1 & v0f, vws) != 0u64 { 3u8 } else { 1u8 }
+        }
+        i = i + 64u64
+    }
+    k.i = i; k.line_lo = i; k.seg_lo = i; k.prev = ' '; k.code = code; k.blanks = blanks; k.line = u8_to_line(line)
+    Step.Go
+}
+
+/// Scans inside a `SlashStar` block comment in 64-byte SIMD blocks, matching only actual `*/`
+/// (and nested `/*`) transitions rather than bare `*` or `/` bytes.
+@overflow(wrap)
+priv fn Cursor.scan_block_fast(mut k: Cursor, d: [u8], end: u64, nested: bool, depth_in: u32) -> Step requires end <= d.len {
+    let i: u64 = k.i
+    if end < 64u64 || i > end - 64u64 { k.phase = Phase.Block { depth: depth_in }; return Step.Pass }
+    let lim: u64 = end - 64u64
+    let (vz, vn, vst, vsl) = (std.simd.u8x32.splat(0u8), std.simd.u8x32.splat(10u8), std.simd.u8x32.splat(42u8), std.simd.u8x32.splat(47u8))
+    let (v0f, vws) = (std.simd.u8x32.splat(15u8), std.simd.u8x32.from_array(WS_LUT))
+    let (depth, t, exit_code): (u32, Tallies, bool) = (depth_in, Tallies.of(k), false)
+    while i <= lim {
+        let (v0, v1) = (std.simd.u8x32.load(d, i), std.simd.u8x32.load(d, i + 32u64))
+        if ((v0 == vz) | (v1 == vz)).bitmask() != 0u32 { return Step.Binary }
+        let (m_st, m_sl): (u64, u64) = (eq_mask64(v0, v1, vst), eq_mask64(v0, v1, vsl))
+        let has_nxt: bool = i < lim
+        let nch: u8 = if has_nxt { d[i + 64u64] } else { 0u8 }
+        let m_cl: u64 = m_st & ((m_sl >> 1u64) | (if nch == 47u8 { 1u64 << 63u64 } else { 0u64 }))
+        let m_op: u64 = if nested { m_sl & ((m_st >> 1u64) | (if nch == 42u8 { 1u64 << 63u64 } else { 0u64 })) } else { 0u64 }
+        let m_tok: u64 = m_cl | m_op | (if !has_nxt { (m_st | (if nested { m_sl } else { 0u64 })) & (1u64 << 63u64) } else { 0u64 })
+        let m_nl: u64 = eq_mask64(v0, v1, vn)
+        if m_tok == 0u64 {
+            if m_nl != 0u64 { t.span(i, 64u64, m_nl, nws_lut64(v0, v1, v0 & v0f, v1 & v0f, vws), true, true) }
+            else if t.line < 2u8 { t.line = if nws_lut64(v0, v1, v0 & v0f, v1 & v0f, vws) != 0u64 { 2u8 } else { 1u8 } }
+            i = i + 64u64; continue
+        }
+        let (m_nws, pos, rem, bail): (u64, u64, u64, bool) = (nws_lut64(v0, v1, v0 & v0f, v1 & v0f, vws), 0u64, m_tok, false)
+        while rem != 0u64 {
+            let tz: u64 = rem.trailing_zeros()
+            if tz > pos { t.slice_span(i, pos, tz - pos, m_nl, m_nws, true, true) }
+            let hit: u64 = i + tz
+            if hit + 1u64 >= end { i = hit; bail = true; break }
+            if t.line < 2u8 { t.line = 2u8 }
+            if ((m_cl >> tz) & 1u64) != 0u64 {
+                if depth == 1u32 { i = hit + 2u64; t.seg_lo = i; exit_code = true; bail = true; break }
+                depth = depth - 1u32; pos = tz + 2u64; t.seg_lo = i + pos
+            } else { if depth < 4294967295u32 { depth = depth + 1u32 }; pos = tz + 2u64 }
+            rem = if pos < 64u64 { m_tok & (~0u64 << pos) } else { 0u64 }
+        }
+        if bail { break }
+        if pos < 64u64 { t.slice_span(i, pos, 64u64 - pos, m_nl, m_nws, true, true); i = i + 64u64 } else { i = i + pos }
+    }
+    k.i = i; k.line_lo = t.line_lo; k.seg_lo = t.seg_lo; k.prev = t.prev
+    k.code = t.code; k.comments = t.comments; k.blanks = t.blanks; k.line = u8_to_line(t.line)
+    if exit_code { k.phase = Phase.Code; Step.Go } else { k.phase = Phase.Block { depth }; Step.Pass }
+}
+
+/// Scans standard code in 64-byte SIMD blocks via prebuilt `u8x32.swizzle` token/whitespace LUTs,
+/// keeping counters in registers and resolving line comments, inline `/* ... */`, char literals,
+/// single-line strings (including escapes across 64B), 1-hash raw strings, and `\` escapes inline.
+@overflow(wrap)
+priv fn Cursor.scan_code_fast(
+    mut k: Cursor, d: [u8], lx: Lexer, fast_end: u64, vtok: simd<u8, 32>, ex_b: u8,
+) -> Step requires fast_end <= lx.end && lx.end <= d.len {
+    let i: u64 = k.i
+    if fast_end < 64u64 || i > fast_end - 64u64 { return Step.Pass }
+    let (lim, end, flags, has_ex): (u64, u64, u32, bool) = (fast_end - 64u64, lx.end, lx.spec.flags, ex_b != 0u8)
+    let (vz, vex, vws, v0f, vn) = (std.simd.u8x32.splat(0u8), std.simd.u8x32.splat(ex_b), std.simd.u8x32.from_array(WS_LUT), std.simd.u8x32.splat(15u8), std.simd.u8x32.splat(10u8))
+    let (has_hash_word, has_code_esc): (bool, bool) = ((flags & F_HASH_WORD) != 0u32, (flags & F_CODE_ESC) != 0u32)
+    let (has_dq, has_sq): (bool, bool) = ((flags & (F_DQ | F_DQ_RAW)) == F_DQ, (flags & (F_SQ | F_SQ_NO_IDENT)) == F_SQ)
+    let (has_char, has_bt, sq_esc, bt_esc): (bool, bool, bool, bool) = ((flags & F_CHAR) != 0u32, (flags & F_BT) != 0u32, (flags & F_SQ_RAW) == 0u32, (flags & F_BT_RAW) == 0u32)
+    let (has_raw_h, has_triple, has_nest): (bool, bool, bool) = ((flags & F_RAW_H) != 0u32, (flags & F_TRIPLE) != 0u32, (flags & F_NEST) != 0u32)
+    let (t, ret, next_phase, next_rh): (Tallies, Step, Phase, u32) = (Tallies.of(k), Step.Pass, Phase.Code, k.raw_hashes)
+    while i <= lim {
+        let (v0, v1) = (std.simd.u8x32.load(d, i), std.simd.u8x32.load(d, i + 32u64))
+        let (lo0, lo1) = (v0 & v0f, v1 & v0f)
+        let (e0, e1) = (v0 == vex, v1 == vex)
+        let m_tok: u64 = ((std.simd.u8x32.swizzle(vtok, lo0) == v0) | e0).bitmask().to_u64()
+            | (((std.simd.u8x32.swizzle(vtok, lo1) == v1) | e1).bitmask().to_u64() << 32u64)
+        let (m_nl, m_nws): (u64, u64) = (eq_mask64(v0, v1, vn), nws_lut64(v0, v1, lo0, lo1, vws))
+        if m_tok == 0u64 {
+            t.span(i, 64u64, m_nl, m_nws, false, true)
+            i = i + 64u64; continue
+        }
+        if has_ex { if ((v0 == vz) | (v1 == vz)).bitmask() != 0u32 { return Step.Binary } } else if (e0 | e1).bitmask() != 0u32 { return Step.Binary }
+        let (pos, rem, jumped, stop): (u64, u64, bool, bool) = (0u64, m_tok, false, false)
+        while rem != 0u64 {
+            let tz: u64 = rem.trailing_zeros()
+            if tz > pos { t.slice_span(i, pos, tz - pos, m_nl, m_nws, false, true) }
+            let hit: u64 = i + tz
+            let b: u8 = d[hit]
+            if b == 92u8 && has_code_esc {
+                if tz + 1u64 < 64u64 {
+                    if d[hit + 1u64] == 10u8 { t.code = t.code + 1u64; t.line = 0u8; t.line_lo = hit + 2u64; t.seg_lo = t.line_lo; t.prev = ' ' }
+                    else { t.line = 3u8; t.seg_lo = hit + 2u64 }
+                    pos = tz + 2u64; rem = if pos < 64u64 { m_tok & (~0u64 << pos) } else { 0u64 }; continue
+                }
+                i = hit; stop = true; break
+            }
+            if b == lx.open {
+                if (lx.spec.block is BlockStyle.SlashStar) && hit + 1u64 < end && d[hit + 1u64] == 42u8 {
+                    if t.line < 2u8 { t.line = 2u8 }
+                    if !has_nest && tz + 3u64 < 64u64 {
+                        let mcl: u64 = (eq_mask64(v0, v1, std.simd.u8x32.splat(42u8)) & (eq_mask64(v0, v1, std.simd.u8x32.splat(47u8)) >> 1u64)) & (~0u64 << (tz + 2u64))
+                        if mcl != 0u64 {
+                            let bt: u64 = mcl.trailing_zeros()
+                            if bt > tz + 2u64 { t.slice_span(i, tz + 2u64, bt - (tz + 2u64), m_nl, m_nws, true, true) }
+                            if t.line < 2u8 { t.line = 2u8 }
+                            pos = bt + 2u64; t.seg_lo = i + pos; rem = if pos < 64u64 { m_tok & (~0u64 << pos) } else { 0u64 }; continue
+                        }
+                    }
+                    i = hit + 2u64; next_phase = Phase.Block { depth: 1u32 }; ret = Step.Go; stop = true; break
+                }
+                let is_blk: bool = match lx.spec.block {
+                    BlockStyle.SlashStar => hit + 1u64 >= end,
+                    BlockStyle.BraceDash => hit + 1u64 >= end || d[hit + 1u64] == 45u8,
+                    BlockStyle.ParenStar => hit + 1u64 >= end || d[hit + 1u64] == 42u8,
+                    BlockStyle.None => false, _ => true,
+                }
+                if is_blk { i = hit; stop = true; break }
+            }
+            if b == lx.line_lead {
+                let (is_lc, need_bail): (bool, bool) = match lx.spec.line {
+                    LineStyle.Slash => if hit + 1u64 >= end { (false, true) } else { (d[hit + 1u64] == 47u8, false) },
+                    LineStyle.Hash => (!has_hash_word || is_sh_sep(byte_before(d, hit, t.line_lo, lx.start, t.prev)), false),
+                    LineStyle.Dash => if hit + 1u64 >= end { (false, true) } else { (d[hit + 1u64] == 45u8, false) },
+                    LineStyle.Semi | LineStyle.Percent => (true, false), LineStyle.None => (false, false),
+                }
+                if need_bail { i = hit; stop = true; break }
+                if is_lc {
+                    let after: u64 = tz + 1u64
+                    let rn: u64 = if after < 64u64 { m_nl >> after } else { 0u64 }
+                    if rn != 0u64 {
+                        if t.line == 3u8 { t.code = t.code + 1u64 } else { t.comments = t.comments + 1u64 }
+                        pos = after + rn.trailing_zeros() + 1u64; t.line = 0u8; t.line_lo = i + pos; t.seg_lo = t.line_lo; t.prev = ' '
+                        rem = if pos < 64u64 { m_tok & (~0u64 << pos) } else { 0u64 }; continue
+                    }
+                    let nl: u64 = find_nl_or_nul(d, i + 64u64, end)
+                    if nl >= end { if t.line < 2u8 { t.line = 2u8 }; i = end; next_phase = Phase.LineComment; ret = Step.Go; stop = true; break }
+                    if d[nl] == 0u8 { return Step.Binary }
+                    if t.line == 3u8 { t.code = t.code + 1u64 } else { t.comments = t.comments + 1u64 }
+                    t.line = 0u8; i = nl + 1u64; t.line_lo = i; t.seg_lo = i; t.prev = ' '; jumped = true; break
+                }
+                t.line = 3u8; pos = tz + 1u64; rem = rem & (rem - 1u64); continue
+            }
+            if b == lx.open { t.line = 3u8; pos = tz + 1u64; rem = rem & (rem - 1u64); continue }
+            if b == 39u8 && has_char && !has_sq {
+                let adv: u64 = if hit + 2u64 < end && d[hit + 1u64] != 92u8 && d[hit + 1u64] != 39u8 && d[hit + 1u64] != 10u8 && d[hit + 1u64] != 0u8 && d[hit + 2u64] == 39u8 { 3u64 }
+                    else if hit + 3u64 < end && d[hit + 1u64] == 92u8 && d[hit + 2u64] != 10u8 && d[hit + 2u64] != 0u8 && d[hit + 3u64] == 39u8 { 4u64 } else { 0u64 }
+                if adv > 0u64 {
+                    t.line = 3u8
+                    if tz + adv < 64u64 { pos = tz + adv; t.seg_lo = i + pos; rem = m_tok & (~0u64 << pos); continue }
+                    i = hit + adv; t.seg_lo = i; jumped = true; break
+                }
+                i = hit; stop = true; break
+            }
+            let (try_str, esc): (bool, bool) = if b == 34u8 && has_dq {
+                if has_raw_h && hit > t.seg_lo && (d[hit - 1u64] == 35u8 || d[hit - 1u64] == 114u8) {
+                    if raw_hash_before(d, t.seg_lo, t.line_lo, lx.start, t.prev, hit) is Option.Some(nh) {
+                        t.line = 3u8
+                        if nh == 1u32 {
+                            let rp: u64 = hit + 1u64
+                            while rp < end {
+                                let rh: u64 = find_nn1(d, rp, end, 34u8)
+                                if rh + 1u64 >= end || d[rh] != 34u8 { break }
+                                if d[rh + 1u64] == 35u8 { i = rh + 2u64; t.seg_lo = i; jumped = true; break }
+                                rp = rh + 1u64
+                            }
+                            if jumped { break }
+                        }
+                        i = hit + 1u64; next_phase = Phase.Str { mode: StrMode.RawHash }; next_rh = nh; ret = Step.Go; stop = true; break
+                    }
+                }
+                if has_triple && (flags & (F_SWIFT_RAW | F_CPP_RAW)) == 0u32 && hit + 2u64 < end && d[hit + 1u64] == 34u8 && d[hit + 2u64] == 34u8 {
+                    t.line = 3u8; i = hit + 3u64; next_phase = Phase.Str { mode: StrMode.TripleDouble }; ret = Step.Go; stop = true; break
+                }
+                ((flags & F_SWIFT_RAW) == 0u32 && ((flags & F_CPP_RAW) == 0u32 || hit <= t.seg_lo || d[hit - 1u64] != 82u8) && (!has_triple || hit + 2u64 < end), true)
+            } else if b == 39u8 && has_sq {
+                if has_triple && hit + 2u64 < end && d[hit + 1u64] == 39u8 && d[hit + 2u64] == 39u8 {
+                    t.line = 3u8; i = hit + 3u64; next_phase = Phase.Str { mode: StrMode.TripleSingle }; ret = Step.Go; stop = true; break
+                }
+                (!has_triple || hit + 2u64 < end, sq_esc)
+            } else if b == 96u8 && has_bt { (true, bt_esc) } else { (false, false) }
+            if try_str {
+                t.line = 3u8
+                let qp: u64 = 0u64
+                if tz + 1u64 < 64u64 {
+                    let mq: u64 = eq_mask64(v0, v1, std.simd.u8x32.splat(b))
+                    let me: u64 = if esc { eq_mask64(v0, v1, std.simd.u8x32.splat(92u8)) } else { 0u64 }
+                    let (all_s, sp, closed, hit_nl): (u64, u64, u64, bool) = (mq | me | m_nl, tz + 1u64, 0u64, false)
+                    while sp < 64u64 {
+                        let sm: u64 = all_s & (~0u64 << sp)
+                        if sm == 0u64 { break }
+                        let stz: u64 = sm.trailing_zeros()
+                        if ((mq >> stz) & 1u64) != 0u64 { closed = stz + 1u64; break }
+                        if esc && ((me >> stz) & 1u64) != 0u64 {
+                            if stz + 1u64 < 64u64 && ((m_nl >> (stz + 1u64)) & 1u64) == 0u64 { sp = stz + 2u64; continue }
+                            if stz == 63u64 && i + 64u64 < end && d[i + 64u64] != 10u8 && d[i + 64u64] != 0u8 { qp = i + 65u64; break }
+                        }
+                        qp = i + stz; hit_nl = true; break
+                    }
+                    if closed > 0u64 { pos = closed; t.seg_lo = i + pos; rem = if pos < 64u64 { m_tok & (~0u64 << pos) } else { 0u64 }; continue }
+                    if hit_nl { i = qp; next_phase = Phase.Str { mode: str_mode_of_quote(b) }; ret = Step.Go; stop = true; break }
+                }
+                if qp == 0u64 { qp = i + 64u64 }
+                let qclosed: bool = false
+                while qp < end {
+                    let qh: u64 = if esc { find_nn2(d, qp, end, b, 92u8) } else { find_nn1(d, qp, end, b) }
+                    if qh >= end { qp = end; break }
+                    let qb: u8 = d[qh]
+                    if qb == b { i = qh + 1u64; t.seg_lo = i; qclosed = true; break }
+                    if qb == 0u8 { return Step.Binary }
+                    if esc && qb == 92u8 && qh + 1u64 < end && d[qh + 1u64] != 10u8 && d[qh + 1u64] != 0u8 { qp = qh + 2u64; continue }
+                    qp = qh; break
+                }
+                if qclosed { jumped = true; break }
+                i = qp; next_phase = Phase.Str { mode: str_mode_of_quote(b) }; ret = Step.Go; stop = true; break
+            }
+            i = hit; stop = true; break
+        }
+        if stop { break }
+        if !jumped {
+            if pos < 64u64 { t.slice_span(i, pos, 64u64 - pos, m_nl, m_nws, false, true) }
+            i = i + 64u64
+        }
+    }
+    k.i = i; k.line_lo = t.line_lo; k.seg_lo = t.seg_lo; k.prev = t.prev
+    k.code = t.code; k.comments = t.comments; k.blanks = t.blanks; k.line = u8_to_line(t.line)
+    if ret is Step.Go { k.phase = next_phase; k.raw_hashes = next_rh }
+    ret
+}
+
+/// Single-pass `Phase.Code` scanner for HTML/XML (`BlockStyle.Html` + `MARKUP_LIT`).
+/// Handles `Text`, `Tag`, single-block `<!-- ... -->`, and single-block attributes in 64-byte SIMD blocks.
+@overflow(wrap)
+priv fn Cursor.scan_markup_fast(mut k: Cursor, d: [u8], lx: Lexer) -> Step requires lx.end <= d.len {
+    let (end, partial, i): (u64, bool, u64) = (lx.end, lx.partial, k.i)
+    let (vtok, vws) = (std.simd.u8x32.from_array(TOK_MARKUP), std.simd.u8x32.from_array(WS_LUT))
+    let (v0f, vn, vz, vlt) = (std.simd.u8x32.splat(15u8), std.simd.u8x32.splat(10u8), std.simd.u8x32.splat(0u8), std.simd.u8x32.splat(60u8))
+    while i < end {
+        if ((k.markup is MarkupState.Text) || (k.markup is MarkupState.Tag)) && end >= 64u64 && i <= end - 64u64 {
+            let (lim, t, in_tag, moved): (u64, Tallies, bool, bool) = (end - 64u64, Tallies.of(k), k.markup is MarkupState.Tag, false)
+            while i <= lim {
+                let (v0, v1) = (std.simd.u8x32.load(d, i), std.simd.u8x32.load(d, i + 32u64))
+                let (lo0, lo1) = (v0 & v0f, v1 & v0f)
+                let (t0, t1) = (std.simd.u8x32.swizzle(vtok, lo0) == v0, std.simd.u8x32.swizzle(vtok, lo1) == v1)
+                let m_nl: u64 = eq_mask64(v0, v1, vn)
+                if (t0 | t1).bitmask() == 0u32 {
+                    t.span(i, 64u64, m_nl, nws_lut64(v0, v1, lo0, lo1, vws), false, true)
+                    i = i + 64u64; moved = true; continue
+                }
+                if ((v0 == vz) | (v1 == vz)).bitmask() != 0u32 { return Step.Binary }
+                let m_lt: u64 = eq_mask64(v0, v1, vlt)
+                let m_tag: u64 = (t0.bitmask().to_u64() | (t1.bitmask().to_u64() << 32u64)) & (~m_lt)
+                let (m_nws, pos, bail): (u64, u64, bool) = (nws_lut64(v0, v1, lo0, lo1, vws), 0u64, false)
+                while pos < 64u64 {
+                    let rem: u64 = (if in_tag { m_tag } else { m_lt }) & (~0u64 << pos)
+                    if rem == 0u64 { break }
+                    let tz: u64 = rem.trailing_zeros()
+                    if tz > pos { t.slice_span(i, pos, tz - pos, m_nl, m_nws, false, true) }
+                    let hit: u64 = i + tz
+                    if !in_tag {
+                        if tz + 1u64 >= 64u64 { i = hit; bail = true; break }
+                        let nb: u8 = d[hit + 1u64]
+                        if nb == 33u8 {
+                            if tz + 6u64 < 64u64 && d[hit + 2u64] == 45u8 && d[hit + 3u64] == 45u8 {
+                                let mgt: u64 = eq_mask64(v0, v1, std.simd.u8x32.splat(62u8)) & (~0u64 << (tz + 6u64))
+                                let ce: u64 = 0u64
+                                while mgt != 0u64 {
+                                    let gt: u64 = mgt.trailing_zeros()
+                                    if d[i + gt - 1u64] == 45u8 && d[i + gt - 2u64] == 45u8 { ce = gt; break }
+                                    mgt = mgt & (mgt - 1u64)
+                                }
+                                if ce > 0u64 {
+                                    if t.line < 2u8 { t.line = 2u8 }
+                                    if ce > tz + 6u64 { t.slice_span(i, tz + 4u64, ce - (tz + 4u64), m_nl, m_nws, true, true) }
+                                    pos = ce + 1u64; continue
+                                }
+                            }
+                            i = hit; bail = true; break
+                        }
+                        if (nb | 32u8) == 115u8 && (tz + 3u64 >= 64u64
+                            || (((d[hit + 2u64] | 32u8) == 99u8 && (d[hit + 3u64] | 32u8) == 114u8)
+                            || ((d[hit + 2u64] | 32u8) == 116u8 && (d[hit + 3u64] | 32u8) == 121u8))) {
+                            i = hit; bail = true; break
+                        }
+                        if is_ascii_alpha(nb) || nb == 47u8 || nb == 63u8 { in_tag = true }
+                        t.line = 3u8; pos = tz + 1u64
+                    } else {
+                        let b: u8 = d[hit]
+                        if b == 62u8 { in_tag = false; t.line = 3u8; pos = tz + 1u64; continue }
+                        if tz == 0u64 { i = hit; bail = true; break }
+                        if !is_markup_quote_sep(byte_before(d, hit, t.line_lo, lx.start, t.prev)) { t.line = 3u8; pos = tz + 1u64; continue }
+                        let qrem: u64 = if tz + 1u64 < 64u64 { (eq_mask64(v0, v1, std.simd.u8x32.splat(b)) | m_nl) & (~0u64 << (tz + 1u64)) } else { 0u64 }
+                        if qrem != 0u64 {
+                            let qt: u64 = qrem.trailing_zeros()
+                            if ((m_nl >> qt) & 1u64) == 0u64 { t.line = 3u8; pos = qt + 1u64; continue }
+                        }
+                        i = hit; bail = true; break
+                    }
+                }
+                moved = true
+                if bail { break }
+                if pos < 64u64 { t.slice_span(i, pos, 64u64 - pos, m_nl, m_nws, false, true) }
+                i = i + 64u64
+            }
+            if moved {
+                k.code = t.code; k.comments = t.comments; k.blanks = t.blanks; k.line = u8_to_line(t.line)
+                k.markup = if in_tag { MarkupState.Tag } else { MarkupState.Text }
+                k.line_lo = t.line_lo; k.prev = t.prev; k.seg_lo = i
+                if i >= end { break }
+            }
+        }
+        if !(is_in_tag(k.markup)) {
+            let hit: u64 = find_nn1(d, i, end, 60u8)
+            if hit > i {
+                if !(k.line is LineKind.Code) && has_non_ws(d, i, hit) { k.line = LineKind.Code }
+                else if k.line is LineKind.Start { k.line = LineKind.Blank }
+            }
+            if hit >= end { k.i = end; return Step.Stop }
+            let b: u8 = d[hit]
+            if b == 10u8 { k.newline(hit); i = hit + 1u64; continue }
+            if b == 0u8 { return Step.Binary }
+            if hit + 1u64 >= end {
+                if partial { k.i = hit; return Step.Stop }
+                k.line = LineKind.Code; i = end; break
+            }
+            let nb: u8 = d[hit + 1u64]
+            if k.markup is MarkupState.Text {
+                if nb == 33u8 {
+                    if partial && hit + 4u64 > end && (hit + 2u64 >= end || d[hit + 2u64] == 45u8) {
+                        k.i = hit; return Step.Stop
+                    }
+                    if hit + 3u64 < end && d[hit + 2u64] == 45u8 && d[hit + 3u64] == 45u8 {
+                        k.line = mark_comment(k.line)
+                        let cp: u64 = hit + 4u64
+                        let ch: u64 = find_nn1(d, cp, end, 45u8)
+                        while ch + 2u64 < end && d[ch] == 45u8 {
+                            if d[ch + 1u64] == 45u8 && d[ch + 2u64] == 62u8 { break }
+                            ch = find_nn1(d, ch + 1u64, end, 45u8)
+                        }
+                        if ch + 2u64 < end && d[ch] == 45u8 && d[ch + 1u64] == 45u8 && d[ch + 2u64] == 62u8 {
+                            i = ch + 3u64; k.seg_lo = i; continue
+                        }
+                        k.phase = Phase.Block { depth: 1u32 }; k.i = cp; return Step.Go
+                    }
+                    if hit + 2u64 >= end && partial { k.i = hit; return Step.Stop }
+                } else if (nb | 32u8) == 115u8 {
+                    match match_raw_tag(d, hit + 1u64, end) {
+                        RawTagMatch.NeedMore => if partial { k.i = hit; return Step.Stop },
+                        RawTagMatch.Script => { k.markup = MarkupState.OpenScript; k.line = LineKind.Code; i = hit + 7u64; continue },
+                        RawTagMatch.Style => { k.markup = MarkupState.OpenStyle; k.line = LineKind.Code; i = hit + 6u64; continue },
+                        RawTagMatch.NoMatch => {},
+                    }
+                }
+                if is_markup_tag_start(d, hit + 1u64, end) { k.markup = MarkupState.Tag }
+                k.line = LineKind.Code; i = hit + 1u64
+            } else {
+                if nb == 47u8 {
+                    let name: [u8] = if k.markup is MarkupState.RawScript { b"script" } else { b"style" }
+                    match match_tag_name(d, hit + 2u64, end, name) {
+                        PrefixMatch.NeedMore => if partial { k.i = hit; return Step.Stop },
+                        PrefixMatch.Matched => { k.markup = MarkupState.Tag; k.line = LineKind.Code; i = hit + 2u64 + name.len; continue },
+                        PrefixMatch.NoMatch => {},
+                    }
+                }
+                k.line = LineKind.Code; i = hit + 1u64
+            }
+        } else {
+            let p: u64 = i
+            let saw_nws: bool = k.line is LineKind.Code
+            let saw_any: bool = !(k.line is LineKind.Start)
+            while p < end {
+                let b: u8 = d[p]
+                if b == 62u8 {
+                    let prev_b: u8 = if p > k.line_lo { d[p - 1u64] } else if p == lx.start { k.prev } else { 32u8 }
+                    k.markup = if prev_b == 47u8 { MarkupState.Text }
+                        else { match k.markup { MarkupState.OpenScript => MarkupState.RawScript, MarkupState.OpenStyle => MarkupState.RawStyle, _ => MarkupState.Text } }
+                    k.line = LineKind.Code; p = p + 1u64; break
+                }
+                if b == 34u8 || b == 39u8 {
+                    let prev_b: u8 = if p > k.line_lo { d[p - 1u64] } else if p == lx.start { k.prev } else { 32u8 }
+                    k.line = LineKind.Code; saw_nws = true
+                    if is_markup_quote_sep(prev_b) {
+                        let q: u64 = p + 1u64
+                        while q < end {
+                            let qb: u8 = d[q]
+                            if qb == b { break }
+                            if qb == 10u8 || qb == 0u8 { break }
+                            q = q + 1u64
+                        }
+                        if q < end && d[q] == b { p = q + 1u64; k.seg_lo = p; continue }
+                        if q < end && d[q] == 0u8 { return Step.Binary }
+                        k.phase = Phase.Str { mode: if b == 34u8 { StrMode.Double } else { StrMode.Single } }
+                        k.i = q; return Step.Go
+                    }
+                    p = p + 1u64; continue
+                }
+                if b == 10u8 {
+                    if saw_nws { k.line = LineKind.Code } else if k.line is LineKind.Start { k.line = LineKind.Blank }
+                    k.newline(p); saw_nws = false; saw_any = false; p = p + 1u64; continue
+                }
+                if b == 0u8 { return Step.Binary }
+                saw_any = true
+                if !saw_nws && !is_ws(b) { saw_nws = true; k.line = LineKind.Code }
+                p = p + 1u64
+            }
+            if p >= end {
+                if saw_nws { k.line = LineKind.Code } else if saw_any && k.line is LineKind.Start { k.line = LineKind.Blank }
+                k.i = end; return Step.Stop
+            }
+            i = p
+        }
+    }
+    k.i = end
+    Step.Stop
+}
+
+/// Scans `d[start..end]` and returns the bytes consumed, or `None` when a NUL (`\x00`) byte marks
+/// the file binary. On `ChunkEnd.Partial`, stops before any split multi-byte delimiter.
+@overflow(wrap)
+priv fn scan_chunk(d: [u8], start: u64, end: u64, spec: LangSpec, mut st: ScanState, mut c: Counts, mode: ChunkEnd) -> Option<u64> requires start <= end && end <= d.len {
+    let lx: Lexer = Lexer.of(spec, start, end, mode)
+    let k: Cursor = Cursor {
+        i: start, line_lo: start, seg_lo: start,
+        phase: st.phase, raw_hashes: st.raw_hashes, line: st.line, prev: st.prev,
+        markup: st.markup, yaml_node: st.yaml_node,
+        code: 0u64, comments: 0u64, blanks: 0u64,
+    }
+    let is_js_re: bool = has_flag(spec, F_JS_REGEX)
+    let is_plain: bool = lx.lead == 0u8
+    let is_yaml_fast: bool = has_flag(spec, F_QUOTE_YAML)
+    let is_fast_code: bool = !is_plain && !is_yaml_fast && !is_js_re
+        && !(lx.stops is Stops.Markup) && !(lx.stops is Stops.Lua)
+    let is_markup_fast: bool = (lx.stops is Stops.Markup) && (spec.block is BlockStyle.Html)
+        && has_flag(spec, F_DQ) && has_flag(spec, F_SQ)
+        && has_flag(spec, F_DQ_RAW) && has_flag(spec, F_SQ_RAW)
+    let code_fast_end: u64 = if is_fast_code && lx.partial && has_flag(spec, F_RAW_H | F_SWIFT_RAW | F_CPP_RAW) {
+        partial_prefix_cut(d, start, end, spec)
+    } else {
+        end
+    }
+    let (vtok, ex_b): (simd<u8, 32>, u8) = if is_fast_code && start + 64u64 <= code_fast_end {
+        build_tok_lut(lx.stops, lx.lead, lx.open)
+    } else {
+        (std.simd.u8x32.splat(0u8), 0u8)
+    }
+    let blk_slash: bool = spec.block is BlockStyle.SlashStar
+    let blk_nest: bool = has_flag(spec, F_NEST)
+    while k.i < end {
+        let phase: Phase = k.phase
+        let step: Step = if phase is Phase.Code {
+            if is_plain && k.i + 64u64 <= end {
+                k.scan_plain_fast(d, end)
+            } else {
+                let fs: Step = if is_fast_code && k.i + 64u64 <= code_fast_end {
+                    k.scan_code_fast(d, lx, code_fast_end, vtok, ex_b)
+                } else if is_js_re {
+                    k.scan_js_entry(d, lx, mut st)
+                } else if is_yaml_fast {
+                    k.scan_yaml_fast(d, lx, mut st)
+                } else if is_markup_fast {
+                    k.scan_markup_fast(d, lx)
+                } else {
+                    Step.Pass
+                }
+                if fs is Step.Pass && k.i < end {
+                    let s: Step = if k.line is LineKind.Start { k.line_start(d, lx) } else { Step.Pass }
+                    if s is Step.Pass { k.in_code(d, lx, mut st) } else { s }
+                } else {
+                    fs
+                }
+            }
+        } else if phase is Phase.Str { mode: smode } {
+            k.in_string(d, lx, smode, st)
+        } else if phase is Phase.Block { depth } {
+            if blk_slash && k.i + 64u64 <= end {
+                let bs: Step = k.scan_block_fast(d, end, blk_nest, depth)
+                if bs is Step.Pass && k.i < end {
+                    match k.phase { Phase.Block { depth: nd } => k.in_block(d, lx, nd), _ => Step.Go }
+                } else { bs }
+            } else {
+                k.in_block(d, lx, depth)
+            }
+        } else if phase is Phase.Regex { in_class } {
+            k.in_regex(d, lx, in_class)
+        } else if phase is Phase.RegexEsc { in_class } {
+            k.after_regex_escape(d, in_class)
+        } else if phase is Phase.StrEscaped { mode: smode } {
+            k.after_escape(d, smode)
+        } else if phase is Phase.YamlSqClose {
+            if d[k.i] == 39u8 {
+                k.phase = Phase.Str { mode: StrMode.Single }
+                k.line = LineKind.Code
+                k.i = k.i + 1u64
+            } else {
+                k.phase = Phase.Code
+                k.yaml_node = YamlNode.Closed
+                k.seg_lo = k.i
+            }
+            Step.Go
+        } else {
+            k.close_line(d, end, find_nl_or_nul(d, k.i, end), Phase.LineComment)
+        }
+        if step is Step.Binary { return Option.None }
+        if step is Step.Stop { break }
+    }
+    if lx.partial {
+        if has_flag(spec, F_SQ_JS_KW) {
+            if !(k.phase is Phase.Code) || (k.line is LineKind.Start) {
+                st.ident_len = 0u8
+            } else if k.i > start {
+                save_ident_tail(d, start, k.line_lo, k.i, mut st)
+            }
+        }
+        if !(k.line is LineKind.Start) && k.i > start { k.prev = d[k.i - 1u64] }
+    } else {
+        st.ident_len = 0u8
+        if is_js_re { st.aux = ScanAux.None }
+        if !(k.line is LineKind.Start) { k.tally(); k.phase = Phase.Code; k.prev = ' ' }
+        k.markup = MarkupState.Text; k.yaml_node = YamlNode.LineStart; st.yaml_flow = 0u32
+    }
+    st.phase = k.phase; st.raw_hashes = k.raw_hashes; st.line = k.line; st.prev = k.prev
+    st.markup = k.markup; st.yaml_node = k.yaml_node
+    c.lines = c.lines + k.code + k.comments + k.blanks
+    c.code = c.code + k.code; c.comments = c.comments + k.comments; c.blanks = c.blanks + k.blanks
+    Option.Some(k.i)
+}
+@inline priv fn bom_len(d: [u8]) -> u64 {
+    if d.len >= 3u64 && d[0u64] == 0xefu8 && d[1u64] == 0xbbu8 && d[2u64] == 0xbfu8 { 3u64 } else { 0u64 }
+}
+
+/// Whether any line in `d[from..end]` contains a `/` outside `//` and `/*` (preserving `/**//`
+/// where `*/` immediately precedes a regex opener) followed later on the same line by `"`, `'`,
+/// `` ` ``, or `/*`. When `false`, JS/TS regex lexing cannot alter line counts or cross-line phase.
+@overflow(wrap)
+priv fn has_risky_js_slash(d: [u8], from: u64, end: u64) -> bool requires from <= end && end <= d.len {
+    let i: u64 = std.bytes.find_byte(d, from, end, 47u8)
+    while i < end {
+        let prev_sl: bool = i > from && d[i - 1u64] == 47u8
+        let prev2_st: bool = i > from + 1u64 && d[i - 2u64] == 42u8
+        let next_b: u8 = if i + 1u64 < end { d[i + 1u64] } else { 0u8 }
+        if next_b != 47u8 && next_b != 42u8 && (!prev_sl || prev2_st) {
+            let p: u64 = i + 1u64
+            while p < end {
+                let h: u64 = find_nn4(d, p, end, 34u8, 39u8, 96u8, 47u8)
+                if h >= end { return false }
+                let hb: u8 = d[h]
+                if hb == 10u8 { i = std.bytes.find_byte(d, h + 1u64, end, 47u8); break }
+                if hb == 0u8 { p = h + 1u64; continue }
+                if hb != 47u8 || (h + 1u64 < end && d[h + 1u64] == 42u8) { return true }
+                p = h + 1u64
+            }
+            if p >= end { return false }
+        } else {
+            i = std.bytes.find_byte(d, i + 1u64, end, 47u8)
+        }
+    }
+    false
+}
+
+/// Counts an in-memory slice; returns `None` when a NUL byte marks it binary.
+pub fn count_bytes(d: [u8], spec: LangSpec) -> Option<Counts> {
+    let c: Counts = Counts { files: 1u64, lines: 0u64, blanks: 0u64, comments: 0u64, code: 0u64, bytes: d.len }
+    let start: u64 = bom_len(d)
+    if start >= d.len { return Option.Some(c) }
+    let eff: LangSpec = if has_flag(spec, F_JS_REGEX) && !has_risky_js_slash(d, start, d.len) {
+        LangSpec { line: spec.line, block: spec.block, flags: spec.flags & (~F_JS_REGEX) }
+    } else {
+        spec
+    }
+    let st: ScanState = scan_state_init()
+    if scan_chunk(d, start, d.len, eff, mut st, mut c, ChunkEnd.Eof) is Option.None { return Option.None }
+    Option.Some(c)
+}
+
+priv fn step_stream_buf(mut buf: std.bytes.Bytes, spec: LangSpec, mut st: ScanState, mut c: Counts) -> bool {
+    let consumed: Option<u64> = {
+        let d: [u8] = buf.view_of()
+        let tail_lo: u64 = if d.len > 4096u64 { d.len - 4096u64 } else { 0u64 }
+        let nl: u64 = match std.bytes.rfind_byte(d[tail_lo..d.len], 10u8) { Option.Some { value } => tail_lo + value, Option.None => d.len }
+        if nl < d.len {
+            let saved: ScanState = st
+            match scan_chunk(d, 0u64, nl + 1u64, spec, mut st, mut c, ChunkEnd.Partial) {
+                Option.Some { value } => if value == 0u64 && nl + 1u64 < d.len {
+                    // Scanning only through the last LF stalled on lookahead while more bytes are
+                    // already buffered; restore state and scan the full buffer instead of stalling.
+                    st = saved
+                    scan_chunk(d, 0u64, d.len, spec, mut st, mut c, ChunkEnd.Partial)
+                } else {
+                    Option.Some { value }
+                },
+                Option.None => Option.None,
+            }
+        } else if d.len >= READ_CHUNK {
+            scan_chunk(d, 0u64, d.len, spec, mut st, mut c, ChunkEnd.Partial)
+        } else {
+            Option.Some(0u64)
+        }
+    }
+    let n: u64 = match consumed { Option.Some { value } => value, Option.None => return false }
+    if n > 0u64 { buf.consume(n) }
+    true
+}
+
+priv fn finish_stream_buf(buf: std.bytes.Bytes, spec: LangSpec, mut st: ScanState, mut c: Counts)
+    -> Option<Counts> {
+    if buf.len() > 0u64 || !(st.line is LineKind.Start) {
+        if scan_chunk(buf.view_of(), 0u64, buf.len(), spec, mut st, mut c, ChunkEnd.Eof) is .None { return .None }
+    }
+    Option.Some(c)
+}
+
+/// Streams lossless `OsPath` `path` through reusable `buf` (256 KiB); returns `None` for binary (`\x00`) files.
+pub fn count_file(path: std.path.OsPath, spec: LangSpec, mut buf: std.bytes.Bytes) -> Option<Counts> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_os(path, std.sys.OpenHow.Read)?
+    defer std.sys.close_quiet(move fd)
+    buf.clear()
+    let first: u64 = std.sys.Fs.read_some(fd, mut buf)?
+    if first == 0u64 { return Option.Some { value: Counts { files: 1u64, lines: 0u64, blanks: 0u64, comments: 0u64, code: 0u64, bytes: 0u64 } } }
+    if first < READ_CHUNK && std.sys.Fs.read_some(fd, mut buf)? == 0u64 { return count_bytes(buf.view_of(), spec) }
+    let c: Counts = Counts { files: 1u64, lines: 0u64, blanks: 0u64, comments: 0u64, code: 0u64, bytes: buf.len() }
+    while buf.len() < 3u64 {
+        let got: u64 = std.sys.Fs.read_some(fd, mut buf)?
+        if got == 0u64 { break }
+        c.bytes = c.bytes + got
+    }
+    let bl: u64 = bom_len(buf.view_of())
+    if bl > 0u64 { buf.consume(bl) }
+    let st: ScanState = scan_state_init()
+    loop {
+        if !step_stream_buf(mut buf, spec, mut st, mut c) { return Option.None }
+        let got: u64 = std.sys.Fs.read_some(fd, mut buf)?
+        if got == 0u64 { break }
+        c.bytes = c.bytes + got
+    }
+    finish_stream_buf(buf, spec, mut st, mut c)
+}
+
+/// Streams open `fd` through reusable `buf` (256 KiB). When `known_eof_size > 0` comes from a
+/// regular file on a local filesystem where a short read proves EOF, avoids the trailing `read -> 0`
+/// probe once the opening read returns `known_eof_size` (`< READ_CHUNK`).
+priv fn count_fd_sized(fd: std.os.Fd, spec: LangSpec, mut buf: std.bytes.Bytes, known_eof_size: i64) -> Option<Counts>
+    needs { std.os.Libc } fails { std.os.Errno } {
+    if buf.cap() < READ_CHUNK { buf = std.bytes.Bytes.with_capacity(READ_CHUNK) } else { buf.clear() }
+    let first: u64 = buf.read_from_fd(fd, READ_CHUNK)?
+    if first == 0u64 { return count_bytes(b"", spec) }
+    if first < READ_CHUNK {
+        if known_eof_size > 0i64 && first == known_eof_size.to_u64() {
+            return count_bytes(buf.view_of(), spec)
+        }
+        if buf.read_from_fd(fd, READ_CHUNK - first)? == 0u64 {
+            return count_bytes(buf.view_of(), spec)
+        }
+    }
+    count_fd_from_head(fd, spec, mut buf)?
+}
+
+/// Streams open `fd` through reusable `buf` (256 KiB); returns `None` for binary (`\x00`) files.
+pub fn count_fd(fd: std.os.Fd, spec: LangSpec, mut buf: std.bytes.Bytes) -> Option<Counts>
+    needs { std.os.Libc } fails { std.os.Errno } {
+    count_fd_sized(fd, spec, mut buf, -1i64)?
+}
+
+/// Continues streaming `fd` after its opening bytes are already loaded in `buf`.
+fn count_fd_from_head(fd: std.os.Fd, spec: LangSpec, mut buf: std.bytes.Bytes) -> Option<Counts>
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let c: Counts = Counts { files: 1u64, lines: 0u64, blanks: 0u64, comments: 0u64, code: 0u64, bytes: buf.len() }
+    while buf.len() < 3u64 {
+        let got: u64 = buf.read_from_fd(fd, READ_CHUNK)?
+        if got == 0u64 { break }
+        c.bytes = c.bytes + got
+    }
+    let bl: u64 = bom_len(buf.view_of())
+    if bl > 0u64 { buf.consume(bl) }
+    let st: ScanState = scan_state_init()
+    loop {
+        if !step_stream_buf(mut buf, spec, mut st, mut c) { return Option.None }
+        let got: u64 = buf.read_from_fd(fd, READ_CHUNK)?
+        if got == 0u64 { break }
+        c.bytes = c.bytes + got
+    }
+    finish_stream_buf(buf, spec, mut st, mut c)
+}

@@ -1,0 +1,529 @@
+namespace tar
+
+/// Where a [[Writer]] sits in the byte stream: between entries or inside one.
+/// `declared` is the entry size from its header, `written` how much [[Writer.write_data]] has
+/// produced, and `pad` the zero bytes [[Writer.end_entry]] still owes the block boundary.
+@derive(Copy)
+priv enum WriterState {
+    Idle
+    InEntry { declared: u64, written: u64, pad: u64 }
+}
+
+/// Streaming USTAR/PAX/GNU writer: appends complete 512-byte blocks to `out` as entries arrive, so a
+/// whole archive is never buffered. Lifecycle: [[Writer.new]], then per entry
+/// [[Writer.begin_entry]] / [[Writer.write_data]] / [[Writer.end_entry]] (or one
+/// [[Writer.write_entry]]), and [[Writer.finish]] for the two trailing zero blocks.
+pub struct Writer {
+    priv opts: Options
+    priv format: Format
+    priv globals: Globals
+    priv has_globals: bool = false
+    priv globals_emitted: bool
+    priv state: WriterState
+    priv bytes_written: u64
+    priv paths: PathIndex
+    priv pax_buf: Vec<u8> = []
+}
+
+/// A writer with the fail-closed defaults of [[Options.standard]] and no global PAX defaults.
+pub fn Writer.new() -> Writer {
+    Writer.with_options(Options.standard())
+}
+
+/// A writer with explicit [[Options]], using USTAR plus lossless PAX extensions.
+pub fn Writer.with_options(opts: Options) -> Writer {
+    Writer.for_format(.Pax, opts)
+}
+
+/// Choose the wire format. GNU and USTAR are whole-second formats.
+/// A member that cannot be represented is refused before writing any bytes.
+pub fn Writer.for_format(format: Format, opts: Options) -> Writer {
+    Writer {
+        opts, format,
+        globals: Globals.empty(),
+        has_globals: false,
+        globals_emitted: true,
+        state: .Idle,
+        bytes_written: 0,
+        paths: path_index_new(),
+    }
+}
+
+/// A writer whose first entry is preceded by one global PAX header (`g`) carrying `globals`.
+pub fn Writer.with_globals(move globals: Globals, opts: Options) -> Writer {
+    let w = Writer.with_options(opts)
+    w.globals = globals
+    w.has_globals = true
+    w.globals_emitted = false
+    w
+}
+
+/// Rejects an interior NUL before emitting headers or PAX records.
+@inline
+priv fn validate_no_nul(text: str, at: u64) fails { Error } {
+    if text.len > 0u64 && std.bytes.find_byte(text, 0u64, text.len, 0u8) < text.len {
+        fail Error.PaxMalformed { at }
+    }
+}
+
+/// Single-pass NUL rejection + ASCII check for raw writer paths (`bit 1` = non-ASCII).
+@inline
+@overflow(wrap)
+priv fn scan_raw_path_bytes(b: [u8], at: u64) -> u64 fails { Error } {
+    let n: u64 = b.len
+    let i: u64 = 0u64
+    let hi: u64 = 0u64
+    while n - i >= 8u64 {
+        let w: u64 = std.bytes.load_u64_le(b, i)
+        if (((w - 0x0101_0101_0101_0101u64) & (w ^ std.u64.MAX)) & 0x8080_8080_8080_8080u64) != 0u64 {
+            fail Error.PaxMalformed { at }
+        }
+        hi |= w
+        i += 8u64
+    }
+    while i < n {
+        let c: u8 = b[i]
+        if c == 0u8 { fail Error.PaxMalformed { at } }
+        hi |= c.to_u64()
+        i += 1u64
+    }
+    if (hi & 0x8080_8080_8080_8080u64) != 0u64 { 2u64 } else { 0u64 }
+}
+
+/// Rejects NUL bytes and oversized metadata values before emitting headers or PAX records.
+@inline
+priv fn validate_writer_meta_text(text: str, at: u64, what: Blob, cap: u64) fails { Error } {
+    if text.len == 0u64 { return }
+    if text.len > cap {
+        fail Error.TooLarge { at, what, len: text.len, cap }
+    }
+    validate_no_nul(text, at)?
+}
+
+pub fn Writer.format(w: Writer) -> Format { w.format }
+
+/// Total bytes appended so far, including headers, PAX metadata bodies and padding.
+@inline
+pub fn Writer.bytes_written(w: Writer) -> u64 { w.bytes_written }
+
+/// Validate an owner field (`uname`/`gname`) against `cap` and interior NULs in one pass,
+/// returning `true` when PAX encoding is required (over 32 bytes or non-ASCII).
+@inline
+priv fn check_writer_meta_pax(text: str, at: u64, cap: u64) -> bool fails { Error } {
+    if text.len == 0u64 { return false }
+    if text.len > cap { fail Error.TooLarge { at, what: .Pax, len: text.len, cap } }
+    (scan_raw_path_bytes(text, at)? & 2u64) != 0u64 || text.len > 32u64
+}
+
+priv fn emit_extension(mut out: Vec<u8>, move name: str, flag: u8, body: [u8], format: Format) {
+    let nul: u64 = if format is .Gnu { 1u64 } else { 0u64 }
+    let size: u64 = body.len() + nul
+    if size > 0u64 && size <= BLOCK_SIZE {
+        write_header_and_small_data(mut out, Header { path: name, size }, format, flag, 0u64, body)
+        return
+    }
+    write_header_into(Header { path: name, size }, format, flag, mut out)
+    out.push_bytes(body)
+    push_zero_bytes(mut out, nul + pad_size(size))
+}
+
+/// Old GNU has no prefix field. LongLink carries the full NUL-terminated
+/// spelling, even when the path could have been split in USTAR.
+priv fn emit_gnu_extensions(h: Header, mut out: Vec<u8>) {
+    if h.link.len() > 100 { emit_extension(mut out, "././@LongLink", 'K', h.link, .Gnu) }
+    if h.path.len() > 100 { emit_extension(mut out, "././@LongLink", 'L', h.path, .Gnu) }
+}
+
+/// Add the exact framed byte count `emit_extension` appends, rejecting `u64` overflow as `TooLarge`.
+@inline
+priv fn add_extension_frame(total: u64, body_len: u64, nul: u64, at: u64, size: u64) -> u64 fails { Error } {
+    if body_len > std.u64.MAX - nul { fail Error.TooLarge { at, what: .Entry, len: size, cap: 0u64 } }
+    let ext_size: u64 = body_len + nul
+    let pad: u64 = pad_size(ext_size)
+    if ext_size > std.u64.MAX - pad { fail Error.TooLarge { at, what: .Entry, len: size, cap: 0u64 } }
+    let payload: u64 = ext_size + pad
+    if payload > std.u64.MAX - BLOCK_SIZE { fail Error.TooLarge { at, what: .Entry, len: size, cap: 0u64 } }
+    let frame: u64 = BLOCK_SIZE + payload
+    if frame > std.u64.MAX - total { fail Error.TooLarge { at, what: .Entry, len: size, cap: 0u64 } }
+    total + frame
+}
+
+/// Verify an entry's framing and payload against the reader's offset bound before admitting its
+/// name or emitting bytes, using checked framing arithmetic so exhausted offsets never wrap.
+@inline
+priv fn check_writer_entry_bound(at: u64, h: Header, format: Format, global_len: u64, local_len: u64, opts: Options) fails { Error } {
+    let header_bytes: u64 = BLOCK_SIZE
+    if format is .Gnu {
+        if h.link.len() > 100u64 {
+            header_bytes = add_extension_frame(header_bytes, h.link.len(), 1u64, at, h.size)?
+        }
+        if h.path.len() > 100u64 {
+            header_bytes = add_extension_frame(header_bytes, h.path.len(), 1u64, at, h.size)?
+        }
+    }
+    if global_len > 0u64 {
+        header_bytes = add_extension_frame(header_bytes, global_len, 0u64, at, h.size)?
+    }
+    if local_len > 0u64 {
+        header_bytes = add_extension_frame(header_bytes, local_len, 0u64, at, h.size)?
+    }
+    check_entry_offset_bound(at, header_bytes, h.size, opts.max_entry_bytes, .Entry)?
+}
+
+priv fn prepare_header(w: Writer, h: Header) -> Header fails { Error } {
+    let at = w.bytes_written
+    if !(w.state is .Idle) { fail Error.WrongState { at } }
+    if !(h.kind is .Regular) && h.size != 0 {
+        fail Error.UnsupportedType { at, flag: kind_to_flag(h.kind) }
+    }
+    if h.size > w.opts.max_entry_bytes {
+        fail Error.TooLarge { at, what: .Entry, len: h.size, cap: w.opts.max_entry_bytes }
+    }
+    if h.mtime_nsec >= NANOS || w.globals.mtime_nsec >= NANOS ||
+       (w.globals.mtime is .None && w.globals.mtime_nsec != 0) {
+        fail Error.BadNumber { at, field: .Mtime }
+    }
+    if !w.opts.validate_paths {
+        // Stored names are verbatim here, but an interior NUL would still corrupt every frame.
+        validate_no_nul(h.path, at)?
+    }
+    if h.link.len() > w.opts.max_link_bytes {
+        if w.opts.validate_paths && (h.kind is .Symlink | .Hardlink) {
+            fail Error.LinkRejected { at, fault: .TooLong }
+        }
+        fail Error.TooLarge { at, what: .Link, len: h.link.len(), cap: w.opts.max_link_bytes }
+    }
+    let path = if w.opts.validate_paths {
+        try { normalize_path(h.path, w.opts)? } catch { e => fail stamp_error_at(e, at) }
+    } else { h.path.clone() }
+    let link = if w.opts.validate_paths && h.kind is .Hardlink {
+        normalize_hardlink_target(h.link, w.opts, at)?
+    } else { h.link.clone() }
+    // Link targets for every other kind travel verbatim in the header; never emit an interior NUL.
+    if !(w.opts.validate_paths && (h.kind is .Symlink | .Hardlink)) {
+        validate_no_nul(h.link, at)?
+    }
+    if h.kind is .Directory && !path.ends_with("/") { path.push("/") }
+    if path.len() > w.opts.max_path_bytes {
+        fail Error.TooLarge { at, what: .Path, len: path.len(), cap: w.opts.max_path_bytes }
+    }
+    validate_writer_meta_text(h.uname, at, .Pax, w.opts.max_metadata_bytes)?
+    validate_writer_meta_text(h.gname, at, .Pax, w.opts.max_metadata_bytes)?
+    Header {
+        path, link, kind: h.kind, size: h.size, mode: h.mode, uid: h.uid, gid: h.gid,
+        mtime: h.mtime, mtime_nsec: h.mtime_nsec, uname: h.uname.clone(), gname: h.gname.clone(),
+    }
+}
+
+priv fn validate_globals_norm(g: Globals, opts: Options, at: u64) -> Option<str> fails { Error } {
+    if g.mtime_nsec >= NANOS || (g.mtime is .None && g.mtime_nsec != 0) {
+        fail Error.BadNumber { at, field: .Mtime }
+    }
+    let norm_path: Option<str> = .None
+    if g.path is .Some(name) {
+        validate_writer_meta_text(name, at, .Path, opts.max_path_bytes)?
+        // An empty global path cancels inheritance for the key, exactly like `linkpath`.
+        if opts.validate_paths && name.len() > 0 {
+            let norm: str = try { normalize_path(name, opts)? } catch { e => fail stamp_error_at(e, at) }
+            if norm != name { norm_path = .Some(move norm) }
+        }
+    }
+    if g.linkpath is .Some(link) {
+        validate_writer_meta_text(link, at, .Link, opts.max_link_bytes)?
+        // Unlike an entry-relative symlink, a default must also be safe at root.
+        if opts.validate_paths && link.len() > 0 {
+            try { validate_link_target("", link, .Symlink, opts)? } catch { e => fail stamp_error_at(e, at) }
+        }
+    }
+    if g.size is .Some(size) && size > opts.max_entry_bytes {
+        fail Error.TooLarge { at, what: .Entry, len: size, cap: opts.max_entry_bytes }
+    }
+    if g.uname is .Some(name) { validate_writer_meta_text(name, at, .Global, opts.max_metadata_bytes)? }
+    if g.gname is .Some(name) { validate_writer_meta_text(name, at, .Global, opts.max_metadata_bytes)? }
+    norm_path
+}
+
+priv fn validate_globals(g: Globals, opts: Options, at: u64) fails { Error } {
+    let _ = validate_globals_norm(g, opts, at)?
+}
+
+priv fn clone_opt_str(s: Option<str>) -> Option<str> {
+    match s {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+}
+
+priv fn prepare_pax(w: Writer, h: Header, mut global: Vec<u8>, mut local: Vec<u8>) -> Option<str> fails { Error } {
+    let at = w.bytes_written
+    let norm_path: Option<str> = .None
+    if !w.globals_emitted {
+        norm_path = validate_globals_norm(w.globals, w.opts, at)?
+        match norm_path {
+            .Some(ref_p) => {
+                let eff = Globals {
+                    path: .Some(ref_p.clone()),
+                    linkpath: clone_opt_str(w.globals.linkpath),
+                    size: w.globals.size,
+                    uid: w.globals.uid,
+                    gid: w.globals.gid,
+                    uname: clone_opt_str(w.globals.uname),
+                    gname: clone_opt_str(w.globals.gname),
+                    mtime: w.globals.mtime,
+                    mtime_nsec: w.globals.mtime_nsec,
+                }
+                build_pax_global_into(eff, mut global)
+                build_pax_local_into(h, eff, mut local)
+            },
+            .None => {
+                build_pax_global_into(w.globals, mut global)
+                build_pax_local_into(h, w.globals, mut local)
+            },
+        }
+        if global.len() > w.opts.max_pax_bytes {
+            fail Error.TooLarge { at, what: .Pax, len: global.len(), cap: w.opts.max_pax_bytes }
+        }
+        if global.len() > w.opts.max_global_bytes {
+            fail Error.TooLarge { at, what: .Global, len: global.len(), cap: w.opts.max_global_bytes }
+        }
+    } else {
+        build_pax_local_into(h, w.globals, mut local)
+    }
+    if local.len() > w.opts.max_pax_bytes {
+        fail Error.TooLarge { at, what: .Pax, len: local.len(), cap: w.opts.max_pax_bytes }
+    }
+    if w.opts.max_pax_records < 8 {
+        check_pax_count(global.view_of(), at, w.opts)?
+        check_pax_count(local.view_of(), at, w.opts)?
+    }
+    norm_path
+}
+
+
+@inline(always)
+priv fn finish_fast_emit(mut w: Writer, h: Header, data: [u8], inline_payload: bool, flag: u8, split: u64, start: u64, mut out: Vec<u8>) {
+    if inline_payload && data.len > 0u64 && data.len <= BLOCK_SIZE {
+        write_header_and_small_data(mut out, h, w.format, flag, split, data)
+        w.bytes_written += out.len() - start
+    } else {
+        write_header_with_split(h, w.format, flag, split, mut out)
+        w.bytes_written += out.len() - start
+        if !inline_payload { w.state = .InEntry { declared: h.size, written: 0u64, pad: pad_size(h.size) } }
+    }
+}
+
+priv fn begin_or_write_pax(mut w: Writer, h: Header, data: [u8], inline_payload: bool, pb: [u8], scan: u64, flag: u8, split: u64, at: u64, mut out: Vec<u8>) fails { Error } {
+    let path_ascii: bool = (scan & 2u64) == 0u64
+    let pbuf: [u8; 512] = [0u8; 512]
+    let (ilen, icnt) = build_pax_local_into_512(h, path_ascii, split, mut pbuf)
+    let pax_inline: bool = ilen != std.u64.MAX
+    let local_len: u64 = if pax_inline { ilen } else { w.pax_buf.clear(); build_pax_local_fast(h, path_ascii, split, mut w.pax_buf); w.pax_buf.len() }
+    if local_len > w.opts.max_pax_bytes { fail Error.TooLarge { at, what: .Pax, len: local_len, cap: w.opts.max_pax_bytes } }
+    if pax_inline { if icnt > w.opts.max_pax_records { fail Error.PaxMalformed { at } } }
+    else if w.opts.max_pax_records < 8u64 { check_pax_count(w.pax_buf.view_of(), at, w.opts)? }
+    if local_len == 0u64 { check_entry_offset_bound(at, BLOCK_SIZE, h.size, w.opts.max_entry_bytes, .Entry)? }
+    else { check_writer_entry_bound(at, h, .Pax, 0u64, local_len, w.opts)? }
+    if w.opts.validate_paths {
+        if h.kind is .Regular { admit_simple_scanned(mut w.paths, pb, scan, .Regular, w.opts, at)? }
+        else { let _ = admit_scanned(mut w.paths, h.path, scan, h.kind, h.link, w.opts, at)? }
+    }
+    let start: u64 = out.len()
+    if local_len > 0u64 {
+        if pax_inline { emit_extension(mut out, "PaxHeaders.0/entry", 'x', pbuf[0..local_len], .Pax) }
+        else { emit_extension(mut out, "PaxHeaders.0/entry", 'x', w.pax_buf.view_of(), .Pax) }
+    }
+    finish_fast_emit(mut w, h, data, inline_payload, flag, split, start, mut out)
+}
+
+/// Validate and admit a non-global, non-validated-hardlink entry (including single-block ASCII
+/// canonical directories), emitting directly into `out`.
+priv fn begin_or_write_fast(mut w: Writer, h: Header, data: [u8], inline_payload: bool, mut out: Vec<u8>) -> bool fails { Error } {
+    if w.has_globals || (w.opts.validate_paths && h.kind is .Hardlink) { return false }
+    let is_dir: bool = h.kind is .Directory
+    if is_dir {
+        let dpb: [u8] = h.path
+        if !w.opts.validate_paths || dpb.len == 0u64 || dpb.len > 99u64
+            || dpb.len + 1u64 > w.opts.max_path_bytes || dpb[dpb.len - 1u64] == '/'
+            || h.size != 0u64 || h.mtime_nsec != 0u32 || h.link.len() > 0u64
+            || h.uname.len() > 0u64 || h.gname.len() > 0u64
+            || h.mtime < 0 || h.mtime > MAX_OCTAL_SIZE.to_i64()
+            || h.uid > MAX_OCTAL_UID || h.gid > MAX_OCTAL_UID {
+            return false
+        }
+    }
+    let at: u64 = w.bytes_written
+    if !(w.state is .Idle) { fail Error.WrongState { at } }
+    let is_reg: bool = h.kind is .Regular
+    if !is_reg && h.size != 0u64 { fail Error.UnsupportedType { at, flag: kind_to_flag(h.kind) } }
+    if h.size > w.opts.max_entry_bytes { fail Error.TooLarge { at, what: .Entry, len: h.size, cap: w.opts.max_entry_bytes } }
+    if h.mtime_nsec >= NANOS { fail Error.BadNumber { at, field: .Mtime } }
+    let pb: [u8] = h.path
+    let lb: [u8] = h.link
+    let val_paths: bool = w.opts.validate_paths
+    let scan: u64 = if val_paths {
+        let s: u64 = scan_canonical_path_bytes(pb, w.opts.max_path_bytes)
+        if (s & 4u64) != 0u64 || (is_dir && (s & 2u64) != 0u64) { return false }
+        s
+    } else {
+        scan_raw_path_bytes(pb, at)?
+    }
+    if lb.len > 0u64 {
+        if lb.len > w.opts.max_link_bytes {
+            if val_paths && (h.kind is .Symlink) { fail Error.LinkRejected { at, fault: .TooLong } }
+            fail Error.TooLarge { at, what: .Link, len: lb.len, cap: w.opts.max_link_bytes }
+        }
+        if !(val_paths && (h.kind is .Symlink)) && std.bytes.find_byte(lb, 0u64, lb.len, 0u8) < lb.len {
+            fail Error.PaxMalformed { at }
+        }
+    }
+    if pb.len > w.opts.max_path_bytes { fail Error.TooLarge { at, what: .Path, len: pb.len, cap: w.opts.max_path_bytes } }
+    let u_pax: bool = if h.uname.len > 0u64 { check_writer_meta_pax(h.uname, at, w.opts.max_metadata_bytes)? } else { false }
+    let g_pax: bool = if h.gname.len > 0u64 { check_writer_meta_pax(h.gname, at, w.opts.max_metadata_bytes)? } else { false }
+    let flag: u8 = kind_to_flag(h.kind)
+    let is_gnu: bool = w.format is .Gnu
+    if !is_gnu && h.mode.to_u64() > MAX_OCTAL_UID { fail Error.NumberOverflow { at, field: .Mode } }
+    if !val_paths && is_reg && pb.len > 0u64 {
+        let last_ch: u8 = pb[pb.len - 1u64]
+        if last_ch == '/' || (w.opts.allow_backslash && last_ch == '\\') {
+            let layout: Layout = if is_gnu { .Gnu } else { .Ustar }
+            if resolve_entry_kind(flag, h.path, layout, w.opts, at)? != h.kind {
+                fail Error.UnsupportedType { at, flag }
+            }
+        }
+    }
+    let split: u64 = 0u64
+    if w.format is .Pax {
+        let path_pax: bool = if pb.len > 100u64 {
+            split = ustar_split_index(pb) ?? std.u64.MAX
+            split == std.u64.MAX
+        } else { false }
+        if path_pax || lb.len > 0u64 || h.size > MAX_OCTAL_SIZE
+            || h.mtime_nsec != 0u32 || h.mtime < 0 || h.mtime > MAX_OCTAL_SIZE.to_i64()
+            || h.uid > MAX_OCTAL_UID || h.gid > MAX_OCTAL_UID
+            || u_pax || g_pax || (scan & 2u64) != 0u64 {
+            begin_or_write_pax(mut w, h, data, inline_payload, pb, scan, flag, split, at, mut out)?
+            return true
+        }
+    } else {
+        split = check_non_pax_format(h, is_gnu, w.opts, at)?
+    }
+    let has_gnu_ext: bool = is_gnu && (pb.len > 100u64 || lb.len > 100u64)
+    if !has_gnu_ext { check_entry_offset_bound(at, BLOCK_SIZE, h.size, w.opts.max_entry_bytes, .Entry)? }
+    else { check_writer_entry_bound(at, h, w.format, 0u64, 0u64, w.opts)? }
+    if val_paths {
+        if is_reg || is_dir { admit_simple_scanned(mut w.paths, pb, scan, h.kind, w.opts, at)? }
+        else { let _ = admit_scanned(mut w.paths, h.path, scan, h.kind, h.link, w.opts, at)? }
+    }
+    let start: u64 = out.len()
+    if has_gnu_ext { emit_gnu_extensions(h, mut out) }
+    finish_fast_emit(mut w, h, data, inline_payload, flag, split, start, mut out)
+    true
+}
+
+/// Check the entire representation before admitting the name. In particular,
+/// a rejected extension does not reserve the name or emit a partial prelude.
+pub fn Writer.begin_entry(mut w: Writer, h: Header, mut out: Vec<u8>) fails { Error } {
+    if !begin_or_write_fast(mut w, h, [], false, mut out)? {
+        begin_entry_slow(mut w, h, mut out)?
+    }
+}
+
+@cold
+priv fn begin_entry_slow(mut w: Writer, h: Header, mut out: Vec<u8>) fails { Error } {
+    let at: u64 = w.bytes_written
+    let hdr = prepare_header(w, h)?
+    check_format(hdr, w.format, w.opts, at)?
+    let global: Vec<u8> = []
+    let local: Vec<u8> = []
+    let norm_gpath: Option<str> = if w.format is .Pax { prepare_pax(w, hdr, mut global, mut local)? } else { .None }
+    check_writer_entry_bound(at, hdr, w.format, global.len(), local.len(), w.opts)?
+    if w.opts.validate_paths {
+        let end = if h.kind is .Directory { hdr.path.len() - 1 } else { hdr.path.len() }
+        let _ = path_index_admit(mut w.paths, hdr.path[0..end], h.kind, hdr.link, w.opts, at)?
+    }
+    let start = out.len()
+    if w.format is .Gnu { emit_gnu_extensions(hdr, mut out) }
+    if global.len() > 0 { emit_extension(mut out, "PaxHeaders.0/global", 'g', global.view_of(), .Pax) }
+    if local.len() > 0 { emit_extension(mut out, "PaxHeaders.0/entry", 'x', local.view_of(), .Pax) }
+    w.globals_emitted = true
+    match move norm_gpath {
+        .Some(p) => { w.globals.path = .Some(move p) },
+        .None => (),
+    }
+    write_header_into(hdr, w.format, kind_to_flag(h.kind), mut out)
+    w.bytes_written += out.len() - start
+    w.state = .InEntry { declared: h.size, written: 0, pad: pad_size(h.size) }
+}
+
+/// Validate a payload slice for immediate forwarding to a stream, without
+/// allocating or copying it. The caller must send the returned bytes before
+/// emitting the next piece of the archive.
+pub fn Writer.pass_data(mut w: Writer, chunk: [u8]) -> [u8] fails { Error } {
+    match w.state {
+        .InEntry { declared, written, pad } => {
+            if chunk.len() > declared - written {
+                fail Error.EntryOverrun { declared, written: written + chunk.len() }
+            }
+            w.state = .InEntry { declared, written: written + chunk.len(), pad }
+            w.bytes_written += chunk.len()
+            chunk
+        },
+        .Idle => fail Error.WrongState { at: w.bytes_written },
+    }
+}
+
+/// Append checked bytes to a batch, e.g. for subsequent compression.
+pub fn Writer.write_data(mut w: Writer, chunk: [u8], mut out: Vec<u8>) fails { Error } {
+    out.push_bytes(w.pass_data(chunk)?)
+}
+
+/// Closes the open entry: requires exactly the declared data size, then pads to the next block.
+pub fn Writer.end_entry(mut w: Writer, mut out: Vec<u8>) fails { Error } {
+    match w.state {
+        .InEntry { declared, written, pad } => {
+            if written != declared {
+                fail Error.EntryUnderrun { declared, written }
+            }
+            if pad > 0u64 {
+                push_zero_bytes(mut out, pad)
+                w.bytes_written += pad
+            }
+            w.state = .Idle
+        },
+        .Idle => fail Error.WrongState { at: w.bytes_written },
+    }
+}
+
+/// Writes one complete entry from an in-memory `data` slice whose length must equal `h.size`.
+pub fn Writer.write_entry(mut w: Writer, h: Header, data: [u8], mut out: Vec<u8>) fails { Error } {
+    let dlen: u64 = data.len
+    if dlen > h.size { fail Error.EntryOverrun { declared: h.size, written: dlen } }
+    if dlen < h.size { fail Error.EntryUnderrun { declared: h.size, written: dlen } }
+    if dlen <= BLOCK_SIZE {
+        if begin_or_write_fast(mut w, h, data, true, mut out)? { return }
+    }
+    let pad: u64 = pad_size(dlen)
+    if dlen > 0u64 && dlen <= std.u64.MAX - (BLOCK_SIZE + pad) { out.reserve_u8(BLOCK_SIZE + dlen + pad) }
+    w.begin_entry(h, mut out)?
+    if dlen > 0u64 {
+        out.push_bytes(data)
+        push_zero_bytes(mut out, pad)
+        w.bytes_written += dlen + pad
+    }
+    w.state = .Idle
+}
+
+/// Ends the archive with two 512-byte zero blocks. Fails rather than silently truncating an entry
+/// that is still open.
+pub fn Writer.finish(move w: Writer, mut out: Vec<u8>) fails { Error } {
+    match w.state {
+        .Idle => (),
+        .InEntry { declared, written, .. } => {
+            if written < declared {
+                fail Error.EntryUnderrun { declared, written }
+            }
+            fail Error.WrongState { at: w.bytes_written }
+        },
+    }
+    push_zero_bytes(mut out, 2 * BLOCK_SIZE)
+}

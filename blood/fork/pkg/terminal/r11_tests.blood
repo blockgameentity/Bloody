@@ -1,0 +1,981 @@
+/// Regression tests for `pkg/terminal` host I/O, resume-error handling, cleanup, and wake behavior.
+namespace terminal;
+
+priv fn r11_fill_pipe(wfd: i32) -> bool needs { HostSys, std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return false }
+    if !(try std.os.Libc.fcntl(wfd, std.os.F_SETFL, std.os.O_NONBLOCK)).is_ok() { return false }
+    let chunk: [u8; 4096] = [65u8; 4096]
+    let one: [u8; 1] = [65u8; 1]
+    for _i in 0u64..512u64 {
+        if (try std.os.Libc.write(wfd, chunk)) is .Err { .. } { break }
+    }
+    for _j in 0u64..8192u64 {
+        if (try std.os.Libc.write(wfd, one)) is .Err { .. } { break }
+    }
+    let full: bool = std.os.term_poll(wfd, std.os.POLLOUT, 0i32) == 0i32
+    let blk: bool = (try std.os.Libc.fcntl(wfd, std.os.F_SETFL, 0i32)).is_ok()
+    full && blk
+}
+
+test "r11 replay_resume failure on full pipe sets sticky resume_err and stops Host bounded" {
+    if std.os.target_os() >= 2u8 { return }
+    let ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } {
+        let pf = std.sys.PipePair { read: -1i32, write: -1i32 }
+        if !(try std.sys.ProcSys.pipe(mut pf)).is_ok() {
+            false
+        } else {
+            let reg: bool = (try std.os.ExitCleanup.register(pf.write, b"INV", -1i32, 0i32)).is_ok()
+            let stepped: bool = reg && std.os.ExitCleanup.step(b"ON", b"OFF") == 0i32
+            let res: bool = if !stepped {
+                false
+            } else if !r11_fill_pipe(pf.write) {
+                false
+            } else {
+                let h = Host { guard: HostGuard {}, in_fd: -1i32, out_fd: pf.write, active: true, status: 0i32, owns_cleanup: true }
+                let t0: u64 = std.perf.now_ns()
+                let rep_rc: i32 = std.os.term_exit_replay_resume()
+                let dt_rep: u64 = std.perf.now_ns() - t0
+                let rerr1: i32 = std.os.term_exit_resume_err()
+                let wrote: bool = h.write(b"x")
+                let st: i32 = h.status()
+                let inactive: bool = !h.is_tty()
+                let c_rc: i32 = Host.close(move h)
+                let dt_total: u64 = std.perf.now_ns() - t0
+                let rerr2: i32 = std.os.term_exit_resume_err()
+                rep_rc == std.os.ETIMEDOUT
+                    && rerr1 == std.os.ETIMEDOUT
+                    && !wrote
+                    && inactive
+                    && st == std.os.ETIMEDOUT
+                    && c_rc == std.os.ETIMEDOUT
+                    && rerr2 == 0i32
+                    && dt_rep < 2_000_000_000u64
+                    && dt_total < 2_000_000_000u64
+            }
+            let _ = std.os.ExitCleanup.clear()
+            ht_close_fd(pf.read)
+            ht_close_fd(pf.write)
+            res
+        }
+    }
+    assert ok
+}
+
+priv fn r11_unscoped_cleanup_busy_on_raw_host() -> bool needs { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.mem.Arena } fails { std.os.Errno } {
+    if std.os.target_os() >= 2u8 { return true }
+    let (master, peer) = tty_open_pty_master_and_path()?
+    defer { tty_test_close(master) }
+    let slave: i32 = std.os.Libc.open(peer, std.os.O_RDWR | tty_o_noctty(), 0u32)?
+    defer { tty_test_close(slave) }
+    let before = tty_attrs(slave)?
+    let h = provide { std.sys.Env.Empty } { host_open_fds(slave, slave, HostOptions { kitty: false, probes: false }) }
+    let entered: bool = h.is_tty()
+    let step_rc: i32 = std.os.ExitCleanup.step(b"ROGUE_ON", b"ROGUE_OFF")
+    let fin_rc: i32 = std.os.ExitCleanup.finish()
+    let clr_rc: i32 = std.os.ExitCleanup.clear()
+    let still_raw: bool = match (try tty_attrs(slave)) {
+        .Ok(cur) => tty_lflag_is_raw(cur),
+        .Err { .. } => false,
+    }
+    let own_step: bool = h.set_cursor_shape(CursorShape.Bar)
+    let e_enter: bool = match (try tty_expect(master, b"\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?2004h\x1b[?1003h\x1b[?1006h\x1b[?2048h\x1b[6 q")) {
+        .Ok(v) => v,
+        .Err { .. } => false,
+    }
+    let close_rc: i32 = Host.close(move h)
+    let e_close: bool = tty_expect(master, b"\x1b[0 q\x1b[?2048l\x1b[?1006l\x1b[?1003l\x1b[?2004l\x1b[?1004l\x1b[?2026l\x1b]8;;\x1b\\\x1b[0m\x1b[?25h\x1b[r\x1b[?1049l")?
+    let after = tty_attrs(slave)?
+    entered
+        && step_rc == std.os.EBUSY
+        && fin_rc == std.os.EBUSY
+        && clr_rc == std.os.EBUSY
+        && still_raw
+        && own_step
+        && e_enter
+        && close_rc == 0i32
+        && e_close
+        && tty_attrs_eq(before, after)
+}
+
+test "r11 unscoped ExitCleanup rejects step, finish, and clear with EBUSY on live raw Host" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.mem.Arena } {
+        let ok: bool = try { r11_unscoped_cleanup_busy_on_raw_host()? } catch { std.os.Errno { .. } => false }
+        assert ok
+    }
+}
+
+test "r11 Host.set_progress is backed by cleanup prop slot and fails cleanly when inactive" {
+    let hi_ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let hi = Host { guard: HostGuard {}, in_fd: -1i32, out_fd: -1i32, active: false, status: ENOTTY }
+        let ok1: bool = !hi.set_progress(ProgressState.Normal { pct: 50u8 }) && !hi.progress_set
+        let _ = Host.close(move hi)
+        ok1
+    }
+    assert hi_ok
+    if std.os.target_os() == 2u8 {
+        let hw_ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup } {
+            let hw = Host { guard: HostGuard {}, in_fd: -1i32, out_fd: -1i32, active: true, status: 0i32, entered: false, owns_cleanup: false }
+            let refused: bool = !hw.set_progress(ProgressState.Indeterminate)
+            let _ = Host.close(move hw)
+            refused
+        }
+        assert hw_ok
+        return
+    }
+    if std.os.target_os() >= 2u8 { return }
+    let ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.mem.Arena } {
+        let fds = std.sys.PipePair { read: -1i32, write: -1i32 }
+        if !(try std.sys.ProcSys.pipe(mut fds)).is_ok() {
+            false
+        } else {
+            let reg: bool = (try std.os.ExitCleanup.register(fds.write, b"", -1i32, 0i32)).is_ok()
+            let res: bool = if !reg {
+                false
+            } else {
+                let h = Host { guard: HostGuard {}, in_fd: -1i32, out_fd: fds.write, active: true, status: 0i32, owns_cleanup: true }
+                let s1: bool = h.set_progress(ProgressState.Normal { pct: 10u8 })
+                let s2: bool = h.set_progress(ProgressState.Normal { pct: 75u8 })
+                let s3: bool = h.set_progress(ProgressState.Indeterminate)
+                let wire: str = ot_read_avail(fds.read)
+                let rep_rc: i32 = std.os.term_exit_replay_resume()
+                let replayed: str = ot_read_avail(fds.read)
+                let c_rc: i32 = Host.close(move h)
+                let td: str = ot_read_avail(fds.read)
+                s1 && s2 && s3
+                    && wire == "\u{1b}]9;4;1;10\u{1b}\\\u{1b}]9;4;1;75\u{1b}\\\u{1b}]9;4;3;0\u{1b}\\"
+                    && rep_rc == 0i32
+                    && replayed == "\u{1b}]9;4;3;0\u{1b}\\"
+                    && c_rc == 0i32
+                    && td == "\u{1b}]9;4;0;0\u{1b}\\"
+            }
+            if !res && reg { let _ = std.os.ExitCleanup.clear(); }
+            ht_close_fd(fds.read)
+            ht_close_fd(fds.write)
+            res
+        }
+    }
+    assert ok
+}
+
+test "r11 CLEANUP_PROP_PALETTE deduplicates repeated OSC 104 and fallback teardown writes" {
+    if std.os.target_os() >= 2u8 { return }
+    let ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.mem.Arena } {
+        let fds = std.sys.PipePair { read: -1i32, write: -1i32 }
+        if !(try std.sys.ProcSys.pipe(mut fds)).is_ok() {
+            false
+        } else {
+            let reg: bool = (try std.os.ExitCleanup.register(fds.write, b"", -1i32, 0i32)).is_ok()
+            let res: bool = if !reg {
+                false
+            } else {
+                let all_ok: bool = true
+                for i in 0u64..32u64 {
+                    if std.os.term_exit_set_prop_for(fds.write, 3i32, 0i32, b"\x1b]4;16;rgb:11/22/33\x1b\\", b"\x1b]104;16\x1b\\") != 0i32 {
+                        all_ok = false
+                        break
+                    }
+                    if (i % 8u64) == 7u64 { let _ = ot_read_avail(fds.read); }
+                }
+                all_ok = all_ok
+                    && std.os.term_exit_set_prop_for(fds.write, 3i32, 0i32, b"x", b"\x1b]104;16;17\x1b\\") == 0i32
+                    && std.os.term_exit_set_prop_for(fds.write, 3i32, 0i32, b"x", b"\x1b]104;16\x1b\\") == 0i32
+                    && std.os.term_exit_set_prop_for(fds.write, 3i32, 0i32, b"x", b"\x1b]104;17\x1b\\") == 0i32
+                    && std.os.term_exit_set_prop_for(fds.write, 3i32, 0i32, b"x", b"\x1b]104\x1b\\") == 0i32
+                    && std.os.term_exit_set_prop_for(fds.write, 3i32, 0i32, b"x", b"\x1b]104;18\x1b\\") == 0i32
+                    && std.os.term_exit_set_prop_for(fds.write, 3i32, 0i32, b"x", b"RAW") == 0i32
+                    && std.os.term_exit_set_prop_for(fds.write, 3i32, 0i32, b"x", b"RAW") == 0i32
+                let _ = ot_read_avail(fds.read)
+                let fin_rc: i32 = std.os.ExitCleanup.finish()
+                let td: str = ot_read_avail(fds.read)
+                // Bare OSC 104 sets pal_off_all, so later RAW is also skipped.
+                all_ok && fin_rc == 0i32 && td == "\u{1b}]104\u{1b}\\\u{1b}]104;16;17\u{1b}\\\u{1b}]104;16\u{1b}\\"
+            }
+            if !res && reg { let _ = std.os.ExitCleanup.clear(); }
+            ht_close_fd(fds.read)
+            ht_close_fd(fds.write)
+            res
+        }
+    }
+    assert ok
+}
+
+priv fn r11_epipe_case(kind: u8) -> bool needs { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } {
+    if std.os.target_os() >= 2u8 { return true }
+    let pc = std.sys.PipePair { read: -1i32, write: -1i32 }
+    if !(try std.sys.ProcSys.pipe(mut pc)).is_ok() { return false }
+    let reg: bool = (try std.os.ExitCleanup.register(pc.write, b"INV", -1i32, 0i32)).is_ok()
+    ht_close_fd(pc.read)
+    let res: bool = if !reg {
+        false
+    } else {
+        let h = Host { guard: HostGuard {}, in_fd: -1i32, out_fd: pc.write, active: true, status: 0i32, owns_cleanup: true }
+        let ok_call: bool = if kind == 0u8 {
+            let m = Modes { want: MODE_THEME | MODE_UNICODE }
+            !h.apply(mut m) && m.on == 0u8
+        } else if kind == 1u8 {
+            !h.set_cursor_shape(CursorShape.Bar)
+        } else if kind == 2u8 {
+            !h.set_progress(ProgressState.Indeterminate)
+        } else {
+            let e: Encoder = new_encoder(false)
+            e.depth = ColorDepth.C256
+            let _ = tpt_define(mut e, [0x112233u32])
+            !h.set_palette(mut e)
+        }
+        let st: i32 = h.status()
+        let inactive: bool = !h.is_tty()
+        let c_rc: i32 = Host.close(move h)
+        ok_call && inactive && st == std.os.EPIPE && c_rc == std.os.EPIPE
+    }
+    let _ = std.os.ExitCleanup.clear()
+    ht_close_fd(pc.write)
+    res
+}
+
+test "r11 Host.apply returns false when inactive with want and preserves EPIPE on step failures" {
+    let inactive_ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let h = Host { guard: HostGuard {}, in_fd: -1i32, out_fd: -1i32, active: false, status: ENOTTY }
+        let m0 = Modes {}
+        let mw = Modes { want: MODE_THEME }
+        let r0: bool = h.apply(mut m0)
+        let rw: bool = h.apply(mut mw)
+        let _ = Host.close(move h)
+        r0 && !rw && mw.want == 0u8 && mw.tried == 0u8
+    }
+    assert inactive_ok
+    if std.os.target_os() >= 2u8 { return }
+    let ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } {
+        r11_epipe_case(0u8) && r11_epipe_case(1u8) && r11_epipe_case(2u8) && r11_epipe_case(3u8)
+    }
+    assert ok
+}
+
+test "r11 r2 split-fd wait_host reports resume_err_for on out_fd and ignores unrelated fds" {
+    if std.os.target_os() >= 2u8 { return }
+    let ok: bool = provide { HostSys, TermWakeCtlSys, std.os.Libc, TermExitBridgeLive, std.os.ExitCleanup, std.sys.ProcSys } {
+        let out_pf = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let in_pf = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let other_pf = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let mk: bool = (try std.sys.ProcSys.pipe(mut out_pf)).is_ok()
+            && (try std.sys.ProcSys.pipe(mut in_pf)).is_ok()
+            && (try std.sys.ProcSys.pipe(mut other_pf)).is_ok()
+        let res: bool = if !mk {
+            false
+        } else {
+            let reg: bool = (try std.os.ExitCleanup.register(out_pf.write, b"INV", -1i32, 0i32)).is_ok()
+            let stepped: bool = reg && std.os.ExitCleanup.step(b"ON", b"OFF") == 0i32
+            if !stepped || !r11_fill_pipe(out_pf.write) {
+                false
+            } else {
+                let wch: WakeChannel = WakeChannel.open()
+                let h = Host { guard: HostGuard {}, in_fd: in_pf.read, out_fd: out_pf.write, active: true, status: 0i32, owns_cleanup: true }
+                let rep_rc: i32 = std.os.term_exit_replay_resume()
+                let w_active: i32 = wch.wait_host(mut h, -1i32, 200_000_000i64)
+                h.active = false
+                let w_inact: i32 = wch.wait_host(mut h, -1i32, 200_000_000i64)
+                let re_owned: i32 = std.os.term_exit_resume_err_for(out_pf.write)
+                let re_other: i32 = std.os.term_exit_resume_err_for(other_pf.write)
+                let wo_other: i64 = std.os.term_write_once(other_pf.write, b"ok")
+                let wch_open: bool = wch.is_open()
+                let _ = Host.close(move h)
+                WakeChannel.close(move wch)
+                rep_rc == std.os.ETIMEDOUT
+                    && wch_open
+                    && w_active == -std.os.ETIMEDOUT
+                    && w_inact == -std.os.ETIMEDOUT
+                    && re_owned == std.os.ETIMEDOUT
+                    && re_other == 0i32
+                    && wo_other == 2i64
+            }
+        }
+        let _ = std.os.ExitCleanup.clear()
+        if out_pf.read >= 0i32 { ht_close_fd(out_pf.read) }
+        if out_pf.write >= 0i32 { ht_close_fd(out_pf.write) }
+        if in_pf.read >= 0i32 { ht_close_fd(in_pf.read) }
+        if in_pf.write >= 0i32 { ht_close_fd(in_pf.write) }
+        if other_pf.read >= 0i32 { ht_close_fd(other_pf.read) }
+        if other_pf.write >= 0i32 { ht_close_fd(other_pf.write) }
+        res
+    }
+    assert ok
+}
+
+test "r11 WakeChannel wait and wait_host return -EBADF when unopened or closed" {
+    if std.os.target_os() > 2u8 { return }
+    provide { HostSys, TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+        let ch: WakeChannel = WakeChannel.open()
+        let dup: WakeChannel = WakeChannel.open()
+        let h: Host = Host.from_fds(-1i32, -1i32)
+        assert ch.is_open()
+        assert !dup.is_open() && dup.status() == -std.os.EBUSY
+        assert dup.wait(-1i32, -1i32, 0i64) == -std.os.EBADF
+        assert dup.wait_host(mut h, -1i32, 0i64) == -std.os.EBADF
+        let _ = Host.close(move h)
+        WakeChannel.close(move dup)
+        WakeChannel.close(move ch)
+    }
+}
+
+test "r11 blood_term_write_bounded attempts one write when budget_ms is zero" {
+    if std.os.target_os() >= 2u8 { return }
+    let ok: bool = provide { HostSys, std.os.Libc, std.sys.ProcSys, std.mem.Arena } {
+        let fds = std.sys.PipePair { read: -1i32, write: -1i32 }
+        if !(try std.sys.ProcSys.pipe(mut fds)).is_ok() {
+            false
+        } else {
+            let rc_ok: i32 = std.os.term_exit_write_bounded(fds.write, b"Z", 0u64)
+            let got: str = ot_read_avail(fds.read)
+            let full_ok: bool = r11_fill_pipe(fds.write)
+            let rc_to: i32 = if full_ok { std.os.term_exit_write_bounded(fds.write, b"Z", 0u64) } else { -1i32 }
+            ht_close_fd(fds.read)
+            ht_close_fd(fds.write)
+            rc_ok == 0i32 && got == "Z" && full_ok && rc_to == std.os.ETIMEDOUT
+        }
+    }
+    assert ok
+}
+
+test "r11 untrusted CSI =48/49 t reports decode as Unknown unless routed via trusted host report" {
+    let r48: [u8] = b"\x1b[=48;30;100;0;0t"
+    let r49: [u8] = b"\x1b[=49;30;100;0;0t"
+    let d1: Decoder = decoder()
+    assert next_event(r48, mut d1, true) is Event.Unknown && !d1.resumed
+    let d2: Decoder = decoder()
+    assert next_event_at(r49, mut d2, true, 10u64) is Event.Unknown && !d2.resumed
+    let s: InputStream = input_stream()
+    assert decode(mut s, r48, 10u64) is Event.Unknown
+    let sr: InputStream = input_stream()
+    assert decode_host_report(mut sr, r49, 10u64) == Event.Resize { cols: 100u32, rows: 30u32, width: 0u32, height: 0u32, inband: false }
+    assert sr.cursor.resumed
+
+    let u: Screen = Screen.new(Look { theme: ui.tokens.Theme.Dark, depth: ColorDepth.C256 }, 80u16, 24u16)
+    u.keys_from_start()
+    assert u.read_event_at(r48, 10u64) is Event.Unknown
+    assert u.cols == 80u16 && u.rows == 24u16
+    u.keys_from_start()
+    u.fresh_report = true
+    assert u.read_event_at(r48, 20u64) == Event.Resize { cols: 100u32, rows: 30u32, width: 0u32, height: 0u32, inband: false }
+    assert u.cols == 100u16 && u.rows == 30u16
+}
+
+test "r11 sc_sync_caps_in clears toggled overrides, look_key tracks glyphs/ecp, Host.options reads opts" {
+    let base_caps = Caps { color: ColorDepth.Truecolor, glyphs: Glyphs.Block, glyph_override: false, in_screen: true, force_truecolor: false, force_hyperlink: Option<bool>.None }
+    let u: Screen = Screen.from_caps(base_caps, ui.tokens.Theme.Dark, 80u16, 24u16)
+    assert u.look.block_truecolor && u.caps.in_screen
+    u.look.block_truecolor = false
+    sc_sync_caps_in(mut u)
+    assert !u.caps.in_screen
+
+    u.look.force_truecolor = true
+    sc_sync_caps_in(mut u)
+    assert u.caps.force_truecolor
+    u.look.force_truecolor = false
+    sc_sync_caps_in(mut u)
+    assert !u.caps.force_truecolor
+
+    u.look.force_hyperlink = Option<bool>.Some(true)
+    sc_sync_caps_in(mut u)
+    assert u.caps.force_hyperlink == Option<bool>.Some(true)
+    u.look.force_hyperlink = Option<bool>.None
+    sc_sync_caps_in(mut u)
+    assert u.caps.force_hyperlink == Option<bool>.None
+
+    // in_screen && force_truecolor must not clobber u.caps.in_screen on subsequent sync.
+    u.caps.in_screen = true
+    u.caps.force_truecolor = true
+    sc_apply_caps(mut u, false)
+    assert !u.look.block_truecolor && u.look.force_truecolor
+    sc_sync_caps_in(mut u)
+    assert u.caps.in_screen && u.caps.force_truecolor
+
+    let l0 = Look { theme: ui.tokens.Theme.Dark, depth: ColorDepth.Truecolor, glyphs: Glyphs.Octant, explicit_cursor_pos: false }
+    let l1 = Look { theme: ui.tokens.Theme.Dark, depth: ColorDepth.Truecolor, glyphs: Glyphs.Block, explicit_cursor_pos: false }
+    let l2 = Look { theme: ui.tokens.Theme.Dark, depth: ColorDepth.Truecolor, glyphs: Glyphs.Ascii, explicit_cursor_pos: false }
+    let l3 = Look { theme: ui.tokens.Theme.Dark, depth: ColorDepth.Truecolor, glyphs: Glyphs.Octant, explicit_cursor_pos: true }
+    let k0: u64 = look_key(l0, 80u64, 24u64)
+    let k1: u64 = look_key(l1, 80u64, 24u64)
+    let k2: u64 = look_key(l2, 80u64, 24u64)
+    let k3: u64 = look_key(l3, 80u64, 24u64)
+    assert k0 != k1 && k1 != k2 && k0 != k2 && k0 != k3
+
+    let opts_ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let h = Host {
+            guard: HostGuard {},
+            in_fd: -1i32,
+            out_fd: -1i32,
+            active: false,
+            status: 0i32,
+            opts: HostOptions { mouse: false, kitty: false, probes: false, inline: 3u16 },
+        }
+        let got: HostOptions = h.options()
+        let _ = Host.close(move h)
+        !got.mouse && !got.kitty && !got.probes && got.inline == 3u16
+    }
+    assert opts_ok
+}
+
+test "r11 win_host_leave resets inline_undo_idx on Windows" {
+    provide { HostSys, std.os.Libc } {
+        let st = win_console_empty()
+        st.inline_undo_idx = Option.Some(0u64)
+        let rc: i32 = win_host_leave(mut st)
+        if std.os.target_os() == 2u8 {
+            assert rc == 0i32 && st.inline_undo_idx is Option.None
+        } else {
+            assert rc == std.os.ENOSYS
+        }
+    }
+}
+
+test "r11 caps_from_env honors BLOOD_TERM_NOZWJ, BLOOD_TERM_UNICODE, and BLOOD_TERM_WCWIDTH" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOOD_TERM_NOZWJ", "1")
+        let c1: Caps = caps_from_env()
+        assert c1.force_width == Option<ui.tokens.WidthMethod>.Some(ui.tokens.WidthMethod.NoZwj)
+        assert c1.width_method == ui.tokens.WidthMethod.NoZwj
+        std.sys.Env.Test.unset("BLOOD_TERM_NOZWJ")
+
+        std.sys.Env.Test.set("BLOOD_TERM_UNICODE", "1")
+        let c2: Caps = caps_from_env()
+        assert c2.force_width == Option<ui.tokens.WidthMethod>.Some(ui.tokens.WidthMethod.Unicode)
+        assert c2.width_method == ui.tokens.WidthMethod.Unicode
+        std.sys.Env.Test.unset("BLOOD_TERM_UNICODE")
+
+        std.sys.Env.Test.set("BLOOD_TERM_WCWIDTH", "1")
+        let c3: Caps = caps_from_env()
+        assert c3.force_width == Option<ui.tokens.WidthMethod>.Some(ui.tokens.WidthMethod.Wcwidth)
+        assert c3.width_method == ui.tokens.WidthMethod.Wcwidth
+        std.sys.Env.Test.unset("BLOOD_TERM_WCWIDTH")
+    }
+}
+
+test "r11 direct Host.close after drained replay failure preserves ETIMEDOUT and unrelated borrowed writer stays active" {
+    if std.os.target_os() >= 2u8 { return }
+    let ok: bool = provide { HostSys, std.os.Libc, TermExitBridgeLive, std.os.ExitCleanup, std.sys.ProcSys } {
+        let pa = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let pb = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let made: bool = (try std.sys.ProcSys.pipe(mut pa)).is_ok() && (try std.sys.ProcSys.pipe(mut pb)).is_ok()
+        let res: bool = if !made {
+            false
+        } else {
+            let reg: bool = (try std.os.ExitCleanup.register(pa.write, b"INV", -1i32, 0i32)).is_ok()
+            let stepped: bool = reg && std.os.ExitCleanup.step(b"ON", b"OFF") == 0i32
+            if !stepped || !r11_fill_pipe(pa.write) {
+                false
+            } else {
+                let rep_rc: i32 = std.os.term_exit_replay_resume()
+                let err_a: i32 = std.os.term_exit_resume_err_for(pa.write)
+                let err_b: i32 = std.os.term_exit_resume_err_for(pb.write)
+                // Unrelated borrowed reader/writer on pipe B must remain unaffected by pipe A's resume error.
+                let hb: Host = host_from_fds(pb.read, pb.write)
+                let wb_ok: bool = hb.write(b"ok")
+                let wait_b: i32 = std.os.term_wait(pb.read, 0i64)
+                let rbuf: [u8; 8] = [0u8; 8]
+                let rb_n: i64 = hb.read(hb.now() + 1_000_000_000u64, mut rbuf)
+                let rb_ok: bool = wait_b == 1i32 && rb_n == 2i64 && rbuf[0] == 'o' && rbuf[1] == 'k'
+                let hb_active: bool = hb.is_tty()
+                let hb_rc: i32 = Host.close(move hb)
+                // Drain pipe A so teardown succeeds, then call Host.close directly without read/write first.
+                let _ = try std.os.Libc.fcntl(pa.read, std.os.F_SETFL, std.os.O_NONBLOCK)
+                let drain_buf: [u8; 4096] = [0u8; 4096]
+                for _k in 0u64..1024u64 {
+                    match (try std.os.Libc.read(pa.read, mut drain_buf)) {
+                        .Ok(n) => if n <= 0i64 { break },
+                        .Err { .. } => break,
+                    }
+                }
+                let ha = Host { guard: HostGuard {}, in_fd: -1i32, out_fd: pa.write, active: true, status: 0i32, owns_cleanup: true }
+                let ha_rc: i32 = Host.close(move ha)
+                let cleared: i32 = std.os.term_exit_resume_err()
+                rep_rc == std.os.ETIMEDOUT
+                    && err_a == std.os.ETIMEDOUT
+                    && err_b == 0i32
+                    && wb_ok && rb_ok && hb_active && hb_rc == 0i32
+                    && ha_rc == std.os.ETIMEDOUT
+                    && cleared == 0i32
+            }
+        }
+        let _ = std.os.ExitCleanup.clear()
+        if pa.read >= 0i32 { ht_close_fd(pa.read) }
+        if pa.write >= 0i32 { ht_close_fd(pa.write) }
+        if pb.read >= 0i32 { ht_close_fd(pb.read) }
+        if pb.write >= 0i32 { ht_close_fd(pb.write) }
+        res
+    }
+    assert ok
+}
+
+test "r11 write_once on full blocking owned pipe returns EAGAIN without blocking or leaking O_NONBLOCK" {
+    if std.os.target_os() >= 2u8 { return }
+    let ok: bool = provide { HostSys, std.os.Libc, TermExitBridgeLive, std.os.ExitCleanup, std.sys.ProcSys } {
+        let pf = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let made: bool = (try std.sys.ProcSys.pipe(mut pf)).is_ok()
+        let res: bool = if !made {
+            false
+        } else {
+            let reg: bool = (try std.os.ExitCleanup.register(pf.write, b"INV", -1i32, 0i32)).is_ok()
+            if !reg || !r11_fill_pipe(pf.write) {
+                false
+            } else {
+                let flags0: i32 = try { std.os.Libc.fcntl(pf.write, std.os.F_GETFL, 0i32)? } catch { std.os.Errno { .. } => -1i32 }
+                let clear_ok: bool = flags0 >= 0i32 && (try std.os.Libc.fcntl(pf.write, std.os.F_SETFL, flags0 & (-1i32 ^ std.os.O_NONBLOCK))).is_ok()
+                let t0: u64 = std.perf.now_ns()
+                let wo: i64 = std.os.term_write_once(pf.write, b"x")
+                let dt: u64 = std.perf.now_ns() - t0
+                let flags1: i32 = try { std.os.Libc.fcntl(pf.write, std.os.F_GETFL, 0i32)? } catch { std.os.Errno { .. } => -1i32 }
+                let nb_cleared: bool = flags1 >= 0i32 && (flags1 & std.os.O_NONBLOCK) == 0i32
+                clear_ok && wo == -std.os.EAGAIN.to_i64() && dt < 2_000_000_000u64 && nb_cleared
+            }
+        }
+        let _ = std.os.ExitCleanup.clear()
+        if pf.read >= 0i32 { ht_close_fd(pf.read) }
+        if pf.write >= 0i32 { ht_close_fd(pf.write) }
+        res
+    }
+    assert ok
+}
+
+test "r11 normal close on full pipe times out bounded without sticky resume_err" {
+    if std.os.target_os() >= 2u8 { return }
+    let ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } {
+        let pf: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let made: bool = (try std.sys.ProcSys.pipe(mut pf)).is_ok()
+        let res: bool = if !made {
+            false
+        } else {
+            let reg: bool = (try std.os.ExitCleanup.register(pf.write, b"\x1b[?25h", -1i32, 0i32)).is_ok()
+            if !reg || !r11_fill_pipe(pf.write) {
+                false
+            } else {
+                let h: Host = host_from_fds(-1i32, pf.write)
+                h.owns_cleanup = true
+                let t0: u64 = std.perf.now_ns()
+                let c_rc: i32 = Host.close(move h)
+                let dt: u64 = std.perf.now_ns() - t0
+                c_rc == std.os.ETIMEDOUT && dt < 2_000_000_000u64
+            }
+        }
+        let _ = std.os.ExitCleanup.clear()
+        if pf.read >= 0i32 { ht_close_fd(pf.read) }
+        if pf.write >= 0i32 { ht_close_fd(pf.write) }
+        res
+    }
+    assert ok
+}
+
+test "r11 read_once on empty blocking owned PTY returns EAGAIN without blocking or leaking O_NONBLOCK" {
+    if std.os.target_os() >= 2u8 { return }
+    let ok: bool = provide { HostSys, std.os.Libc, TermExitBridgeLive, std.os.ExitCleanup } {
+        let pair: Result<(i32, str), std.os.Errno> = try { Result.Ok(tty_open_pty_master_and_path()?) } catch { e => Result.Err(e) }
+        match move pair {
+            .Err(_) => false,
+            .Ok { value: (master, peer) } => {
+                let slave: i32 = try { std.os.Libc.open(peer, std.os.O_RDWR | tty_o_noctty(), 0u32)? } catch { std.os.Errno { .. } => -1i32 }
+                let res: bool = if slave < 0i32 {
+                    false
+                } else {
+                    let reg: bool = (try std.os.ExitCleanup.register(slave, b"INV", slave, 0i32)).is_ok()
+                    if !reg {
+                        false
+                    } else {
+                        let flags0: i32 = try { std.os.Libc.fcntl(slave, std.os.F_GETFL, 0i32)? } catch { std.os.Errno { .. } => -1i32 }
+                        let clear_ok: bool = flags0 >= 0i32 && (try std.os.Libc.fcntl(slave, std.os.F_SETFL, flags0 & (-1i32 ^ std.os.O_NONBLOCK))).is_ok()
+                        let buf: [u8; 8] = [0u8; 8]
+                        let t0: u64 = std.perf.now_ns()
+                        let ro: i64 = std.os.term_read_once(slave, mut buf[..])
+                        let dt: u64 = std.perf.now_ns() - t0
+                        let flags1: i32 = try { std.os.Libc.fcntl(slave, std.os.F_GETFL, 0i32)? } catch { std.os.Errno { .. } => -1i32 }
+                        let nb_cleared: bool = flags1 >= 0i32 && (flags1 & std.os.O_NONBLOCK) == 0i32
+                        clear_ok && ro == -std.os.EAGAIN.to_i64() && dt < 2_000_000_000u64 && nb_cleared
+                    }
+                }
+                let _ = std.os.ExitCleanup.clear()
+                if slave >= 0i32 { tty_test_close(slave) }
+                tty_test_close(master)
+                res
+            },
+        }
+    }
+    assert ok
+}
+
+test "r11 read_once and Host.read return sticky resume_err immediately on split-fd owned PTY" {
+    if std.os.target_os() >= 2u8 { return }
+    let ok: bool = provide { HostSys, std.os.Libc, TermExitBridgeLive, std.os.ExitCleanup, std.sys.ProcSys } {
+        let pair: Result<(i32, str), std.os.Errno> = try { Result.Ok(tty_open_pty_master_and_path()?) } catch { e => Result.Err(e) }
+        match move pair {
+            .Err(_) => false,
+            .Ok { value: (master, peer) } => {
+                let slave: i32 = try { std.os.Libc.open(peer, std.os.O_RDWR | tty_o_noctty(), 0u32)? } catch { std.os.Errno { .. } => -1i32 }
+                let pf: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+                let made: bool = slave >= 0i32 && (try std.sys.ProcSys.pipe(mut pf)).is_ok()
+                let res: bool = if !made {
+                    false
+                } else {
+                    let reg: bool = (try std.os.ExitCleanup.register(pf.write, b"INV", slave, 0i32)).is_ok()
+                    let stepped: bool = reg && std.os.ExitCleanup.step(b"ON", b"OFF") == 0i32
+                    if !stepped || !r11_fill_pipe(pf.write) {
+                        false
+                    } else {
+                        let rep_rc: i32 = std.os.term_exit_replay_resume()
+                        let buf: [u8; 8] = [0u8; 8]
+                        let t0: u64 = std.perf.now_ns()
+                        let ro: i64 = std.os.term_read_once(slave, mut buf[..])
+                        let dt: u64 = std.perf.now_ns() - t0
+                        let _ = try std.os.Libc.write(master, b"x\n")
+                        let h: Host = host_from_fds(slave, pf.write)
+                        h.owns_cleanup = true
+                        let hr: i64 = h.read(h.now() + 200_000_000u64, mut buf[..])
+                        let h_dead: bool = !h.is_tty() && h.status() == std.os.ETIMEDOUT
+                        let c_rc: i32 = Host.close(move h)
+                        rep_rc == std.os.ETIMEDOUT && ro == -std.os.ETIMEDOUT.to_i64() && dt < 2_000_000_000u64 && hr == -1i64 && h_dead && c_rc == std.os.ETIMEDOUT
+                    }
+                }
+                let _ = std.os.ExitCleanup.clear()
+                if pf.read >= 0i32 { ht_close_fd(pf.read) }
+                if pf.write >= 0i32 { ht_close_fd(pf.write) }
+                if slave >= 0i32 { tty_test_close(slave) }
+                tty_test_close(master)
+                res
+            },
+        }
+    }
+    assert ok
+}
+
+priv const R11_F_DUPFD: i32 = 0i32
+
+priv fn r11_count_sub(hay: str, needle: str) -> u64 {
+    if needle.len() == 0u64 || hay.len() < needle.len() { return 0u64 }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let limit: u64 = hay.len() - needle.len()
+    while i <= limit {
+        if hay[i..(i + needle.len())] == needle {
+            count += 1u64
+            i += needle.len()
+        } else {
+            i += 1u64
+        }
+    }
+    count
+}
+
+priv fn r11_wait_stop(pid: i32) -> bool needs { std.sys.ProcSys } {
+    let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 }
+    for _i in 0u64..16u64 {
+        let r: i32 = try { std.sys.ProcSys.wait(pid, mut st, 2i32)? } catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { -1i32 } }
+        return r == pid && (st.value & 0xffi32) == 0x7fi32
+    }
+    false
+}
+
+priv fn r11_wait_exit_status(pid: i32) -> i32 needs { std.sys.ProcSys } {
+    let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 }
+    for _i in 0u64..16u64 {
+        let r: i32 = try { std.sys.ProcSys.wait(pid, mut st, 0i32)? } catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { return -1i32 } }
+        if r == pid { return st.value }
+        return -1i32
+    }
+    -1i32
+}
+
+priv fn r11_read_one(fd: i32, timeout_ms: i32) -> bool needs { HostSys, std.os.Libc } {
+    if std.os.term_poll(fd, std.os.POLLIN, timeout_ms) <= 0i32 { return false }
+    let b: [u8; 1] = [0u8; 1]
+    (try { std.os.Libc.read(fd, mut b[..])? } catch { std.os.Errno { .. } => 0i64 }) == 1i64
+}
+
+priv fn r11_write_one(fd: i32, byte: u8) needs { std.os.Libc } {
+    let b: [u8; 1] = [byte]
+    let _ = try std.os.Libc.write(fd, b[..])
+}
+
+test "r11 read_once and Host.read_from guard dup(input) and retry EAGAIN on unowned Host" {
+    if std.os.target_os() >= 2u8 { return }
+    let ok: bool = provide { HostSys, std.os.Libc, TermExitBridgeLive, std.os.ExitCleanup, std.sys.ProcSys } {
+        let pair: Result<(i32, str), std.os.Errno> = try { Result.Ok(tty_open_pty_master_and_path()?) } catch { e => Result.Err(e) }
+        match move pair {
+            .Err(_) => false,
+            .Ok { value: (master, peer) } => {
+                let slave: i32 = try { std.os.Libc.open(peer, std.os.O_RDWR | tty_o_noctty(), 0u32)? } catch { std.os.Errno { .. } => -1i32 }
+                let dup_in: i32 = if slave >= 0i32 { try { std.os.Libc.fcntl(slave, R11_F_DUPFD, 3i32)? } catch { std.os.Errno { .. } => -1i32 } } else { -1i32 }
+                let pf: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+                let made: bool = slave >= 0i32 && dup_in >= 0i32 && (try std.sys.ProcSys.pipe(mut pf)).is_ok()
+                let res: bool = if !made {
+                    false
+                } else {
+                    let reg: bool = (try std.os.ExitCleanup.register(pf.write, b"INV", slave, 0i32)).is_ok()
+                    let stepped: bool = reg && std.os.ExitCleanup.step(b"ON", b"OFF") == 0i32
+                    let fl0: i32 = try { std.os.Libc.fcntl(slave, std.os.F_GETFL, 0i32)? } catch { std.os.Errno { .. } => -1i32 }
+                    let clr: bool = fl0 >= 0i32 && (try std.os.Libc.fcntl(slave, std.os.F_SETFL, fl0 & (-1i32 ^ std.os.O_NONBLOCK))).is_ok()
+                    if !stepped || !clr {
+                        false
+                    } else {
+                        let buf: [u8; 8] = [0u8; 8]
+                        let t0: u64 = std.perf.now_ns()
+                        let ro: i64 = std.os.term_read_once(dup_in, mut buf[..])
+                        let dt: u64 = std.perf.now_ns() - t0
+                        let fl1: i32 = try { std.os.Libc.fcntl(dup_in, std.os.F_GETFL, 0i32)? } catch { std.os.Errno { .. } => -1i32 }
+                        let nb_ok: bool = fl1 >= 0i32 && (fl1 & std.os.O_NONBLOCK) == 0i32
+                        // Empty dup(input) on an unowned Host times out cleanly while keeping Host active.
+                        let hu: Host = host_from_fds(dup_in, -1i32)
+                        let ur: i64 = hu.read_from(dup_in, hu.now() + 20_000_000u64, mut buf[..])
+                        let hu_ok: bool = ur == 0i64 && hu.is_tty()
+                        let _ = Host.close(move hu)
+                        // After resume failure, dup(input) returns sticky ETIMEDOUT immediately through the wait path
+                        // even on an unowned Host (owns_cleanup = false, out_fd = -1) with input ready.
+                        let filled: bool = r11_fill_pipe(pf.write)
+                        let rep_rc: i32 = if filled { std.os.term_exit_replay_resume() } else { 0i32 }
+                        let ro2: i64 = std.os.term_read_once(dup_in, mut buf[..])
+                        let _ = try std.os.Libc.write(master, b"x\n")
+                        let w_dup: i32 = std.os.term_wait(dup_in, 200_000_000i64)
+                        let ho: Host = host_from_fds(dup_in, -1i32)
+                        let hr: i64 = ho.read_from(dup_in, ho.now() + 200_000_000u64, mut buf[..])
+                        let ho_ok: bool = w_dup == -std.os.ETIMEDOUT && hr == -1i64 && !ho.is_tty() && ho.status() == std.os.ETIMEDOUT
+                        let _ = Host.close(move ho)
+                        ro == -std.os.EAGAIN.to_i64() && dt < 2_000_000_000u64 && nb_ok && hu_ok
+                            && rep_rc == std.os.ETIMEDOUT && ro2 == -std.os.ETIMEDOUT.to_i64() && ho_ok
+                    }
+                }
+                let _ = std.os.ExitCleanup.clear()
+                if pf.read >= 0i32 { ht_close_fd(pf.read) }
+                if pf.write >= 0i32 { ht_close_fd(pf.write) }
+                if dup_in >= 0i32 { ht_close_fd(dup_in) }
+                if slave >= 0i32 { tty_test_close(slave) }
+                tty_test_close(master)
+                res
+            },
+        }
+    }
+    assert ok
+}
+
+priv fn r11_run_no_dup_mode(mode: i32) -> i32 needs { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.mem.Arena, std.r#test.TrapChild } {
+    let pair: Result<(i32, str), std.os.Errno> = try { Result.Ok(tty_open_pty_master_and_path()?) } catch { e => Result.Err(e) }
+    match move pair {
+        .Err(_) => 1i32,
+        .Ok { value: (master, peer) } => {
+            let slave: i32 = try { std.os.Libc.open(peer, std.os.O_RDWR | tty_o_noctty(), 0u32)? } catch { std.os.Errno { .. } => -1i32 }
+            let outp: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+            let syncp: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+            let gop: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+            let made: bool = slave >= 0i32
+                && (try std.sys.ProcSys.pipe(mut outp)).is_ok()
+                && (try std.sys.ProcSys.pipe(mut syncp)).is_ok()
+                && (try std.sys.ProcSys.pipe(mut gop)).is_ok()
+            let rc: i32 = if !made {
+                2i32
+            } else {
+                let pid: i32 = try { std.r#test.TrapChild.fork()? } catch { std.os.Errno { .. } => -1i32 }
+                if pid < 0i32 {
+                    3i32
+                } else if pid == 0i32 {
+                    let _ = std.r#test.TrapChild.alarm(10u32)
+                    let _ = std.sys.ProcSys.signal(std.os.SIGTSTP, std.os.SIG_DFL)
+                    tty_test_close(master)
+                    ht_close_fd(outp.read)
+                    ht_close_fd(syncp.read)
+                    ht_close_fd(gop.write)
+                    let _ = std.os.ExitCleanup.clear()
+                    let reg: bool = (try std.os.ExitCleanup.register(outp.write, b"BASEINV", slave, 0i32)).is_ok()
+                    if !reg || std.os.ExitCleanup.step(b"ON", b"KITTYPOP") != 0i32 { std.sys.ProcSys._exit(91i32) }
+                    if mode == 3i32 {
+                        r11_write_one(syncp.write, 83u8)
+                        if !r11_read_one(gop.read, 5000i32) { std.sys.ProcSys._exit(92i32) }
+                        let _ = std.sys.ProcSys.kill(std.os.current_pid().to_i32(), std.os.SIGTSTP)
+                        std.sys.ProcSys._exit(93i32)
+                    }
+                    let _ = std.sys.ProcSys.kill(std.os.current_pid().to_i32(), std.os.SIGTSTP)
+                    if std.os.term_exit_resume_err() != std.os.ETIMEDOUT { std.sys.ProcSys._exit(94i32) }
+                    r11_write_one(syncp.write, 82u8)
+                    if !r11_read_one(gop.read, 5000i32) { std.sys.ProcSys._exit(95i32) }
+                    if mode == 0i32 {
+                        let _ = std.sys.ProcSys.kill(std.os.current_pid().to_i32(), std.os.SIGTSTP)
+                        let _ = std.os.term_exit_finish_for(outp.write, 0i32)
+                    } else if mode == 1i32 {
+                        let _ = provide { TermExitBridgeLive } { std.os.term_abort() }
+                    } else {
+                        let _ = std.sys.ProcSys.kill(std.os.current_pid().to_i32(), 11i32)
+                        std.sys.ProcSys._exit(96i32)
+                    }
+                    std.sys.ProcSys._exit(0i32)
+                    0i32
+                } else {
+                    tty_test_close(slave)
+                    ht_close_fd(syncp.write)
+                    ht_close_fd(gop.read)
+                    let res: i32 = if mode == 3i32 {
+                        if !r11_read_one(syncp.read, 3000i32) {
+                            10i32
+                        } else if !r11_fill_pipe(outp.write) {
+                            11i32
+                        } else {
+                            ht_close_fd(outp.write)
+                            outp.write = -1i32
+                            r11_write_one(gop.write, 71u8)
+                            if !r11_wait_stop(pid) {
+                                12i32
+                            } else {
+                                let d0: str = ot_read_avail(outp.read)
+                                let _ = std.sys.ProcSys.kill(pid, std.os.SIGTERM)
+                                let _ = std.sys.ProcSys.kill(pid, std.os.SIGCONT)
+                                let st: i32 = r11_wait_exit_status(pid)
+                                let d1: str = ot_read_avail(outp.read)
+                                if r11_count_sub(d0, "KITTYPOP") != 0u64 { 13i32 }
+                                else if (st & 0x7fi32) != std.os.SIGTERM { 14i32 }
+                                else if r11_count_sub(d1, "KITTYPOP") != 1u64 { 15i32 }
+                                else { 0i32 }
+                            }
+                        }
+                    } else if !r11_wait_stop(pid) {
+                        20i32
+                    } else {
+                        let d0: str = ot_read_avail(outp.read)
+                        if r11_count_sub(d0, "KITTYPOP") != 1u64 {
+                            21i32
+                        } else if !r11_fill_pipe(outp.write) {
+                            22i32
+                        } else {
+                            ht_close_fd(outp.write)
+                            outp.write = -1i32
+                            let _ = std.sys.ProcSys.kill(pid, std.os.SIGCONT)
+                            if !r11_read_one(syncp.read, 5000i32) {
+                                23i32
+                            } else {
+                                let d1: str = ot_read_avail(outp.read)
+                                r11_write_one(gop.write, 71u8)
+                                let stop2_ok: bool = if mode == 0i32 {
+                                    let s2: bool = r11_wait_stop(pid)
+                                    if s2 { let _ = std.sys.ProcSys.kill(pid, std.os.SIGCONT) }
+                                    s2
+                                } else {
+                                    true
+                                }
+                                let st: i32 = r11_wait_exit_status(pid)
+                                let d2: str = ot_read_avail(outp.read)
+                                let exit_ok: bool = if mode == 2i32 { (st & 0x7fi32) == 11i32 } else { (st & 0xffi32) == 0i32 && ((st >> 8i32) & 0xffi32) == 0i32 }
+                                if !stop2_ok { 24i32 }
+                                else if !exit_ok { 25i32 }
+                                else if r11_count_sub(d1, "KITTYPOP") != 0u64 { 26i32 }
+                                else if r11_count_sub(d2, "KITTYPOP") != 0u64 { 27i32 }
+                                else { 0i32 }
+                            }
+                        }
+                    }
+                    if res != 0i32 { r7_kill_and_reap(pid) }
+                    res
+                }
+            }
+            if outp.read >= 0i32 { ht_close_fd(outp.read) }
+            if outp.write >= 0i32 { ht_close_fd(outp.write) }
+            if syncp.read >= 0i32 { ht_close_fd(syncp.read) }
+            if syncp.write >= 0i32 { ht_close_fd(syncp.write) }
+            if gop.read >= 0i32 { ht_close_fd(gop.read) }
+            if gop.write >= 0i32 { ht_close_fd(gop.write) }
+            tty_test_close(master)
+            rc
+        },
+    }
+}
+
+test "r11 distinct PTY masters do not alias owned read or wait" {
+    if std.os.target_os() >= 2u8 { return }
+    let ok: bool = provide { HostSys, std.os.Libc, TermExitBridgeLive, std.os.ExitCleanup, std.sys.ProcSys } {
+        let p1: Result<(i32, str), std.os.Errno> = try { Result.Ok(tty_open_pty_master_and_path()?) } catch { e => Result.Err(e) }
+        let p2: Result<(i32, str), std.os.Errno> = try { Result.Ok(tty_open_pty_master_and_path()?) } catch { e => Result.Err(e) }
+        match (move p1, move p2) {
+            (.Ok { value: (m1, _s1p) }, .Ok { value: (m2, s2p) }) => {
+                let s2: i32 = try { std.os.Libc.open(s2p, std.os.O_RDWR | tty_o_noctty(), 0u32)? } catch { std.os.Errno { .. } => -1i32 }
+                let dup_m1: i32 = try { std.os.Libc.fcntl(m1, R11_F_DUPFD, 3i32)? } catch { std.os.Errno { .. } => -1i32 }
+                let pf: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+                let made: bool = s2 >= 0i32 && dup_m1 >= 0i32 && (try std.sys.ProcSys.pipe(mut pf)).is_ok()
+                let res: bool = if !made {
+                    false
+                } else {
+                    let reg: bool = (try std.os.ExitCleanup.register(pf.write, b"INV", m1, 0i32)).is_ok()
+                    if !reg {
+                        // On non-Linux hosts where tcgetattr on a PTY master is unsupported, skip.
+                        std.os.target_os() != 0u8
+                    } else {
+                        let stepped: bool = std.os.ExitCleanup.step(b"ON", b"OFF") == 0i32
+                        let filled: bool = stepped && r11_fill_pipe(pf.write)
+                        let rep_rc: i32 = if filled { std.os.term_exit_replay_resume() } else { 0i32 }
+                        let fl2: i32 = try { std.os.Libc.fcntl(m2, std.os.F_GETFL, 0i32)? } catch { std.os.Errno { .. } => -1i32 }
+                        let nb2: bool = fl2 >= 0i32 && (try std.os.Libc.fcntl(m2, std.os.F_SETFL, fl2 | std.os.O_NONBLOCK)).is_ok()
+                        let buf: [u8; 8] = [0u8; 8]
+                        let ro_d1: i64 = std.os.term_read_once(dup_m1, mut buf[..])
+                        let w_d1: i32 = std.os.term_wait(dup_m1, 0i64)
+                        let w_m2_empty: i32 = std.os.term_wait(m2, 0i64)
+                        let ro_m2_empty: i64 = std.os.term_read_once(m2, mut buf[..])
+                        let _ = try std.os.Libc.write(s2, b"z\n")
+                        let w_m2_ready: i32 = std.os.term_wait(m2, 500_000_000i64)
+                        let ro_m2_data: i64 = std.os.term_read_once(m2, mut buf[..])
+                        rep_rc == std.os.ETIMEDOUT
+                            && nb2
+                            && ro_d1 == -std.os.ETIMEDOUT.to_i64()
+                            && w_d1 == -std.os.ETIMEDOUT
+                            && w_m2_empty == 0i32
+                            && ro_m2_empty == -std.os.EAGAIN.to_i64()
+                            && (w_m2_ready & 1i32) != 0i32
+                            && ro_m2_data >= 1i64
+                            && buf[0u64] == 122u8
+                    }
+                }
+                let _ = std.os.ExitCleanup.clear()
+                if pf.read >= 0i32 { ht_close_fd(pf.read) }
+                if pf.write >= 0i32 { ht_close_fd(pf.write) }
+                if dup_m1 >= 0i32 { ht_close_fd(dup_m1) }
+                if s2 >= 0i32 { tty_test_close(s2) }
+                tty_test_close(m1)
+                tty_test_close(m2)
+                res
+            },
+            (.Ok { value: (m1, _) }, .Err(_)) => { tty_test_close(m1); false },
+            (.Err(_), .Ok { value: (m2, _) }) => { tty_test_close(m2); false },
+            (.Err(_), .Err(_)) => false,
+        }
+    }
+    assert ok
+}
+
+test "r11 host_eagain_action stops on expired deadline and short_pending and expires overdue framing" {
+    let h: Host = host_from_fds(-1i32, -1i32)
+    assert host_eagain_action(mut h, 0u64, 0u64, false, false, false, 100u64) is .None
+    assert host_eagain_action(mut h, 100u64, 100u64, false, false, false, 99u64) is .None
+    let a_eq: Option<i64> = host_eagain_action(mut h, 100u64, 100u64, false, false, false, 100u64)
+    assert a_eq is .Some { value } && value == 0i64
+    let a_past: Option<i64> = host_eagain_action(mut h, 100u64, 100u64, false, false, false, 150u64)
+    assert a_past is .Some { value } && value == 0i64
+    let a_short: Option<i64> = host_eagain_action(mut h, 0u64, 0u64, true, false, true, 100u64)
+    assert a_short is .Some { value } && value == HOST_READ_SHORT_BUF
+    // Overdue pending-resize framing with input_ready=true expires instead of spinning on EAGAIN.
+    h.pending_resize = true
+    host_note_input_bytes_at(mut h, b"\x1b", 10u64, false)
+    assert host_defer_report(h)
+    let due: u64 = host_frame_deadline(h)
+    assert due > 10u64
+    assert host_eagain_action(mut h, 0u64, 0u64, true, true, false, due) is .None
+    assert !host_defer_report(h)
+    // Clamped eff_dl before an active read deadline also expires overdue framing on EAGAIN.
+    host_note_input_bytes_at(mut h, b"\x1b", due + 10u64, false)
+    assert host_defer_report(h)
+    let due2: u64 = host_frame_deadline(h)
+    assert host_eagain_action(mut h, due2 + 1_000_000u64, due2, true, false, false, due2) is .None
+    assert !host_defer_report(h)
+    host_disarm(mut h)
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let _ = Host.close(move h)
+    }
+}
+
+test "r11 completed rollback emits VT inverse once across 2nd SIGTSTP close abort and SIGSEGV, and failed suspend retries on SIGTERM" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.mem.Arena, std.r#test.TrapChild } {
+        assert r11_run_no_dup_mode(0i32) == 0i32
+        assert r11_run_no_dup_mode(1i32) == 0i32
+        assert r11_run_no_dup_mode(2i32) == 0i32
+        assert r11_run_no_dup_mode(3i32) == 0i32
+    }
+}

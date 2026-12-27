@@ -1,0 +1,628 @@
+/// Packed directory and leaf scanning, pin-local routing cache, and radix lookup.
+namespace blood.store_v2
+
+@inline
+priv fn dir_link_header(raw: [u8]) -> (bind.Reader, u64) fails { Malformed } {
+    let r = bind.reader(raw) ?? fail Malformed { at: 0 }
+    let count: u64 = bind.Pack.unpack(raw, mut r)?
+    if !dir_link_count_ok(count) { fail Malformed { at: r.at } }
+    (r, count)
+}
+
+@inline
+priv fn dir_link_next(raw: [u8], mut r: bind.Reader, index: u64, prev: u64) -> Link fails { Malformed } {
+    let link: Link = bind.Pack.unpack(raw, mut r)?
+    if !dir_link_step_ok(link, index, prev) { fail Malformed { at: r.at } }
+    link
+}
+
+/// Scan a packed directory page without allocating a link vector, enforcing
+/// non-empty canonical order, unique slots in `0..64`, non-zero child digests,
+/// canonical varints, and exact termination.
+@inline
+priv fn scan_dir_page(raw: [u8], on_link: |u64, blood_core.ContentDigest| -> ()) -> u64 fails { Malformed } {
+    let (r, count) = dir_link_header(raw)?
+    let prev = 0u64
+    for i in 0..count {
+        let link = dir_link_next(raw, mut r, i, prev)?
+        prev = link.slot
+        on_link(link.slot, link.address)
+    }
+    bind.finished(raw, r)?
+    count
+}
+
+priv fn dir_child(raw: [u8], want: u64) -> blood_core.ContentDigest fails { Malformed } {
+    let found = blood_core.ContentDigest.zero()
+    let _ = scan_dir_page(raw, |slot: u64, addr: blood_core.ContentDigest| { if slot == want { found = addr } })?
+    found
+}
+
+priv fn decode_top(raw: [u8], mut rr: RootRoute) fails { Malformed } {
+    let mids = Vec.filled<DirState>(DIR_FANOUT, .Empty)
+    let count = scan_dir_page(raw, |slot: u64, addr: blood_core.ContentDigest| { mids[slot] = .Pending(addr) })?
+    rr.mids = move mids
+    rr.pending_mids = count
+    rr.top = .Ready
+}
+
+priv fn decode_mid(raw: [u8], mut leaves: Vec<blood_core.ContentDigest>) -> u64 fails { Malformed } {
+    let slots: [blood_core.ContentDigest; 64] = [blood_core.ContentDigest.zero(); 64]
+    let _ = scan_dir_page(raw, |slot: u64, addr: blood_core.ContentDigest| { slots[slot] = addr })?
+    let base = leaves.len()
+    leaves.reserve(DIR_FANOUT)
+    for i in 0..DIR_FANOUT { leaves.push(slots[i]) }
+    base
+}
+
+/// Whether [[forest_prepare_snapshot_with]] decodes only radix directories
+/// (single-key/batch callers) or also indexes resident leaves into
+/// `leaf_heads`/`leaf_spans` (before lending a `Store` to a read-only wave).
+@derive(Copy, Eq)
+priv enum LeafIndexMode {
+    DirectoriesOnly
+    ResidentLeaves
+}
+
+priv fn purge_root_pending(
+    slot: RouteSlot,
+    rr: RootRoute,
+    mut pending: std.BTreeMap<blood_core.ContentDigest, PendingLeaf>,
+) {
+    if pending.len() == 0 { return }
+    for i in 0..rr.leaf_states.len() {
+        if rr.leaf_states[i] is .Pending {
+            let h = rr.leaves[i]
+            let drop = match pending.get_cloned(h) {
+                .Some(.Shared) => true
+                .Some(.One { slot: s, .. }) => s == slot
+                .None => false
+            }
+            if drop { let _ = pending.remove(h) }
+        }
+    }
+    if pending.len() == 0 { pending = std.BTreeMap.new() }
+}
+
+priv fn refresh_root(
+    f: Forest,
+    slot: Option<RouteSlot>,
+    root: blood_core.ContentDigest,
+    mode: LeafIndexMode,
+    mut rr: RootRoute,
+    mut pending: std.BTreeMap<blood_core.ContentDigest, PendingLeaf>,
+) {
+    if root.is_zero() {
+        if !(rr.top is .Empty) {
+            if slot is .Some(s) { purge_root_pending(s, rr, mut pending) }
+            rr = RootRoute {}
+        }
+        return
+    }
+    if rr.root != root {
+        if slot is .Some(s) { purge_root_pending(s, rr, mut pending) }
+        rr = RootRoute { root, top: .Pending }
+    }
+    if rr.top is .Empty { rr.top = .Pending }
+    if rr.top is .Pending {
+        match (try f.bytes(root)) {
+            .Err(Demand { damaged: true, .. }) => { rr.top = .Damaged; return }
+            .Err(Demand { damaged: false, .. }) => return
+            .Ok(raw) => {
+                if (try decode_top(raw, mut rr)) is .Err(_) {
+                    rr.top = .Damaged
+                    return
+                }
+            }
+        }
+    }
+    if !(rr.top is .Ready) { return }
+    if rr.pending_mids != 0 {
+        for i in 0..64 {
+            let .Pending(mid_h) = rr.mids[i] else { continue }
+            match (try f.bytes(mid_h)) {
+                .Err(Demand { damaged: true, .. }) => {
+                    rr.mids[i] = .Damaged(mid_h)
+                    rr.pending_mids -= 1
+                }
+                .Err(Demand { damaged: false, .. }) => ()
+                .Ok(raw) => {
+                    match (try decode_mid(raw, mut rr.leaves)) {
+                        .Ok(base) => {
+                            rr.mids[i] = .Ready(base)
+                            rr.pending_mids -= 1
+                        }
+                        .Err(_) => {
+                            rr.mids[i] = .Damaged(mid_h)
+                            rr.pending_mids -= 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if mode is .ResidentLeaves && slot is .Some(s) && rr.leaf_states.len() < rr.leaves.len() {
+        register_mid_leaves(f, s, mut rr, mut pending)
+    }
+}
+
+priv fn refresh_indexes(
+    f: Forest, at: blood_core.ContentDigest, mode: LeafIndexMode, mut route: PinRoute,
+) {
+    let zero = blood_core.ContentDigest.zero()
+    if at.is_zero() {
+        route.indexes_at = zero
+        route.indexes_state = .Empty
+        refresh_root(f, .Some(.Names), zero, mode, mut route.names, mut route.pending_leaves)
+        refresh_root(
+            f, .Some(.Candidates), zero, mode, mut route.candidates, mut route.pending_leaves,
+        )
+        refresh_root(
+            f, .None, zero, .DirectoriesOnly, mut route.references, mut route.pending_leaves,
+        )
+        return
+    }
+    if route.indexes_at != at {
+        route.indexes_at = at
+        route.indexes_state = .Pending
+    }
+    if route.indexes_state is .Empty | .Pending {
+        match (try f.bytes(at)) {
+            .Err(Demand { address, damaged: true, .. }) => { route.indexes_state = .Damaged(address) }
+            .Err(Demand { damaged: false, .. }) => ()
+            .Ok(raw) => {
+                match (try unpack<Indexes>(raw)) {
+                    .Ok(ix) => { route.indexes_state = .Ready(ix) }
+                    .Err(_) => { route.indexes_state = .Damaged(at) }
+                }
+            }
+        }
+    }
+    if route.indexes_state is .Ready(ix) {
+        refresh_root(f, .Some(.Names), ix.names, mode, mut route.names, mut route.pending_leaves)
+        refresh_root(
+            f, .Some(.Candidates), ix.candidates, mode, mut route.candidates,
+            mut route.pending_leaves,
+        )
+        // `Forest.read` never queries `references`; keep it directory-only.
+        refresh_root(
+            f, .None, ix.references, .DirectoriesOnly, mut route.references,
+            mut route.pending_leaves,
+        )
+    } else {
+        refresh_root(f, .Some(.Names), zero, mode, mut route.names, mut route.pending_leaves)
+        refresh_root(
+            f, .Some(.Candidates), zero, mode, mut route.candidates, mut route.pending_leaves,
+        )
+        refresh_root(
+            f, .None, zero, .DirectoriesOnly, mut route.references, mut route.pending_leaves,
+        )
+    }
+}
+
+/// Populate the pin-local routing cache for `s`'s already-resident directory
+/// pages (and, when `mode` is `.ResidentLeaves`, validated leaf prefix/span
+/// tables for `definitions`, `bindings`, `assets`, `names`, and `candidates`
+/// from local `objects` and attached `backing`, leaving mounted `std_prefix`
+/// leaves `.Pending`). Never performs I/O and leaves absent pages pending for
+/// exact cold demands.
+priv fn forest_prepare_snapshot_with(mut f: Forest, s: blood_core.Snapshot, mode: LeafIndexMode) {
+    let want_leaves = mode is .ResidentLeaves
+    if f.route.admit_gen == f.resident_gen &&
+        (!want_leaves || f.route.leaves_indexed) &&
+        f.route.indexes_at == s.indexes &&
+        f.route.definitions.root == s.image.definitions &&
+        f.route.bindings.root == s.image.bindings &&
+        f.route.assets.root == s.image.assets {
+        if s.indexes.is_zero() || !(f.route.indexes_state is .Empty) { return }
+    }
+    let route = move f.route
+    f.route = PinRoute {}
+    refresh_root(
+        f, .Some(.Definitions), s.image.definitions, mode,
+        mut route.definitions, mut route.pending_leaves,
+    )
+    refresh_root(
+        f, .Some(.Bindings), s.image.bindings, mode, mut route.bindings, mut route.pending_leaves,
+    )
+    refresh_root(
+        f, .Some(.Assets), s.image.assets, mode, mut route.assets, mut route.pending_leaves,
+    )
+    refresh_indexes(f, s.indexes, mode, mut route)
+    route.leaves_indexed = route.definitions.leaf_states.len() == route.definitions.leaves.len()
+        && route.bindings.leaf_states.len() == route.bindings.leaves.len()
+        && route.assets.leaf_states.len() == route.assets.leaves.len()
+        && route.names.leaf_states.len() == route.names.leaves.len()
+        && route.candidates.leaf_states.len() == route.candidates.leaves.len()
+    route.admit_gen = f.resident_gen
+    f.route = move route
+}
+
+/// Populate the immutable pin-local directory routing cache for `s`'s already-resident
+/// directory pages before a fetch burst. Never performs I/O and leaves absent
+/// pages pending so reads still emit exact cold demands.
+pub fn Forest.prepare_snapshot(mut f: Forest, s: blood_core.Snapshot) {
+    forest_prepare_snapshot_with(mut f, s, .DirectoriesOnly)
+}
+
+pub fn Forest.cached_indexes(
+    f: Forest, at: blood_core.ContentDigest,
+) -> Option<Indexes> fails { Demand } {
+    if f.route.indexes_at != at { return .None }
+    match f.route.indexes_state {
+        .Ready(ix) => .Some(ix.clone())
+        .Damaged(address) => fail Demand { address, damaged: true }
+        .Empty | .Pending => .None
+    }
+}
+
+priv fn Forest.scan_leaf(f: Forest, root: blood_core.ContentDigest, r: u64) -> Option<blood_core.ContentDigest> fails { Demand } {
+    let top_raw = f.bytes(root)?
+    let mid_h = dir_child(top_raw, r / 64) ?? fail Demand { address: root, damaged: true }
+    if mid_h.is_zero() { return .None }
+    let mid_raw = f.bytes(mid_h)?
+    let leaf = dir_child(mid_raw, r % 64) ?? fail Demand { address: mid_h, damaged: true }
+    if leaf.is_zero() { .None } else { .Some(leaf) }
+}
+
+priv fn Forest.probe_route(f: Forest, rr: RootRoute, root: blood_core.ContentDigest, r: u64) -> Option<blood_core.ContentDigest> fails { Demand } {
+    if rr.root == root {
+        match rr.top {
+            .Empty => return .None
+            .Damaged => fail Demand { address: root, damaged: true }
+            .Pending => ()
+            .Ready => {
+                match rr.mids[r / 64] {
+                    .Empty => return .None
+                    .Damaged(h) => fail Demand { address: h, damaged: true }
+                    .Ready(base) => {
+                        let leaf = rr.leaves[base + (r % 64)]
+                        return if leaf.is_zero() { .None } else { .Some(leaf) }
+                    }
+                    .Pending(mid_h) => {
+                        let mid_raw = f.bytes(mid_h)?
+                        let leaf = dir_child(mid_raw, r % 64) ?? fail Demand { address: mid_h, damaged: true }
+                        return if leaf.is_zero() { .None } else { .Some(leaf) }
+                    }
+                }
+            }
+        }
+    }
+    f.scan_leaf(root, r)?
+}
+
+pub fn Forest.route_leaf(
+    f: Forest, slot: RouteSlot, root: blood_core.ContentDigest, r: u64,
+) -> Option<blood_core.ContentDigest> fails { Demand } {
+    if root.is_zero() { return .None }
+    match slot {
+        .Definitions => f.probe_route(f.route.definitions, root, r)?
+        .Bindings => f.probe_route(f.route.bindings, root, r)?
+        .Assets => f.probe_route(f.route.assets, root, r)?
+        .Names => f.probe_route(f.route.names, root, r)?
+        .Candidates => f.probe_route(f.route.candidates, root, r)?
+    }
+}
+
+pub fn Forest.route_leaf_any(
+    f: Forest, root: blood_core.ContentDigest, r: u64,
+) -> Option<blood_core.ContentDigest> fails { Demand } {
+    if root.is_zero() { return .None }
+    if f.route.definitions.root == root { return f.probe_route(f.route.definitions, root, r)? }
+    if f.route.bindings.root == root { return f.probe_route(f.route.bindings, root, r)? }
+    if f.route.names.root == root { return f.probe_route(f.route.names, root, r)? }
+    if f.route.candidates.root == root { return f.probe_route(f.route.candidates, root, r)? }
+    if f.route.references.root == root { return f.probe_route(f.route.references, root, r)? }
+    if f.route.assets.root == root { return f.probe_route(f.route.assets, root, r)? }
+    f.scan_leaf(root, r)?
+}
+
+/// Cap initial pre-validation `Vec.reserve` per leaf so a spoofed `count` on a
+/// malformed leaf cannot retain an oversized allocation after `errdefer` truncate.
+priv const LEAF_RESERVE_CAP: u64 = 64
+
+/// Soft per-root cap on total indexed leaf cells (24 bytes/cell across
+/// `leaf_heads` and `leaf_spans`, ~24 MiB max per root). Leaves that would push
+/// a root past this cap remain `.Pending` and fall back to [[leaf_range]].
+priv const ROOT_LEAF_SPAN_CAP: u64 = 1_048_576
+
+/// First 8 bytes of `key` packed big-endian (zero-padded on the right for
+/// shorter keys). Order-preserving: `a < b` lexicographically implies
+/// `leaf_key_head(a) <= leaf_key_head(b)`.
+@inline(always)
+priv fn leaf_key_head(key: [u8]) -> u64 {
+    if key.len() >= 8 { return std.bytes.load_u64_be(key, 0) }
+    let h = 0u64
+    for i in 0..key.len() {
+        h = h | (key[i].to_u64() << (56 - i * 8))
+    }
+    h
+}
+
+/// Validate a packed radix leaf header, returning `(reader, count)`.
+@inline
+priv fn leaf_header(raw: [u8]) -> (bind.Reader, u64) fails { Malformed } {
+    let r = bind.reader(raw) ?? fail Malformed { at: 0 }
+    if raw.len() > std.u32.MAX.to_u64() { fail Malformed { at: 0 } }
+    let count: u64 = bind.Pack.unpack(raw, mut r)?
+    if count == 0 || count > (raw.len() - r.at) / 2 { fail Malformed { at: r.at } }
+    (r, count)
+}
+
+/// Decode and validate the next `(key, value)` cell from a packed radix leaf,
+/// checking bounds and strictly ascending unique unsigned-byte key order.
+@inline
+priv fn leaf_cell_next(
+    raw: [u8], mut r: bind.Reader, index: u64, prev_start: u64, prev_end: u64,
+) -> LeafSpan fails { Malformed } {
+    let klen: u64 = bind.Pack.unpack(raw, mut r)?
+    if klen > raw.len() - r.at { fail Malformed { at: raw.len() } }
+    let k_start = r.at
+    let k_end = k_start + klen
+    r.at = k_end
+    if index > 0 && !(std.bytes.cmp(raw[prev_start..prev_end], raw[k_start..k_end]) is .Less) {
+        fail Malformed { at: k_start }
+    }
+    let vlen: u64 = bind.Pack.unpack(raw, mut r)?
+    if vlen > raw.len() - r.at { fail Malformed { at: raw.len() } }
+    let v_start = r.at
+    let v_end = v_start + vlen
+    r.at = v_end
+    LeafSpan {
+        k_start: k_start.to_u32(),
+        k_end: k_end.to_u32(),
+        v_start: v_start.to_u32(),
+        v_end: v_end.to_u32(),
+    }
+}
+
+/// Validate a packed radix leaf once and append its sorted 8-byte key prefixes
+/// and `(key, value)` byte spans to `heads` and `spans`, returning
+/// `.Some((start, count))`, or `.None` when appending `count` would exceed
+/// `max_total`. Truncates both vectors back to `start` on malformed input.
+priv fn decode_leaf_spans_capped(
+    raw: [u8], max_total: u64, mut heads: Vec<u64>, mut spans: Vec<LeafSpan>,
+) -> Option<(u64, u64)> fails { Malformed } {
+    let (r, count) = leaf_header(raw)?
+    if count > max_total || spans.len() > max_total - count { return .None }
+    let start = spans.len()
+    errdefer {
+        heads.truncate(start)
+        spans.truncate(start)
+    }
+    let init_cap = if count < LEAF_RESERVE_CAP { count } else { LEAF_RESERVE_CAP }
+    heads.reserve(init_cap)
+    spans.reserve(init_cap)
+    let prev_start = 0u64
+    let prev_end = 0u64
+    for i in 0..count {
+        let sp = leaf_cell_next(raw, mut r, i, prev_start, prev_end)?
+        prev_start = sp.k_start.to_u64()
+        prev_end = sp.k_end.to_u64()
+        heads.push(leaf_key_head(raw[prev_start..prev_end]))
+        spans.push(sp)
+    }
+    bind.finished(raw, r)?
+    .Some((start, count))
+}
+
+/// Index `h` into `rr` (reusing any already-indexed `.Ready` or `.Damaged`
+/// result for `h` within `rr`), leaving leaves that exceed `max_total`
+/// `.Pending` without inserting them into `rr.indexed_leaves`.
+priv fn index_leaf_for_root_capped(
+    h: blood_core.ContentDigest, raw: [u8], max_total: u64, mut rr: RootRoute,
+) -> LeafState {
+    if rr.indexed_leaves.get_cloned(h) is .Some(cached) { return cached }
+    match (try decode_leaf_spans_capped(raw, max_total, mut rr.leaf_heads, mut rr.leaf_spans)) {
+        .Ok(.Some((start, count))) => {
+            let state = LeafState.Ready { start, count }
+            rr.indexed_leaves.insert(h, state)
+            state
+        }
+        .Ok(.None) => .Pending
+        .Err(_) => {
+            rr.indexed_leaves.insert(h, .Damaged)
+            .Damaged
+        }
+    }
+}
+
+priv fn register_mid_leaves(
+    f: Forest,
+    slot: RouteSlot,
+    mut rr: RootRoute,
+    mut pending: std.BTreeMap<blood_core.ContentDigest, PendingLeaf>,
+) {
+    let from = rr.leaf_states.len()
+    let total = rr.leaves.len()
+    let has_std_prefix = f.std_prefix is .Some(_)
+    let has_ranges = f.ranges.len() != 0
+    rr.leaf_states.reserve(total - from)
+    for idx in from..total {
+        let h = rr.leaves[idx]
+        if h.is_zero() {
+            rr.leaf_states.push(.Empty)
+            continue
+        }
+        if f.objects.get_view(h) is .Some(raw) {
+            rr.leaf_states.push(
+                index_leaf_for_root_capped(h, raw.view_of(), ROOT_LEAF_SPAN_CAP, mut rr),
+            )
+        } else if has_ranges && f.ranges.get_cloned(h) is .Some((lo, hi)) {
+            rr.leaf_states.push(
+                index_leaf_for_root_capped(
+                    h, f.backing.view_of()[lo..hi], ROOT_LEAF_SPAN_CAP, mut rr,
+                ),
+            )
+        } else {
+            // Leave absent and `std_prefix`-only leaves `.Pending`: callers always
+            // invoke `f.bytes(leaf)?` first (preserving exact `Demand.address` and
+            // failing closed on damaged `std_prefix` slots), and `range_in_root`
+            // falls back to `leaf_range`. While `std_prefix` is mounted, skip
+            // eagerly scanning pre-checked std genesis leaves or queuing them in
+            // `pending` (resident packs serve from `std_raw`; lazy packs admit on demand).
+            rr.leaf_states.push(.Pending)
+            if !has_std_prefix {
+                let entry = PendingLeaf.One { slot, index: idx.to_u32() }
+                if pending.replace(h, entry) is .Some(_) {
+                    pending.insert(h, .Shared)
+                }
+            }
+        }
+    }
+}
+
+priv fn resolve_leaf_slot(
+    h: blood_core.ContentDigest, idx: u64, raw: [u8], mut rr: RootRoute,
+) {
+    if idx < rr.leaf_states.len() && rr.leaves[idx] == h && rr.leaf_states[idx] is .Pending {
+        rr.leaf_states[idx] = index_leaf_for_root_capped(h, raw, ROOT_LEAF_SPAN_CAP, mut rr)
+    }
+}
+
+/// Index a newly admitted or staged leaf into its waiting [[RootRoute]] slot
+/// directly from `raw` (before inserting into `f.objects`, avoiding copying
+/// `PinRoute` or re-probing `f.bytes`).
+priv fn forest_index_pending_leaf(
+    mut route: PinRoute, h: blood_core.ContentDigest, raw: [u8],
+) {
+    let .Some(entry) = route.pending_leaves.remove(h) else { return }
+    if route.pending_leaves.len() == 0 { route.pending_leaves = std.BTreeMap.new() }
+    let .One { slot, index } = entry else { return }
+    let idx = index.to_u64()
+    match slot {
+        .Definitions => resolve_leaf_slot(h, idx, raw, mut route.definitions)
+        .Bindings => resolve_leaf_slot(h, idx, raw, mut route.bindings)
+        .Assets => resolve_leaf_slot(h, idx, raw, mut route.assets)
+        .Names => resolve_leaf_slot(h, idx, raw, mut route.names)
+        .Candidates => resolve_leaf_slot(h, idx, raw, mut route.candidates)
+    }
+}
+
+/// Branchless lower-bound over sorted 8-byte big-endian key prefixes (`heads`),
+/// touching `spans` and `raw` only when a prefix matches `want`.
+@inline(always)
+priv fn leaf_range_indexed(
+    raw: [u8], heads: [u64], spans: [LeafSpan], key: [u8],
+) -> Option<(u64, u64)> {
+    let n = heads.len()
+    if n == 0 { return .None }
+    let want = leaf_key_head(key)
+    let lo = 0u64
+    while n > 1 {
+        let half = n >> 1
+        let mid = lo + half
+        lo = if heads[mid] < want { mid } else { lo }
+        n -= half
+    }
+    if heads[lo] < want { lo += 1 }
+    let total = heads.len()
+    while lo < total && heads[lo] == want {
+        let sp = spans[lo]
+        let ks = sp.k_start.to_u64()
+        let ke = sp.k_end.to_u64()
+        let klen = ke - ks
+        if klen == key.len() && (klen <= 8 || std.bytes.eq(raw[ks..ke], key)) {
+            return .Some((sp.v_start.to_u64(), sp.v_end.to_u64()))
+        }
+        lo += 1
+    }
+    .None
+}
+
+/// Cell.value is the last field; scan packed byte offsets directly so no cell
+/// allocates key or value vectors. Validates the entire leaf through termination:
+/// non-empty, canonical varints, strictly ascending unique keys, non-truncated
+/// payloads, and no trailing bytes.
+priv fn leaf_range(raw: [u8], key: [u8]) -> Option<(u64, u64)> fails { Malformed } {
+    let (r, count) = leaf_header(raw)?
+    let found: Option<(u64, u64)> = .None
+    let prev_start = 0u64
+    let prev_end = 0u64
+    for i in 0..count {
+        let sp = leaf_cell_next(raw, mut r, i, prev_start, prev_end)?
+        prev_start = sp.k_start.to_u64()
+        prev_end = sp.k_end.to_u64()
+        if found is .None && prev_end - prev_start == key.len()
+            && std.bytes.eq(raw[prev_start..prev_end], key)
+        {
+            found = .Some((sp.v_start.to_u64(), sp.v_end.to_u64()))
+        }
+    }
+    bind.finished(raw, r)?
+    found
+}
+
+/// Look up `key`'s value byte range inside `raw` (already fetched via `f.bytes`)
+/// using `rr`'s pre-validated leaf spans when ready, falling back to
+/// [[leaf_range]] when `.Pending`.
+@inline(always)
+priv fn range_in_root(
+    rr: RootRoute, root: blood_core.ContentDigest, r: u64, raw: [u8], key: [u8],
+) -> Option<(u64, u64)> fails { Demand } {
+    if rr.root == root && rr.top is .Ready {
+        if rr.mids[r / 64] is .Ready(base) {
+            let idx = base + (r % 64)
+            if idx < rr.leaf_states.len() {
+                match rr.leaf_states[idx] {
+                    .Ready { start, count } => {
+                        let end = start + count
+                        let heads = rr.leaf_heads.view_of()[start..end]
+                        let spans = rr.leaf_spans.view_of()[start..end]
+                        return leaf_range_indexed(raw, heads, spans, key)
+                    }
+                    .Damaged => fail damaged()
+                    .Pending | .Empty => ()
+                }
+            }
+        }
+    }
+    leaf_range(raw, key) ?? fail damaged()
+}
+
+priv fn forest_slot_range(
+    f: Forest, slot: RouteSlot, root: blood_core.ContentDigest, r: u64, raw: [u8], key: [u8],
+) -> Option<(u64, u64)> fails { Demand } {
+    match slot {
+        .Definitions => range_in_root(f.route.definitions, root, r, raw, key)?
+        .Bindings => range_in_root(f.route.bindings, root, r, raw, key)?
+        .Assets => range_in_root(f.route.assets, root, r, raw, key)?
+        .Names => range_in_root(f.route.names, root, r, raw, key)?
+        .Candidates => range_in_root(f.route.candidates, root, r, raw, key)?
+    }
+}
+
+priv fn forest_any_range(
+    f: Forest, root: blood_core.ContentDigest, r: u64, raw: [u8], key: [u8],
+) -> Option<(u64, u64)> fails { Demand } {
+    if f.route.definitions.root == root {
+        return range_in_root(f.route.definitions, root, r, raw, key)?
+    }
+    if f.route.bindings.root == root {
+        return range_in_root(f.route.bindings, root, r, raw, key)?
+    }
+    if f.route.names.root == root { return range_in_root(f.route.names, root, r, raw, key)? }
+    if f.route.candidates.root == root {
+        return range_in_root(f.route.candidates, root, r, raw, key)?
+    }
+    if f.route.assets.root == root { return range_in_root(f.route.assets, root, r, raw, key)? }
+    leaf_range(raw, key) ?? fail damaged()
+}
+
+pub fn Forest.lookup(f: Forest, root: blood_core.ContentDigest, key: Vec<u8>) -> Option<Vec<u8>> fails { Demand } {
+    if root.is_zero() { return .None }
+    let k = key.view_of()
+    f.lookup_at(root, k, route(k))?
+}
+
+/// [[Forest.lookup]] with `r == route(key)` already computed. A zero root holds nothing, so it
+/// answers before any page is read.
+pub fn Forest.lookup_at(
+    f: Forest, root: blood_core.ContentDigest, key: [u8], r: u64,
+) -> Option<Vec<u8>> fails { Demand } {
+    if root.is_zero() { return .None }
+    let .Some(leaf) = f.route_leaf_any(root, r)? else { return .None }
+    let raw = f.bytes(leaf)?
+    let .Some((start, end)) = forest_any_range(f, root, r, raw, key)? else { return .None }
+    .Some(raw[start..end].to_vec())
+}

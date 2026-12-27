@@ -1,0 +1,237 @@
+/// Whole-buffer and line-selection fast paths (Paths A-D): literal chains, translit, filter, and slices.
+namespace bsed
+
+/// Threshold above which 1-to-1 out-of-place loops stage through a 4 KiB stack block.
+priv const FAST_BLOCK_MIN: u64 = 512u64;
+
+/// Finds the first occurrence of `needle` in `src[from..src.len]` using precomputed `lp`,
+/// returning `from` when `needle` is empty and `src.len` when absent.
+@inline(always)
+@overflow(wrap)
+priv fn fast_lit_find_from(src: [u8], from: u64, needle: [u8], lp: regex.FastLitPair) -> u64 {
+    let n: u64 = src.len
+    let m: u64 = lp.m
+    if m == 0u64 { return from }
+    if from >= n || n - from < m { return n }
+    let starts: u64 = n - m + 1u64
+    let hit = regex.fast_lit_find_from(src, from, starts, needle, lp)
+    if hit < starts { hit } else { n }
+}
+
+/// Safe upper bound on output bytes for replacing `needle` with `repl` in `src` starting at `hit`.
+@inline
+@overflow(wrap)
+priv fn fast_lit_spare_max(src_len: u64, hit: u64, needle_len: u64, repl_len: u64) -> Option<u64> {
+    if needle_len == 0u64 {
+        return if repl_len == 0 && src_len <= regex.FAST_SPARE_LIMIT { .Some(src_len) } else { .None }
+    }
+    if repl_len <= needle_len {
+        return if src_len <= regex.FAST_SPARE_LIMIT { .Some(src_len) } else { .None }
+    }
+    if src_len < needle_len || hit > src_len - needle_len {
+        return if hit <= src_len && src_len < regex.FAST_SPARE_LIMIT { .Some(src_len) } else { .None }
+    }
+    regex.fast_lit_spare_max(src_len, src_len - needle_len + 1u64, hit, needle_len, repl_len)
+}
+
+
+/// Trailing slack reserved on the persistent output slab so wild 32/64-byte SIMD stores stay in bounds.
+priv const FAST_SLAB_PAD: u64 = 64u64;
+/// Gaps above this threshold yield out of wild-copy slice loops to `Bytes.copy_from_slice` (`memcpy`).
+priv const FAST_MEMCPY_MIN: u64 = 256u64;
+
+@inline
+priv fn fast_slab_ensure(mut slab: std.bytes.Bytes, need: u64) -> u64 {
+    if slab.len() < need { slab.resize(need, 0u8) }
+    slab.len()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_copy_wild(mut dst: [u8], op: u64, src: [u8], pos: u64, len: u64) -> u64 {
+    if len <= 32u64 && src.len - pos >= 32u64 && dst.len - op >= 32u64 {
+        std.simd.u8x32.store(std.simd.u8x32.load(src, pos), mut dst, op)
+        return op + len
+    }
+    if len <= 64u64 && src.len - pos >= 64u64 && dst.len - op >= 64u64 {
+        std.simd.u8x32.store(std.simd.u8x32.load(src, pos), mut dst, op)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, pos + 32u64), mut dst, op + 32u64)
+        return op + len
+    }
+    if len > 0u64 { let _ = std.slice.copy_bytes(mut dst[op..op + len], src[pos..pos + len]) }
+    op + len
+}
+
+@inline
+priv fn fast_pack_repl32(repl: [u8]) -> simd<u8, 32> {
+    let arr: [u8; 32] = [0u8; 32]
+    let k: u64 = if repl.len < 32u64 { repl.len } else { 32u64 }
+    let i: u64 = 0u64
+    while i < k { arr[i] = repl[i]; i += 1u64 }
+    std.simd.u8x32.from_array(arr)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_emit_repl_wild(mut dst: [u8], op: u64, repl: [u8], rlen: u64, rv: simd<u8, 32>) -> u64 {
+    if rlen == 0u64 { return op }
+    if rlen <= 32u64 && dst.len - op >= 32u64 {
+        std.simd.u8x32.store(rv, mut dst, op)
+        return op + rlen
+    }
+    let _ = std.slice.copy_bytes(mut dst[op..op + rlen], repl[0..rlen])
+    op + rlen
+}
+
+/// Inner pre-sliced 128-byte SIMD literal replace into `dst`; yields `(pos, op, cand)` when a gap exceeds `FAST_MEMCPY_MIN`.
+@overflow(wrap)
+priv fn fast_lit_replace_step(src: [u8], pos_in: u64, op_in: u64, needle: [u8], repl: [u8], lp: regex.FastLitPair, rv: simd<u8, 32>, mut dst: [u8]) -> (u64, u64, u64) {
+    let n: u64 = src.len; let mlen: u64 = lp.m; let rlen: u64 = repl.len
+    let pos: u64 = pos_in; let op: u64 = op_in
+    let starts: u64 = n - mlen + 1u64
+    if mlen == 1u64 {
+        let c1: u8 = lp.c1; let at1: u64 = pos
+        while n - at1 >= 64u64 {
+            let mask: u64 = std.bytes.mask64(src, at1, c1)
+            while mask != 0u64 {
+                let cand: u64 = at1 + mask.trailing_zeros(); mask = mask.clear_lowest()
+                if cand - pos > FAST_MEMCPY_MIN { return (pos, op, cand) }
+                op = fast_copy_wild(mut dst, op, src, pos, cand - pos)
+                op = fast_emit_repl_wild(mut dst, op, repl, rlen, rv); pos = cand + 1u64
+            }
+            at1 += 64u64
+        }
+        while at1 < n {
+            let cand: u64 = std.bytes.find_byte(src, at1, n, c1)
+            if cand >= n { break }
+            if cand - pos > FAST_MEMCPY_MIN { return (pos, op, cand) }
+            op = fast_copy_wild(mut dst, op, src, pos, cand - pos)
+            op = fast_emit_repl_wild(mut dst, op, repl, rlen, rv); pos = cand + 1u64; at1 = pos
+        }
+        return (pos, op, n)
+    }
+    let a: [u8] = src[lp.k1..lp.k1 + starts]
+    let b: [u8] = src[lp.k2..lp.k2 + starts]
+    let v1: simd<u8, 32> = std.simd.u8x32.splat(lp.c1)
+    let v2: simd<u8, 32> = std.simd.u8x32.splat(lp.c2)
+    let at: u64 = pos
+    if starts >= 128u64 {
+        let lim128: u64 = starts - 128u64
+        while at <= lim128 {
+            let (any_hit, lo, hi) = regex.fast_pair_mask128(a, b, at, v1, v2)
+            if any_hit {
+                let base: u64 = if lo != 0u64 { at } else { at + 64u64 }
+                let mask: u64 = if lo != 0u64 { lo } else { hi }
+                let rest: u64 = if lo != 0u64 { hi } else { 0u64 }
+                while mask != 0u64 {
+                    let cand: u64 = base + mask.trailing_zeros()
+                    mask = mask.clear_lowest()
+                    if cand >= pos && regex.fast_lit_verify(src, cand, needle, lp) {
+                        if cand - pos > FAST_MEMCPY_MIN { return (pos, op, cand) }
+                        op = fast_copy_wild(mut dst, op, src, pos, cand - pos)
+                        op = fast_emit_repl_wild(mut dst, op, repl, rlen, rv)
+                        pos = cand + mlen
+                    }
+                    if mask == 0u64 {
+                        if rest == 0u64 { break }
+                        mask = rest; rest = 0u64; base = at + 64u64
+                    }
+                }
+            }
+            at += 128u64
+            if pos > at { at = pos }
+        }
+    }
+    let scan: u64 = if at > pos { at } else { pos }
+    while scan < starts {
+        let cand: u64 = regex.fast_lit_find_from(src, scan, starts, needle, lp)
+        if cand >= starts { break }
+        if cand - pos > FAST_MEMCPY_MIN { return (pos, op, cand) }
+        op = fast_copy_wild(mut dst, op, src, pos, cand - pos)
+        op = fast_emit_repl_wild(mut dst, op, repl, rlen, rv)
+        pos = cand + mlen; scan = pos
+    }
+    (pos, op, n)
+}
+
+/// Replaces every non-overlapping `needle` in `src` (first hit at `hit`) into `slab`, returning written bytes.
+@overflow(wrap)
+priv fn fast_lit_replace_slab(src: [u8], hit: u64, needle: [u8], repl: [u8], lp: regex.FastLitPair, mut slab: std.bytes.Bytes, max_add: u64) -> u64 {
+    let slen: u64 = fast_slab_ensure(mut slab, max_add + FAST_SLAB_PAD)
+    let rv: simd<u8, 32> = fast_pack_repl32(repl)
+    let n: u64 = src.len
+    let rlen: u64 = repl.len
+    if hit > 0u64 { slab.copy_from_slice(0u64, src, 0u64, hit) }
+    if rlen > 0u64 { slab.copy_from_slice(hit, repl, 0u64, rlen) }
+    let pos: u64 = hit + lp.m
+    let op: u64 = hit + rlen
+    while pos < n {
+        let (np, no, cand) = {
+            let dst: [u8] = slab.slice_mut(0u64, slen)
+            fast_lit_replace_step(src, pos, op, needle, repl, lp, rv, mut dst)
+        }
+        if cand >= n {
+            if n > np { slab.copy_from_slice(no, src, np, n - np) }
+            return no + (n - np)
+        }
+        let gap: u64 = cand - np
+        slab.copy_from_slice(no, src, np, gap)
+        if rlen > 0u64 { slab.copy_from_slice(no + gap, repl, 0u64, rlen) }
+        op = no + gap + rlen
+        pos = cand + lp.m
+    }
+    op
+}
+
+/// Equal-length non-overlapping literal substitution in place (`needle.len == repl.len >= 2`,
+/// first match already at `hit`). Eliminates `stage` staging and unchanged-span copying.
+@inline(always)
+@overflow(wrap)
+priv fn fast_lit_replace_inplace(mut buf: [u8], hit: u64, needle: [u8], repl: [u8], lp: regex.FastLitPair) {
+    let m: u64 = needle.len
+    if m < 2u64 || buf.len < m { return }
+    let _ = regex.fast_lit_replace_inplace(mut buf, buf.len - m + 1, hit, needle, repl, lp)
+}
+/// Incrementally replaces every non-overlapping `needle` in `src` starting at `hit` via `Bytes.push_bytes` (used on single lines, multi-stage chains, and when a spare reservation is unavailable).
+@cold
+@overflow(wrap)
+priv fn fast_lit_replace_bytes(src: [u8], hit: u64, needle: [u8], repl: [u8], lp: regex.FastLitPair, mut dst: std.bytes.Bytes) {
+    let n: u64 = src.len
+    dst.push_bytes(src[0..hit])
+    dst.push_bytes(repl)
+    let pos: u64 = hit + lp.m
+    while pos < n {
+        let h: u64 = fast_lit_find_from(src, pos, needle, lp)
+        if h >= n {
+            break
+        }
+        dst.push_bytes(src[pos..h])
+        dst.push_bytes(repl)
+        pos = h + lp.m
+    }
+    if pos < n {
+        dst.push_bytes(src[pos..n])
+    }
+}
+
+/// Replaces the first `needle` in `src` (one line), returning `false` without touching `dst` if absent.
+@inline
+priv fn fast_literal_first_into_if_match_pre(src: [u8], needle: [u8], repl: [u8], lp: regex.FastLitPair, mut dst: std.bytes.Bytes) -> bool {
+    if lp.m == 0u64 { return false }
+    let hit: u64 = fast_lit_find_from(src, 0u64, needle, lp)
+    if hit >= src.len { return false }
+    dst.push_bytes(src[0..hit])
+    dst.push_bytes(repl)
+    dst.push_bytes(src[hit + lp.m..src.len])
+    true
+}
+
+/// Like `fast_literal_into_if_match`, reusing a precomputed `regex.FastLitPair` (used on single lines).
+@inline
+priv fn fast_literal_into_if_match_pre(src: [u8], needle: [u8], repl: [u8], lp: regex.FastLitPair, mut dst: std.bytes.Bytes) -> bool {
+    if lp.m == 0u64 { return false }
+    let hit: u64 = fast_lit_find_from(src, 0u64, needle, lp)
+    if hit >= src.len { return false }
+    fast_lit_replace_bytes(src, hit, needle, repl, lp, mut dst)
+    true
+}

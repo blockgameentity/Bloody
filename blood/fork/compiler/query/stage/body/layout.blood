@@ -1,0 +1,262 @@
+namespace blood.query;
+
+priv fn body_layout_walk_path(v: SigsView, start: u64, path: blood.SlotPath, skip: u64) -> Option<u64> {
+    if path.forwarded { return .None }
+    let cur = start
+    for k in skip..path.slots.len() {
+        let hop = path.slots[k].to_u64()
+        if cur >= v.edges.len() || hop >= v.edges[cur].len() { return .None }
+        let .Some(lin) = v.edges[cur][hop] else { return .None }
+        let .Some(next) = v.at.get_cloned(as_id(lin)) else { return .None }
+        cur = next.to_u64()
+    }
+    if cur < v.env.sig_count() { .Some(cur) } else { .None }
+}
+
+priv fn body_layout_mark(row: u64, mut seen: Vec<bool>, mut work: Vec<u64>) {
+    if row < seen.len() && !seen[row] {
+        seen[row] = true
+        work.push(row)
+    }
+}
+
+priv fn body_layout_walk_cfg(v: SigsView, g: blood.cfg.Cfg, slot_rows: Vec<u32>, mut seen: Vec<bool>, mut work: Vec<u64>, mut overflow: bool, fuel: u64) {
+    body_layout_walk_cfg_group(v, g, g.header.group, slot_rows, mut seen, mut work, mut overflow, fuel)
+}
+
+priv fn body_layout_walk_cfg_group(v: SigsView, g: blood.cfg.Cfg, group: Option<blood.GroupMember>, slot_rows: Vec<u32>, mut seen: Vec<bool>, mut work: Vec<u64>, mut overflow: bool, fuel: u64) {
+    if overflow { return }
+    for op in g.ops.rows {
+        match op {
+            blood.cfg.Op.Make { dst, shape, .. } => {
+                if !(shape is .Struct | .Enum) { continue }
+                let ti = blood.Ordinal.index(dst)
+                if ti >= g.temps.rows.len() { continue }
+                let ni = blood.Ordinal.index(g.temps.rows[ti])
+                if ni >= g.types.nodes.len() { continue }
+                match g.types.nodes[ni] {
+                    .Named { slot, .. } | .Variant { slot, .. } => {
+                        if !slot.forwarded && slot.slots.len() != 0 {
+                            let s0 = slot.slots[0].to_u64()
+                            if s0 < slot_rows.len() {
+                                let r0 = slot_rows[s0]
+                                if r0 != std.u32.MAX && r0.to_u64() < v.env.sig_count() {
+                                    if body_layout_walk_path(v, r0.to_u64(), slot, 1) is .Some(row) {
+                                        body_layout_mark(row, mut seen, mut work)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            blood.cfg.Op.Call { callee, .. } => {
+                match callee {
+                    .Slot { slot } | .Op { slot, .. } => {
+                        let s0 = slot.to_u64()
+                        if s0 < slot_rows.len() {
+                            let r0 = slot_rows[s0]
+                            if r0 != std.u32.MAX && r0.to_u64() < v.env.sig_count() {
+                                body_layout_mark(r0.to_u64(), mut seen, mut work)
+                            }
+                        }
+                    }
+                    .Member { index } => {
+                        if group is .Some(gm) {
+                            let target = blood.member_hash(gm.group_hash, index.to_u64())
+                            if (try v.env.defs.index_of(target)).ok() is .Some(row) {
+                                body_layout_mark(row, mut seen, mut work)
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            _ => ()
+        }
+    }
+    if g.closures.rows.len() == 0 && g.capture_facts.len() == 0 { return }
+    if fuel == 0u64 { overflow = true; return }
+    for cl in g.closures.rows { body_layout_walk_cfg_group(v, cl.body, group, slot_rows, mut seen, mut work, mut overflow, fuel - 1u64) }
+    for cf in g.capture_facts { body_layout_walk_cfg_group(v, cf.body, group, slot_rows, mut seen, mut work, mut overflow, fuel - 1u64) }
+}
+
+priv fn body_layout_close_values(v: SigsView, mut seen: Vec<bool>, mut work: Vec<u64>) {
+    let cursor = 0u64
+    while cursor < work.len() {
+        let r = work[cursor]
+        cursor += 1
+        if r >= v.env.sig_count() { continue }
+        let sig = v.env.sig_view(r)
+        for val in sig.values {
+            match val {
+                .MakeStruct { ty, .. } | .MakeEnum { ty, .. } => {
+                    let idx = blood.Ordinal.index(ty)
+                    if idx < sig.types.nodes.len() {
+                        match sig.types.nodes[idx] {
+                            .Named { slot, .. } | .Variant { slot, .. } => {
+                                if body_layout_walk_path(v, r, slot, 0) is .Some(target) {
+                                    body_layout_mark(target, mut seen, mut work)
+                                }
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+                .Call { callee, .. } => {
+                    if body_layout_walk_path(v, r, callee, 0) is .Some(target) {
+                        body_layout_mark(target, mut seen, mut work)
+                    }
+                }
+                .Const { path } => {
+                    if body_layout_walk_path(v, r, path, 0) is .Some(target) {
+                        body_layout_mark(target, mut seen, mut work)
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+/// Screen every non-`own` struct or enum row once over a completed `SigsView` using the shared
+/// `header_needs_bounds` predicate in fail-closed `.Loaded` mode.
+priv fn body_bounded_nominals<R: blood_core.Reads + FrontReads>(
+    mut v: SigsView,
+    mut ctx: R,
+    own: u32,
+) -> Vec<bool> fails { blood_core.ReadFault } {
+    let count = v.env.sig_count()
+    let own_index = own.to_u64()
+    let out = Vec.with_capacity<bool>(count)
+    for row in 0..count {
+        let is_nominal = row != own_index && v.env.sig_view(row).node is .Struct | .Enum
+        let needs = is_nominal && header_needs_bounds(mut v, mut ctx, row, .Loaded)?
+        out.push(needs)
+    }
+    out
+}
+
+priv fn body_layouts_seed(v: SigsView, own: u32, bounded: [bool], mut seen: Vec<bool>, mut work: Vec<u64>) {
+    body_layout_mark(own.to_u64(), mut seen, mut work)
+    for row in 0..v.env.sig_count() {
+        let sig = v.env.sig_view(row)
+        if (sig.node is .Layer && sig.values.len() != 0)
+            || blood.sig_is_nopad_struct(sig)
+            || bounded[row]
+        {
+            body_layout_mark(row, mut seen, mut work)
+        }
+    }
+}
+
+priv fn body_layouts_has_default(v: SigsView, own: u32) -> bool {
+    for row in 0..v.env.sig_count() {
+        if row != own.to_u64() && blood.check.sig_has_field_defaults(v.env.sig_view(row)) { return true }
+    }
+    false
+}
+
+priv fn body_layouts_demand<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    v: SigsView,
+    own: u32,
+    bounded: [bool],
+    seen: Vec<bool>,
+    all: bool,
+    mut access: Vec<blood_core.DefId>,
+    mut waiting: Option<blood_core.ReadFault>,
+) fails { blood_core.ReadFault } {
+    for row in 0..v.env.sig_count() {
+        if row == own.to_u64() { continue }
+        if !all && !seen[row] { continue }
+        let sig = v.env.sig_view(row)
+        let has_default = blood.check.sig_has_field_defaults(sig)
+        let bounded_nominal = bounded[row]
+        let layer_values = sig.node is .Layer && sig.values.len() != 0
+        let nopad = blood.sig_is_nopad_struct(sig)
+        if !has_default && !bounded_nominal && !layer_values && !nopad { continue }
+        let lin = qt_lineage(v.env.lineages[row]) ?? fail .Inconsistent
+        // Every bounded nominal, reachable default-bearing item (struct, enum, fn, or trait with or
+        // without default method bodies), and layer with `Sig.values` may select witness impls in
+        // its `Check`. Collect their `Access` ids here so the caller batches them with callee and
+        // `SigValue.Call` loans after the lower-phase barrier instead of hiding later SCC edges.
+        if bounded_nominal || has_default || layer_values {
+            access.push(as_id(lin))
+        } else {
+            let key = output_key(member_product(as_id(lin), .Check), .TypedCore)
+            try { let _ = required(mut ctx, .Output(key))? } catch {
+                fault => record_need(mut ctx, mut waiting, fault)?
+            }
+        }
+    }
+    if waiting is .Some(fault) { fail fault }
+}
+
+priv fn body_layouts_begin<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    mut v: SigsView,
+    own: u32,
+    mut access: Vec<blood_core.DefId>,
+    mut waiting: Option<blood_core.ReadFault>,
+) -> Option<Vec<bool>> fails { blood_core.ReadFault } {
+    let complete = try {
+        SigsView.complete(mut v, mut ctx)?
+        true
+    } catch {
+        fault => {
+            record_need(mut ctx, mut waiting, fault)?
+            false
+        }
+    }
+    // Defer applied-target bound screening until `v` is complete so an unloaded unbounded generic
+    // cannot cause schedule-dependent `Access` demands; `!complete` guarantees `waiting` is `.Some`
+    // and `body_layouts_demand` always fails and retries on the completed view.
+    let bounded = if complete {
+        body_bounded_nominals(mut v, mut ctx, own)?
+    } else {
+        Vec.filled<bool>(v.env.sig_count(), false)
+    }
+    if !body_layouts_has_default(v, own) {
+        body_layouts_demand(mut ctx, v, own, bounded.view_of(), [], true, mut access, mut waiting)?
+        return .None
+    }
+    .Some(bounded)
+}
+
+/// Signing can copy a field default into a nested initializer and lowers a layer's `let`
+/// initializers and `defer`/`errdefer` cleanups into `Sig.values` without checking privacy.
+/// Complete `v`'s transitive signature rows, demand `Check` for each unbounded, defaultless
+/// `@repr(C, nopad)` struct, and append to `access` each bounded struct or enum, each layer with
+/// `Sig.values`, and each reachable default-bearing item (from `Op.Make`, `Op.Call`, or
+/// `Sig.values` in `own`, `cfg`/`ops`, spliced `bodies`, or those layers) so the caller demands
+/// their `Access` (covering `Check` and `witness_impls`) in the same wave as its other loans.
+priv fn body_layouts<R: blood_core.Reads + FrontReads>(mut ctx: R, mut v: SigsView, own: u32, cfg: blood.cfg.Cfg, ops: Vec<blood.cfg.Cfg>, bodies: Vec<blood.cfg.ExpandCfgBody>, mut access: Vec<blood_core.DefId>) fails { blood_core.ReadFault } {
+    let waiting: Option<blood_core.ReadFault> = .None
+    let .Some(bounded) = body_layouts_begin(mut ctx, mut v, own, mut access, mut waiting)? else { return }
+    let seen = Vec.filled<bool>(v.env.sig_count(), false)
+    let work: Vec<u64> = []
+    let overflow = false
+    body_layouts_seed(v, own, bounded.view_of(), mut seen, mut work)
+    body_layout_walk_cfg(v, cfg, v.env.slot, mut seen, mut work, mut overflow, 64u64)
+    for op in ops { body_layout_walk_cfg(v, op, v.env.slot, mut seen, mut work, mut overflow, 64u64) }
+    for body in bodies {
+        if body.cfg is .Some(bg) { body_layout_walk_cfg(v, bg, body.slots, mut seen, mut work, mut overflow, 64u64) }
+        for bop in body.ops {
+            if bop is .Some(bg) { body_layout_walk_cfg(v, bg, body.slots, mut seen, mut work, mut overflow, 64u64) }
+        }
+    }
+    if !overflow { body_layout_close_values(v, mut seen, mut work) }
+    body_layouts_demand(mut ctx, v, own, bounded.view_of(), seen, overflow, mut access, mut waiting)?
+}
+
+priv fn body_layouts_header<R: blood_core.Reads + FrontReads>(mut ctx: R, mut v: SigsView, own: u32, mut access: Vec<blood_core.DefId>) fails { blood_core.ReadFault } {
+    let waiting: Option<blood_core.ReadFault> = .None
+    let .Some(bounded) = body_layouts_begin(mut ctx, mut v, own, mut access, mut waiting)? else { return }
+    let seen = Vec.filled<bool>(v.env.sig_count(), false)
+    let work: Vec<u64> = []
+    body_layouts_seed(v, own, bounded.view_of(), mut seen, mut work)
+    body_layout_close_values(v, mut seen, mut work)
+    body_layouts_demand(mut ctx, v, own, bounded.view_of(), seen, false, mut access, mut waiting)?
+}

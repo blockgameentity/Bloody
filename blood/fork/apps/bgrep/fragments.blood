@@ -1,0 +1,737 @@
+/// Unprivileged, cross-platform, sound persistent multi-slot fragment + directory snapshot cache (`TFRGBGC2`).
+///
+/// Only provable absence of a required trigram (or a cached binary-without-prefix verdict) can
+/// avoid reading a file. Every file's live `(dev, ino, mtime_ns, ctime_ns, size)` is verified
+/// against strict racy-git bounds before any cached row is trusted, so in-place edits are never
+/// missed. Directory snapshots (`DSN3`) skip `getdents64` + ignore-globbing only for clean
+/// subdirectories whose live `(dev, ino, mtime_ns, ctime_ns)` and active root/ancestor ignore-file
+/// signature match; every kept child file still undergoes live `fstatat` validation.
+///
+/// Binary layout (little-endian, pre-indexed & zero-copy mmap'd via `std.os.mmap_ro_fd`):
+/// - Header (96 B): magic, root `(dev, ino)`, `build_before_ns`, `row_count`, `table_len`
+///   (power of 2), `slot_count` (`0..=8`), `flags`, `slot_descs[8]`, `dir_section_off`, `header_xxh64`.
+/// - File hash table (`table_len * 4` B): 1-based dense row indices, Fibonacci-hashed by `ino`.
+/// - Dense file rows (`row_count * 64` B, 1 cache line each): `ino`, `mtime_ns`, `ctime_ns`,
+///   `size_and_flags` (bit 31 = binary no-prefix), `valid_slots` (`u16`), `row_tag` (`u16`),
+///   `slot_bits[8]` (`u32` follower bitmaps).
+/// - Optional DirSnap section (`dir_section_off..file_len - 8`): 32 B header (`DSN3`, `dir_count`,
+///   `dir_table_len`, `dir_filter_sig`, `dir_hdr_xxh64`), `dir_table_len * 4` B hash index, and
+///   packed NUL-terminated subdirectory + `d_ino`-sorted regular-file records.
+/// - Footer (8 B): `MAGIC_V2 ^ row_count ^ dir_section_off`.
+namespace bgrep
+
+pub const FRAG_MAX_SLOTS: u64 = 8
+pub const FRAG_DESC_FOLD: u32 = 0x0001_0000u32
+
+@derive(Copy)
+pub struct TrigramReq {
+    desc: u32,
+    bit: u32,
+    slot: u8,
+}
+
+@derive(Copy)
+pub struct FragmentPlan {
+    is_and: bool,
+    count: u8,
+    reqs: [TrigramReq; 8],
+}
+
+@inline
+priv fn lower_ascii_u8(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+@inline
+priv fn is_uni_fold_risk_byte(b: u8) -> bool {
+    b == 's' || b == 'S' || b == 'k' || b == 'K' || b >= 128u8
+}
+
+@inline
+priv fn follower_bit32(last: u8) -> u32 {
+    1u32 << (((last.to_u64().wrapping_mul(2654435761u64)) >> 27) & 31u64).to_u32()
+}
+
+@inline
+priv fn trigram_desc(b0: u8, b1: u8, fold: bool) -> u32 {
+    if fold {
+        lower_ascii_u8(b0).to_u32() | (lower_ascii_u8(b1).to_u32() << 8) | FRAG_DESC_FOLD
+    } else {
+        b0.to_u32() | (b1.to_u32() << 8)
+    }
+}
+
+@inline
+priv fn byte_freq_cost(b: u8, fold: bool) -> u64 {
+    if fold && std.text.is_ascii_alpha(b) {
+        let lo: u64 = lower_ascii_u8(b).to_u64()
+        regex.BYTE_FREQ[lo].to_u64() + regex.BYTE_FREQ[lo - 32u64].to_u64()
+    } else {
+        regex.BYTE_FREQ[b.to_u64()].to_u64()
+    }
+}
+
+@inline
+priv fn trigram_cost(lit: [u8], pos: u64, fold: bool) -> u64 {
+    let c0: u64 = byte_freq_cost(lit[pos], fold)
+    let c1: u64 = byte_freq_cost(lit[pos + 1], fold)
+    let c2: u64 = byte_freq_cost(lit[pos + 2], fold)
+    (c0 + c1) * 2 + c2
+}
+
+priv fn make_trigram_req(lit: [u8], pos: u64, fold: bool) -> TrigramReq {
+    let desc: u32 = trigram_desc(lit[pos], lit[pos + 1], fold)
+    let last: u8 = if fold { lower_ascii_u8(lit[pos + 2]) } else { lit[pos + 2] }
+    TrigramReq { desc, bit: follower_bit32(last), slot: 255u8 }
+}
+
+priv fn best_trigram_pos(lit: [u8], fold: bool) -> u64 {
+    let best: u64 = 0
+    let best_cost: u64 = trigram_cost(lit, 0, fold)
+    for pos in 1..(lit.len - 2) {
+        let cost: u64 = trigram_cost(lit, pos, fold)
+        if cost < best_cost {
+            best = pos
+            best_cost = cost
+        }
+    }
+    best
+}
+
+@derive(Copy)
+priv enum FragFold {
+    Exact,
+    AsciiFold,
+    UniFold,
+}
+
+
+
+priv fn safe_lit_span(lit: [u8], mode: FragFold) -> (u64, u64) {
+    let best_s: u64 = 0
+    let best_e: u64 = 0
+    let cur_s: u64 = 0
+    for i in 0..lit.len {
+        let b: u8 = lit[i]
+        let bad: bool = match mode {
+            .Exact => b == '\n',
+            .AsciiFold => b == '\n' || b >= 128u8,
+            .UniFold => b == '\n' || is_uni_fold_risk_byte(b),
+        }
+        if bad {
+            if i - cur_s > best_e - best_s { best_s = cur_s; best_e = i }
+            cur_s = i + 1
+        }
+    }
+    if lit.len - cur_s > best_e - best_s { best_s = cur_s; best_e = lit.len }
+    (best_s, best_e)
+}
+
+priv fn empty_req() -> TrigramReq { TrigramReq { desc: 0u32, bit: 0u32, slot: 255u8 } }
+
+priv fn plan_single_literal(lit: [u8], mode: FragFold) -> Option<FragmentPlan> {
+    let fold: bool = !(mode is .Exact)
+    let (s, e) = safe_lit_span(lit, mode)
+    if e - s < 3 { return .None }
+    let sub: [u8] = lit[s..e]
+    let p1: u64 = best_trigram_pos(sub, fold)
+    let r1: TrigramReq = make_trigram_req(sub, p1, fold)
+    let reqs: [TrigramReq; 8] = [empty_req(); 8]
+    reqs[0] = r1
+    let count: u8 = 1u8
+    if sub.len >= 5 || (fold && sub.len >= 4) {
+        let p2: u64 = sub.len
+        let p2_cost: u64 = std.u64.MAX
+        for pos in 0..(sub.len - 2) {
+            if pos == p1 { continue }
+            let d: u32 = trigram_desc(sub[pos], sub[pos + 1], fold)
+            if d == r1.desc { continue }
+            let overlap_pen: u64 = if (pos > p1 && pos - p1 < 2) || (p1 > pos && p1 - pos < 2) { 500 } else { 0 }
+            let cost: u64 = trigram_cost(sub, pos, fold) + overlap_pen
+            if cost < p2_cost {
+                p2 = pos
+                p2_cost = cost
+            }
+        }
+        if p2 < sub.len {
+            reqs[1] = make_trigram_req(sub, p2, fold)
+            count = 2u8
+        }
+    }
+    .Some(FragmentPlan { is_and: true, count, reqs })
+}
+
+priv fn plan_choices(arms: Vec<Vec<u8>>, mode: FragFold) -> Option<FragmentPlan> {
+    let fold: bool = !(mode is .Exact)
+    let n: u64 = arms.len()
+    if n == 0 || n > FRAG_MAX_SLOTS { return .None }
+    if n == 1 { return plan_single_literal(arms[0].view_of(), mode) }
+    let reqs: [TrigramReq; 8] = [empty_req(); 8]
+    let count: u64 = 0
+    for i in 0..n {
+        let arm: [u8] = arms[i].view_of()
+        let (s, e) = safe_lit_span(arm, mode)
+        if e - s < 3 { return .None }
+        let sub: [u8] = arm[s..e]
+        let pos: u64 = best_trigram_pos(sub, fold)
+        let r: TrigramReq = make_trigram_req(sub, pos, fold)
+        let merged: bool = for j in 0..count {
+            if reqs[j].desc == r.desc {
+                reqs[j].bit = reqs[j].bit | r.bit
+                break true
+            }
+        } else { false }
+        if !merged {
+            reqs[count] = r
+            count += 1
+        }
+    }
+    if count == 0 { return .None }
+    .Some(FragmentPlan { is_and: count == 1, count: count.to_u8(), reqs })
+}
+
+pub fn fragment_plan_opts(e: Engine, no_unicode: bool) -> Option<FragmentPlan> {
+    match e {
+        .Literal { needle, fold, .. } => {
+            let mode: FragFold = if !fold { .Exact } else if no_unicode { .AsciiFold } else { .UniFold }
+            plan_single_literal(needle.view_of(), mode)
+        },
+        .Literals { plan, has_empty, .. } => if has_empty { .None } else {
+            let mode: FragFold = if !plan.fold { .Exact } else if no_unicode { .AsciiFold } else { .UniFold }
+            plan_choices(plan.needles, mode)
+        },
+        .Regex { req_lits, req_fold, .. } => plan_choices(req_lits, if req_fold { .AsciiFold } else { .Exact }),
+        .Pcre { .. } => .None,
+    }
+}
+
+pub fn partition_bits32(data: [u8], desc: u32) -> u32 {
+    if data.len < 3 { return 0u32 }
+    let fold: bool = (desc & FRAG_DESC_FOLD) != 0u32
+    let a: u8 = (desc & 255u32).to_u8()
+    let b: u8 = ((desc >> 8) & 255u32).to_u8()
+    let bits: u32 = 0u32
+    let i: u64 = 0
+    if !fold {
+        while i + 66 <= data.len {
+            let starts: u64 = std.bytes.mask64(data, i, a) & std.bytes.mask64(data, i + 1, b)
+            while starts != 0 {
+                bits |= follower_bit32(data[i + 2 + starts.trailing_zeros()])
+                starts &= starts - 1
+            }
+            i += 64
+        }
+        while i + 2 < data.len {
+            let at: u64 = std.bytes.find_byte(data, i, data.len - 2, a)
+            if at + 2 >= data.len { break }
+            if data[at + 1] == b { bits |= follower_bit32(data[at + 2]) }
+            i = at + 1
+        }
+    } else {
+        let ma: u8 = if a >= 97u8 && a <= 122u8 { 32u8 } else { 0u8 }
+        let mb: u8 = if b >= 'a' && b <= 'z' { 32u8 } else { 0u8 }
+        while i + 66 <= data.len {
+            let starts: u64 = mask64_fold(data, i, a, ma) & mask64_fold(data, i + 1, b, mb)
+            while starts != 0 {
+                bits |= follower_bit32(lower_ascii_u8(data[i + 2 + starts.trailing_zeros()]))
+                starts &= starts - 1
+            }
+            i += 64
+        }
+        while i + 2 < data.len {
+            if (data[i] | ma) == a && (data[i + 1] | mb) == b {
+                bits |= follower_bit32(lower_ascii_u8(data[i + 2]))
+            }
+            i += 1
+        }
+    }
+    bits
+}
+
+
+
+// ============================================================================
+// TFRGBGC2 + DSN3 binary format, zero-copy mmap load & DirSnap
+// ============================================================================
+
+priv const HEADER_V2: u64 = 96
+priv const ROW_V2: u64 = 64
+priv const FOOTER_V2: u64 = 8
+priv const MAX_ROWS_V2: u64 = 1_000_000
+priv const BINARY_ROW: u32 = 0x8000_0000u32
+priv const MAGIC_V2: u64 = 0x3243474247524654u64
+priv const FIB_HASH: u64 = 0x9e3779b97f4a7c15u64
+
+priv const DIR_MAGIC: u32 = 0x334E5344u32
+priv const DIR_HEADER: u64 = 32
+priv const DIR_REC_HDR: u64 = 48
+priv const MAX_DIRS_V2: u64 = 250_000
+priv const MAX_DIR_BLOB_V2: u64 = 32_000_000
+
+@derive(Copy)
+pub struct FragmentKey { ino: u64, modified: u64, changed: u64, size: u32 }
+
+pub struct FragmentCache {
+    path: str,
+    root: DevIno,
+    plan: FragmentPlan,
+    before: u64,
+    written: u64,
+    header_before: u64,
+    row_count: u64,
+    table_len: u64,
+    table_mask: u64,
+    rows_off: u64,
+    dir_section_off: u64,
+    dir_snap_ok: bool,
+    dir_filter_sig: u64,
+    dir_has_loaded: bool,
+    dir_count: u64,
+    dir_table_len: u64,
+    dir_table_mask: u64,
+    dir_blob_off: u64,
+    dir_blob_end: u64,
+    active_slot_count: u32,
+    active_descs: [u32; 8],
+    evicted_mask: u16,
+    has_loaded: bool,
+}
+
+pub struct FragmentLog {
+    /// Only newly learned or updated 64-byte file rows (empty on clean cache hits).
+    rows: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Only newly learned or updated DirSnap records (empty on clean DirSnap hits).
+    dir_rows: std.bytes.Bytes = std.bytes.Bytes.new(),
+    dirty: bool = false,
+}
+
+priv fn stamp(ts: std.os.Timespec) -> Option<u64> {
+    if ts.sec < 0 || ts.sec > 18_446_744_072 || ts.nsec < 0 || ts.nsec >= 1_000_000_000 { return .None }
+    .Some(ts.sec.to_u64() * 1_000_000_000 + ts.nsec.to_u64())
+}
+
+pub fn fragment_key(c: FragmentCache, st: std.sys.CStat) -> Option<FragmentKey> {
+    let size = std.sys.stat_size(st)
+    let ino = std.sys.stat_ino(st)
+    if size <= 0 || size >= BINARY_ROW.to_i64() || ino == 0 || std.sys.stat_dev(st) != c.root.dev
+        || (std.sys.stat_mode(st) & 0xf000u16) != 0x8000u16 { return .None }
+    let modified = stamp(std.sys.stat_mtime(st))?
+    let changed = stamp(std.sys.stat_ctime(st))?
+    if modified >= c.before || changed >= c.before { return .None }
+    .Some(FragmentKey { ino, modified, changed, size: size.to_u32() })
+}
+
+priv fn cache_dir() -> Option<str> needs { std.sys.Env } {
+    let flavor = std.path.host_flavor()
+    let custom = std.sys.Env.var("BGREP_CACHE_DIR") ?? ""
+    if std.path.is_abs_in(flavor, custom) { return .Some(custom) }
+    let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if std.path.is_abs_in(flavor, xdg) { return .Some("$xdg/bgrep") }
+    let home = std.sys.Env.var("HOME")?
+    if !std.path.is_abs_in(flavor, home) { return .None }
+    .Some("$home/.cache/bgrep")
+}
+
+@inline
+priv fn slot_idx(ino: u64, mask: u64) -> u64 {
+    (ino.wrapping_mul(FIB_HASH) >> 16) & mask
+}
+
+@inline
+priv fn compute_row_tag(
+    ino: u64, modified: u64, changed: u64, size_flags: u32, valid_slots: u16,
+    b0: u32, b1: u32, b2: u32, b3: u32, b4: u32, b5: u32, b6: u32, b7: u32,
+) -> u16 {
+    let h: u64 = MAGIC_V2 ^ ino
+    h = (h ^ modified).wrapping_mul(FIB_HASH)
+    h = (h ^ changed).wrapping_mul(FIB_HASH)
+    let f1: u64 = size_flags.to_u64() | (valid_slots.to_u64() << 32)
+    h = (h ^ f1).wrapping_mul(FIB_HASH)
+    let w0: u64 = b0.to_u64() | (b1.to_u64() << 32)
+    let w1: u64 = b2.to_u64() | (b3.to_u64() << 32)
+    let w2: u64 = b4.to_u64() | (b5.to_u64() << 32)
+    let w3: u64 = b6.to_u64() | (b7.to_u64() << 32)
+    h = (h ^ w0).wrapping_mul(FIB_HASH)
+    h = (h ^ w1).wrapping_mul(FIB_HASH)
+    h = (h ^ w2).wrapping_mul(FIB_HASH)
+    h = (h ^ w3).wrapping_mul(FIB_HASH)
+    ((h >> 48) ^ (h >> 32)).to_u16()
+}
+
+@inline
+priv fn row_tag_ok(bytes: [u8], p: u64) -> bool {
+    let ino: u64 = std.bytes.load_u64_le(bytes, p)
+    let m: u64 = std.bytes.load_u64_le(bytes, p + 8)
+    let c: u64 = std.bytes.load_u64_le(bytes, p + 16)
+    let sf: u32 = std.bytes.load_u32_le(bytes, p + 24)
+    let vt: u32 = std.bytes.load_u32_le(bytes, p + 28)
+    let vs: u16 = (vt & 0xFFFFu32).to_u16()
+    let tag: u16 = (vt >> 16u32).to_u16()
+    let expected: u16 = compute_row_tag(
+        ino, m, c, sf, vs,
+        std.bytes.load_u32_le(bytes, p + 32), std.bytes.load_u32_le(bytes, p + 36),
+        std.bytes.load_u32_le(bytes, p + 40), std.bytes.load_u32_le(bytes, p + 44),
+        std.bytes.load_u32_le(bytes, p + 48), std.bytes.load_u32_le(bytes, p + 52),
+        std.bytes.load_u32_le(bytes, p + 56), std.bytes.load_u32_le(bytes, p + 60),
+    )
+    tag == expected
+}
+
+@inline
+priv fn compute_dir_tag(ino: u64, mtime: u64, ctime: u64, dig_sig: u64, n_subs: u32, n_files: u32, names_len: u32, payload: [u8]) -> u32 {
+    let h: u64 = (MAGIC_V2 ^ ino).wrapping_mul(FIB_HASH)
+    h = (h ^ mtime).wrapping_mul(FIB_HASH)
+    h = (h ^ ctime).wrapping_mul(FIB_HASH)
+    h = (h ^ dig_sig).wrapping_mul(FIB_HASH)
+    let meta: u64 = n_subs.to_u64() | (n_files.to_u64() << 24) | (names_len.to_u64() << 48)
+    h = (h ^ meta).wrapping_mul(FIB_HASH)
+    let ph: u64 = std.hash.xxh64(payload, h)
+    ((ph >> 32) ^ ph).to_u32()
+}
+
+/// Mixes a subdirectory's local ignore files (`.gitignore`, `.ignore`, `.rgignore`) into
+/// `parent_sig` (returning `(false, 0)` when `dots.local_git` is set, since nested `.git`
+/// boundaries stay live; root/ancestor `.git` exclude files are stamped separately via
+/// `mix_dir_ignore_files`) so clean descendants under a subdirectory that has its own `.gitignore`
+/// can still use DirSnap soundly — any edit to that `.gitignore` changes `child_sig` and invalidates
+/// every descendant snapshot automatically.
+pub fn mix_dir_local_ignores_sig(
+    c: FragmentCache, parent_sig: u64, dir_path: [u8], dots: walk.DirMeta,
+) -> (bool, u64) needs { std.os.Libc } {
+    if !c.dir_snap_ok { return (false, 0u64) }
+    // A nested `.git` repository boundary changes ignore repo scoping; stay live below it.
+    if dots.local_git is .Some { return (false, 0u64) }
+    let sig: u64 = (parent_sig ^ 0x9e3779b97f4a7c15u64).wrapping_mul(FIB_HASH)
+    if dots.has_gitignore {
+        if !mix_ignore_in_dir(mut sig, dir_path, b".gitignore", c.before) { return (false, 0u64) }
+    }
+    if dots.has_ignore {
+        if !mix_ignore_in_dir(mut sig, dir_path, b".ignore", c.before) { return (false, 0u64) }
+    }
+    if dots.has_rgignore {
+        if !mix_ignore_in_dir(mut sig, dir_path, b".rgignore", c.before) { return (false, 0u64) }
+    }
+    (true, sig)
+}
+
+/// Mixes a path's live `(dev, ino, mtime_ns, ctime_ns, size)` into `sig`. Returns `false` if the
+/// file exists and was modified/changed within the racy current-second window (`>= before`).
+priv fn mix_ignore_file_stat(mut sig: u64, path: [u8], before: u64) -> bool needs { std.os.Libc } {
+    sig = (sig ^ 0x517cc1b727220a95u64).wrapping_mul(FIB_HASH)
+    match (try stat_at_bytes(path, 0)) {
+        .Err(err) => err.code == std.os.ENOENT || err.code == std.os.ENOTDIR,
+        .Ok(st) => {
+            let .Some(m) = stamp(std.sys.stat_mtime(st)) else { return false }
+            let .Some(ch) = stamp(std.sys.stat_ctime(st)) else { return false }
+            if m >= before || ch >= before { return false }
+            sig = (sig ^ std.sys.stat_dev(st)).wrapping_mul(FIB_HASH)
+            sig = (sig ^ std.sys.stat_ino(st)).wrapping_mul(FIB_HASH)
+            sig = (sig ^ m).wrapping_mul(FIB_HASH)
+            sig = (sig ^ ch).wrapping_mul(FIB_HASH)
+            sig = (sig ^ std.sys.stat_size(st).to_u64()).wrapping_mul(FIB_HASH)
+            true
+        },
+    }
+}
+
+priv fn mix_ignore_in_dir(mut sig: u64, dir_path: [u8], name: [u8], before: u64) -> bool needs { std.os.Libc } {
+    let p = std.bytes.Bytes.with_capacity(dir_path.len + 1 + name.len)
+    p.push_bytes(dir_path)
+    if dir_path.len > 0 && dir_path[dir_path.len - 1] != '/' { p.push_byte('/') }
+    p.push_bytes(name)
+    mix_ignore_file_stat(mut sig, p.view_of(), before)
+}
+
+/// Stamps what the walker reads for `<dir>/.git`: its kind (absent, directory, pointer file), so a
+/// new or removed repository boundary invalidates, and through [[walk.git_exclude_path]] the exact
+/// exclude file it loads; a linked worktree's pointer file leads to the shared `commondir` exclude,
+/// and the pointer itself is stamped so a retargeted worktree invalidates too.
+priv fn mix_git_dir(mut sig: u64, dir: [u8], before: u64) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let git: std.bytes.Bytes = walk.join_path_bytes(dir, b".git")
+    let kind: std.sys.FileKind = match (try stat_at_bytes(git.view_of(), 0)) {
+        .Err(err) => {
+            if err.code != std.os.ENOENT && err.code != std.os.ENOTDIR { return false }
+            sig = (sig ^ 0x6a09e667f3bcc908u64).wrapping_mul(FIB_HASH)
+            return true
+        },
+        .Ok(st) => {
+            let fmt: u16 = std.sys.stat_mode(st) & 0xf000u16
+            if fmt == 0x4000u16 { std.sys.FileKind.Dir } else if fmt == 0x8000u16 { std.sys.FileKind.File } else { std.sys.FileKind.Other }
+        },
+    }
+    let tag: u64 = if kind is std.sys.FileKind.Dir { 1u64 } else if kind is std.sys.FileKind.File { 2u64 } else { 3u64 }
+    sig = (sig ^ 0xbb67ae8584caa73bu64 ^ tag).wrapping_mul(FIB_HASH)
+    if kind is std.sys.FileKind.File {
+        if !mix_ignore_file_stat(mut sig, git.view_of(), before) { return false }
+    }
+    match walk.git_exclude_path(dir, kind) {
+        .Some(excl) => {
+            sig = std.hash.xxh64(excl.view_of(), sig)
+            mix_ignore_file_stat(mut sig, excl.view_of(), before)
+        },
+        .None => true,
+    }
+}
+
+/// Stamps one directory's ignore files: `.gitignore`, `.ignore`, `.rgignore`, and its `.git`.
+priv fn mix_dir_ignore_files(mut sig: u64, dir: [u8], before: u64) -> bool needs { std.sys.Fs, std.os.Libc } {
+    mix_ignore_in_dir(mut sig, dir, b".gitignore", before)
+        && mix_ignore_in_dir(mut sig, dir, b".ignore", before)
+        && mix_ignore_in_dir(mut sig, dir, b".rgignore", before)
+        && mix_git_dir(mut sig, dir, before)
+}
+
+/// The absolute, canonical directory the DirSnap ancestor walk starts from, matching the walker's
+/// own root canonicalization: a relative root (`.` for `bgrep foo`, or `sub`) is joined to `cwd`
+/// first, because a lexical parent walk of a relative path stops at its first component and would
+/// never stamp the parent `.gitignore` / `.git/info/exclude` the walker does load. `None` (no
+/// DirSnap) when no absolute anchor can be established.
+priv fn dir_sig_anchor(root_path: [u8], cwd: [u8]) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let joined: std.bytes.Bytes = if path_is_abs_bytes(root_path) {
+        path_bytes(root_path)
+    } else {
+        if !path_is_abs_bytes(cwd) { return .None }
+        let j: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cwd.len + 1 + root_path.len)
+        j.push_bytes(cwd)
+        if cwd[cwd.len - 1] != '/' { j.push_byte('/') }
+        j.push_bytes(root_path)
+        j
+    }
+    // A non-UTF-8 path cannot be canonicalized like the walker's own root (a symlinked UTF-8
+    // prefix would stamp the wrong ancestors), so only DirSnap stays off; file fragments still work.
+    if !joined.view_of().is_valid_utf8() { return .None }
+    try {
+        .Some(path_bytes(std.sys.Fs.resolve(path_lossy(joined.view_of()))?))
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Computes a soundness signature covering all walk/ignore options and the live stat of every root,
+/// ancestor, and global ignore file. Any change to flags or ignore files invalidates DirSnap.
+priv fn compute_dir_filter_sig(opts: Options, root_path: [u8], before: u64) -> (bool, u64) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let cwd: std.bytes.Bytes = if path_is_abs_bytes(root_path) { std.bytes.Bytes.new() } else {
+        match cwd_path_bytes() {
+            .Some(c) => c,
+            .None => return (false, 0u64),
+        }
+    }
+    compute_dir_filter_sig_at(opts, root_path, cwd.view_of(), before)
+}
+
+/// [[compute_dir_filter_sig]] with the working directory a relative `root_path` resolves against.
+priv fn compute_dir_filter_sig_at(opts: Options, root_path: [u8], cwd: [u8], before: u64) -> (bool, u64) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if opts.follow || opts.one_file_system || opts.ignore_files.len() > 0 || opts.raw_ignore_files.len() > 0 || opts.globs.len() > 0
+        || opts.types.has_inc || opts.types.has_exc || (opts.max_depth is .Some)
+        || (opts.max_filesize is .Some)
+    {
+        return (false, 0u64)
+    }
+    let flags: u64 = (if opts.hidden { 1u64 } else { 0u64 })
+        | (if opts.no_ignore { 2u64 } else { 0u64 })
+        | (if opts.no_ignore_vcs { 4u64 } else { 0u64 })
+        | (if opts.no_ignore_dot { 8u64 } else { 0u64 })
+        | (if opts.no_ignore_global { 16u64 } else { 0u64 })
+        | (if opts.no_ignore_exclude { 32u64 } else { 0u64 })
+        | (if opts.no_ignore_files { 64u64 } else { 0u64 })
+        | (if opts.no_ignore_parent { 128u64 } else { 0u64 })
+        | (if opts.no_require_git { 256u64 } else { 0u64 })
+        | (if opts.ignore_file_case_insensitive { 512u64 } else { 0u64 })
+    let sig: u64 = (MAGIC_V2 ^ flags).wrapping_mul(FIB_HASH)
+    if opts.no_ignore { return (true, sig) }
+    let .Some(anchor) = dir_sig_anchor(root_path, cwd) else { return (false, 0u64) }
+    if !mix_dir_ignore_files(mut sig, anchor.view_of(), before) { return (false, 0u64) }
+    // Every ancestor up to `/`. Under `--no-ignore-parent` their rules are not read, but an
+    // ancestor `.git` still decides whether the root is inside a repository, so its kind stays in.
+    let cur: std.bytes.Bytes = move anchor
+    for _step in 0..256 {
+        match parent_path_bytes(cur.view_of()) {
+            .None => break,
+            .Some(p) => {
+                if p.len() == 0 || std.bytes.eq(p.view_of(), cur.view_of()) { break }
+                cur = move p
+                let ok: bool = if opts.no_ignore_parent {
+                    mix_git_dir(mut sig, cur.view_of(), before)
+                } else {
+                    mix_dir_ignore_files(mut sig, cur.view_of(), before)
+                }
+                if !ok { return (false, 0u64) }
+            },
+        }
+    }
+    // The global gitignore the walker loads (`core.excludesFile` first, see
+    // [[walk.resolve_global_ignore_env]]), keyed by path so a config edit that retargets it also
+    // invalidates, plus `~/.gitconfig` itself.
+    if !opts.no_ignore_global {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.len > 0 {
+            if !mix_ignore_in_dir(mut sig, home, b".gitconfig", before) { return (false, 0u64) }
+        }
+        if walk.resolve_global_ignore_env() is .Some(g) {
+            sig = std.hash.xxh64(g, sig)
+            if !mix_ignore_file_stat(mut sig, g, before) { return (false, 0u64) }
+        }
+    }
+    (true, sig)
+}
+
+priv fn resolve_plan_slots(mut c: FragmentCache) {
+    let n: u64 = c.plan.count.to_u64()
+    let pinned_mask: u16 = 0u16
+    for i in 0..n {
+        let d: u32 = c.plan.reqs[i].desc
+        let found: u8 = 255u8
+        for s in 0..c.active_slot_count.to_u64() {
+            if c.active_descs[s] == d {
+                found = s.to_u8()
+                pinned_mask |= (1u16 << s.to_u16())
+                break
+            }
+        }
+        c.plan.reqs[i].slot = found
+    }
+    let next_victim: u64 = 0
+    for i in 0..n {
+        if c.plan.reqs[i].slot != 255u8 { continue }
+        let d: u32 = c.plan.reqs[i].desc
+        let dup: u8 = 255u8
+        for s in 0..c.active_slot_count.to_u64() {
+            if c.active_descs[s] == d { dup = s.to_u8(); break }
+        }
+        if dup != 255u8 {
+            c.plan.reqs[i].slot = dup
+            continue
+        }
+        if c.active_slot_count < FRAG_MAX_SLOTS.to_u32() {
+            let s: u64 = c.active_slot_count.to_u64()
+            c.active_descs[s] = d
+            c.active_slot_count += 1u32
+            pinned_mask |= (1u16 << s.to_u16())
+            c.plan.reqs[i].slot = s.to_u8()
+        } else {
+            while next_victim < FRAG_MAX_SLOTS && (pinned_mask & (1u16 << next_victim.to_u16())) != 0u16 {
+                next_victim += 1
+            }
+            let s: u64 = if next_victim < FRAG_MAX_SLOTS { next_victim } else { 0 }
+            c.active_descs[s] = d
+            c.evicted_mask |= (1u16 << s.to_u16())
+            pinned_mask |= (1u16 << s.to_u16())
+            c.plan.reqs[i].slot = s.to_u8()
+            next_victim = s + 1
+        }
+    }
+}
+
+/// Zero-copy maps the cache generation read-only via `std.os.mmap_ro_fd` and validates its header,
+/// bounds, footer, and optional DirSnap header in O(1) time.
+priv fn load_generation_mmap(mut c: FragmentCache) -> std.ReadMap needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(c.path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)?
+    defer std.os.close_quiet(move fd)
+    let st = fd.fstat()?
+    let len = std.sys.stat_size(st)
+    let max_len: i64 = (HEADER_V2 + MAX_ROWS_V2 * 8 + MAX_ROWS_V2 * ROW_V2 + MAX_DIR_BLOB_V2 + MAX_DIRS_V2 * 8 + FOOTER_V2).to_i64()
+    if (std.sys.stat_mode(st) & 0xf000u16) != 0x8000u16 || len < (HEADER_V2 + FOOTER_V2).to_i64() || len > max_len {
+        return std.ReadMap.empty()
+    }
+    let n: u64 = len.to_u64()
+    let map: std.ReadMap = std.os.mmap_ro_fd(fd.borrow(), n)?
+    let ok: bool = false
+    {
+        let bytes: [u8] = std.ReadMap.view_of(map)
+        if bytes.len == n
+            && std.bytes.load_u64_le(bytes, 0) == MAGIC_V2
+            && std.bytes.load_u64_le(bytes, 8) == c.root.dev
+            && std.bytes.load_u64_le(bytes, 16) == c.root.ino
+            && std.bytes.load_u64_le(bytes, 88) == std.hash.xxh64(bytes[0..88], MAGIC_V2)
+        {
+            let header_before: u64 = std.bytes.load_u64_le(bytes, 24)
+            let row_count: u64 = std.bytes.load_u32_le(bytes, 32).to_u64()
+            let table_len: u64 = std.bytes.load_u32_le(bytes, 36).to_u64()
+            let slot_count: u32 = std.bytes.load_u32_le(bytes, 40)
+            let dir_off: u64 = std.bytes.load_u64_le(bytes, 80)
+            let rows_off: u64 = HEADER_V2 + table_len * 4
+            let rows_end: u64 = rows_off + row_count * ROW_V2
+            if row_count <= MAX_ROWS_V2 && slot_count <= FRAG_MAX_SLOTS.to_u32()
+                && table_len > 0 && (table_len & (table_len - 1)) == 0
+                && rows_end <= n - FOOTER_V2 && dir_off >= rows_end && dir_off <= n - FOOTER_V2
+                && std.bytes.load_u64_le(bytes, n - FOOTER_V2) == (MAGIC_V2 ^ row_count ^ dir_off)
+            {
+                if stamp(std.sys.stat_mtime(st)) is .Some(written) {
+                    c.written = written
+                    c.header_before = header_before
+                    c.row_count = row_count
+                    c.table_len = table_len
+                    c.table_mask = table_len - 1
+                    c.rows_off = rows_off
+                    c.dir_section_off = dir_off
+                    c.active_slot_count = slot_count
+                    for s in 0..slot_count.to_u64() {
+                        c.active_descs[s] = std.bytes.load_u32_le(bytes, 48 + s * 4)
+                    }
+                    c.has_loaded = true
+                    ok = true
+                    // Validate optional DirSnap section if present and filter signature matches.
+                    let dir_avail: u64 = (n - FOOTER_V2) - dir_off
+                    if c.dir_snap_ok && dir_avail >= DIR_HEADER {
+                        if std.bytes.load_u32_le(bytes, dir_off) == DIR_MAGIC
+                            && std.bytes.load_u64_le(bytes, dir_off + 16) == c.dir_filter_sig
+                            && std.bytes.load_u64_le(bytes, dir_off + 24) == std.hash.xxh64(bytes[dir_off..dir_off + 24], MAGIC_V2)
+                        {
+                            let dc: u64 = std.bytes.load_u32_le(bytes, dir_off + 4).to_u64()
+                            let dtl: u64 = std.bytes.load_u32_le(bytes, dir_off + 8).to_u64()
+                            let dblob: u64 = dir_off + DIR_HEADER + dtl * 4
+                            if dc <= MAX_DIRS_V2 && dtl > 0 && (dtl & (dtl - 1)) == 0 && dblob <= n - FOOTER_V2 {
+                                c.dir_count = dc
+                                c.dir_table_len = dtl
+                                c.dir_table_mask = dtl - 1
+                                c.dir_blob_off = dblob
+                                c.dir_blob_end = n - FOOTER_V2
+                                c.dir_has_loaded = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !ok {
+        let _closed: bool = try { std.ReadMap.close(move map)?; true } catch { std.os.Errno { .. } => false }
+        return std.ReadMap.empty()
+    }
+    map
+}
+
+pub fn open_fragments(opts: Options, e: Engine) -> (Option<FragmentCache>, std.ReadMap) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    if std.sys.Env.var("BGREP_NO_CACHE") == .Some("1") { return (.None, std.ReadMap.empty()) }
+    // Opt-in, as the README promises: `--cache` or `BGREP_CACHE=1`; the default does no cache I/O.
+    let enabled: bool = opts.cache ?? (std.sys.Env.var("BGREP_CACHE") == .Some("1"))
+    if !enabled
+        || std.os.target_os() >= 2 || opts.roots.len() != 1 || opts.search_zip || opts.text || opts.binary
+        || opts.invert || opts.passthru || opts.include_zero || opts.null_data || opts.multiline || opts.json
+        || opts.stats || opts.crlf || opts.is_sorted() || !(opts.encoding is .Auto) || opts.follow
+        || (opts.mode is .Files) || (opts.mode is .FilesWithoutMatch) || is_early_stream(opts, file_shape(opts))
+    {
+        return (.None, std.ReadMap.empty())
+    }
+    let .Some(plan) = fragment_plan_opts(e, query_no_unicode(opts)) else { return (.None, std.ReadMap.empty()) }
+    let .Some(dir) = cache_dir() else { return (.None, std.ReadMap.empty()) }
+    let root_path: [u8] = opts.roots[0].view_of()
+    let .Some(st) = (try stat_at_bytes(root_path, 0)).ok() else { return (.None, std.ReadMap.empty()) }
+    if (std.sys.stat_mode(st) & 0xf000u16) != 0x4000u16 { return (.None, std.ReadMap.empty()) }
+    let root = DevIno { dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st) }
+    let path = "$dir/fragments-${root.dev}-${root.ino}.v2.bin"
+    let now = std.time.wall_ns()
+    if now <= 0 { return (.None, std.ReadMap.empty()) }
+    let before = now.to_u64() / 1_000_000_000 * 1_000_000_000
+    let (dir_snap_ok, dir_filter_sig) = compute_dir_filter_sig(opts, root_path, before)
+    let cache = FragmentCache {
+        path, root, plan, before, written: 0, header_before: 0,
+        row_count: 0, table_len: 0, table_mask: 0, rows_off: 0, dir_section_off: 0,
+        dir_snap_ok, dir_filter_sig, dir_has_loaded: false,
+        dir_count: 0, dir_table_len: 0, dir_table_mask: 0, dir_blob_off: 0, dir_blob_end: 0,
+        active_slot_count: 0u32, active_descs: [0u32; 8], evicted_mask: 0u16, has_loaded: false,
+    }
+    let map: std.ReadMap = try { load_generation_mmap(mut cache)? } catch { std.os.Errno { .. } => std.ReadMap.empty() }
+    // A root with no usable generation is about to get a new file: bound the directory first.
+    if !cache.has_loaded { prune_cache_dir(dir, cache.path) }
+    resolve_plan_slots(mut cache)
+    (.Some(move cache), move map)
+}

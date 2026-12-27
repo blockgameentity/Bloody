@@ -1,0 +1,1218 @@
+namespace bjq;
+
+/// A query that is nothing but field steps, `.a.b.c`: the shape a raw byte scanner can answer
+/// without building a value tree.
+priv struct FastPath {
+    keys: Vec<str>,
+}
+
+/// The field chain `root` names, or `None` when the query does anything else. An optional step
+/// is left to the general evaluator, which knows exactly which errors `?` swallows.
+priv fn fast_path_of(ast: Ast, root: NodeId) -> Option<FastPath> {
+    let chain: Vec<NodeId> = Vec.new()
+    let cur: NodeId = root
+    loop {
+        match ast.nodes[cur.raw] {
+            Node.Pipe { left, right } => {
+                chain.push(right)
+                cur = left
+            },
+            Node.Field { .. } => {
+                chain.push(cur)
+                break
+            },
+            Node.Identity => break,
+            _ => return .None,
+        }
+    }
+    if chain.len() == 0u64 { return .None }
+    let keys: Vec<str> = Vec.new()
+    let i: u64 = chain.len()
+    while i > 0u64 {
+        i = i - 1u64
+        match ast.nodes[chain[i].raw] {
+            Node.Field { name, optional } => {
+                if optional { return .None }
+                keys.push(name.clone())
+            },
+            _ => return .None,
+        }
+    }
+    Option.Some { value: FastPath { keys } }
+}
+
+/// How emitted values are formatted: JSON quotes with newline, raw strings with newline (`-r`),
+/// or raw strings without a trailing newline (`-j`). Prevents the invalid join-without-raw pair.
+@derive(Copy)
+priv enum EmitStyle { Json, Raw, Join }
+
+/// Captured raw byte span inside the current input buffer for one referenced path slot.
+@derive(Copy)
+priv struct Span { start: u64, end: u64 }
+
+priv const MAX_FAST_SLOTS: u64 = 64;
+
+/// Only intern_path allocates slots. Each one has a bit in the walk's presence and plain masks.
+@derive(Copy, Eq)
+pub struct SlotId { priv raw: u8 }
+
+@inline
+pub fn SlotId.index(slot: SlotId) -> u64 { slot.raw.to_u64() }
+
+@inline
+pub fn SlotId.bit(slot: SlotId) -> u64 { 1u64 << slot.index() }
+
+/// At most MAX_FAST_SLOTS paths of MAX_FAST_DEPTH steps share the root.
+@derive(Copy, Eq)
+pub struct TrieId { priv raw: u16 }
+
+pub const TRIE_ROOT: TrieId = TrieId { raw: 0 }
+
+@derive(Copy)
+pub struct PredId { priv raw: u64 }
+
+/// Pure-scalar metadata for one key edge (no `str` inside, so hot trie lookup never copies a
+/// string header). Keys of length 1..=8 pack little-endian into `key_u64` for a 1-instruction eq.
+@derive(Copy)
+priv struct EdgeMeta {
+    key_len: u64,
+    key_u64: u64,
+    slot: Option<SlotId>,
+    child: Option<TrieId>,
+    /// Bitmask of all descendant slots under `child`, cleared in one instruction on duplicate keys
+    /// or `null` intermediates so last-key-wins stays exact for nested paths.
+    sub_mask: u64,
+}
+
+/// One object level in the compiled path trie: edges `lo..hi` plus length and first-byte bitmasks
+/// for two-instruction rejection of unreferenced keys.
+@derive(Copy)
+priv struct TrieNode {
+    lo: u64,
+    hi: u64,
+    len_mask: u64,
+    first_mask: u64,
+    has_long: bool,
+}
+
+@derive(Copy)
+priv enum CmpOp { Eq, Ne, Lt, Le, Gt, Ge }
+
+priv struct NumLit {
+    text: str,
+    fval: f64,
+    is_int: bool,
+    has_i64: bool,
+    exact_f64: bool,
+    ival: i64,
+    digit_count: u64,
+}
+
+priv enum Lit {
+    Null,
+    Bool { value: bool },
+    Num { value: NumLit },
+    Str { value: str },
+}
+
+priv enum PredNode {
+    Cmp { slot: SlotId, op: CmpOp, rhs: Lit },
+    Truthy { slot: SlotId },
+    Not { inner: PredId },
+    And { left: PredId, right: PredId },
+    Or { left: PredId, right: PredId },
+}
+
+priv enum AltTail {
+    Slot(SlotId),
+    Const { raw: str },
+}
+
+@derive(Copy)
+priv enum AltMode { Value, TypeName }
+
+priv enum FieldSrc {
+    Slot { idx: SlotId },
+    Const { raw: str },
+    RootLen,
+    Arith { spec: ArithSpec },
+    Cmp { slot: SlotId, op: CmpOp, rhs: Lit },
+    Alt { slots: Vec<SlotId>, tail: AltTail, mode: AltMode },
+}
+
+priv struct ProjField {
+    prefix: str,
+    src: FieldSrc,
+}
+
+@derive(Copy)
+priv enum TemplateMode { Interp, Csv, Tsv }
+@derive(Copy) priv enum FieldOp { TypeOf, AsciiDown, AsciiUp, ToJson, Length }
+
+priv struct ArithSpec {
+    slot: SlotId,
+    op: BinOp,
+    rhs: f64,
+    rint: i64,
+    is_int: bool,
+    flipped: bool,
+    null_rhs: str,
+}
+
+priv enum EmitKind {
+    SingleField { slot: SlotId },
+    WholeObject,
+    Construct { fields: Vec<ProjField>, suffix: str, proj_mask: u64 },
+    Template { mode: TemplateMode, fields: Vec<ProjField>, suffix: str, proj_mask: u64 },
+    Pair { op: BinOp, left: SlotId, right: SlotId },
+    FieldOp { slot: SlotId, op: FieldOp },
+    FieldArith { spec: ArithSpec },
+}
+
+/// Whether `skip_val` tracks compact raw cleanliness (for `select(pred)` raw memcpy in `-c`).
+@derive(Copy)
+priv enum CleanTrack { Ignore, DupOnly, Track }
+
+/// Compiled zero-DOM streaming plan covering `.a.b`, `select(pred)`, `{k1, k2: .a.b}`,
+/// `select(pred) | {k1, k2: .a.b}`, and `select(pred) | .a.b`.
+priv struct FastPlan {
+    nodes: Vec<TrieNode>,
+    edge_meta: Vec<EdgeMeta>,
+    edge_keys: Vec<str>,
+    slot_count: u64,
+    preds: Vec<PredNode>,
+    pred_root: Option<PredId>,
+    emit: EmitKind,
+    clean_track: CleanTrack,
+}
+
+/// Outcome of trying `FastPlan` on one JSON object opening at `at` inside `data`.
+@derive(Copy)
+priv enum StepOutcome {
+    Emitted { end: u64, truthy: bool },
+    Skipped { end: u64 },
+    Fallback,
+}
+
+/// The builder keeps each edge together until the final pass groups edges by parent
+/// and splits the cold key strings from the hot metadata.
+priv struct BuildEdge {
+    priv parent: TrieId,
+    priv key: str,
+    priv meta: EdgeMeta,
+}
+
+priv struct PlanBuilder {
+    priv edges: Vec<BuildEdge>,
+    priv node_count: u64,
+    priv slot_count: u64,
+}
+
+priv fn new_builder() -> PlanBuilder {
+    PlanBuilder { edges: [], node_count: 1, slot_count: 0 }
+}
+
+priv fn intern_edge(mut b: PlanBuilder, parent: TrieId, key: str) -> u64 {
+    for i in 0..b.edges.len() {
+        if b.edges[i].parent == parent && b.edges[i].key == key { return i }
+    }
+    let idx = b.edges.len()
+    let meta = EdgeMeta {
+        key_len: key.len(),
+        key_u64: pack_str_u64(key),
+        slot: .None,
+        child: .None,
+        sub_mask: 0,
+    }
+    b.edges.push(BuildEdge { parent, key: key.clone(), meta })
+    idx
+}
+
+priv fn intern_path(mut b: PlanBuilder, keys: Vec<str>) -> Option<SlotId> {
+    if keys.len() == 0 || keys.len() > MAX_FAST_DEPTH { return .None }
+    let trail: Vec<u64> = []
+    let cur = TRIE_ROOT
+    for k in 0..keys.len() - 1 {
+        let ei = intern_edge(mut b, cur, keys[k])
+        trail.push(ei)
+        if b.edges[ei].meta.child is .Some(child) {
+            cur = child
+        } else {
+            cur = TrieId { raw: b.node_count.to_u16() }
+            b.node_count += 1
+            b.edges[ei].meta.child = .Some(cur)
+        }
+    }
+    let last = intern_edge(mut b, cur, keys[keys.len() - 1])
+    if b.edges[last].meta.slot is .Some(existing) { return .Some(existing) }
+    if b.slot_count >= MAX_FAST_SLOTS { return .None }
+    let slot = SlotId { raw: b.slot_count.to_u8() }
+    b.slot_count += 1
+    b.edges[last].meta.slot = .Some(slot)
+    let bit = slot.bit()
+    for ei in trail { b.edges[ei].meta.sub_mask |= bit }
+    .Some(slot)
+}
+
+priv fn pack_str_u64(s: str) -> u64 {
+    if s.len == 0u64 || s.len > 8u64 { return 0u64 }
+    let w: u64 = 0u64
+    for i in 0..s.len {
+        w = w | (s.byte(i).to_u64() << (i << 3u64))
+    }
+    w
+}
+
+priv fn is_exact_clinger_dec(text: str) -> bool {
+    let p: u64 = if text.len > 0u64 && text.byte(0u64) == '-' { 1u64 } else { 0u64 }
+    if p >= text.len { return false }
+    let sig: u64 = 0u64
+    let frac: u64 = 0u64
+    let seen_dot: bool = false
+    while p < text.len {
+        let c: u8 = text.byte(p)
+        if c == '.' {
+            if seen_dot { return false }
+            seen_dot = true
+        } else if is_digit(c) {
+            if sig > 0u64 || c != '0' {
+                sig += 1u64
+                if sig > 15u64 { return false }
+            }
+            if seen_dot {
+                frac += 1u64
+                if frac > 15u64 { return false }
+            }
+        } else {
+            return false
+        }
+        p += 1u64
+    }
+    true
+}
+
+priv fn build_num_lit(raw_text: str) -> Option<NumLit> {
+    if raw_text.len > 0u64 && raw_text.byte(0u64) == '+' {
+        return .None
+    }
+    let text: str = raw_text
+    let fval: f64 = try { std.num.parse_f64(text)? } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let inf: f64 = 1.0 / 0.0
+    if fval != fval || fval == inf || fval == -inf { return .None }
+    if is_plain_int(text) {
+        let canon: str = canonical_int(text).clone()
+        let neg: bool = canon.len > 0u64 && canon.byte(0u64) == '-'
+        let dstart: u64 = if neg { 1u64 } else { 0u64 }
+        let dcount: u64 = canon.len - dstart
+        let exact_f64: bool = dcount <= 15u64
+        if dcount <= 18u64 {
+            let acc: u64 = 0u64
+            for i in dstart..canon.len {
+                acc = acc * 10u64 + (canon.byte(i) - 48u8).to_u64()
+            }
+            let ival: i64 = if neg { 0i64 - acc.to_i64() } else { acc.to_i64() }
+            return Option.Some {
+                value: NumLit { text: canon, fval, is_int: true, has_i64: true, exact_f64, ival, digit_count: dcount },
+            }
+        }
+        return Option.Some {
+            value: NumLit { text: canon, fval, is_int: true, has_i64: false, exact_f64: false, ival: 0i64, digit_count: dcount },
+        }
+    }
+    let exact_f64: bool = is_exact_clinger_dec(text)
+    Option.Some {
+        value: NumLit { text: text.clone(), fval, is_int: false, has_i64: false, exact_f64, ival: 0i64, digit_count: text.len },
+    }
+}
+
+priv fn value_to_lit(v: Value) -> Option<Lit> {
+    match v {
+        Value.Null => Option.Some(Lit.Null),
+        Value.Bool { value } => Option.Some { value: Lit.Bool { value } },
+        Value.Number { value } => match build_num_lit(value.text) {
+            .Some(nl) => Option.Some { value: Lit.Num { value: nl } },
+            .None => Option.None,
+        },
+        Value.Str { value } => Option.Some { value: Lit.Str { value: value.clone() } },
+        _ => Option.None,
+    }
+}
+
+priv fn is_unsigned_short_num(text: str) -> bool {
+    if text.len == 0u64 || text.len > 15u64 || !is_digit(text.byte(0u64)) { return false }
+    for i in 0..text.len {
+        let c: u8 = text.byte(i)
+        if c == 101u8 || c == 69u8 { return false }
+    }
+    true
+}
+
+priv fn lit_of_node(ast: Ast, id: NodeId) -> Option<Lit> {
+    match ast.nodes[id.raw] {
+        Node.Literal { value } => value_to_lit(value),
+        Node.Var { index } => value_to_lit(ast.vars[index].value),
+        Node.Negate { operand } => match ast.nodes[operand.raw] {
+            Node.Literal { value } => match value {
+                Value.Number { value: n } => {
+                    if !is_unsigned_short_num(n.text) { return .None }
+                    let text = if number_text_is_zero(n.text) { n.text.clone() } else { "-".concat(n.text) }
+                    match build_num_lit(text) {
+                        .Some(nl) => Option.Some { value: Lit.Num { value: nl } },
+                        .None => Option.None,
+                    }
+                },
+                _ => Option.None,
+            },
+            _ => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn cmp_op_of(op: BinOp) -> Option<CmpOp> {
+    match op {
+        BinOp.Eq => Option.Some(CmpOp.Eq),
+        BinOp.Ne => Option.Some(CmpOp.Ne),
+        BinOp.Lt => Option.Some(CmpOp.Lt),
+        BinOp.Le => Option.Some(CmpOp.Le),
+        BinOp.Gt => Option.Some(CmpOp.Gt),
+        BinOp.Ge => Option.Some(CmpOp.Ge),
+        _ => Option.None,
+    }
+}
+
+priv fn flip_cmp(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp.Eq => CmpOp.Eq,
+        CmpOp.Ne => CmpOp.Ne,
+        CmpOp.Lt => CmpOp.Gt,
+        CmpOp.Le => CmpOp.Ge,
+        CmpOp.Gt => CmpOp.Lt,
+        CmpOp.Ge => CmpOp.Le,
+    }
+}
+
+priv fn push_pred(mut preds: Vec<PredNode>, move node: PredNode) -> PredId {
+    let id = PredId { raw: preds.len() }
+    preds.push(move node)
+    id
+}
+
+priv fn compile_cmp_parts(
+    ast: Ast,
+    path_node: NodeId,
+    lit_node: NodeId,
+    op: CmpOp,
+    mut b: PlanBuilder,
+) -> Option<(SlotId, CmpOp, Lit)> {
+    let fp = fast_path_of(ast, path_node)?
+    let rhs = lit_of_node(ast, lit_node)?
+    let slot = intern_path(mut b, fp.keys)?
+    .Some((slot, op, rhs))
+}
+
+priv fn compile_cmp_pair(
+    ast: Ast,
+    path_node: NodeId,
+    lit_node: NodeId,
+    op: CmpOp,
+    mut b: PlanBuilder,
+    mut preds: Vec<PredNode>,
+) -> Option<PredId> {
+    let (slot, cop, rhs) = compile_cmp_parts(ast, path_node, lit_node, op, mut b)?
+    .Some(push_pred(mut preds, .Cmp { slot, op: cop, rhs }))
+}
+
+priv const MAX_PRED_DEPTH: u64 = 128;
+
+priv fn compile_pred(ast: Ast, id: NodeId, depth: u64, mut b: PlanBuilder, mut preds: Vec<PredNode>) -> Option<PredId> {
+    if depth >= MAX_PRED_DEPTH { return .None }
+    match ast.nodes[id.raw] {
+        .Binary { op, left, right } => {
+            if op is .And | .Or {
+                let l = compile_pred(ast, left, depth + 1, mut b, mut preds)?
+                let r = compile_pred(ast, right, depth + 1, mut b, mut preds)?
+                let node: PredNode = if op is .And { .And { left: l, right: r } } else { .Or { left: l, right: r } }
+                return .Some(push_pred(mut preds, move node))
+            }
+            let cop = cmp_op_of(op)?
+            match compile_cmp_pair(ast, left, right, cop, mut b, mut preds) {
+                .Some(pred) => .Some(pred),
+                .None => compile_cmp_pair(ast, right, left, flip_cmp(cop), mut b, mut preds),
+            }
+        },
+        .Pipe { .. } | .Field { .. } => {
+            if ast.nodes[id.raw] is .Pipe { left, right } && ast.nodes[right.raw] is .Call { op: .Not, arg: .None } {
+                let inner = compile_pred(ast, left, depth + 1, mut b, mut preds)?
+                return .Some(push_pred(mut preds, .Not(inner)))
+            }
+            let fp = fast_path_of(ast, id)?
+            let slot = intern_path(mut b, fp.keys)?
+            .Some(push_pred(mut preds, .Truthy(slot)))
+        },
+        _ => .None,
+    }
+}
+
+priv fn scalar_const_json(ast: Ast, id: NodeId, fmt: Format) -> Option<str> {
+    let v: Value = match ast.nodes[id.raw] {
+        Node.Literal { value } => value.clone(),
+        Node.Var { index } => ast.vars[index].value.clone(),
+        _ => return .None,
+    }
+    if (v is Value.List) || (v is Value.Object) {
+        return .None
+    }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    render(v, fmt, 1u64, mut tmp)
+    try { Option.Some((tmp).to_str()?) } catch {
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+priv fn const_type_json(ast: Ast, id: NodeId) -> Option<(bool, str)> {
+    match ast.nodes[id.raw] {
+        .Literal { value } => .Some((truthy(value), "\"${type_name(value)}\"")),
+        .Var { index } => {
+            let v = ast.vars[index].value
+            .Some((truthy(v), "\"${type_name(v)}\""))
+        },
+        _ => .None,
+    }
+}
+
+priv fn compile_alt_src(
+    ast: Ast,
+    root: NodeId,
+    mode: AltMode,
+    fmt: Format,
+    mut b: PlanBuilder,
+) -> Option<FieldSrc> {
+    let stack: Vec<NodeId> = [root]
+    let arms: Vec<NodeId> = []
+    while stack.len() > 0 {
+        if arms.len() + stack.len() > MAX_PRED_DEPTH { return .None }
+        let cur = stack.items.pop()
+        if ast.nodes[cur.raw] is .Binary { op: .Alt, left, right } {
+            stack.push(right)
+            stack.push(left)
+        } else {
+            arms.push(cur)
+        }
+    }
+    if arms.len() == 0 { return .None }
+    let slots: Vec<SlotId> = []
+    let last = arms.len() - 1
+    for i in 0..arms.len() {
+        let arm = arms[i]
+        if fast_path_of(ast, arm) is .Some(fp) {
+            let slot = intern_path(mut b, fp.keys)?
+            if i == last { return .Some(.Alt { slots, tail: .Slot(slot), mode }) }
+            slots.push(slot)
+            continue
+        }
+        let (is_true, tjson) = const_type_json(ast, arm)?
+        if i == last || is_true {
+            let raw = match mode {
+                .TypeName => move tjson,
+                .Value => scalar_const_json(ast, arm, fmt)?,
+            }
+            if slots.len() == 0 { return .Some(.Const { raw }) }
+            return .Some(.Alt { slots, tail: .Const { raw }, mode })
+        }
+    }
+    .None
+}
+
+priv fn compile_field_cmp(
+    ast: Ast,
+    path_node: NodeId,
+    lit_node: NodeId,
+    op: CmpOp,
+    mut b: PlanBuilder,
+) -> Option<FieldSrc> {
+    let (slot, cop, rhs) = compile_cmp_parts(ast, path_node, lit_node, op, mut b)?
+    .Some(.Cmp { slot, op: cop, rhs })
+}
+
+priv fn compile_field_src(
+    ast: Ast,
+    vnode: NodeId,
+    fmt: Format,
+    root_len_slot: Option<u64>,
+    mut proj_mask: u64,
+    mut b: PlanBuilder,
+) -> Option<FieldSrc> {
+    if fast_path_of(ast, vnode) is .Some(fp) {
+        let slot = intern_path(mut b, fp.keys)?
+        proj_mask |= slot.bit()
+        return .Some(.Slot(slot))
+    }
+    if root_len_slot is .Some(rslot)
+        && ast.nodes[vnode.raw] is .Pipe { left, right }
+        && is_env_var_at(ast, left, 0, rslot)
+        && is_length_call(ast, right)
+    {
+        return .Some(.RootLen)
+    }
+    match ast.nodes[vnode.raw] {
+        .Binary { op, left, right } => {
+            if op is .Alt { return compile_alt_src(ast, vnode, .Value, fmt, mut b) }
+            if op is .Add | .Sub | .Mul | .Mod {
+                let spec = match compile_arith_spec(ast, left, right, op, false, mut b) {
+                    .Some(s) => s,
+                    .None => compile_arith_spec(ast, right, left, op, true, mut b)?,
+                }
+                return .Some(.Arith { spec })
+            }
+            let cop = cmp_op_of(op)?
+            match compile_field_cmp(ast, left, right, cop, mut b) {
+                .Some(src) => .Some(src),
+                .None => compile_field_cmp(ast, right, left, flip_cmp(cop), mut b),
+            }
+        },
+        .Pipe { left, right } if ast.nodes[right.raw] is .Call { op: .Type, arg: .None } =>
+            compile_alt_src(ast, left, .TypeName, fmt, mut b),
+        _ => .Some(.Const { raw: scalar_const_json(ast, vnode, fmt)? }),
+    }
+}
+
+/// Whether emitting a matched `FastPlan` row can raise a runtime fault even after `walk_trie`
+/// validated every referenced object path. Count-only paths must skip such plans.
+priv fn emit_may_fault(emit: EmitKind) -> bool {
+    match emit {
+        .Pair | .Template | .FieldArith => true,
+        .FieldOp { op: .AsciiDown | .AsciiUp | .Length, .. } => true,
+        .Construct { fields, .. } => {
+            for f in fields {
+                if f.src is .Arith { return true }
+            }
+            false
+        },
+        .SingleField | .WholeObject | .FieldOp => false,
+    }
+}
+
+priv struct RawProj { name: str, src: FieldSrc }
+
+priv fn is_env_var_at(ast: Ast, id: NodeId, levels: u64, slot: u64) -> bool { ast.nodes[id.raw] is Node.EnvVar { levels: l, slot: s } && l == levels && s == slot }
+
+priv fn compile_object_emit(
+    ast: Ast,
+    entries: Vec<Entry>,
+    fmt: Format,
+    style: EmitStyle,
+    root_len_slot: Option<u64>,
+    mut b: PlanBuilder,
+) -> Option<EmitKind> {
+    let join: bool = style is EmitStyle.Join
+    if entries.len() == 0u64 {
+        let suffix: str = if join { "{}" } else { "{}\n" }
+        return Option.Some {
+            value: EmitKind.Construct { fields: Vec.new(), suffix, proj_mask: 0u64 },
+        }
+    }
+    let raw: Vec<RawProj> = Vec.with_capacity(entries.len())
+    let proj_mask: u64 = 0u64
+    for i in 0..entries.len() {
+        let e: Entry = entries[i]
+        let name: str = match e.key {
+            Key.Name { text } => text.clone(),
+            Key.Expr { .. } => return .None,
+        }
+        for prev in 0..raw.len() {
+            if raw[prev].name == name { return .None }
+        }
+        let src = compile_field_src(ast, e.value, fmt, root_len_slot, mut proj_mask, mut b)?
+        raw.push(RawProj { name, src })
+    }
+    let order: Vec<u64> = natural_order(raw.len())
+    if fmt.sorted {
+        order.sort_by(|x: u64, y: u64| -> std.Ordering { std.text.cmp(raw[x].name, raw[y].name) })
+    }
+    let fields: Vec<ProjField> = Vec.with_capacity(raw.len())
+    for i in 0..order.len() {
+        let rp: RawProj = raw[order[i]]
+        let pbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rp.name.len + 10u64)
+        pbuf.push_byte(if i == 0u64 { 123u8 } else { 44u8 })
+        if !fmt.compact {
+            pbuf.push_byte(10u8)
+            push_indent(mut pbuf, 1u64, fmt)
+        }
+        push_json_str(mut pbuf, rp.name)
+        pbuf.push_byte(58u8)
+        if !fmt.compact { pbuf.push_byte(32u8) }
+        let prefix: str = try { (pbuf).to_str()? } catch {
+            std.Malformed { .. } => return .None,
+        }
+        fields.push(ProjField { prefix, src: rp.src.clone() })
+    }
+    let suffix: str = if fmt.compact {
+        if join { "}" } else { "}\n" }
+    } else {
+        if join { "\n}" } else { "\n}\n" }
+    }
+    Option.Some { value: EmitKind.Construct { fields, suffix, proj_mask } }
+}
+
+priv fn compile_array_emit(ast: Ast, root_opt: Option<NodeId>, fmt: Format, style: EmitStyle, mut b: PlanBuilder) -> Option<EmitKind> {
+    if !fmt.compact { return .None }
+    let nl: str = if style is EmitStyle.Join { "" } else { "\n" }
+    let .Some(root) = root_opt else { return .Some(EmitKind.Construct { fields: [], suffix: "[]".concat(nl), proj_mask: 0u64 }) }
+    let stack: Vec<NodeId> = [root]
+    let fields: Vec<ProjField> = []
+    let proj_mask: u64 = 0u64
+    while stack.len() > 0u64 {
+        let cur: NodeId = stack.items.pop()
+        if ast.nodes[cur.raw] is Node.Comma { left, right } { stack.push(right); stack.push(left); continue }
+        let src = compile_field_src(ast, cur, fmt, .None, mut proj_mask, mut b)?
+        fields.push(ProjField { prefix: if fields.len() == 0u64 { "[" } else { "," }, src })
+    }
+    .Some(EmitKind.Construct { fields, suffix: "]".concat(nl), proj_mask })
+}
+
+priv fn compile_template_emit(ast: Ast, root_opt: Option<NodeId>, mode: TemplateMode, style: EmitStyle, mut b: PlanBuilder) -> Option<EmitKind> {
+    let is_interp: bool = mode is TemplateMode.Interp
+    let nl: str = if style is EmitStyle.Join { "" } else { "\n" }
+    let .Some(root) = root_opt else { return .Some(EmitKind.Template { mode, fields: [], suffix: nl, proj_mask: 0u64 }) }
+    let stack: Vec<NodeId> = [root]
+    let fields: Vec<ProjField> = []
+    let pending: str = ""
+    let proj_mask: u64 = 0u64
+    while stack.len() > 0u64 {
+        let cur: NodeId = stack.items.pop()
+        if !is_interp {
+            if ast.nodes[cur.raw] is Node.Comma { left, right } { stack.push(right); stack.push(left); continue }
+            let slot = intern_path(mut b, fast_path_of(ast, cur)?.keys)?
+            proj_mask |= slot.bit()
+            fields.push(ProjField { prefix: "", src: FieldSrc.Slot(slot) })
+        } else {
+            match ast.nodes[cur.raw] {
+                Node.Binary { op: .Add, left, right } => { stack.push(right); stack.push(left) },
+                Node.Literal { value: Value.Str { value } } => { pending = pending.concat(value) },
+                Node.Pipe { left, right } if ast.nodes[right.raw] is Node.Call { op: .Tostring, arg: .None } => {
+                    let slot = intern_path(mut b, fast_path_of(ast, left)?.keys)?
+                    proj_mask |= slot.bit()
+                    fields.push(ProjField { prefix: move pending, src: FieldSrc.Slot(slot) })
+                    pending = ""
+                },
+                _ => return .None,
+            }
+        }
+    }
+    if is_interp && fields.len() == 0u64 { return .None }
+    .Some(EmitKind.Template { mode, fields, suffix: pending.concat(nl), proj_mask })
+}
+
+priv fn format_row_mode(ast: Ast, id: NodeId) -> Option<TemplateMode> {
+    let Node.Call { op: .Format, arg: .Some(a) } = ast.nodes[id.raw] else { return .None }
+    let Node.Literal { value: Value.Str { value } } = ast.nodes[a.raw] else { return .None }
+    if value == "csv" { .Some(TemplateMode.Csv) } else if value == "tsv" { .Some(TemplateMode.Tsv) } else { .None }
+}
+
+/// Compiles `root` into a single-pass `FastPlan`, or `None` when the general evaluator is needed.
+priv fn fast_plan_of(ast: Ast, root: NodeId, fmt: Format, style: EmitStyle) -> Option<FastPlan> {
+    let rev: Vec<NodeId> = flatten_pipe(ast, root)
+    fast_plan_of_rev_mode(ast, rev.view_of(), fmt, style, .None, true)
+}
+
+priv fn fast_plan_of_rev(ast: Ast, rev: [NodeId], fmt: Format, style: EmitStyle, root_len_slot: Option<u64>) -> Option<FastPlan> {
+    fast_plan_of_rev_mode(ast, rev, fmt, style, root_len_slot, false)
+}
+
+priv fn fast_plan_of_rev_mode(ast: Ast, rev: [NodeId], fmt: Format, style: EmitStyle, root_len_slot: Option<u64>, allow_pair: bool) -> Option<FastPlan> {
+    if rev.len == 0u64 { return .None }
+    let steps: Vec<NodeId> = Vec.with_capacity(rev.len)
+    for k in 0..rev.len { steps.push(rev[rev.len - 1u64 - k]) }
+    let b: PlanBuilder = new_builder()
+    let preds: Vec<PredNode> = Vec.new()
+    let pred_root: Option<PredId> = .None
+    let i: u64 = 0u64
+    while i < steps.len() {
+        let is_select: bool = match ast.nodes[steps[i].raw] {
+            Node.Call { op: .Select, arg } => {
+                let .Some(arg_id) = arg else { return .None }
+                let p = compile_pred(ast, arg_id, 0u64, mut b, mut preds)?
+                pred_root = match pred_root {
+                    .None => .Some(p),
+                    .Some(prev) => .Some(push_pred(mut preds, .And { left: prev, right: p })),
+                }
+                true
+            },
+            _ => false,
+        }
+        if !is_select { break }
+        i = i + 1u64
+    }
+    let clean_track: CleanTrack = CleanTrack.Ignore
+    let emit: EmitKind = if i == steps.len() {
+        if fmt.compact && !fmt.sorted { clean_track = CleanTrack.Track }
+        EmitKind.WholeObject
+    } else if i + 1u64 == steps.len() && (ast.nodes[steps[i].raw] is Node.Object) {
+        match ast.nodes[steps[i].raw] {
+            Node.Object { entries } => match compile_object_emit(ast, entries, fmt, style, root_len_slot, mut b) {
+                .Some(value) => value,
+                .None => return .None,
+            },
+            _ => return .None,
+        }
+    } else if !(style is EmitStyle.Json) && i + 2u64 == steps.len() && ast.nodes[steps[i].raw] is Node.Array { body } && format_row_mode(ast, steps[i + 1u64]) is .Some(mode) {
+        compile_template_emit(ast, body, mode, style, mut b)?
+    } else if i + 1u64 == steps.len() && ast.nodes[steps[i].raw] is Node.Array { body } {
+        compile_array_emit(ast, body, fmt, style, mut b)?
+    } else if !(style is EmitStyle.Json) && i + 1u64 == steps.len() && ast.nodes[steps[i].raw] is Node.Binary { op: .Add, .. } && compile_template_emit(ast, .Some(steps[i]), TemplateMode.Interp, style, mut b) is .Some(tmpl) {
+        tmpl
+    } else if allow_pair && i + 1u64 == steps.len() && ast.nodes[steps[i].raw] is Node.Binary { op: BinOp.Mul | BinOp.Add | BinOp.Sub, left, right } {
+        let op = match ast.nodes[steps[i].raw] { Node.Binary { op, .. } => op, _ => return .None }
+        match (fast_path_of(ast, left), fast_path_of(ast, right)) {
+            (.Some(lf), .Some(rf)) => EmitKind.Pair { op, left: intern_path(mut b, lf.keys)?, right: intern_path(mut b, rf.keys)? },
+            _ => match compile_field_arith(ast, left, right, op, false, mut b) {
+                .Some(e) => e,
+                .None => compile_field_arith(ast, right, left, op, true, mut b)?,
+            },
+        }
+    } else {
+        let fop: Option<FieldOp> = if i + 1u64 < steps.len() {
+            match ast.nodes[steps[steps.len() - 1u64].raw] {
+                Node.Call { op: .Type, arg: .None } => .Some(.TypeOf), Node.Call { op: .AsciiDowncase, arg: .None } => .Some(.AsciiDown),
+                Node.Call { op: .AsciiUpcase, arg: .None } => .Some(.AsciiUp), Node.Call { op: .Tojson, arg: .None } => .Some(.ToJson),
+                Node.Call { op: .Length, arg: .None } => .Some(.Length), _ => .None,
+            }
+        } else { .None }
+        let end_i: u64 = if fop is .Some { steps.len() - 1u64 } else { steps.len() }
+        let keys: Vec<str> = Vec.new()
+        while i < end_i {
+            match ast.nodes[steps[i].raw] {
+                Node.Field { name, optional } => {
+                    if optional { return .None }
+                    keys.push(name.clone())
+                },
+                _ => return .None,
+            }
+            i = i + 1u64
+        }
+        let slot = intern_path(mut b, keys)?
+        match fop { .Some(op) => EmitKind.FieldOp { slot, op }, .None => EmitKind.SingleField(slot) }
+    }
+    let nodes: Vec<TrieNode> = Vec.with_capacity(b.node_count)
+    let edge_meta: Vec<EdgeMeta> = Vec.with_capacity(b.edges.len())
+    let edge_keys: Vec<str> = Vec.with_capacity(b.edges.len())
+    for ni in 0..b.node_count {
+        let lo: u64 = edge_meta.len()
+        let len_mask: u64 = 0u64
+        let first_mask: u64 = 0u64
+        let has_long: bool = false
+        for edge in b.edges {
+            if edge.parent.raw.to_u64() != ni { continue }
+            let klen = edge.meta.key_len
+            let b0: u8 = if klen > 0 { edge.key.byte(0) } else { 0 }
+            if klen < 64 { len_mask |= 1u64 << klen } else { has_long = true }
+            first_mask |= 1u64 << (b0 & 63).to_u64()
+            edge_meta.push(edge.meta)
+            edge_keys.push(edge.key.clone())
+        }
+        nodes.push(TrieNode { lo, hi: edge_meta.len(), len_mask, first_mask, has_long })
+    }
+    Option.Some {
+        value: FastPlan {
+            nodes,
+            edge_meta,
+            edge_keys,
+            slot_count: b.slot_count,
+            preds,
+            pred_root,
+            emit,
+            clean_track,
+        },
+    }
+}
+
+/// Whole-document zero-DOM plans for `length`, `keys`, `keys_unsorted`, `sort`, and `unique`.
+@derive(Copy)
+priv enum DocFast {
+    Length,
+    KeysLen,
+    Keys { sorted: bool },
+    SortNums { unique: bool },
+    RecurseKind { mask: u8 },
+    MapNum { op: BinOp, rhs: f64, rint: i64, is_int: bool, wrap: bool },
+}
+
+priv fn compile_arith_spec(
+    ast: Ast,
+    path_node: NodeId,
+    lit_node: NodeId,
+    op: BinOp,
+    flipped: bool,
+    mut b: PlanBuilder,
+) -> Option<ArithSpec> {
+    let fp = fast_path_of(ast, path_node)?
+    let (rhs, rint, is_int, null_rhs) = num_rhs_of(ast, lit_node, op)?
+    if op is .Mod && (!is_int || (!flipped && rint == 0)) {
+        return .None
+    }
+    if rhs.to_bits() == 0x8000_0000_0000_0000u64 || ((ast.nodes[lit_node.raw] is Node.Negate) && rhs == 0.0) {
+        return .None
+    }
+    let slot = intern_path(mut b, fp.keys)?
+    .Some(ArithSpec { slot, op, rhs, rint, is_int, flipped, null_rhs: move null_rhs })
+}
+
+priv fn compile_field_arith(
+    ast: Ast,
+    path_node: NodeId,
+    lit_node: NodeId,
+    op: BinOp,
+    flipped: bool,
+    mut b: PlanBuilder,
+) -> Option<EmitKind> {
+    .Some(.FieldArith { spec: compile_arith_spec(ast, path_node, lit_node, op, flipped, mut b)? })
+}
+
+priv fn num_rhs_of(ast: Ast, id: NodeId, op: BinOp) -> Option<(f64, i64, bool, str)> {
+    let .Some(Lit.Num { value: nl }) = lit_of_node(ast, id) else { return .None }
+    if !nl.exact_f64 { return .None }
+    let raw: str = if op is .Add { scalar_const_json(ast, id, Format { compact: true, sorted: false }) ?? (if nl.is_int { nl.text.clone() } else { return .None }) } else { "" }
+    .Some((nl.fval, nl.ival, nl.is_int && nl.has_i64 && nl.fval.to_bits() != 0x8000_0000_0000_0000u64 && nl.ival >= -999_999_999_999_999i64 && nl.ival <= 999_999_999_999_999i64, move raw))
+}
+
+priv fn dot_arith_of(ast: Ast, id: NodeId) -> Option<(BinOp, f64, i64, bool, str)> {
+    let Node.Binary { op, left, right } = ast.nodes[id.raw] else { return .None }
+    if !(op is .Add | .Sub | .Mul) || !(ast.nodes[left.raw] is Node.Identity) { return .None }
+    let (fv, iv, ok, raw) = num_rhs_of(ast, right, op)?; .Some((op, fv, iv, ok, move raw))
+}
+
+priv fn is_strict_iter(ast: Ast, id: NodeId) -> bool {
+    let pr: Vec<NodeId> = flatten_pipe(ast, id)
+    pr.len() == 1u64 && (ast.nodes[pr[0u64].raw] is Node.Iterate { optional: false })
+}
+
+priv fn doc_fast_of(ast: Ast, root: NodeId, fmt: Format) -> Option<DocFast> {
+    let rev: Vec<NodeId> = flatten_pipe(ast, root)
+    if rev.len() == 2u64 && is_length_call(ast, rev[0u64]) {
+        if ast.nodes[rev[1u64].raw] is Node.Call { op: .Keys | .KeysUnsorted, arg: .None } {
+            return .Some(DocFast.KeysLen)
+        }
+        return .None
+    }
+    if rev.len() == 2u64 && ast.nodes[rev[1u64].raw] is Node.Recurse {
+        if ast.nodes[rev[0u64].raw] is Node.Call { op, arg: .None } {
+            let mask: u8 = match op {
+                .Nulls => 1u8, .Booleans => 2u8, .Numbers => 4u8, .Strings => 8u8, .Scalars => 15u8, _ => 0u8,
+            }
+            if mask != 0u8 { return .Some(DocFast.RecurseKind { mask }) }
+        }
+    }
+    if rev.len() == 2u64 && (ast.nodes[rev[1u64].raw] is Node.Iterate { optional: false }) {
+        if dot_arith_of(ast, rev[0u64]) is .Some((op, rhs, rint, is_int, _)) { return .Some(.MapNum { op, rhs, rint, is_int, wrap: false }) }
+    }
+    if rev.len() != 1u64 { return .None }
+    if fmt.compact {
+        let mn: Option<(BinOp, f64, i64, bool, str)> = match ast.nodes[rev[0u64].raw] {
+            Node.Call { op: .Map, arg: .Some(f) } => dot_arith_of(ast, f),
+            Node.Array { body: .Some(b) } => { let ir = flatten_pipe(ast, b); if ir.len() == 2u64 && (ast.nodes[ir[1u64].raw] is Node.Iterate { optional: false }) { dot_arith_of(ast, ir[0u64]) } else { .None } },
+            Node.Assign { path, op: .Update, rhs: rn } => if is_strict_iter(ast, path) { dot_arith_of(ast, rn) } else { .None },
+            Node.Assign { path, op: aop, rhs: rn } if is_strict_iter(ast, path) && (aop is .Add | .Sub | .Mul) => {
+                let bop: BinOp = match aop { .Add => .Add, .Sub => .Sub, _ => .Mul }
+                match num_rhs_of(ast, rn, bop) { .Some((f, iv, ok, r)) => .Some((bop, f, iv, ok, r)), .None => .None }
+            },
+            _ => .None,
+        }
+        if mn is .Some((op, rhs, rint, is_int, _)) { return .Some(.MapNum { op, rhs, rint, is_int, wrap: true }) }
+    }
+    match ast.nodes[rev[0u64].raw] {
+        Node.Call { op: .Length, arg: .None } => .Some(DocFast.Length),
+        Node.Call { op: .Keys, arg: .None } => .Some(DocFast.Keys { sorted: true }),
+        Node.Call { op: .KeysUnsorted, arg: .None } => .Some(DocFast.Keys { sorted: false }),
+        Node.Call { op: .Sort, arg: .None } => .Some(DocFast.SortNums { unique: false }),
+        Node.Call { op: .Unique, arg: .None } => .Some(DocFast.SortNums { unique: true }),
+        _ => .None,
+    }
+}
+
+priv fn by_key_plan_of(ast: Ast, root: NodeId, fmt: Format) -> Option<(FastPlan, ByMode)> {
+    if !fmt.compact || fmt.sorted { return .None }
+    let rev: Vec<NodeId> = flatten_pipe(ast, root)
+    if rev.len() != 1u64 { return .None }
+    let Node.Call { op, arg: .Some(arg) } = ast.nodes[rev[0u64].raw] else { return .None }
+    let mode: ByMode = match op { .SortBy => .Sort, .GroupBy => .Group, _ => return .None }
+    let fp: FastPlan = fast_plan_of(ast, arg, Format { compact: true, sorted: false }, EmitStyle.Json)?
+    if (fp.pred_root is .None) && (fp.emit is EmitKind.SingleField) { .Some((fp, mode)) } else { .None }
+}
+
+priv enum EditOp { Set { rhs: str }, Del, Arith { op: BinOp, rhs: f64, null_rhs: str } }
+priv struct EditPathPlan { keys: Vec<str>, op: EditOp, per_elem: bool }
+
+priv fn split_iter_path(ast: Ast, path: NodeId) -> Option<(Vec<str>, bool)> {
+    if fast_path_of(ast, path) is .Some(fp) { return .Some((move fp.keys, false)) }
+    let rev: Vec<NodeId> = flatten_pipe(ast, path)
+    if rev.len() < 2u64 || !(ast.nodes[rev[rev.len() - 1u64].raw] is Node.Iterate { optional: false }) { return .None }
+    let keys: Vec<str> = Vec.with_capacity(rev.len() - 1u64); let k: u64 = rev.len() - 1u64
+    while k > 0u64 { k -= 1u64; let Node.Field { name, optional: false } = ast.nodes[rev[k].raw] else { return .None }; keys.push(name.clone()) }
+    .Some((move keys, true))
+}
+
+priv fn edit_path_node_of(ast: Ast, id: NodeId, allow_iter: bool) -> Option<EditPathPlan> {
+    let cfmt = Format { compact: true, sorted: false }
+    let (keys, per_elem, op) = match ast.nodes[id.raw] {
+        Node.Del { path } => { let (ks, pe) = split_iter_path(ast, path)?; (move ks, pe, EditOp.Del) },
+        Node.Assign { path, op: aop, rhs } => {
+            let (ks, pe) = split_iter_path(ast, path)?
+            let eop: EditOp = match aop {
+                .Set => .Set { rhs: scalar_const_json(ast, rhs, cfmt)? },
+                .Update => { let (bop, fv, _, _, raw) = dot_arith_of(ast, rhs)?; .Arith { op: bop, rhs: fv, null_rhs: move raw } },
+                .Add | .Sub | .Mul => { let bop: BinOp = match aop { .Add => .Add, .Sub => .Sub, _ => .Mul }; let (fv, _, _, raw) = num_rhs_of(ast, rhs, bop)?; .Arith { op: bop, rhs: fv, null_rhs: move raw } },
+                _ => return .None,
+            }
+            (move ks, pe, eop)
+        },
+        Node.Call2 { op: .Setpath, a, b } => {
+            let Node.Array { body: .Some(body) } = ast.nodes[a.raw] else { return .None }
+            let st: Vec<NodeId> = [body]; let ks: Vec<str> = []
+            while st.len() > 0u64 {
+                let cur: NodeId = st.items.pop()
+                if ast.nodes[cur.raw] is Node.Comma { left, right } { st.push(right); st.push(left); continue }
+                let Node.Literal { value: Value.Str { value } } = ast.nodes[cur.raw] else { return .None }
+                ks.push(value.clone())
+            }
+            if ks.len() == 0u64 { return .None }
+            (move ks, false, EditOp.Set { rhs: scalar_const_json(ast, b, cfmt)? })
+        },
+        _ => return .None,
+    }
+    if (per_elem && !allow_iter) || keys.len() + 1u64 >= MAX_FAST_DEPTH { return .None }
+    .Some(EditPathPlan { keys: move keys, op, per_elem })
+}
+
+priv fn edit_path_plan_of(ast: Ast, root: NodeId, fmt: Format) -> Option<EditPathPlan> {
+    if !fmt.compact || fmt.sorted { return .None }
+    let rev: Vec<NodeId> = flatten_pipe(ast, root); if rev.len() != 1u64 { return .None }
+    if edit_path_node_of(ast, rev[0u64], true) is .Some(p) { return .Some(p) }
+    let inner: NodeId = match ast.nodes[rev[0u64].raw] {
+        Node.Call { op: .Map, arg: .Some(f) } => f,
+        Node.Array { body: .Some(b) } => { let ir = flatten_pipe(ast, b); if ir.len() == 2u64 && (ast.nodes[ir[1u64].raw] is Node.Iterate { optional: false }) { ir[0u64] } else { return .None } },
+        _ => return .None,
+    }
+    let p = edit_path_node_of(ast, inner, false)?; .Some(EditPathPlan { keys: move p.keys, op: p.op, per_elem: true })
+}
+
+/// Aggregation mode for a zero-DOM array-element fast plan (`.items[] | ...`).
+@derive(Copy)
+priv enum ArrayAgg { Stream, Count, AddNum, AddSelf, Map }
+
+/// Compiled zero-DOM plan walking `prefix` field steps to a JSON array and running `elem` over
+/// each element in a single validating byte pass without building a `Value` tree.
+priv struct ArrayFastPlan {
+    prefix: Vec<str>,
+    elem: Option<FastPlan>,
+    count_any_obj: bool,
+    agg: ArrayAgg,
+    init_zero: bool = false,
+}
+
+priv fn is_add_call(ast: Ast, id: NodeId) -> bool {
+    ast.nodes[id.raw] is Node.Call { op: .Add, arg: .None }
+}
+
+/// Whether `root` reduces to the bare identity filter `.` (including `. | .`).
+priv fn is_identity_plan(ast: Ast, root: NodeId) -> bool { flatten_pipe(ast, root).len() == 0u64 }
+
+priv fn is_entries_roundtrip(ast: Ast, root: NodeId) -> bool {
+    let rev: Vec<NodeId> = flatten_pipe(ast, root)
+    rev.len() == 2u64 && (ast.nodes[rev[1u64].raw] is Node.Call { op: .ToEntries, arg: .None }) && (ast.nodes[rev[0u64].raw] is Node.Call { op: .FromEntries, arg: .None })
+}
+
+priv fn needs_root_len(aplan: ArrayFastPlan) -> bool {
+    if aplan.elem is .Some(fp) && fp.emit is .Construct { fields, .. } {
+        for f in fields { if f.src is .RootLen { return true } }
+    }
+    false
+}
+
+priv fn build_array_plan(ast: Ast, move prefix: Vec<str>, tail_rev: [NodeId], agg: ArrayAgg, fmt: Format, style: EmitStyle) -> Option<ArrayFastPlan> {
+    build_array_plan_root(ast, move prefix, tail_rev, agg, fmt, style, .None)
+}
+
+priv fn build_array_plan_root(
+    ast: Ast,
+    move prefix: Vec<str>,
+    tail_rev: [NodeId],
+    agg: ArrayAgg,
+    fmt: Format,
+    style: EmitStyle,
+    root_len_slot: Option<u64>,
+) -> Option<ArrayFastPlan> {
+    if tail_rev.len == 0u64 {
+        if (agg is ArrayAgg.Count) || ((agg is ArrayAgg.Stream) && !fmt.sorted) {
+            return .Some(ArrayFastPlan { prefix, elem: .None, count_any_obj: false, agg })
+        }
+        return .None
+    }
+    let elem_fmt: Format = if agg is ArrayAgg.Map { Format { compact: true, sorted: fmt.sorted } } else { fmt }
+    let elem_style: EmitStyle = if agg is ArrayAgg.Map { EmitStyle.Json } else { style }
+    let fp = fast_plan_of_rev_mode(ast, tail_rev, elem_fmt, elem_style, root_len_slot, agg is .AddNum | .Map | .Stream)?
+    if agg is .AddSelf { return .None }
+    if agg is .AddNum && !(fp.emit is .SingleField | .Pair) { return .None }
+    if agg is .Count && emit_may_fault(fp.emit) { return .None }
+    let count_any_obj = agg is .Count && fp.pred_root is .None && fp.nodes.len() == 1
+    .Some(ArrayFastPlan { prefix, elem: .Some(fp), count_any_obj, agg })
+}
+
+priv fn split_prefix_iterate(ast: Ast, rev: [NodeId], mut prefix: Vec<str>) -> Option<u64> {
+    let k: u64 = rev.len
+    while k > 0u64 {
+        k = k - 1u64
+        match ast.nodes[rev[k].raw] {
+            Node.Field { name, optional } => {
+                if optional { return .None }
+                prefix.push(name.clone())
+            },
+            Node.Iterate { optional } => {
+                if optional { return .None }
+                return .Some(k)
+            },
+            _ => return .None,
+        }
+    }
+    Option.None
+}
+
+/// Compiles `.items[] | <fast>`, `[.items[] | <fast>] | length|add`, and
+/// `.items | map(<fast>) | length|add` (including top-level `.[]`) into an `ArrayFastPlan`.
+priv fn array_fast_plan_of(ast: Ast, root: NodeId, fmt: Format, style: EmitStyle) -> Option<ArrayFastPlan> {
+    let rev: Vec<NodeId> = flatten_pipe(ast, root)
+    if rev.len() == 0u64 { return .None }
+    if is_add_call(ast, rev[0u64]) {
+        let prefix: Vec<str> = Vec.new()
+        let all_fields: bool = true
+        let k: u64 = rev.len()
+        while k > 1u64 {
+            k -= 1u64
+            match ast.nodes[rev[k].raw] {
+                Node.Field { name: fname, optional } => {
+                    if optional { all_fields = false; break }
+                    prefix.push(fname.clone())
+                },
+                _ => { all_fields = false; break },
+            }
+        }
+        if all_fields && prefix.len() <= MAX_FAST_DEPTH {
+            return .Some(ArrayFastPlan {
+                prefix,
+                elem: .None,
+                count_any_obj: false,
+                agg: ArrayAgg.AddSelf,
+            })
+        }
+    }
+    if fmt.compact {
+        if rev.len() == 1u64 {
+            if ast.nodes[rev[0u64].raw] is Node.Array { body: .Some(b) } {
+                let inner: Vec<NodeId> = flatten_pipe(ast, b)
+                let prefix: Vec<str> = Vec.new()
+                if split_prefix_iterate(ast, inner.view_of(), mut prefix) is .Some(tail_len) {
+                    if prefix.len() <= MAX_FAST_DEPTH {
+                        return build_array_plan(ast, move prefix, inner.view_of()[0u64..tail_len], ArrayAgg.Map, fmt, style)
+                    }
+                }
+            }
+        }
+        if ast.nodes[rev[0u64].raw] is Node.Call { op: .Map, arg: .Some(f) } {
+            let prefix: Vec<str> = Vec.new()
+            let ok: bool = true
+            let k: u64 = rev.len()
+            while k > 1u64 {
+                k -= 1u64
+                match ast.nodes[rev[k].raw] {
+                    Node.Field { name: fname, optional } => {
+                        if optional { ok = false; break }
+                        prefix.push(fname.clone())
+                    },
+                    _ => { ok = false; break },
+                }
+            }
+            if ok && prefix.len() <= MAX_FAST_DEPTH {
+                let tail: Vec<NodeId> = flatten_pipe(ast, f)
+                return build_array_plan(ast, move prefix, tail.view_of(), ArrayAgg.Map, fmt, style)
+            }
+        }
+    }
+    if rev.len() >= 2u64 && (is_length_call(ast, rev[0u64]) || is_add_call(ast, rev[0u64])) {
+        let agg: ArrayAgg = if is_length_call(ast, rev[0u64]) { ArrayAgg.Count } else { ArrayAgg.AddNum }
+        if rev.len() == 2u64 {
+            if ast.nodes[rev[1u64].raw] is Node.Array { body: Option.Some(b) } {
+                let inner: Vec<NodeId> = flatten_pipe(ast, b)
+                let prefix: Vec<str> = Vec.new()
+                if split_prefix_iterate(ast, inner.view_of(), mut prefix) is .Some(tail_len) {
+                    return build_array_plan(ast, move prefix, inner.view_of()[0u64..tail_len], agg, fmt, style)
+                }
+            }
+        }
+        if ast.nodes[rev[1].raw] is Node.Call { op: .Map, arg: .Some(f) } {
+            {
+                let prefix: Vec<str> = Vec.new()
+                let ok: bool = true
+                let k: u64 = rev.len()
+                while k > 2u64 {
+                    k = k - 1u64
+                    match ast.nodes[rev[k].raw] {
+                        Node.Field { name: fname, optional } => {
+                            if optional { ok = false; break }
+                            prefix.push(fname.clone())
+                        },
+                        _ => { ok = false; break },
+                    }
+                }
+                if ok {
+                    let tail: Vec<NodeId> = flatten_pipe(ast, f)
+                    return build_array_plan(ast, move prefix, tail.view_of(), agg, fmt, style)
+                }
+            }
+        }
+        return .None
+    }
+    if rev.len() == 1u64 {
+        if ast.nodes[rev[0u64].raw] is Node.Reduce { expr, pattern: Pattern.Var { slot }, init, update } {
+            if ast.nodes[init.raw] is Node.Literal { value: Value.Number { value: nv } } && nv.text == "0" {
+                let er = flatten_pipe(ast, expr); let prefix: Vec<str> = Vec.new()
+                if split_prefix_iterate(ast, er.view_of(), mut prefix) is .Some(0u64) && prefix.len() <= MAX_FAST_DEPTH {
+                    if ast.nodes[update.raw] is Node.Binary { op: .Add, left, right } && (ast.nodes[left.raw] is Node.Identity) {
+                        let rr = flatten_pipe(ast, right)
+                        if rr.len() == 1u64 && is_env_var_at(ast, rr[0u64], 0u64, slot) { return .Some(ArrayFastPlan { prefix, elem: .None, count_any_obj: false, agg: .AddSelf, init_zero: true }) }
+                        if rr.len() >= 2u64 && is_env_var_at(ast, rr[rr.len() - 1u64], 0u64, slot) {
+                            if build_array_plan(ast, move prefix, rr.view_of()[0u64..rr.len() - 1u64], .AddNum, fmt, style) is .Some(ap) {
+                                if match ap.elem { .Some(fp) => fp.pred_root is .None, .None => false } {
+                                    return .Some(ArrayFastPlan { prefix: move ap.prefix, elem: ap.elem, count_any_obj: false, agg: .AddNum, init_zero: true })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ast.nodes[rev[0u64].raw] is Node.Bind { expr, pattern: Pattern.Var { slot }, body } {
+            let expr_rev: Vec<NodeId> = flatten_pipe(ast, expr)
+            let bind_prefix: Vec<str> = Vec.new()
+            let tail: Vec<NodeId> = flatten_pipe(ast, body)
+            if expr_rev.len() == 0u64 {
+                if split_prefix_iterate(ast, tail.view_of(), mut bind_prefix) is .Some(tail_len) && bind_prefix.len() <= MAX_FAST_DEPTH {
+                    return build_array_plan_root(ast, move bind_prefix, tail.view_of()[0u64..tail_len], ArrayAgg.Stream, fmt, style, .Some(slot))
+                }
+            } else if split_prefix_iterate(ast, expr_rev.view_of(), mut bind_prefix) is .Some(0u64) && bind_prefix.len() <= MAX_FAST_DEPTH {
+                if tail.len() >= 2u64 && is_env_var_at(ast, tail[tail.len() - 1u64], 0u64, slot) {
+                    // `fast_plan_of_rev` rejects every `Node.EnvVar`, so the remaining tail cannot reference the bound variable.
+                    return build_array_plan(ast, move bind_prefix, tail.view_of()[0u64..tail.len() - 1u64], ArrayAgg.Stream, fmt, style)
+                }
+            }
+        }
+    }
+    let prefix: Vec<str> = Vec.new()
+    match split_prefix_iterate(ast, rev.view_of(), mut prefix) {
+        .Some(tail_len) => {
+            build_array_plan(ast, move prefix, rev.view_of()[0u64..tail_len], ArrayAgg.Stream, fmt, style)
+        },
+        .None => Option.None,
+    }
+}

@@ -1,0 +1,325 @@
+namespace bsqlite
+
+/// A WITH body sees the entire list that declared it, even if its first
+/// reference comes from inside a different WITH. Links skip those inner names.
+@derive(Copy)
+priv struct CteId { priv raw: u64 }
+priv struct CteBody { priv head: CteId, priv sql: str, priv base: Option<u64>, priv columns: Vec<str> }
+priv enum CteState { Pending(CteBody), Described(CteBody), Resolving, Ready, ReadyOuter(CteBody) }
+priv struct CteBinding {
+    priv name: str, priv next: Option<CteId>, priv table: u64, priv state: CteState,
+    priv used_outer: bool = false, priv syntax_checked: bool = false,
+    priv min_non_trig_depth: u32 = std.u32.MAX,
+    priv min_outer_depth: u32 = std.u32.MAX, priv max_outer_depth: u32 = std.u32.MAX,
+}
+
+@derive(Copy)
+priv struct CteOuterMeta {
+    priv used_outer: bool = false,
+    priv min_non_trig_depth: u32 = std.u32.MAX,
+    priv min_outer_depth: u32 = std.u32.MAX,
+    priv max_outer_depth: u32 = std.u32.MAX,
+}
+
+/// Copy projection of `TempDescEntry`, carrying whether the saved slot records
+/// an outer dependency (`Uncached(had_outer)` or `Cached(had_saved_outer)`).
+@derive(Copy)
+priv enum CteTempSlot { Off, Uncached(bool), Cached(bool) }
+
+priv fn cte_prior_kind(b: CteBinding) -> SavedCteKind {
+    match b.state {
+        .ReadyOuter(_) => .ReadyOuter,
+        .Described(_) => .Described,
+        .Pending(_) | .Resolving | .Ready => .Pending,
+    }
+}
+
+priv fn cte_binding_meta(b: CteBinding) -> CteOuterMeta {
+    CteOuterMeta {
+        used_outer: b.used_outer,
+        min_non_trig_depth: b.min_non_trig_depth,
+        min_outer_depth: b.min_outer_depth,
+        max_outer_depth: b.max_outer_depth,
+    }
+}
+
+priv fn cte_commit_binding(mut b: CteBinding, meta: CteOuterMeta, move state: CteState) {
+    b.used_outer = meta.used_outer
+    b.min_non_trig_depth = meta.min_non_trig_depth
+    b.min_outer_depth = meta.min_outer_depth
+    b.max_outer_depth = meta.max_outer_depth
+    b.state = move state
+}
+
+priv fn restore_cte_state(mut b: CteBinding, kind: SavedCteKind, move body: CteBody) {
+    match kind {
+        .ReadyOuter => b.state = .ReadyOuter(move body),
+        .Described => b.state = .Described(move body),
+        .Pending => cte_commit_binding(mut b, CteOuterMeta {}, .Pending(move body)),
+    }
+}
+
+priv fn cte_propagate_outer(mut env: Scope, meta: CteOuterMeta) fails { Error } {
+    if meta.used_outer {
+        env.used_outer = true
+        env.min_non_trig_depth = std.num.min(env.min_non_trig_depth, meta.min_non_trig_depth)
+        env.min_outer_depth = std.num.min(env.min_outer_depth, meta.min_outer_depth)
+        if env.lexical_probe is .Active && env.describe_only &&
+            meta.max_outer_depth != std.u32.MAX {
+            push_outer_ref(mut env, (meta.max_outer_depth, std.u32.MAX))?
+        }
+    }
+}
+
+priv fn cte_temp_slot(env: Scope, bi: u64) -> CteTempSlot {
+    if bi >= env.temp_desc.len() { return .Off }
+    match env.temp_desc[bi] {
+        .Uncached(ho) => .Uncached(ho),
+        .Cached(sv) => { let s = sv.view(); .Cached((s.kind is .ReadyOuter) || s.charged > 0 || s.had_outer) },
+        .Off => .Off,
+    }
+}
+
+priv fn temp_desc_had_outer(env: Scope, bi: u64) -> bool {
+    match cte_temp_slot(env, bi) {
+        .Uncached(ho) | .Cached(ho) => ho,
+        .Off => false,
+    }
+}
+
+priv fn cte_commit_temp(mut env: Scope, id: CteId, table: u64, td: CteTempSlot, prior_kind: SavedCteKind, prev: CteOuterMeta, rel_ret: u64, move rel: Relation) {
+    match td {
+        .Uncached(had_outer) => {
+            let prev_rel: Relation = std.mem.replace(mut env.tables[table], move rel)
+            env.temp_desc[id.raw] = .Cached(Box.new(SavedCte {
+                kind: prior_kind, table_rel: move prev_rel, charged: rel_ret, had_outer,
+                used_outer: prev.used_outer, min_non_trig_depth: prev.min_non_trig_depth, min_outer_depth: prev.min_outer_depth,
+                max_outer_depth: prev.max_outer_depth,
+            }))
+        }
+        .Cached(_) => {
+            env.tables[table] = move rel
+            let prev_entry = std.mem.replace(mut env.temp_desc[id.raw], .Off)
+            if prev_entry is .Cached(sv) {
+                let inner = sv.take()
+                inner.charged += rel_ret
+                sv.set(move inner)
+                env.temp_desc[id.raw] = .Cached(move sv)
+            }
+        }
+        .Off => {}
+    }
+}
+
+/// Evaluate a derived-table or CTE child query (`c.derived = true`), charging
+/// any cloned enclosing outer scopes to `env.retained` for the duration of the call.
+priv fn eval_derived_with_outer(mut p: Pager, s: Schema, mut env: Scope, move child: Query, depth: u64, pushed: PushedRef) -> Relation needs { std.sys.Fs } fails { Error } {
+    let c = move child
+    c.derived = true
+    let outer_charge: u64 = 0
+    defer { env.retained -= outer_charge }
+    if c.outer is .None {
+        let (co, ce, ob) = charge_clone_outer_pair(mut env.retained, env.outer, env.outer_extra.view_of(), depth)?
+        c.outer = move co
+        c.outer_extra = move ce
+        outer_charge = ob
+    }
+    child_result(mut p, s, mut env, depth, move c, pushed)?
+}
+
+priv fn eval_cte_body(mut p: Pager, s: Schema, mut env: Scope, body: CteBody, depth: u64) -> (Result<Relation, Error>, CteOuterMeta) needs { std.sys.Fs } {
+    let caller = env.visible
+    let saved_used: bool = env.used_outer
+    let saved_min_nt: u32 = env.min_non_trig_depth
+    let saved_min_d: u32 = env.min_outer_depth
+    let track_max = env.lexical_probe is .Active && env.describe_only
+    // Isolate body refs so push_outer_ref dedup cannot hide a depth already seen by the caller.
+    let saved_orefs: Vec<(u32, u32)> =
+        if track_max { std.mem.replace(mut env.outer_refs, []) } else { [] }
+    env.visible = .Some(body.head)
+    env.used_outer = false
+    env.min_non_trig_depth = std.u32.MAX
+    env.min_outer_depth = std.u32.MAX
+    let res = try {
+        let child = child_query(mut env, body.sql, body.base)?
+        let rel = eval_derived_with_outer(mut p, s, mut env, move child, depth, .Absent)?
+        name_relation(mut rel, body.columns.view_of(), env.hash_key)?
+        rel
+    }
+    let max_d = std.u32.MAX
+    if track_max {
+        let body_orefs = std.mem.replace(mut env.outer_refs, move saved_orefs)
+        let drop_bytes = body_orefs.len() * 8
+        env.retained = if drop_bytes > env.retained { 0 } else { env.retained - drop_bytes }
+        let pre_len = env.outer_refs.len()
+        for pair in body_orefs {
+            if max_d == std.u32.MAX || pair.0 > max_d { max_d = pair.0 }
+            if res is .Ok && (try push_outer_ref(mut env, pair)) is .Err(e) {
+                truncate_outer_refs(mut env, pre_len)
+                res = .Err(e)
+            }
+        }
+    }
+    let meta = CteOuterMeta {
+        used_outer: env.used_outer,
+        min_non_trig_depth: env.min_non_trig_depth,
+        min_outer_depth: env.min_outer_depth,
+        max_outer_depth: max_d,
+    }
+    env.visible = caller
+    env.used_outer = saved_used || meta.used_outer
+    env.min_non_trig_depth = std.num.min(saved_min_nt, meta.min_non_trig_depth)
+    env.min_outer_depth = std.num.min(saved_min_d, meta.min_outer_depth)
+    (move res, meta)
+}
+
+priv fn declare_ctes(mut q: Query, mut env: Scope) fails { Error } {
+    if q.ctes.len() == 0 { return }
+    if q.ctes.len() > 128 - env.statements { fail Error.ResourceLimit }
+    let head = CteId { raw: env.bindings.len() + q.ctes.len() - 1 }
+    while (try q.ctes.pop()).ok() is .Some(cte) {
+        let CommonTable { name, columns, sql, base, .. } = move cte
+        // Reserve in the declaring query. A child's scratch tables go
+        // away when it returns, but a CTE first used there must survive.
+        let table = env.tables.len()
+        env.tables.push(relation())
+        let next = env.visible
+        env.visible = .Some(CteId { raw: env.bindings.len() })
+        let body = CteBody { head, sql, base, columns }
+        env.bindings.push(CteBinding { name, next, table, state: .Pending(move body) })
+    }
+}
+
+priv fn lookup_cte(env: Scope, name: str) -> Option<CteId> {
+    let at = env.visible
+    while at is .Some(id) {
+        if name_eq(env.bindings[id.raw].name, name) { return .Some(id) }
+        at = env.bindings[id.raw].next
+    }
+    .None
+}
+
+priv fn enter_cte(mut binding: CteBinding) -> CteBody fails { Error } {
+    let state = move binding.state
+    binding.state = .Resolving
+    // Re-entering a definition is a cycle, never a reference to a disk table.
+    match move state {
+        .Pending(body) | .Described(body) | .ReadyOuter(body) => move body,
+        _ => fail Error.Unsupported,
+    }
+}
+
+priv fn materialize_cte(mut p: Pager, s: Schema, mut env: Scope, id: CteId, depth: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let table = env.bindings[id.raw].table
+    let no_cache: bool = env.no_cte_cache || id.raw < env.cte_cache_floor
+    let prior_kind: SavedCteKind = cte_prior_kind(env.bindings[id.raw])
+    let was_ready_outer: bool = prior_kind is .ReadyOuter
+    let was_described: bool = prior_kind is .Described
+    let prev: CteOuterMeta = cte_binding_meta(env.bindings[id.raw])
+    let td: CteTempSlot = cte_temp_slot(env, id.raw)
+    if env.bindings[id.raw].state is .Ready || (was_ready_outer && (!no_cache || (!env.no_cte_cache && td is .Cached(_)))) {
+        cte_propagate_outer(mut env, prev)?
+        return table
+    }
+    let body = enter_cte(mut env.bindings[id.raw])?
+    let saved_nondet: bool = env.used_nondet
+    env.used_nondet = false
+    let (res, meta) = eval_cte_body(mut p, s, mut env, body, depth)
+    let cte_nondet: bool = env.used_nondet
+    // An uncorrelated CTE cached as .Ready freezes its rows across reuses, so
+    // only an uncached outer-dependent volatile CTE propagates nondeterminism.
+    env.used_nondet = saved_nondet || (cte_nondet && meta.used_outer)
+    let saved_ready_outer: bool = temp_desc_had_outer(env, id.raw)
+    let can_temp: bool = !env.no_cte_cache && id.raw < env.cte_cache_floor && (td is .Uncached(_) || (td is .Cached(_) && was_described))
+    match move res {
+        .Ok(rel) => {
+            if (was_ready_outer || saved_ready_outer || (meta.used_outer && no_cache)) && can_temp && !cte_nondet {
+                let rel_ret: u64 = rel.retained
+                if (try charge(mut env.retained, rel_ret)) is .Err(e) {
+                    restore_cte_state(mut env.bindings[id.raw], prior_kind, move body)
+                    fail e
+                }
+                cte_commit_temp(mut env, id, table, td, prior_kind, prev, rel_ret, move rel)
+                cte_commit_binding(mut env.bindings[id.raw], meta, .ReadyOuter(move body))
+                return table
+            }
+            if was_ready_outer || saved_ready_outer || (meta.used_outer && (no_cache || cte_nondet)) {
+                restore_cte_state(mut env.bindings[id.raw], prior_kind, move body)
+                return store_table(mut env, move rel)?
+            }
+            if (try charge(mut env.retained, rel.retained)) is .Err(e) {
+                restore_cte_state(mut env.bindings[id.raw], prior_kind, move body)
+                fail e
+            }
+            if !(td is .Off) { env.temp_desc[id.raw] = .Off }
+            env.tables[table] = move rel
+            let next_state: CteState = if meta.used_outer { .ReadyOuter(move body) } else { .Ready }
+            cte_commit_binding(mut env.bindings[id.raw], meta, move next_state)
+            table
+        }
+        .Err(e) => {
+            restore_cte_state(mut env.bindings[id.raw], prior_kind, move body)
+            fail e
+        }
+    }
+}
+
+priv fn describe_cte(mut p: Pager, s: Schema, mut env: Scope, id: CteId, depth: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let table = env.bindings[id.raw].table
+    let td: CteTempSlot = cte_temp_slot(env, id.raw)
+    let allow_cache: bool = !env.no_cte_cache && !env.tracking
+    let can_perm: bool = allow_cache && id.raw >= env.cte_cache_floor
+    let can_temp: bool = allow_cache && id.raw < env.cte_cache_floor && td is .Uncached(_)
+    let prior_kind: SavedCteKind = cte_prior_kind(env.bindings[id.raw])
+    let was_ready_outer: bool = prior_kind is .ReadyOuter
+    let has_schema: bool = prior_kind is .Described | .ReadyOuter
+    let prev: CteOuterMeta = cte_binding_meta(env.bindings[id.raw])
+    if env.bindings[id.raw].state is .Ready || (has_schema && ((allow_cache && td is .Cached(_)) || can_perm)) {
+        cte_propagate_outer(mut env, prev)?
+        return table
+    }
+    let body = enter_cte(mut env.bindings[id.raw])?
+    let (res, meta) = eval_cte_body(mut p, s, mut env, body, depth)
+    match move res {
+        .Ok(rel) => {
+            if env.lexical_probe is .Active { env.bindings[id.raw].syntax_checked = true }
+            if can_temp {
+                cte_commit_temp(mut env, id, table, td, prior_kind, prev, 0, move rel)
+                cte_commit_binding(mut env.bindings[id.raw], meta, .Described(move body))
+                return table
+            }
+            if can_perm && !was_ready_outer {
+                env.tables[table] = move rel
+                cte_commit_binding(mut env.bindings[id.raw], meta, .Described(move body))
+                return table
+            }
+            restore_cte_state(mut env.bindings[id.raw], prior_kind, move body)
+            store_table(mut env, move rel)?
+        }
+        .Err(e) => {
+            restore_cte_state(mut env.bindings[id.raw], prior_kind, move body)
+            fail e
+        }
+    }
+}
+
+priv fn leave_ctes(mut env: Scope, first: u64, depth: u64) fails { Error } {
+    if first == env.bindings.len() { return }
+    // Unused definitions still have to parse. They need neither a catalog
+    // lookup nor an evaluation. Prepared executions reuse that syntax check.
+    if !(env.pass is .Execute) {
+        let count = env.statements
+        let source: SyntaxSource = if env.view_stack.len() > 0 { .Stored }
+            else if env.pass is .Describe(uses) { .Prepared(uses) }
+            else { .Direct(env.params) }
+        for i in first..env.bindings.len() {
+            let checked = env.lexical_probe is .Active && env.bindings[i].syntax_checked
+            if !checked && env.bindings[i].state is .Pending(body) {
+                check_read_tree(body.sql, body.base, source, depth, mut count)?
+            }
+        }
+        env.statements = count
+    }
+    env.visible = env.bindings[first].next
+    env.bindings.truncate(first)
+}

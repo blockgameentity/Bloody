@@ -1,0 +1,3661 @@
+/// Tests for `bsort`: POSIX/GNU `sort` CLI grammar and diagnostics, key extraction and text
+/// filters, all ordering comparators and 80-bit general numbers, radix key packing/indexing/
+/// sorting/tie-breaking kernels, gather and external-merge helpers, end-to-end execution
+/// (stdin, `-c`/`-C`, `-u`, `-s`, `-z`, `-o`, `-m`, `-S`, signals, mmap, parallel fast paths),
+/// zero-allocation `@budget` guards, and native seeded differential models (1 pure, 3 deterministic `provide`-scoped, and 2 `SystemFs`-scoped).
+namespace bsort
+
+// Types, enums and zero-allocation budgets
+@derive(Copy)
+priv enum CmpKind { Byte, Fold, Num, Gen, Human, Version, Month }
+
+@derive(Copy)
+priv enum RowOrder { Asc, Desc }
+
+@derive(Copy)
+priv enum LineEnd { Final, Bare }
+
+@derive(Copy)
+priv enum CheckExpect { Sorted, Disorder }
+
+@derive(Copy)
+priv enum NumPath { Exact, Fast }
+
+@derive(Copy)
+priv enum CheckAlphabet { Ascii, Raw }
+
+@derive(Copy)
+priv enum ModeCheck { Any, Private600 }
+
+@derive(Copy)
+priv enum InPlaceOp { Spill, Merge }
+
+@derive(Copy)
+priv enum NulHint { Clean, MayNul }
+
+@derive(Copy)
+priv enum ExtOp { MergeQueue, MergeFiles, SortExternal }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_filtered_hash(s: [u8], flags: KeyFlags, seed: u64) -> u64 { cmp_filtered_hash(s, flags, seed) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_version_filtered(a: [u8], b: [u8], flags: KeyFlags) -> std.Ordering { cmp_version_filtered(a, b, flags) }
+
+/// Guards the `.Version` arm of `rdx_pack` when reusing a caller-allocated scratch buffer.
+@budget(max_heap_allocs: 0)
+priv fn budget_rdx_version(s: [u8], flags: KeyFlags, mut scratch: std.bytes.Bytes) -> u64 { rdx_pack(s, flags, 0, 0, mut scratch) }
+
+/// Guards the `.Random` arm of `rdx_pack` with an isolated zero-capacity scratch buffer.
+@budget(max_heap_allocs: 0)
+priv fn budget_rdx_random(s: [u8], flags: KeyFlags, seed: u64) -> u64 {
+    let scratch = std.bytes.Bytes.new()
+    rdx_pack(s, flags, seed, 0, mut scratch)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_rdx_text(s: [u8], flags: KeyFlags, skip: u64) -> u64 { rdx_text(s, flags, skip) }
+
+// Shared fixture and assertion helpers
+priv fn parse_args(words: Vec<str>) -> Options fails { SortFault } { cli_parse_args("bsort", words, 7, CliContext {})? }
+
+priv fn parse_msg_ctx(words: Vec<str>, limits: CliContext) -> str {
+    try {
+        let _ = cli_parse_args("bsort", words, 7, limits)?
+        "<ok>"
+    } catch {
+        SortFault.Usage { msg } | SortFault.OptionError { msg } | SortFault.Io { msg } | SortFault.Choice { msg, .. } => msg,
+        SortFault.Interrupted { .. } => "<interrupted>", SortFault.BrokenPipe => "<broken pipe>",
+    }
+}
+
+priv fn parse_msg(words: Vec<str>) -> str { parse_msg_ctx(words, CliContext {}) }
+
+priv fn parse_key(def: str) -> KeySpec fails { SortFault } { cli_parse_key(def)? }
+
+priv fn eq_bytes(got: [u8], want: str) -> bool {
+    let owned = std.bytes.of_str(want)
+    std.bytes.eq(got, owned.view_of())
+}
+
+priv fn cap_text(v: Vec<u8>) -> str { v.to_str() ?? "<non-utf8>" }
+
+priv fn os_path(s: str) -> std.path.OsPath { std.path.OsPath.from_str(s) }
+
+priv fn opt_path_eq(o: Option<std.path.OsPath>, want: str) -> bool { o is .Some(p) && p == os_path(want) }
+
+priv fn line_rec(key: u64, off: u32, len: u32) -> LineRec { LineRec { key, off, len } }
+
+priv fn run_head(key: u64, slot: u64) -> RunHead { RunHead { key, slot } }
+
+priv fn stdin_reader(move raw: std.bytes.Bytes, lo: u64, hi: u64, next: u64) -> RunReader { RunReader { src: .Stdin, bytes: move raw, lo, hi, next, eof: true } }
+
+priv fn push_stdin_bytes(data: [u8], lo: u64, hi: u64, next: u64, mut rs: Vec<RunReader>) {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    b.push_bytes(data)
+    rs.push(stdin_reader(move b, lo, hi, next))
+}
+
+priv fn bytes_from_str(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+/// Parses UTF-8 `words` into `Options` for tests, wrapping `cli_parse_raw_args`.
+priv fn cli_parse_args(
+    prog: str,
+    words: Vec<str>,
+    seed: u64,
+    limits: CliContext,
+) -> Options fails { SortFault } {
+    let raw = cli_raw_of_words(words.view_of())
+    cli_parse_raw_args(prog, raw.view_of(), seed, limits)?
+}
+
+priv fn cli_raw_of_words(words: [str]) -> Vec<std.bytes.Bytes> {
+    let out = Vec.with_capacity<std.bytes.Bytes>(words.len())
+    for w in words {
+        out.push(bytes_from_str(w))
+    }
+    out
+}
+
+/// Count and index one delimiter-aligned slice.
+priv fn rdx_index(data: [u8], lo: u64, hi: u64, delim: u8, plan: Primary) -> Stripe {
+    rdx_index_counted(data, lo, hi, delim, plan, rdx_count(data[lo..hi], delim))
+}
+
+/// Returns `data`'s records in reverse order, appending `delim` if the final record is
+/// unterminated.
+priv fn eng_gather_rev(data: [u8], delim: u8) -> std.bytes.Bytes {
+    if data.len() == 0 { return std.bytes.Bytes.new() }
+    let need = data.len() + 1
+    let out = std.bytes.Bytes.zeroed(need)
+    let written = {
+        let dst = out.slice_mut(0, need)
+        eng_gather_rev_into(data, 0, data.len(), delim, mut dst)
+    }
+    out.truncate(written)
+    out
+}
+
+/// Runs `bsort` on UTF-8 `words` for tests without re-raising a caught signal against the
+/// host process.
+priv fn exec_words(words: Vec<str>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Signals,
+    std.os.Libc,
+    std.tasks.Tasks,
+    DarwinHostMem,
+} {
+    let (code, _) = exec_with_prog_status(CLI_PROG, words)
+    code
+}
+
+/// Runs `bsort` on UTF-8 `words` for tests and returns its status with any caught signal.
+priv fn exec_with_prog_status(
+    prog: str,
+    words: Vec<str>,
+) -> (u8, Option<i32>) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Signals,
+    std.os.Libc,
+    std.tasks.Tasks,
+    DarwinHostMem,
+} {
+    let raw = cli_raw_of_words(words.view_of())
+    exec_raw_with_prog_status(prog, raw.view_of())
+}
+
+priv fn set_str(s: str, mut b: std.bytes.Bytes) {
+    b.clear()
+    b.push_str(s)
+}
+
+priv fn wrap_stripe(move rows: Vec<LineRec>, move ends: Vec<u64>, min: u64, max: u64, nul: NulHint) -> Vec<Stripe> {
+    let out: Vec<Stripe> = []
+    out.push(Stripe { rows: move rows, ends: move ends, min, max, has_nul: nul is .MayNul })
+    out
+}
+
+priv fn cmp_pair(kind: CmpKind, a: str, b: str) -> std.Ordering {
+    let x = std.bytes.of_str(a)
+    let y = std.bytes.of_str(b)
+    let xv = x.view_of()
+    let yv = y.view_of()
+    match kind {
+        .Byte => cmp_bytes_fast(xv, yv), .Fold => cmp_bytes_fold_fast(xv, yv), .Num => cmp_numeric(xv, yv),
+        .Gen => cmp_general_numeric(xv, yv), .Human => cmp_human_numeric(xv, yv, false),
+        .Version => cmp_version(xv, yv), .Month => cmp_month(xv, yv),
+    }
+}
+
+priv fn num_key_of(s: str, path: NumPath) -> u64 {
+    let b = std.bytes.of_str(s)
+    match path { .Exact => rdx_number(b.view_of()), .Fast => rdx_number_fast(b.view_of()) }
+}
+
+priv fn radix_raw(data: [u8], opts: Options) -> Vec<u8> needs { std.tasks.Tasks } {
+    let delim = types_delim(opts)
+    let stripes: Vec<Stripe> = match move rdx_sort(data, opts, 1) {
+        .Input => {
+            let out = std.bytes.Bytes.with_capacity(data.len() + 1)
+            out.push_bytes(data)
+            if data.len() > 0 && data[data.len() - 1] != delim { out.push_byte(delim) }
+            return out.into_vec()
+        },
+        .Reversed { .. } => {
+            return eng_gather_rev(data, delim).into_vec()
+        },
+        .Indexed { stripes } => move stripes,
+    }
+    let out = std.bytes.Bytes.with_capacity(data.len() + 1)
+    for st in stripes {
+        for row in st.rows {
+            out.push_bytes(rdx_line(data, row))
+            out.push_byte(delim)
+        }
+    }
+    out.into_vec()
+}
+
+priv fn assert_radix_str(text: str, words: Vec<str>, want: str) needs { std.r#test.Asserts, std.tasks.Tasks } fails { SortFault } {
+    let opts = parse_args(words)?
+    let raw = std.bytes.of_str(text)
+    let got = radix_raw(raw.view_of(), opts)
+    assert eq_bytes(got.view_of(), want)
+}
+
+/// Reference stable insertion sort driven by `cmp_lines_full` (and `cmp_lines_keys_only`
+/// when `opts.unique` is set), used as a differential oracle against `rdx_sort`.
+priv fn cmp_sort_raw(data: [u8], opts: Options) -> Vec<u8> {
+    let delim = types_delim(opts)
+    let recs: Vec<LineRec> = []
+    let start: u64 = 0
+    while start < data.len() {
+        let hit = std.bytes.find_byte(data, start, data.len(), delim)
+        recs.push(line_rec(0, start.to_u32(), (hit - start).to_u32()))
+        start = if hit < data.len() { hit + 1 } else { data.len() }
+    }
+    for i in 1..recs.len() {
+        let cur = recs[i]
+        let j = i
+        while j > 0 && (cmp_lines_full(data, recs[j - 1], cur, opts) is .Greater) {
+            recs[j] = recs[j - 1]
+            j -= 1
+        }
+        recs[j] = cur
+    }
+    let out = std.bytes.Bytes.with_capacity(data.len() + 1)
+    let have_prev = false
+    let prev_rec = rdx_blank()
+    for rec in recs {
+        if opts.unique && have_prev && (cmp_lines_keys_only(data, prev_rec, rec, opts) is .Equal) { continue }
+        out.push_bytes(rdx_line(data, rec))
+        out.push_byte(delim)
+        prev_rec = rec
+        have_prev = true
+    }
+    out.into_vec()
+}
+
+priv fn assert_radix_eq_cmp(data: [u8], opts: Options) needs { std.r#test.Asserts, std.tasks.Tasks } {
+    let got = radix_raw(data, opts)
+    let want = cmp_sort_raw(data, opts)
+    assert std.bytes.eq(got.view_of(), want.view_of())
+}
+
+/// Independent oracle for GNU `-d`/`-i`/`-f` byte filtering and folding. Calls no bsort helpers.
+priv fn scalar_normalize_byte(c: u8, flags: KeyFlags) -> Option<u8> {
+    let is_dict = c == ' ' || c == '\t' || c == '\n' || std.text.is_ascii_alnum(c)
+    let keep = if flags.dictionary { is_dict } else if flags.ignore_nonprinting { c >= ' ' && c <= '~' } else { true }
+    if !keep { return .None }
+    .Some(if flags.ignore_case { std.text.ascii_upper(c) } else { c })
+}
+
+/// Independent oracle for ASCII case-folded byte comparison. Calls no bsort helpers.
+priv fn scalar_fold_cmp(a: [u8], b: [u8]) -> std.Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let ca = std.text.ascii_upper(a[i])
+        let cb = std.text.ascii_upper(b[i])
+        if ca != cb { return ca.cmp(cb) }
+    }
+    a.len().cmp(b.len())
+}
+
+/// Record scan returning `(line_no, lo, hi)` for the first disorder under `opts`.
+/// Delegates record comparison to `cmp_slices_full`, which defines `bsort`'s ordering contract.
+priv fn scalar_first_disorder(data: [u8], opts: Options) -> Option<(u64, u64, u64)> {
+    let delim = types_delim(opts)
+    let start: u64 = 0
+    let line_no: u64 = 0
+    let has_prev = false
+    let prev_lo: u64 = 0
+    let prev_hi: u64 = 0
+    while start < data.len() {
+        let hit = std.bytes.find_byte(data, start, data.len(), delim)
+        line_no += 1
+        if has_prev {
+            let ord = cmp_slices_full(data[prev_lo..prev_hi], data[start..hit], opts)
+            if (ord is .Greater) || (opts.unique && (ord is .Equal)) { return .Some((line_no, start, hit)) }
+        }
+        has_prev = true
+        prev_lo = start
+        prev_hi = hit
+        start = if hit < data.len() { hit + 1 } else { data.len() }
+    }
+    .None
+}
+
+priv fn capture_in_tasks(words: Vec<str>, input: str) -> (u8, str, str) needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    provide { std.sys.Signals.Test, FallbackDarwinHostMem, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(input)
+        let code = exec_words(words)
+        (code, cap_text(std.sys.Stdio.Capture.stdout_bytes()), cap_text(std.sys.Stdio.Capture.stderr_bytes()))
+    }
+}
+
+priv fn capture_words(words: Vec<str>, input: str) -> (u8, str, str) needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { capture_in_tasks(words, input) }
+}
+
+priv fn assert_ok_status(code: u8, err: str) needs { std.r#test.Asserts } {
+    assert code == 0
+    assert err == ""
+}
+
+priv fn assert_cap_ok(words: Vec<str>, input: str, want: str) needs { std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let (code, out, err) = capture_words(words, input)
+    assert_ok_status(code, err)
+    assert out == want
+}
+
+priv fn assert_cap_ok_width(w: u64, words: Vec<str>, input: str, want: str) needs { std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let (code, out, err) = provide { std.tasks.Tasks = FixedWidthTasks(w) } { capture_in_tasks(words, input) }
+    assert_ok_status(code, err)
+    assert out == want
+}
+
+priv fn assert_cap_err(words: Vec<str>, input: str, want_code: u8, want_err: str) needs { std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let (code, out, err) = capture_words(words, input)
+    assert code == want_code
+    assert out == ""
+    assert err == want_err
+}
+
+priv fn capture_check(data: [u8], opts: Options) -> (u8, str) needs { std.os.Libc, std.tasks.Tasks } {
+    provide { std.sys.Stdio.Capture } {
+        let code = eng_check_data(data, "-", opts)
+        (code, cap_text(std.sys.Stdio.Capture.stderr_bytes()))
+    }
+}
+
+priv fn capture_ext(op: ExtOp, opts: Options) -> (Vec<u8>, u64) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
+    provide { std.sys.Signals.Test, FallbackDarwinHostMem, std.sys.Stdio.Capture } {
+        let watch: Option<std.sys.SignalWatcher> = .None
+        defer { sig_close_quiet(move watch) }
+        let sink = io_sink_stdout()
+        let n_temps: u64 = 0
+        {
+            errdefer io_sink_close_quiet(move sink)
+            match op {
+                .MergeQueue => {
+                    let temps = ext_temp_set(opts)
+                    defer { ext_remove_files(temps) }
+                    ext_merge_queue(opts.files.clone(), opts, mut temps, mut sink, watch)?
+                    n_temps = temps.names.len()
+                },
+                .MergeFiles => ext_merge_files(opts, mut sink, watch)?,
+                .SortExternal => ext_sort_external(opts, .None, mut sink, watch)?,
+            }
+        }
+        io_sink_finish(move sink)?
+        (std.sys.Stdio.Capture.stdout_bytes(), n_temps)
+    }
+}
+
+priv fn write_raw(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    std.sys.Fs.write_all(fd, data)?
+}
+
+priv fn make_tmp_sub(td: std.r#test.TempDir, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = td.join(name)?
+    std.sys.Fs.create_dir(dir)?
+    dir
+}
+
+priv fn help_delim(b: u8) -> bool { b == ' ' || b == '\n' || b == ',' || b == '=' }
+
+priv fn help_has_token(tok: str) -> bool {
+    let n = CLI_HELP_TEXT.len()
+    let m = tok.len()
+    let at: u64 = 0
+    while at + m <= n {
+        let .Some(hit) = std.text.find_sub_in(CLI_HELP_TEXT, at, n, tok) else { return false }
+        let lb = if hit == 0 { ' ' } else { CLI_HELP_TEXT.byte(hit - 1) }
+        let rb = if hit + m == n { ' ' } else { CLI_HELP_TEXT.byte(hit + m) }
+        if help_delim(lb) && help_delim(rb) { return true }
+        at = hit + 1
+    }
+    false
+}
+
+priv fn run_tool(prog: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    try { std.sys.Process.run_status(cmd)?.status is .Code { code: 0 } } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn make_spill_text(count: u64) -> (str, str) {
+    let uns = std.text.with_capacity(count * 24)
+    let srt = std.text.with_capacity(count * 24)
+    for i in 0..count {
+        uns.push_u64(100_000 + count - 1 - i)
+        uns.push(" payload-line-data\n")
+        srt.push_u64(100_000 + i)
+        srt.push(" payload-line-data\n")
+    }
+    (uns, srt)
+}
+
+priv fn make_u64_lines(lo: u64, hi: u64, order: RowOrder, width: u64, end: LineEnd) -> std.bytes.Bytes {
+    let n = hi - lo
+    let buf = std.bytes.Bytes.with_capacity(n * 8)
+    for i in 0..n {
+        let v = match order { .Asc => lo + i, .Desc => hi - 1 - i }
+        if width > 0 { push_padded_u64(v, width, mut buf) } else { buf.push_u64(v) }
+        if (end is .Final) || i + 1 < n { buf.push_byte('\n') }
+    }
+    buf
+}
+
+priv fn push_padded_u64(v: u64, width: u64, mut out: std.bytes.Bytes) {
+    let digits = std.text.decimal_len(v)
+    if digits < width { out.resize(out.len() + (width - digits), '0') }
+    out.push_u64(v)
+}
+
+priv fn make_key_rows(n: u64, prefix: str, digits: u64, suffix: str, order: RowOrder, end: LineEnd) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(n * (prefix.len() + digits + suffix.len() + 1))
+    for i in 0..n {
+        buf.push_str(prefix)
+        push_padded_u64(match order { .Asc => i, .Desc => n - 1 - i }, digits, mut buf)
+        buf.push_str(suffix)
+        if (end is .Final) || i + 1 < n { buf.push_byte('\n') }
+    }
+    buf
+}
+
+priv fn push_rep_line(ch: u8, count: u64, mut buf: std.bytes.Bytes) {
+    buf.resize(buf.len() + count, ch)
+    buf.push_byte('\n')
+}
+
+priv fn make_par_span(head_ch: u8, tail_row: str) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(640_100)
+    push_rep_line(head_ch, 600_000, mut buf)
+    for _ in 0..1_000 { buf.push_str(tail_row) }
+    buf
+}
+
+priv fn assert_flags_eq(got: KeyFlags, want: KeyFlags) needs { std.r#test.Asserts } {
+    assert got.mode == want.mode
+    assert got.reverse == want.reverse
+    assert got.ignore_case == want.ignore_case
+    assert got.ignore_blanks_start == want.ignore_blanks_start
+    assert got.ignore_blanks_end == want.ignore_blanks_end
+    assert got.dictionary == want.dictionary
+    assert got.ignore_nonprinting == want.ignore_nonprinting
+    assert got.has_local_opts == want.has_local_opts
+}
+
+priv fn assert_gen_eq(a: General, b: General) needs { std.r#test.Asserts } {
+    assert a.hi == b.hi
+    assert a.lo == b.lo
+}
+
+priv fn assert_four_cuts(cuts: [u64]) -> u64 needs { std.r#test.Asserts } {
+    assert cuts[1] % 40 == 0
+    assert cuts[1] > 0
+    assert cuts[2] > cuts[1]
+    assert cuts[3] > cuts[2]
+    cuts[1] / 40
+}
+
+priv fn assert_span_vals(sp: Span, lo: u64, hi: u64) needs { std.r#test.Asserts } {
+    assert sp.lo == lo
+    assert sp.hi == hi
+}
+
+priv fn assert_span_eq(a: Span, b: Span) needs { std.r#test.Asserts } { assert_span_vals(a, b.lo, b.hi) }
+
+priv fn assert_opt_span(got: Option<Span>, lo: u64, hi: u64) needs { std.r#test.Asserts } {
+    match got { .Some(sp) => assert_span_vals(sp, lo, hi), .None => std.r#test.fail_msg("expected Some(Span)") }
+}
+
+priv fn assert_repack_const(st: RepackStats, got_key: u64, want_key: u64, min_len: u64, max_len: u64) needs { std.r#test.Asserts } {
+    assert got_key == want_key
+    assert st.min_k == want_key
+    assert st.max_k == want_key
+    assert st.min_len == min_len
+    assert st.max_len == max_len
+    assert st.sorted_k
+}
+
+priv fn assert_empty_stripe(st: Stripe) needs { std.r#test.Asserts } {
+    assert st.rows.len() == 0
+    assert st.ends.len() == 0
+    assert st.min == std.u64.MAX
+    assert st.max == 0
+    assert st.has_nul
+}
+
+priv fn assert_sorted_recs(rows: [LineRec]) needs { std.r#test.Asserts } {
+    for i in 1..rows.len() {
+        assert rows[i - 1].key <= rows[i].key
+        if rows[i - 1].key == rows[i].key { assert rows[i - 1].off < rows[i].off }
+    }
+}
+
+priv fn assert_recs_eq(got: [LineRec], want: [LineRec]) needs { std.r#test.Asserts } {
+    assert got.len() == want.len()
+    for i in 0..got.len() {
+        assert got[i].key == want[i].key
+        assert got[i].off == want[i].off
+        assert got[i].len == want[i].len
+    }
+}
+
+priv fn assert_offs_eq(rows: [LineRec], want: [u32]) needs { std.r#test.Asserts } {
+    assert rows.len() == want.len()
+    for i in 0..rows.len() { assert rows[i].off == want[i] }
+}
+
+priv fn expect_indexed(move run: SortedRun) -> Vec<Stripe> needs { std.r#test.Asserts } {
+    match move run {
+        .Indexed { stripes } => move stripes,
+        .Input | .Reversed { .. } => {
+            std.r#test.fail_msg("expected Indexed run")
+            []
+        },
+    }
+}
+
+priv fn assert_reversed_workers(run: SortedRun, want: u64) needs { std.r#test.Asserts } {
+    match run { .Reversed { workers } => assert workers == want, .Input | .Indexed { .. } => std.r#test.fail_msg("expected Reversed run") }
+}
+
+priv fn assert_indexed_count(move run: Option<SortedRun>, want: u64) needs { std.r#test.Asserts } {
+    match move run {
+        .Some(.Indexed { stripes }) => {
+            let tot: u64 = 0
+            for st in stripes { tot += st.rows.len() }
+            assert tot == want
+        },
+        .Some(.Input) | .Some(.Reversed { .. }) | .None => std.r#test.fail_msg("expected Some(Indexed) run"),
+    }
+}
+
+priv fn assert_key_span(data: [u8], line_len: u64, def: str, sep: Option<u8>, lo: u64, hi: u64, want: str) needs { std.r#test.Asserts } fails { SortFault } {
+    let sp = key_extract(data, 0, line_len, parse_key(def)?, sep)
+    assert_span_vals(sp, lo, hi)
+    assert eq_bytes(data[sp.lo..sp.hi], want)
+}
+
+priv fn assert_balance_clamp(workers: u64, mask: u64) needs { std.r#test.Asserts, std.tasks.Tasks } {
+    let rc: Vec<LineRec> = Vec.with_capacity(65_537)
+    for i in 0..65_537 { rc.push(line_rec(0x0100_0000_0000_0000 + ((i & mask) << 40), i.to_u32(), 1)) }
+    let oc = rdx_transpose_balance(wrap_stripe(move rc, [0, 65_537], 0, std.u64.MAX, .MayNul), workers)
+    assert oc.len() >= 2
+    assert oc.len() <= ENG_MAX_WORKERS
+    let tot: u64 = 0
+    for st in oc {
+        let rn = st.rows.len()
+        assert st.ends.len() >= 2
+        assert st.ends[0] == 0
+        assert st.ends[st.ends.len() - 1] == rn
+        tot += rn
+    }
+    assert tot == 65_537
+}
+
+priv fn assert_in_place_run(op: InPlaceOp, out_path: str, in_path: str, want_ino: u64, tmpdir: str, check_path: str, mode_chk: ModeCheck, sorted: str) needs { std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let args: Vec<str> = match op {
+        .Spill => ["-S", "64K", "-T", tmpdir.clone(), "-o", out_path.clone(), in_path.clone()],
+        .Merge => ["-m", "-T", tmpdir.clone(), "-o", out_path.clone(), in_path.clone()],
+    }
+    assert_cap_ok(args, "", "")
+    let st = std.sys.Fs.stat(check_path)?
+    assert st.inode == want_ino
+    if mode_chk is .Private600 { assert (st.mode & 511) == 384 }
+    assert std.sys.Fs.read_text(check_path)? == sorted
+    assert std.sys.Fs.list(tmpdir)?.len() == 0
+}
+
+priv fn assert_par_ok(args: Vec<str>, out_path: str, want: [u8]) needs { std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let pw = std.num.max(4, std.tasks.Tasks.width())
+    let (code, _, err) = provide { std.tasks.Tasks = FixedWidthTasks(pw) } { capture_in_tasks(args, "") }
+    assert_ok_status(code, err)
+    let got = std.sys.Fs.read(out_path)?
+    assert std.bytes.eq(got.view_of(), want)
+}
+
+priv fn assert_par_sort_eq(f_in: str, f_out: str, data: [u8], want: [u8]) needs { std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    write_raw(f_in, data)?
+    std.sys.write_text(f_out, "sentinel\n")?
+    assert_par_ok(["--parallel=4", "-o", f_out.clone(), f_in.clone()], f_out, want)?
+}
+
+priv fn assert_par_check_pair(path: str, flags: [str], expect: CheckExpect, want_tag: str) needs { std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let w1: Vec<str> = ["--parallel=1", "-c"]
+    let w4: Vec<str> = ["--parallel=4", "-c"]
+    for fl in flags {
+        w1.push(fl.clone())
+        w4.push(fl.clone())
+    }
+    w1.push(path.clone())
+    w4.push(path.clone())
+    let (c1, _, e1) = capture_in_tasks(w1, "")
+    let pw = std.num.max(4, std.tasks.Tasks.width())
+    let (c4, _, e4) = provide { std.tasks.Tasks = FixedWidthTasks(pw) } { capture_in_tasks(w4, "") }
+    match expect {
+        .Sorted => {
+            assert_ok_status(c1, e1)
+            assert_ok_status(c4, e4)
+        },
+        .Disorder => {
+            assert c1 == 1
+            assert c4 == 1
+            assert e1 == e4
+            assert e4.contains(want_tag)
+        },
+    }
+}
+
+priv fn assert_mutated_check(path: str, base: [u8], i1: u64, i2: u64, val: u8, num_fl: [str], plain_exp: CheckExpect, num_exp: CheckExpect, tag: str) needs { std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let copy = std.slice.to_vec(base)
+    copy[i1] = val
+    copy[i2] = val
+    write_raw(path, copy.view_of())?
+    let empty_fl: [str; 0] = []
+    assert_par_check_pair(path, empty_fl, plain_exp, tag)
+    assert_par_check_pair(path, num_fl, num_exp, tag)
+}
+
+// Data-driven contract tables
+priv const SHORT_MODE_CASES: [(str, SortMode); 6] = [("-nr", .Numeric), ("-g", .GeneralNumeric), ("-h", .HumanNumeric), ("-M", .Month), ("-V", .Version), ("-R", .Random)]
+
+priv const SORT_WORD_CASES: [(str, SortMode); 6] = [("--sort=numeric", .Numeric), ("--sort=general-numeric", .GeneralNumeric), ("--sort=human-numeric", .HumanNumeric), ("--sort=month", .Month), ("--sort=version", .Version), ("--sort=random", .Random)]
+
+priv const CHECK_MODE_CASES: [(str, CheckMode); 6] = [("-c", .Diagnose), ("-C", .Quiet), ("--check", .Diagnose), ("--check=quiet", .Quiet), ("--check=silent", .Quiet), ("--check=diagnose-first", .Diagnose)]
+
+priv const BUF_SIZE_CASES: [(str, u64); 5] = [("1K", 1024), ("2M", 2_097_152), ("1G", 1_073_741_824), ("3", 3072), ("7b", 7)]
+
+priv const BUF_SIZE_ERRS: [(str, str); 3] = [("1X", "invalid suffix in -S argument '1X'"), ("", "invalid -S argument ''"), ("12KB", "invalid suffix in -S argument '12KB'")]
+
+priv const MAX_BATCH_CASES: [(u64, u64); 8] = [(0, 0), (6, 0), (7, 1), (8, 2), (10, 4), (21, 15), (22, 16), (1024, 1018)]
+
+priv const PARSE_ERRS_1: [(str, str); 23] = [
+    ("--sort=bogus", "invalid argument 'bogus' for '--sort'"), ("--check=bogus", "invalid argument 'bogus' for '--check'"), ("--parallel=0", "number in parallel must be nonzero"), ("--parallel=x", "invalid --parallel argument 'x'"),
+    ("--batch-size=1", "invalid --batch-size argument '1'\nbsort: minimum --batch-size argument is '2'"), ("--batch-size=x", "invalid --batch-size argument 'x'"), ("--ver", "option '--ver' is ambiguous; possibilities: '--version-sort' '--version'"),
+    ("--i", "option '--i' is ambiguous; possibilities: '--ignore-leading-blanks' '--ignore-case' '--ignore-nonprinting'"), ("-k0", "field number is zero: invalid field specification '0'"), ("-k1.0", "character offset is zero: invalid field specification '1.0'"),
+    ("-k1x", "stray character in field spec: invalid field specification '1x'"), ("-k1,", "invalid number after ',': invalid count at start of ''"), ("-k1.", "invalid number after '.': invalid count at start of ''"), ("-k1,0", "field number is zero: invalid field specification '1,0'"),
+    ("-k1,2ng", "options '-gn' are incompatible"), ("-k1,2Mg", "options '-gM' are incompatible"), ("-cC", "options '-cC' are incompatible"), ("-Y", "invalid option -- 'Y'"), ("--nope", "unrecognized option '--nope'"),
+    ("--help=x", "option '--help' doesn't allow an argument"), ("-k", "option requires an argument -- 'k'"), ("-S", "option requires an argument -- 'S'"), ("--output", "option '--output' requires an argument"),
+]
+
+priv const PARSE_ERRS_2: [(str, str, str); 7] = [("-t", "", "empty tab"), ("-t", "ab", "multi-character tab 'ab'"), ("-t,", "-t;", "incompatible tabs"), ("-n", "-g", "options '-gn' are incompatible"), ("-M", "-V", "options '-MV' are incompatible"), ("-R", "-n", "options '-nR' are incompatible"), ("-M", "-d", "options '-dM' are incompatible")]
+
+priv const PARSE_ERRS_3: [(str, str, str, str); 4] = [("-c", "a", "b", "extra operand 'b' not allowed with -c"), ("-C", "a", "b", "extra operand 'b' not allowed with -C"), ("-C", "-o", "f", "options '-Co' are incompatible"), ("-c", "-o", "f", "options '-co' are incompatible")]
+
+priv const CMP_ORDER_CASES: [(CmpKind, str, str, std.Ordering); 82] = [
+    (.Byte, "abc", "abd", .Less), (.Byte, "ab", "abc", .Less), (.Byte, "abc", "abc", .Equal), (.Byte, "b", "a", .Greater), (.Byte, "aaaaaaaa", "aaaaaaab", .Less), (.Fold, "a", "A", .Equal), (.Fold, "aB", "Ab", .Equal), (.Fold, "abc", "ABD", .Less),
+    (.Num, "9", "10", .Less), (.Num, "10", "9", .Greater), (.Num, "1.5", "1.6", .Less), (.Num, "1.50", "1.5", .Equal), (.Num, "100", "99", .Greater), (.Num, "0", "-0", .Equal), (.Num, "-0.0", "0.000", .Equal), (.Num, "abc", "0", .Equal),
+    (.Num, "+5", "0", .Equal), (.Num, "-", ".", .Equal), (.Num, "abc", "1", .Less), (.Num, "-2", "-1", .Less), (.Num, "-1", "0", .Less), (.Num, "-2.5", "-2.4", .Less), (.Num, "-1", "1", .Less),
+    (.Gen, "abc", "nan", .Less), (.Gen, "nan", "-inf", .Less), (.Gen, "-inf", "-1", .Less), (.Gen, "-1", "0", .Less), (.Gen, "0", "1", .Less), (.Gen, "1", "inf", .Less), (.Gen, "Infinity", "inf", .Equal), (.Gen, "0x10", "16", .Equal),
+    (.Gen, "0x1p4", "16", .Equal), (.Gen, "0x10", "0x11", .Less), (.Gen, "1e3", "1000", .Equal), (.Gen, "1e3", "1001", .Less), (.Gen, "0x", "0", .Equal), (.Gen, "-0", "0", .Equal), (.Gen, "NAN", "nan", .Equal),
+    (.Gen, "9007199254740993", "9007199254740992", .Greater), (.Gen, "18446744073709551616", "18446744073709551617", .Equal), (.Gen, "1.000000000000000000054", "1", .Equal), (.Gen, "1.000000000000000000055", "1", .Greater),
+    (.Gen, "1e500", "2e400", .Greater), (.Gen, "1e-4000", "0", .Greater), (.Gen, "0x1p-16445", "0", .Greater), (.Gen, "0x1p-16446", "-0", .Equal), (.Gen, "0x1.0000000000000001p-16446", "0", .Equal),
+    (.Gen, "0x1.00000000000000001p-16446", "0", .Greater), (.Gen, "0x1p16384", "inf", .Equal), (.Gen, "-nan", "NaN", .Less), (.Gen, "nan(23)", "+NAN", .Equal),
+    (.Human, "0", "1K", .Less), (.Human, "999", "1K", .Less), (.Human, "1K", "1M", .Less), (.Human, "1M", "1G", .Less), (.Human, "-1K", "-999", .Less), (.Human, "-1M", "-1K", .Less), (.Human, "1K", "1.5K", .Less), (.Human, "2k", "2K", .Equal), (.Human, "2K", "10K", .Less), (.Human, "1.5M", "1M", .Greater),
+    (.Version, ".", "..", .Less), (.Version, "..", "a", .Less), (.Version, ".a", "a", .Less), (.Version, ".", ".", .Equal), (.Version, "a", ".", .Greater), (.Version, "a~", "a", .Less), (.Version, "a~~", "a~", .Less), (.Version, "a~", "a0", .Less), (.Version, "1.9", "1.10", .Less), (.Version, "file-1.2", "file-1.10", .Less),
+    (.Version, "a1", "a01", .Equal), (.Version, "x2y", "x10y", .Less), (.Version, "a.tar", "a.tar.gz", .Less), (.Version, "a", "a.tar", .Less), (.Version, "a.tar.gz", "b.tar.gz", .Less), (.Version, "app-1.0", "app-1.0.1", .Less),
+    (.Month, "JAN", "FEB", .Less), (.Month, "DEC", "JAN", .Greater), (.Month, "zzz", "JAN", .Less), (.Month, "dec", "nov", .Greater), (.Month, "January", "JAN", .Equal),
+]
+
+priv const UNIT_LUT_PINS: [(u8, u8, u8); 15] = [('k', 1, 1), ('K', 1, 1), ('m', 0, 2), ('M', 2, 2), ('G', 3, 3), ('T', 4, 4), ('P', 5, 5), ('E', 6, 6), ('Z', 7, 7), ('Y', 8, 8), ('R', 9, 9), ('Q', 10, 10), (0, 0, 0), (0xff, 0, 0), ('x', 0, 0)]
+
+priv const VER_CODE_PINS: [(u8, u8); 5] = [('0', 0), ('9', 0), ('~', 5), ('.', 174), (0xff, 255)]
+
+priv const NUM_EXACT_CASES: [str; 12] = ["0", "-0", "0.0", "-0.0000", "0.000000", "1", "01", "1.0000", "-1.0000", "42", "99999999999999", "-99999999999999"]
+
+priv const NUM_ORDERED_CASES: [str; 14] = ["-100000000000000", "-99999999999999.99991", "-99999999999999.9999", "-1.0001", "-1.00001", "-1.0000", "-0.00001", "0", "0.00001", "1.0000", "1.00001", "1.0001", "99999999999999.9999", "100000000000000"]
+
+priv const NUM_FAST_CASES: [str; 25] = ["", "-", "0", "-0", "7", "-42", "00000000", "99999999", "-99999999", "12345678", "123456789", "-1234567890", "99999999999999", "-9999999999999", "123456789012345", "1234567/", "1234567:", "1234567.", "1234567 ", "1234567a", "/1234567", "1234:678", " 12345678", "+12345678", "12345678.5"]
+
+priv const GEN_DEC_CASES: [str; 12] = ["0", "0.0000000000000000000", "9999999999999999999", "18446744073709551615", "18446744073709551616", "1.18973149535723176502e4932", "3.36210314311209350626e-4932", "1e5000", "1e-5000", "0.5", "2.71828182845904523536", "3.14159265358979323846e-100"]
+
+priv const HUMAN_KEY_INPUTS: [str; 22] = ["-999999999999999999Q", "-10E", "-2.5G", "-1.50001G", "-1.5G", "-1024M", "-10K", "-1k", "-0.0001", "-0.0", "0", "0.0000", "abc", "", "-", "  +5", "0.00001", "1023", "1k", "1K", "1.5M", "999999999999999999Q"]
+
+priv const MONTH_TOP3_CASES: [(u64, u64); 16] = [(0x4a_41_4e, 1), (0x6a_61_6e, 1), (0x46_45_42, 2), (0x4d_41_52, 3), (0x41_50_52, 4), (0x4d_41_59, 5), (0x4a_55_4e, 6), (0x4a_55_4c, 7), (0x41_55_47, 8), (0x53_45_50, 9), (0x4f_43_54, 10), (0x4e_4f_56, 11), (0x44_45_43, 12), (0xca_41_4e, 0), (0x2a_41_4e, 0), (0, 0)]
+
+priv const VERSION_0_CASES: [str; 13] = ["", ".", "..", "...", ".a", ".tar.gz", "a.tar.gz", "pkg-001.2.3~rc1.tar.gz", "pkg-1.0.0.whl", "pkg-123456789012345678901234567890123456789012345678901234567890", "a0", "a0~", "v1.2.3.alpha.4"]
+
+priv const VERSION_ANCHOR_CASES: [str; 12] = ["pkg00-12.34.567.tar.gz", "pkg00-12.34.567.tar", "pkg00-12.34.567", "pkg00-00.2~rc1.deb", "pkg00-001.2", "a.tar.gz", "a.tar-1.2", "a.tar.1", "a.tar..gz", ".hidden-1.2", "pkg00-1", "a"]
+
+priv const COPY_REV_LENS: [u64; 17] = [0, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 96, 130]
+
+priv const FOLD_EDGE_LENS: [u64; 12] = [0, 1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 40]
+
+priv const TILE_END_CASES: [(u64, u64, u64); 8] = [(3, 100, 3), (99, 100, 3), (0, 0, 0), (0, 10, 0), (0, 11, 1), (0, 31, 1), (0, 32, 2), (0, 96, 3)]
+
+priv const RADIX_1FLAG_CASES: [(str, str, str); 8] = [
+    ("-r", "b\na\nc\n", "c\nb\na\n"), ("-f", "B\na\nA\nb\n", "A\na\nB\nb\n"), ("-n", "10\n9\n100\n-2\n", "-2\n9\n10\n100\n"), ("-n", "5abc\n5\n4\n", "4\n5\n5abc\n"),
+    ("-n", "1000000000000000000000000000000\n999999999999999999999999999999\n", "999999999999999999999999999999\n1000000000000000000000000000000\n"),
+    ("-k1,1", "b 2\nb 1\na 9\n", "a 9\nb 1\nb 2\n"), ("-k1,1r", "b 1\na 2\nc 3\n", "c 3\nb 1\na 2\n"), ("-k1,1", "b 1\na 1\nb 0\n", "a 1\nb 0\nb 1\n"),
+]
+
+priv const EXEC_1FLAG_CASES: [(str, str, str); 10] = [
+    ("--version", "", "bsort 0.1.1\n"), ("-c", "a\nb\nc\n", ""), ("-u", "b\na\na\n", "a\nb\n"), ("-z", "b\0a\0c\0", "a\0b\0c\0"), ("-k1,1", "b 1\na 1\nb 0\n", "a 1\nb 0\nb 1\n"), ("--sort=num", "11\n2", "2\n11\n"),
+    ("-V", "1.10\na.tar.gz\n1.9\n..\na~\n.\na.tar\na\n", ".\n..\n1.9\n1.10\na~\na\na.tar\na.tar.gz\n"), ("-nu", "20.00009b\n20.00001x\n20.00001y\n-1.00001\n-1.00009", "-1.00009\n-1.00001\n20.00001x\n20.00009b\n"),
+    ("-gu", "9007199254740993\n9007199254740992\n1e500\n2e400\n1e-500\n0\n", "0\n1e-500\n9007199254740992\n9007199254740993\n2e400\n1e500\n"), ("-Vu", "a0\na\na01\na1\na0~\na~\na.x\na.tar.gz\n..\n.\n..a\n", ".\n..\n..a\na~\na0~\na0\na.tar.gz\na.x\na01\n"),
+]
+
+priv const SEP_XOR_CASES: [(str, u8, u8, u64); 5] = [
+    (";:x\na;;:y\n", '\n', ':', 0x3b00_0000_0000_0000), ("! x\n", '\n', ' ', 0x2100_0000_0000_0000), ("}|x\n", '\n', '|', 0x7d00_0000_0000_0000), ("\u{8}\tx\n", '\n', '\t', 0x0800_0000_0000_0000), ("\u{b}\nx\0", 0, '\n', 0x0b00_0000_0000_0000),
+]
+
+priv const ALL_MODES: [SortMode; 7] = [.Byte, .Numeric, .GeneralNumeric, .HumanNumeric, .Month, .Version, .Random]
+
+priv const SEED_MONTHS: [str; 14] = ["JAN", "feb", "Mar", "APR", "may", "JUN", "jul", "AUG", "sep", "OCT", "nov", "DEC", "January", "zzz"]
+
+priv const SEED_UNITS: [str; 10] = ["", "k", "K", "m", "M", "G", "T", "P", "E", "Q"]
+
+priv const SEED_GEN_TOKENS: [str; 14] = ["0", "-0", "abc", "nan", "-nan", "NAN", "inf", "-inf", "Infinity", "0x10", "0x1p4", "0x", "1e3", "1.5e-2"]
+
+priv const SEED_VER_SUFFIXES: [str; 6] = ["", ".tar", ".tar.gz", "~rc1", "~", ".1"]
+
+// CLI parsing and option contracts
+test "default options and short or long flags set global ordering modes and blanks" {
+    let o = parse_args([])?
+    assert o.prog_name == "bsort"
+    assert o.global.mode is .Byte
+    assert !o.global.reverse
+    assert !o.global.ignore_case
+    assert !o.global.ignore_blanks_start
+    assert !o.global.ignore_blanks_end
+    assert !o.global.dictionary
+    assert !o.global.ignore_nonprinting
+    assert !o.global.has_local_opts
+    assert o.keys.len() == 0
+    assert o.files.len() == 0
+    assert o.buffer_size == 0
+    assert o.parallel == 0
+    assert o.batch_size == 16
+    assert o.temp_dirs.len() == 0
+    assert o.check is .None
+    assert o.output_path is .None
+    assert !o.merge
+    assert !o.unique
+    assert !o.stable
+    assert !o.zero_terminated
+    assert_flags_eq(parse_args(["-nr"])?.global, KeyFlags { mode: .Numeric, reverse: true })
+    for (flag, mode) in SHORT_MODE_CASES { assert parse_args([flag.clone()])?.global.mode == mode }
+    for (flag, mode) in SORT_WORD_CASES { assert parse_args([flag.clone()])?.global.mode == mode }
+    for (flag, mode) in CHECK_MODE_CASES { assert parse_args([flag.clone()])?.check == mode }
+    assert_flags_eq(parse_args(["-b"])?.global, KeyFlags { ignore_blanks_start: true, ignore_blanks_end: true })
+    assert_flags_eq(parse_args(["-k1,2b"])?.keys[0].flags, KeyFlags { ignore_blanks_end: true, has_local_opts: true })
+    assert_flags_eq(parse_args(["-k2b,3"])?.keys[0].flags, KeyFlags { ignore_blanks_start: true, has_local_opts: true })
+}
+
+test "key specifications parse bounds, offsets, modifiers, inheritance, and leading plus" {
+    assert_flags_eq(parse_args(["-n", "-k2r"])?.keys[0].flags, KeyFlags { reverse: true, has_local_opts: true })
+    assert_flags_eq(parse_args(["-f", "-k1,2b"])?.keys[0].flags, KeyFlags { ignore_blanks_end: true, has_local_opts: true })
+    assert_flags_eq(parse_args(["-n", "-k2"])?.keys[0].flags, KeyFlags { mode: .Numeric })
+    let mixed = parse_args(["-f", "-k1", "-k2n", "-k3,4d"])?
+    assert_flags_eq(mixed.keys[0].flags, KeyFlags { ignore_case: true })
+    assert_flags_eq(mixed.keys[1].flags, KeyFlags { mode: .Numeric, has_local_opts: true })
+    assert_flags_eq(mixed.keys[2].flags, KeyFlags { dictionary: true, has_local_opts: true })
+    let k = parse_args(["-k2.3,4.5n"])?.keys[0]
+    assert k.start_field == 2
+    assert k.start_char == 3
+    assert k.end_field == 4
+    assert k.end_char == 5
+    assert_flags_eq(k.flags, KeyFlags { mode: .Numeric, has_local_opts: true })
+    for (spec, mode) in [("-k1,2M", SortMode.Month), ("-k3V", .Version), ("-k1g", .GeneralNumeric), ("-k1h", .HumanNumeric)] {
+        assert parse_args([spec.clone()])?.keys[0].flags.mode == mode
+    }
+    assert_flags_eq(parse_args(["-k1dfi"])?.keys[0].flags, KeyFlags { dictionary: true, ignore_case: true, ignore_nonprinting: true, has_local_opts: true })
+    let plus = parse_args(["-k", " +2.+1b, +3.0", "--parallel=+2", "-S", "M"])?
+    let pk = plus.keys[0]
+    assert pk.start_field == 2
+    assert pk.start_char == 1
+    assert pk.end_field == 3
+    assert pk.end_char == 0
+    assert_flags_eq(pk.flags, KeyFlags { ignore_blanks_start: true, has_local_opts: true })
+    assert plus.parallel == 2
+    assert plus.buffer_size == 1_048_576
+    assert parse_msg(["-k1.+0"]).starts_with("character offset is zero")
+    assert parse_msg(["-k1 ,1"]).starts_with("stray character")
+    assert parse_msg(["-k999999999999999999999999"]) == "<ok>"
+}
+
+test "field separator, output path, double dash, and lone dash preserve operand semantics" {
+    assert parse_args(["-t,"])?.sep == .Some(',')
+    assert parse_args(["-t", "\\0"])?.sep == .Some(0)
+    assert parse_args(["--field-separator=:"])?.sep == .Some(':')
+    assert parse_args([])?.sep is .None
+    assert parse_args(["-t,", "-t,"])?.sep == .Some(',')
+    let dd = parse_args(["--", "-n", "--help", "-", "-file"])?
+    assert dd.files.len() == 4
+    let dd_wants: [(u64, [u8]); 3] = [(0, b"-n"), (1, b"--help"), (3, b"-file")]
+    for (i, want) in dd_wants { assert dd.files[i].eq_bytes(want) }
+    assert dd.files[2].is_dash()
+    assert !dd.files[3].is_dash()
+    assert dd.global.mode is .Byte
+    assert dd.action is .Run
+    let dash = parse_args(["-"])?
+    assert dash.files.len() == 1
+    assert dash.files[0].is_dash()
+    let lit = parse_args(["./-", "--", "./-"])?
+    assert lit.files.len() == 2
+    for f in lit.files {
+        assert f.eq_bytes(b"./-")
+        assert !f.is_dash()
+    }
+    assert opt_path_eq(parse_args(["-o", "out.txt"])?.output_path, "out.txt")
+    assert opt_path_eq(parse_args(["--output=long.txt"])?.output_path, "long.txt")
+    assert parse_msg(["-o", "a", "-o", "a"]) == "<ok>"
+    assert parse_msg(["-o", "a", "-o", "b"]) == "multiple output files specified"
+}
+
+test "buffer size suffixes, percent denominator, parallel, and batch size validate bounds" {
+    for (arg, want) in BUF_SIZE_CASES { assert parse_args(["-S", arg.clone()])?.buffer_size == want }
+    assert parse_args(["-S", "1K", "-S", "2K"])?.buffer_size == 2048
+    assert parse_args(["-S", "1%"])?.buffer_size == CLI_PHYS_BYTES / 100
+    assert parse_args(["-S", "25%"])?.buffer_size == CLI_PHYS_BYTES / 4
+    for (arg, want) in BUF_SIZE_ERRS { assert parse_msg(["-S", arg.clone()]) == want }
+    assert parse_args(["-S18446744073709551615b"])?.buffer_size == std.u64.MAX
+    assert parse_msg(["-S18446744073709551616b"]).starts_with("invalid suffix")
+    assert parse_args(["--parallel=4"])?.parallel == 4
+    assert parse_args(["--parallel", "3"])?.parallel == 3
+    assert parse_args(["--batch-size=8"])?.batch_size == 8
+}
+
+test "default merge batch size caps at descriptor limit and fails below two" {
+    for (rlim, want) in MAX_BATCH_CASES { assert cli_max_batch(rlim) == want }
+    assert CliContext {}.max_batch == 1018
+    assert cli_parse_args("bsort", [], 7, CliContext {})?.batch_size == 16
+    for (cap, want) in [(16u64, 16u64), (10, 10), (2, 2)] { assert cli_parse_args("bsort", [], 7, CliContext { max_batch: cap })?.batch_size == want }
+    let exp_caps: [(str, u64, u64); 3] = [("--batch-size=4", 10, 4), ("--batch-size=10", 10, 10), ("--batch-size=32", 1018, 32)]
+    for (flag, cap, want) in exp_caps { assert cli_parse_args("bsort", [flag.clone()], 7, CliContext { max_batch: cap })?.batch_size == want }
+    let cap_errs: [(Option<str>, u64, str); 5] = [
+        (.Some("--batch-size=11"), 10, "--batch-size argument '11' too large\nbsort: maximum --batch-size argument with current rlimit is 10"),
+        (.None, 1, "--batch-size argument '2' too large\nbsort: maximum --batch-size argument with current rlimit is 1"),
+        (.None, 0, "--batch-size argument '2' too large\nbsort: maximum --batch-size argument with current rlimit is 0"),
+        (.Some("--batch-size=2"), 1, "--batch-size argument '2' too large\nbsort: maximum --batch-size argument with current rlimit is 1"),
+        (.Some("--batch-size=1"), 1, "invalid --batch-size argument '1'\nbsort: minimum --batch-size argument is '2'"),
+    ]
+    for (flag_opt, cap, want) in cap_errs {
+        let argv: Vec<str> = match flag_opt { .Some(f) => [f.clone()], .None => [] }
+        assert parse_msg_ctx(argv, CliContext { max_batch: cap }) == want
+    }
+    assert cli_parse_args("bsort", ["--help"], 7, CliContext { max_batch: 0 })?.action is .Help
+    assert cli_parse_args("bsort", ["--version"], 7, CliContext { max_batch: 0 })?.action is .Version
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let td = std.r#test.TempDir.with_prefix("bsort-lowfd")?
+        defer td.close_quiet()
+        let tmpdir = make_tmp_sub(td, "tmp")?
+        let args: Vec<str> = ["-m", "-n", "-T", tmpdir.clone()]
+        let want = std.text.with_capacity(64)
+        for i in 1..11 {
+            let path = td.join("f$i")?
+            std.sys.write_text(path, "$i\n")?
+            args.push(move path)
+            want.push("$i\n")
+        }
+        let low_opts = cli_parse_args("bsort", args, 7, CliContext { max_batch: cli_max_batch(8) })?
+        assert low_opts.batch_size == 2
+        let (got, n_temps) = capture_ext(.MergeQueue, low_opts)?
+        assert n_temps > 0
+        assert eq_bytes(got.view_of(), want)
+        assert std.sys.Fs.list(tmpdir)?.len() == 0
+    }
+}
+
+test "option tables, KeyFlags parity, prefix resolution, and invalid flags match GNU diagnostics" {
+    assert parse_args(["--num"])?.global.mode is .Numeric
+    assert parse_args(["--ignore-l"])?.global.ignore_blanks_start
+    assert parse_args(["--uniq"])?.unique
+    for (a, want) in PARSE_ERRS_1 { assert parse_msg([a.clone()]) == want }
+    for (a, b, want) in PARSE_ERRS_2 { assert parse_msg([a.clone(), b.clone()]) == want }
+    for (a, b, c, want) in PARSE_ERRS_3 { assert parse_msg([a.clone(), b.clone(), c.clone()]) == want }
+    assert !help_has_token("--ver")
+    assert !help_has_token("--sort-")
+    for i in 0..CLI_OPTIONS.len() {
+        let name = CLI_OPTIONS[i].name
+        let opt = CLI_OPTIONS[i].opt
+        let word = "--$name"
+        if opt is .Reserved {
+            assert try {
+                let _ = cli_long_of(name, word)?
+                false
+            } catch { SortFault.OptionError { .. } => true, fault => fail fault }
+            assert !CLI_HELP_TEXT.contains(word)
+        } else {
+            assert cli_long_of(name, word)? == i
+            assert cli_opt_takes_value(opt) == CLI_OPTIONS[i].takes_value
+            assert help_has_token(word)
+            let short = CLI_OPTIONS[i].short
+            if short != 0 {
+                assert cli_opt_of_short(short) == .Some(opt)
+                assert short < 128
+                let sch = std.text.from_scalar(short.to_u32())
+                assert help_has_token("-$sch")
+            }
+            if CLI_OPTIONS[i].mode is .Some(m) { assert parse_args([word])?.global.mode == m }
+        }
+    }
+    for c in CLI_KEY_MODS {
+        let ch = std.text.from_scalar(c.to_u32())
+        let gf = parse_args(["-$ch"])?.global
+        let is_b = c == 'b'
+        assert !gf.has_local_opts
+        assert gf.ignore_blanks_start == is_b
+        assert gf.ignore_blanks_end == is_b
+        assert_flags_eq(parse_args(["-k1$ch"])?.keys[0].flags, KeyFlags { ignore_blanks_start: is_b, ignore_blanks_end: false, has_local_opts: true, ..gf })
+        assert_flags_eq(parse_args(["-k1,1$ch"])?.keys[0].flags, KeyFlags { ignore_blanks_start: false, ignore_blanks_end: is_b, has_local_opts: true, ..gf })
+        if is_b { assert_flags_eq(parse_args(["-k1b,1b"])?.keys[0].flags, KeyFlags { ignore_blanks_start: true, ignore_blanks_end: true, has_local_opts: true }) }
+    }
+    for flag in ["-RV", "-VR"] { assert parse_args([flag.clone()])?.global.mode is .Random }
+    assert parse_args(["--sort=version", "-R"])?.global.mode is .Random
+    assert parse_args(["-V", "--sort=random"])?.global.mode is .Random
+    for flag in ["-k1RV", "-k1VR", "-k1V,1R"] { assert parse_args([flag.clone()])?.keys[0].flags.mode is .Random }
+    assert parse_args(["--sort=numeric"])?.global.mode == parse_args(["-k1n"])?.keys[0].flags.mode
+}
+
+// Key extraction, ASCII classifiers, and text filters
+test "key extraction spans blank and separator fields, offsets, stops, and out-of-range bounds" {
+    let k1 = parse_key("1")?
+    assert_span_vals(key_extract(b"alpha\nbeta\n", 0, 5, k1, .None), 0, 5)
+    assert_span_vals(key_extract(b"alpha\nbeta\n", 6, 4, k1, .None), 6, 10)
+    let bv = b"aa bb cc\n"
+    for (def, lo, hi, want) in [("2", 2u64, 8u64, " bb cc"), ("1,1", 0, 2, "aa"), ("2,2", 2, 5, " bb"), ("2,1", 2, 2, "")] {
+        assert_key_span(bv, 8, def, .None, lo, hi, want)?
+    }
+    assert_key_span(b"aa   bb cc\n", 10, "2b", .None, 5, 10, "bb cc")?
+    assert_key_span(b"alpha beta\n", 10, "2.2,2.3", .None, 6, 8, "be")?
+    assert_key_span(b"aa\n", 2, "9", .None, 2, 2, "")?
+    let sv = b"aa:bb:cc\n"
+    assert_key_span(sv, 8, "2", .Some(':'), 3, 8, "bb:cc")?
+    assert_key_span(sv, 8, "2,2", .Some(':'), 3, 5, "bb")?
+    for (f, lo, hi) in [(2u64, 3u64, 5u64), (1, 0, 2), (9, 8, 8)] { assert_span_vals(key_extract_sep_field(sv, 0, 8, f, ':'), lo, hi) }
+    assert_key_span(b"aa bb cc dd", 11, "2,4", .None, 2, 11, " bb cc dd")?
+    assert_key_span(b"aa bb cc dd", 11, "2.2,1", .None, 3, 3, "")?
+    let fsv = b"aa:bb:cc:dd"
+    for (def, lo, hi, want) in [("2,4", 3u64, 11u64, "bb:cc:dd"), ("2.2,2", 4, 5, "b"), ("4,2", 9, 9, "")] {
+        assert_key_span(fsv, 11, def, .Some(':'), lo, hi, want)?
+    }
+    assert_span_eq(key_extract(fsv, 0, 11, parse_key("2,2")?, .Some(':')), key_extract_sep_field(fsv, 0, 11, 2, ':'))
+    assert rdx_plan(parse_args(["-t:", "-k2,2n"])?, 0).sep_field
+    for spec in ["-k2.2,2n", "-k2,3n", "-k2b,2n"] { assert !rdx_plan(parse_args(["-t:", spec.clone()])?, 0).sep_field }
+}
+
+test "key mask decoders and field extractors match slow paths across short lines and guards" {
+    assert key_sep_mask_decode(std.u64.MAX, 5, 1, 0) is .None
+    assert_opt_span(key_sep_mask_decode(10, 0, 2, 0xffff), 10, 10)
+    assert key_sep_mask_decode(0, 40, 5, 0xffff) is .None
+    let dv = b"  ab\t  cd   ef!,,,,zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+    for line_len in 0..16 {
+        for f in 1..6 {
+            assert_span_eq(key_extract_blank_field(dv, 0, line_len, f, false), key_extract_blank_slow(dv, 0, line_len, f, false))
+            assert_span_eq(key_extract_blank_field(dv, 0, line_len, f, true), key_extract_blank_slow(dv, 0, line_len, f, true))
+        }
+    }
+    let cv = b"a,bb,ccc,dddd,eeeee,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,"
+    for line_len in 0..20 {
+        for f in 1..6 { assert_span_eq(key_extract_sep_field(cv, 0, line_len, f, ','), key_extract_sep_slow(cv, 0, line_len, f, ',')) }
+    }
+    let oob_b = key_extract_blank_field(dv, std.u64.MAX, 10, 1, false)
+    let oob_s = key_extract_sep_slow(cv, 1000, 5, 2, ',')
+    assert oob_b.lo == oob_b.hi
+    assert oob_s.lo == oob_s.hi
+    let ks = KeySpec { start_field: 2, start_char: 0, end_field: 2, end_char: 0, flags: KeyFlags {} }
+    assert key_simple_blank_field(ks, .None)
+    assert !key_simple_blank_field(ks, .Some(','))
+    let mv = b"  abc\t\tdef  ghi\tjkl                                        "
+    let mn = mv.len()
+    assert_span_vals(key_blank_from_mask(mv, mn + 5, 1, 1, false, 0), mn + 5, mn + 5)
+    assert_span_vals(key_blank_from_mask(mv, 2, mn, 1, true, 0), 2, 2)
+    assert_span_vals(key_blank_from_mask(mv, 0, 0, 1, true, 0x1_0000_0000), 0, 0)
+    let gf = key_blank_from_mask(b"a bc", 0, 4, 2, true, 0x1_ffff_ffff)
+    assert gf.lo <= gf.hi
+    assert gf.hi <= 4
+    let vec32 = std.simd.u8x32.load(mv, 0)
+    let tagged = ((vec32 == ' ') | (vec32 == '\t') | (vec32 == '\n')).bitmask().to_u64() | 0x1_0000_0000
+    for f in 0..6 {
+        assert_span_eq(key_blank_from_mask(mv, 0, 19, f, false, tagged), key_extract_blank_slow(mv, 0, 19, f, false))
+        assert_span_eq(key_blank_from_mask(mv, 0, 19, f, true, tagged), key_extract_blank_slow(mv, 0, 19, f, true))
+        assert_span_eq(key_blank_from_mask(mv, 0, 40, f, true, tagged), key_extract_blank_slow(mv, 0, 40, f, true))
+    }
+    for (lo, ln, f, sb, m) in [(std.u64.MAX, 1u64, 1u64, false, 0u32), (0, 10, 5, false, 0), (0, 40, 1, false, 0), (0, 40, 1, true, 0xffff_ffff)] {
+        assert key_blank_mask_decode(lo, ln, f, sb, m) is .None
+    }
+    // Includes "  ab\tcd " (len 8): blanks at bits 0, 1, 4, 7 -> 0x93.
+    let bm_ok: [(u64, u64, u64, bool, u32, u64, u64); 9] = [
+        (4, 0, 1, false, 0, 4, 4), (2, 5, 1, true, 0x1f, 7, 7), (2, 5, 1, false, 0x1f, 2, 7),
+        (10, 8, 1, false, 0x93, 10, 14), (10, 8, 1, true, 0x93, 12, 14), (10, 8, 2, false, 0x93, 14, 17), (10, 8, 2, true, 0x93, 15, 17), (10, 8, 3, false, 0x93, 17, 18), (10, 8, 3, true, 0x93, 18, 18),
+    ]
+    for (lo, ln, f, sb, m, wlo, whi) in bm_ok { assert_opt_span(key_blank_mask_decode(lo, ln, f, sb, m), wlo, whi) }
+}
+
+test "ASCII classifiers, filter LUTs, and rdx_fold_u64 match references across all 256 bytes, and unit LUTs match pinned bytes" {
+    for i in 0..256 {
+        let b = i.to_u8()
+        let up_u8 = std.text.ascii_upper(b)
+        let is_p = b >= ' ' && b <= '~'
+        assert key_is_space(b) == (b == ' ' || b == '\t' || b == '\n' || b == 0x0b || b == 0x0c || b == '\r')
+        assert key_is_digit(b) == std.text.is_ascii_digit(b)
+        assert key_is_alpha(b) == std.text.is_ascii_alpha(b)
+        assert key_is_alnum(b) == std.text.is_ascii_alnum(b)
+        assert key_to_upper(b) == up_u8
+        assert KEY_LUT_DICT[i] == if key_is_dict(b) { b } else { 0 }
+        assert KEY_LUT_DICT_FOLD[i] == if key_is_dict(b) { up_u8 } else { 0 }
+        assert KEY_LUT_PRINT[i] == if is_p { b } else { 0 }
+        assert KEY_LUT_PRINT_FOLD[i] == if is_p { up_u8 } else { 0 }
+        assert rdx_fold_u64(i * 0x0101_0101_0101_0101) == up_u8.to_u64() * 0x0101_0101_0101_0101
+    }
+    assert key_build_filter_lut(99)[0] == 0
+    assert rdx_fold_u64(0x6061_7a7b_7f80_faff) == 0x6041_5a7b_7f80_faff
+    for w in [0x2020_2020_2020_2020u64, 0x7e7e_7e7e_7e7e_7e7e, 0x4142_4344_4546_4748] { assert key_is_all_print_u64(w) }
+    for lane in 0..8 {
+        let sh = lane * 8
+        let base: u64 = 0x4141_4141_4141_4141 ^ (0x41 << sh)
+        for bad in [0x00u64, 0x1f, 0x7f, 0x80, 0xff] { assert !key_is_all_print_u64(base | (bad << sh)) }
+    }
+    let lut = cmp_build_unit_lut(false)
+    let flt = cmp_build_unit_lut(true)
+    for (ch, we, wf) in UNIT_LUT_PINS {
+        assert lut[ch.to_u64()] == we
+        assert flt[ch.to_u64()] == wf
+    }
+}
+
+test "text filters and fold match across comparison, transform, hash, and radix paths" {
+    let f_np = KeyFlags { ignore_nonprinting: true }
+    let dfi = KeyFlags { dictionary: true, ignore_nonprinting: true, ignore_case: true }
+    let text_cases: [([u8], [u8], KeyFlags, std.Ordering); 6] = [(b"a-b.c!", b"abc", KeyFlags { dictionary: true }, .Equal), (b"a-b.c!", b"abd", KeyFlags { dictionary: true }, .Less), (b"aBc", b"AbC", KeyFlags { ignore_case: true }, .Equal), (b"aBc", b"ABD", KeyFlags { ignore_case: true }, .Less), (b"a\x01b\x7f", b"ab", f_np, .Equal), (b"A\x01b\x7fc", b"abc", dfi, .Equal)]
+    for (a, b, f, want) in text_cases {
+        assert key_cmp_text(a, b, f) == want
+    }
+    let bools: [bool; 2] = [false, true]
+    let scratch = std.bytes.Bytes.with_capacity(64)
+    let sv = b"\x00\t\n\x1f !09AmZ[az{~\x7f\x80\xff-prefix!Tail_99~"
+    let empty: [u8; 0] = []
+    for dict in bools {
+        for nonprint in bools {
+            for fold in bools {
+                let flags = KeyFlags { dictionary: dict, ignore_nonprinting: nonprint, ignore_case: fold }
+                for raw in 0..256 {
+                    let one: [u8; 1] = [raw.to_u8()]
+                    let buf: [u8; 4] = [0; 4]
+                    let gv = cmp_transform_bytes(one, flags)
+                    let gi = cmp_transform_into(one, flags, mut scratch)
+                    let gs = cmp_filter_into(one, flags, mut buf)
+                    let gh = cmp_filtered_hash(one, flags, 42)
+                    let gr = budget_rdx_text(one, flags, 0)
+                    match scalar_normalize_byte(one[0], flags) {
+                        .Some(wb) => {
+                            let wa: [u8; 1] = [wb]
+                            assert key_normalize_byte(one[0], flags) == .Some(wb)
+                            assert gv.len() == 1
+                            assert gi == 1
+                            assert scratch.len() == 1
+                            assert gs == 1
+                            assert gv[0] == wb
+                            assert scratch.view_of()[0] == wb
+                            assert buf[0] == wb
+                            assert gr == wb.to_u64() << 56
+                            assert gh == std.hash.wyhash(wa, 42)
+                            assert key_cmp_text(one, empty, flags) is .Greater
+                        },
+                        .None => {
+                            assert key_normalize_byte(one[0], flags) is .None
+                            assert gv.len() == 0
+                            assert gi == 0
+                            assert scratch.len() == 0
+                            assert gs == 0
+                            assert gh == std.hash.wyhash(empty, 42)
+                            assert gr == 0
+                            assert key_cmp_text(one, empty, flags) is .Equal
+                        },
+                    }
+                }
+                let tv_own = cmp_transform_bytes(sv, flags)
+                let tv = tv_own.view_of()
+                let _ = cmp_transform_into(sv, flags, mut scratch)
+                assert std.bytes.eq(scratch.view_of(), tv)
+                for skip in [0u64, 8, 16, 24, 64] {
+                    assert budget_rdx_text(sv, flags, skip) == if skip < tv.len() { rdx_bytes(tv[skip..tv.len()]) } else { 0 }
+                }
+                let tiny: [u8; 3] = [0; 3]
+                if tv.len() > 3 { assert cmp_filter_into(sv, flags, mut tiny) == 4 }
+            }
+        }
+    }
+    // GNU precedence: -d overrides -i, so TAB and LF are kept under -dfi.
+    let dfi_pins: [(u8, Option<u8>); 11] = [('\t', .Some('\t')), ('\n', .Some('\n')), (0x00, .None), (0x1f, .None), (' ', .Some(' ')), ('a', .Some('A')), ('z', .Some('Z')), ('~', .None), (0x7f, .None), (0x80, .None), (0xff, .None)]
+    for (c, want) in dfi_pins { assert key_normalize_byte(c, dfi) == want }
+    assert key_normalize_byte('\t', f_np) is .None
+    assert key_normalize_byte('\n', f_np) is .None
+    assert key_normalize_byte('~', f_np) == .Some('~')
+    let nl_data = b"  !b-Z0\x7f\n\ta_z9\x80\n\x00Alpha\xff\n\x1falpha~\nsamePREFIX-0001-b\nsamePREFIX_0001!A\n   \n\t!\nZebra~\nzebra\x00\n"
+    let z_data = b"a\nb\x00a b\x00A\tB\x00ab\x00a!b\x00"
+    let opts = parse_args([])?
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        for dict in bools {
+            for nonprint in bools {
+                for fold in bools {
+                    for blanks in bools {
+                        opts.zero_terminated = false
+                        opts.global = KeyFlags { dictionary: dict, ignore_nonprinting: nonprint, ignore_case: fold, ignore_blanks_start: blanks }
+                        assert_radix_eq_cmp(nl_data, opts)
+                        opts.global.reverse = true
+                        assert_radix_eq_cmp(nl_data, opts)
+                        opts.global.reverse = false
+                        opts.zero_terminated = true
+                        assert_radix_eq_cmp(z_data, opts)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "filtered short random and version keys compare and pack with zero heap allocations, and long-key fallback matches" {
+    let folded = KeyFlags { dictionary: true, ignore_case: true }
+    let versioned = KeyFlags { mode: .Version, ..folded }
+    let raw = b"Alpha-beta 01! Gamma.007.tar.gz lower UPPER\tZeta-omega_1234567890! @#$%^&*() []{}"
+    let other = b"alpha-beta 01! GAMMA.008.tar.gz LOWER upper\tEta-omega_1234567890! @#$%^&*() []{}"
+    let rf = cmp_transform_bytes(raw, folded)
+    let of = cmp_transform_bytes(other, folded)
+    assert budget_filtered_hash(raw, folded, 99) == std.hash.wyhash(rf.view_of(), 99)
+    assert budget_rdx_random(raw, KeyFlags { mode: .Random, ..folded }, 99) == std.hash.wyhash(rf.view_of(), 99)
+    assert cmp_random_filtered(raw, other, folded, 99) == cmp_random(rf.view_of(), of.view_of(), 99)
+    let rp = cmp_transform_bytes(raw, KeyFlags { ignore_nonprinting: true, ignore_case: true })
+    assert budget_filtered_hash(raw, KeyFlags { ignore_nonprinting: true, ignore_case: true }, 7) == std.hash.wyhash(rp.view_of(), 7)
+    let va = b"File-1.2.tar.gz"
+    let vb = b"file-1.10.TAR.GZ"
+    let vaf = cmp_transform_bytes(va, folded)
+    let vbf = cmp_transform_bytes(vb, folded)
+    assert budget_version_filtered(va, vb, versioned) == cmp_version(vaf.view_of(), vbf.view_of())
+    let scratch = std.bytes.Bytes.with_capacity(256)
+    assert budget_rdx_version(va, versioned, mut scratch) == rdx_version(vaf.view_of(), 0)
+    assert budget_rdx_version(vb, versioned, mut scratch) == rdx_version(vbf.view_of(), 0)
+    let la = bytes_from_str(std.text.repeat("alpha-1.2.", 20))
+    let lb = bytes_from_str(std.text.repeat("ALPHA-1.2.", 20))
+    la.push_byte('a')
+    lb.push_byte('b')
+    let laf = cmp_transform_bytes(la.view_of(), folded)
+    let lbf = cmp_transform_bytes(lb.view_of(), folded)
+    assert laf.len() > 128
+    assert lbf.len() > 128
+    let lcmp = cmp_version_filtered(la.view_of(), lb.view_of(), versioned)
+    assert lcmp is .Less
+    assert lcmp == cmp_version(laf.view_of(), lbf.view_of())
+}
+
+// Comparators and 80-bit general numbers
+test "comparators order bytes, folds, numbers, general floats, human units, versions, and months" {
+    for (kind, a, b, want) in CMP_ORDER_CASES { assert cmp_pair(kind, a, b) == want }
+    let big = "12345678901234567890123456789012345678901234567890"
+    let bigger = "12345678901234567890123456789012345678901234567891"
+    let shorter = "9999999999999999999999999999999999999999999999999"
+    assert cmp_pair(.Num, big, bigger) is .Less
+    assert cmp_pair(.Num, bigger, big) is .Greater
+    assert cmp_pair(.Num, shorter, big) is .Less
+    assert cmp_pair(.Num, big, big) is .Equal
+    assert cmp_numeric(b"12345678901234567890123456789012345678901.0000000001", b"12345678901234567890123456789012345678901.0000000002") is .Less
+    assert cmp_numeric(b"-12345678901234567890123456789012345678901.0000000001", b"12345678901234567890123456789012345678901.0000000001") is .Less
+    // Standalone short (< 16 / < 32) and SIMD-boundary checks for plain and folded byte comparison.
+    let xbuf: Vec<u8> = Vec.with_capacity(48)
+    let ybuf: Vec<u8> = Vec.with_capacity(48)
+    for ln in FOLD_EDGE_LENS {
+        xbuf.clear()
+        ybuf.clear()
+        for j in 0..ln {
+            xbuf.push(('a' + (j % 26)).to_u8())
+            ybuf.push(('A' + (j % 26)).to_u8())
+        }
+        assert cmp_bytes_fold_fast(xbuf.view_of(), ybuf.view_of()) is .Equal
+        assert cmp_bytes_fast(xbuf.view_of(), xbuf.view_of()) is .Equal
+        if ln > 0 {
+            xbuf[ln - 1] = 'a'
+            ybuf[ln - 1] = 'B'
+            assert cmp_bytes_fold_fast(xbuf.view_of(), ybuf.view_of()) is .Less
+            assert cmp_bytes_fold_fast(ybuf.view_of(), xbuf.view_of()) is .Greater
+            for j in 0..(ln - 1) { ybuf[j] = xbuf[j] }
+            ybuf[ln - 1] = 'b'
+            assert cmp_bytes_fast(xbuf.view_of(), ybuf.view_of()) is .Less
+            assert cmp_bytes_fast(ybuf.view_of(), xbuf.view_of()) is .Greater
+        }
+    }
+    assert cmp_bytes_fold_fast(['a', 0x7b, 0x80, 0xff], [0x60, 0x7b, 0x80, 0xff]) is .Less
+}
+
+test "random comparison is seed stable, antisymmetric, and equal on identical keys" {
+    assert cmp_random(b"alpha", b"alpha", 11) is .Equal
+    let ab = cmp_random(b"alpha", b"beta", 11)
+    assert ab == cmp_random(b"beta", b"alpha", 11).reverse()
+    assert ab == cmp_random(b"alpha", b"beta", 11)
+    assert !(ab is .Equal)
+}
+
+test "gen_eisel_lemire and gen_decimal match gen_decimal_slow across 80-bit boundaries" {
+    assert gen_eisel_lemire(false, 0, 0) is .None
+    assert gen_eisel_lemire(true, 1, -326) is .None
+    assert gen_eisel_lemire(false, 1, 326) is .None
+    let empty: [u8; 0] = []
+    assert gen_decimal_slow(empty, 0, false).hi == 0
+    assert gen_decimal_slow(b"1.5", 99, false).hi == 0
+    for (st, neg) in [(0u64, false), (1, false), (std.u64.MAX, true)] {
+        let gd = gen_decimal(empty, st, neg)
+        assert_gen_eq(gd, gen_decimal_slow(empty, st, neg))
+        assert gd.hi == 0
+    }
+    for st in [3u64, 4] {
+        let gd = gen_decimal(b"123", st, false)
+        assert_gen_eq(gd, gen_decimal_slow(b"123", st, false))
+        assert gd.hi == 0
+    }
+    let gdp = gen_decimal(b"x42.5", 1, false)
+    assert_gen_eq(gdp, gen_decimal_slow(b"x42.5", 1, false))
+    assert gdp.hi != 0
+    let b = std.bytes.Bytes.with_capacity(64)
+    let hits: u64 = 0
+    for e in -325i64..326 {
+        if gen_eisel_lemire(false, 123_456_789_012_345, e) is .Some(gf) {
+            hits += 1
+            set_str("123456789012345e", mut b)
+            if e < 0 { b.push_byte('-') }
+            b.push_u64((if e < 0 { 0 - e } else { e }).to_u64())
+            assert_gen_eq(gf, gen_decimal_slow(b.view_of(), 0, false))
+            match gen_eisel_lemire(true, 123_456_789_012_345, e) {
+                .Some(gn) => assert_gen_eq(gn, gen_decimal_slow(b.view_of(), 0, true)),
+                .None => {
+                    std.r#test.fail_msg("expected matching negative Eisel-Lemire result")
+                    break
+                },
+            }
+        }
+    }
+    assert hits > 0
+    for text in GEN_DEC_CASES {
+        set_str(text, mut b)
+        assert_gen_eq(cmp_general_key(b.view_of()), gen_decimal_slow(b.view_of(), 0, false))
+    }
+}
+
+// Radix key packing, indexing, and sorting kernels
+test "radix sort handles whole-line modes, numeric values, multi-key ties, and blank-ignored random" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        assert_radix_str("b\na\nc\n", [], "a\nb\nc\n")?
+        assert_radix_str("b\na\nb\na\nc\n", [], "a\na\nb\nb\nc\n")?
+        for (flag, text, want) in RADIX_1FLAG_CASES { assert_radix_str(text, [flag.clone()], want)? }
+        assert_radix_str("B\na\nA\nb\n", ["-f", "-s"], "a\nA\nB\nb\n")?
+        assert_radix_str("x:2:z\ny:1:z\nx:1:z\n", ["-t:", "-k2,2"], "x:1:z\ny:1:z\nx:2:z\n")?
+        // First 8 bytes of field 1 tie (field 2 would put B first); fifth fractional digit sits past the packed word.
+        let text = std.text.repeat("abcdefghB:9:z\nabcdefghA:1:y\nabcdefghA:2:x\nabcdefghA:02:w\n", RDX_LEAF + 1)
+        assert_radix_str(text, ["-u", "-t:", "-k1,1", "-k2,2nr"], "abcdefghA:2:x\nabcdefghA:1:y\nabcdefghB:9:z\n")?
+        let nums = std.text.repeat("1.00002:0\n1.00001:9\n", RDX_LEAF + 1)
+        assert_radix_str(nums, ["-u", "-t:", "-k1,1n", "-k2,2n"], "1.00001:9\n1.00002:0\n")?
+        let ro = parse_args(["-b", "-R"])?
+        let out = radix_raw(b"  x\nb\nx\n\tx\n  b\n", ro)
+        let ov = out.view_of()
+        let prev_lo: u64 = 0
+        let prev_hi = std.bytes.find_byte(ov, 0, ov.len(), '\n')
+        let at = prev_hi + 1
+        let count: u64 = 1
+        while at < ov.len() {
+            let end = std.bytes.find_byte(ov, at, ov.len(), '\n')
+            assert !(cmp_slices_full(ov[prev_lo..prev_hi], ov[at..end], ro) is .Greater)
+            prev_lo = at
+            prev_hi = end
+            at = end + 1
+            count += 1
+        }
+        assert count == 5
+    }
+}
+
+test "radix byte, LUT, numeric, and SWAR key packers enforce guards and match exact parity" {
+    for s in NUM_EXACT_CASES {
+        let k = num_key_of(s, .Exact)
+        assert (k & 1) == 0
+        assert num_key_of(s, .Fast) == k
+    }
+    for (a, b) in [("0", "-0.000000"), ("1", "01.000000"), ("42", "42abc"), ("42", "  42")] { assert num_key_of(a, .Exact) == num_key_of(b, .Exact) }
+    for i in 1..NUM_ORDERED_CASES.len() { assert num_key_of(NUM_ORDERED_CASES[i - 1], .Exact) < num_key_of(NUM_ORDERED_CASES[i], .Exact) }
+    for s in ["0.00001", "-0.00001", "100000000000000"] { assert (num_key_of(s, .Exact) & 1) == 1 }
+    for s in ["-", "", "12.34"] { assert num_key_of(s, .Fast) == num_key_of(s, .Exact) }
+    let huge = std.bytes.Bytes.with_capacity(16_410)
+    huge.resize(huge.len() + 16_405, '9')
+    let kh = rdx_number(huge.view_of())
+    assert (kh & 1) == 1
+    assert kh == std.u64.MAX
+    let raw = b"ab\x00defghijklmnop"
+    for lo in 0..18 { for ln in 0..12 { assert rdx_bytes_in(raw, lo, ln) == rdx_bytes_tail(raw, lo, ln) } }
+    assert rdx_bytes_in(raw, std.u64.MAX, 4) == 0
+    assert rdx_bytes_tail(raw, std.u64.MAX, std.u64.MAX) == 0
+    assert rdx_bytes_in(raw, 12, std.u64.MAX) == rdx_bytes_tail(raw, 12, 4)
+    let short_lut: [u8; 10] = [0; 10]
+    let sample = b"!a B\x009"
+    assert rdx_text_lut_0(sample, short_lut) == 0
+    assert rdx_text_lut(sample, 1, short_lut) == 0
+    assert rdx_text_lut(sample, std.u64.MAX, KEY_LUT_DICT) == 0
+    assert rdx_text_lut(sample, std.u64.MAX - 4, KEY_LUT_DICT) == 0
+    assert rdx_text_lut_0(sample, KEY_LUT_DICT_FOLD) == 0x4120_4239_0000_0000
+    assert rdx_text_lut(sample, 2, KEY_LUT_DICT_FOLD) == 0x4239_0000_0000_0000
+    let buf = std.bytes.Bytes.with_capacity(64)
+    for s in NUM_FAST_CASES {
+        set_str(s, mut buf)
+        assert rdx_number_fast(buf.view_of()) == rdx_number(buf.view_of())
+    }
+    assert rdx_number_fast(b"123\xfa5678") == rdx_number(b"123\xfa5678")
+    assert rdx_number_fast(b"12\x0045678") == rdx_number(b"12\x0045678")
+    let p8_cases: [(u64, u64, u64); 10] = [
+        (0x3132_3334_3536_3738, 0, std.u64.MAX), (0x3132_3334_3536_3738, 9, std.u64.MAX), (0x3132_3334_3536_3738, std.u64.MAX, std.u64.MAX),
+        (0xffff_ffff_ffff_ff30, 1, 0), (0xffff_ffff_ffff_ff39, 1, 9), (0x2f, 1, std.u64.MAX), (0x3a, 1, std.u64.MAX),
+        (0x3837_3635_3433_3231, 8, 12_345_678), (0x3837_3635_3433_3231, 4, 1234), (0x3837_3635_3433_3231, 7, 1_234_567),
+    ]
+    for (word, cnt, want) in p8_cases { assert rdx_parse_u64_1to8(word, cnt) == want }
+    let d = b"1234567,-987654321012,0,-0,42.5,42.50000,42.50001,-736880.245447,22973.7272,12abc,                "
+    let dn = d.len()
+    for (lo, hi) in [(5u64, 3u64), (0, dn + 1), (std.u64.MAX, std.u64.MAX), (0, 0)] { assert rdx_number_fast_at(d, lo, hi) == RDX_SIGN }
+    assert rdx_number_dec_at(d, 5, 3, false, 0) == RDX_SIGN
+    assert rdx_number_dec_at(d, 0, dn + 1, true, 0) == RDX_SIGN
+    assert rdx_number_dec_at(d, 7, 8, true, 0) == rdx_number(d[7..8])
+    assert rdx_number_fast_at(b"-12", 0, 3) == rdx_number(b"-12")
+    assert rdx_number_dec_at(b"-12", 0, 3, true, 0) == RDX_SIGN
+    let pos: u64 = 0
+    let checked: u64 = 0
+    while pos < dn {
+        let end = std.bytes.find_byte(d, pos, dn, ',')
+        let want = rdx_number(d[pos..end])
+        assert rdx_number_fast_at(d, pos, end) == want
+        assert rdx_number_fast(d[pos..end]) == want
+        checked += 1
+        pos = end + 1
+    }
+    assert checked >= 10
+}
+
+test "radix human, month, and version key packers match slow paths and tie ordering" {
+    let buf = std.bytes.Bytes.with_capacity(96)
+    for s in HUMAN_KEY_INPUTS {
+        set_str(s, mut buf)
+        let v = buf.view_of()
+        assert rdx_human_key(v, false) == rdx_human_key_slow(v, false)
+        assert rdx_human_key(v, true) == rdx_human_key_slow(v, true)
+    }
+    let km1 = rdx_human_key(b"1.5M", false)
+    let km3 = rdx_human_key(b"1.50001M", false)
+    assert (km1 & 1) == 0
+    assert (km3 & 1) == 1
+    assert rdx_human_key(b"1.5000M", false) == km1
+    assert rdx_human_key(b"1.5m", true) == rdx_human_key(b"1.5M", true)
+    assert km1 < km3
+    assert rdx_human_key(b"1.5m", false) < km1
+    for (top3, want) in MONTH_TOP3_CASES { assert rdx_month_from_top3(top3) == want }
+    let mbuf = std.bytes.Bytes.new()
+    for i in 0..10 {
+        mbuf.push_str("Mar 10\njan 02\n  FEB 01\nDec 99\n")
+        if i == 0 { mbuf.push_str("Jan 01\n\nzzz\n") }
+    }
+    let md = mbuf.view_of()
+    let edge_hi = std.u32.MAX.to_u64() + 1
+    for (lo, hi) in [(10u64, 5u64), (0, md.len() + 1), (0, edge_hi)] { assert rdx_index_month_tie(md, lo, hi, '\n', 0, 0).rows.len() == 0 }
+    let mst = rdx_index_month_tie(md, 0, md.len(), '\n', 0, 64)
+    assert mst.rows.len() == 43
+    assert !mst.has_nul
+    let m_pairs: [(u64, u64); 7] = [(5, 0), (6, 0), (4, 1), (1, 1), (2, 2), (0, 3), (3, 12)]
+    let prev_m: u64 = 0
+    for i in 0..m_pairs.len() {
+        let cur = mst.rows[m_pairs[i].0].key
+        assert (cur >> 60) == m_pairs[i].1
+        if i > 0 { assert prev_m < cur }
+        prev_m = cur
+    }
+    let mt = b"\tJan 0| Jan 0|JAN 0|JAn 0|JaN 0|Jan 0|jAN 0|jAn 0|jaN 0|jan 0|Jan 123456|Jan 123457|Jan|Feb 0|"
+    assert rdx_pack_month_tie(mt, std.u64.MAX, 12, 1, 0x4a61_6e20_0000_0000) == ((1 << 60) | 0x0800_0000_0000_0000 | (3 << 56))
+    assert rdx_pack_month_tie(mt, 0, 0, 0, 0) == 0
+    let mt_chain: [(u64, u64, u64); 11] = [(0, 6, 1), (7, 6, 1), (14, 5, 1), (20, 5, 1), (26, 5, 1), (32, 5, 1), (62, 10, 1), (73, 10, 1), (38, 5, 1), (56, 5, 1), (88, 5, 2)]
+    let prev_mt: u64 = 0
+    let k_jan: u64 = 0
+    for i in 0..mt_chain.len() {
+        let (off, ln, mon) = mt_chain[i]
+        let cur = rdx_pack_month_tie(mt, off, ln, mon, rdx_bytes_in(mt, off, ln))
+        if i > 0 { assert prev_mt < cur }
+        if off == 32 { k_jan = cur }
+        prev_mt = cur
+    }
+    assert rdx_pack_month_tie(mt, 84, 3, 1, rdx_bytes_in(mt, 84, 3)) < k_jan
+    for s in ["a.b.c", "a.b-1.c", "a.1.b", "..tar", ".a", "a..b", "pkg-1.2.3.tar.gz", ""] {
+        set_str(s, mut buf)
+        let (k0, m0) = rdx_version_ext(buf.view_of(), 0)
+        assert k0 == rdx_version(buf.view_of(), 0)
+        if s == "a.b.c" || s == "..tar" || s == "" { assert !m0 }
+    }
+    let hi_v = b"abcdefg\xff"
+    assert rdx_version_ext(hi_v, 0).1
+    let (k8, m8) = rdx_version_ext(hi_v, 8)
+    assert (k8 >> 56) == 0xff
+    assert !m8
+    let vlut = rdx_build_ver_code()
+    for (ch, want) in VER_CODE_PINS { assert vlut[ch.to_u64()] == want }
+    for s in VERSION_0_CASES {
+        set_str(s, mut buf)
+        assert rdx_version_0(buf.view_of()) == rdx_version_ext(buf.view_of(), 0).0
+    }
+    let hi_b = b"abcdefg\xff\x80z"
+    assert rdx_version_0(hi_b) == rdx_version_ext(hi_b, 0).0
+    let (ov_k, ov_m) = rdx_version_ext(hi_b, std.u64.MAX)
+    assert ov_k == 0x0606_0606_0606_0606
+    assert !ov_m
+    for s in VERSION_ANCHOR_CASES {
+        set_str(s, mut buf)
+        let sv = buf.view_of()
+        for skip in 0..20 {
+            let (ai, ap) = rdx_version_anchor(sv, skip)
+            assert ai <= sv.len()
+            assert ap <= skip
+            if sv.len() > 0 && sv[0] == '.' {
+                assert ai == 0
+                assert ap == 0
+            }
+            let want = rdx_version_ext(sv, skip)
+            let got = rdx_version_ext_from(sv, skip, ai, ap)
+            assert got.0 == want.0
+            assert got.1 == want.1
+        }
+        let w8 = rdx_version_ext(sv, 8).0
+        for (ai, ap) in [(0u64, 0u64), (sv.len() + 5, 0), (1, 99)] { assert rdx_version_ext_from(sv, 8, ai, ap).0 == w8 }
+        let _ = rdx_version_ext_from(sv, std.u64.MAX, 1, 0)
+    }
+    let ev = b"abcdefgh01234567abcdefgh01234567"
+    for ln in 0..17 { assert rdx_eq_anchor(ev, 0, 16, ln) }
+    for (a, b, ln) in [(0u64, 1u64, 1u64), (0, 1, 4), (0, 1, 7), (0, 1, 8), (0, 0, 99), (99, 0, 1), (10, 0, std.u64.MAX)] { assert !rdx_eq_anchor(ev, a, b, ln) }
+}
+
+test "radix indexers enforce bounds guards, clamp hints, track NULs, and match LUT parity" {
+    assert_empty_stripe(rdx_empty())
+    assert rdx_empty_stripes(0).len() == 0
+    let four = rdx_empty_stripes(4)
+    assert four.len() == 4
+    for st in four { assert_empty_stripe(st) }
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let nbuf = std.bytes.Bytes.new()
+        nbuf.push_bytes(b"1234567\x00,b\n1234567,a\n12345678\x00,b\n12345678,a\n")
+        for _ in 0..6 { nbuf.push_str("grp0001,clean_padding_line_012345\n") }
+        nbuf.push_bytes(b"a\x00\na\n")
+        let nd = nbuf.view_of()
+        let cp = rdx_primary(parse_args(["-t,", "-k1,1"])?)
+        assert rdx_index(nd, 0, nd.len(), '\n', cp).has_nul
+        let clean = b"grp0001,clean_padding_line_012345\ngrp0002,other\n"
+        assert !rdx_index(clean, 0, clean.len(), '\n', cp).has_nul
+        assert !rdx_index(nd, 0, nd.len(), 0, rdx_primary(parse_args(["-z"])?)).has_nul
+    }
+    let hd = b"  b 2\n  a 1\n"
+    let hn = hd.len()
+    let small_lut: [u8; 8] = [0; 8]
+    let z_lut: [u8; 256] = [0; 256]
+    let edge_hi = std.u32.MAX.to_u64() + 1
+    let over_lo: u64 = 1 << 32
+    assert rdx_index_fold(hd, 3, 3, '\n', 0, std.u64.MAX).rows.len() == 0
+    assert rdx_index_lut(hd, 0, 10, '\n', 0, 4, small_lut).rows.len() == 0
+    for (lo, hi, h, want) in [(0u64, hn, std.u64.MAX, 2u64), (10, 5, 4, 0), (over_lo, over_lo + 2, 4, 0), (0, edge_hi, 4, 0)] {
+        let s_bl = rdx_index_blank_lead(hd, lo, hi, '\n', 0, false, h)
+        let s_f = rdx_index_fold(hd, lo, hi, '\n', 0, h)
+        let s_v = rdx_index_version(hd, lo, hi, '\n', 0, h)
+        let s_n = rdx_index_num(hd, lo, hi, '\n', 0, h)
+        let s_l = rdx_index_lut(hd, lo, hi, '\n', 0, h, if want == 0 { z_lut } else { KEY_LUT_DICT })
+        let s_bb = rdx_index_blank_byte(hd, lo, hi, '\n', 2, false, 0, h)
+        if want == 0 {
+            assert_empty_stripe(s_bl)
+            assert_empty_stripe(s_f)
+            assert_empty_stripe(s_v)
+            assert_empty_stripe(s_n)
+            assert_empty_stripe(s_l)
+            assert_empty_stripe(s_bb)
+        } else {
+            assert s_bl.rows.len() == want
+            assert s_f.rows.len() == want
+            assert s_v.rows.len() == want
+            assert s_n.rows.len() == want
+            assert s_l.rows.len() == want
+            assert s_bb.rows.len() == want
+        }
+    }
+    let tb = std.bytes.Bytes.with_capacity(80)
+    for total_len in 70..76 {
+        tb.clear()
+        while tb.len() + 4 <= total_len { tb.push_str("a,b\n") }
+        while tb.len() < total_len { tb.push_byte('x') }
+        let tv = tb.view_of()
+        let sp0 = rdx_index_plain(tv, 0, tv.len(), '\n', 0, 0)
+        assert sp0.rows.len() == rdx_index_sep_byte(tv, 0, tv.len(), '\n', 2, ',', 0, 0).rows.len()
+        assert sp0.rows.len() >= 17
+        for r in sp0.rows { assert r.key == rdx_bytes_in(tv, r.off.to_u64(), r.len.to_u64()) }
+    }
+    let stage: [LineRec; 3] = [line_rec(1, 0, 1), line_rec(2, 2, 1), line_rec(3, 4, 1)]
+    let rows: Vec<LineRec> = []
+    let f0 = rdx_index_flush(mut rows, stage, 0, 0, 0)
+    assert f0 == 0
+    let f1 = rdx_index_flush(mut rows, stage, 99, 0, 100)
+    assert f1 == 0
+    let f2 = rdx_index_flush(mut rows, stage, 2, 0, std.u64.MAX)
+    assert f2 == 2
+    assert rows.len() == 2
+    assert rows[0].key == 1
+    assert rows[1].key == 2
+    let f3 = rdx_index_flush(mut rows, stage, 1, 99, 1000)
+    assert f3 == 3
+    assert rows.len() == 3
+    rdx_push_batch_slow(mut rows, stage, 999)
+    assert rows[2].key == 1
+    assert rows.len() == 6
+    let d = b"hello,12,z\nabcdefghij,99,a\n"
+    let dn = d.len()
+    for (lo, hi, h, want) in [(5u64, 2u64, 4u64, 0u64), (0, dn + 1, 4, 0), (0, edge_hi, 4, 0), (0, dn, std.u64.MAX, 2), (0, dn, 0, 2)] {
+        assert rdx_index_plain(d, lo, hi, '\n', 0, h).rows.len() == want
+        assert rdx_index_sep_byte(d, lo, hi, '\n', 1, ',', 0, h).rows.len() == want
+        assert rdx_index_sep_num(d, lo, hi, '\n', 2, ',', 0, h).rows.len() == want
+        assert rdx_index_print(d, lo, hi, '\n', 0, want == 2, h).rows.len() == want
+        assert rdx_index_general(d, lo, hi, '\n', 0, h).rows.len() == want
+        assert rdx_index_human(d, lo, hi, '\n', 0, want == 2, h).rows.len() == want
+        assert rdx_index_month(d, lo, hi, '\n', 0, h).rows.len() == want
+    }
+    let big = std.bytes.Bytes.with_capacity(300)
+    let zbig = std.bytes.Bytes.with_capacity(300)
+    for _ in 0..150 {
+        big.push_str("a\n")
+        zbig.push_bytes(b"a\x00")
+    }
+    assert rdx_index_plain(big.view_of(), 0, big.len(), '\n', 0, 0).rows.len() == 150
+    assert !rdx_index_plain(big.view_of(), 0, big.len(), '\n', 0, 150).has_nul
+    let zs = rdx_index_plain(zbig.view_of(), 0, zbig.len(), 0, 0, 150)
+    assert zs.rows.len() == 150
+    assert !zs.has_nul
+    let dd = b"a!@#b$%^c\n........................................Alpha99\n  \tZebra-123\nplain8bytes\n!@#$%^&*()\n\ntail-short\n"
+    let ddn = dd.len()
+    for (lo, hi) in [(9u64, 2u64), (0, ddn + 1), (0, edge_hi)] { assert rdx_index_dict(dd, lo, hi, '\n', 0, hi == ddn + 1, 0).rows.len() == 0 }
+    let da = rdx_index_dict(dd, 0, ddn, '\n', 0, false, 16)
+    let db = rdx_index_lut(dd, 0, ddn, '\n', 0, 16, KEY_LUT_DICT)
+    assert da.min == db.min
+    assert da.max == db.max
+    assert_recs_eq(da.rows.view_of(), db.rows.view_of())
+    let daf = rdx_index_dict(dd, 0, ddn, '\n', std.u64.MAX, true, 16)
+    let dbf = rdx_index_lut(dd, 0, ddn, '\n', std.u64.MAX, 16, KEY_LUT_DICT_FOLD)
+    assert daf.min == dbf.min
+    assert daf.max == dbf.max
+    assert_recs_eq(daf.rows.view_of(), dbf.rows.view_of())
+    let pad = "padding_line_for_simd_window_12345678901234567890123456789012345678901234567890\n"
+    let sb = bytes_from_str(",empty_first\nabc,rest\n1234567,8\n12345678,9\n1234567890,z\n\nshort_no_sep\nabcd\nx,y\n")
+    sb.push_str(pad)
+    let s1_st = rdx_index_sep_byte(sb.view_of(), 0, sb.len(), '\n', 1, ',', 0, 16)
+    assert s1_st.rows.len() == 10
+    assert !s1_st.has_nul
+    for (idx, want) in [(0u64, 0u64), (1, 0x6162_6300_0000_0000), (2, 0x3132_3334_3536_3700), (3, 0x3132_3334_3536_3738), (4, 0x3132_3334_3536_3738), (5, 0), (7, 0x6162_6364_0000_0000)] { assert s1_st.rows[idx].key == want }
+    // (sep ^ 1) bytes immediately before sep must not trigger false Mycroft borrows.
+    let cb = bytes_from_str("-,a\na-,b\na--,b\na!,c\na,d\na------,z\na-------,z\n")
+    cb.push_str(pad)
+    let cs = rdx_index_sep_byte(cb.view_of(), 0, cb.len(), '\n', 1, ',', 0, 16)
+    let c_pins: [u64; 7] = [0x2d00_0000_0000_0000, 0x612d_0000_0000_0000, 0x612d_2d00_0000_0000, 0x6121_0000_0000_0000, 0x6100_0000_0000_0000, 0x612d_2d2d_2d2d_2d00, 0x612d_2d2d_2d2d_2d2d]
+    for i in 0..c_pins.len() { assert cs.rows[i].key == c_pins[i] }
+    let xb = std.bytes.Bytes.with_capacity(128)
+    for (body, delim, sep, want0) in SEP_XOR_CASES {
+        set_str(body, mut xb)
+        xb.push_str(pad)
+        if delim == 0 { xb.push_byte(0) }
+        let xs = rdx_index_sep_byte(xb.view_of(), 0, xb.len(), delim, 1, sep, 0, 8)
+        assert xs.rows[0].key == want0
+        if sep == ':' { assert xs.rows[1].key == 0x613b_3b00_0000_0000 }
+    }
+    let z70 = std.bytes.Bytes.zeroed(70_000)
+    assert rdx_estimate_lines(b"", '\n') == 0
+    assert rdx_estimate_lines(b"a\nb\nc", '\n') == 3
+    assert rdx_estimate_lines(z70.view_of(), '\n') == 256
+    let prev_sm: u64 = (1 << 62) | (1 << 63)
+    let cur_sm: u64 = 1 << 2
+    for (f, lo, hi) in [(1u64, 61u64, 62u64), (2, 63, 63), (3, 64, 66), (4, 67, 68)] { assert_opt_span(rdx_sep_field_mask(64, 61, 68, f, prev_sm, cur_sm, true), lo, hi) }
+    assert_opt_span(rdx_sep_field_mask(64, 64, 64, 2, 0, 0, false), 64, 64)
+    for (hi, f, has_p) in [(68u64, 0u64, true), (68, 5, true), (125, 1, true), (68, 2, false)] { assert rdx_sep_field_mask(64, 61, hi, f, prev_sm, cur_sm, has_p) is .None }
+}
+
+test "radix small-bucket sorting, distribution, and level kernels preserve stability and guards; in-place partitioning yields an exact bucketed permutation" {
+    let src: [LineRec; 4] = [line_rec(2, 0, 1), line_rec(1, 1, 1), line_rec(2, 2, 1), line_rec(1, 3, 1)]
+    let (r0, r1, r2, r3) = (src[0], src[1], src[2], src[3])
+    let dst: [LineRec; 4] = [rdx_blank(); 4]
+    rdx_sort3_into(r0, r1, r2, mut dst, 0)
+    assert_offs_eq(dst[0..3], [1, 0, 2])
+    for at in [2u64, std.u64.MAX] { rdx_sort3_into(r0, r1, r2, mut dst, at) }
+    rdx_sort4_into(r0, r1, r2, r3, mut dst, 0)
+    assert_offs_eq(dst, [1, 3, 0, 2])
+    for at in [1u64, std.u64.MAX] { rdx_sort4_into(r0, r1, r2, r3, mut dst, at) }
+    let out: [LineRec; 4] = [rdx_blank(); 4]
+    let tiny: [LineRec; 2] = [rdx_blank(); 2]
+    rdx_insertion_copy(src, mut tiny)
+    rdx_insertion_copy(src, mut out)
+    assert_offs_eq(out, [1, 3, 0, 2])
+    let pa: [LineRec; 18] = [rdx_blank(); 18]
+    let pb: [LineRec; 18] = [rdx_blank(); 18]
+    for n in 0..19 {
+        for i in 0..n {
+            pa[i] = line_rec(((i * 7) + 3) % 5, i.to_u32(), 1)
+            pb[i] = rdx_blank()
+        }
+        rdx_insertion_copy(pa[0..n], mut pb[0..n])
+        rdx_insertion(mut pa[0..n])
+        assert_recs_eq(pa[0..n], pb[0..n])
+        assert_sorted_recs(pa[0..n])
+    }
+    let small_dst: [LineRec; 2] = [rdx_blank(); 2]
+    rdx_insertion_copy([line_rec(3, 0, 1), r1, r2], mut small_dst)
+    assert small_dst[0].key == 0
+    assert small_dst[1].key == 0
+    let e32: [u32; 257] = [0; 257]
+    let e64: [u64; 257] = [0; 257]
+    let d32: [LineRec; 4] = [rdx_blank(); 4]
+    let d64: [LineRec; 4] = [rdx_blank(); 4]
+    rdx_distribute_u32(src, mut d32, mut e32, 1, 0)
+    rdx_distribute(src, mut d64, mut e64, 1, 0)
+    assert_recs_eq(d32, d64)
+    let dst5: [LineRec; 5] = [rdx_blank(); 5]
+    let dirty: [u32; 257] = [0xffff_fff0; 257]
+    dirty[0] = 777
+    rdx_distribute_u32([r0, line_rec(0, 1, 1), r2, line_rec(1, 3, 1), line_rec(0, 4, 1)], mut dst5, mut dirty, 0, 0)
+    assert_sorted_recs(dst5)
+    assert_offs_eq(dst5, [1, 4, 3, 0, 2])
+    for (idx, want) in [(0u64, 0u32), (1, 2), (2, 3), (3, 5)] { assert dirty[idx] == want }
+    for v in dirty[4..257] { assert v == 5 }
+    let dst3: [LineRec; 3] = [rdx_blank(); 3]
+    dirty[0] = 999
+    rdx_distribute_u32([line_rec(255, 10, 1), line_rec(1, 11, 1), line_rec(255, 12, 1)], mut dst3, mut dirty, 0, 0)
+    assert_sorted_recs(dst3)
+    assert_offs_eq(dst3, [11, 10, 12])
+    for (idx, want) in [(0u64, 0u32), (1, 0), (2, 1), (255, 1), (256, 3)] { assert dirty[idx] == want }
+    let empty_r: [LineRec; 0] = []
+    let empty_d: [LineRec; 0] = []
+    let dirty2: [u32; 257] = [0xffff_fff0; 257]
+    dirty2[0] = 777
+    rdx_distribute_u32(empty_r, mut empty_d, mut dirty2, 0, 0)
+    for v in dirty2 { assert v == 0 }
+    let fa: [LineRec; 4] = [rdx_blank(); 4]
+    let fb: [LineRec; 4] = [r0, r1, r2, r3]
+    rdx_finish_child(mut fa, mut fb, 0, 0, true)
+    rdx_finish_child(mut fa, mut fb, 0, 4, true)
+    assert_offs_eq(fa, [1, 3, 0, 2])
+    let fa2: [LineRec; 4] = [r0, r1, r2, r3]
+    let fb2: [LineRec; 4] = [rdx_blank(); 4]
+    rdx_level_minmax_u64(mut fa2, mut fb2, 3, 1, false, 1, 2)
+    rdx_level_minmax_u64(mut fa2, mut fb2, 0, 4, false, 1, 2)
+    assert_offs_eq(fa2, [1, 3, 0, 2])
+    let ma: [LineRec; 2] = [line_rec(5, 0, 0), line_rec(2, 1, 0)]
+    let mb: [LineRec; 2] = [rdx_blank(); 2]
+    rdx_msd_minmax(mut ma, mut mb, 2, 5)
+    assert ma[0].key == 2
+    assert ma[1].key == 5
+    rdx_level_minmax(mut ma, mut mb, 0, 2, true, 2, 5)
+    assert mb[0].key == 2
+    assert mb[1].key == 5
+    let ma_i: [LineRec; 2] = [line_rec(9, 0, 0), line_rec(1, 1, 0)]
+    rdx_msd_minmax(mut ma_i, mut mb, 9, 1)
+    assert ma_i[0].key == 1
+    assert ma_i[1].key == 9
+    let ma_i2: [LineRec; 2] = [line_rec(7, 0, 0), line_rec(3, 1, 0)]
+    rdx_level_minmax_u64(mut ma_i2, mut mb, 0, 2, true, 7, 3)
+    assert mb[0].key == 3
+    assert mb[1].key == 7
+    let l16a: [LineRec; 128] = [rdx_blank(); 128]
+    let l16b: [LineRec; 128] = [rdx_blank(); 128]
+    for (lo, hi, to_b) in [(50u64, 50u64, false), (60, 50, true), (0, 101, false)] { rdx_level_16(mut l16a[0..100], mut l16b[0..100], lo, hi, to_b) }
+    for to_b in [true, false] {
+        for i in 0..100 {
+            l16a[i] = line_rec((((99 - i) * 13) % 17) << 20, i.to_u32(), 1)
+            l16b[i] = rdx_blank()
+        }
+        rdx_level_16(mut l16a[0..100], mut l16b[0..100], 0, 100, to_b)
+        if to_b { assert_sorted_recs(l16b[0..100]) } else { assert_sorted_recs(l16a[0..100]) }
+        for i in 0..128 {
+            l16a[i] = line_rec(((((127 - i) * 37) % 29) << 56) | (i & 3), i.to_u32(), 1)
+            l16b[i] = rdx_blank()
+        }
+        rdx_level_16(mut l16a, mut l16b, 0, 128, to_b)
+        if to_b { assert_sorted_recs(l16b) } else { assert_sorted_recs(l16a) }
+    }
+    for i in 0..40 {
+        l16a[i] = line_rec(42, i.to_u32(), 1)
+        l16b[i] = rdx_blank()
+    }
+    rdx_level_16(mut l16a[0..40], mut l16b[0..40], 0, 40, true)
+    for i in 0..40 {
+        assert l16b[i].key == 42
+        assert l16b[i].off == i.to_u32()
+    }
+    let a1: [LineRec; 2] = [line_rec(99, 7, 1), rdx_blank()]
+    let b1: [LineRec; 2] = [rdx_blank(); 2]
+    rdx_level_16(mut a1, mut b1, 0, 1, true)
+    rdx_level_16(mut a1, mut b1, 0, 1, false)
+    assert b1[0].key == 99
+    assert b1[0].off == 7
+    assert a1[0].key == 99
+    let base_v: Vec<LineRec> = Vec.with_capacity(512)
+    let scratch_v = Vec.filled(512, rdx_blank())
+    let xs: u64 = 0x1234_5678_9abc_def0
+    let mn = std.u64.MAX
+    let mx: u64 = 0
+    for i in 0..512 {
+        xs ^= xs << 13
+        xs ^= xs >> 7
+        xs ^= xs << 17
+        let kk = 0x1000_0000_0000_0000 + (((xs >> 40) & 0xff) << 16) + (i & 3)
+        base_v.push(line_rec(kk, i.to_u32(), 1))
+        if kk < mn { mn = kk }
+        if kk > mx { mx = kk }
+    }
+    let c64 = base_v.clone()
+    let c2k = base_v.clone()
+    let cw = base_v.clone()
+    let cwb = base_v.clone()
+    let c64b = base_v.clone()
+    let tb_v = move base_v
+    let out_v = Vec.filled(512, rdx_blank())
+    rdx_level_64(mut c64.view_of_mut(), mut scratch_v.view_of_mut(), 0, 512, false, mn, mx)
+    rdx_level_2048(mut c2k.view_of_mut(), mut scratch_v.view_of_mut(), 0, 512, false, mn, mx)
+    rdx_level_wide(mut cw.view_of_mut(), mut scratch_v.view_of_mut(), 0, 512, false, mn, mx)
+    rdx_level_wide(mut cwb.view_of_mut(), mut scratch_v.view_of_mut(), 0, 512, false, mx, mn)
+    rdx_level_64(mut c64b.view_of_mut(), mut scratch_v.view_of_mut(), 0, 512, false, mn, mn + 16)
+    rdx_level_2048(mut tb_v.view_of_mut(), mut out_v.view_of_mut(), 0, 512, true, mn, mx)
+    let want_v = c64.view_of()
+    assert_sorted_recs(want_v)
+    for got_v in [c2k.view_of(), cw.view_of(), cwb.view_of(), c64b.view_of(), out_v.view_of()] { assert_recs_eq(got_v, want_v) }
+    let small_ends: [u64; 10] = [0; 10]
+    let rows_one: Vec<LineRec> = [line_rec(5, 0, 1)]
+    assert !rdx_inplace_part_u32(mut rows_one.view_of_mut(), mut small_ends, 0, 0)
+    let ends: [u64; 257] = [77; 257]
+    let empty_v: Vec<LineRec> = []
+    assert rdx_inplace_part_u32(mut empty_v.view_of_mut(), mut ends, 0, 0)
+    assert ends[0] == 0
+    assert ends[256] == 0
+    let p_rows: Vec<LineRec> = Vec.with_capacity(262_144)
+    let orig_keys: Vec<u64> = Vec.with_capacity(262_144)
+    let seen = std.bytes.Bytes.with_capacity(262_144)
+    for (pn, base_k, shift_arg) in [(1024u64, 1000u64, 72u64), (262_144, 0, 40)] {
+        p_rows.clear()
+        orig_keys.clear()
+        seen.clear()
+        seen.resize(pn, 0)
+        let st: u64 = 0xcafe_babe_dead_beef
+        for i in 0..pn {
+            st ^= st << 13
+            st ^= st >> 7
+            st ^= st << 17
+            let k = if pn == 1024 { base_k + (((i * 97 + 31) & 255) << 8) + (i & 255) } else { st >> 16 }
+            p_rows.push(line_rec(k, i.to_u32(), (i & 7).to_u32()))
+            orig_keys.push(k)
+        }
+        assert rdx_inplace_part_u32(mut p_rows.view_of_mut(), mut ends, base_k, shift_arg)
+        assert ends[0] == 0
+        assert ends[256] == pn
+        let p_view = p_rows.view_of()
+        let off_sum: u64 = 0
+        let visited: u64 = 0
+        for b in 0..256 {
+            let lo = ends[b]
+            let hi = ends[b + 1]
+            assert lo <= hi
+            assert hi <= pn
+            for r in p_view[lo..hi] {
+                let off = r.off.to_u64()
+                assert off < pn
+                assert seen.byte(off) == 0
+                seen.set(off, 1)
+                assert r.key == orig_keys[off]
+                assert r.len == (r.off & 7)
+                assert (((r.key - base_k) >> (shift_arg & 63)) & 255) == b
+                off_sum += off
+                visited += 1
+            }
+        }
+        assert visited == pn
+        assert off_sum == pn * (pn - 1) / 2
+    }
+}
+
+test "radix multi-key refinement, stripe checks, ordered-field probes, rdx_refine_plain, and rdx_single preserve order and guards" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let buf = std.bytes.Bytes.new()
+        for i in 0..300 {
+            let ri = 299 - i
+            buf.push_str(if ri % 2 == 1 { "grp0000,-" } else { "grp0000," })
+            buf.push_u64(ri % 5)
+            buf.push_byte(',')
+            buf.push_u64(1000 + ri)
+            buf.push_str(",padding_for_32byte_simd_window\n")
+        }
+        let data = buf.view_of()
+        let opts = parse_args(["-r", "-t,", "-k1,1", "-k2,2n"])?
+        let rows = expect_indexed(rdx_sort(data, opts, 1))[0].rows
+        assert rows.len() == 300
+        for i in 1..rows.len() { assert !(cmp_lines_full(data, rows[i - 1], rows[i], opts) is .Greater) }
+        let srows = expect_indexed(rdx_sort(data, parse_args(["-s", "-t,", "-k1,1"])?, 1))[0].rows
+        assert srows.len() == 300
+        for i in 1..srows.len() { assert srows[i - 1].off < srows[i].off }
+        let lbuf = std.bytes.Bytes.new()
+        for i in 0..40 {
+            lbuf.resize(lbuf.len() + 110, 'k')
+            lbuf.push_byte(('z' - (i % 26)).to_u8())
+            lbuf.push_byte('\n')
+        }
+        let ldata = lbuf.view_of()
+        let lrows = expect_indexed(rdx_sort(ldata, parse_args([])?, 1))[0].rows
+        assert lrows.len() == 40
+        for i in 1..lrows.len() { assert !(cmp_bytes_fast(rdx_line(ldata, lrows[i - 1]), rdx_line(ldata, lrows[i])) is .Greater) }
+    }
+    let sd = std.bytes.Bytes.new()
+    for tl in ["1\n", "2\n", "3a\n", "3b\n"] {
+        sd.resize(sd.len() + 71, 'a')
+        sd.push_str(tl)
+    }
+    let stop = std.sync.Atomic.new(std.u64.MAX)
+    let ok = rdx_stripe_check_plain(sd.view_of(), 0, sd.len(), '\n', false, false, stop, 0, true)
+    let bad = rdx_stripe_check_plain(sd.view_of(), 0, sd.len(), '\n', true, false, stop, 0, true)
+    let _ = stop.into_inner()
+    assert !ok.bad
+    assert bad.bad
+    assert ok.lines == 4
+    assert bad.bad_line == 2
+    let kd = b"row_0001,grp_0000,zzzzzzzzzzzzzz\nrow_0002,grp_0000,aaaaaaaaaaaaaa\nrow_0002,grp_0000,bbbbbbbbbbbbbb\n"
+    let kr: [LineRec; 2] = [line_rec(0, 0, 32), line_rec(0, 33, 32)]
+    let kr_rev: [LineRec; 2] = [kr[1], kr[0]]
+    for (mode, wf, wr) in [(0u8, 1u8, 0u8), (2, 0, 1), (1, 1, 0)] {
+        assert rdx_ordered_sep_last_fast(kd, kr, 2, ',', 8, mode) == wf
+        assert rdx_ordered_sep_last_fast(kd, kr_rev, 2, ',', 8, mode) == wr
+    }
+    let small8: [u8; 8] = [0; 8]
+    assert rdx_ordered_sep_last_fast(small8, kr, 2, ',', 8, 0) == 2
+    for (f, mode) in [(0u64, 0u8), (5, 0), (2, 99)] { assert rdx_ordered_sep_last_fast(kd, kr, f, ',', 8, mode) == 2 }
+    let kopts = parse_args(["-t,", "-k2,2"])?
+    let kplan = rdx_primary(kopts)
+    assert rdx_ordered_sep_byte(kd, kr, kplan, kopts, 8, ',')
+    assert !rdx_ordered_sep_byte(kd, kr_rev, kplan, kopts, 8, ',')
+    assert rdx_ordered_sep_byte(kd, kr, Primary { index: std.u64.MAX, ..kplan }, kopts, 8, ',')
+    let bopts = parse_args(["-k2,2"])?
+    let bplan = rdx_primary(bopts)
+    let bd = b"  a1   sameKEY1 1   padding_padding_padding\n  a2   sameKEY1 2   padding_padding_padding\n"
+    let br: [LineRec; 2] = [line_rec(0, 0, 43), line_rec(0, 44, 43)]
+    assert rdx_ordered_blank_byte(bd, br, bplan, bopts, 8)
+    assert !rdx_ordered_blank_byte(bd, [br[1], br[0]], bplan, bopts, 8)
+    assert rdx_ordered_blank_byte(bd, br, Primary { index: std.u64.MAX, ..bplan }, bopts, 8)
+    let pbuf = std.bytes.Bytes.new()
+    let prows: Vec<LineRec> = Vec.with_capacity(41)
+    for _ in 0..40 {
+        prows.push(line_rec(0, pbuf.len().to_u32(), 100))
+        push_rep_line('x', 100, mut pbuf)
+    }
+    let small_off = pbuf.len().to_u32()
+    pbuf.resize(pbuf.len() + 99, 'x')
+    pbuf.push_str("a\n")
+    prows.push(line_rec(0, small_off, 100))
+    let ptmp = Vec.filled(41, rdx_blank())
+    let pcfg = PlainRefineCfg { reverse: false, no_nul: true, check_eq: true }
+    rdx_refine_plain(pbuf.view_of(), mut prows.view_of_mut(), mut ptmp.view_of_mut(), 0, pcfg)
+    assert prows[0].off == small_off
+    for i in 1..40 { assert prows[i].off < prows[i + 1].off }
+    let sv3 = b"c\na\nb\n"
+    let sp_st = rdx_empty()
+    for off in [0u64, 2, 4] { sp_st.rows.push(line_rec(rdx_bytes_in(sv3, off, 1), off.to_u32(), 1)) }
+    let plain_o = parse_args([])?
+    let plain_p = rdx_primary(plain_o)
+    let s3 = expect_indexed(rdx_single(sv3, plain_p, plain_o, move sp_st))
+    assert_offs_eq(s3[0].rows.view_of(), [2, 4, 0])
+}
+
+test "radix repack, plain equality, prefix jump, and tie-flush kernels handle boundaries and guards" {
+    let rr: [LineRec; 3] = [line_rec(0xdead_beef, 0, 5), line_rec(0xdead_beef, 6, 3), line_rec(0xdead_beef, 99, 5)]
+    let rr_bl = rdx_repack_blank_lead(b"  abc\nDEF\n", mut rr, 0, 0, true)
+    assert !rr_bl.sorted_k
+    assert rr[0].key == 0x4142_4300_0000_0000
+    assert rr[1].key == 0x4445_4600_0000_0000
+    assert rr[2].key == 0
+    for i in 0..3 { rr[i].key = 0xdead_beef }
+    let rr_f = rdx_repack_fold(b"  abc\nDEF\n", mut rr, 0, 0)
+    assert !rr_f.sorted_k
+    assert rr[0].key == 0x2020_4142_4300_0000
+    assert rr[1].key == 0x4445_4600_0000_0000
+    assert rr[2].key == 0
+    let src_b = std.bytes.Bytes.with_capacity(200)
+    for i in 0..200 { src_b.push_byte((' ' + (i % 97)).to_u8()) }
+    let src_v = src_b.view_of()
+    let empty_r: [LineRec; 0] = []
+    let rp_empty = rdx_repack_plain_word(src_v, mut empty_r, 0, 0)
+    assert rp_empty.sorted_k
+    let bad_row: [LineRec; 1] = [line_rec(0x5555_5555, 9999, 10)]
+    assert rdx_repack_plain_one(src_v, 9999, 10, 0) == 0
+    assert rdx_repack_plain_one(src_v, 0, 10, std.u64.MAX) == 0
+    let rp_pw = rdx_repack_plain_word(src_v, mut bad_row, std.u64.MAX, 0)
+    assert_repack_const(rp_pw, bad_row[0].key, 0, 10, 10)
+    let rp_sn = rdx_repack_sep_num(src_v, mut bad_row, 2, ',', 0)
+    assert_repack_const(rp_sn, bad_row[0].key, RDX_SIGN, 0, 0)
+    let rp_sb = rdx_repack_sep_byte(src_v, mut bad_row, 2, ',', 0, 0)
+    assert_repack_const(rp_sb, bad_row[0].key, 0, std.u64.MAX, 0)
+    bad_row[0].key = 0x5555_5555
+    let rp_bb = rdx_repack_blank_byte(src_v, mut bad_row, 2, true, 0, 0)
+    assert_repack_const(rp_bb, bad_row[0].key, 0, std.u64.MAX, 0)
+    let eqb = bytes_from_str(std.text.repeat("01234567abcdefghijklmnopqrstuvwxyz0123456789ABCD", 10))
+    eqb.push_str("01234567abcdefghijklmnopqrstuvwxyz0123456789ABCE")
+    let eqd = eqb.view_of()
+    let eq_rows: [LineRec; 10] = [rdx_blank(); 10]
+    for i in 0..10 { eq_rows[i] = line_rec(0, (i * 48).to_u32(), 48) }
+    for skip in [8u64, 24, 36, 48] { assert rdx_plain_all_eq(eqd, eq_rows, skip) }
+    eq_rows[9] = line_rec(0, 480, 48)
+    for skip in [8u64, 24, 36] { assert !rdx_plain_all_eq(eqd, eq_rows, skip) }
+    assert !rdx_plain_all_eq(eqd, [line_rec(0, 9999, 10), line_rec(0, 0, 10)], 0)
+    assert !rdx_plain_all_eq(eqd, [line_rec(0, 0, 48), line_rec(0, 48, 48), line_rec(0, 9999, 48), line_rec(0, 96, 48)], 8)
+    assert rdx_plain_all_eq(eqd, empty_r, 8)
+    let vd = b"pkg-1.2.10\npkg-1.2.2\npkg-1.2.100\npkg-1.2.3\npkg-1.2.1\n"
+    let empty_v: Vec<LineRec> = []
+    assert !rdx_repack_version_raw(vd, mut empty_v.view_of_mut(), 8, 0).1
+    let bad_v: [LineRec; 1] = [line_rec(0, 9999, 10)]
+    assert !rdx_repack_version_raw(vd, mut bad_v, 8, 0).1
+    let vrows: Vec<LineRec> = [line_rec(0, 0, 10), line_rec(0, 11, 9), line_rec(0, 21, 11), line_rec(0, 33, 9), line_rec(0, 43, 9)]
+    let (v_st, _) = rdx_repack_version_raw(vd, mut vrows.view_of_mut(), 8, 0)
+    assert !v_st.sorted_k
+    for vr in vrows { assert vr.key == rdx_version_ext(vd[vr.off.to_u64()..vr.off.to_u64() + vr.len.to_u64()], 8).0 }
+    let kopts = parse_args(["-t,", "-k2,2"])?
+    let kplan = rdx_primary(kopts)
+    let pcfg = PlainRefineCfg { reverse: false, no_nul: true, check_eq: true }
+    let plain_o = parse_args([])?
+    let plain_p = rdx_primary(plain_o)
+    let fbuf = std.bytes.Bytes.new()
+    let short_tmp: [LineRec; 1] = [rdx_blank()]
+    let vtmp = vrows.clone()
+    rdx_ties_flush_field(vd, mut vrows.view_of_mut(), mut short_tmp, kplan, kopts, 8, 0, ',', [0], [99], 1, mut fbuf)
+    rdx_ties_flush_plain(vd, mut vrows.view_of_mut(), mut short_tmp, 8, pcfg, [0], [99], 1)
+    for (sk, cnt) in [(std.u64.MAX, 1u64), (8, 5)] { rdx_ties_flush_field(vd, mut vrows.view_of_mut(), mut vtmp.view_of_mut(), kplan, kopts, sk, 0, ',', [0], [99], cnt, mut fbuf) }
+    for (sk, cnt) in [(std.u64.MAX - 2, 1u64), (8, 5)] { rdx_ties_flush_plain(vd, mut vrows.view_of_mut(), mut vtmp.view_of_mut(), sk, pcfg, [0], [99], cnt) }
+    let pd = b"prefix__z\nprefix__a\nprefix__c\nprefix__b\n"
+    let tprows: [LineRec; 4] = [line_rec(0, 0, 9), line_rec(0, 10, 9), line_rec(0, 20, 9), line_rec(0, 30, 9)]
+    let tptmp: [LineRec; 4] = [rdx_blank(); 4]
+    rdx_ties_flush_plain(pd, mut tprows, mut tptmp, 8, pcfg, [0, 2], [2, 4], 2)
+    assert_offs_eq(tprows, [10, 0, 30, 20])
+    let fd = b"a,12345678z\nb,12345678a\n                    "
+    let frows: [LineRec; 2] = [line_rec(0, 0, 11), line_rec(0, 12, 11)]
+    let ftmp: [LineRec; 2] = [rdx_blank(); 2]
+    rdx_ties_flush_field(fd, mut frows, mut ftmp, kplan, kopts, 8, 0, ',', [0], [2], 1, mut fbuf)
+    assert_offs_eq(frows, [12, 0])
+    // Overflow guards: lo + 1 >= hi wrap and skip near u64.MAX in rdx_ties_flush_field and rdx_ties_flush_plain.
+    rdx_ties_flush_field(fd, mut frows, mut ftmp, kplan, kopts, 8, 0, ',', [std.u64.MAX], [2], 1, mut fbuf)
+    rdx_ties_flush_plain(pd, mut tprows, mut tptmp, 8, pcfg, [std.u64.MAX], [2], 1)
+    assert_offs_eq(frows, [12, 0])
+    assert_offs_eq(tprows[0..2], [10, 0])
+    let cfg_nul = PlainRefineCfg { reverse: false, no_nul: false, check_eq: true }
+    for hs in [std.u64.MAX - 8, std.u64.MAX - 15, std.u64.MAX - 16] { rdx_ties_flush_plain(pd, mut tprows, mut tptmp, hs, cfg_nul, [0], [2], 1) }
+    rdx_ties_flush_field(fd, mut frows, mut ftmp, kplan, kopts, std.u64.MAX - 8, 0, ',', [0], [2], 1, mut fbuf)
+    assert rdx_cmp_plain_from(pd, tprows[0], tprows[1], std.u64.MAX - 8, false) is .Equal
+    assert rdx_cmp_plain_from(pd, tprows[0], tprows[1], std.u64.MAX - 1, false) is .Equal
+    assert rdx_cmp_plain_from(pd, line_rec(0, 0, 2), tprows[0], std.u64.MAX - 8, false) is .Less
+    let r1_v: [LineRec; 1] = [line_rec(1, 0, 3)]
+    let r2_v: [LineRec; 2] = [line_rec(1, 0, 3); 2]
+    let t2_v: [LineRec; 2] = [rdx_blank(); 2]
+    rdx_ties_batched(b"aaa\naaa\n", mut r1_v, mut short_tmp, plain_p, plain_o, 8, 1, 2, 0, 0, mut fbuf)
+    for g in [0u64, 2] { rdx_ties_batched(b"aaa\naaa\n", mut r2_v, mut t2_v, plain_p, plain_o, 8, g, 2, 0, 0, mut fbuf) }
+    rdx_ties_batched(b"aaa\naaa\n", mut r2_v, mut short_tmp, plain_p, plain_o, 8, 1, 2, 0, 0, mut fbuf)
+    assert r2_v[0].key == 1
+    assert r2_v[1].key == 1
+    let jbuf = std.bytes.Bytes.new()
+    let jbuf24 = std.bytes.Bytes.new()
+    for i in 0..4100 {
+        let ch = ('a' + (i % 26)).to_u8()
+        if i == 2048 {
+            jbuf.push_str("aaaaaaaa_DIFF_00_xyz\n")
+        } else {
+            jbuf.push_str("aaaaaaaabbbbbbbb_00")
+            jbuf.push_byte(ch)
+            jbuf.push_byte('\n')
+        }
+        jbuf24.push_str("aaaaaaaabbbbbbbbcccccccc")
+        jbuf24.push_byte(ch)
+        jbuf24.push_byte('\n')
+    }
+    let jst = rdx_index(jbuf.view_of(), 0, jbuf.len(), '\n', plain_p)
+    assert rdx_repack_plain_jump(jbuf.view_of(), mut jst.rows.view_of_mut(), 8, 0).0 == 8
+    let jst2 = rdx_index(jbuf.view_of(), 0, jbuf.len(), '\n', plain_p)
+    let jrun = expect_indexed(rdx_single(jbuf.view_of(), plain_p, plain_o, move jst2))
+    assert jrun.len() == 1
+    assert jrun[0].rows.len() == 4100
+    let first_r = jrun[0].rows[0]
+    assert first_r.len == 20
+    assert std.bytes.eq(jbuf.view_range(first_r.off.to_u64(), first_r.off.to_u64() + 14), b"aaaaaaaa_DIFF_")
+    let jst24 = rdx_index(jbuf24.view_of(), 0, jbuf24.len(), '\n', plain_p)
+    let (j24, mn24, mx24) = rdx_repack_plain_jump(jbuf24.view_of(), mut jst24.rows.view_of_mut(), 8, 0)
+    assert j24 == 32
+    assert mn24 < mx24
+}
+
+test "radix heavy-bucket selection and transpose balance split heavy buckets, clamp workers, and finish updates unique ends" {
+    let e0: [u64; 0] = []
+    assert rdx_heavy_bucket(e0, 10, 3).1 == 0
+    assert rdx_heavy_bucket([0], 10, 3).1 == 0
+    assert rdx_heavy_bucket([1, 10], 10, 3).1 == 0
+    assert rdx_heavy_bucket([0, 8, 4], 10, 3).1 == 0
+    assert rdx_heavy_bucket([0, 20], 10, 3).1 == 0
+    assert rdx_heavy_bucket([0, 2, 9, 10], 10, 7).1 == 0
+    let (hb0_lo, hb0_hi) = rdx_heavy_bucket([0, 70_000], 80_000, 65_536)
+    assert hb0_lo == 0
+    assert hb0_hi == 0
+    let (hb1_lo, hb1_hi) = rdx_heavy_bucket([0, 2, 9, 10], 10, 5)
+    assert hb1_lo == 2
+    assert hb1_hi == 9
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let s_empty: Vec<Stripe> = []
+        assert rdx_transpose_balance(move s_empty, 0).len() == 0
+        assert rdx_transpose_balance(wrap_stripe([], [], std.u64.MAX, 0, .MayNul), 1).len() == 1
+        let rows: Vec<LineRec> = Vec.with_capacity(70_200)
+        let exp_sum: u64 = 0
+        for i in 0..100 {
+            rows.push(line_rec(0x0010_0000_0000_0000 + i, i.to_u32(), 1))
+            exp_sum += i
+        }
+        for i in 0..70_000 {
+            rows.push(line_rec(0x0100_0000_0000_0000 + (((i * 73) % 251) << 40), (100 + i).to_u32(), 1))
+            exp_sum += 100 + i
+        }
+        for i in 0..100 {
+            rows.push(line_rec(0x0200_0000_0000_0000 + i, (70_100 + i).to_u32(), 1))
+            exp_sum += 70_100 + i
+        }
+        let out = rdx_transpose_balance(wrap_stripe(move rows, [0, 100, 70_100, 70_200], 0, std.u64.MAX, .Clean), 4)
+        assert out.len() >= 3
+        let last_si = out.len() - 1
+        assert out[0].rows.len() == 100
+        assert out[last_si].rows.len() == 100
+        let got_rows: u64 = 0
+        let got_sum: u64 = 0
+        let have_heavy = false
+        let prev_hk: u64 = 0
+        let prev_hoff: u64 = 0
+        for si in 0..out.len() {
+            let rn = out[si].rows.len()
+            let en = out[si].ends.len()
+            assert en >= 2
+            assert out[si].ends[0] == 0
+            assert out[si].ends[en - 1] == rn
+            for ei in 1..en { assert out[si].ends[ei] >= out[si].ends[ei - 1] }
+            for ri in 0..rn {
+                let roff = out[si].rows[ri].off.to_u64()
+                if si == 0 {
+                    assert roff == ri
+                } else if si == last_si {
+                    assert roff == 70_100 + ri
+                } else {
+                    let rk = out[si].rows[ri].key
+                    assert roff >= 100
+                    assert roff < 70_100
+                    if have_heavy {
+                        assert rk >= prev_hk
+                        if rk == prev_hk { assert roff > prev_hoff }
+                    }
+                    prev_hk = rk
+                    prev_hoff = roff
+                    have_heavy = true
+                }
+                got_sum += roff
+            }
+            got_rows += rn
+        }
+        assert got_rows == 70_200
+        assert got_sum == exp_sum
+        assert have_heavy
+        assert_balance_clamp(std.u64.MAX, 255)
+        assert_balance_clamp(366, 63)
+        let r_unc: Vec<LineRec> = Vec.with_capacity(80_000)
+        for i in 0..80_000 { r_unc.push(line_rec(i, i.to_u32(), 1)) }
+        let out_unc = rdx_transpose_balance(wrap_stripe(move r_unc, [0, 70_000], 0, 79_999, .MayNul), 4)
+        assert out_unc.len() == 1
+        assert out_unc[0].rows.len() == 80_000
+        assert out_unc[0].ends.len() == 2
+    }
+    let ud = b"aa\naa\nbb\nbb\n"
+    let uopts = parse_args(["-u"])?
+    let uplan = rdx_primary(uopts)
+    let ust = rdx_index(ud, 0, ud.len(), '\n', uplan)
+    ust.ends = [0, 2, 4]
+    rdx_finish(ud, uplan, uopts, 8, mut ust)
+    assert ust.rows.len() == 2
+    assert ust.ends.len() == 2
+    assert ust.ends[0] == 0
+    assert ust.ends[1] == 2
+    let popts = parse_args([])?
+    let pplan = rdx_primary(popts)
+    let pst = rdx_index(ud, 0, ud.len(), '\n', pplan)
+    pst.ends = [0, 2, 4]
+    rdx_finish(ud, pplan, popts, 8, mut pst)
+    assert pst.rows.len() == 4
+    assert pst.ends.len() == 3
+    assert pst.ends[2] == 4
+}
+
+test "rdx_sort_bounded respects skip-count guards, skewed sample windows, and explicit -S" {
+    let o_def = parse_args([])?
+    let o_num = parse_args(["-n"])?
+    let o_buf = parse_args(["-n", "-S", "64M"])?
+    let cap_lim = EXT_BASE_CHUNK / 33
+    assert rdx_can_skip_count(cap_lim, o_def, cap_lim, EXT_BASE_CHUNK)
+    assert rdx_can_skip_count(cap_lim, o_def, std.u64.MAX, EXT_BASE_CHUNK)
+    assert !rdx_can_skip_count(cap_lim + 1, o_def, std.u64.MAX, EXT_BASE_CHUNK)
+    assert !rdx_can_skip_count(100_000, o_def, 99_999, EXT_BASE_CHUNK)
+    assert !rdx_can_skip_count(268_435_456, o_num, 8_388_608, EXT_BASE_CHUNK)
+    for sz in [33_554_432u64, 1_048_576, 1_024] { assert !rdx_can_skip_count(sz, o_buf, std.u64.MAX, EXT_BASE_CHUNK) }
+    for shrunk in [EXT_PAR_SPILL_MIN, 16_777_216u64] {
+        let low_lim = shrunk / 33
+        assert rdx_can_skip_count(low_lim, o_def, std.u64.MAX, shrunk)
+        assert !rdx_can_skip_count(low_lim + 1, o_def, std.u64.MAX, shrunk)
+    }
+    let unprobed_lim = ext_limits(o_def, EXT_BASE_CHUNK)
+    assert ext_sort_work_cap(unprobed_lim, false) == EXT_PAR_SPILL_MIN
+    assert ext_sort_work_cap(unprobed_lim, true) == EXT_BASE_CHUNK
+    assert !rdx_can_skip_count(300_000, o_def, std.u64.MAX, ext_sort_work_cap(unprobed_lim, false))
+    let dn: u64 = 300_000
+    let span = dn - 4096
+    let step = span / 3
+    let skew = std.bytes.Bytes.with_capacity(dn)
+    let dense = std.bytes.Bytes.with_capacity(dn)
+    for i in 0..dn {
+        skew.push_byte(if i >= 4096 && i < step { if i == 4096 { 'b' } else if i == 4098 { 'a' } else { '\n' } } else { 'a' })
+        let in_win = i < 4096 || (i >= step && i < step + 4096) || (i >= step * 2 && i < step * 2 + 4096) || i >= span
+        dense.push_byte(if in_win { if i == 0 { 'b' } else if i == 2 { 'a' } else { '\n' } } else { 'a' })
+    }
+    let sv = skew.view_of()
+    let dv = dense.view_of()
+    let actual = rdx_count(sv, '\n')
+    let d_actual = rdx_count(dv, '\n')
+    assert actual > 90_000
+    assert rdx_estimate_lines(sv, '\n') == 256
+    assert d_actual == 16_382
+    assert rdx_estimate_lines(dv, '\n') == dn
+    assert rdx_index(dv, 0, dn, '\n', rdx_primary(o_buf)).rows.len() == d_actual
+    // Run on the native pool: the 300 KB rdx_sort_bounded loop exceeds the 64 MiB VM byte cap.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for w in [1u64, 4] {
+            assert rdx_sort_bounded(sv, o_def, w, actual - 1, EXT_BASE_CHUNK) is .None
+            assert rdx_sort_bounded(sv, o_num, w, 10_000, EXT_BASE_CHUNK) is .None
+            assert rdx_sort_bounded(sv, o_def, w, actual, EXT_BASE_CHUNK) is .Some(_)
+            assert_indexed_count(rdx_sort_bounded(sv, o_num, w, dn, EXT_BASE_CHUNK), actual)
+            assert_indexed_count(rdx_sort_bounded(dv, o_buf, w, std.u64.MAX, EXT_BASE_CHUNK), d_actual)
+        }
+        // Under a shrunk 8 MiB cap (300 KB > 8 MiB / 33), dense sample windows must exact-count
+        // instead of reserving `dn` (300,000) LineRec slots.
+        let low_stripes = expect_indexed(rdx_sort(dv, o_def, 1, EXT_PAR_SPILL_MIN))
+        let low_s = low_stripes.pop()?
+        assert low_s.rows.len() == d_actual && low_s.rows.cap() < 65_536
+        let hi_stripes = expect_indexed(rdx_sort(dv, o_def, 1, EXT_BASE_CHUNK))
+        let hi_s = hi_stripes.pop()?
+        assert hi_s.rows.len() == d_actual && hi_s.rows.cap() >= dn
+    }
+}
+
+test "engine gather, copy, tile-end, and prefix8 kernels handle boundary lengths and enforce guards" {
+    let empty_u8: [u8; 0] = []
+    let empty_r: [LineRec; 0] = []
+    let small_dst: [u8; 8] = [0; 8]
+    let (gi0, gp0) = eng_gather_fast(empty_u8, empty_r, mut small_dst, 0, 0)
+    assert gi0 == 0
+    assert gp0 == 0
+    let (gi1, gp1) = eng_gather_fast(empty_u8, empty_r, mut small_dst, std.u64.MAX, std.u64.MAX)
+    assert gi1 == std.u64.MAX
+    assert gp1 == std.u64.MAX
+    let (gr0, gr1, gr2, gr3) = eng_gather_rev_fast(empty_u8, 0, 0, 0, '\n', mut small_dst, 0)
+    assert gr0 == 0
+    assert gr1 == 0
+    assert gr2 == 0
+    assert gr3 == 0
+    let src_b = std.bytes.Bytes.with_capacity(200)
+    for i in 0..200 { src_b.push_byte((' ' + (i % 97)).to_u8()) }
+    let src_v = src_b.view_of()
+    let dst_b: [u8; 200] = [0; 200]
+    eng_copy_bytes_slow(mut dst_b, 0, src_v, 0, 0)
+    eng_copy_bytes_slow(mut dst_b, 195, src_v, 0, 10)
+    for ln in [1u64, 5, 17, 63, 100, 180] {
+        eng_copy_bytes_slow(mut dst_b, 0, src_v, 7, ln)
+        assert std.bytes.eq(dst_b[0..ln], src_v[7..7 + ln])
+    }
+    let rsrc = std.bytes.Bytes.new()
+    for ln in COPY_REV_LENS {
+        for j in 0..ln { rsrc.push_byte(('a' + ((ln + j) % 26)).to_u8()) }
+        rsrc.push_byte('\n')
+    }
+    rsrc.push_str("tail_no_nl")
+    let rdata = rsrc.view_of()
+    let got_buf = eng_gather_rev(rdata, '\n')
+    let got = got_buf.view_of()
+    assert got.len() == rdata.len() + 1
+    assert std.bytes.eq(got[0..11], b"tail_no_nl\n")
+    let back_buf = eng_gather_rev(got, '\n')
+    let back = back_buf.view_of()
+    assert back.len() == rdata.len() + 1
+    assert back[rdata.len()] == '\n'
+    assert std.bytes.eq(back[0..rdata.len()], rdata)
+    assert eng_tile_end(empty_r, 0, 100) == 0
+    let trows: [LineRec; 3] = [line_rec(0, 0, 10), line_rec(0, 11, 20), line_rec(0, 32, 63)]
+    for (start, cap, want) in TILE_END_CASES { assert eng_tile_end(trows, start, cap) == want }
+    let gsrc = std.bytes.Bytes.new()
+    let grecs: Vec<LineRec> = []
+    for ln in 64..128 {
+        grecs.push(line_rec(0, gsrc.len().to_u32(), ln.to_u32()))
+        for j in 0..ln { gsrc.push_byte(('!' + ((ln * 7 + j) % 90)).to_u8()) }
+        gsrc.push_byte('\n')
+    }
+    let expect_len = gsrc.len()
+    gsrc.resize(gsrc.len() + 128, 0)
+    let gdst = std.bytes.Bytes.zeroed(expect_len + 128)
+    let (gg_i, gg_p) = eng_gather_fast(gsrc.view_of(), grecs.view_of(), mut gdst.slice_mut(0, expect_len + 128), 0, 0)
+    assert gg_i == 64
+    assert gg_p == expect_len
+    assert std.bytes.eq(gsrc.view_range(0, expect_len), gdst.view_range(0, expect_len))
+    let fsrc = std.bytes.Bytes.new()
+    for i in 0..200 { fsrc.push_byte(('a' + (i % 26)).to_u8()) }
+    fsrc.push_str("\nshort_tail")
+    let fsd = fsrc.view_of()
+    let frows: [LineRec; 2] = [line_rec(0, 0, 200), line_rec(0, 201, 10)]
+    let fdst = std.bytes.Bytes.zeroed(512)
+    let (gf_i, gf_p) = eng_gather_fast(fsd, frows, mut fdst.slice_mut(0, 100), 0, 0)
+    assert gf_i == 0
+    assert gf_p == 0
+    for (st, cap, wi, wp) in [(5u64, 256u64, 5u64, 0u64), (0, 0, 0, 0), (0, 500, 0, 0), (0, 256, 2, 212)] {
+        let (gi, gp) = eng_gather_fill_1t(fsd, frows, st, '\n', cap, mut fdst.slice_mut(0, 512))
+        assert gi == wi
+        assert gp == wp
+    }
+    assert fdst.byte(200) == '\n'
+    assert fdst.byte(211) == '\n'
+    assert std.bytes.eq(fdst.view_range(0, 200), fsd[0..200])
+    let p8b = std.bytes.Bytes.new()
+    let p8rows: Vec<LineRec> = []
+    for s in ["", "a", "1234567", "abcdefgh"] {
+        let off = p8b.len().to_u32()
+        p8b.push_str(s)
+        p8b.push_byte('\n')
+        p8rows.push(line_rec(rdx_bytes_in(p8b.view_of(), off.to_u64(), s.len()), off, s.len().to_u32()))
+    }
+    assert rdx_all_le8(p8rows.view_of())
+    let p8dst = std.bytes.Bytes.with_capacity(256)
+    p8dst.resize(256, 0xaa)
+    let (p8_i, p8_p) = eng_gather_prefix8(p8rows.view_of(), 0, '\n', 0, 64, mut p8dst.slice_mut(0, 256))
+    assert p8_i == 4
+    assert p8_p == p8b.len()
+    assert std.bytes.eq(p8dst.view_range(0, p8b.len()), p8b.view_of())
+    let p8rev: Vec<LineRec> = []
+    for r in p8rows { p8rev.push(line_rec(r.key ^ std.u64.MAX, r.off, r.len)) }
+    p8dst.clear()
+    p8dst.resize(256, 0xaa)
+    let (p8r_i, p8r_p) = eng_gather_prefix8(p8rev.view_of(), 0, '\n', std.u64.MAX, 64, mut p8dst.slice_mut(0, 256))
+    assert p8r_i == 4
+    assert p8r_p == p8b.len()
+    assert std.bytes.eq(p8dst.view_range(0, p8b.len()), p8b.view_of())
+    p8rows.push(line_rec(0, 0, 9))
+    assert !rdx_all_le8(p8rows.view_of())
+}
+
+// End-to-end CLI execution, I/O, and parallel fast paths
+test "exec sorts stdin, prints help and version, checks order, and handles -u, -s, -z, -n, -V, and -R" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        assert_cap_ok([], "b\na\nc\n", "a\nb\nc\n")
+        for (flag, inp, want) in EXEC_1FLAG_CASES { assert_cap_ok([flag.clone()], inp, want) }
+        let (hc, ho, he) = capture_words(["--help"], "")
+        assert_ok_status(hc, he)
+        assert ho.starts_with("bsort - sort lines of text files\n\nUsage: bsort")
+        assert ho.contains("-k, --key=KEYDEF")
+        assert_cap_ok(["-c", "-n"], "9\n10\n100\n", "")
+        for (fl, inp, we) in [("-c", "b\na\nc\n", "bsort: -:2: disorder: a\n"), ("-C", "b\na\nc\n", ""), ("--check=q", "z\na", "")] { assert_cap_err([fl.clone()], inp, 1, we) }
+        assert_cap_ok(["-k1,1", "-u"], "a 2\na 1\n", "a 2\n")
+        assert_cap_ok(["-k1,1", "-s"], "b 1\na 1\nb 0\n", "a 1\nb 1\nb 0\n")
+        assert_cap_ok(
+            ["-n"],
+            "12345678901234567890123456789012345678901234567891\n12345678901234567890123456789012345678901234567890\n9999999999999999999999999999999999999999999999999\n",
+            "9999999999999999999999999999999999999999999999999\n12345678901234567890123456789012345678901234567890\n12345678901234567890123456789012345678901234567891\n",
+        )
+        let (rc, ro, re) = capture_words(["-b", "-R", "-u"], "  a\na\n\ta\nb\n")
+        assert_ok_status(rc, re)
+        assert ro == "  a\nb\n" || ro == "b\n  a\n"
+        let (invc, _, why) = capture_words(["--sort=unknown"], "")
+        assert invc == 1
+        assert why.contains("Valid arguments are:")
+        assert capture_words(["--c"], "").0 == 2
+        assert_cap_ok(["-r", "-t:", "-k1,1n"], "10:X\n02:a\n2:b\n1:z\n", "1:z\n2:b\n02:a\n10:X\n")
+        assert_cap_ok(["-ru", "-t:", "-k1,1n"], "10:X\n02:a\n2:b\n1:z\n", "1:z\n02:a\n10:X\n")
+        assert_cap_ok(["-r", "-t:", "-k1,1n", "-k2.1f,2.1"], "2:Z\n10:A\n2:a\n2:B\n", "2:a\n2:B\n2:Z\n10:A\n")
+    }
+}
+
+test "exec handles broken pipes, usage faults, missing inputs, late open errors, and host RAM probes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Signals.Test, std.os.Libc, FallbackDarwinHostMem, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let td = std.r#test.TempDir.with_prefix("bsort-faults")?
+        defer td.close_quiet()
+        let f = td.join("in.txt")?
+        std.sys.write_text(f, "b\na\n")?
+        provide { std.sys.Stdio.BrokenPipe } {
+            let (code, caught) = exec_with_prog_status("bsort", [f])
+            assert caught == .Some(std.sys.SIGPIPE)
+            assert code == 0
+            assert exec_words(["--version"]) == 0
+            assert exec_words(["--help"]) == 0
+        }
+        assert_cap_err(["-k0"], "", 2, "bsort: field number is zero: invalid field specification '0'\n")
+        assert_cap_err(["-n", "-g"], "", 2, "bsort: options '-gn' are incompatible\n")
+        assert_cap_err(["--nope"], "", 2, "bsort: unrecognized option '--nope'\nTry 'bsort --help' for more information.\n")
+        assert_cap_err(["-c", "one", "two"], "", 2, "bsort: extra operand 'two' not allowed with -c\n")
+        let missing = td.join("nope.txt")?
+        assert_cap_err([missing.clone()], "", 2, "bsort: cannot read: $missing: No such file or directory\n")
+        let out_p = td.join("out")?
+        std.sys.write_text(out_p, "original\n")?
+        assert capture_words(["-S1K", "-o", out_p.clone(), "-", missing], "a\nb\n").0 == 2
+        let after = std.sys.Fs.read(out_p)?
+        assert eq_bytes(after.view_of(), "original\n")
+    }
+    provide { std.sys.SystemFs, DarwinMemSys } {
+        provide { SystemDarwinHostMem } {
+            let no_pct = cli_raw_of_words(["-S", "64M"])
+            let with_pct = cli_raw_of_words(["-S", "50%"])
+            assert main_physical_bytes_raw(no_pct.view_of()) == CLI_PHYS_BYTES
+            assert main_physical_bytes_raw(with_pct.view_of()) >= 1_048_576
+        }
+    }
+}
+
+test "file sinks, lazy empty-input -o, preallocate, overlap detection, and output paths handle in-place writes safely" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let td = std.r#test.TempDir.with_prefix("bsort-io")?
+        defer td.close_quiet()
+        let empty_out = td.join("empty.out")?
+        assert_cap_ok(["-o", empty_out.clone()], "", "")
+        assert std.sys.Fs.read(empty_out)?.len() == 0
+        let f = td.join("out.txt")?
+        std.sys.write_text(f, "b\na\n")?
+        assert_cap_ok(["-o", f.clone(), f.clone()], "", "")
+        assert std.sys.Fs.read_text(f)? == "a\nb\n"
+        let src = td.join("src.txt")?
+        let dst = td.join("dst.txt")?
+        std.sys.write_text(src, "c\na\nb\n")?
+        assert_cap_ok(["-o", dst.clone(), src.clone()], "", "")
+        assert std.sys.Fs.read_text(dst)? == "a\nb\nc\n"
+        assert std.sys.Fs.read_text(src)? == "c\na\nb\n"
+        let p = td.join("early.txt")?
+        {
+            let f_sink = io_sink_file_os(os_path(p))?
+            {
+                errdefer io_sink_close_quiet(move f_sink)
+                io_sink_write(mut f_sink, b"kept\n")?
+            }
+            io_sink_finish(move f_sink)?
+        }
+        assert std.sys.Fs.read_text(p)? == "kept\n"
+        std.sys.Fs.remove(p)?
+        let out_sink = io_sink_stdout()
+        io_sink_finish(move out_sink)?
+        assert std.sys.Stdio.Capture.stdout_bytes().len() == 0
+        let pre_sink = io_sink_stdout()
+        {
+            errdefer io_sink_close_quiet(move pre_sink)
+            io_sink_preallocate(mut pre_sink, 4_000_000)?
+        }
+        io_sink_close_quiet(move pre_sink)
+        let g = td.join("early2.txt")?
+        {
+            let g_sink = io_sink_file_os(os_path(g))?
+            defer io_sink_close_quiet(move g_sink)
+            io_sink_write(mut g_sink, b"drop\n")?
+        }
+        std.sys.Fs.remove(g)?
+        let same = td.join("same.txt")?
+        let other = td.join("other.txt")?
+        std.sys.write_text(same, "b\na\n")?
+        std.sys.write_text(other, "c\nd\n")?
+        let empty_paths: Vec<std.path.OsPath> = []
+        let ts0 = std.time.Timestamp { ns: 0 }
+        let zero_dir = std.sys.Stat { kind: .Dir, len: 0, modified: ts0, inode: 0, dev: 1 }
+        let zero_file = std.sys.Stat { kind: .File, len: 0, modified: ts0, inode: 0, dev: 1 }
+        let id42 = std.sys.Stat { kind: .File, len: 0, modified: ts0, inode: 42, dev: 1 }
+        assert !io_stats_may_alias(zero_dir, zero_dir)
+        assert io_stats_may_alias(zero_file, zero_file)
+        assert io_stats_may_alias(id42, id42)
+        assert !io_stats_may_alias(id42, std.sys.Stat { dev: 2, ..id42 })
+        assert !io_stats_may_alias(std.sys.Stat { inode_hi: 1, ..id42 }, std.sys.Stat { inode_hi: 2, ..id42 })
+        assert io_stats_may_alias(std.sys.Stat { inode_hi: 7, ..zero_file }, std.sys.Stat { inode_hi: 7, ..zero_file })
+        assert io_output_overlaps_inputs_os(os_path(same), [os_path(same)])
+        assert !io_output_overlaps_inputs_os(os_path(same), [os_path(other)])
+        assert !io_output_overlaps_inputs_os(os_path(same), empty_paths)
+    }
+}
+
+test "streaming -o over input preserves inode, mode, hardlinks, symlinks, and works in read-only parent" {
+    if std.os.windows() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let td = std.r#test.TempDir.with_prefix("bsort-inode")?
+        defer td.close_quiet()
+        let tmpdir = make_tmp_sub(td, "tmp")?
+        let (unsorted, sorted) = make_spill_text(6_000)
+        let f = td.join("data.txt")?
+        let hl = td.join("data.hl")?
+        std.sys.write_text(f, unsorted)?
+        assert run_tool("chmod", ["600", f.clone()])
+        std.os.link(f, hl)?
+        let st_before = std.sys.Fs.stat(f)?
+        assert (st_before.mode & 511) == 384
+        assert_in_place_run(.Spill, f, f, st_before.inode, tmpdir, f, .Private600, sorted)?
+        assert std.sys.Fs.stat(hl)?.inode == st_before.inode
+        assert std.sys.Fs.read_text(hl)? == sorted
+        assert_in_place_run(.Merge, hl, f, st_before.inode, tmpdir, f, .Private600, sorted)?
+        assert std.sys.Fs.stat(hl)?.inode == st_before.inode
+        let tgt = td.join("sym_tgt.txt")?
+        let sl = td.join("sym_link")?
+        std.sys.write_text(tgt, unsorted)?
+        assert run_tool("ln", ["-s", tgt.clone(), sl.clone()])
+        let tgt_ino = std.sys.Fs.stat(tgt)?.inode
+        let tgt_hl = td.join("sym_tgt.hl")?
+        std.os.link(tgt, tgt_hl)?
+        assert io_output_overlaps_inputs_os(os_path(sl), [os_path(tgt_hl)])
+        assert_in_place_run(.Spill, sl, sl, tgt_ino, tmpdir, tgt, .Any, sorted)?
+        assert std.sys.Fs.stat(sl)?.kind is .Symlink
+        assert_in_place_run(.Merge, sl, sl, tgt_ino, tmpdir, tgt, .Any, sorted)?
+        assert std.sys.Fs.stat(sl)?.kind is .Symlink
+        let rodir = td.join("rodir")?
+        std.sys.Fs.create_dir(rodir)?
+        defer { let _ = run_tool("chmod", ["755", rodir.clone()]) }
+        let rof = std.path.join(rodir, "item.txt")
+        std.sys.write_text(rof, unsorted)?
+        let rof_ino = std.sys.Fs.stat(rof)?.inode
+        assert run_tool("chmod", ["555", rodir.clone()])
+        assert_in_place_run(.Spill, rof, rof, rof_ino, tmpdir, rof, .Any, sorted)?
+        assert_in_place_run(.Merge, rof, rof, rof_ino, tmpdir, rof, .Any, sorted)?
+    }
+}
+
+test "merge and external sort spill match sorted output and leave temp directories clean" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let td = std.r#test.TempDir.with_prefix("bsort-ext")?
+        defer td.close_quiet()
+        let ma = td.join("ma.txt")?
+        let mb = td.join("mb.txt")?
+        std.sys.write_text(ma, "a\nc\n")?
+        std.sys.write_text(mb, "b\nd\n")?
+        assert_cap_ok(["-m", ma, mb], "", "a\nb\nc\nd\n")
+        let tmp1 = make_tmp_sub(td, "tmp1")?
+        let asc200 = make_u64_lines(1, 201, .Asc, 0, .Final).into_str()?
+        assert_cap_ok(["-n", "-S", "1K", "-T", tmp1.clone()], asc200, asc200)
+        assert std.sys.Fs.list(tmp1)?.len() == 0
+        let rev100 = make_u64_lines(1, 101, .Desc, 0, .Final).into_str()?
+        let want100 = make_u64_lines(1, 101, .Asc, 0, .Final).into_str()?
+        assert_cap_ok(["-n", "-S", "1K", "-T", tmp1.clone()], rev100, want100)
+        assert std.sys.Fs.list(tmp1)?.len() == 0
+        let mf_dir = make_tmp_sub(td, "mfiles")?
+        let fa = std.path.join(mf_dir, "a.txt")
+        let fb = std.path.join(mf_dir, "b.txt")
+        let first = make_u64_lines(1, 151, .Asc, 0, .Final)
+        let second = make_u64_lines(151, 301, .Asc, 0, .Bare)
+        let want300 = make_u64_lines(1, 301, .Asc, 0, .Final).into_str()?
+        write_raw(fa, first.view_of())?
+        write_raw(fb, second.view_of())?
+        assert_cap_ok(["-n", "-S", "1K", "-T", mf_dir.clone(), fa, fb], "", want300)
+        assert std.sys.Fs.list(mf_dir)?.len() == 2
+    }
+}
+
+test "tournament deduplication keeps first occurrence and repeated stdin reads once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let td = std.r#test.TempDir.with_prefix("bsort-dedup")?
+        defer td.close_quiet()
+        let inp40 = std.bytes.Bytes.with_capacity(800_000)
+        for i in 0..40_000 {
+            inp40.push_str("common-prefix-")
+            inp40.push_u64(9 - (i % 10))
+            inp40.push_byte(':')
+            inp40.push_u64(i)
+            inp40.push_byte('\n')
+        }
+        let want40 = std.bytes.Bytes.with_capacity(256)
+        for i in 0..10 {
+            want40.push_str("common-prefix-")
+            want40.push_u64(i)
+            want40.push_byte(':')
+            want40.push_u64(9 - i)
+            want40.push_byte('\n')
+        }
+        let inp40_s = inp40.into_str()?
+        let want40_s = want40.into_str()?
+        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { assert_cap_ok_width(4, ["--parallel=4", "-u", "-t:", "-k1,1"], inp40_s, want40_s) }
+        assert_cap_ok(["-S8K", "--batch-size=3", "-u", "-t:", "-k1,1"], inp40_s, want40_s)
+        let sin = make_u64_lines(1, 10_001, .Asc, 6, .Final)
+        let sin_s = sin.to_str()?
+        assert_cap_ok(["-m", "-", "-"], sin_s, sin_s)
+        let extra = td.join("extra.txt")?
+        std.sys.write_text(extra, "000000\n999999\n")?
+        let swant = bytes_from_str("000000\n")
+        swant.push_bytes(sin.view_of())
+        swant.push_str("999999\n")
+        let swant_s = swant.into_str()?
+        assert_cap_ok(["-m", "-", extra.clone(), "-"], sin_s, swant_s)
+        assert_cap_ok(["-m", "--batch-size=2", "-", extra, "-"], sin_s, swant_s)
+    }
+}
+
+test "signal watcher exit codes, interruption propagation, deferred temp removal, and target preservation" {
+    for (sig, code) in [(std.sys.Signal.Int, std.os.SIGINT), (.Term, std.os.SIGTERM), (.Hup, std.os.SIGHUP)] { assert main_signal_exit(sig) == (128 + code).to_u8() }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sys.Signals.Test, std.sys.Stdio.Capture } {
+        let td = std.r#test.TempDir.with_prefix("bsort-sig")?
+        defer td.close_quiet()
+        let tmpdir = make_tmp_sub(td, "tmp")?
+        let watch = main_open_signals()
+        defer { sig_close_quiet(move watch) }
+        let opts = parse_args(["-S", "64K", "-T", tmpdir.clone(), "--batch-size", "2"])?
+        let temps = ext_temp_set(opts)
+        {
+            defer { ext_remove_files(temps) }
+            ext_write_run(b"b\na\n", opts, 1, EXT_PAR_SPILL_MIN, mut temps, watch)?
+            ext_write_run(b"d\nc\n", opts, 1, EXT_PAR_SPILL_MIN, mut temps, watch)?
+            ext_write_run(b"f\ne\n", opts, 1, EXT_PAR_SPILL_MIN, mut temps, watch)?
+            assert std.sys.Fs.list(tmpdir)?.len() == 3
+            std.sys.Signals.Test.inject(.Term)
+            let sink = io_sink_stdout()
+            defer io_sink_close_quiet(move sink)
+            assert try {
+                let queued = temps.names.clone()
+                ext_merge_queue(move queued, opts, mut temps, mut sink, watch)?
+                false
+            } catch { SortFault.Interrupted { sig } => sig == .Term, fault => fail fault }
+        }
+        assert std.sys.Fs.list(tmpdir)?.len() == 0
+        let in_f = td.join("in.txt")?
+        std.sys.write_text(in_f, "c\nb\na\n")?
+        let ext_opts = parse_args(["-S", "64K", "-T", tmpdir.clone(), in_f])?
+        std.sys.Signals.Test.inject(.Hup)
+        let sink2 = io_sink_stdout()
+        defer io_sink_close_quiet(move sink2)
+        assert try {
+            provide { FallbackDarwinHostMem } { ext_sort_external(ext_opts, .None, mut sink2, watch)? }
+            false
+        } catch { SortFault.Interrupted { sig } => sig == .Hup, fault => fail fault }
+        assert std.sys.Fs.list(tmpdir)?.len() == 0
+        let staged = td.join("staged.tmp")?
+        let target = td.join("target.txt")?
+        std.sys.write_text(staged, "a\nb\n")?
+        std.sys.write_text(target, "orig\n")?
+        let orig_id = std.sys.Fs.stat(target)?.file_id()
+        assert orig_id is .Some(_)
+        std.sys.Signals.Test.inject(.Int)
+        assert try {
+            defer { let _ = try std.sys.Fs.remove(staged) }
+            main_copy_in_place_os(os_path(staged), os_path(target), watch)?
+            false
+        } catch { SortFault.Interrupted { sig } => sig == .Int, fault => fail fault }
+        assert !(std.sys.Fs.exists(staged)?)
+        assert std.sys.Fs.stat(target)?.file_id() == orig_id
+        assert std.sys.Fs.read_text(target)? == "orig\n"
+    }
+}
+
+test "external merge plain loser-tree and reader guards handle dead heads, 0xFF, and invalid bounds" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Signals.Test } {
+        let dead = ext_head_dead()
+        let ff_live = run_head(std.u64.MAX, 0)
+        let empty_rs: Vec<RunReader> = []
+        defer { ext_close_readers(move empty_rs) }
+        for rev in [false, true] {
+            assert ext_plain_loses(dead, ff_live, empty_rs.view_linear(), rev)
+            assert !ext_plain_loses(ff_live, dead, empty_rs.view_linear(), rev)
+        }
+        assert ext_plain_loses(dead, dead, empty_rs.view_linear(), false)
+        assert ext_plain_loses(run_head(7, 5), run_head(7, 2), empty_rs.view_linear(), false)
+        assert !ext_plain_loses(run_head(7, 2), run_head(7, 5), empty_rs.view_linear(), false)
+        let rs: Vec<RunReader> = []
+        defer { ext_close_readers(move rs) }
+        push_stdin_bytes(b"", 0, 0, 0, mut rs)
+        push_stdin_bytes(b"\x00", 0, 1, 1, mut rs)
+        for (a, b, rev, want) in [(0u64, 1u64, false, false), (1, 0, false, true), (0, 1, true, true), (0, 0, false, false)] {
+            assert ext_plain_loses(run_head(0, a), run_head(0, b), rs.view_linear(), rev) == want
+        }
+        let bad_rs: Vec<RunReader> = []
+        defer { ext_close_readers(move bad_rs) }
+        for (s, lo, hi) in [("ab\n", 5u64, 2u64), ("cd\n", 0, 99), ("ef\n", 0, 2), ("gh\n", 0, 99)] { bad_rs.push(stdin_reader(bytes_from_str(s), lo, hi, 0)) }
+        for (a, b, rev, want) in [(0u64, 1u64, false, false), (1, 0, true, true), (2, 0, false, true), (2, 1, true, true), (2, 3, false, false)] {
+            assert ext_plain_loses(run_head(1, a), run_head(1, b), bad_rs.view_linear(), rev) == want
+        }
+        let oob_rs: Vec<RunReader> = []
+        defer { ext_close_readers(move oob_rs) }
+        oob_rs.push(stdin_reader(bytes_from_str("hi\n"), 0, 0, 999))
+        let watch: Option<std.sys.SignalWatcher> = .None
+        defer { sig_close_quiet(move watch) }
+        assert ext_advance_plain_slow(mut oob_rs[0], 0, '\n', 0, 64, watch)?.slot == EXT_DEAD
+        let rs2: Vec<RunReader> = []
+        defer { ext_close_readers(move rs2) }
+        push_stdin_bytes(b"\n\xff\xff\xff\xff\xff\xff\xff\xff\n", 0, 0, 0, mut rs2)
+        push_stdin_bytes(b"mid\n\xff\xff\xff\xff\xff\xff\xff\xff\n", 0, 0, 0, mut rs2)
+        let sink = io_sink_stdout()
+        {
+            errdefer io_sink_close_quiet(move sink)
+            let empty_heads: [RunHead; 0] = []
+            let rs_heads: [RunHead; 2] = [dead, dead]
+            let opts = parse_args([])?
+            for k in [0u64, 2] { ext_merge_plain_loop(mut rs, empty_heads, k, opts, 64, mut sink, watch)? }
+            for k in [1u64, 65, 3] { ext_merge_plain_loop(mut rs, rs_heads, k, opts, 64, mut sink, watch)? }
+            ext_merge_plain_loop(mut rs, [run_head(0, 99), dead], 2, opts, 64, mut sink, watch)?
+            let rs_bad: Vec<RunReader> = []
+            defer { ext_close_readers(move rs_bad) }
+            rs_bad.push(stdin_reader(std.bytes.Bytes.new(), 2, 1, 0))
+            rs_bad.push(stdin_reader(std.bytes.Bytes.new(), 0, 9, 0))
+            ext_merge_plain_loop(mut rs_bad, [run_head(0, 0), run_head(0, 1)], 2, opts, 64, mut sink, watch)?
+            let h0 = ext_advance_plain_slow(mut rs2[0], 0, '\n', 0, 64, watch)?
+            let h1 = ext_advance_plain_slow(mut rs2[1], 1, '\n', 0, 64, watch)?
+            ext_merge_plain_loop(mut rs2, [h0, h1], 2, parse_args(["-u"])?, 64, mut sink, watch)?
+        }
+        io_sink_finish(move sink)?
+        let got = std.sys.Stdio.Capture.stdout_bytes()
+        assert got.len() == 14
+        assert std.bytes.eq(got.view_of(), b"\nmid\n\xff\xff\xff\xff\xff\xff\xff\xff\n")
+    }
+}
+
+test "mapped passthrough handles sparse and oversized -z records and declines before touching output" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Signals.Live, std.os.Libc, FallbackDarwinHostMem, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bsort-map")?
+        defer td.close_quiet()
+        let input = td.join("input")?
+        let output = td.join("output")?
+        let opts = parse_args(["-z", "-o", output.clone(), input.clone()])?
+        let limits = RunLimits { work: 1024, per_line: 32, delim: 0 }
+        let payload = std.text.repeat("middle\n", 300)
+        std.sys.write_text(input, "z\0$payload\0a")?
+        assert main_mapped(opts, limits)?
+        let got = std.sys.Fs.read(output)?
+        assert eq_bytes(got.view_of(), "a\0$payload\0z\0")
+        std.sys.write_text(input, std.text.repeat("x\0", RDX_PAR_MIN + 1))?
+        assert !main_mapped(opts, limits)?
+        let after = std.sys.Fs.read(output)?
+        assert std.bytes.eq(got.view_of(), after.view_of())
+        let body = std.bytes.Bytes.with_capacity(main_MMAP_MIN + 64)
+        while body.len() < main_MMAP_MIN + 16 { body.push_str("line-inside-nul-record\n0123456789abcdef\n") }
+        let body_len = body.len()
+        let f_in = td.join("rec.bin")?
+        let f_out = td.join("out.bin")?
+        write_raw(f_in, body.view_of())?
+        assert exec_words(["-z", "-S1K", "-o", f_out.clone(), f_in.clone()]) == 0
+        let got1 = std.sys.Fs.read(f_out)?
+        assert got1.len() == body_len + 1
+        assert got1[body_len] == 0
+        assert std.bytes.count_byte(got1.view_of(), 0) == 1
+        assert std.bytes.eq(got1.view_of()[0..body_len], body.view_of())
+        let f_out2 = td.join("out2.bin")?
+        body.push_byte(0)
+        write_raw(f_in, body.view_of())?
+        assert exec_words(["-z", "-S1K", "-o", f_out2.clone(), f_in.clone()]) == 0
+        let got2 = std.sys.Fs.read(f_out2)?
+        assert got2.len() == body_len + 1
+        assert std.bytes.eq(got2.view_of(), body.view_of())
+        body.push_byte('a')
+        write_raw(f_in, body.view_of())?
+        std.sys.write_text(f_out, "untouched\n")?
+        let opts_two = cli_parse_args("bsort", ["-z", "-S1K", "-o", f_out.clone(), f_in.clone()], 0, CliContext {})?
+        assert !main_mapped(opts_two, ext_limits(opts_two, EXT_MAX_CHUNK))?
+        let untouched = std.sys.Fs.read(f_out)?
+        assert eq_bytes(untouched.view_of(), "untouched\n")
+        // Explicit -S keeps the 32 B/line two-plane charge across worker counts, and tiny -S
+        // keeps work >= per_line + 1 (no u64 underflow in main_mapped).
+        let lim_cases: Vec<(str, str, u64, u64)> = [
+            ("--batch-size=2", "--parallel=1", 32, 62),
+            ("--batch-size=4", "--parallel=8", 32, 126),
+            ("--batch-size=8", "--parallel=8", 32, 254),
+            ("--batch-size=8", "--parallel=32", 32, 254),
+        ]
+        for (batch_flag, par_flag, want_per_line, want_work) in lim_cases {
+            let lo = cli_parse_args("bsort", ["-S", "1b", batch_flag.clone(), par_flag.clone()], 0, CliContext {})?
+            let got_lim = ext_limits(lo, EXT_MAX_CHUNK)
+            assert got_lim.per_line == want_per_line && got_lim.work == want_work
+        }
+        let opts_floor = cli_parse_args("bsort", ["-S", "1b", "--parallel=8"], 0, CliContext {})?
+        opts_floor.batch_size = 1
+        assert ext_limits(opts_floor, EXT_MAX_CHUNK).work == 33
+        assert ext_limits(opts_floor, 0).work == 33
+        let opts_huge = cli_parse_args("bsort", ["-S", "1b", "--parallel=8"], 0, CliContext {})?
+        opts_huge.batch_size = std.u64.MAX
+        assert ext_limits(opts_huge, EXT_MAX_CHUNK).work == EXT_MAX_CHUNK
+        assert EXT_MAX_CHUNK < std.u32.MAX.to_u64()
+        let opts_4g = cli_parse_args("bsort", ["-S", "4G", "--parallel=8"], 0, CliContext {})?
+        let lim_4g = ext_limits(opts_4g, EXT_MAX_CHUNK)
+        assert lim_4g.per_line == 32 && lim_4g.work > EXT_BASE_CHUNK && lim_4g.work <= EXT_MAX_CHUNK
+        assert ext_limits(opts_4g, 1_073_741_824).work <= 1_073_741_824
+        assert ext_read_window(opts_4g, 16) == EXT_WINDOW_MERGE
+        assert ext_read_window(opts_4g, std.u64.MAX) == std.sys.READ_SPARE
+        let opts_tiny = cli_parse_args("bsort", ["-z", "-S", "1b", "--batch-size=4", "--parallel=8", "-o", f_out.clone(), f_in.clone()], 0, CliContext {})?
+        assert !main_mapped(opts_tiny, ext_limits(opts_tiny, EXT_MAX_CHUNK))?
+        assert !main_mapped(opts_tiny, RunLimits { work: 30, per_line: 128, delim: 0 })?
+        assert eq_bytes(std.sys.Fs.read(f_out)?.view_of(), "untouched\n")
+        assert exec_words(["-z", "-S", "1b", "--batch-size=4", "--parallel=8", "-T", td.path(), "-o", f_out.clone(), f_in.clone()]) == 0
+        let got_tiny = std.sys.Fs.read(f_out)?
+        assert got_tiny.len() == body_len + 3 && got_tiny[0] == 'a' && got_tiny[1] == 0
+        assert std.bytes.eq(got_tiny.view_of()[2..body_len + 2], body.view_of()[0..body_len]) && got_tiny[body_len + 2] == 0
+        std.sys.write_text(f_out, "untouched\n")?
+        assert exec_words(["-z", "-S1K", "-T", td.path(), "-o", f_out.clone(), f_in]) == 0
+        let got3 = std.sys.Fs.read(f_out)?
+        assert got3.len() == body_len + 3
+        assert got3[0] == 'a'
+        assert got3[1] == 0
+        assert std.bytes.eq(got3.view_of()[2..body_len + 2], body.view_of()[0..body_len])
+        assert got3[body_len + 2] == 0
+    }
+}
+
+test "presorted and reversed fast paths cover 1T, parallel, boundary inversions, and >= 4 MiB reverse emit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bsort-fast")?
+        defer td.close_quiet()
+        let fs = td.join("rows")?
+        let left = std.text.repeat("000000000\n", 16_384)
+        let right = std.text.repeat("zzzzzzzzz\n", 16_383)
+        let want_s = left.clone()
+        want_s.push("aaaaaaaa1\naaaaaaaa2\n")
+        want_s.push(right)
+        left.push("aaaaaaaa2\naaaaaaaa1\n")
+        left.push(right)
+        std.sys.write_text(fs, left)?
+        assert_cap_ok_width(2, ["--parallel=2", fs.clone()], "", want_s)
+        std.sys.write_text(fs, want_s)?
+        assert_cap_ok_width(2, ["--parallel=2", fs.clone()], "", want_s)
+        assert_cap_ok_width(2, ["--parallel=2", "-u", fs], "", "000000000\naaaaaaaa1\naaaaaaaa2\nzzzzzzzzz\n")
+        let asc = "00000001\n00000002\n00000003\n00000004"
+        let desc = "00000004\n00000003\n00000002\n00000001"
+        let o_plain = parse_args([])?
+        let o_rev = parse_args(["-r"])?
+        let o_uniq = parse_args(["-u"])?
+        let ba_b = b"00000001\n00000002\n00000003\n00000004"
+        let bd_b = b"00000004\n00000003\n00000002\n00000001"
+        assert rdx_sort(ba_b, o_plain, 1) is .Input
+        assert rdx_sort(ba_b, o_uniq, 1) is .Input
+        assert rdx_sort(bd_b, o_plain, 1) is .Reversed { .. }
+        assert rdx_sort(bd_b, o_uniq, 1) is .Reversed { .. }
+        assert rdx_sort(ba_b, o_rev, 1) is .Reversed { .. }
+        assert rdx_sort(bd_b, o_rev, 1) is .Input
+        assert !(rdx_sort(b"a\na\nb\n", o_uniq, 1) is .Input)
+        assert !(rdx_sort(b"b\na\na\n", o_uniq, 1) is .Reversed { .. })
+        assert_radix_str(asc, [], "$asc\n")?
+        assert_radix_str(desc, [], "$asc\n")?
+        assert_radix_str(asc, ["-r"], "$desc\n")?
+        assert_radix_str(desc, ["-r"], "$desc\n")?
+        let suf5 = "_0123456789abcdef0123456789abcde"
+        let big_asc = make_key_rows(30_000, "k_", 5, suf5, .Asc, .Bare)
+        let big_desc = make_key_rows(30_000, "k_", 5, suf5, .Desc, .Final)
+        let want_big_asc = make_key_rows(30_000, "k_", 5, suf5, .Asc, .Final)
+        assert big_asc.len() >= main_MMAP_MIN
+        assert rdx_sort(big_asc.view_of(), o_plain, 4) is .Input
+        assert_reversed_workers(rdx_sort(big_desc.view_of(), o_plain, 1), 1)
+        assert_reversed_workers(rdx_sort(big_desc.view_of(), o_plain, 4), 4)
+        let f_asc = td.join("asc")?
+        let f_out = td.join("out")?
+        let f_in = td.join("in")?
+        write_raw(f_asc, big_asc.view_of())?
+        assert_par_sort_eq(f_in, f_out, big_desc.view_of(), want_big_asc.view_of())?
+        assert_par_ok(["--parallel=1", "-r", "-o", f_out.clone(), f_asc.clone()], f_out, big_desc.view_of())?
+        assert rdx_sort_bounded(big_asc.view_of(), parse_args(["-S", "64K"])?, 4, 100) is .None
+        assert rdx_sort(b"only-one-line", parse_args(["-n"])?, 4) is .Input
+        assert_cap_ok(["--parallel=1", "-z"], "b\0a", "a\0b\0")
+        let orig_id = std.sys.Fs.stat(f_asc)?.file_id()
+        assert orig_id is .Some(_)
+        if !std.os.windows() {
+            let link = td.join("asc.link")?
+            assert run_tool("ln", ["-s", f_asc.clone(), link.clone()])
+            assert_par_ok(["--parallel=4", "-o", link, f_asc.clone()], f_asc, want_big_asc.view_of())?
+            assert std.sys.Fs.stat(f_asc)?.file_id() == orig_id
+        }
+        assert_par_ok(["--parallel=4", "-o", f_asc.clone(), f_asc.clone()], f_asc, want_big_asc.view_of())?
+        assert std.sys.Fs.stat(f_asc)?.file_id() == orig_id
+        let cuts = rdx_split(want_big_asc.view_of(), '\n', 4, 39)
+        let cut_row = assert_four_cuts(cuts.view_of())
+        let lo = (cut_row - 1) * 40
+        let ro = cut_row * 40
+        let asc_inv = std.slice.to_vec(want_big_asc.view_of())
+        let desc_inv = std.slice.to_vec(big_desc.view_of())
+        let asc_dup = std.slice.to_vec(want_big_asc.view_of())
+        let desc_dup = big_desc.into_vec()
+        for k in 0..40 {
+            let ta = asc_inv[lo + k]
+            asc_inv[lo + k] = asc_inv[ro + k]
+            asc_inv[ro + k] = ta
+            let tb = desc_inv[lo + k]
+            desc_inv[lo + k] = desc_inv[ro + k]
+            desc_inv[ro + k] = tb
+            asc_dup[ro + k] = asc_dup[lo + k]
+            desc_dup[ro + k] = desc_dup[lo + k]
+        }
+        for d in [asc_inv.view_of(), desc_inv.view_of()] { assert rdx_sort(d, o_plain, 4) is .Indexed { .. } }
+        assert rdx_sort(asc_dup.view_of(), o_plain, 4) is .Input
+        assert rdx_sort(desc_dup.view_of(), o_plain, 4) is .Reversed { .. }
+        for d in [asc_dup.view_of(), desc_dup.view_of()] { assert rdx_sort(d, o_uniq, 4) is .Indexed { .. } }
+        assert_par_sort_eq(f_in, f_out, asc_inv.view_of(), want_big_asc.view_of())?
+        let want_dup = std.bytes.Bytes.with_capacity(want_big_asc.len() - 40)
+        want_dup.push_bytes(want_big_asc.view_range(0, ro))
+        want_dup.push_bytes(want_big_asc.view_range(ro + 40, want_big_asc.len()))
+        write_raw(f_in, asc_dup.view_of())?
+        assert_par_ok(["--parallel=4", "-u", "-o", f_out.clone(), f_in.clone()], f_out, want_dup.view_of())?
+        let span_ok = make_par_span('m', "z_0123456789abcdef0123456789abcdef01234\n")
+        let scuts = rdx_split(span_ok.view_of(), '\n', 4, 600_000)
+        assert scuts[0] == 0
+        assert scuts[1] == 600_001
+        assert scuts[2] == 600_001
+        assert scuts[3] == 600_001
+        assert rdx_sort(span_ok.view_of(), o_plain, 4) is .Input
+        span_ok.set(600_001, 'a')
+        assert rdx_sort(span_ok.view_of(), o_plain, 4) is .Indexed { .. }
+        let span_rev = make_par_span('m', "a_0123456789abcdef0123456789abcdef01234\n")
+        assert rdx_sort(span_rev.view_of(), o_plain, 4) is .Reversed { .. }
+        span_rev.set(600_001, 'z')
+        assert rdx_sort(span_rev.view_of(), o_plain, 4) is .Indexed { .. }
+        let suf6 = "_0123456789abcdef0123456789abcd"
+        let want4m = make_key_rows(120_000, "r_", 6, suf6, .Asc, .Final)
+        let desc4m = make_key_rows(120_000, "r_", 6, suf6, .Desc, .Bare)
+        assert desc4m.len() == 4_799_999
+        assert_reversed_workers(rdx_sort(desc4m.view_of(), o_plain, 4), 4)
+        assert_par_sort_eq(f_in, f_out, desc4m.view_of(), want4m.view_of())?
+        desc4m.push_byte('\n')
+        assert_par_sort_eq(f_in, f_out, desc4m.view_of(), want4m.view_of())?
+        let mix_in = std.bytes.Bytes.with_capacity(4_800_000)
+        push_rep_line('d', 1_200_000, mut mix_in)
+        let mid_desc = make_key_rows(30_000, "c_", 5, suf5, .Desc, .Final)
+        mix_in.push_bytes(mid_desc.view_of())
+        push_rep_line('b', 1_200_000, mut mix_in)
+        mix_in.resize(mix_in.len() + 1_000_000, 'a')
+        assert mix_in.len() > 4_194_304
+        assert rdx_sort(mix_in.view_of(), o_plain, 4) is .Reversed { .. }
+        let mix_want = std.bytes.Bytes.with_capacity(4_800_000)
+        push_rep_line('a', 1_000_000, mut mix_want)
+        push_rep_line('b', 1_200_000, mut mix_want)
+        let mid_asc = make_key_rows(30_000, "c_", 5, suf5, .Asc, .Final)
+        mix_want.push_bytes(mid_asc.view_of())
+        push_rep_line('d', 1_200_000, mut mix_want)
+        assert_par_sort_eq(f_in, f_out, mix_in.view_of(), mix_want.view_of())?
+        mix_in.push_byte('\n')
+        assert_par_sort_eq(f_in, f_out, mix_in.view_of(), mix_want.view_of())?
+        let huge_in = std.bytes.Bytes.with_capacity(4_400_010)
+        let huge_want = std.bytes.Bytes.with_capacity(4_400_010)
+        let pairs: [(u8, u8); 4] = [('d', 'a'), ('c', 'b'), ('b', 'c'), ('a', 'd')]
+        for i in 0..pairs.len() {
+            huge_in.resize(huge_in.len() + 1_100_000, pairs[i].0)
+            if i < 3 { huge_in.push_byte('\n') }
+            push_rep_line(pairs[i].1, 1_100_000, mut huge_want)
+        }
+        assert rdx_sort(huge_in.view_of(), o_plain, 4) is .Reversed { .. }
+        assert_par_sort_eq(f_in, f_out, huge_in.view_of(), huge_want.view_of())?
+    }
+}
+
+test "parallel check reports earliest disorder line across stripes and parallel search finds earliest delimiter" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bsort-parchk")?
+        defer td.close_quiet()
+        let buf = make_key_rows(27_000, "k_", 5, "_0123456789abcdef0123456789abcde", .Asc, .Final)
+        assert buf.len() == 1_080_000
+        assert buf.len() / (ENG_CHECK_PAR_MIN / 2) >= 4
+        let cuts = rdx_split(buf.view_of(), '\n', 4, 39)
+        let cut_row = assert_four_cuts(cuts.view_of())
+        let f_ok = td.join("ok")?
+        write_raw(f_ok, buf.view_of())?
+        let empty_fl: [str; 0] = []
+        let num_fl: [str; 2] = ["-t_", "-k2,2n"]
+        assert_par_check_pair(f_ok, empty_fl, .Sorted, "")
+        assert_par_check_pair(f_ok, num_fl, .Sorted, "")
+        let bv = buf.view_of()
+        let later_row = cut_row + 10
+        assert (later_row + 2) * 40 <= cuts[2]
+        let want_tag = ":${cut_row + 1}:"
+        for pos in [5000u64 * 40 + 6, 18_000 * 40 + 6, (cut_row - 1) * 40 + 2, later_row * 40 + 2] { assert bv[pos] != '9' }
+        assert bv[cut_row * 40 + 2] == '0'
+        assert bv[later_row * 40 + 2] == '0'
+        assert_mutated_check(td.join("bad")?, bv, 5000 * 40 + 6, 18_000 * 40 + 6, '9', num_fl, .Disorder, .Disorder, ":5002:")?
+        assert_mutated_check(td.join("bnd")?, bv, (cut_row - 1) * 40 + 2, later_row * 40 + 2, '9', num_fl, .Disorder, .Disorder, want_tag)?
+        assert_mutated_check(td.join("num")?, bv, cut_row * 40 + 2, later_row * 40 + 2, ' ', num_fl, .Disorder, .Sorted, want_tag)?
+        let sbuf = Vec.filled(5_000_000, 'x')
+        assert rdx_find_byte_par(sbuf.view_of(), 0, 4) == 5_000_000
+        sbuf[4_999_999] = 0
+        assert rdx_find_byte_par(sbuf.view_of(), 0, 4) == 4_999_999
+        sbuf[2_000_000] = 0
+        sbuf[4_500_000] = 0
+        assert rdx_find_byte_par(sbuf.view_of(), 0, 4) == 2_000_000
+        sbuf[123] = 0
+        assert rdx_find_byte_par(sbuf.view_of(), 0, 4) == 123
+    }
+}
+
+// Seeded generator helpers
+priv fn pick_valid_flags(mut t: std.Tape) -> KeyFlags {
+    let mode = ALL_MODES[t.pick(ALL_MODES.len())]
+    let allow = mode is .Byte | .Version | .Random
+    KeyFlags { mode, reverse: t.bool(), ignore_case: t.bool(), ignore_blanks_start: t.bool(), dictionary: allow && t.pick(3) == 0, ignore_nonprinting: allow && t.pick(3) == 0 }
+}
+
+priv fn push_rand_line(mode: SortMode, delim: u8, alpha: CheckAlphabet, mut t: std.Tape, mut out: std.bytes.Bytes) {
+    if t.pick(4) == 0 { for _ in 0..(1 + t.pick(3)) { out.push_byte(if t.bool() { ' ' } else { '\t' }) } }
+    match mode {
+        .Byte | .Random => {
+            if t.pick(3) == 0 { out.push_str("shared_pfx_") }
+            let tier = t.pick(4)
+            let ln = if tier == 0 { t.pick(8) } else if tier == 1 { 8 + t.pick(8) } else if tier == 2 { 16 + t.pick(16) } else { 32 + t.pick(16) }
+            let pool: [u8; 16] = ['a', 'b', 'c', 'A', 'B', '0', '1', ' ', '\t', '-', '!', '~', '.', ':', ',', '_']
+            for _ in 0..ln {
+                let raw_b = if (alpha is .Raw) && t.pick(5) == 0 { t.pick(256).to_u8() } else { pool[t.pick(pool.len())] }
+                out.push_byte(if raw_b == delim { 'x' } else { raw_b })
+            }
+            if delim == '\n' && t.pick(6) == 0 { out.push_byte('\r') }
+        },
+        .Numeric | .HumanNumeric => {
+            if t.pick(8) == 0 {
+                out.push_str(if t.bool() { "abc" } else { "-" })
+            } else {
+                if t.bool() { out.push_byte('-') }
+                if t.pick(4) == 0 { out.push_byte('0') }
+                out.push_u64(t.pick(10_000))
+                if t.pick(3) == 0 {
+                    out.push_byte('.')
+                    for _ in 0..(1 + t.pick(6)) { out.push_byte(('0' + t.pick(10)).to_u8()) }
+                }
+                if mode is .HumanNumeric { out.push_str(SEED_UNITS[t.pick(SEED_UNITS.len())]) }
+                if t.pick(5) == 0 { out.push_byte(('a' + t.pick(4)).to_u8()) }
+            }
+        },
+        .GeneralNumeric => {
+            if t.pick(2) == 0 {
+                out.push_str(SEED_GEN_TOKENS[t.pick(SEED_GEN_TOKENS.len())])
+            } else {
+                if t.bool() { out.push_byte('-') }
+                out.push_u64(t.pick(1000))
+                if t.bool() {
+                    out.push_byte('.')
+                    out.push_u64(t.pick(100))
+                }
+                if t.bool() {
+                    out.push_str(if t.bool() { "e-" } else { "e" })
+                    out.push_u64(t.pick(20))
+                }
+            }
+        },
+        .Month => {
+            out.push_str(SEED_MONTHS[t.pick(SEED_MONTHS.len())])
+            if t.pick(3) == 0 {
+                out.push_byte(' ')
+                out.push_u64(t.pick(50))
+            }
+        },
+        .Version => {
+            if t.pick(6) == 0 { out.push_byte('.') }
+            let stems: [str; 6] = ["", ".", "a", "pkg", "file-", "v"]
+            out.push_str(stems[t.pick(stems.len())])
+            for p in 0..t.pick(4) {
+                if p > 0 { out.push_byte('.') }
+                if t.pick(3) == 0 { out.push_byte('0') }
+                out.push_u64(t.pick(25))
+            }
+            out.push_str(SEED_VER_SUFFIXES[t.pick(SEED_VER_SUFFIXES.len())])
+        },
+    }
+}
+
+priv fn push_rand_doc(mode: SortMode, delim: u8, alpha: CheckAlphabet, count: u64, end: LineEnd, mut t: std.Tape, mut dup: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    for i in 0..count {
+        if i > 0 && t.pick(5) == 0 {
+            let first_end = std.bytes.find_byte(out.view_of(), 0, out.len(), delim)
+            dup.clear()
+            dup.push_bytes(out.view_of()[0..first_end])
+            out.push_bytes(dup.view_of())
+        } else if t.pick(12) != 0 {
+            push_rand_line(mode, delim, alpha, mut t, mut out)
+        }
+        if (end is .Final) || i + 1 < count { out.push_byte(delim) }
+    }
+}
+
+// Seeded differential and invariant models
+test "seeded radix sort matches comparison sort across modes, modifiers, and delimiters" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let doc = std.bytes.Bytes.with_capacity(1024)
+    let dup = std.bytes.Bytes.with_capacity(128)
+    let opts = parse_args([])?
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        for _ in 0..48 {
+            opts.global = pick_valid_flags(mut t)
+            opts.unique = t.pick(3) == 0
+            opts.stable = t.pick(3) == 0
+            opts.zero_terminated = t.pick(4) == 0
+            opts.random_seed = 1 + t.pick(1_000_000)
+            doc.clear()
+            let count = t.pick(41)
+            let end: LineEnd = if t.bool() { .Final } else { .Bare }
+            push_rand_doc(opts.global.mode, types_delim(opts), .Raw, count, end, mut t, mut dup, mut doc)
+            assert_radix_eq_cmp(doc.view_of(), opts)
+        }
+    }
+}
+
+test "seeded multi-key radix sort matches comparison sort across separators, offsets, and stability" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let doc = std.bytes.Bytes.with_capacity(1024)
+    let opts = parse_args([])?
+    let sep_pool: [u8; 4] = [0, ':', ',', '\t']
+    let toks: [str; 12] = ["a", "A", "b", "02", "2", "10", "-1", "abcdefgh1", "abcdefgh2", "  x", "JAN", ""]
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        for _ in 0..48 {
+            let sep_ch = sep_pool[t.pick(sep_pool.len())]
+            opts.sep = if sep_ch == 0 { .None } else { .Some(sep_ch) }
+            opts.global = KeyFlags { reverse: t.bool(), ignore_blanks_start: t.pick(3) == 0 }
+            opts.unique = t.pick(3) == 0
+            opts.stable = t.pick(3) == 0
+            opts.random_seed = 1 + t.pick(100_000)
+            opts.keys.clear()
+            for _ in 0..(1 + t.pick(3)) {
+                let ef = if t.pick(3) == 0 { 0 } else { 1 + t.pick(5) }
+                let kf = pick_valid_flags(mut t)
+                kf.ignore_blanks_end = t.pick(4) == 0
+                kf.has_local_opts = true
+                opts.keys.push(KeySpec { start_field: 1 + t.pick(5), start_char: if t.pick(3) == 0 { 1 + t.pick(4) } else { 0 }, end_field: ef, end_char: if ef > 0 && t.pick(3) == 0 { 1 + t.pick(4) } else { 0 }, flags: kf })
+            }
+            doc.clear()
+            let count = t.pick(37)
+            for i in 0..count {
+                for f in 0..(1 + t.pick(5)) {
+                    if f > 0 {
+                        match opts.sep { .Some(s) => doc.push_byte(s), .None => for _ in 0..(1 + t.pick(2)) { doc.push_byte(if t.bool() { ' ' } else { '\t' }) } }
+                    }
+                    doc.push_str(toks[t.pick(toks.len())])
+                }
+                if t.bool() || i + 1 < count { doc.push_byte('\n') }
+            }
+            let dv = doc.view_of()
+            assert_radix_eq_cmp(dv, opts)
+            let hit = std.bytes.find_byte(dv, 0, dv.len(), '\n')
+            let probe = 1 + t.pick(5)
+            match opts.sep {
+                .Some(s) => assert_span_eq(key_extract_sep_field(dv, 0, hit, probe, s), key_extract_sep_slow(dv, 0, hit, probe, s)),
+                .None => {
+                    let sb = t.bool()
+                    assert_span_eq(key_extract_blank_field(dv, 0, hit, probe, sb), key_extract_blank_slow(dv, 0, hit, probe, sb))
+                },
+            }
+        }
+    }
+}
+
+test "seeded comparators satisfy preorder axioms and check agrees with the first-disorder oracle" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let ba = std.bytes.Bytes.with_capacity(64)
+    let bb = std.bytes.Bytes.with_capacity(64)
+    let bc = std.bytes.Bytes.with_capacity(64)
+    let doc = std.bytes.Bytes.with_capacity(1024)
+    let dup = std.bytes.Bytes.with_capacity(128)
+    let opts = parse_args([])?
+    let disorders: u64 = 0
+    provide { std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        for _ in 0..48 {
+            opts.global = pick_valid_flags(mut t)
+            opts.random_seed = 1 + t.pick(1_000_000)
+            let mode = opts.global.mode
+            ba.clear()
+            bb.clear()
+            bc.clear()
+            push_rand_line(mode, '\n', .Raw, mut t, mut ba)
+            push_rand_line(mode, '\n', .Raw, mut t, mut bb)
+            push_rand_line(mode, '\n', .Raw, mut t, mut bc)
+            let av = ba.view_of()
+            let bv = bb.view_of()
+            let cv = bc.view_of()
+            assert cmp_slices_keys_only(av, av, opts) is .Equal
+            let ab = cmp_slices_keys_only(av, bv, opts)
+            assert ab == cmp_slices_keys_only(bv, av, opts).reverse()
+            let b_c = cmp_slices_keys_only(bv, cv, opts)
+            if !(ab is .Greater) && !(b_c is .Greater) { assert !(cmp_slices_keys_only(av, cv, opts) is .Greater) }
+            assert cmp_bytes_fold_fast(av, bv) == scalar_fold_cmp(av, bv)
+            let zmode = t.pick(5) == 0
+            opts.zero_terminated = zmode
+            opts.unique = t.bool()
+            opts.check = if zmode || t.bool() { .Quiet } else { .Diagnose }
+            let count = if t.pick(5) == 0 { t.pick(2) } else { 2 + t.pick(25) }
+            let end: LineEnd = if t.bool() { .Final } else { .Bare }
+            doc.clear()
+            push_rand_doc(mode, types_delim(opts), .Ascii, count, end, mut t, mut dup, mut doc)
+            let dv = doc.view_of()
+            let (code, err) = capture_check(dv, opts)
+            match scalar_first_disorder(dv, opts) {
+                .None => assert_ok_status(code, err),
+                .Some((line_no, lo, hi)) => {
+                    disorders += 1
+                    assert code == 1
+                    if opts.check is .Quiet {
+                        assert err == ""
+                    } else {
+                        let bad_s = doc.to_str_range(lo, hi)?
+                        assert err == "bsort: -:${line_no}: disorder: ${bad_s}\n"
+                    }
+                },
+            }
+            let sorted = radix_raw(dv, opts)
+            let (sc, se) = capture_check(sorted.view_of(), opts)
+            assert_ok_status(sc, se)
+        }
+    }
+    assert disorders > 0
+}
+
+test "seeded k-way merge matches sorting the concatenation across flags and delimiters" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let modes: [SortMode; 4] = [.Byte, .Numeric, .Month, .Version]
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let td = std.r#test.TempDir.with_prefix("bsort-smerge")?
+        defer td.close_quiet()
+        let tmpdir = make_tmp_sub(td, "tmp")?
+        let paths: Vec<str> = Vec.with_capacity(6)
+        for i in 0..6 { paths.push(td.join("c$i")?) }
+        let chunk = std.bytes.Bytes.with_capacity(512)
+        let combined = std.bytes.Bytes.with_capacity(2048)
+        let dup = std.bytes.Bytes.with_capacity(128)
+        let opts = parse_args(["-T", tmpdir.clone()])?
+        opts.merge = true
+        for _ in 0..32 {
+            opts.global = KeyFlags { mode: modes[t.pick(modes.len())], reverse: t.bool() }
+            opts.unique = t.bool()
+            opts.stable = t.bool()
+            opts.zero_terminated = t.pick(4) == 0
+            opts.batch_size = 2 + t.pick(5)
+            let delim = types_delim(opts)
+            combined.clear()
+            opts.files.clear()
+            for i in 0..(1 + t.pick(6)) {
+                chunk.clear()
+                let rows_n = t.pick(12)
+                push_rand_doc(opts.global.mode, delim, .Raw, rows_n, .Final, mut t, mut dup, mut chunk)
+                combined.push_bytes(chunk.view_of())
+                let sorted_c = radix_raw(chunk.view_of(), opts)
+                let sv = sorted_c.view_of()
+                // Drop trailing delimiter only when the final line is non-empty so record count is unchanged.
+                let write_len = if sv.len() >= 2 && sv[sv.len() - 2] != delim && t.pick(4) == 0 { sv.len() - 1 } else { sv.len() }
+                write_raw(paths[i], sv[0..write_len])?
+                opts.files.push(os_path(paths[i]))
+            }
+            let merged = capture_ext(.MergeFiles, opts)?.0
+            let want = radix_raw(combined.view_of(), opts)
+            assert std.bytes.eq(merged.view_of(), want.view_of())
+            assert std.sys.Fs.list(tmpdir)?.len() == 0
+        }
+    }
+}
+
+test "seeded external spill matches in-memory radix sort across -z, CRLF, and unterminated tails" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let modes: [SortMode; 4] = [.Byte, .Numeric, .Version, .Random]
+    let bufs: [u64; 3] = [256, 512, 1024]
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let td = std.r#test.TempDir.with_prefix("bsort-sspill")?
+        defer td.close_quiet()
+        let tmpdir = make_tmp_sub(td, "tmp")?
+        let in_p = td.join("in")?
+        let doc = std.bytes.Bytes.with_capacity(2048)
+        let dup = std.bytes.Bytes.with_capacity(128)
+        let opts = parse_args(["-T", tmpdir.clone()])?
+        opts.files = [os_path(in_p)]
+        for _ in 0..32 {
+            opts.global = KeyFlags { mode: modes[t.pick(modes.len())], reverse: t.bool() }
+            opts.unique = t.bool()
+            opts.stable = t.bool()
+            opts.zero_terminated = t.pick(3) == 0
+            opts.buffer_size = bufs[t.pick(bufs.len())]
+            opts.batch_size = 2 + t.pick(4)
+            opts.random_seed = 1 + t.pick(1_000_000)
+            let count = if t.pick(8) == 0 { t.pick(3) } else { 10 + t.pick(45) }
+            let end: LineEnd = if t.bool() { .Final } else { .Bare }
+            doc.clear()
+            push_rand_doc(opts.global.mode, types_delim(opts), .Raw, count, end, mut t, mut dup, mut doc)
+            write_raw(in_p, doc.view_of())?
+            let spilled = capture_ext(.SortExternal, opts)?.0
+            let want = radix_raw(doc.view_of(), opts)
+            assert std.bytes.eq(spilled.view_of(), want.view_of())
+            assert std.sys.Fs.list(tmpdir)?.len() == 0
+        }
+    }
+}
+
+test "seeded filtered hash, version, and radix key packers stay zero-allocation and match references" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let scratch = std.bytes.Bytes.with_capacity(256)
+    let a_buf = std.bytes.Bytes.with_capacity(128)
+    let b_buf = std.bytes.Bytes.with_capacity(128)
+    let norm_a = std.bytes.Bytes.with_capacity(128)
+    let norm_b = std.bytes.Bytes.with_capacity(128)
+    let skips: [u64; 5] = [0, 4, 8, 16, 32]
+    for _ in 0..48 {
+        let flags = KeyFlags { dictionary: t.bool(), ignore_nonprinting: t.bool(), ignore_case: t.bool() }
+        let ver_flags = KeyFlags { mode: .Version, ..flags }
+        let rand_flags = KeyFlags { mode: .Random, ..flags }
+        let seed_k = 1 + t.pick(1_000_000)
+        a_buf.clear()
+        b_buf.clear()
+        if t.pick(2) == 0 {
+            for _ in 0..t.pick(121) { a_buf.push_byte(t.pick(256).to_u8()) }
+            for _ in 0..t.pick(121) { b_buf.push_byte(t.pick(256).to_u8()) }
+        } else {
+            let mode = ALL_MODES[t.pick(ALL_MODES.len())]
+            push_rand_line(mode, '\n', .Raw, mut t, mut a_buf)
+            push_rand_line(mode, '\n', .Raw, mut t, mut b_buf)
+        }
+        let av = a_buf.view_of()
+        let bv = b_buf.view_of()
+        assert av.len() <= 128
+        assert bv.len() <= 128
+        norm_a.clear()
+        norm_b.clear()
+        for c in av { if scalar_normalize_byte(c, flags) is .Some(fc) { norm_a.push_byte(fc) } }
+        for c in bv { if scalar_normalize_byte(c, flags) is .Some(fc) { norm_b.push_byte(fc) } }
+        let nav = norm_a.view_of()
+        let nbv = norm_b.view_of()
+        let want_h = std.hash.wyhash(nav, seed_k)
+        assert budget_filtered_hash(av, flags, seed_k) == want_h
+        assert budget_rdx_random(av, rand_flags, seed_k) == want_h
+        assert budget_version_filtered(av, bv, ver_flags) == cmp_version(nav, nbv)
+        assert budget_rdx_version(av, ver_flags, mut scratch) == rdx_version(nav, 0)
+        for skip in skips { assert budget_rdx_text(av, flags, skip) == if skip < nav.len() { rdx_bytes(nav[skip..nav.len()]) } else { 0 } }
+        let want_num = rdx_number(av)
+        assert rdx_number_fast(av) == want_num
+        assert rdx_number_fast_at(av, 0, av.len()) == want_num
+        assert rdx_version_0(av) == rdx_version_ext(av, 0).0
+        assert rdx_human_key(av, flags.ignore_case) == rdx_human_key_slow(av, flags.ignore_case)
+    }
+}
+
+priv shareable service WidthCounter {
+    fn reset()
+    fn bump()
+    fn count() -> u64
+}
+
+priv fn release_width_counter(move calls: std.sync.Atomic<u64>) {
+    let _ = std.sync.Atomic.into_inner(move calls)
+}
+
+priv layer WidthCounter.Memory: WidthCounter {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    defer release_width_counter(move calls)
+    fn reset() { calls.store(0, .Release) }
+    fn bump() { let _ = calls.fetch_add(1, .AcqRel) }
+    fn count() -> u64 { calls.load(.Acquire) }
+}
+
+priv layer CountWidthTasks: std.tasks.Tasks needs { std.tasks.Tasks, WidthCounter } {
+    fn width() -> u64 {
+        WidthCounter.bump()
+        std.tasks.Tasks.width()
+    }
+    ..
+}
+
+priv fn run_counting_width(words: Vec<str>, input: str) -> (str, u64) needs {
+    std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process,
+    std.tasks.Tasks, WidthCounter,
+} {
+    WidthCounter.reset()
+    let (code, out, err) = capture_in_tasks(words, input)
+    assert_ok_status(code, err)
+    (out, WidthCounter.count())
+}
+
+test "small files, empty inputs, and short stdin defer Tasks.width until the parallel threshold" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc,
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic, WidthCounter.Memory,
+    } {
+        provide { std.tasks.Tasks = CountWidthTasks } {
+            let td = std.r#test.TempDir.with_prefix("bsort-lazy-pool")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let empty_p = td.join("empty.txt")?
+            let small_p = td.join("small.txt")?
+            let below_p = td.join("below.txt")?
+            let edge_p = td.join("edge.txt")?
+            let limit = RDX_PAR_LANE_BYTES * 2
+            let below = std.text.repeat("a", limit - 2)
+            below.push("\n")
+            let edge = std.text.repeat("a", limit - 1)
+            std.sys.write_text(empty_p, "")?
+            std.sys.write_text(small_p, "b\na\n")?
+            std.sys.write_text(below_p, below)?
+            std.sys.write_text(edge_p, edge)?
+
+            let (o0, w0) = run_counting_width([empty_p], "")
+            assert o0 == ""
+            assert w0 == 0
+            let (o1, w1) = run_counting_width([small_p.clone()], "")
+            assert o1 == "a\nb\n"
+            assert w1 == 0
+            let (o2, w2) = run_counting_width([], "")
+            assert o2 == ""
+            assert w2 == 0
+            let (o3, w3) = run_counting_width([], "b\na\n")
+            assert o3 == "a\nb\n"
+            assert w3 == 0
+            // 262,143 B terminated stays under 256 KiB; unterminated normalizes to 256 KiB.
+            let (o4, w4) = run_counting_width([below_p], "")
+            assert o4.len() == limit - 1
+            assert w4 == 0
+            let (o5, w5) = run_counting_width([edge_p], "")
+            assert o5.len() == limit
+            assert w5 >= 1
+            let (o6, w6) = run_counting_width([], below)
+            assert o6.len() == limit - 1
+            assert w6 == 0
+            let (o7, w7) = run_counting_width([], edge)
+            assert o7.len() == limit
+            assert w7 >= 1
+            // Explicit -S no longer depends on worker count for per_line, so small inputs stay lazy.
+            let (o8, w8) = run_counting_width(["-S", "64K", small_p.clone()], "")
+            assert o8 == "a\nb\n"
+            assert w8 == 0
+            let (o9, w9) = run_counting_width(["-S", "64K", "--parallel=1", small_p], "")
+            assert o9 == "a\nb\n"
+            assert w9 == 0
+        }
+    }
+}
+
+priv layer FixedWidthTasks(w: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { w }
+    ..
+}
+
+priv fn dup_fd_onto(raw: i32, target: i32) -> bool needs { std.os.Libc, std.r#test.TrapChild } {
+    if std.os.target() is .Windows | .Wasm { return false }
+    if raw == target { return true }
+    let ok = loop {
+        let got: std.os.Attempt<i32> = try {
+            .Done { value: std.r#test.TrapChild.dup2(raw, target)? }
+        } catch {
+            std.os.Errno { code } => std.os.interrupted<i32>(code),
+        }
+        match got {
+            .Done { .. } => break true,
+            .Again => (),
+            .Err { .. } => break false,
+        }
+    }
+    std.os.close_quiet(std.os.from_raw(raw))
+    ok
+}
+
+priv fn run_stdin_child(in_path: str, out_raw: i32, words: Vec<str>) -> i32
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem, std.r#test.TrapChild } {
+    if std.os.target() is .Windows | .Wasm { return 99 }
+    let .Ok(in_fd) = (try std.sys.Fs.open(in_path, .Read)) else { return 97 }
+    if !dup_fd_onto(std.os.into_raw(move in_fd), 0) { return 96 }
+    if !dup_fd_onto(out_raw, 1) { return 95 }
+    let raw = cli_raw_of_words(words.view_of())
+    let (code, _) = exec_raw_with_prog_status(CLI_PROG, raw.view_of())
+    code.to_i32()
+}
+
+test "worker caps follow Tasks.width, default RAM stays capped at 512 MiB, and regular stdin stays buffered" {
+    let o_auto = parse_args([])?
+    let o_p1 = parse_args(["--parallel=1"])?
+    let o_p48 = parse_args(["--parallel=48"])?
+    let o_p99 = parse_args(["--parallel=99"])?
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        for (tw, want_auto, want_48, want_99) in [(0u64, 1u64, 1u64, 1u64), (16, 16, 16, 16), (64, 64, 48, 64), (128, 64, 48, 64)] {
+            provide { std.tasks.Tasks = FixedWidthTasks(tw) } {
+                assert eng_effective_workers(o_auto) == want_auto
+                assert eng_effective_workers(o_p1) == 1
+                assert eng_effective_workers(o_p48) == want_48
+                assert eng_effective_workers(o_p99) == want_99
+            }
+        }
+        provide { std.tasks.Tasks = FixedWidthTasks(64) } {
+            assert eng_sort_workers(o_auto, RDX_PAR_LANE_BYTES * 3) == 3
+        }
+    }
+    let sample = "MemTotal:       8388608 kB\nMemFree:        1024 kB\nMemAvailable:   4194304 kB\n"
+    assert main_meminfo_bytes(sample, "MemTotal:") == .Some(8_388_608 * 1024)
+    assert main_meminfo_bytes(sample, "MemAvailable:") == .Some(4_194_304 * 1024)
+    assert main_meminfo_bytes(sample, "Missing:") is .None
+    assert main_meminfo_bytes("MemAvailable: 0 kB\n", "MemAvailable:") == .Some(0)
+    assert main_meminfo_bytes("MemAvailable: 99999999999999999999999 kB\n", "MemAvailable:") is .None
+    for (cap, want) in [(0u64, 0u64), (EXT_PAR_SPILL_MIN, EXT_PAR_SPILL_MIN), (EXT_BASE_CHUNK, EXT_BASE_CHUNK), (1_207_959_552, 1_073_741_824), (2_415_919_104, EXT_MAX_BUF_CHUNK), (EXT_MAX_CHUNK, EXT_MAX_BUF_CHUNK)] {
+        assert ext_buf_chunk_cap(cap) == want
+    }
+    let o_4g = parse_args(["-S", "4G"])?
+    let pct_raw = cli_raw_of_words(["-S", "50%"])
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.os.Libc, FallbackDarwinHostMem } {
+        assert DarwinHostMem.memsize() is .None
+        if std.os.linux() {
+            std.sys.Fs.create_dir("/proc")?
+            // Large host MemAvailable must not lift the automatic default past 512 MiB (no cgroup probe yet).
+            // Strictly interior (unclamped) scaling: 1/2 MemAvailable, 1/4 MemTotal-only, 3/4 explicit.
+            for (info, want_auto, want_4g) in [
+                ("MemTotal: 4194304 kB\nMemAvailable: 524288 kB\n", 268_435_456u64, 402_653_184u64),
+                ("MemTotal: 1048576 kB\n", 268_435_456u64, 805_306_368u64),
+                ("MemTotal: 8388608 kB\nMemAvailable: 2097152 kB\n", EXT_BASE_CHUNK, 1_610_612_736u64),
+            ] {
+                std.sys.write_text("/proc/meminfo", info)?
+                assert main_probe_chunk_cap(o_auto) == want_auto
+                assert main_probe_chunk_cap(o_4g) == want_4g
+            }
+            std.sys.Fs.write("/proc/meminfo", b"MemTotal: 67108864 kB\nMemAvailable: 16777216 kB\n")?
+            assert main_probe_chunk_cap(o_auto) == EXT_BASE_CHUNK
+            assert main_probe_chunk_cap(o_4g) == EXT_MAX_CHUNK
+            // 300 KB of newlines (< 8 MiB raw, ~9.9 MB charged) stays in memory at 16 GiB, but
+            // probes and spills (hitting missing -T) once MemAvailable drops to 0 kB.
+            let nl = std.text.repeat("\n", 300_000)
+            std.sys.write_text("/nl.txt", nl)?
+            let (ok_c, _, _) = capture_words(["-n", "--parallel=1", "-T", "/no-such-tmp", "/nl.txt"], "")
+            assert ok_c == 0
+            std.sys.Fs.write("/proc/meminfo", b"MemTotal: 67108864 kB\nMemAvailable: 0 kB\n")?
+            assert main_probe_chunk_cap(o_auto) == EXT_PAR_SPILL_MIN
+            assert main_probe_chunk_cap(o_4g) == EXT_PAR_SPILL_MIN
+            let (sp_file, _, sp_ferr) = capture_words(["-n", "--parallel=1", "-T", "/no-such-tmp", "/nl.txt"], "")
+            assert sp_file == main_EXIT_FAULT && std.text.contains(sp_ferr, "cannot create temporary file")
+            let (sp_in, _, sp_ierr) = capture_words(["-n", "--parallel=1", "-T", "/no-such-tmp"], nl)
+            assert sp_in == main_EXIT_FAULT && std.text.contains(sp_ierr, "cannot create temporary file")
+            std.sys.Fs.write("/proc/meminfo", b"MemTotal: 0 kB\n")?
+            assert main_probe_chunk_cap(o_auto) == EXT_BASE_CHUNK
+            assert main_probe_chunk_cap(o_4g) == EXT_MAX_CHUNK
+            assert main_physical_bytes_raw(pct_raw.view_of()) == CLI_PHYS_BYTES
+        } else if std.os.macos() {
+            assert main_probe_chunk_cap(o_auto) == EXT_BASE_CHUNK
+            assert main_probe_chunk_cap(o_4g) == EXT_MAX_CHUNK
+            assert main_physical_bytes_raw(pct_raw.view_of()) == CLI_PHYS_BYTES
+            provide { FixedDarwinHostMem(.Some(1_073_741_824u64)) } {
+                assert main_probe_chunk_cap(o_auto) == 268_435_456u64
+                assert main_probe_chunk_cap(o_4g) == 805_306_368u64
+            }
+            provide { FixedDarwinHostMem(.Some(0u64)) } {
+                assert main_probe_chunk_cap(o_auto) == EXT_BASE_CHUNK
+                assert main_probe_chunk_cap(o_4g) == EXT_MAX_CHUNK
+            }
+            provide { DarwinMemSys } {
+                provide { SystemDarwinHostMem } {
+                    assert DarwinHostMem.memsize() is .Some(b) && b > 0u64
+                    assert main_probe_chunk_cap(o_auto) <= EXT_BASE_CHUNK
+                }
+            }
+        }
+    }
+    if std.os.target() is .Windows | .Wasm { return }
+    // Regular-file stdin >= 1 MiB stays buffered: independent `<f 1<>f` descriptors cannot
+    // clobber unread records, and truncating `f` after the first emitted bytes cannot SIGBUS.
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Signals.Test, std.os.Libc, FallbackDarwinHostMem, std.sys.ProcSys, std.r#test.TrapChild, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let td = std.r#test.TempDir.with_prefix("bsort-fd0")?
+        defer td.close_quiet()
+        let half = main_MMAP_MIN / 2
+        let rec_z = std.text.repeat("z", half - 1)
+        let rec_a = std.text.repeat("a", half - 1)
+        let alias_in = std.bytes.Bytes.with_capacity(main_MMAP_MIN)
+        alias_in.push_str(rec_z); alias_in.push_byte('\n'); alias_in.push_str(rec_a); alias_in.push_byte('\n')
+        let alias_want = std.bytes.Bytes.with_capacity(main_MMAP_MIN)
+        alias_want.push_str(rec_a); alias_want.push_byte('\n'); alias_want.push_str(rec_z); alias_want.push_byte('\n')
+        let f_alias = td.join("alias.txt")?
+        write_raw(f_alias, alias_in.view_of())?
+        let pid1 = std.r#test.TrapChild.fork()?
+        if pid1 == 0 {
+            let _ = std.r#test.TrapChild.alarm(10u32)
+            let rc = match try std.sys.Fs.open(f_alias, .ReadWrite) {
+                .Ok(out_fd) => run_stdin_child(f_alias, std.os.into_raw(move out_fd), ["--parallel=1", "-k1,1"]),
+                .Err(_) => 98,
+            }
+            std.sys.ProcSys._exit(rc)
+        }
+        let st1 = std.r#test.wait_status(pid1)?
+        assert std.sys.wait_exit(st1) is .Code(0)
+        assert std.bytes.eq(std.sys.Fs.read(f_alias)?.view_of(), alias_want.view_of())
+
+        // 2 MiB (131,072 x 16 B) exceeds both main_MMAP_MIN and a 1 MiB pipe on 64 KiB-page hosts.
+        let desc = make_u64_lines(0, 131_072, .Desc, 15, .Final)
+        let asc = make_u64_lines(0, 131_072, .Asc, 15, .Final)
+        let f_trunc = td.join("trunc.txt")?
+        write_raw(f_trunc, desc.view_of())?
+        let fds = std.sys.PipePair { read: -1, write: -1 }
+        let _ = std.r#test.TrapChild.pipe(mut fds)?
+        let pid2 = try {
+            std.r#test.TrapChild.fork()?
+        } catch {
+            e => {
+                std.os.close_quiet(std.os.from_raw(fds.read))
+                std.os.close_quiet(std.os.from_raw(fds.write))
+                fail e
+            },
+        }
+        if pid2 == 0 {
+            let _ = std.r#test.TrapChild.alarm(10u32)
+            std.os.close_quiet(std.os.from_raw(fds.read))
+            std.sys.ProcSys._exit(run_stdin_child(f_trunc, fds.write, ["--parallel=1"]))
+        }
+        std.os.close_quiet(std.os.from_raw(fds.write))
+        let out = std.bytes.Bytes.with_capacity(desc.len() + 65_536)
+        let first: u64 = 0
+        let st2 = {
+            errdefer {
+                let _ = std.sys.ProcSys.kill(pid2, std.sys.SIGKILL)
+                let _ = try std.r#test.wait_status(pid2)
+            }
+            {
+                let rd = std.os.from_raw(fds.read)
+                defer std.os.close_quiet(move rd)
+                first = out.read_from_fd_upto(rd, 4096)?
+                let tfd = std.sys.Fs.open(f_trunc, .Truncate)?
+                std.sys.close_quiet(move tfd)
+                while out.read_from_fd(rd, 65_536)? > 0 {}
+            }
+            std.r#test.wait_status(pid2)?
+        }
+        assert first > 0
+        assert std.sys.wait_exit(st2) is .Code(0)
+        assert std.bytes.eq(out.view_of(), asc.view_of())
+    }
+}
+
+priv layer OverrideFileIdFs(
+    target_a: str,
+    lo_a: u64,
+    hi_a: u64,
+    lo_b: u64,
+    hi_b: u64,
+    stdin_kind: std.sys.FileKind,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_follow_os(path)?
+        if !(st.kind is .File) { return st }
+        if std.bytes.eq(path.view_of(), std.bytes.of_str(target_a).view_of()) {
+            std.sys.Stat { dev: 9, inode: lo_a, inode_hi: hi_a, ..st }
+        } else {
+            std.sys.Stat { dev: 9, inode: lo_b, inode_hi: hi_b, ..st }
+        }
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let _ = fd
+        std.sys.Stat { kind: stdin_kind, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: lo_b, inode_hi: hi_b, dev: 9 }
+    }
+    ..
+}
+
+test "overlap detection compares full 128-bit FileId and stages conservatively on missing FileId" {
+    provide { std.sys.MemFs } {
+        let a = "/a.txt"
+        let b = "/b.txt"
+        let missing = "/new.txt"
+        std.sys.Fs.write(a, b"2\n1\n")?
+        std.sys.Fs.write(b, b"4\n3\n")?
+        let empty_paths: Vec<std.path.OsPath> = []
+        // ReFS-style zero low word with matching non-zero inode_hi aliases (and matches stdin).
+        provide { std.sys.Fs = OverrideFileIdFs(a, 0, 7, 0, 7, .File) } {
+            assert io_output_overlaps_inputs_os(os_path(a), [os_path(b)])
+            assert io_output_overlaps_inputs_os(os_path(a), empty_paths)
+        }
+        // Same low word with distinct inode_hi does not alias.
+        provide { std.sys.Fs = OverrideFileIdFs(a, 42, 1, 42, 2, .File) } {
+            assert !io_output_overlaps_inputs_os(os_path(a), [os_path(b)])
+            assert !io_output_overlaps_inputs_os(os_path(a), [os_path("/./a.txt")])
+            assert !io_output_overlaps_inputs_os(os_path(a), empty_paths)
+        }
+        // Missing FileId (0, 0) treats two existing regular files (or regular-file stdin) as
+        // overlapping, while leaving missing outputs and non-file stdin (pipe/tty) non-overlapping.
+        provide { std.sys.Fs = OverrideFileIdFs(a, 0, 0, 0, 0, .File) } {
+            assert io_output_overlaps_inputs_os(os_path(a), [os_path(b)])
+            assert io_output_overlaps_inputs_os(os_path(a), [os_path("-")])
+            assert !io_output_overlaps_inputs_os(os_path(missing), [os_path(b)])
+        }
+        provide { std.sys.Fs = OverrideFileIdFs(a, 0, 0, 0, 0, .Other) } {
+            assert !io_output_overlaps_inputs_os(os_path(a), empty_paths)
+        }
+    }
+}
+
+priv layer FailStatFollowFs(
+    fail_a: str,
+    fail_b: str,
+    err_kind: std.sys.IoKind,
+    stdin_res: Result<std.sys.FileKind, std.sys.IoKind>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let raw = path.view_of()
+        if (fail_a.len() > 0 && std.bytes.eq(raw, std.bytes.of_str(fail_a).view_of()))
+            || (fail_b.len() > 0 && std.bytes.eq(raw, std.bytes.of_str(fail_b).view_of()))
+        {
+            fail std.sys.io(err_kind, fail_a)
+        }
+        std.sys.Fs.stat_follow_os(path)?
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let _ = fd
+        match stdin_res {
+            .Ok(kind) => std.sys.Stat { kind, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 77, inode_hi: 0, dev: 9 },
+            .Err(kind) => fail std.sys.io(kind, ""),
+        }
+    }
+    ..
+}
+
+test "overlap detection fails closed on non-absence stat_follow_os and stat_fd errors" {
+    provide { std.sys.MemFs } {
+        let a = "/a.txt"
+        let b = "/b.txt"
+        let missing = "/new.txt"
+        std.sys.Fs.write(a, b"2\n1\n")?
+        std.sys.Fs.write(b, b"4\n3\n")?
+        let empty_paths: Vec<std.path.OsPath> = []
+        let other_st = std.sys.Stat { kind: .Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 12, inode_hi: 0, dev: 3 }
+        // Non-absence error on output, input, or both fails closed against regular files and Unknown.
+        for kind in [std.sys.IoKind.Denied, std.sys.IoKind.Other { code: std.os.EIO }] {
+            provide { std.sys.Fs = FailStatFollowFs(a, "", kind, .Ok(.File)) } {
+                assert io_output_overlaps_inputs_os(os_path(a), [os_path(b)])
+                assert io_output_overlaps_inputs_os(os_path(b), [os_path(a)])
+                assert io_output_overlaps_inputs_os(os_path(a), empty_paths)
+                assert io_output_overlaps_inputs_os(os_path(a), [os_path("-")])
+                assert !io_output_overlaps_inputs_os(os_path(a), [os_path(missing)])
+                assert !io_output_overlaps_inputs_os(os_path(missing), [os_path(a)])
+            }
+            provide { std.sys.Fs = FailStatFollowFs(a, "", kind, .Ok(.Other)) } {
+                assert !io_output_overlaps_inputs_os(os_path(a), empty_paths)
+            }
+            provide { std.sys.Fs = FailStatFollowFs(a, b, kind, .Ok(.Other)) } {
+                assert io_output_overlaps_inputs_os(os_path(a), [os_path(b)])
+            }
+            // A failing stat_fd(0) (collapsed to None by stdin_stat) fails closed against
+            // Present(.File) and Unknown outputs, while Present(.Other) and Absent stay false.
+            provide { std.sys.Fs = FailStatFollowFs(a, "", kind, .Err(kind)) } {
+                assert io_output_overlaps_inputs_os(os_path(b), empty_paths)
+                assert io_output_overlaps_inputs_os(os_path(b), [os_path("-")])
+                assert io_output_overlaps_inputs_os(os_path(a), empty_paths)
+                assert io_output_overlaps_inputs_os(os_path(a), [os_path("-")])
+                assert !io_stdin_matches(.Present(other_st))
+                assert !io_output_overlaps_inputs_os(os_path(missing), empty_paths)
+                assert !io_output_overlaps_inputs_os(os_path(missing), [os_path("-")])
+            }
+        }
+        // Confirmed absence (NotFound / NotDir) stays non-overlapping.
+        for kind in [std.sys.IoKind.NotFound, std.sys.IoKind.NotDir] {
+            provide { std.sys.Fs = FailStatFollowFs(a, "", kind, .Ok(.File)) } {
+                assert !io_output_overlaps_inputs_os(os_path(a), [os_path(b)])
+                assert !io_output_overlaps_inputs_os(os_path(a), empty_paths)
+            }
+        }
+    }
+}
+
+priv layer FixedDarwinHostMem(bytes: Option<u64>): DarwinHostMem {
+    fn memsize() -> Option<u64> { bytes }
+}

@@ -1,0 +1,390 @@
+/// Scalar literal, unary, binary, checked-arithmetic, and cast evaluation for the BIR VM.
+namespace blood.eval
+
+@inline
+pub fn scalar_mask(s: compiler.BirScalar) -> u64 { compiler.mask_scalar(std.u64.MAX, s) }
+@inline
+priv fn scalar_sext(bits: u64, bw: u64) -> i64 {
+    if bw == 0 || bw >= 64 { bits.to_i64() } else {
+        let shift = 64 - bw
+        (bits << shift).to_i64() >> shift.to_i64()
+    }
+}
+@inline
+priv fn scalar_sign_bit(s: compiler.BirScalar) -> u64 { 1 << (compiler.bit_width(s) - 1) }
+pub fn scalar_signed(s: compiler.BirScalar, bits: u64) -> i64 { scalar_sext(bits, compiler.bit_width(s)) }
+
+pub fn scalar_literal(value: compiler.BirLiteral) -> Val {
+    match value {
+        .Unit => .Unit
+        .Bool(b) => .Bool(b)
+        .Scalar { scalar, bits } => .Bits(bits & scalar_mask(scalar))
+    }
+}
+
+priv fn scalar_kind(ty: compiler.BirTypeNode) -> compiler.BirScalar fails { Gap } {
+    match ty { .Scalar(scalar) => scalar, _ => fail Gap { what: "expected numeric scalar type" } }
+}
+
+priv fn scalar_bool(v: Val) -> bool fails { Gap } {
+    match v { .Bool(b) => b, _ => fail Gap { what: "expected bool register" } }
+}
+
+priv fn scalar_unary(ty: compiler.BirTypeNode, op: compiler.BirUnaryOp, v: Val, f: EvalFrame) -> Val fails { Trap, Gap } {
+    if ty is .Bool && op is .BoolNot { return .Bool(!scalar_bool(v)?) }
+    let s = scalar_kind(ty)?
+    let mask = scalar_mask(s)
+    let x = eval_bits(v)? & mask
+    let w = compiler.bit_width(s)
+    let bits = if compiler.is_float(s) {
+        if op is .FloatNeg { x ^ scalar_sign_bit(s) } else { fail Gap { what: "invalid float unary op" } }
+    } else { match op {
+        .IntNegChecked | .IntNegWrap | .IntNegNoWrap => {
+            if !compiler.is_signed_int(s) { fail Gap { what: "negate unsigned integer" } }
+            // A checked negation traps a value overflow; a proved one that overflows is a hole in the
+            // proof, reported as the other `*NoWrap` operations report it.
+            if x == scalar_sign_bit(s) {
+                if op is .IntNegNoWrap { fail Gap { what: "unsound proved arithmetic" } }
+                if op is .IntNegChecked { fail eval_trap(f, .IntegerOverflow) }
+            }
+            0u64.wrapping_sub(x) & mask
+        }
+        .BitNot => x ^ mask
+        .TrailingZeros => if x == 0 { w } else { x.trailing_zeros() }
+        .LeadingZeros => x.leading_zeros() - (64 - w)
+        .PopCount => x.popcount()
+        .SwapBytes => x.swap_bytes() >> (64 - w)
+        _ => fail Gap { what: "invalid integer unary op" }
+    } }
+    .Bits(bits)
+}
+
+priv fn scalar_math(s: compiler.BirScalar, op: compiler.BirMathOp, v: Val) -> Val fails { Gap } {
+    let x = eval_bits(v)?
+    if !compiler.is_float(s) { fail Gap { what: "math unary requires float" } }
+    .Bits(match op {
+        .Abs => x & (scalar_sign_bit(s) - 1)
+        .Sqrt => match s {
+            .F32 => scalar_f32_result(std.f32.from_bits(x.to_u32()).sqrt())
+            .F16 => scalar_f16_result(compiler.f16_value(x).sqrt())
+            _ => scalar_f64_result(std.f64.from_bits(x).sqrt())
+        }
+        .Floor => match s {
+            .F32 => scalar_f32_result(std.f32.from_bits(x.to_u32()).floor())
+            .F16 => scalar_f16_result(compiler.f16_value(x).floor())
+            _ => scalar_f64_result(std.f64.from_bits(x).floor())
+        }
+        .Ceil => match s {
+            .F32 => scalar_f32_result(std.f32.from_bits(x.to_u32()).ceil())
+            .F16 => scalar_f16_result(compiler.f16_value(x).ceil())
+            _ => scalar_f64_result(std.f64.from_bits(x).ceil())
+        }
+        .Trunc => match s {
+            .F32 => scalar_f32_result(std.f32.from_bits(x.to_u32()).trunc())
+            .F16 => scalar_f16_result(compiler.f16_value(x).trunc())
+            _ => scalar_f64_result(std.f64.from_bits(x).trunc())
+        }
+    })
+}
+
+/// Evaluates unsigned integer carrying addition or borrowing subtraction, returning `(low, flag)`.
+priv fn eval_carry_arith(scalar: compiler.BirScalar, op: compiler.BirCarryOp, a: u64, b: u64, carry: bool) -> (u64, bool) fails { Gap } {
+    if !compiler.is_int(scalar) || compiler.is_signed_int(scalar) { fail Gap { what: "carry_arith requires unsigned integer" } }
+    let bw = compiler.bit_width(scalar)
+    let c: u64 = if carry { 1 } else { 0 }
+    if bw < 64 {
+        let mask = (1 << bw) - 1
+        let x = a & mask
+        let y = b & mask
+        let full = match op {
+            .Add => x.wrapping_add(y).wrapping_add(c)
+            .Sub => x.wrapping_sub(y).wrapping_sub(c)
+        }
+        (full & mask, ((full >> bw) & 1) != 0)
+    } else {
+        match op {
+            .Add => {
+                let s1 = a.wrapping_add(b)
+                let s2 = s1.wrapping_add(c)
+                (s2, s1 < a || s2 < s1)
+            }
+            .Sub => {
+                let d1 = a.wrapping_sub(b)
+                let d2 = d1.wrapping_sub(c)
+                (d2, a < b || d1 < c)
+            }
+        }
+    }
+}
+
+/// Evaluates a pure scalar/copy op. Callers must ensure `Copy` and `BlackBox` reach this helper
+/// only when `f.lent_bytes == 0` and no `Acquire` clone is required (handled earlier by `bytecode` / `interp` / `vm_exec`).
+priv fn eval_scalar(m: compiler.BirModule, op: compiler.BirOp, mut f: EvalFrame) -> bool fails { Trap, Gap } {
+    match op {
+        .Const { dst, value } => {
+            eval_set(mut f, dst, move scalar_literal(value))?
+            true
+        }
+        .Copy { dst, src } | .BlackBox { dst, src } => {
+            eval_set(mut f, dst, move eval_reg(f, src)?)?
+            true
+        }
+        .Unary { dst, ty, op: un, src } => {
+            if ty.to_u64() >= m.types.len() { fail Gap { what: "unary type $ty out of bounds" } }
+            eval_set(mut f, dst, move scalar_unary(m.types[ty.to_u64()], un, eval_reg(f, src)?, f)?)?
+            true
+        }
+        .Binary { dst, operand_ty, op: bin, lhs, rhs } => {
+            if operand_ty.to_u64() >= m.types.len() { fail Gap { what: "binary type $operand_ty out of bounds" } }
+            eval_set(mut f, dst, move scalar_binary(m.types[operand_ty.to_u64()], bin, eval_reg(f, lhs)?, eval_reg(f, rhs)?, f)?)?
+            true
+        }
+        .Cast { dst, src_ty, dst_ty, kind, src } => {
+            if src_ty.to_u64() >= m.types.len() { fail Gap { what: "cast source type $src_ty out of bounds" } }
+            if dst_ty.to_u64() >= m.types.len() { fail Gap { what: "cast target type $dst_ty out of bounds" } }
+            eval_set(mut f, dst, move scalar_cast(scalar_kind(m.types[src_ty.to_u64()])?, scalar_kind(m.types[dst_ty.to_u64()])?, kind, eval_reg(f, src)?)?)?
+            true
+        }
+        .MathUnary { dst, scalar, op: math, src } => {
+            eval_set(mut f, dst, move scalar_math(scalar, math, eval_reg(f, src)?)?)?
+            true
+        }
+        _ => false
+    }
+}
+
+// Numeric binary operations on canonical low bits; no guest overflow traps the host.
+
+@derive(Copy)
+priv enum ScalarOrd { Less, Equal, Greater, Unordered }
+@derive(Copy)
+priv enum IntSign { Signed { bit: u64 }, Unsigned }
+@derive(Copy)
+priv enum ArithKind { Add, Sub, Mul }
+@derive(Copy)
+priv enum ArithCheck { Trap, Proved }
+priv fn scalar_predicate(op: compiler.BirBinOp, ord: ScalarOrd) -> Val fails { Gap } {
+    .Bool(match op {
+        .Eq => ord is .Equal
+        .Ne => !(ord is .Equal)
+        .Lt => ord is .Less
+        .Le => ord is .Less | .Equal
+        .Gt => ord is .Greater
+        .Ge => ord is .Greater | .Equal
+        _ => fail Gap { what: "not a comparison" }
+    })
+}
+
+priv fn scalar_is_predicate(op: compiler.BirBinOp) -> bool {
+    op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge
+}
+
+priv fn scalar_f32_result(x: f32) -> u64 {
+    if x.is_nan() { 0x7fc00000 } else { x.to_bits().to_u64() }
+}
+
+/// `x` rounded to binary16, any NaN the one quiet NaN `0x7e00`: the host's NaN sign and payload
+/// never reach a result, as `scalar_f32_result` and `scalar_f64_result` keep them out.
+priv fn scalar_f16_result(x: f64) -> u64 {
+    if x.is_nan() { 0x7e00 } else { compiler.f16_bits(x) }
+}
+
+priv fn scalar_f64_result(x: f64) -> u64 {
+    if x.is_nan() { 0x7ff8000000000000 } else { x.to_bits() }
+}
+
+priv fn scalar_float_binary(s: compiler.BirScalar, op: compiler.BirBinOp, a_bits: u64, b_bits: u64) -> Val fails { Gap } {
+    let f32_mode = s is .F32
+    let w = compiler.bit_width(s)
+    let af = compiler.float_at(w, a_bits)
+    let bf = compiler.float_at(w, b_bits)
+    if scalar_is_predicate(op) {
+        return scalar_predicate(op, if af < bf { .Less } else if af > bf { .Greater } else if af == bf { .Equal } else { .Unordered })?
+    }
+    if f32_mode {
+        let a = std.f32.from_bits(a_bits.to_u32())
+        let b = std.f32.from_bits(b_bits.to_u32())
+        let x = match op { .FloatAdd => a + b, .FloatSub => a - b, .FloatMul => a * b, .FloatDiv => a / b, .FloatRem => a % b, _ => fail Gap { what: "invalid f32 binary op" } }
+        .Bits(scalar_f32_result(x))
+    } else {
+        let x = match op { .FloatAdd => af + bf, .FloatSub => af - bf, .FloatMul => af * bf, .FloatDiv => af / bf, .FloatRem => af % bf, _ => fail Gap { what: if w == 16 { "invalid f16 binary op" } else { "invalid f64 binary op" } } }
+        .Bits(if w == 16 { scalar_f16_result(x) } else { scalar_f64_result(x) })
+    }
+}
+
+priv fn scalar_checked(s: compiler.BirScalar, sign: IntSign, kind: ArithKind, check: ArithCheck, a: u64, b: u64, f: EvalFrame) -> u64 fails { Trap, Gap } {
+    try {
+        match sign {
+            .Signed => {
+                let l = scalar_signed(s, a)
+                let r = scalar_signed(s, b)
+                let x = match kind { .Add => l.checked_add(r)?, .Sub => l.checked_sub(r)?, .Mul => l.checked_mul(r)? }
+                if scalar_signed(s, x.to_u64()) != x { fail std.Overflow {} }
+                x.to_u64()
+            }
+            .Unsigned => {
+                let x = match kind { .Add => a.checked_add(b)?, .Sub => a.checked_sub(b)?, .Mul => a.checked_mul(b)? }
+                if x > scalar_mask(s) { fail std.Overflow {} }
+                x
+            }
+        }
+    } catch { std.Overflow {} => match check { .Trap => fail eval_trap(f, .IntegerOverflow), .Proved => fail Gap { what: "unsound proved arithmetic" } } }
+}
+
+priv fn scalar_integer(s: compiler.BirScalar, op: compiler.BirBinOp, a: u64, b: u64, f: EvalFrame) -> Val fails { Gap, Trap } {
+    let w = compiler.bit_width(s)
+    let mask = scalar_mask(s)
+    let sign = if compiler.is_signed_int(s) { IntSign.Signed(scalar_sign_bit(s)) } else { IntSign.Unsigned }
+    if scalar_is_predicate(op) {
+        let flip = match sign { .Signed(bit) => bit, .Unsigned => 0 }
+        return scalar_predicate(op, if a == b { .Equal } else if (a ^ flip) < (b ^ flip) { .Less } else { .Greater })?
+    }
+    let x = match op {
+        .IntAddChecked => scalar_checked(s, sign, .Add, .Trap, a, b, f)?
+        .IntSubChecked => scalar_checked(s, sign, .Sub, .Trap, a, b, f)?
+        .IntMulChecked => scalar_checked(s, sign, .Mul, .Trap, a, b, f)?
+        .IntAddNoWrap => scalar_checked(s, sign, .Add, .Proved, a, b, f)?
+        .IntSubNoWrap => scalar_checked(s, sign, .Sub, .Proved, a, b, f)?
+        .IntMulNoWrap => scalar_checked(s, sign, .Mul, .Proved, a, b, f)?
+        .IntAddWrap => a.wrapping_add(b), .IntSubWrap => a.wrapping_sub(b), .IntMulWrap => a.wrapping_mul(b)
+        .IntMulHigh => {
+            if sign is .Signed { fail Gap { what: "mul high requires unsigned integers" } }
+            if w == 64 { a.mul_hi(b) } else { (a * b) >> w }
+        }
+        .Clmul => {
+            if !(s is .U64) { fail Gap { what: "clmul requires u64" } }
+            let acc: u64 = 0
+            let x = a
+            let y = b
+            while y != 0 {
+                if (y & 1) != 0 { acc ^= x }
+                x <<= 1
+                y >>= 1
+            }
+            acc
+        }
+        .IntDivChecked | .IntRemChecked | .IntDivNonZero | .IntRemNonZero => {
+            let proved = op is .IntDivNonZero | .IntRemNonZero
+            if b == 0 {
+                if proved { fail Gap { what: "unsound proved arithmetic" } }
+                fail eval_trap(f, .DivisionByZero)
+            }
+            match sign {
+                .Signed(bit) => {
+                    if a == bit && b == mask {
+                        if proved { fail Gap { what: "unsound proved arithmetic" } }
+                        fail eval_trap(f, .IntegerOverflow)
+                    }
+                    let l = scalar_signed(s, a)
+                    let r = scalar_signed(s, b)
+                    if op is .IntDivChecked | .IntDivNonZero { (l / r).to_u64() } else { (l % r).to_u64() }
+                }
+                .Unsigned => if op is .IntDivChecked | .IntDivNonZero { a / b } else { a % b }
+            }
+        }
+        .BitAnd => a & b, .BitOr => a | b, .BitXor => a ^ b
+        .ShlChecked | .ShrChecked | .ShlInRange | .ShrInRange => {
+            if b >= w {
+                if op is .ShlInRange | .ShrInRange { fail Gap { what: "unsound proved arithmetic" } }
+                fail eval_trap(f, .ShiftOutOfBounds)
+            }
+            if op is .ShlChecked | .ShlInRange { a << b } else if sign is .Unsigned { a >> b } else { (scalar_signed(s, a) >> b.to_i64()).to_u64() }
+        }
+        .ShlWrap | .ShrWrap => {
+            // A wrap shift masks its amount below the width, Rust's `wrapping_shl`/`wrapping_shr`.
+            let amt = b & (w - 1)
+            if op is .ShlWrap { a << amt } else if sign is .Unsigned { a >> amt } else { (scalar_signed(s, a) >> amt.to_i64()).to_u64() }
+        }
+        .RotateLeft | .RotateRight => {
+            let n = b % w
+            let k = (w - n) % w
+            if op is .RotateLeft { (a << n) | (a >> k) } else { (a >> n) | (a << k) }
+        }
+        _ => fail Gap { what: "invalid integer binary op" }
+    }
+    .Bits(x & mask)
+}
+
+priv fn scalar_binary(ty: compiler.BirTypeNode, op: compiler.BirBinOp, lhs: Val, rhs: Val, f: EvalFrame) -> Val fails { Gap, Trap } {
+    match ty {
+        .Scalar(s) => {
+            let a = eval_bits(lhs)? & scalar_mask(s)
+            let b = eval_bits(rhs)? & scalar_mask(s)
+            if compiler.is_float(s) { scalar_float_binary(s, op, a, b)? } else { scalar_integer(s, op, a, b, f)? }
+        }
+        .Bool | .Unit => {
+            if !(op is .Eq | .Ne) { fail Gap { what: "only eq and ne on bool or unit" } }
+            let same = if ty is .Bool { scalar_bool(lhs)? == scalar_bool(rhs)? }
+                else if lhs is .Unit && rhs is .Unit { true } else { fail Gap { what: "expected unit registers" } }
+            .Bool(if op is .Eq { same } else { !same })
+        }
+        _ => fail Gap { what: "binary op on non-scalar type" }
+    }
+}
+
+priv fn scalar_float_result(dst: compiler.BirScalar, x: f64) -> u64 fails { Gap } {
+    match dst {
+        .F16 => scalar_f16_result(x)
+        .F32 => scalar_f32_result(x.to_f32())
+        .F64 => scalar_f64_result(x)
+        _ => fail Gap { what: "float cast destination is not a float" }
+    }
+}
+
+/// Convert at the destination width, preserving saturation (including NaN -> zero) for every integer kind.
+priv fn scalar_saturate(s: compiler.BirScalar, x: f64) -> u64 fails { Gap } {
+    match s {
+        .I8 => x.to_i8().to_u8().to_u64(), .I16 => x.to_i16().to_u16().to_u64()
+        .I32 => x.to_i32().to_u32().to_u64(), .I64 => x.to_i64().to_u64()
+        .U8 => x.to_u8().to_u64(), .U16 => x.to_u16().to_u64()
+        .U32 => x.to_u32().to_u64(), .U64 => x.to_u64()
+        _ => fail Gap { what: "saturating cast destination is not an integer" }
+    }
+}
+
+priv fn scalar_cast(src: compiler.BirScalar, dst: compiler.BirScalar, kind: compiler.BirCastKind, v: Val) -> Val fails { Gap } {
+    let x = eval_bits(v)? & scalar_mask(src)
+    let sw = compiler.bit_width(src)
+    let dw = compiler.bit_width(dst)
+    let sc = compiler.scalar_class(src)
+    let dc = compiler.scalar_class(dst)
+    let bits = match kind {
+        .Bitcast => if sw == dw { x } else { fail Gap { what: "bitcast changes width" } }
+        .IntTrunc => if !(sc is .Float) && !(dc is .Float) && sw > dw { x } else { fail Gap { what: "invalid integer truncation" } }
+        .IntExtendSigned => if sc is .Signed && !(dc is .Float) && sw < dw { scalar_signed(src, x).to_u64() } else { fail Gap { what: "invalid integer extension" } }
+        .IntExtendUnsigned => if sc is .Unsigned && !(dc is .Float) && sw < dw { x } else { fail Gap { what: "invalid integer extension" } }
+        .IntToFloatSigned => {
+            if !(sc is .Signed && dc is .Float) { fail Gap { what: "invalid integer-to-float cast" } }
+            let n = scalar_signed(src, x)
+            if dst is .F32 { n.to_f32().to_bits().to_u64() } else { compiler.float_bits_at(dw, n.to_f64()) }
+        }
+        .IntToFloatUnsigned => {
+            if !(sc is .Unsigned && dc is .Float) { fail Gap { what: "invalid integer-to-float cast" } }
+            if dst is .F32 { x.to_f32().to_bits().to_u64() } else { compiler.float_bits_at(dw, x.to_f64()) }
+        }
+        .FloatToIntSatSigned | .FloatToIntSatUnsigned => {
+            let want_signed = kind is .FloatToIntSatSigned
+            if !(sc is .Float) || (dc is .Float) || (dc is .Signed) != want_signed { fail Gap { what: "invalid float-to-integer cast" } }
+            scalar_saturate(dst, compiler.float_at(sw, x))?
+        }
+        .FloatExtend => if sc is .Float && dc is .Float && sw < dw { scalar_float_result(dst, compiler.float_at(sw, x))? } else { fail Gap { what: "invalid float extension" } }
+        .FloatTrunc => if sc is .Float && dc is .Float && sw > dw { scalar_float_result(dst, compiler.float_at(sw, x))? } else { fail Gap { what: "invalid float truncation" } }
+    }
+    .Bits(bits & scalar_mask(dst))
+}
+
+/// Scalar unary fold that declines (returns `None`) every trap or gap instead of failing.
+pub fn scalar_fold_unary(ty: compiler.BirTypeNode, op: compiler.BirUnaryOp, v: Val) -> Option<Val> {
+    let out: Option<Val> = try {
+        .Some(scalar_unary(ty, op, v, eval_frame_with([], [], 0, 0))?)
+    } catch { Trap | Gap => .None }
+    out
+}
+
+/// Scalar binary fold that declines (returns `None`) every trap or gap instead of failing.
+pub fn scalar_fold_binary(ty: compiler.BirTypeNode, op: compiler.BirBinOp, l: Val, r: Val) -> Option<Val> {
+    let out: Option<Val> = try {
+        .Some(scalar_binary(ty, op, l, r, eval_frame_with([], [], 0, 0))?)
+    } catch { Trap | Gap => .None }
+    out
+}

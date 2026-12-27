@@ -1,0 +1,184 @@
+/// Bounded literal key extraction for `IN (...)` and same-column `OR` equality
+/// conjuncts. Keeps the original `WHERE` predicate intact for residual checks.
+namespace bsqlite
+
+/// True when `e` contains at least one top-level `AND` conjunct that is a
+/// non-negated `IN (...)` or an `OR`. Walks only the `AND` spine and stops at
+/// the first match without allocating.
+priv fn has_disjunctive_conjunct(q: Query, e: ExprId, depth: u32) -> bool {
+    let idx = e.raw.to_u64()
+    if depth >= MAX_EXPR_DEPTH || idx >= q.exprs.len() { return false }
+    match q.exprs[idx].kind {
+        .And(a, b) => has_disjunctive_conjunct(q, a, depth + 1) ||
+            has_disjunctive_conjunct(q, b, depth + 1),
+        .InList(il) => !il.negated,
+        .Or => true,
+        .Lit | .Extension | .Col | .Rowid | .Star | .Neg | .Not | .Bin | .CmpCol |
+            .IsNull | .SetTest | .Between | .Like | .Alias | .Truth | .Positive | .Agg |
+            .Win | .Call | .Name => false,
+    }
+}
+
+priv fn is_rowid_expr_checked(q: Query, t: TableRef, e: ExprId) -> bool {
+    let idx = e.raw.to_u64()
+    idx < q.exprs.len() && idx < q.facts.len() && is_rowid_expr(q, t, e)
+}
+
+priv fn push_rowid_val(
+    lits: [u8], v: Val, range: RowRange, max_keys: u64, mut out: Vec<i64>,
+) -> bool {
+    let .Some(b) = lit_bound(v, lits) else { return false }
+    if bound_seek(b) is .Some(rid) {
+        if rid >= range.lo && rid <= range.hi {
+            if out.len() >= max_keys { return false }
+            out.push(rid)
+        }
+    }
+    true
+}
+
+priv fn push_rowid_lit(
+    q: Query, e: ExprId, range: RowRange, max_keys: u64, mut out: Vec<i64>,
+) -> bool {
+    let idx = e.raw.to_u64()
+    if idx >= q.exprs.len() || idx >= q.facts.len() { return false }
+    if !(q.facts[idx].aff is .None) { return false }
+    let .Lit(v) = q.exprs[idx].kind else { return false }
+    push_rowid_val(q.lits.view_of(), v, range, max_keys, mut out)
+}
+
+priv fn collect_rowid_in(
+    q: Query, t: TableRef, il: InList, range: RowRange, max_keys: u64, mut out: Vec<i64>,
+) -> bool {
+    if il.negated || !is_rowid_expr_checked(q, t, il.operand) { return false }
+    let base = il.first.to_u64()
+    let count = il.count.to_u64()
+    if count == 0 { return true }
+    if count > max_keys || !expr_args_in_bounds(q.args.len(), base, count) { return false }
+    for i in 0..count {
+        if !push_rowid_lit(q, q.args[base + i], range, max_keys, mut out) { return false }
+    }
+    true
+}
+
+priv fn collect_rowid_or(
+    q: Query, t: TableRef, e: ExprId, depth: u32, range: RowRange, max_keys: u64,
+    mut out: Vec<i64>,
+) -> bool {
+    let idx = e.raw.to_u64()
+    if depth >= MAX_EXPR_DEPTH || idx >= q.exprs.len() || idx >= q.facts.len() { return false }
+    match q.exprs[idx].kind {
+        .Or(a, b) => collect_rowid_or(q, t, a, depth + 1, range, max_keys, mut out) &&
+            collect_rowid_or(q, t, b, depth + 1, range, max_keys, mut out),
+        .InList(il) => collect_rowid_in(q, t, il, range, max_keys, mut out),
+        .CmpCol(x) => x.op == CMP_EQ && is_rowid_col(t, x.col) && x.aff is .Integer &&
+            push_rowid_val(q.lits.view_of(), x.lit, range, max_keys, mut out),
+        .Bin(bn) => {
+            if bn.op != CMP_EQ { return false }
+            if is_rowid_expr_checked(q, t, bn.lhs) {
+                return push_rowid_lit(q, bn.rhs, range, max_keys, mut out)
+            }
+            is_rowid_expr_checked(q, t, bn.rhs) &&
+                push_rowid_lit(q, bn.lhs, range, max_keys, mut out)
+        }
+        .Lit | .Extension | .Col | .Rowid | .Star | .Neg | .Not | .And | .IsNull |
+            .SetTest | .Between | .Like | .Alias | .Truth | .Positive | .Agg |
+            .Win | .Call | .Name => false,
+    }
+}
+
+priv fn extract_rowid_conjunct(
+    q: Query, t: TableRef, e: ExprId, range: RowRange, max_keys: u64,
+) -> Option<Vec<i64>> {
+    let idx = e.raw.to_u64()
+    if idx >= q.exprs.len() || idx >= q.facts.len() { return .None }
+    if !(q.exprs[idx].kind is .InList | .Or) { return .None }
+    let raw: Vec<i64> = []
+    if !collect_rowid_or(q, t, e, 0, range, max_keys, mut raw) { return .None }
+    let n = raw.len()
+    if n > 1 {
+        let sorted = raw.slice_mut(0, n)
+        sorted.sort_i64()
+        raw.dedup()
+    }
+    .Some(move raw)
+}
+
+priv fn walk_rowid_in_or(
+    q: Query, t: TableRef, e: ExprId, range: RowRange, max_keys: u64, depth: u32,
+    mut best: Option<Vec<i64>>,
+) {
+    let idx = e.raw.to_u64()
+    if depth >= MAX_EXPR_DEPTH || idx >= q.exprs.len() { return }
+    if q.exprs[idx].kind is .And(a, b) {
+        walk_rowid_in_or(q, t, a, range, max_keys, depth + 1, mut best)
+        if best is .Some(cur) {
+            if cur.len() == 0 { return }
+        }
+        walk_rowid_in_or(q, t, b, range, max_keys, depth + 1, mut best)
+        return
+    }
+    let .Some(cand) = extract_rowid_conjunct(q, t, e, range, max_keys) else { return }
+    if best is .Some(prev) {
+        cand.retain { rid => (try prev.binary_search(rid)).is_ok() }
+    }
+    best = .Some(move cand)
+}
+
+/// Extract a sorted, deduplicated list of candidate rowids from `IN (...)` and
+/// same-column `OR` equality conjuncts, intersected with `range`. Returns
+/// `.Some([])` when a conjunct proves no rowid can match, or `.None` when no
+/// bounded rowid-list conjunct exists.
+priv fn extract_rowid_in_or(
+    q: Query, t: TableRef, e: ExprId, range: RowRange, max_keys: u64,
+) -> Option<Vec<i64>> {
+    if t.without_rowid || max_keys == 0 { return .None }
+    let best: Option<Vec<i64>> = .None
+    walk_rowid_in_or(q, t, e, range, max_keys, 0, mut best)
+    best
+}
+
+/// Maximum rowid `IN`/`OR` list length allowed to preempt a competing
+/// bounded secondary index, independent of database page count. Each sought
+/// row re-evaluates the residual `WHERE` (including linear `eval_in`), so
+/// larger lists keep the secondary index probe instead of risking `O(k^2)`
+/// comparisons against a selective index.
+priv const COMPETING_ROWID_LIST_CAP: u64 = 16
+
+@inline
+priv fn rowid_list_limit(cap: u64, index: Option<IndexPlan>) -> u64 {
+    if index is .Some(ix) && !(ix.access is .All) {
+        std.num.min(cap, COMPETING_ROWID_LIST_CAP)
+    } else {
+        cap
+    }
+}
+
+/// True when `e` contains a bounded rowid `IN`/`OR` conjunct that `open_scan`
+/// could select ahead of `index` under any `probe_budget`, so `select_plan`
+/// keeps index-enforced conjuncts in the residual filter without disabling
+/// unrelated or over-cap disjunctions.
+priv fn has_rowid_disjunction(
+    q: Query, t: TableRef, e: ExprId, range: RowRange, index: IndexPlan,
+) -> bool {
+    !t.without_rowid && has_disjunctive_conjunct(q, e, 0) &&
+        extract_rowid_in_or(q, t, e, range, rowid_list_limit(MAX_INDEX_IDS, .Some(index))) is .Some
+}
+
+/// Choose a sorted, deduplicated rowid seek list for an unforced query when
+/// `fe` holds a bounded rowid `IN`/`OR` conjunct, shared by direct probing and
+/// pull-cursor opening. Against a bounded secondary index, extraction is capped
+/// at `COMPETING_ROWID_LIST_CAP` regardless of `cap`; within that bound, empty
+/// and singleton lists always win, while multi-rowid lists yield to a
+/// unique-equality secondary index or when `len >= cap`.
+priv fn select_rowid_in_or(
+    q: Query, t: TableRef, fe: ExprId, range: RowRange, cap: u64, index: Option<IndexPlan>,
+) -> Option<Vec<i64>> {
+    if !has_disjunctive_conjunct(q, fe, 0) { return .None }
+    let max_keys = rowid_list_limit(cap, index)
+    let .Some(rids) = extract_rowid_in_or(q, t, fe, range, max_keys) else { return .None }
+    if rids.len() <= 1 { return .Some(move rids) }
+    if (index is .Some(ix) && ix.unique_eq) || rids.len() >= cap { return .None }
+    if q.row_order ?? false { rids.reverse() }
+    .Some(move rids)
+}

@@ -1,0 +1,217 @@
+/// `-o`/`--owner`: fd's owner filter, `[(user|uid)][:(group|gid)]`, each side optionally
+/// prefixed with `!` to exclude files instead of selecting them. Numeric ids are always read;
+/// a name is resolved through the host's flat `/etc/passwd` and `/etc/group` tables first (one
+/// read, no subprocess on Linux or for a name those files hold), and on macOS only when they miss
+/// through Directory Services (`/usr/bin/dscl`), where a local account that `/etc/passwd` never
+/// lists lives. A name neither answers is refused by name (never silently ignored), and Windows
+/// refuses the flag outright because its `stat` carries no uid/gid.
+namespace bfd
+
+/// One side of an owner constraint.
+@derive(Copy)
+pub enum OwnerCheck {
+    /// This side was not given (or was empty), so it never narrows the filter.
+    Ignore,
+    Equal(u32),
+    NotEq(u32),
+}
+
+/// fd's owner filter: a uid check and a gid check, both of which must accept an entry.
+@derive(Copy)
+pub struct OwnerFilter {
+    priv uid: OwnerCheck,
+    priv gid: OwnerCheck,
+}
+
+/// The largest id a POSIX `uid_t`/`gid_t` can name.
+priv const OWNER_ID_MAX: u64 = 4294967295u64
+
+/// Whether the filter narrows anything at all (`-o :` is a no-op, as fd treats it).
+pub fn OwnerFilter.is_noop(o: OwnerFilter) -> bool {
+    (o.uid is OwnerCheck.Ignore) && (o.gid is OwnerCheck.Ignore)
+}
+
+/// Whether `st`'s own uid and gid satisfy the filter.
+pub fn OwnerFilter.matches(o: OwnerFilter, st: std.sys.CStat) -> bool {
+    check_matches(o.uid, std.sys.stat_uid(st)) && check_matches(o.gid, std.sys.stat_gid(st))
+}
+
+@inline
+priv fn check_matches(c: OwnerCheck, v: u32) -> bool {
+    match c {
+        OwnerCheck.Ignore => true,
+        OwnerCheck.Equal(want) => v == want,
+        OwnerCheck.NotEq(want) => v != want,
+    }
+}
+
+/// Which side of `-o` a name is resolved for. Each side states its four facts once: the `/etc`
+/// table that answers flat names, the flag word a refusal names, and the Darwin Directory Services
+/// record and attribute that answer a name the table does not hold.
+@derive(Copy)
+priv enum DsSide {
+    User,
+    Group,
+}
+
+/// `side`'s flat table: `/etc/passwd` for a user, `/etc/group` for a group.
+priv fn DsSide.table(s: DsSide) -> str {
+    match s {
+        DsSide.User => "/etc/passwd",
+        DsSide.Group => "/etc/group",
+    }
+}
+
+/// The word a refusal names `side` with, as `fd`'s own message does.
+priv fn DsSide.flag(s: DsSide) -> str {
+    match s {
+        DsSide.User => "user",
+        DsSide.Group => "group",
+    }
+}
+
+/// The Directory Services node `side`'s record lives under.
+priv fn DsSide.record_root(s: DsSide) -> str {
+    match s {
+        DsSide.User => "/Users",
+        DsSide.Group => "/Groups",
+    }
+}
+
+/// The Directory Services attribute that holds `side`'s id.
+priv fn DsSide.record_attr(s: DsSide) -> str {
+    match s {
+        DsSide.User => "UniqueID",
+        DsSide.Group => "PrimaryGroupID",
+    }
+}
+
+/// Whether `name` can be one Directory Services record name: a non-empty path component that is
+/// neither `.` nor `..` and holds no `/` or NUL. Every lookup joins it under `/Users` or
+/// `/Groups`, so this check is what keeps `-o ../..` from naming a record outside them.
+pub fn ds_name_ok(name: [u8]) -> bool {
+    if name.len == 0 { return false }
+    if std.bytes.eq(name, b".") || std.bytes.eq(name, b"..") { return false }
+    for i in 0..name.len {
+        let b: u8 = name[i]
+        if b == '/' || b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+/// The id `dscl . -read <record> <attr>` answers: `UniqueID: 501` is `Some(501)`, while a
+/// record Directory Services does not hold prints no such line and is `None` (as is a value
+/// outside a POSIX id, refused rather than truncated). Only the attribute asked for answers:
+/// `NFSHomeDirectory: /Users/x` and `UniqueIDString: 7` never stand in for `UniqueID`.
+pub fn parse_dscl_id(text: str, attr: str) -> Option<u32> {
+    let lines: Vec<str> = text.split("\n")
+    for i in 0..lines.len() {
+        let pair: std.text.Pair = try { std.text.split_once(lines[i].clone(), ":")? } catch {
+            NotFound { .. } => continue,
+        }
+        if pair.before.trim() != attr { continue }
+        let body: str = pair.after.trim()
+        let n: u64 = try { std.num.parse_u64(body)? } catch {
+            std.Malformed { .. } => continue,
+            std.Overflow { .. } => continue,
+        }
+        if n <= OWNER_ID_MAX { return .Some(n.to_u32()) }
+    }
+    .None
+}
+
+/// The id `name` has in Darwin's Directory Services (asked on macOS only), one record at a time:
+/// `/usr/bin/dscl . -read` of `UniqueID` under `/Users/<name>` for a user, and of
+/// `PrimaryGroupID` under `/Groups/<name>` for a group. The name is validated first
+/// ([[ds_name_ok]]), so it can only name one record below that node, and a query that fails (no
+/// such record, no Directory Services at all) is simply not a name rather than an error.
+priv fn resolve_dscl(name: [u8], side: DsSide) -> Option<u32> needs { std.sys.Process } {
+    // Only Darwin keeps accounts in Directory Services; on Linux the flat tables are the whole
+    // database, so a miss there costs no subprocess at all.
+    if !std.os.macos() { return .None }
+    if !ds_name_ok(name) { return .None }
+    let text: str = try { std.text.from_utf8_slice(name)? } catch { std.Malformed { .. } => return .None }
+    let record: str = "${DsSide.record_root(side)}/$text"
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/dscl")
+    std.sys.arg(mut cmd, ".")
+    std.sys.arg(mut cmd, "-read")
+    std.sys.arg(mut cmd, record)
+    std.sys.arg(mut cmd, DsSide.record_attr(side))
+    // Directory Services reads the local node whatever the search cwd is, and a cwd a search
+    // removed must not fail the lookup.
+    cmd.cwd = "/"
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = 5_000_000_000
+    let answer: str = try { std.sys.Process.run(cmd)?.stdout } catch {
+        std.sys.IoError { .. } => return .None,
+        std.sys.Nonzero { .. } => return .None,
+    }
+    parse_dscl_id(answer, DsSide.record_attr(side))
+}
+
+/// The id `name` maps to in `side`'s `/etc` table (a `/etc/passwd` or `/etc/group` line list,
+/// whose first colon-separated field is the name and whose third is the id). A miss asks Darwin's
+/// Directory Services, the database a local account is in when `/etc/passwd` does not list it.
+priv fn resolve_name(side: DsSide, name: [u8]) -> Option<u32> needs { std.sys.Fs, std.sys.Process } {
+    let text: str = try { std.sys.Fs.read_text(DsSide.table(side))? } catch {
+        std.sys.IoError { .. } => return resolve_dscl(name, side),
+        std.Malformed { .. } => return resolve_dscl(name, side),
+    }
+    let lines: Vec<str> = text.split("\n")
+    for i in 0..lines.len() {
+        let fields: Vec<str> = lines[i].clone().split(":")
+        if fields.len() < 3 { continue }
+        if std.bytes.eq(bytes_from_slice(fields[0].clone()), name) {
+            let n: u64 = try { std.num.parse_u64(fields[2].clone())? } catch {
+                std.Malformed { .. } => continue,
+                std.Overflow { .. } => continue,
+            }
+            if n <= OWNER_ID_MAX { return .Some(n.to_u32()) }
+        }
+    }
+    resolve_dscl(name, side)
+}
+
+/// One side of the constraint from `text`: empty means "ignore this side", a leading `!` means
+/// "exclude", and the rest is a numeric id or a name `side` answers (its `/etc` table, or on macOS
+/// Directory Services when that table misses it).
+priv fn owner_side(text: str, side: DsSide) -> OwnerCheck
+    needs { std.sys.Fs, std.sys.Process } fails { Fault }
+{
+    if text.len == 0 { return OwnerCheck.Ignore }
+    let negate: bool = text.byte(0) == '!'
+    let body: str = if negate { text[1..text.len].clone() } else { text.clone() }
+    if body.len == 0 {
+        fail Fault.Message { text: "invalid value '$text' for '--owner <user:group>'" }
+    }
+    let flag: str = DsSide.flag(side)
+    let id: u64 = try { std.num.parse_u64(body.clone())? } catch {
+        _ => match resolve_name(side, bytes_from_slice(body.clone())) {
+            .Some(v) => return if negate { OwnerCheck.NotEq(v) } else { OwnerCheck.Equal(v) },
+            .None => fail Fault.Message { text: "'$body' is not a recognized $flag name" },
+        },
+    }
+    if id > OWNER_ID_MAX {
+        fail Fault.Message { text: "invalid value '$text' for '--owner <user:group>'" }
+    }
+    if negate { OwnerCheck.NotEq(id.to_u32()) } else { OwnerCheck.Equal(id.to_u32()) }
+}
+
+/// Parses fd's `[(user|uid)][:(group|gid)]` owner string. `None` is `-o :`: a constraint that
+/// names nothing, which fd treats as no filter at all. A name costs one `/etc` read, and on
+/// macOS only a name that read misses costs the one `dscl` query that resolves it.
+pub fn owner_of(spec: str) -> Option<OwnerFilter> needs { std.sys.Fs, std.sys.Process } fails { Fault } {
+    let fields: Vec<str> = spec.clone().split(":")
+    if fields.len() > 2 {
+        fail Fault.Message { text: "more than one ':' present in owner string '$spec'. See 'bfd --help'." }
+    }
+    let uid: OwnerCheck = owner_side(fields[0].clone(), DsSide.User)?
+    let gid: OwnerCheck = if fields.len() == 2 {
+        owner_side(fields[1].clone(), DsSide.Group)?
+    } else {
+        OwnerCheck.Ignore
+    }
+    let f: OwnerFilter = OwnerFilter { uid, gid }
+    if OwnerFilter.is_noop(f) { return .None }
+    .Some(f)
+}

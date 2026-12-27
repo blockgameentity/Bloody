@@ -1,0 +1,365 @@
+/// Unit tests for `bench/io-uring` CLI parsing, parity digests, HTTP/1.1 reply
+/// framing, latency percentiles, `bsqlite` reader seeding, and gRPC echo.
+namespace bench.io_uring
+
+priv fn copy_bytes(src: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    out.push_bytes(src)
+    out
+}
+
+priv fn parse_words(words: [str]) -> Command fails { cli.Usage } {
+    let raw: Vec<std.bytes.Bytes> = Vec.with_capacity(words.len())
+    for w in words {
+        raw.push(copy_bytes(w))
+    }
+    parse_command_bytes(raw.view_of())?
+}
+
+test "parse_command_bytes accepts valid serve, load, and probe invocations and rejects bad input" {
+    assert (try parse_words(["--help"])) is .Err(cli.Usage { code: 0u8, .. })
+    assert (try parse_words(["probe"])) is .Ok(.Probe)
+    assert (try parse_words(["probe", "--extra"])) is .Err(_)
+    assert (try parse_words(["bogus"])) is .Err(_)
+    assert (try parse_words(["load", "--workload", "http_app"])) is .Err(_)
+    assert (try parse_words(["load", "--port", "0"])) is .Err(_)
+    assert (try parse_words(["load", "--port", "70000"])) is .Err(_)
+    assert (try parse_words(["load", "--port", "abc"])) is .Err(cli.Usage { code: 2u8, .. })
+    assert (try parse_words(["load", "--port", "-1"])) is .Err(cli.Usage { code: 2u8, .. })
+    assert (try parse_words(["load", "--port", "8080", "--requests", "0"])) is .Err(_)
+    assert (try parse_words(["load", "--port", "8080", "--unknown", "1"])) is .Err(_)
+    assert (try parse_words(["serve", "--backend", "kqueue"])) is .Err(_)
+    assert (try parse_words(["serve", "--shards", "0"])) is .Err(_)
+    assert (try parse_words(["serve", "--ready-file"])) is .Err(_)
+    assert (try parse_words(["serve", "--ready-file="])) is .Err(cli.Usage { code: 2u8, .. })
+
+    let srv = parse_words(["serve", "--workload=http_worker", "--backend", "poll", "--shards", "2", "--workers=3", "--ready-file", "/tmp/r"])?
+    match srv {
+        .Serve(cfg) => {
+            assert cfg.workload == .HttpWorker
+            assert cfg.backend == .Poll
+            assert cfg.shards == 2u64
+            assert cfg.workers == 3u64
+            assert cfg.ready_file == .Some(std.path.OsPath.from_str("/tmp/r"))
+        }
+        .Probe | .Load => assert false
+    }
+
+    let ld = parse_words(["load", "--workload", "grpc_unary", "--port=9000", "--conns", "8", "--streams", "4", "--warmup", "0", "--requests", "100", "--timeout-ms", "500"])?
+    match ld {
+        .Load(cfg) => {
+            assert cfg.workload == .GrpcUnary
+            assert cfg.port == 9000u16
+            assert cfg.conns == 8u64
+            assert cfg.streams == 4u64
+            assert cfg.warmup == 0u64
+            assert cfg.requests == 100u64
+            assert cfg.timeout.ns == 500_000_000i64
+        }
+        .Probe | .Serve => assert false
+    }
+
+    // Raw non-UTF-8 --ready-file stays distinct from a path containing U+FFFD.
+    let raw_non_utf8: Vec<std.bytes.Bytes> = [
+        copy_bytes("serve"),
+        copy_bytes("--ready-file"),
+        copy_bytes(b"/tmp/ready-\xff"),
+    ]
+    let raw_fffd: Vec<std.bytes.Bytes> = [
+        copy_bytes("serve"),
+        copy_bytes(b"--ready-file=/tmp/ready-\xef\xbf\xbd"),
+    ]
+    let c1 = parse_command_bytes(raw_non_utf8.view_of())?
+    let c2 = parse_command_bytes(raw_fffd.view_of())?
+    let .Serve(s1) = c1 else {
+        assert false
+        return
+    }
+    let .Serve(s2) = c2 else {
+        assert false
+        return
+    }
+    assert s1.ready_file == .Some(std.path.OsPath.from_bytes(b"/tmp/ready-\xff"))
+    assert s2.ready_file == .Some(std.path.OsPath.from_bytes(b"/tmp/ready-\xef\xbf\xbd"))
+    assert s1.ready_file != s2.ready_file
+
+    // Non-path flags reject invalid UTF-8 instead of decoding lossily.
+    let bad_utf8_flag: Vec<std.bytes.Bytes> = [
+        copy_bytes("serve"),
+        copy_bytes("--workload"),
+        copy_bytes(b"http_\xff"),
+    ]
+    assert (try parse_command_bytes(bad_utf8_flag.view_of())) is .Err(cli.Usage { code: 2u8, .. })
+
+    // Derived CLI choices stay aligned with std.Name spellings used in JSON reports.
+    assert cli.Value.choices<Workload>() == [
+        Workload.HttpApp.name(),
+        Workload.HttpExchange.name(),
+        Workload.HttpWorker.name(),
+        Workload.GrpcUnary.name(),
+    ]
+    assert cli.Value.choices<Backend>() == ["uring", "poll"]
+}
+
+test "split_range partitions 0..total without gaps or overlap" {
+    let cursor: u64 = 0u64
+    for i in 0u64..5u64 {
+        let (start, count) = split_range(17u64, 5u64, i)
+        assert start == cursor
+        cursor += count
+    }
+    assert cursor == 17u64
+    assert split_range(3u64, 5u64, 4u64) == (3u64, 0u64)
+}
+
+test "digest_entry sum is order-independent and distinguishes status, seq, and body" {
+    let forward: u64 = 0u64
+    let reverse: u64 = 0u64
+    for seq in 0u64..16u64 {
+        forward = forward.wrapping_add(digest_entry(seq, 200u16, HTTP_OK_BODY))
+        let rseq: u64 = 15u64 - seq
+        reverse = reverse.wrapping_add(digest_entry(rseq, 200u16, HTTP_OK_BODY))
+    }
+    assert forward == reverse
+    assert forward == expected_digest(.HttpApp, 16u64)
+    assert digest_entry(1u64, 200u16, "ok") != digest_entry(2u64, 200u16, "ok")
+    assert digest_entry(1u64, 200u16, "ok") != digest_entry(1u64, 500u16, "ok")
+    assert digest_entry(1u64, 200u16, "ok") != digest_entry(1u64, 200u16, "no")
+    assert format_digest(0x0000_0000_0000_00abu64) == "00000000000000ab"
+}
+
+test "step_http_reply handles partial, complete, and invalid HTTP/1.1 responses" {
+    assert step_http_reply(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n") == .NeedMore
+    assert step_http_reply(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no") == .NeedMore
+    let full = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+    assert step_http_reply(full) == .Complete { status: 200u16, body_start: 38u64, body_len: 2u64, total: 40u64 }
+    assert step_http_reply(b"HTTP/1.1 204 No Content\r\n\r\n") == .Complete { status: 204u16, body_start: 27u64, body_len: 0u64, total: 27u64 }
+    assert step_http_reply(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n") == .Invalid
+    assert step_http_reply(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokX") == .Invalid
+    assert step_http_reply(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") == .Invalid
+    assert step_http_reply(b"NOTHTTP\r\n\r\n") == .Invalid
+    // Total framed length (header + body) must fit in MAX_REPLY_BUF (42-byte header + 65494 = 65536).
+    let fit: u64 = MAX_REPLY_BUF - 42u64
+    let ok_hdr = "HTTP/1.1 200 OK\r\nContent-Length: ${fit}\r\n\r\n"
+    let over_hdr = "HTTP/1.1 200 OK\r\nContent-Length: ${fit + 1u64}\r\n\r\n"
+    assert ok_hdr.len() == 42u64 && over_hdr.len() == 42u64
+    assert step_http_reply(ok_hdr) == .NeedMore
+    assert step_http_reply(over_hdr) == .Invalid
+    let ok_buf = std.bytes.Bytes.with_capacity(MAX_REPLY_BUF)
+    ok_buf.push_str(ok_hdr)
+    for _i in 0u64..fit { ok_buf.push_byte(97u8) }
+    assert step_http_reply(ok_buf.view_of()) == .Complete { status: 200u16, body_start: 42u64, body_len: fit, total: MAX_REPLY_BUF }
+    let over_buf = std.bytes.Bytes.with_capacity(MAX_REPLY_BUF + 1u64)
+    over_buf.push_str(over_hdr)
+    for _i in 0u64..(fit + 1u64) { over_buf.push_byte(97u8) }
+    assert step_http_reply(over_buf.view_of()) == .Invalid
+}
+
+test "percentile_us and parse_item_query handle boundaries" {
+    assert percentile_us([], 50u64) == 0u64
+    let sample: [u64; 5] = [1_000u64, 2_000u64, 3_000u64, 4_000u64, 10_400u64]
+    assert percentile_us(sample, 50u64) == 3u64
+    assert percentile_us(sample, 95u64) == 10u64
+    assert percentile_us(sample, 99u64) == 10u64
+
+    assert parse_item_query(b"id=1") == .Some(1u64)
+    assert parse_item_query(b"id=1000") == .Some(1000u64)
+    assert parse_item_query(b"id=0") == .None
+    assert parse_item_query(b"id=1001") == .None
+    assert parse_item_query(b"id=12&x=1") == .None
+    assert parse_item_query(b"id=+1") == .None
+    assert parse_item_query(b"x=1") == .None
+
+    assert (try check_deadline(99u64, 100u64)) is .Ok(_)
+    assert (try check_deadline(100u64, 100u64)) is .Err(RunError { kind: .Execution, .. })
+    assert (try check_deadline(101u64, 100u64)) is .Err(RunError { kind: .Execution, .. })
+}
+
+test "seeded bsqlite reader matches expected_item_body across sample and boundary rows" {
+    provide { std.sys.MemFs } {
+        let reader: DbReader = open_db_reader()?
+        for id in [1u64, 2u64, 37u64, 500u64, 999u64, 1000u64] {
+            assert query_db_reader(mut reader, id) == .Some(expected_item_body(id))
+        }
+        close_db_reader(move reader)
+    }
+}
+
+test "EchoHandler echoes deterministic payload and rejects unknown paths" {
+    let handler = EchoHandler {}
+    let payload: [u8; 32] = make_grpc_payload(42u64)
+    let out = std.bytes.Bytes.new()
+    assert grpc.FastUnaryHandler.handle_unary_into(mut handler, GRPC_ECHO_PATH, payload, mut out) is .None
+    assert std.bytes.eq(out.view_of(), payload)
+    let bad = std.bytes.Bytes.new()
+    assert grpc.FastUnaryHandler.handle_unary_into(mut handler, "/bench.Echo/Other", payload, mut bad) is .Some
+}
+
+priv fn sample_grpc_flight(seq: u64) -> GrpcFlight {
+    GrpcFlight {
+        stream: 1u32,
+        seq,
+        sent_ns: 1_000u64,
+        phase: .Timed,
+        body: [],
+    }
+}
+
+priv fn ok_grpc_headers() -> Vec<http.H2Field> {
+    [
+        http.H2Field.new(":status", "200"),
+        http.H2Field.new("content-type", "application/grpc"),
+    ]
+}
+
+test "gRPC flight accepts a valid unary reply and rejects malformed headers or trailers" {
+    let limits = grpc.EnvelopeLimits.default()
+    let seq: u64 = 7u64
+    let payload: [u8; 32] = make_grpc_payload(seq)
+    let framed: Vec<u8> = grpc.frame_message(payload, .Identity, limits)?
+
+    // Valid: initial headers (200, application/grpc, identity) -> DATA -> trailers (grpc-status: 0).
+    let good = sample_grpc_flight(seq)
+    apply_grpc_headers(mut good, ok_grpc_headers(), .Open)?
+    apply_grpc_data(mut good, framed.view_of(), .Open)?
+    let out = WorkerResult { latencies: [] }
+    finish_grpc_flight(move good, [http.H2Field.new("grpc-status", "0")], limits, 5_000u64, mut out)?
+    assert out.completed == 1u64
+    assert out.digest == digest_entry(seq, 200u16, payload)
+    assert out.latencies == [4_000u64]
+
+    // Non-final initial headers carrying grpc-status: 0 must fail as parity.
+    let status_in_head = sample_grpc_flight(seq)
+    let bad_head: Vec<http.H2Field> = [
+        http.H2Field.new(":status", "200"),
+        http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("grpc-status", "0"),
+    ]
+    assert (try apply_grpc_headers(mut status_in_head, bad_head, .Open)) is .Err(RunError { kind: .Parity, .. })
+
+    // Trailers-only initial HEADERS(END_STREAM) cannot satisfy a unary echo.
+    let trailers_only = sample_grpc_flight(seq)
+    assert (try apply_grpc_headers(mut trailers_only, bad_head, .Closed)) is .Err(RunError { kind: .Parity, .. })
+
+    // Non-200 HTTP status, unsupported content-type, and unexpected encoding must fail.
+    let bad_http = sample_grpc_flight(seq)
+    assert (try apply_grpc_headers(mut bad_http, [http.H2Field.new(":status", "500"), http.H2Field.new("content-type", "application/grpc")], .Open)) is .Err(RunError { kind: .Parity, .. })
+    let bad_ct = sample_grpc_flight(seq)
+    assert (try apply_grpc_headers(mut bad_ct, [http.H2Field.new(":status", "200"), http.H2Field.new("content-type", "text/plain")], .Open)) is .Err(RunError { kind: .Parity, .. })
+    let bad_enc = sample_grpc_flight(seq)
+    assert (try apply_grpc_headers(mut bad_enc, [http.H2Field.new(":status", "200"), http.H2Field.new("content-type", "application/grpc"), http.H2Field.new("grpc-encoding", "gzip")], .Open)) is .Err(RunError { kind: .Parity, .. })
+
+    // DATA before headers and DATA ending the stream without trailers must fail.
+    let data_first = sample_grpc_flight(seq)
+    assert (try apply_grpc_data(mut data_first, framed.view_of(), .Open)) is .Err(RunError { kind: .Parity, .. })
+    let no_trailers = sample_grpc_flight(seq)
+    apply_grpc_headers(mut no_trailers, ok_grpc_headers(), .Open)?
+    assert (try apply_grpc_data(mut no_trailers, framed.view_of(), .Closed)) is .Err(RunError { kind: .Parity, .. })
+
+    // Duplicate grpc-status ending in 0, missing grpc-status, and non-zero grpc-status must fail.
+    let dup = sample_grpc_flight(seq)
+    apply_grpc_headers(mut dup, ok_grpc_headers(), .Open)?
+    apply_grpc_data(mut dup, framed.view_of(), .Open)?
+    let dup_out = WorkerResult { latencies: [] }
+    let dup_tr: Vec<http.H2Field> = [http.H2Field.new("grpc-status", "13"), http.H2Field.new("grpc-status", "0")]
+    assert (try finish_grpc_flight(move dup, dup_tr, limits, 5_000u64, mut dup_out)) is .Err(RunError { kind: .Parity, .. })
+
+    let missing = sample_grpc_flight(seq)
+    apply_grpc_headers(mut missing, ok_grpc_headers(), .Open)?
+    apply_grpc_data(mut missing, framed.view_of(), .Open)?
+    let missing_out = WorkerResult { latencies: [] }
+    assert (try finish_grpc_flight(move missing, [], limits, 5_000u64, mut missing_out)) is .Err(RunError { kind: .Parity, .. })
+
+    let nonzero = sample_grpc_flight(seq)
+    apply_grpc_headers(mut nonzero, ok_grpc_headers(), .Open)?
+    apply_grpc_data(mut nonzero, framed.view_of(), .Open)?
+    let nonzero_out = WorkerResult { latencies: [] }
+    assert (try finish_grpc_flight(move nonzero, [http.H2Field.new("grpc-status", "2")], limits, 5_000u64, mut nonzero_out)) is .Err(RunError { kind: .Parity, .. })
+}
+
+priv struct ScriptedReads {
+    priv chunks: Vec<Vec<u8>>
+    priv next: u64 = 0u64
+}
+
+priv layer Net.Scripted(state: std.sync.Shared<std.sync.Mutex<ScriptedReads>>): std.sys.Net needs { std.sys.Net } {
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let chunk_opt: Option<Vec<u8>> = std.sync.Shared.with_mutex<ScriptedReads, Option<Vec<u8>>>(state) { mut st =>
+            if st.next >= st.chunks.len() {
+                .None
+            } else {
+                let c: Vec<u8> = st.chunks[st.next].clone()
+                st.next += 1u64
+                .Some(c)
+            }
+        }
+        let .Some(chunk) = move chunk_opt else {
+            fail std.sys.io(.WouldBlock, "")
+        }
+        assert chunk.len() <= max_bytes
+        into.push_bytes(chunk.view_of())
+        chunk.len()
+    }
+    ..
+}
+
+priv fn run_scripted_http_drain(move chunks: Vec<Vec<u8>>, in_flight: Option<InFlight>) -> Result<(ReplyOutcome, u64), RunError>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let state = std.sync.Shared.new_mutex<ScriptedReads>(ScriptedReads { chunks })
+    defer std.sync.Shared.release_mutex<ScriptedReads>(move state)
+    let fd: std.os.Fd = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move fd) }
+    let conn = HttpConn {
+        rx: std.bytes.Bytes.new(),
+        tx: std.bytes.Bytes.new(),
+        in_flight,
+    }
+    let out = WorkerResult { latencies: [] }
+    let res: Result<ReplyOutcome, RunError> = provide { Net.Scripted(state) } {
+        try drain_http_reply(.HttpApp, [], fd, mut conn, 1_000_000_000u64, mut out)
+    }
+    match move res {
+        .Ok(outcome) => .Ok((outcome, out.completed))
+        .Err(err) => .Err(err)
+    }
+}
+
+priv fn padded_ok_reply(total_len: u64) -> Vec<u8> {
+    let prefix = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Pad: "
+    let suffix = b"\r\n\r\nok"
+    let out: Vec<u8> = Vec.with_capacity(total_len)
+    out.push_bytes(prefix)
+    let pad: u64 = total_len - prefix.len() - suffix.len()
+    for _ in 0u64..pad { out.push('a') }
+    out.push_bytes(suffix)
+    out
+}
+
+test "drain_http_reply rejects queued duplicate replies across receive boundaries and idle bytes" {
+    provide { std.sys.Net.Live, std.sys.Clock.Fixed } {
+        let flight: Option<InFlight> = .Some(InFlight { seq: 0u64, sent_ns: 0u64, phase: .Timed })
+        let ok_reply: Vec<u8> = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+
+        // Single valid reply followed by WouldBlock succeeds.
+        assert run_scripted_http_drain([ok_reply.clone()], flight) == .Ok((.Completed, 1u64))
+
+        // Split duplicate reply queued across two recv calls fails parity.
+        assert run_scripted_http_drain([ok_reply.clone(), ok_reply.clone()], flight) is .Err(RunError { kind: .Parity, .. })
+
+        // Reply padded to exactly HTTP_READ_CHUNK succeeds alone, and fails when followed by a queued duplicate.
+        let padded: Vec<u8> = padded_ok_reply(HTTP_READ_CHUNK)
+        assert padded.len() == HTTP_READ_CHUNK
+        assert run_scripted_http_drain([padded.clone()], flight) == .Ok((.Completed, 1u64))
+        assert run_scripted_http_drain([padded, ok_reply], flight) is .Err(RunError { kind: .Parity, .. })
+
+        // Unsolicited byte on an idle connection fails parity.
+        assert run_scripted_http_drain([std.bytes.of_str("X")], .None) is .Err(RunError { kind: .Parity, .. })
+
+        // A 500 followed immediately by EOF reports parity; a valid 200 followed by EOF reports execution error.
+        let err_500: Vec<u8> = std.bytes.of_str("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+        assert run_scripted_http_drain([err_500, []], flight) is .Err(RunError { kind: .Parity, .. })
+        let ok_eof: Vec<u8> = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        assert run_scripted_http_drain([ok_eof, []], flight) is .Err(RunError { kind: .Execution, .. })
+    }
+}

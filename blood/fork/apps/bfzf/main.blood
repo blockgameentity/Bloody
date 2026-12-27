@@ -1,0 +1,1922 @@
+/// `bfzf`: a fuzzy filter over candidate lines. It exits `0` when anything matched, `1` when
+/// nothing did and `2` on a usage, input or file error, the contract `fzf --filter` callers
+/// script against.
+namespace bfzf;
+
+/// Maximum initial reservation for a bounded top-K hit buffer; larger limits grow on demand
+/// while keeping the logical heap cap exact (guards against `--limit u64.MAX` OOM).
+priv const TOP_K_INIT_CAP: u64 = 4_096
+
+/// Maximum (and default) parallel scoring worker count for `-j`/`--threads`.
+priv const MAX_JOBS: u64 = 8
+
+@derive(Copy)
+priv enum Fault {
+    Usage,
+}
+
+@derive(Copy)
+priv enum OutFault {
+    BrokenPipe,
+    Io { kind: std.sys.IoKind },
+}
+
+/// What the command line asks for beyond running: a help page, the version, or a shell completion script.
+priv enum Task {
+    Run,
+    Help { text: str },
+    Version,
+    Completion { script: str },
+}
+
+priv enum RawFault {
+    Usage,
+    BadUtf8 { msg: str },
+}
+
+priv struct Options {
+    task: Task = .Run,
+    query: str = "",
+    path: str = "",
+    raw_path: std.path.OsPath = std.path.OsPath.new(),
+    has_file: bool = false,
+    limit: Option<u64> = .None,
+    threads: u64 = MAX_JOBS,
+    mode: fuzzy.CaseMode = .Smart,
+    sort: bool = true,
+    score: bool = false,
+    color: std.sys.ColorMode = .Never,
+    exact: bool = false,
+    read0: bool = false,
+    print0: bool = false,
+}
+
+/// The release triple on its own: `--version` prints `bfzf ` before it, so the version is one fact.
+priv const VERSION_TRIPLE: str = "0.1.0"
+
+priv const VERSION: str = "bfzf ${VERSION_TRIPLE}\n"
+
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(short: "f", last_wins: true, prescan: true, value_name: "Q", help: "the query (default: the first free argument)") query: Option<str>,
+    @cli.Command(last_wins: true, prescan: true, value_name: "Q", help: "alias for --query") filter: Option<str>,
+    @cli.Command(last_wins: true, value_name: "N", help: "print at most N matches (default: every match)") limit: Option<u64>,
+    @cli.Command(short: "j", last_wins: true, value_name: "N", help: "maximum scoring workers for large inputs") threads: Option<u64>,
+    @cli.Command(short: "i", help: "compare without case") ignore_case: bool,
+    @cli.Command(help: "compare with case (also +i)") case_sensitive: bool,
+    @cli.Command(help: "every plain term is a substring, not fuzzy (' flips one back)") exact: bool,
+    @cli.Command(help: "keep input order instead of best first") no_sort: bool,
+    @cli.Command(help: "prefix each line with its score and a tab") score: bool,
+    @cli.Command(help: "paint the matched bytes") highlight: bool,
+    @cli.Command(last_wins: true, default: "never", value_name: "WHEN", help: "paint the matched bytes (always or never)") color: str,
+    @cli.Command(help: "candidates are NUL separated") read0: bool,
+    @cli.Command(help: "terminate each match with NUL") print0: bool,
+    @cli.Command(positional: true, value_name: "ARG", help: "optional QUERY followed by optional FILE") pos: Vec<cli.RawOperand>,
+}
+
+/// `--color`'s value: `always` or `never` (`auto` is refused by `bfzf`).
+priv fn color_of(text: str) -> std.sys.ColorMode fails { Fault } {
+    let c: std.sys.ColorMode = try { std.sys.ColorMode.parse(text)? } catch { std.Malformed { .. } => fail Fault.Usage }
+    if c is std.sys.ColorMode.Auto { fail Fault.Usage }
+    c
+}
+
+priv fn bfzf_spec() -> cli.Spec {
+    let spec: cli.Spec = cli.root("bfzf", "bfzf - a non-interactive fuzzy filter for candidate lines")
+    cli.Command.spec<Cli>(mut spec, cli.ROOT_CMD)
+    let after: str = "Built-ins and shorthands:\n  +i                         compare with case (shorthand for --case-sensitive)\n      --completions <SHELL>  print shell completions (bash, zsh, or fish)\n\nWorker threads (-j/--threads) accept 1..=${MAX_JOBS} (default ${MAX_JOBS}).\nExit 0 on match, 1 on no match, 2 on a usage, input, or file error."
+    cli.with_after_help(
+        cli.with_usage_lines(cli.with_version(move spec, VERSION), ["bfzf [OPTIONS] [QUERY] [FILE]"]),
+        after,
+    )
+}
+
+/// Reports whether `raw` (`argv[1..]`) names the removed conflicting `-0` or `-n` short
+/// option before `--`, stepping over option values so a literal value or argument after `--`
+/// is never mistaken for a flag.
+priv fn has_removed_short_flag(spec: cli.Spec, raw: [std.bytes.Bytes]) -> bool {
+    let skip: u64 = 0
+    for i in 0..raw.len {
+        let a: [u8] = raw[i].view_of()
+        if skip > 0 {
+            skip -= 1
+            continue
+        }
+        if std.bytes.eq(a, b"--") { return false }
+        if a.len >= 2u64 && a[0] == '-' {
+            skip = cli.next_value_words_bytes(spec, a)
+            if a[1] != '-' {
+                let j: u64 = 1
+                while j < a.len {
+                    let b: u8 = a[j]
+                    if b == '0' || b == 'n' { return true }
+                    // Only `-i`, `-h`, and `-V` are zero-arg short flags; stop at value-taking
+                    // (`-f`, `-j`) or unknown short units to match `std.cli`'s cluster scan.
+                    if b != 'i' && b != 'h' && b != 'V' { break }
+                    j += 1
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Reports whether `words` supplies a recognized query option (`-f`, `--query`, `--filter`)
+/// whose inline or following value was consumed, preserving any earlier completed occurrence.
+/// Delegates to `cli.prescan` so short clusters stop at unknown units and follow the matcher's
+/// own classifier; non-UTF-8 positionals that survived `cli.matches_bytes` on `--help`/`-V`
+/// map to `"x"` (a non-flag plain word token).
+priv fn has_prescanned_query_flag(spec: cli.Spec, words: [std.bytes.Bytes]) -> bool {
+    let safe: Vec<str> = Vec.with_capacity(words.len)
+    for i in 0..words.len {
+        let w: str = try { std.bytes.to_str(words[i].view_of())? } catch { std.Malformed { .. } => "x" }
+        safe.push(move w)
+    }
+    let hits: Vec<cli.Hit> = cli.prescan(spec, safe.view_of())
+    for h in hits {
+        let f = spec.field(h.arg)
+        if (f == "query" || f == "filter") && h.text.is_some() { return true }
+    }
+    false
+}
+
+priv fn decode_raw_utf8_bytes(arg_no: u64, raw: [u8]) -> str fails { RawFault } {
+    try { std.bytes.to_str(raw)? } catch {
+        std.Malformed { at } => {
+            let bad: u8 = if at < raw.len { raw[at] } else { 0u8 }
+            let err: cli.Utf8Error = cli.Utf8Error { index: arg_no, at, byte: bad }
+            fail RawFault.BadUtf8 { msg: err.message() }
+        },
+    }
+}
+
+priv fn validate_nonfile_positionals(has_q_flag: bool, pos_items: [(u64, std.bytes.Bytes)]) fails { RawFault } {
+    let max_pos: u64 = if has_q_flag { 1u64 } else { 2u64 }
+    if !has_q_flag && pos_items.len > 0 {
+        let (q_no, q_bytes) = pos_items[0]
+        let _ = decode_raw_utf8_bytes(q_no, q_bytes.view_of())?
+    }
+    let idx: u64 = max_pos
+    while idx < pos_items.len {
+        let (p_no, p_bytes) = pos_items[idx]
+        let _ = decode_raw_utf8_bytes(p_no, p_bytes.view_of())?
+        idx += 1
+    }
+}
+
+/// Returns the canonical [[cli.Utf8Error.message]] when `err` is the `ParseError.Custom`
+/// emitted by `std.cli` for a non-UTF-8 argument
+/// (`"argument <index> is not valid UTF-8 (byte <at>: 0x<hh>)"`).
+priv fn bad_utf8_error_message(err: cli.ParseError) -> Option<str> {
+    let cli.ParseError.Custom { message, .. } = err else { return .None }
+    let b: [u8] = message
+    let head: [u8] = b"argument "
+    let mid: [u8] = b" is not valid UTF-8 (byte "
+    let tail: [u8] = b": 0x"
+    if b.len < head.len || !std.bytes.eq(b[0..head.len], head) { return .None }
+    let pos: u64 = head.len
+    let index: u64 = try { std.bytes.parse_u64(b, 10u8, mut pos)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None,
+    }
+    if pos > b.len || b.len - pos < mid.len || !std.bytes.eq(b[pos..pos + mid.len], mid) { return .None }
+    pos += mid.len
+    let at: u64 = try { std.bytes.parse_u64(b, 10u8, mut pos)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None,
+    }
+    if pos > b.len || b.len - pos < tail.len || !std.bytes.eq(b[pos..pos + tail.len], tail) { return .None }
+    pos += tail.len
+    if b.len - pos != 3u64 { return .None }
+    let byte_val: u64 = try { std.bytes.parse_u64(b, 16u8, mut pos)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None,
+    }
+    if pos >= b.len || b.len - pos != 1u64 || b[pos] != ')' || byte_val > 255u64 { return .None }
+    let bad: cli.Utf8Error = cli.Utf8Error { index, at, byte: byte_val.to_u8() }
+    let canon: str = bad.message()
+    if message == canon { .Some(canon) } else { .None }
+}
+
+/// Parses raw OS-byte `argv[1..]` into `Options`, preserving raw `OsPath` bytes on `FILE`
+/// while failing closed with 1-based non-aliasing diagnostics on non-UTF-8 options or queries
+/// (including under `--help`, `-V`, and `--completions`).
+priv fn parse_raw_args_from(raw: [std.bytes.Bytes]) -> Options fails { RawFault } {
+    let spec: cli.Spec = bfzf_spec()
+    let words: Vec<std.bytes.Bytes> = Vec.with_capacity(raw.len)
+    let pos_items: Vec<(u64, std.bytes.Bytes)> = []
+    let literal: bool = false
+    let skip: u64 = 0
+    for i in 0..raw.len {
+        let rb: [u8] = raw[i].view_of()
+        if literal {
+            pos_items.push((i + 1, raw[i].clone()))
+            words.push(raw[i].clone())
+        } else if skip > 0 {
+            skip -= 1
+            words.push(raw[i].clone())
+        } else if std.bytes.eq(rb, b"--") {
+            literal = true
+            words.push(raw[i].clone())
+        } else if std.bytes.eq(rb, b"+i") {
+            let cs: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+            cs.push_str("--case-sensitive")
+            words.push(move cs)
+        } else if rb.len >= 2 && rb[0] == '-' {
+            skip = cli.next_value_words_bytes(spec, rb)
+            words.push(raw[i].clone())
+        } else {
+            pos_items.push((i + 1, raw[i].clone()))
+            words.push(raw[i].clone())
+        }
+    }
+    let o: Options = Options {}
+    let m: cli.Matches = try { cli.matches_bytes(spec, words.view_of())? } catch {
+        cli.Usage { kind, message, .. } => {
+            if kind is .Error { err } {
+                if bad_utf8_error_message(err) is .Some(msg) { fail RawFault.BadUtf8 { msg } }
+                fail RawFault.Usage
+            }
+            validate_nonfile_positionals(has_prescanned_query_flag(bfzf_spec(), words.view_of()), pos_items.view_of())?
+            if has_removed_short_flag(bfzf_spec(), raw) { fail RawFault.Usage }
+            o.task = match kind { .Version => .Version, .Help => .Help { text: message }, _ => .Completion { script: message } }
+            return o
+        },
+    }
+    let c: Cli = try { cli.Command.decode<Cli>(m, cli.ROOT_CMD)? } catch { cli.Usage { .. } => fail RawFault.Usage }
+    let color_val: std.sys.ColorMode = try { color_of(c.color)? } catch { Fault.Usage => fail RawFault.Usage }
+    o.limit = c.limit
+    if c.threads is .Some(n) {
+        if n == 0 || n > MAX_JOBS { fail RawFault.Usage }
+        o.threads = n
+    }
+    o.mode = match cli.last_of(m, cli.ROOT_CMD, ["ignore_case", "case_sensitive"]) {
+        .Some(value) => if value == "ignore_case" { .Insensitive } else { .Sensitive },
+        .None => .Smart,
+    }
+    o.color = match cli.last_of(m, cli.ROOT_CMD, ["highlight", "color"]) {
+        .Some(value) => if value == "highlight" { .Always } else { color_val },
+        .None => .Never,
+    }
+    o.sort = !c.no_sort
+    o.score = c.score
+    o.exact = c.exact
+    o.read0 = c.read0
+    o.print0 = c.print0
+    let has_q_flag: bool = false
+    for h in m.hits {
+        let f = m.spec.field(h.arg)
+        if f == "limit" || f == "threads" {
+            if h.text is .Some(lt) && lt.starts_with("+") { fail RawFault.Usage }
+        } else if f == "query" || f == "filter" {
+            o.query = match h.text { .Some(value) => value.clone(), .None => "" }
+            has_q_flag = true
+        }
+    }
+    validate_nonfile_positionals(has_q_flag, pos_items.view_of())?
+    let pos_nos: Vec<u64> = cli.hit_arg_nos(m, cli.ROOT_CMD, "pos")
+    let max_pos: u64 = if has_q_flag { 1 } else { 2 }
+    if c.pos.len() > max_pos { fail RawFault.Usage }
+    if !has_q_flag && c.pos.len() >= 1 {
+        o.query = decode_raw_utf8_bytes(if pos_nos.len() > 0 { pos_nos[0] } else { 1 }, c.pos[0].path.view_of())?
+    }
+    if c.pos.len() == max_pos {
+        let file_op: cli.RawOperand = c.pos[max_pos - 1].clone()
+        o.raw_path = file_op.path.clone(); o.path = file_op.path.display_safe(); o.has_file = !file_op.is_stdin()
+    }
+    o
+}
+
+priv fn effective_path(o: Options) -> std.path.OsPath {
+    if o.raw_path.len() > 0 || o.path.len() == 0 { o.raw_path.clone() }
+    else { std.path.OsPath.from_str(o.path) }
+}
+
+/// Reads the named file (other than `-`) or standard input directly into one raw `Bytes` buffer
+/// (preserving arbitrary non-UTF-8 candidate bytes and raw `OsPath` filenames cleanly).
+priv fn read_all_bytes(o: Options) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if o.has_file {
+        let eff_path: std.path.OsPath = effective_path(o)
+        let hint: u64 = try {
+            let st: std.sys.Stat = std.sys.Fs.stat_follow_os(eff_path)?
+            if st.len > 0 && st.len < 1_073_741_824 { st.len + std.io.STDOUT_BUFFER_BYTES } else { 4_096 }
+        } catch {
+            std.sys.IoError { .. } => 4_096,
+        }
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hint)
+        std.sys.Fs.read_into_os(eff_path, mut b)?
+        b
+    } else {
+        let size = std.sys.stdin_size()
+        let hint = if size > 0 && size < 1_073_741_824 { size + std.io.STDOUT_BUFFER_BYTES } else { std.io.STDOUT_BUFFER_BYTES }
+        let b = std.bytes.Bytes.with_capacity(hint)
+        try {
+            while std.sys.Stdio.read_in(mut b)? > 0 {}
+        } catch { e => fail e.with_path("<stdin>") }
+        b
+    }
+}
+
+@inline(always) @overflow(wrap) priv fn hit_mlen(h: fuzzy.ScanHit) -> u64 { h.len_cr >> 1u64 }
+@inline(always) @overflow(wrap) priv fn hit_raw_end(h: fuzzy.ScanHit) -> u64 { h.start + (h.len_cr >> 1u64) + (h.len_cr & 1u64) }
+@inline(always) @overflow(wrap) priv fn hit_match_end(h: fuzzy.ScanHit) -> u64 { h.start + (h.len_cr >> 1u64) }
+
+/// Plain-data term descriptor pointing into `QueryPlan`'s flat byte buffers (no owned `str`, so
+/// inner loops never trigger copies).
+@derive(Copy)
+priv struct TermSpec {
+    kind: fuzzy.TermKind,
+    negate: bool,
+    fold: fuzzy.CaseFold,
+    /// True when ASCII matching rules hold for every record in the input buffer (matching
+    /// `fuzzy`'s per-record `needs_unicode`, so nonmatching records cannot alter scoring).
+    ascii_fast: bool, ascii_only: bool, has_sk: bool,
+    trim_left: bool,
+    trim_right: bool,
+    off: u64,
+    len: u64,
+}
+
+/// Half-open span `[start, start + len)` of OR-ed alternatives inside `QueryPlan.specs`.
+/// Every group in `QueryPlan.groups` must match (`AND`), while within a group the first matching
+/// alternative wins (`OR`, binding tighter than whitespace `AND` just like `fzf`).
+@derive(Copy)
+priv struct GroupSpan {
+    start: u64,
+    len: u64,
+}
+
+@derive(Copy)
+priv struct SkipByte {
+    lo: u8,
+    alpha: bool,
+    is_first: bool,
+}
+
+/// Compiled query ready for zero-alloc scanning across candidate lines.
+priv struct QueryPlan {
+    raw: std.bytes.Bytes,
+    lo: std.bytes.Bytes,
+    alpha: std.bytes.Bytes,
+    specs: Vec<TermSpec>,
+    groups: Vec<GroupSpan>,
+    skip: Option<SkipByte>,
+    single_fuzzy: bool, single_ascii: bool, single_anchor_ascii: bool,
+    has_any_sk: bool, driver_score: bool, driver_sb: u8, driver_sf: u8, driver_gi: u64,
+    impossible: bool,
+}
+
+priv fn probe_buf_state(text: [u8], cur: u8) -> u8 {
+    if cur != 0u8 { cur } else if std.bytes.is_ascii(text) { 1u8 } else if buffer_has_sk_unicode(text) { 3u8 } else { 2u8 }
+}
+
+/// Checks whether a non-ASCII buffer holds `U+017F` (`ſ`, folds to `'s'`) or `U+212A` (`K`, folds
+/// to `'k'`), the only two non-ASCII Unicode scalars that simple-case-fold to ASCII.
+priv fn buffer_has_sk_unicode(text: [u8]) -> bool {
+    let long_s: [u8; 2] = [0xC5u8, 0xBFu8]
+    if std.bytes.find(text, 0, text.len, long_s) < text.len { return true }
+    let kelvin: [u8; 3] = [0xE2u8, 0x84u8, 0xAAu8]
+    std.bytes.find(text, 0, text.len, kelvin) < text.len
+}
+
+/// Splits `query` into `fzf` `AND`-of-`OR` term groups using `fuzzy.next_query_token` and
+/// `fuzzy.parse_query_token` so `\ ` stays inside a term as a literal space and term syntax is
+/// read once. A standalone unescaped `|` joins its left and right neighbors into one `GroupSpan`
+/// (`|` binds tighter than whitespace `AND`), while a leading, trailing, or immediately
+/// consecutive `|` behaves like `fzf` (`| b` matches literal `|` and `b`; `a |` ignores the
+/// dangling trailing bar; `a | | b` matches `(a OR '|') AND b`). Matching `fzf` 0.75.0,
+/// discarding an empty-after-markers token (such as `^`, `!`, or `'`) keeps `pending_or` alive
+/// while clearing `prev_bar`, so `a | ^ b` and `a | ^ | b` match `a OR b`, whereas `a | | b` and
+/// `a | ^ | | b` match `(a OR '|') AND b`. `exact` is `--exact`.
+priv fn parse_query_groups(query: str, exact: bool) -> (Vec<fuzzy.Term>, Vec<GroupSpan>) {
+    let qmode: fuzzy.QueryMode = if exact { .Exact } else { .Fuzzy }
+    let terms: Vec<fuzzy.Term> = []
+    let groups: Vec<GroupSpan> = []
+    let pending_or: bool = false
+    let prev_bar: bool = false
+    let at: u64 = 0u64
+    while fuzzy.next_query_token(query, at) is .Some(tok) {
+        at = tok.end
+        let is_bar: bool = !tok.has_escape && tok.end - tok.start == 1u64 && query.byte(tok.start) == '|'
+        if is_bar && groups.len() > 0u64 && !prev_bar {
+            pending_or = true
+            prev_bar = true
+            continue
+        }
+        prev_bar = false
+        let .Some(term) = fuzzy.parse_query_token(query, tok, qmode) else {
+            continue
+        }
+        let idx: u64 = terms.len()
+        terms.push(term)
+        if pending_or {
+            let last: u64 = groups.len() - 1u64
+            groups[last].len += 1u64
+            pending_or = false
+        } else {
+            groups.push(GroupSpan { start: idx, len: 1u64 })
+        }
+    }
+    (terms, groups)
+}
+
+@derive(Copy)
+priv enum BufProbe { Scan, Defer }
+
+priv fn compile_query(
+    needle: str, mode: fuzzy.CaseMode, sep: u8, text: [u8], exact: bool,
+) -> QueryPlan {
+    compile_query_probe(needle, mode, sep, text, exact, .Scan)
+}
+
+/// `Defer` skips scanning `text` (assuming `U+017F`/`U+212A` may exist) so workers probe chunks.
+priv fn compile_query_probe(
+    needle: str, mode: fuzzy.CaseMode, sep: u8, text: [u8], exact: bool, probe: BufProbe,
+) -> QueryPlan {
+    let buf_state: u8 = if probe is .Defer { 3u8 } else { 0u8 }
+    let nb_all: [u8] = needle
+    if nb_all.len() > 0 && !std.bytes.is_ascii(nb_all) {
+        buf_state = probe_buf_state(text, buf_state)
+    }
+    let buf_ascii: bool = buf_state == 1u8
+    let (terms, groups) = parse_query_groups(needle, exact)
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(needle.len)
+    let lo: std.bytes.Bytes = std.bytes.Bytes.with_capacity(needle.len)
+    let alpha: std.bytes.Bytes = std.bytes.Bytes.with_capacity(needle.len)
+    let specs: Vec<TermSpec> = Vec.with_capacity(terms.len())
+    let skip: Option<SkipByte> = .None; let best_rank: u8 = 255
+    let sk_skip: Option<SkipByte> = .None; let sk_rank: u8 = 255
+    let impossible: bool = false; let has_any_sk: bool = false; let pos_groups: u64 = 0u64
+    let driver_gi: u64 = std.u64.MAX; let driver_cost: i64 = 999i64; let driver_sb: u8 = 0u8; let driver_sf: u8 = 0u8
+    for gi in 0..groups.len() {
+        let g: GroupSpan = groups[gi]; let singleton: bool = g.len == 1; let group_impossible: bool = g.len > 0
+        for ti in g.start..g.start + g.len {
+            let kind: fuzzy.TermKind = terms[ti].kind; let negate: bool = terms[ti].negate
+            let ttext: [u8] = terms[ti].text; let fold: fuzzy.CaseFold = fuzzy.fold_of(mode, ttext)
+            let is_fold: bool = fold is .Fold; let ascii: bool = std.bytes.is_ascii(ttext)
+            let has_sk: bool = ascii && is_fold && fuzzy.has_ascii_sk(ttext); if has_sk { has_any_sk = true }
+            let ascii_fast: bool = ascii && (!has_sk || buf_state == 1u8)
+            if !(!negate && buf_ascii && !ascii && fuzzy.requires_non_ascii(ttext, fold)) { group_impossible = false }
+            let is_anc: bool = kind is fuzzy.TermKind.Prefix || kind is fuzzy.TermKind.Suffix || kind is fuzzy.TermKind.Exact
+            let allow_skip: bool = singleton && !negate && !(groups.len() == 1 && ascii && is_anc)
+            let t_sb: u8 = 0u8; let t_sf: u8 = 0u8; let t_rank: u8 = 255u8; let has_sep_cr: bool = false
+            let off: u64 = raw.len(); let k: u64 = 0
+            while k < ttext.len {
+                let b: u8 = ttext[k]
+                if b < 128 {
+                    let w: u8 = if is_fold { std.text.ascii_lower(b) } else { b }
+                    let is_a: bool = is_fold && std.text.is_ascii_lower(w)
+                    raw.push_byte(b); lo.push_byte(w); alpha.push_byte(if is_a { 1 } else { 0 })
+                    if b == sep || (sep == '\n' && b == '\r') { has_sep_cr = true }
+                    if allow_skip && w != sep && !(sep == '\n' && w == '\r') {
+                        let r: u8 = fuzzy.byte_skip_rank(w, fold)
+                        if r <= 23 {
+                            if is_a && (w == 's' || w == 'k') {
+                                if sk_skip is .None || r < sk_rank { sk_skip = .Some(SkipByte { lo: w, alpha: is_a, is_first: ti == 0 && k == 0 }); sk_rank = r }
+                            } else {
+                                if skip is .None || r < best_rank { skip = .Some(SkipByte { lo: w, alpha: is_a, is_first: ti == 0 && k == 0 }); best_rank = r }
+                                if r < t_rank { t_sb = w; t_sf = 1u8 | (if is_a { 2u8 } else { 0u8 }) | (if k == 0u64 { 4u8 } else { 0u8 }); t_rank = r }
+                            }
+                        }
+                    }
+                    k += 1
+                } else {
+                    let width: u64 = std.text.scalar_len(b)
+                    let end_s: u64 = if k + width <= ttext.len { k + width } else { ttext.len }
+                    let can_skip: bool = allow_skip && (!is_fold || !fuzzy.non_ascii_folds(ttext, k))
+                    for j in k..end_s {
+                        let bj: u8 = ttext[j]; raw.push_byte(bj); lo.push_byte(bj); alpha.push_byte(0)
+                        if can_skip && bj != sep {
+                            let r: u8 = fuzzy.byte_skip_rank(bj, .Sensitive)
+                            if skip is .None || r < best_rank { skip = .Some(SkipByte { lo: bj, alpha: false, is_first: ti == 0 && j == 0 }); best_rank = r }
+                        }
+                    }
+                    k = end_s
+                }
+            }
+            let trim_left: bool = (kind is fuzzy.TermKind.Prefix || kind is fuzzy.TermKind.Whole) && ttext.len() > 0u64 && (ws_width_at(ttext, 0u64, ttext.len()) is .None)
+            let trim_right: bool = (kind is fuzzy.TermKind.Suffix || kind is fuzzy.TermKind.Whole) && ttext.len() > 0u64 && (ws_width_before(ttext, 0u64, ttext.len()) is .None)
+            if singleton && !negate && ascii && ttext.len() > 0u64 && groups.len() >= 2u64
+                && (kind is fuzzy.TermKind.Fuzzy || (is_anc && ttext.len() <= 64u64 && (!(kind is fuzzy.TermKind.Exact) || !has_sep_cr))) {
+                let cost: i64 = (if t_rank <= 23u8 { t_rank.to_i64() } else { 40i64 }) - (if is_anc && ttext.len() >= 2u64 { 20i64 } else { 0i64 }) - std.num.min(ttext.len(), 8u64).to_i64()
+                if cost < driver_cost { driver_cost = cost; driver_gi = gi; driver_sb = t_sb; driver_sf = t_sf | (if ascii_fast { 8u8 } else { 0u8 }) }
+            }
+            specs.push(TermSpec { kind, negate, fold, ascii_fast, ascii_only: ascii, has_sk, trim_left, trim_right, off, len: ttext.len() })
+        }
+        if g.len > 1u64 || (g.len == 1u64 && !specs[g.start].negate) { pos_groups += 1u64 }
+        if group_impossible { impossible = true }
+    }
+    let single_fuzzy: bool = groups.len() == 1 && specs.len() == 1 && !specs[0].negate && specs[0].kind is fuzzy.TermKind.Fuzzy
+    let single_ascii: bool = single_fuzzy && specs[0].ascii_only
+    let single_anchor_ascii: bool = groups.len() == 1 && specs.len() == 1 && !specs[0].negate && specs[0].ascii_only && specs[0].len >= 1 && specs[0].len <= 64
+        && (specs[0].kind is fuzzy.TermKind.Prefix || specs[0].kind is fuzzy.TermKind.Suffix || specs[0].kind is fuzzy.TermKind.Exact)
+    if single_anchor_ascii && specs[0].kind is fuzzy.TermKind.Exact {
+        let rv: [u8] = raw.view_of()
+        for k in 0..rv.len() { let b: u8 = rv[k]; if b == sep || (sep == '\n' && b == '\r') { single_anchor_ascii = false; break } }
+        if single_anchor_ascii && specs[0].has_sk && !specs[0].ascii_fast {
+            buf_state = probe_buf_state(text, buf_state)
+            if buf_state != 3u8 { specs[0].ascii_fast = true }
+        }
+    }
+    if driver_gi != std.u64.MAX {
+        let dti: u64 = groups[driver_gi].start
+        if specs[dti].kind is fuzzy.TermKind.Exact && specs[dti].has_sk && !specs[dti].ascii_fast {
+            buf_state = probe_buf_state(text, buf_state)
+            if buf_state != 3u8 { specs[dti].ascii_fast = true; driver_sf |= 8u8 } else { driver_gi = std.u64.MAX }
+        }
+    }
+    let driver_score: bool = driver_gi != std.u64.MAX && (!(specs[groups[driver_gi].start].kind is fuzzy.TermKind.Fuzzy) || pos_groups <= 1u64)
+    if !single_anchor_ascii && sk_skip is .Some(skc) && sk_rank < best_rank {
+        buf_state = probe_buf_state(text, buf_state)
+        if buf_state != 3u8 { skip = .Some(skc); best_rank = sk_rank }
+    }
+    if buf_state == 1u8 && single_ascii { specs[0].ascii_fast = true }
+    if single_ascii && best_rank > 23 { skip = .None }
+    if single_anchor_ascii { skip = .None }
+    QueryPlan { raw, lo, alpha, specs, groups, skip, single_fuzzy, single_ascii, single_anchor_ascii, has_any_sk, driver_score, driver_sb, driver_sf, driver_gi, impossible }
+}
+
+/// End offset of candidate `text[start..at]`, dropping the single `\r` right before a `\n`.
+@inline
+priv fn line_end(text: [u8], start: u64, at: u64, sep: u8) -> u64 {
+    if at < text.len && sep == '\n' && at > start && text[at - 1] == '\r' { at - 1 } else { at }
+}
+
+@inline
+priv fn anchor_of(kind: fuzzy.TermKind) -> fuzzy.Anchor {
+    match kind {
+        fuzzy.TermKind.Whole => fuzzy.Anchor.Whole,
+        fuzzy.TermKind.Boundary => fuzzy.Anchor.Boundary,
+        fuzzy.TermKind.Prefix => fuzzy.Anchor.Prefix,
+        fuzzy.TermKind.Suffix => fuzzy.Anchor.Suffix,
+        _ => fuzzy.Anchor.Exact,
+    }
+}
+
+/// Pre-lowered ASCII SIMD byte subsequence check directly over `hay[from..to]`.
+@inline
+priv fn has_subseq_range(lo: [u8], alpha: [u8], off: u64, k0: u64, n: u64, hay: [u8], from: u64, to: u64) -> bool {
+    if n - k0 > to - from { return false }
+    let at: u64 = from
+    for k in k0..n {
+        let w: u8 = lo[off + k]
+        let p: u64 = if alpha[off + k] != 0 {
+            std.bytes.find_byte2(hay, at, to, w, w ^ 32)
+        } else {
+            std.bytes.find_byte(hay, at, to, w)
+        }
+        if p >= to || to - p < n - k { return false }
+        at = p + 1
+    }
+    true
+}
+
+/// Prepares one self-contained `AnchorSlot` per spec when `plan` contains any anchored term
+/// (returns empty with zero allocations for fuzzy-only queries).
+priv fn prepare_anchor_slots(plan: QueryPlan) -> Vec<fuzzy.AnchorSlot> {
+    let specs: [TermSpec] = plan.specs.view_of()
+    let has_anchored: bool = false
+    for i in 0..specs.len() {
+        if !(specs[i].kind is fuzzy.TermKind.Fuzzy) {
+            has_anchored = true
+            break
+        }
+    }
+    if !has_anchored { return [] }
+    let raw_n: [u8] = plan.raw.view_of()
+    let slots: Vec<fuzzy.AnchorSlot> = Vec.with_capacity(specs.len())
+    for i in 0..specs.len() {
+        let s: TermSpec = specs[i]
+        let tn: [u8] = if s.kind is fuzzy.TermKind.Fuzzy { raw_n[0..0] } else { raw_n[s.off..s.off + s.len] }
+        slots.push(fuzzy.AnchorSlot.new(tn, s.fold))
+    }
+    slots
+}
+
+/// ASCII subset of Unicode `White_Space` (including `\v`, which `std.text.is_ascii_space` omits).
+@inline
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || (b >= 9u8 && b <= 13u8)
+}
+
+/// Byte width of a Unicode `White_Space` scalar starting at `bytes[at]` inside `bytes[..limit]`,
+/// or `None` for non-whitespace or invalid UTF-8.
+@inline
+priv fn ws_width_at(bytes: [u8], at: u64, limit: u64) -> Option<u64> {
+    if at >= limit { return .None }
+    let b: u8 = bytes[at]
+    if b < 128u8 {
+        return if is_ascii_ws(b) { .Some(1u64) } else { .None }
+    }
+    try {
+        let d: std.text.Decoded = std.bytes.decode_utf8_at(bytes, at)?
+        if d.len <= limit - at && std.text.is_whitespace(d.c) { .Some(d.len) } else { .None }
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Byte width of a Unicode `White_Space` scalar ending at `bytes[hi]` inside `bytes[lo..hi]`,
+/// or `None` for non-whitespace or invalid UTF-8.
+@inline
+priv fn ws_width_before(bytes: [u8], lo: u64, hi: u64) -> Option<u64> {
+    if hi <= lo { return .None }
+    let last: u8 = bytes[hi - 1u64]
+    if last < 128u8 {
+        return if is_ascii_ws(last) { .Some(1u64) } else { .None }
+    }
+    if (last & 0xC0u8) != 0x80u8 { return .None }
+    let start: u64 = hi - 1u64
+    let back: u64 = 0u64
+    while start > lo && back < 3u64 && (bytes[start] & 0xC0u8) == 0x80u8 {
+        start -= 1u64
+        back += 1u64
+    }
+    try {
+        let d: std.text.Decoded = std.bytes.decode_utf8_at(bytes, start)?
+        if start + d.len == hi && std.text.is_whitespace(d.c) { .Some(d.len) } else { .None }
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Byte window `[lo, hi)` inside `line` tested for an anchored term, trimming leading Unicode
+/// `White_Space` for `Prefix`/`Whole` and trailing Unicode `White_Space` for `Suffix`/`Whole`
+/// unless the term itself starts or ends with whitespace (matching `fzf 0.75.0`).
+@inline
+priv fn anchor_window(s: TermSpec, line: [u8]) -> (u64, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = line.len()
+    if s.trim_left {
+        while ws_width_at(line, lo, hi) is .Some(w) { lo += w }
+    }
+    if s.trim_right {
+        while ws_width_before(line, lo, hi) is .Some(w) { hi -= w }
+    }
+    (lo, hi)
+}
+
+@inline
+priv fn match_anchor_span(mut m: fuzzy.Matcher, s: TermSpec, slot: fuzzy.AnchorSlot, line: [u8]) -> Option<fuzzy.ByteSpan> {
+    let (wlo, whi) = anchor_window(s, line)
+    let sub: [u8] = line[wlo..whi]
+    let sp: fuzzy.ByteSpan = m.anchored_span(slot, sub, anchor_of(s.kind))?
+    .Some(fuzzy.ByteSpan { start: wlo + sp.start, end: wlo + sp.end })
+}
+
+@inline
+priv fn term_matches_raw(
+    mut m: fuzzy.Matcher, s: TermSpec, slots: [fuzzy.AnchorSlot], ti: u64,
+    raw_n: [u8], lo: [u8], alpha: [u8], raw: [u8], start: u64, end: u64,
+) -> bool {
+    let line: [u8] = raw[start..end]
+    match s.kind {
+        fuzzy.TermKind.Fuzzy => if s.ascii_fast {
+            has_subseq_range(lo, alpha, s.off, 0, s.len, raw, start, end)
+        } else {
+            fuzzy.is_subseq(raw_n[s.off..s.off + s.len], line, s.fold)
+        },
+        _ => match_anchor_span(mut m, s, slots[ti], line) is .Some(_),
+    }
+}
+
+@inline
+priv fn term_score_one(
+    mut m: fuzzy.Matcher, s: TermSpec, slots: [fuzzy.AnchorSlot], ti: u64,
+    raw_n: [u8], lo: [u8], alpha: [u8], raw: [u8], start: u64, end: u64, need_score: bool,
+) -> Option<i64> {
+    if s.negate || !need_score {
+        let raw_hit: bool = term_matches_raw(mut m, s, slots, ti, raw_n, lo, alpha, raw, start, end)
+        let ok: bool = if s.negate { !raw_hit } else { raw_hit }
+        return if ok { .Some(0) } else { .None }
+    }
+    let line: [u8] = raw[start..end]
+    match s.kind {
+        fuzzy.TermKind.Fuzzy => {
+            let tn: [u8] = raw_n[s.off..s.off + s.len]
+            if s.ascii_only && end - start < 64u64 && raw.len >= 64u64 && start <= raw.len - 64u64 { m.score_ascii_window(tn, raw, start, end, s.fold, .Score) }
+            else { m.score_only_folded(tn, line, s.fold) }
+        },
+        _ => { let (wlo, whi) = anchor_window(s, line); m.anchored_score(slots[ti], line[wlo..whi], anchor_of(s.kind)) },
+    }
+}
+
+priv fn prepare_matchers(specs: [TermSpec], mode: fuzzy.CaseMode) -> Vec<fuzzy.Matcher> {
+    if specs.len() <= 1u64 || specs.len() > 16u64 { return [] }
+    let nf: u64 = 0u64; for s in specs { if s.kind is fuzzy.TermKind.Fuzzy { nf += 1u64 } }
+    if nf < 2u64 { return [] }
+    let out: Vec<fuzzy.Matcher> = Vec.with_capacity(specs.len()); for _ in 0u64..specs.len() { out.push(fuzzy.Matcher.new(mode)) }; out
+}
+
+@inline(always) @overflow(wrap)
+priv fn win_mask64(v0: simd<u8, 32>, v1: simd<u8, 32>, v0l: simd<u8, 32>, v1l: simd<u8, 32>, w: u8, is_a: bool) -> u64 {
+    if is_a { (v0l == w).bitmask().to_u64() | ((v1l == w).bitmask().to_u64() << 32u64) }
+    else { (v0 == w).bitmask().to_u64() | ((v1 == w).bitmask().to_u64() << 32u64) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn win_term_64(v0: simd<u8, 32>, v1: simd<u8, 32>, v0l: simd<u8, 32>, v1l: simd<u8, 32>, valid: u64, lo: [u8], alpha: [u8], raw: [u8], start: u64, s: TermSpec) -> bool {
+    let n: u64 = s.len; let off: u64 = s.off
+    if s.kind is fuzzy.TermKind.Fuzzy {
+        let rem: u64 = valid
+        for k in 0u64..n {
+            let hits: u64 = rem & win_mask64(v0, v1, v0l, v1l, lo[off + k], alpha[off + k] != 0u8)
+            if hits == 0u64 { return false }
+            let hi: u64 = hits.trailing_zeros() + 1u64
+            if hi >= 64u64 { if k + 1u64 < n { return false } } else { rem = valid & (std.u64.MAX << hi) }
+        }
+        return true
+    }
+    let m0: u64 = win_mask64(v0, v1, v0l, v1l, lo[off], alpha[off] != 0u8) & valid
+    if m0 == 0u64 { return false }
+    let cands: u64 = if n == 1u64 { m0 } else { m0 & ((win_mask64(v0, v1, v0l, v1l, lo[off + n - 1u64], alpha[off + n - 1u64] != 0u8) & valid) >> (n - 1u64)) }
+    while cands != 0u64 {
+        let at: u64 = cands.trailing_zeros(); cands &= cands - 1u64; let ok: bool = true
+        for k in 1u64..(if n > 1u64 { n - 1u64 } else { 1u64 }) {
+            let b: u8 = raw[start + at + k]
+            if (if alpha[off + k] != 0u8 { b | 32u8 } else { b }) != lo[off + k] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+/// Returns `0` rejected, `1` passed with non-ASCII in `0..width` (under `has_any_sk`), `2` passed ASCII-clean.
+@inline @overflow(wrap)
+priv fn screen_compiled_64(groups: [GroupSpan], specs: [TermSpec], lo: [u8], alpha: [u8], raw: [u8], start: u64, width: u64, skip_gi: u64, has_any_sk: bool) -> u8 {
+    let v0 = std.simd.u8x32.load(raw, start); let v1 = std.simd.u8x32.load(raw, start + 32u64)
+    let valid: u64 = (1u64 << width) - 1u64; let v0l = v0 | 32u8; let v1l = v1 | 32u8
+    let non_ascii: bool = has_any_sk && (((v0 | v1) >= 128u8).bitmask() != 0u32)
+        && ((((v0 >= 128u8).bitmask().to_u64() | ((v1 >= 128u8).bitmask().to_u64() << 32u64)) & valid) != 0u64)
+    for gi in 0u64..groups.len() {
+        if gi == skip_gi { continue }
+        let g: GroupSpan = groups[gi]
+        if g.len == 1u64 {
+            let s: TermSpec = specs[g.start]
+            if !s.ascii_only || s.len == 0u64 || !(s.kind is fuzzy.TermKind.Fuzzy || s.kind is fuzzy.TermKind.Exact) { continue }
+            if s.negate {
+                if s.kind is fuzzy.TermKind.Exact && s.len <= width && win_term_64(v0, v1, v0l, v1l, valid, lo, alpha, raw, start, s) { return 0u8 }
+            } else if s.len > width || (!(s.has_sk && non_ascii) && !win_term_64(v0, v1, v0l, v1l, valid, lo, alpha, raw, start, s)) { return 0u8 }
+        } else {
+            let all_chk: bool = true; let any_ok: bool = false
+            for ti in g.start..g.start + g.len {
+                let s: TermSpec = specs[ti]
+                if s.negate || !s.ascii_only || s.len == 0u64 || !(s.kind is fuzzy.TermKind.Fuzzy || s.kind is fuzzy.TermKind.Exact) { all_chk = false; break }
+                if s.len <= width && ((s.has_sk && non_ascii) || win_term_64(v0, v1, v0l, v1l, valid, lo, alpha, raw, start, s)) { any_ok = true; break }
+            }
+            if all_chk && !any_ok { return 0u8 }
+        }
+    }
+    if non_ascii { 1u8 } else { 2u8 }
+}
+
+/// Scores `raw[start..end]` against compiled `AND`-of-`OR` `groups` without redundant forward scans.
+priv fn score_compiled(
+    mut m: fuzzy.Matcher, mut ms: Vec<fuzzy.Matcher>, groups: [GroupSpan], specs: [TermSpec], slots: [fuzzy.AnchorSlot],
+    raw_n: [u8], lo: [u8], alpha: [u8], raw: [u8], start: u64, end: u64, need_score: bool, skip_gi: u64, has_any_sk: bool,
+) -> Option<i64> {
+    let scr: u8 = if end - start < 64u64 && raw.len >= 64u64 && start <= raw.len - 64u64 { screen_compiled_64(groups, specs, lo, alpha, raw, start, end - start, skip_gi, has_any_sk) } else { 0xFFu8 }
+    if scr == 0u8 { return .None }
+    for gi in 0..groups.len() {
+        let g: GroupSpan = groups[gi]
+        if gi == skip_gi || g.len != 1 || !specs[g.start].negate { continue }
+        let s: TermSpec = specs[g.start]
+        if scr != 0xFFu8 && s.kind is fuzzy.TermKind.Exact && s.ascii_only && s.len > 0u64 && (!s.has_sk || scr == 2u8) { continue }
+        if term_matches_raw(mut m, s, slots, g.start, raw_n, lo, alpha, raw, start, end) { return .None }
+    }
+    let total: i64 = 0
+    for gi in 0..groups.len() {
+        let g: GroupSpan = groups[gi]
+        if gi == skip_gi || (g.len == 1 && specs[g.start].negate) { continue }
+        if g.len == 1 && !need_score && scr != 0xFFu8 {
+            let s: TermSpec = specs[g.start]
+            if s.ascii_only && s.len > 0u64 && (s.kind is fuzzy.TermKind.Fuzzy || s.kind is fuzzy.TermKind.Exact) && (!s.has_sk || scr == 2u8) { continue }
+        }
+        let matched_group: bool = false
+        for k in 0..g.len {
+            let ti: u64 = g.start + k
+            let sc_opt: Option<i64> = if ti < ms.len() && need_score && !specs[ti].negate && specs[ti].kind is fuzzy.TermKind.Fuzzy {
+                term_score_one(mut ms[ti], specs[ti], slots, ti, raw_n, lo, alpha, raw, start, end, true)
+            } else { term_score_one(mut m, specs[ti], slots, ti, raw_n, lo, alpha, raw, start, end, need_score) }
+            if sc_opt is .Some(sc) { total += sc; matched_group = true; break }
+        }
+        if !matched_group { return .None }
+    }
+    .Some(total)
+}
+
+/// Whether `a` ranks strictly worse than `b` (`score desc`, then match `len asc`, then `start asc`).
+@inline
+priv fn hit_worse(a: fuzzy.ScanHit, b: fuzzy.ScanHit) -> bool {
+    if a.score != b.score { return a.score < b.score }
+    let la: u64 = hit_mlen(a); let lb: u64 = hit_mlen(b)
+    if la != lb { return la > lb }
+    a.start > b.start
+}
+
+/// Inserts `h` into a bounded binary heap of size `<= cap` whose root `hits[0]` is the worst
+/// kept `Hit`.
+priv fn push_top_k(mut hits: Vec<fuzzy.ScanHit>, cap: u64, h: fuzzy.ScanHit) {
+    let len: u64 = hits.len()
+    if len < cap {
+        hits.push(h)
+        let i: u64 = len
+        while i > 0 {
+            let p: u64 = (i - 1) >> 1
+            if hit_worse(hits[i], hits[p]) {
+                hits.swap(p, i)
+                i = p
+            } else {
+                break
+            }
+        }
+        return
+    }
+    if !hit_worse(hits[0], h) { return }
+    hits[0] = h
+    let i: u64 = 0
+    loop {
+        let l: u64 = (i << 1) + 1
+        if l >= cap { break }
+        let r: u64 = l + 1
+        let worst_child: u64 = if r < cap && hit_worse(hits[r], hits[l]) { r } else { l }
+        if hit_worse(hits[worst_child], hits[i]) {
+            hits.swap(i, worst_child)
+            i = worst_child
+        } else {
+            break
+        }
+    }
+}
+
+/// Paints the scalars of `line` that hold any of `positions` green: a match covering a multibyte
+/// scalar paints that whole scalar, so no ANSI pair ever sits inside a character.
+priv fn paint(mut out: std.bytes.Bytes, line: [u8], positions: [u64]) {
+    if positions.len == 0 {
+        out.push_bytes(line)
+        return
+    }
+    let at: u64 = 0
+    let seg: u64 = 0
+    let k: u64 = 0
+    let on: bool = false
+    while at < line.len {
+        if !on && k < positions.len && positions[k] > at && positions[k] < line.len && line[positions[k]] < 128u8 { at = positions[k] }
+        let b: u8 = line[at]
+        let width: u64 = if b < 128 { 1 } else { try { std.bytes.utf8_step(line, at)? } catch { Malformed { .. } => 1 } }
+        let end: u64 = if at + width < line.len { at + width } else { line.len }
+        let hit: bool = false
+        while k < positions.len && positions[k] < end {
+            hit = true
+            k += 1
+        }
+        if hit != on {
+            if at > seg { out.push_bytes(line[seg..at]) }
+            out.push_str(if hit { "\x1b[1;32m" } else { "\x1b[0m" })
+            on = hit
+            seg = at
+        }
+        at = end
+        if !on && k >= positions.len {
+            break
+        }
+    }
+    if seg < line.len { out.push_bytes(line[seg..line.len]) }
+    if on { out.push_str("\x1b[0m") }
+}
+
+/// Appends `start..end` to `out`.
+priv fn push_span(mut out: Vec<u64>, start: u64, end: u64) {
+    for p in start..end { out.push(p) }
+}
+
+/// Fills `out` with sorted, unique byte positions across the winning positive alternative of each group.
+priv fn fill_paint_positions(mut m: fuzzy.Matcher, groups: [GroupSpan], specs: [TermSpec], slots: [fuzzy.AnchorSlot], raw_n: [u8], line: [u8], mut out: Vec<u64>) {
+    out.clear()
+    let hits: u64 = 0
+    for gi in 0..groups.len() {
+        let g: GroupSpan = groups[gi]
+        for k in 0..g.len {
+            let ti: u64 = g.start + k
+            let s: TermSpec = specs[ti]
+            if s.negate {
+                let raw_hit: bool = match s.kind {
+                    fuzzy.TermKind.Fuzzy => fuzzy.is_subseq(raw_n[s.off..s.off + s.len], line, s.fold),
+                    _ => match_anchor_span(mut m, s, slots[ti], line) is .Some(_),
+                }
+                if !raw_hit { break }
+                continue
+            }
+            let matched: bool = match s.kind {
+                fuzzy.TermKind.Fuzzy => m.match_indices_folded_into(raw_n[s.off..s.off + s.len], line, s.fold, mut out) is .Some(_),
+                _ => if match_anchor_span(mut m, s, slots[ti], line) is .Some(sp) {
+                    push_span(mut out, sp.start, sp.end)
+                    true
+                } else {
+                    false
+                },
+            }
+            if matched {
+                hits += 1
+                break
+            }
+        }
+    }
+    if hits > 1 && out.len() > 1 {
+        out.sort_unstable()
+        let w: u64 = 1
+        for r in 1..out.len() {
+            let v: u64 = out[r]
+            if v != out[w - 1] {
+                out[w] = v
+                w += 1
+            }
+        }
+        out.truncate(w)
+    }
+}
+
+/// One kept line, with its score and, when asked, its highlight, then the output terminator.
+/// `match_line` drops any trailing `\r` right before `\n` for anchor/highlight positions while
+/// `raw_line` preserves the original candidate bytes verbatim on output.
+priv fn emit_compiled(mut out: std.bytes.Bytes, o: Options, mut m: fuzzy.Matcher, groups: [GroupSpan], specs: [TermSpec], slots: [fuzzy.AnchorSlot], raw_n: [u8], raw_line: [u8], match_line: [u8], score: i64, mut pos_buf: Vec<u64>) {
+    if o.score { push_score_tab(mut out, score) }
+    if o.color is std.sys.ColorMode.Always && groups.len() > 0 {
+        if groups.len() == 1 && specs.len() == 1 && !specs[0].negate && specs[0].kind is fuzzy.TermKind.Fuzzy {
+            pos_buf.clear(); let _ = m.match_indices_folded_into(raw_n, match_line, specs[0].fold, mut pos_buf)
+        } else { fill_paint_positions(mut m, groups, specs, slots, raw_n, match_line, mut pos_buf) }
+        paint(mut out, raw_line, pos_buf.view_of())
+    } else {
+        out.push_bytes(raw_line)
+    }
+    out.push_byte(if o.print0 { 0 } else { '\n' })
+}
+
+priv fn write_stdout_checked(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Stdio.write_out_or_broken_pipe(bytes)? {
+        fail std.sys.io_of(std.os.EPIPE, "<stdout>")
+    }
+}
+
+@inline
+priv fn flush_if_full(mut out: std.bytes.Bytes, stream: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if stream && out.len() >= std.io.STDOUT_BUFFER_BYTES {
+        write_stdout_checked(out.view_of())?
+        out.clear()
+    }
+}
+
+/// Records one matched candidate `text[start..raw_end]` (with match end `match_end`) into `hits`
+/// (when sorting) or streams it to `out` (when `--no-sort`), returning `true` when `--no-sort`
+/// reached `limit`.
+@inline
+priv fn record_hit(
+    text: [u8], start: u64, raw_end: u64, match_end: u64, score: i64,
+    o: Options, limit: Option<u64>, do_sort: bool, use_heap: bool, plain_emit: bool,
+    term_byte: u8, stream: bool,
+    groups: [GroupSpan], specs: [TermSpec], slots: [fuzzy.AnchorSlot], raw_n: [u8],
+    mut m: fuzzy.Matcher, mut hits: Vec<fuzzy.ScanHit>, mut out: std.bytes.Bytes, mut pos_buf: Vec<u64>, mut count: u64,
+) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    count += 1
+    if limit is .Some(0u64) { return true }
+    if do_sort {
+        let h: fuzzy.ScanHit = fuzzy.ScanHit { start, len_cr: ((match_end - start) << 1u64) | (if raw_end != match_end { 1u64 } else { 0u64 }), score }
+        if use_heap {
+            if limit is .Some(lim) && (hits.len() < lim || score >= hits[0].score) {
+                push_top_k(mut hits, lim, h)
+            }
+        } else {
+            hits.push(h)
+        }
+        return false
+    }
+    if plain_emit {
+        out.push_bytes(text[start..raw_end])
+        out.push_byte(term_byte)
+    } else {
+        emit_compiled(mut out, o, mut m, groups, specs, slots, raw_n, text[start..raw_end], text[start..match_end], score, mut pos_buf)
+    }
+    flush_if_full(mut out, stream)?
+    match limit {
+        .Some(lim) => count >= lim,
+        .None => false,
+    }
+}
+
+/// Consume a half-open span of whole records. Every offset is absolute
+/// so the input-order tiebreaker survives splitting and merging.
+@derive(Copy)
+struct Records { pos: u64, stop: u64 }
+
+@inline
+priv fn records_next_hit_with(mut r: Records, text: [u8], plan: QueryPlan, sep: u8,
+    goal: fuzzy.MatchGoal, slots: [fuzzy.AnchorSlot], mut m: fuzzy.Matcher, mut ms: Vec<fuzzy.Matcher>,
+) -> Option<fuzzy.ScanHit> {
+    let need_score = goal is .Score; let raw_n = plan.raw.view_of(); let specs = plan.specs.view_of()
+    let lo_n = plan.lo.view_of(); let alpha_n = plan.alpha.view_of(); let groups = plan.groups.view_of()
+    while r.pos < r.stop {
+        let start = r.pos; let from = start; let first = false; let at: u64 = 0u64
+        if plan.skip is .Some(sk) {
+            let hit = if sk.alpha { std.bytes.find_byte2(text, start, r.stop, sk.lo, sk.lo ^ 32) } else { std.bytes.find_byte(text, start, r.stop, sk.lo) }
+            if hit >= r.stop { return .None }
+            start = fuzzy.line_start_back(text, start, hit, sep); from = hit + 1; first = sk.is_first
+            at = std.bytes.find_byte(text, from, r.stop, sep)
+        } else if text.len >= 64u64 && start <= text.len - 64u64 {
+            let sm: u64 = std.bytes.mask64(text, start, sep)
+            at = if sm != 0u64 { std.num.min(start + sm.trailing_zeros(), r.stop) }
+                else if start + 64u64 >= r.stop { r.stop } else { std.bytes.find_byte(text, start + 64u64, r.stop, sep) }
+        } else { at = std.bytes.find_byte(text, from, r.stop, sep) }
+        let end = line_end(text, start, at, sep)
+        r.pos = if at < r.stop { at + 1 } else { r.stop }
+        let matched: Option<i64> = if plan.single_ascii {
+            let fold = specs[0].fold
+            if end - start < 64 && start + 64 <= text.len { m.score_ascii_window(raw_n, text, start, end, fold, goal) }
+            else if !need_score && specs[0].ascii_fast {
+                if has_subseq_range(lo_n, alpha_n, 0, if first { 1 } else { 0 }, raw_n.len, text, if first { from } else { start }, end) { .Some(0) } else { .None }
+            } else if !need_score { if fuzzy.is_subseq(raw_n, text[start..end], fold) { .Some(0) } else { .None } }
+            else if first { m.score_ascii_from(raw_n, text[start..end], fold, from - 1 - start) }
+            else { m.score_only_folded(raw_n, text[start..end], fold) }
+        } else if plan.single_fuzzy {
+            if need_score { m.score_only_folded(raw_n, text[start..end], specs[0].fold) }
+            else if fuzzy.is_subseq(raw_n, text[start..end], specs[0].fold) { .Some(0) } else { .None }
+        } else {
+            score_compiled(mut m, mut ms, groups, specs, slots, raw_n, lo_n, alpha_n, text, start, end, need_score, std.u64.MAX, plan.has_any_sk)
+        }
+        if matched is .Some(score) { return .Some(fuzzy.ScanHit { start, len_cr: ((end - start) << 1u64) | (if at != end { 1u64 } else { 0u64 }), score }) }
+    }
+    .None
+}
+
+@inline
+fn Records.next_hit(mut r: Records, text: [u8], plan: QueryPlan, sep: u8,
+    goal: fuzzy.MatchGoal, slots: [fuzzy.AnchorSlot], mut m: fuzzy.Matcher,
+) -> Option<fuzzy.ScanHit> {
+    let empty_ms: Vec<fuzzy.Matcher> = []
+    records_next_hit_with(mut r, text, plan, sep, goal, slots, mut m, mut empty_ms)
+}
+
+@inline(always) @overflow(wrap)
+priv fn region_eq_lo(text: [u8], at: u64, lo: [u8], alpha: [u8], raw_n: [u8], n: u64, count_diff: bool) -> (bool, u64) {
+    let diff: u64 = 0u64
+    for k in 0u64..n {
+        let b: u8 = text[at + k]
+        if (if alpha[k] != 0u8 { b | 32u8 } else { b }) != lo[k] { return (false, 0u64) }
+        if count_diff && b != raw_n[k] { diff += 1u64 }
+    }
+    (true, diff)
+}
+
+@inline(always) @overflow(wrap)
+priv fn anchor_score_inline(mut m: fuzzy.Matcher, slot: fuzzy.AnchorSlot, kind: fuzzy.Anchor, text: [u8], start: u64, end: u64, at: u64, base: i64, diff: u64) -> Option<i64> {
+    if at == start { return .Some(base + 16i64 - diff.to_i64()) }
+    let pb: u8 = text[at - 1u64]; let cb: u8 = text[at]
+    if (pb | cb) < 128u8 { return .Some(base + fuzzy.boundary_after_u8(pb, cb).to_i64() - diff.to_i64()) }
+    m.anchored_score(slot, text[start..end], kind)
+}
+
+@inline(always) @overflow(wrap)
+priv fn push_exact_hit(
+    mut m: fuzzy.Matcher, slot: fuzzy.AnchorSlot, text: [u8], start: u64, lat: u64, at: u64,
+    is_nl: bool, base: i64, diff: u64, need_score: bool, max_hits: u64, mut out: Vec<fuzzy.ScanHit>,
+) -> bool {
+    let has_cr: bool = is_nl && lat > start && lat < text.len && text[lat - 1u64] == '\r'
+    let end: u64 = lat - (if has_cr { 1u64 } else { 0u64 })
+    let sc_opt: Option<i64> = if !need_score { .Some(0i64) } else { anchor_score_inline(mut m, slot, .Exact, text, start, end, at, base, diff) }
+    if sc_opt is .Some(sc) {
+        out.push(fuzzy.ScanHit { start, len_cr: ((end - start) << 1u64) | (if has_cr { 1u64 } else { 0u64 }), score: sc })
+        return max_hits > 0u64 && out.len() >= max_hits
+    }
+    false
+}
+
+@inline(always) @overflow(wrap)
+priv fn push_edge_hit(
+    mut m: fuzzy.Matcher, s: TermSpec, slot: fuzzy.AnchorSlot, raw_n: [u8], lo_n: [u8], alpha_n: [u8],
+    text: [u8], start: u64, at: u64, is_nl: bool, base: i64, need_score: bool, max_hits: u64, mut out: Vec<fuzzy.ScanHit>,
+) -> bool {
+    let is_pre: bool = s.kind is fuzzy.TermKind.Prefix; let anc: fuzzy.Anchor = if is_pre { .Prefix } else { .Suffix }
+    let n: u64 = s.len; let ki: u64 = if is_pre { 0u64 } else { n - 1u64 }
+    let has_cr: bool = is_nl && at > start && at < text.len && text[at - 1u64] == '\r'
+    let end: u64 = at - (if has_cr { 1u64 } else { 0u64 }); let lo: u64 = start; let hi: u64 = end
+    if is_pre && s.trim_left && lo < hi && (text[lo] <= 32u8 || text[lo] >= 128u8) { while ws_width_at(text, lo, hi) is .Some(w) { lo += w } }
+    else if !is_pre && s.trim_right && hi > lo && (text[hi - 1u64] <= 32u8 || text[hi - 1u64] >= 128u8) { while ws_width_before(text, lo, hi) is .Some(w) { hi -= w } }
+    if hi - lo < n { return false }
+    let chk_at: u64 = if is_pre { lo } else { hi - n }; let kb: u8 = text[if is_pre { lo } else { hi - 1u64 }]
+    let sc_opt: Option<i64> = if (if alpha_n[ki] != 0u8 { kb | 32u8 } else { kb }) == lo_n[ki] {
+        let (ok, diff) = region_eq_lo(text, chk_at, lo_n, alpha_n, raw_n, n, need_score && s.fold is .Fold)
+        if !ok { .None } else if !need_score { .Some(0i64) } else { anchor_score_inline(mut m, slot, anc, text, lo, hi, chk_at, base, diff) }
+    } else { .None }
+    let fin: Option<i64> = if sc_opt is .Some(_) { sc_opt } else if s.has_sk && !std.bytes.is_ascii(text[chk_at..chk_at + n]) { m.anchored_score(slot, text[lo..hi], anc) } else { .None }
+    if fin is .Some(sc) {
+        out.push(fuzzy.ScanHit { start, len_cr: ((end - start) << 1u64) | (if has_cr { 1u64 } else { 0u64 }), score: if need_score { sc } else { 0i64 } })
+        return max_hits > 0u64 && out.len() >= max_hits
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn scan_edge_ascii(
+    mut m: fuzzy.Matcher, s: TermSpec, slot: fuzzy.AnchorSlot, raw_n: [u8], lo_n: [u8], alpha_n: [u8],
+    text: [u8], pos0: u64, stop: u64, sep: u8, need_score: bool, max_hits: u64, mut out: Vec<fuzzy.ScanHit>,
+) -> u64 {
+    let n: u64 = s.len; let base: i64 = 32i64 + 16i64 * n.to_i64() + 12i64 * (n - 1u64).to_i64(); let is_nl: bool = sep == '\n'
+    let is_pre: bool = s.kind is fuzzy.TermKind.Prefix; let ki: u64 = if is_pre { 0u64 } else { n - 1u64 }
+    let kw: u8 = lo_n[ki]; let ka: bool = alpha_n[ki] != 0u8
+    let want_ws: bool = if is_pre { s.trim_left } else { s.trim_right }; let want_hi: bool = want_ws || s.has_sk
+    let pos: u64 = pos0
+    if stop - pos0 >= 64u64 {
+        let p: u64 = pos0; let carry: u64 = 1u64
+        while p + 64u64 <= stop {
+            let v0 = std.simd.u8x32.load(text, p); let v1 = std.simd.u8x32.load(text, p + 32u64)
+            let sep_m: u64 = (v0 == sep).bitmask().to_u64() | ((v1 == sep).bitmask().to_u64() << 32u64)
+            let next_sep: u64 = if !is_pre && p + 64u64 < stop && text[p + 64u64] == sep { 1u64 << 63u64 } else { 0u64 }
+            let edges: u64 = if is_pre { let st: u64 = (sep_m << 1u64) | carry; carry = sep_m >> 63u64; st } else { (sep_m >> 1u64) | next_sep }
+            edges ^= edges & sep_m
+            if edges != 0u64 {
+                let km: u64 = win_mask64(v0, v1, v0 | 32u8, v1 | 32u8, kw, ka)
+                let wm: u64 = if want_ws { ((v0 - 33u8) >= 95u8).bitmask().to_u64() | (((v1 - 33u8) >= 95u8).bitmask().to_u64() << 32u64) }
+                    else if want_hi { (v0 >= 128u8).bitmask().to_u64() | ((v1 >= 128u8).bitmask().to_u64() << 32u64) } else { 0u64 }
+                let pre_m: u64 = km | wm; let cand: u64 = edges & pre_m
+                if !is_pre && is_nl {
+                    let cr_e: u64 = edges & ((v0 == '\r').bitmask().to_u64() | ((v1 == '\r').bitmask().to_u64() << 32u64))
+                    if cr_e != 0u64 { cand = (edges & (km | (wm ^ (wm & cr_e)))) | (cr_e & ((pre_m << 1u64) | 1u64)) }
+                }
+                while cand != 0u64 {
+                    let bit: u64 = cand.trailing_zeros(); cand &= cand - 1u64
+                    let start: u64 = if is_pre { p + bit } else { let pm: u64 = sep_m & ((1u64 << bit) - 1u64); if pm != 0u64 { p + (64u64 - pm.leading_zeros()) } else { fuzzy.line_start_back(text, pos0, p, sep) } }
+                    let at: u64 = if is_pre { let fm: u64 = sep_m >> bit; if fm != 0u64 { start + fm.trailing_zeros() } else { std.bytes.find_byte(text, p + 64u64, stop, sep) } } else { p + bit + 1u64 }
+                    if push_edge_hit(mut m, s, slot, raw_n, lo_n, alpha_n, text, start, at, is_nl, base, need_score, max_hits, mut out) { return if at < stop { at + 1u64 } else { stop } }
+                }
+            }
+            if !is_pre { if next_sep != 0u64 { pos = p + 65u64 } else if sep_m != 0u64 { pos = p + (64u64 - sep_m.leading_zeros()) } }
+            p += 64u64
+        }
+        if is_pre { pos = if carry != 0u64 { p } else { let ns: u64 = std.bytes.find_byte(text, p, stop, sep); if ns < stop { ns + 1u64 } else { stop } } }
+    }
+    while pos < stop {
+        let start: u64 = pos; let at: u64 = std.bytes.find_byte(text, start, stop, sep); pos = if at < stop { at + 1u64 } else { stop }
+        if push_edge_hit(mut m, s, slot, raw_n, lo_n, alpha_n, text, start, at, is_nl, base, need_score, max_hits, mut out) { return pos }
+    }
+    stop
+}
+
+@overflow(wrap)
+priv fn scan_exact1_ascii(
+    mut m: fuzzy.Matcher, s: TermSpec, slot: fuzzy.AnchorSlot, r0: u8, w0: u8, a0: bool,
+    text: [u8], pos0: u64, stop: u64, sep: u8, need_score: bool, max_hits: u64, mut out: Vec<fuzzy.ScanHit>,
+) -> u64 {
+    let cdiff: bool = need_score && s.fold is .Fold; let is_nl: bool = sep == '\n'; let tlen: u64 = text.len; let pos: u64 = pos0
+    if fuzzy.byte_skip_rank(w0, s.fold) <= 23u8 {
+        while pos < stop {
+            let at: u64 = if a0 { std.bytes.find_byte2(text, pos, stop, w0, w0 ^ 32u8) } else { std.bytes.find_byte(text, pos, stop, w0) }
+            if at >= stop { return stop }
+            let start: u64 = fuzzy.line_start_back(text, pos, at, sep); let lat: u64 = std.bytes.find_byte(text, at + 1u64, stop, sep); pos = if lat < stop { lat + 1u64 } else { stop }
+            if push_exact_hit(mut m, slot, text, start, lat, at, is_nl, 48i64, if cdiff && text[at] != r0 { 1u64 } else { 0u64 }, need_score, max_hits, mut out) { return pos }
+        }
+        return stop
+    }
+    while tlen >= 64u64 && pos <= tlen - 64u64 && pos < stop {
+        let v0 = std.simd.u8x32.load(text, pos); let v1 = std.simd.u8x32.load(text, pos + 32u64)
+        let rem: u64 = stop - pos; let lim_m: u64 = if rem >= 64u64 { std.u64.MAX } else { (1u64 << rem) - 1u64 }
+        let sep_m: u64 = ((v0 == sep).bitmask().to_u64() | ((v1 == sep).bitmask().to_u64() << 32u64)) & lim_m
+        let hit_m: u64 = win_mask64(v0, v1, v0 | 32u8, v1 | 32u8, w0, a0) & lim_m
+        if sep_m == 0u64 {
+            if rem <= 64u64 { return pos }
+            let lat: u64 = std.bytes.find_byte(text, pos + 64u64, stop, sep)
+            let hp: u64 = if hit_m != 0u64 { pos + hit_m.trailing_zeros() } else if a0 { std.bytes.find_byte2(text, pos + 64u64, lat, w0, w0 ^ 32u8) } else { std.bytes.find_byte(text, pos + 64u64, lat, w0) }
+            let start: u64 = pos; pos = if lat < stop { lat + 1u64 } else { stop }
+            if hp < lat && push_exact_hit(mut m, slot, text, start, lat, hp, is_nl, 48i64, if cdiff && text[hp] != r0 { 1u64 } else { 0u64 }, need_score, max_hits, mut out) { return pos }
+            continue
+        }
+        let cur: u64 = 0u64
+        while sep_m != 0u64 {
+            let ra: u64 = sep_m.trailing_zeros(); sep_m &= sep_m - 1u64
+            let hm: u64 = hit_m & ((1u64 << ra) - (1u64 << cur))
+            if hm != 0u64 {
+                let hp: u64 = pos + hm.trailing_zeros()
+                if push_exact_hit(mut m, slot, text, pos + cur, pos + ra, hp, is_nl, 48i64, if cdiff && text[hp] != r0 { 1u64 } else { 0u64 }, need_score, max_hits, mut out) { return pos + ra + 1u64 }
+            }
+            cur = ra + 1u64
+        }
+        pos += cur
+    }
+    pos
+}
+
+@overflow(wrap)
+priv fn scan_single_anchor_ascii(
+    mut m: fuzzy.Matcher, s: TermSpec, slot: fuzzy.AnchorSlot, raw_n: [u8], lo_n: [u8], alpha_n: [u8],
+    text: [u8], pos0: u64, stop: u64, sep: u8, need_score: bool, max_hits: u64, mut out: Vec<fuzzy.ScanHit>,
+) -> u64 {
+    if s.kind is fuzzy.TermKind.Prefix || s.kind is fuzzy.TermKind.Suffix { return scan_edge_ascii(mut m, s, slot, raw_n, lo_n, alpha_n, text, pos0, stop, sep, need_score, max_hits, mut out) }
+    let n: u64 = s.len
+    if n == 1u64 && s.ascii_fast { return scan_exact1_ascii(mut m, s, slot, raw_n[0u64], lo_n[0u64], alpha_n[0u64] != 0u8, text, pos0, stop, sep, need_score, max_hits, mut out) }
+    let base: i64 = 32i64 + 16i64 * n.to_i64() + 12i64 * (n - 1u64).to_i64(); let cdiff: bool = need_score && s.fold is .Fold; let is_nl: bool = sep == '\n'
+    if n >= 2u64 && s.ascii_fast && stop - pos0 > n + 63u64 {
+        let span_off: u64 = n - 1u64
+        let w0: u8 = lo_n[0u64]; let a0: bool = alpha_n[0u64] != 0u8; let wl: u8 = lo_n[span_off]; let al: bool = alpha_n[span_off] != 0u8
+        let simd_end: u64 = stop - span_off - 64u64; let budget: u64 = (stop - pos0) + 1024u64
+        let work: u64 = 0u64; let floor: u64 = pos0; let p: u64 = pos0
+        while p <= simd_end {
+            let v0a = std.simd.u8x32.load(text, p); let v0b = std.simd.u8x32.load(text, p + 32u64)
+            let vla = std.simd.u8x32.load(text, p + span_off); let vlb = std.simd.u8x32.load(text, p + span_off + 32u64)
+            let cands: u64 = win_mask64(v0a, v0b, v0a | 32u8, v0b | 32u8, w0, a0) & win_mask64(vla, vlb, vla | 32u8, vlb | 32u8, wl, al)
+            let jumped: bool = false
+            while cands != 0u64 {
+                let at: u64 = p + cands.trailing_zeros(); cands &= cands - 1u64
+                if at < floor { continue }
+                let (ok, diff) = region_eq_lo(text, at, lo_n, alpha_n, raw_n, n, cdiff)
+                if ok {
+                    let start: u64 = fuzzy.line_start_back(text, floor, at, sep); let lat: u64 = std.bytes.find_byte(text, at + n, stop, sep)
+                    floor = if lat < stop { lat + 1u64 } else { stop }
+                    if push_exact_hit(mut m, slot, text, start, lat, at, is_nl, base, diff, need_score, max_hits, mut out) { return floor }
+                    if floor > p + 64u64 { p = floor; jumped = true; break }
+                } else { work += n; if work > budget { return floor } }
+            }
+            if !jumped { p += 64u64 }
+        }
+        return floor
+    }
+    pos0
+}
+
+@inline(always)
+priv fn plan_skip_info(plan: QueryPlan) -> (u8, u8) {
+    let af: u8 = if plan.specs.len() > 0 && plan.specs[0].ascii_fast { 8u8 } else { 0u8 }
+    match plan.skip {
+        .Some(sk) => (sk.lo, 1u8 | (if sk.alpha { 2u8 } else { 0u8 }) | (if sk.is_first { 4u8 } else { 0u8 }) | af),
+        .None => (0u8, af),
+    }
+}
+
+priv fn fold_top_k(mut hits: Vec<fuzzy.ScanHit>, cap: u64, batch: [fuzzy.ScanHit]) {
+    for i in 0u64..batch.len() {
+        let h: fuzzy.ScanHit = batch[i]
+        if hits.len() < cap || h.score >= hits[0u64].score { push_top_k(mut hits, cap, h) }
+    }
+}
+
+@inline(always)
+priv fn scan_spec_batch(
+    mut m: fuzzy.Matcher, s: TermSpec, slot_v: [fuzzy.AnchorSlot], ti: u64,
+    raw_n: [u8], lo_n: [u8], alpha_n: [u8], text: [u8], pos: u64, stop: u64, sep: u8,
+    goal: fuzzy.MatchGoal, sb: u8, sf: u8, take: u64, mut out: Vec<fuzzy.ScanHit>,
+) -> u64 {
+    let rn: [u8] = raw_n[s.off..s.off + s.len]
+    if s.kind is fuzzy.TermKind.Fuzzy { m.scan_ascii_records(rn, text, pos, stop, sep, s.fold, goal, sb, sf, take, mut out) }
+    else { scan_single_anchor_ascii(mut m, s, slot_v[ti], rn, lo_n[s.off..s.off + s.len], alpha_n[s.off..s.off + s.len], text, pos, stop, sep, goal is .Score, take, mut out) }
+}
+
+priv fn collect_fast_sorted(
+    text: [u8], plan: QueryPlan, mode: fuzzy.CaseMode, sep: u8, part: Records, cap: u64,
+    slot_v: [fuzzy.AnchorSlot], mut m: fuzzy.Matcher, mut ms: Vec<fuzzy.Matcher>, mut hits: Vec<fuzzy.ScanHit>,
+) -> (u64, u64) {
+    let raw_n = plan.raw.view_of(); let lo_n = plan.lo.view_of(); let alpha_n = plan.alpha.view_of()
+    let specs = plan.specs.view_of(); let groups = plan.groups.view_of()
+    let pos: u64 = part.pos; let stop: u64 = part.stop; let count: u64 = 0u64
+    if plan.single_ascii || plan.single_anchor_ascii {
+        let (sb, sf) = plan_skip_info(plan)
+        if cap == 0u64 { return (scan_spec_batch(mut m, specs[0], slot_v, 0u64, raw_n, lo_n, alpha_n, text, pos, stop, sep, .Score, sb, sf, 0u64, mut hits), hits.len()) }
+        let batch: Vec<fuzzy.ScanHit> = Vec.with_capacity(TOP_K_INIT_CAP)
+        while pos < stop {
+            batch.clear()
+            let np: u64 = scan_spec_batch(mut m, specs[0], slot_v, 0u64, raw_n, lo_n, alpha_n, text, pos, stop, sep, .Score, sb, sf, TOP_K_INIT_CAP, mut batch)
+            let got: u64 = batch.len(); if got > 0u64 { fold_top_k(mut hits, cap, batch.view_of()); count += got }
+            if np == pos && got == 0u64 { break }; pos = np
+        }
+    } else if plan.driver_gi != std.u64.MAX {
+        let dgi: u64 = plan.driver_gi; let dti: u64 = groups[dgi].start; let ds: TermSpec = specs[dti]
+        let drv_goal: fuzzy.MatchGoal = if plan.driver_score { .Score } else { .Exists }
+        let skip_gi: u64 = if plan.driver_score { dgi } else { std.u64.MAX }
+        let dm: fuzzy.Matcher = fuzzy.Matcher.new(mode); let batch: Vec<fuzzy.ScanHit> = Vec.with_capacity(TOP_K_INIT_CAP)
+        while pos < stop {
+            batch.clear()
+            let np: u64 = scan_spec_batch(mut dm, ds, slot_v, dti, raw_n, lo_n, alpha_n, text, pos, stop, sep, drv_goal, plan.driver_sb, plan.driver_sf, TOP_K_INIT_CAP, mut batch)
+            for i in 0u64..batch.len() {
+                let h: fuzzy.ScanHit = batch[i]
+                if score_compiled(mut m, mut ms, groups, specs, slot_v, raw_n, lo_n, alpha_n, text, h.start, hit_match_end(h), true, skip_gi, plan.has_any_sk) is .Some(rest) {
+                    let fh: fuzzy.ScanHit = fuzzy.ScanHit { start: h.start, len_cr: h.len_cr, score: if plan.driver_score { h.score + rest } else { rest } }
+                    count += 1u64
+                    if cap == 0u64 { hits.push(fh) } else if hits.len() < cap || fh.score >= hits[0u64].score { push_top_k(mut hits, cap, fh) }
+                }
+            }
+            if np == pos && batch.len() == 0u64 { break }; pos = np
+        }
+    }
+    (pos, count)
+}
+
+fn collect_hits(text: [u8], plan: QueryPlan, mode: fuzzy.CaseMode, sep: u8, part: Records, cap: u64) -> Vec<fuzzy.ScanHit> {
+    let m = fuzzy.Matcher.new(mode); let slots = prepare_anchor_slots(plan); let slot_v = slots.view_of()
+    let ms = prepare_matchers(plan.specs.view_of(), mode)
+    let hits: Vec<fuzzy.ScanHit> = Vec.with_capacity(if cap > 0 { std.num.min(cap, TOP_K_INIT_CAP) } else { std.num.min((part.stop - part.pos) / 64, TOP_K_INIT_CAP) })
+    let (np, _) = collect_fast_sorted(text, plan, mode, sep, part, cap, slot_v, mut m, mut ms, mut hits)
+    let cursor = Records { pos: np, stop: part.stop }
+    while (if ms.len() == 0u64 { cursor.next_hit(text, plan, sep, .Score, slot_v, mut m) } else { records_next_hit_with(mut cursor, text, plan, sep, .Score, slot_v, mut m, mut ms) }) is .Some(h) {
+        if cap == 0 { hits.push(h) } else if hits.len() < cap || h.score >= hits[0].score { push_top_k(mut hits, cap, h) }
+    }
+    hits
+}
+
+/// Runs `collect_hits` across whole-record spans, probing each chunk when `needs_probe` is set.
+priv fn parallel_collect_runs(
+    text: [u8], parts: [Records], plan: QueryPlan, needle: str, mode: fuzzy.CaseMode,
+    sep: u8, exact: bool, needs_probe: bool, cap: u64,
+) -> Vec<Vec<fuzzy.ScanHit>> needs { std.tasks.Tasks } {
+    std.tasks.par_map(parts) { part: Records =>
+        if needs_probe {
+            let wp = compile_query(needle, mode, sep, text[part.pos..part.stop], exact)
+            if wp.impossible { [] } else { collect_hits(text, wp, mode, sep, part, cap) }
+        } else {
+            collect_hits(text, plan, mode, sep, part, cap)
+        }
+    }
+}
+
+/// Splits `text` after `sep` into at most `chunks` non-empty spans of whole records.
+priv fn split_records(text: [u8], sep: u8, chunks: u64) -> Vec<Records> {
+    let n = text.len()
+    if n == 0 || chunks <= 1 { return if n == 0 { [] } else { [Records { pos: 0, stop: n }] } }
+    let parts: Vec<Records> = Vec.with_capacity(chunks)
+    let start: u64 = 0
+    for i in 1..chunks {
+        let target = n / chunks * i
+        if target < start { continue }
+        let at = std.bytes.find_byte(text, target, n, sep)
+        if at == n { break }
+        parts.push(Records { pos: start, stop: at + 1 })
+        start = at + 1
+        if start == n { break }
+    }
+    if start < n { parts.push(Records { pos: start, stop: n }) }
+    parts
+}
+
+/// Merges per-worker hit runs; when `cap > 0 && size > cap`, folds into one bounded `cap` heap.
+priv fn merge_runs(runs: [Vec<fuzzy.ScanHit>], size: u64, cap: u64) -> Vec<fuzzy.ScanHit> {
+    if cap > 0 && size > cap {
+        let hits: Vec<fuzzy.ScanHit> = Vec.with_capacity(cap)
+        for run in runs { fold_top_k(mut hits, cap, run.view_of()) }
+        return hits
+    }
+    let hits: Vec<fuzzy.ScanHit> = Vec.with_capacity(size)
+    for run in runs { hits.append_copy(run) }
+    hits
+}
+
+priv const STAGE_CAP: u64 = 262_144u64
+priv const PAR_MIN_BYTES: u64 = 2_097_152u64
+priv const PAR_MIN_RECORDS: u64 = 65_536u64
+priv const STREAM_MAX_BYTES: u64 = 4_194_304u64
+
+/// Returns `true` once `text` holds at least `need` copies of `needle`, in `STAGE_CAP` slices.
+priv fn has_at_least_bytes(text: [u8], needle: u8, need: u64) -> bool {
+    let n = text.len()
+    if need == 0 { return true }
+    let (seen, pos) = (0u64, 0u64)
+    while pos < n && n - pos >= need - seen {
+        let end = if n - pos > STAGE_CAP { pos + STAGE_CAP } else { n }
+        seen += std.bytes.count_byte(text[pos..end], needle)
+        if seen >= need { return true }
+        pos = end
+    }
+    false
+}
+
+/// `pack_mode`: `0` = hit index; `1` = `(start << 16) | raw_len`; `2` = `(delta << 51) | (start << 11) | raw_len`.
+@overflow(wrap)
+priv fn bucket_order_slices(
+    runs: [[fuzzy.ScanHit]], n: u64, pack_mode: u8, mut high_out: i64,
+) -> Option<Vec<u64>> {
+    if n < 256u64 || n > 0xFFFF_FFFFu64 { return .None }
+    let (high, low, longest) = (std.i64.MIN, std.i64.MAX, 0u64)
+    for run in runs {
+        for h in run {
+            if h.score > high { high = h.score }
+            if h.score < low { low = h.score }
+            let ml: u64 = hit_mlen(h)
+            if ml > longest { longest = ml }
+        }
+    }
+    if low < -65_536i64 || high > 65_536i64 || longest > 1_024u64 || (pack_mode == 2u8 && high - low >= 8_192i64) { return .None }
+    let stride: u64 = longest + 1u64; let size: u64 = (high - low + 1i64).to_u64() * stride
+    if size > 131_072u64 || size > n * 8u64 { return .None }
+    let slots: Vec<u32> = Vec.filled<u32>(size, 0u32)
+    for run in runs {
+        for h in run { slots[(high - h.score).to_u64() * stride + hit_mlen(h)] += 1u32 }
+    }
+    let next: u32 = 0u32
+    for i in 0u64..size { let c: u32 = slots[i]; slots[i] = next; next += c }
+    let order: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let idx: u64 = 0u64
+    for run in runs {
+        for h in run {
+            let ml: u64 = hit_mlen(h)
+            let delta: u64 = (high - h.score).to_u64()
+            let k: u64 = delta * stride + ml
+            let dst: u32 = slots[k]
+            let rlen: u64 = ml + (h.len_cr & 1u64)
+            order[dst.to_u64()] = if pack_mode == 1u8 { (h.start << 16u64) | rlen }
+                else if pack_mode == 2u8 { (delta << 51u64) | (h.start << 11u64) | rlen }
+                else { idx }
+            slots[k] = dst + 1u32
+            idx += 1u64
+        }
+    }
+    high_out = high
+    .Some(order)
+}
+
+@inline
+priv fn bucket_order_mode(
+    hits: [fuzzy.ScanHit], pack_mode: u8, mut high_out: i64,
+) -> Option<Vec<u64>> {
+    let one: [[fuzzy.ScanHit]; 1] = [hits]
+    bucket_order_slices(one, hits.len(), pack_mode, mut high_out)
+}
+
+@inline(always) @overflow(wrap)
+priv fn format_score_tab(score: i64, mut tmp: [u8; 32]) -> u64 {
+    let p: u64 = 31u64; tmp[p] = '\t'
+    let neg: bool = score < 0i64; let v: u64 = if neg { 0u64 - score.to_u64() } else { score.to_u64() }
+    loop { p -= 1u64; tmp[p] = (48u64 + (v % 10u64)).to_u8(); v /= 10u64; if v == 0u64 { break } }
+    if neg { p -= 1u64; tmp[p] = '-' }
+    p
+}
+
+@inline(always)
+priv fn push_score_tab(mut out: std.bytes.Bytes, score: i64) {
+    let tmp: [u8; 32] = [0u8; 32]; let p: u64 = format_score_tab(score, mut tmp); out.push_bytes(tmp[p..32u64])
+}
+
+@inline(always) @overflow(wrap)
+priv fn copy_line_stage(text: [u8], tlen: u64, start: u64, rlen: u64, sep_eq: bool, term_byte: u8, mut sv: [u8], opos: u64) -> u64 {
+    let wlen: u64 = rlen + 1u64
+    if wlen <= 32u64 && start + 32u64 <= tlen {
+        std.simd.u8x32.store(std.simd.u8x32.load(text, start), mut sv, opos)
+        if !sep_eq { sv[opos + rlen] = term_byte }
+        return opos + wlen
+    }
+    if wlen <= 64u64 && start + 64u64 <= tlen {
+        std.simd.u8x32.store(std.simd.u8x32.load(text, start), mut sv, opos)
+        std.simd.u8x32.store(std.simd.u8x32.load(text, start + 32u64), mut sv, opos + 32u64)
+        if !sep_eq { sv[opos + rlen] = term_byte }
+        return opos + wlen
+    }
+    if rlen >= 32u64 {
+        let c: u64 = 0u64
+        while c + 32u64 < rlen { std.simd.u8x32.store(std.simd.u8x32.load(text, start + c), mut sv, opos + c); c += 32u64 }
+        std.simd.u8x32.store(std.simd.u8x32.load(text, start + rlen - 32u64), mut sv, opos + rlen - 32u64)
+    } else { for c in 0u64..rlen { sv[opos + c] = text[start + c] } }
+    sv[opos + rlen] = term_byte; opos + wlen
+}
+
+priv fn write_raw_line(text: [u8], start: u64, rlen: u64, sep_eq: bool, term_byte: u8) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if sep_eq && start + rlen < text.len { write_stdout_checked(text[start..start + rlen + 1u64])? }
+    else { write_stdout_checked(text[start..start + rlen])?; let tb: [u8; 1] = [term_byte]; write_stdout_checked(tb)? }
+}
+
+@overflow(wrap)
+priv fn emit_plain_stream(
+    text: [u8], hits: [fuzzy.ScanHit], packed: [u64], use_packed: bool, count: u64, sep_eq: bool, term_byte: u8, mut sv: [u8],
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let cap: u64 = sv.len; let opos: u64 = 0u64; let tlen: u64 = text.len
+    for i in 0u64..count {
+        let start: u64 = if use_packed { packed[i] >> 16u64 } else { hits[i].start }
+        let rlen: u64 = if use_packed { packed[i] & 0xFFFFu64 } else { hit_raw_end(hits[i]) - start }
+        if opos + rlen + 65u64 > cap { if opos > 0u64 { write_stdout_checked(sv[0u64..opos])?; opos = 0u64 } }
+        if rlen < 64u64 || rlen + 65u64 <= cap { opos = copy_line_stage(text, tlen, start, rlen, sep_eq, term_byte, mut sv, opos) }
+        else { write_raw_line(text, start, rlen, sep_eq, term_byte)? }
+    }
+    if opos > 0u64 { write_stdout_checked(sv[0u64..opos])? }
+}
+
+@overflow(wrap)
+priv fn emit_scored_stream(
+    text: [u8], hits: [fuzzy.ScanHit], packed: [u64], use_packed: bool, count: u64, score_high: i64, sep_eq: bool, term_byte: u8, mut sv: [u8],
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let cap: u64 = sv.len; let opos: u64 = 0u64; let tlen: u64 = text.len
+    let pbuf: [u8; 32] = [0u8; 32]; let pv = std.simd.u8x32.splat(0u8); let plen: u64 = 0u64; let has_prev: bool = false; let prev_sc: i64 = 0i64
+    for i in 0u64..count {
+        let pk: u64 = if use_packed { packed[i] } else { 0u64 }
+        let start: u64 = if use_packed { (pk >> 11u64) & 0xFF_FFFF_FFFFu64 } else { hits[i].start }
+        let rlen: u64 = if use_packed { pk & 0x7FFu64 } else { hit_raw_end(hits[i]) - start }
+        let sc: i64 = if use_packed { score_high - (pk >> 51u64).to_i64() } else { hits[i].score }
+        if !has_prev || sc != prev_sc {
+            let tmp: [u8; 32] = [0u8; 32]; let ps: u64 = format_score_tab(sc, mut tmp); plen = 32u64 - ps
+            for j in 0u64..plen { pbuf[j] = tmp[ps + j] }; pv = std.simd.u8x32.from_array(pbuf); prev_sc = sc; has_prev = true
+        }
+        if opos + plen + rlen + 65u64 > cap && opos > 0u64 { write_stdout_checked(sv[0u64..opos])?; opos = 0u64 }
+        if plen + rlen + 65u64 <= cap { std.simd.u8x32.store(pv, mut sv, opos); opos = copy_line_stage(text, tlen, start, rlen, sep_eq, term_byte, mut sv, opos + plen) }
+        else { write_stdout_checked(pbuf[0u64..plen])?; write_raw_line(text, start, rlen, sep_eq, term_byte)? }
+    }
+    if opos > 0u64 { write_stdout_checked(sv[0u64..opos])? }
+}
+
+priv fn nth_record_end(text: [u8], sep: u8, lim: u64) -> u64 {
+    let rem: u64 = lim; let p: u64 = 0u64; let n: u64 = text.len
+    while n >= 64u64 && p <= n - 64u64 {
+        let m: u64 = std.bytes.mask64(text, p, sep)
+        if m != 0u64 {
+            let c: u64 = m.popcount()
+            if rem <= c { let k: u64 = 1u64; while k < rem { m &= m - 1u64; k += 1u64 }; return p + m.trailing_zeros() + 1u64 }
+            rem -= c
+        }
+        p += 64u64
+    }
+    while p < n { if text[p] == sep { rem -= 1u64; if rem == 0u64 { return p + 1u64 } }; p += 1u64 }
+    n
+}
+
+/// Returns exact emitted record count for `Some(k)` (`k > 0`), `1` when non-empty otherwise.
+priv fn emit_empty_query(
+    text: [u8], o: Options, limit: Option<u64>, sep: u8, term_byte: u8,
+    mut out: std.bytes.Bytes, mut stage: buf<u8>, stream: bool,
+) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n: u64 = text.len()
+    if n == 0u64 { return 0u64 }
+    if limit is .Some(0u64) { return 1u64 }
+    let cut: u64 = match limit { .Some(lim) => nth_record_end(text, sep, lim), .None => n }
+    let needs_term: bool = text[cut - 1u64] != sep; let sep_eq: bool = sep == term_byte
+    let recs: u64 = match limit {
+        .Some(lim) => if cut < n { lim }
+            else { std.bytes.count_byte(text, sep) + (if needs_term { 1u64 } else { 0u64 }) },
+        .None => 1u64,
+    }
+    let tb: [u8; 1] = [term_byte]
+    if !o.score && sep_eq {
+        if stream { write_stdout_checked(text[0u64..cut])?; if needs_term { write_stdout_checked(tb)? } }
+        else { out.push_bytes(text[0u64..cut]); if needs_term { out.push_byte(term_byte) } }
+        return recs
+    }
+    if stream && stage.len() == 0u64 { stage = std.buf.filled<u8>(STAGE_CAP, 0u8) }
+    let sv: [u8] = std.buf.slice_mut<u8>(mut stage, 0u64, stage.len())
+    if stream && !o.score {
+        let off: u64 = 0u64
+        while off < cut {
+            let chunk: u64 = std.num.min(STAGE_CAP, cut - off); let j: u64 = 0u64
+            while j + 32u64 <= chunk { let v = std.simd.u8x32.load(text, off + j); std.simd.u8x32.store(std.simd.u8x32.select(v == sep, std.simd.u8x32.splat(term_byte), v), mut sv, j); j += 32u64 }
+            while j < chunk { let b: u8 = text[off + j]; sv[j] = if b == sep { term_byte } else { b }; j += 1u64 }
+            write_stdout_checked(sv[0u64..chunk])?; off += chunk
+        }
+        if needs_term { write_stdout_checked(tb)? }
+        return recs
+    }
+    let cursor: std.bytes.Hits = std.bytes.hits(sep, 0u64); let start: u64 = 0u64; let opos: u64 = 0u64
+    while start < cut {
+        let at: u64 = std.num.min(cursor.next(text) ?? cut, cut); let rlen: u64 = at - start
+        if stream {
+            if opos + rlen + 67u64 > STAGE_CAP && opos > 0u64 { write_stdout_checked(sv[0u64..opos])?; opos = 0u64 }
+            if rlen + 67u64 <= STAGE_CAP { sv[opos] = '0'; sv[opos + 1u64] = '\t'; opos = copy_line_stage(text, n, start, rlen, sep_eq, term_byte, mut sv, opos + 2u64) }
+            else { write_stdout_checked(b"0\t")?; write_raw_line(text, start, rlen, sep_eq, term_byte)? }
+        } else { if o.score { out.push_str("0\t") }; out.push_bytes(text[start..at]); out.push_byte(term_byte) }
+        if at == cut { break }; start = at + 1u64
+    }
+    if stream && opos > 0u64 { write_stdout_checked(sv[0u64..opos])? }
+    recs
+}
+
+priv fn filter_chunk(
+    text: [u8], o: Options, limit: Option<u64>,
+    mut out: std.bytes.Bytes, mut stage: buf<u8>, stream: bool,
+) -> u64 needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let needle: str = o.query.clone()
+    let sep: u8 = if o.read0 { 0 } else { '\n' }
+    let term_byte: u8 = if o.print0 { 0 } else { '\n' }
+    let n: u64 = text.len()
+    let may_par: bool = o.sort && o.threads > 1 && n >= PAR_MIN_BYTES && !(limit is .Some(0u64))
+    let plan = compile_query_probe(needle, o.mode, sep, text, o.exact,
+        if may_par { .Defer } else { .Scan })
+    if plan.impossible { return 0u64 }
+
+    // A record is every span between separators, including an empty one (a blank line, or an
+    // empty NUL record): dropping those silently changed what `fzf --filter` keeps. A final
+    // separator closes the record before it, never opens a new one.
+    if plan.groups.len() == 0 {
+        return emit_empty_query(text, o, limit, sep, term_byte, mut out, mut stage, stream)?
+    }
+    let do_sort: bool = o.sort
+    let use_heap: bool = do_sort && match limit { .Some(lim) => lim > 0, .None => false }
+    let cap: u64 = if use_heap { limit ?? 0u64 } else { 0u64 }
+    let plain_emit: bool = !o.score && !(o.color is std.sys.ColorMode.Always)
+    let stage_emit: bool = stream && !(o.color is std.sys.ColorMode.Always)
+    let goal: fuzzy.MatchGoal = if do_sort || o.score { .Score } else { .Exists }
+    let want_pack: u8 = if !stage_emit { 0u8 }
+        else if !o.score && n < (1u64 << 47u64) { 1u8 }
+        else if o.score && n < (1u64 << 40u64) { 2u8 } else { 0u8 }
+    let hits: Vec<fuzzy.ScanHit> = []
+    let ord_opt: Option<Vec<u64>> = .None
+    let (score_high, count, pos, par_done) = (0i64, 0u64, 0u64, false)
+    if may_par {
+        let needs_probe: bool = plan.has_any_sk || !std.bytes.is_ascii(needle)
+        let width: u64 = if has_at_least_bytes(text, sep, PAR_MIN_RECORDS) {
+            std.num.min(o.threads, std.tasks.Tasks.width())
+        } else { 1u64 }
+        let parts = if width > 1 { split_records(text, sep, width) } else { [] }
+        if parts.len() >= 2 {
+            let runs = parallel_collect_runs(text, parts.view_of(), plan, needle, o.mode, sep,
+                o.exact, needs_probe, cap)
+            let total: u64 = 0u64
+            for run in runs { total += run.len() }
+            if total == 0u64 { return 0u64 }
+            if !use_heap && want_pack != 0u8 {
+                let views: Vec<[fuzzy.ScanHit]> = Vec.with_capacity(runs.len())
+                for run in runs { views.push(run.view_of()) }
+                ord_opt = bucket_order_slices(views.view_of(), total, want_pack, mut score_high)
+            }
+            if ord_opt is .None { hits = merge_runs(runs.view_of(), total, cap) }
+            count = total
+            pos = n
+            par_done = true
+        } else if needs_probe {
+            plan = compile_query(needle, o.mode, sep, text, o.exact)
+            if plan.impossible { return 0u64 }
+        }
+    }
+    let m: fuzzy.Matcher = fuzzy.Matcher.new(o.mode)
+    let slots = if par_done && stage_emit { [] } else { prepare_anchor_slots(plan) }
+    let slot_v: [fuzzy.AnchorSlot] = slots.view_of()
+    let groups: [GroupSpan] = plan.groups.view_of()
+    let specs: [TermSpec] = plan.specs.view_of()
+    let raw_n: [u8] = plan.raw.view_of()
+    let pos_buf: Vec<u64> = []
+    let ms: Vec<fuzzy.Matcher> = if par_done { [] } else { prepare_matchers(specs, o.mode) }
+    let (lo_n, alpha_n) = (plan.lo.view_of(), plan.alpha.view_of())
+    if !par_done && do_sort && n > 0 {
+        let init_cap = std.num.min(if use_heap { cap } else { n / 64 }, TOP_K_INIT_CAP)
+        hits = Vec.with_capacity(init_cap)
+    }
+    let has_fast = plan.single_ascii || plan.single_anchor_ascii || plan.driver_gi != std.u64.MAX
+    if !par_done && !(limit is .Some(0u64)) && has_fast {
+        if do_sort {
+            let (np, c) = collect_fast_sorted(text, plan, o.mode, sep,
+                Records { pos: 0u64, stop: n }, cap, slot_v, mut m, mut ms, mut hits)
+            pos = np; count = c
+        } else {
+            let (rem_lim, has_lim) = (limit ?? 0u64, limit is .Some)
+            let batch: Vec<fuzzy.ScanHit> = Vec.with_capacity(if has_lim { std.num.min(rem_lim, TOP_K_INIT_CAP) } else { TOP_K_INIT_CAP })
+            if stage_emit && stage.len() == 0u64 { stage = std.buf.filled<u8>(STAGE_CAP, 0u8) }
+            let sv: [u8] = std.buf.slice_mut<u8>(mut stage, 0u64, stage.len())
+            let is_drv: bool = plan.driver_gi != std.u64.MAX
+            let dti: u64 = if is_drv { groups[plan.driver_gi].start } else { 0u64 }
+            let (sb, sf) = if is_drv { (plan.driver_sb, plan.driver_sf) } else { plan_skip_info(plan) }
+            let drv_goal: fuzzy.MatchGoal = if !is_drv { goal } else if o.score && plan.driver_score { .Score } else { .Exists }
+            let skip_gi: u64 = if !o.score || plan.driver_score { plan.driver_gi } else { std.u64.MAX }
+            let dm: fuzzy.Matcher = fuzzy.Matcher.new(o.mode); let done: bool = false
+            while pos < n && !done {
+                batch.clear()
+                let take: u64 = if !is_drv && has_lim { std.num.min(rem_lim, TOP_K_INIT_CAP) } else { TOP_K_INIT_CAP }
+                let np: u64 = if is_drv { scan_spec_batch(mut dm, specs[dti], slot_v, dti, raw_n, lo_n, alpha_n, text, pos, n, sep, drv_goal, sb, sf, take, mut batch) }
+                    else { scan_spec_batch(mut m, specs[0], slot_v, 0u64, raw_n, lo_n, alpha_n, text, pos, n, sep, goal, sb, sf, take, mut batch) }
+                let keep: u64 = 0u64
+                if is_drv {
+                    for i in 0u64..batch.len() {
+                        let h: fuzzy.ScanHit = batch[i]
+                        if score_compiled(mut m, mut ms, groups, specs, slot_v, raw_n, lo_n, alpha_n, text, h.start, hit_match_end(h), o.score, skip_gi, plan.has_any_sk) is .Some(rest) {
+                            batch[keep] = fuzzy.ScanHit { start: h.start, len_cr: h.len_cr, score: if o.score && plan.driver_score { h.score + rest } else { rest } }
+                            keep += 1u64; count += 1u64
+                            if has_lim { rem_lim -= 1u64; if rem_lim == 0u64 { done = true; break } }
+                        }
+                    }
+                } else {
+                    keep = batch.len(); count += keep
+                    if has_lim && keep > 0u64 { rem_lim -= keep; if rem_lim == 0u64 { done = true } }
+                }
+                if keep > 0u64 {
+                    let eo: Vec<u64> = []
+                    if stage_emit && !o.score { emit_plain_stream(text, batch.view_of(), eo.view_of(), false, keep, sep == term_byte, term_byte, mut sv)? }
+                    else if stage_emit { emit_scored_stream(text, batch.view_of(), eo.view_of(), false, keep, 0i64, sep == term_byte, term_byte, mut sv)? }
+                    else { for i in 0u64..keep { let h: fuzzy.ScanHit = batch[i]; emit_compiled(mut out, o, mut m, groups, specs, slot_v, raw_n, text[h.start..hit_raw_end(h)], text[h.start..hit_match_end(h)], h.score, mut pos_buf); flush_if_full(mut out, stream)? } }
+                }
+                if done { pos = n; break }
+                if np == pos && batch.len() == 0u64 { break }; pos = np
+            }
+        }
+    }
+    if pos < n {
+        let cursor = Records { pos, stop: n }
+        while records_next_hit_with(mut cursor, text, plan, sep, goal, slot_v, mut m, mut ms) is .Some(h) {
+            if record_hit(text, h.start, hit_raw_end(h), hit_match_end(h), h.score, o, limit,
+                do_sort, use_heap, plain_emit, term_byte,
+                stream, groups, specs, slot_v, raw_n, mut m, mut hits, mut out, mut pos_buf, mut count)? { break }
+        }
+    }
+
+    if do_sort && (hits.len() > 0 || ord_opt is .Some) {
+        if ord_opt is .None && !use_heap && (!stage_emit || (!par_done && want_pack != 0u8)) {
+            ord_opt = bucket_order_mode(hits.view_of(), want_pack, mut score_high)
+        }
+        let has_ord: bool = ord_opt is .Some(_)
+        if !has_ord { hits.sort_unstable_by(|a: fuzzy.ScanHit, b: fuzzy.ScanHit| -> Ordering { if a.score != b.score { b.score.cmp(a.score) } else if hit_mlen(a) != hit_mlen(b) { hit_mlen(a).cmp(hit_mlen(b)) } else { a.start.cmp(b.start) } }) }
+        let ord_v: Vec<u64> = match ord_opt { .Some(v) => v, .None => [] }; let ord_s: [u64] = ord_v.view_of()
+        let avail: u64 = if has_ord { ord_s.len() } else { hits.len() }
+        let emit_n = match limit { .Some(lim) if avail > lim => lim, .Some(_) | .None => avail }
+        if stage_emit {
+            if stage.len() == 0u64 { stage = std.buf.filled<u8>(STAGE_CAP, 0u8) }
+            let sv: [u8] = std.buf.slice_mut<u8>(mut stage, 0u64, STAGE_CAP)
+            if !o.score { emit_plain_stream(text, hits.view_of(), ord_s, has_ord, emit_n, sep == term_byte, term_byte, mut sv)? }
+            else { emit_scored_stream(text, hits.view_of(), ord_s, has_ord, emit_n, score_high, sep == term_byte, term_byte, mut sv)? }
+        } else if plain_emit {
+            for i in 0..emit_n { let h: fuzzy.ScanHit = if has_ord { hits[ord_s[i]] } else { hits[i] }; out.push_bytes(text[h.start..hit_raw_end(h)]); out.push_byte(term_byte) }
+        } else { for i in 0..emit_n { let h: fuzzy.ScanHit = if has_ord { hits[ord_s[i]] } else { hits[i] }; emit_compiled(mut out, o, mut m, groups, specs, slot_v, raw_n, text[h.start..hit_raw_end(h)], text[h.start..hit_match_end(h)], h.score, mut pos_buf); flush_if_full(mut out, stream)? } }
+    }
+    if stream && out.len() > 0 { write_stdout_checked(out.view_of())?; out.clear() }
+    count
+}
+
+@derive(Copy)
+priv enum StdioMode {
+    Buffered,
+    NativeStream,
+    NativeFile { out_id: Option<std.sys.FileId> },
+}
+
+/// Stats an inherited raw descriptor (stdin or stdout) without closing it.
+priv fn stat_raw_fd(raw: i32) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if raw < 0i32 { return .None }
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let st: Option<std.sys.Stat> = (try std.sys.Fs.stat_fd(fd)).ok()
+    let _ = std.os.into_raw(move fd)
+    st
+}
+
+/// Whether input may alias a regular-file stdout. Fails closed when `stat_fd` failed or either
+/// regular file lacks a `FileId` (for example FAT32/exFAT).
+priv fn may_alias_regular(in_st: Option<std.sys.Stat>, out_id: Option<std.sys.FileId>) -> bool {
+    let .Some(s) = in_st else { return true }
+    if !(s.kind is .File) { return false }
+    match (s.file_id(), out_id) {
+        (.Some(a), .Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+priv linear enum StreamInput { Stdin, File { fd: std.os.Fd, label: str } }
+
+priv fn close_stream_input(move src: StreamInput) needs { std.sys.Fs } {
+    match move src { .Stdin => (), .File { fd, .. } => std.sys.Fs.close_quiet(move fd) }
+}
+
+priv fn read_stream_some(
+    src: StreamInput, mut buf: std.bytes.Bytes, max_bytes: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match src {
+        .Stdin => try { std.sys.Stdio.read_in_max(mut buf, max_bytes)? }
+            catch { e => fail e.with_path("<stdin>") },
+        .File { fd, label } => try { std.sys.Fs.read_some_max(fd, mut buf, max_bytes)? }
+            catch { e => fail e.with_path(label) },
+    }
+}
+
+/// Next whole-record span end in `data[pos..]`, capped at `max_bytes` save one oversized record.
+priv fn next_stream_span(data: [u8], pos: u64, sep: u8, max_bytes: u64) -> u64 {
+    let n = data.len()
+    if n - pos <= max_bytes { return n }
+    let hi = pos + max_bytes
+    if std.bytes.rfind_byte(data[pos..hi], sep) is .Some(rel) { return pos + rel + 1 }
+    let at = std.bytes.find_byte(data, hi, n, sep)
+    if at < n { at + 1 } else { n }
+}
+
+/// Drops `buf[0..cut]`, shrinking back to `STREAM_MAX_BYTES` after an oversized record.
+priv fn consume_stream_buf(mut buf: std.bytes.Bytes, cut: u64) {
+    let tail = buf.len() - cut
+    if buf.cap() > STREAM_MAX_BYTES * 2 && tail <= STREAM_MAX_BYTES {
+        let fresh = std.bytes.Bytes.with_capacity(STREAM_MAX_BYTES)
+        if tail > 0 { fresh.push_bytes(buf.view_of()[cut..buf.len()]) }
+        buf = move fresh
+    } else { buf.consume(cut) }
+}
+
+priv fn run_filter_chunk(
+    text: [u8], o: Options, limit: Option<u64>, mut out: std.bytes.Bytes, mut stage: buf<u8>,
+) -> u64 needs { std.tasks.Tasks, std.sys.Stdio } fails { OutFault } {
+    try { filter_chunk(text, o, limit, mut out, mut stage, true)? } catch {
+        std.sys.IoError { kind, .. } =>
+            if kind is .BrokenPipe { fail OutFault.BrokenPipe } else { fail OutFault.Io { kind } },
+    }
+}
+
+/// Streams `--no-sort` in reused whole-record chunks (256 KiB doubling to 4 MiB under `--limit`,
+/// jumping to 4 MiB otherwise), buffering to EOF first if input may alias native stdout.
+priv fn stream_nosort(
+    o: Options, stdio: StdioMode,
+) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { OutFault, std.sys.IoError } {
+    let in_st: Option<std.sys.Stat> = .None
+    let src: StreamInput = if o.has_file {
+        let eff_path = effective_path(o)
+        let label = eff_path.display_safe()
+        let fd = std.sys.Fs.open_os(eff_path, .Read)?
+        if stdio is .NativeFile { .. } { in_st = (try std.sys.Fs.stat_fd(fd)).ok() }
+        .File { fd, label }
+    } else {
+        if stdio is .NativeFile { .. } { in_st = stat_raw_fd(0i32) }
+        .Stdin
+    }
+    defer close_stream_input(move src)
+    let out = std.bytes.Bytes.with_capacity(std.io.STDOUT_BUFFER_BYTES)
+    let stage: buf<u8> = std.buf.new<u8>()
+    if stdio is .NativeFile { out_id } && may_alias_regular(in_st, out_id) {
+        let in_len = if in_st is .Some(s) && s.len < 1_073_741_824 { s.len } else { 0 }
+        let all = std.bytes.Bytes.with_capacity(std.io.STDOUT_BUFFER_BYTES + in_len)
+        while read_stream_some(src, mut all, std.u64.MAX)? > 0 {}
+        return run_filter_chunk(all.view_of(), o, o.limit, mut out, mut stage)? > 0
+    }
+    let sep: u8 = if o.read0 { 0 } else { '\n' }
+    let target: u64 = STAGE_CAP
+    let buf = std.bytes.Bytes.with_capacity(target)
+    let (scanned, rem, matched, eof) = (0u64, o.limit, false, false)
+    while !eof {
+        let want = if target > buf.len() { std.num.max(target - buf.len(), std.sys.READ_SPARE) }
+            else { STAGE_CAP }
+        if buf.cap() - buf.len() < want { buf.reserve(want) }
+        let goal_len = std.num.max(target, scanned + std.sys.READ_SPARE)
+        while buf.len() < goal_len {
+            let room = std.num.min(buf.cap(), goal_len) - buf.len()
+            if buf.len() > scanned && room < std.sys.READ_SPARE { break }
+            let max_read = if buf.len() < target { goal_len - buf.len() } else { STREAM_MAX_BYTES }
+            if read_stream_some(src, mut buf, max_read)? == 0 {
+                eof = true
+                break
+            }
+        }
+        let cut: u64 = if eof { buf.len() }
+            else if std.bytes.rfind_byte(buf.view_of()[scanned..buf.len()], sep) is .Some(rel) {
+                scanned + rel + 1
+            } else { 0 }
+        if cut == 0 { scanned = buf.len() }
+        let pos: u64 = 0
+        while pos < cut {
+            let end = next_stream_span(buf.view_of()[0..cut], pos, sep, STREAM_MAX_BYTES)
+            let got = run_filter_chunk(buf.view_of()[pos..end], o, rem, mut out, mut stage)?
+            if got > 0 {
+                matched = true
+                if rem is .Some(left) {
+                    if left == 0 || got >= left { return true }
+                    rem = .Some(left - got)
+                }
+            }
+            pos = end
+        }
+        if cut > 0 && !eof {
+            consume_stream_buf(mut buf, cut)
+            scanned = buf.len()
+        }
+        target = if rem is .Some { std.num.min(target * 2, STREAM_MAX_BYTES) }
+            else { STREAM_MAX_BYTES }
+    }
+    matched
+}
+
+priv fn write_help_or_version(text: str) needs { std.sys.Stdio } fails { OutFault } {
+    let ok: bool = try { std.sys.Stdio.write_out_or_broken_pipe(text)? } catch {
+        std.sys.IoError { kind, .. } => fail OutFault.Io { kind },
+    }
+    if !ok { fail OutFault.BrokenPipe }
+}
+
+priv fn run_options(
+    o: Options, stdio: StdioMode,
+) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { OutFault, std.sys.IoError } {
+    if o.task is .Help { text } { write_help_or_version(text)?; return 0 }
+    if o.task is .Version { write_help_or_version(VERSION)?; return 0 }
+    if o.task is .Completion { script } { write_help_or_version(script)?; return 0 }
+    if !o.sort && !(stdio is .Buffered) { return if stream_nosort(o, stdio)? { 0 } else { 1 } }
+    let buf: std.bytes.Bytes = read_all_bytes(o)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.io.STDOUT_BUFFER_BYTES)
+    let stage: buf<u8> = std.buf.new<u8>()
+    if run_filter_chunk(buf.view_of(), o, o.limit, mut out, mut stage)? > 0 { 0 } else { 1 }
+}
+
+priv fn exec_raw_words_with(
+    raw: [std.bytes.Bytes], stdio: StdioMode,
+) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let err: str = try { return run_options(parse_raw_args_from(raw)?, stdio)? } catch {
+        OutFault.BrokenPipe => return 0,
+        OutFault.Io { kind } => "bfzf: <stdout>: $kind",
+        RawFault.Usage => "bfzf: bad arguments; see bfzf --help",
+        RawFault.BadUtf8 { msg } => "bfzf: $msg",
+        std.sys.IoError { kind, path } => "bfzf: $path: $kind",
+    }
+    std.sys.Stdio.eprintln(err)
+    2
+}
+
+pub fn exec_raw_words(raw: [std.bytes.Bytes]) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    exec_raw_words_with(raw, .Buffered)
+}
+
+pub fn main() -> u8 {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess } {
+        std.sys.Process.ignore_sigpipe()
+        let raw_args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+        let out_st: Option<std.sys.Stat> =
+            if std.os.target() is .Wasm { .None } else { stat_raw_fd(1i32) }
+        match out_st {
+            .Some(s) if s.kind is .File =>
+                exec_raw_words_with(raw_args.view_of(), .NativeFile { out_id: s.file_id() }),
+            .Some(_) => exec_raw_words_with(raw_args.view_of(), .NativeStream),
+            .None => exec_raw_words(raw_args.view_of()),
+        }
+    }
+}

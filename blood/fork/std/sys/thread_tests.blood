@@ -1,0 +1,672 @@
+/// Tests for dedicated OS threads (`std.sys.Threads`, `std.sys.Thread<T>`, and `std.sys.ThreadId`).
+namespace std.sys.thread_tests
+
+priv linear struct LinearInput {
+    priv tag: u64,
+}
+
+priv linear struct LinearOutput {
+    priv value: u64,
+}
+
+priv fn consume_input(move input: LinearInput) -> u64 {
+    let LinearInput { tag } = move input
+    tag
+}
+
+priv fn consume_output(move output: LinearOutput) -> u64 {
+    let LinearOutput { value } = move output
+    value
+}
+
+@align(64)
+@derive(Copy, std.Eq)
+priv struct AlignedInput {
+    priv head: u64,
+    priv tail: u64,
+}
+
+@align(64)
+@derive(Copy, std.Eq)
+priv struct AlignedOutput {
+    priv first: u64,
+    priv second: u64,
+    priv third: u64,
+}
+
+@repr(C)
+@interior_mut
+priv struct StackScratch {
+    priv words: [u64; 512],
+}
+
+priv fn stack_scratch_addr(scratch: StackScratch) -> u64 = @intrinsic("atomic_addr");
+
+priv struct GateArgs {
+    priv gate: std.sync.Channel<u64>,
+    priv seed: u64,
+}
+
+priv struct FinishArgs {
+    priv gate: std.sync.Channel<u64>,
+    priv exiting: std.sync.Sink<u64>,
+}
+
+priv struct SelfJoinArgs {
+    priv handle_chan: std.sync.Channel<std.sys.Thread<()>>,
+    priv wait_sink: std.sync.Sink<u64>,
+}
+
+priv struct ChurnArgs {
+    priv index: u64,
+    priv deadline: u64,
+    priv shared_counter: std.sync.Shared<std.sync.Mutex<u64>>,
+    priv ready: std.sync.Sink<u64>,
+    priv gate: std.sync.Receiver<u64>,
+}
+
+priv struct ChurnOutput {
+    priv sum: u64,
+    priv cross: str,
+    priv gate_closed: bool,
+}
+
+priv fn remaining_ns(deadline: u64) -> u64 {
+    let now = std.perf.now_ns()
+    if now >= deadline { 0 } else { deadline - now }
+}
+
+priv fn run_churn_worker(move owned: ChurnArgs) -> ChurnOutput {
+    let ChurnArgs { index, deadline, shared_counter, ready, gate } = move owned
+    let _ = ready.send(index)
+    std.sync.Sink.release(move ready)
+    let gate_res = gate.recv_timeout(remaining_ns(deadline))
+    std.sync.Receiver.release(move gate)
+    let slab_small = std.Vec.filled<u8>(32, 0x5A)
+    let slab_mid = std.Vec.filled<u8>(64, 0xA5)
+    let boxed = std.Box.new(index + 1)
+    let raw_box = std.rt.box_alloc_16(0)
+    std.rt.box_free_16(raw_box)
+    let arena_sum = provide { std.mem.Arena } {
+        let block = std.slice.new(128, index)
+        block[0] + block[127]
+    }
+    std.sync.Shared.with_mutex(shared_counter, { mut count =>
+        count += 1
+    })
+    std.sync.Shared.release_mutex(move shared_counter)
+    let cross = "cross-thread-churn-payload-over-23"
+    cross.push("-bytes")
+    ChurnOutput {
+        sum: slab_small.len() + slab_mid.len() + boxed.get() + arena_sum,
+        cross,
+        gate_closed: gate_res is .Err(.Closed),
+    }
+}
+
+priv shareable service Multiplier {
+    fn factor() -> u64;
+}
+
+priv layer Multiplier.Seven: Multiplier {
+    fn factor() -> u64 { 7 }
+}
+
+priv service LocalOffset {
+    fn offset() -> u64;
+}
+
+priv layer LocalOffset.Fixed(amount: u64): LocalOffset {
+    fn offset() -> u64 { amount }
+}
+
+priv fn apply_local_stateful_offset(base: u64) -> u64 {
+    provide { LocalOffset.Fixed(5) } {
+        base + LocalOffset.offset()
+    }
+}
+
+priv fn named_double(move value: u64) -> u64 {
+    value * 2
+}
+
+priv fn forward_inner<A: ?Discard + std.Portable, T: ?Discard + std.Portable>(
+    move arg: A,
+    entry: (move A) -> T,
+) -> std.Result<std.sys.Thread<T>, std.sys.Thread.SpawnError<A>> needs { std.sys.Threads } {
+    std.sys.Thread.spawn(move arg, entry)
+}
+
+priv fn forward_outer<A: ?Discard + std.Portable, T: ?Discard + std.Portable>(
+    move arg: A,
+    entry: (move A) -> T,
+) -> std.Result<std.sys.Thread<T>, std.sys.Thread.SpawnError<A>> needs { std.sys.Threads } {
+    forward_inner(move arg, entry)
+}
+
+priv fn join_without_threads<T: ?Discard + std.Portable>(move handle: std.sys.Thread<T>) -> T {
+    std.sys.Thread.join(move handle)
+}
+
+priv fn spawn_ok<A: std.Portable, T: ?Discard + std.Portable>(
+    move arg: A,
+    options: std.sys.Thread.Options,
+    entry: (move A) -> T,
+) -> std.sys.Thread<T> needs { std.sys.Threads } fails { std.sys.IoError } {
+    match std.sys.Thread.spawn(move arg, options, entry) {
+        .Ok(handle) => handle,
+        .Err(err) => fail err.error,
+    }
+}
+
+@inline(never)
+priv fn spawn_gated_in_frame(
+    move gate: std.sync.Channel<u64>,
+    seed: u64,
+) -> std.sys.Thread<u64> needs { std.sys.Threads } fails { std.sys.IoError } {
+    let args = GateArgs { gate: move gate, seed }
+    match std.sys.Thread.spawn(move args, { move owned =>
+        let GateArgs { gate: child_gate, seed: child_seed } = move owned
+        let token = try { child_gate.recv()? } catch { std.sync.ChannelClosed => 0 }
+        std.sync.Channel.release(move child_gate)
+        child_seed + token
+    }) {
+        .Ok(handle) => handle,
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error } = move err
+            let GateArgs { gate: returned_gate, .. } = move arg
+            std.sync.Channel.release(move returned_gate)
+            fail error
+        }
+    }
+}
+
+priv const STACK_MIX: u64 = 0x9E37_79B9_7F4A_7C15
+
+@inline(never)
+@overflow(wrap)
+priv fn overwrite_stack(pattern: u64) -> u64 {
+    let scratch = StackScratch { words: [pattern; 512] }
+    let base = stack_scratch_addr(scratch)
+    for i: u64 in 0..512 {
+        std.rt.cell_store_at<u64>(base + i * 8, pattern ^ (i * STACK_MIX))
+    }
+    // Escape the buffer address through black_box and read back through it so the 4 KiB stack
+    // overwrite cannot be folded away into a scalar accumulator.
+    let opaque = std.u64.black_box(base)
+    let first = std.rt.cell_load_at<u64>(opaque)
+    let last = std.rt.cell_load_at<u64>(opaque + 511 * 8)
+    let _ = std.u64.black_box(stack_scratch_addr(scratch))
+    first ^ last
+}
+
+priv fn read_linux_thread_comm(name: str) -> str
+    needs { std.sys.Threads, std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let options = std.sys.Thread.Options { name: .Some(name.clone()) }
+    let handle = spawn_ok((), options, { move _unit =>
+        let read_res: std.Result<str, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.read_text("/proc/thread-self/comm")?)
+        } catch {
+            std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+            std.Malformed => .Err(std.sys.io_of(std.os.EINVAL, "/proc/thread-self/comm")),
+        }
+        read_res
+    })?
+    match std.sys.Thread.join(move handle) {
+        .Ok(text) => text,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn check_vm_spawn_enotsup() -> bool {
+    let denied = provide { std.sys.Threads.Denied } {
+        std.sys.Thread.spawn(LinearInput { tag: 91 }, { move input =>
+            LinearOutput { value: consume_input(move input) }
+        })
+    }
+    match denied {
+        .Ok(handle) => {
+            let _ = consume_output(std.sys.Thread.join(move handle))
+            false
+        }
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error } = move err
+            consume_input(move arg) == 91
+                && error.kind is .Other(code)
+                && code == std.os.ENOTSUP
+        }
+    }
+}
+
+priv const THREAD_SPAWN_VM_OK: bool = check_vm_spawn_enotsup()
+
+test "vm: Thread.spawn returns ENOTSUP and preserves linear arg" {
+    assert THREAD_SPAWN_VM_OK
+}
+
+test "Thread.spawn handles ZST, heap str, @align(64), and linear payloads" {
+    assert std.mem.align_of<AlignedInput>() == 64
+    assert std.mem.align_of<AlignedOutput>() == 64
+    provide { std.sys.Threads.Live } {
+        let unit_handle = spawn_ok((), std.sys.Thread.Options {}, { move _unit => () })?
+        let unit_out = std.sys.Thread.join(move unit_handle)
+        let _ = unit_out
+
+        let long_in = "parent-allocated-string-strictly-longer-than-23"
+        long_in.push("-bytes")
+        assert long_in.len() > 23
+        let str_handle = spawn_ok(move long_in, std.sys.Thread.Options {}, { move text =>
+            let reply = "child-allocated-reply-strictly-longer-than-23-bytes:"
+            reply.push(text)
+            reply
+        })?
+        let long_out = std.sys.Thread.join(move str_handle)
+        assert long_out == "child-allocated-reply-strictly-longer-than-23-bytes:parent-allocated-string-strictly-longer-than-23-bytes"
+
+        let aligned_in = AlignedInput { head: 0x1122_3344_5566_7788, tail: 0x99AA_BBCC_DDEE_FF00 }
+        let aligned_handle = spawn_ok(aligned_in, std.sys.Thread.Options {}, { move item =>
+            AlignedOutput { first: item.head, second: item.tail, third: item.head ^ item.tail }
+        })?
+        let aligned_out = std.sys.Thread.join(move aligned_handle)
+        assert aligned_out == AlignedOutput {
+            first: 0x1122_3344_5566_7788,
+            second: 0x99AA_BBCC_DDEE_FF00,
+            third: 0x1122_3344_5566_7788 ^ 0x99AA_BBCC_DDEE_FF00,
+        }
+
+        let small_to_aligned = spawn_ok(7u64, std.sys.Thread.Options {}, { move n =>
+            AlignedOutput { first: n, second: n + 1, third: n + 2 }
+        })?
+        assert std.sys.Thread.join(move small_to_aligned) == AlignedOutput { first: 7, second: 8, third: 9 }
+
+        match std.sys.Thread.spawn(LinearInput { tag: 37 }, { move input =>
+            LinearOutput { value: consume_input(move input) + 5 }
+        }) {
+            .Ok(handle) => assert consume_output(std.sys.Thread.join(move handle)) == 42,
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, error } = move err
+                let _ = consume_input(move arg)
+                fail error
+            }
+        }
+    }
+}
+
+test "Thread.spawn survives caller frame return and stack overwrite before child finishes" {
+    provide { std.sys.Threads.Live } {
+        let gate = std.sync.Channel.new<u64>(1)
+        let sink = gate.sink()
+        defer std.sync.Sink.release(move sink)
+        let handle = spawn_gated_in_frame(move gate, 1000)?
+        let pattern: u64 = 0xDEAD_BEEF_CAFE_BABE
+        let expected = pattern ^ (pattern ^ std.u64.wrapping_mul(511, STACK_MIX))
+        assert overwrite_stack(pattern) == expected
+        assert sink.send(234) is .Ok
+        assert std.sys.Thread.join(move handle) == 1234
+    }
+}
+
+test "Thread.spawn supports named fn, 2-hop forwarding, Arena, and stateless shareable service" {
+    provide { std.sys.Threads.Live, Multiplier.Seven, LocalOffset.Fixed(99) } {
+        let named = match std.sys.Thread.spawn(21u64, std.sys.Thread.Options {}, named_double) {
+            .Ok(handle) => handle,
+            .Err(err) => fail err.error,
+        }
+        assert std.sys.Thread.join(move named) == 42
+
+        let forwarded = match forward_outer(LinearInput { tag: 13 }, { move input =>
+            consume_input(move input) * 3
+        }) {
+            .Ok(handle) => handle,
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, error } = move err
+                let _ = consume_input(move arg)
+                fail error
+            }
+        }
+        assert std.sys.Thread.join(move forwarded) == 39
+
+        let arena_handle = provide { std.mem.Arena } {
+            let outer = std.slice.new<u64>(8, 3)
+            let seed = outer[0]
+            match std.sys.Thread.spawn(seed, { move base =>
+                provide { std.mem.Arena } {
+                    let scratch = std.slice.new<u64>(256, 0)
+                    for i: u64 in 0..256 {
+                        scratch[i] = base + i
+                    }
+                    let total: u64 = 0
+                    for i: u64 in 0..256 {
+                        total += scratch[i]
+                    }
+                    total
+                }
+            }) {
+                .Ok(handle) => handle,
+                .Err(err) => fail err.error,
+            }
+        }
+        assert std.sys.Thread.join(move arena_handle) == 256 * 3 + (255 * 256) / 2
+
+        let service_handle = spawn_ok(6u64, std.sys.Thread.Options {}, { move value =>
+            apply_local_stateful_offset(value * Multiplier.factor())
+        })?
+        assert LocalOffset.offset() == 99
+        assert std.sys.Thread.join(move service_handle) == 47
+    }
+}
+
+test "Thread.spawn failure paths preserve linear arg and join works under Threads.Denied" {
+    let denied = provide { std.sys.Threads.Denied } {
+        std.sys.Thread.spawn(LinearInput { tag: 101 }, { move input =>
+            consume_input(move input)
+        })
+    }
+    match denied {
+        .Ok(handle) => {
+            let _ = std.sys.Thread.join(move handle)
+            assert false
+        }
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error } = move err
+            assert consume_input(move arg) == 101
+            assert error.kind is .Denied
+        }
+    }
+
+    let bad_options = [
+        std.sys.Thread.Options { stack_bytes: .Some(0) },
+        std.sys.Thread.Options { name: .Some("ab\0cd") },
+        std.sys.Thread.Options { name: .Some("0123456789abcdef\0tail") },
+        std.sys.Thread.Options { stack_bytes: .Some(std.u64.MAX) },
+        std.sys.Thread.Options { stack_bytes: .Some(std.u64.MAX - 1) },
+    ]
+    provide { std.sys.Threads.Live } {
+        for i in 0..bad_options.len() {
+            let expected = 200 + i
+            let res = std.sys.Thread.spawn(LinearInput { tag: expected }, bad_options[i], { move input =>
+                consume_input(move input)
+            })
+            match res {
+                .Ok(handle) => {
+                    let _ = std.sys.Thread.join(move handle)
+                    assert false
+                }
+                .Err(err) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move err
+                    assert consume_input(move arg) == expected
+                    assert error.kind is .Invalid
+                }
+            }
+        }
+
+        let live = spawn_ok(55u64, std.sys.Thread.Options {}, { move value => value + 1 })?
+        let joined = provide { std.sys.Threads.Denied } {
+            join_without_threads(move live)
+        }
+        assert joined == 56
+    }
+}
+
+test "Thread.Options supports custom stack sizes, derives, and UTF-8 name truncation" {
+    let opts = std.sys.Thread.Options { name: .Some("worker"), stack_bytes: .Some(262144) }
+    let copy = opts.clone()
+    assert opts == copy
+    let shown = ""
+    std.Show.show(opts, mut shown)
+    assert shown.len() > 0
+
+    let stacks: [u64; 3] = [4096, 20000, 262144 + 13]
+    provide { std.sys.Threads.Live } {
+        for i in 0..stacks.len() {
+            let cfg = std.sys.Thread.Options { stack_bytes: .Some(stacks[i]) }
+            let handle = spawn_ok(i, cfg, { move n => n + 10 })?
+            assert std.sys.Thread.join(move handle) == i + 10
+        }
+    }
+
+    if std.os.target() is .Linux {
+        provide { std.sys.Threads.Live, std.sys.SystemFs } {
+            assert read_linux_thread_comm("blood-worker")? == "blood-worker\n"
+            assert read_linux_thread_comm("0123456789abcdé")? == "0123456789abcd\n"
+            assert read_linux_thread_comm("0123456789abc€")? == "0123456789abc\n"
+            assert read_linux_thread_comm("0123456789ab€")? == "0123456789ab€\n"
+            assert read_linux_thread_comm("0123456789abc😀")? == "0123456789abc\n"
+        }
+    }
+}
+
+test "ThreadId has 8-byte Option niche, stays unique, and implements Eq/Ord/Hash/Show" {
+    assert std.mem.size_of<std.sys.ThreadId>() == 8
+    assert std.mem.size_of<std.Option<std.sys.ThreadId>>() == 8
+
+    provide { std.sys.Threads.Live } {
+        let seen: std.Map<std.sys.ThreadId, u64> = std.Map.new()
+        let first_handle = spawn_ok(1u64, std.sys.Thread.Options {}, { move n => n })?
+        let first_id = first_handle.id()
+        assert std.sys.Thread.join(move first_handle) == 1
+        seen.insert(first_id, 1)
+
+        let second_handle = spawn_ok(2u64, std.sys.Thread.Options {}, { move n => n })?
+        let second_id = second_handle.id()
+        assert std.sys.Thread.join(move second_handle) == 2
+        assert first_id == first_id
+        assert first_id != second_id
+        assert std.Ord.cmp(first_id, first_id) is .Equal
+        assert std.Ord.cmp(first_id, second_id) is .Less
+        assert std.Ord.cmp(second_id, first_id) is .Greater
+        assert !seen.contains(second_id)
+        seen.insert(second_id, 2)
+        assert seen.get_cloned(first_id) == .Some(1)
+        assert seen.get_cloned(second_id) == .Some(2)
+
+        let first_text = ""
+        let second_text = ""
+        std.Show.show(first_id, mut first_text)
+        std.Show.show(second_id, mut second_text)
+        assert first_text.len() > 0
+        assert first_text != second_text
+    }
+}
+
+test "Thread.is_finished transitions from false to true after child finishes" {
+    provide { std.sys.Threads.Live } {
+        let gate = std.sync.Channel.new<u64>(1)
+        let gate_sink = gate.sink()
+        let exiting = std.sync.Channel.new<u64>(1)
+        let exiting_sink = exiting.sink()
+        let args = FinishArgs { gate: move gate, exiting: move exiting_sink }
+        let handle = match std.sys.Thread.spawn(move args, { move owned =>
+            let FinishArgs { gate, exiting } = move owned
+            let val = try { gate.recv()? } catch { std.sync.ChannelClosed => 0 }
+            std.sync.Channel.release(move gate)
+            let _ = exiting.send(1)
+            std.sync.Sink.release(move exiting)
+            val
+        }) {
+            .Ok(thread) => thread,
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, error } = move err
+                let FinishArgs { gate, exiting: child_exiting } = move arg
+                std.sync.Channel.release(move gate)
+                std.sync.Sink.release(move child_exiting)
+                std.sync.Sink.release(move gate_sink)
+                std.sync.Channel.release(move exiting)
+                fail error
+            }
+        }
+        assert !handle.is_finished()
+        assert gate_sink.send(77) is .Ok
+        std.sync.Sink.release(move gate_sink)
+        assert exiting.recv_timeout(10_000_000_000) is .Ok(1)
+        std.sync.Channel.release(move exiting)
+
+        let deadline = std.perf.now_ns() + 5_000_000_000
+        while !handle.is_finished() && std.perf.now_ns() < deadline {
+            std.rt.pool_yield_now()
+        }
+        assert handle.is_finished()
+        assert std.sys.Thread.join(move handle) == 77
+    }
+}
+
+test "Thread.spawn and join allocation and teardown stress across 120 threads" {
+    let batch_count: u64 = 10
+    let batch_size: u64 = 12
+    let counter = std.sync.Shared.new_mutex<u64>(0)
+    let seen_ids = std.Set.with_capacity<std.sys.ThreadId>(batch_count * batch_size)
+    let spawn_error: std.Option<std.sys.IoError> = .None
+    let total: u64 = 0
+    provide { std.sys.Threads.Live } {
+        for batch in 0..batch_count {
+            let deadline = std.perf.now_ns() + 15_000_000_000
+            let ready_chan = std.sync.Channel.new<u64>(batch_size)
+            // Keep one parent sink alive across the spawn loop so an early child releasing its sink
+            // cannot close `ready_chan` before later siblings are spawned.
+            let ready_sink = ready_chan.sink()
+            let gate_chan = std.sync.Channel.new<u64>(1)
+            let gate_sink = gate_chan.sink()
+            let (handles, batch_err) = gate_chan.with_receiver { gate_rx =>
+                let spawned = std.Vec.with_capacity<std.sys.Thread<ChurnOutput>>(batch_size)
+                let err_out: std.Option<std.sys.IoError> = .None
+                for offset in 0..batch_size {
+                    let index = batch * batch_size + offset
+                    let args = ChurnArgs {
+                        index,
+                        deadline,
+                        shared_counter: counter.share(),
+                        ready: ready_sink.share(),
+                        gate: gate_rx.share(),
+                    }
+                    match std.sys.Thread.spawn(
+                        move args,
+                        std.sys.Thread.Options {},
+                        run_churn_worker,
+                    ) {
+                        .Ok(thread) => spawned.push(move thread),
+                        .Err(err) => {
+                            let std.sys.Thread.SpawnError { arg, error } = move err
+                            let ChurnArgs { shared_counter, ready, gate, .. } = move arg
+                            std.sync.Shared.release_mutex(move shared_counter)
+                            std.sync.Sink.release(move ready)
+                            std.sync.Receiver.release(move gate)
+                            err_out = .Some(error)
+                            break
+                        }
+                    }
+                }
+                (move spawned, err_out)
+            }
+            std.sync.Sink.release(move ready_sink)
+
+            // Wait until every thread in the batch is live before opening the gate so allocation,
+            // mutex contention, and teardown overlap across all `batch_size` threads.
+            let spawned_count = handles.len()
+            let acked: u64 = 0
+            if batch_err is .None {
+                for _i in 0..spawned_count {
+                    let rem = remaining_ns(deadline)
+                    if rem == 0 { break }
+                    match ready_chan.recv_timeout(rem) {
+                        .Ok => acked += 1,
+                        .Err => break,
+                    }
+                }
+            }
+            gate_sink.close()
+            std.sync.Sink.release(move gate_sink)
+
+            let joined: u64 = 0
+            let all_gate_closed = true
+            let all_cross_ok = true
+            let all_ids_unique = true
+            for handle in move handles {
+                let id = handle.id()
+                if !seen_ids.insert(id) { all_ids_unique = false }
+                let out = std.sys.Thread.join(move handle)
+                if !out.gate_closed { all_gate_closed = false }
+                if out.cross != "cross-thread-churn-payload-over-23-bytes" {
+                    all_cross_ok = false
+                }
+                total += out.sum
+                joined += 1
+            }
+            std.sync.Channel.release(move gate_chan)
+            std.sync.Channel.release(move ready_chan)
+
+            if batch_err is .Some(error) {
+                spawn_error = .Some(error)
+                break
+            }
+            assert spawned_count == batch_size
+            assert acked == batch_size
+            assert joined == batch_size
+            assert all_gate_closed
+            assert all_cross_ok
+            assert all_ids_unique
+        }
+    }
+    let final_count = std.sync.Shared.with_mutex(counter, { mut count => count })
+    std.sync.Shared.release_mutex(move counter)
+    if spawn_error is .Some(error) { fail error }
+    assert seen_ids.len() == batch_count * batch_size
+    // Each iteration contributes 32 + 64 + (i + 1) + 2*i = 97 + 3*i for i in 0..120.
+    assert total == 120 * 97 + 3 * (119 * 120) / 2
+    assert final_count == 120
+}
+
+test "Thread.join on self via Channel traps with TRAP_DEADLOCK" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_kind(.Deadlock, { =>
+            provide { std.sys.Threads.Live } {
+                let handle_chan = std.sync.Channel.new<std.sys.Thread<()>>(1)
+                let handle_sink = handle_chan.sink()
+                let wait_chan = std.sync.Channel.new<u64>(1)
+                let wait_sink = wait_chan.sink()
+                let args = SelfJoinArgs { handle_chan: move handle_chan, wait_sink: move wait_sink }
+                match std.sys.Thread.spawn(move args, { move owned =>
+                    let SelfJoinArgs { handle_chan, wait_sink } = move owned
+                    let got: std.Option<std.sys.Thread<()>> = try {
+                        .Some(handle_chan.recv()?)
+                    } catch {
+                        std.sync.ChannelClosed => .None,
+                    }
+                    std.sync.Channel.close_drain(move handle_chan, { move extra =>
+                        std.sys.Thread.join(move extra)
+                    })
+                    match move got {
+                        .Some(self_handle) => std.sys.Thread.join(move self_handle),
+                        .None => (),
+                    }
+                    let _ = wait_sink.try_send(1)
+                    std.sync.Sink.release(move wait_sink)
+                }) {
+                    .Ok(handle) => {
+                        match handle_sink.send(move handle) {
+                            .Ok => (),
+                            .Err(send_err) => match send_err {
+                                .Full(item) | .Closed(item) => std.sys.Thread.join(move item),
+                            },
+                        }
+                        std.sync.Sink.release(move handle_sink)
+                        let _ = try { wait_chan.recv()? } catch { std.sync.ChannelClosed => 0 }
+                        std.sync.Channel.release(move wait_chan)
+                    }
+                    .Err(err) => {
+                        let std.sys.Thread.SpawnError { arg, .. } = move err
+                        let SelfJoinArgs { handle_chan, wait_sink } = move arg
+                        std.sync.Channel.close_drain(move handle_chan, { move extra =>
+                            std.sys.Thread.join(move extra)
+                        })
+                        std.sync.Sink.release(move wait_sink)
+                        std.sync.Sink.release(move handle_sink)
+                        std.sync.Channel.release(move wait_chan)
+                    }
+                }
+            }
+        })
+    }
+}

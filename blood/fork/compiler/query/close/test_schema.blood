@@ -1,0 +1,228 @@
+/// Test purity tiers, reachability cones, and per-test case-plan schemas shared across
+/// `blood.query`, the V1 conductor, `blood.runner`, `blood.emit`, and `blood.drive`.
+namespace blood.query;
+/// Whether a test's reachable cone is pure (`needs {}`) and eligible for `Key.TestVerdict`.
+/// The cache projection of `TestTier`: run-dependent and host-effectful tests are impure.
+@derive(Eq, std.Hash, bind.Pack, Copy)
+pub enum TestPurity { Pure, Impure }
+
+/// The tier a test cone is proved at, from the compiler's own facts — `FactsSig.deterministic`,
+/// the `Cap` a row's services declare, and `Layer.ambient_caps` — never from a name list.
+@derive(Eq, std.Hash, bind.Pack, Copy)
+pub enum TestTier {
+    /// Tier 0: deterministic, no capability, no target read. The BIR VM answers it once on any
+    /// host and any target, so its verdict is cached without a target.
+    Pure
+    /// Tier 1: deterministic and capable of no ambient capability, but it reads the target
+    /// (`size_of`, `align_of`, `target_linux`): cached once for every box building that target.
+    TargetPure
+    /// Tier 2: deterministic code asking for `Fs`/`Clock`/`Random` through a layer whose
+    /// `ambient_caps` is 0, so an in-process implementation of the capability answers it.
+    Sandboxed
+    /// A host read, foreign service or ambient capability requires native execution.
+    /// The verdict is never sealed into `ReceiptBank`.
+    HostEffectful
+    /// A VM step counter or native memory operation in the standard library. Run natively
+    /// by default, but let VM-only cases take the portable branch. Never cache either verdict.
+    RunDependent
+}
+
+pub fn TestTier.rank(t: TestTier) -> u8 {
+    match t { TestTier.Pure => 0u8, TestTier.TargetPure => 1u8, TestTier.Sandboxed => 2u8, TestTier.RunDependent => 3u8, TestTier.HostEffectful => 4u8 }
+}
+
+/// The worse of two tiers: a cone is as effectful as the most effectful row it reaches.
+pub fn TestTier.worst(a: TestTier, b: TestTier) -> TestTier { if b.rank() > a.rank() { b } else { a } }
+
+pub fn TestTier.purity(t: TestTier) -> TestPurity { if t.cacheable() { TestPurity.Pure } else { TestPurity.Impure } }
+
+pub fn TestTier.cacheable(t: TestTier) -> bool { !(t is TestTier.RunDependent | TestTier.HostEffectful) }
+
+/// The `UnitFlags` bits one tier sets, so a close holding only `UnitSummary`s (`q_close`) folds
+/// the same classification the driver made from signatures.
+pub fn TestTier.flags(t: TestTier) -> u8 {
+    match t {
+        TestTier.Pure => 0u8
+        TestTier.TargetPure => UNIT_FLAG_TARGET_ABI
+        TestTier.Sandboxed => UNIT_FLAG_SANDBOX_CAP
+        TestTier.RunDependent => UNIT_FLAG_RUN_DEPENDENT
+        TestTier.HostEffectful => UNIT_FLAG_PROCESS
+    }
+}
+
+pub fn TestTier.from_flags(bits: u8) -> TestTier {
+    if (bits & (UNIT_FLAG_PROCESS | UNIT_FLAG_CCALL)) != 0u8 { TestTier.HostEffectful }
+    else if (bits & UNIT_FLAG_RUN_DEPENDENT) != 0u8 { TestTier.RunDependent }
+    else if (bits & UNIT_FLAG_SANDBOX_CAP) != 0u8 { TestTier.Sandboxed }
+    else if (bits & UNIT_FLAG_TARGET_ABI) != 0u8 { TestTier.TargetPure }
+    else { TestTier.Pure }
+}
+
+/// Per-test reachability cone digest for `RootSpec.Tests`.
+@derive(Eq, std.Hash, bind.Pack, Copy)
+pub struct TestConeSpec {
+    test_def: blood.ingest.Lineage
+    purity: TestPurity
+    cone_obj_digest: blood.Hash
+    /// The proved tier; `purity` is its cache projection, never a second classification.
+    tier: TestTier = TestTier.Pure
+    /// The target a tier 1 or 2 verdict is proved for (`target_key` of its triple); zero for
+    /// tier 0, which every target answers. A hash, not the text, so a cone stays a plain copy.
+    target: blood.Hash = blood.Hash { a: 0u64, b: 0u64, c: 0u64, d: 0u64 }
+    /// The native link the batch that proved this verdict linked: `native_link_digest` of the
+    /// package C the tests reach, zero when they link none. `verdict_key` folds it, so editing a
+    /// `.c`, `.m` or header file misses every pass the old link proved.
+    native: blood.Hash = blood.Hash { a: 0u64, b: 0u64, c: 0u64, d: 0u64 }
+}
+
+/// The identity a target triple hashes to in a verdict key. Zero is the "every target" value and
+/// no real target hashes to it, so tier 0 keys zero and tiers 1-2 key the triple they were closed
+/// for.
+priv fn target_key(target: str) -> blood.Hash {
+    let out: Vec<u8> = Vec.with_capacity_u8(target.len + 10u64)
+    bind.Pack.pack(target, mut out.items)
+    blood.digest("b2.test.target.v1", out.view_of())
+}
+
+/// One cone from its proven tier: `purity` and `target` are derived here, so a cone cannot state
+/// a tier and a purity that disagree, and a tier 0 cone keys zero because every target answers it.
+pub fn TestConeSpec.of(tier: TestTier, target: str, test_def: blood.ingest.Lineage, cone_obj_digest: blood.Hash) -> TestConeSpec {
+    TestConeSpec { test_def, purity: tier.purity(), cone_obj_digest, tier, target: if tier is TestTier.Pure { blood.zero_hash() } else { target_key(target) } }
+}
+
+/// A call graph cannot see implicit runtime calls or the runner's dispatch ABI.
+pub fn TestConeSpec.with_runtime(cone: TestConeSpec, runtime: blood.Hash, plan: TestCasePlan) -> TestConeSpec {
+    let buf: Vec<u8> = []
+    bind.Pack.pack(cone.cone_obj_digest, mut buf.items)
+    bind.Pack.pack(runtime, mut buf.items)
+    bind.Pack.pack(plan, mut buf.items)
+    TestConeSpec { cone_obj_digest: blood.digest("b2.test.cone.rt.v4", buf.view_of()), ..cone }
+}
+
+/// Default ring size for seeded tests (`0..TEST_SEED_RING_LEN`).
+pub const TEST_SEED_RING_LEN: u64 = 8u64
+
+/// Maximum packed 64-bit tape-draw words past `seed: u64` in one `SeedRing` plan
+/// (mirrors `blood.link.TEST_DISPATCH_MAX_DRAW_WORDS`).
+pub const TEST_CASE_MAX_WIDTHS: u64 = blood.link.TEST_DISPATCH_MAX_DRAW_WORDS.to_u64()
+
+/// Maximum byte length of a `[u8; len]` report-ABI parameter accepted by `case_push_bytes_widths`
+/// (mirrors `blood.link.TEST_DISPATCH_BYTES_MAX_LEN`).
+pub const TEST_CASE_BYTES_MAX_LEN: u32 = blood.link.TEST_DISPATCH_BYTES_MAX_LEN
+
+/// Case-generation contract for one test across VM, `blood sim`, and native execution:
+/// - `Single`: unseeded test (0 params, or non-`u64` report-ABI words zero-filled by dispatch).
+/// - `SeedRing`: `(seed: u64, ...)` test executed across `0..ring` with parameter words past
+///   `seed` drawn from `std.tape.fresh(seed)` at `widths`.
+@derive(Eq, std.Hash, bind.Pack)
+pub enum TestCaseKind {
+    Single
+    SeedRing { ring: u64, widths: Vec<u64> }
+}
+
+/// Complete per-test case plan shared across VM routing, native child dispatch, and cached batches.
+@derive(Eq, std.Hash, bind.Pack)
+pub struct TestCasePlan {
+    kind: TestCaseKind
+    has_tape: bool = false
+    uses_fibers: bool = false
+    vm_safe: bool = false
+}
+
+/// Lineage-keyed `TestCasePlan` row persisted in `ClosedBundle`, `LinkCacheDetail`, and
+/// `CachedTestBatch` so pick-order vs sorted-lineage-order remapping never shifts case plans.
+@derive(Eq, std.Hash, bind.Pack)
+pub struct TestCasePlanRow {
+    test_def: blood.ingest.Lineage
+    plan: TestCasePlan
+}
+
+pub fn TestCasePlan.single() -> TestCasePlan {
+    TestCasePlan { kind: TestCaseKind.Single }
+}
+
+pub fn TestCasePlan.seeded(move widths: Vec<u64>, has_tape: bool) -> TestCasePlan {
+    TestCasePlan { kind: TestCaseKind.SeedRing { ring: TEST_SEED_RING_LEN, widths }, has_tape }
+}
+
+/// Whether `p` has no native dispatch form and must run on the BIR VM: fiber tests,
+/// synthetic single-case plans carrying a tape, and taped tests with extra scalar/byte
+/// widths past the leading `u64` seed (the native `-p` loop takes only `(seed, tape)`).
+pub fn TestCasePlan.vm_only(p: TestCasePlan) -> bool {
+    if p.uses_fibers { return true }
+    if !p.has_tape { return false }
+    match p.kind {
+        .SeedRing { widths, .. } => widths.len() != 0u64
+        .Single => true
+    }
+}
+
+/// Whether `p` is cleared to execute in the BIR VM even when its conservative tier is
+/// `HostEffectful`: a VM-safe fiber test, or a taped test whose reachable call graph stops
+/// at VM-safe runtime boundaries (still subject to `!process` in the runner).
+pub fn TestCasePlan.runs_in_vm(p: TestCasePlan) -> bool {
+    p.uses_fibers || (p.has_tape && p.vm_safe)
+}
+
+/// Tape draw width for one non-float report-ABI scalar parameter past `seed: u64`.
+pub fn case_scalar_width(scalar: compiler.BirScalar) -> Option<u64> {
+    let row = compiler.scalar_row(scalar)
+    if row.float { Option<u64>.None }
+    else if row.bits >= 64 { Option.Some(std.u64.MAX) }
+    else { Option.Some(1u64 << row.bits) }
+}
+
+/// Append tape draw widths for a `[u8; len]` report-ABI parameter (`len / 8` full 64-bit words
+/// plus one `(len % 8) * 8`-bit tail word when `len % 8 != 0`). Returns `false` without modifying
+/// `widths` when `len > TEST_CASE_BYTES_MAX_LEN` or appending those words would exceed
+/// `TEST_CASE_MAX_WIDTHS`.
+pub fn case_push_bytes_widths(mut widths: Vec<u64>, len: u32) -> bool {
+    if len > TEST_CASE_BYTES_MAX_LEN { return false }
+    let full = len / 8u32
+    let rem = len % 8u32
+    let add = full.to_u64() + (if rem > 0u32 { 1u64 } else { 0u64 })
+    if widths.len() > TEST_CASE_MAX_WIDTHS || add > TEST_CASE_MAX_WIDTHS - widths.len() {
+        return false
+    }
+    for _k: u32 in 0u32..full { widths.push(std.u64.MAX) }
+    if rem > 0u32 { widths.push(1u64 << (rem.to_u64() * 8u64)) }
+    true
+}
+
+priv fn case_plan_single(has_tape: bool) -> TestCasePlan {
+    if has_tape { TestCasePlan { has_tape: true, ..TestCasePlan.single() } } else { TestCasePlan.single() }
+}
+
+/// Derive a test's `TestCasePlan` from its report-ABI `DispatchArg` signature.
+/// `blood.link.dispatch_args` refuses over-cap signatures with `LinkStop.BadTestArg` before
+/// planning; as defense in depth for synthetic `DispatchArg` lists, rejected signatures return
+/// `TestCaseKind.Single` while preserving `has_tape` whenever any `DispatchArg.Tape` is present
+/// so `selected_span` and `vm_only` never drop a tape requirement.
+pub fn case_plan_from_dispatch_args(args: Vec<blood.link.DispatchArg>) -> TestCasePlan {
+    let any_tape = for a in args { if a is blood.link.DispatchArg.Tape { .. } { break true } } else { false }
+    let n = args.len()
+    if n == 0u64 || !(args[0] is blood.link.DispatchArg.Word { scalar: compiler.BirScalar.U64 }) {
+        return case_plan_single(any_tape)
+    }
+    let widths: Vec<u64> = []
+    for i in 1u64..n {
+        match args[i] {
+            blood.link.DispatchArg.Word { scalar } => {
+                let Option.Some(w) = case_scalar_width(scalar) else { return case_plan_single(any_tape) }
+                if widths.len() >= TEST_CASE_MAX_WIDTHS { return case_plan_single(any_tape) }
+                widths.push(w)
+            }
+            blood.link.DispatchArg.Flag => {
+                if widths.len() >= TEST_CASE_MAX_WIDTHS { return case_plan_single(any_tape) }
+                widths.push(2u64)
+            }
+            blood.link.DispatchArg.Bytes { len } => {
+                if !case_push_bytes_widths(mut widths, len) { return case_plan_single(any_tape) }
+            }
+            blood.link.DispatchArg.Tape { .. } => {
+                if i + 1u64 != n { return case_plan_single(any_tape) }
+            }
+        }
+    }
+    TestCasePlan.seeded(move widths, any_tape)
+}

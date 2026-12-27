@@ -1,0 +1,279 @@
+/// Per-call handles, bounded response queues and the client response state machine.
+namespace grpc;
+
+@derive(Copy, Eq, Show)
+pub struct CallSender { priv stream: u32, priv nonce: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct CallReceiver { priv stream: u32, priv nonce: u64 }
+
+pub fn CallSender.stream_id(s: CallSender) -> u32 { s.stream }
+pub fn CallReceiver.stream_id(r: CallReceiver) -> u32 { r.stream }
+
+/// Result of a unary RPC: one decoded envelope payload plus its metadata.
+pub struct UnaryReply {
+    pub payload: Vec<u8>,
+    pub headers: Metadata,
+    pub trailers: Metadata,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CallPhase {
+    Open,
+    Finished,
+    Cancelled,
+}
+
+/// Whether the client request side of a stream remains open for more messages
+/// or has been ended (`END_STREAM`).
+@derive(Copy, Eq, Show)
+pub enum RequestState {
+    Open,
+    HalfClosed,
+}
+
+/// One active RPC stream. The channel owns these in a table keyed by HTTP/2 stream id;
+/// handles are lightweight ids. Queues are bounded in both message count and bytes.
+pub struct CallState {
+    pub id: u32,
+    pub deadline: u64,
+    pub send_open: bool,
+    pub request_end_sent: bool,
+    pub phase: CallPhase,
+    pub wire_reset_sent: bool = false,
+    pub have_headers: bool,
+    pub http_status: u16,
+    pub content_type: ContentType = .Unsupported,
+    pub response_encoding: Compression = .Identity,
+    pub headers: Metadata,
+    pub trailers: Metadata,
+    pub status: Option<Status> = .None,
+    pub deframer: Deframer,
+    priv queue: Vec<Vec<u8>> = [],
+    priv queue_head: u64 = 0,
+    priv queued_bytes: u64 = 0,
+    pub max_messages: u64,
+    pub max_bytes: u64,
+    pub limits: EnvelopeLimits,
+    pub request_encoding: Compression,
+}
+
+pub fn CallState.new(id: u32, deadline: u64, request_encoding: Compression,
+    limits: EnvelopeLimits, max_messages: u64, max_bytes: u64) -> CallState {
+    CallState {
+        id,
+        deadline,
+        send_open: true,
+        request_end_sent: false,
+        phase: .Open,
+        wire_reset_sent: false,
+        have_headers: false,
+        http_status: 0,
+        content_type: .Unsupported,
+        response_encoding: .Identity,
+        headers: Metadata.new(),
+        trailers: Metadata.new(),
+        status: .None,
+        deframer: Deframer.new(.Identity, limits),
+        queue: [],
+        queue_head: 0,
+        queued_bytes: 0,
+        max_messages,
+        max_bytes,
+        limits,
+        request_encoding,
+    }
+}
+
+priv fn CallState.clear_queue(mut c: CallState) {
+    c.queue = []
+    c.queue_head = 0
+    c.queued_bytes = 0
+}
+
+pub fn CallState.stream_id(c: CallState) -> u32 { c.id }
+pub fn CallState.deadline(c: CallState) -> u64 { c.deadline }
+pub fn CallState.request_encoding(c: CallState) -> Compression { c.request_encoding }
+pub fn CallState.limits(c: CallState) -> EnvelopeLimits { c.limits }
+pub fn CallState.send_open(c: CallState) -> bool { c.send_open }
+pub fn CallState.is_finished(c: CallState) -> bool { c.phase is .Finished || c.phase is .Cancelled }
+
+/// True when a completed response still needs a local HTTP/2 reset because the request
+/// side was never ended on the wire (an early server response).
+pub fn CallState.needs_wire_reset(c: CallState) -> bool {
+    c.phase is .Finished && !c.request_end_sent && !c.wire_reset_sent
+}
+
+pub fn CallState.mark_wire_reset(mut c: CallState) {
+    c.wire_reset_sent = true
+}
+
+pub fn CallState.mark_half_closed(mut c: CallState) {
+    c.send_open = false
+    c.request_end_sent = true
+}
+
+pub fn CallState.encode_request(c: CallState, payload: [u8]) -> Vec<u8> fails { Status } {
+    frame_message(payload, c.request_encoding, c.limits)?
+}
+
+/// Store non-trailers-only response headers and configure the response deframer.
+pub fn CallState.apply_initial_headers(mut c: CallState, move head: ResponseHead) -> () fails { Status } {
+    if c.is_finished() || c.have_headers {
+        fail Status.internal("duplicate or late response headers")
+    }
+    let ResponseHead { http_status, content_type, encoding, metadata } = move head
+    c.have_headers = true
+    c.http_status = http_status
+    c.content_type = content_type
+    c.response_encoding = encoding
+    c.headers = metadata
+    c.deframer = Deframer.new(encoding, c.limits)
+}
+
+/// Apply a single HEADERS(END_STREAM) Trailers-Only response.
+pub fn CallState.apply_trailers_only(mut c: CallState, only: TrailersOnly) -> () {
+    if c.is_finished() { return }
+    let metadata: Metadata = only.trailers.metadata.clone()
+    let status: Status = try {
+        let _ = only.finish()?;
+        Status.ok()
+    } catch { err => err }
+    c.phase = .Finished
+    c.status = .Some(status)
+    c.trailers = metadata
+    c.send_open = false
+}
+
+/// Apply final trailing headers after any response DATA: validates deframer termination and
+/// resolves grpc-status, HTTP fallback and content type. Existing queued messages stay so
+/// late errors reach the caller only after the streamed prefix is consumed.
+pub fn CallState.apply_trailers(mut c: CallState, trailers: Trailers) -> () {
+    if c.is_finished() { return }
+    let metadata: Metadata = trailers.metadata.clone()
+    let frame_err: Option<Status> = try {
+        c.deframer.finish()?;
+        .None
+    } catch { err => .Some(err) }
+    let status: Status = match frame_err {
+        .Some(err) => err,
+        .None => {
+            if !c.have_headers {
+                Status.internal("trailers before response headers")
+            } else {
+                try {
+                    let _ = trailers_finish(trailers, c.http_status, c.content_type)?
+                    Status.ok()
+                } catch { err => err }
+            }
+        },
+    }
+    c.phase = .Finished
+    c.status = .Some(status)
+    c.trailers = metadata
+    c.send_open = false
+}
+
+/// END_STREAM on DATA with no trailing HEADERS block: missing grpc-status is never Ok.
+pub fn CallState.apply_end_without_trailers(mut c: CallState) -> () {
+    if c.is_finished() { return }
+    c.apply_trailers(Trailers { status: .None, metadata: Metadata.new() })
+}
+
+/// Feed response DATA bytes into the deframer and enqueue decoded messages. Crossing a queue
+/// bound fails the call immediately with ResourceExhausted and drops the buffered queue.
+/// A non-gRPC HTTP error response carries no gRPC message body; discard it so the HTTP
+/// fallback status resolves from the headers/trailers instead of parsing the body. Responses
+/// with a gRPC content type keep their framed body even on a non-200 HTTP status so streamed
+/// messages are never silently dropped. Late data after the call has finished or been cancelled
+/// is ignored.
+pub fn CallState.feed_data(mut c: CallState, src: [u8]) -> () fails { Status } {
+    if c.is_finished() || !c.have_headers || !c.content_type.is_grpc() { return }
+    let start: u64 = c.queue.len()
+    let queued: u64 = start - c.queue_head
+    let rem_msgs: u64 = if queued >= c.max_messages { 0u64 } else { c.max_messages - queued }
+    let rem_bytes: u64 = if c.queued_bytes >= c.max_bytes { 0u64 } else { c.max_bytes - c.queued_bytes }
+    let queue_exceeded: bool = false
+    let fed: Result<u64, Status> = try {
+        .Ok(deframer_feed_core(mut c.deframer, src, mut c.queue, true, rem_msgs, rem_bytes, c.max_messages, c.max_bytes, true, mut queue_exceeded)?)
+    } catch {
+        err => .Err(err)
+    }
+    let added: u64 = match move fed {
+        .Ok(n) => n,
+        .Err(err) => {
+            if queue_exceeded {
+                c.clear_queue()
+                c.phase = .Finished
+                c.status = .Some(err.clone())
+                c.send_open = false
+            } else {
+                c.queue.truncate(start)
+            }
+            fail err
+        },
+    }
+    c.queued_bytes += added
+}
+
+/// Mark the call failed while keeping already-decoded messages for ordered delivery.
+pub fn CallState.fail_stream(mut c: CallState, status: Status) {
+    if c.is_finished() { return }
+    c.phase = .Finished
+    c.status = .Some(status.clone())
+    c.send_open = false
+}
+
+/// Mark a local cancellation; queued messages are dropped and recv fails Cancelled.
+pub fn CallState.cancel(mut c: CallState) {
+    if c.is_finished() { return }
+    c.phase = .Cancelled
+    c.status = .Some(Status.cancelled("client cancelled"))
+    c.send_open = false
+    c.clear_queue()
+}
+
+pub fn CallState.take_message(mut c: CallState) -> Option<Vec<u8>> {
+    if c.queue_head >= c.queue.len() { return .None }
+    let msg: Vec<u8> = std.mem.take(mut c.queue[c.queue_head])
+    c.queue_head += 1
+    c.queued_bytes -= msg.len()
+    if c.queue_head == c.queue.len() {
+        // Drained: keep the backing capacity for steady streaming.
+        c.queue.truncate(0)
+        c.queue_head = 0
+    } else if c.queue_head >= 64 && c.queue_head * 2 >= c.queue.len() {
+        // Amortized compaction: slide the live tail down without cloning.
+        let rem: u64 = c.queue.len() - c.queue_head
+        for i in 0..rem {
+            c.queue[i] = std.mem.take(mut c.queue[c.queue_head + i])
+        }
+        c.queue.truncate(rem)
+        c.queue_head = 0
+    }
+    .Some(msg)
+}
+
+/// Terminal status if the call finished/cancelled. Ok means the stream ended cleanly.
+pub fn CallState.terminal_status(c: CallState) -> Option<Status> {
+    if c.is_finished() {
+        match c.status {
+            .Some(st) => .Some(st.clone()),
+            .None => .Some(Status.internal("call finished without status")),
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn CallState.headers(c: CallState) -> Option<Metadata> {
+    if c.have_headers { .Some(c.headers.clone()) } else { .None }
+}
+
+pub fn CallState.trailers(c: CallState) -> Metadata {
+    c.trailers.clone()
+}
+
+pub fn UnaryReply.headers_copy(reply: UnaryReply) -> Metadata {
+    reply.headers.clone()
+}

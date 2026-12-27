@@ -1,0 +1,465 @@
+/// `recurse`, `paths`, `getpath`, `setpath`, and `delpaths` jq stdlib helpers.
+namespace bjq;
+
+// ---------------------------------------------------------------- recurse / paths
+
+/// The direct children `recurse` descends into: `.[]?` when no expression is given, otherwise
+/// the values `f` makes, keeping only those `cond` accepts. A fault in either filter is held
+/// until the children made before it have been descended.
+priv fn recurse_children(
+    mut ast: Ast,
+    f: Option<NodeId>,
+    cond: Option<NodeId>,
+    node: Value,
+    mut out: buf<Value>,
+) -> Option<HeldFault> needs { QueryHost } fails { Fault } {
+    let made: buf<Value> = std.buf.new<Value>()
+    let held: Option<HeldFault> = match f {
+        .Some(g) => eval_held(mut ast, g, node, mut made),
+        .None => { iterate_into(node, true, 0, mut made)?; .None },
+    }
+    let .Some(c) = cond else {
+        move_buf_into(move made, mut out)
+        return move held
+    }
+    defer { drain_buf_iter(mut made) }
+    defer { drop_held_fault(mut held) }
+    for i in 0..made.len() {
+        let child: Value = made.get(i)
+        let ok: buf<Value> = std.buf.new<Value>()
+        defer { drain_buf_iter(mut ok) }
+        let failed = eval_held(mut ast, c, child, mut ok)
+        // jq's `select(cond)` passes its input once per truthy cond output, so a
+        // multi-valued predicate can descend the same child twice.
+        for k in 0..ok.len() {
+            if truthy(ok.get(k)) { out.push(clone_value(child)) }
+        }
+        if failed is .Some(_) { return move failed }
+    }
+    std.mem.replace(mut held, .None)
+}
+
+/// `recurse`, `recurse_down`, `recurse(f)`, and `recurse(f; cond)`: the input and every
+/// descendant in jq's preorder `., (f | r)`. The stack is explicit, so a deep document cannot
+/// overflow the native one; [[MAX_LOOP_STEPS]] bounds custom `f`/`cond` generators while plain
+/// document walks run to completion.
+priv fn recurse_all_into(
+    mut ast: Ast,
+    f: Option<NodeId>,
+    cond: Option<NodeId>,
+    input: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let custom = f is .Some
+    let bounded = custom || cond is .Some
+    let before = out.len()
+    let stack: buf<Value> = std.buf.one(clone_value(input))
+    let held: Option<HeldFault> = .None
+    defer { drop_held_fault(mut held) }
+    let steps: u64 = 0u64
+    while stack.len() > 0u64 {
+        if bounded && steps >= MAX_LOOP_STEPS {
+            drain_buf_iter(mut stack)
+            fail runtime("recurse ran too long")
+        }
+        if bounded { steps += 1 }
+        let node: Value = stack.pop()
+        let children: buf<Value> = std.buf.new<Value>()
+        let failed = recurse_children(mut ast, f, cond, node, mut children)?
+        if failed is .Some(_) {
+            // The fault comes before every node still waiting, so those are never reached.
+            drain_buf_iter(mut stack)
+            drop_held_fault(mut held)
+            held = move failed
+        }
+        // Push the last child first so the first child pops first (preorder).
+        while children.len() > 0u64 {
+            stack.push(children.pop())
+        }
+        out.push(move node)
+    }
+    if custom && out.len() > before {
+        let last = out.pop()
+        out.push(check_owned_depth(move last, MAX_TREE_DEPTH)?)
+    }
+    raise_held(mut ast, mut held)?
+}
+
+/// Plain `recurse` / `..` under a limit: each node runs through the rest of the pipe as it is
+/// visited. Document trees are finite, so this walk runs without a step cap.
+priv fn recurse_tree_limited(
+    mut ast: Ast,
+    input: Value,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if sink_reached(sink, stop) { return }
+    eval_pipe_limited(mut ast, conts, at, input, stop, mut sink)?
+    if sink_reached(sink, stop) { return }
+    let frames: Vec<WalkFrame> = []
+    let first_child = walk_descend(clone_value(input), false, mut frames)
+    let .Child { value: start, step: _ } = move first_child else { return }
+    let cur = move start
+    let res: Option<Fault> = try {
+        loop {
+            if sink_reached(sink, stop) { drop_value_iter(move cur); break }
+            eval_pipe_limited(mut ast, conts, at, cur, stop, mut sink)?
+            if sink_reached(sink, stop) { drop_value_iter(move cur); break }
+            let child_opt = walk_descend(move cur, false, mut frames)
+            if move child_opt is .Child { value: next, step: _ } { cur = move next; continue }
+            cur = .Null
+            let stepped = false
+            while frames.len() > 0 {
+                if sink_reached(sink, stop) { break }
+                let popped = walk_pop_next(mut frames, false)
+                if move popped is .Child { value: next, step: _ } {
+                    cur = move next
+                    stepped = true
+                    break
+                }
+            }
+            if !stepped { break }
+        }
+        .None
+    } catch { err => .Some(err) }
+    drop_walk_frames(move frames)
+    if res is .Some(err) { fail err }
+}
+
+priv fn recurse_limited(
+    mut ast: Ast,
+    f: Option<NodeId>,
+    cond: Option<NodeId>,
+    input: Value,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if f is .None && cond is .None {
+        recurse_tree_limited(mut ast, input, conts, at, stop, mut sink)?
+        return
+    }
+    let custom = f is .Some(_)
+    let stack: buf<Value> = std.buf.one(clone_value(input))
+    let held: Option<HeldFault> = .None
+    defer { drop_held_fault(mut held) }
+    let steps: u64 = 0u64
+    while stack.len() > 0u64 {
+        if sink_reached(sink, stop) {
+            drain_buf_iter(mut stack)
+            return
+        }
+        if steps >= MAX_LOOP_STEPS {
+            drain_buf_iter(mut stack)
+            fail runtime("recurse ran too long")
+        }
+        steps = steps + 1u64
+        let node: Value = stack.pop()
+        try { eval_pipe_limited(mut ast, conts, at, node, stop, mut sink)? } catch {
+            err => { drop_value_iter(move node); drain_buf_iter(mut stack); fail err },
+        }
+        if sink_reached(sink, stop) {
+            if custom {
+                let checked = try { check_owned_depth(move node, MAX_TREE_DEPTH)? } catch {
+                    err => { drain_buf_iter(mut stack); fail err },
+                }
+                drop_value_iter(move checked)
+            } else {
+                drop_value_iter(move node)
+            }
+            drain_buf_iter(mut stack)
+            return
+        }
+        let children: buf<Value> = std.buf.new<Value>()
+        let failed = recurse_children(mut ast, f, cond, node, mut children)?
+        if failed is .Some(_) {
+            drain_buf_iter(mut stack)
+            drop_held_fault(mut held)
+            held = move failed
+        }
+        if custom && children.len() == 0u64 && stack.len() == 0u64 {
+            let checked = check_owned_depth(move node, MAX_TREE_DEPTH)?
+            drop_value_iter(move checked)
+        } else {
+            drop_value_iter(move node)
+        }
+        while children.len() > 0u64 {
+            stack.push(children.pop())
+        }
+    }
+    raise_held(mut ast, mut held)?
+}
+
+priv fn paths_emit_node(
+    mut ast: Ast,
+    filter: Option<NodeId>,
+    leaves_only: bool,
+    node: Value,
+    steps: [PathStep],
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let leaf = !(node is .List) && !(node is .Object)
+    if steps.len == 0 || (leaves_only && !leaf) { return }
+    if filter is .Some(f) {
+        if ast.nodes[f.raw] is .Call { op, arg: .None } && type_pick_of_builtin(op) is .Some(which) {
+            if !type_pick_holds(which, node) || !truthy(node) { return }
+            let path = path_value_of(steps)
+            eval_pipe_owned_limited(mut ast, conts, at, move path, stop, mut sink)?
+            return
+        }
+        let path = path_value_of(steps)
+        let slot = ast.binds.len()
+        ast.binds.push(move path)
+        defer { truncate_vec_values_iter(mut ast.binds, slot) }
+        let tail = conts_prefix(Cont { id: f, env: ast.cur, kind: .KeepBound { slot } }, conts, at)
+        eval_stage_limited(mut ast, f, tail, 0, node, stop, mut sink)?
+    } else {
+        let path = path_value_of(steps)
+        eval_pipe_owned_limited(mut ast, conts, at, move path, stop, mut sink)?
+    }
+}
+
+priv fn paths_deep(
+    mut ast: Ast,
+    filter: Option<NodeId>,
+    leaves_only: bool,
+    move start: Value,
+    mut prefix: Vec<PathStep>,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let base_len = prefix.len()
+    let frames: Vec<WalkFrame> = []
+    let cur = move start
+    let res: Option<Fault> = try {
+        loop {
+            if sink_reached(sink, stop) {
+                drop_value_iter(move cur)
+                break
+            }
+            paths_emit_node(mut ast, filter, leaves_only, cur, prefix.view_of(), conts, at, stop, mut sink)?
+            if sink_reached(sink, stop) {
+                drop_value_iter(move cur)
+                break
+            }
+            if walk_descend_path(move cur, mut frames, mut prefix) is .Some(next) {
+                cur = move next
+                continue
+            }
+            cur = .Null
+            let stepped = false
+            while frames.len() > 0 {
+                prefix.truncate(prefix.len() - 1)
+                if sink_reached(sink, stop) { break }
+                if walk_pop_next_path(mut frames, mut prefix) is .Some(next) {
+                    cur = move next
+                    stepped = true
+                    break
+                }
+            }
+            if !stepped { break }
+        }
+        .None
+    } catch { err => .Some(err) }
+    prefix.truncate(base_len)
+    drop_walk_frames(move frames)
+    if res is .Some(err) { fail err }
+}
+
+/// One node's descendants for `paths`: every array element and object member in written order.
+priv fn paths_walk(
+    mut ast: Ast,
+    filter: Option<NodeId>,
+    leaves_only: bool,
+    node: Value,
+    mut prefix: Vec<PathStep>,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if sink_reached(sink, stop) { return }
+    if prefix.len() >= FAST_WALK_DEPTH {
+        paths_deep(mut ast, filter, leaves_only, clone_value(node), mut prefix, conts, at, stop, mut sink)?
+        return
+    }
+    paths_emit_node(mut ast, filter, leaves_only, node, prefix.view_of(), conts, at, stop, mut sink)?
+    match node {
+        Value.List { items } => {
+            for i in 0..items.len() {
+                if sink_reached(sink, stop) { return }
+                prefix.push(array_step(i.to_i64()))
+                paths_walk(mut ast, filter, leaves_only, items.get(i), mut prefix, conts, at, stop, mut sink)?
+                prefix.truncate(prefix.len() - 1u64)
+            }
+        },
+        Value.Object(JsonObj { keys, values, .. }) => {
+            for i in 0..keys.len() {
+                if sink_reached(sink, stop) { return }
+                prefix.push(PathStep.Key { name: keys.get(i).clone() })
+                paths_walk(mut ast, filter, leaves_only, values.get(i), mut prefix, conts, at, stop, mut sink)?
+                prefix.truncate(prefix.len() - 1u64)
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn paths_limited(
+    mut ast: Ast,
+    filter: Option<NodeId>,
+    leaves_only: bool,
+    input: Value,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let prefix: Vec<PathStep> = []
+    paths_walk(mut ast, filter, leaves_only, input, mut prefix, conts, at, stop, mut sink)?
+}
+
+priv fn paths_into_values(
+    mut ast: Ast,
+    filter: Option<NodeId>,
+    leaves_only: bool,
+    input: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let taken = move out
+    out = std.buf.new<Value>()
+    let sink = sink_buf(move taken)
+    let failed: Option<Fault> = provide { DiscardStdio } {
+        try {
+            paths_limited(mut ast, filter, leaves_only, input, no_conts(), 0, .None, mut sink)?;
+            .None
+        } catch { err => .Some(err) }
+    }
+    out = move sink.items
+    if failed is .Some(err) { fail err }
+}
+
+// ---------------------------------------------------------------- getpath / setpath / delpaths
+
+priv fn get_path_value(input: Value, path: Value) -> Value fails { Fault } {
+    let steps = path_steps_of_value(path)?
+    path_value(input, steps.view_of(), 0)?
+}
+
+priv fn set_path_value(input: Value, path: Value, value: Value) -> Value fails { Fault } {
+    let steps = path_steps_of_value(path)?
+    path_set_owned(input, steps.view_of(), clone_value(value))?
+}
+
+/// `setpath(path; value)`: every (path, value) pair the two filters make writes one result.
+/// The value filter runs first and the pairs are written values-outer/paths-inner, exactly jq's
+/// argument order: `setpath(123; empty)` makes no value (so the non-array path is never
+/// looked at), while `setpath([1]; 1,2)` writes one result per value.
+priv fn setpath_into(
+    mut ast: Ast,
+    path: NodeId,
+    value: NodeId,
+    input: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let values: buf<Value> = std.buf.new<Value>()
+    eval_into(mut ast, value, input, mut values)?
+    if values.len() == 0 { return }
+    let paths: buf<Value> = std.buf.new<Value>()
+    eval_into(mut ast, path, input, mut paths)?
+    for k in 0..values.len() {
+        for i in 0..paths.len() {
+            let res = set_path_value(input, paths.get(i), values.get(k))?
+            observe_setpath_depth(mut ast, paths.get(i), values.get(k))
+            out.push(move res)
+        }
+    }
+}
+
+/// Owned `setpath(path; value)`: when both filters emit a single item (the common fold/reduce
+/// case), moves `input` and the value directly into `edit_path_guarded` after guarding `val`.
+priv fn setpath_owned_into(
+    mut ast: Ast,
+    path: NodeId,
+    value: NodeId,
+    move input: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let values: buf<Value> = std.buf.new<Value>()
+    defer { drain_buf_iter(mut values) }
+    try { eval_into(mut ast, value, input, mut values)? } catch {
+        err => { drop_value_iter(move input); fail err },
+    }
+    if values.len() == 0 {
+        drop_value_iter(move input)
+        return
+    }
+    let paths: buf<Value> = std.buf.new<Value>()
+    defer { drain_buf_iter(mut paths) }
+    try { eval_into(mut ast, path, input, mut paths)? } catch {
+        err => { drop_value_iter(move input); fail err },
+    }
+    if paths.len() == 0 {
+        drop_value_iter(move input)
+        return
+    }
+    if values.len() == 1 && paths.len() == 1 {
+        let steps: Vec<PathStep> = try { path_steps_of_value(paths.get(0))? } catch {
+            err => { drop_value_iter(move input); fail err },
+        }
+        if steps.len() > MAX_TREE_DEPTH {
+            drop_value_iter(move input)
+            fail runtime("Path too deep")
+        }
+        let steps_view = steps.view_of()
+        let val: Value = try {
+            graft_depth_guard(mut ast, values.pop(), effective_path_depth(steps_view))?
+        } catch {
+            err => { drop_value_iter(move input); fail err },
+        }
+        let res: Value = edit_path_guarded(move input, steps_view, .Some(move val))?
+        out.push(move res)
+        return
+    }
+    try {
+        for k in 0..values.len() {
+            for i in 0..paths.len() {
+                let res: Value = set_path_value(input, paths.get(i), values.get(k))?
+                observe_setpath_depth(mut ast, paths.get(i), values.get(k))
+                out.push(move res)
+            }
+        }
+    } catch {
+        err => { drop_value_iter(move input); fail err },
+    }
+    drop_value_iter(move input)
+}
+
+/// One `setpath` result: the document is cloned once for this pair because `path_set` consumes
+/// the tree it rewrites, and every pair starts from the original.
+priv fn path_set_owned(input: Value, steps: [PathStep], move value: Value) -> Value fails { Fault } {
+    path_set(clone_value(input), steps, 0u64, move value)?
+}
+
+/// `delpaths([[p], [q], ...])`: each argument value is an array of paths; all of its paths are
+/// removed by [[delete_paths]].
+priv fn remove_paths(input: Value, group: Value) -> Value fails { Fault } {
+    let .List { items } = group else { fail runtime("Paths must be specified as an array") }
+    let paths = Vec.with_capacity<Path>(items.len())
+    for i in 0..items.len() {
+        if !(items.get(i) is .List) {
+            fail runtime("Path must be specified as array, not ${type_name(items.get(i))}")
+        }
+        let steps = path_steps_of_value(items.get(i))?
+        paths.push(Path { steps })
+    }
+    delete_paths(clone_value(input), move paths)?
+}

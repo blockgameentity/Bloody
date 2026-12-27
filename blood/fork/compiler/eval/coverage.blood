@@ -1,0 +1,243 @@
+/// Opt-in basic-block edge coverage for the BIR VM: what `blood test --fuzz` steers its corpus
+/// with. A run that did not ask for coverage keeps `EdgeCoverage.on == false` and pays one
+/// predicate per block transition and nothing else: no map, no allocation, no hashing.
+///
+/// The map is 64 KiB of hit counters — one byte per edge, viewed through the bucket classes
+/// `0,1,2,3,4-7,8-15,16-31,32-127,128+`. `finish_run` counts an edge as new coverage when its
+/// run hit-count bucket (`edge_bucket`) strictly exceeds the highest bucket reached by any
+/// earlier run — not any raw count increase and not AFL's per-bucket bitmask. A
+/// `verify.sometimes` / `verify.reachable` call site is recorded the first time a run reaches
+/// its block, because a reached milestone is progress the edge map can miss after the first visit.
+namespace blood.eval
+
+/// Edges one coverage map holds: 64 KiB of `u8` counters, AFL's edge-map shape.
+priv const EDGE_MAP_BYTES: u64 = 65536
+
+/// An edge's slot in the map: AFL's `(prev >> 1) ^ next`, masked to the map's width. Both sides
+/// are already `edge_loc`s, so the shift distinguishes edge direction (`A -> B` vs `B -> A`) and
+/// keeps self-loops (`A -> A`) nonzero for nonzero locations.
+@inline priv fn edge_slot(prev: u64, next: u64) -> u64 { ((prev >> 1) ^ next) & (EDGE_MAP_BYTES - 1) }
+
+/// A block's location in the 64 KiB map: `func` and `bb` through splitmix64's finalizer, so two
+/// functions' block `k` do not systematically collide (hashed before masking to the 64 KiB map)
+/// and adjacent blocks `2k`/`2k+1` spread over the whole map instead of landing two slots apart
+/// the way raw ids do once a function index grows.
+@inline priv fn edge_loc(func: u32, bb: u64) -> u64 {
+    std.rand.splitmix_mix(coverage_site_id(func, bb)) & (EDGE_MAP_BYTES - 1)
+}
+
+/// AFL's hit-count class for a raw counter: `0,1,2,3,4-7,8-15,16-31,32-127,128+`.
+priv fn edge_bucket(count: u8) -> u8 {
+    if count == 0 { 0 }
+    else if count <= 3 { count }
+    else if count <= 7 { 4 }
+    else if count <= 15 { 5 }
+    else if count <= 31 { 6 }
+    else if count <= 127 { 7 }
+    else { 8 }
+}
+
+/// One fuzzing campaign's edge map. `run` counts this candidate's hits per edge and `bits` keeps
+/// the highest raw count any earlier candidate reached. `finish_run` counts an edge as new when
+/// this run's hit-count bucket (`edge_bucket`) strictly exceeds the bucket of that earlier high —
+/// not any raw count increase and not AFL's per-bucket bitmask. `touched` is the run map's dirty list,
+/// `covered` counts the distinct edges ever hit, `hits` counts the edges this run beat, and
+/// `milestones` names the `verify.sometimes`/`verify.reachable` blocks this run reached first.
+/// `sites` is the milestone site list the fuzzer derived once for the module, and `site_state`
+/// indexes each watched packed site id to whether it has already been seen (`false` = unseen,
+/// `true` = seen). `EdgeCoverage.watch` populates `site_state` from `sites`; `note_site` also
+/// seeds it lazily from `sites` and `seen` when empty so direct struct literals stay accurate.
+/// `pending_sites` is the per-run undo trail of packed site ids first noted in the current
+/// uncommitted run: `finish_run` clears it (leaving `milestones` readable for `interesting()`),
+/// and `discard_run` or a fresh `begin_run` reverts its entries in reverse order.
+/// Fields stay bare so cross-package callers can construct `EdgeCoverage {}` directly.
+pub struct EdgeCoverage {
+    on: bool = false
+    bits: Vec<u8> = []
+    run: Vec<u8> = []
+    touched: Vec<u64> = []
+    sites: Vec<u64> = []
+    seen: Vec<u64> = []
+    milestones: Vec<u64> = []
+    hits: u64 = 0
+    covered: u64 = 0
+    site_state: Map<u64, bool> = Map.new()
+    pending_sites: Vec<u64> = []
+}
+
+/// Cold path: fills `c.bits` and `c.run` to the 64 KiB map when absent, so a struct literal with
+/// `on: true` and no maps records safely instead of indexing out of bounds.
+priv fn edge_init_maps(mut c: EdgeCoverage) {
+    if c.run.len() != EDGE_MAP_BYTES {
+        c.run = Vec.filled(EDGE_MAP_BYTES, 0)
+        c.touched.clear()
+    }
+    if c.bits.len() != EDGE_MAP_BYTES {
+        c.bits = Vec.filled(EDGE_MAP_BYTES, 0)
+        c.covered = 0
+    }
+}
+
+/// Ensures both maps are present on the hot path, calling the cold allocator only when a map is
+/// missing or the wrong size.
+@inline priv fn edge_ensure_maps(mut c: EdgeCoverage) {
+    if c.run.len() != EDGE_MAP_BYTES || c.bits.len() != EDGE_MAP_BYTES {
+        edge_init_maps(mut c)
+    }
+}
+
+/// Indexes `c.sites` into `c.site_state` (`false` = unseen, `true` = already in `c.seen`).
+priv fn edge_seed_sites(mut c: EdgeCoverage) {
+    let state = Map.with_capacity<u64, bool>(c.sites.len())
+    for s in c.sites { state.insert(s, false) }
+    for s in c.seen {
+        if state.index_of_opt(s) is .Some(i) {
+            state.with_value_mut(i) { mut v => v = true }
+        }
+    }
+    c.site_state = state
+}
+
+/// Reverts milestone sites noted during the current uncommitted run in reverse order, resetting
+/// each `site_state` entry back to `false` (keeping it watched) and popping it from `seen`.
+priv fn edge_revert_sites(mut c: EdgeCoverage) {
+    let k = c.pending_sites.len()
+    if k == 0 { return }
+    let seen_len = c.seen.len()
+    while k > 0 {
+        k -= 1
+        let id = c.pending_sites[k]
+        if c.site_state.index_of_opt(id) is .Some(i) {
+            c.site_state.with_value_mut(i) { mut v => v = false }
+        }
+        if seen_len > 0 && c.seen[seen_len - 1] == id {
+            seen_len -= 1
+        }
+    }
+    c.seen.truncate(seen_len)
+    c.pending_sites.clear()
+}
+
+/// Clears per-run dirty counters and reverts uncommitted milestone sites while retaining buffer
+/// capacity.
+priv fn edge_reset_run(mut c: EdgeCoverage) {
+    if !c.on { return }
+    edge_ensure_maps(mut c)
+    for at in c.touched { if at < EDGE_MAP_BYTES { c.run[at] = 0 } }
+    c.touched.clear()
+    c.hits = 0
+    c.milestones.clear()
+    edge_revert_sites(mut c)
+}
+
+/// A tracker that watches `sites` (packed `function << 32 | block`) over a fresh 64 KiB map.
+pub fn EdgeCoverage.watch(move sites: Vec<u64>) -> EdgeCoverage {
+    let c = EdgeCoverage { on: true, bits: Vec.filled(EDGE_MAP_BYTES, 0), run: Vec.filled(EDGE_MAP_BYTES, 0), touched: [], sites, seen: [], milestones: [], hits: 0, covered: 0 }
+    if c.sites.len() > 0 { edge_seed_sites(mut c) }
+    c
+}
+
+/// Clears the run map's dirty slots and any uncommitted milestone sites before a candidate runs,
+/// leaving the campaign's committed counts and sites intact.
+pub fn EdgeCoverage.begin_run(mut c: EdgeCoverage) {
+    edge_reset_run(mut c)
+}
+
+/// Records one basic-block edge `from_bb -> to_bb` within `func` statelessly in the run's own map,
+/// so calls, `vm_leaf`, returns and cooperative fiber switches never corrupt a shared cursor.
+@inline pub fn EdgeCoverage.touch_edge(mut c: EdgeCoverage, func: u32, from_bb: u64, to_bb: u64) {
+    if !c.on { return }
+    edge_ensure_maps(mut c)
+    let at = edge_slot(edge_loc(func, from_bb), edge_loc(func, to_bb))
+    if c.run[at] == 0 { c.touched.push(at) }
+    if c.run[at] < 255 { c.run[at] += 1 }
+}
+
+/// Notes frame entry at block `bb` of `func` so a `verify.sometimes`/`verify.reachable` call in
+/// entry block 0 is recorded, which no transition would ever note because nothing jumps into `0`.
+@inline pub fn EdgeCoverage.enter(mut c: EdgeCoverage, func: u32, bb: u64) {
+    if !c.on { return }
+    c.note_site(func, bb)
+}
+
+/// Drops this candidate's run map and reverts any uncommitted milestone sites without folding them
+/// into the campaign: a drifted candidate (a witness that no longer fits its body) may reach edges
+/// and sites that are not reachable from this corpus, so none of its buckets or sites may stick.
+pub fn EdgeCoverage.discard_run(mut c: EdgeCoverage) {
+    edge_reset_run(mut c)
+}
+
+/// Folds the finished candidate's run map into the campaign's: an edge whose bucket class this
+/// run raised is new coverage, and the highest count any run reached is kept for the next compare.
+/// Clears `pending_sites` to commit the run's milestone sites while leaving `milestones` readable.
+pub fn EdgeCoverage.finish_run(mut c: EdgeCoverage) {
+    if !c.on { return }
+    edge_ensure_maps(mut c)
+    for at in c.touched {
+        if at >= EDGE_MAP_BYTES { continue }
+        let r = c.run[at]
+        if r == 0 { continue }
+        let was = c.bits[at]
+        if edge_bucket(r) > edge_bucket(was) { c.hits += 1 }
+        if was == 0 { c.covered += 1 }
+        if r > was { c.bits[at] = r }
+        c.run[at] = 0
+    }
+    c.touched.clear()
+    c.pending_sites.clear()
+}
+
+@inline priv fn coverage_site_id(func: u32, bb: u64) -> u64 { (func.to_u64() << 32) | (bb & 0xffff_ffff) }
+
+/// Records the first hit on a watched milestone block in this campaign.
+@inline pub fn EdgeCoverage.note_site(mut c: EdgeCoverage, func: u32, bb: u64) {
+    if !c.on || c.sites.len() == 0 { return }
+    if c.site_state.is_empty() { edge_seed_sites(mut c) }
+    let id = coverage_site_id(func, bb)
+    let .Some(i) = c.site_state.index_of_opt(id) else { return }
+    if c.site_state.values_view()[i] { return }
+    c.site_state.with_value_mut(i) { mut v => v = true }
+    c.seen.push(id)
+    c.milestones.push(id)
+    c.pending_sites.push(id)
+}
+
+/// Whether this run added edge coverage or first reached a milestone site.
+pub fn EdgeCoverage.interesting(c: EdgeCoverage) -> bool { c.hits > 0 || c.milestones.len() > 0 }
+
+/// Whether `name` is a reachability milestone function (bare `sometimes`/`reachable` or ending in
+/// `.sometimes`/`.reachable`, such as `verify.ReachTracker.sometimes` or
+/// `verify.ReachTracker.reachable`).
+priv fn reach_milestone_name(name: str) -> bool {
+    name.ends_with(".sometimes") || name.ends_with(".reachable") || name == "sometimes" || name == "reachable"
+}
+
+/// The milestone call sites of `m`, packed `function index << 32 | block`: one row per block that
+/// calls a function `reach_milestone_name` accepts (bare `sometimes`/`reachable` or ending in
+/// `.sometimes`/`.reachable`), considering only the first name per definition. Computed once per
+/// target; `edge_seed_sites` populates `site_state: Map<u64, bool>` from these rows, and
+/// `note_site` looks up packed site ids in `site_state` via `index_of_opt`.
+pub fn coverage_milestone_sites(m: compiler.BirModule) -> Vec<u64> {
+    if m.names.len() == 0 { return [] }
+    let seen_defs = Set.with_capacity<u32>(m.names.len())
+    let milestone_defs = Set.new<u32>()
+    for row in m.names {
+        if seen_defs.insert(row.def) && reach_milestone_name(row.name) {
+            let _ = milestone_defs.insert(row.def)
+        }
+    }
+    if milestone_defs.is_empty() { return [] }
+    let out: Vec<u64> = []
+    for i in 0..m.functions.len() {
+        let f = m.functions[i].function
+        for bb in 0..f.blocks.len() {
+            let hit = false
+            for inst in f.blocks[bb].insts {
+                if hit { break }
+                if inst.op is .Call { callee, .. } && milestone_defs.contains(callee) { hit = true }
+            }
+            if hit { out.push(coverage_site_id(i.to_u32(), bb)) }
+        }
+    }
+    out
+}

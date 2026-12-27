@@ -1,0 +1,1066 @@
+/// Single-threaded POSIX process runner (`poll` + `wait4(WNOHANG)` + own process group),
+/// cgroup v2 reader, host info, SHA-256 content hashing, env sanitization, and scrub helpers.
+namespace bench.sched_runner;
+
+@repr(C)
+pub struct CRusage { words: [i64; 18] }
+
+@repr(C)
+pub struct CpuSet { words: [u64; 16] }
+
+@repr(C)
+pub struct TaskInfo { words: [i32; 24] }
+
+@derive(Copy)
+@repr(C)
+pub struct SizeT { val: u64 }
+
+@repr(C)
+pub struct BrandBuf { bytes: [u8; 128] }
+
+pub extern service RunnerSys {
+    fn wait4(pid: i32, mut status: std.sys.SpawnStatus, options: i32, mut ru: CRusage) -> i32 fails { std.os.Errno } = "wait4";
+    fn sysconf(name: i32) -> i64 = "sysconf";
+    @target(os: "linux")
+    fn sched_getaffinity(pid: i32, size: u64, mut mask: CpuSet) -> i32 = "sched_getaffinity";
+    @target(os: "macos")
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, mut buf: TaskInfo, sz: i32) -> i32 = "proc_pidinfo";
+    @target(os: "macos")
+    fn sysctlbyname(name: std.ffi.CStr, mut buf: BrandBuf, mut len: SizeT, newp: u64, newlen: u64) -> i32 = "sysctlbyname";
+}
+
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+pub fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { return 0 }
+    if a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
+pub struct RawRun {
+    exit: i32,
+    killed: bool,
+    spawn_error: Option<str>,
+    proc_wall_ns: u64,
+    user_ns: u64,
+    sys_ns: u64,
+    maxrss_bytes: u64,
+    rss_floor_bytes: u64,
+    rss_floored: bool,
+    has_peak_threads: bool,
+    peak_threads: u64,
+    stdout: str,
+    stderr: str,
+}
+
+pub struct ScrubPair {
+    path: str,
+    label: str,
+}
+
+pub struct CgroupLimits {
+    cpu_max: Option<str>,
+    pids_max: Option<str>,
+    cpuset_effective: Option<str>,
+    quota_cpus: Option<f64>,
+}
+
+@derive(Copy, Eq)
+pub struct CgroupCpuStat {
+    nr_periods: u64,
+    nr_throttled: u64,
+    throttled_usec: u64,
+    usage_usec: u64,
+}
+
+pub struct HostInfo {
+    os: str,
+    arch: str,
+    cpu: str,
+    parallelism: u64,
+    size_cpus: u64,
+    burst_unbounded: bool,
+    cgroup: CgroupLimits,
+    load_1m_start: Option<f64>,
+    load_1m_end: Option<f64>,
+}
+
+pub fn println(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out("$s\n") ?? ()
+}
+
+pub fn write_file_text(path: str, txt: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write(path, std.bytes.of_str(txt))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn scrub(text: str, pairs: Vec<ScrubPair>) -> str {
+    let out = text.clone()
+    for p in pairs {
+        if p.path.len > 0 { out = std.text.replace(out, p.path, p.label) }
+    }
+    out
+}
+
+pub fn make_scrub_pairs(bin_dir: str, suite_dir: str, suite_real: str, top_real: str, home: str, home_real: str) -> Vec<ScrubPair> {
+    let raw: Vec<ScrubPair> = [
+        ScrubPair { path: bin_dir.clone(), label: "<bin>" },
+        ScrubPair { path: suite_dir.clone(), label: "<suite>" },
+        ScrubPair { path: suite_real.clone(), label: "<suite>" },
+        ScrubPair { path: top_real.clone(), label: "<repo>" },
+        ScrubPair { path: home.clone(), label: "<home>" },
+        ScrubPair { path: home_real.clone(), label: "<home>" },
+    ]
+    let out: Vec<ScrubPair> = []
+    for p in raw {
+        if p.path.len == 0 { continue }
+        let dup = false
+        for q in out { if q.path == p.path { dup = true; break } }
+        if !dup { out.push(p.clone()) }
+    }
+    out.sort_by(|a: ScrubPair, b: ScrubPair| -> Ordering {
+        if a.path.len > b.path.len { Ordering.Less } else if a.path.len < b.path.len { Ordering.Greater } else { Ordering.Equal }
+    })
+    out
+}
+
+pub fn is_finite(x: f64) -> bool {
+    x == x && x <= 1.0e308 && x >= -1.0e308
+}
+
+/// Formats `x` with exactly `decimals` digits after `.`, returning `"-"` on non-finite values.
+pub fn fmt_fixed(x: f64, decimals: u64) -> str {
+    if !is_finite(x) { return "-" }
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let scale: u64 = 1
+    for _ in 0..decimals { scale *= 10 }
+    let scaled_f = ax * scale.to_f64() + 0.5
+    let scaled: u64 = if scaled_f >= 1.8e19 { 18_000_000_000_000_000_000 } else { scaled_f.to_u64() }
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let prefix = if neg && scaled > 0 { "-" } else { "" }
+    if decimals == 0 { return "$prefix$whole" }
+    let fs = "$frac"
+    let pad = ""
+    let i = fs.len
+    while i < decimals { pad.push("0"); i += 1 }
+    "$prefix$whole.$pad$fs"
+}
+
+pub fn fmt_metric(x: f64) -> str {
+    if !is_finite(x) { return "-" }
+    let ax = if x < 0.0 { -x } else { x }
+    if ax >= 1000.0 { fmt_fixed(x, 0) }
+    else if ax >= 100.0 { fmt_fixed(x, 1) }
+    else if ax >= 1.0 { fmt_fixed(x, 2) }
+    else { fmt_fixed(x, 3) }
+}
+
+pub fn shlex_split(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let has = false
+    let in_sq = false
+    let in_dq = false
+    let esc = false
+    let i: u64 = 0
+    while i < s.len {
+        let b = s.byte(i)
+        if esc {
+            cur.push(s[i..i + 1])
+            has = true
+            esc = false
+        } else if in_sq {
+            if b == '\'' { in_sq = false } else { cur.push(s[i..i + 1]); has = true }
+        } else if in_dq {
+            if b == '"' { in_dq = false }
+            else if b == '\\' { esc = true }
+            else { cur.push(s[i..i + 1]); has = true }
+        } else if b == '\\' {
+            esc = true
+        } else if b == '\'' {
+            in_sq = true; has = true
+        } else if b == '"' {
+            in_dq = true; has = true
+        } else if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            if has { out.push(cur); cur = ""; has = false }
+        } else {
+            cur.push(s[i..i + 1]); has = true
+        }
+        i += 1
+    }
+    if has { out.push(cur) }
+    out
+}
+
+pub fn split_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len {
+        if s.byte(i) == '\n' {
+            let end = if i > start && s.byte(i - 1) == '\r' { i - 1 } else { i }
+            out.push(s[start..end].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < s.len {
+        let end = if s.byte(s.len - 1) == '\r' { s.len - 1 } else { s.len }
+        out.push(s[start..end].clone())
+    }
+    out
+}
+
+pub fn first_nonempty_line(s: str) -> str {
+    for line in split_lines(s) {
+        let t = std.text.trim(line)
+        if t.len > 0 { return t }
+    }
+    ""
+}
+
+pub fn split_char(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len {
+        if s.byte(i) == sep {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..s.len].clone())
+    out
+}
+
+pub fn tail_chars(s: str, max_len: u64) -> str {
+    if s.len <= max_len { return s.clone() }
+    let start = s.len - max_len
+    // Advance past UTF-8 continuation bytes (0b10xxxxxx).
+    while start < s.len && (s.byte(start) & 0xC0) == 0x80 { start += 1 }
+    s[start..s.len].clone()
+}
+
+pub fn hex_encode(digest: [u8; 32]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..32 {
+        let b = digest[i].to_u64()
+        let hi = (b >> 4) & 15
+        let lo = b & 15
+        out.push(digits[hi..hi + 1])
+        out.push(digits[lo..lo + 1])
+    }
+    out
+}
+
+pub fn sha256_str(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    hex_encode(std.crypto.sha256(bs.view_of()))
+}
+
+/// Streams `path` in 64 KiB chunks into `std.crypto.Sha256` so hashing large compiler binaries
+/// or `std-store` packs never spikes this runner's RSS (which Linux `posix_spawnp` children inherit
+/// in `wait4` `ru_maxrss`).
+pub fn sha256_file(path: str) -> Option<str> needs { std.os.Libc } {
+    let fd: i32 = try {
+        std.os.Libc.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+    } catch { std.os.Errno { .. } => return .None }
+    if fd < 0 { return .None }
+    let h = std.crypto.Sha256.new()
+    let buf: [u8; 65536] = [0; 65536]
+    let ok = true
+    loop {
+        let n: i64 = try {
+            std.os.Libc.read(fd, mut buf)?
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else { ok = false; break }
+        }
+        if n <= 0 { break }
+        let nu = n.to_u64()
+        let chunk: Vec<u8> = Vec.with_capacity(nu)
+        for i in 0..nu { chunk.push(buf[i]) }
+        h.update(chunk.view_of())
+    }
+    std.sys.close_raw(fd)
+    if !ok { return .None }
+    .Some(hex_encode(h.finish()))
+}
+
+fn collect_files_rec(base: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let dir = if rel.len == 0 { base.clone() } else { "$base/$rel" }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        let child_rel = if rel.len == 0 { e.name.clone() } else { "$rel/${e.name}" }
+        match e.kind {
+            std.sys.FileKind.Dir => collect_files_rec(base, child_rel, mut out),
+            std.sys.FileKind.File => out.push(child_rel),
+            _ => (),
+        }
+    }
+}
+
+pub fn collect_sorted_files(dir: str, suffixes: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    collect_files_rec(dir, "", mut all)
+    let kept: Vec<str> = []
+    for rel in all {
+        if suffixes.len() == 0 {
+            kept.push(rel.clone())
+        } else {
+            let ok = false
+            for sfx in suffixes { if std.text.ends_with(rel, sfx) { ok = true; break } }
+            if ok { kept.push(rel.clone()) }
+        }
+    }
+    kept.sort()
+    kept
+}
+
+/// Content-hashes every regular file beneath `dir` incrementally (per-file SHA-256 folded into
+/// one manifest digest) so large `std-store` trees never sit simultaneously in RAM.
+pub fn hash_dir_contents(dir: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    let files = collect_sorted_files(dir, [])
+    let manifest = "dir:$dir:${files.len()}\n"
+    for rel in files {
+        let full = "$dir/$rel"
+        let h = sha256_file(full) ?? "ERR"
+        manifest.push("$rel=$h\n")
+    }
+    sha256_str(manifest)
+}
+
+pub fn hash_sources(suite_dir: str, lang: str, suffixes: Vec<str>, extra: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    let base = "$suite_dir/$lang"
+    let files = collect_sorted_files(base, suffixes)
+    let manifest = "$extra\n"
+    for rel in files {
+        let h = sha256_file("$base/$rel") ?? "ERR"
+        manifest.push("$lang/$rel=$h\n")
+    }
+    sha256_str(manifest)
+}
+
+pub fn parent_dir(path: str) -> str {
+    let i = path.len
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' { return if i == 0 { "/" } else { path[0..i].clone() } }
+    }
+    "."
+}
+
+pub fn basename(path: str) -> str {
+    let i = path.len
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' { return path[i + 1..path.len].clone() }
+    }
+    path.clone()
+}
+
+pub fn is_path_inside(child: str, parent: str) -> bool {
+    if child == parent { return true }
+    if parent == "/" { return std.text.starts_with(child, "/") }
+    std.text.starts_with(child, "$parent/")
+}
+
+pub fn resolve_or_self(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+}
+
+pub fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        (st.kind is std.sys.FileKind.File) && ((st.mode & 0o111) != 0)
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn which(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if name.len == 0 { return .None }
+    if std.text.contains(name, "/") {
+        let r = resolve_or_self(name)
+        return if is_executable_file(r) { .Some(r) } else { .None }
+    }
+    let path_var = std.sys.Env.var("PATH") ?? ""
+    for dir in split_char(path_var, ':') {
+        if dir.len == 0 { continue }
+        let cand = "$dir/$name"
+        let r = resolve_or_self(cand)
+        if is_executable_file(r) { return .Some(r) }
+    }
+    .None
+}
+
+/// Clears entries in `base_env` matching `rules` (`*`-suffixed prefixes or exact keys),
+/// replaces `fixed_keys` with `fixed_vals`, and returns `(new_env, sorted_dropped_names)`.
+pub fn clear_env_list(base_env: Vec<str>, rules: Vec<str>, fixed_keys: Vec<str>, fixed_vals: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let exact: Vec<str> = []
+    let prefixes: Vec<str> = []
+    for r in rules {
+        if std.text.ends_with(r, "*") {
+            let pfx = r[0..r.len - 1].clone()
+            prefixes.push(pfx)
+        } else {
+            exact.push(r.clone())
+        }
+    }
+    let out: Vec<str> = []
+    let dropped: Vec<str> = []
+    for entry in base_env {
+        let eq = std.text.find_byte_from(entry, 0, |b: u8| -> bool { b == '=' })
+        let key = match eq { .Some(pos) => entry[0..pos].clone(), .None => entry.clone() }
+        let is_drop = exact.contains(key)
+        if !is_drop {
+            for pfx in prefixes { if std.text.starts_with(key, pfx) { is_drop = true; break } }
+        }
+        if is_drop {
+            if !dropped.contains(key) { dropped.push(key) }
+        } else if !fixed_keys.contains(key) {
+            out.push(entry.clone())
+        }
+    }
+    for i in 0..fixed_keys.len() {
+        out.push("${fixed_keys[i]}=${fixed_vals[i]}")
+    }
+    dropped.sort()
+    (out, dropped)
+}
+
+pub fn env_get(env: Vec<str>, key: str) -> Option<str> {
+    let pfx = "$key="
+    for e in env {
+        if std.text.starts_with(e, pfx) { return .Some(e[pfx.len..e.len].clone()) }
+    }
+    .None
+}
+
+/// Looks up `key`; returns `.Some` only when its value is non-empty.
+pub fn env_get_knob(env: Vec<str>, key: str) -> Option<str> {
+    if env_get(env, key) is .Some(v) && v.len > 0 { return .Some(v) }
+    .None
+}
+
+pub fn env_set(env: Vec<str>, key: str, val: str) -> Vec<str> {
+    let pfx = "$key="
+    let out: Vec<str> = []
+    for e in env {
+        if !std.text.starts_with(e, pfx) { out.push(e.clone()) }
+    }
+    out.push("$key=$val")
+    out
+}
+
+pub fn is_blood_env_key(key: str) -> bool {
+    std.text.starts_with(key, "BLOOD_")
+}
+
+pub fn passed_blood_env(env: Vec<str>) -> Vec<str> {
+    let skip: Vec<str> = ["BLOOD_CPU", "BLOOD_DB", "BLOOD_WRAP"]
+    let out: Vec<str> = []
+    for e in env {
+        let eq = std.text.find_byte_from(e, 0, |b: u8| -> bool { b == '=' })
+        let key = match eq { .Some(pos) => e[0..pos].clone(), .None => e.clone() }
+        if is_blood_env_key(key) && !skip.contains(key) && !out.contains(key) { out.push(key) }
+    }
+    out.sort()
+    out
+}
+
+fn ru_timeval_ns(sec: i64, usec_word: i64) -> u64 {
+    if sec < 0 { return 0 }
+    // On Darwin arm64 `tv_usec` is a 32-bit `suseconds_t` in the low half of the 64-bit word.
+    let us_raw: i64 = if std.os.linux() { usec_word } else { usec_word & 0xFFFF_FFFF }
+    let us: u64 = if us_raw < 0 || us_raw >= 1_000_000 { 0 } else { us_raw.to_u64() }
+    sec.to_u64() * 1_000_000_000 + us * 1000
+}
+
+fn wait_exit_code(bits: i32) -> i32 {
+    let low = bits & 127
+    if low == 0 { (bits >> 8) & 255 }
+    else if low != 127 { -low }
+    else { -1 }
+}
+
+fn set_nonblocking(fd: i32) -> i32 needs { std.os.Libc } {
+    try {
+        let fl = std.os.Libc.fcntl(fd, std.os.F_GETFL, 0)?
+        let _ = std.os.Libc.fcntl(fd, std.os.F_SETFL, fl | std.os.O_NONBLOCK)?
+        0
+    } catch { std.os.Errno { code } => code }
+}
+
+fn set_cloexec(fd: i32) -> i32 needs { std.os.Libc } {
+    try { std.sys.close_on_exec(fd)?; 0 } catch { std.os.Errno { code } => code }
+}
+
+/// Drains up to 128 KiB (16 x 8 KiB) per call so a chatty child cannot starve the watchdog or
+/// signal checks in the enclosing poll loop. Returns `true` on EOF/fatal read error.
+fn drain_fd(fd: i32, mut kept: Vec<u8>, mut scratch: [u8; 8192]) -> bool needs { std.os.Libc } {
+    let reads: u64 = 0
+    while reads < 16 {
+        let n: i64 = try {
+            std.os.Libc.read(fd, mut scratch)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN { return false }
+                return true
+            }
+        }
+        if n <= 0 { return true }
+        let nu = n.to_u64()
+        let room = if kept.len() < OUTPUT_CAP { OUTPUT_CAP - kept.len() } else { 0 }
+        let take = if nu < room { nu } else { room }
+        for i in 0..take { kept.push(scratch[i]) }
+        reads += 1
+    }
+    false
+}
+
+pub fn sample_proc_threads(pid: i32) -> u64 needs { std.sys.Fs, RunnerSys } {
+    if pid <= 0 { return 0 }
+    if std.os.linux() {
+        let txt = read_trimmed("/proc/$pid/stat") ?? return 0
+        let rp = txt.len
+        let found = false
+        while rp > 0 {
+            rp -= 1
+            if txt.byte(rp) == ')' { found = true; break }
+        }
+        if !found || rp + 2 >= txt.len { return 0 }
+        let rest = std.text.trim(txt[rp + 1..txt.len])
+        let parts = shlex_split(rest)
+        if parts.len() > 17 { parts[17].parse_u64() ?? 0 } else { 0 }
+    } else {
+        let info = TaskInfo { words: [0; 24] }
+        let rc = RunnerSys.proc_pidinfo(pid, 4, 0, mut info, 96)
+        if rc == 96 && info.words[21] > 0 { info.words[21].to_u64() } else { 0 }
+    }
+}
+
+fn spawn_err(msg: str) -> RawRun {
+    RawRun { exit: -1, killed: false, spawn_error: .Some(msg.clone()), proc_wall_ns: 0, user_ns: 0, sys_ns: 0, maxrss_bytes: 0, rss_floor_bytes: 0, rss_floored: false, has_peak_threads: false, peak_threads: 0, stdout: "", stderr: "" }
+}
+
+fn kill_group_hard(pid: i32) needs { std.sys.ProcSys } {
+    if pid <= 0 { return }
+    let rc = std.sys.ProcSys.kill(-pid, std.sys.SIGKILL)
+    if rc != 0 {
+        let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+    }
+}
+
+fn pending_term_sig() -> i32 needs { std.sys.ProcSys } {
+    let pend = std.sys.SigSet { words: [0; 16] }
+    if std.sys.ProcSys.sigpending(mut pend) != 0 { return 0 }
+    let w0 = pend.words[0]
+    let bit_int: u64 = 1 << 1
+    let bit_term: u64 = 1 << 14
+    if (w0 & bit_int) != 0 { 2 } else if (w0 & bit_term) != 0 { 15 } else { 0 }
+}
+
+/// Runs one fresh process with ZERO helper threads (single-threaded `poll` + `wait4(WNOHANG)`),
+/// blocking `SIGINT`/`SIGTERM` around spawn..reap (restored in child via `SPAWN_SETSIGMASK`) so
+/// tight `TasksMax` limits and external interrupts never leak orphan children or abort the report.
+pub fn run_once(cmd: Vec<str>, cwd: str, env: Vec<str>, timeout_ns: u64, sample_threads: bool) -> RawRun
+    needs { std.sys.Fs, std.sys.ProcSys, std.os.Libc, RunnerSys }
+{
+    if cmd.len() == 0 { return spawn_err("empty command") }
+    let out_p = std.sys.PipePair { read: -1, write: -1 }
+    let err_p = std.sys.PipePair { read: -1, write: -1 }
+    let p1: i32 = try { let _ = std.sys.ProcSys.pipe(mut out_p)?; 0 } catch { std.os.Errno { code } => code }
+    if p1 != 0 { return spawn_err("pipe stdout failed (errno $p1)") }
+    let p2: i32 = try { let _ = std.sys.ProcSys.pipe(mut err_p)?; 0 } catch { std.os.Errno { code } => code }
+    if p2 != 0 {
+        std.sys.close_raw(out_p.read); std.sys.close_raw(out_p.write)
+        return spawn_err("pipe stderr failed (errno $p2)")
+    }
+    let f_rc: i32 = set_cloexec(out_p.read)
+    if f_rc == 0 { f_rc = set_cloexec(out_p.write) }
+    if f_rc == 0 { f_rc = set_cloexec(err_p.read) }
+    if f_rc == 0 { f_rc = set_cloexec(err_p.write) }
+    if f_rc == 0 { f_rc = set_nonblocking(out_p.read) }
+    if f_rc == 0 { f_rc = set_nonblocking(err_p.read) }
+    if f_rc != 0 {
+        std.sys.close_raw(out_p.read); std.sys.close_raw(out_p.write)
+        std.sys.close_raw(err_p.read); std.sys.close_raw(err_p.write)
+        return spawn_err("pipe fcntl failed (errno $f_rc)")
+    }
+
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let a_ok = std.sys.ProcSys.actions_init(mut actions) == 0
+    let t_ok = if a_ok { std.sys.ProcSys.attrs_init(mut attrs) == 0 } else { false }
+    let setup_rc: i32 = if !a_ok || !t_ok { 12 } else { 0 }
+    if setup_rc == 0 { setup_rc = std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0) }
+    if setup_rc == 0 { setup_rc = std.sys.ProcSys.actions_dup(mut actions, out_p.write, 1) }
+    if setup_rc == 0 { setup_rc = std.sys.ProcSys.actions_dup(mut actions, err_p.write, 2) }
+    if setup_rc == 0 && cwd.len > 0 {
+        setup_rc = std.sys.actions_dir(mut actions, cwd)
+    }
+    let old_mask = std.sys.SigSet { words: [0; 16] }
+    let blk_mask = std.sys.SigSet { words: [0; 16] }
+    blk_mask.words[0] = (1 << 1) | (1 << 14)
+    let masked = if setup_rc == 0 { std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut blk_mask, mut old_mask) == 0 } else { false }
+    if setup_rc == 0 && !masked { setup_rc = 1 }
+    if setup_rc == 0 {
+        let sflags: i16 = if masked { std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGMASK } else { std.sys.SPAWN_SETPGROUP }
+        setup_rc = std.sys.ProcSys.attrs_flags(mut attrs, sflags)
+    }
+    if setup_rc == 0 { setup_rc = std.sys.ProcSys.attrs_pgroup(mut attrs, 0) }
+    if setup_rc == 0 && masked {
+        let child_mask = old_mask
+        setup_rc = std.sys.ProcSys.attrs_sigmask(mut attrs, mut child_mask)
+    }
+
+    // Use current resident RSS (not RUSAGE_SELF peak, which can include a parent like systemd-run
+    // before exec) as the floor inherited by a posix_spawnp child on Linux.
+    let floor_bytes: u64 = if std.os.linux() { std.perf.rss_bytes() ?? 0 } else { 0 }
+    let pid_box = std.sys.SpawnPid { value: 0 }
+    let begin = std.perf.now_ns()
+    let sp_rc: i32 = if setup_rc != 0 {
+        setup_rc
+    } else {
+        try {
+            std.sys.ProcSys.spawn_attrs(mut pid_box, cmd[0], .Some(actions), .Some(attrs), cmd, env)?
+        } catch {
+            std.os.Errno { code } => code
+        }
+    }
+    if a_ok { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    if t_ok { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    std.sys.close_raw(out_p.write)
+    std.sys.close_raw(err_p.write)
+
+    if sp_rc != 0 || pid_box.value <= 0 {
+        if masked { let dummy = old_mask; let _ = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut old_mask, mut dummy) }
+        std.sys.close_raw(out_p.read)
+        std.sys.close_raw(err_p.read)
+        let why = if setup_rc != 0 { "spawn setup failed (errno $sp_rc)" } else { "spawn failed (errno $sp_rc)" }
+        return spawn_err(why)
+    }
+
+    let pid = pid_box.value
+    let deadline: u64 = if timeout_ns > 0 { sat_add_u64(begin, timeout_ns) } else { 0 }
+    let out_buf: Vec<u8> = []
+    let err_buf: Vec<u8> = []
+    let scratch: [u8; 8192] = [0; 8192]
+    let out_open = true
+    let err_open = true
+    let reaped = false
+    let killed = false
+    let term_sig: i32 = 0
+    let wait_err: Option<str> = .None
+    let kill_at: u64 = 0
+    let wall_ns: u64 = 0
+    let reap_at: u64 = 0
+    let peak: u64 = 0
+    let st = std.sys.SpawnStatus { value: 0 }
+    let ru = CRusage { words: [0; 18] }
+
+    loop {
+        if out_open && drain_fd(out_p.read, mut out_buf, mut scratch) { out_open = false }
+        if err_open && drain_fd(err_p.read, mut err_buf, mut scratch) { err_open = false }
+        if sample_threads && !reaped {
+            let cur = sample_proc_threads(pid)
+            if cur > peak { peak = cur }
+        }
+        if !reaped {
+            let wr_err: i32 = 0
+            let wr: i32 = try {
+                RunnerSys.wait4(pid, mut st, std.sys.WNOHANG, mut ru)?
+            } catch {
+                std.os.Errno { code } => if code == std.os.EINTR { 0 } else { wr_err = code; -1 }
+            }
+            if wr == pid {
+                // Never signal pid after wait4 reaps it: the PID can already be recycled.
+                // Any grandchild still holding a pipe is bounded by the 200 ms drain cap below.
+                reaped = true
+                reap_at = std.perf.now_ns()
+                wall_ns = if reap_at > begin { reap_at - begin } else { 1 }
+            } else if wr < 0 {
+                // Unowned/invalid child (e.g. ECHILD): never signal pid.
+                reaped = true
+                reap_at = std.perf.now_ns()
+                wall_ns = if reap_at > begin { reap_at - begin } else { 1 }
+                wait_err = .Some("wait4 failed (errno $wr_err)")
+            } else {
+                // wr == 0: wait4 confirmed pid is still our live un-reaped child; safe to signal.
+                if masked && term_sig == 0 {
+                    let sig = pending_term_sig()
+                    if sig != 0 {
+                        term_sig = sig
+                        if !killed { killed = true; kill_at = std.perf.now_ns() }
+                        kill_group_hard(pid)
+                    }
+                }
+                if !killed && deadline > 0 && std.perf.now_ns() >= deadline {
+                    killed = true
+                    kill_at = std.perf.now_ns()
+                    kill_group_hard(pid)
+                } else if killed {
+                    kill_group_hard(pid)
+                    if std.perf.now_ns() - kill_at >= 2_000_000_000 {
+                        reaped = true
+                        reap_at = std.perf.now_ns()
+                        wall_ns = if reap_at > begin { reap_at - begin } else { 1 }
+                        wait_err = .Some("child could not be reaped after SIGKILL")
+                    }
+                }
+            }
+        } else if masked && term_sig == 0 {
+            // Child is already reaped/unowned: record pending signal for exit without signaling pid.
+            let sig = pending_term_sig()
+            if sig != 0 { term_sig = sig; break }
+        }
+        if reaped && !out_open && !err_open { break }
+        if reaped && std.perf.now_ns() - reap_at >= 200_000_000 { break }
+
+        let batch = std.os.poll_batch(0, 0)
+        let nfds: u64 = 0
+        if out_open { batch.items[nfds] = std.os.PollFd { fd: out_p.read, events: std.os.POLLIN, revents: 0 }; nfds += 1 }
+        if err_open { batch.items[nfds] = std.os.PollFd { fd: err_p.read, events: std.os.POLLIN, revents: 0 }; nfds += 1 }
+        let ms: i32 = if killed || nfds == 0 || (sample_threads && !reaped) { 1 } else if !reaped { 10 } else { 20 }
+        if !reaped && deadline > 0 {
+            let now = std.perf.now_ns()
+            let rem_ns = if deadline > now { deadline - now } else { 0 }
+            let rem_ms: i32 = if rem_ns == 0 { 0 } else {
+                let c = (rem_ns + 999_999) / 1_000_000
+                if c > 20 { 20 } else { c.to_i32() }
+            }
+            if rem_ms < ms { ms = rem_ms }
+        }
+        let _: i32 = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(nfds), ms)? } catch { std.os.Errno { code } => -code }
+    }
+    std.sys.close_raw(out_p.read)
+    std.sys.close_raw(err_p.read)
+    if masked {
+        let dummy = old_mask
+        let _ = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut old_mask, mut dummy)
+    }
+    if term_sig != 0 {
+        std.sys.ProcSys._exit(128 + term_sig)
+    }
+
+    let rss_raw: u64 = if ru.words[4] > 0 { ru.words[4].to_u64() } else { 0 }
+    let rss_bytes: u64 = if std.os.linux() { rss_raw * 1024 } else { rss_raw }
+    let floored = std.os.linux() && floor_bytes > 0 && rss_bytes <= sat_add_u64(floor_bytes, 131_072)
+    let stdout_s = std.text.from_utf8_lossy(out_buf.view_of())
+    let stderr_s = std.text.from_utf8_lossy(err_buf.view_of())
+    RawRun {
+        exit: wait_exit_code(st.value),
+        killed,
+        spawn_error: wait_err,
+        proc_wall_ns: wall_ns,
+        user_ns: ru_timeval_ns(ru.words[0], ru.words[1]),
+        sys_ns: ru_timeval_ns(ru.words[2], ru.words[3]),
+        maxrss_bytes: rss_bytes,
+        rss_floor_bytes: floor_bytes,
+        rss_floored: floored,
+        has_peak_threads: sample_threads,
+        peak_threads: peak,
+        stdout: stdout_s,
+        stderr: stderr_s,
+    }
+}
+
+pub fn capture_cmd(cmd: Vec<str>, cwd: str, env: Vec<str>) -> (i32, str)
+    needs { std.sys.Fs, std.sys.ProcSys, std.os.Libc, RunnerSys }
+{
+    let r = run_once(cmd, cwd, env, 0, false)
+    match r.spawn_error {
+        .Some(msg) => (127, msg),
+        .None => (r.exit, "${r.stdout}${r.stderr}"),
+    }
+}
+
+pub fn version_of(cmd: Vec<str>, env: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.ProcSys, std.os.Libc, RunnerSys }
+{
+    let (code, out) = capture_cmd(cmd, "", env)
+    if code == 0 { first_nonempty_line(out) } else { "" }
+}
+
+pub fn parse_cpuset_count(text: str) -> Option<u64> {
+    let t = std.text.trim(text)
+    if t.len == 0 { return .None }
+    let total: u64 = 0
+    for part in split_char(t, ',') {
+        let p = std.text.trim(part)
+        if p.len == 0 { return .None }
+        let dash = std.text.find_byte_from(p, 0, |b: u8| -> bool { b == '-' })
+        match dash {
+            .None => {
+                let _ = p.parse_u64() ?? return .None
+                total += 1
+            }
+            .Some(pos) => {
+                let lo = p[0..pos].parse_u64() ?? return .None
+                let hi = p[pos + 1..p.len].parse_u64() ?? return .None
+                if hi < lo || hi - lo > 65_536 { return .None }
+                total += (hi - lo) + 1
+            }
+        }
+    }
+    if total == 0 { .None } else { .Some(total) }
+}
+
+pub fn parse_cpu_max(text: str) -> Option<f64> {
+    let parts = shlex_split(std.text.trim(text))
+    if parts.len() < 2 { return .None }
+    if parts[0] == "max" { return .None }
+    let q = parts[0].parse_u64() ?? return .None
+    let p = parts[1].parse_u64() ?? return .None
+    if p == 0 { return .None }
+    .Some(q.to_f64() / p.to_f64())
+}
+
+pub fn read_trimmed(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let t = std.text.trim(std.sys.Fs.read_text(path)?)
+        if t.len > 0 { .Some(t) } else { .None }
+    } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+}
+
+/// Splits `s` strictly on ASCII spaces and tabs (unlike `shlex_split`, quotes and backslashes
+/// are kept literal so malformed `cpu.stat` lines fail closed).
+priv fn split_blanks(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+        let start = i
+        while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' { i += 1 }
+        if i > start { out.push(s[start..i].clone()) }
+    }
+    out
+}
+
+/// Parses the cgroup v2 unified hierarchy path from /proc/self/cgroup (the 0:: line).
+/// Requires an absolute path (leading `/`), rejects `.`, `..`, empty segments (`//`,
+/// except exact root `/`), C0 control bytes (`< 0x20`), and `0x7f` (DEL).
+pub fn parse_cgroup_v2_rel(proc_self_cgroup: str) -> Option<str> {
+    let found = false
+    let rel = ""
+    for raw in split_lines(proc_self_cgroup) {
+        if std.text.starts_with(raw, "0::") {
+            rel = raw[3..raw.len()].clone()
+            found = true
+            break
+        }
+    }
+    let rlen = rel.len()
+    if !found || rlen == 0 { return .None }
+    if !std.text.starts_with(rel, "/") { return .None }
+    for i in 0..rlen {
+        let b = rel.byte(i)
+        if b < 0x20 || b == 0x7f { return .None }
+    }
+    if rel == "/" { return .Some(rel) }
+    let segs = split_char(rel, '/')
+    for i in 1..segs.len() {
+        let seg = segs[i]
+        if seg.len() == 0 || seg == "." || seg == ".." { return .None }
+    }
+    .Some(rel)
+}
+
+/// Parses the throttling and usage counters from a cgroup v2 cpu.stat file.
+/// `nr_periods` and `nr_throttled` are required; `throttled_usec` and `usage_usec` default
+/// to `0` when omitted by older or minimal controllers. Known keys must have exactly one numeric
+/// value (split strictly on spaces/tabs, rejecting quotes/backslashes) and must not repeat;
+/// unknown keys (e.g. `user_usec`, `system_usec`) are ignored.
+pub fn parse_cgroup_cpu_stat(text: str) -> Option<CgroupCpuStat> {
+    let nr_periods: Option<u64> = .None
+    let nr_throttled: Option<u64> = .None
+    let throttled_usec: Option<u64> = .None
+    let usage_usec: Option<u64> = .None
+    for raw in split_lines(text) {
+        let line = std.text.trim(raw)
+        if line.len() == 0 { continue }
+        let toks = split_blanks(line)
+        let key = toks[0]
+        let known = key == "nr_periods" || key == "nr_throttled" || key == "throttled_usec" || key == "usage_usec"
+        if !known { continue }
+        if toks.len() != 2 { return .None }
+        let v = toks[1].parse_u64() ?? return .None
+        if key == "nr_periods" {
+            if nr_periods is .Some(_) { return .None }
+            nr_periods = .Some(v)
+        } else if key == "nr_throttled" {
+            if nr_throttled is .Some(_) { return .None }
+            nr_throttled = .Some(v)
+        } else if key == "throttled_usec" {
+            if throttled_usec is .Some(_) { return .None }
+            throttled_usec = .Some(v)
+        } else {
+            if usage_usec is .Some(_) { return .None }
+            usage_usec = .Some(v)
+        }
+    }
+    let periods = nr_periods ?? return .None
+    let throttled = nr_throttled ?? return .None
+    .Some(CgroupCpuStat { nr_periods: periods, nr_throttled: throttled, throttled_usec: throttled_usec ?? 0, usage_usec: usage_usec ?? 0 })
+}
+
+/// Saturating delta of two cgroup v2 cpu.stat snapshots. The counters are cgroup-wide, so the
+/// delta covers every process in the runner's cgroup (including sibling processes), not just the
+/// runner itself.
+pub fn cgroup_cpu_stat_delta(before: CgroupCpuStat, after: CgroupCpuStat) -> CgroupCpuStat {
+    CgroupCpuStat {
+        nr_periods: after.nr_periods.saturating_sub(before.nr_periods),
+        nr_throttled: after.nr_throttled.saturating_sub(before.nr_throttled),
+        throttled_usec: after.throttled_usec.saturating_sub(before.throttled_usec),
+        usage_usec: after.usage_usec.saturating_sub(before.usage_usec),
+    }
+}
+
+/// Reads this process's cgroup v2 cpu.stat; Linux only and fails closed to None. Counter deltas
+/// between two reads cover the runner's whole cgroup (including sibling processes), not only this
+/// runner process.
+pub fn read_self_cgroup_cpu_stat() -> Option<CgroupCpuStat> needs { std.sys.Fs } {
+    if !std.os.linux() { return .None }
+    let self_cg = read_trimmed("/proc/self/cgroup") ?? return .None
+    let rel = parse_cgroup_v2_rel(self_cg) ?? return .None
+    let path = if rel == "/" { "/sys/fs/cgroup/cpu.stat" } else { "/sys/fs/cgroup$rel/cpu.stat" }
+    let stat_txt = read_trimmed(path) ?? return .None
+    parse_cgroup_cpu_stat(stat_txt)
+}
+
+/// Reads cgroup v2 CPU/PID/cpuset limits; fails closed to empty limits if `parse_cgroup_v2_rel`
+/// rejects the path (e.g. non-v2 or `..` traversal segments).
+pub fn read_cgroup_limits() -> CgroupLimits needs { std.sys.Fs } {
+    let empty = CgroupLimits { cpu_max: .None, pids_max: .None, cpuset_effective: .None, quota_cpus: .None }
+    if !std.os.linux() { return empty }
+    let self_cg = read_trimmed("/proc/self/cgroup") ?? return empty
+    let cg_path = parse_cgroup_v2_rel(self_cg) ?? return empty
+    let parts: Vec<str> = []
+    for seg in split_char(cg_path, '/') { if seg.len > 0 { parts.push(seg.clone()) } }
+
+    let best_cpu_txt: Option<str> = .None
+    let best_cpu_val: Option<f64> = .None
+    let best_pids_txt: Option<str> = .None
+    let best_pids_val: Option<u64> = .None
+    let eff_set: Option<str> = .None
+
+    let depth: u64 = parts.len() + 1
+    while depth > 0 {
+        depth -= 1
+        let dir = "/sys/fs/cgroup"
+        for i in 0..depth { dir.push("/${parts[i]}") }
+        if read_trimmed("$dir/cpu.max") is .Some(t) {
+            match parse_cpu_max(t) {
+                .Some(v) => {
+                    let take = match best_cpu_val { .Some(cur) => v < cur, .None => true }
+                    if take { best_cpu_val = .Some(v); best_cpu_txt = .Some(t) }
+                }
+                .None => if best_cpu_txt is .None { best_cpu_txt = .Some(t) },
+            }
+        }
+        if read_trimmed("$dir/pids.max") is .Some(t) {
+            let pv: Option<u64> = try { .Some(t.parse_u64()?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            match pv {
+                .Some(v) => {
+                    let take = match best_pids_val { .Some(cur) => v < cur, .None => true }
+                    if take { best_pids_val = .Some(v); best_pids_txt = .Some(t) }
+                }
+                .None => if best_pids_txt is .None { best_pids_txt = .Some(t) },
+            }
+        }
+        if eff_set is .None {
+            if read_trimmed("$dir/cpuset.cpus.effective") is .Some(t) { eff_set = .Some(t) }
+        }
+    }
+    CgroupLimits { cpu_max: best_cpu_txt, pids_max: best_pids_txt, cpuset_effective: eff_set, quota_cpus: best_cpu_val }
+}
+
+fn popcount_u64(x: u64) -> u64 {
+    let v = x
+    let c: u64 = 0
+    while v != 0 { v = v & (v - 1); c += 1 }
+    c
+}
+
+pub fn host_parallelism(cg: CgroupLimits) -> u64 needs { RunnerSys } {
+    let n: u64 = 0
+    if std.os.linux() {
+        let mask = CpuSet { words: [0; 16] }
+        if RunnerSys.sched_getaffinity(0, 128, mut mask) == 0 {
+            for i in 0..16 { n += popcount_u64(mask.words[i]) }
+        }
+        if n == 0 {
+            let sc = RunnerSys.sysconf(84)
+            if sc > 0 { n = sc.to_u64() }
+        }
+        if cg.cpuset_effective is .Some(eff) {
+            if parse_cpuset_count(eff) is .Some(en) {
+                if n == 0 || en < n { n = en }
+            }
+        }
+    } else {
+        let sc = RunnerSys.sysconf(58)
+        if sc > 0 { n = sc.to_u64() }
+    }
+    if n == 0 { 1 } else { n }
+}
+
+fn cstr_from_slice(bytes: [u8], start: u64, max_len: u64) -> str {
+    let end = start
+    let limit = if start + max_len < bytes.len { start + max_len } else { bytes.len }
+    while end < limit && bytes[end] != 0 { end += 1 }
+    let v: Vec<u8> = []
+    for i in start..end { v.push(bytes[i]) }
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+pub fn read_host_info(priv_pairs: Vec<ScrubPair>) -> HostInfo
+    needs { std.sys.Fs, std.os.UnameSys, std.os.Libc, RunnerSys }
+{
+    let cg = read_cgroup_limits()
+    let par = host_parallelism(cg)
+    let sz = row_sizing_cpus(par, cg.quota_cpus)
+    let burst = match cg.quota_cpus { .Some(q) => q < par.to_f64(), .None => false }
+
+    let uts = std.os.UtsName { bytes: [0; 1536] }
+    let _ = std.os.UnameSys.uname(mut uts)
+    let field_len: u64 = if std.os.linux() { 65 } else { 256 }
+    let sysname = cstr_from_slice(uts.bytes, 0, field_len)
+    let release = cstr_from_slice(uts.bytes, field_len * 2, field_len)
+    let arch = cstr_from_slice(uts.bytes, field_len * 4, field_len)
+
+    let cpu = ""
+    if std.os.linux() {
+        let ci = read_trimmed("/proc/cpuinfo") ?? ""
+        for line in split_lines(ci) {
+            if std.text.starts_with(line, "model name") {
+                if std.text.find_byte_from(line, 0, |b: u8| -> bool { b == ':' }) is .Some(pos) {
+                    cpu = std.text.trim(line[pos + 1..line.len])
+                    break
+                }
+            }
+        }
+    } else {
+        let buf = BrandBuf { bytes: [0; 128] }
+        let len = SizeT { val: 128 }
+        if RunnerSys.sysctlbyname(c"machdep.cpu.brand_string", mut buf, mut len, 0, 0) == 0 {
+            cpu = cstr_from_slice(buf.bytes, 0, 128)
+        }
+    }
+    if cpu.len == 0 { cpu = "unknown" }
+    HostInfo {
+        os: scrub("$sysname $release", priv_pairs),
+        arch: scrub(arch, priv_pairs),
+        cpu: scrub(cpu, priv_pairs),
+        parallelism: par,
+        size_cpus: sz,
+        burst_unbounded: burst,
+        cgroup: cg,
+        load_1m_start: std.perf.host_loadavg_1m(),
+        load_1m_end: .None,
+    }
+}

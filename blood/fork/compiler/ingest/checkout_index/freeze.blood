@@ -1,0 +1,262 @@
+/// Canonical `CheckoutIndex` freezing into packed `FrozenLookup` slabs, including
+/// parallel `PoolTasks` table and `by_file` chunk packing, for `checkout_index`.
+namespace blood.ingest;
+
+/// Fewest indexed rows `checkout_index_freeze` splits across `PoolTasks`: below it the forks
+/// cost more than the packing they share.
+priv const CHECKOUT_FREEZE_PAR_MIN_ROWS: u64 = 1024
+
+/// Most `by_file` chunks one freeze forks: a 32-vCPU runner packs on every core.
+priv const CHECKOUT_FREEZE_MAX_CHUNKS: u64 = 32
+
+/// Freeze `ix` into a byte-deterministic, packable `FrozenCheckoutIndex`.
+/// Sorts entry indices and writes directly into `FrozenLookupBuilder` slabs to
+/// avoid cloning keys or constructing five intermediate `Map` copies. A large
+/// native index builds its five tables at once on `PoolTasks`.
+pub fn checkout_index_freeze(ix: CheckoutIndex) -> FrozenCheckoutIndex {
+    let width = if ix.rows.len() >= CHECKOUT_FREEZE_PAR_MIN_ROWS && std.perf.steps() == 0u64 {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+    } else { 1u64 }
+    checkout_index_freeze_with(ix, width)
+}
+
+/// One frozen table: its builder and, for `by_file`, the whole-index digest.
+priv struct FreezeTable {
+    digest: blood.Hash = blood.zero_hash()
+    b: FrozenLookupBuilder
+}
+
+/// [[checkout_index_freeze]] across `width` threads. `width <= 1` builds the five tables in
+/// turn; a wider one builds them at once, packing `by_file` in up to `width` file chunks.
+/// Both paths write the same bytes.
+priv fn checkout_index_freeze_with(ix: CheckoutIndex, width: u64) -> FrozenCheckoutIndex {
+    let chunks = std.num.min<u64>(width, CHECKOUT_FREEZE_MAX_CHUNKS)
+    let parts: Vec<FreezeTable> = if chunks <= 1u64 {
+        [freeze_by_file(ix), FreezeTable { b: freeze_public(ix) }, FreezeTable { b: freeze_privs(ix) }, FreezeTable { b: freeze_dots(ix) }, FreezeTable { b: freeze_by_lineage(ix) }]
+    } else {
+        let jobs = index_range(5u64)
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_map(jobs.view_of(), |job: u64| -> FreezeTable { freeze_table(ix, job, chunks) })
+        }
+    }
+    let out = FrozenCheckoutIndex { count: ix.rows.len() }
+    let job = 0u64
+    for part in move parts {
+        let FreezeTable { digest, b } = move part
+        match job {
+            0u64 => {
+                out.digest_hash = digest
+                out.by_file = frozen_lookup_finish<str, Vec<CheckoutEntry>>(move b)
+            }
+            1u64 => { out.public = frozen_lookup_finish<CatalogName, Lineage>(move b) }
+            2u64 => { out.privs = frozen_lookup_finish<CatalogName, Vec<CheckoutPriv>>(move b) }
+            3u64 => { out.dots = frozen_lookup_finish<str, Vec<str>>(move b) }
+            _ => { out.by_lineage = frozen_lookup_finish<Lineage, u64>(move b) }
+        }
+        job += 1u64
+    }
+    out
+}
+
+/// Table `job` of [[checkout_index_freeze_with]], in `FrozenCheckoutIndex` field order:
+/// `by_file`, `public`, `privs`, `dots`, `by_lineage`.
+priv fn freeze_table(ix: CheckoutIndex, job: u64, chunks: u64) -> FreezeTable needs { std.tasks.Tasks } {
+    if job == 0u64 { return freeze_by_file_par(ix, chunks) }
+    let b = if job == 1u64 { freeze_public(ix) } else if job == 2u64 { freeze_privs(ix) } else if job == 3u64 { freeze_dots(ix) } else { freeze_by_lineage(ix) }
+    FreezeTable { b }
+}
+
+/// Estimated packed byte width per `CheckoutEntry` row in `by_file` slabs, avoiding repeated
+/// growth when per-file buckets exceed `FREEZE_RESERVE_MAX_PER_ROW`.
+priv const CHECKOUT_FILE_ROW_BYTES_HINT: u64 = 192u64
+
+priv fn checkout_file_reserve_hint(row_count: u64) -> u64 {
+    std.num.min<u64>(row_count, FREEZE_RESERVE_MAX_BYTES / CHECKOUT_FILE_ROW_BYTES_HINT) * CHECKOUT_FILE_ROW_BYTES_HINT
+}
+
+/// `by_file` and the whole-index digest, streaming each file straight into the slab.
+priv fn freeze_by_file(ix: CheckoutIndex) -> FreezeTable {
+    let file_order = checkout_file_order(ix)
+    let buf: Vec<u8> = Vec.with_capacity(128)
+    let hasher = checkout_digest_begin(file_order.len(), mut buf)
+    let file_hasher = std.hash.Blake3.derive_key(CHECKOUT_INDEX_FILE_DOMAIN)
+    let rows = ix.rows.view_of()
+    let b = frozen_lookup_builder(file_order.len())
+    let reserve = checkout_file_reserve_hint(rows.len())
+    if reserve > 0u64 { b.rows.reserve(reserve) }
+    for fi in file_order {
+        let path = ix.by_file.keys.get(fi)
+        let ids = ix.by_file.values.get(fi).view_of()
+        let dig = blood.zero_hash()
+        frozen_lookup_insert_with<str>(mut b, path, |mut out| {
+            dig = pack_file_entries(rows, ids, mut out, mut file_hasher)
+        })
+        checkout_digest_push_file(mut hasher, path, dig, mut buf)
+    }
+    FreezeTable { digest: blood.hash_from_bytes(hasher.finish()), b }
+}
+
+/// One chunk of `by_file` rows packed as `FrozenLookupBuilder.insert<str, Vec<CheckoutEntry>>`
+/// writes them: file `j` of the chunk is `rows[ends[j - 1]..ends[j]]`, its key hashes to
+/// `hashes[j]`, and its entries digest to `digests[j]`.
+priv struct FreezeFiles {
+    digests: Vec<blood.Hash> = []
+    hashes: Vec<u64> = []
+    ends: Vec<u64> = []
+    rows: Vec<u8> = []
+}
+
+/// [[freeze_by_file]] with each file's row and digest packed in `chunks` contiguous spans on
+/// `Tasks`, then placed in path order: every entry packs once, straight from `ix.rows`.
+priv fn freeze_by_file_par(ix: CheckoutIndex, chunks: u64) -> FreezeTable needs { std.tasks.Tasks } {
+    let file_order = checkout_file_order(ix)
+    let order: [u64] = file_order.view_of()
+    let spans = freeze_file_spans(ix, order, chunks)
+    let parts = std.tasks.par_map(spans.view_of(), |span: (u64, u64)| -> FreezeFiles {
+        let (lo, hi) = span
+        freeze_file_span(ix, order, lo, hi)
+    })
+    let buf: Vec<u8> = Vec.with_capacity(128)
+    let hasher = checkout_digest_begin(file_order.len(), mut buf)
+    let total = 0u64
+    for part in parts { total += part.rows.len() }
+    let b = frozen_lookup_builder(file_order.len())
+    b.rows.reserve(total)
+    let k = 0u64
+    for part in parts {
+        let start = 0u64
+        for j in 0..part.ends.len() {
+            checkout_digest_push_file(mut hasher, ix.by_file.keys.get(order[k]), part.digests[j], mut buf)
+            frozen_lookup_insert_packed(mut b, part.hashes[j], part.rows.view_of()[start..part.ends[j]])
+            start = part.ends[j]
+            k += 1u64
+        }
+    }
+    FreezeTable { digest: blood.hash_from_bytes(hasher.finish()), b }
+}
+
+/// Contiguous `order` spans holding about `1 / chunks` of the indexed rows each.
+priv fn freeze_file_spans(ix: CheckoutIndex, order: [u64], chunks: u64) -> Vec<(u64, u64)> {
+    let n = order.len()
+    let total = 0u64
+    for k in 0..n { total += ix.by_file.values.get(order[k]).len() }
+    let out: Vec<(u64, u64)> = Vec.with_capacity(chunks + 1u64)
+    let lo = 0u64
+    let seen = 0u64
+    for k in 0..n {
+        seen += ix.by_file.values.get(order[k]).len()
+        if seen * chunks >= total * (out.len() + 1u64) {
+            out.push((lo, k + 1u64))
+            lo = k + 1u64
+        }
+    }
+    if lo < n { out.push((lo, n)) }
+    out
+}
+
+/// Files `order[lo..hi]` packed for [[freeze_by_file_par]]. Each entry packs once into `rows`,
+/// and those same bytes feed its file digest via [[pack_file_entries]].
+priv fn freeze_file_span(ix: CheckoutIndex, order: [u64], lo: u64, hi: u64) -> FreezeFiles {
+    let span_rows = 0u64
+    for k in lo..hi { span_rows += ix.by_file.values.get(order[k]).len() }
+    let out = FreezeFiles { digests: Vec.with_capacity<blood.Hash>(hi - lo), hashes: Vec.with_capacity<u64>(hi - lo), ends: Vec.with_capacity<u64>(hi - lo) }
+    let reserve = checkout_file_reserve_hint(span_rows)
+    if reserve > 0u64 { out.rows.reserve(reserve) }
+    let file_hasher = std.hash.Blake3.derive_key(CHECKOUT_INDEX_FILE_DOMAIN)
+    let rows = ix.rows.view_of()
+    for k in lo..hi {
+        let path = ix.by_file.keys.get(order[k])
+        let ids = ix.by_file.values.get(order[k]).view_of()
+        bind.Pack.pack(path, mut out.rows.items)
+        out.digests.push(pack_file_entries(rows, ids, mut out.rows.items, mut file_hasher))
+        out.hashes.push(std.Hash.hash(path))
+        out.ends.push(out.rows.len())
+    }
+    out
+}
+
+priv fn freeze_public(ix: CheckoutIndex) -> FrozenLookupBuilder {
+    let order = index_range(ix.public.len())
+    order.sort_unstable_by { a, b => ix.public.keys.get(a).cmp(ix.public.keys.get(b)) }
+    let b = frozen_lookup_builder(order.len())
+    for pi in order {
+        b.insert<CatalogName, Lineage>(ix.public.keys.get(pi), ix.public.values.get(pi).lineage)
+    }
+    b
+}
+
+/// Streams `Vec<CheckoutPriv>` wire bytes directly from borrowed `rows` (matching
+/// `@derive(bind.Pack)` on `CheckoutPriv`: `row`, `unit_path`, `path`, `lineage`, `file_only`)
+/// without allocating a temporary `Vec<CheckoutPriv>` or cloning strings.
+priv fn pack_priv_candidates(rows: [CheckoutEntry], ids: [u64], mut out: buf<u8>) {
+    bind.Pack.pack(ids.len(), mut out)
+    for idx in ids {
+        let e = rows[idx]
+        let .Item { scope: .Private { unit_path }, .. } = e.key else { assert false; return }
+        bind.Pack.pack(e.row, mut out)
+        bind.Pack.pack(unit_path, mut out)
+        bind.Pack.pack(e.path, mut out)
+        bind.Pack.pack(e.lineage, mut out)
+        bind.Pack.pack(e.file_only, mut out)
+    }
+}
+
+priv fn freeze_privs(ix: CheckoutIndex) -> FrozenLookupBuilder {
+    let order = index_range(ix.privs.len())
+    order.sort_unstable_by { a, b => ix.privs.keys.get(a).cmp(ix.privs.keys.get(b)) }
+    let rows = ix.rows.view_of()
+    let b = frozen_lookup_builder(order.len())
+    for pi in order {
+        let ids = ix.privs.values.get(pi).view_of()
+        frozen_lookup_insert_with<CatalogName>(mut b, ix.privs.keys.get(pi), |mut out| {
+            pack_priv_candidates(rows, ids, mut out)
+        })
+    }
+    b
+}
+
+priv fn freeze_dots(ix: CheckoutIndex) -> FrozenLookupBuilder {
+    let order = index_range(ix.dots.len())
+    order.sort_unstable_by(|a: u64, b: u64| -> Ordering { ix.dots.keys.get(a).cmp(ix.dots.keys.get(b)) })
+    let rows = ix.rows.view_of()
+    let scratch: Vec<u64> = Vec.with_capacity(16u64)
+    let b = frozen_lookup_builder(order.len())
+    for di in order {
+        let key = ix.dots.keys.get(di)
+        let ids = ix.dots.values.get(di).view_of()
+        if ids.len() <= 1u64 {
+            frozen_lookup_insert_with<str>(mut b, key, |mut out| {
+                bind.Pack.pack(ids.len(), mut out)
+                if ids.len() == 1u64 { bind.Pack.pack(rows[ids[0u64]].stored, mut out) }
+            })
+        } else {
+            scratch.clear()
+            for idx in ids { scratch.push(idx) }
+            scratch.sort_unstable_by(|a: u64, b: u64| -> Ordering { rows[a].stored.cmp(rows[b].stored) })
+            let keep = 0u64
+            for i in 0..scratch.len() {
+                let idx = scratch[i]
+                if keep == 0u64 || rows[scratch[keep - 1u64]].stored != rows[idx].stored {
+                    scratch[keep] = idx
+                    keep += 1u64
+                }
+            }
+            let kept = scratch.view_of()[0u64..keep]
+            frozen_lookup_insert_with<str>(mut b, key, |mut out| {
+                bind.Pack.pack(kept.len(), mut out)
+                for idx in kept { bind.Pack.pack(rows[idx].stored, mut out) }
+            })
+        }
+    }
+    b
+}
+
+priv fn freeze_by_lineage(ix: CheckoutIndex) -> FrozenLookupBuilder {
+    let order = index_range(ix.by_lineage.len())
+    order.sort_unstable_by { a, b => ix.by_lineage.keys.get(a).cmp(ix.by_lineage.keys.get(b)) }
+    let b = frozen_lookup_builder(order.len())
+    for li in order {
+        b.insert<Lineage, u64>(ix.by_lineage.keys.get(li), ix.by_lineage.values.get(li))
+    }
+    b
+}

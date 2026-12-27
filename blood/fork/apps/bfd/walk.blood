@@ -1,0 +1,1193 @@
+/// bfd's face on the shared raw-dirent walk (`pkg/walk.RawWalk`): bfd's flags choose the roots,
+/// ignore files, depth, and excludes, and every entry the walk yields (UTF-8 or arbitrary non-UTF-8
+/// OS bytes) is offered uniformly to the pattern, type, and extension filters while honoring global
+/// gitignore, ancestor `.git`/`.gitignore`/`.git/info/exclude`, submodule boundaries, and `-E`
+/// excludes across all roots and subtrees.
+namespace bfd
+
+priv const WANT_FILE: u16 = 1
+priv const WANT_DIR: u16 = 2
+priv const WANT_LINK: u16 = 4
+priv const WANT_EMPTY: u16 = 8
+priv const WANT_EXEC: u16 = 16
+/// `-t s`/`-t p`/`-t b`/`-t c`: the special files no dirent `d_type` distinguishes, so their bit
+/// is only ever read from `st_mode` (and only for a `FileKind.Other` entry).
+priv const WANT_SOCKET: u16 = 32
+priv const WANT_PIPE: u16 = 64
+priv const WANT_BLOCK: u16 = 128
+priv const WANT_CHAR: u16 = 256
+/// Every special-kind bit, the ones a `st_mode` answers.
+priv const WANT_SPECIAL: u16 = WANT_SOCKET | WANT_PIPE | WANT_BLOCK | WANT_CHAR
+priv const EMPTY_DIR_CHUNK: u64 = 4096
+/// Windows' `PATHEXT` when the environment does not name one.
+priv const DEFAULT_PATHEXT: str = ".COM;.EXE;.BAT;.CMD"
+
+priv fn build_want_mask(wants: Vec<Want>) -> u16 {
+    let m: u16 = 0
+    for i in 0..wants.len() {
+        m = m | match wants[i] {
+            Want.File => WANT_FILE,
+            Want.Dir => WANT_DIR,
+            Want.Link => WANT_LINK,
+            Want.Empty => WANT_EMPTY,
+            Want.Exec => WANT_EXEC,
+            Want.Socket => WANT_SOCKET,
+            Want.Pipe => WANT_PIPE,
+            Want.Block => WANT_BLOCK,
+            Want.Char => WANT_CHAR,
+        }
+    }
+    m
+}
+
+priv fn bytes_from_slice(s: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    b.push_bytes(s)
+    b
+}
+
+/// The prefix records are printed in front of, with `-C`'s base stripped: a run under
+/// `--base-directory` prints every record relative to the base it searched from, while `-a` keeps
+/// the absolute path it built (the roots are already absolute, so nothing needs stripping there).
+pub fn shown_prefix_for(
+    opts: Options, raw_root: [u8], print_cwd: str, keep_cwd_pfx: bool,
+) -> (std.bytes.Bytes, std.bytes.Bytes) {
+    let (base_sep, shown): (std.bytes.Bytes, std.bytes.Bytes) = compute_shown_prefix(raw_root, print_cwd, keep_cwd_pfx)
+    if print_cwd.len > 0 { return (base_sep, shown) }
+    match opts.base {
+        .None => (base_sep, shown),
+        .Some(base) => {
+            let flavor: std.path.PathFlavor = std.path.host_flavor()
+            let br: std.bytes.Bytes = ensure_trailing_slash_in(flavor, base)
+            let bv: [u8] = br.view_of()
+            let sv: [u8] = shown.view_of()
+            if sv.len >= bv.len && std.bytes.eq(sv[0u64..bv.len], bv) {
+                let rest: [u8] = sv[bv.len..sv.len]
+                // A root written `.` (or `./`) is the base itself once joined, and `fd -C d '' .`
+                // prints `./one.txt`: the walk keeps the `./` it wrote even though what remains
+                // after the base is nothing. An implicit root keeps nothing, as `fd -C d ''` does.
+                if rest.len == 0 && keep_cwd_pfx { return (base_sep, bytes_from_slice(b"./")) }
+                return (base_sep, bytes_from_slice(rest))
+            }
+            (base_sep, shown)
+        },
+    }
+}
+/// The git-ignore policy this run asks for: `.gitignore`, `.git/info/exclude` and the global git
+/// ignore apply unless `--no-ignore-vcs` turned them off. `.ignore` and `.fdignore` are not VCS
+/// files, so they keep working either way, exactly as `fd` reads the flag.
+pub fn ignore_policy(opts: Options) -> walk.GitIgnorePolicy {
+    if opts.no_ignore || !opts.ignore_vcs {
+        walk.GitIgnorePolicy.Never
+    } else if !opts.require_git {
+        // `--no-require-git`: every git ignore source applies even outside a repository.
+        walk.GitIgnorePolicy.Always
+    } else {
+        walk.GitIgnorePolicy.RepoOnly
+    }
+}
+
+/// The ignore sources this run reads, in the walk's own vocabulary: `-I`/`-u` turn every default
+/// source off (a custom `--ignore-file` still applies), and `--no-ignore-parent` keeps a parent
+/// directory's rules out.
+pub fn ignore_opts(opts: Options) -> walk.IgnoreOptions {
+    walk.IgnoreOptions {
+        no_ignore_dot: opts.no_ignore,
+        no_ignore_global: opts.no_ignore,
+        no_ignore_exclude: opts.no_ignore,
+        no_ignore_files: false,
+        ignore_file_case_insensitive: false,
+        no_ignore_parent: !opts.ignore_parent,
+    }
+}
+
+/// The `--ignore-file` anchor for one root: the root's own path relative to the directory the
+/// search treats as its current one (`-C`'s base, else the process cwd), `'/'`-separated, with a
+/// leading `./` run and trailing separator removed, and empty when the root is that directory.
+/// `fd` anchors custom rule files at that directory, so `bfd --ignore-file ig sub` reads
+/// `/sub/x.txt` against `sub/x.txt`.
+pub fn custom_ignore_anchor(opts: Options, raw_root: [u8], cwd: str) -> str {
+    let anchor: str = match opts.base {
+        .Some(b) => b.clone(),
+        .None => cwd.clone(),
+    }
+    ignore_anchor_in(std.path.host_flavor(), anchor, raw_root)
+}
+
+/// [[custom_ignore_anchor]] over an explicit `anchor`, so both the relative and the absolute
+/// root forms are pinned without a process-wide chdir.
+pub fn ignore_anchor_in(flavor: std.path.PathFlavor, anchor: str, raw_root: [u8]) -> str {
+    let root: str = anchor_text_in(flavor, std.text.from_utf8_lossy(raw_root))
+    let rel: str = if std.path.is_abs_in(flavor, root) {
+        if !std.path.is_abs_in(flavor, anchor) { return "" }
+        std.path.relative_in(flavor, anchor, root)
+    } else {
+        root
+    }
+    let norm: str = anchor_slashes_in(flavor, rel)
+    if norm == "." || norm == ".." || norm.starts_with("../") { return "" }
+    norm
+}
+
+/// Strips a leading `./` run and trailing separators from `p`, with `.` itself becoming empty.
+priv fn anchor_text_in(flavor: std.path.PathFlavor, p: str) -> str {
+    let lo: u64 = 0
+    while lo + 2 <= p.len && p.byte(lo) == '.' && std.path.is_sep_in(flavor, p.byte(lo + 1)) {
+        lo += 2
+        while lo < p.len && std.path.is_sep_in(flavor, p.byte(lo)) { lo += 1 }
+    }
+    let hi: u64 = p.len
+    while hi > 1 && hi > lo && std.path.is_sep_in(flavor, p.byte(hi - 1)) { hi -= 1 }
+    if hi <= lo || (hi - lo == 1 && p.byte(lo) == '.') { return "" }
+    p[lo..hi].clone()
+}
+
+/// Custom ignore rules read gitignore syntax, so every separator is `'/'` whatever the host.
+priv fn anchor_slashes_in(flavor: std.path.PathFlavor, p: str) -> str {
+    if !(flavor is std.path.PathFlavor.Windows) { return p.clone() }
+    p.replace_ascii_byte(92u8, 47u8)
+}
+
+/// The immutable root ignore set for one root: the default sources the flags allow, then every
+/// `--ignore-file` at the lowest precedence tier (`fd` reads custom ignore files last too).
+pub fn root_ignore_for(
+    opts: Options,
+    raw_root: [u8],
+    cwd: str,
+    root_dir: std.os.DirFd,
+    dm: walk.DirMeta,
+    global_ignore: Option<str>,
+    mut errors: Vec<str>,
+) -> walk.RootIgnore needs { std.sys.Fs, std.os.Libc } {
+    let rig: walk.RootIgnore = walk.build_root_ignore_with_tool_options(
+        raw_root, root_dir, dm, ignore_policy(opts),
+        global_ignore, walk.ToolIgnore.FdIgnore, ignore_opts(opts), mut errors,
+    )
+    let anchor: str = custom_ignore_anchor(opts, raw_root, cwd)
+    for i in 0..opts.custom_ignores.len() {
+        rig.add_custom_ignore_bytes(bytes_from_slice(anchor), opts.custom_ignores[i].view_of())
+    }
+    rig
+}
+
+/// Whether open directory `dir` holds an entry named any of `names` (the `--ignore-contain` test).
+pub fn dir_contains(dir: std.os.DirFd, names: Vec<str>) -> bool needs { std.os.Libc } {
+    for i in 0..names.len() {
+        let name: [u8] = names[i]
+        if name.len == 0 { continue }
+        // A missing name is the normal answer; any other errno (a permission a root cannot read
+        // through) answers the same way, so the flag never turns a probe into a search failure.
+        let found: bool = try {
+            let _ = dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        if found { return true }
+    }
+    false
+}
+
+/// Whether the directory at `leaf` under `dir` holds one of `names`: the child is named without
+/// being opened, one `fstatat` per name, so the flag costs a directory nothing unless asked.
+pub fn child_contains(dir: std.os.DirFd, leaf: [u8], names: Vec<str>) -> bool needs { std.os.Libc } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    for i in 0..names.len() {
+        let name: [u8] = names[i]
+        if name.len == 0 { continue }
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(leaf.len + name.len + 1u64)
+        b.push_bytes(leaf)
+        b.push_byte(sep_byte_in(flavor))
+        b.push_bytes(name)
+        let found: bool = try {
+            let _ = dir.fstatat_bytes(b.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        if found { return true }
+    }
+    false
+}
+
+/// Whether the global git ignore is read at all: `-I`/`-u` skip every ignore source, and
+/// `--no-ignore-vcs` skips the VCS ones.
+pub fn reads_global_ignore(opts: Options) -> bool {
+    !opts.no_ignore && opts.ignore_vcs
+}
+/// Whether a relative result keeps the `./` that `fd` prints when the root was named on the
+/// command line or `-0`/`--print0` is in use (its default, `auto`).
+priv fn keeps_cwd_prefix(opts: Options) -> bool {
+    match opts.strip {
+        // `fd` hands `-x`/`-X` the unmodified walk path, so its own default keeps `./` there
+        // even when a printed search would drop it.
+        StripCwd.Auto => opts.roots_given || opts.print0 || opts.exec.len() > 0,
+        StripCwd.Always => false,
+        StripCwd.Never => true,
+    }
+}
+
+@inline
+priv fn root_depth_ok(opts: Options) -> bool {
+    !opts.min_depth_explicit || opts.min_depth == 0
+}
+
+@inline
+priv fn sep_byte_in(flavor: std.path.PathFlavor) -> u8 {
+    match flavor {
+        .Posix => '/',
+        .Windows => '\\',
+    }
+}
+
+@inline
+priv fn is_bare_win_drive_in(flavor: std.path.PathFlavor, p: [u8]) -> bool {
+    (flavor is std.path.PathFlavor.Windows)
+        && p.len == 2u64
+        && std.text.is_ascii_alpha(p[0])
+        && p[1] == ':'
+}
+
+@inline
+priv fn has_dotslash_in(flavor: std.path.PathFlavor, b: [u8]) -> bool {
+    b.len >= 2u64 && b[0] == '.' && std.path.is_sep_in(flavor, b[1])
+}
+
+@inline
+priv fn has_dotslash(b: [u8]) -> bool {
+    has_dotslash_in(std.path.host_flavor(), b)
+}
+
+/// The path `fd` prints once it strips a leading `./`: the stripped path, except when that would
+/// begin with `-`, where `fd` keeps the `./` so the printed path never reads as a flag.
+@inline
+priv fn strip_cwd_display(b: [u8]) -> [u8] {
+    if b.len > 2 && b[2] == '-' { b } else { b[2..b.len] }
+}
+
+/// Whether `p` is already absolute/rooted under `flavor` (`/` on POSIX; drive-absolute, UNC,
+/// verbatim, device, or rooted `\`/`/` on Windows). Drive-relative `C:` and `C:foo` are false.
+@inline
+priv fn is_abs_or_rooted_in(flavor: std.path.PathFlavor, p: [u8]) -> bool {
+    match flavor {
+        .Posix => p.len > 0u64 && p[0] == '/',
+        .Windows => std.path.parse_win_prefix(p).has_root,
+    }
+}
+
+/// Resolves `path` against `cwd` for `-a` under `flavor` without mixing separators or prepending
+/// `cwd` onto rooted/foreign-drive paths. Same-drive `C:foo` / bare `C:` joins onto `cwd`.
+priv fn resolve_abs_bytes_in(flavor: std.path.PathFlavor, cwd: str, path: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    fill_abs_bytes_in(flavor, cwd, path, mut out)
+    out
+}
+
+/// [[resolve_abs_bytes_in]] into a caller-owned buffer: the same join, without allocating, so `-p`
+/// builds one subject per entry in place.
+priv fn fill_abs_bytes_in(flavor: std.path.PathFlavor, cwd: str, path: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    if is_abs_or_rooted_in(flavor, path) {
+        out.push_bytes(path)
+        return
+    }
+    if flavor is std.path.PathFlavor.Windows {
+        let wp: std.path.WinPrefix = std.path.parse_win_prefix(path)
+        if wp.kind is std.path.WinPrefixKind.DriveRel {
+            let cp: std.path.WinPrefix = std.path.parse_win_prefix(cwd)
+            if cp.drive != 0u8 && cp.drive == wp.drive {
+                let rel: [u8] = path[wp.prefix_end..path.len]
+                out.push_str(cwd)
+                if rel.len > 0u64 {
+                    if out.len() > 0 && !std.path.is_sep_in(flavor, out.byte(out.len() - 1)) {
+                        out.push_byte(sep_byte_in(flavor))
+                    }
+                    out.push_bytes(rel)
+                }
+                return
+            }
+            out.push_bytes(path)
+            return
+        }
+    }
+    let tail: [u8] = if has_dotslash_in(flavor, path) { path[2..path.len] } else { path }
+    // `.` names the current directory itself: the absolute form is `cwd`, not `<cwd>/.`.
+    if tail.len == 1u64 && tail[0] == '.' { tail = path[0..0] }
+    out.push_str(cwd)
+    if tail.len > 0u64 {
+        if out.len() > 0 && !std.path.is_sep_in(flavor, out.byte(out.len() - 1)) {
+            out.push_byte(sep_byte_in(flavor))
+        }
+        out.push_bytes(tail)
+    }
+}
+
+/// Resolves `path` against `cwd` and collapses `.` / `..` segments under `PathFlavor.Windows`
+/// so Win32 `std.sys.win_encode_wide_path_into` can prepend `\\?\` when a relative search root
+/// crosses `MAX_PATH` (260 UTF-16 units). Verbatim (`\\?\`) and device (`\\.\`) paths pass through.
+fn win_open_path_bytes(cwd: str, path: [u8]) -> std.bytes.Bytes {
+    let flavor: std.path.PathFlavor = std.path.PathFlavor.Windows
+    let wp0: std.path.WinPrefix = std.path.parse_win_prefix(path)
+    if std.path.win_kind_is_verbatim(wp0.kind) { return bytes_from_slice(path) }
+    let abs: std.bytes.Bytes = if wp0.kind is std.path.WinPrefixKind.Rooted {
+        let cwd_b: [u8] = cwd
+        let cp: std.path.WinPrefix = std.path.parse_win_prefix(cwd_b)
+        if cp.prefix_end > 0u64 {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cp.prefix_end + path.len)
+            b.push_bytes(cwd_b[0u64..cp.prefix_end])
+            b.push_bytes(path)
+            b
+        } else {
+            bytes_from_slice(path)
+        }
+    } else if wp0.has_root {
+        bytes_from_slice(path)
+    } else {
+        resolve_abs_bytes_in(flavor, cwd, path)
+    }
+    let av: [u8] = abs.view_of()
+    let wp: std.path.WinPrefix = std.path.parse_win_prefix(av)
+    if !(wp.kind is std.path.WinPrefixKind.DriveAbs) && !(wp.kind is std.path.WinPrefixKind.Unc) {
+        return abs
+    }
+    let segs: Vec<(u64, u64)> = []
+    let i: u64 = wp.root_end
+    while i < av.len {
+        while i < av.len && std.path.is_sep_in(flavor, av[i]) { i += 1u64 }
+        if i >= av.len { break }
+        let start: u64 = i
+        while i < av.len && !std.path.is_sep_in(flavor, av[i]) { i += 1u64 }
+        let seg: [u8] = av[start..i]
+        if seg.len == 1u64 && seg[0] == '.' { continue }
+        if seg.len == 2u64 && seg[0] == '.' && seg[1] == '.' {
+            if segs.len() > 0u64 { segs.truncate(segs.len() - 1u64) }
+            continue
+        }
+        segs.push((start, i))
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(av.len + 1u64)
+    for k in 0u64..wp.root_end {
+        let b: u8 = av[k]
+        out.push_byte(if b == '/' { '\\' } else { b })
+    }
+    if segs.len() > 0u64 && out.len() > 0u64 && out.byte(out.len() - 1u64) != '\\' {
+        out.push_byte('\\')
+    }
+    for s in 0u64..segs.len() {
+        if s > 0u64 { out.push_byte('\\') }
+        let (lo, hi) = segs[s]
+        out.push_bytes(av[lo..hi])
+    }
+    out
+}
+
+/// Opens `path` as a directory for the walk; on Windows, resolves relative paths against `cwd`
+/// so `std.sys.win_encode_wide_path_into` automatically applies `\\?\` beyond `MAX_PATH`.
+fn open_walk_dir_bytes(path: [u8], cwd: str, follow: bool) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.windows() && cwd.len > 0u64 {
+        let resolved: std.bytes.Bytes = win_open_path_bytes(cwd, path)
+        return std.os.DirFd.open_path_bytes(resolved.view_of(), follow)?
+    }
+    std.os.DirFd.open_path_bytes(path, follow)?
+}
+
+/// Stats a walk root; on Windows, resolves relative paths against `cwd` so roots past `MAX_PATH`
+/// get `\\?\` automatically.
+fn stat_walk_root_bytes(path: [u8], cwd: str) -> std.sys.Stat needs { std.os.Libc } fails { std.sys.IoError } {
+    if std.os.windows() && cwd.len > 0u64 {
+        let resolved: std.bytes.Bytes = win_open_path_bytes(cwd, path)
+        return walk.raw_root_stat(resolved.view_of())?
+    }
+    walk.raw_root_stat(path)?
+}
+
+/// The text `-p` matches for the walk `path`: the absolute path `fd 10.5.2` builds, which is this
+/// entry's path resolved against the current directory once, with `..` and interior `.` kept as
+/// written and only a leading `./` dropped. `buf` is the caller's, so no entry allocates.
+priv fn fill_abs_subject_in(flavor: std.path.PathFlavor, cwd: str, path: [u8], mut buf: std.bytes.Bytes) {
+    fill_abs_bytes_in(flavor, cwd, path, mut buf)
+}
+
+/// Maps the span a `-p` pattern found in the absolute subject onto the printed `body`: the two
+/// share their relative tail, so the span shifts by the difference of the two prefixes
+/// (`rel_in_subject == 0` when the caller prints the subject itself, as `-a` does). A match that
+/// reached into a directory prefix the record does not print colours nothing.
+@inline
+priv fn span_in_body(sp: Span, rel_in_subject: u64, rel_in_body: u64, body_len: u64) -> Span {
+    if sp.lo < rel_in_subject { return Span { lo: 0, hi: 0 } }
+    let lo: u64 = sp.lo - rel_in_subject + rel_in_body
+    let hi: u64 = sp.hi - rel_in_subject + rel_in_body
+    Span { lo, hi: if hi > body_len { body_len } else { hi } }
+}
+
+/// [[span_in_body]] for a record whose `body` is the printed path itself: both it and
+/// `subject` end in the same relative tail, measured past the `./` a dash guard keeps (which the
+/// subject has already dropped), so neither length is ever subtracted from the other. A match
+/// that reached into the current directory's own prefix, which the record does not print, colours
+/// nothing.
+@inline
+priv fn span_in_printed(sp: Span, subject_len: u64, body: [u8]) -> Span {
+    let skip: u64 = if body.len >= 2u64 && body[0] == '.' && std.path.is_sep_in(std.path.host_flavor(), body[1]) {
+        2u64
+    } else {
+        0u64
+    }
+    let tail: u64 = body.len - skip
+    if subject_len < tail { return Span { lo: 0, hi: 0 } }
+    span_in_body(sp, subject_len - tail, skip, body.len)
+}
+
+priv fn empty_entry_raw(path: [u8], kind: std.sys.FileKind, follow: bool) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    if kind is std.sys.FileKind.Dir {
+        let d: std.os.DirFd = std.os.DirFd.open_path_bytes(path, follow)?
+        defer std.os.DirFd.close_quiet(move d)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(EMPTY_DIR_CHUNK)
+        let cur: std.os.DirCursor = std.os.DirCursor.new()
+        cur.next(d, mut buf, EMPTY_DIR_CHUNK)? is .None
+    } else if kind is std.sys.FileKind.File {
+        let flags: i32 = if follow { 0i32 } else { std.os.AT_SYMLINK_NOFOLLOW }
+        let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+        defer { let _: i32 = std.os.DirFd.into_raw(move cwd) }
+        std.sys.stat_meta(cwd.fstatat_bytes(path, flags)?).len == 0
+    } else {
+        false
+    }
+}
+
+/// What the filters still need from the entry's own metadata before it can be a result: `-t e`'s
+/// emptiness, `-t x`'s execute bit, `-S`'s size, `--changed-*`'s modification time and the
+/// `st_mode` that names `-t s`/`-t p`/`-t b`/`-t c`. None of them is read unless a flag asks, so
+/// an ordinary search stays one listing per directory.
+@derive(Copy)
+priv struct EntryProbe {
+    empty: bool,
+    exec: bool,
+    size: bool,
+    time: bool,
+    /// `-o`/`--owner`: the entry's own uid and gid must satisfy the filter.
+    owner: bool,
+    /// The special-kind bit `st_mode` must name (`0` when the dirent's own kind decided).
+    special: u16,
+}
+
+/// Whether any filter reads the entry's own metadata, which is what makes one Darwin
+/// `getattrlistbulk` pass pay for itself: `-S`, `--changed-*`, `-t e`, `-t x` and the
+/// `-t s`/`p`/`b`/`c` bits that only `st_mode` names. Nothing else asks for a `fstatat`,
+/// so an ordinary search stays one listing per directory.
+pub fn wants_bulk_meta(want_mask: u16, opts: Options) -> bool {
+    (want_mask & (WANT_EMPTY | WANT_EXEC | WANT_SPECIAL)) != 0u16
+        || opts.sizes.len() > 0
+        || opts.changed_within is .Some(_)
+        || opts.changed_before is .Some(_)
+        || opts.owner is .Some(_)
+}
+/// Whether an entry can be a result: the `-t` kind mask first (cheapest), then the probes the
+/// caller owns, then `-e`.
+@derive(Copy)
+priv enum EntryGate {
+    Drop,
+    Probe { needs: EntryProbe },
+    Emit,
+}
+
+/// The one entry filter the serial walker and the parallel workers share, holding `fd`'s model:
+/// the kind bits are a union (`-t f -t l` is files and links), while `-t x` and `-t e` are probes
+/// that gate every entry the kinds admit. `fd`'s `-t x` is executable *files*, so it adds files to
+/// the kind set and then asks the execute probe of every result: `-t f -t x` is executable files
+/// only, `-t x -t l` is executable files and executable-target symlinks (a link is judged by its
+/// target, and a broken link never is), and `-t d -t x` is executable directories beside them.
+/// `-t e` alone widens to empty files and directories; beside an explicit file or directory bit
+/// it only gates those kinds.
+@inline
+priv fn filter_entry(want_mask: u16, kind: std.sys.FileKind, leaf: [u8], opts: Options) -> EntryGate {
+    let kinds: u16 = want_mask & ~(WANT_EMPTY | WANT_EXEC)
+    let wants_empty: bool = (want_mask & WANT_EMPTY) != 0
+    let wants_exec: bool = (want_mask & WANT_EXEC) != 0
+    if wants_exec { kinds |= WANT_FILE }
+    if wants_empty && (kinds & (WANT_FILE | WANT_DIR)) == 0u16 { kinds |= WANT_FILE | WANT_DIR }
+    let is_file: bool = kind is std.sys.FileKind.File
+    let wants_size: bool = opts.sizes.len() > 0
+    let wants_time: bool = opts.changed_within is .Some(_) || opts.changed_before is .Some(_)
+    let wants_owner: bool = opts.owner is .Some(_)
+    // `fd`'s size filter counts regular files only, so `-S` beside `-t d` answers nothing. It
+    // asks `path.is_file()` first, though, and that follows a symlink, so a link to a file is
+    // judged by the link's own size (the probe below confirms the target).
+    let size_kind_ok: bool = is_file || (kind is std.sys.FileKind.Symlink && !opts.follow)
+    if wants_size && !size_kind_ok { return EntryGate.Drop }
+    // Cheap facts first, always: a name `-e` rejects can never be a result, so it never reaches a
+    // `fstatat`/`opendir`. `fd` reads the extension right after the kind, before any metadata.
+    if !ext_ok_bytes(opts.exts, opts.raw_exts, leaf) { return EntryGate.Drop }
+    // No type filter at all admits everything; every other mask is the union its bits name.
+    let kind_ok: bool = kinds == 0u16 || (kinds & kind_bit(kind)) != 0u16
+    // `-t s`/`p`/`b`/`c` are the one kind test no dirent answers: an `Other` entry is refused only
+    // after its `st_mode` is read, and only for the special bits the mask actually asks for.
+    let special: u16 = if kind is std.sys.FileKind.Other { kinds & WANT_SPECIAL } else { 0u16 }
+    if !kind_ok && special == 0u16 { return EntryGate.Drop }
+    if wants_empty || wants_exec || wants_size || wants_time || wants_owner || special != 0u16 {
+        return EntryGate.Probe {
+            needs: EntryProbe {
+                empty: wants_empty,
+                exec: wants_exec,
+                size: wants_size,
+                time: wants_time,
+                owner: wants_owner,
+                special,
+            },
+        }
+    }
+    EntryGate.Emit
+}
+
+/// Result of evaluating an [[EntryProbe]] on one entry. Returning `ReadErr` lets each caller
+/// format and push a `ParDiag.ReadErr` only when a failed emptiness probe actually happened.
+@derive(Copy)
+priv enum ProbeOutcome {
+    Pass,
+    Reject,
+    ReadErr,
+}
+
+/// Evaluates `needs` on `target` (either a leaf inside `dir` when `by_path` is false, or a raw
+/// path when `by_path` is true, reusing `meta` whenever Darwin's bulk record already holds the
+/// requested fields). Inlined so callers constant-fold `by_path` and `follow` with zero extra
+/// allocation on the walk hot paths.
+@inline
+priv fn probe_entry(
+    dir: std.os.DirFd,
+    target: [u8],
+    by_path: bool,
+    needs: EntryProbe,
+    kind: std.sys.FileKind,
+    follow: bool,
+    meta: walk.BulkMeta,
+    opts: Options,
+    mut empty_buf: std.bytes.Bytes,
+) -> ProbeOutcome needs { std.os.Libc } {
+    let empty_ok: bool = true
+    let exec_ok: bool = true
+    // A regular file's emptiness is its size, and Darwin's bulk record already holds it; a
+    // directory still has to be read, and a link is never empty.
+    if needs.empty {
+        if meta.present && kind is std.sys.FileKind.File {
+            empty_ok = meta.size == 0u64
+        } else {
+            empty_ok = try {
+                if by_path {
+                    empty_entry_raw(target, kind, follow)?
+                } else {
+                    empty_entry_in_dir(dir, target, kind, follow, mut empty_buf)?
+                }
+            } catch {
+                std.os.Errno { .. } => return ProbeOutcome.ReadErr,
+            }
+        }
+    }
+    // `fd` asks `path.executable()`: the OS's effective-access probe, which follows a link and
+    // answers whether this user may run the target (a broken link never is).
+    if needs.exec {
+        exec_ok = if by_path {
+            entry_exec_raw(target, opts.pathext)
+        } else {
+            entry_exec_in_dir(dir, target, opts.pathext)
+        }
+    }
+    let size_ok_v: bool = true
+    let time_ok_v: bool = true
+    let owner_ok_v: bool = true
+    let mode: u16 = 0u16
+    if needs.size || needs.time || needs.owner || needs.special != 0u16 {
+        // `-S` asks `path.is_file()` (which follows a symlink) and then compares the link's own
+        // size, so a symlink still needs the one following stat; the owner is never in the bulk
+        // record, so `-o` always takes the `fstatat` branch.
+        let check_link_target: bool = needs.size && kind is std.sys.FileKind.Symlink && !follow
+        if meta.present && !needs.owner && !check_link_target {
+            if needs.size { size_ok_v = size_ok(opts.sizes.view_of(), meta.size) }
+            if needs.time { time_ok_v = changed_ok(meta.mtime_ns, window_of(opts)) }
+            if needs.special != 0u16 { mode = meta.mode }
+        } else {
+            let st_opt: Option<std.sys.CStat> = if by_path {
+                stat_path_raw(target, follow)
+            } else {
+                stat_leaf_in_dir(dir, target, follow)
+            }
+            match st_opt {
+                .Some(st) => {
+                    if needs.size {
+                        size_ok_v = size_ok(opts.sizes.view_of(), stat_len(st))
+                        if size_ok_v && check_link_target {
+                            let tgt: Option<std.sys.CStat> = if by_path {
+                                stat_path_raw(target, true)
+                            } else {
+                                stat_leaf_in_dir(dir, target, true)
+                            }
+                            size_ok_v = match tgt {
+                                .Some(t) => stat_is_file(t),
+                                .None => false,
+                            }
+                        }
+                    }
+                    if needs.time { time_ok_v = changed_ok(stat_mtime_ns(st), window_of(opts)) }
+                    if needs.owner {
+                        if opts.owner is .Some(of) { owner_ok_v = OwnerFilter.matches(of, st) }
+                    }
+                    if needs.special != 0u16 { mode = std.sys.stat_mode(st) }
+                },
+                .None => return ProbeOutcome.Reject,
+            }
+        }
+    }
+    if entry_accepted(empty_ok, exec_ok, size_ok_v, time_ok_v, owner_ok_v, needs.special, mode) {
+        ProbeOutcome.Pass
+    } else {
+        ProbeOutcome.Reject
+    }
+}
+
+/// Evaluates `needs` for one directory entry reached through `dir`.
+@inline
+priv fn probe_entry_in_dir(
+    dir: std.os.DirFd,
+    leaf: [u8],
+    needs: EntryProbe,
+    kind: std.sys.FileKind,
+    follow: bool,
+    meta: walk.BulkMeta,
+    opts: Options,
+    mut empty_buf: std.bytes.Bytes,
+) -> ProbeOutcome needs { std.os.Libc } {
+    probe_entry(dir, leaf, false, needs, kind, follow, meta, opts, mut empty_buf)
+}
+
+/// Evaluates `needs` for one entry reached by path (a file/link root or a `--tracked` entry).
+@inline
+priv fn probe_entry_path(
+    path: [u8],
+    needs: EntryProbe,
+    kind: std.sys.FileKind,
+    follow: bool,
+    opts: Options,
+) -> ProbeOutcome needs { std.os.Libc } {
+    let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer { let _: i32 = std.os.DirFd.into_raw(move cwd) }
+    let empty_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    probe_entry(cwd, path, true, needs, kind, follow, walk.BulkMeta.none(), opts, mut empty_buf)
+}
+
+/// Whether the probes [[EntryProbe]] asked for accepted the entry: each `*_ok` is true when that
+/// probe was not asked for, and `st_mode` must name the `special` bit when one was (an entry whose
+/// dirent kind already decided passes `0`).
+@inline
+priv fn entry_accepted(
+    empty_ok: bool, exec_ok: bool, size_ok: bool, time_ok: bool, owner_ok: bool,
+    special: u16, mode: u16,
+) -> bool {
+    empty_ok && exec_ok && size_ok && time_ok && owner_ok
+        && (special == 0u16 || (special & special_bit(mode)) != 0u16)
+}
+
+/// The `-t s`/`-t p`/`-t b`/`-t c` bit one `st_mode` names: `S_IFSOCK`, `S_IFIFO`, `S_IFBLK`,
+/// `S_IFCHR` (`S_IFMT`'s high nibble). Windows has no such nodes, so every mode answers `0` there.
+priv fn special_bit(mode: u16) -> u16 {
+    let format: u16 = mode & 61440u16
+    if format == 49152u16 {
+        WANT_SOCKET
+    } else if format == 4096u16 {
+        WANT_PIPE
+    } else if format == 24576u16 {
+        WANT_BLOCK
+    } else if format == 8192u16 {
+        WANT_CHAR
+    } else {
+        0u16
+    }
+}
+
+@inline
+priv fn ends_with_ignore_ascii_case(leaf: [u8], suffix: [u8]) -> bool {
+    if suffix.len == 0 || leaf.len < suffix.len { return false }
+    let off: u64 = leaf.len - suffix.len
+    for i in 0..suffix.len {
+        if std.text.ascii_lower(leaf[off + i]) != std.text.ascii_lower(suffix[i]) { return false }
+    }
+    true
+}
+
+/// Whether `leaf` names an executable under Windows `PATHEXT` (`;`-separated, matched
+/// case-insensitively, defaulting to `.COM;.EXE;.BAT;.CMD` when the table is empty). Windows has
+/// no POSIX execute bits, so the extension table is the whole answer there.
+priv fn pathext_exec(leaf: [u8], pathext: str) -> bool {
+    let table: str = if pathext.len > 0 { pathext } else { DEFAULT_PATHEXT }
+    let n: u64 = table.len
+    let start: u64 = 0
+    while start <= n {
+        let end: u64 = std.bytes.find_byte(table, start, n, ';')
+        if end > start && ends_with_ignore_ascii_case(leaf, table[start..end]) { return true }
+        if end >= n { break }
+        start = end + 1
+    }
+    false
+}
+
+/// `-t x` for one entry reached through an open directory: whether the effective user/group may
+/// execute it (`faccessat(AT_EACCESS, X_OK)`, the probe `fd`'s `path.executable()` makes), or the
+/// Windows `PATHEXT` answer. A symlink is always judged by its target, as `fd` follows it there;
+/// a broken link or any failed probe is not executable.
+priv fn entry_exec_in_dir(dir: std.os.DirFd, leaf: [u8], pathext: str) -> bool needs { std.os.Libc } {
+    if std.os.windows() { return pathext_exec(leaf, pathext) }
+    dir.access_bytes(leaf, std.os.X_OK)
+}
+
+/// `-t x` for one entry reached by path (a root file, `--tracked`, or the serial walker's entry).
+priv fn entry_exec_raw(path: [u8], pathext: str) -> bool needs { std.os.Libc } {
+    if std.os.windows() { return pathext_exec(walk.leaf_of_bytes(path), pathext) }
+    let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer { let _: i32 = std.os.DirFd.into_raw(move cwd) }
+    cwd.access_bytes(path, std.os.X_OK)
+}
+
+/// `st`'s size as `fd` reads it: a negative `st_size` (a pseudo-file) counts as zero.
+priv fn stat_len(st: std.sys.CStat) -> u64 {
+    let n: i64 = std.sys.stat_size(st)
+    if n > 0 { n.to_u64() } else { 0 }
+}
+
+/// `st`'s modification time in nanoseconds, clamped at the `i64` bounds the way
+/// `std.sys.stat_meta` clamps it.
+priv fn stat_mtime_ns(st: std.sys.CStat) -> i64 {
+    let ts: std.os.Timespec = std.sys.stat_mtime(st)
+    let base: i64 = try {
+        ts.sec.checked_mul(1_000_000_000)?
+    } catch {
+        std.Overflow { .. } => return if ts.sec > 0 { std.i64.MAX } else { std.i64.MIN },
+    }
+    try {
+        base.checked_add(ts.nsec)?
+    } catch {
+        std.Overflow { .. } => if ts.nsec > 0 { std.i64.MAX } else { std.i64.MIN },
+    }
+}
+
+/// Whether a stat names a regular file (what `fd`'s size filter asks `path.is_file()`).
+priv fn stat_is_file(st: std.sys.CStat) -> bool {
+    std.sys.stat_meta(st).kind is std.sys.FileKind.File
+}
+
+/// Stats one entry reached through an open directory (`-S`, `--changed-*`); `.None` is a failed
+/// stat, which drops the entry as `fd`'s filter does.
+priv fn stat_leaf_in_dir(dir: std.os.DirFd, leaf: [u8], follow: bool) -> Option<std.sys.CStat> needs { std.os.Libc } {
+    let flags: i32 = if follow { 0i32 } else { std.os.AT_SYMLINK_NOFOLLOW }
+    try {
+        .Some(dir.fstatat_bytes(leaf, flags)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+/// Stats one entry by path (a root file, or the serial walker's entry).
+priv fn stat_path_raw(path: [u8], follow: bool) -> Option<std.sys.CStat> needs { std.os.Libc } {
+    let flags: i32 = if follow { 0i32 } else { std.os.AT_SYMLINK_NOFOLLOW }
+    let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer { let _: i32 = std.os.DirFd.into_raw(move cwd) }
+    try {
+        .Some(cwd.fstatat_bytes(path, flags)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+
+@inline
+priv fn kind_bit(kind: std.sys.FileKind) -> u16 {
+    match kind {
+        std.sys.FileKind.File => WANT_FILE,
+        std.sys.FileKind.Dir => WANT_DIR,
+        std.sys.FileKind.Symlink => WANT_LINK,
+        std.sys.FileKind.Other => 0u16,
+    }
+}
+
+@inline
+priv fn depth_le(depth: u64, max_depth: Option<u64>) -> bool {
+    match max_depth { .None => true, .Some(md) => depth <= md }
+}
+
+@inline
+priv fn depth_lt(depth: u64, max_depth: Option<u64>) -> bool {
+    match max_depth { .None => true, .Some(md) => depth < md }
+}
+
+@inline
+priv fn eq_ignore_ascii_case_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) { return false }
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ext_dot_offset(leaf: [u8], elen: u64) -> Option<u64> {
+    if elen >= leaf.len - 1u64 { return .None }
+    let dot: u64 = leaf.len - elen - 1u64
+    if leaf[dot] == '.' { .Some(dot) } else { .None }
+}
+
+@inline
+priv fn has_ext(leaf: [u8], ext: [u8]) -> bool {
+    let .Some(dot) = ext_dot_offset(leaf, ext.len) else { return false }
+    eq_ignore_ascii_case_bytes(leaf[dot + 1..leaf.len], ext)
+}
+
+/// Whether raw entry name `leaf` ends with `.ext` (ASCII case-insensitive, matching `fd`),
+/// requiring at least one byte before the separator dot and excluding `.` / `..`. Handles
+/// compound extensions (`tar.gz`), dotfiles (`.hidden.rs`), and non-UTF-8 names without allocating.
+@inline
+priv fn ext_ok_bytes(exts: Vec<str>, raw_exts: Vec<std.bytes.Bytes>, leaf: [u8]) -> bool {
+    let n: u64 = exts.len()
+    let rn: u64 = raw_exts.len()
+    if n == 0 && rn == 0 { return true }
+    let len: u64 = leaf.len
+    if len <= 1 || (len == 2 && leaf[0] == '.' && leaf[1] == '.') { return false }
+    for k in 0..n {
+        if has_ext(leaf, exts[k]) { return true }
+    }
+    for k in 0..rn {
+        if has_ext(leaf, raw_exts[k].view_of()) { return true }
+    }
+    false
+}
+
+/// Pre-lowercased extension matcher built once per walk, keeping the single-extension case inline
+/// without re-lowering extension bytes or touching `Options.exts` / `Options.raw_exts` per entry.
+priv struct ExtFilter {
+    active: bool,
+    single_only: bool,
+    single_lo: std.bytes.Bytes,
+    single_len: u64,
+    single_last: u8,
+    single_last_mask: u8,
+    single_w0: u32,
+    single_mw0: u32,
+    many_min_len: u64,
+    many_lo0: u64,
+    many_lo1: u64,
+    many_any_hi: bool,
+    many_lo: Vec<std.bytes.Bytes>,
+}
+
+priv fn ext_filter_empty() -> ExtFilter {
+    ExtFilter {
+        active: false, single_only: false,
+        single_lo: std.bytes.Bytes.new(), single_len: 0u64,
+        single_last: 0u8, single_last_mask: 0u8, single_w0: 0u32, single_mw0: 0u32,
+        many_min_len: 0u64, many_lo0: 0u64, many_lo1: 0u64, many_any_hi: false,
+        many_lo: [],
+    }
+}
+
+fn ExtFilter.new(exts: Vec<str>, raw_exts: Vec<std.bytes.Bytes>) -> ExtFilter {
+    let n: u64 = exts.len()
+    let rn: u64 = raw_exts.len()
+    let total: u64 = n + rn
+    if total == 0u64 { return ext_filter_empty() }
+    if total == 1u64 {
+        let lo: std.bytes.Bytes = if n == 1u64 { lower_bytes_of(exts[0u64]) } else { lower_bytes_of(raw_exts[0u64].view_of()) }
+        let lv: [u8] = lo.view_of()
+        let slen: u64 = lv.len
+        let last: u8 = if slen > 0u64 { lv[slen - 1u64] } else { 0u8 }
+        let last_mask: u8 = if slen > 0u64 { alpha_mask(last) } else { 0u8 }
+        let w0: u32 = if slen >= 4u64 { std.bytes.load_u32_le(lv, 0u64) }
+            else if slen == 3u64 { 46u32 | (lv[0u64].to_u32() << 8u32) | (lv[1u64].to_u32() << 16u32) | (lv[2u64].to_u32() << 24u32) }
+            else if slen == 2u64 { lv[0u64].to_u32() } else { 0u32 }
+        let mw0: u32 = if slen >= 4u64 { fold_word_mask(lv, 0u64) }
+            else if slen == 3u64 { (alpha_mask(lv[0u64]).to_u32() << 8u32) | (alpha_mask(lv[1u64]).to_u32() << 16u32) | (alpha_mask(lv[2u64]).to_u32() << 24u32) }
+            else if slen == 2u64 { alpha_mask(lv[0u64]).to_u32() } else { 0u32 }
+        return ExtFilter {
+            active: true, single_only: true,
+            single_lo: move lo, single_len: slen,
+            single_last: last, single_last_mask: last_mask, single_w0: w0, single_mw0: mw0,
+            many_min_len: 0u64, many_lo0: 0u64, many_lo1: 0u64, many_any_hi: false,
+            many_lo: [],
+        }
+    }
+    let many_lo: Vec<std.bytes.Bytes> = Vec.with_capacity(total)
+    for k in 0u64..n { many_lo.push(lower_bytes_of(exts[k])) }
+    for k in 0u64..rn { many_lo.push(lower_bytes_of(raw_exts[k].view_of())) }
+    let min_len: u64 = std.u64.MAX
+    let lo0: u64 = 0u64
+    let lo1: u64 = 0u64
+    let any_hi: bool = false
+    for k in 0u64..many_lo.len() {
+        let ev: [u8] = many_lo[k].view_of()
+        let need: u64 = ev.len + 2u64
+        if need < min_len { min_len = need }
+        let b: u8 = if ev.len == 0u64 { '.' } else { ev[ev.len - 1u64] }
+        if b < 64u8 { lo0 |= 1u64 << b.to_u64() }
+        else if b < 128u8 { lo1 |= 1u64 << (b - 64u8).to_u64() }
+        else { any_hi = true }
+    }
+    ExtFilter {
+        active: true, single_only: false,
+        single_lo: std.bytes.Bytes.new(), single_len: 0u64,
+        single_last: 0u8, single_last_mask: 0u8, single_w0: 0u32, single_mw0: 0u32,
+        many_min_len: min_len, many_lo0: lo0, many_lo1: lo1, many_any_hi: any_hi,
+        many_lo: move many_lo,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn match_ext_lower(leaf: [u8], ext_lo: [u8]) -> bool {
+    let elen: u64 = ext_lo.len
+    let .Some(dot) = ext_dot_offset(leaf, elen) else { return false }
+    if elen == 0u64 { return true }
+    eq_folded_lower(leaf[dot + 1u64..leaf.len], ext_lo)
+}
+
+@inline(always)
+@overflow(wrap)
+fn ExtFilter.matches(f: ExtFilter, leaf: [u8]) -> bool {
+    if !f.active { return true }
+    let len: u64 = leaf.len
+    if f.single_only {
+        let elen: u64 = f.single_len
+        if elen == 0u64 {
+            return len >= 2u64 && leaf[len - 1u64] == '.' && !(len == 2u64 && leaf[0u64] == '.')
+        }
+        if len < elen + 2u64 { return false }
+        if (leaf[len - 1u64] | f.single_last_mask) != f.single_last { return false }
+        let dot: u64 = len - elen - 1u64
+        if elen == 3u64 { return (std.bytes.load_u32_le(leaf, dot) | f.single_mw0) == f.single_w0 }
+        if leaf[dot] != '.' { return false }
+        if elen == 1u64 { return true }
+        if elen == 2u64 { return (leaf[dot + 1u64].to_u32() | f.single_mw0) == f.single_w0 }
+        if (std.bytes.load_u32_le(leaf, dot + 1u64) | f.single_mw0) != f.single_w0 { return false }
+        if elen <= 5u64 { return true }
+        let sv: [u8] = f.single_lo.view_of()
+        return eq_folded_lower(leaf[dot + 5u64..len - 1u64], sv[4u64..elen - 1u64])
+    }
+    if len < f.many_min_len { return false }
+    if !f.many_any_hi {
+        let last: u8 = std.text.ascii_lower(leaf[len - 1u64])
+        if last >= 128u8 { return false }
+        let hit: bool = if last < 64u8 { ((f.many_lo0 >> last.to_u64()) & 1u64) != 0u64 } else { ((f.many_lo1 >> (last - 64u8).to_u64()) & 1u64) != 0u64 }
+        if !hit { return false }
+    }
+    if len == 2u64 && leaf[0u64] == '.' && leaf[1u64] == '.' { return false }
+    for k in 0u64..f.many_lo.len() {
+        if match_ext_lower(leaf, f.many_lo[k].view_of()) { return true }
+    }
+    false
+}
+
+/// Pre-compiled simple positive leaf `-E` rule (`tag`: 0=suffix, 1=prefix, 2=exact, 3=any).
+priv struct SimpleExcl { tag: u8, dir_only: bool, sentinel: u8, lit: std.bytes.Bytes }
+
+/// Compiled `-E` exclude matcher (`mode`: 0=none, 1=single, 2=multi, 3=general fallback).
+priv struct ExcludeFilter { mode: u8, s_tag: u8, s_dir_only: bool, s_sentinel: u8, s_lit: std.bytes.Bytes, rules: Vec<SimpleExcl> }
+
+priv fn excl_empty(mode: u8) -> ExcludeFilter {
+    ExcludeFilter { mode, s_tag: 0u8, s_dir_only: false, s_sentinel: 0u8, s_lit: std.bytes.Bytes.new(), rules: [] }
+}
+
+priv fn parse_simple_excl(g: walk.Glob) -> Option<SimpleExcl> {
+    if g.negated || g.anchored || g.case_insensitive || g.brace_variants.len() > 0u64 { return .None }
+    let pat: [u8] = g.pattern
+    let n: u64 = pat.len
+    let lead: bool = pat[0u64] == '*'
+    let trail: bool = pat[n - 1u64] == '*'
+    let s0: u64 = 0u64; let e0: u64 = 0u64; let lits: u64 = 0u64; let i: u64 = 0u64
+    while i < n {
+        while i < n && pat[i] == '*' { i += 1u64 }
+        if i >= n { break }
+        let st: u64 = i
+        while i < n && pat[i] != '*' {
+            let c: u8 = pat[i]
+            if c == '?' || c == '[' || c == ']' || c == '{' || c == '}' || c == '\\' || c == '/' { return .None }
+            i += 1u64
+        }
+        if lits != 0u64 { return .None }
+        s0 = st; e0 = i; lits = 1u64
+    }
+    if lits == 0u64 { return .Some(SimpleExcl { tag: 3u8, dir_only: g.dir_only, sentinel: 0u8, lit: std.bytes.Bytes.new() }) }
+    if lead && trail { return .None }
+    let sub: [u8] = pat[s0..e0]
+    let tag: u8 = if lead { 0u8 } else if trail { 1u8 } else { 2u8 }
+    .Some(SimpleExcl { tag, dir_only: g.dir_only, sentinel: if tag == 1u8 { sub[0u64] } else { sub[sub.len - 1u64] }, lit: bytes_from_slice(sub) })
+}
+
+priv fn excl_filter_new(globs: Vec<walk.Glob>) -> ExcludeFilter {
+    if globs.len() == 0u64 { return excl_empty(0u8) }
+    let rules: Vec<SimpleExcl> = []
+    for k in 0u64..globs.len() {
+        if globs[k].pattern.len == 0u64 { continue }
+        match parse_simple_excl(globs[k]) { .Some(r) => rules.push(move r), .None => return excl_empty(3u8) }
+    }
+    if rules.len() == 0u64 { return excl_empty(0u8) }
+    if rules.len() == 1u64 && (try rules.pop()) is .Ok(r) {
+        return ExcludeFilter { mode: 1u8, s_tag: r.tag, s_dir_only: r.dir_only, s_sentinel: r.sentinel, s_lit: move r.lit, rules: [] }
+    }
+    ExcludeFilter { mode: 2u8, s_tag: 0u8, s_dir_only: false, s_sentinel: 0u8, s_lit: std.bytes.Bytes.new(), rules: move rules }
+}
+
+@inline(always)
+priv fn match_simple_excl(tag: u8, dir_only: bool, sentinel: u8, lit: [u8], leaf: [u8], is_dir: bool) -> bool {
+    if dir_only && !is_dir { return false }
+    if tag == 0u8 { return match_glob_suffix(leaf, lit, sentinel, 0u8, false) }
+    if tag == 1u8 { return match_glob_prefix(leaf, lit, sentinel, 0u8, false) }
+    tag == 3u8 || (leaf.len == lit.len && leaf[leaf.len - 1u64] == sentinel && std.bytes.eq(leaf, lit))
+}
+
+@inline(always)
+priv fn excl_matches(f: ExcludeFilter, leaf: [u8], is_dir: bool) -> bool {
+    if f.mode == 0u8 { return false }
+    if f.mode == 1u8 { return match_simple_excl(f.s_tag, f.s_dir_only, f.s_sentinel, f.s_lit.view_of(), leaf, is_dir) }
+    for k in 0u64..f.rules.len() {
+        let r: SimpleExcl = f.rules[k]
+        if match_simple_excl(r.tag, r.dir_only, r.sentinel, r.lit.view_of(), leaf, is_dir) { return true }
+    }
+    false
+}
+
+@inline(always)
+priv fn dent_excl_matches(
+    excl: ExcludeFilter, excludes: [walk.Glob], dir_rel: [u8], leaf: [u8], is_dir: bool,
+    mut scratch: walk.EntryScratch,
+) -> bool {
+    if excl.mode <= 2u8 { return excl_matches(excl, leaf, is_dir) }
+    scratch.reset()
+    walk.exclude_verdict_entry(excludes, dir_rel, leaf, if is_dir { .Dir } else { .File }, mut scratch) is .Some(true)
+}
+
+/// Validates and returns `d_reclen` at `dent[at..filled]`, or `0` if malformed.
+@inline(always)
+@overflow(wrap)
+priv fn linux_reclen(dent: [u8], at: u64, filled: u64) -> u64 {
+    if filled - at < 20u64 { return 0u64 }
+    let r: u64 = dent[at + 16u64].to_u64() | (dent[at + 17u64].to_u64() << 8u64)
+    if r >= 20u64 && r <= filled - at { r } else { 0u64 }
+}
+
+/// Byte index of the first NUL byte in `dent[start..end]` using 32/16-byte SIMD, or `end`.
+@inline(always)
+@overflow(wrap)
+priv fn linux_cstr_end(dent: [u8], start: u64, end: u64) -> u64 {
+    let p: u64 = start
+    let n: u64 = dent.len
+    if p + 32u64 <= n {
+        let z32: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+        while p < end && p + 32u64 <= n {
+            let m: u32 = std.simd.boolx32.bitmask(std.simd.u8x32.load(dent, p) == z32)
+            if m != 0u32 {
+                let hit: u64 = p + std.u32.trailing_zeros(m).to_u64()
+                return if hit < end { hit } else { end }
+            }
+            p += 32u64
+        }
+    }
+    if p < end && p + 16u64 <= n {
+        let z16: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+        let m: u32 = std.simd.boolx16.bitmask(std.simd.u8x16.load(dent, p) == z16)
+        if m != 0u32 {
+            let hit: u64 = p + std.u32.trailing_zeros(m).to_u64()
+            return if hit < end { hit } else { end }
+        }
+        p += 16u64
+    }
+    while p < end && p < n { if dent[p] == 0u8 { return p }; p += 1u64 }
+    end
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn linux_is_dot(dent: [u8], name_at: u64, rec_end: u64) -> bool {
+    (name_at + 1u64 < rec_end && dent[name_at + 1u64] == 0u8)
+        || (name_at + 2u64 < rec_end && dent[name_at + 1u64] == '.' && dent[name_at + 2u64] == 0u8)
+}
+
+@inline(always)
+priv fn linux_dtype_kind(
+    dir: std.os.DirFd, dent_buf: std.bytes.Bytes, name_at: u64, nlen: u64, dt: u8, mut st: std.sys.CStat,
+) -> std.sys.FileKind needs { std.os.Libc } {
+    if dt == 8u8 { std.sys.FileKind.File } else if dt == 4u8 { std.sys.FileKind.Dir }
+    else if dt == 10u8 { std.sys.FileKind.Symlink } else if dt != 0u8 { std.sys.FileKind.Other }
+    else { walk.resolve_dirent_kind(dir, dent_buf, std.os.RawDirent { name_off: name_at, name_len: nlen, dtype: 0u8 }, mut st) }
+}
+
+@inline(always)
+priv fn record_linux_dot(
+    dir: std.os.DirFd, dent_buf: std.bytes.Bytes, leaf: [u8], name_at: u64, dt: u8, mut dm: walk.DirMeta, mut st: std.sys.CStat,
+) needs { std.os.Libc } {
+    if leaf.len == 4u64 && std.bytes.eq(leaf, b".git") {
+        let k: std.sys.FileKind = linux_dtype_kind(dir, dent_buf, name_at, 4u64, dt, mut st)
+        if !(k is std.sys.FileKind.Other) { dm.local_git = .Some(k) }
+    } else if leaf.len == 10u64 && std.bytes.eq(leaf, b".gitignore") { dm.has_gitignore = true }
+    else if leaf.len == 7u64 && std.bytes.eq(leaf, b".ignore") { dm.has_ignore = true }
+    else if leaf.len == 9u64 && std.bytes.eq(leaf, b".fdignore") { dm.has_fdignore = true }
+    else if leaf.len == 9u64 && std.bytes.eq(leaf, b".rgignore") { dm.has_rgignore = true }
+}
+
+@overflow(wrap)
+priv fn linux_chunk_to_slab(
+    dir: std.os.DirFd, dent_buf: std.bytes.Bytes, filled: u64, scan_dots: bool,
+    drop_files: bool, ext: ExtFilter, can_pre_pat: bool, pat: Pattern,
+    mut dm: walk.DirMeta, mut st: std.sys.CStat, mut names: std.bytes.Bytes, mut items: Vec<walk.RawDirItem>,
+) -> bool needs { std.os.Libc } {
+    let dv: [u8] = dent_buf.view_range(0u64, filled); let at: u64 = 0u64
+    while at < filled {
+        let rl: u64 = linux_reclen(dv, at, filled); if rl == 0u64 { return false }
+        let na: u64 = at + 19u64; let re: u64 = at + rl
+        if dv[na] == '.' && linux_is_dot(dv, na, re) { at = re; continue }
+        let ne: u64 = linux_cstr_end(dv, na, re); if ne <= na || ne >= re { return false }
+        let nl: u64 = ne - na; let leaf: [u8] = dv[na..ne]; let dt: u8 = dv[at + 18u64]
+        if scan_dots && dv[na] == '.' { record_linux_dot(dir, dent_buf, leaf, na, dt, mut dm, mut st) }
+        let kind: std.sys.FileKind = linux_dtype_kind(dir, dent_buf, na, nl, dt, mut st)
+        if (kind is std.sys.FileKind.File) && (drop_files || (ext.active && !ExtFilter.matches(ext, leaf)) || (can_pre_pat && !pat.matches_leaf(leaf))) {
+            at = re; continue
+        }
+        let off: u64 = names.len(); if off > 0xffff_fffeu64 || nl > 0xffff_fffeu64 { return false }
+        names.push_bytes(leaf); items.push(walk.RawDirItem { off: off.to_u32(), len: nl.to_u32(), kind })
+        at = re
+    }
+    true
+}
+
+/// Reads the first `linux_dirent64` chunk and probes EOF; returns `(ok, status, filled1)` where
+/// `status` is 0=empty, 1=single chunk (no subdir/unknown), 2=single chunk (has subdir/unknown),
+/// 3=multi-chunk drained into `names`/`items`.
+priv fn linux_read_dir_or_slab(
+    dir: std.os.DirFd, first_chunk: u64, scan_dots: bool, drop_files: bool, ext: ExtFilter, can_pre_pat: bool, pat: Pattern,
+    mut dent: std.bytes.Bytes, mut dent_eof: std.bytes.Bytes, mut dm: walk.DirMeta, mut st: std.sys.CStat,
+    mut names: std.bytes.Bytes, mut items: Vec<walk.RawDirItem>,
+) -> (bool, u8, u64) needs { std.os.Libc } {
+    let cur: std.os.DirCursor = std.os.DirCursor.new()
+    let has1: bool = try { cur.read_chunk(dir, mut dent, first_chunk)? } catch { std.os.Errno { .. } => return (false, 0u8, 0u64) }
+    if !has1 { return (true, 0u8, 0u64) }
+    let f1: u64 = cur.chunk_bytes()
+    let dv: [u8] = dent.view_range(0u64, f1); let at: u64 = 0u64
+    let saw_dir: bool = false; let saw_any: bool = false
+    while at < f1 {
+        let rl: u64 = linux_reclen(dv, at, f1); if rl == 0u64 { return (false, 0u8, 0u64) }
+        let na: u64 = at + 19u64; let re: u64 = at + rl; let dt: u8 = dv[at + 18u64]
+        if dv[na] == '.' && linux_is_dot(dv, na, re) { at = re; continue }
+        saw_any = true
+        if dt == 4u8 || dt == 0u8 { saw_dir = true }
+        if scan_dots && dv[na] == '.' {
+            let ne: u64 = linux_cstr_end(dv, na, re); if ne <= na || ne >= re { return (false, 0u8, 0u64) }
+            record_linux_dot(dir, dent, dv[na..ne], na, dt, mut dm, mut st)
+        }
+        at = re
+    }
+    let has2: bool = try { cur.read_chunk(dir, mut dent_eof, 4096u64)? } catch { std.os.Errno { .. } => return (false, 0u8, 0u64) }
+    if !has2 { return (true, if !saw_any { 0u8 } else if saw_dir { 2u8 } else { 1u8 }, f1) }
+    names.clear(); items.clear()
+    if !linux_chunk_to_slab(dir, dent, f1, false, drop_files, ext, can_pre_pat, pat, mut dm, mut st, mut names, mut items) { return (false, 0u8, 0u64) }
+    if !linux_chunk_to_slab(dir, dent_eof, cur.chunk_bytes(), scan_dots, drop_files, ext, can_pre_pat, pat, mut dm, mut st, mut names, mut items) { return (false, 0u8, 0u64) }
+    loop {
+        let more: bool = try { cur.read_chunk(dir, mut dent_eof, PAR_DENT_CHUNK)? } catch { std.os.Errno { .. } => return (false, 0u8, 0u64) }
+        if !more { break }
+        if !linux_chunk_to_slab(dir, dent_eof, cur.chunk_bytes(), scan_dots, drop_files, ext, can_pre_pat, pat, mut dm, mut st, mut names, mut items) { return (false, 0u8, 0u64) }
+    }
+    (true, 3u8, 0u64)
+}

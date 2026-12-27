@@ -1,0 +1,741 @@
+/// Append-only `B2W2` WAL with `XXH64` (default) or `BLAKE3` checksums, group-commit `WriteBatch`,
+/// sector-marked framing (every written 512-byte sector carries a non-zero mark, so only a lost
+/// sector reads as zeros), torn-versus-damaged tail classification, and fail-closed `poisoned` state.
+namespace kv;
+
+priv const WAL_MAGIC: [u8; 4] = [66u8, 50u8, 87u8, 50u8]
+priv const WAL_MAGIC_U32: u32 = 0x3257_3242u32
+priv const WAL_VERSION: u16 = 3u16
+pub const kv.internal.WAL_SEG_HEADER_LEN: u64 = 32u64
+priv const WAL_SEG_HEADER_LEN: u64 = kv.internal.WAL_SEG_HEADER_LEN
+priv const WAL_SEG_KIND: u16 = 0xffffu16
+pub const kv.internal.WAL_HEADER_LEN: u64 = 32u64
+priv const WAL_HEADER_LEN: u64 = kv.internal.WAL_HEADER_LEN
+priv const WAL_TAG_XXH64: u64 = 8u64
+priv const WAL_TAG_BLAKE3: u64 = 32u64
+pub const kv.internal.WAL_OP_HDR_LEN: u64 = 9u64
+priv const WAL_OP_HDR_LEN: u64 = kv.internal.WAL_OP_HDR_LEN
+priv const WAL_SEAL_DOMAIN: str = "blood.kv.wal.v3"
+/// Header byte 7: encoded on frames appended under `Ordered` or `Stable` durability.
+/// Recovery rejects any non-zero byte after a lost sector regardless of this flag.
+priv const WAL_FLAG_SYNCED: u8 = 1u8
+/// User-space buffer cap for `Durability.Async` frames before flushing to the OS descriptor.
+priv const WAL_ASYNC_BUF_CAP: u64 = 65_536u64
+/// Maximum scratch capacity retained across `WalWriter.take_over` rotations (1 MiB) so an
+/// isolated oversized write does not pin its allocation indefinitely.
+priv const WAL_SCRATCH_RETAIN_CAP: u64 = 1_048_576u64
+
+/// One encoded WAL transaction batch; multiple batches coalesce in `KvDb.write_group`. An
+/// operation the batch cannot hold (a value over `MAX_VAL_LEN`, a key over `MAX_KEY_LEN`, the
+/// `0xffff_ffff`th operation) is not encoded: the first such fault is kept in `fault`, later
+/// operations are dropped, and every write of the batch fails with it.
+pub struct WriteBatch {
+    priv buf: std.bytes.Bytes,
+    priv op_count: u32,
+    priv fault: Option<Error> = Option<Error>.None,
+}
+
+@derive(Copy)
+pub struct WalFrame {
+    pub end: u64,
+    pub base_seq: u64,
+    pub op_count: u32,
+    pub body_off: u64,
+    pub body_len: u64,
+    pub checksum: ChecksumKind,
+}
+
+@derive(Copy)
+priv struct WalScan {
+    pub valid_end: u64,
+    pub last_seq: u64,
+    pub frame_count: u64,
+    pub had_torn_tail: bool,
+}
+
+pub struct WalWriter {
+    /// The writer's owned descriptor (linear `std.os.Fd`, absent once closed): I/O borrows it and
+    /// `close` spends it, so no raw `i32` stands in for a live handle and a closed writer cannot
+    /// be written to or closed twice.
+    priv fd: Option<std.os.Fd>,
+    priv wal_id: u32,
+    priv checksum: ChecksumKind,
+    priv poisoned: bool,
+    priv unsynced_stable: bool,
+    /// On-disk flushed file length: the segment header plus every frame byte and sector mark
+    /// written to `fd` so far.
+    priv written_bytes: u64,
+    /// Prefix of `fd` confirmed by `SyncMode.Stable` (or the durable segment header on open).
+    priv synced_bytes: u64,
+    /// True once a `sync` fails while `written_bytes > synced_bytes`: the OS may have dropped
+    /// those unretained dirty bytes, so a bare retry `sync` cannot be trusted and writes past
+    /// `written_bytes` must not leave a zero hole.
+    priv durability_uncertain: bool,
+    priv frame_buf: std.bytes.Bytes,
+    /// `frame_buf` laid out with its sector marks, for a frame that crosses a sector start.
+    priv mark_buf: std.bytes.Bytes,
+    /// Acknowledged, sector-marked `Durability.Async` bytes staged past `written_bytes`.
+    priv pending_buf: std.bytes.Bytes,
+    /// True after any acknowledged `Async` or `Ordered` write until a `Stable` sync succeeds.
+    priv unsynced_ack: bool,
+    /// True when a failed write/sync could not truncate `fd` back to `written_bytes`, or when
+    /// the tail was truncated but its confirming `Stable` sync has not yet succeeded. Cleared only
+    /// by a successful `Stable` sync in [[WalWriter.flush_pending_and_sync]].
+    priv untruncated_tail: bool,
+}
+
+pub fn WriteBatch.new() -> WriteBatch {
+    WriteBatch { buf: std.bytes.Bytes.with_capacity(256u64), op_count: 0u32 }
+}
+
+pub fn WriteBatch.with_capacity(cap: u64) -> WriteBatch {
+    WriteBatch { buf: std.bytes.Bytes.with_capacity(cap), op_count: 0u32 }
+}
+
+@inline
+pub fn WriteBatch.len(b: WriteBatch) -> u32 { b.op_count }
+
+@inline
+pub fn WriteBatch.is_empty(b: WriteBatch) -> bool { b.op_count == 0u32 }
+
+@inline
+pub fn WriteBatch.byte_len(b: WriteBatch) -> u64 { b.buf.len() }
+
+@inline
+pub fn WriteBatch.view_of(b: WriteBatch) -> [u8] { b.buf.view_of() }
+
+pub fn WriteBatch.clear(mut b: WriteBatch) {
+    b.buf.clear()
+    b.op_count = 0u32
+    b.fault = Option<Error>.None
+}
+
+/// The first operation this batch refused, if any (see [[WriteBatch]]).
+pub fn WriteBatch.fault(b: WriteBatch) -> Option<Error> { b.fault }
+
+@inline
+priv fn push_op(mut out: std.bytes.Bytes, kind: ValueKind, key: [u8], val: [u8]) {
+    ensure_cap(mut out, out.len() + WAL_OP_HDR_LEN + key.len + val.len)
+    out.push_byte(value_kind_to_byte(kind))
+    out.push_u32_le(key.len.to_u32())
+    out.push_u32_le(val.len.to_u32())
+    out.push_bytes(key)
+    out.push_bytes(val)
+}
+
+/// Records the first fault and keeps the batch from growing past it.
+priv fn batch_refuse(mut b: WriteBatch, fault: Error) {
+    if b.fault is .None { b.fault = Option<Error>.Some { value: fault } }
+}
+
+priv fn batch_push_op(mut b: WriteBatch, kind: ValueKind, key: [u8], val: [u8]) {
+    if b.fault is Option.Some { return }
+    if key.len > MAX_KEY_LEN { batch_refuse(mut b, Error.KeyTooLarge); return }
+    if val.len > MAX_VAL_LEN { batch_refuse(mut b, Error.InvalidOption); return }
+    if b.op_count == 0xffff_ffffu32 { batch_refuse(mut b, Error.Exhausted); return }
+    push_op(mut b.buf, kind, key, val)
+    b.op_count = b.op_count + 1u32
+}
+
+pub fn WriteBatch.put(mut b: WriteBatch, key: [u8], val: [u8]) {
+    batch_push_op(mut b, ValueKind.Put, key, val)
+}
+
+pub fn WriteBatch.delete(mut b: WriteBatch, key: [u8]) {
+    batch_push_op(mut b, ValueKind.Delete, key, b"")
+}
+
+/// Appends every operation from `other` into `b` for group-commit coalescing.
+pub fn WriteBatch.append_batch(mut b: WriteBatch, other: WriteBatch) {
+    if b.fault is Option.Some { return }
+    if other.fault is .Some(f) { batch_refuse(mut b, f); return }
+    if other.op_count == 0u32 { return }
+    if b.op_count.to_u64() + other.op_count.to_u64() > 0xffff_ffffu64 { batch_refuse(mut b, Error.Exhausted); return }
+    b.buf.push_bytes(other.buf.view_of())
+    b.op_count = b.op_count + other.op_count
+}
+
+@inline
+priv fn wal_tag_len(kind: ChecksumKind) -> u64 {
+    match kind { ChecksumKind.Xxh64 => WAL_TAG_XXH64, ChecksumKind.Blake3 => WAL_TAG_BLAKE3 }
+}
+
+@inline
+priv fn wal_csum_code(kind: ChecksumKind) -> u8 {
+    match kind { ChecksumKind.Xxh64 => 0u8, ChecksumKind.Blake3 => 1u8 }
+}
+
+@inline
+priv fn wal_csum_from_code(code: u8) -> Option<ChecksumKind> {
+    if code == 0u8 { Option<ChecksumKind>.Some { value: ChecksumKind.Xxh64 } }
+    else if code == 1u8 { Option<ChecksumKind>.Some { value: ChecksumKind.Blake3 } }
+    else { Option<ChecksumKind>.None }
+}
+
+/// The header flags a frame appended under `dur` carries.
+@inline
+priv fn wal_flags_for(dur: Durability) -> u8 {
+    match dur { Durability.Async => 0u8, Durability.Ordered | Durability.Stable => WAL_FLAG_SYNCED }
+}
+
+@inline
+priv fn wal_magic_at(bytes: [u8], at: u64) -> bool {
+    fits_to(bytes.len, at, 4u64) && std.bytes.load_u32_le(bytes, at) == WAL_MAGIC_U32
+}
+
+@inline
+priv fn wal_header_at(bytes: [u8], at: u64) -> bool {
+    fits_to(bytes.len, at, 6u64) && wal_magic_at(bytes, at) && std.bytes.load_u16_le(bytes, at + 4u64) == WAL_VERSION
+}
+
+/// Whether the 32-byte header at `at` carries its own CRC: the 28 bytes before it, hashed and
+/// truncated to 32 bits. Only such a header's declared body length is worth reading; every caller
+/// checks that the whole header fits before calling this.
+priv fn wal_header_crc_ok(bytes: [u8], at: u64) -> bool {
+    let want: u32 = std.bytes.load_u32_le(bytes, at + 28u64)
+    let got: u32 = (xxh64(bytes[at..at + 28u64]) & 0xffff_ffffu64).to_u32()
+    want == got
+}
+
+priv fn wal_body_valid_with(body: [u8], op_count: u32, allow_blob_ref: bool) -> bool {
+    let at: u64 = 0u64
+    let n: u64 = op_count.to_u64()
+    for _i: u64 in 0u64..n {
+        if !fits_to(body.len, at, WAL_OP_HDR_LEN) { return false }
+        let tag: u8 = body[at]
+        let klen: u64 = std.bytes.load_u32_le(body, at + 1u64).to_u64()
+        let vlen: u64 = std.bytes.load_u32_le(body, at + 5u64).to_u64()
+        if klen > MAX_KEY_LEN || vlen > MAX_VAL_LEN { return false }
+        at = at + WAL_OP_HDR_LEN
+        if !fits_to(body.len, at, klen) { return false }
+        at = at + klen
+        if !fits_to(body.len, at, vlen) { return false }
+        let .Ok(kind) = try value_kind_from_byte(tag) else { return false }
+        match kind {
+            ValueKind.Put => ()
+            ValueKind.Delete => if vlen != 0u64 { return false }
+            ValueKind.BlobRef => if !allow_blob_ref || vlen != BLOB_PTR_LEN { return false }
+        }
+        at = at + vlen
+    }
+    at == body.len
+}
+
+/// Validates an external `WriteBatch` body (`Put`/`Delete` only; rejects internal `BlobRef` tag 3).
+priv fn wal_body_valid(body: [u8], op_count: u32) -> bool {
+    wal_body_valid_with(body, op_count, false)
+}
+
+/// Encodes the 32-byte checksummed segment header written when initializing every active `wal-<id>.log`.
+priv fn wal_encode_seg_header(wal_id: u32, start_seq: u64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WAL_SEG_HEADER_LEN)
+    out.push_u32_le(WAL_MAGIC_U32)
+    out.push_u16_le(WAL_VERSION)
+    out.push_u16_le(WAL_SEG_KIND)
+    out.push_u32_le(wal_id)
+    out.push_u32_le(0u32)
+    out.push_u64_le(start_seq)
+    let crc: u64 = xxh64(out.view_range(0u64, 24u64))
+    out.push_u64_le(crc)
+    Vec<u8> { items: std.bytes.Bytes.into_buf(move out) }
+}
+
+/// Verifies the 32-byte segment header at the start of an active `wal-<id>.log`, rejecting 0-byte,
+/// truncated, foreign, or swapped/stale WAL files with `Error.Corrupt`.
+priv fn wal_verify_seg_header(bytes: [u8], expected_wal_id: u32, expected_start_seq: u64) fails { Error } {
+    if bytes.len < WAL_SEG_HEADER_LEN { fail Error.Corrupt }
+    if !wal_header_at(bytes, 0u64) || std.bytes.load_u16_le(bytes, 6u64) != WAL_SEG_KIND { fail Error.Corrupt }
+    if xxh64(bytes[0u64..24u64]) != std.bytes.load_u64_le(bytes, 24u64) { fail Error.Corrupt }
+    let got_id: u32 = std.bytes.load_u32_le(bytes, 8u64)
+    let reserved: u32 = std.bytes.load_u32_le(bytes, 12u64)
+    let start_seq: u64 = std.bytes.load_u64_le(bytes, 16u64)
+    if got_id != expected_wal_id || reserved != 0u32 || start_seq != expected_start_seq
+        || start_seq == 0u64 || start_seq > MAX_SEQ + 1u64 {
+        fail Error.Corrupt
+    }
+}
+
+@inline
+priv fn begin_frame(mut out: std.bytes.Bytes, body_len: u64, op_count: u32, base_seq: u64, csum: ChecksumKind, flags: u8) {
+    out.clear()
+    ensure_cap(mut out, WAL_HEADER_LEN + body_len + wal_tag_len(csum))
+    out.push_u32_le(WAL_MAGIC_U32)
+    out.push_u16_le(WAL_VERSION)
+    out.push_byte(wal_csum_code(csum))
+    out.push_byte(flags)
+    out.push_u64_le(body_len)
+    out.push_u64_le(base_seq)
+    out.push_u32_le(op_count)
+    let hcrc: u32 = (xxh64(out.view_range(0u64, 28u64)) & 0xffff_ffffu64).to_u32()
+    out.push_u32_le(hcrc)
+}
+
+@inline
+priv fn seal_frame(mut out: std.bytes.Bytes, csum: ChecksumKind) {
+    let body_end: u64 = out.len()
+    match csum {
+        ChecksumKind.Xxh64 => {
+            let tag: u64 = xxh64(out.view_range(0u64, body_end))
+            out.push_u64_le(tag)
+        }
+        ChecksumKind.Blake3 => {
+            let tag: [u8; 32] = blake3_domain_seal(WAL_SEAL_DOMAIN, out.view_range(0u64, body_end))
+            out.push_bytes(tag)
+        }
+    }
+}
+
+/// Encodes a complete checksummed frame in one reservation, as an `Async` append writes it.
+/// The bytes are the frame itself; [[wal_mark_into]] lays them out with their sector marks.
+pub fn kv.internal.wal_encode_frame_into(body: [u8], op_count: u32, base_seq: u64, csum: ChecksumKind, mut out: std.bytes.Bytes) {
+    wal_encode_frame_dur(body, op_count, base_seq, csum, Durability.Async, mut out)
+}
+
+@inline
+priv fn wal_encode_frame_into(body: [u8], op_count: u32, base_seq: u64, csum: ChecksumKind, mut out: std.bytes.Bytes) {
+    kv.internal.wal_encode_frame_into(body, op_count, base_seq, csum, mut out)
+}
+
+/// [[wal_encode_frame_into]] for an append made under `dur` (which sets its synced flag).
+priv fn wal_encode_frame_dur(body: [u8], op_count: u32, base_seq: u64, csum: ChecksumKind, dur: Durability, mut out: std.bytes.Bytes) {
+    begin_frame(mut out, body.len, op_count, base_seq, csum, wal_flags_for(dur))
+    out.push_bytes(body)
+    seal_frame(mut out, csum)
+}
+
+priv const WAL_MAX_OP_LEN: u64 = WAL_OP_HDR_LEN + MAX_KEY_LEN + MAX_VAL_LEN
+/// Upper bound on one frame's `body_len` so logical and sector-marked offsets never overflow `u64`.
+priv const WAL_MAX_BODY_LEN: u64 = 0x3fff_ffff_ffff_ffffu64
+
+@derive(Copy)
+priv struct WalDecodedHeader {
+    priv csum: ChecksumKind,
+    priv body_len: u64,
+    priv base_seq: u64,
+    priv op_count: u32,
+}
+
+/// Whether a frame header's sequence range, op count, and declared `body_len` are legal.
+priv fn wal_header_fields_ok(body_len: u64, base_seq: u64, op_count: u32) -> bool {
+    if base_seq == 0u64 || base_seq > MAX_SEQ || op_count == 0u32 { return false }
+    let n: u64 = op_count.to_u64()
+    if n - 1u64 > MAX_SEQ - base_seq { return false }
+    if body_len < n * WAL_OP_HDR_LEN || body_len > WAL_MAX_BODY_LEN { return false }
+    ((body_len - 1u64) / WAL_MAX_OP_LEN) < n
+}
+
+/// Decodes and validates the 32-byte frame header at `bytes[at..at + 32]` (magic, version,
+/// checksum kind, flags, header CRC, sequence range, op count, and `body_len` bounds).
+/// Shared by complete-frame decoding ([[wal_frame_at]]) and tail classification ([[wal_tail_head]]).
+priv fn wal_decode_header_at(bytes: [u8], at: u64) -> Option<WalDecodedHeader> {
+    if !fits_to(bytes.len, at, WAL_HEADER_LEN) || !wal_header_at(bytes, at) {
+        return Option<WalDecodedHeader>.None
+    }
+    let .Some(csum) = wal_csum_from_code(bytes[at + 6u64]) else {
+        return Option<WalDecodedHeader>.None
+    }
+    if bytes[at + 7u64] > WAL_FLAG_SYNCED || !wal_header_crc_ok(bytes, at) {
+        return Option<WalDecodedHeader>.None
+    }
+    let body_len: u64 = std.bytes.load_u64_le(bytes, at + 8u64)
+    let base_seq: u64 = std.bytes.load_u64_le(bytes, at + 16u64)
+    let op_count: u32 = std.bytes.load_u32_le(bytes, at + 24u64)
+    if !wal_header_fields_ok(body_len, base_seq, op_count) {
+        return Option<WalDecodedHeader>.None
+    }
+    Option<WalDecodedHeader>.Some {
+        value: WalDecodedHeader { csum, body_len, base_seq, op_count },
+    }
+}
+
+/// Deterministic work counters recorded during WAL scanning so tests can bound complexity
+/// against input size without relying on wall-clock timers.
+@derive(Copy)
+priv struct WalScanWork {
+    priv header_probes: u64,
+    priv bytes_hashed: u64,
+    priv tail_steps: u64,
+}
+
+priv fn wal_frame_at_counted(bytes: [u8], at: u64, mut work: WalScanWork) -> Option<WalFrame> {
+    work.header_probes += 1u64
+    let .Some(hdr) = wal_decode_header_at(bytes, at) else {
+        return Option<WalFrame>.None
+    }
+    let tlen: u64 = wal_tag_len(hdr.csum)
+    let body_off: u64 = at + WAL_HEADER_LEN
+    if !fits_to(bytes.len, body_off, hdr.body_len) { return Option<WalFrame>.None }
+    let tag_off: u64 = body_off + hdr.body_len
+    if !fits_to(bytes.len, tag_off, tlen) { return Option<WalFrame>.None }
+    work.bytes_hashed += tag_off - at
+    match hdr.csum {
+        ChecksumKind.Xxh64 => {
+            let want: u64 = std.bytes.load_u64_le(bytes, tag_off)
+            if xxh64(bytes[at..tag_off]) != want { return Option<WalFrame>.None }
+        }
+        ChecksumKind.Blake3 => {
+            let got: [u8; 32] = blake3_domain_seal(WAL_SEAL_DOMAIN, bytes[at..tag_off])
+            if !std.crypto.ct_eq(got, read_seal32(bytes, tag_off)) { return Option<WalFrame>.None }
+        }
+    }
+    if !wal_body_valid_with(bytes[body_off..tag_off], hdr.op_count, true) { return Option<WalFrame>.None }
+    Option<WalFrame>.Some { value: WalFrame {
+        end: tag_off + tlen,
+        base_seq: hdr.base_seq,
+        op_count: hdr.op_count,
+        body_off,
+        body_len: hdr.body_len,
+        checksum: hdr.csum,
+    } }
+}
+
+priv fn wal_frame_at_inner(bytes: [u8], at: u64) -> Option<WalFrame> {
+    let work: WalScanWork = WalScanWork { header_probes: 0u64, bytes_hashed: 0u64, tail_steps: 0u64 }
+    wal_frame_at_counted(bytes, at, mut work)
+}
+
+/// Decodes and checksum-verifies the single complete frame at `at`, or `None`.
+@inline
+pub fn kv.internal.wal_frame_at(bytes: [u8], at: u64) -> Option<WalFrame> {
+    wal_frame_at_inner(bytes, at)
+}
+
+@inline
+priv fn wal_frame_at(bytes: [u8], at: u64) -> Option<WalFrame> {
+    wal_frame_at_inner(bytes, at)
+}
+
+/// Constructs [[WalWriter]] inside `namespace kv` so `kv.internal.wal_open_pinned` can keep its fields private.
+priv fn wal_open_pinned_inner(
+    path: str, wal_id: u32, checksum: ChecksumKind, initial_len: u64,
+    expected_id: Option<std.sys.FileId>,
+) -> WalWriter needs { std.sys.Fs } fails { Error } {
+    if initial_len < WAL_SEG_HEADER_LEN || initial_len > std.sys.MAX_FILE_LEN { fail Error.Io }
+    let opened: OpenedRegular = fs_open_rw_nofollow(path, true, expected_id)?
+    let OpenedRegular { fd, len, .. } = move opened
+    if len != initial_len {
+        let _ = (try std.sys.Fs.close(move fd)).ok()
+        fail Error.Io
+    }
+    WalWriter {
+        fd: Option.Some { value: fd },
+        wal_id,
+        checksum,
+        poisoned: false,
+        unsynced_stable: initial_len > WAL_SEG_HEADER_LEN,
+        written_bytes: initial_len,
+        synced_bytes: if initial_len > WAL_SEG_HEADER_LEN { WAL_SEG_HEADER_LEN } else { initial_len },
+        durability_uncertain: false,
+        frame_buf: std.bytes.Bytes.with_capacity(1024u64),
+        mark_buf: std.bytes.Bytes.new(),
+        pending_buf: std.bytes.Bytes.new(),
+        unsynced_ack: false,
+        untruncated_tail: false,
+    }
+}
+
+/// Package-internal helper that opens an existing WAL segment for positional `write_at` appends
+/// starting at `initial_len` without following a trailing symlink. Fails `Io` if `initial_len` is
+/// outside `kv.internal.WAL_SEG_HEADER_LEN..=std.sys.MAX_FILE_LEN`, the file does not have one
+/// known hard link, or the opened descriptor's `stat_fd` length differs from `initial_len`
+/// (validates length only, not header contents).
+/// Segments are created by `KvDb.open` or by durably writing the bytes returned by `wal_encode_seg_header`; callers must hold an external
+/// single-writer lock (such as `KvDb`'s `LOCK`) because positional writes do not use `O_APPEND`.
+pub fn kv.internal.wal_open_pinned(
+    path: str, wal_id: u32, checksum: ChecksumKind, initial_len: u64,
+    expected_id: Option<std.sys.FileId>,
+) -> WalWriter needs { std.sys.Fs } fails { Error } {
+    wal_open_pinned_inner(path, wal_id, checksum, initial_len, expected_id)?
+}
+
+/// Package-internal shorthand for [[kv.internal.wal_open_pinned]] without an expected `FileId`.
+/// Length must equal `initial_len` in `kv.internal.WAL_SEG_HEADER_LEN..=std.sys.MAX_FILE_LEN`;
+/// header contents are not validated.
+pub fn kv.internal.wal_open(path: str, wal_id: u32, checksum: ChecksumKind, initial_len: u64) -> WalWriter needs { std.sys.Fs } fails { Error } {
+    kv.internal.wal_open_pinned(path, wal_id, checksum, initial_len, Option<std.sys.FileId>.None)?
+}
+
+pub fn WalWriter.id(w: WalWriter) -> u32 { w.wal_id }
+pub fn WalWriter.is_poisoned(w: WalWriter) -> bool { w.poisoned }
+pub fn WalWriter.needs_stable_sync(w: WalWriter) -> bool { w.unsynced_stable }
+pub fn WalWriter.has_unsynced_ack(w: WalWriter) -> bool { w.unsynced_ack }
+priv fn wal_is_durability_uncertain(w: WalWriter) -> bool { w.durability_uncertain }
+pub fn WalWriter.mark_poisoned(mut w: WalWriter) { w.poisoned = true }
+
+/// Appends one already-validated WAL frame, marking the writer `poisoned` on any I/O failure.
+priv fn wal_append_body_unchecked(mut w: WalWriter, body: [u8], op_count: u32, base_seq: u64, dur: Durability) needs { std.sys.Fs } fails { Error } {
+    if w.poisoned { fail Error.Poisoned }
+    wal_encode_frame_dur(body, op_count, base_seq, w.checksum, dur, mut w.frame_buf)
+    w.commit_frame(dur)?
+}
+
+/// Appends one WAL frame after validating its header fields and body, marking the writer
+/// `poisoned` on any I/O failure.
+pub fn WalWriter.append_body(mut w: WalWriter, body: [u8], op_count: u32, base_seq: u64, dur: Durability) needs { std.sys.Fs } fails { Error } {
+    if w.poisoned { fail Error.Poisoned }
+    if !wal_header_fields_ok(body.len, base_seq, op_count) || !wal_body_valid(body, op_count) {
+        fail Error.InvalidOption
+    }
+    wal_append_body_unchecked(mut w, body, op_count, base_seq, dur)?
+}
+
+/// A single operation can go straight into the retained frame buffer. Its byte encoding,
+/// checksum and commit (including rollback on failure) are the batch writer's.
+priv fn wal_append_one(mut w: WalWriter, kind: ValueKind, key: [u8], val: [u8], seq: u64, dur: Durability) needs { std.sys.Fs } fails { Error } {
+    if w.poisoned { fail Error.Poisoned }
+    if key.len > MAX_KEY_LEN { fail Error.KeyTooLarge }
+    if val.len > MAX_VAL_LEN { fail Error.InvalidOption }
+    if seq == 0u64 || seq > MAX_SEQ { fail Error.InvalidOption }
+    match kind {
+        ValueKind.Put => ()
+        ValueKind.Delete => if val.len != 0u64 { fail Error.InvalidOption }
+        ValueKind.BlobRef => fail Error.InvalidOption
+    }
+    begin_frame(mut w.frame_buf, WAL_OP_HDR_LEN + key.len + val.len, 1u32, seq, w.checksum, wal_flags_for(dur))
+    push_op(mut w.frame_buf, kind, key, val)
+    seal_frame(mut w.frame_buf, w.checksum)
+    w.commit_frame(dur)?
+}
+
+/// Best-effort cuts `w.fd` back to `w.written_bytes` and `Stable`-syncs the cut, then poisons `w`.
+/// Returns `true` only when both truncation and its `Stable` sync succeeded, confirming the
+/// rejected frame cannot reappear after reopen or power loss; otherwise records
+/// `untruncated_tail` so a later close-time sync re-truncates before syncing.
+priv fn WalWriter.truncate_and_poison(mut w: WalWriter) -> bool needs { std.sys.Fs } {
+    let rollback_ok: bool = match w.fd {
+        .Some(fd) => {
+            if (try std.sys.Fs.truncate(fd, w.written_bytes)).is_ok() {
+                if (try std.sys.Fs.sync(fd, std.os.SyncMode.Stable)).is_ok() {
+                    if !w.durability_uncertain { w.synced_bytes = w.written_bytes }
+                    true
+                } else {
+                    if w.written_bytes > w.synced_bytes { w.durability_uncertain = true }
+                    false
+                }
+            } else { false }
+        }
+        .None => false
+    }
+    w.untruncated_tail = !rollback_ok
+    w.poisoned = true
+    rollback_ok
+}
+
+/// Truncates `w.fd` back to `w.written_bytes` before appending or syncing after a failed rollback,
+/// so a rejected tail is never appended past or durably synced on close. `untruncated_tail` stays
+/// set until [[WalWriter.flush_pending_and_sync]] succeeds its `Stable` sync, so a failed `sync`
+/// after a successful `truncate` cannot silently clear `untruncated_tail` and let `close` skip
+/// re-truncating and syncing.
+priv fn WalWriter.repair_tail(mut w: WalWriter) needs { std.sys.Fs } fails { Error } {
+    if !w.untruncated_tail { return }
+    match w.fd {
+        .Some(fd) => {
+            try { std.sys.Fs.truncate(fd, w.written_bytes)? } catch { _ => fail Error.Io }
+        }
+        .None => fail Error.Poisoned
+    }
+}
+
+priv fn wal_write_all_at(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wrote: u64 = std.sys.Fs.write_at(fd, at, data)?
+    if wrote != data.len { fail std.sys.io_of(std.os.EIO, "") }
+}
+
+/// Writes already-acknowledged `Async` bytes in `pending_buf` to `w.fd` at `w.written_bytes` before
+/// cap overflow, an unacknowledged frame, or an unsynced close. Advances `written_bytes` and clears
+/// `pending_buf` on write success so a later rollback never truncates acknowledged frames; on
+/// failure, keeps `pending_buf` intact so a later `close` can repair any tail and retry.
+priv fn WalWriter.flush_pending(mut w: WalWriter) needs { std.sys.Fs } fails { Error } {
+    if w.durability_uncertain { fail Error.Io }
+    let n: u64 = w.pending_buf.len()
+    if n == 0u64 { return }
+    w.repair_tail()?
+    let res: std.Result<(), Error> = match w.fd {
+        .Some(fd) => try {
+            wal_write_all_at(fd, w.written_bytes, w.pending_buf.view_of())?
+            std.Result.Ok { value: () }
+        } catch { _ => std.Result.Err { error: Error.Io } }
+        .None => std.Result.Err { error: Error.Poisoned }
+    }
+    match res {
+        .Ok(_) => {
+            w.written_bytes = w.written_bytes + n
+            w.pending_buf.clear()
+            w.unsynced_stable = true
+        }
+        .Err(error) => { let _ = w.truncate_and_poison(); fail error }
+    }
+}
+
+/// Writes `frame_buf` at the end of the file, laid out with its sector marks when it crosses a
+/// sector start (most small frames do not, and go out as they are). `Durability.Async` frames
+/// below `WAL_ASYNC_BUF_CAP` stage into `pending_buf` (strictly acknowledged frames) and flush
+/// before any cap overflow, unacknowledged write, sync, or close.
+priv fn WalWriter.commit_frame(mut w: WalWriter, dur: Durability) needs { std.sys.Fs } fails { Error } {
+    let frame_len: u64 = w.frame_buf.len()
+    let staged_len: u64 = w.written_bytes + w.pending_buf.len()
+    let at: u64 = if staged_len > WAL_SEG_HEADER_LEN { staged_len - WAL_SEG_HEADER_LEN } else { 0u64 }
+    let plain: bool = wal_needs_no_marks(at, frame_len)
+    if dur is Durability.Async {
+        let est: u64 = if plain { frame_len } else { frame_len + frame_len / WAL_SECTOR_BYTES + 2u64 }
+        if w.pending_buf.len() > 0u64 && w.pending_buf.len() + est > WAL_ASYNC_BUF_CAP { w.flush_pending()? }
+        if est < WAL_ASYNC_BUF_CAP {
+            wal_stage_frame(w.frame_buf.view_of(), at, plain, mut w.pending_buf)
+            w.unsynced_stable = true
+            w.unsynced_ack = true
+            return
+        }
+    }
+    if w.pending_buf.len() > 0u64 { w.flush_pending()? }
+    if !plain { wal_mark_into(w.frame_buf.view_of(), at, mut w.mark_buf) }
+    let wrote: u64 = if plain { frame_len } else { w.mark_buf.len() }
+    let sync_attempted: bool = false
+    let res: std.Result<(), Error> = match w.fd {
+        .Some(fd) => try {
+            if plain { wal_write_all_at(fd, w.written_bytes, w.frame_buf.view_of())? } else { wal_write_all_at(fd, w.written_bytes, w.mark_buf.view_of())? }
+            match dur {
+                Durability.Async => ()
+                Durability.Ordered => { sync_attempted = true; std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)? }
+                Durability.Stable => { sync_attempted = true; std.sys.Fs.sync(fd, std.os.SyncMode.Stable)? }
+            }
+            std.Result.Ok { value: () }
+        } catch { _ => std.Result.Err { error: Error.Io } }
+        .None => std.Result.Err { error: Error.Poisoned }
+    }
+    match res {
+        .Ok(_) => {
+            w.written_bytes = w.written_bytes + wrote
+            match dur {
+                Durability.Async | Durability.Ordered => { w.unsynced_stable = true; w.unsynced_ack = true }
+                Durability.Stable => {
+                    w.synced_bytes = w.written_bytes
+                    w.unsynced_stable = false
+                    w.unsynced_ack = false
+                }
+            }
+        }
+        .Err(error) => {
+            if error is Error.Poisoned {
+                w.poisoned = true
+                fail error
+            }
+            if sync_attempted && w.written_bytes > w.synced_bytes { w.durability_uncertain = true }
+            if w.truncate_and_poison() { fail error }
+            fail Error.CommitUnknown
+        }
+    }
+}
+
+/// Keeps the larger scratch buffer whose capacity fits within `WAL_SCRATCH_RETAIN_CAP`, clears
+/// it for reuse, and replaces both with a fresh empty buffer when neither fits.
+priv fn retain_wal_scratch(mut dst: std.bytes.Bytes, move incoming: std.bytes.Bytes) {
+    let dst_ok: bool = dst.cap() <= WAL_SCRATCH_RETAIN_CAP
+    let inc_ok: bool = incoming.cap() <= WAL_SCRATCH_RETAIN_CAP
+    if inc_ok && (!dst_ok || incoming.cap() > dst.cap()) {
+        dst = incoming
+    } else if !dst_ok {
+        dst = std.bytes.Bytes.new()
+    }
+    dst.clear()
+}
+
+/// Hands the writer `next`'s descriptor and counters, spending the current descriptor first. Any
+/// staged `Async` bytes on `w` are discarded because the caller rotates only after committing the
+/// flushed SST to `MANIFEST`; staged `Async` bytes already buffered on `next` are preserved.
+pub fn WalWriter.take_over(mut w: WalWriter, move next: WalWriter) needs { std.sys.Fs } {
+    let old: Option<std.os.Fd> = move w.fd
+    kv_fd_close_quiet(move old)
+    match next {
+        WalWriter { fd, wal_id, checksum, poisoned, unsynced_stable, written_bytes, synced_bytes, durability_uncertain, frame_buf, mark_buf, pending_buf, unsynced_ack, untruncated_tail } => {
+            w.fd = fd
+            w.wal_id = wal_id
+            w.checksum = checksum
+            w.poisoned = poisoned
+            w.unsynced_stable = unsynced_stable
+            w.written_bytes = written_bytes
+            w.synced_bytes = synced_bytes
+            w.durability_uncertain = durability_uncertain
+            w.unsynced_ack = unsynced_ack
+            w.untruncated_tail = untruncated_tail
+            retain_wal_scratch(mut w.frame_buf, move frame_buf)
+            retain_wal_scratch(mut w.mark_buf, move mark_buf)
+            if pending_buf.len() == 0u64 {
+                retain_wal_scratch(mut w.pending_buf, move pending_buf)
+            } else {
+                w.pending_buf = pending_buf
+            }
+        }
+    }
+}
+
+/// Repairs any untruncated rejected tail, writes staged `Async` frames, and issues a `Stable`
+/// sync. `pending_buf` and `written_bytes` advance only after `sync` succeeds, so a sync EIO that
+/// discards dirty pages keeps staged frames intact for retry without truncating on-disk bytes; if
+/// unretained bytes in `synced_bytes..written_bytes` were already written, sync failure marks
+/// `durability_uncertain` so a bare retry `sync` fails instead of claiming durability.
+pub fn WalWriter.flush_pending_and_sync(mut w: WalWriter) needs { std.sys.Fs } fails { Error } {
+    if w.durability_uncertain { fail Error.Io }
+    w.repair_tail()?
+    let pending_n: u64 = w.pending_buf.len()
+    let write_ok: bool = pending_n == 0u64
+    let res: std.Result<(), Error> = match w.fd {
+        .Some(fd) => try {
+            if pending_n > 0u64 {
+                wal_write_all_at(fd, w.written_bytes, w.pending_buf.view_of())?
+                write_ok = true
+            }
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+            std.Result.Ok { value: () }
+        } catch { _ => std.Result.Err { error: Error.Io } }
+        .None => std.Result.Err { error: Error.Poisoned }
+    }
+    match res {
+        .Ok(_) => {
+            w.written_bytes = w.written_bytes + pending_n
+            w.synced_bytes = w.written_bytes
+            w.pending_buf.clear()
+            w.unsynced_stable = false
+            w.unsynced_ack = false
+            w.untruncated_tail = false
+        }
+        .Err(error) => {
+            if error is Error.Poisoned {
+                w.poisoned = true
+                fail error
+            }
+            if !write_ok {
+                let _ = w.truncate_and_poison()
+            } else {
+                if w.written_bytes > w.synced_bytes { w.durability_uncertain = true }
+                w.poisoned = true
+            }
+            fail error
+        }
+    }
+}
+
+/// Forces any buffered/async WAL frames to stable storage before a `MANIFEST` commit records `next_seq`.
+pub fn WalWriter.sync_stable(mut w: WalWriter) needs { std.sys.Fs } fails { Error } {
+    if w.poisoned { fail Error.Poisoned }
+    w.flush_pending_and_sync()?
+}
+
+/// Spends the owned descriptor: unless a prior sync failure left `durability_uncertain` (in
+/// which case writing past `written_bytes` could create a zero hole), repairs and `Stable`-syncs
+/// any untruncated rejected tail together with any staged `Async` bytes, and otherwise flushes any
+/// staged `Async` bytes; reports a fault if durability is uncertain, tail repair or sync fails, or
+/// staged bytes cannot be written.
+pub fn WalWriter.close(move w: WalWriter) needs { std.sys.Fs } fails { Error } {
+    let write_err: Option<Error> = if w.durability_uncertain {
+        Option<Error>.Some { value: Error.Io }
+    } else if w.untruncated_tail {
+        try { WalWriter.flush_pending_and_sync(mut w)?; Option<Error>.None }
+        catch { error => Option<Error>.Some { value: error } }
+    } else if w.pending_buf.len() > 0u64 && kv_fd_is_open(w.fd) {
+        try { WalWriter.flush_pending(mut w)?; Option<Error>.None }
+        catch { error => Option<Error>.Some { value: error } }
+    } else { Option<Error>.None }
+    let closed: std.Result<(), Error> = kv_fd_close(move w.fd)
+    if write_err is .Some(error) { fail error }
+    if closed is .Err(error) { fail error }
+}

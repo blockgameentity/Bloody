@@ -1,0 +1,720 @@
+/// Builds for different targets share one `--db`, end to end through the compiler under test: each
+/// cross target keeps its own seals and K2 cursor under `k2-cache/targets`, so parallel builds never
+/// supersede each other and alternating ones keep their receipts, with and without the daemon. Every
+/// `blood run` executes a whole binary only its user can change, and holds no lock while it runs.
+namespace blood.drive
+
+priv const MTB_WASM: str = "wasm32-unknown-unknown"
+priv const MTB_WINDOWS: str = "x86_64-pc-windows-msvc"
+/// Below the runner's own 30 s case limit, so a stuck child is killed and reported, not orphaned.
+priv const MTB_LIMIT_NS: u64 = 25_000_000_000
+
+/// A scratch app and the child environment that reaches only it, or `None` where the compiler
+/// under test cannot be spawned.
+priv struct MtbLab { priv bin: str, priv dir: str, priv env: Vec<str> }
+
+/// The triple the children build for by default: [[mtb_lab]] strips `BLOOD_NATIVE_TARGET`.
+priv fn mtb_host() -> str { blood.drive_core.physical_host_target().triple() }
+
+priv fn mtb_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn mtb_lab() -> Option<MtbLab>
+    needs { std.os.Libc, std.sys.Fs }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    if !std.os.linux() { return .None }
+    let compiler: Option<str> = try test_compiler_path()
+    let bin = compiler ?? return .None
+    let raw = std.os.temp_dir(sse_tmp(), "blood-multi-target")?
+    let dir = std.sys.Fs.resolve(raw)?
+    let inherited = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+    // The daemon stands down under CI, and one test here is about the daemon.
+    let dropped = ["BLOOD_", "XDG_CACHE_HOME=", "CI=", "GITHUB_ACTIONS="]
+    let env: Vec<str> = []
+    for e in inherited { if !dropped.any({ p => e.starts_with(p) }) { env.push(e.clone()) } }
+    // No std-store and a private object cache: the app needs neither, and the host's stay untouched.
+    for pair in ["BLOOD_STD_STORE=0", "BLOOD_JOBS=2", "XDG_CACHE_HOME=$dir/cache"] { env.push(pair.clone()) }
+    for made in ["std", "app", "hold", "nest"] { std.sys.Fs.make_dir_all("$dir/ws/$made")? }
+    std.sys.Fs.make_dir_all("$dir/out")?
+    mtb_write("$dir/ws/workspace.blood", "Workspace { members: [\"std\", \"app\", \"hold\", \"nest\"] }\n")?
+    mtb_write("$dir/ws/std/package.blood", "Package { name: \"std\", trust: .Std }\n")?
+    mtb_write("$dir/ws/std/rt.blood", "namespace std.rt;\nfn buf_flush() { () }\n")?
+    mtb_write("$dir/ws/app/package.blood", "Package { name: \"app\", entry: \"app.main\" }\n")?
+    mtb_write("$dir/ws/app/other.blood", "namespace app;\nfn unused() -> u8 { 1u8 }\n")?
+    // `hold.main` reports that it runs, then waits up to 20 s for a file; `nest.main` runs a shell
+    // command and exits 50 when that succeeds.
+    mtb_c_package(dir, "hold", "#include <stdio.h>\n#include <unistd.h>\nunsigned char hold_main(unsigned char code) {\n  FILE *f = fopen(\"started\", \"w\");\n  if (f) fclose(f);\n  for (int i = 0; i < 2000 && access(\"go\", F_OK) != 0; i++) usleep(10000);\n  return code;\n}\n", 40)?
+    mtb_c_package(dir, "nest", "#include <stdlib.h>\nunsigned char nest_main(unsigned char code) {\n  const char *run = getenv(\"MTB_NESTED\");\n  return run && system(run) == 0 ? code : 99;\n}\n", 50)?
+    mtb_source(dir, 7)?
+    .Some(MtbLab { bin, dir, env })
+}
+
+/// Write the app so its executable exits `code`.
+priv fn mtb_source(dir: str, code: u8) needs { std.sys.Fs } fails { std.sys.IoError } {
+    mtb_write("$dir/ws/app/main.blood", "namespace app;\nfn main() -> u8 { ${code}u8 }\n")?
+}
+
+/// Write package `name`, whose `main` exits what the C function `<name>_main` in `source` answers for `code`.
+priv fn mtb_c_package(
+    dir: str,
+    name: str,
+    source: str,
+    code: u8,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = "$dir/ws/$name"
+    mtb_write("$at/package.blood", "Package {\n  name: \"$name\"\n  ffi: .Some { value: Ffi {\n    symbols: [\"${name}_main\"]\n    common: Link { c_sources: [\"$name.c\"] }\n  } }\n}\n")?
+    mtb_write("$at/$name.c", source)?
+    mtb_write("$at/main.blood", "namespace $name;\nshareable extern service C {\n    fn call(code: u8) -> u8 = \"${name}_main\";\n}\nfn main() -> u8 { provide { C } { C.call(${code}u8) } }\n")?
+}
+
+/// One child in the lab's workspace.
+priv fn mtb_command(lab: MtbLab, program: str, argv: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for a in argv { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, "${lab.dir}/ws")
+    cmd.env = .Some(lab.env.clone())
+    cmd.timeout_ns = MTB_LIMIT_NS
+    cmd
+}
+
+/// The compiler under test, against the lab's one store.
+priv fn mtb_blood(lab: MtbLab, argv: Vec<str>) -> std.sys.Command {
+    let full: Vec<str> = ["--db", "${lab.dir}/db"]
+    for a in argv { full.push(a.clone()) }
+    mtb_command(lab, lab.bin, full)
+}
+
+/// Like [[mtb_blood]], with extra `KEY=VALUE` entries appended to the child's environment.
+priv fn mtb_blood_env(lab: MtbLab, extra: Vec<str>, argv: Vec<str>) -> std.sys.Command {
+    let env = lab.env.clone()
+    for pair in extra { env.push(pair.clone()) }
+    let cmd = mtb_blood(lab, argv)
+    cmd.env = .Some(env)
+    cmd
+}
+
+/// `script` under `/bin/sh`, with the compiler as `$1`, the store as `$2` and `arg` as `$3`.
+priv fn mtb_sh(lab: MtbLab, script: str, arg: str = "") -> std.sys.Command {
+    mtb_command(lab, "/bin/sh", ["-c", script.clone(), "sh", lab.bin.clone(), "${lab.dir}/db", arg.clone()])
+}
+
+/// Run every command at once: exit codes and joined streams, in order.
+priv fn mtb_run(
+    cmds: Vec<std.sys.Command>,
+) -> Vec<(u32, str)> needs { std.os.Libc } fails { std.sys.IoError } {
+    let width = cmds.len()
+    let outs = provide { std.sys.SystemProcess } { std.sys.run_batch(cmds, width)? }
+    [(blood.drive_core.exit_code(o.status), "${o.stdout}${o.stderr}") for o in outs]
+}
+
+/// Run every `argvs` entry at once through the compiler under test.
+priv fn mtb_all(
+    lab: MtbLab,
+    argvs: Vec<Vec<str>>,
+) -> Vec<(u32, str)> needs { std.os.Libc } fails { std.sys.IoError } {
+    mtb_run([mtb_blood(lab, argv) for argv in argvs])?
+}
+
+/// The three builds: a linked host executable, a linked wasm module, and a Windows IR seed, which
+/// needs no Windows SDK.
+priv fn mtb_builds(dir: str) -> Vec<Vec<str>> {
+    [
+        ["build", "app.main", "--target", mtb_host(), "-o", "$dir/out/host"],
+        ["build", "app.main", "--target", MTB_WASM, "-o", "$dir/out/app.wasm"],
+        ["build", "app.main", "--target", MTB_WINDOWS, "--emit-ir", "-o", "$dir/out/win-ir"],
+    ]
+}
+
+/// Whether every child exited `want` and none was superseded.
+priv fn mtb_all_exit(outs: Vec<(u32, str)>, want: u32) -> bool {
+    for (code, text) in outs {
+        if code != want || text.contains("superseded") { return false }
+    }
+    true
+}
+
+priv fn mtb_mode(path: str) -> u16 needs { std.os.Libc } {
+    let raw = std.bytes.of_str(path)
+    let st = (try std.os.stat_bytes(raw.view_of())).ok() ?? return 0
+    std.sys.stat_mode(st) & 0o777
+}
+
+/// Build the host and wasm outputs under `profile` (`--release` or `--dev`), then ask for each again
+/// under new output paths. A new path has no finished receipt, so only the target's own seal can
+/// answer it.
+priv fn mtb_seals_survive(
+    lab: MtbLab,
+    profile: str,
+) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    let builds = mtb_builds(lab.dir)
+    for i in [0u64, 1] {
+        let argv = builds[i].clone()
+        argv.push(profile.clone())
+        if !mtb_all_exit(mtb_all(lab, [argv])?, 0) { return false }
+    }
+    let host = mtb_host()
+    for (wasm, out) in [(false, "again"), (true, "again.wasm"), (false, "third")] {
+        let target: str = if wasm { MTB_WASM } else { host.clone() }
+        let outs = mtb_all(lab, [["--json", "build", "app.main", "--target", target, "-o", "${lab.dir}/out/$out", profile.clone()]])?
+        if !mtb_all_exit(outs, 0) { return false }
+        let text = outs[0].1.clone()
+        if !(text.contains("\"seal_hit\":true") && text.contains("\"rebuilds\":0")) {
+            return false
+        }
+    }
+    true
+}
+
+test "qv2_target_cache_root keeps the host layout and names every other target by digest" {
+    let host = blood.drive_core.physical_host_target().triple()
+    assert qv2_target_cache_root("/db/k2-cache", host) == "/db/k2-cache"
+    assert qv2_target_cache_root("/db/k2-cache", "") == "/db/k2-cache"
+    let seen: Vec<str> = []
+    for triple in ["riscv64-a", "riscv64-b", "../../escape", "/etc"] {
+        let root = qv2_target_cache_root("/db/k2-cache", triple)
+        let prefix = "/db/k2-cache/targets/"
+        assert root.starts_with(prefix) && host_cache_presentations_entry_ok(root[prefix.len()..root.len()])
+        assert !seen.contains(root)
+        seen.push(root)
+    }
+}
+
+test "an unknown or blank --target is refused before it leaves anything in the store" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert qv2_unknown_target_refusal(blood.drive_core.physical_host_target().triple()) is .None
+        assert qv2_unknown_target_refusal(MTB_WASM) is .None
+        assert qv2_unknown_target_refusal("  ") is .Some(_)
+        let .Some(lab) = mtb_lab()? else { return }
+        defer { std.os.remove_all(lab.dir) ?? () }
+        for (spelling, code) in [("../../escape", 1u32), ("", 2), ("   ", 2), ("\t", 2)] {
+            let why = if code == 1 { "unrecognized target '$spelling'" } else { "a non-empty triple for --target" }
+            let outs = mtb_all(lab, [
+                ["build", "app.main", "--target", spelling.clone(), "-o", "${lab.dir}/out/bogus"],
+                ["build", "app.main", "--target=$spelling", "-o", "${lab.dir}/out/bogus"],
+                ["build", "app.main", "--target", spelling.clone(), "--emit-ir", "-o", "${lab.dir}/out/bogus-ir"],
+                ["run", "--target", spelling.clone(), "app.main"],
+                ["run", "--target=$spelling", "app.main"],
+                ["--read-only-store", "run", "--target", spelling.clone(), "app.main"],
+            ])?
+            assert mtb_all_exit(outs, code)
+            for (_, text) in outs { assert text.contains(why) }
+            assert !std.sys.Fs.exists("${lab.dir}/db")?
+        }
+    }
+}
+
+test "a standalone script with an unknown target is refused before the std-store or run cache is touched" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let .Some(lab) = mtb_lab()? else { return }
+        defer { std.os.remove_all(lab.dir) ?? () }
+        let script = "${lab.dir}/one.blood"
+        mtb_write(script, "fn main() -> u8 { 9u8 }\n")?
+        let base = lab.env.clone()
+        // Opening a missing std-store is an error of its own, as the known target shows, so a refusal
+        // that names only the target never opened it. With no std-store, a run would reach the cache.
+        let missing = "${lab.dir}/no-std-store"
+        for store in [missing.clone(), "0"] {
+            lab.env = [e.clone() for e in base if !e.starts_with("BLOOD_STD_STORE=")]
+            lab.env.push("BLOOD_STD_STORE=$store")
+            let outs = mtb_all(lab, [
+                ["run", "--target", "nope", script.clone()],
+                ["run", "--target=nope", "--release", script.clone()],
+                ["--read-only-store", "run", "--target", "nope", script.clone()],
+            ])?
+            lab.env.push("BLOOD_NATIVE_TARGET=nope")
+            outs.push(mtb_all(lab, [["run", script.clone()]])?[0].clone())
+            assert mtb_all_exit(outs, 1)
+            for (_, text) in outs { assert text == "error: ${blood.drive_core.unrecognized_target_message("nope")}\n" }
+            assert !std.sys.Fs.exists("${lab.dir}/db")? && !std.sys.Fs.exists("${lab.dir}/cache/blood/v1/run")?
+        }
+        lab.env = [e.clone() for e in base if !e.starts_with("BLOOD_STD_STORE=")]
+        lab.env.push("BLOOD_STD_STORE=$missing")
+        let known = mtb_all(lab, [["run", "--target", mtb_host(), script.clone()]])?
+        assert known[0].0 != 0 && known[0].1.contains(missing)
+        // The same script runs once the target is known, through the cache the refusals left alone.
+        lab.env = base
+        assert mtb_all_exit(mtb_all(lab, [["run", script.clone()]])?, 9)
+        assert std.sys.Fs.exists("${lab.dir}/cache/blood/v1/run")?
+    }
+}
+
+test "three targets build in parallel on one store, from cold and after an edit, and none is superseded" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !bp_have_wasm_ld() { return }
+        let .Some(lab) = mtb_lab()? else { return }
+        defer { std.os.remove_all(lab.dir) ?? () }
+        assert mtb_all_exit(mtb_all(lab, [["load", "--stage-only", "."]])?, 0)
+        for round in 0u8..3 {
+            // The first round is cold; each later one builds a dirty checkout.
+            if round != 0 { mtb_source(lab.dir, 7 + round)? }
+            assert mtb_all_exit(mtb_all(lab, mtb_builds(lab.dir))?, 0)
+            assert bp_exit("${lab.dir}/out/host")? == 7 + round.to_u32()
+            assert bp_wasm_magic(std.sys.Fs.read("${lab.dir}/out/app.wasm")?.view_of())
+            assert std.sys.Fs.list("${lab.dir}/out/win-ir")?.len() != 0
+        }
+    }
+}
+
+test "alternating targets on one store keep each other's seals and second-chance receipts" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !bp_have_wasm_ld() { return }
+        let .Some(lab) = mtb_lab()? else { return }
+        defer { std.os.remove_all(lab.dir) ?? () }
+        assert mtb_seals_survive(lab, "--release")?
+        // An edit neither output reaches moves each target's own cursor. Were the cursor shared, the
+        // build in between would move the base the other's receipt replays from, and relink it.
+        let builds = mtb_builds(lab.dir)
+        let host = bp_ino("${lab.dir}/out/host")
+        let wasm = bp_ino("${lab.dir}/out/app.wasm")
+        for value in [2u8, 3] {
+            mtb_write("${lab.dir}/ws/app/other.blood", "namespace app;\nfn unused() -> u8 { ${value}u8 }\n")?
+            for i in [1u64, 0] { assert mtb_all_exit(mtb_all(lab, [builds[i].clone()])?, 0) }
+            assert bp_ino("${lab.dir}/out/host") == host && bp_ino("${lab.dir}/out/app.wasm") == wasm
+        }
+    }
+}
+
+test "alternating targets keep each other's seals through one daemon" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !bp_have_wasm_ld() { return }
+        let .Some(lab) = mtb_lab()? else { return }
+        defer { std.os.remove_all(lab.dir) ?? () }
+        for pair in ["BLOOD_DAEMON=1", "BLOOD_DAEMON_IDLE_MS=60000"] { lab.env.push(pair.clone()) }
+        // The daemon serves only `--dev` builds, and only a routed build starts it, so a live one proves
+        // these were not run in-process.
+        let kept = try mtb_seals_survive(lab, "--dev")
+        let status = try mtb_all(lab, [["daemon", "status"]])
+        let stopped = mtb_all(lab, [["daemon", "stop"]])?
+        assert kept is .Ok(true)
+        assert status is .Ok(outs) && mtb_all_exit(outs, 0) && outs[0].1.contains("slots=1")
+        assert mtb_all_exit(stopped, 0)
+    }
+}
+
+test "parallel blood runs of one entry all execute a whole binary and leave no private names" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let .Some(lab) = mtb_lab()? else { return }
+        defer { std.os.remove_all(lab.dir) ?? () }
+        for round in 0u8..2 {
+            mtb_source(lab.dir, 20 + round)?
+            let outs = mtb_all(lab, [["run", "app.main"] for _ in 0..4])?
+            assert mtb_all_exit(outs, 20 + round.to_u32())
+            for (_, text) in outs { assert text == "" }
+        }
+        // The cached binary plus the cursor-domain and per-key locks remain; no private names leak.
+        let names = [e.name.clone() for e in std.os.list_dir("${lab.dir}/db/run")?]
+        let locks: u64 = 0
+        for n in names { if n.ends_with(".lock") { locks += 1 } }
+        assert names.len() == 3 && locks == 2
+    }
+}
+
+test "distinct BLOOD_NATIVE_TARGET overrides partition into separate target roots instead of the host root" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let .Some(lab) = mtb_lab()? else { return }
+        defer { std.os.remove_all(lab.dir) ?? () }
+        assert mtb_all_exit(mtb_all(lab, [["load", "--stage-only", "."]])?, 0)
+        let cache = "${lab.dir}/db/k2-cache"
+        let wasm_root = qv2_target_cache_root(cache, MTB_WASM)
+        let win_root = qv2_target_cache_root(cache, MTB_WINDOWS)
+        assert wasm_root != cache && win_root != cache && wasm_root != win_root
+        let win_cmd = mtb_blood_env(lab, ["BLOOD_NATIVE_TARGET=$MTB_WINDOWS"], ["build", "app.main", "--emit-ir", "-o", "${lab.dir}/out/win-ir"])
+        if bp_have_wasm_ld() {
+            let wasm_cmd = mtb_blood_env(lab, ["BLOOD_NATIVE_TARGET=$MTB_WASM"], ["build", "app.main", "-o", "${lab.dir}/out/app.wasm"])
+            assert mtb_all_exit(mtb_run([wasm_cmd, win_cmd])?, 0)
+            assert std.sys.Fs.exists("$wasm_root/build/cursor/HEAD")? && std.sys.Fs.exists("$win_root/selected-build")?
+            assert !std.sys.Fs.exists("$cache/build")? && !std.sys.Fs.exists("$cache/selected-build")?
+            // A non-host override also never contends with the physical host's unpartitioned cursor
+            // (the edit below diverges from the staged head, so the host uses `build/cursor`).
+            mtb_source(lab.dir, 8)?
+            let wasm2 = mtb_blood_env(lab, ["BLOOD_NATIVE_TARGET=$MTB_WASM"], ["build", "app.main", "-o", "${lab.dir}/out/app.wasm"])
+            let host2 = mtb_blood(lab, ["build", "app.main", "-o", "${lab.dir}/out/host"])
+            assert mtb_all_exit(mtb_run([wasm2, host2])?, 0)
+            assert bp_exit("${lab.dir}/out/host")? == 8
+                && std.sys.Fs.exists("$cache/build/cursor/HEAD")?
+                && !std.sys.Fs.exists("$cache/selected-build")?
+            assert bp_wasm_magic(std.sys.Fs.read("${lab.dir}/out/app.wasm")?.view_of())
+        } else {
+            let wasm_ir = mtb_blood_env(lab, ["BLOOD_NATIVE_TARGET=$MTB_WASM"], ["build", "app.main", "--emit-ir", "-o", "${lab.dir}/out/wasm-ir"])
+            assert mtb_all_exit(mtb_run([wasm_ir])?, 0)
+            assert mtb_all_exit(mtb_run([win_cmd])?, 0)
+            assert std.sys.Fs.exists("$wasm_root/selected-build")? && std.sys.Fs.exists("$win_root/selected-build")?
+            assert !std.sys.Fs.exists("$cache/selected-build")?
+        }
+    }
+}
+
+test "parallel blood runs across entries and symbol modes sharing a cursor never supersede each other" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let .Some(lab) = mtb_lab()? else { return }
+        defer { std.os.remove_all(lab.dir) ?? () }
+        lab.env.push("MTB_NESTED=true")
+        for round in 0u8..2 {
+            let want = 20 + round.to_u32()
+            mtb_source(lab.dir, 20 + round)?
+            let outs = mtb_run([
+                mtb_blood(lab, ["run", "app.main"]),
+                mtb_blood(lab, ["run", "nest.main"]),
+                mtb_blood(lab, ["run", "--release", "app.main"]),
+                mtb_blood(lab, ["run", "--release", "--symbols", "app.main"]),
+                mtb_blood(lab, ["run", "--dev", "--symbols", "app.main"]),
+            ])?
+            let expected: Vec<u32> = [want, 50, want, want, want]
+            for i in 0..outs.len() {
+                assert outs[i].0 == expected[i] && !outs[i].1.contains("superseded")
+            }
+        }
+        // Mixing BLOOD_DEV_BACKEND=x64 and BLOOD_DEV_BACKEND=llvm on the same entry shares the
+        // cache key while taking distinct cursor lanes (`cursor-image-<hex>` vs `cursor-build`).
+        if blood.dev_x64.supported() {
+            let mixed = mtb_run([
+                mtb_blood_env(lab, ["BLOOD_DEV_BACKEND=x64"], ["run", "app.main"]),
+                mtb_blood_env(lab, ["BLOOD_DEV_BACKEND=llvm"], ["run", "app.main"]),
+            ])?
+            assert mtb_all_exit(mixed, 21)
+            let names = [e.name.clone() for e in std.os.list_dir("${lab.dir}/db/run")?]
+            assert names.any({ n => n.starts_with("cursor-image-") && n.ends_with(".lock") })
+            assert names.any({ n => n == "cursor-build.lock" })
+        }
+    }
+}
+
+test "blood run --dev with BLOOD_DEV_BACKEND=x64 runs its provider-backed launcher on Linux" {
+    if !blood.dev_x64.supported() { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let .Some(lab) = mtb_lab()? else { return }
+        defer { std.os.remove_all(lab.dir) ?? () }
+        let out = mtb_run([mtb_blood_env(lab, ["BLOOD_DEV_BACKEND=x64"], ["run", "--dev", "app.main"])])?
+        assert mtb_all_exit(out, 7)
+        let key = run_workspace_cache_key("app.main", RunBuildMode {}, mtb_host())
+        let raw = std.sys.Fs.read("${lab.dir}/db/run/$key")?
+        assert raw.len() >= 2 && raw[0] == '#' && raw[1] == '!'
+        let names = [e.name.clone() for e in std.os.list_dir("${lab.dir}/db/run")?]
+        assert names.any({ n => n.starts_with("cursor-image-") && n.ends_with(".lock") })
+        assert names.any({ n => n == "$key.lock" })
+    }
+}
+
+test "a blood run in flight keeps its own binary while a second run rebuilds and replaces it" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let .Some(lab) = mtb_lab()? else { return }
+        defer { std.os.remove_all(lab.dir) ?? () }
+        // Edit once the first child runs, let the first go only after the second run has replaced the
+        // cached binary. Had the first kept the key's lock, the second could never get that far.
+        let second = "trap ': > go' EXIT\ni=0; while [ ! -e started ]; do i=$$((i+1)); [ $$i -lt 400 ] || exit 91; sleep 0.05; done\nbefore=$$(ls -i \"$$2/run/$$3\")\nsed -i s/40u8/41u8/ hold/main.blood\n\"$$1\" --db \"$$2\" run hold.main & pid=$$!\nwhile kill -0 $$pid 2>/dev/null && [ \"$$(ls -i \"$$2/run/$$3\")\" = \"$$before\" ]; do sleep 0.05; done\n[ \"$$(ls -i \"$$2/run/$$3\")\" != \"$$before\" ] || exit 90\n: > go\nwait $$pid\n"
+        let key = run_workspace_cache_key("hold.main", RunBuildMode {}, mtb_host())
+        let outs = mtb_run([mtb_blood(lab, ["run", "hold.main"]), mtb_sh(lab, second, key)])?
+        assert outs[0].0 == 40 && outs[1].0 == 41
+    }
+}
+
+test "a program under blood run can run its own entry and build every target on the same store" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !bp_have_wasm_ld() { return }
+        let .Some(lab) = mtb_lab()? else { return }
+        defer { std.os.remove_all(lab.dir) ?? () }
+        let q_bin = std.os.shell_quote(lab.bin)
+        let q_db = std.os.shell_quote("${lab.dir}/db")
+        let script = "MTB_NESTED=true $q_bin --db $q_db run nest.main\n[ $$? = 50 ] || exit 1\n"
+        for argv in mtb_builds(lab.dir) {
+            script.push("$q_bin --db $q_db")
+            for a in argv { script.push(" ${std.os.shell_quote(a)}") }
+            script.push(" & waits=\"$$waits $$!\"\n")
+        }
+        script.push("for p in $$waits; do wait $$p || exit 1; done\n")
+        let nested = "${lab.dir}/nested.sh"
+        mtb_write(nested, script)?
+        lab.env.push("MTB_NESTED=sh ${std.os.shell_quote(nested)}")
+        assert mtb_all_exit(mtb_all(lab, [["run", "nest.main"]])?, 50)
+        assert bp_exit("${lab.dir}/out/host")? == 7
+    }
+}
+
+test "blood run under any umask caches a binary only its owner can write, and later runs still hit it" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let .Some(lab) = mtb_lab()? else { return }
+        defer { std.os.remove_all(lab.dir) ?? () }
+        for (flag, mode) in [("--dev", RunBuildMode {}), ("--release", RunBuildMode { profile: .Release })] {
+            let bin = "${lab.dir}/db/run/${run_workspace_cache_key("app.main", mode, mtb_host())}"
+            let run = "umask $$3; \"$$1\" --db \"$$2\" run $flag app.main"
+            assert mtb_all_exit(mtb_run([mtb_sh(lab, run, "0000")])?, 7)
+            assert mtb_mode(bin) == 0o755
+            let ino = bp_ino(bin)
+            for mask in ["0002", "0022", "0000"] { assert mtb_all_exit(mtb_run([mtb_sh(lab, run, mask)])?, 7) }
+            assert bp_ino(bin) == ino
+        }
+        // Nested missing ancestors and `<db>` created under `umask 0000` stay `0o755`, never `0o777`.
+        let nested_root = "${lab.dir}/nested-0000"
+        let nested_db = "$nested_root/a/b/db"
+        assert mtb_all_exit(mtb_run([mtb_sh(lab, "umask 0000; \"$$1\" --db \"$$3\" run app.main", nested_db)])?, 7)
+        for p in [nested_root.clone(), "$nested_root/a", "$nested_root/a/b", nested_db.clone()] {
+            assert mtb_mode(p) == 0o755
+        }
+        assert mtb_mode("$nested_db/run") == 0o700
+        // A restrictive `umask 0177` on a fresh (non-pre-created) `<db>` still yields `0o700` on
+        // both `<db>` and `<db>/run` so `mkdirat("run")` succeeds.
+        let db2 = "${lab.dir}/db-umask-0177"
+        let outs2 = mtb_run([mtb_sh(lab, "umask 0177; \"$$1\" --db \"$$3\" run app.main", db2)])?
+        assert mtb_mode(db2) == 0o700 && mtb_mode("$db2/run") == 0o700
+        let (code2, text2) = outs2[0].clone()
+        // Downstream `k2-cache` creation via `fs_make_store_dir_checked` (`create_dir_mode` with
+        // `0o755`) is still masked to `0o600` under `umask 0177` and exits 2 without owner `+x`,
+        // so accept either a full run or that downstream `k2-cache` refusal.
+        assert code2 == 7 || (code2 == 2 && text2.contains("k2-cache"))
+        // The program itself still sees the caller's mask.
+        lab.env.push("MTB_NESTED=[ \"$$(umask)\" = 0002 ]")
+        assert mtb_all_exit(mtb_run([mtb_sh(lab, "umask 0002; \"$$1\" --db \"$$2\" run nest.main")])?, 50)
+    }
+}
+
+test "blood run rejects hard-linked cursor and key locks without deadlocking" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let .Some(lab) = mtb_lab()? else { return }
+        defer { std.os.remove_all(lab.dir) ?? () }
+        let db = "${lab.dir}/db"
+        std.os.mkdir(db, 0o700)?
+        std.os.mkdir("$db/run", 0o700)?
+        let key = run_workspace_cache_key("app.main", RunBuildMode { profile: .Release }, mtb_host())
+        let run_fd = std.os.DirFd.open_dir_nofollow("$db/run")?
+        defer std.os.DirFd.close_quiet(move run_fd)
+        let cursor_lock = "$db/run/cursor-build.lock"
+        mtb_write(cursor_lock, "")?
+        rt_run_cmd("chmod", "0600", cursor_lock)?
+        run_fd.link_at_bytes("cursor-build.lock", run_fd, "$key.lock", 0)?
+        let cmd = mtb_blood(lab, ["run", "--release", "app.main"])
+        cmd.timeout_ns = 10_000_000_000
+        let outs = mtb_run([cmd])?
+        assert outs[0].0 == 2 && outs[0].1.contains("hard-linked run lock")
+        // A trailing slash on a symlinked `--db` must still be refused without touching its target.
+        let real = "${lab.dir}/real-db"
+        let sym = "${lab.dir}/sym-db"
+        std.os.mkdir(real, 0o700)?
+        std.os.symlink(real, sym)?
+        let sym_out = mtb_run([mtb_command(lab, lab.bin, ["--db", "$sym/", "run", "app.main"])])?
+        assert sym_out[0].0 == 2 && sym_out[0].1.contains("symlinked")
+        assert !std.sys.Fs.exists("$real/run")?
+    }
+}
+
+test "cross-target builds refuse symlinks and files at k2-cache/targets and k2-cache/targets/<digest>" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let .Some(lab) = mtb_lab()? else { return }
+        defer { std.os.remove_all(lab.dir) ?? () }
+        let targets: Vec<(str, str, Vec<str>)> = [
+            ("win", MTB_WINDOWS, ["build", "app.main", "--target", MTB_WINDOWS, "--emit-ir", "-o", "${lab.dir}/out/win-sym"]),
+        ]
+        if bp_have_wasm_ld() {
+            targets.push(("wasm", MTB_WASM, ["build", "app.main", "--target", MTB_WASM, "-o", "${lab.dir}/out/wasm-sym.wasm"]))
+        }
+        for (tag, triple, argv) in targets {
+            let .Some(hex) = qv2_target_cache_leaf(triple) else { assert false; return }
+            let cases = [
+                ("all", "", "symbolic link"),
+                ("targets-file", "", "non-directory"),
+                ("one", hex.clone(), "symbolic link"),
+                ("file", hex, "non-directory"),
+            ]
+            for (kind, sub, why) in cases {
+                let db = "${lab.dir}/db-$tag-$kind"
+                let victim = "${lab.dir}/victim-$tag-$kind"
+                std.os.mkdir(db, 0o755)?
+                std.os.mkdir("$db/k2-cache", 0o755)?
+                std.os.mkdir(victim, 0o755)?
+                let at: str = if sub == "" {
+                    "$db/k2-cache/targets"
+                } else {
+                    std.os.mkdir("$db/k2-cache/targets", 0o755)?
+                    "$db/k2-cache/targets/$sub"
+                }
+                if why == "non-directory" { mtb_write(at, "x")? } else { std.os.symlink(victim, at)? }
+                let full: Vec<str> = ["--db", db]
+                for a in argv { full.push(a.clone()) }
+                let outs = mtb_run([mtb_command(lab, lab.bin, full)])?
+                assert outs[0].0 == 2 && outs[0].1.contains(why)
+                assert std.sys.Fs.list(victim)?.len() == 0
+            }
+        }
+        // A group/world-writable `k2-cache/targets` directory is refused without creating `<digest>`.
+        let wdb = "${lab.dir}/db-win-writable"
+        std.os.mkdir(wdb, 0o755)?
+        std.os.mkdir("$wdb/k2-cache", 0o755)?
+        std.os.mkdir("$wdb/k2-cache/targets", 0o755)?
+        rt_run_cmd("chmod", "0777", "$wdb/k2-cache/targets")?
+        let wout = mtb_run([mtb_command(lab, lab.bin, ["--db", wdb.clone(), "build", "app.main", "--target", MTB_WINDOWS, "--emit-ir", "-o", "${lab.dir}/out/win-w"])])?
+        assert wout[0].0 == 2 && wout[0].1.contains("writable") && wout[0].1.contains("k2-cache/targets")
+        assert std.sys.Fs.list("$wdb/k2-cache/targets")?.len() == 0
+    }
+}
+
+test "qv2_open_target_cache_dir_for rejects foreign-owned, writable, and swapped target cache dirs" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = std.os.temp_dir(sse_tmp(), "blood-target-dir-guard")?
+        defer { std.os.remove_all(root) ?? () }
+        let euid = blood.drive_core.dir_cache_euid()
+        let foreign: u32 = if euid == 0 { 1 } else { 0 }
+        let .Some(hex) = qv2_target_cache_leaf(MTB_WASM) else { assert false; return }
+        let db = "$root/db"
+        let cache = "$db/k2-cache"
+        let targets = "$cache/targets"
+        let target = "$targets/$hex"
+        let build = "$target/build"
+        let cursor = "$build/cursor"
+        let .Some(pin0) = move qv2_open_target_cache_dir_for(db, hex, "build", .EnsureCreated, euid)? else {
+            assert false
+            return
+        }
+        qv2_close_target_dir_pin(move pin0)
+        std.os.mkdir(cursor, 0o755)?
+        mtb_write("$cursor/HEAD", "h")?
+        // Shared ownership check rejects foreign `euid` on an opened directory descriptor.
+        for path in [db.clone(), cache.clone(), targets.clone(), target.clone(), build.clone(), cursor.clone()] {
+            let fd = std.os.DirFd.open_dir_nofollow(path)?
+            defer std.os.DirFd.close_quiet(move fd)
+            assert (try hc_dir_fd_stat_owned_by(fd, foreign)) is .Err(std.os.Errno { code }) && code == std.os.EPERM
+            assert (try qv2_check_target_dir_fd(fd, path, foreign, .NoGroupOtherWrite)) is .Err(HostRefusal { text, .. }) && text.contains("not owned")
+        }
+        for mode in [TargetDirMode.VerifyExisting, .EnsureCreated] {
+            match move (try qv2_open_target_cache_dir_for(db, hex, "build", mode, foreign)) {
+                .Ok(.Some(pin)) => { qv2_close_target_dir_pin(move pin); assert false }
+                .Ok(.None) => assert false
+                .Err(_) => ()
+            }
+        }
+        // Every target-cache component rejects group/world-writable modes (including sticky `1777`).
+        for path in [cache, targets, target, build.clone(), cursor.clone()] {
+            for bad in ["0777", "0775", "0770", "1777"] {
+                rt_run_cmd("chmod", bad, path)?
+                for mode in [TargetDirMode.VerifyExisting, .EnsureCreated] {
+                    match move (try qv2_open_target_cache_dir_for(db, hex, "build", mode, euid)) {
+                        .Ok(.Some(pin)) => { qv2_close_target_dir_pin(move pin); assert false }
+                        .Ok(.None) => assert false
+                        .Err(HostRefusal { text, .. }) => assert text.contains("writable")
+                    }
+                }
+            }
+            rt_run_cmd("chmod", "0755", path)?
+        }
+        // `<db>` matches `blood run`: non-sticky writable is refused; sticky `1777` is allowed.
+        for bad in ["0777", "0775", "0770"] {
+            rt_run_cmd("chmod", bad, db)?
+            match move (try qv2_open_target_cache_dir_for(db, hex, "build", .VerifyExisting, euid)) {
+                .Ok(.Some(pin)) => { qv2_close_target_dir_pin(move pin); assert false }
+                .Ok(.None) => assert false
+                .Err(HostRefusal { text, .. }) => assert text.contains("writable")
+            }
+        }
+        rt_run_cmd("chmod", "1777", db)?
+        let .Some(sticky_pin) = move qv2_open_target_cache_dir_for(db, hex, "build", .VerifyExisting, euid)? else {
+            assert false
+            return
+        }
+        {
+            defer qv2_close_target_dir_pin(move sticky_pin)
+            qv2_verify_target_dir_pin(sticky_pin, build, cursor, euid)?
+            // Swapping the pinned initialized `cursor` fails `qv2_verify_target_dir_pin`.
+            std.os.rename(cursor, "$build/cursor-old")?
+            std.os.mkdir(cursor, 0o755)?
+            assert (try qv2_verify_target_dir_pin(sticky_pin, build, cursor, euid)) is .Err(HostRefusal { text, .. }) && text.contains("changed after opening")
+        }
+        rt_run_cmd("chmod", "0755", db)?
+        let .Some(build_pin) = move qv2_open_target_cache_dir_for(db, hex, "build", .EnsureCreated, euid)? else {
+            assert false
+            return
+        }
+        defer qv2_close_target_dir_pin(move build_pin)
+        qv2_verify_target_dir_pin(build_pin, build, cursor, euid)?
+        rt_run_cmd("chmod", "0777", cursor)?
+        assert (try qv2_verify_target_dir_pin(build_pin, build, cursor, euid)) is .Err(HostRefusal { text, .. }) && text.contains("writable")
+        rt_run_cmd("chmod", "0755", cursor)?
+        std.os.rename(build, "$root/build-old")?
+        std.os.mkdir("$root/build-decoy", 0o755)?
+        std.os.rename("$root/build-decoy", build)?
+        assert (try qv2_verify_target_dir_pin(build_pin, build, cursor, euid)) is .Err(HostRefusal { text, .. }) && text.contains("changed after opening")
+    }
+}
+
+test "cross-target builds succeed on fresh and host-seeded stores under umask 0002 and 0000" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let .Some(lab) = mtb_lab()? else { return }
+        defer { std.os.remove_all(lab.dir) ?? () }
+        let have_wasm = bp_have_wasm_ld()
+        for mask in ["0002", "0000"] {
+            // Fresh `.BranchGreen` cross-target build (`--emit-ir`) creates `0o755` dirs.
+            let bg_db = "${lab.dir}/bg-$mask/db"
+            let bg_cmd = "umask $mask; \"$$1\" --db \"$$3\" build app.main --target $MTB_WINDOWS --emit-ir -o ${std.os.shell_quote("${lab.dir}/out/bg-$mask")}"
+            assert mtb_all_exit(mtb_run([mtb_sh(lab, bg_cmd, bg_db)])?, 0)
+            let bg_root = qv2_target_cache_root("$bg_db/k2-cache", MTB_WINDOWS)
+            for p in [bg_db.clone(), "$bg_db/k2-cache", "$bg_db/k2-cache/targets", bg_root.clone(), "$bg_root/selected-build"] {
+                assert mtb_mode(p) == 0o755
+            }
+            if have_wasm {
+                // Fresh `.Selection` cross-target build creates `0o755` dirs including `cursor`,
+                // and a follow-up build on the same store succeeds.
+                let sel_db = "${lab.dir}/sel-$mask/db"
+                let sel_out = "${lab.dir}/out/sel-$mask.wasm"
+                let sel_cmd = "umask $mask; \"$$1\" --db \"$$3\" build app.main --target $MTB_WASM -o ${std.os.shell_quote(sel_out)}"
+                assert mtb_all_exit(mtb_run([mtb_sh(lab, sel_cmd, sel_db)])?, 0)
+                assert mtb_all_exit(mtb_run([mtb_sh(lab, sel_cmd, sel_db)])?, 0)
+                let sel_root = qv2_target_cache_root("$sel_db/k2-cache", MTB_WASM)
+                for p in [sel_db.clone(), "$sel_db/k2-cache", "$sel_db/k2-cache/targets", sel_root.clone(), "$sel_root/build", "$sel_root/build/cursor"] {
+                    assert mtb_mode(p) == 0o755
+                }
+            }
+        }
+        // Writable host commands under `umask 0002` leave `0o755` `<db>` (and `0o755` `k2-cache`
+        // whenever created) so subsequent cross-target builds on the same store succeed.
+        let host_cmds = [
+            ("chk", "check", true),
+            ("bld", "build app.main -o ${std.os.shell_quote("${lab.dir}/out/host-0002")}", true),
+            ("lint", "lint app/main.blood", false),
+            ("prove", "profile --prove app.main", false),
+            ("static", "profile --static app.main", false),
+        ]
+        for (tag, init_cmd, makes_cache) in host_cmds {
+            let db = "${lab.dir}/host-$tag/db"
+            assert mtb_all_exit(mtb_run([mtb_sh(lab, "umask 0002; \"$$1\" --db \"$$3\" $init_cmd", db)])?, 0)
+            assert mtb_mode(db) == 0o755
+            if makes_cache {
+                assert mtb_mode("$db/k2-cache") == 0o755
+            } else {
+                assert !(std.sys.Fs.exists("$db/k2-cache") ?? true)
+            }
+            let ir_cmd = "umask 0002; \"$$1\" --db \"$$3\" build app.main --target $MTB_WINDOWS --emit-ir -o ${std.os.shell_quote("${lab.dir}/out/host-$tag-ir")}"
+            assert mtb_all_exit(mtb_run([mtb_sh(lab, ir_cmd, db)])?, 0)
+            assert mtb_mode("$db/k2-cache") == 0o755
+            if have_wasm {
+                let w_cmd = "umask 0002; \"$$1\" --db \"$$3\" build app.main --target $MTB_WASM -o ${std.os.shell_quote("${lab.dir}/out/host-$tag.wasm")}"
+                assert mtb_all_exit(mtb_run([mtb_sh(lab, w_cmd, db)])?, 0)
+            }
+        }
+    }
+}
+
+test "pruning a cross target's presentation pages preserves its cursor and lets the next build recover" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !bp_have_wasm_ld() { return }
+        let .Some(lab) = mtb_lab()? else { return }
+        defer { std.os.remove_all(lab.dir) ?? () }
+        std.sys.Fs.make_dir_all("${lab.dir}/home")?
+        let isolated = [e.clone() for e in lab.env if !e.starts_with("HOME=")]
+        isolated.push("HOME=${lab.dir}/home")
+        lab.env = isolated
+        assert mtb_all_exit(mtb_all(lab, [["load", "--stage-only", "."]])?, 0)
+        assert mtb_all_exit(mtb_all(lab, [["build", "app.main", "--target", MTB_WASM, "-o", "${lab.dir}/out/p1.wasm"]])?, 0)
+        let target_root = qv2_target_cache_root("${lab.dir}/db/k2-cache", MTB_WASM)
+        let pres = "$target_root/build/presentations-v2"
+        assert std.sys.Fs.exists("$target_root/build/cursor/HEAD")? && std.sys.Fs.exists(pres)?
+        assert std.sys.Fs.list(pres)?.len() > 0
+        assert mtb_all_exit(mtb_all(lab, [["cache", "prune", "--max-gb", "0"]])?, 0)
+        assert std.sys.Fs.list(pres)?.len() == 0
+        assert std.sys.Fs.exists("$target_root/build/cursor/HEAD")?
+        // Editing an untouched source file exercises the target's cursor after its presentation
+        // pages were pruned: the build recovers cleanly by re-capturing workspace sources.
+        mtb_write("${lab.dir}/ws/app/other.blood", "namespace app;\nfn unused() -> u8 { 9 }\n")?
+        assert mtb_all_exit(mtb_all(lab, [["build", "app.main", "--target", MTB_WASM, "-o", "${lab.dir}/out/p2.wasm"]])?, 0)
+        assert bp_wasm_magic(std.sys.Fs.read("${lab.dir}/out/p2.wasm")?.view_of())
+    }
+}

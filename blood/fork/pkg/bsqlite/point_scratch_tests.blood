@@ -1,0 +1,186 @@
+namespace bsqlite
+
+// Frozen public consumer tests, kept verbatim with the same-file helpers they
+// (or another public file) use.
+
+test "a warm rowid seek allocates only the owned projection and column metadata" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/p", fixture(FIXTURE_BASIC))?
+        let db = Database.open("/p")?
+        defer Database.close(move db)
+        let sql = "SELECT c AS amount FROM t WHERE a=?"
+        let _ = db.query_params(sql, [OwnedVal.Int(1)])?
+        let _ = db.query_params(sql, [OwnedVal.Int(2)])?
+        // Hold a read transaction so MemFs per-statement stat/lock allocations stay outside the seek count.
+        let _ = db.exec("BEGIN")?
+        let start = std.perf.heap_allocs()
+        let hit = db.query_params(sql, [OwnedVal.Int(-3)])?
+        let allocs = std.perf.heap_allocs() - start
+        let _ = db.exec("COMMIT")?
+        assert hit.outcome.plan is .RowidSeek(key) && key == -3
+        assert hit.rows.len() == 1
+        assert hit.columns[0].name == "amount"
+        assert hit.columns[0].affinity is .Real
+        // The label fits inline: one vector each for columns, rows and values.
+        assert allocs <= 3
+    }
+}
+
+test "rebinding across overflow and misses preserves projected bytes and collation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/p", fixture(FIXTURE_BASIC))?
+        let sql = "SELECT b COLLATE NOCASE AS label, a+1 AS n FROM t WHERE a=?1"
+        let saved = {
+            let db = Database.open("/p")?
+            defer Database.close(move db)
+            let _ = db.query_params(sql, [OwnedVal.Int(2)])?
+            let wide = db.query_params(sql, [OwnedVal.Int(7)])?
+            let miss = db.query_params(sql, [OwnedVal.Int(6)])?
+            assert miss.columns[0].coll is .NoCase
+            assert miss.columns[0].has_coll
+            assert miss.outcome.peak_rows == 0
+            assert miss.rows.len() == 0
+            let short = db.query_params(sql, [OwnedVal.Int(1)])?
+            assert short.rows[0].vals[0] is .Text(s) && s.view_of().eq(b"alpha")
+            assert short.rows[0].vals[1] is .Int(k) && k == 2
+            wide
+        }
+        assert saved.columns[0].name == "label"
+        assert saved.rows[0].vals[0] is .Text(s) && s.len() == 2000
+        assert saved.rows[0].vals[1] is .Int(k) && k == 8
+    }
+}
+
+test "rebound rowid misses still finalize aggregates and apply offsets" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/p", fixture(FIXTURE_BASIC))?
+        let db = Database.open("/p")?
+        defer Database.close(move db)
+        let count = "SELECT count(b) FROM t WHERE a=?"
+        let _ = db.query_params(count, [OwnedVal.Int(1)])?
+        let miss = db.query_params(count, [OwnedVal.Int(6)])?
+        assert miss.outcome.plan is .RowidSeek(k) && k == 6
+        assert miss.rows[0].vals[0] is .Int(n) && n == 0
+        let page = "SELECT DISTINCT b FROM t WHERE a=? ORDER BY b LIMIT 1 OFFSET 1"
+        let _ = db.query_params(page, [OwnedVal.Int(1)])?
+        let skipped = db.query_params(page, [OwnedVal.Int(7)])?
+        assert skipped.outcome.plan is .RowidSeek(k) && k == 7
+        assert skipped.outcome.peak_rows == 1
+        assert skipped.rows.len() == 0
+    }
+}
+
+test "a warmed typed point lookup refuses a newly published shared index" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE t(a INTEGER PRIMARY KEY,c TEXT); INSERT INTO t VALUES(1,'one'),(2,'two'); PRAGMA wal_checkpoint(TRUNCATE)")?
+        let db = Database.open("/db")?
+        defer Database.close(move db)
+        // A live reader owns its index; the read-only-directory watch is the
+        // reader that must refuse a newly published one.
+        assert db.session.pager.lease.guard is .Live && db.session.pager.files.made_shm
+        db.session.pager.lease.guard = .Watch
+        db.session.pager.files.made_shm = false
+        db.session.pager.files.shm_rw = false
+        close_slot(mut db.session.pager.files.shm)
+        std.sys.Fs.remove("/db-shm")?
+        let sql = "SELECT c FROM t WHERE a=?"
+        let _ = db.query_params(sql, [OwnedVal.Int(1)])?
+        let hit = db.query_params(sql, [OwnedVal.Int(2)])?
+        assert hit.rows.len() == 1
+        std.sys.Fs.write("/db-shm", [1u8])?
+        let busy = try {
+            let _ = db.query_params(sql, [OwnedVal.Int(1)])?
+            false
+        } catch { e => e is .Busy }
+        assert busy
+    }
+}
+
+test "rebound projections cross leaf boundaries and own values and long labels" {
+    provide { std.sys.MemFs } {
+        let seed = "PRAGMA page_size=512; CREATE TABLE s(k INTEGER PRIMARY KEY, v REAL, b BLOB); INSERT INTO s VALUES(-64,-64,x'00ff')"
+        for i in 1..129u64 {
+            let k = i.to_i64() - 64
+            seed.push(",($k,$k,x'00ff')")
+        }
+        let _ = write_test_script(seed)?
+        let sql = "SELECT k,v,b AS a_label_that_needs_owned_storage,k+1 FROM s WHERE ?=rowid LIMIT 1"
+        let saved = {
+            let db = Database.open("/db")?
+            defer Database.close(move db)
+            let _ = db.query_params(sql, [OwnedVal.Int(-64)])?
+            let old = db.query_params(sql, [OwnedVal.Int(-63)])?
+            for i in 0..129u64 {
+                let k = 64 - i.to_i64()
+                let r = db.query_params(sql, [OwnedVal.Int(k)])?
+                assert r.outcome.plan is .RowidSeek(n) && n == k
+                assert r.outcome.peak_rows == 1
+                assert r.outcome.rows == 1
+                assert r.rows[0].vals[0] is .Int(id) && id == k
+                assert r.rows[0].vals[1] is .Real(v) && v == k.to_f64()
+                assert r.rows[0].vals[3] is .Int(x) && x == k + 1
+            }
+            let miss = db.query_params(sql, [OwnedVal.Int(std.i64.MIN)])?
+            assert miss.outcome.rows == 0 && miss.outcome.peak_rows == 0
+            assert miss.columns[1].affinity is .Real
+            assert db.query_params(sql, [OwnedVal.Int(std.i64.MAX)])?.rows.len() == 0
+            old
+        }
+        assert saved.columns[2].name == "a_label_that_needs_owned_storage"
+        assert saved.rows[0].vals[2] is .Blob(b) && b.view_of().eq(b"\x00\xff")
+        assert saved.rows[0].vals[0] is .Int(k) && k == -63
+    }
+}
+
+test "cached lookup obeys branch bounds and discards a leaf on failed descent" {
+    provide { std.sys.MemFs } {
+        // The original leaf contains key 9, but the divider routes it to a
+        // corrupt sibling. The bounds come from the tree, not the leaf's keys.
+        let bytes = fixture(FIXTURE_BASIC)
+        bytes.push_bytes(FIXTURE_BASIC[512..1024])
+        bytes.append_move(h_zero_page(512, 0))
+        h_put_be32(mut bytes, 28, 15)
+        let root: u64 = 512
+        for i in root..1024 { bytes[i] = 0 }
+        bytes[root] = PAGE_INTERIOR_TABLE
+        h_put_be16(mut bytes, root + 3, 1)
+        h_put_be16(mut bytes, root + 5, 480)
+        h_put_be32(mut bytes, root + 8, 15)
+        h_put_be16(mut bytes, root + 12, 480)
+        h_put_be32(mut bytes, root + 480, 14)
+        bytes[root + 484] = 2
+        std.sys.Fs.write("/p", bytes)?
+        let db = Database.open("/p")?
+        defer Database.close(move db)
+        let sql = "SELECT b FROM t WHERE a=?"
+        let _ = db.query_params(sql, [OwnedVal.Int(1)])?
+        let _ = db.query_params(sql, [OwnedVal.Int(2)])?
+        let _ = db.query_params(sql, [OwnedVal.Int(-3)])?
+        let bad = try {
+            let _ = db.query_params(sql, [OwnedVal.Int(9)])?
+            false
+        } catch { e => e is .Corrupt }
+        assert bad
+        let hit = db.query_params(sql, [OwnedVal.Int(1)])?
+        assert hit.rows[0].vals[0] is .Text(s) && s.view_of().eq(b"alpha")
+    }
+}
+
+test "an expression error after copying a projected value leaves the cursor reusable" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/p", fixture(FIXTURE_BASIC))?
+        let db = Database.open("/p")?
+        defer Database.close(move db)
+        let sql = "SELECT b,abs(a) FROM t WHERE a=?"
+        let _ = db.query_params(sql, [OwnedVal.Int(1)])?
+        let wide = db.query_params(sql, [OwnedVal.Int(7)])?
+        let bad = try {
+            let _ = db.query_params(sql, [OwnedVal.Int(std.i64.MIN)])?
+            false
+        } catch { e => e is .IntegerOverflow }
+        assert bad
+        let hit = db.query_params(sql, [OwnedVal.Int(-3)])?
+        assert hit.rows[0].vals[1] is .Int(n) && n == 3
+        assert wide.rows[0].vals[0] is .Text(s) && s.len() == 2000
+    }
+}

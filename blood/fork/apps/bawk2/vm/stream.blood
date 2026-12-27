@@ -1,0 +1,732 @@
+/// Sound SIMD prefilter and streaming execution helpers.
+namespace bawk2;
+
+// ============================================================================
+// Sound SIMD Prefilter
+// ============================================================================
+
+priv fn vm_needle_safe(needle: [u8], rs_byte: u8) -> bool {
+    needle.len > 0 && std.bytes.find_byte(needle, 0, needle.len, rs_byte) >= needle.len
+}
+
+priv fn vm_prefilter_valid_for_rs(pf: Prefilter, rs_byte: u8) -> bool {
+    match pf {
+        .Any => false,
+        .Never => true,
+        .ReqLit { needle, .. } => vm_needle_safe(needle.view_of(), rs_byte),
+        .All { needles } => {
+            if needles.len() == 0 { return false }
+            for i in 0..needles.len() {
+                if !vm_needle_safe(needles[i].view_of(), rs_byte) { return false }
+            }
+            true
+        },
+        .AnyOf { needles, .. } => {
+            if needles.len() == 0 || needles.len() > 16 { return false }
+            for i in 0..needles.len() {
+                if !vm_needle_safe(needles[i].view_of(), rs_byte) { return false }
+            }
+            true
+        },
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vm_mask64(s: [u8], at: u64, vb: simd<u8, 32>) -> u64 {
+    let m0: u32 = (std.simd.u8x32.load(s, at) == vb).bitmask()
+    let m1: u32 = (std.simd.u8x32.load(s, at + 32) == vb).bitmask()
+    m0.to_u64() | (m1.to_u64() << 32)
+}
+
+@overflow(wrap)
+priv fn vm_count_byte_in(buf: [u8], lo: u64, hi: u64, b: u8) -> u64 {
+    if lo >= hi || hi > buf.len { return 0 }
+    let cnt: u64 = 0
+    let at: u64 = lo
+    if hi - at >= 64 {
+        let vb: simd<u8, 32> = std.simd.u8x32.splat(b)
+        let lim: u64 = hi - 64
+        while at <= lim {
+            cnt += vm_mask64(buf, at, vb).popcount()
+            at += 64
+        }
+    }
+    while at < hi {
+        if buf[at] == b { cnt += 1 }
+        at += 1
+    }
+    cnt
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vm_rfind_byte(buf: [u8], lo: u64, hi: u64, b: u8) -> Option<u64> {
+    if lo >= hi || hi > buf.len { return .None }
+    if buf[hi - 1] == b { return .Some(hi - 1) }
+    let i: u64 = hi - 1
+    if i - lo >= 64 {
+        let vb: simd<u8, 32> = std.simd.u8x32.splat(b)
+        while i - lo >= 64 {
+            i -= 64
+            let m: u64 = vm_mask64(buf, i, vb)
+            if m != 0 { return .Some(i + 63 - m.leading_zeros()) }
+        }
+    }
+    while i > lo {
+        i -= 1
+        if buf[i] == b { return .Some(i) }
+    }
+    .None
+}
+
+priv fn vm_add_skipped_nr(mut vm: Vm, skipped: u64) {
+    vm.nr = vm_wrap_add(vm.nr, skipped.to_i64())
+    vm.fnr = vm_wrap_add(vm.fnr, skipped.to_i64())
+    if (vm.ov_mask & 3u8) != 0u8 {
+        vm_drop_opt_val(mut vm.str_pool, mut vm.nr_ov)
+        vm_drop_opt_val(mut vm.str_pool, mut vm.fnr_ov)
+        vm.ov_mask = vm.ov_mask & 0xfcu8
+    }
+}
+
+/// Skips complete non-matching records already buffered in `vm.reader.buf`, counting skipped `RS`
+/// bytes into `NR` and `FNR` only when `needs_nr` is true. Returns `true` when the next record
+/// is already guaranteed to satisfy `plan` (every needle is `RS`-free).
+/// Returns `0` if no candidate remains in buffer, `1` if positioned at a candidate needing `matches_rec_rest`,
+/// or `2` if positioned at a candidate guaranteed to satisfy `plan`.
+priv fn vm_prefilter_skip_buffered(mut vm: Vm, plan: PrefilterPlan, rs_byte: u8, needs_nr: bool) -> u8 {
+    let blen: u64 = vm.reader.buf.len()
+    let pos: u64 = vm.reader.pos
+    if pos >= blen { return 0u8 }
+    let buf: [u8] = vm.reader.buf.view_of()
+    match plan.first_hit(buf, pos) {
+        .Some(hit) => {
+            let rec_start: u64 = match vm_rfind_byte(buf, pos, hit, rs_byte) {
+                .Some(rs_pos) => rs_pos + 1,
+                .None => pos,
+            }
+            if rec_start > pos {
+                if needs_nr {
+                    vm_add_skipped_nr(mut vm, vm_count_byte_in(buf, pos, rec_start, rs_byte))
+                }
+                vm.reader.pos = rec_start
+                vm.reader.at_stream_start = false
+            }
+            if plan.hit_proves_match() { 2u8 } else { 1u8 }
+        },
+        .None => {
+            if vm.reader.eof {
+                if needs_nr {
+                    let mut_skip: u64 = vm_count_byte_in(buf, pos, blen, rs_byte)
+                    if buf[blen - 1] != rs_byte { mut_skip += 1 }
+                    vm_add_skipped_nr(mut vm, mut_skip)
+                }
+                vm.reader.pos = blen
+                vm.reader.at_stream_start = false
+            } else if vm_rfind_byte(buf, pos, blen, rs_byte) is .Some(last_rs) {
+                let skip_end: u64 = last_rs + 1
+                if needs_nr {
+                    vm_add_skipped_nr(mut vm, vm_count_byte_in(buf, pos, skip_end, rs_byte))
+                }
+                vm.reader.pos = skip_end
+                vm.reader.at_stream_start = false
+            }
+            0u8
+        },
+    }
+}
+
+priv fn vm_rule_is_empty(code: [Instr], entry: u32, end: u32) -> bool {
+    for i in entry.to_u64()..end.to_u64() {
+        if code[i].op != OP_NOP && !(code[i].op == OP_EXIT_PROG && code[i].flags == 0u8) { return false }
+    }
+    true
+}
+
+priv fn vm_skip_buffered_records(mut vm: Vm, rs_b: u8, needs_nr: bool) -> bool {
+    let blen: u64 = vm.reader.buf.len(); let pos: u64 = vm.reader.pos
+    if pos >= blen { return false }
+    let rbuf: [u8] = vm.reader.buf.view_of()
+    let .Some(last_rs) = vm_rfind_byte(rbuf, pos, blen, rs_b) else { return false }
+    if needs_nr { vm_add_skipped_nr(mut vm, vm_count_byte_in(rbuf, pos, last_rs + 1, rs_b)) }
+    vm.reader.pos = last_rs + 1; vm.reader.at_stream_start = false
+    true
+}
+// ============================================================================
+// Top-Level Execution, Cleanup & Pool-Balance Verification
+// ============================================================================
+
+/// Returns `true` iff `code[entry..end]` (ignoring a single trailing `OP_EXIT_PROG 0`) is
+/// strictly `print` or `print $0` with no redirection and no wide operands.
+priv fn vm_rule_is_print_rec(code: [Instr], entry: u32, end: u32) -> bool {
+    let e: u64 = end.to_u64()
+    let s: u64 = entry.to_u64()
+    if e > s && code[e - 1].op == OP_EXIT_PROG && code[e - 1].flags == 0u8 { e -= 1 }
+    if e == s + 1 {
+        let ins: Instr = code[s]
+        return ins.op == OP_PRINT_REC && ins.flags == 0u8
+    }
+    if e == s + 2 {
+        let i0: Instr = code[s]
+        let i1: Instr = code[s + 1]
+        return i0.op == OP_LD_FLD_V && (i0.flags & 1u8) != 0u8 && i0.a == 0u16 && i0.dst != WIDE_OPERAND
+            && i1.op == OP_PRINT_ARGS && i1.flags == 0u8 && i1.a == i0.dst && i1.b == 1u16
+    }
+    false
+}
+
+priv fn vm_is_inc_fg(vm: Vm, code: [Instr], p: u64, e: u64) -> Option<u32> {
+    if e != p + 4 { return .None }
+    let i0: Instr = code[p]; let i1: Instr = code[p + 1]; let i2: Instr = code[p + 2]; let i3: Instr = code[p + 3]
+    if i0.op == OP_LD_G && i0.flags == BANK_F && i0.dst != WIDE_OPERAND && i0.a != WIDE_OPERAND
+        && i1.op == OP_CONST_F && i1.dst != WIDE_OPERAND && i1.a != WIDE_OPERAND && i1.dst != i0.dst
+        && vm.prog.f_consts[i1.a.to_u64()] == 1.0
+        && i2.op == OP_ADD_F && ((i2.a == i0.dst && i2.b == i1.dst) || (i2.a == i1.dst && i2.b == i0.dst)) && i2.dst != WIDE_OPERAND
+        && i3.op == OP_ST_G && (i3.flags & 0x0fu8) == BANK_F && i3.dst == i0.a && i3.a == i2.dst
+    { .Some(i0.a.to_u32()) } else { .None }
+}
+
+/// Modes: 1=gsub_lit, 2=sub_chunk, 3=gsub_bs, 4=print_rec, 5=tolower, 6=toupper, 7=sum_len, 8=inc, 9=inc_nonempty.
+priv fn vm_detect_chunk_mode(vm: Vm, code: [Instr], entry: u32, end: u32) -> (u32, u32, u8) {
+    let s: u64 = entry.to_u64(); let e: u64 = end.to_u64()
+    if e > s && code[e - 1].op == OP_EXIT_PROG && code[e - 1].flags == 0u8 { e -= 1 }
+    if vm_rule_is_print_rec(code, s.to_u32(), e.to_u32()) { return (0u32, 0u32, 4u8) }
+    if vm_is_inc_fg(vm, code, s, e) is .Some(gid) { return (gid, 0u32, 8u8) }
+    if e == s + 9 && vm_is_inc_fg(vm, code, s + 5, e) is .Some(gid) {
+        let i0: Instr = code[s]; let i1: Instr = code[s + 1]; let i2: Instr = code[s + 2]; let i3: Instr = code[s + 3]; let i4: Instr = code[s + 4]; let rel: u8 = i3.flags & 0x3fu8
+        if i0.op == OP_LD_SPEC && i0.a.to_u32() == VM_SPEC_NF && i0.dst != WIDE_OPERAND && i1.op == OP_CONST_I && i1.a != WIDE_OPERAND && vm.prog.i_consts[i1.a.to_u64()] == 0 && i1.dst != WIDE_OPERAND
+            && i2.op == OP_I2V && i2.a == i1.dst && i2.dst != WIDE_OPERAND && i2.dst != i0.dst && i3.op == OP_CMP_V && i3.dst != WIDE_OPERAND
+            && ((rel == 2u8 && i3.a == i2.dst && i3.b == i0.dst) || (rel == 4u8 && i3.a == i0.dst && i3.b == i2.dst)) && i4.op == OP_JMP_FALSE && i4.dst == i3.dst && decode_jump_target(i4.a, i4.b).to_u64() == e
+        { return (gid, 0u32, 9u8) }
+    }
+    if e >= s + 3 && code[s].op == OP_LD_FLD_V && (code[s].flags & 1u8) != 0u8 && code[s].a == 0u16 && code[s].dst != WIDE_OPERAND {
+        let i1: Instr = code[s + 1]; let bt: u8 = i1.flags & 0x7fu8
+        if i1.op == OP_CALL_BUILTIN && i1.a == code[s].dst && i1.b == 1u16 && i1.dst != WIDE_OPERAND {
+            if e == s + 3 && (bt == VM_BUILTIN_TOLOWER || bt == VM_BUILTIN_TOUPPER) && code[s + 2].op == OP_PRINT_ARGS && code[s + 2].flags == 0u8 && code[s + 2].a == i1.dst && code[s + 2].b == 1u16 { return (0u32, 0u32, if bt == VM_BUILTIN_TOLOWER { 5u8 } else { 6u8 }) }
+            if e == s + 6 && bt == VM_BUILTIN_LENGTH {
+                let i2: Instr = code[s + 2]; let i3: Instr = code[s + 3]; let i4: Instr = code[s + 4]; let i5: Instr = code[s + 5]
+                if i2.op == OP_LD_G && i2.flags == BANK_F && i2.dst != WIDE_OPERAND && i2.a != WIDE_OPERAND && i3.op == OP_V2F && i3.a == i1.dst && i3.dst != WIDE_OPERAND && i3.dst != i2.dst
+                    && i4.op == OP_ADD_F && i4.dst != WIDE_OPERAND && ((i4.a == i2.dst && i4.b == i3.dst) || (i4.a == i3.dst && i4.b == i2.dst)) && i5.op == OP_ST_G && (i5.flags & 0x0fu8) == BANK_F && i5.dst == i2.a && i5.a == i4.dst
+                { return (i2.a.to_u32(), 0u32, 7u8) }
+            }
+        }
+    }
+    if e < s + 3 || e > s + 4 { return (0u32, 0u32, 0u8) }
+    let i0: Instr = code[s]; let i1: Instr = code[s + 1]; let aoff: u64 = i1.a.to_u64()
+    if i0.op != OP_CONST_S || i0.dst == WIDE_OPERAND || i0.a == WIDE_OPERAND || i1.op != OP_SUB_OP || (i1.flags != 0u8 && i1.flags != 1u8) || i1.b != 0u16 || i1.a == WIDE_OPERAND
+        || !vm_rule_is_print_rec(code, (s + 2).to_u32(), e.to_u32()) || aoff + 4 >= vm.prog.aux.len()
+        || vm.prog.aux[aoff] != 0u32 || vm.prog.aux[aoff + 3] != VM_TGT_FLD_CONST || vm.prog.aux[aoff + 4] != 0u32 || vm.prog.aux[aoff + 2] != i0.dst.to_u32()
+    { return (0u32, 0u32, 0u8) }
+    let re_idx: u32 = vm.prog.aux[aoff + 1]; if re_idx.to_u64() >= vm.prog.regex_handles.len() { return (0u32, 0u32, 0u8) }
+    let h: RegexHandle = vm.prog.regex_handles[re_idx.to_u64()]; let is_lit: bool = vm.re_cache.is_nl_free_literal(h)
+    let is_bs: bool = !is_lit && vm.re_cache.resolve_live_idx(h) is .Some(ri) && vm.re_cache.byteset_at_idx(ri) is .Some((set, _)) && !set.contains('\n')
+    if !is_lit && !is_bs { return (0u32, 0u32, 0u8) }
+    let sid: StrId = StrId.from_const(i0.a.to_u32()); let repl: [u8] = const_str_slice(vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of(), sid)
+    if repl.len > (if is_bs && i1.flags == 1u8 { 16 } else { 4_096 }) || std.bytes.find_byte2(repl, 0, repl.len, '&', '\\') < repl.len { return (0u32, 0u32, 0u8) }
+    (re_idx, sid.raw, if i1.flags == 0u8 { 2u8 } else if is_bs { 3u8 } else { 1u8 })
+}
+
+/// Maximum buffered span eligible for chunk mode. For expanding literal `gsub` (`cm_mode == 1`),
+/// caps the chunk so worst-case output stays `<= MAX_STR_BYTES`, letting larger chunks fall
+/// through to per-record `ere_subst_into(..., MAX_STR_BYTES)`.
+priv fn vm_chunk_max_bytes(vm: Vm, cm_arg: u32, cm_sid: u32, cm_mode: u8) -> u64 {
+    if cm_mode == 3u8 { return 131_072u64 }
+    if cm_mode != 1u8 { return 1_048_576u64 }
+    if cm_arg.to_u64() >= vm.prog.regex_handles.len() { return 0u64 }
+    let repl: [u8] = const_str_slice(vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of(), StrId { raw: cm_sid })
+    let rlen: u64 = repl.len
+    let h: RegexHandle = vm.prog.regex_handles[cm_arg.to_u64()]
+    let .Some(m) = ere_literal_len(vm.re_cache, h) else { return 0u64 }
+    if m == 0u64 { return 0u64 }
+    if rlen > m {
+        let cap_c: u64 = (MAX_STR_BYTES / rlen) * m
+        if cap_c < 1_048_576u64 { return cap_c }
+    }
+    1_048_576u64
+}
+
+@overflow(wrap)
+priv fn vm_sub_chunk_into(mut cache: RegexCache, h: RegexHandle, repl: [u8], src: [u8], mut out: std.bytes.Bytes) -> Option<u64> {
+    let .Some(ri) = cache.resolve_live_idx(h) else { return .None }
+    let .Some(m) = cache.find_from_idx(ri, src, 0, 0) else { return .None }
+    let n: u64 = src.len; out.clear(); if out.cap() < n + 256 { out.reserve(n + 256) }
+    let cur: u64 = 0
+    loop {
+        if m.lo > cur { out.push_bytes(src[cur..m.lo]) }
+        if repl.len > 0 { out.push_bytes(repl) }
+        let nl: u64 = std.bytes.find_byte(src, m.hi, n, '\n'); if nl >= n { cur = m.hi; break }
+        out.push_bytes(src[m.hi..(nl + 1)]); cur = nl + 1; if cur >= n { break }
+        let .Some(nxt) = cache.find_from_idx(ri, src, cur, cur) else { break }; m = nxt
+    }
+    if cur < n { out.push_bytes(src[cur..n]) }; .Some(out.len())
+}
+
+@overflow(wrap)
+priv fn vm_count_nonempty_lines(buf: [u8], lo: u64, hi: u64, is_ws: bool) -> u64 {
+    let cnt: u64 = 0; let at: u64 = lo; let vnl: simd<u8, 32> = std.simd.u8x32.splat('\n'); let has_tok: bool = false
+    while at + 64 <= hi {
+        let nl: u64 = vm_mask64(buf, at, vnl)
+        if !is_ws { cnt += nl.popcount() - (nl & ((nl << 1) | (if has_tok { 0 } else { 1 }))).popcount(); has_tok = (nl >> 63) == 0 }
+        else {
+            let non: u64 = std.bytes.mask64_3(buf, at, ' ', '\t', '\n') ^ 0xffff_ffff_ffff_ffffu64
+            if non == 0 { if nl != 0 && has_tok { cnt += 1; has_tok = false } }
+            else {
+                let prev: u64 = 0; let rem: u64 = nl
+                while rem != 0 { let b: u64 = rem.trailing_zeros(); rem = rem & (rem - 1); if has_tok || ((non >> prev) & ((1u64 << (b - prev)) - 1)) != 0 { cnt += 1 }; has_tok = false; prev = b + 1 }
+                if prev < 64 && (non >> prev) != 0 { has_tok = true }
+            }
+        }
+        at += 64
+    }
+    while at < hi { let c: u8 = buf[at]; if c == '\n' { if has_tok { cnt += 1 }; has_tok = false } else if !is_ws || (c != ' ' && c != '\t') { has_tok = true }; at += 1 }
+    cnt
+}
+
+/// Single-pass chunk plan for `RS == "\n"` with default-whitespace or single-byte ASCII `FS`.
+/// `kind`: 0=none, 1=sum_fld, 2=cnt_cmp, 3=grp_add_fld, 4=grp_add_const, 5=print_2, 6=print_3.
+@derive(Copy)
+priv struct FieldStreamPlan {
+    kind: u8, rel_tag: u8, has_cmp: bool, has_int_cmp: bool,
+    cmp_k: u8, k0: u8, k1: u8, k2: u8, slot: u32, cmp_val: f64, cmp_i: i64,
+}
+
+@derive(Copy)
+priv enum FieldSep {
+    DefaultSpace,
+    Byte { sep: u8 },
+}
+
+priv fn field_stream_plan_none() -> FieldStreamPlan {
+    FieldStreamPlan { kind: 0u8, rel_tag: 0u8, has_cmp: false, has_int_cmp: false, cmp_k: 0u8, k0: 0u8, k1: 0u8, k2: 0u8, slot: 0u32, cmp_val: 0.0, cmp_i: 0 }
+}
+
+@inline(always)
+priv fn fs_is_const_fld(ins: Instr, op: u8) -> bool {
+    ins.op == op && (ins.flags & 1u8) != 0u8 && ins.dst != WIDE_OPERAND && ins.a >= 1u16 && ins.a <= 32u16
+}
+
+@inline(always)
+priv fn vm_field_sep(snap: FsSnap) -> Option<FieldSep> {
+    match snap {
+        .DefaultSpace => .Some(.DefaultSpace),
+        .SingleByte { sep } if sep < 0x80u8 && sep != ' ' && sep != '\n' => .Some(.Byte { sep }),
+        .SingleByte | .ParagraphByte | .EmptyChars | .Regex | .ParagraphRegex => .None,
+    }
+}
+
+@inline(always)
+priv fn vm_fs_applies(vm: Vm, p: FieldStreamPlan) -> bool {
+    p.kind != 0u8 && vm.rs.len() == 1 && vm.rs.view_of()[0] == '\n'
+        && (vm_field_sep(vm.fs_snap) is .Some) && (p.kind < 5u8 || (vm.ofs.len() == 1 && vm.ors.len() == 1))
+}
+
+priv fn vm_detect_field_stream(vm: Vm, code: [Instr], entry: u32, end: u32) -> FieldStreamPlan {
+    let p: FieldStreamPlan = field_stream_plan_none()
+    let s: u64 = entry.to_u64(); let e: u64 = end.to_u64()
+    if e > s && code[e - 1].op == OP_EXIT_PROG && code[e - 1].flags == 0u8 { e -= 1 }
+    if e >= s + 6 {
+        let i0: Instr = code[s]; let i1: Instr = code[s + 1]; let i2: Instr = code[s + 2]
+        let rt: u8 = i1.flags & 0x0fu8; let jt: i32 = decode_jump_target(i2.a, i2.b)
+        if i0.op == OP_CONST_F && i0.dst != WIDE_OPERAND && i0.a != WIDE_OPERAND && i0.a.to_u64() < vm.prog.f_consts.len()
+            && i1.op == OP_CMP_FIELD_NUM && (i1.flags & 0x10u8) != 0u8 && rt <= 5u8 && i1.a >= 1u16 && i1.a <= 32u16
+            && i1.b == i0.dst && i1.dst != WIDE_OPERAND && i2.op == OP_JMP_FALSE && i2.dst == i1.dst && jt >= 0 && jt.to_u64() == e
+        {
+            let cv: f64 = vm.prog.f_consts[i0.a.to_u64()]
+            p.has_cmp = true; p.rel_tag = rt; p.cmp_k = i1.a.to_u8(); p.cmp_val = cv
+            p.has_int_cmp = vm_is_exact_i53(cv); p.cmp_i = if p.has_int_cmp { cv.to_i64() } else { 0 }
+            s += 3
+        }
+    }
+    let rem: u64 = e - s
+    if rem == 4 {
+        if p.has_cmp && vm_is_inc_fg(vm, code, s, e) is .Some(gid) && gid.to_u64() < vm.g_f.len() { p.kind = 2u8; p.slot = gid; return p }
+        let i0: Instr = code[s]; let i1: Instr = code[s + 1]; let i2: Instr = code[s + 2]; let i3: Instr = code[s + 3]
+        if i0.dst != i1.dst && i2.op == OP_ADD_F && i2.dst != WIDE_OPERAND
+            && ((i2.a == i0.dst && i2.b == i1.dst) || (i2.a == i1.dst && i2.b == i0.dst))
+            && i3.op == OP_ST_G && (i3.flags & 0x0fu8) == BANK_F && i3.a == i2.dst && i3.dst != WIDE_OPERAND && i3.dst.to_u64() < vm.g_f.len()
+        {
+            if i0.op == OP_LD_G && i0.flags == BANK_F && i0.dst != WIDE_OPERAND && i0.a == i3.dst && fs_is_const_fld(i1, OP_LD_FLD_NUM) {
+                p.kind = 1u8; p.k0 = i1.a.to_u8(); p.slot = i3.dst.to_u32(); return p
+            }
+            if i1.op == OP_LD_G && i1.flags == BANK_F && i1.dst != WIDE_OPERAND && i1.a == i3.dst && fs_is_const_fld(i0, OP_LD_FLD_NUM) {
+                p.kind = 1u8; p.k0 = i0.a.to_u8(); p.slot = i3.dst.to_u32(); return p
+            }
+        }
+        if i3.op == OP_PRINT_ARGS && i3.flags == 0u8 && i3.a != WIDE_OPERAND && i3.b == 3u16
+            && fs_is_const_fld(i0, OP_LD_FLD_V) && fs_is_const_fld(i1, OP_LD_FLD_V) && fs_is_const_fld(i2, OP_LD_FLD_V)
+            && i0.dst == i3.a && i1.dst.to_u32() == i3.a.to_u32() + 1u32 && i2.dst.to_u32() == i3.a.to_u32() + 2u32
+        { p.kind = 6u8; p.k0 = i0.a.to_u8(); p.k1 = i1.a.to_u8(); p.k2 = i2.a.to_u8(); return p }
+    } else if rem == 3 {
+        let i0: Instr = code[s]; let i1: Instr = code[s + 1]; let i2: Instr = code[s + 2]
+        if fs_is_const_fld(i0, OP_LD_FLD_V) && i2.op == OP_ARR_ADD && (i2.flags & 3u8) == VM_ARR_GLOBAL
+            && i2.a == i0.dst && i2.b == i1.dst && i2.dst != WIDE_OPERAND && i2.dst.to_u64() < vm.globals_arr.len()
+        {
+            if fs_is_const_fld(i1, OP_LD_FLD_NUM) { p.kind = 3u8; p.k0 = i0.a.to_u8(); p.k1 = i1.a.to_u8(); p.slot = i2.dst.to_u32(); return p }
+            if !p.has_cmp && i1.op == OP_CONST_F && i1.dst != WIDE_OPERAND && i1.a != WIDE_OPERAND && i1.a.to_u64() < vm.prog.f_consts.len() {
+                p.kind = 4u8; p.k0 = i0.a.to_u8(); p.slot = i2.dst.to_u32(); p.cmp_val = vm.prog.f_consts[i1.a.to_u64()]; return p
+            }
+        }
+        if i2.op == OP_PRINT_ARGS && i2.flags == 0u8 && i2.a != WIDE_OPERAND && i2.b == 2u16
+            && fs_is_const_fld(i0, OP_LD_FLD_V) && fs_is_const_fld(i1, OP_LD_FLD_V)
+            && i0.dst == i2.a && i1.dst.to_u32() == i2.a.to_u32() + 1u32
+        { p.kind = 5u8; p.k0 = i0.a.to_u8(); p.k1 = i1.a.to_u8(); return p }
+    }
+    field_stream_plan_none()
+}
+
+@inline(always) @overflow(wrap)
+priv fn byte_line_masks64(buf: [u8], at: u64, sep: u8) -> (u64, u64)
+    requires at <= buf.len && buf.len - at >= 64
+{
+    let vsep: simd<u8, 32> = std.simd.u8x32.splat(sep)
+    let vnl: simd<u8, 32> = std.simd.u8x32.splat('\n')
+    let v0: simd<u8, 32> = std.simd.u8x32.load(buf, at)
+    let v1: simd<u8, 32> = std.simd.u8x32.load(buf, at + 32)
+    let nl_m: u64 = (v0 == vnl).bitmask().to_u64() | ((v1 == vnl).bitmask().to_u64() << 32)
+    let sep_m: u64 = (v0 == vsep).bitmask().to_u64() | ((v1 == vsep).bitmask().to_u64() << 32)
+    (nl_m, sep_m)
+}
+
+@inline(always) @overflow(wrap)
+priv fn fs_scan_line(rbuf: [u8], at: u64, chunk_end: u64, sep: FieldSep, mut line_end: u64, mut starts: u64, mut sent: u64) -> bool
+    requires at <= chunk_end && chunk_end <= rbuf.len
+{
+    if chunk_end - at >= 64 {
+        match sep {
+            .DefaultSpace => {
+                let (nl_m, ws_m) = ws_line_masks64(rbuf, at)
+                if nl_m != 0 {
+                    let nl_off: u64 = nl_m.trailing_zeros(); let lm: u64 = (1u64 << nl_off) - 1u64
+                    let non: u64 = (ws_m ^ 0xffff_ffff_ffff_ffffu64) & lm
+                    line_end = at + nl_off; starts = non & ((non << 1) ^ 0xffff_ffff_ffff_ffffu64); sent = ws_m | (lm ^ 0xffff_ffff_ffff_ffffu64)
+                    return true
+                }
+            },
+            .Byte { sep: b } => {
+                let (nl_m, d_m) = byte_line_masks64(rbuf, at, b)
+                if nl_m != 0 {
+                    let nl_off: u64 = nl_m.trailing_zeros(); let lm: u64 = (1u64 << nl_off) - 1u64
+                    // Non-empty line: field 1 starts at 0; each sep at j < nl_off <= 63 starts a field at j + 1 <= 63.
+                    line_end = at + nl_off; starts = if nl_off == 0 { 0u64 } else { 1u64 | ((d_m & lm) << 1) }; sent = d_m | (lm ^ 0xffff_ffff_ffff_ffffu64)
+                    return true
+                }
+            },
+        }
+        line_end = std.bytes.find_byte(rbuf, at + 64, chunk_end, '\n')
+        return false
+    }
+    line_end = std.bytes.find_byte(rbuf, at, chunk_end, '\n')
+    false
+}
+
+// Scalar out-param (like fs_scan_line) avoids a 24-byte Option return and spills in the hot print loop.
+@inline(always) @overflow(wrap)
+priv fn fs_field_span_present(rbuf: [u8], at: u64, line_end: u64, fast: bool, starts: u64, sent: u64, sep: FieldSep, k: u64, mut present: bool) -> (u64, u64) {
+    if fast {
+        let s: u64 = starts; let i: u64 = 1
+        while i < k { s = s & (s - 1); i += 1 }
+        if s == 0 { present = false; return (0, 0) }
+        let lo: u64 = s.trailing_zeros()
+        present = true
+        return (at + lo, at + lo + (sent >> lo).trailing_zeros())
+    }
+    let rec: [u8] = rbuf[at..line_end]
+    match sep {
+        .DefaultSpace => {
+            let (lo, hi) = find_nth_field_ws(rec, k)
+            present = lo < hi
+            if lo < hi { (at + lo, at + hi) } else { (0, 0) }
+        },
+        .Byte { sep: b } => match find_nth_field_byte_opt(rec, b, k) {
+            .Some((lo, hi)) => { present = true; (at + lo, at + hi) },
+            .None => { present = false; (0, 0) },
+        },
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn fs_field_span(rbuf: [u8], at: u64, line_end: u64, fast: bool, starts: u64, sent: u64, sep: FieldSep, k: u64) -> (u64, u64) {
+    let present: bool = false
+    fs_field_span_present(rbuf, at, line_end, fast, starts, sent, sep, k, mut present)
+}
+
+@inline(always) @overflow(wrap)
+priv fn fs_parse_u64_15(buf: [u8], lo: u64, hi: u64) -> i64 {
+    if hi < lo || hi > buf.len { return -1 }
+    let n: u64 = hi - lo
+    if n == 0 || n > 15 { return -1 }
+    let v: u64 = 0; let i: u64 = lo
+    while i < hi {
+        let d: u8 = buf[i] - '0'
+        if d > 9u8 { return -1 }
+        v = v * 10 + d.to_u64(); i += 1
+    }
+    v.to_i64()
+}
+
+@cold
+priv fn fs_cmp_cold(mut vm: Vm, rbuf: [u8], flo: u64, fhi: u64, p: FieldStreamPlan) -> bool {
+    let rel: RelOp = vm_rel_from_tag(p.rel_tag)
+    if flo >= fhi {
+        return eval_float_rel(rel, 0.0, p.cmp_val)
+    }
+    vm_cmp_field_bytes_vs_num(rel, p.cmp_val, rbuf[flo..fhi], true, mut vm.scratch_a, vm.convfmt.view_of(), vm.enc)
+}
+
+@cold
+priv fn fs_cmp_empty_str(mut vm: Vm, p: FieldStreamPlan) -> bool {
+    // Under single-byte FS, an in-range empty field is plain "" (string), while k > NF is uninit (0.0).
+    vm_cmp_field_bytes_vs_num(vm_rel_from_tag(p.rel_tag), p.cmp_val, "", true, mut vm.scratch_a, vm.convfmt.view_of(), vm.enc)
+}
+
+@inline(always) @overflow(wrap)
+priv fn fs_cmp_match(mut vm: Vm, rbuf: [u8], at: u64, line_end: u64, fast: bool, starts: u64, sent: u64, sep: FieldSep, ck: u64, p: FieldStreamPlan) -> bool {
+    let present: bool = false
+    let (flo, fhi) = fs_field_span_present(rbuf, at, line_end, fast, starts, sent, sep, ck, mut present)
+    if p.has_int_cmp && flo < fhi {
+        let v: i64 = fs_parse_u64_15(rbuf, flo, fhi)
+        if v >= 0 { return vm_eval_int_rel_tag(p.rel_tag, v, p.cmp_i) }
+    }
+    if flo >= fhi && present { return fs_cmp_empty_str(mut vm, p) }
+    fs_cmp_cold(mut vm, rbuf, flo, fhi, p)
+}
+
+@inline(always) @overflow(wrap)
+priv fn fs_key_slot(buf: [u8], lo: u64, hi: u64, seed: u64) -> u64 {
+    let n: u64 = hi - lo
+    let x: u64 = if n >= 8 { std.bytes.load_u64_le(buf, lo) ^ std.bytes.load_u64_le(buf, hi - 8) }
+        else if n >= 4 { std.bytes.load_u32_le(buf, lo).to_u64() ^ (std.bytes.load_u32_le(buf, hi - 4).to_u64() << 32) }
+        else if n > 0 { buf[lo].to_u64() | (buf[lo + (n >> 1)].to_u64() << 8) | (buf[hi - 1].to_u64() << 16) }
+        else { 0u64 }
+    ((x ^ n ^ seed) * 0x9e37_79b9_7f4a_7c15u64) >> 58
+}
+
+@cold
+priv fn fs_grp_add_slow(mut vm: Vm, aid: u64, eidx: u64, delta: f64) {
+    let _ = vm.globals_arr[aid].add_num_at(mut vm.str_pool, eidx, delta, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of())
+}
+
+@cold
+priv fn fs_print_long_3(mut vm: Vm, rbuf: [u8], s0: [u8], s1: [u8], s2: [u8], ofs_b: u8, ors_b: u8) -> u8 needs { std.sys.Stdio } {
+    if vm.streams.stdout.pending_len > 0 { vm.streams.stdout.flush_pending_borrow(rbuf) }
+    else if vm.streams.stdout.slab_len > 0 { vm.streams.stdout.drain_slab() }
+    if s0.len > 0 { vm.streams.stdout.buf.push_bytes(s0) }; vm.streams.stdout.buf.push_byte(ofs_b)
+    if s1.len > 0 { vm.streams.stdout.buf.push_bytes(s1) }; vm.streams.stdout.buf.push_byte(ofs_b)
+    if s2.len > 0 { vm.streams.stdout.buf.push_bytes(s2) }; vm.streams.stdout.buf.push_byte(ors_b)
+    if vm.streams.stdout.buf.len() >= OUT_BUF_CAP { return vm_flush_stdout_checked(mut vm) }
+    0u8
+}
+
+@inline(always) @overflow(wrap)
+priv fn vm_fs_sum(mut vm: Vm, p: FieldStreamPlan, sep: FieldSep, pos: u64, chunk_end: u64) -> u64 {
+    let rbuf: [u8] = vm.reader.buf.view_of()
+    if chunk_end > rbuf.len { return 0 }
+    let gid: u64 = p.slot.to_u64(); let k0: u64 = p.k0.to_u64(); let ck: u64 = p.cmp_k.to_u64()
+    let sum_f: f64 = vm.g_f[gid]; let in_int: bool = vm_is_exact_i53(sum_f)
+    let sum_i: i64 = if in_int { sum_f.to_i64() } else { 0 }
+    let at: u64 = pos; let lines: u64 = 0; let hits: u64 = 0
+    while at < chunk_end {
+        let le: u64 = 0; let st: u64 = 0; let ws: u64 = 0
+        let fast: bool = fs_scan_line(rbuf, at, chunk_end, sep, mut le, mut st, mut ws)
+        lines += 1
+        if p.has_cmp && !fs_cmp_match(mut vm, rbuf, at, le, fast, st, ws, sep, ck, p) { at = le + 1; continue }
+        hits += 1
+        let (flo, fhi) = fs_field_span(rbuf, at, le, fast, st, ws, sep, k0)
+        if in_int {
+            if flo < fhi {
+                let v: i64 = fs_parse_u64_15(rbuf, flo, fhi)
+                if v >= 0 && sum_i <= I53_MAX - v { sum_i += v }
+                else { sum_f = sum_i.to_f64() + parse_field_f64_fast(rbuf[flo..fhi]); in_int = false }
+            }
+        } else {
+            sum_f = sum_f + (if flo < fhi { parse_field_f64_fast(rbuf[flo..fhi]) } else { 0.0 })
+        }
+        at = le + 1
+    }
+    if hits > 0 { vm.g_f[gid] = if in_int { sum_i.to_f64() } else { sum_f }; vm.g_f_init[gid] = 1u8 }
+    lines
+}
+
+@inline(always) @overflow(wrap)
+priv fn vm_fs_cnt(mut vm: Vm, p: FieldStreamPlan, sep: FieldSep, pos: u64, chunk_end: u64) -> u64 {
+    let rbuf: [u8] = vm.reader.buf.view_of()
+    if chunk_end > rbuf.len { return 0 }
+    let gid: u64 = p.slot.to_u64(); let ck: u64 = p.cmp_k.to_u64()
+    let at: u64 = pos; let lines: u64 = 0; let hits: u64 = 0
+    while at < chunk_end {
+        let le: u64 = 0; let st: u64 = 0; let ws: u64 = 0
+        let fast: bool = fs_scan_line(rbuf, at, chunk_end, sep, mut le, mut st, mut ws)
+        lines += 1
+        if fs_cmp_match(mut vm, rbuf, at, le, fast, st, ws, sep, ck, p) { hits += 1 }
+        at = le + 1
+    }
+    if hits > 0 {
+        let cur_f: f64 = vm.g_f[gid]
+        if vm_is_exact_i53(cur_f) && hits <= I53_MAX.to_u64() && cur_f.to_i64() <= I53_MAX - hits.to_i64() {
+            vm.g_f[gid] = (cur_f.to_i64() + hits.to_i64()).to_f64()
+        } else {
+            let acc: f64 = cur_f; for _ in 0..hits { acc = acc + 1.0 }; vm.g_f[gid] = acc
+        }
+        vm.g_f_init[gid] = 1u8
+    }
+    lines
+}
+
+@inline(always) @overflow(wrap)
+priv fn vm_fs_grp(mut vm: Vm, p: FieldStreamPlan, sep: FieldSep, pos: u64, chunk_end: u64) -> u64 {
+    let rbuf: [u8] = vm.reader.buf.view_of()
+    if chunk_end > rbuf.len { return 0 }
+    let aid: u64 = p.slot.to_u64(); let k0: u64 = p.k0.to_u64(); let k1: u64 = p.k1.to_u64(); let ck: u64 = p.cmp_k.to_u64()
+    let sip: std.crypto.SipKey = vm.sip_key; let seed: u64 = awk_hash_key("", sip)
+    let cache: [u32; 64] = [std.u32.MAX; 64]
+    let use_cache: bool = vm.globals_arr[aid].active_iters == 0u32 && !vm.globals_arr[aid].split_keys
+        && vm.globals_arr[aid].live_count == vm.globals_arr[aid].entry_count && vm.globals_arr[aid].live_count <= 256
+    let is_fld: bool = p.kind == 3u8
+    let c_is_i: bool = !is_fld && vm_is_exact_i53(p.cmp_val) && p.cmp_val >= 0.0
+    let c_i: i64 = if c_is_i { p.cmp_val.to_i64() } else { 0 }
+    let at: u64 = pos; let lines: u64 = 0
+    while at < chunk_end {
+        let le: u64 = 0; let st: u64 = 0; let ws: u64 = 0
+        let fast: bool = fs_scan_line(rbuf, at, chunk_end, sep, mut le, mut st, mut ws)
+        lines += 1
+        if p.has_cmp && !fs_cmp_match(mut vm, rbuf, at, le, fast, st, ws, sep, ck, p) { at = le + 1; continue }
+        let (klo, khi) = fs_field_span(rbuf, at, le, fast, st, ws, sep, k0)
+        let key: [u8] = if klo < khi { rbuf[klo..khi] } else { "" }
+        let eidx: u64 = std.u64.MAX; let cslot: u64 = 0
+        if use_cache {
+            cslot = fs_key_slot(rbuf, klo, khi, seed)
+            let ce: u32 = cache[cslot]
+            if ce != std.u32.MAX && vm.globals_arr[aid].key_eq_at(ce.to_u64(), key) { eidx = ce.to_u64() }
+        }
+        if eidx == std.u64.MAX {
+            eidx = vm.globals_arr[aid].ensure_entry_h(key, 0u64, sip)
+            if use_cache {
+                if vm.globals_arr[aid].live_count <= 256 && !vm.globals_arr[aid].split_keys
+                    && vm.globals_arr[aid].live_count == vm.globals_arr[aid].entry_count && eidx < std.u32.MAX.to_u64()
+                { cache[cslot] = eidx.to_u32() } else { use_cache = false }
+            }
+        }
+        if is_fld {
+            let (vlo, vhi) = fs_field_span(rbuf, at, le, fast, st, ws, sep, k1)
+            let vi: i64 = if vlo < vhi { fs_parse_u64_15(rbuf, vlo, vhi) } else { 0 }
+            if vi < 0 || !vm.globals_arr[aid].add_int_at(eidx, vi) {
+                fs_grp_add_slow(mut vm, aid, eidx, if vlo < vhi { parse_field_f64_fast(rbuf[vlo..vhi]) } else { 0.0 })
+            }
+        } else if !c_is_i || !vm.globals_arr[aid].add_int_at(eidx, c_i) {
+            fs_grp_add_slow(mut vm, aid, eidx, p.cmp_val)
+        }
+        at = le + 1
+    }
+    lines
+}
+
+@inline(always) @overflow(wrap)
+priv fn vm_fs_print(mut vm: Vm, p: FieldStreamPlan, sep: FieldSep, pos: u64, chunk_end: u64, needs_nr: bool) -> u8 needs { std.sys.Stdio } {
+    let rbuf: [u8] = vm.reader.buf.view_of()
+    if chunk_end > rbuf.len { return 0u8 }
+    let ofs_b: u8 = vm.ofs.view_of()[0]; let ors_b: u8 = vm.ors.view_of()[0]; let is3: bool = p.kind == 6u8
+    let k0: u64 = p.k0.to_u64(); let k1: u64 = p.k1.to_u64(); let k2: u64 = p.k2.to_u64(); let ck: u64 = p.cmp_k.to_u64()
+    if vm.streams.stdout.pending_len > 0 { vm.streams.stdout.flush_pending_borrow(rbuf) }
+    let at: u64 = pos; let lines: u64 = 0
+    while at < chunk_end {
+        let le: u64 = 0; let st: u64 = 0; let ws: u64 = 0
+        let fast: bool = fs_scan_line(rbuf, at, chunk_end, sep, mut le, mut st, mut ws)
+        lines += 1
+        if p.has_cmp && !fs_cmp_match(mut vm, rbuf, at, le, fast, st, ws, sep, ck, p) { at = le + 1; continue }
+        let (o0, h0) = fs_field_span(rbuf, at, le, fast, st, ws, sep, k0); let (o1, h1) = fs_field_span(rbuf, at, le, fast, st, ws, sep, k1)
+        let l0: u64 = h0 - o0; let l1: u64 = h1 - o1; let rc: u8 = 0u8
+        if !is3 {
+            if l0 <= 32 && l1 <= 32 {
+                if !vm.streams.stdout.try_slab_2(rbuf, o0, l0, ofs_b, o1, l1, ors_b) {
+                    rc = vm_slab_prepare(mut vm, rbuf, 96)
+                    if rc == 0u8 && !vm.streams.stdout.try_slab_2(rbuf, o0, l0, ofs_b, o1, l1, ors_b) {
+                        rc = vm_print_long_2(mut vm, rbuf, if l0 > 0 { rbuf[o0..h0] } else { "" }, ofs_b, if l1 > 0 { rbuf[o1..h1] } else { "" }, ors_b)
+                    }
+                }
+            } else { rc = vm_print_long_2(mut vm, rbuf, if l0 > 0 { rbuf[o0..h0] } else { "" }, ofs_b, if l1 > 0 { rbuf[o1..h1] } else { "" }, ors_b) }
+        } else {
+            let (o2, h2) = fs_field_span(rbuf, at, le, fast, st, ws, sep, k2); let l2: u64 = h2 - o2
+            let s0: [u8] = if l0 > 0 { rbuf[o0..h0] } else { "" }; let s1: [u8] = if l1 > 0 { rbuf[o1..h1] } else { "" }; let s2: [u8] = if l2 > 0 { rbuf[o2..h2] } else { "" }
+            if l0 <= 32 && l1 <= 32 && l2 <= 32 {
+                if !vm.streams.stdout.try_slab_3_slices(s0, s1, s2, ofs_b, ors_b) {
+                    rc = vm_slab_prepare(mut vm, rbuf, 128)
+                    if rc == 0u8 && !vm.streams.stdout.try_slab_3_slices(s0, s1, s2, ofs_b, ors_b) { rc = fs_print_long_3(mut vm, rbuf, s0, s1, s2, ofs_b, ors_b) }
+                }
+            } else { rc = fs_print_long_3(mut vm, rbuf, s0, s1, s2, ofs_b, ors_b) }
+        }
+        at = le + 1
+        if rc != 0u8 { if needs_nr { vm_add_skipped_nr(mut vm, lines) }; vm.reader.pos = at; vm.reader.at_stream_start = false; return rc }
+    }
+    if needs_nr { vm_add_skipped_nr(mut vm, lines) }; vm.reader.pos = chunk_end; vm.reader.at_stream_start = false
+    0u8
+}
+
+// Specialize each chunk loop on FieldSep's tag so the per-line scan carries no separator branch.
+priv fn vm_fs_sum_ws(mut vm: Vm, p: FieldStreamPlan, pos: u64, end: u64) -> u64 { vm_fs_sum(mut vm, p, .DefaultSpace, pos, end) }
+priv fn vm_fs_sum_byte(mut vm: Vm, p: FieldStreamPlan, sep: u8, pos: u64, end: u64) -> u64 { vm_fs_sum(mut vm, p, .Byte { sep }, pos, end) }
+priv fn vm_fs_cnt_ws(mut vm: Vm, p: FieldStreamPlan, pos: u64, end: u64) -> u64 { vm_fs_cnt(mut vm, p, .DefaultSpace, pos, end) }
+priv fn vm_fs_cnt_byte(mut vm: Vm, p: FieldStreamPlan, sep: u8, pos: u64, end: u64) -> u64 { vm_fs_cnt(mut vm, p, .Byte { sep }, pos, end) }
+priv fn vm_fs_grp_ws(mut vm: Vm, p: FieldStreamPlan, pos: u64, end: u64) -> u64 { vm_fs_grp(mut vm, p, .DefaultSpace, pos, end) }
+priv fn vm_fs_grp_byte(mut vm: Vm, p: FieldStreamPlan, sep: u8, pos: u64, end: u64) -> u64 { vm_fs_grp(mut vm, p, .Byte { sep }, pos, end) }
+priv fn vm_fs_print_ws(mut vm: Vm, p: FieldStreamPlan, pos: u64, end: u64, nr: bool) -> u8 needs { std.sys.Stdio } { vm_fs_print(mut vm, p, .DefaultSpace, pos, end, nr) }
+priv fn vm_fs_print_byte(mut vm: Vm, p: FieldStreamPlan, sep: u8, pos: u64, end: u64, nr: bool) -> u8 needs { std.sys.Stdio } { vm_fs_print(mut vm, p, .Byte { sep }, pos, end, nr) }
+
+priv fn vm_run_field_stream(mut vm: Vm, p: FieldStreamPlan, pos: u64, chunk_end: u64, needs_nr: bool) -> u8 needs { std.sys.Stdio } {
+    let .Some(sep) = vm_field_sep(vm.fs_snap) else { return 0u8 }
+    let lines: u64 = match sep {
+        .DefaultSpace => {
+            if p.kind >= 5u8 { return vm_fs_print_ws(mut vm, p, pos, chunk_end, needs_nr) }
+            if p.kind == 1u8 { vm_fs_sum_ws(mut vm, p, pos, chunk_end) }
+            else if p.kind == 2u8 { vm_fs_cnt_ws(mut vm, p, pos, chunk_end) }
+            else { vm_fs_grp_ws(mut vm, p, pos, chunk_end) }
+        },
+        .Byte { sep: b } => {
+            if p.kind >= 5u8 { return vm_fs_print_byte(mut vm, p, b, pos, chunk_end, needs_nr) }
+            if p.kind == 1u8 { vm_fs_sum_byte(mut vm, p, b, pos, chunk_end) }
+            else if p.kind == 2u8 { vm_fs_cnt_byte(mut vm, p, b, pos, chunk_end) }
+            else { vm_fs_grp_byte(mut vm, p, b, pos, chunk_end) }
+        },
+    }
+    if needs_nr { vm_add_skipped_nr(mut vm, lines) }; vm.reader.pos = chunk_end; vm.reader.at_stream_start = false
+    0u8
+}
+
+@overflow(wrap)
+priv fn vm_pf_count_buffered(mut vm: Vm, plan: PrefilterPlan, rs_b: u8, gid: u64, needs_nr: bool) -> bool {
+    let blen: u64 = vm.reader.buf.len(); let start_pos: u64 = vm.reader.pos
+    if start_pos >= blen { return true }
+    let cur_f: f64 = vm.g_f[gid]
+    if !vm_is_exact_i53(cur_f) || cur_f < 0.0 || blen - start_pos > (I53_MAX - cur_f.to_i64()).to_u64() { return false }
+    let rbuf: [u8] = vm.reader.buf.view_of(); let vrs: simd<u8, 32> = std.simd.u8x32.splat(rs_b)
+    let cur_pos: u64 = start_pos; let end_pos: u64 = start_pos; let cnt: u64 = 0; let extra_nr: u64 = 0
+    while cur_pos < blen {
+        match plan.first_hit(rbuf, cur_pos) {
+            .Some(hit) => {
+                let nl_pos: u64 = if blen - hit >= 64 {
+                    let m0: u64 = vm_mask64(rbuf, hit, vrs)
+                    if m0 != 0 { hit + m0.trailing_zeros() } else { std.bytes.find_byte(rbuf, hit + 64, blen, rs_b) }
+                } else { std.bytes.find_byte(rbuf, hit, blen, rs_b) }
+                if nl_pos >= blen {
+                    end_pos = match vm_rfind_byte(rbuf, cur_pos, hit, rs_b) { .Some(rp) => rp + 1, .None => cur_pos }
+                    break
+                }
+                cnt += 1; cur_pos = nl_pos + 1; end_pos = cur_pos
+            },
+            .None => {
+                if vm.reader.eof {
+                    end_pos = blen
+                    if needs_nr && blen > cur_pos && rbuf[blen - 1] != rs_b { extra_nr = 1 }
+                } else if vm_rfind_byte(rbuf, cur_pos, blen, rs_b) is .Some(last_rs) { end_pos = last_rs + 1 }
+                else { end_pos = cur_pos }
+                break
+            },
+        }
+    }
+    if end_pos > start_pos {
+        if cnt > 0 { vm.g_f[gid] = (cur_f.to_i64() + cnt.to_i64()).to_f64(); vm.g_f_init[gid] = 1u8 }
+        if needs_nr { vm_add_skipped_nr(mut vm, vm_count_byte_in(rbuf, start_pos, end_pos, rs_b) + extra_nr) }
+        vm.reader.pos = end_pos; vm.reader.at_stream_start = false
+    }
+    true
+}

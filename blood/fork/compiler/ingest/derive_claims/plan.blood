@@ -1,0 +1,965 @@
+/// Companion and forward-derive planning (`plan_derive_companions`) and bound-item
+/// materialization (`materialize_synth_plan`) for `derive_claims`.
+namespace blood.ingest;
+
+/// Dotted `OutKind.Impl` outputs split `declared_join(target_ns, expanded)` into the companion's
+/// namespace with `marker_label(trait_path, leaf)` and fold like other dotted companions so
+/// sibling owners never collide and `PrivOwner.file_only == (proj.ns != ns)` stays intact.
+/// `dc_plan_forward_derives` shares this `OutKind.Impl` path so forwarded impls on dotted
+/// companions live in the companion's namespace (matching `state.comp_homes` rebasing in
+/// `projection_fold.blood` and `PrivFoldDep.Mirror` in `owner_homes.blood`).
+priv fn dc_companion_names(
+    kind: blood.OutKind,
+    target_scope: VisScope,
+    target_ns: str,
+    lex: str,
+    expanded: str,
+    trait_path: str,
+) -> (BindKey, str, str, ItemProjection, Option<(str, str)>) {
+    let (bns, leaf, full, projection, pin_unqual): (str, str, str, ItemProjection, Option<(str, str)>) = match kind {
+        blood.OutKind.Fn | blood.OutKind.Struct | blood.OutKind.Enum | blood.OutKind.Layer | blood.OutKind.Const => {
+            let f = blood.declared_join(target_ns, expanded)
+            let (ns0, lf0) = ing_split_qualified(f)
+            let pu: Option<(str, str)> = if !expanded.contains(".") && ns0 == lex { .Some((lex.clone(), lf0.clone())) } else { .None }
+            (ns0.clone(), lf0.clone(), f, ItemProjection { ns: ns0, label: lf0, lexical: lex.clone() }, pu)
+        }
+        blood.OutKind.Impl => {
+            let (ins, marker): (str, str) = if expanded.contains(".") {
+                let f_self = blood.declared_join(target_ns, expanded)
+                let (ns0, lf0) = ing_split_qualified(f_self)
+                (ns0, blood.resolve.marker_label(trait_path, lf0))
+            } else {
+                (target_ns.clone(), blood.resolve.marker_label(trait_path, expanded))
+            }
+            let f = blood.declared_join(ins, marker)
+            (ins.clone(), marker.clone(), f, ItemProjection { ns: ins, label: marker, lexical: lex.clone() }, .None)
+        }
+    }
+    let store_name = vis_key(target_scope, full)
+    let comp_key = BindKey.Item { scope: target_scope.clone(), ns: bns, name: leaf }
+    (comp_key, full, store_name, projection, pin_unqual)
+}
+
+priv struct BundleJob {
+    ci: u64
+    unit_idx: u64
+    decl_idx: u64
+    d_span: blood.TextSpan
+    parent_lin: Lineage
+    primary_lin: Lineage
+    d_key: BindKey
+    claim_scope: VisScope
+    claim_ns: str
+    target_scope: VisScope
+    target_ns: str
+    target_short: str
+    lex: str
+    file: str
+    file_pkg: blood.PackageId
+    unit_origin: UnitOrigin
+    trust: Option<blood.PackageTrust>
+    leaves: Vec<(Lineage, str)>
+}
+
+priv struct PrimaryWork {
+    unit_idx: u64
+    d_span: blood.TextSpan
+    parent_lin: Lineage
+    trait_lin: Lineage
+    primary_lin: Lineage
+    trait_name: str
+    lex: str
+    target_scope: VisScope
+    target_ns: str
+    target_short: str
+}
+
+@derive(Copy)
+priv struct PlanInputs {
+    children: view Vec<ResolvedChild>
+    own_lins: view Vec<Vec<Lineage>>
+    pkgs: view Vec<blood.PkgMeta>
+    bad_bundles: view Set<Lineage>
+    expand_memo: view ExpandMemo
+}
+
+@derive(Copy)
+priv struct StdForwardTraits {
+    json: Option<Lineage>
+    json_enc: Option<Lineage>
+    json_dec: Option<Lineage>
+    eq: Option<Lineage>
+    show: Option<Lineage>
+}
+
+/// Owned claim-tracking tables, sibling index, and output plan carried across `plan_derive_companions` phases.
+priv struct PlanState {
+    claim_state: DcClaimState
+    sibs_by_parent: Map<Lineage, Vec<Lineage>>
+    std_fwd: StdForwardTraits
+    any_forward: bool
+    plan: SynthPlan
+}
+
+/// Declaring-file metadata shared across companion and forward planning for one primary claim.
+priv struct ClaimSite {
+    file_pkg: blood.PackageId
+    file: str
+    unit_origin: UnitOrigin
+    trust: Option<blood.PackageTrust>
+}
+
+/// Expanded output count and validated companion entries for one primary claim.
+priv struct CompanionOutputs {
+    total_outputs: u64
+    validated: Vec<ValidatedOut>
+}
+
+priv struct WorkScan {
+    any_multi: bool = false
+    any_expand: bool = false
+    any_forward: bool = false
+    had_proj_expand: bool = false
+    projected_targets: Set<Lineage> = Set.new()
+}
+
+priv fn dc_scan_derive_work(input: PlanInputs, infos: Vec<M1FileInfo>, ix: NameIndex) -> WorkScan {
+    let scan = WorkScan {}
+    for ci in 0..input.children.len() {
+        let c = input.children[ci]
+        if !(c.key.slot is SynthSlot.PrimaryImpl) { continue }
+        let .Some(tl) = c.key.trait_lin else { continue }
+        let .Some(tout) = ix.trait_outputs.get_view(tl) else { continue }
+        let is_multi = dc_has_named_output(tout.outputs)
+        let is_expand = tout.expand_derives.len() > 0 && !input.bad_bundles.contains(tl)
+        if !is_multi && !is_expand { continue }
+        if is_multi { scan.any_multi = true }
+        if is_expand { scan.any_expand = true }
+        if c.key.parent_lin != zero_lineage() {
+            let decl = infos[c.unit_idx].decls[c.decl_idx]
+            let pos = decl.item_idx.to_u64()
+            if pos < input.own_lins[c.unit_idx].len() && input.own_lins[c.unit_idx][pos] != zero_lineage() {
+                if decl.claim is .Some(ci) && infos[c.unit_idx].claims[ci.to_u64()].owner is ClaimOwner.Projected { .. } {
+                    let _ = scan.projected_targets.insert(c.key.parent_lin)
+                    if is_expand && decl.key is BindKey.Item { .. } { scan.had_proj_expand = true }
+                }
+            }
+        }
+    }
+    if scan.any_multi || scan.any_expand {
+        scan.any_forward = for tout in ix.trait_outputs.values_view() {
+            if tout.forward_derives.len() > 0 { break true }
+        } else { false }
+    }
+    scan
+}
+
+/// Build the reverse `lineage -> BindKey` map for only the projected derive targets in `wanted`,
+/// keeping the same last-entry-wins order as scanning all of `ix.entries` without cloning unrelated
+/// keys.
+priv fn dc_seed_projected_targets(ix: NameIndex, wanted: Set<Lineage>) -> Map<Lineage, BindKey> {
+    if wanted.len() == 0 { return Map.new() }
+    let rev: Map<Lineage, BindKey> = Map.with_capacity<Lineage, BindKey>(wanted.len())
+    let vals = ix.entries.values_view()
+    let keys = ix.entries.keys_view()
+    for i in 0..vals.len() {
+        let lin = vals[i].lineage
+        if wanted.contains(lin) { rev.insert(lin, keys[i].clone()) }
+    }
+    rev
+}
+
+priv fn dc_resolve_primary_target(
+    infos: Vec<M1FileInfo>, own_lins: Vec<Vec<Lineage>>,
+    c: ResolvedChild, trait_lin: Lineage, rev: Map<Lineage, BindKey>,
+) -> Option<PrimaryWork> {
+    let decl = infos[c.unit_idx].decls[c.decl_idx]
+    let .Some(ci) = decl.claim else { return .None }
+    let head = infos[c.unit_idx].claims[ci.to_u64()].clone()
+    let pos = decl.item_idx.to_u64()
+    if pos >= own_lins[c.unit_idx].len() { return .None }
+    let primary_lin = own_lins[c.unit_idx][pos]
+    let parent_lin = c.key.parent_lin
+    if primary_lin == zero_lineage() || parent_lin == zero_lineage() { return .None }
+    let .Some((target_scope, target_ns, target_short)) = dc_target_item_info(infos, c, head, rev) else { return .None }
+    .Some(PrimaryWork {
+        unit_idx: c.unit_idx, d_span: decl.span, parent_lin, trait_lin, primary_lin,
+        trait_name: head.trait_path, lex: head.lex, target_scope, target_ns, target_short,
+    })
+}
+
+priv fn dc_collect_and_drop_bundles(
+    input: PlanInputs, mut infos: Vec<M1FileInfo>, rev: Map<Lineage, BindKey>,
+    mut claims: Declarations, mut ix: NameIndex, mut diff: IndexDiff,
+    mut changed_seen: Set<BindKey>, mut plan: SynthPlan,
+) -> (Vec<bool>, Set<ChildKey>, Vec<BundleJob>) {
+    let is_bundle_child: Vec<bool> = Vec.filled(input.children.len(), false)
+    let claimed_primary: Set<ChildKey> = Set.new()
+    let bundle_jobs: Vec<BundleJob> = []
+    for ci in 0..input.children.len() {
+        let c = input.children[ci]
+        if !(c.key.slot is SynthSlot.PrimaryImpl) { continue }
+        let .Some(trait_lin) = c.key.trait_lin else { continue }
+        let is_bundle = match ix.trait_outputs.get_view(trait_lin) {
+            .Some(tout) => tout.expand_derives.len() > 0 && !input.bad_bundles.contains(trait_lin)
+            .None => false
+        }
+        if !is_bundle {
+            let _ = claimed_primary.insert(c.key)
+            continue
+        }
+        let d_key = infos[c.unit_idx].decls[c.decl_idx].key.clone()
+        let BindKey.Item { scope: claim_scope, ns: claim_ns, .. } = d_key.clone() else { continue }
+        let .Some(pw) = dc_resolve_primary_target(infos, input.own_lins, c, trait_lin, rev) else { continue }
+        let leaves: Vec<(Lineage, str)> = match input.expand_memo.entries.get_view(trait_lin) {
+            .Some(BundleMemo.Ok { leaves: found, .. }) => found.clone()
+            _ => continue
+        }
+        let unit_origin = infos[c.unit_idx].origin.clone()
+        let file = UnitOrigin.path(unit_origin)
+        let trust = sv3_owner_trust(input.pkgs, file)
+        let file_pkg = pkg_id_of_path(ix.pkgs, file)
+        is_bundle_child[ci] = true
+        bundle_jobs.push(BundleJob {
+            ci, unit_idx: c.unit_idx, decl_idx: c.decl_idx, d_span: pw.d_span,
+            parent_lin: pw.parent_lin, primary_lin: pw.primary_lin,
+            d_key, claim_scope, claim_ns,
+            target_scope: pw.target_scope, target_ns: pw.target_ns, target_short: pw.target_short,
+            lex: pw.lex, file, file_pkg, unit_origin, trust, leaves,
+        })
+    }
+    let batch_by_file = bundle_jobs.len() > 1u64
+    let by_owner: Map<str, Vec<BindKey>> = Map.new<str, Vec<BindKey>>()
+    for job in bundle_jobs {
+        if ix_remove_key_entry(mut ix, job.d_key, job.file, mut diff, mut changed_seen) is Option.Some(owner_path) {
+            plan.dropped_keys.push(job.d_key.clone())
+            if batch_by_file {
+                let fi = by_owner.ensure_str<Vec<BindKey>>(owner_path, Vec.new<BindKey>())
+                by_owner.push_at<str, BindKey>(fi, job.d_key.clone())
+            } else {
+                ix_file_drop_key(mut ix, owner_path, job.d_key)
+            }
+        }
+        // Keep `primary_lin` reserved until the end of `plan_derive_companions` so `child_mint`
+        // never reuses a dropped bundle lineage while `materialize_synth_plan` matches `source_lin`.
+        let _ = ix.used_lineages.insert(job.primary_lin)
+        infos[job.unit_idx].decls[job.decl_idx].projection = .None
+        let old_name = std.mem.replace(mut infos[job.unit_idx].decls[job.decl_idx].store_name, "")
+        release_declaration(mut claims, job.file_pkg, old_name)
+        plan.dropped.push((job.unit_idx, job.primary_lin))
+    }
+    ix_drop_grouped_by_file(mut ix, by_owner)
+    (is_bundle_child, claimed_primary, bundle_jobs)
+}
+
+priv fn dc_record_forward_sib(
+    mut sibs: Map<Lineage, Vec<Lineage>>,
+    any_forward: bool,
+    std_fwd: StdForwardTraits,
+    parent_lin: Lineage,
+    trait_lin: Lineage,
+) {
+    if any_forward && dc_forwardable_name(trait_lin, std_fwd.json, std_fwd.json_enc, std_fwd.json_dec, std_fwd.eq, std_fwd.show) is .Some {
+        let at = sibs.ensure(parent_lin, Vec.new<Lineage>())
+        sibs.push_at<Lineage, Lineage>(at, trait_lin)
+    }
+}
+
+priv fn dc_index_primary_work(
+    input: PlanInputs, infos: Vec<M1FileInfo>, ix: NameIndex, is_bundle_child: Vec<bool>,
+    any_forward: bool, std_fwd: StdForwardTraits, rev: Map<Lineage, BindKey>,
+) -> (Map<Lineage, Vec<Lineage>>, Vec<PrimaryWork>) {
+    // Index forwardable primary derive claims by target lineage only when some trait declares
+    // `forward_derives`; `dc_plan_forward_derives` is the sole reader and ignores all other traits.
+    let sibs_by_parent: Map<Lineage, Vec<Lineage>> = Map.new()
+    let multi_work: Vec<PrimaryWork> = []
+    for ci in 0..input.children.len() {
+        if is_bundle_child[ci] { continue }
+        let c = input.children[ci]
+        if !(c.key.slot is SynthSlot.PrimaryImpl) { continue }
+        let .Some(trait_lin) = c.key.trait_lin else { continue }
+        dc_record_forward_sib(mut sibs_by_parent, any_forward, std_fwd, c.key.parent_lin, trait_lin)
+        let .Some(tout) = ix.trait_outputs.get_view(trait_lin) else { continue }
+        if !dc_has_named_output(tout.outputs) { continue }
+        let .Some(pw) = dc_resolve_primary_target(infos, input.own_lins, c, trait_lin, rev) else { continue }
+        multi_work.push(pw)
+    }
+    (sibs_by_parent, multi_work)
+}
+
+priv fn dc_expand_bundle_jobs(
+    bundle_jobs: Vec<BundleJob>, mut claimed_primary: Set<ChildKey>, mut multi_work: Vec<PrimaryWork>,
+    mut state: PlanState, mut ix: NameIndex, mut diff: IndexDiff, mut faults: Vec<LocatedFault>,
+) {
+    for job in bundle_jobs {
+        for pair in job.leaves {
+            let leaf_lin = pair.0
+            let leaf_path = pair.1
+            let lckey = ChildKey { parent_lin: job.parent_lin, trait_lin: .Some(leaf_lin), slot: SynthSlot.PrimaryImpl }
+            if !claimed_primary.insert(lckey) { continue }
+            let (lkey, full, store_name, lproj, _) = dc_companion_names(blood.OutKind.Impl, job.claim_scope, job.claim_ns, job.lex, job.target_short, leaf_path)
+            let meta = DcClaimMeta { file_pkg: job.file_pkg, unit_origin: job.unit_origin, child_key: lckey, span: job.d_span, trust: job.trust }
+            let .Some(leaf_stub_lin) = dc_claim_synth(mut ix, mut state.claim_state, mut diff, mut faults, meta, job.file, lkey, store_name) else { continue }
+            state.plan.expanded.push(PlannedExpanded {
+                unit_idx: job.unit_idx, source_lin: job.primary_lin,
+                key: lkey, display_name: full, store_name, projection: lproj,
+                lineage: leaf_stub_lin, trait_lin: leaf_lin,
+            })
+            dc_record_forward_sib(mut state.sibs_by_parent, state.any_forward, state.std_fwd, job.parent_lin, leaf_lin)
+            if ix.trait_outputs.get_view(leaf_lin) is .Some(lt) {
+                if dc_has_named_output(lt.outputs) {
+                    multi_work.push(PrimaryWork {
+                        unit_idx: job.unit_idx, d_span: job.d_span, parent_lin: job.parent_lin,
+                        trait_lin: leaf_lin, primary_lin: leaf_stub_lin,
+                        trait_name: leaf_path.clone(), lex: job.lex.clone(),
+                        target_scope: job.target_scope.clone(), target_ns: job.target_ns.clone(),
+                        target_short: job.target_short.clone(),
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn dc_validate_trait_outputs(
+    trait_name: str, target_short: str, service_ops: Option<Vec<str>>, tout: TraitDeriveOutputs,
+    trait_trust: Option<blood.PackageTrust>, ix: NameIndex, imp: BatchImplicitNames,
+) -> Result<(u64, Vec<ValidatedOut>), str> {
+    let validated: Vec<ValidatedOut> = Vec.with_capacity<ValidatedOut>(tout.outputs.len())
+    let seen_non_impl: Set<str> = Set.new()
+    let seen_impl: Set<str> = Set.new()
+    let exp_idx: u64 = 0u64
+    let max_out = std.u16.MAX.to_u64()
+    for spec in tout.outputs {
+        let M1DeriveOut.Named { kind, pattern, trait_path } = spec else {
+            if exp_idx > max_out {
+                return Result<(u64, Vec<ValidatedOut>), str>.Err("@deriver `${trait_name}` exceeds maximum ${max_out + 1} expanded outputs")
+            }
+            exp_idx += 1u64
+            continue
+        }
+        let names = try { blood.eval.plan_expand_out_list(pattern, target_short, service_ops)? } catch {
+            blood.eval.Gap { what } => {
+                return Result<(u64, Vec<ValidatedOut>), str>.Err("@deriver `${trait_name}` output `${pattern}` failed to expand: ${what}")
+            }
+        }
+        let impl_trait_lin = zero_lineage()
+        if kind is blood.OutKind.Impl {
+            let .Some(probe) = dc_resolve_probe(ix, imp, tout.file, trait_trust, tout.lex, trait_path, "u64") else {
+                return Result<(u64, Vec<ValidatedOut>), str>.Err("@deriver `${trait_name}` `impl` output trait `${trait_path}` did not resolve")
+            }
+            let .Some(tl) = derive_trait_edge(probe) else {
+                return Result<(u64, Vec<ValidatedOut>), str>.Err("@deriver `${trait_name}` `impl` output trait `${trait_path}` did not resolve to a trait")
+            }
+            impl_trait_lin = tl
+        }
+        for expanded in move names {
+            if exp_idx > max_out {
+                return Result<(u64, Vec<ValidatedOut>), str>.Err("@deriver `${trait_name}` exceeds maximum ${max_out + 1} expanded outputs")
+            }
+            if kind is blood.OutKind.Impl {
+                if !seen_impl.insert("${impl_trait_lin.hi}:${impl_trait_lin.lo}:${expanded}") {
+                    return Result<(u64, Vec<ValidatedOut>), str>.Err("@deriver `${trait_name}` expands duplicate output `impl ${trait_path} for ${expanded}`")
+                }
+            } else {
+                if service_ops is .Some(ops) && expanded.len > target_short.len + 1u64
+                    && expanded.starts_with(target_short) && expanded.byte(target_short.len) == '.'
+                {
+                    let tail = expanded[target_short.len + 1u64..expanded.len]
+                    let hits_op = for op in ops { if op == tail { break true } } else { false }
+                    if hits_op {
+                        return Result<(u64, Vec<ValidatedOut>), str>.Err("@deriver `${trait_name}` output `${kind.name()} ${expanded}` collides with service operation `${target_short}.${tail}`")
+                    }
+                }
+                if !seen_non_impl.insert(expanded.clone()) {
+                    return Result<(u64, Vec<ValidatedOut>), str>.Err("@deriver `${trait_name}` expands duplicate output `${kind.name()} ${expanded}`")
+                }
+            }
+            validated.push(ValidatedOut { kind, out_idx: exp_idx, pattern: pattern.clone(), expanded, trait_path: trait_path.clone(), impl_trait_lin })
+            exp_idx += 1u64
+        }
+    }
+    Result<(u64, Vec<ValidatedOut>), str>.Ok((exp_idx, validated))
+}
+
+priv fn dc_claim_companions(
+    w: PrimaryWork, site: ClaimSite, outs: CompanionOutputs, mut infos: Vec<M1FileInfo>,
+    mut state: PlanState, mut ix: NameIndex, mut diff: IndexDiff, mut faults: Vec<LocatedFault>,
+) -> Map<str, (str, Lineage)> {
+    let drafts: Vec<DraftCompanion> = Vec.with_capacity<DraftCompanion>(outs.validated.len())
+    let primary_pairs: Vec<(u64, Lineage)> = Vec.with_capacity<(u64, Lineage)>(outs.validated.len())
+    let nom_by_name: Map<str, Lineage> = Map.new()
+    let nom_by_pat: Map<str, (str, Lineage)> = Map.new()
+    for vo in outs.validated {
+        let ValidatedOut { kind, out_idx, pattern, expanded, trait_path, impl_trait_lin } = vo
+        let (comp_key, full, store_name, projection, pin_unqual) = dc_companion_names(kind, w.target_scope, w.target_ns, w.lex, expanded, trait_path)
+        let ckey = ChildKey { parent_lin: w.parent_lin, trait_lin: .Some(w.trait_lin), slot: SynthSlot.Companion { index: out_idx.to_u16() } }
+        let meta = DcClaimMeta { file_pkg: site.file_pkg, unit_origin: site.unit_origin, child_key: ckey, span: w.d_span, trust: site.trust, is_non_fn: !(kind is blood.OutKind.Fn || kind is blood.OutKind.Impl) }
+        let .Some(comp_lin) = dc_claim_synth(mut ix, mut state.claim_state, mut diff, mut faults, meta, site.file, comp_key, store_name) else { continue }
+        primary_pairs.push((out_idx, comp_lin))
+        if kind is blood.OutKind.Struct || kind is blood.OutKind.Enum {
+            let _ = ix.type_owners.insert(comp_lin)
+            nom_by_name.insert(expanded.clone(), comp_lin)
+            nom_by_pat.insert(pattern.clone(), (expanded.clone(), comp_lin))
+        }
+        if !(kind is blood.OutKind.Impl) {
+            if w.target_scope is VisScope.Private { .. } {
+                if pin_unqual is .Some((pns, pshort)) {
+                    infos[w.unit_idx].own_pins.push(ProjectedName {
+                        key: ProjectedKey.Unqual { key: blood.resolve.UnqualKey { ns: pns, short: pshort } },
+                        lineage: comp_lin,
+                    })
+                }
+                if full.contains(".") {
+                    infos[w.unit_idx].own_pins.push(ProjectedName {
+                        key: ProjectedKey.Qualified { name: full.clone() },
+                        lineage: comp_lin,
+                    })
+                }
+            }
+        }
+        drafts.push(DraftCompanion {
+            kind, out_idx, expanded: expanded.clone(), impl_trait_lin,
+            key: comp_key, display_name: full, store_name, projection, lineage: comp_lin,
+        })
+    }
+    state.plan.primaries.push(PlannedPrimary {
+        unit_idx: w.unit_idx, primary_lin: w.primary_lin, total_outputs: outs.total_outputs, companions: primary_pairs,
+    })
+    for dc in move drafts {
+        let impl_self_lin = if dc.kind is blood.OutKind.Impl {
+            nom_by_name.get_cloned(dc.expanded) ?? w.parent_lin
+        } else { zero_lineage() }
+        state.plan.companions.push(PlannedCompanion {
+            unit_idx: w.unit_idx, kind: dc.kind, out_idx: dc.out_idx,
+            fold_companion: blood.out_kind_allows_dot(dc.kind) && dc.expanded.contains(".") && dc.projection.ns != dc.projection.lexical,
+            key: dc.key, display_name: dc.display_name, store_name: dc.store_name,
+            projection: dc.projection, lineage: dc.lineage,
+            primary_lin: w.primary_lin, parent_lin: w.parent_lin, impl_trait_lin: dc.impl_trait_lin, impl_self_lin,
+        })
+    }
+    nom_by_pat
+}
+
+priv fn dc_plan_forward_derives(
+    w: PrimaryWork, site: ClaimSite, forward_derives: Vec<str>, nom_by_pat: Map<str, (str, Lineage)>,
+    mut state: PlanState, mut ix: NameIndex, mut diff: IndexDiff, mut faults: Vec<LocatedFault>,
+) {
+    if forward_derives.len() == 0 { return }
+    let .Some(sibs) = state.sibs_by_parent.get_view(w.parent_lin) else { return }
+    for fwd_pat in forward_derives {
+        let .Some(nom) = nom_by_pat.get_view(fwd_pat) else { continue }
+        let comp_lin = nom.1
+        for sib_tl in sibs.view_of() {
+            if sib_tl == w.trait_lin { continue }
+            let .Some(tr_short) = dc_forwardable_name(sib_tl, state.std_fwd.json, state.std_fwd.json_enc, state.std_fwd.json_dec, state.std_fwd.eq, state.std_fwd.show) else { continue }
+            let (fwd_key, full, fwd_store, fwd_proj, _) = dc_companion_names(
+                blood.OutKind.Impl, w.target_scope, w.target_ns, w.lex, nom.0, tr_short,
+            )
+            let fckey = ChildKey { parent_lin: comp_lin, trait_lin: .Some(sib_tl), slot: SynthSlot.PrimaryImpl }
+            let meta = DcClaimMeta { file_pkg: site.file_pkg, unit_origin: site.unit_origin, child_key: fckey, span: w.d_span, trust: site.trust }
+            let .Some(fwd_lin) = dc_claim_synth(mut ix, mut state.claim_state, mut diff, mut faults, meta, site.file, fwd_key, fwd_store) else { continue }
+            state.plan.forwards.push(PlannedForward {
+                unit_idx: w.unit_idx, key: fwd_key, display_name: full, store_name: fwd_store,
+                projection: fwd_proj, lineage: fwd_lin, trait_lin: sib_tl, comp_lin, lex: w.lex.clone(),
+                primary_lin: w.primary_lin,
+            })
+        }
+    }
+}
+
+/// Expand `@deriver(..., outputs: [...], forward_derives: [...])` declarations during R1 before M2.
+/// Mints deterministic `SynthSlot.Companion { index }` lineages for each named output, registers
+/// `BindKey.Item` rows with the target's `VisScope`, reports `DuplicateDefinition` on collision
+/// while preserving the existing hand-written binding, and emits forwarded `DeriveStub`s for
+/// sibling derives in `{std.Json, std.Eq, std.Show}`.
+priv fn plan_derive_companions(
+    mut infos: Vec<M1FileInfo>,
+    children: Vec<ResolvedChild>,
+    own_lins: Vec<Vec<Lineage>>,
+    pkgs: Vec<blood.PkgMeta>,
+    bad_bundles: Set<Lineage>,
+    expand_memo: ExpandMemo,
+    move claims: Declarations,
+    mut ix: NameIndex,
+    mut diff: IndexDiff,
+    mut faults: Vec<LocatedFault>,
+) -> SynthPlan {
+    let plan = SynthPlan {}
+    if ix.trait_outputs.len() == 0 || children.len() == 0 { return plan }
+    let input = PlanInputs { children, own_lins, pkgs, bad_bundles, expand_memo }
+    let scan = dc_scan_derive_work(input, infos, ix)
+    if !scan.any_multi && !scan.any_expand { return plan }
+
+    let pending_diff = IndexDiff {}
+    let changed_seen: Set<BindKey> = Set.new()
+    let imp = batch_implicit_names(ix)
+    // Seed only the projected targets that `dc_target_item_info` can query, matching the prior lazy
+    // build point (before dropping expanded claims when one is projected, otherwise after).
+    let rev: Map<Lineage, BindKey> = if scan.had_proj_expand {
+        dc_seed_projected_targets(ix, scan.projected_targets)
+    } else {
+        Map.new()
+    }
+
+    let (is_bundle_child, claimed_primary, bundle_jobs) = if scan.any_expand {
+        dc_collect_and_drop_bundles(input, mut infos, rev, mut claims, mut ix, mut pending_diff, mut changed_seen, mut plan)
+    } else {
+        (Vec.filled(children.len(), false), Set.new<ChildKey>(), Vec.new<BundleJob>())
+    }
+    if !scan.had_proj_expand && scan.projected_targets.len() > 0 {
+        rev = dc_seed_projected_targets(ix, scan.projected_targets)
+    }
+    let std_fwd = StdForwardTraits {
+        json: dc_lookup_public_lin(ix, "std", "Json"),
+        json_enc: dc_lookup_public_lin(ix, "std.json", "Encode"),
+        json_dec: dc_lookup_public_lin(ix, "std.json", "Decode"),
+        eq: dc_lookup_public_lin(ix, "std", "Eq"),
+        show: dc_lookup_public_lin(ix, "std", "Show"),
+    }
+    let staged: Set<str> = Set.with_capacity<str>(infos.len())
+    for info in infos { let _ = staged.insert(UnitOrigin.path(info.origin)) }
+    let (sibs_by_parent, multi_work) = dc_index_primary_work(input, infos, ix, is_bundle_child, scan.any_forward, std_fwd, rev)
+    let state = PlanState { claim_state: DcClaimState { claims, staged, changed_seen }, sibs_by_parent, std_fwd, any_forward: scan.any_forward, plan }
+    dc_expand_bundle_jobs(bundle_jobs, mut claimed_primary, mut multi_work, mut state, mut ix, mut pending_diff, mut faults)
+
+    for w in multi_work {
+        let .Some(tout) = ix.trait_outputs.get_cloned(w.trait_lin) else { continue }
+        let unit_origin = infos[w.unit_idx].origin.clone()
+        let file = UnitOrigin.path(unit_origin)
+        if sv3_outputs_have_op(tout.outputs) {
+            let slot = ix.op_derive_by_file.ensure_str<Vec<Lineage>>(file, Vec.new<Lineage>())
+            ix.op_derive_by_file.with_value_mut(slot, |mut lins| {
+                if !lins.contains(w.parent_lin) { lins.push(w.parent_lin) }
+            })
+        }
+        let file_pkg = pkg_id_of_path(ix.pkgs, file)
+        let trust = sv3_owner_trust(pkgs, file)
+        let service_ops = ix.service_ops.get_cloned(w.parent_lin)
+        let (total_expanded, validated) = match dc_validate_trait_outputs(w.trait_name, w.target_short, service_ops, tout, sv3_owner_trust(pkgs, tout.file), ix, imp) {
+            .Ok(v) => v
+            .Err(msg) => { faults.push(dc_derive_attr_fault(file, w.d_span, move msg)); continue }
+        }
+        let site = ClaimSite { file_pkg, file, unit_origin, trust }
+        let outs = CompanionOutputs { total_outputs: total_expanded, validated }
+        let nom_by_pat = dc_claim_companions(w, site, outs, mut infos, mut state, mut ix, mut pending_diff, mut faults)
+        dc_plan_forward_derives(w, site, tout.forward_derives, nom_by_pat, mut state, mut ix, mut pending_diff, mut faults)
+    }
+    for pair in state.plan.dropped { let _ = ix.used_lineages.remove(pair.1) }
+    sv3_append_new_changes(mut diff, move pending_diff.changed, mut state.claim_state.changed_seen)
+    state.plan
+}
+
+priv fn dc_make_impl_slot_form(
+    target_lin: Lineage,
+    self_lin: Lineage,
+    derive_site: str,
+    extra_slots: Vec<Lineage>,
+) -> Option<(SlotForm, Vec<Target>)> {
+    let d = blood.codec.empty_def()
+    let t_h = blood.slot_lineage_handle(target_lin.hi, target_lin.lo)
+    let s_h = blood.slot_lineage_handle(self_lin.hi, self_lin.lo)
+    d.slots.push(blood.Slot { target: t_h, iface: true, body: false, calls: false })
+    d.refs.push(blood.DefRef.External { slot: 0u16 })
+    let self_ref_id: u64 = if target_lin == self_lin { 0u64 } else {
+        d.slots.push(blood.Slot { target: s_h, iface: true, body: false, calls: false })
+        d.refs.push(blood.DefRef.External { slot: 1u16 })
+        1u64
+    }
+    d.types.push(std.meta.TyNode.Named { def: std.meta.Def { id: self_ref_id }, args: [] })
+    d.kind = blood.DefKind.Impl {
+        type_params: [],
+        target: std.meta.Def { id: 0u64 },
+        args: [],
+        self_type: std.meta.Ty { id: 0u64 },
+        ops: [],
+        derive_site: Option<str>.Some { value: derive_site.clone() },
+    }
+    let sealed = (try seal_bound_draft(blood.Draft { def: move d, open: [] })).ok() ?? return .None
+    let sf = sealed.slot_form
+    let targets = sealed.targets
+    for ex in extra_slots {
+        sf.slots.push(blood.SlotUse.none())
+        targets.push(Target.Follow { lineage: ex })
+    }
+    .Some((move sf, move targets))
+}
+
+/// Build a forwarded sibling derive impl stub from `primary`'s sealed primary derive impl stub,
+/// preserving its declared `type_params` and bounds. Reading the bound primary derive impl stub
+/// (not the target declaration) makes detached cross-file derives, derive-site bounds, and
+/// non-`Struct`/`Enum` targets all match `schema_seal`. Non-generic targets take the exact same
+/// shape as [[dc_make_impl_slot_form]].
+priv fn dc_make_forwarded_impl_slot_form(
+    target_lin: Lineage,
+    self_lin: Lineage,
+    derive_site: str,
+    primary: ParBoundItem,
+) -> Option<(SlotForm, Vec<Target>)> {
+    let sf = (try slot_form_decode_view(primary.sf_payload.view_of())).ok() ?? return .None
+    let pd = (try hydrate_slot_def(sf, primary.sealed.targets)).ok() ?? return .None
+    let type_params = match pd.kind {
+        blood.DefKind.Impl { type_params, .. } => type_params,
+        _ => return .None,
+    }
+    if type_params.len() == 0 {
+        return dc_make_impl_slot_form(target_lin, self_lin, derive_site, [])
+    }
+    let d = blood.codec.empty_def()
+    let t_h = blood.slot_lineage_handle(target_lin.hi, target_lin.lo)
+    let s_h = blood.slot_lineage_handle(self_lin.hi, self_lin.lo)
+    d.slots.push(blood.Slot { target: t_h, iface: true, body: false, calls: false })
+    d.refs.push(blood.DefRef.External { slot: 0u16 })
+    let self_ref_id: u64 = if target_lin == self_lin { 0u64 } else {
+        d.slots.push(blood.Slot { target: s_h, iface: true, body: false, calls: false })
+        d.refs.push(blood.DefRef.External { slot: 1u16 })
+        1u64
+    }
+    let copied_tp: Vec<blood.TypeParam> = Vec.with_capacity<blood.TypeParam>(type_params.len())
+    for tp in type_params {
+        let linear = tp.linear
+        let copied_bounds: Vec<blood.TypeBound> = Vec.with_capacity<blood.TypeBound>(tp.bounds.len())
+        for b in tp.bounds {
+            if b.args.len() != 0 { return .None }
+            if b.target.id >= pd.refs.len() { return .None }
+            let blood.DefRef.External { slot } = pd.refs[b.target.id] else { return .None }
+            if slot.to_u64() >= pd.slots.len() { return .None }
+            let bh = pd.slots[slot.to_u64()].target
+            let sidx: u64 = for i: u64 in 0..d.slots.len() {
+                if d.slots[i].target == bh { break i }
+            } else { d.slots.len() }
+            if sidx == d.slots.len() {
+                if !blood.slot_index_fits(sidx) { return .None }
+                d.slots.push(blood.Slot { target: bh, iface: true, body: false, calls: false })
+            } else {
+                d.slots[sidx].iface = true
+            }
+            let ridx: u64 = for i: u64 in 0..d.refs.len() {
+                if d.refs[i] is blood.DefRef.External { slot: existing } && existing.to_u64() == sidx { break i }
+            } else { d.refs.len() }
+            if ridx == d.refs.len() {
+                d.refs.push(blood.DefRef.External { slot: sidx.to_u16() })
+            }
+            copied_bounds.push(blood.TypeBound { target: std.meta.Def { id: ridx }, args: [] })
+        }
+        copied_tp.push(blood.TypeParam { bounds: copied_bounds, linear })
+    }
+    let n = copied_tp.len()
+    for i: u64 in 0..n { d.types.push(std.meta.TyNode.Param { index: i.to_u32() }) }
+    d.types.push(std.meta.TyNode.Named { def: std.meta.Def { id: self_ref_id }, args: [std.meta.Ty { id: i } for i: u64 in 0..n] })
+    d.kind = blood.DefKind.Impl {
+        type_params: copied_tp,
+        target: std.meta.Def { id: 0u64 },
+        args: [],
+        self_type: std.meta.Ty { id: n },
+        ops: [],
+        derive_site: Option<str>.Some { value: derive_site.clone() },
+    }
+    let sealed = (try seal_bound_draft(blood.Draft { def: move d, open: [] })).ok() ?? return .None
+    .Some((move sealed.slot_form, move sealed.targets))
+}
+
+priv fn dc_patch_primary_stub(mut item: ParBoundItem, total_outputs: u64, comps: Vec<(u64, Lineage)>) -> bool {
+    let sf = (try slot_form_decode_view(item.sf_payload.view_of())).ok() ?? return false
+    let d = (try hydrate_slot_def(sf, item.sealed.targets)).ok() ?? return false
+    let blood.DefKind.Impl { type_params, target, args, self_type, ops, derive_site: Option.Some { value: site } } = d.kind else { return false }
+    if ops.len() != 0 { return false }
+    let base = d.slots.len()
+    let pairs: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(comps.len())
+    let extra: Vec<Lineage> = Vec.with_capacity<Lineage>(comps.len())
+    for k in 0..comps.len() {
+        pairs.push((comps[k].0, base + k))
+        extra.push(comps[k].1)
+    }
+    let new_site = encode_primary_derive_site(site, total_outputs, pairs)
+    d.kind = blood.DefKind.Impl {
+        type_params, target, args, self_type, ops,
+        derive_site: Option<str>.Some { value: new_site },
+    }
+    let sealed = (try seal_bound_draft(blood.Draft { def: move d, open: [] })).ok() ?? return false
+    if sealed.slot_form.slots.len() != base { return false }
+    let new_sf = sealed.slot_form
+    let new_targets = sealed.targets
+    for ex in extra {
+        new_sf.slots.push(blood.SlotUse.none())
+        new_targets.push(Target.Follow { lineage: ex })
+    }
+    let srec = slot_form_record(new_sf)
+    let def_h = slot_def_stamp(srec.key, new_targets)
+    item.sealed = SealedDraft { slot_form: fb_empty_slot_form(), targets: new_targets }
+    item.sf_key = srec.key
+    item.sf_payload = srec.payload
+    item.def_h = def_h
+    item.form_tag = ITEM_IMPL_TAG
+    true
+}
+
+priv fn dc_synth_bound_item(
+    unit_idx: u64,
+    key: BindKey,
+    display_name: str,
+    store_name: str,
+    lineage: Lineage,
+    sf: SlotForm,
+    move targets: Vec<Target>,
+    is_impl_marker: bool,
+) -> ParBoundItem {
+    let key_owned = key.clone()
+    let display_owned = display_name.clone()
+    let store_owned = store_name.clone()
+    let srec = slot_form_record(sf)
+    let form_tag = if is_impl_marker { ITEM_IMPL_TAG } else { form_tag_byte(form_template_tag(sf.canon)) }
+    let def_h = slot_def_stamp(srec.key, targets)
+    ParBoundItem {
+        unit_idx, item_idx: std.u32.MAX, key: key_owned, display_name: display_owned, store_name: store_owned, lineage,
+        text_key: blood.zero_hash(), text_payload: [],
+        smap_key: blood.zero_hash(), smap_payload: [],
+        anchor: Option<ItemAnchor>.None,
+        sealed: SealedDraft { slot_form: fb_empty_slot_form(), targets },
+        sf_key: srec.key, sf_payload: srec.payload, def_h, form_tag,
+        has_open: false, kind: BoundKind.DeriveStub, has_text: false,
+    }
+}
+
+priv fn dc_retarget_derived_impl(src: ParBoundItem, target_lin: Lineage) -> Option<(SlotForm, Vec<Target>)> {
+    let sf = (try slot_form_decode_view(src.sf_payload.view_of())).ok() ?? return .None
+    let d = (try hydrate_slot_def(sf, src.sealed.targets)).ok() ?? return .None
+    let blood.DefKind.Impl { type_params, args, self_type, ops, derive_site, .. } = d.kind else { return .None }
+    if ops.len() != 0 || derive_site is .None { return .None }
+    let t_h = blood.slot_lineage_handle(target_lin.hi, target_lin.lo)
+    let slot_idx: u64 = for i in 0..d.slots.len() {
+        if d.slots[i].target == t_h { break i }
+    } else {
+        let idx = d.slots.len()
+        if !blood.slot_index_fits(idx) { return .None }
+        d.slots.push(blood.Slot { target: t_h, iface: true, body: false, calls: false })
+        idx
+    }
+    d.slots[slot_idx].iface = true
+    let ref_id = d.refs.len()
+    d.refs.push(blood.DefRef.External { slot: slot_idx.to_u16() })
+    d.kind = blood.DefKind.Impl {
+        type_params, target: std.meta.Def { id: ref_id }, args, self_type, ops: [], derive_site,
+    }
+    let sealed = (try seal_bound_draft(blood.Draft { def: move d, open: [] })).ok() ?? return .None
+    .Some((move sealed.slot_form, move sealed.targets))
+}
+
+priv fn dc_zero_span() -> blood.TextSpan {
+    blood.TextSpan { lo: 0u32, hi: 0u32 }
+}
+
+priv fn dc_item_span(item: ParBoundItem) -> blood.TextSpan {
+    match item.anchor {
+        .Some(anc) => blood.TextSpan { lo: anc.file_byte_lo, hi: anc.file_byte_lo }
+        .None => dc_zero_span()
+    }
+}
+
+priv fn dc_synth_fault(mut unit: ParBindOut, span: blood.TextSpan, move text: str) {
+    unit.faults.push(dc_derive_attr_fault(unit.path, span, move text))
+}
+
+priv const LINEAGE_INDEX_THRESHOLD: u64 = 16u64
+
+priv fn dc_find_unit_lineage(
+    items: Vec<ParBoundItem>,
+    unit_idx: u64,
+    lin: Lineage,
+    mut lin_by_unit: Map<u64, Map<Lineage, u64>>,
+) -> Option<u64> {
+    if items.len() <= LINEAGE_INDEX_THRESHOLD {
+        for k in 0..items.len() {
+            if items[k].lineage == lin { return Option.Some(k) }
+        }
+        return Option.None
+    }
+    if lin_by_unit.index_of_opt(unit_idx) is Option.Some(at) {
+        return lin_by_unit.values.get(at).get_cloned(lin)
+    }
+    let idx: Map<Lineage, u64> = Map.with_capacity<Lineage, u64>(items.len())
+    for k in 0..items.len() {
+        let _ = idx.ensure(items[k].lineage, k)
+    }
+    let found = idx.get_cloned(lin)
+    lin_by_unit.insert(unit_idx, move idx)
+    found
+}
+
+priv fn dc_record_unit_lineage(
+    mut lin_by_unit: Map<u64, Map<Lineage, u64>>,
+    unit_idx: u64,
+    lin: Lineage,
+    item_idx: u64,
+) {
+    if lin_by_unit.len() == 0 { return }
+    if lin_by_unit.index_of_opt(unit_idx) is Option.Some(at) {
+        lin_by_unit.with_value_mut<u64, Map<Lineage, u64>>(at, |mut inner: Map<Lineage, u64>| -> () {
+            let _ = inner.ensure(lin, item_idx)
+        })
+    }
+}
+
+/// Expand derive-bundle stubs into their leaf traits, patch each multi-output primary stub with
+/// its companion slot table, drop replaced bundle stubs, and emit companion and forwarded-derive
+/// stub items into `bound`, returning their `ItemProjection` rows. Records a `DeriveAttr` fault
+/// on `bound[unit_idx].faults` whenever patching, sealing, or retargeting fails (or when a planned
+/// source stub is missing on an otherwise fault-free unit), suppressing orphan companions/forwards.
+priv fn materialize_synth_plan(plan: SynthPlan, mut bound: Vec<ParBindOut>) -> Map<str, ItemProjection> {
+    let projs: Map<str, ItemProjection> = Map.with_capacity<str, ItemProjection>(plan.expanded.len() + plan.companions.len() + plan.forwards.len())
+    let had_m2_fault: Vec<bool> = [b.faults.len() > 0 for b in bound]
+    let failed_primaries: Set<Lineage> = Set.new()
+    let failed_companions: Set<Lineage> = Set.new()
+    let lin_by_unit: Map<u64, Map<Lineage, u64>> = Map.new()
+    for ex in plan.expanded {
+        if ex.unit_idx >= bound.len() { continue }
+        let src_idx = dc_find_unit_lineage(bound[ex.unit_idx].items, ex.unit_idx, ex.source_lin, mut lin_by_unit)
+        let .Some(si) = src_idx else {
+            let _ = failed_primaries.insert(ex.lineage)
+            if !had_m2_fault[ex.unit_idx] {
+                dc_synth_fault(
+                    mut bound[ex.unit_idx],
+                    dc_zero_span(),
+                    "failed to materialize expanded @derive stub `${vis_label(ex.store_name)}`: missing source stub",
+                )
+            }
+            continue
+        }
+        let made = dc_retarget_derived_impl(bound[ex.unit_idx].items[si], ex.trait_lin)
+        let .Some((sf, targets)) = made else {
+            let _ = failed_primaries.insert(ex.lineage)
+            let span = dc_item_span(bound[ex.unit_idx].items[si])
+            dc_synth_fault(
+                mut bound[ex.unit_idx],
+                span,
+                "failed to retarget expanded @derive stub `${vis_label(ex.store_name)}`",
+            )
+            continue
+        }
+        let src_anchor = bound[ex.unit_idx].items[si].anchor
+        let has_text = bound[ex.unit_idx].items[si].has_text
+        let text_key = bound[ex.unit_idx].items[si].text_key
+        let text_payload: Vec<u8> = if has_text { bound[ex.unit_idx].items[si].text_payload.clone() } else { [] }
+        let smap_key = bound[ex.unit_idx].items[si].smap_key
+        let smap_payload: Vec<u8> = if has_text { bound[ex.unit_idx].items[si].smap_payload.clone() } else { [] }
+        projs.insert(ex.store_name.clone(), ex.projection.clone())
+        let item = dc_synth_bound_item(
+            ex.unit_idx, ex.key, ex.display_name, ex.store_name, ex.lineage, sf, move targets, true,
+        )
+        if has_text {
+            item.text_key = text_key
+            item.text_payload = move text_payload
+            item.smap_key = smap_key
+            item.smap_payload = move smap_payload
+            item.has_text = true
+            if src_anchor is Option.Some(anc) {
+                item.anchor = Option.Some(ItemAnchor { lineage: ex.lineage, ..anc })
+            }
+        }
+        let new_idx = bound[ex.unit_idx].items.len()
+        bound[ex.unit_idx].items.push(move item)
+        dc_record_unit_lineage(mut lin_by_unit, ex.unit_idx, ex.lineage, new_idx)
+    }
+    for p in plan.primaries {
+        if p.unit_idx >= bound.len() { continue }
+        let .Some(k) = dc_find_unit_lineage(bound[p.unit_idx].items, p.unit_idx, p.primary_lin, mut lin_by_unit) else {
+            if !(failed_primaries.len() > 0 && failed_primaries.contains(p.primary_lin)) {
+                let _ = failed_primaries.insert(p.primary_lin)
+                if !had_m2_fault[p.unit_idx] {
+                    dc_synth_fault(
+                        mut bound[p.unit_idx],
+                        dc_zero_span(),
+                        "failed to patch primary @derive stub: missing bound stub",
+                    )
+                }
+            }
+            continue
+        }
+        if !dc_patch_primary_stub(mut bound[p.unit_idx].items[k], p.total_outputs, p.companions) {
+            let _ = failed_primaries.insert(p.primary_lin)
+            let name = vis_label(bound[p.unit_idx].items[k].store_name)
+            let span = dc_item_span(bound[p.unit_idx].items[k])
+            dc_synth_fault(
+                mut bound[p.unit_idx],
+                span,
+                "failed to patch primary @derive stub `${name}`",
+            )
+            let _ = projs.remove(bound[p.unit_idx].items[k].store_name)
+            bound[p.unit_idx].items[k].store_name = ""
+        }
+    }
+    if plan.dropped.len() > 0 {
+        let drop_by_unit: Map<u64, Set<Lineage>> = Map.new()
+        for pair in plan.dropped {
+            let lin = pair.1
+            let at = drop_by_unit.ensure(pair.0, Set.new<Lineage>())
+            drop_by_unit.with_value_mut(at, |mut set| { let _ = set.insert(lin) })
+        }
+        for i in 0..drop_by_unit.len() {
+            let u = drop_by_unit.keys.get(i)
+            if u >= bound.len() { continue }
+            let drops = drop_by_unit.values.get(i)
+            let old = std.mem.take<Vec<ParBoundItem>>(mut bound[u].items)
+            let kept: Vec<ParBoundItem> = Vec.with_capacity<ParBoundItem>(old.len())
+            for it in move old { if !drops.contains(it.lineage) { kept.push(move it) } }
+            bound[u].items = move kept
+            let _ = lin_by_unit.remove(u)
+        }
+    }
+    for c in plan.companions {
+        if c.unit_idx >= bound.len() { continue }
+        if failed_primaries.len() > 0 && failed_primaries.contains(c.primary_lin) {
+            let _ = failed_companions.insert(c.lineage)
+            continue
+        }
+        let made = if c.kind is blood.OutKind.Impl {
+            let stub_slot: u64 = if c.impl_trait_lin == c.impl_self_lin { 1u64 } else { 2u64 }
+            let site = encode_companion_derive_site(c.kind, c.out_idx, stub_slot)
+            dc_make_impl_slot_form(c.impl_trait_lin, c.impl_self_lin, site, [c.primary_lin])
+        } else {
+            let site = encode_companion_derive_site(c.kind, c.out_idx, 0u64)
+            dc_make_impl_slot_form(c.primary_lin, c.parent_lin, site, [])
+        }
+        let .Some((sf, targets)) = made else {
+            let _ = failed_companions.insert(c.lineage)
+            dc_synth_fault(
+                mut bound[c.unit_idx],
+                dc_zero_span(),
+                "failed to seal synthetic @derive companion `${vis_label(c.store_name)}`",
+            )
+            continue
+        }
+        projs.insert(c.store_name.clone(), c.projection.clone())
+        bound[c.unit_idx].items.push(dc_synth_bound_item(
+            c.unit_idx, c.key, c.display_name, c.store_name, c.lineage, sf, move targets, c.kind is blood.OutKind.Impl,
+        ))
+    }
+    for f in plan.forwards {
+        if f.unit_idx >= bound.len() { continue }
+        if failed_companions.len() > 0 && failed_companions.contains(f.comp_lin) { continue }
+        if failed_primaries.len() > 0 && failed_primaries.contains(f.primary_lin) { continue }
+        let .Some(pk) = dc_find_unit_lineage(bound[f.unit_idx].items, f.unit_idx, f.primary_lin, mut lin_by_unit) else {
+            if !had_m2_fault[f.unit_idx] {
+                dc_synth_fault(
+                    mut bound[f.unit_idx],
+                    dc_zero_span(),
+                    "failed to seal forwarded @derive stub `${vis_label(f.store_name)}`",
+                )
+            }
+            continue
+        }
+        let .Some((sf, targets)) = dc_make_forwarded_impl_slot_form(f.trait_lin, f.comp_lin, f.lex, bound[f.unit_idx].items[pk]) else {
+            dc_synth_fault(
+                mut bound[f.unit_idx],
+                dc_item_span(bound[f.unit_idx].items[pk]),
+                "failed to seal forwarded @derive stub `${vis_label(f.store_name)}`",
+            )
+            continue
+        }
+        projs.insert(f.store_name.clone(), f.projection.clone())
+        bound[f.unit_idx].items.push(dc_synth_bound_item(
+            f.unit_idx, f.key, f.display_name, f.store_name, f.lineage, sf, move targets, true,
+        ))
+    }
+    projs
+}

@@ -1,0 +1,1114 @@
+/// `blood lint` on K2: the same intrinsic rules and `LintReceipt.apply`, over the facts one
+/// prepared K2 check produced. Definitions, signatures, checked bodies, env rows and open dot
+/// calls come from the session; the caller graph for `--dead` and `unwired_export` is built
+/// from the checked bodies' own call ops. No V1 view, bank or receipt is opened.
+namespace blood.drive
+
+/// One linted definition with everything the rules read, held together so the graph pass and
+/// the rule pass share one decode.
+struct LintMember {
+    id: blood_core.DefId
+    name: blood_core.DefName
+    full: str
+    /// The member's store key (`vis_key`), which its findings, span context and selection carry:
+    /// `full` for a public item, `vis_private_key(path, full)` for a private one, so two packages'
+    /// `priv` helpers never share findings and `blood-lint.json` matches the declared label.
+    /// Wiring and fixes go by `id`.
+    key: str
+    path: str
+    is_test: bool
+    vis: blood.lint.Visibility
+    trust: blood.PackageTrust
+    def: blood.Def
+    open: Vec<blood.Open>
+    sig: Option<blood.Sig>
+    def_hash: blood.Hash
+    checked: Option<blood.Checked>
+    env: blood.Sigs
+    /// Every definition this one names, by identity: its form's slot targets plus the slots its
+    /// checked body bound. A dot call or a function passed as a value is a use, not just a call.
+    refs: Vec<blood_core.DefId>
+    line: u64
+    lines: u64
+    source: str
+    /// The item's names as the renderer and the presentation-reading rules see them.
+    presentation: Option<blood.Presentation>
+    ctx: Option<blood.diag.StoreSpanContext>
+    /// An `@export` function: a production root even with no caller in this checkout.
+    exported: bool
+    /// A `@derive` impl stub, which `blood lint` never reports on by itself.
+    derived: bool
+}
+
+/// One machine-applicable lint fix, in file byte offsets. `symbol` is the finding's store key;
+/// `label` is the declared name a person reads. `rule` and `expr` identify the originating finding.
+priv struct LintFixEdit {
+    priv path: str
+    priv symbol: str
+    priv label: str
+    priv edit: blood.rewrite.SpanEdit
+    priv before: str
+    priv rule: Option<blood.lint.RuleId> = .None
+    priv expr: Option<u32> = .None
+}
+
+/// One expression rewrite finding asks to apply, anchored to its definition and `Def.exprs` id.
+priv struct LintExprFix {
+    priv id: blood_core.DefId
+    priv name: blood_core.DefName
+    priv path: str
+    priv key: str
+    priv label: str
+    priv rule: blood.lint.RuleId
+    priv expr: u32
+    priv pattern: str
+    priv to: str
+}
+
+/// Line count of a stored item body, skipping its synthetic `namespace` header (`prefix_bytes`).
+priv fn lint_line_count(text: str, prefix_bytes: u32) -> u64 {
+    let pfx = prefix_bytes.to_u64()
+    let lo = if pfx <= text.len() && std.text.is_char_boundary(text, pfx) { pfx } else { 0u64 }
+    let n = 1u64
+    for i in lo..text.len() { if text.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+priv fn lint_k2_core(mut cs: blood.query.QuerySession, id: blood_core.DefId) -> Option<blood.query.CheckCore> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let prod = blood.query.member_product(id, .Check)
+    let .Some(raw) = cs.output_nocache(prod, .TypedCore)? else { return .None }
+    let core = try { blood.query.decode_answer<blood.query.CheckCore>(raw)? } catch { fault => fail blood.query.QueryFault.Read(fault) }
+    Option.Some(core)
+}
+
+priv fn lint_checked_parts(move core: blood.query.CheckCore, move def: blood.Def) -> (Option<blood.Checked>, Vec<Option<blood.ingest.Lineage>>, Vec<blood.Hash>) {
+    match core.types {
+        blood.query.FrontTypesAnswer.Checked { cfg, ops, closing, slot_lineages, slot_hashes, step_cfg, .. } => (
+            Option.Some(blood.Checked { def, cfg, ops, closing, step_cfg }), slot_lineages, slot_hashes
+        )
+        _ => (Option<blood.Checked>.None, [], [])
+    }
+}
+
+priv fn lint_k2_refs(targets: Vec<blood.ingest.Target>, slins: Vec<Option<blood.ingest.Lineage>>) -> Vec<blood_core.DefId> {
+    let out: Vec<blood_core.DefId> = []
+    let seen = Set.new<blood_core.DefId>()
+    for t in targets {
+        if t is blood.ingest.Target.Follow { lineage } {
+            let id = blood.query.as_id(lineage)
+            if seen.insert(id) { out.push(id) }
+        }
+    }
+    for s in slins {
+        if s is Option.Some(lin) {
+            let id = blood.query.as_id(lin)
+            if seen.insert(id) { out.push(id) }
+        }
+    }
+    out
+}
+
+priv fn lint_k2_tag_of(tag: u8) -> Option<blood.codec.DefTag> {
+    if tag == 0u8 { Option<blood.codec.DefTag>.None } else { blood.codec.def_tag_of(tag - 1u8) }
+}
+
+/// The kind word `blood dead` prints for a definition.
+priv fn lint_k2_tag_kind(tag: u8) -> str {
+    match lint_k2_tag_of(tag) {
+        Option.Some(blood.codec.DefTag.Fn) => "fn"
+        Option.Some(blood.codec.DefTag.Struct) => "struct"
+        Option.Some(blood.codec.DefTag.Enum) => "enum"
+        Option.Some(blood.codec.DefTag.Const) => "const"
+        Option.Some(blood.codec.DefTag.Test) => "test"
+        Option.Some(blood.codec.DefTag.Service) => "service"
+        Option.Some(blood.codec.DefTag.Layer) => "layer"
+        Option.Some(blood.codec.DefTag.Refined) => "refined"
+        Option.Some(blood.codec.DefTag.Trait) => "trait"
+        Option.Some(blood.codec.DefTag.Impl) => "impl"
+        Option.Some(blood.codec.DefTag.Bundle) => "bundle"
+        Option.None => "def"
+    }
+}
+
+/// What an impl can be selected for: the definitions whose liveness makes the impl live.
+priv fn lint_k2_tag_subject(tag: u8) -> bool {
+    match lint_k2_tag_of(tag) {
+        Option.Some(value) => value is blood.codec.DefTag.Struct | blood.codec.DefTag.Enum |
+            blood.codec.DefTag.Refined | blood.codec.DefTag.Fn | blood.codec.DefTag.Const |
+            blood.codec.DefTag.Service | blood.codec.DefTag.Layer | blood.codec.DefTag.Trait
+        Option.None => false
+    }
+}
+
+/// `Presentation` for one item, as V1's `load_store_span_context` builds it: the full name, the
+/// doc comment, the source map's locals and type parameters, and each direct slot's display name
+/// (a pinned slot by its short hash). The slot list stops at the draft's own slots: trailing open
+/// dot-call candidates are not in source order.
+priv fn lint_k2_name(entries: [blood_core.DefEntry], entry_at: Map<blood_core.DefId, u64>, id: blood_core.DefId, mut names: Map<blood_core.DefId, str>) -> str {
+    if names.get_cloned(id) is Option.Some(value) { return value }
+    let Option.Some(idx) = entry_at.get_cloned(id) else { return "" }
+    let e = entries[idx]
+    let full = blood.declared_join(e.name.ns, e.name.label)
+    names.insert(id, full.clone())
+    full
+}
+
+priv fn lint_k2_presentation(ctx: blood.diag.StoreSpanContext, full: str, targets: Vec<blood.ingest.Target>, direct: u64, entries: [blood_core.DefEntry], entry_at: Map<blood_core.DefId, u64>, mut names: Map<blood_core.DefId, str>) -> blood.Presentation {
+    let n = if direct < targets.len() { direct } else { targets.len() }
+    let slots: Vec<str> = []
+    for i in 0..n {
+        slots.push(match targets[i] {
+            blood.ingest.Target.Follow { lineage } => lint_k2_name(entries, entry_at, blood.query.as_id(lineage), mut names)
+            blood.ingest.Target.Pinned { def } => blood.drive_core.short_hash(def)
+        })
+    }
+    blood.Presentation {
+        name: full.clone(), docs: blood.ingest.sourcemap_docs(ctx.item_text, ctx.smap.prefix_bytes, ctx.smap.docs_len),
+        locals: ctx.smap.locals.clone(), slots, type_params: ctx.smap.type_params.clone()
+    }
+}
+
+/// Whether a targeted `blood lint` can check, replay, and decode only the files its targets name,
+/// without evaluating or decoding unrelated packages for a reachability graph.
+enum LintScope {
+    /// Every target is a manifest, file, directory, or package whose files cannot emit
+    /// `unwired_export`.
+    Paths(Set<str>)
+    /// Every target is a manifest, file, directory, or package, and at least one file may emit
+    /// `unwired_export`: keep `paths` so presentation pages and full rule decoding stay scoped to
+    /// the targets while reachability walks lightweight graph nodes only.
+    PathsWired(Set<str>)
+    /// At least one target is a symbol.
+    Full
+    /// An explicit `.blood` file, directory, or package target matched nothing in the checkout
+    /// (including a package with no observed files).
+    Missing(blood.diag.Rendered)
+}
+
+priv struct LintTargetPaths { priv paths: Set<str>, priv wire_paths: Vec<str> }
+
+priv enum LintTargets {
+    Paths(LintTargetPaths)
+    Full
+    Missing(blood.diag.Rendered)
+}
+
+priv enum LintTargetClass {
+    Manifest
+    File(str)
+    Dir(str)
+    Package(Vec<str>)
+    Symbol { is_win_drive: bool }
+    Missing(blood.diag.Rendered)
+}
+
+/// The sorted observed files that belong strictly to package `pkg_name`: the package's own
+/// `PkgMeta.root` pre-filters observed paths, then `blood.ingest.dir_pkg_slot` assigns each
+/// candidate to the package with the longest matching root, so a root package's empty root never
+/// swallows a nested member's files and inner members never leak into their parent. Empty when
+/// the package has no observed files (for example an empty package or `std` mounted from
+/// `std-store`).
+priv fn lint_k2_package_files(program: blood.drive_core.PkgProgram, pkg_name: str, observed: Map<str, blood_core.ContentDigest>) -> Vec<str> {
+    let want_id: Option<blood.PackageId> = Option<blood.PackageId>.None
+    let target_root: str = ""
+    for pkg in program.pkgs {
+        if program.names.get_view(pkg.id) is Option.Some(name) && name == pkg_name {
+            want_id = Option.Some(pkg.id)
+            target_root = pkg.root.clone()
+            break
+        }
+    }
+    let Option.Some(target_id) = want_id else { return [] }
+    let files: Vec<str> = []
+    for fp in observed.keys_view() {
+        if target_root != "" && !blood.pkg_root_holds(target_root, fp) { continue }
+        let slot = blood.ingest.dir_pkg_slot(program.pkgs, fp)
+        if slot > 0u64 && program.pkgs[slot - 1u64].id == target_id { files.push(fp.clone()) }
+    }
+    blood.sorted<str>(files)
+}
+
+/// Append any explicitly targeted unlisted nested `Workspace { ... }` manifests under `root`
+/// (such as standalone `tools/*/workspace.blood` outside workspace `members`) not already in
+/// `existing` into `out`, so pure [[lint_k2_classify_target]] classifies them as `.Manifest`
+/// without swallowing missing targets.
+priv fn lint_k2_collect_unlisted_ws_manifests(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    targets: [str],
+    existing: Vec<str>,
+    mut out: Vec<str>,
+) needs { std.os.Libc } {
+    for raw in targets {
+        let rel = qv2_target(root, raw)
+        if !rel.ends_with("/workspace.blood") || existing.contains(rel) || out.contains(rel) { continue }
+        if blood.drive_core.pkg_is_confined_workspace_manifest(mut disk, root, rel) {
+            out.push(rel)
+        }
+    }
+}
+
+/// Whether `path` sits inside directory target `dir`, skipping fetched external packages under
+/// `.blood/pkgs/` unless `dir` itself points into `.blood/pkgs`.
+priv fn lint_in_target_dir(path: str, dir: str) -> bool {
+    lint_in_dir(path, dir) && (blood.drive_core.pkg_external_dir(dir) || !blood.drive_core.pkg_external_dir(path))
+}
+
+/// For bare `blood lint` (no explicit targets), return `.Some` restricted to non-external files
+/// whenever the prepared checkout contains any fetched `.blood/pkgs/` file (including when zero
+/// local files remain, so bare lint reports nothing). Returns `.None` when no `.blood/pkgs/`
+/// file is present so the unscoped path stays unchanged. Reads only `program.files` and
+/// `observed`, never `read.decls`, which contains mounted `std/` entries when a sysroot is
+/// mounted. `wire_paths` stays empty because `lint_k2_graph_and_wiring` filters directly by
+/// `target_paths`, keeping `dead.paths` unexpanded.
+priv fn lint_k2_bare_local_targets(
+    program: blood.drive_core.PkgProgram,
+    observed: Map<str, blood_core.ContentDigest>,
+) -> Option<LintTargetPaths> {
+    // Probe before allocating so local-only checkouts avoid cloning every path into a `Set`.
+    let has_external = (for f in program.files.view_of() {
+        if blood.drive_core.pkg_external_dir(f.path) { break true }
+    } else { false }) || (for fp in observed.keys_view() {
+        if blood.drive_core.pkg_external_dir(fp) { break true }
+    } else { false })
+    if !has_external { return .None }
+    let paths = Set.new<str>()
+    for f in program.files.view_of() {
+        if f.path != "" && !blood.drive_core.pkg_external_dir(f.path) { let _ = paths.insert(f.path.clone()) }
+    }
+    for fp in observed.keys_view() {
+        if fp != "" && !blood.drive_core.pkg_external_dir(fp) { let _ = paths.insert(fp.clone()) }
+    }
+    .Some(LintTargetPaths { paths, wire_paths: [] })
+}
+
+priv fn lint_k2_classify_target(
+    raw: str,
+    root: str,
+    observed: Map<str, blood_core.ContentDigest>,
+    program: blood.drive_core.PkgProgram,
+    fmt: blood.diag.RenderFormat,
+) -> LintTargetClass {
+    let rel = qv2_target(root, raw)
+    if blood.drive_core.manifest_data_file(rel) || program.nested_manifests.contains(rel) {
+        return .Manifest
+    }
+    let is_win_drive = blood.drive_core.path_is_drive_prefix(raw)
+    if blood.host.has_blood_source_ext(raw) {
+        if lint_k2_file(observed, rel, raw) is .Some(file) {
+            return .File(file)
+        }
+        if is_win_drive || (!raw.contains(":") && blood.drive_core.path_has_sep_or_drive(raw)) {
+            return .Missing(blood.diag.render_store_error(.NotFound { what: raw.clone() }, fmt))
+        }
+    }
+    let explicit_dir = raw == "." || raw.ends_with("/") || raw.ends_with("\\")
+    if explicit_dir || (raw != "" && (!raw.contains(":") || is_win_drive)) {
+        let dir = cli_path_key(qv2_rel_key(root, raw))
+        // Keep `lint_in_dir` here so an existing directory holding only `.blood/pkgs/` files
+        // classifies as `.Dir` (0 eligible files) instead of `.Missing`.
+        let matched = for fp in observed.keys_view() { if lint_in_dir(fp, dir) { break true } } else { false }
+        if matched { return LintTargetClass.Dir(dir) }
+        if explicit_dir {
+            return LintTargetClass.Missing(blood.diag.render_store_error(blood.diag.StoreError.NotFound { what: raw.clone() }, fmt))
+        }
+    }
+    if raw != "" && !is_win_drive && !raw.contains(":") && !raw.contains("/") && !raw.contains("\\") {
+        if qv2_target_package(program, raw) is .Some(pkg_name) && pkg_name == raw {
+            let files = lint_k2_package_files(program, pkg_name, observed)
+            if files.len() != 0u64 { return LintTargetClass.Package(files) }
+            return LintTargetClass.Missing(blood.diag.render_store_error(blood.diag.StoreError.NotFound { what: raw.clone() }, fmt))
+        }
+    }
+    LintTargetClass.Symbol { is_win_drive }
+}
+
+/// Whether a public non-test declaration's `(label, full)` names an implicit `main` entry:
+/// bare `main` or `<ns>.main` with an ASCII-lowercase final namespace segment (never a folded
+/// companion `Type.main` / `page.main` whose label carries the owner, and never an unfolded
+/// `Type.main`). Shared by `lint_k2_decl_pkg_kinds`, `lint_k2_pkg_kinds`, and `lint_k2_graph_and_wiring`.
+priv fn lint_is_implicit_main_entry(label: str, full: str) -> bool {
+    label == "main" && blood.check.provide_entry_name(full)
+}
+
+/// Whether `p` is a local non-std package declaring a non-empty manifest `entry`.
+priv fn lint_has_local_entry(p: blood.PkgMeta) -> bool {
+    !(p.trust is .Std) && !p.is_external && p.entry != ""
+}
+
+/// Byte offset of the final `.`-delimited segment of `s` (0 when `s` has no `.`).
+priv fn lint_entry_tail_start(s: str) -> u64 {
+    let bytes: [u8] = s
+    match std.bytes.rfind_byte(bytes, '.') {
+        .Some(dot) => dot + 1u64,
+        .None => 0u64,
+    }
+}
+
+/// Collect non-empty `entry` names declared by local non-std packages. Callers still require a
+/// non-std, non-private `DefTag.Fn` (or non-private decl in `lint_k2_decl_pkg_kinds`), so sibling
+/// `priv` items cannot match while valid cross-package entries stay live.
+priv fn lint_manifest_entries(program: blood.drive_core.PkgProgram) -> Set<str> {
+    let out = Set.new<str>()
+    for p in program.pkgs {
+        if !lint_has_local_entry(p) { continue }
+        let _ = out.insert(p.entry.clone())
+    }
+    out
+}
+
+/// Conservative `PkgKind` classification from declarations alone (no `Def` decode): any non-test,
+/// non-private, non-std declaration matching `lint_is_implicit_main_entry` (or a local package's
+/// manifest entry) marks its package binary, so `wiring_index` can never skip a file where
+/// `unwired_export` may fire.
+priv fn lint_k2_decl_pkg_kinds(decls: [V2Decl], program: blood.drive_core.PkgProgram) -> Vec<blood.lint.PkgKind> {
+    let kinds: Vec<blood.lint.PkgKind> = []
+    let std_pkgs = Set.new<str>()
+    let manifest_entries = lint_manifest_entries(program)
+    let entry_labels = Set.new<str>()
+    let _ = entry_labels.insert("main")
+    let has_user_pkg = false
+    for p in program.pkgs {
+        let has_entry = lint_has_local_entry(p)
+        if p.trust is blood.PackageTrust.Std {
+            if program.names.get_cloned(p.id) is Option.Some(pn) { let _ = std_pkgs.insert(pn) }
+        } else {
+            has_user_pkg = true
+            if has_entry {
+                // `declared_join(ns, label)` shares `label`'s final `.`-delimited segment, so
+                // storing and probing only that tail covers folded companions in linear space.
+                let tail = lint_entry_tail_start(p.entry)
+                let _ = entry_labels.insert_str_view(p.entry[tail..p.entry.len()])
+            }
+        }
+        kinds.push(blood.lint.PkgKind { root: p.root.clone(), is_binary: has_entry })
+    }
+    let any_entry = false
+    for d in decls {
+        if std_pkgs.contains(d.name.pkg) || d.is_test || blood.ingest.vis_is_private(d.store_name) { continue }
+        let tail = lint_entry_tail_start(d.name.label)
+        if !entry_labels.contains_str(d.name.label[tail..d.name.label.len()]) { continue }
+        let full = blood.declared_join(d.name.ns, d.name.label)
+        if d.path != "" && manifest_entries.contains(full) { lint_mark_binary_pkg(mut kinds, d.path) }
+        if (lint_is_implicit_main_entry(d.name.label, full) || full == DEAD_PROGRAM_ENTRY) && !q_is_test_file(d.path) {
+            any_entry = true
+            if has_user_pkg { lint_mark_binary_pkg(mut kinds, d.path) }
+        }
+    }
+    if !has_user_pkg { kinds.push(blood.lint.PkgKind { root: "", is_binary: any_entry }) }
+    kinds
+}
+
+priv fn lint_k2_has_verbatim_decl(decls: [V2Decl], raw: str) -> bool {
+    for d in decls {
+        if d.name.label == raw { return true }
+        let full = blood.declared_join(d.name.ns, d.name.label)
+        if full == raw || ends_with_sep(full, '.', raw) { return true }
+    }
+    false
+}
+
+/// Whether `decls` matches `query` verbatim or after raw-identifier normalization.
+priv fn lint_k2_has_decl_or_norm(decls: [V2Decl], query: str) -> bool {
+    if lint_k2_has_verbatim_decl(decls, query) { return true }
+    let norm = normalize_raw_ident_path(query)
+    norm != query && lint_k2_has_verbatim_decl(decls, norm)
+}
+
+/// Whether `decls` can match a `.blood` symbol operand under `lint_k2_symbol_rows` (or its
+/// normalized fallback), keeping `~priv:` keys conservative and checking the post-colon selector
+/// for `<file>:<name>` targets.
+priv fn lint_k2_has_dot_blood_decl(decls: [V2Decl], raw: str) -> bool {
+    if blood.ingest.vis_is_private(raw) { return true }
+    if (try std.text.split_once(raw, ":")).ok() is .Some(pair) {
+        if lint_k2_has_verbatim_decl(decls, raw) { return true }
+        return pair.after != "" && lint_k2_has_decl_or_norm(decls, pair.after)
+    }
+    lint_k2_has_decl_or_norm(decls, raw)
+}
+
+/// Resolve `targets` against `observed` following `lint_k2_select`'s ladder to decide whether the
+/// call stays confined to `paths` (manifests, `.blood` files, directories, and package-owned
+/// files where `unwired_export` cannot fire; same-file callees for `checked_arith_in_wrap_helper`
+/// remain in `paths`). Returns `Full` as soon as any target must be resolved as a symbol, and
+/// `Missing` when an explicit file, directory, package target (including one with no observed
+/// files), or `.blood` operand (when `decls` is non-empty) matches nothing.
+priv fn lint_k2_target_paths(
+    targets: Vec<str>,
+    root: str,
+    observed: Map<str, blood_core.ContentDigest>,
+    decls: [V2Decl],
+    program: blood.drive_core.PkgProgram,
+    fmt: blood.diag.RenderFormat,
+) -> LintTargets {
+    let paths = Set.new<str>()
+    let seen_dirs = Set.new<str>()
+    let wire_paths: Vec<str> = []
+    for raw in targets {
+        match lint_k2_classify_target(raw, root, observed, program, fmt) {
+            .Manifest => ()
+            .File(file) => {
+                let _ = paths.insert(file.clone())
+                wire_paths.push(file)
+            }
+            .Dir(dir) => {
+                if seen_dirs.insert(dir.clone()) {
+                    for fp in observed.keys_view() {
+                        if lint_in_target_dir(fp, dir) { let _ = paths.insert(fp.clone()) }
+                    }
+                }
+                wire_paths.push(dir)
+            }
+            .Package(files) => {
+                for f in files {
+                    let _ = paths.insert(f.clone())
+                    wire_paths.push(f.clone())
+                }
+            }
+            .Symbol { is_win_drive } => {
+                if decls.len() > 0 && raw != "" && !is_win_drive && !raw.contains(":") && !raw.contains("/") && !raw.contains("\\") {
+                    if qv2_target_package_norm(program, raw) is .Some(pkg_name) && !lint_k2_has_verbatim_decl(decls, raw) {
+                        let files = lint_k2_package_files(program, pkg_name, observed)
+                        if files.len() == 0 {
+                            return .Missing(blood.diag.render_store_error(.NotFound { what: raw.clone() }, fmt))
+                        }
+                        for f in files {
+                            let _ = paths.insert(f.clone())
+                            wire_paths.push(f.clone())
+                        }
+                        continue
+                    }
+                }
+                if decls.len() > 0 && blood.host.has_blood_source_ext(raw)
+                    && !lint_k2_has_dot_blood_decl(decls, raw)
+                {
+                    let err = blood.diag.render_store_error(.NotFound { what: raw.clone() }, fmt)
+                    return .Missing(err)
+                }
+                return .Full
+            }
+            .Missing(err) => return .Missing(err)
+        }
+    }
+    .Paths(LintTargetPaths { paths, wire_paths })
+}
+
+priv fn lint_k2_scope_paths(
+    targets: Vec<str>,
+    root: str,
+    observed: Map<str, blood_core.ContentDigest>,
+    decls: [V2Decl],
+    program: blood.drive_core.PkgProgram,
+    cfg: blood.lint.LintConfig,
+    fmt: blood.diag.RenderFormat,
+) -> LintScope {
+    let LintTargetPaths { paths, .. } = match lint_k2_target_paths(targets, root, observed, decls, program, fmt) {
+        LintTargets.Paths(v) => v
+        LintTargets.Full => return LintScope.Full
+        LintTargets.Missing(err) => return LintScope.Missing(err)
+    }
+    if paths.len() == 0 || blood.lint.LintConfig.is_allowed(cfg, blood.lint.RuleId.UnwiredExport) {
+        return LintScope.Paths(paths)
+    }
+    let probe = lint_k2_wiring_probe(paths)
+    // Fast path: `wiring_index` unconditionally skips `pkg/`, `docs/`, `std/`, `seed/`, `libs/`,
+    // and test files without scanning workspace declarations.
+    if blood.lint.wiring_index(probe, []).len() == 0 {
+        return LintScope.Paths(paths)
+    }
+    let active = blood.lint.wiring_index(probe, lint_k2_decl_pkg_kinds(decls, program))
+    if active.len() == 0 {
+        return LintScope.Paths(paths)
+    }
+    // `unwired_export` only fires on public, non-test, non-`std.` functions.
+    let has_candidate = false
+    for d in decls {
+        if d.is_test || !active.contains(d.path) || blood.ingest.vis_is_private(d.store_name) { continue }
+        if d.name.ns == "std" || d.name.ns.starts_with("std.") || (d.name.ns == "" && d.name.label.starts_with("std.")) { continue }
+        has_candidate = true
+        break
+    }
+    if !has_candidate {
+        return LintScope.Paths(paths)
+    }
+    LintScope.PathsWired(paths)
+}
+
+/// Index declarations whose source path lies in `wanted` by `DefName`, so entries omitted from
+/// `sites.names` (such as textless synthetic `DeriveStub` bindings) still match `wanted`.
+priv fn lint_wanted_decl_at(decls: [V2Decl], wanted: Set<str>) -> Map<blood_core.DefName, u64> {
+    let decl_at = Map.new<blood_core.DefName, u64>()
+    for i in 0..decls.len() {
+        if wanted.contains(decls[i].path) { decl_at.insert(decls[i].name.clone(), i) }
+    }
+    decl_at
+}
+
+/// `.Check` and `.Access` roots for lint replay: all non-mounted entries when `paths` is `None`,
+/// or only entries whose source path (via `sites.names`, then `decl_at`) lies in `paths`.
+priv fn lint_k2_products(
+    entries: [blood_core.DefEntry],
+    sites: ImportSites,
+    decls: [V2Decl],
+    decl_at: Map<blood_core.DefName, u64>,
+    mounted_std: bool,
+    paths: Option<Set<str>>,
+) -> Vec<blood_core.Product> {
+    let products: Vec<blood_core.Product> = []
+    for e in entries {
+        if mounted_std && e.id.hi == blood.query.LIBRARY_WRITER { continue }
+        if paths is Option.Some(wanted) && !lint_k2_entry_in_paths(sites, decls, e.name, decl_at, wanted) {
+            continue
+        }
+        products.push(blood.query.member_product(e.id, .Check))
+        products.push(blood.query.member_product(e.id, .Access))
+    }
+    products
+}
+
+/// Roots for a path-scoped lint that still needs `unwired_export` reachability without an exact
+/// workspace seal: `.Check` and `.Access` for `wanted`, and `.Check` only for all other
+/// non-mounted entries (reachability reads only `TypedCore.slot_lineages`, never `.Access`).
+priv fn lint_k2_wired_products(
+    entries: [blood_core.DefEntry],
+    sites: ImportSites,
+    decls: [V2Decl],
+    decl_at: Map<blood_core.DefName, u64>,
+    mounted_std: bool,
+    wanted: Set<str>,
+) -> Vec<blood_core.Product> {
+    lint_k2_wired_products_in(entries, sites, decls, decl_at, mounted_std, wanted, Option<Set<str>>.None)
+}
+
+/// Synthetic `UnwiredRow` probe keyed by file path for querying `blood.lint.wiring_index`.
+priv fn lint_k2_wiring_probe(paths: Set<str>) -> Vec<blood.lint.UnwiredRow> {
+    [blood.lint.UnwiredRow { binding: p.clone(), file: p.clone(), test_only: true } for p in paths.items_view()]
+}
+
+/// Like `lint_k2_wired_products`, restricted to entries in `wanted` or whose `name.pkg` is in
+/// `pkgs` when `Some` (still including test files and declarations inside `pkgs` so Phase-2
+/// reachability is exact, and keeping non-candidate `wanted` entries from `sites.names` or
+/// `decl_at` inside `request.scope`).
+priv fn lint_k2_wired_products_in(
+    entries: [blood_core.DefEntry],
+    sites: ImportSites,
+    decls: [V2Decl],
+    decl_at: Map<blood_core.DefName, u64>,
+    mounted_std: bool,
+    wanted: Set<str>,
+    pkgs: Option<Set<str>>,
+) -> Vec<blood_core.Product> {
+    let products: Vec<blood_core.Product> = []
+    for e in entries {
+        if mounted_std && e.id.hi == blood.query.LIBRARY_WRITER { continue }
+        let in_scope = lint_k2_entry_in_paths(sites, decls, e.name, decl_at, wanted)
+        if !in_scope && pkgs is .Some(keep) && !keep.contains(e.name.pkg) { continue }
+        products.push(blood.query.member_product(e.id, .Check))
+        if in_scope { products.push(blood.query.member_product(e.id, .Access)) }
+    }
+    products
+}
+
+/// Package partition and restricted declaration index for the monotone Phase-1 local wiring probe.
+struct LintLocalScope {
+    pkgs: Set<str>
+    decl_at: Map<blood_core.DefName, u64>
+    eligible: bool
+}
+
+/// Whether `name`'s source path (preferring `sites.names`, then `decl_at`, matching
+/// `lint_k2_entry_path`) lies in `paths`, without cloning the path string.
+priv fn lint_k2_entry_in_paths(
+    sites: ImportSites,
+    decls: [V2Decl],
+    name: blood_core.DefName,
+    decl_at: Map<blood_core.DefName, u64>,
+    paths: Set<str>,
+) -> bool {
+    if sites.names.get_view(name) is .Some(s) {
+        paths.contains(s.path)
+    } else if decl_at.get_cloned(name) is .Some(idx) {
+        paths.contains(decls[idx].path)
+    } else {
+        false
+    }
+}
+
+/// Collect the distinct non-empty package names covering `unwired_export`-eligible paths in
+/// `wanted` for the Phase-1 local wiring probe. Paths that `blood.lint.wiring_index`
+/// unconditionally skips (`pkg/`, `docs/`, `std/`, `seed/`, `libs/`, and test files) stay in
+/// `decl_at` so `lint_k2_local_wiring_products` still checks them, without pulling their
+/// packages into `pkgs` (or forcing `lint_k2_rev_dep_scope` to widen on mixed `std/` targets).
+/// Returns `eligible: true` only when `wanted` contains at least one such non-mounted entry,
+/// every such entry carries a non-empty `name.pkg`, and at least one non-mounted entry with a
+/// non-empty `name.pkg` lies outside `pkgs` and `wanted` (so single-package workspaces and
+/// target lists already covering the rest of the workspace skip the extra pass).
+/// `decl_at` is populated for `wanted` and all sibling declarations in `pkgs` because
+/// `sites.names` only loaded `wanted`.
+priv fn lint_k2_local_scope(
+    entries: [blood_core.DefEntry],
+    sites: ImportSites,
+    decls: [V2Decl],
+    move decl_at: Map<blood_core.DefName, u64>,
+    mounted_std: bool,
+    wanted: Set<str>,
+) -> LintLocalScope {
+    let active = blood.lint.wiring_index(lint_k2_wiring_probe(wanted), [])
+    let pkgs = Set.new<str>()
+    let any_active = false
+    for e in entries {
+        if mounted_std && e.id.hi == blood.query.LIBRARY_WRITER { continue }
+        let path = lint_k2_entry_path(sites, decls, e.name, decl_at)
+        if !active.contains(path) { continue }
+        any_active = true
+        if e.name.pkg == "" {
+            return LintLocalScope { pkgs: Set.new(), decl_at: Map.new(), eligible: false }
+        }
+        let _ = pkgs.insert_str_view(e.name.pkg)
+    }
+    if !any_active || pkgs.len() == 0 {
+        return LintLocalScope { pkgs: Set.new(), decl_at: Map.new(), eligible: false }
+    }
+    let has_other = false
+    for e in entries {
+        if mounted_std && e.id.hi == blood.query.LIBRARY_WRITER { continue }
+        if e.name.pkg != "" && !pkgs.contains(e.name.pkg)
+            && !lint_k2_entry_in_paths(sites, decls, e.name, decl_at, wanted)
+        {
+            has_other = true
+            break
+        }
+    }
+    if !has_other {
+        return LintLocalScope { pkgs: Set.new(), decl_at: Map.new(), eligible: false }
+    }
+    for i in 0..decls.len() {
+        if pkgs.contains(decls[i].name.pkg) && !wanted.contains(decls[i].path) {
+            decl_at.insert(decls[i].name.clone(), i)
+        }
+    }
+    LintLocalScope { pkgs, decl_at, eligible: true }
+}
+
+/// Roots for the Phase-1 local wiring probe: `.Check` and `.Access` for all entries in `wanted`
+/// (including non-candidate library and test targets omitted from `local.pkgs`), and `.Check` only
+/// for non-test sibling entries in `local.pkgs`. Test files and declarations outside `wanted` are
+/// omitted because Phase 1 checks production reach only; any edge they could supply is safely
+/// recovered by the Phase-2 reverse-dep or full-workspace pass.
+priv fn lint_k2_local_wiring_products(
+    entries: [blood_core.DefEntry],
+    sites: ImportSites,
+    decls: [V2Decl],
+    local: LintLocalScope,
+    mounted_std: bool,
+    wanted: Set<str>,
+) -> Vec<blood_core.Product> {
+    let products: Vec<blood_core.Product> = []
+    for e in entries {
+        if mounted_std && e.id.hi == blood.query.LIBRARY_WRITER { continue }
+        let in_pkg = local.pkgs.contains(e.name.pkg)
+        let in_wanted = lint_k2_entry_in_paths(sites, decls, e.name, local.decl_at, wanted)
+        if !in_wanted {
+            if !in_pkg { continue }
+            let path = lint_k2_entry_path(sites, decls, e.name, local.decl_at)
+            let decl_test = match local.decl_at.get_cloned(e.name) { .Some(idx) => decls[idx].is_test, .None => false }
+            if decl_test || q_is_test_file(path) { continue }
+        }
+        products.push(blood.query.member_product(e.id, .Check))
+        if in_wanted { products.push(blood.query.member_product(e.id, .Access)) }
+    }
+    products
+}
+
+/// Return `true` when every `unwired_export` candidate in `wanted` is already proven
+/// production-reached using only `wanted` and non-test sibling nodes inside `local.pkgs`.
+/// Uses the workspace-wide conservative `lint_k2_decl_pkg_kinds` so the candidate set is a
+/// superset of full-workspace linting, and leaves any `impl` with an omitted slug-matching ref
+/// unwired so the production-reached set is a monotone subset of full-workspace linting.
+priv fn lint_k2_local_wiring_settled(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    entries: [blood_core.DefEntry],
+    decls: [V2Decl],
+    program: blood.drive_core.PkgProgram,
+    local: LintLocalScope,
+    mounted_std: bool,
+    durable: [str],
+    wanted: Set<str>,
+) -> bool needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let nodes = lint_k2_nodes_in(
+        mut cs, sites, entries, decls, local.decl_at, mounted_std,
+        LintNodeMode.ReachOnly, Option.Some(local.pkgs.clone()), Option.Some(wanted.clone()), false,
+    )?
+    let kinds = lint_k2_decl_pkg_kinds(decls, program)
+    match lint_k2_graph_and_wiring(
+        mut cs, sites, entries, mut nodes, program, [], [], [],
+        Option<Set<str>>.None, Option.Some(wanted.clone()), true, LintReachMode.LocalProbe,
+        .Some(kinds), mounted_std, durable,
+    )? {
+        LintWiringResult.Done(_, wiring) => wiring.len() == 0u64
+        LintWiringResult.Widen | LintWiringResult.MissingEntry(_) => false
+    }
+}
+
+priv fn lint_k2_add_rev_edges(
+    src_name: str,
+    deps: Vec<blood.drive_core.DepSpec>,
+    pkg_id_of: Map<str, u64>,
+    mut rev: Vec<Vec<u64>>,
+    mut rev_seen: Set<u64>,
+) {
+    let Option.Some(src_pid) = pkg_id_of.get_cloned_str(src_name) else { return }
+    for d in deps {
+        let Option.Some(dst_pid) = pkg_id_of.get_cloned_str(d.name) else { continue }
+        if dst_pid == src_pid { continue }
+        let edge = (dst_pid << 32) | src_pid
+        if rev_seen.insert(edge) { rev[dst_pid].push(src_pid) }
+    }
+}
+
+priv fn lint_k2_rev_bfs(rev: Vec<Vec<u64>>, mut in_scope: Vec<bool>) -> u64 {
+    let queue: Vec<u64> = []
+    for i in 0..in_scope.len() {
+        if in_scope[i] { queue.push(i) }
+    }
+    let head = 0u64
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        for nxt in rev[cur].view_of() {
+            if !in_scope[nxt] {
+                in_scope[nxt] = true
+                queue.push(nxt)
+            }
+        }
+    }
+    queue.len()
+}
+
+priv fn lint_k2_scope_hits_std(in_scope: [bool], pkg_names: [str], std_pkgs: Set<str>) -> bool {
+    for i in 0..in_scope.len() {
+        if in_scope[i] && std_pkgs.contains(pkg_names[i]) { return true }
+    }
+    false
+}
+
+/// Compute the transitive reverse-dependency closure of `local_pkgs` across workspace manifests
+/// (`deps` and `test_deps`), closed under any undeclared cross-package `Form` slot targets so an
+/// undeclared import or qualified reference can never hide a caller from `unwired_export`. Returns
+/// `None` (widening Phase 2 to the full workspace) when any manifest cannot be read, any external
+/// package is present, any `std` package (by `PackageTrust.Std`, name `"std"`, or
+/// `PackageId.of_root("std")`) enters the closure, any entry lacks a package or manifest, or the
+/// closure already covers every workspace package. Implicit `MethodIndex` entry points (foreign,
+/// builtin, or blanket impls, builtin companions, and trait helpers) are checked precisely against
+/// unsettled candidates by `lint_k2_scoped_escape_hits`.
+priv fn lint_k2_rev_dep_scope(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    program: blood.drive_core.PkgProgram,
+    entries: [blood_core.DefEntry],
+    mut cs: blood.query.QuerySession,
+    local_pkgs: Set<str>,
+    mounted_std: bool,
+) -> Option<Set<str>> needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
+    let std_pkgs = Set.new<str>()
+    let _ = std_pkgs.insert("std")
+    let std_root_id = blood.PackageId.of_root("std")
+    for p in program.pkgs {
+        if p.is_external { return Option<Set<str>>.None }
+        if p.trust is blood.PackageTrust.Std || p.id == std_root_id || p.root == "std" {
+            match program.names.get_cloned(p.id) {
+                Option.Some(pn) => { let _ = std_pkgs.insert(pn) }
+                Option.None => if !(mounted_std && p.id == std_root_id) { return Option<Set<str>>.None }
+            }
+        }
+    }
+    for lp in local_pkgs.items_view() {
+        if std_pkgs.contains(lp) { return Option<Set<str>>.None }
+    }
+    let pkg_names: Vec<str> = []
+    let pkg_id_of = Map.new<str, u64>()
+    let entry_pkg = Map.with_capacity<blood_core.DefId, u64>(entries.len())
+    for e in entries {
+        if mounted_std && e.id.hi == blood.query.LIBRARY_WRITER { continue }
+        if e.name.pkg == "" { return Option<Set<str>>.None }
+        let pid = match pkg_id_of.get_cloned_str(e.name.pkg) {
+            Option.Some(id) => id
+            Option.None => {
+                let id = pkg_names.len()
+                pkg_names.push(e.name.pkg.clone())
+                pkg_id_of.insert(e.name.pkg.clone(), id)
+                id
+            }
+        }
+        entry_pkg.insert(e.id, pid)
+    }
+    let n_pkgs = pkg_names.len()
+    if n_pkgs <= 1u64 || n_pkgs >= 1_000_000u64 { return Option<Set<str>>.None }
+    let rev: Vec<Vec<u64>> = [[] for _ in 0..n_pkgs]
+    let rev_seen = Set.new<u64>()
+    let manifest_seen = Vec.filled(n_pkgs, false)
+    let has_root = program.root is Option.Some(_)
+    if program.root is Option.Some(rm) {
+        if rm.trust is blood.PackageTrust.Std { let _ = std_pkgs.insert(rm.name.clone()) }
+        if pkg_id_of.get_cloned_str(rm.name) is Option.Some(pid) { manifest_seen[pid] = true }
+        lint_k2_add_rev_edges(rm.name, rm.deps, pkg_id_of, mut rev, mut rev_seen)
+        lint_k2_add_rev_edges(rm.name, rm.test_deps, pkg_id_of, mut rev, mut rev_seen)
+    }
+    let clean_root = if root.len() > 1 && root.ends_with("/") { root[0u64..root.len() - 1].clone() } else { root.clone() }
+    for dir in program.member_dirs {
+        let at_root = dir == "" || dir == "."
+        if has_root && at_root { continue }
+        let rel = if at_root { "package.blood" } else { "$dir/package.blood" }
+        let path = cli_disk_for_rel(clean_root, rel)
+        let manifest = (try blood.drive_core.pkg_read_package(mut disk, path)).ok() ?? return Option<Set<str>>.None
+        if manifest.trust is blood.PackageTrust.Std || dir == "std" || blood.PackageId.of_root(dir) == std_root_id {
+            let _ = std_pkgs.insert(manifest.name.clone())
+        }
+        if pkg_id_of.get_cloned_str(manifest.name) is Option.Some(pid) { manifest_seen[pid] = true }
+        lint_k2_add_rev_edges(manifest.name, manifest.deps, pkg_id_of, mut rev, mut rev_seen)
+        lint_k2_add_rev_edges(manifest.name, manifest.test_deps, pkg_id_of, mut rev, mut rev_seen)
+    }
+    for i in 0..n_pkgs {
+        if !manifest_seen[i] { return Option<Set<str>>.None }
+    }
+    let in_scope = Vec.filled(n_pkgs, false)
+    for i in 0..n_pkgs {
+        if local_pkgs.contains(pkg_names[i]) { in_scope[i] = true }
+    }
+    let in_scope_count = lint_k2_rev_bfs(rev, mut in_scope)
+    if in_scope_count == 0u64 || in_scope_count >= n_pkgs { return Option<Set<str>>.None }
+    if lint_k2_scope_hits_std(in_scope.view_of(), pkg_names.view_of(), std_pkgs) { return Option<Set<str>>.None }
+    // Close over any undeclared cross-package `Target.Follow` reference (`DefContent.slots`),
+    // because `lookup_public` resolves workspace-wide without enforcing `package.blood` `deps`.
+    // Once a package hits any `in_scope` target, mark it `in_scope` immediately and skip its
+    // remaining entries; the final BFS still propagates backward from it through `rev`.
+    let added = false
+    for e in entries {
+        if mounted_std && e.id.hi == blood.query.LIBRARY_WRITER { continue }
+        let Option.Some(src_pid) = entry_pkg.get_cloned(e.id) else { continue }
+        if in_scope[src_pid] { continue }
+        let Option.Some(content) = cs.form_at(e.id)? else { continue }
+        for tid in content.slots {
+            if mounted_std && tid.hi == blood.query.LIBRARY_WRITER { continue }
+            let Option.Some(dst_pid) = entry_pkg.get_cloned(tid) else { continue }
+            if dst_pid == src_pid { continue }
+            if in_scope[dst_pid] {
+                in_scope[src_pid] = true
+                in_scope_count += 1u64
+                if in_scope_count >= n_pkgs || std_pkgs.contains(pkg_names[src_pid]) {
+                    return Option<Set<str>>.None
+                }
+                added = true
+                break
+            }
+            let edge = (dst_pid << 32) | src_pid
+            if rev_seen.insert(edge) {
+                rev[dst_pid].push(src_pid)
+                added = true
+            }
+        }
+    }
+    if added {
+        if lint_k2_rev_bfs(rev, mut in_scope) >= n_pkgs { return Option<Set<str>>.None }
+        if lint_k2_scope_hits_std(in_scope.view_of(), pkg_names.view_of(), std_pkgs) { return Option<Set<str>>.None }
+    }
+    let out = Set.new<str>()
+    for i in 0..n_pkgs {
+        if in_scope[i] { let _ = out.insert(pkg_names[i].clone()) }
+    }
+    Option.Some(out)
+}
+
+priv fn lint_k2_split_member(full: str) -> Option<(str, str)> {
+    let i = full.len
+    while i > 0 {
+        i -= 1
+        if full.byte(i) == '.' {
+            if i == 0 || i + 1 == full.len { return Option.None }
+            return Option.Some((full[0..i].clone(), full[i + 1..full.len].clone()))
+        }
+    }
+    Option.None
+}
+
+priv fn lint_k2_companion_owner(pkg: str, owner: str) -> blood_core.DefName {
+    let (ns, label): (str, str) = match lint_k2_split_member(owner) {
+        Option.Some(parts) => parts
+        Option.None => ("", owner.clone())
+    }
+    blood_core.DefName { pkg: pkg.clone(), ns, label }
+}
+
+priv fn lint_k2_companion_owner_fold(name: blood_core.DefName) -> Option<blood_core.DefName> {
+    if name.ns == "" { return Option.None }
+    let (ns, label): (str, str) = match lint_k2_split_member(name.ns) {
+        Option.Some((parent, leaf)) => (parent, "${leaf}.${name.label}")
+        Option.None => ("", "${name.ns}.${name.label}")
+    }
+    Option.Some(blood_core.DefName { pkg: name.pkg.clone(), ns, label })
+}
+
+priv fn lint_k2_impl_self_nominal(def: blood.Def, self_type: std.meta.Ty) -> Option<blood_core.DefId> {
+    if self_type.id >= def.types.len() { return Option.None }
+    let .Named { def: r, .. } = def.types[self_type.id] else { return Option.None }
+    if r.id >= def.refs.len() { return Option.None }
+    let .External { slot } = def.refs[r.id] else { return Option.None }
+    if slot.to_u64() >= def.slots.len() { return Option.None }
+    match blood.ingest.slot_handle_lineage(def.slots[slot.to_u64()].target) {
+        Option.Some(lin) => Option.Some(blood.query.as_id(lin))
+        Option.None => Option.None
+    }
+}
+
+priv fn lint_k2_classify_companion(
+    pkg: str,
+    full: str,
+    id: blood_core.DefId,
+    pub_traits: Set<blood_core.DefName>,
+    pub_owners: Map<blood_core.DefName, blood_core.DefId>,
+    mut escape_seeds: Vec<blood_core.DefId>,
+    mut companion_edges: Vec<(blood_core.DefId, blood_core.DefId)>,
+) {
+    let Option.Some((owner, _)) = lint_k2_split_member(full) else { return }
+    match blood.resolve.dot_owner_class(owner) {
+        blood.resolve.DotOwnerClass.Builtin { .. } => escape_seeds.push(id)
+        blood.resolve.DotOwnerClass.Excluded => ()
+        blood.resolve.DotOwnerClass.NominalCandidate => {
+            loop (cur: blood_core.DefName = lint_k2_companion_owner(pkg, owner)) {
+                if pub_traits.contains(cur) { escape_seeds.push(id); break }
+                if pub_owners.get_cloned(cur) is Option.Some(oid) {
+                    companion_edges.push((oid, id))
+                    break
+                }
+                let Option.Some(next) = lint_k2_companion_owner_fold(cur) else { break }
+                continue(next)
+            }
+        }
+    }
+}
+
+/// Return `true` when any candidate in `remaining` is reachable from an entry point that an
+/// out-of-scope package could invoke implicitly via `MethodIndex.contribution` without a
+/// `DefContent.slots` edge (impls whose `self_type` is not a non-mounted nominal inside the
+/// scoped packages, public builtin companions, and public trait helpers, including derived
+/// `OutKind.Fn` companions), or from a deferred impl whose slug-matched subject lies outside
+/// the scoped packages. Runs with an empty `skip` set so already-production-reached nominals
+/// (e.g. a type returned by `impl Tr for u64`) still traverse into their public companions and
+/// local-nominal impls. Fails closed (`true`) if an impl form is missing or unsupported.
+priv fn lint_k2_scoped_escape_hits(
+    mut cs: blood.query.QuerySession,
+    entries_list: [blood_core.DefEntry],
+    by_id: Map<blood_core.DefId, u64>,
+    mut nodes: Vec<LintNode>,
+    impl_indices: Vec<u64>,
+    impls: Map<blood_core.DefId, Vec<blood_core.DefId>>,
+    move deferred_impls: Vec<blood_core.DefId>,
+    remaining: Set<blood_core.DefId>,
+) -> bool needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let local_nominals = Set.new<blood_core.DefId>()
+    let pub_owners = Map.new<blood_core.DefName, blood_core.DefId>()
+    let pub_traits = Set.new<blood_core.DefName>()
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        let tag = lint_k2_tag_of(n.tag)
+        if tag is Option.Some(blood.codec.DefTag.Struct) | Option.Some(blood.codec.DefTag.Enum) | Option.Some(blood.codec.DefTag.Refined) {
+            let _ = local_nominals.insert(n.id)
+            if n.vis is blood.lint.Visibility.Public {
+                pub_owners.insert(entries_list[n.entry_idx].name.clone(), n.id)
+            }
+        } else if tag is Option.Some(blood.codec.DefTag.Trait) && n.vis is blood.lint.Visibility.Public {
+            let _ = pub_traits.insert(entries_list[n.entry_idx].name.clone())
+        }
+    }
+    let pub_fn_like: Vec<u64> = []
+    let impl_subjects: Vec<(blood_core.DefId, Option<blood_core.DefId>)> = []
+    for i in impl_indices {
+        let n = nodes[i]
+        let entry = entries_list[n.entry_idx]
+        let .Some((def, _)) = lint_node_hydrated_form(mut cs, n.id, entry.name)? else { return true }
+        let blood.DefKind.Impl { self_type, derive_site, .. } = def.kind else { return true }
+        if derive_site is Option.Some(site) && blood.ingest.parse_companion_derive_site(site) is Option.Some(comp) {
+            if comp.kind is blood.OutKind.Struct || comp.kind is blood.OutKind.Enum {
+                let _ = local_nominals.insert(n.id)
+                if n.vis is blood.lint.Visibility.Public {
+                    pub_owners.insert(entry.name.clone(), n.id)
+                }
+                continue
+            }
+            if comp.kind is blood.OutKind.Layer { continue }
+            if comp.kind is blood.OutKind.Fn {
+                if n.vis is blood.lint.Visibility.Public { pub_fn_like.push(i) }
+                continue
+            }
+        }
+        impl_subjects.push((n.id, lint_k2_impl_self_nominal(def, self_type)))
+    }
+    let escape_seeds = deferred_impls
+    let local_impl_edges: Vec<(blood_core.DefId, blood_core.DefId)> = []
+    for (nid, opt_oid) in impl_subjects {
+        if opt_oid is Option.Some(oid) && local_nominals.contains(oid) {
+            local_impl_edges.push((oid, nid))
+        } else {
+            escape_seeds.push(nid)
+        }
+    }
+    let companion_edges: Vec<(blood_core.DefId, blood_core.DefId)> = []
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        if !(n.vis is blood.lint.Visibility.Public) { continue }
+        if !(lint_k2_tag_of(n.tag) is Option.Some(blood.codec.DefTag.Fn)) { continue }
+        lint_k2_classify_companion(entries_list[n.entry_idx].name.pkg, n.full, n.id, pub_traits, pub_owners, mut escape_seeds, mut companion_edges)
+    }
+    for i in pub_fn_like {
+        let n = nodes[i]
+        lint_k2_classify_companion(entries_list[n.entry_idx].name.pkg, n.full, n.id, pub_traits, pub_owners, mut escape_seeds, mut companion_edges)
+    }
+    if escape_seeds.len() == 0 { return false }
+    let escape_edges = impls.clone()
+    for (oid, tid) in local_impl_edges {
+        escape_edges.push_entry<blood_core.DefId, blood_core.DefId>(oid, tid)
+    }
+    for (oid, tid) in companion_edges {
+        escape_edges.push_entry<blood_core.DefId, blood_core.DefId>(oid, tid)
+    }
+    let e_rem = remaining.clone()
+    let e_seen = Set.new<blood_core.DefId>()
+    let empty_skip = Set.new<blood_core.DefId>()
+    lint_reach_wave(mut cs, escape_seeds, by_id, mut nodes, escape_edges, empty_skip, LintWatch.Any, mut e_rem, mut e_seen)?
+}
+
+/// Compute exact `unwired_export` wiring for `wanted` inside the closed reverse-dependency package
+/// set `rev_pkgs` (including all test files and declarations in `rev_pkgs`). Returns `None` when
+/// `lint_k2_scoped_escape_hits` finds an implicit cross-package entry point or deferred external
+/// `impl` that can reach an unsettled candidate, so the caller widens to the full workspace.
+priv fn lint_k2_rev_dep_wiring(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    entries: [blood_core.DefEntry],
+    decls: [V2Decl],
+    program: blood.drive_core.PkgProgram,
+    rev_pkgs: Set<str>,
+    mounted_std: bool,
+    durable: [str],
+    wanted: Set<str>,
+) -> Option<Map<blood_core.DefId, blood.lint.Wiring>> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let decl_at = Map.new<blood_core.DefName, u64>()
+    for i in 0..decls.len() {
+        if rev_pkgs.contains(decls[i].name.pkg) || wanted.contains(decls[i].path) {
+            decl_at.insert(decls[i].name.clone(), i)
+        }
+    }
+    let nodes = lint_k2_nodes_in(
+        mut cs, sites, entries, decls, decl_at, mounted_std,
+        LintNodeMode.ReachOnly, Option.Some(rev_pkgs.clone()), Option.Some(wanted.clone()), true,
+    )?
+    match lint_k2_graph_and_wiring(
+        mut cs, sites, entries, mut nodes, program, [], [], [],
+        Option<Set<str>>.None, Option.Some(wanted.clone()), true, LintReachMode.ScopedWiring,
+        .None, mounted_std, durable,
+    )? {
+        LintWiringResult.Done(_, wiring) => Option.Some(wiring)
+        LintWiringResult.Widen | LintWiringResult.MissingEntry(_) => Option<Map<blood_core.DefId, blood.lint.Wiring>>.None
+    }
+}

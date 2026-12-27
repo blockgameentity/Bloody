@@ -1,0 +1,783 @@
+namespace bsqlite;
+
+// ---- the bounded ordered scan: unboxed keys, late materialization ----
+// Every pin either matches real `sqlite3` output or the boxed `ORDER BY expr+0` path
+// over the same fixture, so a wrong row, a lost tie, a split NULL placement or a
+// decode that should have bailed shows up as bytes. `FIXTURE_BASIC` is a real
+// 512-byte-page database, so no row is hand-mocked.
+
+priv fn tk_fixture(b: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_bytes(b)
+    v
+}
+
+priv fn tk_run(sql: str) -> Outcome needs { std.sys.Fs } fails { Error } {
+    let p: Pager = Pager.open("/tk.db")?
+    defer Pager.close(move p)
+    let s: Schema = load_schema(mut p)?
+    let q: Query = parse_select(sql)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    execute(mut p, mut q, s, mut out)?
+}
+
+priv fn tk_sql(sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    let p: Pager = Pager.open("/tk.db")?
+    defer Pager.close(move p)
+    let s: Schema = load_schema(mut p)?
+    let q: Query = parse_select(sql)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let _ = execute(mut p, mut q, s, mut out)?
+    out.to_str() ?? "<bad>"
+}
+
+test "an unboxed numeric ORDER BY keeps the boxed row, tie and NULL" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/tk.db", tk_fixture(FIXTURE_BASIC))?
+        // NULL sorts first ascending and last descending before any flipping.
+        assert tk_sql("SELECT id FROM nums ORDER BY val LIMIT 3")? == "3\n2\n1\n"
+        assert tk_sql("SELECT id FROM nums ORDER BY val NULLS LAST LIMIT 3")? == "2\n1\n4\n"
+        // equal kinds keep scan order: the losing row is neither dropped nor reordered.
+        assert tk_sql("SELECT id FROM nums ORDER BY kind DESC LIMIT 4")? == "2\n1\n3\n4\n"
+        assert tk_sql("SELECT id, kind FROM nums ORDER BY kind, id DESC LIMIT 3 OFFSET 1")? == "3\t3\n1\t3\n2\t4\n"
+        // a REAL column read from an integer serial compares as the REAL it prints.
+        assert tk_sql("SELECT id FROM nums ORDER BY score DESC LIMIT 3")? == "2\n1\n4\n"
+        assert tk_sql("SELECT id FROM nums ORDER BY kind LIMIT 100")? == "4\n1\n3\n2\n"
+    }
+}
+
+test "aliases, ordinals and late projections materialize the same rows" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/tk.db", tk_fixture(FIXTURE_BASIC))?
+        assert tk_sql("SELECT id AS q FROM nums ORDER BY q LIMIT 2")? == "1\n2\n"
+        assert tk_sql("SELECT id, kind FROM nums ORDER BY 2 DESC LIMIT 3")? == "2\t4\n1\t3\n3\t3\n"
+        // the projection is fetched by rowid after the heap, wide values included.
+        assert tk_sql("SELECT val, id FROM nums ORDER BY kind LIMIT 4")? == "9223372036854775807\t4\n10\t1\n\t3\n-4\t2\n"
+    }
+}
+
+test "a text, blob or overflowed key falls back to the boxed order" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/tk.db", tk_fixture(FIXTURE_BASIC))?
+        // TEXT keys order by storage class, not numerically.
+        assert tk_sql("SELECT a FROM t ORDER BY b LIMIT 3")? == "2\n1\n9\n"
+        // `c` on row 7 sits past a 2,000-byte text: the key decode bails to the chain reader.
+        assert tk_sql("SELECT a FROM t ORDER BY c LIMIT 2")? == "2\n-3\n"
+        assert tk_sql("SELECT a FROM t ORDER BY c DESC LIMIT 3")? == "9223372036854775807\n8\n7\n"
+        // a BLOB key is never numeric.
+        assert tk_sql("SELECT a FROM t ORDER BY d LIMIT 3")? == "2\n7\n8\n"
+    }
+}
+
+test "the unboxed scan answers exactly the full sort it replaces" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/tk.db", tk_fixture(FIXTURE_BASIC))?
+        // `expr+0` forces the boxed `project` heap: same rows, ties, NULLs and offsets.
+        let a: str = tk_sql("SELECT id FROM nums ORDER BY val LIMIT 3")?
+        let b: str = tk_sql("SELECT id FROM nums ORDER BY val+0 LIMIT 3")?
+        assert a == b
+        let c: str = tk_sql("SELECT id FROM nums ORDER BY kind, id DESC LIMIT 3 OFFSET 1")?
+        let d: str = tk_sql("SELECT id FROM nums ORDER BY kind+0, id+0 DESC LIMIT 3 OFFSET 1")?
+        assert c == d
+        let e: str = tk_sql("SELECT a FROM t ORDER BY a LIMIT 5 OFFSET 3")?
+        let f: str = tk_sql("SELECT a FROM t ORDER BY a+0 LIMIT 5 OFFSET 3")?
+        assert e == f
+        let g: str = tk_sql("SELECT a FROM t ORDER BY c DESC LIMIT 4")?
+        let h: str = tk_sql("SELECT a FROM t ORDER BY c+0 DESC LIMIT 4")?
+        assert g == h
+    }
+}
+
+test "the fast heap holds LIMIT plus OFFSET rows, never the scan" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/tk.db", tk_fixture(FIXTURE_BASIC))?
+        let two: Outcome = tk_run("SELECT id FROM nums ORDER BY kind LIMIT 2 OFFSET 1")?
+        assert two.rows == 2
+        assert two.peak_rows == 3
+        let all: Outcome = tk_run("SELECT id FROM nums ORDER BY kind LIMIT 100")?
+        assert all.rows == 4
+        assert all.peak_rows == 4
+        let none: Outcome = tk_run("SELECT id FROM nums ORDER BY kind LIMIT 2 OFFSET 9")?
+        assert none.rows == 0
+        assert none.peak_rows == 4
+        // rowid-only keys need no payload at all, even on the overflowing row.
+        assert tk_sql("SELECT a FROM t ORDER BY a LIMIT 5 OFFSET 3")? == "2\n7\n8\n9\n9223372036854775807\n"
+    }
+}
+
+test "a typed top-K materializes every winner, in order" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/tk.db", tk_fixture(FIXTURE_BASIC))?
+        let db: Database = Database.open("/tk.db")?
+        defer Database.close(move db)
+        let r: RowSet = db.query("SELECT id FROM nums ORDER BY kind LIMIT 4")?
+        assert r.rows.len() == 4 && r.outcome.rows == 4
+        assert r.rows[0].vals[0] is .Int(4)
+        assert r.rows[1].vals[0] is .Int(1)
+        assert r.rows[2].vals[0] is .Int(3)
+        assert r.rows[3].vals[0] is .Int(2)
+    }
+}
+
+test "flat unbounded ORDER BY keeps text, NULLs, ties, OFFSET and early reset" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE u(id INTEGER PRIMARY KEY, k INT, s TEXT); CREATE TABLE u2(id INT, k INT, s TEXT); INSERT INTO u VALUES(1, 20, 'beta'),(2, NULL, 'nil-a'),(3, -5, 'neg'),(4, 20, 'alpha'),(5, NULL, NULL),(6, 0, '');")?
+        assert b7_route("SELECT id, k, s FROM u ORDER BY k")? == "topk"
+        assert b7_route("SELECT id, k, s FROM u ORDER BY k LIMIT -1 OFFSET 2")? == "topk"
+        let want_asc = "2\t\tnil-a\n5\t\t\n3\t-5\tneg\n6\t0\t\n1\t20\tbeta\n4\t20\talpha\n"
+        let want_desc = "1\t20\tbeta\n4\t20\talpha\n6\t0\t\n3\t-5\tneg\n2\t\tnil-a\n5\t\t\n"
+        let want_nl = "3\t-5\tneg\n6\t0\t\n1\t20\tbeta\n4\t20\talpha\n2\t\tnil-a\n5\t\t\n"
+        let want_off = "3\t-5\tneg\n6\t0\t\n1\t20\tbeta\n4\t20\talpha\n"
+        // TSV path (write_test_script) before opening the writer handle.
+        assert write_test_script("SELECT id, k, s FROM u ORDER BY k")? == want_asc
+        assert write_test_script("SELECT id, k, s FROM u ORDER BY k LIMIT -1 OFFSET 2")? == want_off
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        assert fs_prepared(mut db, "SELECT id, k, s FROM u ORDER BY k", [])? == want_asc
+        assert fs_prepared(mut db, "SELECT id, k, s FROM u ORDER BY k DESC", [])? == want_desc
+        assert fs_prepared(mut db, "SELECT id, k, s FROM u ORDER BY k NULLS LAST", [])? == want_nl
+        assert fs_prepared(mut db, "SELECT id, k, s FROM u ORDER BY k LIMIT -1 OFFSET 2", [])? == want_off
+        assert fs_prepared(mut db, "SELECT id, k, s FROM u ORDER BY k LIMIT -1 OFFSET 99", [])? == ""
+        // Non-pull typed query (Database.query).
+        let rs = db.query("SELECT id, s FROM u ORDER BY k LIMIT -1 OFFSET 4")?
+        assert rs.rows.len() == 2 && rs.outcome.peak_rows == 6
+        assert rs.rows[0].vals[0] is .Int(1) && rs.rows[0].vals[1] is .Text(a) && a.view_of().eq(b"beta")
+        assert rs.rows[1].vals[0] is .Int(4) && rs.rows[1].vals[1] is .Text(b) && b.view_of().eq(b"alpha")
+        // Early reset mid-scan drops remaining flat values cleanly and re-runs intact.
+        let st = db.prepare("SELECT id, s FROM u ORDER BY k")?
+        let run = try {
+            assert st.step(mut db)? == .Row
+            assert integer_cell(st.column(0)?)? == 2
+            st.reset(mut db)?
+            let seen = 0u64
+            while st.step(mut db)? == .Row { seen += 1 }
+            assert seen == 6
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+        // Prepared INSERT ... SELECT exercises pull=true flat consumer.
+        let ins = db.prepare("INSERT INTO u2 SELECT id, k, s FROM u ORDER BY k LIMIT -1 OFFSET 4")?
+        let ins_run = try { assert ins.step(mut db)? == .Done }
+        checked_finish(move ins, mut db)?
+        if ins_run is .Err(e) { fail e }
+        assert fs_prepared(mut db, "SELECT id, k, s FROM u2 ORDER BY rowid", [])? == "1\t20\tbeta\n4\t20\talpha\n"
+    }
+}
+
+priv fn tk_typed_eq(a: RowSet, b: RowSet) -> bool {
+    if a.rows.len() != b.rows.len() { return false }
+    for i in 0..a.rows.len() {
+        let ra = a.rows[i].vals.view_of()
+        let rb = b.rows[i].vals.view_of()
+        if ra.len != rb.len { return false }
+        for j in 0..ra.len {
+            let same = match ra[j] {
+                .Null => rb[j] is .Null,
+                .Int(x) => rb[j] is .Int(y) && x == y,
+                .Real(x) => rb[j] is .Real(y) && x.to_bits() == y.to_bits(),
+                .Text(x) => rb[j] is .Text(y) && x.view_of().eq(y.view_of()),
+                .Blob(x) => rb[j] is .Blob(y) && x.view_of().eq(y.view_of()),
+            }
+            if !same { return false }
+        }
+    }
+    true
+}
+
+priv fn tk_assert_parity(mut db: Database, sql: str) needs { std.sys.Fs } fails { Error } {
+    assert fast_paths_val(mut db, "PRAGMA bsqlite_fast_paths = 1")? == 1
+    let fast = db.query(sql)?
+    assert fast_paths_val(mut db, "PRAGMA bsqlite_fast_paths = 0")? == 0
+    let slow = db.query(sql)?
+    assert fast_paths_val(mut db, "PRAGMA bsqlite_fast_paths = 1")? == 1
+    assert tk_typed_eq(fast, slow)
+}
+
+test "text and blob ORDER BY routes to topk and matches generic on collations and NULs" {
+    provide { std.sys.MemFs } {
+        {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        assert statement_run(mut db, "CREATE TABLE tx(id INTEGER PRIMARY KEY, s TEXT, b BLOB, v INTEGER)")? == .Done
+        assert statement_run(mut db, "BEGIN")? == .Done
+        let ins = "INSERT INTO tx VALUES(?1, ?2, ?3, ?4)"
+        let samples: Vec<(i64, [u8], [u8], i64)> = [
+            (1, b"", b"", 10),
+            (2, b"\x00", b"\x00", 20),
+            (3, b"a", b"a", 30),
+            (4, b"a\x00", b"a\x00", 40),
+            (5, b"a\x00z", b"a\x00z", 50),
+            (6, b"A\x00a", b"A\x00a", 60),
+            (7, b"a\x00ab", b"a\x00ab", 70),
+            (8, b"abc   ", b"abc   ", 80),
+            (9, b"abc", b"abc", 90),
+            (10, b"abc\t", b"abc\t", 100),
+            (11, b"abc\n", b"abc\n", 110),
+            (12, b"abc \x00 ", b"abc \x00 ", 120),
+            (13, b"abc \x00", b"abc \x00", 130),
+            (14, b"ABC", b"ABC", 140),
+            (15, b"abcdefgh", b"abcdefgh", 150),
+            (16, b"abcdefgh\x00", b"abcdefgh\x00", 160),
+            (17, b"abcdefgh\x00x", b"abcdefgh\x00x", 170),
+            (18, b"ABCDEFGH\x00a", b"ABCDEFGH\x00a", 180),
+            (19, b"abcdefgh   ", b"abcdefgh   ", 190),
+            (20, b"abcdefgh1234", b"abcdefgh1234", 200),
+            (21, b"ABCDEFGH1234", b"ABCDEFGH1234", 210),
+            (22, b"abcdefgh1234\x00z", b"abcdefgh1234\x00z", 220),
+            (23, b"ABCDEFGH1234\x00a", b"ABCDEFGH1234\x00a", 230),
+            (24, b"\xc3\x89", b"\xc3\x89", 240),
+            (25, b"\xc3\xa9", b"\xc3\xa9", 250),
+            (26, b"\xff\x00\x01", b"\xff\x00\x01", 260),
+        ]
+        for (id, sb, bb, v) in samples {
+            run_done_params(mut db, ins, [.Int(id), .Text(own_bytes(sb)), .Blob(own_bytes(bb)), .Int(v)])?
+        }
+        run_done_params(mut db, ins, [.Int(27), .Null, .Null, .Int(270)])?
+        run_done_params(mut db, ins, [.Int(28), .Null, .Null, .Int(280)])?
+        assert statement_run(mut db, "COMMIT")? == .Done
+
+        let queries = [
+            "SELECT id, s FROM tx ORDER BY s",
+            "SELECT id, s FROM tx ORDER BY s DESC",
+            "SELECT id, s FROM tx ORDER BY s NULLS LAST",
+            "SELECT id, s FROM tx ORDER BY s DESC NULLS FIRST",
+            "SELECT id, s FROM tx ORDER BY s COLLATE NOCASE",
+            "SELECT id, s FROM tx ORDER BY s COLLATE NOCASE DESC",
+            "SELECT id, s FROM tx ORDER BY s COLLATE NOCASE DESC NULLS FIRST",
+            "SELECT id, s FROM tx ORDER BY s COLLATE RTRIM",
+            "SELECT id, s FROM tx ORDER BY s COLLATE RTRIM DESC",
+            "SELECT id, s FROM tx ORDER BY s COLLATE RTRIM NULLS LAST",
+            "SELECT s FROM tx ORDER BY s",
+            "SELECT s, s FROM tx ORDER BY s DESC",
+            "SELECT id, b FROM tx ORDER BY b",
+            "SELECT id, b FROM tx ORDER BY b DESC NULLS FIRST",
+            "SELECT id, b FROM tx ORDER BY b COLLATE NOCASE",
+            "SELECT id, b FROM tx ORDER BY b COLLATE RTRIM",
+            "SELECT id, s, v FROM tx ORDER BY s COLLATE NOCASE, v DESC",
+            "SELECT id, s, v FROM tx ORDER BY s COLLATE RTRIM DESC, v ASC",
+            "SELECT id, s FROM tx ORDER BY s LIMIT 7 OFFSET 3",
+            "SELECT id, s FROM tx ORDER BY s DESC NULLS FIRST LIMIT 5 OFFSET 1",
+            "SELECT id, s FROM tx ORDER BY s COLLATE NOCASE LIMIT 10 OFFSET 2",
+            "SELECT id, s FROM tx ORDER BY s COLLATE RTRIM LIMIT 10 OFFSET 2",
+            "SELECT id FROM tx ORDER BY s LIMIT 6",
+            "SELECT id, b FROM tx ORDER BY b LIMIT 8 OFFSET 4",
+            "SELECT id, b FROM tx ORDER BY b COLLATE NOCASE DESC LIMIT 8",
+            "SELECT id, s FROM tx ORDER BY s LIMIT 0",
+            "SELECT id, s FROM tx ORDER BY s LIMIT 5 OFFSET 99",
+            "SELECT DISTINCT s FROM tx ORDER BY s",
+            "SELECT DISTINCT s FROM tx ORDER BY s DESC LIMIT 5 OFFSET 2",
+            "SELECT s, count(*) FROM tx GROUP BY s",
+        ]
+        for sql in queries { tk_assert_parity(mut db, sql)? }
+        }
+        assert b7_route("SELECT id, s FROM tx ORDER BY s")? == "topk"
+        assert b7_route("SELECT s FROM tx ORDER BY s")? == "topk"
+        assert b7_route("SELECT id, b FROM tx ORDER BY b")? == "topk"
+        assert b7_route("SELECT id, s, v FROM tx ORDER BY s, v")? == "topk"
+        assert b7_route("SELECT id FROM tx ORDER BY s LIMIT 6")? == "topk"
+        assert b7_route("SELECT id, s FROM tx ORDER BY s COLLATE NOCASE LIMIT 5")? == "topk"
+        assert b7_route("SELECT id, s FROM tx ORDER BY s COLLATE RTRIM")? == "topk"
+    }
+}
+
+test "mixed storage classes and exact 2^53..2^63 int/real ordering preserve tags" {
+    provide { std.sys.MemFs } {
+        {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        assert statement_run(mut db, "CREATE TABLE mix(id INTEGER PRIMARY KEY, x)")? == .Done
+        assert statement_run(mut db, "BEGIN")? == .Done
+        let ins = "INSERT INTO mix VALUES(?1, ?2)"
+        let vals: Vec<(i64, OwnedVal)> = [
+            (1, .Null),
+            (2, .Real(std.f64.from_bits(0xfff0_0000_0000_0000u64))),
+            (3, .Int(std.i64.MIN)),
+            (4, .Real(-9223372036854775808.0)),
+            (5, .Int(-9007199254740993)),
+            (6, .Int(-9007199254740992)),
+            (7, .Real(-9007199254740992.0)),
+            (8, .Real(-0.0)),
+            (9, .Int(0)),
+            (10, .Real(0.0)),
+            (11, .Int(9007199254740992)),
+            (12, .Real(9007199254740992.0)),
+            (13, .Int(9007199254740993)),
+            (14, .Int(std.i64.MAX - 1)),
+            (15, .Int(std.i64.MAX)),
+            (16, .Real(9223372036854775808.0)),
+            (17, .Real(std.f64.from_bits(0x7ff0_0000_0000_0000u64))),
+            (18, .Text(own_bytes(b""))),
+            (19, .Text(own_bytes(b"0"))),
+            (20, .Text(own_bytes(b"Alpha"))),
+            (21, .Text(own_bytes(b"alpha"))),
+            (22, .Blob(own_bytes(b""))),
+            (23, .Blob(own_bytes(b"0"))),
+            (24, .Blob(own_bytes(b"\xff"))),
+            (25, .Null),
+        ]
+        for (id, v) in move vals {
+            run_done_params(mut db, ins, [.Int(id), move v])?
+        }
+        // Insert a second scrambled table so rows are not already sorted.
+        assert statement_run(mut db, "CREATE TABLE mix2(id INTEGER PRIMARY KEY, x)")? == .Done
+        assert statement_run(mut db, "INSERT INTO mix2 SELECT id, x FROM mix ORDER BY (id * 17) % 25, id")? == .Done
+        assert statement_run(mut db, "COMMIT")? == .Done
+
+        for tbl in ["mix", "mix2"] {
+            for clause in [
+                "ORDER BY x",
+                "ORDER BY x DESC",
+                "ORDER BY x NULLS LAST",
+                "ORDER BY x DESC NULLS FIRST",
+                "ORDER BY x COLLATE NOCASE",
+                "ORDER BY x COLLATE RTRIM DESC",
+                "ORDER BY x LIMIT 10",
+                "ORDER BY x LIMIT 10 OFFSET 5",
+                "ORDER BY x DESC LIMIT 12 OFFSET 3",
+                "ORDER BY x DESC NULLS FIRST LIMIT 8",
+            ] {
+                tk_assert_parity(mut db, "SELECT id, x FROM $tbl $clause")?
+            }
+        }
+        // Verify exact int vs real ordering around 2^63 and -0.0 preservation.
+        let rs = db.query("SELECT id, x FROM mix ORDER BY x")?
+        assert rs.rows.len() == 25
+        assert rs.rows[0].vals[1] is .Null && rs.rows[1].vals[1] is .Null
+        assert rs.rows[8].vals[0] is .Int(8) && rs.rows[8].vals[1] is .Real(nz) && nz.to_bits() == 0x8000_0000_0000_0000u64
+        assert rs.rows[14].vals[0] is .Int(14) && rs.rows[14].vals[1] is .Int(_)
+        assert rs.rows[15].vals[0] is .Int(15) && rs.rows[15].vals[1] is .Int(_)
+        assert rs.rows[16].vals[0] is .Int(16) && rs.rows[16].vals[1] is .Real(_)
+        }
+        assert b7_route("SELECT id, x FROM mix2 ORDER BY x")? == "topk"
+        assert b7_route("SELECT id, x FROM mix2 ORDER BY x LIMIT 5")? == "topk"
+    }
+}
+
+test "long shared-prefix strings exercise MSD radix refinement and sibling run bounds" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        assert statement_run(mut db, "CREATE TABLE pfx(id INTEGER PRIMARY KEY, s TEXT, b BLOB, v INTEGER)")? == .Done
+        assert statement_run(mut db, "BEGIN")? == .Done
+        let ins = "INSERT INTO pfx VALUES(?1, ?2, ?3, ?4)"
+        let head = std.bytes.Bytes.new()
+        for _ in 0..72u64 { head.push_byte('p') }
+        for i in 0..320u64 {
+            let k = (i * 97 + 13) % 320
+            let s = std.bytes.Bytes.new()
+            s.push_bytes(head.view_of())
+            s.push_byte(('a' + ((k / 64) % 5).to_u8()))
+            s.push_byte(('0' + ((k / 8) % 8).to_u8()))
+            s.push_byte(('A' + (k % 8).to_u8()))
+            if k % 4 == 0 { s.push_bytes(b"   ") }
+            if k % 11 == 0 { s.push_byte(0u8); s.push_byte(('z' - (k % 7).to_u8())) }
+            let b = std.bytes.Bytes.new()
+            // Sibling zero-filled prefix runs verify `next_packed_run` stays within `[lo, hi)`.
+            let tag = (i % 3).to_u8()
+            for _ in 0..5u64 { b.push_byte(tag) }
+            for _ in 0..15u64 { b.push_byte(0u8) }
+            b.push_byte((k & 0xff).to_u8())
+            run_done_params(mut db, ins, [.Int(i.to_i64() + 1), .Text(own_bytes(s.view_of())), .Blob(own_bytes(b.view_of())), .Int(((i * 31) % 17).to_i64())])?
+        }
+        assert statement_run(mut db, "COMMIT")? == .Done
+        for sql in [
+            "SELECT id, s FROM pfx ORDER BY s",
+            "SELECT id, s FROM pfx ORDER BY s DESC",
+            "SELECT id, s FROM pfx ORDER BY s COLLATE NOCASE",
+            "SELECT id, s FROM pfx ORDER BY s COLLATE NOCASE DESC",
+            "SELECT id, s FROM pfx ORDER BY s COLLATE RTRIM",
+            "SELECT id, s, v FROM pfx ORDER BY s COLLATE NOCASE, v DESC",
+            "SELECT id, b FROM pfx ORDER BY b",
+            "SELECT id, b FROM pfx ORDER BY b DESC",
+            "SELECT id, s FROM pfx ORDER BY s LIMIT 15 OFFSET 5",
+            "SELECT id, b FROM pfx ORDER BY b LIMIT 15 OFFSET 5",
+            "SELECT id FROM pfx ORDER BY s",
+        ] {
+            tk_assert_parity(mut db, sql)?
+        }
+    }
+}
+
+test "bounded top-K compacts its text arena under reverse-sorted evictions" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        assert statement_run(mut db, "CREATE TABLE rev(id INTEGER PRIMARY KEY, s TEXT)")? == .Done
+        assert statement_run(mut db, "BEGIN")? == .Done
+        let ins = "INSERT INTO rev VALUES(?1, ?2)"
+        let pad = std.bytes.Bytes.new()
+        for _ in 0..180u64 { pad.push_byte('x') }
+        for i in 0..400u64 {
+            let v = 400 - i
+            let d0 = ('0' + (v / 100).to_u8())
+            let d1 = ('0' + ((v / 10) % 10).to_u8())
+            let d2 = ('0' + (v % 10).to_u8())
+            let s = std.bytes.Bytes.new()
+            // Common >8-byte prefix forces comparisons to dereference the compacted arena.
+            s.push_bytes(b"pfx_same_")
+            s.push_byte(d0); s.push_byte(d1); s.push_byte(d2); s.push_byte('_')
+            s.push_bytes(pad.view_of())
+            run_done_params(mut db, ins, [.Int(i.to_i64() + 1), .Text(own_bytes(s.view_of()))])?
+        }
+        assert statement_run(mut db, "COMMIT")? == .Done
+        let rs = db.query("SELECT id, s FROM rev ORDER BY s LIMIT 5 OFFSET 2")?
+        assert rs.rows.len() == 5 && rs.outcome.peak_rows == 7
+        assert rs.rows[0].vals[0] is .Int(398)
+        assert rs.rows[4].vals[0] is .Int(394)
+        tk_assert_parity(mut db, "SELECT id, s FROM rev ORDER BY s LIMIT 5 OFFSET 2")?
+        tk_assert_parity(mut db, "SELECT id FROM rev ORDER BY s LIMIT 5 OFFSET 2")?
+    }
+}
+
+test "empty, single-row, all-null and ResourceLimit budget checks hold without mutating state" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        assert statement_run(mut db, "CREATE TABLE emp(id INTEGER PRIMARY KEY, s TEXT)")? == .Done
+        assert statement_run(mut db, "CREATE TABLE one(id INTEGER PRIMARY KEY, s TEXT)")? == .Done
+        assert statement_run(mut db, "INSERT INTO one VALUES(1, 'solo')")? == .Done
+        assert statement_run(mut db, "CREATE TABLE nulls(id INTEGER PRIMARY KEY, s TEXT)")? == .Done
+        assert statement_run(mut db, "INSERT INTO nulls VALUES(1, NULL),(2, NULL),(3, NULL)")? == .Done
+        for sql in [
+            "SELECT id, s FROM emp ORDER BY s",
+            "SELECT id, s FROM emp ORDER BY s LIMIT 5",
+            "SELECT id, s FROM emp ORDER BY s LIMIT 0",
+            "SELECT id, s FROM one ORDER BY s",
+            "SELECT id, s FROM one ORDER BY s LIMIT 5 OFFSET 2",
+            "SELECT id, s FROM nulls ORDER BY s",
+            "SELECT id, s FROM nulls ORDER BY s DESC NULLS FIRST",
+            "SELECT id, s FROM nulls ORDER BY s LIMIT 2 OFFSET 1",
+        ] {
+            tk_assert_parity(mut db, sql)?
+        }
+        // fast_heap_intern_candidate fails closed on MAX_RETAINED without mutating counters.
+        let h = fast_heap_new(2, 1)
+        h.retained = MAX_RETAINED - 10
+        h.live_bytes = 42
+        h.orig_key_bytes = 77
+        let payload = b"0123456789abcdef"
+        h.keys[h.cap] = FastKey { tag: KEY_TEXT, in_payload: true, off: 0, len: 16, raw_len: 16, word: bytes_prefix_be(payload, 16) }
+        assert (try fast_heap_intern_candidate(mut h, payload, false)) is .Err(.ResourceLimit)
+        assert h.retained == MAX_RETAINED - 10 && h.live_bytes == 42 && h.orig_key_bytes == 77 && h.arena.len() == 0
+        // Inline and trimmed keys still charge orig_key_bytes and fail closed at the limit.
+        let h2 = fast_heap_new(1, 1)
+        let inline_key = b"abcdefgh"
+        h2.keys[h2.cap] = FastKey { tag: KEY_TEXT, in_payload: true, off: 0, len: 8, raw_len: 8, word: bytes_prefix_be(inline_key, 8) }
+        fast_heap_intern_candidate(mut h2, inline_key, false)?
+        fast_heap_copy_row(mut h2, h2.cap, 0)
+        h2.len = 1
+        assert h2.orig_key_bytes == 8 && h2.live_bytes == 0 && h2.retained == 120 && h2.arena.len() == 0
+        h2.keys[h2.cap] = FastKey { tag: KEY_TEXT, in_payload: true, off: 0, len: 0, raw_len: 20, word: 0 }
+        fast_heap_intern_candidate(mut h2, b"", true)?
+        fast_heap_copy_row(mut h2, h2.cap, 0)
+        assert h2.orig_key_bytes == 20 && h2.live_bytes == 0 && h2.retained == 132 && h2.arena.len() == 0
+        h2.retained = MAX_RETAINED
+        h2.keys[h2.cap] = FastKey { tag: KEY_TEXT, in_payload: true, off: 0, len: 1, raw_len: 21, word: bytes_prefix_be(b"a", 1) }
+        assert (try fast_heap_intern_candidate(mut h2, b"a", true)) is .Err(.ResourceLimit)
+        assert h2.retained == MAX_RETAINED && h2.orig_key_bytes == 20 && h2.live_bytes == 0 && h2.arena.len() == 0
+        // admit replacement checks MAX_RETAINED before overwriting retained or root row.
+        let q = b7_order_query(false, .Native, .Binary, 1)
+        let r = Results { rows: [b7_row(1, OwnedVal.Int(100), 1)], distinct: std.SecureMap.with_key<Vec<u8>, u8>(default_hash_key()), cap: 1, retained: MAX_RETAINED, peak: 1, win: WinBuf { hash_key: default_hash_key() } }
+        let big = OutRow { vals: [OwnedVal.Int(2)], keys: [OwnedVal.Int(1)], ord: 2, bytes: 200 }
+        assert (try admit(q, mut r, move big)) is .Err(.ResourceLimit)
+        assert r.retained == MAX_RETAINED && r.rows[0].vals[0] is .Int(1)
+    }
+}
+
+test "ordered scan enforces shared MAX_RETAINED across heap keys, materialization and unbounded sort" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/db", "")?
+            defer Database.close(move db)
+            assert statement_run(mut db, "PRAGMA page_size=65536")? == .Done
+            assert statement_run(mut db, "CREATE TABLE big(id INTEGER PRIMARY KEY, x BLOB)")? == .Done
+            assert statement_run(mut db, "BEGIN")? == .Done
+            let st = db.prepare("INSERT INTO big VALUES(?1, ?2)")?
+            let ins = try {
+                for i in 0..1636u64 {
+                    let b: Vec<u8> = Vec.filled(40_960, 0x41u8)
+                    let v: u64 = 1636 - i
+                    b[0] = (v >> 8).to_u8()
+                    b[1] = (v & 0xff).to_u8()
+                    st.bind(1, .Int(i.to_i64() + 1))?
+                    st.bind(2, .Blob(move b))?
+                    assert st.step(mut db)? == .Done
+                    st.reset(mut db)?
+                }
+            }
+            checked_finish(move st, mut db)?
+            if ins is .Err(e) { fail e }
+            assert statement_run(mut db, "COMMIT")? == .Done
+            // 1635 rows * (80 + 32 + 40960 + 32 + 40960) = 134,174,640 <= MAX_RETAINED.
+            let ok_rs = db.query("SELECT x FROM big ORDER BY x LIMIT 1635")?
+            assert ok_rs.rows.len() == 1635 && ok_rs.outcome.peak_rows == 1635
+            // 1636 rows = 134,256,704 > MAX_RETAINED for both bounded top-K and unbounded sort.
+            assert (try db.query("SELECT x FROM big ORDER BY x LIMIT 1636")) is .Err(.ResourceLimit)
+            assert (try db.query("SELECT x FROM big ORDER BY x LIMIT 2048")) is .Err(.ResourceLimit)
+            assert (try db.query("SELECT x FROM big ORDER BY x")) is .Err(.ResourceLimit)
+            // Projecting only id stays well within MAX_RETAINED.
+            let ids = db.query("SELECT id FROM big ORDER BY x LIMIT 1636")?
+            assert ids.rows.len() == 1636 && ids.outcome.peak_rows == 1636
+        }
+        // Close the exclusive writer before opening a separate read-only pager.
+        assert b7_route("SELECT id FROM big ORDER BY x LIMIT 1636")? == "topk"
+        assert b7_route("SELECT x FROM big ORDER BY x LIMIT 1635")? == "topk"
+        let p: Pager = Pager.open("/db")?
+        defer Pager.close(move p)
+        let s: Schema = load_schema(mut p)?
+        let q: Query = parse_select("SELECT x FROM big ORDER BY x LIMIT 1636")?
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert (try execute(mut p, mut q, s, mut out)) is .Err(.ResourceLimit)
+    }
+}
+
+test "bounded top-K charges RTRIM-stripped text keys at original length" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/db", "")?
+            defer Database.close(move db)
+            assert statement_run(mut db, "PRAGMA page_size=65536")? == .Done
+            assert statement_run(mut db, "CREATE TABLE sp(id INTEGER PRIMARY KEY, x TEXT)")? == .Done
+            assert statement_run(mut db, "BEGIN")? == .Done
+            let st = db.prepare("INSERT INTO sp VALUES(?1, ?2)")?
+            let ins = try {
+                for i in 0..1636u64 {
+                    let s: Vec<u8> = Vec.filled(40_960, 0x20u8)
+                    st.bind(1, .Int(i.to_i64() + 1))?
+                    st.bind(2, .Text(move s))?
+                    assert st.step(mut db)? == .Done
+                    st.reset(mut db)?
+                }
+            }
+            checked_finish(move st, mut db)?
+            if ins is .Err(e) { fail e }
+            assert statement_run(mut db, "COMMIT")? == .Done
+            // 1635 rows * (80 + 32 + 40960 + 32 + 40960) = 134,174,640 <= MAX_RETAINED.
+            {
+                let ok_rs = db.query("SELECT x FROM sp ORDER BY x COLLATE RTRIM LIMIT 1635")?
+                assert ok_rs.rows.len() == 1635 && ok_rs.outcome.peak_rows == 1635
+            }
+            // 1636 rows = 134,256,704 > MAX_RETAINED even when RTRIM trims every byte.
+            assert (try db.query("SELECT x FROM sp ORDER BY x COLLATE RTRIM LIMIT 1636")) is .Err(.ResourceLimit)
+            assert (try db.query("SELECT x FROM sp ORDER BY x COLLATE RTRIM")) is .Err(.ResourceLimit)
+            let ids = db.query("SELECT id FROM sp ORDER BY x COLLATE RTRIM LIMIT 1636")?
+            assert ids.rows.len() == 1636 && ids.outcome.peak_rows == 1636
+        }
+        assert b7_route("SELECT x FROM sp ORDER BY x COLLATE RTRIM LIMIT 1635")? == "topk"
+    }
+}
+
+test "bounded top-K accepts exact MAX_RETAINED and rejects one-byte key excess" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/db", "")?
+            defer Database.close(move db)
+            assert statement_run(mut db, "PRAGMA page_size=65536")? == .Done
+            assert statement_run(mut db, "CREATE TABLE exact(id INTEGER PRIMARY KEY, k TEXT, x BLOB)")? == .Done
+            let st = db.prepare("INSERT INTO exact VALUES(?1, NULL, ?2)")?
+            let ins = try {
+                for batch in 0..8u64 {
+                    assert statement_run(mut db, "BEGIN")? == .Done
+                    for off in 0..512u64 {
+                        let id = (batch * 512 + off).to_i64() + 1
+                        let b: Vec<u8> = Vec.filled(32_624, 0x42u8)
+                        st.bind(1, .Int(id))?
+                        st.bind(2, .Blob(move b))?
+                        assert st.step(mut db)? == .Done
+                        st.reset(mut db)?
+                    }
+                    assert statement_run(mut db, "COMMIT")? == .Done
+                }
+            }
+            checked_finish(move st, mut db)?
+            if ins is .Err(e) { fail e }
+            // 4096 rows * (80 + 32 + 0 + 32 + 32624) = 134,217,728 == MAX_RETAINED.
+            {
+                let exact_rs = db.query("SELECT x FROM exact ORDER BY k LIMIT 4096")?
+                assert exact_rs.rows.len() == 4096 && exact_rs.outcome.peak_rows == 4096
+            }
+            // One-byte inline key pushes retained charge to MAX_RETAINED + 1.
+            assert statement_run(mut db, "UPDATE exact SET k = 'a' WHERE id = 1")? == .Done
+            assert (try db.query("SELECT x FROM exact ORDER BY k LIMIT 4096")) is .Err(.ResourceLimit)
+            // One-byte trailing space still pushes COLLATE RTRIM to MAX_RETAINED + 1.
+            assert statement_run(mut db, "UPDATE exact SET k = ' ' WHERE id = 1")? == .Done
+            assert (try db.query("SELECT x FROM exact ORDER BY k COLLATE RTRIM LIMIT 4096")) is .Err(.ResourceLimit)
+            // Eight-byte inline key is charged in full.
+            assert statement_run(mut db, "UPDATE exact SET k = 'abcdefgh' WHERE id = 1")? == .Done
+            assert (try db.query("SELECT x FROM exact ORDER BY k LIMIT 4096")) is .Err(.ResourceLimit)
+            assert statement_run(mut db, "UPDATE exact SET k = NULL WHERE id = 1")? == .Done
+        }
+        assert b7_route("SELECT x FROM exact ORDER BY k LIMIT 4096")? == "topk"
+    }
+}
+
+test "sort_results matches order_cmp on text, blob, real, mixed and duplicate ordinals" {
+    let rows: Vec<OutRow> = [
+        b7_row(1, OwnedVal.Text(own_bytes(b"beta")), 10),
+        b7_row(2, OwnedVal.Text(own_bytes(b"Alpha")), 10),
+        b7_row(3, OwnedVal.Text(own_bytes(b"alpha   ")), 5),
+        b7_row(4, OwnedVal.Text(own_bytes(b"a\x00z")), 10),
+        b7_row(5, OwnedVal.Text(own_bytes(b"A\x00a")), 10),
+        b7_row(6, OwnedVal.Blob(own_bytes(b"alpha")), 1),
+        b7_row(7, OwnedVal.Null, 2),
+        b7_row(8, OwnedVal.Int(std.i64.MAX), 3),
+        b7_row(9, OwnedVal.Real(9223372036854775808.0), 4),
+        b7_row(10, OwnedVal.Real(-0.0), 6),
+        b7_row(11, OwnedVal.Int(0), 6),
+    ]
+    let checked = 0u64
+    for desc in [false, true] {
+        for nulls in [NullPlacement.Native, .First, .Last] {
+            for coll in [Collation.Binary, .NoCase, .RTrim] {
+                b7_check_sort(b7_order_query(desc, nulls, coll, 1), rows.view_of())
+                checked += 1
+            }
+        }
+    }
+    assert checked == 18 && rows.len() == 11
+}
+
+test "compare_text_slice NOCASE parity with compare_nocase_from8 across lengths and NULs" {
+    let samples: Vec<Vec<u8>> = [
+        own_bytes(b""),
+        own_bytes(b"a"),
+        own_bytes(b"A"),
+        own_bytes(b"\x00"),
+        own_bytes(b"\x00a"),
+        own_bytes(b"\x00Z"),
+        own_bytes(b"abcdefgh"),
+        own_bytes(b"ABCDEFGH"),
+        own_bytes(b"abcdefghI"),
+        own_bytes(b"ABCDEFGHi"),
+        own_bytes(b"abcdefgh\x00z"),
+        own_bytes(b"ABCDEFGH\x00A"),
+        own_bytes(b"abcdefgh\x00"),
+        own_bytes(b"abcdefgh12345678XYZ"),
+        own_bytes(b"ABCDEFGH12345678xyz"),
+        own_bytes(b"abcdefgh12345678XYz!"),
+        own_bytes(b"prefix_0123456789_alpha_ALPHA"),
+        own_bytes(b"PREFIX_0123456789_ALPHA_beta"),
+    ]
+    for i in 0..samples.len() {
+        for j in 0..samples.len() {
+            let a = samples[i].view_of()
+            let b = samples[j].view_of()
+            let got = compare_text_slice(a, b, .NoCase)
+            let want = compare_text(a, b, .NoCase)
+            assert got == want
+            if a.len >= 8 && b.len >= 8 && compare_text(a[0..8], b[0..8], .NoCase) is .Equal &&
+               !has_zero_byte(std.bytes.load_u64_be(a, 0)) && !has_zero_byte(std.bytes.load_u64_be(b, 0)) {
+                assert compare_nocase_from8(a, b) == want
+            }
+        }
+    }
+}
+
+test "unified radix sort matches order_cmp on large MSD runs, all-equal ties, aliases, and NOCASE" {
+    // 96 rows (> MSD_RADIX_MIN=64) exercising MSD radix split, all-equal term-0 run,
+    // duplicate/non-monotonic ordinals, embedded NUL, and multi-column tie-breaks.
+    let rows: Vec<OutRow> = []
+    for i in 0..96u64 {
+        let ord: u64 = ((i * 17) % 19)
+        let s: std.bytes.Bytes = std.bytes.Bytes.new()
+        let grp = i % 6
+        if grp == 0 {
+            s.push_bytes(b"shared_prefix_00000_")
+            s.push_byte(if (i & 1) == 0 { 'A' } else { 'a' })
+            s.push_byte('a' + ((i / 6) % 4).to_u8())
+        } else if grp == 1 {
+            s.push_bytes(b"SHARED_PREFIX_00000_aa")
+        } else if grp == 2 {
+            s.push_bytes(b"shared_prefix_00000_a\x00")
+            s.push_byte('A' + (i % 10).to_u8())
+        } else if grp == 3 {
+            s.push_bytes(b"")
+        } else if grp == 4 {
+            s.push_bytes(b"shared_prefix_00000_z   ")
+        } else {
+            s.push_bytes(b"shared_prefix_00000_z")
+        }
+        rows.push(b7_row2(i.to_i64() + 1, OwnedVal.Text(s.into_vec()), OwnedVal.Int((i % 7).to_i64() - 3), ord))
+    }
+    for desc in [false, true] {
+        for coll in [Collation.Binary, .NoCase, .RTrim] {
+            b7_check_sort(b7_order_query(desc, .Native, coll, 1), rows.view_of())
+            b7_check_sort(b7_order_query(desc, .First, coll, 2), rows.view_of())
+        }
+    }
+    // All-equal term-0 run with > RUN_INSERT_MAX (48) rows and non-monotonic ordinals.
+    let eq_rows: Vec<OutRow> = []
+    for i in 0..72u64 {
+        let ord: u64 = 100 - (i % 23)
+        let k = if (i & 1) == 0 { b"SAME_KEY_12345" } else { b"same_key_12345" }
+        eq_rows.push(b7_row2(i.to_i64() + 1, OwnedVal.Text(own_bytes(k)), OwnedVal.Int((i * 13 % 11).to_i64()), ord))
+    }
+    b7_check_sort(b7_order_query(false, .Native, .NoCase, 1), eq_rows.view_of())
+    b7_check_sort(b7_order_query(true, .Native, .NoCase, 1), eq_rows.view_of())
+    b7_check_sort(b7_order_query(false, .Native, .NoCase, 2), eq_rows.view_of())
+    b7_check_sort(b7_order_query(true, .Native, .NoCase, 2), eq_rows.view_of())
+
+    // End-to-end SQLite-parity check for ORDER BY alias, DISTINCT, NOCASE, and TOP-K.
+    provide { std.sys.MemFs } {
+        let ddl = "CREATE TABLE oa(a INTEGER PRIMARY KEY, b INTEGER, c TEXT);"
+        ddl.push("INSERT INTO oa VALUES(1,50,'Beta'),(2,10,'alpha'),(3,50,'ALPHA'),(4,30,''),(5,20,NULL),(6,40,'a' || char(0) || 'Z'),(7,40,'A' || char(0) || 'a'),(8,10,'long_prefix_12345_B'),(9,10,'LONG_PREFIX_12345_a');")
+        let _ = write_test_script(ddl)?
+        assert write_test_script("SELECT a, c || '_x' AS cx FROM oa WHERE c IS NOT NULL AND a <= 4 ORDER BY cx LIMIT 3")? ==
+            "3\tALPHA_x\n1\tBeta_x\n4\t_x\n"
+        assert write_test_script("SELECT a, c FROM oa ORDER BY c COLLATE NOCASE, a ASC")? ==
+            write_test_script("SELECT a, c FROM oa ORDER BY c || '' COLLATE NOCASE, a ASC")?
+        assert write_test_script("SELECT a, c FROM oa ORDER BY c COLLATE NOCASE DESC LIMIT 5")? ==
+            write_test_script("SELECT a, c FROM oa ORDER BY c || '' COLLATE NOCASE DESC LIMIT 5")?
+        assert write_test_script("SELECT DISTINCT b FROM oa ORDER BY b DESC LIMIT 3")? ==
+            "50\n40\n30\n"
+        assert write_test_script("SELECT a, b FROM oa ORDER BY b DESC, a ASC LIMIT 4 OFFSET 1")? ==
+            "3\t50\n6\t40\n7\t40\n4\t30\n"
+        // Shared projection accounting parity: account_proj_mult enforces stepped MAX_BUFFERED_RECORD.
+        let d: u64 = MAX_BUFFERED_RECORD - 5
+        let rb: u64 = 80
+        assert (try account_proj_mult(true, 6, 1, mut d, mut rb)) is .Err(.ResourceLimit)
+        assert d == MAX_BUFFERED_RECORD - 5 && rb == 80
+        account_proj_mult(false, 6, 3, mut d, mut rb)?
+        assert rb == 80 + 3 * (32 + 6)
+    }
+}
+
+test "fast topk validates q.need on filtered rows and falls back past LOCAL_FIELDS" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(score INT, v INT); INSERT INTO t VALUES(3, 9223372036854775807);")?
+        let hit_sql = "SELECT v FROM t WHERE score >= 1 AND score <= 2 ORDER BY score LIMIT 1"
+        assert b7_route(hit_sql)? == "topk"
+        let _ = write_test_script("CREATE TABLE wide(c0 INT, c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, c6 INT, c7 INT, c8 INT, c9 INT, c10 INT, c11 INT, c12 INT, c13 INT, c14 INT, c15 INT, c16 INT, c17 INT, c18 INT, c19 INT, c20 INT, c21 INT, c22 INT, c23 INT, c24 INT, c25 INT, c26 INT, c27 INT, c28 INT, c29 INT, c30 INT, c31 INT, c32 INT, c33 INT); INSERT INTO wide(c0, c33) VALUES(1, 7);")?
+        let wide_sql = "SELECT c33 FROM wide WHERE c0 >= 1 ORDER BY c0 LIMIT 1"
+        assert b7_route(wide_sql)? == "generic"
+        let p: Pager = Pager.open("/db")?
+        let s: Schema = load_schema(mut p)?
+        let .Some(ti) = s.table_index("t") else { Pager.close(move p); fail Error.NotFound }
+        let root: u64 = s.tables[ti].root.to_u64()
+        Pager.close(move p)
+        let file: Vec<u8> = try { std.sys.Fs.read("/db")? } catch { _ => fail Error.Io }
+        let ps: u64 = ((file[16].to_u64() << 8) | file[17].to_u64())
+        let base: u64 = (root - 1) * ps
+        assert file[base] == PAGE_LEAF_TABLE
+        assert ((file[base + 3].to_u64() << 8) | file[base + 4].to_u64()) == 1
+        let cell: u64 = base + ((file[base + 8].to_u64() << 8) | file[base + 9].to_u64())
+        assert file[cell] == 0x0c && file[cell + 1] == 1
+        assert file[cell + 2] == 0x03 && file[cell + 3] == 0x01 && file[cell + 4] == 0x06
+        // Truncate the payload from 12 to 8 bytes: header 03 01 06, score=3, only 4 of v's 8 bytes.
+        file[cell] = 0x08
+        file[cell + 5] = 0x03
+        file[cell + 6] = 0x00
+        file[cell + 7] = 0x00
+        file[cell + 8] = 0x00
+        file[cell + 9] = 0x00
+        try { std.sys.Fs.write("/db", file)? } catch { _ => fail Error.Io }
+        let db = Database.open("/db")?
+        defer Database.close(move db)
+        assert fs_query_mode(mut db, true, wide_sql)? == "7\n"
+        assert fs_query_mode(mut db, false, wide_sql)? == "7\n"
+        for fast in [true, false] {
+            assert (try fs_query_mode(mut db, fast, hit_sql)) is .Err(.Corrupt)
+            assert fs_query_mode(mut db, fast, "SELECT score FROM t WHERE score >= 1 AND score <= 2 ORDER BY score LIMIT 1")? == ""
+        }
+    }
+}

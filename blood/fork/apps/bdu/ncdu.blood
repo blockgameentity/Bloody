@@ -1,0 +1,367 @@
+/// Interoperable `ncdu` JSON export v1 streaming writer and zero-DOM iterative importer.
+namespace bdu
+
+pub const NCDU_MAX_DEPTH: u64 = 4096u64
+
+/// The largest `-f` export bdu reads. A real ncdu export of a whole disk is far smaller, and an
+/// unbounded device or pipe (`/dev/zero`, `yes |`) must fail at a known point rather than grow
+/// memory until the allocator traps.
+pub const NCDU_MAX_IMPORT_BYTES: u64 = 268_435_456u64
+
+pub struct NcduError { msg: str, at: u64 }
+priv fn exclude_label(e: ExcludeKind) -> str {
+    match e {
+        ExcludeKind.None => "", ExcludeKind.Pattern => "pattern", ExcludeKind.OtherFs => "otherfs",
+        ExcludeKind.KernFs => "kernfs", ExcludeKind.Firmlink => "frmlink", ExcludeKind.CacheTag => "cache",
+        ExcludeKind.Cycle => "cycle",
+    }
+}
+
+priv fn parse_exclude_label(s: str) -> ExcludeKind {
+    if s == "pattern" { ExcludeKind.Pattern } else if s == "otherfs" { ExcludeKind.OtherFs }
+    else if s == "kernfs" { ExcludeKind.KernFs } else if s == "frmlink" { ExcludeKind.Firmlink }
+    else if s == "cache" { ExcludeKind.CacheTag } else if s == "cycle" { ExcludeKind.Cycle } else { ExcludeKind.None }
+}
+
+priv fn push_entry_obj(t: Tree, id: NodeId, mut out: std.bytes.Bytes) {
+    push_entry_obj_named(t, id, .None, mut out)
+}
+
+/// One ncdu entry object. `name_override` names the entry when the tree's own name is the whole
+/// scanned path (a single-file root), whose export needs the bare basename; both forms carry the
+/// exact bytes, never a lossy `str` rendering.
+priv fn push_entry_obj_named(t: Tree, id: NodeId, name_override: Option<[u8]>, mut out: std.bytes.Bytes) {
+    let n: Node = t.nodes[id.raw.to_u64()]
+    let kind: EntryKind = n.flags.kind()
+    out.push_str("{\"name\":")
+    match name_override {
+        .Some(name) => push_json_raw_bytes(mut out, name),
+        .None => t.names.push_json_raw_into(n.name_off, n.name_len, mut out),
+    }
+    let (asize, dsize, mtime) = if kind is EntryKind.Dir {
+        let dm: DirMeta = t.dirs[n.aux.to_u64()]
+        (dm.own_asize, dm.own_dsize, dm.mtime)
+    } else if n.flags.has(FLAG_HARDLINK) {
+        // ncdu v1 gives every name of a hardlinked inode its real size and dedups by `ino` on
+        // import. Writing the zeroed non-owner size would lose the bytes whenever a non-owner
+        // happens to be serialized before the credited path.
+        let rec: HardlinkRec = t.hl.recs[n.aux.to_u64()]
+        (rec.asize, rec.dsize, if rec.has_mtime { rec.mtime } else { 0 })
+    } else {
+        (n.asize, n.dsize, n.aux.to_i64())
+    }
+    if asize > 0u64 { push_kv_u64(mut out, "asize", asize) }
+    if dsize > 0u64 { push_kv_u64(mut out, "dsize", dsize) }
+    if mtime > 0i64 { push_kv_u64(mut out, "mtime", mtime.to_u64()) }
+    if kind is EntryKind.Dir {
+        let dev: u64 = t.devs[t.dirs[n.aux.to_u64()].dev_idx.to_u64()]
+        if id == ROOT_ID || dev != 0u64 { push_kv_u64(mut out, "dev", dev) }
+    } else {
+        if !(kind is EntryKind.File) { out.push_str(",\"notreg\":true") }
+        if kind is EntryKind.Symlink { out.push_str(",\"symlink\":true") }
+        if n.flags.has(FLAG_HARDLINK) {
+            let rec: HardlinkRec = t.hl.recs[n.aux.to_u64()]
+            push_kv_u64(mut out, "ino", rec.ino); out.push_str(",\"hlnkc\":true")
+            let nl: u32 = if rec.nlink > 1u32 { rec.nlink } else { rec.seen }
+            if nl > 1u32 { push_kv_u64(mut out, "nlink", nl.to_u64()) }
+        }
+    }
+    if n.flags.has(FLAG_READ_ERR) { out.push_str(",\"read_error\":true") }
+    let excl: ExcludeKind = n.flags.exclude()
+    if !(excl is ExcludeKind.None) { push_kv_str(mut out, "excluded", exclude_label(excl)) }
+    out.push_byte(125u8)
+}
+
+@derive(Copy)
+priv struct ExportFrame { priv next_child: u64, priv end_child: u64 }
+pub struct ExportCursor { stack: Vec<ExportFrame>, done: bool }
+pub fn ExportCursor.start(tree: Tree, timestamp: i64, mut out: std.bytes.Bytes) -> ExportCursor {
+    // The export states this build's own version, the same single source `--version` prints.
+    out.push_str("[1,0,{\"progname\":\"bdu\",\"progver\":\"${VERSION_TRIPLE}\",\"timestamp\":")
+    out.push_i64(timestamp); out.push_str("},")
+    if !tree.is_dir(ROOT_ID) {
+        // ncdu v1 requires the top-level entry (`[3]`) to be a directory array; a bare file
+        // object is rejected with "Top-level item must be a directory." Wrap the file in its
+        // parent directory so `ncdu -f` and `bdu -f` both accept a single-file export.
+        let flavor: std.path.PathFlavor = std.path.host_flavor()
+        // Split the root's own bytes, never its lossy rendering: the wrapper directory and the
+        // leaf both keep the exact bytes the filesystem holds.
+        let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tree.root_path.len + 8u64)
+        tree.push_root_raw_into(mut raw)
+        let root: [u8] = raw.view_of()
+        let (leaf_start, leaf_end, parent_end) = single_root_bounds(root, flavor)
+        let leaf: [u8] = if leaf_end > leaf_start { root[leaf_start..leaf_end] } else { root }
+        out.push_byte(91u8); out.push_str("{\"name\":")
+        if parent_end == 0u64 { out.push_str("\".\"") } else { push_json_raw_bytes(mut out, root[0..parent_end]) }
+        out.push_byte(125u8); out.push_byte(44u8)
+        push_entry_obj_named(tree, ROOT_ID, .Some(leaf), mut out)
+        out.push_str("]]\n")
+        return ExportCursor { stack: [], done: true }
+    }
+    let rdm: DirMeta = tree.dirs[0]
+    let rs: u64 = rdm.child_start.to_u64()
+    out.push_byte(91u8); push_entry_obj(tree, ROOT_ID, mut out)
+    ExportCursor { stack: [ExportFrame { next_child: rs, end_child: rs + rdm.child_len.to_u64() }], done: false }
+}
+
+pub fn fill_export_chunk(mut cur: ExportCursor, tree: Tree, mut out: std.bytes.Bytes, limit_bytes: u64) -> bool {
+    while !cur.done {
+        if limit_bytes > 0u64 && out.len() >= limit_bytes { return true }
+        if cur.stack.len() == 0u64 { out.push_str("]\n"); cur.done = true; return out.len() > 0u64 }
+        let top_i: u64 = cur.stack.len() - 1u64
+        let next: u64 = cur.stack[top_i].next_child
+        if next >= cur.stack[top_i].end_child {
+            out.push_byte(93u8)
+            let _ = try { cur.stack.pop()? } catch { NotFound {} => break }
+            continue
+        }
+        cur.stack[top_i].next_child = next + 1u64
+        let cid: NodeId = tree.children[next]
+        if tree.is_deleted(cid) { continue }
+        out.push_byte(44u8)
+        if tree.is_dir(cid) {
+            let dm: DirMeta = tree.dirs[tree.nodes[cid.raw.to_u64()].aux.to_u64()]
+            let cs: u64 = dm.child_start.to_u64()
+            out.push_byte(91u8); push_entry_obj(tree, cid, mut out)
+            cur.stack.push(ExportFrame { next_child: cs, end_child: cs + dm.child_len.to_u64() })
+        } else { push_entry_obj(tree, cid, mut out) }
+    }
+    out.len() > 0u64
+}
+
+pub fn export_ncdu_to_os(tree: Tree, timestamp: i64, path: std.path.OsPath) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.io.STDOUT_BUFFER_BYTES + 1024u64)
+    let cur: ExportCursor = ExportCursor.start(tree, timestamp, mut chunk)
+    if path.is_dash() {
+        while !cur.done || chunk.len() > 0u64 {
+            let _ = fill_export_chunk(mut cur, tree, mut chunk, std.io.STDOUT_BUFFER_BYTES)
+            if chunk.len() > 0u64 {
+                let ok: bool = write_stdout_bytes(chunk.view_of())?
+                chunk.clear()
+                if !ok { return }
+            }
+        }
+        return
+    }
+    let fd: std.os.Fd = std.sys.Fs.open_os(path, std.sys.OpenHow.Truncate)?
+    defer std.sys.close_quiet(move fd)
+    while !cur.done || chunk.len() > 0u64 {
+        let _ = fill_export_chunk(mut cur, tree, mut chunk, std.io.STDOUT_BUFFER_BYTES)
+        if chunk.len() > 0u64 { std.sys.Fs.write_all(fd, chunk.view_of())?; chunk.clear() }
+    }
+}
+
+priv fn export_ncdu_to(tree: Tree, timestamp: i64, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    export_ncdu_to_os(tree, timestamp, std.path.OsPath.from_str(path))?
+}
+
+priv fn j_expect(d: [u8], mut at: u64, want: u8) fails { std.json.Bad } {
+    at = std.json.skip_ws(d, at)
+    if at >= d.len || d[at] != want { fail std.json.Bad { at, field: .None, expected: "unexpected token", found: std.json.Token.Other } }
+    at += 1u64
+}
+
+priv fn j_mtime(d: [u8], mut at: u64) -> i64 fails { std.json.Bad } {
+    let s: u64 = std.json.skip_ws(d, at)
+    if s < d.len && d[s] == 45u8 { std.Json.from_json<i64>(d, mut at)? }
+    else { let v: u64 = std.Json.from_json<u64>(d, mut at)?; if v > 0x7FFF_FFFF_FFFF_FFFFu64 { 0x7FFF_FFFF_FFFF_FFFFi64 } else { v.to_i64() } }
+}
+priv struct ParsedMeta {
+    /// Raw name bytes: an ncdu export names an entry by the exact bytes the filesystem holds, and
+    /// one of them need not be UTF-8. Only `str` renderings escape or replace them.
+    priv name: std.bytes.Bytes, priv asize: u64, priv dsize: u64,
+    priv mtime: i64, priv has_mtime: bool, priv dev: u64, priv has_dev: bool,
+    priv ino: u64, priv nlink: u32, priv hlnkc: bool, priv notreg: bool, priv is_symlink: bool, priv read_err: bool, priv excl: ExcludeKind,
+}
+priv fn validate_entry_name(name: std.bytes.Bytes, at: u64) fails { std.json.Bad } {
+    if name.len() == 0u64 { fail std.json.Bad { at, field: .Some("name"), expected: "non-empty entry name", found: std.json.Token.Str } }
+    for i in 0..name.len() { if name.byte(i) == 0u8 { fail std.json.Bad { at, field: .Some("name"), expected: "entry name without NUL byte", found: std.json.Token.Str } } }
+}
+priv fn meta_leaf_kind(m: ParsedMeta) -> EntryKind { if m.is_symlink { EntryKind.Symlink } else if m.notreg { EntryKind.Other } else { EntryKind.File } }
+
+/// The tree an export's root names: the raw bytes ride in `root_raw` and in the root node's
+/// own name (so `--paths-only`, `-o` and `--json` all write them exactly) while `root_path` is
+/// their UTF-8 rendering, so every `str` layer — the header, `--json`'s `"root"` — stays valid
+/// UTF-8 even when the export's root name is not.
+priv fn tree_for_root(name: std.bytes.Bytes, dev: u64, dsize: u64, asize: u64, mtime: i64) -> Tree {
+    let n: u64 = name.len()
+    let display: str = bytes_to_str_lossy(name, 0u64, n)
+    let t: Tree = Tree.new(display, display, dev, dsize, asize, mtime)
+    t.set_root_raw(name.view_of())
+    t
+}
+
+/// Byte bounds of a single-file root's own name: `(leaf_start, leaf_end, parent_end)`. The
+/// parent is `root[0..parent_end]` (empty means `"."`), the way `std.path.parent_in` /
+/// `file_name_in` split the same path, but over the exact bytes.
+priv fn single_root_bounds(root: [u8], flavor: std.path.PathFlavor) -> (u64, u64, u64) {
+    let floor: u64 = match flavor {
+        std.path.PathFlavor.Posix => 0u64,
+        std.path.PathFlavor.Windows => std.path.parse_win_prefix(root).root_end,
+    }
+    let end: u64 = root.len
+    while end > floor && std.path.is_sep_in(flavor, root[end - 1u64]) { end -= 1u64 }
+    let start: u64 = end
+    while start > floor && !std.path.is_sep_in(flavor, root[start - 1u64]) { start -= 1u64 }
+    let parent_end: u64 = if start == 0u64 {
+        0u64
+    } else if start <= floor {
+        floor
+    } else {
+        let pe: u64 = start - 1u64
+        while pe > floor && std.path.is_sep_in(flavor, root[pe - 1u64]) { pe -= 1u64 }
+        if pe == floor && floor == 0u64 { 1u64 } else { pe }
+    }
+    (start, end, parent_end)
+}
+
+priv fn parse_meta_obj(d: [u8], mut at: u64) -> ParsedMeta fails { std.json.Bad } {
+    j_expect(d, mut at, 123u8)?
+    let m = ParsedMeta {
+        name: std.bytes.Bytes.new(), asize: 0, dsize: 0, mtime: 0, has_mtime: false,
+        dev: 0, has_dev: false, ino: 0, nlink: 1, hlnkc: false, notreg: false,
+        is_symlink: false, read_err: false, excl: .None,
+    }
+    at = std.json.skip_ws(d, at)
+    if at < d.len && d[at] == 125u8 { at += 1u64; validate_entry_name(m.name, at)?; return m }
+    loop {
+        let key: str = std.json.get_str(d, mut at)?
+        j_expect(d, mut at, 58u8)?
+        // A name is raw bytes in an ncdu export (2.9 writes a non-UTF-8 name as it is), so the
+        // byte-preserving decoder is the one that can read every export; display layers escape
+        // or replace the bytes they cannot show.
+        if key == "name" { m.name = std.json.get_str_bytes(d, mut at)? }
+        else if key == "asize" { m.asize = std.Json.from_json<u64>(d, mut at)? }
+        else if key == "dsize" { m.dsize = std.Json.from_json<u64>(d, mut at)? }
+        else if key == "mtime" {
+            m.mtime = j_mtime(d, mut at)?
+            m.has_mtime = true
+        }
+        else if key == "dev" { m.dev = std.Json.from_json<u64>(d, mut at)?; m.has_dev = true }
+        else if key == "ino" { m.ino = std.Json.from_json<u64>(d, mut at)? }
+        else if key == "nlink" { m.nlink = clamp_nlink_u32(std.Json.from_json<u64>(d, mut at)?) }
+        else if key == "hlnkc" { m.hlnkc = std.Json.from_json<bool>(d, mut at)? }
+        else if key == "notreg" { m.notreg = std.Json.from_json<bool>(d, mut at)? }
+        else if key == "symlink" { m.is_symlink = std.Json.from_json<bool>(d, mut at)? }
+        else if key == "mode" { if (std.Json.from_json<u64>(d, mut at)? & 0xF000u64) == 0xA000u64 { m.is_symlink = true } }
+        else if key == "read_error" { m.read_err = std.Json.from_json<bool>(d, mut at)? }
+        else if key == "excluded" { m.excl = parse_exclude_label(std.json.get_str(d, mut at)?) }
+        else { std.json.skip_value(d, mut at)? }
+        at = std.json.skip_ws(d, at)
+        if at < d.len && d[at] == 125u8 { at += 1u64; break }
+        j_expect(d, mut at, 44u8)?
+    }
+    validate_entry_name(m.name, at)?
+    m
+}
+
+priv struct ImportFrame { priv dir_node: NodeId, priv dev: u64, priv sum_d: u64, priv sum_a: u64, priv sum_items: u64, priv excluded: bool, priv kids: Vec<NodeId> }
+priv fn add_imported_leaf(mut tree: Tree, parent_id: NodeId, parent_dev: u64, fm: ParsedMeta) -> (NodeId, u64, u64, u64) {
+    let (noff, nlen) = tree.names.push_bytes(fm.name.view_of()); let is_excl: bool = !(fm.excl is ExcludeKind.None); let kind: EntryKind = meta_leaf_kind(fm)
+    let is_hl: bool = !is_excl && (fm.hlnkc || fm.nlink > 1u32) && fm.ino != 0u64
+    let ef: u16 = (if fm.read_err { FLAG_READ_ERR } else { 0u16 }) | (if is_hl { FLAG_HARDLINK } else { 0u16 })
+    let cid: NodeId = NodeId { raw: tree.nodes.len().to_u32() }; let od: u64 = if is_excl { 0u64 } else { fm.dsize }; let oa: u64 = if is_excl { 0u64 } else { fm.asize }
+    tree.nodes.push(Node { dsize: od, asize: oa, parent: parent_id, aux: clamp_mtime_u32(fm.mtime), name_off: noff, name_len: nlen, flags: pack_flags(kind, fm.excl, ef) })
+    if fm.read_err { tree.error_count += 1u64 }
+    if is_excl { tree.excluded_count += 1u64; return (cid, 0u64, 0u64, 0u64) }
+    match kind { EntryKind.File => { tree.file_count += 1u64 }, EntryKind.Symlink => { tree.symlink_count += 1u64 }, EntryKind.Dir | EntryKind.Other => () }
+    if is_hl {
+        let dev_idx: u32 = tree.intern_dev(if fm.has_dev { fm.dev } else { parent_dev })
+        let rid: HardlinkId = tree.hl.get_or_insert(dev_idx, fm.ino, if fm.nlink > 1u32 { fm.nlink } else { 2u32 }, od, oa)
+        tree.nodes[cid.raw.to_u64()].aux = rid.raw
+        if fm.has_mtime && !tree.hl.recs[rid.raw.to_u64()].has_mtime {
+            tree.hl.recs[rid.raw.to_u64()].has_mtime = true
+            tree.hl.recs[rid.raw.to_u64()].mtime = fm.mtime
+        }
+        if !credit_hardlink_batched(mut tree, rid, cid, parent_id) { return (cid, 0u64, 0u64, 1u64) }
+    }
+    (cid, od, oa, 1u64)
+}
+
+pub fn import_ncdu(data: [u8]) -> Tree fails { NcduError } {
+    try { import_ncdu_inner(data)? } catch { std.json.Bad { at, expected, .. } => fail NcduError { msg: expected, at } }
+}
+
+priv fn import_ncdu_inner(data: [u8]) -> Tree fails { std.json.Bad } {
+    let at: u64 = 0u64
+    j_expect(data, mut at, 91u8)?
+    if std.Json.from_json<u64>(data, mut at)? != 1u64 { fail std.json.Bad { at, field: .None, expected: "unsupported ncdu version", found: std.json.Token.Number } }
+    j_expect(data, mut at, 44u8)?; let _ = std.Json.from_json<u64>(data, mut at)?
+    j_expect(data, mut at, 44u8)?; at = std.json.skip_ws(data, at)
+    if at >= data.len || data[at] != 123u8 { fail std.json.Bad { at, field: .None, expected: "ncdu metadata object", found: std.json.Token.Other } }
+    std.json.skip_value(data, mut at)?
+    j_expect(data, mut at, 44u8)?; at = std.json.skip_ws(data, at)
+    if at >= data.len { fail std.json.Bad { at, field: .None, expected: "unexpected eof", found: std.json.Token.End } }
+    if data[at] == 123u8 {
+        let rm: ParsedMeta = parse_meta_obj(data, mut at)?; let is_excl: bool = !(rm.excl is ExcludeKind.None); let rk: EntryKind = meta_leaf_kind(rm)
+        let t: Tree = tree_for_root(rm.name, rm.dev, if is_excl { 0u64 } else { rm.dsize }, if is_excl { 0u64 } else { rm.asize }, rm.mtime)
+        t.nodes[0].flags = pack_flags(rk, rm.excl, if rm.read_err { FLAG_READ_ERR } else { 0u16 }); t.dir_count = 0u64
+        if rm.read_err { t.error_count = 1u64 }
+        if is_excl { t.excluded_count = 1u64 } else if rk is EntryKind.File { t.file_count = 1u64 } else if rk is EntryKind.Symlink { t.symlink_count = 1u64 }
+        j_expect(data, mut at, 93u8)?; at = std.json.skip_ws(data, at)
+        if at != data.len { fail std.json.Bad { at, field: .None, expected: "end of input", found: std.json.Token.Other } }
+        return t
+    }
+    j_expect(data, mut at, 91u8)?
+    let root_m: ParsedMeta = parse_meta_obj(data, mut at)?
+    let root_excl: bool = !(root_m.excl is ExcludeKind.None)
+    let tree: Tree = tree_for_root(root_m.name, root_m.dev, if root_excl { 0u64 } else { root_m.dsize }, if root_excl { 0u64 } else { root_m.asize }, root_m.mtime)
+    tree.nodes[0].flags = pack_flags(EntryKind.Dir, root_m.excl, if root_m.read_err { FLAG_READ_ERR } else { 0u16 })
+    if root_m.read_err { tree.error_count = 1u64 }
+    if root_excl { tree.excluded_count = 1u64; tree.dirs[0].scan_state = SCAN_DONE }
+    let stack: Vec<ImportFrame> = [ImportFrame { dir_node: ROOT_ID, dev: root_m.dev, sum_d: 0u64, sum_a: 0u64, sum_items: 0u64, excluded: root_excl, kids: [] }]
+    while stack.len() > 0u64 {
+        at = std.json.skip_ws(data, at)
+        if at < data.len && data[at] == 93u8 {
+            at += 1u64
+            let fr: ImportFrame = try { stack.pop()? } catch { NotFound {} => break }
+            if !fr.excluded {
+                let cs: u32 = tree.children.len().to_u32()
+                tree.children.reserve(fr.kids.len())
+                for i in 0..fr.kids.len() { tree.children.push(fr.kids[i]) }
+                let ni: u64 = fr.dir_node.raw.to_u64(); let di: u64 = tree.nodes[ni].aux.to_u64()
+                tree.dirs[di].child_start = cs; tree.dirs[di].child_len = fr.kids.len().to_u32(); tree.dirs[di].scan_state = SCAN_DONE
+                if fr.sum_items > 0u64 || fr.sum_d > 0u64 || fr.sum_a > 0u64 {
+                    tree.nodes[ni].dsize = add_sat(tree.nodes[ni].dsize, fr.sum_d); tree.nodes[ni].asize = add_sat(tree.nodes[ni].asize, fr.sum_a); tree.dirs[di].items = add_sat(tree.dirs[di].items, fr.sum_items)
+                    if stack.len() > 0u64 {
+                        let pi: u64 = stack.len() - 1u64
+                        stack[pi].sum_d = add_sat(stack[pi].sum_d, fr.sum_d); stack[pi].sum_a = add_sat(stack[pi].sum_a, fr.sum_a); stack[pi].sum_items = add_sat(stack[pi].sum_items, fr.sum_items)
+                    }
+                }
+            }
+            continue
+        }
+        j_expect(data, mut at, 44u8)?; at = std.json.skip_ws(data, at)
+        if at >= data.len { fail std.json.Bad { at, field: .None, expected: "unexpected eof", found: std.json.Token.End } }
+        let ti: u64 = stack.len() - 1u64; let parent_id: NodeId = stack[ti].dir_node; let parent_dev: u64 = stack[ti].dev; let parent_excl: bool = stack[ti].excluded
+        if data[at] == 91u8 {
+            if stack.len() >= NCDU_MAX_DEPTH { fail std.json.Bad { at, field: .None, expected: "ncdu directory nesting exceeds 4096 levels", found: std.json.Token.Other } }
+            at += 1u64
+            let dm: ParsedMeta = parse_meta_obj(data, mut at)?
+            if parent_excl { stack.push(ImportFrame { dir_node: ROOT_ID, dev: parent_dev, sum_d: 0u64, sum_a: 0u64, sum_items: 0u64, excluded: true, kids: [] }); continue }
+            let dev: u64 = if dm.has_dev { dm.dev } else { parent_dev }
+            let (noff, nlen) = tree.names.push_bytes(dm.name.view_of())
+            let is_excl: bool = !(dm.excl is ExcludeKind.None)
+            let cid: NodeId = NodeId { raw: tree.nodes.len().to_u32() }
+            let didx: u32 = tree.dirs.len().to_u32()
+            let od: u64 = if is_excl { 0u64 } else { dm.dsize }
+            let oa: u64 = if is_excl { 0u64 } else { dm.asize }
+            tree.nodes.push(Node { dsize: od, asize: oa, parent: parent_id, aux: didx, name_off: noff, name_len: nlen, flags: pack_flags(EntryKind.Dir, dm.excl, if dm.read_err { FLAG_READ_ERR } else { 0u16 }) })
+            tree.dirs.push(DirMeta { node: cid, child_start: 0u32, child_len: 0u32, hl_stamp: 0u32, items: 0u64, mtime: dm.mtime, own_dsize: od, own_asize: oa, dev_idx: tree.intern_dev(dev), scan_state: if is_excl { SCAN_DONE } else { SCAN_SCANNING } })
+            stack[ti].kids.push(cid)
+            if dm.read_err { tree.error_count += 1u64 }
+            if is_excl { tree.excluded_count += 1u64 } else { tree.dir_count += 1u64; stack[ti].sum_d = add_sat(stack[ti].sum_d, od); stack[ti].sum_a = add_sat(stack[ti].sum_a, oa); stack[ti].sum_items += 1u64 }
+            stack.push(ImportFrame { dir_node: cid, dev, sum_d: 0u64, sum_a: 0u64, sum_items: 0u64, excluded: is_excl, kids: [] })
+        } else {
+            let fm: ParsedMeta = parse_meta_obj(data, mut at)?
+            if parent_excl { continue }
+            let (cid, dd, da, di_cnt) = add_imported_leaf(mut tree, parent_id, parent_dev, fm)
+            stack[ti].kids.push(cid)
+            stack[ti].sum_d = add_sat(stack[ti].sum_d, dd); stack[ti].sum_a = add_sat(stack[ti].sum_a, da); stack[ti].sum_items += di_cnt
+        }
+    }
+    j_expect(data, mut at, 93u8)?; at = std.json.skip_ws(data, at)
+    if at != data.len { fail std.json.Bad { at, field: .None, expected: "end of input", found: std.json.Token.Other } }
+    tree.finalize_hardlinks()
+    tree
+}

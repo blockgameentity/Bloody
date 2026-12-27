@@ -1,0 +1,230 @@
+/// Parquet V2 `DELTA_BINARY_PACKED` integer decoder and fast 8-wide unpacker.
+namespace parquet
+
+@inline(always)
+@overflow(wrap)
+priv fn unpack8_fast(src: [u8], sp: u64, bw: u64, mut dst: [u32], dp: u64) {
+    if bw <= 7 { unpack8_le7(src, sp, bw, mut dst, dp) }
+    else if bw == 8 { unpack8_w8(src, sp, mut dst, dp) }
+    else if bw == 12 { unpack8_w12(src, sp, mut dst, dp) }
+    else if bw == 16 { unpack8_w16(src, sp, mut dst, dp) }
+    else { unpack8_u32(src, sp, bw, mut dst, dp) }
+}
+
+/// Walk every block and miniblock header after the first value, checking bit widths and payload
+/// bounds without unpacking. A miniblock of width 0 has no payload, so a few corrupt bytes can
+/// claim millions of values; checking the whole page first keeps `out` from growing for them.
+@overflow(wrap)
+priv fn check_delta_blocks(
+    src: [u8],
+    start: u64,
+    delta_count: u64,
+    miniblocks_per_block: u64,
+    vals_per_mini: u64,
+    max_bw: u64,
+) fails { Error } {
+    let slen: u64 = src.len()
+    let pos: u64 = start
+    let left: u64 = delta_count
+    while left > 0 {
+        let (_, bw_off) = read_uleb128(src, pos)?
+        if miniblocks_per_block > slen - bw_off {
+            fail .Truncated
+        }
+        pos = bw_off + miniblocks_per_block
+        let m: u64 = 0
+        while m < miniblocks_per_block && left > 0 {
+            let bw: u64 = src[bw_off + m].to_u64()
+            if bw > max_bw {
+                fail .InvalidBitWidth { width: bw }
+            }
+            let mini_bytes: u64 = (vals_per_mini / 8) * bw
+            if mini_bytes > slen - pos {
+                fail .Truncated
+            }
+            pos += mini_bytes
+            left -= if vals_per_mini < left { vals_per_mini } else { left }
+            m += 1
+        }
+    }
+}
+
+/// Decode `DELTA_BINARY_PACKED` integers (Parquet V2) into `out_i64` (resized to `count`).
+///
+/// Works for both `INT32` (values fit in signed 32-bit, wrapped in `i64`) and `INT64`.
+/// Accepts `INT32` miniblock widths `0..=33` and `INT64` widths `0..=64`.
+/// Reconstructs `INT32` values modulo 2^32 even when writers compute unwrapped deltas.
+/// Clears `out` before decoding and on failure.
+@overflow(wrap)
+priv fn decode_delta_binary_packed_i64(
+    src: [u8],
+    expected_count: u64,
+    is_i32: bool,
+    mut out: Vec<i64>,
+) fails { Error } {
+    out.clear()
+    errdefer out.clear()
+    if expected_count > MAX_PAGE_VALUES {
+        fail .SizeLimit
+    }
+    if expected_count == 0 {
+        return
+    }
+    let (block_size, p1) = read_uleb128(src, 0)?
+    let (miniblocks_per_block, p2) = read_uleb128(src, p1)?
+    let (total_count, p3) = read_uleb128(src, p2)?
+    let (first_zz, p4) = read_uleb128(src, p3)?
+    if total_count > MAX_PAGE_VALUES {
+        fail .SizeLimit
+    }
+    if block_size == 0 || block_size > MAX_PAGE_VALUES || (block_size % 128) != 0 {
+        fail .InvalidDelta
+    }
+    if miniblocks_per_block == 0 || miniblocks_per_block > MAX_PAGE_VALUES || (block_size % miniblocks_per_block) != 0 {
+        fail .InvalidDelta
+    }
+    let vals_per_mini: u64 = block_size / miniblocks_per_block
+    if vals_per_mini == 0 || (vals_per_mini % 32) != 0 {
+        fail .InvalidDelta
+    }
+    if total_count != expected_count {
+        fail .InvalidDelta
+    }
+    // Writers that compute INT32/UINT32 deltas in 64 bits without wrapping (such as DuckDB 2.0.1)
+    // can emit `delta - min_delta` up to 2 * (2^32 - 1) = 2^33 - 2, which needs 33 bits.
+    let max_bw: u64 = if is_i32 { 33 } else { 64 }
+    check_delta_blocks(src, p4, total_count - 1, miniblocks_per_block, vals_per_mini, max_bw)?
+    out.reserve(total_count)
+    let cur_val: i64 = if is_i32 {
+        zigzag_to_i64(first_zz).to_i32().to_i64()
+    } else {
+        zigzag_to_i64(first_zz)
+    }
+    out.push(cur_val)
+    let emitted: u64 = 1
+    let pos: u64 = p4
+    let tmp: [u32; 8] = [0u32; 8]
+    while emitted < total_count {
+        let (md_zz, p_md) = read_uleb128(src, pos)?
+        let min_delta: i64 = if is_i32 {
+            zigzag_to_i64(md_zz).to_i32().to_i64()
+        } else {
+            zigzag_to_i64(md_zz)
+        }
+        let bw_off: u64 = p_md
+        pos = bw_off + miniblocks_per_block
+        let m: u64 = 0
+        while m < miniblocks_per_block && emitted < total_count {
+            let bw: u64 = src[bw_off + m].to_u64()
+            let mini_bytes: u64 = (vals_per_mini / 8) * bw
+            let rem: u64 = total_count - emitted
+            let take: u64 = if vals_per_mini < rem { vals_per_mini } else { rem }
+            if bw == 0 {
+                if is_i32 {
+                    let cur32: i32 = cur_val.to_i32()
+                    let md32: i32 = min_delta.to_i32()
+                    for _ in 0..take {
+                        cur32 = cur32 + md32
+                        out.push(cur32.to_i64())
+                    }
+                    cur_val = cur32.to_i64()
+                } else {
+                    for _ in 0..take {
+                        cur_val = cur_val + min_delta
+                        out.push(cur_val)
+                    }
+                }
+            } else if bw <= 32 {
+                // `vals_per_mini % 32 == 0` and `mini_bytes == (vals_per_mini / 8) * bw`, so every
+                // 8-value group (including the padded final group when `take` is not a multiple of
+                // 8) lies strictly within `src[pos..pos + mini_bytes]`.
+                let bulk: u64 = take >> 3
+                let tail: u64 = take & 7
+                let bp: u64 = pos
+                if is_i32 {
+                    let cur32: i32 = cur_val.to_i32()
+                    let md32: i32 = min_delta.to_i32()
+                    for _ in 0..bulk {
+                        unpack8_fast(src, bp, bw, mut tmp, 0)
+                        bp += bw
+                        for k in 0..8 {
+                            cur32 = cur32 + md32 + tmp[k].to_i32()
+                            out.push(cur32.to_i64())
+                        }
+                    }
+                    if tail != 0 {
+                        unpack8_u32(src, bp, bw, mut tmp, 0)
+                        for k in 0..tail {
+                            cur32 = cur32 + md32 + tmp[k].to_i32()
+                            out.push(cur32.to_i64())
+                        }
+                    }
+                    cur_val = cur32.to_i64()
+                } else {
+                    for _ in 0..bulk {
+                        unpack8_fast(src, bp, bw, mut tmp, 0)
+                        bp += bw
+                        for k in 0..8 {
+                            cur_val = cur_val + min_delta + tmp[k].to_u64().to_i64()
+                            out.push(cur_val)
+                        }
+                    }
+                    if tail != 0 {
+                        unpack8_u32(src, bp, bw, mut tmp, 0)
+                        for k in 0..tail {
+                            cur_val = cur_val + min_delta + tmp[k].to_u64().to_i64()
+                            out.push(cur_val)
+                        }
+                    }
+                }
+            } else if bw == 64 {
+                let bp: u64 = pos
+                for _ in 0..take {
+                    cur_val = cur_val + min_delta + std.bytes.load_u64_le(src, bp).to_i64()
+                    bp += 8
+                    out.push(cur_val)
+                }
+            } else {
+                // `33 <= bw <= 63` (for `is_i32`, only `bw == 33` reaches here since `max_bw == 33`).
+                // Use unaligned 64-bit loads while at least 8 bytes remain in the miniblock; when
+                // `bo + bw > 64`, since `bo <= 7` and `bw <= 63` (`bo + bw <= 70`), the miniblock
+                // covers at least `bi + 9` bytes so `src[bi + 8]` is in bounds. Only the final
+                // value(s) with `< 8` bytes left fall back to byte reads (always `bo + bw <= 56`).
+                let bp_end: u64 = pos + mini_bytes
+                let mask: u64 = (1u64 << bw) - 1
+                let bit_pos: u64 = pos << 3u64
+                for _ in 0..take {
+                    let bi: u64 = bit_pos >> 3u64
+                    let bo: u64 = bit_pos & 7u64
+                    let delta: u64 = if bi + 8u64 <= bp_end {
+                        let w: u64 = std.bytes.load_u64_le(src, bi)
+                        if bo + bw <= 64u64 {
+                            (w >> bo) & mask
+                        } else {
+                            ((w >> bo) | (src[bi + 8u64].to_u64() << (64u64 - bo))) & mask
+                        }
+                    } else {
+                        let acc: u64 = 0u64
+                        let sh: u64 = 0u64
+                        let p: u64 = bi
+                        while p < bp_end {
+                            acc |= src[p].to_u64() << sh
+                            p += 1u64
+                            sh += 8u64
+                        }
+                        (acc >> bo) & mask
+                    }
+                    bit_pos += bw
+                    cur_val = cur_val + min_delta + delta.to_i64()
+                    if is_i32 {
+                        cur_val = cur_val.to_i32().to_i64()
+                    }
+                    out.push(cur_val)
+                }
+            }
+            pos += mini_bytes
+            emitted += take
+            m += 1
+        }
+    }
+}

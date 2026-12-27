@@ -1,0 +1,641 @@
+/// Text parsing and formatting for `Rational`.
+///
+/// Supported input grammar for `Rational.parse` / `Rational.parse_bytes`:
+/// - Integer: `[+-]?[0-9]+`
+/// - Fraction: `[+-]?[0-9]+/[0-9]+` (unsigned denominator; `0` fails `std.DivByZero`)
+/// - Decimal / scientific: `[+-]?([0-9]+("."[0-9]*)? | "."[0-9]+)([eE][+-]?[0-9]+)?`
+///
+/// Both the written exponent and, for non-zero decimals, the shifted effective exponent
+/// `|exp - eff_frac_len|` (after trimming trailing fractional zeros) are bounded by
+/// `MAX_PARSE_EXP` (`1_000_000`) to prevent unbounded allocation; syntax and exponent-range
+/// errors fail `std.Malformed { at }`.
+namespace rational
+
+/// Maximum decimal exponent magnitude accepted by `Rational.parse` / `Rational.parse_bytes`
+/// for both the written exponent and, for non-zero values, the shifted effective exponent
+/// `|exp - eff_frac_len|` (after trimming trailing fractional zeros).
+pub const MAX_PARSE_EXP: u64 = 1_000_000u64
+
+/// Accumulates already-validated ASCII decimal digits `bytes[start..end]` into `acc0`,
+/// assuming caller guaranteed total digits `<= 19` (cannot overflow `u64`).
+@inline @overflow(wrap)
+priv fn accum_digits_u64(acc0: u64, bytes: [u8], start: u64, end: u64) -> u64
+    requires start <= end && end <= bytes.len()
+{
+    let acc: u64 = acc0
+    let k: u64 = start
+    while k < end {
+        acc = acc * 10u64 + (bytes[k] - 48u8).to_u64()
+        k += 1u64
+    }
+    acc
+}
+
+/// Parses non-empty unsigned decimal digits `bytes[start..end]` into a `u64` if `<= 19` digits,
+/// else returns `.None` (caller falls back to `BigInt`). Validates every digit first.
+@overflow(wrap)
+priv fn parse_u64_digits(bytes: [u8], start: u64, end: u64) -> Option<u64> fails { std.Malformed }
+    requires end <= bytes.len()
+{
+    if start >= end { fail std.Malformed { at: start } }
+    let i: u64 = start
+    while i < end && bytes[i] == 48u8 { i += 1u64 }
+    let sig_len: u64 = end - i
+    if sig_len == 0u64 { return .Some(0u64) }
+    if sig_len <= 19u64 {
+        let acc: u64 = 0u64
+        while i < end {
+            let d: u8 = bytes[i].wrapping_sub(48u8)
+            if d > 9u8 { fail std.Malformed { at: i } }
+            acc = acc * 10u64 + d.to_u64()
+            i += 1u64
+        }
+        return .Some(acc)
+    }
+    let j: u64 = i
+    while j < end {
+        if bytes[j].wrapping_sub(48u8) > 9u8 { fail std.Malformed { at: j } }
+        j += 1u64
+    }
+    .None
+}
+
+/// Parses validated unsigned decimal digits `bytes[start..end]` as a `BigInt`.
+@cold
+priv fn parse_bigint_digits(bytes: [u8], start: u64, end: u64) -> std.bigint.BigInt fails { std.Malformed } {
+    let s: str = std.text.from_utf8_slice(bytes[start..end])?
+    std.bigint.BigInt.parse_radix(s, 10u32)?
+}
+
+/// Outlined BigInt fallback for decimal/scientific inputs whose mantissa or exponent exceeds u64.
+@cold
+priv fn parse_decimal_bigint(
+    bytes: [u8],
+    neg: bool,
+    eff_int_start: u64,
+    int_end: u64,
+    eff_frac_start: u64,
+    eff_frac_end: u64,
+    eff_exp: i64,
+) -> Rational fails { std.Malformed, std.DivByZero } {
+    let sig_digits: u64 = (int_end - eff_int_start) + (eff_frac_end - eff_frac_start)
+    let digits = std.bytes.Bytes.with_capacity(sig_digits)
+    if eff_int_start < int_end {
+        digits.push_bytes(bytes[eff_int_start..int_end])
+    }
+    if eff_frac_start < eff_frac_end {
+        digits.push_bytes(bytes[eff_frac_start..eff_frac_end])
+    }
+    let digit_str = digits.to_str()?
+    let bn = std.bigint.BigInt.parse_radix(digit_str, 10u32)?
+    let sbn = if neg { bn.neg() } else { bn }
+    if eff_exp == 0 {
+        return make_big_int(move sbn)
+    }
+    if eff_exp > 0 {
+        let scaled = sbn.mul(pow10_bigint(eff_exp.to_u64()))
+        return make_big_int(move scaled)
+    }
+    let den = pow10_bigint((-eff_exp).to_u64())
+    normalize_bigint(move sbn, move den)?
+}
+
+/// Outlined BigInt fallback for fraction inputs where numerator or denominator exceeds 19 digits.
+@cold
+priv fn parse_fraction_bigint(
+    bytes: [u8],
+    neg: bool,
+    int_start: u64,
+    int_end: u64,
+    den_start: u64,
+    n: u64,
+    num_opt: Option<u64>,
+    den_opt: Option<u64>,
+) -> Rational fails { std.Malformed, std.DivByZero } {
+    if den_opt is .Some(dv) {
+        if dv == 0u64 { fail std.DivByZero {} }
+        let bn = parse_bigint_digits(bytes, int_start, int_end)?
+        let sbn = if neg { bn.neg() } else { bn }
+        return normalize_bigint(move sbn, std.bigint.BigInt.from_u64(dv))?
+    }
+    let bn = if num_opt is .Some(nv) {
+        std.bigint.BigInt.from_u64(nv)
+    } else {
+        parse_bigint_digits(bytes, int_start, int_end)?
+    }
+    let bd = parse_bigint_digits(bytes, den_start, n)?
+    if bd.is_zero() { fail std.DivByZero {} }
+    let sbn = if neg { bn.neg() } else { bn }
+    normalize_bigint(move sbn, move bd)?
+}
+
+/// Parses an exact rational from ASCII bytes.
+/// Accepts integers, fractions (`a/b`), decimals (`1.25`, `.5`, `5.`), and scientific notation
+/// (`1.5e-3`, `-2E+4`). Rejects whitespace and trailing garbage with `std.Malformed { at }`;
+/// rejects zero denominators (`1/0`, `0/0`) with `std.DivByZero`. Written exponents and,
+/// for non-zero decimals, shifted effective exponents `|exp - eff_frac_len|` (after trimming
+/// trailing fractional zeros) exceeding `MAX_PARSE_EXP` fail `std.Malformed { at }` at the
+/// exponent digits when present, or the first fractional digit otherwise.
+pub fn Rational.parse_bytes(bytes: [u8]) -> Rational fails { std.Malformed, std.DivByZero } {
+    let n: u64 = bytes.len()
+    if n == 0u64 { fail std.Malformed { at: 0u64 } }
+
+    let i: u64 = 0u64
+    let neg: bool = false
+    let c0: u8 = bytes[0u64]
+    if c0 == '-' || c0 == '+' {
+        neg = c0 == '-'
+        i = 1u64
+        if i >= n { fail std.Malformed { at: i } }
+    }
+
+    // Scan integer digits.
+    let int_start: u64 = i
+    while i < n && bytes[i].wrapping_sub(48u8) <= 9u8 {
+        i += 1u64
+    }
+    let int_end: u64 = i
+
+    // Case 1: plain integer (reached end of input).
+    if i == n {
+        if int_start == int_end { fail std.Malformed { at: int_start } }
+        if parse_u64_digits(bytes, int_start, int_end)? is .Some(v) {
+            return normalize_signed_u64(neg, v, 1u64)
+        }
+        let bn = parse_bigint_digits(bytes, int_start, int_end)?
+        let sbn = if neg { bn.neg() } else { bn }
+        return make_big_int(move sbn)
+    }
+
+    // Case 2: fraction `num/den`.
+    if bytes[i] == '/' {
+        if int_start == int_end { fail std.Malformed { at: i } }
+        let den_start: u64 = i + 1u64
+        if den_start >= n { fail std.Malformed { at: den_start } }
+        let num_opt = parse_u64_digits(bytes, int_start, int_end)?
+        let den_opt = parse_u64_digits(bytes, den_start, n)?
+        if den_opt is .Some(dv) {
+            if dv == 0u64 { fail std.DivByZero {} }
+            if num_opt is .Some(nv) {
+                return normalize_signed_u64(neg, nv, dv)
+            }
+        }
+        return parse_fraction_bigint(bytes, neg, int_start, int_end, den_start, n, num_opt, den_opt)?
+    }
+
+    // Case 3: decimal and/or scientific notation.
+    let frac_start: u64 = i
+    let frac_end: u64 = i
+    if bytes[i] == '.' {
+        i += 1u64
+        frac_start = i
+        while i < n && bytes[i].wrapping_sub(48u8) <= 9u8 {
+            i += 1u64
+        }
+        frac_end = i
+    }
+    let int_len: u64 = int_end - int_start
+    let frac_len: u64 = frac_end - frac_start
+    if int_len == 0u64 && frac_len == 0u64 {
+        fail std.Malformed { at: int_start }
+    }
+
+    let exp_val: i64 = 0
+    let has_exp: bool = false
+    let exp_at: u64 = 0u64
+    if i < n {
+        let ec: u8 = bytes[i]
+        if ec != 'e' && ec != 'E' {
+            fail std.Malformed { at: i }
+        }
+        i += 1u64
+        if i >= n { fail std.Malformed { at: i } }
+        let exp_neg: bool = false
+        if bytes[i] == '-' || bytes[i] == '+' {
+            exp_neg = bytes[i] == '-'
+            i += 1u64
+            if i >= n { fail std.Malformed { at: i } }
+        }
+        let exp_start: u64 = i
+        has_exp = true
+        exp_at = exp_start
+        let emag: u64 = 0u64
+        let overflowed: bool = false
+        while i < n {
+            let d: u8 = bytes[i].wrapping_sub(48u8)
+            if d > 9u8 { fail std.Malformed { at: i } }
+            if !overflowed {
+                // emag <= MAX_PARSE_EXP (1_000_000), so emag * 10 + d <= 10_000_009 < u64.MAX.
+                emag = emag.wrapping_mul(10u64).wrapping_add(d.to_u64())
+                if emag > MAX_PARSE_EXP { overflowed = true }
+            }
+            i += 1u64
+        }
+        if overflowed { fail std.Malformed { at: exp_start } }
+        exp_val = if exp_neg { -(emag.to_i64()) } else { emag.to_i64() }
+    }
+
+    // Trim trailing zeros in the fractional part so e.g. "1.500000" stays small.
+    let eff_frac_end: u64 = frac_end
+    while eff_frac_end > frac_start && bytes[eff_frac_end - 1u64] == 48u8 {
+        eff_frac_end -= 1u64
+    }
+    let eff_frac_len: u64 = eff_frac_end - frac_start
+
+    // Trim leading zeros across integer + fractional digits.
+    let eff_int_start: u64 = int_start
+    while eff_int_start < int_end && bytes[eff_int_start] == 48u8 {
+        eff_int_start += 1u64
+    }
+    let eff_frac_start: u64 = frac_start
+    if eff_int_start == int_end {
+        while eff_frac_start < eff_frac_end && bytes[eff_frac_start] == 48u8 {
+            eff_frac_start += 1u64
+        }
+        if eff_frac_start == eff_frac_end {
+            return Rational.zero()
+        }
+    }
+
+    // Effective exponent = exp_val - eff_frac_len (mantissa is integer digits ++ frac digits).
+    // Guard eff_frac_len in u64 before subtracting since |exp_val| <= MAX_PARSE_EXP.
+    let limit_i: i64 = MAX_PARSE_EXP.to_i64()
+    let bad_eff: bool = eff_frac_len > MAX_PARSE_EXP * 2u64
+    let eff_exp: i64 = if bad_eff { 0i64 } else { exp_val - eff_frac_len.to_i64() }
+    if bad_eff || eff_exp > limit_i || eff_exp < -limit_i {
+        fail std.Malformed { at: if has_exp { exp_at } else { frac_start } }
+    }
+
+    // Fast path: combined significant digits <= 19 and |eff_exp| <= 19 -> pure u64!
+    let sig_digits: u64 = (int_end - eff_int_start) + (eff_frac_end - eff_frac_start)
+    if sig_digits <= 19u64 {
+        let acc: u64 = accum_digits_u64(0u64, bytes, eff_int_start, int_end)
+        acc = accum_digits_u64(acc, bytes, eff_frac_start, eff_frac_end)
+        if eff_exp == 0 {
+            return normalize_signed_u64(neg, acc, 1u64)
+        }
+        if eff_exp < 0 && (-eff_exp) <= 19 {
+            return normalize_signed_u64(neg, acc, POW10_U64[(-eff_exp).to_u64()])
+        }
+        if eff_exp > 0 && eff_exp <= 19 {
+            let w = std.u64.mul_wide(acc, POW10_U64[eff_exp.to_u64()])
+            if w.hi == 0u64 {
+                return normalize_signed_u64(neg, w.lo, 1u64)
+            }
+            let bn = u128_to_bigint(neg, u128_from_wide(w))
+            return make_big_int(move bn)
+        }
+        let bn = std.bigint.BigInt.from_u64(acc)
+        let sbn = if neg { bn.neg() } else { bn }
+        if eff_exp > 0 {
+            let scaled = sbn.mul(pow10_bigint(eff_exp.to_u64()))
+            return make_big_int(move scaled)
+        }
+        let den = pow10_bigint((-eff_exp).to_u64())
+        return normalize_bigint(move sbn, move den)?
+    }
+
+    parse_decimal_bigint(bytes, neg, eff_int_start, int_end, eff_frac_start, eff_frac_end, eff_exp)?
+}
+
+/// Parses an exact rational from a string (`"42"`, `"-3/4"`, `"0.25"`, `"1.5e-3"`).
+pub fn Rational.parse(s: str) -> Rational fails { std.Malformed, std.DivByZero } {
+    let bytes: [u8] = s
+    Rational.parse_bytes(bytes)?
+}
+
+// --- Formatting & Show ---
+
+/// Writes `x` into `buf` in canonical form (`"num"` if integer, else `"num/den"`).
+/// Zero heap allocations when `x` fits in `(i64, u64)`. Fails `std.Overflow` if `buf` is too small.
+pub fn Rational.format_into(x: Rational, mut buf: [u8]) -> u64 fails { std.Overflow } {
+    match x.repr {
+        Repr.Small { num, den } => format_small_into(num, den, false, mut buf)?,
+        Repr.Big { .. } => {
+            let s = x.to_str()
+            let sb: [u8] = s
+            if sb.len() > buf.len() { fail std.Overflow {} }
+            let i: u64 = 0u64
+            while i < sb.len() { buf[i] = sb[i]; i += 1u64 }
+            sb.len()
+        },
+    }
+}
+
+/// Writes `x` into `buf` always as `"num/den"` (even when `den == 1`).
+/// Zero heap allocations when `x` fits in `(i64, u64)`. Fails `std.Overflow` if `buf` is too small.
+pub fn Rational.format_ratio_into(x: Rational, mut buf: [u8]) -> u64 fails { std.Overflow } {
+    match x.repr {
+        Repr.Small { num, den } => format_small_into(num, den, true, mut buf)?,
+        Repr.Big { .. } => {
+            let s = x.to_ratio_str()
+            let sb: [u8] = s
+            if sb.len() > buf.len() { fail std.Overflow {} }
+            let i: u64 = 0u64
+            while i < sb.len() { buf[i] = sb[i]; i += 1u64 }
+            sb.len()
+        },
+    }
+}
+
+priv fn format_small_into(num: i64, den: u64, force_den: bool, mut buf: [u8]) -> u64 fails { std.Overflow } {
+    let neg: bool = num < 0
+    let am: u64 = std.i64.unsigned_abs(num)
+    let nlen: u64 = (if neg { 1u64 } else { 0u64 }) + std.text.decimal_len(am)
+    let show_den: bool = force_den || den != 1u64
+    let need: u64 = if show_den { nlen + 1u64 + std.text.decimal_len(den) } else { nlen }
+    if need > buf.len() { fail std.Overflow {} }
+    let at: u64 = 0u64
+    if neg {
+        buf[0u64] = '-'
+        at = 1u64
+    }
+    at = std.text.write_decimal(mut buf, at, am)
+    if show_den {
+        buf[at] = '/'
+        at += 1u64
+        at = std.text.write_decimal(mut buf, at, den)
+    }
+    at
+}
+
+/// Formats `x` canonically (`"0"`, `"-5"`, `"3/4"`).
+pub fn Rational.to_str(x: Rational) -> str {
+    match x.repr {
+        Repr.Small { num, den } => {
+            let tmp: [u8; 48] = [0u8; 48]
+            let .Ok(len) = try format_small_into(num, den, false, mut tmp) else { assert false; return "0" }
+            let .Ok(s) = try std.text.from_utf8_slice(tmp[0u64..len]) else { assert false; return "0" }
+            s
+        },
+        Repr.Big { num, den } => {
+            let ns = num.to_str()
+            if den.bit_len() == 1u64 { return ns }
+            let ds = den.to_str()
+            let out = std.text.with_capacity(ns.len() + 1u64 + ds.len())
+            out.push(ns)
+            out.push_byte('/')
+            out.push(ds)
+            out
+        },
+    }
+}
+
+/// Formats `x` always as `"num/den"` (`"0/1"`, `"-5/1"`, `"3/4"`).
+pub fn Rational.to_ratio_str(x: Rational) -> str {
+    match x.repr {
+        Repr.Small { num, den } => {
+            let tmp: [u8; 48] = [0u8; 48]
+            let .Ok(len) = try format_small_into(num, den, true, mut tmp) else { assert false; return "0/1" }
+            let .Ok(s) = try std.text.from_utf8_slice(tmp[0u64..len]) else { assert false; return "0/1" }
+            s
+        },
+        Repr.Big { num, den } => {
+            let ns = num.to_str()
+            let ds = den.to_str()
+            let out = std.text.with_capacity(ns.len() + 1u64 + ds.len())
+            out.push(ns)
+            out.push_byte('/')
+            out.push(ds)
+            out
+        },
+    }
+}
+
+impl std.Show for Rational {
+    fn show(x: Self, mut s: str) {
+        match x.repr {
+            Repr.Small { num, den } => {
+                s.push_i64(num)
+                if den != 1u64 {
+                    s.push_byte('/')
+                    s.push_u64(den)
+                }
+            },
+            Repr.Big { num, den } => {
+                s.push(num.to_str())
+                if den.bit_len() > 1u64 {
+                    s.push_byte('/')
+                    s.push(den.to_str())
+                }
+            },
+        }
+    }
+}
+
+/// Formats non-negative integer digits `q` scaled by `10^-scale` with optional leading `'-'`.
+priv fn format_scaled_bigint(neg: bool, q: std.bigint.BigInt, scale: u64) -> str {
+    let digits = q.to_str()
+    let dbytes: [u8] = digits
+    let dlen: u64 = dbytes.len()
+    let cap: u64 = (if neg { 1u64 } else { 0u64 }) + (if dlen > scale { dlen } else { scale + 1u64 }) + 2u64
+    let out = std.bytes.Bytes.with_capacity(cap)
+    if neg { out.push_byte('-') }
+    if scale == 0u64 {
+        out.push_bytes(dbytes)
+        let .Ok(s) = try out.to_str() else { assert false; return digits }
+        return s
+    }
+    if dlen <= scale {
+        out.push_str("0.")
+        let zeros: u64 = scale - dlen
+        let z: u64 = 0u64
+        while z < zeros { out.push_byte('0'); z += 1u64 }
+        out.push_bytes(dbytes)
+    } else {
+        let split: u64 = dlen - scale
+        out.push_bytes(dbytes[0u64..split])
+        out.push_byte('.')
+        out.push_bytes(dbytes[split..dlen])
+    }
+    let .Ok(s) = try out.to_str() else { assert false; return digits }
+    s
+}
+
+/// Zero-BigInt fixed-point decimal formatter for inline `Small` rationals with `scale <= 19`.
+/// Uses register `U128` arithmetic and a stack `[u8; 64]` buffer (SSO inline when `<= 23` bytes).
+@overflow(wrap)
+priv fn format_small_decimal(neg: bool, am: u64, den: u64, scale: u64) -> str
+    requires den >= 1u64 && scale <= 19u64
+{
+    let int_q: u64 = am / den
+    let rem: u64 = am - int_q * den
+    let buf: [u8; 64] = [0u8; 64]
+    let at: u64 = 0u64
+    if scale == 0u64 {
+        if rem > 0u64 && rem >= den - rem {
+            int_q += 1u64
+        }
+        if neg {
+            buf[0u64] = '-'
+            at = 1u64
+        }
+        at = std.text.write_decimal(mut buf, at, int_q)
+        let .Ok(s) = try std.text.from_utf8_slice(buf[0u64..at]) else { assert false; return "0" }
+        return s
+    }
+    let p10: u64 = POW10_U64[scale]
+    let (fq128, r) = u128_div_rem_u64(u128_mul(rem, p10), den)
+    let frac_q: u64 = fq128.lo
+    if r > 0u64 && r >= den - r {
+        frac_q += 1u64
+        if frac_q == p10 {
+            frac_q = 0u64
+            int_q += 1u64
+        }
+    }
+    if neg {
+        buf[0u64] = '-'
+        at = 1u64
+    }
+    at = std.text.write_decimal(mut buf, at, int_q)
+    buf[at] = '.'
+    at += 1u64
+    let flen: u64 = std.text.decimal_len(frac_q)
+    let zeros: u64 = scale - flen
+    let z: u64 = 0u64
+    while z < zeros {
+        buf[at] = '0'
+        at += 1u64
+        z += 1u64
+    }
+    at = std.text.write_decimal(mut buf, at, frac_q)
+    let .Ok(s) = try std.text.from_utf8_slice(buf[0u64..at]) else { assert false; return "0" }
+    s
+}
+
+/// Returns whether shifting a `bit_len`-bit value left by `bits` satisfies `BigInt.shl`'s
+/// `MAX_LIMBS` precondition.
+priv fn bigint_shl_fits_max_limbs(bit_len: u64, bits: u64) -> bool {
+    let max_bits: u64 = std.bigint.MAX_LIMBS * 64u64
+    bits == 0u64 || bit_len == 0u64 || (bits <= max_bits && bit_len <= max_bits - bits)
+}
+
+/// Formats `x` in fixed-point decimal notation with `scale` digits after the decimal point,
+/// rounding to nearest with halves rounded away from zero (matching Go `(*big.Rat).FloatString`).
+/// Requires `scale <= std.bigint.MAX_LIMBS * 19` so `10^scale` fits the BigInt power contract.
+pub fn Rational.to_decimal_str(x: Rational, scale: u64) -> str
+    requires scale <= std.bigint.MAX_LIMBS * 19u64
+{
+    match x.repr {
+        Repr.Small { num, den } => {
+            let neg: bool = num < 0
+            let am: u64 = std.i64.unsigned_abs(num)
+            if scale <= 19u64 {
+                return format_small_decimal(neg, am, den, scale)
+            }
+            let abs_num = std.bigint.BigInt.from_u64(am)
+            let den_b = std.bigint.BigInt.from_u64(den)
+            let scaled = abs_num.mul(pow10_bigint(scale))
+            let .Ok((q0, r)) = try scaled.div_rem(den_b) else { assert false; return "0" }
+            let q = if !r.is_zero() && !(std.Ord.cmp(r, den_b.sub(r)) is .Less) {
+                q0.add(std.bigint.BigInt.one())
+            } else {
+                q0
+            }
+            format_scaled_bigint(neg, q, scale)
+        },
+        Repr.Big { num, den } => {
+            let neg: bool = num.is_neg()
+            let abs_num = if neg { num.abs() } else { num }
+            let scaled = if scale == 0u64 { abs_num } else { abs_num.mul(pow10_bigint(scale)) }
+            let .Ok((q0, r)) = try scaled.div_rem(den) else { assert false; return "0" }
+            let q = if !r.is_zero() && !(std.Ord.cmp(r, den.sub(r)) is .Less) {
+                q0.add(std.bigint.BigInt.one())
+            } else {
+                q0
+            }
+            format_scaled_bigint(neg, q, scale)
+        },
+    }
+}
+
+/// Formats `x` as an exact terminating decimal string if and only if its reduced denominator
+/// has no prime factors other than `2` and `5`; returns `.None` for repeating decimals (e.g. `1/3`)
+/// and for terminating values whose required `5^k` scaling (`twos - fives > MAX_LIMBS * 27`) or
+/// `2^k` scaling (`abs_num.bit_len() + (fives - twos) > MAX_LIMBS * 64`) exceeds the BigInt limb
+/// contract.
+pub fn Rational.to_exact_decimal_str(x: Rational) -> Option<str> {
+    match x.repr {
+        Repr.Small { num, den } => {
+            if den == 1u64 {
+                return .Some(x.to_str())
+            }
+            let twos: u64 = den.trailing_zeros()
+            let d: u64 = den >> twos
+            let fives: u64 = 0u64
+            while (d % 5u64) == 0u64 {
+                d = d / 5u64
+                fives += 1u64
+            }
+            if d != 1u64 { return .None }
+            let scale: u64 = if twos > fives { twos } else { fives }
+            if scale <= 19u64 {
+                return .Some(format_small_decimal(num < 0, std.i64.unsigned_abs(num), den, scale))
+            }
+            let abs_num = std.bigint.BigInt.from_u64(std.i64.unsigned_abs(num))
+            let q = if twos > fives {
+                abs_num.mul(pow5_bigint(twos - fives))
+            } else if fives > twos {
+                abs_num.shl(fives - twos)
+            } else {
+                abs_num
+            }
+            .Some(format_scaled_bigint(num < 0, q, scale))
+        },
+        Repr.Big { num, den } => {
+            if den.bit_len() == 1u64 {
+                return .Some(x.to_str())
+            }
+            let d = den.clone()
+            let twos: u64 = 0u64
+            while !d.is_zero() && (d.to_u64_wrapping() & 1u64) == 0u64 {
+                let low: u64 = d.to_u64_wrapping()
+                let tz: u64 = if low == 0u64 { 64u64 } else { low.trailing_zeros() }
+                d = d.shr(tz)
+                twos += tz
+            }
+            let fives: u64 = 0u64
+            let five27 = std.bigint.BigInt.from_u64(POW5_27_U64)
+            while d.bit_len() > 64u64 {
+                let .Ok((q, r)) = try d.div_rem(five27) else { assert false; return .None }
+                if !r.is_zero() { break }
+                d = q
+                fives += 27u64
+            }
+            if d.bit_len() <= 64u64 {
+                let du: u64 = bigint_low_mag(d)
+                while (du % 5u64) == 0u64 {
+                    du = du / 5u64
+                    fives += 1u64
+                }
+                if du != 1u64 { return .None }
+            } else {
+                let five = std.bigint.BigInt.from_u64(5u64)
+                while d.bit_len() > 1u64 {
+                    let .Ok((q, r)) = try d.div_rem(five) else { assert false; return .None }
+                    if !r.is_zero() { return .None }
+                    d = q
+                    fives += 1u64
+                }
+            }
+            let scale: u64 = if twos > fives { twos } else { fives }
+            if twos > fives && twos - fives > std.bigint.MAX_LIMBS * 27u64 {
+                return .None
+            }
+            let neg: bool = num.is_neg()
+            let abs_num = if neg { num.abs() } else { num }
+            if fives > twos && !abs_num.is_zero() && !bigint_shl_fits_max_limbs(abs_num.bit_len(), fives - twos) {
+                return .None
+            }
+            let q = if twos > fives {
+                abs_num.mul(pow5_bigint(twos - fives))
+            } else if fives > twos {
+                abs_num.shl(fives - twos)
+            } else {
+                abs_num
+            }
+            .Some(format_scaled_bigint(neg, q, scale))
+        },
+    }
+}

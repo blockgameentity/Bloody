@@ -1,0 +1,550 @@
+namespace blood.codec;
+
+pub const FLOOR_FROM_ROW: u64 = 2
+pub const FLOOR_FROM_SOURCE: u64 = 9
+pub const FLOOR_TYPE_PARAM: u64 = 4
+pub const FLOOR_TYPE_BOUND: u64 = 5
+pub const TYPE_PARAMS_LINEAR: u64 = 4294967295
+pub const TYPE_PARAM_FLAG_LINEAR: u8 = 1
+pub const TYPE_PARAM_FLAG_DEFAULT: u8 = 2
+
+priv fn check_not_self_ref(d: blood.Def, target: std.meta.Def, at: u64) fails { Malformed } {
+    if target.id >= d.refs.len() { fail Malformed { at } }
+    match d.refs[target.id] {
+        blood.DefRef.External { slot } => { if slot.to_u64() >= d.slots.len() { fail Malformed { at } } }
+        blood.DefRef.SelfRef => fail Malformed { at }
+        blood.DefRef.Member { index } => {
+            let g = d.group ?? fail Malformed { at }
+            if index >= g.count || index == g.index { fail Malformed { at } }
+        }
+        blood.DefRef.Open => ()
+    }
+}
+
+priv fn cmp_u64_le_bytes(a: u64, b: u64) -> Ordering {
+    if a == b { Ordering.Equal }
+    else if a.swap_bytes() < b.swap_bytes() { Ordering.Less }
+    else { Ordering.Greater }
+}
+
+/// External references in a bound set are ordered by their fixed-width wire bytes.
+pub fn external_ref_cmp(a: blood.Hash, b: blood.Hash) -> Ordering {
+    let c0 = cmp_u64_le_bytes(a.a, b.a); if !(c0 is Ordering.Equal) { return c0 }
+    let c1 = cmp_u64_le_bytes(a.b, b.b); if !(c1 is Ordering.Equal) { return c1 }
+    let c2 = cmp_u64_le_bytes(a.c, b.c); if !(c2 is Ordering.Equal) { return c2 }
+    cmp_u64_le_bytes(a.d, b.d)
+}
+
+priv fn def_ref_wire_tag(r: blood.DefRef) -> u8 {
+    match r {
+        blood.DefRef.External { .. } => DEF_REF_TAG_EXTERNAL
+        blood.DefRef.SelfRef => DEF_REF_TAG_SELF
+        blood.DefRef.Member { .. } => DEF_REF_TAG_MEMBER
+        blood.DefRef.Open => DEF_REF_TAG_OPEN
+    }
+}
+
+/// Compare two non-self `DefRef`s in canonical wire byte order without allocating.
+priv fn def_ref_cmp(d: blood.Def, a: std.meta.Def, b: std.meta.Def, at: u64) -> Ordering fails { Malformed } {
+    check_not_self_ref(d, a, at)?
+    check_not_self_ref(d, b, at)?
+    let ra = d.refs[a.id]; let rb = d.refs[b.id]
+    match (ra, rb) {
+        (blood.DefRef.External { slot: sa }, blood.DefRef.External { slot: sb }) => {
+            external_ref_cmp(d.slots[sa.to_u64()].target, d.slots[sb.to_u64()].target)
+        }
+        (blood.DefRef.Member { index: ia }, blood.DefRef.Member { index: ib }) => {
+            if ia == ib { Ordering.Equal }
+            else if ia.swap_bytes() < ib.swap_bytes() { Ordering.Less }
+            else { Ordering.Greater }
+        }
+        (blood.DefRef.Open, blood.DefRef.Open) => Ordering.Equal
+        _ => {
+            let ta = def_ref_wire_tag(ra); let tb = def_ref_wire_tag(rb)
+            if ta < tb { Ordering.Less } else { Ordering.Greater }
+        }
+    }
+}
+
+pub fn read_from_clause(bs: [u8], mut r: Reader, arity: u64) -> std.meta.FromClause fails { Malformed } {
+    let tag = read_le(bs, mut r, 1)?.to_u8()
+    if tag == FROM_CLAUSE_TAG_EMPTY { return std.meta.FromClause { rows: [] } }
+    let rows: Vec<std.meta.FromRow> = []
+    match tag {
+        FROM_CLAUSE_TAG_PARAM => {
+            let k = read_le(bs, mut r, 1)?
+            if k >= arity { fail Malformed { at: r.at - 1 } }
+            rows.push(std.meta.FromRow { root: std.meta.Escaping.Result, origins: [std.meta.Source { selection: std.meta.Selection.Value, param: k.to_u32(), steps: [] }] })
+        }
+        FROM_CLAUSE_TAG_RESULT => rows.push(std.meta.FromRow { root: std.meta.Escaping.Result, origins: [] })
+        FROM_CLAUSE_TAG_ROWS => {
+            for _i: u64 in 0..nominal_count(bs, mut r, FLOOR_FROM_ROW)? {
+                let root: std.meta.Escaping = match read_le(bs, mut r, 1)?.to_u8() {
+                    FROM_ROOT_TAG_RESULT => std.meta.Escaping.Result
+                    FROM_ROOT_TAG_PARAM => std.meta.Escaping.Param { index: read_le(bs, mut r, 4)?.to_u32() }
+                    _ => fail Malformed { at: r.at - 1 }
+                }
+                let origins: Vec<std.meta.Source> = []
+                if nominal_flag(bs, mut r)? {
+                    let k = nominal_count(bs, mut r, FLOOR_FROM_SOURCE)?
+                    if k == 0 { fail Malformed { at: r.at - 4 } }
+                    origins.reserve(wire_cap(k))
+                    for _j: u64 in 0..k {
+                        let selection = read_selection_wire(bs, mut r)?
+                        let param = read_le(bs, mut r, 4)?.to_u32()
+                        origins.push(std.meta.Source { selection, param, steps: read_from_steps(bs, mut r, 0)? })
+                    }
+                }
+                rows.push(std.meta.FromRow { root, origins })
+            }
+        }
+        _ => fail Malformed { at: r.at - 1 }
+    }
+    let clause = std.meta.FromClause { rows }
+    if tag == FROM_CLAUSE_TAG_ROWS {
+        let check: Vec<u8> = []
+        put_from_clause(clause, arity, mut check)?
+        if check[0] != FROM_CLAUSE_TAG_ROWS { fail Malformed { at: r.at } }
+    }
+    clause
+}
+
+pub fn read_from_steps(bs: [u8], mut r: Reader, depth: u64) -> Vec<std.meta.FromStep> fails { Malformed } {
+    let n = compound_count(bs, mut r)?
+    if depth > MAX_FROM_DEPTH || (depth > 0 && n == 0) { fail Malformed { at: r.at } }
+    if n == 0 { return [] }
+    let steps: Vec<std.meta.FromStep> = Vec.with_capacity<std.meta.FromStep>(wire_cap(n))
+    for _i: u64 in 0..n {
+        steps.push(match read_le(bs, mut r, 1)?.to_u8() {
+            FROM_STEP_TAG_FIELD => std.meta.FromStep.Field { name: nominal_read_ident(bs, mut r)? }
+            FROM_STEP_TAG_POSITION => std.meta.FromStep.Position { index: read_le(bs, mut r, 4)?.to_u32() }
+            FROM_STEP_TAG_ELEMENT => std.meta.FromStep.Element
+            FROM_STEP_TAG_REST => std.meta.FromStep.Rest
+            FROM_STEP_TAG_REPEAT => std.meta.FromStep.Repeat { steps: read_from_steps(bs, mut r, depth + 1)? }
+            _ => fail Malformed { at: r.at - 1 }
+        })
+    }
+    steps
+}
+
+pub fn from_key_index(mut key: Vec<u8>, index: u32) {
+    for j: u64 in 0..4 { key.push((index.to_u64() >> (8 * (3 - j))).to_u8()) }
+}
+
+pub fn put_from_steps(steps: Vec<std.meta.FromStep>, mut out: Vec<u8>, mut key: Vec<u8>, depth: u64) fails { Malformed } {
+    if depth > MAX_FROM_DEPTH || (depth > 0 && steps.len() == 0) { fail Malformed { at: out.len() } }
+    nominal_put_count(mut out, steps.len())?
+    for step in steps {
+        match step {
+            std.meta.FromStep.Field { name } => { out.push(FROM_STEP_TAG_FIELD); nominal_put_ident(mut out, name)?; key.push(FROM_STEP_TAG_FIELD + 1); put_str_bytes(mut key, name); key.push(0) }
+            std.meta.FromStep.Position { index } => { out.push(FROM_STEP_TAG_POSITION); put_le(mut out, index.to_u64(), 4); key.push(FROM_STEP_TAG_POSITION + 1); from_key_index(mut key, index) }
+            std.meta.FromStep.Element => { out.push(FROM_STEP_TAG_ELEMENT); key.push(FROM_STEP_TAG_ELEMENT + 1) }
+            std.meta.FromStep.Rest => { out.push(FROM_STEP_TAG_REST); key.push(FROM_STEP_TAG_REST + 1) }
+            std.meta.FromStep.Repeat { steps: children } => { out.push(FROM_STEP_TAG_REPEAT); key.push(FROM_STEP_TAG_REPEAT + 1); put_from_steps(children, mut out, mut key, depth + 1)? }
+        }
+    }
+    key.push(0)
+}
+
+pub fn put_from_clause(clause: std.meta.FromClause, arity: u64, mut out: Vec<u8>) fails { Malformed } {
+    if clause.rows.len() == 0 { out.push(FROM_CLAUSE_TAG_EMPTY); return () }
+    let compact = clause.rows.len() == 1 && clause.rows[0].root is std.meta.Escaping.Result
+    if compact && clause.rows[0].origins.len() == 0 { out.push(FROM_CLAUSE_TAG_RESULT) }
+    else if compact && clause.rows[0].origins.len() == 1 && clause.rows[0].origins[0].selection is std.meta.Selection.Value && clause.rows[0].origins[0].steps.len() == 0 && clause.rows[0].origins[0].param <= 255 {
+        let k = clause.rows[0].origins[0].param
+        if k.to_u64() >= arity { fail Malformed { at: out.len() } }
+        out.push(FROM_CLAUSE_TAG_PARAM); out.push(k.to_u8())
+    } else {
+        out.push(FROM_CLAUSE_TAG_ROWS); nominal_put_count(mut out, clause.rows.len())?
+        let last_root: u64 = 0
+        for i: u64 in 0..clause.rows.len() {
+            let row = clause.rows[i]
+            let root: u64 = match row.root {
+                std.meta.Escaping.Result => { out.push(FROM_ROOT_TAG_RESULT); 0 }
+                std.meta.Escaping.Param { index } => { if index.to_u64() >= arity { fail Malformed { at: out.len() } }; out.push(FROM_ROOT_TAG_PARAM); put_le(mut out, index.to_u64(), 4); 1 + index.to_u64() }
+            }
+            if i != 0 && last_root >= root { fail Malformed { at: out.len() } }
+            last_root = root
+            if row.origins.len() == 0 { out.push(0) } else {
+                out.push(1); nominal_put_count(mut out, row.origins.len())?
+                let last: Vec<u8> = []
+                for source in row.origins {
+                    let tag: u8 = WireOrdinal_for_selection_tag(source.selection).to_u8()
+                    if source.param.to_u64() >= arity { fail Malformed { at: out.len() } }
+                    out.push(tag); put_le(mut out, source.param.to_u64(), 4)
+                    let key: Vec<u8> = [tag]; from_key_index(mut key, source.param)
+                    put_from_steps(source.steps, mut out, mut key, 0)?
+                    if last.len() != 0 && !(ref_key_cmp(last, key) is Ordering.Less) { fail Malformed { at: out.len() } }
+                    last = key
+                }
+            }
+        }
+    }
+}
+
+/// A list with a `<linear T>` or a default type argument opens with `TYPE_PARAMS_LINEAR` and gives
+/// every parameter a flag byte (`TYPE_PARAM_FLAG_LINEAR` / `TYPE_PARAM_FLAG_DEFAULT`) before its
+/// bounds; any other list keeps its bytes. Defaults are trailing-only, allowed only when
+/// `allow_defaults` is true (`struct`, `enum`, `trait`), and scoped to earlier parameters `0..base+i`.
+pub fn read_type_params(bs: [u8], mut r: Reader, mut d: blood.Def, base: u64) -> Vec<blood.TypeParam> fails { Unsupported, Malformed } {
+    read_type_params_with(bs, mut r, mut d, base, false)?
+}
+
+pub fn read_type_params_with(bs: [u8], mut r: Reader, mut d: blood.Def, base: u64, allow_defaults: bool) -> Vec<blood.TypeParam> fails { Unsupported, Malformed } {
+    let marked = peek_marker(bs, mut r, TYPE_PARAMS_LINEAR)?
+    let n = nominal_count(bs, mut r, FLOOR_TYPE_PARAM)?
+    r.type_params = base + n
+    if n == 0 {
+        if marked { fail Malformed { at: r.at } }
+        return []
+    }
+    let params: Vec<blood.TypeParam> = Vec.with_capacity<blood.TypeParam>(wire_cap(n))
+    let any_marked = false
+    let saw_default = false
+    for i: u64 in 0..n {
+        let flag_at = r.at
+        let flags: u8 = if marked { read_le(bs, mut r, 1)?.to_u8() } else { 0u8 }
+        if (flags & 252u8) != 0u8 { fail Malformed { at: flag_at } }
+        let linear = (flags & TYPE_PARAM_FLAG_LINEAR) != 0u8
+        let has_default = (flags & TYPE_PARAM_FLAG_DEFAULT) != 0u8
+        if has_default {
+            if !allow_defaults { fail Malformed { at: flag_at } }
+            saw_default = true
+        } else if saw_default {
+            fail Malformed { at: flag_at }
+        }
+        any_marked = any_marked || flags != 0u8
+        let nb = nominal_count(bs, mut r, FLOOR_TYPE_BOUND)?
+        let bounds: Vec<blood.TypeBound> = if nb == 0 { [] } else { Vec.with_capacity<blood.TypeBound>(wire_cap(nb)) }
+        if nb > 0 {
+            if r.order is OrderCheck.Strict {
+                let prev_s: u64 = 0; let prev_e: u64 = 0
+                for j: u64 in 0..nb {
+                    let at = r.at; let target = read_not_self(bs, mut r, mut d)?; let end = r.at
+                    if j != 0 && !(std.slice.cmp(bs[prev_s..prev_e], bs[at..end]) is Ordering.Less) { fail Malformed { at } }
+                    prev_s = at; prev_e = end
+                    bounds.push(blood.TypeBound { target, args: read_type_list(bs, mut r, mut d)? })
+                }
+            } else if nb <= LINEAR_UNIQ_MAX {
+                for j: u64 in 0..nb {
+                    let at = r.at; let target = read_not_self(bs, mut r, mut d)?
+                    for k: u64 in 0..j { if def_ref_cmp(d, bounds[k].target, target, at)? is Ordering.Equal { fail Malformed { at } } }
+                    bounds.push(blood.TypeBound { target, args: read_type_list(bs, mut r, mut d)? })
+                }
+            } else {
+                let seen: Set<Vec<u8>> = []
+                for _j: u64 in 0..nb {
+                    let at = r.at; let target = read_not_self(bs, mut r, mut d)?; let end = r.at
+                    if !seen.insert(ref_set_key(d, target, bs, at, end, r.projected)?) { fail Malformed { at } }
+                    bounds.push(blood.TypeBound { target, args: read_type_list(bs, mut r, mut d)? })
+                }
+            }
+        }
+        let default: Option<std.meta.Ty> = if has_default {
+            let prev_tp = r.type_params
+            let prev_iface = r.in_iface
+            r.type_params = base + i
+            r.in_iface = true
+            let dt = read_type(bs, mut r, mut d)?
+            r.type_params = prev_tp
+            r.in_iface = prev_iface
+            Option<std.meta.Ty>.Some { value: dt }
+        } else { Option<std.meta.Ty>.None }
+        params.push(blood.TypeParam { bounds, linear, default })
+    }
+    if marked && !any_marked { fail Malformed { at: r.at } }
+    params
+}
+
+pub fn put_type_params(d: blood.Def, params: Vec<blood.TypeParam>, mut out: Vec<u8>) fails { Unsupported, Malformed } {
+    put_type_params_allow(d, params, false, mut out)?
+}
+
+pub fn put_type_params_allow(d: blood.Def, params: Vec<blood.TypeParam>, allow_defaults: bool, mut out: Vec<u8>) fails { Unsupported, Malformed } {
+    put_type_params_in(d, def_type_params(d), params, allow_defaults, mut out)?
+}
+
+pub fn put_type_params_with(d: blood.Def, type_param_count: u64, params: Vec<blood.TypeParam>, mut out: Vec<u8>) fails { Unsupported, Malformed } {
+    put_type_params_in(d, type_param_count, params, false, mut out)?
+}
+
+priv fn put_type_params_in(d: blood.Def, type_param_count: u64, params: Vec<blood.TypeParam>, allow_defaults: bool, mut out: Vec<u8>) fails { Unsupported, Malformed } {
+    let n = params.len()
+    if n == 0 { put_le(mut out, 0, 4); return () }
+    let marked = false
+    let saw_default = false
+    for p in params {
+        if p.linear { marked = true }
+        if p.default is Option.Some {
+            if !allow_defaults { fail Malformed { at: out.len() } }
+            marked = true
+            saw_default = true
+        } else if saw_default {
+            fail Malformed { at: out.len() }
+        }
+    }
+    if saw_default && type_param_count < n { fail Malformed { at: out.len() } }
+    let base: u64 = if type_param_count >= n { type_param_count - n } else { 0 }
+    if marked { put_le(mut out, TYPE_PARAMS_LINEAR, 4) }
+    nominal_put_count(mut out, n)?
+    for pi: u64 in 0..n {
+        let p = params[pi]
+        if marked {
+            let flags: u8 = (if p.linear { TYPE_PARAM_FLAG_LINEAR } else { 0u8 })
+                | (if p.default is Option.Some { TYPE_PARAM_FLAG_DEFAULT } else { 0u8 })
+            out.push(flags)
+        }
+        let nb = p.bounds.len()
+        nominal_put_count(mut out, nb)?
+        if nb == 1 {
+            put_not_self(d, p.bounds[0].target, mut out)?
+            put_type_list(d, type_param_count, p.bounds[0].args, mut out)?
+        } else if nb > 1 {
+            let at = out.len()
+            let sorted = true
+            for i: u64 in 1..nb {
+                match def_ref_cmp(d, p.bounds[i - 1].target, p.bounds[i].target, at)? {
+                    Ordering.Less => ()
+                    Ordering.Equal => fail Malformed { at }
+                    Ordering.Greater => { sorted = false; break }
+                }
+            }
+            if sorted {
+                for b in p.bounds {
+                    put_not_self(d, b.target, mut out)?
+                    put_type_list(d, type_param_count, b.args, mut out)?
+                }
+            } else {
+                let keys: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(nb)
+                for b in p.bounds { let key: Vec<u8> = []; put_not_self(d, b.target, mut key)?; keys.push(key) }
+                for idx in sorted_unique_order(keys, out.len())? {
+                    out.append_copy(keys[idx])
+                    put_type_list(d, type_param_count, p.bounds[idx].args, mut out)?
+                }
+            }
+        }
+        if p.default is Option.Some { value } {
+            put_type_with(d, base + pi, value, mut out)?
+        }
+    }
+}
+
+priv fn ref_set_key(d: blood.Def, target: std.meta.Def, bs: [u8], at: u64, end: u64, projected: bool) -> Vec<u8> fails { Malformed, Unsupported } {
+    if projected {
+        let key: Vec<u8> = []
+        put_not_self(d, target, mut key)?
+        key
+    } else {
+        bs[at..end].to_vec()
+    }
+}
+
+@inline
+pub fn ref_key_cmp(a: Vec<u8>, b: Vec<u8>) -> Ordering {
+    std.slice.cmp(a.view_of(), b.view_of())
+}
+
+pub fn read_ref_set(bs: [u8], mut r: Reader, mut d: blood.Def) -> Vec<std.meta.Def> fails { Malformed, Unsupported } {
+    let n = compound_count(bs, mut r)?
+    if n == 0 { return [] }
+    let result: Vec<std.meta.Def> = Vec.with_capacity<std.meta.Def>(wire_cap(n))
+    if r.order is OrderCheck.Strict {
+        let prev_s: u64 = 0; let prev_e: u64 = 0
+        for i: u64 in 0..n {
+            let start = r.at
+            if start >= bs.len { fail Malformed { at: start } }
+            let id = read_not_self(bs, mut r, mut d)?
+            let end = r.at
+            if i != 0 && !(std.slice.cmp(bs[prev_s..prev_e], bs[start..end]) is Ordering.Less) { fail Malformed { at: start } }
+            result.push(id); prev_s = start; prev_e = end
+        }
+    } else if n <= LINEAR_UNIQ_MAX {
+        for i: u64 in 0..n {
+            let start = r.at
+            if start >= bs.len { fail Malformed { at: start } }
+            let id = read_not_self(bs, mut r, mut d)?
+            for j: u64 in 0..i { if def_ref_cmp(d, result[j], id, start)? is Ordering.Equal { fail Malformed { at: start } } }
+            result.push(id)
+        }
+    } else {
+        let seen: Set<Vec<u8>> = []
+        for _i: u64 in 0..n {
+            let start = r.at
+            if start >= bs.len { fail Malformed { at: start } }
+            let id = read_not_self(bs, mut r, mut d)?
+            let end = r.at
+            if !seen.insert(ref_set_key(d, id, bs, start, end, r.projected)?) { fail Malformed { at: start } }
+            result.push(id)
+        }
+    }
+    result
+}
+
+pub fn put_ref_set(d: blood.Def, xs: Vec<std.meta.Def>, mut out: Vec<u8>) fails { Malformed, Unsupported } {
+    let n = xs.len()
+    nominal_put_count(mut out, n)?
+    if n == 0 { return () }
+    if n == 1 { put_not_self(d, xs[0], mut out)?; return () }
+    let at = out.len()
+    if n == 2 {
+        match def_ref_cmp(d, xs[0], xs[1], at)? {
+            Ordering.Less => { put_not_self(d, xs[0], mut out)?; put_not_self(d, xs[1], mut out)? }
+            Ordering.Greater => { put_not_self(d, xs[1], mut out)?; put_not_self(d, xs[0], mut out)? }
+            Ordering.Equal => fail Malformed { at }
+        }
+        return ()
+    }
+    let sorted = true
+    for i: u64 in 1..n {
+        match def_ref_cmp(d, xs[i - 1], xs[i], at)? {
+            Ordering.Less => ()
+            Ordering.Equal => fail Malformed { at }
+            Ordering.Greater => { sorted = false; break }
+        }
+    }
+    if sorted {
+        for x in xs { put_not_self(d, x, mut out)? }
+    } else {
+        let keys: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(n)
+        for x in xs { let item: Vec<u8> = []; put_not_self(d, x, mut item)?; keys.push(item) }
+        for idx in sorted_unique_order(keys, out.len())? { out.append_copy(keys[idx]) }
+    }
+}
+
+@inline
+pub fn read_maybe_limit(bs: [u8], mut r: Reader) -> Option<u64> fails { Malformed } {
+    if nominal_flag(bs, mut r)? { Option.Some { value: read_le(bs, mut r, 8)? } } else { Option.None }
+}
+
+@inline
+pub fn put_maybe_limit(mut out: Vec<u8>, x: Option<u64>) {
+    if x is Option.Some { value } { out.push(1); put_le(mut out, value, 8) } else { out.push(0) }
+}
+
+pub fn read_budget(bs: [u8], mut r: Reader, allow_runtime: bool) -> Option<blood.DefBudget> fails { Malformed } {
+    let at = r.at
+    let tag = read_le(bs, mut r, 1)?.to_u8()
+    if tag == 0 { return Option.None }
+    if tag > 2 { fail Malformed { at } }
+    let runtime = tag == 2
+    if runtime && !allow_runtime { fail Malformed { at } }
+    let copies = read_maybe_limit(bs, mut r)?
+    let allocs = read_maybe_limit(bs, mut r)?
+    let steps = read_maybe_limit(bs, mut r)?
+    if runtime && allocs is Option.None { fail Malformed { at } }
+    Option.Some { value: blood.DefBudget { copies, allocs, steps, runtime } }
+}
+
+pub fn put_budget(mut out: Vec<u8>, budget: Option<blood.DefBudget>, allow_runtime: bool) fails { Malformed } {
+    if budget is Option.Some { value } {
+        if value.runtime && (!allow_runtime || value.allocs is Option.None) { fail Malformed { at: out.len() } }
+        out.push(if value.runtime { 2 } else { 1 })
+        put_maybe_limit(mut out, value.copies)
+        put_maybe_limit(mut out, value.allocs)
+        put_maybe_limit(mut out, value.steps)
+    } else { out.push(0) }
+}
+
+priv fn param_is_closure(d: blood.Def, p: blood.Param) -> bool {
+    match p.binder {
+        std.meta.Binder.View { ty } => ty.id < d.types.len() && (d.types[ty.id] is std.meta.TyNode.Closure || d.types[ty.id] is std.meta.TyNode.ClosureFrom)
+        _ => false
+    }
+}
+
+priv fn params_defaults_ok(d: blood.Def, params: Vec<blood.Param>, allow_defaults: bool, allow_trailing_attr_gap: bool) -> bool {
+    let n = params.len()
+    let saw_default = false
+    let saw_closure = false
+    for i: u64 in 0..n {
+        if params[i].default is Option.Some {
+            if !allow_defaults || params[i].binder is std.meta.Binder.Mut { return false }
+            if params[i].attrs.len() != 0 || saw_closure { return false }
+            saw_default = true
+        } else if saw_default {
+            let is_last_attr = i + 1 == n && (allow_trailing_attr_gap || params[i].attrs.len() != 0)
+            let is_closure = !saw_closure && params[i].attrs.len() == 0 && (i + 1 == n || i + 2 == n) && param_is_closure(d, params[i])
+            if is_closure {
+                saw_closure = true
+            } else if !is_last_attr {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn read_params_with(bs: [u8], mut r: Reader, mut d: blood.Def, allow_defaults: bool) -> Vec<blood.Param> fails { Unsupported, Malformed } {
+    let n = compound_count(bs, mut r)?
+    if n == 0 { return [] }
+    let params: Vec<blood.Param> = Vec.with_capacity<blood.Param>(wire_cap(n))
+    for _i: u64 in 0..n {
+        let (binder, has_default) = read_param_binder_tagged(bs, mut r, mut d, allow_defaults)?
+        let default: Option<std.meta.Expr> = if has_default {
+            let prev_params = r.params
+            let prev_locals = r.locals
+            let prev_iface = r.in_iface
+            r.params = 0
+            r.locals = 0
+            r.in_iface = true
+            let e = read_expr(bs, mut r, mut d)?
+            r.params = prev_params
+            r.locals = prev_locals
+            r.in_iface = prev_iface
+            Option.Some { value: e }
+        } else { Option.None }
+        params.push(blood.Param { binder, attrs: [], default })
+    }
+    if !params_ceilings(d, params) || !params_defaults_ok(d, params, allow_defaults, allow_defaults) { fail Malformed { at: r.at } }
+    params
+}
+
+pub fn read_params(bs: [u8], mut r: Reader, mut d: blood.Def) -> Vec<blood.Param> fails { Unsupported, Malformed } {
+    read_params_with(bs, mut r, mut d, false)?
+}
+
+/// Whether every closure ceiling in `params` names a parameter of this list: a ceiling's
+/// indices are sibling parameters, which only the list itself can count.
+pub fn params_ceilings(d: blood.Def, params: Vec<blood.Param>) -> bool {
+    let n = params.len()
+    for p in params {
+        let ty = match p.binder { std.meta.Binder.View { ty } | std.meta.Binder.Mut { ty } | std.meta.Binder.Move { ty } => ty }
+        if ty.id < d.types.len() && d.types[ty.id] is std.meta.TyNode.ClosureFrom { from } {
+            for row in from.rows {
+                if row.root is std.meta.Escaping.Param { index } && index.to_u64() >= n { return false }
+                for source in row.origins { if source.param.to_u64() >= n { return false } }
+            }
+        }
+    }
+    true
+}
+
+pub fn put_params(d: blood.Def, params: Vec<blood.Param>, mut out: Vec<u8>) fails { Unsupported, Malformed } {
+    put_params_with(d, def_type_params(d), params, mut out)?
+}
+
+pub fn put_params_with(d: blood.Def, type_param_count: u64, params: Vec<blood.Param>, mut out: Vec<u8>) fails { Unsupported, Malformed } {
+    if !params_ceilings(d, params) { fail Malformed { at: out.len() } }
+    nominal_put_count(mut out, params.len())?
+    for p in params {
+        if p.attrs.len() != 0 { fail Unsupported { what: "parameter attributes" } }
+        if p.default is Option.Some { fail Malformed { at: out.len() } }
+        put_param_binder(d, type_param_count, p.binder, mut out)?
+    }
+}
+
+/// Write `params` binders without failing on parameter attrs (for `put_fn_at` trailing attr row),
+/// returning whether any parameter carries attributes.
+priv fn put_params_plain(d: blood.Def, type_param_count: u64, params: Vec<blood.Param>, allow_defaults: bool, mut out: Vec<u8>) -> bool fails { Unsupported, Malformed } {
+    if !params_ceilings(d, params) || !params_defaults_ok(d, params, allow_defaults, false) { fail Malformed { at: out.len() } }
+    nominal_put_count(mut out, params.len())?
+    let annotated = false
+    for p in params {
+        if p.attrs.len() != 0 { annotated = true }
+        put_param_binder_with(d, type_param_count, p.binder, p.default is Option.Some, mut out)?
+        if p.default is Option.Some { value } {
+            stack_put_expr(d, value, mut out, 0, 0, ExprFrame { depth: 0 }, type_param_count)?
+        }
+    }
+    annotated
+}

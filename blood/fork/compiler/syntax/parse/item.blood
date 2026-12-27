@@ -1,0 +1,1014 @@
+namespace blood;
+
+priv fn item_field(mut c: ParseCursor, mut tree: Surface) -> SurfaceField fails { Rejected } {
+    let lo = peek_lo(c)
+    let attrs = parse_attrs(mut c, mut tree)?
+    let (vis, vis_span) = parse_vis(mut c)?
+    let private = vis is .Private
+    let name = parse_ident(mut c)?
+    expect_punct(mut c, .Colon)?
+    let ty = parse_type_in(mut c, mut tree, .Field)?
+    let default: Option<SurfaceExprId> = if eat_punct(mut c, .Assign) {
+        .Some(parse_expr(mut c, mut tree)?)
+    } else {
+        .None
+    }
+    SurfaceField {
+        name, ty, default, span: parsed_span(c, lo), attrs, private, vis, vis_span: .Some(vis_span),
+    }
+}
+
+/// A struct's or variant's fields: each name once, the second spelling refused where the
+/// codec's sorted-name rule would otherwise die as `internal_error: seal encode: malformed`.
+priv fn item_fields(mut c: ParseCursor, mut tree: Surface) -> Vec<SurfaceField> fails { Rejected } {
+    expect_punct(mut c, Punct.LBrace)?;
+    let fields: Vec<SurfaceField> = Vec.new()
+    let seen = name_seen_new()
+    loop {
+        if eat_punct(mut c, Punct.RBrace) { break () };
+        let field = item_field(mut c, mut tree)?
+        if name_seen_take(mut seen, field.name, field.span.lo) is Option.Some(prior) {
+            fail parse_gap(field.span.lo, "duplicate field `${field.name}`, first declared at byte ${prior}")
+        }
+        fields.push(field);
+        parse_sep(mut c, Punct.RBrace, "comma, newline")?;
+        continue
+    };
+    fields
+}
+
+/// `V(T0, T1)`: a variant's fields by position, named `"0"`, `"1"`, .. as a tuple's are, so
+/// the wire, field access and patterns already know them.
+priv fn item_positional_fields(mut c: ParseCursor, mut tree: Surface) -> Vec<SurfaceField> fails { Rejected } {
+    let open = peek_lo(c)
+    expect_punct(mut c, Punct.LParen)?;
+    let fields: Vec<SurfaceField> = Vec.new()
+    while !eat_punct(mut c, Punct.RParen) {
+        let lo = peek_lo(c)
+        let ty = parse_type_in(mut c, mut tree, .Field)?
+        fields.push(SurfaceField { name: "${fields.len()}", ty, span: parsed_span(c, lo) });
+        parse_sep(mut c, Punct.RParen, "comma")?;
+    };
+    if fields.len() == 0 { fail parse_gap(open, "a variant without fields is written without parentheses") }
+    fields
+}
+
+priv fn item_enum(mut c: ParseCursor, mut tree: Surface) -> SurfaceItemKind fails { Rejected } {
+    expect_punct(mut c, Punct.LBrace)?;
+    let variants: Vec<SurfaceVariant> = Vec.new()
+    let seen = name_seen_new()
+    loop {
+        if eat_punct(mut c, Punct.RBrace) { break () };
+        let lo = peek_lo(c)
+        let attrs = parse_attrs(mut c, mut tree)?
+        let (vis, vis_span) = parse_vis(mut c)?
+        let private = vis is .Private
+        let name_lo = peek_lo(c)
+        let name = parse_ident(mut c)?
+        if name_seen_take(mut seen, name, lo) is Option.Some(prior) {
+            fail parse_gap(name_lo, "duplicate enum variant `${name}`, first declared at byte ${prior}")
+        }
+        let fields: Vec<SurfaceField> = if at_punct(c, Punct.LBrace) { item_fields(mut c, mut tree)? }
+            else if at_punct(c, Punct.LParen) { item_positional_fields(mut c, mut tree)? } else { Vec.new() }
+        variants.push(SurfaceVariant {
+            name, fields, span: parsed_span(c, lo), attrs, private, vis, vis_span: .Some(vis_span),
+        })
+        parse_sep(mut c, Punct.RBrace, "comma, newline")?;
+        continue
+    };
+    SurfaceItemKind.Enum { variants }
+}
+
+priv fn item_block(mut c: ParseCursor, mut tree: Surface) -> SurfaceExprId fails { Rejected } {
+    if !at_punct(c, Punct.LBrace) { fail parse_gap(peek_lo(c), "expected braced item body") };
+    if c.skip_bodies && c.quote_depth == 0u32 && c.angle_tail is .None {
+        if skip_balanced_braces(c, c.pos) is .Some(after) {
+            let lo = c.tokens[c.pos].span.lo
+            let hi = c.tokens[after - 1u64].span.hi
+            c.last_hi = hi
+            c.pos = after
+            return emit_expr(mut tree, TextSpan { lo, hi }, move SurfaceExprKind.Block { stmts: [], tail: .None })
+        }
+    }
+    parse_braces(mut c, mut tree)?
+}
+
+/// The enclosing declaration determines whether a member can suspend or bind a C symbol.
+@derive(Copy)
+priv enum ItemOwner { File, Trait, Impl, Service, Extern, Layer }
+
+/// Nested declarations share the top-level function grammar but can end at a signature terminator.
+priv fn item_fn(mut c: ParseCursor, mut tree: Surface, move name: str, lo: u32, owner: ItemOwner, move objc_binding: Option<str>) -> SurfaceItem fails { Rejected } {
+    let is_extern = owner is ItemOwner.Extern
+    let generics: Vec<SurfaceGeneric> = if is_extern { [] } else { parse_generics(mut c, mut tree)? }
+    let pmode: ParamListMode = match owner {
+        .Extern => .Extern
+        .File => .File
+        .Trait => .Trait
+        .Impl | .Service | .Layer => .Plain
+    }
+    let ps = item_param_list(mut c, mut tree, pmode)?
+    let variadic_from = ps.variadic_from
+    let ptr_params = ps.ptr_params
+    let params = ps.params
+    let ret = type_ret(mut c, mut tree)?
+    let from_at = peek_lo(c)
+    let from_clause = item_from(mut c)?
+    let forwards = !(owner is ItemOwner.Service || owner is ItemOwner.Trait || is_extern) && item_forwards_fails(tree, params)
+    let (needs_row, fails_row) = parse_needs_and_fails_rows(mut c, mut tree, !is_extern, forwards)?
+    if at_ctx(c, ContextWord.Where) { fail parse_gap(peek_lo(c), "a function takes no `where` clause; write bounds inline on the type parameter, e.g. fn f<T: Trait>(...)") }
+    let contracts: Vec<SurfaceContract> = if is_extern { [] } else { parse_contracts(mut c, mut tree)? }
+    let extern_binding: Option<SurfaceSymbol> = if is_extern {
+        match objc_binding {
+            Option.Some(ob) => {
+                if variadic_from is Option.Some { fail parse_gap(lo, "@objc, @objc_super, @objc_class, @c_symbol and @indirect ops cannot be variadic") }
+                if at_punct(c, Punct.Assign) { fail parse_gap(peek_lo(c), "@objc, @objc_super, @objc_class, @c_symbol and @indirect replace `= \"symbol\"`") }
+                item_end(mut c, "end of extern signature")?
+                let bound: str = if ffi_binding(ob) is FfiBinding.Indirect { "$ob$name" } else { ob }
+                Option.Some(SurfaceSymbol { name: bound, variadic_from: Option.None, ptr_params })
+            }
+            Option.None => Option.Some(item_symbol(mut c, mut tree, variadic_from, ptr_params)?)
+        }
+    } else { Option.None }
+    let intrinsic: Option<str> = if !is_extern && at_punct(c, Punct.Assign) { Option.Some(item_intrinsic(mut c)?) } else { Option.None }
+    if intrinsic is Option.Some {
+        for p in params {
+            if p.default is Option.Some { fail parse_gap(p.span.lo, "an `@intrinsic` function cannot have default parameter values") }
+        }
+    }
+    // A function's body is held to the `from` it writes (Pain #105). An impl or layer op
+    // answers to the row its trait or service wrote, so it writes none of its own.
+    // Extern ops stay accepted here so resolve reports `from` on them as unsupported.
+    if from_clause is Option.Some && !(owner is ItemOwner.File || owner is ItemOwner.Service || owner is ItemOwner.Trait || is_extern) { fail parse_gap(from_at, "`from` goes on a function, a service op, or a trait signature; an impl or layer op is held to the row its trait or service wrote, so drop `from` here") }
+    let kind = if extern_binding is Option.Some || intrinsic is Option.Some || !(owner is ItemOwner.File) && !at_punct(c, Punct.LBrace) && (eat_punct(mut c, Punct.Semi) || peek_newline(c) || at_punct(c, Punct.RBrace)) {
+        SurfaceItemKind.Sig { generics, params, ret, needs_row, fails_row }
+    } else {
+        let body = item_block(mut c, mut tree)?
+        SurfaceItemKind.Fn { generics, params, ret, needs_row, fails_row, body }
+    };
+    SurfaceItem { name, kind, contracts, span: parsed_span(c, lo), from_clause, intrinsic, extern_binding }
+}
+
+/// `= "symbol"` and its declaration boundary. Use the same escape decoding as a string expression.
+priv fn item_symbol(mut c: ParseCursor, mut tree: Surface, variadic_from: Option<u8>, ptr_params: u64) -> SurfaceSymbol fails { Rejected } {
+    expect_punct(mut c, Punct.Assign)?
+    let t = take_token(mut c)
+    let parts = string_parts(t, mut tree)?
+    if parts.len() != 1 { fail parse_gap(t.span.lo, "expected a literal C symbol") }
+    item_end(mut c, "end of extern signature")?
+    let SurfaceStringPart.Text { decoded } = parts.pop() ?? fail parse_gap(t.span.lo, "expected a literal C symbol") else { fail parse_gap(t.span.lo, "expected a literal C symbol") }
+    if !(ffi_binding(decoded) is FfiBinding.Plain) { fail parse_gap(t.span.lo, "a C symbol cannot spell an @indirect, @c_symbol, @objc, @objc_super, @objc_class or @objc_block binding; write the attribute") }
+    if !c_symbol_ok(decoded) { fail parse_gap(t.span.lo, "a C symbol is a letter or `_`, then letters, digits, `_`, `$` or `.`") }
+    SurfaceSymbol { name: decoded, variadic_from, ptr_params }
+}
+
+/// A plain C symbol `[A-Za-z_][A-Za-z0-9_$.]*`: the backend writes it into the IR unquoted, so
+/// a quote, space, `@` or newline in it would be IR of the package's choosing.
+pub fn c_symbol_ok(s: str) -> bool {
+    if s.len == 0 { return false }
+    for i in 0..s.len {
+        let b = s.byte(i)
+        let alpha = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+        if !(alpha || (i > 0 && ((b >= '0' && b <= '9') || b == '$' || b == '.'))) { return false }
+    }
+    true
+}
+
+/// `= @intrinsic("rt_load_u64")` after a signature: the runtime intrinsic the function binds.
+/// The returned intrinsic name outlives the cursor token; materialize its bytes.
+priv fn item_intrinsic(mut c: ParseCursor) -> str fails { Rejected } {
+    expect_punct(mut c, Punct.Assign)?
+    expect_punct(mut c, Punct.At)?
+    let word = peek_token(c)
+    if word.text != "intrinsic" { fail parse_gap(word.span.lo, "expected `@intrinsic(\"name\")`") }
+    skip_token(mut c)
+    expect_punct(mut c, Punct.LParen)?
+    let t = peek_token(c)
+    if !(t.kind is Tok.Quoted) || !is_plain_quoted(t.text) { fail parse_gap(t.span.lo, "expected the intrinsic's plain quoted name") }
+    skip_token(mut c)
+    expect_punct(mut c, Punct.RParen)?
+    item_end(mut c, "a separator after an intrinsic declaration")?
+    t.text[1u64..t.text.len - 1].clone()
+}
+
+priv const TRAILING_DEFAULT_MSG: str = "default parameters must be trailing (only a final closure or `@caller` parameter may follow a parameter with a default)"
+priv const TRAILING_DEFAULT_PLAIN_MSG: str = "default parameters must be trailing"
+
+/// `...` is a boundary within the typed parameters, not a parameter in its own right.
+priv struct ItemParams { priv params: Vec<SurfaceParam>, priv variadic_from: Option<u8>, priv ptr_params: u64 = 0 }
+
+/// Which parameter-list forms are accepted in a declaration context.
+@derive(Copy)
+priv enum ParamListMode { Plain, Trait, File, Extern, Header }
+
+/// Parse the first variadic parameter index where permitted; the wire index is exactly one byte.
+priv fn item_param_list(
+    mut c: ParseCursor,
+    mut tree: Surface,
+    mode: ParamListMode,
+) -> ItemParams fails { Rejected } {
+    let allow_variadic = mode is .Extern | .Header
+    let allow_defaults = mode is .File | .Trait | .Header
+    let allow_trailing_closure = mode is .File | .Header
+    let trailing_msg = if allow_trailing_closure { TRAILING_DEFAULT_MSG } else { TRAILING_DEFAULT_PLAIN_MSG }
+    expect_punct(mut c, Punct.LParen)?;
+    let params: Vec<SurfaceParam> = Vec.new()
+    let seen = name_seen_new()
+    let variadic_from: Option<u8> = Option.None
+    let ptr_params: u64 = 0
+    let saw_default = false
+    let saw_closure_after_default = false
+    let caller_after_default: Option<u32> = Option.None
+    let nonfinal_caller_at: Option<u32> = Option.None
+    loop {
+        if eat_punct(mut c, Punct.RParen) { break () };
+        let lo = peek_lo(c)
+        if eat_punct(mut c, Punct.Ellipsis) {
+            if !allow_variadic || variadic_from is Option.Some || params.len() > 255 { fail parse_gap(lo, "invalid C variadic parameter boundary") }
+            variadic_from = Option.Some(params.len().to_u8())
+        }
+        // An extern op parameter's one attribute, `@ptr`, rides the symbol's mask, not the param.
+        let attrs: Vec<SurfaceAttr> = parse_attrs(mut c, mut tree)?
+        if mode is .Extern {
+            if parse_ptr_param_attr(attrs)? {
+                if params.len() >= 64 { fail parse_gap(lo, "@ptr marks one of an extern op's first 64 parameters") }
+                ptr_params = ptr_params | (1u64 << params.len())
+            }
+            attrs = []
+        }
+        let binder = if eat_kw(mut c, Keyword.Move) { Binder.Move } else if eat_mut(mut c) { Binder.Mut } else { reject_view_param(c)?; Binder.View }
+        let param_lo = peek_lo(c)
+        let param = parse_closure_param_name(mut c)?
+        if param != "" && name_seen_take(mut seen, param, lo) is Option.Some(prior) {
+            fail parse_gap(param_lo, "duplicate parameter `${param}`, first declared at byte ${prior}")
+        }
+        expect_punct(mut c, Punct.Colon)?;
+        let ty = parse_type_in(mut c, mut tree, .Param)?
+        if caller_after_default is Option.Some(at) && nonfinal_caller_at is Option.None {
+            nonfinal_caller_at = Option.Some(at)
+        }
+        let is_caller = for a in attrs { if a.path == "caller" || a.path == "std.caller" { break true } } else { false }
+        let is_closure = allow_trailing_closure && binder is Binder.View && attrs.len() == 0 && ty.index() < tree.types.len() && tree.types[ty.index()].kind is SurfaceTypeKind.Closure
+        let default: Option<SurfaceExprId> = if eat_punct(mut c, Punct.Assign) {
+            if !allow_defaults { fail parse_gap(lo, "default parameter values are only allowed on `fn` and `trait` declarations") }
+            if binder is Binder.Mut { fail parse_gap(lo, "a `mut` parameter cannot have a default value") }
+            if is_caller { fail parse_gap(lo, "a `@caller` parameter cannot have a default value") }
+            if attrs.len() != 0 { fail parse_gap(lo, "a parameter with a default value cannot carry attributes") }
+            if saw_closure_after_default && nonfinal_caller_at is Option.None { fail parse_gap(lo, trailing_msg) }
+            saw_default = true
+            Option.Some(parse_expr(mut c, mut tree)?)
+        } else {
+            if saw_default {
+                if is_caller {
+                    caller_after_default = Option.Some(lo)
+                } else if is_closure && !saw_closure_after_default && caller_after_default is Option.None {
+                    saw_closure_after_default = true
+                } else if nonfinal_caller_at is Option.None {
+                    fail parse_gap(lo, trailing_msg)
+                }
+            }
+            Option.None
+        }
+        params.push(SurfaceParam { name: param, binder, ty, span: parsed_span(c, lo), attrs, default });
+        parse_sep(mut c, Punct.RParen, "comma, newline")?;
+        continue
+    };
+    if nonfinal_caller_at is Option.Some(at) {
+        fail parse_gap(at, trailing_msg)
+    }
+    ItemParams { params, variadic_from, ptr_params }
+}
+
+/// `from s`, `from a, b`, `from {}` or `from { a, b }` after a return type: the parameters a
+/// held result holds. On an op with no body it is all a caller knows; on a function's body it
+/// is the ceiling the body's inferred views are held to and the one its callers read (Pain
+/// #105). An impl or layer op writes none (item_fn refuses it at the word).
+/// Origin paths (`place(p)`, `slots(p)`, `|`) are refused at their byte.
+priv fn item_from(mut c: ParseCursor) -> Option<Vec<str>> fails { Rejected } {
+    if !eat_ctx(mut c, ContextWord.From) { Option.None } else {
+        let names: Vec<str> = if eat_punct(mut c, Punct.LBrace) {
+            parse_braced_idents(mut c)?
+        } else {
+            let list: Vec<str> = Vec.new()
+            list.push(parse_ident(mut c)?)
+            while eat_punct(mut c, Punct.Comma) { list.push(parse_ident(mut c)?) }
+            list
+        }
+        if at_punct(c, Punct.Pipe) || at_punct(c, Punct.LParen) || at_punct(c, Punct.Dot) || at_punct(c, Punct.LBracket) { fail parse_gap(peek_lo(c), "origin paths in a from clause") }
+        Option.Some(names)
+    }
+}
+
+/// Decode a quoted test-name token through `string_token_frame`, keeping `$name` and `${...}` as
+/// literal text instead of interpolation holes. Standard escapes (including `\"`, `\n`, and `$$`)
+/// still decode so existing `$$` test names and the printer's round-trip keep one spelling.
+priv fn item_test_name_decode(token: LexToken) -> str fails { Rejected } {
+    let frame = string_token_frame(token)?
+    let text: str = ""
+    for p in frame.pieces {
+        match p {
+            StringPiece.Raw { lo, hi } => text.push(token.text[lo..hi]),
+            StringPiece.Scalar { value } => text.push(std.text.from_scalar(value)),
+            StringPiece.Name { lo, hi } => text.push(token.text[lo..hi]),
+            StringPiece.Expr { lo, hi } => text.push(token.text[lo - 2u64..hi + 1u64]),
+        }
+    };
+    text
+}
+
+/// A test or prop name is the text inside the quotes with `$` interpolation disabled.
+priv fn item_test_name(mut c: ParseCursor, what: str) -> str fails { Rejected } {
+    let tok = peek_token(c)
+    if !(tok.kind is Tok.Quoted) { fail parse_gap(tok.span.lo, "expected quoted $what name") };
+    skip_token(mut c);
+    item_test_name_decode(tok)?
+}
+
+/// Parse a non-empty braced `provide { ... }` item list.
+priv fn parse_provide_items(mut c: ParseCursor, mut tree: Surface) -> Vec<SurfaceArg> fails { Rejected } {
+    expect_punct(mut c, Punct.LBrace)?
+    let items: Vec<SurfaceArg> = Vec.new()
+    while !eat_punct(mut c, Punct.RBrace) {
+        let binder = if eat_kw(mut c, Keyword.Move) { Binder.Move } else if eat_mut(mut c) { Binder.Mut } else { Binder.View }
+        items.push(SurfaceArg { binder, value: parse_expr(mut c, mut tree)? })
+        parse_sep(mut c, Punct.RBrace, "comma, newline")?
+    }
+    if items.len() == 0 { fail parse_gap(peek_lo(c), "expected a provided item") }
+    items
+}
+
+/// Parse a test or prop body block, rejecting `needs` and `fails` clauses with guidance.
+priv fn item_test_block(
+    mut c: ParseCursor,
+    mut tree: Surface,
+    what: str,
+) -> SurfaceExprId fails { Rejected } {
+    if at_ctx(c, .Needs) {
+        fail parse_gap(
+            peek_lo(c),
+            "$what takes no `needs` clause; supply layers with `provide { ... }` instead",
+        )
+    }
+    if at_ctx(c, .Fails) {
+        fail parse_gap(
+            peek_lo(c),
+            "$what takes no `fails` clause; omit it and use `?` directly in the body",
+        )
+    }
+    item_block(mut c, mut tree)?
+}
+
+/// A test body: either a plain braced block or `provide { ... } { ... }` (Decision #153),
+/// wrapped in a grouping `Block` so its surface tree matches `test "..." { provide { ... } { ... } }`.
+/// Parses only the `provide` header and its braced body so trailing operators never attach.
+priv fn item_test_body(
+    mut c: ParseCursor,
+    mut tree: Surface,
+    what: str,
+) -> SurfaceExprId fails { Rejected } {
+    let lo = peek_lo(c)
+    if !eat_expr_head(mut c, ExprHead.Provide) { item_test_block(mut c, mut tree, what)? } else {
+        let items = parse_provide_items(mut c, mut tree)?
+        let body = item_test_block(mut c, mut tree, what)?
+        let span = parsed_span(c, lo)
+        let provided = emit_expr(mut tree, span, move SurfaceExprKind.Provide { items, body })
+        emit_expr(mut tree, span, move SurfaceExprKind.Block { stmts: Vec.new(), tail: Option.Some(provided) })
+    }
+}
+
+priv struct ItemHead {
+    priv item_lo: u32
+    priv is_shareable: bool
+    priv is_extern: bool
+    priv kw_kind: Tok
+    priv kw_lo: u32
+    priv name_start: u64
+    priv name: str
+    priv name_span: TextSpan
+}
+
+/// Parse an item's `shareable`/`extern` modifiers, keyword, and declared name without reading
+/// generics, parameters, trailing clauses, or the body.
+priv fn parse_item_head(mut c: ParseCursor) -> ItemHead fails { Rejected } {
+    let item_lo = peek_lo(c)
+    let is_shareable = eat_ctx(mut c, .Shareable)
+    let is_extern = eat_ctx(mut c, .Extern)
+    if is_shareable && !is_extern && !at_ctx(c, .Service) {
+        fail parse_gap(peek_lo(c), "expected `service` or `extern service` after `shareable`")
+    }
+    if is_extern && !at_ctx(c, .Service) {
+        fail parse_gap(peek_lo(c), "expected service after extern")
+    }
+    let kw_kind = peek_kind(c)
+    let kw_lo = peek_lo(c)
+    skip_token(mut c)
+    let name_start = c.pos
+    let name = match kw_kind {
+        .Context { k: .Impl } => "",
+        .Keyword { k: .Test } => item_test_name(mut c, "test")?,
+        .Context { k: .Prop } => item_test_name(mut c, "property")?,
+        .Keyword { k: .Fn | .Const } | .Context { k: .Layer | .Bundle } => parse_type_path(mut c)?,
+        .Keyword { k: .Struct | .Enum } | .Context { k: .Trait | .Service | .Type } => {
+            if peek_kind(c) is .Keyword { k: .SelfType }
+                && !(next_kind(c) is .Punct { p: .Dot })
+            {
+                fail parse_gap(
+                    peek_lo(c),
+                    "`Self` is a reserved type name and cannot be declared, even as `r#Self`",
+                )
+            }
+            parse_type_path(mut c)?
+        },
+        _ => fail parse_gap(kw_lo, "unsupported item"),
+    }
+    let name_span = if c.pos == name_start {
+        TextSpan { lo: 0, hi: 0 }
+    } else {
+        parsed_span(c, c.tokens[name_start].span.lo)
+    }
+    ItemHead { item_lo, is_shareable, is_extern, kw_kind, kw_lo, name_start, name, name_span }
+}
+
+/// Whether [[parse_item_name_span]] matches an identifier path (or trailing dotted suffix) or a
+/// decoded quoted `test`/`prop` title.
+@derive(Copy)
+pub enum ItemNameKind {
+    Ident
+    Quoted
+}
+
+/// Byte offset of a declaration's first post-attribute token and, when matched, its name span.
+@derive(Copy)
+pub struct ItemHeadSpan {
+    pub head_lo: u64
+    pub name: Option<TextSpan>
+}
+
+priv const ITEM_HEAD_INIT_BYTES: u64 = 256
+priv const ITEM_HEAD_MAX_BYTES: u64 = 65536
+
+/// Inner byte span of a `Tok.Quoted` token already validated by `string_token_frame`.
+priv fn item_quoted_inner_span(bytes: [u8], span: TextSpan) -> TextSpan {
+    let lo = span.lo.to_u64()
+    let hi = span.hi.to_u64()
+    if hi > bytes.len() || hi < lo + 2 { return span }
+    let rq = raw_string_quote(bytes, lo)
+    if rq != 0 {
+        let hashes = rq - lo - 1
+        return TextSpan { lo: (rq + 1).to_u32(), hi: (hi - 1 - hashes).to_u32() }
+    }
+    if hi - lo >= 6 && bytes[lo + 1] == '"' && bytes[lo + 2] == '"' {
+        return TextSpan { lo: (lo + 3).to_u32(), hi: (hi - 3).to_u32() }
+    }
+    TextSpan { lo: (lo + 1).to_u32(), hi: (hi - 1).to_u32() }
+}
+
+/// Match `label` against a parsed `ItemHead` in linear time: exact decoded title for `.Quoted`, or
+/// full path / trailing dot-separated suffix for `.Ident` (preserving `r#` prefixes in the span).
+priv fn item_head_match(
+    bytes: [u8],
+    tokens: [LexToken],
+    head: ItemHead,
+    name_end: u64,
+    label: str,
+    kind: ItemNameKind,
+) -> Option<TextSpan> {
+    if label.len() == 0 || name_end <= head.name_start { return .None }
+    let is_quoted = head.kw_kind is .Keyword { k: .Test } || head.kw_kind is .Context { k: .Prop }
+    match kind {
+        .Quoted => if is_quoted && head.name == label {
+            .Some(item_quoted_inner_span(bytes, head.name_span))
+        } else {
+            .None
+        }
+        .Ident => {
+            if is_quoted { return .None }
+            let nlen = head.name.len()
+            let llen = label.len()
+            let matched = if nlen == llen {
+                head.name == label
+            } else {
+                nlen > llen && head.name.byte(nlen - llen - 1) == '.' && head.name.ends_with(label)
+            }
+            if !matched { return .None }
+            let lbytes: [u8] = label
+            let segs: u64 = 1
+            for b in lbytes { if b == '.' { segs += 1 } }
+            let span_toks = segs * 2 - 1
+            if name_end - head.name_start < span_toks { return .None }
+            let lo = tokens[name_end - span_toks].span.lo
+            let hi = tokens[name_end - 1].span.hi
+            .Some(TextSpan { lo, hi })
+        }
+    }
+}
+
+/// Locate a single declaration's post-attribute header start and declared name span matching
+/// `label`, lexing a geometrically growing prefix of `src` (capped at 64 KiB, stopping once an
+/// unsplit token follows the declared name) and reusing [[parse_attrs]], `parse_vis`,
+/// `parse_decl_ownership`, and `parse_item_head`.
+pub fn parse_item_name_span(src: str, label: str, kind: ItemNameKind) -> ItemHeadSpan {
+    if src.len() > std.u32.MAX.to_u64() { return ItemHeadSpan { head_lo: 0, name: .None } }
+    let all: [u8] = src
+    let start = lex_skip_manifest_trivia(all, 0)
+    if start >= all.len() { return ItemHeadSpan { head_lo: start, name: .None } }
+    let head_src = src[start..all.len()]
+    let hbytes: [u8] = head_src
+    let n = hbytes.len()
+    let limit = head_src.floor_char_boundary(std.num.min<u64>(n, ITEM_HEAD_MAX_BYTES))
+    let first_cap = head_src.floor_char_boundary(std.num.min<u64>(limit, ITEM_HEAD_INIT_BYTES))
+    let cut = std.bytes.find_byte(hbytes, 0, first_cap, '\n')
+    let head_lo = start
+    let tokens: Vec<LexToken> = []
+    let docs: Vec<SurfaceDoc> = []
+    loop {
+        docs.clear()
+        let complete = try {
+            lex_for_parse_docs_into(head_src[0..cut], false, mut docs, mut tokens)?
+            true
+        } catch {
+            Rejected => false
+        }
+        let at_line_end = cut == n || hbytes[cut] == '\n'
+        let c = ParseCursor { tokens: std.mem.take(mut tokens), pos: 0 }
+        let tree = new_surface()
+        let attrs_ok = try {
+            let _ = parse_attrs(mut c, mut tree)?
+            true
+        } catch {
+            Rejected => false
+        }
+        if attrs_ok {
+            if !(peek_kind(c) is .End) {
+                head_lo = start + peek_lo(c).to_u64()
+            } else if complete && cut == n {
+                head_lo = start + n
+            }
+            let parsed: Option<ItemHead> = try {
+                let _ = parse_vis(mut c)?
+                let _ = parse_decl_ownership(mut c)?
+                .Some(parse_item_head(mut c)?)
+            } catch {
+                Rejected => .None
+            }
+            if parsed is .Some(ih) {
+                // Require one unsplit token past the name (unless at EOF) so a dotted path or
+                // identifier split across `cut` is never accepted prematurely.
+                let terminated = cut == n
+                    || (!(peek_kind(c) is .End)
+                        && (at_line_end || peek_span(c).hi.to_u64() < cut))
+                if terminated {
+                    let toks = c.tokens.view_of()
+                    let matched = item_head_match(hbytes, toks, ih, c.pos, label, kind)
+                    let off = start.to_u32()
+                    let name: Option<TextSpan> = match matched {
+                        .Some(sp) => .Some(TextSpan { lo: off + sp.lo, hi: off + sp.hi })
+                        .None => .None
+                    }
+                    return ItemHeadSpan { head_lo, name }
+                }
+            } else if complete && at_line_end
+                && !(peek_kind(c) is .End)
+                && !(next_kind(c) is .End)
+            {
+                break
+            }
+        }
+        tokens = c.tokens
+        if cut >= limit { break }
+        cut = item_head_next_cut(head_src, hbytes, cut, limit)
+    }
+    ItemHeadSpan { head_lo, name: .None }
+}
+
+/// Next geometrically grown, newline-aligned prefix boundary within `limit`.
+priv fn item_head_next_cut(head_src: str, hbytes: [u8], cut: u64, limit: u64) -> u64 {
+    let next_min = if cut < 128 { ITEM_HEAD_INIT_BYTES } else { std.u64.saturating_mul(cut, 2) }
+    let next_cap = head_src.floor_char_boundary(std.num.min<u64>(next_min, limit))
+    let scan_hi = head_src.floor_char_boundary(
+        std.num.min<u64>(std.u64.saturating_mul(next_cap, 2), limit),
+    )
+    let next_cut = std.bytes.find_byte(hbytes, next_cap, scan_hi, '\n')
+    if next_cut > cut { next_cut } else { limit }
+}
+
+/// Parsed byte spans (relative to `src`) and `scratch.tokens` slice for one declaration's header,
+/// stopping before its body brace, `;`, or `=` RHS (`const`, `bundle`, `layer`, `fn`). `type`
+/// keeps its `= T (where ...)?` target because that is its signature.
+pub struct ItemHeader {
+    /// Byte offset of `scratch.tokens`'s lexed slice within `src`.
+    pub base: u32
+    /// Start byte of the first post-attribute header token in `src`.
+    pub head: u32
+    /// End byte (exclusive) of the last header token in `src`.
+    pub header_end: u32
+    /// Start index (inclusive) in `scratch.tokens` of the header's tokens.
+    pub tok_lo: u64
+    /// End index (exclusive) in `scratch.tokens` of the header's tokens.
+    pub tok_hi: u64
+    /// Declared name span in `src` (`0..0` for `impl`).
+    pub name_span: TextSpan
+    /// Target type span after `for` in an `impl` header (in `src`).
+    pub for_ty: Option<TextSpan>
+    /// Declared generic parameter names (populated for `impl` headers).
+    pub impl_params: Vec<str>
+}
+
+/// Parse one declaration's optional `namespace` lines, attributes, and header without consuming
+/// its body brace, `;`, or `=` RHS (`const`, `bundle`, `layer`, `fn`).
+priv fn parse_item_header_cursor(
+    mut c: ParseCursor,
+    mut tree: Surface,
+    base: u32,
+) -> (Tok, ItemHeader) fails { Rejected } {
+    while at_kw(c, .Namespace) {
+        skip_token(mut c)
+        let _ = parse_namespace_line(mut c)?
+    }
+    let _ = parse_attrs(mut c, mut tree)?
+    let tok_lo = c.pos
+    let head = peek_lo(c)
+    let _ = parse_vis(mut c)?
+    let _ = parse_decl_ownership(mut c)?
+    let ih = parse_item_head(mut c)?
+    let for_ty: Option<TextSpan> = .None
+    let impl_params: Vec<str> = []
+    match ih.kw_kind {
+        .Keyword { k: .Fn } => {
+            let _ = parse_generics(mut c, mut tree)?
+            let ps = item_param_list(mut c, mut tree, .Header)?
+            let _ = type_ret(mut c, mut tree)?
+            let _ = item_from(mut c)?
+            let needs_row = parse_needs_row(mut c, mut tree)?
+            // Extern/trait/service ops do not forward `E`, so accept braced rows with or without
+            // `E` in header mode while still allowing bare `fails E` on forwarding functions.
+            let bare_forward = item_forwards_fails(tree, ps.params)
+                && at_ctx(c, .Fails) && !(next_kind(c) is .Punct { p: .LBrace })
+            let fails_row = parse_fails_row(mut c, mut tree, bare_forward)?
+            if needs_row is .None && !(fails_row is .None) && at_ctx(c, .Needs) {
+                fail parse_gap(peek_lo(c), "`fails { ... }` must follow `needs { ... }`")
+            }
+            let _ = parse_contracts(mut c, mut tree)?
+        }
+        .Keyword { k: .Struct | .Enum } | .Context { k: .Trait } => {
+            let _ = parse_generics_with(mut c, mut tree, true)?
+        }
+        .Keyword { k: .Const } => {
+            expect_punct(mut c, .Colon)?
+            let _ = parse_type(mut c, mut tree)?
+        }
+        .Keyword { k: .Test } | .Context { k: .Prop } => {
+            if at_punct(c, .LParen) { let _ = item_param_list(mut c, mut tree, .Plain)? }
+            if ih.kw_kind is .Context { k: .Prop } && eat_ctx(mut c, .Where) {
+                let _ = parse_expr_mode(mut c, mut tree, false)?
+            }
+        }
+        .Context { k: .Service } => {
+            if eat_ctx(mut c, .Default) { let _ = parse_type(mut c, mut tree)? }
+        }
+        .Context { k: .Bundle } => ()
+        .Context { k: .Layer } => if !at_punct(c, .Assign) {
+            if at_punct(c, .LParen) { let _ = item_param_list(mut c, mut tree, .Plain)? }
+            expect_punct(mut c, .Colon)?
+            let _ = parse_type(mut c, mut tree)?
+            while eat_punct(mut c, .Comma) { let _ = parse_type(mut c, mut tree)? }
+            let _ = parse_needs_and_fails_rows(mut c, mut tree, true, false)?
+        }
+        .Context { k: .Impl } => {
+            let gs = parse_generics(mut c, mut tree)?
+            for g in gs { impl_params.push(g.name.clone()) }
+            let _ = parse_type(mut c, mut tree)?
+            expect_kw(mut c, .For)?
+            let for_id = parse_type(mut c, mut tree)?
+            for_ty = .Some(tree.types[for_id.index()].span)
+        }
+        .Context { k: .Type } => {
+            expect_punct(mut c, .Assign)?
+            let _ = parse_type(mut c, mut tree)?
+            if eat_ctx(mut c, .Where) { let _ = parse_expr(mut c, mut tree)? }
+        }
+        _ => fail parse_gap(ih.kw_lo, "unsupported item")
+    }
+    let header_end = parsed_span(c, head).hi
+    let name_span = if ih.name_span.lo == 0 && ih.name_span.hi == 0 {
+        ih.name_span
+    } else {
+        TextSpan { lo: base + ih.name_span.lo, hi: base + ih.name_span.hi }
+    }
+    let shifted_for: Option<TextSpan> = match for_ty {
+        .Some(sp) => .Some(TextSpan { lo: base + sp.lo, hi: base + sp.hi })
+        .None => .None
+    }
+    let hdr = ItemHeader {
+        base,
+        head: base + head,
+        header_end: base + header_end,
+        tok_lo,
+        tok_hi: c.pos,
+        name_span,
+        for_ty: shifted_for,
+        impl_params,
+    }
+    (ih.kw_kind, hdr)
+}
+
+/// Whether `c` sits on a valid boundary after a header of kind `kw_kind`.
+priv fn item_header_at_end(c: ParseCursor, kw_kind: Tok) -> bool {
+    match peek_kind(c) {
+        .End => true
+        .Punct { p: .LBrace | .Semi | .RBrace } => true
+        .Punct { p: .Assign } => kw_kind is .Keyword { k: .Fn | .Const }
+            || kw_kind is .Context { k: .Bundle | .Layer }
+        .ExprHead { k: .Provide } => kw_kind is .Keyword { k: .Test }
+            || kw_kind is .Context { k: .Prop }
+        _ => peek_newline(c)
+            && (kw_kind is .Keyword { k: .Fn } || kw_kind is .Context { k: .Type })
+    }
+}
+
+/// Parse a single declaration's header (including bodyless trait, service, and extern ops),
+/// lexing a geometrically growing prefix of `src` (capped at 64 KiB) and reusing `scratch`.
+/// On `.Some(hdr)`, `scratch.tokens[hdr.tok_lo..hdr.tok_hi]` holds the header's lexed tokens
+/// (with spans relative to `hdr.base`; slice `src` directly because `take_token` may move `text`).
+pub fn parse_item_header(src: str, mut scratch: ParseScratch) -> Option<ItemHeader> {
+    if src.len() > std.u32.MAX.to_u64() { return .None }
+    let all: [u8] = src
+    let start = lex_skip_manifest_trivia(all, 0)
+    if start >= all.len() { return .None }
+    let head_src = src[start..all.len()]
+    let hbytes: [u8] = head_src
+    let n = hbytes.len()
+    let limit = head_src.floor_char_boundary(std.num.min<u64>(n, ITEM_HEAD_MAX_BYTES))
+    let first_cap = head_src.floor_char_boundary(std.num.min<u64>(limit, ITEM_HEAD_INIT_BYTES))
+    let cut = std.bytes.find_byte(hbytes, 0, first_cap, '\n')
+    loop {
+        let tree = parse_scratch_take_surface(mut scratch)
+        let tokens = std.mem.take(mut scratch.tokens)
+        let complete = try {
+            lex_for_parse_docs_into(head_src[0..cut], false, mut tree.docs, mut tokens)?
+            true
+        } catch {
+            Rejected => false
+        }
+        let at_line_end = cut == n || hbytes[cut] == '\n'
+        let binds = std.mem.take(mut scratch.binds)
+        binds.clear()
+        let c = ParseCursor { tokens: move tokens, pos: 0, binds: move binds }
+        let off = start.to_u32()
+        let parsed: Option<(Tok, ItemHeader)> = try {
+            .Some(parse_item_header_cursor(mut c, mut tree, off)?)
+        } catch {
+            Rejected => .None
+        }
+        let out: Option<ItemHeader> = if parsed is .Some((kw_kind, hdr)) {
+            let unsplit = (complete && cut == n)
+                || (!(peek_kind(c) is .End)
+                    && (at_line_end || peek_span(c).hi.to_u64() < cut))
+            // `pat_fields_follow` and `provide_has_second_brace` look past `{ ... }` to tell a
+            // braced pattern or `provide { L } { body }` inside a condition from the item body `{`.
+            let ends_in_unbraced_pat = c.pos > 0 && tree.pats.len() > 0
+                && off + tree.pats[tree.pats.len() - 1].span.hi == hdr.header_end
+                && !(c.tokens[c.pos - 1].kind is .Punct { p: .RParen })
+                && match tree.pats[tree.pats.len() - 1].kind {
+                    .Variant { braced: false, .. } | .Name => true
+                    .Or { alts } => alts.len() > 0
+                        && tree.pats[alts[alts.len() - 1].index()].kind
+                            is .Variant { braced: false, .. } | .Name
+                    _ => false
+                }
+            let ends_in_expr = tree.exprs.len() > 0
+                && off + tree.exprs[tree.exprs.len() - 1].span.hi == hdr.header_end
+            let ends_in_provide = ends_in_expr && c.pos > 0
+                && c.tokens[c.pos - 1].kind is .ExprHead { k: .Provide }
+                && (c.pos < 2 || !(c.tokens[c.pos - 2].kind is .Punct { p: .Dot }))
+            // At `cut == limit`, `!complete` still leaves lookahead truncated, so return `.None`
+            // (the loop breaks on `cut >= limit`) instead of emitting a cut-off header.
+            let truncated = cut < limit || !complete
+            let brace_wait = (ends_in_unbraced_pat || ends_in_provide)
+                && at_punct(c, .LBrace) && truncated
+                && !(skip_balanced_braces(c, c.pos) is .Some(after_i)
+                    && after_i < c.tokens.len()
+                    && !(c.tokens[after_i].kind is .End)
+                    && (at_line_end || c.tokens[after_i].span.hi.to_u64() < cut))
+            // A trailing contract/refinement expression may have a truncated multi-token lookahead
+            // (such as newline-separated generic args in `ok<u8\n u16\n>()`), so defer soft
+            // newline boundaries until a hard terminator or a complete lex at `limit`.
+            let soft_wait = ends_in_expr && truncated
+                && !(peek_kind(c) is .End | .Punct { p: .LBrace | .Semi | .RBrace | .Assign })
+            if unsplit && !brace_wait && !soft_wait && item_header_at_end(c, kw_kind) {
+                .Some(hdr)
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        parse_scratch_keep_vec(mut scratch.binds, move c.binds, PARSE_SCRATCH_MAX_BINDS)
+        parse_scratch_recycle(mut scratch, move tree)
+        if out is .Some {
+            scratch.tokens = c.tokens
+            return out
+        }
+        parse_scratch_keep_vec(mut scratch.tokens, move c.tokens, PARSE_SCRATCH_MAX_TOKENS)
+        if cut >= limit { break }
+        cut = item_head_next_cut(head_src, hbytes, cut, limit)
+    }
+    .None
+}
+
+/// Surface children index shared arenas. Dispatch before parsing a name so that an unknown item
+/// fails at its keyword.
+pub fn parse_item(mut c: ParseCursor, mut tree: Surface) fails { Rejected } {
+    let ItemHead { item_lo, is_shareable, is_extern, kw_kind, kw_lo, name, name_span, .. } =
+        parse_item_head(mut c)?
+    if kw_kind is Tok.Keyword { k: Keyword.Fn } {
+        let item = item_fn(mut c, mut tree, move name, kw_lo, ItemOwner.File, Option<str>.None)?
+        item.name_span = name_span
+        tree.items.push(item)
+    } else {
+        let generics: Vec<SurfaceGeneric> = Vec.new()
+        let kind = match kw_kind {
+        Tok.Keyword { k: Keyword.Struct } => { generics = parse_generics_with(mut c, mut tree, true)?; SurfaceItemKind.Struct { fields: item_fields(mut c, mut tree)? } },
+        Tok.Keyword { k: Keyword.Enum } => { generics = parse_generics_with(mut c, mut tree, true)?; item_enum(mut c, mut tree)? },
+        Tok.Keyword { k: Keyword.Const } => {
+            expect_punct(mut c, Punct.Colon)?;
+            let ty = parse_type(mut c, mut tree)?
+            expect_punct(mut c, Punct.Assign)?;
+            let value = parse_expr(mut c, mut tree)?
+            item_end(mut c, "end of const declaration")?
+            SurfaceItemKind.Const { ty, value }
+        },
+        Tok.Keyword { k: Keyword.Test } | Tok.Context { k: ContextWord.Prop } => {
+            let is_prop = kw_kind is Tok.Context { k: ContextWord.Prop }
+            let params: Vec<SurfaceParam> = if at_punct(c, Punct.LParen) {
+                item_param_list(mut c, mut tree, .Plain)?.params
+            } else {
+                []
+            }
+            let guard: Option<SurfaceExprId> = if at_ctx(c, ContextWord.Where) {
+                let where_lo = peek_lo(c); skip_token(mut c)
+                if !is_prop { fail parse_gap(where_lo, "`where` preconditions are only allowed on `prop` declarations") }
+                Option.Some(parse_expr_mode(mut c, mut tree, false)?)
+            } else { Option.None }
+            let what = if is_prop { "a prop" } else { "a test" }
+            let body = item_test_body(mut c, mut tree, what)?
+            SurfaceItemKind.Test { params, body, is_prop, guard }
+        },
+        Tok.Context { k: ContextWord.Trait } => {
+            let generics = parse_generics_with(mut c, mut tree, true)?
+            SurfaceItemKind.Trait { generics, members: item_members(mut c, mut tree, ItemOwner.Trait)? }
+        },
+        Tok.Context { k: ContextWord.Service } => {
+            let default_layer: Option<SurfaceTyId> = if eat_ctx(mut c, ContextWord.Default) { Option.Some(parse_type(mut c, mut tree)?) } else { Option.None }
+            SurfaceItemKind.Service { members: item_members(mut c, mut tree, if is_extern { ItemOwner.Extern } else { ItemOwner.Service })?, shareable: is_shareable, default_layer }
+        },
+        Tok.Context { k: ContextWord.Bundle } => if eat_punct(mut c, Punct.Assign) { SurfaceItemKind.Bundle { items: bundle_items(mut c, mut tree, kw_lo)? } } else { fail parse_gap(kw_lo, "a bundle is written `bundle Name = { A, B }`") },
+        Tok.Context { k: ContextWord.Layer } => if eat_punct(mut c, Punct.Assign) { SurfaceItemKind.Bundle { items: bundle_items(mut c, mut tree, kw_lo)? } } else {
+            let params: Vec<SurfaceParam> = if at_punct(c, Punct.LParen) {
+                item_param_list(mut c, mut tree, .Plain)?.params
+            } else {
+                []
+            }
+            expect_punct(mut c, Punct.Colon)?;
+            let services: Vec<SurfaceTyId> = []
+            services.push(parse_type(mut c, mut tree)?)
+            while eat_punct(mut c, Punct.Comma) { services.push(parse_type(mut c, mut tree)?) }
+            for s in services {
+                if tree.types[s.index()].kind is SurfaceTypeKind.Tuple { fail parse_gap(tree.types[s.index()].span.lo, "a layer's service is a name; a bundle is `bundle Name = { A, B }`") }
+            }
+            let (needs_row, fails_row) = parse_needs_and_fails_rows(mut c, mut tree, true, false)?
+            let forward: Option<TextSpan> = .None
+            let members = item_members_rest(mut c, mut tree, ItemOwner.Layer, mut forward)?
+            SurfaceItemKind.Layer { params, services, needs_row, fails_row, members, forward }
+        },
+        Tok.Context { k: ContextWord.Impl } => {
+            let generics = parse_generics(mut c, mut tree)?
+            let trait_ty = parse_type(mut c, mut tree)?
+            expect_kw(mut c, Keyword.For)?;
+            let for_ty = parse_type(mut c, mut tree)?
+            let needs_at = peek_lo(c)
+            if eat_ctx(mut c, ContextWord.Needs) { fail parse_gap(needs_at, "impl blocks cannot declare `needs`; traits are strictly pure — use a `service` and `layer` for capability-bearing operations") }
+            if eat_punct(mut c, Punct.Semi) { SurfaceItemKind.DerivedImpl { generics, trait_ty, for_ty } }
+            else { SurfaceItemKind.Impl { generics, trait_ty, for_ty, members: item_members(mut c, mut tree, ItemOwner.Impl)? } }
+        },
+        Tok.Context { k: ContextWord.Type } => {
+            expect_punct(mut c, Punct.Assign)?;
+            let ty = parse_type(mut c, mut tree)?
+            let rule: Option<SurfaceExprId> = if eat_ctx(mut c, ContextWord.Where) { Option.Some(parse_expr(mut c, mut tree)?) } else { Option.None }
+            item_end(mut c, "end of type declaration")?;
+            SurfaceItemKind.Alias { ty, rule }
+        },
+        _ => fail parse_gap(kw_lo, "unsupported item")
+        };
+        tree.items.push(SurfaceItem { name, name_span, span: parsed_span(c, item_lo), kind, generics })
+    }
+}
+
+/// `{ A, B }` after `bundle Name =`, and after the legacy `layer Name =`: the member layers,
+/// in written order. Each entry is one provider name; resolve checks that it names a layer. The
+/// list is never empty, and a bundle has no members, parameters or header of its own.
+priv fn bundle_items(mut c: ParseCursor, mut tree: Surface, lo: u32) -> Vec<SurfaceTyId> fails { Rejected } {
+    expect_punct(mut c, Punct.LBrace)?
+    let items: Vec<SurfaceTyId> = []
+    while !eat_punct(mut c, Punct.RBrace) {
+        items.push(parse_type(mut c, mut tree)?)
+        parse_sep(mut c, .RBrace, "comma, newline")?
+    }
+    if items.len() == 0 { fail parse_gap(lo, "a bundle names at least one layer") }
+    item_end(mut c, "end of bundle")?;
+    items
+}
+
+/// A layer's state, `let name: T = value;`. Unlike a local `let`, the type is required, so leaving
+/// it out is refused at the name rather than at whichever token follows.
+priv fn layer_state(mut c: ParseCursor, mut tree: Surface) -> SurfaceItem fails { Rejected } {
+    let lo = peek_lo(c); skip_token(mut c)
+    let name_at = c.pos
+    let name_lo = peek_lo(c)
+    let name = parse_ident(mut c)?
+    let name_span = parsed_span(c, name_lo)
+    let has_colon = eat_punct(mut c, Punct.Colon)
+    let line_ends = !has_colon && peek_newline(c) && !(peek_kind(c) is Tok.End)
+    if line_ends || at_punct(c, Punct.Assign) || at_punct(c, Punct.Semi) || at_punct(c, Punct.RBrace) {
+        fail parse_gap_span(name_span, Code.Syntax, "a layer's `let` needs a type: write `let ${word_token_text(c.tokens[name_at])}: T = ...`")
+    }
+    if !has_colon { expect_punct(mut c, Punct.Colon)? }
+    let ty = parse_type(mut c, mut tree)?
+    expect_punct(mut c, Punct.Assign)?
+    let value = parse_expr(mut c, mut tree)?
+    item_end(mut c, "end of layer state")?
+    SurfaceItem { name, name_span, span: parsed_span(c, lo), kind: SurfaceItemKind.LayerLet { ty, value } }
+}
+
+/// Member docs target the first attribute, privacy marker or keyword, just as at top level.
+priv fn item_members(mut c: ParseCursor, mut tree: Surface, owner: ItemOwner) -> Vec<SurfaceMemberId> fails { Rejected } {
+    let rest: Option<TextSpan> = .None
+    item_members_rest(mut c, mut tree, owner, mut rest)?
+}
+
+priv fn item_members_rest(mut c: ParseCursor, mut tree: Surface, owner: ItemOwner, mut forward: Option<TextSpan>) -> Vec<SurfaceMemberId> fails { Rejected } {
+    expect_punct(mut c, Punct.LBrace)?
+    if owner is ItemOwner.Extern && at_punct(c, Punct.RBrace) { fail parse_gap(peek_lo(c), "expected an extern service function") }
+    let members: Vec<SurfaceMemberId> = Vec.new()
+    let seen = name_seen_new()
+    while !eat_punct(mut c, Punct.RBrace) {
+        if at_punct(c, Punct.Range) {
+            let at = peek_lo(c)
+            if !(owner is ItemOwner.Layer) { fail parse_gap(at, "only a layer can forward operations with `..`") }
+            skip_token(mut c)
+            forward = .Some(parsed_span(c, at))
+            if !eat_punct(mut c, Punct.RBrace) { fail parse_gap(peek_lo(c), "write `..` once, last, immediately before the layer's closing brace") }
+            break
+        }
+        if owner is ItemOwner.Layer && at_kw(c, Keyword.Let) {
+            let state = layer_state(mut c, mut tree)?
+            // A trait, service, impl or layer keeps its members sorted by name, so a second
+            // spelling would die later as `internal_error: seal encode: malformed` with no
+            // source span. Refuse it here instead, naming both places.
+            if name_seen_take(mut seen, state.name, state.name_span.lo) is Option.Some(prior_lo) {
+                fail parse_gap(state.name_span.lo, "duplicate member `${state.name}`, first declared at byte ${prior_lo}")
+            }
+            members.push(Ordinal.of(tree.members.len()))
+            tree.members.push(state)
+            continue
+        }
+        if owner is ItemOwner.Layer && defer_word(c) is Option.Some(kind) {
+            let lo = peek_lo(c); skip_token(mut c)
+            let action = parse_expr(mut c, mut tree)?
+            item_end(mut c, "end of layer step")?
+            members.push(Ordinal.of(tree.members.len()))
+            tree.members.push(SurfaceItem { name: "", span: parsed_span(c, lo), kind: SurfaceItemKind.Cleanup { kind, action } })
+            continue
+        }
+        let lo = peek_lo(c)
+        let raw_attrs = parse_attrs(mut c, mut tree)?
+        let objc_attr = if owner is ItemOwner.Extern { parse_objc_extern_attr(tree, raw_attrs)? } else { ObjcExternAttr { binding: Option.None, rest: raw_attrs } }
+        let (vis, vis_span) = parse_vis(mut c)?
+        expect_kw(mut c, .Fn)?
+        let name_lo = peek_lo(c)
+        let name = if owner is ItemOwner.Extern { parse_ident(mut c)? } else { parse_type_path(mut c)? }
+        let name_span = parsed_span(c, name_lo)
+        let item = item_fn(mut c, mut tree, move name, lo, owner, move objc_attr.binding)?
+        if name_seen_take(mut seen, item.name, name_span.lo) is Option.Some(prior_lo) {
+            fail parse_gap(name_span.lo, "duplicate member `${item.name}`, first declared at byte ${prior_lo}")
+        }
+        item.name_span = name_span
+        item.private_item = vis is .Private
+        item.vis = vis
+        item.vis_span = .Some(vis_span)
+        item.head = vis_span.lo
+        item.attrs = objc_attr.rest
+        if objc_attr.attr_lo is .Some(attr_lo) {
+            match std.mem.replace(mut item.extern_binding, .None) {
+                .Some(sym) => {
+                    sym.attr_lo = .Some(attr_lo)
+                    item.extern_binding = .Some(move sym)
+                }
+                .None => ()
+            }
+        }
+        members.push(Ordinal.of(tree.members.len()));
+        tree.members.push(item)
+    };
+    members
+}

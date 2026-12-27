@@ -1,0 +1,227 @@
+/// Ready, timer, and wait-bucket queue manipulation and PCT initialization for `DetSchedCore`.
+namespace std.rt;
+
+priv fn normalize_config(cfg: DetSchedConfig) -> DetSchedConfig {
+    let cap: u64 = if cfg.max_tasks == 0u64 {
+        DET_DEFAULT_MAX_TASKS
+    } else if cfg.max_tasks < DET_MIN_MAX_TASKS {
+        DET_MIN_MAX_TASKS
+    } else if cfg.max_tasks > DET_HARD_MAX_TASKS {
+        DET_HARD_MAX_TASKS
+    } else {
+        cfg.max_tasks
+    }
+    DetSchedConfig {
+        seed: cfg.seed,
+        max_tasks: cap,
+        max_turns: cfg.max_turns,
+        policy: cfg.policy,
+        trace_cap: cfg.trace_cap,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn wrap_inc_u32(x: u32) -> u32 {
+    x + 1u32
+}
+
+priv fn sort_u32_vec(mut v: Vec<u32>) {
+    let n = v.len()
+    if n < 2u64 { return }
+    let s: [u32] = v.items.slice_mut(0u64, n)
+    s.sort_u32()
+}
+
+priv fn vec_contains_u64(v: Vec<u64>, needle: u64) -> bool {
+    for i in 0..v.len() {
+        if v[i] == needle { return true }
+    }
+    false
+}
+
+priv fn record_event(mut s: DetSchedCore, task_id: DetTaskId, kind: DetEventKind, detail: u64) {
+    s.trace.record(DetTraceEntry {
+        turn: s.turns,
+        task_id,
+        kind,
+        detail,
+    })
+}
+
+priv fn slot_deadline(state: DetTaskState) -> Option<u64> {
+    match state {
+        .Sleeping { deadline_ns } => .Some(deadline_ns),
+        .Parked { deadline_ns, .. } => deadline_ns,
+        .Runnable | .Finished => .None,
+    }
+}
+
+priv fn ready_push(mut s: DetSchedCore, slot: u32) {
+    let si = slot.to_u64()
+    if s.slots[si].ready_pos != NO_POS { return }
+    let pos = s.ready.len().to_u32()
+    s.ready.push(slot)
+    s.slots[si].ready_pos = pos
+}
+
+priv fn ready_remove(mut s: DetSchedCore, slot: u32) {
+    let si = slot.to_u64()
+    let pos = s.slots[si].ready_pos
+    if pos == NO_POS { return }
+    let pi = pos.to_u64()
+    let last = s.ready.len() - 1u64
+    if pi != last {
+        let moved = s.ready[last]
+        s.ready[pi] = moved
+        s.slots[moved.to_u64()].ready_pos = pos
+    }
+    s.ready.truncate(last)
+    s.slots[si].ready_pos = NO_POS
+}
+
+priv fn timer_add(mut s: DetSchedCore, slot: u32) {
+    let si = slot.to_u64()
+    if s.slots[si].timer_pos != NO_POS { return }
+    let pos = s.timers.len().to_u32()
+    s.timers.push(slot)
+    s.slots[si].timer_pos = pos
+}
+
+priv fn timer_remove(mut s: DetSchedCore, slot: u32) {
+    let si = slot.to_u64()
+    let pos = s.slots[si].timer_pos
+    if pos == NO_POS { return }
+    let pi = pos.to_u64()
+    let last = s.timers.len() - 1u64
+    if pi != last {
+        let moved = s.timers[last]
+        s.timers[pi] = moved
+        s.slots[moved.to_u64()].timer_pos = pos
+    }
+    s.timers.truncate(last)
+    s.slots[si].timer_pos = NO_POS
+}
+
+priv fn bucket_add(mut s: DetSchedCore, key: u64, slot: u32) {
+    let bidx: u32 = if s.wait_index.get_cloned(key) is .Some(existing) {
+        existing
+    } else if s.free_buckets.len() > 0u64 {
+        let last = s.free_buckets.len() - 1u64
+        let recycled = s.free_buckets[last]
+        s.free_buckets.truncate(last)
+        s.wait_index.insert(key, recycled)
+        recycled
+    } else {
+        let created = s.buckets.len().to_u32()
+        s.buckets.push(DetWaitBucket { waiters: [] })
+        s.wait_index.insert(key, created)
+        created
+    }
+    let bi = bidx.to_u64()
+    let pos = s.buckets[bi].waiters.len().to_u32()
+    s.buckets[bi].waiters.push(slot)
+    s.slots[slot.to_u64()].wait_pos = pos
+}
+
+priv fn bucket_remove(mut s: DetSchedCore, key: u64, slot: u32) {
+    let si = slot.to_u64()
+    let pos = s.slots[si].wait_pos
+    if pos == NO_POS { return }
+    let .Some(bidx) = s.wait_index.get_cloned(key) else {
+        s.slots[si].wait_pos = NO_POS
+        return
+    }
+    let bi = bidx.to_u64()
+    let pi = pos.to_u64()
+    let last = s.buckets[bi].waiters.len() - 1u64
+    if pi != last {
+        let moved = s.buckets[bi].waiters[last]
+        s.buckets[bi].waiters[pi] = moved
+        s.slots[moved.to_u64()].wait_pos = pos
+    }
+    s.buckets[bi].waiters.truncate(last)
+    s.slots[si].wait_pos = NO_POS
+    if last == 0u64 {
+        let _ = s.wait_index.remove(key)
+        s.free_buckets.push(bidx)
+    }
+}
+
+priv fn detach_slot(mut s: DetSchedCore, slot: u32) {
+    match s.slots[slot.to_u64()].state {
+        .Runnable => ready_remove(mut s, slot),
+        .Parked { key, deadline_ns } => {
+            bucket_remove(mut s, key, slot)
+            if deadline_ns is .Some { timer_remove(mut s, slot) }
+        },
+        .Sleeping { .. } => timer_remove(mut s, slot),
+        .Finished => (),
+    }
+}
+
+/// Samples up to `min(depth - 1, DET_MAX_PCT_DROPS, approx_steps)` uniformly distinct 1-indexed
+/// change points in `1..=approx_steps` via Floyd's algorithm, then shuffles them so drop
+/// priorities `1..=count` attach to the chosen steps in uniformly random order (covering both
+/// `A` before `B` and `B` before `A` after two priority drops at `d = 3`).
+priv fn pct_init(mut s: DetSchedCore) {
+    s.pct_change_points.clear()
+    s.pct_step = 0u64
+    let .Pct { depth, approx_steps } = s.cfg.policy else { return }
+    if depth <= 1u32 || approx_steps == 0u64 { return }
+    let raw_drops = (depth - 1u32).to_u64()
+    let capped = if raw_drops > DET_MAX_PCT_DROPS { DET_MAX_PCT_DROPS } else { raw_drops }
+    let count = if capped > approx_steps { approx_steps } else { capped }
+    let start = approx_steps - count
+    for i in 0..count {
+        let bound = (start + i) + 1u64
+        let pick = s.rng.below(bound)
+        let chosen = if vec_contains_u64(s.pct_change_points, pick) { start + i } else { pick }
+        s.pct_change_points.push(chosen)
+    }
+    for i in 0..count {
+        s.pct_change_points[i] = s.pct_change_points[i] + 1u64
+    }
+    if count > 1u64 {
+        loop (i: u64 = count - 1u64) {
+            let j = s.rng.below(i + 1u64)
+            if j != i {
+                let tmp = s.pct_change_points[i]
+                s.pct_change_points[i] = s.pct_change_points[j]
+                s.pct_change_points[j] = tmp
+            }
+            if i <= 1u64 { break }
+            continue(i - 1u64)
+        }
+    }
+}
+
+priv fn alloc_priority(mut s: DetSchedCore) -> u64 {
+    if !(s.cfg.policy is .Pct) { return 0u64 }
+    let floor = s.pct_change_points.len() + 1u64
+    loop {
+        let draw = s.rng.next()
+        if draw >= floor { break draw }
+        continue
+    }
+}
+
+priv fn canonicalize_queues(mut s: DetSchedCore) {
+    if s.ready.len() > 1u64 {
+        sort_u32_vec(mut s.ready)
+        for i in 0..s.ready.len() {
+            let slot = s.ready[i]
+            s.slots[slot.to_u64()].ready_pos = i.to_u32()
+        }
+    }
+    for bi in 0..s.buckets.len() {
+        let n = s.buckets[bi].waiters.len()
+        if n > 1u64 {
+            sort_u32_vec(mut s.buckets[bi].waiters)
+            for i in 0..n {
+                let slot = s.buckets[bi].waiters[i]
+                s.slots[slot.to_u64()].wait_pos = i.to_u32()
+            }
+        }
+    }
+}

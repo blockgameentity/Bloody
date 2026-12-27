@@ -1,0 +1,773 @@
+/// Function contracts checked without reading another definition's body.
+/// purity is a semantic obligation, not a structural codec walk.
+namespace blood.check;
+
+/// Eligibility here concerns effects, not whether an index is in bounds. A buffer-to-slice
+/// view is allowed in a contract or law, not as a guard operation.
+@derive(Copy)
+pub enum PredicateContext { Contract, Guard, Law }
+pub fn predicate_read(op: str, context: PredicateContext) -> bool {
+    match op {
+        "str_len" | "slice_len" | "buf_len" | "str_byte" | "buf_get" | "str_slice" | "slice_sub" => true
+        "lend" | "load_u32_le" | "load_u64_le" => true
+        "popcount" | "leading_zeros" | "trailing_zeros" | "swap_bytes" | "rotate_left" | "rotate_right" => true
+        "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "mul_hi" | "clmul_u64" | "carrying_add" | "borrowing_sub" => true
+        "simd_load" | "simd_load_slice" | "simd_lane" | "simd_movemask" | "simd_splat"
+        | "simd_select" | "simd_swizzle" | "simd_alignr" | "simd_fma" | "simd_sat_add"
+        | "simd_sat_sub" | "simd_reduce_add" | "simd_popcount" | "simd_from_array" | "simd_to_array"
+        | "simd_udot" | "simd_sdot" | "simd_usdot" | "simd_compress" | "simd_madd" | "simd_widen_u8" | "simd_widen_i8" => true
+        "buf_slice" => !(context is PredicateContext.Guard)
+        _ => false
+    }
+}
+
+/// Read-only TyNode.Infer peel over an inference table's slots and interned ids. A malformed
+/// link outside either table stops on the last id it reached.
+priv fn peel_infer_with(slots: Vec<InferState>, tys: Vec<blood.TyId>, types: blood.Types, id: blood.TyId) -> blood.TyId {
+    let cur = id
+    let cap = slots.len() + 1
+    for _ in 0..cap {
+        let idx = blood.Ordinal.index(cur)
+        if idx >= types.nodes.len() { return cur }
+        match types.nodes[idx] {
+            blood.TyNode.Infer { var } => {
+                let vi = blood.Ordinal.index(var)
+                if vi >= slots.len() { return cur }
+                match slots[vi] {
+                    InferState.Link { parent } => {
+                        let pi = blood.Ordinal.index(parent)
+                        if pi >= tys.len() { return cur }
+                        cur = tys[pi]
+                    }
+                    InferState.Bound { ty } => cur = ty
+                    InferState.Unbound => return cur
+                }
+            }
+            _ => return cur
+        }
+    }
+    cur
+}
+
+priv fn state_peel_infer(s: State, id: blood.TyId) -> blood.TyId {
+    peel_infer_with(s.elab.inf.slots, s.elab.inf.tys, s.b.g.types, id)
+}
+
+priv fn arg_ty_checked(g: blood.cfg.Cfg, uses: Vec<blood.cfg.UseSite>, arg: blood.cfg.Arg) -> Option<blood.TyId> {
+    match arg {
+        .Temp { temp } => {
+            if blood.Ordinal.index(temp) >= g.temps.rows.len() { return .None }
+            .Some(g.temp_ty(temp))
+        }
+        .Site { site } => {
+            let ui = blood.Ordinal.index(site)
+            if ui >= uses.len() { return .None }
+            let pid = uses[ui].place
+            if blood.Ordinal.index(pid) >= g.places.rows.len() { return .None }
+            .Some(g.place(pid).ty)
+        }
+    }
+}
+
+priv fn cast_tys_state(s: State, dst: blood.cfg.TempId, args: Vec<blood.cfg.Arg>) -> Option<(blood.TyId, blood.TyId)> {
+    if args.len() != 1 || blood.Ordinal.index(dst) >= s.b.g.temps.rows.len() { return .None }
+    let src_ty = arg_ty_checked(s.b.g, s.b.uses, args[0])?
+    .Some((state_peel_infer(s, src_ty), state_peel_infer(s, s.b.g.temp_ty(dst))))
+}
+
+pub fn lossless_int_cast_state(s: State, dst: blood.cfg.TempId, args: Vec<blood.cfg.Arg>) -> bool {
+    let .Some((src, out)) = cast_tys_state(s, dst, args) else { return false }
+    blood.lossless_int_cast_tys(s.b.g.types, src, out)
+}
+
+priv fn int_cast_state(s: State, dst: blood.cfg.TempId, args: Vec<blood.cfg.Arg>) -> bool {
+    let .Some((src, out)) = cast_tys_state(s, dst, args) else { return false }
+    let si = blood.Ordinal.index(src)
+    let di = blood.Ordinal.index(out)
+    let n = s.b.g.types.nodes.len()
+    si < n && di < n && s.b.g.types.nodes[si] is blood.TyNode.Int && s.b.g.types.nodes[di] is blood.TyNode.Int
+}
+
+pub fn lossless_int_cast_cfg(g: blood.cfg.Cfg, dst: blood.cfg.TempId, args: Vec<blood.cfg.Arg>) -> bool {
+    if args.len() != 1 || blood.Ordinal.index(dst) >= g.temps.rows.len() { return false }
+    let .Some(src_ty) = arg_ty_checked(g, g.uses.rows, args[0]) else { return false }
+    blood.lossless_int_cast_tys(g.types, src_ty, g.temp_ty(dst))
+}
+
+/// A guard's intrinsic must be a read-only predicate. A static owner call (`Idx.index(x)`) answers
+/// as an intrinsic with no signature to read, so the row is the whole rule: a listed guard read,
+/// pure (deterministic, no host capability) and taking every argument read-only. A buffer write, a
+/// clock read or a moved argument is no guard.
+pub fn pat_guard_intrinsic(op: str) -> bool {
+    if !predicate_read(op, PredicateContext.Guard) { return false }
+    match blood.intrinsics.shape_of(op) {
+        Option.Some(value) => {
+            if !value.deterministic || blood.intrinsics.caps_of(op) != 0 { return false }
+            for k in 0..value.arity { if !(blood.intrinsics.binder_of(op, k) is blood.Binder.View) { return false } }
+            true
+        }
+        Option.None => false
+    }
+}
+
+priv fn predicate_intrinsic(op: str, context: PredicateContext) -> bool {
+    if context is PredicateContext.Guard { pat_guard_intrinsic(op) } else { predicate_read(op, context) }
+}
+
+pub fn requires_intrinsic_ok(s: State, dst: blood.cfg.TempId, row: blood.intrinsics.IntrinsicId, args: Vec<blood.cfg.Arg>, context: PredicateContext) -> bool {
+    if row is blood.intrinsics.IntrinsicId.Cast {
+        // Every integer-to-integer `IntrinsicId.Cast` is pure and trap-free (`trunc`/`bitcast`/
+        // `sext`/`zext`), so runtime `requires`/`ensures` clauses admit all of them (including
+        // narrowing and sign-changing `.to_*()` conversions). Refined-type laws (`Law`) and
+        // `match` guards (`Guard`) keep the stricter lossless-widening check.
+        if context is PredicateContext.Contract { int_cast_state(s, dst, args) } else { lossless_int_cast_state(s, dst, args) }
+    } else {
+        predicate_intrinsic(blood.Name.name(row), context)
+    }
+}
+
+// Predicate callable walkers stay separate from `sig_ty_has_closure_in` (sig/type/resolve.blood) and
+// `blocker_contains_closure_in` (call/type_rule.blood): those check `TyNode.Closure` only, fail open on
+// missing/out-of-range rows and type ids, and (in `call/type_rule.blood`) fail via `below()` while
+// substituting `BlockerContext` frames and using cached closure-presence fast paths. Here we reject
+// both `Closure` and `Fn`, keep `PRED_ROOT_ROW` (caller/body table) distinct from `PRED_OWN_ROW`
+// (`env.own.types`) and `env.sigs` rows, peel `TyNode.Infer` via `state_peel_infer`, and fail
+// closed on forwarded, unresolved, or out-of-range rows/type ids and on `PRED_MAX_DEPTH`.
+// Keep `TyNode` and `SigNode` data-carrying arms in sync across all three walkers (and
+// `sig_wf_has_closure_node` in sig/type_wf/wrap.blood).
+priv const PRED_ROOT_ROW: u32 = std.u32.MAX
+priv const PRED_OWN_ROW: u32 = std.u32.MAX - 1u32
+priv const PRED_MAX_DEPTH: u32 = 128u32
+
+pub fn predicate_sig_row(env: Env, path: blood.SlotPath, at: blood.Site) -> Option<u32> fails { blood.Unsupported } {
+    if path.slots.len() == 0 { Option<u32>.None } else { Option.Some(row_of(env, path, at)?.to_u32()) }
+}
+
+priv fn predicate_sig_callable(
+    env: Env,
+    row: u32,
+    sig: blood.Sig,
+    depth: u32,
+    mut seen: Set<u32>,
+    mut memo: Set<u64>,
+) -> bool {
+    match sig.node {
+        blood.SigNode.Struct { fields, .. } => {
+            for f in fields {
+                if predicate_ty_callable_in(env, row, sig.types, f.ty, depth, mut seen, mut memo) { return true }
+            }
+            false
+        }
+        blood.SigNode.Enum { variants, .. } => {
+            for v in variants {
+                for f in v.fields {
+                    if predicate_ty_callable_in(env, row, sig.types, f.ty, depth, mut seen, mut memo) { return true }
+                }
+            }
+            false
+        }
+        blood.SigNode.Refined { base, .. } => predicate_ty_callable_in(env, row, sig.types, base, depth, mut seen, mut memo)
+        _ => false
+    }
+}
+
+priv fn predicate_nominal_callable(
+    env: Env,
+    cur_row: u32,
+    slot: blood.SlotPath,
+    depth: u32,
+    mut seen: Set<u32>,
+    mut memo: Set<u64>,
+) -> bool {
+    if slot.forwarded { return true }
+    let at_root = cur_row == PRED_ROOT_ROW || cur_row == PRED_OWN_ROW
+    if at_root && slot.slots.len() == 0 {
+        if !seen.insert(PRED_OWN_ROW) { return false }
+        return predicate_sig_callable(env, PRED_OWN_ROW, env.own, depth + 1u32, mut seen, mut memo)
+    }
+    let from_row = if at_root { std.u32.MAX } else { cur_row }
+    let Option.Some(row) = blood.row_from(env.sigs, from_row, slot) else { return true }
+    let ru = row.to_u64()
+    if ru >= env.sigs.sig_count() { return true }
+    if !seen.insert(row) { return false }
+    predicate_sig_callable(env, row, env.sigs.sig_view(ru), depth + 1u32, mut seen, mut memo)
+}
+
+/// Whether `predicate_ty_callable_go` peels `TyNode.Infer` via the active inference table.
+@derive(Copy)
+priv enum InferWalk { None, Peel }
+
+/// One walk for both tables. Under `InferWalk.Peel`, a `TyNode.Infer` is peeled before indexing
+/// and a surviving inference variable counts as callable (the state path's unresolved arguments
+/// fail closed); under `InferWalk.None`, the signature walk does not peel and treats
+/// `TyNode.Infer` as non-callable (returns `false`). Depth and table bounds are checked before
+/// the memo insert in both modes.
+priv fn predicate_ty_callable_go(
+    env: Env,
+    cur_row: u32,
+    types: blood.Types,
+    ty: blood.TyId,
+    depth: u32,
+    walk: InferWalk,
+    peel_slots: Vec<InferState>,
+    peel_tys: Vec<blood.TyId>,
+    mut seen: Set<u32>,
+    mut memo: Set<u64>,
+) -> bool {
+    let cur_ty: blood.TyId = if walk is InferWalk.Peel { peel_infer_with(peel_slots, peel_tys, types, ty) } else { ty }
+    let idx = blood.Ordinal.index(cur_ty)
+    if idx >= types.nodes.len() { return true }
+    if depth >= PRED_MAX_DEPTH { return true }
+    let mk: u64 = (cur_row.to_u64() << 32) | idx
+    if !memo.insert(mk) { return false }
+    match types.nodes[idx] {
+        blood.TyNode.Closure | blood.TyNode.Fn => true
+        blood.TyNode.Infer => walk is InferWalk.Peel
+        blood.TyNode.View { elem } | blood.TyNode.Mut { elem } | blood.TyNode.Slice { elem }
+        | blood.TyNode.Array { elem, .. } | blood.TyNode.Buf { elem } =>
+            predicate_ty_callable_go(env, cur_row, types, elem, depth + 1u32, walk, peel_slots, peel_tys, mut seen, mut memo)
+        blood.TyNode.Tuple { items } => {
+            for t in items {
+                if predicate_ty_callable_go(env, cur_row, types, t, depth + 1u32, walk, peel_slots, peel_tys, mut seen, mut memo) { return true }
+            }
+            false
+        }
+        blood.TyNode.Named { slot, args } => {
+            for t in args {
+                if predicate_ty_callable_go(env, cur_row, types, t, depth + 1u32, walk, peel_slots, peel_tys, mut seen, mut memo) { return true }
+            }
+            predicate_nominal_callable(env, cur_row, slot, depth, mut seen, mut memo)
+        }
+        blood.TyNode.Variant { slot, .. } => predicate_nominal_callable(env, cur_row, slot, depth, mut seen, mut memo)
+        _ => false
+    }
+}
+
+priv fn predicate_ty_callable_in(
+    env: Env,
+    cur_row: u32,
+    types: blood.Types,
+    ty: blood.TyId,
+    depth: u32,
+    mut seen: Set<u32>,
+    mut memo: Set<u64>,
+) -> bool {
+    predicate_ty_callable_go(env, cur_row, types, ty, depth, InferWalk.None, [], [], mut seen, mut memo)
+}
+
+priv fn predicate_ty_callable(
+    env: Env,
+    sig_row: Option<u32>,
+    types: blood.Types,
+    ty: blood.TyId,
+    mut seen: Set<u32>,
+    mut memo: Set<u64>,
+) -> bool {
+    match sig_row {
+        .Some(row) => {
+            let ru = row.to_u64()
+            if ru >= env.sigs.sig_count() { return true }
+            let sig = env.sigs.sig_view(ru)
+            predicate_ty_callable_in(env, row, sig.types, ty, 0u32, mut seen, mut memo)
+        }
+        .None => predicate_ty_callable_in(env, PRED_ROOT_ROW, types, ty, 0u32, mut seen, mut memo)
+    }
+}
+
+priv fn predicate_state_ty_callable(
+    env: Env,
+    s: State,
+    ty: blood.TyId,
+    depth: u32,
+    mut seen: Set<u32>,
+    mut memo: Set<u64>,
+) -> bool {
+    predicate_ty_callable_go(env, PRED_ROOT_ROW, s.b.g.types, ty, depth, InferWalk.Peel, s.elab.inf.slots, s.elab.inf.tys, mut seen, mut memo)
+}
+
+priv fn predicate_arg_callable(env: Env, s: State, arg: blood.cfg.Arg, mut seen: Set<u32>, mut memo: Set<u64>) -> bool {
+    let .Some(ty) = arg_ty_checked(s.b.g, s.b.uses, arg) else { return true }
+    predicate_state_ty_callable(env, s, ty, 0u32, mut seen, mut memo)
+}
+
+priv fn requires_op_sig(env: Env, sig_row: Option<u32>, types: blood.Types, op: blood.SigOp, at: blood.Site) fails { blood.Unsupported } {
+    if op.fails.len() != 0 { fail missing(at, blood.Construct.Requires) }
+    let seen: Set<u32> = Set.new()
+    let memo: Set<u64> = Set.new()
+    for p in op.params {
+        if !(p.binder is blood.Binder.View) || predicate_ty_callable(env, sig_row, types, p.ty, mut seen, mut memo) {
+            fail missing(at, blood.Construct.Requires)
+        }
+    }
+}
+
+pub fn predicate_fn_sig(env: Env, sig_row: Option<u32>, sig: blood.Sig, at: blood.Site, context: PredicateContext) fails { blood.Unsupported } {
+    match sig.node {
+        blood.SigNode.Fn { params, needs, fails: errors, intrinsic, .. } => {
+            // A cast needs its concrete source and destination, checked at emission.
+            if intrinsic is .Some(op) && op != "cast" && !predicate_intrinsic(op, context) { fail missing(at, blood.Construct.Requires) }
+            if needs.len() != 0 || errors.len() != 0 { fail missing(at, blood.Construct.Requires) }
+            let seen: Set<u32> = Set.new()
+            let memo: Set<u64> = Set.new()
+            for p in params {
+                if !(p.binder is blood.Binder.View) || predicate_ty_callable(env, sig_row, sig.types, p.ty, mut seen, mut memo) {
+                    fail missing(at, blood.Construct.Requires)
+                }
+            }
+        }
+        _ => fail missing(at, blood.Construct.Requires)
+    }
+}
+
+priv fn requires_impl_member(env: Env, sig_row: Option<u32>, tr: blood.Sig, order: Vec<u32>, op_needs: Vec<blood.SigOpNeeds>, member: str, at: blood.Site) fails { blood.Unsupported } {
+    let blood.SigNode.Trait { ops, .. } = tr.node else { fail missing(at, blood.Construct.Requires) }
+    let idx: u32 = for i in 0..ops.len() { if ops[i].name == member { break i.to_u32() } } else {
+        fail missing(at, blood.Construct.Requires)
+    }
+    requires_op_sig(env, sig_row, tr.types, ops[idx.to_u64()], at)?
+    predicate_impl_needs(ops, order, op_needs, idx, at)?
+}
+
+/// An empty table means all operations are pure. Otherwise sn_impl_needs
+/// writes one row per operation in trait order, regardless of declaration order.
+priv fn predicate_impl_needs(ops: Vec<blood.SigOp>, order: Vec<u32>, needs: Vec<blood.SigOpNeeds>, op: u32, at: blood.Site) fails { blood.Unsupported } {
+    let _ = law_impl_op(ops, order, op) ?? fail missing(at, blood.Construct.Requires)
+    if needs.len() != 0 && (needs.len() != ops.len() || needs[op.to_u64()].needs.len() != 0) {
+        fail missing(at, blood.Construct.Requires)
+    }
+}
+
+priv fn requires_sig_pure_node(sig: blood.Sig, at: blood.Site) fails { blood.Unsupported } {
+    match sig.node {
+        blood.SigNode.Impl { op_needs, .. } => {
+            if blood.impl_needs_union(op_needs).len() != 0 { fail missing(at, blood.Construct.Requires) }
+        }
+        blood.SigNode.Trait => ()
+        _ => fail missing(at, blood.Construct.Requires)
+    }
+}
+
+/// A refined type's derived `T.check(x)` reads one non-callable base value and returns `Option<T>`
+/// without the refinement-failure trap branch, failing, or requesting services (though `T`'s own
+/// `where` predicate may still trap). Self-recursive and generic rows fail closed.
+priv fn predicate_refined_check_sig(env: Env, sig_row: u32, sig: blood.Sig, at: blood.Site) fails { blood.Unsupported } {
+    let blood.SigNode.Refined { base, .. } = sig.node else { fail missing(at, blood.Construct.Requires) }
+    if sig.generics.len() != 0 { fail missing(at, blood.Construct.Requires) }
+    let seen: Set<u32> = Set.new()
+    let memo: Set<u64> = Set.new()
+    if predicate_ty_callable(env, Option.Some(sig_row), sig.types, base, mut seen, mut memo) {
+        fail missing(at, blood.Construct.Requires)
+    }
+}
+
+priv fn requires_member_sig(env: Env, t: Target, member: str, at: blood.Site) fails { blood.Unsupported } {
+    match t.sig.node {
+        blood.SigNode.Refined if member == "check" => {
+            let .Some(sig_row) = predicate_sig_row(env, t.path, at)? else {
+                fail missing(at, blood.Construct.Requires)
+            }
+            predicate_refined_check_sig(env, sig_row, t.sig, at)?
+        }
+        blood.SigNode.Trait { ops, .. } => {
+            let sig_row = predicate_sig_row(env, t.path, at)?
+            for o in ops { if o.name == member { requires_op_sig(env, sig_row, t.sig.types, o, at)?; return } }
+            fail missing(at, blood.Construct.Requires)
+        }
+        blood.SigNode.Impl { target: tr_path, ops: order, op_needs, .. } => {
+            let rp = rebase(env, t.path.clone(), tr_path.clone(), at)?
+            if rp.slots.len() == 0 {
+                requires_impl_member(env, Option<u32>.None, env.own, order, op_needs, member, at)?
+            } else {
+                let tr_row = row_of(env, rp, at)?
+                requires_impl_member(env, Option.Some(tr_row.to_u32()), env.sigs.sig_view(tr_row), order, op_needs, member, at)?
+            }
+        }
+        _ => fail missing(at, blood.Construct.Requires)
+    }
+}
+
+pub fn requires_evidence_pure(env: Env, s: State, eid: blood.EvidenceId, depth: u32, at: blood.Site) fails { blood.Unsupported } {
+    if depth > 32 { fail missing(at, blood.Construct.Requires) }
+    let idx = blood.Ordinal.index(eid)
+    if idx >= s.b.g.evidence.len() { fail missing(at, blood.Construct.Requires) }
+    match s.b.g.evidence[idx] {
+        blood.Evidence.Bound => fail missing(at, blood.Construct.Requires)
+        blood.Evidence.Impl { slot, inner, .. } => {
+            requires_sig_pure_node(nominal_sig_view(env, slot, at)?, at)?
+            for child in inner { requires_evidence_pure(env, s, child, depth + 1, at)? }
+        }
+    }
+}
+
+/// Only runtime contracts can defer a method proof to specialization. A service need
+/// also uses Bound, but its parameter is outside the function's type parameters.
+priv fn contract_bound(env: Env, param: u32, bound: u32, at: blood.Site) -> u64 fails { blood.Unsupported } {
+    let bad = missing(at, blood.Construct.Requires)
+    if param.to_u64() >= env.own.generics.len() { fail bad }
+    let bounds = env.own.generics[param.to_u64()].bounds
+    if bound.to_u64() >= bounds.len() { fail bad }
+    let row = row_of(env, bounds[bound.to_u64()].target, at)?
+    if !(env.sigs.sig_view(row).node is blood.SigNode.Trait) { fail bad }
+    row
+}
+
+/// A concrete operation must have no needs. Its nested evidence must be pure too.
+priv fn predicate_impl_match(env: Env, imp: blood.Sig, impl_path: blood.SlotPath, trait_row: u64, ops: Vec<blood.SigOp>, op: u32, at: blood.Site) fails { blood.Unsupported } {
+    let blood.SigNode.Impl { target, ops: order, op_needs, .. } = imp.node else { fail missing(at, blood.Construct.Requires) }
+    if row_of(env, rebase(env, impl_path, target, at)?, at)? != trait_row { fail missing(at, blood.Construct.Requires) }
+    predicate_impl_needs(ops, order, op_needs, op, at)?
+}
+
+pub fn predicate_trait_op(env: Env, s: State, slot: u16, op: u32, evidence: Vec<blood.EvidenceId>, at: blood.Site, context: PredicateContext) fails { blood.Unsupported } {
+    let trait_row = row_of(env, blood.SlotPath { slots: [slot] }, at)?
+    let sig = env.sigs.sig_view(trait_row)
+    let blood.SigNode.Trait { ops, .. } = sig.node else { fail missing(at, blood.Construct.Requires) }
+    if op.to_u64() >= ops.len() { fail missing(at, blood.Construct.Requires) }
+    requires_op_sig(env, Option.Some(trait_row.to_u32()), sig.types, ops[op.to_u64()], at)?
+    if evidence.len() != 1 { fail missing(at, blood.Construct.Requires) }
+    let chosen = blood.Ordinal.index(evidence[0])
+    if chosen >= s.b.g.evidence.len() { fail missing(at, blood.Construct.Requires) }
+    if context is .Contract && s.b.g.evidence[chosen] is .Bound { param, bound } {
+        if contract_bound(env, param, bound, at)? != trait_row { fail missing(at, blood.Construct.Requires) }
+        return
+    }
+    let blood.Evidence.Impl { slot: impl_path, inner, .. } = s.b.g.evidence[chosen] else {
+        fail missing(at, blood.Construct.Requires)
+    }
+    predicate_impl_match(env, nominal_sig_view(env, impl_path, at)?, impl_path, trait_row, ops, op, at)?
+    for child in inner { requires_evidence_pure(env, s, child, 0, at)? }
+}
+
+/// Check the emitted call, including calls filled after the source was checked.
+/// A trait call selects one operation; an ordinary function can use every
+/// dictionary it receives. The enclosing clause owns any later totality proof.
+pub fn predicate_call(env: Env, s: State, call: blood.cfg.Op, at: blood.Site, context: PredicateContext) fails { blood.Unsupported } {
+    predicate_call_at(env, s, call, .None, at, context)?
+}
+
+/// Like `predicate_call`, additionally taking the emitted `OpId` so `SigNode.Refined` calls are
+/// checked against `refine_call_is_check` via `emit_op_block` (failing closed when absent).
+priv fn predicate_call_at(
+    env: Env,
+    s: State,
+    call: blood.cfg.Op,
+    op_id: Option<blood.cfg.OpId>,
+    at: blood.Site,
+    context: PredicateContext,
+) fails { blood.Unsupported } {
+    let blood.cfg.Op.Call { callee, args, conventions, evidence, .. } = call else { return }
+    for c in conventions { if !(c is blood.Binder.View) { fail missing(at, blood.Construct.Requires) } }
+    let seen: Set<u32> = Set.new()
+    let memo: Set<u64> = Set.new()
+    for arg in args { if predicate_arg_callable(env, s, arg, mut seen, mut memo) { fail missing(at, blood.Construct.Requires) } }
+    match callee {
+        blood.Callee.Local => fail missing(at, blood.Construct.Requires)
+        .Op { slot, op } => return predicate_trait_op(env, s, slot, op, evidence, at, context)?
+        blood.Callee.Slot { slot } => {
+            let row = row_of(env, blood.SlotPath { slots: [slot] }, at)?
+            let sig = env.sigs.sig_view(row)
+            if sig.node is blood.SigNode.Refined {
+                let .Some(id) = op_id else { fail missing(at, blood.Construct.Requires) }
+                let .Some(block_id) = emit_op_block(s.b, id) else { fail missing(at, blood.Construct.Requires) }
+                if !refine_call_is_check(s.b.g, s.b.blocks, id, block_id) {
+                    fail missing(at, blood.Construct.Requires)
+                }
+                predicate_refined_check_sig(env, row.to_u32(), sig, at)?
+            } else {
+                predicate_fn_sig(env, Option.Some(row.to_u32()), sig, at, context)?
+            }
+        }
+        blood.Callee.SelfRef => predicate_fn_sig(env, Option<u32>.None, env.own, at, context)?
+        blood.Callee.Member => {
+            let blood.Site.Expr { id } = at else { fail missing(at, blood.Construct.Requires) }
+            if id.to_u64() >= env.d.exprs.len() { fail missing(at, blood.Construct.Requires) }
+            requires_call(env, s, 0, std.meta.Expr { id: id.to_u64() }, context)?
+        }
+    }
+    for eid in evidence {
+        let i = blood.Ordinal.index(eid)
+        if context is .Contract && i < s.b.g.evidence.len() && s.b.g.evidence[i] is .Bound { param, bound } {
+            let _ = contract_bound(env, param, bound, at)?
+        } else {
+            requires_evidence_pure(env, s, eid, 0, at)?
+        }
+    }
+}
+
+/// The patch records receiver access, but only the emitted call carries the
+/// selected impl and its evidence. Check it even if a later expression failed.
+priv fn requires_emitted_dot(env: Env, s: State, start_ops: u64, e: std.meta.Expr, chosen: Option<blood.Callee>, context: PredicateContext) -> bool fails { blood.Unsupported } {
+    let at = site(e)
+    let found = false
+    for i in start_ops..s.b.g.ops.rows.len() {
+        let op_id: blood.cfg.OpId = blood.Ordinal.of(i)
+        if s.b.g.op_span(op_id) != .Some(e.id.to_u32()) { continue }
+        match s.b.g.ops.rows[i] {
+            blood.cfg.Op.Call { callee, .. } => {
+                if chosen is .Some(target) && callee != target { fail missing(at, blood.Construct.Requires) }
+                if !(callee is .Slot | .Op | .SelfRef) { fail missing(at, blood.Construct.Requires) }
+                predicate_call_at(env, s, s.b.g.ops.rows[i], .Some(op_id), at, context)?
+                found = true
+            }
+            blood.cfg.Op.Intrinsic { dst, row, args, .. } => {
+                // Coercions on a trait dot-call result share its expression span; validate them
+                // as pure intrinsics without counting them as the chosen Op.Call itself.
+                if !requires_intrinsic_ok(s, dst, row, args, context) {
+                    fail missing(at, blood.Construct.Requires)
+                }
+                if chosen is .None { found = true }
+            }
+            _ => ()
+        }
+    }
+    found
+}
+
+priv fn requires_dot_call(env: Env, s: State, start_ops: u64, e: std.meta.Expr, args: Vec<std.meta.CallArg>, context: PredicateContext) fails { blood.Unsupported } {
+    let at = site(e)
+    let id = e.id.to_u32()
+    for p in s.elab.patches {
+        if p is SealPatch.DotCall { expr, callee, recv_access, .. } && expr == id {
+            if recv_access is .Some(access) && !(access is blood.Binder.View) { fail missing(at, blood.Construct.Requires) }
+            match callee {
+                .Slot { slot } => {
+                    let row = row_of(env, blood.SlotPath { slots: [slot] }, at)?
+                    predicate_fn_sig(env, Option.Some(row.to_u32()), env.sigs.sig_view(row), at, context)?
+                }
+                .SelfRef => predicate_fn_sig(env, Option<u32>.None, env.own, at, context)?
+                .Op => ()
+                .Local | .Member => fail missing(at, blood.Construct.Requires)
+            }
+            // A later error can leave a checked signature without an emitted call.
+            // Trait calls need the emitted operation to identify the selected impl.
+            let found = requires_emitted_dot(env, s, start_ops, e, .Some(callee), context)?
+            if callee is .Op && !found { fail missing(at, blood.Construct.Requires) }
+            return
+        }
+        if p is SealPatch.DotOwner { expr, member } && expr == id {
+            if requires_emitted_dot(env, s, start_ops, e, .None, context)? { return }
+            if args.len() != 0 && args[0].value.id < env.d.exprs.len() &&
+                env.d.exprs[args[0].value.id] is std.meta.ExprNode.Def { target: ref_ } {
+                requires_member_sig(env, target(env, ref_, at)?, member, at)?
+                return
+            }
+            fail missing(at, blood.Construct.Requires)
+        }
+    }
+    fail missing(at, blood.Construct.Requires)
+}
+
+/// A clause call may read but cannot fail, request services, mutate or consume an argument.
+/// No callee body is read. This proves visible-effect freedom, not termination.
+priv fn requires_call(env: Env, s: State, start_ops: u64, e: std.meta.Expr, context: PredicateContext) fails { blood.Unsupported } {
+    let at = site(e)
+    match env.d.exprs[e.id] {
+        std.meta.ExprNode.Call { callee, has_member: false, args, .. } => {
+            if has_open_dot(env.open, e.id.to_u32()) {
+                requires_dot_call(env, s, start_ops, e, args, context)?
+            } else {
+                let tp = target_path_only(env, callee, at)?
+                if tp.slots.len() == 0 { predicate_fn_sig(env, Option<u32>.None, env.own, at, context)? }
+                else {
+                    let row = row_of(env, tp, at)?
+                    predicate_fn_sig(env, Option.Some(row.to_u32()), env.sigs.sig_view(row), at, context)?
+                }
+            }
+        }
+        std.meta.ExprNode.Call { callee, has_member: true, member, .. } => {
+            if has_open_dot(env.open, e.id.to_u32()) { fail missing(at, blood.Construct.Requires) }
+            requires_member_sig(env, target(env, callee, at)?, member, at)?
+        }
+        _ => fail missing(at, blood.Construct.Requires)
+    }
+}
+
+/// Use the checker's visit marks rather than a second source-tree walker. Validate even calls
+/// whose ordinary checker refused before emitting Core, so needs/fails/mut stay named Requires.
+priv fn requires_seen_calls(env: Env, s: State, start_ops: u64, pending: Vec<std.meta.Expr>) fails { blood.Unsupported } {
+    // `slice_upper_bound` visits a `ByteSlice`'s `std.iter.inclusive_bound` marker without calling
+    // it; skip that marker (its `move` param is never invoked) while keeping inner calls checked.
+    let markers_ready = false
+    let markers: Set<u64> = Set.new()
+    for e in pending {
+        if !s.seen[e.id] { continue }
+        if for_inclusive_bound(env, e).1 {
+            if !markers_ready {
+                for j in 0..env.d.exprs.len() {
+                    if j < s.seen.len() && s.seen[j] && env.d.exprs[j] is std.meta.ExprNode.ByteSlice { end, .. } {
+                        let _ = markers.insert(end.id)
+                    }
+                }
+                markers_ready = true
+            }
+            if markers.contains(e.id) { continue }
+        }
+        requires_call(env, s, start_ops, e, PredicateContext.Contract)?
+    }
+}
+
+/// The refusal of a clause that doesn't check. An effect comes first if a call with a known callee has
+/// it, or if only an effect gets the checker's error: the `needs`, `fails` or `mut` it asks for would
+/// lead back here. Any other mistake keeps its own error, so a dot call whose method was never chosen
+/// isn't judged.
+priv fn requires_refusal(env: Env, mut s: State, start_ops: u64, pending: Vec<std.meta.Expr>, diags: Vec<blood.Diag>) -> blood.Rejected fails { blood.Unsupported } {
+    let chosen = [e for e in pending if !has_open_dot(env.open, e.id.to_u32()) || cfg_dot_patch_status(s.elab.patches, e.id.to_u32()) != 0]
+    requires_seen_calls(env, s, start_ops, chosen)?
+    let refused = stage_fail_diags(env, mut s, diags)?
+    for d in refused.diags {
+        if d.code is .ServiceWiring | .UnhandledFailure | .UndeclaredFailure | .CannotMutateImmutableBorrow | .InvalidPlace | .InvalidInoutArgument | .MoveFromIndex {
+            fail missing(d.site, .Requires)
+        }
+    }
+    refused
+}
+
+priv fn requires_pure_block(s: State, i: u64) fails { blood.Unsupported } {
+    let at = stage_term_site(s, i)
+    if s.b.blocks[i].loop_head is Option.Some { fail missing(at, blood.Construct.Requires) }
+    match s.b.blocks[i].term {
+        blood.cfg.Term.Goto | blood.cfg.Term.Branch | blood.cfg.Term.Switch | blood.cfg.Term.Unreachable
+        | blood.cfg.Term.Trap { kind: compiler.BirTrapKind.BoundsCheck } | blood.cfg.Term.Open => ()
+        _ => fail missing(at, blood.Construct.Requires)
+    }
+}
+
+/// Check the ops and blocks a clause just wrote, including the already-open `entry` block active
+/// at `start` (which straight-line control flow like `return`, `fail`, or `trap` terminates in
+/// place without allocating a block at `>= start.blocks`). Ordinary calls need a pure signature;
+/// their totality is deferred. Direct loops remain Requires. Intrinsics retain the explicit
+/// read-only whitelist; a new intrinsic is not implicitly pure. Spec:
+/// `compiler/check/requires_tests.blood`.
+priv fn requires_pure(env: Env, s: State, start: StageMark, entry: Option<blood.cfg.BlockId>) fails { blood.Unsupported } {
+    for i in start.ops..s.b.g.ops.rows.len() {
+        let at = stage_op_site(s, i)
+        let written: Option<std.meta.ExprNode> = match at { blood.Site.Expr { id } if id.to_u64() < env.d.exprs.len() => Option.Some(env.d.exprs[id.to_u64()].clone()), _ => Option.None }
+        if written is Option.Some { value: std.meta.ExprNode.Call { args, .. } } {
+            for arg in args {
+                if !(arg.convention is .Read) { fail missing(site(arg.value), .Requires) }
+            }
+        }
+        match s.b.g.ops.rows[i] {
+            blood.cfg.Op.Bind | blood.cfg.Op.Make | blood.cfg.Op.ScopeEnd => ()
+            blood.cfg.Op.Pure { scalar, .. } => match scalar {
+                blood.cfg.Scalar.QuoteDef => fail missing(at, blood.Construct.Requires)
+                blood.cfg.Scalar.Const { target } => if !(target is blood.Callee.Slot) { fail missing(at, blood.Construct.Requires) }
+                _ => ()
+            }
+            blood.cfg.Op.Read { site: use_id, .. } => {
+                let ui = blood.Ordinal.index(use_id)
+                if ui < s.b.uses.len() && s.b.uses[ui].how is .Mut | .Move { fail missing(at, .Requires) }
+            }
+            blood.cfg.Op.Fill => if written is .Some(.Assign) { fail missing(at, .Requires) }
+            blood.cfg.Op.Call => predicate_call_at(env, s, s.b.g.ops.rows[i], .Some(blood.Ordinal.of(i)), at, PredicateContext.Contract)?
+            blood.cfg.Op.Intrinsic { dst, row, args: iargs, .. } => {
+                if !requires_intrinsic_ok(s, dst, row, iargs, PredicateContext.Contract) {
+                    fail missing(at, blood.Construct.Requires)
+                }
+            }
+            _ => fail missing(at, blood.Construct.Requires)
+        }
+    }
+    if entry is Option.Some(bb) {
+        let ei = blood.Ordinal.index(bb)
+        if ei < start.blocks && ei < s.b.blocks.len() { requires_pure_block(s, ei)? }
+    }
+    for i in start.blocks..s.b.blocks.len() {
+        requires_pure_block(s, i)?
+    }
+}
+
+/// A contract is bool and visibly pure. A false clause traps before execution continues with
+/// `RequiresViolation` (for `requires`, enabling caller-site blame) or `EnsuresViolation` (for
+/// `ensures`), unlike `Assert`'s non-stopping test counter. This does not yet give static proof
+/// elision at callers or ensures facts. Direct loops are refused here; call totality is checked
+/// afterward in `compiler/query/stage/types.blood` via `check_contract_totality_cfg`.
+pub fn requires_clause(env: Env, mut s: State, e: std.meta.Expr, move scope: Vec<Binding>, kind: compiler.BirTrapKind) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let boolean = ty(mut s, blood.TyNode.Bool, site(e))?
+    let start = stage_mark(s)
+    let entry = s.b.at
+    let pending: Vec<std.meta.Expr> = []
+    for i in 0..env.d.exprs.len() {
+        if !s.seen[i] && env.d.exprs[i] is std.meta.ExprNode.Call { pending.push(std.meta.Expr { id: i }) }
+    }
+    // Contract clauses always lower arithmetic checked (trapping), even on `@overflow(wrap)`
+    // functions, so guards like `a + b <= n` cannot silently wrap around.
+    let saved_overflow = s.b.g.header.overflow
+    let cond = try {
+        s.b.g.header.overflow = .Trap
+        s.elab.managed = true
+        defer {
+            s.b.g.header.overflow = saved_overflow
+            s.elab.managed = false
+        }
+        let request = Request { expr: e, scope, ctx: checking(boolean, .Slot { site: site(e) }) }
+        let c = expr(env, mut s, request)?
+        elab_finalize(env, mut s)?
+        check_view_diags(mut s)?
+        c
+    } catch {
+        blood.Rejected { diags } => fail requires_refusal(env, mut s, start.ops, pending, diags)?
+        _ => ?
+    }
+    if s.recovered_diags.len() != 0 { fail requires_refusal(env, mut s, start.ops, pending, [])? }
+    requires_seen_calls(env, s, start.ops, pending)?
+    stage_check_recovered(mut s)?
+    let _ = known_ty(mut s, cond, site(e))?
+    let cond = expect_bool_condition(env, mut s, cond, boolean, e)?
+    requires_pure(env, s, start, entry)?
+    // Contract totality reads the clause's ops in the finished graph.
+    if s.cur == 0 { s.b.mark_since(start.ops) }
+    let unit = ty(mut s, blood.TyNode.Unit, site(e))?
+    let Option.Some((yes, no)) = v_branch(env, mut s, cond, e)? else {
+        // A `requires` that never yields a bool would leave no trap to read the caller-site blame
+        // ABI from, while the signature's `has_requires` makes every caller pass it.
+        if kind is compiler.BirTrapKind.RequiresViolation { fail missing(site(e), blood.Construct.Requires) }
+        return v_dead(mut s, unit, e)
+    }
+    // A false clause never reaches the code after: trap with the contract's violation kind.
+    s.b.enter(no)?
+    v_at(mut s, e.id.to_u32())
+    s.b.end(blood.cfg.Term.Trap { kind })?
+    s.b.enter(yes)?
+    v_unit(mut s, unit, e)?
+}
+
+/// Pre clauses run in order before the body. Post clauses read one saved result under their
+/// canonical binder v{parameter count}; each clause's binder is scoped independently, so
+/// none leaks into the body or a sibling clause. A failing body never runs the post checks.
+pub fn requires_body(env: Env, mut s: State, func: blood.DefFn) fails { blood.Rejected, blood.Unsupported } {
+    if func.pre.len() == 0 && func.post.len() == 0 { return stage_body(env, mut s, func.body)? }
+    for e in func.pre { let _ = requires_clause(env, mut s, e, move [], compiler.BirTrapKind.RequiresViolation)? }
+    let ret = s.ret
+    // With post clauses every `return` in the body lands on one scope, whose value they check.
+    let scope: Option<ReturnScope> = if func.post.len() != 0 { Option.Some(s.b.begin_return_scope(ret)) } else { Option.None }
+    if scope is Option.Some(value) { s.ret_scope = Option.Some(value); s.scopes.push(value.exits) }
+    let body = stage_check_body_root(env, mut s, func.body, [])?
+    let .Some(rs) = scope else {
+        stage_return(env, mut s, body)?
+        check_view_diags(mut s)?
+        return
+    }
+    v_switch(mut s, 0)?
+    let value: ExprVal = match v_value_as(env, mut s, body, ret)? { .Some(temp) => .Temp { temp }, .None => .Dead }
+    check_view_diags(mut s)?
+    s.ret_scope = Option.None
+    let _ = try s.scopes.pop()
+    let result = s.b.end_return_scope(env.sigs, rs, value)?
+    let local = new_view_local(mut s, ret)
+    // A body that never returns still has its post clauses checked, in a block nothing reaches.
+    let diverges = s.b.is_dead()
+    if diverges { let _ = s.b.open() } else {
+        let joined = s.b.materialize(env.sigs, result, ret)?
+        let dst = s.b.local(blood.Ordinal.of(local.to_u64()))?
+        let _ = v_emit(mut s, func.body, blood.cfg.Op.Fill { dst, src: joined })?
+    }
+    for i in 0..func.post.len() {
+        let scope: Vec<Binding> = [Binding { name: blood.codec.expr_local_name(func.params.len()), local }]
+        let _ = requires_clause(env, mut s, func.post[i], move scope, compiler.BirTrapKind.EnsuresViolation)?
+    }
+    if diverges { if !s.b.is_dead() { s.b.end(blood.cfg.Term.Unreachable)? }; return }
+    let out = v_local_use(mut s, local, [], ret, func.body)
+    stage_return(env, mut s, out)?
+    check_view_diags(mut s)?
+}

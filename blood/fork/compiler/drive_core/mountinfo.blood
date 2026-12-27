@@ -1,0 +1,171 @@
+/// Linux `/proc/self/mountinfo` reader and bind-mount containment checks for workspace caches.
+namespace blood.drive_core
+
+priv const MOUNTINFO_PATH: str = "/proc/self/mountinfo"
+priv const MOUNTINFO_MAX_BYTES: u64 = 16_777_216
+priv const MOUNTINFO_INIT_BYTES: u64 = 4_096
+
+priv struct MountMatch {
+    priv dev_s: u64
+    priv dev_e: u64
+    priv root_s: u64
+    priv root_e: u64
+    priv root_esc: Option<str>
+}
+
+// `std.rt`'s `cgroup_mountinfo_line` is `priv` in `std.rt` and omits `major:minor`.
+priv fn mountinfo_unescape(raw: str) -> Option<str> {
+    let len = raw.len()
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0
+    while i < len {
+        let b = raw.byte(i)
+        if b == '\\' {
+            if i + 3 >= len { return .None }
+            let d0 = raw.byte(i + 1)
+            let d1 = raw.byte(i + 2)
+            let d2 = raw.byte(i + 3)
+            if d0 < '0' || d0 > '7' || d1 < '0' || d1 > '7' || d2 < '0' || d2 > '7' {
+                return .None
+            }
+            let val: u32 = ((d0 - '0').to_u32() << 6) | ((d1 - '0').to_u32() << 3) | (d2 - '0').to_u32()
+            if val > 255 { return .None }
+            out.push_byte(val.to_u8())
+            i += 4
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok()
+}
+
+priv fn mountinfo_next_field_span(table: str, line_end: u64, mut pos: u64) -> Option<(u64, u64)> {
+    if pos >= line_end { return .None }
+    let start = pos
+    while pos < line_end && table.byte(pos) != ' ' {
+        pos += 1
+    }
+    let end = pos
+    if pos < line_end && table.byte(pos) == ' ' { pos += 1 }
+    .Some((start, end))
+}
+
+/// Whether `path` equals `prefix` or lies beneath `prefix` separated by `'/'` (zero-alloc).
+priv fn mountinfo_path_matches(path: str, prefix: str) -> bool {
+    let plen = prefix.len()
+    if plen == 1 && prefix.byte(0) == '/' { return true }
+    let len = path.len()
+    if len < plen { return false }
+    if len > plen && path.byte(plen) != '/' { return false }
+    path.starts_with(prefix)
+}
+
+priv fn mountinfo_resolve(table: str, phys_path: str) -> Option<(str, str)> {
+    if !phys_path.starts_with("/") { return .None }
+    let len = table.len()
+    let phys_len = phys_path.len()
+    let pos: u64 = 0
+    let best_len: u64 = 0
+    let best: Option<MountMatch> = .None
+    while pos < len {
+        let start = pos
+        while pos < len && table.byte(pos) != '\n' {
+            pos += 1
+        }
+        let line_end = pos
+        if pos < len && table.byte(pos) == '\n' { pos += 1 }
+        if line_end == start { continue }
+        let fp = start
+        let .Some(_) = mountinfo_next_field_span(table, line_end, mut fp) else { continue }
+        let .Some(_) = mountinfo_next_field_span(table, line_end, mut fp) else { continue }
+        let .Some((dev_s, dev_e)) = mountinfo_next_field_span(table, line_end, mut fp) else { continue }
+        let .Some((root_s, root_e)) = mountinfo_next_field_span(table, line_end, mut fp) else { continue }
+        let .Some((mp_s, mp_e)) = mountinfo_next_field_span(table, line_end, mut fp) else { continue }
+        if dev_s == dev_e { continue }
+        let mp_len: u64 = if std.text.find_byte_in(table, mp_s, mp_e, '\\') == mp_e {
+            let raw_len = mp_e - mp_s
+            if raw_len == 0 || table.byte(mp_s) != '/' || raw_len < best_len || raw_len > phys_len {
+                continue
+            }
+            let mp_view: view str = table[mp_s..mp_e]
+            if !mountinfo_path_matches(phys_path, mp_view) { continue }
+            raw_len
+        } else {
+            let raw_mp: view str = table[mp_s..mp_e]
+            let .Some(mp) = mountinfo_unescape(raw_mp) else { continue }
+            if !mp.starts_with("/") || mp.len() < best_len || !mountinfo_path_matches(phys_path, mp) {
+                continue
+            }
+            mp.len()
+        }
+        let root_esc: Option<str> = if std.text.find_byte_in(table, root_s, root_e, '\\') == root_e {
+            if root_s == root_e || table.byte(root_s) != '/' { continue }
+            .None
+        } else {
+            let raw_root: view str = table[root_s..root_e]
+            let .Some(root) = mountinfo_unescape(raw_root) else { continue }
+            if !root.starts_with("/") { continue }
+            .Some(move root)
+        }
+        best_len = mp_len
+        best = .Some(MountMatch { dev_s, dev_e, root_s, root_e, root_esc: move root_esc })
+    }
+    let .Some(m) = move best else { return .None }
+    let dev = table[m.dev_s..m.dev_e].clone()
+    let suffix: view str = if best_len == phys_len {
+        ""
+    } else if best_len == 1 {
+        phys_path[0..phys_len]
+    } else {
+        phys_path[best_len..phys_len]
+    }
+    let has_esc = m.root_esc is .Some
+    let esc_buf = match move m.root_esc {
+        .Some(esc) => esc
+        .None => ""
+    }
+    let root: view str = if has_esc {
+        esc_buf[0..esc_buf.len()]
+    } else {
+        table[m.root_s..m.root_e]
+    }
+    let fs_path: str = if suffix == "" || suffix == "/" {
+        "$root"
+    } else if root == "/" {
+        "$suffix"
+    } else if root.ends_with("/") {
+        let trimmed: view str = root[0..root.len() - 1]
+        "$trimmed$suffix"
+    } else {
+        "$root$suffix"
+    }
+    .Some((dev, fs_path))
+}
+
+priv fn mountinfo_resolved_contains(b_dev: str, b_fs: str, c_dev: str, c_fs: str) -> bool {
+    b_dev == c_dev && mountinfo_path_matches(c_fs, b_fs)
+}
+
+priv fn read_mountinfo() -> Option<str> needs { std.os.Libc } {
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let opened = try std.os.open(MOUNTINFO_PATH, flags, 0)
+    let .Ok(fd) = move opened else { return .None }
+    defer std.os.close_quiet(move fd)
+    let out = std.bytes.Bytes.with_capacity(MOUNTINFO_INIT_BYTES)
+    loop {
+        let rem = MOUNTINFO_MAX_BYTES - out.len()
+        if rem == 0 {
+            let probe = std.bytes.Bytes.with_capacity(1)
+            let .Ok(pn) = (try probe.read_from_fd_upto(fd, 1)) else { return .None }
+            if pn == 0 { break }
+            return .None
+        }
+        let spare = out.cap() - out.len()
+        let grow = if spare > 0 { spare } else { out.len() }
+        let step = if grow < rem { grow } else { rem }
+        let .Ok(n) = (try out.read_from_fd_upto(fd, step)) else { return .None }
+        if n == 0 { break }
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok()
+}

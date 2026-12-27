@@ -1,0 +1,441 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// RFC 7914 scrypt password-based key derivation function (Salsa20/8 core, `scryptBlockMix`,
+/// `scryptROMix`, and [[pbkdf2_hmac_sha256_into]]).
+///
+/// Pure Blood, zero `unsafe`, zero FFI, and zero `Tasks` capability requirement: when `p > 1`,
+/// lanes are processed sequentially on the calling thread while reusing a single `V` buffer and a
+/// single `XY` buffer across all lanes (3 heap allocations total for [[scrypt_into]], 4 for
+/// [[scrypt]]). Note that RFC 7914 `scryptROMix` performs password-dependent memory indexing into
+/// `V` (`j = Integerify(X) mod N`); prefer [[argon2id]] for new password storage when possible.
+///
+/// [[ScryptParams]] keeps its fields private and enforces RFC 7914 §6 parameter bounds plus
+/// `128 * r * ((1 << log_n) + p + 2) <= max_mem` (defaulting to [[SCRYPT_DEFAULT_MAX_MEM]],
+/// 128 MiB) at construction using overflow-checked arithmetic. `max_mem` and
+/// [[ScryptParams.memory_bytes]] count the logical payload bytes of the `B`, `V`, and `XY` heap
+/// buffers, excluding the returned output buffer in [[scrypt]], stack state, allocator overhead,
+/// and spare vector capacity. External `password` and `salt` slices inherit SHA-256's message-length
+/// limit (`password.len() < 2^61` and `salt.len() + 68 < 2^61` bytes). On 32-bit targets (such as
+/// `wasm32`), callers must keep `max_mem` and `out_len` within the target's address-space and
+/// allocator limits.
+///
+/// Callers accepting untrusted parameters MUST enforce their own application-level upper bounds on
+/// `log_n`, `r`, `p`, `N * r * p` (where `N = 1 << log_n`), and `out_len` on all targets (not just
+/// 32-bit): `max_mem` bounds only the additive working memory `128 * r * (N + p + 2)` (it does not
+/// cover the output buffer, and sequential CPU work scales multiplicatively as `4 * N * r * p`
+/// Salsa20/8 calls across `p` lanes), validation permits `out_len` up to [[SCRYPT_MAX_OUT_LEN]],
+/// and the allocating entry point [[scrypt]] eagerly allocates `out_len` bytes.
+///
+/// Working buffers `B`, `V`, `XY`, and the caller-owned 64-byte Salsa20/8 scratch block
+/// (`[u32; 16]`) are wiped in place via `defer` using [[Wipe.wipe_in_place]] and
+/// `std.mem.volatile_zero_slice`. On native 64-bit Linux outside `BLOOD_RT_GUARD=1` and `--asan`,
+/// `V` and `XY` allocations of at least 128 KiB prefer anonymous `mmap`/`munmap` (falling back to
+/// an ordinary buffer on `MAP_FAILED`); `B` stays a `Vec<u8>`. Runtime traps skip `defer`, and
+/// clearing scalar working locals, CPU registers, LLVM backend spill slots, and unoptimized
+/// (`--dev` / `-O0`) copy temporaries is best-effort.
+///
+/// Tests: `scrypt_tests.blood`.
+namespace std.crypto;
+
+/// Minimum base-2 logarithm of the scrypt CPU/memory cost `N = 2^log_n` (`N >= 2`, RFC 7914 §6).
+pub const SCRYPT_MIN_LOG_N: u8 = 1u8
+
+/// Maximum base-2 logarithm of the scrypt CPU/memory cost `N = 2^log_n` (`N <= 2^22`, covering
+/// RFC 7914 §12's `2^20` test vector).
+pub const SCRYPT_MAX_LOG_N: u8 = 22u8
+
+/// Minimum scrypt block-size parameter `r` (RFC 7914 §6).
+pub const SCRYPT_MIN_R: u32 = 1u32
+
+/// Minimum scrypt parallelization parameter `p` (RFC 7914 §6).
+pub const SCRYPT_MIN_P: u32 = 1u32
+
+/// Maximum product `r * p` (`r * p < 2^30`, RFC 7914 §6).
+pub const SCRYPT_MAX_RP: u64 = 1_073_741_823u64
+
+/// Default working-memory cap enforced by [[ScryptParams.new]]: 128 MiB (`134_217_728` bytes;
+/// fits up to `log_n = 16, r = 8, p = 2` including `B` and `XY`).
+pub const SCRYPT_DEFAULT_MAX_MEM: u64 = 134_217_728u64
+
+/// Maximum scrypt derived key length in bytes (equals [[PBKDF2_SHA256_MAX_LEN]], RFC 7914 §6).
+pub const SCRYPT_MAX_OUT_LEN: u64 = PBKDF2_SHA256_MAX_LEN
+
+/// Number of `u32` words in a single 64-byte Salsa20/8 block.
+priv const SCRYPT_SALSA_WORDS: u64 = 16u64
+
+/// Failure returned when scrypt parameters violate RFC 7914 §6, exceed `max_mem`, or request an
+/// invalid output length.
+@derive(std.Eq, std.Show, Copy)
+pub enum ScryptError {
+    /// `log_n` is outside `SCRYPT_MIN_LOG_N..=SCRYPT_MAX_LOG_N` (`1..=22`), or violates RFC 7914
+    /// §6's `N < 2^(128 * r / 8)` bound (`log_n >= 16 * r`, restricting `r == 1` to `log_n <= 15`).
+    InvalidLogN,
+    /// `r` is `0`.
+    InvalidBlockSize,
+    /// `p` is `0` or `r * p > SCRYPT_MAX_RP` (`r * p >= 2^30`).
+    InvalidParallelism,
+    /// Working memory `128 * r * ((1 << log_n) + p + 2)` exceeds `max_mem` or overflows `u64`.
+    MemoryLimitExceeded,
+    /// Requested output length is `0`.
+    EmptyOutput,
+    /// Requested output length exceeds [[SCRYPT_MAX_OUT_LEN]].
+    OutputTooLong,
+}
+
+/// Validated RFC 7914 scrypt cost parameters (`N = 2^log_n`, block size `r`, parallelization `p`).
+///
+/// Fields are private so every instance is guaranteed to satisfy `1 <= log_n <= 22`, `r >= 1`,
+/// `log_n < 16 * r` (RFC 7914 §6 `N < 2^(128 * r / 8)`), `p >= 1`, `r * p < 2^30`, and the
+/// `max_mem` cap passed to [[ScryptParams.new]].
+@derive(std.Eq, std.Show, Copy)
+pub struct ScryptParams {
+    priv log_n: u8
+    priv r: u32
+    priv p: u32
+}
+
+/// Validates `(log_n, r, p)` against RFC 7914 §6 and returns the logical payload size
+/// `128 * r * ((1 << log_n) + p + 2)` in bytes of the `B`, `V`, and `XY` working buffers using
+/// overflow-checked arithmetic.
+priv fn scrypt_checked_memory_bytes(log_n: u8, r: u32, p: u32) -> u64 fails { ScryptError } {
+    if log_n < SCRYPT_MIN_LOG_N || log_n > SCRYPT_MAX_LOG_N { fail ScryptError.InvalidLogN }
+    if r < SCRYPT_MIN_R { fail ScryptError.InvalidBlockSize }
+    let r64: u64 = r.to_u64()
+    // RFC 7914 §6: N < 2^(128 * r / 8), i.e. log_n < 16 * r (restricts r == 1 to log_n <= 15).
+    if log_n.to_u64() >= 16u64 * r64 { fail ScryptError.InvalidLogN }
+    if p < SCRYPT_MIN_P { fail ScryptError.InvalidParallelism }
+    let p64: u64 = p.to_u64()
+    let rp: u64 = r64.checked_mul(p64) catch {
+        std.Overflow => fail ScryptError.InvalidParallelism
+    }
+    if rp > SCRYPT_MAX_RP { fail ScryptError.InvalidParallelism }
+    let n: u64 = 1u64 << log_n.to_u64()
+    let blocks: u64 = try {
+        let np: u64 = n.checked_add(p64)?
+        np.checked_add(2u64)?
+    } catch {
+        std.Overflow => fail ScryptError.MemoryLimitExceeded
+    }
+    let block_bytes: u64 = r64.checked_mul(128u64) catch {
+        std.Overflow => fail ScryptError.MemoryLimitExceeded
+    }
+    block_bytes.checked_mul(blocks) catch {
+        std.Overflow => fail ScryptError.MemoryLimitExceeded
+    }
+}
+
+/// Validates `(log_n, r, p)` against RFC 7914 §6 and ensures the logical `B`/`V`/`XY` payload size
+/// `128 * r * ((1 << log_n) + p + 2)` does not exceed `max_mem` (default: 128 MiB).
+///
+/// Validation runs in order: `InvalidLogN` (global `1..=22` range), `InvalidBlockSize` (`r == 0`),
+/// `InvalidLogN` (`log_n >= 16 * r`), `InvalidParallelism` (`p == 0` or `r * p >= 2^30`), then
+/// `MemoryLimitExceeded`.
+///
+/// For untrusted inputs, `max_mem` alone does not prevent excessive CPU work (sequential cost
+/// scales as `4 * N * r * p` Salsa20/8 calls, where `N = 1 << log_n`, even within the default
+/// `max_mem`); see the module-level doc and enforce separate upper bounds on `log_n`, `r`, `p`,
+/// and `N * r * p` (plus `out_len` when calling [[scrypt]]).
+pub fn ScryptParams.new(
+    log_n: u8,
+    r: u32,
+    p: u32,
+    max_mem: u64 = SCRYPT_DEFAULT_MAX_MEM,
+) -> ScryptParams fails { ScryptError } {
+    let mem: u64 = scrypt_checked_memory_bytes(log_n, r, p)?
+    if mem > max_mem { fail ScryptError.MemoryLimitExceeded }
+    ScryptParams { log_n, r, p }
+}
+
+/// Interactive scrypt preset (`log_n = 15`, `r = 8`, `p = 1`; `N = 32_768`, ~32 MiB working memory).
+@inline
+pub fn ScryptParams.interactive() -> ScryptParams {
+    ScryptParams { log_n: 15u8, r: 8u32, p: 1u32 }
+}
+
+/// OWASP-recommended scrypt preset (`log_n = 15`, `r = 8`, `p = 3`; `N = 32_768`, ~32 MiB working
+/// memory).
+@inline
+pub fn ScryptParams.owasp() -> ScryptParams {
+    ScryptParams { log_n: 15u8, r: 8u32, p: 3u32 }
+}
+
+/// Returns `log_n`, where `N = 2^log_n`.
+@inline
+pub fn ScryptParams.log_n(params: ScryptParams) -> u8 { params.log_n }
+
+/// Returns the block-size parameter `r`.
+@inline
+pub fn ScryptParams.r(params: ScryptParams) -> u32 { params.r }
+
+/// Returns the parallelization parameter `p`.
+@inline
+pub fn ScryptParams.p(params: ScryptParams) -> u32 { params.p }
+
+/// Returns the logical payload size in bytes of the `B`, `V`, and `XY` working buffers:
+/// `128 * r * ((1 << log_n) + p + 2)` (excluding output, stack, allocator overhead, and spare
+/// vector capacity).
+@inline
+pub fn ScryptParams.memory_bytes(params: ScryptParams) -> u64 {
+    let n: u64 = 1u64 << params.log_n.to_u64()
+    let r64: u64 = params.r.to_u64()
+    let p64: u64 = params.p.to_u64()
+    128u64 * r64 * (n + p64 + 2u64)
+}
+
+/// Validates a requested scrypt output length (`1..=SCRYPT_MAX_OUT_LEN`).
+@inline
+priv fn scrypt_validate_out_len(out_len: u64) fails { ScryptError } {
+    if out_len == 0u64 { fail ScryptError.EmptyOutput }
+    if out_len > SCRYPT_MAX_OUT_LEN { fail ScryptError.OutputTooLong }
+}
+
+/// Calls [[pbkdf2_hmac_sha256_into]] with `iterations = 1` and maps its errors onto
+/// [[ScryptError]].
+@inline
+priv fn scrypt_pbkdf2(password: [u8], salt: [u8], mut out: [u8]) fails { ScryptError } {
+    match (try pbkdf2_hmac_sha256_into(password, salt, 1u32, mut out)) {
+        .Ok(()) => ()
+        .Err(Pbkdf2Error.EmptyOutput) => fail ScryptError.EmptyOutput
+        .Err(Pbkdf2Error.OutputTooLong) => fail ScryptError.OutputTooLong
+        .Err(Pbkdf2Error.InvalidIterations) => { assert false }
+    }
+}
+
+/// RFC 7914 §3 Salsa20/8 Core over 16 little-endian `u32` words in place.
+///
+/// The 16 scalar working words `x0..x15` are not explicitly wiped (register allocation and stack
+/// spills are backend-dependent); only the caller-owned scratch block `b` is explicitly wiped via
+/// `defer` in [[scrypt_core]].
+@inline(always) @overflow(wrap)
+priv fn scrypt_salsa20_8(mut b: [u32; 16]) {
+    let x0: u32 = b[0]
+    let x1: u32 = b[1]
+    let x2: u32 = b[2]
+    let x3: u32 = b[3]
+    let x4: u32 = b[4]
+    let x5: u32 = b[5]
+    let x6: u32 = b[6]
+    let x7: u32 = b[7]
+    let x8: u32 = b[8]
+    let x9: u32 = b[9]
+    let x10: u32 = b[10]
+    let x11: u32 = b[11]
+    let x12: u32 = b[12]
+    let x13: u32 = b[13]
+    let x14: u32 = b[14]
+    let x15: u32 = b[15]
+
+    for _round in 0u64..4u64 {
+        // Odd round (columns).
+        x4 = x4 ^ (x0 + x12).rotate_left(7u32)
+        x8 = x8 ^ (x4 + x0).rotate_left(9u32)
+        x12 = x12 ^ (x8 + x4).rotate_left(13u32)
+        x0 = x0 ^ (x12 + x8).rotate_left(18u32)
+
+        x9 = x9 ^ (x5 + x1).rotate_left(7u32)
+        x13 = x13 ^ (x9 + x5).rotate_left(9u32)
+        x1 = x1 ^ (x13 + x9).rotate_left(13u32)
+        x5 = x5 ^ (x1 + x13).rotate_left(18u32)
+
+        x14 = x14 ^ (x10 + x6).rotate_left(7u32)
+        x2 = x2 ^ (x14 + x10).rotate_left(9u32)
+        x6 = x6 ^ (x2 + x14).rotate_left(13u32)
+        x10 = x10 ^ (x6 + x2).rotate_left(18u32)
+
+        x3 = x3 ^ (x15 + x11).rotate_left(7u32)
+        x7 = x7 ^ (x3 + x15).rotate_left(9u32)
+        x11 = x11 ^ (x7 + x3).rotate_left(13u32)
+        x15 = x15 ^ (x11 + x7).rotate_left(18u32)
+
+        // Even round (rows).
+        x1 = x1 ^ (x0 + x3).rotate_left(7u32)
+        x2 = x2 ^ (x1 + x0).rotate_left(9u32)
+        x3 = x3 ^ (x2 + x1).rotate_left(13u32)
+        x0 = x0 ^ (x3 + x2).rotate_left(18u32)
+
+        x6 = x6 ^ (x5 + x4).rotate_left(7u32)
+        x7 = x7 ^ (x6 + x5).rotate_left(9u32)
+        x4 = x4 ^ (x7 + x6).rotate_left(13u32)
+        x5 = x5 ^ (x4 + x7).rotate_left(18u32)
+
+        x11 = x11 ^ (x10 + x9).rotate_left(7u32)
+        x8 = x8 ^ (x11 + x10).rotate_left(9u32)
+        x9 = x9 ^ (x8 + x11).rotate_left(13u32)
+        x10 = x10 ^ (x9 + x8).rotate_left(18u32)
+
+        x12 = x12 ^ (x15 + x14).rotate_left(7u32)
+        x13 = x13 ^ (x12 + x15).rotate_left(9u32)
+        x14 = x14 ^ (x13 + x12).rotate_left(13u32)
+        x15 = x15 ^ (x14 + x13).rotate_left(18u32)
+    }
+
+    b[0] = b[0] + x0
+    b[1] = b[1] + x1
+    b[2] = b[2] + x2
+    b[3] = b[3] + x3
+    b[4] = b[4] + x4
+    b[5] = b[5] + x5
+    b[6] = b[6] + x6
+    b[7] = b[7] + x7
+    b[8] = b[8] + x8
+    b[9] = b[9] + x9
+    b[10] = b[10] + x10
+    b[11] = b[11] + x11
+    b[12] = b[12] + x12
+    b[13] = b[13] + x13
+    b[14] = b[14] + x14
+    b[15] = b[15] + x15
+}
+
+/// RFC 7914 §4 `scryptBlockMix`: reads `2 * r` 64-byte blocks from `xy[src_off..src_off + 32 * r]`
+/// and writes the interleaved output `(Y_0, Y_2, ..., Y_{2r-2}, Y_1, Y_3, ..., Y_{2r-1})` into
+/// the disjoint half `xy[dst_off..dst_off + 32 * r]`.
+@inline
+priv fn scrypt_blockmix(
+    mut xy: [u32],
+    src_off: u64,
+    dst_off: u64,
+    r: u64,
+    mut x_blk: [u32; 16],
+) requires r >= 1 && (src_off == 0 || src_off == r * 32) && dst_off == r * 32 - src_off && xy.len >= r * 64 {
+    let block_words: u64 = r * 32u64
+    let last_off: u64 = src_off + block_words - SCRYPT_SALSA_WORDS
+    for k in 0u64..SCRYPT_SALSA_WORDS {
+        x_blk[k] = xy[last_off + k]
+    }
+    let two_r: u64 = r * 2u64
+    for i in 0u64..two_r {
+        let in_off: u64 = src_off + i * SCRYPT_SALSA_WORDS
+        for k in 0u64..SCRYPT_SALSA_WORDS {
+            x_blk[k] = x_blk[k] ^ xy[in_off + k]
+        }
+        scrypt_salsa20_8(mut x_blk)
+        let out_block: u64 = if (i & 1u64) == 0u64 { i >> 1u64 } else { r + (i >> 1u64) }
+        let out_off: u64 = dst_off + out_block * SCRYPT_SALSA_WORDS
+        for k in 0u64..SCRYPT_SALSA_WORDS {
+            xy[out_off + k] = x_blk[k]
+        }
+    }
+}
+
+/// RFC 7914 §5 `scryptROMix`: mixes the `128 * r`-byte lane at `b[lane_byte_off..lane_byte_off + 128 * r]`
+/// in place using the shared `v` and `xy` scratch buffers.
+priv fn scrypt_romix(
+    mut b: [u8],
+    lane_byte_off: u64,
+    n: u64,
+    r: u64,
+    mut v: [u32],
+    mut xy: [u32],
+    mut x_blk: [u32; 16],
+) requires n >= 2 && (n & (n - 1)) == 0 && r >= 1 && lane_byte_off + r * 128 <= b.len && v.len >= n * r * 32 && xy.len >= r * 64 {
+    let block_words: u64 = r * 32u64
+    for k in 0u64..block_words {
+        xy[k] = std.bytes.load_u32_le(b, lane_byte_off + k * 4u64)
+    }
+
+    let cur_off: u64 = 0u64
+    for i in 0u64..n {
+        let v_off: u64 = i * block_words
+        for k in 0u64..block_words {
+            v[v_off + k] = xy[cur_off + k]
+        }
+        let next_off: u64 = block_words - cur_off
+        scrypt_blockmix(mut xy, cur_off, next_off, r, mut x_blk)
+        cur_off = next_off
+    }
+
+    let mask: u64 = n - 1u64
+    let int_rel: u64 = block_words - SCRYPT_SALSA_WORDS
+    for _i in 0u64..n {
+        // RFC 7914 §5 Integerify: little-endian u64 at byte offset (2 * r - 1) * 64
+        // (words `block_words - 16` and `block_words - 15`).
+        let int_off: u64 = cur_off + int_rel
+        let int_val: u64 = xy[int_off].to_u64() | (xy[int_off + 1u64].to_u64() << 32u64)
+        let j: u64 = int_val & mask
+        let v_off: u64 = j * block_words
+        for k in 0u64..block_words {
+            xy[cur_off + k] = xy[cur_off + k] ^ v[v_off + k]
+        }
+        let next_off: u64 = block_words - cur_off
+        scrypt_blockmix(mut xy, cur_off, next_off, r, mut x_blk)
+        cur_off = next_off
+    }
+
+    for k in 0u64..block_words {
+        std.bytes.store_u32_le_slice(mut b, lane_byte_off + k * 4u64, xy[cur_off + k])
+    }
+}
+
+/// Shared validated RFC 7914 scrypt core: allocates `B`, `V`, and `XY` once, runs `ROMix` across
+/// all `p` lanes reusing `V` and `XY`, writes `DK` into `out`, and wipes all working buffers via
+/// `defer`.
+priv fn scrypt_core(
+    password: [u8],
+    salt: [u8],
+    params: ScryptParams,
+    mut out: [u8],
+) fails { ScryptError } requires out.len >= 1 && out.len <= SCRYPT_MAX_OUT_LEN {
+    let n: u64 = 1u64 << params.log_n.to_u64()
+    let r: u64 = params.r.to_u64()
+    let p: u64 = params.p.to_u64()
+    let block_words: u64 = r * 32u64
+    let lane_bytes: u64 = r * 128u64
+    let b_len: u64 = lane_bytes * p
+    let v_len: u64 = n * block_words
+    let xy_len: u64 = block_words * 2u64
+
+    let b_vec: Vec<u8> = Vec.filled(b_len, 0u8)
+    defer Wipe.wipe_in_place(mut b_vec)
+    let v_buf = std.rt.ScratchU32.new(v_len)
+    defer std.rt.ScratchU32.wipe(move v_buf)
+    let xy_buf = std.rt.ScratchU32.new(xy_len)
+    defer std.rt.ScratchU32.wipe(move xy_buf)
+    let x_blk: [u32; 16] = [0u32; 16]
+    defer std.mem.volatile_zero_slice(mut x_blk)
+
+    let b: [u8] = Vec.slice_mut<u8>(mut b_vec, 0u64, b_len)
+    let v: [u32] = v_buf.as_slice_mut()
+    let xy: [u32] = xy_buf.as_slice_mut()
+
+    scrypt_pbkdf2(password, salt, mut b)?
+    for lane in 0u64..p {
+        scrypt_romix(mut b, lane * lane_bytes, n, r, mut v, mut xy, mut x_blk)
+    }
+    scrypt_pbkdf2(password, b, mut out)?
+}
+
+/// Derives a key of length `out.len()` (`1..=SCRYPT_MAX_OUT_LEN`) using RFC 7914 scrypt directly
+/// into `out`.
+///
+/// Validates `out.len()` before allocating working memory (`B`, `V`, `XY`) or modifying `out`.
+/// Empty `password` and empty `salt` are allowed.
+pub fn scrypt_into(
+    password: [u8],
+    salt: [u8],
+    params: ScryptParams,
+    mut out: [u8],
+) fails { ScryptError } {
+    scrypt_validate_out_len(out.len())?
+    scrypt_core(password, salt, params, mut out)?
+}
+
+/// Derives a key of length `out_len` (`1..=SCRYPT_MAX_OUT_LEN`) using RFC 7914 scrypt into a newly
+/// allocated `Vec<u8>`.
+///
+/// Validates `out_len` before allocating either the output buffer or working memory. Empty
+/// `password` and empty `salt` are allowed.
+pub fn scrypt(
+    password: [u8],
+    salt: [u8],
+    params: ScryptParams,
+    out_len: u64,
+) -> Vec<u8> fails { ScryptError } {
+    scrypt_validate_out_len(out_len)?
+    let out: Vec<u8> = Vec.filled(out_len, 0u8)
+    errdefer Wipe.wipe_in_place(mut out)
+    let dst: [u8] = Vec.slice_mut<u8>(mut out, 0u64, out_len)
+    scrypt_core(password, salt, params, mut dst)?
+    out
+}

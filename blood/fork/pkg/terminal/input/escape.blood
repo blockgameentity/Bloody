@@ -1,0 +1,890 @@
+/// Decode CSI and SS3 sequences, mouse reports, and bracketed paste.
+namespace terminal;
+
+/// A parsed CSI sequence: private `marker` (`<`, `=`, `>`, `?` or 0), last `inter`mediate byte,
+/// `fin`al byte, the first five parameters (0 when absent), `sub1`, the first sub-parameter of
+/// parameter 1 (Kitty's event kind), `shifted` and `base`, the second and third sub-parameters of
+/// parameter 0 (Kitty's alternate keys; 0 when absent), and `end`, the index after the final byte.
+@derive(Copy)
+priv struct TiCsi {
+    priv marker: u8,
+    priv inter: u8,
+    priv fin: u8,
+    priv extra_nonzero: bool,
+    priv has_semi: bool = false,
+    priv p0: u64,
+    priv p1: u64,
+    priv p2: u64,
+    priv p3: u64,
+    priv p4: u64,
+    priv sub1: u64,
+    priv shifted: u64,
+    priv base: u64,
+    priv text_off: u64 = 0,
+    priv text_end: u64 = 0,
+    priv has_more_text: bool = false,
+    priv end: u64,
+}
+
+@derive(Copy)
+priv enum TiCprScan {
+    NotCpr,
+    Partial,
+    Complete { end: u64 },
+}
+
+/// Scans `input[at..]` (within `TI_CSI_MAX` bytes) for an xterm cursor-position report
+/// (`CSI row ; col R` with 1-based decimal coordinates `1..=65535`).
+priv fn ti_scan_cpr(input: [u8], at: u64) -> TiCprScan {
+    let n = if input.len() > at { input.len() - at } else { 0 }
+    if n < 2 || input[at] != 27 || input[at + 1] != '[' { return .NotCpr }
+    let limit = std.num.min(input.len(), at + TI_CSI_MAX)
+    let semis: u64 = 0
+    let field_digits: u64 = 0
+    let row: u64 = 0
+    let col: u64 = 0
+    for i in (at + 2)..limit {
+        let b = input[i]
+        if std.text.is_ascii_digit(b) {
+            let d = (b - 48).to_u64()
+            if semis == 0 {
+                row = if row > 65535 { 65536 } else { row * 10 + d }
+            } else {
+                col = if col > 65535 { 65536 } else { col * 10 + d }
+            }
+            field_digits += 1
+        } else if b == ';' {
+            if field_digits == 0 || semis != 0 || row == 0 || row > 65535 { return .NotCpr }
+            semis = 1
+            field_digits = 0
+        } else if b == 'R' {
+            if semis == 1 && field_digits > 0 && col >= 1 && col <= 65535 {
+                return .Complete { end: i + 1 }
+            }
+            return .NotCpr
+        } else {
+            return .NotCpr
+        }
+    }
+    if n < TI_CSI_MAX && ((semis == 0 && row <= 65535) || (semis == 1 && col <= 65535)) {
+        .Partial
+    } else {
+        .NotCpr
+    }
+}
+
+/// Parses the CSI whose parameters start at `from` with exclusive byte bound `limit`. `fin` is 0
+/// when the input ends first, 1 when a non-CSI byte interrupts the sequence, and 2 when `i >= limit`
+/// (the caller drains the remaining parameter/intermediate bytes through the final byte).
+/// For SGR mouse (`marker == '<'`), leading `'-'` on coordinate fields 1 and 2 clamps to 0.
+priv fn ti_parse_csi_bounded(input: [u8], from: u64, limit: u64) -> TiCsi {
+    let first: u8 = if from < input.len() { input[from] } else { 0 }
+    let marker: u8 = if first >= 0x3c && first <= 0x3f { first } else { 0 }
+    let start: u64 = if marker != 0 { from + 1 } else { from }
+    let c: TiCsi = TiCsi { marker, inter: 0, fin: 0, extra_nonzero: false, has_semi: false, p0: 0, p1: 0, p2: 0, p3: 0, p4: 0, sub1: 0, shifted: 0, base: 0, end: input.len() }
+    loop (i: u64 = start, field: u64 = 0, sub: u64 = 0, cur: u64 = 0, neg: bool = false, has_digit: bool = false) {
+        if i >= input.len() {
+            break
+        } else if i >= limit {
+            c.fin = 2
+            c.end = i
+            break
+        } else {
+            let b: u8 = input[i]
+            if b >= 0x30 && b <= 0x39 {
+                if c.inter != 0 { c.inter = 0xff; continue(i + 1, field, sub, cur, neg, true) } else {
+                    let grown: u64 = cur * 10 + (b - 48).to_u64()
+                    continue(i + 1, field, sub, if grown > TI_PARAM_MAX { TI_PARAM_MAX } else { grown }, neg, true)
+                }
+            } else if b == 0x2d && marker == '<' && c.inter == 0 && (field == 1 || field == 2) && sub == 0 && !neg && !has_digit {
+                continue(i + 1, field, sub, 0, true, false)
+            } else if b == 0x3b || b == 0x3a || (b >= 0x40 && b <= 0x7e) {
+                if neg && (!has_digit || b == 0x3a) {
+                    c.inter = 0xff
+                }
+                let val: u64 = if neg { 0 } else { cur }
+                if b != 0x3b && b != 0x3a || c.inter == 0 {
+                    if sub == 0 {
+                        if field == 0 { c.p0 = val } else if field == 1 { c.p1 = val } else if field == 2 { c.p2 = val } else if field == 3 { c.p3 = val } else if field == 4 { c.p4 = val } else if val != 0 { c.extra_nonzero = true }
+                    } else if sub == 1 && field == 1 {
+                        c.sub1 = val
+                    } else if field == 0 && sub == 1 {
+                        c.shifted = val
+                    } else if field == 0 && sub == 2 {
+                        c.base = val
+                    } else if val != 0 {
+                        c.extra_nonzero = true
+                    }
+                } else {
+                    c.inter = 0xff
+                }
+                if b == 0x3b {
+                    if field == 1 { c.text_off = i + 1 }
+                    else if field == 2 { c.text_end = i }
+                    c.has_semi = true
+                    continue(i + 1, field + 1, 0, 0, false, false)
+                } else if b == 0x3a {
+                    if field == 2 { c.has_more_text = true }
+                    continue(i + 1, field, sub + 1, 0, false, false)
+                } else {
+                    if field == 2 { c.text_end = i }
+                    c.fin = b
+                    c.end = i + 1
+                    break
+                }
+            } else if b == 0x24 && marker == 0 && c.inter == 0 && field == 0 && sub == 0 && has_digit && !neg && ti_tilde_key(cur, Decoder.Options {}) != 0 {
+                // rxvt marks Shift+key on single-parameter tilde keys with trailing '$' (e.g. CSI 7 $).
+                c.p0 = cur
+                c.fin = b
+                c.end = i + 1
+                break
+            } else if b >= 0x20 && b <= 0x2f {
+                c.inter = if c.inter == 0 { b } else { 0xff }
+                continue(i + 1, field, sub, cur, neg, has_digit)
+            } else if b >= 0x3c && b <= 0x3f {
+                c.inter = 0xff
+                continue(i + 1, field, sub, cur, neg, has_digit)
+            } else {
+                c.fin = 1
+                c.end = i
+                break
+            }
+        }
+    }
+    c
+}
+
+/// Parses a standard `ESC [` CSI whose parameters start at `from` (`esc + 2`).
+priv fn ti_parse_csi(input: [u8], from: u64) -> TiCsi {
+    ti_parse_csi_bounded(input, from, from - 2 + TI_CSI_MAX)
+}
+
+/// Key for a `CSI n ~` code: Home, Insert, Delete, End, PgUp, PgDn, F1..F20, keypad Begin;
+/// 0 when unknown. With `opts.menu_on_29`, code 29 is Menu (57363) instead of F16.
+priv fn ti_tilde_key(n: u64, opts: Decoder.Options) -> u32 {
+    if n == 1 || n == 7 {
+        KEY_HOME
+    } else if n == 2 {
+        KEY_INSERT
+    } else if n == 3 {
+        KEY_DELETE
+    } else if n == 4 || n == 8 {
+        KEY_END
+    } else if n == 5 {
+        KEY_PAGE_UP
+    } else if n == 6 {
+        KEY_PAGE_DOWN
+    } else if n >= 11 && n <= 15 {
+        KEY_F1 + (n - 11).to_u32()
+    } else if n >= 17 && n <= 21 {
+        KEY_F1 + (n - 12).to_u32()
+    } else if n >= 23 && n <= 26 {
+        KEY_F1 + (n - 13).to_u32()
+    } else if n == 28 {
+        KEY_F1 + 14
+    } else if n == 29 {
+        if opts.menu_on_29 { KEY_MENU } else { KEY_F1 + 15 }
+    } else if n >= 31 && n <= 34 {
+        KEY_F1 + (n - 15).to_u32()
+    } else if n == KEY_KP_BEGIN.to_u64() {
+        KEY_KP_BEGIN
+    } else {
+        0
+    }
+}
+
+/// Decodes xterm `modifyOtherKeys` `CSI 27 ; mods ; code ~`, mapping C0 and DEL to the
+/// canonical Escape/Enter/Tab/Backspace keys; private-use scalars stay typed characters.
+priv fn ti_code_key(code: u64, mods: u8, unknown: Event) -> Event {
+    if code == 27 { return ti_key(KEY_ESCAPE, mods) }
+    if code == 13 { return ti_key(KEY_ENTER, mods) }
+    if code == 9 { return ti_key(KEY_TAB, mods) }
+    if code == 8 || code == 127 { return ti_key(KEY_BACKSPACE, mods) }
+    if code == 0 || !ti_is_scalar(code) || code < 32 || (code >= 0x80 && code <= 0x9f) { return unknown }
+    ti_typed(code.to_u32(), mods)
+}
+
+/// Lowest pressed mouse button bit (0..2) in `held`, or 3 if none are held.
+priv fn ti_lowest_held(held: u8) -> u8 {
+    if (held & 1u8) != 0u8 { 0u8 }
+    else if (held & 2u8) != 0u8 { 1u8 }
+    else if (held & 4u8) != 0u8 { 2u8 }
+    else { 3u8 }
+}
+
+/// Key for a letter-final CSI or SS3 key (`A`..`D` arrows, `E` keypad Begin, `H`/`F` Home/End,
+/// `P`..`S` F1..F4, `M` keypad Enter); 0 when unknown.
+priv fn ti_letter_key(f: u8) -> u32 {
+    if f == 'A' {
+        KEY_UP
+    } else if f == 'B' {
+        KEY_DOWN
+    } else if f == 'C' {
+        KEY_RIGHT
+    } else if f == 'D' {
+        KEY_LEFT
+    } else if f == 'E' {
+        KEY_KP_BEGIN
+    } else if f == 'H' {
+        KEY_HOME
+    } else if f == 'F' {
+        KEY_END
+    } else if f >= 'P' && f <= 'S' {
+        KEY_F1 + (f - 80).to_u32()
+    } else if f == 'M' {
+        KEY_ENTER
+    } else {
+        0
+    }
+}
+
+priv fn ti_kind(sub: u64) -> u8 { if sub >= 1 && sub <= 3 { sub.to_u8() } else { KEY_PRESS } }
+
+/// Whether `ev` is a key that types `c` in the active layout (`q` for quit): a press or repeat
+/// typing it, or the release of the key that does (a release types nothing, so its key, without
+/// shift, is matched). Any modifiers; check `mods` for a chord. With
+/// `Decoder.Options.preserve_kitty_code`, `Event.Key.code` holds the raw Kitty codepoint rather
+/// than associated text, so inspect `Decoder.last_text` (or queued `key == 0` events) for typed text.
+pub fn Event.types(ev: Event, c: u32) -> bool {
+    if ev is Event.Key { code, mods: _, kind, key, us_key: _ } {
+        if kind == KEY_RELEASE {
+            let norm: u32 = ti_keypad(key)
+            norm == c || (c >= 'A' && c <= 'Z' && norm == c + 32)
+        } else { code == c }
+    } else { false }
+}
+
+/// Whether `ev` is the key at the place `at` has on a US layout, whatever the active layout types
+/// there (`w` for forward also on Dvorak, where that key types `,`). `at` is the unshifted key:
+/// a small letter, a digit, `;` and so on, or a `KEY_*` code. Where the terminal does not say
+/// where keys are (`InputForm.us_keys` false), the key's own unshifted character stands in.
+pub fn Event.at_us_key(ev: Event, at: u32) -> bool {
+    if ev is Event.Key { code: _, mods: _, kind: _, key, us_key } {
+        if us_key is .Some(value) { value == at } else { key == at }
+    } else { false }
+}
+
+/// One key binding: by the character a key types (`Event.types`), or by its place on a US layout
+/// (`Event.at_us_key`), for keys that move or look, where the layout should not matter.
+@derive(std.Eq, std.Show, Copy)
+pub enum KeyBind { Types { c: u32 }, AtUsKey { at: u32 } }
+
+/// The index of the binding in `binds` that `ev` takes, `None` for none. Bindings by place come
+/// first, and a key one of them takes is never also its character: on Dvorak the key at US `d`
+/// types `e`, so where `d` is bound by place it strafes and never counts as `e`.
+pub fn Event.binding(ev: Event, binds: Vec<KeyBind>) -> Option<u64> {
+    let placed: Option<u64> = for i in 0..binds.len() {
+        if binds[i] is KeyBind.AtUsKey { at } && ev.at_us_key(at) { break Option<u64>.Some(i) }
+    } else { Option<u64>.None }
+    if placed is .Some(_) { placed } else {
+        for i in 0..binds.len() {
+            if binds[i] is KeyBind.Types { c } && ev.types(c) { break Option<u64>.Some(i) }
+        } else { Option<u64>.None }
+    }
+}
+
+/// An SGR 1006 report: button code `cb` (low 2 bits the button, +4 shift, +8 alt, +16 ctrl,
+/// +32 motion, +64 wheel, +128 extra buttons, +256 left the window), 1-based `col` and `row`, `M`
+/// press, `m` release. In the pixel form `col` and `row` are pixels, made 0-based the same way
+/// (xterm counts pixels from 1; kitty from 0, so it lands one pixel up and left), then divided by
+/// the cell; with no cell size known the place is cell 0.
+priv fn ti_mouse(cb: u64, col: u64, row: u64, release: bool, form: InputForm, unknown: Event) -> Event {
+    let low: u64 = cb & 3
+    let mods: u8 = (if (cb & 4) != 0 { MOD_SHIFT } else { 0 })
+        | (if (cb & 8) != 0 { MOD_ALT } else { 0 })
+        | (if (cb & 16) != 0 { MOD_CTRL } else { 0 })
+    let extra: bool = (cb & 128) != 0
+    let wheel: bool = !extra && (cb & 64) != 0
+    let button: u8 = (if extra { low + 4 } else { low }).to_u8()
+    let kind: u8 = MOUSE_PRESS
+    if (cb & 256) != 0 {
+        kind = MOUSE_LEAVE
+    } else if (cb & 32) != 0 {
+        // Check motion before wheel: URxvt keeps the wheel bit set during subsequent motion reports.
+        if wheel {
+            let held: u8 = ti_lowest_held(form.held_buttons)
+            if held < 3u8 { kind = MOUSE_DRAG; button = held; }
+            else { kind = MOUSE_MOVE; button = 3u8; }
+        } else if !extra && low == 3 {
+            kind = MOUSE_MOVE
+        } else {
+            kind = MOUSE_DRAG
+        }
+    } else if wheel {
+        // A wheel release carries no scroll action.
+        if release { return unknown }
+        kind = MOUSE_SCROLL_UP + low.to_u8()
+    } else if !extra && low == 3 {
+        // X10 and ConEmu encode release with button 3; resolve to the lowest held button.
+        let held: u8 = ti_lowest_held(form.held_buttons)
+        if release && held < 3u8 { kind = MOUSE_RELEASE; button = held; }
+        else { return unknown }
+    } else if release {
+        kind = MOUSE_RELEASE
+    } else {
+        kind = MOUSE_PRESS
+    }
+    let c: u64 = if col > 0 { col - 1 } else { 0 }
+    let r: u64 = if row > 0 { row - 1 } else { 0 }
+    if !form.pixels {
+        Event.Mouse { kind, button, col: c.to_u32(), row: r.to_u32(), mods, sub_x: 128, sub_y: 128 }
+    } else {
+        let w: u64 = form.w.to_u64()
+        let h: u64 = form.h.to_u64()
+        Event.Mouse {
+            kind, button, mods,
+            col: if w == 0 { 0 } else { (c / w).to_u32() }, row: if h == 0 { 0 } else { (r / h).to_u32() },
+            sub_x: if w == 0 { 128 } else { ((c % w) * 256 / w).to_u8() }, sub_y: if h == 0 { 128 } else { ((r % h) * 256 / h).to_u8() },
+        }
+    }
+}
+
+/// A size report's fields after its leading 48: rows, columns, then height and width in pixels.
+/// Cell dimensions are clamped to `MAX_TERM_COLS` x `MAX_TERM_ROWS`.
+priv fn ti_scale_px(px: u64, raw_cells: u64, clamped_cells: u64) -> u32 {
+    if raw_cells <= clamped_cells || raw_cells == 0u64 {
+        std.num.min(px, std.u32.MAX.to_u64()).to_u32()
+    } else if px >= raw_cells {
+        // Preserve exact integer pixels-per-cell (px / raw_cells) without overflow.
+        std.num.min((px / raw_cells) * clamped_cells, std.u32.MAX.to_u64()).to_u32()
+    } else {
+        0u32
+    }
+}
+
+priv fn ti_resize_event(raw_cols: u64, raw_rows: u64, raw_width: u64, raw_height: u64, inband: bool) -> Event {
+    let cols: u32 = std.num.min(raw_cols, MAX_TERM_COLS.to_u64()).to_u32()
+    let rows: u32 = std.num.min(raw_rows, MAX_TERM_ROWS.to_u64()).to_u32()
+    let width: u32 = ti_scale_px(raw_width, raw_cols, cols.to_u64())
+    let height: u32 = ti_scale_px(raw_height, raw_rows, rows.to_u64())
+    Event.Resize { cols, rows, width, height, inband }
+}
+
+priv fn ti_resize(c: TiCsi, inband: bool) -> Event {
+    ti_resize_event(c.p2, c.p1, c.p4, c.p3, inband)
+}
+
+/// The event of a complete CSI `c` starting at `esc`; bracketed paste is handled by the caller.
+/// `form` says how mouse reports count; `opts` tunes optional grammar (menu, lock mods, Kitty).
+priv fn ti_csi_event(c: TiCsi, esc: u64, form: InputForm, trusted_report: bool, opts: Decoder.Options) -> Event {
+    let mods = ti_mods(c.p1, opts)
+    let unknown: Event = .Unknown { span: ti_span(esc, c.end) }
+    if c.marker == 0 && c.inter == 0 {
+        if c.fin == 'u' {
+            if !ti_is_scalar(c.p0) || (c.p0 >= 0x80 && c.p0 <= 0x9f) || (c.p0 == 0 && !ti_is_text_scalar(c.p2)) { unknown } else { ti_kitty_key(c, form, opts) }
+        } else if c.fin == '~' {
+            if c.p0 == 27 && c.p2 != 0 {
+                ti_code_key(c.p2, mods, unknown)
+            } else {
+                let k = ti_tilde_key(c.p0, opts)
+                if k == 0 { unknown } else { .Key { code: k, mods, kind: ti_kind(c.sub1), key: k, us_key: ti_us_key(k, 0, form) } }
+            }
+        } else if (c.fin == '$' || c.fin == '^' || c.fin == '@') && c.p1 == 0 && c.p2 == 0 {
+            let k = ti_tilde_key(c.p0, opts)
+            let rm: u8 = if c.fin == '$' { MOD_SHIFT } else if c.fin == '^' { MOD_CTRL } else { MOD_SHIFT | MOD_CTRL }
+            if k == 0 { unknown } else { .Key { code: k, mods: rm, kind: KEY_PRESS, key: k, us_key: ti_us_key(k, 0, form) } }
+        } else if c.fin == 'Z' {
+            let lmods = if c.has_semi { mods } else { ti_mods(c.p0, opts) }
+            ti_key(KEY_TAB, MOD_SHIFT | lmods)
+        } else if c.fin == 'I' || c.fin == 'O' {
+            .Focus { gained: c.fin == 'I' }
+        } else if c.fin == 't' {
+            if c.p0 == 48 { ti_resize(c, true) } else { unknown }
+        } else if c.fin == 'R' {
+            // F3 shares CSI R / CSI 1;N R / CSI N R with cursor position reports; bound modifiers to <= 256
+            // so wide-terminal row-1 CPRs (e.g. CSI 1;300 R) stay Unknown/CPR, and ignore under Kitty mode.
+            if !form.kitty_active && !form.expect_cpr && ((c.p0 <= 256 && !c.has_semi) || (c.p0 == 1 && c.p1 >= 2 && c.p1 <= 256)) {
+                let k = KEY_F1 + 2
+                let lmods = if c.has_semi { mods } else { ti_mods(c.p0, opts) }
+                .Key { code: k, mods: lmods, kind: ti_kind(c.sub1), key: k, us_key: ti_us_key(k, 0, form) }
+            } else { unknown }
+        } else if c.fin >= 'a' && c.fin <= 'e' {
+            // rxvt Shift + arrows/keypad Begin (CSI a..e); modifier may be in field 0 (single-field) or field 1.
+            let mfield = if c.has_semi { c.p1 } else { c.p0 }
+            let k = ti_letter_key(c.fin - 32)
+            .Key { code: k, mods: ti_mods(mfield, opts) | MOD_SHIFT, kind: ti_kind(c.sub1), key: k, us_key: ti_us_key(k, 0, form) }
+        } else {
+            let k = ti_letter_key(c.fin)
+            if k == 0 || k == KEY_ENTER { unknown } else {
+                // Older terminals put the modifier in the single parameter field (CSI 5 A -> Ctrl+Up).
+                let lmods = if c.has_semi { mods } else { ti_mods(c.p0, opts) }
+                .Key { code: k, mods: lmods, kind: ti_kind(c.sub1), key: k, us_key: ti_us_key(k, 0, form) }
+            }
+        }
+    } else if c.marker == '<' && c.inter == 0 && (c.fin == 'M' || c.fin == 'm') {
+        ti_mouse(c.p0, c.p1, c.p2, c.fin == 'm', form, unknown)
+    } else if c.marker == '?' && c.inter == 0 && c.fin == 'u' {
+        Event.KittyFlags { flags: c.p0.to_u32() }
+    } else if c.marker == '?' && c.inter == 0 && c.fin == 'c' {
+        Event.DeviceAttrs
+    } else if c.marker == '?' && c.inter == 0 && c.fin == 'n' && c.p0 == 997 && (c.p1 == 1 || c.p1 == 2) {
+        Event.Background { light: c.p1 == 2, rgb: Option<u32>.None }
+    } else if c.marker == '?' && c.inter == '$' && c.fin == 'y' && c.p1 <= 4 {
+        Event.Mode { mode: c.p0.to_u32(), value: c.p1.to_u8() }
+    } else if c.marker == 61 && c.inter == 0 && c.fin == 119 {
+        Event.Frames { n: c.p0.to_u32(), mark: c.p1.to_u32() }
+    } else if trusted_report && c.marker == 61 && c.inter == 0 && c.fin == 't' && (c.p0 == 48 || c.p0 == 49) {
+        ti_resize(c, false)
+    } else {
+        unknown
+    }
+}
+
+/// Index of the first `ETX` (`0x03`) or `CSI 201 ~` at or after `from`, or `input.len`.
+priv fn ti_find_paste_stop(input: [u8], from: u64) -> u64 {
+    loop (i: u64 = from) {
+        if i >= input.len { break input.len }
+        let hit: u64 = std.bytes.find_byte2(input, i, input.len, 3u8, 27u8)
+        if hit >= input.len {
+            break input.len
+        } else if input[hit] == 3 {
+            break hit
+        } else if hit + 6 <= input.len && input[hit + 1] == 91 && input[hit + 2] == 50
+            && input[hit + 3] == 48 && input[hit + 4] == 49 && input[hit + 5] == 126 {
+            break hit
+        } else {
+            continue(hit + 1)
+        }
+    }
+}
+
+/// Index of the first `CSI 201 ~` at or after `from`, or `input.len`.
+priv fn ti_find_paste_end(input: [u8], from: u64) -> u64 {
+    loop (i: u64 = from) {
+        if i >= input.len { break input.len }
+        let hit: u64 = std.bytes.find_byte(input, i, input.len, 27u8)
+        if hit >= input.len {
+            break input.len
+        } else if hit + 6 <= input.len && input[hit + 1] == 91 && input[hit + 2] == 50
+            && input[hit + 3] == 48 && input[hit + 4] == 49 && input[hit + 5] == 126 {
+            break hit
+        } else {
+            continue(hit + 1)
+        }
+    }
+}
+
+/// Bracketed-paste closing delimiter (`CSI 201 ~`).
+priv const TI_PASTE_END: [u8; 6] = [27, 91, 50, 48, 49, 126]
+
+/// Length (`0..=5`) of the longest trailing prefix of `CSI 201 ~` in `input[body..]`.
+priv fn ti_paste_tail_prefix(input: [u8], body: u64) -> u64 {
+    let avail: u64 = if input.len() > body { input.len() - body } else { 0 }
+    let k: u64 = if avail < 5 { avail } else { 5 }
+    while k > 0 {
+        let start: u64 = input.len() - k
+        let ok: bool = for j in 0..k { if input[start + j] != TI_PASTE_END[j] { break false } } else { true }
+        if ok { return k }
+        k -= 1
+    }
+    0
+}
+
+@derive(Copy)
+priv enum TiStreamEnd { More, Final }
+
+/// Maximum payload length for one streaming paste chunk, reserving `TI_CSI_MAX` for the longest
+/// accepted opener plus 6 bytes for `CSI 201 ~` so `Decoder.last_span` never truncates.
+priv const TI_PASTE_CHUNK_MAX: u64 = TI_SPAN_MAX - TI_CSI_MAX - 6
+
+/// Records streaming-paste chunk metadata directly on `d` while preserving `flags` in `d.paste_flags`.
+@inline
+priv fn ti_set_paste_meta(mut d: Decoder, raw_span: std.bytes.Span, start: bool, flags: u8) {
+    ti_set_meta(mut d, raw_span, if start { .Some(.Csi) } else { .None }, false, ti_span(0, 0))
+    d.paste_flags = flags
+}
+
+/// Resolves held partial `CSI 201 ~` segments preserved across out-of-band host reports during
+/// streaming paste: closes on match, waits on viable continuation, or flushes segments losslessly.
+priv fn ti_stream_paste_held(input: [u8], mut d: Decoder, end_mode: TiStreamEnd) -> Event {
+    let start = !d.paste_started
+    let cur_b = if d.paste_resume_at > input.len() { input.len() } else { d.paste_resume_at }
+    if !d.paste_seg_flushing {
+        let held = std.num.min(d.paste_seg_len.to_u64(), 5)
+        let need = 6 - held
+        let avail = input.len() - cur_b
+        let check = std.num.min(avail, need)
+        let matches = for j in 0..check {
+            if input[cur_b + j] != TI_PASTE_END[held + j] { break false }
+        } else { true }
+        if matches {
+            if avail >= need {
+                if cur_b > TI_SPAN_MAX { return .None }
+                let flags = (if start { PASTE_START } else { 0 }) | PASTE_END
+                ti_clear_paste_state(mut d)
+                d.at = cur_b + need
+                d.scan = 0
+                ti_set_paste_meta(mut d, ti_span(cur_b, cur_b + need), start, flags)
+                return .Paste { span: ti_span(cur_b, cur_b) }
+            }
+            if end_mode is .More { return .None }
+        }
+        d.paste_seg_flushing = true
+    }
+    let seg0_off = std.num.min(d.paste_seg_off[0], input.len())
+    let seg0_end = std.num.min(d.paste_seg_end[0], input.len())
+    if seg0_off > TI_SPAN_MAX { return .None }
+    let seg_span = ti_span(seg0_off, seg0_end)
+    let rem = d.paste_seg_n - 1
+    for k in 0..rem.to_u64() {
+        d.paste_seg_off[k] = d.paste_seg_off[k + 1]
+        d.paste_seg_end[k] = d.paste_seg_end[k + 1]
+    }
+    d.paste_seg_n = rem
+    if rem > 0 {
+        let popped = if seg0_end > seg0_off { seg0_end - seg0_off } else { 0 }
+        d.paste_seg_len = if d.paste_seg_len.to_u64() > popped { (d.paste_seg_len.to_u64() - popped).to_u8() } else { 0 }
+        d.at = std.num.min(d.paste_seg_off[0], input.len())
+        d.scan = cur_b
+        let flags: u8 = if start { PASTE_START } else { 0 }
+        d.paste_started = true
+        ti_set_paste_meta(mut d, seg_span, start, flags)
+        return .Paste { span: seg_span }
+    }
+    d.paste_seg_len = 0
+    d.paste_resume_at = 0
+    d.paste_seg_flushing = false
+    if end_mode is .Final && cur_b == input.len() {
+        let flags = (if start { PASTE_START } else { 0 }) | PASTE_END
+        d.paste_started = false
+        d.paste_streaming = false
+        d.at = cur_b
+        d.scan = 0
+        ti_set_paste_meta(mut d, seg_span, start, flags)
+        return .Paste { span: seg_span }
+    }
+    d.at = cur_b
+    d.scan = cur_b
+    let flags: u8 = if start { PASTE_START } else { 0 }
+    d.paste_started = true
+    ti_set_paste_meta(mut d, seg_span, start, flags)
+    .Paste { span: seg_span }
+}
+
+/// Streaming-paste path: no size cap, no timeout, opaque payload including ETX. Emits payload
+/// chunks as `Event.Paste` with `Decoder.paste_flags` (`PASTE_START` on the first chunk,
+/// `PASTE_END` on the chunk that consumes `CSI 201 ~` or final input). A trailing partial
+/// `CSI 201 ~` stays unread for the next call, and each emitted chunk fits within
+/// `TI_PASTE_CHUNK_MAX` (callers must compact before live offsets exceed `TI_SPAN_MAX`).
+priv fn ti_stream_paste(input: [u8], mut d: Decoder, body: u64, end_mode: TiStreamEnd) -> Event {
+    if d.paste_seg_n > 0 {
+        return ti_stream_paste_held(input, mut d, end_mode)
+    }
+    let start = !d.paste_started
+    let raw_start = if d.at > input.len() { input.len() } else { d.at }
+    let b = if body > input.len() { input.len() } else { body }
+    if b > TI_SPAN_MAX { return .None }
+    let stop = ti_find_paste_end(input, b)
+    if stop < input.len() {
+        if stop - b > TI_PASTE_CHUNK_MAX {
+            let chunk_end = b + TI_PASTE_CHUNK_MAX
+            let flags: u8 = if start { PASTE_START } else { 0 }
+            d.paste_started = true
+            d.at = chunk_end
+            d.scan = chunk_end
+            ti_set_paste_meta(mut d, ti_span(raw_start, chunk_end), start, flags)
+            return .Paste { span: ti_span(b, chunk_end) }
+        }
+        let flags = (if start { PASTE_START } else { 0 }) | PASTE_END
+        d.paste_started = false
+        d.paste_streaming = false
+        d.at = stop + 6
+        d.scan = 0
+        ti_set_paste_meta(mut d, ti_span(raw_start, stop + 6), start, flags)
+        .Paste { span: ti_span(b, stop) }
+    } else if end_mode is .Final {
+        if input.len() - b > TI_PASTE_CHUNK_MAX {
+            let chunk_end = b + TI_PASTE_CHUNK_MAX
+            let flags: u8 = if start { PASTE_START } else { 0 }
+            d.paste_started = true
+            d.at = chunk_end
+            d.scan = chunk_end
+            ti_set_paste_meta(mut d, ti_span(raw_start, chunk_end), start, flags)
+            return .Paste { span: ti_span(b, chunk_end) }
+        }
+        // Final input closes an unterminated streaming paste cleanly so the decoder returns to Key.
+        let flags = (if start { PASTE_START } else { 0 }) | PASTE_END
+        d.paste_started = false
+        d.paste_streaming = false
+        d.at = input.len()
+        d.scan = 0
+        ti_set_paste_meta(mut d, ti_span(raw_start, input.len()), start, flags)
+        .Paste { span: ti_span(b, input.len()) }
+    } else {
+        let keep = ti_paste_tail_prefix(input, b)
+        let raw_end = if input.len() > keep { input.len() - keep } else { b }
+        let emit_end = if raw_end > b && raw_end - b > TI_PASTE_CHUNK_MAX { b + TI_PASTE_CHUNK_MAX } else { raw_end }
+        if emit_end > b {
+            let flags: u8 = if start { PASTE_START } else { 0 }
+            d.paste_started = true
+            d.at = emit_end
+            d.scan = emit_end
+            ti_set_paste_meta(mut d, ti_span(raw_start, emit_end), start, flags)
+            .Paste { span: ti_span(b, emit_end) }
+        } else if start && b == input.len() {
+            d.paste_started = true
+            d.at = b
+            d.scan = b
+            ti_set_paste_meta(mut d, ti_span(raw_start, b), true, PASTE_START)
+            .Paste { span: ti_span(b, b) }
+        } else {
+            .None
+        }
+    }
+}
+
+/// The paste whose text starts at `body` (just after `CSI 200 ~`); pending until `CSI 201 ~`.
+/// `ETX` (`0x03`) marks the paste aborted (`d.overflow = true`) and drains bounded (keeping at
+/// most 5 trailing bytes) through `CSI 201 ~` (or `final`), yielding `Event.Unknown` without
+/// leaking remaining pasted bytes as keystrokes; payloads past `PASTE_MAX_BYTES` drain the same
+/// way. If neither terminator arrives before `PASTE_TIMEOUT_NS`, `decoder_expire`
+/// (`ti_end_string`) returns `()`, discarding scanned bytes through `seen` and clearing
+/// `d.overflow`, while `ti_next_input` / `next_event_at` returns `Event.None` when no unread
+/// bytes follow `seen` (and decodes any bytes appended past `seen` via `ti_stream_key`).
+priv fn ti_paste(input: [u8], mut d: Decoder, body: u64, end_mode: TiStreamEnd) -> Event {
+    if d.paste_streaming {
+        return ti_stream_paste(input, mut d, body, end_mode)
+    }
+    let final = end_mode is .Final
+    let cur: u64 = if d.scan > body { d.scan } else { body }
+    let stop: u64 = loop (i: u64 = cur) {
+        let hit: u64 = if d.overflow { ti_find_paste_end(input, i) } else { ti_find_paste_stop(input, i) }
+        if hit < input.len() && input[hit] == 3 {
+            ti_discard_over(mut d)
+            continue(hit + 1)
+        }
+        break hit
+    }
+    if stop < input.len() {
+        let start = d.at
+        if stop > body && stop - body > PASTE_MAX_BYTES { ti_discard_over(mut d) }
+        let over = d.overflow
+        d.at = stop + 6
+        d.scan = 0
+        d.overflow = false
+        let raw_span = ti_span(start, stop + 6)
+        ti_set_meta(mut d, raw_span, .Some(.Csi), false, ti_span(0, 0))
+        d.last_overflow = over
+        if over { .Unknown { span: raw_span } } else { .Paste { span: ti_span(body, stop) } }
+    } else if final {
+        let start = d.at
+        if input.len() > body && input.len() - body > PASTE_MAX_BYTES { ti_discard_over(mut d) }
+        let over = d.overflow
+        d.at = input.len()
+        d.scan = 0
+        d.overflow = false
+        let raw_span = ti_span(start, input.len())
+        ti_set_meta(mut d, raw_span, .Some(.Csi), false, ti_span(0, 0))
+        d.last_overflow = over
+        if over { .Unknown { span: raw_span } } else { .Paste { span: ti_span(body, input.len()) } }
+    } else if d.overflow || (input.len() > body && input.len() - body - ti_paste_tail_prefix(input, body) > PASTE_MAX_BYTES) {
+        ti_discard_over(mut d)
+        let keep_raw: u64 = if input.len() > 5 { input.len() - 5 } else { body }
+        let keep: u64 = if keep_raw < body { body } else { keep_raw }
+        if keep > d.at { d.at = keep }
+        d.scan = d.at
+        .None
+    } else {
+        d.scan = if input.len() > body + 5 { input.len() - 5 } else { body }
+        .None
+    }
+}
+
+/// Decodes the escape sequence starting at `esc`, returning its event, consumed length, protocol,
+/// drain family (`Csi` or `Ss3` on overlong/malformed runs), CPR flag, and Kitty text field bounds.
+priv fn ti_escape(
+    input: [u8],
+    esc: u64,
+    final: bool,
+    form: InputForm,
+    trusted_report: bool,
+    opts: Decoder.Options,
+) -> TiPiece {
+    if esc + 1 >= input.len() {
+        if final {
+            TiPiece { ev: ti_key(KEY_ESCAPE, 0), n: 1 }
+        } else {
+            TiPiece { ev: .None, n: 0 }
+        }
+    } else {
+        let b: u8 = input[esc + 1]
+        if b == '[' {
+            // Linux console F1..F5: ESC [ [ A..E, and PuTTY's ESC [ [ n ~ keys.
+            if esc + 2 < input.len() && input[esc + 2] == '[' {
+                if esc + 3 >= input.len() {
+                    if final {
+                        return TiPiece { ev: .Unknown { span: ti_span(esc, input.len()) }, n: input.len() - esc, proto: .Some(.Csi) }
+                    }
+                    return TiPiece { ev: .None, n: 0 }
+                }
+                let fb: u8 = input[esc + 3]
+                if fb >= 'A' && fb <= 'E' {
+                    return TiPiece { ev: ti_key(KEY_F1 + (fb - 'A').to_u32(), 0), n: 4, proto: .Some(.Csi) }
+                }
+                if fb < 0x20 || fb == 0x7f {
+                    return TiPiece { ev: .Unknown { span: ti_span(esc, esc + 3) }, n: 3, proto: .Some(.Csi) }
+                }
+                if std.text.is_ascii_digit(fb) || fb == ';' {
+                    let bc = ti_parse_csi_bounded(input, esc + 3, esc + TI_CSI_MAX)
+                    if bc.fin == 0 {
+                        if !final { return TiPiece { ev: .None, n: 0 } }
+                        return TiPiece { ev: .Unknown { span: ti_span(esc, input.len()) }, n: input.len() - esc, proto: .Some(.Csi) }
+                    } else if bc.fin == 1 {
+                        let after = if bc.end > esc + 3 { bc.end } else { esc + 3 }
+                        return TiPiece { ev: .Unknown { span: ti_span(esc, after) }, n: after - esc, proto: .Some(.Csi) }
+                    } else if bc.fin == 2 {
+                        return TiPiece { ev: .Unknown { span: ti_span(esc, bc.end) }, n: bc.end - esc, proto: .Some(.Csi), drain_proto: .Some(.Csi) }
+                    }
+                    if bc.marker == 0 && bc.inter == 0 && bc.fin == '~' {
+                        let k = ti_tilde_key(bc.p0, opts)
+                        if k != 0 {
+                            return TiPiece {
+                                ev: .Key {
+                                    code: k,
+                                    mods: ti_mods(bc.p1, opts),
+                                    kind: ti_kind(bc.sub1),
+                                    key: k,
+                                    us_key: ti_us_key(k, 0, form),
+                                },
+                                n: bc.end - esc,
+                                proto: .Some(.Csi),
+                            }
+                        }
+                    }
+                    return TiPiece { ev: .Unknown { span: ti_span(esc, bc.end) }, n: bc.end - esc, proto: .Some(.Csi) }
+                }
+                return TiPiece { ev: .Unknown { span: ti_span(esc, esc + 4) }, n: 4, proto: .Some(.Csi) }
+            }
+            let c: TiCsi = ti_parse_csi(input, esc + 2)
+            if c.fin == 0 {
+                if !final {
+                    TiPiece { ev: .None, n: 0 }
+                } else if esc + 2 == input.len() {
+                    TiPiece { ev: ti_key(91, MOD_ALT), n: input.len() - esc }
+                } else {
+                    TiPiece { ev: .Unknown { span: ti_span(esc, input.len()) }, n: input.len() - esc, proto: .Some(.Csi) }
+                }
+            } else if c.fin == 1 {
+                let after = if c.end > esc + 2 { c.end } else { esc + 2 }
+                TiPiece { ev: .Unknown { span: ti_span(esc, after) }, n: after - esc, proto: .Some(.Csi) }
+            } else if c.fin == 2 {
+                TiPiece { ev: .Unknown { span: ti_span(esc, c.end) }, n: c.end - esc, proto: .Some(.Csi), drain_proto: .Some(.Csi) }
+            } else if c.marker == 0 && c.inter == 0 && c.fin == '~' && c.p0 == 200
+                && !c.extra_nonzero && c.p1 == 0 && c.p2 == 0 && c.p3 == 0 && c.p4 == 0 && c.sub1 == 0 && c.shifted == 0 && c.base == 0 {
+                TiPiece { ev: .Paste { span: ti_span(c.end, c.end) }, n: c.end - esc, proto: .Some(.Csi) }
+            } else if c.marker == 0 && c.inter == 0 && c.fin == 'M' && c.end == esc + 3 {
+                // Legacy X10 mouse: ESC [ M Cb Cx Cy (3 raw bytes follow).
+                if c.end + 3 > input.len() {
+                    if !final { TiPiece { ev: .None, n: 0 } } else {
+                        TiPiece { ev: .Unknown { span: ti_span(esc, input.len()) }, n: input.len() - esc, proto: .Some(.Csi) }
+                    }
+                } else {
+                    let b0: u8 = input[c.end]
+                    let b1: u8 = input[c.end + 1]
+                    let b2: u8 = input[c.end + 2]
+                    let cb: u64 = (b0.to_u64() + 256 - 32) & 0xff
+                    let col: u64 = ((b1.to_u64() + 256 - 33) & 0xff) + 1
+                    let row: u64 = ((b2.to_u64() + 256 - 33) & 0xff) + 1
+                    let release: bool = (cb & 3) == 3 && (cb & 96) == 0
+                    let after = c.end + 3
+                    TiPiece {
+                        ev: ti_mouse(cb, col, row, release, form, .Unknown { span: ti_span(esc, after) }),
+                        n: after - esc,
+                        proto: .Some(.Csi),
+                    }
+                }
+            } else {
+                let ev = ti_csi_event(c, esc, form, trusted_report, opts)
+                let is_cpr = c.marker == 0 && c.inter == 0 && c.fin == 'R' && (ev is .Unknown) && match ti_scan_cpr(input, esc) {
+                    .Complete { end } => end == c.end,
+                    _ => false,
+                }
+                let is_kitty = c.marker == 0 && c.inter == 0 && c.fin == 'u' && (ev is .Key)
+                TiPiece {
+                    ev,
+                    n: c.end - esc,
+                    proto: .Some(.Csi),
+                    is_cpr,
+                    kitty_text_off: if is_kitty && c.text_end > c.text_off { c.text_off - esc } else { 0 },
+                    kitty_text_end: if is_kitty && c.text_end > c.text_off { c.text_end - esc } else { 0 },
+                    kitty_more_text: is_kitty && c.has_more_text,
+                }
+            }
+        } else if b == 'O' {
+            if esc + 2 >= input.len() {
+                if final {
+                    TiPiece { ev: ti_typed(79, MOD_ALT), n: input.len() - esc }
+                } else {
+                    TiPiece { ev: .None, n: 0 }
+                }
+            } else {
+                // SS3: ESC O [mods] final (accepts optional digits and ';' modifier prefix so e.g. ESC O 1;2 A never leaks).
+                let i: u64 = esc + 2
+                let p_limit: u64 = esc + 18
+                let p0: u64 = 0
+                let p1: u64 = 0
+                let seen_semi: bool = false
+                while i < input.len() && i < p_limit {
+                    let ch: u8 = input[i]
+                    if ch >= 48 && ch <= 57 {
+                        if seen_semi {
+                            if p1 < 1000 { p1 = p1 * 10 + (ch - 48).to_u64() }
+                        } else {
+                            if p0 < 1000 { p0 = p0 * 10 + (ch - 48).to_u64() }
+                        }
+                        i += 1
+                    } else if ch == ';' && !seen_semi {
+                        seen_semi = true
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                if i >= p_limit {
+                    TiPiece { ev: .Unknown { span: ti_span(esc, i) }, n: i - esc, proto: .Some(.Ss3), drain_proto: .Some(.Ss3) }
+                } else if i >= input.len() {
+                    if !final { TiPiece { ev: .None, n: 0 } } else {
+                        TiPiece { ev: .Unknown { span: ti_span(esc, input.len()) }, n: input.len() - esc, proto: .Some(.Ss3) }
+                    }
+                } else {
+                    let fin: u8 = input[i]
+                    if fin >= 0x20 && fin <= 0x3f {
+                        TiPiece { ev: .Unknown { span: ti_span(esc, i) }, n: i - esc, proto: .Some(.Ss3), drain_proto: .Some(.Ss3) }
+                    } else if fin < 0x40 || fin > 0x7e {
+                        TiPiece { ev: .Unknown { span: ti_span(esc, i) }, n: i - esc, proto: .Some(.Ss3) }
+                    } else {
+                        let after = i + 1
+                        let mods = ti_mods(if seen_semi { p1 } else { p0 }, opts)
+                        let kp: u32 = if fin == 'X' { 61 }
+                            else if fin == 'j' { 42 }
+                            else if fin == 'k' { 43 }
+                            else if fin == 'l' { 44 }
+                            else if fin == 'm' { 45 }
+                            else if fin == 'n' { 46 }
+                            else if fin == 'o' { 47 }
+                            else if fin >= 'p' && fin <= 'y' { 48 + (fin - 'p').to_u32() }
+                            else { 0 }
+                        let ev: Event = if kp != 0 {
+                            ti_typed(kp, mods)
+                        } else if fin >= 'a' && fin <= 'e' {
+                            ti_key(ti_letter_key(fin - 32), mods | MOD_CTRL)
+                        } else {
+                            let k: u32 = ti_letter_key(fin)
+                            if k == 0 { .Unknown { span: ti_span(esc, after) } } else { ti_key(k, mods) }
+                        }
+                        TiPiece { ev, n: after - esc, proto: .Some(.Ss3) }
+                    }
+                }
+            }
+        } else {
+            let at: u64 = esc + 1
+            let ev: Event = ti_plain(input, mut at, MOD_ALT, final, opts)
+            let after = if at > esc + 1 { at } else { esc }
+            let out_ev: Event = match ev {
+                .Unknown => .Unknown { span: ti_span(esc, after) },
+                other => other,
+            }
+            TiPiece { ev: out_ev, n: after - esc }
+        }
+    }
+}

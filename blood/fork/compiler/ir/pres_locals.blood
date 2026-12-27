@@ -1,0 +1,690 @@
+/// Resolve records written names as it introduces binders. This is the one replay of that
+/// order over a sealed Def, before print restores source field order. The checker needs
+/// binder slots alone; the printer also needs each use's slot across sibling scopes.
+namespace blood;
+
+priv const PRES_MAX_DEPTH: u64 = 512
+
+pub struct PresLocalTable {
+    expr_pres: Vec<Option<u32>> = []
+    expr_binders: Map<u64, Vec<Option<u32>>> = Map.new()
+    pat_pres: Vec<Option<u32>> = []
+    layer_lets: Vec<u32> = []
+    op_param_base: Vec<u32> = []
+}
+
+pub fn PresLocalTable.expr_at(t: PresLocalTable, id: u64) -> Option<u32> {
+    if id < t.expr_pres.len() { t.expr_pres[id] } else { .None }
+}
+
+pub fn PresLocalTable.binder_at(t: PresLocalTable, id: u64, idx: u64) -> Option<u32> {
+    let .Some(list) = t.expr_binders.get_view(id) else { return .None }
+    if idx < list.len() { list[idx] } else { .None }
+}
+
+pub fn PresLocalTable.pat_at(t: PresLocalTable, id: u64) -> Option<u32> {
+    if id < t.pat_pres.len() { t.pat_pres[id] } else { .None }
+}
+
+pub fn PresLocalTable.op_base_at(t: PresLocalTable, op_idx: u64) -> Option<u32> {
+    if op_idx < t.op_param_base.len() { .Some(t.op_param_base[op_idx]) } else { .None }
+}
+
+pub fn PresLocalTable.layer_let_at(t: PresLocalTable, let_idx: u64) -> Option<u32> {
+    if let_idx < t.layer_lets.len() { .Some(t.layer_lets[let_idx]) } else { .None }
+}
+
+@derive(Copy)
+priv enum PresTarget { Binders, Scoped, Debug }
+
+@derive(Copy)
+priv struct PresBinding { priv level: u64, priv prev: Option<u32> }
+
+/// Active-ancestor bitset for cycle breaking: inline for indices `0..128` (zero heap allocations),
+/// spilling to one fixed `u64`-word buffer for larger arenas without `std.BitSet` tail trimming.
+priv struct ActiveBits {
+    priv low: std.BitSet128 = std.BitSet128.empty()
+    priv high: Vec<u64> = []
+}
+
+priv fn ActiveBits.for_len(n: u64) -> ActiveBits {
+    let high: Vec<u64> = if n > 128 { Vec.filled(((n - 129) >> 6) + 1, 0u64) } else { [] }
+    ActiveBits { high }
+}
+
+priv fn ActiveBits.insert(mut b: ActiveBits, id: u64) -> bool {
+    if id < 128 {
+        if b.low.get(id) { return false }
+        let _ = b.low.set(id)
+        return true
+    }
+    let rel = id - 128
+    let wi = rel >> 6
+    let mask = 1u64 << (rel & 63)
+    let word = b.high[wi]
+    if (word & mask) != 0 { return false }
+    b.high[wi] = word | mask
+    true
+}
+
+priv fn ActiveBits.remove(mut b: ActiveBits, id: u64) {
+    if id < 128 {
+        let _ = b.low.clear(id)
+        return
+    }
+    let rel = id - 128
+    let wi = rel >> 6
+    b.high[wi] = b.high[wi] & ~(1u64 << (rel & 63))
+}
+
+priv struct PresWalk {
+    priv target: PresTarget
+    priv cursor: u64 = 0
+    priv scope: Vec<PresBinding> = []
+    priv pending: Vec<PresStep> = []
+    priv debug: compiler.SourceScopes = compiler.SourceScopes {}
+    priv active: Map<u64, u32> = Map.new()
+    priv param_base: u32 = 0
+    priv param_count: u64 = 0
+    priv expr_active: ActiveBits = ActiveBits {}
+    priv pat_active: ActiveBits = ActiveBits {}
+    priv depth: u64
+    priv steps: u64 = 0
+    priv step_limit: u64
+    priv cut: bool = false
+    priv out: PresLocalTable
+}
+
+priv fn pres_step(mut s: PresWalk, fuel: u64) -> bool {
+    if s.cut || fuel == 0 || s.steps >= s.step_limit { s.cut = true; return false }
+    s.steps += 1
+    true
+}
+
+priv fn pres_charge(mut s: PresWalk, cost: u64) -> bool {
+    if s.cut { return false }
+    if cost == 0u64 { return true }
+    if s.steps >= s.step_limit || cost > s.step_limit - s.steps {
+        s.steps = s.step_limit
+        s.cut = true
+        return false
+    }
+    s.steps += cost
+    true
+}
+
+/// Only canonical vN names denote levels. A synthesized spelling consumes no presentation slot.
+pub fn parse_binder_level(raw: str) -> Option<u64> {
+    if raw.len <= 1 || raw.byte(0) != 'v' || raw.byte(1) < '0' || raw.byte(1) > '9' { return .None }
+    if raw.len > 2 && raw.byte(1) == '0' { return .None }
+    try std.num.parse_u64(raw[1..raw.len])
+}
+
+/// Reserve a contiguous run. The cursor can be one past the last slot, but both
+/// the base (even for a zero-parameter op) and every slot must fit in u32.
+priv fn pres_next(mut s: PresWalk, count: u64) -> Option<u32> {
+    let first = s.cursor
+    let last = std.u32.MAX.to_u64()
+    if s.cut || first > last || count > last - first + 1 { s.cut = true; return .None }
+    s.cursor += count
+    .Some(first.to_u32())
+}
+
+priv fn pres_innermost(s: PresWalk) -> u32 {
+    if s.scope.is_empty() { std.u32.MAX } else { s.scope[s.scope.len() - 1].level.to_u32() }
+}
+
+/// Capture lexical visibility before CFG lowering erases scalar scope ends.
+pub fn pres_debug_scopes(d: Def) -> compiler.SourceScopes {
+    let steps = (d.exprs.len() + d.pats.len()) * 16 + 16384
+    let s = pres_walk(d, .Debug, PRES_MAX_DEPTH, steps)
+    if s.cut { compiler.SourceScopes {} } else { s.debug }
+}
+
+priv fn pres_open(mut s: PresWalk, level: u64, slot: u32) {
+    if s.target is .Debug {
+        while s.debug.parent.len() <= slot.to_u64() { s.debug.parent.push(std.u32.MAX) }
+        s.debug.parent[slot.to_u64()] = pres_innermost(s)
+        s.scope.push(PresBinding { level: slot.to_u64(), prev: .None })
+    } else if s.target is .Scoped {
+        let prev = s.active.replace(level, slot)
+        s.scope.push(PresBinding { level, prev })
+    }
+}
+
+priv fn pres_truncate(mut s: PresWalk, mark: u64) {
+    if s.target is .Debug {
+        if s.scope.len() > mark { s.scope.truncate(mark) }
+        return
+    }
+    while s.scope.len() > mark {
+        let entry = s.scope.pop() ?? break
+        match entry.prev {
+            .Some(prev) => s.active.insert(entry.level, prev)
+            .None => { let _ = s.active.remove(entry.level) }
+        }
+    }
+}
+
+priv fn pres_bind(mut s: PresWalk, raw: str) -> Option<u32> {
+    let .Some(level) = parse_binder_level(raw) else { return .None }
+    let .Some(slot) = pres_next(mut s, 1) else { return .None }
+    pres_open(mut s, level, slot)
+    .Some(slot)
+}
+
+priv fn pres_lookup(s: PresWalk, raw: str) -> Option<u32> {
+    if !(s.target is .Scoped) { return .None }
+    let .Some(level) = parse_binder_level(raw) else { return .None }
+    s.active.get_cloned(level)
+}
+
+priv fn pres_take_params(mut s: PresWalk, count: u64) {
+    let .Some(first) = pres_next(mut s, count) else { return }
+    s.param_base = first
+    s.param_count = count
+    if !(s.target is .Binders) {
+        let base = s.scope.len()
+        for i in 0..count { pres_open(mut s, base + i, first + i.to_u32()) }
+    }
+}
+
+priv fn pres_walk_param_defaults(d: Def, params: Vec<Param>, fuel: u64, mut s: PresWalk) {
+    let saved_count = s.param_count
+    s.param_count = 0
+    for p in params {
+        if s.cut { break }
+        if p.default is Option.Some(value) {
+            let mark = s.scope.len()
+            pres_walk_expr(d, value, fuel, mut s)
+            pres_truncate(mut s, mark)
+        }
+    }
+    s.param_count = saved_count
+}
+
+priv fn pres_walk_def_fn(d: Def, f: DefFn, allow_defaults: bool, fuel: u64, mut s: PresWalk) {
+    let mark = s.scope.len()
+    let count = f.params.len()
+    let .Some(first) = pres_next(mut s, count) else { return }
+    if allow_defaults && f.intrinsic is .None { pres_walk_param_defaults(d, f.params, fuel, mut s) }
+    s.param_base = first
+    s.param_count = count
+    if !s.cut && !(s.target is .Binders) {
+        for i in 0..count { pres_open(mut s, mark + i, first + i.to_u32()) }
+    }
+    for req in f.pre { if s.cut { break }; pres_walk_expr(d, req, fuel, mut s) }
+    // The ensures result has a level but no written slot; references print its raw vN.
+    for post in f.post { if s.cut { break }; pres_walk_expr(d, post, fuel, mut s) }
+    if !s.cut && f.intrinsic is .None { pres_walk_expr(d, f.body, fuel, mut s) }
+    pres_truncate(mut s, mark)
+}
+
+priv fn pres_walk_default_bodies(d: Def, ops: Vec<DefOpSig>, methods: ServiceDefaults, depth: u64, mut s: PresWalk) {
+    let body_idx: u64 = 0u64
+    let nb = methods.bodies.len()
+    for i in 0..ops.len() {
+        if s.cut { return }
+        if body_idx < nb && methods.bodies[body_idx].op.to_u64() < i {
+            s.cut = true
+            return
+        }
+        let mark = s.scope.len()
+        pres_take_params(mut s, ops[i].params.len())
+        if body_idx < nb && methods.bodies[body_idx].op.to_u64() == i {
+            if !s.cut { pres_walk_expr(d, methods.bodies[body_idx].body, depth, mut s) }
+            body_idx += 1u64
+        }
+        pres_truncate(mut s, mark)
+        if s.cut { return }
+        if !(s.target is .Debug) { s.out.op_param_base.push(s.param_base) }
+    }
+    if body_idx < nb { s.cut = true }
+}
+
+priv fn pres_walk_ops(d: Def, ops: Vec<DefOp>, depth: u64, mut s: PresWalk) {
+    for op in ops {
+        pres_walk_def_fn(d, op.func, false, depth, mut s)
+        if s.cut { return }
+        if !(s.target is .Debug) { s.out.op_param_base.push(s.param_base) }
+    }
+}
+
+priv fn pres_pat_slot(mut s: PresWalk, raw: str, bind_fresh: bool) -> Option<u32> {
+    if bind_fresh { pres_bind(mut s, raw) } else { pres_lookup(s, raw) }
+}
+
+priv fn pres_walk_pat(d: Def, pat: std.meta.Pat, bind_fresh: bool, fuel: u64, mut s: PresWalk) {
+    if !pres_step(mut s, fuel) || pat.id >= d.pats.len() || !s.pat_active.insert(pat.id) { return }
+    defer { s.pat_active.remove(pat.id) }
+    let next = fuel - 1
+    match d.pats[pat.id] {
+        std.meta.PatNode.Bind { name } => {
+            let slot = pres_pat_slot(mut s, name, bind_fresh)
+            if !(s.target is .Debug) { s.out.pat_pres[pat.id] = slot }
+        }
+        std.meta.PatNode.Variant { fields, .. } | std.meta.PatNode.Struct { fields, .. } => {
+            for f in fields { if s.cut { break }; pres_walk_pat(d, f.pat, bind_fresh, next, mut s) }
+        }
+        std.meta.PatNode.Tuple { items } => {
+            for it in items { if s.cut { break }; pres_walk_pat(d, it, bind_fresh, next, mut s) }
+        }
+        std.meta.PatNode.Or { alts } => {
+            if alts.len() > 0 {
+                pres_walk_pat(d, alts[0], bind_fresh, next, mut s)
+                for k in 1..alts.len() { if s.cut { break }; pres_walk_pat(d, alts[k], false, next, mut s) }
+            }
+        }
+        std.meta.PatNode.Slice { prefix, rest, suffix } => {
+            for it in prefix { if s.cut { break }; pres_walk_pat(d, it, bind_fresh, next, mut s) }
+            if !s.cut && rest is Option.Some(value) && value is std.meta.SliceRest.Bind { name } {
+                let slot = pres_pat_slot(mut s, name, bind_fresh)
+                if !(s.target is .Debug) { s.out.pat_pres[pat.id] = slot }
+            }
+            for it in suffix { if s.cut { break }; pres_walk_pat(d, it, bind_fresh, next, mut s) }
+        }
+        _ => ()
+    }
+}
+
+priv fn pres_walk_for_source(d: Def, src: std.meta.ForSource, fuel: u64, mut s: PresWalk) {
+    match src {
+        std.meta.ForSource.Range { start, end } => { pres_walk_expr(d, start, fuel, mut s); if !s.cut { pres_walk_expr(d, end, fuel, mut s) } }
+        std.meta.ForSource.Seq { seq, .. } => pres_walk_expr(d, seq, fuel, mut s)
+    }
+}
+
+priv fn pres_walk_list_item(d: Def, item: std.meta.ListItem, fuel: u64, mut s: PresWalk) {
+    match item {
+        std.meta.ListItem.Value { expr } => pres_walk_expr(d, expr, fuel, mut s)
+        std.meta.ListItem.Keyed { key, value } => { pres_walk_expr(d, key, fuel, mut s); if !s.cut { pres_walk_expr(d, value, fuel, mut s) } }
+    }
+}
+
+priv fn pres_walk_provide_items(d: Def, items: Vec<std.meta.ProvideItem>, fuel: u64, mut s: PresWalk) {
+    for it in items {
+        if s.cut { break }
+        match it {
+            std.meta.ProvideItem.Wiring { item } => pres_walk_expr(d, item.value, fuel, mut s)
+            std.meta.ProvideItem.Service { layer, .. } => pres_walk_expr(d, layer, fuel, mut s)
+        }
+    }
+}
+
+priv fn pres_walk_quote_tree(d: Def, tree: std.meta.QuoteTree, fuel: u64, mut s: PresWalk) {
+    if !pres_step(mut s, fuel) { return }
+    let next = fuel - 1
+    match tree {
+        std.meta.QuoteTree.Splice { expr } | std.meta.QuoteTree.Block { stmts: expr } => pres_walk_expr(d, expr, next, mut s)
+        std.meta.QuoteTree.Binary { lhs, rhs, .. } => { pres_walk_quote_tree(d, lhs, next, mut s); if !s.cut { pres_walk_quote_tree(d, rhs, next, mut s) } }
+        std.meta.QuoteTree.Field { base, field } => {
+            pres_walk_quote_tree(d, base, next, mut s)
+            if !s.cut && field is std.meta.QuoteName.Splice { expr } { pres_walk_expr(d, expr, next, mut s) }
+        }
+        std.meta.QuoteTree.Method { base, member, args } => {
+            pres_walk_quote_tree(d, base, next, mut s)
+            if !s.cut && member is std.meta.QuoteName.Splice { expr } { pres_walk_expr(d, expr, next, mut s) }
+            if !s.cut { pres_walk_expr(d, args, next, mut s) }
+        }
+        std.meta.QuoteTree.Call { callee: a, args: b } | std.meta.QuoteTree.Record { ty: a, fields: b } => {
+            pres_walk_expr(d, a, next, mut s); if !s.cut { pres_walk_expr(d, b, next, mut s) }
+        }
+        std.meta.QuoteTree.Match { scrutinee, arms } => {
+            pres_walk_quote_tree(d, scrutinee, next, mut s); if !s.cut { pres_walk_expr(d, arms, next, mut s) }
+        }
+        std.meta.QuoteTree.Let { ty, value, body, .. } => {
+            pres_walk_expr(d, ty, next, mut s)
+            if !s.cut { pres_walk_quote_tree(d, value, next, mut s) }
+            if !s.cut { pres_walk_quote_tree(d, body, next, mut s) }
+        }
+        std.meta.QuoteTree.Lit | std.meta.QuoteTree.Local => ()
+    }
+}
+
+@derive(Copy)
+priv enum PresStep {
+    Expr { expr: std.meta.Expr }
+    CondAnd { expr: std.meta.Expr }
+    CondOr { expr: std.meta.Expr }
+    Pat { pat: std.meta.Pat }
+    Leave { id: u64, scope_mark: u64 }
+    LeaveActive { id: u64 }
+}
+
+priv fn pres_walk_expr(d: Def, e: std.meta.Expr, fuel: u64, mut s: PresWalk) {
+    pres_walk_from(d, PresStep.Expr { expr: e }, fuel, mut s)
+}
+
+/// Iterative walk over flat spines, infix chains (`Binary` including `&&`/`||` condition
+/// chains), `Is`, `Assign`, `Index` and `ByteSlice` so arbitrarily long left- or
+/// right-leaning chains do not exhaust `fuel` while preserving exact preorder,
+/// `expr_active` membership and `scope` truncation boundaries.
+priv fn pres_walk_from(d: Def, start: PresStep, fuel: u64, mut s: PresWalk) {
+    if fuel == 0 { s.cut = true; return }
+    let depth = s.depth
+    let next = fuel - 1
+    let base = s.pending.len()
+    s.pending.push(start)
+    while s.pending.len() > base {
+        let step = s.pending.pop() ?? break
+        match step {
+            PresStep.Leave { id, scope_mark } => {
+                pres_truncate(mut s, scope_mark)
+                s.expr_active.remove(id)
+            }
+            PresStep.LeaveActive { id } => {
+                s.expr_active.remove(id)
+            }
+            PresStep.Pat { pat } => pres_walk_pat(d, pat, true, depth, mut s)
+            PresStep.CondAnd { expr: cur } => {
+                if !pres_step(mut s, fuel) || cur.id >= d.exprs.len() { continue }
+                if s.target is .Debug { s.debug.expr[cur.id] = pres_innermost(s) }
+                match d.exprs[cur.id] {
+                    std.meta.ExprNode.Is { base, pattern } => {
+                        if !s.expr_active.insert(cur.id) { continue }
+                        s.pending.push(PresStep.LeaveActive { id: cur.id })
+                        s.pending.push(PresStep.Pat { pat: pattern })
+                        s.pending.push(PresStep.Expr { expr: base })
+                    }
+                    std.meta.ExprNode.Binary { op: std.meta.BinOp.And, lhs, rhs } => {
+                        if !s.expr_active.insert(cur.id) { continue }
+                        s.pending.push(PresStep.LeaveActive { id: cur.id })
+                        s.pending.push(PresStep.CondAnd { expr: rhs })
+                        s.pending.push(PresStep.CondAnd { expr: lhs })
+                    }
+                    _ => s.pending.push(PresStep.Expr { expr: cur })
+                }
+            }
+            PresStep.CondOr { expr: cur } => {
+                if !pres_step(mut s, fuel) || cur.id >= d.exprs.len() { continue }
+                if s.target is .Debug { s.debug.expr[cur.id] = pres_innermost(s) }
+                match d.exprs[cur.id] {
+                    std.meta.ExprNode.Unary { op: std.meta.UnOp.Not, operand } => {
+                        if operand.id < d.exprs.len() && d.exprs[operand.id] is std.meta.ExprNode.Is {
+                            if !s.expr_active.insert(cur.id) { continue }
+                            s.pending.push(PresStep.LeaveActive { id: cur.id })
+                            s.pending.push(PresStep.CondAnd { expr: operand })
+                        } else {
+                            s.pending.push(PresStep.Expr { expr: cur })
+                        }
+                    }
+                    std.meta.ExprNode.Binary { op: std.meta.BinOp.Or, lhs, rhs } => {
+                        if !s.expr_active.insert(cur.id) { continue }
+                        s.pending.push(PresStep.LeaveActive { id: cur.id })
+                        s.pending.push(PresStep.CondOr { expr: rhs })
+                        s.pending.push(PresStep.CondOr { expr: lhs })
+                    }
+                    _ => s.pending.push(PresStep.Expr { expr: cur })
+                }
+            }
+            PresStep.Expr { expr: cur } => {
+                if !pres_step(mut s, fuel) || cur.id >= d.exprs.len() || !s.expr_active.insert(cur.id) { continue }
+                if s.target is .Debug { s.debug.expr[cur.id] = pres_innermost(s) }
+                s.pending.push(PresStep.Leave { id: cur.id, scope_mark: s.scope.len() })
+                pres_step_expr(d, cur, next, depth, mut s)
+            }
+        }
+    }
+}
+
+priv fn pres_step_expr(d: Def, cur: std.meta.Expr, next: u64, depth: u64, mut s: PresWalk) {
+    match d.exprs[cur.id] {
+        std.meta.ExprNode.Local { name } => {
+            if s.target is .Scoped { s.out.expr_pres[cur.id] = pres_lookup(s, name) }
+        }
+        std.meta.ExprNode.Param { index } => {
+            if s.target is .Scoped && index.to_u64() < s.param_count {
+                s.out.expr_pres[cur.id] = .Some(s.param_base + index)
+            }
+        }
+        std.meta.ExprNode.Let { value, name, body, .. } => {
+            pres_walk_expr(d, value, next, mut s)
+            let slot = pres_bind(mut s, name)
+            if !(s.target is .Debug) { s.out.expr_pres[cur.id] = slot }
+            s.pending.push(PresStep.Expr { expr: body })
+        }
+        std.meta.ExprNode.Destructure { value, else_body, pattern, body, .. } => {
+            pres_walk_expr(d, value, next, mut s)
+            if !s.cut && else_body is Option.Some(eb) { pres_walk_expr(d, eb, next, mut s) }
+            if !s.cut { pres_walk_pat(d, pattern, true, depth, mut s) }
+            if !s.cut { s.pending.push(PresStep.Expr { expr: body }) }
+        }
+        std.meta.ExprNode.For { each } => {
+            pres_walk_for_source(d, each.source, next, mut s)
+            if !s.cut && each.else_body is Option.Some(eb) { pres_walk_expr(d, eb, next, mut s) }
+            if !s.cut { pres_walk_pat(d, each.binder, true, depth, mut s) }
+            if !s.cut { pres_walk_expr(d, each.body, next, mut s) }
+        }
+        std.meta.ExprNode.TailLoop { inits, body } => {
+            if !pres_charge(mut s, inits.len()) { return }
+            let ids: Vec<Option<u32>> = Vec.with_capacity(inits.len())
+            for init in inits {
+                if s.cut { break }
+                pres_walk_expr(d, init.value, next, mut s)
+                // Slots interleave with initializer binders, but no loop state is in scope
+                // until every initializer has been visited.
+                if parse_binder_level(init.name) is .Some(_) { ids.push(pres_next(mut s, 1)) }
+                else { ids.push(.None) }
+            }
+            if !s.cut && !(s.target is .Binders) {
+                for i in 0..ids.len() {
+                    if ids[i] is .Some(slot) && parse_binder_level(inits[i].name) is .Some(level) {
+                        pres_open(mut s, level, slot)
+                    }
+                }
+            }
+            if !(s.target is .Debug) && ids.len() > 0 { s.out.expr_binders.insert(cur.id, ids) }
+            if !s.cut { pres_walk_expr(d, body, next, mut s) }
+        }
+        std.meta.ExprNode.Match { scrutinee, arms } | std.meta.ExprNode.Try { body: scrutinee, arms, .. } => {
+            pres_walk_expr(d, scrutinee, next, mut s)
+            for arm in arms {
+                if s.cut { break }
+                let mark = s.scope.len()
+                pres_walk_pat(d, arm.pat, true, depth, mut s)
+                if !s.cut && arm.has_guard { pres_walk_expr(d, arm.guard, next, mut s) }
+                if !s.cut { pres_walk_expr(d, arm.body, next, mut s) }
+                pres_truncate(mut s, mark)
+            }
+        }
+        std.meta.ExprNode.If { cond, then_branch, else_branch } => {
+            let mark = s.scope.len()
+            pres_walk_from(d, PresStep.CondAnd { expr: cond }, next, mut s)
+            if !s.cut { pres_walk_expr(d, then_branch, next, mut s) }
+            pres_truncate(mut s, mark)
+            if !s.cut { s.pending.push(PresStep.Expr { expr: else_branch }) }
+        }
+        std.meta.ExprNode.Binary { op, lhs, rhs } => {
+            s.pending.push(PresStep.Expr { expr: rhs })
+            if op is std.meta.BinOp.And {
+                s.pending.push(PresStep.CondAnd { expr: lhs })
+            } else if op is std.meta.BinOp.Or {
+                s.pending.push(PresStep.CondOr { expr: lhs })
+            } else {
+                s.pending.push(PresStep.Expr { expr: lhs })
+            }
+        }
+        std.meta.ExprNode.Is { base, pattern } => {
+            s.pending.push(PresStep.Pat { pat: pattern })
+            s.pending.push(PresStep.Expr { expr: base })
+        }
+        std.meta.ExprNode.Closure { closure } => {
+            if !pres_charge(mut s, closure.params.len()) { return }
+            if s.target is .Debug {
+                for cp in closure.params {
+                    if s.cut { break }
+                    let _ = pres_bind(mut s, cp.name)
+                }
+            } else {
+                let ids: Vec<Option<u32>> = Vec.with_capacity(closure.params.len())
+                for cp in closure.params {
+                    if s.cut { break }
+                    ids.push(pres_bind(mut s, cp.name))
+                }
+                if ids.len() > 0 { s.out.expr_binders.insert(cur.id, ids) }
+            }
+            if !s.cut { pres_walk_expr(d, closure.body, next, mut s) }
+        }
+        std.meta.ExprNode.List { items, clause } => {
+            for item in items { if s.cut { break }; pres_walk_list_item(d, item, next, mut s) }
+            if clause is Option.Some(cl) {
+                if !s.cut { pres_walk_for_source(d, cl.source, next, mut s) }
+                if !s.cut {
+                    let slot = pres_bind(mut s, cl.binder)
+                    if !(s.target is .Debug) { s.out.expr_pres[cur.id] = slot }
+                }
+                if !s.cut && cl.filter is Option.Some(flt) { pres_walk_expr(d, flt, next, mut s) }
+                if !s.cut { pres_walk_list_item(d, cl.body, next, mut s) }
+            }
+        }
+        std.meta.ExprNode.CallClosure { closure, args } => {
+            if s.target is .Scoped { s.out.expr_pres[cur.id] = pres_lookup(s, closure) }
+            for a in args { if s.cut { break }; pres_walk_expr(d, a.value, next, mut s) }
+        }
+        std.meta.ExprNode.Call { args, .. } => {
+            for a in args { if s.cut { break }; pres_walk_expr(d, a.value, next, mut s) }
+        }
+        std.meta.ExprNode.Block { stmts, has_tail, tail } => {
+            for st in stmts { if s.cut { break }; pres_walk_expr(d, st, next, mut s) }
+            if has_tail && !s.cut { s.pending.push(PresStep.Expr { expr: tail }) }
+        }
+        std.meta.ExprNode.Defer { action, body } | std.meta.ExprNode.Errdefer { action, body } | std.meta.ExprNode.WithTimeout { duration: action, body, .. } => {
+            pres_walk_expr(d, action, next, mut s)
+            if !s.cut { s.pending.push(PresStep.Expr { expr: body }) }
+        }
+        std.meta.ExprNode.Assign { place, value } => {
+            s.pending.push(PresStep.Expr { expr: value })
+            s.pending.push(PresStep.Expr { expr: place })
+        }
+        std.meta.ExprNode.Index { base, index } => {
+            s.pending.push(PresStep.Expr { expr: index })
+            s.pending.push(PresStep.Expr { expr: base })
+        }
+        std.meta.ExprNode.ByteSlice { base, start, end } => {
+            s.pending.push(PresStep.Expr { expr: end })
+            s.pending.push(PresStep.Expr { expr: start })
+            s.pending.push(PresStep.Expr { expr: base })
+        }
+        std.meta.ExprNode.StructInit { fields, .. } | std.meta.ExprNode.EnumInit { fields, .. } => {
+            // `resolve` evaluates and stores fields in canonical name-sorted order (before `init_orders` reordering).
+            for f in fields { if s.cut { break }; pres_walk_expr(d, f.value, next, mut s) }
+        }
+        std.meta.ExprNode.StructUpdate { fields, base, .. } => {
+            for f in fields { if s.cut { break }; pres_walk_expr(d, f.value, next, mut s) }
+            if !s.cut { s.pending.push(PresStep.Expr { expr: base }) }
+        }
+        std.meta.ExprNode.Tuple { items } | std.meta.ExprNode.Recur { args: items } | std.meta.ExprNode.All { arms: items } | std.meta.ExprNode.Race { arms: items } => {
+            for it in items { if s.cut { break }; pres_walk_expr(d, it, next, mut s) }
+        }
+        std.meta.ExprNode.Move { value } | std.meta.ExprNode.Return { value } | std.meta.ExprNode.Break { value } | std.meta.ExprNode.Fail { value }
+        | std.meta.ExprNode.Propagate { value } | std.meta.ExprNode.Unary { operand: value, .. } | std.meta.ExprNode.Field { base: value, .. }
+        | std.meta.ExprNode.ArrayRepeat { value, .. } | std.meta.ExprNode.Assert { cond: value, .. } | std.meta.ExprNode.Region { body: value }
+        | std.meta.ExprNode.Scope { body: value, .. } | std.meta.ExprNode.Fork { body: value } => {
+            s.pending.push(PresStep.Expr { expr: value })
+        }
+        std.meta.ExprNode.ProvideItems { items, body } => {
+            pres_walk_provide_items(d, items, next, mut s)
+            if !s.cut { s.pending.push(PresStep.Expr { expr: body }) }
+        }
+        std.meta.ExprNode.FailValue { value, on_fail } => {
+            pres_walk_expr(d, value, next, mut s)
+            if !s.cut && on_fail is std.meta.OnFail.Default { fallback } { s.pending.push(PresStep.Expr { expr: fallback }) }
+        }
+        .Quote { quote } => {
+            if s.target is .Scoped { s.out.expr_pres[cur.id] = pres_lookup(s, quote.builder) }
+            pres_walk_quote_tree(d, quote.tree, next, mut s)
+        }
+        _ => ()
+    }
+}
+
+priv fn pres_walk(d: Def, target: PresTarget, depth: u64, step_limit: u64) -> PresWalk {
+    let expr_pres: Vec<Option<u32>> = if target is .Debug { [] } else { Vec.filled(d.exprs.len(), Option<u32>.None) }
+    let pat_pres: Vec<Option<u32>> = if target is .Debug { [] } else { Vec.filled(d.pats.len(), Option<u32>.None) }
+    let s = PresWalk {
+        target,
+        expr_active: ActiveBits.for_len(d.exprs.len()),
+        pat_active: ActiveBits.for_len(d.pats.len()),
+        depth,
+        step_limit,
+        out: PresLocalTable { expr_pres, pat_pres },
+    }
+    if target is .Debug { s.debug.expr = Vec.filled(d.exprs.len(), std.u32.MAX) }
+    match d.kind {
+        DefKind.Struct { fields, .. } => {
+            for f in fields {
+                if s.cut { break }
+                if f.default is Option.Some(value) { pres_walk_expr(d, value, depth, mut s) }
+            }
+        }
+        DefKind.Enum { variants, .. } => {
+            for v in variants {
+                if s.cut { break }
+                for f in v.fields {
+                    if s.cut { break }
+                    if f.default is Option.Some(value) { pres_walk_expr(d, value, depth, mut s) }
+                }
+            }
+        }
+        DefKind.Const { value, .. } => pres_walk_expr(d, value, depth, mut s)
+        DefKind.Test { params, body, guard, .. } => {
+            pres_take_params(mut s, params.len())
+            pres_walk_expr(d, body, depth, mut s)
+            if guard is Option.Some { value: g } { pres_walk_expr(d, g, depth, mut s) }
+        }
+        DefKind.Fn { func } => pres_walk_def_fn(d, func, true, depth, mut s)
+        DefKind.Refined { rule, .. } => {
+            pres_take_params(mut s, 1)
+            pres_walk_expr(d, rule, depth, mut s)
+        }
+        DefKind.Trait { ops, defaults, .. } => {
+            // Op parameter defaults resolve before any default body, even with no default bodies.
+            for i in 0..ops.len() {
+                pres_walk_param_defaults(d, ops[i].params, depth, mut s)
+                if s.cut { pres_truncate(mut s, 0); return s }
+            }
+            if defaults is Option.Some(methods) { pres_walk_default_bodies(d, ops, methods, depth, mut s) }
+        }
+        DefKind.Service { ops, defaults: .Some(methods), .. } => pres_walk_default_bodies(d, ops, methods, depth, mut s)
+        DefKind.Impl { ops, .. } => pres_walk_ops(d, ops, depth, mut s)
+        DefKind.Layer { params, steps, ops, .. } => {
+            pres_take_params(mut s, params.len())
+            // Layer parameters remain in lexical scope, but are not operation parameters.
+            s.param_count = 0
+            let layer_let_count: u64 = 0
+            for step in steps {
+                if s.cut { break }
+                match step {
+                    LayerStep.Let { state } => {
+                        pres_walk_expr(d, state.value, depth, mut s)
+                        let level = params.len() + layer_let_count
+                        let .Some(slot) = pres_next(mut s, 1) else { break }
+                        layer_let_count += 1
+                        if !(s.target is .Debug) { s.out.layer_lets.push(slot) }
+                        pres_open(mut s, level, slot)
+                    }
+                    LayerStep.Cleanup { action, .. } => pres_walk_expr(d, action, depth, mut s)
+                }
+            }
+            pres_walk_ops(d, ops, depth, mut s)
+        }
+        DefKind.Bundle { items } => pres_walk_provide_items(d, items, depth, mut s)
+        _ => ()
+    }
+    if s.cut { pres_truncate(mut s, 0) }
+    s
+}
+
+/// Alpha-invariant slots for the checker, without building a lexical environment.
+pub fn build_pres_locals(d: Def) -> PresLocalTable {
+    let steps = (d.exprs.len() + d.pats.len()) * 16 + 16384
+    let s = pres_walk(d, .Binders, PRES_MAX_DEPTH, steps)
+    if s.cut { PresLocalTable {} } else { s.out }
+}
+
+/// Printing must refuse a partial walk: sibling scopes reuse levels, so a level alone
+/// cannot recover a missing name. The printer supplies the same bounds as its other walks.
+pub fn scoped_pres_locals(d: Def, depth: u64, steps: u64) -> Option<PresLocalTable> {
+    let s = pres_walk(d, .Scoped, depth, steps)
+    if s.cut { .None } else { .Some(s.out) }
+}

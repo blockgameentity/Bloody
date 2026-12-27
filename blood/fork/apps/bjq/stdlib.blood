@@ -1,0 +1,549 @@
+/// The everyday `jq 1.7` builtins: structural walk/transpose/combinations/bsearch,
+/// substring search, the ISO-8601 date pair, and the generator builtins (`limit`, `nth`,
+/// `isempty`, `until`, `while`, `repeat`) that stream into [[eval_limited]].
+namespace bjq;
+
+/// Maximum `until`/`while`/`repeat` steps before a runaway loop becomes a typed fault instead of
+/// a hang. For `until`/`while`, this bounds executed steps plus queued DFS states and deferred
+/// condition branches combined so wide fan-out loops fault before growing without bound.
+priv const MAX_LOOP_STEPS: u64 = 1000000u64;
+
+// ---------------------------------------------------------------- walk
+
+priv struct WalkListFrame {
+    items: buf<Value>,
+    at: u64,
+    max_child_ub: u64,
+    res: buf<Value>,
+}
+
+priv struct WalkObjFrame {
+    keys: buf<str>,
+    values: buf<Value>,
+    at: u64,
+    max_child_ub: u64,
+    acc: ObjAccum,
+}
+
+priv enum WalkPostFrame {
+    List(WalkListFrame),
+    Obj(WalkObjFrame),
+}
+
+priv fn drop_walk_post_frames(move frames: Vec<WalkPostFrame>) {
+    let fs = move frames;
+    while fs.len() > 0 {
+        let f = fs.items.pop();
+        match move f {
+            .List(lf) => {
+                drop_value_iter(.List { items: move lf.items });
+                drop_value_iter(.List { items: move lf.res })
+            },
+            .Obj(of) => {
+                drop_value_iter(object_of(move of.keys, move of.values));
+                drop_value_iter(of.acc.into_value())
+            },
+        }
+    }
+}
+
+priv fn walk_list_frame(move items: buf<Value>, at: u64, max_child_ub: u64, move res: buf<Value>) -> WalkPostFrame {
+    .List(WalkListFrame { items, at, max_child_ub, res })
+}
+
+priv fn walk_obj_frame(move keys: buf<str>, move values: buf<Value>, at: u64, max_child_ub: u64, move acc: ObjAccum) -> WalkPostFrame {
+    .Obj(WalkObjFrame { keys, values, at, max_child_ub, acc })
+}
+
+priv fn max_bound_var_depth(ast: Ast) -> u64 fails { Fault } {
+    let max_d = 0u64;
+    for b in ast.vars {
+        if has_depth_at_least(b.value, FAST_WALK_DEPTH) {
+            let (cv, d) = check_owned_depth_measured(clone_value(b.value), MAX_TREE_DEPTH)?;
+            drop_value_iter(move cv);
+            if d > max_d { max_d = d }
+        }
+    }
+    for fr in ast.frames {
+        for val in fr.vars {
+            if has_depth_at_least(val, FAST_WALK_DEPTH) {
+                let (cv, d) = check_owned_depth_measured(clone_value(val), MAX_TREE_DEPTH)?;
+                drop_value_iter(move cv);
+                if d > max_d { max_d = d }
+            }
+        }
+    }
+    max_d
+}
+
+priv fn leaf_depth_ub(v: Value) -> u64 {
+    match v {
+        .List { .. } | .Object { .. } => 1u64,
+        _ => 0u64,
+    }
+}
+
+/// How many outputs of `f` the parent of a walked value uses. jq rebuilds an object with
+/// `map_values(w)`, which stops at the first, and an array with `map(w)`, which takes them all.
+@derive(Copy)
+priv enum WalkWant { First, All }
+
+priv fn apply_walk(
+    mut ast: Ast, f: NodeId, move v: Value, want: WalkWant, mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    if want is .All || !multiple(ast.flow, f) {
+        eval_owned_into(mut ast, f, move v, mut out)?
+        return
+    }
+    let holder = std.buf.one(move v)
+    defer { drain_buf_iter(mut holder) }
+    first_by_into(mut ast, f, holder.get(0), mut out)?
+}
+
+/// What the innermost open container wants, or `root` when there is none.
+priv fn walk_want(frames: Vec<WalkPostFrame>, root: WalkWant) -> WalkWant {
+    if frames.len() == 0 { return root }
+    if frames[frames.len() - 1] is .Obj(_) { .First } else { .All }
+}
+
+/// Enforces `MAX_TREE_DEPTH` on `cur_in` (whose height upper bound is `in_ub`) BEFORE exposing it
+/// to `f`, then runs `f` as far as `want` asks and returns a sound height upper bound over every
+/// value pushed to `produced`, which keeps the values made before a fault.
+priv fn eval_walk_node(
+    mut ast: Ast,
+    f: NodeId,
+    move cur_in: Value,
+    in_ub_arg: u64,
+    env_max_d: u64,
+    outer_ub: u64,
+    want: WalkWant,
+    mut produced: buf<Value>,
+) -> u64 needs { QueryHost } fails { Fault } {
+    let in_ub = in_ub_arg;
+    let ready = if in_ub > MAX_TREE_DEPTH {
+        let (cv, exact_d) = check_owned_depth_measured(move cur_in, MAX_TREE_DEPTH)?;
+        in_ub = exact_d;
+        move cv
+    } else {
+        move cur_in
+    };
+    if ast.nodes[f.raw] is Node.Identity {
+        produced.push(move ready);
+        if in_ub > ast.max_depth_ub { ast.max_depth_ub = in_ub }
+        return in_ub
+    }
+    let m_ub = if in_ub > env_max_d { in_ub } else { env_max_d };
+    let base_ub = if m_ub > FAST_WALK_DEPTH { m_ub } else { FAST_WALK_DEPTH };
+    ast.max_depth_ub = base_ub;
+    try { apply_walk(mut ast, f, move ready, want, mut produced)? } catch {
+        err => {
+            if outer_ub > ast.max_depth_ub { ast.max_depth_ub = outer_ub }
+            fail err
+        },
+    };
+    let post_ub = ast.max_depth_ub;
+    if outer_ub > ast.max_depth_ub { ast.max_depth_ub = outer_ub }
+    if produced.len() == 0 { return 0u64 }
+    let max_out_ub = 0u64;
+    let i = 0u64;
+    while i < produced.len() {
+        let shallow_ub = match produced.get(i) {
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } => 0u64,
+            .List { items } => if items.len() == 0 { 1u64 } else if !has_depth_at_least(produced.get(i), FAST_WALK_DEPTH) { FAST_WALK_DEPTH - 1 } else { MAX_TREE_DEPTH + 1 },
+            .Object(JsonObj { keys, .. }) => if keys.len() == 0 { 1u64 } else if !has_depth_at_least(produced.get(i), FAST_WALK_DEPTH) { FAST_WALK_DEPTH - 1 } else { MAX_TREE_DEPTH + 1 },
+        };
+        let resolved_ub = if shallow_ub <= MAX_TREE_DEPTH {
+            shallow_ub
+        } else if env_max_d <= in_ub && post_ub == base_ub && base_ub < MAX_TREE_DEPTH {
+            base_ub
+        } else {
+            let elem = take_slot(mut produced, i);
+            let (cv, exact_d) = try { check_owned_depth_measured(move elem, MAX_TREE_DEPTH)? } catch {
+                err => { drain_buf_iter(mut produced); fail err },
+            };
+            put_slot(mut produced, i, move cv);
+            exact_d
+        };
+        if resolved_ub > max_out_ub { max_out_ub = resolved_ub }
+        if resolved_ub > ast.max_depth_ub { ast.max_depth_ub = resolved_ub }
+        i += 1
+    }
+    max_out_ub
+}
+
+/// Unpacks a non-empty container into `frames` AFTER dropping `v` so `take_slot_null` mutates with
+/// `rc == 1` (zero COW deep-clones), pushing the next value onto `handoff`.
+/// Returns `0` for leaf, `1` to descend, `2` if `frames.len() >= MAX_TREE_DEPTH`.
+priv fn step_walk_down(
+    move v: Value,
+    mut lbox: Vec<buf<Value>>,
+    mut kbox: Vec<buf<str>>,
+    mut frames: Vec<WalkPostFrame>,
+    mut handoff: buf<Value>,
+) -> u8 {
+    let kind: u8 = match move v {
+        .List { items } => { lbox.push(move items); 1 },
+        .Object(obj) => { let ks = move obj.keys; let vs = move obj.values; kbox.push(move ks); lbox.push(move vs); 2 },
+        .Null => { handoff.push(.Null); 0 },
+        .Bool { value } => { handoff.push(.Bool(value)); 0 },
+        .Number { value } => { handoff.push(.Number { value }); 0 },
+        .Str { value } => { handoff.push(.Str(value)); 0 },
+    };
+    if kind == 0 { return 0 }
+    if kind == 1 {
+        let b = lbox.items.pop();
+        if b.len() == 0 { handoff.push(list_of(move b)); return 0 }
+        if frames.len() >= MAX_TREE_DEPTH { drop_value_iter(list_of(move b)); return 2 }
+        let first = take_slot_null(mut b, 0);
+        frames.push(walk_list_frame(move b, 1, 0, std.buf.new<Value>()));
+        handoff.push(move first);
+        return 1
+    }
+    let ks = kbox.items.pop();
+    let vs = lbox.items.pop();
+    if ks.len() == 0 { handoff.push(object_of(move ks, move vs)); return 0 }
+    if frames.len() >= MAX_TREE_DEPTH { drop_object_buffers(move ks, move vs); return 2 }
+    let first = take_slot_null(mut vs, 0);
+    frames.push(walk_obj_frame(move ks, move vs, 1, 0, ObjAccum.new()));
+    handoff.push(move first);
+    1
+}
+
+priv fn walk_deep(
+    mut ast: Ast,
+    f: NodeId,
+    move start: Value,
+    want: WalkWant,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let outer_ub = ast.max_depth_ub;
+    let env_max_d = try { max_bound_var_depth(ast)? } catch {
+        err => { drop_value_iter(move start); fail err },
+    };
+    let frames: Vec<WalkPostFrame> = [];
+    let lbox: Vec<buf<Value>> = [];
+    let kbox: Vec<buf<str>> = [];
+    let handoff = std.buf.new<Value>();
+    let cur = move start;
+    let produced = std.buf.new<Value>()
+    let res: Option<Fault> = try {
+        loop {
+            let code = step_walk_down(move cur, mut lbox, mut kbox, mut frames, mut handoff);
+            cur = .Null;
+            if code == 2 { fail runtime("Path too deep") }
+            if code == 1 {
+                cur = handoff.pop();
+                continue
+            }
+            let leaf_val = handoff.pop();
+            let leaf_ub = leaf_depth_ub(leaf_val);
+            let prod_ub = eval_walk_node(mut ast, f, move leaf_val, leaf_ub, env_max_d, outer_ub, walk_want(frames, want), mut produced)?
+            let stepped = false;
+            while frames.len() > 0 {
+                let frame = frames.items.pop();
+                match move frame {
+                    .List(lf) => {
+                        let b = move lf.items;
+                        let at = lf.at;
+                        let max_c = lf.max_child_ub;
+                        let dst = move lf.res;
+                        let had_items = produced.len() > 0;
+                        move_buf_into(move produced, mut dst);
+                        if had_items && prod_ub > max_c { max_c = prod_ub }
+                        if at < b.len() {
+                            let next = take_slot_null(mut b, at);
+                            frames.push(walk_list_frame(move b, at + 1, max_c, move dst));
+                            cur = move next;
+                            produced = std.buf.new<Value>();
+                            stepped = true;
+                            break
+                        }
+                        drop_value_iter(list_of(move b));
+                        let rebuilt_ub = if dst.len() == 0 { 1u64 } else { max_c + 1u64 };
+                        let rebuilt = list_of(move dst);
+                        produced = std.buf.new<Value>();
+                        prod_ub = eval_walk_node(mut ast, f, move rebuilt, rebuilt_ub, env_max_d, outer_ub, walk_want(frames, want), mut produced)?
+                    },
+                    .Obj(of) => {
+                        let ks = move of.keys;
+                        let vs = move of.values;
+                        let at = of.at;
+                        let max_c = of.max_child_ub;
+                        let a = move of.acc;
+                        if produced.len() != 0 {
+                            a.set(ks.get(at - 1), produced.pop())
+                            if prod_ub > max_c { max_c = prod_ub }
+                        }
+                        if at < ks.len() {
+                            let next = take_slot_null(mut vs, at);
+                            frames.push(walk_obj_frame(move ks, move vs, at + 1, max_c, move a));
+                            cur = move next;
+                            produced = std.buf.new<Value>();
+                            stepped = true;
+                            break
+                        }
+                        drop_object_buffers(move ks, move vs);
+                        let rebuilt_ub = if a.keys.len() == 0 { 1u64 } else { max_c + 1u64 };
+                        let rebuilt = a.into_value();
+                        produced = std.buf.new<Value>();
+                        prod_ub = eval_walk_node(mut ast, f, move rebuilt, rebuilt_ub, env_max_d, outer_ub, walk_want(frames, want), mut produced)?
+                    },
+                }
+            }
+            if !stepped { break }
+        }
+        .None
+    } catch { err => .Some(err) };
+    if outer_ub > ast.max_depth_ub { ast.max_depth_ub = outer_ub }
+    if frames.len() == 0 { move_buf_into(move produced, mut out) } else { drain_buf_iter(mut produced) }
+    drain_buf_iter(mut handoff);
+    drop_walk_post_frames(move frames);
+    if res is .Some(err) { fail err }
+}
+
+priv fn walk_into_at(
+    mut ast: Ast,
+    f: NodeId,
+    v: Value,
+    depth: u64,
+    want: WalkWant,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    if depth >= FAST_WALK_DEPTH {
+        walk_deep(mut ast, f, clone_value(v), want, mut out)?
+        return
+    }
+    let rebuilt: Value = match v {
+        Value.Object(JsonObj { keys, values, .. }) => {
+            let acc: ObjAccum = ObjAccum.new();
+            for i in 0..keys.len() {
+                let child: buf<Value> = std.buf.new<Value>();
+                try { walk_into_at(mut ast, f, values.get(i), depth + 1, .First, mut child)? } catch {
+                    err => {
+                        drain_buf_iter(mut child);
+                        drop_value_iter(acc.into_value());
+                        fail err
+                    },
+                };
+                if child.len() != 0 {
+                    acc.set(keys.get(i), child.pop())
+                }
+            }
+            guard_container_depth(mut ast, acc.into_value(), 1)?
+        },
+        Value.List { items } => {
+            let res: buf<Value> = std.buf.new<Value>();
+            for i in 0..items.len() {
+                try { walk_into_at(mut ast, f, items.get(i), depth + 1, .All, mut res)? } catch {
+                    err => {
+                        drain_buf_iter(mut res);
+                        fail err
+                    },
+                }
+            }
+            guard_container_depth(mut ast, Value.List { items: move res }, 1)?
+        },
+        other => clone_value(other),
+    };
+    apply_walk(mut ast, f, move rebuilt, want, mut out)?
+}
+
+/// Checks `MAX_TREE_DEPTH` on any root outputs `walk` pushed (including pre-fault outputs kept for
+/// an enclosing `try`) before re-raising a held fault, so a failing depth check also discards any
+/// held `error(v)` payload instead of leaving it on `ast.error_values`.
+priv fn finish_walk_outputs(
+    mut ast: Ast,
+    mut out: buf<Value>,
+    before: u64,
+    mut held: Option<HeldFault>,
+) fails { Fault } {
+    if ast.max_depth_ub >= MAX_TREE_DEPTH {
+        check_buf_depths_tracked(mut ast, mut out, before, MAX_TREE_DEPTH)?
+    }
+    raise_held(mut ast, mut held)?
+}
+
+priv fn walk_into(
+    mut ast: Ast,
+    f: NodeId,
+    v: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let before = out.len();
+    let held: Option<HeldFault> = try {
+        if has_depth_at_least(v, FAST_WALK_DEPTH) {
+            walk_deep(mut ast, f, clone_value(v), .All, mut out)?
+        } else {
+            walk_into_at(mut ast, f, v, 0, .All, mut out)?
+        }
+        .None
+    } catch { err => .Some(hold_fault(mut ast, move err)) };
+    finish_walk_outputs(mut ast, mut out, before, mut held)?
+}
+
+priv fn walk_owned_into(mut ast: Ast, arg: NodeId, move input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    let before = out.len();
+    let held: Option<HeldFault> = try {
+        if has_depth_at_least(input, FAST_WALK_DEPTH) {
+            walk_deep(mut ast, arg, move input, .All, mut out)?
+        } else {
+            walk_into_at(mut ast, arg, input, 0, .All, mut out)?
+        }
+        .None
+    } catch { err => .Some(hold_fault(mut ast, move err)) };
+    finish_walk_outputs(mut ast, mut out, before, mut held)?
+}
+
+priv fn walk_by_into(mut ast: Ast, arg: NodeId, input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    walk_into(mut ast, arg, input, mut out)?
+}
+
+// ---------------------------------------------------------------- numbers and strings (extras)
+
+priv fn abs_into(input: Value, mut out: buf<Value>) fails { Fault } {
+    match input {
+        Value.Number { value } => {
+            // jq's `abs` is `if . < 0 then - . else . end`: non-negative values (including `-0.0`)
+            // stay as written, and negative values negate lexically via `negated_number`.
+            if number_cmp(value.text, "0", .Total) is .Less {
+                out.push(negated_number(value.text))
+            } else {
+                out.push(Value.Number { value: value.clone() })
+            }
+        },
+        .Null | .Bool { .. } => fail runtime("${describe(input)} cannot be negated"),
+        _ => out.push(clone_value(input)),
+    }
+}
+
+priv fn floor_into(input: Value, ceil_mode: bool, mut out: buf<Value>) fails { Fault } {
+    match input {
+        Value.Number { value } => {
+            let x: f64 = text_f64(value.text);
+            let r: f64 = if ceil_mode { x.ceil() } else { x.floor() };
+            out.push(number_of(r))
+        },
+        other => fail runtime("${describe(other)} number required"),
+    }
+}
+
+priv fn round_into(input: Value, mut out: buf<Value>) fails { Fault } {
+    match input {
+        Value.Number { value } => {
+            let x: f64 = text_f64(value.text);
+            out.push(number_of(x.round()))
+        },
+        other => fail runtime("${describe(other)} number required"),
+    }
+}
+
+priv fn explode_into(input: Value, mut out: buf<Value>) fails { Fault } {
+    match input {
+        Value.Str { value } => {
+            let res: buf<Value> = std.buf.new<Value>();
+            let i: u64 = 0u64;
+            while i < value.len {
+                let cp: u32 = value.scalar_at(i);
+                res.push(Value.Number { value: std.json.Number { text: u64_text(cp.to_u64()) } });
+                i = i + std.text.scalar_len(value.byte(i))
+            }
+            out.push(Value.List { items: res })
+        },
+        _ => fail runtime("explode input must be a string"),
+    }
+}
+
+priv fn implode_into(input: Value, mut out: buf<Value>) fails { Fault } {
+    match input {
+        Value.List { items } => {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(items.len());
+            for i in 0..items.len() {
+                match items.get(i) {
+                    Value.Number { value } => {
+                        let cp: f64 = text_f64(value.text);
+                        // jq truncates floats toward zero and maps NaN, negatives, > 0x10FFFF,
+                        // and UTF-16 surrogates (0xD800..=0xDFFF) to U+FFFD rather than failing.
+                        if cp != cp { fail runtime("number (null) can't be imploded, unicode codepoint needs to be numeric") }
+                    let scalar: u32 = if cp <= -1.0 || cp >= 1114112.0 {
+                            65533u32
+                        } else {
+                            let ci: i64 = cp.to_i64();
+                            if ci < 0i64 || ci > 1114111i64 || is_surrogate(ci.to_u32()) {
+                                65533u32
+                            } else {
+                                ci.to_u32()
+                            }
+                        };
+                        b.push_str(std.text.from_scalar(scalar))
+                    },
+                    other => fail runtime("${describe(other)} can't be imploded, unicode codepoint needs to be numeric"),
+                }
+            }
+            out.push(Value.Str { value: (b).to_str() ?? "" })
+        },
+        _ => fail runtime("implode input must be an array"),
+    }
+}
+
+@derive(Copy)
+priv enum TrimSide { Both, Left, Right }
+
+priv fn is_jq_ws3(b0: u8, b1: u8, b2: u8) -> bool {
+    if b0 == 0xE1 { return b1 == 0x9A && b2 == 0x80 }
+    if b0 == 0xE2 {
+        if b1 == 0x80 {
+            return (b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xA8 || b2 == 0xA9 || b2 == 0xAF
+        }
+        return b1 == 0x81 && b2 == 0x9F
+    }
+    b0 == 0xE3 && b1 == 0x80 && b2 == 0x80
+}
+
+priv fn jq_ws_prefix_len(s: str, at: u64) -> u64 {
+    if at >= s.len { return 0 }
+    let b0 = s.byte(at);
+    if b0 == ' ' || (b0 >= '\t' && b0 <= '\r') { return 1 }
+    if b0 < 0x80 { return 0 }
+    if b0 == 0xC2 && at + 2 <= s.len {
+        let b1 = s.byte(at + 1);
+        if b1 == 0x85 || b1 == 0xA0 { return 2 }
+    }
+    if at + 3 <= s.len && is_jq_ws3(b0, s.byte(at + 1), s.byte(at + 2)) { return 3 }
+    0
+}
+
+priv fn jq_ws_suffix_len(s: str, floor: u64, end: u64) -> u64 {
+    if end <= floor { return 0 }
+    let last = s.byte(end - 1);
+    if last == ' ' || (last >= '\t' && last <= '\r') { return 1 }
+    if last < 0x80 { return 0 }
+    if end - floor >= 2 && s.byte(end - 2) == 0xC2 && (last == 0x85 || last == 0xA0) { return 2 }
+    if end - floor >= 3 && is_jq_ws3(s.byte(end - 3), s.byte(end - 2), last) { return 3 }
+    0
+}
+
+/// `trim`, `ltrim` and `rtrim`: strips Unicode `White_Space` scalars (`jvp_codepoint_is_whitespace`).
+priv fn trim_into(input: Value, side: TrimSide, mut out: buf<Value>) fails { Fault } {
+    let .Str(value) = input else { fail runtime("trim input must be a string") };
+    let start = 0u64;
+    if !(side is .Right) {
+        loop {
+            let w = jq_ws_prefix_len(value, start);
+            if w == 0 { break }
+            start += w
+        }
+    }
+    let end = value.len;
+    if !(side is .Left) {
+        loop {
+            let w = jq_ws_suffix_len(value, start, end);
+            if w == 0 { break }
+            end -= w
+        }
+    }
+    if start == 0 && end == value.len {
+        out.push(.Str(value.clone()));
+        return
+    }
+    out.push(.Str(value[start..end].clone()))
+}

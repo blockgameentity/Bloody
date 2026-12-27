@@ -1,0 +1,689 @@
+/// Darwin runtime-loaded `FSEvents` watch PAL, `@c_fn` callbacks, and `pal_watch_darwin_*`.
+namespace std.sys;
+
+// ============================================================================
+// Darwin PAL (`FSEvents`, resolved from the system frameworks at run time)
+// ============================================================================
+
+/// One FSEvents callback slot: a 16-byte header (the `kFSEventStreamEventFlag` bits packed with
+/// the path's byte length, then the service's event id) and a `PATH_MAX` path.
+///
+/// 4096 slots (~4.1 MiB per root) hold an ordinary burst — a package manager writing 400 files, a
+/// build tree touching 2000 — without the ring itself dropping a record; the kernel's own
+/// `KernelDropped` flag stays the only place a drop is reported.
+pub const std.sys.PAL_WATCH_DARWIN_RING_SLOTS: u64 = 4096u64;
+priv const PAL_DARWIN_PATH_MAX: u64 = 1040u64;
+priv const PAL_DARWIN_SLOT_BYTES: u64 = 1056u64;
+
+/// One watched stream's pinned context: the wakeup pipe's write end, the ring cursors, the
+/// CFString the paths array is built around, the `FSEventStreamContext` the framework is handed
+/// (`version` 0, `info` this context, and three NULL callbacks, so the framework retains nothing
+/// and this context outlives every callback), and the stream itself.
+priv const PAL_DARWIN_CTX_WFD: u64 = 0u64;
+priv const PAL_DARWIN_CTX_HEAD: u64 = 8u64;
+priv const PAL_DARWIN_CTX_TAIL: u64 = 16u64;
+priv const PAL_DARWIN_CTX_OVERRUN: u64 = 24u64;
+priv const PAL_DARWIN_CTX_ANCHOR: u64 = 32u64;
+priv const PAL_DARWIN_CTX_STREAM_CTX: u64 = 40u64;
+priv const PAL_DARWIN_CTX_STREAM: u64 = 80u64;
+/// Wall-clock nanoseconds since the Unix epoch when the stream started, which a path's birth time is
+/// compared against to tell a create from the first change to a file that was already there.
+priv const PAL_DARWIN_CTX_SINCE: u64 = 88u64;
+/// Shared per-watcher state pointer and the stop epoch that pairs a stopped stream with the queue
+/// barrier that retires its ring.
+priv const PAL_DARWIN_CTX_STATE: u64 = 96u64;
+priv const PAL_DARWIN_CTX_STOP_EPOCH: u64 = 104u64;
+priv const PAL_DARWIN_STATE_REFS: u64 = 0u64;
+priv const PAL_DARWIN_STATE_STOP: u64 = 8u64;
+priv const PAL_DARWIN_STATE_BARRIER: u64 = 16u64;
+priv const PAL_DARWIN_STATE_LIVE: u64 = 24u64;
+priv const PAL_DARWIN_STATE_BYTES: u64 = 32u64;
+priv const PAL_DARWIN_STATE_ALIGN: u64 = 8u64;
+priv const PAL_DARWIN_RING_OFF: u64 = 128u64;
+priv const PAL_DARWIN_HEADER_WORDS: u64 = 16u64;
+
+/// One stream's pinned context: the 128-byte header above, then `PAL_WATCH_DARWIN_RING_SLOTS`
+/// slots of 1056 bytes.
+pub const std.sys.PAL_WATCH_DARWIN_CTX_ALIGN: u64 = 64u64;
+pub const std.sys.PAL_WATCH_DARWIN_CTX_BYTES: u64 = 128u64 + 1056u64 * std.sys.PAL_WATCH_DARWIN_RING_SLOTS;
+
+/// `kFSEventStreamCreateFlagNoDefer | WatchRoot | FileEvents`: per-file events, delivered as they
+/// happen, with one `RootChanged` whenever the watched directory itself moves.
+priv const PAL_DARWIN_CREATE_FLAGS: u32 = 0x0000_0016u32;
+
+/// `kFSEventStreamEventIdSinceNow`: report what happens from the moment the stream starts.
+priv const PAL_DARWIN_SINCE_NOW: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+
+/// Seconds the framework may sit on an event before delivering it. Ten milliseconds is short
+/// enough that the shared coalescer window, not FSEvents, decides what one batch is.
+priv const PAL_DARWIN_LATENCY_S: f64 = 0.01;
+
+/// `kCFStringEncodingUTF8` (`<CoreFoundation/CFStringEncodingExt.h>`).
+priv const PAL_DARWIN_CF_UTF8: u32 = 0x0800_0100u32;
+
+/// `RTLD_NOW | RTLD_LOCAL` (`<dlfcn.h>`): resolve every symbol now, and keep what the frameworks
+/// export out of the program's global namespace.
+priv const PAL_DARWIN_RTLD: i32 = 6i32;
+
+/// `poll(2)`'s `POLLIN` (`<sys/poll.h>`).
+priv const PAL_DARWIN_POLLIN: i16 = 0x0001i16;
+
+/// `kFSEventStreamEventFlag*` (`<CoreServices/FSEvents.h>`) that says events were dropped, or that
+/// the watched root itself moved: the consumer has to rescan the root, because no path can be
+/// replayed.
+pub const std.sys.PAL_WATCH_DARWIN_MUST_SCAN_SUBDIRS: u32 = 0x0000_0001u32;
+pub const std.sys.PAL_WATCH_DARWIN_USER_DROPPED: u32 = 0x0000_0002u32;
+pub const std.sys.PAL_WATCH_DARWIN_KERNEL_DROPPED: u32 = 0x0000_0004u32;
+pub const std.sys.PAL_WATCH_DARWIN_EVENT_IDS_WRAPPED: u32 = 0x0000_0008u32;
+pub const std.sys.PAL_WATCH_DARWIN_ROOT_CHANGED: u32 = 0x0000_0020u32;
+pub const std.sys.PAL_WATCH_DARWIN_MOUNT: u32 = 0x0000_0040u32;
+pub const std.sys.PAL_WATCH_DARWIN_UNMOUNT: u32 = 0x0000_0080u32;
+
+/// Every flag above in one mask: an event carrying any of them drops the rest of its batch.
+pub const std.sys.PAL_WATCH_DARWIN_LOST: u32 = 0x0000_00EFu32;
+
+/// `kFSEventStreamEventFlagItem*`: what happened to one path.
+pub const std.sys.PAL_WATCH_DARWIN_ITEM_CREATED: u32 = 0x0000_0100u32;
+pub const std.sys.PAL_WATCH_DARWIN_ITEM_REMOVED: u32 = 0x0000_0200u32;
+pub const std.sys.PAL_WATCH_DARWIN_ITEM_INODE_META_MOD: u32 = 0x0000_0400u32;
+pub const std.sys.PAL_WATCH_DARWIN_ITEM_RENAMED: u32 = 0x0000_0800u32;
+pub const std.sys.PAL_WATCH_DARWIN_ITEM_MODIFIED: u32 = 0x0000_1000u32;
+pub const std.sys.PAL_WATCH_DARWIN_ITEM_FINDER_INFO_MOD: u32 = 0x0000_2000u32;
+pub const std.sys.PAL_WATCH_DARWIN_ITEM_CHANGE_OWNER: u32 = 0x0000_4000u32;
+pub const std.sys.PAL_WATCH_DARWIN_ITEM_XATTR_MOD: u32 = 0x0000_8000u32;
+pub const std.sys.PAL_WATCH_DARWIN_ITEM_IS_DIR: u32 = 0x0002_0000u32;
+
+@overflow(trap)
+priv fn pal_watch_rt_load_u64(base: u64, off: u64) -> u64 = @intrinsic("rt_load_u64");
+
+@overflow(trap)
+priv fn pal_watch_rt_load_u8(base: u64, off: u64) -> u8 = @intrinsic("rt_load_u8");
+
+/// One little-endian `u32` read out of memory C owns, one byte at a time: a callback never reads
+/// past the array it was handed, whatever the platform's alignment rules for a wider load.
+@overflow(wrap)
+priv fn darwin_load_u32(base: u64, off: u64) -> u32 {
+    pal_watch_rt_load_u8(base, off).to_u32()
+        | (pal_watch_rt_load_u8(base, off + 1u64).to_u32() << 8)
+        | (pal_watch_rt_load_u8(base, off + 2u64).to_u32() << 16)
+        | (pal_watch_rt_load_u8(base, off + 3u64).to_u32() << 24)
+}
+
+/// One record the FSEvents callback carried: the raw `kFSEventStreamEventFlag` bits and the
+/// service's event id. The path went to the caller's buffer.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.sys.DarwinWatchRecord {
+    flags: u32,
+    event_id: u64,
+}
+
+/// Everything one watcher resolved once: the wakeup pipe, the serial `dispatch_queue` every stream
+/// delivers on, the two framework handles, the entry points every call goes through, and the shared
+/// state that guards stream close. Opaque and move-only (non-`Copy`, non-`Shareable`): only
+/// [[std.sys.pal_watch_darwin_open]] makes one, so no caller can forge an `@indirect` entry point
+/// or a queue.
+@interior_mut
+pub struct std.sys.DarwinWatchHandles {
+    priv read_fd: i32,
+    priv write_fd: i32,
+    priv queue: u64,
+    priv services: u64,
+    priv foundation: u64,
+    priv state: u64,
+    priv array_callbacks: u64,
+    priv fp_create: u64,
+    priv fp_set_queue: u64,
+    priv fp_start: u64,
+    priv fp_stop: u64,
+    priv fp_invalidate: u64,
+    priv fp_release: u64,
+    priv fp_flush: u64,
+    priv fp_cf_string: u64,
+    priv fp_cf_array: u64,
+    priv fp_cf_release: u64,
+}
+
+/// One stream's pinned context and record ring, as [[std.sys.pal_watch_darwin_stream_open]] answers
+/// it. Opaque and move-only (non-`Copy`, non-`Shareable`): the framework's callback writes into
+/// it, so only an address the PAL allocated may reach the ring readers, `stream_stop` or
+/// `ctx_free`.
+@interior_mut
+pub struct std.sys.DarwinWatchCtx {
+    priv addr: u64,
+}
+
+/// Darwin `FSEvents` and `CoreFoundation`, loaded at run time: `dlopen` of the two system
+/// frameworks, `dlsym` of each entry point, and `@indirect` calls through the address. No binary
+/// gains a `-framework` flag or a load command, and a program that never opens a Darwin watcher
+/// loads neither framework.
+@target(os: "macos")
+priv shareable extern service DarwinWatchSys {
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    fn dlclose(handle: u64) -> i32 = "dlclose";
+    fn queue_create(label: std.ffi.CStr, attr: u64) -> u64 = "dispatch_queue_create";
+    fn queue_sync_f(queue: u64, ctx: u64, work: std.ffi.CFn<fn(u64)>) = "dispatch_sync_f";
+    fn queue_release(queue: u64) = "dispatch_release";
+    /// The address of [[darwin_fs_event]], the callback every stream is created with.
+    @c_symbol("blood_watch_darwin_fs_event")
+    fn event_callback() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64)>;
+    /// The address of [[darwin_queue_nop]], the barrier `dispatch_sync_f` queues so teardown can
+    /// prove every callback already dispatched to the serial queue has returned.
+    @c_symbol("blood_watch_darwin_queue_nop")
+    fn queue_nop() -> std.ffi.CFn<fn(u64)>;
+    @indirect fn fs_create(fp: u64, allocator: u64, callback: u64, context: u64, paths: u64, since_when: u64, latency: f64, flags: u32) -> u64;
+    @indirect fn fs_set_queue(fp: u64, stream: u64, queue: u64);
+    @indirect fn fs_start(fp: u64, stream: u64) -> u8;
+    @indirect fn fs_stop(fp: u64, stream: u64);
+    @indirect fn fs_invalidate(fp: u64, stream: u64);
+    @indirect fn fs_release(fp: u64, stream: u64);
+    @indirect fn fs_flush(fp: u64, stream: u64);
+    @indirect fn cf_string(fp: u64, allocator: u64, bytes: u64, len: i64, encoding: u32, external: u8) -> u64;
+    @indirect fn cf_array(fp: u64, allocator: u64, values: u64, count: i64, callbacks: u64) -> u64;
+    @indirect fn cf_release(fp: u64, value: u64);
+}
+
+/// The `dispatch_sync_f` work function the teardown barrier runs: it does nothing, and that is the
+/// point, since reaching it proves every callback queued before it has returned.
+@target(os: "macos")
+@c_fn("blood_watch_darwin_queue_nop")
+priv fn darwin_queue_nop(_ctx: u64) {}
+
+/// Bytes of the NUL-terminated C path at `path`, stopping at `PAL_DARWIN_PATH_MAX`; `None` when
+/// the path is empty or longer than one slot holds, so a path is raised as news, never truncated
+/// into a name that would report the wrong file.
+@overflow(wrap)
+priv fn darwin_c_path_len(path: u64) -> Option<u64> {
+    if !(std.os.target() is .MacOs) { return .None }
+    if path == 0u64 { return .None }
+    let len: u64 = 0u64
+    while len < PAL_DARWIN_PATH_MAX {
+        if pal_watch_rt_load_u8(path, len) == 0u8 {
+            if len == 0u64 { return .None }
+            return .Some(len)
+        }
+        len += 1u64
+    }
+    Option.None
+}
+
+/// Appends one FSEvents record to `ctx`'s ring. The callback is the ring's single producer and the
+/// watcher its single consumer, so the tail's release store is the whole hand-off a reader needs.
+@overflow(wrap)
+priv fn darwin_ring_push(ctx: u64, path: u64, flags: u32, event_id: u64) {
+    if !(std.os.target() is .MacOs) { return }
+    let len: u64 = match darwin_c_path_len(path) {
+        .Some(value) => value,
+        .None => {
+            let _ = std.rt.atomic_fetch_add_at<u64>(ctx + PAL_DARWIN_CTX_OVERRUN, 1u64, std.sync.Ordering.Relaxed)
+            return
+        },
+    }
+    let tail_at: u64 = ctx + PAL_DARWIN_CTX_TAIL
+    let head: u64 = std.rt.atomic_load_at<u64>(ctx + PAL_DARWIN_CTX_HEAD, std.sync.Ordering.Acquire)
+    let tail: u64 = std.rt.atomic_load_at<u64>(tail_at, std.sync.Ordering.Relaxed)
+    if tail - head >= std.sys.PAL_WATCH_DARWIN_RING_SLOTS {
+        let _ = std.rt.atomic_fetch_add_at<u64>(ctx + PAL_DARWIN_CTX_OVERRUN, 1u64, std.sync.Ordering.Relaxed)
+        return
+    }
+    let slot: u64 = ctx + PAL_DARWIN_RING_OFF + (tail % std.sys.PAL_WATCH_DARWIN_RING_SLOTS) * PAL_DARWIN_SLOT_BYTES
+    pal_watch_rt_store_u64(slot, 0u64, flags.to_u64() | (len << 32u64))
+    pal_watch_rt_store_u64(slot, 8u64, event_id)
+    pal_watch_rt_memcpy(slot, 16u64, path, 0u64, len)
+    std.rt.atomic_store_at<u64>(tail_at, tail + 1u64, std.sync.Ordering.Release)
+}
+
+/// Tells the waiting watcher that a ring has records: one byte on the wakeup pipe, dropped when the
+/// pipe is already full, because a full pipe is a wakeup the reader has not taken yet.
+@overflow(wrap)
+priv fn darwin_signal(ctx: u64) {
+    if !(std.os.target() is .MacOs) { return }
+    let fd: i32 = pal_watch_rt_load_u64(ctx, PAL_DARWIN_CTX_WFD).to_i64().to_i32()
+    if fd < 0i32 { return }
+    let one: [u8; 1] = [1u8]
+    let _ = provide { std.os.Libc } {
+        try {
+            std.os.Libc.write(fd, one)?
+        } catch {
+            std.os.Errno { .. } => 0i64,
+        }
+    }
+}
+
+/// The C callback every FSEvents stream delivers on its serial `dispatch_queue`. This runs on a
+/// foreign thread with no `RtTls`: it touches only the pinned ring and the wakeup pipe, allocating
+/// nothing, taking no lock, and calling nothing that can unwind.
+@target(os: "macos")
+@c_fn("blood_watch_darwin_fs_event")
+@overflow(wrap)
+priv fn darwin_fs_event(_stream: u64, info: u64, count: u64, paths: u64, flags: u64, ids: u64) {
+    if info == 0u64 || count == 0u64 || paths == 0u64 || flags == 0u64 { return }
+    let i: u64 = 0u64
+    while i < count {
+        let path: u64 = pal_watch_rt_load_u64(paths, i * 8u64)
+        let bits: u32 = darwin_load_u32(flags, i * 4u64)
+        let id: u64 = if ids == 0u64 { 0u64 } else { pal_watch_rt_load_u64(ids, i * 8u64) }
+        darwin_ring_push(info, path, bits, id)
+        i += 1u64
+    }
+    darwin_signal(info)
+}
+
+priv fn darwin_close_fd(fd: i32) {
+    if !(std.os.target() is .MacOs) { return }
+    if fd >= 0i32 {
+        provide { std.os.Libc } { std.os.close_quiet(std.os.from_raw(fd)) }
+    }
+}
+
+/// Makes `fd` non-blocking and close-on-exec: the pipe must never stall a callback, and no child
+/// spawned later has any business holding a watcher's ends.
+priv fn darwin_quiet_pipe_fd(fd: i32) {
+    if !(std.os.target() is .MacOs) { return }
+    if fd < 0i32 { return }
+    let _ = provide { std.os.Libc } {
+        try {
+            std.os.Libc.fcntl(fd, std.os.F_SETFL, std.os.O_NONBLOCK)?
+        } catch {
+            std.os.Errno { .. } => 0i32,
+        }
+    }
+    let _ = provide { std.os.Libc } {
+        try {
+            std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+        } catch {
+            std.os.Errno { .. } => 0i32,
+        }
+    }
+}
+
+/// `dlsym` of one entry point on `handle`, answering `0` when that image does not export it.
+priv fn darwin_sym(handle: u64, name: std.ffi.CStr) -> u64 {
+    if !(std.os.target() is .MacOs) { return 0u64 }
+    if handle == 0u64 { return 0u64 }
+    provide { DarwinWatchSys } { DarwinWatchSys.dlsym(handle, name) }
+}
+
+/// Opens one framework by absolute path, answering `0` when the platform refuses it.
+priv fn darwin_dlopen(path: std.ffi.CStr) -> u64 {
+    if !(std.os.target() is .MacOs) { return 0u64 }
+    provide { DarwinWatchSys } { DarwinWatchSys.dlopen(path, PAL_DARWIN_RTLD) }
+}
+
+priv fn darwin_state_drop(st: u64) {
+    if std.rt.atomic_fetch_sub_at<u64>(st + PAL_DARWIN_STATE_REFS, 1u64, std.sync.Ordering.AcqRel) == 1u64 {
+        std.rt.cell_free_aligned(st, PAL_DARWIN_STATE_ALIGN)
+    }
+}
+
+/// Resolves every entry point the watcher uses, answering `None` as soon as one is missing: an OS
+/// that cannot run the watcher says so once, at `open`, instead of trapping later.
+priv fn darwin_resolve(services: u64, foundation: u64, read_fd: i32, write_fd: i32, queue: u64, state: u64) -> Option<std.sys.DarwinWatchHandles> {
+    let fp_create: u64 = darwin_sym(services, std.ffi.cstr_static("FSEventStreamCreate"))
+    let fp_set_queue: u64 = darwin_sym(services, std.ffi.cstr_static("FSEventStreamSetDispatchQueue"))
+    let fp_start: u64 = darwin_sym(services, std.ffi.cstr_static("FSEventStreamStart"))
+    let fp_stop: u64 = darwin_sym(services, std.ffi.cstr_static("FSEventStreamStop"))
+    let fp_invalidate: u64 = darwin_sym(services, std.ffi.cstr_static("FSEventStreamInvalidate"))
+    let fp_release: u64 = darwin_sym(services, std.ffi.cstr_static("FSEventStreamRelease"))
+    let fp_flush: u64 = darwin_sym(services, std.ffi.cstr_static("FSEventStreamFlushSync"))
+    let fp_cf_string: u64 = darwin_sym(foundation, std.ffi.cstr_static("CFStringCreateWithBytes"))
+    let fp_cf_array: u64 = darwin_sym(foundation, std.ffi.cstr_static("CFArrayCreate"))
+    let fp_cf_release: u64 = darwin_sym(foundation, std.ffi.cstr_static("CFRelease"))
+    let array_callbacks: u64 = darwin_sym(foundation, std.ffi.cstr_static("kCFTypeArrayCallBacks"))
+    if fp_create == 0u64
+        || fp_set_queue == 0u64
+        || fp_start == 0u64
+        || fp_stop == 0u64
+        || fp_invalidate == 0u64
+        || fp_release == 0u64
+        || fp_flush == 0u64
+        || fp_cf_string == 0u64
+        || fp_cf_array == 0u64
+        || fp_cf_release == 0u64
+        || array_callbacks == 0u64
+        || queue == 0u64
+        || state == 0u64
+    {
+        return .None
+    }
+    Option.Some {
+        value: std.sys.DarwinWatchHandles {
+            read_fd,
+            write_fd,
+            queue,
+            services,
+            foundation,
+            state,
+            array_callbacks,
+            fp_create,
+            fp_set_queue,
+            fp_start,
+            fp_stop,
+            fp_invalidate,
+            fp_release,
+            fp_flush,
+            fp_cf_string,
+            fp_cf_array,
+            fp_cf_release,
+        },
+    }
+}
+
+/// Opens one watcher's wakeup pipe, serial `dispatch_queue` and framework handles. Fails `ENOSYS`
+/// on a host that is not macOS, on layers without the native watcher token, and when a framework
+/// or an entry point the watcher needs is absent.
+pub fn std.sys.pal_watch_darwin_open() -> std.sys.DarwinWatchHandles needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.os.target() is .MacOs) || !std.sys.allows_native_watch() {
+        fail std.sys.io_of(std.os.ENOSYS, "FSEvents")
+    }
+    let pair: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let _ = try {
+        provide { std.sys.ProcSys } { std.sys.ProcSys.pipe(mut pair)? }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "pipe"),
+    }
+    darwin_quiet_pipe_fd(pair.read)
+    darwin_quiet_pipe_fd(pair.write)
+    // CoreServices re-exports FSEvents.framework, which holds every stream entry point.
+    let services: u64 = darwin_dlopen(std.ffi.cstr_static("/System/Library/Frameworks/CoreServices.framework/CoreServices"))
+    let foundation: u64 = darwin_dlopen(std.ffi.cstr_static("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"))
+    let queue: u64 = if services == 0u64 || foundation == 0u64 {
+        0u64
+    } else {
+        provide { DarwinWatchSys } { DarwinWatchSys.queue_create(std.ffi.cstr_static("blood.watch.fsevents"), 0u64) }
+    }
+    let state: u64 = if queue == 0u64 {
+        0u64
+    } else {
+        std.rt.cell_alloc_aligned(PAL_DARWIN_STATE_BYTES, PAL_DARWIN_STATE_ALIGN)
+    }
+    if state != 0u64 {
+        for i in 0u64..4u64 {
+            pal_watch_rt_store_u64(state, i * 8u64, 0u64)
+        }
+        std.rt.atomic_store_at<u64>(state + PAL_DARWIN_STATE_REFS, 1u64, std.sync.Ordering.Release)
+    }
+    match darwin_resolve(services, foundation, pair.read, pair.write, queue, state) {
+        .Some(value) => value,
+        .None => {
+            if state != 0u64 {
+                std.rt.cell_free_aligned(state, PAL_DARWIN_STATE_ALIGN)
+            }
+            if queue != 0u64 {
+                provide { DarwinWatchSys } { DarwinWatchSys.queue_release(queue) }
+            }
+            if foundation != 0u64 {
+                provide { DarwinWatchSys } { let _ = DarwinWatchSys.dlclose(foundation) }
+            }
+            if services != 0u64 {
+                provide { DarwinWatchSys } { let _ = DarwinWatchSys.dlclose(services) }
+            }
+            darwin_close_fd(pair.read)
+            darwin_close_fd(pair.write)
+            fail std.sys.io_of(std.os.ENOSYS, "FSEvents")
+        },
+    }
+}
+
+/// Closes the queue and the pipe and drops the frameworks when no stream is live. When a stream
+/// is still live, the queue, frameworks and pipe descriptors stay open so a callback that was never
+/// stopped cannot write into a reused descriptor; the shared state stays alive until every stream
+/// reference drops.
+pub fn std.sys.pal_watch_darwin_close(move h: std.sys.DarwinWatchHandles) needs { std.sys.Fs } {
+    if !(std.os.target() is .MacOs) || !std.sys.allows_native_watch() { return }
+    let st: u64 = h.state
+    let live: u64 = if st == 0u64 {
+        1u64
+    } else {
+        std.rt.atomic_load_at<u64>(st + PAL_DARWIN_STATE_LIVE, std.sync.Ordering.Acquire)
+    }
+    if live == 0u64 {
+        let stop_ep: u64 = std.rt.atomic_load_at<u64>(st + PAL_DARWIN_STATE_STOP, std.sync.Ordering.Acquire)
+        let bar_ep: u64 = std.rt.atomic_load_at<u64>(st + PAL_DARWIN_STATE_BARRIER, std.sync.Ordering.Acquire)
+        if bar_ep < stop_ep {
+            if h.queue == 0u64 {
+                darwin_state_drop(st)
+                return
+            }
+            provide { DarwinWatchSys } { DarwinWatchSys.queue_sync_f(h.queue, 0u64, DarwinWatchSys.queue_nop()) }
+            std.rt.atomic_store_at<u64>(st + PAL_DARWIN_STATE_BARRIER, stop_ep, std.sync.Ordering.Release)
+        }
+        if h.queue != 0u64 {
+            provide { DarwinWatchSys } { DarwinWatchSys.queue_release(h.queue) }
+        }
+        if h.foundation != 0u64 {
+            provide { DarwinWatchSys } { let _ = DarwinWatchSys.dlclose(h.foundation) }
+        }
+        if h.services != 0u64 {
+            provide { DarwinWatchSys } { let _ = DarwinWatchSys.dlclose(h.services) }
+        }
+        darwin_close_fd(h.read_fd)
+        darwin_close_fd(h.write_fd)
+    }
+    if st != 0u64 {
+        darwin_state_drop(st)
+    }
+}
+
+/// The kernel's own path for `path`: `F_GETPATH` on the directory's descriptor states the case
+/// and Unicode form the file system stores, which is the only spelling `FSEvents` ever reports. A
+/// root attached as `mydir` while `MyDir` stands (APFS folds case) or in NFD while APFS stores
+/// NFC would otherwise compare every record against a prefix that never appears and stay silent
+/// forever. `None` when the host is not macOS, `path` does not open as a directory, or the kernel
+/// refuses the query.
+pub fn std.sys.pal_watch_darwin_canonical(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !(std.os.target() is .MacOs) || !std.sys.allows_native_watch() { return .None }
+    let fd: i32 = try {
+        provide { std.os.Libc } {
+            std.os.Libc.open(path, std.os.O_RDONLY | std.os.o_directory(), 0u32)?
+        }
+    } catch {
+        std.os.Errno { .. } => return .None,
+    }
+    defer darwin_close_fd(fd)
+    try {
+        .Some(provide { std.os.Libc } { darwin_fd_path(fd)? })
+    } catch {
+        std.os.Errno => .None
+    }
+}
+
+/// Wall-clock nanoseconds since the Unix epoch when stream `ctx` started: the line a path's birth
+/// time is compared against to tell a create from the first change to a file already there.
+pub fn std.sys.pal_watch_darwin_started_ns(ctx: std.sys.DarwinWatchCtx) -> i64 needs { std.sys.Fs } {
+    if !(std.os.target() is .MacOs) || !std.sys.allows_native_watch() { return 0i64 }
+    pal_watch_rt_load_u64(ctx.addr, PAL_DARWIN_CTX_SINCE).to_i64()
+}
+
+/// Opens one stream over the canonical path `root`, answering its pinned context. The stream is
+/// live and flushed before this returns, so a change made right after `attach` is reported rather
+/// than held while the service establishes its start-up watermark.
+pub fn std.sys.pal_watch_darwin_stream_open(h: std.sys.DarwinWatchHandles, root: str) -> Option<std.sys.DarwinWatchCtx> needs { std.sys.Fs } {
+    if !(std.os.target() is .MacOs) || !std.sys.allows_native_watch() { return .None }
+    if h.fp_create == 0u64 || h.read_fd < 0i32 || h.write_fd < 0i32 || h.state == 0u64 { return .None }
+    let ctx: u64 = std.rt.cell_alloc_aligned(std.sys.PAL_WATCH_DARWIN_CTX_BYTES, std.sys.PAL_WATCH_DARWIN_CTX_ALIGN)
+    if ctx == 0u64 { return .None }
+    for w in 0u64..PAL_DARWIN_HEADER_WORDS {
+        pal_watch_rt_store_u64(ctx, w * 8u64, 0u64)
+    }
+    pal_watch_rt_store_u64(ctx, PAL_DARWIN_CTX_WFD, h.write_fd.to_u64() & 0xFFFF_FFFFu64)
+    pal_watch_rt_store_u64(ctx, PAL_DARWIN_CTX_SINCE, std.rt.wall_ns().to_u64())
+    pal_watch_rt_store_u64(ctx, PAL_DARWIN_CTX_STREAM_CTX + 8u64, ctx)
+    let string: u64 = provide { DarwinWatchSys } {
+        DarwinWatchSys.cf_string(
+            h.fp_cf_string,
+            0u64,
+            pal_watch_u8_slice_ptr(root),
+            root.len.to_i64(),
+            PAL_DARWIN_CF_UTF8,
+            0u8,
+        )
+    }
+    if string == 0u64 {
+        std.rt.cell_free_aligned(ctx, std.sys.PAL_WATCH_DARWIN_CTX_ALIGN)
+        return .None
+    }
+    // FSEventStreamCreate copies the paths it is handed, so the CFString and its one-element array
+    // are ours to release as soon as the stream exists.
+    pal_watch_rt_store_u64(ctx, PAL_DARWIN_CTX_ANCHOR, string)
+    let array: u64 = provide { DarwinWatchSys } {
+        DarwinWatchSys.cf_array(h.fp_cf_array, 0u64, ctx + PAL_DARWIN_CTX_ANCHOR, 1i64, h.array_callbacks)
+    }
+    let stream: u64 = if array == 0u64 {
+        0u64
+    } else {
+        provide { DarwinWatchSys } {
+            DarwinWatchSys.fs_create(
+                h.fp_create,
+                0u64,
+                DarwinWatchSys.event_callback().raw(),
+                ctx + PAL_DARWIN_CTX_STREAM_CTX,
+                array,
+                PAL_DARWIN_SINCE_NOW,
+                PAL_DARWIN_LATENCY_S,
+                PAL_DARWIN_CREATE_FLAGS,
+            )
+        }
+    }
+    provide { DarwinWatchSys } {
+        DarwinWatchSys.cf_release(h.fp_cf_release, string)
+        if array != 0u64 { DarwinWatchSys.cf_release(h.fp_cf_release, array) }
+    }
+    pal_watch_rt_store_u64(ctx, PAL_DARWIN_CTX_ANCHOR, 0u64)
+    if stream == 0u64 {
+        std.rt.cell_free_aligned(ctx, std.sys.PAL_WATCH_DARWIN_CTX_ALIGN)
+        return .None
+    }
+    let started: u8 = provide { DarwinWatchSys } {
+        DarwinWatchSys.fs_set_queue(h.fp_set_queue, stream, h.queue)
+        DarwinWatchSys.fs_start(h.fp_start, stream)
+    }
+    if started == 0u8 {
+        provide { DarwinWatchSys } {
+            DarwinWatchSys.fs_invalidate(h.fp_invalidate, stream)
+            DarwinWatchSys.fs_release(h.fp_release, stream)
+        }
+        std.rt.cell_free_aligned(ctx, std.sys.PAL_WATCH_DARWIN_CTX_ALIGN)
+        return .None
+    }
+    provide { DarwinWatchSys } { DarwinWatchSys.fs_flush(h.fp_flush, stream) }
+    let _ = std.rt.atomic_fetch_add_at<u64>(h.state + PAL_DARWIN_STATE_REFS, 1u64, std.sync.Ordering.AcqRel)
+    let _ = std.rt.atomic_fetch_add_at<u64>(h.state + PAL_DARWIN_STATE_LIVE, 1u64, std.sync.Ordering.AcqRel)
+    pal_watch_rt_store_u64(ctx, PAL_DARWIN_CTX_STATE, h.state)
+    pal_watch_rt_store_u64(ctx, PAL_DARWIN_CTX_STREAM, stream)
+    Option.Some(std.sys.DarwinWatchCtx { addr: ctx })
+}
+
+/// Stops one stream and lets the framework retire it. Its context stays pinned: the barrier that
+/// proves no callback can still run comes later, for the watcher as a whole.
+pub fn std.sys.pal_watch_darwin_stream_stop(h: std.sys.DarwinWatchHandles, c: std.sys.DarwinWatchCtx) needs { std.sys.Fs } {
+    if !(std.os.target() is .MacOs) || !std.sys.allows_native_watch() { return }
+    let ctx: u64 = c.addr
+    let st: u64 = pal_watch_rt_load_u64(ctx, PAL_DARWIN_CTX_STATE)
+    if st == 0u64 || st != h.state { return }
+    let stream: u64 = pal_watch_rt_load_u64(ctx, PAL_DARWIN_CTX_STREAM)
+    if stream == 0u64 { return }
+    provide { DarwinWatchSys } {
+        DarwinWatchSys.fs_stop(h.fp_stop, stream)
+        DarwinWatchSys.fs_invalidate(h.fp_invalidate, stream)
+        DarwinWatchSys.fs_release(h.fp_release, stream)
+    }
+    let prev: u64 = std.rt.atomic_fetch_add_at<u64>(st + PAL_DARWIN_STATE_STOP, 1u64, std.sync.Ordering.AcqRel)
+    let ep: u64 = prev.wrapping_add(1u64)
+    pal_watch_rt_store_u64(ctx, PAL_DARWIN_CTX_STOP_EPOCH, ep)
+    pal_watch_rt_store_u64(ctx, PAL_DARWIN_CTX_STREAM, 0u64)
+    let _ = std.rt.atomic_fetch_sub_at<u64>(st + PAL_DARWIN_STATE_LIVE, 1u64, std.sync.Ordering.AcqRel)
+}
+
+/// Meets the serial queue after every stream is stopped: the no-op runs only once each callback the
+/// framework already dispatched has returned, which is what makes freeing a stream's ring safe.
+pub fn std.sys.pal_watch_darwin_queue_barrier(h: std.sys.DarwinWatchHandles) needs { std.sys.Fs } {
+    if !(std.os.target() is .MacOs) || !std.sys.allows_native_watch() { return }
+    if h.queue == 0u64 { return }
+    let st: u64 = h.state
+    let target: u64 = if st == 0u64 {
+        0u64
+    } else {
+        std.rt.atomic_load_at<u64>(st + PAL_DARWIN_STATE_STOP, std.sync.Ordering.Acquire)
+    }
+    provide { DarwinWatchSys } { DarwinWatchSys.queue_sync_f(h.queue, 0u64, DarwinWatchSys.queue_nop()) }
+    if st != 0u64 {
+        let cur: u64 = std.rt.atomic_load_at<u64>(st + PAL_DARWIN_STATE_BARRIER, std.sync.Ordering.Acquire)
+        if target > cur {
+            std.rt.atomic_store_at<u64>(st + PAL_DARWIN_STATE_BARRIER, target, std.sync.Ordering.Release)
+        }
+    }
+}
+
+/// Frees one stream's pinned ring. Frees only after the stream is stopped and the queue barrier has
+/// reached its stop epoch; otherwise leaves the context and its state reference allocated.
+pub fn std.sys.pal_watch_darwin_ctx_free(move ctx: std.sys.DarwinWatchCtx) needs { std.sys.Fs } {
+    if !(std.os.target() is .MacOs) || !std.sys.allows_native_watch() { return }
+    let stream: u64 = pal_watch_rt_load_u64(ctx.addr, PAL_DARWIN_CTX_STREAM)
+    let st: u64 = pal_watch_rt_load_u64(ctx.addr, PAL_DARWIN_CTX_STATE)
+    let ep: u64 = pal_watch_rt_load_u64(ctx.addr, PAL_DARWIN_CTX_STOP_EPOCH)
+    if stream == 0u64 && st != 0u64 && ep != 0u64 {
+        let bar: u64 = std.rt.atomic_load_at<u64>(st + PAL_DARWIN_STATE_BARRIER, std.sync.Ordering.Acquire)
+        if bar >= ep {
+            std.rt.cell_free_aligned(ctx.addr, std.sys.PAL_WATCH_DARWIN_CTX_ALIGN)
+            darwin_state_drop(st)
+        }
+    }
+}
+
+/// Takes the next record a stream's callback left, copying its path into `path`; `None` when the
+/// ring is empty. Records keep their arrival order, and records dropped for want of room show up
+/// once, through [[std.sys.pal_watch_darwin_take_overrun]].
+pub fn std.sys.pal_watch_darwin_next(c: std.sys.DarwinWatchCtx, mut path: std.bytes.Bytes) -> Option<std.sys.DarwinWatchRecord> needs { std.sys.Fs } {
+    path.clear()
+    if !(std.os.target() is .MacOs) || !std.sys.allows_native_watch() { return .None }
+    let ctx: u64 = c.addr
+    let head_at: u64 = ctx + PAL_DARWIN_CTX_HEAD
+    let head: u64 = std.rt.atomic_load_at<u64>(head_at, std.sync.Ordering.Relaxed)
+    let tail: u64 = std.rt.atomic_load_at<u64>(ctx + PAL_DARWIN_CTX_TAIL, std.sync.Ordering.Acquire)
+    if head >= tail { return .None }
+    let slot: u64 = ctx + PAL_DARWIN_RING_OFF + (head % std.sys.PAL_WATCH_DARWIN_RING_SLOTS) * PAL_DARWIN_SLOT_BYTES
+    let word: u64 = pal_watch_rt_load_u64(slot, 0u64)
+    let len: u64 = word >> 32u64
+    let event_id: u64 = pal_watch_rt_load_u64(slot, 8u64)
+    if len > 0u64 {
+        path.resize(len, 0u8)
+        pal_watch_rt_memcpy(pal_watch_u8_slice_ptr(path.slice_mut(0u64, len)), 0u64, slot + 16u64, 0u64, len)
+    }
+    std.rt.atomic_store_at<u64>(head_at, head + 1u64, std.sync.Ordering.Release)
+    Option.Some {
+        value: std.sys.DarwinWatchRecord { flags: (word & 0xFFFF_FFFFu64).to_u32(), event_id },
+    }
+}
+
+/// How many records a stream dropped for want of ring room since the last call. A dropped record is
+/// news the consumer cannot get back, so it rescans that root.
+pub fn std.sys.pal_watch_darwin_take_overrun(ctx: std.sys.DarwinWatchCtx) -> u64 needs { std.sys.Fs } {
+    if !(std.os.target() is .MacOs) || !std.sys.allows_native_watch() { return 0u64 }
+    std.rt.atomic_swap_at<u64>(ctx.addr + PAL_DARWIN_CTX_OVERRUN, 0u64, std.sync.Ordering.AcqRel)
+}
+
+/// Waits up to `timeout_ms` for any stream to wake the watcher (`0` is one non-blocking look), then
+/// empties the pipe and answers whether a wakeup was there. Every record the callback wrote is
+/// already in its stream's ring; the pipe only says "look".
+pub fn std.sys.pal_watch_darwin_wait(h: std.sys.DarwinWatchHandles, timeout_ms: i32) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.os.target() is .MacOs) || !std.sys.allows_native_watch() { return false }
+    if h.read_fd < 0i32 { return false }
+    let fds: std.os.PollBatch = std.os.poll_batch(h.read_fd, PAL_DARWIN_POLLIN)
+    let ready: i32 = try {
+        provide { std.os.Libc } { std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1u64), timeout_ms)? }
+    } catch {
+        std.os.Errno { code } => if code == std.os.EINTR { 0i32 } else { fail std.sys.io_of(code, "poll") },
+    }
+    if ready <= 0i32 { return false }
+    let buf: [u8; 64] = [0u8; 64]
+    loop {
+        let n: i64 = try {
+            provide { std.os.Libc } { std.os.Libc.read(h.read_fd, mut buf)? }
+        } catch {
+            std.os.Errno { .. } => 0i64,
+        }
+        if n <= 0i64 { break () }
+    }
+    true
+}

@@ -1,0 +1,627 @@
+/// Shared wire framing for Redis Pub/Sub subscription commands across `Client.cmd*`,
+/// `Client.subscribe`, `Client.unsubscribe`, and `Pipeline` rejection.
+namespace redis
+
+/// Redis Pub/Sub subscription command whose replies arrive as RESP3 `Push` or RESP2 `Array` frames.
+@derive(Copy, Eq)
+priv enum PubSubCmd {
+    Subscribe,
+    Psubscribe,
+    Ssubscribe,
+    Unsubscribe,
+    Punsubscribe,
+    Sunsubscribe,
+}
+
+/// Whether `Client.cmd*` returns raw wire errors and attributes or unwraps and fails on errors.
+@derive(Copy)
+priv enum CmdReplyMode {
+    Checked,
+    Raw,
+}
+
+@derive(Copy)
+priv enum NullTarget {
+    Reject,
+    Allow,
+}
+
+@derive(Copy)
+priv enum PubSubExpect {
+    Confirm { cmd: PubSubCmd, null_target: NullTarget },
+    ErrorOnly,
+}
+
+priv enum PubSubFrame {
+    Confirm(Value),
+    Error(Value),
+}
+
+priv const PUBSUB_CMDS: [(PubSubCmd, str); 6] = [
+    (.Subscribe, "subscribe"),
+    (.Psubscribe, "psubscribe"),
+    (.Ssubscribe, "ssubscribe"),
+    (.Unsubscribe, "unsubscribe"),
+    (.Punsubscribe, "punsubscribe"),
+    (.Sunsubscribe, "sunsubscribe"),
+]
+
+/// Classifies an ASCII case-insensitive command name when it is a Pub/Sub subscription verb.
+priv fn parse_pubsub_cmd(name: [u8]) -> Option<PubSubCmd> {
+    let n = name.len()
+    if n < 9 || n > 12 { return .None }
+    for (cmd, tok) in PUBSUB_CMDS {
+        if std.bytes.eq_ignore_ascii_case(name, 0, n, tok) { return .Some(cmd) }
+    }
+    .None
+}
+
+/// Classifies the first `Arg` of a command when it is a Pub/Sub subscription verb.
+priv fn parse_pubsub_arg(arg: Arg) -> Option<PubSubCmd> {
+    match arg {
+        .Str(s) => {
+            let bs: [u8] = s
+            parse_pubsub_cmd(bs)
+        }
+        .Bytes(bs) => parse_pubsub_cmd(bs.view_of()),
+        .Int | .Uint | .Float => .None,
+    }
+}
+
+priv fn pubsub_confirm_kind(cmd: PubSubCmd) -> str {
+    for (entry, tok) in PUBSUB_CMDS {
+        if entry == cmd { return tok.clone() }
+    }
+    ""
+}
+
+priv fn pubsub_allows_zero_args(cmd: PubSubCmd) -> bool {
+    cmd is .Unsubscribe | .Punsubscribe | .Sunsubscribe
+}
+
+priv fn tape_bytes_eq(t: RespTape, idx: u64, expected: [u8]) -> bool {
+    (t.node(idx).kind() is .Bulk | .SimpleString) && std.bytes.eq(t.bytes_of(idx), expected)
+}
+
+priv fn tape_push_kind_is(t: RespTape, idx: u64, expected: [u8]) -> bool {
+    t.node(idx).a() > 0 && tape_bytes_eq(t, idx + 1, expected)
+}
+
+priv fn tape_confirm_shape_valid(t: RespTape, idx: u64, null_target: NullTarget) -> bool {
+    if t.node(idx).a() != 3 { return false }
+    let second = t.next_sibling(idx + 1)
+    let tk = t.node(second).kind()
+    let target_ok = (tk is .Bulk | .SimpleString) || (tk is .Null && null_target is .Allow)
+    if !target_ok { return false }
+    let third = t.next_sibling(second)
+    t.node(third).kind() is .Int && t.int_of(third) >= 0
+}
+
+priv fn tape_is_ping_barrier_array(t: RespTape, idx: u64) -> bool {
+    if t.node(idx).a() != 2 { return false }
+    let first = idx + 1
+    let second = t.next_sibling(first)
+    tape_bytes_eq(t, first, "pong") && tape_bytes_eq(t, second, "")
+}
+
+priv fn park_value_push(mut c: Client, move val: Value) {
+    let inner = val.unwrap_attributed()
+    if inner is .Push(items) | .Array(items) {
+        push_inbox_record(mut c, move items)
+    }
+}
+
+priv fn tape_park_push(mut c: Client, inner: u64) fails { Error } {
+    park_value_push(mut c, client_tape_value(mut c, inner)?)
+}
+
+priv fn tape_check_confirm_shape(
+    mut c: Client,
+    inner: u64,
+    null_target: NullTarget,
+) fails { Error } {
+    if !tape_confirm_shape_valid(c.tape, inner, null_target) {
+        c.closed = true
+        fail Error.TypeMismatch { expected: "pubsub_confirm", got: "malformed_confirm" }
+    }
+}
+
+priv fn tape_take_confirm(
+    mut c: Client,
+    pick: u64,
+    inner: u64,
+    null_target: NullTarget,
+) -> Value fails { Error } {
+    tape_check_confirm_shape(mut c, inner, null_target)?
+    client_tape_value(mut c, pick)?
+}
+
+/// Appends `frame` to `out` while enforcing `limits.max_aggregate_len` and cumulative
+/// `max_pipeline_rx_bytes` (including any retained outer `Attributed` wrappers), closing `c` on
+/// overflow.
+priv fn push_bounded_confirm(
+    mut c: Client,
+    mut out: Vec<Value>,
+    mut retained_bytes: u64,
+    move frame: Value,
+) fails { Error } {
+    if out.len() >= c.decoder.limits.max_aggregate_len {
+        c.closed = true
+        fail Error.Protocol(.MaxAggregateLenExceeded)
+    }
+    let (measured, frame_bytes) = measure_value_bytes(move frame)
+    let next_bytes = retained_bytes.saturating_add(frame_bytes)
+    if next_bytes > c.max_pipeline_rx_bytes {
+        c.closed = true
+        fail Error.BufferLimit("pub/sub confirmation buffer limit exceeded")
+    }
+    retained_bytes = next_bytes
+    out.push(move measured)
+}
+
+priv fn sort_targets(mut targets: Vec<Vec<u8>>) {
+    targets.sort_unstable_by { a, b => std.bytes.cmp(a.view_of(), b.view_of()) }
+}
+
+/// Returns the first index matching `needle` in `targets` (sorted by `std.bytes.cmp`).
+priv fn find_target_index(targets: [Vec<u8>], needle: [u8]) -> Option<u64> {
+    let idx = targets.partition_point { t => std.bytes.cmp(t.view_of(), needle) is .Less }
+    if idx < targets.len() && std.bytes.eq(targets[idx].view_of(), needle) { .Some(idx) }
+    else { .None }
+}
+
+priv fn sunsub_targets_from_args(args: [Arg]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(args.len() - 1)
+    for i in 1..args.len() {
+        let bs = match args[i] {
+            .Str(s) => std.bytes.of_str(s),
+            .Bytes(b) => b.clone(),
+            .Int(n) => std.bytes.of_str(std.text.show(n)),
+            .Uint(n) => std.bytes.of_str(std.text.show(n)),
+            .Float(x) => std.bytes.of_str(format_resp_f64(x)),
+        }
+        out.push(move bs)
+    }
+    sort_targets(mut out)
+    out
+}
+
+priv fn sunsub_targets_from_strs(args: [str]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(args.len() - 1)
+    for i in 1..args.len() { out.push(std.bytes.of_str(args[i])) }
+    sort_targets(mut out)
+    out
+}
+
+/// Reads wire frames until one satisfies `expect` (a validated confirmation matching `cmd` or a
+/// server error), parking unrelated interleaved pushes in the FIFO inbox for [[Client.next_push]].
+/// Unexpected frame types and malformed matching confirmations fail closed.
+priv fn client_read_pubsub_confirm_frame(
+    mut c: Client,
+    expect: PubSubExpect,
+    deadline_ns: u64,
+    mode: CmdReplyMode,
+) -> PubSubFrame needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        let root = client_read_frame_tape(mut c, deadline_ns)?
+        let inner = tape_unwrap_attr(c.tape, root)
+        let pick = if mode is .Raw { root } else { inner }
+        match c.tape.node(inner).kind() {
+            .Push | .Array => {
+                if expect is .Confirm { cmd, null_target } {
+                    let tok = pubsub_confirm_kind(cmd)
+                    let expected: [u8] = tok
+                    if tape_push_kind_is(c.tape, inner, expected) {
+                        return .Confirm(tape_take_confirm(mut c, pick, inner, null_target)?)
+                    }
+                }
+                tape_park_push(mut c, inner)?
+            }
+            .SimpleError | .BulkError => return .Error(client_tape_value(mut c, pick)?),
+            other => {
+                c.closed = true
+                let want = if expect is .ErrorOnly { "error" } else { "push_or_array" }
+                fail Error.TypeMismatch { expected: want, got: tape_kind_type_name(other) }
+            }
+        }
+    }
+}
+
+/// Reads `count` validated Pub/Sub confirmations for `cmd`, closing the connection if a server
+/// error arrives after at least one confirmation has already been consumed.
+priv fn client_read_pubsub_confirms(
+    mut c: Client,
+    cmd: PubSubCmd,
+    count: u64,
+    deadline_ns: u64,
+    mode: CmdReplyMode,
+) -> PubSubFrame needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let expect: PubSubExpect = .Confirm { cmd, null_target: .Reject }
+    let init_cap = if count > 1 && count > c.decoder.limits.max_aggregate_len {
+        c.decoder.limits.max_aggregate_len
+    } else { count }
+    let out: Vec<Value> = Vec.with_capacity(init_cap)
+    let retained_bytes: u64 = 0
+    for i in 0..count {
+        match client_read_pubsub_confirm_frame(mut c, expect, deadline_ns, mode)? {
+            .Confirm(frame) => {
+                if count > 1 {
+                    push_bounded_confirm(mut c, mut out, mut retained_bytes, move frame)?
+                } else {
+                    out.push(move frame)
+                }
+            }
+            .Error(err_val) => {
+                if i > 0 { c.closed = true }
+                return .Error(move err_val)
+            }
+        }
+    }
+    .Confirm(.Array(move out))
+}
+
+@derive(Copy)
+priv struct CandidateTag {
+    priv target: u64,
+    priv seq: u64,
+}
+
+priv struct DeferredPush {
+    priv seq: u64,
+    priv bytes: u64,
+    priv items: Vec<Value>,
+}
+
+/// Bounded FIFO for unrelated pushes arriving after a staged `SUNSUBSCRIBE` candidate, sharing
+/// `c.max_queued_pushes` and `MAX_QUEUED_PUSH_BYTES` with `c.pushes`.
+priv struct DeferredPushes {
+    priv queue: std.VecDeque<DeferredPush>,
+    priv bytes: u64,
+    priv next_seq: u64,
+    priv evicted_before_seq: u64,
+}
+
+priv fn deferred_pushes_new() -> DeferredPushes {
+    DeferredPushes {
+        queue: std.VecDeque.new<DeferredPush>(),
+        bytes: 0,
+        next_seq: 0,
+        evicted_before_seq: 0,
+    }
+}
+
+/// Stages one unwrapped push behind an earlier `SUNSUBSCRIBE` candidate, matching
+/// `push_inbox_record` limits across `c.pushes` and `deferred` combined.
+priv fn stage_deferred_push(mut c: Client, mut deferred: DeferredPushes, move items: Vec<Value>) {
+    let (measured, entry_bytes) = estimate_push_bytes(move items)
+    if c.max_queued_pushes == 0 || entry_bytes > MAX_QUEUED_PUSH_BYTES {
+        c.dropped_pushes = c.dropped_pushes.saturating_add(1)
+        return
+    }
+    while c.pushes.len().saturating_add(deferred.queue.len()) >= c.max_queued_pushes ||
+          c.queued_push_bytes.saturating_add(deferred.bytes).saturating_add(entry_bytes)
+              > MAX_QUEUED_PUSH_BYTES {
+        if push_inbox_pop(mut c) is .Some {
+            c.dropped_pushes = c.dropped_pushes.saturating_add(1)
+        } else if deferred.queue.pop_front() is .Some(old) {
+            deferred.bytes -= old.bytes
+            deferred.evicted_before_seq = old.seq.saturating_add(1)
+            c.dropped_pushes = c.dropped_pushes.saturating_add(1)
+        } else {
+            break
+        }
+    }
+    let seq = deferred.next_seq
+    deferred.next_seq = seq.saturating_add(1)
+    deferred.bytes += entry_bytes
+    deferred.queue.push_back(DeferredPush { seq, bytes: entry_bytes, items: move measured })
+}
+
+/// Parks an unwrapped push immediately, or stages it behind an already-deferred `SUNSUBSCRIBE`
+/// candidate (`tags.len() > 0`) so FIFO wire order holds if that candidate is later parked.
+priv fn park_or_stage_push(
+    mut c: Client,
+    mut deferred: DeferredPushes,
+    tags: [CandidateTag],
+    inner: u64,
+) fails { Error } {
+    let frame = client_tape_value(mut c, inner)?
+    if tags.len() == 0 {
+        park_value_push(mut c, move frame)
+    } else if frame is .Push(items) | .Array(items) {
+        stage_deferred_push(mut c, mut deferred, move items)
+    }
+}
+
+/// Drains staged pushes with `seq < limit` into the inbox in FIFO order.
+priv fn flush_deferred_before(mut c: Client, mut deferred: DeferredPushes, limit: u64) {
+    loop {
+        let ready = if deferred.queue.front() is .Some(head) { head.seq < limit } else { false }
+        if !ready { break }
+        if deferred.queue.pop_front() is .Some(entry) {
+            deferred.bytes -= entry.bytes
+            push_inbox_record(mut c, move entry.items)
+        }
+    }
+}
+
+/// Replays remaining staged pushes into the inbox in FIFO order so barrier failures do not drop
+/// pushes deferred behind a `SUNSUBSCRIBE` candidate.
+priv fn flush_deferred_pushes(mut c: Client, mut deferred: DeferredPushes) {
+    while deferred.queue.pop_front() is .Some(entry) {
+        deferred.bytes -= entry.bytes
+        push_inbox_record(mut c, move entry.items)
+    }
+}
+
+/// Keeps the latest matching confirmation per requested `SUNSUBSCRIBE` target (for `targets`
+/// sorted by `std.bytes.cmp`, respecting duplicates) in wire order, merging earlier unsolicited
+/// duplicates and deferred pushes into the inbox in FIFO sequence order with outer attributes
+/// stripped. Fails closed if fewer than `targets.len()` match.
+priv fn select_named_confirms(
+    mut c: Client,
+    move out: Vec<Value>,
+    tags: [CandidateTag],
+    mut deferred: DeferredPushes,
+    targets: [Vec<u8>],
+) -> Vec<Value> fails { Error } {
+    let need: Vec<u64> = Vec.filled(targets.len(), 0)
+    let run_start: u64 = 0
+    for i in 0..targets.len() {
+        if i > 0 && !std.bytes.eq(targets[i - 1].view_of(), targets[i].view_of()) {
+            run_start = i
+        }
+        need[run_start] += 1
+    }
+    let keep: Vec<bool> = Vec.filled(out.len(), false)
+    let matched: u64 = 0
+    let rem = out.len()
+    while rem > 0 {
+        rem -= 1
+        let id = tags[rem].target
+        if need[id] > 0 {
+            need[id] -= 1
+            keep[rem] = true
+            matched += 1
+        }
+    }
+    if matched < targets.len() {
+        flush_deferred_pushes(mut c, mut deferred)
+        c.closed = true
+        fail Error.TypeMismatch { expected: "unsubscribe_confirm", got: "pong" }
+    }
+    let kept: Vec<Value> = Vec.with_capacity(targets.len())
+    let idx: u64 = 0
+    for frame in move out {
+        if keep[idx] {
+            kept.push(move frame)
+        } else {
+            let seq = tags[idx].seq
+            flush_deferred_before(mut c, mut deferred, seq)
+            if seq < deferred.evicted_before_seq {
+                c.dropped_pushes = c.dropped_pushes.saturating_add(1)
+            } else {
+                park_value_push(mut c, move frame)
+            }
+        }
+        idx += 1
+    }
+    flush_deferred_pushes(mut c, mut deferred)
+    kept
+}
+
+/// Completes a barrier-framed `*UNSUBSCRIBE` once its pipelined `PING` reply arrives.
+priv fn finish_unsub_barrier(
+    mut c: Client,
+    move out: Vec<Value>,
+    tags: [CandidateTag],
+    mut deferred: DeferredPushes,
+    targets: [Vec<u8>],
+    move unsub_err: Option<Value>,
+) -> PubSubFrame fails { Error } {
+    match move unsub_err {
+        .Some(err_val) => .Error(move err_val),
+        .None => {
+            if targets.len() > 0 {
+                let kept = select_named_confirms(mut c, move out, tags, mut deferred, targets)?
+                return .Confirm(.Array(move kept))
+            }
+            if out.len() == 0 {
+                // Redis emits at least one confirmation (null target when 0 active);
+                // a bare PONG before any confirmation indicates a protocol violation.
+                c.closed = true
+                fail Error.TypeMismatch { expected: "unsubscribe_confirm", got: "pong" }
+            }
+            .Confirm(.Array(move out))
+        }
+    }
+}
+
+/// Drains validated confirmations for an argumentless `*UNSUBSCRIBE` or named `SUNSUBSCRIBE`
+/// (when `targets` is non-empty, sorted by `std.bytes.cmp`) until its pipelined `PING` barrier
+/// (`+PONG` or RESP2 `["pong", ""]`) arrives, parking unrelated or non-matching pushes in the
+/// inbox.
+priv fn client_read_unsub_barrier(
+    mut c: Client,
+    cmd: PubSubCmd,
+    targets: [Vec<u8>],
+    deadline_ns: u64,
+    mode: CmdReplyMode,
+) -> PubSubFrame needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let tok = pubsub_confirm_kind(cmd)
+    let expected: [u8] = tok
+    let null_target: NullTarget = if targets.len() == 0 { .Allow } else { .Reject }
+    let out: Vec<Value> = Vec.with_capacity(1)
+    let tags: Vec<CandidateTag> = []
+    let deferred = deferred_pushes_new()
+    errdefer flush_deferred_pushes(mut c, mut deferred)
+    let retained_bytes: u64 = 0
+    let unsub_err: Option<Value> = .None
+    loop {
+        let root = client_read_frame_tape(mut c, deadline_ns)?
+        let inner = tape_unwrap_attr(c.tape, root)
+        let pick = if mode is .Raw { root } else { inner }
+        let kind = c.tape.node(inner).kind()
+        match kind {
+            .SimpleString => {
+                if std.bytes.eq(c.tape.bytes_of(inner), "PONG") {
+                    let staged = std.mem.take(mut out)
+                    return finish_unsub_barrier(
+                        mut c, move staged, tags.view_of(), mut deferred, targets, move unsub_err,
+                    )?
+                }
+                c.closed = true
+                fail Error.TypeMismatch { expected: "unsubscribe_or_pong", got: "simple_string" }
+            }
+            .Array | .Push => {
+                if kind is .Array && tape_is_ping_barrier_array(c.tape, inner) {
+                    let staged = std.mem.take(mut out)
+                    return finish_unsub_barrier(
+                        mut c, move staged, tags.view_of(), mut deferred, targets, move unsub_err,
+                    )?
+                }
+                if unsub_err is .None && tape_push_kind_is(c.tape, inner, expected) {
+                    tape_check_confirm_shape(mut c, inner, null_target)?
+                    if targets.len() > 0 {
+                        let second = c.tape.next_sibling(inner + 1)
+                        if find_target_index(targets, c.tape.bytes_of(second)) is .Some(id) {
+                            let frame = client_tape_value(mut c, pick)?
+                            push_bounded_confirm(mut c, mut out, mut retained_bytes, move frame)?
+                            tags.push(CandidateTag { target: id, seq: deferred.next_seq })
+                            deferred.next_seq = deferred.next_seq.saturating_add(1)
+                        } else {
+                            park_or_stage_push(mut c, mut deferred, tags.view_of(), inner)?
+                        }
+                    } else {
+                        let frame = client_tape_value(mut c, pick)?
+                        push_bounded_confirm(mut c, mut out, mut retained_bytes, move frame)?
+                    }
+                } else {
+                    park_or_stage_push(mut c, mut deferred, tags.view_of(), inner)?
+                }
+            }
+            .SimpleError | .BulkError => {
+                let err_val = client_tape_value(mut c, pick)?
+                match move unsub_err {
+                    .Some(first) => return .Error(move first),
+                    .None => {
+                        if out.len() > 0 {
+                            if cmd is .Sunsubscribe {
+                                // Unsolicited sunsubscribe pushes can precede a command error,
+                                // leaving PONG unread; fail closed on ambiguity.
+                                flush_deferred_pushes(mut c, mut deferred)
+                                c.closed = true
+                                return .Error(move err_val)
+                            }
+                            let err_text = client_tape_str(mut c, inner)?
+                            if error_code_eq(err_text, "NOPERM") {
+                                return .Confirm(.Array(move out))
+                            }
+                            return .Error(move err_val)
+                        }
+                        unsub_err = .Some(move err_val)
+                    }
+                }
+            }
+            other => {
+                c.closed = true
+                fail Error.TypeMismatch {
+                    expected: "unsubscribe_or_pong",
+                    got: tape_kind_type_name(other),
+                }
+            }
+        }
+    }
+}
+
+/// Flushes an already-encoded Pub/Sub command (appending a `PING` barrier for 0-arg
+/// `*UNSUBSCRIBE` and all `SUNSUBSCRIBE` calls) and reads its confirmation batch or server error.
+priv fn client_flush_and_read_pubsub(
+    mut c: Client,
+    cmd: PubSubCmd,
+    target_count: u64,
+    targets: [Vec<u8>],
+    mode: CmdReplyMode,
+) -> PubSubFrame needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let needs_barrier = (target_count == 0 && pubsub_allows_zero_args(cmd)) || cmd is .Sunsubscribe
+    if needs_barrier { c.tx.push_bytes("*1\r\n$4\r\nPING\r\n") }
+    client_flush_tx(mut c)?
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    if needs_barrier {
+        client_read_unsub_barrier(mut c, cmd, targets, deadline_ns, mode)?
+    } else if target_count > 0 {
+        client_read_pubsub_confirms(mut c, cmd, target_count, deadline_ns, mode)?
+    } else {
+        client_read_pubsub_confirm_frame(mut c, .ErrorOnly, deadline_ns, mode)?
+    }
+}
+
+priv fn pubsub_confirms_into_vecs(move frame: PubSubFrame) -> Vec<Vec<Value>> fails { Error } {
+    match move frame {
+        .Error(err_val) => {
+            let _ = err_val.check_error()?
+            []
+        }
+        .Confirm(val) => {
+            let items = val.into_array()?
+            let out: Vec<Vec<Value>> = Vec.with_capacity(items.len())
+            for item in move items { out.push(item.into_array()?) }
+            out
+        }
+    }
+}
+
+/// Flushes an already-encoded `Client.cmd*` request and reads either its Pub/Sub confirmation(s)
+/// or its single ordinary reply.
+priv fn client_finish_cmd(
+    mut c: Client,
+    pubsub: Option<PubSubCmd>,
+    target_count: u64,
+    targets: [Vec<u8>],
+    mode: CmdReplyMode,
+) -> Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if pubsub is .Some(ps) {
+        let frame = client_flush_and_read_pubsub(mut c, ps, target_count, targets, mode)?
+        return match move frame {
+            .Confirm(val) => {
+                if target_count == 1 {
+                    match move val {
+                        .Array(xs) => if xs.try_pop() is .Some(one) { one } else { .Array(xs) },
+                        other => other,
+                    }
+                } else { val }
+            }
+            .Error(err_val) => if mode is .Raw { err_val } else { err_val.check_error()? },
+        }
+    }
+    client_flush_tx(mut c)?
+    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
+    let val = client_read_reply_value(mut c, deadline_ns)?
+    if mode is .Raw { val } else { val.check_error()? }
+}
+
+/// Flushes an already-encoded `Client.cmd` or `Client.cmd_raw` request and reads its reply.
+priv fn client_finish_cmd_args(
+    mut c: Client,
+    args: [Arg],
+    mode: CmdReplyMode,
+) -> Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let pubsub = parse_pubsub_arg(args[0])
+    let targets: Vec<Vec<u8>> = if pubsub is .Some(.Sunsubscribe) && args.len() > 1 {
+        sunsub_targets_from_args(args)
+    } else { [] }
+    client_finish_cmd(mut c, pubsub, args.len() - 1, targets.view_of(), mode)?
+}
+
+/// Flushes an already-encoded `Client.cmd_strs` request and reads its reply.
+priv fn client_finish_cmd_strs(
+    mut c: Client,
+    args: [str],
+) -> Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let name: [u8] = args[0]
+    let pubsub = parse_pubsub_cmd(name)
+    let targets: Vec<Vec<u8>> = if pubsub is .Some(.Sunsubscribe) && args.len() > 1 {
+        sunsub_targets_from_strs(args)
+    } else { [] }
+    client_finish_cmd(mut c, pubsub, args.len() - 1, targets.view_of(), .Checked)?
+}

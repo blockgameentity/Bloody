@@ -1,0 +1,318 @@
+/// Tri-state runtime capability probing (`std.sys.Caps`) for optional OS and kernel fast paths.
+///
+/// Design rules:
+/// - Never gate an optional fast path on a kernel or OS version string; probe the live call once.
+/// - Distinguish `No` (unavailable on this OS/kernel/config) from `Denied` (refused by policy such
+///   as container seccomp, LSM, or sysctl `EPERM`/`EACCES`). Both fall back cleanly.
+/// - Snapshot once at startup with [[std.sys.caps_snapshot]] (an 8-byte `Copy` bitset) and format
+///   with [[std.sys.CapSnapshot.format]] so benchmarks and CI never silently measure a fallback.
+/// - Tests can `provide { std.sys.Caps.Empty }` or `provide { std.sys.Caps.Denied }` to exercise every
+///   fallback path deterministically on any host.
+/// - Keep per-socket features (such as Linux kTLS `TCP_ULP`, which requires `TCP_ESTABLISHED`)
+///   probed at the socket seam ([[std.os.ktls_attach_ulp]]) rather than opening sockets here.
+namespace std;
+
+priv const CAPS_DARWIN_RTLD_DEFAULT: u64 = 0xffff_ffff_ffff_fffeu64;
+priv const CAPS_SYS_IO_URING_SETUP: i64 = 425i64;
+priv const CAPS_URING_SUBMIT_ALL: u32 = 0x80u32;
+priv const CAPS_URING_TASKRUN_FLAG: u32 = 0x200u32;
+priv const CAPS_URING_SINGLE_ISSUER: u32 = 0x1000u32;
+priv const CAPS_URING_DEFER_TASKRUN: u32 = 0x2000u32;
+priv const CAPS_URING_NO_SQARRAY: u32 = 0x10000u32;
+priv const CAPS_MEMBARRIER_CMD_QUERY: i32 = 0i32;
+priv const CAPS_MEMBARRIER_PRIVATE_EXPEDITED: i64 = 8i64;
+
+@target(os: "linux")
+priv shareable extern service CapsLinux {
+    fn uring_setup(nr: i64, ...entries: u32, params_addr: u64) -> i64 fails { std.os.Errno } = "syscall";
+    fn membarrier(nr: i64, ...cmd: i32, flags: u32, cpu_id: i32) -> i64 fails { std.os.Errno } = "syscall";
+}
+
+@target(os: "macos")
+priv shareable extern service CapsDarwin {
+    fn dlsym(handle: u64, name: str) -> u64 = "dlsym";
+}
+
+priv fn caps_slice_ptr_u64(mut s: [u64]) -> u64 = @intrinsic("rt_slice_ptr");
+
+/// Result of probing one optional OS/kernel capability.
+/// `No` covers both absent features and transient probe resource exhaustion (`ENOMEM`, `EMFILE`,
+/// `ENFILE`). `Denied` covers explicit policy refusal (`EPERM`, `EACCES`).
+@derive(Copy, Eq, Show)
+pub enum std.sys.CapState {
+    Yes,
+    No,
+    Denied,
+}
+
+/// Optional platform capabilities with a live runtime probe (or OS-floor presence).
+@derive(Copy, Eq, Show)
+pub enum std.sys.Cap {
+    IoUring,
+    IoUringDeferTaskrun,
+    IoUringNoSqarray,
+    MembarrierPrivateExpedited,
+    Epoll,
+    Kqueue,
+    Iocp,
+    OsSyncWait,
+    WaitOnAddress,
+}
+
+/// Stable short key used by [[std.sys.CapSnapshot.format]].
+pub fn std.sys.Cap.name(c: std.sys.Cap) -> str {
+    match c {
+        std.sys.Cap.IoUring => "io_uring",
+        std.sys.Cap.IoUringDeferTaskrun => "io_uring_defer_taskrun",
+        std.sys.Cap.IoUringNoSqarray => "io_uring_no_sqarray",
+        std.sys.Cap.MembarrierPrivateExpedited => "membarrier_private_expedited",
+        std.sys.Cap.Epoll => "epoll",
+        std.sys.Cap.Kqueue => "kqueue",
+        std.sys.Cap.Iocp => "iocp",
+        std.sys.Cap.OsSyncWait => "os_sync_wait",
+        std.sys.Cap.WaitOnAddress => "wait_on_address",
+    }
+}
+
+/// Documented fallback when `c` is `No` or `Denied`.
+pub fn std.sys.Cap.fallback(c: std.sys.Cap) -> str {
+    match c {
+        std.sys.Cap.IoUring => "std.sys.Poll (epoll)",
+        std.sys.Cap.IoUringDeferTaskrun => "COOP_TASKRUN or epoll",
+        std.sys.Cap.IoUringNoSqarray => "1:1 sq_array indirection",
+        std.sys.Cap.MembarrierPrivateExpedited => "full barrier on every participating thread (e.g. SeqCst fences)",
+        std.sys.Cap.Epoll => "platform std.sys.Poll",
+        std.sys.Cap.Kqueue => "platform std.sys.Poll",
+        std.sys.Cap.Iocp => "WSAPoll",
+        std.sys.Cap.OsSyncWait => "platform wait/wake",
+        std.sys.Cap.WaitOnAddress => "platform wait/wake",
+    }
+}
+
+/// All capability variants in canonical index order.
+pub fn std.sys.cap_all() -> [std.sys.Cap; 9] {
+    [
+        std.sys.Cap.IoUring,
+        std.sys.Cap.IoUringDeferTaskrun,
+        std.sys.Cap.IoUringNoSqarray,
+        std.sys.Cap.MembarrierPrivateExpedited,
+        std.sys.Cap.Epoll,
+        std.sys.Cap.Kqueue,
+        std.sys.Cap.Iocp,
+        std.sys.Cap.OsSyncWait,
+        std.sys.Cap.WaitOnAddress,
+    ]
+}
+
+priv fn cap_index(c: std.sys.Cap) -> u64 {
+    match c {
+        std.sys.Cap.IoUring => 0u64,
+        std.sys.Cap.IoUringDeferTaskrun => 1u64,
+        std.sys.Cap.IoUringNoSqarray => 2u64,
+        std.sys.Cap.MembarrierPrivateExpedited => 3u64,
+        std.sys.Cap.Epoll => 4u64,
+        std.sys.Cap.Kqueue => 5u64,
+        std.sys.Cap.Iocp => 6u64,
+        std.sys.Cap.OsSyncWait => 7u64,
+        std.sys.Cap.WaitOnAddress => 8u64,
+    }
+}
+
+priv fn state_code(st: std.sys.CapState) -> u64 {
+    match st {
+        std.sys.CapState.No => 0u64,
+        std.sys.CapState.Yes => 1u64,
+        std.sys.CapState.Denied => 2u64,
+    }
+}
+
+priv fn state_from_code(code: u64) -> std.sys.CapState {
+    if code == 1u64 {
+        std.sys.CapState.Yes
+    } else if code == 2u64 {
+        std.sys.CapState.Denied
+    } else {
+        std.sys.CapState.No
+    }
+}
+
+priv fn state_word(st: std.sys.CapState) -> str {
+    match st {
+        std.sys.CapState.Yes => "yes",
+        std.sys.CapState.No => "no",
+        std.sys.CapState.Denied => "denied",
+    }
+}
+
+/// Compact 8-byte snapshot of all [[std.sys.Cap]] states (2 bits per capability: `0=no`, `1=yes`,
+/// `2=denied`). Capture once at startup with [[std.sys.caps_snapshot]] to avoid repeating probe
+/// syscalls on hot paths.
+@derive(Copy, Eq)
+pub struct std.sys.CapSnapshot {
+    priv bits: u64 = 0u64,
+}
+
+/// Snapshot with every capability set to `No`.
+pub fn std.sys.CapSnapshot.all_no() -> std.sys.CapSnapshot {
+    std.sys.CapSnapshot { bits: 0u64 }
+}
+
+/// Snapshot with every capability set to `Denied`.
+pub fn std.sys.CapSnapshot.all_denied() -> std.sys.CapSnapshot {
+    let s = std.sys.CapSnapshot { bits: 0u64 }
+    for c in std.sys.cap_all() { s.set(c, std.sys.CapState.Denied) }
+    s
+}
+
+/// Reads `c`'s state from `s`.
+@inline
+pub fn std.sys.CapSnapshot.get(s: std.sys.CapSnapshot, c: std.sys.Cap) -> std.sys.CapState {
+    let shift: u64 = cap_index(c) * 2u64
+    state_from_code((s.bits >> shift) & 3u64)
+}
+
+/// Sets `c`'s state in `s`.
+pub fn std.sys.CapSnapshot.set(mut s: std.sys.CapSnapshot, c: std.sys.Cap, st: std.sys.CapState) {
+    let shift: u64 = cap_index(c) * 2u64
+    let mask: u64 = 3u64 << shift
+    s.bits = (s.bits & (mask ^ 0xffff_ffff_ffff_ffffu64)) | (state_code(st) << shift)
+}
+
+/// Formats every capability as one space-separated `name=yes|no|denied` line for diagnostics and CI.
+pub fn std.sys.CapSnapshot.format(s: std.sys.CapSnapshot) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let all = std.sys.cap_all()
+    for i in 0u64..all.len() {
+        if i > 0u64 { out.push_byte(' ') }
+        let c = all[i]
+        out.push_str(c.name())
+        out.push_byte('=')
+        out.push_str(state_word(s.get(c)))
+    }
+    (out).to_str() ?? ""
+}
+
+priv fn probe_errno_state(code: i32) -> std.sys.CapState {
+    if code == std.os.EPERM || code == std.os.EACCES {
+        std.sys.CapState.Denied
+    } else {
+        std.sys.CapState.No
+    }
+}
+
+priv fn probe_uring_flags(flags: u32) -> std.sys.CapState {
+    if !std.os.linux() { return std.sys.CapState.No }
+    if !linux_io_uring_allowed() { return .No }
+    // `struct io_uring_params` is 120 bytes on Linux; `[u64; 16]` is 128 bytes, 8-byte aligned.
+    // `flags` sits at byte offset 8 (low 32 bits of `params[1]` on little-endian hosts).
+    let params: [u64; 16] = [0u64; 16]
+    params[1] = flags.to_u64()
+    let ptr: u64 = caps_slice_ptr_u64(mut params)
+    provide { CapsLinux } {
+        try {
+            let raw: i64 = CapsLinux.uring_setup(CAPS_SYS_IO_URING_SETUP, 1u32, ptr)?
+            if raw >= 0i64 {
+                let f: std.os.Fd = std.os.from_raw(raw.to_i32())
+                provide { std.os.Libc } { std.os.close_quiet(move f) }
+                std.sys.CapState.Yes
+            } else {
+                std.sys.CapState.No
+            }
+        } catch {
+            std.os.Errno { code } => probe_errno_state(code),
+        }
+    }
+}
+
+priv fn linux_membarrier_nr() -> Option<i64> {
+    match std.os.host_arch_raw() {
+        .Some(std.os.CpuArch.Aarch64) => Option.Some(283i64),
+        .Some(std.os.CpuArch.X86_64) => Option.Some(324i64),
+        .None => Option.None,
+    }
+}
+
+/// Checks whether the kernel advertises `MEMBARRIER_CMD_PRIVATE_EXPEDITED` via `QUERY`.
+/// Note: callers must still call `MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED` before issuing an
+/// expedited barrier, and command-specific seccomp filters may allow `QUERY` while denying
+/// registration.
+priv fn probe_membarrier_private_expedited() -> std.sys.CapState {
+    if !std.os.linux() { return std.sys.CapState.No }
+    if !linux_membarrier_allowed() { return .No }
+    let nr: i64 = match linux_membarrier_nr() {
+        .Some(n) => n,
+        .None => return std.sys.CapState.No,
+    }
+    provide { CapsLinux } {
+        try {
+            let rc: i64 = CapsLinux.membarrier(nr, CAPS_MEMBARRIER_CMD_QUERY, 0u32, 0i32)?
+            if rc >= 0i64 && (rc & CAPS_MEMBARRIER_PRIVATE_EXPEDITED) != 0i64 {
+                std.sys.CapState.Yes
+            } else {
+                std.sys.CapState.No
+            }
+        } catch {
+            std.os.Errno { code } => probe_errno_state(code),
+        }
+    }
+}
+
+priv fn probe_darwin_os_sync_wait() -> std.sys.CapState {
+    if !(std.os.target() is .MacOs) { return std.sys.CapState.No }
+    let fp: u64 = provide { CapsDarwin } {
+        CapsDarwin.dlsym(CAPS_DARWIN_RTLD_DEFAULT, "os_sync_wait_on_address")
+    }
+    if fp != 0u64 { std.sys.CapState.Yes } else { std.sys.CapState.No }
+}
+
+priv fn probe_live(cap: std.sys.Cap) -> std.sys.CapState {
+    match cap {
+        std.sys.Cap.IoUring => probe_uring_flags(0u32),
+        std.sys.Cap.IoUringDeferTaskrun => probe_uring_flags(
+            CAPS_URING_SINGLE_ISSUER | CAPS_URING_DEFER_TASKRUN | CAPS_URING_TASKRUN_FLAG | CAPS_URING_SUBMIT_ALL
+        ),
+        std.sys.Cap.IoUringNoSqarray => probe_uring_flags(CAPS_URING_NO_SQARRAY),
+        std.sys.Cap.MembarrierPrivateExpedited => probe_membarrier_private_expedited(),
+        std.sys.Cap.Epoll => if std.os.target() is .Linux { std.sys.CapState.Yes } else { std.sys.CapState.No },
+        std.sys.Cap.Kqueue => if std.os.target() is .MacOs { std.sys.CapState.Yes } else { std.sys.CapState.No },
+        std.sys.Cap.Iocp => if std.os.target() is .Windows { std.sys.CapState.Yes } else { std.sys.CapState.No },
+        std.sys.Cap.OsSyncWait => probe_darwin_os_sync_wait(),
+        std.sys.Cap.WaitOnAddress => if std.os.target() is .Windows { std.sys.CapState.Yes } else { std.sys.CapState.No },
+    }
+}
+
+/// Capability service for probing optional OS/kernel features.
+pub service std.sys.Caps default std.sys.Caps.Live {
+    fn query(cap: std.sys.Cap) -> std.sys.CapState;
+}
+
+/// Live host probe layer. Requires [[std.os.Libc]] (`.Ffi` capability) so pure `caps: []`
+/// packages cannot wire host `syscall`/`dlsym` probes without explicit authority (`Cap.Caps`
+/// is a derived bit, widened one-way from `Cap.Ffi` by `widen_derived_caps`). Each `query` runs its
+/// probe directly; call [[std.sys.caps_snapshot]] once at startup rather than in a hot loop.
+pub layer std.sys.Caps.Live: std.sys.Caps needs { std.os.Libc } {
+    fn query(cap: std.sys.Cap) -> std.sys.CapState { probe_live(cap) }
+}
+
+/// Test layer returning `No` for every capability (forces unavailable fallback paths).
+pub layer std.sys.Caps.Empty: std.sys.Caps {
+    fn query(cap: std.sys.Cap) -> std.sys.CapState {
+        let _ = cap
+        std.sys.CapState.No
+    }
+}
+
+/// Test layer returning `Denied` for every capability (forces seccomp/policy-denied fallback paths).
+pub layer std.sys.Caps.Denied: std.sys.Caps {
+    fn query(cap: std.sys.Cap) -> std.sys.CapState {
+        let _ = cap
+        std.sys.CapState.Denied
+    }
+}
+
+/// Probes every capability in [[std.sys.cap_all]] once and returns a compact [[std.sys.CapSnapshot]].
+pub fn std.sys.caps_snapshot() -> std.sys.CapSnapshot needs { std.sys.Caps } {
+    let snap = std.sys.CapSnapshot.all_no()
+    for c in std.sys.cap_all() { snap.set(c, std.sys.Caps.query(c)) }
+    snap
+}

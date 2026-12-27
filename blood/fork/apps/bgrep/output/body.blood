@@ -1,0 +1,549 @@
+/// Line-body lengths, capture/PCRE replacement expansion, max-column preview, and `--trim` rendering.
+namespace bgrep
+
+priv fn line_body_len(text: [u8]) -> u64 {
+    if text.len > 0 && text[text.len - 1] == NL { text.len - 1 } else { text.len }
+}
+
+/// Length of `text` without its record terminator (`fmt.term`, else `\n`; and `\r` under `--crlf`).
+priv fn line_body_len_opt(text: [u8], fmt: Format) -> u64 {
+    let n: u64 = text.len
+    if n > 0 && text[n - 1] == fmt.term { n -= 1 }
+    if fmt.crlf && n > 0 && text[n - 1] == 13u8 { n -= 1 }
+    n
+}
+
+priv fn exceeds_max_cols(text: [u8], max_columns: Option<u64>) -> bool {
+    match max_columns {
+        Option.Some(cap) => text.len > cap,
+        Option.None => false,
+    }
+}
+
+/// Collects leftmost-first byte `Captures` across `body` once per line when `tpl` names group > 0.
+priv fn line_captures_for(body: [u8], tpl: str, e: Engine) -> buf<regex.Captures> {
+    if regex.template_needs_captures(tpl) {
+        if e is Engine.Regex { matcher, .. } {
+            return regex.pike_captures_all_bytes_raw(matcher, body)
+        }
+    }
+    std.buf.new<regex.Captures>()
+}
+
+@inline
+priv fn pcre_tpl_is_ident(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn pcre_tpl_parse_index(key: str) -> Option<u64> {
+    if key.len == 0 { return .None }
+    let val: u64 = 0
+    for i in 0..key.len {
+        let b: u8 = key.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d: u64 = (b - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10 { return .None }
+        val = val * 10 + d
+    }
+    .Some(val)
+}
+
+@derive(Copy)
+pub struct PcreReplayCursor {
+    pub pos: u64 = 0,
+    pub has_last_ne: bool = false,
+    pub last_ne_end: u64 = 0,
+}
+
+priv fn pcre_replay_from(
+    m: regex.PcreMatcher,
+    body: [u8],
+    sm: Submatch,
+    mut cur: PcreReplayCursor,
+) -> Option<Vec<Option<regex.Span>>> {
+    while cur.pos <= sm.start {
+        match m.captures_at(body, cur.pos) {
+            Option.None => break,
+            Option.Some(cv) => {
+                if cv.len() == 0 { break }
+                let Option.Some(sp0) = cv[0] else { break }
+                let hi: u64 = if sp0.hi < sp0.lo { sp0.lo } else { sp0.hi }
+                if sp0.lo == hi {
+                    if cur.has_last_ne && sp0.lo == cur.last_ne_end {
+                        if cur.pos >= body.len { break }
+                        cur.pos += 1
+                        continue
+                    }
+                    let matched: bool = sp0.lo == sm.start && hi == sm.end
+                    let base: u64 = if hi > cur.pos { hi } else { cur.pos }
+                    cur.pos = if base < body.len { base + 1 } else { body.len + 1 }
+                    if matched { return .Some(cv) }
+                } else {
+                    let matched: bool = sp0.lo == sm.start && hi == sm.end
+                    cur.has_last_ne = true
+                    cur.last_ne_end = hi
+                    if hi > cur.pos {
+                        cur.pos = hi
+                    } else if cur.pos < body.len {
+                        cur.pos += 1
+                    } else {
+                        cur.pos = body.len + 1
+                    }
+                    if matched { return .Some(cv) }
+                }
+            },
+        }
+    }
+    .None
+}
+
+priv fn pcre_captures_for_span(
+    m: regex.PcreMatcher,
+    body: [u8],
+    sm: Submatch,
+    mut cur: PcreReplayCursor,
+) -> Option<Vec<Option<regex.Span>>> {
+    if !m.has_reset_start() {
+        let direct: Option<Vec<Option<regex.Span>>> = m.captures_at(body, sm.start)
+        if direct is Option.Some(cv) {
+            if cv.len() > 0 {
+                if cv[0] is Option.Some(sp0) {
+                    if sp0.lo == sm.start && sp0.hi == sm.end { return .Some(cv) }
+                }
+            }
+        }
+    }
+    // Exact scan-order replay for `\K` matches whose pre-reset prefix starts before `sm.start`.
+    // Resumes from `cur` in O(L) across ascending matches; falls back to `0` on any miss/reset.
+    let from_zero: bool = cur.pos == 0 || cur.pos > sm.start
+    if from_zero { cur = PcreReplayCursor {} }
+    match pcre_replay_from(m, body, sm, mut cur) {
+        .Some(cv) => return .Some(move cv),
+        .None => (),
+    }
+    if !from_zero {
+        cur = PcreReplayCursor {}
+        return pcre_replay_from(m, body, sm, mut cur)
+    }
+    .None
+}
+
+priv fn pcre_push_cap_ref(mut out: std.bytes.Bytes, body: [u8], sm: Submatch, m: regex.PcreMatcher, caps_opt: Option<Vec<Option<regex.Span>>>, key: str) {
+    let idx_opt: Option<u64> = match pcre_tpl_parse_index(key) {
+        Option.Some(n) => .Some(n),
+        Option.None => match m.capture_index(key) {
+            Option.Some(g) => .Some(g.to_u64()),
+            Option.None => .None,
+        },
+    }
+    if idx_opt is Option.Some(idx) {
+        if idx == 0 {
+            if sm.end <= body.len { std.bytes.Bytes.push_bytes(mut out, body[sm.start..sm.end]) }
+        } else if caps_opt is Option.Some(cv) {
+            if idx < cv.len() {
+                if cv[idx] is Option.Some(sp) {
+                    if sp.hi <= body.len && sp.lo <= sp.hi {
+                        std.bytes.Bytes.push_bytes(mut out, body[sp.lo..sp.hi])
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Expands `tpl` for one PCRE match using `PcreMatcher.captures_at` + named capture map,
+/// handling `$$`, `$0`, `$N`, `$name`, `${N}`, and `${name}` identically to `pkg/regex`.
+priv fn push_expanded_pcre_match(mut out: std.bytes.Bytes, body: [u8], sm: Submatch, m: regex.PcreMatcher, tpl: str, mut cur: PcreReplayCursor) {
+    let caps_opt: Option<Vec<Option<regex.Span>>> = pcre_captures_for_span(m, body, sm, mut cur)
+    let i: u64 = 0
+    while i < tpl.len {
+        let c: u8 = tpl.byte(i)
+        if c != '$' {
+            let start: u64 = i
+            while i < tpl.len && tpl.byte(i) != '$' { i += 1 }
+            std.bytes.Bytes.push_str(mut out, tpl[start..i])
+            continue
+        }
+        if i + 1 >= tpl.len { std.bytes.Bytes.push_byte(mut out, '$'); break }
+        let nxt: u8 = tpl.byte(i + 1)
+        if nxt == '$' { std.bytes.Bytes.push_byte(mut out, '$'); i += 2; continue }
+        if nxt == '{' {
+            let k: u64 = i + 2
+            while k < tpl.len && pcre_tpl_is_ident(tpl.byte(k)) { k += 1 }
+            if k > i + 2 && k < tpl.len && tpl.byte(k) == '}' {
+                pcre_push_cap_ref(mut out, body, sm, m, caps_opt, tpl[i + 2..k])
+                i = k + 1
+                continue
+            }
+            std.bytes.Bytes.push_byte(mut out, '$')
+            i += 1
+            continue
+        }
+        if pcre_tpl_is_ident(nxt) {
+            let k: u64 = i + 2
+            while k < tpl.len && pcre_tpl_is_ident(tpl.byte(k)) { k += 1 }
+            pcre_push_cap_ref(mut out, body, sm, m, caps_opt, tpl[i + 1..k])
+            i = k
+            continue
+        }
+        std.bytes.Bytes.push_byte(mut out, '$')
+        i += 1
+    }
+}
+
+/// Expands `tpl` for submatch `idx` (`sm`) over raw `body` bytes via `pkg/regex` or `PcreMatcher`,
+/// reusing `cur` across ascending matches so `\\K` replay stays linear.
+pub fn push_expanded_match_cur(mut out: std.bytes.Bytes, body: [u8], sm: Submatch, idx: u64, caps: buf<regex.Captures>, tpl: str, e: Engine, mut cur: PcreReplayCursor) {
+    if idx < caps.len() {
+        regex.expand_template_into(tpl, body, caps.get(idx), mut out)
+    } else if e is Engine.Pcre { matcher, .. } {
+        if regex.template_needs_captures(tpl) {
+            push_expanded_pcre_match(mut out, body, sm, matcher, tpl, mut cur)
+        } else {
+            regex.expand_template_into(tpl, body, regex.Captures.span(sm.start, sm.end), mut out)
+        }
+    } else {
+        regex.expand_template_into(tpl, body, regex.Captures.span(sm.start, sm.end), mut out)
+    }
+}
+
+priv fn push_line_term(mut out: std.bytes.Bytes, fmt: Format) {
+    if fmt.crlf { std.bytes.Bytes.push_byte(mut out, 13u8) }
+    std.bytes.Bytes.push_byte(mut out, fmt.term)
+}
+
+priv fn finish_line_nl(mut out: std.bytes.Bytes, text: [u8], fmt: Format) {
+    if text.len == 0 || text[text.len - 1] != fmt.term {
+        push_line_term(mut out, fmt)
+    }
+}
+
+priv fn push_omitted_line(mut out: std.bytes.Bytes, kind: LineKind, match_count: u64, fmt: Format) {
+    if kind is LineKind.Match {
+        if match_count > 0 {
+            std.bytes.Bytes.push_str(mut out, "[Omitted long line with ")
+            push_num(mut out, match_count)
+            std.bytes.Bytes.push_str(mut out, " matches]")
+        } else {
+            std.bytes.Bytes.push_str(mut out, "[Omitted long matching line]")
+        }
+    } else {
+        std.bytes.Bytes.push_str(mut out, "[Omitted long context line]")
+    }
+    push_line_term(mut out, fmt)
+}
+
+/// Byte offset of at most `max_col` UTF-8 scalars in `body`, always landing on a UTF-8 boundary
+/// (matching ripgrep's `--max-columns-preview` truncation semantics).
+priv fn preview_cut_pos(body: [u8], max_col: u64) -> u64 {
+    let pos: u64 = 0
+    let chars: u64 = 0
+    while pos < body.len && chars < max_col {
+        let b: u8 = body[pos]
+        if b < 128u8 {
+            pos += 1
+        } else {
+            let dec: DecodedScalar = decode_utf8_at(body, pos)
+            pos += if dec.width > 0 { dec.width } else { 1 }
+            if pos > body.len { pos = body.len }
+        }
+        chars += 1
+    }
+    pos
+}
+
+priv fn push_preview_suffix(mut out: std.bytes.Bytes, omitted_matches: Option<u64>, fmt: Format) {
+    match omitted_matches {
+        Option.Some(rem) => {
+            std.bytes.Bytes.push_str(mut out, " [... ")
+            push_num(mut out, rem)
+            if rem == 1 {
+                std.bytes.Bytes.push_str(mut out, " more match]")
+            } else {
+                std.bytes.Bytes.push_str(mut out, " more matches]")
+            }
+        },
+        Option.None => std.bytes.Bytes.push_str(mut out, " [... omitted end of long line]"),
+    }
+    push_line_term(mut out, fmt)
+}
+
+/// Renders a truncated `--max-columns-preview` line body with clipped ANSI highlights and exact
+/// ripgrep suffix (`[... omitted end of long line]` or `[... N more match(es)]`).
+priv fn push_preview_body(mut out: std.bytes.Bytes, body: [u8], subs: [Submatch], kind: LineKind, fmt: Format, max_col: u64) {
+    let cut: u64 = preview_cut_pos(body, max_col)
+    let head: [u8] = body[0..cut]
+    if (kind is LineKind.Context) || subs.len == 0 {
+        std.bytes.Bytes.push_bytes(mut out, head)
+        push_preview_suffix(mut out, .None, fmt)
+        return
+    }
+    let rem: u64 = 0
+    for k in 0..subs.len {
+        if subs[k].start >= cut { rem += 1 }
+    }
+    if fmt.has_match_color() {
+        let at: u64 = 0
+        let k: u64 = 0
+        while k < subs.len {
+            let sm: Submatch = subs[k]
+            if sm.start >= cut { break }
+            let hi: u64 = if sm.end > cut { cut } else { sm.end }
+            if hi <= sm.start { k += 1; continue }
+            if sm.start > at { std.bytes.Bytes.push_bytes(mut out, head[at..sm.start]) }
+            let run_start: u64 = sm.start
+            let run_end: u64 = hi
+            k += 1
+            while k < subs.len {
+                let nxt: Submatch = subs[k]
+                if nxt.start >= cut { break }
+                let nhi: u64 = if nxt.end > cut { cut } else { nxt.end }
+                if nhi <= nxt.start { k += 1; continue }
+                if nxt.start == run_end {
+                    run_end = nhi
+                    k += 1
+                } else {
+                    break
+                }
+            }
+            push_color_open(mut out, fmt.colors.matched)
+            std.bytes.Bytes.push_bytes(mut out, head[run_start..run_end])
+            std.bytes.Bytes.push_str(mut out, ANSI_RESET)
+            at = run_end
+        }
+        if at < cut { std.bytes.Bytes.push_bytes(mut out, head[at..cut]) }
+    } else {
+        std.bytes.Bytes.push_bytes(mut out, head)
+    }
+    push_preview_suffix(mut out, .Some(rem), fmt)
+}
+
+@inline
+priv fn is_trim_ws(b: u8) -> bool { b == ' ' || (b >= '\t' && b <= '\r') }
+
+/// `v` without leading ASCII whitespace (`--trim`, applied to one printed span).
+priv fn ltrim_ascii_ws(v: [u8]) -> [u8] {
+    let i: u64 = 0
+    while i < v.len && is_trim_ws(v[i]) { i += 1 }
+    v[i..v.len]
+}
+
+/// Writes a line body, trimming leading ASCII whitespace first under `--trim` (submatch spans
+/// shift with the text so highlighting stays aligned).
+priv fn push_line_body(mut out: std.bytes.Bytes, text: [u8], subs: [Submatch], kind: LineKind, fmt: Format, replace: Option<str>, e: Engine) {
+    if !fmt.trim {
+        return push_line_body_trimmed(mut out, text, subs, kind, fmt, replace, e)
+    }
+    if replace is Option.Some(tpl) && subs.len > 0 {
+        return push_replaced_line_trimmed(mut out, text, subs, kind, fmt, tpl, e)
+    }
+    let body_end: u64 = line_body_len_opt(text, fmt)
+    let cut: u64 = 0
+    while cut < body_end && is_trim_ws(text[cut]) { cut += 1 }
+    if cut == 0 {
+        return push_line_body_trimmed(mut out, text, subs, kind, fmt, replace, e)
+    }
+    let shifted: Vec<Submatch> = shift_submatches(subs, cut)
+    push_line_body_trimmed(mut out, text[cut..text.len], shifted.view_of(), kind, fmt, replace, e)
+}
+
+priv fn replace_line_with_spans(
+    body: [u8], subs: [Submatch], caps: buf<regex.Captures>, tpl: str, e: Engine,
+) -> (std.bytes.Bytes, Vec<Submatch>) {
+    let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len + tpl.len)
+    let rep_subs: Vec<Submatch> = Vec.with_capacity(subs.len)
+    let at: u64 = 0
+    let pcre_cur: PcreReplayCursor = PcreReplayCursor {}
+    for k in 0..subs.len {
+        let sm: Submatch = subs[k]
+        if sm.start > at { std.bytes.Bytes.push_bytes(mut plain, body[at..sm.start]) }
+        let rs: u64 = plain.len()
+        push_expanded_match_cur(mut plain, body, sm, k, caps, tpl, e, mut pcre_cur)
+        rep_subs.push(Submatch { start: rs, end: plain.len() })
+        at = sm.end
+    }
+    if at < body.len { std.bytes.Bytes.push_bytes(mut plain, body[at..body.len]) }
+    (plain, rep_subs)
+}
+
+/// Appends `body` with each non-empty `subs` range highlighted when match color is enabled.
+/// `subs` must be sorted, non-overlapping, and bounded by `body.len`.
+priv fn push_colored_spans(mut out: std.bytes.Bytes, body: [u8], subs: [Submatch], fmt: Format) {
+    if !fmt.has_match_color() {
+        std.bytes.Bytes.push_bytes(mut out, body)
+        return
+    }
+    let at: u64 = 0
+    for k in 0..subs.len {
+        let sm: Submatch = subs[k]
+        if sm.start > at { std.bytes.Bytes.push_bytes(mut out, body[at..sm.start]) }
+        if sm.end > sm.start {
+            push_color_open(mut out, fmt.colors.matched)
+            std.bytes.Bytes.push_bytes(mut out, body[sm.start..sm.end])
+            std.bytes.Bytes.push_str(mut out, ANSI_RESET)
+        }
+        at = sm.end
+    }
+    if at < body.len { std.bytes.Bytes.push_bytes(mut out, body[at..body.len]) }
+}
+
+/// Writes a `-r` replaced line under `--trim`: replacement runs over the original untrimmed body
+/// (so `^\s+(\w+)` captures still see the indentation), then leading ASCII whitespace is removed
+/// from the result, matching `rg --trim -r`.
+priv fn push_replaced_line_trimmed(
+    mut out: std.bytes.Bytes, text: [u8], subs: [Submatch], kind: LineKind, fmt: Format, tpl: str, e: Engine,
+) {
+    let body: [u8] = text[0..line_body_len_opt(text, fmt)]
+    let suffix: [u8] = text[body.len..text.len]
+    let caps: buf<regex.Captures> = line_captures_for(body, tpl, e)
+    let (plain, rep_subs) = replace_line_with_spans(body, subs, caps, tpl, e)
+    let pv_all: [u8] = plain.view_of()
+    let cut: u64 = 0
+    while cut < pv_all.len && is_trim_ws(pv_all[cut]) { cut += 1 }
+    let pv: [u8] = pv_all[cut..pv_all.len]
+    let adj: Vec<Submatch> = shift_submatches(rep_subs.view_of(), cut)
+    if fmt.max_columns is Option.Some(max_col) {
+        if pv.len + suffix.len > max_col {
+            if fmt.max_columns_preview {
+                push_preview_body(mut out, pv, adj.view_of(), kind, fmt, max_col)
+            } else {
+                push_omitted_line(mut out, kind, subs.len, fmt)
+            }
+            return
+        }
+    }
+    push_colored_spans(mut out, pv, adj.view_of(), fmt)
+    if suffix.len > 0 { std.bytes.Bytes.push_bytes(mut out, suffix) }
+    finish_line_nl(mut out, suffix, fmt)
+}
+
+/// Writes a line's bytes with optional `-M` omission, optional `-r` replacement, and optional
+/// bold-red match highlighting, ending with a newline (or `\r\n` under `--crlf`) when needed.
+priv fn push_line_body_trimmed(mut out: std.bytes.Bytes, text: [u8], subs: [Submatch], kind: LineKind, fmt: Format, replace: Option<str>, e: Engine) {
+    match replace {
+        Option.Some(tpl) => {
+            if subs.len == 0 {
+                if fmt.max_columns is Option.Some(max_col) {
+                    if text.len > max_col {
+                        if fmt.max_columns_preview {
+                            push_preview_body(mut out, text[0..line_body_len_opt(text, fmt)], subs, kind, fmt, max_col)
+                        } else {
+                            push_omitted_line(mut out, kind, 0, fmt)
+                        }
+                        return
+                    }
+                }
+                std.bytes.Bytes.push_bytes(mut out, text)
+                finish_line_nl(mut out, text, fmt)
+                return
+            }
+            let body: [u8] = text[0..line_body_len_opt(text, fmt)]
+            let suffix: [u8] = text[body.len..text.len]
+            let nl_len: u64 = suffix.len
+            let caps: buf<regex.Captures> = line_captures_for(body, tpl, e)
+            let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+            if fmt.max_columns is Option.Some(max_col) {
+                let (plain, rep_subs) = replace_line_with_spans(body, subs, caps, tpl, e)
+                if plain.len() + nl_len > max_col {
+                    if fmt.max_columns_preview {
+                        push_preview_body(mut out, plain.view_of(), rep_subs.view_of(), kind, fmt, max_col)
+                    } else {
+                        push_omitted_line(mut out, kind, subs.len, fmt)
+                    }
+                } else {
+                    push_colored_spans(mut out, plain.view_of(), rep_subs.view_of(), fmt)
+                    if suffix.len > 0 { std.bytes.Bytes.push_bytes(mut out, suffix) }
+                    finish_line_nl(mut out, suffix, fmt)
+                }
+                return
+            }
+            let mcol: bool = fmt.has_match_color()
+            let at: u64 = 0
+            let in_color: bool = false
+            let pcre_cur: PcreReplayCursor = PcreReplayCursor {}
+            for k in 0..subs.len {
+                let sm: Submatch = subs[k]
+                if sm.start > at {
+                    if in_color { std.bytes.Bytes.push_str(mut out, ANSI_RESET); in_color = false }
+                    std.bytes.Bytes.push_bytes(mut out, body[at..sm.start])
+                }
+                if mcol {
+                    tmp.clear()
+                    push_expanded_match_cur(mut tmp, body, sm, k, caps, tpl, e, mut pcre_cur)
+                    if tmp.len() > 0 {
+                        if !in_color { push_color_open(mut out, fmt.colors.matched); in_color = true }
+                        std.bytes.Bytes.push_bytes(mut out, tmp.view_of())
+                    }
+                } else {
+                    push_expanded_match_cur(mut out, body, sm, k, caps, tpl, e, mut pcre_cur)
+                }
+                at = sm.end
+            }
+            if in_color { std.bytes.Bytes.push_str(mut out, ANSI_RESET) }
+            if at < body.len { std.bytes.Bytes.push_bytes(mut out, body[at..body.len]) }
+            if suffix.len > 0 { std.bytes.Bytes.push_bytes(mut out, suffix) }
+            finish_line_nl(mut out, suffix, fmt)
+        },
+        Option.None => {
+            if fmt.max_columns is Option.Some(max_col) {
+                if text.len > max_col {
+                    if fmt.max_columns_preview {
+                        let body: [u8] = text[0..line_body_len_opt(text, fmt)]
+                        push_preview_body(mut out, body, subs, kind, fmt, max_col)
+                    } else {
+                        push_omitted_line(mut out, kind, subs.len, fmt)
+                    }
+                    return
+                }
+            }
+            let hcol: bool = (kind is LineKind.Match) && fmt.has_highlight_color()
+            let mcol: bool = fmt.has_match_color()
+            if (mcol && subs.len > 0) || hcol {
+                let body_end: u64 = if hcol { line_body_len_opt(text, fmt) } else { text.len }
+                if hcol { push_color_open(mut out, fmt.colors.highlight) }
+                let at: u64 = 0
+                let k: u64 = 0
+                while mcol && k < subs.len {
+                    let sm: Submatch = subs[k]
+                    if sm.end <= sm.start || sm.end > body_end {
+                        k += 1
+                        continue
+                    }
+                    if sm.start > at { std.bytes.Bytes.push_bytes(mut out, text[at..sm.start]) }
+                    let run_start: u64 = sm.start
+                    let run_end: u64 = sm.end
+                    k += 1
+                    while k < subs.len {
+                        let nxt: Submatch = subs[k]
+                        if nxt.end <= nxt.start || nxt.end > body_end {
+                            k += 1
+                            continue
+                        }
+                        if nxt.start == run_end {
+                            run_end = nxt.end
+                            k += 1
+                        } else {
+                            break
+                        }
+                    }
+                    push_color_open(mut out, fmt.colors.matched)
+                    std.bytes.Bytes.push_bytes(mut out, text[run_start..run_end])
+                    if hcol {
+                        push_color_open(mut out, fmt.colors.highlight)
+                    } else {
+                        std.bytes.Bytes.push_str(mut out, ANSI_RESET)
+                    }
+                    at = run_end
+                }
+                if at < body_end { std.bytes.Bytes.push_bytes(mut out, text[at..body_end]) }
+                if hcol {
+                    std.bytes.Bytes.push_str(mut out, ANSI_RESET)
+                    if body_end < text.len { std.bytes.Bytes.push_bytes(mut out, text[body_end..text.len]) }
+                }
+            } else {
+                std.bytes.Bytes.push_bytes(mut out, text)
+            }
+            finish_line_nl(mut out, text, fmt)
+        },
+    }
+}

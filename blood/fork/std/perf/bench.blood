@@ -1,0 +1,655 @@
+/// Closure-free micro-benchmark cursor (`while b.step() { ... }` or `while b.step_hw(hw) { ... }`),
+/// pure summary statistics, and canonical JSON reporting (`BenchReport.to_json`). Use
+/// `std.{u8..f64,bool}.black_box` to prevent dead-code elimination of computed checksums.
+namespace std.perf;
+
+/// The one iteration bound calibrated and fixed batches share: 16,777,216 iterations. It is
+/// `BenchConfig.max_batch_iters`'s default, and `sanitize_config` clamps both fields to it, so
+/// `std.u64.MAX` in either one cannot turn a benchmark into an endless loop.
+pub const BENCH_MAX_FIXED_BATCH_ITERS: u64 = 16_777_216u64;
+
+/// Tuning parameters for `Bencher`'s calibration, warmup, and timed measurement batches.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.perf.BenchConfig {
+    /// Target wall-clock duration for each timed batch in nanoseconds (default: 5 ms).
+    target_batch_ns: u64 = 5_000_000u64,
+    /// Number of warmup batches run after calibration and before recording (default: 3,
+    /// clamped to `0..=BENCH_MAX_WARMUP_BATCHES`).
+    warmup_batches: u64 = 3u64,
+    /// Number of timed batches to record (default: 15).
+    samples: u64 = 15u64,
+    /// Upper bound on iterations per batch during auto-calibration (default and ceiling:
+    /// `BENCH_MAX_FIXED_BATCH_ITERS`).
+    max_batch_iters: u64 = BENCH_MAX_FIXED_BATCH_ITERS,
+    /// When `Some`, skips auto-calibration and runs this many iterations per batch (clamped to
+    /// `1..=BENCH_MAX_FIXED_BATCH_ITERS`).
+    fixed_batch_iters: Option<u64> = Option<u64>.None,
+    /// Optional bytes processed per iteration, enabling SI `mb_per_sec` in `BenchReport`.
+    bytes_per_iter: Option<u64> = Option<u64>.None,
+}
+
+pub fn std.perf.BenchConfig.default() -> std.perf.BenchConfig {
+    std.perf.BenchConfig {}
+}
+
+/// Summary statistics over timed benchmark batches (all rates in nanoseconds per iteration).
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct std.perf.BenchStats {
+    samples: u64,
+    iters_per_sample: u64,
+    total_iters: u64,
+    total_ns: u64,
+    min_ns_per_iter: f64,
+    median_ns_per_iter: f64,
+    mean_ns_per_iter: f64,
+    p95_ns_per_iter: f64,
+    max_ns_per_iter: f64,
+    allocs_per_iter: f64,
+    heap_bytes_per_iter: f64 = 0.0,
+    buffer_copies_per_iter: f64 = 0.0,
+}
+
+/// Median per-iteration hardware counter deltas across timed batches.
+/// Counters unavailable on the host remain `Option.None` (`null` in JSON), never `0`.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct std.perf.BenchHwStats {
+    instr_per_iter: Option<f64>,
+    cycles_per_iter: Option<f64>,
+    branch_misses_per_iter: Option<f64>,
+    cache_misses_per_iter: Option<f64>,
+}
+
+/// Presentation-free benchmark report emitted by `Bencher.finish`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct std.perf.BenchReport {
+    name: str,
+    stats: std.perf.BenchStats,
+    bytes_per_iter: Option<u64>,
+    mb_per_sec: Option<f64>,
+    hw: Option<std.perf.BenchHwStats>,
+    rss_bytes: Option<u64>,
+    peak_rss_bytes: Option<u64>,
+    checksum: u64 = 0u64,
+    batch_ns: Vec<u64> = [],
+}
+
+/// Encodes `r` as canonical RFC 8259 JSON with zero ANSI or chart formatting.
+pub fn std.perf.BenchReport.to_json(r: std.perf.BenchReport) -> str {
+    std.json.encode<std.perf.BenchReport>(r)
+}
+
+/// One benchmark sample record compatible with `bbench --ingest-jsonl`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct std.perf.BenchSample {
+    name: str,
+    wall_ns: u64,
+    round: Option<u64> = Option.None,
+    seq: Option<u64> = Option.None,
+    exit_code: Option<i32> = Option.None,
+    stdout_bytes: Option<u64> = Option.None,
+    digest: Option<str> = Option.None,
+    peak_rss_bytes: Option<u64> = Option.None,
+    instructions: Option<u64> = Option.None,
+    cycles: Option<u64> = Option.None,
+    branch_misses: Option<u64> = Option.None,
+    hw_time_enabled: Option<u64> = Option.None,
+    hw_time_running: Option<u64> = Option.None,
+    bytes: Option<u64> = Option.None,
+    coded_bytes: Option<u64> = Option.None,
+}
+
+/// Copies the hardware PMU counter fields and residency times from `hw` into `s`.
+pub fn std.perf.BenchSample.with_hw(move s: std.perf.BenchSample, hw: std.perf.HwSample) -> std.perf.BenchSample {
+    std.perf.BenchSample {
+        instructions: hw.instructions,
+        cycles: hw.cycles,
+        branch_misses: hw.branch_misses,
+        hw_time_enabled: hw.time_enabled,
+        hw_time_running: hw.time_running,
+        ..s
+    }
+}
+
+/// Encodes `s` as a single compact RFC 8259 JSON line for `bbench --ingest-jsonl`.
+pub fn std.perf.BenchSample.to_json(s: std.perf.BenchSample) -> str {
+    std.json.encode<std.perf.BenchSample>(s)
+}
+
+@overflow(trap)
+priv fn median_sorted_u64(sorted: [u64]) -> f64 {
+    let n: u64 = sorted.len
+    if n == 0u64 {
+        0.0
+    } else if (n & 1u64) == 1u64 {
+        sorted[n / 2u64].to_f64()
+    } else {
+        (sorted[n / 2u64 - 1u64].to_f64() + sorted[n / 2u64].to_f64()) * 0.5
+    }
+}
+
+/// Nearest-rank 95th percentile index (`ceil(0.95 * n) - 1`), overflow-safe for all `n >= 1`.
+@overflow(trap)
+priv fn p95_index(n: u64) -> u64 requires n >= 1u64 {
+    let rank: u64 = (n / 100u64) * 95u64 + ((n % 100u64) * 95u64 + 99u64) / 100u64
+    if rank == 0u64 { 0u64 } else if rank > n { n - 1u64 } else { rank - 1u64 }
+}
+
+@overflow(trap)
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
+}
+
+@overflow(trap)
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    mul_checked_u64(a, b) ?? U64_MAX
+}
+
+@overflow(trap)
+priv fn sub_sat_u64(end: u64, start: u64) -> u64 {
+    if end >= start { end - start } else { 0u64 }
+}
+
+/// Mean per-iteration count over the first `batches` entries of `vals`. A shorter slice averages
+/// only the counts it holds and a longer one ignores the extras, so the divisor is always the
+/// number of counts summed, never a batch count that slice does not describe.
+@overflow(trap)
+priv fn mean_count_per_iter(batches: u64, vals: [u64], iters_per_sample: u64) -> f64 {
+    let m: u64 = if batches < vals.len() { batches } else { vals.len() }
+    if m == 0u64 || iters_per_sample == 0u64 {
+        return 0.0
+    }
+    let sum_f: f64 = 0.0
+    for i in 0..m {
+        sum_f = sum_f + vals[i].to_f64()
+    }
+    sum_f / (m.to_f64() * iters_per_sample.to_f64())
+}
+
+/// Pure summary of batch elapsed nanoseconds and allocation counts.
+@overflow(trap)
+pub fn std.perf.BenchStats.from_batches(
+    batch_ns: [u64],
+    batch_allocs: [u64],
+    iters_per_sample: u64,
+) -> std.perf.BenchStats {
+    let n: u64 = batch_ns.len
+    if n == 0u64 || iters_per_sample == 0u64 {
+        return std.perf.BenchStats {
+            samples: 0u64,
+            iters_per_sample,
+            total_iters: 0u64,
+            total_ns: 0u64,
+            min_ns_per_iter: 0.0,
+            median_ns_per_iter: 0.0,
+            mean_ns_per_iter: 0.0,
+            p95_ns_per_iter: 0.0,
+            max_ns_per_iter: 0.0,
+            allocs_per_iter: 0.0,
+        }
+    }
+    let sorted: Vec<u64> = Vec.with_capacity<u64>(n)
+    let total_ns: u64 = 0u64
+    let sum_ns_f: f64 = 0.0
+    for i in 0..n {
+        let v: u64 = batch_ns[i]
+        sorted.push(v)
+        total_ns = sat_add_u64(total_ns, v)
+        sum_ns_f = sum_ns_f + v.to_f64()
+    }
+    sorted.sort_u64()
+    let ips_f: f64 = iters_per_sample.to_f64()
+    let sv: [u64] = sorted.view_of()
+    std.perf.BenchStats {
+        samples: n,
+        iters_per_sample,
+        total_iters: sat_mul_u64(n, iters_per_sample),
+        total_ns,
+        min_ns_per_iter: sv[0].to_f64() / ips_f,
+        median_ns_per_iter: median_sorted_u64(sv) / ips_f,
+        mean_ns_per_iter: sum_ns_f / (n.to_f64() * ips_f),
+        p95_ns_per_iter: sv[p95_index(n)].to_f64() / ips_f,
+        max_ns_per_iter: sv[n - 1u64].to_f64() / ips_f,
+        allocs_per_iter: mean_count_per_iter(n, batch_allocs, iters_per_sample),
+    }
+}
+
+@overflow(trap)
+priv fn hw_median_per_iter(mut vals: Vec<u64>, iters_per_sample: u64) -> Option<f64> {
+    if vals.len() == 0u64 || iters_per_sample == 0u64 {
+        return .None
+    }
+    vals.sort_u64()
+    Option.Some(median_sorted_u64(vals.view_of()) / iters_per_sample.to_f64())
+}
+
+/// Pure median per-iteration summary across batch `HwSample` deltas.
+/// Returns `None` when no counter had any valid reading.
+@overflow(trap)
+pub fn std.perf.BenchHwStats.from_samples(
+    samples: [std.perf.HwSample],
+    iters_per_sample: u64,
+) -> Option<std.perf.BenchHwStats> {
+    if samples.len == 0u64 || iters_per_sample == 0u64 {
+        return .None
+    }
+    let insts: Vec<u64> = Vec.new<u64>()
+    let cycs: Vec<u64> = Vec.new<u64>()
+    let brm: Vec<u64> = Vec.new<u64>()
+    let cm: Vec<u64> = Vec.new<u64>()
+    for i in 0..samples.len {
+        let s: std.perf.HwSample = samples[i]
+        if s.instructions is .Some(value) { insts.push(value) }
+        if s.cycles is .Some(value) { cycs.push(value) }
+        if s.branch_misses is .Some(value) { brm.push(value) }
+        if s.cache_misses is .Some(value) { cm.push(value) }
+    }
+    let out: std.perf.BenchHwStats = std.perf.BenchHwStats {
+        instr_per_iter: hw_median_per_iter(mut insts, iters_per_sample),
+        cycles_per_iter: hw_median_per_iter(mut cycs, iters_per_sample),
+        branch_misses_per_iter: hw_median_per_iter(mut brm, iters_per_sample),
+        cache_misses_per_iter: hw_median_per_iter(mut cm, iters_per_sample),
+    }
+    if out.instr_per_iter is Option.Some
+        || out.cycles_per_iter is Option.Some
+        || out.branch_misses_per_iter is Option.Some
+        || out.cache_misses_per_iter is Option.Some
+    {
+        Option.Some(out)
+    } else {
+        Option.None
+    }
+}
+
+/// Computes SI throughput in MB/s (`1 MB = 1,000,000 bytes`) from `bytes_per_iter` and median
+/// `ns/iter`. Returns `None` if `bytes_per_iter` is unset, `median_ns_per_iter <= 0.0` (including
+/// NaN), or the quotient is not finite: JSON writes `Infinity`/`NaN` as `null`, so every `Some`
+/// here is a number a reader can trust.
+priv fn compute_mb_per_sec(bytes_per_iter: Option<u64>, median_ns_per_iter: f64) -> Option<f64> {
+    match bytes_per_iter {
+        .Some(value) =>
+            if median_ns_per_iter > 0.0 && median_ns_per_iter.is_finite() {
+                let mb: f64 = (value.to_f64() * 1000.0) / median_ns_per_iter
+                if mb.is_finite() {
+                    Option.Some(mb)
+                } else {
+                    Option.None
+                }
+            } else {
+                Option.None
+            },
+        .None => Option.None,
+    }
+}
+
+@derive(Copy)
+priv enum BenchPhase {
+    Init,
+    Calibrate { batch: u64, start_ns: u64 },
+    Warmup { batch_iters: u64, left: u64 },
+    Measure {
+        batch_iters: u64,
+        batches_done: u64,
+        start_ns: u64,
+        start_allocs: u64,
+        start_heap_bytes: u64,
+        start_buffer_copies: u64,
+        start_hw: std.perf.HwSample,
+    },
+    Done { batch_iters: u64 },
+}
+
+/// Closure-free micro-benchmark cursor driven by `while b.step() { ... }` (or `while b.step_hw(hw)`
+/// to record hardware PMU counters using a caller-owned linear `HwCounters` handle).
+/// Code before the first step call is untimed setup; views, `mut` borrows, and `fails` propagation
+/// work directly in the loop body. Owns zero OS descriptors.
+pub struct std.perf.Bencher {
+    priv rem: u64,
+    priv name: str,
+    priv cfg: std.perf.BenchConfig,
+    priv bytes_per_iter: Option<u64>,
+    priv phase: BenchPhase,
+    priv batch_ns: Vec<u64>,
+    priv batch_allocs: Vec<u64>,
+    priv batch_heap_bytes: Vec<u64>,
+    priv batch_buffer_copies: Vec<u64>,
+    priv batch_hw: Vec<std.perf.HwSample>,
+}
+
+/// Upper bound on timed sample vectors pre-allocated by `Bencher.with_config`, preventing OOM
+/// from bogus `BenchConfig.samples` values.
+pub const BENCH_MAX_SAMPLES: u64 = 100_000u64;
+
+/// Upper bound on warmup batches accepted by `Bencher.with_config`, so `std.u64.MAX` cannot turn
+/// warmup into an endless loop. Zero still disables warmup.
+pub const BENCH_MAX_WARMUP_BATCHES: u64 = 10_000u64;
+
+/// One fixed batch's iteration count clamped to `1..=BENCH_MAX_FIXED_BATCH_ITERS`: zero still runs
+/// one iteration, and a count past the cap runs the cap.
+priv fn clamp_fixed_batch_iters(want: u64) -> u64 {
+    if want == 0u64 { 1u64 } else if want > BENCH_MAX_FIXED_BATCH_ITERS { BENCH_MAX_FIXED_BATCH_ITERS } else { want }
+}
+
+@overflow(trap)
+priv fn sanitize_config(cfg: std.perf.BenchConfig) -> std.perf.BenchConfig {
+    let samples: u64 = if cfg.samples == 0u64 {
+        1u64
+    } else if cfg.samples > BENCH_MAX_SAMPLES {
+        BENCH_MAX_SAMPLES
+    } else {
+        cfg.samples
+    }
+    let max_bi: u64 = if cfg.max_batch_iters == 0u64 {
+        1u64
+    } else if cfg.max_batch_iters > BENCH_MAX_FIXED_BATCH_ITERS {
+        BENCH_MAX_FIXED_BATCH_ITERS
+    } else {
+        cfg.max_batch_iters
+    }
+    let target: u64 = if cfg.target_batch_ns == 0u64 { 1_000_000u64 } else { cfg.target_batch_ns }
+    let fixed: Option<u64> = match cfg.fixed_batch_iters {
+        .Some(value) => Option.Some(clamp_fixed_batch_iters(value)),
+        .None => Option.None,
+    }
+    let warmup: u64 = if cfg.warmup_batches > BENCH_MAX_WARMUP_BATCHES {
+        BENCH_MAX_WARMUP_BATCHES
+    } else {
+        cfg.warmup_batches
+    }
+    std.perf.BenchConfig {
+        target_batch_ns: target,
+        warmup_batches: warmup,
+        samples,
+        max_batch_iters: max_bi,
+        fixed_batch_iters: fixed,
+        bytes_per_iter: cfg.bytes_per_iter,
+    }
+}
+
+/// Creates a `Bencher` with default config (`5 ms` target batch, `3` warmup, `15` timed samples).
+pub fn std.perf.Bencher.new(name: str) -> std.perf.Bencher {
+    std.perf.Bencher.with_config(name, std.perf.BenchConfig.default())
+}
+
+/// Creates a `Bencher` with explicit `cfg`, pre-reserving sample vectors so batch recording does
+/// not reallocate mid-benchmark.
+pub fn std.perf.Bencher.with_config(name: str, cfg: std.perf.BenchConfig) -> std.perf.Bencher {
+    let clean: std.perf.BenchConfig = sanitize_config(cfg)
+    let bpi: Option<u64> = clean.bytes_per_iter
+    std.perf.Bencher {
+        rem: 0u64,
+        name: name.clone(),
+        cfg: clean,
+        bytes_per_iter: bpi,
+        phase: BenchPhase.Init,
+        batch_ns: Vec.with_capacity<u64>(clean.samples),
+        batch_allocs: Vec.with_capacity<u64>(clean.samples),
+        batch_heap_bytes: Vec.with_capacity<u64>(clean.samples),
+        batch_buffer_copies: Vec.with_capacity<u64>(clean.samples),
+        batch_hw: Vec.with_capacity<std.perf.HwSample>(clean.samples),
+    }
+}
+
+/// Sets bytes processed per iteration (e.g. after untimed fixture setup computes input size).
+pub fn std.perf.Bencher.set_bytes_per_iter(mut b: std.perf.Bencher, bytes: u64) {
+    b.bytes_per_iter = Option<u64>.Some(bytes)
+}
+
+@overflow(trap)
+priv fn next_calibration_batch(batch: u64, elapsed_ns: u64, target_ns: u64, max_iters: u64) -> u64 {
+    let mult: u64 = if elapsed_ns <= target_ns / 16u64 { 4u64 } else { 2u64 }
+    let grown: u64 = sat_mul_u64(batch, mult)
+    let clamped: u64 = if grown > max_iters { max_iters } else { grown }
+    if clamped <= batch { max_iters } else { clamped }
+}
+
+@overflow(trap)
+priv fn bencher_start_measure(
+    mut b: std.perf.Bencher,
+    batch_iters: u64,
+    batches_done: u64,
+    start_hw: std.perf.HwSample,
+) -> bool {
+    let start_allocs: u64 = std.perf.heap_allocs()
+    let start_heap_bytes: u64 = std.perf.heap_bytes()
+    let start_buffer_copies: u64 = std.perf.buffer_copies()
+    let start_ns: u64 = std.perf.now_ns()
+    b.phase = BenchPhase.Measure {
+        batch_iters,
+        batches_done,
+        start_ns,
+        start_allocs,
+        start_heap_bytes,
+        start_buffer_copies,
+        start_hw,
+    }
+    b.rem = batch_iters - 1u64
+    true
+}
+
+@overflow(trap)
+priv fn bencher_enter_warmup_or_measure(
+    mut b: std.perf.Bencher,
+    batch_iters: u64,
+    start_hw: std.perf.HwSample,
+) -> bool {
+    if b.cfg.warmup_batches > 0u64 {
+        b.phase = BenchPhase.Warmup { batch_iters, left: b.cfg.warmup_batches - 1u64 }
+        b.rem = batch_iters - 1u64
+        true
+    } else {
+        bencher_start_measure(mut b, batch_iters, 0u64, start_hw)
+    }
+}
+
+@overflow(trap)
+priv fn bencher_advance(mut b: std.perf.Bencher, hw: std.perf.HwCounters, use_hw: bool) -> bool {
+    match b.phase {
+        BenchPhase.Init => match b.cfg.fixed_batch_iters {
+            .Some(value) => {
+                let s: std.perf.HwSample = if use_hw && b.cfg.warmup_batches == 0u64 {
+                    hw.read()
+                } else {
+                    std.perf.HwSample.empty()
+                }
+                bencher_enter_warmup_or_measure(mut b, value, s)
+            },
+            .None => {
+                b.phase = BenchPhase.Calibrate { batch: 1u64, start_ns: std.perf.now_ns() }
+                b.rem = 0u64
+                true
+            },
+        },
+        BenchPhase.Calibrate { batch, start_ns } => {
+            let end_ns: u64 = std.perf.now_ns()
+            let elapsed: u64 = if end_ns >= start_ns { end_ns - start_ns } else { 0u64 }
+            if elapsed >= b.cfg.target_batch_ns || batch >= b.cfg.max_batch_iters {
+                let s: std.perf.HwSample = if use_hw && b.cfg.warmup_batches == 0u64 {
+                    hw.read()
+                } else {
+                    std.perf.HwSample.empty()
+                }
+                bencher_enter_warmup_or_measure(mut b, batch, s)
+            } else {
+                let next: u64 = next_calibration_batch(batch, elapsed, b.cfg.target_batch_ns, b.cfg.max_batch_iters)
+                b.phase = BenchPhase.Calibrate { batch: next, start_ns: std.perf.now_ns() }
+                b.rem = next - 1u64
+                true
+            }
+        },
+        BenchPhase.Warmup { batch_iters, left } =>
+            if left > 0u64 {
+                b.phase = BenchPhase.Warmup { batch_iters, left: left - 1u64 }
+                b.rem = batch_iters - 1u64
+                true
+            } else {
+                let s: std.perf.HwSample = if use_hw { hw.read() } else { std.perf.HwSample.empty() }
+                bencher_start_measure(mut b, batch_iters, 0u64, s)
+            },
+        BenchPhase.Measure { batch_iters, batches_done, start_ns, start_allocs, start_heap_bytes, start_buffer_copies, start_hw } => {
+            let end_ns: u64 = std.perf.now_ns()
+            let end_hw: std.perf.HwSample = if use_hw { hw.read() } else { std.perf.HwSample.empty() }
+            let end_allocs: u64 = std.perf.heap_allocs()
+            let end_heap_bytes: u64 = std.perf.heap_bytes()
+            let end_buffer_copies: u64 = std.perf.buffer_copies()
+            b.batch_ns.push(sub_sat_u64(end_ns, start_ns))
+            b.batch_allocs.push(sub_sat_u64(end_allocs, start_allocs))
+            b.batch_heap_bytes.push(sub_sat_u64(end_heap_bytes, start_heap_bytes))
+            b.batch_buffer_copies.push(sub_sat_u64(end_buffer_copies, start_buffer_copies))
+            if use_hw {
+                b.batch_hw.push(std.perf.HwSample.diff(end_hw, start_hw))
+            }
+            let done: u64 = batches_done + 1u64
+            if done >= b.cfg.samples {
+                b.phase = BenchPhase.Done { batch_iters }
+                b.rem = 0u64
+                false
+            } else {
+                // Seed the next batch here, after the pushes above: its timed window must open at
+                // this read, not at the previous batch's end reading.
+                let next_hw: std.perf.HwSample = if use_hw { hw.read() } else { std.perf.HwSample.empty() }
+                bencher_start_measure(mut b, batch_iters, done, next_hw)
+            }
+        },
+        BenchPhase.Done { batch_iters: _ } => false,
+    }
+}
+
+/// Advances the benchmark by one iteration (clock + allocations only).
+/// Hot path inside a batch is a single decrement and branch.
+@inline
+@overflow(trap)
+pub fn std.perf.Bencher.step(mut b: std.perf.Bencher) -> bool {
+    if b.rem > 0u64 {
+        b.rem = b.rem - 1u64
+        true
+    } else {
+        let none: std.perf.HwCounters = std.perf.HwCounters.none()
+        let cont: bool = bencher_advance(mut b, none, false)
+        std.perf.HwCounters.close(move none)
+        cont
+    }
+}
+
+/// Advances the benchmark by one iteration, sampling caller-owned `hw` at each batch boundary.
+/// Hot path inside a batch is a single decrement and branch.
+@inline
+@overflow(trap)
+pub fn std.perf.Bencher.step_hw(mut b: std.perf.Bencher, hw: std.perf.HwCounters) -> bool {
+    if b.rem > 0u64 {
+        b.rem = b.rem - 1u64
+        true
+    } else {
+        bencher_advance(mut b, hw, hw.available())
+    }
+}
+
+priv fn phase_batch_iters(p: BenchPhase) -> u64 {
+    match p {
+        BenchPhase.Init => 0u64,
+        BenchPhase.Calibrate { batch, start_ns: _ } => batch,
+        BenchPhase.Warmup { batch_iters, left: _ } => batch_iters,
+        BenchPhase.Measure { batch_iters, .. } => batch_iters,
+        BenchPhase.Done { batch_iters } => batch_iters,
+    }
+}
+
+/// Computes the canonical `BenchReport` from the batches recorded by `b`.
+pub fn std.perf.Bencher.finish(b: std.perf.Bencher) -> std.perf.BenchReport {
+    let ips: u64 = phase_batch_iters(b.phase)
+    let stats: std.perf.BenchStats = std.perf.BenchStats.from_batches(
+        b.batch_ns.view_of(),
+        b.batch_allocs.view_of(),
+        ips,
+    )
+    if stats.samples > 0u64 {
+        stats.heap_bytes_per_iter = mean_count_per_iter(stats.samples, b.batch_heap_bytes.view_of(), ips)
+        stats.buffer_copies_per_iter = mean_count_per_iter(stats.samples, b.batch_buffer_copies.view_of(), ips)
+    }
+    let mb_per_sec: Option<f64> = compute_mb_per_sec(b.bytes_per_iter, stats.median_ns_per_iter)
+    let hw_stats: Option<std.perf.BenchHwStats> = std.perf.BenchHwStats.from_samples(
+        b.batch_hw.view_of(),
+        ips,
+    )
+    std.perf.BenchReport {
+        name: b.name.clone(),
+        stats,
+        bytes_per_iter: b.bytes_per_iter,
+        mb_per_sec,
+        hw: hw_stats,
+        rss_bytes: std.perf.rss_bytes(),
+        peak_rss_bytes: std.perf.peak_rss_bytes(),
+        checksum: 0u64,
+        batch_ns: b.batch_ns.clone(),
+    }
+}
+
+/// Two-sided 95% nonparametric Hodges-Lehmann ratio confidence interval over pairwise
+/// (`cur / prev`) timing combinations (strided-downsampled to at most 128 positive samples per side). This is an unpaired all-pairs estimator, not a paired
+/// bootstrap, and its `cur / prev` time orientation means `> 1.0` is slower — the inverse of
+/// [[std.perf.stats]] and `bbench`'s `baseline / candidate` speedup ratio.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct std.perf.RatioCi {
+    ci_lo: f64,
+    median: f64,
+    ci_hi: f64,
+}
+
+priv const RATIO_CI_MAX_SAMPLES: u64 = 128u64;
+priv const RATIO_CI_Z_95: f64 = 1.959963984540054;
+
+priv fn positive_downsampled(xs: [u64], cap: u64) -> Vec<u64> {
+    let pos: Vec<u64> = [xs[i] for i in 0..xs.len if xs[i] > 0u64]
+    if pos.len() <= cap { return pos }
+    [pos[(k * pos.len()) / cap] for k in 0..cap]
+}
+
+/// Unpaired 95% Hodges-Lehmann ratio CI over pairwise per-iteration timing combinations
+/// (`cur / prev`, so `> 1.0` is slower), strided-downsampled to at most 128 positive samples per
+/// side. Hodges-Lehmann is not a paired bootstrap: each current sample is divided by each previous
+/// sample, never index-paired. `scale` folds paired twin ratios without losing batch dispersion.
+/// Returns `None` when either side has zero `iters_per_sample`, `!(scale > 0.0)` (including NaN),
+/// `scale == +inf`, or no positive samples.
+pub fn std.perf.ratio_ci_95(
+    cur_ns: [u64],
+    cur_ips: u64,
+    prev_ns: [u64],
+    prev_ips: u64,
+    scale: f64,
+) -> Option<std.perf.RatioCi> {
+    if cur_ips == 0u64 || prev_ips == 0u64 || !(scale > 0.0) || scale == 1.0 / 0.0 {
+        return Option<std.perf.RatioCi>.None
+    }
+    let cs: Vec<u64> = positive_downsampled(cur_ns, RATIO_CI_MAX_SAMPLES)
+    let ps: Vec<u64> = positive_downsampled(prev_ns, RATIO_CI_MAX_SAMPLES)
+    let (m, n): (u64, u64) = (cs.len(), ps.len())
+    if m == 0u64 || n == 0u64 { return Option<std.perf.RatioCi>.None }
+    let n_total: u64 = m * n
+    let ratios: Vec<f64> = Vec.with_capacity<f64>(n_total)
+    let norm: f64 = (prev_ips.to_f64() / cur_ips.to_f64()) * scale
+    for i in 0..m {
+        let cf: f64 = cs[i].to_f64() * norm
+        for j in 0..n {
+            let r: f64 = cf / ps[j].to_f64()
+            // A ratio past `f64` cannot be written as JSON (its fields would serialize as
+            // `null`), so it answers `None` here rather than a broken `RatioCi`.
+            if !(r > 0.0) || r == 1.0 / 0.0 { return Option<std.perf.RatioCi>.None }
+            ratios.push(r)
+        }
+    }
+    ratios.sort_by(|a: f64, b: f64| -> Ordering {
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    })
+    let med: f64 = if (n_total & 1u64) == 1u64 {
+        ratios[n_total / 2u64]
+    } else {
+        ratios[n_total / 2u64 - 1u64] * 0.5 + ratios[n_total / 2u64] * 0.5
+    }
+    let (mf, nf): (f64, f64) = (m.to_f64(), n.to_f64())
+    let raw_k: f64 = mf * nf * 0.5 - RATIO_CI_Z_95 * (mf * nf * (mf + nf + 1.0) / 12.0).sqrt() - 0.5
+    let k: u64 = if raw_k <= 0.0 { 0u64 } else { raw_k.to_u64() }
+    let max_lo: u64 = (n_total - 1u64) / 2u64
+    let lo_idx: u64 = if k > max_lo { max_lo } else { k }
+    Option<std.perf.RatioCi>.Some {
+        value: std.perf.RatioCi { ci_lo: ratios[lo_idx], median: med, ci_hi: ratios[n_total - 1u64 - lo_idx] }
+    }
+}

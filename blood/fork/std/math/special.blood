@@ -1,0 +1,414 @@
+// Kernel: std.f32.erf evaluates a single-piece (9, 9) rational Remez approximation in plain f64 via split Estrin numerator and denominator helpers, with a wrapping magnitude guard for tiny and saturated inputs.
+// Reference: std/math/special.blood#std.f64.erf
+// Test: std/math/special_tests.blood#f32 erf matches exact rounding, odd symmetry, and monotonicity across cutoffs
+/// `f32`/`f64` error functions: `erf` and `erfc`. Split out of `std/math.blood` under the same
+/// `namespace`, with bit-identical straight-line IEEE-754 arithmetic (no FMA, no heap allocation,
+/// no `needs`); that file states the widths, accuracy and denormal rules every one of these keeps.
+///
+/// The `f64` piecewise rational approximation coefficients are derived from Sun Microsystems
+/// FDLIBM `s_erf.c` (as carried in FreeBSD `msun` and `musl`):
+///   Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+///   Developed at SunPro, a Sun Microsystems, Inc. business.
+///   Permission to use, copy, modify, and distribute this software is freely granted, provided
+///   that this notice is preserved.
+/// See `THIRD-PARTY-NOTICES.md`. `std.f32.erf` uses a separate clean-room `(9, 9)` rational kernel
+/// whose Remez coefficients were computed in 100-digit Decimal.
+///
+/// `f64.erf` stays within 1 integer ulp of the nearest `f64` and is measured within 1 real ulp:
+/// worst `-0.8430` over a 2,057,372-point sweep, `+0.8959` across 4,200,000 dense `2^-k` cliff and
+/// edge points in `[2^-28, 0.25)`, and `+0.9020` across 1,100,000 points in `[0.25, 0.84375)`
+/// (measured bound, not a formal proof; `+0.9369` at `0x3fea_c6b5_47b2_65dd`). Below 0.25 it folds
+/// [[ERF_PP0_LO]] into the tail before adding [[ERF_PP0]]; `f64.erfc` keeps [[ERF_PP0]] unchanged.
+/// To keep `f64.erfc` within 2 integer ulp of the nearest `f64` everywhere (and within 1 integer
+/// ulp across the `[0.25, 1.25]` cancellation bands and `[26.5, 27.3]` near-subnormal/subnormal
+/// tail, where `erfc(26.5) ≈ 9.936 * 2^-1022` is still normal, `erfc(26.544) ≈ 0.961 * 2^-1022`
+/// is subnormal, and true subnormals begin near `x ≈ 26.5433`), this file compensates the leading
+/// rational Horner steps with [[two_prod64]], [[two_sum64]] and [[div_dd64]], and evaluates
+/// `exp(-x^2 - 0.5625 + R/S) / |x|` through a
+/// single [[LN2_HI]]/[[LN2_MID]]/[[LN2_LO]] reduction, [[expm1_kernel64]], [[div_dd64]] and
+/// [[scale_exp64]] so subnormal outputs round once. In signed unrounded real error
+/// `(got - exact) / ulp(exact)`, `erfc_tail64` reaches `+2.383` real ulp near the `2^-4`
+/// cliff (`0x3ff5_133e_4a0e_7630`, `+2` integer ulp) and, over a billion points in `[26.5, 27.3]`,
+/// `-1.301` real ulp at `0x403a_8847_d9f0_d635` (`-1` integer ulp).
+namespace std;
+
+// Magnitude cutoffs (unsigned `f64` bit patterns) matching FDLIBM's piecewise intervals:
+// `2^-56`, `2^-28` (reuses `TANH_TINY_BITS`), `0.25`, `0.84375`, `1.25`, `~1/0.35`, `6.0`, `28.0`.
+priv const ERFC_TINY_BITS: u64 = 0x3c70_0000_0000_0000u64;
+
+priv const ERF_QUARTER_BITS: u64 = 0x3fd0_0000_0000_0000u64;
+
+priv const ERF_SMALL_BITS: u64 = 0x3feb_0000_0000_0000u64;
+
+priv const ERF_MID_BITS: u64 = 0x3ff4_0000_0000_0000u64;
+
+priv const ERFC_SPLIT_BITS: u64 = 0x4006_db6d_0000_0000u64;
+
+priv const ERF_SAT_BITS: u64 = 0x4018_0000_0000_0000u64;
+
+priv const ERFC_ZERO_BITS: u64 = 0x403c_0000_0000_0000u64;
+
+// `8 * (2 / sqrt(pi) - 1)` for tiny `|x| < 2^-28`, and 24-bit anchor `ERX ≈ erf(1)` (so
+// `1.0 - ERX` is exact).
+priv const ERF_EFX8: f64 = std.f64.from_bits(0x3ff0_6eba_8214_db69u64);
+
+priv const ERF_ERX: f64 = std.f64.from_bits(0x3feb_0ac1_6000_0000u64);
+
+// FDLIBM `s_erf.c` rational coefficients for `(erf(x) - x) / x` on `|x| in [0, 0.84375]`.
+// `ERF_PP0_LO` is the nearest-rounded residual `(2/sqrt(pi) - 1) - ERF_PP0`, folded into the
+// `z * (...)` tail for `erf` below 0.25; `erfc` and `erf` on `|x| >= 0.25` keep `ERF_PP0` alone.
+priv const ERF_PP0: f64 = std.f64.from_bits(0x3fc0_6eba_8214_db68u64);
+
+priv const ERF_PP0_LO: f64 = std.f64.from_bits(0x3c71_ae3a_914f_ed80u64);
+
+priv const ERF_PP1: f64 = std.f64.from_bits(0xbfd4_cd7d_691c_b913u64);
+
+priv const ERF_PP2: f64 = std.f64.from_bits(0xbf9d_2a51_dbd7_194fu64);
+
+priv const ERF_PP3: f64 = std.f64.from_bits(0xbf77_a291_2366_68e4u64);
+
+priv const ERF_PP4: f64 = std.f64.from_bits(0xbef8_ead6_1200_16acu64);
+
+priv const ERF_QQ1: f64 = std.f64.from_bits(0x3fd9_7779_cdda_dc09u64);
+
+priv const ERF_QQ2: f64 = std.f64.from_bits(0x3fb0_a54c_5536_cebau64);
+
+priv const ERF_QQ3: f64 = std.f64.from_bits(0x3f74_d022_c4d3_6b0fu64);
+
+priv const ERF_QQ4: f64 = std.f64.from_bits(0x3f21_5dc9_221c_1a10u64);
+
+priv const ERF_QQ5: f64 = std.f64.from_bits(0xbed0_9c43_42a2_6120u64);
+
+// FDLIBM `s_erf.c` rational coefficients for `erf(|x|) - ERX` on `|x| in [0.84375, 1.25]`.
+priv const ERF_PA0: f64 = std.f64.from_bits(0xbf63_59b8_bef7_7538u64);
+
+priv const ERF_PA1: f64 = std.f64.from_bits(0x3fda_8d00_ad92_b34du64);
+
+priv const ERF_PA2: f64 = std.f64.from_bits(0xbfd7_d240_fbb8_c3f1u64);
+
+priv const ERF_PA3: f64 = std.f64.from_bits(0x3fd4_5fca_8051_20e4u64);
+
+priv const ERF_PA4: f64 = std.f64.from_bits(0xbfbc_6398_3d3e_28ecu64);
+
+priv const ERF_PA5: f64 = std.f64.from_bits(0x3fa2_2a36_5997_95ebu64);
+
+priv const ERF_PA6: f64 = std.f64.from_bits(0xbf61_bf38_0a96_073fu64);
+
+priv const ERF_QA1: f64 = std.f64.from_bits(0x3fbb_3e66_18ee_e323u64);
+
+priv const ERF_QA2: f64 = std.f64.from_bits(0x3fe1_4af0_92eb_6f33u64);
+
+priv const ERF_QA3: f64 = std.f64.from_bits(0x3fb2_635c_d99f_e9a7u64);
+
+priv const ERF_QA4: f64 = std.f64.from_bits(0x3fc0_2660_e763_351fu64);
+
+priv const ERF_QA5: f64 = std.f64.from_bits(0x3f8b_edc2_6b51_dd1cu64);
+
+priv const ERF_QA6: f64 = std.f64.from_bits(0x3f88_8b54_5735_151du64);
+
+// FDLIBM `s_erf.c` rational coefficients for `ln(erfc(x) * x) + x^2 + 0.5625` on `[1.25, 1/0.35)`.
+priv const ERF_RA0: f64 = std.f64.from_bits(0xbf84_3412_600d_6435u64);
+
+priv const ERF_RA1: f64 = std.f64.from_bits(0xbfe6_3416_e4ba_7360u64);
+
+priv const ERF_RA2: f64 = std.f64.from_bits(0xc025_1e04_41b0_e726u64);
+
+priv const ERF_RA3: f64 = std.f64.from_bits(0xc04f_300a_e4cb_a38du64);
+
+priv const ERF_RA4: f64 = std.f64.from_bits(0xc064_4cb1_8428_2266u64);
+
+priv const ERF_RA5: f64 = std.f64.from_bits(0xc067_135c_ebcc_abb2u64);
+
+priv const ERF_RA6: f64 = std.f64.from_bits(0xc054_5265_57e4_d2f2u64);
+
+priv const ERF_RA7: f64 = std.f64.from_bits(0xc023_a0ef_c69a_c25cu64);
+
+priv const ERF_SA1: f64 = std.f64.from_bits(0x4033_a6b9_bd70_7687u64);
+
+priv const ERF_SA2: f64 = std.f64.from_bits(0x4061_350c_526a_e721u64);
+
+priv const ERF_SA3: f64 = std.f64.from_bits(0x407b_290d_d58a_1a71u64);
+
+priv const ERF_SA4: f64 = std.f64.from_bits(0x4084_2b19_21ec_2868u64);
+
+priv const ERF_SA5: f64 = std.f64.from_bits(0x407a_d021_5770_0314u64);
+
+priv const ERF_SA6: f64 = std.f64.from_bits(0x405b_28a3_ee48_ae2cu64);
+
+priv const ERF_SA7: f64 = std.f64.from_bits(0x401a_47ef_8e48_4a93u64);
+
+priv const ERF_SA8: f64 = std.f64.from_bits(0xbfae_eff2_ee74_9a62u64);
+
+// FDLIBM `s_erf.c` rational coefficients for `ln(erfc(x) * x) + x^2 + 0.5625` on `[1/0.35, 28)`.
+priv const ERF_RB0: f64 = std.f64.from_bits(0xbf84_3412_39e8_6f4au64);
+
+priv const ERF_RB1: f64 = std.f64.from_bits(0xbfe9_93ba_70c2_85deu64);
+
+priv const ERF_RB2: f64 = std.f64.from_bits(0xc031_c209_555f_995au64);
+
+priv const ERF_RB3: f64 = std.f64.from_bits(0xc064_145d_43c5_ed98u64);
+
+priv const ERF_RB4: f64 = std.f64.from_bits(0xc083_ec88_1375_f228u64);
+
+priv const ERF_RB5: f64 = std.f64.from_bits(0xc090_0461_6a2e_5992u64);
+
+priv const ERF_RB6: f64 = std.f64.from_bits(0xc07e_384e_9bdc_383fu64);
+
+priv const ERF_SB1: f64 = std.f64.from_bits(0x403e_568b_261d_5190u64);
+
+priv const ERF_SB2: f64 = std.f64.from_bits(0x4074_5cae_221b_9f0au64);
+
+priv const ERF_SB3: f64 = std.f64.from_bits(0x4098_02eb_189d_5118u64);
+
+priv const ERF_SB4: f64 = std.f64.from_bits(0x40a8_ffb7_688c_246au64);
+
+priv const ERF_SB5: f64 = std.f64.from_bits(0x40a3_f219_cedf_3be6u64);
+
+priv const ERF_SB6: f64 = std.f64.from_bits(0x407d_a874_e79f_e763u64);
+
+priv const ERF_SB7: f64 = std.f64.from_bits(0xc036_70e2_4271_2d62u64);
+
+/// Evaluates the FDLIBM small-range `(r, s)` polynomial tails (`r2`, `s1`) in `z = x^2` on
+/// `|x| < 0.84375`, shared by [[erf_small_ratio64]] and [[erfc_small_dd64]].
+@inline(always)
+priv fn erf_small_tails64(z: f64) -> (f64, f64) {
+    let r2: f64 = ERF_PP2 + z * (ERF_PP3 + z * ERF_PP4)
+    let s1: f64 = ERF_QQ1 + z * (ERF_QQ2 + z * (ERF_QQ3 + z * (ERF_QQ4 + z * ERF_QQ5)));
+    (r2, s1)
+}
+
+/// Plain-`f64` `(erf(x) - x) / x` on `|x| < 0.84375`.
+@inline(always)
+priv fn erf_small_ratio64(x: f64) -> f64 {
+    let z: f64 = x * x
+    let (r2, s1): (f64, f64) = erf_small_tails64(z)
+    (ERF_PP0 + z * (ERF_PP1 + z * r2)) / (1.0 + z * s1)
+}
+
+/// Compensated `erfc(x) = ((1 - x) * s - x * r) / s` on `[0.25, 0.84375)` so cancellation near
+/// `0.84375` stays within 1 ulp.
+@inline
+priv fn erfc_small_dd64(x: f64) -> f64 {
+    let (zh, zl): (f64, f64) = two_prod64(x, x)
+    let (r2, s1): (f64, f64) = erf_small_tails64(zh)
+    let (r1h, r1e): (f64, f64) = two_prod64(zh, r2)
+    let (t1h, t1e): (f64, f64) = two_sum64(ERF_PP1, r1h)
+    let t1l: f64 = t1e + r1e + zl * r2
+    let (r0h, r0e): (f64, f64) = two_prod64(zh, t1h)
+    let (rh, re): (f64, f64) = two_sum64(ERF_PP0, r0h)
+    let rl: f64 = re + r0e + zh * t1l + zl * t1h
+    let (s0h, s0e): (f64, f64) = two_prod64(zh, s1)
+    let (sh, se): (f64, f64) = two_sum64(1.0, s0h)
+    let sl: f64 = se + s0e + zl * s1
+    let (omx_h, omx_l): (f64, f64) = two_sum64(0.5, 0.5 - x)
+    let (ah, ae): (f64, f64) = two_prod64(omx_h, sh)
+    let (bh, be): (f64, f64) = two_prod64(x, rh)
+    let (nh, ne): (f64, f64) = two_sum64(ah, -bh)
+    let nl: f64 = ne + (ae + omx_h * sl + omx_l * sh) - (be + x * rl)
+    div_dd64(nh, nl, sh, sl)
+}
+
+/// Evaluates the FDLIBM mid-range `(p, q)` polynomial tails (`p2`, `q1`) in `s = |x| - 1` on
+/// `|x| in [0.84375, 1.25)`.
+@inline(always)
+priv fn erf_mid_tails64(s: f64) -> (f64, f64) {
+    let p2: f64 = ERF_PA2 + s * (ERF_PA3 + s * (ERF_PA4 + s * (ERF_PA5 + s * ERF_PA6)))
+    let q1: f64 = ERF_QA1 + s * (ERF_QA2 + s * (ERF_QA3 + s * (ERF_QA4 + s * (ERF_QA5 + s * ERF_QA6))));
+    (p2, q1)
+}
+
+/// Plain-`f64` `erf(ax) = ERX + p / q` on `ax in [0.84375, 1.25)`.
+@inline(always)
+priv fn erf_mid64(ax: f64) -> f64 {
+    let s: f64 = ax - 1.0
+    let (p2, q1): (f64, f64) = erf_mid_tails64(s)
+    ERF_ERX + (ERF_PA0 + s * (ERF_PA1 + s * p2)) / (1.0 + s * q1)
+}
+
+/// Compensated `erfc(ax) = ((1 - ERX) * q - p) / q` on `ax in [0.84375, 1.25)` so cancellation
+/// near `1.25` stays within 1 ulp.
+@inline
+priv fn erfc_mid_dd64(ax: f64) -> f64 {
+    let s: f64 = ax - 1.0
+    let (p2, q1): (f64, f64) = erf_mid_tails64(s)
+    let (m1h, m1e): (f64, f64) = two_prod64(s, p2)
+    let (p1h, p1e): (f64, f64) = two_sum64(ERF_PA1, m1h)
+    let (p0h, p0e): (f64, f64) = two_prod64(s, p1h)
+    let (ph, pe): (f64, f64) = two_sum64(ERF_PA0, p0h)
+    let pl: f64 = pe + p0e + s * (p1e + m1e)
+    let (q0h, q0e): (f64, f64) = two_prod64(s, q1)
+    let (qh, qe): (f64, f64) = two_sum64(1.0, q0h)
+    let ql: f64 = qe + q0e
+    let c: f64 = 1.0 - ERF_ERX
+    let (ah, ae): (f64, f64) = two_prod64(c, qh)
+    let (nh, ne): (f64, f64) = two_sum64(ah, -ph)
+    div_dd64(nh, ne + ae + c * ql - pl, qh, ql)
+}
+
+/// `erfc(ax)` on `ax in [1.25, 28.0)` via FDLIBM's two asymptotic rational kernels and a single
+/// `ln 2` reduction + [[div_dd64]] + [[scale_exp64]] so the `[26.5, 27.3]` near-subnormal/subnormal
+/// tail (true subnormals begin near `x ≈ 26.5433`) rounds once instead of twice.
+priv fn erfc_tail64(mag: u64, ax: f64) -> f64 {
+    let s: f64 = 1.0 / (ax * ax)
+    let (r, big_s): (f64, f64) = if mag < ERFC_SPLIT_BITS {
+        let rn: f64 = ERF_RA0 + s * (ERF_RA1 + s * (ERF_RA2 + s * (ERF_RA3
+            + s * (ERF_RA4 + s * (ERF_RA5 + s * (ERF_RA6 + s * ERF_RA7))))))
+        let sn: f64 = 1.0 + s * (ERF_SA1 + s * (ERF_SA2 + s * (ERF_SA3
+            + s * (ERF_SA4 + s * (ERF_SA5 + s * (ERF_SA6 + s * (ERF_SA7 + s * ERF_SA8)))))));
+        (rn, sn)
+    } else {
+        let rn: f64 = ERF_RB0 + s * (ERF_RB1 + s * (ERF_RB2 + s * (ERF_RB3
+            + s * (ERF_RB4 + s * (ERF_RB5 + s * ERF_RB6)))))
+        let sn: f64 = 1.0 + s * (ERF_SB1 + s * (ERF_SB2 + s * (ERF_SB3
+            + s * (ERF_SB4 + s * (ERF_SB5 + s * (ERF_SB6 + s * ERF_SB7))))));
+        (rn, sn)
+    }
+    // `z` has 21 significant bits, so `z * z` (<= 42 bits) and `-z * z - 0.5625` are exact.
+    let z: f64 = hi_word64(ax)
+    let (sh, sl): (f64, f64) = two_sum64(-z * z - 0.5625, (z - ax) * (z + ax) + r / big_s)
+    let z_rnd: f64 = sh * std.f64.from_bits(IVLN2_FULL_BITS) + ROUND_MAGIC64
+    let kf: f64 = z_rnd - ROUND_MAGIC64
+    let red: f64 = (((sh - kf * LN2_HI) - kf * LN2_MID) - kf * LN2_LO) + sl
+    let (eh, el): (f64, f64) = two_sum64(1.0, expm1_kernel64(red))
+    scale_exp64(div_dd64(eh, el, ax, 0.0), z_rnd)
+}
+
+/// Gauss error function `erf x = (2 / sqrt(pi)) * integral_0^x e^(-t^2) dt`, within 1 integer ulp
+/// of the nearest `f64` for every finite `x` (in signed unrounded real error
+/// `(got - exact) / ulp(exact)`, measured within 1 real ulp: `-0.8430` over 2,057,372 points,
+/// `+0.8959` across 4,200,000 dense `2^-k` cliff/edge points in `[2^-28, 0.25)`, and `+0.9020`
+/// across 1,100,000 points in `[0.25, 0.84375)`, a measured bound rather than a formal proof;
+/// `+0.9369` at `0x3fea_c6b5_47b2_65dd`): strictly odd, preserves `±0.0` and subnormals
+/// (`|x| < 2^-28` scales `x * 2 / sqrt(pi)` via `0.125 * (8x + EFX8 * x)` without underflow),
+/// saturates to `±1.0` at `|x| >= 6.0` (and at `±infinity`), and leaves NaN as NaN.
+pub fn std.f64.erf(x: f64) -> f64 {
+    let mag: u64 = x.to_bits() & 0x7fff_ffff_ffff_ffffu64
+    if mag >= std.f64.INF {
+        return if mag > std.f64.INF { x } else { std.f64.copysign(1.0, x) }
+    }
+    if mag < ERF_SMALL_BITS {
+        if mag < TANH_TINY_BITS {
+            return 0.125 * (8.0 * x + ERF_EFX8 * x)
+        }
+        let p0_lo: f64 = if mag < ERF_QUARTER_BITS { ERF_PP0_LO } else { 0.0 }
+        let z: f64 = x * x
+        let (r2, s1): (f64, f64) = erf_small_tails64(z)
+        return x + x * ((ERF_PP0 + (p0_lo + z * (ERF_PP1 + z * r2))) / (1.0 + z * s1))
+    }
+    if mag >= ERF_SAT_BITS {
+        return std.f64.copysign(1.0, x)
+    }
+    let ax: f64 = std.f64.from_bits(mag)
+    let y: f64 = if mag < ERF_MID_BITS { erf_mid64(ax) } else { 1.0 - erfc_tail64(mag, ax) }
+    std.f64.copysign(y, x)
+}
+
+/// Complementary error function `erfc x = 1 - erf x`, within 2 integer ulp of the nearest `f64`
+/// for every finite `x` (and within 1 integer ulp across `[26.5, 27.3]`, true subnormals from
+/// `x ≈ 26.5433`; in signed unrounded real error `(got - exact) / ulp(exact)`, `erfc_tail64` reaches
+/// `+2.383` real ulp near the `2^-4` cliff at `0x3ff5_133e_4a0e_7630`, `+2` integer ulp): returns
+/// `1.0` for `|x| < 2^-56` (including `±0.0`), `0.0` for `x >= 28.0` and `+infinity`, `2.0` for
+/// `x <= -6.0` and `-infinity`, and leaves NaN as NaN.
+pub fn std.f64.erfc(x: f64) -> f64 {
+    let u: u64 = x.to_bits()
+    let mag: u64 = u & 0x7fff_ffff_ffff_ffffu64
+    let sign: bool = (u >> 63u64) != 0u64
+    if mag >= std.f64.INF {
+        return if mag > std.f64.INF { x } else if sign { 2.0 } else { 0.0 }
+    }
+    if mag < ERF_SMALL_BITS {
+        if mag < ERFC_TINY_BITS { return 1.0 }
+        if sign || mag < ERF_QUARTER_BITS {
+            return 1.0 - (x + x * erf_small_ratio64(x))
+        }
+        return erfc_small_dd64(x)
+    }
+    if mag < ERFC_ZERO_BITS {
+        if sign && mag >= ERF_SAT_BITS { return 2.0 }
+        let ax: f64 = std.f64.from_bits(mag)
+        let r: f64 = if mag < ERF_MID_BITS { erfc_mid_dd64(ax) } else { erfc_tail64(mag, ax) }
+        return if sign { 2.0 - r } else { r }
+    }
+    if sign { 2.0 } else { 0.0 }
+}
+
+// Magnitude cutoffs (unsigned `f32` bit patterns) for `std.f32.erf`: `2^-26` (below it
+// `x^2 / 3 < 2^-53.5`, so `x * 2 / sqrt(pi)` rounds to the same `f32` as `erf(x)`; at and above
+// it `z^8` stays normal) and the first `f32` where `erf(|x|)` rounds to `1.0f32` (`3.919206`).
+priv const ERF_TINY32_BITS: u32 = 0x3280_0000
+priv const ERF_SAT32_BITS: u32 = 0x407a_d445
+
+// Clean-room degree-(9, 9) rational Remez coefficients (100-digit Decimal) approximating
+// `erf(x) / x` by `P(x^2) / Q(x^2)` on `[0, 3.919206]`, using the limit `2 / sqrt(pi)` at zero
+// (`P0` pinned to `2 / sqrt(pi)`, `Q0 = 1`). Every coefficient is strictly positive, so `Q >= 1`
+// and evaluation has no cancellation (maximum relative approximation error `6.79e-16`,
+// `~2^-50.4`, with `f64`-rounded coefficients).
+priv const ERF32_P0: f64 = std.f64.from_bits(0x3ff2_0dd7_5042_9b6d)
+priv const ERF32_P1: f64 = std.f64.from_bits(0x3fc9_8017_0bd7_36f7)
+priv const ERF32_P2: f64 = std.f64.from_bits(0x3fae_c73c_d2c1_efcb)
+priv const ERF32_P3: f64 = std.f64.from_bits(0x3f75_d0c6_cded_6700)
+priv const ERF32_P4: f64 = std.f64.from_bits(0x3f44_8642_0280_67f6)
+priv const ERF32_P5: f64 = std.f64.from_bits(0x3f00_eb81_dd2e_0c72)
+priv const ERF32_P6: f64 = std.f64.from_bits(0x3ebe_83ef_a103_037b)
+priv const ERF32_P7: f64 = std.f64.from_bits(0x3e69_d101_1ad5_446c)
+priv const ERF32_P8: f64 = std.f64.from_bits(0x3e11_3f45_0a67_23d3)
+priv const ERF32_P9: f64 = std.f64.from_bits(0x3d87_e4e6_7bda_cd30)
+priv const ERF32_Q1: f64 = std.f64.from_bits(0x3fe0_5102_4ad7_f568)
+priv const ERF32_Q2: f64 = std.f64.from_bits(0x3fbf_8c7c_9eca_cfcd)
+priv const ERF32_Q3: f64 = std.f64.from_bits(0x3f93_1116_cccf_98e8)
+priv const ERF32_Q4: f64 = std.f64.from_bits(0x3f5f_ecd8_96ce_df00)
+priv const ERF32_Q5: f64 = std.f64.from_bits(0x3f23_4fc4_b7ad_2114)
+priv const ERF32_Q6: f64 = std.f64.from_bits(0x3ee0_fadc_108c_9a21)
+priv const ERF32_Q7: f64 = std.f64.from_bits(0x3e94_ffc4_b94c_89e3)
+priv const ERF32_Q8: f64 = std.f64.from_bits(0x3e40_6c83_1c23_f72b)
+priv const ERF32_Q9: f64 = std.f64.from_bits(0x3dd5_e620_92cb_f67b)
+
+/// Estrin numerator `P(z)` for [[std.f32.erf]]. Split from [[erf_denominator32]] so each helper
+/// stays within the Tier-1 cross-shard leaf ceiling and can inline across shards without LTO.
+@inline
+priv fn erf_numerator32(z: f64, z2: f64, z4: f64, z8: f64) -> f64 {
+    (((ERF32_P0 + z * ERF32_P1) + z2 * (ERF32_P2 + z * ERF32_P3))
+        + z4 * ((ERF32_P4 + z * ERF32_P5) + z2 * (ERF32_P6 + z * ERF32_P7)))
+        + z8 * (ERF32_P8 + z * ERF32_P9)
+}
+
+/// Estrin denominator `Q(z)` (`Q(z) >= 1`) for [[std.f32.erf]].
+@inline
+priv fn erf_denominator32(z: f64, z2: f64, z4: f64, z8: f64) -> f64 {
+    (((1.0 + z * ERF32_Q1) + z2 * (ERF32_Q2 + z * ERF32_Q3))
+        + z4 * ((ERF32_Q4 + z * ERF32_Q5) + z2 * (ERF32_Q6 + z * ERF32_Q7)))
+        + z8 * (ERF32_Q8 + z * ERF32_Q9)
+}
+
+/// Gauss error function `erf x` at `f32` width: single-piece `(9, 9)` rational Remez kernel in
+/// plain `f64` (no [[std.f64.erf]] call, no FMA), rounded once. Strictly odd, preserves `±0.0` and
+/// subnormals (`|x| < 2^-26` scales `x` by `2 / sqrt(pi)` in `f64` with no intermediate
+/// underflow), saturates to `±1.0` at and above `0x407a_d445` (`3.919206`, including `±infinity`),
+/// and returns a quiet NaN for NaN (0 ulp vs exact round-to-nearest-even `erf` and bit-identical to
+/// [[std.f64.erf]] rounded to `f32` across all finite, infinite, and `±0.0` `f32` inputs,
+/// verified exhaustively over all `2^32` bit patterns).
+@inline @overflow(wrap)
+pub fn std.f32.erf(x: f32) -> f32 {
+    let u: u32 = x.to_bits()
+    let ax: u32 = u & 0x7fff_ffff
+    if ax - ERF_TINY32_BITS >= ERF_SAT32_BITS - ERF_TINY32_BITS {
+        if ax < ERF_TINY32_BITS { return (x.to_f64() * ERF32_P0).to_f32() }
+        return if ax > std.f32.INF { std.f32.from_bits(u | 0x0040_0000) } else { std.f32.copysign(1.0, x) }
+    }
+    let xd: f64 = x.to_f64()
+    let z: f64 = xd * xd
+    let z2: f64 = z * z
+    let z4: f64 = z2 * z2
+    let z8: f64 = z4 * z4
+    ((xd * erf_numerator32(z, z2, z4, z8)) / erf_denominator32(z, z2, z4, z8)).to_f32()
+}
+
+/// Complementary error function `erfc x = 1 - erf x` at `f32` width: [[std.f64.erfc]] evaluated
+/// in `f64` and cast to `f32`, preserving `1.0` at `±0.0`, subnormal tail accuracy, `0.0` at
+/// `+infinity`, `2.0` at `-infinity`, and NaN (0 ulp vs [[std.f64.erfc]] rounded to `f32` across
+/// all finite, infinite, and `±0.0` `f32` inputs, with NaN preserved; double rounding via `f64`
+/// differs by 1 `f32` ulp from 24-bit round-to-nearest-even MPFR on `0xb76c_9f62`).
+@inline
+pub fn std.f32.erfc(x: f32) -> f32 {
+    std.f64.erfc(x.to_f64()).to_f32()
+}

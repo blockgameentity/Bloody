@@ -1,0 +1,1813 @@
+/// `blood run [--dev | --release] [--symbols] [--target TRIPLE] [ENTRY | FILE.blood] [-- ARGS...]`:
+/// build and execute a workspace entry or a standalone `.blood` script (including `#!/usr/bin/env blood`
+/// shebang dispatch). Runs under `StorePolicy.NoStore` so store locks are released strictly before
+/// spawning the child, and cached single-file scripts validate the `std-store` manifest, the
+/// build/toolchain environment, and resolved compiler digests without opening a project store or
+/// taking store locks.
+namespace blood.drive;
+
+priv const RUN_WORKSPACE_KEY_DOMAIN: str = "blood.run.v1"
+priv const RUN_CURSOR_KEY_DOMAIN: str = "blood.run.cursor.v1"
+priv const RUN_OWNER_SCOPE_DOMAIN: str = "blood.run.owner.v1"
+priv const RUN_OWNER_SCOPE_HEX_LEN: u64 = 32
+priv const RUN_SCRIPT_KEY_DOMAIN: str = "blood.run.script.v4"
+priv const RUN_STD_IDENTITY_DOMAIN: str = "blood.run.std.v1"
+/// Short prefix of the full 64-hex key used only in ephemeral `.tmp-` staging directory names
+/// (paired with `std.os.temp_dir`'s random suffix) to keep nested paths under Windows `MAX_PATH`.
+priv const RUN_STAGE_PREFIX_HEX_LEN: u64 = 16
+/// Fixed relative filename used inside the ephemeral staged workspace for a standalone script.
+priv const RUN_SCRIPT_STAGED_FILE: str = "main.blood"
+/// Default namespace inherited by standalone scripts without a leading `namespace` header.
+priv const RUN_SCRIPT_DEFAULT_NS: str = "script"
+/// Maximum standalone script file size read into memory (16 MiB).
+priv const RUN_SCRIPT_MAX_BYTES: u64 = 16_777_216u64
+/// POSIX execute-bit mask (`0o111` = `0100 | 0010 | 0001`).
+priv const RUN_POSIX_EXEC_MASK: u16 = 0o111
+/// POSIX owner `rwx` mask (`0o700`).
+priv const RUN_POSIX_OWNER_RWX: u16 = 0o700
+/// POSIX group and other permission bits (`0o077`).
+priv const RUN_POSIX_GROUP_OTHER_MASK: u16 = 0o077
+/// POSIX world write bit (`0o002`).
+priv const RUN_POSIX_WORLD_WRITE: u16 = 0o002
+/// Owner-only `0o600` for a new workspace run lock.
+priv const RUN_LOCK_MODE: u32 = 0o600
+/// Private executable names one process tries before it gives up.
+priv const RUN_PRIVATE_NAME_TRIES: u64 = 1024
+/// Upper bounds on one orphan sweep pass in `<db>/run`.
+priv const RUN_SWEEP_MAX_ENTRIES: u64 = 4096
+priv const RUN_SWEEP_MAX_REMOVED: u64 = 64
+/// POSIX `EMLINK` (31 on Linux and macOS), absent from `std.os`.
+priv const RUN_ERRNO_EMLINK: i32 = 31
+
+/// Optimization profile selected by `--dev` (default for `blood run`) or `--release`.
+@derive(Copy, std.Eq)
+pub enum RunOptProfile { Dev, Release }
+
+/// Build options shared by workspace and standalone script execution.
+@derive(Copy, std.Eq)
+pub struct RunBuildMode {
+    profile: RunOptProfile = RunOptProfile.Dev
+    symbols: bool = false
+}
+
+/// Paths describing one staged standalone script workspace.
+priv struct RunScriptStage {
+    ws_dir: str
+    db: str
+    entry: str
+    out_bin: str
+    priv display_path: str
+}
+
+/// How a `blood run` build resolves its backing standard-library store.
+priv enum RunStdSource {
+    /// Use the normal CLI resolution (`BLOOD_STD_STORE` or bundled `std-store`).
+    Default
+    /// Mount a specific `std-store` directory (used by isolated tests).
+    Dir { path: str }
+    /// Mount no external `std-store`.
+    Empty
+}
+
+priv fn run_mode_is_dev(mode: RunBuildMode) -> bool {
+    mode.profile is RunOptProfile.Dev
+}
+
+priv fn run_mode_label(mode: RunBuildMode) -> str {
+    match mode.profile {
+        RunOptProfile.Dev => "dev"
+        RunOptProfile.Release => "rel"
+    }
+}
+
+priv fn run_hash_bytes(mut h: std.hash.Blake3, bytes: [u8]) {
+    let n: u64 = bytes.len()
+    let hdr: [u8; 8] = [
+        (n & 255u64).to_u8(),
+        ((n >> 8u64) & 255u64).to_u8(),
+        ((n >> 16u64) & 255u64).to_u8(),
+        ((n >> 24u64) & 255u64).to_u8(),
+        ((n >> 32u64) & 255u64).to_u8(),
+        ((n >> 40u64) & 255u64).to_u8(),
+        ((n >> 48u64) & 255u64).to_u8(),
+        ((n >> 56u64) & 255u64).to_u8(),
+    ]
+    h.update(hdr)
+    if n > 0u64 { h.update(bytes) }
+}
+
+priv fn run_hash_str(mut h: std.hash.Blake3, s: str) {
+    run_hash_bytes(mut h, s)
+}
+
+/// Full 64 lowercase hex digits of domain-separated, length-framed BLAKE3 for a workspace build.
+pub fn run_workspace_cache_key(target_entry: str, mode: RunBuildMode, target: str) -> str {
+    let h = std.hash.Blake3.derive_key(RUN_WORKSPACE_KEY_DOMAIN)
+    run_hash_str(mut h, target_entry)
+    run_hash_str(mut h, run_mode_label(mode))
+    run_hash_str(mut h, if mode.symbols { "1" } else { "0" })
+    run_hash_str(mut h, target)
+    blood.Hash.hex(blood.hash_from_bytes(h.finish()))
+}
+
+/// Lock stem in `<db>/run` for the K2 cursor domain an unfrozen `blood run` opens (`--frozen`
+/// builds in a scratch directory and never calls this helper). Calls [[qv2_select_image_lane]]
+/// with `frozen = false` to mirror [[qv2_run_in_resident_body]]: an incremental `Shared` run
+/// using `qv2_native` touches only `<target_root>/image/cursor`, while every other unfrozen run
+/// uses `<target_root>/build/cursor` or borrows/opens `<db>/k2`. Always acquired before
+/// the per-key `<key>.lock`.
+priv fn run_cursor_lock_key(cmd: Command, target: str) -> str needs { std.os.Libc } {
+    let (_, image) = qv2_select_image_lane(false, qv2_cache_mode(), qv2_native(cmd, target), Qv2RunOpts { build_resolved: true })
+    if !image { return "cursor-build" }
+    let h = std.hash.Blake3.derive_key(RUN_CURSOR_KEY_DOMAIN)
+    run_hash_str(mut h, qv2_target_cache_root(K2_CACHE_LEAF, target))
+    let hex = blood.Hash.hex(blood.hash_from_bytes(h.finish()))
+    "cursor-image-$hex"
+}
+
+/// Domain-separated identity of the resolved `QueryStd` manifest (matching `build_product_base`,
+/// plus a leading `k2` tag so `QueryStd {}` cannot collide with a real K2 sysroot).
+priv fn run_std_identity(lib: QueryStd) -> blood_core.ContentDigest {
+    let raw: Vec<u8> = []
+    bind.Pack.pack(if lib.k2 { 1u8 } else { 0u8 }, mut raw.items)
+    bind.Pack.pack(lib.dir, mut raw.items)
+    bind.Pack.pack(lib.key, mut raw.items)
+    bind.Pack.pack(lib.catalog, mut raw.items)
+    bind.Pack.pack(lib.sources, mut raw.items)
+    bind.Pack.pack(lib.rows_digest, mut raw.items)
+    bind.Pack.pack(lib.pack_digest, mut raw.items)
+    blood_core.digest(RUN_STD_IDENTITY_DOMAIN, raw)
+}
+
+/// Standalone script environment digest paired with the probed compiler identity so publication
+/// can verify the compiler that actually emitted and linked the binary.
+priv struct RunScriptEnv {
+    priv digest: blood_core.ContentDigest
+    priv toolchain: ObservedBuildCc
+}
+
+/// Metadata inputs to [[run_script_cache_key]], grouped so digest fields cannot be swapped.
+priv struct RunScriptKeyInput {
+    priv image: blood.Hash
+    priv target: str
+    priv mode: RunBuildMode
+    priv std_id: blood_core.ContentDigest
+    priv env_id: blood_core.ContentDigest
+}
+
+/// Whether environment knobs disable reading or publishing the standalone script cache.
+/// Shares [[build_cache_env_bypassed]] with `build_product` and also honors cold-query,
+/// runtime no-cache, and disabled `BLOOD_OBJ_CACHE` (`0`, `off`, `none`) settings.
+priv fn run_script_cache_bypassed() -> bool needs { std.os.Libc } {
+    build_cache_env_bypassed() ||
+        qv2_cache_mode() is .Cold ||
+        blood.drive_core.env_is_one("BLOOD_RT_NOCACHE") ||
+        blood.drive_core.env_value_disabled(blood.drive_core.env_text("BLOOD_OBJ_CACHE"))
+}
+
+/// Domain-separated identity of the emitter, shared build/toolchain environment, and effective
+/// compiler identity for a standalone script cache lookup. Delegates backend selection (Clang vs
+/// in-process `libLLVM`) and binary/library content hashing to
+/// [[blood.emit.emit_cc_digest_for_build]] (matching `build_product`), plus
+/// [[k2_verdict_env_for]] (`.Native`) and [[build_fast_env]]. Also binds the matched `PATH` entry,
+/// canonical path, and content digest of the `cc_path` driver (via [[observe_link_driver]]) before
+/// probing, for both Clang and `libLLVM`. Returns `None` to fail closed (build in
+/// scratch without reading or publishing the cache) when `TOOLCHAINS` is set on an Apple host, when
+/// [[blood.drive_core.pgo_mode]] is `.Use` (compilation snapshots the profile independently after
+/// lookup) or `.Generate` (native Linux Release links re-probe `clang -dumpmachine` and may switch
+/// `--target=` to a vendor triple whose default `*.cfg` is not probed here), when `BLOOD_CPU` asks
+/// for the host's native CPU (emission re-probes `clang -###` independently after lookup, and a
+/// transient failure falls back to `generic`) or leaves a raw `native` CPU flag in `cc.flags`, or
+/// when the compiler cannot be resolved and probed.
+priv fn run_script_env_identity(
+    identity: blood.emit.BinaryIdentity,
+    target: str,
+    mode: RunBuildMode,
+) -> Option<RunScriptEnv> needs { std.os.Libc } {
+    if blood.drive_core.host_target().is_apple() && blood.drive_core.env_text("TOOLCHAINS") != "" {
+        return .None
+    }
+    if !(blood.drive_core.pgo_mode() is .Off) {
+        return .None
+    }
+    if blood.emit.cc_is_native_cpu_override(blood.drive_core.env_text("BLOOD_CPU")) {
+        return .None
+    }
+    let parsed_target = (try blood.drive_core.Target.parse_or_host(target)).ok() ?? return .None
+    let purpose: blood.drive_core.EmitPurpose = if run_mode_is_dev(mode) { .Dev } else { .Release }
+    let cc_path = (try blood.drive_core.cc_program_for_link(parsed_target, .Executable, .None)).ok() ?? return .None
+    let link_driver = observe_link_driver(cc_path) ?? return .None
+    let info = (try blood.emit.emit_cc_digest_for_build(
+        cc_path, target, purpose, .Executable, .None, blood.drive_core.BuildKnobs {},
+    )).ok() ?? return .None
+    let cc = blood.emit.cc_identity_from_digest(info)
+    if cc.trust is .Unverified {
+        return .None
+    }
+    if blood.emit.emit_backing_spec_from_cc(cc, purpose, false).raw_native_cpu {
+        return .None
+    }
+    let c_driver_id = if parsed_target.is_wasm() {
+        ""
+    } else {
+        let id = blood.emit.native_c_driver_id(cc_path, cc, target, blood.drive_core.system_disk()) ?? return .None
+        if id == "" { return .None }
+        id
+    }
+    let toolchain = ObservedBuildCc { cc_path, cc, link_driver }
+    let raw: Vec<u8> = []
+    bind.Pack.pack(identity.emitter, mut raw.items)
+    bind.Pack.pack(blood.drive_core.StageId.digest(identity.stages.emit), mut raw.items)
+    bind.Pack.pack(k2_verdict_env_for(.Native), mut raw.items)
+    bind.Pack.pack(build_fast_env(), mut raw.items)
+    bind.Pack.pack(toolchain, mut raw.items)
+    bind.Pack.pack(c_driver_id, mut raw.items)
+    .Some(RunScriptEnv { digest: blood_core.input_digest(raw.view_of()), toolchain })
+}
+
+/// Full 64 lowercase hex digits of domain-separated, length-framed BLAKE3 for a standalone script,
+/// binding the compiler image, target, build mode, resolved `std-store` identity, build/toolchain
+/// environment identity, and script bytes.
+priv fn run_script_cache_key(input: RunScriptKeyInput, file_bytes: [u8]) -> str {
+    let h = std.hash.Blake3.derive_key(RUN_SCRIPT_KEY_DOMAIN)
+    run_hash_str(mut h, blood.Hash.hex(input.image))
+    run_hash_str(mut h, input.target)
+    run_hash_str(mut h, run_mode_label(input.mode))
+    run_hash_str(mut h, if input.mode.symbols { "1" } else { "0" })
+    let std_bytes = blood_core.packed(input.std_id)
+    run_hash_bytes(mut h, std_bytes.view_of())
+    let env_bytes = blood_core.packed(input.env_id)
+    run_hash_bytes(mut h, env_bytes.view_of())
+    run_hash_bytes(mut h, file_bytes)
+    blood.Hash.hex(blood.hash_from_bytes(h.finish()))
+}
+
+/// Executable filename suffix for `target` (empty falls back to the host target profile).
+priv fn run_exe_ext(target: str) -> str {
+    let prof: compiler.TargetProfile = match (try blood.drive_core.Target.parse_or_host(target)).ok() {
+        Option.Some(t) => t.profile()
+        Option.None => blood.drive_core.host_target().profile()
+    }
+    prof.exe_ext()
+}
+
+priv const RUN_CACHE_SUBDIRS: [str; 2] = ["v1", "run"]
+
+priv fn run_script_cache_dir_in(flavor: std.path.PathFlavor, root: str) -> str {
+    let out = root.clone()
+    for i in 0..RUN_CACHE_SUBDIRS.len() {
+        out = std.path.join_in(flavor, out, RUN_CACHE_SUBDIRS[i])
+    }
+    out
+}
+
+/// Base directory for cached standalone script binaries (`<cache>/v1/run`) for `env`, or `None`
+/// when no valid usable per-user cache root is configured. Never falls back to `TMPDIR`, `/tmp`,
+/// or `.`; invalid or in-checkout `BLOOD_CACHE_DIR` fails closed.
+priv fn run_script_cache_base_in(
+    mut disk: blood.drive_core.Disk,
+    env: blood.host.CacheEnv,
+    script_path: str,
+    access: blood.host.CacheAccess,
+    fmt: blood.diag.RenderFormat,
+) -> Result<Option<str>, blood.diag.Rendered> needs { std.os.Libc } {
+    match env.select() {
+        .Absent => .Ok(.None)
+        .Invalid { variable } => {
+            if variable == "BLOOD_CACHE_DIR" {
+                return .Err(render_workspace_store_error(
+                    .Unusable { path: env.cache_dir.clone(), reason: blood.host.INVALID_CACHE_PATH_REASON },
+                    fmt,
+                ))
+            }
+            .Ok(.None)
+        }
+        .Selected { variable, path } => {
+            let is_override = variable == "BLOOD_CACHE_DIR"
+            let run_dir = run_script_cache_dir_in(env.flavor, path)
+            if disk.is_system() {
+                let raw_cwd = blood.drive_core.call_cwd()
+                let cwd_start = cli_physical_cwd_start(raw_cwd)
+                let raw_parent = (try std.path.parent_in(env.flavor, script_path)).ok() ?? "."
+                let script_parent = if raw_parent == "" { "." } else { raw_parent }
+                let phys_parent: str = match (try std.os.physical_path(script_path)) {
+                    .Ok(phys_script) => {
+                        let p = (try std.path.parent_in(env.flavor, phys_script)).ok() ?? "."
+                        if p == "" { "." } else { p }
+                    }
+                    .Err(std.os.Errno { code }) => if code == std.os.ENOENT {
+                        match (try std.os.physical_path(script_parent)) {
+                            .Ok(p) => p
+                            .Err(std.os.Errno { code: pcode }) => {
+                                if is_override && pcode != std.os.ENOENT {
+                                    return .Err(render_workspace_store_error(.Io { path: script_parent, code: pcode }, fmt))
+                                }
+                                if cwd_start is .None {
+                                    return .Err(cli_unknown_cwd_refusal(raw_cwd, fmt))
+                                }
+                                // Cannot establish the script's checkout boundary; decline caching
+                                // so callers never treat an unchecked cache root as writable.
+                                return .Ok(.None)
+                            }
+                        }
+                    } else {
+                        if is_override {
+                            return .Err(render_workspace_store_error(.Io { path: script_path.clone(), code }, fmt))
+                        }
+                        if cwd_start is .None {
+                            return .Err(cli_unknown_cwd_refusal(raw_cwd, fmt))
+                        }
+                        return .Ok(.None)
+                    }
+                }
+                let scope: blood.drive_core.CheckoutScope = if is_override { .GitWorktree } else { .Project }
+                let bin_id_dir = join_cache_subdirs(env.flavor, path, blood.emit.IDENTITY_CACHE_SUBDIRS)
+                let script_boundary = cli_checkout_boundary_for(mut disk, phys_parent, scope)
+                let cwd_boundary: Option<str> = if cwd_start is .Some(cs) {
+                    let cb = cli_checkout_boundary_for(mut disk, cs, scope)
+                    if cb != script_boundary { cb } else { .None }
+                } else {
+                    .None
+                }
+                for boundary in [script_boundary, cwd_boundary] {
+                    if boundary is .Some(root) {
+                        for cand in [path.clone(), run_dir.clone(), bin_id_dir.clone()] {
+                            if (try blood.drive_core.check_cache_outside_checkout(cand, root, scope)) is .Err(err) {
+                                return .Err(render_workspace_store_error(err, fmt))
+                            }
+                        }
+                    }
+                }
+                // Cannot establish the launch directory's checkout boundary: fail closed for any
+                // selected cache root (matching `cli_resolve_invocation_db_with`) so neither the
+                // script cache nor ungated `toolchain_cache_dir()` writes an unchecked cache.
+                if cwd_start is .None {
+                    return .Err(cli_unknown_cwd_refusal(raw_cwd, fmt))
+                }
+                if !blood.drive_core.is_cache_dir_usable(path, RUN_CACHE_SUBDIRS, access) {
+                    if is_override {
+                        return .Err(render_workspace_store_error(
+                            .Unusable { path, reason: "is not a usable cache directory" },
+                            fmt,
+                        ))
+                    }
+                    return .Ok(.None)
+                }
+            }
+            .Ok(.Some(run_dir))
+        }
+    }
+}
+
+priv fn run_script_cache_base(
+    mut disk: blood.drive_core.Disk,
+    script_path: str,
+    access: blood.host.CacheAccess,
+    fmt: blood.diag.RenderFormat,
+) -> Result<Option<str>, blood.diag.Rendered> needs { std.os.Libc } {
+    let env = provide { std.sys.SystemEnv } { blood.host.CacheEnv.from_env() }
+    run_script_cache_base_in(mut disk, env, script_path, access, fmt)
+}
+
+/// Inspect leading `raw` bytes (after any optional UTF-8 BOM, byte-0 `#!` shebang, and leading
+/// comments/docs) for a `namespace <dotted>` header via Blood's canonical lexer and
+/// `blood.parse_leading_namespace`, returning it when present or `"script"` otherwise (including
+/// on invalid UTF-8, leaving encoding diagnostics to the subsequent capture step).
+pub fn run_script_namespace(raw: [u8]) -> str {
+    let src = try { std.bytes.to_str(raw)? } catch { std.Malformed { .. } => return RUN_SCRIPT_DEFAULT_NS }
+    blood.parse_leading_namespace(src) ?? RUN_SCRIPT_DEFAULT_NS
+}
+
+/// Whether `kv` (`KEY=VALUE`) is any internal `BLOOD_PROFILE_*` environment variable.
+priv fn run_env_is_blood_profile(kv: str) -> bool {
+    kv.starts_with("BLOOD_PROFILE_")
+}
+
+/// Subset already stripped by POSIX `std.sys.run_raw_inherit` when `cmd.env` is `None`.
+priv fn run_env_is_auto_stripped_posix(kv: str) -> bool {
+    kv.starts_with("BLOOD_PROFILE_STATS_FD=")
+        || kv.starts_with("BLOOD_PROFILE_ALLOC_SITES=")
+        || kv.starts_with("BLOOD_PROFILE_STATS_PPID=")
+}
+
+/// Return a copy of `env` with every `BLOOD_PROFILE_*` entry removed.
+pub fn run_env_strip_blood_profile(env: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(env.len())
+    for kv in env {
+        if !run_env_is_blood_profile(kv) {
+            out.push(kv.clone())
+        }
+    }
+    out
+}
+
+/// Convert a child process [[std.sys.Exit]] into a shell-style exit status clamped to `0..=255`.
+pub fn run_exit_to_code(exit: std.sys.Exit) -> i32 {
+    match exit {
+        std.sys.Exit.Code { code } => code.to_i32()
+        std.sys.Exit.Signal { number } => {
+            let raw: i32 = 128i32 + number.to_i32()
+            if raw > 255i32 { 255i32 } else { raw }
+        }
+        std.sys.Exit.Unknown => 1i32
+    }
+}
+
+/// Default stream configuration for `blood run`: inherit stdin, stdout, and stderr in the caller's
+/// process group with `SIGPIPE` restored to default.
+pub fn run_default_spawn_opts() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+}
+
+/// Wait slice (20 ms, matching `IoChild`'s internal cancel slice) between checking the
+/// process-wide `SIGTERM` latch when a signal lands on a non-waiting worker thread.
+priv const RUN_SIG_POLL_NS: u64 = 20_000_000
+
+/// Spawn `cmd` on POSIX and forward `SIGTERM` to the child until it exits. Only this thread calls
+/// `kill(2)`, strictly before `wait_within` reaps `child`, so `pid` cannot be reused under
+/// delivery. `SIGINT` and `SIGHUP` stay at their inherited dispositions because `own_group: false`
+/// already delivers terminal signals to the shared foreground process group and preserves
+/// shell-loop `Ctrl-C` termination.
+priv fn run_spawn_forwarding(
+    cmd: std.sys.Command,
+    opts: std.sys.SpawnOptions,
+) -> std.sys.Exit needs { std.sys.Process, std.sys.ProcSys } fails { std.sys.IoError } {
+    let saved = std.rt.run_sigterm_install()
+    defer std.rt.run_sigterm_restore(saved)
+    if std.rt.run_sigterm_take() {
+        return std.sys.Exit.Signal { number: std.os.SIGTERM.to_u8() }
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    let pid: u32 = child.pid()
+    loop {
+        if std.rt.run_sigterm_take() {
+            let _ = (try std.sys.Process.kill(pid.to_u64(), std.os.SIGTERM)).ok()
+        }
+        let exited: bool = try {
+            child.wait_within(RUN_SIG_POLL_NS)? is .Some(_)
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.IoChild.abort(move child)
+                fail std.sys.IoError { kind, path: path.clone() }
+            },
+        }
+        if exited || std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
+            break
+        }
+    }
+    std.sys.IoChild.wait(move child)?
+}
+
+priv fn run_filtered_env(explicit_env: Option<Vec<str>>) -> Option<Vec<str>> needs { std.sys.ProcSys } {
+    if explicit_env is .Some(raw_env) {
+        return .Some(run_env_strip_blood_profile(raw_env))
+    }
+    let base = std.sys.inherited_env()
+    let is_win = std.os.target() is .Windows
+    for kv in base {
+        if run_env_is_blood_profile(kv) && (is_win || !run_env_is_auto_stripped_posix(kv)) {
+            return .Some(run_env_strip_blood_profile(base))
+        }
+    }
+    .None
+}
+
+/// Spawn `program` with `args` and `opts`, stripping all `BLOOD_PROFILE_*` environment entries.
+/// On Linux and macOS, forwards `SIGTERM` to the child and restores the prior disposition after
+/// reaping so `SIGTERM` never orphans the spawned binary and caller `defer` cleanups still run.
+priv fn run_child_with(
+    program: str,
+    args: Vec<str>,
+    explicit_env: Option<Vec<str>>,
+    opts: std.sys.SpawnOptions,
+) -> std.sys.Exit needs { std.sys.Process, std.sys.ProcSys } fails { std.sys.IoError } {
+    let filtered_env = run_filtered_env(explicit_env)
+    if std.os.target() is .Windows | .Wasm {
+        if filtered_env is .Some(env) {
+            let cmd = std.sys.command(program)
+            for a in args { std.sys.arg(mut cmd, a) }
+            cmd.env = .Some(env)
+            let child = std.sys.spawn_io(cmd, opts)?
+            return std.sys.IoChild.wait(move child)?
+        }
+        let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(args.len() + 1u64)
+        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(program)))
+        for a in args { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a))) }
+        return std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), opts)?
+    }
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = filtered_env
+    run_spawn_forwarding(cmd, opts)?
+}
+
+priv fn run_spawn_and_render_as(
+    program: str,
+    display_path: str,
+    args: Vec<str>,
+    explicit_env: Option<Vec<str>>,
+    opts: std.sys.SpawnOptions,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    try {
+        provide { std.sys.SystemProcess, std.sys.ProcSys } {
+            let exit = run_child_with(program, args, explicit_env, opts)?
+            blood.diag.Rendered { text: "", code: run_exit_to_code(exit).to_u8() }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let shown: str = if path == program { display_path.clone() } else { path }
+            let code: u8 = if kind is .NotFound { 127 } else { 126 }
+            blood.diag.Rendered { text: "error: failed to run '$shown': ${kind.message()}\n", code }
+        }
+    }
+}
+
+priv fn run_spawn_and_render(
+    program: str,
+    args: Vec<str>,
+    explicit_env: Option<Vec<str>>,
+    opts: std.sys.SpawnOptions,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    run_spawn_and_render_as(program, program, args, explicit_env, opts)
+}
+
+priv fn run_remove_tree_quiet(path: str) needs { std.os.Libc } {
+    provide { std.sys.SystemFs } {
+        let _ = (try std.sys.Fs.remove_tree(path)).ok()
+    }
+}
+
+priv fn run_split_dir_parent_leaf(path: str) -> Option<(str, str)> {
+    run_split_dir_parent_leaf_in(std.path.host_flavor(), path)
+}
+
+priv fn run_dir_stat_private(st: std.sys.CStat, uid: u32, require_owner_rwx: bool) -> bool {
+    if std.os.target() is .Windows { return true }
+    if std.sys.stat_uid(st) != uid { return false }
+    let mode = std.sys.stat_mode(st)
+    if (mode & RUN_POSIX_GROUP_OTHER_MASK) != 0u16 { return false }
+    if require_owner_rwx && (mode & RUN_POSIX_OWNER_RWX) != RUN_POSIX_OWNER_RWX { return false }
+    true
+}
+
+/// Open `parent` (e.g. `<cache>/blood`) without following a final symlink and verify on POSIX
+/// that it is owned by `uid`. When `create_missing` is true and `parent` is absent, ensures its
+/// ancestor exists and creates `parent` with mode `0700`.
+priv fn run_open_parent_nofollow(parent: str, uid: u32, create_missing: bool) -> Option<std.os.DirFd> needs { std.os.Libc } {
+    if create_missing {
+        let probe = std.sys.zero_stat()
+        let code = std.os.lstat_code(parent, mut probe)
+        if code == std.os.ENOENT {
+            let grand = cli_dir_of(parent)
+            if grand != parent {
+                let gprobe = std.sys.zero_stat()
+                if std.os.lstat_code(grand, mut gprobe) == std.os.ENOENT {
+                    let ok: bool = (try blood.drive_core.ensure_cache_dir(grand)).is_ok()
+                    if !ok { return .None }
+                }
+            }
+            let mk_ok: bool = try {
+                std.os.mkdir(parent, RUN_POSIX_MODE_0700)?
+                true
+            } catch {
+                std.os.Errno { code: e } => e == std.os.EEXIST
+            }
+            if !mk_ok { return .None }
+        } else if code != 0 {
+            return .None
+        }
+    }
+    let pfd: std.os.DirFd = match move (try std.os.DirFd.open_dir_nofollow(parent)) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    if std.os.target() is .Windows { return .Some(move pfd) }
+    let owned: bool = try {
+        let st = pfd.fstatat_bytes(".", 0)?
+        let mode = std.sys.stat_mode(st)
+        std.sys.stat_uid(st) == uid && ((mode & RUN_POSIX_WORLD_WRITE) == 0u16 || (mode & RUN_POSIX_STICKY) != 0u16)
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    if owned {
+        .Some(move pfd)
+    } else {
+        std.os.DirFd.close_quiet(move pfd)
+        .None
+    }
+}
+
+/// Open (or create with `0700` when `create_missing`) subdirectory `leaf` under `parent` without
+/// following symlinks, verifying on POSIX that it is owned by `uid` with no group/other bits.
+/// Pre-existing directories with lax modes are rejected rather than trusted or widened.
+priv fn run_open_private_child(parent: std.os.DirFd, leaf: str, uid: u32, create_missing: bool) -> Option<std.os.DirFd> needs { std.os.Libc } {
+    let created = false
+    if create_missing {
+        created = try {
+            parent.mkdir_at_bytes(leaf, RUN_POSIX_MODE_0700)?
+            true
+        } catch {
+            std.os.Errno { code } => if code == std.os.EEXIST { false } else { return .None }
+        }
+    }
+    let origin: RunDirOrigin = if created { .Created } else { .Existing }
+    let access: RunDirAccess = if create_missing { .OwnerRwx } else { .AnyOwner }
+    run_open_private_child_verified(parent, leaf, uid, origin, access)
+}
+
+/// Whether the caller just created the private directory or opened an existing one.
+@derive(Copy, std.Eq)
+priv enum RunDirOrigin { Existing, Created }
+
+/// Whether an existing private directory must already grant owner `rwx` (`0o700`).
+@derive(Copy, std.Eq)
+priv enum RunDirAccess { AnyOwner, OwnerRwx }
+
+priv fn run_open_private_child_verified(
+    parent: std.os.DirFd,
+    leaf: str,
+    uid: u32,
+    origin: RunDirOrigin,
+    access: RunDirAccess,
+) -> Option<std.os.DirFd> needs { std.os.Libc } {
+    let d: std.os.DirFd = match move (try parent.open_dir_at_nofollow(leaf)) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    if std.os.target() is .Windows { return .Some(move d) }
+    let ok: bool = try {
+        let st = d.borrow().fstat()?
+        if std.sys.stat_uid(st) != uid {
+            false
+        } else if origin is .Created {
+            std.os.fchmod(d.raw_fd(), RUN_POSIX_MODE_0700)?
+            run_dir_stat_private(d.borrow().fstat()?, uid, true)
+        } else {
+            run_dir_stat_private(st, uid, access is .OwnerRwx)
+        }
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    if ok {
+        .Some(move d)
+    } else {
+        std.os.DirFd.close_quiet(move d)
+        .None
+    }
+}
+
+/// Open (or create when `create_missing`) a `0700` uid-owned script cache root, also verifying its
+/// immediate parent is a non-symlink directory owned by `uid`.
+priv fn run_open_private_dir(cache_base: str, uid: u32, create_missing: bool) -> Option<std.os.DirFd> needs { std.os.Libc } {
+    let .Some((parent, leaf)) = run_split_dir_parent_leaf(cache_base) else { return .None }
+    let pfd: std.os.DirFd = match move run_open_parent_nofollow(parent, uid, create_missing) {
+        .Some(v) => v
+        .None => return .None
+    }
+    defer std.os.DirFd.close_quiet(move pfd)
+    run_open_private_child(pfd, leaf, uid, create_missing)
+}
+
+/// Verify that `cache_base/<key>/<bin_name>` sits under non-symlink, uid-owned `0700` directories
+/// and is itself a non-symlink regular file owned by `uid`, executable, and not group/other-writable.
+priv fn run_verify_cached_bin(cache_base: str, key: str, bin_name: str, uid: u32) -> bool needs { std.os.Libc } {
+    let root_fd: std.os.DirFd = match move run_open_private_dir(cache_base, uid, false) {
+        .Some(v) => v
+        .None => return false
+    }
+    defer std.os.DirFd.close_quiet(move root_fd)
+    let entry_fd: std.os.DirFd = match move run_open_private_child(root_fd, key, uid, false) {
+        .Some(v) => v
+        .None => return false
+    }
+    defer std.os.DirFd.close_quiet(move entry_fd)
+    let st = match (try entry_fd.fstatat_bytes(bin_name, std.os.AT_SYMLINK_NOFOLLOW)).ok() {
+        .Some(s) => s
+        .None => return false
+    }
+    run_file_stat_private_exec(st, uid)
+}
+
+priv fn run_chmod_file_0700(path: str) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Windows { return true }
+    let fd: std.os.Fd = match move (try std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0u32)) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    defer std.os.close_quiet(move fd)
+    try {
+        if !(std.sys.stat_meta(fd.borrow().fstat()?).kind is std.sys.FileKind.File) {
+            return false
+        }
+        std.os.fchmod(fd.borrow().raw_fd(), RUN_POSIX_MODE_0700)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+priv fn run_make_scratch_stage() -> Result<(str, bool), blood.diag.Rendered> needs { std.os.Libc } {
+    try {
+        Result<(str, bool), blood.diag.Rendered>.Ok((blood.drive_core.scratch_work_dir("blood-run-script")?, false))
+    } catch {
+        blood.drive_core.IoFailed { path, code } => Result<(str, bool), blood.diag.Rendered>.Err(
+            blood.diag.Rendered { text: "error: cannot create scratch directory '$path' (errno $code)\n", code: 2u8 }
+        )
+    }
+}
+
+/// Create a private `0700` staging directory, preferring a sibling inside the verified `0700`
+/// `cache_slot` base (so publishing is a same-filesystem rename) and falling back to an ephemeral
+/// private scratch directory whenever persistent caching is disabled or fails verification.
+priv fn run_make_stage_dir(cache_slot: Option<(str, str)>, uid: u32) -> Result<(str, bool), blood.diag.Rendered> needs { std.os.Libc } {
+    if cache_slot is .Some((cb, key)) {
+        let prefix = key[0..RUN_STAGE_PREFIX_HEX_LEN]
+        match move run_open_private_dir(cb, uid, true) {
+            .Some(root_fd) => {
+                std.os.DirFd.close_quiet(move root_fd)
+                if (try std.os.temp_dir(cb, ".tmp-$prefix")).ok() is .Some(d) {
+                    return .Ok((d, true))
+                }
+            }
+            .None => ()
+        }
+    }
+    run_make_scratch_stage()
+}
+
+/// Atomically publish `stage_dir/<bin_name>` into `cache_base/<key>/<bin_name>` through pinned
+/// `O_NOFOLLOW` `0700` directory descriptors. Returns `false` on any failure so the caller runs
+/// its freshly built staged binary instead of ever trusting a pre-existing `cache_bin`.
+priv fn run_try_publish_script_bin_in(cache_base: str, entry_dir: str, key: str, stage_dir: str, bin_name: str, uid: u32) -> bool needs { std.os.Libc } {
+    let root_fd: std.os.DirFd = match move run_open_private_dir(cache_base, uid, true) {
+        .Some(v) => v
+        .None => return false
+    }
+    defer std.os.DirFd.close_quiet(move root_fd)
+    let entry_fd: std.os.DirFd = match move run_open_private_child(root_fd, key, uid, true) {
+        .Some(v) => v
+        .None => return false
+    }
+    defer std.os.DirFd.close_quiet(move entry_fd)
+    let stage_fd: std.os.DirFd = match move (try std.os.DirFd.open_dir_nofollow(stage_dir)) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    defer std.os.DirFd.close_quiet(move stage_fd)
+    if std.os.target() is .Windows | .Wasm {
+        // `rename_at_bytes` returns `ENOSYS` on Windows/Wasm; verify both directories match their
+        // opened `O_NOFOLLOW` handles and neither endpoint is a symlink/non-regular file before
+        // renaming (matching `compiler/drive/std_sysroot/seal.blood`).
+        if !k2_std_same_dir(entry_dir, k2_std_fd_id(entry_fd)) || !k2_std_same_dir(stage_dir, k2_std_fd_id(stage_fd)) {
+            return false
+        }
+        let src_ok: bool = match (try stage_fd.fstatat_bytes(bin_name, std.os.AT_SYMLINK_NOFOLLOW)) {
+            .Ok(st) => std.sys.stat_meta(st).kind is std.sys.FileKind.File
+            .Err(_) => false
+        }
+        if !src_ok { return false }
+        let dst_ok: bool = match (try entry_fd.fstatat_bytes(bin_name, std.os.AT_SYMLINK_NOFOLLOW)) {
+            .Ok(st) => std.sys.stat_meta(st).kind is std.sys.FileKind.File
+            .Err(std.os.Errno { code }) => code == std.os.ENOENT
+        }
+        if !dst_ok { return false }
+        let src_bin = blood.drive_core.path_join_sep(stage_dir, bin_name)
+        let dst_bin = blood.drive_core.path_join_sep(entry_dir, bin_name)
+        return provide { std.sys.SystemFs } {
+            (try std.sys.Fs.rename(src_bin, dst_bin)).is_ok()
+        }
+    }
+    try {
+        stage_fd.rename_at_bytes(bin_name, entry_fd, bin_name)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+priv fn run_try_publish_script_bin(cache_base: str, key: str, stage_dir: str, bin_name: str, uid: u32) -> bool needs { std.os.Libc } {
+    let entry_dir = blood.drive_core.path_join_sep(cache_base, key)
+    let entry_existed = provide { std.sys.SystemFs } { (try std.sys.Fs.lstat(entry_dir)).ok() is .Some(_) }
+    let ok = run_try_publish_script_bin_in(cache_base, entry_dir, key, stage_dir, bin_name, uid)
+    if !ok && !entry_existed {
+        // Closed `entry_fd` first so `rmdir` also succeeds on Windows; only removes empty dirs.
+        let _ = (try std.os.rmdir(entry_dir)).ok()
+    }
+    ok
+}
+
+/// Read a standalone script through [[std.sys.Fs.read_regular_bounded]] (follows symlinks to
+/// regular files, opens `O_NONBLOCK` so writerless FIFOs never hang, rejects directories, devices,
+/// sockets, and files larger than `max_bytes`) and reject embedded NUL bytes.
+priv fn run_read_script_with_cap(script_path: str, max_bytes: u64) -> Result<Vec<u8>, blood.diag.Rendered> needs { std.os.Libc } {
+    let read_res: Result<std.bytes.Bytes, std.sys.IoError> = provide { std.sys.SystemFs } {
+        try {
+            Result<std.bytes.Bytes, std.sys.IoError>.Ok(std.sys.Fs.read_regular_bounded(script_path, max_bytes)?)
+        } catch {
+            err => Result<std.bytes.Bytes, std.sys.IoError>.Err(err)
+        }
+    }
+    let bytes = match move read_res {
+        Result.Ok { value } => value
+        Result.Err { error: std.sys.IoError { kind, path } } => {
+            let msg: str = match kind {
+                std.sys.IoKind.IsDir => "cannot read '$path': script path is a directory"
+                std.sys.IoKind.Invalid => "cannot read '$path': expected a regular file of at most $max_bytes bytes"
+                _ => "cannot read '$path': ${kind.message()}"
+            }
+            return Result<Vec<u8>, blood.diag.Rendered>.Err(blood.diag.Rendered { text: "error: $msg\n", code: 2u8 })
+        }
+    }
+    let raw = std.bytes.Bytes.into_vec(move bytes)
+    for i in 0u64..raw.len() {
+        if raw[i] == 0u8 {
+            return Result<Vec<u8>, blood.diag.Rendered>.Err(
+                blood.diag.Rendered { text: "error: script contains a NUL byte: $script_path\n", code: 2u8 }
+            )
+        }
+    }
+    Result<Vec<u8>, blood.diag.Rendered>.Ok(move raw)
+}
+
+/// Resolve `std-store` for a standalone script via `BLOOD_STD_STORE` or the running compiler's
+/// bundled store, skipping `resolve_std_store`'s [[checkout_has_local_std]] check because the
+/// script is staged into an isolated temporary workspace with no `std/package.blood` of its own.
+priv fn run_resolve_script_std_store(mut disk: blood.drive_core.Disk, local_db: str) -> Option<str> needs { std.os.Libc } fails { blood.drive_core.IoFailed } {
+    if !disk.is_system() { return Option.None }
+    let env_override = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_STD_STORE") }
+    let exe = if env_override is Option.Some { Option<str>.None } else { blood.drive_core.self_image_path() }
+    resolve_std_store_with(mut disk, local_db, env_override, exe)?
+}
+
+priv fn run_load_std(
+    mut disk: blood.drive_core.Disk,
+    inv: CliInvocation,
+    image: blood.Hash,
+    std_source: RunStdSource,
+    frozen_lib: bool,
+    checkout_root: Option<str>,
+) -> QueryStd needs { std.os.Libc } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let lib = match std_source {
+        RunStdSource.Default => match checkout_root {
+            .None => {
+                // Standalone scripts stage into an ephemeral scratch store and never open `inv.db`,
+                // so pass an empty `local_db` to avoid a spurious `SameAsLocal` when
+                // `BLOOD_STD_STORE` matches the caller's cwd `.blood`.
+                match run_resolve_script_std_store(mut disk, "")? {
+                    .Some(dir) => query_std(mut disk, dir, image)?
+                    .None => QueryStd {}
+                }
+            }
+            .Some(root) => qv2_load_std(mut disk, inv, root, image)?
+        }
+        RunStdSource.Dir { path } => query_std(mut disk, path, image)?
+        RunStdSource.Empty => QueryStd {}
+    }
+    if frozen_lib { lib.frozen = true }
+    lib
+}
+
+/// Build a resolved workspace entry inside its own stack frame so every store session and lock is
+/// dropped before the caller spawns the produced binary.
+priv fn run_build_workspace(
+    inv: CliInvocation,
+    identity: blood.emit.BinaryIdentity,
+    root: str,
+    move build_cmd: Command,
+    mut tel: blood.diag.CallTelemetry,
+    std_source: RunStdSource,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    let build_inv = CliInvocation { cmd: build_cmd, verb: "build", ..inv.clone() }
+    let prof = blood.drive_core.RunProfile.off()
+    let disk = blood.drive_core.system_disk()
+    try {
+        let lib = run_load_std(mut disk, build_inv, identity.image, std_source, build_inv.read_only_store, .Some(root.clone()))?
+        let opts = Qv2RunOpts { build_resolved: true, output_mode: .StripGroupOtherWrite }
+        provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+            qv2_run_in_with(build_inv, root, mut lib, identity, mut prof, opts)?
+        }
+    } catch {
+        blood.drive_core.BackingRefused { dir, fault } => blood.diag.CallTelemetry.fail_store(mut tel, .StdStoreRefused { refused: blood.drive_core.BackingRefused { dir, fault } }, inv.format)
+        blood.drive_core.IoFailed { path, code } => blood.diag.CallTelemetry.fail_store(mut tel, .Io { path, code }, inv.format)
+    }
+}
+
+/// Open `<db>/run`, creating it `0o700`, and pin it: on POSIX it must be a real directory owned by
+/// `uid` with mode `0o700`. Every lock, link, sweep, and unlink uses this descriptor; `fchmod`
+/// enforces `0o700` when this call creates `run` (even if `umask` strips owner `w`/`x`).
+priv fn run_open_workspace_run_dir(
+    db: str,
+    uid: u32,
+    fmt: blood.diag.RenderFormat,
+) -> Result<std.os.DirFd, blood.diag.Rendered> needs { std.os.Libc } {
+    let flavor = std.path.host_flavor()
+    let clean_db = k2_strip_trailing_dot_segs(flavor, db)
+    if ws_kind_at(clean_db) is .Some(kind) {
+        if !(kind is .Dir) {
+            return .Err(cli_usage_refusal("refusing symlinked or non-directory store path at $clean_db", fmt))
+        }
+    }
+    let run_dir = std.path.join_in(flavor, clean_db, "run")
+    if ws_kind_at(run_dir) is .Some(kind) {
+        if kind is .Symlink {
+            return .Err(cli_usage_refusal("refusing symlinked run cache directory at $run_dir", fmt))
+        }
+        if !(kind is .Dir) {
+            return .Err(cli_usage_refusal("run cache path is not a directory: $run_dir", fmt))
+        }
+    }
+    let db_fd: std.os.DirFd = match move (try run_open_or_create_db_dir(clean_db, uid)) {
+        .Ok(d) => d
+        .Err(HostRefusal { text, .. }) => return .Err(cli_usage_refusal(text, fmt))
+    }
+    defer std.os.DirFd.close_quiet(move db_fd)
+    let created: bool = try {
+        db_fd.mkdir_at_bytes("run", RUN_POSIX_MODE_0700)?
+        true
+    } catch {
+        std.os.Errno { code } => if code == std.os.EEXIST { false } else {
+            return .Err(blood.diag.Rendered { text: "error: cannot create '$run_dir' (errno $code)\n", code: 2 })
+        }
+    }
+    let origin: RunDirOrigin = if created { .Created } else { .Existing }
+    match move run_open_private_child_verified(db_fd, "run", uid, origin, .OwnerRwx) {
+        .Some(d) => .Ok(move d)
+        .None => .Err(cli_usage_refusal("refusing run cache directory at $run_dir: it must be a directory you own with mode 0700", fmt))
+    }
+}
+
+/// Whether only `uid` can change the file `st` describes. Windows has no owner or mode bits here.
+priv fn run_file_stat_private(st: std.sys.CStat, uid: u32) -> bool {
+    if std.os.target() is .Windows { return true }
+    std.sys.stat_uid(st) == uid && (std.sys.stat_mode(st) & RUN_POSIX_GROUP_OTHER_WRITE) == 0
+}
+
+/// Whether `st` is a regular file only `uid` can change, and executable on POSIX.
+priv fn run_file_stat_private_exec(st: std.sys.CStat, uid: u32) -> bool {
+    if !(std.sys.stat_meta(st).kind is .File) || !run_file_stat_private(st, uid) { return false }
+    std.os.target() is .Windows || (std.sys.stat_mode(st) & RUN_POSIX_EXEC_MASK) != 0
+}
+
+/// Refuse when `run_dir` no longer names the pinned directory `run_id` (or `run_id` is absent).
+priv fn run_check_pinned_dir(
+    run_dir: str,
+    run_id: Option<std.sys.FileId>,
+    fmt: blood.diag.RenderFormat,
+) -> Option<blood.diag.Rendered> {
+    if k2_std_same_dir(run_dir, run_id) { return .None }
+    .Some(cli_usage_refusal("refusing run cache directory at $run_dir: directory changed after opening", fmt))
+}
+
+/// Refuse the cached binary `leaf` unless it is absent or an executable regular file only `uid`
+/// can change: a receipt hit runs it without relinking, so its mode is checked, never repaired.
+priv fn run_refuse_unsafe_bin(
+    run_fd: std.os.DirFd,
+    run_dir: str,
+    leaf: str,
+    uid: u32,
+    fmt: blood.diag.RenderFormat,
+) -> Option<blood.diag.Rendered> needs { std.os.Libc } {
+    let shown = std.path.join_in(std.path.host_flavor(), run_dir, leaf)
+    let st = match (try run_fd.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)) {
+        .Ok(value) => value
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ENOENT { return .None }
+            return .Some(blood.diag.Rendered { text: "error: cannot stat '$shown' (errno $code)\n", code: 2 })
+        }
+    }
+    let kind = std.sys.stat_meta(st).kind
+    if kind is .Symlink { return .Some(cli_usage_refusal("refusing symlinked run binary at $shown", fmt)) }
+    if !(kind is .File) { return .Some(cli_usage_refusal("run binary path is not a regular file: $shown", fmt)) }
+    if run_file_stat_private_exec(st, uid) { return .None }
+    .Some(cli_usage_refusal("refusing run binary at $shown: it must be yours, executable, and not writable by group or others; delete it and run again", fmt))
+}
+
+/// Take `<key>.lock` in the pinned run directory, waiting for another holder of the same lock. A
+/// symlink, a non-regular file, a hard-linked lock (`nlink > 1`), or a lock someone else could
+/// hold open for writing is refused. Opened `O_RDWR` so Linux NFS byte-range emulation works.
+priv fn run_lock_key(
+    run_fd: std.os.DirFd,
+    run_dir: str,
+    key: str,
+    uid: u32,
+    fmt: blood.diag.RenderFormat,
+) -> std.os.Fd needs { std.os.Libc } fails { blood.diag.Rendered } {
+    let leaf = "$key.lock"
+    let shown = std.path.join_in(std.path.host_flavor(), run_dir, leaf)
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let lock: std.os.Fd = match move (try run_fd.open_at_bytes(leaf, flags, RUN_LOCK_MODE)) {
+        .Ok(fd) => fd
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ELOOP || code == std.os.EISDIR {
+                fail cli_usage_refusal("refusing run lock at $shown: it must be a regular file only you can write", fmt)
+            }
+            fail blood.diag.Rendered { text: "error: cannot open '$shown' (errno $code)\n", code: 2 }
+        }
+    }
+    {
+        errdefer std.os.close_quiet(move lock)
+        let st: std.sys.CStat = match (try lock.borrow().fstat()) {
+            .Ok(value) => value
+            .Err(std.os.Errno { code }) => fail blood.diag.Rendered { text: "error: cannot stat '$shown' (errno $code)\n", code: 2 }
+        }
+        if !(std.sys.stat_meta(st).kind is .File && run_file_stat_private(st, uid)) {
+            fail cli_usage_refusal("refusing run lock at $shown: it must be a regular file only you can write", fmt)
+        }
+        if std.sys.stat_nlink(st) > 1 {
+            fail cli_usage_refusal("refusing hard-linked run lock at $shown: it must not have multiple links", fmt)
+        }
+        provide { std.sys.SystemFs } {
+            try { std.sys.Fs.lock(lock, .Exclusive)? } catch {
+                std.sys.IoError { kind, .. } => fail blood.diag.Rendered { text: "error: cannot lock '$shown': ${kind.message()}\n", code: 2 }
+            }
+        }
+    }
+    move lock
+}
+
+priv fn run_all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    s != ""
+}
+
+priv fn run_read_trimmed_scope_file(path: str) -> Option<str> needs { std.os.Libc } {
+    let raw = std.bytes.Bytes.new()
+    if (try std.os.read_file(path, mut raw)).is_err() { return .None }
+    let n = raw.len()
+    while n > 0 && (raw.byte(n - 1) == '\n' || raw.byte(n - 1) == '\r' || raw.byte(n - 1) == ' ') {
+        n -= 1
+    }
+    if n == 0 || n > 128 { return .None }
+    (try std.bytes.to_str_ascii(raw.view_range(0, n))).ok()
+}
+
+priv fn run_linux_pid_ns() -> Option<str> needs { std.os.Libc } {
+    let ns_dir: std.os.DirFd = match move (try std.os.DirFd.open_dir("/proc/self/ns")) {
+        .Ok(d) => d
+        .Err(_) => return .None
+    }
+    defer std.os.DirFd.close_quiet(move ns_dir)
+    let buf = std.bytes.Bytes.zeroed(128)
+    let n = {
+        let slice = buf.slice_mut(0, 128)
+        match (try std.os.readlinkat(ns_dir, "pid", mut slice)) {
+            .Ok(v) => v
+            .Err(_) => return .None
+        }
+    }
+    if n == 0 || n >= 128 { return .None }
+    (try std.bytes.to_str_ascii(buf.view_range(0, n))).ok()
+}
+
+/// 32-hex keyed BLAKE3 digest of this host and PID namespace, embedded in private executable names
+/// so a container or host sharing `--db` never treats namespace-local `ESRCH` as proof another
+/// launcher exited. On Linux, binds hostname, `/etc/machine-id` (or `/var/lib/dbus/machine-id` or
+/// `/proc/sys/kernel/random/boot_id`, plus `boot_id` when readable so cloned machine IDs on
+/// distinct hosts stay isolated), and `/proc/self/ns/pid`, failing closed (`None`) if any required
+/// piece is unavailable. On macOS and Windows, binds hostname. Raw identifiers never leave memory.
+priv fn run_owner_scope_tag() -> Option<str> needs { std.os.Libc } {
+    if std.os.target() is .Wasm { return .None }
+    let host = provide { std.sys.SystemEnv } { (try std.sys.Env.hostname()).ok() } ?? return .None
+    if host == "" { return .None }
+    let h = std.hash.Blake3.derive_key(RUN_OWNER_SCOPE_DOMAIN)
+    run_hash_str(mut h, host)
+    if std.os.linux() {
+        let boot_id = run_read_trimmed_scope_file("/proc/sys/kernel/random/boot_id") ?? ""
+        let machine_id: str = if run_read_trimmed_scope_file("/etc/machine-id") is .Some(id) {
+            id
+        } else if run_read_trimmed_scope_file("/var/lib/dbus/machine-id") is .Some(id) {
+            id
+        } else if boot_id != "" {
+            boot_id.clone()
+        } else {
+            return .None
+        }
+        let pid_ns = run_linux_pid_ns() ?? return .None
+        run_hash_str(mut h, "linux")
+        run_hash_str(mut h, machine_id)
+        run_hash_str(mut h, boot_id)
+        run_hash_str(mut h, pid_ns)
+    } else {
+        run_hash_str(mut h, "host")
+    }
+    let hex = blood.Hash.hex(blood.hash_from_bytes(h.finish()))
+    .Some(hex[0..RUN_OWNER_SCOPE_HEX_LEN].clone())
+}
+
+/// The process id in a private executable name `<key>.<scope>.<pid>.<n>[.exe]` matching `scope`
+/// ([[run_link_private_bin_in]]), or `None` for any other name under `<db>/run`, including
+/// `<key>.lock`, `<key>.exe`, unscoped names, or names owned by another host or PID namespace.
+priv fn run_private_bin_pid_for(name: str, key: str, scope: str) -> Option<u64> {
+    if scope.len() != RUN_OWNER_SCOPE_HEX_LEN { return .None }
+    let prefix = "$key.$scope."
+    if !name.starts_with(prefix) { return .None }
+    let rest: str = name[prefix.len()..name.len()].clone()
+    let fields = rest.split(".")
+    if !(fields.len() == 2 || (fields.len() == 3 && fields[2] == "exe")) { return .None }
+    if !run_all_digits(fields[0]) || fields[0].len() > 10 || !run_all_digits(fields[1]) { return .None }
+    let pid: u64 = 0
+    for i in 0..fields[0].len() { pid = pid * 10 + (fields[0].byte(i) - '0').to_u64() }
+    if pid == 0 { .None } else { .Some(pid) }
+}
+
+/// Unlink private executables of `key` in the same `scope_opt` whose launcher died before cleanup.
+/// Fails closed when `scope_opt` is `None`, skips `self_pid`, requires a non-symlink regular file
+/// owned by `uid`, and bounds each pass. Lists through a fresh descriptor because tmpfs and btrfs
+/// hide entries created after `run_fd` was opened before the lock.
+priv fn run_sweep_private_bins_in(
+    run_fd: std.os.DirFd,
+    key: str,
+    scope_opt: Option<str>,
+    self_pid: u64,
+    uid: u32,
+) needs { std.os.Libc } {
+    let .Some(scope) = scope_opt else { return }
+    let scan: std.os.DirFd = match move (try run_fd.open_dir_at_nofollow(".")) {
+        .Ok(fd) => fd
+        .Err(_) => return
+    }
+    defer std.os.DirFd.close_quiet(move scan)
+    let entries = (try scan.list_dir()).ok() ?? return
+    let scanned: u64 = 0
+    let removed: u64 = 0
+    for e in entries {
+        if scanned >= RUN_SWEEP_MAX_ENTRIES || removed >= RUN_SWEEP_MAX_REMOVED { break }
+        scanned += 1
+        let .Some(pid) = run_private_bin_pid_for(e.name, key, scope) else { continue }
+        if pid == self_pid { continue }
+        let owned_reg: bool = match (try run_fd.fstatat_bytes(e.name, std.os.AT_SYMLINK_NOFOLLOW)).ok() {
+            .Some(st) => (std.sys.stat_meta(st).kind is .File) && (std.os.target() is .Windows || std.sys.stat_uid(st) == uid)
+            .None => false
+        }
+        if !owned_reg { continue }
+        let gone: bool = provide { std.sys.SystemProcess } {
+            try { std.sys.Process.kill(pid, 0)?; false } catch { std.os.Errno { code } => code == std.os.ESRCH }
+        }
+        if gone && (try run_fd.unlink_at(e.name, 0)).is_ok() { removed += 1 }
+    }
+}
+
+/// Whether `code` from `linkat(2)` means hard links are unsupported or capped, allowing the copy
+/// fallback instead of hiding lookup, permission, or space errors.
+priv fn run_link_fallback_errno(code: i32) -> bool {
+    code == std.os.EXDEV
+        || code == std.os.EPERM
+        || code == std.os.ENOSYS
+        || code == std.os.ENOTSUP
+        || (!(std.os.target() is .Windows) && (code == RUN_ERRNO_EMLINK || code == std.rt.TH_EOPNOTSUPP))
+}
+
+/// Verified read-only descriptor and non-empty `FileId` for a staged private executable.
+priv struct RunPinnedFile {
+    priv fd: std.os.Fd
+    priv file_id: std.sys.FileId
+}
+
+/// Whether staging tries a private hard link before copying, or forces the copy path (tests).
+@derive(Copy, std.Eq)
+priv enum RunStageMode { LinkOrCopy, CopyOnly }
+
+/// Outcome of [[run_link_private_bin_in]]: a new hard link, or a private copy paired with the
+/// read-only descriptor verified against the copy's `FileId` before closing the writer.
+priv enum RunPrivateEntry {
+    Linked { leaf: str }
+    Copied { leaf: str, pinned: RunPinnedFile }
+}
+
+/// Open `leaf` inside `run_fd` read-only without following symlinks and verify via `fstat` that it
+/// is a private executable regular file whose `FileId` matches `expected_id` (never `None`).
+priv fn run_open_verified_bin(
+    run_fd: std.os.DirFd,
+    leaf: str,
+    expected_id: Option<std.sys.FileId>,
+    uid: u32,
+) -> RunPinnedFile needs { std.os.Libc } fails { std.os.Errno } {
+    let .Some(want) = expected_id else { fail std.os.Errno { code: std.os.EACCES } }
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = run_fd.open_at_bytes(leaf, flags, 0)?
+    {
+        errdefer std.os.close_quiet(move fd)
+        let st = fd.borrow().fstat()?
+        if !run_file_stat_private_exec(st, uid) || std.sys.stat_meta(st).file_id() != .Some(want) {
+            fail std.os.Errno { code: std.os.EACCES }
+        }
+    }
+    RunPinnedFile { fd: move fd, file_id: want }
+}
+
+/// Give `cache_leaf` a second name only this call spawns, `<key>.<scope>.<pid>.<n>[.exe]` (with
+/// non-sweepable tag `"u"` when `scope_opt` is `None`). `linkat` without `AT_SYMLINK_FOLLOW`
+/// never follows a symlink; where hard links are unsupported ([[run_link_fallback_errno]]), falls
+/// back to a private copy. `cache_leaf` itself is never returned.
+priv fn run_link_private_bin_in(
+    run_fd: std.os.DirFd,
+    key: str,
+    cache_leaf: str,
+    scope_opt: Option<str>,
+    uid: u32,
+    expected_src: Option<std.sys.FileId>,
+    mode: RunStageMode,
+) -> RunPrivateEntry needs { std.os.Libc } fails { std.os.Errno } {
+    let ext: str = if cache_leaf.ends_with(".exe") { ".exe" } else { "" }
+    let tag: str = scope_opt ?? "u"
+    let pid = std.os.current_pid()
+    for n in 0..RUN_PRIVATE_NAME_TRIES {
+        let leaf = "$key.$tag.$pid.$n$ext"
+        if mode is .LinkOrCopy {
+            let linked: i32 = try {
+                run_fd.link_at_bytes(cache_leaf, run_fd, leaf, 0)?
+                0
+            } catch { std.os.Errno { code } => code }
+            if linked == 0 { return .Linked { leaf } }
+            if linked == std.os.EEXIST { continue }
+            if !run_link_fallback_errno(linked) { fail std.os.Errno { code: linked } }
+        }
+        match move (try run_copy_private_bin(run_fd, cache_leaf, leaf, uid, expected_src)) {
+            .Ok(pinned) => return .Copied { leaf, pinned: move pinned }
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.EEXIST { fail std.os.Errno { code } }
+            }
+        }
+    }
+    fail std.os.Errno { code: std.os.EEXIST }
+}
+
+/// Copy `cache_leaf` to the new name `leaf`, both in `run_fd` and neither followed. Verifies on
+/// the opened source descriptor that it is an executable regular file only `uid` can change (and
+/// matches `expected_src` when given), preserves its owner bits (`mode & 0o700`, requiring owner
+/// execute on POSIX), and opens a read-only descriptor verified against the destination's `FileId`
+/// while the writer descriptor is still open (pinning the inode against reuse) before closing the
+/// writer descriptor so no writable descriptor stays open (`ETXTBSY`).
+priv fn run_copy_private_bin(
+    run_fd: std.os.DirFd,
+    cache_leaf: str,
+    leaf: str,
+    uid: u32,
+    expected_src: Option<std.sys.FileId>,
+) -> RunPinnedFile needs { std.os.Libc } fails { std.os.Errno } {
+    let is_win = std.os.windows()
+    std.os.validate_single_leaf_bytes_in(is_win, cache_leaf)?
+    std.os.validate_single_leaf_bytes_in(is_win, leaf)?
+    let rflags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let src_fd = run_fd.open_at_bytes(cache_leaf, rflags, 0)?
+    defer std.os.close_quiet(move src_fd)
+    let src_st = src_fd.borrow().fstat()?
+    if !run_file_stat_private_exec(src_st, uid) { fail std.os.Errno { code: std.os.EACCES } }
+    if expected_src is .Some(want) && std.sys.stat_meta(src_st).file_id() != .Some(want) {
+        fail std.os.Errno { code: std.os.EACCES }
+    }
+    let dst_mode: u32 = std.sys.stat_mode(src_st).to_u32() & 0o700
+    if !(std.os.target() is .Windows) && (dst_mode & 0o100) == 0 {
+        fail std.os.Errno { code: std.os.EACCES }
+    }
+    let wflags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let dst_fd = run_fd.open_at_bytes(leaf, wflags, 0o600)?
+    errdefer { let _ = (try run_fd.unlink_at(leaf, 0)).ok() }
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let opened: Result<RunPinnedFile, std.os.Errno> = try {
+        loop {
+            let n: u64 = {
+                let slice: [u8] = buf.slice_mut(0, 65536)
+                std.os.read(src_fd, mut slice)?
+            }
+            if n == 0 { break }
+            std.os.write_all(dst_fd, buf.view_range(0, n))?
+        }
+        if !(std.os.target() is .Windows) {
+            std.os.fchmod(dst_fd.borrow().raw_fd(), dst_mode)?
+        }
+        let dst_id = std.sys.stat_meta(dst_fd.borrow().fstat()?).file_id()
+        .Ok(run_open_verified_bin(run_fd, leaf, dst_id, uid)?)
+    } catch {
+        e => .Err(e)
+    }
+    let cerr: Option<std.os.Errno> = try { std.os.close(move dst_fd)?; .None } catch { e => .Some(e) }
+    match move opened {
+        .Ok(pinned) => {
+            if cerr is .Some(e) {
+                std.os.close_quiet(move pinned.fd)
+                fail e
+            }
+            move pinned
+        }
+        .Err(e) => fail e
+    }
+}
+
+/// A private executable staged under `<db>/run`, paired with its verified descriptor so Linux runs
+/// `/proc/self/fd/<fd>` without re-resolving `<db>/run` by path.
+priv struct RunStagedBin {
+    priv leaf: str
+    priv fd: std.os.Fd
+    priv file_id: std.sys.FileId
+}
+
+priv fn run_relocate_fd_above_stdio(
+    move fd: std.os.Fd,
+) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    if !std.os.linux() { return move fd }
+    let (moved, duped) = {
+        errdefer std.os.close_quiet(move fd)
+        daemon_dup_above_errno(fd.borrow().raw_fd(), 3)?
+    }
+    if !duped { return move fd }
+    std.os.close_quiet(move fd)
+    std.os.from_raw(moved)
+}
+
+/// Stage `cache_leaf` to a private leaf inside `run_fd` and return its verified read-only
+/// descriptor (matching `cache_leaf`'s `FileId` when hard-linked, or the freshly written copy's
+/// `FileId` pinned by [[run_copy_private_bin]] without reopening by name).
+priv fn run_stage_private_bin_with(
+    run_fd: std.os.DirFd,
+    key: str,
+    cache_leaf: str,
+    scope_opt: Option<str>,
+    uid: u32,
+    mode: RunStageMode,
+) -> RunStagedBin needs { std.os.Libc } fails { std.os.Errno } {
+    let cache_st = run_fd.fstatat_bytes(cache_leaf, std.os.AT_SYMLINK_NOFOLLOW)?
+    if !run_file_stat_private_exec(cache_st, uid) { fail std.os.Errno { code: std.os.EACCES } }
+    let .Some(cache_id) = std.sys.stat_meta(cache_st).file_id() else {
+        fail std.os.Errno { code: std.os.EACCES }
+    }
+    match move run_link_private_bin_in(run_fd, key, cache_leaf, scope_opt, uid, .Some(cache_id), mode)? {
+        .Linked { leaf } => {
+            errdefer { let _ = (try run_fd.unlink_at(leaf, 0)).ok() }
+            let RunPinnedFile { fd: opened, file_id } = run_open_verified_bin(run_fd, leaf, .Some(cache_id), uid)?
+            let fd = run_relocate_fd_above_stdio(move opened)?
+            RunStagedBin { leaf, fd: move fd, file_id }
+        }
+        .Copied { leaf, pinned } => {
+            errdefer { let _ = (try run_fd.unlink_at(leaf, 0)).ok() }
+            let RunPinnedFile { fd: opened, file_id } = move pinned
+            let fd = run_relocate_fd_above_stdio(move opened)?
+            RunStagedBin { leaf, fd: move fd, file_id }
+        }
+    }
+}
+
+priv fn run_stage_private_bin(
+    run_fd: std.os.DirFd,
+    key: str,
+    cache_leaf: str,
+    scope_opt: Option<str>,
+    uid: u32,
+) -> RunStagedBin needs { std.os.Libc } fails { std.os.Errno } {
+    run_stage_private_bin_with(run_fd, key, cache_leaf, scope_opt, uid, .LinkOrCopy)?
+}
+
+priv fn run_path_matches_pinned(
+    run_dir: str,
+    run_id: Option<std.sys.FileId>,
+    path: str,
+    file_id: std.sys.FileId,
+) -> bool {
+    if !k2_std_same_dir(run_dir, run_id) { return false }
+    match (provide { std.sys.SystemFs } { (try std.sys.Fs.lstat(path)).ok() }) {
+        .Some(st) => (st.kind is .File) && st.file_id() == .Some(file_id)
+        .None => false
+    }
+}
+
+/// Whether the already-opened, `fstat`-verified regular file `fd` starts with `#!` (such as a
+/// `dev_x64` provider-backed launcher). Loops past short 1-byte `pread` reads until 2 bytes or EOF.
+priv fn run_fd_is_shebang(fd: std.os.BorrowedFd) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let hdr = std.bytes.Bytes.zeroed(2)
+    let got: u64 = 0
+    while got < 2 {
+        let n = {
+            let slice = hdr.slice_mut(got, 2)
+            fd.pread(mut slice, got)?
+        }
+        if n == 0 { return false }
+        got += n
+    }
+    hdr.byte(0) == '#' && hdr.byte(1) == '!'
+}
+
+/// Spawn a staged private binary: on Linux via `/proc/self/fd/<fd>` for non-shebang binaries (no
+/// path lookup of `run_dir`, and `O_CLOEXEC` closes `fd` on `execve`; note that this requires
+/// `/proc` to be mounted and leaves the child with a dangling `/proc/self/fd/<fd>` `argv[0]`
+/// until `std.sys.RawCommand`/`Command` supports a separate `argv0` override). For `#!` launchers
+/// on Linux (such as `dev_x64`'s provider-backed launcher, whose interpreter reopens `args[1]` with
+/// `O_NOFOLLOW` after `execve`, where an `O_CLOEXEC` procfs magic symlink would fail) and on macOS,
+/// keep the `O_RDONLY | O_CLOEXEC` descriptor open until after spawning to pin the inode against
+/// same-UID unlink/reuse, re-verifying `run_dir` and `leaf` match their pinned `FileId` right
+/// before spawn. On Windows, close the handle before spawning after the same `FileId` check.
+priv fn run_spawn_pinned(
+    run_dir: str,
+    run_id: Option<std.sys.FileId>,
+    move staged: RunStagedBin,
+    args: Vec<str>,
+    explicit_env: Option<Vec<str>>,
+    opts: std.sys.SpawnOptions,
+    fmt: blood.diag.RenderFormat,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    let RunStagedBin { leaf, fd, file_id } = move staged
+    let shown = std.path.join_in(std.path.host_flavor(), run_dir, leaf)
+    if std.os.target() is .Windows {
+        let matched = run_path_matches_pinned(run_dir, run_id, shown, file_id)
+        std.os.close_quiet(move fd)
+        if !matched {
+            return cli_usage_refusal("refusing run binary at $shown: path changed after staging", fmt)
+        }
+        return run_spawn_and_render(shown, args, explicit_env, opts)
+    }
+    defer std.os.close_quiet(move fd)
+    if std.os.linux() {
+        let is_shebang: bool = match (try run_fd_is_shebang(fd.borrow())) {
+            .Ok(value) => value
+            .Err(std.os.Errno { code }) => {
+                return blood.diag.Rendered { text: "error: cannot read '$shown' (errno $code)\n", code: 2 }
+            }
+        }
+        if !is_shebang {
+            let exec_path = "/proc/self/fd/${fd.borrow().raw_fd()}"
+            return run_spawn_and_render_as(exec_path, shown, args, explicit_env, opts)
+        }
+    }
+    if !run_path_matches_pinned(run_dir, run_id, shown, file_id) {
+        return cli_usage_refusal("refusing run binary at $shown: path changed after staging", fmt)
+    }
+    run_spawn_and_render(shown, args, explicit_env, opts)
+}
+
+/// Lock stems and output leaf inside a pinned `<db>/run` directory for [[run_build_private_bin]].
+priv struct RunCacheTarget {
+    priv run_dir: str
+    priv cursor_key: str
+    priv key: str
+    priv cache_leaf: str
+}
+
+/// Build `<slot.run_dir>/<slot.cache_leaf>` holding the cursor-domain lock and the per-key lock (in
+/// that order), verify `slot.run_dir` still matches `run_id` around the path-based build, and stage
+/// a pinned private binary. Both locks are released before returning so a child calling `blood`
+/// never waits on them. Group/other write bits are stripped inside `link_publish` without touching `umask`.
+priv fn run_build_private_bin(
+    inv: CliInvocation,
+    identity: blood.emit.BinaryIdentity,
+    root: str,
+    move build_cmd: Command,
+    mut tel: blood.diag.CallTelemetry,
+    std_source: RunStdSource,
+    run_fd: std.os.DirFd,
+    run_id: Option<std.sys.FileId>,
+    slot: RunCacheTarget,
+    uid: u32,
+) -> Result<RunStagedBin, blood.diag.Rendered> needs { std.os.Libc } {
+    let cursor_lock: std.os.Fd = match move (try run_lock_key(run_fd, slot.run_dir, slot.cursor_key, uid, inv.format)) {
+        .Ok(fd) => fd
+        .Err(out) => return .Err(out)
+    }
+    defer std.os.close_quiet(move cursor_lock)
+    let lock: std.os.Fd = match move (try run_lock_key(run_fd, slot.run_dir, slot.key, uid, inv.format)) {
+        .Ok(fd) => fd
+        .Err(out) => return .Err(out)
+    }
+    defer std.os.close_quiet(move lock)
+    if run_check_pinned_dir(slot.run_dir, run_id, inv.format) is .Some(out) { return .Err(out) }
+    if run_refuse_unsafe_bin(run_fd, slot.run_dir, slot.cache_leaf, uid, inv.format) is .Some(out) { return .Err(out) }
+    let built = run_build_workspace(inv, identity, root, move build_cmd, mut tel, std_source)
+    if built.code != 0 { return .Err(built) }
+    if run_check_pinned_dir(slot.run_dir, run_id, inv.format) is .Some(out) { return .Err(out) }
+    if run_refuse_unsafe_bin(run_fd, slot.run_dir, slot.cache_leaf, uid, inv.format) is .Some(out) { return .Err(out) }
+    let scope = run_owner_scope_tag()
+    run_sweep_private_bins_in(run_fd, slot.key, scope, std.os.current_pid().to_u64(), uid)
+    try { .Ok(run_stage_private_bin(run_fd, slot.key, slot.cache_leaf, scope, uid)?) } catch {
+        std.os.Errno { code } => .Err(blood.diag.Rendered {
+            text: "error: cannot stage '${std.path.join_in(std.path.host_flavor(), slot.run_dir, slot.cache_leaf)}' to run it (errno $code)\n",
+            code: 2,
+        })
+    }
+}
+
+priv fn run_workspace_resolve(
+    mut disk: blood.drive_core.Disk,
+    inv: CliInvocation,
+    identity_opt: Option<blood.emit.BinaryIdentity>,
+    mut image: blood.Hash,
+    target_entry: str,
+    mode: RunBuildMode,
+    target: str,
+    args: Vec<str>,
+    mut tel: blood.diag.CallTelemetry,
+    root_override: Option<str>,
+    std_source: RunStdSource,
+    explicit_env: Option<Vec<str>>,
+    opts: std.sys.SpawnOptions,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    if !disk.is_system() {
+        return cli_usage_refusal("`blood run` requires a real filesystem checkout; the in-memory legacy driver is removed", inv.format)
+    }
+    let access: blood.host.CacheAccess = if inv.read_only_store { .ReadOnly } else { .ReadWrite }
+    let opened_db = cli_resolve_invocation_db_leased(mut disk, inv, access, .Require, .EmitStderr, root_override)
+    let (resolved, store_lease) = match move opened_db {
+        .Ok(pair) => move pair
+        .Err(refusal) => return refusal
+    }
+    defer release_cli_store_lease(move store_lease)
+    let db = resolved.db
+    let resolved_inv = CliInvocation { db: db.clone(), ..inv.clone() }
+    let identity = match resolve_cli_identity(resolved_inv, identity_route(inv, false), identity_opt, resolved.identity_access) {
+        .Ok(v) => v
+        .Err(refusal) => return refusal
+    }
+    image = identity.image
+    // Resolve the checkout root and build entry before touching `<db>/run` so invalid targets never
+    // leave empty cache directories behind and workspace members hash their resolved entry name.
+    let probe_cmd = Command.Build {
+        entry: target_entry.clone(),
+        out: "blood-run",
+        target: target.clone(),
+        dev: run_mode_is_dev(mode),
+        symbols: mode.symbols,
+        kind: blood.drive_core.LinkKind.Executable,
+    }
+    let probe_inv = CliInvocation { cmd: probe_cmd.clone(), verb: "build", ..resolved_inv.clone() }
+    let root: str = match root_override {
+        Option.Some(r) => r.clone()
+        Option.None => qv2_checkout_root(mut disk, probe_inv)
+    }
+    let start = cli_build_launch_dir(mut disk, root)
+    let resolved_cmd = match qv2_resolve_build_cmd(mut disk, root, probe_cmd, start, "run") {
+        Result.Ok { value } => value
+        Result.Err { error } => return cli_usage_refusal(error, inv.format)
+    }
+    let effective_target = qv2_target_triple(resolved_cmd)
+    if qv2_unknown_target_refusal(effective_target) is .Some(why) {
+        return qv2_host_refused(HostRefusal { text: why }, inv.format, 1)
+    }
+    let Command.Build { entry: resolved_entry, target: res_target, dev: res_dev, symbols: res_symbols, kind: res_kind, state_type: res_state, emit_header: res_header, emit_ir: res_emit_ir, rt_prefix: res_rt_prefix, sanitizer: res_san, lto: res_lto, pgo: res_pgo, opt: res_opt, .. } = move resolved_cmd else {
+        return cli_usage_refusal("expected a build target for `blood run`", inv.format)
+    }
+    let key = run_workspace_cache_key(resolved_entry, mode, effective_target)
+    let bin_leaf = "$key${run_exe_ext(effective_target)}"
+    if inv.read_only_store {
+        let scratch = try { blood.drive_core.scratch_work_dir("blood-run")? } catch {
+            blood.drive_core.IoFailed { path, code } => {
+                return blood.diag.Rendered { text: "error: cannot create scratch directory '$path' (errno $code)\n", code: 2u8 }
+            }
+        }
+        defer { run_remove_tree_quiet(scratch) }
+        let cache_bin = blood.drive_core.path_join_sep(scratch, bin_leaf)
+        let final_cmd = Command.Build { entry: resolved_entry, out: cache_bin.clone(), target: res_target, dev: res_dev, symbols: res_symbols, kind: res_kind, state_type: res_state, emit_header: res_header, emit_ir: res_emit_ir, rt_prefix: res_rt_prefix, sanitizer: res_san, lto: res_lto, pgo: res_pgo, opt: res_opt }
+        let built = run_build_workspace(resolved_inv, identity, root, move final_cmd, mut tel, std_source)
+        if built.code != 0u8 { return built }
+        return run_spawn_and_render(cache_bin, args, explicit_env, opts)
+    }
+    let flavor = std.path.host_flavor()
+    let clean_db = k2_strip_trailing_dot_segs(flavor, db)
+    let uid = blood.drive_core.host_geteuid()
+    let run_fd: std.os.DirFd = match move run_open_workspace_run_dir(clean_db, uid, inv.format) {
+        .Ok(fd) => fd
+        .Err(out) => return out
+    }
+    defer std.os.DirFd.close_quiet(move run_fd)
+    let run_id = k2_std_fd_id(run_fd)
+    let run_dir = std.path.join_in(flavor, clean_db, "run")
+    let final_cmd = Command.Build { entry: resolved_entry, out: std.path.join_in(flavor, run_dir, bin_leaf), target: res_target, dev: res_dev, symbols: res_symbols, kind: res_kind, state_type: res_state, emit_header: res_header, emit_ir: res_emit_ir, rt_prefix: res_rt_prefix, sanitizer: res_san, lto: res_lto, pgo: res_pgo, opt: res_opt }
+    let cursor_key = run_cursor_lock_key(final_cmd, effective_target)
+    let slot = RunCacheTarget { run_dir: run_dir.clone(), cursor_key, key, cache_leaf: bin_leaf }
+    let staged = match move run_build_private_bin(resolved_inv, identity, root, move final_cmd, mut tel, std_source, run_fd, run_id, slot, uid) {
+        .Ok(value) => value
+        .Err(error) => return error
+    }
+    let private_leaf = staged.leaf.clone()
+    defer { let _ = (try run_fd.unlink_at(private_leaf, 0)).ok() }
+    run_spawn_pinned(run_dir, run_id, move staged, args, explicit_env, opts, inv.format)
+}
+
+/// Build a staged single-file script workspace inside its own stack frame so the ephemeral store
+/// and any backing std-store handle close before publishing or executing the binary.
+priv fn run_build_script(
+    inv: CliInvocation,
+    identity: blood.emit.BinaryIdentity,
+    stage: RunScriptStage,
+    mode: RunBuildMode,
+    target: str,
+    mut tel: blood.diag.CallTelemetry,
+    move lib: QueryStd,
+    cc_capture: CcCapture,
+    host_cache_access: blood.host.CacheAccess,
+) -> (blood.diag.Rendered, Option<ObservedBuildCc>) needs { std.os.Libc } {
+    let build_cmd = Command.Build {
+        entry: stage.entry.clone(),
+        out: stage.out_bin.clone(),
+        target: target.clone(),
+        dev: run_mode_is_dev(mode),
+        symbols: mode.symbols,
+        kind: blood.drive_core.LinkKind.Executable,
+    }
+    // The staged store under `stage.db` is always a brand-new ephemeral scratch store; keeping
+    // `build_inv.read_only_store = false` allows staging it even when `host_cache_access` is
+    // `.ReadOnly` (`--read-only-store` or `cache_base is .None`), while the caller freezes `lib`
+    // and `force_scratch_artifacts` keeps the host object cache untouched, and
+    // `disable_dev_image = true` forces a self-contained executable that outlives `stage`.
+    let build_inv = CliInvocation {
+        db: stage.db.clone(),
+        branch: DRIVE_DEFAULT_BRANCH,
+        read_only_store: false,
+        db_explicit: true,
+        branch_explicit: false,
+        cmd: build_cmd,
+        verb: "build",
+        ..inv.clone()
+    }
+    let prof = blood.drive_core.RunProfile.off()
+    let run_opts = Qv2RunOpts {
+        build_resolved: true,
+        force_scratch_artifacts: host_cache_access is .ReadOnly,
+        disable_dev_image: true,
+        script_source: .Some(ScriptSourceOverride {
+            staged_path: RUN_SCRIPT_STAGED_FILE,
+            display_path: stage.display_path.clone(),
+            default_ns: RUN_SCRIPT_DEFAULT_NS,
+        }),
+        cc_capture,
+    }
+    let loaded_lib = move lib
+    try {
+        provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+            let no_daemon: Option<DaemonState> = .None
+            qv2_run_observing_cc(mut no_daemon, build_inv, stage.ws_dir, mut loaded_lib, identity, mut prof, run_opts)?
+        }
+    } catch {
+        blood.drive_core.BackingRefused { dir, fault } => (blood.diag.CallTelemetry.fail_store(mut tel, .StdStoreRefused { refused: blood.drive_core.BackingRefused { dir, fault } }, inv.format), .None)
+        blood.drive_core.IoFailed { path, code } => (blood.diag.CallTelemetry.fail_store(mut tel, .Io { path, code }, inv.format), .None)
+    }
+}
+
+priv fn run_script_with(
+    disk: blood.drive_core.Disk,
+    inv: CliInvocation,
+    identity: blood.emit.BinaryIdentity,
+    script_path: str,
+    mode: RunBuildMode,
+    target: str,
+    args: Vec<str>,
+    mut tel: blood.diag.CallTelemetry,
+    cache_base: Option<str>,
+    std_source: RunStdSource,
+    explicit_env: Option<Vec<str>>,
+    opts: std.sys.SpawnOptions,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    if !disk.is_system() {
+        return cli_usage_refusal("`blood run` requires a real filesystem checkout; the in-memory legacy driver is removed", inv.format)
+    }
+    let file_bytes = match move run_read_script_with_cap(script_path, RUN_SCRIPT_MAX_BYTES) {
+        Result.Ok { value } => value
+        Result.Err { error } => return error
+    }
+    let effective_target = qv2_target_triple(.Run {
+        target_entry: "",
+        dev: run_mode_is_dev(mode),
+        symbols: mode.symbols,
+        target: target.clone(),
+        args: [],
+    })
+    if qv2_unknown_target_refusal(effective_target) is .Some(why) {
+        return qv2_host_refused(HostRefusal { text: why }, inv.format, 1)
+    }
+    // Resolve and validate the `std-store` manifest before cache lookup so switching stores,
+    // replacing a store in place, or passing a missing/corrupt/disabled `BLOOD_STD_STORE` cannot
+    // execute a stale cached binary or fail open. Reuse `lib` on cache miss to avoid a double read
+    // or a manifest change between cache lookup and build.
+    // When `cache_base` is `.None` (for example an absent, invalid, or unusable default cache
+    // root, or an unresolvable script parent), freeze `lib` and force scratch artifacts (which
+    // sets `backing_access = .ReadOnly` and roots `std_cache` in the ephemeral store) so the
+    // build does not write `k2-std`, `toolchain/k2-tables`, `objs`, or `plan.key`.
+    let host_cache_access: blood.host.CacheAccess = if inv.read_only_store || cache_base is .None { .ReadOnly } else { .ReadWrite }
+    let std_disk = blood.drive_core.system_disk()
+    let lib_res: Result<QueryStd, blood.diag.Rendered> = try {
+        .Ok(run_load_std(mut std_disk, inv, identity.image, std_source, host_cache_access is .ReadOnly, .None)?)
+    } catch {
+        blood.drive_core.BackingRefused { dir, fault } => Result<QueryStd, blood.diag.Rendered>.Err(
+            blood.diag.CallTelemetry.fail_store(mut tel, .StdStoreRefused { refused: blood.drive_core.BackingRefused { dir, fault } }, inv.format)
+        )
+        blood.drive_core.IoFailed { path, code } => Result<QueryStd, blood.diag.Rendered>.Err(
+            blood.diag.CallTelemetry.fail_store(mut tel, .Io { path, code }, inv.format)
+        )
+    }
+    let lib = match move lib_res {
+        Result.Ok { value } => value
+        Result.Err { error } => return error
+    }
+    let std_id = run_std_identity(lib)
+    let bin_name = "bin${run_exe_ext(effective_target)}"
+    let uid = blood.drive_core.host_geteuid()
+    let (cache_slot, expected_env): (Option<(str, str)>, Option<RunScriptEnv>) = if !inv.read_only_store && !run_script_cache_bypassed() && cache_base is .Some(cb) {
+        match run_script_env_identity(identity, effective_target, mode) {
+            .Some(env) => {
+                let key = run_script_cache_key(RunScriptKeyInput {
+                    image: identity.image,
+                    target: effective_target.clone(),
+                    mode,
+                    std_id,
+                    env_id: env.digest,
+                }, file_bytes.view_of())
+                (.Some((cb.clone(), key)), .Some(env))
+            }
+            .None => (.None, .None)
+        }
+    } else { (.None, .None) }
+    if cache_slot is .Some((cb, key)) {
+        if run_verify_cached_bin(cb, key, bin_name, uid) {
+            let _ = move lib
+            let cache_bin = blood.drive_core.path_join_sep(blood.drive_core.path_join_sep(cb, key), bin_name)
+            return run_spawn_and_render(cache_bin, args, explicit_env, opts)
+        }
+    }
+    let (stage_dir, stage_in_cache) = match run_make_stage_dir(cache_slot, uid) {
+        Result.Ok { value } => value
+        Result.Err { error } => return error
+    }
+    defer { run_remove_tree_quiet(stage_dir) }
+    let ns = run_script_namespace(file_bytes.view_of())
+    let entry = "$ns.main"
+    let manifest = "Package {\n    name: \"script\"\n    version: \"0.1.0\"\n    entry: \"$entry\"\n}\n"
+    let stage = RunScriptStage {
+        ws_dir: blood.drive_core.path_join_sep(stage_dir, "ws"),
+        db: blood.drive_core.path_join_sep(stage_dir, "db"),
+        entry: move entry,
+        out_bin: blood.drive_core.path_join_sep(stage_dir, bin_name),
+        display_path: script_path.clone(),
+    }
+    let stage_err: Option<blood.diag.Rendered> = provide { std.sys.SystemFs } {
+        try {
+            std.sys.Fs.make_dir_all(stage.ws_dir)?
+            std.sys.Fs.write(blood.drive_core.path_join_sep(stage.ws_dir, "package.blood"), std.bytes.of_str(manifest))?
+            std.sys.Fs.write(blood.drive_core.path_join_sep(stage.ws_dir, RUN_SCRIPT_STAGED_FILE), file_bytes)?
+            Option<blood.diag.Rendered>.None
+        } catch {
+            std.sys.IoError { kind, path } => Option.Some(blood.diag.Rendered { text: "error: cannot write '$path': ${kind.message()}\n", code: 2u8 })
+        }
+    }
+    if stage_err is Option.Some(err) { return err }
+    let cc_capture: CcCapture = if stage_in_cache && expected_env is .Some { .Record } else { .Off }
+    let (built, observed_cc) = run_build_script(inv, identity, stage, mode, effective_target, mut tel, move lib, cc_capture, host_cache_access)
+    if built.code != 0u8 { return built }
+    let bin_ready = run_chmod_file_0700(stage.out_bin)
+    if bin_ready && stage_in_cache && cache_slot is .Some((cb, key)) && expected_env is .Some(expected) {
+        // Standalone scripts are never compiler builds (`stage_ids_object` returns `None`), so
+        // `observed_cc` holds the sole emission `CcIdentity` plus a pre/post link-driver check
+        // for both Clang and `libLLVM`. Re-probe once after the build to catch late replacements.
+        let env_held = observed_cc is .Some(obs)
+            && obs == expected.toolchain
+            && run_script_env_identity(identity, effective_target, mode) is .Some(after)
+            && after.digest == expected.digest
+        if env_held && run_try_publish_script_bin(cb, key, stage_dir, bin_name, uid) {
+            let cache_bin = blood.drive_core.path_join_sep(blood.drive_core.path_join_sep(cb, key), bin_name)
+            run_remove_tree_quiet(stage_dir)
+            return run_spawn_and_render(cache_bin, args, explicit_env, opts)
+        }
+    }
+    run_spawn_and_render(stage.out_bin, args, explicit_env, opts)
+}
+
+/// Execute `blood run` (`StorePolicy.NoStore`).
+priv fn exec_run(
+    mut disk: blood.drive_core.Disk,
+    inv: CliInvocation,
+    identity: Option<blood.emit.BinaryIdentity>,
+    mut image: blood.Hash,
+    target_entry: str,
+    dev: bool,
+    symbols: bool,
+    target: str,
+    args: Vec<str>,
+    mut tel: blood.diag.CallTelemetry,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    let mode = RunBuildMode {
+        profile: if dev { RunOptProfile.Dev } else { RunOptProfile.Release },
+        symbols,
+    }
+    if blood.host.has_blood_source_ext(target_entry) {
+        if !disk.is_system() {
+            return cli_usage_refusal("`blood run` requires a real filesystem checkout; the in-memory legacy driver is removed", inv.format)
+        }
+        let access: blood.host.CacheAccess = if inv.read_only_store || run_script_cache_bypassed() { .ReadOnly } else { .ReadWrite }
+        let cache_base = match run_script_cache_base(mut disk, target_entry, access, inv.format) {
+            .Ok(base) => base
+            .Err(refusal) => return refusal
+        }
+        let id_access: blood.host.CacheAccess = if inv.read_only_store || cache_base is .None { .ReadOnly } else { .ReadWrite }
+        let id = match resolve_cli_identity(inv, identity_route(inv, false), identity, id_access) {
+            .Ok(v) => v
+            .Err(refusal) => return refusal
+        }
+        image = id.image
+        return run_script_with(disk, inv, id, target_entry, mode, target, args, mut tel, cache_base, .Default, .None, run_default_spawn_opts())
+    }
+    run_workspace_resolve(mut disk, inv, identity, mut image, target_entry, mode, target, args, mut tel, .None, .Default, .None, run_default_spawn_opts())
+}

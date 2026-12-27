@@ -1,0 +1,224 @@
+/// Multi-threaded concurrency proofs for native Windows:
+/// - `Tasks` (`PoolTasks`) work-stealing `par_map` and structured `scope`/`fork`
+/// - `Mutex<u64>` contention across 8 concurrent forks
+/// - Architecture C linear `Channel<u64>` + `Sink<u64>` (bounded and unbounded MPSC across 4
+///   concurrent producers, verifying last-`Sink` release closes the channel atomically)
+/// - `WaitFlag.wait_timeout` (sub-ms timeout, 5ms timeout, early wake via `WakeByAddressAll`,
+///   and already-set fast path)
+namespace win_m1_exe;
+
+priv fn par_work(x: u64) -> u64 {
+    let acc: u64 = x * 2654435761u64 + 17u64
+    for r in 0..32u64 {
+        acc = (acc ^ (acc >> 13u64)) + r + x
+    }
+    acc
+}
+
+/// Proves `PoolTasks` `par_map` matches sequential evaluation across 256 items.
+priv fn prove_par_map() -> bool needs { std.tasks.Tasks } {
+    let inputs: Vec<u64> = Vec.with_capacity<u64>(256u64)
+    for i in 0..256u64 { inputs.push(i + 1u64) }
+    let got = std.tasks.par_map<u64, u64>(inputs.view_of(), par_work)
+    if got.len() != 256u64 { return false }
+    for i in 0..256u64 {
+        if got[i] != par_work(i + 1u64) { return false }
+    }
+    true
+}
+
+priv fn bump_mutex_n(m: std.sync.Mutex<u64>, iters: u64) -> u64 {
+    for _k in 0..iters {
+        let _ = m.with(|mut v: u64| -> u64 {
+            v += 1u64
+            v
+        })
+    }
+    iters
+}
+
+/// Proves `Mutex<u64>` contention across 8 concurrent `fork` tasks (`8 * 500 == 4000`).
+priv fn prove_mutex_contention() -> bool needs { std.tasks.Tasks } {
+    let m = std.sync.Mutex.new<u64>(0u64)
+    let iters: u64 = 500u64
+    let joined: u64 = scope {
+        let handles: Vec<std.tasks.Task<u64, std.tasks.NoError>> = [
+            fork { bump_mutex_n(m, iters) },
+            fork { bump_mutex_n(m, iters) },
+            fork { bump_mutex_n(m, iters) },
+            fork { bump_mutex_n(m, iters) },
+            fork { bump_mutex_n(m, iters) },
+            fork { bump_mutex_n(m, iters) },
+            fork { bump_mutex_n(m, iters) },
+            fork { bump_mutex_n(m, iters) },
+        ]
+        let ok_count: u64 = 0u64
+        for h in move handles {
+            let ok = match std.tasks.Task.join(move h) {
+                Result.Ok { value } => value == iters
+                Result.Err { .. } => false
+            }
+            if ok { ok_count += 1u64 }
+        }
+        ok_count
+    }
+    let final_val = std.sync.Mutex.into_inner<u64>(move m)
+    joined == 8u64 && final_val == 8u64 * iters
+}
+
+/// Sends `count` consecutive values through a linear `Sink<u64>` minted from `ch`.
+/// Caller holds a guard `Sink<u64>` across `scope` so an early-finishing worker cannot drop
+/// `senders` to `0` and close `ch` before slower sibling workers mint their `Sink`.
+priv fn produce_range(ch: std.sync.Channel<u64>, start: u64, count: u64) -> u64 {
+    let sink = ch.sink()
+    let sent: u64 = 0u64
+    for k in 0..count {
+        if sink.send(start + k + 1u64).is_ok() {
+            sent += 1u64
+        }
+    }
+    std.sync.Sink.release<u64>(move sink)
+    sent
+}
+
+/// Proves bounded (`cap = 8`) and unbounded linear `Channel<u64>`/`Sink<u64>` MPSC with 4
+/// concurrent producer forks and atomic close on last `Sink.release`.
+priv fn prove_channels() -> bool needs { std.tasks.Tasks } {
+    let per_prod: u64 = 128u64
+    let total_msgs: u64 = 4u64 * per_prod
+    let want_sum: u64 = total_msgs * (total_msgs + 1u64) / 2u64
+
+    // 1. Bounded channel (backpressure + wakeups on both not_empty and not_full).
+    let bch = std.sync.Channel.new<u64>(8u64)
+    let bguard = bch.sink()
+    let bsum: u64 = 0u64
+    let bcount: u64 = 0u64
+    let bsent_ok = scope {
+        let tasks: Vec<std.tasks.Task<u64, std.tasks.NoError>> = [
+            fork { produce_range(bch, 0u64 * per_prod, per_prod) },
+            fork { produce_range(bch, 1u64 * per_prod, per_prod) },
+            fork { produce_range(bch, 2u64 * per_prod, per_prod) },
+            fork { produce_range(bch, 3u64 * per_prod, per_prod) },
+        ]
+        for _r in 0..total_msgs {
+            let v = try { bch.recv()? } catch { std.sync.ChannelClosed {} => 0u64 }
+            bsum += v
+            bcount += 1u64
+        }
+        let ok_workers: u64 = 0u64
+        for h in move tasks {
+            let ok = match std.tasks.Task.join(move h) {
+                Result.Ok { value } => value == per_prod
+                Result.Err { .. } => false
+            }
+            if ok { ok_workers += 1u64 }
+        }
+        ok_workers == 4u64
+    }
+    // Dropping the last live open-epoch Sink atomically closes the channel.
+    std.sync.Sink.release<u64>(move bguard)
+    let bclosed = bch.is_closed()
+    let bleft = std.sync.Channel.into_vec<u64>(move bch)
+    if !bsent_ok || !bclosed || bcount != total_msgs || bsum != want_sum || bleft.len() != 0u64 {
+        return false
+    }
+
+    // 2. Unbounded channel + last-Sink close + drain.
+    let uch = std.sync.Channel.unbounded<u64>()
+    let uguard = uch.sink()
+    let usent_ok = scope {
+        let tasks: Vec<std.tasks.Task<u64, std.tasks.NoError>> = [
+            fork { produce_range(uch, 0u64 * per_prod, per_prod) },
+            fork { produce_range(uch, 1u64 * per_prod, per_prod) },
+            fork { produce_range(uch, 2u64 * per_prod, per_prod) },
+            fork { produce_range(uch, 3u64 * per_prod, per_prod) },
+        ]
+        let ok_workers: u64 = 0u64
+        for h in move tasks {
+            let ok = match std.tasks.Task.join(move h) {
+                Result.Ok { value } => value == per_prod
+                Result.Err { .. } => false
+            }
+            if ok { ok_workers += 1u64 }
+        }
+        ok_workers == 4u64
+    }
+    std.sync.Sink.release<u64>(move uguard)
+    let uclosed = uch.is_closed()
+    let drained: Vec<u64> = Vec.with_capacity<u64>(total_msgs)
+    let dn = uch.drain(mut drained)
+    let uleft = std.sync.Channel.into_vec<u64>(move uch)
+    if !usent_ok || !uclosed || dn != total_msgs || drained.len() != total_msgs || uleft.len() != 0u64 {
+        return false
+    }
+    let usum: u64 = 0u64
+    for v in drained { usum += v }
+    usum == want_sum
+}
+
+/// Proves `WaitFlag.wait_timeout` (WaitOnAddress / WakeByAddressAll on Windows):
+/// 1. Sub-ms timeout (500 us) returns `false` without hanging.
+/// 2. 5 ms timeout returns `false` after >= 2 ms.
+/// 3. Early wake from a sibling thread wakes a 2s wait in < 500 ms and returns `true`.
+/// 4. Already-set fast path returns `true` immediately.
+priv fn prove_wait_flag() -> (bool, str) needs { std.tasks.Tasks, std.sys.Clock } {
+    let flag = std.sync.WaitFlag.new()
+    let delay = std.sync.WaitFlag.new()
+
+    // 1. Sub-ms timeout (500_000 ns = 0.5 ms).
+    let t0 = std.sys.Clock.now()
+    let sub_hit = flag.wait_timeout(500000u64)
+    let sub_ns = std.sys.Clock.now() - t0
+    if sub_hit || sub_ns > 100000000u64 {
+        std.sync.WaitFlag.close(move delay)
+        std.sync.WaitFlag.close(move flag)
+        return (false, "WaitFlag sub-ms timeout failed (hit=$sub_hit, ns=$sub_ns)")
+    }
+
+    // 2. 5 ms timeout.
+    let t1 = std.sys.Clock.now()
+    let short_hit = flag.wait_timeout(5000000u64)
+    let short_ns = std.sys.Clock.now() - t1
+    if short_hit || short_ns < 2000000u64 || short_ns > 250000000u64 {
+        std.sync.WaitFlag.close(move delay)
+        std.sync.WaitFlag.close(move flag)
+        return (false, "WaitFlag 5ms timeout failed (hit=$short_hit, ns=$short_ns)")
+    }
+
+    // 3. Early wake from sibling thread while waiting with 2s timeout.
+    let wake_t0 = std.sys.Clock.now()
+    let woke = scope {
+        let waker = fork {
+            let _ = delay.wait_timeout(5000000u64)
+            flag.notify_all()
+            1u64
+        }
+        let got = flag.wait_timeout(2000000000u64)
+        let _ = std.tasks.Task.join(move waker)
+        got
+    }
+    let wake_ns = std.sys.Clock.now() - wake_t0
+    std.sync.WaitFlag.close(move delay)
+    if !woke || !flag.is_set() || wake_ns >= 500000000u64 {
+        std.sync.WaitFlag.close(move flag)
+        return (false, "WaitFlag early wake failed (woke=$woke, ns=$wake_ns)")
+    }
+
+    // 4. Already-set fast path.
+    let fast_ok = flag.wait_timeout(1000000000u64)
+    std.sync.WaitFlag.close(move flag)
+    if !fast_ok {
+        return (false, "WaitFlag already-set fast path returned false")
+    }
+    (true, "sub_us=${sub_ns / 1000u64} short_us=${short_ns / 1000u64} wake_us=${wake_ns / 1000u64}")
+}
+
+/// Runs all multi-threaded concurrency proofs.
+pub fn run_conc_proofs() -> (bool, str) needs { std.tasks.Tasks, std.sys.Clock } {
+    if !prove_par_map() { return (false, "PoolTasks par_map failed") }
+    if !prove_mutex_contention() { return (false, "Mutex 8-way contention failed") }
+    if !prove_channels() { return (false, "Channel bounded/unbounded MPSC failed") }
+    let (wf_ok, wf_detail) = prove_wait_flag()
+    if !wf_ok { return (false, wf_detail) }
+    (true, "par_map(256)+mutex(8x500)+channel(4x128)+wait_flag($wf_detail)")
+}

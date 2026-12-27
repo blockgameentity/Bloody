@@ -1,0 +1,526 @@
+/// Darwin `kqueue` and Linux `signalfd` signal backends and `signal_wait_sliced`.
+namespace std.sys;
+
+/// Retries Darwin `sigaction(2)` across `EINTR`, writing the previous/current disposition into
+/// `old`. Passing `Option.None` for `act` queries without modifying the installed disposition.
+priv fn darwin_sigaction_retry(num: i32, act: std.Option<std.os.DarwinSigaction>, mut old: std.os.DarwinSigaction) -> i32 needs { std.sys.ProcSys } {
+    if !(std.os.target() is .MacOs) { return std.os.ENOSYS };
+    loop {
+        let got: std.Option<i32> = try {
+            let _ = std.sys.ProcSys.darwin_sigaction(num, act, mut old)?;
+            std.Option.Some { value: 0 }
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR {
+                std.Option.None
+            } else {
+                std.Option.Some { value: code }
+            },
+        };
+        if got is std.Option.Some { value } { break value }
+    }
+}
+
+/// Decrements refcounts for every bit in `bumped` (under the signal table lock). On `1 -> 0`,
+/// probes the current disposition first and restores the saved Darwin `sigaction`
+/// (`sa_handler`, `sa_mask`, `sa_flags`) only if our `SIG_IGN` (mask 0, flags 0) is still
+/// installed, preserving any custom handler the application installed mid-window.
+priv fn darwin_release_locked(tbl: u64, bumped: u8) needs { std.sys.ProcSys } {
+    if !(std.os.target() is .MacOs) { return () };
+    for i in 0..WATCHED_BITS {
+        if (bumped & (1u64 << i).to_u8()) != 0 {
+            let c: u32 = sig_count_get(tbl, i);
+            if c > 0u32 {
+                sig_count_set(tbl, i, c - 1u32);
+                if c == 1u32 {
+                    let num: i32 = signal_number_at(i);
+                    let cur: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0 };
+                    if darwin_sigaction_retry(num, std.Option.None, mut cur) == 0
+                        && cur.handler == std.os.SIG_IGN
+                        && cur.mask == 0u32
+                        && cur.flags == 0
+                    {
+                        let restore: std.os.DarwinSigaction = sig_saved_darwin_get(tbl, i);
+                        let dummy: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0 };
+                        let _ = darwin_sigaction_retry(num, std.Option.Some { value: restore }, mut dummy)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Retries `kqueue()` across `EINTR`.
+priv fn darwin_kqueue_retry() -> i32 needs { std.os.KqueueSys } fails { std.sys.IoError } {
+    if !(std.os.target() is .MacOs) { fail std.sys.io_of(std.os.ENOSYS, "") };
+    loop {
+        let got: std.Option<i32> = try {
+            std.Option.Some { value: std.os.KqueueSys.kqueue()? }
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR {
+                std.Option.None
+            } else {
+                fail std.sys.io_of(code, "")
+            },
+        };
+        if got is std.Option.Some { value } { break value }
+    }
+}
+
+/// Retries `fcntl(fd, F_SETFD, FD_CLOEXEC)` across `EINTR`.
+priv fn set_cloexec_retry(fd: i32) -> i32 needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return std.os.ENOSYS }
+    try {
+        std.sys.close_on_exec(fd)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+/// Registers one `EVFILT_SIGNAL` knote on `kq`, retrying `EINTR` and answering `0` or an errno.
+priv fn darwin_register_signal_retry(kq: i32, num: i32) -> i32 needs { std.os.KqueueSys } {
+    if !(std.os.target() is .MacOs) { return std.os.ENOSYS };
+    let receipt: std.os.Kevent64 = std.os.Kevent64.zero();
+    loop {
+        let got: std.Option<i32> = try {
+            let _ = std.os.KqueueSys.kevent64_one(
+                kq,
+                std.os.Kevent64.change(num.to_u64(), std.os.EVFILT_SIGNAL, std.os.EV_ADD | std.os.EV_CLEAR, 0u64),
+                1,
+                mut receipt,
+                1,
+                std.os.KEVENT_FLAG_ERROR_EVENTS,
+                std.Option.None,
+            )?;
+            let err: i32 = if (receipt.flags & std.os.EV_ERROR) != 0 && receipt.data != 0 {
+                receipt.data.to_i32()
+            } else {
+                0
+            };
+            std.Option.Some { value: err }
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR {
+                std.Option.None
+            } else {
+                std.Option.Some { value: code }
+            },
+        };
+        if got is std.Option.Some { value } { break value }
+    }
+}
+
+/// A Darwin watcher: a `kqueue` marked close-on-exec, one `EVFILT_SIGNAL` knote registered FIRST
+/// per watched signal (so no signal is lost between disposition flip and knote registration), and
+/// refcounted `SIG_IGN` via `sigaction(2)` (installed only on `0 -> 1`, restored with full
+/// `{ sa_handler, sa_mask, sa_flags }` only on `1 -> 0`). Any failure rolls back the refcounts it
+/// incremented and closes the queue.
+priv fn darwin_open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher needs { std.os.KqueueSys, std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    if !(std.os.target() is .MacOs) { fail std.sys.io_of(std.os.ENOSYS, "") };
+    let kq: i32 = darwin_kqueue_retry()?;
+    let cloexec: i32 = set_cloexec_retry(kq);
+    if cloexec != 0 {
+        std.os.close_quiet(move std.os.from_raw(kq));
+        fail std.sys.io_of(cloexec, "")
+    };
+    let mask: u8 = signal_mask_of(signals);
+    let tbl: u64 = sig_table_get();
+    sig_table_lock(tbl);
+    defer sig_table_unlock(tbl);
+    let bumped: u8 = 0u8;
+    let ign: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: std.os.SIG_IGN, mask: 0u32, flags: 0 };
+    for i in 0..WATCHED_BITS {
+        let bit: u8 = (1u64 << i).to_u8();
+        if (mask & bit) != 0 {
+            let num: i32 = signal_number_at(i);
+            let reg: i32 = darwin_register_signal_retry(kq, num);
+            if reg != 0 {
+                darwin_release_locked(tbl, bumped);
+                std.os.close_quiet(move std.os.from_raw(kq));
+                fail std.sys.io_of(reg, "")
+            };
+            let c: u32 = sig_count_get(tbl, i);
+            if c == 0u32 {
+                let old: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0 };
+                let err: i32 = darwin_sigaction_retry(num, std.Option.Some { value: ign }, mut old);
+                if err != 0 {
+                    darwin_release_locked(tbl, bumped);
+                    std.os.close_quiet(move std.os.from_raw(kq));
+                    fail std.sys.io_of(err, "")
+                };
+                sig_saved_darwin_set(tbl, i, old)
+            };
+            sig_count_set(tbl, i, c + 1u32);
+            bumped = bumped | bit
+        }
+    };
+    std.sys.SignalWatcher { fd: std.Option.Some { value: std.os.from_raw(kq) }, mask, mock_id: 0u64, owner_tid: 0u64, win_cursor: 0u64 }
+}
+
+/// One `EVFILT_SIGNAL` event off `kq` with a zero timeout, as the signal it names: `None` when
+/// no watched signal is pending.
+priv fn darwin_try_recv(kq: i32) -> std.Option<std.sys.Signal> needs { std.os.KqueueSys } fails { std.sys.IoError } {
+    if !(std.os.target() is .MacOs) { fail std.sys.io_of(std.os.ENOSYS, "") };
+    let ev: std.os.Kevent64 = std.os.Kevent64.zero();
+    let rc: i32 = loop {
+        let got: std.Option<i32> = try {
+            let one: i32 = std.os.KqueueSys.kevent64_one(
+                kq,
+                std.os.Kevent64.zero(),
+                0,
+                mut ev,
+                1,
+                0u32,
+                std.Option.Some { value: std.os.Timespec { sec: 0, nsec: 0 } },
+            )?;
+            std.Option.Some { value: one }
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR {
+                std.Option.None
+            } else {
+                fail std.sys.io_of(code, "")
+            },
+        };
+        if got is std.Option.Some { value } { break value }
+    };
+    if rc > 0 && ev.filter == std.os.EVFILT_SIGNAL {
+        std.sys.Signal.from_number(ev.ident.to_i32())
+    } else {
+        std.Option.None
+    }
+}
+
+/// One `EVFILT_SIGNAL` event off `kq`, waiting at most `timeout_ns`: `None` on a timeout or a
+/// signal that ended the wait early, which the caller answers by waiting again.
+@derive(Copy)
+priv enum SignalWaitStep {
+    Done { value: std.Option<std.sys.Signal> },
+    Retry,
+}
+
+@inline
+priv fn signal_wait_sliced(timeout_ns: std.Option<u64>, wait_step: |std.Option<u64>| -> SignalWaitStep) -> std.Option<std.sys.Signal> fails { std.sys.IoError } {
+    let blocks: bool = match timeout_ns {
+        std.Option.Some { value: ns } => ns != 0u64,
+        std.Option.None {} => true,
+    };
+    let tok: std.rt.BlockToken = if blocks { std.rt.enter_blocking(.Syscall) } else { std.rt.block_token_none() };
+    defer std.rt.exit_blocking(tok);
+    let start: u64 = std.perf.now_ns();
+    loop (credited: u64 = 0) {
+        let (step, slice): (std.Option<u64>, u64) = signal_wait_step(blocks, signal_wait_left(timeout_ns, start, credited));
+        match wait_step(step) {
+            .Done { value } => break value,
+            .Retry => (),
+        };
+        if slice == 0 { break std.Option.None };
+        let now_credited: u64 = credited + slice;
+        if signal_wait_expired(timeout_ns, start, now_credited) { break std.Option.None };
+        std.rt.pool_block_hint();
+        continue(now_credited)
+    }
+}
+
+priv fn signal_darwin_wait(kq: i32, timeout_ns: std.Option<u64>) -> std.Option<std.sys.Signal> needs { std.os.KqueueSys } fails { std.sys.IoError } {
+    if !(std.os.target() is .MacOs) { fail std.sys.io_of(std.os.ENOSYS, "") };
+    signal_wait_sliced(timeout_ns, |step: std.Option<u64>| -> SignalWaitStep {
+        let ev: std.os.Kevent64 = std.os.Kevent64.zero();
+        let rc: i32 = try {
+            std.os.KqueueSys.kevent64_one(kq, std.os.Kevent64.zero(), 0, mut ev, 1, 0, std.sys.poll_timespec(step))?
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { -1 } else { fail std.sys.io_of(code, "") },
+        };
+        if rc > 0 && ev.filter == std.os.EVFILT_SIGNAL {
+            .Done { value: std.sys.Signal.from_number(ev.ident.to_i32()) }
+        } else if rc != 0 {
+            .Done { value: std.Option.None }
+        } else {
+            .Retry
+        }
+    })?
+}
+
+/// The kernel timeout for one step of a signal wait with `left` still to go, and the slice length
+/// it was cut to (`0` when uncut). Re-read before every step: while a blocking wait's pool has no
+/// confirmed-running rescue thread ([[std.rt.pool_host_wait_slice_ns]]), the wait runs in those
+/// slices and re-runs the scheduler handoff between them, so it never strands queued work.
+priv fn signal_wait_step(blocks: bool, left: std.Option<u64>) -> (std.Option<u64>, u64) {
+    let s: u64 = if blocks { std.rt.pool_host_wait_slice_ns() } else { 0 };
+    if s == 0 { return (left, 0) };
+    match left {
+        std.Option.None {} => (std.Option.Some { value: s }, s),
+        std.Option.Some { value: l } => if l <= s { (left, 0) } else { (std.Option.Some { value: s }, s) },
+    }
+}
+
+/// What is left of `timeout_ns` for a signal wait begun at `start` after `credited` ns of empty slices.
+priv fn signal_wait_left(timeout_ns: std.Option<u64>, start: u64, credited: u64) -> std.Option<u64> {
+    match timeout_ns {
+        std.Option.None {} => std.Option.None,
+        std.Option.Some { value: ns } => std.Option.Some { value: ns - std.num.min<u64>(ns, signal_wait_spent(start, credited)) },
+    }
+}
+
+/// Whether a finite signal wait begun at `start` has used its whole `timeout_ns`.
+priv fn signal_wait_expired(timeout_ns: std.Option<u64>, start: u64, credited: u64) -> bool {
+    match timeout_ns {
+        std.Option.None {} => false,
+        std.Option.Some { value: ns } => signal_wait_spent(start, credited) >= ns,
+    }
+}
+
+/// Time spent since `start` by the monotonic clock, or `credited` when the clock failed or went back.
+priv fn signal_wait_spent(start: u64, credited: u64) -> u64 {
+    let now: u64 = std.perf.now_ns();
+    if start == 0 || now < start { credited } else { now - start }
+}
+
+/// Closes a Darwin watcher's queue and decrements its signal refcounts, restoring the full saved
+/// `sigaction` only when the last watcher for a signal closes (`1 -> 0`) and our `SIG_IGN` is
+/// still in place.
+priv fn darwin_close(move fd: std.Option<std.os.Fd>, mask: u8) needs { std.os.Libc, std.sys.ProcSys } {
+    match fd {
+        std.Option.Some { value: f } => std.os.close_quiet(move f),
+        std.Option.None {} => (),
+    };
+    if !(std.os.target() is .MacOs) { return () };
+    let tbl: u64 = sig_table_get();
+    sig_table_lock(tbl);
+    defer sig_table_unlock(tbl);
+    darwin_release_locked(tbl, mask)
+}
+
+/// Retries Linux `sigaction(2)` across `EINTR`, in the loaded libc's struct layout.
+priv fn linux_sigaction_retry(num: i32, act: std.Option<std.os.LinuxSigaction>, mut old: std.os.LinuxSigaction) -> i32 {
+    loop {
+        let code = linux_sigaction_errno(num, act, mut old)
+        if code != std.os.EINTR { break code }
+    }
+}
+
+/// Retries `signalfd(-1, set, SFD_NONBLOCK_CLOEXEC)` across `EINTR`.
+priv fn linux_signalfd_retry(set: std.sys.SigSet) -> i32 needs { std.os.EpollSys } fails { std.os.Errno } {
+    if !std.os.linux() { fail std.os.Errno { code: std.os.ENOSYS } };
+    loop {
+        let got: std.Option<i32> = try {
+            std.Option.Some { value: std.os.EpollSys.signalfd(-1, set, std.os.SFD_NONBLOCK_CLOEXEC)? }
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR {
+                std.Option.None
+            } else {
+                fail std.os.Errno { code }
+            },
+        };
+        if got is std.Option.Some { value } { break value }
+    }
+}
+
+/// A Linux watcher: blocks the watched signals in the calling thread's mask and opens a
+/// non-blocking `signalfd`. Each watcher records its calling thread's `tid`, the table counts the
+/// process's live watchers (both total and per signal), and each thread's own opens are counted
+/// too, so a close unblocks a signal only on a thread that did not already block it once both its
+/// own count and the process-wide count for that signal reach zero.
+priv fn linux_open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher needs { std.os.EpollSys, std.sys.ProcSys } fails { std.sys.IoError } {
+    if !std.os.linux() { fail std.sys.io_of(std.os.ENOSYS, "") };
+    let mask: u8 = signal_mask_of(signals);
+    let set: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
+    set.words[0] = signal_set_word(mask);
+    let tbl: u64 = sig_table_get();
+    let tid: u64 = if mask != 0u8 {
+        try { linux_tid_assign(tbl)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    } else {
+        linux_tid_lookup(tbl)
+    };
+    sig_table_lock(tbl);
+    defer sig_table_unlock(tbl);
+    let old_mask: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
+    let blocked: i32 = std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut set, mut old_mask);
+    if blocked != 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "signal mask")
+    };
+    let fd: i32 = try {
+        linux_signalfd_retry(set)?
+    } catch {
+        std.os.Errno { code } => {
+            // Unblock every bit THIS call newly blocked on THIS thread (absent from old_mask),
+            // regardless of whether another thread holds a watcher for the same signal.
+            let undo: u64 = set.words[0] & (~old_mask.words[0]);
+            if undo != 0u64 {
+                let uset: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
+                uset.words[0] = undo;
+                let was: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
+                let _ = std.sys.ProcSys.sigmask(std.os.SIG_UNBLOCK, mut uset, mut was);
+            };
+            fail std.sys.io_of(code, "")
+        },
+    };
+    // This thread's own counts and the process-wide per-signal Linux counts, recorded after
+    // `sigmask` and `signalfd` succeed so a failed open never bumps either count. An empty watch
+    // list claims no entry and moves no count, so a watcher for no signal costs no table space.
+    let _ = linux_tid_retain(tbl, tid, mask, old_mask.words[0]);
+    if mask != 0u8 { linux_live_watchers_inc(tbl) };
+    if tid != 0u64 { let _ = linux_flush_deferred_locked(tbl, tid, 0u8) };
+    std.sys.SignalWatcher { fd: std.Option.Some { value: std.os.from_raw(fd) }, mask, mock_id: 0u64, owner_tid: tid, win_cursor: 0u64 }
+}
+
+/// One `signalfd_siginfo` off `fd` as the signal it names: `None` when none is pending
+/// (`EAGAIN`), with `EINTR` retried and any other refusal failing.
+priv fn linux_try_recv(fd: i32) -> std.Option<std.sys.Signal> needs { std.os.EpollSys } fails { std.sys.IoError } {
+    if !std.os.linux() { fail std.sys.io_of(std.os.ENOSYS, "") };
+    let info: std.os.SignalfdSiginfo = std.os.SignalfdSiginfo { words: [0; 32] };
+    let n: i64 = loop {
+        let got: std.Option<i64> = try {
+            std.Option.Some { value: std.os.EpollSys.signalfd_read(fd, mut info, 128u64)? }
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR {
+                std.Option.None
+            } else if code == std.os.EAGAIN {
+                std.Option.Some { value: 0i64 }
+            } else {
+                fail std.sys.io_of(code, "")
+            },
+        };
+        if got is std.Option.Some { value } { break value }
+    };
+    if n >= 4i64 {
+        std.sys.Signal.from_number(info.words[0].to_i32())
+    } else {
+        std.Option.None
+    }
+}
+
+/// One pending Linux signal, waiting at most `timeout_ns` for one: a signal that already arrived
+/// is read without a syscall, and a timeout or a signal that ended the wait early answers `None`
+/// for the caller to wait again.
+priv fn signal_linux_wait(fd: i32, timeout_ns: std.Option<u64>) -> std.Option<std.sys.Signal> needs { std.os.EpollSys, std.os.Libc } fails { std.sys.IoError } {
+    if !std.os.linux() { fail std.sys.io_of(std.os.ENOSYS, "") };
+    match linux_try_recv(fd)? {
+        std.Option.Some { value } => std.Option.Some { value },
+        std.Option.None {} => signal_wait_sliced(timeout_ns, |step: std.Option<u64>| -> SignalWaitStep {
+            let fds: std.os.PollBatch = std.os.poll_batch(fd, std.os.POLLIN);
+            let rc: i32 = try {
+                std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), std.sys.poll_timeout_ms(step))?
+            } catch {
+                std.os.Errno { code } => if code == std.os.EINTR { -1 } else { fail std.sys.io_of(code, "") },
+            };
+            if rc > 0 {
+                .Done { value: linux_try_recv(fd)? }
+            } else if rc != 0 {
+                .Done { value: std.Option.None }
+            } else {
+                .Retry
+            }
+        })?,
+    }
+}
+
+/// Unblocks `num` on this thread without running a handler: `SIG_IGN` is installed across
+/// `SIG_UNBLOCK`, so a delivery already pending is discarded rather than taking the process down,
+/// and the exact prior disposition is put back (zero temp fd, immune to `EMFILE`/`ENOMEM`, no
+/// `EAGAIN` -> `SIG_UNBLOCK` race). Returns `true` only when both `sigaction` and `SIG_UNBLOCK`
+/// succeed; a refused `sigaction` or `sigprocmask` returns `false` (still restoring `saved`).
+priv fn linux_unblock_quiet(num: i32) -> bool needs { std.sys.ProcSys } {
+    if !std.os.linux() { return false };
+    let sbit: u64 = 1u64 << (num - 1).to_u64();
+    let ign: std.os.LinuxSigaction = std.os.LinuxSigaction {
+        handler: std.os.SIG_IGN,
+        mask: [0u64; 16],
+        flags: 0,
+        pad: 0,
+        restorer: 0u64,
+    };
+    let saved: std.os.LinuxSigaction = std.os.LinuxSigaction {
+        handler: 0u64,
+        mask: [0u64; 16],
+        flags: 0,
+        pad: 0,
+        restorer: 0u64,
+    };
+    if linux_sigaction_retry(num, std.Option.Some { value: ign }, mut saved) != 0 { return false };
+    let set: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
+    set.words[0] = sbit;
+    let was: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
+    let rc: i32 = std.sys.ProcSys.sigmask(std.os.SIG_UNBLOCK, mut set, mut was);
+    let dummy: std.os.LinuxSigaction = std.os.LinuxSigaction {
+        handler: 0u64,
+        mask: [0u64; 16],
+        flags: 0,
+        pad: 0,
+        restorer: 0u64,
+    };
+    let _ = linux_sigaction_retry(num, std.Option.Some { value: saved }, mut dummy);
+    rc == 0
+}
+
+/// Pays back every bit in the calling thread's (`tid`'s) `deferred_unblock` mask (excluding
+/// `skip`) whose process-wide `linux_counts` entry has reached zero, under `SIG_TBL_LOCK`,
+/// clearing only the bits whose `linux_unblock_quiet` succeeded and freeing the slot when nothing
+/// remains.
+priv fn linux_flush_deferred_locked(tbl: u64, tid: u64, skip: u8) -> u8 needs { std.sys.ProcSys } {
+    if !std.os.linux() || linux_deferred_slots_get(tbl) == 0u32 { return 0u8 };
+    let at: u64 = match linux_tid_slot_find(tbl, tid) {
+        std.Option.Some { value } => value,
+        std.Option.None {} => return 0u8,
+    };
+    let def_mask: u8 = linux_tid_slot_deferred_get(at);
+    if def_mask == 0u8 { return 0u8 };
+    let paid: u8 = 0u8;
+    for i in 0..WATCHED_BITS {
+        let bit: u8 = (1u64 << i).to_u8();
+        if (def_mask & bit) != 0u8 && (skip & bit) == 0u8 && linux_sig_count_get(tbl, i) == 0u32 {
+            if linux_unblock_quiet(signal_number_at(i)) {
+                paid = paid | bit
+            }
+        }
+    };
+    if paid != 0u8 { linux_tid_clear_deferred_at(tbl, at, paid) };
+    paid
+}
+
+/// Closes a Linux watcher's `signalfd`, drops its live-watcher and per-thread counts, and puts
+/// back what this process changed. Because POSIX `sigprocmask` is strictly per-thread, the mask
+/// is unblocked immediately only on the thread that opened the watcher
+/// (`cur_tid != 0 && cur_tid == w_owner_tid`): a watcher closed on another thread records every
+/// newly due bit in `w_owner_tid`'s `deferred_unblock` mask (unless the thread-exit destructor has
+/// already marked `w_owner_tid`'s slot exited) so the opener's mask, child spawns, and future
+/// reopens are not permanently stuck blocked. Likewise, any immediate `linux_unblock_quiet`
+/// refusal records its bit in `deferred_unblock` rather than dropping ownership.
+///
+/// While another watcher still holds a signal, neither `SIG_IGN` (which discards pending
+/// occurrences process-wide, including signals queued for other threads) nor bare `SIG_UNBLOCK`
+/// (which would expose the closing thread to process-directed delivery) may run. Any previously
+/// deferred bits on the calling thread whose process-wide count is now zero are flushed before
+/// returning.
+priv fn linux_close(move fd: std.Option<std.os.Fd>, mask: u8, w_owner_tid: u64) needs { std.os.Libc, std.sys.ProcSys } {
+    match fd {
+        std.Option.Some { value: f } => std.os.close_quiet(move f),
+        std.Option.None {} => (),
+    };
+    if !std.os.linux() { return () };
+    let tbl: u64 = sig_table_get();
+    let cur_tid: u64 = linux_tid_lookup(tbl);
+    let same_thread: bool = cur_tid != 0u64 && cur_tid == w_owner_tid;
+    sig_table_lock(tbl);
+    defer sig_table_unlock(tbl);
+    let skip_flush: u8 = 0u8;
+    if mask != 0u8 {
+        if linux_tid_slot_find(tbl, w_owner_tid) is std.Option.Some { value: at } {
+            let due: u8 = linux_tid_release_at(tbl, at, mask, !same_thread);
+            if same_thread && due != 0u8 {
+                for i in 0..WATCHED_BITS {
+                    let bit: u8 = (1u64 << i).to_u8();
+                    if (due & bit) != 0u8 && !linux_unblock_quiet(signal_number_at(i)) {
+                        skip_flush = skip_flush | bit
+                    }
+                };
+                if skip_flush != 0u8 {
+                    linux_tid_add_deferred_at(tbl, at, skip_flush)
+                }
+            };
+            linux_tid_slot_maybe_reset(at)
+        };
+        linux_live_watchers_dec(tbl)
+    };
+    if cur_tid != 0u64 {
+        let _ = linux_flush_deferred_locked(tbl, cur_tid, skip_flush)
+    }
+}

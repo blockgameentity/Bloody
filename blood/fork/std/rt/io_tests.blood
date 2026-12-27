@@ -1,0 +1,231 @@
+/// `dbg`'s diagnostic seam: a located site record decodes to its `file:line`, a null or compact
+/// (odd) wasm32 tag is unlocated without being dereferenced, a record's 4-byte fields are read as
+/// 4-byte fields at the very end of a mapping, and `RtDiag` is `shareable` so a fork worker may
+/// reach it.
+namespace std.rt;
+
+/// `span` of the two-page probe mapping: the second page is `PROT_NONE`, so one byte past
+/// `base + span` faults. 64 KiB is a whole number of 4 KiB and 16 KiB pages.
+priv const RT_IO_PROBE_SPAN: u64 = 65_536u64;
+
+/// Stores the little-endian 32-bit `v` at `base + off` one byte at a time: a record's fields are
+/// written where an 8-byte store would run past the end of the mapping.
+priv fn rt_io_put_u32(base: u64, off: u64, v: u32) {
+    rt_store_u8(base, off, (v & 0xFFu32).to_u8())
+    rt_store_u8(base, off + 1u64, ((v >> 8u32) & 0xFFu32).to_u8())
+    rt_store_u8(base, off + 2u64, ((v >> 16u32) & 0xFFu32).to_u8())
+    rt_store_u8(base, off + 3u64, ((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Stores `text` and its terminating NUL at `base`.
+priv fn rt_io_put_cstr(base: u64, text: str) {
+    let (p, n, _) = rt_str_parts(text)
+    rt_memcpy(base, 0u64, p, 0u64, n)
+    rt_store_u8(base, n, 0u8)
+}
+
+/// Stores the located record `{ i32 fn_off, i32 -2, i32 loc_off }` at `site`, naming the C string
+/// at `loc`.
+priv fn rt_io_put_located(site: u64, loc: u64) {
+    rt_io_put_u32(site, 0u64, 0u32)
+    rt_io_put_u32(site, 4u64, 0xFFFF_FFFEu32)
+    rt_io_put_u32(site, 8u64, (loc.to_i64() - site.to_i64()).to_u32())
+}
+
+/// A heap located record with its `loc` C string right behind it; the caller frees it.
+priv fn rt_io_located_site(loc: str) -> u64 {
+    let (_, n, _) = rt_str_parts(loc)
+    let site: u64 = rt_alloc(12u64 + n + 1u64)
+    assert site != 0u64
+    rt_io_put_cstr(site + 12u64, loc)
+    rt_io_put_located(site, site + 12u64)
+    site
+}
+
+/// An owned copy of the `len` bytes at `ptr`.
+priv fn rt_io_copy(ptr: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    for i in 0u64..len { out.push(rt_load_u8(ptr, i)) }
+    out
+}
+
+priv fn rt_io_bytes(text: str) -> Vec<u8> {
+    let (p, n, _) = rt_str_parts(text)
+    rt_io_copy(p, n)
+}
+
+/// A copy of each chunk in `c`, in write order. The caller keeps the site and text live.
+priv fn rt_io_chunks(c: DiagChunks) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    for i in 0u64..4u64 {
+        if i < c.count { out.push(rt_io_copy(c.ptrs[i], c.lens[i])) }
+    }
+    out
+}
+
+/// The whole line `c` writes: its chunks end to end.
+priv fn rt_io_joined(c: DiagChunks) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for i in 0u64..4u64 {
+        if i < c.count {
+            for j in 0u64..c.lens[i] { out.push(rt_load_u8(c.ptrs[i], j)) }
+        }
+    }
+    out
+}
+
+/// Asserts [[diag_prepare]] builds `text` at `site` as one heap chunk holding exactly `want`.
+priv fn rt_io_expect_coalesced(site: u64, text: str, want: str) {
+    let (tp, tl, _) = rt_str_parts(text)
+    let c = diag_prepare(site, tp, tl)
+    defer { if c.buf != 0u64 { rt_free(c.buf) } }
+    assert c.count == 1u64
+    assert c.buf != 0u64
+    assert c.ptrs[0] == c.buf
+    assert rt_io_chunks(c) == [rt_io_bytes(want)]
+    assert rt_io_joined(c) == rt_io_bytes(want)
+}
+
+test "diag_location treats the null site and a compact odd tag as unlocated without reading it" {
+    assert diag_location(0u64) == (0u64, 0u64)
+    assert diag_location(1u64) == (0u64, 0u64)
+    assert diag_location(3u64) == (0u64, 0u64)
+}
+
+test "diag_location reads a record's 4-byte fields without touching the byte past its end" {
+    // The probe maps two pages and guards the second, so it runs only where `mmap`/    // `mprotect` exist and a stderr write can lose its page.
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    let base: u64 = provide { std.rt.RtSys } {
+        std.rt.RtSys.mmap(0u64, RT_IO_PROBE_SPAN * 2u64, std.rt.PROT_READ | std.rt.PROT_WRITE,
+            std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1i32, 0u64)
+    }
+    assert base != std.rt.MAP_FAILED
+    let guarded: i32 = provide { std.rt.RtSys } { std.rt.RtSys.mprotect(base + RT_IO_PROBE_SPAN, RT_IO_PROBE_SPAN, std.rt.PROT_NONE) }
+    assert guarded == 0i32
+    // An unlocated record `{ i32 fn_off, i32 expr }` ends exactly at the page's end: an 8-byte
+    // load of its `expr` word would read the `PROT_NONE` page and fault.
+    let unlocated: u64 = base + RT_IO_PROBE_SPAN - 8u64
+    rt_io_put_u32(unlocated, 0u64, 0u32)
+    rt_io_put_u32(unlocated, 4u64, 7u32)
+    assert diag_location(unlocated) == (0u64, 0u64)
+    // A located record `{ i32 fn_off, i32 -2, i32 loc_off }` ending at the same end, with its
+    // `"t:1"` text at the page's start: an 8-byte load of `loc_off` would fault here too.
+    rt_io_put_cstr(base, "t:1")
+    let located: u64 = base + RT_IO_PROBE_SPAN - 12u64
+    rt_io_put_located(located, base)
+    assert diag_location(located) == (base, 3u64)
+    let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(base, RT_IO_PROBE_SPAN * 2u64) }
+}
+
+test "diag_prepare coalesces an unlocated line into one chunk" {
+    rt_io_expect_coalesced(0u64, "", "\n")
+    rt_io_expect_coalesced(0u64, "hello", "hello\n")
+    let big: str = std.text.repeat("x", 5000u64)
+    let (tp, tl, _) = rt_str_parts(big)
+    let c = diag_prepare(0u64, tp, tl)
+    defer { if c.buf != 0u64 { rt_free(c.buf) } }
+    assert c.count == 1u64
+    assert c.buf != 0u64
+    assert c.ptrs[0] == c.buf
+    assert c.lens[0] == 5001u64
+    for i in 0u64..5000u64 { assert rt_load_u8(c.ptrs[0], i) == 120u8 }
+    assert rt_load_u8(c.ptrs[0], 5000u64) == 10u8
+    assert big.len() == 5000u64
+}
+
+test "diag_prepare coalesces a located line and its file:line prefix into one chunk" {
+    let short: u64 = rt_io_located_site("t:1")
+    defer rt_free(short)
+    rt_io_expect_coalesced(short, "hello", "t:1: hello\n")
+    let site: u64 = rt_io_located_site("src/a.blood:42")
+    defer rt_free(site)
+    rt_io_expect_coalesced(site, "hello", "src/a.blood:42: hello\n")
+    rt_io_expect_coalesced(site, "", "src/a.blood:42: \n")
+}
+
+test "diag_unbuffered_chunks returns each part of the line as its own chunk" {
+    let text: str = "hello"
+    let (tp, tl, _) = rt_str_parts(text)
+    let bare = diag_unbuffered_chunks(0u64, 0u64, tp, tl)
+    defer { if bare.buf != 0u64 { rt_free(bare.buf) } }
+    assert bare.count == 2u64
+    assert bare.buf == 0u64
+    assert rt_io_chunks(bare) == [rt_io_bytes("hello"), rt_io_bytes("\n")]
+    assert rt_io_joined(bare) == rt_io_bytes("hello\n")
+    let site: u64 = rt_io_located_site("src/a.blood:42")
+    defer rt_free(site)
+    let (lp, ln) = diag_location(site)
+    let located = diag_unbuffered_chunks(lp, ln, tp, tl)
+    defer { if located.buf != 0u64 { rt_free(located.buf) } }
+    assert located.count == 4u64
+    assert located.buf == 0u64
+    assert rt_io_chunks(located) == [
+        rt_io_bytes("src/a.blood:42"), rt_io_bytes(": "), rt_io_bytes("hello"), rt_io_bytes("\n"),
+    ]
+    assert rt_io_joined(located) == rt_io_bytes("src/a.blood:42: hello\n")
+    let ov = diag_prepare(0u64, tp, std.u64.MAX)
+    assert ov.count == 2u64 && ov.buf == 0u64 && ov.ptrs[0] == tp && ov.lens[0] == std.u64.MAX && ov.lens[1] == 1u64 && rt_load_u8(ov.ptrs[1], 0u64) == 10u8
+    let ov_loc = diag_prepare(site, tp, std.u64.MAX - 5u64)
+    assert ov_loc.count == 4u64 && ov_loc.buf == 0u64
+}
+
+/// `dbg(x)` inside a `par_map` worker: `std.rt.RtDiag` is `shareable`, so the crossing judge
+/// admits the worker's reach to stderr instead of refusing `WorkerViolation.UnsharedExtern`.
+pub fn rt_io_fork_probe(x: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let items: Vec<u64> = Vec.new<u64>()
+    items.push(x)
+    items.push(x + 1u64)
+    std.tasks.par_map(items.view_linear(), |n| dbg(n))
+}
+
+test "dbg compiles inside a par_map worker and returns each value unchanged" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let out = rt_io_fork_probe(41u64)
+        assert out.view_linear().len == 2u64
+        assert out.view_linear()[0] == 41u64
+        assert out.view_linear()[1] == 42u64
+    }
+}
+
+priv fn rt_io_expect_prof_site(site: u64, want_fp: u64, want_fl: u64, want_lp: u64, want_ll: u64, want_eid: i32) {
+    let (fp, fl, lp, ll, eid) = prof_site_decode(site)
+    assert fp == want_fp
+    assert fl == want_fl
+    assert lp == want_lp
+    assert ll == want_ll
+    assert eid == want_eid
+}
+
+test "prof_site_decode reads trailing owner pointers when fn_off is zero" {
+    let name: u64 = rt_alloc(32u64)
+    assert name != 0u64
+    defer rt_free(name)
+    rt_io_put_cstr(name, "pkg.demo#0123456789ab")
+
+    let rec: u64 = rt_alloc(64u64)
+    assert rec != 0u64
+    defer rt_free(rec)
+    assert (rec & 7u64) == 0u64
+
+    // Unlocated `fn_off == 0`: `{ i32 0, i32 7, ptr name }`.
+    rt_io_put_u32(rec, 0u64, 0u32)
+    rt_io_put_u32(rec, 4u64, 7u32)
+    rt_store_u64(rec, 8u64, name)
+    rt_io_expect_prof_site(rec, name, 8u64, 0u64, 0u64, 7i32)
+
+    // Located `fn_off == 0` with a negative `loc_off` (-16) back to `rec`.
+    rt_io_put_cstr(rec, "a.blood:9")
+    let loc_rec: u64 = rec + 16u64
+    rt_io_put_located(loc_rec, rec)
+    rt_io_put_u32(loc_rec, 12u64, 0u32)
+    rt_store_u64(loc_rec, 16u64, name)
+    rt_io_expect_prof_site(loc_rec, name, 8u64, rec, 9u64, SITE_LOCATED)
+    assert diag_location(loc_rec) == (rec, 9u64)
+
+    // Relative `fn_off == 8` (inline `"?\0"`, matching `@.site_anon`) stays relative.
+    let rel_rec: u64 = rec + 40u64
+    rt_io_put_u32(rel_rec, 0u64, 8u32)
+    rt_io_put_u32(rel_rec, 4u64, 0xFFFF_FFFFu32)
+    rt_io_put_cstr(rel_rec + 8u64, "?")
+    rt_io_expect_prof_site(rel_rec, rel_rec + 8u64, 1u64, 0u64, 0u64, -1i32)
+}

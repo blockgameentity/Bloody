@@ -1,0 +1,560 @@
+/// `Heap.bytes`-backed non-inline string (`Val.StrRef`) allocation, lookup, and interning.
+///
+/// Every `Val.StrRef` names a UTF-8 byte span `start..start + len` inside an append-only
+/// `HeapEntry.Bytes` cell whose `Val.Cell` handle is never exposed for mutation. Cloning a
+/// `Val.StrRef` copies only its 32-byte handle; `seq_window` lends `[u8]` through a read-only
+/// `HeapEntry.View` over the same cell.
+namespace blood.eval
+
+/// Snapshot of an in-place `StrPush` append so a failing projected `eval_store` can unwind it.
+@derive(Copy)
+priv struct StrAppendSnap {
+    priv cell: u64,
+    priv bank: u64,
+    priv old_len: u64,
+}
+
+/// Validated metadata of a `Val.Str` or `Val.StrRef` operand.
+@derive(Copy)
+priv struct StrInfo {
+    priv bytes: u64,
+    priv meta: u32,
+    priv cap: u64,
+}
+
+@inline
+priv fn val_is_str(v: Val) -> bool { v is .Str | .StrRef }
+
+@inline
+priv fn val_str_cap(v: Val) -> u64 {
+    match v {
+        .Str { cap, .. } | .StrRef { cap, .. } => cap,
+        _ => 0,
+    }
+}
+
+/// Host bytes allocated when materializing `v` into a standalone host `str` (used by reflection
+/// and guest-to-host adaptation, where `Val.StrRef` expands back into an owned `str`).
+@inline
+priv fn val_mat_str_bytes(v: Val) -> u64 {
+    match v {
+        .Str { s, .. } => str_host_bytes(s.len()),
+        .StrRef { len, .. } => str_host_bytes(len),
+        _ => 0,
+    }
+}
+
+/// Non-failing fast-path check returning `(bank_index, cell_len)` for an in-bounds span inside a
+/// `HeapEntry.Bytes` cell (shared by `View`-over-`Bytes` fast paths and `Val.StrRef` validation).
+@inline
+priv fn heap_bytes_span_opt(h: Heap, id: CellId, start: u64, len: u64) -> Option<(u64, u64)> {
+    let k = id.raw.to_u64()
+    if k >= h.cells.len() { return .None }
+    let .Bytes { bank, len: blen } = h.cells[k] else { return .None }
+    if start > blen || len > blen - start { return .None }
+    let bk = bank.to_u64()
+    if bk >= h.bytes.len() || blen > h.bytes[bk].len() { return .None }
+    .Some((bk, blen))
+}
+
+@inline
+priv fn heap_is_str_bank(h: Heap, bk: u64) -> bool {
+    bk < h.str_banks.len() && h.str_banks[bk]
+}
+
+/// Because every `str_banks` bank holds valid UTF-8 in `0..blen`, a sub-span `start..start + len`
+/// is valid UTF-8 iff neither endpoint lands on a UTF-8 continuation byte (`10xxxxxx`).
+@inline
+priv fn heap_str_edges_ok(bs: Vec<u8>, blen: u64, start: u64, len: u64) -> bool {
+    let end = start + len
+    (start == blen || (bs[start] & 192) != 128) && (end == blen || (bs[end] & 192) != 128)
+}
+
+/// Non-failing O(1) check returning `h.bytes` bank index for a valid `Val.StrRef` span: verifies
+/// string-bank provenance, bounds, and UTF-8 scalar boundaries at both endpoints.
+@inline
+priv fn heap_str_ref_bank_opt(h: Heap, id: CellId, start: u64, len: u64) -> Option<u64> {
+    let .Some((bk, blen)) = heap_bytes_span_opt(h, id, start, len) else { return .None }
+    if !heap_is_str_bank(h, bk) || blen != h.bytes[bk].len() { return .None }
+    if !heap_str_edges_ok(h.bytes[bk], blen, start, len) { return .None }
+    .Some(bk)
+}
+
+/// Checked O(1) `h.bytes` bank index for a `Val.StrRef` span `start..start + len`, verifying
+/// string-bank provenance, bounds, and UTF-8 scalar boundaries at both endpoints.
+@inline
+priv fn heap_str_ref_bank(h: Heap, id: CellId, start: u64, len: u64) -> u64 fails { Gap } {
+    let cid = heap_check_id(h, id)?
+    let .Bytes { bank, len: blen } = h.cells[cid.raw.to_u64()] else {
+        fail Gap { what: "expected heap string byte cell" }
+    }
+    let (bk, _) = heap_bytes_checked_len(h, bank, blen)?
+    if !heap_is_str_bank(h, bk) || blen != h.bytes[bk].len() {
+        fail Gap { what: "expected heap string byte cell" }
+    }
+    if start > blen || len > blen - start { fail Gap { what: "string slice outside string" } }
+    if !heap_str_edges_ok(h.bytes[bk], blen, start, len) {
+        fail Gap { what: "invalid UTF-8 boundary in heap string" }
+    }
+    bk
+}
+
+/// Validates that `v` is a string (`Val.Str` or in-bounds `Val.StrRef`) and returns its header.
+@inline
+priv fn heap_str_info(h: Heap, v: Val) -> StrInfo fails { Gap } {
+    match v {
+        .Str { s, meta, cap } => StrInfo { bytes: s.len(), meta, cap },
+        .StrRef { id, meta, start, len, cap } => {
+            let _ = heap_str_ref_bank(h, id, start, len)?
+            StrInfo { bytes: len, meta, cap }
+        }
+        _ => fail Gap { what: "expected string operand" },
+    }
+}
+
+/// Validates a boxed string register `r` and returns `(index, info)`.
+@inline
+priv fn eval_str_reg(f: EvalFrame, h: Heap, r: u32) -> (u64, StrInfo) fails { Gap } {
+    let i = eval_at(f, r)?
+    if !(f.kinds[i] is .Boxed) { fail Gap { what: "expected string operand" } }
+    (i, heap_str_info(h, f.boxed[i])?)
+}
+
+/// Byte `i` of a validated string `v` (`i < len`).
+@inline
+priv fn heap_str_byte(h: Heap, v: Val, i: u64) -> u8 fails { Gap } {
+    match v {
+        .Str { s, .. } => {
+            if i >= s.len() { fail Gap { what: "buffer index outside prefix" } }
+            s.byte(i)
+        }
+        .StrRef { id, start, len, .. } => {
+            let bk = heap_str_ref_bank(h, id, start, len)?
+            if i >= len { fail Gap { what: "buffer index outside prefix" } }
+            h.bytes[bk][start + i]
+        }
+        _ => fail Gap { what: "expected string operand" },
+    }
+}
+
+/// Whether `at` (`<= len`) lies on a UTF-8 scalar boundary in `v`, matching `std.text.is_char_boundary`.
+@inline
+priv fn heap_str_is_char_boundary(h: Heap, v: Val, at: u64) -> bool fails { Gap } {
+    match v {
+        .Str { s, .. } => s.is_char_boundary(at),
+        .StrRef { id, start, len, .. } => {
+            let bk = heap_str_ref_bank(h, id, start, len)?
+            at == len || (at < len && (h.bytes[bk][start + at] & 192) != 128)
+        }
+        _ => fail Gap { what: "expected string operand" },
+    }
+}
+
+/// Whether `v` contains a NUL byte (`0x00`), without materializing a host `str`.
+priv fn heap_str_has_nul(h: Heap, v: Val) -> bool fails { Gap } {
+    match v {
+        .Str { s, .. } => {
+            for i in 0..s.len() { if s.byte(i) == 0 { return true } }
+            false
+        }
+        .StrRef { id, start, len, .. } => {
+            let bk = heap_str_ref_bank(h, id, start, len)?
+            let bs = h.bytes[bk]
+            for i in start..(start + len) { if bs[i] == 0 { return true } }
+            false
+        }
+        _ => fail Gap { what: "expected string operand" },
+    }
+}
+
+/// Converts a slice of heap-string bytes into an owned host `str`, rejecting malformed UTF-8.
+@inline
+priv fn heap_str_decode(bytes: [u8]) -> str fails { Gap } {
+    try { std.bytes.to_str(bytes)? } catch {
+        Malformed { .. } => fail Gap { what: "invalid UTF-8 in heap string" }
+    }
+}
+
+/// Materializes `start..start + len` of `id` into an owned host `str`.
+priv fn heap_str_ref_to_owned(h: Heap, id: CellId, start: u64, len: u64) -> str fails { Gap } {
+    let bk = heap_str_ref_bank(h, id, start, len)?
+    heap_str_decode(h.bytes[bk].view_of()[start..(start + len)])?
+}
+
+/// Materializes a `Val.Str` or `Val.StrRef` into an owned host `str`, validating `StrRef` bounds
+/// and UTF-8 so malformed handles fail with `Gap`.
+priv fn heap_str_to_owned(h: Heap, v: Val) -> str fails { Gap } {
+    match v {
+        .Str { s, .. } => s.clone(),
+        .StrRef { id, start, len, .. } => heap_str_ref_to_owned(h, id, start, len)?,
+        _ => fail Gap { what: "expected string operand" },
+    }
+}
+
+/// Byte-wise equality of two string `Val`s without allocating; equal spans in one bank are O(1).
+priv fn heap_str_eq(h: Heap, a: Val, b: Val) -> bool fails { Gap } {
+    if heap_str_eq_opt(h, a, b) is .Some((same, _, _)) { return same }
+    let _ = heap_str_info(h, a)?
+    let _ = heap_str_info(h, b)?
+    fail Gap { what: "expected string operand" }
+}
+
+/// Non-failing fast-path string equality returning `(same, meta_a, meta_b)`.
+@inline
+priv fn heap_str_eq_opt(h: Heap, a: Val, b: Val) -> Option<(bool, u32, u32)> {
+    match (a, b) {
+        (.Str { s: sa, meta: ma, .. }, .Str { s: sb, meta: mb, .. }) => .Some((sa == sb, ma, mb)),
+        (.StrRef { id: ia, meta: ma, start: sa, len: la, .. }, .StrRef { id: ib, meta: mb, start: sb, len: lb, .. }) => {
+            let .Some(ba) = heap_str_ref_bank_opt(h, ia, sa, la) else { return .None }
+            let .Some(bb) = heap_str_ref_bank_opt(h, ib, sb, lb) else { return .None }
+            let same = if la != lb { false }
+                else if ba == bb && sa == sb { true }
+                else { std.bytes.eq(h.bytes[ba].view_of()[sa..(sa + la)], h.bytes[bb].view_of()[sb..(sb + lb)]) }
+            .Some((same, ma, mb))
+        }
+        (.Str { s: sa, meta: ma, .. }, .StrRef { id: ib, meta: mb, start: sb, len: lb, .. }) => {
+            let .Some(bb) = heap_str_ref_bank_opt(h, ib, sb, lb) else { return .None }
+            if sa.len() != lb { return .Some((false, ma, mb)) }
+            let ab: [u8] = sa
+            .Some((std.bytes.eq(ab, h.bytes[bb].view_of()[sb..(sb + lb)]), ma, mb))
+        }
+        (.StrRef { id: ia, meta: ma, start: sa, len: la, .. }, .Str { s: sb, meta: mb, .. }) => {
+            let .Some(ba) = heap_str_ref_bank_opt(h, ia, sa, la) else { return .None }
+            if la != sb.len() { return .Some((false, ma, mb)) }
+            let bb: [u8] = sb
+            .Some((std.bytes.eq(h.bytes[ba].view_of()[sa..(sa + la)], bb), ma, mb))
+        }
+        _ => .None,
+    }
+}
+
+/// Appends bytes `lo..hi` of a validated string `v` into `out`.
+priv fn heap_str_push_range(h: Heap, v: Val, lo: u64, hi: u64, mut out: Vec<u8>) fails { Gap } {
+    if lo > hi { fail Gap { what: "string slice outside string" } }
+    match v {
+        .Str { s, .. } => {
+            if hi > s.len() { fail Gap { what: "string slice outside string" } }
+            let sb: [u8] = s
+            out.push_bytes(sb[lo..hi])
+        }
+        .StrRef { id, start, len, .. } => {
+            let bk = heap_str_ref_bank(h, id, start, len)?
+            if hi > len { fail Gap { what: "string slice outside string" } }
+            out.push_bytes(h.bytes[bk].view_of()[(start + lo)..(start + hi)])
+        }
+        _ => fail Gap { what: "expected string operand" },
+    }
+}
+
+/// Copies `lo..hi` of `v` into a fresh `Vec<u8>`.
+priv fn heap_str_copy_range(h: Heap, v: Val, lo: u64, hi: u64) -> Vec<u8> fails { Gap } {
+    if lo > hi || hi > heap_str_info(h, v)?.bytes { fail Gap { what: "string slice outside string" } }
+    let out: Vec<u8> = Vec.with_capacity(hi - lo)
+    heap_str_push_range(h, v, lo, hi, mut out)?
+    out
+}
+
+/// Allocates a `HeapEntry.Bytes` cell dedicated to a validated-UTF-8 string and marks its bank
+/// in `h.str_banks`. Callers must only pass valid UTF-8 `bytes`. Always retires `byte_newest` so
+/// no `buf<u8>` mutator can treat a forged `.Cell(id)` alias as a writable newest byte buffer;
+/// `heap_str_can_append` gates in-place string appends on `str_banks`, `blen == h.bytes[bk].len()`,
+/// and `w <= h.byte_caps[bk]` instead.
+priv fn heap_put_str_bank(mut h: Heap, move bytes: Vec<u8>, bank_cap: u64, billed: u64) -> CellId {
+    let live = bytes.len()
+    let id = CellId { raw: h.cells.len().to_u32() }
+    let _ = heap_put_bytes_cap(mut h, move bytes, live, bank_cap, billed)
+    let bk = h.bytes.len() - 1
+    compiler.grow_to(mut h.str_banks, bk + 1, false)
+    h.str_banks[bk] = true
+    let ni = h.byte_newest.len() - 1
+    h.byte_newest[ni] = CellId { raw: std.u32.MAX }
+    id
+}
+
+/// Copies a validated non-inline `Val.StrRef` span into an independent string bank of capacity
+/// and `byte_billed` equal to `ncap` (caller has already reserved `ncap`).
+priv fn heap_str_ref_clone_owned(
+    mut h: Heap,
+    id: CellId,
+    meta: u32,
+    start: u64,
+    len: u64,
+    ncap: u64,
+) -> Val fails { Gap } {
+    let bk = heap_str_ref_bank(h, id, start, len)?
+    if !heap_byte_tables_aligned(h) { fail Gap { what: "missing byte bank" } }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    out.push_bytes(h.bytes[bk].view_of()[start..(start + len)])
+    let nid = heap_put_str_bank(mut h, move out, ncap, ncap)
+    .StrRef { id: nid, meta, len, cap: ncap }
+}
+
+/// Fails with `missing byte bank` when `str_bytes > 0` and `h`'s byte-bank tables are misaligned.
+@inline
+priv fn heap_check_str_tables(h: Heap, str_bytes: u64) fails { Gap } {
+    if str_bytes > 0 && !heap_byte_tables_aligned(h) { fail Gap { what: "missing byte bank" } }
+}
+
+/// Copies validated UTF-8 `bytes` into a new `Heap.bytes` string bank.
+priv fn heap_put_str_copy(mut h: Heap, bytes: [u8], bank_cap: u64, billed: u64) -> CellId {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    out.push_bytes(bytes)
+    heap_put_str_bank(mut h, move out, bank_cap, billed)
+}
+
+/// Promotes a non-inline `Val.Str` into a `Val.StrRef` with `byte_billed = s.len()`, returning
+/// `(stored, val_host_str_bytes(v))`. Caller must have reserved `s.len()` and verified
+/// `heap_byte_tables_aligned(h)` when `v` is a non-inline `Val.Str`.
+@inline
+priv fn heap_promote_str(mut h: Heap, v: Val) -> (Val, u64) {
+    match v {
+        .Str { s, meta, cap } if s.len() > compiler.SSO_MAX_LEN => {
+            let n = s.len()
+            let id = heap_put_str_copy(mut h, s, if cap == 0 { 0 } else { n }, n)
+            (.StrRef { id, meta, len: n, cap }, n)
+        }
+        other => (other.clone(), 0),
+    }
+}
+
+/// Checks byte-bank alignment, charges `spend` plus `extra_host` and `count` copies of `v`'s
+/// non-inline host string bytes (skipping zero-cost charges), and promotes a non-inline `Val.Str`
+/// once when `count > 0`. Returns `(stored, remaining_billed)` minus only newly promoted bytes.
+priv fn heap_charge_promote_str(
+    mut h: Heap, v: Val, count: u64, spend: Spend, mut clk: EvalClock, f: EvalFrame, extra_host: u64 = 0,
+) -> (Val, u64) fails { Trap, Gap } {
+    let str_bytes = seq_cap_mul(val_host_str_bytes(v), count)
+    heap_check_str_tables(h, str_bytes)?
+    let extra = seq_cap_add(extra_host, str_bytes)
+    if spend.host_bytes == 0 && spend.native_allocs == 0 && extra == 0 { return (v.clone(), 0) }
+    let total = heap_charge_with_host(mut clk, f, spend, extra)?
+    let (stored, promoted): (Val, u64) = if str_bytes > 0 { heap_promote_str(mut h, v) } else { (v.clone(), 0) }
+    (stored, std.u64.saturating_sub(total, promoted))
+}
+
+priv fn heap_promote_strs(mut h: Heap, mut vs: Vec<Val>) -> u64 {
+    let promoted: u64 = 0
+    for elem in mut vs {
+        if elem is .Str { s, .. } && s.len() > compiler.SSO_MAX_LEN {
+            let (next, nb) = heap_promote_str(mut h, elem)
+            elem = next
+            promoted = seq_cap_add(promoted, nb)
+        }
+    }
+    promoted
+}
+
+priv fn heap_promote_cell_strs(mut h: Heap, move c: Cell) -> (Cell, u64) {
+    match move c {
+        .Record(fields) => {
+            let p = heap_promote_strs(mut h, mut fields)
+            (.Record(fields), p)
+        }
+        .Enum { variant, fields } => {
+            let p = heap_promote_strs(mut h, mut fields)
+            (.Enum { variant, fields }, p)
+        }
+        .Closure { func, captures } => {
+            let p = heap_promote_strs(mut h, mut captures)
+            (.Closure { func, captures }, p)
+        }
+        .Buf(items) => {
+            let p = heap_promote_strs(mut h, mut items)
+            (.Buf(items), p)
+        }
+        other => (other, 0),
+    }
+}
+
+/// Unbilled materializer for a string value: inline `Val.Str` up to `SSO_MAX_LEN`, otherwise an
+/// immutable `HeapEntry.Bytes`-backed `Val.StrRef`.
+pub fn heap_put_str(mut h: Heap, s: str) -> Val {
+    heap_put_str_billed(mut h, s, 0)
+}
+
+/// Stores `s` as an inline `Val.Str` up to `SSO_MAX_LEN`, or an immutable `Val.StrRef` backed by
+/// `Heap.bytes` with `billed` recorded in `byte_billed` for program-mode GC reclamation.
+priv fn heap_put_str_billed(mut h: Heap, s: str, billed: u64) -> Val {
+    if s.len() <= compiler.SSO_MAX_LEN { return .Str { s: s.clone() } }
+    .StrRef { id: heap_put_str_copy(mut h, s, 0, billed), len: s.len() }
+}
+
+/// Wraps already-validated UTF-8 `bytes` as an inline `Val.Str` (`len <= SSO_MAX_LEN`) or a
+/// `Val.StrRef` with logical capacity `cap` and pre-billed append ceiling `bank_cap`.
+priv fn heap_put_str_utf8_bytes(
+    mut h: Heap,
+    move bytes: Vec<u8>,
+    cap: u64,
+    bank_cap: u64,
+    billed: u64,
+) -> Val fails { Gap } {
+    let len = bytes.len()
+    if len <= compiler.SSO_MAX_LEN {
+        return .Str { s: heap_str_decode(bytes.view_of())?, cap }
+    }
+    let id = heap_put_str_bank(mut h, move bytes, bank_cap, billed)
+    .StrRef { id, len, cap }
+}
+
+/// Builds an inline `Val.Str` (`<= SSO_MAX_LEN`) or a zero-copy `Val.StrRef` sub-span for a lent
+/// `StrSlice` (caller-supplied non-inline `Val.Str` slices stay `Val.Str`, tracked by `lent_bytes`).
+priv fn heap_str_slice_lent(h: Heap, v: Val, lo: u64, hi: u64) -> Val fails { Gap } {
+    if lo > hi { fail Gap { what: "string slice outside string" } }
+    let span = hi - lo
+    match v {
+        .Str { s, .. } => {
+            if hi > s.len() { fail Gap { what: "string slice outside string" } }
+            .Str { s: s[lo..hi].clone() }
+        }
+        .StrRef { id, start, len, .. } => {
+            let bk = heap_str_ref_bank(h, id, start, len)?
+            if hi > len { fail Gap { what: "string slice outside string" } }
+            if span <= compiler.SSO_MAX_LEN {
+                .Str { s: heap_str_decode(h.bytes[bk].view_of()[(start + lo)..(start + hi)])? }
+            } else {
+                .StrRef { id, start: start + lo, len: span }
+            }
+        }
+        _ => fail Gap { what: "expected string operand" },
+    }
+}
+
+/// Returns a copy of `v` with `meta = 0` and `cap = 0`, sharing `Heap.bytes` for `Val.StrRef`.
+@inline
+priv fn val_str_plain(v: Val) -> Val {
+    match v {
+        .Str { s, .. } => .Str { s: s.clone() },
+        .StrRef { id, start, len, .. } => .StrRef { id, start, len },
+        other => other.clone(),
+    }
+}
+
+/// Whether `StrPush` can append up to `w` bytes directly onto `cur`'s own unlocked, pre-billed
+/// `Heap.bytes` bank without touching `0..cur_len` (so earlier `StrRef` and `View` spans stay
+/// unchanged, and a second writer on the same prefix sees `blen != cur_len` and forks).
+@inline
+priv fn heap_str_can_append(h: Heap, cur: Val, w: u64) -> Option<(CellId, u64)> {
+    let .StrRef { id, start, len: cur_len, .. } = cur else { return .None }
+    if start != 0 { return .None }
+    let k = id.raw.to_u64()
+    if k >= h.cells.len() || heap_locked(h, k) { return .None }
+    let .Bytes { bank, len: blen } = h.cells[k] else { return .None }
+    if blen != cur_len { return .None }
+    let bk = bank.to_u64()
+    if !heap_byte_tables_ok(h, bk) || !heap_is_str_bank(h, bk) { return .None }
+    if h.bytes[bk].len() != cur_len { return .None }
+    if w > h.byte_caps[bk] { return .None }
+    .Some((id, bk))
+}
+
+/// Appends validated `tail` onto `id`'s bank `bk` (caller verified `heap_str_can_append`).
+/// Returns the snapshot needed to undo the append if a subsequent projected `eval_store` fails.
+priv fn heap_str_append(mut h: Heap, id: CellId, bk: u64, tail: Val) -> StrAppendSnap fails { Gap } {
+    let k = id.raw.to_u64()
+    let old_len = h.bytes[bk].len()
+    match tail {
+        .Str { s, .. } => {
+            let tb: [u8] = s
+            h.bytes[bk].push_bytes(tb)
+        }
+        .StrRef { id: tid, start: ts, len: tl, .. } => {
+            let tbk = heap_str_ref_bank(h, tid, ts, tl)?
+            if tbk == bk {
+                let tmp: Vec<u8> = Vec.with_capacity(tl)
+                tmp.push_bytes(h.bytes[bk].view_of()[ts..(ts + tl)])
+                h.bytes[bk].push_bytes(tmp.view_of())
+            } else {
+                let buf = std.mem.replace(mut h.bytes[bk], [])
+                buf.push_bytes(h.bytes[tbk].view_of()[ts..(ts + tl)])
+                h.bytes[bk] = move buf
+            }
+        }
+        _ => fail Gap { what: "expected string operand" },
+    }
+    let new_len = h.bytes[bk].len()
+    h.cells[k] = .Bytes { bank: bk.to_u32(), len: new_len }
+    StrAppendSnap { cell: k, bank: bk, old_len }
+}
+
+/// Undoes an in-place `heap_str_append` before `heap_rollback` when a projected `StrPush` fails.
+@inline
+priv fn heap_str_append_restore(mut h: Heap, snap: Option<StrAppendSnap>) {
+    let .Some(s) = snap else { return }
+    if s.bank < h.bytes.len() && h.bytes[s.bank].len() > s.old_len {
+        h.bytes[s.bank].truncate(s.old_len)
+    }
+    if s.cell < h.cells.len() {
+        h.cells[s.cell] = .Bytes { bank: s.bank.to_u32(), len: s.old_len }
+    }
+}
+
+/// Interns a `StrConst` literal on `h`: inline `Val.Str` up to `SSO_MAX_LEN`, otherwise one
+/// immutable, unbilled `HeapEntry.Bytes` cell per distinct literal (matching static `.rodata`
+/// already resident in the `BirModule`, so looping over a literal never grows `Heap.bytes` or
+/// spends `clk.bytes`).
+priv fn heap_intern_str_lit(mut h: Heap, s: str) -> Val fails { Gap } {
+    if s.len() <= compiler.SSO_MAX_LEN { return .Str { s: s.clone() } }
+    let key = std.Hash.hash(s)
+    let sb: [u8] = s
+    if h.str_lits.get_view(key) is .Some(bucket) {
+        for i in 0..bucket.len() {
+            let id = bucket[i]
+            let k = id.raw.to_u64()
+            if k < h.cells.len() && h.cells[k] is .Bytes { bank, len: n } && n == s.len() {
+                let bk = bank.to_u64()
+                if bk < h.bytes.len() && heap_is_str_bank(h, bk) && n == h.bytes[bk].len()
+                    && bk < h.byte_caps.len() && h.byte_caps[bk] == 0
+                    && std.bytes.eq(h.bytes[bk].view_of()[0..n], sb)
+                {
+                    return .StrRef { id, len: n }
+                }
+            }
+        }
+    }
+    if !heap_byte_tables_aligned(h) { fail Gap { what: "missing byte bank" } }
+    let id = heap_put_str_copy(mut h, sb, 0, 0)
+    let bucket: Vec<CellId> = match h.str_lits.remove(key) {
+        .Some(existing) => existing,
+        .None => [],
+    }
+    bucket.push(id)
+    h.str_lits.insert(key, move bucket)
+    h.str_lit_log.push(key)
+    .StrRef { id, len: s.len() }
+}
+
+/// Removes `str_lits` entries appended after `mark` during `heap_rollback`.
+priv fn heap_rollback_str_lits(mut h: Heap, mark: u64) {
+    while h.str_lit_log.len() > mark {
+        let key = h.str_lit_log.pop() ?? break
+        if h.str_lits.remove(key) is .Some(bucket) {
+            let _ = bucket.try_pop()
+            if bucket.len() > 0 { h.str_lits.insert(key, move bucket) }
+        }
+    }
+}
+
+/// Weakly remaps `str_lits` across GC compaction: surviving literals follow `cell_map` and dead
+/// literals are dropped so their `Heap.bytes` banks are reclaimed. Keeps the pre-entry
+/// `str_lit_log` prefix (`0..h.gc.entry_str_lits`) and re-records surviving literals at or above
+/// `h.gc.entry_cells` so an outer `HeapMark` rollback still removes them.
+priv fn heap_gc_remap_str_lits(mut h: Heap, marked: Vec<bool>, cell_map: Vec<u32>) {
+    let keep_log = h.gc.entry_str_lits
+    if h.str_lit_log.len() > keep_log { h.str_lit_log.truncate(keep_log) }
+    if h.str_lits.len() == 0 { return }
+    let entry_cells = h.gc.entry_cells
+    let old = std.mem.replace(mut h.str_lits, Map.new())
+    let keys = old.keys_view()
+    let vals = old.values_view()
+    for i in 0..keys.len() {
+        let kept: Vec<CellId> = []
+        for id in vals[i] {
+            let k = id.raw.to_u64()
+            if k < marked.len() && marked[k] {
+                kept.push(CellId { raw: cell_map[k] })
+                if k >= entry_cells { h.str_lit_log.push(keys[i]) }
+            }
+        }
+        if kept.len() > 0 { h.str_lits.insert(keys[i], move kept) }
+    }
+}

@@ -1,0 +1,442 @@
+/// Drop scheduling, block and terminator assembly, and function emission for `emit_bir.blood`.
+/// Covers `WriteSchedule`, `write_schedule`, `WriteBlock`, `write_term`, `emit_bir`, and `emit_bir_core`.
+namespace blood.cfg;
+
+/// Loan boundaries are proof-only; BirFunction carries executable accesses and counts.
+/// This is the same erasure its typed consumers require, without a wire frame.
+priv enum WriteEvent { ActionDrop { place: compiler.BirPlace, index: u64 }, Drop { place: compiler.BirPlace, index: u64 }, Restore { mark: u32, index: u64 } }
+priv struct WriteSchedule { priv has_any: bool = false, priv entry: Vec<Vec<WriteEvent>> = [], priv before: Vec<Vec<WriteEvent>> = [], priv after: Vec<Vec<WriteEvent>> = [], priv term: Vec<Vec<WriteEvent>> = [] }
+
+/// Cleanup lands on the block or the op its point names: `Point` names no other shape, so this
+/// writer places every event it is handed and guesses at none.
+priv fn write_schedule_at(mut s: WriteSchedule, at: Point, move event: WriteEvent) fails { WriteGap } {
+    s.has_any = true
+    match at {
+        Point.BlockEntry { block } => s.entry[blood.Ordinal.index(block)].push(event)
+        Point.BeforeOp { op } => s.before[blood.Ordinal.index(op)].push(event)
+        Point.AfterOp { op } => s.after[blood.Ordinal.index(op)].push(event)
+        Point.BeforeTerm { block } => s.term[blood.Ordinal.index(block)].push(event)
+    }
+}
+
+@derive(Copy)
+priv struct AssertTextCmp {
+    priv assert_op: OpId
+    priv not_op: Option<OpId>
+    priv cmp_op: OpId
+    priv lhs: TempId
+    priv rhs: TempId
+}
+
+/// Shared scan for `assert (lhs == rhs)` / `assert (lhs != rhs)` (with an optional preceding `!`)
+/// over two text temps. Returns `None` if a matched operand temp or its type is out of bounds.
+priv fn collect_assert_text_cmps(env: WriteEnv, g: Cfg) -> Option<Vec<AssertTextCmp>> {
+    let nops = g.ops.rows.len()
+    let has_assert = for i in 0..nops { if g.ops.rows[i] is Op.Assert { break true } } else { false }
+    if !has_assert { return Option.Some([]) }
+    let out: Vec<AssertTextCmp> = []
+    let n_temps = g.temps.rows.len()
+    for bi in 0..g.blocks.rows.len() {
+        let n = g.blocks.rows[bi].ops.len()
+        for k in 1..n {
+            let ao = g.blocks.rows[bi].ops[k]
+            let ai = blood.Ordinal.index(ao)
+            if ai >= nops { continue }
+            let Op.Assert { cond } = g.ops.rows[ai] else { continue }
+            let target = cond
+            let cmp_idx = k - 1
+            let not_op: Option<OpId> = Option.None
+            let p1 = g.blocks.rows[bi].ops[cmp_idx]
+            let p1i = blood.Ordinal.index(p1)
+            if p1i < nops && g.ops.rows[p1i] is Op.Pure { dst: nd, scalar: Scalar.Unary { op: std.meta.UnOp.Not }, args: nargs, .. } && nd == cond && nargs.len() == 1 && nargs[0] is Arg.Temp { temp: src } {
+                if cmp_idx == 0 { continue }
+                not_op = Option.Some(p1)
+                target = src
+                cmp_idx = cmp_idx - 1
+            }
+            let cmp_op = g.blocks.rows[bi].ops[cmp_idx]
+            let ci = blood.Ordinal.index(cmp_op)
+            if ci >= nops { continue }
+            let Op.Pure { dst, scalar: Scalar.Binary { op }, args, .. } = g.ops.rows[ci] else { continue }
+            if dst != target || !(op is std.meta.BinOp.Eq || op is std.meta.BinOp.Ne) || args.len() != 2 { continue }
+            let Arg.Temp { temp: lhs } = args[0] else { continue }
+            let Arg.Temp { temp: rhs } = args[1] else { continue }
+            let li = blood.Ordinal.index(lhs)
+            if li >= n_temps { return Option.None }
+            let lt = env_bir_ty(env, g.temps.rows[li]) ?? return Option.None
+            if !bir_is_text(env.module, lt) { continue }
+            let ri = blood.Ordinal.index(rhs)
+            if ri >= n_temps { return Option.None }
+            let rt = env_bir_ty(env, g.temps.rows[ri]) ?? return Option.None
+            if !bir_is_text(env.module, rt) { continue }
+            out.push(AssertTextCmp { assert_op: ao, not_op, cmp_op, lhs, rhs })
+        }
+    }
+    Option.Some(out)
+}
+
+priv fn write_assert_drop_delays(env: WriteEnv, g: Cfg) -> (Vec<u32>, Vec<u32>) fails { WriteGap } {
+    let cmps = collect_assert_text_cmps(env, g) ?? fail WriteGap.Shape
+    if cmps.len() == 0 { return ([], []) }
+    let nops = g.ops.rows.len()
+    let delay_before = Vec.filled(nops, std.u32.MAX)
+    let delay_after = Vec.filled(nops, std.u32.MAX)
+    for c in cmps {
+        let ai_u64 = blood.Ordinal.index(c.assert_op)
+        let ai = ai_u64.to_u32()
+        delay_after[blood.Ordinal.index(c.cmp_op)] = ai
+        if c.not_op is Option.Some(nop) {
+            let ni = blood.Ordinal.index(nop)
+            delay_before[ni] = ai
+            delay_after[ni] = ai
+        }
+        delay_before[ai_u64] = ai
+    }
+    (delay_before, delay_after)
+}
+
+priv fn write_redirect_drop(at: Point, delay_before: Vec<u32>, delay_after: Vec<u32>) -> Point {
+    match at {
+        Point.BeforeOp { op } => {
+            let idx = blood.Ordinal.index(op)
+            if idx < delay_before.len() && delay_before[idx] != std.u32.MAX {
+                Point.AfterOp { op: blood.Ordinal.of(delay_before[idx].to_u64()) }
+            } else { at }
+        }
+        Point.AfterOp { op } => {
+            let idx = blood.Ordinal.index(op)
+            if idx < delay_after.len() && delay_after[idx] != std.u32.MAX {
+                Point.AfterOp { op: blood.Ordinal.of(delay_after[idx].to_u64()) }
+            } else { at }
+        }
+        Point.BlockEntry | Point.BeforeTerm => at
+    }
+}
+
+priv fn write_schedule(env: WriteEnv, g: Cfg, plan: Plan) -> WriteSchedule fails { WriteGap } {
+    let na = plan.actions.len()
+    let nd = plan.drops.len()
+    if na == 0 && nd == 0 { return WriteSchedule {} }
+    let need = nd != 0 || for i in 0..na { if !(plan.actions[i] is PlannedAction.End) { break true } } else { false }
+    if !need { return WriteSchedule {} }
+    let blocks = g.blocks.rows.len()
+    let ops = g.ops.rows.len()
+    let (delay_before, delay_after) = write_assert_drop_delays(env, g)?
+    let s = WriteSchedule { entry: Vec.filled(blocks, Vec.new<WriteEvent>()), before: Vec.filled(ops, Vec.new<WriteEvent>()), after: Vec.filled(ops, Vec.new<WriteEvent>()), term: Vec.filled(blocks, Vec.new<WriteEvent>()) }
+    for i in 0..na {
+        match plan.actions[i] {
+            PlannedAction.End => ()
+            PlannedAction.Drop { of } => write_schedule_at(mut s, write_redirect_drop(of.at, delay_before, delay_after), WriteEvent.ActionDrop { place: write_path(env, of.slot, of.steps)?, index: i })?
+            PlannedAction.ArenaRestore { of } => write_schedule_at(mut s, of.at, WriteEvent.Restore { mark: write_id(env.block_at(of.arena).arena_mark ?? fail WriteGap.Arena), index: i })?
+        }
+    }
+    for i in 0..nd {
+        let d = plan.drops[i]
+        write_schedule_at(mut s, write_redirect_drop(d.at, delay_before, delay_after), WriteEvent.Drop { place: write_place(env, g, d.place)?, index: i })?
+    }
+    s
+}
+
+priv struct WriteBlock { priv insts: Vec<compiler.BirInst> = [], priv counts: Vec<compiler.InstOwnership> = [] }
+
+priv fn write_push(mut b: WriteBlock, move inst: compiler.BirInst, move count: compiler.InstOwnership) {
+    b.insts.push(inst)
+    b.counts.push(count)
+}
+
+priv fn opt_or_u32(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    if a is Option.Some { a } else { b }
+}
+
+priv fn write_block_first_span(g: Cfg, bi: u64) -> Option<u32> {
+    let bops = g.blocks.rows[bi].ops
+    for k in 0..bops.len() {
+        if g.op_span(bops[k]) is Option.Some(value) { return Option.Some(value) }
+    }
+    g.blocks.rows[bi].term_span
+}
+
+priv fn write_block_last_span(g: Cfg, bi: u64) -> Option<u32> {
+    if g.blocks.rows[bi].term_span is Option.Some(value) { return Option.Some(value) }
+    let bops = g.blocks.rows[bi].ops
+    let k = bops.len()
+    while k > 0 {
+        k -= 1
+        if g.op_span(bops[k]) is Option.Some(value) { return Option.Some(value) }
+    }
+    Option.None
+}
+
+priv fn write_pred_spans(g: Cfg) -> Vec<Option<u32>> {
+    let n = g.blocks.rows.len()
+    let out: Vec<Option<u32>> = Vec.filled(n, Option<u32>.None)
+    for bi in 0..n {
+        let sp = write_block_last_span(g, bi)
+        if sp is Option.None { continue }
+        for target in term_targets(g.blocks.rows[bi].term) {
+            let ti = blood.Ordinal.index(target)
+            if ti < n && out[ti] is Option.None { out[ti] = sp }
+        }
+    }
+    out
+}
+
+priv fn write_events(mut b: WriteBlock, slots: SlotPlan, mut events: Vec<WriteEvent>, origin: Option<u32>) {
+    for event in mut events {
+        match std.mem.replace<WriteEvent>(mut event, WriteEvent.Restore { mark: 0, index: 0 }) {
+            WriteEvent.ActionDrop { place, index } => {
+                let slot = place.root
+                let own = compiler.OwnershipOp.Drop { access: compiler.BirMem.Root { at: place }, flag: Option.None, reuse: Option.None }
+                write_push(mut b, write_inst(compiler.BirOp.DropSlot { slot }, Option.Some(own), origin), write_count(OpTempPlan {}, slots.actions[index]))
+            }
+            WriteEvent.Drop { place, index } => {
+                let slot = place.root
+                let own = compiler.OwnershipOp.Drop { access: compiler.BirMem.Root { at: place }, flag: Option.None, reuse: Option.None }
+                write_push(mut b, write_inst(compiler.BirOp.DropSlot { slot }, Option.Some(own), origin), write_count(OpTempPlan {}, slots.drops[index]))
+            }
+            WriteEvent.Restore { mark, index } => write_push(mut b, write_inst(compiler.BirOp.ArenaRestore { watermark: mark }, Option.None, origin), write_count(OpTempPlan {}, slots.actions[index]))
+        }
+    }
+}
+
+priv fn write_site_arg(env: WriteEnv, g: Cfg, arg: Arg) -> compiler.BirPlace fails { WriteGap } {
+    let Arg.Site { site } = arg else { fail WriteGap.Place }
+    write_place(env, g, g.use_site(site).place)?
+}
+
+@inline
+priv fn write_reg_ty(env: WriteEnv, regs: Vec<u32>, src: u32) -> u32 fails { WriteGap } {
+    if src.to_u64() >= regs.len() { fail WriteGap.Expansion }
+    let ty = regs[src.to_u64()]
+    if ty.to_u64() >= env.module.types.len() { fail WriteGap.Shape }
+    ty
+}
+
+/// A `view E` scrutinee switches on the tag of the `E` it points at: ExtractEnumTag reads through it.
+priv fn write_block_term(env: WriteEnv, g: Cfg, regs: Vec<u32>, bi: BlockId, term: Term, term_span: Option<u32>, trap: u32, mut out: WriteBlock) -> compiler.BirTerminator fails { WriteGap } {
+    if blood.Ordinal.index(bi) < env.blocks.len() && env.blocks[blood.Ordinal.index(bi)].switch_tag is Option.Some(tag) {
+        let Term.Switch { on, arms, default } = term else { fail WriteGap.Control }
+        let src = write_id(on)
+        let on_ty = write_reg_ty(env, regs, src)?
+        let viewed = if env.module.types[on_ty.to_u64()] is compiler.BirTypeNode.View { elem } { elem } else { on_ty }
+        if viewed.to_u64() >= env.module.types.len() { fail WriteGap.Shape }
+        let compiler.BirTypeNode.Enum { def } = env.module.types[viewed.to_u64()] else { fail WriteGap.Control }
+        if def != tag.enum_def || !compiler.is_int(tag.scalar) { fail WriteGap.Control }
+        let kill_count = match tag.kill {
+            Option.Some(value) => { let k = write_id(value); compiler.InstOwnership { dead_uses: [k], single_use_dead: [k], unused_def: Option.None, changes: [] } }
+            Option.None => compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes: [] }
+        }
+        write_push(mut out, write_inst(compiler.BirOp.ExtractEnumTag { dst: tag.reg, enum_hash: def, src }, Option.None, term_span), move kill_count)
+        let cases = [compiler.BirSwitchCase { case: arm.tag, block: blood.Ordinal.index(arm.to).to_u32() } for arm in arms]
+        let default_bb = match default { Option.Some(value) => blood.Ordinal.index(value).to_u32(), Option.None => trap }
+        return compiler.BirTerminator.Switch { discr: tag.reg, discr_ty: tag.scalar, cases, default_bb }
+    }
+    write_term(env, g, regs, term, term_span, trap)?
+}
+
+/// A block that leaves only by trapping never returns, so nothing it holds can be hot: both the
+/// branch weights and the block order below read this one predicate.
+/// `compiler/own/plan.blood`'s stack-closure capture numbering reads it too.
+pub fn term_traps(term: Term) -> bool { term is Term.Trap || term is Term.Unreachable }
+
+priv fn block_traps(g: Cfg, b: BlockId) -> bool {
+    let i = blood.Ordinal.index(b)
+    if i >= g.blocks.rows.len() { return false }
+    term_traps(g.blocks.rows[i].term)
+}
+
+/// The weights a branch into a trap states: the trap edge is taken once in ten thousand, so LLVM
+/// lays the surviving path out straight-line and keeps the trap off the fall-through
+/// (`!prof !{!"branch_weights", i32 1, i32 10000}`; [[branch_profs]] interns the node).
+pub fn trap_branch_weights(g: Cfg, yes: BlockId, no: BlockId) -> Option<compiler.BirBranchWeights> {
+    let cold_yes = block_traps(g, yes)
+    let cold_no = block_traps(g, no)
+    if cold_yes == cold_no { return Option<compiler.BirBranchWeights>.None }
+    if cold_yes { Option.Some(compiler.BirBranchWeights { then_ppm: 1u32, else_ppm: 10000u32 }) }
+    else { Option.Some(compiler.BirBranchWeights { then_ppm: 10000u32, else_ppm: 1u32 }) }
+}
+
+priv fn write_term(env: WriteEnv, g: Cfg, regs: Vec<u32>, term: Term, term_span: Option<u32>, trap: u32) -> compiler.BirTerminator fails { WriteGap } {
+    match term {
+        Term.Goto { to } => compiler.BirTerminator.Jump { target: blood.Ordinal.index(to).to_u32() }
+        Term.Branch { cond, yes, no } => compiler.BirTerminator.Branch { cond: write_id(cond), then_bb: blood.Ordinal.index(yes).to_u32(), else_bb: blood.Ordinal.index(no).to_u32(), weights: trap_branch_weights(g, yes, no) }
+        Term.Return { value } => compiler.BirTerminator.Return { value: write_id(value), origin: term_span }
+        Term.Unreachable => compiler.BirTerminator.Trap { kind: compiler.BirTrapKind.AssertionFailed, origin: term_span }
+        Term.Trap { kind } => compiler.BirTerminator.Trap { kind, origin: term_span }
+        Term.Switch { on, arms, default } => {
+            let src = write_id(on)
+            let on_ty = write_reg_ty(env, regs, src)?
+            let compiler.BirTypeNode.Scalar { scalar } = env.module.types[on_ty.to_u64()] else { fail WriteGap.Control }
+            if !compiler.is_int(scalar) { fail WriteGap.Control }
+            let cases = [compiler.BirSwitchCase { case: arm.tag, block: blood.Ordinal.index(arm.to).to_u32() } for arm in arms]
+            let default_bb = match default { Option.Some(value) => blood.Ordinal.index(value).to_u32(), Option.None => trap }
+            compiler.BirTerminator.Switch { discr: src, discr_ty: scalar, cases, default_bb }
+        }
+        Term.Interrupt => compiler.BirTerminator.Interrupt { origin: term_span }
+        Term.Fallible | Term.Raise | Term.Open | Term.Nonlocal => fail WriteGap.Control
+    }
+}
+
+/// Lower producer-owned decisions directly to typed BIR. No liveness, fullness,
+/// coordinate search, byte serialization or old-solver dependency belongs here. One `AbiMemo`
+/// answers the body's `size_of`/`align_of` ops, so none of them re-walks a type.
+pub fn emit_bir(env: WriteEnv, p: Planned) -> compiler.BirFunction fails { WriteGap } {
+    emit_bir_core(env, p.graph, p.plan)?
+}
+
+/// The lowered body's alias-relevant register/slot operands, before slot fullness and drop
+/// scheduling. S2 shares this flow-insensitive view with the verifier's copy-source analysis;
+/// the omitted store rows, scheduled cleanup and scalar/text terminator expansions add no aliases.
+pub fn emit_bir_operands(env: WriteEnv, g: Cfg, p: Plan) -> compiler.BirFunction fails { WriteGap } {
+    let regs = Vec.with_capacity<u32>(g.temps.rows.len() + p.temps.layout.extra.len())
+    for ty in g.temps.rows { regs.push(write_type(env, ty)?) }
+    for extra in p.temps.layout.extra { regs.push(write_type(env, extra.ty)?) }
+    let memo = LayoutMemos {}
+    let insts: Vec<compiler.BirInst> = []
+    for block in g.blocks.rows {
+        for oi in block.ops {
+            if env.op_elide_read(oi) { continue }
+            let start = insts.len()
+            write_op(env, g, p, oi, regs, mut memo, mut insts, .Operands)?
+            for i in start..insts.len() { write_view_read_in_place(env, regs, mut insts[i]) }
+        }
+    }
+    let f = env.header.clone()
+    f.reg_types = move regs
+    f.blocks = [compiler.BirBlock { id: 0, label: "operands", insts: move insts,
+        term: compiler.BirTerminator.Trap { kind: compiler.BirTrapKind.AssertionFailed, origin: .None }, loop_origin: .None }]
+    f
+}
+
+priv fn emit_block_label(bi: u64) -> str {
+    match bi {
+        0 => "b0", 1 => "b1", 2 => "b2", 3 => "b3", 4 => "b4", 5 => "b5", 6 => "b6", 7 => "b7",
+        8 => "b8", 9 => "b9", 10 => "b10", 11 => "b11", 12 => "b12", 13 => "b13", 14 => "b14", 15 => "b15",
+        16 => "b16", 17 => "b17", 18 => "b18", 19 => "b19", 20 => "b20", 21 => "b21", 22 => "b22", 23 => "b23",
+        24 => "b24", 25 => "b25", 26 => "b26", 27 => "b27", 28 => "b28", 29 => "b29", 30 => "b30", 31 => "b31",
+        _ => "b$bi",
+    }
+}
+
+priv fn write_op_at(env: WriteEnv, g: Cfg, plan: Plan, oi: OpId, regs: Vec<u32>, mut memo: LayoutMemos, mut out: Vec<compiler.BirInst>) fails { WriteGap } {
+    try { write_op(env, g, plan, oi, regs, mut memo, mut out)? } catch {
+        gap => {
+            let site = g.op_site(oi)
+            if site is blood.Site.Whole { fail gap } else { fail WriteGap.At { feature: write_gap_feature(gap), site } }
+        }
+    }
+}
+
+priv fn emit_bir_core(env: WriteEnv, g: Cfg, plan: Plan) -> compiler.BirFunction fails { WriteGap } {
+    if env.header.slots.len() != plan.boundary.slot_own.len() { fail WriteGap.SlotRows }
+    if blood.Ordinal.index(g.entry) != 0 { fail WriteGap.Control }
+    let n_temps = g.temps.rows.len()
+    let n_extra = plan.temps.layout.extra.len()
+    let n_ops = g.ops.rows.len()
+    let n_blocks = g.blocks.rows.len()
+    let reg_types = Vec.with_capacity<u32>(n_temps + n_extra + 4)
+    for i in 0..n_temps { reg_types.push(write_type(env, g.temps.rows[i])?) }
+    for i in 0..n_extra { reg_types.push(write_type(env, plan.temps.layout.extra[i].ty)?) }
+    if reg_types.len() != plan.temps.flags.len() || plan.temps.ops.len() != n_ops || plan.temps.blocks.len() != n_blocks { fail WriteGap.Expansion }
+    let memo = LayoutMemos {}
+    let arena_ops = false
+    let schedule = write_schedule(env, g, plan)?
+    let n_flags = plan.temps.flags.len()
+    let reg_flags = Vec.with_capacity<compiler.RcFlags>(n_flags + 4)
+    for i in 0..n_flags {
+        let f = plan.temps.flags[i]
+        reg_flags.push(compiler.RcFlags { borrowed: f.kind.borrowed(), needs_zero: f.needs_zero })
+    }
+    let n_env_blocks = env.blocks.len()
+    for bi in 0..n_blocks {
+        if bi < n_env_blocks && env.blocks[bi].switch_tag is Option.Some(tag) {
+            if tag.reg.to_u64() != reg_types.len() { fail WriteGap.Expansion }
+            if tag.ty.to_u64() >= env.module.types.len() { fail WriteGap.Shape }
+            reg_types.push(tag.ty)
+            reg_flags.push(compiler.RcFlags { borrowed: false, needs_zero: false })
+        }
+    }
+    let slots = env.header.slots.clone()
+    let n_slots = slots.len()
+    let slot_flags = Vec.with_capacity<compiler.RcFlags>(n_slots)
+    for i in 0..n_slots {
+        slots[i].kind = plan.boundary.slot_kinds[i]
+        slots[i].ownership = plan.boundary.slot_own[i]
+        slot_flags.push(compiler.RcFlags { borrowed: plan.boundary.slot_own[i] is compiler.BirSlotOwn.LendingTemp, needs_zero: plan.boundary.needs_zero[i] })
+    }
+    let needs_trap = for bi in 0..n_blocks { if g.blocks.rows[bi].term is Term.Switch { default: Option.None } { break true } } else { false }
+    let cap_blocks = if needs_trap { n_blocks + 1 } else { n_blocks }
+    let blocks = Vec.with_capacity<compiler.BirBlock>(cap_blocks)
+    let counts = Vec.with_capacity<compiler.BlockOwnership>(cap_blocks)
+    let is_view_str_ret = bir_is_view_str(env.module, env.header.return_type)
+    let pred_spans: Vec<Option<u32>> = if schedule.has_any { write_pred_spans(g) } else { [] }
+    for bi in 0..n_blocks {
+        if plan.temps.blocks[bi].entry.len() != 0 { fail WriteGap.Control }
+        let bops_n = g.blocks.rows[bi].ops.len()
+        let cap: u64 = if schedule.has_any { schedule.entry[bi].len() + schedule.term[bi].len() } else { 0 }
+        for k in 0..bops_n {
+            let idx = blood.Ordinal.index(g.blocks.rows[bi].ops[k])
+            if schedule.has_any { cap += schedule.before[idx].len() + schedule.after[idx].len() }
+            cap += plan.slot_steps.ops[idx].len()
+        }
+        if bi < n_env_blocks && env.blocks[bi].switch_tag is Option.Some { cap += 1 }
+        let out = if cap == 0 { WriteBlock {} } else { WriteBlock { insts: Vec.with_capacity(cap), counts: Vec.with_capacity(cap) } }
+        let entry_span: Option<u32> = if schedule.has_any && bi < pred_spans.len() { opt_or_u32(write_block_first_span(g, bi), pred_spans[bi]) } else { Option.None }
+        if schedule.has_any && schedule.entry[bi].len() != 0 { write_events(mut out, plan.slot_steps, mut schedule.entry[bi], entry_span) }
+        for k in 0..bops_n {
+            let oi = g.blocks.rows[bi].ops[k]
+            let i = blood.Ordinal.index(oi)
+            let op_origin: Option<u32> = if schedule.has_any { opt_or_u32(g.op_span(oi), entry_span) } else { Option.None }
+            if schedule.has_any && schedule.before[i].len() != 0 { write_events(mut out, plan.slot_steps, mut schedule.before[i], op_origin) }
+            let start = out.insts.len()
+            write_op_at(env, g, plan, oi, reg_types, mut memo, mut out.insts)?
+            let end = out.insts.len()
+            let elen = end - start
+            for m in start..end {
+                write_view_read_in_place(env, reg_types, mut out.insts[m])
+                match out.insts[m].op {
+                    compiler.BirOp.ArenaSave | compiler.BirOp.ArenaRestore | compiler.BirOp.ArenaAllocSlice | compiler.BirOp.ArenaEmptySlice => { arena_ops = true }
+                    _ => ()
+                }
+            }
+            if elen != plan.slot_steps.ops[i].len() { fail WriteGap.Expansion }
+            if env.op_elide_read(oi) {
+                out.insts.truncate(start)
+            } else {
+                for j in 0..elen {
+                    out.counts.push(write_count(plan.temps.ops[i][j], plan.slot_steps.ops[i][j]))
+                }
+            }
+            if schedule.has_any && schedule.after[i].len() != 0 { write_events(mut out, plan.slot_steps, mut schedule.after[i], op_origin) }
+        }
+        if schedule.has_any && schedule.term[bi].len() != 0 {
+            let term_origin: Option<u32> = opt_or_u32(write_block_last_span(g, bi), entry_span)
+            write_events(mut out, plan.slot_steps, mut schedule.term[bi], term_origin)
+        }
+        let term = try { write_block_term(env, g, reg_types, blood.Ordinal.of(bi), g.blocks.rows[bi].term, g.blocks.rows[bi].term_span, n_blocks.to_u32(), mut out)? } catch {
+            gap => {
+                let site = block_term_site(g, blood.Ordinal.of(bi))
+                if site is blood.Site.Whole { fail gap } else { fail WriteGap.At { feature: write_gap_feature(gap), site } }
+            }
+        }
+        let term = if is_view_str_ret { write_view_return(env, plan, mut reg_types, mut reg_flags, mut out, move term)? } else { term }
+        blocks.push(compiler.BirBlock { id: bi.to_u32(), label: emit_block_label(bi), insts: out.insts, term, loop_origin: g.blocks.rows[bi].loop_head })
+        counts.push(compiler.BlockOwnership { dead_on_entry: write_ids(plan.temps.blocks[bi].dead_on_entry), entry: plan.boundary.entry[bi].clone(), insts: out.counts })
+    }
+    if needs_trap {
+        blocks.push(compiler.BirBlock { id: blocks.len().to_u32(), label: "unmatched", insts: [], term: compiler.BirTerminator.Trap { kind: compiler.BirTrapKind.AssertionFailed, origin: Option.None }, loop_origin: Option.None })
+        counts.push(compiler.BlockOwnership { dead_on_entry: [], entry: Vec.filled(n_slots, compiler.SlotState.Maybe), insts: [] })
+    }
+    let has_arena_mark = for bi in 0..n_env_blocks { if env.blocks[bi].arena_mark is Option.Some { break true } } else { false }
+    let uses_arena = env.header.uses_arena || has_arena_mark || arena_ops
+    let function = compiler.BirFunction {
+        def: env.header.def, always_inline: env.header.always_inline, inline_hint: env.header.inline_hint, cold: env.header.cold, inline_never: env.header.inline_never, budget: env.header.budget,
+        export_name: env.header.export_name.clone(), target_mask: env.header.target_mask, signal_safe: env.header.signal_safe, trusted_abi: env.header.trusted_abi, target_features: env.header.target_features, overflow: env.header.overflow,
+        params: env.header.params.clone(), return_type: env.header.return_type,
+        slots, reg_types, blocks, uses_arena,
+        fails: env.header.fails.clone(), wired: env.header.wired.clone(), needs: env.header.needs.clone(), call_caps: env.header.call_caps.clone(),
+        call_muts: write_call_muts(env, g),
+        counted: Option.Some(compiler.FnOwnership { regs: reg_flags, slots: slot_flags, blocks: counts }),
+    }
+    cold_trap_tails_last(hoist_loop_guards(env.module.types, lower_str_eq_switches(env.module.types, fold_identity_tag_switches(env.module, move function))))
+}

@@ -1,0 +1,412 @@
+/// Unit tests for `NameProjector`: `StageMeta` gating, `slice_dot_index` + frozen `std` dot
+/// merging, M1-fault early-exit `.None`, and non-M1 companion/ownership guards.
+/// End-to-end rename and `@deriver` guards are covered in `compiler/drive/rewrite_tests.blood`.
+namespace blood.ingest
+
+test "name_projector slices dot index with aligned resolved rows and merges frozen std buckets" {
+    let l_std_buf = Lineage { hi: 10, lo: 1 }
+    let l_std_len = Lineage { hi: 10, lo: 2 }
+    let l_std_only = Lineage { hi: 10, lo: 3 }
+    let fkeys: Map<BindKey, Lineage> = Map.new()
+    fkeys.insert(.Item { scope: .Public, ns: "std", name: "Buf" }, l_std_buf)
+    fkeys.insert(.Item { scope: .Public, ns: "std.Buf", name: "len" }, l_std_len)
+    fkeys.insert(.Item { scope: .Public, ns: "std.Buf", name: "frozen_only" }, l_std_only)
+    let fords: Map<Lineage, u64> = Map.new()
+    fords.insert(l_std_buf, 0)
+    fords.insert(l_std_len, 1)
+    fords.insert(l_std_only, 2)
+    let base = NameIndex.empty()
+    base.frozen = freeze_names(fkeys, fords, Set.new())
+
+    let delta = IngestDelta {
+        ops: [
+            .Upsert { unit: SourceUnit {
+                path: "app/a.blood",
+                batch: "app",
+                text: "namespace app\npub struct Box {}\npub fn Box.len(b: Box) -> u64 { 1 }\npub fn Box.unused(b: Box) -> u64 { 2 }\npub fn use_dots(b: Box) -> u64 { b.len() + b.frozen_only() }\n",
+            } },
+        ],
+    }
+    // Default `StageMeta.Skip` omits projection metadata, so `NameProjector.new` returns `.None`.
+    let skipped = stage_mounted(delta, .WhenClean, 1, base.clone())?
+    assert skipped.faults.len() == 0
+    assert NameProjector.new(move skipped) is .None
+
+    let cand = stage_mounted(delta, .WhenClean, 1, move base, .Projection {})?
+    assert cand.faults.len() == 0
+    let .Some(proj) = NameProjector.new(move cand) else { assert false; return }
+    assert proj.dots.pre_sorted
+    assert proj.dots.resolved.len() == proj.dots.by_member.len()
+
+    // Slice keeps only requested buckets (deduplicated), preserves `pre_sorted` and 1:1 `resolved`,
+    // and ignores members absent from the live base index.
+    let sliced = slice_dot_index(proj.dots, ["len", "len", "frozen_only", "missing", ""])
+    assert sliced.pre_sorted
+    assert sliced.by_member.len() == 1
+    assert sliced.resolved.len() == 1
+    assert sliced.by_member.contains_str("len")
+    assert !sliced.by_member.contains_str("unused")
+    assert !sliced.by_member.contains_str("frozen_only")
+
+    let info = M1FileInfo {
+        origin: .Snippet { file: "app/a.blood" },
+        ns: "app",
+        refs: SurfaceRefs { dot_members: ["len", "frozen_only", "missing"] },
+    }
+    add_frozen_dots(proj.index, [move info], mut sliced)
+    assert sliced.pre_sorted
+    assert sliced.by_member.len() == 2
+    assert sliced.resolved.len() == 2
+    let .Some(len_i) = sliced.by_member.index_of_str_opt("len") else { assert false; return }
+    assert sliced.by_member.values_view()[len_i] == ["app.Box.len", "std.Buf.len"]
+    assert sliced.resolved[len_i].len() == 2
+    assert sliced.resolved[len_i][0].name == "app.Box.len"
+    assert sliced.resolved[len_i][1].name == "std.Buf.len"
+    let .Some(fo_i) = sliced.by_member.index_of_str_opt("frozen_only") else { assert false; return }
+    assert sliced.by_member.values_view()[fo_i] == ["std.Buf.frozen_only"]
+    assert sliced.resolved[fo_i].len() == 1
+
+    // `project` includes frozen-only and shared dot companions, omits unreferenced `app.Box.unused`,
+    // and leaves `by_hash` empty.
+    let src = "namespace app\npub fn call(b: Box) -> u64 { b.len() + b.frozen_only() }\n"
+    let surf = blood.resolve.parse_for_unit("app/call.blood", "app", src, "")?
+    let (names, targets) = proj.project(surf, "app/call.blood")
+    assert targets.len() == 1 && targets[0] is .None
+    assert names.by_hash.len() == 0
+    assert names.bindings.get_cloned("std.Buf.len") == .Some(slot_target_handle(.Follow { lineage: l_std_len }))
+    assert names.bindings.get_cloned("std.Buf.frozen_only") == .Some(slot_target_handle(.Follow { lineage: l_std_only }))
+    assert names.bindings.contains_str("app.Box.len")
+    assert !names.bindings.contains_str("app.Box.unused")
+}
+
+test "name_projector stops on M1 faults and guards ownership and companions" {
+    let dup = IngestDelta {
+        ops: [
+            .Upsert { unit: SourceUnit { path: "app/a.blood", batch: "app", text: "namespace app\npub fn x() -> u64 { 1 }\n" } },
+            .Upsert { unit: SourceUnit { path: "app/b.blood", batch: "app", text: "namespace app\npub fn x() -> u64 { 2 }\n" } },
+        ],
+    }
+    let dup_cand = stage_projected(dup, .WhenClean, 1, .Projection {})?
+    assert dup_cand.faults.len() > 0
+    assert NameProjector.new(move dup_cand) is .None
+
+    let delta = IngestDelta {
+        ops: [
+            .Upsert { unit: SourceUnit {
+                path: "app/a.blood",
+                batch: "app",
+                text: "namespace app\npub struct Box {}\npub fn Box.len(b: Box) -> u64 { 1 }\npub struct Plain {}\n",
+            } },
+            .Upsert { unit: SourceUnit {
+                path: "app/b.blood",
+                batch: "app",
+                text: "namespace app.Taken\npub fn helper() -> u64 { 2 }\n",
+            } },
+        ],
+    }
+    let cand = stage_projected(delta, .WhenClean, 1, .Projection {})?
+    assert cand.faults.len() == 0
+    let .Some(proj) = NameProjector.new(move cand) else { assert false; return }
+    let .Some(box_s) = proj.find_public("app.Box") else { assert false; return }
+    let .Some(len_s) = proj.find_public("app.Box.len") else { assert false; return }
+    let .Some(plain_s) = proj.find_public("app.Plain") else { assert false; return }
+
+    // Wrong owner path fails closed.
+    let wrong = proj.check_moves([
+        NameProjector.Move { lineage: plain_s.lineage, owner_path: "app/b.blood", from: "app.Plain", to: "app.Other" },
+    ])
+    assert wrong.len() == 1 && wrong[0].reason.contains("not a live public item owned by")
+
+    // Orphaned companion blocks; moving owner and companion together passes.
+    let orphan = proj.check_moves([
+        NameProjector.Move { lineage: box_s.lineage, owner_path: "app/a.blood", from: "app.Box", to: "app.Crate" },
+    ])
+    assert orphan.len() == 1 && orphan[0].reason.contains("app.Box.len") && orphan[0].reason.contains("app.Crate.len")
+    let together = proj.check_moves([
+        NameProjector.Move { lineage: box_s.lineage, owner_path: "app/a.blood", from: "app.Box", to: "app.Crate" },
+        NameProjector.Move { lineage: len_s.lineage, owner_path: "app/a.blood", from: "app.Box.len", to: "app.Crate.len" },
+    ])
+    assert together.len() == 0
+
+    // Adopting an existing unmoved declaration under the destination namespace blocks.
+    let adopted = proj.check_moves([
+        NameProjector.Move { lineage: plain_s.lineage, owner_path: "app/a.blood", from: "app.Plain", to: "app.Taken" },
+    ])
+    assert adopted.len() == 1 && adopted[0].reason.contains("app.Taken.helper")
+    let .Some(helper_s) = proj.find_public("app.Taken.helper") else { assert false; return }
+    let still_under = proj.check_moves([
+        NameProjector.Move { lineage: plain_s.lineage, owner_path: "app/a.blood", from: "app.Plain", to: "app.Taken" },
+        NameProjector.Move { lineage: helper_s.lineage, owner_path: "app/b.blood", from: "app.Taken.helper", to: "app.Taken.renamed" },
+    ])
+    assert still_under.len() == 1 && still_under[0].reason.contains("app.Taken.helper")
+    let moved_out = proj.check_moves([
+        NameProjector.Move { lineage: plain_s.lineage, owner_path: "app/a.blood", from: "app.Plain", to: "app.Taken" },
+        NameProjector.Move { lineage: helper_s.lineage, owner_path: "app/b.blood", from: "app.Taken.helper", to: "app.Else.helper" },
+    ])
+    assert moved_out.len() == 0
+
+    // `assumed_public` binds absent names during M2 only and leaves `cand.index` untouched.
+    let ov_delta = IngestDelta {
+        ops: [.Upsert { unit: SourceUnit { path: "app/ov.blood", batch: "app", text: "namespace app\npub fn f(x: ext.Future) -> ext.Future { x }\n" } }],
+    }
+    let ov_cand = stage_projected(ov_delta, .WhenClean, 1, .Projection { assumed_public: ["ext.Future", "std.test.Fut", "std.testing.Fut"] })?
+    assert ov_cand.faults.len() == 0
+    let .Some(ov_proj) = NameProjector.new(move ov_cand) else { assert false; return }
+    assert ov_proj.find_public("ext.Future") is .None && ov_proj.find_public("std.test.Fut") is .None
+    let ov_cand2 = stage_projected(ov_delta, .WhenClean, 1, .Projection { assumed_public: ["ext.Future", "std.test.Fut"] })?
+    let .Some(ov_keep) = NameProjector.new(move ov_cand2, ["ext.Future", "std.test.Fut", "app.f"]) else { assert false; return }
+    assert ov_keep.find_public("ext.Future") is .Some(PublicSymbol { owner_path: .Some(op), .. }) && op == ""
+    assert ov_keep.find_public("std.testing.Fut") is .Some(PublicSymbol { owner_path: .Some(tp), .. }) && tp == ""
+    assert ov_keep.find_public("app.f") is .Some(PublicSymbol { owner_path: .Some(fp), .. }) && fp == "app/ov.blood"
+
+    // `std.test`/`std.testing` alias normalization: self-alias move is not flagged as adoption,
+    // and cross-alias companions are tracked for both orphans and paired moves.
+    let ta_delta = IngestDelta {
+        ops: [
+            .Upsert { unit: SourceUnit { path: "std/testing/box.blood", batch: "std", text: "namespace std.testing\npub struct Box {}\npub fn Box.len(b: Box) -> u64 { 1 }\n" } },
+            .Upsert { unit: SourceUnit { path: "std/test/item.blood", batch: "std", text: "namespace std.test\npub struct Item {}\n" } },
+            .Upsert { unit: SourceUnit { path: "std/testing/item_ext.blood", batch: "std", text: "namespace std.testing\npub fn Item.len(x: Item) -> u64 { 2 }\n" } },
+        ],
+    }
+    let ta_cand = stage_projected(ta_delta, .WhenClean, 1, .Projection {})?
+    assert ta_cand.faults.len() == 0
+    let .Some(ta_proj) = NameProjector.new(move ta_cand) else { assert false; return }
+    let .Some(tb) = ta_proj.find_public("std.test.Box") else { assert false; return }
+    let .Some(tbl) = ta_proj.find_public("std.test.Box.len") else { assert false; return }
+    let self_alias = ta_proj.check_moves([
+        NameProjector.Move { lineage: tb.lineage, owner_path: "std/testing/box.blood", from: "std.test.Box", to: "std.testing.Box" },
+        NameProjector.Move { lineage: tbl.lineage, owner_path: "std/testing/box.blood", from: "std.test.Box.len", to: "std.testing.Box.len" },
+    ])
+    assert self_alias.len() == 0
+    let .Some(ti) = ta_proj.find_public("std.test.Item") else { assert false; return }
+    let .Some(til) = ta_proj.find_public("std.testing.Item.len") else { assert false; return }
+    let cross_orphan = ta_proj.check_moves([
+        NameProjector.Move { lineage: ti.lineage, owner_path: "std/test/item.blood", from: "std.test.Item", to: "std.test.Crate" },
+    ])
+    assert cross_orphan.len() == 1 && cross_orphan[0].reason.contains("std.testing.Item.len")
+    let cross_paired = ta_proj.check_moves([
+        NameProjector.Move { lineage: ti.lineage, owner_path: "std/test/item.blood", from: "std.test.Item", to: "std.test.Crate" },
+        NameProjector.Move { lineage: til.lineage, owner_path: "std/testing/item_ext.blood", from: "std.testing.Item.len", to: "std.testing.Crate.len" },
+    ])
+    assert cross_paired.len() == 0
+}
+
+priv fn np_move(proj: NameProjector, from: str, to: str, path: str) -> NameProjector.Move {
+    let lin = match proj.find_public(from) { .Some(s) => s.lineage, .None => zero_lineage() }
+    NameProjector.Move { lineage: lin, owner_path: path.clone(), from: from.clone(), to: to.clone() }
+}
+
+test "name_projector skips non-Fn inline @derive markers on dotted companions" {
+    let delta = IngestDelta {
+        ops: [
+            .Upsert { unit: SourceUnit { path: "app/d.blood", batch: "app", text: "namespace app\npub trait Tr {}\npub struct Foo {}\n@derive(Tr)\npub struct Foo.Zed {}\npub struct Baz {}\n@derive(Tr)\npub enum Baz.Zed { A }\npub struct Plain {}\n@derive(Tr)\npub struct Taken.Item {}\npub struct Proj {}\npub struct FnOwn {}\n" } },
+            .Upsert { unit: SourceUnit { path: "app/p.blood", batch: "app", text: "namespace app.Proj\npub struct S {}\n@derive impl app.Tr for S;\n" } },
+            .Upsert { unit: SourceUnit { path: "app/f.blood", batch: "app", text: "namespace app.FnOwn\n@derive(app.Tr)\npub fn run() {}\n" } },
+        ],
+    }
+    let cand = stage_projected(delta, .WhenClean, 1, .Projection {})?
+    let .Some(proj) = NameProjector.new(move cand) else { assert false; return }
+    // Paired rename, swap, and vacate relocate non-Fn inline `@derive` markers on re-stage.
+    assert proj.check_moves([np_move(proj, "app.Foo", "app.Out", "app/d.blood"), np_move(proj, "app.Foo.Zed", "app.Out.Zed", "app/d.blood")]).len() == 0
+    assert proj.check_moves([
+        np_move(proj, "app.Foo", "app.Baz", "app/d.blood"), np_move(proj, "app.Foo.Zed", "app.Baz.Zed", "app/d.blood"),
+        np_move(proj, "app.Baz", "app.Foo", "app/d.blood"), np_move(proj, "app.Baz.Zed", "app.Foo.Zed", "app/d.blood"),
+    ]).len() == 0
+    assert proj.check_moves([np_move(proj, "app.Plain", "app.Taken", "app/d.blood"), np_move(proj, "app.Taken.Item", "app.Else.Item", "app/d.blood")]).len() == 0
+    // Unpaired rename and unvacated adoption still block on the owning companion (not `Tr_for_*`).
+    let orphan = proj.check_moves([np_move(proj, "app.Foo", "app.Out", "app/d.blood")])
+    assert orphan.len() == 1 && orphan[0].reason.contains("`app.Foo.Zed`")
+    let adopt = proj.check_moves([np_move(proj, "app.Plain", "app.Taken", "app/d.blood")])
+    assert adopt.len() == 1 && adopt[0].reason.contains("`app.Taken.Item`")
+    // Projected `@derive impl` markers and `Fn` inline claim markers remain checked.
+    let pc = proj.check_moves([np_move(proj, "app.Proj", "app.Proj2", "app/d.blood"), np_move(proj, "app.Proj.S", "app.Proj2.S", "app/p.blood")])
+    assert pc.len() == 1 && pc[0].reason.contains("Tr_for_S")
+    let fc = proj.check_moves([np_move(proj, "app.FnOwn", "app.FnOwn2", "app/d.blood"), np_move(proj, "app.FnOwn.run", "app.FnOwn2.run", "app/f.blood")])
+    assert fc.len() == 1 && fc[0].reason.contains("Tr_for_run")
+}
+
+priv fn np_resolve_item(
+    proj: NameProjector,
+    path: str,
+    text: str,
+    item: u32,
+    fb: blood.resolve.FallbackNames,
+) -> blood.resolve.Presented fails { blood.Rejected, blood.Unsupported } {
+    let s = blood.parse(text)?
+    let (names, _) = proj.project(s, path)
+    let sess = blood.resolve.resolve_session_new(
+        blood.resolve.doc_index(s),
+        blood.resolve.DotSnapshot { names: move names, path: path.clone(), fallback: .Some(Box.new(fb.clone())) },
+    )
+    let slot: Vec<blood.Surface> = [move s]
+    blood.resolve.item_out(blood.resolve.resolve_session_item(mut sess, mut slot, item))?
+}
+
+priv fn np_has_slot(d: blood.Def, target: blood.Hash) -> bool {
+    for sl in d.slots { if sl.target == target { break true } } else { false }
+}
+
+priv fn np_ref_is(d: blood.Def, r: std.meta.Def, target: blood.Hash) -> bool {
+    r.id < d.refs.len() && d.refs[r.id] is .External { slot } && d.slots[slot.to_u64()].target == target
+}
+
+test "StageMeta.Fallback is miss-only in M2 and handles fn vs const/enum prefix shadowing" {
+    let foo_src = "namespace foo\npub struct Bar {}\n"
+    let ui_src = "namespace ui\npub struct Keep {}\npriv fn hidden() -> u64 { 1 }\npub fn prov() { provide { foo.Bar, ui.foo.Bar } { () } }\npub fn call_hidden() -> u64 { ui.hidden() }\npriv struct Cap {}\n@derive(Cap.Tr)\npub struct CapDerived {}\npub fn use_cap(b: Cap.Box<u64>) needs { Cap.Svc } { let _ = b; let _ = Cap\"hi\" }\n"
+    let sh_src = "namespace app.shadow\npriv fn ui() -> u64 { 1 }\npub fn http() -> u64 { 2 }\npub fn make() -> ui.motion.Spring { ui.motion.Spring { d: 1 } }\npub fn req() -> http.FetchRequest { http.FetchRequest { x: 1 } }\npub fn call_fn() -> u64 { ui.srgb_u8_to_linear(8u8) }\npub fn pat_fn(x: http.FetchRequest) -> u64 { match x { http.FetchRequest { x: v } => v } }\n"
+    let cs_src = "namespace app.cshadow\npub struct Cfg { pub v: u64 }\npriv const ui: Cfg = Cfg { v: 1 }\npriv enum http { FetchRequest { x: u64 } }\npub fn make() -> ui.motion.Spring { ui.motion.Spring { d: 1 } }\npub fn keep_const() -> u64 { ui.srgb_u8_to_linear(8u8) }\npub fn keep_enum() -> http { http.FetchRequest { x: 1 } }\npub fn prov_svc() { provide { ui.motion.Svc = foo.Bar } { () } }\n@derive(ui.motion.Tr)\npub struct Derived { @ui.motion.Tr(hook: ui.motion.hook) pub x: u64 }\npub fn tagged() { let _ = ui.motion.id<u64> }\npub fn paren_call() -> u64 { (ui.motion.id)(1u64) }\npub fn alias_call() -> u64 { std.testing.Old() }\n"
+    let delta = IngestDelta {
+        ops: [
+            .Upsert { unit: SourceUnit { path: "pkg/foo/bar.blood", batch: "foo", text: foo_src } },
+            .Upsert { unit: SourceUnit { path: "pkg/ui/mixed.blood", batch: "ui", text: ui_src.clone() } },
+            .Upsert { unit: SourceUnit { path: "app/shadow.blood", batch: "app", text: sh_src.clone() } },
+            .Upsert { unit: SourceUnit { path: "app/cshadow.blood", batch: "app", text: cs_src.clone() } },
+        ],
+    }
+    let retired: Vec<str> = [
+        "ui.foo.Bar", "ui.hidden", "ui.motion.Spring", "ui.srgb_u8_to_linear",
+        "http.FetchRequest", "ui.motion.Svc", "ui.motion.Tr", "ui.motion.hook",
+        "ui.motion.id", "ui.Old", "ui.Old.len", "ui.Keep.Options", ".bad",
+        "ui.Cap.Tr", "ui.Cap.Box", "ui.Cap.Svc", "ui.Cap.begin", "std.test.Old",
+    ]
+
+    // Revert-proof: routing `ui.foo.Bar` through `assumed_public` shadows live `foo.Bar` inside
+    // `namespace ui`, colliding in `provide { foo.Bar, ui.foo.Bar }` with `AmbiguousProvider`.
+    let assumed = stage_projected(delta, .WhenClean, 1, .Projection { assumed_public: ["ui.foo.Bar"] })?
+    let saw_ambig = for f in assumed.faults {
+        if (for d in f.diags { if d.code is .AmbiguousProvider { break true } } else { false }) { break true }
+    } else { false }
+    assert saw_ambig
+
+    // Default `StageMeta.Fallback.Skip` skips `fn_targets` collection and returns `.None`;
+    // `.Overlay {}` collects `fn_targets` for later `fallback_names` calls without M2 overlay.
+    assert assumed.has_projection_meta()
+    let .Some(skip_proj) = NameProjector.new(move assumed) else { assert false; return }
+    assert skip_proj.fn_targets is .None && skip_proj.fallback_names(["ui.srgb_u8_to_linear"]) is .None
+    assert skip_proj.take_fallback() is .None
+    let prep_src = "namespace app.p\npriv fn ui() -> u64 { 1 }\npub fn c() -> u64 { ui.srgb_u8_to_linear(8u8) }\n"
+    let prep_delta = IngestDelta { ops: [
+        .Upsert { unit: SourceUnit { path: "app/p.blood", batch: "app", text: prep_src.clone() } },
+    ] }
+    assert !stage_projected(prep_delta, .WhenClean, 1, .Skip)?.has_projection_meta()
+    let m1_bad = IngestDelta { ops: [
+        .Upsert { unit: SourceUnit { path: "app/bad.blood", batch: "app", text: "namespace app\npub fn (" } },
+    ] }
+    assert !stage_projected(m1_bad, .WhenClean, 1, .Projection {})?.has_projection_meta()
+    // `take_fallback` retains M2's overlay built while `assumed_public` was in `ix` (even when
+    // `NameProjector.new` omits `assumed_public`), including `std.test` ancestor filtering.
+    let taken_cand = stage_projected(prep_delta, .WhenClean, 1, .Projection {
+        assumed_public: ["ui.Foo", "std.test"],
+        fallback: .Overlay { names: ["ui.Foo", "ui.Foo.Sub.bar", "ui.FooBar", "ui.Other", "std.test.Foo"] },
+    })?
+    let .Some(taken_proj) = NameProjector.new(move taken_cand) else { assert false; return }
+    let .Some(taken_fb) = taken_proj.take_fallback() else { assert false; return }
+    assert taken_fb.get("ui.Foo") is .None && taken_fb.get("ui.Foo.Sub.bar") is .None
+    assert taken_fb.get("std.test.Foo") is .None && taken_fb.get("std.testing.Foo") is .None
+    assert taken_fb.get("ui.FooBar") is .Some && taken_fb.get("ui.Other") is .Some
+    assert taken_proj.take_fallback() is .None
+    let empty_cand = stage_projected(prep_delta, .WhenClean, 1, .Projection {
+        assumed_public: ["ui.Foo"], fallback: .Overlay { names: ["ui.Foo"] },
+    })?
+    let .Some(empty_proj) = NameProjector.new(move empty_cand) else { assert false; return }
+    assert empty_proj.take_fallback() is .Some(efb) && efb.is_empty()
+    let prep_cand = stage_projected(prep_delta, .WhenClean, 1, .Projection { fallback: .Overlay {} })?
+    assert prep_cand.faults.len() == 0 && prep_cand.has_projection_meta()
+    let .Some(prep_proj) = NameProjector.new(move prep_cand) else { assert false; return }
+    assert prep_proj.take_fallback() is .None
+    let .Some(prep_fb) = prep_proj.fallback_names(["ui.srgb_u8_to_linear"]) else { assert false; return }
+    let .Some(h_prep) = prep_fb.get("ui.srgb_u8_to_linear") else { assert false; return }
+    let prep_p = np_resolve_item(prep_proj, "app/p.blood", prep_src, 1u32, prep_fb)?
+    assert prep_p.draft.def.exprs.any({ e => e is .Call { callee, .. } && np_ref_is(prep_p.draft.def, callee, h_prep) })
+
+    // `.Overlay { names }` keeps `foo.Bar` and `ui.foo.Bar` distinct and resolves all shadowed sites
+    // (including `@derive(ui.motion.Tr)` and its `resolve_session_stub` claim) with zero faults.
+    let cand = stage_projected(delta, .WhenClean, 2, .Projection { fallback: .Overlay { names: retired.clone() } })?
+    assert cand.faults.len() == 0
+
+    // `allows_fallback` rejects malformed, live, and surviving-public-ancestor names.
+    for bad in ["", ".foo", "foo.", "a..b", "ui.Keep", "ui.Keep.Options", "ui.Keep.Sub.Options"] {
+        assert !cand.allows_fallback(bad)
+    }
+    for ok in ["ui.motion.Spring", "ui.foo.Bar", "ui.hidden"] {
+        assert cand.allows_fallback(ok)
+    }
+
+    // `cand.index` stays untouched; `NameProjector.fallback_names` builds the companion index once.
+    let .Some(proj) = NameProjector.new(move cand) else { assert false; return }
+    assert proj.find_public("ui.foo.Bar") is .None && proj.find_public("ui.motion.Spring") is .None
+    let .Some(fb) = proj.fallback_names(retired.view_of()) else { assert false; return }
+    assert fb.get("ui.Keep.Options") is .None && fb.get(".bad") is .None
+    let .Some(h_spring) = fb.get("ui.motion.Spring") else { assert false; return }
+    let .Some(h_srgb) = fb.get("ui.srgb_u8_to_linear") else { assert false; return }
+    let .Some(h_req) = fb.get("http.FetchRequest") else { assert false; return }
+    let .Some(h_svc) = fb.get("ui.motion.Svc") else { assert false; return }
+    let .Some(h_hook) = fb.get("ui.motion.hook") else { assert false; return }
+    let .Some(h_id) = fb.get("ui.motion.id") else { assert false; return }
+    let .Some(h_hidden) = fb.get("ui.hidden") else { assert false; return }
+    let .Some(h_old_len) = fb.get("ui.Old.len") else { assert false; return }
+    assert fb.companions("len") is .Some(rows) && rows.len() == 1 && rows[0].target == h_old_len
+    // `std.test.*` and `std.testing.*` expand and deduplicate to one synthetic handle and companion.
+    let .Some(h_test_old) = fb.get("std.test.Old") else { assert false; return }
+    assert fb.get("std.testing.Old") == .Some(h_test_old)
+    let .Some(fb_alias) = proj.fallback_names(["std.test.Old", "std.testing.Old", "std.testing.Old.len"]) else { assert false; return }
+    assert fb_alias.get("std.test.Old") == fb_alias.get("std.testing.Old")
+    let .Some(h_alias_len) = fb_alias.get("std.test.Old.len") else { assert false; return }
+    assert fb_alias.companions("len") is .Some(ar) && ar.len() == 1 && ar[0].target == h_alias_len
+
+    // Same-file `priv fn hidden` beats fallback `ui.hidden`.
+    let p_hid = np_resolve_item(proj, "pkg/ui/mixed.blood", ui_src, 3u32, fb)?
+    assert !np_has_slot(p_hid.draft.def, h_hidden)
+
+    // Capitalized `priv struct Cap` yields on `.Member`-rejecting dotted sites (bound, generic type,
+    // interpolator `begin`), matching `@derive(Cap.Tr)` and its generated `impl` stub above.
+    let .Some(h_cap_box) = fb.get("ui.Cap.Box") else { assert false; return }
+    let .Some(h_cap_svc) = fb.get("ui.Cap.Svc") else { assert false; return }
+    let .Some(h_cap_begin) = fb.get("ui.Cap.begin") else { assert false; return }
+    let d_cap = np_resolve_item(proj, "pkg/ui/mixed.blood", ui_src, 6u32, fb)?.draft.def
+    assert np_has_slot(d_cap, h_cap_box) && np_has_slot(d_cap, h_cap_svc) && np_has_slot(d_cap, h_cap_begin)
+
+    // `priv fn` and `pub fn` prefixes yield to longer fallback targets (assert AST nodes directly
+    // so return/parameter annotations cannot mask a misresolved constructor or pattern).
+    let d_sm = np_resolve_item(proj, "app/shadow.blood", sh_src, 2u32, fb)?.draft.def
+    assert d_sm.exprs.any({ e => e is .StructInit { ty, .. } && np_ref_is(d_sm, ty, h_spring) })
+    let d_req = np_resolve_item(proj, "app/shadow.blood", sh_src, 3u32, fb)?.draft.def
+    assert d_req.exprs.any({ e => e is .StructInit { ty, .. } && np_ref_is(d_req, ty, h_req) })
+    let p_call = np_resolve_item(proj, "app/shadow.blood", sh_src, 4u32, fb)?
+    assert p_call.draft.def.exprs.any({ e => e is .Call { callee, .. } && np_ref_is(p_call.draft.def, callee, h_srgb) })
+        && !p_call.draft.open.any({ o => o is .DotCall })
+    let d_pat = np_resolve_item(proj, "app/shadow.blood", sh_src, 5u32, fb)?.draft.def
+    assert d_pat.pats.any({ p => p is .Struct { ty, .. } && np_ref_is(d_pat, ty, h_req) })
+
+    // `priv const` and lowercase `priv enum` stay live for receiver/variant sites, while rejected
+    // item-only tails (3-seg construct, `provide` service, attr `item_def`, type-applied path,
+    // parenthesized call) retry.
+    let d_cm = np_resolve_item(proj, "app/cshadow.blood", cs_src, 3u32, fb)?.draft.def
+    assert d_cm.exprs.any({ e => e is .StructInit { ty, .. } && np_ref_is(d_cm, ty, h_spring) })
+    let p_kc = np_resolve_item(proj, "app/cshadow.blood", cs_src, 4u32, fb)?
+    assert !np_has_slot(p_kc.draft.def, h_srgb) && p_kc.draft.open.any({ o => o is .DotCall })
+    let d_ke = np_resolve_item(proj, "app/cshadow.blood", cs_src, 5u32, fb)?.draft.def
+    assert d_ke.exprs.any({ e => e is .EnumInit }) && !np_has_slot(d_ke, h_req)
+    assert np_has_slot(np_resolve_item(proj, "app/cshadow.blood", cs_src, 6u32, fb)?.draft.def, h_svc)
+    assert np_has_slot(np_resolve_item(proj, "app/cshadow.blood", cs_src, 7u32, fb)?.draft.def, h_hook)
+    assert np_has_slot(np_resolve_item(proj, "app/cshadow.blood", cs_src, 8u32, fb)?.draft.def, h_id)
+    let d_pc = np_resolve_item(proj, "app/cshadow.blood", cs_src, 9u32, fb)?.draft.def
+    assert d_pc.exprs.any({ e => e is .Call { callee, .. } && np_ref_is(d_pc, callee, h_id) })
+    let d_al = np_resolve_item(proj, "app/cshadow.blood", cs_src, 10u32, fb)?.draft.def
+    assert d_al.exprs.any({ e => e is .Call { callee, .. } && np_ref_is(d_al, callee, h_test_old) })
+
+    // Uncached M2 path (`frozen_m2_par_inner_list`, used when `keep_surfs == false`) forwards and
+    // retains the single per-worker `fallback` across multiple files (including empty files).
+    let raw_units: Vec<SourceUnit> = [
+        SourceUnit { path: "app/empty.blood", batch: "app", text: "namespace app.empty\n" },
+        SourceUnit { path: "app/shadow.blood", batch: "app", text: sh_src },
+        SourceUnit { path: "app/cshadow.blood", batch: "app", text: cs_src },
+    ]
+    let raw_lins = fbt_own_lins(raw_units, proj.index)
+    for w in [1u64, 2u64] {
+        let inner = frozen_m2_par_inner_list(
+            .Units { units: raw_units.view_of() }, proj.index, proj.dots, raw_lins, [], [], w, false, [], .Full, .Some(fb),
+        )
+        assert inner.len() == 3 && inner[0].faults.len() == 0 && inner[1].faults.len() == 0 && inner[2].faults.len() == 0
+    }
+}

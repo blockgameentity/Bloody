@@ -1,0 +1,937 @@
+/// An element has two possible lenders: the storage it sits in and the references it holds.
+namespace blood.own;
+
+priv const ELEMENT_VIEWS: str = """
+namespace p;
+fn writable<T>(mut v: std.Vec<T>) -> [T] { std.buf.slice_mut<T>(mut v.items, 0u64, 1u64) }
+fn pop<T>(mut v: std.Vec<T>) -> T { std.buf_pop<T>(mut v.items) }
+"""
+
+priv fn element_verdict(src: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    compile_probe_closed("${STRICT_STD}${P0_STD}${ELEMENT_VIEWS}\n${src}", ".probe")?.verdict
+}
+
+priv const ELEMENT_COPY: str = """
+namespace std;
+fn std.buf.copy_from_slice<T: std.Copy>(
+    mut b: buf<T>, at: u64, xs: [T], from: u64, count: u64,
+) = @intrinsic("buf_copy_bytes")
+fn std.buf.copy_from_str(mut b: buf<u8>, at: u64, s: str, from: u64, count: u64) = @intrinsic("buf_copy_bytes")
+fn std.buf.copy_within<T: std.Copy>(mut b: buf<T>, at: u64, from: u64, count: u64) = @intrinsic("buf_copy_bytes")
+namespace p;
+fn copy<T: std.Copy>(mut dst: buf<T>, xs: [T]) { std.buf.copy_from_slice<T>(mut dst, 0u64, xs, 0u64, 1u64) }
+"""
+
+priv const ELEMENT_APPEND: str = """
+namespace std;
+fn std.buf.len<T: ?Discard>(b: buf<T>) -> u64 = @intrinsic("buf_len")
+fn grow<T: ?Discard>(mut b: buf<T>, used: u64, cap: u64) = @intrinsic("buf_grow_u8")
+fn truncate_len_raw<T: ?Discard>(mut b: buf<T>, len: u64) = @intrinsic("buf_truncate")
+fn std.buf.reserve<T: ?Discard>(mut b: buf<T>, spare: u64) {
+    if spare > 0 { let used = b.len(); grow<T>(mut b, used, used + spare); truncate_len_raw<T>(mut b, used) }
+}
+namespace p;
+fn copy_vec<T: std.Copy>(mut dst: std.Vec<T>, xs: std.Vec<T>) {
+    let n = xs.len()
+    if n > 0 {
+        let used = dst.len()
+        dst.items.reserve(n)
+        dst.items.copy_from_slice(used, xs.items.slice(0, n), 0, n)
+    }
+}
+"""
+
+test "whole moves preserve generic payload loans through a closure" {
+    let swap = """
+fn swap_slot<T>(mut slot: Option<T>, move replacement: Option<T>) -> Option<T> {
+    let old = move slot
+    slot = move replacement
+    move old
+}
+fn restore<T>(mut slot: Option<T>) {
+    match swap_slot<T>(mut slot, .None) {
+        .Some(value) => { let _ = swap_slot<T>(mut slot, .Some(move value)) }
+        .None => ()
+    }
+}
+fn invoke(f: () -> () from { f }) { f() }
+"""
+    assert element_verdict("${swap}\nfn probe<T>(move item: T) { let slot: Option<T> = .Some(move item); invoke({ => restore(mut slot) }) }")? == "accepted"
+    assert element_verdict("${swap}\nfn probe(mut slot: Option<[u8]>) { let src = std.buf_new<u8>(); let _ = swap_slot<[u8]>(mut slot, .Some(std.buf.slice<u8>(src, 0u64, 1u64))) }")? == "view_escapes"
+    let pair = """
+priv struct Parts { pub left: [u8], pub right: [u8] }
+fn install<T>(mut dst: T, move value: T) { dst = move value }
+fn probe(other: buf<u8>) -> u8 {
+    let src = std.buf_new<u8>()
+    let dst = Parts { left: [], right: [] }
+    install<Parts>(mut dst, Parts { left: std.buf.slice<u8>(src, 0u64, 1u64), right: std.buf.slice<u8>(other, 0u64, 1u64) })
+"""
+    assert element_verdict("${pair}\ndst.right = []; src = std.buf_new<u8>(); dst.left[0]\n}")? == "live_view"
+    assert element_verdict("${pair}\ndst.left = []; src = std.buf_new<u8>(); dst.right[0]\n}")? == "accepted"
+    let p = compile_probe_closed("${STRICT_STD}${P0_STD}${ELEMENT_VIEWS}\n${swap}", ".swap_slot")?
+    assert p.verdict == "accepted"
+    let sig = check_body_full(p.cfg.clone(), p.env, p.callees, .None)?.facts.sig
+    let source = blood.OriginSource.Storage { input: 1, steps: [] }
+    assert sig.escapes.any({ r => r.transfer is .MoveWhole && r.into_param == 0 && r.into_steps.len() == 0 && r.sources.len() == 1 && r.sources[0] == source })
+    let ordinary = sig.clone()
+    for row in mut ordinary.escapes { if row.transfer is .MoveWhole { row.transfer = .Borrow } }
+    assert !sig_hash(sig).eq(sig_hash(ordinary))
+    let state = sg_widen_state(p.cfg)
+    assert !sg_join(p.cfg, p.env, sig, ordinary, false, false, mut state).escapes.any({ r => r.transfer is .MoveWhole })
+}
+
+test "BufCopyBytes widened copied-read-only results keep owned storage" {
+    let p = compile_probe_closed("${STRICT_STD}${P0_STD}${ELEMENT_VIEWS}\nfn make(source: buf<u8>) -> buf<[u8]> { std.buf_new<[u8]>() }\nfn probe(source: buf<u8>) -> buf<[u8]> { let owned = make(source); move owned }", ".probe")?
+    assert p.verdict == "accepted"
+    let checked = check_body_full(p.cfg.clone(), p.env, p.callees, .None)?
+    let (oi, dst) = for i in 0..checked.cfg.ops.rows.len() {
+        if checked.cfg.ops.rows[i] is blood.cfg.Op.Call { dst } { break (i, dst) }
+    } else { fail NotFound {} }
+    let si = oracle_sig_idx(checked.oracle, oi)
+    assert si != std.u32.MAX
+    let child = blood.ResultOrigin { out_steps: [blood.PathStep.Element], kind: .View, sources: [blood.OriginSource.CopiedReadOnly] }
+    checked.oracle.summaries[si.to_u64()].result_origins = [sg_collapse_result_exit([child], false)]
+    let mode = build_mode_with(checked.cfg, p.env, checked.domains, checked.oracle)?
+    assert mode.temp_mode[blood.Ordinal.index(dst)] == ValMode.Own
+    assert mode.local_storage[1] == StorageMode.Owned
+    checked.oracle.summaries[si.to_u64()].result_origins[0][0].sources.push(blood.OriginSource.Storage { input: 0, steps: [] })
+    let lent = build_mode_with(checked.cfg, p.env, checked.domains, checked.oracle)?
+    assert lent.temp_mode[blood.Ordinal.index(dst)] == ValMode.Lent
+    assert lent.local_storage[1] == StorageMode.Borrowed
+    assert element_verdict("fn probe(mut dst: buf<[u8]>) { let local = std.buf_new<u8>(); std.buf_push<[u8]>(mut dst, std.buf.slice<u8>(local, 0u64, 1u64)) }")? == "view_escapes"
+}
+
+test "BufCopyBytes holds copied element lenders across a helper and a generic wrapper" {
+    let install = """
+fn install(mut dst: buf<[u8]>, mut scratch: buf<[u8]>, src: buf<u8>) {
+    std.buf_push<[u8]>(mut scratch, std.buf.slice<u8>(src, 0u64, 1u64))
+    std.buf.copy_from_slice<[u8]>(mut dst, 0u64, std.buf.slice<[u8]>(scratch, 0u64, 1u64), 0u64, 1u64)
+}
+"""
+    let caller = """
+fn probe(mut dst: buf<[u8]>) {
+    let src = std.buf_new<u8>()
+    std.buf_push<u8>(mut src, 42u8)
+    let scratch = std.buf_new<[u8]>()
+    install(mut dst, mut scratch, src)
+}
+"""
+    assert element_verdict("${ELEMENT_COPY}\n${install}\n${caller}")? == "view_escapes"
+    assert element_verdict("${ELEMENT_COPY}\nfn probe(mut dst: buf<[u8]>) { let src = std.buf_new<u8>(); let scratch = std.buf_new<[u8]>(); std.buf_push<[u8]>(mut scratch, std.buf.slice<u8>(src, 0u64, 1u64)); copy<[u8]>(mut dst, std.buf.slice<[u8]>(scratch, 0u64, 1u64)) }")? == "view_escapes"
+    let pair = """
+priv struct Pair { pub src: buf<[u8]>, pub dst: buf<[u8]> }
+fn copy_fields(mut p: Pair) {
+    std.buf.copy_from_slice<[u8]>(mut p.dst, 0u64, std.buf.slice<[u8]>(p.src, 0u64, 1u64), 0u64, 1u64)
+}
+"""
+    let paired = """
+fn probe() -> u8 {
+    let local = std.buf_new<u8>()
+    let p = Pair { src: std.buf_new<[u8]>(), dst: std.buf_new<[u8]>() }
+    std.buf_push<[u8]>(mut p.src, std.buf.slice<u8>(local, 0u64, 1u64))
+    copy_fields(mut p)
+    p.src = std.buf_new<[u8]>()
+"""
+    let read = "std.buf_get<[u8]>(p.dst, 0u64)[0]\n}"
+    let helper = compile_probe_closed("${STRICT_STD}${P0_STD}${ELEMENT_VIEWS}\n${ELEMENT_COPY}\n${pair}", ".copy_fields")?
+    assert helper.verdict == "accepted"
+    let pair_sig = check_body_full(helper.cfg.clone(), helper.env, helper.callees, .None)?.facts.sig
+    let src = blood.OriginSource.Held { input: 0, steps: [blood.PathStep.Field { index: 0 }, blood.PathStep.Element] }
+    assert pair_sig.escapes.any({ r => r.into_param == 0 && r.into_steps == [blood.PathStep.Field { index: 1 }, blood.PathStep.Element] && r.sources.contains(src) && r.transfer is .CopyHeld })
+    assert element_verdict("${ELEMENT_COPY}\n${pair}\n${paired}\nlocal = std.buf_new<u8>()\n${read}")? == "live_view"
+    assert element_verdict("${ELEMENT_COPY}\n${pair}\n${paired}\n${read}")? == "accepted"
+    let p = compile_probe_closed("${STRICT_STD}${P0_STD}${ELEMENT_VIEWS}\n${ELEMENT_COPY}", ".copy")?
+    assert p.verdict == "accepted"
+    let sig = check_body_full(p.cfg.clone(), p.env, p.callees, .None)?.facts.sig
+    let held = blood.OriginSource.Held { input: 1, steps: [blood.PathStep.Element] }
+    assert sig.escapes.any({ r => r.into_param == 0 && r.into_steps == [blood.PathStep.Element] && r.sources.contains(held) && r.transfer is .CopyHeld })
+    assert !sig.escapes.any({ r => r.sources.any({ s => s is .Storage { input: 1, .. } }) })
+    let ordinary = sig.clone()
+    for row in mut ordinary.escapes { if row.transfer is .CopyHeld { row.transfer = .Borrow } }
+    assert !sig_hash(sig).eq(sig_hash(ordinary))
+    let state = sg_widen_state(p.cfg)
+    let mixed = sg_join(p.cfg, p.env, sig, ordinary, false, false, mut state)
+    assert mixed.escapes.len() > 0 && !mixed.escapes.any({ r => r.transfer is .CopyHeld })
+}
+
+test "BufCopyBytes leaves scratch backing free and keeps prior destination lenders" {
+    assert element_verdict("${ELEMENT_COPY}\nfn probe(mut dst: buf<[u8]>, src: buf<u8>) { let scratch = std.buf_new<[u8]>(); std.buf_push<[u8]>(mut scratch, std.buf.slice<u8>(src, 0u64, 1u64)); std.buf.copy_from_slice<[u8]>(mut dst, 0u64, std.buf.slice<[u8]>(scratch, 0u64, 1u64), 0u64, 1u64); std.buf_push<[u8]>(mut scratch, std.buf.slice<u8>(src, 0u64, 1u64)) }")? == "accepted"
+    assert element_verdict("${ELEMENT_COPY}\nfn probe(mut dst: buf<[u8]>, src: buf<u8>) { let scratch = std.buf_new<[u8]>(); std.buf_push<[u8]>(mut scratch, std.buf.slice<u8>(src, 0u64, 1u64)); copy<[u8]>(mut dst, std.buf.slice<[u8]>(scratch, 0u64, 1u64)) }")? == "accepted"
+    assert element_verdict("${ELEMENT_COPY}\nfn probe(mut dst: buf<[u8]>) { let src = std.buf_new<u8>(); std.buf_push<[u8]>(mut dst, std.buf.slice<u8>(src, 0u64, 1u64)); std.buf.copy_within<[u8]>(mut dst, 0u64, 0u64, 1u64) }")? == "view_escapes"
+    assert element_verdict("${ELEMENT_COPY}\nfn probe(mut dst: buf<[u8]>, other: [[u8]]) { let src = std.buf_new<u8>(); std.buf_push<[u8]>(mut dst, std.buf.slice<u8>(src, 0u64, 1u64)); copy<[u8]>(mut dst, other) }")? == "view_escapes"
+    let view = "fn view_of<T>(b: buf<T>) -> [T] { std.buf.slice<T>(b, 0u64, 1u64) }\n"
+    let from_view = "let scratch = std.buf_new<[u8]>(); std.buf_push<[u8]>(mut scratch, std.buf.slice<u8>(src, 0u64, 1u64)); copy<[u8]>(mut dst, view_of<[u8]>(scratch))"
+    assert element_verdict("${ELEMENT_COPY}\n${view}fn probe(mut dst: buf<[u8]>, src: buf<u8>) { ${from_view}; scratch = std.buf_new<[u8]>() }")? == "accepted"
+    assert element_verdict("${ELEMENT_COPY}\n${view}fn probe(mut dst: buf<[u8]>) { let src = std.buf_new<u8>(); ${from_view} }")? == "view_escapes"
+    let p = compile_probe_closed("${STRICT_STD}${P0_STD}${ELEMENT_VIEWS}\n${ELEMENT_COPY}\n${view}", ".view_of")?
+    assert p.verdict == "accepted"
+    let sig = check_body_full(p.cfg.clone(), p.env, p.callees, .None)?.facts.sig
+    assert sg_direct_slice(sig) is .Some((blood.ParamPath { input: 0, steps }, _, _)) && steps.len() == 0
+    let ordinary = sig.clone()
+    for row in mut ordinary.result_origins[0] { row.direct_slice = .None }
+    assert !sig_hash(sig).eq(sig_hash(ordinary))
+    let state = sg_widen_state(p.cfg)
+    assert sg_direct_slice(sg_join(p.cfg, p.env, sig, ordinary, false, false, mut state)) is .None
+    let sibling = blood.ResultOrigin { out_steps: [blood.PathStep.Element], kind: .View, sources: [blood.OriginSource.CopiedReadOnly] }
+    let root = sig.clone()
+    root.result_origins[0] = [r.clone() for r in sig.result_origins[0] if r.out_steps.len() == 0]
+    let added = root.clone()
+    added.result_origins[0].push(sibling.clone())
+    let altered = added.clone()
+    altered.result_origins[0][altered.result_origins[0].len() - 1].sources = [blood.OriginSource.Storage { input: 0, steps: [] }]
+    for widen in [false, true] {
+        let joined = sg_widen_state(p.cfg)
+        joined.active = widen
+        assert sg_direct_slice(sg_join(p.cfg, p.env, root, added, false, false, mut joined)) is .None
+        assert sg_direct_slice(sg_join(p.cfg, p.env, added, altered, false, false, mut joined)) is .None
+        assert sg_direct_slice(sg_join(p.cfg, p.env, sig, sig, false, false, mut joined)) is .Some(_)
+    }
+    let mutable = "let scratch = std.buf_new<[u8]>(); std.buf_push<[u8]>(mut scratch, std.buf.slice_mut<u8>(mut src, 0u64, 1u64)); copy<[u8]>(mut dst, view_of<[u8]>(scratch)); scratch = std.buf_new<[u8]>()"
+    assert element_verdict("${ELEMENT_COPY}\n${view}fn probe(mut dst: buf<[u8]>, mut src: buf<u8>) { ${mutable} }")? == "accepted"
+    assert element_verdict("${ELEMENT_COPY}\n${view}fn probe(mut src: buf<u8>) { let dst = std.buf_new<[u8]>(); ${mutable}; dst[0][0] = 1u8 }")? == "cannot_mutate_immutable_borrow"
+    let copy_view = "${view}fn copy_view<T: std.Copy>(mut dst: buf<T>, scratch: buf<T>) { copy<T>(mut dst, view_of<T>(scratch)) }\n"
+    assert element_verdict("${ELEMENT_COPY}\n${copy_view}fn probe(mut dst: buf<[u8]>, mut src: buf<u8>) { let scratch = std.buf_new<[u8]>(); std.buf_push<[u8]>(mut scratch, std.buf.slice_mut<u8>(mut src, 0u64, 1u64)); copy_view<[u8]>(mut dst, scratch); scratch = std.buf_new<[u8]>() }")? == "accepted"
+    assert element_verdict("${ELEMENT_COPY}\n${copy_view}fn probe(mut src: buf<u8>) { let dst = std.buf_new<[u8]>(); let scratch = std.buf_new<[u8]>(); std.buf_push<[u8]>(mut scratch, std.buf.slice_mut<u8>(mut src, 0u64, 1u64)); copy_view<[u8]>(mut dst, scratch); scratch = std.buf_new<[u8]>(); dst[0][0] = 1u8 }")? == "cannot_mutate_immutable_borrow"
+    let direct = "std.buf.copy_from_slice<[u8]>(mut outer[0].items, 0u64, std.buf.slice<[u8]>(scratch, 0u64, 1u64), 0u64, 1u64)"
+    let wrapped = "copy<[u8]>(mut outer[0].items, std.buf.slice<[u8]>(scratch, 0u64, 1u64))"
+    let fill = "let scratch = std.buf_new<[u8]>(); std.buf_push<[u8]>(mut scratch, std.buf.slice<u8>(src, 0u64, 1u64))"
+    for call in [direct, wrapped] {
+        assert element_verdict("${ELEMENT_COPY}\nfn probe(mut outer: std.Vec<std.Vec<[u8]>>) { let src = std.buf_new<u8>(); ${fill}; ${call} }")? == "view_escapes"
+        assert element_verdict("${ELEMENT_COPY}\nfn probe(mut outer: std.Vec<std.Vec<[u8]>>, src: buf<u8>) { ${fill}; ${call}; scratch = std.buf_new<[u8]>() }")? == "accepted"
+    }
+    let nested_source = "let inner = std.Vec.new<[u8]>(); std.Vec.push<[u8]>(mut inner, std.buf.slice<u8>(src, 0u64, 1u64)); let outer = std.Vec.new<std.Vec<[u8]>>(); std.Vec.push<std.Vec<[u8]>>(mut outer, move inner); copy<[u8]>(mut dst, std.buf.slice<[u8]>(outer[0].items, 0u64, 1u64))"
+    assert element_verdict("${ELEMENT_COPY}\nfn probe(mut dst: buf<[u8]>) { let src = std.buf_new<u8>(); ${nested_source} }")? == "view_escapes"
+    assert element_verdict("${ELEMENT_COPY}\nfn probe(mut dst: buf<[u8]>, src: buf<u8>) { ${nested_source} }")? == "accepted"
+    let record = "@derive(Copy) priv struct Row { priv bytes: [u8], priv tag: u64 }\n"
+    assert element_verdict("${ELEMENT_COPY}\n${record}fn probe(mut dst: buf<Row>) { let src = std.buf_new<u8>(); let scratch = std.buf_new<Row>(); std.buf_push<Row>(mut scratch, Row { bytes: std.buf.slice<u8>(src, 0u64, 1u64), tag: 0u64 }); copy<Row>(mut dst, std.buf.slice<Row>(scratch, 0u64, 1u64)) }")? == "view_escapes"
+    assert element_verdict("${ELEMENT_COPY}\nfn probe(xs: [[u8]]) { let dst = std.buf_new<[u8]>(); copy<[u8]>(mut dst, xs); let inner = std.buf_get<[u8]>(dst, 0u64); inner[0] = 1u8 }")? == "cannot_mutate_immutable_borrow"
+    assert element_verdict("${ELEMENT_COPY}\nfn probe(mut dst: buf<u8>) { let src = std.buf_new<u8>(); std.buf.copy_from_slice<u8>(mut dst, 0u64, std.buf.slice<u8>(src, 0u64, 1u64), 0u64, 1u64); let s = std.text.concat(\"a\", \"b\"); std.buf.copy_from_str(mut dst, 0u64, s, 0u64, 1u64); std.buf.copy_within<u8>(mut dst, 0u64, 0u64, 1u64) }")? == "accepted"
+}
+
+test "BufCopyBytes preserves copied element write authority and const data" {
+    let const_copy = "const RO: [u8] = [42u8]\nfn install_const(mut dst: buf<[u8]>) { let scratch = std.buf_new<[u8]>(); let part: [u8] = RO; std.buf_push<[u8]>(mut scratch, move part); copy<[u8]>(mut dst, std.buf.slice_mut<[u8]>(mut scratch, 0u64, 1u64)) }\n"
+    let into = "fn probe() { let dst = std.buf_new<[u8]>(); install_const(mut dst); dst[0][0] = 1u8 }"
+    let returned = "fn make() -> buf<[u8]> { let dst = std.buf_new<[u8]>(); install_const(mut dst); dst }\nfn probe() { let dst = make(); dst[0][0] = 1u8 }"
+    assert element_verdict("${ELEMENT_COPY}\n${const_copy}${into}")? == "cannot_mutate_immutable_borrow"
+    assert element_verdict("${ELEMENT_COPY}\n${const_copy}${returned}")? == "cannot_mutate_immutable_borrow"
+    let fill = "let dst = std.buf_new<[u8]>(); let scratch = std.buf_new<[u8]>(); std.buf_push<[u8]>(mut scratch, std.buf.slice_mut<u8>(mut src, 0u64, 1u64))"
+    let after = "scratch = std.buf_new<[u8]>(); dst[0][0] = 1u8"
+    assert element_verdict("${ELEMENT_COPY}\nfn probe(mut src: buf<u8>) { ${fill}; copy<[u8]>(mut dst, std.buf.slice_mut<[u8]>(mut scratch, 0u64, 1u64)); ${after} }")? == "accepted"
+    let wrapper = "fn copy_mut<T: std.Copy>(mut dst: buf<T>, mut scratch: buf<T>) { copy<T>(mut dst, std.buf.slice_mut<T>(mut scratch, 0u64, 1u64)) }\n"
+    assert element_verdict("${ELEMENT_COPY}\n${wrapper}fn probe(mut src: buf<u8>) { ${fill}; copy_mut<[u8]>(mut dst, mut scratch); ${after} }")? == "accepted"
+    let stale_write = "scratch = std.buf_new<[u8]>(); std.buf_push<u8>(mut src, 8u8); dst[0][0] = 1u8"
+    assert element_verdict("${ELEMENT_COPY}\nfn probe(mut src: buf<u8>) { ${fill}; std.buf.copy_from_slice<[u8]>(mut dst, 0u64, std.buf.slice_mut<[u8]>(mut scratch, 0u64, 1u64), 0u64, 1u64); ${stale_write} }")? == "live_view"
+    assert element_verdict("${ELEMENT_COPY}\n${wrapper}fn probe(mut src: buf<u8>) { ${fill}; copy_mut<[u8]>(mut dst, mut scratch); ${stale_write} }")? == "live_view"
+    let view = "fn view_mut<T>(mut b: buf<T>) -> [T] { std.buf.slice_mut<T>(mut b, 0u64, 1u64) }\nfn copy_mut<T: std.Copy>(mut dst: buf<T>, mut scratch: buf<T>) { copy<T>(mut dst, view_mut<T>(mut scratch)) }\n"
+    assert element_verdict("${ELEMENT_COPY}\n${view}fn probe(mut src: buf<u8>) { ${fill}; copy_mut<[u8]>(mut dst, mut scratch); ${after} }")? == "accepted"
+}
+
+test "BufCopyBytes preserves mutable element lenders across direct and wrapped copies" {
+    let direct = "std.buf.copy_from_slice<[u8]>(mut dst, 0u64, std.buf.slice<[u8]>(scratch, 0u64, 1u64), 0u64, 1u64)"
+    let wrapped = "copy<[u8]>(mut dst, std.buf.slice<[u8]>(scratch, 0u64, 1u64))"
+    let fill = "let scratch = std.buf_new<[u8]>(); std.buf_push<[u8]>(mut scratch, std.buf.slice_mut<u8>(mut src, 0u64, 1u64))"
+    let hidden = "let dst = std.buf_new<[u8]>(); let scratch = std.buf_new<[u8]>(); std.buf_push<[u8]>(mut scratch, std.buf.slice<u8>(other, 0u64, 1u64)); { let cells = std.buf.slice_mut<[u8]>(mut scratch, 0u64, 1u64); cells[0] = std.buf.slice_mut<u8>(mut src, 0u64, 1u64) }"
+    for call in [direct, wrapped] {
+        assert element_verdict("${ELEMENT_COPY}\nfn probe(mut dst: buf<[u8]>) { let src = std.buf_new<u8>(); ${fill}; ${call} }")? == "view_escapes"
+        assert element_verdict("${ELEMENT_COPY}\nfn probe(mut dst: buf<[u8]>, mut src: buf<u8>) { ${fill}; ${call} }")? == "accepted"
+        assert element_verdict("${ELEMENT_COPY}\nfn probe(mut dst: buf<[u8]>, mut src: buf<u8>, other: buf<u8>) { ${fill}; ${call}; std.buf_push<[u8]>(mut scratch, std.buf.slice<u8>(other, 0u64, 1u64)) }")? == "accepted"
+        assert element_verdict("${ELEMENT_COPY}\nfn probe(mut dst: buf<[u8]>, mut src: buf<u8>) -> u8 { ${fill}; ${call}; std.buf_push<u8>(mut src, 8u8); std.buf_get<[u8]>(dst, 0u64)[0] }")? == "live_view"
+        let probe = "${ELEMENT_COPY}\nfn probe(mut src: buf<u8>, other: buf<u8>) -> u8 { ${hidden}; ${call}; "
+        assert element_verdict("${probe}std.buf_get<[u8]>(dst, 0u64)[0] }")? == "accepted"
+        assert element_verdict("${probe}std.buf_push<u8>(mut src, 8u8); std.buf_get<[u8]>(dst, 0u64)[0] }")? == "live_view"
+    }
+    let vec = "${ELEMENT_COPY}\n${ELEMENT_APPEND}\n"
+    assert element_verdict("${vec}fn probe(mut dst: std.Vec<[u8]>, mut src: buf<u8>, other: buf<u8>) { let scratch = std.Vec.new<[u8]>(); std.Vec.push<[u8]>(mut scratch, std.buf.slice_mut<u8>(mut src, 0u64, 1u64)); copy_vec<[u8]>(mut dst, scratch); std.Vec.push<[u8]>(mut scratch, std.buf.slice<u8>(other, 0u64, 1u64)) }")? == "accepted"
+    assert element_verdict("${vec}fn probe(mut dst: std.Vec<[u8]>) { let src = std.buf_new<u8>(); let scratch = std.Vec.new<[u8]>(); std.Vec.push<[u8]>(mut scratch, std.buf.slice_mut<u8>(mut src, 0u64, 1u64)); copy_vec<[u8]>(mut dst, scratch) }")? == "view_escapes"
+    let late = "fn late<T: std.Copy>(mut dst: std.Vec<T>, xs: std.Vec<T>) { copy_vec<T>(mut dst, xs); dst.items.reserve(1) }"
+    let p = compile_probe_closed("${STRICT_STD}${P0_STD}${ELEMENT_VIEWS}\n${vec}${late}", ".late")?
+    assert p.verdict == "accepted"
+    let sig = check_body_full(p.cfg.clone(), p.env, p.callees, .None)?.facts.sig
+    assert sig.escapes.len() > 0 && !sig.escapes.any({ r => r.transfer is .CopyHeld })
+    // A genuine reborrow through a writable handle still locks that handle.
+    let reborrow = "namespace std;\nfn std.text.len(s: str) -> u64 = @intrinsic(\"str_len\")\nnamespace p;\n${HELD_FIRST}fn save(mut dst: buf<view str>, xs: [str]) { std.buf_push<view str>(mut dst, first(xs)) }\n"
+    assert element_verdict("${reborrow}fn probe(mut xs: [str]) -> u64 { let dst = std.buf_new<view str>(); save(mut dst, xs); xs[0] = std.text.concat(\"new\", \"!\"); std.buf_get<view str>(dst, 0u64).len() }")? == "live_view"
+}
+
+test "BufCopyBytes generic wrappers materialize held loans for each element shape" {
+    let pre = "${ELEMENT_COPY}\n${ELEMENT_APPEND}\n@derive(Copy) enum MaybeText { None, Some { value: view str } }\n@derive(Copy) priv struct Plain { priv n: i64 }\n"
+    let borrowed = [
+        ("view str", "v"),
+        ("MaybeText", "MaybeText.Some { value: v }"),
+        ("(view str, i64)", "(v, 1i64)"),
+        ("[view str; 2]", "[v, v]"),
+    ]
+    for (ty, value) in borrowed {
+        let copy = "let scratch = std.buf_new<${ty}>(); std.buf_push<${ty}>(mut scratch, ${value}); copy<${ty}>(mut dst, std.buf.slice<${ty}>(scratch, 0u64, 1u64)); scratch = std.buf_new<${ty}>()"
+        let append = "let scratch = std.Vec.new<${ty}>(); std.Vec.push<${ty}>(mut scratch, ${value}); copy_vec<${ty}>(mut dst, scratch); scratch = std.Vec.new<${ty}>()"
+        for (target, body) in [("buf<${ty}>", copy), ("std.Vec<${ty}>", append)] {
+            assert element_verdict("${pre}fn probe(mut dst: ${target}, text: str) { let v: view str = text; ${body} }")? == "accepted"
+            assert element_verdict("${pre}fn probe(mut dst: ${target}) { let text = std.text.concat(\"local\", \"!\"); let v: view str = text; ${body} }")? == "view_escapes"
+        }
+    }
+    for (ty, value) in [("i64", "7i64"), ("Plain", "Plain { n: 7i64 }")] {
+        assert element_verdict("${pre}fn probe(mut dst: buf<${ty}>) { let scratch = std.buf_new<${ty}>(); std.buf_push<${ty}>(mut scratch, ${value}); copy<${ty}>(mut dst, std.buf.slice<${ty}>(scratch, 0u64, 1u64)); scratch = std.buf_new<${ty}>() }")? == "accepted"
+        assert element_verdict("${pre}fn probe(mut dst: std.Vec<${ty}>) { let scratch = std.Vec.new<${ty}>(); std.Vec.push<${ty}>(mut scratch, ${value}); copy_vec<${ty}>(mut dst, scratch); scratch = std.Vec.new<${ty}>() }")? == "accepted"
+    }
+}
+
+test "BufCopyBytes to_vec materialization frees scalar sources and retains nested element loans" {
+    let to_vec = """
+namespace std;
+fn std.slice.len<T: ?Discard>(xs: [T]) -> u64 = @intrinsic("slice_len")
+fn std.slice.to_vec<T: std.Clone>(xs: [T]) -> std.Vec<T> {
+    let out = std.Vec.new<T>()
+    for i in 0..xs.len() { std.buf_push<T>(mut out.items, xs[i].clone()) }
+    out
+}
+namespace p;
+@derive(Copy) priv struct Row { priv bytes: [u8] }
+"""
+    let pre = "${STRICT_STD}${P0_STD}${to_vec}"
+    let scalar = """
+fn probe(mut source: buf<u8>) -> u8 {
+    let read_slot = std.buf.slice_mut<u8>(mut source, 0u64, 1u64)
+    let owned = std.slice.to_vec<u8>(read_slot)
+    std.buf_push<u8>(mut source, 8u8)
+    std.buf_get<u8>(owned.items, 0u64)
+}
+"""
+    let probe = compile_probe_closed_home("${pre}\n${scalar}", ".probe")?
+    assert probe.verdict == "accepted"
+    let _ = gate_run_body(move probe)?
+    let nested = """
+fn probe(mut source: buf<u8>) -> u8 {
+    let rows = std.buf_new<Row>()
+    std.buf_push<Row>(mut rows, Row { bytes: std.buf.slice_mut<u8>(mut source, 0u64, 1u64) })
+    let read_slot = std.buf.slice<Row>(rows, 0u64, 1u64)
+    let owned = std.slice.to_vec<Row>(read_slot)
+    std.buf_push<u8>(mut source, 8u8)
+    std.buf_get<Row>(owned.items, 0u64).bytes[0]
+}
+"""
+    assert compile_probe_closed_home("${pre}\n${nested}", ".probe")?.verdict == "live_view"
+}
+
+test "BufCopyBytes closes and verifies concrete buffer and Vec wrappers" {
+    let pre = "${STRICT_STD}${P0_STD}${ELEMENT_VIEWS}\n${ELEMENT_COPY}\n${ELEMENT_APPEND}\n@derive(Copy) enum MaybeText { None, Some { value: view str } }\n@derive(Copy) priv struct Plain { priv n: i64 }\n"
+    let templates = [compile_probe_closed(pre, ".copy")?, compile_probe_closed(pre, ".copy_vec")?]
+    for (ty, borrows) in [("view str", true), ("MaybeText", true), ("(view str, i64)", true), ("[view str; 2]", true), ("i64", false), ("Plain", false)] {
+        let caller = compile_probe_closed("${pre}fn probe(mut dst: buf<${ty}>, src: [${ty}], mut vdst: std.Vec<${ty}>, vsrc: std.Vec<${ty}>) { copy<${ty}>(mut dst, src); copy_vec<${ty}>(mut vdst, vsrc) }", ".probe")?
+        assert caller.verdict == "accepted"
+        caller.env.lineages = [blood.DefSubject.Instance { id } for id in caller.env.defs]
+        let checked = check_body_full(caller.cfg, caller.env, caller.callees, .None)?
+        let planned = blood.link.plan_unit(checked, [], caller.env)?
+        for template in templates {
+            let ref_id = for i in 0..planned.unit.refs.len() {
+                if planned.unit.refs[i] is blood.UnitRef.Slot { slot } && blood.row_at(caller.env, slot) is .Some(row)
+                    && row.to_u64() == template.env.defs.len() { break i.to_u32() }
+            } else { fail NotFound {} }
+            let blood.link.ClosedRef.Code { key } = blood.link.close_unit_ref(planned.unit, ref_id, .None, caller.env)? else { fail NotFound {} }
+            let env = caller.env.clone()
+            env.slot = template.env.slot.clone()
+            let instance = blood.link.instance_concrete(key, template.cfg.clone(), move env)?
+            assert !instance.cfg.types.nodes.any({ node => node is .Param { .. } })
+            let run = gate_run_body(ProbeBody { name: template.name.clone(), cfg: instance.cfg, env: instance.env, callees: template.callees.clone(), verdict: "accepted" })?
+            let memo = compiler.abi_memo(run.module)
+            let bt = blood.prove.own_borrow_types(run.module, memo)
+            let found = false
+            for block in run.f.blocks {
+                for inst in block.insts {
+                    if inst.op is compiler.BirOp.BufCopyBytes { place } {
+                        let compiler.BirTypeNode.Buf { elem } = run.module.types[compiler.place_ty(run.f, place).to_u64()] else { fail NotFound {} }
+                        assert blood.prove.own_ty_borrows(bt, elem) == borrows
+                        found = true
+                    }
+                }
+            }
+            assert found
+        }
+    }
+}
+
+test "a copied Vec slice still names the storage a live element views" {
+    assert element_verdict("""
+fn probe(mut v: std.Vec<str>) -> u64 {
+    let s = writable<str>(mut v)
+    let other = s
+    let e: view str = other[0]
+    s[0] = std.text.concat("new", "!")
+    e.len
+}
+""")? == "live_view"
+    assert element_verdict("fn probe(mut s: [str]) -> u64 { let other = s; let e: view str = s[0]; other[0] = \"new\"; e.len }")? == "live_view"
+}
+
+priv const ELEMENT_MUT: str = "let s = writable<u64>(mut v);"
+
+test "two mut slice arguments cannot name a copied Vec handle" {
+    assert element_verdict("${CUT_H}fn probe(mut v: std.Vec<u64>) { ${ELEMENT_MUT} let other = s; h2(mut s, mut other) }")? == "aliased_call_arguments"
+}
+
+test "a mut slice argument excludes a copy inside a variant" {
+    let call = "fn clobber(mut s: [u64], opt: std.Option<[u64]>) { if opt is .Some(t) { s[0] = t[0] } }\n"
+    assert element_verdict("${call}fn probe(mut v: std.Vec<u64>) { ${ELEMENT_MUT} clobber(mut s, .Some(s)) }")? == "aliased_call_arguments"
+}
+
+test "a generic mutable Vec slice stays writable independently of other buffers" {
+    assert element_verdict("${CUT_H}fn probe(mut v: std.Vec<u64>, mut w: std.Vec<u64>) { ${ELEMENT_MUT} let other = writable<u64>(mut w); h2(mut s, mut other) }")? == "accepted"
+    assert element_verdict("fn probe(mut v: std.Vec<str>) { let s = writable<str>(mut v); let t = s; t[0] = \"new\" }")? == "accepted"
+}
+
+test "a slice copy can be read or rebound" {
+    assert element_verdict("fn probe(v: std.Vec<u64>) -> u64 { let s = std.buf.slice<u64>(v.items, 0u64, 1u64); let other = s; s[0] + other[0] }")? == "accepted"
+    assert element_verdict("fn probe(mut v: std.Vec<str>) -> u64 { let s = writable<str>(mut v); let e: view str = s[0]; let le = s; for n: u64 in 0..2 { le = s[0..n] }; e.len + le.len }")? == "accepted"
+}
+
+test "a live slice field excludes precisely its overlapping projections through another copy" {
+    let start = "struct Pair { a: str, b: u64 }\nfn probe(mut s: [Pair]) -> u64 { let t = s; let e: view str = t[0].a;"
+    assert element_verdict("${start} s[0].b = 7u64; e.len }")? == "accepted"
+    assert element_verdict("${start} s[0].a = \"new\"; e.len }")? == "live_view"
+    assert element_verdict("${start} s[0] = Pair { a: \"new\", b: 7u64 }; e.len }")? == "live_view"
+    let vec = "struct Pair { a: str, b: u64 }\nfn probe(mut v: std.Vec<Pair>) -> u64 { let s = writable<Pair>(mut v); let t = s; let e: view str = t[0].a;"
+    assert element_verdict("${vec} s[0].b = 7u64; e.len }")? == "accepted"
+    assert element_verdict("${vec} s[0].a = \"new\"; e.len }")? == "live_view"
+    assert element_verdict("""
+struct Pair { a: str, b: u64 }
+fn probe(mut s: [Pair], mut other: [Pair]) -> u64 {
+    let t = s
+    let e: view str = t[0].a
+    t = other
+    s[0].a = "new"
+    e.len
+}
+""")? == "live_view"
+}
+
+test "a generic pop returns the references held by the element, not the buffer slot" {
+    let p = compile_probe_closed("${STRICT_STD}${P0_STD}${ELEMENT_VIEWS}", ".pop")?
+    assert p.verdict == "accepted"
+    let sig = check_body_full(p.cfg.clone(), p.env, p.callees, Option.None)?.facts.sig
+    let held = blood.OriginSource.Held { input: 0, steps: [blood.PathStep.Field { index: 0 }, blood.PathStep.Element] }
+    assert sig.result_origins[0].any(|r| r.sources.contains(held))
+    assert !sig.result_origins[0].any(|r| r.sources.any(|src| src is blood.OriginSource.Storage))
+    assert element_verdict("""
+fn probe(mut w: std.Vec<u64>) -> u64 {
+    let stack = std.Vec.new<[u64]>()
+    let s = std.buf.slice<u64>(w.items, 0u64, 1u64)
+    std.Vec.push<[u64]>(mut stack, move s)
+    let top = pop<[u64]>(mut stack)
+    std.Vec.push<u64>(mut w, 3u64)
+    top[0]
+}
+""")? == "live_view"
+    assert element_verdict("""
+fn probe() -> u64 {
+    let text = std.text.concat("old", "!")
+    let stack = std.Vec.new<view str>()
+    let v: view str = text
+    std.Vec.push<view str>(mut stack, move v)
+    let top = pop<view str>(mut stack)
+    text = std.text.concat("new", "!")
+    top.len
+}
+""")? == "live_view"
+    assert element_verdict("fn probe(move a: view str, move b: view str) -> u64 { let v = std.Vec.new<view str>(); std.Vec.push<view str>(mut v, move a); let x = pop<view str>(mut v); std.Vec.push<view str>(mut v, move b); x.len }")? == "accepted"
+    assert element_verdict("fn probe(mut v: std.Vec<u64>) -> u64 { let x = pop<u64>(mut v); std.Vec.push<u64>(mut v, 2u64); x }")? == "accepted"
+    assert element_verdict("fn probe(mut v: std.Vec<str>, move y: str) -> str { let x = pop<str>(mut v); std.Vec.push<str>(mut v, move y); x }")? == "accepted"
+}
+
+test "a buffer set must consume the old linear element; a holder refill has no old element" {
+    assert element_verdict("${STRICT_LIN}fn probe(mut v: std.Vec<Fd>) { v[0] = open() }")? == "linear_not_consumed"
+    assert element_verdict("fn probe<T: ?Discard>(mut b: buf<T>, move x: T) { b[0] = x }")? == "linear_not_consumed"
+    let ops = """
+namespace std;
+fn lin_push<T: ?Discard>(mut b: buf<T>, move x: T) = @intrinsic("buf_push")
+fn lin_swap<T: ?Discard>(mut b: buf<T>, i: u64, j: u64) = @intrinsic("buf_swap")
+fn lin_pop<T: ?Discard>(mut b: buf<T>) -> T = @intrinsic("buf_pop")
+namespace p;
+"""
+    assert element_verdict("${ops}\n${STRICT_LIN}fn probe(mut b: buf<Fd>, move x: Fd) -> Fd { std.lin_push<Fd>(mut b, move x); std.lin_swap<Fd>(mut b, 0u64, 0u64); std.lin_pop<Fd>(mut b) }")? == "accepted"
+    let src = """
+struct Row { name: str, n: u64 }
+fn probe(mut b: buf<Row>, i: u64) {
+    let row = std.buf_get<Row>(b, i)
+    row.n = 1u64
+    std.buf_set<Row>(mut b, i, row)
+}
+"""
+    let p = compile_probe_closed("${STRICT_STD}${src}", ".probe")?
+    assert p.verdict == "accepted"
+    assert check_body_full(p.cfg.clone(), p.env, p.callees, Option.None)?.domains.buf_holders.len() == 1
+}
+
+test "a nested writable slice excludes writes and reads through an outer copy" {
+    let start = """
+struct Outer { items: std.Vec<u64> }
+fn probe(mut v: std.Vec<Outer>) -> u64 {
+    let s = writable<Outer>(mut v)
+    let t = s
+    let inner: [u64] = writable<u64>(mut t[0].items)
+"""
+    assert element_verdict("${start}\n    inner[0]\n}")? == "accepted"
+    assert element_verdict("${start}\n    s[0].items = std.Vec.new<u64>(); inner[0]\n}")? == "live_view"
+    assert element_verdict("${start}\n    s[0].items.len() + inner[0]\n}")? == "live_view"
+    assert element_verdict("${start}\n    let x = inner[0]; s[0].items = std.Vec.new<u64>(); x\n}")? == "accepted"
+}
+
+test "generic sub-slices and joined strings each carry a single value" {
+    assert element_verdict("""
+fn probe<T: std.Copy>(mut xs: [T], base: u64) -> u64 {
+    let w: [T] = xs[base..base + 4]
+    let _ = w[0]
+    w.len
+}
+""")? == "accepted"
+    assert element_verdict("""
+struct Parser { text: str }
+fn name(mut p: Parser) -> str { p.text[0..p.text.len] }
+fn probe(mut p: Parser, trim: bool) -> u64 {
+    let raw = name(mut p)
+    let trimmed: str = if trim { raw[1..raw.len] } else { raw }
+    trimmed.len
+}
+""")? == "accepted"
+}
+
+test "a mutable output and a returned reborrow cannot share the same writable slice" {
+    assert element_verdict("""
+struct Outer { items: std.Vec<u64> }
+fn probe(mut v: std.Vec<Outer>, mut out: [Outer]) -> [u64] {
+    let s = writable<Outer>(mut v)
+    let t = s
+    out = s
+    writable<u64>(mut t[0].items)
+}
+""")? == "live_view"
+    assert element_verdict("""
+struct Outer { items: std.Vec<u64> }
+fn probe(mut v: std.Vec<Outer>, mut out: [[Outer]]) -> [u64] {
+    let s = writable<Outer>(mut v)
+    let t = s
+    out[0] = s
+    writable<u64>(mut t[0].items)
+}
+""")? == "live_view"
+    assert element_verdict("""
+struct Slot { label: str, picked: view str }
+fn probe(mut s: [Slot]) {
+    let t = s
+    let v: view str = t[0].label
+    s[1].picked = v
+}
+""")? == "live_view"
+    assert element_verdict("""
+struct Outer { items: std.Vec<u64> }
+fn probe(mut s: [Outer]) -> [u64] { writable<u64>(mut s[0].items) }
+""")? == "accepted"
+    assert element_verdict("""
+struct Outer { items: std.Vec<u64> }
+fn probe(mut v: std.Vec<Outer>) -> [u64] {
+    let s = writable<Outer>(mut v)
+    let t = s
+    writable<u64>(mut t[0].items)
+}
+""")? == "accepted"
+}
+
+test "a field fill cannot package a writable handle with its live reborrow" {
+    let pre = """
+struct Outer { items: std.Vec<u64> }
+struct Pair { x: [Outer], y: [u64] }
+fn clobber(mut p: Pair) -> u64 { p.x[0].items = std.Vec.new<u64>(); p.y[0] }
+"""
+    let body = """
+    let s = writable<Outer>(mut v)
+    let t = s
+    let p = Pair { x: s, y: empty }
+    p.y = writable<u64>(mut t[0].items)
+"""
+    assert element_verdict("${pre}\nfn probe(mut v: std.Vec<Outer>, empty: [u64]) -> Pair {\n${body}\n    p\n}")? == "live_view"
+    assert element_verdict("${pre}\nfn probe(mut v: std.Vec<Outer>, empty: [u64]) -> u64 {\n${body}\n    clobber(mut p)\n}")? == "live_view"
+    assert element_verdict("${pre}\nfn probe(mut v: std.Vec<Outer>, empty: [u64]) -> u64 {\n${body}\n    p.x.len\n}")? == "accepted"
+    assert element_verdict("""
+struct Outer { items: std.Vec<u64> }
+struct Pair { x: [Outer], y: [u64] }
+fn probe(mut v: std.Vec<Outer>) -> Pair {
+    let s = writable<Outer>(mut v)
+    let t = s
+    Pair { x: s, y: writable<u64>(mut t[0].items) }
+}
+""")? == "live_view"
+}
+
+test "a nested Vec cannot carry a writable slice alongside a view into its contents" {
+    assert element_verdict("""
+struct OuterStr { name: str }
+struct BadPair { x: [OuterStr], y: view str }
+fn probe(mut v: std.Vec<OuterStr>) -> std.Vec<std.Vec<BadPair>> {
+    let s = writable<OuterStr>(mut v)
+    let t = s
+    let e: view str = t[0].name
+    let inner = std.Vec.new<BadPair>()
+    inner.push(BadPair { x: s, y: e })
+    let outer = std.Vec.new<std.Vec<BadPair>>()
+    outer.push(move inner)
+    outer
+}
+""")? == "live_view"
+}
+
+test "a single slice join and two sibling reborrows carry no competing handle" {
+    assert element_verdict("""
+struct Node { a: std.Vec<Node> }
+fn probe(mut s: [Node], cond: bool) -> [Node] {
+    if cond { writable<Node>(mut s[0].a) } else { s }
+}
+""")? == "accepted"
+    assert element_verdict("""
+struct TwoVecs { a: std.Vec<u64>, b: std.Vec<u64> }
+fn probe(mut s: [TwoVecs]) -> ([u64], [u64]) {
+    let a = writable<u64>(mut s[0].a)
+    let b = writable<u64>(mut s[0].b)
+    (a, b)
+}
+""")? == "accepted"
+    assert element_verdict("""
+struct TwoVecs { a: std.Vec<u64>, b: std.Vec<u64> }
+fn probe(mut s: [TwoVecs]) -> u64 {
+    let a = writable<u64>(mut s[0].a)
+    let b = writable<u64>(mut s[0].b)
+    a[0] + b[0]
+}
+""")? == "accepted"
+    assert element_verdict("""
+struct TwoVecs { a: std.Vec<u64>, b: std.Vec<u64> }
+fn probe(mut s: [TwoVecs]) -> u64 {
+    let a = writable<u64>(mut s[0].a)
+    let b = writable<u64>(mut s[0].a)
+    a[0] + b[0]
+}
+""")? == "live_view"
+}
+
+test "field numbers at different slice depths do not prove disjointness" {
+    assert element_verdict("""
+struct Inner { a: str, b: str }
+struct Outer { pad: u64, items: std.Vec<Inner> }
+fn probe(mut v: std.Vec<Outer>) -> u64 {
+    let s = writable<Outer>(mut v)
+    let t = s
+    let inner: [Inner] = writable<Inner>(mut t[0].items)
+    let e: view str = inner[0].a
+    s[0].items = std.Vec.new<Inner>()
+    e.len
+}
+""")? == "live_view"
+}
+
+test "a slice folded into an array slot behind a mut parameter keeps its origin" {
+    assert element_verdict("""
+struct Boxed { arr: [[[str]; 1]; 1] }
+fn probe(mut b: [Boxed]) -> u64 {
+    let s: [str] = b[0].arr[0][0]
+    let t: [str] = s
+    let e: view str = t[0]
+    s[0] = std.text.concat("new", "!")
+    e.len
+}
+""")? == "live_view"
+}
+
+test "a pop from a nested Vec carries the element's held loan" {
+    let start = """
+namespace std;
+fn Vec.pop<T>(mut v: Vec<T>) -> T fails { NotFound } { std.buf_pop<T>(mut v.items) }
+namespace p;
+fn probe() -> u64 fails { std.NotFound } {
+    let text = std.text.concat("old", "!")
+    let inner = std.Vec.new<view str>()
+    let v: view str = text
+    inner.push(move v)
+    let outer = std.Vec.new<std.Vec<view str>>()
+    outer.push(move inner)
+"""
+    let end = "text = std.text.concat(\"new\", \"!\"); top.len }"
+    assert element_verdict("${start}\n    let top: view str = outer[0].pop()?; ${end}")? == "live_view"
+    assert element_verdict("${start}\n    let top: view str = std.buf_pop<view str>(mut outer[0].items); ${end}")? == "live_view"
+}
+
+test "an indexed fill replaces a live linear slice or array element" {
+    assert element_verdict("${STRICT_LIN}fn probe(mut s: [Fd]) { s[0] = open() }")? == "linear_not_consumed"
+    assert element_verdict("fn probe<T: ?Discard>(mut s: [T], move x: T) { s[0] = x }")? == "linear_not_consumed"
+    assert element_verdict("${STRICT_LIN}fn probe() -> [Fd; 1] { let a: [Fd; 1] = [open()]; a[0] = open(); a }")? == "linear_not_consumed"
+    assert element_verdict("${STRICT_LIN}fn probe() -> [Fd; 1] { let a: [Fd; 1] = [open()]; a }")? == "accepted"
+    assert element_verdict("${STRICT_LIN}fn probe() -> [Fd; 1] { [open()] }")? == "accepted"
+    assert element_verdict("${STRICT_LIN}fn probe(mut peer: Fd, move next: Fd) { let cur = move peer; let _ = close(move cur); peer = move next }")? == "accepted"
+}
+
+/// Compiles `src` with `ELEMENT_VIEWS`, asserts acceptance, and verifies emitted BIR.
+priv fn element_verify_accepted(src: str) fails {
+    std.Malformed, NotFound, blood.Rejected, blood.Unsupported,
+    blood.cfg.WriteGap, compiler.InvalidBir, blood.prove.OwnInvalid,
+} {
+    let pb = compile_probe_closed("${STRICT_STD}${P0_STD}${ELEMENT_VIEWS}\n${src}", ".probe")?
+    assert pb.verdict == "accepted"
+    let _ = gate_run_body(move pb)?
+}
+
+test "atomic operations borrow the indexed cell in a Vec field" {
+    let pre = """
+namespace std.sync
+enum Ordering { Relaxed, Acquire, Release, AcqRel, SeqCst }
+@interior_mut
+struct Atomic<T> { priv cell: T }
+fn Atomic.load<T: std.Copy>(a: Atomic<T>, order: Ordering) -> T = @intrinsic("atomic_load")
+fn Atomic.store<T: std.Copy>(a: Atomic<T>, val: T, order: Ordering) = @intrinsic("atomic_store")
+fn Atomic.swap<T: std.Copy>(a: Atomic<T>, val: T, order: Ordering) -> T = @intrinsic("atomic_swap")
+fn Atomic.fetch_add<T: std.Copy>(a: Atomic<T>, v: T, o: Ordering) -> T =
+    @intrinsic("atomic_fetch_add")
+fn Atomic.fetch_sub<T: std.Copy>(a: Atomic<T>, v: T, o: Ordering) -> T =
+    @intrinsic("atomic_fetch_sub")
+fn Atomic.fetch_and<T: std.Copy>(a: Atomic<T>, v: T, o: Ordering) -> T =
+    @intrinsic("atomic_fetch_and")
+fn Atomic.fetch_or<T: std.Copy>(a: Atomic<T>, v: T, o: Ordering) -> T =
+    @intrinsic("atomic_fetch_or")
+fn Atomic.compare_exchange<T: std.Copy>(
+    a: Atomic<T>, e: T, d: T, ok: Ordering, f: Ordering,
+) -> (T, bool) = @intrinsic("atomic_compare_exchange")
+struct Pool { sets: std.Vec<Atomic<u32>> }
+struct Outer { inner: view Pool }
+struct Wrap { pool: Pool }
+fn next(mut p: Pool) -> u32 { 1 }
+@inline
+fn once(f: () -> ()) { f() }
+"""
+    let load_fn = "fn probe(p: Pool, i: u64) -> u32 { p.sets[i].load(.Relaxed) }"
+    let store_fn = "fn probe(p: Pool, i: u64) { p.sets[i].store(7, .Release) }"
+    let loop_mut = """
+fn probe(mut ps: [Pool]) { for Pool { sets } in mut ps { sets[0].store(7, .Release) } }
+"""
+    let arr_head = "fn probe(p: Pool) { let vps: [view Pool; 1] = [p]; for Pool { sets } in mut vps"
+    let vec_head = """
+fn probe(p: Pool) {
+    let vps = std.Vec.new<view Pool>()
+    let vp: view Pool = p
+    std.Vec.push<view Pool>(mut vps, move vp)
+    for Pool { sets } in mut vps
+"""
+    element_verify_accepted("${pre}\n${load_fn}")?
+    element_verify_accepted("${pre}\n${store_fn}")?
+    element_verify_accepted("${pre}\n${loop_mut}")?
+    element_verify_accepted("${pre}\n${arr_head} { let _ = sets[0].load(.Acquire) } }")?
+    element_verify_accepted("${pre}\n${vec_head} { let _ = sets[0].load(.Acquire) } }")?
+
+    let copy_fn = "fn probe(p: Pool, i: u64) -> u32 { let a = p.sets[i]; a.load(.Relaxed) }"
+    let alias_fn = "fn probe(mut p: Pool, i: u64) { p.sets[i].store(next(mut p), .Release) }"
+    assert element_verdict("${pre}\n${copy_fn}")? == "not_copyable"
+    assert element_verdict("${pre}\n${alias_fn}")? == "not_copyable"
+
+    // Writing Want.Cell ops through a `for ... in mut` alias crossing a `view` must be refused as
+    // `not_copyable` instead of reaching BIR verification as `InvalidBir` (`VerifyRule.WriteBase`).
+    let writes: [str; 7] = [
+        "sets[0].store(7, .Release)",
+        "let _ = sets[0].swap(7, .AcqRel)",
+        "let _ = sets[0].fetch_add(1, .Relaxed)",
+        "let _ = sets[0].fetch_sub(1, .Relaxed)",
+        "let _ = sets[0].fetch_and(1, .Relaxed)",
+        "let _ = sets[0].fetch_or(1, .Relaxed)",
+        "let _ = sets[0].compare_exchange(0, 1, .AcqRel, .Acquire)",
+    ]
+    for op in writes {
+        assert element_verdict("${pre}\n${arr_head} { ${op} } }")? == "not_copyable"
+    }
+    let vec_store = "${pre}\n${vec_head} { sets[0].store(7, .Release) } }"
+    assert element_verdict(vec_store)? == "not_copyable"
+    let nested_field = """
+fn probe(p: Pool) {
+    let os: [Outer; 1] = [Outer { inner: p }]
+    for Outer { inner: Pool { sets } } in mut os { sets[0].store(7, .Release) }
+}
+"""
+    let nested_view = """
+fn probe(w: Wrap) {
+    let ws: [view Wrap; 1] = [w]
+    for Wrap { pool: Pool { sets } } in mut ws { sets[0].store(7, .Release) }
+}
+"""
+    assert element_verdict("${pre}\n${nested_field}")? == "not_copyable"
+    assert element_verdict("${pre}\n${nested_view}")? == "not_copyable"
+
+    // Spliced `@inline` child block resolves `sets` via `CfgBuilder.pending_alias`.
+    let base = "${STRICT_STD}${P0_STD}${ELEMENT_VIEWS}\n${pre}\n"
+    let spliced_bad = "${arr_head} { once({ => sets[0].store(7, .Release) }) } }"
+    assert compile_probe_expanded("${base}${spliced_bad}", ".probe")?.verdict == "not_copyable"
+    let spliced_load = "${arr_head} { once({ => let _ = sets[0].load(.Acquire) }) } }"
+    let pb_load = compile_probe_expanded("${base}${spliced_load}", ".probe")?
+    assert pb_load.verdict == "accepted"
+    let _ = gate_run_body(move pb_load)?
+    let mut_head = "fn probe(mut ps: [Pool]) { for Pool { sets } in mut ps"
+    let spliced_ok = "${mut_head} { once({ => sets[0].store(7, .Release) }) } }"
+    let pb_ok = compile_probe_expanded("${base}${spliced_ok}", ".probe")?
+    assert pb_ok.verdict == "accepted"
+    let _ = gate_run_body(move pb_ok)?
+}
+
+test "an inline interior cell can be borrowed at its address or transferred, never copied" {
+    let pre = """
+namespace std.sync;
+@interior_mut
+struct Cell { raw: u64 }
+struct Lock { state: Cell }
+struct Holder { lock: Lock }
+enum State { Locked { lock: Lock }, Empty }
+fn mk_cell() -> Cell { Cell { raw: 0u64 } }
+fn load(a: Cell) -> u64 { a.raw }
+fn peek(lock: Lock, n: u64) -> u64 { load(lock.state) + n }
+"""
+    assert element_verdict("${pre}\nfn probe(a: Cell) -> u64 { let b = a; load(b) }")? == "not_copyable"
+    assert element_verdict("${pre}\nfn probe() -> u64 { let a = mk_cell(); let b = a; load(a) + load(b) }")? == "not_copyable"
+    assert element_verdict("${pre}\nfn probe(b: buf<Cell>) -> u64 { let a = std.buf_get<Cell>(b, 0u64); load(a) }")? == "not_copyable"
+    assert element_verdict("${pre}\nfn probe(st: Holder) -> u64 { let lock = st.lock; peek(lock, 1u64) }")? == "not_copyable"
+    assert element_verdict("${pre}\nfn probe(s: State) -> bool { s is .Locked || s is .Empty }")? == "accepted"
+    assert element_verdict("${pre}\nfn probe(s: State) -> bool { let copy = s; copy is .Locked }")? == "not_copyable"
+    assert element_verdict("${pre}\nfn probe(move s: State) -> bool { let other = move s; s is .Locked }")? == "use_after_move"
+    assert element_verdict("${pre}\nfn probe() -> [Cell; 2] { [mk_cell(); 2] }")? == "not_copyable"
+    assert element_verdict("${pre}\nfn probe(st: Holder) -> u64 { peek(st.lock, 1u64) + load(st.lock.state) }")? == "accepted"
+    assert element_verdict("${pre}\nfn probe(move x: Lock) -> Lock { let y = move x; move y }")? == "accepted"
+    assert element_verdict("${pre}\nfn probe(s: [Cell]) -> u64 { let other = s; load(other[0]) }")? == "accepted"
+    assert element_verdict("""
+namespace std.sync;
+enum Ordering { Relaxed, Acquire, Release, AcqRel, SeqCst }
+@interior_mut
+linear struct Atomic<T> { priv cell: T }
+fn Atomic.load<T: std.Copy>(a: Atomic<T>, order: Ordering) -> T = @intrinsic("atomic_load")
+fn probe(a: Atomic<u64>) -> u64 { Atomic.load<u64>(a, Ordering.Acquire) }
+""")? == "accepted"
+}
+
+test "a generic container slice view over plain elements stays writable and keeps held checks" {
+    let pre = """
+${ELEMENT_COPY}
+namespace std
+pub fn std.Vec.view_of_mut<T>(mut v: std.Vec<T>) -> [T] {
+    let n = std.Vec.len(v)
+    std.buf.slice_mut(mut v.items, 0, n)
+}
+namespace p
+pub struct G<K, V> { pub k: K, pub values: std.Vec<V> }
+pub fn values_view_mut<K, V>(mut g: G<K, V>) -> [V] {
+    std.Vec.view_of_mut(mut g.values)
+}
+@derive(Copy) pub struct St { pub n: u64 }
+pub fn copy_view<T: std.Copy>(mut dst: buf<T>, src: buf<T>) -> [T] {
+    std.buf.copy_from_slice(mut dst, 0, std.buf.slice(src, 0, 1), 0, 1)
+    std.buf.slice_mut(mut dst, 0, 1)
+}
+pub fn put_first<K, V: std.Copy>(mut dst: [V], mut g: G<K, V>) {
+    dst[0] = std.buf_pop(mut g.values.items)
+}
+"""
+    let write = "pub fn probe<K>(mut g: G<K, St>, st: St) { let vals = values_view_mut(mut g)\n vals[0] = st }"
+    assert element_verdict("${pre}\n${write}")? == "accepted"
+    let write_ref_key = "pub fn probe(mut g: G<view str, St>, st: St) { let vals = values_view_mut(mut g)\n vals[0] = st }"
+    assert element_verdict("${pre}\n${write_ref_key}")? == "accepted"
+    let read_only = "pub fn probe<K: std.Copy>(k: K, r: [u8]) -> u64 { let v = std.Vec.new<[u8]>()\n std.Vec.push(mut v, move r[0..1])\n let g = G { k, values: move v }\n let vals = values_view_mut(mut g)\n vals[0][0] = 1\n 0 }"
+    let escape = "pub fn probe<K: std.Copy>(k: K) -> [u8] { let src = std.buf_new<u8>()\n let v = std.Vec.new<[u8]>()\n std.Vec.push(mut v, move std.buf.slice(src, 0, 1))\n let g = G { k, values: move v }\n let vals = values_view_mut(mut g)\n vals[0] }"
+    let copied = "pub fn probe() { let src = std.buf_new<u8>()\n let dst = std.buf_new<u8>()\n let vals = copy_view(mut dst, src)\n vals[0] = 1 }"
+    let copied_nested = "pub fn probe(mut raw: buf<u8>) { let src = std.buf_new<[u8]>()\n let dst = std.buf_new<[u8]>()\n std.buf_push(mut src, std.buf.slice_mut(mut raw, 0, 1))\n let vals = copy_view(mut dst, src)\n vals[0][0] = 1 }"
+    let put_plain = "pub fn probe<K>(mut g: G<K, St>, st: St) { let backing = std.buf_new<St>()\n let dst = std.buf.slice_mut(mut backing, 0, 1)\n put_first(mut dst, mut g)\n g.values = std.Vec.new()\n dst[0] = st }"
+    let put_nested = "pub fn probe<K: std.Copy>(k: K, mut raw: buf<u8>, r: [u8]) { let gv = std.Vec.new<[u8]>()\n std.Vec.push(mut gv, move r[0..1])\n let g = G { k, values: move gv }\n let backing = std.buf_new<[u8]>()\n std.buf_push(mut backing, std.buf.slice_mut(mut raw, 0, 1))\n let dst = std.buf.slice_mut(mut backing, 0, 1)\n put_first(mut dst, mut g)\n dst[0][0] = 1 }"
+    assert element_verdict("${pre}\n${read_only}")? == "cannot_mutate_immutable_borrow"
+    assert element_verdict("${pre}\n${escape}")? == "view_escapes"
+    assert element_verdict("${pre}\n${copied}")? == "accepted"
+    assert element_verdict("${pre}\n${copied_nested}")? == "cannot_mutate_immutable_borrow"
+    assert element_verdict("${pre}\n${put_plain}")? == "accepted"
+    assert element_verdict("${pre}\n${put_nested}")? == "cannot_mutate_immutable_borrow"
+    let pf = compile_probe_closed("${STRICT_STD}${P0_STD}${ELEMENT_VIEWS}\n${pre}", ".put_first")?
+    assert pf.verdict == "accepted"
+    let pf_sig = check_body_full(pf.cfg, pf.env, pf.callees, .None)?.facts.sig
+    assert pf_sig.escapes.any({ r => r.into_param == 0 && r.into_steps == [.Element] && r.sources.any({ s => s is .Held }) && r.sources.all({ s => s is .Held }) })
+    let cv = compile_probe_closed("${STRICT_STD}${P0_STD}${ELEMENT_VIEWS}\n${pre}", ".copy_view")?
+    assert cv.verdict == "accepted"
+    let cv_sig = check_body_full(cv.cfg, cv.env, cv.callees, .None)?.facts.sig
+    assert cv_sig.result_origins[0].any({ r => r.out_steps == [.Element] && r.sources.contains(.CopiedReadOnly) })
+}
+
+test "BufCopyBytes honors std.Storable element bounds" {
+    let pre = """
+${ELEMENT_COPY}
+namespace p
+@derive(Copy) pub struct PlainWrap<T> { pub v: T }
+@derive(Copy) pub struct RefWrap<T> { pub v: T, pub s: [u8] }
+"""
+    let plain = """
+pub fn probe<T: std.Copy + std.Storable>(mut chunk: [T], mut out: buf<T>) {
+    std.buf.copy_from_slice(mut out, 0, chunk, 0, 1)
+    std.buf.copy_from_slice(mut out, 1, chunk, 0, 1)
+}
+"""
+    let unstored = """
+pub fn probe<T: std.Copy>(mut chunk: [T], mut out: buf<T>) {
+    std.buf.copy_from_slice(mut out, 0, chunk, 0, 1)
+    std.buf.copy_from_slice(mut out, 1, chunk, 0, 1)
+}
+"""
+    let wrap = """
+pub fn probe<T: std.Copy + std.Storable>(mut chunk: [PlainWrap<T>], mut out: buf<PlainWrap<T>>) {
+    std.buf.copy_from_slice(mut out, 0, chunk, 0, 1)
+    std.buf.copy_from_slice(mut out, 1, chunk, 0, 1)
+}
+"""
+    let refwrap = """
+pub fn probe<T: std.Copy + std.Storable>(mut chunk: [RefWrap<T>], mut out: buf<RefWrap<T>>) {
+    std.buf.copy_from_slice(mut out, 0, chunk, 0, 1)
+    std.buf.copy_from_slice(mut out, 1, chunk, 0, 1)
+}
+"""
+    assert element_verdict("${pre}\n${plain}")? == "accepted"
+    assert element_verdict("${pre}\n${unstored}")? == "aliased_call_arguments"
+    assert element_verdict("${pre}\n${wrap}")? == "accepted"
+    assert element_verdict("${pre}\n${refwrap}")? == "aliased_call_arguments"
+}
+
+test "append_copy keeps borrows of handles lent by a child linear owner" {
+    let pre = """
+${ELEMENT_COPY}
+${ELEMENT_APPEND}
+namespace p
+pub struct Lease { pub id: u64 }
+pub linear struct Owner { priv p: u64, priv lease: Lease, priv parent: view Lease }
+@derive(Copy) pub struct Handle { priv p: u64, priv at: view Lease }
+pub service Mem {
+    fn open(parent: Owner, v: u64) -> Owner from { parent }
+    fn handle(o: Owner) -> Handle from { o }
+    fn read(h: Handle) -> u64
+    fn close(move o: Owner)
+}
+"""
+    let bad = """
+pub fn probe(long: Owner) -> u64 needs { Mem } {
+    let short = Mem.open(long, 2)
+    let t = Mem.handle(short)
+    let v = std.Vec.new<Handle>()
+    std.Vec.push(mut v, t)
+    let u = std.Vec.new<Handle>()
+    std.Vec.push(mut u, Mem.handle(long))
+    copy_vec(mut u, v)
+    Mem.close(move short)
+    Mem.read(std.buf_get(u.items, 1))
+}
+"""
+    let ok = """
+pub fn probe(long: Owner) -> u64 needs { Mem } {
+    let short = Mem.open(long, 2)
+    let t = Mem.handle(short)
+    let v = std.Vec.new<Handle>()
+    std.Vec.push(mut v, t)
+    let u = std.Vec.new<Handle>()
+    std.Vec.push(mut u, Mem.handle(long))
+    copy_vec(mut u, v)
+    let n = Mem.read(std.buf_get(u.items, 1))
+    Mem.close(move short)
+    n
+}
+"""
+    assert element_verdict("${pre}\n${bad}")? == "live_view"
+    assert element_verdict("${pre}\n${ok}")? == "accepted"
+}

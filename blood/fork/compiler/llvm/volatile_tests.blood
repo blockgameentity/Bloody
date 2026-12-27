@@ -1,0 +1,299 @@
+/// LLVM lowering and outside-judge tests for `BirOp.VolatileLoad` and `BirOp.VolatileStore`:
+/// each stays one exact-width access that `clang -O3` never drops, repeats, merges, narrows,
+/// or reorders relative to another volatile access (ordering is not relative to ordinary memory).
+namespace compiler
+
+priv const LINUX_X86_64_TRIPLE: str = "x86_64-unknown-linux-gnu"
+priv const LINUX_AARCH64_TRIPLE: str = "aarch64-unknown-linux-gnu"
+priv const WASM32_TRIPLE: str = "wasm32-unknown-unknown"
+
+/// One access width: its scalar, IR type, alignment, and the x86-64 mnemonics that move exactly it
+/// (a narrow load may zero-extend into the full register; the memory operand keeps its width).
+priv struct VolatileWidth {
+    priv scalar: BirScalar
+    priv width: AtomWidth
+    priv ity: str
+    priv bytes: u64
+    priv load: str
+    priv store: str
+}
+
+priv fn VolatileWidth.all() -> Vec<VolatileWidth> {
+    [
+        VolatileWidth { scalar: .U8, width: .U8, ity: "i8", bytes: 1, load: "movzbl", store: "movb" },
+        VolatileWidth { scalar: .U16, width: .U16, ity: "i16", bytes: 2, load: "movzwl", store: "movw" },
+        VolatileWidth { scalar: .U32, width: .U32, ity: "i32", bytes: 4, load: "movl", store: "movl" },
+        VolatileWidth { scalar: .U64, width: .U64, ity: "i64", bytes: 8, load: "movq", store: "movq" },
+    ]
+}
+
+@derive(Copy)
+priv struct VolatileProbe {}
+
+priv fn VolatileProbe.block(id: u32, ops: Vec<BirOp>, move term: BirTerminator) -> BirBlock {
+    BirBlock { id, label: "", insts: [ir_probe_inst(op) for op in ops], term, loop_origin: .None }
+}
+
+/// `fn(addr: u64, val: T) -> T`: registers 0 (`addr`) and 1 (`val`) are loaded first, `regs`
+/// types the rest (0 is `u64`, 1 is `T`, 2 is `bool`), then `blocks` run from block 0.
+priv fn VolatileProbe.ir_blocks(sym_id: u64, target: str, scalar: BirScalar, regs: Vec<u32>, blocks: Vec<BirBlock>) -> str fails { BodyGap, std.Malformed } {
+    let m = empty_module()
+    m.types = [ty_scalar(.U64), ty_scalar(scalar), .Bool]
+    m.refs = [tcallee(sym_id)]
+    let reg_types: Vec<u32> = [0, 1]
+    reg_types.append_copy(regs)
+    let f = ir_probe_fn(0,
+        [BirParam { name: "addr", slot: 0, ty: 0, convention: .Read }, BirParam { name: "val", slot: 1, ty: 1, convention: .Read }],
+        [BirSlot { id: 0, name: "addr", ty: 0, kind: .ParamValue }, BirSlot { id: 1, name: "val", ty: 1, kind: .ParamValue }],
+        1, reg_types, [], 1)
+    f.blocks = blocks.clone()
+    let entry: Vec<BirInst> = [ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }), ir_probe_copy_load(1, BirPlace { root: 1, projections: [] })]
+    entry.append_move(f.blocks[0].insts.clone())
+    f.blocks[0].insts = entry
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let no_io = InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] }
+    f.counted = .Some(FnOwnership {
+        regs: Vec.filled(f.reg_types.len(), no_rc), slots: Vec.filled(2, no_rc),
+        blocks: [BlockOwnership { dead_on_entry: [], entry: [], insts: Vec.filled(b.insts.len(), no_io.clone()) } for b in f.blocks],
+    })
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let w = BirWire { target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m, library: .None }
+    emit_fn_unit(ir_probe_unit(w, [])?)?
+}
+
+priv fn VolatileProbe.ir(sym_id: u64, target: str, scalar: BirScalar, regs: Vec<u32>, ops: Vec<BirOp>, ret: u32) -> str fails { BodyGap, std.Malformed } {
+    VolatileProbe.ir_blocks(sym_id, target, scalar, regs, [VolatileProbe.block(0, ops, .Return { value: ret, origin: .None })])?
+}
+
+priv fn VolatileProbe.compile_asm(cc: str, what: str, target: LlvmTarget, triple: str, ir: str) -> str needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let full = "target datalayout = \"${shard_layout(target)}\"\ntarget triple = \"${triple}\"\n${ir}"
+    simd_compile_asm(cc, what, triple, ["-O3"], full)?
+}
+
+priv fn VolatileProbe.strip_comment(line: str, marker: str) -> str {
+    let cut = line.find(marker) catch { NotFound => line.len() }
+    line[0..cut].trim()
+}
+
+priv fn VolatileProbe.split_mnemonic(code: str) -> (str, str) {
+    let at = code.find("\t") catch {
+        NotFound => code.find(" ") catch { NotFound => code.len() }
+    }
+    let rest = if at < code.len() { code[at + 1..code.len()].trim() } else { "" }
+    (code[0..at].clone(), rest)
+}
+
+/// Non-empty, comment-stripped lines inside `sym_id`'s emitted assembly body.
+priv fn VolatileProbe.fn_lines(asm: str, sym_id: u64, comment: str) -> Vec<str> {
+    let begin = "-- Begin function ${fn_symbol(tsym(sym_id))[1..]}"
+    let out: Vec<str> = []
+    let inside = false
+    for line in asm.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.contains("-- Begin function ") { inside = trimmed.ends_with(begin) }
+        else if trimmed.contains("-- End function") { inside = false }
+        else if inside {
+            let code = VolatileProbe.strip_comment(trimmed, comment)
+            if code != "" { out.push(code) }
+        }
+    }
+    out
+}
+
+/// Every x86-64 AT&T instruction in `sym_id`'s body that touches memory, in program order: the
+/// mnemonic followed by `<` for a load or `>` for a store. Skips `lea*` address arithmetic, strips
+/// `#` comments, and treats memory-operand `cmp*`/`test*` reads as loads.
+priv fn VolatileProbe.x64_accesses(asm: str, sym_id: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for code in VolatileProbe.fn_lines(asm, sym_id, "#") {
+        if !code.contains("(%") { continue }
+        let (mnem, _) = VolatileProbe.split_mnemonic(code)
+        if mnem.starts_with("lea") { continue }
+        let is_store = code.ends_with(")") && !mnem.starts_with("cmp") && !mnem.starts_with("test")
+        out.push("${mnem}${if is_store { ">" } else { "<" }}")
+    }
+    out
+}
+
+/// Every AArch64 32-bit `ldr w*` / `str w*` instruction in `sym_id`'s body, in program order;
+/// paired `ldp*`/`stp*` are returned verbatim so callers can reject them.
+priv fn VolatileProbe.aarch64_accesses(asm: str, sym_id: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for code in VolatileProbe.fn_lines(asm, sym_id, "//") {
+        let (mnem, rest) = VolatileProbe.split_mnemonic(code)
+        if mnem.starts_with("ldp") || mnem.starts_with("stp") {
+            out.push(mnem)
+        } else if (mnem == "ldr" || mnem == "str") && rest.starts_with("w") {
+            out.push("${mnem} w")
+        }
+    }
+    out
+}
+
+test "volatile accesses lower to one naturally aligned volatile load or store of exactly their width" {
+    for w in VolatileWidth.all() {
+        let ir = VolatileProbe.ir(0xA10 + w.bytes, LINUX_X86_64_TRIPLE, w.scalar, [1], [
+            .VolatileLoad { dst: 2, addr: 0, width: w.width },
+            .VolatileStore { addr: 0, val: 1, width: w.width },
+        ], 2)?
+        let body = extract_ir_fn(ir, "${fn_symbol(tsym(0xA10 + w.bytes))}(")
+        assert std.text.count(body, "load volatile ${w.ity}, ptr %vlp_") == 1
+        assert std.text.count(body, "store volatile ${w.ity} ") == 1
+        assert std.text.count(body, " volatile ") == 2
+        for line in body.split("\n") {
+            if !line.contains(" volatile ") { continue }
+            // No per-instruction `!noundef`, `!range`, or alias metadata after `align`; callers
+            // still uphold initialized/defined bits because function sigs carry `noundef` and no
+            // `freeze` is emitted.
+            assert line.ends_with(", align ${w.bytes}")
+        }
+        let head = body[0..body.find("{")?].clone()
+        assert !head.contains("memory(") && !head.contains("willreturn") && !head.contains("mustprogress")
+        assert !head.contains("nosync") && !head.contains("nofree")
+    }
+}
+
+test "op_memory_class classifies volatile accesses as Impure" {
+    let m = empty_module()
+    m.types = [.Unit]
+    let f = ir_probe_fn(0, [], [], 0, [0], [], 0)
+    let memo = emit_memo(m)
+    let own = f.counted.clone() ?? FnOwnership { regs: [], slots: [], blocks: [] }
+    let abi = for_function(m, mut memo.abi, f)
+    let ops: Vec<BirOp> = [.VolatileLoad { dst: 0, addr: 0, width: .U32 }, .VolatileStore { addr: 0, val: 0, width: .U32 }]
+    for op in ops {
+        let seen: Vec<u32> = Vec.new()
+        assert op_memory_class(m, mut memo, f, abi, own, .Checked, .Off, op, .None, mut seen) is .Impure
+        assert export_op_is_scope_free(op) && !export_op_is_trap_free(op)
+    }
+}
+
+test "volatile_width_ok checks every TargetArch exhaustively" {
+    let arches: Vec<TargetArch> = [.Aarch64, .X86_64, .Wasm32]
+    let widths: Vec<AtomWidth> = [.U8, .U16, .U32, .U64]
+    for arch in arches {
+        for w in widths {
+            assert volatile_width_ok(arch, w)
+        }
+    }
+    let targets: Vec<LlvmTarget> = [.Aarch64Linux, .X86_64Linux, .Wasm32Unknown]
+    for t in targets {
+        for w in VolatileWidth.all() {
+            let (ity, bytes) = volatile_width_ty(t, w.width)?
+            assert ity == w.ity && bytes == w.bytes
+        }
+    }
+}
+
+test "x64_accesses strips comments, skips lea, and treats memory-operand cmp/test as loads" {
+    let sym = fn_symbol(tsym(0xA1F))[1..].clone()
+    let sample = "\t.globl\t${sym} # -- Begin function ${sym}\n\tleaq\t4(%rdi), %rax\n\tmovl\t(%rdi), %eax # fake )\n\tcmpl\t%esi, (%rdi) # read-only\n\ttestl\t%esi, (%rdi)\n\tmovl\t%esi, (%rdi)\n\t# movq (%rdi), %rax\n # -- End function\n"
+    assert VolatileProbe.x64_accesses(sample, 0xA1F) == ["movl<", "cmpl<", "testl<", "movl>"]
+}
+
+/// The exit gate: LLVM may not elide the unused first read, drop the overwritten first store, or
+/// reorder interleaved volatile accesses at any width.
+test "clang -O3 keeps back-to-back volatile accesses as one exact mov each on x86-64" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        for w in VolatileWidth.all() {
+            let ld = "${w.load}<"
+            let st = "${w.store}>"
+            let rr = VolatileProbe.ir(0xA20, LINUX_X86_64_TRIPLE, w.scalar, [1, 1], [
+                .VolatileLoad { dst: 2, addr: 0, width: w.width }, .VolatileLoad { dst: 3, addr: 0, width: w.width },
+            ], 3)?
+            assert VolatileProbe.x64_accesses(VolatileProbe.compile_asm(cc, "volatile_rr", .X86_64Linux, LINUX_X86_64_TRIPLE, rr)?, 0xA20) == [ld.clone(), ld.clone()]
+            let ww = VolatileProbe.ir(0xA21, LINUX_X86_64_TRIPLE, w.scalar, [], [
+                .VolatileStore { addr: 0, val: 1, width: w.width }, .VolatileStore { addr: 0, val: 1, width: w.width },
+            ], 1)?
+            assert VolatileProbe.x64_accesses(VolatileProbe.compile_asm(cc, "volatile_ww", .X86_64Linux, LINUX_X86_64_TRIPLE, ww)?, 0xA21) == [st.clone(), st.clone()]
+            let rwrw = VolatileProbe.ir(0xA22, LINUX_X86_64_TRIPLE, w.scalar, [1, 1], [
+                .VolatileLoad { dst: 2, addr: 0, width: w.width }, .VolatileStore { addr: 0, val: 1, width: w.width },
+                .VolatileLoad { dst: 3, addr: 0, width: w.width }, .VolatileStore { addr: 0, val: 1, width: w.width },
+            ], 3)?
+            assert VolatileProbe.x64_accesses(VolatileProbe.compile_asm(cc, "volatile_rwrw", .X86_64Linux, LINUX_X86_64_TRIPLE, rwrw)?, 0xA22) == [ld.clone(), st.clone(), ld, st]
+        }
+    }
+}
+
+test "clang -O3 neither merges adjacent volatile registers nor narrows a masked read" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        let next: Vec<BirOp> = [
+            .Const { dst: 2, value: .Scalar { scalar: .U64, bits: 4 } },
+            .Binary { dst: 3, operand_ty: 0, op: .IntAddWrap, lhs: 0, rhs: 2 },
+        ]
+        let loads = next.clone()
+        loads.append_move([.VolatileLoad { dst: 4, addr: 0, width: .U32 }, .VolatileLoad { dst: 5, addr: 3, width: .U32 }])
+        let adj_x64 = VolatileProbe.ir(0xA30, LINUX_X86_64_TRIPLE, .U32, [0, 0, 1, 1], loads, 5)?
+        assert VolatileProbe.x64_accesses(VolatileProbe.compile_asm(cc, "volatile_adj_load_x64", .X86_64Linux, LINUX_X86_64_TRIPLE, adj_x64)?, 0xA30) == ["movl<", "movl<"]
+        let stores = next
+        stores.append_move([.VolatileStore { addr: 0, val: 1, width: .U32 }, .VolatileStore { addr: 3, val: 1, width: .U32 }])
+        let adj_st_x64 = VolatileProbe.ir(0xA31, LINUX_X86_64_TRIPLE, .U32, [0, 0], stores, 1)?
+        assert VolatileProbe.x64_accesses(VolatileProbe.compile_asm(cc, "volatile_adj_store_x64", .X86_64Linux, LINUX_X86_64_TRIPLE, adj_st_x64)?, 0xA31) == ["movl>", "movl>"]
+        let mask = VolatileProbe.ir(0xA32, LINUX_X86_64_TRIPLE, .U32, [1, 1, 1], [
+            .VolatileLoad { dst: 2, addr: 0, width: .U32 },
+            .Const { dst: 3, value: .Scalar { scalar: .U32, bits: 255 } },
+            .Binary { dst: 4, operand_ty: 1, op: .BitAnd, lhs: 2, rhs: 3 },
+        ], 4)?
+        assert VolatileProbe.x64_accesses(VolatileProbe.compile_asm(cc, "volatile_mask", .X86_64Linux, LINUX_X86_64_TRIPLE, mask)?, 0xA32) == ["movl<"]
+        // Emit IR natively for AArch64: an ldp/stp to device memory has no single-access syndrome.
+        let adj_arm = VolatileProbe.ir(0xA33, LINUX_AARCH64_TRIPLE, .U32, [0, 0, 1, 1], loads, 5)?
+        let asm_arm_ld = VolatileProbe.compile_asm(cc, "volatile_adj_load_arm", .Aarch64Linux, LINUX_AARCH64_TRIPLE, adj_arm)?
+        assert VolatileProbe.aarch64_accesses(asm_arm_ld, 0xA33) == ["ldr w", "ldr w"]
+        assert !asm_arm_ld.contains("\tldp\t") && !asm_arm_ld.contains("\tstp\t")
+        let adj_st_arm = VolatileProbe.ir(0xA34, LINUX_AARCH64_TRIPLE, .U32, [0, 0], stores, 1)?
+        let asm_arm_st = VolatileProbe.compile_asm(cc, "volatile_adj_store_arm", .Aarch64Linux, LINUX_AARCH64_TRIPLE, adj_st_arm)?
+        assert VolatileProbe.aarch64_accesses(asm_arm_st, 0xA34) == ["str w", "str w"]
+        assert !asm_arm_st.contains("\tldp\t") && !asm_arm_st.contains("\tstp\t")
+    }
+}
+
+test "clang -O3 leaves a volatile poll inside its loop" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        let ir = VolatileProbe.ir_blocks(0xA40, LINUX_X86_64_TRIPLE, .U32, [1, 2], [
+            VolatileProbe.block(0, [], .Jump { target: 1 }),
+            VolatileProbe.block(1, [
+                .VolatileLoad { dst: 2, addr: 0, width: .U32 },
+                .Binary { dst: 3, operand_ty: 1, op: .Eq, lhs: 2, rhs: 1 },
+            ], .Branch { cond: 3, then_bb: 2, else_bb: 1, weights: .None }),
+            VolatileProbe.block(2, [], .Return { value: 1, origin: .None }),
+        ])?
+        let asm = VolatileProbe.compile_asm(cc, "volatile_poll", .X86_64Linux, LINUX_X86_64_TRIPLE, ir)?
+        let accesses = VolatileProbe.x64_accesses(asm, 0xA40)
+        assert accesses == ["movl<"] || accesses == ["cmpl<"]
+        let lines = VolatileProbe.fn_lines(asm, 0xA40, "#")
+        let labels = Map.new<str, u64>()
+        let read_idx: Option<u64> = .None
+        let in_loop = false
+        for i in 0..lines.len() {
+            let line = lines[i]
+            if line.ends_with(":") {
+                labels.insert(line[0..line.len() - 1].clone(), i)
+                continue
+            }
+            let (mnem, rest) = VolatileProbe.split_mnemonic(line)
+            if (mnem == "movl" || mnem == "cmpl") && rest.contains("(%rdi)") {
+                read_idx = .Some(i)
+            } else if mnem.starts_with("j") && read_idx is .Some(ri) {
+                if labels.get_view_str(rest) is .Some(li) && li < ri && ri < i {
+                    in_loop = true
+                }
+            }
+        }
+        assert in_loop
+    }
+}
+
+test "wasm32 keeps a volatile u64 access whole" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        let ir = VolatileProbe.ir(0xA50, WASM32_TRIPLE, .U64, [1, 1], [
+            .VolatileLoad { dst: 2, addr: 0, width: .U64 }, .VolatileLoad { dst: 3, addr: 0, width: .U64 },
+            .VolatileStore { addr: 0, val: 1, width: .U64 },
+        ], 3)?
+        let asm = VolatileProbe.compile_asm(cc, "volatile_wasm", .Wasm32Unknown, WASM32_TRIPLE, ir)?
+        assert std.text.count(asm, "i64.load\t") == 2 && std.text.count(asm, "i64.store\t") == 1
+    }
+}

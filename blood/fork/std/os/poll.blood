@@ -1,0 +1,726 @@
+/// Readiness polling: one kernel event queue (`kqueue`) per
+/// thread, fed `Kevent64` changes and read back as `Kevent64` events. A server keeps its sockets
+/// non-blocking and waits here instead of in `read`, so one thread serves many connections.
+///
+/// Linux: the same `Kevent64` read and write changes and events over `epoll`.
+/// The kernel keeps all the state, as with `kqueue`, so the layer stays stateless: an epoll
+/// entry's 64-bit `data` names its descriptor and its tag, so an
+/// event keeps the exact `fd` (descriptor 0 included) and its `udata`; a tag of `2^32` or more,
+/// which has no room beside a descriptor, is refused at registration instead of losing the
+/// descriptor. Read and write interest on one descriptor share one entry and one `udata`, so one
+/// entry can come back ready to read and to write at once (two events, and `wait` needs two
+/// slots for it). Adds merge interest and mode bits under the latest tag. Removing write keeps
+/// any existing read registration; removing read drops the entry. `EVFILT_SIGNAL` is accepted and
+/// ignored, and any other filter, `EVFILT_TIMER` included, is refused with `EINVAL`: deadlines
+/// live in [[std.sys.TimerHeap]] and bound [[std.sys.Poll.wait_timers]], with no kernel timer.
+/// Covers [[std.os.CpuArch]], [[std.os.host_arch]], [[std.os.host_cpu]], [[std.os.machine_arch]],
+/// [[std.os.uname_arch]],
+/// [[std.os.EVFILT_USER]], [[std.os.NOTE_FFNOP]], [[std.os.NOTE_TRIGGER]],
+/// [[std.os.KeventBatch8]], [[std.os.KeventBatch64]], [[std.os.KqueueSys]],
+/// [[std.os.epoll_layout]], [[std.os.EpollEntry]], [[std.os.EpollEvents]], [[std.os.EpollEvents512]], [[std.os.EventFdBuf]],
+/// [[std.os.SYS_EPOLL_PWAIT2]], [[std.os.LINUX_SIGSET_BYTES]],
+/// [[std.os.EpollSys]], [[std.os.EPOLL_CLOEXEC]], [[std.os.EPOLL_CTL_ADD]],
+/// [[std.os.EFD_CLOEXEC]], [[std.os.EFD_NONBLOCK]], [[std.os.EFD_NONBLOCK_CLOEXEC]],
+/// [[std.os.SFD_CLOEXEC]], [[std.os.SFD_NONBLOCK]], [[std.os.SFD_NONBLOCK_CLOEXEC]],
+/// [[std.os.SignalfdSiginfo]],
+/// [[std.os.SIGQUIT]], [[std.os.SIGUSR1]], [[std.os.SIGUSR2]], [[std.os.SIG_UNBLOCK]],
+/// [[std.os.EPOLL_CTL_DEL]], [[std.os.EPOLL_CTL_MOD]], [[std.os.EPOLLIN]],
+/// [[std.os.EPOLLOUT]], [[std.os.EPOLLERR]], [[std.os.EPOLLHUP]], [[std.os.EPOLLRDHUP]],
+/// [[std.os.EPOLLONESHOT]], [[std.os.EPOLLET]], [[std.os.CLOCK_MONOTONIC]],
+/// [[std.os.CLOCK_UPTIME_RAW]],
+/// [[std.os.EP_UDATA]],
+/// [[std.os.EP_FD_LIMIT]], [[std.os.ep_tag]], [[std.os.ep_tag_fd]], [[std.os.ep_tag_udata]],
+/// [[std.os.ep_entry_for]], [[std.os.ep_ctl]], [[std.os.ep_arm_for]],
+/// [[std.os.ep_apply]], [[std.os.ep_apply_for]],
+/// [[std.os.ep_kevent]], [[std.os.timeout_ms]],
+/// [[std.os.epoll_wait_kevents]], [[std.os.PollFd.new]], [[std.os.poll_batch_fd]].
+namespace std;
+
+/// `Kevent64.filter` values (`<sys/event.h>`): negative constants, never a bitmask, so arming
+/// read and write on one descriptor takes two changes.
+pub const std.os.EVFILT_READ: i16 = -1;
+pub const std.os.EVFILT_WRITE: i16 = -2;
+pub const std.os.EVFILT_SIGNAL: i16 = -6;
+/// Darwin's kernel timer filter, kept for ABI checks only: std arms no kernel timers, and the
+/// Linux `epoll` layer refuses it with `EINVAL` (see [[std.sys.TimerHeap]]).
+pub const std.os.EVFILT_TIMER: i16 = -7;
+/// User-triggered wakeup filter (`<sys/event.h>`): triggered cross-thread with [[std.os.NOTE_TRIGGER]].
+pub const std.os.EVFILT_USER: i16 = -10;
+
+/// `Kevent64.flags` bits: what a change does (`EV_ADD` .. `EV_CLEAR`) and what an event reports
+/// (`EV_EOF`: the peer closed its side; `EV_ERROR`: the change failed, `data` holds its errno).
+pub const std.os.EV_ADD: u16 = 1;
+pub const std.os.EV_DELETE: u16 = 2;
+pub const std.os.EV_ENABLE: u16 = 4;
+pub const std.os.EV_DISABLE: u16 = 8;
+pub const std.os.EV_ONESHOT: u16 = 16;
+pub const std.os.EV_CLEAR: u16 = 32;
+pub const std.os.EV_ERROR: u16 = 16384;
+pub const std.os.EV_EOF: u16 = 32768;
+
+/// `Kevent64.fflags` timer unit and coalescing flags (`<sys/event.h>`); `0` is milliseconds.
+pub const std.os.NOTE_SECONDS: u32 = 1;
+pub const std.os.NOTE_USECONDS: u32 = 2;
+pub const std.os.NOTE_NSECONDS: u32 = 4;
+pub const std.os.NOTE_ABSOLUTE: u32 = 8;
+pub const std.os.NOTE_LEEWAY: u32 = 16;
+pub const std.os.NOTE_CRITICAL: u32 = 32;
+pub const std.os.NOTE_BACKGROUND: u32 = 64;
+pub const std.os.NOTE_MACH_CONTINUOUS_TIME: u32 = 128;
+pub const std.os.NOTE_MACHTIME: u32 = 256;
+
+/// `Kevent64.fflags` for [[std.os.EVFILT_USER]] (`<sys/event.h>`).
+pub const std.os.NOTE_FFNOP: u32 = 0;
+pub const std.os.NOTE_TRIGGER: u32 = 16777216;
+
+/// Signal numbers (`<sys/signal.h>`) monitored via `EVFILT_SIGNAL`. `EVFILT_SIGNAL` reports a
+/// signal but does not suppress its default action, so a watcher ignores it with `signal(sig,
+/// SIG_IGN)` first; `SIGSTOP` can be neither caught nor ignored.
+pub const std.os.SIGHUP: i32 = 1;
+pub const std.os.SIGINT: i32 = 2;
+pub const std.os.SIGTERM: i32 = 15;
+pub const std.os.SIGTSTP: i32 = if std.os.linux() { 20 } else { 18 };
+pub const std.os.SIGCONT: i32 = if std.os.linux() { 18 } else { 19 };
+pub const std.os.SIGSTOP: i32 = if std.os.linux() { 19 } else { 17 };
+pub const std.os.SIGWINCH: i32 = 28;
+/// A child stopped or exited; ignoring it makes the kernel reap exited children.
+pub const std.os.SIGCHLD: i32 = if std.os.linux() { 17 } else { 20 };
+/// A terminal's quit key, the sibling of `SIGINT` a shell keeps for a core dump.
+pub const std.os.SIGQUIT: i32 = 3;
+pub const std.os.SIGUSR1: i32 = if std.os.linux() { 10 } else { 30 };
+pub const std.os.SIGUSR2: i32 = if std.os.linux() { 12 } else { 31 };
+
+/// `signal(2)` handler for the default action.
+pub const std.os.SIG_DFL: u64 = 0;
+/// `signal(2)` handler that ignores a signal, the same number on Darwin and Linux.
+pub const std.os.SIG_IGN: u64 = 1;
+
+/// Darwin `struct sigaction` (`16` bytes, 8-aligned): `sa_handler` at 0, `sa_mask` (`sigset_t`
+/// = `u32`) at 8, and `sa_flags` (`i32`) at 12.
+@derive(Copy)
+@repr(C)
+pub struct std.os.DarwinSigaction {
+    pub handler: u64,
+    pub mask: u32,
+    pub flags: i32,
+}
+
+/// Linux glibc and musl `struct sigaction` (`152` bytes, 8-aligned): `sa_handler` at 0, `sa_mask`
+/// (`128` bytes) at 8, `sa_flags` at 136, and `sa_restorer` at 144. Android's Bionic orders the
+/// fields differently.
+@derive(Copy)
+@repr(C)
+pub struct std.os.LinuxSigaction {
+    pub handler: u64,
+    pub mask: [u64; 16],
+    pub flags: i32,
+    pub pad: i32,
+    pub restorer: u64,
+}
+
+/// `sigprocmask`'s "remove these from the mask", beside [[std.sys.SIG_BLOCK]] and
+/// [[std.sys.SIG_SETMASK]].
+pub const std.os.SIG_UNBLOCK: i32 = if std.os.linux() { 1 } else { 2 };
+
+/// Contiguous 8-slot `Kevent64` batch (`384` bytes, 8-aligned) passed by pointer to `kevent64`.
+@derive(Copy)
+@repr(C)
+pub struct std.os.KeventBatch8 { pub items: [std.os.Kevent64; 8] }
+
+/// Contiguous 64-slot `Kevent64` batch (`3072` bytes, 8-aligned) passed by pointer to `kevent64`,
+/// matching Linux `epoll`'s 64-event wait batch.
+@derive(Copy)
+@repr(C)
+pub struct std.os.KeventBatch64 { pub items: [std.os.Kevent64; 64] }
+
+/// `kevent64` `flags` bit (`<sys/event.h>`): apply `changelist` and emit only `EV_ERROR` receipts.
+pub const std.os.KEVENT_FLAG_ERROR_EVENTS: u32 = 2;
+
+/// Darwin `kqueue` and `kevent64` system calls backing `std.sys.Poll` (MT-Safe kernel descriptor
+/// ops touching no process-global state, so scoped workers may trigger `EVFILT_USER`).
+@target(os: "macos")
+pub shareable extern service std.os.KqueueSys {
+    fn kqueue() -> i32 fails { std.os.Errno } = "kqueue";
+    fn kevent64_8(kq: i32, changes: std.os.KeventBatch8, nchanges: i32, mut events: std.os.KeventBatch8, nevents: i32, flags: u32, timeout: Option<std.os.Timespec>) -> i32 fails { std.os.Errno } = "kevent64";
+    fn kevent64_64(kq: i32, changes: Option<std.os.KeventBatch8>, nchanges: i32, mut events: std.os.KeventBatch64, nevents: i32, flags: u32, timeout: Option<std.os.Timespec>) -> i32 fails { std.os.Errno } = "kevent64";
+    fn kevent64_one(kq: i32, change: std.os.Kevent64, nchanges: i32, mut receipt: std.os.Kevent64, nevents: i32, flags: u32, timeout: Option<std.os.Timespec>) -> i32 fails { std.os.Errno } = "kevent64";
+}
+
+priv fn clamp_kevent_rc(rc: i32, limit: u64) -> u64 {
+    if rc <= 0 { 0 } else { std.num.min<u64>(rc.to_u64(), limit) }
+}
+
+/// The CPU a host runs: the kernel records std reads differ between them. Linux packs
+/// `struct epoll_event` to 12 bytes on x86_64 and pads it to 16 with `data` at byte 8 on
+/// aarch64, and puts `struct stat`'s `st_mode` at byte 24 on x86_64 and byte 16 on aarch64.
+@derive(std.Eq, Copy)
+pub enum std.os.CpuArch {
+    X86_64,
+    Aarch64,
+}
+
+/// `struct utsname` room for both kernels' shapes: Linux writes six 65-byte fields (390
+/// bytes) and Darwin five 256-byte ones (1280), so the buffer takes the larger and
+/// [[std.os.uts_arch]] reads `machine` at that kernel's offset.
+@derive(Copy)
+@repr(C)
+pub struct std.os.UtsName {
+    pub bytes: [u8; 1536],
+}
+
+/// `uname(2)`, which names the running kernel and CPU (MT-Safe: writes only into `name`).
+@target(os: "linux", os: "macos")
+pub shareable extern service std.os.UnameSys {
+    fn uname(mut name: std.os.UtsName) -> i32 = "uname";
+}
+
+/// The names a CPU answers to: `uname(2)`'s `machine` field spells each architecture both
+/// ways, so its reader takes this one table.
+pub const std.os.MACHINE_X86_64: [str; 2] = ["x86_64", "amd64"];
+pub const std.os.MACHINE_AARCH64: [str; 2] = ["aarch64", "arm64"];
+
+/// The CPU `machine` names: `x86_64` or `amd64`, and `aarch64` or `arm64`. `None` for a CPU
+/// std has no record shape for.
+pub fn std.os.machine_arch(machine: str) -> Option<std.os.CpuArch> {
+    if machine_named(machine, std.os.MACHINE_X86_64) {
+        Option<std.os.CpuArch>.Some(std.os.CpuArch.X86_64)
+    } else if machine_named(machine, std.os.MACHINE_AARCH64) {
+        Option<std.os.CpuArch>.Some(std.os.CpuArch.Aarch64)
+    } else {
+        Option<std.os.CpuArch>.None
+    }
+}
+
+/// Whether `machine` begins with one of `names`.
+priv fn machine_named(machine: str, names: [str; 2]) -> bool {
+    for k in 0..names.len {
+        if machine.starts_with(names[k]) { return true }
+    }
+    false
+}
+
+/// The CPU `uname(2)` wrote into `name`: the `machine` field, at byte 260 on Linux (its fourth
+/// of six 65-byte fields) and byte 1024 on Darwin (its fifth of five 256-byte ones), compared
+/// where the kernel left it, so the answer builds no `str` and allocates nothing.
+pub fn std.os.uts_arch(name: std.os.UtsName) -> Option<std.os.CpuArch> {
+    cpu_arch_of_word(std.rt.uts_arch_word(name))
+}
+
+@inline
+priv fn cpu_arch_of_word(word: u64) -> Option<std.os.CpuArch> {
+    if word == 1 { .Some(.X86_64) }
+    else if word == 2 { .Some(.Aarch64) }
+    else { .None }
+}
+
+/// Whether the bytes at `at` in `name` begin with one of `names`. Lives in `std.rt` so the
+/// first futex probe on a thread shares this single reader without entering step-counted code
+/// (`std.text.byte` is `@intrinsic("str_byte")`).
+priv fn std.rt.uts_named(name: std.os.UtsName, at: u64, names: [str; 2]) -> bool {
+    for k in 0..names.len() {
+        let nlen = names[k].len()
+        if at + nlen <= name.bytes.len() {
+            let same = for i in 0..nlen {
+                if name.bytes[at + i] != std.text.byte(names[k], i) { break false }
+            } else { true }
+            if same { return true }
+        }
+    }
+    false
+}
+
+/// Single `uname(2)` `machine` parser returning `1` for x86_64, `2` for aarch64, or `0` when
+/// unrecognized (byte 260 on Linux, byte 1024 on Darwin). Shared by [[std.os.uts_arch]] and
+/// `std/rt/futex.blood`.
+priv fn std.rt.uts_arch_word(name: std.os.UtsName) -> u64 {
+    let at = if std.os.linux() { 260 } else { 1024 }
+    if std.rt.uts_named(name, at, std.os.MACHINE_X86_64) { 1 }
+    else if std.rt.uts_named(name, at, std.os.MACHINE_AARCH64) { 2 }
+    else { 0 }
+}
+
+/// Queries the host CPU directly from the OS (`GetNativeSystemInfo` on Windows, `uname(2)` on
+/// POSIX) into a stack buffer without consulting `getenv("OS")`, returning `1` (x86_64),
+/// `2` (aarch64), or `0` (unknown/unavailable). Lives in `std.rt` so runtime callers stay
+/// step-uncounted while sharing one probe with [[std.os.host_arch_raw]].
+priv fn std.rt.uname_arch_word() -> u64 {
+    if std.os.target() is .Windows {
+        let info = std.rt.WinSystemInfo {
+            oem_id: 0,
+            page_size: 0,
+            min_app_addr: 0,
+            max_app_addr: 0,
+            active_proc_mask: 0,
+            num_processors: 0,
+            processor_type: 0,
+            alloc_granularity: 0,
+            processor_level: 0,
+            processor_revision: 0,
+        }
+        provide { std.rt.WinRtSys } { std.rt.WinRtSys.get_native_system_info(mut info) }
+        let w_arch = (info.oem_id & 0xFFFF).to_u16()
+        std.rt.win_proc_arch_word(w_arch)
+    } else if std.os.target() is .Wasm {
+        0
+    } else {
+        let name = std.os.UtsName { bytes: [0; 1536] }
+        let rc = provide { std.os.UnameSys } { std.os.UnameSys.uname(mut name) }
+        if rc < 0 { return 0 }
+        std.rt.uts_arch_word(name)
+    }
+}
+
+/// Queries the host CPU directly from the OS (`GetNativeSystemInfo` on Windows, `uname(2)` on
+/// POSIX) into a stack buffer without consulting `getenv("OS")`, so scoped worker threads can
+/// query CPU record layouts without touching the unsynchronized process environment.
+priv fn std.os.uname_arch_raw() -> Option<std.os.CpuArch> {
+    cpu_arch_of_word(std.rt.uname_arch_word())
+}
+
+/// The CPU the OS itself reports, without consulting the `OS` environment: `GetNativeSystemInfo`
+/// on Windows and `uname(2)` on POSIX. `None` means std has no `CpuArch` shape for this host; a
+/// caller that needs a release artifact refuses instead of falling back to x86_64.
+pub fn std.os.host_arch_raw() -> Option<std.os.CpuArch> {
+    std.os.uname_arch_raw()
+}
+
+/// The CPU POSIX `uname(2)` reports: one system call, no allocation.
+/// Windows has no `uname(2)` (its stub traps; [[std.os.host_cpu]] queries `GetNativeSystemInfo`
+/// on Windows via `uname_arch_raw`), so a Windows host answers `None` here without calling
+/// `uname(2)`: the `OS` environment decides, even on a Linux build, so a test can stand one in.
+pub fn std.os.uname_arch() -> Option<std.os.CpuArch> needs { std.sys.Env } {
+    if std.sys.host_is_windows() { return Option<std.os.CpuArch>.None };
+    std.os.uname_arch_raw()
+}
+
+/// The running host's CPU, from `uname(2)`: one path on every target, so a Darwin build
+/// references no Linux-only symbol. std has no compile-time arch fact yet (the compiler bakes its
+/// host target at entry in a later step).
+pub fn std.os.host_arch() -> Option<std.os.CpuArch> needs { std.sys.Env } {
+    std.os.uname_arch()
+}
+
+/// The host CPU for records std must shape now: every supported Linux and macOS CPU is one of
+/// the two std has shapes for, so an unnamed host keeps the x86_64 shape std shipped with.
+///
+/// A thread asks the kernel once ([[std.rt.host_cpu_word]] keeps the answer): `uname(2)` is a
+/// system call, and every `stat` and `dirent` shapes its record with this, so a walk would pay
+/// one call a file without it. A failed or unrecognized probe (`None`) is not cached, so a
+/// transient failure never pins `X86_64` into TLS.
+pub fn std.os.host_cpu() -> std.os.CpuArch {
+    if cpu_arch_of_word(std.rt.host_cpu_word()) is .Some(arch) { return arch }
+    match std.os.uname_arch_raw() {
+        Option.Some(arch) => {
+            std.rt.set_host_cpu_word(if arch is std.os.CpuArch.Aarch64 { 2 } else { 1 });
+            arch
+        },
+        Option.None => std.os.CpuArch.X86_64,
+    }
+}
+
+/// One `struct epoll_event` as four 32-bit words, the shape the kernel reads through a
+/// pointer: x86_64 copies 12 bytes (`events`, then `data`), aarch64 copies 16 (`events`, a pad
+/// word, then `data`). [[std.os.ep_entry_for]] writes the words the host's kernel reads.
+@derive(Copy)
+@repr(C)
+pub struct std.os.EpollEntry {
+    pub words: [u32; 4],
+}
+
+/// The room 64 `epoll_event`s take: 768 bytes on x86_64, 1024 on aarch64, so the buffer is
+/// always the larger and [[std.os.epoll_layout]] reads the kernel's own stride back.
+@derive(Copy)
+@repr(C)
+pub struct std.os.EpollEvents {
+    pub words: [u32; 256],
+}
+
+/// The room 512 `epoll_event`s take: 6144 bytes on x86_64, 8192 on aarch64, so the buffer is
+/// always the larger and [[std.os.epoll_layout]] reads the kernel's own stride back.
+@derive(Copy)
+@repr(C)
+pub struct std.os.EpollEvents512 {
+    pub words: [u32; 2048],
+}
+
+/// How one `epoll_event` sits in [[std.os.EpollEvents]], in 32-bit words: `stride` from one
+/// event to the next, `data_at` the word holding `data`'s low half.
+@derive(Copy)
+pub struct std.os.EpollLayout {
+    pub stride: u64,
+    pub data_at: u64,
+}
+
+/// The kernel's `epoll_event` shape for `arch`.
+pub fn std.os.epoll_layout(arch: std.os.CpuArch) -> std.os.EpollLayout {
+    match arch {
+        std.os.CpuArch.X86_64 => std.os.EpollLayout { stride: 3, data_at: 1 },
+        std.os.CpuArch.Aarch64 => std.os.EpollLayout { stride: 4, data_at: 2 },
+    }
+}
+
+/// 8-byte host-endian counter buffer for Linux `eventfd(2)` stack reads and writes (zero heap).
+@derive(Copy)
+@repr(C)
+pub struct std.os.EventFdBuf {
+    pub value: u64,
+}
+
+/// 128-byte buffer for Linux's `struct signalfd_siginfo` (`<sys/signalfd.h>`), read whole with one
+/// `read`; `ssi_signo`, the `u32` at byte 0, is `words[0]`.
+@derive(Copy)
+@repr(C)
+pub struct std.os.SignalfdSiginfo {
+    pub words: [u32; 32],
+}
+
+/// Linux `SYS_epoll_pwait2` syscall number (`441` on both `x86_64` and `aarch64`, Linux >= 5.11).
+/// Invoked through `syscall(2)` so Darwin `-O0` links carry no undefined `_epoll_pwait2` symbol.
+pub const std.os.SYS_EPOLL_PWAIT2: i64 = 441;
+
+/// Size in bytes of Linux's kernel `sigset_t` on 64-bit `x86_64` and `aarch64`.
+pub const std.os.LINUX_SIGSET_BYTES: i64 = 8;
+
+/// Linux `epoll`, `eventfd` and `signalfd` system calls backing `std.sys.Poll`
+/// and `std.os.epoll_wait_kevents` (MT-Safe kernel descriptor ops, so scoped workers may signal
+/// `eventfd`).
+@target(os: "linux")
+pub shareable extern service std.os.EpollSys {
+    fn epoll_create1(flags: i32) -> i32 fails { std.os.Errno } = "epoll_create1";
+    fn epoll_ctl(ep: i32, op: i32, fd: i32, ev: std.os.EpollEntry) -> i32 fails { std.os.Errno } = "epoll_ctl";
+    fn epoll_wait(ep: i32, mut events: std.os.EpollEvents, max: i32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "epoll_wait";
+    fn epoll_wait_512(ep: i32, mut events: std.os.EpollEvents512, max: i32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "epoll_wait";
+    fn epoll_pwait2_ts_512(
+        nr: i64,
+        ...ep: i64,
+        mut events: std.os.EpollEvents512,
+        max: i64,
+        timeout: std.os.Timespec,
+        sigmask: i64,
+        sigsetsize: i64,
+    ) -> i64 fails { std.os.Errno } = "syscall";
+    fn eventfd(initval: u32, flags: i32) -> i32 fails { std.os.Errno } = "eventfd";
+    fn eventfd_read(fd: i32, mut buf: std.os.EventFdBuf, count: u64) -> i64 fails { std.os.Errno } = "read";
+    fn eventfd_write(fd: i32, buf: std.os.EventFdBuf, count: u64) -> i64 fails { std.os.Errno } = "write";
+    fn signalfd(fd: i32, mask: std.sys.SigSet, flags: i32) -> i32 fails { std.os.Errno } = "signalfd";
+    fn signalfd_read(fd: i32, mut info: std.os.SignalfdSiginfo, count: u64) -> i64 fails { std.os.Errno } = "read";
+}
+
+/// `<sys/epoll.h>`.
+pub const std.os.EPOLL_CLOEXEC: i32 = std.os.O_CLOEXEC;
+pub const std.os.EPOLL_CTL_ADD: i32 = 1;
+pub const std.os.EPOLL_CTL_DEL: i32 = 2;
+pub const std.os.EPOLL_CTL_MOD: i32 = 3;
+pub const std.os.EPOLLIN: u32 = 1;
+pub const std.os.EPOLLOUT: u32 = 4;
+pub const std.os.EPOLLERR: u32 = 8;
+pub const std.os.EPOLLHUP: u32 = 16;
+pub const std.os.EPOLLRDHUP: u32 = 8192;
+pub const std.os.EPOLLONESHOT: u32 = 1073741824;
+pub const std.os.EPOLLET: u32 = 2147483648;
+/// <time.h>'s `CLOCK_MONOTONIC`: 1 on Linux, 6 on Darwin.
+pub const std.os.CLOCK_MONOTONIC: i32 = if std.os.linux() { 1 } else { 6 };
+/// Darwin `<time.h>`'s `CLOCK_UPTIME_RAW` (8): matches `mach_absolute_time()` (~41 ns ticks on
+/// Apple Silicon) and pauses while the system is asleep, matching Linux `CLOCK_MONOTONIC`.
+pub const std.os.CLOCK_UPTIME_RAW: i32 = 8;
+/// `<sys/eventfd.h>` creation flags (`EFD_CLOEXEC == O_CLOEXEC`, `EFD_NONBLOCK == O_NONBLOCK`).
+pub const std.os.EFD_CLOEXEC: i32 = std.os.O_CLOEXEC;
+pub const std.os.EFD_NONBLOCK: i32 = std.os.O_NONBLOCK;
+pub const std.os.EFD_NONBLOCK_CLOEXEC: i32 = std.os.O_CLOEXEC | std.os.O_NONBLOCK;
+/// `<sys/signalfd.h>` creation flags (`SFD_CLOEXEC == O_CLOEXEC`, `SFD_NONBLOCK == O_NONBLOCK`).
+pub const std.os.SFD_CLOEXEC: i32 = std.os.O_CLOEXEC;
+pub const std.os.SFD_NONBLOCK: i32 = std.os.O_NONBLOCK;
+pub const std.os.SFD_NONBLOCK_CLOEXEC: i32 = std.os.O_CLOEXEC | std.os.O_NONBLOCK;
+
+/// An `EpollEvent.data` word is `udata` in bits 0..=31 and the descriptor in bits 32..=61.
+/// [[std.os.ep_tag]] leaves bits 62..=63 zero; [[std.os.ep_arm_for]] records armed read and
+/// write interest there so [[std.os.epoll_wait_kevents]] routes `EPOLLHUP` and `EPOLLERR` only
+/// to armed filters (zero in both bits, as from a direct `ep_tag` + `ep_ctl` registration,
+/// delivers them on both). A tag of `2^32` or more, or a descriptor of `2^30` or more, does not
+/// fit those fields, so [[std.os.ep_tag]] answers `None` and the registration is refused with
+/// `EINVAL` rather than losing the descriptor (which used to overwrite the fd and name
+/// descriptor 0).
+pub const std.os.EP_UDATA: u64 = 4294967295;
+pub const std.os.EP_FD_LIMIT: u64 = 1073741824;
+pub const std.os.EP_FD_MASK: u64 = 1073741823;
+pub const std.os.EP_FD_SHIFT: u64 = 32;
+priv const EP_INTEREST_READ: u64 = 1 << 62
+priv const EP_INTEREST_WRITE: u64 = 1 << 63
+
+/// The `EpollEvent.data` word naming descriptor `fd` and tag `udata`; `None` when they do not
+/// fit one word (see [[std.os.EP_UDATA]]).
+pub fn std.os.ep_tag(fd: i32, udata: u64) -> Option<u64> {
+    if fd < 0 || fd.to_u64() >= std.os.EP_FD_LIMIT || udata > std.os.EP_UDATA {
+        Option<u64>.None
+    } else {
+        Option<u64>.Some(udata | (fd.to_u64() << std.os.EP_FD_SHIFT))
+    }
+}
+
+/// The descriptor an `EpollEvent.data` word names.
+pub fn std.os.ep_tag_fd(data: u64) -> i32 {
+    ((data >> std.os.EP_FD_SHIFT) & std.os.EP_FD_MASK).to_i32()
+}
+
+/// The tag an `EpollEvent.data` word carries.
+pub fn std.os.ep_tag_udata(data: u64) -> u64 {
+    data & std.os.EP_UDATA
+}
+
+/// An epoll entry carrying `events` and the word `data` ([[std.os.ep_tag]]) for `arch`:
+/// x86_64's 12 packed bytes, or aarch64's 16 with `data` after a pad word.
+pub fn std.os.ep_entry_for(arch: std.os.CpuArch, events: u32, data: u64) -> std.os.EpollEntry {
+    let lo: u32 = (data & 4294967295).to_u32();
+    let hi: u32 = (data >> 32).to_u32();
+    let words: [u32; 4] = match arch {
+        std.os.CpuArch.X86_64 => [events, lo, hi, 0],
+        std.os.CpuArch.Aarch64 => [events, 0, lo, hi],
+    };
+    std.os.EpollEntry { words }
+}
+
+/// The `events` bits of event `index` in a raw `epoll_event` word slice at `layout`'s stride.
+pub fn std.os.ep_event_flags_in(words: [u32], layout: std.os.EpollLayout, index: u64) -> u32 {
+    words[index * layout.stride]
+}
+
+/// The `data` word of event `index` in a raw `epoll_event` word slice: its low half at
+/// `layout.data_at`, high after.
+pub fn std.os.ep_event_data_in(words: [u32], layout: std.os.EpollLayout, index: u64) -> u64 {
+    let at: u64 = index * layout.stride + layout.data_at;
+    words[at].to_u64() | (words[at + 1].to_u64() << 32)
+}
+
+/// The `events` bits of event `index` in `buffer`, at `layout`'s stride.
+pub fn std.os.ep_event_flags(buffer: std.os.EpollEvents, layout: std.os.EpollLayout, index: u64) -> u32 {
+    std.os.ep_event_flags_in(buffer.words, layout, index)
+}
+
+/// The `data` word of event `index` in `buffer`: its low half at `layout.data_at`, high after.
+pub fn std.os.ep_event_data(buffer: std.os.EpollEvents, layout: std.os.EpollLayout, index: u64) -> u64 {
+    std.os.ep_event_data_in(buffer.words, layout, index)
+}
+
+/// `epoll_ctl`, as `0` or the `errno` it failed with.
+pub fn std.os.ep_ctl(ep: i32, op: i32, fd: i32, ev: std.os.EpollEntry) -> i32 needs { std.os.EpollSys } {
+    if !std.os.linux() { return std.os.ENOSYS }
+    try { std.os.EpollSys.epoll_ctl(ep, op, fd, ev)?; 0 } catch { std.os.Errno { code } => code }
+}
+
+/// `ep_ctl` on `fd`'s entry for `arch`, naming `fd`, `udata`, and armed read/write interest in
+/// bits 62..=63 (`EINVAL` if tag overflows).
+pub fn std.os.ep_arm_for(arch: std.os.CpuArch, ep: i32, op: i32, fd: i32, events: u32, udata: u64) -> i32 needs { std.os.EpollSys } {
+    match std.os.ep_tag(fd, udata) {
+        .None => std.os.EINVAL,
+        .Some(data) => {
+            let read_mask = std.os.EPOLLIN | std.os.EPOLLRDHUP
+            let read_bit: u64 = if (events & read_mask) != 0 { EP_INTEREST_READ } else { 0 }
+            let write_bit: u64 = if (events & std.os.EPOLLOUT) != 0 { EP_INTEREST_WRITE } else { 0 }
+            let tagged = data | read_bit | write_bit
+            std.os.ep_ctl(ep, op, fd, std.os.ep_entry_for(arch, events, tagged))
+        },
+    }
+}
+
+/// Linux has no EPOLL_CTL_GET. Read the kernel's current registrations on edits that
+/// need the old mask or tag; no userspace table can see the kernel drop a closed fd.
+priv fn ep_fdinfo(ep: i32) -> std.bytes.Bytes needs { std.os.Libc } fails { std.os.Errno } {
+    let info = std.bytes.Bytes.new()
+    std.os.read_file("/proc/self/fdinfo/$ep", mut info)?
+    info
+}
+
+priv fn ep_fdinfo_number(line: [u8], field: [u8], radix: u8) -> Option<u64> requires radix >= 2 && radix <= 36 {
+    let pos = std.bytes.find(line, 0, line.len(), field)
+    if pos == line.len() { return .None }
+    let at = pos + field.len()
+    while at < line.len() && (line[at] == ' ' || line[at] == '\t') { at += 1 }
+    try {
+        .Some(std.bytes.parse_u64(line, radix, mut at)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+/// Each tagged entry has a decimal tfd, a hexadecimal events mask and a hexadecimal data word.
+priv fn ep_fdinfo_next(info: [u8], mut at: u64) -> Option<(u32, u64)> {
+    while at < info.len() {
+        let start = at
+        let end = std.bytes.next_line(info, mut at)
+        let line = info[start..end]
+        let .Some(fd) = ep_fdinfo_number(line, "tfd:", 10) else { continue }
+        let .Some(data) = ep_fdinfo_number(line, "data:", 16) else { continue }
+        if std.os.ep_tag_fd(data).to_u64() != fd { continue }
+        let .Some(mask) = ep_fdinfo_number(line, "events:", 16) else { continue }
+        return .Some((mask.to_u32(), data))
+    }
+    .None
+}
+
+/// A missing addition mask removes only write interest. A delete's udata is not a new tag.
+priv fn ep_update_io(arch: std.os.CpuArch, ep: i32, fd: i32, add: Option<(u32, u64)>) -> i32 needs { std.os.EpollSys, std.os.Libc } {
+    let info = try { ep_fdinfo(ep)? } catch { std.os.Errno { code } => return code }
+    let at: u64 = 0
+    while ep_fdinfo_next(info.view_of(), mut at) is .Some((mask, data)) {
+        if std.os.ep_tag_fd(data) != fd { continue }
+        let live_io = mask & (std.os.EPOLLIN | std.os.EPOLLOUT)
+        if add is .Some((bits, udata)) {
+            // A spent EPOLLONESHOT entry keeps private flags with zero live I/O bits; clear them
+            // so a fresh plain EV_ADD does not inherit sticky one-shot or edge-triggered flags.
+            let base = if live_io == 0 { 0u32 } else { mask }
+            return std.os.ep_arm_for(arch, ep, std.os.EPOLL_CTL_MOD, fd, base | bits, udata)
+        }
+        if live_io == 0 {
+            return std.os.ep_ctl(ep, std.os.EPOLL_CTL_DEL, fd, std.os.ep_entry_for(arch, 0, 0))
+        }
+        if (mask & std.os.EPOLLOUT) == 0 { return 0 }
+        if (mask & std.os.EPOLLIN) == 0 {
+            return std.os.ep_ctl(ep, std.os.EPOLL_CTL_DEL, fd, std.os.ep_entry_for(arch, 0, 0))
+        }
+        let rest = mask & ~std.os.EPOLLOUT
+        let udata = std.os.ep_tag_udata(data)
+        return std.os.ep_arm_for(arch, ep, std.os.EPOLL_CTL_MOD, fd, rest, udata)
+    }
+    if add is .None { 0 } else { std.os.ENOENT }
+}
+
+/// Applies one `Kevent64` change to epoll instance `ep`; `0` or the `errno`.
+pub fn std.os.ep_apply(ep: i32, c: std.os.Kevent64) -> i32 needs { std.os.EpollSys, std.os.Libc } {
+    std.os.ep_apply_for(std.os.host_cpu(), ep, c)
+}
+
+/// `ep_apply` for `arch`: one wait's changes read the CPU once and hand it down.
+pub fn std.os.ep_apply_for(arch: std.os.CpuArch, ep: i32, c: std.os.Kevent64) -> i32 needs { std.os.EpollSys, std.os.Libc } {
+    let off: bool = (c.flags & (std.os.EV_DELETE | std.os.EV_DISABLE)) != 0;
+    let on: bool = (c.flags & (std.os.EV_ADD | std.os.EV_ENABLE)) != 0;
+    if c.filter == std.os.EVFILT_READ || c.filter == std.os.EVFILT_WRITE {
+        if c.ident >= std.os.EP_FD_LIMIT { return std.os.EINVAL };
+        let fd: i32 = c.ident.to_i32();
+        let read: bool = c.filter == std.os.EVFILT_READ;
+        if off {
+            if read {
+                std.os.ep_ctl(ep, std.os.EPOLL_CTL_DEL, fd, std.os.ep_entry_for(arch, 0, 0))
+            } else {
+                ep_update_io(arch, ep, fd, .None)
+            }
+        } else if on {
+            let edge: u32 = if (c.flags & std.os.EV_CLEAR) != 0 { std.os.EPOLLET } else { 0 };
+            let once: u32 = if (c.flags & std.os.EV_ONESHOT) != 0 { std.os.EPOLLONESHOT } else { 0 };
+            let want: u32 = if read { std.os.EPOLLIN | std.os.EPOLLRDHUP } else { std.os.EPOLLOUT };
+            let bits = want | edge | once
+            let code = std.os.ep_arm_for(arch, ep, std.os.EPOLL_CTL_ADD, fd, bits, c.udata)
+            if code == std.os.EEXIST {
+                ep_update_io(arch, ep, fd, .Some((bits, c.udata)))
+            } else {
+                code
+            }
+        } else {
+            0
+        }
+    } else if c.filter == std.os.EVFILT_SIGNAL {
+        0
+    } else {
+        std.os.EINVAL
+    }
+}
+
+pub fn std.os.ep_kevent(ident: u64, filter: i16, flags: u16, data: i64, udata: u64) -> std.os.Kevent64 {
+    std.os.Kevent64 { ident, filter, flags, data, udata }
+}
+
+/// `Poll.wait` on epoll instance `ep`: applies `changes` (a failed one becomes an `EV_ERROR`
+/// event when there is room, else fails), then waits and turns each epoll event into a read
+/// and/or write event. `EPOLLHUP` and `EPOLLERR` emit `EV_EOF` on each filter recorded in bits
+/// 62..=63 by [[std.os.ep_arm_for]] (or on both when both bits are zero); `EPOLLRDHUP` stays
+/// read-only.
+///
+/// One epoll entry can report a read and a write, so the wait asks for half the slots, rounded
+/// down: asking for more would take a readiness off the queue that the call has no room to
+/// return, and an edge-triggered entry never reports it again. Reject a single slot before
+/// applying any changes. Zero slots is the change-only form and never enters epoll_wait.
+pub fn std.os.epoll_wait_kevents(ep: i32, changes: [std.os.Kevent64], mut events: [std.os.Kevent64], timeout: Option<std.os.Timespec>) -> u64 needs { std.os.EpollSys, std.os.Libc } fails { std.os.Errno } {
+    if !std.os.linux() { fail std.os.Errno { code: std.os.ENOSYS } };
+    if events.len() == 1 { fail std.os.Errno { code: std.os.EINVAL } }
+    let arch: std.os.CpuArch = std.os.host_cpu();
+    let wrote: u64 = 0;
+    for i in 0..changes.len {
+        let c: std.os.Kevent64 = changes[i];
+        let code: i32 = std.os.ep_apply_for(arch, ep, c);
+        if code != 0 {
+            if wrote < events.len {
+                events[wrote] = std.os.ep_kevent(c.ident, c.filter, std.os.EV_ERROR, code.to_i64(), c.udata);
+                wrote = wrote + 1;
+            } else {
+                fail std.os.Errno { code }
+            }
+        };
+    }
+    if wrote > 0 || events.len == 0 {
+        wrote
+    } else {
+        let room: u64 = std.num.min<u64>(events.len / 2, 64);
+        let batch: std.os.EpollEvents = std.os.EpollEvents { words: [0; 256] };
+        let rc: i32 = try {
+            std.os.EpollSys.epoll_wait(ep, mut batch, room.to_i32(), std.os.timeout_ms(timeout))?
+        } catch {
+            std.os.Errno { code } => if std.os.interrupted<i32>(code) is std.os.Attempt.Again { 0 } else { fail std.os.Errno { code } },
+        };
+        let got: u64 = clamp_kevent_rc(rc, room);
+        let layout: std.os.EpollLayout = std.os.epoll_layout(arch);
+        for j in 0..got {
+            let flags: u32 = std.os.ep_event_flags(batch, layout, j);
+            let data: u64 = std.os.ep_event_data(batch, layout, j);
+            let udata: u64 = std.os.ep_tag_udata(data);
+            let ident: u64 = std.os.ep_tag_fd(data).to_u64();
+            let hup: u32 = std.os.EPOLLHUP | std.os.EPOLLERR;
+            let interest = data & (EP_INTEREST_READ | EP_INTEREST_WRITE)
+            let read_hup: u32 = if interest == 0 || (interest & EP_INTEREST_READ) != 0 {
+                hup
+            } else {
+                0
+            }
+            let write_hup: u32 = if interest == 0 || (interest & EP_INTEREST_WRITE) != 0 {
+                hup
+            } else {
+                0
+            }
+            let readable = std.os.EPOLLIN | std.os.EPOLLRDHUP | read_hup
+            if (flags & readable) != 0 && wrote < events.len() {
+                let eof: u16 = if (flags & (std.os.EPOLLRDHUP | hup)) != 0 { std.os.EV_EOF } else { 0 };
+                events[wrote] = std.os.ep_kevent(ident, std.os.EVFILT_READ, eof, 0, udata);
+                wrote = wrote + 1;
+            };
+            let writable = std.os.EPOLLOUT | write_hup
+            if (flags & writable) != 0 && wrote < events.len() {
+                let eof: u16 = if (flags & hup) != 0 { std.os.EV_EOF } else { 0 };
+                events[wrote] = std.os.ep_kevent(ident, std.os.EVFILT_WRITE, eof, 0, udata);
+                wrote = wrote + 1;
+            };
+        }
+        wrote
+    }
+}
+
+/// A change for `Poll.wait`: apply `flags` (`EV_*`) to `filter` (`EVFILT_*`) on descriptor
+/// `ident`, tagging its events with `udata`. `fflags`, `data` and `ext` are zero.
+pub fn std.os.Kevent64.change(ident: u64, filter: i16, flags: u16, udata: u64) -> std.os.Kevent64 {
+    std.os.Kevent64 { ident, filter, flags, udata }
+}
+
+/// An all-zero `Kevent64`, to fill an event buffer before `Poll.wait` writes into it.
+pub fn std.os.Kevent64.zero() -> std.os.Kevent64 {
+    std.os.Kevent64 { ident: 0, filter: 0, flags: 0, udata: 0 }
+}
+
+/// One `poll(2)` entry watching borrowed descriptor `fd` for `events` (`std.os.POLLIN`,
+/// `std.os.POLLOUT`), with `revents` zeroed. Must only be polled while `fd`'s owner stays open.
+pub fn std.os.PollFd.new(fd: std.os.BorrowedFd, events: i16) -> std.os.PollFd {
+    std.os.PollFd { fd: fd.raw_fd(), events, revents: 0i16 }
+}
+
+/// Borrowed-descriptor counterpart of [[std.os.poll_batch]]: a batch whose first entry watches
+/// `fd` for `events` (`nfds = 1`). Must only be polled while `fd`'s owner stays open.
+pub fn std.os.poll_batch_fd(fd: std.os.BorrowedFd, events: i16) -> std.os.PollBatch {
+    std.os.poll_batch(fd.raw_fd(), events)
+}

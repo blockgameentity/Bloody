@@ -1,0 +1,452 @@
+/// Iterative YAML 1.2.2 flow collection parser (`[...]`, `{...}`), supporting trailing commas,
+/// empty keys/values, implicit empty values (`{a}`), explicit `?` entries, single-pair implicit
+/// maps in sequences (`[a: 1, "c":3, d:,]`), JSON-like adjacent values, and multiline flow
+/// indentation validation.
+namespace yaml
+
+@inline
+priv fn close_flow_container(
+    src: [u8], mut p: Parser, fr: Frame, top: u64, base_depth: u64,
+    mut have_val: bool, mut val_node: u32, mut val_off: u32, mut val_line: u64, mut val_json: bool,
+) fails { Error } {
+    p.pos += 1u64
+    close_container(src, mut p, fr.node_idx, fr.count)?
+    let closed_node: u32 = fr.node_idx
+    let closed_line: u64 = fr.indent.to_i64().to_u64()
+    p.frames.truncate(top)
+    if p.frames.len() > base_depth {
+        have_val = true
+        val_node = closed_node
+        val_off = p.nodes.get(closed_node.to_u64()).start
+        val_line = closed_line
+        val_json = true
+    }
+}
+
+/// Skips spaces, tabs, `#` comments, and line breaks inside a flow collection.
+/// Enforces that `---`/`...` never appear at column 0 and continuation lines are indented
+/// strictly past `block_indent`.
+@inline
+@overflow(wrap)
+priv fn skip_flow_ws(src: [u8], mut p: Parser, block_indent: i32) fails { Error } {
+    let n: u64 = src.len
+    while p.pos < n {
+        let c: u8 = src[p.pos]
+        if c == ' ' || c == '\t' {
+            p.pos += 1u64
+        } else if c == '#' && (p.pos == 0u64 || is_ws_or_break(src[p.pos - 1u64])) {
+            p.pos = skip_to_eol(src, p.pos)
+        } else if c == '\n' || c == '\r' {
+            consume_line_end(src, mut p)
+            if p.pos >= n { return }
+            if is_any_doc_marker(src, p.pos) {
+                fail make_err(src, .Syntax, p.pos, "document marker inside flow collection")
+            }
+            let sp: u64 = count_spaces(src, p.pos)
+            let nw: u64 = skip_hws(src, p.pos + sp)
+            if nw >= n {
+                p.pos = n
+                return
+            }
+            let nc: u8 = src[nw]
+            if nc == '\n' || nc == '\r' || nc == '#' {
+                p.pos = nw
+                continue
+            }
+            if sp.to_i32() <= block_indent {
+                fail make_err(src, .InvalidIndent, nw, "flow continuation line not indented enough")
+            }
+            p.pos = nw
+        } else {
+            return
+        }
+    }
+}
+
+@inline(always)
+priv fn flow_is_plain_start(src: [u8], pos: u64) -> bool {
+    let c: u8 = src[pos]
+    if c == '-' || c == '?' || c == ':' {
+        return is_plain_safe_at(src, pos + 1u64, true)
+    }
+    if is_flow_ind(c) || c == '#' || c == '&' || c == '*' || c == '!'
+        || c == '|' || c == '>' || c == '\'' || c == '"'
+        || c == '%' || c == '@' || c == '`' {
+        return false
+    }
+    true
+}
+
+/// Parses a flow leaf (double-quoted, single-quoted, alias, or plain scalar) in flow mode.
+/// Returns `(node_idx, is_json_like)`.
+@inline
+priv fn parse_flow_leaf(src: [u8], mut p: Parser, block_indent: i32) -> (u32, bool) fails { Error } {
+    let n: u64 = src.len
+    let start: u64 = p.pos
+    let c: u8 = src[start]
+    if c == '"' || c == '\'' {
+        return (parse_quoted_scalar(src, mut p, start, c, block_indent)?, true)
+    }
+    if c == '*' {
+        let id: u32 = parse_alias(src, mut p)?
+        return (id, false)
+    }
+    if !flow_is_plain_start(src, start) {
+        fail make_err(src, .Syntax, start, "unexpected indicator in flow collection")
+    }
+    let raw_end: u64 = scan_plain_fast(src, start, true)
+    let end: u64 = trim_hws_end(src, start, raw_end)
+    if raw_end < n && is_break(src[raw_end]) {
+        let (s_u, l_u, in_arena): (u32, u32, bool) = parse_plain_multiline(src, mut p, start, end, raw_end, block_indent, true)?
+        let hdr: u32 = KIND_SCALAR | (STYLE_PLAIN << STYLE_SHIFT) | (if in_arena { FLAG_IN_ARENA } else { 0u32 })
+        let aux: u32 = if in_arena { start.to_u32() } else { 0u32 }
+        let id: u32 = push_node(src, mut p, RawNode { hdr: hdr, aux: aux, start: s_u, len: l_u }, start)?
+        return (id, false)
+    }
+    p.pos = raw_end
+    let id: u32 = push_node(src, mut p, RawNode {
+        hdr: KIND_SCALAR | (STYLE_PLAIN << STYLE_SHIFT),
+        aux: 0u32,
+        start: start.to_u32(),
+        len: (end - start).to_u32(),
+    }, start)?
+    (id, false)
+}
+
+/// Parses a complete flow sequence (`[...]`) or flow mapping (`{...}`) starting at `p.pos`,
+/// attaching `root_prop` to the outermost container. Leaves `p.pos` immediately after `]` or `}`.
+@overflow(wrap)
+priv fn parse_flow(src: [u8], mut p: Parser, block_indent: i32, root_prop: PendingProp) -> u32 fails { Error } {
+    let n: u64 = src.len
+    let base_depth: u64 = p.frames.len()
+    let open_off: u64 = p.pos
+    let is_seq: bool = src[open_off] == '['
+    let root_hdr: u32 = (if is_seq { KIND_SEQ } else { KIND_MAP }) | FLAG_FLOW
+    let root_idx: u32 = push_node(src, mut p, RawNode {
+        hdr: root_hdr,
+        aux: 0u32,
+        start: open_off.to_u32(),
+        len: 0u32,
+    }, open_off)?
+    if !prop_is_empty(root_prop) {
+        attach_prop(src, mut p, root_idx, root_prop)?
+    }
+    push_frame(src, mut p, Frame {
+        node_idx: root_idx,
+        count: 0u32,
+        indent: p.line_start.to_i32(),
+        kind_flags: if is_seq { FK_FSEQ } else { FK_FMAP },
+    }, open_off)?
+    p.pos = open_off + 1u64
+
+    let have_val: bool = false
+    let val_node: u32 = 0u32
+    let val_off: u32 = 0u32
+    let val_line: u64 = 0u64
+    let val_json: bool = false
+
+    while p.frames.len() > base_depth {
+        let top: u64 = p.frames.len() - 1u64
+        let fr: Frame = p.frames.get(top)
+        let fk: u16 = fr.kind_flags & FK_MASK
+
+        if have_val {
+            have_val = false
+            if fk == FK_FSEQ {
+                let after: u64 = skip_hws(src, p.pos)
+                if after < n && src[after] == ':'
+                    && val_line == p.line_start
+                    && (val_json || !is_plain_safe_at(src, after + 1u64, true))
+                {
+                    check_implicit_key_len(src, val_off.to_u64(), after)?
+                    wrap_flow_pair_map(src, mut p, val_node, val_off)?
+                    p.pos = after + 1u64
+                    push_frame(src, mut p, Frame {
+                        node_idx: val_node,
+                        count: 1u32,
+                        indent: val_line.to_i32(),
+                        kind_flags: FK_FSEQ_PAIR | FF_EXPECT_VAL,
+                    }, after)?
+                } else {
+                    fr.count += 1u32
+                    fr.kind_flags = FK_FSEQ | FF_EXPECT_SEP
+                    p.frames.set(top, fr)
+                }
+                continue
+            }
+            if fk == FK_FSEQ_PAIR {
+                if (fr.kind_flags & FF_IS_EXPLICIT) != 0u16 {
+                    fr.count = 1u32
+                    fr.kind_flags = FK_FSEQ_PAIR | FF_EXPECT_COLON | (if val_json { FF_IN_KEY } else { 0u16 })
+                    p.frames.set(top, fr)
+                } else {
+                    // Finished pair value; close the single-pair map.
+                    close_container(src, mut p, fr.node_idx, 2u32)?
+                    p.frames.truncate(top)
+                    let ptop: u64 = top - 1u64
+                    let pfr: Frame = p.frames.get(ptop)
+                    pfr.count += 1u32
+                    pfr.kind_flags = FK_FSEQ | FF_EXPECT_SEP
+                    p.frames.set(ptop, pfr)
+                }
+                continue
+            }
+            // fk == FK_FMAP
+            if (fr.kind_flags & FF_EXPECT_VAL) != 0u16 {
+                fr.count += 1u32
+                fr.kind_flags = FK_FMAP | FF_EXPECT_SEP
+                p.frames.set(top, fr)
+                continue
+            }
+            if (fr.kind_flags & FF_IS_EXPLICIT) != 0u16 {
+                fr.count += 1u32
+                fr.kind_flags = FK_FMAP | FF_EXPECT_COLON | (if val_json { FF_IN_KEY } else { 0u16 })
+                p.frames.set(top, fr)
+                continue
+            }
+            // Key in `{...}` (YAML 1.2.2 [144]/[148]: multiline keys and `s-separate` before `:` are allowed).
+            fr.count += 1u32
+            let after: u64 = skip_hws(src, p.pos)
+            if after < n && src[after] == ':'
+                && (val_json || !is_plain_safe_at(src, after + 1u64, true))
+            {
+                p.pos = after + 1u64
+                fr.kind_flags = FK_FMAP | FF_EXPECT_VAL
+                p.frames.set(top, fr)
+                continue
+            }
+            p.pos = after
+            skip_flow_ws(src, mut p, block_indent)?
+            if p.pos < n && src[p.pos] == ':'
+                && (val_json || !is_plain_safe_at(src, p.pos + 1u64, true))
+            {
+                p.pos += 1u64
+                fr.kind_flags = FK_FMAP | FF_EXPECT_VAL
+                p.frames.set(top, fr)
+                continue
+            }
+            // Implicit empty value when followed by `,` or `}`.
+            if p.pos < n && (src[p.pos] == ',' || src[p.pos] == '}') {
+                let _ = push_empty_scalar(src, mut p, p.pos)?
+                fr.count += 1u32
+                fr.kind_flags = FK_FMAP | FF_EXPECT_SEP
+                p.frames.set(top, fr)
+                continue
+            }
+            fail make_err(src, .Syntax, p.pos, "expected ':', ',', or '}' in flow mapping")
+        }
+
+        skip_flow_ws(src, mut p, block_indent)?
+        if p.pos >= n {
+            fail make_err(src, .UnexpectedEof, p.pos, "unterminated flow collection")
+        }
+        let c: u8 = src[p.pos]
+
+        // Expecting `,` or closing bracket.
+        if (fr.kind_flags & FF_EXPECT_SEP) != 0u16 {
+            let close_ch: u8 = if fk == FK_FSEQ { ']' } else { '}' }
+            if c == ',' {
+                p.pos += 1u64
+                fr.kind_flags = fk
+                p.frames.set(top, fr)
+                continue
+            }
+            if c == close_ch {
+                close_flow_container(src, mut p, fr, top, base_depth, mut have_val, mut val_node, mut val_off, mut val_line, mut val_json)?
+                continue
+            }
+            fail make_err(src, .Syntax, p.pos, "expected ',' or closing bracket in flow collection")
+        }
+
+        // Expecting `:` after explicit `? key`.
+        if (fr.kind_flags & FF_EXPECT_COLON) != 0u16 {
+            let was_json: bool = (fr.kind_flags & FF_IN_KEY) != 0u16
+            let close_ch: u8 = if fk == FK_FSEQ_PAIR { ']' } else { '}' }
+            if c == ':' && (was_json || !is_plain_safe_at(src, p.pos + 1u64, true)) {
+                p.pos += 1u64
+                fr.kind_flags = fk | FF_EXPECT_VAL
+                p.frames.set(top, fr)
+                continue
+            }
+            if c == ',' || c == close_ch {
+                let _ = push_empty_scalar(src, mut p, p.pos)?
+                if fk == FK_FSEQ_PAIR {
+                    close_container(src, mut p, fr.node_idx, 2u32)?
+                    p.frames.truncate(top)
+                    let ptop: u64 = top - 1u64
+                    let pfr: Frame = p.frames.get(ptop)
+                    pfr.count += 1u32
+                    pfr.kind_flags = FK_FSEQ | FF_EXPECT_SEP
+                    p.frames.set(ptop, pfr)
+                } else {
+                    fr.count += 1u32
+                    fr.kind_flags = FK_FMAP | FF_EXPECT_SEP
+                    p.frames.set(top, fr)
+                }
+                continue
+            }
+            fail make_err(src, .Syntax, p.pos, "expected ':', ',', or closing bracket after explicit key")
+        }
+
+        // Closing bracket on empty collection or after trailing comma.
+        if fk == FK_FSEQ && c == ']' {
+            close_flow_container(src, mut p, fr, top, base_depth, mut have_val, mut val_node, mut val_off, mut val_line, mut val_json)?
+            continue
+        }
+        if fk == FK_FMAP && (fr.kind_flags == FK_FMAP) && c == '}' {
+            close_flow_container(src, mut p, fr, top, base_depth, mut have_val, mut val_node, mut val_off, mut val_line, mut val_json)?
+            continue
+        }
+
+        // Optional node properties before element / key / value.
+        let item_start_off: u64 = p.pos
+        let item_start_line: u64 = p.line_start
+        let pp: PendingProp = prop_empty()
+        if c == '&' || c == '!' {
+            pp = parse_flow_props(src, mut p, block_indent)?
+            if p.pos >= n {
+                fail make_err(src, .UnexpectedEof, p.pos, "unterminated flow collection after property")
+            }
+            c = src[p.pos]
+        }
+
+        // Check empty value / empty key / empty element with property.
+        let in_pair_val: bool = fk == FK_FSEQ_PAIR && (fr.kind_flags & FF_EXPECT_VAL) != 0u16
+        let in_pair_key: bool = fk == FK_FSEQ_PAIR && (fr.kind_flags & FF_IS_EXPLICIT) != 0u16
+        let in_map_val: bool = fk == FK_FMAP && (fr.kind_flags & FF_EXPECT_VAL) != 0u16
+        let in_map_ekey: bool = fk == FK_FMAP && (fr.kind_flags & FF_IS_EXPLICIT) != 0u16
+        let in_map_start: bool = fk == FK_FMAP && fr.kind_flags == FK_FMAP
+
+        if in_pair_val || in_map_val {
+            let close_ch: u8 = if in_pair_val { ']' } else { '}' }
+            if c == ',' || c == close_ch {
+                let eid: u32 = push_empty_scalar(src, mut p, p.pos)?
+                if !prop_is_empty(pp) { attach_prop(src, mut p, eid, pp)? }
+                have_val = true
+                val_node = eid
+                val_off = item_start_off.to_u32()
+                val_line = item_start_line
+                val_json = false
+                continue
+            }
+        }
+        if in_pair_key || in_map_ekey {
+            let close_ch: u8 = if in_pair_key { ']' } else { '}' }
+            if c == ',' || c == close_ch || (c == ':' && !is_plain_safe_at(src, p.pos + 1u64, true)) {
+                let eid: u32 = push_empty_scalar(src, mut p, p.pos)?
+                if !prop_is_empty(pp) { attach_prop(src, mut p, eid, pp)? }
+                have_val = true
+                val_node = eid
+                val_off = item_start_off.to_u32()
+                val_line = item_start_line
+                val_json = false
+                continue
+            }
+        }
+        if (fk == FK_FSEQ || in_map_start) && !prop_is_empty(pp) {
+            let close_ch: u8 = if fk == FK_FSEQ { ']' } else { '}' }
+            if c == ',' || c == close_ch {
+                let eid: u32 = push_empty_scalar(src, mut p, p.pos)?
+                attach_prop(src, mut p, eid, pp)?
+                have_val = true
+                val_node = eid
+                val_off = item_start_off.to_u32()
+                val_line = item_start_line
+                val_json = false
+                continue
+            }
+        }
+
+        // Explicit `?` entry start in `{...}` or `[...]`.
+        if c == '?' && !is_plain_safe_at(src, p.pos + 1u64, true) && (fk == FK_FSEQ || in_map_start) {
+            if !prop_is_empty(pp) {
+                fail make_err(src, .Syntax, p.pos, "unexpected property before '?' in flow collection")
+            }
+            let q_off: u64 = p.pos
+            p.pos += 1u64
+            if fk == FK_FSEQ {
+                let pid: u32 = push_node(src, mut p, RawNode {
+                    hdr: KIND_MAP | FLAG_FLOW,
+                    aux: 0u32,
+                    start: q_off.to_u32(),
+                    len: 0u32,
+                }, q_off)?
+                push_frame(src, mut p, Frame {
+                    node_idx: pid,
+                    count: 0u32,
+                    indent: p.line_start.to_i32(),
+                    kind_flags: FK_FSEQ_PAIR | FF_IS_EXPLICIT,
+                }, q_off)?
+            } else {
+                fr.kind_flags = FK_FMAP | FF_IS_EXPLICIT
+                p.frames.set(top, fr)
+            }
+            continue
+        }
+
+        // Empty implicit key `:` in `{...}` or `[...]`.
+        if c == ':' && !is_plain_safe_at(src, p.pos + 1u64, true) && (fk == FK_FSEQ || in_map_start) {
+            let c_off: u64 = p.pos
+            p.pos += 1u64
+            if fk == FK_FSEQ {
+                let pid: u32 = push_node(src, mut p, RawNode {
+                    hdr: KIND_MAP | FLAG_FLOW,
+                    aux: 0u32,
+                    start: item_start_off.to_u32(),
+                    len: 1u32,
+                }, c_off)?
+                let eid: u32 = push_empty_scalar(src, mut p, c_off)?
+                if !prop_is_empty(pp) { attach_prop(src, mut p, eid, pp)? }
+                push_frame(src, mut p, Frame {
+                    node_idx: pid,
+                    count: 1u32,
+                    indent: item_start_line.to_i32(),
+                    kind_flags: FK_FSEQ_PAIR | FF_EXPECT_VAL,
+                }, c_off)?
+            } else {
+                let eid: u32 = push_empty_scalar(src, mut p, c_off)?
+                if !prop_is_empty(pp) { attach_prop(src, mut p, eid, pp)? }
+                fr.count += 1u32
+                fr.kind_flags = FK_FMAP | FF_EXPECT_VAL
+                p.frames.set(top, fr)
+            }
+            continue
+        }
+
+        // Nested flow container `[` or `{`.
+        if c == '[' || c == '{' {
+            let sub_seq: bool = c == '['
+            let sub_off: u64 = p.pos
+            let sub_hdr: u32 = (if sub_seq { KIND_SEQ } else { KIND_MAP }) | FLAG_FLOW
+            let sub_idx: u32 = push_node(src, mut p, RawNode {
+                hdr: sub_hdr,
+                aux: 0u32,
+                start: sub_off.to_u32(),
+                len: 0u32,
+            }, sub_off)?
+            if !prop_is_empty(pp) {
+                attach_prop(src, mut p, sub_idx, pp)?
+            }
+            push_frame(src, mut p, Frame {
+                node_idx: sub_idx,
+                count: 0u32,
+                indent: item_start_line.to_i32(),
+                kind_flags: if sub_seq { FK_FSEQ } else { FK_FMAP },
+            }, sub_off)?
+            p.pos = sub_off + 1u64
+            continue
+        }
+
+        // Scalar or alias leaf.
+        let (nid, is_json): (u32, bool) = parse_flow_leaf(src, mut p, block_indent)?
+        if !prop_is_empty(pp) {
+            attach_prop(src, mut p, nid, pp)?
+        }
+        have_val = true
+        val_node = nid
+        val_off = item_start_off.to_u32()
+        val_line = item_start_line
+        val_json = is_json
+    }
+    root_idx
+}

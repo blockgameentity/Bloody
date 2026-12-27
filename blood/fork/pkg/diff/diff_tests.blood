@@ -1,0 +1,1752 @@
+/// Contract, oracle, and edge-case tests for `pkg/diff`: edit scripts, unified diff output and
+/// quoting, `apply_unified` error coordinates across the spare-buffer threshold, SIMD/SWAR fast
+/// paths beside scalar references, anchor and duplicate-heavy fallbacks, dictionary guards,
+/// frontier work budgets, streaming renderers, ABI packing, `edit_match`, and `std` unsigned
+/// `isqrt` (kept here until `std/` adds its own `isqrt` tests).
+namespace diff
+
+// --- helpers -----------------------------------------------------------------------------------
+
+priv fn ed(op: EditOp, a0: u64, al: u64, b0: u64, bl: u64) -> Edit { Edit { op: op, a_start: a0, a_len: al, b_start: b0, b_len: bl } }
+
+priv fn apply_limit_err(base: [u8], patch: [u8], limit: u64) -> Option<PatchError> {
+    try {
+        let _ = apply_unified_with_limit(base, patch, limit)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn apply_err(base: [u8], patch: [u8]) -> Option<PatchError> {
+    try {
+        let _ = apply_unified(base, patch)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn rep(chunk: str, count: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(chunk.len() * count)
+    for _ in 0..count { out.push_str(chunk) }
+    out
+}
+
+priv fn rep_b(byte: u8, count: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.resize(count, byte)
+    out
+}
+
+priv fn cat2(a: [u8], b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out
+}
+
+priv fn cat3(a: [u8], b: [u8], c: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len() + c.len())
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out.push_bytes(c)
+    out
+}
+
+priv fn numbered(prefix: str, from: u64, to: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity((to - from) * (prefix.len() + 6))
+    for i in from..to {
+        out.push_str(prefix)
+        out.push_u64(i)
+        out.push_byte('\n')
+    }
+    out
+}
+
+priv fn spans_eq(a: [MatchSpan], b: [MatchSpan]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].start != b[i].start || a[i].end != b[i].end { return false } }
+    true
+}
+
+priv fn is_ws(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == 11 || c == 12 }
+
+@derive(Copy)
+priv enum CaseFold { Sensitive, Ignore }
+
+@derive(Copy)
+priv enum DocStyle { Plain, Tricky }
+
+priv fn ref_fold(c: u8, fold: CaseFold) -> u8 { if (fold is .Ignore) && c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// `numbered("line ", 0, n)` dropping `% 997`, replacing `% 1499`, and adding after `% 2003`.
+priv fn churned_lines(n: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(n * 12)
+    for i in 0..n {
+        if i % 997 == 0 { continue }
+        out.push_str(if i % 1499 == 0 { "changed " } else { "line " })
+        out.push_u64(i)
+        out.push_byte('\n')
+        if i % 2003 == 0 {
+            out.push_str("added after ")
+            out.push_u64(i)
+            out.push_byte('\n')
+        }
+    }
+    out
+}
+
+priv fn make_trimmed_base() -> (std.bytes.Bytes, std.bytes.Bytes, std.bytes.Bytes, std.bytes.Bytes) {
+    let pre = rep("prefix_line_0123456789_\n", 300)
+    let suf = rep("suffix_line_9876543210_\n", 300)
+    let a = cat3(pre.view_of(), "MID_OLD  X\n", suf.view_of())
+    let b = cat3(pre.view_of(), "mid_old x\n", suf.view_of())
+    (pre, suf, a, b)
+}
+
+priv fn check_edits(label: str, got: [Edit], want: [Edit]) needs { std.r#test.Asserts } {
+    if got.len() != want.len() { std.r#test.fail_msg("$label: ${got.len()} != ${want.len()}") }
+    for k in 0..got.len() { if got[k] != want[k] { std.r#test.fail_msg("$label: edit $k differs") } }
+}
+
+/// Validates script structure via `verify_script` (`differ_tests.blood`) and checks that `stats`
+/// matches the summed line counts per operation.
+priv fn check_script(a: [u8], b: [u8], edits: [Edit]) needs { std.r#test.Asserts } {
+    assert verify_script(a, b, edits)
+    let eq: u64 = 0
+    let del: u64 = 0
+    let add: u64 = 0
+    for e in edits {
+        match e.op {
+            .Equal => eq += e.a_len,
+            .Delete => del += e.a_len,
+            .Insert => add += e.b_len,
+        }
+    }
+    let st = stats(edits)
+    assert st.equal == eq
+    assert st.deleted == del
+    assert st.added == add
+}
+
+priv fn check_roundtrip(a: [u8], b: [u8], ctx: u64) -> Vec<Edit> needs { std.r#test.Asserts } fails { PatchError } {
+    let edits = diff_lines(a, b)
+    check_script(a, b, edits.view_of())
+    let p = format_unified(a, b, "a/file", "b/file", ctx)
+    if a.len() == b.len() && std.bytes.eq(a, b) {
+        assert p.len() == 0
+        assert p.cap() == 0
+    }
+    else { assert std.bytes.eq(apply_unified(a, p.view_of())?.view_of(), b) }
+    edits
+}
+
+priv fn check_err_limits(tag: str, base: [u8], patch: [u8], want: PatchError) needs { std.r#test.Asserts } {
+    let total = base.len() + patch.len()
+    let prev = if total > 0 { total - 1 } else { 0 }
+    for got in [apply_limit_err(base, patch, total), apply_limit_err(base, patch, prev), apply_limit_err(base, patch, 0), apply_err(base, patch)] {
+        if got != .Some(want) {
+            let shown = match got { .Some(e) => std.text.show(e), .None => "Ok" }
+            std.r#test.fail_msg("$tag: got $shown, want ${std.text.show(want)}")
+        }
+    }
+}
+
+priv fn check_ok_limits(tag: str, base: [u8], patch: [u8], want: [u8]) needs { std.r#test.Asserts } fails { PatchError } {
+    let total = base.len() + patch.len()
+    for lim in [total, if total > 0 { total - 1 } else { 0 }, 0u64] {
+        let got = apply_unified_with_limit(base, patch, lim)?
+        if !std.bytes.eq(got.view_of(), want) { std.r#test.fail_msg("$tag (limit $lim): mismatch") }
+    }
+    if !std.bytes.eq(apply_unified(base, patch)?.view_of(), want) { std.r#test.fail_msg("$tag: mismatch") }
+}
+
+priv fn gen_doc_tape(mut t: std.Tape, max_lines: u64, alphabet: u64, style: DocStyle) -> std.bytes.Bytes requires alphabet >= 1 {
+    let tricks = style is .Tricky
+    let n = if max_lines == 0 { 0u64 } else { t.uint_span(0, max_lines) }
+    let out = std.bytes.Bytes.with_capacity(n * 12)
+    for i in 0..n {
+        if tricks && t.pick(5) == 0 {
+            out.push_str(TRICKY_LINES[t.pick(TRICKY_LINES.len())])
+        } else {
+            out.push_byte('L')
+            out.push_u64(t.pick(alphabet))
+        }
+        if i + 1 == n && t.pick(3) == 0 { if t.pick(4) == 0 { out.push_byte('\r') } }
+        else if t.pick(4) == 1 { out.push_str("\r\n") } else { out.push_byte('\n') }
+    }
+    out
+}
+
+priv fn fill_dups(mut t: std.Tape, n: u64, alpha: u64, pfx: str, stride: u64, mut a: std.bytes.Bytes, mut b: std.bytes.Bytes) requires alpha >= 1 && stride >= 1 {
+    for i in 0..n {
+        let k = t.pick(alpha)
+        let k2 = if i % stride == 0 { (k + 1) % alpha } else { k }
+        a.push_str("${pfx}${k}\n")
+        b.push_str("${pfx}${k2}\n")
+    }
+}
+
+priv fn gen_ws_bytes(mut t: std.Tape) -> std.bytes.Bytes {
+    let len = if t.bool() { WS_SEAMS[t.pick(WS_SEAMS.len())] } else { t.uint_span(0, 130) }
+    let out = std.bytes.Bytes.with_capacity(len)
+    for _ in 0..len { out.push_byte(WS_ALPHA[t.pick(WS_ALPHA.len())]) }
+    out
+}
+
+@derive(Copy)
+priv enum HeaderCase { Valid, Perturbed, RandomTokens }
+
+priv fn push_hunk_range(mut out: std.bytes.Bytes, mut t: std.Tape) {
+    if t.bool() {
+        let count: u64 = if t.pick(5) == 0 { 0 } else { t.uint_span(1, 200) }
+        let start: u64 = if count == 0 { t.uint_span(0, 200) } else { t.uint_span(1, 200) }
+        out.push_u64(start)
+        out.push_byte(',')
+        out.push_u64(count)
+    } else {
+        out.push_u64(t.uint_span(1, 200))
+    }
+}
+
+priv fn gen_valid_hunk_header(mut t: std.Tape) -> std.bytes.Bytes {
+    let hdr = std.bytes.Bytes.with_capacity(48)
+    hdr.push_str("@@")
+    for _ in 0..t.uint_span(1, 3) { hdr.push_byte(' ') }
+    hdr.push_byte('-')
+    push_hunk_range(mut hdr, mut t)
+    for _ in 0..t.uint_span(1, 3) { hdr.push_byte(' ') }
+    hdr.push_byte('+')
+    push_hunk_range(mut hdr, mut t)
+    for _ in 0..t.uint_span(1, 3) { hdr.push_byte(' ') }
+    hdr.push_str("@@")
+    let tails: [str; 4] = ["", " fn demo()", "\tsec", " "]
+    hdr.push_str(tails[t.pick(tails.len())])
+    if t.bool() { hdr.push_byte('\r') }
+    hdr.push_byte('\n')
+    hdr
+}
+
+priv fn ref_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn ref_same_without_cr(a: [u8], b: [u8]) -> bool {
+    let sa = std.bytes.Bytes.with_capacity(a.len())
+    let sb = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..a.len() { if a[i] != '\r' { sa.push_byte(a[i]) } }
+    for i in 0..b.len() { if b[i] != '\r' { sb.push_byte(b[i]) } }
+    std.bytes.eq(sa.view_of(), sb.view_of())
+}
+
+/// Scalar oracle matching `normalized` and `same_lines` when `ignore_blank` is false.
+priv fn ref_normalize(d: [u8], o: Options) -> std.bytes.Bytes {
+    let n = d.len()
+    let fold: CaseFold = if o.ignore_case { .Ignore } else { .Sensitive }
+    let out = std.bytes.Bytes.with_capacity(n + 1)
+    if o.space is .Exact {
+        for i in 0..n { out.push_byte(ref_fold(d[i], fold)) }
+        return out
+    }
+    if o.space is .Trailing {
+        let at: u64 = 0
+        while at < n {
+            let nl = at
+            while nl < n && d[nl] != '\n' { nl += 1 }
+            let end = nl
+            while end > at && is_ws(d[end - 1]) { end -= 1 }
+            for i in at..end { out.push_byte(ref_fold(d[i], fold)) }
+            out.push_byte('\n')
+            at = nl + 1
+        }
+        return out
+    }
+    let collapse = o.space is .Change
+    let pending = false
+    for i in 0..n {
+        let c = d[i]
+        if is_ws(c) {
+            pending = collapse
+        } else if c == '\n' {
+            pending = false
+            out.push_byte('\n')
+        } else {
+            if pending {
+                out.push_byte(' ')
+                pending = false
+            }
+            out.push_byte(ref_fold(c, fold))
+        }
+    }
+    if n > 0 && d[n - 1] != '\n' { out.push_byte('\n') }
+    out
+}
+
+/// Scans every byte offset directly without `next_norm_start`, sharing only `norm_match_end` for
+/// single-offset matching so SIMD/lead-byte candidate selection is checked independently.
+priv fn ref_find_normalized(view: [u8], needle: [u8]) -> Vec<MatchSpan> {
+    let out: Vec<MatchSpan> = []
+    if needle.len() == 0 || view.len() == 0 { return out }
+    let at: u64 = 0
+    while at < view.len() {
+        match norm_match_end(view, at, needle) {
+            .Some(end) => {
+                out.push(MatchSpan { start: at, end: end })
+                at = end
+            }
+            .None => at += 1,
+        }
+    }
+    out
+}
+
+priv fn stream_rows(doc: [u8], starts: [u64], tag: str, ink: Ink, pres: Presentation, cap: u64) -> (std.bytes.Bytes, u64) {
+    let out = std.bytes.Bytes.new()
+    let r = Rows.new()
+    let steps: u64 = 0
+    loop {
+        let part = std.bytes.Bytes.new()
+        let done = r.push(mut part, doc, starts, 0, starts.len() - 1, tag, ink, pres, cap)
+        out.push_bytes(part.view_of())
+        steps += 1
+        if done { break }
+    }
+    (out, steps)
+}
+
+priv fn stream_unified(a: [u8], b: [u8], c: Comparison, sec: Section, pres: Presentation, cap: u64) -> (std.bytes.Bytes, u64) {
+    let out = std.bytes.Bytes.new()
+    let u = Unified.new()
+    let steps: u64 = 0
+    loop {
+        let part = std.bytes.Bytes.new()
+        let done = u.push(mut part, a, b, c, sec, 0, pres, cap)
+        out.push_bytes(part.view_of())
+        steps += 1
+        if done { break }
+    }
+    (out, steps)
+}
+
+priv fn check_abi_pair(pa: [u8], pb: [u8], want_runs: u32, want_hunks: u32) needs { std.r#test.Asserts } {
+    let buf: [u8; 4096] = [0; 4096]
+    let ref_buf: [u8; 4096] = [0; 4096]
+    let lpa = split_lines(pa)
+    let lpb = split_lines(pb)
+    let rj = jsdiff_runs(pa, lpa, pb, lpb)
+    assert rj.runs.len().to_u32() == want_runs
+    let nr = pack_runs(rj.runs.view_of(), rj.exact, mut ref_buf)
+    let nl = abi_lines(pa, pb, mut buf)
+    assert nl == nr
+    assert buf[0..nl.to_u64()].eq(ref_buf[0..nr.to_u64()])
+    let jp0 = jsdiff_patch(pa, lpa, pb, lpb, rj.runs.view_of(), BDIFF_FILE_HEADERS, "a", "b", "", "", 0)
+    let nu0 = abi_unified("a", "b", pa, pb, "", "", 0, BDIFF_FILE_HEADERS, mut buf)
+    assert jp0.hunks.to_u32() == want_hunks
+    assert nu0 == jp0.patch.len().to_i64()
+    assert buf[0..nu0.to_u64()].eq(jp0.patch.view_of())
+    let np0 = abi_patch("a", "b", pa, pb, "", "", 0, BDIFF_FILE_HEADERS, mut buf)
+    assert np0 == (16 + jp0.patch.len()).to_i64()
+    assert std.bytes.load_u32_le(buf, 0) == jp0.additions.to_u32()
+    assert std.bytes.load_u32_le(buf, 4) == jp0.deletions.to_u32()
+    assert std.bytes.load_u32_le(buf, 8) == want_hunks
+    assert buf[16..np0.to_u64()].eq(jp0.patch.view_of())
+    let jp4 = jsdiff_patch(pa, lpa, pb, lpb, rj.runs.view_of(), BDIFF_FILE_HEADERS, "a", "b", "", "", 4)
+    let nu4 = abi_unified("a", "b", pa, pb, "", "", 4, BDIFF_FILE_HEADERS, mut buf)
+    assert nu4 == jp4.patch.len().to_i64()
+    assert buf[0..nu4.to_u64()].eq(jp4.patch.view_of())
+    let own: Vec<u8> = []
+    own.push_bytes(pa)
+    let dp = Differ.new(move own)
+    dp.update(pb, .Standard)
+    check_edits("differ vs jsdiff", dp.edits(), rj.runs.view_of())
+}
+
+priv fn check_norm_one(tag: str, view: [u8], needle: [u8], start: u64, end: u64) needs { std.r#test.Asserts } {
+    let got = find_normalized(view, needle)
+    std.r#test.assert_msg(spans_eq(got.view_of(), ref_find_normalized(view, needle).view_of()), "$tag: differs from reference")
+    std.r#test.assert_msg(got.len() == 1, "$tag: len ${got.len()} != 1")
+    std.r#test.assert_msg(got[0].start == start, "$tag: start ${got[0].start} != $start")
+    std.r#test.assert_msg(got[0].end == end, "$tag: end ${got[0].end} != $end")
+}
+
+priv fn push_norm_tok(mut out: std.bytes.Bytes, idx: u64) {
+    if idx < NORM_VALID_TOK.len() { out.push_str(NORM_VALID_TOK[idx]) } else { out.push_byte(NORM_BAD_TOK[idx - NORM_VALID_TOK.len()]) }
+}
+
+@derive(Copy)
+priv struct AnchorMark {
+    priv at: u64
+    priv want: u32
+}
+
+priv fn run_mark_case(second: Option<AnchorMark>, budget: u64, want70: u32) needs { std.r#test.Asserts } {
+    let n: u64 = 140
+    let a = [if i == 70 { (800 + i).to_u32() } else { (i + 1).to_u32() } for i in 0..n]
+    let b = [if i == 70 { (800 + i).to_u32() } else { (i + 300).to_u32() } for i in 0..n]
+    match second {
+        .Some(m) => {
+            a[m.at] = (800 + m.at).to_u32()
+            b[m.at] = (800 + m.at).to_u32()
+        }
+        .None => {}
+    }
+    let todo: Vec<BoxRange> = [BoxRange { a0: 0, a1: n, b0: 0, b1: n, mode: .Standard }]
+    let hist = HistScratch {}
+    let work = Work { steps: budget }
+    let vf: Vec<i32> = []
+    let vb: Vec<i32> = []
+    mark_changes_budgeted(mut a, mut b, mut todo, mut hist, mut work, mut vf, mut vb)
+    assert work.steps == 0
+    assert a[70] == want70
+    assert b[70] == want70
+    match second {
+        .Some(m) => {
+            assert a[m.at] == m.want
+            assert b[m.at] == m.want
+        }
+        .None => {}
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn format_identical_zero_alloc(a: [u8], b: [u8]) -> std.bytes.Bytes { format_unified(a, b, "A", "B", 3) }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn scan_zero_alloc(a: [u8], b: [u8], hdr: [u8], o: Options) -> bool {
+    let _ = is_binary(a)
+    let _ = same_without_cr(a, b)
+    let _ = bytes_eq_inline(a, b)
+    let _ = common_prefix_with_lines(a, b)
+    let _ = hunk_header(hdr, 0, hdr.len())
+    same_lines(a, b, o)
+}
+
+@budget(max_steps: 5_000_000)
+priv fn mark_changes_budgeted(mut a: Vec<u32>, mut b: Vec<u32>, mut todo: Vec<BoxRange>, mut hist: HistScratch, mut work: Work, mut vf: Vec<i32>, mut vb: Vec<i32>) {
+    mark_changes_queue(mut a, mut b, 1000, mut todo, mut hist, mut work, mut vf, mut vb)
+}
+
+@budget(max_steps: 1_000_000_000)
+priv fn find_normalized_linear(view: [u8], needle: [u8]) -> Vec<MatchSpan> { find_normalized(view, needle) }
+
+@budget(max_steps: 1_000_000_000)
+priv fn edit_matches_linear(source: [u8], search: [u8]) -> MatchSet { edit_matches(source, search) }
+
+@budget(max_steps: 200_000_000)
+priv fn find_lines_linear(view: [u8], search: [u8]) -> Vec<MatchSpan> { find_line_occurrences(view, search) }
+
+// --- exact vector tables -----------------------------------------------------------------------
+
+priv const TRICKY_LINES: [str; 8] = ["-- dashed", "++ plussed", "--- header lookalike", "+++ plus lookalike", "@@ -1 +1 @@", "\\ No newline at end of file", "diff --git a/x b/x", ""]
+
+priv const EDGE_SAMPLES: [str; 13] = ["", "\n", "\n\n", "a", "a\n", "b", "b\n", "a\r\n", "a\r", "a\nb", "A\nb", "a\nb\n", "A\nb\n"]
+
+priv const WS_ALPHA: [u8; 16] = ['a', 'z', 'A', 'Z', '@', '[', '`', '{', ' ', '\t', '\r', '\n', 11, 12, 0xc1, 0xe1]
+
+priv const WS_SEAMS: [u64; 13] = [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96, 128]
+
+priv const NORM_VALID_TOK: [str; 12] = ["a", "b", "'", " ", "-", "\u{2018}", "\u{2019}", "\u{2014}", "\u{00a0}", "\u{00e9}", "\u{2192}", "\u{1f600}"]
+
+priv const NORM_BAD_TOK: [u8; 4] = [0xc3, 0xe2, 0xa0, 0xff]
+
+priv const UNIFIED_VECTORS: [(str, str, str, u64, str); 12] = [
+    ("one change", "a\nb\nc\n", "a\nB\nc\n", 3, "--- A\n+++ B\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n"),
+    ("identical", "same\n", "same\n", 3, ""),
+    ("both empty", "", "", 3, ""),
+    ("insert top", "a\n", "x\na\n", 3, "--- A\n+++ B\n@@ -1 +1,2 @@\n+x\n a\n"),
+    ("insert empty", "", "x\n", 0, "--- A\n+++ B\n@@ -0,0 +1 @@\n+x\n"),
+    ("single line", "a\n", "b\n", 0, "--- A\n+++ B\n@@ -1 +1 @@\n-a\n+b\n"),
+    ("zero ctx", "a\nb\nc\n", "a\nB\nc\n", 0, "--- A\n+++ B\n@@ -2 +2 @@\n-b\n+B\n"),
+    ("join ctx 3", "1\n2\n3\n4\n5\n6\n7\n8\n9\n", "1\nX\n3\n4\n5\n6\n7\nY\n9\n", 3, "--- A\n+++ B\n@@ -1,9 +1,9 @@\n 1\n-2\n+X\n 3\n 4\n 5\n 6\n 7\n-8\n+Y\n 9\n"),
+    ("split ctx 1", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n", "1\nX\n3\n4\n5\n6\n7\n8\n9\n10\n11\nY\n", 1, "--- A\n+++ B\n@@ -1,3 +1,3 @@\n 1\n-2\n+X\n 3\n@@ -11,2 +11,2 @@\n 11\n-12\n+Y\n"),
+    ("no nl both", "a\nb", "a\nB", 3, "--- A\n+++ B\n@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+B\n\\ No newline at end of file\n"),
+    ("no nl left", "a\nb", "a\nb\n", 3, "--- A\n+++ B\n@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+b\n"),
+    ("no nl right", "a\nb\n", "a\nb", 3, "--- A\n+++ B\n@@ -1,2 +1,2 @@\n a\n-b\n+b\n\\ No newline at end of file\n"),
+]
+
+priv const BAD_HUNK_HEADERS: [str; 23] = [
+    "@@ -0 +1 @@\n", "@@ -1 +0 @@\n", "@@ -0,1 +1,1 @@\n", "@@ -1,1 +0,1 @@\n", "@@-1 +1 @@\n", "@@\t-1 +1 @@\n",
+    "@@ -1+1 @@\n", "@@ -1 +1@@\n", "@@ -1 +1 @@@\n", "@@ -1 +1 @@junk\n", "@@ -1 +1\n", "@@ -1 +1 @\n",
+    "@@ -1 +1 junk\n", "@@ - +1 @@\n", "@@ -1, +1 @@\n", "@@ -1 +1, @@\n", "@@ -x +1 @@\n",
+    "@@ -1234567890123456789 +1 @@\n", "@@ -1000000000000000000 +1 @@\n", "@@ -18446744073709551616 +1 @@\n",
+    "@@ -1,1000000000000000000 +1 @@\n", "@@ -1 +18446744073709551616 @@\n", "@@ -1 +1,1000000000000000000 @@\n",
+]
+
+priv const PATCH_ERR_VECTORS: [(str, str, PatchError); 48] = [
+    ("", "", .NotAPatch), ("a\n", "not a patch\n", .NotAPatch),
+    ("a\n", "--- a\n--- b\n", .MultiFile(1)),
+    ("a\n", "diff --git a/1 b/1\ndiff --git a/2 b/2\n", .MultiFile(1)),
+    ("a\n", "--- a/1\n+++ b/1\n@@ -1 +1 @@\n-a\n+A\n--- a/2\n+++ b/2\n@@ -1 +1 @@\n-x\n+X\n", .MultiFile(5)),
+    ("a\n", "diff --git a/1 b/1\n--- a/1\n+++ b/1\n@@ -1 +1 @@\n-a\n+A\ndiff --git a/2 b/2\n--- a/2\n+++ b/2\n@@ -1 +1 @@\n-x\n+X\n", .MultiFile(6)),
+    ("-- foo\n", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n--- foo\n+++ bar\n--- a/2\n+++ b/2\n@@ -1 +1 @@\n-x\n+X\n", .MultiFile(5)),
+    ("a\nb\n", "@@ -1 +1 @@\n-a\n+A\n--- a/2\n+++ b/2\n@@ -2 +2 @@\n-b\n+B\n", .MultiFile(3)),
+    ("a\n", "@@ -1 +1 @@\n-a\n+A\n---\tb\n+++\tc\n", .MultiFile(3)),
+    ("a\n", "---\ta/1\n+++\tb/1\n@@ -1 +1 @@\n-a\n+A\n---\ta/2\n+++\tb/2\n@@ -1 +1 @@\n-x\n+X\n", .MultiFile(5)),
+    ("a\n", "@@ -1 +1 @@\n-a\n+A\ndiff --git a/2 b/2\n", .MultiFile(3)),
+    ("a\nb\n", "diff --git a/1 b/1\n@@ -1 +1 @@\n-a\n+A\n--- a/2\n+++ b/2\n@@ -2 +2 @@\n-b\n+B\n", .MultiFile(4)),
+    ("a\n", "--- a\n+++ b\n@@ -1 +1\n-a\n+b\n", .BadHunk(2)),
+    ("a\n", "--- a\n+++ b\n@@ -1 +0 @@\n-a\n+b\n", .BadHunk(2)),
+    ("a\nb\nc\n", "@@ -1,2 +1,2 @@\n-a\n+A\n b\n@@ -2 +2 @@\n-b\n+B\n", .BadHunk(4)),
+    ("a\nb\nc\n", "@@ -2 +2 @@\n-b\n+B\n@@ -1 +1 @@\n-a\n+A\n", .BadHunk(3)),
+    ("a\nb\n", "@@ -1,2 +1,2 @@\n-a\n+A\n", .BadHunk(3)),
+    ("a\nb\n", "@@ -1 +1 @@\n-a\n+A\n b\n", .BadHunk(3)),
+    ("a\nb\n", "@@ -1 +1 @@\n-a\n+A\n-b\n", .BadHunk(3)),
+    ("a\n", "@@ -1 +1 @@\n-a\n+A\n+x\n", .BadHunk(3)),
+    ("a\n", "@@ -1 +1 @@\n\\ stray\n-a\n+A\n", .BadHunk(1)),
+    ("a", "@@ -1 +1 @@\n-a\n\\ No newline at end of file\n\\ stray\n+A\n", .BadHunk(3)),
+    ("a\n", "@@ -1 +1 @@\n-a\n\\nospace\n+A\n", .BadHunk(2)),
+    ("a\n", "@@ -1 +1 @@\n-a\n+b", .BadHunk(2)),
+    ("a\nb\nc\n", "--- a\n+++ b\n@@ -1,2 +1,2 @@\n a\n-b\n+X", .BadHunk(5)),
+    ("a\nb\nc\n", "--- a\n+++ b\n@@ -1,2 +1,2 @@\n a\n-b", .BadHunk(4)),
+    ("a\nb\nc\n", "--- a\n+++ b\n@@ -1,2 +1,2 @@\n-a\n+X\n b", .BadHunk(5)),
+    ("a\n", "--- a\n+++ b\n@@ -1 +1 @@\n-a\n+", .BadHunk(4)),
+    ("a\n\n", "--- a\n+++ b\n@@ -1,2 +1,2 @@\n-a\n+X\n ", .BadHunk(5)),
+    ("a\nb", "--- a\n+++ b\n@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+X", .BadHunk(6)),
+    ("\n", "@@ -1 +1 @@\n\n\\ No newline at end of file\n", .BadHunk(1)),
+    ("a", "@@ -1,1 +1,2 @@\n+x\n\\ No newline at end of file\n+y\n", .BadHunk(3)),
+    ("a\nb\n", "@@ -1,1 +1,1 @@\n-a\n+A\n\\ No newline at end of file\n", .BadHunk(2)),
+    ("one\ntwo\n", "--- a\n+++ b\n@@ -1,1 +1,1 @@\n-one\n+ONE\n\\ No newline at end of file\n", .BadHunk(4)),
+    ("a", "@@ -1,0 +2 @@\n+b\n", .BadHunk(1)),
+    ("first\nsecond", "--- a\n+++ b\n@@ -2,0 +3 @@\n+third\n", .BadHunk(3)),
+    ("a\nb\nc\n", "@@ -1 +1 @@\n-a\n+A\n\\ No newline at end of file\n@@ -3 +3 @@\n-c\n+C\n", .BadHunk(4)),
+    ("one\ntwo\n", "--- a\n+++ b\n@@ -1,2 +1,2 @@\n-one\n+ONE\n\\ No newline at end of file\n two\n", .BadHunk(6)),
+    ("one\ntwo\n", "--- a\n+++ b\n@@ -1,2 +1,2 @@\n-one\n+ONE\n\\ No newline at end of file\n+TWO\n", .BadHunk(6)),
+    ("one\ntwo\n", "--- a\n+++ b\n@@ -1 +1 @@\n-one\n+ONE\n\\ No newline at end of file\n@@ -2 +2 @@\n-two\n+TWO\n", .BadHunk(8)),
+    ("one", "--- a\n+++ b\n@@ -1,1 +1,2 @@\n one\n\\ No newline at end of file\n+two\n", .BadHunk(5)),
+    ("a\n", "@@ -5 +5 @@\n-x\n+y\n", .Mismatch(0)),
+    ("a\n", "@@ -999999999999999999 +1 @@\n-a\n+b\n", .Mismatch(0)),
+    ("a\nb\n", "--- A\n+++ B\n@@ -100 +100 @@\n-x\n+y\n", .Mismatch(2)),
+    ("a\nb\n", "@@ -1,2 +1,2 @@\n a\n-Z\n+B\n", .Mismatch(2)),
+    ("a\n", "@@ -1,2 +1,2 @@\n a\n-b\n+B\n", .Mismatch(2)),
+    ("a\nZ\nc\n", "--- A\n+++ B\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n", .Mismatch(4)),
+    ("a\nb\n", "--- A\n+++ B\n@@ -1,4 +1,4 @@\n a\n b\n c\n-d\n+D\n", .Mismatch(5)),
+]
+
+priv const VALID_PATCH_VECTORS: [(str, str, str, str); 10] = [
+    ("heading", "a\n", "@@ -1 +1 @@ fn demo()\n-a\n+b\n", "b\n"),
+    ("crlf hdr", "a\n", "@@ -1 +1 @@\r\n-a\n+b\n", "b\n"),
+    ("tab hdr", "a\n", "@@ -1 +1 @@\tfn demo()\n-a\n+b\n", "b\n"),
+    ("hdrless", "a\nb\nc\n", "@@ -1 +1 @@\n-a\n+A\n@@ -3 +3 @@\n-c\n+C\n", "A\nb\nC\n"),
+    ("dashed", "-- foo\n", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n--- foo\n+++ bar\n", "++ bar\n"),
+    ("marker eof", "a\nb", "--- a\n+++ b\n@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+X\n\\ No newline at end of file", "a\nX"),
+    ("eof ok", "one\ntwo\n", "--- a\n+++ b\n@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n\\ No newline at end of file\n", "one\nTWO"),
+    ("del nonl", "one", "--- a\n+++ b\n@@ -1,1 +1,2 @@\n-one\n\\ No newline at end of file\n+one\n+two\n", "one\ntwo\n"),
+    ("append ok", "a\n", "--- a\n+++ b\n@@ -1,0 +2 @@\n+b\n", "a\nb\n"),
+    ("blank gap", "head\n\ngap_line_kept\n0123456789012345678901234567890123456789\ntail", "@@ -1,2 +1,2 @@\n-head\n+HEAD\n\n@@ -4,2 +4,2 @@\n-0123456789012345678901234567890123456789\n+abcdefghijklmnopqrstuvwxyzabcdefghijklmn\n-tail\n\\ No newline at end of file\n+TAIL\n\\ No newline at end of file\n", "HEAD\n\ngap_line_kept\nabcdefghijklmnopqrstuvwxyzabcdefghijklmn\nTAIL"),
+]
+
+priv const SAME_LINES_VECTORS: [(str, str, Space, bool, bool); 16] = [
+    ("foo \nbar", "foo\nbar", .Change, false, true), ("foo \n", "foo", .Trailing, false, true),
+    ("foo\n\n", "foo\n", .Trailing, false, false), ("a", "a ", .Trailing, false, true),
+    ("a\n", "a\n ", .All, false, false), (" a\n", "a\n", .Change, false, false),
+    (" a  b\t\n", "ab\n", .All, false, true), ("a\r\n", "a", .Trailing, false, true),
+    ("a\nb\n", "a\nc\n", .Trailing, false, false), (" ", "\t", .Trailing, false, true),
+    ("a \n", "a\t\n", .Trailing, false, true), ("a\r\n", "a \n", .Trailing, false, true),
+    ("a ", "a\t", .Trailing, false, true), ("a  b\n", "a\t b\n", .Trailing, false, false),
+    ("AbC_XyZ\n", "abc_xyz\n", .Exact, false, false), ("AbC_XyZ\n", "abc_xyz\n", .Exact, true, true),
+]
+
+priv const ISQRT_SAMPLES: [(u64, u64); 18] = [
+    (0, 0), (1, 1), (2, 1), (3, 1), (4, 2), (8, 2), (9, 3), (15, 3), (16, 4), (1u64 << 32, 65536), ((1u64 << 32) - 1, 65535),
+    (1u64 << 62, 1u64 << 31), ((1u64 << 62) - 1, (1u64 << 31) - 1), (1u64 << 63, 3_037_000_499),
+    (4_294_967_295u64 * 4_294_967_295 - 1, 4_294_967_294), (4_294_967_295u64 * 4_294_967_295, 4_294_967_295),
+    (4_294_967_295u64 * 4_294_967_295 + 1, 4_294_967_295), (std.u64.MAX, 4_294_967_295),
+]
+
+// --- formatting, headers, and edit shapes ------------------------------------------------------
+
+test "unified diff output matches exact diff -u text, headers, quoting, and raw labels" {
+    for (label, a, b, ctx, want) in UNIFIED_VECTORS {
+        let p = format_unified(a, b, "A", "B", ctx)
+        std.r#test.assert_eq_str(label, p.to_str()?, want)
+    }
+    for s in ["", "same\nsame\n"] {
+        let p = format_identical_zero_alloc(s, s)
+        assert p.len() == 0
+        assert p.cap() == 0
+    }
+    let la = cat2("old_", [0xFFu8])
+    let lb = cat2("new_", [0xFEu8])
+    assert format_unified_raw("a\n", "b\n", la.view_of(), lb.view_of(), 0).view_of().eq(cat3(cat2("--- ", la.view_of()).view_of(), cat2("\n+++ ", lb.view_of()).view_of(), "\n@@ -1 +1 @@\n-a\n+b\n").view_of())
+    assert format_unified("a\n", "b\n", "old", "new", 0).view_of().eq("--- old\n+++ new\n@@ -1 +1 @@\n-a\n+b\n")
+
+    let base = "one\ntwo\nthree\n"
+    let want = "one\nTWO\nthree\n"
+    let p_multi = format_unified(base, want, "a\n--- b", "c", 0)
+    std.r#test.assert_eq_str("quote nl", p_multi.to_str()?, "--- \"a\\n--- b\"\n+++ c\n@@ -2 +2 @@\n-two\n+TWO\n")
+    assert apply_unified(base, p_multi.view_of())?.view_of().eq(want)
+    assert apply_unified(base, format_unified(base, want, "a\ndiff --git x y", "b\n@@ -1 +1 @@\n-one\n+EVIL", 0).view_of())?.view_of().eq(want)
+    let p_ctrl = format_unified(base, want, "a\r--- b", "b\r\n\"q\\s\"\t\x00\x07\x08\x0b\x0c\x7f", 0)
+    std.r#test.assert_eq_str("quote ctrl", p_ctrl.to_str()?, "--- \"a\\r--- b\"\n+++ \"b\\r\\n\\\"q\\\\s\\\"\\t\\000\\a\\b\\v\\f\\177\"\n@@ -2 +2 @@\n-two\n+TWO\n")
+    assert apply_unified(base, p_ctrl.view_of())?.view_of().eq(want)
+
+    let raw_nl = cat3("a\n", [0xFFu8], "--- b")
+    let raw_ok = cat2("plain \"q\" \\s\t", [0xFEu8])
+    let p_raw = format_unified_raw(base, want, raw_nl.view_of(), raw_ok.view_of(), 0)
+    assert apply_unified(base, p_raw.view_of())?.view_of().eq(want)
+    assert p_raw.view_of().eq(cat3("--- \"a\\n\\377--- b\"\n+++ ", raw_ok.view_of(), "\n@@ -2 +2 @@\n-two\n+TWO\n").view_of())
+    let colored = std.bytes.Bytes.new()
+    push_title(mut colored, "--- ", "a\n--- b", true)
+    assert colored.view_of().eq("\x1b[1m--- \"a\\n--- b\"\x1b[0m\n")
+
+    for (line, a_s, a_c, b_s, b_c) in [("@@ -12,3 +12,4 @@ fn context()\n", 12u64, 3u64, 12u64, 4u64), ("@@ -7 +8 @@\n", 7u64, 1u64, 8u64, 1u64), ("@@ -0,0 +1 @@\n", 0u64, 0u64, 1u64, 1u64)] {
+        assert hunk_header(line, 0, line.len()) == .Some(HunkHeader { a_start: a_s, a_count: a_c, b_start: b_s, b_count: b_c })
+    }
+    assert std.text.show(PatchError.NotAPatch).contains("NotAPatch")
+    assert std.text.show(PatchError.BadHunk(1)).contains("BadHunk")
+    assert std.text.show(PatchError.Mismatch(4)).contains("Mismatch")
+    assert std.text.show(PatchError.MultiFile(9)).contains("MultiFile")
+}
+
+test "edit scripts keep exact shape on empty, single-change, moved-block, and merged inputs" {
+    let lines = split_lines("a\nb\n")
+    let empty = split_lines("")
+    assert lines.len() == 2
+    assert lines.hashes.len() == 2
+    assert lines.starts.len() == 3
+    assert empty.len() == 0
+    assert empty.hashes.len() == 0
+    assert empty.starts.len() == 1
+    let e_empty = check_roundtrip("", "", 3)?
+    assert e_empty.len() == 0
+    assert stats(e_empty.view_of()).equal == 0
+    check_edits("ins all", diff_lines("", "a\nb\n").view_of(), [ed(.Insert, 0, 0, 0, 2)])
+    check_edits("del all", diff_lines("a\nb\nc\n", "").view_of(), [ed(.Delete, 0, 3, 0, 0)])
+    check_edits("same", diff_lines("a\nb\n", "a\nb\n").view_of(), [ed(.Equal, 0, 2, 0, 2)])
+    check_edits("ins mid", diff_lines("a\nc\n", "a\nb\nc\n").view_of(), [ed(.Equal, 0, 1, 0, 1), ed(.Insert, 1, 0, 1, 1), ed(.Equal, 1, 1, 2, 1)])
+    check_edits("del mid", diff_lines("a\nb\nc\n", "a\nc\n").view_of(), [ed(.Equal, 0, 1, 0, 1), ed(.Delete, 1, 1, 1, 0), ed(.Equal, 2, 1, 1, 1)])
+    check_edits("replace", diff_lines("a\nb\nc\n", "a\nX\nY\nZ\nc\n").view_of(), [ed(.Equal, 0, 1, 0, 1), ed(.Delete, 1, 1, 1, 0), ed(.Insert, 2, 0, 1, 3), ed(.Equal, 2, 1, 4, 1)])
+    check_edits("rep all", diff_lines("a\nb\nc\n", "X\n").view_of(), [ed(.Delete, 0, 3, 0, 0), ed(.Insert, 3, 0, 0, 1)])
+    check_edits("moved", diff_lines("a\nb\nc\nd\ne\n", "d\ne\na\nb\nc\n").view_of(), [ed(.Insert, 0, 0, 0, 2), ed(.Equal, 0, 3, 2, 3), ed(.Delete, 3, 2, 5, 0)])
+    let e_mid = check_roundtrip("a\nb\nc\nd\n", "a\nB\nc\nd\ne\n", 3)?
+    let st = stats(e_mid.view_of())
+    assert st.deleted == 1
+    assert st.added == 2
+    assert st.equal == 3
+    let raw: Vec<Edit> = [ed(.Insert, 1, 0, 1, 2), ed(.Equal, 1, 0, 3, 0), ed(.Delete, 1, 3, 3, 0)]
+    check_edits("merge zero eq", merge_edits(move raw).view_of(), [ed(.Delete, 1, 3, 1, 0), ed(.Insert, 4, 0, 1, 2)])
+    let hunks = group_hunks(diff_lines("a\nb\nc\n", "a\nB\nc\n").view_of(), std.u64.MAX)
+    assert hunks.len() == 1
+    assert hunks[0].a_start == 1
+    assert hunks[0].a_count == 3
+    assert hunks[0].b_count == 3
+    let e_cr = check_roundtrip("a\r\nb\r\n", "a\nb\n", 3)?
+    let cr_st = stats(e_cr.view_of())
+    assert diff_lines("a\r\nb\r\nc\r\n", "a\r\nB\r\nc\r\n").len() == 4
+    assert cr_st.equal == 0
+    assert cr_st.deleted == 2
+    assert cr_st.added == 2
+    let _ = check_roundtrip("a\nb\nc\nd\ne\n", "d\ne\na\nb\nc\n", 3)?
+    let _ = check_roundtrip("a\nb\nc\n", "a\nB\nc\n", std.u64.MAX)?
+    let _ = check_roundtrip("a\r\nb\r\nc\r\n", "a\r\nB\r\nc\r\n", 3)?
+    let _ = check_roundtrip("-- foo\n", "++ bar\n", 3)?
+    let _ = check_roundtrip("keep\n-- foo\nend\n", "keep\n++ bar\nend\n", 3)?
+    let has_nul: Vec<u8> = b"a\x00b\n"
+    let edge = Vec.filled<u8>(8193, 'x')
+    assert is_binary(has_nul.view_of())
+    assert !is_binary("a\nb\n")
+    assert !is_binary("")
+    assert !is_binary(edge.view_of())
+    edge[8192] = 0
+    assert !is_binary(edge.view_of())
+    edge[8191] = 0
+    assert is_binary(edge.view_of())
+}
+
+// --- round-trip, trimming, and randomized invariants -------------------------------------------
+
+test "all empty, single-line, CRLF, missing-newline, binary, and trimmed pairs round trip" {
+    for a in EDGE_SAMPLES {
+        for b in EDGE_SAMPLES {
+            let _ = check_roundtrip(a, b, 0)?
+            let _ = check_roundtrip(a, b, 3)?
+        }
+    }
+    let bin_a: [u8; 11] = [0, 255, 128, 192, 10, 254, 1, 13, 10, 224, 0]
+    let bin_b: [u8; 10] = [0, 255, 128, 192, 10, 127, 2, 10, 240, 159]
+    let _ = check_roundtrip(bin_a, bin_b, 0)?
+    let _ = check_roundtrip(bin_a, bin_b, 3)?
+    let _ = check_roundtrip(bin_b, bin_a, 3)?
+    let shared = numbered("shared_prefix_or_suffix_line_", 0, 300)
+    let sv = shared.view_of()
+    let p_plus = cat2(sv, "appended_tail\n")
+    let p_nla = cat2(sv, "last_no_nl")
+    let p_nlb = cat2(sv, "last_no_nl\n")
+    let p_pre = cat2("prepended_head\n", sv)
+    let p_ma = cat2(cat3(sv, "same_head_AAA_same_tail\n", sv).view_of(), "eof_no_nl")
+    let p_mb = cat2(cat3(sv, "same_head_BBB_same_tail\n", sv).view_of(), "eof_no_nl")
+    for c in [0u64, 1, 3, std.u64.MAX] {
+        let _ = check_roundtrip(sv, p_plus.view_of(), c)?
+        let _ = check_roundtrip(p_plus.view_of(), sv, c)?
+        let _ = check_roundtrip(p_nla.view_of(), p_nlb.view_of(), c)?
+        let _ = check_roundtrip(p_nlb.view_of(), p_nla.view_of(), c)?
+        let _ = check_roundtrip(p_pre.view_of(), sv, c)?
+        let _ = check_roundtrip(sv, p_pre.view_of(), c)?
+        let _ = check_roundtrip(p_ma.view_of(), p_mb.view_of(), c)?
+    }
+}
+
+test "random line pairs satisfy edit invariants, hunk grouping, LCS, and round trip" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let ctxs: [u64; 7] = [0, 1, 2, 3, 7, 64, std.u64.MAX]
+    for _ in 0..5u64 {
+        for max_lines in [12u64, 24, 80] {
+            for alpha in [2u64, 5, 20] {
+                for style in [DocStyle.Plain, .Tricky] {
+                    let ctx = ctxs[t.pick(ctxs.len())]
+                    let da = gen_doc_tape(mut t, max_lines, alpha, style)
+                    let db = gen_doc_tape(mut t, max_lines, alpha, style)
+                    let av = da.view_of()
+                    let bv = db.view_of()
+                    let edits = check_roundtrip(av, bv, ctx)?
+                    let st = stats(edits.view_of())
+                    let hunks = group_hunks(edits.view_of(), ctx)
+                    if st.added + st.deleted == 0 {
+                        assert hunks.len() == 0
+                    } else {
+                        if ctx == std.u64.MAX { assert hunks.len() == 1 }
+                        let h_add: u64 = 0
+                        let h_del: u64 = 0
+                        let prev_a1: u64 = 0
+                        let prev_b1: u64 = 0
+                        for hi in 0..hunks.len() {
+                            let h = hunks[hi]
+                            let a0 = if h.a_count == 0 { h.a_start } else { h.a_start - 1 }
+                            let b0 = if h.b_count == 0 { h.b_start } else { h.b_start - 1 }
+                            assert h.a_count + h.b_count > 0
+                            if hi > 0 {
+                                assert a0 > prev_a1
+                                assert b0 > prev_b1
+                            }
+                            prev_a1 = a0 + h.a_count
+                            prev_b1 = b0 + h.b_count
+                            let hs = stats(h.edits.view_of())
+                            h_add += hs.added
+                            h_del += hs.deleted
+                        }
+                        assert h_add == st.added
+                        assert h_del == st.deleted
+                    }
+                    if split_starts(av).len() <= 21 && split_starts(bv).len() <= 21 {
+                        assert compare(av, bv, Options { algorithm: .Minimal }, 3).visible_stats(av, bv).equal == lcs_length(av, bv)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- large files, anchors, collisions, and duplicate-heavy fallback ----------------------------
+
+test "large, disjoint, skewed, and moved-block files diff and reapply cleanly" {
+    let big20 = numbered("line ", 0, 20000)
+    let ch20 = churned_lines(20000)
+    let e20 = check_roundtrip(big20.view_of(), ch20.view_of(), 3)?
+    let s20 = stats(e20.view_of())
+    assert s20.deleted == 34
+    assert s20.added == 22
+    assert s20.equal == 19966
+
+    let miss20 = cat2(numbered("line ", 0, 10000).view_of(), numbered("line ", 10001, 20000).view_of())
+    let h20 = group_hunks(diff_prepared(big20.view_of(), split_lines(big20.view_of()), miss20.view_of(), split_lines(miss20.view_of())).view_of(), 3)
+    assert h20.len() == 1
+    assert h20[0].a_start == 9998
+    assert h20[0].a_count == 7
+    assert h20[0].b_count == 6
+
+    let left = numbered("left_", 0, 3500)
+    let right = numbered("right_", 0, 3500)
+    let elr = check_roundtrip(left.view_of(), right.view_of(), 3)?
+    let sd = stats(elr.view_of())
+    assert sd.equal == 0
+    assert sd.deleted == 3500
+    assert sd.added == 3500
+
+    let tail_b = cat3(numbered("tail_", 0, 1100).view_of(), "tail_changed\n", numbered("tail_", 1101, 2200).view_of())
+    let sa = cat2(numbered("head_a_", 0, 10).view_of(), numbered("tail_", 0, 2200).view_of())
+    let sb = cat2(numbered("head_b_", 0, 6500).view_of(), tail_b.view_of())
+    let es = check_roundtrip(sa.view_of(), sb.view_of(), 2)?
+    assert stats(es.view_of()).equal == 2199
+
+    let pa = std.bytes.Bytes.with_capacity(32768)
+    let pb = std.bytes.Bytes.with_capacity(32768)
+    pb.push_str("anchor_1800\n")
+    for i in 0..2400u64 {
+        pa.push_str(if i % 60 == 0 { "anchor_$i\n" } else { "dup_line\n" })
+        if i != 600 && i != 1800 { pb.push_str(if i == 1205 { "inserted_unique\n" } else if i % 60 == 0 { "anchor_$i\n" } else { "dup_line\n" }) }
+    }
+    let _ = check_roundtrip(pa.view_of(), pb.view_of(), 0)?
+    let _ = check_roundtrip(pa.view_of(), pb.view_of(), 3)?
+
+    let ba = numbered("blk_", 0, 1600)
+    let bb = std.bytes.Bytes.with_capacity(48000)
+    for oi in [0u64, 3, 1, 2, 4, 7, 5, 6] { bb.push_bytes(numbered("blk_", oi * 200, (oi + 1) * 200).view_of()) }
+    let ebk = check_roundtrip(ba.view_of(), bb.view_of(), 3)?
+    let sbk = stats(ebk.view_of())
+    assert sbk.equal == 1200
+    assert sbk.deleted == 400
+    assert sbk.added == 400
+
+    // One leading edit, 300 shared lines (658 total >= SYNC_MIN_LINES=512, arms allow_band >= 64),
+    // then 40 unique lines in a vs 16 in b (SYNC_WIN/2 = 12 < 16 < 40 < 48) so find_local_resync
+    // must clamp band_lim to be - j.
+    let ra = std.bytes.Bytes.new()
+    let rb = std.bytes.Bytes.new()
+    ra.push_str("head_a\n")
+    rb.push_str("head_b\n")
+    for i in 0..300u64 {
+        ra.push_str("shared_${i}\n")
+        rb.push_str("shared_${i}\n")
+    }
+    for i in 0..40u64 { ra.push_str("tail_a_${i}\n") }
+    for i in 0..16u64 { rb.push_str("tail_b_${i}\n") }
+    let _ = check_roundtrip(ra.view_of(), rb.view_of(), 3)?
+}
+
+test "forged hash collisions never make distinct lines compare equal" {
+    let l1 = Lines { starts: [0, 2], hashes: [7, 7] }
+    let l2 = Lines { starts: [0, 2], hashes: [7, 7] }
+    assert !l1.same("x\n", 0, l2, "y\n", 0)
+    let a = cat3(cat2("head_a\n", numbered("same_line_", 1, 600).view_of()).view_of(), "collide_LEFT_line\n", cat2(numbered("same_line_", 601, 1199).view_of(), "tail_a\n").view_of())
+    let b = cat3(cat2("head_b\n", numbered("same_line_", 1, 600).view_of()).view_of(), "collide_RGHT_line\n", cat2(numbered("same_line_", 601, 1199).view_of(), "tail_b\n").view_of())
+    let la = split_lines(a.view_of())
+    let lb = split_lines(b.view_of())
+    lb.hashes[600] = la.hashes[600]
+    let edits = diff_prepared(a.view_of(), la, b.view_of(), lb)
+    let st = stats(edits.view_of())
+    assert st.deleted == 3
+    assert st.added == 3
+    assert st.equal == 1197
+    check_script(a.view_of(), b.view_of(), edits.view_of())
+    let ca = rep("aa\n", 1100)
+    let cb = rep("bb\n", 1100)
+    let cla = split_lines(ca.view_of())
+    let clb = split_lines(cb.view_of())
+    for i in 0..cla.len() { cla.hashes[i] = 42 }
+    for j in 0..clb.len() { clb.hashes[j] = 42 }
+    let sc = stats(diff_prepared(ca.view_of(), cla, cb.view_of(), clb).view_of())
+    assert sc.equal == 0
+    assert sc.deleted == 1100
+    assert sc.added == 1100
+}
+
+test "anchor hash table rejects duplicates and separates NoUnique from NoneShared" {
+    let a = std.bytes.Bytes.with_capacity(24000)
+    let b = std.bytes.Bytes.with_capacity(24000)
+    b.push_str("row_100\nrow_200\n")
+    for i in 0..1200u64 {
+        let id = if i == 301 { 300 } else { i }
+        a.push_str("row_$id\n")
+        if i != 301 { b.push_str("row_$i\n") }
+        if i == 200 { b.push_str("row_200\n") }
+    }
+    let la = split_lines(a.view_of())
+    let lb = split_lines(b.view_of())
+    let work = Work { steps: WORK_BUDGET }
+    let pool = AnchorPool {}
+    match find_anchors(a.view_of(), la, b.view_of(), lb, 0, la.len(), 0, lb.len(), mut work, mut pool) {
+        .Found(anchors) => {
+            for k in 0..anchors.len() {
+                assert anchors[k].ai != 100
+                assert anchors[k].ai != 200
+                assert anchors[k].ai != 300
+                assert anchors[k].ai != 301
+            }
+            assert anchors.len() == 1196
+        }
+        .NoneShared | .NoUnique => std.r#test.fail_msg("expected Found anchors"),
+    }
+    let _ = check_roundtrip(a.view_of(), b.view_of(), 0)?
+    let _ = check_roundtrip(a.view_of(), b.view_of(), 3)?
+    let da = cat3(numbered("only_a_", 0, 500).view_of(), "shared_dup\nshared_dup\n", numbered("only_a_", 502, 1100).view_of())
+    let db = cat3(numbered("only_b_", 0, 500).view_of(), "shared_dup\nshared_dup\n", numbered("only_b_", 502, 1100).view_of())
+    let dla = split_lines(da.view_of())
+    let dlb = split_lines(db.view_of())
+    let dw = Work { steps: WORK_BUDGET }
+    assert find_anchors(da.view_of(), dla, db.view_of(), dlb, 0, dla.len(), 0, dlb.len(), mut dw, mut pool) is .NoUnique
+    let _ = check_roundtrip(da.view_of(), db.view_of(), 3)?
+    let xa = numbered("disj_left_", 0, 1100)
+    let xb = numbered("disj_right_", 0, 1100)
+    let xla = split_lines(xa.view_of())
+    let xlb = split_lines(xb.view_of())
+    let xw = Work { steps: WORK_BUDGET }
+    assert find_anchors(xa.view_of(), xla, xb.view_of(), xlb, 0, xla.len(), 0, xlb.len(), mut xw, mut pool) is .NoneShared
+    let ex = check_roundtrip(xa.view_of(), xb.view_of(), 3)?
+    let xs = stats(ex.view_of())
+    assert xs.equal == 0
+    assert xs.deleted == 1100
+    assert xs.added == 1100
+}
+
+test "NoUnique diff_range fallback peels duplicates and clears the ANCHOR_MIN cliff" {
+    let a1 = rep("x\n", 2500)
+    let b1 = rep("y\n", 2500)
+    {
+        let n = b1.len()
+        let s = b1.slice_mut(0, n)
+        s[2500] = 'x'
+    }
+    let e1 = check_roundtrip(a1.view_of(), b1.view_of(), 3)?
+    let s1 = stats(e1.view_of())
+    assert s1.equal == 1
+    assert s1.deleted == 2499
+    assert s1.added == 2499
+    let a2 = rep("a\nb\n", 1500)
+    let b2 = rep("a\nc\n", 1500)
+    let e2 = check_roundtrip(a2.view_of(), b2.view_of(), 3)?
+    let s2 = stats(e2.view_of())
+    assert s2.equal == 1500
+    assert s2.deleted == 1500
+    assert s2.added == 1500
+    let ca = std.bytes.Bytes.with_capacity(14000)
+    let cb = std.bytes.Bytes.with_capacity(14000)
+    for i in 0..1001u64 {
+        ca.push_str("category-${i % 26}\n")
+        cb.push_str("category-${(i * 7) % 26}\n")
+    }
+    let ec = check_roundtrip(ca.view_of(), cb.view_of(), 3)?
+    assert stats(ec.view_of()).equal >= 300
+}
+
+test "NoUnique diff_range fallback preserves unmoved blocks and never starves later ranges" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let a3 = std.bytes.Bytes.with_capacity(64000)
+    let b3 = std.bytes.Bytes.with_capacity(64000)
+    let b4 = std.bytes.Bytes.with_capacity(64000)
+    for i in 0..4000u64 {
+        let k = t.pick(32)
+        let line = "dup_$k: payload\n"
+        a3.push_str(line)
+        if i % 20 == 7 {
+            b3.push_str("dup_${(k + 1) & 31}: payload\n")
+        } else {
+            b3.push_str(line)
+            b4.push_str(line)
+        }
+    }
+    let e3 = check_roundtrip(a3.view_of(), b3.view_of(), 3)?
+    assert stats(e3.view_of()).equal >= 3600
+    let e4 = check_roundtrip(a3.view_of(), b4.view_of(), 3)?
+    let s4 = stats(e4.view_of())
+    assert s4.equal == 3800
+    assert s4.deleted == 200
+    assert s4.added == 0
+
+    let seq_len: u64 = 2500
+    let seq = Vec.with_capacity<u64>(seq_len)
+    for _ in 0..seq_len { seq.push(t.pick(5)) }
+    let ma = std.bytes.Bytes.with_capacity(20000)
+    let mb = std.bytes.Bytes.with_capacity(20000)
+    for i in 0..seq.len() { ma.push_str("msg-${seq[i]}\n") }
+    for i in 600..seq.len() { mb.push_str("msg-${seq[i]}\n") }
+    for i in 0..600u64 { mb.push_str("msg-${seq[i]}\n") }
+    let em = check_roundtrip(ma.view_of(), mb.view_of(), 3)?
+    assert stats(em.view_of()).equal >= 1900
+
+    let ha = std.bytes.Bytes.with_capacity(140000)
+    let hb = std.bytes.Bytes.with_capacity(140000)
+    for _ in 0..2700u64 {
+        let ka = t.pick(32)
+        let kb = t.pick(32)
+        ha.push_str("dup-$ka\n")
+        hb.push_str("dup-$kb\n")
+    }
+    fill_dups(mut t, 9300, 32, "dup-", 20, mut ha, mut hb)
+    let eh = check_roundtrip(ha.view_of(), hb.view_of(), 3)?
+    assert stats(eh.view_of()).equal >= 8500
+
+    let ga = std.bytes.Bytes.with_capacity(50000)
+    let gb = std.bytes.Bytes.with_capacity(50000)
+    ga.push_str("=== HEADER-START ===\n")
+    gb.push_str("=== HEADER-START ===\n")
+    for _ in 0..3000u64 {
+        let ka = t.pick(64)
+        let kb = t.pick(64)
+        ga.push_str("row-$ka\n")
+        gb.push_str("row-$kb\n")
+    }
+    ga.push_str("=== HEADER-MID ===\n")
+    gb.push_str("=== HEADER-MID ===\n")
+    fill_dups(mut t, 900, 64, "row-", 10, mut ga, mut gb)
+    let eg = check_roundtrip(ga.view_of(), gb.view_of(), 3)?
+    assert stats(eg.view_of()).equal >= 750
+}
+
+// --- patch validation and spare-buffer threshold -----------------------------------------------
+
+test "apply_unified rejects malformed patches and agrees across the spare buffer threshold" {
+    assert APPLY_SPARE_LIMIT == 67_108_864
+    for hdr in BAD_HUNK_HEADERS {
+        assert hunk_header(hdr, 0, hdr.len()) is .None
+        check_err_limits(hdr, "a\n", "${hdr}-a\n+b\n", .BadHunk(0))
+    }
+    for non_hdr in ["ab -1 +1 @@\n", "@ -1 +1 @@\n"] {
+        assert hunk_header(non_hdr, 0, non_hdr.len()) is .None
+        check_err_limits(non_hdr, "a\n", non_hdr, .NotAPatch)
+    }
+    for i in 0..PATCH_ERR_VECTORS.len() { check_err_limits("err[$i]", PATCH_ERR_VECTORS[i].0, PATCH_ERR_VECTORS[i].1, PATCH_ERR_VECTORS[i].2) }
+    for (tag, base, patch, want) in VALID_PATCH_VECTORS { check_ok_limits(tag, base, patch, want)? }
+    let row50 = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+    let plus100 = rep("+$row50", 100)
+    let want100 = rep(row50, 100)
+    let hdr = "--- a\n+++ b\n@@ -1,1 +1,101 @@\n head\n"
+    check_ok_limits("grow ok", "head\nmid\ntail\n", cat3(hdr, plus100.view_of(), "@@ -3 +103 @@\n-tail\n+TAIL\n").view_of(), cat3("head\n", want100.view_of(), "mid\nTAIL\n").view_of())?
+    check_err_limits("grow bad", "head\nmid\ntail\n", cat3(hdr, plus100.view_of(), "@@ -3 +103 @@\n-WRONG\n+TAIL\n").view_of(), .Mismatch(105))
+}
+
+test "mutated patches never trap, report in-range line indices, and agree with hunk_header" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let injects: [str; 6] = ["\n--- x\n+++ y\n", "\ndiff --git a/x b/x\n", "\n\\ No newline at end of file\n", "\n\\ stray\n", "\n@@ -0 +1 @@\n", "\n+extra\n"]
+    let tok: [str; 12] = [" ", "\t", "-", "+", ",", "0", "1", "9", "999999999999999999", "x", "@@", "\r"]
+    let repl: [u8; 8] = [0, '\n', '\r', ' ', '-', '+', '@', '\\']
+    let cases: [HeaderCase; 3] = [.Valid, .Perturbed, .RandomTokens]
+    for _ in 0..120u64 {
+        let a = gen_doc_tape(mut t, 12, 4, .Tricky)
+        let b = gen_doc_tape(mut t, 12, 4, .Tricky)
+        let mp = format_unified(a.view_of(), b.view_of(), "a/f", "b/f", t.pick(4))
+        let n = mp.len()
+        match t.pick(6) {
+            0 => if n > 0 {
+                let cut = t.pick(n)
+                mp.truncate(cut)
+            }
+            1 => if n > 0 {
+                let at = t.pick(n)
+                let ch = repl[t.pick(repl.len())]
+                let s = mp.slice_mut(0, n)
+                s[at] = ch
+            }
+            2 => mp.push_str(injects[t.pick(injects.len())]),
+            3 => if n > 1 {
+                let cut = t.pick(n - 1)
+                let tmp = cat3(mp.view_of()[0..cut], injects[t.pick(injects.len())], mp.view_of()[cut..n])
+                mp = move tmp
+            }
+            4 => {
+                let base = a.clone()
+                let bn = base.len()
+                if bn > 0 {
+                    let at = t.pick(bn)
+                    let s = base.slice_mut(0, bn)
+                    s[at] ^= 1
+                }
+                assert apply_err(base.view_of(), mp.view_of()) == apply_limit_err(base.view_of(), mp.view_of(), 0)
+            }
+            _ => if n > 0 && mp.view_of()[n - 1] == '\n' {
+                mp.truncate(n - 1)
+            }
+        }
+        let pv = mp.view_of()
+        let p_lines = split_starts(pv).len() - 1
+        let r = apply_err(a.view_of(), pv)
+        assert r == apply_limit_err(a.view_of(), pv, 0)
+        match r { .Some(.BadHunk(at)) | .Some(.Mismatch(at)) | .Some(.MultiFile(at)) => assert at <= p_lines, .Some(.NotAPatch) | .None => {} }
+        let hcase = cases[t.pick(cases.len())]
+        let hdr = match hcase {
+            .Valid => gen_valid_hunk_header(mut t),
+            .Perturbed => {
+                let h = gen_valid_hunk_header(mut t)
+                let hn = h.len()
+                let body = hn - 1
+                match t.pick(3) {
+                    0 => {
+                        let at = 2 + t.pick(body - 2)
+                        let ch = repl[t.pick(repl.len())]
+                        let s = h.slice_mut(0, hn)
+                        s[at] = if ch == '\n' { 'x' } else { ch }
+                    }
+                    1 => {
+                        let cut = 2 + t.pick(body - 2)
+                        let tmp = cat2(h.view_of()[0..cut], h.view_of()[cut + 1..hn])
+                        h = move tmp
+                    }
+                    _ => {
+                        let cut = 2 + t.pick(body - 1)
+                        let tmp = cat3(h.view_of()[0..cut], tok[t.pick(tok.len())], h.view_of()[cut..hn])
+                        h = move tmp
+                    }
+                }
+                move h
+            }
+            .RandomTokens => {
+                let h = std.bytes.Bytes.with_capacity(32)
+                h.push_str("@@")
+                for _ in 0..t.uint_span(1, 8) { h.push_str(tok[t.pick(tok.len())]) }
+                h.push_byte('\n')
+                move h
+            }
+        }
+        let parsed = hunk_header(hdr.view_of(), 0, hdr.len())
+        if hcase is .Valid { assert parsed is .Some(_) }
+        assert (parsed is .None) == (apply_err("a\n", cat2(hdr.view_of(), "-a\n+b\n").view_of()) == .Some(.BadHunk(0)))
+    }
+}
+
+// --- SIMD, prefix/suffix, sparse, aligned, streaming, ABI, and merge3 --------------------------
+
+test "same_without_cr, same_lines, normalized, and bytes_eq_inline cover byte seams and zero-alloc scans" {
+    let a = rep_b('a', 270)
+    let an = a.len()
+    let b = rep_b('a', an)
+    let bn = b.len()
+    assert same_without_cr(a.view_of(), b.view_of())
+    for off in 0..an {
+        let sa = a.slice_mut(0, an)
+        let sb = b.slice_mut(0, bn)
+        sb[off] = 'b'
+        assert !same_without_cr(sa, sb)
+        sa[off] = '\r'
+        sb[off] = '\r'
+        assert same_without_cr(sa, sb)
+        sb[off] = 'a'
+        assert !same_without_cr(sa, sb)
+        sa[off] = 'a'
+    }
+    let ca = cat2(rep_b('a', 100).view_of(), "\r\nb")
+    let cb = cat2(rep_b('a', 100).view_of(), "\nb")
+    let pad = "abcdefghijklmnopqrstuvwxyz0123456789"
+    assert same_without_cr(ca.view_of(), cb.view_of())
+    assert same_without_cr(cb.view_of(), ca.view_of())
+    assert same_without_cr(cat2(rep_b('\r', 32).view_of(), "\r\nc").view_of(), cat2(rep_b('\r', 32).view_of(), "\nc").view_of())
+    assert same_without_cr("${pad}\r\n${pad}\r", "${pad}\n${pad}")
+    assert !same_without_cr("${pad}\r\nx", "${pad}\ny")
+
+    for (x, y, sp, ic, want) in SAME_LINES_VECTORS { assert same_lines(x, y, Options { space: sp, ignore_case: ic }) == want }
+    let o_tcb = Options { space: .Trailing, ignore_case: true, ignore_blank: true }
+    assert same_lines("${pad}  A\tB \n${pad}", "${pad} a b\n${pad}", Options { space: .Change, ignore_case: true })
+    assert !same_lines("${pad} ab\n", "${pad} a b\n", Options { space: .Change })
+    assert same_lines("A \t\nB\r\n", "a\r\nb \n", o_tcb)
+    assert !same_lines("a \n\nb\t\n", "a\nb\n", o_tcb)
+    assert !compare("A \t\n\nB\r\n", "a\nb \n", o_tcb, 3).changed("A \t\n\nB\r\n", "a\nb \n")
+    assert normalized("AbC_XyZ\n", Options {}).view_of().eq("AbC_XyZ\n")
+    assert normalized("AbC_XyZ\n", Options { ignore_case: true }).view_of().eq("abc_xyz\n")
+
+    let lo_lut: [u8; 10] = ['a', 'z', '@', '[', '`', '{', 0xc1, 'm', 'm', 'm']
+    let hi_lut: [u8; 10] = ['A', 'Z', '@', '[', '`', '{', 0xc1, 'M', 'M', 'M']
+    let ic = Options { ignore_case: true }
+    for len in 0..80u64 {
+        let u = [(33 + (i % 90)).to_u8() for i in 0..len]
+        let v = Vec.with_capacity<u8>(len)
+        v.append_copy(u)
+        assert bytes_eq_inline(u.view_of(), v.view_of())
+        for off in 0..len {
+            v[off] ^= 1
+            assert !bytes_eq_inline(u.view_of(), v.view_of())
+            v[off] ^= 1
+        }
+        let lo = std.bytes.Bytes.with_capacity(len)
+        let hi = std.bytes.Bytes.with_capacity(len)
+        for i in 0..len {
+            lo.push_byte(lo_lut[i % lo_lut.len()])
+            hi.push_byte(hi_lut[i % hi_lut.len()])
+        }
+        assert same_lines(lo.view_of(), hi.view_of(), ic)
+        assert normalized(hi.view_of(), ic).view_of().eq(lo.view_of())
+        if len > 0 {
+            let bad = hi.clone()
+            {
+                let s = bad.slice_mut(0, len)
+                s[len - 1] = 0xe1
+            }
+            let at0 = lo.clone()
+            {
+                let s = at0.slice_mut(0, len)
+                s[0] = '@'
+            }
+            let bk0 = lo.clone()
+            {
+                let s = bk0.slice_mut(0, len)
+                s[0] = '`'
+            }
+            assert !same_lines(lo.view_of(), bad.view_of(), ic)
+            assert !same_lines(at0.view_of(), bk0.view_of(), ic)
+        }
+    }
+    for sp in [Space.Exact, .Trailing, .Change, .All] { for ignore_case in [false, true] { assert scan_zero_alloc(a.view_of(), b.view_of(), "@@ -1,2 +1,2 @@\n", Options { space: sp, ignore_case: ignore_case }) } }
+}
+
+test "same_without_cr, same_lines, normalized, and bytes_eq_inline match scalar references" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _ in 0..80u64 {
+        let ra = gen_ws_bytes(mut t)
+        let rb = if t.bool() {
+            let copy = ra.clone()
+            let cn = copy.len()
+            if cn > 0 {
+                let edits = t.uint_span(1, 3)
+                {
+                    let s = copy.slice_mut(0, cn)
+                    for _ in 0..edits { s[t.pick(cn)] = WS_ALPHA[t.pick(WS_ALPHA.len())] }
+                }
+            }
+            if t.pick(3) == 0 { copy.push_byte(WS_ALPHA[t.pick(WS_ALPHA.len())]) }
+            move copy
+        } else { gen_ws_bytes(mut t) }
+        let av = ra.view_of()
+        let bv = rb.view_of()
+        assert bytes_eq_inline(av, bv) == ref_bytes_eq(av, bv)
+        assert same_without_cr(av, bv) == ref_same_without_cr(av, bv)
+        for sp in [Space.Exact, .Trailing, .Change, .All] {
+            for ignore_case in [false, true] {
+                let o = Options { space: sp, ignore_case: ignore_case }
+                let na = ref_normalize(av, o)
+                let nb = ref_normalize(bv, o)
+                assert normalized(av, o).view_of().eq(na.view_of())
+                assert same_lines(av, bv, o) == std.bytes.eq(na.view_of(), nb.view_of())
+            }
+        }
+    }
+}
+
+test "line_eq_probe, snake, and fused prefix/suffix counters match at every byte seam" {
+    for len in 1..41u64 {
+        let a = rep_b('a', len)
+        let b = rep_b('a', len)
+        let sa: [u64; 2] = [0, len]
+        assert line_eq_probe(a.view_of(), 0, len, b.view_of(), 0, len, len)
+        assert snake(a.view_of(), sa, 0, b.view_of(), sa, 0) == 1
+        for off in 0..len {
+            let mb = b.slice_mut(0, len)
+            mb[off] = 'b'
+            assert snake(a.view_of(), sa, 0, mb, sa, 0) == 0
+            // `line_eq_probe` is exact for `len <= 24`, and probes head/mid/tail 8-byte words above.
+            let probed = len <= 24 || off < 8 || off >= len - 8 || (off >= ((len - 8) >> 1) && off < ((len - 8) >> 1) + 8)
+            if probed { assert !line_eq_probe(a.view_of(), 0, len, mb, 0, len, len) }
+            mb[off] = 'a'
+        }
+    }
+    let base = std.bytes.Bytes.with_capacity(5120)
+    for i in 0..512u64 { base.push_str("abcd${i % 10}efgh\n") }
+    let av = base.view_of()
+    let (p_eq, nl_eq) = common_prefix_with_lines(av, av)
+    assert p_eq == av.len()
+    assert nl_eq == 512
+    for off in [0u64, 1, 9, 10, 15, 16, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 2560, 4863, 4864, 5110, 5118, 5119] {
+        let mb = base.clone()
+        let mn = mb.len()
+        {
+            let sb = mb.slice_mut(0, mn)
+            sb[off] = if sb[off] == 'Z' { 'Y' } else { 'Z' }
+        }
+        let bv = mb.view_of()
+        let (p, nl) = common_prefix_with_lines(av, bv)
+        let pref = snap_prefix_line(av, p)
+        let (suf, snl) = common_suffix_lines_counted(av, bv, pref)
+        assert p == off
+        assert nl == std.bytes.count_byte(av[0..off], '\n')
+        assert suf == common_suffix_lines(av, bv, pref)
+        assert snl == std.bytes.count_byte(av[av.len() - suf..av.len()], '\n')
+        let _ = check_roundtrip(av, bv, 3)?
+    }
+    let _ = check_roundtrip(av, cat3(av[0..2560], "X", av[2560..av.len()]).view_of(), 3)?
+    let long = rep_b('x', 300)
+    let ln = long.len()
+    for p in [0u64, 1, 31, 32, 63, 64, 65, 128, ln - 1, ln] { assert snap_prefix_line(long.view_of(), p) == 0 }
+    let with_nl = long.clone()
+    let wn = with_nl.len()
+    {
+        let s = with_nl.slice_mut(0, wn)
+        s[100] = '\n'
+        s[200] = '\n'
+    }
+    let wv = with_nl.view_of()
+    assert snap_prefix_line(wv, 100) == 0
+    assert snap_prefix_line(wv, 101) == 101
+    assert snap_prefix_line(wv, 200) == 101
+    assert snap_prefix_line(wv, 201) == 201
+    assert snap_prefix_line(wv, wv.len()) == 201
+    assert rewind_lines(wv, 201, 1) == 101
+    assert rewind_lines(wv, 201, 2) == 0
+}
+
+test "sparse_script, aligned, js_exact, and compare match their reference paths" {
+    for extra in [0u64, 1, 3, 12, 25] {
+        let a = numbered("row_", 0, 400)
+        let b = std.bytes.Bytes.with_capacity((400 + extra) * 16)
+        for i in 0..400u64 {
+            b.push_str(if i % 10 == 0 { "mod_$i\n" } else { "row_$i\n" })
+            if i < extra { b.push_str("ins_$i\n") }
+        }
+        let sa = split_starts(a.view_of())
+        let sb = split_starts(b.view_of())
+        let t1: Vec<u32> = []
+        let r1: Vec<u32> = []
+        let e1: Vec<Edit> = []
+        let t2: Vec<u32> = []
+        let e2: Vec<Edit> = []
+        assert sparse_script(a.view_of(), sa.view_of(), b.view_of(), sb.view_of(), mut t1, mut r1, mut e1) == sparse_within(a.view_of(), sa.view_of(), b.view_of(), sb.view_of(), mut t2, mut e2, std.u64.MAX)
+        check_edits("sparse fwd", e1.view_of(), e2.view_of())
+        t1.clear()
+        e1.clear()
+        t2.clear()
+        e2.clear()
+        assert sparse_script(b.view_of(), sb.view_of(), a.view_of(), sa.view_of(), mut t1, mut r1, mut e1) == sparse_within(b.view_of(), sb.view_of(), a.view_of(), sa.view_of(), mut t2, mut e2, std.u64.MAX)
+        check_edits("sparse rev", e1.view_of(), e2.view_of())
+    }
+    let sp_a = numbered("a_row_", 0, 2100)
+    let sp_b = std.bytes.Bytes.with_capacity(28000)
+    for i in 0..2100u64 { sp_b.push_str(if i % 40 == 5 && i < 2000 { "b_row_$i\n" } else { "a_row_$i\n" }) }
+    let sp_sa = split_starts(sp_a.view_of())
+    let sp_sb = split_starts(sp_b.view_of())
+    let sp_tr: Vec<u32> = []
+    let sp_row: Vec<u32> = []
+    let sp_out: Vec<Edit> = []
+    let js_w = JsScratch {}
+    let js_out: Vec<Edit> = []
+    assert sparse_script(sp_a.view_of(), sp_sa.view_of(), sp_b.view_of(), sp_sb.view_of(), mut sp_tr, mut sp_row, mut sp_out)
+    assert stats(sp_out.view_of()).added == 50
+    assert stats(sp_out.view_of()).deleted == 50
+    assert js_exact(sp_a.view_of(), sp_sa.view_of(), sp_b.view_of(), sp_sb.view_of(), mut js_w, mut js_out)
+    check_edits("sparse tagged", sp_out.view_of(), js_out.view_of())
+
+    let jt_a = numbered("j_old_", 0, 60)
+    let jt_b = std.bytes.Bytes.with_capacity(1024)
+    for i in 0..60u64 { jt_b.push_str(if i % 3 == 1 { "j_new_$i\n" } else { "j_old_$i\n" }) }
+    let jt_out: Vec<Edit> = []
+    let jt_sp: Vec<Edit> = []
+    assert js_exact(jt_a.view_of(), split_starts(jt_a.view_of()).view_of(), jt_b.view_of(), split_starts(jt_b.view_of()).view_of(), mut js_w, mut jt_out)
+    assert stats(jt_out.view_of()).added == 20
+    assert stats(jt_out.view_of()).deleted == 20
+    assert js_exact("k1\nk2\nk3\n", split_starts("k1\nk2\nk3\n").view_of(), "k1\nkX\nk3\n", split_starts("k1\nkX\nk3\n").view_of(), mut js_w, mut jt_sp)
+    assert jt_sp.len() == 4
+    assert (jt_sp[1].op is .Delete)
+    assert (jt_sp[2].op is .Insert)
+
+    for (pa, pb) in [("a\nb\nc\n", "a\nX\nc\n"), ("a\na\nc\n", "a\nX\nc\n"), ("a\nb\nb\nc\n", "a\nb\nc\n"), ("a\nb\nc\n", "a\nb\nb\nc\n"), ("a\nb\nc\n", "a\nX\nY\nb\nc\n"), ("a\nX\nY\nc\n", "a\nc\n"), ("a\nb\na\nb\nc\n", "a\nb\nc\n"), ("a\nb\nc\n", "a\nb\nc\n")] {
+        let sa = split_starts(pa)
+        let sb = split_starts(pb)
+        let want: Vec<Edit> = []
+        let work = Work { steps: REPORT_BUDGET }
+        let vf: Vec<i32> = []
+        let vb: Vec<i32> = []
+        class_range(pa, sa.view_of(), pb, sb.view_of(), 0, 0, .Standard, mut want, mut work, mut vf, mut vb)
+        check_edits("aligned", aligned(pa, sa.view_of(), pb, sb.view_of(), 0, 0, .Standard).view_of(), merge_edits(move want).view_of())
+    }
+    let (pre, suf, big_a, big_b) = make_trimmed_base()
+    let av = big_a.view_of()
+    let bv = big_b.view_of()
+    assert !compare(av, bv, Options { space: .Change, ignore_case: true }, 3).changed(av, bv)
+    assert compare(av, bv, Options { ignore_case: true }, 3).changed(av, bv)
+    assert !compare(av, av, Options { space: .All }, 3).changed(av, av)
+    let lo_a = cat3(pre.view_of(), "mid_old_lower\n", suf.view_of())
+    let lo_b = cat3(pre.view_of(), "mid_new_lower\n", suf.view_of())
+    let c_ic = compare(lo_a.view_of(), lo_b.view_of(), Options { ignore_case: true }, 3)
+    let st_lo = c_ic.visible_stats(lo_a.view_of(), lo_b.view_of())
+    assert c_ic.changed(lo_a.view_of(), lo_b.view_of())
+    assert st_lo.added == 1
+    assert st_lo.deleted == 1
+    check_edits("lower ic", c_ic.edits.view_of(), compare(lo_a.view_of(), lo_b.view_of(), Options {}, 3).edits.view_of())
+
+    let cm = compare("u1\nx\nu2\ny\nu3\n", "u1\nz\nu2\nw\nu3\n", Options { algorithm: .Minimal }, 3)
+    let sm = cm.visible_stats("u1\nx\nu2\ny\nu3\n", "u1\nz\nu2\nw\nu3\n")
+    assert cm.changed("u1\nx\nu2\ny\nu3\n", "u1\nz\nu2\nw\nu3\n")
+    assert sm.added == 2
+    assert sm.deleted == 2
+    assert cm.edits.len() == 7
+    assert cm.edits[0] == ed(.Equal, 0, 1, 0, 1)
+    assert cm.edits[3] == ed(.Equal, 2, 1, 2, 1)
+    assert cm.edits[6] == ed(.Equal, 4, 1, 4, 1)
+    let cs = compare("a\nb\n", "b\na\n", Options { algorithm: .Minimal }, 3)
+    let ss = cs.visible_stats("a\nb\n", "b\na\n")
+    assert cs.changed("a\nb\n", "b\na\n")
+    assert ss.added == 1
+    assert ss.deleted == 1
+    assert ss.equal == 1
+}
+
+test "Rows and Unified streaming match single-shot references and finish in one push" {
+    let doc = std.bytes.Bytes.new()
+    for len in [1u64, 7, 16, 31, 32, 33, 48, 63, 64, 65, 96] {
+        for _ in 1..len { doc.push_byte('a') }
+        doc.push_byte('\n')
+    }
+    doc.push_str("tail_no_nl")
+    let ds = split_starts(doc.view_of())
+    let (full, full_steps) = stream_rows(doc.view_of(), ds.view_of(), "+", .Added, Presentation {}, std.u64.MAX)
+    assert full_steps == 1
+    for cap in [1u64, 5, 32, 64, 128, 512] {
+        let (got, _) = stream_rows(doc.view_of(), ds.view_of(), "+", .Added, Presentation {}, cap)
+        assert got.view_of().eq(full.view_of())
+    }
+    let ra = "keep\nold\tline\ntail_a"
+    let rb = "keep\nnew\tline\ntail_b"
+    let ras = split_starts(ra)
+    let (fr, fr_steps) = stream_rows(ra, ras.view_of(), "-", .Removed, Presentation { expand_tabs: true }, std.u64.MAX)
+    assert fr_steps == 1
+    let (cr, rs) = stream_rows(ra, ras.view_of(), "-", .Removed, Presentation { expand_tabs: true }, 1)
+    assert rs > 1
+    assert cr.view_of().eq(fr.view_of())
+    let cmp = compare(ra, rb, Options {}, 1)
+    let at: u64 = 0
+    let .Some(sec) = cmp.next(ra, rb, 1, mut at) else {
+        std.r#test.fail_msg("expected diff section")
+        return
+    }
+    let (fu, fu_steps) = stream_unified(ra, rb, cmp, sec, Presentation {}, std.u64.MAX)
+    assert fu_steps == 1
+    let (cu, us) = stream_unified(ra, rb, cmp, sec, Presentation {}, 2)
+    assert us > 1
+    assert cu.view_of().eq(fu.view_of())
+    let ca = "k1\nk2\nk3\nold1\nold2\n"
+    let cb = "k1\nk2\nk3\nnew1\nnew2\n"
+    let ccmp = compare(ca, cb, Options {}, 3)
+    let cat: u64 = 0
+    let .Some(csec) = ccmp.next(ca, cb, 3, mut cat) else {
+        std.r#test.fail_msg("expected colored diff section")
+        return
+    }
+    let (co, co_steps) = stream_unified(ca, cb, ccmp, csec, Presentation { color: true }, std.u64.MAX)
+    assert co_steps == 1
+    let cs = co.to_str()?
+    assert cs.contains(" k1\n k2\n k3\n")
+    assert cs.contains("\x1b[31m-old1\x1b[0m\n")
+}
+
+test "Differ and ABI fast paths match jsdiff and pack_runs across trimmed and truncated buffers" {
+    let small: [u8; 20] = [0; 20]
+    assert abi_unified("f", "f", "same\n", "same\n", "", "", 3, 0, mut small) == 1
+    assert small[0] == '\n'
+    assert abi_lines("same\ntwo", "same\ntwo", mut small) == 56
+    assert std.bytes.load_u32_le(small, 0) == 1
+    assert std.bytes.load_u32_le(small, 4) == 1
+    assert abi_patch("a", "b", "x\n", "y\n", "", "", 3, BDIFF_FILE_HEADERS, mut small) > 20
+    assert std.bytes.load_u32_le(small, 0) == 1
+    assert std.bytes.load_u32_le(small, 4) == 1
+
+    let (pre, suf, big_a, big_b) = make_trimmed_base()
+    let av = big_a.view_of()
+    let bv = big_b.view_of()
+    let big_d = cat2(av, "tail_extra")
+    let owned: Vec<u8> = []
+    owned.push_bytes(av)
+    let dr = Differ.new(move owned)
+    dr.update(av, .Standard)
+    assert dr.edits().len() == 1
+    assert (dr.edits()[0].op is .Equal)
+    dr.update(bv, .Standard)
+    assert dr.edits().len() == 4
+    assert (dr.edits()[1].op is .Delete)
+    assert (dr.edits()[2].op is .Insert)
+    dr.update(big_d.view_of(), .Standard)
+    assert dr.edits().len() == 2
+    assert (dr.edits()[1].op is .Insert)
+
+    let buf: [u8; 4096] = [0; 4096]
+    let ref_buf: [u8; 4096] = [0; 4096]
+    assert abi_lines(av, av, mut buf) == 56
+    assert std.bytes.load_u32_le(buf, 4) == 1
+    assert abi_lines(av, bv, mut buf) == 176
+    assert std.bytes.load_u32_le(buf, 4) == 1
+    let la_b = split_lines(av)
+    let lb_b = split_lines(bv)
+    let rjb = jsdiff_runs(av, la_b, bv, lb_b)
+    let jpb = jsdiff_patch(av, la_b, bv, lb_b, rjb.runs.view_of(), BDIFF_FILE_HEADERS, "a", "b", "", "", 2)
+    let n_uni = abi_unified("a", "b", av, bv, "", "", 2, BDIFF_FILE_HEADERS, mut buf)
+    assert n_uni == jpb.patch.len().to_i64()
+    assert buf[0..n_uni.to_u64()].eq(jpb.patch.view_of())
+    let n_rb = pack_runs(rjb.runs.view_of(), rjb.exact, mut ref_buf)
+    assert abi_lines(av, bv, mut buf) == n_rb
+    assert buf[0..n_rb.to_u64()].eq(ref_buf[0..n_rb.to_u64()])
+    let col = cat3(pre.view_of(), "suffix_line_9876543210_\n", suf.view_of())
+    let rjc = jsdiff_runs(av, split_lines(av), col.view_of(), split_lines(col.view_of()))
+    let n_rc = pack_runs(rjc.runs.view_of(), rjc.exact, mut ref_buf)
+    assert abi_lines(av, col.view_of(), mut buf) == n_rc
+    assert buf[0..n_rc.to_u64()].eq(ref_buf[0..n_rc.to_u64()])
+
+    let pp = rep("p\n", 2048)
+    let a1 = cat2(pp.view_of(), "x\n")
+    let b1 = cat2(pp.view_of(), "z\nx\nx\n")
+    let a2 = cat2(pp.view_of(), "x\ny\n")
+    let b2 = cat2(pp.view_of(), "z\nx\nx\ny\n")
+    let a3 = cat2(pp.view_of(), "x")
+    let b3 = cat2(pp.view_of(), "z\nx\nx")
+    let b4 = cat2(pp.view_of(), "z\nw\nx\n")
+    check_abi_pair(a1.view_of(), b1.view_of(), 4, 2)
+    check_abi_pair(b1.view_of(), a1.view_of(), 4, 2)
+    check_abi_pair(a2.view_of(), b2.view_of(), 5, 2)
+    check_abi_pair(b2.view_of(), a2.view_of(), 5, 2)
+    check_abi_pair(a3.view_of(), b3.view_of(), 3, 1)
+    check_abi_pair(b3.view_of(), a3.view_of(), 3, 1)
+    check_abi_pair(a1.view_of(), b4.view_of(), 3, 1)
+    check_abi_pair(b4.view_of(), a1.view_of(), 3, 1)
+}
+
+test "merge_lines_3way resolves disjoint edits cleanly and formats Zdiff3 conflicts" {
+    let m1 = merge_lines_3way("a\nb\nc\n", "X\nb\nc\n", "a\nb\nY\n", Merge3Options {})
+    let m2 = merge_lines_3way("a\nb\nc\n", "a\nb\nY\n", "X\nb\nc\n", Merge3Options {})
+    let mz = merge_lines_3way("h\nbase\nt", "h\nours\nt", "h\ntheirs\nt", Merge3Options { style: .Zdiff3, ours_label: "ours", base_label: "base", theirs_label: "theirs" })
+    assert m1.conflicts == 0
+    assert m1.bytes.view_of().eq("X\nb\nY\n")
+    assert m2.conflicts == 0
+    assert m2.bytes.view_of().eq("X\nb\nY\n")
+    assert mz.conflicts == 1
+    assert mz.bytes.view_of().eq("h\n<<<<<<< ours\nours\n||||||| base\nbase\n=======\ntheirs\n>>>>>>> theirs\nt")
+}
+
+// --- dictionary guards and frontier work budget ------------------------------------------------
+
+test "dictionary indexing guards invalid inputs and shrinks active_cap on reuse" {
+    let e8: [u8; 0] = []
+    let es: [u64; 0] = []
+    let zs: [u64; 1] = [0]
+    let short: [u32; 1] = [1]
+    let starts: [u64; 3] = [0, 2, 4]
+    let left: Vec<u32> = []
+    let right: Vec<u32> = []
+    let dict = Dictionary { slots: [], items: [] }
+    index_into_dict(e8, es, mut left, mut dict)
+    assert dict.items.len() == 0
+    assert left.len() == 0
+    index_into_dict("a\nb\n", starts, mut left, mut dict)
+    assert dict.items.len() == 2
+    assert left.len() == 2
+    index_into_dict_small(e8, es, mut left, mut dict)
+    assert dict.items.len() == 0
+    assert dict.small.len() == 0
+    assert dict.slots.len() == 0
+    assert !probe_classes(mut dict, e8, es, "a\nb\n", starts, left.view_of(), mut right)
+    assert right.len() == 0
+    assert !probe_classes(mut dict, e8, zs, e8, es, left.view_of(), mut right)
+    assert right.len() == 0
+    left.clear()
+    index_into_dict("a\nb\n", starts, mut left, mut dict)
+    assert !probe_classes(mut dict, "a\nb\n", starts, "a\nb\n", starts, short, mut right)
+    assert right.len() == 0
+    assert !probe_classes_small(mut dict, "a\nb\n", es, "a\nb\n", starts, left.view_of(), mut right)
+    assert !probe_classes_small(mut dict, "a\nb\n", starts, "a\nb\n", es, left.view_of(), mut right)
+    assert !probe_classes_small(mut dict, "a\nb\n", starts, "a\nb\n", starts, short, mut right)
+    let wide = Dictionary { slots: Vec.filled<u64>(4, 0), small: [], items: [Class { line: 0, len: 2, left: 1, right: 0 }] }
+    assert !probe_classes(mut wide, "a\nb\n", starts, "a\nb\n", starts, short, mut right)
+    wide.slots[0] = (1u64 << 32) | 1
+    grow_to(mut wide, 0)
+    assert wide.slots.len() == 4
+
+    let d2 = Dictionary { slots: [], items: [] }
+    let d_big = numbered("dict_big_", 0, 500)
+    let d_sm = numbered("dict_sm_", 0, 20)
+    let d_pr = cat2(d_sm.view_of(), "dict_big_42\n")
+    let dl: Vec<u32> = []
+    let dr: Vec<u32> = []
+    index_into_dict(d_big.view_of(), split_starts(d_big.view_of()).view_of(), mut dl, mut d2)
+    assert d2.active_cap == 1024
+    assert d2.small.len() == 1024
+    dl.clear()
+    let d_sm_s = split_starts(d_sm.view_of())
+    index_into_dict(d_sm.view_of(), d_sm_s.view_of(), mut dl, mut d2)
+    assert d2.active_cap == 64
+    assert d2.small.len() == 1024
+    assert probe_classes(mut d2, d_sm.view_of(), d_sm_s.view_of(), d_pr.view_of(), split_starts(d_pr.view_of()).view_of(), dl.view_of(), mut dr)
+    assert dl.len() == 20
+    assert dr.len() == 21
+    assert dr[20] == 0
+    for k in 0..dl.len() {
+        assert dr[k] == dl[k]
+        assert dl[k] != 0
+    }
+    index_into_dict("", es, mut dl, mut d2)
+    assert d2.active_cap == 0
+}
+
+test "Standard-mode compaction prunes noise while keeping frequent runs" {
+    // `prune_noise` promotes a substantial frequent run to `KEEP` and leaves an isolated frequent line as `FREQUENT`.
+    let solo = Vec.filled<u8>(30, DROP)
+    solo[15] = FREQUENT
+    let solo_n = solo.len()
+    let solo_s = solo.slice_mut(0, solo_n)
+    prune_noise(mut solo_s)
+    assert solo[15] == FREQUENT
+    let run = Vec.filled<u8>(30, DROP)
+    for k in 10..15u64 { run[k] = FREQUENT }
+    let run_n = run.len()
+    let run_s = run.slice_mut(0, run_n)
+    prune_noise(mut run_s)
+    for k in 10..15u64 { assert run[k] == KEEP }
+}
+
+test "mark_changes_queue charges histogram splits against work budget with saturation" {
+    run_mark_case(.None, 300, 870)
+    run_mark_case(.Some(AnchorMark { at: 105, want: 0 }), 10, 870)
+    run_mark_case(.None, 0, 0)
+}
+
+// --- edit_match --------------------------------------------------------------------------------
+
+test "edit_match handles endings, UTF-8 keys, alignment limits, and KMP fallback edges" {
+    assert expand_endings("a\r\nb\n\nlast", .Crlf).view_of().eq("a\r\r\nb\r\n\r\nlast")
+    assert expand_endings("a\r\nb\n", .Lf).view_of().eq("a\r\nb\n")
+    assert expand_endings("plain", .Crlf).view_of().eq("plain")
+    assert expand_endings("", .Lf).len() == 0
+    assert edit_apply("a\r\nb\r\n", "zzz\n", "q\n", true).view_of().eq("a\r\nb\r\n")
+    assert edit_apply("a\r\nb\r\n", "a\r\nz\r\n", "q\n", false).view_of().eq("a\r\nb\r\n")
+    let buf = cat2(rep_b('a', 63).view_of(), "\r\nend")
+    let (ks, kk) = line_keys(buf.view_of())
+    let al = align_lines("a\r\nb\nc\r\n", split_region("a\r\nb\nc\r\n"), "a\nx\nb\nc\n", split_replacement("a\nx\nb\nc\n"))
+    assert ending_of(buf.view_of(), .Lf) is .Crlf
+    assert ks.len() == 3
+    assert ks[0] == 0
+    assert ks[1] == 65
+    assert ks[2] == 68
+    assert kk[0] == key_hash(buf.view_of(), 0, 63)
+    assert kk[1] == key_hash("end", 0, 3)
+    assert al.len() == 5
+    assert al[0] == 0
+    assert al[1] == -1
+    assert al[2] == 1
+    assert al[3] == 2
+    assert !key_same([0xc3u8], 0, 1, [0xc3u8, 0x83], 0, 2)
+    assert !key_same([0xc3u8, 0x83], 0, 2, [0xc3u8], 0, 1)
+    assert key_same([0xc3u8], 0, 1, [0xc3u8], 0, 1)
+    assert key_same([0xc3u8, 0x83], 0, 2, [0xc3u8, 0x83], 0, 2)
+    assert !key_same([0xe9u8], 0, 1, [0xc3u8, 0xa9], 0, 2)
+    assert key_same([0xe2u8, 0x80, 0x98], 0, 3, [0x27u8], 0, 1)
+    assert key_same([0xc2u8, 0xa0, 0x78], 0, 3, [0x20u8, 0x78], 0, 2)
+    assert !key_same([0xa0u8], 0, 1, [], 0, 0)
+    assert key_same([0xc2u8, 0xa0], 0, 2, [], 0, 0)
+    let pair: [u8; 2] = [0xc3, 0xa9]
+    let nb4: [u8; 4] = [0; 4]
+    let nb1: [u8; 1] = [0; 1]
+    assert key_same(pair, 0, 1, pair, 0, 1)
+    assert normalize_into(pair, 0, 1, mut nb4, 4) == .Some(1)
+    assert nb4[0] == 0xc3
+    assert normalize_into(pair, 0, 1, mut nb1, 1) is .Some(1)
+    assert key_hash(pair, 0, 1) == key_hash([0xc3u8], 0, 1)
+
+    let before_buf = cat2(rep("a\n", 1999).view_of(), "a")
+    let after_buf = cat2(rep("a\n", 1998).view_of(), "a")
+    let br = split_region(before_buf.view_of())
+    let ar = split_region(after_buf.view_of())
+    assert br.starts.len() == 2000
+    assert ar.starts.len() == 1999
+    let aligned_ids = align_lines(before_buf.view_of(), br, after_buf.view_of(), ar)
+    assert aligned_ids.len() == 1999
+    assert aligned_ids[0] == -1
+    assert aligned_ids[1998] == -1
+
+    assert find_normalized("", "a").len() == 0
+    assert find_normalized("a", "").len() == 0
+    assert find_normalized("a", "ab").len() == 0
+    let qv = cat2(rep("\u{2018}", 200).view_of(), "b")
+    let qn = cat2(rep_b(0x27, 100).view_of(), "b")
+    check_norm_one("quote", qv.view_of(), qn.view_of(), 300, 601)
+    let qem = edit_matches(qv.view_of(), qn.view_of())
+    assert qem.tier == .Unicode
+    assert qem.spans.len() == 1
+    assert qem.spans[0].start == 300
+    assert qem.spans[0].end == 601
+    assert find_normalized(qv.view_of(), cat2(rep("\u{2018}", 50).view_of(), "b").view_of()).len() == 0
+    let sn = cat2(rep_b('a', 100).view_of(), "b")
+    let sv = cat3(sn.view_of(), rep_b('a', 250).view_of(), "b")
+    let sgot = find_normalized(sv.view_of(), sn.view_of())
+    assert spans_eq(sgot.view_of(), ref_find_normalized(sv.view_of(), sn.view_of()).view_of())
+    assert sgot.len() == 2
+    assert sgot[0].start == 0
+    assert sgot[0].end == 101
+    assert sgot[1].start == 251
+    assert sgot[1].end == 352
+    check_norm_one("mixed", cat2(rep("\u{2018}a\u{2014}\u{00a0}", 80).view_of(), "z").view_of(), cat2(rep("'a- ", 30).view_of(), "z").view_of(), 450, 721)
+    check_norm_one("2/4-byte", cat2(rep("\u{00e9}", 120).view_of(), "\u{1f600}").view_of(), cat2(rep("\u{00e9}", 50).view_of(), "\u{1f600}").view_of(), 140, 244)
+    check_norm_one("0xe2 lead", cat3(rep("\u{2192}", 120).view_of(), "\u{2018}", cat2(rep("\u{2192}", 50).view_of(), "b").view_of()).view_of(), cat2(rep("\u{2192}", 50).view_of(), "b").view_of(), 363, 514)
+    check_norm_one("bad tail", cat3(rep_b('a', 100).view_of(), [0xe2u8, 0xff], cat2(rep_b('a', 200).view_of(), "b").view_of()).view_of(), cat2(rep_b('a', 80).view_of(), "b").view_of(), 222, 303)
+    let lead_n = cat2(rep_b('a', 100).view_of(), [0xc3u8])
+    let lead_v = cat2(rep_b('a', 300).view_of(), [0xc3u8, 0xa9])
+    assert find_normalized(lead_v.view_of(), lead_n.view_of()).len() == 0
+    assert ref_find_normalized(lead_v.view_of(), lead_n.view_of()).len() == 0
+    check_norm_one("lone 0xc3", cat2(rep_b('a', 300).view_of(), [0xc3u8, ' ']).view_of(), lead_n.view_of(), 200, 301)
+    check_norm_one("cont nbsp", cat3(rep_b(0xa0, 200).view_of(), [0xc2u8], cat2(rep_b(0xa0, 50).view_of(), "x").view_of()).view_of(), cat2(rep_b(0xa0, 50).view_of(), "x").view_of(), 201, 252)
+    let k1: Vec<MatchSpan> = []
+    find_normalized_kmp("\u{2018}a\u{2018}a\u{2018}a\u{2018}b", 0, "'a'a'b", mut k1)
+    let k2: Vec<MatchSpan> = []
+    find_normalized_kmp("\u{2018}a\u{2018}a\u{2018}a\u{2018}a", 0, "'a'a", mut k2)
+    assert k1.len() == 1
+    assert k1[0].start == 4
+    assert k1[0].end == 16
+    assert k2.len() == 2
+    assert k2[0].start == 0
+    assert k2[0].end == 8
+    assert k2[1].start == 8
+    assert k2[1].end == 16
+
+    // 8+ byte ASCII mismatch must terminate and return None in norm_match_end_work.
+    assert norm_match_end("abcdefghij", 0, "abcdefgXij") is .None
+    assert norm_match_end("abcdefghij", 0, "abcdefghij") == .Some(10)
+}
+
+test "find_normalized matches naive search on random typographic and malformed UTF-8" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _ in 0..100u64 {
+        let view = std.bytes.Bytes.with_capacity(128)
+        let needle = std.bytes.Bytes.with_capacity(64)
+        let ntok = NORM_VALID_TOK.len() + NORM_BAD_TOK.len()
+        if t.pick(4) == 0 {
+            let vt = t.pick(ntok)
+            let nt = t.pick(ntok)
+            for _ in 0..t.uint_span(16, 40) { push_norm_tok(mut view, vt) }
+            push_norm_tok(mut view, t.pick(ntok))
+            for _ in 0..t.uint_span(4, 20) { push_norm_tok(mut needle, nt) }
+            push_norm_tok(mut needle, t.pick(ntok))
+        } else {
+            for _ in 0..t.uint_span(0, 36) { push_norm_tok(mut view, t.pick(ntok)) }
+            for _ in 0..t.uint_span(0, 12) { push_norm_tok(mut needle, t.pick(ntok)) }
+        }
+        assert spans_eq(find_normalized(view.view_of(), needle.view_of()).view_of(), ref_find_normalized(view.view_of(), needle.view_of()).view_of())
+    }
+}
+
+test "find_normalized and find_line_occurrences stay linear and preserve empty-last-line adjacency" {
+    let rep_n = cat2(rep_b('a', 100000).view_of(), "b")
+    let miss = edit_matches_linear(cat2(rep_b('a', 200000).view_of(), "\u{2019}").view_of(), rep_n.view_of())
+    let hits = find_normalized_linear(cat2(rep_b('a', 200000).view_of(), "b\u{2019}").view_of(), rep_n.view_of())
+    let lh = find_lines_linear(rep("a\n", 10000).view_of(), rep("a \n", 5000).view_of())
+    let no_nl = find_line_occurrences("a\na\na\na\na\na\na\na\na\na", "a \na \na \na \na \n")
+    let adj_t = find_line_occurrences("\n\n\n\n\n\n\n\n\n", "\n\n\n\n\n")
+    assert miss.tier == .None
+    assert miss.spans.len() == 0
+    assert hits.len() == 1
+    assert hits[0].start == 100000
+    assert hits[0].end == 200001
+    assert lh.len() == 2
+    assert lh[0].start == 0
+    assert lh[0].end == 10000
+    assert lh[1].start == 10000
+    assert lh[1].end == 20000
+    assert find_line_occurrences("hello\nworld\n", "missing_line\n").len() == 0
+    assert no_nl.len() == 1
+    assert no_nl[0].start == 0
+    assert no_nl[0].end == 10
+    assert adj_t.len() == 1
+    assert adj_t[0].start == 0
+    assert adj_t[0].end == 5
+    for (view, search, s0, e0, s1, e1) in [("\n\n\n\n\n\n\n\n\n", "\n\n\n\n ", 0u64, 4u64, 4u64, 8u64), ("\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n", "\n\n\n\n ", 0u64, 8u64, 8u64, 16u64), ("a\na\na\na\na\na\na\na\na\na\n", "a\na\na\na\na ", 0u64, 9u64, 10u64, 19u64)] {
+        let g = find_line_occurrences(view, search)
+        assert g.len() == 2
+        assert g[0].start == s0
+        assert g[0].end == e0
+        assert g[1].start == s1
+        assert g[1].end == e1
+    }
+}
+
+// --- std unsigned isqrt (retained until `std/` adds its own `isqrt` tests) ---------------------
+
+test "std unsigned isqrt returns floor(sqrt(n)) without overflow up to MAX" {
+    for n in 0..256u64 {
+        let r = std.u8.isqrt(n.to_u8()).to_u64()
+        assert r * r <= n
+        assert (r + 1) * (r + 1) > n
+        assert std.u64.isqrt(n) == r
+    }
+    for n in 0..65536u64 {
+        let r = std.u16.isqrt(n.to_u16()).to_u64()
+        assert r * r <= n
+        assert (r + 1) * (r + 1) > n
+    }
+    assert std.u32.isqrt(0) == 0
+    assert (0xFFFF_FFFFu32).isqrt() == 65535
+    assert std.u32.isqrt(65535u32 * 65535) == 65535
+    assert std.u32.isqrt(65535u32 * 65535 - 1) == 65534
+    for (n, want) in ISQRT_SAMPLES { assert std.u64.isqrt(n) == want }
+    assert (std.u64.MAX).isqrt() == 4_294_967_295
+}

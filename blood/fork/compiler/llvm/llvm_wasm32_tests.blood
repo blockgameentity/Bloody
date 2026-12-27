@@ -1,0 +1,2259 @@
+/// Outside-judge Wasm32 LLVM IR spine verification (`compiler/llvm` Track 1):
+/// - `PtrWidth.B32` layouts (`str`/`buf` 24B, `slice`/fat `view` 16B, `fn`/closure 8B, thin `view`/`RuntimeCell` 4B)
+/// - Zero-padding 32-bit `str` representation `{ ptr, i32, i64, i64 }` surviving `-O3` SROA across `0..30`B strings
+/// - 32-bit `ConstBlob` pointer relocation stride (`+ 4`), `[4 x i8]` handle padding, and recursive enum `Cell` globals
+/// - `SimdIsa.WasmSimd128` (`@llvm.wasm.swizzle`, 16-lane `@llvm.wasm.bitmask.v16i8` chunking, scalar SHA-256)
+///   disassembled with `llvm-objdump-23 -d` to verify real `v128`, `i8x16.swizzle`, and `i8x16.bitmask` opcodes
+/// - Deferred `BirOp.TypeSize` (`size_of<T>()` / `align_of<T>()`) emitting distinct constants on Wasm32 vs x86_64
+/// - `@export` `"wasm-export-name"` + `@llvm.used`, closures (`{ ptr, ptr }`, `8B align 4`), `Vec`/`buf<u64>`,
+///   linked end-to-end with `unit_rt_ir("wasm32-unknown-unknown", RtMode.Library)` via `clang-23 -O3 -msimd128`
+///   and `wasm-ld-23 --no-entry --gc-sections` into a zero-import `.wasm` binary (and executed live when `bun`/`node` is present).
+namespace compiler;
+
+priv fn w32_find_objdump() -> str needs { std.os.Libc } {
+    for cand in [
+        "/usr/bin/llvm-objdump-23", "/usr/lib/llvm-23/bin/llvm-objdump", "/bin/llvm-objdump-23", "llvm-objdump-23",
+        "/opt/homebrew/opt/llvm@23/bin/llvm-objdump", "llvm-objdump",
+    ] {
+        if wasm_tool_works(cand, "--version") { return cand.clone() }
+    }
+    ""
+}
+
+priv fn w32_run_out(bin: str, args: Vec<str>) -> str needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(bin)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+    if !(out.status is std.sys.Exit.Code { code: 0 }) {
+        std.os.print("command failed: $bin\n${out.stderr}\n")?
+        fail std.sys.Nonzero { output: out }
+    }
+    out.stdout
+}
+
+/// Audits emitted Wasm32 IR for forbidden 64-bit pointer/closure alignments on 4-byte cells.
+priv fn w32_sa_eq(a: TypeLayout, sz: u64, al: u64) -> bool { a.size == sz && a.align == al }
+
+priv fn w32_assert_clean_ptr_align(ir: str) needs { std.test.Asserts, std.os.Libc } fails { std.os.Errno } {
+    assert !ir.contains("alloca ptr, align 8")
+    assert !ir.contains("alloca { ptr, ptr }, align 8")
+    for line in ir.split("\n") {
+        let t = line.trim()
+        if t.contains("{ ptr, ptr }") && t.ends_with("align 8") {
+            std.os.print("BAD_PTR_PAIR_ALIGN: $t\n")?
+            assert false
+        }
+        if t.contains(" x ptr], align 8") {
+            std.os.print("BAD_PTR_ARR_ALIGN: $t\n")?
+            assert false
+        }
+    }
+}
+
+priv fn w32_judge_opt(cc: str, triple: str, what: str, extra: Vec<str>, ir: str) needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
+    let dir = std.os.temp_dir("/tmp", "blood-w32-judge")?
+    defer { std.os.remove_all(dir) ?? () }
+    let path = "$dir/$what.ll"
+    shard_test_write(path.clone(), ir)?
+    let cmd = std.sys.command(cc)
+    for a in ["-x", "ir", "-Wno-override-module", "--target=$triple"] { std.sys.arg(mut cmd, a) }
+    for a in extra { std.sys.arg(mut cmd, a) }
+    for a in ["-c", path, "-o", ir_judge_null_out()] { std.sys.arg(mut cmd, a) }
+    let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+    if !(out.status is std.sys.Exit.Code { code: 0 }) {
+        std.os.print("wasm32 judge ($triple) rejected $what:\n${out.stderr}\n")?
+        fail std.sys.Nonzero { output: out }
+    }
+}
+
+test "Wasm32 target recognition, PtrWidth.B32 layouts, zero-padding { ptr, i32, i64, i64 } str ABI, and B64 IR parity" {
+    assert target_from_triple("wasm32-unknown-unknown") is Option.Some(LlvmTarget.Wasm32Unknown)
+    assert target_from_triple("wasm32-unknown") is Option.None
+    assert target_from_triple("wasm32-wasip1") is Option.Some(LlvmTarget.Wasm32Wasi)
+    assert target_from_triple("wasm32-wasi") is Option.Some(LlvmTarget.Wasm32Wasi)
+    assert target_is_wasm(LlvmTarget.Wasm32Unknown) && target_is_wasm(LlvmTarget.Wasm32Wasi)
+    assert !target_is_wasm(LlvmTarget.X86_64Linux) && !target_is_darwin(LlvmTarget.Wasm32Unknown) && !target_is_windows(LlvmTarget.Wasm32Wasi)
+    assert target_ptr_width(LlvmTarget.Wasm32Unknown) is PtrWidth.B32
+    assert target_ptr_width(LlvmTarget.Wasm32Wasi) is PtrWidth.B32
+    assert ptr_bytes(PtrWidth.B32) == 4 && ptr_bytes(PtrWidth.B64) == 8
+    assert shard_layout(LlvmTarget.Wasm32Unknown) == "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20"
+    assert shard_layout(LlvmTarget.Wasm32Wasi) == "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20"
+    assert c_abi(LlvmTarget.Wasm32Unknown) is CAbi.Wasm32 && c_abi(LlvmTarget.Wasm32Wasi) is CAbi.Wasm32
+    let empty_flags: Vec<str> = []
+    let simd_flags: Vec<str> = ["-msimd128"]
+    assert simd_isa_for(LlvmTarget.Wasm32Unknown, empty_flags.view_of()) == SimdIsa.Generic
+    assert simd_isa_for(LlvmTarget.Wasm32Wasi, empty_flags.view_of()) == SimdIsa.Generic
+    assert simd_isa_for(LlvmTarget.Wasm32Unknown, simd_flags.view_of()) == SimdIsa.WasmSimd128
+    assert simd_isa_for(LlvmTarget.Wasm32Wasi, simd_flags.view_of()) == SimdIsa.WasmSimd128
+
+    assert str_handle_ty(PtrWidth.B32) == "{ ptr, i32, i64, i64 }"
+    assert str_handle_ty(PtrWidth.B64) == "{ ptr, i64, i64 }"
+    assert str_len_idx(PtrWidth.B32) == 2 && str_cap_idx(PtrWidth.B32) == 3
+    assert str_len_idx(PtrWidth.B64) == 1 && str_cap_idx(PtrWidth.B64) == 2
+    assert handle_ty() == "{ ptr, i64, i64 }"
+
+    let m = empty_module()
+    m.refs = [tlayout(0x3201)]
+    // 0: u64, 1: str, 2: buf<u64>, 3: [u64], 4: view str, 5: view u64, 6: mut u64,
+    // 7: fn(u64)->u64, 8: Closure()->u64, 9: RuntimeCell, 10: Option<str>
+    m.types = [
+        ty_scalar(BirScalar.U64),
+        BirTypeNode.Str,
+        BirTypeNode.Buf { elem: 0 },
+        BirTypeNode.Slice { elem: 0 },
+        BirTypeNode.View { elem: 1 },
+        BirTypeNode.View { elem: 0 },
+        BirTypeNode.Mut { elem: 0 },
+        BirTypeNode.Fn { params: [BirFnParam { ty: 0, convention: ParamConvention.Move }], ret: 0 },
+        BirTypeNode.Closure { params: [], ret: 0, forwards_fails: false },
+        BirTypeNode.RuntimeCell { kind: RuntimeCellKind.Shared, elem: 0 },
+        BirTypeNode.Enum { def: 0 },
+    ]
+    m.enums = [BirEnumDef {
+        def: 0,
+        variants: [variant("None", [], no_ranges()), variant("Some", fields([("v", 1u32)]), no_ranges())],
+        group: [], repr: BirRepr.Default, align: 0,
+    }]
+    m.enum_order = [0]
+
+    let m32 = emit_memo_for(m, LlvmTarget.Wasm32Unknown)
+    let m64 = emit_memo_for(m, LlvmTarget.X86_64Linux)
+
+    assert w32_sa_eq(type_size_align(m, mut m32.abi, 1), 24, 8)
+    assert w32_sa_eq(type_size_align(m, mut m32.abi, 2), 24, 8)
+    assert w32_sa_eq(type_size_align(m, mut m32.abi, 3), 16, 8)
+    assert w32_sa_eq(type_size_align(m, mut m32.abi, 4), 16, 8)
+    assert w32_sa_eq(type_size_align(m, mut m32.abi, 5), 4, 4)
+    assert w32_sa_eq(type_size_align(m, mut m32.abi, 6), 4, 4)
+    assert w32_sa_eq(type_size_align(m, mut m32.abi, 7), 8, 4)
+    assert w32_sa_eq(type_size_align(m, mut m32.abi, 8), 8, 4)
+    assert w32_sa_eq(type_size_align(m, mut m32.abi, 9), 4, 4)
+    // cap_niche disabled on B32 -> Option<str> stays 32B Tagged on B32 and 24B Niche on B64
+    assert w32_sa_eq(type_size_align(m, mut m32.abi, 10), 32, 8)
+    assert w32_sa_eq(type_size_align(m, mut m64.abi, 10), 24, 8)
+    assert llvm_ty(m, mut m32, 1) == "{ ptr, i32, i64, i64 }"
+    assert llvm_ty(m, mut m64, 1) == "{ ptr, i64, i64 }"
+    assert llvm_ty(m, mut m32, 2) == "{ ptr, i64, i64 }"
+
+    // B64 IR parity check on @export + StrPush: no wasm-export-name, no @llvm.used, { ptr, i64, i64 } str
+    let w64_push = ir_probe_strpush_wire()
+    let u64_push = dt_unit(w64_push, ["std.rt.str_push_bytes"])?
+    let w64_exp = three_fn_wire(1, false)
+    w64_exp.module.functions[0].function.export_name = Option<str>.Some("b64_exp_check")
+    let u64_exp = fixture_unit_input(w64_exp, 0, StepCount.Off, false)?
+    let ir64 = emit_fn_shard([u64_push, u64_exp], ShardConfig { target: "x86_64-unknown-linux-gnu" })?
+    assert ir64.contains("{ ptr, i64, i64 }") && !ir64.contains("{ ptr, i32, i64, i64 }")
+    assert !ir64.contains("wasm-export-name") && !ir64.contains("@llvm.used")
+    let rt64 = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false })?
+    assert !rt64.contains("@__blood_buf_cache") && rt64.contains("@__blood_rt_tls = hidden thread_local(initialexec) global [512 x i8] zeroinitializer, align 16")
+}
+
+test "clang-23 accepts all shared emitter matrix wires and unit_rt_ir on wasm32-unknown-unknown and wasm32-wasip1 at -O3 -msimd128 and -O0" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let shapes: Vec<(str, BirWire, Vec<str>)> = [
+            ("lend_str", ir_probe_lend_str_wire(), ["std.rt.str_clone_val", "std.rt.str_free_val"]),
+            ("strpush", ir_probe_strpush_wire(), ["std.rt.str_push_bytes"]),
+            ("simd_slot", ir_probe_lane_slot_wire(), []),
+            ("fresh_call", ir_probe_fresh_call_wire(), ["std.rt.buf_free_sized", "std.rt.buf_copy_val_aligned"]),
+            ("cfn", cfn_wire(), []),
+            ("dt_matrix", dt_matrix_wire(), []),
+        ]
+        let targets: Vec<(str, ShardConfig)> = [
+            ("wasm32-unknown-unknown", ShardConfig { target: "wasm32-unknown-unknown" }),
+            ("wasm32-wasip1", ShardConfig { target: "wasm32-wasip1" }),
+        ]
+        for pair in targets {
+            let (triple, cfg): (str, ShardConfig) = pair
+            for row in shapes {
+                let (label, wire, rts): (str, BirWire, Vec<str>) = row
+                let u = dt_at(dt_unit(wire, rts)?, triple)
+                let shard_ir = emit_fn_shard([u], cfg)?
+                w32_assert_clean_ptr_align(shard_ir)?
+                w32_judge_opt(cc, triple, "${label}_o3", ["-O3", "-msimd128"], shard_ir)?
+                w32_judge_opt(cc, triple, "${label}_o0", ["-O0", "-msimd128"], shard_ir)?
+            }
+        }
+        // Verify unit_rt_ir on wasm32-unknown-unknown (freestanding) and wasm32-wasip1 (WASI libc)
+        let rt_unk = unit_rt_ir(RtInput { target: "wasm32-unknown-unknown", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
+        assert rt_unk.contains("@__blood_wasm_alloc") && !rt_unk.contains("@__blood_buf_cache")
+        w32_judge_opt(cc.clone(), "wasm32-unknown-unknown", "rt_unk_o3", ["-O3", "-msimd128"], rt_unk)?
+
+        let rt_wasi = unit_rt_ir(RtInput { target: "wasm32-wasip1", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Program })?
+        assert rt_wasi.contains("target triple = \"wasm32-wasip1\"")
+        assert !rt_wasi.contains("@__blood_buf_cache")
+        assert !rt_wasi.contains("@sigaction") && !rt_wasi.contains("@sigaltstack")
+        w32_assert_clean_ptr_align(rt_wasi)?
+        w32_judge_opt(cc.clone(), "wasm32-wasip1", "rt_wasi_o3", ["-O3", "-msimd128"], rt_wasi.clone())?
+        w32_judge_opt(cc, "wasm32-wasip1", "rt_wasi_o0", ["-O0"], rt_wasi)?
+    }
+}
+
+/// Builds the full end-to-end Wasm32 verification module exercising:
+/// 0. `rt_str_copy_bytes`, 1. `rt_str_free_val`, 2. `rt_buf_grow_val`, 3. `rt_buf_free_sized`
+/// 4. `wasm_arith` (@export arithmetic)
+/// 5. `inspect_str_by_val` (receives owned `str` `{ ptr, i32, i64, i64 }` by value, lends `view str`, drops owned `str`)
+/// 6. `inspect_view_str` (receives `view str` `{ ptr, i64 }`, reads `StrLen` and byte 4 inside the `i32` SSO slot!)
+/// 7. `wasm_sso_probe` (@export `0`B, `5`B `"hello"`, `12`B `"wasm32-blood"`, `23`B max-SSO, and `30`B heap `str` under `-O3` SROA!)
+/// 8. `wasm_vec_probe` (@export `BufNew`, `BufPush` x4, `BufLen`, `BufGet`, `DropValue`)
+/// 9. `wasm_simd_probe` (@export `u8x16` and `u8x64` `Swizzle` + `Eq` + `Movemask` + `CryptoSha256Blocks`)
+/// 10. `wasm_sizeof_probe` (@export `BirOp.TypeSize` across thin view, fn ptr, struct, RuntimeCell)
+/// 11. `closure_add_fn` + 12. `closure_str_fn` + 13. `wasm_closure_probe` (@export `MakeFn` + `MakeStackFn` + `CallFn`)
+/// 14. `wasm_const_probe` (@export `LoadConstDef` over baked `str`, `buf<u64>`, and recursive enum `Cell` with 4-byte ptr relocations)
+priv fn w32_full_spine_wire(target: str) -> BirWire {
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let eo = InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] }
+    let m = empty_module()
+    // Types:
+    // 0: (), 1: u64, 2: i64, 3: u8, 4: bool, 5: str, 6: view str, 7: buf<u64>, 8: (u64, u64),
+    // 9: [u8], 10: [u32], 11: simd<u8, 16>, 12: [bool; 16], 13: u16, 14: simd<u8, 64>, 15: [bool; 64],
+    // 16: view u64, 17: fn(u64)->u64, 18: u32, 19: struct PtrCount { p: view u64, n: u32 },
+    // 20: RuntimeCell(Shared, u64), 21: Closure(u64)->u64, 22: enum Tree { Leaf(u64), Branch(Tree, u64) },
+    // 23: struct BakedBundle { text: str, nums: buf<u64>, tree: Tree }
+    m.refs = [
+        tcallee(0x73200), tcallee(0x73201), tcallee(0x73202), tcallee(0x73203), tcallee(0x73204),
+        tcallee(0x73205), tcallee(0x73206), tcallee(0x73207), tcallee(0x73208), tcallee(0x73209),
+        tcallee(0x7320A), tcallee(0x7320B), tcallee(0x7320C), tcallee(0x7320D), tcallee(0x7320E),
+        tlayout(0x73210), tlayout(0x73211), tlayout(0x73212), tcallee(0x73213),
+        tcallee(0x73214), tcallee(0x73215), tlayout(0x73216),
+    ]
+    m.types = [
+        BirTypeNode.Unit,
+        ty_scalar(BirScalar.U64),
+        ty_scalar(BirScalar.I64),
+        ty_scalar(BirScalar.U8),
+        BirTypeNode.Bool,
+        BirTypeNode.Str,
+        BirTypeNode.View { elem: 5 },
+        BirTypeNode.Buf { elem: 1 },
+        BirTypeNode.Tuple { items: [1u32, 1u32] },
+        BirTypeNode.Slice { elem: 3 },
+        BirTypeNode.Slice { elem: 18 },
+        BirTypeNode.Simd { lane: BirScalar.U8, width: 16 },
+        BirTypeNode.Array { elem: 4, len: 16 },
+        ty_scalar(BirScalar.U16),
+        BirTypeNode.Simd { lane: BirScalar.U8, width: 64 },
+        BirTypeNode.Array { elem: 4, len: 64 },
+        BirTypeNode.View { elem: 1 },
+        BirTypeNode.Fn { params: [BirFnParam { ty: 1, convention: ParamConvention.Move }], ret: 1 },
+        ty_scalar(BirScalar.U32),
+        BirTypeNode.Struct { def: 15 },
+        BirTypeNode.RuntimeCell { kind: RuntimeCellKind.Shared, elem: 1 },
+        BirTypeNode.Closure { params: [BirFnParam { ty: 1, convention: ParamConvention.Move }], ret: 1, forwards_fails: false },
+        BirTypeNode.Enum { def: 16 },
+        BirTypeNode.Struct { def: 17 },
+        BirTypeNode.Struct { def: 21 },
+        BirTypeNode.Tuple { items: [1u32, 1u32, 1u32] },
+    ]
+    m.structs = [
+        BirStructDef { def: 15, fields: fields([("p", 16u32), ("n", 18u32)]), field_ranges: no_ranges(), repr: BirRepr.Default, align: 0 },
+        BirStructDef { def: 17, fields: fields([("text", 5u32), ("nums", 7u32), ("tree", 22u32)]), field_ranges: no_ranges(), repr: BirRepr.Default, align: 0 },
+        BirStructDef { def: 21, fields: [BirField { name: "addr", ty: 1u32, private: true }], field_ranges: no_ranges(), repr: BirRepr.Transparent, align: 0 },
+    ]
+    m.struct_order = [15, 17, 21]
+    m.enums = [
+        BirEnumDef {
+            def: 16,
+            variants: [
+                variant("Leaf", fields([("val", 1u32)]), no_ranges()),
+                variant("Branch", fields([("left", 22u32), ("val", 1u32)]), no_ranges()),
+            ],
+            group: [16], repr: BirRepr.Default, align: 0,
+        },
+    ]
+    m.enum_order = [16]
+    m.runtime = [
+        BirName { def: 0, name: "std.rt.str_copy_bytes" },
+        BirName { def: 1, name: "std.rt.str_free_val" },
+        BirName { def: 2, name: "std.rt.buf_grow_val" },
+        BirName { def: 3, name: "std.rt.buf_free_sized" },
+        BirName { def: 19, name: "std.rt.str_clone_val" },
+        BirName { def: 20, name: "std.rt.buf_copy_val_aligned" },
+    ]
+
+    let c_alloc_sig = CSignature { symbol: "malloc", kind: FfiKind.Plain, params: [CParam.Int { scalar: BirScalar.U64 }], ret: CRet.Handle { nullable: false }, errno: false, variadic_from: Option.None, callbacks: [] }
+
+    // def 0: std.rt.str_copy_bytes(addr: u64, len: u64, site: u64) -> str
+    let f0 = ir_probe_fn(0, [
+        BirParam { name: "addr", slot: 0, ty: 1, convention: ParamConvention.Move },
+        BirParam { name: "len", slot: 1, ty: 1, convention: ParamConvention.Move },
+        BirParam { name: "site", slot: 2, ty: 1, convention: ParamConvention.Move },
+    ], [
+        BirSlot { id: 0, name: "addr", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "len", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 2, name: "site", ty: 1, kind: BirSlotKind.ParamValue },
+    ], 5, [1, 1, 1, 1, 24, 5, 1, 1], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_const(2, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 8 }),
+        ir_probe_const(6, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+        ir_probe_inst(BirOp.Binary { dst: 3, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 1, rhs: 2 }),
+        ir_probe_inst(BirOp.CCall { dst: 4, errno: Option.None, sig: c_alloc_sig.clone(), args: [BirCallArg.ByValue { reg: 3, convention: ParamConvention.Move }] }),
+        ir_probe_inst(BirOp.ExtractField { dst: 7, base_ty: 24, base: 4, field_idx: 0 }),
+        ir_probe_inst(BirOp.RtMemcpy { dst: 7, doff: 6, src: 0, soff: 6, len: 1 }),
+        ir_probe_inst(BirOp.RtStrFromParts { dst: 5, data: 7, len: 1, owner: 1 }),
+    ], 5)
+    m.functions.push(BirFunctionEntry { def: 0, function: f0 })
+
+    // def 1: std.rt.str_free_val(data: u64, cap: u64) -> u8
+    // If signed cap > 0 and data != 0, calls free(data).
+    let f1_blocks: Vec<BirBlock> = [
+        quiet_block(0, [
+            ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+            ir_probe_copy_load(2, BirPlace { root: 1, projections: [] }),
+            ir_probe_const(3, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_const(4, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0x8000000000000000 }),
+            ir_probe_inst(BirOp.Binary { dst: 10, operand_ty: 1, op: BirBinOp.Gt, lhs: 2, rhs: 3 }),
+            ir_probe_inst(BirOp.Binary { dst: 11, operand_ty: 1, op: BirBinOp.Lt, lhs: 2, rhs: 4 }),
+            ir_probe_inst(BirOp.Binary { dst: 5, operand_ty: 4, op: BirBinOp.BitAnd, lhs: 10, rhs: 11 }),
+        ], BirTerminator.Branch { cond: 5, then_bb: 1, else_bb: 2, weights: Option.None }),
+        quiet_block(1, [
+            ir_probe_inst(BirOp.RtFree { addr: 0 }),
+        ], BirTerminator.Jump { target: 2 }),
+        quiet_block(2, [
+            ir_probe_const(9, BirLiteral.Scalar { scalar: BirScalar.U8, bits: 0 }),
+        ], BirTerminator.Return { value: 9, origin: Option.None }),
+    ]
+    let f1 = BirFunction {
+        def: 1, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [
+            BirParam { name: "data", slot: 0, ty: 1, convention: ParamConvention.Move },
+            BirParam { name: "cap", slot: 1, ty: 1, convention: ParamConvention.Move },
+        ],
+        return_type: 3,
+        slots: [
+            BirSlot { id: 0, name: "data", ty: 1, kind: BirSlotKind.ParamValue },
+            BirSlot { id: 1, name: "cap", ty: 1, kind: BirSlotKind.ParamValue },
+        ],
+        reg_types: [1, 1, 1, 1, 1, 4, 1, 1, 0, 3, 4, 4], blocks: f1_blocks,
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        counted: Option.Some { value: FnOwnership {
+            regs: Vec.filled(12, no_rc), slots: [no_rc, no_rc],
+            blocks: [
+                BlockOwnership { dead_on_entry: [], entry: [SlotState.Init, SlotState.Init], insts: Vec.filled(7, eo.clone()) },
+                BlockOwnership { dead_on_entry: [], entry: [SlotState.Init, SlotState.Init], insts: [eo.clone()] },
+                BlockOwnership { dead_on_entry: [], entry: [SlotState.Init, SlotState.Init], insts: [eo.clone()] },
+            ],
+        } },
+    }
+    m.functions.push(BirFunctionEntry { def: 1, function: f1 })
+
+    // def 2: std.rt.buf_grow_val(data: u64, len: u64, cap: u64, size: u64, site: u64) -> (u64, u64)
+    let f2 = ir_probe_fn(2, [
+        BirParam { name: "data", slot: 0, ty: 1, convention: ParamConvention.Move },
+        BirParam { name: "len", slot: 1, ty: 1, convention: ParamConvention.Move },
+        BirParam { name: "cap", slot: 2, ty: 1, convention: ParamConvention.Move },
+        BirParam { name: "size", slot: 3, ty: 1, convention: ParamConvention.Move },
+        BirParam { name: "site", slot: 4, ty: 1, convention: ParamConvention.Move },
+    ], [
+        BirSlot { id: 0, name: "data", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "len", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 2, name: "cap", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 3, name: "size", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 4, name: "site", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 5, name: "pair", ty: 8, kind: BirSlotKind.Local },
+    ], 8, [1, 1, 1, 1, 1, 1, 1, 1, 24, 1, 8, 1, 1], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_copy_load(2, BirPlace { root: 2, projections: [] }),
+        ir_probe_copy_load(3, BirPlace { root: 3, projections: [] }),
+        ir_probe_const(4, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 4 }),
+        ir_probe_const(11, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+        ir_probe_inst(BirOp.Binary { dst: 5, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 2, rhs: 4 }),
+        ir_probe_inst(BirOp.Binary { dst: 6, operand_ty: 1, op: BirBinOp.IntMulWrap, lhs: 5, rhs: 3 }),
+        ir_probe_inst(BirOp.Binary { dst: 7, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 6, rhs: 4 }),
+        ir_probe_inst(BirOp.CCall { dst: 8, errno: Option.None, sig: c_alloc_sig, args: [BirCallArg.ByValue { reg: 7, convention: ParamConvention.Move }] }),
+        ir_probe_inst(BirOp.ExtractField { dst: 12, base_ty: 24, base: 8, field_idx: 0 }),
+        ir_probe_inst(BirOp.Binary { dst: 9, operand_ty: 1, op: BirBinOp.IntMulWrap, lhs: 1, rhs: 3 }),
+        ir_probe_inst(BirOp.RtMemcpy { dst: 12, doff: 11, src: 0, soff: 11, len: 9 }),
+        ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 5, projections: [BirProj.Field { field_idx: 0, field_ty: 1 }] }, src: 12 }),
+        ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 5, projections: [BirProj.Field { field_idx: 1, field_ty: 1 }] }, src: 5 }),
+        ir_probe_copy_load(10, BirPlace { root: 5, projections: [] }),
+    ], 10)
+    m.functions.push(BirFunctionEntry { def: 2, function: f2 })
+
+    // def 3: std.rt.buf_free_sized(data: u64, cap: u64, size: u64) -> u8
+    let f3 = ir_probe_fn(3, [
+        BirParam { name: "data", slot: 0, ty: 1, convention: ParamConvention.Move },
+        BirParam { name: "cap", slot: 1, ty: 1, convention: ParamConvention.Move },
+        BirParam { name: "size", slot: 2, ty: 1, convention: ParamConvention.Move },
+    ], [
+        BirSlot { id: 0, name: "data", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "cap", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 2, name: "size", ty: 1, kind: BirSlotKind.ParamValue },
+    ], 3, [1, 3], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_inst(BirOp.RtFree { addr: 0 }),
+        ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U8, bits: 0 }),
+    ], 1)
+    m.functions.push(BirFunctionEntry { def: 3, function: f3 })
+
+    // def 4: @export wasm_arith(a: i64, b: i64) -> i64 = (a + b) * 7 - (a ^ b)
+    let f4 = ir_probe_fn(4, [
+        BirParam { name: "a", slot: 0, ty: 2, convention: ParamConvention.Read },
+        BirParam { name: "b", slot: 1, ty: 2, convention: ParamConvention.Read },
+    ], [
+        BirSlot { id: 0, name: "a", ty: 2, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "b", ty: 2, kind: BirSlotKind.ParamValue },
+    ], 2, [2, 2, 2, 2, 2, 2, 2], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(BirOp.Binary { dst: 2, operand_ty: 2, op: BirBinOp.IntAddWrap, lhs: 0, rhs: 1 }),
+        ir_probe_const(3, BirLiteral.Scalar { scalar: BirScalar.I64, bits: 7 }),
+        ir_probe_inst(BirOp.Binary { dst: 4, operand_ty: 2, op: BirBinOp.IntMulWrap, lhs: 2, rhs: 3 }),
+        ir_probe_inst(BirOp.Binary { dst: 5, operand_ty: 2, op: BirBinOp.BitXor, lhs: 0, rhs: 1 }),
+        ir_probe_inst(BirOp.Binary { dst: 6, operand_ty: 2, op: BirBinOp.IntSubWrap, lhs: 4, rhs: 5 }),
+    ], 6)
+    f4.export_name = Option<str>.Some("wasm_arith")
+    m.functions.push(BirFunctionEntry { def: 4, function: f4 })
+
+    // def 5: inspect_view_str(v: view str, idx: u64) -> u64 = v.len * 256 + v[idx]
+    let f5 = ir_probe_fn(5, [
+        BirParam { name: "v", slot: 0, ty: 6, convention: ParamConvention.Read },
+        BirParam { name: "idx", slot: 1, ty: 1, convention: ParamConvention.Move },
+    ], [
+        BirSlot { id: 0, name: "v", ty: 6, kind: BirSlotKind.ParamBorrow },
+        BirSlot { id: 1, name: "idx", ty: 1, kind: BirSlotKind.ParamValue },
+    ], 1, [6, 1, 1, 3, 1, 1, 1, 1], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(BirOp.StrLen { dst: 2, src: 0 }),
+        ir_probe_inst(BirOp.StrByte { dst: 3, src: 0, index: 1, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.Cast { dst: 4, src_ty: 3, dst_ty: 1, kind: BirCastKind.IntExtendUnsigned, src: 3 }),
+        ir_probe_const(5, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 256 }),
+        ir_probe_inst(BirOp.Binary { dst: 6, operand_ty: 1, op: BirBinOp.IntMulWrap, lhs: 2, rhs: 5 }),
+        ir_probe_inst(BirOp.Binary { dst: 7, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 6, rhs: 4 }),
+    ], 7)
+    m.functions.push(BirFunctionEntry { def: 5, function: f5 })
+
+    // def 6: inspect_owned_str(s: str, idx: u64) -> u64 (takes owned str `{ ptr, i32, i64, i64 }` by Move,
+    // reads byte `idx` directly from `s`, lends `view str` to `inspect_view_str`, and drops `s` on exit!)
+    let f6 = ir_probe_fn(6, [
+        BirParam { name: "s", slot: 0, ty: 5, convention: ParamConvention.Move },
+        BirParam { name: "idx", slot: 1, ty: 1, convention: ParamConvention.Move },
+    ], [
+        BirSlot { id: 0, name: "s", ty: 5, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "idx", ty: 1, kind: BirSlotKind.ParamValue },
+    ], 1, [5, 1, 3, 1, 6, 1, 1], [
+        BirInst { op: BirOp.LoadPlace { dst: 0, place: BirPlace { root: 0, projections: [] } }, origin: Option.None, ownership: Option.Some(OwnershipOp.Read { dst: 0, access: BirMem.Root { at: BirPlace { root: 0, projections: [] } }, loan: 0 }), body_start: 0, body_len: 0 },
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(BirOp.StrByte { dst: 2, src: 0, index: 1, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.Cast { dst: 3, src_ty: 3, dst_ty: 1, kind: BirCastKind.IntExtendUnsigned, src: 2 }),
+        BirInst { op: BirOp.LendPlace { dst: 4, place: BirPlace { root: 0, projections: [] } }, origin: Option.None, ownership: Option.None, body_start: 0, body_len: 0 },
+        ir_probe_inst(BirOp.Call { dst: 5, callee: 5, args: [BirCallArg.ByValue { reg: 4, convention: ParamConvention.Read }, BirCallArg.ByValue { reg: 1, convention: ParamConvention.Move }] }),
+        ir_probe_inst(BirOp.Binary { dst: 6, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 5, rhs: 3 }),
+        BirInst { op: BirOp.DropSlot { slot: 0 }, origin: Option.None, ownership: Option.Some(OwnershipOp.Drop { access: BirMem.Root { at: BirPlace { root: 0, projections: [] } }, flag: Option.None, reuse: Option.None }), body_start: 0, body_len: 0 },
+    ], 6)
+    let f6_own = f6.counted.clone() ?? FnOwnership { regs: [], slots: [], blocks: [] }
+    f6_own.regs[0] = RcFlags { borrowed: true, needs_zero: false }
+    f6_own.regs[4] = RcFlags { borrowed: true, needs_zero: false }
+    f6_own.blocks[0].entry = [SlotState.Init, SlotState.Init]
+    f6_own.blocks[0].insts[7].changes = [SlotChange { slot: 0, state: SlotState.Uninit }]
+    f6.counted = Option.Some(f6_own)
+    m.functions.push(BirFunctionEntry { def: 6, function: f6 })
+
+    // def 7: @export wasm_sso_probe() -> u64
+    // Builds 0B, 5B ("hello"), 12B ("wasm32-blood"), 23B ("0123456789abcdef0123456"), and 30B ("0123456789abcdef0123456789abcd")
+    // strings via StrFromUtf8Unchecked (forcing { ptr, i32, i64, i64 } SSO packing & -O3 SROA!), passes each by value to `inspect_owned_str`!
+    let f7 = ir_probe_fn(7, [], [], 1, [
+        5, 6, 1, 1, 6, 5, 1,       // r0..r6: master 30B literal, view, 0, len0, slice0, sso0, len(sso0)
+        1, 6, 5, 1, 1,             // r7..r11: 5, slice5("01234"), sso5, idx4=4, res5 (byte 4 == '4' = 52!)
+        1, 6, 5, 1, 1,             // r12..r16: 12, slice12("0123456789ab"), sso12, idx6=6, res12 (byte 6 == '6' = 54!)
+        1, 6, 5, 1, 1,             // r17..r21: 23, slice23, sso23, idx22=22, res23 (byte 22 == '6' = 54!)
+        1, 6, 5, 1, 1,             // r22..r26: 30, slice30, heap30, idx29=29, res30 (byte 29 == 'd' = 100!)
+        1, 1, 1, 1,                // r27..r30: sums
+    ], [
+        ir_probe_inst(BirOp.StrConst { dst: 0, value: "0123456789abcdef0123456789abcd" }),
+        ir_probe_const(2, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+        ir_probe_inst(BirOp.StrSlice { dst: 1, src: 0, start: 2, end: 2, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.StrFromUtf8Unchecked { dst: 5, src: 1 }),
+        ir_probe_inst(BirOp.StrLen { dst: 6, src: 5 }),
+        // 5B SSO ("01234" -> byte 4 == '4' (52), inside the 32-bit `i32` field!)
+        ir_probe_const(7, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 5 }),
+        ir_probe_inst(BirOp.StrSlice { dst: 8, src: 0, start: 2, end: 7, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.StrFromUtf8Unchecked { dst: 9, src: 8 }),
+        ir_probe_const(10, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 4 }),
+        ir_probe_inst(BirOp.Call { dst: 11, callee: 6, args: [BirCallArg.ByValue { reg: 9, convention: ParamConvention.Move }, BirCallArg.ByValue { reg: 10, convention: ParamConvention.Move }] }),
+        // 12B SSO ("0123456789ab" -> byte 6 == '6' (54), inside bytes 4..8!)
+        ir_probe_const(12, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 12 }),
+        ir_probe_inst(BirOp.StrSlice { dst: 13, src: 0, start: 2, end: 12, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.StrFromUtf8Unchecked { dst: 14, src: 13 }),
+        ir_probe_const(15, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 6 }),
+        ir_probe_inst(BirOp.Call { dst: 16, callee: 6, args: [BirCallArg.ByValue { reg: 14, convention: ParamConvention.Move }, BirCallArg.ByValue { reg: 15, convention: ParamConvention.Move }] }),
+        // 23B max SSO ("0123456789abcdef0123456" -> byte 22 == '6' (54))
+        ir_probe_const(17, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 23 }),
+        ir_probe_inst(BirOp.StrSlice { dst: 18, src: 0, start: 2, end: 17, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.StrFromUtf8Unchecked { dst: 19, src: 18 }),
+        ir_probe_const(20, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 22 }),
+        ir_probe_inst(BirOp.Call { dst: 21, callee: 6, args: [BirCallArg.ByValue { reg: 19, convention: ParamConvention.Move }, BirCallArg.ByValue { reg: 20, convention: ParamConvention.Move }] }),
+        // 30B heap string ("0123456789abcdef0123456789abcd" -> byte 29 == 'd' (100))
+        ir_probe_const(22, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 30 }),
+        ir_probe_inst(BirOp.StrSlice { dst: 23, src: 0, start: 2, end: 22, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.StrFromUtf8Unchecked { dst: 24, src: 23 }),
+        ir_probe_const(25, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 29 }),
+        ir_probe_inst(BirOp.Call { dst: 26, callee: 6, args: [BirCallArg.ByValue { reg: 24, convention: ParamConvention.Move }, BirCallArg.ByValue { reg: 25, convention: ParamConvention.Move }] }),
+        // Combine: r6 (0) + r11 (5*256 + 52*2 = 1384) + r16 (12*256 + 54*2 = 3180) + r21 (23*256 + 54*2 = 5996) + r26 (30*256 + 100*2 = 7880) = 18440
+        ir_probe_inst(BirOp.Binary { dst: 27, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 6, rhs: 11 }),
+        ir_probe_inst(BirOp.Binary { dst: 28, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 27, rhs: 16 }),
+        ir_probe_inst(BirOp.Binary { dst: 29, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 28, rhs: 21 }),
+        ir_probe_inst(BirOp.Binary { dst: 30, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 29, rhs: 26 }),
+    ], 30)
+    f7.export_name = Option<str>.Some("wasm_sso_probe")
+    m.functions.push(BirFunctionEntry { def: 7, function: f7 })
+
+    // def 8: @export wasm_vec_probe(seed: u64) -> u64
+    // BufNew -> StorePlace -> BufPush x4 -> BufLen + BufGet(0..4) -> DropInPlace
+    let vp = BirPlace { root: 1, projections: [] }
+    let f8 = ir_probe_fn(8, [
+        BirParam { name: "seed", slot: 0, ty: 1, convention: ParamConvention.Read },
+    ], [
+        BirSlot { id: 0, name: "seed", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "vec", ty: 7, kind: BirSlotKind.Local },
+    ], 1, [
+        1, 7, 1, 1, 1, 1,          // r0: seed, r1: buf, r2..r5: 10, 20, 30, 40
+        1, 1, 1, 1,                // r6..r9: indices 0, 1, 2, 3
+        1, 1, 1, 1, 1,             // r10..r14: len, v0, v1, v2, v3
+        1, 1, 1, 1, 1,             // r15..r19: sums
+    ], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_inst(BirOp.BufNew { dst: 1, elem_ty: 1 }),
+        BirInst { op: BirOp.StorePlace { place: vp.clone(), src: 1 }, origin: Option.None, ownership: Option.Some(OwnershipOp.Fill { access: BirMem.Root { at: vp.clone() }, src: BirValueUse.Consume { reg: 1 } }), body_start: 0, body_len: 0 },
+        ir_probe_const(2, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 10 }),
+        ir_probe_const(3, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 20 }),
+        ir_probe_const(4, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 30 }),
+        ir_probe_const(5, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 40 }),
+        ir_probe_inst(BirOp.BufPush { place: vp.clone(), elem: 2 }),
+        ir_probe_inst(BirOp.BufPush { place: vp.clone(), elem: 3 }),
+        ir_probe_inst(BirOp.BufPush { place: vp.clone(), elem: 4 }),
+        ir_probe_inst(BirOp.BufPush { place: vp.clone(), elem: 5 }),
+        ir_probe_inst(BirOp.BufLen { dst: 10, source: BirBufRead.Place { place: vp.clone() } }),
+        ir_probe_const(6, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+        ir_probe_const(7, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1 }),
+        ir_probe_const(8, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+        ir_probe_const(9, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 3 }),
+        ir_probe_inst(BirOp.BufGet { dst: 11, source: BirBufRead.Place { place: vp.clone() }, index: 6, bounds: Bounds.Proved, take: false }),
+        ir_probe_inst(BirOp.BufGet { dst: 12, source: BirBufRead.Place { place: vp.clone() }, index: 7, bounds: Bounds.Proved, take: false }),
+        ir_probe_inst(BirOp.BufGet { dst: 13, source: BirBufRead.Place { place: vp.clone() }, index: 8, bounds: Bounds.Proved, take: false }),
+        ir_probe_inst(BirOp.BufGet { dst: 14, source: BirBufRead.Place { place: vp.clone() }, index: 9, bounds: Bounds.Proved, take: false }),
+        ir_probe_inst(BirOp.Binary { dst: 15, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 0, rhs: 10 }),
+        ir_probe_inst(BirOp.Binary { dst: 16, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 15, rhs: 11 }),
+        ir_probe_inst(BirOp.Binary { dst: 17, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 16, rhs: 12 }),
+        ir_probe_inst(BirOp.Binary { dst: 18, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 17, rhs: 13 }),
+        ir_probe_inst(BirOp.Binary { dst: 19, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 18, rhs: 14 }),
+        BirInst { op: BirOp.DropSlot { slot: 1 }, origin: Option.None, ownership: Option.Some(OwnershipOp.Drop { access: BirMem.Root { at: vp }, flag: Option.None, reuse: Option.None }), body_start: 0, body_len: 0 },
+    ], 19)
+    let f8_own = f8.counted.clone() ?? FnOwnership { regs: [], slots: [], blocks: [] }
+    f8_own.blocks[0].entry = [SlotState.Init, SlotState.Uninit]
+    f8_own.blocks[0].insts[2].changes = [SlotChange { slot: 1, state: SlotState.Init }]
+    f8_own.blocks[0].insts[25].changes = [SlotChange { slot: 1, state: SlotState.Uninit }]
+    f8.counted = Option.Some(f8_own)
+    f8.export_name = Option<str>.Some("wasm_vec_probe")
+    m.functions.push(BirFunctionEntry { def: 8, function: f8 })
+
+    // def 9: @export wasm_simd_probe(xor_key: u8, needle: u8) -> u64
+    // Exercises u8x16 AND u8x64 Swizzle + Eq + Movemask (4x 16-lane chunks!) + CryptoSha256Blocks
+    // Over static 64-byte string "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let f9 = ir_probe_fn(9, [
+        BirParam { name: "xor_key", slot: 0, ty: 3, convention: ParamConvention.Read },
+        BirParam { name: "needle", slot: 1, ty: 3, convention: ParamConvention.Read },
+    ], [
+        BirSlot { id: 0, name: "xor_key", ty: 3, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "needle", ty: 3, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 2, name: "sha_st", ty: 10, kind: BirSlotKind.Local },
+    ], 1, [
+        3, 5, 9, 1,                // r0: needle, r1: str64, r2: [u8] slice, r3: 0u64
+        11, 3, 11, 11,             // r4: v16 load, r5: 0x0f, r6: splat16(0x0f), r7: idx16
+        11, 11, 12, 18, 1,         // r8: swiz16(v16, idx16), r9: splat16(needle), r10: eq16, r11: mask16(u32), r12: mask16_u64
+        14, 14, 14, 14,            // r13: v64 load, r14: splat64(0x0f), r15: idx64, r16: swiz64
+        14, 15, 1, 1,              // r17: splat64(needle), r18: eq64, r19: mask64(u64), r20: combined
+        10,                        // r21: empty [u32] slice for sha_st (0 blocks -> 0 iterations, emits @__blood_sha256_scalar!)
+        9,                         // r22: empty [u8] slice for sha256 blocks
+        1,                         // r23: 64u64
+        3, 11, 11, 14, 14,         // r24: xor_key, r25: splat16(xor_key), r26: v16^k, r27: splat64(xor_key), r28: v64^k
+    ], [
+        ir_probe_copy_load(24, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(0, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(BirOp.StrConst { dst: 1, value: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }),
+        ir_probe_const(3, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+        ir_probe_const(23, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 64 }),
+        ir_probe_inst(BirOp.SliceSub { dst: 2, elem_ty: 3, src: 1, start: 3, end: 23, bounds: Bounds.Proved }),
+        // u8x16 runtime-dependent swizzle + movemask
+        ir_probe_inst(BirOp.LaneOp { dst: Option.Some(4), ty: 11, kind: LaneOpKind.Load, args: [2, 3], place: Option.None, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.LaneSplat { dst: 25, ty: 11, src: 24 }),
+        ir_probe_inst(BirOp.LaneBinary { dst: 26, ty: 11, op: BirBinOp.BitXor, lhs: 4, rhs: 25 }),
+        ir_probe_const(5, BirLiteral.Scalar { scalar: BirScalar.U8, bits: 15 }),
+        ir_probe_inst(BirOp.LaneSplat { dst: 6, ty: 11, src: 5 }),
+        ir_probe_inst(BirOp.LaneBinary { dst: 7, ty: 11, op: BirBinOp.BitAnd, lhs: 26, rhs: 6 }),
+        ir_probe_inst(BirOp.LaneOp { dst: Option.Some(8), ty: 11, kind: LaneOpKind.Swizzle, args: [4, 7], place: Option.None, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.LaneSplat { dst: 9, ty: 11, src: 0 }),
+        ir_probe_inst(BirOp.LaneBinary { dst: 10, ty: 11, op: BirBinOp.Eq, lhs: 8, rhs: 9 }),
+        ir_probe_inst(BirOp.LaneOp { dst: Option.Some(11), ty: 12, kind: LaneOpKind.Movemask, args: [10], place: Option.None, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.Cast { dst: 12, src_ty: 18, dst_ty: 1, kind: BirCastKind.IntExtendUnsigned, src: 11 }),
+        // u8x64 runtime-dependent swizzle + movemask across all 4 16-byte chunks!
+        ir_probe_inst(BirOp.LaneOp { dst: Option.Some(13), ty: 14, kind: LaneOpKind.Load, args: [2, 3], place: Option.None, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.LaneSplat { dst: 27, ty: 14, src: 24 }),
+        ir_probe_inst(BirOp.LaneBinary { dst: 28, ty: 14, op: BirBinOp.BitXor, lhs: 13, rhs: 27 }),
+        ir_probe_inst(BirOp.LaneSplat { dst: 14, ty: 14, src: 5 }),
+        ir_probe_inst(BirOp.LaneBinary { dst: 15, ty: 14, op: BirBinOp.BitAnd, lhs: 28, rhs: 14 }),
+        ir_probe_inst(BirOp.LaneOp { dst: Option.Some(16), ty: 14, kind: LaneOpKind.Swizzle, args: [13, 15], place: Option.None, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.LaneSplat { dst: 17, ty: 14, src: 0 }),
+        ir_probe_inst(BirOp.LaneBinary { dst: 18, ty: 14, op: BirBinOp.Eq, lhs: 16, rhs: 17 }),
+        ir_probe_inst(BirOp.LaneOp { dst: Option.Some(19), ty: 15, kind: LaneOpKind.Movemask, args: [18], place: Option.None, bounds: Bounds.Proved }),
+        // Also emit CryptoSha256Blocks over empty block slice so @__blood_sha256_scalar is emitted and compiled
+        ir_probe_inst(BirOp.RtSliceFromParts { dst: 21, elem_ty: 18, place: BirPlace { root: 2, projections: [] }, data: 3, len: 3 }),
+        ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 2, projections: [] }, src: 21 }),
+        ir_probe_inst(BirOp.RtSliceFromParts { dst: 22, elem_ty: 3, place: BirPlace { root: 2, projections: [] }, data: 3, len: 3 }),
+        ir_probe_inst(BirOp.CryptoSha256Blocks { state: BirPlace { root: 2, projections: [] }, blocks: 22, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.Binary { dst: 20, operand_ty: 1, op: BirBinOp.BitXor, lhs: 19, rhs: 12 }),
+    ], 20)
+    f9.export_name = Option<str>.Some("wasm_simd_probe")
+    m.functions.push(BirFunctionEntry { def: 9, function: f9 })
+
+    // def 10: @export wasm_sizeof_probe() -> u64
+    // Packs (size_of<view u64>, align_of<view u64>, size_of<fn>, align_of<fn>, size_of<PtrCount>, align_of<PtrCount>, size_of<RuntimeCell>)
+    let f10 = ir_probe_fn(10, [], [], 1, [
+        1, 1, 1, 1, 1, 1, 1,       // r0..r6: 7 TypeSize results
+        1, 1, 1, 1, 1, 1,          // r7..r12: shift constants 8, 16, 24, 32, 40, 48
+        1, 1, 1, 1, 1, 1,          // r13..r18: shifted values
+        1, 1, 1, 1, 1, 1,          // r19..r24: OR accumulator
+    ], [
+        ir_probe_inst(BirOp.TypeSize { dst: 0, ty: 16, query: LayoutQuery.Size }),
+        ir_probe_inst(BirOp.TypeSize { dst: 1, ty: 16, query: LayoutQuery.Align }),
+        ir_probe_inst(BirOp.TypeSize { dst: 2, ty: 17, query: LayoutQuery.Size }),
+        ir_probe_inst(BirOp.TypeSize { dst: 3, ty: 17, query: LayoutQuery.Align }),
+        ir_probe_inst(BirOp.TypeSize { dst: 4, ty: 19, query: LayoutQuery.Size }),
+        ir_probe_inst(BirOp.TypeSize { dst: 5, ty: 19, query: LayoutQuery.Align }),
+        ir_probe_inst(BirOp.TypeSize { dst: 6, ty: 20, query: LayoutQuery.Size }),
+        ir_probe_const(7, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 8 }),
+        ir_probe_const(8, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 16 }),
+        ir_probe_const(9, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 24 }),
+        ir_probe_const(10, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 32 }),
+        ir_probe_const(11, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 40 }),
+        ir_probe_const(12, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 48 }),
+        ir_probe_inst(BirOp.Binary { dst: 13, operand_ty: 1, op: BirBinOp.ShlInRange, lhs: 1, rhs: 7 }),
+        ir_probe_inst(BirOp.Binary { dst: 14, operand_ty: 1, op: BirBinOp.ShlInRange, lhs: 2, rhs: 8 }),
+        ir_probe_inst(BirOp.Binary { dst: 15, operand_ty: 1, op: BirBinOp.ShlInRange, lhs: 3, rhs: 9 }),
+        ir_probe_inst(BirOp.Binary { dst: 16, operand_ty: 1, op: BirBinOp.ShlInRange, lhs: 4, rhs: 10 }),
+        ir_probe_inst(BirOp.Binary { dst: 17, operand_ty: 1, op: BirBinOp.ShlInRange, lhs: 5, rhs: 11 }),
+        ir_probe_inst(BirOp.Binary { dst: 18, operand_ty: 1, op: BirBinOp.ShlInRange, lhs: 6, rhs: 12 }),
+        ir_probe_inst(BirOp.Binary { dst: 19, operand_ty: 1, op: BirBinOp.BitOr, lhs: 0, rhs: 13 }),
+        ir_probe_inst(BirOp.Binary { dst: 20, operand_ty: 1, op: BirBinOp.BitOr, lhs: 19, rhs: 14 }),
+        ir_probe_inst(BirOp.Binary { dst: 21, operand_ty: 1, op: BirBinOp.BitOr, lhs: 20, rhs: 15 }),
+        ir_probe_inst(BirOp.Binary { dst: 22, operand_ty: 1, op: BirBinOp.BitOr, lhs: 21, rhs: 16 }),
+        ir_probe_inst(BirOp.Binary { dst: 23, operand_ty: 1, op: BirBinOp.BitOr, lhs: 22, rhs: 17 }),
+        ir_probe_inst(BirOp.Binary { dst: 24, operand_ty: 1, op: BirBinOp.BitOr, lhs: 23, rhs: 18 }),
+    ], 24)
+    f10.export_name = Option<str>.Some("wasm_sizeof_probe")
+    m.functions.push(BirFunctionEntry { def: 10, function: f10 })
+
+    // def 11: capture-free callee `fn plain_double(v: u64) -> u64 = v * 3`
+    let f11 = ir_probe_fn(11, [
+        BirParam { name: "v", slot: 0, ty: 1, convention: ParamConvention.Move },
+    ], [
+        BirSlot { id: 0, name: "v", ty: 1, kind: BirSlotKind.ParamValue },
+    ], 1, [1, 1, 1], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 3 }),
+        ir_probe_inst(BirOp.Binary { dst: 2, operand_ty: 1, op: BirBinOp.IntMulWrap, lhs: 0, rhs: 1 }),
+    ], 2)
+    m.functions.push(BirFunctionEntry { def: 11, function: f11 })
+
+    // def 12: 2-capture stack closure callee `fn stack_clos(arg: u64, cap_num: u64, cap_str: str) -> u64`
+    // Note `[2 x ptr]` environment with 4-byte alignment & stride 4 on Wasm32!
+    // Returns `arg + cap_num + cap_str.len + cap_str[5]`
+    let f12 = ir_probe_fn(12, [
+        BirParam { name: "arg", slot: 0, ty: 1, convention: ParamConvention.Move },
+        BirParam { name: "cap_num", slot: 1, ty: 1, convention: ParamConvention.Read },
+        BirParam { name: "cap_str", slot: 2, ty: 5, convention: ParamConvention.Read },
+    ], [
+        BirSlot { id: 0, name: "arg", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "cap_num", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 2, name: "cap_str", ty: 5, kind: BirSlotKind.ParamBorrow },
+    ], 1, [1, 1, 5, 1, 1, 3, 1, 1, 1, 1], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        BirInst { op: BirOp.LoadPlace { dst: 2, place: BirPlace { root: 2, projections: [] } }, origin: Option.None, ownership: Option.Some(OwnershipOp.Read { dst: 2, access: BirMem.Root { at: BirPlace { root: 2, projections: [] } }, loan: 0 }), body_start: 0, body_len: 0 },
+        ir_probe_inst(BirOp.StrLen { dst: 3, src: 2 }),
+        ir_probe_const(4, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 5 }),
+        ir_probe_inst(BirOp.StrByte { dst: 5, src: 2, index: 4, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.Cast { dst: 6, src_ty: 3, dst_ty: 1, kind: BirCastKind.IntExtendUnsigned, src: 5 }),
+        ir_probe_inst(BirOp.Binary { dst: 7, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 0, rhs: 1 }),
+        ir_probe_inst(BirOp.Binary { dst: 8, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 7, rhs: 3 }),
+        ir_probe_inst(BirOp.Binary { dst: 9, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 8, rhs: 6 }),
+    ], 9)
+    let f12_own = f12.counted.clone() ?? FnOwnership { regs: [], slots: [], blocks: [] }
+    f12_own.regs[2] = RcFlags { borrowed: true, needs_zero: false }
+    f12_own.slots[2] = RcFlags { borrowed: true, needs_zero: false }
+    f12.counted = Option.Some(f12_own)
+    m.functions.push(BirFunctionEntry { def: 12, function: f12 })
+
+    // def 13: @export wasm_closure_probe(x: u64) -> u64
+    // Exercises MakeFn (ty 17 `{ ptr, ptr }` 8B align 4) + MakeStackFn (ty 21 `{ ptr, ptr }` + `[2 x ptr]` align 4) + CallFn!
+    let f13 = ir_probe_fn(13, [
+        BirParam { name: "x", slot: 0, ty: 1, convention: ParamConvention.Read },
+    ], [
+        BirSlot { id: 0, name: "x", ty: 1, kind: BirSlotKind.ParamValue },
+    ], 1, [1, 17, 1, 5, 1, 6, 5, 21, 1, 1], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_inst(BirOp.MakeFn { dst: 1, code: 11, captures: [] }),
+        ir_probe_inst(BirOp.CallFn { dst: 2, callee: 1, args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Move }] }),
+        ir_probe_inst(BirOp.StrConst { dst: 3, value: "closure-wasm32" }),
+        ir_probe_const(4, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+        ir_probe_const(9, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 14 }),
+        ir_probe_inst(BirOp.StrSlice { dst: 5, src: 3, start: 4, end: 9, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.StrFromUtf8Unchecked { dst: 6, src: 5 }),
+        ir_probe_inst(BirOp.MakeStackFn { dst: 7, code: 12, captures: [
+            BirCallArg.ByValue { reg: 2, convention: ParamConvention.Read },
+            BirCallArg.ByValue { reg: 6, convention: ParamConvention.Read },
+        ] }),
+        ir_probe_inst(BirOp.CallFn { dst: 8, callee: 7, args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Move }] }),
+    ], 8)
+    let f13_own = f13.counted.clone() ?? FnOwnership { regs: [], slots: [], blocks: [] }
+    f13_own.blocks[0].insts[8] = InstOwnership { dead_uses: [6], single_use_dead: [6], unused_def: Option<u32>.None, changes: [] }
+    f13.counted = Option.Some(f13_own)
+    f13.export_name = Option<str>.Some("wasm_closure_probe")
+    m.functions.push(BirFunctionEntry { def: 13, function: f13 })
+
+    // Baked constant def 18: BakedBundle { text: "const32!", nums: [11, 22, 33], tree: Tree::Branch(Tree::Leaf(77), 99) }
+    // Baked nodes:
+    // 0: Str("const32!"), 1: U64(11), 2: U64(22), 3: U64(33), 4: Array([1, 2, 3]),
+    // 5: U64(77), 6: EnumVariant(def 16, variant 0 Leaf, [("val", 5)]),
+    // 7: U64(99), 8: EnumVariant(def 16, variant 1 Branch, [("left", 6), ("val", 7)]),
+    // 9: Struct(def 17, [("text", 0), ("nums", 4), ("tree", 8)])
+    m.baked = [
+        BirConstNode.Str { value: "const32!" },
+        BirConstNode.Scalar { scalar: BirScalar.U64, bits: 11 },
+        BirConstNode.Scalar { scalar: BirScalar.U64, bits: 22 },
+        BirConstNode.Scalar { scalar: BirScalar.U64, bits: 33 },
+        BirConstNode.Array { items: [1u32, 2u32, 3u32] },
+        BirConstNode.Scalar { scalar: BirScalar.U64, bits: 77 },
+        BirConstNode.Enum { def: 16, variant: "Leaf", fields: [BirConstField { name: "val", value: 5 }] },
+        BirConstNode.Scalar { scalar: BirScalar.U64, bits: 99 },
+        BirConstNode.Enum { def: 16, variant: "Branch", fields: [BirConstField { name: "left", value: 6 }, BirConstField { name: "val", value: 7 }] },
+        BirConstNode.Struct { def: 17, fields: [
+            BirConstField { name: "text", value: 0 },
+            BirConstField { name: "nums", value: 4 },
+            BirConstField { name: "tree", value: 8 },
+        ] },
+    ]
+    m.consts = [BirConstDef {
+        def: 18, ty: 23, init_fn: m.functions[11].function.clone(), value: Option<u32>.None,
+        blob: Option<DefHash>.None, baked: Option<BirConstValue>.Some(BirConstValue.Value { value: 9 }),
+    }]
+    m.const_order = [18]
+
+    // def 14: @export wasm_const_probe() -> u64
+    // Loads baked bundle (def 18) into local slot 0, reads text.len (8), text[4] ('t' = 116), nums.len (3), nums[1] (22),
+    // and extracts Tree::Branch tag (1) + val (99), then drops local slot 0 (testing immortal static str/buf/cell drop no-ops!).
+    let bp = BirPlace { root: 0, projections: [] }
+    let p_text = BirPlace { root: 0, projections: [BirProj.Field { field_idx: 0, field_ty: 5 }] }
+    let p_nums = BirPlace { root: 0, projections: [BirProj.Field { field_idx: 1, field_ty: 7 }] }
+    let p_tree = BirPlace { root: 0, projections: [BirProj.Field { field_idx: 2, field_ty: 22 }] }
+    let p_tree_val = BirPlace { root: 0, projections: [BirProj.Field { field_idx: 2, field_ty: 22 }, BirProj.Variant { variant_idx: 1, field_idx: 1, field_ty: 1 }] }
+    let f14 = ir_probe_fn(14, [], [
+        BirSlot { id: 0, name: "b", ty: 23, kind: BirSlotKind.Local },
+    ], 1, [
+        23, 5, 1, 1, 3, 1,         // r0: bundle, r1: text, r2: text.len, r3: idx4=4, r4: text[4], r5: u64(text[4])
+        1, 1, 1, 3, 1,             // r6: nums.len, r7: idx1=1, r8: nums[1], r9: tree_tag(u8), r10: tree_val
+        1, 1, 1, 1, 1, 1,          // r11..r15: sums, r16: u64(tree_tag)
+    ], [
+        ir_probe_inst(BirOp.LoadConstDef { dst: 0, def_hash: 18 }),
+        BirInst { op: BirOp.StorePlace { place: bp.clone(), src: 0 }, origin: Option.None, ownership: Option.Some(OwnershipOp.Fill { access: BirMem.Root { at: bp.clone() }, src: BirValueUse.Consume { reg: 0 } }), body_start: 0, body_len: 0 },
+        BirInst { op: BirOp.LoadPlace { dst: 1, place: p_text }, origin: Option.None, ownership: Option.Some(OwnershipOp.Read { dst: 1, access: BirMem.Root { at: bp.clone() }, loan: 0 }), body_start: 0, body_len: 0 },
+        ir_probe_inst(BirOp.StrLen { dst: 2, src: 1 }),
+        ir_probe_const(3, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 4 }),
+        ir_probe_inst(BirOp.StrByte { dst: 4, src: 1, index: 3, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.Cast { dst: 5, src_ty: 3, dst_ty: 1, kind: BirCastKind.IntExtendUnsigned, src: 4 }),
+        ir_probe_inst(BirOp.BufLen { dst: 6, source: BirBufRead.Place { place: p_nums.clone() } }),
+        ir_probe_const(7, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1 }),
+        ir_probe_inst(BirOp.BufGet { dst: 8, source: BirBufRead.Place { place: p_nums }, index: 7, bounds: Bounds.Proved, take: false }),
+        ir_probe_inst(BirOp.ReadRecTag { dst: 9, enum_hash: 16, place: p_tree }),
+        ir_probe_inst(BirOp.Cast { dst: 16, src_ty: 3, dst_ty: 1, kind: BirCastKind.IntExtendUnsigned, src: 9 }),
+        ir_probe_copy_load(10, p_tree_val),
+        ir_probe_inst(BirOp.Binary { dst: 11, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 2, rhs: 5 }),
+        ir_probe_inst(BirOp.Binary { dst: 12, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 11, rhs: 6 }),
+        ir_probe_inst(BirOp.Binary { dst: 13, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 12, rhs: 8 }),
+        ir_probe_inst(BirOp.Binary { dst: 14, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 13, rhs: 16 }),
+        ir_probe_inst(BirOp.Binary { dst: 15, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 14, rhs: 10 }),
+        BirInst { op: BirOp.DropSlot { slot: 0 }, origin: Option.None, ownership: Option.Some(OwnershipOp.Drop { access: BirMem.Root { at: bp }, flag: Option.None, reuse: Option.None }), body_start: 0, body_len: 0 },
+    ], 15)
+    let f14_own = f14.counted.clone() ?? FnOwnership { regs: [], slots: [], blocks: [] }
+    f14_own.regs[1] = RcFlags { borrowed: true, needs_zero: false }
+    f14_own.blocks[0].entry = [SlotState.Uninit]
+    f14_own.blocks[0].insts[1].changes = [SlotChange { slot: 0, state: SlotState.Init }]
+    f14_own.blocks[0].insts[18].changes = [SlotChange { slot: 0, state: SlotState.Uninit }]
+    f14.counted = Option.Some(f14_own)
+    f14.export_name = Option<str>.Some("wasm_const_probe")
+    m.functions.push(BirFunctionEntry { def: 14, function: f14 })
+
+    // def 19: std.rt.str_clone_val(data: u64, len: u64, cap: u64) -> (u64, u64, u64)
+    let f19 = ir_probe_fn(19, [
+        BirParam { name: "data", slot: 0, ty: 1, convention: ParamConvention.Move },
+        BirParam { name: "len", slot: 1, ty: 1, convention: ParamConvention.Move },
+        BirParam { name: "cap", slot: 2, ty: 1, convention: ParamConvention.Move },
+    ], [
+        BirSlot { id: 0, name: "data", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "len", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 2, name: "cap", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 3, name: "out", ty: 25, kind: BirSlotKind.Local },
+    ], 25, [1, 1, 1, 25], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_copy_load(2, BirPlace { root: 2, projections: [] }),
+        ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 3, projections: [BirProj.Field { field_idx: 0, field_ty: 1 }] }, src: 0 }),
+        ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 3, projections: [BirProj.Field { field_idx: 1, field_ty: 1 }] }, src: 1 }),
+        ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 3, projections: [BirProj.Field { field_idx: 2, field_ty: 1 }] }, src: 2 }),
+        ir_probe_copy_load(3, BirPlace { root: 3, projections: [] }),
+    ], 3)
+    m.functions.push(BirFunctionEntry { def: 19, function: f19 })
+
+    // def 20: std.rt.buf_copy_val_aligned(old_data: u64, len: u64, cap: u64, size: u64, align: u64, site: u64) -> (u64, u64, u64)
+    let f20 = ir_probe_fn(20, [
+        BirParam { name: "old_data", slot: 0, ty: 1, convention: ParamConvention.Move },
+        BirParam { name: "len", slot: 1, ty: 1, convention: ParamConvention.Move },
+        BirParam { name: "cap", slot: 2, ty: 1, convention: ParamConvention.Move },
+        BirParam { name: "size", slot: 3, ty: 1, convention: ParamConvention.Move },
+        BirParam { name: "align", slot: 4, ty: 1, convention: ParamConvention.Move },
+        BirParam { name: "site", slot: 5, ty: 1, convention: ParamConvention.Move },
+    ], [
+        BirSlot { id: 0, name: "old_data", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "len", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 2, name: "cap", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 3, name: "size", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 4, name: "align", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 5, name: "site", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 6, name: "out", ty: 25, kind: BirSlotKind.Local },
+    ], 25, [1, 25], [
+        ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+        ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 6, projections: [BirProj.Field { field_idx: 0, field_ty: 1 }] }, src: 0 }),
+        ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 6, projections: [BirProj.Field { field_idx: 1, field_ty: 1 }] }, src: 0 }),
+        ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 6, projections: [BirProj.Field { field_idx: 2, field_ty: 1 }] }, src: 0 }),
+        ir_probe_copy_load(1, BirPlace { root: 6, projections: [] }),
+    ], 1)
+    m.functions.push(BirFunctionEntry { def: 20, function: f20 })
+
+        BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+test "end-to-end Wasm32 shard, baked ConstBlob, and freestanding runtime compile under clang-23 -O3 -msimd128, emit v128 swizzle/bitmask in llvm-objdump-23, link via wasm-ld-23 --gc-sections, and execute live" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        let w = w32_full_spine_wire("wasm32-unknown-unknown")
+        let const_in = fixture_const_input(w.clone(), 18, false)?
+        let const_ref = fixture_const_ref(w.module, 18, [UnitBakedBuf { fields: [1u64], len: 3 }])?
+        let const_body = unit_const_ir(const_in.clone())?
+        let const_ir = "target datalayout = \"${shard_layout(LlvmTarget.Wasm32Unknown)}\"\ntarget triple = \"wasm32-unknown-unknown\"\n$const_body"
+        // 32-bit ConstBlob checks: 4-byte ptr relocations + [4 x i8] zeroinitializer padding on 24B str/buf handles!
+        assert const_ir.contains("[4 x i8] zeroinitializer")
+        w32_assert_clean_ptr_align(const_ir)?
+
+        let rt_all: Vec<str> = ["std.rt.str_copy_bytes", "std.rt.str_free_val", "std.rt.buf_grow_val", "std.rt.buf_free_sized", "std.rt.str_clone_val", "std.rt.buf_copy_val_aligned"]
+        let c_one: Vec<UnitConstRef> = [const_ref]
+        let c_none: Vec<UnitConstRef> = []
+        let units: Vec<UnitInput> = []
+        let blames: Vec<EntryBlame> = []
+        for def in [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 19u32, 20u32] {
+            let base_u = if def == 14u32 {
+                fixture_unit_input_with(w, def, StepCount.Off, false, c_one)?
+            } else {
+                fixture_unit_input_with(w, def, StepCount.Off, false, c_none)?
+            }
+            blames.push(EntryBlame { sym: UnitSym { raw: "${base_u.self_sym.blame_sym.raw}" }, text: "w32_fn_$def" })
+            let u = fixture_with_runtime(base_u, w.module, rt_all)?
+            if def == 9u32 { u.simd_isa = SimdIsa.WasmSimd128 }
+            units.push(u)
+        }
+        let meta_body = unit_library_metadata("wasm32-unknown-unknown", LlvmTarget.Wasm32Unknown, blames, false)
+        let meta_ir = "target datalayout = \"${shard_layout(LlvmTarget.Wasm32Unknown)}\"\n$meta_body"
+        let shard_ir = emit_fn_shard(units, ShardConfig { target: "wasm32-unknown-unknown" })?
+        w32_assert_clean_ptr_align(shard_ir)?
+
+        // Verify Wasm32 IR structural contracts:
+        assert shard_ir.contains("target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"")
+        assert shard_ir.contains("target triple = \"wasm32-unknown-unknown\"")
+        assert shard_ir.contains("{ ptr, i32, i64, i64 }")
+        assert shard_ir.contains("@llvm.wasm.swizzle(<16 x i8>")
+        assert shard_ir.contains("@llvm.wasm.bitmask.v16i8(<16 x i8>")
+        assert shard_ir.contains("@__blood_sha256_scalar")
+        assert !shard_ir.contains("@llvm.x86.") && !shard_ir.contains("@llvm.aarch64.")
+        for exp in ["wasm_arith", "wasm_sso_probe", "wasm_vec_probe", "wasm_simd_probe", "wasm_sizeof_probe", "wasm_closure_probe", "wasm_const_probe"] {
+            assert shard_ir.contains("\"wasm-export-name\"=\"$exp\"")
+            assert shard_ir.contains("ptr @$exp")
+        }
+        assert shard_ir.contains("@llvm.used = appending global [7 x ptr]")
+
+        // Compare deferred BirOp.TypeSize emission for def 10 on Wasm32 vs x86_64 from the SAME function body:
+        let w64 = w32_full_spine_wire("x86_64-unknown-linux-gnu")
+        let u10_64 = fixture_unit_input(w64, 10, StepCount.Off, false)?
+        let ir10_64 = emit_fn_unit(u10_64)?
+        assert ir10_64.contains("add i64 0, 16") && !ir10_64.contains("add i64 0, 4\n")
+        assert shard_ir.contains("add i64 0, 4\n") && shard_ir.contains("add i64 0, 8\n")
+
+        let rt_ir = unit_rt_ir(RtInput { target: "wasm32-unknown-unknown", arena_capacity_bytes: 65536, unchecked_bounds: false, apple_objc: false, mode: RtMode.Library })?
+
+        let dir = std.os.temp_dir("/tmp", "blood-w32-e2e")?
+        shard_test_write("$dir/shard.ll", shard_ir)?
+        shard_test_write("$dir/const.ll", const_ir)?
+        shard_test_write("$dir/meta.ll", meta_ir)?
+        shard_test_write("$dir/rt.ll", rt_ir)?
+
+        let _ = w32_run_out(cc.clone(), ["-x", "ir", "-Wno-override-module", "--target=wasm32-unknown-unknown", "-O3", "-msimd128", "-c", "$dir/shard.ll", "-o", "$dir/shard.o"])?
+        let _ = w32_run_out(cc.clone(), ["-x", "ir", "-Wno-override-module", "--target=wasm32-unknown-unknown", "-O3", "-msimd128", "-c", "$dir/const.ll", "-o", "$dir/const.o"])?
+        let _ = w32_run_out(cc.clone(), ["-x", "ir", "-Wno-override-module", "--target=wasm32-unknown-unknown", "-O3", "-msimd128", "-c", "$dir/meta.ll", "-o", "$dir/meta.o"])?
+        let _ = w32_run_out(cc, ["-x", "ir", "-Wno-override-module", "--target=wasm32-unknown-unknown", "-O3", "-msimd128", "-c", "$dir/rt.ll", "-o", "$dir/rt.o"])?
+
+        let objdump = w32_find_objdump()
+        if objdump != "" {
+            let dis = w32_run_out(objdump, ["-d", "$dir/shard.o"])?
+            assert dis.contains("v128")
+            assert dis.contains("i8x16.swizzle")
+            assert dis.contains("i8x16.bitmask")
+        }
+
+        let wasm_ld = wasm_find_ld()
+        if std.os.linux() { assert wasm_ld != "" }
+        if wasm_ld != "" {
+            // Link WITHOUT any `--export=` flags: `"wasm-export-name"` + `@llvm.used` alone must survive `--gc-sections`!
+            let _ = w32_run_out(wasm_ld, ["--no-entry", "--gc-sections", "$dir/shard.o", "$dir/const.o", "$dir/meta.o", "$dir/rt.o", "-o", "$dir/spine.wasm"])?
+            let wasm_bytes = provide { std.sys.SystemFs } { std.sys.Fs.read("$dir/spine.wasm")? }
+            let sum = wasm_parse_binary(wasm_bytes)?
+            assert sum.import_sections == 0
+            assert wasm_has_export(sum, "memory", 2u8)
+            for exp in ["blood_alloc", "blood_free", "__blood_last_trap_ptr", "wasm_arith", "wasm_sso_probe", "wasm_vec_probe", "wasm_simd_probe", "wasm_sizeof_probe", "wasm_closure_probe", "wasm_const_probe"] {
+                assert wasm_has_export(sum, exp, 0u8)
+            }
+
+            let js_bin = wasm_find_js_runner()
+            if js_bin != "" {
+                let js = "const fs = require('fs');\nconst bytes = fs.readFileSync(process.argv[2]);\nconst mod = new WebAssembly.Module(bytes);\nconst inst = new WebAssembly.Instance(mod, {});\nconst e = inst.exports;\nconst a = e.wasm_arith(10n, 3n);\nif (a !== 82n) throw new Error('arith=' + a);\nconst sso = e.wasm_sso_probe();\nif (sso !== 18440n) throw new Error('sso=' + sso);\nconst vec = e.wasm_vec_probe(7n);\nif (vec !== 111n) throw new Error('vec=' + vec);\nconst simd = BigInt.asUintN(64, e.wasm_simd_probe(0, 51));\nif (simd !== 0x1008100810080000n) throw new Error('simd=0x' + simd.toString(16));\nconst sz = e.wasm_sizeof_probe();\nif (sz !== 0x04040804080404n) throw new Error('sz=0x' + sz.toString(16));\nconst cl = e.wasm_closure_probe(5n);\nif (cl !== 148n) throw new Error('cl=' + cl);\nconst cb = e.wasm_const_probe();\nif (cb !== 249n) throw new Error('cb=' + cb);\nconsole.log('WASM_SPINE_LIVE_OK');\n"
+                shard_test_write("$dir/check.js", js)?
+                let jout = w32_run_out(js_bin, ["$dir/check.js", "$dir/spine.wasm"])?
+                assert jout.contains("WASM_SPINE_LIVE_OK")
+            }
+        }
+        std.os.remove_all(dir)?
+    }
+}
+/// A slice of a zero-sized element (`[u8; 0]`) counts elements that span no bytes:
+/// `emit_rt_slice_from_parts` skips its 32-bit byte-length gate for one, yet every slice producer
+/// still enforces `len < [[compiler.CAP_LIMIT]]`, so even a 32-bit slice is capped at
+/// `CAP_LIMIT - 1` (not `i64::MAX`, and not `u32::MAX`), including `[()]` now that `unit_layout`
+/// gives `{ 0, 1 }`. A one-byte element (`[u8]`) keeps the 32-bit `u32::MAX` bound the same
+/// emitter checks.
+test "a 32-bit slice of a zero-sized element assumes CAP_LIMIT - 1 while a byte element assumes u32::MAX" {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_scalar(BirScalar.U8), ty_slice(5), ty_slice(2), ty_array(2, 0), ty_slice(0)]
+    m.refs = [tcallee(0x9301), tcallee(0x9302), tcallee(0x9303)]
+    let zst = ir_probe_fn(0,
+        [BirParam { name: "xs", slot: 0, ty: 3, convention: ParamConvention.Read }],
+        [BirSlot { id: 0, name: "xs", ty: 3, kind: BirSlotKind.ParamBorrow }],
+        0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+    let bytes = ir_probe_fn(1,
+        [BirParam { name: "xs", slot: 0, ty: 4, convention: ParamConvention.Read }],
+        [BirSlot { id: 0, name: "xs", ty: 4, kind: BirSlotKind.ParamBorrow }],
+        0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+    let unit_el = ir_probe_fn(2,
+        [BirParam { name: "xs", slot: 0, ty: 6, convention: ParamConvention.Read }],
+        [BirSlot { id: 0, name: "xs", ty: 6, kind: BirSlotKind.ParamBorrow }],
+        0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0)
+    m.functions = [BirFunctionEntry { def: 0, function: zst }, BirFunctionEntry { def: 1, function: bytes }, BirFunctionEntry { def: 2, function: unit_el }]
+    let w = BirWire { target: "wasm32-unknown-unknown", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+    let zst_ir = emit_fn_unit(fixture_unit_input(w.clone(), 0, StepCount.Off, false)?)?
+    assert zst_ir.contains("icmp ule i64 %arg_0_len, ${CAP_LIMIT - 1}")
+    assert !zst_ir.contains("icmp ule i64 %arg_0_len, 9223372036854775807")
+    assert !zst_ir.contains("icmp ule i64 %arg_0_len, 4294967295")
+    let byte_ir = emit_fn_unit(fixture_unit_input(w.clone(), 1, StepCount.Off, false)?)?
+    assert byte_ir.contains("icmp ule i64 %arg_0_len, 4294967295")
+    assert !byte_ir.contains("icmp ule i64 %arg_0_len, 9223372036854775807")
+    let unit_ir = emit_fn_unit(fixture_unit_input(w, 2, StepCount.Off, false)?)?
+    assert unit_ir.contains("icmp ule i64 %arg_0_len, ${CAP_LIMIT - 1}")
+}
+
+test "C_RT_SIGS: wasm32-unknown alias, i32 size_t CCall, and 121 pinned C sigs" {
+    provide { std.os.Libc } {
+        assert C_RT_SIGS.len() == 121
+        assert runtime_declaration_for("strlen", PtrWidth.B32) == Option.Some("declare i32 @strlen(ptr nocapture readonly) nounwind readonly")
+        assert runtime_declaration_for("memcmp", PtrWidth.B32) == Option.Some("declare i32 @memcmp(ptr nocapture readonly, ptr nocapture readonly, i32) nounwind readonly")
+        assert runtime_declaration_for("memchr", PtrWidth.B32) == Option.Some("declare ptr @memchr(ptr readonly, i32, i32) nounwind readonly")
+        assert runtime_declaration_for("strlen", PtrWidth.B64) == Option.Some("declare i64 @strlen(ptr nocapture readonly) nounwind readonly")
+
+        let rt = test_rt_input()
+        rt.target = "wasm32-unknown-unknown"
+        let rt_ir = unit_rt_ir(rt)?
+        assert rt_ir.contains("define hidden i32 @strlen(ptr nocapture readonly %s)")
+        assert rt_ir.contains("define hidden i32 @memcmp(ptr nocapture readonly %a, ptr nocapture readonly %b, i32 %n)")
+        assert rt_ir.contains("define hidden ptr @memchr(ptr readonly %s, i32 %c, i32 %n)")
+
+        // Emit a wasm32 unit calling strlen (bound as u64) and memcmp (u64 len) via BirOp.CCall and verify link with rt_ir!
+        let m = empty_module()
+        // 0: (), 1: u64, 2: u8, 3: [u8], 4: Handle enum (u64 payload, like std.rt.CStrPtr), 5: i32
+        m.refs = [tcallee(0x8601u64), tlayout(0x8602u64)]
+        m.enums = [BirEnumDef { def: 1, variants: [BirVariantDef { name: "Raw", fields: [BirField { name: "addr", ty: 1 }], field_ranges: no_ranges() }], group: [1], repr: BirRepr.Default, align: 0 }]
+        m.enum_order = [0u32]
+        m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_scalar(BirScalar.U8), BirTypeNode.Slice { elem: 2 }, BirTypeNode.Enum { def: 1 }, ty_scalar(BirScalar.I32)]
+        let sig_strlen = CSignature {
+            symbol: "strlen", kind: FfiKind.Plain, params: [CParam.Handle { nullable: false }], ret: CRet.Int { scalar: BirScalar.U64 },
+            errno: false, variadic_from: Option.None, callbacks: [],
+        }
+        let sig_memcmp = CSignature {
+            symbol: "memcmp", kind: FfiKind.Plain, params: [CParam.Handle { nullable: false }, CParam.Slice { writable: false }],
+            ret: CRet.Int { scalar: BirScalar.I32 }, errno: false, variadic_from: Option.None, callbacks: [],
+        }
+        let f = ir_probe_fn(
+            0,
+            [BirParam { name: "p", slot: 0, ty: 4, convention: ParamConvention.Read }, BirParam { name: "dst", slot: 1, ty: 3, convention: ParamConvention.Read }],
+            [BirSlot { id: 0, name: "p", ty: 4, kind: BirSlotKind.ParamValue }, BirSlot { id: 1, name: "dst", ty: 3, kind: BirSlotKind.ParamValue }],
+            1, [4, 1, 5],
+            [
+                ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+                ir_probe_inst(BirOp.CCall { dst: 1, errno: Option.None, sig: sig_strlen, args: [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Read }] }),
+                ir_probe_inst(BirOp.CCall { dst: 2, errno: Option.None, sig: sig_memcmp, args: [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Read }, BirCallArg.ByPlace { place: BirPlace { root: 1, projections: [] }, convention: ParamConvention.Read }] }),
+            ],
+            1,
+        )
+        m.functions.push(BirFunctionEntry { def: 0, function: f })
+        let w = BirWire { target: "wasm32-unknown-unknown", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+        let u_inp = ir_probe_unit(w, [])?; u_inp.simd_isa = SimdIsa.WasmSimd128; let u_ir = emit_fn_unit(u_inp)?
+        assert u_ir.contains("declare i32 @strlen(ptr nocapture readonly) nounwind readonly")
+        assert u_ir.contains("declare i32 @memcmp(ptr nocapture readonly, ptr nocapture readonly, i32) nounwind readonly")
+        assert u_ir.contains("zext i32 ") && u_ir.contains(" to i64")
+        assert u_ir.contains("trunc i64 ") && u_ir.contains(" to i32")
+        u_ir = std.text.replace(u_ir, " = external hidden constant i8", " = internal constant i8 0")
+        let sym = fn_symbol(tsym(0x8601u64))
+        u_ir.push("\ndefine i64 @exp_copy(i64 %p, ptr %dst) #0 {\n  %n = call fastcc i64 ${sym}(i64 %p, ptr nonnull align 8 %dst)\n  ret i64 %n\n}\n")
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let wasm_ld = wasm_find_ld()
+        if std.os.linux() { assert wasm_ld != "" }
+        if wasm_ld != "" {
+            let dir = std.os.temp_dir("/tmp", "blood-w32-sizet")?
+            defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+            shard_test_write("$dir/u.ll", u_ir)?
+            shard_test_write("$dir/rt.ll", rt_ir)?
+            let _ = w32_run_out(cc, ["-x", "ir", "-Wno-override-module", "--target=wasm32-unknown-unknown", "-O3", "-msimd128", "-c", "$dir/u.ll", "-o", "$dir/u.o"])?
+            let _ = w32_run_out(cc, ["-x", "ir", "-Wno-override-module", "--target=wasm32-unknown-unknown", "-O3", "-msimd128", "-c", "$dir/rt.ll", "-o", "$dir/rt.o"])?
+            let _ = w32_run_out(wasm_ld, ["--no-entry", "--gc-sections", "--export=exp_copy", "$dir/u.o", "$dir/rt.o", "-o", "$dir/out.wasm"])?
+            let wb = provide { std.sys.SystemFs } { std.sys.Fs.read("$dir/out.wasm")? }
+            let sum = wasm_parse_binary(wb)?
+            assert sum.import_sections == 0 && wb.len() < 51200u64
+        }
+    }
+}
+test "wasm32 and wasm32-wasip1 emit 32-bit size_t ABI for malloc, posix_memalign, calloc, realloc, and snprintf" {
+    assert runtime_declaration_for("malloc", PtrWidth.B32) == Option.Some("declare noalias ptr @malloc(i32) nounwind")
+    assert runtime_declaration_for("posix_memalign", PtrWidth.B32) == Option.Some("declare i32 @posix_memalign(ptr, i32, i32) nounwind")
+    assert runtime_declaration_for("calloc", PtrWidth.B32) == Option.Some("declare ptr @calloc(i32, i32) nounwind")
+    assert runtime_declaration_for("realloc", PtrWidth.B32) == Option.Some("declare ptr @realloc(ptr, i32) nounwind")
+    assert runtime_declaration_for("memcpy", PtrWidth.B32) == Option.Some("declare ptr @memcpy(ptr, ptr nocapture readonly, i32) nounwind")
+    assert runtime_declaration_for("memmove", PtrWidth.B32) == Option.Some("declare ptr @memmove(ptr, ptr nocapture readonly, i32) nounwind")
+    assert runtime_declaration_for("memset", PtrWidth.B32) == Option.Some("declare ptr @memset(ptr, i32, i32) nounwind")
+    assert runtime_declaration_for("snprintf", PtrWidth.B32) == Option.Some("declare i32 @snprintf(ptr, i32, ptr nocapture readonly, ...) nounwind")
+    assert runtime_declaration_for("malloc", PtrWidth.B64) == Option.Some("declare noalias ptr @malloc(i64) nounwind")
+    assert runtime_declaration_for("posix_memalign", PtrWidth.B64) == Option.Some("declare i32 @posix_memalign(ptr, i64, i64) nounwind")
+    assert runtime_declaration_for("calloc", PtrWidth.B64) == Option.Some("declare i64 @calloc(i64, i64) nounwind")
+    assert runtime_declaration_for("realloc", PtrWidth.B64) == Option.Some("declare i64 @realloc(i64, i64) nounwind")
+    assert runtime_declaration_for("memcpy", PtrWidth.B64) == Option.Some("declare ptr @memcpy(ptr, ptr nocapture readonly, i64) nounwind")
+    assert runtime_declaration_for("memmove", PtrWidth.B64) == Option.Some("declare ptr @memmove(ptr, ptr nocapture readonly, i64) nounwind")
+    assert runtime_declaration_for("memset", PtrWidth.B64) == Option.Some("declare ptr @memset(ptr, i32, i64) nounwind")
+
+    for triple in ["wasm32-unknown-unknown", "wasm32-wasip1"] {
+        let m = empty_module()
+        m.refs = [tcallee(0x8701u64)]
+        m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_scalar(BirScalar.I32)]
+        let sig_cal = CSignature {
+            symbol: "calloc", kind: FfiKind.Plain,
+            params: [CParam.Int { scalar: BirScalar.U64 }, CParam.Int { scalar: BirScalar.U64 }],
+            ret: CRet.Int { scalar: BirScalar.U64 },
+            errno: false, variadic_from: Option.None, callbacks: [],
+        }
+        let sig_rea = CSignature {
+            symbol: "realloc", kind: FfiKind.Plain,
+            params: [CParam.Int { scalar: BirScalar.U64 }, CParam.Int { scalar: BirScalar.U64 }],
+            ret: CRet.Int { scalar: BirScalar.U64 },
+            errno: false, variadic_from: Option.None, callbacks: [],
+        }
+        let sig_pm = CSignature {
+            symbol: "posix_memalign", kind: FfiKind.Plain,
+            params: [CParam.ScalarPtr { scalar: BirScalar.U64, nullable: false }, CParam.Int { scalar: BirScalar.U64 }, CParam.Int { scalar: BirScalar.U64 }],
+            ret: CRet.Int { scalar: BirScalar.I32 },
+            errno: false, variadic_from: Option.None, callbacks: [],
+        }
+        let f = ir_probe_fn(
+            0,
+            [BirParam { name: "n", slot: 0, ty: 1, convention: ParamConvention.Move }],
+            [
+                BirSlot { id: 0, name: "n", ty: 1, kind: BirSlotKind.ParamValue },
+                BirSlot { id: 1, name: "out", ty: 1, kind: BirSlotKind.Local },
+            ],
+            1, [1, 1, 1, 1, 2],
+            [
+                ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+                ir_probe_inst(BirOp.RtAlloc { dst: 1, size: 0 }),
+                ir_probe_inst(BirOp.CCall {
+                    dst: 2, errno: Option.None, sig: sig_cal,
+                    args: [
+                        BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read },
+                        BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read },
+                    ],
+                }),
+                ir_probe_inst(BirOp.CCall {
+                    dst: 3, errno: Option.None, sig: sig_rea,
+                    args: [
+                        BirCallArg.ByValue { reg: 2, convention: ParamConvention.Read },
+                        BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read },
+                    ],
+                }),
+                ir_probe_inst(BirOp.CCall {
+                    dst: 4, errno: Option.None, sig: sig_pm,
+                    args: [
+                        BirCallArg.ByPlace { place: BirPlace { root: 1, projections: [] }, convention: ParamConvention.Inout },
+                        BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read },
+                        BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read },
+                    ],
+                }),
+            ],
+            3,
+        )
+        m.functions.push(BirFunctionEntry { def: 0, function: f })
+        let w = BirWire { target: triple.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+        let u_inp = ir_probe_unit(w, [])?
+        u_inp.simd_isa = SimdIsa.WasmSimd128
+        let u_ir = emit_fn_unit(u_inp)?
+        assert u_ir.contains("declare noalias ptr @malloc(i32) nounwind")
+        assert u_ir.contains("declare i32 @posix_memalign(ptr, i32, i32) nounwind")
+        // A raw `u64` calloc/realloc result and realloc's address are pointers in C: `ptr`, widened back.
+        assert u_ir.contains("declare ptr @calloc(i32, i32) nounwind")
+        assert u_ir.contains("declare ptr @realloc(ptr, i32) nounwind")
+        assert u_ir.contains("call noalias ptr @malloc(i32 ")
+        assert u_ir.contains("call ptr (i32, i32) @calloc(i32 ")
+        assert u_ir.contains("call ptr (ptr, i32) @realloc(ptr %csz_a0_")
+        assert u_ir.contains("inttoptr i64 ") && u_ir.contains("ptrtoint ptr %cszp_")
+        assert !u_ir.contains("@realloc(i32") && !u_ir.contains("i32 @calloc(")
+        assert u_ir.contains("call i32 (ptr, i32, i32) @posix_memalign(ptr ")
+        assert !u_ir.contains("@malloc(i64") && !u_ir.contains("@posix_memalign(ptr, i64")
+        assert !u_ir.contains("@calloc(i64") && !u_ir.contains("@realloc(i64")
+    }
+}
+
+/// A wasm32 direct call to a C `size_t` function whose extern names other types than
+/// `runtime_c_sig_for(..., PtrWidth.B32)` (a `calloc` answering a handle, a `malloc` answering a `u64`, a `realloc` over a
+/// handle) still declares and calls one 32-bit ABI: each `size_t` operand and a 64-bit integer
+/// result are `i32` at both the `declare` and the `call`. A disagreement there is a Wasm signature
+/// mismatch, which clang lowers to a `_bitcast_invalid` stub that is one `unreachable`.
+test "wasm32 size_t C calls declare and call one 32-bit ABI whatever the extern's own result and pointer types" {
+    provide { std.os.Libc } {
+        for triple in ["wasm32-unknown-unknown", "wasm32-wasip1"] {
+            let m = empty_module()
+            // 0: (), 1: u64, 2: a handle enum (u64 payload, like std.rt.CStrPtr)
+            m.refs = [tcallee(0x8711u64), tlayout(0x8712u64)]
+            m.enums = [BirEnumDef { def: 1, variants: [BirVariantDef { name: "Raw", fields: [BirField { name: "addr", ty: 1 }], field_ranges: no_ranges() }], group: [1], repr: BirRepr.Default, align: 0 }]
+            m.enum_order = [0u32]
+            m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Enum { def: 1 }]
+            let sig_calloc = CSignature {
+                symbol: "calloc", kind: FfiKind.Plain,
+                params: [CParam.Int { scalar: BirScalar.U64 }, CParam.Int { scalar: BirScalar.U64 }],
+                ret: CRet.Handle { nullable: false }, errno: false, variadic_from: Option.None, callbacks: [],
+            }
+            let sig_malloc = CSignature {
+                symbol: "malloc", kind: FfiKind.Plain, params: [CParam.Int { scalar: BirScalar.U64 }],
+                ret: CRet.Int { scalar: BirScalar.U64 }, errno: false, variadic_from: Option.None, callbacks: [],
+            }
+            let sig_realloc = CSignature {
+                symbol: "realloc", kind: FfiKind.Plain,
+                params: [CParam.Handle { nullable: false }, CParam.Int { scalar: BirScalar.U64 }],
+                ret: CRet.Handle { nullable: false }, errno: false, variadic_from: Option.None, callbacks: [],
+            }
+            let f = ir_probe_fn(
+                0,
+                [BirParam { name: "n", slot: 0, ty: 1, convention: ParamConvention.Read }, BirParam { name: "p", slot: 1, ty: 2, convention: ParamConvention.Read }],
+                [BirSlot { id: 0, name: "n", ty: 1, kind: BirSlotKind.ParamValue }, BirSlot { id: 1, name: "p", ty: 2, kind: BirSlotKind.ParamValue }],
+                1, [1, 2, 1, 2],
+                [
+                    ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+                    ir_probe_inst(BirOp.CCall { dst: 1, errno: Option.None, sig: sig_calloc, args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }, BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] }),
+                    ir_probe_inst(BirOp.CCall { dst: 2, errno: Option.None, sig: sig_malloc, args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] }),
+                    ir_probe_inst(BirOp.CCall { dst: 3, errno: Option.None, sig: sig_realloc, args: [BirCallArg.ByPlace { place: BirPlace { root: 1, projections: [] }, convention: ParamConvention.Read }, BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] }),
+                ],
+                2,
+            )
+            m.functions.push(BirFunctionEntry { def: 0, function: f })
+            let w = BirWire { target: triple.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+            let u_inp = ir_probe_unit(w, [])?
+            u_inp.simd_isa = SimdIsa.WasmSimd128
+            let u_ir = emit_fn_unit(u_inp)?
+            assert u_ir.contains("declare ptr @calloc(i32, i32)")
+            assert u_ir.contains("call ptr (i32, i32) @calloc(i32 ")
+            assert u_ir.contains("call ptr (i32) @malloc(i32 ")
+            assert u_ir.contains("declare ptr @realloc(ptr, i32)")
+            assert u_ir.contains("call ptr (ptr, i32) @realloc(ptr ")
+            assert !u_ir.contains("@calloc(i64") && !u_ir.contains("@malloc(i64") && !u_ir.contains("@realloc(ptr, i64")
+            assert !u_ir.contains("(i32, i32) @calloc(i64") && !u_ir.contains("i64 @malloc(")
+            let cc = ir_judge_cc()
+            assert cc != ""
+            let dir = std.os.temp_dir("/tmp", "blood-w32-sizet-abi")?
+            defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+            shard_test_write("$dir/u.ll", u_ir)?
+            let asm = w32_run_out(cc, ["-x", "ir", "-Wno-override-module", "--target=wasm32-unknown-unknown", "-O0", "-S", "$dir/u.ll", "-o", "-"])?
+            assert !asm.contains("bitcast_invalid")
+            assert asm.contains("calloc (i32, i32) -> (i32)")
+            assert asm.contains("malloc (i32) -> (i32)")
+            assert asm.contains("realloc (i32, i32) -> (i32)")
+        }
+    }
+}
+
+/// A plain extern C signature with no errno.
+fn w32_raw_sig(move symbol: str, move params: Vec<CParam>, move ret: CRet, move variadic_from: Option<u8>) -> CSignature {
+    CSignature { symbol, kind: FfiKind.Plain, params, ret, errno: false, variadic_from, callbacks: [] }
+}
+
+/// A by-value read of register `reg`.
+fn w32_by(reg: u32) -> BirCallArg { BirCallArg.ByValue { reg, convention: ParamConvention.Read } }
+
+/// A wasm32 module whose externs spell C pointers and `size_t`s as raw `u64`s: `free(u64)`,
+/// `malloc(u64) -> u64`, `memcmp(u64, u64, u64) -> i32`, `memcpy(u64, u64, u64) -> u64` and
+/// `snprintf(u64, u64, u64, ...) -> i32`.
+fn w32_raw_c_wire(triple: str) -> BirWire {
+    let m = empty_module()
+    // 0: (), 1: u64, 2: i32
+    m.refs = [tcallee(0x8721u64)]
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_scalar(BirScalar.I32)]
+    let u = CParam.Int { scalar: BirScalar.U64 }
+    let f = ir_probe_fn(
+        0,
+        [BirParam { name: "n", slot: 0, ty: 1, convention: ParamConvention.Read }],
+        [BirSlot { id: 0, name: "n", ty: 1, kind: BirSlotKind.ParamValue }],
+        1, [1, 1, 2, 1, 2, 0],
+        [
+            ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+            ir_probe_inst(BirOp.CCall { dst: 1, errno: Option.None, sig: w32_raw_sig("malloc", [u], CRet.Int { scalar: BirScalar.U64 }, .None), args: [w32_by(0)] }),
+            ir_probe_inst(BirOp.CCall { dst: 2, errno: Option.None, sig: w32_raw_sig("memcmp", [u, u, u], CRet.Int { scalar: BirScalar.I32 }, .None), args: [w32_by(1), w32_by(0), w32_by(0)] }),
+            ir_probe_inst(BirOp.CCall { dst: 3, errno: Option.None, sig: w32_raw_sig("memcpy", [u, u, u], CRet.Int { scalar: BirScalar.U64 }, .None), args: [w32_by(1), w32_by(0), w32_by(0)] }),
+            ir_probe_inst(BirOp.CCall { dst: 4, errno: Option.None, sig: w32_raw_sig("snprintf", [u, u, u], CRet.Int { scalar: BirScalar.I32 }, .Some(3u8)), args: [w32_by(1), w32_by(0), w32_by(0)] }),
+            ir_probe_inst(BirOp.CCall { dst: 5, errno: Option.None, sig: w32_raw_sig("free", [u], CRet.Void, .None), args: [w32_by(1)] }),
+        ],
+        3,
+    )
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    BirWire { target: triple.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+/// A raw `u64` in a C pointer position is a `ptr` on wasm32, not an `i32`: the call converts it with
+/// `inttoptr` (and a pointer result back with `ptrtoint`), and the `declare` is the runtime's own, so
+/// a unit never declares `free`, `malloc` or `memcmp` two ways and no call is a bitcast stub.
+test "wasm32 raw u64 externs of free, malloc, memcmp, memcpy and snprintf declare and call the runtime's own C types" {
+    provide { std.os.Libc } {
+        for triple in ["wasm32-unknown-unknown", "wasm32-wasip1"] {
+            let target = target_from_triple(triple) ?? LlvmTarget.Wasm32Unknown
+            let u_inp = ir_probe_unit(w32_raw_c_wire(triple), [])?
+            u_inp.simd_isa = SimdIsa.WasmSimd128
+            let u_ir = emit_fn_unit(u_inp)?
+            for row in base_unit_c_decls_for(target) {
+                if row.key == "@free" || row.key == "@malloc" || row.key == "@memcmp" { assert u_ir.contains(row.text) }
+            }
+            assert u_ir.contains("declare void @free(ptr) nounwind\n")
+            assert u_ir.contains("declare noalias ptr @malloc(i32) nounwind\n")
+            assert u_ir.contains("declare i32 @memcmp(ptr nocapture readonly, ptr nocapture readonly, i32) nounwind readonly\n")
+            assert u_ir.contains("declare ptr @memcpy(ptr, ptr nocapture readonly, i32) nounwind\n")
+            assert u_ir.contains("declare i32 @snprintf(ptr, i32, ptr nocapture readonly, ...) nounwind\n")
+            assert u_ir.contains("call void (ptr) @free(ptr %csz_a0_")
+            assert u_ir.contains("call ptr (i32) @malloc(i32 %csz_a0_")
+            assert u_ir.contains("(ptr, ptr, i32) @memcmp(ptr %csz_a0_")
+            assert u_ir.contains("call ptr (ptr, ptr, i32) @memcpy(ptr %csz_a0_")
+            assert u_ir.contains("(ptr, i32, ptr, ...) @snprintf(ptr %csz_a0_")
+            assert u_ir.contains("inttoptr i64 ") && u_ir.contains("ptrtoint ptr %cszp_") && u_ir.contains("trunc i64 ")
+            assert !u_ir.contains("@free(i") && !u_ir.contains("@malloc(i64") && !u_ir.contains("@memcmp(i") && !u_ir.contains("@memcpy(i")
+            assert !u_ir.contains("@snprintf(i") && !u_ir.contains("i32 @malloc(") && !u_ir.contains("i32 @memcpy(") && !u_ir.contains("i64 @memcpy(")
+            let cc = ir_judge_cc()
+            assert cc != ""
+            let dir = std.os.temp_dir("/tmp", "blood-w32-raw-c")?
+            defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+            shard_test_write("$dir/u.ll", u_ir)?
+            let asm = w32_run_out(cc, ["-x", "ir", "-Wno-override-module", "--target=wasm32-unknown-unknown", "-O0", "-S", "$dir/u.ll", "-o", "-"])?
+            assert !asm.contains("bitcast_invalid") && !asm.contains("call_indirect")
+            assert asm.contains("free (i32) -> ()")
+            assert asm.contains("memcpy (i32, i32, i32) -> (i32)")
+        }
+    }
+}
+
+/// `strlen` bound as `-> i64` with errno, once into an `i64` and once into a `bool`, on wasm32.
+fn w32_strlen_errno_wire() -> BirWire {
+    let m = empty_module()
+    // 0: (), 1: u64, 2: a handle enum (u64 payload), 3: i64, 4: i32, 5: bool
+    m.refs = [tcallee(0x8731u64), tlayout(0x8732u64)]
+    m.enums = [BirEnumDef { def: 1, variants: [BirVariantDef { name: "Raw", fields: [BirField { name: "addr", ty: 1 }], field_ranges: no_ranges() }], group: [1], repr: BirRepr.Default, align: 0 }]
+    m.enum_order = [0u32]
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Enum { def: 1 }, ty_scalar(BirScalar.I64), ty_scalar(BirScalar.I32), BirTypeNode.Bool]
+    let sig = CSignature {
+        symbol: "strlen", kind: FfiKind.Plain, params: [CParam.Handle { nullable: false }],
+        ret: CRet.Int { scalar: BirScalar.I64 }, errno: true, variadic_from: Option.None, callbacks: [],
+    }
+    let p = BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Read }
+    let f = ir_probe_fn(
+        0,
+        [BirParam { name: "p", slot: 0, ty: 2, convention: ParamConvention.Read }],
+        [BirSlot { id: 0, name: "p", ty: 2, kind: BirSlotKind.ParamValue }],
+        3, [2, 3, 4, 5, 4],
+        [
+            ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+            ir_probe_inst(BirOp.CCall { dst: 1, errno: Option.Some(2), sig: sig.clone(), args: [p.clone()] }),
+            ir_probe_inst(BirOp.CCall { dst: 3, errno: Option.Some(4), sig, args: [p] }),
+        ],
+        1,
+    )
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    BirWire { target: "wasm32-wasip1", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+/// A signed 64-bit result C answers as an `i32` comes back `sext`, so a negative answer stays
+/// negative for the caller and for errno's `icmp slt i64`; a `bool` result's errno check compares
+/// the `i32` the call answered, never an `i64` it does not have.
+test "wasm32 narrowed signed i64 results sign-extend and their errno check types the i32 word" {
+    provide { std.os.Libc } {
+        let u_inp = ir_probe_unit(w32_strlen_errno_wire(), [])?
+        u_inp.simd_isa = SimdIsa.WasmSimd128
+        let u_ir = emit_fn_unit(u_inp)?
+        assert u_ir.contains("declare i32 @strlen(ptr nocapture readonly) nounwind readonly")
+        assert u_ir.contains("sext i32 %cszr_") && !u_ir.contains("zext i32 %cszr_")
+        assert u_ir.contains("icmp slt i64 ")
+        assert u_ir.contains("icmp ne i32 %cbraw_") && u_ir.contains("icmp slt i32 %cbraw_")
+        assert !u_ir.contains("icmp slt i64 %cbraw_")
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-w32-sext-errno")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        shard_test_write("$dir/u.ll", u_ir)?
+        let asm = w32_run_out(cc, ["-x", "ir", "-Wno-override-module", "--target=wasm32-wasip1", "-O0", "-S", "$dir/u.ll", "-o", "-"])?
+        assert !asm.contains("bitcast_invalid")
+        assert asm.contains("strlen (i32) -> (i32)")
+    }
+}
+
+/// WASI libc's `read` and `write` take a 32-bit `size_t` and answer a 32-bit `ssize_t`. A unit
+/// that declares them 64-bit, or the runtime's own stderr helper that calls them that way, is a
+/// second signature for one import: clang lowers the disagreement to a `_bitcast_invalid` stub
+/// (an `unreachable`), or the call goes indirect. Both sides must say `(i32, ptr, i32) -> i32`.
+test "wasm32 read and write meet WASI libc's 32-bit size_t at the declare, the call and the runtime" {
+    provide { std.os.Libc } {
+        for triple in ["wasm32-unknown-unknown", "wasm32-wasip1"] {
+            let m = empty_module()
+            // 0: (), 1: u64, 2: i32, 3: i64
+            m.refs = [tcallee(0x8751u64), tlayout(0x8752u64)]
+            m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_scalar(BirScalar.I32), ty_scalar(BirScalar.I64)]
+            let sig_read = CSignature {
+                symbol: "read", kind: FfiKind.Plain,
+                params: [CParam.Int { scalar: BirScalar.I32 }, CParam.ScalarPtr { scalar: BirScalar.U64, nullable: false }, CParam.Int { scalar: BirScalar.U64 }],
+                ret: CRet.Int { scalar: BirScalar.I64 }, errno: false, variadic_from: Option.None, callbacks: [],
+            }
+            let sig_write = CSignature { symbol: "write", ..sig_read.clone() }
+            let fd = BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Read }
+            let buf = BirCallArg.ByPlace { place: BirPlace { root: 1, projections: [] }, convention: ParamConvention.Read }
+            let len = BirCallArg.ByPlace { place: BirPlace { root: 2, projections: [] }, convention: ParamConvention.Read }
+            let f = ir_probe_fn(
+                0,
+                [
+                    BirParam { name: "fd", slot: 0, ty: 2, convention: ParamConvention.Read },
+                    BirParam { name: "buf", slot: 1, ty: 1, convention: ParamConvention.Read },
+                    BirParam { name: "len", slot: 2, ty: 1, convention: ParamConvention.Read },
+                ],
+                [
+                    BirSlot { id: 0, name: "fd", ty: 2, kind: BirSlotKind.ParamValue },
+                    BirSlot { id: 1, name: "buf", ty: 1, kind: BirSlotKind.ParamValue },
+                    BirSlot { id: 2, name: "len", ty: 1, kind: BirSlotKind.ParamValue },
+                ],
+                3, [3, 3],
+                [
+                    ir_probe_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: sig_read, args: [fd.clone(), buf.clone(), len.clone()] }),
+                    ir_probe_inst(BirOp.CCall { dst: 1, errno: Option.None, sig: sig_write, args: [fd, buf, len] }),
+                ],
+                1,
+            )
+            m.functions.push(BirFunctionEntry { def: 0, function: f })
+            let w = BirWire { target: triple.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+            let u_inp = ir_probe_unit(w, [])?
+            u_inp.simd_isa = SimdIsa.WasmSimd128
+            let u_ir = emit_fn_unit(u_inp)?
+            assert u_ir.contains("declare i32 @read(i32, ptr, i32) nounwind\n")
+            assert u_ir.contains("declare i32 @write(i32, ptr, i32) nounwind\n")
+            assert u_ir.contains("(i32, ptr, i32) @read(i32 ") && u_ir.contains("(i32, ptr, i32) @write(i32 ")
+            // A signed `ssize_t` answer widens back with `sext`, never `zext`.
+            assert u_ir.contains("sext i32 ") && u_ir.contains(" to i64")
+            assert !u_ir.contains("i64 @read(") && !u_ir.contains("i64 @write(") && !u_ir.contains("_bitcast_invalid")
+
+            // Both runtimes define the same prototype. Only WASI imports host I/O.
+            let rt_ir = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false })?
+            if triple == "wasm32-unknown-unknown" {
+                assert rt_ir.contains("define hidden i32 @write(i32 %fd, ptr %buf, i32 %n)")
+                assert !rt_ir.contains("wasi_snapshot_preview1")
+            } else {
+                for op in ["read", "write"] {
+                    assert rt_ir.contains("define weak i32 @${op}(i32 %fd, ptr %buf, i32 %n)")
+                    assert rt_ir.contains("\"wasm-import-module\"=\"wasi_snapshot_preview1\" \"wasm-import-name\"=\"fd_${op}\"")
+                }
+                assert rt_ir.contains("%c32 = trunc i64 %len to i32")
+                assert rt_ir.contains("call i32 @write(i32 2, ptr %buf, i32 %c32)")
+            }
+            assert !rt_ir.contains("i64 @write(")
+
+            let cc = ir_judge_cc()
+            assert cc != ""
+            let dir = std.os.temp_dir("/tmp", "blood-w32-rw")?
+            defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+            shard_test_write("$dir/u.ll", u_ir)?
+            let asm = w32_run_out(cc, ["-x", "ir", "-Wno-override-module", "--target=wasm32-wasip1", "-O0", "-S", "$dir/u.ll", "-o", "-"])?
+            assert !asm.contains("bitcast_invalid") && !asm.contains("call_indirect")
+            assert asm.contains("read (i32, i32, i32) -> (i32)")
+            assert asm.contains("write (i32, i32, i32) -> (i32)")
+        }
+    }
+}
+
+test "WASI stdio links without libc and returns Preview 1 counts and errors" {
+    provide { std.os.Libc } {
+        let ld = wasm_find_ld()
+        if std.os.linux() { assert ld != "" }
+        if ld == "" { return }
+        let dir = std.os.temp_dir("/tmp", "blood-wasi-stdio")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let ir = unit_rt_ir(RtInput { target: "wasm32-wasip1", arena_capacity_bytes: 65536, unchecked_bounds: false })?
+        shard_test_write("$dir/rt.ll", ir)?
+        let _ = w32_run_out(ir_judge_cc(), ["--target=wasm32-wasip1", "-x", "ir", "-Wno-override-module", "-O2", "-c", "$dir/rt.ll", "-o", "$dir/rt.o"])?
+        // Root both calls so section GC cannot hide an unresolved symbol.
+        let _ = w32_run_out(ld, ["--no-entry", "--export=read", "--export=write", "--export=__errno_location", "$dir/rt.o", "-o", "$dir/stdio.wasm"])?
+        let js = wasm_find_js_runner()
+        if js == "" { return }
+        shard_test_write("$dir/check.cjs", """
+const assert = require('node:assert/strict');
+const mod = new WebAssembly.Module(require('fs').readFileSync(process.argv[2]));
+let error = 0, bytes = 1, expectedFd = 1;
+function transfer(iov, n, count) {
+  assert.equal(n, 1);
+  assert.equal(mem.getUint32(iov, true), buf);
+  assert.equal(mem.getUint32(iov + 4, true), 3);
+  if (error) return error;
+  mem.setUint32(count, bytes, true);
+  return 0;
+}
+const e = new WebAssembly.Instance(mod, {wasi_snapshot_preview1: {
+  fd_read(fd, ...args) { assert.equal(fd, 0); return transfer(...args); },
+  fd_write(fd, ...args) { assert.equal(fd, expectedFd); return transfer(...args); }
+}}).exports;
+const buf = e.memory.grow(1) * 65536;
+const mem = new DataView(e.memory.buffer);
+assert.equal(e.read(0, buf, 3), 1);
+assert.equal(e.write(1, buf, 3), 1);
+expectedFd = 2;
+assert.equal(e.write(2, buf, 3), 1);
+bytes = 0;
+assert.equal(e.read(0, buf, 3), 0);
+for (const [wasi, errno] of [[6, 35], [8, 9], [27, 4], [28, 22], [64, 32]]) {
+  error = wasi;
+  assert.equal(e.read(0, buf, 3), -1);
+  assert.equal(mem.getInt32(e.__errno_location(), true), errno);
+  assert.equal(e.write(2, buf, 3), -1);
+  assert.equal(mem.getInt32(e.__errno_location(), true), errno);
+}
+""")?
+        let _ = w32_run_out(js, ["$dir/check.cjs", "$dir/stdio.wasm"])?
+    }
+}
+
+/// A `fn` value is two pointers, so a Wasm32 function returning one through its register cell
+/// loads at its own 4-byte alignment, never a hardcoded 8 (which is out of bounds for a 4-byte cell).
+test "a Wasm32 fn return loaded from its register cell uses align 4" {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, BirTypeNode.Fn { params: [], ret: 0 }]
+    let f = sample_wire_or_empty().module.functions[0].function.clone()
+    f.return_type = 1
+    f.reg_types = [1]
+    f.params = []
+    f.slots = []
+    let memo = emit_memo_for(m, LlvmTarget.Wasm32Unknown)
+    let flags = RcFlags { needs_zero: false, borrowed: false }
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.Wasm32Unknown, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [], regs: [flags], blocks: [] }, strings: static_strings() }
+    let fe = plain_frame()
+    fe.ptr_width = PtrWidth.B32
+    fe.frame.regs = ["%r_0"]
+    let out = ""
+    let ret_emit = RetEmit { plan: RetEpilogue.Inline, arms: [] }
+    let merge = CoercedMerge {}
+    push_term(mut out, mut fe, c, m, mut memo, BirTerminator.Return { value: 0, origin: Option.None }, "", "", "p", mut ret_emit, mut merge)?
+    assert out.contains("  %retb_0 = load { ptr, ptr }, ptr %areg_0, align 4\n")
+    assert !out.contains("align 8")
+}
+
+/// On `p:32:32` (`PtrWidth.B32`), `ptrtoint ptr to i64` zero-extends the pointer so a bare
+/// `uadd.with.overflow.i64` never traps when `ptr + bytes` wraps past `2^32`. Both
+/// `tramp_slice_bytes` and `tramp_disjoint` must enforce the 32-bit bounds on `B32` (matching
+/// `emit_rt_slice_from_parts`: `sum <= u32::MAX`, plus `bytes <= i32::MAX` for non-ZST slices)
+/// while leaving `B64`'s `i64` overflow check unchanged.
+test "wasm32 tramp_slice_bytes and tramp_disjoint enforce 32-bit wrap bounds while B64 keeps i64 checks" {
+    let m = empty_module()
+    // 0: (), 1: u64, 2: u8, 3: [u64], 4: [u8], 5: [u8; 0], 6: [[u8; 0]]
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_scalar(BirScalar.U8), ty_slice(1), ty_slice(2), BirTypeNode.Array { elem: 2, len: 0 }, ty_slice(5)]
+    let t = Tramp { allocas: "", site_fn: "@.fn_w32_wrap", target: LlvmTarget.Wasm32Unknown }
+
+    // Non-ZST multi-byte slice (`[u64]`, esz = 8) on B32
+    let memo32 = abi_memo_at(m, PtrWidth.B32)
+    let traps32 = trap_table()
+    let b_u64: str = ""
+    let sz_u64 = tramp_slice_bytes(mut b_u64, t, mut traps32, m, mut memo32, 3, "%p0", "%pl64_0", 0)
+    assert sz_u64 == "%djsz0"
+    assert b_u64.contains("  %dss0 = extractvalue { i64, i1 } %dso0, 0\n")
+    assert b_u64.contains("  %dsshi0 = icmp ugt i64 %dss0, 4294967295\n")
+    assert b_u64.contains("  %dsw32_0 = or i1 %dsw0, %dsshi0\n")
+    assert b_u64.contains("  %dsbhi0 = icmp ugt i64 %djsz0, 2147483647\n")
+    assert b_u64.contains("  %dswb32_0 = or i1 %dsw32_0, %dsbhi0\n")
+    assert b_u64.contains("  br i1 %dswb32_0, label %dswok0_trap, label %dswok0\n")
+
+    // Single-byte slice (`[u8]`, esz = 1) on B32
+    let b_u8: str = ""
+    let sz_u8 = tramp_slice_bytes(mut b_u8, t, mut traps32, m, mut memo32, 4, "%p1", "%pl64_1", 1)
+    assert sz_u8 == "%pl64_1"
+    assert b_u8.contains("  %dsshi1 = icmp ugt i64 %dss1, 4294967295\n")
+    assert b_u8.contains("  %dsbhi1 = icmp ugt i64 %pl64_1, 2147483647\n")
+    assert b_u8.contains("  br i1 %dswb32_1, label %dswok1_trap, label %dswok1\n")
+
+    // Zero-sized element slice (`[[u8; 0]]`, esz = 0) on B32: address bound only, no byte-length gate
+    let b_zst: str = ""
+    let _ = tramp_slice_bytes(mut b_zst, t, mut traps32, m, mut memo32, 6, "%p2", "%pl64_2", 2)
+    assert b_zst.contains("  %dsshi2 = icmp ugt i64 %dss2, 4294967295\n")
+    assert !b_zst.contains("2147483647")
+    assert b_zst.contains("  br i1 %dsw32_2, label %dswok2_trap, label %dswok2\n")
+
+    // B64 `[u64]` emits neither 32-bit bound
+    let memo64 = abi_memo_at(m, PtrWidth.B64)
+    let traps64 = trap_table()
+    let b_x64: str = ""
+    let _ = tramp_slice_bytes(mut b_x64, t, mut traps64, m, mut memo64, 3, "%p0", "%pl0", 0)
+    assert !b_x64.contains("4294967295") && !b_x64.contains("2147483647")
+    assert b_x64.contains("  %dscap0 = icmp uge i64 %pl0, ${CAP_LIMIT}\n")
+    assert !b_u64.contains("%dscap0") && !b_u8.contains("%dscap1") && !b_zst.contains("%dscap2")
+    assert b_x64.contains("  br i1 %dsw0, label %dswok0_trap, label %dswok0\n")
+
+    // `tramp_disjoint` on B32 vs B64 (including non-wrapping `%djn` from byte count)
+    let rs: Vec<CRegion> = [
+        CRegion { ptr: "%p0", bytes: "%b0", mutable: true, noalias: true },
+        CRegion { ptr: "%p1", bytes: "8", mutable: true, noalias: true },
+    ]
+    let d32: str = ""
+    tramp_disjoint(mut d32, t, mut traps32, PtrWidth.B32, rs)
+    assert d32.contains("  %djn0 = icmp ne i64 %b0, 0\n") && d32.contains("  %djn1 = icmp ne i64 8, 0\n")
+    assert !d32.contains("icmp ne ptr %dje")
+    assert d32.contains("  %djws0 = extractvalue { i64, i1 } %djwo0, 0\n")
+    assert d32.contains("  %djwhi0 = icmp ugt i64 %djws0, 4294967295\n")
+    assert d32.contains("  %djw32_0 = or i1 %djw0, %djwhi0\n")
+    assert d32.contains("  br i1 %djw32_0, label %djwok0_trap, label %djwok0\n")
+    assert d32.contains("  %djwhi1 = icmp ugt i64 %djws1, 4294967295\n")
+    assert d32.contains("  br i1 %djw32_1, label %djwok1_trap, label %djwok1\n")
+
+    let d64: str = ""
+    tramp_disjoint(mut d64, t, mut traps64, PtrWidth.B64, rs)
+    assert d64.contains("  %djn0 = icmp ne i64 %b0, 0\n")
+    assert !d64.contains("4294967295") && !d64.contains("2147483647")
+    assert d64.contains("  br i1 %djw0, label %djwok0_trap, label %djwok0\n")
+}
+
+/// On `PtrWidth.B32`, `tramp_handle_ret_ty` (shared by C callback and `@export` returns) traps
+/// when a returned handle is `0` or exceeds `0xFFFF_FFFF` before `inttoptr`, while `.None` stays
+/// `null` and `PtrWidth.B64` keeps its single `icmp eq i64 %raddr, 0` check.
+test "wasm32 tramp_handle_ret_ty rejects zero and addresses above u32::MAX" {
+    let (_, _, _, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = ffi_site_ctx(1)
+    let t32 = Tramp { allocas: "", site_fn: "@.fn_w32_hret", target: LlvmTarget.Wasm32Unknown }
+    let t64 = Tramp { allocas: "", site_fn: "@.fn_x64_hret", target: LlvmTarget.X86_64Linux }
+
+    for nullable in [false, true] {
+        let ty: u32 = if nullable { 2u32 } else { 1u32 }
+        let memo32 = emit_memo_for(m, LlvmTarget.Wasm32Unknown)
+        let traps32 = trap_table()
+        let b32 = ""
+        let r32 = tramp_handle_ret_ty(
+            mut b32, t32, mut traps32, m, mut memo32, ty, nullable, "%rv",
+        )?
+        assert r32 == "%rh"
+        let z_at = b32.find("  %rz = icmp eq i64 %raddr, 0\n")?
+        let hi_at = b32.find("  %rhi = icmp ugt i64 %raddr, 4294967295\n")?
+        let bad_at = b32.find("  %rbad = or i1 %rz, %rhi\n")?
+        let br_at = b32.find("  br i1 %rbad, label %rok_trap, label %rok\n")?
+        let ok_at = b32.find("rok:\n")?
+        let p_at = b32.find("inttoptr i64 %raddr to ptr\n")?
+        assert z_at < hi_at && hi_at < bad_at && bad_at < br_at && br_at < ok_at && ok_at < p_at
+        if nullable {
+            assert b32.contains("  %rh = phi ptr [ null, %rchk ], [ %rp, %rok ]\n")
+        }
+
+        let memo64 = emit_memo_for(m, LlvmTarget.X86_64Linux)
+        let traps64 = trap_table()
+        let b64 = ""
+        let r64 = tramp_handle_ret_ty(
+            mut b64, t64, mut traps64, m, mut memo64, ty, nullable, "%rv",
+        )?
+        assert r64 == "%rh"
+        assert b64.contains("  br i1 %rz, label %rok_trap, label %rok\n")
+        assert !b64.contains("4294967295") && !b64.contains("%rbad")
+    }
+}
+
+/// Both a wasm32 `@export fn(mut a: [u64], mut b: [u64])` and a wasm32 callback trampoline emit
+/// the 32-bit wrap traps and non-wrapping emptiness predicates, while `x86_64` does not, and the
+/// emitted IR passes `clang` verification.
+test "wasm32 @export and callback trampoline with two mut u64 slices emit 32-bit wrap traps and verify under clang" {
+    let m = empty_module()
+    m.refs = [tcallee(0x93A1u64)]
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_slice(1)]
+    let f = ir_probe_fn(
+        0,
+        [
+            BirParam { name: "a", slot: 0, ty: 2, convention: ParamConvention.Inout },
+            BirParam { name: "b", slot: 1, ty: 2, convention: ParamConvention.Inout },
+        ],
+        [
+            BirSlot { id: 0, name: "a", ty: 2, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1, name: "b", ty: 2, kind: BirSlotKind.ParamInout },
+        ],
+        0, [0], [ir_probe_const(0, BirLiteral.Unit)], 0,
+    )
+    f.export_name = Option.Some("w32_two_u64_slices")
+    m.functions = [BirFunctionEntry { def: 0, function: f }]
+
+    let w64 = BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m.clone(), library: Option<AbiPlan>.None }
+    let x64_ir = emit_fn_unit(fixture_unit_input(w64, 0, StepCount.Off, false)?)?
+    assert !x64_ir.contains("4294967295") && !x64_ir.contains("2147483647")
+    assert x64_ir.contains("br i1 %dsw0, label %dswok0_trap") && x64_ir.contains("br i1 %djw0, label %djwok0_trap")
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        for pair in [("wasm32-unknown-unknown", LlvmTarget.Wasm32Unknown), ("wasm32-wasip1", LlvmTarget.Wasm32Wasi)] {
+            let (triple, target): (str, LlvmTarget) = pair
+            let w = BirWire { target: triple.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m.clone(), library: Option<AbiPlan>.None }
+            let exp_ir = emit_fn_unit(fixture_unit_input(w, 0, StepCount.Off, false)?)?
+            assert exp_ir.contains("%dsshi0 = icmp ugt i64 %dss0, 4294967295")
+            assert exp_ir.contains("%dsbhi0 = icmp ugt i64 %djsz0, 2147483647")
+            assert exp_ir.contains("br i1 %dswb32_0, label %dswok0_trap")
+            assert exp_ir.contains("%dsshi1 = icmp ugt i64 %dss1, 4294967295")
+            assert exp_ir.contains("%dsbhi1 = icmp ugt i64 %djsz1, 2147483647")
+            assert exp_ir.contains("%djn0 = icmp ne i64 %djsz0, 0")
+            assert exp_ir.contains("%djwhi0 = icmp ugt i64 %djws0, 4294967295")
+            assert exp_ir.contains("br i1 %djw32_0, label %djwok0_trap")
+            assert exp_ir.contains("%djwhi1 = icmp ugt i64 %djws1, 4294967295")
+            assert !exp_ir.contains("icmp ne ptr %dje")
+
+            let memo = emit_memo_for(m, target)
+            begin_tracking(mut memo, target)
+            let traps = trap_table()
+            let cb = CCallback { params: [CParam.Slice { writable: true }, CParam.Slice { writable: true }], ret: CRet.Void, target: Option.Some(0), captures: 0 }
+            let cb_ir: str = ""
+            trampoline_ir(mut cb_ir, m, mut memo, mut traps, target, unit_flags(), 0, cb)?
+            assert cb_ir.contains("%dsshi0 = icmp ugt i64 %dss0, 4294967295")
+            assert cb_ir.contains("%dsbhi0 = icmp ugt i64 %djsz0, 2147483647")
+            assert cb_ir.contains("br i1 %dswb32_0, label %dswok0_trap")
+            assert cb_ir.contains("%djn0 = icmp ne i64 %djsz0, 0")
+            assert cb_ir.contains("%djwhi0 = icmp ugt i64 %djws0, 4294967295")
+            assert cb_ir.contains("br i1 %djw32_0, label %djwok0_trap")
+            assert !cb_ir.contains("icmp ne ptr %dje")
+
+            let dir = std.os.temp_dir("/tmp", "blood-w32-tramp-wrap")?
+            defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+            shard_test_write("$dir/exp.ll", exp_ir)?
+            let _ = w32_run_out(cc, ["-x", "ir", "-Wno-override-module", "--target=$triple", "-O2", "-c", "$dir/exp.ll", "-o", ir_judge_null_out()])?
+
+            let full: str = "target datalayout = \"${shard_layout(target)}\"\ntarget triple = \"$triple\"\n$DECL_TLS_ADDR\n$DECL_UMUL_OVF_I64\n$DECL_UADD_OVF_I64\ndeclare void @__blood_trap_assertion_failed(ptr) cold noreturn nounwind\n"
+            for s in sorted_defs(traps.sites) {
+                if s.key.starts_with("@.site_") || s.key.starts_with("@.lsite_") {
+                    full.push("${s.key} = private constant i8 0\n")
+                } else {
+                    full.push(s.text)
+                }
+            }
+            let abi = for_function(m, mut memo.abi, m.functions[0].function)
+            let sig = llvm_signature(abi)
+            let ps = sig.params.clone()
+            if abi.caller_site {
+                ps.push("ptr"); ps.push("i32")
+                full.push("@.blame_host = private constant [2 x i8] c\"h\\00\"\n")
+            }
+            full.push("declare fastcc ${sig.ret} ${memo_fn_symbol(m, memo, 0)?}(${c_join(ps)})\n$cb_ir\n$UNIT_ATTRS")
+            ir_judge(cc, "w32_tramp_wrap_cb", full)?
+        }
+    }
+}
+/// Extracts the leading `@name` or `%Name` before `" = "` on an LLVM global/type line, or `""`.
+priv fn w32_ir_lhs_sym(line: str) -> str {
+    for i in 1..line.len {
+        if line.byte(i) == ' ' {
+            return if i + 3 <= line.len && line[i..(i + 3)] == " = " { line[0..i] } else { "" }
+        }
+    }
+    ""
+}
+
+/// Extracts the `@symbol` token (up to `(`) from an LLVM `declare` or `define` line, or `""`.
+priv fn w32_ir_fn_sym(line: str) -> str {
+    let at: i64 = -1
+    for i in 0..line.len {
+        let b = line.byte(i)
+        if b == '@' { at = i.to_i64(); break }
+        if b == '(' { return "" }
+    }
+    if at < 0 { return "" }
+    let start = at.to_u64()
+    for j in (start + 1)..line.len {
+        if line.byte(j) == '(' { return line[start..j] }
+    }
+    ""
+}
+
+/// Checks that `rt_ir` contains a `define {link}{ret} @{sym}(...)` whose parameter types and
+/// attributes (ignoring LLVM `%name` binders) match `sig.params`.
+priv fn w32_rt_defines_sig(rt_ir: str, link: str, sig: RtCSig) -> bool {
+    let prefix = "define ${link}${sig.ret} @${sig.sym}("
+    for line in std.text.lines(rt_ir) {
+        if !line.starts_with(prefix) { continue }
+        let start = prefix.len
+        let close: u64 = line.len
+        for i in start..line.len {
+            if line.byte(i) == ')' { close = i; break }
+        }
+        if close == line.len { continue }
+        let norm: str = ""
+        let at: u64 = start
+        while at < close {
+            while at < close && (line.byte(at) == ' ' || line.byte(at) == ',') { at = at + 1 }
+            let seg_end: u64 = at
+            while seg_end < close && line.byte(seg_end) != ',' { seg_end = seg_end + 1 }
+            if norm.len > 0 { norm.push(", ") }
+            let cur: u64 = at
+            let wrote: bool = false
+            while cur < seg_end {
+                while cur < seg_end && line.byte(cur) == ' ' { cur = cur + 1 }
+                let tend: u64 = cur
+                while tend < seg_end && line.byte(tend) != ' ' { tend = tend + 1 }
+                if tend > cur && line.byte(cur) != '%' {
+                    if wrote { norm.push(" ") }
+                    norm.push(line[cur..tend])
+                    wrote = true
+                }
+                cur = tend
+            }
+            at = seg_end
+        }
+        if norm == sig.params { return true }
+    }
+    false
+}
+
+/// All 14 C runtime symbols narrowed by `c_b32_narrow`, using raw `u64` pointer/size spellings.
+priv fn w32_all_narrowed_c_sigs() -> Vec<CSignature> {
+    let u = CParam.Int { scalar: BirScalar.U64 }
+    let i3 = CParam.Int { scalar: BirScalar.I32 }
+    [
+        w32_raw_sig("malloc", [u], CRet.Int { scalar: BirScalar.U64 }, .None),
+        w32_raw_sig("calloc", [u, u], CRet.Int { scalar: BirScalar.U64 }, .None),
+        w32_raw_sig("realloc", [u, u], CRet.Int { scalar: BirScalar.U64 }, .None),
+        w32_raw_sig("posix_memalign", [u, u, u], CRet.Int { scalar: BirScalar.I32 }, .None),
+        w32_raw_sig("read", [i3, u, u], CRet.Int { scalar: BirScalar.I64 }, .None),
+        w32_raw_sig("write", [i3, u, u], CRet.Int { scalar: BirScalar.I64 }, .None),
+        w32_raw_sig("memcmp", [u, u, u], CRet.Int { scalar: BirScalar.I32 }, .None),
+        w32_raw_sig("memchr", [u, u, u], CRet.Int { scalar: BirScalar.U64 }, .None),
+        w32_raw_sig("memcpy", [u, u, u], CRet.Int { scalar: BirScalar.U64 }, .None),
+        w32_raw_sig("memmove", [u, u, u], CRet.Int { scalar: BirScalar.U64 }, .None),
+        w32_raw_sig("memset", [u, u, u], CRet.Int { scalar: BirScalar.U64 }, .None),
+        w32_raw_sig("strlen", [u], CRet.Int { scalar: BirScalar.U64 }, .None),
+        w32_raw_sig("snprintf", [u, u, u], CRet.Int { scalar: BirScalar.I32 }, .Some(3u8)),
+        w32_raw_sig("free", [u], CRet.Void, .None),
+    ]
+}
+
+priv fn w32_all_narrowed_c_wire(move target: str) -> BirWire {
+    let m = empty_module()
+    // 0: (), 1: u64, 2: i32, 3: i64
+    m.refs = [tcallee(0x9401u64)]
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_scalar(BirScalar.I32), ty_scalar(BirScalar.I64)]
+    let u = CParam.Int { scalar: BirScalar.U64 }
+    let i3 = CParam.Int { scalar: BirScalar.I32 }
+    let insts: Vec<BirInst> = [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(BirOp.CCall { dst: 2, errno: Option.None, sig: w32_raw_sig("malloc", [u], CRet.Int { scalar: BirScalar.U64 }, .None), args: [w32_by(0)] }),
+        ir_probe_inst(BirOp.CCall { dst: 3, errno: Option.None, sig: w32_raw_sig("calloc", [u, u], CRet.Int { scalar: BirScalar.U64 }, .None), args: [w32_by(0), w32_by(0)] }),
+        ir_probe_inst(BirOp.CCall { dst: 4, errno: Option.None, sig: w32_raw_sig("realloc", [u, u], CRet.Int { scalar: BirScalar.U64 }, .None), args: [w32_by(3), w32_by(0)] }),
+        ir_probe_inst(BirOp.CCall { dst: 5, errno: Option.None, sig: w32_raw_sig("posix_memalign", [u, u, u], CRet.Int { scalar: BirScalar.I32 }, .None), args: [w32_by(2), w32_by(0), w32_by(0)] }),
+        ir_probe_inst(BirOp.CCall { dst: 6, errno: Option.None, sig: w32_raw_sig("read", [i3, u, u], CRet.Int { scalar: BirScalar.I64 }, .None), args: [w32_by(1), w32_by(2), w32_by(0)] }),
+        ir_probe_inst(BirOp.CCall { dst: 7, errno: Option.None, sig: w32_raw_sig("write", [i3, u, u], CRet.Int { scalar: BirScalar.I64 }, .None), args: [w32_by(1), w32_by(2), w32_by(0)] }),
+        ir_probe_inst(BirOp.CCall { dst: 8, errno: Option.None, sig: w32_raw_sig("memcmp", [u, u, u], CRet.Int { scalar: BirScalar.I32 }, .None), args: [w32_by(2), w32_by(4), w32_by(0)] }),
+        ir_probe_inst(BirOp.CCall { dst: 9, errno: Option.None, sig: w32_raw_sig("memchr", [u, u, u], CRet.Int { scalar: BirScalar.U64 }, .None), args: [w32_by(2), w32_by(0), w32_by(0)] }),
+        ir_probe_inst(BirOp.CCall { dst: 10, errno: Option.None, sig: w32_raw_sig("memcpy", [u, u, u], CRet.Int { scalar: BirScalar.U64 }, .None), args: [w32_by(2), w32_by(4), w32_by(0)] }),
+        ir_probe_inst(BirOp.CCall { dst: 11, errno: Option.None, sig: w32_raw_sig("memmove", [u, u, u], CRet.Int { scalar: BirScalar.U64 }, .None), args: [w32_by(2), w32_by(4), w32_by(0)] }),
+        ir_probe_inst(BirOp.CCall { dst: 12, errno: Option.None, sig: w32_raw_sig("memset", [u, u, u], CRet.Int { scalar: BirScalar.U64 }, .None), args: [w32_by(2), w32_by(0), w32_by(0)] }),
+        ir_probe_inst(BirOp.CCall { dst: 13, errno: Option.None, sig: w32_raw_sig("strlen", [u], CRet.Int { scalar: BirScalar.U64 }, .None), args: [w32_by(2)] }),
+        ir_probe_inst(BirOp.CCall { dst: 14, errno: Option.None, sig: w32_raw_sig("snprintf", [u, u, u], CRet.Int { scalar: BirScalar.I32 }, .Some(3u8)), args: [w32_by(2), w32_by(0), w32_by(4)] }),
+        ir_probe_inst(BirOp.CCall { dst: 15, errno: Option.None, sig: w32_raw_sig("free", [u], CRet.Void, .None), args: [w32_by(4)] }),
+        ir_probe_inst(BirOp.CCall { dst: 16, errno: Option.None, sig: w32_raw_sig("free", [u], CRet.Void, .None), args: [w32_by(2)] }),
+    ]
+    let f = ir_probe_fn(
+        0,
+        [
+            BirParam { name: "n", slot: 0, ty: 1, convention: ParamConvention.Read },
+            BirParam { name: "fd", slot: 1, ty: 2, convention: ParamConvention.Read },
+        ],
+        [
+            BirSlot { id: 0, name: "n", ty: 1, kind: BirSlotKind.ParamValue },
+            BirSlot { id: 1, name: "fd", ty: 2, kind: BirSlotKind.ParamValue },
+        ],
+        1,
+        [1, 2, 1, 1, 1, 2, 3, 3, 2, 1, 1, 1, 1, 1, 2, 0, 0],
+        insts,
+        13,
+    )
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    BirWire { target, entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+/// Every C symbol narrowed by `c_b32_narrow` must agree across `runtime_c_sig_for`,
+/// `collect_ccall_decls`, `sort_and_dedup` / `shard_add_row`, and the Wasm32 runtime definitions.
+/// Combining the freestanding Wasm32 runtime with a caller unit invoking all 14 narrowed symbols
+/// into one LLVM IR module must verify under `clang-23` with zero `bitcast_invalid` or indirect calls.
+test "wasm32 narrowed C runtime declarations, runtime defs, and combined LLVM module verify with zero conflict" {
+    let syms: Vec<str> = [
+        "malloc", "calloc", "realloc", "posix_memalign", "read", "write",
+        "memcmp", "memchr", "memcpy", "memmove", "memset", "strlen", "snprintf", "free",
+    ]
+    let m = empty_module()
+    for p in TARGET_PROFILES {
+        let memo = emit_memo_for(m, p.target)
+        let rt_rows = base_unit_c_decls_for(p.target)
+        push_c_decls(mut rt_rows, syms, p.target)
+        let user_rows: Vec<EmitRow> = []
+        for sig in w32_all_narrowed_c_sigs() {
+            collect_ccall_decls(m, mut memo, p.target, sig, mut user_rows)?
+        }
+        // Check `decl_row_conflict` directly, then `sort_and_dedup` and `shard_add_row` in both orders.
+        for rr in rt_rows {
+            if rr.kind is RowKind.Declare { kind: rk } {
+                for ur in user_rows {
+                    if ur.key == rr.key && ur.kind is RowKind.Declare { kind: uk } {
+                        assert !decl_row_conflict(rk, rr.text, uk, ur.text)
+                        assert !decl_row_conflict(uk, ur.text, rk, rr.text)
+                        if p.ptr_width is PtrWidth.B32 {
+                            assert rr.text == ur.text
+                        }
+                    }
+                }
+            }
+        }
+        let fwd: Vec<EmitRow> = []
+        let rev: Vec<EmitRow> = []
+        let sh_fwd = ShardAssembly {}
+        let sh_rev = ShardAssembly {}
+        for r in rt_rows { fwd.push(r.clone()); shard_add_row(mut sh_fwd, r)? }
+        for r in user_rows { fwd.push(r.clone()); shard_add_row(mut sh_fwd, r)? }
+        for r in user_rows { rev.push(r.clone()); shard_add_row(mut sh_rev, r)? }
+        for r in rt_rows { rev.push(r.clone()); shard_add_row(mut sh_rev, r)? }
+        sort_and_dedup(mut fwd)?
+        sort_and_dedup(mut rev)?
+        assert fwd.len() == rev.len()
+        for i in 0..fwd.len() {
+            assert fwd[i].key == rev[i].key && fwd[i].text == rev[i].text
+        }
+        if p.ptr_width is PtrWidth.B32 {
+            for sym in syms {
+                let Option.Some(want) = runtime_declaration_for(sym, PtrWidth.B32) else { assert false; return }
+                let want_line = "$want\n"
+                let key = "@$sym"
+                match sh_fwd.rows.index_of_str_opt(key) {
+                    .Some(ri) => assert sh_fwd.rows.values_view()[ri] == want_line
+                    .None => assert false
+                }
+                match sh_rev.rows.index_of_str_opt(key) {
+                    .Some(ri) => assert sh_rev.rows.values_view()[ri] == want_line
+                    .None => assert false
+                }
+            }
+        }
+    }
+
+    // Freestanding (`wasm32-unknown-unknown`) defines 13 of the 14 narrowed C symbols (all except `read`).
+    let rt_prog = unit_rt_ir(RtInput { target: "wasm32-unknown-unknown", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Program })?
+    let rt_host = unit_rt_ir(RtInput { target: "wasm32-unknown-unknown", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.HostExport })?
+    let rt_wasi = unit_rt_ir(RtInput { target: "wasm32-wasip1", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Program })?
+    for sym in syms {
+        let Option.Some(sig) = runtime_c_sig_for(sym, PtrWidth.B32) else { assert false; return }
+        assert w32_rt_defines_sig(rt_wasi, "weak ", sig)
+        if sym != "read" {
+            assert w32_rt_defines_sig(rt_prog, "hidden ", sig)
+            assert w32_rt_defines_sig(rt_host, "", sig)
+        }
+    }
+    assert !rt_prog.contains("@read(")
+
+    // Emit a caller unit invoking all 14 narrowed C symbols and assemble one combined LLVM module with `rt_prog`.
+    let u_inp = ir_probe_unit(w32_all_narrowed_c_wire("wasm32-unknown-unknown"), [])?
+    u_inp.simd_isa = SimdIsa.WasmSimd128
+    let u_ir = emit_fn_unit(u_inp)?
+    for sym in syms {
+        let Option.Some(want) = runtime_declaration_for(sym, PtrWidth.B32) else { assert false; return }
+        assert u_ir.contains("$want\n")
+    }
+
+    let rt_syms: Set<str> = Set.new()
+    for line in std.text.lines(rt_prog) {
+        if line.starts_with("define ") || line.starts_with("declare ") {
+            let s = w32_ir_fn_sym(line)
+            if s.len > 0 { let _ = rt_syms.insert(s.clone()) }
+        } else if line.starts_with("@") || line.starts_with("%") {
+            let s = w32_ir_lhs_sym(line)
+            if s.len > 0 { let _ = rt_syms.insert(s.clone()) }
+        }
+    }
+    let combined = str_cap_seed(rt_prog.len + u_ir.len + 64u64, rt_prog)
+    combined.push("\n; Combined caller unit\n")
+    for line in std.text.lines(u_ir) {
+        if line.starts_with("source_filename =") || line.starts_with("target ") || line.starts_with("attributes #") {
+            continue
+        }
+        if line.starts_with("declare ") {
+            let s = w32_ir_fn_sym(line)
+            if s.len > 0 && rt_syms.contains(s) { continue }
+        } else if (line.starts_with("@") && line.contains(" = external ")) || (line.starts_with("%") && line.contains(" = type ")) {
+            let s = w32_ir_lhs_sym(line)
+            if s.len > 0 && rt_syms.contains(s) { continue }
+        }
+        combined.push(line)
+        combined.push("\n")
+    }
+    assert combined.contains("declare i32 @read(i32, ptr, i32) nounwind\n")
+    assert combined.contains("define hidden ptr @calloc(i32 %count, i32 %size) #0")
+    assert combined.contains("define hidden ptr @realloc(ptr %p, i32 %bytes) #0")
+    assert combined.contains("define hidden ptr @memcpy(ptr %dst, ptr nocapture readonly %src, i32 %n) #0")
+    assert combined.contains("call ptr (i32, i32) @calloc(i32 ")
+    assert combined.contains("call ptr (ptr, i32) @realloc(ptr ")
+    assert combined.contains("call ptr (ptr, ptr, i32) @memcpy(ptr ")
+    assert combined.contains("call ptr (ptr, ptr, i32) @memmove(ptr ")
+    assert combined.contains("call ptr (ptr, i32, i32) @memset(ptr ")
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-w32-combined-rt")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        shard_test_write("$dir/combined.ll", combined)?
+        let asm = w32_run_out(cc.clone(), ["-x", "ir", "-Werror", "-Wno-override-module", "--target=wasm32-unknown-unknown", "-O0", "-S", "$dir/combined.ll", "-o", "-"])?
+        assert !asm.contains("bitcast_invalid")
+        let _ = w32_run_out(cc.clone(), ["-x", "ir", "-Werror", "-Wno-override-module", "--target=wasm32-unknown-unknown", "-O2", "-c", "$dir/combined.ll", "-o", ir_judge_null_out()])?
+        shard_test_write("$dir/u.ll", u_ir)?
+        let u_asm = w32_run_out(cc.clone(), ["-x", "ir", "-Werror", "-Wno-override-module", "--target=wasm32-unknown-unknown", "-O0", "-S", "$dir/u.ll", "-o", "-"])?
+        assert !u_asm.contains("bitcast_invalid") && !u_asm.contains("call_indirect")
+        assert u_asm.contains("calloc (i32, i32) -> (i32)")
+        assert u_asm.contains("realloc (i32, i32) -> (i32)")
+        assert u_asm.contains("memcpy (i32, i32, i32) -> (i32)")
+        assert u_asm.contains("memmove (i32, i32, i32) -> (i32)")
+        assert u_asm.contains("memset (i32, i32, i32) -> (i32)")
+
+        // Verify all canonical declarations across the five primary target triples.
+        let decls_b64: str = ""
+        let decls_b32: str = ""
+        for i in 0..C_RT_SIGS.len() {
+            let sym = C_RT_SIGS[i].sym
+            let Option.Some(d64) = runtime_declaration_for(sym, PtrWidth.B64) else { assert false; return }
+            let Option.Some(d32) = runtime_declaration_for(sym, PtrWidth.B32) else { assert false; return }
+            decls_b64.push("$d64\n")
+            decls_b32.push("$d32\n")
+        }
+        shard_test_write("$dir/d64.ll", decls_b64)?
+        shard_test_write("$dir/d32.ll", decls_b32)?
+        for triple in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"] {
+            let _ = w32_run_out(cc, ["-x", "ir", "-Werror", "-Wno-override-module", "--target=$triple", "-S", "$dir/d64.ll", "-o", ir_judge_null_out()])?
+        }
+        for triple in ["wasm32-wasip1", "wasm32-unknown-unknown"] {
+            let _ = w32_run_out(cc, ["-x", "ir", "-Werror", "-Wno-override-module", "--target=$triple", "-S", "$dir/d32.ll", "-o", ir_judge_null_out()])?
+        }
+        // Verify `wasm32-wasip1` runtime unit with weak ptr-typed allocator/mem fallbacks.
+        shard_test_write("$dir/rt_wasi.ll", rt_wasi)?
+        let _ = w32_run_out(cc, ["-x", "ir", "-Werror", "-Wno-override-module", "--target=wasm32-wasip1", "-O2", "-c", "$dir/rt_wasi.ll", "-o", ir_judge_null_out()])?
+    }
+}
+
+test "Wasm32 lowers MathUnary floor, ceil, and trunc for f32 and f64 to MVP instructions with zero bit arithmetic" {
+    let m = empty_module()
+    m.types = [ty_scalar(BirScalar.F32), ty_scalar(BirScalar.F64)]
+    let specs: [(str, u32, BirScalar, BirMathOp, str, str); 6] = [
+        ("r_f32_floor", 0u32, .F32, .Floor, "floor", "f32"),
+        ("r_f32_ceil", 0u32, .F32, .Ceil, "ceil", "f32"),
+        ("r_f32_trunc", 0u32, .F32, .Trunc, "trunc", "f32"),
+        ("r_f64_floor", 1u32, .F64, .Floor, "floor", "f64"),
+        ("r_f64_ceil", 1u32, .F64, .Ceil, "ceil", "f64"),
+        ("r_f64_trunc", 1u32, .F64, .Trunc, "trunc", "f64"),
+    ]
+    for i in 0..specs.len {
+        let (exp, ty, scalar, op, _, _) = specs[i]
+        m.refs.push(tcallee(0x4431 + i))
+        let f = ir_probe_fn(i.to_u32(),
+            [BirParam { name: "x", slot: 0, ty, convention: ParamConvention.Read }],
+            [BirSlot { id: 0, name: "x", ty, kind: BirSlotKind.ParamValue }],
+            ty, [ty, ty], [
+                ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+                ir_probe_inst(BirOp.MathUnary { dst: 1, scalar, op, src: 0 }),
+            ], 1)
+        f.export_name = Option<str>.Some(exp.clone())
+        m.functions.push(BirFunctionEntry { def: i.to_u32(), function: f })
+    }
+    let w = BirWire { target: "wasm32-unknown-unknown", entry_abi: EntryAbi.Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+    let units: Vec<UnitInput> = []
+    for i in 0..specs.len { units.push(fixture_unit_input(w, i.to_u32(), StepCount.Off, false)?) }
+    let ir = emit_fn_shard(units, ShardConfig { target: "wasm32-unknown-unknown" })?
+    for s in specs {
+        let (exp, _, scalar, _, stem, suf) = s
+        let lty = if scalar is .F32 { "float" } else { "double" }
+        assert ir.contains("declare $lty @llvm.$stem.$suf($lty) nounwind readnone")
+        assert ir.contains("call $lty @llvm.$stem.$suf($lty ")
+        assert ir.contains("\"wasm-export-name\"=\"$exp\"")
+    }
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-w32-round")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        shard_test_write("$dir/round.ll", ir)?
+        let _ = w32_run_out(cc, ["-x", "ir", "-Werror", "-Wno-override-module", "--target=wasm32-unknown-unknown", "-O3", "-mno-simd128", "-c", "$dir/round.ll", "-o", "$dir/round.o"])?
+        for triple in ["wasm32-wasip1", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"] {
+            let _ = w32_run_out(cc, ["-x", "ir", "-Werror", "-Wno-override-module", "--target=$triple", "-O3", "-S", "$dir/round.ll", "-o", ir_judge_null_out()])?
+        }
+        let objdump = w32_find_objdump()
+        if objdump != "" {
+            let dis = w32_run_out(objdump, ["-d", "$dir/round.o"])?
+            for op_txt in ["f32.floor", "f32.ceil", "f32.trunc", "f64.floor", "f64.ceil", "f64.trunc"] {
+                assert dis.contains(op_txt)
+            }
+            assert !dis.contains("i64.shr_u") && !dis.contains("i32.shr_u")
+        }
+        let wasm_ld = wasm_find_ld()
+        if std.os.linux() { assert wasm_ld != "" }
+        if wasm_ld != "" {
+            let _ = w32_run_out(wasm_ld, ["--no-entry", "--gc-sections", "$dir/round.o", "-o", "$dir/round.wasm"])?
+            let wasm_bytes = provide { std.sys.SystemFs } { std.sys.Fs.read("$dir/round.wasm")? }
+            let sum = wasm_parse_binary(wasm_bytes)?
+            assert sum.import_sections == 0
+            for s in specs { assert wasm_has_export(sum, s.0, 0u8) }
+            let js_bin = wasm_find_js_runner()
+            if js_bin != "" {
+                let js = "const fs = require('fs');\nconst e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), {}).exports;\nfor (const x of [-2.5, -0.5, -0.0, 0.0, 0.5, 2.5, 4503599627370495.5, 4503599627370497.0, 1e300, Infinity, -Infinity, NaN]) {\n  for (const [k, ref] of [['r_f64_floor', Math.floor], ['r_f64_ceil', Math.ceil], ['r_f64_trunc', Math.trunc]]) {\n    const g = e[k](x), w = ref(x);\n    if (!(Number.isNaN(w) ? Number.isNaN(g) : Object.is(g, w))) throw new Error(k + '(' + x + ')=' + g + ' want ' + w);\n  }\n  const fx = Math.fround(x);\n  for (const [k, ref] of [['r_f32_floor', Math.floor], ['r_f32_ceil', Math.ceil], ['r_f32_trunc', Math.trunc]]) {\n    const g = e[k](fx), w = Math.fround(ref(fx));\n    if (!(Number.isNaN(w) ? Number.isNaN(g) : Object.is(g, w))) throw new Error(k + '(' + fx + ')=' + g + ' want ' + w);\n  }\n}\nconsole.log('WASM_ROUND_OK');\n"
+                shard_test_write("$dir/check.js", js)?
+                assert w32_run_out(js_bin, ["$dir/check.js", "$dir/round.wasm"])?.contains("WASM_ROUND_OK")
+            }
+        }
+    }
+}
+
+test "LLVM emits distinct FieldOffset constants for wasm32 vs x86_64 and fails closed on OOB, tuple, or wasm32 overflow" {
+    let w32 = w32_full_spine_wire("wasm32-unknown-unknown")
+    let f = ir_probe_fn(10, [], [], 1, [1], [
+        ir_probe_inst(.TypeSize { dst: 0, ty: 19, query: .FieldOffset { field: 1 } }),
+    ], 0)
+    for e in mut w32.module.functions {
+        if e.def == 10 { e.function = f.clone() }
+    }
+    let w64 = BirWire { target: "x86_64-unknown-linux-gnu", ..w32.clone() }
+    let ir32 = emit_fn_unit(fixture_unit_input(w32, 10, .Off, false)?)?
+    let ir64 = emit_fn_unit(fixture_unit_input(w64, 10, .Off, false)?)?
+    assert ir32.contains("add i64 0, 4\n")
+    assert ir64.contains("add i64 0, 8\n")
+    let bad = w32.clone()
+    let f_bad = ir_probe_fn(10, [], [], 1, [1], [
+        ir_probe_inst(.TypeSize { dst: 0, ty: 19, query: .FieldOffset { field: 9 } }),
+    ], 0)
+    for e in mut bad.module.functions {
+        if e.def == 10 { e.function = f_bad.clone() }
+    }
+    assert try { let _ = emit_fn_unit(fixture_unit_input(bad, 10, .Off, false)?)?; false } catch { BodyGap => true, _ => ? }
+    let tup = w32.clone()
+    let f_tup = ir_probe_fn(10, [], [], 1, [1], [
+        ir_probe_inst(.TypeSize { dst: 0, ty: 8, query: .FieldOffset { field: 0 } }),
+    ], 0)
+    for e in mut tup.module.functions {
+        if e.def == 10 { e.function = f_tup.clone() }
+    }
+    assert try { let _ = emit_fn_unit(fixture_unit_input(tup, 10, .Off, false)?)?; false } catch { BodyGap => true, _ => ? }
+    let big32 = w32
+    let big_def = big32.module.refs.len().to_u32()
+    big32.module.refs.push(.Layout { id: LayoutHash { a: 99, b: 0, c: 0, d: 0 } })
+    let arr_ty = big32.module.types.len().to_u32()
+    big32.module.types.push(.Array { elem: 1, len: 268_435_456 })
+    let big_ty = big32.module.types.len().to_u32()
+    big32.module.types.push(.Struct { def: big_def })
+    big32.module.structs.push(BirStructDef {
+        def: big_def,
+        fields: [
+            BirField { name: "pad", ty: arr_ty },
+            BirField { name: "tail", ty: 3 },
+        ],
+        field_ranges: [.None, .None],
+        repr: .C { nopad: false },
+        align: 0,
+    })
+    big32.module.struct_order.push(big_def)
+    let f_big = ir_probe_fn(10, [], [], 1, [1], [
+        ir_probe_inst(.TypeSize { dst: 0, ty: big_ty, query: .FieldOffset { field: 1 } }),
+    ], 0)
+    for e in mut big32.module.functions {
+        if e.def == 10 { e.function = f_big.clone() }
+    }
+    let big64 = BirWire { target: "x86_64-unknown-linux-gnu", ..big32.clone() }
+    assert emit_fn_unit(fixture_unit_input(big64, 10, .Off, false)?)?.contains("add i64 0, 2147483648\n")
+    assert try { let _ = emit_fn_unit(fixture_unit_input(big32, 10, .Off, false)?)?; false } catch { BodyGap => true, _ => ? }
+}
+
+/// Builds `n` read-only `u64` (type index 1) parameters named `p0`, `p1`, ...
+priv fn w32_u64_params(n: u32) -> Vec<BirParam> {
+    [BirParam { name: "p$i", slot: i, ty: 1, convention: .Read } for i in 0..n]
+}
+
+/// Builds `n` parameter-value slots of `u64` (type index 1) matching [[w32_u64_params]].
+priv fn w32_u64_slots(n: u32) -> Vec<BirSlot> {
+    [BirSlot { id: i, name: "p$i", ty: 1, kind: .ParamValue } for i in 0..n]
+}
+
+/// Executes lowered wasm32 `CB32Arg.Ptr` guards at `-O0` and `-O2` for `free` (ptr-only),
+/// `realloc` (ptr + saturate), and `snprintf` (two ptrs + size + variadic): `0`, `0x8000_0000`,
+/// and `0xFFFF_FFFF` reach the import unchanged; values above `u32::MAX` trap before calling it.
+test "wasm32 CB32Arg.Ptr allows 0 through u32::MAX and traps above u32::MAX" {
+    let m = empty_module()
+    // 0: (), 1: u64, 2: i32
+    m.types = [BirTypeNode.Unit, ty_scalar(.U64), ty_scalar(.I32)]
+    m.refs = [tcallee(0x4441), tcallee(0x4442), tcallee(0x4443)]
+    let u = CParam.Int { scalar: .U64 }
+    let r_u64 = CRet.Int { scalar: .U64 }
+    let r_i32 = CRet.Int { scalar: .I32 }
+    let f_free = ir_probe_fn(0, w32_u64_params(1), w32_u64_slots(1), 0, [1, 0, 0], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_inst(BirOp.CCall {
+            dst: 1, errno: .None, sig: w32_raw_sig("free", [u], .Void, .None), args: [w32_by(0)],
+        }),
+        ir_probe_const(2, BirLiteral.Unit),
+    ], 2)
+    f_free.export_name = .Some("p_free")
+
+    let f_realloc = ir_probe_fn(1, w32_u64_params(2), w32_u64_slots(2), 1, [1, 1, 1], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(BirOp.CCall {
+            dst: 2, errno: .None, sig: w32_raw_sig("realloc", [u, u], r_u64, .None),
+            args: [w32_by(0), w32_by(1)],
+        }),
+    ], 2)
+    f_realloc.export_name = .Some("p_realloc")
+
+    let f_sn = ir_probe_fn(2, w32_u64_params(3), w32_u64_slots(3), 2, [1, 1, 1, 2], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_copy_load(2, BirPlace { root: 2, projections: [] }),
+        ir_probe_inst(BirOp.CCall {
+            dst: 3, errno: .None, sig: w32_raw_sig("snprintf", [u, u, u], r_i32, .Some(3)),
+            args: [w32_by(0), w32_by(1), w32_by(2)],
+        }),
+    ], 3)
+    f_sn.export_name = .Some("p_sn")
+
+    m.functions = [
+        BirFunctionEntry { def: 0, function: f_free },
+        BirFunctionEntry { def: 1, function: f_realloc },
+        BirFunctionEntry { def: 2, function: f_sn },
+    ]
+    let w = BirWire {
+        target: "wasm32-unknown-unknown", entry_abi: .Program, arena_capacity_bytes: 0,
+        unchecked_bounds: false, module: m, library: .None,
+    }
+    let units: Vec<UnitInput> = []
+    for i in 0..3 { units.push(fixture_unit_input(w, i.to_u32(), .Off, false)?) }
+    let free_only = emit_fn_unit(fixture_unit_input(w, 0, .Off, false)?)?
+    let shard = emit_fn_shard(units, ShardConfig { target: "wasm32-unknown-unknown" })?
+    assert free_only.contains(DECL_TRAP)
+    assert shard.split(DECL_TRAP).len() == 2
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-w32-ptr-narrow")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno => false } }
+        shard_test_write("$dir/free.ll", free_only)?
+        shard_test_write("$dir/shard.ll", shard)?
+        let tls = rt_singletons_defined_for(.Program, "", .Wasm32Unknown)
+        shard_test_write("$dir/tls.ll", "target triple = \"wasm32-unknown-unknown\"\n${tls}")?
+        let _ = w32_run_out(cc, [
+            "-x", "ir", "-Werror", "-Wno-override-module", "--target=wasm32-unknown-unknown",
+            "-O2", "-c", "$dir/free.ll", "-o", "$dir/free.o",
+        ])?
+        let _ = w32_run_out(cc, [
+            "-x", "ir", "-Werror", "-Wno-override-module", "--target=wasm32-unknown-unknown",
+            "-O2", "-c", "$dir/tls.ll", "-o", "$dir/tls.o",
+        ])?
+        let wasm_ld = wasm_find_ld()
+        if std.os.linux() { assert wasm_ld != "" }
+        let js_bin = wasm_find_js_runner()
+        if wasm_ld != "" && js_bin != "" {
+            let js = "const fs = require('fs');\n"
+            js.push("const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n")
+            js.push("let calls = 0, lastA = -1, lastB = -1;\n")
+            js.push("const env = {\n")
+            js.push("  __blood_export_enter() {}, __blood_export_leave() {},\n")
+            js.push("  __blood_arena_restore() {}, __blood_arena_foreign_exit() {},\n")
+            js.push("  free(p) { calls++; lastA = p >>> 0; },\n")
+            js.push("  realloc(p, n) { calls++; lastA = p >>> 0; lastB = n >>> 0; return p; },\n")
+            js.push("  snprintf(b, n, f) {")
+            js.push(" calls++; lastA = b >>> 0; lastB = f >>> 0; return 7; },\n")
+            js.push("};\n")
+            js.push("const ex = WebAssembly.Module.imports(mod).filter(i => !(i.name in env));\n")
+            js.push("if (ex.length) throw new Error('imports: ' + JSON.stringify(ex));\n")
+            js.push("const e = new WebAssembly.Instance(mod, { env }).exports;\n")
+            js.push("function mustTrap(fn) {\n")
+            js.push("  const before = calls; let ok = false;\n")
+            js.push("  try { fn(); } catch (err) {")
+            js.push(" ok = err instanceof WebAssembly.RuntimeError; }\n")
+            js.push("  if (!ok || calls !== before) throw new Error('trap');\n")
+            js.push("}\n")
+            js.push("for (const v of [0n, 0x80000000n, 0xffffffffn]) {\n")
+            js.push("  const want = Number(v); const c0 = calls;\n")
+            js.push("  e.p_free(v);\n")
+            js.push("  if (calls !== c0 + 1 || lastA !== want) throw new Error('free ' + v);\n")
+            js.push("  const r = BigInt.asUintN(64, e.p_realloc(v, 16n));\n")
+            js.push("  if (calls !== c0 + 2 || r !== v) throw new Error('ra0');\n")
+            js.push("  if (lastA !== want || lastB !== 16) throw new Error('ra1');\n")
+            js.push("}\n")
+            js.push("const c1 = calls;\n")
+            js.push("if (e.p_sn(0n, 0n, 0x1000n) !== 7) throw new Error('sn0');\n")
+            js.push("if (calls !== c1 + 1 || lastA !== 0 || lastB !== 0x1000)")
+            js.push(" throw new Error('sn0p');\n")
+            js.push("if (e.p_sn(0x80000000n, 0n, 0xffffffffn) !== 7) throw new Error('sn ret');\n")
+            js.push("if (calls !== c1 + 2 || lastA !== 0x80000000 || lastB !== 0xffffffff)")
+            js.push(" throw new Error('sn');\n")
+            js.push("if (e.p_realloc(0x1000n, 0x100000000n) !== 0x1000n) throw new Error('sat');\n")
+            js.push("if (lastB !== 0xffffffff) throw new Error('satn');\n")
+            js.push("mustTrap(() => e.p_sn(0x1000n, 0x80000000n, 0x1000n));\n")
+            js.push("for (const bad of [0x100000000n, 0x100000004n, 0xffffffffffffffffn]) {\n")
+            js.push("  mustTrap(() => e.p_free(bad));\n")
+            js.push("  mustTrap(() => e.p_realloc(bad, 16n));\n")
+            js.push("  mustTrap(() => e.p_sn(bad, 0n, 0x1000n));\n")
+            js.push("  mustTrap(() => e.p_sn(0x1000n, 0n, bad));\n")
+            js.push("}\n")
+            js.push("console.log('WASM_PTR_NARROW_OK');\n")
+            shard_test_write("$dir/check.js", js)?
+            for opt in ["-O0", "-O2"] {
+                let _ = w32_run_out(cc, [
+                    "-x", "ir", "-Werror", "-Wno-override-module",
+                    "--target=wasm32-unknown-unknown", opt.clone(), "-c",
+                    "$dir/shard.ll", "-o", "$dir/shard.o",
+                ])?
+                let _ = w32_run_out(wasm_ld, [
+                    "--no-entry", "--gc-sections", "--allow-undefined",
+                    "$dir/shard.o", "$dir/tls.o", "-o", "$dir/shard.wasm",
+                ])?
+                let out = w32_run_out(js_bin, ["$dir/check.js", "$dir/shard.wasm"])?
+                assert out.contains("WASM_PTR_NARROW_OK")
+            }
+        }
+    }
+}

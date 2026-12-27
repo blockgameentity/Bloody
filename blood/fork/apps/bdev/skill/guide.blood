@@ -1,0 +1,1942 @@
+/// Offline guide generation: `docs/guide/` topic cards compiled into
+/// `compiler/drive/guide_data.blood` for the offline `blood guide <topic>` command.
+///
+/// CLI: `bdev gen-guide [--root DIR] [--check] [--out PATH]` (wired in `apps/bdev/main.blood`).
+///
+/// Every topic is registered in `docs/guide/topics.tsv` (`id<TAB>max_bytes<TAB>title<TAB>summary`),
+/// cards may embed tracked snippets with `<!-- include: path -->` or `<!-- include: path#anchor -->`,
+/// and the generated table is emitted byte-for-byte. `gen_guide_render` returns validation and
+/// source-read errors to callers that exit 1; `gen_guide_check` and `run_gen_guide` exit 2 on
+/// output or stdout I/O errors. Without `--out` the table goes to stdout; with it, the file is
+/// replaced atomically.
+namespace bdev;
+
+/// Directory holding the Markdown guide cards, relative to the repository root.
+pub const GUIDE_DIR_REL: str = "docs/guide"
+
+/// Canonical registry of offline `blood guide <topic>` cards.
+pub const GUIDE_TOPICS_REL: str = "docs/guide/topics.tsv"
+
+/// Generated embedded guide table written by `run_gen_guide`.
+pub const GUIDE_OUT_REL: str = "compiler/drive/guide_data.blood"
+
+/// Hard ceiling on the total resolved bytes of all topic cards.
+pub const GUIDE_TOTAL_CAP: u64 = 80000u64
+
+priv const GUIDE_LIST_OVERVIEW_TITLE: str = "Blood Guide"
+priv const GUIDE_LIST_OVERVIEW_SUMMARY: str = "Default overview: minimal package, 5 core laws, workflow, live verbs"
+priv const GUIDE_LIST_STD_TITLE: str = "Blood Std"
+priv const GUIDE_LIST_STD_SUMMARY: str = "Compact typed everyday std signature card"
+
+priv struct GuideRow {
+    id: str,
+    max_bytes: u64,
+    title: str,
+    summary: str,
+}
+
+/// One anchored `.oss-export-exclude` rule lowered to its matching term plus `dir_only` flag.
+priv struct GuideExclude { term: str, dir_only: bool }
+
+priv fn guide_push_err(mut errs: Vec<str>, msg: str) {
+    errs.push(msg.clone())
+}
+
+/// Whether `id` is `[a-z][a-z0-9-]*`.
+priv fn guide_valid_id(id: str) -> bool {
+    let n: u64 = id.len()
+    if n == 0u64 { return false }
+    let b: [u8] = id
+    let c0: u8 = b[0u64]
+    if c0 < 'a' || c0 > 'z' { return false }
+    for i in 1..n {
+        let c: u8 = b[i]
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false }
+    }
+    true
+}
+
+priv fn guide_has_id(rows: [GuideRow], id: str) -> bool {
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if rows[i].id == id { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn guide_upper_id(id: str) -> str {
+    std.text.ascii_upper_str(id).replace("-", "_")
+}
+
+/// Earliest `*` or `?` wildcard index in `s`, or `.None`.
+priv fn guide_first_glob(s: str) -> Option<u64> {
+    let star: Option<u64> = find_from(s, "*", 0u64)
+    let q: Option<u64> = find_from(s, "?", 0u64)
+    if star is .Some(a) {
+        if q is .Some(b) {
+            return .Some(if a < b { a } else { b })
+        }
+        return .Some(a)
+    }
+    q
+}
+
+/// Whether byte `i` starts UTF-8 General Punctuation `U+2000..=U+203F` (dashes, smart quotes,
+/// ellipsis).
+priv fn guide_is_gen_punct_at(s: str, i: u64) -> bool {
+    i + 2u64 < s.len() && s.byte(i) == 0xE2u8 && s.byte(i + 1u64) == 0x80u8
+        && s.byte(i + 2u64) >= 0x80u8 && s.byte(i + 2u64) <= 0xBFu8
+}
+
+/// Length of a `~` delimiter at byte `i` (bounded by `end`) in `s`: `~~` (GFM strikethrough,
+/// including odd-length runs such as `~~~`) and leading `~` (at start or after a delimiter,
+/// including `/` and `U+2000..=U+203F`) delimit, while a single trailing `~` after a path-ident
+/// byte, `.`, `+`, `@`, `%`, `$`, `^`, or non-punctuation UTF-8 stays attached as a backup
+/// suffix (e.g. `v0.0.19.md~`, `v0.0.19.md.~`, `apps/foo*.~`).
+priv fn guide_is_tilde_delim(s: str, i: u64, end: u64) -> u64 {
+    if i + 1u64 < end && s.byte(i + 1u64) == '~' { return 2u64 }
+    if i == 0u64 { return 1u64 }
+    let prev: u8 = s.byte(i - 1u64)
+    if is_path_ident_byte(prev) || prev == '.' || prev == '+' || prev == '@'
+        || prev == '%' || prev == '$' || prev == '^' {
+        return 0u64
+    }
+    if prev >= 0x80u8 {
+        if i >= 3u64 && guide_is_gen_punct_at(s, i - 3u64) { return 1u64 }
+        return 0u64
+    }
+    1u64
+}
+
+/// Length of the prose/URL/shell delimiter at byte `i` in `s`, or `0` for a path byte.
+/// ASCII whitespace and controls (`<= 32`, `127`) and prose/URL/shell delimiters (`'`, `"`,
+/// `` ` ``, brackets, `,`, `;`, `:`, `#`, `&`, `=`, `!`, `?`, `*`, `|`, `\\`) delimit 1
+/// byte, and `~` delimits via `guide_is_tilde_delim` (`~~` and leading `~` delimit, while a
+/// single trailing `~` after a filename byte (via `guide_is_tilde_delim`) stays attached as a
+/// backup suffix such as `v0.0.19.md~`); UTF-8 General Punctuation (`U+2000..=U+203F`: dashes,
+/// smart quotes, ellipsis) delimits 3 bytes. Filename bytes such as `.`, `/`, `-`, `_`, `+`, `@`, `%`, `$`, `^` and
+/// non-ASCII UTF-8 bytes outside `U+2000..=U+203F` stay inside tokens.
+priv fn guide_glob_delim_len(s: str, i: u64) -> u64 {
+    let b: u8 = s.byte(i)
+    if b <= 32u8 || b == 127u8 || b == '\'' || b == '"' || b == '`'
+        || b == '(' || b == ')' || b == '[' || b == ']'
+        || b == '{' || b == '}' || b == '<' || b == '>'
+        || b == ',' || b == ';' || b == ':' || b == '!' || b == '#' || b == '&' || b == '='
+        || b == '?' || b == '*' || b == '|' || b == '\\' {
+        return 1u64
+    }
+    if b == '~' {
+        return guide_is_tilde_delim(s, i, s.len())
+    }
+    if guide_is_gen_punct_at(s, i) {
+        return 3u64
+    }
+    0u64
+}
+
+/// Length of the code-span delimiter at byte `i` (bounded by `end`) in `s`, or `0` for a path byte.
+/// Unlike `guide_glob_delim_len`, `(`, `)`, `[`, `]`, and `!` stay inside tokens
+/// so filenames such as `releases/pending/v0.0.19(rc).md`, `v0.0.19[1].md`,
+/// `v0.0.19.md~`, or `v0.0.19.md~.` remain whole inside
+/// backtick or fenced spans, while `*`, `?`, `](`, `:`, `a.txt && b.md`, and
+/// `a.txt,b.md` still split. A single trailing `~` after a filename byte (via
+/// `guide_is_tilde_delim`) stays attached while `~~` and leading `~` delimit. Verbatim globs and
+/// `*`-bridged code tokens are also checked whole after `*`-split sub-tokens.
+priv fn guide_glob_code_delim_len(s: str, i: u64, end: u64) -> u64 {
+    let b: u8 = s.byte(i)
+    if b <= 32u8 || b == 127u8 || b == '\'' || b == '"' || b == '`'
+        || b == '{' || b == '}' || b == '<' || b == '>'
+        || b == ',' || b == ';' || b == ':' || b == '#' || b == '&' || b == '='
+        || b == '?' || b == '*' || b == '|' || b == '\\' {
+        return 1u64
+    }
+    if b == ']' && i + 1u64 < end && s.byte(i + 1u64) == '(' {
+        return 2u64
+    }
+    if b == '~' {
+        return guide_is_tilde_delim(s, i, end)
+    }
+    if i + 2u64 < end && guide_is_gen_punct_at(s, i) {
+        return 3u64
+    }
+    0u64
+}
+
+/// Advance `i` from `start` past leading `/`, `./`, and `../` prefixes, bounded by `end`.
+priv fn guide_strip_rel_prefix(s: str, start: u64, end: u64) -> u64 {
+    let i: u64 = start
+    let advanced: bool = true
+    while advanced {
+        advanced = false
+        if i < end && s.byte(i) == '/' {
+            i += 1u64
+            advanced = true
+        } else if i + 1u64 < end && s.byte(i) == '.' && s.byte(i + 1u64) == '/' {
+            i += 2u64
+            advanced = true
+        } else if i + 2u64 < end && s.byte(i) == '.' && s.byte(i + 1u64) == '.' && s.byte(i + 2u64) == '/' {
+            i += 3u64
+            advanced = true
+        }
+    }
+    i
+}
+
+/// Whether `s` from byte `pos` starts with `prefix`.
+priv fn guide_starts_at(s: str, pos: u64, prefix: str) -> bool {
+    if pos + prefix.len() > s.len() { return false }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if s.byte(pos + i) != prefix.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Whether the delimiter-bounded path token in `lower` from `hit` to the pre-scanned token end
+/// `raw_end` matches `stem` or its `sub_pat` (`<stem>/*`) descendants, trimming trailing `.`
+/// bytes unless `keep_dot`.
+priv fn guide_glob_cand_matches(lower: str, hit: u64, raw_end: u64, stem: str, sub_pat: str, keep_dot: bool) -> bool {
+    let cand_end: u64 = raw_end
+    if !keep_dot {
+        while cand_end > hit && lower.byte(cand_end - 1u64) == '.' {
+            cand_end -= 1u64
+        }
+    }
+    if cand_end == hit { return false }
+    sig_glob_match(stem, lower[hit..cand_end]) || sig_glob_match(sub_pat, lower[hit..cand_end])
+}
+
+/// Whether any path token in `lower[span_start..span_end]` matches `stem`/`sub_pat` after stripping
+/// relative prefixes at the start and each interior `/` boundary.
+priv fn guide_glob_span_matches(lower: str, span_start: u64, span_end: u64, w: u64, prefix: str, stem: str, sub_pat: str, keep_dot: bool) -> bool {
+    let pos: u64 = guide_strip_rel_prefix(lower, span_start, span_end)
+    while pos < span_end {
+        if (w == 0u64 || guide_starts_at(lower, pos, prefix)) && guide_glob_cand_matches(lower, pos, span_end, stem, sub_pat, keep_dot) {
+            return true
+        }
+        while pos < span_end && lower.byte(pos) != '/' { pos += 1u64 }
+        if pos >= span_end { break }
+        pos = guide_strip_rel_prefix(lower, pos + 1u64, span_end)
+    }
+    false
+}
+
+/// Whether the code-span token `lower[tok_start..end]` matches `stem`/`sub_pat` after
+/// stripping trailing `.` (unless `keep_dot`) and outer wrapping or unmatched `(`/`[`
+/// punctuation, or any balanced `(`/`[` interior slice. One linear-time stack pass pairs
+/// brackets, bounded `std.text.find_sub_in` lookups locate `prefix`, whole-token
+/// wildcard/valid-start pre-filters and trailing-literal pruning reject non-matches early,
+/// wrapping `$(...)` slices are skipped, and `tested_end` deduplicates interior `/`
+/// boundary scans per ending offset.
+priv fn guide_glob_code_token_matches(lower: str, tok_start: u64, end: u64, w: u64, prefix: str, stem: str, sub_pat: str, keep_dot: bool) -> bool {
+    let m: u64 = end - tok_start
+    if m == 0u64 { return false }
+    let pref_at: u64 = tok_start
+    let first_start: u64 = tok_start
+    if w > 0u64 {
+        let cur: u64 = tok_start
+        let found: bool = false
+        let scanning: bool = true
+        while scanning && cur < end {
+            match std.text.find_sub_in(lower, cur, end, prefix) {
+                .Some(p) => {
+                    if p + w > end { return false }
+                    let ok_start: bool = if p == tok_start {
+                        true
+                    } else {
+                        let pv: u8 = lower.byte(p - 1u64)
+                        pv == '/' || pv == '(' || pv == '['
+                    }
+                    if ok_start {
+                        first_start = p
+                        found = true
+                        scanning = false
+                    } else {
+                        cur = p + 1u64
+                    }
+                },
+                .None => return false,
+            }
+        }
+        if !found { return false }
+        pref_at = first_start
+    }
+    let wild_stem: str = "*${stem}*"
+    if !sig_glob_match(wild_stem, lower[first_start..end]) { return false }
+    let has_sub: bool = sig_glob_match("*${sub_pat}*", lower[first_start..end])
+    let has_star: bool = false
+    let tail_start: u64 = 0u64
+    for k in 0..stem.len() {
+        let sb: u8 = stem.byte(k)
+        if sb == '*' {
+            has_star = true
+            tail_start = k + 1u64
+        } else if sb == '?' {
+            tail_start = k + 1u64
+        }
+    }
+    let tail_len: u64 = stem.len() - tail_start
+    let match_at: Vec<u64> = Vec.with_capacity(m)
+    let stack: Vec<u64> = []
+    for j in 0..m {
+        match_at.push(m)
+        let c: u8 = lower.byte(tok_start + j)
+        if c == '(' || c == '[' {
+            stack.push(j)
+        } else if c == ')' || c == ']' {
+            if stack.len() > 0u64 {
+                let open_j: u64 = stack[stack.len() - 1u64]
+                let open_c: u8 = lower.byte(tok_start + open_j)
+                if (c == ')' && open_c == '(') || (c == ']' && open_c == '[') {
+                    let _ = stack.pop() ?? 0u64
+                    match_at[open_j] = j
+                    match_at[j] = open_j
+                }
+            }
+        }
+    }
+    let next_unm_close: Vec<u64> = Vec.with_capacity(m)
+    for _ in 0..m { next_unm_close.push(m) }
+    let cur_close: u64 = m
+    for step in 0..m {
+        let j: u64 = m - 1u64 - step
+        let c: u8 = lower.byte(tok_start + j)
+        if (c == ')' || c == ']') && match_at[j] == m {
+            cur_close = j
+        }
+        next_unm_close[j] = cur_close
+    }
+    let cs: u64 = 0u64
+    let ce: u64 = m
+    let going: bool = true
+    while going {
+        going = false
+        if !keep_dot && cs < ce && lower.byte(tok_start + ce - 1u64) == '.' {
+            ce -= 1u64; going = true; continue
+        }
+        if cs + 2u64 < ce && lower.byte(tok_start + cs) == '$' && lower.byte(tok_start + cs + 1u64) == '(' && match_at[cs + 1u64] == ce - 1u64 {
+            cs += 2u64; ce -= 1u64; going = true; continue
+        }
+        if cs + 1u64 < ce && (lower.byte(tok_start + cs) == '(' || lower.byte(tok_start + cs) == '[') && match_at[cs] == ce - 1u64 {
+            cs += 1u64; ce -= 1u64; going = true; continue
+        }
+        if cs + 1u64 < ce && lower.byte(tok_start + cs) == '$' && lower.byte(tok_start + cs + 1u64) == '(' && match_at[cs + 1u64] == m {
+            cs += 2u64; going = true; continue
+        }
+        if cs < ce && (lower.byte(tok_start + cs) == '(' || lower.byte(tok_start + cs) == '[') && match_at[cs] == m {
+            cs += 1u64; going = true; continue
+        }
+        if cs < ce && (lower.byte(tok_start + ce - 1u64) == ')' || lower.byte(tok_start + ce - 1u64) == ']') && match_at[ce - 1u64] == m {
+            ce -= 1u64; going = true; continue
+        }
+    }
+    if cs < ce && guide_glob_span_matches(lower, tok_start + cs, tok_start + ce, w, prefix, stem, sub_pat, keep_dot) {
+        return true
+    }
+    let tested_end: Vec<bool> = Vec.with_capacity(m + 1u64)
+    for _ in 0..(m + 1u64) { tested_end.push(false) }
+    if cs < ce { tested_end[ce] = true }
+    for j in 0..m {
+        let c: u8 = lower.byte(tok_start + j)
+        if (c != '(' && c != '[') || j + 1u64 >= m { continue }
+        let sub_lo: u64 = j + 1u64
+        let sub_hi: u64 = m
+        if match_at[j] < m {
+            sub_hi = match_at[j]
+            if sub_lo < sub_hi && match_at[sub_lo] == sub_hi - 1u64 { continue }
+            if sub_lo + 1u64 < sub_hi && lower.byte(tok_start + sub_lo) == '$'
+                && lower.byte(tok_start + sub_lo + 1u64) == '('
+                && match_at[sub_lo + 1u64] == sub_hi - 1u64
+                && (w == 0u64 || stem.byte(0u64) != '$') { continue }
+        } else {
+            if sub_lo <= cs { continue }
+            let nxt: u8 = lower.byte(tok_start + sub_lo)
+            if (nxt == '(' || nxt == '[') && match_at[sub_lo] == m { continue }
+            sub_hi = next_unm_close[sub_lo]
+            if sub_hi > ce { sub_hi = ce }
+        }
+        if sub_lo >= sub_hi || (sub_lo == cs && sub_hi == ce) { continue }
+        if w > 0u64 {
+            let abs_lo: u64 = tok_start + sub_lo
+            let abs_hi: u64 = tok_start + sub_hi
+            if pref_at < abs_lo {
+                match std.text.find_sub_in(lower, abs_lo, end, prefix) {
+                    .None => return false,
+                    .Some(p) => {
+                        if p + w > end { return false }
+                        pref_at = p
+                    },
+                }
+            }
+            if pref_at + w > abs_hi { continue }
+        }
+        let cand_hi: u64 = sub_hi
+        if !keep_dot {
+            while cand_hi > sub_lo && lower.byte(tok_start + cand_hi - 1u64) == '.' {
+                cand_hi -= 1u64
+            }
+        }
+        if cand_hi <= sub_lo { continue }
+        if !has_sub {
+            if tail_len > 0u64 && (cand_hi - sub_lo < tail_len
+                || !guide_starts_at(lower, tok_start + cand_hi - tail_len, stem[tail_start..stem.len()])) {
+                continue
+            }
+            if !has_star {
+                if cand_hi < sub_lo + stem.len() { continue }
+                let p_exact: u64 = tok_start + cand_hi - stem.len()
+                let start_ok: bool = p_exact == guide_strip_rel_prefix(lower, tok_start + sub_lo, tok_start + cand_hi)
+                    || (p_exact > tok_start + sub_lo && lower.byte(p_exact - 1u64) == '/'
+                        && p_exact == guide_strip_rel_prefix(lower, p_exact, tok_start + cand_hi))
+                if start_ok && sig_glob_match(stem, lower[p_exact..tok_start + cand_hi]) {
+                    return true
+                }
+                continue
+            }
+        }
+        if tested_end[cand_hi] {
+            let abs_hi_t: u64 = tok_start + cand_hi
+            let pos0: u64 = guide_strip_rel_prefix(lower, tok_start + sub_lo, abs_hi_t)
+            if pos0 < abs_hi_t && (w == 0u64 || guide_starts_at(lower, pos0, prefix))
+                && (sig_glob_match(stem, lower[pos0..abs_hi_t]) || sig_glob_match(sub_pat, lower[pos0..abs_hi_t])) {
+                return true
+            }
+            continue
+        }
+        tested_end[cand_hi] = true
+        if guide_glob_span_matches(lower, tok_start + sub_lo, tok_start + cand_hi, w, prefix, stem, sub_pat, keep_dot) {
+            return true
+        }
+    }
+    false
+}
+
+/// Test one code-region token, pairing brackets when present and trimming trailing `.` unless
+/// `keep_dot`.
+priv fn guide_glob_code_test_tok(lower: str, tok_start: u64, tok_end: u64, has_bracket: bool, w: u64, prefix: str, stem: str, sub_pat: str, keep_dot: bool) -> bool {
+    if !has_bracket {
+        return guide_glob_span_matches(lower, tok_start, tok_end, w, prefix, stem, sub_pat, keep_dot)
+    }
+    let tok_trim: u64 = tok_end
+    while !keep_dot && tok_trim > tok_start && lower.byte(tok_trim - 1u64) == '.' {
+        tok_trim -= 1u64
+    }
+    guide_glob_code_token_matches(lower, tok_start, tok_trim, w, prefix, stem, sub_pat, keep_dot)
+}
+
+/// Test a `*`-bridged code token after trimming outer `*` bytes; only spans that still contain
+/// an inner `*` need the whole-token check.
+priv fn guide_glob_code_bridge_matches(lower: str, grp_start: u64, grp_end: u64, has_bracket: bool, w: u64, prefix: str, stem: str, sub_pat: str, keep_dot: bool) -> bool {
+    let ts: u64 = grp_start
+    let te: u64 = grp_end
+    while ts < te && lower.byte(ts) == '*' { ts += 1u64 }
+    while te > ts && lower.byte(te - 1u64) == '*' { te -= 1u64 }
+    if ts >= te { return false }
+    let inner: bool = false
+    let k: u64 = ts
+    while k < te {
+        if lower.byte(k) == '*' {
+            inner = true
+            break
+        }
+        k += 1u64
+    }
+    if !inner { return false }
+    guide_glob_code_test_tok(lower, ts, te, has_bracket, w, prefix, stem, sub_pat, keep_dot)
+}
+
+/// Whether any token delimited by `guide_glob_code_delim_len` in `lower[reg_start..reg_end]`
+/// matches, including verbatim globs and whole `*`-bridged tokens across consecutive
+/// `*`-separated sub-tokens.
+priv fn guide_glob_code_region_matches(lower: str, reg_start: u64, reg_end: u64, w: u64, prefix: str, stem: str, sub_pat: str, keep_dot: bool) -> bool {
+    if guide_has_verbatim_glob(lower, reg_start, reg_end, stem, true) { return true }
+    let at: u64 = reg_start
+    let grp_start: u64 = reg_start
+    let grp_end: u64 = reg_start
+    let grp_has_star: bool = false
+    let grp_has_bracket: bool = false
+    let grp_active: bool = false
+    while at < reg_end {
+        let d: u64 = guide_glob_code_delim_len(lower, at, reg_end)
+        if d > 0u64 {
+            if lower.byte(at) == '*' {
+                if !grp_active {
+                    grp_start = at
+                    grp_has_bracket = false
+                    grp_active = true
+                }
+                grp_has_star = true
+                at += d
+                if at > reg_end { at = reg_end }
+                grp_end = at
+                continue
+            }
+            if grp_active {
+                if grp_has_star && guide_glob_code_bridge_matches(lower, grp_start, grp_end, grp_has_bracket, w, prefix, stem, sub_pat, keep_dot) {
+                    return true
+                }
+                grp_active = false
+                grp_has_star = false
+                grp_has_bracket = false
+            }
+            at += d
+            if at > reg_end { at = reg_end }
+            continue
+        }
+        let tok_start: u64 = at
+        let has_bracket: bool = false
+        while at < reg_end && guide_glob_code_delim_len(lower, at, reg_end) == 0u64 {
+            let c: u8 = lower.byte(at)
+            if c == '(' || c == ')' || c == '[' || c == ']' { has_bracket = true }
+            at += 1u64
+        }
+        if !grp_active {
+            grp_start = tok_start
+            grp_has_star = false
+            grp_has_bracket = false
+            grp_active = true
+        }
+        if has_bracket { grp_has_bracket = true }
+        grp_end = at
+        if guide_glob_code_test_tok(lower, tok_start, at, has_bracket, w, prefix, stem, sub_pat, keep_dot) {
+            return true
+        }
+    }
+    if grp_active && grp_has_star
+        && guide_glob_code_bridge_matches(lower, grp_start, grp_end, grp_has_bracket, w, prefix, stem, sub_pat, keep_dot) {
+        return true
+    }
+    false
+}
+
+/// Whether any token delimited by `guide_glob_delim_len` in `lower[reg_start..reg_end]` matches.
+priv fn guide_glob_prose_region_matches(lower: str, reg_start: u64, reg_end: u64, w: u64, prefix: str, stem: str, sub_pat: str, keep_dot: bool) -> bool {
+    if guide_has_verbatim_glob(lower, reg_start, reg_end, stem, false) { return true }
+    let at: u64 = reg_start
+    while at < reg_end {
+        let d: u64 = guide_glob_delim_len(lower, at)
+        if d > 0u64 {
+            at += d
+            if at > reg_end { at = reg_end }
+            continue
+        }
+        let tok_start: u64 = at
+        while at < reg_end && guide_glob_delim_len(lower, at) == 0u64 {
+            at += 1u64
+        }
+        if guide_glob_span_matches(lower, tok_start, at, w, prefix, stem, sub_pat, keep_dot) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the byte before `i` continues a word or span so `'` at `i` is an apostrophe rather than an
+/// opening quote. Path ident bytes, backtick, `*`, closing `)`/`]`, `"`, and non-ASCII UTF-8 bytes
+/// stay word bytes except the final byte of a `U+2000..=U+203F` punctuation sequence.
+priv fn guide_is_apostrophe_prev(lb: [u8], i: u64) -> bool {
+    if i == 0u64 { return false }
+    let p: u8 = lb[i - 1u64]
+    if is_path_ident_byte(p) || p == '`' || p == '*' || p == ')' || p == ']' || p == '"' { return true }
+    if p >= 0x80u8 {
+        if i >= 3u64 && lb[i - 3u64] == 0xE2u8 && lb[i - 2u64] == 0x80u8
+            && lb[i - 1u64] >= 0x80u8 && lb[i - 1u64] <= 0xBFu8 {
+            return false
+        }
+        return true
+    }
+    false
+}
+
+/// Whether one non-fenced line matches via prose gaps, backtick code spans, or quoted spans in a
+/// single left-to-right pass, splitting prose only at closed span boundaries.
+priv fn guide_glob_line_matches(line: str, w: u64, prefix: str, stem: str, sub_pat: str, keep_dot: bool) -> bool {
+    let lb: [u8] = line
+    let n: u64 = lb.len()
+    let i: u64 = 0u64
+    let prose_start: u64 = 0u64
+    while i < n {
+        if lb[i] == '\\' && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if lb[i] == '`' {
+            let open_start: u64 = i
+            let open: u64 = dg_span(lb, open_start, '`', '`')
+            let start: u64 = open_start + open
+            let close_at: Option<u64> = .None
+            let j: u64 = start
+            while j < n {
+                let run: u64 = dg_span(lb, j, '`', '`')
+                if run == open {
+                    close_at = .Some(j)
+                    break
+                } else if run > 0u64 {
+                    j += run
+                } else {
+                    j += 1u64
+                }
+            }
+            match close_at {
+                .Some(cs) => {
+                    if prose_start < i && guide_glob_prose_region_matches(line, prose_start, i, w, prefix, stem, sub_pat, keep_dot) { return true }
+                    if guide_glob_code_region_matches(line, i + open, cs, w, prefix, stem, sub_pat, keep_dot) { return true }
+                    i = cs + open
+                    prose_start = i
+                    continue
+                },
+                .None => {
+                    i += open
+                    continue
+                },
+            }
+        }
+        if lb[i] == '"' || (lb[i] == '\'' && !guide_is_apostrophe_prev(lb, i)) {
+            let q: u8 = lb[i]
+            let j: u64 = i + 1u64
+            let closed: bool = false
+            while j < n {
+                if q == '"' && lb[j] == '\\' && j + 1u64 < n {
+                    j += 2u64
+                    continue
+                }
+                if lb[j] == q {
+                    closed = true
+                    break
+                }
+                j += 1u64
+            }
+            if closed {
+                if prose_start < i && guide_glob_prose_region_matches(line, prose_start, i, w, prefix, stem, sub_pat, keep_dot) { return true }
+                if guide_glob_code_region_matches(line, i + 1u64, j, w, prefix, stem, sub_pat, keep_dot) { return true }
+                i = j + 1u64
+                prose_start = i
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+    prose_start < n && guide_glob_prose_region_matches(line, prose_start, n, w, prefix, stem, sub_pat, keep_dot)
+}
+
+/// Whether lowercased `lower` contains literal `term` on word boundaries (allowing `/` before the
+/// term and after a term ending in `/` or `.`).
+priv fn guide_has_literal_term(lower: str, term: str) -> bool {
+    if term.len() == 0u64 { return false }
+    let last: u8 = term.byte(term.len() - 1u64)
+    let at: u64 = 0u64
+    while at < lower.len() {
+        match find_from(lower, term, at) {
+            .None => return false,
+            .Some(hit) => {
+                let end: u64 = hit + term.len()
+                let left_ok: bool = hit == 0u64 || !is_path_ident_byte(lower.byte(hit - 1u64))
+                let right_ok: bool = last == '/' || last == '.' || end == lower.len() || !is_path_ident_byte(lower.byte(end))
+                if left_ok && right_ok { return true }
+                at = hit + 1u64
+            },
+        }
+    }
+    false
+}
+
+/// Whether lowercased `lower[reg_start..reg_end]` contains a verbatim `*`/`?` glob `stem` on
+/// strict token boundaries. Left boundaries share `guide_glob_delim_len`, rejecting `/?...`
+/// URL query strings after a word/letter and `?`-adjacent `?`; right boundaries reject
+/// trailing single `~` backup suffixes, `.ext` suffixes after a non-`*` stem, and
+/// prose-ending `?` (only `in_code` permits quote, space, tab, and
+/// backtick terminators; a trailing `/` directory stem matches itself and descendants).
+priv fn guide_has_verbatim_glob(lower: str, reg_start: u64, reg_end: u64, stem: str, in_code: bool) -> bool {
+    if stem.len() == 0u64 { return false }
+    let first: u8 = stem.byte(0u64)
+    let last: u8 = stem.byte(stem.len() - 1u64)
+    let at: u64 = reg_start
+    while at < reg_end {
+        match std.text.find_sub_in(lower, at, reg_end, stem) {
+            .None => return false,
+            .Some(hit) => {
+                let end: u64 = hit + stem.len()
+                let left_ok: bool = if hit == reg_start {
+                    true
+                } else {
+                    let p: u8 = lower.byte(hit - 1u64)
+                    if p == '/' {
+                        if first == '?' {
+                            if hit == reg_start + 1u64 {
+                                true
+                            } else if lower.byte(hit - 2u64) == '.' {
+                                true
+                            } else if lower.byte(hit - 2u64) >= 0x80u8 {
+                                hit >= reg_start + 4u64 && guide_is_gen_punct_at(lower, hit - 4u64)
+                            } else {
+                                guide_glob_delim_len(lower, hit - 2u64) > 0u64
+                            }
+                        } else {
+                            true
+                        }
+                    } else if p == '?' && first == '?' {
+                        false
+                    } else if p == '~' {
+                        guide_is_tilde_delim(lower, hit - 1u64, reg_end) > 0u64
+                    } else if p >= 0x80u8 {
+                        hit >= reg_start + 3u64 && guide_is_gen_punct_at(lower, hit - 3u64)
+                    } else {
+                        guide_glob_delim_len(lower, hit - 1u64) > 0u64
+                    }
+                }
+                let right_ok: bool = if last == '?' {
+                    if in_code {
+                        if end == reg_end {
+                            true
+                        } else {
+                            let q: u8 = lower.byte(end)
+                            q == '`' || q == '/' || q == ';' || q == '|' || q == '&'
+                                || q == ' ' || q == '\t' || q == '\'' || q == '"'
+                        }
+                    } else {
+                        if end < reg_end {
+                            let q: u8 = lower.byte(end)
+                            q == '/' || q == ';' || q == '&'
+                        } else {
+                            false
+                        }
+                    }
+                } else if last == '/' {
+                    true
+                } else if end == reg_end {
+                    true
+                } else {
+                    let q: u8 = lower.byte(end)
+                    if q == '~' {
+                        guide_is_tilde_delim(lower, end, reg_end) > 0u64
+                    } else if q == '/' {
+                        true
+                    } else if q == '.' {
+                        if last == '.' {
+                            false
+                        } else if last == '*' {
+                            true
+                        } else {
+                            let dot_end: u64 = end
+                            while dot_end < reg_end && lower.byte(dot_end) == '.' {
+                                dot_end += 1u64
+                            }
+                            if dot_end == reg_end {
+                                true
+                            } else if lower.byte(dot_end) == '~' {
+                                dot_end + 1u64 < reg_end && lower.byte(dot_end + 1u64) == '~'
+                            } else if lower.byte(dot_end) >= 0x80u8 {
+                                dot_end + 2u64 < reg_end && guide_is_gen_punct_at(lower, dot_end)
+                            } else {
+                                guide_glob_delim_len(lower, dot_end) > 0u64
+                            }
+                        }
+                    } else if q >= 0x80u8 {
+                        end + 2u64 < reg_end && guide_is_gen_punct_at(lower, end)
+                    } else {
+                        guide_glob_delim_len(lower, end) > 0u64
+                    }
+                }
+                if left_ok && right_ok { return true }
+                at = hit + 1u64
+            },
+        }
+    }
+    false
+}
+
+/// Length of the glob stem inside `term`: drops a trailing `/` for multi-segment directory
+/// globs (so bare prose/URL mentions match) while keeping it on single-segment directory globs.
+priv fn guide_glob_stem_len(term: str) -> u64 {
+    if !term.ends_with("/") { return term.len() }
+    let bare_len: u64 = term.len() - 1u64
+    if bare_len == 0u64 { return 0u64 }
+    if term[0u64..bare_len].contains("/") { bare_len } else { term.len() }
+}
+
+/// Pre-parsed glob metadata shared by `guide_has_path_term` and `guide_url_term_matches`.
+priv struct GuideGlobTerm {
+    stem_len: u64,
+    sub_pat: str,
+    keep_dot: bool,
+    prefix: str,
+}
+
+/// Derive glob metadata for `term` whose first wildcard sits at `wild`, or `.None` when trimming
+/// a single trailing `/` leaves an empty stem.
+priv fn guide_parse_glob_term(term: str, wild: u64) -> Option<GuideGlobTerm> {
+    let bare_len: u64 = if term.ends_with("/") { term.len() - 1u64 } else { term.len() }
+    if bare_len == 0u64 { return .None }
+    let stem_len: u64 = guide_glob_stem_len(term)
+    let sub_pat: str = "${term[0u64..bare_len]}/*"
+    let keep_dot: bool = term.byte(stem_len - 1u64) == '.'
+    let prefix: str = if wild > 0u64 { term[0u64..wild].clone() } else { "" }
+    .Some(GuideGlobTerm { stem_len, sub_pat, keep_dot, prefix })
+}
+
+/// Where a fenced code block stands while lines stream past.
+@derive(Copy)
+priv struct GuideFence {
+    priv open: bool,
+    priv ch: u8,
+    priv len: u64,
+}
+
+/// Opens or closes a backtick or tilde code fence, answering whether `line` did.
+priv fn guide_fence(mut f: GuideFence, line: [u8]) -> bool {
+    let s: u64 = 0u64
+    while s < 3u64 && s < line.len() && line[s] == ' ' { s += 1u64 }
+    if s >= line.len() { return false }
+    let ch: u8 = line[s]
+    if ch != '`' && ch != '~' { return false }
+    let n: u64 = 0u64
+    while s + n < line.len() && line[s + n] == ch { n += 1u64 }
+    if n < 3u64 { return false }
+    let rest: u64 = s + n
+    if !f.open {
+        if ch == '`' {
+            for i in rest..line.len() {
+                if line[i] == '`' { return false }
+            }
+        }
+        f.open = true
+        f.ch = ch
+        f.len = n
+        return true
+    }
+    let tail: u64 = rest
+    while tail < line.len() && (line[tail] == ' ' || line[tail] == 9u8) { tail += 1u64 }
+    if ch == f.ch && n >= f.len && tail == line.len() {
+        f.open = false
+        f.ch = 0u8
+        f.len = 0u64
+        return true
+    }
+    false
+}
+
+/// Whether lowercased `lower` contains literal `term` on word boundaries, a verbatim `*`/`?` glob
+/// matched per prose/code region via strict token boundaries in `guide_has_verbatim_glob`
+/// (rejecting trailing single `~`, `.ext` suffixes after non-`*` stems, `/?...` URL query
+/// strings, and prose-ending `?`), or a glob term against its stem or `<stem>/*` descendants
+/// via `sig_glob_match` (a directory glob whose bare stem contains `/` drops its trailing `/`
+/// so bare prose mentions of multi-segment paths match, while a single-segment stem keeps it).
+/// Lines are walked once with
+/// `guide_fence`: opening fence info strings and fenced lines are scanned whole with
+/// `guide_glob_code_region_matches` (verbatim matches with `in_code` true), prose lines split at
+/// closed backtick/quoted spans so `(`, `)`, `[`, `]`, and `!` stay inside
+/// fenced/backtick/quoted/info-string tokens while `~` follows `guide_is_tilde_delim` (`~~` and
+/// leading `~` delimit, while a single trailing `~` after a path-ident byte, `.`, `+`, `@`, `%`,
+/// `$`, `^`, or non-punctuation UTF-8 stays attached) with linear-time
+/// bracket pairing, bounded `std.text.find_sub_in` lookups, whole-token wildcard/valid-start
+/// pre-filtering, trailing-literal pruning, wrapping `$(...)` skipping, `tested_end`
+/// deduplication, and `*`-bridged whole-token checks. Glob
+/// candidates share one delimiter policy (ASCII whitespace/controls, prose/URL/shell delimiters and
+/// Unicode General Punctuation `U+2000..=U+203F`, keeping filename bytes such as `+`, `@`, `%`,
+/// `$`, `^` and non-ASCII UTF-8 letters), test after stripping leading `/`, `./`, and `../`
+/// prefixes and at each interior `/` boundary (matching the literal branch's `/` policy so URLs and
+/// prefixed paths match while adjacent letters like `étools/...` stay non-matching), and trim
+/// trailing `.` bytes unless the stem ends in `.`.
+priv fn guide_has_path_term(lower: str, term: str) -> bool {
+    if term.len() == 0u64 { return false }
+    let wild: Option<u64> = guide_first_glob(term)
+    if wild is .Some(w) {
+        let Option.Some(gt) = guide_parse_glob_term(term, w) else { return false }
+        if w > 0u64 && find_from(lower, gt.prefix, 0u64) is .None { return false }
+        let fence: GuideFence = GuideFence { open: false, ch: 0u8, len: 0u64 }
+        for raw in lower.split("\n") {
+            let lb: [u8] = raw
+            if guide_fence(mut fence, lb) {
+                if fence.open {
+                    let info: u64 = 0u64
+                    while info < lb.len() && lb[info] == ' ' {
+                        info += 1u64
+                    }
+                    while info < lb.len() && lb[info] == fence.ch {
+                        info += 1u64
+                    }
+                    if info < raw.len() && guide_glob_code_region_matches(raw, info, raw.len(), w, gt.prefix, term[0u64..gt.stem_len], gt.sub_pat, gt.keep_dot) {
+                        return true
+                    }
+                }
+                continue
+            }
+            if fence.open {
+                if guide_glob_code_region_matches(raw, 0u64, raw.len(), w, gt.prefix, term[0u64..gt.stem_len], gt.sub_pat, gt.keep_dot) { return true }
+                continue
+            }
+            if guide_glob_line_matches(raw, w, gt.prefix, term[0u64..gt.stem_len], gt.sub_pat, gt.keep_dot) { return true }
+        }
+        return false
+    }
+    guide_has_literal_term(lower, term)
+}
+
+/// Copy `lower` replacing only the path prefix (before the first `#` or `?`) of non-URL,
+/// non-anchor, non-query-only Markdown link destinations `[label](target)` outside code fences
+/// and inline backticks with a single space, leaving fragments, queries, bare prose mentions,
+/// link labels, external URLs, and code spans intact so `dir_only` rules defer relative link
+/// paths to `guide_check_link`'s on-disk `is_dir` check.
+priv fn guide_mask_rel_links(lower: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(lower.len())
+    let fence: GuideFence = GuideFence { open: false, ch: 0u8, len: 0u64 }
+    let first: bool = true
+    for raw in lower.split("\n") {
+        if !first { out.push_byte('\n') }
+        first = false
+        let lb: [u8] = raw
+        if guide_fence(mut fence, lb) || fence.open {
+            out.push_str(raw)
+            continue
+        }
+        let nocode: Vec<u8> = dg_strip_code(raw)
+        let nc: [u8] = nocode.view_of()
+        let pos: u64 = 0u64
+        let cursor: u64 = 0u64
+        while dg_next_link(lb, nc, pos) is .Some(lk) {
+            pos = lk.end + 1u64
+            if lk.ds < cursor || lk.ds + lk.dl > raw.len() { continue }
+            let ts: u64 = lk.ds
+            let te: u64 = lk.ds + lk.dl
+            while ts < te && std.text.is_ascii_space(lb[ts]) { ts += 1u64 }
+            while te > ts && std.text.is_ascii_space(lb[te - 1u64]) { te -= 1u64 }
+            if ts == te || lb[ts] == '#' || lb[ts] == '?' || dg_url_scheme(raw[ts..te]) { continue }
+            let rel_end: u64 = ts
+            while rel_end < te && lb[rel_end] != '#' && lb[rel_end] != '?' { rel_end += 1u64 }
+            out.push_str(raw[cursor..ts])
+            out.push_byte(' ')
+            cursor = rel_end
+        }
+        out.push_str(raw[cursor..raw.len()])
+    }
+    let res: str = try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => lower.clone(),
+    }
+    res
+}
+
+/// First banned internal reference in `text`, lowercased; `.None` when clean.
+priv fn guide_banned_term(text: str, excluded: [GuideExclude]) -> Option<str> {
+    guide_banned_term_with(text, excluded, false)
+}
+
+priv const GUIDE_FORGE_STEM: str = "apps/forge"
+priv const GUIDE_FORGE_LABEL: str = "apps/forge/"
+
+/// Like `guide_banned_term`, optionally masking relative link targets before scanning
+/// `apps/forge/` and `dir_only` path rules.
+priv fn guide_banned_term_with(text: str, excluded: [GuideExclude], mask_rel_links: bool) -> Option<str> {
+    if release_private_hit(text) is .Some(hit) { return .Some(hit) }
+    let lower: str = std.text.ascii_lower_str(text)
+    let repo_term: str = std.text.concat("blood", "-private")
+    let prose: Vec<str> = [
+        "private repository",
+        "private repositories",
+        "kaizen-check",
+        "option 1b",
+        "blood 2",
+        repo_term,
+        "blood-benchmarks",
+    ]
+    for term in prose {
+        if lower.contains(term) { return .Some(term.clone()) }
+    }
+    if guide_has_path_term(lower, "docs/grades") { return .Some("docs/grades") }
+    if mask_rel_links {
+        let no_rel: str = guide_mask_rel_links(lower)
+        if guide_has_path_term(no_rel, GUIDE_FORGE_STEM) { return .Some(GUIDE_FORGE_LABEL) }
+        for entry in excluded {
+            if entry.dir_only {
+                if guide_has_path_term(no_rel, entry.term) { return .Some(entry.term.clone()) }
+            } else if guide_has_path_term(lower, entry.term) {
+                return .Some(entry.term.clone())
+            }
+        }
+        return .None
+    }
+    if guide_has_path_term(lower, GUIDE_FORGE_STEM) { return .Some(GUIDE_FORGE_LABEL) }
+    for entry in excluded {
+        if guide_has_path_term(lower, entry.term) { return .Some(entry.term.clone()) }
+    }
+    .None
+}
+
+/// First excluded or hardcoded internal path term matching normalized repo-relative `normalized`.
+priv fn guide_norm_path_excluded(normalized: str, is_dir: bool, excluded: [GuideExclude]) -> Option<str> {
+    let norm_lower: str = std.text.ascii_lower_str(normalized)
+    if norm_lower == "docs/grades" || norm_lower.starts_with("docs/grades/") || norm_lower.starts_with("docs/grades.") { return .Some("docs/grades") }
+    if (is_dir && norm_lower == GUIDE_FORGE_STEM) || norm_lower.starts_with(GUIDE_FORGE_LABEL) { return .Some(GUIDE_FORGE_LABEL) }
+    for entry in excluded {
+        if entry.term.len() == 0u64 { continue }
+        let stem_len: u64 = if entry.term.ends_with("/") { entry.term.len() - 1u64 } else { entry.term.len() }
+        if stem_len == 0u64 { continue }
+        let stem: str = entry.term[0u64..stem_len].clone()
+        let stem_ok: bool = !entry.dir_only || is_dir
+        if guide_first_glob(entry.term) is .Some(_) {
+            if (stem_ok && sig_glob_match(stem, norm_lower)) || sig_glob_match("${stem}/*", norm_lower) {
+                return .Some(entry.term.clone())
+            }
+        } else if (stem_ok && norm_lower == stem) || norm_lower.starts_with("${stem}/") {
+            return .Some(entry.term.clone())
+        }
+    }
+    .None
+}
+
+/// Split a relative path into non-empty, non-`.` segments.
+priv fn guide_split_segments(rel: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for seg in rel.split("/") {
+        if seg.len() == 0u64 || seg == "." { continue }
+        out.push(seg.clone())
+    }
+    out
+}
+
+/// Reject a symbolic link at `root/segments[0]/.../segments[k]` for any prefix; returns the
+/// offending path.
+priv fn guide_check_no_symlink(root: str, segments: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+    let cur: str = root.clone()
+    for seg in segments {
+        if seg.len() == 0u64 || seg == "." { continue }
+        cur.push("/")
+        cur.push(seg)
+        let is_link: bool = try {
+            let st: std.sys.Stat = std.sys.Fs.stat(cur)?
+            st.kind is std.sys.FileKind.Symlink
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if is_link { return .Err(cur.clone()) }
+        let link_ok: bool = try {
+            let _ = std.sys.Fs.read_link(cur)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if link_ok { return .Err(cur.clone()) }
+    }
+    .Ok(())
+}
+
+/// Whether `s` is non-empty and made only of `*`, `?`, and `/` (a rule that would match everything).
+priv fn guide_bare_wildcard(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b != '*' && b != '?' && b != '/' { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Lowercased path and glob terms derived from anchored `.oss-export-exclude` rules parsed by
+/// `sig_parse_excludes`, or `[]` when the manifest is absent.
+priv fn guide_load_excluded_terms(root: str) -> Result<Vec<GuideExclude>, str> needs { std.sys.Fs } {
+    match guide_check_no_symlink(root, [".oss-export-exclude"]) {
+        .Err(link_path) => return .Err("gen-guide: .oss-export-exclude: symlink not allowed ('${link_path}')"),
+        .Ok(()) => (),
+    }
+    let excl_path: str = "${root}/.oss-export-exclude"
+    let raw: str = try {
+        std.sys.Fs.read_text(excl_path)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .Ok([]),
+        std.sys.IoError { kind, .. } => return .Err("gen-guide: ${excl_path}: ${kind}"),
+        std.Malformed { .. } => return .Err("gen-guide: ${excl_path}: not UTF-8"),
+    }
+    if raw.contains("\r") { return .Err("gen-guide: ${excl_path}: contains a carriage return") }
+    let rules: Vec<SigExclude> = match sig_parse_excludes(raw) {
+        .Ok(r) => r,
+        .Err(msg) => return .Err("gen-guide: ${excl_path}: ${msg}"),
+    }
+    let out: Vec<GuideExclude> = []
+    for rule in rules {
+        // Un-anchored entries (.blood/, .git/, target/) are skipped: public guide cards mention .blood/ and .git/index.
+        if !rule.anchored { continue }
+        let lower: str = std.text.ascii_lower_str(rule.pattern)
+        let term: str = ""
+        if guide_first_glob(lower) is .Some(_) {
+            if !guide_bare_wildcard(lower) {
+                term = if rule.dir_only { "${lower}/" } else { lower }
+            }
+        } else if rule.dir_only {
+            term = if lower.contains("/") { lower } else { "${lower}/" }
+        } else {
+            term = lower
+        }
+        if term.len() > 0u64 {
+            let found_idx: Option<u64> = .None
+            for k in 0..out.len() {
+                if out[k].term == term {
+                    found_idx = .Some(k)
+                    break
+                }
+            }
+            match found_idx {
+                .Some(idx) => {
+                    if !rule.dir_only { out[idx].dir_only = false }
+                },
+                .None => {
+                    out.push(GuideExclude { term, dir_only: rule.dir_only })
+                },
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// The smallest Blood raw string literal that contains `s` (at least one `#`).
+priv fn guide_raw_str(s: str) -> str {
+    let h: str = "#"
+    while std.text.contains(s, std.text.concat("\"", h)) { h.push("#") }
+    "r${h}\"${s}\"${h}"
+}
+
+priv fn guide_append_list_row(mut out: str, id: str, summary: str) {
+    out.push("  ")
+    out.push(id)
+    let n: u64 = id.len()
+    if n < 13u64 {
+        let pad: u64 = 13u64 - n
+        for _ in 0..pad { out.push(" ") }
+    }
+    out.push(" ")
+    out.push(summary)
+    out.push("\n")
+}
+
+/// Split `TARGET` into `(rel, anchor)` on the first `#`, or `(target, "")`.
+priv fn guide_split_include_target(target: str) -> (str, str) {
+    let at_opt: Option<u64> = try {
+        .Some(std.text.find_from(target, "#", 0u64)?)
+    } catch { NotFound {} => .None }
+    match at_opt {
+        .Some(at) => (target[0u64..at].clone(), target[at + 1u64..target.len()].clone()),
+        .None => (target.clone(), ""),
+    }
+}
+
+/// Whether `rel` is safe for an include: non-empty, relative, no backslash, no `..` segment.
+priv fn guide_valid_include_rel(rel: str) -> bool {
+    if rel.len() == 0u64 || rel.starts_with("/") || rel.contains("\\") || rel.contains(":") { return false }
+    let segs: Vec<str> = rel.split("/")
+    for seg in segs {
+        if seg == ".." { return false }
+    }
+    true
+}
+
+/// The lines strictly between `// @guide:begin <anchor>` and `// @guide:end <anchor>`.
+priv fn guide_extract_anchor(text: str, anchor: str) -> Option<str> {
+    let begin_marker: str = "// @guide:begin ${anchor}"
+    let end_marker: str = "// @guide:end ${anchor}"
+    let lines: Vec<str> = text.split("\n")
+    let state: u64 = 0u64
+    let found_begin: bool = false
+    let found_end: bool = false
+    let body: str = ""
+    let count: u64 = 0u64
+    for raw in lines {
+        let trimmed: str = std.text.trim(raw)
+        if state == 0u64 {
+            if trimmed == begin_marker {
+                state = 1u64
+                found_begin = true
+            }
+            continue
+        }
+        if state == 1u64 {
+            if trimmed == end_marker {
+                found_end = true
+                break
+            }
+            if count == 0u64 {
+                body = raw.clone()
+            } else {
+                body.push("\n")
+                body.push(raw)
+            }
+            count += 1u64
+        }
+    }
+    if !found_begin || !found_end { return .None }
+    .Some(body)
+}
+
+/// Resolve every line-level `<!-- include: TARGET -->` directive in `text`.
+priv fn guide_resolve_includes(root: str, id: str, text: str, mut errs: Vec<str>) -> str needs { std.sys.Fs } {
+    guide_resolve_includes_with_limits(root, id, text, mut errs, DD_MAX_INCLUDE_BYTES, DD_MAX_INCLUDES_PER_CARD)
+}
+
+/// Resolve include directives with explicit cumulative byte and per-card directive caps.
+priv fn guide_resolve_includes_with_limits(root: str, id: str, text: str, mut errs: Vec<str>, max_include_bytes: u64, max_includes_per_card: u64) -> str needs { std.sys.Fs } {
+    // Cumulative read-byte budget: charged whenever file bytes are read (incl. invalid UTF-8 and anchors).
+    let include_remaining: u64 = max_include_bytes
+    let include_count: u64 = 0u64
+    let lines: Vec<str> = text.split("\n")
+    let out_lines: Vec<str> = []
+    let lineno: u64 = 0u64
+    for raw in lines {
+        lineno += 1u64
+        let t: str = std.text.trim(raw)
+        if t.len() >= 18u64 && t.starts_with("<!-- include: ") && t.ends_with(" -->") {
+            let target: str = std.text.trim(t[14u64..t.len() - 4u64])
+            let (rel, anchor) = guide_split_include_target(target)
+            if include_count >= max_includes_per_card {
+                guide_push_err(mut errs, "gen-guide: ${id}:${lineno}: include '${rel}': exceeds max ${max_includes_per_card} includes per card")
+                out_lines.push(raw.clone())
+                continue
+            }
+            include_count += 1u64
+            if target.contains("#") && anchor.len() == 0u64 {
+                guide_push_err(mut errs, "gen-guide: ${id}:${lineno}: invalid include target '${target}': empty anchor")
+                out_lines.push(raw.clone())
+                continue
+            }
+            let inc_text: str = match dd_read_include_checked(root, rel, include_remaining) {
+                .Ok(v) => move v,
+                .Err(.InvalidPath) => {
+                    guide_push_err(mut errs, "gen-guide: ${id}:${lineno}: invalid include target '${target}'")
+                    out_lines.push(raw.clone())
+                    continue
+                },
+                .Err(.Symlink { path }) => {
+                    guide_push_err(mut errs, "gen-guide: ${id}:${lineno}: include '${rel}': symlink not allowed ('${path}')")
+                    out_lines.push(raw.clone())
+                    continue
+                },
+                .Err(.NotRegular) => {
+                    guide_push_err(mut errs, "gen-guide: ${id}:${lineno}: cannot include '${rel}': not a regular file")
+                    out_lines.push(raw.clone())
+                    continue
+                },
+                .Err(.TooLarge { size, bytes_read }) => {
+                    let rem: u64 = include_remaining
+                    include_remaining = include_remaining.saturating_sub(bytes_read)
+                    guide_push_err(mut errs, "gen-guide: ${id}:${lineno}: include '${rel}': exceeds remaining include budget (${size} > ${rem} bytes)")
+                    out_lines.push(raw.clone())
+                    continue
+                },
+                .Err(.Io { kind }) => {
+                    guide_push_err(mut errs, "gen-guide: ${id}:${lineno}: cannot include '${rel}': ${kind}")
+                    out_lines.push(raw.clone())
+                    continue
+                },
+                .Err(.NotUtf8 { bytes_read }) => {
+                    include_remaining = include_remaining.saturating_sub(bytes_read)
+                    guide_push_err(mut errs, "gen-guide: ${id}:${lineno}: include '${rel}': not UTF-8")
+                    out_lines.push(raw.clone())
+                    continue
+                },
+            }
+            if inc_text.len() > include_remaining {
+                guide_push_err(mut errs, "gen-guide: ${id}:${lineno}: include '${rel}': exceeds remaining include budget (${inc_text.len()} > ${include_remaining} bytes)")
+                out_lines.push(raw.clone())
+                continue
+            }
+            include_remaining -= inc_text.len()
+            if anchor.len() == 0u64 {
+                let piece: str = inc_text.clone()
+                if piece.ends_with("\n") {
+                    piece = piece[0u64..piece.len() - 1u64].clone()
+                }
+                out_lines.push(piece)
+            } else {
+                match guide_extract_anchor(inc_text, anchor) {
+                    .Some(piece) => out_lines.push(piece),
+                    .None => {
+                        guide_push_err(mut errs, "gen-guide: ${id}:${lineno}: include '${rel}#${anchor}': anchor missing or unclosed")
+                        out_lines.push(raw.clone())
+                    },
+                }
+            }
+        } else {
+            out_lines.push(raw.clone())
+        }
+    }
+    std.text.join(out_lines, "\n")
+}
+
+/// Whether an external URL's lowercased path `path_str` (slice of `lower[path_start..path_end]`)
+/// matches one excluded `term`.
+priv fn guide_url_term_matches(lower: str, path_start: u64, path_end: u64, path_str: str, term: str) -> bool {
+    if term.len() == 0u64 { return false }
+    let wild: Option<u64> = guide_first_glob(term)
+    if wild is .Some(w) {
+        let Option.Some(gt) = guide_parse_glob_term(term, w) else { return false }
+        return guide_glob_span_matches(lower, path_start, path_end, w, gt.prefix, term[0u64..gt.stem_len], gt.sub_pat, gt.keep_dot)
+    }
+    guide_has_literal_term(path_str, term)
+}
+
+/// First excluded or hardcoded path term matched by an external URL target's path part, or `.None`.
+priv fn guide_url_excluded(target: str, excluded: [GuideExclude]) -> Option<str> {
+    let end: u64 = target.len()
+    let k: u64 = 0u64
+    while k < target.len() {
+        let c: u8 = target.byte(k)
+        if c == '#' || c == '?' {
+            end = k
+            break
+        }
+        k += 1u64
+    }
+    let lower: str = std.text.ascii_lower_str(target[0u64..end].clone())
+    let after: u64 = match find_from(lower, ":", 0u64) {
+        .Some(c) => c + 1u64,
+        .None => return .None,
+    }
+    if after + 1u64 < lower.len() && lower.byte(after) == '/' && lower.byte(after + 1u64) == '/' {
+        match find_from(lower, "/", after + 2u64) {
+            .Some(s) => after = s,
+            .None => return .None,
+        }
+    }
+    let path_start: u64 = after
+    let path_end: u64 = lower.len()
+    if path_start >= path_end { return .None }
+    let path_str: str = lower[path_start..path_end].clone()
+    if guide_url_term_matches(lower, path_start, path_end, path_str, "docs/grades") { return .Some("docs/grades") }
+    if guide_url_term_matches(lower, path_start, path_end, path_str, GUIDE_FORGE_STEM) { return .Some(GUIDE_FORGE_LABEL) }
+    for entry in excluded {
+        if guide_url_term_matches(lower, path_start, path_end, path_str, entry.term) {
+            return .Some(entry.term.clone())
+        }
+    }
+    .None
+}
+
+/// Whether excluded rule stems `a` and `b` name the same rule, ignoring one trailing `/`.
+priv fn guide_same_rule_stem(a: str, b: str) -> bool {
+    if a.len() == 0u64 { return false }
+    if a == b { return true }
+    let al: u64 = if a.ends_with("/") { a.len() - 1u64 } else { a.len() }
+    let bl: u64 = if b.ends_with("/") { b.len() - 1u64 } else { b.len() }
+    if al == 0u64 || al != bl { return false }
+    for k in 0..al {
+        if a.byte(k) != b.byte(k) { return false }
+    }
+    true
+}
+
+/// Whether `term` matches any already-reported rule stem in `reported`.
+priv fn guide_has_reported_stem(reported: [str], term: str) -> bool {
+    for t in reported {
+        if guide_same_rule_stem(t, term) { return true }
+    }
+    false
+}
+
+/// Validate one Markdown link target from `id`: check external URL paths against exclusions, and
+/// check relative links for symlinks, root escape, existence, and post-normalization exclusions
+/// under `root`.
+priv fn guide_check_link(root: str, id: str, raw_target: str, excluded: [GuideExclude], mut reported: Vec<str>, mut errs: Vec<str>) needs { std.sys.Fs } {
+    let target: str = std.text.trim(raw_target)
+    if target.len() == 0u64 { return }
+    if target.starts_with("#") { return }
+    if dg_url_scheme(target) {
+        match guide_url_excluded(target, excluded) {
+            .Some(term) => {
+                if guide_has_reported_stem(reported.view_of(), term) { return }
+                reported.push(term.clone())
+                guide_push_err(mut errs, "gen-guide: ${id}: banned internal reference '${term}' via link '${target}'")
+            },
+            .None => (),
+        }
+        return
+    }
+    let end: u64 = target.len()
+    let k: u64 = 0u64
+    while k < target.len() {
+        let c: u8 = target.byte(k)
+        if c == '#' || c == '?' {
+            end = k
+            break
+        }
+        k += 1u64
+    }
+    let rel: str = target[0u64..end].clone()
+    if rel.len() == 0u64 { return }
+    if rel.starts_with("/") || rel.contains("\\") || rel.contains(":") {
+        guide_push_err(mut errs, "gen-guide: ${id}: invalid relative link '${target}'")
+        return
+    }
+    let segs: Vec<str> = rel.split("/")
+    let parts: Vec<str> = ["docs", "guide"]
+    let escaped: bool = false
+    let bad_symlink: Option<str> = .None
+    for seg in segs {
+        if seg == "" || seg == "." { continue }
+        if seg == ".." {
+            if parts.len() == 0u64 {
+                escaped = true
+                break
+            }
+            let _ = parts.pop() ?? ""
+        } else {
+            parts.push(seg.clone())
+        }
+        match guide_check_no_symlink(root, parts.clone()) {
+            .Err(link_path) => {
+                bad_symlink = .Some(link_path)
+                break
+            },
+            .Ok(()) => (),
+        }
+    }
+    match bad_symlink {
+        .Some(link_path) => {
+            guide_push_err(mut errs, "gen-guide: ${id}: relative link '${target}': symlink not allowed ('${link_path}')")
+            return
+        },
+        .None => (),
+    }
+    if escaped {
+        guide_push_err(mut errs, "gen-guide: ${id}: relative link '${target}' escapes the repository root")
+        return
+    }
+    let normalized: str = std.text.join(parts, "/")
+    let full: str = "${root}/${normalized}"
+    let stat_dir: Option<bool> = try {
+        let st: std.sys.Stat = std.sys.Fs.stat(full)?
+        .Some(st.kind is std.sys.FileKind.Dir)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let is_dir: bool = match stat_dir {
+        .Some(d) => d,
+        .None => {
+            guide_push_err(mut errs, "gen-guide: ${id}: broken relative link '${target}' (missing '${normalized}')")
+            return
+        },
+    }
+    match guide_norm_path_excluded(normalized, is_dir, excluded) {
+        .Some(term) => {
+            if guide_has_reported_stem(reported.view_of(), term) { return }
+            reported.push(term.clone())
+            guide_push_err(mut errs, "gen-guide: ${id}: banned internal reference '${term}' via link '${target}'")
+        },
+        .None => (),
+    }
+}
+
+/// Scan one non-fenced line for `[...](TARGET)` outside inline backtick spans.
+priv fn guide_scan_line_links(root: str, id: str, line: str, excluded: [GuideExclude], mut reported: Vec<str>, mut errs: Vec<str>) needs { std.sys.Fs } {
+    let lb: [u8] = line
+    let nocode: Vec<u8> = dg_strip_code(line)
+    let nc: [u8] = nocode.view_of()
+    let pos: u64 = 0u64
+    while dg_next_link(lb, nc, pos) is .Some(lk) {
+        pos = lk.end + 1u64
+        let raw_target: str = line[lk.ds..lk.ds + lk.dl].clone()
+        guide_check_link(root, id, raw_target, excluded, mut reported, mut errs)
+    }
+}
+
+/// Whether `tok` is a valid inline `blood guide <topic>` reference.
+priv fn guide_inline_topic_ok(rows: [GuideRow], tok: str) -> bool {
+    tok == "overview" || tok == "std" || tok == "list" || guide_has_id(rows, tok)
+}
+
+/// Scan from `start + 1` to the matching `close`, stopping at whitespace, `;`, `&`, `>`, `<` or
+/// `close` (allowing `|` inside); returns the next index and whether `close` was found.
+priv fn guide_scan_bracketed(rest: str, start: u64, n: u64, close: u8) -> (u64, bool) {
+    let i: u64 = start + 1u64
+    while i < n {
+        let b: u8 = rest.byte(i)
+        if b == ' ' || b == '\t' || b == ';' || b == '&' || b == '>' || b == '<' || b == close { break }
+        i += 1u64
+    }
+    if i < n && rest.byte(i) == close { return (i + 1u64, true) }
+    (i, false)
+}
+
+/// Value-taking global flags mirroring `compiler/drive/cli_parse.blood`'s `GLOBAL_FLAGS`;
+/// `bdev` does not depend on `compiler`.
+priv const GUIDE_VALUE_GLOBAL_FLAGS: [str; 6] = [
+    "--db", "--slot", "--store-branch", "--color", "--format", "--self-profile-trace",
+]
+
+priv fn guide_is_value_global_flag(tok: str) -> bool {
+    for flag in GUIDE_VALUE_GLOBAL_FLAGS {
+        if tok == flag { return true }
+    }
+    false
+}
+
+/// The topic token after `blood guide` in an inline code span, skipping flags and placeholders.
+priv fn guide_extract_inline_topic(rest: str) -> Option<str> {
+    let n: u64 = rest.len()
+    let i: u64 = 0u64
+    let skip_next: bool = false
+    let after_dd: bool = false
+    while i < n {
+        while i < n && (rest.byte(i) == ' ' || rest.byte(i) == '\t') { i += 1u64 }
+        if i >= n { return .None }
+        let start: u64 = i
+        let b0: u8 = rest.byte(start)
+        if b0 == '|' || b0 == ';' || b0 == '&' || b0 == '>' || b0 == '#' {
+            return .None
+        }
+        let lead_end: u64 = 0u64
+        if b0 == '[' {
+            let (next_i, closed) = guide_scan_bracketed(rest, start, n, ']')
+            if closed { lead_end = next_i }
+            i = next_i
+        } else if b0 == '<' {
+            let (next_i, closed) = guide_scan_bracketed(rest, start, n, '>')
+            if !closed { return .None }
+            lead_end = next_i
+            i = next_i
+        }
+        let in_flag_val: bool = false
+        while i < n {
+            let b: u8 = rest.byte(i)
+            if (skip_next || in_flag_val) && (b == '<' || b == '[') {
+                let (next_i, closed) = guide_scan_bracketed(rest, i, n, if b == '<' { '>' } else { ']' })
+                if b == '<' && !closed { return .None }
+                i = next_i
+                continue
+            }
+            if lead_end > start && (b == '<' || b == '[') {
+                let (next_i, closed) = guide_scan_bracketed(rest, i, n, if b == '<' { '>' } else { ']' })
+                if closed {
+                    i = next_i
+                    continue
+                }
+            }
+            if b == ' ' || b == '\t' || b == '|' || b == ';' || b == '&' || b == '>' || b == '<' { break }
+            if !after_dd && b0 == '-' && b == '=' {
+                in_flag_val = true
+            }
+            i += 1u64
+        }
+        let tok: str = rest[start..i].clone()
+        if skip_next {
+            skip_next = false
+            continue
+        }
+        if !after_dd {
+            if tok == "--" {
+                after_dd = true
+                continue
+            }
+            if guide_is_value_global_flag(tok) {
+                skip_next = true
+                continue
+            }
+            if b0 == '-' { continue }
+        }
+        if lead_end > start && lead_end == i {
+            return .None
+        }
+        return .Some(tok)
+    }
+    .None
+}
+
+/// Validate every backticked `blood guide <topic>` span on one non-fenced line.
+priv fn guide_validate_line_topic_refs(id: str, rows: [GuideRow], line: str, mut errs: Vec<str>) {
+    let lb: [u8] = line
+    let n: u64 = lb.len()
+    let i: u64 = 0u64
+    while i < n {
+        if lb[i] == '\\' && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if lb[i] != '`' {
+            i += 1u64
+            continue
+        }
+        let open_start: u64 = i
+        let open: u64 = dg_span(lb, open_start, '`', '`')
+        let start: u64 = open_start + open
+        let close_at: Option<u64> = .None
+        let j: u64 = start
+        while j < n {
+            let run: u64 = dg_span(lb, j, '`', '`')
+            if run == open {
+                close_at = .Some(j)
+                break
+            } else if run > 0u64 {
+                j += run
+            } else {
+                j += 1u64
+            }
+        }
+        match close_at {
+            .Some(cs) => {
+                let content: str = std.text.trim(line[start..cs])
+                if content.starts_with("blood guide") && content.len() > 11u64
+                    && (content.byte(11u64) == ' ' || content.byte(11u64) == '\t') {
+                    match guide_extract_inline_topic(content[11u64..]) {
+                        .Some(tok) => {
+                            if !guide_valid_id(tok) || !guide_inline_topic_ok(rows, tok) {
+                                guide_push_err(mut errs, "gen-guide: ${id}: unknown inline guide topic '${tok}' in '${content}'")
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+                i = cs + open
+            },
+            .None => {
+                i = open_start + open
+            },
+        }
+    }
+}
+
+/// Validate one resolved card in a single fence walk: links and inline topic refs, rejecting an
+/// unclosed code fence at end of file.
+priv fn guide_scan_doc(root: str, id: str, rows: [GuideRow], excluded: [GuideExclude], mut reported: Vec<str>, text: str, mut errs: Vec<str>) needs { std.sys.Fs } {
+    let fence: GuideFence = GuideFence { open: false, ch: 0u8, len: 0u64 }
+    for raw in text.split("\n") {
+        let lb: [u8] = raw
+        if guide_fence(mut fence, lb) || fence.open { continue }
+        guide_scan_line_links(root, id, raw, excluded, mut reported, mut errs)
+        guide_validate_line_topic_refs(id, rows, raw, mut errs)
+    }
+    if fence.open {
+        guide_push_err(mut errs, "gen-guide: ${id}: unclosed code fence")
+    }
+}
+
+/// Validate resolved card text: CR, heading, final newline, length cap, banned leaks, links.
+priv fn guide_validate_doc(root: str, id: str, max_bytes: u64, rows: [GuideRow], excluded: [GuideExclude], text: str, mut errs: Vec<str>) needs { std.sys.Fs } {
+    if text.contains("\r") {
+        guide_push_err(mut errs, "gen-guide: ${id}: contains a carriage return")
+    }
+    if !text.starts_with("# ") {
+        guide_push_err(mut errs, "gen-guide: ${id}: missing top-level '# ' heading")
+    }
+    if !text.ends_with("\n") {
+        guide_push_err(mut errs, "gen-guide: ${id}: must end with a newline")
+    }
+    let n: u64 = text.len()
+    if n == 0u64 {
+        guide_push_err(mut errs, "gen-guide: ${id}: empty card")
+    }
+    if n > max_bytes {
+        guide_push_err(mut errs, "gen-guide: ${id}: ${n} bytes exceeds max_bytes ${max_bytes}")
+        return
+    }
+    let reported: Vec<str> = []
+    match guide_banned_term_with(text, excluded, true) {
+        .Some(term) => {
+            guide_push_err(mut errs, "gen-guide: ${id}: banned internal reference '${term}'")
+            reported.push(term)
+        },
+        .None => (),
+    }
+    guide_scan_doc(root, id, rows, excluded, mut reported, text, mut errs)
+}
+
+/// Render the full generated `guide_data.blood` source from `root/docs/guide/`.
+pub fn gen_guide_render(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs } {
+    let errs: Vec<str> = []
+    if root.len() == 0u64 { return .Err(["gen-guide: root must not be empty"]) }
+    let topics_path: str = "${root}/${GUIDE_TOPICS_REL}"
+    match guide_check_no_symlink(root, ["docs", "guide", "topics.tsv"]) {
+        .Err(link_path) => return .Err(["gen-guide: ${GUIDE_TOPICS_REL}: symlink not allowed ('${link_path}')"]),
+        .Ok(()) => (),
+    }
+    let raw: str = try {
+        std.sys.Fs.read_text(topics_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(["gen-guide: ${topics_path}: ${kind}"]),
+        std.Malformed { .. } => return .Err(["gen-guide: ${topics_path}: not UTF-8"]),
+    }
+    if raw.contains("\r") { return .Err(["gen-guide: ${topics_path}: contains a carriage return"]) }
+    let excluded: Vec<GuideExclude> = match guide_load_excluded_terms(root) {
+        .Ok(v) => v,
+        .Err(e) => return .Err([e]),
+    }
+    let rows: Vec<GuideRow> = []
+    let lines: Vec<str> = raw.split("\n")
+    let lineno: u64 = 0u64
+    for raw_line in lines {
+        lineno += 1u64
+        if raw_line.len() == 0u64 || raw_line.starts_with("#") { continue }
+        let fields: Vec<str> = raw_line.split("\t")
+        if fields.len() != 4u64 {
+            guide_push_err(mut errs, "gen-guide: topics.tsv:${lineno}: expected 4 tab-separated fields")
+            continue
+        }
+        let id: str = fields[0].clone()
+        let max_raw: str = fields[1].clone()
+        let title: str = fields[2].clone()
+        let summary: str = fields[3].clone()
+        let bad: bool = false
+        if !guide_valid_id(id) {
+            guide_push_err(mut errs, "gen-guide: topics.tsv:${lineno}: invalid topic id '${id}'")
+            bad = true
+        }
+        if id == "overview" || id == "std" || id == "list" || id == "readme" {
+            guide_push_err(mut errs, "gen-guide: topics.tsv:${lineno}: reserved topic id '${id}'")
+            bad = true
+        }
+        if guide_has_id(rows.view_of(), id) {
+            guide_push_err(mut errs, "gen-guide: topics.tsv:${lineno}: duplicate topic id '${id}'")
+            bad = true
+        }
+        if title.len() == 0u64 || title.contains("\r") || title.contains("\n") {
+            guide_push_err(mut errs, "gen-guide: topics.tsv:${lineno}: invalid title for '${id}'")
+            bad = true
+        }
+        if summary.len() == 0u64 || summary.contains("\r") || summary.contains("\n") {
+            guide_push_err(mut errs, "gen-guide: topics.tsv:${lineno}: invalid summary for '${id}'")
+            bad = true
+        }
+        match guide_banned_term(title, excluded.view_of()) {
+            .Some(term) => {
+                guide_push_err(mut errs, "gen-guide: topics.tsv:${lineno}: banned internal reference '${term}' in title for '${id}'")
+                bad = true
+            },
+            .None => (),
+        }
+        match guide_banned_term(summary, excluded.view_of()) {
+            .Some(term) => {
+                guide_push_err(mut errs, "gen-guide: topics.tsv:${lineno}: banned internal reference '${term}' in summary for '${id}'")
+                bad = true
+            },
+            .None => (),
+        }
+        let max_bytes: u64 = 0u64
+        let parsed_opt: Option<u64> = try {
+            .Some(std.num.parse_u64(max_raw)?)
+        } catch { _ => .None }
+        match parsed_opt {
+            .Some(v) => {
+                max_bytes = v
+                if v == 0u64 {
+                    guide_push_err(mut errs, "gen-guide: topics.tsv:${lineno}: max_bytes must be greater than zero")
+                    bad = true
+                }
+            },
+            .None => {
+                guide_push_err(mut errs, "gen-guide: topics.tsv:${lineno}: invalid max_bytes '${max_raw}'")
+                bad = true
+            },
+        }
+        if bad { continue }
+        rows.push(GuideRow { id, max_bytes, title, summary })
+    }
+
+    let docs_dir: str = "${root}/${GUIDE_DIR_REL}"
+    let listed: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(docs_dir)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            guide_push_err(mut errs, "gen-guide: ${docs_dir}: ${kind}")
+            .None
+        },
+    }
+    match listed {
+        .Some(entries) => {
+            let orphans: Vec<str> = []
+            for e in entries {
+                let name: str = e.name.clone()
+                if name == "README.md" || !name.ends_with(".md") { continue }
+                let stem: str = name[0u64..name.len() - 3u64].clone()
+                if !guide_has_id(rows.view_of(), stem) {
+                    orphans.push(name)
+                }
+            }
+            orphans.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+            for name in orphans {
+                guide_push_err(mut errs, "gen-guide: orphan doc ${GUIDE_DIR_REL}/${name}: not in topics.tsv")
+            }
+        },
+        .None => (),
+    }
+
+    let docs: Vec<str> = []
+    let total: u64 = 0u64
+    for i in 0..rows.len() {
+        let id: str = rows[i].id.clone()
+        let max_bytes: u64 = rows[i].max_bytes
+        let doc_path: str = "${root}/${GUIDE_DIR_REL}/${id}.md"
+        let doc_name: str = "${id}.md"
+        match guide_check_no_symlink(root, ["docs", "guide", doc_name]) {
+            .Err(link_path) => {
+                guide_push_err(mut errs, "gen-guide: ${GUIDE_DIR_REL}/${id}.md: symlink not allowed ('${link_path}')")
+                continue
+            },
+            .Ok(()) => (),
+        }
+        let doc_res: Result<str, str> = try {
+            .Ok(std.sys.Fs.read_text(doc_path)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err("gen-guide: ${GUIDE_DIR_REL}/${id}.md: ${kind}"),
+            std.Malformed { .. } => .Err("gen-guide: ${GUIDE_DIR_REL}/${id}.md: not UTF-8"),
+        }
+        let doc_raw: str = match doc_res {
+            .Ok(v) => v,
+            .Err(msg) => {
+                guide_push_err(mut errs, msg)
+                continue
+            },
+        }
+        let resolved: str = guide_resolve_includes(root, id, doc_raw, mut errs)
+        guide_validate_doc(root, id, max_bytes, rows.view_of(), excluded.view_of(), resolved, mut errs)
+        total += resolved.len()
+        docs.push(resolved)
+    }
+    if total > GUIDE_TOTAL_CAP {
+        guide_push_err(mut errs, "gen-guide: total ${total} bytes exceeds cap ${GUIDE_TOTAL_CAP}")
+    }
+    if errs.len() > 0u64 {
+        return .Err(errs)
+    }
+
+    let list_text: str = "Blood guide topics (run `blood guide <topic>`, `blood guide list`, or add `--json`):\n"
+    guide_append_list_row(mut list_text, "overview", GUIDE_LIST_OVERVIEW_SUMMARY)
+    guide_append_list_row(mut list_text, "std", GUIDE_LIST_STD_SUMMARY)
+    for i in 0..rows.len() {
+        guide_append_list_row(mut list_text, rows[i].id, rows[i].summary)
+    }
+
+    let out: str = "// Generated by `apps/bdev/skill/guide.blood` (`run_gen_guide`) from `docs/guide/`. Do not edit by hand.\n"
+    out.push("namespace blood.drive;\n\n")
+    out.push("@derive(std.Json)\npub struct GuideTopicInfo {\n    pub id: str\n    pub title: str\n    pub summary: str\n}\n\n")
+    out.push("pub fn guide_is_known_topic(id: str) -> bool {\n    match id {\n")
+    for i in 0..rows.len() {
+        out.push("        ${guide_raw_str(rows[i].id)} => true\n")
+    }
+    out.push("        _ => false\n    }\n}\n\n")
+    out.push("pub fn guide_lookup_topic(id: str) -> Option<str> {\n    match id {\n")
+    for i in 0..rows.len() {
+        let upper: str = guide_upper_id(rows[i].id)
+        out.push("        ${guide_raw_str(rows[i].id)} => Option.Some(GUIDE_DOC_${upper}.clone())\n")
+    }
+    out.push("        _ => Option.None\n    }\n}\n\n")
+    out.push("pub fn guide_all_topics() -> Vec<GuideTopicInfo> {\n    [\n")
+    out.push("        GuideTopicInfo { id: ${guide_raw_str("overview")}, title: ${guide_raw_str(GUIDE_LIST_OVERVIEW_TITLE)}, summary: ${guide_raw_str(GUIDE_LIST_OVERVIEW_SUMMARY)} },\n")
+    out.push("        GuideTopicInfo { id: ${guide_raw_str("std")}, title: ${guide_raw_str(GUIDE_LIST_STD_TITLE)}, summary: ${guide_raw_str(GUIDE_LIST_STD_SUMMARY)} },\n")
+    for i in 0..rows.len() {
+        out.push("        GuideTopicInfo { id: ${guide_raw_str(rows[i].id)}, title: ${guide_raw_str(rows[i].title)}, summary: ${guide_raw_str(rows[i].summary)} },\n")
+    }
+    out.push("    ]\n}\n\n")
+    out.push("pub fn guide_list_text() -> str {\n    GUIDE_LIST_TEXT.clone()\n}\n\n")
+    out.push("priv const GUIDE_LIST_TEXT: str = ${guide_raw_str(list_text)}\n\n")
+    for i in 0..rows.len() {
+        let upper: str = guide_upper_id(rows[i].id)
+        out.push("priv const GUIDE_DOC_${upper}: str = ${guide_raw_str(docs[i])}\n")
+        if i + 1u64 < rows.len() {
+            out.push("\n")
+        }
+    }
+    .Ok(out)
+}
+
+/// Shell-quoted `cmd_prefix` command that regenerates `out_path` from `root`.
+priv fn gen_drift_cmd(spec: GenSpec, root: str, out_path: str) -> str {
+    let norm_out: str = if root == "." && out_path.starts_with("./") && out_path.len() > 2u64 && out_path.byte(2u64) != '/' {
+        out_path[2u64..].clone()
+    } else {
+        out_path.clone()
+    }
+    let q_out: str = std.os.shell_quote(norm_out)
+    if root == "." {
+        return "${spec.cmd_prefix} ${spec.out_flag} ${q_out}"
+    }
+    let q_root: str = std.os.shell_quote(root)
+    "${spec.cmd_prefix} --root ${q_root} ${spec.out_flag} ${q_out}"
+}
+
+/// Validates an optional `--root` flag for a `gen-*` subcommand, defaulting to `"."`.
+priv fn gen_resolve_root(label: str, root_opt: Option<str>) -> Option<str> needs { std.sys.Stdio } {
+    if root_opt is .Some(r) {
+        if r.len() == 0u64 {
+            std.sys.Stdio.eprintln("${label}: root must not be empty")
+            return .None
+        }
+        return .Some(r.clone())
+    }
+    .Some(".")
+}
+
+/// Diagnostic label and regeneration command prefix for a `gen-*` subcommand.
+priv struct GenSpec {
+    priv label: str,
+    priv cmd_prefix: str,
+    priv out_flag: str = "--out",
+}
+
+/// Compares a rendered generator output byte-for-byte with `out_path` (`0` clean, `1` render error
+/// or drift, `2` `out_path` I/O or UTF-8 error).
+priv fn gen_check_rendered(spec: GenSpec, root: str, out_path: str, rendered: Result<str, Vec<str>>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let expected: str = match rendered {
+        .Ok(text) => text,
+        .Err(errs) => {
+            for e in errs { std.sys.Stdio.eprintln(bdev_escape_diag(e)) }
+            return 1u8
+        },
+    }
+    let actual: str = try {
+        std.sys.Fs.read_text(out_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln(bdev_escape_diag("${spec.label}: ${out_path}: ${kind}"))
+            return 2u8
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln(bdev_escape_diag("${spec.label}: ${out_path}: not UTF-8"))
+            return 2u8
+        },
+    }
+    if actual == expected { return 0u8 }
+    let cmd: str = gen_drift_cmd(spec, root, out_path)
+    std.sys.Stdio.eprintln(bdev_escape_diag("${spec.label}: ${out_path} is out of date; regenerate with `${cmd}`"))
+    1u8
+}
+
+/// Writes a rendered generator output atomically to `out_opt`, or to stdout when `.None`.
+priv fn gen_write_rendered(label: str, out_opt: Option<str>, rendered: Result<str, Vec<str>>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text: str = match rendered {
+        .Ok(t) => t,
+        .Err(errs) => {
+            for e in errs { std.sys.Stdio.eprintln(bdev_escape_diag(e)) }
+            return 1u8
+        },
+    }
+    match out_opt {
+        .Some(path) => {
+            try {
+                std.sys.Fs.write_atomic(path, text)?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln(bdev_escape_diag("${label}: ${path}: ${kind}"))
+                    return 2u8
+                },
+            }
+            0u8
+        },
+        .None => sig_write_out(text) ?? 0u8,
+    }
+}
+
+/// Render `root`'s guide cards and compare byte-for-byte with `out_path`.
+pub fn gen_guide_check(root: str, out_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let spec: GenSpec = GenSpec { label: "gen-guide", cmd_prefix: "bdev gen-guide" }
+    gen_check_rendered(spec, root, out_path, gen_guide_render(root))
+}
+
+/// Runs `bdev gen-guide [--root DIR] [--check] [--out PATH]`; answers the exit code.
+pub fn run_gen_guide(root_opt: Option<str>, check: bool, out_opt: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(root) = gen_resolve_root("gen-guide", root_opt) else { return 1u8 }
+    if check {
+        return gen_guide_check(root, out_opt ?? "${root}/${GUIDE_OUT_REL}")
+    }
+    gen_write_rendered("gen-guide", out_opt, gen_guide_render(root))
+}

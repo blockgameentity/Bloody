@@ -1,0 +1,2040 @@
+/// The resident supervisor's boundaries: a private endpoint name, a peer that must be this user,
+/// and a child that starts with none of the first client's signal state. The execution probes in
+/// `image_tests.blood` own the arena and the bodies; these own the channel around them.
+///
+/// Spawning needs the harness to name a compiler built from this revision (`BLOOD_DEV_TEST_HOST`):
+/// a test runner binary has no CLI, so only the compiler can answer `--internal-x64-worker`.
+/// A production compiler always names itself.
+namespace blood.dev_x64;
+
+/// One `SigIgn:`/`SigBlk:` line of `/proc/<pid>/status`, trimmed. An absent file or field reads "".
+priv fn signal_field(pid: u32, field: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("/proc/$pid/status") ?? return ""
+    let text = std.bytes.to_str(raw.view_of()) ?? return ""
+    let at = try { std.text.find(text, field.clone())? } catch { NotFound {} => return "" }
+    let rest = text[at + field.len..text.len]
+    let end = std.text.find_byte_in(rest, 0, rest.len, 10)
+    rest[0..end].trim().clone()
+}
+
+test "one endpoint name per executable, cache root and provider" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys } {
+        let exe = host_exe()?
+        let a = endpoint(exe.clone(), "/tmp/root-a", blood.Hash { a: 1, b: 2, c: 3, d: 4 })?
+        let again = endpoint(exe.clone(), "/tmp/root-a", blood.Hash { a: 1, b: 2, c: 3, d: 4 })?
+        let other = endpoint(exe, "/tmp/root-a", blood.Hash { a: 1, b: 2, c: 3, d: 5 })?
+        assert a == again
+        assert a != other
+        assert a.starts_with("/tmp/blood-x64-")
+    }
+}
+
+test "endpoint_in follows executable symlinks and rejects dangling links and directories" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-endpoint-link")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let root = "$dir/root"
+        let cohort = blood.Hash { a: 1, b: 2, c: 3, d: 4 }
+        let real = "$dir/real-exe"
+        std.sys.Fs.write(real, std.bytes.of_str("v1"))?
+        let link = "$dir/link-exe"
+        std.sys.Fs.symlink(real, link)?
+        let via_link = endpoint_in(dir, link, root, cohort)?
+        let via_real = endpoint_in(dir, real, root, cohort)?
+        // The path string remains part of the key even though the stat follows the link.
+        assert via_link != via_real
+        let real2 = "$dir/real-exe-2"
+        std.sys.Fs.write(real2, std.bytes.of_str("v2"))?
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.symlink(real2, link)?
+        let retargeted = endpoint_in(dir, link, root, cohort)?
+        assert retargeted != via_link
+        std.sys.Fs.write(real2, std.bytes.of_str("v2-modified-longer"))?
+        let modified = endpoint_in(dir, link, root, cohort)?
+        assert modified != retargeted
+        let dangling = "$dir/dangling"
+        std.sys.Fs.symlink("$dir/missing-exe", dangling)?
+        assert (try endpoint_in(dir, dangling, root, cohort)) is .Err
+        let subdir = "$dir/subdir"
+        std.sys.Fs.create_dir_mode(subdir, 0o700)?
+        assert (try endpoint_in(dir, subdir, root, cohort)) is .Err
+    }
+}
+
+test "a supervisor is not born with its first client's ignored or blocked signals" {
+    if !std.os.linux() || !supported() { return }
+    enable_test_host_override()
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.ProcSys } {
+        let root = std.os.temp_dir("/tmp", "blood-signal")?
+        defer { let _ = try std.os.remove_all(root) }
+        let provider = fixture_provider(root)?.provider
+        let image = Image { root: root.clone(), provider, roots: .Program(true) }
+        stage(mut image, [fixture_unit()])?
+        // What an editor or a thread pool leaves behind: SIGTERM ignored, SIGUSR1 blocked.
+        let was_term = std.sys.ProcSys.signal(15, std.sys.SIG_IGN)
+        let blocked = std.sys.SigSet { words: [0; 16] }
+        blocked.words[0] = 1u64 << 9
+        let prior = std.sys.SigSet { words: [0; 16] }
+        let _ = std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut blocked, mut prior)
+        defer {
+            let _ = std.sys.ProcSys.signal(15, was_term)
+            let _ = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut prior, mut blocked)
+        }
+        let ack = preflight(image)?
+        // A 64-bit set prints as one 16-digit hex word: the child starts empty on both.
+        assert signal_field(ack.pid, "SigIgn:") == "0000000000000000"
+        assert signal_field(ack.pid, "SigBlk:") == "0000000000000000"
+        // Double-fork detaches the resident supervisor so the caller holds no unreaped child.
+        let probe = std.sys.SpawnStatus { value: 0 }
+        assert match (try std.sys.ProcSys.wait(ack.pid.to_i32(), mut probe, std.sys.WNOHANG)) {
+            .Err(e) => e.code == std.os.ECHILD,
+            .Ok(_) => false,
+        }
+        // And it answers SIGTERM: an inherited SIG_IGN would leave it idling for its 60s deadline.
+        let _ = std.sys.ProcSys.kill(ack.pid.to_i32(), 15)
+        let deadline = std.rt.monotonic_ns() + 2000000000
+        let gone: bool = false
+        while !gone && std.rt.monotonic_ns() < deadline {
+            gone = match (try std.sys.ProcSys.send_signal(ack.pid.to_i32(), 0)) {
+                .Ok(_) => false,
+                .Err(e) => e.code == std.os.ESRCH,
+            }
+            if !gone { let _ = blood.dev.readable(-1, 5) }
+        }
+        assert gone
+    }
+}
+
+@target(os: "linux")
+priv extern service ChanTestEnv {
+    fn set(k: str, v: str, replace: i32) -> i32 = "setenv";
+    fn unset(k: str) -> i32 = "unsetenv";
+}
+
+@target(os: "linux")
+priv extern service ChanTestPosix {
+    fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
+    fn chmod(path: str, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+}
+
+priv fn spawn_sleeper(dir: str, stem: str, last_used_ns: u64, uid: u32, sid: i32) -> (i32, str) needs { std.os.Libc, std.sys.Fs, RunSys, std.sys.ProcSys } fails { std.os.Errno } {
+    if !std.os.linux() { fail std.os.Errno { code: std.os.ENOSYS } }
+    let sock = "$dir/$stem"
+    let listener = std.os.unix_listen(sock.clone(), 1)?
+    std.os.close_quiet(move listener)
+    let st = std.os.lstat(sock)?
+    let ino = std.sys.stat_ino(st)
+    let pid = RunSys.fork_child()?
+    if pid == 0 {
+        let _ = RunSys.join(0, 0)
+        let _ = blood.dev.readable(-1, 10000)
+        std.sys.ProcSys._exit(0)
+    }
+    let deadline = std.rt.monotonic_ns() + 1_000_000_000u64
+    let ticks: u64 = 0u64
+    loop {
+        if proc_stat_info(pid.to_u32()) is .Some(info) && info.pgrp == pid.to_u64() {
+            ticks = info.start_ticks
+            break
+        }
+        if std.rt.monotonic_ns() >= deadline { break }
+        let _ = blood.dev.readable(-1, 2)
+    }
+    let meta = WorkerMeta {
+        pid: pid.to_u32(), uid, sid, start_ticks: ticks, socket_ino: ino, cohort: blood.zero_hash(), last_used_ns
+    }
+    write_worker_meta(sock, meta)
+    (pid, sock)
+}
+
+priv fn stop_and_reap(pid: i32) needs { std.sys.ProcSys } {
+    if !std.os.linux() || pid <= 1 { return }
+    let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+    let st = std.sys.SpawnStatus { value: 0 }
+    loop {
+        match (try std.sys.ProcSys.wait(pid, mut st, 0)) {
+            .Ok(_) => break
+            .Err(e) => if e.code != std.os.EINTR { break }
+        }
+    }
+}
+
+test "worker pool cap is bounded by min(nproc, 8) and BLOOD_WORKER_IDLE_MS defaults to 30s with 0 one-shot" {
+    assert pool_cap_for(0u64) == 1u64
+    assert pool_cap_for(1u64) == 1u64
+    assert pool_cap_for(2u64) == 2u64
+    assert pool_cap_for(4u64) == 4u64
+    assert pool_cap_for(8u64) == 8u64
+    assert pool_cap_for(9u64) == 8u64
+    assert pool_cap_for(64u64) == 8u64
+    provide { std.os.Libc } {
+        let cap = worker_pool_cap()
+        assert cap >= 1u64 && cap <= 8u64 && cap <= std.os.cpu_count()
+    }
+    assert blood.dev.parse_worker_idle_ms("") == 30000
+    assert blood.dev.parse_worker_idle_ms("   ") == 30000
+    assert blood.dev.parse_worker_idle_ms("0") == 0
+    assert blood.dev.parse_worker_idle_ms(" 0 ") == 0
+    assert blood.dev.parse_worker_idle_ms("1500") == 1500
+    assert blood.dev.parse_worker_idle_ms("+10") == 30000
+    assert blood.dev.parse_worker_idle_ms("-5") == 30000
+    assert blood.dev.parse_worker_idle_ms("bogus") == 30000
+    assert blood.dev.parse_worker_idle_ms("999999999999") == 2147483647
+}
+
+test "make_worker_meta rejects invalid session id and missing or zero start ticks" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.ProcSys } {
+        let pid = 42u32
+        let uid = 1000u32
+        let sid = 42i32
+        let cohort = blood.zero_hash()
+        let ok = make_worker_meta(pid, uid, sid, .Some(1u64), 7u64, cohort, 2u64)
+        assert match ok {
+            .Some(meta) => meta.pid == pid && meta.uid == uid && meta.sid == sid && meta.start_ticks == 1u64
+            .None => false,
+        }
+        for bad_pid in [0u32, 1u32, 2147483648u32] {
+            assert make_worker_meta(bad_pid, uid, sid, .Some(1u64), 7u64, cohort, 2u64) is .None
+        }
+        assert make_worker_meta(pid, uid, 0, .Some(1u64), 7u64, cohort, 2u64) is .None
+        assert make_worker_meta(pid, uid, -1i32, .Some(1u64), 7u64, cohort, 2u64) is .None
+        assert make_worker_meta(pid, uid, sid, .None, 7u64, cohort, 2u64) is .None
+        assert make_worker_meta(pid, uid, sid, .Some(0u64), 7u64, cohort, 2u64) is .None
+        let zero_ticks = WorkerMeta { pid, uid, sid, start_ticks: 0u64, socket_ino: 7u64, cohort, last_used_ns: 2u64 }
+        assert check_worker_live("/nonexistent-worker-meta", zero_ticks, uid, sid) is .Gone
+        if std.os.linux() { assert check_worker_live("/proc/self", zero_ticks, uid, sid) is .Gone }
+        assert !worker_still_live("/nonexistent-worker-meta", zero_ticks, uid, sid)
+    }
+}
+
+test "evict_lru_in evicts oldest idle worker, skips busy locked worker, and sweeps stale entries" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys, RunSys, std.sys.ProcSys } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-lru")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let uid = std.os.current_euid() ?? 0u32
+        let sid = LocalSys.session(0)
+        // Stale metadata for a dead PID is swept without touching live entries.
+        let dead_pid = RunSys.fork_child()?
+        if dead_pid == 0 { std.sys.ProcSys._exit(0) }
+        stop_and_reap(dead_pid)
+        let stale_sock = "$dir/stale"
+        let stale_l = std.os.unix_listen(stale_sock.clone(), 1)?
+        std.os.close_quiet(move stale_l)
+        let stale_ino = std.sys.stat_ino(std.os.lstat(stale_sock)?)
+        write_worker_meta(stale_sock, WorkerMeta {
+            pid: dead_pid.to_u32(), uid, sid, start_ticks: 1u64, socket_ino: stale_ino, cohort: blood.zero_hash(), last_used_ns: 1u64
+        })
+        let (p0, s0) = spawn_sleeper(dir, "w0", 100u64, uid, sid)?
+        defer stop_and_reap(p0)
+        let (p1, s1) = spawn_sleeper(dir, "w1", 200u64, uid, sid)?
+        defer stop_and_reap(p1)
+        let (p2, s2) = spawn_sleeper(dir, "w2", 300u64, uid, sid)?
+        defer stop_and_reap(p2)
+        // Note: `p0` is a direct child here, so `stop_and_reap` checks exit status after SIGTERM.
+        // Cap 3 -> keep at most 2 existing, so only `w0` (oldest) is evicted and `stale` is swept.
+        let evicted1 = evict_lru_in(dir, "$dir/keep", 3u64)
+        assert evicted1 == 1u64
+        assert !(std.sys.Fs.exists("$stale_sock.meta") ?? true)
+        assert !(std.sys.Fs.exists("$s0.meta") ?? true)
+        assert (std.sys.Fs.exists("$s1.meta") ?? false) && (std.sys.Fs.exists("$s2.meta") ?? false)
+        // Hold `.busy` on `w1` (now oldest) so eviction skips it and evicts `w2` instead.
+        let hold = std.sys.Fs.open("$s1.busy", .ReadWriteCreateNoFollow)?
+        defer { std.sys.Fs.close(move hold) ?? () }
+        std.sys.Fs.lock(hold, .Exclusive)?
+        let evicted2 = evict_lru_in(dir, "$dir/keep", 2u64)
+        assert evicted2 == 1u64
+        assert (std.sys.Fs.exists("$s1.meta") ?? false) && !(std.sys.Fs.exists("$s2.meta") ?? true)
+        // Reject pid <= 1, i32-overflow pid, mismatched sid, and wrong pgrp.
+        let s1_ino = std.sys.stat_ino(std.os.lstat(s1)?)
+        let s1_info = proc_stat_info(p1.to_u32()) ?? fail std.os.Errno { code: std.os.ESRCH }
+        for bad_pid in [0u32, 1u32, 2147483648u32, 4294967295u32] {
+            let bad = WorkerMeta { pid: bad_pid, uid, sid, start_ticks: s1_info.start_ticks, socket_ino: s1_ino, cohort: blood.zero_hash(), last_used_ns: 1u64 }
+            assert !worker_still_live(s1, bad, uid, sid)
+            let bp = "$dir/bad_$bad_pid"
+            write_worker_meta(bp, bad)
+            assert read_worker_meta("$bp.meta") is .None
+        }
+        let wrong_sid = WorkerMeta { pid: p1.to_u32(), uid, sid: sid + 1, start_ticks: s1_info.start_ticks, socket_ino: s1_ino, cohort: blood.zero_hash(), last_used_ns: 1u64 }
+        assert !worker_still_live(s1, wrong_sid, uid, sid)
+        let bad_meta = WorkerMeta { pid: p1.to_u32(), uid, sid, start_ticks: s1_info.start_ticks, socket_ino: s1_ino, cohort: blood.zero_hash(), last_used_ns: 1u64 }
+        assert !worker_still_live(s1, bad_meta, uid, sid + 1)
+        // A child in our own process group (not a group leader) is rejected.
+        let follower = RunSys.fork_child()?
+        if follower == 0 { let _ = blood.dev.readable(-1, 5000); std.sys.ProcSys._exit(0) }
+        defer stop_and_reap(follower)
+        let fl_ticks = proc_start_ticks(follower.to_u32()) ?? 0u64
+        let fl_meta = WorkerMeta { pid: follower.to_u32(), uid, sid, start_ticks: fl_ticks, socket_ino: s1_ino, cohort: blood.zero_hash(), last_used_ns: 1u64 }
+        assert !worker_still_live(s1, fl_meta, uid, sid)
+    }
+}
+
+test "evict_lru_in sweeps dead socket and sidecars when meta is corrupt while keeping live listener" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-corrupt")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let dead_sock = "$dir/corrupt-dead"
+        let dead_l = std.os.unix_listen(dead_sock, 1)?
+        std.os.close_quiet(move dead_l)
+        std.sys.Fs.write("$dead_sock.meta", std.bytes.of_str("corrupt"))?
+        std.sys.Fs.write("$dead_sock.busy", std.bytes.of_str(""))?
+        let live_sock = "$dir/corrupt-live"
+        let live_l = std.os.unix_listen(live_sock, 1)?
+        defer std.os.close_quiet(move live_l)
+        std.sys.Fs.write("$live_sock.meta", std.bytes.of_str("corrupt"))?
+        std.sys.Fs.write("$live_sock.busy", std.bytes.of_str(""))?
+        assert evict_lru_in(dir, "$dir/keep", 4u64) == 0u64
+        assert !(std.sys.Fs.exists("$dead_sock.meta") ?? true)
+        assert !(std.sys.Fs.exists(dead_sock) ?? true)
+        assert !(std.sys.Fs.exists("$dead_sock.busy") ?? true)
+        assert !(std.sys.Fs.exists("$live_sock.meta") ?? true)
+        assert (std.sys.Fs.exists(live_sock) ?? false)
+        assert (std.sys.Fs.exists("$live_sock.busy") ?? false)
+
+        // Full listen backlog with corrupt metadata must return EAGAIN without blocking and keep sidecars.
+        let full_sock = "$dir/corrupt-full"
+        let full_l = std.os.unix_listen(full_sock, 1)?
+        defer { std.os.close_quiet(move full_l) }
+        std.sys.Fs.write("$full_sock.meta", std.bytes.of_str("corrupt"))?
+        std.sys.Fs.write("$full_sock.busy", std.bytes.of_str(""))?
+        let held_raw: Vec<i32> = []
+        defer {
+            for i in 0u64..held_raw.len() { std.os.close_quiet(std.os.from_raw(held_raw[i])) }
+        }
+        let saw_eagain = false
+        for _ in 0..32u64 {
+            match (try std.os.unix_connect_nonblocking(full_sock)) {
+                .Ok(cfd) => held_raw.push(std.os.into_raw(move cfd))
+                .Err(err) => {
+                    if err.code == std.os.EAGAIN || err.code == std.os.EINPROGRESS {
+                        saw_eagain = true
+                        break
+                    }
+                    fail err
+                }
+            }
+        }
+        assert saw_eagain
+        assert evict_lru_in(dir, "$dir/keep", 4u64) == 0u64
+        assert !(std.sys.Fs.exists("$full_sock.meta") ?? true)
+        assert (std.sys.Fs.exists(full_sock) ?? false)
+        assert (std.sys.Fs.exists("$full_sock.busy") ?? false)
+    }
+}
+
+test "BLOOD_WORKER_IDLE_MS=0 one-shot supervisor exits after serving one request" {
+    if !std.os.linux() || !supported() { return }
+    enable_test_host_override()
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.ProcSys, std.sys.SystemEnv, ChanTestEnv } {
+        let saved: Option<str> = std.sys.Env.var("BLOOD_WORKER_IDLE_MS")
+        defer {
+            match saved {
+                .Some(v) => { let _ = ChanTestEnv.set("BLOOD_WORKER_IDLE_MS", v, 1) }
+                .None => { let _ = ChanTestEnv.unset("BLOOD_WORKER_IDLE_MS") }
+            }
+        }
+        let _ = ChanTestEnv.set("BLOOD_WORKER_IDLE_MS", "0", 1)
+        let root = std.os.temp_dir("/tmp", "blood-oneshot")?
+        defer { let _ = try std.os.remove_all(root) }
+        let provider = fixture_provider(root)?.provider
+        let image = Image { root: root.clone(), provider, roots: .Program(true) }
+        stage(mut image, [fixture_unit()])?
+        let ack = preflight(image)?
+        assert wait_pid_gone(ack.pid.to_i32(), 2000u64)
+    }
+}
+
+test "host_exe ignores BLOOD_DEV_TEST_HOST until enable_test_host_override is called" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.ProcSys, RunSys, ChanTestEnv } {
+        let saved: Option<str> = std.sys.Env.var("BLOOD_DEV_TEST_HOST")
+        defer {
+            match saved {
+                .Some(v) => { let _ = ChanTestEnv.set("BLOOD_DEV_TEST_HOST", v, 1) }
+                .None => { let _ = ChanTestEnv.unset("BLOOD_DEV_TEST_HOST") }
+            }
+        }
+        let dir = std.os.temp_dir("/tmp", "blood-host-gate")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let fake = "$dir/fake-blood"
+        std.sys.Fs.write(fake, std.bytes.of_str(""))?
+        let resolved_fake = std.sys.Fs.resolve(fake)?
+        let own = std.os.self_path()?
+        let bad = "$fake/child"
+        // With the latch closed, ambient BLOOD_DEV_TEST_HOST is ignored without resolving it.
+        let _ = ChanTestEnv.set("BLOOD_DEV_TEST_HOST", bad, 1)
+        assert host_exe()? == own
+        let _ = ChanTestEnv.set("BLOOD_DEV_TEST_HOST", fake, 1)
+        assert host_exe()? == own
+        // Fork so flipping the one-way process latch leaves the parent process untouched.
+        let pid = RunSys.fork_child()?
+        if pid == 0 {
+            enable_test_host_override()
+            let ok1 = match (try host_exe()) { .Ok(got) => got == resolved_fake, .Err(_) => false }
+            let _ = ChanTestEnv.set("BLOOD_DEV_TEST_HOST", "", 1)
+            let ok2 = match (try host_exe()) { .Ok(got) => got == own, .Err(_) => false }
+            let _ = ChanTestEnv.set("BLOOD_DEV_TEST_HOST", bad, 1)
+            let ok3 = (try host_exe()) is .Err
+            let code: i32 = if !ok1 { 1i32 } else if !ok2 { 2i32 } else if !ok3 { 3i32 } else { 0i32 }
+            std.sys.ProcSys._exit(code)
+        }
+        let st = std.sys.SpawnStatus { value: 0 }
+        assert std.sys.ProcSys.wait(pid, mut st, 0)? == pid
+        assert std.sys.wait_exit(st.value) == .Code(0)
+    }
+}
+
+test "x64 channel framing round-trips and rejects oversize headers before allocating" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "blood-x64-pkt")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path: str = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.os.unix_listen(path, 1)?
+        defer std.os.close_quiet(move listener)
+        let client: std.os.Fd = std.os.unix_connect(path)?
+        defer std.os.close_quiet(move client)
+        let server: std.os.Fd = std.os.unix_accept(listener)?
+        defer std.os.close_quiet(move server)
+        let cfd = client.borrow().raw_fd()
+        let sfd = server.borrow().raw_fd()
+
+        send(cfd, 99u64)?
+        assert receive<u64>(sfd, 1000)? == 99u64
+
+        let hdr = std.bytes.Bytes.with_capacity(8u64)
+        hdr.push_u64_le(blood.dev.MAX_PACKET_BYTES + 1u64)
+        std.os.send_all(client, hdr.view_of())?
+        assert (try receive<u64>(sfd, 1000)) is .Err
+
+        let max_hdr = std.bytes.Bytes.with_capacity(8u64)
+        max_hdr.push_u64_le(std.u64.MAX)
+        std.os.send_all(client, max_hdr.view_of())?
+        assert (try receive<u64>(sfd, 1000)) is .Err
+    }
+}
+
+priv fn fill_bytes(n: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(n)
+    for i in 0u64..n {
+        out.push(((seed * 31u64 + i * 17u64 + 3u64) & 255u64).to_u8())
+    }
+    out
+}
+
+priv fn recv_fallback_reason(res: Result<ObservedReply, blood.dev.Fallback>) -> str {
+    match res {
+        .Err(blood.dev.Fallback { reason }) => reason.clone()
+        .Ok(_) => ""
+    }
+}
+
+priv fn send_fallback_reason(res: Result<(), blood.dev.Fallback>) -> str {
+    match res {
+        .Err(blood.dev.Fallback { reason }) => reason.clone()
+        .Ok(_) => ""
+    }
+}
+
+test "x64 channel streams observed replies past 16 MiB packet cap and preserves failures" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let defaults = blood.dev.default_reply_limits()
+        assert (try {
+            let _ = blood.dev.receive_case_results(-1i32, [blood.dev.WorkerCaseHead { status: 0, stdout_len: std.sys.MAX_CAPTURE_BYTES + 1u64, stderr_len: 0u64, timed_out: false, elapsed_ms: 0u64, truncated: false }], 100, defaults.chunk_bytes, defaults.max_stream_bytes)?
+            false
+        } catch {
+            bind.TooLarge { .. } => true,
+            blood.dev.Fallback { .. } => false,
+        })
+
+        let zero_seen = ObservedReply { reply: blood.dev.WorkerReply { pid: 1u32, results: [], run_ns: 0u64 }, entered: [] }
+        let bad_chunk = blood.dev.ReplyLimits { chunk_bytes: 0u64, head_chunk: 1u64, max_stream_bytes: 64u64 }
+        assert (try send_observed_reply_with(-1i32, zero_seen, bad_chunk, 1u64)) is .Err
+        assert (try receive_observed_reply_with(-1i32, 0u64, 100, bad_chunk)) is .Err
+        let bad_head = blood.dev.ReplyLimits { chunk_bytes: 16u64, head_chunk: 0u64, max_stream_bytes: 64u64 }
+        assert (try send_observed_reply_with(-1i32, zero_seen, bad_head, 1u64)) is .Err
+        let bad_entered = blood.dev.ReplyLimits { chunk_bytes: 16u64, head_chunk: 1u64, max_stream_bytes: 64u64 }
+        assert (try send_observed_reply_with(-1i32, zero_seen, bad_entered, 0u64)) is .Err
+
+        let root: str = std.os.temp_dir("/tmp", "blood-x64-stream")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path: str = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.os.unix_listen(path.clone(), 8)?
+        defer std.os.close_quiet(move listener)
+
+        let client: std.os.Fd = std.os.unix_connect(path.clone())?
+        let cfd: i32 = std.os.into_raw(move client)
+        let c_closed = false
+        defer { if !c_closed { std.sys.close_raw(cfd) } }
+        let server: std.os.Fd = std.os.unix_accept(listener)?
+        defer std.os.close_quiet(move server)
+        let sfd = server.borrow().raw_fd()
+
+        // Two 9 MiB streams total 18 MiB (> 16 MiB MAX_PACKET_BYTES), plus an empty case and a small coalesced case.
+        let big_len: u64 = 9u64 * 1024u64 * 1024u64
+        let a_out = std.bytes.Bytes.zeroed(big_len).into_vec()
+        a_out[0] = 0x11u8
+        a_out[big_len / 2u64] = 0x22u8
+        a_out[big_len - 1u64] = 0x33u8
+        let b_out = std.bytes.Bytes.zeroed(big_len).into_vec()
+        b_out[0] = 0x44u8
+        b_out[big_len - 1u64] = 0x55u8
+        let big_seen = ObservedReply {
+            reply: blood.dev.WorkerReply {
+                pid: 909u32,
+                run_ns: 12345u64,
+                results: [
+                    blood.dev.WorkerCaseResult { status: 0, stdout: a_out, stderr: [7u8], timed_out: false, elapsed_ms: 11u64, truncated: false },
+                    blood.dev.WorkerCaseResult { status: -9, stdout: [], stderr: b_out, timed_out: true, elapsed_ms: 22u64, truncated: true },
+                    blood.dev.WorkerCaseResult { status: 0, stdout: [], stderr: [], timed_out: false, elapsed_ms: 0u64, truncated: false },
+                    blood.dev.WorkerCaseResult { status: 1, stdout: [40u8, 41u8, 10u8], stderr: [99u8], timed_out: false, elapsed_ms: 3u64, truncated: false },
+                ],
+            },
+            entered: [1u64, 0u64, 3u64, 42u64],
+        }
+        let (send_ok, got_res) = scope {
+            let t = fork { (try send_observed_reply(sfd, big_seen)).is_ok() }
+            let r = try receive_observed_reply(cfd, 4u64, 5000)
+            if r is .Err { c_closed = true; std.sys.close_raw(cfd) }
+            (std.tasks.Task.join_ok(move t), r)
+        }
+        assert send_ok
+        let .Ok(got) = got_res else { return assert false }
+        assert got.reply.pid == 909u32 && got.reply.run_ns == 12345u64 && got.reply.results.len() == 4u64
+        assert got.entered.len() == 4u64 && got.entered[0] == 1u64 && got.entered[1] == 0u64 && got.entered[2] == 3u64 && got.entered[3] == 42u64
+        assert got.reply.results[0].status == 0 && got.reply.results[0].stdout.len() == big_len && got.reply.results[0].stdout[0] == 0x11u8 && got.reply.results[0].stdout[big_len / 2u64] == 0x22u8 && got.reply.results[0].stdout[big_len - 1u64] == 0x33u8 && got.reply.results[0].stderr == [7u8]
+        assert got.reply.results[1].status == -9 && got.reply.results[1].timed_out && got.reply.results[1].truncated && got.reply.results[1].stderr.len() == big_len && got.reply.results[1].stderr[0] == 0x44u8 && got.reply.results[1].stderr[big_len - 1u64] == 0x55u8
+        assert got.reply.results[2].status == 0 && got.reply.results[2].stdout.len() == 0u64 && got.reply.results[2].stderr.len() == 0u64
+        assert got.reply.results[3].status == 1 && got.reply.results[3].stdout == [40u8, 41u8, 10u8] && got.reply.results[3].stderr == [99u8]
+
+        // 0-case batch round-trips cleanly.
+        send_observed_reply(sfd, ObservedReply { reply: blood.dev.WorkerReply { pid: 1u32, run_ns: 2u64, results: [] }, entered: [] })?
+        let empty = receive_observed_reply(cfd, 0u64, 1000)?
+        assert empty.reply.pid == 1u32 && empty.reply.run_ns == 2u64 && empty.reply.results.len() == 0u64 && empty.entered.len() == 0u64
+
+        // Multi-chunk headers, entered witnesses, exact chunk boundaries, coalescing flushes, and empty cases.
+        let small = blood.dev.ReplyLimits { chunk_bytes: 16u64, head_chunk: 2u64, max_stream_bytes: 64u64 }
+        let multi = ObservedReply {
+            reply: blood.dev.WorkerReply {
+                pid: 77u32,
+                run_ns: 88u64,
+                results: [
+                    blood.dev.WorkerCaseResult { status: 0, stdout: fill_bytes(10u64, 1u64), stderr: fill_bytes(10u64, 2u64), timed_out: false, elapsed_ms: 1u64, truncated: false },
+                    blood.dev.WorkerCaseResult { status: 2, stdout: fill_bytes(16u64, 3u64), stderr: [], timed_out: false, elapsed_ms: 2u64, truncated: false },
+                    blood.dev.WorkerCaseResult { status: 0, stdout: [], stderr: [], timed_out: false, elapsed_ms: 0u64, truncated: false },
+                    blood.dev.WorkerCaseResult { status: -15, stdout: fill_bytes(33u64, 4u64), stderr: fill_bytes(5u64, 5u64), timed_out: true, elapsed_ms: 4u64, truncated: true },
+                    blood.dev.WorkerCaseResult { status: 1, stdout: fill_bytes(3u64, 6u64), stderr: fill_bytes(32u64, 7u64), timed_out: false, elapsed_ms: 5u64, truncated: false },
+                ],
+            },
+            entered: [10u64, 20u64, 30u64, 40u64, 50u64],
+        }
+        send_observed_reply_with(sfd, multi, small, 2u64)?
+        let got_m = receive_observed_reply_with(cfd, 5u64, 1000, small)?
+        assert got_m.reply.pid == 77u32 && got_m.reply.run_ns == 88u64 && got_m.reply.results.len() == 5u64
+        assert got_m.entered == [10u64, 20u64, 30u64, 40u64, 50u64]
+        assert got_m.reply.results[0].stdout == fill_bytes(10u64, 1u64) && got_m.reply.results[0].stderr == fill_bytes(10u64, 2u64)
+        assert got_m.reply.results[1].status == 2 && got_m.reply.results[1].stdout == fill_bytes(16u64, 3u64) && got_m.reply.results[1].stderr.len() == 0u64
+        assert got_m.reply.results[2].stdout.len() == 0u64 && got_m.reply.results[2].stderr.len() == 0u64
+        assert got_m.reply.results[3].status == -15 && got_m.reply.results[3].timed_out && got_m.reply.results[3].truncated && got_m.reply.results[3].stdout == fill_bytes(33u64, 4u64) && got_m.reply.results[3].stderr == fill_bytes(5u64, 5u64)
+        assert got_m.reply.results[4].status == 1 && got_m.reply.results[4].stdout == fill_bytes(3u64, 6u64) && got_m.reply.results[4].stderr == fill_bytes(32u64, 7u64)
+
+        // Mismatched head count fails cleanly.
+        send(sfd, ObservedReplyHead.Reply(blood.dev.WorkerReplyHead { pid: 1u32, count: 2u64, run_ns: 0u64 }))?
+        assert recv_fallback_reason(try receive_observed_reply(cfd, 1u64, 1000)).contains("incomplete test window")
+
+        // Empty or overshooting `WorkerCaseHead` batch chunks fail cleanly.
+        send(sfd, ObservedReplyHead.Reply(blood.dev.WorkerReplyHead { pid: 1u32, count: 1u64, run_ns: 0u64 }))?
+        let no_heads: Vec<blood.dev.WorkerCaseHead> = []
+        send(sfd, no_heads)?
+        assert recv_fallback_reason(try receive_observed_reply(cfd, 1u64, 1000)).contains("incomplete test window")
+        send(sfd, ObservedReplyHead.Reply(blood.dev.WorkerReplyHead { pid: 1u32, count: 1u64, run_ns: 0u64 }))?
+        let blank_h = blood.dev.WorkerCaseHead { status: 0, stdout_len: 0u64, stderr_len: 0u64, timed_out: false, elapsed_ms: 0u64, truncated: false }
+        let two_heads: Vec<blood.dev.WorkerCaseHead> = [blank_h, blank_h]
+        send(sfd, two_heads)?
+        assert recv_fallback_reason(try receive_observed_reply(cfd, 1u64, 1000)).contains("incomplete test window")
+
+        // Empty or overshooting `entered` witness batch chunks fail cleanly.
+        send(sfd, ObservedReplyHead.Reply(blood.dev.WorkerReplyHead { pid: 1u32, count: 1u64, run_ns: 0u64 }))?
+        let one_ok: Vec<blood.dev.WorkerCaseHead> = [blank_h]
+        send(sfd, one_ok)?
+        let no_entered: Vec<u64> = []
+        send(sfd, no_entered)?
+        assert recv_fallback_reason(try receive_observed_reply(cfd, 1u64, 1000)).contains("incomplete test witnesses")
+        send(sfd, ObservedReplyHead.Reply(blood.dev.WorkerReplyHead { pid: 1u32, count: 1u64, run_ns: 0u64 }))?
+        send(sfd, one_ok)?
+        let two_entered: Vec<u64> = [1u64, 2u64]
+        send(sfd, two_entered)?
+        assert recv_fallback_reason(try receive_observed_reply(cfd, 1u64, 1000)).contains("incomplete test witnesses")
+
+        // Declared stream past MAX_CAPTURE_BYTES fails before allocating.
+        send(sfd, ObservedReplyHead.Reply(blood.dev.WorkerReplyHead { pid: 1u32, count: 1u64, run_ns: 0u64 }))?
+        let huge_head: Vec<blood.dev.WorkerCaseHead> = [blood.dev.WorkerCaseHead { status: 0, stdout_len: std.sys.MAX_CAPTURE_BYTES + 1u64, stderr_len: 0u64, timed_out: false, elapsed_ms: 0u64, truncated: false }]
+        send(sfd, huge_head)?
+        let one_entered: Vec<u64> = [1u64]
+        send(sfd, one_entered)?
+        assert recv_fallback_reason(try receive_observed_reply(cfd, 1u64, 1000)).contains("dev packet too large")
+
+        // Oversize stdout failure is transmitted before closing `fd` (not lost as "worker disconnected").
+        let fc1: std.os.Fd = std.os.unix_connect(path.clone())?
+        defer std.os.close_quiet(move fc1)
+        let fs1: std.os.Fd = std.os.unix_accept(listener)?
+        let fs1_raw: i32 = std.os.into_raw(move fs1)
+        let over_out = ObservedReply {
+            reply: blood.dev.WorkerReply {
+                pid: 2u32,
+                run_ns: 0u64,
+                results: [blood.dev.WorkerCaseResult { status: 0, stdout: std.bytes.Bytes.zeroed(65u64).into_vec(), stderr: [], timed_out: false, elapsed_ms: 0u64, truncated: false }],
+            },
+            entered: [1u64],
+        }
+        let s_err1 = send_fallback_reason(try send_observed_reply_with(fs1_raw, over_out, small, 2u64))
+        std.sys.close_raw(fs1_raw)
+        assert s_err1.contains("dev packet too large")
+        let c_err1 = recv_fallback_reason(try receive_observed_reply_with(fc1.borrow().raw_fd(), 1u64, 1000, small))
+        assert c_err1.contains("dev packet too large")
+
+        // Oversize stderr failure is likewise transmitted before closing `fd`.
+        let fc2: std.os.Fd = std.os.unix_connect(path.clone())?
+        defer std.os.close_quiet(move fc2)
+        let fs2: std.os.Fd = std.os.unix_accept(listener)?
+        let fs2_raw: i32 = std.os.into_raw(move fs2)
+        let over_err = ObservedReply {
+            reply: blood.dev.WorkerReply {
+                pid: 2u32,
+                run_ns: 0u64,
+                results: [blood.dev.WorkerCaseResult { status: 0, stdout: [], stderr: std.bytes.Bytes.zeroed(65u64).into_vec(), timed_out: false, elapsed_ms: 0u64, truncated: false }],
+            },
+            entered: [1u64],
+        }
+        assert send_fallback_reason(try send_observed_reply_with(fs2_raw, over_err, small, 2u64)).contains("dev packet too large")
+        std.sys.close_raw(fs2_raw)
+        assert recv_fallback_reason(try receive_observed_reply_with(fc2.borrow().raw_fd(), 1u64, 1000, small)).contains("dev packet too large")
+
+        // Witness count mismatch is transmitted before closing `fd`.
+        let fc3: std.os.Fd = std.os.unix_connect(path.clone())?
+        defer std.os.close_quiet(move fc3)
+        let fs3: std.os.Fd = std.os.unix_accept(listener)?
+        let fs3_raw: i32 = std.os.into_raw(move fs3)
+        let bad_wit = ObservedReply {
+            reply: blood.dev.WorkerReply {
+                pid: 2u32,
+                run_ns: 0u64,
+                results: [blood.dev.WorkerCaseResult { status: 0, stdout: [], stderr: [], timed_out: false, elapsed_ms: 0u64, truncated: false }],
+            },
+            entered: [],
+        }
+        assert send_fallback_reason(try send_observed_reply_with(fs3_raw, bad_wit, small, 2u64)).contains("incomplete test witnesses")
+        std.sys.close_raw(fs3_raw)
+        assert recv_fallback_reason(try receive_observed_reply_with(fc3.borrow().raw_fd(), 1u64, 1000, small)).contains("incomplete test witnesses")
+
+        // Long UTF-8 post-commit failure is bounded cleanly on a codepoint boundary and delivered before close.
+        let fc4: std.os.Fd = std.os.unix_connect(path.clone())?
+        defer std.os.close_quiet(move fc4)
+        let fs4: std.os.Fd = std.os.unix_accept(listener)?
+        let fs4_raw: i32 = std.os.into_raw(move fs4)
+        let euro_bytes: Vec<u8> = [0xe2u8, 0x82u8, 0xacu8]
+        let euro = std.bytes.to_str(euro_bytes.view_of()) ?? return assert false
+        let long_reason = ""
+        for _ in 0u64..(REPLY_ERROR_MAX_BYTES - 1u64) { long_reason.push("a") }
+        long_reason.push(euro)
+        long_reason.push("tail")
+        send_reply_failure(fs4_raw, long_reason)
+        std.sys.close_raw(fs4_raw)
+        let c_err4 = recv_fallback_reason(try receive_observed_reply(fc4.borrow().raw_fd(), 1u64, 1000))
+        assert c_err4.len == REPLY_ERROR_MAX_BYTES - 1u64 && c_err4.starts_with("aaa")
+
+        // Truncated stream (EOF partway through declared `stdout_len`) fails cleanly.
+        let tc: std.os.Fd = std.os.unix_connect(path)?
+        defer std.os.close_quiet(move tc)
+        {
+            let truncated_server = std.os.unix_accept(listener)?
+            defer std.os.close_quiet(move truncated_server)
+            let truncated_server_fd = truncated_server.borrow().raw_fd()
+            let head = blood.dev.WorkerReplyHead { pid: 2, count: 1, run_ns: 0 }
+            send(truncated_server_fd, ObservedReplyHead.Reply(head))?
+            let ten_head: Vec<blood.dev.WorkerCaseHead> = [blood.dev.WorkerCaseHead {
+                status: 0, stdout_len: 10, stderr_len: 0,
+                timed_out: false, elapsed_ms: 0, truncated: false,
+            }]
+            send(truncated_server_fd, ten_head)?
+            let ten_entered: Vec<u64> = [1]
+            send(truncated_server_fd, ten_entered)?
+            std.os.send_all(truncated_server, [1, 2, 3])?
+        }
+        assert recv_fallback_reason(try receive_observed_reply(tc.borrow().raw_fd(), 1u64, 1000)).contains("worker disconnected")
+    }
+}
+
+fn x64_marked_bytes(n: u64, tag: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.zeroed(n).into_vec()
+    if n > 0u64 {
+        out[0] = tag
+        out[n / 2u64] = tag ^ 0x55u8
+        out[n - 1u64] = tag ^ 0xaau8
+    }
+    if n > blood.dev.REPLY_CHUNK_BYTES {
+        out[blood.dev.REPLY_CHUNK_BYTES - 1u64] = tag ^ 0x33u8
+        out[blood.dev.REPLY_CHUNK_BYTES] = tag ^ 0xccu8
+    }
+    out
+}
+
+test "x64 channel observed reply streams at chunk boundaries and keeps witness envelope separate" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let zero_seen = ObservedReply { reply: blood.dev.WorkerReply { pid: 1u32, results: [], run_ns: 0u64 }, entered: [] }
+        assert (try send_observed_reply_with(-1i32, zero_seen, blood.dev.ReplyLimits { chunk_bytes: blood.dev.REPLY_CHUNK_BYTES + 1u64, head_chunk: 1u64, max_stream_bytes: 64u64 }, 1u64)) is .Err
+        assert (try send_observed_reply_with(-1i32, zero_seen, blood.dev.ReplyLimits { chunk_bytes: 16u64, head_chunk: blood.dev.REPLY_HEAD_CHUNK + 1u64, max_stream_bytes: 64u64 }, 1u64)) is .Err
+        assert (try send_observed_reply_with(-1i32, zero_seen, blood.dev.ReplyLimits { chunk_bytes: 16u64, head_chunk: 1u64, max_stream_bytes: 64u64 }, REPLY_ENTERED_CHUNK + 1u64)) is .Err
+        assert (try send_observed_reply_with(-1i32, zero_seen, blood.dev.ReplyLimits { chunk_bytes: 16u64, head_chunk: 1u64, max_stream_bytes: std.sys.MAX_CAPTURE_BYTES + 1u64 }, 1u64)) is .Err
+        assert (try receive_observed_reply_with(-1i32, 0u64, 100i32, blood.dev.ReplyLimits { chunk_bytes: 16u64, head_chunk: 1u64, max_stream_bytes: std.sys.MAX_CAPTURE_BYTES + 1u64 })) is .Err
+
+        let root: str = std.os.temp_dir("/tmp", "blood-x64-bounds")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path: str = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.os.unix_listen(path.clone(), 4)?
+        defer std.os.close_quiet(move listener)
+        let client: std.os.Fd = std.os.unix_connect(path.clone())?
+        let cfd: i32 = std.os.into_raw(move client)
+        let c_closed = false
+        defer { if !c_closed { std.sys.close_raw(cfd) } }
+        let server: std.os.Fd = std.os.unix_accept(listener)?
+        defer std.os.close_quiet(move server)
+        let sfd = server.borrow().raw_fd()
+
+        // Exercise 0, cap - 1, cap, cap + 1, 2 * cap, max_stream_bytes, and coalescing across independent head/witness batch sizes.
+        let cap: u64 = 16u64
+        let small = blood.dev.ReplyLimits { chunk_bytes: cap, head_chunk: 2u64, max_stream_bytes: 64u64 }
+        let seen = ObservedReply {
+            reply: blood.dev.WorkerReply {
+                pid: 42u32,
+                run_ns: 999u64,
+                results: [
+                    blood.dev.WorkerCaseResult { status: 0, stdout: [], stderr: fill_bytes(cap - 1u64, 1u64), timed_out: false, elapsed_ms: 1u64, truncated: false },
+                    blood.dev.WorkerCaseResult { status: 1, stdout: fill_bytes(cap, 2u64), stderr: fill_bytes(cap + 1u64, 3u64), timed_out: true, elapsed_ms: 2u64, truncated: false },
+                    blood.dev.WorkerCaseResult { status: 2, stdout: fill_bytes(2u64 * cap, 4u64), stderr: fill_bytes(64u64, 5u64), timed_out: false, elapsed_ms: 3u64, truncated: true },
+                    blood.dev.WorkerCaseResult { status: 3, stdout: fill_bytes(cap - 1u64, 6u64), stderr: [0x5au8], timed_out: false, elapsed_ms: 4u64, truncated: false },
+                    blood.dev.WorkerCaseResult { status: 4, stdout: fill_bytes(cap - 1u64, 7u64), stderr: [0x6bu8, 0x7cu8], timed_out: false, elapsed_ms: 5u64, truncated: false },
+                ],
+            },
+            entered: [11u64, 22u64, 0u64, 44u64, 55u64],
+        }
+        send_observed_reply_with(sfd, seen, small, 3u64)?
+        let got = receive_observed_reply_with(cfd, 5u64, 1000i32, small)?
+        assert got.reply.pid == 42u32 && got.reply.run_ns == 999u64 && got.entered == [11u64, 22u64, 0u64, 44u64, 55u64]
+        assert got.reply.results[0].stdout.len() == 0u64 && got.reply.results[0].stderr == fill_bytes(cap - 1u64, 1u64)
+        assert got.reply.results[1].stdout == fill_bytes(cap, 2u64) && got.reply.results[1].stderr == fill_bytes(cap + 1u64, 3u64)
+        assert got.reply.results[2].stdout == fill_bytes(2u64 * cap, 4u64) && got.reply.results[2].stderr == fill_bytes(64u64, 5u64)
+        assert got.reply.results[3].stdout == fill_bytes(cap - 1u64, 6u64) && got.reply.results[3].stderr == [0x5au8]
+        assert got.reply.results[4].stdout == fill_bytes(cap - 1u64, 7u64) && got.reply.results[4].stderr == [0x6bu8, 0x7cu8]
+
+        // Header and witness batch boundaries (0, 1, 2, 3, 4) with mismatched chunk sizes.
+        for n in 0u64..5u64 {
+            let cases: Vec<blood.dev.WorkerCaseResult> = []
+            let wit: Vec<u64> = []
+            for i in 0u64..n {
+                cases.push(blood.dev.WorkerCaseResult { status: i.to_i32(), stdout: fill_bytes(i, i + 1u64), stderr: [], timed_out: false, elapsed_ms: i, truncated: false })
+                wit.push(i * 100u64 + 1u64)
+            }
+            send_observed_reply_with(sfd, ObservedReply { reply: blood.dev.WorkerReply { pid: 20u32 + n.to_u32(), run_ns: n, results: cases }, entered: wit.clone() }, small, 2u64)?
+            let rec = receive_observed_reply_with(cfd, n, 1000i32, small)?
+            assert rec.reply.pid == 20u32 + n.to_u32() && rec.entered == wit
+        }
+
+        // Wire check: ObservedReplyHead.Reply -> WorkerCaseHead batches -> entered batches -> raw bytes.
+        let wire = ObservedReply {
+            reply: blood.dev.WorkerReply {
+                pid: 7u32,
+                run_ns: 8u64,
+                results: [
+                    blood.dev.WorkerCaseResult { status: 0, stdout: [10u8, 11u8], stderr: [], timed_out: false, elapsed_ms: 1u64, truncated: false },
+                    blood.dev.WorkerCaseResult { status: 1, stdout: [], stderr: [12u8], timed_out: false, elapsed_ms: 2u64, truncated: false },
+                    blood.dev.WorkerCaseResult { status: 2, stdout: [13u8, 14u8], stderr: [15u8], timed_out: false, elapsed_ms: 3u64, truncated: false },
+                    blood.dev.WorkerCaseResult { status: 3, stdout: [16u8], stderr: [], timed_out: false, elapsed_ms: 4u64, truncated: false },
+                ],
+            },
+            entered: [1u64, 2u64, 3u64, 4u64],
+        }
+        send_observed_reply_with(sfd, wire, small, 3u64)?
+        let env_head: ObservedReplyHead = receive(cfd, 1000i32)?
+        let .Reply(rh) = env_head else { return assert false }
+        assert rh.pid == 7u32 && rh.count == 4u64 && rh.run_ns == 8u64
+        let hb1: Vec<blood.dev.WorkerCaseHead> = receive(cfd, 1000i32)?
+        let hb2: Vec<blood.dev.WorkerCaseHead> = receive(cfd, 1000i32)?
+        assert hb1.len() == 2u64 && hb2.len() == 2u64
+        let eb1: Vec<u64> = receive(cfd, 1000i32)?
+        let eb2: Vec<u64> = receive(cfd, 1000i32)?
+        assert eb1 == [1u64, 2u64, 3u64] && eb2 == [4u64]
+        assert blood.dev.receive_bytes(cfd, 7u64, 1000i32)? == [10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+
+        // Receiver-side oversized stderr_len under custom max_stream_bytes fails cleanly.
+        let over_err_h: Vec<blood.dev.WorkerCaseHead> = [blood.dev.WorkerCaseHead { status: 0, stdout_len: 0u64, stderr_len: 65u64, timed_out: false, elapsed_ms: 0u64, truncated: false }]
+        let one_e: Vec<u64> = [9u64]
+        send(sfd, ObservedReplyHead.Reply(blood.dev.WorkerReplyHead { pid: 1u32, count: 1u64, run_ns: 0u64 }))?
+        send(sfd, over_err_h)?
+        send(sfd, one_e)?
+        assert recv_fallback_reason(try receive_observed_reply_with(cfd, 1u64, 1000i32, small)).contains("dev packet too large")
+
+        // Default 4 MiB chunk boundary round-trip: 0, chunk - 1, chunk, chunk + 1, 2 * chunk.
+        let c4 = blood.dev.REPLY_CHUNK_BYTES
+        let big = ObservedReply {
+            reply: blood.dev.WorkerReply {
+                pid: 606u32,
+                run_ns: 707u64,
+                results: [
+                    blood.dev.WorkerCaseResult { status: 0, stdout: [], stderr: x64_marked_bytes(c4 - 1u64, 0x11u8), timed_out: false, elapsed_ms: 0u64, truncated: false },
+                    blood.dev.WorkerCaseResult { status: 1, stdout: x64_marked_bytes(c4, 0x22u8), stderr: x64_marked_bytes(c4 + 1u64, 0x33u8), timed_out: false, elapsed_ms: 1u64, truncated: false },
+                    blood.dev.WorkerCaseResult { status: 2, stdout: x64_marked_bytes(2u64 * c4, 0x44u8), stderr: [], timed_out: false, elapsed_ms: 2u64, truncated: false },
+                ],
+            },
+            entered: [101u64, 202u64, 303u64],
+        }
+        let (send_ok, big_res) = scope {
+            let t = fork { (try send_observed_reply(sfd, big)).is_ok() }
+            let r = try receive_observed_reply(cfd, 3u64, 10_000i32)
+            if r is .Err { c_closed = true; std.sys.close_raw(cfd) }
+            (std.tasks.Task.join_ok(move t), r)
+        }
+        assert send_ok
+        let .Ok(bg) = big_res else { return assert false }
+        assert bg.entered == [101u64, 202u64, 303u64]
+        assert bg.reply.results[0].stderr.len() == c4 - 1u64 && bg.reply.results[0].stderr[c4 - 2u64] == (0x11u8 ^ 0xaau8)
+        assert bg.reply.results[1].stdout.len() == c4 && bg.reply.results[1].stdout[c4 - 1u64] == (0x22u8 ^ 0xaau8)
+        assert bg.reply.results[1].stderr.len() == c4 + 1u64 && bg.reply.results[1].stderr[c4 - 1u64] == (0x33u8 ^ 0x33u8) && bg.reply.results[1].stderr[c4] == (0x33u8 ^ 0xccu8)
+        assert bg.reply.results[2].stdout.len() == 2u64 * c4 && bg.reply.results[2].stdout[c4 - 1u64] == (0x44u8 ^ 0x33u8) && bg.reply.results[2].stdout[2u64 * c4 - 1u64] == (0x44u8 ^ 0xaau8)
+    }
+}
+
+test "x64 send_packet_timed bounds writes on a stalled socket and restores blocking mode" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "blood-x64-timed")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+
+        let path: str = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.os.unix_listen(path, 1)?
+        defer std.os.close_quiet(move listener)
+        let stuck_client: std.os.Fd = std.os.unix_connect(path)?
+        defer std.os.close_quiet(move stuck_client)
+        let scfd = stuck_client.borrow().raw_fd()
+
+        // Oversize payloads fail before touching the socket or blocking mode.
+        let huge = std.bytes.Bytes.zeroed(blood.dev.MAX_PACKET_BYTES).into_vec()
+        assert send_fallback_reason(try send_packet_timed(scfd, huge, 100u64)).contains("dev packet too large")
+
+        // Sending 1 MiB (exceeding both Darwin 8 KiB and Linux default AF_UNIX buffers)
+        // to an unaccepted listener fails with the write deadline instead of hanging.
+        let stall_payload = std.bytes.Bytes.zeroed(1024u64 * 1024u64).into_vec()
+        let t0 = std.rt.monotonic_ns()
+        assert send_fallback_reason(try send_packet_timed(scfd, stall_payload, 100u64)) == "worker write deadline"
+        let elapsed_ms = (std.rt.monotonic_ns() - t0) / 1_000_000u64
+        assert elapsed_ms < 5_000u64
+
+        // `send_packet_timed` succeeds on a live socket and restores blocking mode for `receive`.
+        let live_path: str = std.path.join(root, "live")
+        let live_l: std.os.Fd = std.os.unix_listen(live_path, 1)?
+        defer std.os.close_quiet(move live_l)
+        let live_c: std.os.Fd = std.os.unix_connect(live_path)?
+        defer std.os.close_quiet(move live_c)
+        let live_s: std.os.Fd = std.os.unix_accept(live_l)?
+        defer std.os.close_quiet(move live_s)
+        let lcfd = live_c.borrow().raw_fd()
+        let lsfd = live_s.borrow().raw_fd()
+        send_packet_timed(lcfd, 4242u64, 1000u64)?
+        assert receive<u64>(lsfd, 1000i32)? == 4242u64
+        send(lsfd, true)?
+        assert receive<bool>(lcfd, 1000i32)?
+    }
+}
+
+priv fn assert_fd_blocking(fd: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let flags: i32 = std.os.Libc.fcntl(fd, std.os.F_GETFL, 0i32)?
+    assert (flags & std.os.O_NONBLOCK) == 0i32
+}
+
+priv fn x64_open_pair(path: str, listener: std.os.Fd) -> (i32, i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let client: std.os.Fd = std.os.unix_connect(path)?
+    let cfd: i32 = std.os.into_raw(move client)
+    let server: std.os.Fd = match (try std.os.unix_accept(listener)) {
+        .Ok(s) => s
+        .Err(e) => { std.sys.close_raw(cfd); fail e }
+    }
+    (cfd, std.os.into_raw(move server))
+}
+
+priv fn x64_shrink_sndbuf(fd: i32) needs { std.os.Libc } {
+    let sock: std.os.Fd = std.os.from_raw(fd)
+    let _ = try std.os.set_option(sock, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 4096i32)
+    let _ = std.os.into_raw(move sock)
+}
+
+test "x64 send_observed_reply enforces one shared deadline across full reply stream" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root: str = std.os.temp_dir("/tmp", "blood-x64-reply-dl")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path: str = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.os.unix_listen(path, 8)?
+        defer std.os.close_quiet(move listener)
+
+        let defaults = blood.dev.default_reply_limits()
+
+        // 1. Stalled reader filling the socket buffer during `send_case_heads_until`.
+        let (hc, hs) = x64_open_pair(path, listener)?
+        defer std.sys.close_raw(hc)
+        defer std.sys.close_raw(hs)
+        x64_shrink_sndbuf(hs)
+        let many_count: u64 = 16_384u64
+        let many_cases: Vec<blood.dev.WorkerCaseResult> = Vec.with_capacity(many_count)
+        let many_entered: Vec<u64> = Vec.with_capacity(many_count)
+        for i in 0u64..many_count {
+            many_cases.push(blood.dev.WorkerCaseResult {
+                status: -1i32,
+                stdout: [],
+                stderr: [],
+                timed_out: false,
+                elapsed_ms: 0x1122_3344_5566_7788u64 + i,
+                truncated: false,
+            })
+            many_entered.push(i)
+        }
+        let heads_seen = ObservedReply {
+            reply: blood.dev.WorkerReply { pid: 11u32, run_ns: 22u64, results: many_cases },
+            entered: many_entered,
+        }
+        let head_limits = blood.dev.ReplyLimits { chunk_bytes: 4096u64, head_chunk: 64u64, max_stream_bytes: std.sys.MAX_CAPTURE_BYTES }
+        let t1 = std.rt.monotonic_ns()
+        let r1 = try send_observed_reply_with_timeout(hs, heads_seen, head_limits, 64u64, 80u64)
+        assert (std.rt.monotonic_ns() - t1) / 1_000_000u64 < 5_000u64
+        assert send_fallback_reason(r1) == "worker write deadline"
+        assert_fd_blocking(hs)?
+        let got_h1: ObservedReplyHead = receive(hc, 1000i32)?
+        assert got_h1 is .Reply(_)
+
+        // 2. Stalled reader during `send_case_streams_until` (after head, case heads, entered).
+        let (sc, ss) = x64_open_pair(path, listener)?
+        defer std.sys.close_raw(sc)
+        defer std.sys.close_raw(ss)
+        x64_shrink_sndbuf(ss)
+        let stream_len: u64 = 2u64 * 1024u64 * 1024u64
+        let stream_seen = ObservedReply {
+            reply: blood.dev.WorkerReply {
+                pid: 33u32,
+                run_ns: 44u64,
+                results: [
+                    blood.dev.WorkerCaseResult {
+                        status: 0,
+                        stdout: std.bytes.Bytes.zeroed(stream_len).into_vec(),
+                        stderr: [],
+                        timed_out: false,
+                        elapsed_ms: 5u64,
+                        truncated: false,
+                    },
+                ],
+            },
+            entered: [77u64],
+        }
+        let t2 = std.rt.monotonic_ns()
+        let r2 = try send_observed_reply_with_timeout(ss, stream_seen, defaults, 64u64, 80u64)
+        assert (std.rt.monotonic_ns() - t2) / 1_000_000u64 < 5_000u64
+        assert send_fallback_reason(r2) == "worker write deadline"
+        assert_fd_blocking(ss)?
+        let got_h2: ObservedReplyHead = receive(sc, 1000i32)?
+        let .Reply(rh2) = got_h2 else { return assert false }
+        assert rh2.count == 1u64
+        let ch2 = blood.dev.receive_case_heads(sc, 1u64, 1000i32)?
+        assert ch2.len() == 1u64 && ch2[0].stdout_len == stream_len
+        let ent2: Vec<u64> = receive(sc, 1000i32)?
+        assert ent2 == [77u64]
+
+        // 3. Healthy live reader receives the full streamed reply (head + heads + entered + multi-chunk stdout/stderr).
+        let (lc, ls) = x64_open_pair(path, listener)?
+        let lc_closed = false
+        defer { if !lc_closed { std.sys.close_raw(lc) } }
+        defer std.sys.close_raw(ls)
+        let live_out = x64_marked_bytes(256u64 * 1024u64 + 17u64, 0x5au8)
+        let live_err = x64_marked_bytes(128u64 * 1024u64 + 3u64, 0xa5u8)
+        let live_seen = ObservedReply {
+            reply: blood.dev.WorkerReply {
+                pid: 55u32,
+                run_ns: 66u64,
+                results: [
+                    blood.dev.WorkerCaseResult { status: 0, stdout: live_out.clone(), stderr: [], timed_out: false, elapsed_ms: 1u64, truncated: false },
+                    blood.dev.WorkerCaseResult { status: 1, stdout: [], stderr: live_err.clone(), timed_out: false, elapsed_ms: 2u64, truncated: false },
+                    blood.dev.WorkerCaseResult { status: 0, stdout: [1u8, 2u8, 3u8], stderr: [4u8], timed_out: false, elapsed_ms: 3u64, truncated: false },
+                ],
+            },
+            entered: [10u64, 20u64, 30u64],
+        }
+        let live_limits = blood.dev.ReplyLimits { chunk_bytes: 16u64 * 1024u64, head_chunk: 2u64, max_stream_bytes: std.sys.MAX_CAPTURE_BYTES }
+        let (live_send_ok, live_got) = scope {
+            let t = fork { (try send_observed_reply_with_timeout(ls, live_seen, live_limits, 2u64, 5_000u64)).is_ok() }
+            let r = try receive_observed_reply_with(lc, 3u64, 5_000i32, live_limits)
+            if r is .Err { lc_closed = true; std.sys.close_raw(lc) }
+            (std.tasks.Task.join_ok(move t), r)
+        }
+        assert live_send_ok
+        assert_fd_blocking(ls)?
+        let .Ok(lg) = live_got else { return assert false }
+        assert lg.reply.pid == 55u32 && lg.reply.run_ns == 66u64 && lg.entered == [10u64, 20u64, 30u64]
+        assert lg.reply.results[0].stdout == live_out
+        assert lg.reply.results[1].stderr == live_err
+        assert lg.reply.results[2].stdout == [1u8, 2u8, 3u8] && lg.reply.results[2].stderr == [4u8]
+
+        // 4. Already-expired (0 ms) timeout fails cleanly without writing or blocking and restores blocking mode.
+        let (zc, zs) = x64_open_pair(path, listener)?
+        defer std.sys.close_raw(zc)
+        defer std.sys.close_raw(zs)
+        let small_seen = ObservedReply {
+            reply: blood.dev.WorkerReply { pid: 1u32, run_ns: 2u64, results: [] },
+            entered: [],
+        }
+        let t4 = std.rt.monotonic_ns()
+        let r4 = try send_observed_reply_with_timeout(zs, small_seen, defaults, 2u64, 0u64)
+        assert (std.rt.monotonic_ns() - t4) / 1_000_000u64 < 1_000u64
+        assert send_fallback_reason(r4) == "worker write deadline"
+        assert_fd_blocking(zs)?
+        assert !blood.dev.readable(zc, 0i32)
+
+        // 5. Slow trickle reader across `entered` witness batches cannot reset the shared deadline.
+        let (ec, es) = x64_open_pair(path, listener)?
+        let es_closed = false
+        defer std.sys.close_raw(ec)
+        defer { if !es_closed { std.sys.close_raw(es) } }
+        x64_shrink_sndbuf(es)
+        let trickle_count: u64 = 4096u64
+        let trickle_cases: Vec<blood.dev.WorkerCaseResult> = Vec.with_capacity(trickle_count)
+        let trickle_entered: Vec<u64> = Vec.with_capacity(trickle_count)
+        for i in 0u64..trickle_count {
+            trickle_cases.push(blood.dev.WorkerCaseResult {
+                status: 0,
+                stdout: [],
+                stderr: [],
+                timed_out: false,
+                elapsed_ms: 0u64,
+                truncated: false,
+            })
+            trickle_entered.push(0x1122_3344_5566_7788u64 + i)
+        }
+        let trickle_seen = ObservedReply {
+            reply: blood.dev.WorkerReply { pid: 88u32, run_ns: 99u64, results: trickle_cases },
+            entered: trickle_entered,
+        }
+        let t5 = std.rt.monotonic_ns()
+        let r5: Result<(), blood.dev.Fallback> = scope {
+            let reader = fork {
+                let _ = try receive<ObservedReplyHead>(ec, 2_000i32)
+                let _: Option<Vec<blood.dev.WorkerCaseHead>> = try blood.dev.receive_case_heads(ec, trickle_count, 2_000i32)
+                let got_entered: u64 = 0u64
+                while got_entered < trickle_count {
+                    let _ = blood.dev.readable(-1i32, 30i32)
+                    match (try receive<Vec<u64>>(ec, 2_000i32)) {
+                        .Ok(part) => {
+                            if part.len() == 0u64 { break }
+                            got_entered += part.len()
+                        }
+                        .Err(_) => break
+                    }
+                }
+            }
+            let r = try send_observed_reply_with_timeout(es, trickle_seen, defaults, 32u64, 120u64)
+            let blocking_ok = (try { assert_fd_blocking(es)?; true }).is_ok()
+            es_closed = true
+            std.sys.close_raw(es)
+            std.tasks.Task.join_ok(move reader)
+            if !blocking_ok { .Err(decline("blocking mode not restored")) } else { r }
+        }
+        let trickle_ms = (std.rt.monotonic_ns() - t5) / 1_000_000u64
+        assert trickle_ms < 2_000u64
+        assert send_fallback_reason(r5) == "worker write deadline"
+    }
+}
+
+test "try_evict_idle preserves replaced endpoint sidecars and sweeps missing endpoints" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys, std.sys.ProcSys } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-evict-safe")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let uid = std.os.current_euid() ?? 0u32
+        let sid = LocalSys.session(0)
+        let sock = "$dir/replaced"
+        let old_l = std.os.unix_listen(sock, 1)?
+        std.os.close_quiet(move old_l)
+        let old_ino = std.sys.stat_ino(std.os.lstat(sock)?)
+        let stale_meta = WorkerMeta { pid: 2147483646u32, uid, sid, start_ticks: 1u64, socket_ino: old_ino, cohort: blood.zero_hash(), last_used_ns: 1u64 }
+        let new_path = "$dir/replaced-new"
+        let new_l = std.os.unix_listen(new_path, 1)?
+        defer std.os.close_quiet(move new_l)
+        std.sys.Fs.rename(new_path, sock)?
+        let new_ino = std.sys.stat_ino(std.os.lstat(sock)?)
+        assert new_ino != old_ino
+        let busy_new = std.sys.Fs.open("$sock.busy", .ReadWriteCreateNoFollow)?
+        defer { std.sys.Fs.close(move busy_new) ?? () }
+        let new_meta = WorkerMeta { pid: 2147483646u32, uid, sid, start_ticks: 2u64, socket_ino: new_ino, cohort: blood.zero_hash(), last_used_ns: 2u64 }
+        write_worker_meta(sock, new_meta)
+        let before_meta = std.sys.Fs.read("$sock.meta") ?? return assert false
+        assert try_evict_idle(PoolEntry { sock: sock.clone(), meta: stale_meta }, uid, sid)
+        assert std.sys.Fs.exists(sock) ?? false
+        assert std.sys.Fs.exists("$sock.busy") ?? false
+        let after_meta = std.sys.Fs.read("$sock.meta") ?? return assert false
+        assert after_meta == before_meta
+        // Dead endpoint without busy file: swept without creating an empty busy file.
+        let dead_sock = "$dir/dead-nobusy"
+        let dead_l = std.os.unix_listen(dead_sock, 1)?
+        std.os.close_quiet(move dead_l)
+        let dead_ino = std.sys.stat_ino(std.os.lstat(dead_sock)?)
+        let dead_meta = WorkerMeta { pid: 2147483646u32, uid, sid, start_ticks: 1u64, socket_ino: dead_ino, cohort: blood.zero_hash(), last_used_ns: 1u64 }
+        write_worker_meta(dead_sock, dead_meta)
+        assert try_evict_idle(PoolEntry { sock: dead_sock.clone(), meta: dead_meta }, uid, sid)
+        assert !(std.sys.Fs.exists(dead_sock) ?? true)
+        assert !(std.sys.Fs.exists("$dead_sock.meta") ?? true)
+        assert !(std.sys.Fs.exists("$dead_sock.busy") ?? true)
+        // Endpoint already gone: stale meta and busy files are cleaned up.
+        let gone_sock = "$dir/gone"
+        let gone_meta = WorkerMeta { pid: 2147483646u32, uid, sid, start_ticks: 1u64, socket_ino: 987654321u64, cohort: blood.zero_hash(), last_used_ns: 1u64 }
+        write_worker_meta(gone_sock, gone_meta)
+        std.sys.Fs.write("$gone_sock.busy", std.bytes.of_str(""))?
+        assert try_evict_idle(PoolEntry { sock: gone_sock.clone(), meta: gone_meta }, uid, sid)
+        assert !(std.sys.Fs.exists("$gone_sock.meta") ?? true)
+        assert !(std.sys.Fs.exists("$gone_sock.busy") ?? true)
+        // Dead PID with a live socket inode and `.busy` exercises pidfd_open's ESRCH path.
+        let esrch_sock = "$dir/esrch"
+        let esrch_l = std.os.unix_listen(esrch_sock, 1)?
+        defer std.os.close_quiet(move esrch_l)
+        let esrch_ino = std.sys.stat_ino(std.os.lstat(esrch_sock)?)
+        let esrch_meta = WorkerMeta { pid: 2147483646u32, uid, sid, start_ticks: 1u64, socket_ino: esrch_ino, cohort: blood.zero_hash(), last_used_ns: 1u64 }
+        write_worker_meta(esrch_sock, esrch_meta)
+        std.sys.Fs.write("$esrch_sock.busy", std.bytes.of_str(""))?
+        assert try_evict_idle(PoolEntry { sock: esrch_sock.clone(), meta: esrch_meta }, uid, sid)
+        assert !(std.sys.Fs.exists(esrch_sock) ?? true)
+        assert !(std.sys.Fs.exists("$esrch_sock.meta") ?? true)
+        assert !(std.sys.Fs.exists("$esrch_sock.busy") ?? true)
+    }
+}
+
+test "read_worker_meta bounds size and rejects symlinks and directories" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-meta-bounds")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let uid = std.os.current_euid() ?? 0u32
+        let sid = LocalSys.session(0)
+        let sock = "$dir/valid"
+        let meta = WorkerMeta { pid: std.os.current_pid(), uid, sid, start_ticks: 1u64, socket_ino: 7u64, cohort: blood.zero_hash(), last_used_ns: 1u64 }
+        write_worker_meta(sock, meta)
+        let got = read_worker_meta("$sock.meta") ?? return assert false
+        assert got.pid == meta.pid && got.socket_ino == 7u64
+        let big_path = "$dir/big.meta"
+        std.sys.Fs.write(big_path, std.bytes.Bytes.zeroed(MAX_WORKER_META_BYTES + 1u64).into_vec())?
+        assert read_worker_meta(big_path) is .None
+        let link_path = "$dir/link.meta"
+        std.sys.Fs.symlink("$sock.meta", link_path)?
+        assert read_worker_meta(link_path) is .None
+        let dir_path = "$dir/dir.meta"
+        std.sys.Fs.create_dir_mode(dir_path, 0o700)?
+        assert read_worker_meta(dir_path) is .None
+        assert probe_worker_meta("$sock.meta") is .Valid
+        assert probe_worker_meta(big_path) is .Invalid
+        assert probe_worker_meta(link_path) is .Invalid
+        assert probe_worker_meta(dir_path) is .Invalid
+        assert probe_worker_meta("$dir/missing.meta") is .Invalid
+        let corrupt_path = "$dir/corrupt.meta"
+        std.sys.Fs.write(corrupt_path, std.bytes.of_str("not-a-meta"))?
+        assert probe_worker_meta(corrupt_path) is .Invalid
+        let bad_magic = WorkerMeta { magic: 0u32, version: META_VERSION, pid: std.os.current_pid(), uid, sid, start_ticks: 1u64, socket_ino: 7u64, cohort: blood.zero_hash(), last_used_ns: 1u64 }
+        write_worker_meta("$dir/bad-magic", bad_magic)
+        assert probe_worker_meta("$dir/bad-magic.meta") is .Invalid
+        let sm = "$dir/sock.meta"
+        let sl: std.os.Fd = std.os.unix_listen(sm, 1)?
+        defer std.os.close_quiet(move sl)
+        assert probe_worker_meta(sm) is .Invalid
+        let unreadable = "$dir/unreadable.meta"
+        write_worker_meta("$dir/unreadable", meta)
+        let ufd: std.os.Fd = std.os.open(unreadable, std.os.O_RDONLY, 0u32) ?? fail std.os.Errno { code: std.os.ENOENT }
+        defer {
+            let _ = try { std.os.fchmod(ufd.borrow().raw_fd(), 384u32)?; true } catch { std.os.Errno { .. } => false }
+            std.os.close_quiet(move ufd)
+        }
+        std.os.fchmod(ufd.borrow().raw_fd(), 0u32)?
+        let euid = std.os.current_euid() ?? 1u32
+        if euid != 0u32 {
+            assert probe_worker_meta(unreadable) is .Unknown
+            let (_, cap) = sweep_and_evict_in(dir, "$dir/keep", 4u64)
+            assert !cap
+            assert std.sys.Fs.exists(unreadable) ?? false
+        }
+    }
+}
+
+test "probe_worker_meta classifies mode-000 non-regular meta entries as Invalid" {
+    if !std.os.linux() { return }
+    if (std.os.current_euid() ?? 0u32) == 0u32 { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys, ChanTestPosix } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-meta-mode")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let d = "$dir/d.meta"
+        let f = "$dir/f.meta"
+        let s = "$dir/s.meta"
+        let r = "$dir/r.meta"
+        defer {
+            let _ = try { ChanTestPosix.chmod(d, 448u32)?; true } catch { std.os.Errno { .. } => false }
+            let _ = try { ChanTestPosix.chmod(f, 448u32)?; true } catch { std.os.Errno { .. } => false }
+            let _ = try { ChanTestPosix.chmod(s, 448u32)?; true } catch { std.os.Errno { .. } => false }
+            let _ = try { ChanTestPosix.chmod(r, 448u32)?; true } catch { std.os.Errno { .. } => false }
+        }
+        std.sys.Fs.create_dir_mode(d, 0o700)?
+        let _ = ChanTestPosix.mkfifo(f, 384u32)?
+        let sl: std.os.Fd = std.os.unix_listen(s, 1)?
+        std.os.close_quiet(move sl)
+        std.sys.Fs.write(r, std.bytes.of_str("not-a-meta"))?
+        let _ = ChanTestPosix.chmod(d, 0u32)?
+        let _ = ChanTestPosix.chmod(f, 0u32)?
+        let _ = ChanTestPosix.chmod(s, 0u32)?
+        let _ = ChanTestPosix.chmod(r, 0u32)?
+        assert probe_worker_meta(d) is .Invalid
+        assert probe_worker_meta(f) is .Invalid
+        assert probe_worker_meta(s) is .Invalid
+        assert probe_worker_meta(r) is .Unknown
+        let (ev_with_r, cap_with_r) = sweep_and_evict_in(dir, "$dir/keep", 2u64)
+        assert ev_with_r == 0u64 && !cap_with_r
+        assert !(std.sys.Fs.exists(f) ?? true)
+        assert !(std.sys.Fs.exists(s) ?? true)
+        assert std.sys.Fs.exists(r) ?? false
+        std.sys.Fs.remove(r)?
+        let (ev_irregular, cap_irregular) = sweep_and_evict_in(dir, "$dir/keep", 1u64)
+        assert ev_irregular == 0u64 && cap_irregular
+        assert std.sys.Fs.exists(d) ?? false
+    }
+}
+
+test "read_worker_meta rejects a valid header padded past the size bound" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-meta-oversize")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let uid = std.os.current_euid() ?? 0u32
+        let sid = LocalSys.session(0)
+        let meta = WorkerMeta { pid: std.os.current_pid(), uid, sid, start_ticks: 1u64, socket_ino: 9u64, cohort: blood.zero_hash(), last_used_ns: 1u64 }
+        let encoded = blood.dev.encode(meta)
+        let exact: Vec<u8> = []
+        exact.push_bytes(encoded.view_of())
+        let exact_path = "$dir/exact.meta"
+        std.sys.Fs.write(exact_path, exact)?
+        let got = read_worker_meta(exact_path) ?? return assert false
+        assert got.pid == meta.pid && got.socket_ino == 9u64
+        let padded: Vec<u8> = []
+        padded.push_bytes(encoded.view_of())
+        while padded.len() <= MAX_WORKER_META_BYTES { padded.push_byte(0u8) }
+        assert padded.len() == MAX_WORKER_META_BYTES + 1u64
+        let padded_path = "$dir/padded.meta"
+        std.sys.Fs.write(padded_path, padded)?
+        assert read_worker_meta(padded_path) is .None
+    }
+}
+
+test "dial_attempt classifies a full worker backlog as Busy and restores blocking mode" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, LocalSys, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-dial")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let full_path = "$dir/full"
+        let full_l = std.os.unix_listen(full_path, 1)?
+        defer std.os.close_quiet(move full_l)
+        let held: Vec<i32> = []
+        defer { for i in 0u64..held.len() { std.os.close_quiet(std.os.from_raw(held[i])) } }
+        let full = false
+        for _ in 0u64..32u64 {
+            match (try std.os.unix_connect_nonblocking(full_path)) {
+                .Ok(cfd) => held.push(std.os.into_raw(move cfd))
+                .Err(err) => {
+                    if err.code == std.os.EAGAIN || err.code == std.os.EINPROGRESS { full = true; break }
+                    if err.code == std.os.ECONNREFUSED { continue }
+                    fail err
+                }
+            }
+        }
+        assert full
+        let t0 = std.rt.monotonic_ns()
+        assert blood.dev.dial_worker_attempt(full_path) is .Busy
+        assert (std.rt.monotonic_ns() - t0) / 1_000_000u64 < 1_000u64
+        let live_path = "$dir/live"
+        let live_l = std.os.unix_listen(live_path, 1)?
+        defer std.os.close_quiet(move live_l)
+        let .Connected(fd) = blood.dev.dial_worker_attempt(live_path) else { return assert false }
+        defer std.sys.close_raw(fd)
+        assert_fd_blocking(fd)?
+    }
+}
+
+test "pool cap refuses spawning when live or mid-spawn workers fill every slot" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys, RunSys, std.sys.ProcSys } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-cap")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let uid = std.os.current_euid() ?? 0u32
+        let sid = LocalSys.session(0)
+        let (pid, sock) = spawn_sleeper(dir, "w0", 100u64, uid, sid)?
+        defer stop_and_reap(pid)
+        let hold = std.sys.Fs.open("$sock.busy", .ReadWriteCreateNoFollow)?
+        defer { std.sys.Fs.close(move hold) ?? () }
+        std.sys.Fs.lock(hold, .Exclusive)?
+        // Busy worker cannot be evicted; cap 1 leaves no room for a second resident supervisor.
+        assert evict_lru_in(dir, "$dir/keep", 1u64) == 0u64
+        let (evicted_one, cap_one) = sweep_and_evict_in(dir, "$dir/keep", 1u64)
+        assert evicted_one == 0u64 && !cap_one
+        let (evicted_two, cap_two) = sweep_and_evict_in(dir, "$dir/keep", 2u64)
+        assert evicted_two == 0u64 && cap_two
+        // A live pre-`.meta` listener consumes a slot even without `.meta` or `.lock`.
+        let spawn_sock = "$dir/spawning"
+        let spawn_l = std.os.unix_listen(spawn_sock, 1)?
+        defer std.os.close_quiet(move spawn_l)
+        let (evicted_spawn, cap_spawn) = sweep_and_evict_in(dir, "$dir/keep", 2u64)
+        assert evicted_spawn == 0u64 && !cap_spawn
+        let (evicted_three, cap_three) = sweep_and_evict_in(dir, "$dir/keep", 3u64)
+        assert evicted_three == 0u64 && cap_three
+    }
+}
+
+test "worker inode validation fails closed on missing or mismatched inode without unlinking endpoint" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-ino")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let path = "$dir/endpoint"
+        let listener = std.os.unix_listen(path, 1)?
+        defer std.os.close_quiet(move listener)
+        let ino = std.sys.stat_ino(std.os.lstat(path)?)
+        let keeper = std.sys.Fs.open("$path.busy", .ReadWriteCreateNoFollow)?
+        defer { std.sys.Fs.close(move keeper) ?? () }
+        let wrong = ino + 1u64
+        assert (try verified_worker_ino(path, "")) is .Err
+        assert (try verified_worker_ino("$dir/does-not-exist", "123")) is .Err
+        assert (try verified_worker_ino(path, "not-a-number")) is .Err
+        assert (try verified_worker_ino(path, "${wrong}")) is .Err
+        let ok = match (try verified_worker_ino(path, "${ino}")) {
+            .Ok(got) => got == ino
+            .Err(_) => false
+        }
+        assert ok
+        assert std.sys.Fs.exists(path) ?? false
+        assert std.sys.Fs.exists("$path.busy") ?? false
+    }
+}
+
+test "cold-start listener counts as live and pins an eviction slot ahead of idle workers" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys, RunSys, std.sys.ProcSys } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-coldstart")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let uid = std.os.current_euid() ?? 0u32
+        let sid = LocalSys.session(0)
+        // A cold-starting worker released `.lock` before writing `.meta`, but its listener is live.
+        let pending = "$dir/pending"
+        let pending_l = std.os.unix_listen(pending, 1)?
+        defer std.os.close_quiet(move pending_l)
+        let (swept_none, cap_one) = sweep_and_evict_in(dir, "$dir/keep", 1u64)
+        assert swept_none == 0u64 && !cap_one
+        let (cap_two_evicted, cap_two) = sweep_and_evict_in(dir, "$dir/keep", 2u64)
+        assert cap_two_evicted == 0u64 && cap_two
+        let (pid, sock) = spawn_sleeper(dir, "idle", 100u64, uid, sid)?
+        defer stop_and_reap(pid)
+        // Pin the idle worker's `.busy` so the over-cap probe observes the full pool without evicting.
+        let hold = std.sys.Fs.open("$sock.busy", .ReadWriteCreateNoFollow)?
+        defer { std.sys.Fs.close(move hold) ?? () }
+        std.sys.Fs.lock(hold, .Exclusive)?
+        let (full_evicted, full_cap) = sweep_and_evict_in(dir, "$dir/keep", 2u64)
+        assert full_evicted == 0u64 && !full_cap
+        let (three_evicted, three_cap) = sweep_and_evict_in(dir, "$dir/keep", 3u64)
+        assert three_evicted == 0u64 && three_cap
+        std.sys.Fs.lock(hold, .Unlock)?
+        // Cap 2 leaves one slot for `keep`, so the pinned pre-`.meta` listener consumes the other
+        // and the idle same-session worker is evicted while `pending` stays intact.
+        assert evict_lru_in(dir, "$dir/keep", 2u64) == 1u64
+        assert std.sys.Fs.exists(pending) ?? false
+        assert !(std.sys.Fs.exists("$sock.meta") ?? true)
+        let (after_one_ev, after_one_cap) = sweep_and_evict_in(dir, "$dir/keep", 1u64)
+        assert after_one_ev == 0u64 && !after_one_cap
+        let (after_evicted, after_cap) = sweep_and_evict_in(dir, "$dir/keep", 2u64)
+        assert after_evicted == 0u64 && after_cap
+    }
+}
+
+test "retire_own_endpoint serializes sidecar cleanup behind the endpoint lock" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-retire")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let uid = std.os.current_euid() ?? 0u32
+        let sid = LocalSys.session(0)
+        let sock = "$dir/ep"
+        let old_l = std.os.unix_listen(sock, 1)?
+        defer std.os.close_quiet(move old_l)
+        let old_ino = std.sys.stat_ino(std.os.lstat(sock)?)
+        let meta = WorkerMeta { pid: std.os.current_pid(), uid, sid, start_ticks: 1u64, socket_ino: old_ino, cohort: blood.zero_hash(), last_used_ns: 1u64 }
+        write_worker_meta(sock, meta)
+        std.sys.Fs.write("$sock.busy", std.bytes.of_str(""))?
+        let lock = std.sys.Fs.open("$sock.lock", .ReadWriteCreateNoFollow)?
+        defer { std.sys.Fs.close(move lock) ?? () }
+        std.sys.Fs.lock(lock, .Exclusive)?
+        // Held `.lock`: unlink only our own inode, preserving sidecars for the lock holder.
+        retire_own_endpoint(sock, old_ino)
+        assert !(std.sys.Fs.exists(sock) ?? true)
+        assert std.sys.Fs.exists("$sock.meta") ?? false
+        assert std.sys.Fs.exists("$sock.busy") ?? false
+        // A replacement bound while the lock is held keeps its socket and sidecars untouched.
+        let new_l = std.os.unix_listen(sock, 1)?
+        defer std.os.close_quiet(move new_l)
+        let new_ino = std.sys.stat_ino(std.os.lstat(sock)?)
+        assert new_ino != old_ino
+        retire_own_endpoint(sock, old_ino)
+        assert std.sys.Fs.exists(sock) ?? false
+        assert std.sys.Fs.exists("$sock.meta") ?? false
+        assert std.sys.Fs.exists("$sock.busy") ?? false
+        // Once the lock is released, retiring the matching inode removes socket and both sidecars.
+        std.sys.Fs.lock(lock, .Unlock)?
+        retire_own_endpoint(sock, new_ino)
+        assert !(std.sys.Fs.exists(sock) ?? true)
+        assert !(std.sys.Fs.exists("$sock.meta") ?? true)
+        assert !(std.sys.Fs.exists("$sock.busy") ?? true)
+    }
+}
+
+test "worker pool probes fail closed on indeterminate listeners and missing directories" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-probe")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let live = "$dir/live"
+        let live_l = std.os.unix_listen(live, 1)?
+        defer std.os.close_quiet(move live_l)
+        // A socket path past UNIX_PATH_MAX makes the non-blocking listener probe indeterminate.
+        let long_name = std.text.repeat("p", 120u64)
+        let long_sock = "$dir/$long_name"
+        std.sys.Fs.rename(live, long_sock)?
+        let (evicted, has_cap) = sweep_and_evict_in(dir, "$dir/keep", 2u64)
+        assert evicted == 0u64 && !has_cap
+        assert std.sys.Fs.exists(long_sock) ?? false
+        assert evict_lru_in(dir, "$dir/keep", 0u64) == 0u64
+        assert std.sys.Fs.exists(long_sock) ?? false
+        let (zero_evicted, zero_cap) = sweep_and_evict_in(dir, "$dir/keep", 0u64)
+        assert zero_evicted == 0u64 && zero_cap
+        let (missing_evicted, missing_cap) = sweep_and_evict_in("$dir/missing", "$dir/keep", 2u64)
+        assert missing_evicted == 0u64 && !missing_cap
+        assert evict_lru_in("$dir/missing", "$dir/keep", 2u64) == 0u64
+    }
+}
+
+/// Fails the first `Fs.lock` with `WouldBlock` (consuming `marker`) while keeping `native_fd` live.
+priv layer BusyOnceFs(marker: str): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if std.sys.Fs.exists(marker) ?? false {
+            std.sys.Fs.remove(marker)?
+            fail std.sys.io(.WouldBlock, "")
+        }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+test "acquire_worker_busy requires existing file, exposes raw_fd, and bounds contention" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-busy-lock")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let busy_path = "$dir/w.busy"
+        match (try acquire_worker_busy(busy_path, 0u64)) {
+            .Ok(lk) => { blood.host.Lock.release(move lk); assert false }
+            .Err(_) => ()
+        }
+        assert !(std.sys.Fs.exists(busy_path) ?? true)
+        {
+            let dfd = blood.dev.open_private_dir(dir)?
+            defer std.os.DirFd.close_quiet(move dfd)
+            std.os.close_quiet(blood.host.open_private_rw_at(dfd, "w.busy")?)
+        }
+        let want_ino = std.sys.stat_ino(std.os.lstat(busy_path)?)
+        // `std.i64.MAX` ms overflows `std.time.millis` if saturation is dropped.
+        let first = acquire_worker_busy(busy_path, std.i64.MAX.to_u64())?
+        let .Some(rfd) = first.raw_fd() else {
+            blood.host.Lock.release(move first); assert false; return
+        }
+        assert rfd >= 0i32
+        {
+            let view_fd: std.os.Fd = std.os.from_raw(rfd)
+            let got_st = (try view_fd.fstat()).ok()
+            let _ = std.os.into_raw(move view_fd)
+            assert got_st is .Some(st) && std.sys.stat_ino(st) == want_ino
+        }
+        let started = std.sys.Clock.now()
+        match (try acquire_worker_busy(busy_path, 40u64)) {
+            .Ok(lk) => { blood.host.Lock.release(move lk); assert false }
+            .Err(blood.dev.Fallback { reason }) => assert reason.contains("timeout")
+        }
+        let elapsed = std.sys.Clock.now() - started
+        assert elapsed >= 40_000_000u64 && elapsed < 2_000_000_000u64
+        let zero_start = std.sys.Clock.now()
+        match (try acquire_worker_busy(busy_path, 0u64)) {
+            .Ok(lk) => { blood.host.Lock.release(move lk); assert false }
+            .Err(blood.dev.Fallback { reason }) => assert reason.contains("timeout")
+        }
+        assert std.sys.Clock.now() - zero_start < 500_000_000u64
+        blood.host.Lock.release(move first)
+        // `std.u64.MAX` must retry across `WouldBlock`, not wrap negative in `to_i64()`.
+        let marker = "$dir/once"
+        std.sys.Fs.write(marker, std.bytes.of_str("1"))?
+        let retried = provide { BusyOnceFs(marker.clone()) } {
+            acquire_worker_busy(busy_path, std.u64.MAX)?
+        }
+        blood.host.Lock.release(move retried)
+        assert !(std.sys.Fs.exists(marker) ?? true)
+    }
+}
+
+test "dead socket with a held lock is swept instead of pinning a pool slot" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-dead-lock")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let dead_sock = "$dir/dead"
+        let dead_l = std.os.unix_listen(dead_sock, 1)?
+        std.os.close_quiet(move dead_l)
+        let held = std.sys.Fs.open("$dead_sock.lock", .ReadWriteCreateNoFollow)?
+        defer { std.sys.Fs.close(move held) ?? () }
+        std.sys.Fs.lock(held, .Exclusive)?
+        assert evict_lru_in(dir, "$dir/keep", 1u64) == 0u64
+        assert !(std.sys.Fs.exists(dead_sock) ?? true)
+        assert std.sys.Fs.exists("$dead_sock.lock") ?? false
+        let (evicted, has_cap) = sweep_and_evict_in(dir, "$dir/keep", 1u64)
+        assert evicted == 0u64 && has_cap
+    }
+}
+
+test "cap zero preserves idle workers while sweeping only unlocked orphan busy files" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys, RunSys, std.sys.ProcSys } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-orphan-busy")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let uid = std.os.current_euid() ?? 0u32
+        let sid = LocalSys.session(0)
+        let (pid, sock) = spawn_sleeper(dir, "idle", 100u64, uid, sid)?
+        defer stop_and_reap(pid)
+        let dead_busy = "$dir/dead.busy"
+        std.sys.Fs.write(dead_busy, std.bytes.of_str(""))?
+        let held_busy = "$dir/held.busy"
+        std.sys.Fs.write(held_busy, std.bytes.of_str(""))?
+        let held = std.sys.Fs.open(held_busy, .ReadWriteCreateNoFollow)?
+        defer { std.sys.Fs.close(move held) ?? () }
+        std.sys.Fs.lock(held, .Exclusive)?
+        let target = "$dir/link-target"
+        std.sys.Fs.write(target, std.bytes.of_str("keep"))?
+        let link_busy = "$dir/link.busy"
+        std.sys.Fs.symlink(target, link_busy)?
+        assert evict_lru_in(dir, "$dir/keep", 0u64) == 0u64
+        assert !pid_gone(pid)
+        assert std.sys.Fs.exists("$sock.meta") ?? false
+        assert !(std.sys.Fs.exists(dead_busy) ?? true)
+        assert std.sys.Fs.exists(held_busy) ?? false
+        assert std.sys.Fs.exists(link_busy) ?? false
+        assert std.sys.Fs.exists(target) ?? false
+    }
+}
+
+test "stale meta with mismatched inode does not hide a live replacement listener" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-stale-meta")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let uid = std.os.current_euid() ?? 0u32
+        let sid = LocalSys.session(0)
+        let old_sock = "$dir/keep"
+        let old_l = std.os.unix_listen(old_sock, 1)?
+        defer std.os.close_quiet(move old_l)
+        let old_ino = std.sys.stat_ino(std.os.lstat(old_sock)?)
+        let live_sock = "$dir/slot"
+        let stale_meta = WorkerMeta { pid: 2147483646u32, uid, sid, start_ticks: 1u64, socket_ino: old_ino, cohort: blood.zero_hash(), last_used_ns: 1u64 }
+        {
+            let live_l = std.os.unix_listen(live_sock, 1)?
+            defer std.os.close_quiet(move live_l)
+            write_worker_meta(live_sock, stale_meta)
+            let (evicted, has_cap) = sweep_and_evict_in(dir, "$dir/keep", 1u64)
+            assert evicted == 0u64 && !has_cap
+            assert std.sys.Fs.exists("$live_sock.meta") ?? false
+            assert std.sys.Fs.exists(live_sock) ?? false
+            let (evicted_two, cap_two) = sweep_and_evict_in(dir, "$dir/keep", 2u64)
+            assert evicted_two == 0u64 && cap_two
+        }
+        let (evicted_dead, has_cap_dead) = sweep_and_evict_in(dir, "$dir/keep", 1u64)
+        assert evicted_dead == 0u64 && has_cap_dead
+        assert !(std.sys.Fs.exists(live_sock) ?? true)
+        assert !(std.sys.Fs.exists("$live_sock.meta") ?? true)
+    }
+}
+
+test "evict_lru_in preserves replaced live socket and sweeps replaced dead socket safely" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-replaced-evict")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let uid = std.os.current_euid() ?? 0u32
+        let sid = LocalSys.session(0)
+        // Stale `.meta` names a closed old inode while a live replacement owns the path.
+        let live_path = "$dir/replaced-live"
+        let old_live = std.os.unix_listen(live_path, 1)?
+        std.os.close_quiet(move old_live)
+        let old_ino = std.sys.stat_ino(std.os.lstat(live_path)?)
+        let live_new = "$dir/replaced-live-new"
+        let live_l = std.os.unix_listen(live_new, 1)?
+        defer std.os.close_quiet(move live_l)
+        std.sys.Fs.rename(live_new, live_path)?
+        assert std.sys.stat_ino(std.os.lstat(live_path)?) != old_ino
+        let stale_live = WorkerMeta { pid: 2147483646u32, uid, sid, start_ticks: 1u64, socket_ino: old_ino, cohort: blood.zero_hash(), last_used_ns: 1u64 }
+        write_worker_meta(live_path, stale_live)
+        std.sys.Fs.write("$live_path.busy", std.bytes.of_str(""))?
+        let stale_bytes = std.sys.Fs.read("$live_path.meta") ?? return assert false
+        assert evict_lru_in(dir, "$dir/keep", 4u64) == 0u64
+        assert std.sys.Fs.exists(live_path) ?? false
+        assert std.sys.Fs.exists("$live_path.busy") ?? false
+        let kept_meta = std.sys.Fs.read("$live_path.meta") ?? return assert false
+        assert kept_meta == stale_bytes
+        let (evicted_one, cap_one) = sweep_and_evict_in(dir, "$dir/keep", 1u64)
+        assert evicted_one == 0u64 && !cap_one
+        let (evicted_two, cap_two) = sweep_and_evict_in(dir, "$dir/keep", 2u64)
+        assert evicted_two == 0u64 && cap_two
+        // Stale `.meta` names a closed old inode while a dead replacement owns the path.
+        let dead_path = "$dir/replaced-dead"
+        let old_dead = std.os.unix_listen(dead_path, 1)?
+        std.os.close_quiet(move old_dead)
+        let dead_old_ino = std.sys.stat_ino(std.os.lstat(dead_path)?)
+        let dead_new = "$dir/replaced-dead-new"
+        let dead_l = std.os.unix_listen(dead_new, 1)?
+        std.os.close_quiet(move dead_l)
+        std.sys.Fs.rename(dead_new, dead_path)?
+        assert std.sys.stat_ino(std.os.lstat(dead_path)?) != dead_old_ino
+        let stale_dead = WorkerMeta { pid: 2147483646u32, uid, sid, start_ticks: 1u64, socket_ino: dead_old_ino, cohort: blood.zero_hash(), last_used_ns: 1u64 }
+        write_worker_meta(dead_path, stale_dead)
+        std.sys.Fs.write("$dead_path.busy", std.bytes.of_str(""))?
+        assert evict_lru_in(dir, "$dir/keep", 4u64) == 0u64
+        assert !(std.sys.Fs.exists(dead_path) ?? true)
+        assert !(std.sys.Fs.exists("$dead_path.meta") ?? true)
+        assert !(std.sys.Fs.exists("$dead_path.busy") ?? true)
+        assert std.sys.Fs.exists(live_path) ?? false
+    }
+}
+
+test "try_evict_idle evicts live worker without busy and rejects symlinked busy" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys, RunSys, std.sys.ProcSys } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-busy-edge")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let uid = std.os.current_euid() ?? 0u32
+        let sid = LocalSys.session(0)
+        // A live pre-`.busy` worker creates `.busy` only to evict it, then removes all sidecars.
+        let (pid, sock) = spawn_sleeper(dir, "nobusy", 100u64, uid, sid)?
+        defer stop_and_reap(pid)
+        let meta = read_worker_meta("$sock.meta") ?? fail std.os.Errno { code: std.os.ESRCH }
+        assert try_evict_idle(PoolEntry { sock: sock.clone(), meta }, uid, sid)
+        assert !(std.sys.Fs.exists(sock) ?? true)
+        assert !(std.sys.Fs.exists("$sock.meta") ?? true)
+        assert !(std.sys.Fs.exists("$sock.busy") ?? true)
+        assert proc_stat_info(pid.to_u32()) is .None
+        // A symlinked `.busy` is refused before signaling the live worker.
+        let (sym_pid, sym_sock) = spawn_sleeper(dir, "symbusy", 200u64, uid, sid)?
+        defer stop_and_reap(sym_pid)
+        let target = "$dir/busy-target"
+        std.sys.Fs.write(target, std.bytes.of_str("keep"))?
+        std.sys.Fs.symlink(target, "$sym_sock.busy")?
+        let sym_meta = read_worker_meta("$sym_sock.meta") ?? fail std.os.Errno { code: std.os.ESRCH }
+        assert !try_evict_idle(PoolEntry { sock: sym_sock.clone(), meta: sym_meta }, uid, sid)
+        assert proc_stat_info(sym_pid.to_u32()) is .Some
+        assert std.sys.Fs.exists(sym_sock) ?? false
+        assert std.sys.Fs.exists("$sym_sock.meta") ?? false
+        assert std.sys.Fs.exists("$sym_sock.busy") ?? false
+        assert std.sys.Fs.exists(target) ?? false
+    }
+}
+
+test "evict_lru_in cap zero sweeps dead orphan beside live worker without eviction" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys, RunSys, std.sys.ProcSys } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-zero-orphan")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let uid = std.os.current_euid() ?? 0u32
+        let sid = LocalSys.session(0)
+        let (pid, sock) = spawn_sleeper(dir, "live", 100u64, uid, sid)?
+        defer stop_and_reap(pid)
+        let orphan = "$dir/orphan"
+        let orphan_l = std.os.unix_listen(orphan, 1)?
+        std.os.close_quiet(move orphan_l)
+        std.sys.Fs.write("$orphan.busy", std.bytes.of_str(""))?
+        assert evict_lru_in(dir, "$dir/keep", 0u64) == 0u64
+        assert proc_stat_info(pid.to_u32()) is .Some
+        assert std.sys.Fs.exists(sock) ?? false
+        assert std.sys.Fs.exists("$sock.meta") ?? false
+        assert !(std.sys.Fs.exists(orphan) ?? true)
+        assert !(std.sys.Fs.exists("$orphan.meta") ?? true)
+        assert !(std.sys.Fs.exists("$orphan.busy") ?? true)
+    }
+}
+
+test "pidfd_open and pidfd_send_signal report ESRCH for dead PIDs" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, PidfdSys, LocalSys, RunSys, std.sys.SystemFs, std.sys.ProcSys } {
+        let self_fd = match (pidfd_open_for(std.os.current_pid())) {
+            .Ok(fd) => fd,
+            .Err(e) => {
+                if e.code == std.os.ENOSYS || e.code == std.os.EPERM { return }
+                return assert false
+            }
+        }
+        defer std.sys.close_raw(self_fd)
+        assert self_fd >= 0i32
+        match (send_pidfd_sig(self_fd, 0i32)) {
+            .Ok(_) => ()
+            .Err(e) => {
+                if e.code == std.os.ENOSYS || e.code == std.os.EPERM { return }
+                return assert false
+            }
+        }
+        let dead_code: i32 = match (pidfd_open_for(2147483646u32)) {
+            .Ok(fd) => { std.sys.close_raw(fd); 0i32 },
+            .Err(e) => e.code,
+        }
+        assert dead_code == std.os.ESRCH
+        let dir = std.os.temp_dir("/tmp", "blood-x64-pidfd")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let uid = std.os.current_euid() ?? 0u32
+        let sid = LocalSys.session(0)
+        let (pid, _) = spawn_sleeper(dir, "w0", 100u64, uid, sid)?
+        let child_pfd = match (pidfd_open_for(pid.to_u32())) {
+            .Ok(fd) => fd,
+            .Err(e) => {
+                stop_and_reap(pid)
+                if e.code == std.os.ENOSYS || e.code == std.os.EPERM { return }
+                return assert false
+            }
+        }
+        defer std.sys.close_raw(child_pfd)
+        stop_and_reap(pid)
+        match (send_pidfd_sig(child_pfd, 0i32)) {
+            .Ok(_) => return assert false,
+            .Err(e) => assert e.code == std.os.ESRCH,
+        }
+    }
+}
+
+test "wait_worker_stopped saturates huge timeouts on absent and exited processes" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.ProcSys, RunSys } {
+        assert wait_worker_stopped(0u32, 0u64, std.u64.MAX)
+        assert wait_worker_stopped(1u32, 0u64, std.u64.MAX)
+        assert wait_worker_stopped(2147483648u32, 0u64, std.u64.MAX)
+        let pid = RunSys.fork_child()?
+        if pid == 0 { std.sys.ProcSys._exit(0) }
+        stop_and_reap(pid)
+        let t0 = std.rt.monotonic_ns()
+        assert wait_worker_stopped(pid.to_u32(), 1u64, std.u64.MAX)
+        assert (std.rt.monotonic_ns() - t0) / 1_000_000u64 < 1_000u64
+    }
+}
+
+priv layer StubEvictSignals: EvictSignals {
+    fn send(pidfd: i32, pid: i32, sig: i32, allow_pid_fallback: bool) -> SigOutcome {
+        let _ = (pidfd, allow_pid_fallback)
+        if sig == std.os.SIGTERM || pid < 0 { .Sent } else { .Failed }
+    }
+}
+
+test "failed worker termination keeps sidecars and returns Failed on retry" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys, RunSys, std.sys.ProcSys, StubEvictSignals } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-failed-evict")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let uid = std.os.current_euid() ?? 0u32
+        let sid = LocalSys.session(0)
+        let (pid, sock) = spawn_sleeper(dir, "live", 100u64, uid, sid)?
+        defer stop_and_reap(pid)
+        let busy_path = "$sock.busy"
+        std.sys.Fs.write(busy_path, std.bytes.of_str(""))?
+        let meta = read_worker_meta("$sock.meta") ?? fail std.os.Errno { code: std.os.ESRCH }
+        let first = try_evict_with_signaler(PoolEntry { sock: sock.clone(), meta }, uid, sid, 1u64, 1u64)
+        assert first is .Failed
+        assert std.sys.Fs.exists(sock) ?? false
+        assert std.sys.Fs.exists("$sock.meta") ?? false
+        assert std.sys.Fs.exists(busy_path) ?? false
+        let retried = try_evict_with_signaler(PoolEntry { sock: sock.clone(), meta }, uid, sid, 1u64, 1u64)
+        assert retried is .Failed
+        assert std.sys.Fs.exists(sock) ?? false
+        assert std.sys.Fs.exists("$sock.meta") ?? false
+        assert std.sys.Fs.exists(busy_path) ?? false
+        assert !pid_gone(pid)
+    }
+}
+
+test "try_evict_with_signaler classifies busy, failed, and invalid-pid endpoints" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys, std.sys.ProcSys } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-evict-outcome")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let uid = std.os.current_euid() ?? 0u32
+        let sid = LocalSys.session(0)
+        let meta = WorkerMeta { pid: 0u32, uid, sid, start_ticks: 1u64, socket_ino: 11u64, cohort: blood.zero_hash(), last_used_ns: 1u64 }
+        // Invalid PID guard retires and returns Evicted before calling pidfd_open or signaling.
+        let invalid = "$dir/invalid"
+        write_worker_meta(invalid, meta)
+        std.sys.Fs.write("$invalid.busy", std.bytes.of_str(""))?
+        let invalid_outcome = provide { LiveEvictSignals } { try_evict_with_signaler(PoolEntry { sock: invalid.clone(), meta }, uid, sid, 1u64, 1u64) }
+        assert invalid_outcome is .Evicted
+        assert !(std.sys.Fs.exists("$invalid.meta") ?? true)
+        assert !(std.sys.Fs.exists("$invalid.busy") ?? true)
+        // Exclusively locked `.busy` classifies Busy and preserves sidecars.
+        let locked = "$dir/locked"
+        let locked_meta = WorkerMeta { pid: 0u32, uid, sid, start_ticks: 1u64, socket_ino: 12u64, cohort: blood.zero_hash(), last_used_ns: 1u64 }
+        write_worker_meta(locked, locked_meta)
+        let hold = std.sys.Fs.open("$locked.busy", .ReadWriteCreateNoFollow)?
+        defer { std.sys.Fs.close(move hold) ?? () }
+        std.sys.Fs.lock(hold, .Exclusive)?
+        let locked_outcome = provide { LiveEvictSignals } { try_evict_with_signaler(PoolEntry { sock: locked.clone(), meta: locked_meta }, uid, sid, 1u64, 1u64) }
+        assert locked_outcome is .Busy
+        assert std.sys.Fs.exists("$locked.meta") ?? false
+        // Symlinked `.busy` classifies Failed and preserves sidecars.
+        let linked = "$dir/linked"
+        let linked_meta = WorkerMeta { pid: 0u32, uid, sid, start_ticks: 1u64, socket_ino: 13u64, cohort: blood.zero_hash(), last_used_ns: 1u64 }
+        write_worker_meta(linked, linked_meta)
+        let target = "$dir/busy-target"
+        std.sys.Fs.write(target, std.bytes.of_str("keep"))?
+        std.sys.Fs.symlink(target, "$linked.busy")?
+        let linked_outcome = provide { LiveEvictSignals } { try_evict_with_signaler(PoolEntry { sock: linked.clone(), meta: linked_meta }, uid, sid, 1u64, 1u64) }
+        assert linked_outcome is .Failed
+        assert std.sys.Fs.exists("$linked.meta") ?? false
+        assert std.sys.Fs.exists("$linked.busy") ?? false
+        // Retiring an already-unlinked socket still sweeps `.meta`/`.busy` sidecars (`ENOENT`).
+        let gone = "$dir/gone"
+        write_worker_meta(gone, linked_meta)
+        std.sys.Fs.write("$gone.busy", std.bytes.of_str(""))?
+        retire_stale_endpoint(gone, 999u64)
+        assert !(std.sys.Fs.exists("$gone.meta") ?? true)
+        assert !(std.sys.Fs.exists("$gone.busy") ?? true)
+    }
+}
+
+test "shared dev helpers bound reply send budget, idle deadline, and child reap" {
+    assert blood.dev.reply_send_ms(2u64) == 25_000u64
+    assert blood.dev.reply_send_ms(3u64) == 35_000u64
+    let max_phases = (std.u64.MAX - 5_000u64) / 10_000u64
+    assert blood.dev.reply_send_ms(max_phases) == max_phases * 10_000u64 + 5_000u64
+    assert blood.dev.reply_send_ms(max_phases + 1u64) == std.u64.MAX
+    assert blood.dev.reply_send_ms(std.u64.MAX) == std.u64.MAX
+    provide { std.sys.ProcSys } {
+        let started = std.rt.monotonic_ns()
+        assert blood.dev.reap_pid_bounded(-1i32, 10u64) is .None
+        assert std.rt.monotonic_ns() - started < 200_000_000u64
+    }
+    let (first, deadline) = blood.dev.remaining_idle_ms_at(1_000_000_000u64, .None, 50i32)
+    assert first == 50i32
+    let .Some(dl) = deadline else { return assert false }
+    assert dl == 1_050_000_000u64
+    let (shrunk, kept) = blood.dev.remaining_idle_ms_at(1_010_000_000u64, deadline, 50i32)
+    assert shrunk == 40i32 && kept == .Some(dl)
+    let (expired, expired_dl) = blood.dev.remaining_idle_ms_at(dl, deadline, 50i32)
+    assert expired == 0i32 && expired_dl == .Some(dl)
+    let (past, past_dl) = blood.dev.remaining_idle_ms_at(dl + 1u64, deadline, 50i32)
+    assert past == 0i32 && past_dl == .Some(dl)
+    let (infinite, infinite_dl) = blood.dev.remaining_idle_ms_at(5u64, .None, -1i32)
+    assert infinite == -1i32 && infinite_dl is .None
+    let (zero, zero_dl) = blood.dev.remaining_idle_ms_at(5u64, .Some(dl), 0i32)
+    assert zero == 0i32 && zero_dl == .Some(dl)
+    let (capped, cap_dl) = blood.dev.remaining_idle_ms_at(1_000_000_000u64, .Some(2_000_000_000u64), 50i32)
+    assert capped == 50i32 && cap_dl == .Some(2_000_000_000u64)
+}
+
+test "receive_entered_stream bounds payload under the same monotonic deadline" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc } {
+        let (a, b): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+        let writer = std.os.into_raw(move a)
+        let reader = std.os.into_raw(move b)
+        defer std.sys.close_raw(writer)
+        defer std.sys.close_raw(reader)
+        let hdr: [u8; 8] = [16u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        std.os.write_raw_all(writer, hdr)?
+        let started = std.rt.monotonic_ns()
+        let res = try receive_entered_stream(reader, 1u64, 60i32)
+        match res {
+            .Err(blood.dev.Fallback { reason }) => assert reason.contains("deadline") || reason.contains("timed out"),
+            .Ok(_) => assert false,
+        }
+        assert std.rt.monotonic_ns() - started < 2_000_000_000u64
+    }
+}
+
+test "reap_pid_bounded kills and reaps a live child after expiry" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.sys.ProcSys } {
+        let pid = std.sys.SpawnPid { value: 0 }
+        let argv: Vec<str> = ["sh", "-c", "exec sleep 30"]
+        let rc = std.sys.ProcSys.spawn_attrs(mut pid, "/bin/sh", Option.None, Option.None, argv, [])?
+        assert rc == 0 && pid.value > 0
+        let started = std.rt.monotonic_ns()
+        let got = blood.dev.reap_pid_bounded(pid.value, 40u64)
+        let .Some(raw_status) = got else { return assert false }
+        assert std.sys.wait_exit(raw_status) == .Signal(std.sys.SIGKILL.to_u8())
+        assert std.rt.monotonic_ns() - started < 2_000_000_000u64
+        let st = std.sys.SpawnStatus { value: 0 }
+        assert match (try std.sys.ProcSys.wait(pid.value, mut st, std.sys.WNOHANG)) {
+            .Err(e) => e.code == std.os.ECHILD,
+            .Ok(_) => false,
+        }
+    }
+}
+
+/// Reports an over-long leaf name, its `.busy` sidecar, and a distinct over-long `.busy` stem
+/// for any list call so the real `lstat` beneath returns `ENAMETOOLONG`, exercising the
+/// non-`ENOENT` fail-closed paths.
+priv layer LongNameListFs: std.sys.Fs needs { std.sys.Fs } {
+    fn list(_dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let raw: Vec<u8> = Vec.with_capacity(300u64)
+        for _ in 0u64..300u64 { raw.push(97u8) }
+        let long = std.bytes.to_str(raw.view_of()) ?? ""
+        [
+            std.sys.DirEntry { name: long.clone(), kind: std.sys.FileKind.Other },
+            std.sys.DirEntry { name: "${long}.busy", kind: std.sys.FileKind.File },
+            std.sys.DirEntry { name: "${long}b.busy", kind: std.sys.FileKind.File },
+        ]
+    }
+    ..
+}
+
+test "sweep_and_evict_in fails closed on non-ENOENT lstat" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-lstat-err")?
+        defer { let _ = try std.os.remove_all(dir) }
+        provide { LongNameListFs } {
+            let (evicted, has_cap) = sweep_and_evict_in(dir, "", 2u64)
+            assert evicted == 0u64 && !has_cap
+        }
+    }
+}
+
+test "stale socket sweep refuses regular files and cleans socket sidecars" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-stale-sock")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let plain = "$dir/plain"
+        std.sys.Fs.write(plain, std.bytes.of_str("keep"))?
+        let refused = try remove_stale_socket_sidecars(plain)
+        assert refused is .Err
+        assert std.sys.Fs.exists(plain) ?? false
+        let raw = std.sys.Fs.read(plain)?
+        let kept = std.bytes.to_str(raw.view_of()) ?? ""
+        assert kept == "keep"
+        remove_stale_socket_sidecars("$dir/missing")?
+        // Orphan sidecars drop on ENOENT even while a retiring worker still holds `.busy`.
+        std.sys.Fs.write("$dir/missing.meta", std.bytes.of_str("m"))?
+        std.sys.Fs.write("$dir/missing.busy", std.bytes.of_str(""))?
+        let held = std.sys.Fs.open("$dir/missing.busy", .ReadWrite)?
+        defer { std.sys.Fs.close(move held) ?? () }
+        let locked = try std.sys.Fs.lock(held, .ExclusiveNonBlocking)
+        assert locked.is_ok()
+        remove_stale_socket_sidecars("$dir/missing")?
+        assert !(std.sys.Fs.exists("$dir/missing.meta") ?? true)
+        assert !(std.sys.Fs.exists("$dir/missing.busy") ?? true)
+        let stale = "$dir/stale"
+        let listener = std.os.unix_listen(stale, 1)?
+        std.os.close_quiet(move listener)
+        std.sys.Fs.write("$stale.meta", std.bytes.of_str("m"))?
+        std.sys.Fs.write("$stale.busy", std.bytes.of_str(""))?
+        remove_stale_socket_sidecars(stale)?
+        assert !(std.sys.Fs.exists(stale) ?? true)
+        assert !(std.sys.Fs.exists("$stale.meta") ?? true)
+        assert !(std.sys.Fs.exists("$stale.busy") ?? true)
+    }
+}
+
+priv fn assert_stage_parent_err(
+    move res: Result<(blood.host.StageDir, str), blood.dev.Fallback>,
+) {
+    match move res {
+        .Err(_) => ()
+        .Ok((stage, _)) => { blood.host.StageDir.close(move stage); assert false }
+    }
+}
+
+test "open_private_stage_parent rejects invalid, symlinked, and loose parents" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.os.Libc, std.sys.SystemFs, ChanTestPosix } {
+        let base = std.os.temp_dir("/tmp", "blood-x64-priv-lock")?
+        defer { let _ = try std.os.remove_all(base) }
+        let dir = "$base/priv"
+        let _ = blood.dev.ensure_private_dir(dir)?
+        let (ok_stage, ok_leaf) = open_private_stage_parent("$dir/ep.lock", "worker lock")?
+        blood.host.StageDir.close(move ok_stage)
+        assert ok_leaf == "ep.lock"
+        for bad_path in ["", "bare.lock", "$dir/", "$dir/a\0b", "$dir/."] {
+            assert_stage_parent_err(try open_private_stage_parent(bad_path, "worker lock"))
+        }
+        let link_dir = "$base/link-dir"
+        std.sys.Fs.symlink(dir, link_dir)?
+        assert_stage_parent_err(try open_private_stage_parent("$link_dir/ep.lock", "worker lock"))
+        let _ = ChanTestPosix.chmod(dir, 0o750u32)?
+        defer { let _ = try ChanTestPosix.chmod(dir, blood.dev.PRIVATE_DIR_CREATE_MODE) }
+        assert_stage_parent_err(try open_private_stage_parent("$dir/ep2.lock", "worker lock"))
+    }
+}
+
+test "try_evict_idle and retire_own_endpoint reject loose lock files and create 0600" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, LocalSys, std.sys.ProcSys, ChanTestPosix } {
+        let dir = std.os.temp_dir("/tmp", "blood-x64-evict-priv")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let uid = std.os.current_euid() ?? 0u32
+        let sid = LocalSys.session(0)
+
+        // retire_own_endpoint creates a 0600 .lock file when absent.
+        let sock = "$dir/ep"
+        let listener = std.os.unix_listen(sock, 1)?
+        defer std.os.close_quiet(move listener)
+        let ino = std.sys.stat_ino(std.os.lstat(sock)?)
+        retire_own_endpoint(sock, ino)
+        let lst = std.os.lstat("$sock.lock")?
+        assert (std.sys.stat_mode(lst).to_u32() & 0xfffu32) == PRIVATE_FILE_MODE
+
+        // With a group-writable .lock, retire_own_endpoint unlinks only own_ino.
+        let s2 = "$dir/ep2"
+        let l2 = std.os.unix_listen(s2, 1)?
+        defer std.os.close_quiet(move l2)
+        let ino2 = std.sys.stat_ino(std.os.lstat(s2)?)
+        std.sys.Fs.write("$s2.meta", std.bytes.of_str("m"))?
+        std.sys.Fs.write("$s2.busy", std.bytes.of_str(""))?
+        std.sys.Fs.write("$s2.lock", std.bytes.of_str(""))?
+        let _ = ChanTestPosix.chmod("$s2.lock", 0o620u32)?
+        retire_own_endpoint(s2, ino2)
+        assert !(std.sys.Fs.exists(s2) ?? true)
+        assert std.sys.Fs.exists("$s2.meta") ?? false
+        assert std.sys.Fs.exists("$s2.busy") ?? false
+
+        // try_evict_idle fails closed when .busy is group-writable or parent is 0750.
+        let s3 = "$dir/ep3"
+        let l3 = std.os.unix_listen(s3, 1)?
+        defer std.os.close_quiet(move l3)
+        let ino3 = std.sys.stat_ino(std.os.lstat(s3)?)
+        let meta3 = WorkerMeta {
+            pid: 0u32, uid, sid, start_ticks: 1u64,
+            socket_ino: ino3, cohort: blood.zero_hash(), last_used_ns: 1u64,
+        }
+        std.sys.Fs.write("$s3.busy", std.bytes.of_str(""))?
+        let _ = ChanTestPosix.chmod("$s3.busy", 0o620u32)?
+        assert !try_evict_idle(PoolEntry { sock: s3.clone(), meta: meta3.clone() }, uid, sid)
+        assert std.sys.Fs.exists(s3) ?? false
+        let _ = ChanTestPosix.chmod("$s3.busy", PRIVATE_FILE_MODE)?
+        let _ = ChanTestPosix.chmod(dir, 0o750u32)?
+        defer { let _ = try ChanTestPosix.chmod(dir, blood.dev.PRIVATE_DIR_CREATE_MODE) }
+        assert !try_evict_idle(PoolEntry { sock: s3.clone(), meta: meta3 }, uid, sid)
+        assert std.sys.Fs.exists(s3) ?? false
+    }
+}

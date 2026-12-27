@@ -1,0 +1,139 @@
+/// Pure-buffer stereo one-shot sampler on [[Track]] (zero filesystem access).
+///
+/// Mixes pre-decoded `audio.Buffer` clips at sample-accurate nanosecond offsets with
+/// bandlimited sinc pitch shifting ([[audio.sinc_stereo_bandlimited]]), equal-power stereo panning
+/// (unity at centre), and 3 ms raised-cosine edge fades.
+namespace audio.sfx
+
+priv const SAMPLE_EDGE_FADE_MS: f64 = 3.0
+priv const SAMPLE_SQRT2: f64 = 1.4142135623730951
+priv const SAMPLE_NANOS_PER_SEC: u32 = 1_000_000_000u32
+priv const SAMPLE_SPAN_CAP: u64 = 9_007_199_254_740_991
+priv const SAMPLE_U64_F64_MAX: f64 = 18_446_744_073_709_549_568.0
+
+/// Raised-cosine squared edge fade gain for output frame `i` of `n` with a `fade`-frame ramp.
+priv fn sample_edge(i: u64, n: u64, fade: u64) -> f64 {
+    if fade == 0u64 { return 1.0 }
+    let from_end = n - 1u64 - i
+    let k = if i < from_end { i } else { from_end }
+    if k >= fade { return 1.0 }
+    let u = (k.to_f64() + 0.5) / fade.to_f64()
+    let s = std.f64.sin(u * 0.5 * std.f64.PI)
+    s * s
+}
+
+/// Resolves `clip_sr`, inheriting `track_sr` when `clip_sr` is `0`.
+priv fn sample_src_rate(clip_sr: u32, track_sr: u32) -> u32 {
+    if clip_sr == 0u32 { track_sr } else { clip_sr }
+}
+
+/// Shared one-shot mix helper supporting skipping `skip` leading output frames while preserving
+/// each frame's original edge fade position within the full `n_out` span.
+priv fn sample_mix(
+    mut tr: Track,
+    clip: audio.Buffer,
+    at_ns: u64,
+    skip: u64,
+    gain_db: f64,
+    pan: f32,
+    pitch: f64,
+) {
+    let src_frames = clip.frames()
+    if tr.sample_rate == 0u32 || src_frames < 2u64
+        || !std.f64.is_finite(pitch) || !(pitch > 0.01)
+        || !std.f64.is_finite(gain_db) || !std.f32.is_finite(pan) {
+        return
+    }
+    let dst_sr = tr.sample_rate.to_f64()
+    let src_sr = sample_src_rate(clip.sample_rate, tr.sample_rate).to_f64()
+    let step = pitch * src_sr / dst_sr
+    if !std.f64.is_finite(step) || !(step > 0.0) { return }
+    let out_span = (src_frames - 1u64).to_f64() / step
+    if !std.f64.is_finite(out_span) || !(out_span >= 0.0) { return }
+    let n_out: u64 = if out_span >= SAMPLE_SPAN_CAP.to_f64() {
+        SAMPLE_SPAN_CAP + 1u64
+    } else {
+        out_span.to_u64() + 1u64
+    }
+    let total = tr.frames()
+    let start = audio.resampled_frames(at_ns, SAMPLE_NANOS_PER_SEC, tr.sample_rate)
+    if start >= total || skip >= n_out { return }
+    let count = std.num.min(n_out - skip, total - start)
+    let gain = std.f64.pow(10.0, gain_db / 20.0)
+    if !std.f64.is_finite(gain) || !(gain > 0.0) { return }
+    let fade = sfx_ms_frames(dst_sr, SAMPLE_EDGE_FADE_MS)
+    let (pl, pr) = sfx_pan(pan)
+    let gl = pl * SAMPLE_SQRT2 * gain
+    let gr = pr * SAMPLE_SQRT2 * gain
+    if !std.f64.is_finite(gl) || !std.f64.is_finite(gr) { return }
+    let data = clip.samples.view_of()
+    let src_frames_f = src_frames.to_f64()
+    for i in 0..count {
+        let out_i = skip + i
+        let sp = out_i.to_f64() * step
+        if !(sp >= 0.0 && sp < src_frames_f) { break }
+        let (l, r) = audio.sinc_stereo_bandlimited(data, src_frames, sp, step)
+        let e = sample_edge(out_i, n_out, fade)
+        let dl = (l.to_f64() * gl * e).to_f32()
+        let dr = (r.to_f64() * gr * e).to_f32()
+        let idx = (start + i) * 2u64
+        if std.f32.is_finite(dl) {
+            let nl = tr.samples[idx] + dl
+            if std.f32.is_finite(nl) { tr.samples[idx] = nl }
+        }
+        if std.f32.is_finite(dr) {
+            let nr = tr.samples[idx + 1u64] + dr
+            if std.f32.is_finite(nr) { tr.samples[idx + 1u64] = nr }
+        }
+    }
+}
+
+/// Mixes `clip` into `tr` starting at `at_ns`, scaled by `gain_db`, panned across `[-1, +1]`
+/// (equal-power, unity at centre), and played back `pitch` times faster through
+/// [[audio.sinc_stereo_bandlimited]] with 3 ms raised-cosine fades at both ends.
+///
+/// Resamples `clip.sample_rate` to `tr.sample_rate` (a `0` clip rate inherits `tr.sample_rate`).
+/// No-ops on a `0` track rate, fewer than 2 source frames, `pitch <= 0.01`, non-finite arguments,
+/// overflowed/underflowed linear gain, or `at_ns` at/past the end of `tr`.
+pub fn Track.sample(
+    mut tr: Track,
+    clip: audio.Buffer,
+    at_ns: u64,
+    gain_db: f64,
+    pan: f32,
+    pitch: f64,
+) {
+    sample_mix(mut tr, clip, at_ns, 0u64, gain_db, pan, pitch)
+}
+
+/// Mixes `clip` via [[Track.sample]] so its detected transient (`audio.Buffer.onset_frame`
+/// at `clip.sample_rate`, inheriting `tr.sample_rate` when `0`, scaled by `pitch`) lands on
+/// `hit_ns` rather than its pre-roll later. When the scaled pre-roll exceeds `hit_ns`, skips the
+/// pre-track playback frames while preserving the original edge fade position.
+pub fn Track.sample_hit(
+    mut tr: Track,
+    clip: audio.Buffer,
+    hit_ns: u64,
+    gain_db: f64,
+    pan: f32,
+    pitch: f64,
+) {
+    if tr.sample_rate == 0u32 || !std.f64.is_finite(pitch) || !(pitch > 0.01) { return }
+    let effective_src_rate = sample_src_rate(clip.sample_rate, tr.sample_rate)
+    let pre_f = audio.frame_to_ns(clip.onset_frame(), effective_src_rate).to_f64() / pitch
+    if !std.f64.is_finite(pre_f) || pre_f >= SAMPLE_U64_F64_MAX {
+        let excess_ns = pre_f - hit_ns.to_f64()
+        let sf = excess_ns * (tr.sample_rate.to_f64() / SAMPLE_NANOS_PER_SEC.to_f64()) + 0.5
+        if !std.f64.is_finite(sf) || sf >= SAMPLE_U64_F64_MAX { return }
+        let skip: u64 = if sf > 0.0 { sf.to_u64() } else { 0u64 }
+        sample_mix(mut tr, clip, 0u64, skip, gain_db, pan, pitch)
+        return
+    }
+    let pre = pre_f.to_u64()
+    if pre > hit_ns {
+        let skip = audio.resampled_frames(pre - hit_ns, SAMPLE_NANOS_PER_SEC, tr.sample_rate)
+        sample_mix(mut tr, clip, 0u64, skip, gain_db, pan, pitch)
+    } else {
+        sample_mix(mut tr, clip, hit_ns - pre, 0u64, gain_db, pan, pitch)
+    }
+}

@@ -1,0 +1,544 @@
+/// Direct RLE dictionary aggregation, SIMD OOB checks, and seen-entry marking.
+namespace parquet
+
+/// Extract the `k`-th (`0..=7`) LSB-first `bw`-bit code from `src[gp..gp+bw]` (`1 <= bw <= 32`).
+@inline(always)
+@overflow(wrap)
+priv fn extract_one_code(src: [u8], gp: u64, bw: u64, k: u64) -> u64 {
+    let bit_off: u64 = k * bw
+    let bo: u64 = gp + (bit_off >> 3)
+    let sh: u64 = bit_off & 7
+    let mask: u64 = if bw == 32 { 0xffffffff } else { (1u64 << bw) - 1 }
+    if sh + bw <= 8 {
+        ((src[bo].to_u64()) >> sh) & mask
+    } else if sh + bw <= 16 {
+        (std.bytes.load_u16_le(src, bo).to_u64() >> sh) & mask
+    } else if sh + bw <= 24 {
+        (std.bytes.load_u24_le(src, bo).to_u64() >> sh) & mask
+    } else if sh + bw <= 32 {
+        (std.bytes.load_u32_le(src, bo).to_u64() >> sh) & mask
+    } else {
+        let lo: u64 = std.bytes.load_u32_le(src, bo).to_u64()
+        let hi: u64 = src[bo + 4].to_u64()
+        ((lo | (hi << 32)) >> sh) & mask
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn i128_add_mul_u64(mut a: I128, x: i64, count: u64) {
+    let neg: bool = x < 0
+    let mag: u64 = if neg { 0u64 - x.to_u64() } else { x.to_u64() }
+    let prod = std.u64.mul_wide(mag, count)
+    if neg {
+        let nlo: u64 = 0 - prod.lo
+        let nhi: u64 = if prod.lo == 0 { 0 - prod.hi } else { prod.hi ^ std.u64.MAX }
+        a.add_assign(I128 { hi: nhi.to_i64(), lo: nlo })
+    } else {
+        a.add_assign(I128 { hi: prod.hi.to_i64(), lo: prod.lo })
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn bitset_count_range(sel: [u64], start: u64, count: u64) -> u64 {
+    let total: u64 = 0
+    let off: u64 = 0
+    let slen: u64 = sel.len()
+    while off < count {
+        let rem: u64 = count - off
+        let wi: u64 = (start + off) >> 6
+        if wi >= slen { break }
+        let sh: u64 = (start + off) & 63
+        let room: u64 = 64 - sh
+        let nb: u64 = if rem < room { rem } else { room }
+        let raw: u64 = sel[wi] >> sh
+        let w: u64 = if nb == 64 { raw } else { raw & ((1u64 << nb) - 1) }
+        total += popcount64(w)
+        off += nb
+    }
+    total
+}
+
+/// Sum selected rows directly from a dense (non-null) RLE/bit-packed dictionary stream
+/// without materializing the full decoded code array.
+@overflow(wrap)
+priv fn sum_selected_rle_dict_dense(
+    src: [u8],
+    bit_width: u64,
+    count: u64,
+    is_i64: bool,
+    dict_i64: [i64],
+    dict_i32: [i32],
+    dl: u64,
+    row_base: u64,
+    sel: [u64],
+    mut acc: I128,
+) -> bool fails { Error } {
+    if bit_width > 32 {
+        fail .InvalidBitWidth { width: bit_width }
+    }
+    if count > MAX_PAGE_VALUES {
+        fail .SizeLimit
+    }
+    if count == 0 {
+        return false
+    }
+    let any_val: bool = false
+    if bit_width == 0 {
+        if dl == 0 { fail .InvalidDictionary }
+        let nset: u64 = bitset_count_range(sel, row_base, count)
+        if nset > 0 {
+            let dv: i64 = if is_i64 { dict_i64[0] } else { dict_i32[0].to_i64() }
+            i128_add_mul_u64(mut acc, dv, nset)
+            any_val = true
+        }
+        return any_val
+    }
+    let byte_width: u64 = (bit_width + 7) / 8
+    let pos: u64 = 0
+    let done: u64 = 0
+    // count <= MAX_PAGE_VALUES (2^24), so summing i32 into i64 (<= 2^55) cannot overflow.
+    let local_i32: i64 = 0
+    while done < count {
+        let groups: u64 = match read_rle_dict_chunk(src, mut pos, bit_width, byte_width, count - done, dl)? {
+            .Run { take, val } => {
+                let nset: u64 = bitset_count_range(sel, row_base + done, take)
+                if nset > 0 {
+                    let v: u64 = val.to_u64()
+                    let dv: i64 = if is_i64 { dict_i64[v] } else { dict_i32[v].to_i64() }
+                    i128_add_mul_u64(mut acc, dv, nset)
+                    any_val = true
+                }
+                done += take
+                continue
+            }
+            .BitPacked { groups } => groups,
+        }
+        let g_left: u64 = groups
+        let aligned64: bool = ((row_base + done) & 63) == 0
+        if aligned64 {
+            let gw: u64 = g_left / 8
+            let rw: u64 = (count - done) / 64
+            let full_w: u64 = if gw < rw { gw } else { rw }
+            let wi: u64 = (row_base + done) >> 6
+            if bit_width == 8 {
+                if is_i64 {
+                    for _ in 0..full_w {
+                        let w: u64 = sel[wi]
+                        if w != 0 {
+                            any_val = true
+                            while w != 0 {
+                                let tz: u64 = w.trailing_zeros()
+                                w &= w - 1
+                                let code: u64 = src[pos + tz].to_u64()
+                                if code >= dl { fail .InvalidDictionary }
+                                acc.add_i64(dict_i64[code])
+                            }
+                        }
+                        pos += 64
+                        wi += 1
+                    }
+                } else {
+                    for _ in 0..full_w {
+                        let w: u64 = sel[wi]
+                        if w != 0 {
+                            any_val = true
+                            while w != 0 {
+                                let tz: u64 = w.trailing_zeros()
+                                w &= w - 1
+                                let code: u64 = src[pos + tz].to_u64()
+                                if code >= dl { fail .InvalidDictionary }
+                                local_i32 += dict_i32[code].to_i64()
+                            }
+                        }
+                        pos += 64
+                        wi += 1
+                    }
+                }
+            } else if bit_width == 16 {
+                if is_i64 {
+                    for _ in 0..full_w {
+                        let w: u64 = sel[wi]
+                        if w != 0 {
+                            any_val = true
+                            while w != 0 {
+                                let tz: u64 = w.trailing_zeros()
+                                w &= w - 1
+                                let code: u64 = std.bytes.load_u16_le(src, pos + tz * 2).to_u64()
+                                if code >= dl { fail .InvalidDictionary }
+                                acc.add_i64(dict_i64[code])
+                            }
+                        }
+                        pos += 128
+                        wi += 1
+                    }
+                } else {
+                    for _ in 0..full_w {
+                        let w: u64 = sel[wi]
+                        if w != 0 {
+                            any_val = true
+                            while w != 0 {
+                                let tz: u64 = w.trailing_zeros()
+                                w &= w - 1
+                                let code: u64 = std.bytes.load_u16_le(src, pos + tz * 2).to_u64()
+                                if code >= dl { fail .InvalidDictionary }
+                                local_i32 += dict_i32[code].to_i64()
+                            }
+                        }
+                        pos += 128
+                        wi += 1
+                    }
+                }
+            } else {
+                let stride64: u64 = bit_width * 8
+                for _ in 0..full_w {
+                    let w: u64 = sel[wi]
+                    if w != 0 {
+                        any_val = true
+                        while w != 0 {
+                            let tz: u64 = w.trailing_zeros()
+                            w &= w - 1
+                            let g: u64 = tz >> 3
+                            let k: u64 = tz & 7
+                            let code: u64 = extract_one_code(src, pos + g * bit_width, bit_width, k)
+                            if code >= dl { fail .InvalidDictionary }
+                            if is_i64 { acc.add_i64(dict_i64[code]) } else { local_i32 += dict_i32[code].to_i64() }
+                        }
+                    }
+                    pos += stride64
+                    wi += 1
+                }
+            }
+            done += full_w * 64
+            g_left -= full_w * 8
+        }
+        for _ in 0..g_left {
+            if done >= count {
+                pos += bit_width
+                continue
+            }
+            let rem: u64 = count - done
+            let take: u64 = if rem < 8 { rem } else { 8 }
+            for k in 0..take {
+                if bitset_test(sel, row_base + done + k) {
+                    let code: u64 = extract_one_code(src, pos, bit_width, k)
+                    if code >= dl { fail .InvalidDictionary }
+                    if is_i64 { acc.add_i64(dict_i64[code]) } else { local_i32 += dict_i32[code].to_i64() }
+                    any_val = true
+                }
+            }
+            pos += bit_width
+            done += take
+        }
+    }
+    if !is_i64 && local_i32 != 0 { acc.add_i64(local_i32) }
+    any_val
+}
+
+@inline
+@overflow(wrap)
+priv fn check_dict_oob_simd(ss: [u8], bw: u64, dict_len: u64) fails { Error } {
+    let j: u64 = 0u64
+    if bw == 8 {
+        let vlim = std.simd.u8x32.splat(dict_len.to_u8())
+        while ss.len() - j >= 32u64 {
+            if (std.simd.u8x32.load(ss, j) >= vlim).bitmask() != 0u32 { fail .InvalidDictionary }
+            j += 32
+        }
+        while j < ss.len() { if ss[j].to_u64() >= dict_len { fail .InvalidDictionary }; j += 1 }
+    } else if bw == 4 {
+        let v0f = std.simd.u8x32.splat(0x0fu8); let v4 = std.simd.u8x32.splat(4u8)
+        let vlim = std.simd.u8x32.splat(dict_len.to_u8())
+        while ss.len() - j >= 32u64 {
+            let v = std.simd.u8x32.load(ss, j)
+            if (((v & v0f) >= vlim) | ((v >> v4) >= vlim)).bitmask() != 0u32 { fail .InvalidDictionary }
+            j += 32
+        }
+        while j < ss.len() { let b: u64 = ss[j].to_u64(); if (b & 15) >= dict_len || (b >> 4) >= dict_len { fail .InvalidDictionary }; j += 1 }
+    } else {
+        let vlim = std.simd.u16x16.splat(dict_len.to_u16())
+        while ss.len() - j >= 32u64 {
+            if (std.simd.u16x16.load(ss, j) >= vlim).bitmask() != 0u32 { fail .InvalidDictionary }
+            j += 32
+        }
+        while j < ss.len() { if std.bytes.load_u16_le(ss, j).to_u64() >= dict_len { fail .InvalidDictionary }; j += 2 }
+    }
+}
+
+/// Sum all `count` dictionary-encoded `INT64` or `INT32` values directly from a Parquet
+/// `RLE_DICTIONARY` / `PLAIN_DICTIONARY` payload (with leading 1-byte `bit_width`) without
+/// materializing `codes` into `sc.codes`. RLE runs accumulate in O(1) via `i128_add_mul_u64`.
+@overflow(wrap)
+priv fn sum_rle_dict_all(
+    payload: [u8],
+    count: u64,
+    is_i64: bool,
+    dict_i64: [i64],
+    dict_i32: [i32],
+    dict_len: u64,
+    mut acc: I128,
+) fails { Error } {
+    if count == 0 { return }
+    if count > MAX_PAGE_VALUES { fail .SizeLimit }
+    if payload.len() == 0 { fail .Truncated }
+    let bit_width: u64 = payload[0].to_u64()
+    if bit_width > 32 { fail .InvalidBitWidth { width: bit_width } }
+    if bit_width == 0 {
+        if dict_len == 0 { fail .InvalidDictionary }
+        let v: i64 = if is_i64 { dict_i64[0] } else { dict_i32[0].to_i64() }
+        i128_add_mul_u64(mut acc, v, count)
+        return
+    }
+    let src: [u8] = payload[1..payload.len()]
+    let byte_width: u64 = (bit_width + 7) / 8
+    let pos: u64 = 0
+    let done: u64 = 0
+    let local_i32: i64 = 0
+    let tmp: [u32; 8] = [0u32; 8]
+    while done < count {
+        let groups: u64 = match read_rle_dict_chunk(src, mut pos, bit_width, byte_width, count - done, dict_len)? {
+            .Run { take, val } => {
+                let v: u64 = val.to_u64()
+                let dv: i64 = if is_i64 { dict_i64[v] } else { dict_i32[v].to_i64() }
+                i128_add_mul_u64(mut acc, dv, take)
+                done += take
+                continue
+            }
+            .BitPacked { groups } => groups,
+        }
+        let full_fit: u64 = (count - done) / 8
+        let bulk: u64 = if groups < full_fit { groups } else { full_fit }
+        let safe_all: bool = bit_width < 63 && (1u64 << bit_width) <= dict_len
+        let nbytes: u64 = bulk * bit_width
+        if bit_width == 8 {
+            let ss: [u8] = src[pos..pos + nbytes]
+            if !safe_all { check_dict_oob_simd(ss, 8, dict_len)? }
+            let j: u64 = 0u64
+            if is_i64 {
+                let a0 = I128.zero(); let a1 = I128.zero()
+                while ss.len() - j >= 4u64 {
+                    a0.add_i64(dict_i64[ss[j].to_u64()]); a1.add_i64(dict_i64[ss[j + 1].to_u64()])
+                    a0.add_i64(dict_i64[ss[j + 2].to_u64()]); a1.add_i64(dict_i64[ss[j + 3].to_u64()])
+                    j += 4
+                }
+                acc.add_assign(a0); acc.add_assign(a1)
+            } else {
+                while ss.len() - j >= 4u64 {
+                    local_i32 += dict_i32[ss[j].to_u64()].to_i64() + dict_i32[ss[j + 1].to_u64()].to_i64()
+                        + dict_i32[ss[j + 2].to_u64()].to_i64() + dict_i32[ss[j + 3].to_u64()].to_i64()
+                    j += 4
+                }
+            }
+            pos += nbytes; done += bulk * 8
+        } else if bit_width == 4 {
+            let ss: [u8] = src[pos..pos + nbytes]
+            if !safe_all { check_dict_oob_simd(ss, 4, dict_len)? }
+            let j: u64 = 0u64
+            while ss.len() - j >= 4u64 {
+                let w: u32 = std.bytes.load_u32_le(ss, j)
+                for k in 0..8u64 {
+                    let c: u64 = ((w >> (k * 4).to_u32()) & 15).to_u64()
+                    if is_i64 { acc.add_i64(dict_i64[c]) } else { local_i32 += dict_i32[c].to_i64() }
+                }
+                j += 4
+            }
+            pos += nbytes; done += bulk * 8
+        } else if bit_width == 12 {
+            let ss: [u8] = src[pos..pos + nbytes]
+            let j: u64 = 0u64
+            while ss.len() - j >= 12u64 {
+                unpack8_w12(ss, j, mut tmp, 0)
+                for k in 0..8u64 {
+                    let c: u64 = tmp[k].to_u64()
+                    if !safe_all && c >= dict_len { fail .InvalidDictionary }
+                    if is_i64 { acc.add_i64(dict_i64[c]) } else { local_i32 += dict_i32[c].to_i64() }
+                }
+                j += 12
+            }
+            pos += nbytes; done += bulk * 8
+        } else if bit_width == 16 {
+            let ss: [u8] = src[pos..pos + nbytes]
+            if !safe_all { check_dict_oob_simd(ss, 16, dict_len)? }
+            let j: u64 = 0u64
+            let a0 = I128.zero()
+            while ss.len() - j >= 8u64 {
+                let c0: u64 = std.bytes.load_u16_le(ss, j).to_u64(); let c1: u64 = std.bytes.load_u16_le(ss, j + 2).to_u64()
+                let c2: u64 = std.bytes.load_u16_le(ss, j + 4).to_u64(); let c3: u64 = std.bytes.load_u16_le(ss, j + 6).to_u64()
+                if is_i64 { a0.add_i64(dict_i64[c0]); a0.add_i64(dict_i64[c1]); a0.add_i64(dict_i64[c2]); a0.add_i64(dict_i64[c3]) }
+                else { local_i32 += dict_i32[c0].to_i64() + dict_i32[c1].to_i64() + dict_i32[c2].to_i64() + dict_i32[c3].to_i64() }
+                j += 8
+            }
+            if is_i64 { acc.add_assign(a0) }
+            pos += nbytes; done += bulk * 8
+        } else {
+            for _ in 0..bulk {
+                unpack8_u32(src, pos, bit_width, mut tmp, 0)
+                pos += bit_width
+                if is_i64 {
+                    for k in 0..8 {
+                        let c: u64 = tmp[k].to_u64()
+                        if c >= dict_len { fail .InvalidDictionary }
+                        acc.add_i64(dict_i64[c])
+                    }
+                } else {
+                    for k in 0..8 {
+                        let c: u64 = tmp[k].to_u64()
+                        if c >= dict_len { fail .InvalidDictionary }
+                        local_i32 += dict_i32[c].to_i64()
+                    }
+                }
+                done += 8
+            }
+        }
+        let left: u64 = groups - bulk
+        for _ in 0..left {
+            if done >= count {
+                pos += bit_width
+                continue
+            }
+            unpack8_u32(src, pos, bit_width, mut tmp, 0)
+            pos += bit_width
+            let rem: u64 = count - done
+            let take: u64 = if rem < 8 { rem } else { 8 }
+            for k in 0..take {
+                let c: u64 = tmp[k].to_u64()
+                if c >= dict_len { fail .InvalidDictionary }
+                if is_i64 { acc.add_i64(dict_i64[c]) } else { local_i32 += dict_i32[c].to_i64() }
+            }
+            done += take
+        }
+    }
+    if !is_i64 && local_i32 != 0 { acc.add_i64(local_i32) }
+}
+
+/// Mark every distinct dictionary code appearing in the first `count` entries of a Parquet
+/// `RLE_DICTIONARY` / `PLAIN_DICTIONARY` payload (with leading 1-byte `bit_width`) in the
+/// caller-provided `seen` bitset (at least `bitset_words(dict_len)` words), without materializing
+/// decoded codes. RLE runs and `bit_width == 0` mark a single bit in O(1).
+@overflow(wrap)
+priv fn mark_rle_dict_seen(
+    payload: [u8],
+    count: u64,
+    dict_len: u64,
+    mut seen: [u64],
+) fails { Error } {
+    if count == 0 { return }
+    if count > MAX_PAGE_VALUES { fail .SizeLimit }
+    if payload.len() == 0 { fail .Truncated }
+    let bit_width: u64 = payload[0].to_u64()
+    if bit_width > 32 { fail .InvalidBitWidth { width: bit_width } }
+    if bit_width == 0 {
+        if dict_len == 0 { fail .InvalidDictionary }
+        seen[0] |= 1u64
+        return
+    }
+    let src: [u8] = payload[1..payload.len()]
+    let byte_width: u64 = (bit_width + 7) / 8
+    let pos: u64 = 0
+    let done: u64 = 0
+    let tmp: [u32; 8] = [0u32; 8]
+    while done < count {
+        let groups: u64 = match read_rle_dict_chunk(src, mut pos, bit_width, byte_width, count - done, dict_len)? {
+            .Run { take, val } => {
+                let v: u64 = val.to_u64()
+                seen[v >> 6] |= 1u64 << (v & 63)
+                done += take
+                continue
+            }
+            .BitPacked { groups } => groups,
+        }
+        let full_fit: u64 = (count - done) / 8
+        let bulk: u64 = if groups < full_fit { groups } else { full_fit }
+        if bulk > 0 && bit_width == 8 {
+            if dict_len == 0 { fail .InvalidDictionary }
+            let nbytes: u64 = bulk * 8
+            let ss: [u8] = src[pos..pos + nbytes]
+            let safe_all: bool = dict_len >= 256
+            let nw_s: u64 = if safe_all { 4 } else { (dict_len + 63) / 64 }
+            let loc: [u64; 4] = [0u64; 4]
+            let want: [u64; 4] = [0u64; 4]
+            for wi in 0..nw_s {
+                loc[wi] = seen[wi]
+                let hi_b: u64 = (wi + 1) * 64
+                want[wi] = if dict_len >= hi_b { std.u64.MAX } else { (1u64 << (dict_len - wi * 64)) - 1 }
+            }
+            let all_s: bool = (loc[0] & want[0]) == want[0] && (loc[1] & want[1]) == want[1]
+                && (loc[2] & want[2]) == want[2] && (loc[3] & want[3]) == want[3]
+            if !safe_all { check_dict_oob_simd(ss, 8, dict_len)? }
+            let j: u64 = 0
+            while !all_s && ss.len() - j >= 32u64 {
+                for k in 0..32u64 { let c: u64 = ss[j + k].to_u64(); loc[c >> 6] |= 1u64 << (c & 63) }
+                all_s = (loc[0] & want[0]) == want[0] && (loc[1] & want[1]) == want[1]
+                    && (loc[2] & want[2]) == want[2] && (loc[3] & want[3]) == want[3]
+                j += 32
+            }
+            while !all_s && j < ss.len() {
+                let c: u64 = ss[j].to_u64(); loc[c >> 6] |= 1u64 << (c & 63); j += 1
+            }
+            for wi in 0..nw_s { seen[wi] = loc[wi] }
+            pos += nbytes; done += nbytes
+        } else if bulk > 0 && bit_width == 4 {
+            if dict_len == 0 { fail .InvalidDictionary }
+            let nbytes: u64 = bulk * 4
+            let ss: [u8] = src[pos..pos + nbytes]
+            let safe_all: bool = dict_len >= 16
+            let want: u64 = if safe_all { 0xffffu64 } else { (1u64 << dict_len) - 1 }
+            let s0: u64 = seen[0]
+            if !safe_all { check_dict_oob_simd(ss, 4, dict_len)? }
+            let j: u64 = 0
+            while (s0 & want) != want && j < ss.len() {
+                let b: u64 = ss[j].to_u64()
+                s0 |= (1u64 << (b & 15)) | (1u64 << (b >> 4))
+                j += 1
+            }
+            seen[0] = s0
+            pos += nbytes; done += bulk * 8
+        } else if bit_width == 16 {
+            let b_end: u64 = pos + bulk * 16
+            if dict_len >= 65536 {
+                while pos < b_end {
+                    let c: u64 = std.bytes.load_u16_le(src, pos).to_u64()
+                    seen[c >> 6] |= 1u64 << (c & 63)
+                    pos += 2
+                }
+            } else {
+                while pos < b_end {
+                    let c: u64 = std.bytes.load_u16_le(src, pos).to_u64()
+                    if c >= dict_len { fail .InvalidDictionary }
+                    seen[c >> 6] |= 1u64 << (c & 63)
+                    pos += 2
+                }
+            }
+            done += bulk * 8
+        } else {
+            for _ in 0..bulk {
+                unpack8_u32(src, pos, bit_width, mut tmp, 0)
+                pos += bit_width
+                for k in 0..8 {
+                    let c: u64 = tmp[k].to_u64()
+                    if c >= dict_len { fail .InvalidDictionary }
+                    seen[c >> 6] |= 1u64 << (c & 63)
+                }
+                done += 8
+            }
+        }
+        let left: u64 = groups - bulk
+        for _ in 0..left {
+            if done >= count {
+                pos += bit_width
+                continue
+            }
+            unpack8_u32(src, pos, bit_width, mut tmp, 0)
+            pos += bit_width
+            let rem: u64 = count - done
+            let take: u64 = if rem < 8 { rem } else { 8 }
+            for k in 0..take {
+                let c: u64 = tmp[k].to_u64()
+                if c >= dict_len { fail .InvalidDictionary }
+                seen[c >> 6] |= 1u64 << (c & 63)
+            }
+            done += take
+        }
+    }
+}

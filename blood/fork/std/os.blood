@@ -1,0 +1,684 @@
+/// std.os: the system C library as an `extern service`, plus linear OS descriptors (`Fd`)
+/// and `Errno`. Callers declare `needs { std.os.Libc }`; production code wires `provide { std.os.Libc }`,
+/// and tests wire a fake layer so they stay pure, deterministic and cacheable.
+///
+/// `std.os.linux()` returns `true` on Linux and `false` on macOS, Windows and WASM. Use
+/// [[std.os.target]] to distinguish all four. The interpreter answers for its host and a native
+/// build for its target, so OS constants and C layouts follow the binary and `std` hashes the
+/// same across targets.
+namespace std;
+
+pub fn std.os.linux() -> bool = @intrinsic("target_linux");
+
+/// The operating system this build targets. Variant tag order (`0..=3`) matches
+/// `@target(os = ...)` mask bits (`0..=3`) and `std.os.target_os()`.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
+pub enum std.os.Os {
+    Linux,
+    MacOs,
+    Windows,
+    Wasm,
+}
+
+/// Which OS this build targets as a typed `std.os.Os`. Lowered directly to `BirOp.TargetOs`
+/// so `Emit`'s `prune_target_blocks` folds `match std.os.target()`, `std.os.target() is .Windows`,
+/// and `std.os.target() == .Windows` before `@target(os = ...)` reachability checks.
+pub fn std.os.target() -> std.os.Os = @intrinsic("target_os_enum");
+
+/// Which OS this build targets as a raw tag: `0` Linux, `1` macOS, `2` Windows, `3` WASM.
+/// Prefer `std.os.target()` for typed checks; lowered directly to `BirOp.TargetOs` so `Emit`'s
+/// `prune_target_blocks` also folds `std.os.target_os() == 1u8` (and `!= 1u8`) before
+/// `@target(os: ...)` reachability checks.
+pub fn std.os.target_os() -> u8 = @intrinsic("target_os");
+
+/// Maps a raw `std.os.target_os()` tag (`0` Linux, `1` macOS, `2` Windows, else WASM) to `std.os.Os`.
+priv fn os_from_tag(tag: u8) -> std.os.Os {
+    match tag {
+        0u8 => std.os.Os.Linux,
+        1u8 => std.os.Os.MacOs,
+        2u8 => std.os.Os.Windows,
+        _ => std.os.Os.Wasm,
+    }
+}
+
+/// Whether this build targets macOS (`std.os.target() is .MacOs`). Callers guarding
+/// `@target(os: "macos")` foreign ops should branch directly on `std.os.target() is .MacOs`
+/// (or `== .MacOs`, `!= .MacOs`, or `match std.os.target()`) so `prune_target_blocks` cuts the
+/// dead branch before LLVM inlining.
+@inline
+pub fn std.os.macos() -> bool { std.os.target() is .MacOs }
+
+/// Whether this build targets Windows (`std.os.target() is .Windows`). Callers guarding
+/// `@target(os: "windows")` foreign ops should branch directly on `std.os.target() is .Windows`
+/// (or `== .Windows`, `!= .Windows`, or `match std.os.target()`) so `prune_target_blocks` cuts
+/// the dead branch before LLVM inlining.
+@inline
+pub fn std.os.windows() -> bool { std.os.target() is .Windows }
+
+/// Executable, test-binary, and dynamic-library filename affixes plus the null device for one
+/// target OS.
+pub struct std.os.OsNames {
+    pub exe_suffix: str,
+    pub test_bin_suffix: str,
+    pub dll_prefix: str,
+    pub dll_suffix: str,
+    pub null_device: str,
+}
+
+/// The one target-specific filename and null-device mapping for `os`.
+pub fn std.os.os_names(os: std.os.Os) -> std.os.OsNames {
+    match os {
+        .Linux => std.os.OsNames {
+            exe_suffix: "", test_bin_suffix: ".bin", dll_prefix: "lib", dll_suffix: ".so", null_device: "/dev/null",
+        },
+        .MacOs => std.os.OsNames {
+            exe_suffix: "", test_bin_suffix: ".bin", dll_prefix: "lib", dll_suffix: ".dylib", null_device: "/dev/null",
+        },
+        .Windows => std.os.OsNames {
+            exe_suffix: ".exe", test_bin_suffix: ".exe", dll_prefix: "", dll_suffix: ".dll", null_device: "NUL",
+        },
+        .Wasm => std.os.OsNames {
+            exe_suffix: "", test_bin_suffix: ".bin", dll_prefix: "lib", dll_suffix: ".so", null_device: "/dev/null",
+        },
+    }
+}
+
+/// Executable file suffix for the target OS (`".exe"` on Windows, `""` elsewhere).
+pub const std.os.EXE_SUFFIX: str = std.os.os_names(std.os.target()).exe_suffix;
+
+/// Test harness binary suffix for the target OS (`".exe"` on Windows, `".bin"` elsewhere).
+pub const std.os.TEST_BIN_SUFFIX: str = std.os.os_names(std.os.target()).test_bin_suffix;
+
+/// Dynamic library filename prefix for the target OS (`""` on Windows, `"lib"` elsewhere).
+pub const std.os.DLL_PREFIX: str = std.os.os_names(std.os.target()).dll_prefix;
+
+/// Dynamic library filename suffix for the target OS (`".dll"` on Windows, `".dylib"` on macOS,
+/// `".so"` elsewhere).
+pub const std.os.DLL_SUFFIX: str = std.os.os_names(std.os.target()).dll_suffix;
+
+/// Null device path for the target OS (`"NUL"` on Windows, `"/dev/null"` elsewhere).
+pub const std.os.NULL_DEVICE: str = std.os.os_names(std.os.target()).null_device;
+
+/// A POSIX `errno` code raised when a fallible `std.os.Libc` function returns a negative value.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.os.Errno {
+    code: i32,
+}
+
+/// What one attempt at a syscall the kernel can interrupt answered: `Done` with the call's value,
+/// `Again` when a signal interrupted it before it did anything, or `Err` with the `errno` any other
+/// failure left.
+@derive(Copy)
+pub enum std.os.Attempt<T> {
+    Done { value: T },
+    Again,
+    Err { code: i32 },
+}
+
+/// One syscall attempt's answer as a loop step: `Some` with the value when it is done, `None` when
+/// a signal interrupted it (`EINTR`, so the loop runs the attempt again), and any other `errno`
+/// re-raised as the call's failure. Every interruptible call in `std.os` loops through here, so
+/// each attempt ends with the same check:
+/// `if std.os.settle(got)? is .Some(value) { break value } else { continue }`.
+pub fn std.os.settle<T>(move got: std.os.Attempt<T>) -> Option<T> fails { std.os.Errno } {
+    match got {
+        std.os.Attempt.Done { value } => Option.Some(value),
+        std.os.Attempt.Again => Option.None,
+        std.os.Attempt.Err { code } => fail std.os.Errno { code },
+    }
+}
+
+/// A syscall's `errno` as a retry answer: `EINTR` means the signal arrived before the call did
+/// anything, so it runs again, and every other code is the failure the call left.
+pub fn std.os.interrupted<T>(code: i32) -> std.os.Attempt<T> {
+    if code == std.os.EINTR { std.os.Attempt.Again } else { std.os.Attempt.Err { code } }
+}
+
+/// An owned OS file descriptor. `linear`, so forgetting `std.os.close(move fd)` is a check error.
+/// `raw` is `priv`: application code cannot read `fd.raw`, construct an `Fd` literal or
+/// destructure an `Fd`. Read the number with `fd.borrow().raw_fd()` or transfer ownership
+/// with [[std.os.into_raw]] and [[std.os.from_raw]].
+pub linear struct std.os.Fd {
+    priv raw: i32,
+}
+
+/// A socket address as C sees it: `struct sockaddr_in` (16 bytes) at the front of a
+/// `sockaddr_storage`-sized 128-byte place, so `connect` carries any family's address
+/// (`getaddrinfo` writes up to 28 bytes for IPv6) without a second C shape. `port` and `addr` are
+/// in network byte order. Darwin starts it with `len` (16) and a one-byte `family` (`AF_INET`, 2);
+/// Linux with a two-byte little-endian `family`, so there `len` holds 2 and `family` 0
+/// (`std.os.sockaddr_in`). Crosses into C by pointer.
+@derive(Copy)
+@repr(C)
+pub struct std.os.SockAddrIn {
+    len: u8,
+    family: u8,
+    port: u16,
+    addr: u32,
+    zero: [u8; 120],
+}
+
+/// `socklen_t` (4 bytes) passed by pointer: the room `accept` may fill on the way in, the
+/// address length it wrote on the way out.
+@derive(Copy)
+@repr(C)
+pub struct std.os.SockLen {
+    len: u32,
+}
+
+/// An integer socket option value, the 4 bytes `setsockopt` reads through `optval`.
+@derive(Copy)
+@repr(C)
+pub struct std.os.SockOpt {
+    value: i32,
+}
+
+/// The buffer a kernel call fills through a pointer: 128 zero bytes, enough for `getsockopt`
+/// (`TCP_INFO`, 104 or 112 bytes; an integer option takes the first 4, `std.os.get_option`) and
+/// `ioctl`'s request-sized argument (a `struct winsize` is 8, a `termios` 72). The caller reads the
+/// bytes back in the layout its `level`/`request` defines.
+@derive(Copy)
+@repr(C)
+pub struct std.os.SockValue {
+    bytes: [u8; 128],
+}
+
+/// The little-endian `u32` at byte offset `at` of `value`: the integer a `getsockopt` option or an
+/// `ioctl` request answers with. Both kernels' numbers are little-endian on the targets `std`
+/// supports (x86_64 and arm64), so the bytes are read in place.
+pub fn std.os.SockValue.load_u32_le(value: std.os.SockValue, at: u64) -> u32 requires at <= 124u64 {
+    std.bytes.load_u32_le(value.bytes, at)
+}
+
+/// The little-endian `u64` at byte offset `at` of `value`.
+pub fn std.os.SockValue.load_u64_le(value: std.os.SockValue, at: u64) -> u64 requires at <= 120u64 {
+    std.bytes.load_u64_le(value.bytes, at)
+}
+
+/// Writes little-endian `x` at byte offset `at` of `value`, the layout `std.os.SockValue.load_u32_le` reads
+/// and a fake layer answers a `getsockopt`/`ioctl` with.
+pub fn std.os.SockValue.put_u32_le(mut value: std.os.SockValue, at: u64, x: u32) requires at <= 124u64 {
+    std.bytes.store_u32_le_slice(mut value.bytes, at, x)
+}
+
+/// Writes little-endian `x` at byte offset `at` of `value`.
+pub fn std.os.SockValue.put_u64_le(mut value: std.os.SockValue, at: u64, x: u64) requires at <= 120u64 {
+    std.bytes.store_u64_le_slice(mut value.bytes, at, x)
+}
+
+/// One `struct pollfd` (8 bytes): the descriptor, the `POLL*` events wanted and the ones it
+/// reported.
+@derive(Copy)
+@repr(C)
+pub struct std.os.PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+/// The descriptors one `poll` waits on at once: sixteen `struct pollfd` in a row (128 bytes),
+/// `nfds` counting the filled ones at the front. A wait on more goes in rounds, or through
+/// `std.os.Poll`, the kernel's own readiness queue. `Libc.poll` takes one of these by pointer.
+@derive(Copy)
+@repr(C)
+pub struct std.os.PollBatch {
+    items: [std.os.PollFd; 16],
+}
+
+/// A batch whose first descriptor is `fd`, waiting for `events` (`std.os.POLLIN`,
+/// `std.os.POLLOUT`): the one-descriptor wait, as `nfds` of 1.
+pub fn std.os.poll_batch(fd: i32, events: i16) -> std.os.PollBatch {
+    let fds: std.os.PollBatch = std.os.PollBatch {
+        items: [std.os.PollFd { fd: 0, events: 0, revents: 0 }; 16],
+    }
+    fds.items[0] = std.os.PollFd { fd, events, revents: 0 }
+    fds
+}
+
+/// Darwin's `struct kevent64_s` (48 bytes, 8-aligned): one change or event for `kevent64`.
+/// `filter` is a negative constant (`EVFILT_READ` = -1, `EVFILT_WRITE` = -2), never a bitmask.
+/// `fflags`, `data` and `ext` default to zero, so a constructor names only what it sets.
+@derive(Copy)
+@repr(C)
+pub struct std.os.Kevent64 {
+    ident: u64,
+    filter: i16,
+    flags: u16,
+    fflags: u32 = 0,
+    data: i64 = 0,
+    udata: u64,
+    ext: [u64; 2] = [0; 2],
+}
+
+/// Low-level POSIX calls into `libc`: `[u8]` / `mut [u8]` cross as `(ptr, size_t)`, `[[u8]]`
+/// crosses in place as `(const struct iovec *, int)`, read `str` crosses as a NUL-checked
+/// `const char *`, flat structs (`SockAddrIn`, `SockLen`, `SockOpt`, `SockValue`, `PollBatch`)
+/// cross by pointer (`mut` ones C writes), `...` marks Darwin/C variadic stack arguments, negative
+/// results read `errno` into `std.os.Errno`. Every call is MT-Safe and reaches no process-global
+/// state, so the service is `shareable`: a scoped worker may reach it. The process-global calls live
+/// apart, on `EnvRawSys` / `std.sys.EnvSys` (`getenv`) and `std.sys.ProcSys` (`signal`, `_exit`, `kill`).
+///
+/// Reuse the binding on the service the caller needs. Both `Libc` and `std.os.FdAtSys` bind
+/// `open`, `read` and `write`; the latter also binds descriptor-relative calls such as `openat`.
+/// The variadic `Libc.ioctl` takes a `SockValue` buffer. Each caller reads the layout its request
+/// defines: an integer for `FIONREAD` in `ioctl_int`, a `struct winsize` for `TIOCGWINSZ` in
+/// `std.os.term_winsize` and `std.sys.Tty.Live`.
+pub shareable extern service std.os.Libc {
+    fn open(path: str, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    fn open_cstr(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    @target(os: "linux", os: "macos", os: "wasm")
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    /// `fcntl` with a pointer argument (`F_GETPATH` fills a `PATH_MAX` buffer with the kernel's
+    /// path): the variadic declaration above is `i32`-shaped, and a buffer address is not. C's
+    /// `int fcntl(int, int, ...)` is variadic on every target, so this one is too: Darwin arm64
+    /// passes variadic arguments on the stack, so both bindings must mark the argument variadic.
+    @target(os: "linux", os: "macos", os: "wasm")
+    fn fcntl_ptr(fd: i32, cmd: i32, ...arg: u64) -> i32 fails { std.os.Errno } = "fcntl";
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn pread(fd: i32, mut buf: [u8], offset: i64) -> i64 fails { std.os.Errno } = "pread";
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
+    fn writev(fd: i32, iov: [[u8]]) -> i64 fails { std.os.Errno } = "writev";
+    @target(os: "linux", os: "macos", os: "wasm")
+    fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat";
+    fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync";
+    /// Takes the advisory lock `operation` (`LOCK_*`) on the file open as `fd`, holding it
+    /// until the unlock, the descriptor's close or the process's exit.
+    @target(os: "linux", os: "macos", os: "wasm")
+    fn flock(fd: i32, operation: i32) -> i32 fails { std.os.Errno } = "flock";
+    /// Flushes the data blocks of the file open as `fd`, without the metadata `fsync` lands
+    /// too.
+    fn fdatasync(fd: i32) -> i32 fails { std.os.Errno } = "fdatasync";
+    fn unlink(path: str) -> i32 fails { std.os.Errno } = "unlink";
+    fn unlink_cstr(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unlink";
+    fn rename(from: str, to: str) -> i32 fails { std.os.Errno } = "rename";
+    fn rename_cstr(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rename";
+    @target(os: "linux", os: "macos", os: "wasm")
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket";
+    @target(os: "linux", os: "macos", os: "wasm")
+    fn connect(fd: i32, addr: std.os.SockAddrIn, len: u32) -> i32 fails { std.os.Errno } = "connect";
+    @target(os: "linux", os: "macos", os: "wasm")
+    fn setsockopt(fd: i32, level: i32, name: i32, value: std.os.SockOpt, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+    @target(os: "linux", os: "macos", os: "wasm")
+    fn getsockopt(fd: i32, level: i32, name: i32, mut value: std.os.SockValue, mut len: std.os.SockLen) -> i32 fails { std.os.Errno } = "getsockopt";
+    @target(os: "linux", os: "macos", os: "wasm")
+    fn ioctl(fd: i32, request: u64, ...mut value: std.os.SockValue) -> i32 fails { std.os.Errno } = "ioctl";
+    @target(os: "linux", os: "macos", os: "wasm")
+    fn poll(mut fds: std.os.PollBatch, nfds: std.ffi.CNfds, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll";
+    @target(os: "linux", os: "macos", os: "wasm")
+    fn bind(fd: i32, addr: std.os.SockAddrIn, len: u32) -> i32 fails { std.os.Errno } = "bind";
+    @target(os: "linux", os: "macos", os: "wasm")
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen";
+    @target(os: "linux", os: "macos", os: "wasm")
+    fn accept(fd: i32, mut addr: std.os.SockAddrIn, mut len: std.os.SockLen) -> i32 fails { std.os.Errno } = "accept";
+    /// Ends our side of stream socket `fd` (`how` 1, `std.os.SHUT_WR`): the peer reads what is
+    /// queued, then a clean end of file.
+    @target(os: "linux", os: "macos", os: "wasm")
+    fn shutdown(fd: i32, how: i32) -> i32 fails { std.os.Errno } = "shutdown";
+    @target(os: "linux", os: "macos", os: "wasm")
+    fn getsockname(fd: i32, mut addr: std.os.SockAddrIn, mut len: std.os.SockLen) -> i32 fails { std.os.Errno } = "getsockname";
+    @target(os: "linux", os: "macos", os: "wasm")
+    fn getpeername(fd: i32, mut addr: std.os.SockAddrIn, mut len: std.os.SockLen) -> i32 fails { std.os.Errno } = "getpeername";
+}
+
+pub fn std.os.close(move fd: std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
+    match fd {
+        std.os.Fd { raw } => {
+            if std.os.target() is .Windows {
+                win_fd_close(raw)?
+            } else {
+                provide { std.os.FdAtSys } { std.os.FdAtSys.close(raw)? };
+                ()
+            }
+        }
+    }
+}
+
+/// Gives up ownership of `fd` and returns its descriptor, still open. Whoever holds the integer
+/// must hand it back with `std.os.from_raw` before it is closed.
+pub fn std.os.into_raw(move fd: std.os.Fd) -> i32 {
+    match fd {
+        std.os.Fd { raw } => raw,
+    }
+}
+
+/// Takes ownership of the open descriptor `raw`, as `std.os.into_raw` gave it up or as C or
+/// the parent process handed it over (`0` for standard input). The caller promises nothing else
+/// owns `raw`; two `Fd`s for one descriptor close it twice.
+pub fn std.os.from_raw(raw: i32) -> std.os.Fd {
+    std.os.Fd { raw }
+}
+
+/// Writes all of `s` to standard output. `Libc` needs `ffi` in the package's manifest;
+/// [[std.sys.Stdio.write_out]] doesn't.
+pub fn std.os.print(s: str) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        win_write_std(1i32, s)?
+    } else {
+        std.os.write_raw_all(1, s)?
+    }
+}
+
+/// Writes all of `s` to standard error.
+pub fn std.os.eprint(s: str) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        win_write_std(2i32, s)?
+    } else {
+        std.os.write_raw_all(2, s)?
+    }
+}
+
+/// Runs a whole-input CLI filter: reads all of stdin as bytes, calls `body(input, mut out)`
+/// once, then writes `out` to stdout in one buffered write. Both buffers free themselves at the
+/// end, on every path. For a line filter, call `std.bytes.each_line` inside `body`; test `body`
+/// without I/O through `std.bytes.filter_str`. Memory is the input plus the output; a stream or
+/// an interactive tool reads and writes descriptors itself. A whole `main`:
+/// `provide { std.os.Libc } { std.os.filter(report)?; 0 }`.
+@inline
+pub fn std.os.filter(body: |[u8], mut std.bytes.Bytes| -> ()) needs { std.os.Libc } fails { std.os.Errno } {
+    let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    if std.os.target() is .Windows {
+        win_read_stdin_all(mut data)?
+    } else {
+        std.os.read_stdin(mut data)?
+    }
+    body(data.view_of(), mut out)
+    if std.os.target() is .Windows {
+        win_write_std(1i32, out.view_of())?
+    } else {
+        std.os.write_raw_all(1, out.view_of())?
+    }
+}
+
+/// Ends the process with exit status `code`, without returning. To set the status when a program
+/// finishes normally, return a `u8` from `main`, which needs no FFI.
+pub fn std.os.exit(code: u8) needs { std.os.Libc } {
+    std.rt.profile_process_exit()
+    if std.os.target() is .Windows {
+        win_exit_process(code.to_u32())
+    } else {
+        provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code.to_i32()) }
+    }
+}
+
+/// The runtime's raw argument table, read one at a time: `get(i)` is the `i`th argument after the
+/// program's name, or `None` past the last. Natively that is `argv[i + 1]`; under `blood run` it
+/// is the `i`th argument after a parameterless entry.
+///
+/// The native bridge for `std.sys.SystemEnv.arg` and `std.sys.Env.Snapshot.arg` (rewritten to
+/// `std.rt.arg_at`). Marked `shareable` because it only reads the immutable process argument table
+/// (and on Windows, the once-published atomic `GetCommandLineW` cache). Wiring it costs `.Ffi`;
+/// [[std.os.args]] and [[std.os.args_bytes]] read through `std.sys.Env` instead.
+pub shareable extern service std.os.Argv {
+    fn get(index: u64) -> Option<str> = "blood_arg";
+}
+
+/// Non-null pointer handle to a NUL-terminated environment variable key (`<= 255`B stack buffer or `> 255`B `Arena`).
+/// Crosses `extern service` as `ptr` (`declare ptr @getenv(ptr)` on both 64-bit and 32-bit targets).
+@derive(Copy)
+@repr(transparent)
+priv struct EnvKeyPtr {
+    priv addr: u64,
+}
+
+/// Raw process-global `getenv` returning an unvalidated C string pointer so invalid UTF-8 values
+/// never trap at the FFI boundary. Not `shareable`, matching `std.sys.EnvSys`.
+@target(os: "linux", os: "macos", os: "wasm")
+priv extern service EnvRawSys {
+    fn getenv_raw(name: EnvKeyPtr) -> Option<std.ffi.CStr> = "getenv";
+}
+
+priv const ENV_STACK_KEY_MAX: u64 = 255;
+
+@overflow(trap)
+priv fn env_state_get(slot: u8) -> u64 = @intrinsic("rt_state_get");
+
+@overflow(trap)
+priv fn env_store_u8(base: u64, off: u64, value: u8) = @intrinsic("rt_store_u8");
+
+@overflow(trap)
+priv fn env_u8_slice_ptr(s: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
+
+/// Copies `name` and its trailing NUL into the caller's arena without initializing CStr's region.
+priv fn env_key_ptr(name: str) -> Option<EnvKeyPtr> needs { Arena } {
+    for i in 0..name.len { if name.byte(i) == 0 { return .None } }
+    let key: u64 = std.rt.arena_alloc(env_state_get(std.rt.STATE_ARENA_WM), name.len + 1, 1, false, 0)
+    for i in 0..name.len { env_store_u8(key, i, name.byte(i)) }
+    env_store_u8(key, name.len, 0)
+    .Some(EnvKeyPtr { addr: key })
+}
+
+/// Looks up `name` via `EnvRawSys.getenv_raw`, staging keys up to 255 bytes in a stack `[u8; 256]`
+/// buffer so ordinary environment queries do not adopt the 1 MiB thread `Arena`.
+priv fn getenv_posix_str(name: str) -> str fails { NotFound } {
+    if std.os.target() is .Windows { fail NotFound {} }
+    for i in 0..name.len { if name.byte(i) == 0 { fail NotFound {} } }
+    if name.len <= ENV_STACK_KEY_MAX {
+        let buf: [u8; 256] = [0; 256]
+        for i in 0..name.len { buf[i] = name.byte(i) }
+        let key: EnvKeyPtr = EnvKeyPtr { addr: env_u8_slice_ptr(buf) }
+        let raw: std.ffi.CStr = provide { EnvRawSys } { EnvRawSys.getenv_raw(key) } ?? fail NotFound {}
+        return try { raw.to_str()? } catch { Malformed { .. } => fail NotFound {} }
+    }
+    provide { Arena } {
+        let key: EnvKeyPtr = env_key_ptr(name) ?? fail NotFound {}
+        let raw: std.ffi.CStr = provide { EnvRawSys } { EnvRawSys.getenv_raw(key) } ?? fail NotFound {}
+        try { raw.to_str()? } catch { Malformed { .. } => fail NotFound {} }
+    }
+}
+
+priv fn getenv_posix_bytes(name: str) -> Option<std.bytes.Bytes> {
+    if std.os.target() is .Windows { return .None }
+    for i in 0..name.len { if name.byte(i) == 0 { return .None } }
+    if name.len <= ENV_STACK_KEY_MAX {
+        let buf: [u8; 256] = [0; 256]
+        for i in 0..name.len { buf[i] = name.byte(i) }
+        let key: EnvKeyPtr = EnvKeyPtr { addr: env_u8_slice_ptr(buf) }
+        let .Some(value) = provide { EnvRawSys } { EnvRawSys.getenv_raw(key) } else { return .None }
+        return .Some(std.rt.cstr_bytes(value))
+    }
+    provide { Arena } {
+        let .Some(key) = env_key_ptr(name) else { return .None }
+        let .Some(value) = provide { EnvRawSys } { EnvRawSys.getenv_raw(key) } else { return .None };
+        .Some(std.rt.cstr_bytes(value))
+    }
+}
+
+/// The program's command-line arguments after its own name, in order: `./tool -l "a b"` gives
+/// `["-l", "a b"]`, and so does `blood run ns.tool -l "a b"`.
+///
+/// Read through `std.sys.Env`, so this costs `.Env` and a package declaring `caps: [.Env]` is
+/// enough: no `.Ffi`, because no C argument table is wired. A test that wires its own
+/// `std.sys.Env` layer supplies its own arguments; arguments with
+/// invalid UTF-8 bytes decode lossily with `U+FFFD` instead of trapping. [[std.os.args_bytes]]
+/// hands back the same words as raw OS bytes under the same `.Env`.
+pub fn std.os.args() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = Vec.new()
+    loop (i: u64 = 0) {
+        match std.sys.Env.arg(i) {
+            .Some(value) => {
+                out.push(value)
+                continue(i + 1)
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Raw OS bytes of the program's own name (`argv[0]`), or `None` when the active `std.sys.Env`
+/// layer provides no argument table. Linux and macOS hand back `argv[0]` byte for byte, so
+/// `./bawk`, `/tmp/bawk`, a symlink and `env FOO=1 bawk` all keep the exact word the kernel
+/// received; Windows decodes token `0` of `GetCommandLineW()`. Never `ENVIRON["_"]`, which names
+/// `env` under `env FOO=1 bawk`.
+///
+/// Read under `std.sys.Env`, the capability for the process's own environment and argument
+/// table, so a package declaring `caps: [.Env]` reads it with no `.Ffi`. Reads through the active
+/// `std.sys.Env` ([[std.sys.Env.arg0_bytes]]), like [[std.os.arg_bytes]]; layers that do not
+/// override it return `None`.
+pub fn std.os.argv0_bytes() -> Option<std.bytes.Bytes> needs { std.sys.Env } {
+    std.sys.Env.arg0_bytes()
+}
+
+/// Raw OS bytes of the `index`th command-line argument after the program's own name
+/// (`argv[index + 1]`), or `None` past the last, without UTF-8 validation on POSIX. On Windows
+/// (when reading the process command line), returns UTF-8 bytes decoded from UTF-16
+/// `GetCommandLineW()`.
+///
+/// Reads through the active `std.sys.Env`; [[std.os.args]] gives the same arguments as text.
+pub fn std.os.arg_bytes(index: u64) -> Option<std.bytes.Bytes> needs { std.sys.Env } {
+    std.sys.Env.arg_bytes(index)
+}
+
+/// Raw OS bytes of every command-line argument after the program's own name, in order, without
+/// UTF-8 validation on POSIX (UTF-8 bytes decoded from UTF-16 `GetCommandLineW()` on Windows).
+///
+/// Collects [[std.os.arg_bytes]] until the first `None`. An empty argument is still a word.
+pub fn std.os.args_bytes() -> Vec<std.bytes.Bytes> needs { std.sys.Env } {
+    let out: Vec<std.bytes.Bytes> = []
+    while std.os.arg_bytes(out.len()) is .Some(value) {
+        out.push(move value)
+    }
+    out
+}
+
+/// POSIX raw `getenv` backing [[std.sys.SystemEnv.var]]. Fails `NotFound` on Windows (where
+/// `SystemEnv.var` calls `win_env_var`), when `name` is invalid (empty, contains `=` or NUL) or
+/// unset, or when the value is not valid UTF-8.
+priv fn os_env_raw(name: str) -> str fails { NotFound } {
+    if std.os.target() is .Windows {
+        fail NotFound {}
+    }
+    if !env_name_ok(name) {
+        fail NotFound {}
+    }
+    getenv_posix_str(name)?
+}
+
+/// POSIX raw `getenv` backing [[std.sys.SystemEnv.var_bytes]]. Returns `None` on Windows (where
+/// `SystemEnv.var_bytes` calls `std.rt.env_live_var_bytes`), when `name` is invalid, or when
+/// unset.
+priv fn os_env_bytes_raw(name: str) -> Option<std.bytes.Bytes> {
+    if std.os.target() is .Windows {
+        return .None
+    }
+    if !env_name_ok(name) {
+        return .None
+    }
+    getenv_posix_bytes(name)
+}
+
+/// Reads environment variable `name` as valid UTF-8 text, delegating to the active
+/// `std.sys.Env` layer. Fails `NotFound` when `name` is unset, empty (`""`), contains `=` or an
+/// embedded NUL, or when its value contains invalid UTF-8 bytes; use [[std.os.env_bytes]] for
+/// raw OS bytes.
+///
+/// Read under `std.sys.Env`, the capability for the process's own environment, so a package
+/// declaring `caps: [.Env]` reads it with no `.Ffi`.
+pub fn std.os.env(name: str) -> str needs { std.sys.Env } fails { NotFound } {
+    match std.sys.Env.var(name) {
+        .Some(value) => value,
+        .None => fail NotFound {},
+    }
+}
+
+/// Reads environment variable `name` as an owned copy of its raw OS bytes (without the trailing
+/// NUL), delegating to the active `std.sys.Env.var_bytes` layer. Yields `None` when unset, when
+/// `name` is empty (`""`), contains `=`, or holds an embedded NUL. Never validates UTF-8 or
+/// traps on non-UTF-8 values; on Windows `SystemEnv` delegates to
+/// `std.rt.env_live_var_bytes` with lossless WTF-8 and ASCII-only case folding matching
+/// `std.sys.Env.var_bytes`.
+///
+/// Read under `std.sys.Env`, the capability for the process's own environment, so a package
+/// declaring `caps: [.Env]` reads it with no `.Ffi`.
+pub fn std.os.env_bytes(name: str) -> Option<std.bytes.Bytes> needs { std.sys.Env } {
+    std.sys.Env.var_bytes(name)
+}
+
+/// Every environment entry as raw `"NAME=value"` bytes, in the order the active `std.sys.Env`
+/// layer supplies them, without UTF-8 validation: a parent's `LC_ALL=C` keys and values keep every
+/// byte. Delegates to [[std.sys.Env.vars_bytes]], so entries without `=` or with an empty key are
+/// omitted and the active `std.sys.Env` layer supplies its own entries. For one named lookup use
+/// [[std.os.env]] (text) or [[std.os.env_bytes]] (raw).
+///
+/// Read under `std.sys.Env`, the capability that already reaches every variable: a `needs {}`
+/// pure function cannot call this.
+pub fn std.os.environ_bytes() -> Vec<std.bytes.Bytes> needs { std.sys.Env } {
+    let entries: Vec<std.sys.EnvEntryBytes> = std.sys.Env.vars_bytes()
+    let out: Vec<std.bytes.Bytes> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        let line: std.bytes.Bytes = std.bytes.Bytes.with_capacity(entry.key.len() + 1u64 + entry.value.len())
+        line.push_bytes(entry.key.view_of())
+        line.push_byte('=')
+        line.push_bytes(entry.value.view_of())
+        out.push(move line)
+    }
+    out
+}
+
+/// One process-exit action (per interpreter run). The runtime owns a copy of the bytes
+/// and descriptors. A refused replacement leaves the previous registration intact.
+pub extern service std.os.ExitCleanup {
+    @target(os: "linux", os: "macos")
+    priv fn _marker() -> i32 = "getpid";
+}
+
+/// An exclusive guard requires an empty slot and cannot be replaced.
+pub fn std.os.ExitCleanup.register(out_fd: i32, bytes: [u8], input_fd: i32, exclusive: i32) -> i32 needs { std.os.ExitCleanup } fails { std.os.Errno } {
+    let code: i32 = std.rt.term_exit_register(out_fd, bytes, input_fd, exclusive)
+    if code != 0i32 { fail std.os.Errno { code } }
+    0i32
+}
+
+/// Prepend `off` to the registered inverse snapshot before writing `on` to the registered output, rolling back only when zero bytes were written.
+/// Returns an errno (0 on success), as does finish.
+pub fn std.os.ExitCleanup.step(on: [u8], off: [u8]) -> i32 needs { std.os.ExitCleanup } {
+    std.rt.term_exit_step(on, off)
+}
+
+/// Runs the registered cleanup (restoring cooked mode and inverse bytes) and clears the slot.
+pub fn std.os.ExitCleanup.finish() -> i32 needs { std.os.ExitCleanup } {
+    std.rt.term_exit_finish()
+}
+
+/// Drops the registered cleanup without writing inverse bytes or changing terminal mode.
+pub fn std.os.ExitCleanup.clear() -> i32 needs { std.os.ExitCleanup } {
+    std.rt.term_exit_clear()
+}
+
+/// The logical CPUs this process may run on (its affinity mask, else `_SC_NPROCESSORS_ONLN`), at least `1`.
+pub fn std.os.cpu_count() -> u64 needs { std.os.Libc } { std.rt.cpu_count() }
+
+/// `x` quoted for `/bin/sh`: one single-quoted word with every `'` closed, escaped and
+/// reopened, so no byte of `x` can end the word or trigger shell expansion.
+pub fn std.os.shell_quote(x: str) -> str {
+    let bytes: [u8] = x
+    let count = bytes.len()
+    if count == 0 { return "''" }
+    let first = std.bytes.find_byte(bytes, 0, count, '\'')
+    // Pre-size via `Bytes` rather than `std.text.with_capacity` (whose runtime path reads TLS and
+    // raw memory) so `shell_quote` stays `Pure` and `const`-evaluable, and tests calling it stay
+    // cacheable. Splitting only on ASCII `'` (0x27) preserves UTF-8.
+    if first == count {
+        let out = std.bytes.Bytes.with_capacity(count + 2)
+        out.push_byte('\'')
+        out.push_bytes(bytes)
+        out.push_byte('\'')
+        let len = out.len()
+        return text_into_str(out.into_buf(), len)
+    }
+    let out = std.bytes.Bytes.with_capacity(count + 5)
+    out.push_byte('\'')
+    let start: u64 = 0
+    let hit = first
+    while hit < count {
+        if hit > start { out.push_bytes(bytes[start..hit]) }
+        out.push_str("'\\''")
+        start = hit + 1
+        hit = std.bytes.find_byte(bytes, start, count, '\'')
+    }
+    if start < count { out.push_bytes(bytes[start..count]) }
+    out.push_byte('\'')
+    let len = out.len()
+    text_into_str(out.into_buf(), len)
+}

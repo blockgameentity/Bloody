@@ -1,0 +1,1210 @@
+namespace blood.query;
+
+priv fn w14_tmp_root() -> str needs { std.os.Libc } {
+    let t1 = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? ""
+    if t1.len != 0 { return t1 }
+    let t2 = provide { std.sys.SystemEnv } { std.sys.Env.var("TEMP") } ?? ""
+    if t2.len != 0 { return t2 }
+    "/tmp"
+}
+
+priv fn w14_copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    let entries = std.sys.Fs.list(src)?
+    for e in entries {
+        let from = std.path.join(src, e.name)
+        let to = std.path.join(dst, e.name)
+        match e.kind {
+            .Dir => w14_copy_tree(from, to)?
+            .File => {
+                let bytes = std.sys.Fs.read(from)?
+                std.sys.Fs.write_atomic(to, bytes.view_of())?
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn w14_set_mtime(dir: str, name: str, sec: i64, nsec: i64) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target_os() >= 2u8 { return }
+    let dfd = std.os.DirFd.open_dir(dir)?
+    defer std.os.DirFd.close_quiet(move dfd)
+    let t = std.os.Timespec { sec, nsec }
+    std.os.utimensat(dfd, name, std.os.FileTimes { access: t, modified: t }, 0)?
+}
+
+priv fn w14_shift_tree_mtime(dir: str, sec: i64, nsec: i64) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    if std.os.target_os() >= 2u8 { return }
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => w14_shift_tree_mtime(full, sec, nsec)?
+            .File => w14_set_mtime(dir, e.name, sec, nsec)?
+            _ => ()
+        }
+    }
+}
+
+priv fn w14_flip_preserving_mtime(dir: str, name: str, at: u64) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno, CacheFault } {
+    let path = std.path.join(dir, name)
+    let st = std.sys.Fs.lstat(path)?
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    let one = std.bytes.Bytes.new()
+    let read_res = try std.sys.Fs.read_at(fd, at, 1, mut one)
+    if (read_res.ok() ?? 0u64) != 1u64 {
+        std.sys.close_quiet(move fd)
+        fail CacheFault.Damaged
+    }
+    let write_res = try std.sys.Fs.write_at(fd, at, [one.view_of()[0] ^ 0x5au8])
+    std.sys.close_quiet(move fd)
+    if (write_res.ok() ?? 0u64) != 1u64 { fail CacheFault.Storage }
+    let sec = st.modified.ns / 1_000_000_000i64
+    let nsec = st.modified.ns - sec * 1_000_000_000i64
+    w14_set_mtime(dir, name, sec, nsec)?
+}
+
+priv fn w14_dir_bytes(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total = 0u64
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => total += w14_dir_bytes(full)?
+            .File => {
+                let st = std.sys.Fs.lstat(full)?
+                total += st.len
+            }
+            _ => ()
+        }
+    }
+    total
+}
+
+priv fn w14_dir_digest(dir: str) -> blood_core.ContentDigest needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    entries.sort_by_key(|e: std.sys.DirEntry| -> str { e.name.clone() })
+    let acc = std.bytes.Bytes.new()
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        acc.push_str(e.name)
+        acc.push_bytes([0u8])
+        match e.kind {
+            .Dir => {
+                acc.push_bytes([1u8])
+                w14_dir_digest(full)?.append_le(mut acc)
+            }
+            .File => {
+                acc.push_bytes([2u8])
+                let bytes = std.sys.Fs.read(full)?
+                blood_core.digest("w14.file", bytes.view_of()).append_le(mut acc)
+            }
+            _ => acc.push_bytes([3u8])
+        }
+    }
+    blood_core.digest("w14.dir", acc.view_of())
+}
+
+priv fn w14_stage_memo(mut cache: Cache, mut wave: Wave, req: QueryRequest, lo: u64, payload: Vec<u8>, reads: Vec<u32>) -> blood_core.Probe needs { std.sys.Fs } fails { CacheFault } {
+    let product = member_product(blood_core.DefId { hi: 73, lo }, .Check)
+    let probe = blood_core.Probe { product, domain: req.domains.check }
+    let out = blood_core.Output { facet: .DevInput, answer: .Ready(payload.clone()) }
+    let task = cache.ordinals.task(product)?
+    let facet = stage_blob(mut cache, product, out.clone(), blood_core.projection(out), .None)?
+    replace_memo(mut cache, task, .Some(Memo { probe, reads: reads.clone(), peers: [], outputs: [facet] }))?
+    wave.computed.insert(product, [out])
+    probe
+}
+
+priv fn w14_symlink(target: str, dir: str, name: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let dfd = std.os.DirFd.open_dir(dir)?
+    defer std.os.DirFd.close_quiet(move dfd)
+    std.os.symlinkat(target, dfd, name)?
+}
+
+priv fn w14_pack_is_closed(cache: Cache) -> bool {
+    !pack_map_is_open(cache.maps.base) && !pack_map_is_open(cache.maps.tail) &&
+        !pack_map_is_open(cache.ordinals.base_map) && !pack_map_is_open(cache.ordinals.tail_map)
+}
+
+test "content-digest check_image survives cp -r without -p and fails closed on 1-byte flip or resize" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir(w14_tmp_root(), "b2_w14_cpr")?
+        defer { let _ = (try std.os.remove_all(root)).ok() };
+
+        let orig = std.path.join(root, "orig")
+        std.sys.Fs.make_dir_all(orig)?
+        let req = QueryRequest { cache_dir: orig.clone(), checkout: .Some(blood_core.input_digest(b"w14-co")), ..cutoff_request() }
+        let pin = log_pin()?
+
+        // 1. Base install + 2 tail appends so memo.pack, intern.pack, memo.a, intern.a, HEAD all exist
+        //    and memo.a holds an intermediate Run + tip Run.
+        let p0_bytes = std.rand.stream_bytes(11, 32_768)
+        let p1_bytes = std.rand.stream_bytes(22, 128)
+        let p2_bytes = std.rand.stream_bytes(33, 128)
+
+        let w = engine_fresh(pin, req.clone())
+        defer w.close()
+        let wave0 = Wave { domains: req.domains, parameters: Map.new() }
+        let probe0 = w14_stage_memo(mut w, mut wave0, req, 1, p0_bytes.clone(), [])?
+        engine_install(mut w, req, pin.fence, mut wave0)
+        assert w.stats.install_failures == 0
+
+        let wave1 = Wave { domains: req.domains, parameters: Map.new() }
+        let probe1 = w14_stage_memo(mut w, mut wave1, req, 2, p1_bytes.clone(), [])?
+        engine_install(mut w, req, pin.fence, mut wave1)
+        assert w.stats.install_failures == 0
+
+        let wave2 = Wave { domains: req.domains, parameters: Map.new() }
+        let probe2 = w14_stage_memo(mut w, mut wave2, req, 3, p2_bytes.clone(), [])?
+        engine_install(mut w, req, pin.fence, mut wave2)
+        assert w.stats.install_failures == 0
+        w.close()
+
+        let seal = read_seal(orig)?
+        assert seal.image.tail is .Some(.Main)
+        assert seal.image.base_root != seal.image.root
+        assert seal.image.base_stamp == 0i64 && seal.image.stamp == 0i64
+
+        // Record intermediate run offset for corruption check later.
+        let insp = open_cache(pin, req.clone())?
+        defer insp.close()
+        load_directory(mut insp)?
+        assert insp.graph.runs.len() == 3
+        let mid_span = insp.graph.runs[2].previous ?? fail NotFound {}
+        assert mid_span.at >= seal.image.base && mid_span != seal.image.root
+        let block0_span = insp.graph.blocks[0].span
+        assert block0_span.at < seal.image.base
+        insp.close()
+
+        // 2. Copy without preserving mtime or inode (fresh files + shifted mtime).
+        let copy = std.path.join(root, "copy")
+        w14_copy_tree(orig, copy)?
+        let shifted_sec = 1_700_000_123i64
+        let shifted_nsec = 456_789_000i64
+        w14_shift_tree_mtime(copy, shifted_sec, shifted_nsec)?
+        let orig_st = std.sys.Fs.lstat(std.path.join(orig, "memo.pack"))?
+        let copy_st = std.sys.Fs.lstat(std.path.join(copy, "memo.pack"))?
+        assert copy_st.len == orig_st.len
+        if std.os.target_os() < 2u8 {
+            assert copy_st.inode != orig_st.inode
+            assert copy_st.modified.ns != orig_st.modified.ns
+        }
+
+        // Replay hits 100% cleanly on the copied cache.
+        let copy_req = QueryRequest { cache_dir: copy.clone(), ..req.clone() }
+        assert repeat_check(pin, copy_req.clone())
+        let c = open_cache(pin, copy_req.clone())?
+        defer c.close()
+        assert c.stats.rebuilds == 0 && c.parent == .Some(seal)
+        let m0 = read_memo(mut c, probe0)? ?? fail NotFound {}
+        let m1 = read_memo(mut c, probe1)? ?? fail NotFound {}
+        let m2 = read_memo(mut c, probe2)? ?? fail NotFound {}
+        assert read_blob(mut c, output_key(probe0.product, .DevInput), m0.outputs[0].blob)?.answer == .Ready(p0_bytes.clone())
+        assert read_blob(mut c, output_key(probe1.product, .DevInput), m1.outputs[0].blob)?.answer == .Ready(p1_bytes)
+        assert read_blob(mut c, output_key(probe2.product, .DevInput), m2.outputs[0].blob)?.answer == .Ready(p2_bytes)
+        c.close()
+        assert w14_pack_is_closed(c)
+
+        // 3. Flip 1 byte preserving len and mtime -> fails closed.
+        //    (a) tip Run root in memo.a
+        let root_off = seal.image.root.at - seal.image.base
+        w14_flip_preserving_mtime(copy, "memo.a", root_off)?
+        assert (try check_image(copy, seal.image)) is .Err(.Damaged)
+        w14_flip_preserving_mtime(copy, "memo.a", root_off)?
+        check_image(copy, seal.image)?
+
+        //    (b) intermediate Run in memo.a
+        let mid_off = mid_span.at - seal.image.base
+        w14_flip_preserving_mtime(copy, "memo.a", mid_off)?
+        assert (try check_image(copy, seal.image)) is .Err(.Damaged)
+        w14_flip_preserving_mtime(copy, "memo.a", mid_off)?
+        check_image(copy, seal.image)?
+
+        //    (c) base_root footer in memo.pack
+        w14_flip_preserving_mtime(copy, "memo.pack", seal.image.base_root.at)?
+        assert (try check_image(copy, seal.image)) is .Err(.Damaged)
+        w14_flip_preserving_mtime(copy, "memo.pack", seal.image.base_root.at)?
+        check_image(copy, seal.image)?
+
+        //    (d) active answer block byte in memo.pack (authenticated lazily on read_blob)
+        w14_flip_preserving_mtime(copy, "memo.pack", block0_span.at)?
+        let c_bad = open_cache(pin, copy_req.clone())?
+        defer c_bad.close()
+        let mb = read_memo(mut c_bad, probe0)? ?? fail NotFound {}
+        assert (try read_blob(mut c_bad, output_key(probe0.product, .DevInput), mb.outputs[0].blob)) is .Err(.Damaged)
+        c_bad.close()
+        w14_flip_preserving_mtime(copy, "memo.pack", block0_span.at)?
+
+        //    (e) intern.pack directory byte -> open_packs rejects
+        w14_flip_preserving_mtime(copy, "intern.pack", INTERN_HEADER + 8u64)?
+        let bad_ix = try QueryIndex.open_packs(seal, copy)
+        assert bad_ix is .Err(.Damaged) || bad_ix is .Err(.Stale)
+        w14_flip_preserving_mtime(copy, "intern.pack", INTERN_HEADER + 8u64)?
+
+        // 4. Truncation and trailing garbage on memo.pack fail Damaged;
+        //    truncation on memo.a fails Damaged; trailing garbage on memo.a (crashed append) succeeds.
+        let memo_path = std.path.join(copy, "memo.pack")
+        let orig_memo = std.sys.Fs.read(memo_path)?
+        std.sys.Fs.write_atomic(memo_path, orig_memo.view_of()[0..orig_memo.len() - 1])?
+        assert (try check_image(copy, seal.image)) is .Err(.Damaged)
+        let longer_memo = orig_memo.clone()
+        longer_memo.push(0x7fu8)
+        std.sys.Fs.write_atomic(memo_path, longer_memo.view_of())?
+        assert (try check_image(copy, seal.image)) is .Err(.Damaged)
+        std.sys.Fs.write_atomic(memo_path, orig_memo.view_of())?
+        check_image(copy, seal.image)?
+
+        let tail_path = std.path.join(copy, "memo.a")
+        let orig_tail = std.sys.Fs.read(tail_path)?
+        std.sys.Fs.write_atomic(tail_path, orig_tail.view_of()[0..orig_tail.len() - 1])?
+        assert (try check_image(copy, seal.image)) is .Err(.Damaged)
+        let longer_tail = orig_tail.clone()
+        longer_tail.push(0xeeu8)
+        std.sys.Fs.write_atomic(tail_path, longer_tail.view_of())?
+        check_image(copy, seal.image)?
+    }
+}
+
+test "layered borrow mounts foreign base read-only, avoids copying, collapses chains, and fails closed" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir(w14_tmp_root(), "b2_w14_borrow")?
+        defer { let _ = (try std.os.remove_all(root)).ok() };
+
+        // 1. Build standalone foreign base `A` with 256 KiB incompressible payload + 160 ordinals.
+        let dir_a = std.path.join(root, "ws")
+        std.sys.Fs.make_dir_all(dir_a)?
+        let pin = log_pin()?
+        let req_a = QueryRequest { cache_dir: dir_a.clone(), ..cutoff_request() }
+        let base_payload = std.rand.stream_bytes(77, 262_144)
+        let wa = engine_fresh(pin, req_a.clone())
+        defer wa.close()
+        for i in 1..161u64 {
+            let _ = wa.ordinals.intern(.Member(blood_core.DefId { hi: 500, lo: i }))?
+        }
+        let wave_a = Wave { domains: req_a.domains, parameters: Map.new() }
+        let probe_a = w14_stage_memo(mut wa, mut wave_a, req_a, 1, base_payload.clone(), [])?
+        engine_install(mut wa, req_a, pin.fence, mut wave_a)
+        assert wa.stats.install_failures == 0
+        wa.close()
+
+        let seal_a = read_seal(dir_a)?
+        assert seal_a.image.prefix is .None && seal_a.image.borrowed is .None
+        let a_bytes = w14_dir_bytes(dir_a)?
+        let a_digest = w14_dir_digest(dir_a)?
+        assert a_bytes > 262_144u64
+
+        // 2. Borrow `A` into sibling `B` with a tiny delta (64 B).
+        let dir_b = std.path.join(root, "local")
+        std.sys.Fs.make_dir_all(dir_b)?
+        let req_b = QueryRequest { cache_dir: dir_b.clone(), scope: .Roots([probe_a.product]), ..cutoff_request() }
+        let wb = engine_attach(pin, req_a.clone(), .Some((seal_a, .None)))?
+        defer wb.close()
+        wb.opened = .None
+        wb.foreign = true
+        let delta_b = std.rand.stream_bytes(88, 64)
+        let wave_b = Wave { domains: req_b.domains, parameters: Map.new() }
+        let probe_b = w14_stage_memo(mut wb, mut wave_b, req_b, 2, delta_b.clone(), [])?
+        engine_install(mut wb, req_b, pin.fence, mut wave_b)
+        assert wb.stats.install_failures == 0
+        assert wb.stats.work.staged_rebases == 0 && wb.stats.work.staged_folds == 1
+        assert !wb.foreign
+        wb.close()
+
+        let seal_b = read_seal(dir_b)?
+        assert seal_b.image.borrowed is .Some(_) && seal_b.image.prefix is .None
+        assert !(std.sys.Fs.exists(std.path.join(dir_b, "memo.pack")) ?? true)
+        assert !(std.sys.Fs.exists(std.path.join(dir_b, "intern.pack")) ?? true)
+        assert std.sys.Fs.exists(std.path.join(dir_b, "base.ref")) ?? false
+        let b_bytes = w14_dir_bytes(dir_b)?
+        assert b_bytes < a_bytes / 16u64
+        // Foreign base remained 100% untouched.
+        assert w14_dir_digest(dir_a)? == a_digest
+
+        // Reopen `B`, verify both base and delta read back, and mappings target `A` and close cleanly.
+        let rb = open_cache(pin, req_b.clone())?
+        defer rb.close()
+        assert rb.parent == .Some(seal_b) && rb.stats.rebuilds == 0
+        let ma = read_memo(mut rb, probe_a)? ?? fail NotFound {}
+        let mb = read_memo(mut rb, probe_b)? ?? fail NotFound {}
+        assert read_blob(mut rb, output_key(probe_a.product, .DevInput), ma.outputs[0].blob)?.answer == .Ready(base_payload.clone())
+        assert read_blob(mut rb, output_key(probe_b.product, .DevInput), mb.outputs[0].blob)?.answer == .Ready(delta_b.clone())
+        assert pack_map_is_mapped(rb.maps.base) && pack_map_is_mapped(rb.ordinals.base_map)
+        assert w14_norm(rb.maps.base.path) == w14_norm(std.path.join(dir_a, "memo.pack"))
+        assert w14_norm(rb.ordinals.base_map.path) == w14_norm(std.path.join(dir_a, "intern.pack"))
+        rb.close()
+        assert w14_pack_is_closed(rb)
+
+        // 3. Zero-new-ordinal borrow succeeds without creating `intern.a`.
+        let dir_z = std.path.join(root, "zero_ord")
+        std.sys.Fs.make_dir_all(dir_z)?
+        let req_z = QueryRequest { cache_dir: dir_z.clone(), scope: .Roots([probe_a.product]), ..cutoff_request() }
+        let wz = engine_attach(pin, req_a.clone(), .Some((seal_a, .None)))?
+        defer wz.close()
+        wz.opened = .None
+        wz.foreign = true
+        let wave_z = Wave { domains: req_z.domains, parameters: Map.new() }
+        engine_install(mut wz, req_z, pin.fence, mut wave_z)
+        assert wz.stats.install_failures == 0 && wz.stats.work.staged_rebases == 0
+        wz.close()
+        assert !(std.sys.Fs.exists(std.path.join(dir_z, "intern.a")) ?? true)
+        let rz = open_cache(pin, req_z)?
+        defer rz.close()
+        assert rz.parent is .Some(_) && rz.ordinals.prefix == seal_a.intern_len
+        rz.close()
+
+        // 4. Child cache (`ws/selected-build`) encodes relative `base.ref` ("..") and survives copying `ws` tree.
+        let dir_sub = std.path.join(dir_a, "selected-build")
+        std.sys.Fs.make_dir_all(dir_sub)?
+        let req_sub = QueryRequest { cache_dir: dir_sub.clone(), scope: .Roots([probe_a.product]), ..cutoff_request() }
+        let wsub = engine_attach(pin, req_a.clone(), .Some((seal_a, .None)))?
+        defer wsub.close()
+        wsub.opened = .None
+        wsub.foreign = true
+        let wave_sub = Wave { domains: req_sub.domains, parameters: Map.new() }
+        let _ = w14_stage_memo(mut wsub, mut wave_sub, req_sub, 3, delta_b.clone(), [])?
+        engine_install(mut wsub, req_sub, pin.fence, mut wave_sub)
+        assert wsub.stats.install_failures == 0
+        wsub.close()
+        let sub_seal = read_seal(dir_sub)?
+        let .Some(sub_bb) = sub_seal.image.borrowed else { fail NotFound {} }
+        assert read_base_ref(dir_sub, sub_bb)?.info.dir == ".."
+        let dir_a2 = std.path.join(root, "ws_copied")
+        w14_copy_tree(dir_a, dir_a2)?
+        w14_shift_tree_mtime(dir_a2, 1_700_000_555i64, 111_000_000i64)?
+        let dir_sub2 = std.path.join(dir_a2, "selected-build")
+        let rsub2 = open_cache(pin, QueryRequest { cache_dir: dir_sub2.clone(), ..req_sub })?
+        defer rsub2.close()
+        assert rsub2.parent == .Some(sub_seal)
+        let mas = read_memo(mut rsub2, probe_a)? ?? fail NotFound {}
+        assert read_blob(mut rsub2, output_key(probe_a.product, .DevInput), mas.outputs[0].blob)?.answer == .Ready(base_payload.clone())
+        assert w14_norm(rsub2.maps.base.path) == w14_norm(std.path.join(dir_a2, "memo.pack"))
+        rsub2.close()
+        std.os.remove_all(dir_sub)?
+
+        // 5. Chained borrow `A -> B -> C` collapses to depth 1 (points directly to `A`) and survives deleting `B`.
+        let dir_c = std.path.join(root, "chain_c")
+        std.sys.Fs.make_dir_all(dir_c)?
+        let req_c = QueryRequest { cache_dir: dir_c.clone(), scope: .Roots([probe_a.product, probe_b.product]), ..cutoff_request() }
+        let wc = engine_attach(pin, req_b.clone(), .Some((seal_b, .None)))?
+        defer wc.close()
+        wc.opened = .None
+        wc.foreign = true
+        let delta_c = std.rand.stream_bytes(99, 64)
+        let wave_c = Wave { domains: req_c.domains, parameters: Map.new() }
+        let probe_c = w14_stage_memo(mut wc, mut wave_c, req_c, 4, delta_c.clone(), [])?
+        engine_install(mut wc, req_c, pin.fence, mut wave_c)
+        assert wc.stats.install_failures == 0 && wc.stats.work.staged_rebases == 0
+        wc.close()
+        let seal_c = read_seal(dir_c)?
+        let .Some(bb_c) = seal_c.image.borrowed else { fail NotFound {} }
+        assert w14_norm(read_base_ref(dir_c, bb_c)?.dir) == w14_norm(dir_a)
+
+        // 6. Cycle guard: `A` borrowing `B` (which points back to `A`) falls back to standalone `Install.Base`.
+        let dir_a_cyc = std.path.join(root, "ws_cyc")
+        w14_copy_tree(dir_a, dir_a_cyc)?
+        let seal_ac = read_seal(dir_a_cyc)?
+        let req_ac = QueryRequest { cache_dir: dir_a_cyc.clone(), ..cutoff_request() }
+        let dir_b_cyc = std.path.join(root, "b_cyc")
+        std.sys.Fs.make_dir_all(dir_b_cyc)?
+        let req_bc = QueryRequest { cache_dir: dir_b_cyc.clone(), ..cutoff_request() }
+        let wbc = engine_attach(pin, req_ac.clone(), .Some((seal_ac, .None)))?
+        defer wbc.close()
+        wbc.opened = .None
+        wbc.foreign = true
+        let wave_bc = Wave { domains: req_bc.domains, parameters: Map.new() }
+        engine_install(mut wbc, req_bc, pin.fence, mut wave_bc)
+        wbc.close()
+        let seal_bc = read_seal(dir_b_cyc)?
+        let wcyc = engine_attach(pin, req_bc, .Some((seal_bc, .None)))?
+        defer wcyc.close()
+        wcyc.opened = .Some(seal_ac)
+        wcyc.foreign = true
+        let wave_cyc = Wave { domains: req_ac.domains, parameters: Map.new() }
+        engine_install(mut wcyc, req_ac.clone(), pin.fence, mut wave_cyc)
+        assert wcyc.stats.install_failures == 0 && wcyc.stats.work.staged_rebases == 1
+        wcyc.close()
+        let seal_ac2 = read_seal(dir_a_cyc)?
+        assert seal_ac2.image.borrowed is .None && seal_ac2.image.slot is .Spare
+        assert !(std.sys.Fs.exists(std.path.join(seal_ac2.image.slot.dir(dir_a_cyc), "base.ref")) ?? true)
+
+        // Delete `B` -> `C` still reads `A`, `B`'s folded delta, and `C`'s delta.
+        std.os.remove_all(dir_b)?
+        let rc = open_cache(pin, req_c.clone())?
+        defer rc.close()
+        assert rc.parent == .Some(seal_c)
+        let rca = read_memo(mut rc, probe_a)? ?? fail NotFound {}
+        let rcb = read_memo(mut rc, probe_b)? ?? fail NotFound {}
+        let rcc = read_memo(mut rc, probe_c)? ?? fail NotFound {}
+        assert read_blob(mut rc, output_key(probe_a.product, .DevInput), rca.outputs[0].blob)?.answer == .Ready(base_payload.clone())
+        assert read_blob(mut rc, output_key(probe_b.product, .DevInput), rcb.outputs[0].blob)?.answer == .Ready(delta_b)
+        assert read_blob(mut rc, output_key(probe_c.product, .DevInput), rcc.outputs[0].blob)?.answer == .Ready(delta_c)
+        rc.close()
+
+        // 7. Tampering and missing/symlinked base.ref or foreign base all fail closed.
+        let ref_path = std.path.join(dir_c, "base.ref")
+        let saved_ref = std.sys.Fs.read(ref_path)?
+        let bad_ref = saved_ref.clone()
+        bad_ref[0] = bad_ref[0] ^ 1u8
+        std.sys.Fs.write_atomic(ref_path, bad_ref.view_of())?
+        assert (try check_image(dir_c, seal_c.image)) is .Err(.Damaged)
+        let cold_c = open_cache(pin, req_c.clone())?
+        defer cold_c.close()
+        assert cold_c.parent is .None && cold_c.stats.rebuilds == 1
+        cold_c.close()
+
+        // Stray base.ref in standalone cache fails Damaged.
+        let stray = std.path.join(dir_a, "base.ref")
+        std.sys.Fs.write_atomic(stray, saved_ref.view_of())?
+        assert (try check_image(dir_a, seal_a.image)) is .Err(.Damaged)
+        std.sys.Fs.remove(stray)?
+        std.sys.Fs.write_atomic(ref_path, saved_ref.view_of())?
+        check_image(dir_c, seal_c.image)?
+
+        // Symlinked base.ref or foreign memo.pack rejected on POSIX.
+        if std.os.target_os() < 2u8 {
+            let link_target = std.path.join(root, "ref_elsewhere")
+            std.sys.Fs.write_atomic(link_target, saved_ref.view_of())?
+            std.sys.Fs.remove(ref_path)?
+            w14_symlink(link_target, dir_c, "base.ref")?
+            assert (try check_image(dir_c, seal_c.image)) is .Err(.Damaged)
+            std.sys.Fs.remove(ref_path)?
+            std.sys.Fs.write_atomic(ref_path, saved_ref.view_of())?
+
+            let amemo = std.path.join(dir_a, "memo.pack")
+            let amemo_bak = std.path.join(root, "a_memo.bak")
+            std.sys.Fs.rename(amemo, amemo_bak)?
+            w14_symlink(amemo_bak, dir_a, "memo.pack")?
+            assert (try check_image(dir_c, seal_c.image)) is .Err(.Damaged)
+            std.sys.Fs.remove(amemo)?
+            std.sys.Fs.rename(amemo_bak, amemo)?
+        }
+
+        // Flip foreign base_root (same size) -> Damaged.
+        w14_flip_preserving_mtime(dir_a, "memo.pack", seal_a.image.base_root.at)?
+        assert (try check_image(dir_c, seal_c.image)) is .Err(.Damaged)
+        w14_flip_preserving_mtime(dir_a, "memo.pack", seal_a.image.base_root.at)?
+
+        // Flip foreign intern.pack header -> Damaged.
+        w14_flip_preserving_mtime(dir_a, "intern.pack", INTERN_HEADER + 8u64)?
+        assert (try check_image(dir_c, seal_c.image)) is .Err(.Damaged)
+        w14_flip_preserving_mtime(dir_a, "intern.pack", INTERN_HEADER + 8u64)?
+        check_image(dir_c, seal_c.image)?
+
+        // Local append preserves borrowed base; deleting foreign base fails Missing -> cold rebuild.
+        let ca = open_cache(pin, req_c.clone())?
+        defer ca.close()
+        let wave_ca = Wave { domains: req_c.domains, parameters: Map.new() }
+        let _ = w14_stage_memo(mut ca, mut wave_ca, req_c, 5, [5u8, 6u8], [])?
+        engine_install(mut ca, req_c.clone(), pin.fence, mut wave_ca)
+        assert ca.stats.install_failures == 0
+        ca.close()
+        let seal_c2 = read_seal(dir_c)?
+        assert seal_c2.image.borrowed == seal_c.image.borrowed
+
+        std.os.remove_all(dir_a)?
+        assert (try check_image(dir_c, seal_c2.image)) is .Err(.Missing)
+        let cold_missing = open_cache(pin, req_c)?
+        defer cold_missing.close()
+        assert cold_missing.parent is .None && cold_missing.stats.rebuilds == 1
+        cold_missing.close()
+    }
+}
+
+test "zstd compresses intern.pack pages, bands, and Run root and rejects corrupt or oversized frames" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir(w14_tmp_root(), "b2_w14_zstd")?
+        defer { let _ = (try std.os.remove_all(root)).ok() };
+
+        // 1. Repetitive intern.pack pages compress well and round-trip cleanly.
+        let ix_dir = std.path.join(root, "ix")
+        std.sys.Fs.make_dir_all(ix_dir)?
+        let rows: Vec<InternSubject> = []
+        let n = 512u64
+        for i in 0..n {
+            let spec = blood_core.ContentDigest { a: i, b: 0x1111111111111111u64, c: 0x2222222222222222u64, d: 0x3333333333333333u64 }
+            rows.push(.Specialized { subject: .Member(blood_core.DefId { hi: 1, lo: 1 }), spec })
+        }
+        let ix = OrdinalInterner { from_ord: rows.clone() }
+        defer ix.close()
+        flush_ordinals(mut ix, ix_dir)?
+        let total_len = ix.flushed_len
+        let digest = ix.digest
+        let ix_path = std.path.join(ix_dir, "intern.pack")
+        let hdr = std.sys.Fs.read(ix_path)?
+        assert std.bytes.load_u32_le(hdr.view_of(), 8u64) == INTERN_FORMAT && INTERN_FORMAT == 5u32
+
+        let compressed_pages = 0u64
+        let sum_disk = 0u64
+        let sum_plain = 0u64
+        for (_, page) in ix.frames[0].pages {
+            sum_disk += page.size
+            if page.plain != 0 {
+                compressed_pages += 1
+                assert page.size < page.plain
+                sum_plain += page.plain
+            } else {
+                sum_plain += page.size
+            }
+        }
+        assert compressed_pages > 0 && sum_disk * 2u64 < sum_plain
+
+        // Keep one compressed page location for negative decode tests.
+        let sample_at = 0u64
+        let sample_page = InternPage { size: 0, plain: 0, digest: blood_core.ContentDigest.zero() }
+        for (at, page) in ix.frames[0].pages {
+            if page.plain != 0 {
+                sample_at = at
+                sample_page = page
+                break
+            }
+        }
+        assert sample_page.plain != 0
+        ix.close()
+
+        let reopened = qi_open_interner(ix_dir, total_len, digest)?
+        defer reopened.close()
+        for i in 0..n {
+            assert reopened.resolve((i + 1).to_u32())? == .Some(rows[i])
+        }
+        for i in 0..n {
+            assert reopened.find(rows[i])? == (i + 1).to_u32()
+        }
+        assert reopened.page_buf.len() == 0 && reopened.page_out.len() == 0
+
+        // Oversized `plain > QUERY_UNPACK_LIMIT` fails Damaged and leaves scratch empty.
+        let huge_page = InternPage { plain: QUERY_UNPACK_LIMIT + 1u64, ..sample_page }
+        assert (try intern_load_page(mut reopened, true, sample_at, huge_page)) is .Err(.Damaged)
+        assert reopened.page_buf.len() == 0 && reopened.page_out.len() == 0
+
+        // Mismatched `plain` (valid digest, wrong expanded length) fails Damaged and leaves scratch empty.
+        let bad_plain = InternPage { plain: sample_page.plain + 1u64, ..sample_page }
+        assert (try intern_load_page(mut reopened, true, sample_at, bad_plain)) is .Err(.Damaged)
+        assert reopened.page_buf.len() == 0 && reopened.page_out.len() == 0
+
+        // Corrupt compressed payload byte fails Damaged on digest check and leaves scratch empty.
+        let bad_digest = InternPage { digest: blood_core.digest("w14.wrong", b"x"), ..sample_page }
+        assert (try intern_load_page(mut reopened, true, sample_at, bad_digest)) is .Err(.Damaged)
+        assert reopened.page_buf.len() == 0 && reopened.page_out.len() == 0
+
+        // Truncated compressed frame (with valid digest over the truncated bytes) fails Damaged.
+        let trunc_len = sample_page.size / 2u64
+        let trunc_raw = hdr.view_of()[sample_at..sample_at + trunc_len]
+        let trunc_page = InternPage { size: trunc_len, plain: sample_page.plain, digest: blood_core.digest(INTERN_PAGE_TAG, trunc_raw) }
+        assert (try intern_load_page(mut reopened, true, sample_at, trunc_page)) is .Err(.Damaged)
+        assert reopened.page_buf.len() == 0 && reopened.page_out.len() == 0
+
+        // Scratch remains healthy and usable after errors.
+        intern_load_page(mut reopened, true, sample_at, sample_page)?
+        reopened.close()
+        assert !pack_map_is_open(reopened.base_map)
+
+        // 2. Bands and Run root compress on repetitive cache with many observations and round-trip.
+        let memo_dir = std.path.join(root, "memo")
+        std.sys.Fs.make_dir_all(memo_dir)?
+        let req = QueryRequest { cache_dir: memo_dir.clone(), ..cutoff_request() }
+        let pin = log_pin()?
+        let w = engine_fresh(pin, req.clone())
+        defer w.close()
+        let wave = Wave { domains: req.domains, parameters: Map.new() }
+        // Spread 80 memos across 80 distinct pages (80 * 8 = 640 B > COMPRESS_MIN per sparse band)
+        // so bands zstd-compress, and add repetitive `inversions` rows (rank < ceiling, zero reads)
+        // so the format-13 `Run` root (whose raw 32 B digests no longer carry LEB128 overhead)
+        // remains compressible and exercises compressed `Run`-root decoding.
+        let target_node = Node.Input(blood.store_v2.member(blood_core.DefId { hi: 800, lo: 1 }, .Form))
+        let target_ord = w.ordinals.intern(.Observation { node: target_node, foreign: true })?
+        let next_lo = 1u64
+        for p in 0..80u64 {
+            let _ = w14_stage_memo(mut w, mut wave, req, next_lo, [p.to_u8()], [target_ord])?
+            next_lo += 1u64
+            for _ in 1..PG_ROWS.to_u64() {
+                let _ = w.ordinals.intern(.Member(blood_core.DefId { hi: 801, lo: next_lo }))?
+                next_lo += 1u64
+            }
+        }
+        // Put 4 phases per ordinal across one full page (32 * 4 = 128 tuples) with a 4-byte
+        // varint stride `(page, 0, 128)` so `std.compress.zstd`'s skip-step (<= 32) hits the
+        // exact same 4-byte phase twice and compresses the repetitive inversion tail.
+        let inv_phases: [blood_core.Phase; 4] = [.Expand, .Contract, .Check, .Access]
+        let inv_out = blood_core.Output { facet: .DevInput, answer: .Ready([0u8]) }
+        let inv_proj = blood_core.projection(inv_out.clone())
+        for _ in 0..64u64 {
+            let did = blood_core.DefId { hi: 73, lo: next_lo }
+            next_lo += 1u64
+            for ph in inv_phases {
+                let prod = member_product(did, ph)
+                let pr = blood_core.Probe { product: prod, domain: req.domains.at(ph) }
+                let tk = w.ordinals.task(prod)?
+                let fc = stage_blob(mut w, prod, inv_out, inv_proj, .None)?
+                replace_memo(mut w, tk, .Some(Memo { ceiling: 128u32, probe: pr, reads: [], peers: [], outputs: [fc] }))?
+                wave.computed.insert(prod, [inv_out.clone()])
+            }
+        }
+        engine_install(mut w, req, pin.fence, mut wave)
+        assert w.stats.install_failures == 0
+        w.close()
+
+        let seal = read_seal(memo_dir)?
+        assert seal.image.root.plain != 0 && seal.image.root.len < seal.image.root.plain
+        let r = open_cache(pin, req)?
+        defer r.close()
+        load_directory(mut r)?
+        let run = r.graph.runs[0]
+        assert run.bands.len() == BANDS
+        let compressed_bands = 0u64
+        let band_disk = 0u64
+        let band_plain = 0u64
+        for b in run.bands {
+            band_disk += b.len.to_u64()
+            if b.plain != 0 && b.len < b.plain {
+                compressed_bands += 1
+                band_plain += b.plain.to_u64()
+            } else {
+                band_plain += b.len.to_u64()
+            }
+        }
+        assert compressed_bands > 0 && band_disk < band_plain
+        // `readers` decodes the compressed bloom band and finds all 80 readers.
+        let found = readers(mut r, target_node)?
+        assert found.len() == 80u64
+        r.close()
+    }
+}
+
+test "format-11 seals and format-3 intern packs are rejected cleanly" {
+    assert blood_core.CACHE_FORMAT == 39
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let dir = "/w14-fmt"
+            std.sys.Fs.make_dir_all(dir)?
+            let req = QueryRequest { cache_dir: dir.clone(), ..cutoff_request() }
+            let pin = log_pin()?
+            let w = engine_fresh(pin, req.clone())
+            defer w.close()
+            let wave = Wave { domains: req.domains, parameters: Map.new() }
+            let _ = w14_stage_memo(mut w, mut wave, req, 1, [1u8, 2u8], [])?
+            engine_install(mut w, req, pin.fence, mut wave)
+            assert w.stats.install_failures == 0
+            let seal = read_seal(dir)?
+            w.close()
+
+            // Re-sign seal with legacy format 11 -> rejected by seal_shape_ok, cold rebuild on open_cache.
+            let old_space = blood_core.CacheSpace { format: 11u32, ..req.domains.check.space }
+            let od = blood_core.DomainDigest { space: old_space, policy: req.domains.check.policy }
+            let old_seal = QueryIndex {
+                domains: StageDomains {
+                    expand: od, contract: od, check: od, access: od, emit: od, bake: od, instance: od, link: od, tests: od
+                },
+                opened: BanFence { space: old_space, ..seal.opened },
+                ..seal
+            }
+            let head_path = seal_path(dir, .BranchGreen)
+            let old_bytes = seal_bytes(old_seal, .BranchGreen, .None)
+            std.sys.Fs.write_atomic(head_path, old_bytes.view_of())?
+            assert (try read_seal(dir)) is .Err(.Damaged)
+            let cold = open_cache(pin, req.clone())?
+            defer cold.close()
+            assert cold.parent is .None && cold.stats.rebuilds == 1
+            cold.close()
+
+            // Truncated legacy-shaped signed HEAD -> fails Damaged.
+            let short_payload = old_bytes.view_of()[0..64]
+            let short_buf = std.bytes.Bytes.with_capacity(64u64 + SEAL_TRAILER)
+            short_buf.push_bytes(short_payload)
+            blood_core.digest(SEAL_DOMAIN, short_payload).append_le(mut short_buf)
+            std.sys.Fs.write_atomic(head_path, short_buf.view_of())?
+            assert (try read_seal(dir)) is .Err(.Damaged)
+
+            // Format-3 intern.pack header -> rejected cleanly as Damaged.
+            let ix_path = std.path.join(dir, "intern.pack")
+            let ix_bytes = std.sys.Fs.read(ix_path)?
+            std.bytes.store_u32_le(mut ix_bytes.items, 8u64, 3u32)
+            std.sys.Fs.write_atomic(ix_path, ix_bytes.view_of())?
+            assert (try qi_open_interner(dir, seal.intern_len, seal.intern_digest)) is .Err(.Damaged)
+        }
+    }
+}
+
+priv fn w14_norm(p: str) -> str {
+    std.path.normalize_in(std.path.host_flavor(), p)
+}
+
+priv struct W14RelCfg { root: str, fail_resolve: bool }
+
+priv shareable service W14RelRoot {
+    fn set(root: str, fail_resolve: bool);
+    fn map(path: str) -> str;
+    fn should_fail_resolve() -> bool;
+}
+
+priv layer W14RelRootLive: W14RelRoot {
+    let state: std.sync.Shared<std.sync.Mutex<W14RelCfg>> =
+        std.sync.Shared.new_mutex<W14RelCfg>(W14RelCfg { root: "", fail_resolve: false })
+    fn set(root: str, fail_resolve: bool) {
+        state.with_mutex(|mut s: W14RelCfg| {
+            s.root = root.clone()
+            s.fail_resolve = fail_resolve
+        })
+    }
+    fn map(path: str) -> str {
+        let flavor = std.path.host_flavor()
+        if path.len == 0 || !borrow_is_plain_rel(flavor, path) { return path.clone() }
+        state.with_mutex(|mut s: W14RelCfg| -> str {
+            if s.root.len == 0 {
+                path.clone()
+            } else {
+                std.path.normalize_in(flavor, std.path.join_in(flavor, s.root, path))
+            }
+        })
+    }
+    fn should_fail_resolve() -> bool {
+        state.with_mutex(|mut s: W14RelCfg| -> bool { s.fail_resolve })
+    }
+}
+
+priv fn w14_rel_os(path: std.path.OsPath) -> std.path.OsPath needs { W14RelRoot } {
+    let .Some(s) = (try path.to_str()).ok() else { return path.clone() }
+    std.path.OsPath.from_str(W14RelRoot.map(s))
+}
+
+priv layer W14RelFs: std.sys.Fs needs { std.sys.Fs, W14RelRoot } {
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(W14RelRoot.map(path))? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into(W14RelRoot.map(path), mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(W14RelRoot.map(path))? }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(W14RelRoot.map(path), bytes)? }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(W14RelRoot.map(dir))? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(W14RelRoot.map(path))? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(W14RelRoot.map(path))? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(W14RelRoot.map(from), W14RelRoot.map(to))? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(W14RelRoot.map(path), mode)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(W14RelRoot.map(path))? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if W14RelRoot.should_fail_resolve() { fail std.sys.io(std.sys.IoKind.Other { code: std.os.ENOSYS }, path) }
+        std.sys.Fs.resolve(W14RelRoot.map(path))?
+    }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(W14RelRoot.map(path))? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(W14RelRoot.map(path))? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(W14RelRoot.map(path))? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open(W14RelRoot.map(path), how)? }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.copy_file_with(W14RelRoot.map(from), W14RelRoot.map(to), opts)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Fs.open_mode_os(w14_rel_os(path), how, mode)?
+    }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        std.sys.Fs.read_into_os(w14_rel_os(path), mut into)?
+    }
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } {
+        std.sys.Fs.write_os(w14_rel_os(path), bytes)?
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        std.sys.Fs.stat_os(w14_rel_os(path))?
+    }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        std.sys.Fs.stat_follow_os(w14_rel_os(path))?
+    }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } {
+        std.sys.Fs.exists_os(w14_rel_os(path))?
+    }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.remove_os(w14_rel_os(path))?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.rename_os(w14_rel_os(from), w14_rel_os(to))?
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.link_os(w14_rel_os(from), w14_rel_os(to))?
+    }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } {
+        std.sys.Fs.create_dir_mode_os(w14_rel_os(path), mode)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.sync_dir_os(w14_rel_os(dir))?
+    }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
+        std.sys.Fs.mmap_ro_os(w14_rel_os(path))?
+    }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+}
+
+test "relative default-CLI paths, mixed/escaping resolution, and symlink/alias guards" {
+    provide { std.os.Libc, std.sys.SystemFs, W14RelRootLive } {
+        let root = std.os.temp_dir(w14_tmp_root(), "b2_w14_rel")?
+        defer { let _ = (try std.os.remove_all(root)).ok() };
+
+        let cwd_dir = std.path.join(root, "cwd")
+        let outside_dir = std.path.join(root, "outside")
+        let abs_mix = std.path.join(cwd_dir, "abs_mix")
+        let abs_ok = std.path.join(cwd_dir, "abs_ok")
+        std.sys.Fs.make_dir_all(cwd_dir)?
+        std.sys.Fs.make_dir_all(outside_dir)?
+        std.sys.Fs.make_dir_all(abs_mix)?
+        std.sys.Fs.make_dir_all(abs_ok)?
+        W14RelRoot.set(cwd_dir.clone(), false)
+
+        let pin = log_pin()?
+        let base_payload = std.rand.stream_bytes(131, 4096)
+        let delta_payload = std.rand.stream_bytes(137, 64)
+
+        provide { W14RelFs } {
+            let rel_base = ".blood/store-main/k2-cache"
+            let rel_child = ".blood/store-main/k2-cache/selected-build"
+            let rel_sib = ".blood/store-main/k2-tests/bundle"
+            let rel_child_nofs = ".blood/store-main/k2-cache/selected-build-nofs"
+            std.sys.Fs.make_dir_all(rel_base)?
+            std.sys.Fs.make_dir_all(rel_child)?
+            std.sys.Fs.make_dir_all(rel_sib)?
+            std.sys.Fs.make_dir_all(rel_child_nofs)?
+
+            let req_base = QueryRequest { cache_dir: rel_base.clone(), ..cutoff_request() }
+            let wb = engine_fresh(pin, req_base.clone())
+            defer wb.close()
+            let wave_b = Wave { domains: req_base.domains, parameters: Map.new() }
+            let probe_b = w14_stage_memo(mut wb, mut wave_b, req_base, 10, base_payload.clone(), [])?
+            engine_install(mut wb, req_base, pin.fence, mut wave_b)
+            assert wb.stats.install_failures == 0
+            wb.close()
+            let seal_base = read_seal(rel_base)?
+
+            // 1. Child relative borrow (`.blood/store-main/k2-cache/selected-build` -> `..`).
+            let req_child = QueryRequest { cache_dir: rel_child.clone(), scope: .Roots([probe_b.product]), ..cutoff_request() }
+            let wc = engine_attach(pin, req_base.clone(), .Some((seal_base, .None)))?
+            defer wc.close()
+            wc.opened = .None
+            wc.foreign = true
+            let wave_c = Wave { domains: req_child.domains, parameters: Map.new() }
+            let probe_c = w14_stage_memo(mut wc, mut wave_c, req_child, 11, delta_payload.clone(), [1])?
+            engine_install(mut wc, req_child, pin.fence, mut wave_c)
+            assert wc.stats.install_failures == 0 && wc.stats.work.staged_rebases == 0 && wc.stats.work.staged_folds == 1
+            wc.close()
+            let seal_child = read_seal(rel_child)?
+            let .Some(bb_child) = seal_child.image.borrowed else { fail NotFound {} }
+            assert read_base_ref(rel_child, bb_child)?.info.dir == ".."
+
+            let rc = open_cache(pin, req_child.clone())?
+            defer rc.close()
+            assert rc.parent == .Some(seal_child) && rc.stats.rebuilds == 0
+            let mcb = read_memo(mut rc, probe_b)? ?? fail NotFound {}
+            let mcc = read_memo(mut rc, probe_c)? ?? fail NotFound {}
+            assert read_blob(mut rc, output_key(probe_b.product, .DevInput), mcb.outputs[0].blob)?.answer == .Ready(base_payload.clone())
+            assert read_blob(mut rc, output_key(probe_c.product, .DevInput), mcc.outputs[0].blob)?.answer == .Ready(delta_payload.clone())
+            rc.close()
+
+            // 2. Sibling relative borrow (`.blood/store-main/k2-tests/bundle` -> `../../k2-cache`).
+            let req_sib = QueryRequest { cache_dir: rel_sib.clone(), scope: .Roots([probe_b.product]), ..cutoff_request() }
+            let ws = engine_attach(pin, req_base.clone(), .Some((seal_base, .None)))?
+            defer ws.close()
+            ws.opened = .None
+            ws.foreign = true
+            let wave_s = Wave { domains: req_sib.domains, parameters: Map.new() }
+            let _ = w14_stage_memo(mut ws, mut wave_s, req_sib, 12, delta_payload.clone(), [])?
+            engine_install(mut ws, req_sib, pin.fence, mut wave_s)
+            assert ws.stats.install_failures == 0 && ws.stats.work.staged_rebases == 0 && ws.stats.work.staged_folds == 1
+            ws.close()
+            let seal_sib = read_seal(rel_sib)?
+            let .Some(bb_sib) = seal_sib.image.borrowed else { fail NotFound {} }
+            assert read_base_ref(rel_sib, bb_sib)?.info.dir == w14_norm("../../k2-cache")
+
+            let rs = open_cache(pin, req_sib.clone())?
+            defer rs.close()
+            assert rs.parent == .Some(seal_sib) && rs.stats.rebuilds == 0
+            let msb = read_memo(mut rs, probe_b)? ?? fail NotFound {}
+            assert read_blob(mut rs, output_key(probe_b.product, .DevInput), msb.outputs[0].blob)?.answer == .Ready(base_payload.clone())
+            rs.close()
+
+            // 3. Copying `.blood/store-main` -> `.blood/store-copied` keeps both child and sibling self-contained.
+            w14_copy_tree(".blood/store-main", ".blood/store-copied")?
+            let rc2 = open_cache(pin, QueryRequest { cache_dir: ".blood/store-copied/k2-cache/selected-build", ..req_child })?
+            defer rc2.close()
+            assert rc2.parent == .Some(seal_child) && rc2.stats.rebuilds == 0
+            rc2.close()
+            let rs2 = open_cache(pin, QueryRequest { cache_dir: ".blood/store-copied/k2-tests/bundle", ..req_sib })?
+            defer rs2.close()
+            assert rs2.parent == .Some(seal_sib) && rs2.stats.rebuilds == 0
+            rs2.close()
+
+            // 4. Relative non-escaping borrow works even when Fs.resolve fails; mixed & escaping fall back to Install.Base.
+            w14_copy_tree(rel_base, "../outside")?
+            let seal_out = read_seal("../outside")?
+            let req_out = QueryRequest { cache_dir: "../outside", ..cutoff_request() }
+            let rel_esc_fail = ".blood/store-main/esc_fail"
+            let rel_esc_ok = ".blood/store-main/esc_ok"
+            std.sys.Fs.make_dir_all(rel_esc_fail)?
+            std.sys.Fs.make_dir_all(rel_esc_ok)?
+            std.sys.Fs.make_dir_all("selected-build")?
+
+            W14RelRoot.set(cwd_dir.clone(), true)
+            let req_nofs = QueryRequest { cache_dir: rel_child_nofs.clone(), ..cutoff_request() }
+            let wnf = engine_attach(pin, req_base.clone(), .Some((seal_base, .None)))?
+            defer wnf.close()
+            wnf.opened = .None
+            wnf.foreign = true
+            let wave_nf = Wave { domains: req_nofs.domains, parameters: Map.new() }
+            engine_install(mut wnf, req_nofs, pin.fence, mut wave_nf)
+            assert wnf.stats.install_failures == 0 && wnf.stats.work.staged_rebases == 0 && wnf.stats.work.staged_folds == 1
+            wnf.close()
+            let .Some(bb_nf) = read_seal(rel_child_nofs)?.image.borrowed else { fail NotFound {} }
+            assert read_base_ref(rel_child_nofs, bb_nf)?.info.dir == ".."
+
+            // Mixed abs cache_dir + relative borrow_dir with failing resolve -> Install.Base fallback.
+            let req_mix = QueryRequest { cache_dir: abs_mix.clone(), ..cutoff_request() }
+            let wmx = engine_attach(pin, req_base.clone(), .Some((seal_base, .None)))?
+            defer wmx.close()
+            wmx.opened = .None
+            wmx.foreign = true
+            let wave_mx = Wave { domains: req_mix.domains, parameters: Map.new() }
+            engine_install(mut wmx, req_mix, pin.fence, mut wave_mx)
+            assert wmx.stats.install_failures == 0 && wmx.stats.work.staged_rebases == 1
+            wmx.close()
+            assert read_seal(abs_mix)?.image.borrowed is .None
+            assert !(std.sys.Fs.exists(std.path.join(abs_mix, "base.ref")) ?? true)
+
+            // Escaping `..` target with failing resolve -> Install.Base fallback (never writes cwd-relative).
+            let req_ef = QueryRequest { cache_dir: rel_esc_fail.clone(), ..cutoff_request() }
+            let wef = engine_attach(pin, req_out.clone(), .Some((seal_out, .None)))?
+            defer wef.close()
+            wef.opened = .None
+            wef.foreign = true
+            let wave_ef = Wave { domains: req_ef.domains, parameters: Map.new() }
+            engine_install(mut wef, req_ef, pin.fence, mut wave_ef)
+            assert wef.stats.install_failures == 0 && wef.stats.work.staged_rebases == 1
+            wef.close()
+            assert read_seal(rel_esc_fail)?.image.borrowed is .None
+            assert !(std.sys.Fs.exists(std.path.join(rel_esc_fail, "base.ref")) ?? true)
+            assert borrow_format_ref_dir("selected-build", "..") is .None
+
+            // 5. With Fs.resolve working, mixed & escaping resolve to canonical paths (and share root via `..`).
+            W14RelRoot.set(cwd_dir.clone(), false)
+            assert borrow_format_ref_dir("selected-build", "..") == .Some(w14_norm("../.."))
+
+            let req_eo = QueryRequest { cache_dir: rel_esc_ok.clone(), scope: .Roots([probe_b.product]), ..cutoff_request() }
+            let weo = engine_attach(pin, req_out, .Some((seal_out, .None)))?
+            defer weo.close()
+            weo.opened = .None
+            weo.foreign = true
+            let wave_eo = Wave { domains: req_eo.domains, parameters: Map.new() }
+            engine_install(mut weo, req_eo, pin.fence, mut wave_eo)
+            assert weo.stats.install_failures == 0 && weo.stats.work.staged_rebases == 0
+            weo.close()
+            let .Some(bb_eo) = read_seal(rel_esc_ok)?.image.borrowed else { fail NotFound {} }
+            let eo_ref = read_base_ref(rel_esc_ok, bb_eo)?
+            assert borrow_is_qualified_abs(std.path.host_flavor(), eo_ref.info.dir)
+            let reo = open_cache(pin, req_eo)?
+            defer reo.close()
+            assert reo.stats.rebuilds == 0
+            reo.close()
+
+            let req_ao = QueryRequest { cache_dir: abs_ok.clone(), scope: .Roots([probe_b.product]), ..cutoff_request() }
+            let wao = engine_attach(pin, req_base.clone(), .Some((seal_base, .None)))?
+            defer wao.close()
+            wao.opened = .None
+            wao.foreign = true
+            let wave_ao = Wave { domains: req_ao.domains, parameters: Map.new() }
+            engine_install(mut wao, req_ao, pin.fence, mut wave_ao)
+            assert wao.stats.install_failures == 0 && wao.stats.work.staged_rebases == 0
+            wao.close()
+            let .Some(bb_ao) = read_seal(abs_ok)?.image.borrowed else { fail NotFound {} }
+            let ao_ref = read_base_ref(abs_ok, bb_ao)?
+            assert borrow_is_qualified_abs(std.path.host_flavor(), ao_ref.info.dir)
+            let rao = open_cache(pin, req_ao)?
+            defer rao.close()
+            assert rao.stats.rebuilds == 0
+            rao.close()
+
+            // 6. Trailing unsealed bytes on A/intern.pack trigger Install.Base fallback.
+            let dir_trail = ".blood/store-main/trail_src"
+            let dir_trail_dst = ".blood/store-main/trail_dst"
+            w14_copy_tree(rel_base, dir_trail)?
+            std.sys.Fs.make_dir_all(dir_trail_dst)?
+            let tr_intern = std.path.join(dir_trail, "intern.pack")
+            let tr_bytes = std.sys.Fs.read(tr_intern)?
+            tr_bytes.push(0xdeu8)
+            tr_bytes.push(0xadu8)
+            tr_bytes.push(0xbeu8)
+            std.sys.Fs.write_atomic(tr_intern, tr_bytes.view_of())?
+            let seal_tr = read_seal(dir_trail)?
+            let req_tr = QueryRequest { cache_dir: dir_trail.clone(), ..cutoff_request() }
+            let req_td = QueryRequest { cache_dir: dir_trail_dst.clone(), ..cutoff_request() }
+            let wtr = engine_attach(pin, req_tr, .Some((seal_tr, .None)))?
+            defer wtr.close()
+            wtr.opened = .None
+            wtr.foreign = true
+            let wave_tr = Wave { domains: req_td.domains, parameters: Map.new() }
+            engine_install(mut wtr, req_td, pin.fence, mut wave_tr)
+            assert wtr.stats.install_failures == 0 && wtr.stats.work.staged_rebases == 1 && wtr.stats.work.staged_folds == 0
+            wtr.close()
+            assert read_seal(dir_trail_dst)?.image.borrowed is .None
+            assert !(std.sys.Fs.exists(std.path.join(dir_trail_dst, "base.ref")) ?? true)
+        }
+
+        // 7. POSIX symlinked parent alias self-borrow rejected by file_id(), and symlinked foreign base dir rejected.
+        if std.os.target_os() < 2u8 {
+            let real_parent = std.path.join(root, "real_parent")
+            let real_ws = std.path.join(real_parent, "ws")
+            let real_ref = std.path.join(real_parent, "ws_ref")
+            let real_src = std.path.join(cwd_dir, ".blood/store-main/k2-cache")
+            w14_copy_tree(real_src, real_ws)?
+            w14_copy_tree(real_src, real_ref)?
+            w14_symlink(real_parent, root, "alias_parent")?
+            let alias_ws = std.path.join(std.path.join(root, "alias_parent"), "ws")
+            let alias_ref = std.path.join(std.path.join(root, "alias_parent"), "ws_ref")
+
+            let seal_rw = read_seal(real_ws)?
+            let req_rw = QueryRequest { cache_dir: real_ws.clone(), ..cutoff_request() }
+            let req_aw = QueryRequest { cache_dir: alias_ws.clone(), ..cutoff_request() }
+            let wal = engine_attach(pin, req_aw, .Some((seal_rw, .None)))?
+            defer wal.close()
+            wal.opened = .Some(seal_rw)
+            wal.foreign = true
+            let wave_al = Wave { domains: req_rw.domains, parameters: Map.new() }
+            engine_install(mut wal, req_rw, pin.fence, mut wave_al)
+            assert wal.stats.install_failures == 0 && wal.stats.work.staged_rebases == 1
+            wal.close()
+            let seal_rw2 = read_seal(real_ws)?
+            assert seal_rw2.image.borrowed is .None
+
+            // Direct base.ref pointing to same directory through a symlinked parent fails Damaged.
+            let st_ir = std.sys.Fs.lstat(std.path.join(real_ref, "intern.pack"))?
+            let info_self = BaseRef {
+                dir: real_ref.clone(),
+                memo_size: seal_rw.image.base,
+                memo_root: seal_rw.image.base_root,
+                intern_len: seal_rw.intern_len,
+                intern_size: st_ir.len,
+                intern_digest: seal_rw.intern_digest,
+            }
+            let ref_self = blood.store_v2.envelope(BORROW_BASE_DOMAIN, blood_core.packed(info_self))
+            std.sys.Fs.write_atomic(std.path.join(alias_ref, "base.ref"), ref_self.view_of())?
+            assert (try read_base_ref_unpinned(alias_ref)) is .Err(.Damaged)
+            std.sys.Fs.remove(std.path.join(alias_ref, "base.ref"))?
+
+            // Symlinked foreign base directory itself is rejected as Damaged.
+            w14_symlink(real_src, root, "link_ws")?
+            let link_ws = std.path.join(root, "link_ws")
+            let info_link = BaseRef {
+                dir: link_ws.clone(),
+                memo_size: seal_rw.image.base,
+                memo_root: seal_rw.image.base_root,
+                intern_len: seal_rw.intern_len,
+                intern_size: st_ir.len,
+                intern_digest: seal_rw.intern_digest,
+            }
+            let ref_link = blood.store_v2.envelope(BORROW_BASE_DOMAIN, blood_core.packed(info_link))
+            std.sys.Fs.write_atomic(std.path.join(real_ref, "base.ref"), ref_link.view_of())?
+            assert (try read_base_ref_unpinned(real_ref)) is .Err(.Damaged)
+            std.sys.Fs.remove(std.path.join(real_ref, "base.ref"))?
+
+            let dst_link = std.path.join(root, "dst_link")
+            std.sys.Fs.make_dir_all(dst_link)?
+            let req_lw = QueryRequest { cache_dir: link_ws.clone(), ..cutoff_request() }
+            let seal_lw = read_seal(link_ws)?
+            let wlw = engine_attach(pin, req_lw, .Some((seal_lw, .None)))?
+            defer wlw.close()
+            assert (try resolve_foreign_borrow_dir(link_ws, seal_lw.image, wlw.ordinals, dst_link, dst_link)) is .Err(.Damaged)
+            wlw.close()
+        }
+    }
+}
+
+test "borrow path flavor, Windows qualification, case-folding, and spare root rules" {
+    // Flavor derives solely from trusted anchor (never untrusted info.dir).
+    assert borrow_path_flavor_for(2u8, "C:\\ws\\b") is .Windows
+    assert borrow_path_flavor_for(2u8, ".blood/store-main") is .Windows
+    assert borrow_path_flavor_for(2u8, "/cache") is .Posix
+    assert borrow_path_flavor_for(0u8, "C:\\ws\\b") is .Posix
+    assert borrow_path_flavor_for(1u8, "C:\\ws\\b") is .Posix
+
+    // Case-folding under Windows vs exact under POSIX.
+    assert borrow_same_path(.Windows, "C:\\WS", "C:\\ws")
+    assert !borrow_same_path(.Posix, "/WS", "/ws")
+    assert borrow_is_same_or_under_in(.Windows, "C:\\WS", "C:\\ws")
+    assert borrow_is_same_or_under_in(.Windows, "C:\\WS\\sub", "C:\\ws")
+    assert !borrow_is_same_or_under_in(.Posix, "/WS", "/ws")
+
+    // Disallowed Windows forms rejected in both read and format.
+    assert borrow_resolve_ref_dir_in(.Windows, "C:\\ws\\b", "/ws/b") is .None
+    assert borrow_resolve_ref_dir_in(.Windows, "C:\\ws\\b", "\\ws\\b") is .None
+    assert borrow_resolve_ref_dir_in(.Windows, "C:\\ws\\b", "C:foo") is .None
+    assert borrow_resolve_ref_dir_in(.Windows, "C:\\ws\\b", "\\\\?\\C:\\ws") is .None
+    assert borrow_resolve_ref_dir_in(.Windows, "C:\\ws\\b", "\\\\.\\C:\\ws") is .None
+    assert borrow_resolve_ref_dir_in(.Windows, "C:\\ws\\b", "\\\\srv") is .None
+    assert borrow_resolve_ref_dir_in(.Windows, "C:\\WS", "C:\\ws") is .None
+    assert borrow_resolve_ref_dir_in(.Windows, "C:\\ws", "C:\\WS\\sub") is .None
+    assert borrow_resolve_ref_dir_in(.Windows, "C:\\ws\\b", "C:\\WS") == .Some("C:\\WS")
+
+    assert borrow_format_ref_dir_in(.Windows, "C:\\ws\\b", "\\ws") is .None
+    assert borrow_format_ref_dir_in(.Windows, "C:\\ws\\b", "/ws") is .None
+    assert borrow_format_ref_dir_in(.Windows, "C:\\ws\\b", "C:foo") is .None
+    assert borrow_format_ref_dir_in(.Windows, "C:\\ws\\b", "\\\\?\\C:\\ws") is .None
+    assert borrow_format_ref_dir_in(.Windows, "C:\\ws\\b", "\\\\.\\C:\\ws") is .None
+    assert borrow_format_ref_dir_in(.Windows, "C:\\ws\\b", "\\\\srv") is .None
+    assert borrow_format_ref_dir_in(.Windows, "C:\\WS", "C:\\ws") is .None
+    assert borrow_format_ref_dir_in(.Windows, "C:\\ws", "C:\\WS\\sub") is .None
+
+    // Root `C:\` and `/` are never treated as shared cache roots for `spare`.
+    assert borrow_format_ref_dir_in(.Windows, "C:\\other", "C:\\spare") == .Some("C:\\spare")
+    assert borrow_format_ref_dir_in(.Posix, "/other", "/spare") == .Some("/spare")
+    assert borrow_format_ref_dir_in(.Windows, "C:\\ws\\selected-build", "C:\\ws\\spare") == .Some("..\\spare")
+    assert borrow_format_ref_dir_in(.Posix, "/ws/selected-build", "/ws/spare") == .Some("../spare")
+    assert borrow_format_ref_dir_in(.Windows, "C:\\ws\\selected-build", "C:\\ws") == .Some("..")
+    assert borrow_format_ref_dir_in(.Windows, "C:\\ws\\b", "\\\\srv\\share\\cache") == .Some("\\\\srv\\share\\cache")
+
+    // Relative formatting and leading-`..` preservation under normalize_in.
+    assert borrow_format_ref_dir_in(.Posix, ".blood/store-main/k2-cache/selected-build", ".blood/store-main/k2-cache") == .Some("..")
+    assert borrow_format_ref_dir_in(.Posix, ".blood/store-main/k2-tests/bundle", ".blood/store-main/k2-cache") == .Some("../../k2-cache")
+    assert borrow_format_ref_dir_in(.Windows, ".blood/store-main/k2-cache/selected-build", ".blood/store-main/k2-cache") == .Some("..")
+    assert borrow_format_ref_dir_in(.Windows, ".blood/store-main/k2-tests/bundle", ".blood/store-main/k2-cache") == .Some("..\\..\\k2-cache")
+    assert borrow_format_ref_dir_in(.Posix, ".", "sub") is .None
+    assert borrow_format_ref_dir_in(.Windows, "C:\\ws\\b", ".blood/store-main/k2-cache") is .None
+    assert borrow_format_ref_dir_in(.Windows, ".blood/b", "..\\outside") is .None
+    assert borrow_format_ref_dir_in(.Posix, "/ws/b", ".blood/store-main/k2-cache") is .None
+    assert borrow_format_ref_dir_in(.Posix, ".blood/b", "../outside") is .None
+
+    assert borrow_resolve_ref_dir_in(.Posix, "a/b", "../../../x") == .Some("../x")
+    assert borrow_resolve_ref_dir_in(.Windows, "a\\b", "..\\..\\..\\x") == .Some("..\\x")
+    assert borrow_resolve_ref_dir_in(.Posix, ".blood/store-main/k2-cache/selected-build", ".blood/store-main/k2-cache") is .None
+    assert borrow_resolve_ref_dir_in(.Windows, ".blood\\store-main\\k2-cache\\selected-build", ".blood\\store-main\\k2-cache") is .None
+
+    // Windows case-insensitive relative paths (drive, UNC, root, relative) preserving target casing.
+    assert borrow_format_ref_dir_in(.Windows, "C:\\WS\\selected-build", "C:\\ws") == .Some("..")
+    assert borrow_format_ref_dir_in(.Windows, "c:\\WS\\a\\b", "C:\\ws\\spare") == .Some("..\\..\\spare")
+    assert borrow_format_ref_dir_in(.Windows, "c:\\WS\\a\\b", "C:\\ws\\SPARE") == .Some("..\\..\\SPARE")
+    assert borrow_format_ref_dir_in(.Windows, "C:\\other", "C:\\SPARE") == .Some("C:\\SPARE")
+    assert borrow_relative_in(.Windows, "c:\\WS\\a\\b", "C:\\ws\\MyCache") == "..\\..\\MyCache"
+    assert borrow_relative_in(.Windows, "C:\\WS", "c:\\ws") == "."
+    assert borrow_relative_in(.Windows, "C:\\", "c:\\WS\\Sub") == "WS\\Sub"
+    assert borrow_relative_in(.Windows, "C:\\WS", "D:\\ws") == "D:\\ws"
+    assert borrow_format_ref_dir_in(.Windows, "C:\\WS", "c:\\") == .Some("..")
+    assert borrow_format_ref_dir_in(.Windows, "\\\\SRV\\Share\\WS\\sub", "\\\\srv\\share\\ws") == .Some("..")
+    assert borrow_format_ref_dir_in(.Windows, "\\\\SRV\\Share\\WS", "\\\\srv\\share") == .Some("..")
+    assert borrow_relative_in(.Windows, "\\\\SRV\\ShareA\\WS", "\\\\srv\\shareB\\WS") == "\\\\srv\\shareB\\WS"
+    assert borrow_format_ref_dir_in(.Windows, ".blood\\STORE\\tests\\b", ".blood\\store\\MyCache") == .Some("..\\..\\MyCache")
+    // Non-ASCII Windows paths where `len - 6` lands inside a multi-byte UTF-8 sequence (no UTF-8 boundary trap).
+    assert borrow_format_ref_dir_in(.Windows, "C:\\Users\\José\\b", "C:\\Users\\José\\proj") == .Some("C:\\Users\\José\\proj")
+    assert borrow_format_ref_dir_in(.Windows, "C:\\Café\\b", "C:\\CaféStore") == .Some("C:\\CaféStore")
+    assert borrow_format_ref_dir_in(.Windows, "C:\\é\\b", "C:\\é\\abcd") == .Some("C:\\é\\abcd")
+    assert borrow_format_ref_dir_in(.Windows, "C:\\Café\\b", "C:\\Café\\SPARE") == .Some("..\\SPARE")
+    assert borrow_format_ref_dir_in(.Windows, "\\\\SRV\\Share\\WS\\sub", "\\\\srv\\share\\ws\\") == .Some("..")
+
+    // Reject CR and LF alongside NUL in both formatting and resolution.
+    assert borrow_format_ref_dir_in(.Posix, "/ws/b", "/ws/a\nb") is .None
+    assert borrow_format_ref_dir_in(.Posix, "/ws/a\rb", "/ws/c") is .None
+    assert borrow_format_ref_dir_in(.Windows, "C:\\ws\\b", "C:\\ws\\a\nb") is .None
+    assert borrow_resolve_ref_dir_in(.Posix, "/ws/b", "/ws/a\nb") is .None
+    assert borrow_resolve_ref_dir_in(.Posix, "/ws/b", "/ws/a\rb") is .None
+    assert borrow_resolve_ref_dir_in(.Windows, "C:\\ws\\b", "C:\\ws\\a\rb") is .None
+}

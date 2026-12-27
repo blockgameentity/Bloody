@@ -1,0 +1,691 @@
+namespace bsed
+
+// Whole-buffer fast paths for `bsed`: GNU `sed 4.9` semantics, byte for byte.
+//
+// Eight plans, each derived by analyze_fast_plan and driven by run_fast_plan:
+//   A  GlobalLiteralChain   chained global literal s/pat/repl/g commands (whole-buffer SIMD).
+//   B  WholeTranslit        one y/src/dst/ LUT, SIMD when it is a contiguous shift.
+//   C  LineFilter           /re/d and -n /re/p over complete lines.
+//   D  LineSlice            Np / N,Mp / Nd / N,Md / Nq line-number slices.
+//   E1 SingleRegexSubst     one unaddressed s/// (global, plain non-global literal, or quiet
+//                           `-n s///p` when `subst.print` is set); whole-chunk where possible.
+//   E3 AddressedSingleSubst one regex-addressed substitution (`/re/s/.../` or `/re/!s/.../`),
+//                           any `g` or nth flag.
+//   E2 LinearPipeline       2..16 unaddressed s/// / y/// plus /re/d in one pass; `s/^/` and
+//                           `s/$/` stage zero-copy, a literal stage skips lines without a hit.
+//   F  PairJoin             `N;s/\n/repl/` joins pairs without the cycle loop.
+
+pub const FAST_CHUNK: u64 = 262144u64;
+
+// ---------------------------------------------------------------------------
+// Output: one staging buffer, flushed at chunk boundaries
+// ---------------------------------------------------------------------------
+
+/// Cross-chunk state for one whole-buffer plan run.
+@derive(Copy)
+priv struct FastRun {
+    priv sep: u8,
+    /// `--posix`: a failed `N` prints nothing instead of the pattern space.
+    priv posix: bool,
+    /// The last printed pattern space had no separator and more output follows.
+    priv pend: bool,
+    /// Set by `q`: the program is over, flush and report this code.
+    priv quit: Option<u8>,
+    /// Set by a finished line range: nothing more is printed from this file.
+    priv stop: bool,
+    /// Lines already consumed on the current stream (reset per file under `-s`).
+    priv line_no: u64,
+    /// Path F: the first line of a pair is already out, the second one is still owed.
+    priv pair_first: bool,
+    /// Path F: the chunk ended on a pair's first line, kept in `buf_a`.
+    priv pair_saved: bool,
+    /// Whether the hoisted `RegexScratch` has been initialized for `prog`.
+    priv scratch_init: bool,
+    /// Path H: whether a literal regex range is currently open across chunks.
+    priv range_active: bool,
+}
+
+priv fn fast_run_new(sep: u8, posix: bool) -> FastRun {
+    FastRun {
+        sep,
+        posix: posix,
+        pend: false,
+        quit: .None,
+        stop: false,
+        line_no: 0u64,
+        pair_first: false,
+        pair_saved: false,
+        scratch_init: false,
+        range_active: false,
+    }
+}
+
+/// Populates the hoisted regex scratch once per run when a chunk actually invokes an engine.
+@inline
+priv fn fast_ensure_scratch(prog: Program, mut st: FastRun, mut scratch: RegexScratch) {
+    if !st.scratch_init {
+        scratch = RegexScratch.for_program(prog)
+        st.scratch_init = true
+    }
+}
+
+/// Hands the staged bytes to `out`: `false` once stdout's reader has gone (the plan stops
+/// quietly), a `SedError` for any failed write — the same contract `run_vm` keeps, so an `-i`
+/// edit is aborted on either path.
+priv fn fast_flush_stage(mut stage: std.bytes.Bytes, mut out: OutWriter) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    if stage.len() == 0u64 {
+        return true
+    }
+    let st: WriteStatus = out.write_bytes(stage.view_of())?
+    stage.clear()
+    st is .Ok
+}
+
+/// Appends raw bytes of a full-line run; the deferred separator of an unchomped previous line is
+/// emitted first, exactly where GNU sed's output buffer would have emitted it.
+@inline(always)
+priv fn fast_append(mut stage: std.bytes.Bytes, mut st: FastRun, xs: [u8]) {
+    if xs.len == 0u64 {
+        return
+    }
+    if st.pend {
+        stage.push_byte(st.sep)
+        st.pend = false
+    }
+    stage.push_bytes(xs)
+}
+
+/// Appends a run of complete lines and records the missing separator of its last line.
+@inline(always)
+priv fn fast_emit_span(mut stage: std.bytes.Bytes, mut st: FastRun, xs: [u8]) {
+    if xs.len == 0u64 {
+        return
+    }
+    fast_append(mut stage, mut st, xs)
+    st.pend = xs[xs.len - 1u64] != st.sep
+}
+
+/// Prints one pattern space the way `p`/auto-print does: a separator only when it was chomped.
+@inline(always)
+priv fn fast_emit_pattern(mut stage: std.bytes.Bytes, mut st: FastRun, text: [u8], chomped: bool) {
+    if st.pend {
+        stage.push_byte(st.sep)
+        st.pend = false
+    }
+    if text.len > 0u64 {
+        stage.push_bytes(text)
+    }
+    if chomped {
+        stage.push_byte(st.sep)
+    }
+    st.pend = !chomped
+}
+
+/// Prints `s/^/head/` for one pattern space: the whole stage is `head` then the line.
+@inline(always)
+priv fn fast_emit_head(mut stage: std.bytes.Bytes, mut st: FastRun, head: [u8], body: [u8], chomped: bool) {
+    if st.pend {
+        stage.push_byte(st.sep)
+        st.pend = false
+    }
+    stage.push_bytes(head)
+    stage.push_bytes(body)
+    if chomped {
+        stage.push_byte(st.sep)
+    }
+    st.pend = !chomped
+}
+
+/// Prints `s/$/tail/` for one pattern space: the whole stage is the line then `tail`.
+@inline(always)
+priv fn fast_emit_tail(mut stage: std.bytes.Bytes, mut st: FastRun, body: [u8], tail: [u8], chomped: bool) {
+    if st.pend {
+        stage.push_byte(st.sep)
+        st.pend = false
+    }
+    stage.push_bytes(body)
+    stage.push_bytes(tail)
+    if chomped {
+        stage.push_byte(st.sep)
+    }
+    st.pend = !chomped
+}
+
+/// Every line of this chunk is printed (paths A, B, E1): the deferred separator belongs to the
+/// previous file, and this file's last input byte decides the next one.
+@inline(always)
+priv fn fast_begin_all(mut stage: std.bytes.Bytes, mut st: FastRun, data: [u8]) {
+    if data.len == 0u64 {
+        return
+    }
+    if st.pend {
+        stage.push_byte(st.sep)
+        st.pend = false
+    }
+}
+
+@inline(always)
+priv fn fast_end_all(mut st: FastRun, data: [u8]) {
+    if data.len > 0u64 {
+        st.pend = data[data.len - 1u64] != st.sep
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lines, separators and pattern-space matching
+// ---------------------------------------------------------------------------
+
+priv fn fast_count_lines(data: [u8], sep: u8) -> u64 {
+    if data.len == 0u64 {
+        return 0u64
+    }
+    let c: u64 = std.bytes.count_byte(data, sep)
+    if data[data.len - 1u64] == sep { c } else { c + 1u64 }
+}
+
+/// End (exclusive) of the chunk starting at `from`: the first separator at or after FAST_CHUNK
+/// bytes, so every chunk but the last holds only complete lines.
+priv fn fast_chunk_end(data: [u8], from: u64, sep: u8) -> u64 {
+    let limit: u64 = from + FAST_CHUNK
+    if limit >= data.len {
+        return data.len
+    }
+    let hit: u64 = std.bytes.find_byte(data, limit, data.len, sep)
+    if hit < data.len {
+        return hit + 1u64
+    }
+    data.len
+}
+
+/// Offset just past the last `sep` in `data[lo..hi]`, or `lo` if none exists (32-byte SIMD scan).
+@inline
+@overflow(wrap)
+priv fn fast_rfind_sep_after(data: [u8], lo: u64, hi: u64, sep: u8) -> u64 {
+    if hi <= lo || hi > data.len {
+        return lo
+    }
+    let i: u64 = hi
+    while i - lo >= 32u64 {
+        let m: u32 = (std.simd.u8x32.load(data, i - 32u64) == sep).bitmask()
+        if m != 0u32 {
+            let high: u32 = 31u32 - m.leading_zeros()
+            return i - 32u64 + high.to_u64() + 1u64
+        }
+        i -= 32u64
+    }
+    while i > lo && data[i - 1u64] != sep {
+        i -= 1u64
+    }
+    i
+}
+
+/// Start of the line holding `at`.
+@inline
+priv fn fast_line_begin_simd(data: [u8], at: u64, sep: u8) -> u64 {
+    fast_rfind_sep_after(data, 0u64, at, sep)
+}
+
+/// End (exclusive) of the line holding `at`, including its separator when it has one.
+@inline(always)
+priv fn fast_line_end(data: [u8], at: u64, sep: u8) -> u64 {
+    let nl: u64 = std.bytes.find_byte(data, at, data.len, sep)
+    if nl < data.len { nl + 1u64 } else { data.len }
+}
+
+/// Scans `data` with 2x `u8x32` (`std.bytes.mask64`) + popcount for the `want`-th `sep` (`want >= 1`).
+@overflow(wrap)
+priv fn fast_find_nth_sep_scan(data: [u8], want: u64, sep: u8) -> (u64, u64) {
+    if want == 0u64 {
+        return (0u64, 0u64)
+    }
+    let n: u64 = data.len
+    let at: u64 = 0u64
+    let found: u64 = 0u64
+    while n - at >= 64u64 {
+        let mask: u64 = std.bytes.mask64(data, at, sep)
+        if mask == 0u64 {
+            at += 64u64
+            continue
+        }
+        let c: u64 = mask.popcount()
+        if found + c < want {
+            found += c
+            at += 64u64
+            continue
+        }
+        let m: u64 = mask
+        let k: u64 = found
+        while m != 0u64 {
+            let tz: u64 = m.trailing_zeros()
+            k += 1u64
+            if k == want {
+                return (at + tz + 1u64, k)
+            }
+            m = m.clear_lowest()
+        }
+        found = k
+        at += 64u64
+    }
+    let i: u64 = at
+    let k2: u64 = found
+    while i < n {
+        if data[i] == sep {
+            k2 += 1u64
+            if k2 == want {
+                return (i + 1u64, k2)
+            }
+        }
+        i += 1u64
+    }
+    (n, k2)
+}
+
+
+/// One `s///` on one pattern space (bre.blood), appending to `out`.
+priv fn fast_subst_line(sub: SubstCmd, cr: CompiledRegex, re_idx: u64, mut scratch: RegexScratch, line: [u8], mut out: std.bytes.Bytes) -> bool fails { SedError } {
+    apply_subst_on_slice(sub, cr, re_idx, line, mut scratch, mut out)?
+}
+
+/// Does this pattern space match? Delegated to bre.blood, so every engine keeps its own
+/// anchors, case flag and line semantics.
+priv fn fast_engine_matches(prog: Program, rid: u64, line: [u8], mut sc: RegexScratch) -> bool fails { SedError } {
+    if rid >= prog.regexes.len() {
+        return false
+    }
+    regex_is_match(prog.regexes[rid], rid, line, mut sc)?
+}
+
+/// A case-sensitive non-empty literal in `line`, answered with a byte search instead of the
+/// engine, or `.None` when the engine (case folding, classes, anchors) has to decide.
+priv fn fast_literal_hit(prog: Program, rid: u64, line: [u8]) -> Option<bool> {
+    if rid >= prog.regexes.len() {
+        return .Some(false)
+    }
+    match prog.regexes[rid].engine {
+        .Literal { needle, icase } => {
+            if icase || needle.len() == 0u64 {
+                .None
+            } else {
+                .Some(std.bytes.find(line, 0u64, line.len, needle.view_of()) < line.len)
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Does this pattern space match, taking the literal shortcut when it is exact?
+priv fn fast_line_match(prog: Program, rid: u64, line: [u8], mut sc: RegexScratch) -> bool fails { SedError } {
+    match fast_literal_hit(prog, rid, line) {
+        .Some(v) => v,
+        .None => fast_engine_matches(prog, rid, line, mut sc)?,
+    }
+}
+
+/// A non-empty, case-sensitive, separator-free required literal lets a scan jump between lines.
+priv fn fast_prefilter_usable(prog: Program, rid: u64, sep: u8) -> bool {
+    if rid >= prog.regexes.len() {
+        return false
+    }
+    if prog.regexes[rid].icase {
+        return false
+    }
+    let l: u64 = prog.regexes[rid].prefilter_lit.len()
+    if l == 0u64 {
+        return false
+    }
+    std.bytes.find_byte(prog.regexes[rid].prefilter_lit.view_of(), 0u64, l, sep) == l
+}
+
+// ---------------------------------------------------------------------------
+// Chunk dispatch
+// ---------------------------------------------------------------------------
+
+/// Where `fast_process_chunk` placed the chunk's output bytes.
+@derive(Copy)
+priv enum FastChunkOut {
+    Stage,
+    Passthrough,
+    Slab { len: u64 },
+}
+
+/// Processes `data` into `stage`, `slab`, or leaves it unchanged (`.Passthrough`).
+priv fn fast_process_chunk(prog: Program, plan: FastPlan, data: [u8], mut st: FastRun, mut stage: std.bytes.Bytes, mut buf_a: std.bytes.Bytes, mut buf_b: std.bytes.Bytes, mut slab: std.bytes.Bytes, mut scratch: RegexScratch) -> FastChunkOut fails { SedError } {
+    if data.len == 0u64 || st.stop || st.quit is .Some(_) {
+        return .Stage
+    }
+    match plan {
+        .GlobalLiteralChain => fast_chunk_literal_chain(prog, data, mut st, mut stage, mut buf_a, mut buf_b, mut slab),
+        .WholeTranslit { lut_id, shift } => if fast_chunk_translit(prog, lut_id, shift, data, mut st, mut stage) { .Passthrough } else { .Stage },
+        .LineFilter { re, action } => if fast_chunk_line_filter(prog, re, action, data, mut st, mut stage, mut scratch)? { .Passthrough } else { .Stage },
+        .LineSlice { op, start_line, end_line, quit_code } => if fast_chunk_line_slice(op, start_line, end_line, quit_code, data, mut st, mut stage) { .Passthrough } else { .Stage },
+        .SingleRegexSubst { subst_id } => fast_chunk_single_subst(prog, subst_id, data, mut st, mut stage, mut buf_a, mut slab, mut scratch)?,
+        .AddressedSingleSubst { subst_id, addr_re, negated } => if fast_chunk_addressed_subst(prog, subst_id, addr_re, negated, data, mut st, mut stage, mut buf_a, mut scratch)? { .Passthrough } else { .Stage },
+        .LinearPipeline => fast_chunk_pipeline(prog, data, mut st, mut stage, mut buf_a, mut buf_b, mut slab, mut scratch)?,
+        .PairJoin { subst_id } => {
+            fast_chunk_pair_join(prog, subst_id, data, mut st, mut stage, mut buf_a)
+            .Stage
+        },
+        .Identity { dup } => fast_chunk_identity(dup, data, mut st, mut stage, mut slab),
+        .LineRangeFilter { re1, re2, action } => if fast_chunk_line_range(prog, re1, re2, action, data, mut st, mut stage) { .Passthrough } else { .Stage },
+        .None => .Stage,
+    }
+}
+
+/// Applies a length-preserving 1-to-1 chunk plan directly inside `buf[0..cut]` when possible,
+/// avoiding a copy into `stage`. Caller already cleared `st.pend`; `st.pend` is updated from
+/// the pre-transform last input byte to match `fast_end_all`.
+@inline
+priv fn fast_try_inplace_chunk(prog: Program, plan: FastPlan, mut buf: std.bytes.Bytes, cut: u64, mut st: FastRun) -> bool {
+    if cut == 0u64 || st.stop || st.quit is .Some(_) {
+        return false
+    }
+    match plan {
+        .WholeTranslit { lut_id, shift } => {
+            let lid: u64 = lut_id.raw.to_u64()
+            if lid >= prog.luts.len() {
+                return false
+            }
+            let last_is_sep: bool = buf.byte(cut - 1u64) == st.sep
+            match shift {
+                .Some(sh) => {
+                    let s: [u8] = buf.slice_mut(0u64, cut)
+                    fast_translit_shift_inplace(mut s, sh.lo, sh.hi, sh.delta)
+                },
+                .None => {
+                    let lut: [u8; 256] = fast_effective_lut(prog.luts[lid], st.sep)
+                    let s: [u8] = buf.slice_mut(0u64, cut)
+                    fast_translit_lut_inplace(mut s, lut)
+                },
+            }
+            st.pend = !last_is_sep
+            true
+        },
+        .GlobalLiteralChain => {
+            if prog.instrs.len() != 1u64 {
+                return false
+            }
+            match prog.instrs[0].op {
+                .Subst { subst_id } => {
+                    let sid: u64 = subst_id.raw.to_u64()
+                    if sid >= prog.substs.len() {
+                        return false
+                    }
+                    let .Some(re) = prog.substs[sid].re else {
+                        return false
+                    }
+                    let rid: u64 = re.raw.to_u64()
+                    if rid >= prog.regexes.len() {
+                        return false
+                    }
+                    match prog.regexes[rid].engine {
+                        .Literal { needle, .. } => {
+                            let nv: [u8] = needle.view_of()
+                            let rv: [u8] = prog.substs[sid].plain_repl.view_of()
+                            if nv.len == 0u64 || nv.len != rv.len {
+                                return false
+                            }
+                            let last_is_sep: bool = buf.byte(cut - 1u64) == st.sep
+                            if nv.len == 1u64 {
+                                let pat: u8 = nv[0]
+                                let rep: u8 = rv[0]
+                                if pat != rep {
+                                    let s: [u8] = buf.slice_mut(0u64, cut)
+                                    fast_replace_byte_inplace(mut s, pat, rep)
+                                }
+                            } else if !std.bytes.eq(nv, rv) {
+                                let hit: u64 = std.bytes.find(buf.view_range(0u64, cut), 0u64, cut, nv)
+                                if hit < cut {
+                                    let lp = regex.fast_lit_pair_new(nv)
+                                    let s: [u8] = buf.slice_mut(0u64, cut)
+                                    fast_lit_replace_inplace(mut s, hit, nv, rv, lp)
+                                }
+                            }
+                            st.pend = !last_is_sep
+                            true
+                        },
+                        _ => false,
+                    }
+                },
+                _ => false,
+            }
+        },
+        .SingleRegexSubst { subst_id } => {
+            let sid: u64 = subst_id.raw.to_u64()
+            if sid >= prog.substs.len() || prog.substs[sid].print || !prog.substs[sid].is_plain_literal || prog.substs[sid].nth > 1u64 {
+                return false
+            }
+            let .Some(re) = prog.substs[sid].re else { return false }
+            let rid: u64 = re.raw.to_u64()
+            if rid >= prog.regexes.len() { return false }
+            match prog.regexes[rid].engine {
+                .Literal { needle, icase } => {
+                    let nv: [u8] = needle.view_of()
+                    let rv: [u8] = prog.substs[sid].plain_repl.view_of()
+                    if nv.len == 0u64 || nv.len != rv.len || std.bytes.find_byte(nv, 0u64, nv.len, st.sep) < nv.len {
+                        return false
+                    }
+                    let last_is_sep: bool = buf.byte(cut - 1u64) == st.sep
+                    if icase || !std.bytes.eq(nv, rv) {
+                        fast_lit_replace_one_inplace(mut buf, cut, nv, rv, icase, prog.substs[sid].global, st.sep)
+                    }
+                    st.pend = !last_is_sep
+                    true
+                },
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Whether `plan` may execute in-place via `fast_try_inplace_chunk`.
+@inline
+priv fn fast_plan_is_inplace(prog: Program, plan: FastPlan) -> bool {
+    match plan {
+        .WholeTranslit { .. } => true,
+        .SingleRegexSubst { subst_id } => {
+            let sid: u64 = subst_id.raw.to_u64()
+            sid < prog.substs.len() && !prog.substs[sid].print
+        },
+        .GlobalLiteralChain => prog.instrs.len() == 1u64,
+        _ => false,
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Input: 256 KiB line-aligned streaming through `std.sys.Fs` / `std.sys.Stdio`
+// ---------------------------------------------------------------------------
+
+/// Streams `src` through its reusable 256 KiB buffer, cut at the last separator so every chunk but
+/// the last holds complete lines (a line longer than the buffer is stitched across reads).
+priv fn fast_process_stream(prog: Program, plan: FastPlan, mut src: ChunkSource, mut st: FastRun, mut stage: std.bytes.Bytes, mut buf_a: std.bytes.Bytes, mut buf_b: std.bytes.Bytes, mut slab: std.bytes.Bytes, mut scratch: RegexScratch, mut out: OutWriter) needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    let eof: bool = false
+    let can_inplace: bool = fast_plan_is_inplace(prog, plan)
+    // Bytes in `src.buf[0..searched]` are already known to contain no `st.sep`.
+    let searched: u64 = 0u64
+    loop {
+        if !eof {
+            let got: u64 = src.read_more()?
+            if got == 0u64 {
+                eof = true
+            }
+        }
+        let blen: u64 = src.buf.len()
+        if blen == 0u64 {
+            break
+        }
+        let cut: u64 = blen
+        if !eof {
+            let back: u64 = fast_rfind_sep_after(src.buf.view_of(), searched, blen, st.sep)
+            if back == searched {
+                searched = blen
+                continue
+            }
+            cut = back
+        }
+        let mut_done: bool = false
+        if can_inplace && !st.pend && stage.len() == 0u64 {
+            mut_done = fast_try_inplace_chunk(prog, plan, mut src.buf, cut, mut st)
+        }
+        let chunk_out: FastChunkOut = if mut_done {
+            .Passthrough
+        } else {
+            fast_process_chunk(prog, plan, src.buf.view_range(0u64, cut), mut st, mut stage, mut buf_a, mut buf_b, mut slab, mut scratch)?
+        }
+        match chunk_out {
+            .Passthrough => {
+                let wst: WriteStatus = out.write_bytes(src.buf.view_range(0u64, cut))?
+                src.buf.consume(cut)
+                searched = blen - cut
+                if !(wst is .Ok) {
+                    st.quit = .Some(0u8)
+                    st.stop = true
+                }
+            },
+            .Slab { len } => {
+                src.buf.consume(cut)
+                searched = blen - cut
+                if len > 0u64 {
+                    let wst: WriteStatus = out.write_bytes(slab.view_range(0u64, len))?
+                    if !(wst is .Ok) {
+                        st.quit = .Some(0u8)
+                        st.stop = true
+                    }
+                }
+            },
+            .Stage => {
+                src.buf.consume(cut)
+                searched = blen - cut
+                if !fast_flush_stage(mut stage, mut out)? {
+                    st.quit = .Some(0u8)
+                    st.stop = true
+                }
+            },
+        }
+        if st.stop || st.quit is .Some(_) {
+            break
+        }
+    }
+}
+
+/// Streams one `ChunkSource` through the selected plan, closing its descriptor on every exit.
+priv fn fast_process_source(prog: Program, plan: FastPlan, move src: ChunkSource, mut st: FastRun, mut stage: std.bytes.Bytes, mut buf_a: std.bytes.Bytes, mut buf_b: std.bytes.Bytes, mut slab: std.bytes.Bytes, mut scratch: RegexScratch, mut out: OutWriter) needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    let res: Option<SedError> = try {
+        fast_process_stream(prog, plan, mut src, mut st, mut stage, mut buf_a, mut buf_b, mut slab, mut scratch, mut out)?;
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    src.close_quiet()
+    if res is .Some(err) { fail err }
+}
+
+// ---------------------------------------------------------------------------
+// Entrypoints
+// ---------------------------------------------------------------------------
+
+/// Runs `prog.fast_plan` over `files` (stdin when empty), or answers `.None` so the VM runs.
+priv fn run_fast_plan(prog: Program, cfg: CliConfig, files: [str], mut out: OutWriter) -> Option<StreamResult> needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    let plan: FastPlan = prog.fast_plan
+    if plan is .None || (cfg.buffering is .Unbuffered) {
+        return .None
+    }
+    let sep: u8 = sep_byte(cfg.sep)
+    let st: FastRun = fast_run_new(sep, cfg.posix)
+    let stage: std.bytes.Bytes = std.bytes.Bytes.new()
+    let buf_a: std.bytes.Bytes = std.bytes.Bytes.new()
+    let buf_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let slab: std.bytes.Bytes = std.bytes.Bytes.new()
+    let scratch: RegexScratch = regex_scratch_empty()
+    let had_open_err: bool = false
+    if files.len == 0u64 {
+        let src: ChunkSource = ChunkSource.open_stdin()
+        fast_process_source(prog, plan, move src, mut st, mut stage, mut buf_a, mut buf_b, mut slab, mut scratch, mut out)?
+    } else {
+        let k: u64 = 0u64
+        while k < files.len {
+            if st.quit is .Some(_) {
+                break
+            }
+            st.stop = false
+            if cfg.mode is .Separate {
+                st.line_no = 0u64
+                st.range_active = false
+            }
+            let opened: Result<ChunkSource, std.sys.IoError> = try {
+                .Ok(ChunkSource.open_file(files[k])?)
+            } catch {
+                e => .Err(e),
+            }
+            match opened {
+                .Ok(src) => fast_process_source(prog, plan, move src, mut st, mut stage, mut buf_a, mut buf_b, mut slab, mut scratch, mut out)?,
+                .Err(err) => {
+                    let bad_path: str = files[k]
+                    std.sys.Stdio.eprintln("bsed: can't read $bad_path: ${err.kind.message()}")
+                    had_open_err = true
+                },
+            }
+            k += 1u64
+        }
+    }
+    match plan {
+        .PairJoin { .. } => fast_pair_finish(mut st, mut stage, mut buf_a),
+        _ => (),
+    }
+    let staged: bool = fast_flush_stage(mut stage, mut out)?
+    let flushed: WriteStatus = out.flush()?
+    if !staged || flushed is .BrokenPipe {
+        return .Some(StreamResult { code: 0u8, had_io_error: had_open_err, quit: false })
+    }
+    match st.quit {
+        .Some(code) => {
+            let exit_code: u8 = if code == 0u8 && had_open_err { 2u8 } else { code }
+            .Some(StreamResult { code: exit_code, had_io_error: had_open_err, quit: true })
+        },
+        .None => .Some(StreamResult { code: if had_open_err { 2u8 } else { 0u8 }, had_io_error: had_open_err, quit: false }),
+    }
+}
+
+/// In-memory hook: runs the plan over `input` and appends the result to `out_bytes`.
+priv fn run_fast_bytes(prog: Program, cfg: CliConfig, input: [u8], mut out_bytes: std.bytes.Bytes) -> bool fails { SedError } {
+    let plan: FastPlan = prog.fast_plan
+    if plan is .None {
+        return false
+    }
+    let sep: u8 = sep_byte(cfg.sep)
+    let st: FastRun = fast_run_new(sep, cfg.posix)
+    let stage: std.bytes.Bytes = std.bytes.Bytes.new()
+    let buf_a: std.bytes.Bytes = std.bytes.Bytes.new()
+    let buf_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let slab: std.bytes.Bytes = std.bytes.Bytes.new()
+    let scratch: RegexScratch = regex_scratch_empty()
+    let pos: u64 = 0u64
+    while pos < input.len {
+        if st.stop || st.quit is .Some(_) {
+            break
+        }
+        let end: u64 = fast_chunk_end(input, pos, sep)
+        match fast_process_chunk(prog, plan, input[pos..end], mut st, mut stage, mut buf_a, mut buf_b, mut slab, mut scratch)? {
+            .Passthrough => out_bytes.push_bytes(input[pos..end]),
+            .Slab { len } => if len > 0u64 { out_bytes.push_bytes(slab.view_range(0u64, len)) },
+            .Stage => if stage.len() > 0u64 {
+                out_bytes.push_bytes(stage.view_of())
+                stage.clear()
+            },
+        }
+        pos = end
+    }
+    match plan {
+        .PairJoin { .. } => {
+            fast_pair_finish(mut st, mut stage, mut buf_a)
+            if stage.len() > 0u64 {
+                out_bytes.push_bytes(stage.view_of())
+                stage.clear()
+            }
+        },
+        _ => (),
+    }
+    true
+}
+

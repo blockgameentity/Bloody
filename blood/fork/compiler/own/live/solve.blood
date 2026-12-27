@@ -1,0 +1,635 @@
+/// Enum-variant tracking, unreachable-block detection, drop emission, and `solve_live` for `live.blood`.
+/// Covers `LiveEnumMakes`, `variant_known*`, `variant_written`, `live_drop_target`, `live_moved_apart`, `live_emit_drops`, and `d_root_local`.
+namespace blood.own;
+
+/// First `Op.Make { dst, shape: Shape.Enum { variant } }` variant per temp index (`std.u32.MAX`
+/// when none), populated lazily on the first matching `Op.Fill` in `variant_written`, together
+/// with reusable backward-BFS scratch for `variant_known_with`.
+/// Invariant: every entry in `seen_gen` is `<= stamp`; `live_bfs_next_stamp` zeroes `seen_gen`
+/// before `stamp` wraps past `std.u32.MAX`. `variant_known_with` is not re-entrant on the same
+/// instance (`variant_written` only reads/populates `ready` and `by_temp`).
+priv struct LiveEnumMakes {
+    priv ready: bool
+    priv by_temp: Vec<u32>
+    priv seen_gen: Vec<u32> = []
+    priv stamp: u32 = 0
+    priv queue: Vec<blood.cfg.BlockId> = []
+}
+priv fn live_bfs_next_stamp(mut makes: LiveEnumMakes, nb: u64) -> u32 {
+    if makes.stamp == std.u32.MAX {
+        for gen in mut makes.seen_gen { gen = 0 }
+        makes.stamp = 0
+    }
+    let cur_len = makes.seen_gen.len()
+    if cur_len < nb {
+        if cur_len == 0 {
+            makes.seen_gen = Vec.filled(nb, 0u32)
+        } else {
+            for _ in cur_len..nb { makes.seen_gen.push(0) }
+        }
+    }
+    makes.stamp = makes.stamp + 1
+    makes.stamp
+}
+priv fn live_enum_make_variant(g: blood.cfg.Cfg, mut makes: LiveEnumMakes, src: blood.cfg.TempId) -> Option<u32> {
+    if !makes.ready {
+        let out = Vec.filled(g.temps.rows.len(), std.u32.MAX)
+        for k in 0..g.ops.rows.len() {
+            if g.ops.rows[k] is blood.cfg.Op.Make { dst, shape: blood.cfg.Shape.Enum { variant } } {
+                let ti = blood.Ordinal.index(dst)
+                if ti < out.len() && out[ti] == std.u32.MAX { out[ti] = variant }
+            }
+        }
+        makes.by_temp = move out
+        makes.ready = true
+    }
+    let si = blood.Ordinal.index(src)
+    if si < makes.by_temp.len() {
+        let v = makes.by_temp[si]
+        if v != std.u32.MAX { return Option.Some(v) }
+    }
+    Option.None
+}
+/// Whether the enum at `path`'s `projection` step holds that step's variant after the first
+/// `count` ops of `block`: every way there passes a switch edge that selects it on that place
+/// (or on a single `view` handle whose `Deref` is that place, matching `Term.Switch` on `view E`),
+/// or a fill of the place with that variant made here, with nothing writing the place since.
+priv fn variant_known(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, block: blood.cfg.BlockId, count: u64, path: OwnPathId, projection: u64) -> bool {
+    let makes = LiveEnumMakes { ready: false, by_temp: [] }
+    variant_known_with(g, d, mode, block, count, path, projection, mut makes)
+}
+priv fn variant_known_with(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, block: blood.cfg.BlockId, count: u64, path: OwnPathId, projection: u64, mut makes: LiveEnumMakes) -> bool {
+    let path_i = blood.Ordinal.index(path)
+    let blood.PathStep.VariantField { variant } = d.tree.paths[path_i].steps[projection] else { return false }
+    let prefix = [d.tree.paths[path_i].steps[i] for i in 0..projection]
+    let root = flow_root(d, d.tree.paths[path_i].root) ?? return false
+    let expected = flow_canonical_path(g, d, flow_extend(d, root, prefix) ?? return false)
+    makes.queue.clear()
+    let stamp: u32 = 0
+    let qi: u64 = 0
+    let first = true
+    while first || qi < makes.queue.len() {
+        let at = if first { block } else { makes.queue[qi] }
+        let limit = if first { count } else { g.block_view(at).ops.len() }
+        if !first { qi = qi + 1 }
+        first = false
+        match variant_written(g, d, at, limit, expected, mut makes) {
+            Option.Some(Option.Some(made)) => { if made != variant { return false }; continue }
+            .Some(Option.None) => return false
+            .None => ()
+        }
+        if at == g.entry { return false }
+        for pred in mode.rpo.preds[blood.Ordinal.index(at)] {
+            let pi = blood.Ordinal.index(pred)
+            if !mode.rpo.reached[pi] || (stamp != 0 && makes.seen_gen[pi] == stamp) { continue }
+            let guarded = false
+            if flow_edge_variant(g, d, pred, at) is .Some((selected, tag)) && tag == variant.to_u64() {
+                guarded = selected == expected || (path_handle(d, selected) == HandleKind.View && path_handle(d, expected) == HandleKind.Storage && flow_extend(d, selected, [blood.PathStep.Deref]) is .Some(deref) && deref == expected)
+            }
+            if !guarded {
+                if stamp == 0 { stamp = live_bfs_next_stamp(mut makes, g.blocks.rows.len()) }
+                makes.seen_gen[pi] = stamp
+                makes.queue.push(pred)
+            }
+        }
+    }
+    true
+}
+/// The last of the first `count` ops of `block` that writes, defines (other than an `Op.Read` temp
+/// alias), or holds `mut` a place covering `selected`: `None` when none does, `Some(Some(variant))`
+/// when it fills `selected` itself with a variant made here (`let x = E.V { .. }`), else
+/// `Some(None)` (the variant is unknown after it).
+priv fn variant_written(g: blood.cfg.Cfg, d: BodyDomains, block: blood.cfg.BlockId, count: u64, selected: OwnPathId, mut makes: LiveEnumMakes) -> Option<Option<u32>> {
+    let bi = blood.Ordinal.index(block)
+    let olen = g.blocks.rows[bi].ops.len()
+    let i = if count < olen { count } else { olen }
+    while i > 0 {
+        i = i - 1
+        let oi = blood.Ordinal.index(g.blocks.rows[bi].ops[i])
+        let tlo = d.op_touch_off[oi].to_u64()
+        let thi = d.op_touch_off[oi + 1].to_u64()
+        for ti in tlo..thi {
+            let touch = d.op_touches[ti]
+            if !own_touch_overwrites(g, oi, touch) { continue }
+            let path = live_operand_path(g, d, touch.operand) ?? continue
+            let canon = flow_canonical_path(g, d, path)
+            if !own_path_covers(d.tree, canon, selected) { continue }
+            if canon == selected && g.ops.rows[oi] is blood.cfg.Op.Fill { src, .. } {
+                return .Some(live_enum_make_variant(g, mut makes, src))
+            }
+            return .Some(Option<u32>.None)
+        }
+    }
+    Option<Option<u32>>.None
+}
+/// What dropping leaf `li` after the first `count` ops of `block` frees: the leaf itself when
+/// its local lends (`mode_lending_locals`, it frees nothing) or every enum on its way is known to
+/// hold its variant, else the outermost enum whose variant is not known, whole.
+priv fn live_drop_target(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, lending: Vec<bool>, block: blood.cfg.BlockId, count: u64, li: u64, mut makes: LiveEnumMakes) -> Option<OwnPathId> {
+    let path = d.leaves[li].path
+    let pi = blood.Ordinal.index(path)
+    // A lending local frees nothing, so it drops leaf by leaf (filtered at plan).
+    if d.tree.paths[pi].root is blood.cfg.Root.Local { local } && blood.Ordinal.index(local) < lending.len() && lending[blood.Ordinal.index(local)] { return .None }
+    for k in 0..d.tree.paths[pi].steps.len() {
+        if d.tree.paths[pi].steps[k] is blood.PathStep.VariantField && !variant_known_with(g, d, mode, block, count, path, k, mut makes) { return .Some(live_prefix(d, path, k)) }
+    }
+    Option.None
+}
+
+/// Whether some op takes or fills a strict part of `t` alone, so its leaves may differ in state.
+/// A move that uses `t` up (`flow_consumed_enum`) empties all of it at once.
+priv fn live_moved_apart(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, t: OwnPathId) -> bool {
+    for ui in 0..g.uses.rows.len() {
+        if mode.releases[ui] != blood.Release.Take { continue }
+        let p = flow_path(g, d, g.uses.rows[ui].place)
+        if p != t && own_path_covers(d.tree, t, p) && (flow_consumed_enum(d, p) ?? p) != t { return true }
+    }
+    for oi in 0..g.ops.rows.len() {
+        if g.ops.rows[oi] is blood.cfg.Op.Fill { dst, .. } {
+            let p = flow_path(g, d, dst)
+            if p != t && own_path_covers(d.tree, t, p) { return true }
+        }
+    }
+    false
+}
+/// Reachable blocks from which every path reaches a trapping terminator (`blood.cfg.term_traps`:
+/// `Term.Unreachable` or `Term.Trap`, including `assert` and `requires`/`ensures` contract traps)
+/// in finitely many steps (least fixed point, so `Return`, `Raise`, `Interrupt`, and cycles stay
+/// `false`). Both lower to `BirTerminator.Trap`, guaranteeing no continuation in the trapped Blood
+/// frame (matching existing trap semantics for `@export` wrappers). Empty when none exist.
+priv fn live_unreachable_blocks(g: blood.cfg.Cfg, mode: ModeResult) -> Vec<bool> {
+    if !mode.rpo.order.any(|bid| blood.cfg.term_traps(g.blocks.rows[blood.Ordinal.index(bid)].term)) { return [] }
+    let out = Vec.filled(g.blocks.rows.len(), false)
+    let work: Vec<u64> = []
+    for bid in mode.rpo.order {
+        let b = blood.Ordinal.index(bid)
+        if blood.cfg.term_traps(g.blocks.rows[b].term) { out[b] = true; work.push(b) }
+    }
+    while work.len() > 0 {
+        let b = work.pop() ?? break
+        for pred in mode.rpo.preds[b] {
+            let p = blood.Ordinal.index(pred)
+            if !mode.rpo.reached[p] || out[p] { continue }
+            let all_dead = for s in mode.rpo.succs[p] { if !out[blood.Ordinal.index(s)] { break false } } else { true }
+            if all_dead { out[p] = true; work.push(p) }
+        }
+    }
+    out
+}
+
+/// The drops of the leaves `dying` at `at`: each leaf alone, or once per enum whose variant is
+/// not known there. That enum drops whole only when it has a place and each payload it may hold
+/// is full; one that may be moved out fails closed.
+/// When `skip_linear` holds, every path from `block` reaches a trapping terminator in finitely many
+/// steps (lowered to `BirTerminator.Trap`, where `verify_bir_own` runs its frame-exit leak check
+/// only on `Return` and `Interrupt` and rejects a `DropSlot` on a live linear slot), so linear leaves and
+/// enums covering them are not dropped.
+priv fn live_emit_drops(ctx: LiveSolveCtx, dctx: LiveDropCtx, drop_at: LiveDropAt, dying: Vec<u64>, mut makes: LiveEnumMakes, mut named_paths: Vec<bool>, mut result: LiveResult) {
+    let at = drop_at.at
+    let skip_linear = drop_at.skip_linear
+    let wholes: Vec<OwnPathId> = []
+    let singles: Vec<u64> = []
+    for li in dying {
+        // An affine-bits leaf is tracked for its moves only: it frees nothing, so it has no drop.
+        if !ctx.domains.leaves[li].frees() { continue }
+        match live_drop_target(ctx.g, ctx.domains, ctx.mode, dctx.lending, drop_at.block, drop_at.count, li, mut makes) {
+            .Some(value) => if !wholes.contains(value) { wholes.push(value) }
+            .None => singles.push(li)
+        }
+    }
+    let outer: Vec<OwnPathId> = []
+    for t in wholes {
+        if !wholes.any(|u| u != t && own_path_covers(ctx.domains.tree, u, t)) { outer.push(t) }
+    }
+    for li in singles {
+        if skip_linear && ctx.domains.leaves[li].linear { continue }
+        if !outer.any(|t| own_path_covers(ctx.domains.tree, t, ctx.domains.leaves[li].path)) { result.owner_drops.push((blood.Ordinal.of(li), at)) }
+    }
+    for t in outer {
+        if skip_linear && ctx.domains.leaves.any(|leaf| leaf.linear && own_path_covers(ctx.domains.tree, t, leaf.path)) { continue }
+        if result.enum_drop_partial is .None {
+            if named_paths.len() == 0 {
+                let np = Vec.filled(ctx.domains.tree.paths.len(), false)
+                for pi in 0..ctx.g.places.rows.len() {
+                    np[blood.Ordinal.index(ctx.domains.tree.cfg_to_own[blood.Ordinal.index(ctx.g.places.rows[pi].path)])] = true
+                }
+                named_paths = move np
+            }
+            let ti = blood.Ordinal.index(t)
+            if !named_paths[ti] {
+                live_note_partial(mut result, at)
+            } else if d_root_local(ctx.domains, t) is .Some(rli) && rli + 1 < ctx.domains.local_leaf_off.len() {
+                let moved_apart: Option<bool> = Option.None
+                let lo = ctx.domains.local_leaf_off[rli].to_u64()
+                let hi = ctx.domains.local_leaf_off[rli + 1].to_u64()
+                for ki in lo..hi {
+                    let lj = ctx.domains.local_leaf_ids[ki].to_u64()
+                    if !own_path_covers(ctx.domains.tree, t, ctx.domains.leaves[lj].path) || !ctx.domains.leaves[lj].frees() { continue }
+                    let s = flow_get2(drop_at.leaves, drop_at.off, lj)
+                    // A leaf maybe moved (3) drops with the enum only when nothing moves a part of it
+                    // alone: then every leaf under it moved or was filled together, on the same paths.
+                    if s == 1 || (s >= 2 && !dying.contains(lj)) {
+                        live_note_partial(mut result, at)
+                        break
+                    }
+                    if s == 3 {
+                        let is_apart = match moved_apart {
+                            .Some(v) => v
+                            .None => {
+                                let v = if ctx.domains.tree.paths[ti].steps.len() == 0 && rli < dctx.apart.len() { dctx.apart[rli] } else { live_moved_apart(ctx.g, ctx.domains, ctx.mode, t) }
+                                moved_apart = Option.Some(v)
+                                v
+                            }
+                        }
+                        if is_apart { live_note_partial(mut result, at); break }
+                    }
+                }
+            }
+        }
+        result.whole_drops.push((t, at))
+    }
+}
+@inline
+priv fn d_root_local(d: BodyDomains, path: OwnPathId) -> Option<u64> {
+    match d.tree.paths[blood.Ordinal.index(path)].root {
+        blood.cfg.Root.Local { local } => Option.Some(blood.Ordinal.index(local))
+        _ => Option.None
+    }
+}
+priv fn live_note_partial(mut result: LiveResult, at: blood.cfg.Point) {
+    if result.enum_drop_partial is .None { result.enum_drop_partial = Option.Some(at) }
+}
+/// Read-only inputs and bitset strides shared across the phases of `solve_live`.
+@derive(Copy)
+priv struct LiveSolveCtx {
+    priv g: view blood.cfg.Cfg
+    priv domains: view BodyDomains
+    priv mode: view ModeResult
+    priv flow: view FlowResult
+    priv oracle: view CalleeOracle
+    priv hw: u64
+    priv ow: u64
+    priv lw: u64
+}
+priv struct LiveHolderSolved { priv reserved_exit: Vec<u64>, priv hbuf: Vec<u64>, priv rbuf: Vec<u64> }
+priv struct LiveLoanScratch { priv hp: Vec<u64>, priv vp: Vec<u64>, priv rp: Vec<u64>, priv holders: LiveBits, priv pending: LiveBits, priv values: Vec<u64> }
+priv struct LiveOwnerTables { priv before_owner: Vec<u64>, priv term_owner: Vec<u64>, priv mut_param_mask: Vec<u64>, priv obuf: Vec<u64> }
+@derive(Copy)
+priv struct LiveDropCtx {
+    priv groups: view Vec<Option<OwnPathId>>
+    priv lending: view Vec<bool>
+    priv apart: view Vec<bool>
+    priv no_replace_keep: view Vec<bool>
+    priv before_owner: view Vec<u64>
+    priv term_owner: view Vec<u64>
+    priv mut_param_mask: view Vec<u64>
+    priv owned_leaf: view Vec<bool>
+}
+
+/// Point-in-block leaf state and location emitted by `live_emit_drops`.
+@derive(Copy)
+priv struct LiveDropAt {
+    priv leaves: view Vec<u64>
+    priv off: u64
+    priv block: blood.cfg.BlockId
+    priv count: u64
+    priv at: blood.cfg.Point
+    priv skip_linear: bool
+}
+
+/// Solves backward holder and reserved-loan liveness, returning `reserved_exit` and reused word scratch.
+priv fn live_solve_holder_reserved(ctx: LiveSolveCtx, eligible: Vec<bool>, mut result: LiveResult) -> LiveHolderSolved {
+    let bcount = ctx.g.blocks.rows.len()
+    let reserved_entry = Vec.filled(bcount * ctx.lw, 0u64)
+    let reserved_exit = Vec.filled(bcount * ctx.lw, 0u64)
+    let hkill = Vec.filled(bcount * ctx.hw, 0u64)
+    let hgen = Vec.filled(bcount * ctx.hw, 0u64)
+    let rkill = Vec.filled(bcount * ctx.lw, 0u64)
+    let rgen = Vec.filled(bcount * ctx.lw, 0u64)
+    let hgk = LiveGenKill { kill: Vec.filled(ctx.hw, 0u64), gen: Vec.filled(ctx.hw, 0u64) }
+    let rgk = LiveGenKill { kill: Vec.filled(ctx.lw, 0u64), gen: Vec.filled(ctx.lw, 0u64) }
+    for bid in ctx.mode.rpo.order {
+        let b = blood.Ordinal.index(bid)
+        for k in 0..ctx.hw { hgk.kill[k] = 0u64; hgk.gen[k] = 0u64 }
+        for k in 0..ctx.lw { rgk.kill[k] = 0u64; rgk.gen[k] = 0u64 }
+        live_term(ctx.g, ctx.domains, ctx.flow, ctx.g.blocks.rows[b].term, mut hgk)
+        let i = ctx.g.blocks.rows[b].ops.len()
+        while i > 0 {
+            i -= 1
+            let id = ctx.g.blocks.rows[b].ops[i]
+            if ctx.hw > 0 { live_reverse_id(ctx.g, ctx.domains, ctx.flow.loans, id, mut hgk) }
+            live_reverse_reserved(ctx.g, ctx.domains, ctx.mode, ctx.flow, eligible, id, mut rgk)
+        }
+        for k in 0..ctx.hw { hkill[b * ctx.hw + k] = hgk.kill[k]; hgen[b * ctx.hw + k] = hgk.gen[k] }
+        for k in 0..ctx.lw { rkill[b * ctx.lw + k] = rgk.kill[k]; rgen[b * ctx.lw + k] = rgk.gen[k] }
+    }
+    let LiveGenKill { gen: hbuf, .. } = move hgk
+    let LiveGenKill { gen: rbuf, .. } = move rgk
+    let queue = ctx.mode.rpo.order.clone()
+    let queued = ctx.mode.rpo.reached.clone()
+    while queue.len() > 0 {
+        let b = blood.Ordinal.index(queue.pop() ?? break)
+        queued[b] = false
+        let h_changed = live_backward_step(ctx.mode.rpo, b, ctx.hw, hkill, hgen, mut result.holder_entry, mut result.holder_exit)
+        let r_changed = live_backward_step(ctx.mode.rpo, b, ctx.lw, rkill, rgen, mut reserved_entry, mut reserved_exit)
+        if h_changed || r_changed {
+            for pred in ctx.mode.rpo.preds[b] {
+                let pi = blood.Ordinal.index(pred)
+                if ctx.mode.rpo.reached[pi] && !queued[pi] { queue.push(pred); queued[pi] = true }
+            }
+        }
+    }
+    LiveHolderSolved { reserved_exit, hbuf, rbuf }
+}
+/// Records backward holder, value, and reserved-loan snapshots at every op boundary of block `b`.
+priv fn live_trace_block_loans(ctx: LiveSolveCtx, b: u64, eligible: Vec<bool>, holder_exit: Vec<u64>, reserved_exit: Vec<u64>, mut sc: LiveLoanScratch) {
+    let vw = ctx.mode.live_val.word_stride.to_u64()
+    let n = ctx.g.blocks.rows[b].ops.len()
+    let hneed = (n + 1) * ctx.hw
+    let vneed = (n + 1) * vw
+    let rneed = (n + 1) * ctx.lw
+    if sc.hp.len() < hneed { for _ in sc.hp.len()..hneed { sc.hp.push(0u64) } }
+    if sc.vp.len() < vneed { for _ in sc.vp.len()..vneed { sc.vp.push(0u64) } }
+    if sc.rp.len() < rneed { for _ in sc.rp.len()..rneed { sc.rp.push(0u64) } }
+    for k in 0..ctx.hw { sc.holders.bits[k] = holder_exit[b * ctx.hw + k] }
+    for k in 0..vw { sc.values[k] = ctx.mode.live_val.exit_words[b * vw + k] }
+    for k in 0..ctx.lw { sc.pending.bits[k] = reserved_exit[b * ctx.lw + k] }
+    live_term(ctx.g, ctx.domains, ctx.flow, ctx.g.blocks.rows[b].term, mut sc.holders)
+    mode_term_gen(ctx.g, ctx.g.blocks.rows[b], mut sc.values)
+    live_save(mut sc.hp, n * ctx.hw, sc.holders.bits)
+    live_save(mut sc.vp, n * vw, sc.values)
+    live_save(mut sc.rp, n * ctx.lw, sc.pending.bits)
+    let i = n
+    while i > 0 {
+        i = i - 1
+        let id = ctx.g.blocks.rows[b].ops[i]
+        if ctx.hw > 0 { live_reverse_id(ctx.g, ctx.domains, ctx.flow.loans, id, mut sc.holders) }
+        mode_reverse_op_id(ctx.g, ctx.domains, id, mut sc.values)
+        live_reverse_reserved(ctx.g, ctx.domains, ctx.mode, ctx.flow, eligible, id, mut sc.pending)
+        live_save(mut sc.hp, i * ctx.hw, sc.holders.bits)
+        live_save(mut sc.vp, i * vw, sc.values)
+        live_save(mut sc.rp, i * ctx.lw, sc.pending.bits)
+    }
+}
+/// Populates active/reserved loan bitsets per op and terminator, and records all loan-end points.
+priv fn live_record_loan_ends(ctx: LiveSolveCtx, read_words: Vec<LiveReadWord>, eligible: Vec<bool>, move solved: LiveHolderSolved, mut cur: StateCursor, mut result: LiveResult) {
+    let LiveHolderSolved { reserved_exit, hbuf, rbuf } = move solved
+    let bcount = ctx.g.blocks.rows.len()
+    let nloans = ctx.flow.loans.metas.len()
+    let vw = ctx.mode.live_val.word_stride.to_u64()
+    let entry_active = Vec.filled(bcount * ctx.lw, 0u64)
+    let before = Vec.filled(ctx.lw, 0u64)
+    let after = Vec.filled(ctx.lw, 0u64)
+    let sc = LiveLoanScratch { hp: [], vp: [], rp: [], holders: LiveBits { bits: move hbuf }, pending: LiveBits { bits: move rbuf }, values: Vec.filled(vw, 0u64) }
+    let entry_loans = live_index_entry_loans(ctx.flow.loans.metas, bcount)
+    for bid in ctx.mode.rpo.order {
+        let b = blood.Ordinal.index(bid)
+        let n = ctx.g.blocks.rows[b].ops.len()
+        live_trace_block_loans(ctx, b, eligible, result.holder_exit, reserved_exit, mut sc)
+        flow_load_cursor(mut cur, ctx.flow.slabs, bid)
+        live_active_bucketed_into(ctx.flow, read_words, cur, sc.hp, 0, sc.vp, 0, sc.rp, 0, mut before)
+        live_save(mut entry_active, b * ctx.lw, before)
+        match entry_loans {
+            EntryLoans.Empty => ()
+            EntryLoans.Single { block, ids } => {
+                if b == block {
+                    for raw in ids {
+                        let li = raw.to_u64()
+                        if !own_bit(before, 0, li) { live_note_end(mut result, li, blood.cfg.Point.BlockEntry { block: bid }) }
+                    }
+                }
+            }
+            EntryLoans.Multi { off, ids } => {
+                for ek in off[b].to_u64()..off[b + 1].to_u64() {
+                    let li = ids[ek].to_u64()
+                    if !own_bit(before, 0, li) { live_note_end(mut result, li, blood.cfg.Point.BlockEntry { block: bid }) }
+                }
+            }
+        }
+        // Carry `before` from block entry and each previous `after` into the next op and term:
+        // nothing between `live_active_into` calls mutates `cur`, `hp`, `vp`, `rp`, or `before`.
+        for i in 0..n {
+            let id = ctx.g.blocks.rows[b].ops[i]
+            let oi = blood.Ordinal.index(id)
+            live_save(mut result.before_op_active, oi * ctx.lw, before)
+            for k in 0..ctx.lw { result.before_op_reserved[oi * ctx.lw + k] = sc.rp[i * ctx.lw + k] }
+            flow_step(ctx.g, ctx.domains, ctx.mode, ctx.oracle, ctx.flow.loans, mut cur, id)
+            live_active_bucketed_into(ctx.flow, read_words, cur, sc.hp, (i + 1) * ctx.hw, sc.vp, (i + 1) * vw, sc.rp, (i + 1) * ctx.lw, mut after)
+            live_save(mut result.after_op_active, oi * ctx.lw, after)
+            let pt = blood.cfg.Point.AfterOp { op: id }
+            live_end_diff(before, 0, after, 0, ctx.lw, nloans, pt, mut result)
+            for lid in ctx.flow.loans.op_loans[oi] {
+                let li = blood.Ordinal.index(lid)
+                if !own_bit(after, 0, li) { live_note_end(mut result, li, pt) }
+            }
+            if ctx.lw == 1 { before[0] = after[0] } else { std.mem.swap(mut before, mut after) }
+        }
+        live_save(mut result.term_active, b * ctx.lw, before)
+    }
+    for bid in ctx.mode.rpo.order {
+        let b = blood.Ordinal.index(bid)
+        for succ in ctx.mode.rpo.succs[b] {
+            let s = blood.Ordinal.index(succ)
+            live_end_diff(result.term_active, b * ctx.lw, entry_active, s * ctx.lw, ctx.lw, nloans, blood.cfg.Point.BlockEntry { block: succ }, mut result)
+        }
+    }
+}
+/// Builds loan-pinned owner tables and solves backward owner liveness into `result`.
+priv fn live_solve_owner_liveness(ctx: LiveSolveCtx, groups: Vec<Option<OwnPathId>>, no_replace_keep: Vec<bool>, mut result: LiveResult) -> LiveOwnerTables {
+    let bcount = ctx.g.blocks.rows.len()
+    let ocount = ctx.g.ops.rows.len()
+    let nloans = ctx.flow.loans.metas.len()
+    let loan_owners = Vec.filled(nloans * ctx.ow, 0u64)
+    let loan_ow = LiveBits { bits: Vec.filled(ctx.ow, 0u64) }
+    for li in 0..nloans {
+        for word in mut loan_ow.bits { word = 0u64 }
+        let meta = ctx.flow.loans.metas[li]
+        for k in 0..meta.lender_len.to_u64() { live_owner_path(ctx.domains, groups, ctx.flow.loans.lender_pool[meta.lender_off.to_u64() + k], mut loan_ow, true) }
+        live_save(mut loan_owners, li * ctx.ow, loan_ow.bits)
+    }
+    let LiveBits { bits: obuf0 } = move loan_ow
+    let before_owner = Vec.filled(ocount * ctx.ow, 0u64)
+    let term_owner = Vec.filled(bcount * ctx.ow, 0u64)
+    if ctx.lw != 0 {
+        for oi in 0..ocount { live_owner_active(loan_owners, nloans, ctx.lw, result.before_op_active, oi * ctx.lw, mut before_owner, oi * ctx.ow, ctx.ow) }
+        for bi in 0..bcount { live_owner_active(loan_owners, nloans, ctx.lw, result.term_active, bi * ctx.lw, mut term_owner, bi * ctx.ow, ctx.ow) }
+    }
+    let mut_param_mask = Vec.filled(ctx.ow, 0u64)
+    for i in 0..ctx.domains.leaves.len() {
+        if ctx.domains.leaves[i].root_local is .Some(value) {
+            if value < ctx.g.header.param_count && ctx.g.locals.rows[value.to_u64()].binder == blood.Binder.Mut { own_set(mut mut_param_mask, 0, i) }
+        }
+    }
+    let okill = Vec.filled(bcount * ctx.ow, 0u64)
+    let ogen = Vec.filled(bcount * ctx.ow, 0u64)
+    let ogk = LiveGenKill { kill: Vec.filled(ctx.ow, 0u64), gen: move obuf0 }
+    for bid in ctx.mode.rpo.order {
+        let b = blood.Ordinal.index(bid)
+        for k in 0..ctx.ow { ogk.kill[k] = 0u64; ogk.gen[k] = term_owner[b * ctx.ow + k] }
+        if mode_is_exit_term(ctx.g.blocks.rows[b].term) {
+            for k in 0..ctx.ow { ogk.gen[k] = ogk.gen[k] | mut_param_mask[k] }
+        }
+        let i = ctx.g.blocks.rows[b].ops.len()
+        while i > 0 {
+            i -= 1
+            let id = ctx.g.blocks.rows[b].ops[i]
+            live_owner_reverse(ctx.g, ctx.domains, groups, no_replace_keep, ctx.flow, id, mut ogk)
+            live_or(mut ogk.gen, 0, before_owner, blood.Ordinal.index(id) * ctx.ow, ctx.ow)
+        }
+        for k in 0..ctx.ow { okill[b * ctx.ow + k] = ogk.kill[k]; ogen[b * ctx.ow + k] = ogk.gen[k] }
+    }
+    let LiveGenKill { gen: obuf, .. } = move ogk
+    let (owner_entry, owner_exit) = mode_solve_backward(ctx.mode.rpo, bcount, ctx.ow, okill, ogen)
+    result.owner_entry = move owner_entry
+    result.owner_exit = move owner_exit
+    LiveOwnerTables { before_owner, term_owner, mut_param_mask, obuf }
+}
+/// Clears `dropped` flags for leaves covered by an `Op.Fill` or `Op.Bind` destination at `oi`.
+priv fn live_clear_def_drops(g: blood.cfg.Cfg, domains: BodyDomains, oi: u64, mut dropped: Vec<bool>) {
+    let def_path: Option<OwnPathId> = match g.ops.rows[oi] {
+        blood.cfg.Op.Fill { dst, .. } => Option<OwnPathId>.Some(flow_path(g, domains, dst))
+        blood.cfg.Op.Bind { local, .. } => flow_root(domains, blood.cfg.Root.Local { local })
+        _ => Option<OwnPathId>.None
+    }
+    let .Some(path) = def_path else { return }
+    let .Some(rli) = d_root_local(domains, path) else { return }
+    if rli + 1 >= domains.local_leaf_off.len() { return }
+    let lo = domains.local_leaf_off[rli].to_u64()
+    let hi = domains.local_leaf_off[rli + 1].to_u64()
+    for k in lo..hi {
+        let li = domains.local_leaf_ids[k].to_u64()
+        if own_path_covers(domains.tree, path, domains.leaves[li].path) { dropped[li] = false }
+    }
+}
+/// Emits leaf and whole-enum drops at block entries and after ops across all reachable blocks.
+priv fn live_emit_all_drops(ctx: LiveSolveCtx, dctx: LiveDropCtx, unreach: Vec<bool>, move obuf: Vec<u64>, mut cur: StateCursor, mut result: LiveResult) {
+    let leaf_off = flow_words_2bit(ctx.g.locals.rows.len())
+    let fw = ctx.flow.slabs.leaf_words_stride.to_u64()
+    let nleaves = ctx.domains.leaves.len()
+    let after: Vec<u64> = []
+    let dropped = Vec.filled(nleaves, false)
+    let owners = LiveBits { bits: move obuf }
+    let dying: Vec<u64> = []
+    let makes = LiveEnumMakes { ready: false, by_temp: [] }
+    let named_paths: Vec<bool> = []
+    for bid in ctx.mode.rpo.order {
+        let b = blood.Ordinal.index(bid)
+        let skip_linear = unreach.len() > 0 && unreach[b]
+        let n = ctx.g.blocks.rows[b].ops.len()
+        let aneed = n * ctx.ow
+        if after.len() < aneed { for _ in after.len()..aneed { after.push(0u64) } }
+        for k in 0..ctx.ow { owners.bits[k] = result.owner_exit[b * ctx.ow + k] | dctx.term_owner[b * ctx.ow + k] }
+        if mode_is_exit_term(ctx.g.blocks.rows[b].term) {
+            for k in 0..ctx.ow { owners.bits[k] = owners.bits[k] | dctx.mut_param_mask[k] }
+        }
+        let i = n
+        while i > 0 {
+            i = i - 1
+            let id = ctx.g.blocks.rows[b].ops[i]
+            live_save(mut after, i * ctx.ow, owners.bits)
+            live_owner_reverse(ctx.g, ctx.domains, dctx.groups, dctx.no_replace_keep, ctx.flow, id, mut owners)
+            live_or(mut owners.bits, 0, dctx.before_owner, blood.Ordinal.index(id) * ctx.ow, ctx.ow)
+        }
+        for k in 0..fw { cur.leaves[k] = ctx.flow.slabs.block_leaves[b * fw + k] }
+        for is_dropped in mut dropped { is_dropped = false }
+        dying.truncate(0)
+        for li in 0..nleaves {
+            if dctx.owned_leaf[li] && !own_bit(result.owner_entry, b * ctx.ow, li) && flow_get2(cur.leaves, leaf_off, li) >= 2 {
+                let frontier = bid == ctx.g.entry || (for pred in ctx.mode.rpo.preds[b] {
+                    let pi = blood.Ordinal.index(pred)
+                    if own_bit(result.owner_exit, pi * ctx.ow, li) || own_bit(dctx.term_owner, pi * ctx.ow, li) { break true }
+                } else { false })
+                if frontier { dying.push(li) }
+                dropped[li] = true
+            }
+        }
+        if dying.len() > 0 { live_emit_drops(ctx, dctx, LiveDropAt { leaves: cur.leaves, off: leaf_off, block: bid, count: 0, at: blood.cfg.Point.BlockEntry { block: bid }, skip_linear }, dying, mut makes, mut named_paths, mut result) }
+        for i in 0..n {
+            let id = ctx.g.blocks.rows[b].ops[i]
+            let oi = blood.Ordinal.index(id)
+            live_clear_def_drops(ctx.g, ctx.domains, oi, mut dropped)
+            flow_step_standing_op(ctx.g, ctx.domains, ctx.mode, id, mut cur)
+            dying.truncate(0)
+            for li in 0..nleaves {
+                if !dctx.owned_leaf[li] || dropped[li] || own_bit(after, i * ctx.ow, li) { continue }
+                if flow_get2(cur.leaves, leaf_off, li) >= 2 {
+                    dying.push(li)
+                    dropped[li] = true
+                }
+            }
+            if dying.len() > 0 { live_emit_drops(ctx, dctx, LiveDropAt { leaves: cur.leaves, off: leaf_off, block: bid, count: i + 1, at: blood.cfg.Point.AfterOp { op: id }, skip_linear }, dying, mut makes, mut named_paths, mut result) }
+        }
+    }
+}
+priv fn solve_live(g: blood.cfg.Cfg, domains: BodyDomains, mode: ModeResult, flow: FlowResult, oracle: CalleeOracle) -> LiveResult {
+    let cur = flow_cursor(g, domains, flow.slabs, g.entry)
+    let bcount = g.blocks.rows.len()
+    let ocount = g.ops.rows.len()
+    let hw = (domains.view_slots.len() + 63) / 64
+    let ow = (domains.leaves.len() + 63) / 64
+    let lw = flow.slabs.loan_words_stride.to_u64()
+    let result = LiveResult {
+        holder_stride: hw.to_u32(), owner_stride: ow.to_u32(), loan_stride: lw.to_u32(),
+        holder_entry: Vec.filled(bcount * hw, 0u64), holder_exit: Vec.filled(bcount * hw, 0u64),
+        owner_entry: [], owner_exit: [],
+        before_op_active: Vec.filled(ocount * lw, 0u64), before_op_reserved: Vec.filled(ocount * lw, 0u64),
+        after_op_active: Vec.filled(ocount * lw, 0u64), term_active: Vec.filled(bcount * lw, 0u64),
+        loan_ends: Vec.filled(flow.loans.metas.len(), Vec.new<blood.cfg.Point>()), owner_drops: []
+    }
+    let ctx = LiveSolveCtx { g, domains, mode, flow, oracle, hw, ow, lw }
+    let read_words: Vec<LiveReadWord> = []
+    if lw != 0 {
+        let nloc = flow.slabs.num_locals.to_u64()
+        let cur_word: u32 = std.u32.MAX
+        let cur_mask: u64 = 0u64
+        for ti in 0..flow.loans.read_loan.len() {
+            if flow.loans.read_loan[ti] is .Some {
+                let vbit = nloc + ti
+                let vword = (vbit >> 6).to_u32()
+                let bit = 1u64 << (vbit & 63)
+                if vword == cur_word {
+                    cur_mask = cur_mask | bit
+                } else {
+                    if cur_mask != 0u64 { read_words.push(LiveReadWord { vword: cur_word, mask: cur_mask }) }
+                    cur_word = vword
+                    cur_mask = bit
+                }
+            }
+        }
+        if cur_mask != 0u64 { read_words.push(LiveReadWord { vword: cur_word, mask: cur_mask }) }
+    }
+    if lw != 0 && (hw != 0 || read_words.len() > 0 || domains.has_element_take) {
+        let eligible = live_reserved_sites(g, domains, mode)
+        let solved = live_solve_holder_reserved(ctx, eligible, mut result)
+        live_record_loan_ends(ctx, read_words, eligible, move solved, mut cur, mut result)
+    }
+    if ow == 0 {
+        let unreach = if domains.opened_roots.any(|open| open) { live_unreachable_blocks(g, mode) } else { [] }
+        live_shell_ends_with(g, mode, domains.opened_roots, unreach, mut result.shell_ends)
+        return result
+    }
+    let groups = [live_enum_group(domains, leaf.path) for leaf in domains.leaves]
+    let lending = mode_lending_locals(g, mode)
+    let apart = live_apart_locals(g, domains, mode, groups)
+    let no_replace_keep = live_no_replace_keep_locals(g, domains, mode, groups, apart)
+    let ot = live_solve_owner_liveness(ctx, groups, no_replace_keep, mut result)
+    let LiveOwnerTables { before_owner, term_owner, mut_param_mask, obuf } = move ot
+    let nleaves = domains.leaves.len()
+    let in_place_borrow = mode_in_place_borrow_locals(g, domains, mode)
+    let owned_leaf: Vec<bool> = Vec.with_capacity(nleaves)
+    for li in 0..nleaves {
+        owned_leaf.push(match domains.leaves[li].root_local {
+            .Some(value) => {
+                let rli = value.to_u64()
+                domains.local_root_cap[rli] == RootCap.Owned
+                    && !(in_place_borrow[rli] && domains.type_own[blood.Ordinal.index(g.locals.rows[rli].ty)].linear)
+            }
+            .None => false
+        })
+    }
+    let unreach = live_unreachable_blocks(g, mode)
+    let dctx = LiveDropCtx { groups, lending, apart, no_replace_keep, before_owner, term_owner, mut_param_mask, owned_leaf }
+    live_emit_all_drops(ctx, dctx, unreach, move obuf, mut cur, mut result)
+    live_shell_ends_with(g, mode, domains.opened_roots, unreach, mut result.shell_ends)
+    result
+}

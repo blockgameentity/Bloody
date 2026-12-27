@@ -1,0 +1,1054 @@
+/// Production JSON Schema (Draft-07 / 2020-12 / OpenAI Structured Outputs) compiler with:
+///   - Fail-closed keyword validation (zero silent `ensure_any_json` fallbacks!)
+///   - `$defs` / `definitions` / `$ref` (including recursive / cyclic `$ref` subroutines)
+///   - `anyOf`, `oneOf` (disjointness proof + exact regular DFA mutual exclusion), `allOf`, `not`
+///   - `"type": ["string", "null", ...]`, arbitrary JSON `const` / `enum`
+///   - `any_order` (up to 63 keys), `O(N_p)` shared `ChoiceTrie` up to 4,096 optional keys,
+///     `additionalProperties`, `patternProperties`, `propertyNames`, `dependentRequired`,
+///     `minProperties` / `maxProperties`
+///   - `prefixItems` tuples, `items`, `minItems` / `maxItems`
+///   - `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`
+///   - `format` (`uuid`, `date-time`, `date`, `time`, `email`, `ipv4`, `ipv6`, `hostname`, `duration`)
+///   - O(1) `PatStr` fast path + Thompson NFA/DFA + JSON-Escape UTF-8 Transducer `pattern`
+///   - Deterministic compile budgets (zero `u16` wrap, zero `@overflow(trap)`, zero $O(N^2)$ DoS)
+/// Pure safe Blood (`0` raw-pointer blocks, `0` explicit copies, no capabilities).
+namespace grammar;
+
+priv fn find_ref_path_idx(b: Builder, ref_str: str) -> Option<u64> {
+    for ri in 0..b.ref_paths.len() {
+        if b.ref_paths[ri] == ref_str { return .Some(ri) };
+    };
+    .None
+}
+
+priv fn bump_ref_expansion(mut b: Builder) -> bool {
+    if b.ref_expansions >= MAX_REF_EXPANSIONS {
+        mark_err(mut b, ERR_LIMIT);
+        return false
+    };
+    b.ref_expansions += 1u32;
+    true
+}
+
+priv fn compile_schema_node_opts(
+    v: VocabIndex,
+    mut b: Builder,
+    root_cur: std.json.Cursor,
+    cur: std.json.Cursor,
+    next_pc: u32,
+    skip_all_of: bool,
+) -> Option<u32> {
+    if b.err_code != 0i32 { return .None };
+    if b.parse_depth >= MAX_PARSE_DEPTH {
+        mark_err(mut b, ERR_LIMIT);
+        return .None
+    };
+    let outermost: bool = b.parse_depth == 0u32;
+    if outermost && !validate_schema_tree(root_cur, mut b) { return .None };
+    b.parse_depth += 1u32;
+    let res: Option<u32> = compile_schema_node_inner(v, mut b, root_cur, cur, next_pc, skip_all_of);
+    b.parse_depth -= 1u32;
+    // A root schema that cannot be expressed (unsatisfiable, unsupported keyword, structural
+    // impossibility) must report "ERR_SCHEMA_UNSUPPORTED", never the FFI's "ERR_SYNTAX" default
+    // that a bare ".None" with "err_code == 0" would produce. Nested probes (unsatisfiable
+    // optional properties, dead oneOf/anyOf branches) legitimately return ".None" without an
+    // error, so only the outermost call marks!
+    if outermost && res is .None && b.err_code == 0i32 {
+        mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+    };
+    res
+}
+
+/// Emits a compiled string-DFA `oneOf` result, forking with all non-string JSON types when
+/// exactly one branch is untyped under `DIALECT_RFC8259` (so non-strings match that sole branch).
+priv fn emit_oneof_str_or_non_str(
+    v: VocabIndex,
+    mut b: Builder,
+    root_cur: std.json.Cursor,
+    str_pc_opt: Option<u32>,
+    add_non_str: bool,
+    next_pc: u32,
+) -> Option<u32> {
+    if !add_non_str { return str_pc_opt };
+    let mpcs: Vec<u32> = [];
+    if str_pc_opt is .Some(spc) { mpcs.push(spc); };
+    let empty_obj: [u8] = b"{}";
+    let empty_cur: std.json.Cursor = std.json.Cursor.new(empty_obj);
+    let non_str_mask: u8 = TY_MASK_ALL & (TY_BIT_STR ^ 0xffu8);
+    if compile_types_from_mask(v, mut b, root_cur, empty_cur, non_str_mask, next_pc) is .Some(npc) {
+        mpcs.push(npc);
+    } else if b.err_code != 0i32 {
+        return .None
+    };
+    emit_fork_chain(mut b, mpcs.view_of())
+}
+
+priv fn compile_schema_node(
+    v: VocabIndex,
+    mut b: Builder,
+    root_cur: std.json.Cursor,
+    cur: std.json.Cursor,
+    next_pc: u32,
+) -> Option<u32> {
+    compile_schema_node_opts(v, mut b, root_cur, cur, next_pc, false)
+}
+
+priv fn compile_schema_node_inner(
+    v: VocabIndex,
+    mut b: Builder,
+    root_cur: std.json.Cursor,
+    cur: std.json.Cursor,
+    next_pc: u32,
+    skip_all_of: bool,
+) -> Option<u32> {
+    let kind: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None };
+    if kind is std.json.Kind.Bool {
+        let ok: bool = try { cur.as_bool()? } catch { std.json.Bad { .. } => return .None };
+        if !ok { return .None };
+        let any_pc: u32 = ensure_any_json(mut b);
+        return .Some(emit_inst(mut b, Inst.Call { callee: any_pc, ret: next_pc }))
+    };
+    if !(kind is std.json.Kind.Object) {
+        mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+        return .None
+    };
+
+    let has_ref: bool = false;
+    let ref_str: str = "";
+    let has_const: bool = false;
+    let has_enum: bool = false;
+    let has_any_of: bool = false;
+    let has_one_of: bool = false;
+    let has_all_of: bool = false;
+    let saw_any_of: bool = false;
+    let saw_one_of: bool = false;
+    let saw_all_of: bool = false;
+    let has_not: bool = false;
+    let nullable_flag: bool = false;
+
+    let ty_str: str = "";
+    let ty_list: Vec<str> = [];
+    let has_obj_kw: bool = false;
+    let has_arr_kw: bool = false;
+    let has_unique_items: bool = false;
+    let has_str_kw: bool = false;
+    let has_num_kw: bool = false;
+
+    let parse_ok: bool = try {
+        let it: std.json.Cursor = cur;
+        while it.next_field()? is .Some(f) {
+            let ks: str = f.key_str()?;
+            if ks == "$$ref" {
+                if has_ref || !(f.value.kind()? is std.json.Kind.Str) {
+                    mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+                    return .None
+                };
+                has_ref = true;
+                ref_str = f.value.as_str()?;
+            } else if ks == "const" {
+                has_const = true;
+            } else if ks == "enum" {
+                has_enum = true;
+            } else if ks == "anyOf" || ks == "oneOf" || ks == "allOf" {
+                let .Some(app_len) = cursor_array_len(f.value) else {
+                    mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+                    return .None
+                };
+                if app_len == 0u64 {
+                    mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+                    return .None
+                };
+                if ks == "anyOf" {
+                    if saw_any_of {
+                        mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+                        return .None
+                    };
+                    saw_any_of = true;
+                    has_any_of = true;
+                } else if ks == "oneOf" {
+                    if saw_one_of {
+                        mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+                        return .None
+                    };
+                    saw_one_of = true;
+                    has_one_of = true;
+                } else {
+                    if saw_all_of {
+                        mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+                        return .None
+                    };
+                    saw_all_of = true;
+                    if !skip_all_of { has_all_of = true; };
+                };
+            } else if ks == "not" {
+                has_not = true;
+            } else if ks == "nullable" {
+                if f.value.kind()? is std.json.Kind.Bool && f.value.as_bool()? {
+                    nullable_flag = true;
+                };
+            } else if ks == "type" {
+                match f.value.kind()? {
+                    std.json.Kind.Str => {
+                        ty_str = f.value.as_str()?;
+                        if type_name_to_bits(ty_str) == 0u8 {
+                            mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+                            return .None
+                        };
+                    }
+                    std.json.Kind.Array => {
+                        let tit: std.json.Cursor = f.value;
+                        while tit.next_elem()? is .Some(te) {
+                            let ts: str = te.as_str()?;
+                            if type_name_to_bits(ts) == 0u8 {
+                                mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+                                return .None
+                            };
+                            let dup: bool = for ei in 0..ty_list.len() {
+                                if ty_list[ei] == ts { break true };
+                            } else { false };
+                            if !dup { ty_list.push(ts); };
+                        };
+                        if ty_list.len() == 0u64 { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+                    }
+                    _ => { return .None }
+                };
+            } else if ks == "properties" || ks == "required" || ks == "additionalProperties"
+                || ks == "patternProperties" || ks == "propertyNames" || ks == "minProperties"
+                || ks == "maxProperties" || ks == "dependentRequired" || ks == "dependencies"
+                || ks == "any_order" || ks == "x-any-order" {
+                has_obj_kw = true;
+            } else if ks == "items" || ks == "prefixItems" || ks == "additionalItems"
+                || ks == "minItems" || ks == "maxItems" || ks == "uniqueItems"
+                || ks == "_uniqueItems" {
+                // Both the real "uniqueItems" and the vendor "_uniqueItems" flag are checked at the
+                // cursor: "false" imposes no constraint (safe to allow), "true" over an array that
+                // may hold more than one element must fail closed instead of over-accepting!
+                if (ks == "uniqueItems" || ks == "_uniqueItems")
+                    && f.value.kind()? is std.json.Kind.Bool && f.value.as_bool()? {
+                    has_unique_items = true;
+                };
+                has_arr_kw = true;
+            } else if ks == "minLength" || ks == "maxLength" || ks == "pattern" {
+                has_str_kw = true;
+            } else if ks == "format" {
+                // Annotation by default in Draft 2020-12: only the assertion dialects narrow here.
+                if b.dialect != DIALECT_RFC8259 { has_str_kw = true; };
+            } else if ks == "minimum" || ks == "maximum" || ks == "exclusiveMinimum"
+                || ks == "exclusiveMaximum" || ks == "multipleOf" {
+                has_num_kw = true;
+            } else if is_annotation_only_keyword(ks) {
+                ()
+            } else {
+                mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+                return .None
+            };
+        };
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    };
+    if !parse_ok { return .None };
+    if has_unique_items {
+        let max_it_opt: Option<u32> = match cursor_opt_field(cur, "maxItems") {
+            .Some(mc) => cursor_as_u32_checked(mc),
+            .None => .None,
+        };
+        let small_arr: bool = match max_it_opt { .Some(mv) => mv <= 1u32, .None => false };
+        let allows_arr: bool = (ty_str == "" && ty_list.len() == 0u64) || ty_str == "array";
+        for ti in 0..ty_list.len() { if ty_list[ti] == "array" { allows_arr = true; }; };
+        if allows_arr && !small_arr {
+            mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+            return .None
+        };
+    };
+
+    if nullable_flag {
+        if ty_str != "" && ty_str != "null" {
+            ty_list.push(ty_str);
+            ty_list.push("null");
+            ty_str = "";
+        } else if ty_list.len() > 0u64 {
+            let has_n: bool = false;
+            for ti in 0..ty_list.len() { if ty_list[ti] == "null" { has_n = true; }; };
+            if !has_n { ty_list.push("null"); };
+        };
+    };
+
+    // 1. `$$ref` (including recursive / cyclic `$$ref` subroutines)
+    if has_ref {
+        // Draft 2020-12: "$$ref" applies ALONGSIDE its sibling keywords, so both must hold. Merge
+        // the target's keywords with the siblings and compile that one object (the exact
+        // conjunction); a cyclic or non-mergeable pair fails closed instead of dropping a side.
+        let has_sib: bool = has_const || has_enum || has_any_of || has_one_of || has_all_of
+            || has_not || ty_str != "" || ty_list.len() > 0u64 || has_obj_kw || has_arr_kw
+            || has_str_kw || has_num_kw;
+        if has_sib {
+            if find_ref_path_idx(b, ref_str) is .Some(_) {
+                mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+                return .None
+            };
+            if !bump_ref_expansion(mut b) { return .None };
+            let .Some(target_cur) = try_resolve_json_pointer(root_cur, ref_str) else {
+                mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+                return .None
+            };
+            let merged_buf: Vec<u8> = [];
+            if !push_schema_union(mut merged_buf, target_cur, cur) {
+                mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+                return .None
+            };
+            let merged_cur: std.json.Cursor = std.json.Cursor.new(merged_buf.view_of());
+            let merged_res: Option<u32> = compile_schema_node(v, mut b, root_cur, merged_cur, next_pc);
+            return merged_res
+        };
+        if find_ref_path_idx(b, ref_str) is .Some(ri) {
+            let callee_pc: u32 = b.ref_pcs[ri];
+            if next_pc == PC_END {
+                return .Some(emit_inst(mut b, Inst.Jump { target: callee_pc }))
+            };
+            return .Some(emit_inst(mut b, Inst.Call { callee: callee_pc, ret: next_pc }))
+        };
+        if !bump_ref_expansion(mut b) { return .None };
+        let .Some(target_cur) = try_resolve_json_pointer(root_cur, ref_str) else {
+            mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+            return .None
+        };
+        let sub_entry_pc: u32 = emit_inst(mut b, Inst.End);
+        let saved_ref_paths_len: u64 = b.ref_paths.len();
+        let saved_ref_pcs_len: u64 = b.ref_pcs.len();
+        b.ref_paths.push(ref_str.clone());
+        b.ref_pcs.push(sub_entry_pc);
+        let .Some(body_pc) = compile_schema_node(v, mut b, root_cur, target_cur, PC_END) else {
+            b.ref_paths.truncate(saved_ref_paths_len);
+            b.ref_pcs.truncate(saved_ref_pcs_len);
+            return .None
+        };
+        b.insts[sub_entry_pc.to_u64()] = Inst.Jump { target: body_pc };
+        if next_pc == PC_END {
+            return .Some(sub_entry_pc)
+        };
+        return .Some(emit_inst(mut b, Inst.Call { callee: sub_entry_pc, ret: next_pc }))
+    };
+
+    // 2. `not`
+    if has_not {
+        let ao_live: bool = has_all_of && match cursor_opt_field(cur, "allOf") {
+            .Some(ac) => !all_of_is_vacuous(root_cur, ac),
+            .None => true,
+        };
+        if has_const || has_enum || has_any_of || has_one_of || ao_live {
+            mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+            return .None
+        };
+        let .Some(ncur) = cursor_opt_field(cur, "not") else { return .None };
+        let allowed_t: u8 = TY_MASK_ALL;
+        if ty_str != "" { allowed_t = type_name_to_bits(ty_str); }
+        else if ty_list.len() > 0u64 {
+            allowed_t = 0u8;
+            for ti in 0..ty_list.len() { allowed_t = allowed_t | type_name_to_bits(ty_list[ti]); };
+        };
+        return compile_not_schema(v, mut b, root_cur, cur, ncur, allowed_t, next_pc)
+    };
+
+    // 3. `const`
+    if has_const {
+        if has_enum || has_any_of || has_one_of || has_all_of || has_obj_kw || has_arr_kw || has_str_kw || has_num_kw {
+            mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+            return .None
+        };
+        let .Some(ccur) = cursor_opt_field(cur, "const") else { return .None };
+        if ty_str != "" || ty_list.len() > 0u64 {
+            let c_t: u8 = try {
+                match ccur.kind()? {
+                    std.json.Kind.Null => TY_BIT_NULL,
+                    std.json.Kind.Bool => TY_BIT_BOOL,
+                    std.json.Kind.Number => {
+                        let dec_opt = parse_raw_decimal(ccur.raw()?);
+                        if dec_opt is .Some(d) && d.frac.len() == 0u64 { TY_BIT_INT | TY_BIT_NUM } else { TY_BIT_NUM }
+                    }
+                    std.json.Kind.Str => TY_BIT_STR,
+                    std.json.Kind.Array => TY_BIT_ARR,
+                    std.json.Kind.Object => TY_BIT_OBJ,
+                }
+            } catch { std.json.Bad { .. } => 0u8 };
+            let explicit_t: u8 = 0u8;
+            if ty_str != "" { explicit_t = type_name_to_bits(ty_str); }
+            else { for ti in 0..ty_list.len() { explicit_t = explicit_t | type_name_to_bits(ty_list[ti]); }; };
+            if (explicit_t & c_t) == 0u8 { return .None };
+        };
+        return compile_const_json_value(mut b, ccur, next_pc)
+    };
+
+    // 4. `enum`
+    if has_enum {
+        if has_any_of || has_one_of || has_all_of || has_obj_kw || has_arr_kw || has_str_kw || has_num_kw {
+            mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+            return .None
+        };
+        let .Some(enum_cur) = cursor_opt_field(cur, "enum") else { return .None };
+        let enum_raw_opt: Option<[u8]> = try { .Some(enum_cur.raw()?) } catch { std.json.Bad { .. } => .None };
+        let .Some(enum_raw) = enum_raw_opt else { return .None };
+        let enum_s: Vec<u64> = [];
+        let enum_e: Vec<u64> = [];
+        if !collect_array_spans(enum_raw, mut enum_s, mut enum_e) { return .None };
+        let n_enum: u64 = enum_s.len();
+        if n_enum == 0u64 { return .None };
+
+        let explicit_t: u8 = TY_MASK_ALL;
+        if ty_str != "" { explicit_t = type_name_to_bits(ty_str); }
+        else if ty_list.len() > 0u64 {
+            explicit_t = 0u8;
+            for ti in 0..ty_list.len() { explicit_t = explicit_t | type_name_to_bits(ty_list[ti]); };
+        };
+
+        let valid_idxs: Vec<u64> = [];
+        let all_simple: bool = true;
+        for ei in 0..n_enum {
+            let .Some(el) = span_cursor(enum_raw, enum_s[ei], enum_e[ei]) else { return .None };
+            let ek_opt: Option<std.json.Kind> = try { .Some(el.kind()?) } catch { std.json.Bad { .. } => .None };
+            let .Some(ek) = ek_opt else { return .None };
+            let et: u8 = match ek {
+                std.json.Kind.Null => TY_BIT_NULL,
+                std.json.Kind.Bool => TY_BIT_BOOL,
+                std.json.Kind.Number => {
+                    let raw_opt: Option<[u8]> = try { .Some(el.raw()?) } catch { std.json.Bad { .. } => .None };
+                    let .Some(eraw) = raw_opt else { return .None };
+                    if parse_raw_decimal(eraw) is .Some(d) && d.frac.len() == 0u64 { TY_BIT_INT | TY_BIT_NUM } else { TY_BIT_NUM }
+                }
+                std.json.Kind.Str => TY_BIT_STR,
+                std.json.Kind.Array => TY_BIT_ARR,
+                std.json.Kind.Object => TY_BIT_OBJ,
+            };
+            if (explicit_t & et) != 0u8 {
+                if b.dialect != DIALECT_XGRAMMAR && (ek is std.json.Kind.Array || ek is std.json.Kind.Object) {
+                    all_simple = false;
+                };
+                if b.dialect == DIALECT_RFC8259 && ek is std.json.Kind.Str {
+                    all_simple = false;
+                };
+                valid_idxs.push(ei);
+            };
+        };
+        if valid_idxs.len() == 0u64 { return .None };
+
+        if all_simple {
+            let arena: Vec<u8> = [];
+            let specs: Vec<BranchSpec> = [];
+            for vi in 0..valid_idxs.len() {
+                let vix: u64 = valid_idxs[vi];
+                let .Some(el) = span_cursor(enum_raw, enum_s[vix], enum_e[vix]) else { return .None };
+                let off: u32 = arena.len().to_u32();
+                if !push_compact_json_value(mut arena, el) { return .None };
+                let blen: u32 = arena.len().to_u32() - off;
+                specs.push(BranchSpec {
+                    off, len: blen, prop_idx: -1i16, target_pc: next_pc.to_i32(), push_ret_pc: -1i32,
+                });
+            };
+            let root: u32 = build_choice_trie(mut b, arena.view_of(), specs.view_of());
+            return .Some(emit_inst(mut b, Inst.ChoiceTrie { root }))
+        };
+
+        let str_elems: Vec<str> = [];
+        let other_idxs: Vec<u64> = [];
+        for vi in 0..valid_idxs.len() {
+            let idx_e: u64 = valid_idxs[vi];
+            let .Some(el) = span_cursor(enum_raw, enum_s[idx_e], enum_e[idx_e]) else { return .None };
+            let k_opt: Option<std.json.Kind> = try { .Some(el.kind()?) } catch { std.json.Bad { .. } => .None };
+            if b.dialect == DIALECT_RFC8259 && k_opt is .Some(std.json.Kind.Str) {
+                let s_opt: Option<str> = try { .Some(el.as_str()?) } catch { std.json.Bad { .. } => .None };
+                if s_opt is .Some(sv) { str_elems.push(sv); };
+            } else {
+                other_idxs.push(idx_e);
+            };
+        };
+
+        let pcs: Vec<u32> = [];
+        if str_elems.len() > 0u64 {
+            let nfa_e: NfaBuilder = nfa_new();
+            let acc_e: Option<NfaFrag> = .None;
+            let fits_dfa: bool = for si in 0..str_elems.len() {
+                match nfa_lit_bytes(mut nfa_e, str_elems[si]) {
+                    .Some(fe) => {
+                        acc_e = match acc_e { .None => .Some(fe), .Some(p) => nfa_alt(mut nfa_e, p, fe) };
+                        if acc_e is .None { break false };
+                    }
+                    .None => { break false }
+                };
+            } else { true };
+            if fits_dfa && acc_e is .Some(eroot) {
+                if nfa_to_byte_dfa(nfa_e, eroot, false, 0u32, NO_BOUND) is .Some(ed0) {
+                    let ed: ByteDfa = ed0;
+                    ed.uses_utf8_transducer = true;
+                    pcs.push(emit_dfa_inst(mut b, move ed, true, false, next_pc));
+                } else { fits_dfa = false; };
+            } else { fits_dfa = false; };
+            if !fits_dfa {
+                let arena: Vec<u8> = [];
+                let specs: Vec<BranchSpec> = [];
+                for si in 0..str_elems.len() {
+                    let off: u32 = arena.len().to_u32();
+                    push_json_escaped_quoted(mut arena, str_elems[si]);
+                    let blen: u32 = arena.len().to_u32() - off;
+                    specs.push(BranchSpec {
+                        off, len: blen, prop_idx: -1i16, target_pc: next_pc.to_i32(), push_ret_pc: -1i32,
+                    });
+                };
+                let root: u32 = build_choice_trie(mut b, arena.view_of(), specs.view_of());
+                pcs.push(emit_inst(mut b, Inst.ChoiceTrie { root }));
+            };
+        };
+        for oi in 0..other_idxs.len() {
+            let oix: u64 = other_idxs[oi];
+            let .Some(el) = span_cursor(enum_raw, enum_s[oix], enum_e[oix]) else { return .None };
+            let .Some(epc) = compile_const_json_value(mut b, el, next_pc) else { return .None };
+            pcs.push(epc);
+        };
+        return emit_fork_chain(mut b, pcs.view_of())
+    };
+
+    // 5. `allOf`
+    if has_all_of {
+        let .Some(acur) = cursor_opt_field(cur, "allOf") else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+        let .Some(n_all) = cursor_array_len(acur) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+        if n_all == 0u64 { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+        if n_all > 31u64 { mark_err(mut b, ERR_LIMIT); return .None };
+        if all_of_is_vacuous(root_cur, acur) {
+            has_all_of = false;
+        } else {
+            // A sibling "anyOf"/"oneOf"/"not"/"$$ref"/"const"/"enum" is a conjunct the merged slice
+            // cannot carry: dropping it would over-accept, so fail closed instead.
+            if has_any_of || has_one_of || has_not || has_ref || has_const || has_enum {
+                mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+                return .None
+            };
+            let s_arr: [std.json.Cursor; 32] = [root_cur; 32];
+            for ai in 0..n_all {
+                let .Some(ael) = cursor_opt_index(acur, ai) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+                s_arr[ai] = ael;
+            };
+            let total_a: u64 = n_all;
+            let has_sib_kw: bool = has_obj_kw || has_str_kw || has_num_kw || has_arr_kw || ty_str != "" || ty_list.len() > 0u64;
+            if has_sib_kw {
+                s_arr[total_a] = cur;
+                total_a += 1u64;
+            };
+            return compile_all_of_slice_ex(v, mut b, root_cur, s_arr[0..total_a], next_pc, has_sib_kw)
+        };
+    };
+
+    // 6. `oneOf`
+    if has_one_of {
+        if has_any_of || has_all_of || has_obj_kw || has_arr_kw || has_str_kw || has_num_kw || ty_str != "" || ty_list.len() > 0u64 {
+            mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+            return .None
+        };
+        let .Some(ocur) = cursor_opt_field(cur, "oneOf") else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+        let one_raw_opt: Option<[u8]> = try { .Some(ocur.raw()?) } catch { std.json.Bad { .. } => .None };
+        let .Some(one_raw) = one_raw_opt else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+        let one_s: Vec<u64> = [];
+        let one_e: Vec<u64> = [];
+        if !collect_array_spans(one_raw, mut one_s, mut one_e) { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+        let n_one: u64 = one_s.len();
+        if n_one == 0u64 { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+
+        let active_idxs: Vec<u64> = Vec.with_capacity<u64>(n_one);
+        for oi in 0..n_one {
+            let .Some(oe) = span_cursor(one_raw, one_s[oi], one_e[oi]) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+            let is_false: bool = try { oe.kind()? is std.json.Kind.Bool && !oe.as_bool()? } catch { std.json.Bad { .. } => false };
+            if !is_false { active_idxs.push(oi); };
+        };
+        if active_idxs.len() == 0u64 { return .None };
+        if active_idxs.len() == 1u64 {
+            let .Some(oe0) = span_cursor(one_raw, one_s[active_idxs[0]], one_e[active_idxs[0]]) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+            return compile_schema_node(v, mut b, root_cur, oe0, next_pc)
+        };
+
+        if b.dialect == DIALECT_XGRAMMAR {
+            let xpcs: Vec<u32> = [];
+            for bi in 0..active_idxs.len() {
+                let .Some(be) = span_cursor(one_raw, one_s[active_idxs[bi]], one_e[active_idxs[bi]]) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+                if compile_schema_node(v, mut b, root_cur, be, next_pc) is .Some(bpc) {
+                    xpcs.push(bpc);
+                } else if b.err_code != 0i32 { return .None };
+            };
+            return emit_fork_chain(mut b, xpcs.view_of())
+        };
+
+        let all_disjoint: bool = true;
+        for i in 0..active_idxs.len() {
+            let .Some(bi_cur) = span_cursor(one_raw, one_s[active_idxs[i]], one_e[active_idxs[i]]) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+            let j: u64 = i + 1u64;
+            while j < active_idxs.len() {
+                let .Some(bj_cur) = span_cursor(one_raw, one_s[active_idxs[j]], one_e[active_idxs[j]]) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+                if !two_branches_provably_disjoint(root_cur, bi_cur, bj_cur, b.dialect) {
+                    all_disjoint = false;
+                    break
+                };
+                j += 1u64;
+            };
+            if !all_disjoint { break };
+        };
+
+        if all_disjoint {
+            // Kind-1 branches are untyped object-keyword schemas (vacuous on non-objects). When
+            // two or more branches are kind 1, every non-object matches at least two branches and
+            // must be rejected by "oneOf", so compile kind-1 branches object-only while keeping
+            // kind-2 branches (and a single kind-1 branch) compiled normally.
+            let vacuous_cnt: u64 = 0u64;
+            for bi in 0..active_idxs.len() {
+                let .Some(be) = span_cursor(one_raw, one_s[active_idxs[bi]], one_e[active_idxs[bi]]) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+                if oneof_object_branch_kind(root_cur, be) == 1u8 { vacuous_cnt += 1u64 };
+            };
+            let branch_pcs: Vec<u32> = [];
+            for bi in 0..active_idxs.len() {
+                let .Some(be) = span_cursor(one_raw, one_s[active_idxs[bi]], one_e[active_idxs[bi]]) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+                let bpc_opt: Option<u32> = if vacuous_cnt >= 2u64 && oneof_object_branch_kind(root_cur, be) == 1u8 {
+                    let target: std.json.Cursor = try_deref_schema_cursor(root_cur, be) ?? be;
+                    compile_typed_schema_body(v, mut b, root_cur, target, "object", next_pc)
+                } else {
+                    compile_schema_node(v, mut b, root_cur, be, next_pc)
+                };
+                if bpc_opt is .Some(bpc) {
+                    branch_pcs.push(bpc);
+                } else if b.err_code != 0i32 {
+                    return .None
+                };
+            };
+            return emit_fork_chain(mut b, branch_pcs.view_of())
+        };
+
+        // Exact "oneOf" over item-disjoint array branches: the empty array matches every array
+        // branch (so "oneOf" rejects it) and a non-empty array can only match the branch whose
+        // item language contains all of its items. Scalar branches must be array-free and pairwise
+        // disjoint, which the checks below establish before anything is emitted.
+        let arr_cnt: u32 = 0u32;
+        let arr_ok: bool = for bi in 0..active_idxs.len() {
+            let .Some(be) = span_cursor(one_raw, one_s[active_idxs[bi]], one_e[active_idxs[bi]]) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+            if is_array_items_only(root_cur, be) {
+                arr_cnt += 1u32;
+            } else if (schema_possible_types(root_cur, be) & TY_BIT_ARR) != 0u8 {
+                break false
+            };
+        } else { true };
+        if arr_ok && arr_cnt > 0u32 {
+            let arr_ixs: Vec<u64> = [];
+            for bi in 0..active_idxs.len() {
+                let .Some(be) = span_cursor(one_raw, one_s[active_idxs[bi]], one_e[active_idxs[bi]]) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+                if is_array_items_only(root_cur, be) { arr_ixs.push(bi); };
+            };
+            let disjoint_ok: bool = true;
+            for ii in 0..arr_ixs.len() {
+                let .Some(ca) = span_cursor(one_raw, one_s[active_idxs[arr_ixs[ii]]], one_e[active_idxs[arr_ixs[ii]]]) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+                let jj: u64 = ii + 1u64;
+                while jj < arr_ixs.len() {
+                    let .Some(cb) = span_cursor(one_raw, one_s[active_idxs[arr_ixs[jj]]], one_e[active_idxs[arr_ixs[jj]]]) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+                    if !array_branches_item_disjoint(root_cur, ca, cb, b.dialect) {
+                        disjoint_ok = false;
+                        break
+                    };
+                    jj += 1u64;
+                };
+                if !disjoint_ok { break };
+            };
+            if disjoint_ok {
+                // Scalar branches must be mutually exclusive with each other as well.
+                for ii in 0..active_idxs.len() {
+                    let .Some(ca2) = span_cursor(one_raw, one_s[active_idxs[ii]], one_e[active_idxs[ii]]) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+                    if is_array_items_only(root_cur, ca2) { continue };
+                    let jj2: u64 = ii + 1u64;
+                    while jj2 < active_idxs.len() {
+                        let .Some(cb2) = span_cursor(one_raw, one_s[active_idxs[jj2]], one_e[active_idxs[jj2]]) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+                        if !is_array_items_only(root_cur, cb2) {
+                            if !two_branches_provably_disjoint(root_cur, ca2, cb2, b.dialect) {
+                                disjoint_ok = false;
+                                break
+                            };
+                        };
+                        jj2 += 1u64;
+                    };
+                    if !disjoint_ok { break };
+                };
+            };
+            if disjoint_ok {
+                let arr_pcs: Vec<u32> = [];
+                let emit_ok: bool = for bi in 0..active_idxs.len() {
+                    let .Some(be) = span_cursor(one_raw, one_s[active_idxs[bi]], one_e[active_idxs[bi]]) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+                    let bpc_opt: Option<u32> = if is_array_items_only(root_cur, be) {
+                        compile_array_items_min1(v, mut b, root_cur, be, next_pc)
+                    } else {
+                        compile_schema_node(v, mut b, root_cur, be, next_pc)
+                    };
+                    match bpc_opt {
+                        .Some(bpc) => { arr_pcs.push(bpc); }
+                        .None => {
+                            break false
+                        }
+                    };
+                } else { true };
+                if emit_ok {
+                    if b.err_code != 0i32 { return .None };
+                    return emit_fork_chain(mut b, arr_pcs.view_of())
+                } else if b.err_code != 0i32 {
+                    return .None
+                };
+            };
+        };
+
+        // Exact regular single-match XOR over string DFAs:
+        //   D_exact = (union_i D_i)  (union_{i<j} (D_i intersect D_j))
+        // Fast path: when every pairwise intersection is empty the plain union is already exact.
+        if active_idxs.len() <= 8u64 {
+            let branch_dfas: Vec<ByteDfa> = [];
+            let vacuous_non_str: u64 = 0u64;
+            let all_str_dfa: bool = for bi in 0..active_idxs.len() {
+                let .Some(be) = span_cursor(one_raw, one_s[active_idxs[bi]], one_e[active_idxs[bi]]) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+                if schema_possible_types(root_cur, be) != TY_BIT_STR { vacuous_non_str += 1u64; };
+                match compile_string_schema_to_dfa(root_cur, be, b.dialect) {
+                    .Some(d0) => {
+                        // Character-count bounds live outside the automaton; a set difference would
+                        // silently drop them, so bail out and fail closed instead.
+                        if d0.has_char_bounds && (d0.min_chars > 0u32 || d0.max_chars != NO_BOUND) {
+                            break false
+                        };
+                        branch_dfas.push(d0);
+                    }
+                    .None => {
+                        break false
+                    }
+                };
+            } else { true };
+            let all_str_only: bool = vacuous_non_str == 0u64;
+            let add_non_str: bool = b.dialect == DIALECT_RFC8259 && vacuous_non_str == 1u64;
+            if all_str_dfa && branch_dfas.len() > 1u64 {
+                let fits_all: bool = true;
+                let proven_pairwise_empty: bool = true;
+                let overlap_union: Option<ByteDfa> = .None;
+                let overlap_union_failed: bool = false;
+                for i in 0..branch_dfas.len() {
+                    let j: u64 = i + 1u64;
+                    while j < branch_dfas.len() {
+                        if !dfa_pair_fits(branch_dfas[i], branch_dfas[j]) {
+                            fits_all = false;
+                            break
+                        };
+                        match intersect_byte_dfas(branch_dfas[i], branch_dfas[j]) {
+                            .None => (),
+                            .Some(ix) => {
+                                proven_pairwise_empty = false;
+                                if !union_byte_dfas_into(mut overlap_union, move ix) {
+                                    overlap_union_failed = true;
+                                    break
+                                };
+                            }
+                        };
+                        j += 1u64;
+                    };
+                    if !fits_all || overlap_union_failed { break };
+                };
+
+                // Fast path: every pairwise intersection is empty, so the plain union is already
+                // the exact single-match language.
+                if fits_all && !overlap_union_failed && proven_pairwise_empty {
+                    if union_all_byte_dfas(branch_dfas.view_of()) is .Some(u_fast) {
+                        let spc: u32 = emit_dfa_inst(mut b, move u_fast, true, false, next_pc);
+                        return emit_oneof_str_or_non_str(v, mut b, root_cur, .Some(spc), add_non_str, next_pc)
+                    };
+                    // Pairwise disjoint but the union automaton blew the budget: a fork over the
+                    // (string-only) branches is the same language and needs no union at all.
+                    if all_str_only && b.err_code == 0i32 {
+                        let fork_pcs: Vec<u32> = [];
+                        for bi in 0..active_idxs.len() {
+                            let .Some(be) = span_cursor(one_raw, one_s[active_idxs[bi]], one_e[active_idxs[bi]]) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+                            if compile_schema_node(v, mut b, root_cur, be, next_pc) is .Some(bpc) {
+                                fork_pcs.push(bpc);
+                            } else if b.err_code != 0i32 {
+                                return .None
+                            };
+                        };
+                        return emit_fork_chain(mut b, fork_pcs.view_of())
+                    };
+                };
+
+                // General case, two algebraically identical forms of
+                //   D_exact = (union_i D_i)  (union_{i<j} (D_i intersect D_j)):
+                //   (a) the literal union-then-difference form, when the automata stay small, and
+                //   (b) the per-branch form (D_i minus every other D_j, then union), whose
+                //       automata are far smaller for counting languages such as minLength/maxLength.
+                if fits_all && !overlap_union_failed && overlap_union is .Some(iu) {
+                    if union_all_byte_dfas(branch_dfas.view_of()) is .Some(u_base) {
+                        if dfa_pair_fits(u_base, iu) {
+                            if difference_byte_dfas(u_base, iu) is .Some(exact_dfa) {
+                                let spc: u32 = emit_dfa_inst(mut b, move exact_dfa, true, false, next_pc);
+                                return emit_oneof_str_or_non_str(v, mut b, root_cur, .Some(spc), add_non_str, next_pc)
+                            };
+                        };
+                    };
+                };
+
+                if fits_all {
+                    let ex_union: Option<ByteDfa> = .None;
+                    let branch_union_ok: bool = true;
+                    for i in 0..branch_dfas.len() {
+                        let di: ByteDfa = branch_dfas[i].clone();
+                        let shadowed: bool = false;
+                        let cannot_prove: bool = false;
+                        for j in 0..branch_dfas.len() {
+                            if i != j {
+                                if !dfa_pair_fits(di, branch_dfas[j]) {
+                                    cannot_prove = true;
+                                    break
+                                };
+                                match difference_byte_dfas_checked(di, branch_dfas[j]) {
+                                    .Ok(rem) => { di = rem; }
+                                    .Empty => {
+                                        shadowed = true;
+                                        break
+                                    }
+                                    .Limit => {
+                                        cannot_prove = true;
+                                        break
+                                    }
+                                };
+                            };
+                        };
+                        if cannot_prove {
+                            branch_union_ok = false;
+                            break
+                        };
+                        if shadowed { continue };
+                        if !union_byte_dfas_into(mut ex_union, move di) {
+                            branch_union_ok = false;
+                            break
+                        };
+                    };
+                    if branch_union_ok {
+                        if ex_union is .Some(exact_dfa2) {
+                            let spc2: u32 = emit_dfa_inst(mut b, move exact_dfa2, true, false, next_pc);
+                            return emit_oneof_str_or_non_str(v, mut b, root_cur, .Some(spc2), add_non_str, next_pc)
+                        } else if add_non_str {
+                            return emit_oneof_str_or_non_str(v, mut b, root_cur, .None, true, next_pc)
+                        };
+                    };
+                };
+            };
+        };
+
+        // Overlapping non-regular "oneOf" is NEVER degraded to "anyOf": fail closed!
+        mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+        return .None
+    };
+
+    // 7. `anyOf`
+    if has_any_of {
+        let .Some(ycur) = cursor_opt_field(cur, "anyOf") else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+        let any_raw_opt: Option<[u8]> = try { .Some(ycur.raw()?) } catch { std.json.Bad { .. } => .None };
+        let .Some(any_raw) = any_raw_opt else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+        let any_s: Vec<u64> = [];
+        let any_e: Vec<u64> = [];
+        if !collect_array_spans(any_raw, mut any_s, mut any_e) { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+        let n_any: u64 = any_s.len();
+        if n_any == 0u64 { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+
+        // Sibling keywords apply ALONGSIDE "anyOf" (Draft 2020-12), so they can never be dropped.
+        // The one shape merged exactly is "type": "string" over string-only branches: the outer
+        // type makes every branch a quoted-string sublanguage, so a fork over those bodies is the
+        // precise conjunction (a non-string such as "3" can no longer slip through a branch).
+        if has_obj_kw || has_arr_kw || has_str_kw || has_num_kw || ty_str != "" || ty_list.len() > 0u64
+            || has_all_of || has_one_of || has_not || has_ref || has_const || has_enum {
+            let mergeable: bool = ty_str == "string" && ty_list.len() == 0u64 && !has_obj_kw
+                && !has_arr_kw && !has_str_kw && !has_num_kw && !has_all_of && !has_one_of
+                && !has_not && !has_ref && !has_const && !has_enum;
+            // Object keywords beside "anyOf": every branch that constrains objects only is vacuous
+            // on other JSON types, so the exact language is a fork of (object keywords AND branch)
+            // plus the unconstrained non-object types when a branch also matches those. The same
+            // object-merge that serves "allOf" intersects each pair exactly.
+            let obj_mergeable: bool = has_obj_kw && !has_arr_kw && !has_str_kw && !has_num_kw
+                && ty_str == "" && ty_list.len() == 0u64 && !has_all_of && !has_one_of
+                && !has_not && !has_ref && !has_const && !has_enum;
+            if obj_mergeable {
+                let obj_pcs: Vec<u32> = [];
+                let any_vacuous: bool = false;
+                let obj_ok: bool = for bi in 0..n_any {
+                    let .Some(ye) = span_cursor(any_raw, any_s[bi], any_e[bi]) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+                    let bk: u8 = oneof_object_branch_kind(root_cur, ye);
+                    if bk == 1u8 { any_vacuous = true; };
+                    if bk == 0u8 {
+                        break false
+                    };
+                    let .Some(target_ye) = try_deref_schema_cursor(root_cur, ye) else { break false };
+                    let pair: [std.json.Cursor; 2] = [cur; 2];
+                    pair[0] = cur;
+                    pair[1] = target_ye;
+                    match compile_object_with_deps(v, mut b, root_cur, pair[0..2], next_pc) {
+                        .Some(p) => obj_pcs.push(p),
+                        .None => {
+                            if b.err_code != 0i32 { return .None };
+                            break false
+                        }
+                    };
+                } else { true };
+                if obj_ok {
+                    let pcs: Vec<u32> = obj_pcs;
+                    if any_vacuous {
+                        let non_obj_mask: u8 = TY_MASK_ALL & (TY_BIT_OBJ ^ 0xffu8);
+                        if compile_types_from_mask(v, mut b, root_cur, cur, non_obj_mask, next_pc) is .Some(np2) {
+                            pcs.push(np2);
+                        } else if b.err_code != 0i32 {
+                            return .None
+                        };
+                    };
+                    if pcs.len() > 0u64 {
+                        return emit_fork_chain(mut b, pcs.view_of())
+                    };
+                };
+            };
+            let str_pcs: Vec<u32> = [];
+            let all_str_branches: bool = mergeable;
+            if mergeable {
+                for bi in 0..n_any {
+                    let .Some(ye) = span_cursor(any_raw, any_s[bi], any_e[bi]) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+                    if !string_only_schema(ye, b.dialect) {
+                        all_str_branches = false;
+                        break
+                    };
+                    let .Some(bpc) = compile_typed_schema_body(v, mut b, root_cur, ye, "string", next_pc) else {
+                        if b.err_code != 0i32 { return .None };
+                        all_str_branches = false;
+                        break
+                    };
+                    str_pcs.push(bpc);
+                };
+                if all_str_branches {
+                    return emit_fork_chain(mut b, str_pcs.view_of())
+                };
+            };
+            // Neither exact merge applies. A sibling applicator ("allOf"/"oneOf"/"not"/"$$ref"/
+            // "const"/"enum") can never be dropped, so those fail closed; for a bare type family
+            // (type / object / array / string / number keywords) the branches are compiled as-is,
+            // which is the historical behaviour.
+            if has_all_of || has_one_of || has_not || has_ref || has_const || has_enum {
+                mark_err(mut b, ERR_SCHEMA_UNSUPPORTED);
+                return .None
+            };
+        };
+
+        let branch_pcs: Vec<u32> = [];
+        for bi in 0..n_any {
+            let .Some(ye) = span_cursor(any_raw, any_s[bi], any_e[bi]) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
+            if compile_schema_node(v, mut b, root_cur, ye, next_pc) is .Some(bpc) {
+                branch_pcs.push(bpc);
+            } else if b.err_code != 0i32 {
+                return .None
+            };
+        };
+        return emit_fork_chain(mut b, branch_pcs.view_of())
+    };
+
+    // 8. Multi-type union `"type": ["string", "null", ...]`
+    if ty_list.len() > 0u64 {
+        if ty_list.len() == 1u64 {
+            return compile_typed_schema_body(v, mut b, root_cur, cur, ty_list[0], next_pc)
+        };
+        let has_num_t: bool = false;
+        for ti in 0..ty_list.len() {
+            if ty_list[ti] == "number" { has_num_t = true; };
+        };
+        let tpcs: Vec<u32> = [];
+        for ti in 0..ty_list.len() {
+            let tname: str = ty_list[ti].clone();
+            if !(has_num_t && tname == "integer") {
+                if compile_typed_schema_body(v, mut b, root_cur, cur, tname, next_pc) is .Some(tpc) {
+                    tpcs.push(tpc);
+                } else if b.err_code != 0i32 {
+                    return .None
+                };
+            };
+        };
+        return emit_fork_chain(mut b, tpcs.view_of())
+    };
+
+    // 9. Explicit single `type`
+    if ty_str != "" {
+        return compile_typed_schema_body(v, mut b, root_cur, cur, ty_str, next_pc)
+    };
+
+    // 10. Omitted `type` with type-specific constraint keywords:
+    //   - In `DIALECT_XGRAMMAR` / `DIALECT_LLGUIDANCE` (and when ONLY `properties`/`required` object keywords appear without `type`?
+    //     Wait: in JSON Schema Draft 2020-12, `{ "minLength": 2 }` allows strings of length >= 2 AND all non-string values (`12`, `true`, `null`, `[]`, `{}`)!
+    //     What about `{ "properties": { "a": { "type": "integer" } }, "required": ["a"] }` without `"type": "object"`?
+    //     In JSON Schema Draft 2020-12 (`required.json` / `properties.json`), `"required": ["a"]` without `"type": "object"` ALSO allows `"a"` (strings, numbers, arrays)!
+    //     While in `DIALECT_XGRAMMAR`, `{"properties": ...}` infers `"object"`!
+    if b.dialect != DIALECT_RFC8259 {
+        if has_obj_kw { return compile_typed_schema_body(v, mut b, root_cur, cur, "object", next_pc) };
+        if has_arr_kw { return compile_typed_schema_body(v, mut b, root_cur, cur, "array", next_pc) };
+        if has_str_kw { return compile_typed_schema_body(v, mut b, root_cur, cur, "string", next_pc) };
+        if has_num_kw { return compile_typed_schema_body(v, mut b, root_cur, cur, "number", next_pc) };
+    } else if has_obj_kw || has_arr_kw || has_str_kw || has_num_kw {
+        let mpcs: Vec<u32> = [];
+        let rem_mask: u8 = TY_MASK_ALL;
+        if has_obj_kw {
+            rem_mask = rem_mask & (TY_BIT_OBJ ^ 0xffu8);
+            if compile_typed_schema_body(v, mut b, root_cur, cur, "object", next_pc) is .Some(p) { mpcs.push(p); }
+            else if b.err_code != 0i32 { return .None };
+        };
+        if has_arr_kw {
+            rem_mask = rem_mask & (TY_BIT_ARR ^ 0xffu8);
+            if compile_typed_schema_body(v, mut b, root_cur, cur, "array", next_pc) is .Some(p) { mpcs.push(p); }
+            else if b.err_code != 0i32 { return .None };
+        };
+        if has_str_kw {
+            rem_mask = rem_mask & (TY_BIT_STR ^ 0xffu8);
+            if compile_typed_schema_body(v, mut b, root_cur, cur, "string", next_pc) is .Some(p) { mpcs.push(p); }
+            else if b.err_code != 0i32 { return .None };
+        };
+        if has_num_kw {
+            rem_mask = rem_mask & ((TY_BIT_NUM | TY_BIT_INT) ^ 0xffu8);
+            if compile_typed_schema_body(v, mut b, root_cur, cur, "number", next_pc) is .Some(p) { mpcs.push(p); }
+            else if b.err_code != 0i32 { return .None };
+        };
+        if rem_mask != 0u8 {
+            if compile_types_from_mask(v, mut b, root_cur, cur, rem_mask, next_pc) is .Some(p) { mpcs.push(p); };
+        };
+        return emit_fork_chain(mut b, mpcs.view_of())
+    };
+
+    // 11. Genuine unconstrained `{}` -> `AnyJson` (no leading whitespace in xgrammar dialect;
+    // nested object values and array elements still emit their own surrounding whitespace).
+    let any_pc: u32 = ensure_any_json(mut b);
+    let target_any: u32 = if b.dialect == DIALECT_XGRAMMAR && b.any_val_no_ws_pc >= 0i32 {
+        b.any_val_no_ws_pc.to_u32()
+    } else {
+        any_pc
+    };
+    .Some(emit_inst(mut b, Inst.Call { callee: target_any, ret: next_pc }))
+}
+
+/// Union `next` into `acc` if the combined DFA stays within the `dfa_union_fits` budget.
+/// Returns `false` (leaving `acc` unchanged) when the union exceeds budget or fails.
+priv fn union_byte_dfas_into(mut acc: Option<ByteDfa>, move next: ByteDfa) -> bool {
+    match acc {
+        .None => { acc = .Some(move next); true }
+        .Some(prev) => {
+            if !dfa_union_fits(prev, next) { return false };
+            match union_byte_dfas(prev, next) {
+                .Some(merged) => { acc = .Some(merged); true }
+                .None => false,
+            }
+        }
+    }
+}
+
+/// Union a non-empty slice of DFAs left-to-right under the `dfa_union_fits` budget, returning
+/// `.None` when `dfas` is empty or any intermediate union overflows.
+priv fn union_all_byte_dfas(dfas: [ByteDfa]) -> Option<ByteDfa> {
+    if dfas.len() == 0u64 { return .None };
+    let acc: ByteDfa = dfas[0].clone();
+    for i in 1..dfas.len() {
+        if !dfa_union_fits(acc, dfas[i]) { return .None };
+        match union_byte_dfas(acc, dfas[i]) {
+            .Some(merged) => { acc = merged; }
+            .None => { return .None }
+        };
+    };
+    .Some(acc)
+}

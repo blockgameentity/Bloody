@@ -1,0 +1,1756 @@
+/// Object staging, toolchain probing, LPT-ordered compilation (in-process libLLVM for a libLLVM
+/// identity, a rolling queue of clang children otherwise), and native linking for `blood.drive`.
+namespace blood.emit;
+
+priv struct CcJob {
+    /// The unit's index in the plan, whose IR libLLVM reads from memory.
+    priv unit: u64
+    priv ll: str
+    priv obj: str
+    /// Object basename (`o<hex>.o`), matching `blood.conduct.ShardObjReceipt.obj_path`.
+    priv obj_name: str
+    priv cached: Option<str>
+    priv label: str
+    priv size: u64
+    /// The optimization level this shard compiles at ([[emit_unit_opt_level]]): the plan's own, or
+    /// the `-O0`, `-O1` or [[LIBLLVM_LEVEL_COLD]] tier the shard earns under libLLVM.
+    priv level: i32 = 0
+    /// The `.opt.yaml` a profile build publishes beside `obj`: written in the stage dir and
+    /// renamed in before the object, so an object on disk always has its whole record.
+    priv remarks: Option<str> = Option<str>.None
+}
+
+priv struct CcStage {
+    priv jobs: Vec<CcJob>
+    priv staged: Vec<str>
+    priv seen: Set<blood.Hash>
+    /// Units whose `.o` was already on disk or published from the host cache, so no clang ran.
+    priv reused: u64
+    /// `reused` split by where the object came from: this object directory, the backing
+    /// directory, or the host cache. `host_misses` counts units the host cache was asked for
+    /// and lacked, so they compile.
+    priv local_hits: u64 = 0
+    priv backing_hits: u64 = 0
+    priv host_hits: u64 = 0
+    priv host_misses: u64 = 0
+    /// Resolved portable backing object paths keyed by the local `o<hex>.o` basename so hits are
+    /// never copied into `objs_dir` or `host_cache` under the host `CcIdentity` hash.
+    priv backing_paths: Map<str, str> = Map.new()
+    /// Resolved shared host-cache object paths keyed by the `o<hex>.o` basename for hits and
+    /// direct publishes that live in `objs/` rather than `objs_dir`.
+    priv host_paths: Map<str, str> = Map.new()
+}
+
+/// Where `compile_objects_backed` may direct-publish freshly compiled objects.
+priv enum HostPublish {
+    /// Use `cfg.host_cache` when `cfg.host_cache_access` is `.ReadWrite`.
+    FromConfig
+    /// Publish directly into `dir` (even when `cfg.host_cache` is `.None` to skip corrupt reads).
+    /// `replace` controls whether a failed replace may accept a byte-identical existing entry.
+    To { dir: str, replace: HostReplace }
+    /// Keep every freshly compiled object in `objs_dir`.
+    Disabled
+}
+
+priv const EMIT_CC_BASE_FLAGS: [str; 6] = [
+    "-ffp-contract=off",
+    "-Wno-override-module",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-faddrsig",
+    "-Werror=frame-larger-than",
+]
+
+/// What a `blood profile` compile adds to those: line tables and clang's own optimization
+/// records for the five passes a hot row attributes. A comma list is one pass name on clang 18,
+/// so the passes are one regex. `emit_cc_profile_identity` folds them into `CcIdentity.flags`, so
+/// a profile object key never equals a clean one.
+priv const EMIT_CC_PROFILE_FLAGS: [str; 5] = [
+    "-gline-tables-only",
+    "-fno-omit-frame-pointer",
+    "-mno-omit-leaf-frame-pointer",
+    "-fsave-optimization-record=yaml",
+    "-foptimization-record-passes=loop-vectorize|inline|sroa|licm|regalloc",
+]
+
+priv fn cc_pre_target_flags_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode) -> Vec<str> {
+    let out = emit_cc_flags_for_resolved(purpose, target, resolved, lto)
+    if cc_target_resolved(target) is Option.Some { value: pt } {
+        for f in coff_target_flags(pt.profile()) { out.push(f.clone()) }
+        if pt.is_elf() { out.push("-fPIC") }
+    }
+    out
+}
+
+priv fn cc_identity_flags_resolved_with(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode, macos_deployment_target: str) -> Vec<str> {
+    let t = cc_target_normalized(target)
+    let out = cc_pre_target_flags_resolved(purpose, t, resolved, lto)
+    if t != "" { out.push(cc_compile_target_flag_with(t, macos_deployment_target)) }
+    out
+}
+
+priv fn cc_identity_flags_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode) -> Vec<str> {
+    cc_identity_flags_resolved_with(purpose, target, resolved, lto, "")
+}
+
+priv fn cc_identity_flags(purpose: blood.drive_core.EmitPurpose, target: str, cpu_override: str, lto: blood.drive_core.LtoMode) -> Vec<str> {
+    cc_identity_flags_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto)
+}
+
+priv fn cc_target_flags_for_kind_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode, pgo: blood.drive_core.PgoMode, kind: blood.drive_core.LinkKind, gnu2_supported: bool) -> Vec<str> needs { std.os.Libc } {
+    let t = cc_target_normalized(target)
+    let out = cc_pre_target_flags_resolved(purpose, t, resolved, lto)
+    if gnu2_supported && cc_tls_gnu2_needed(kind, t) && !out.contains("-mtls-dialect=gnu2") { out.push("-mtls-dialect=gnu2") }
+    if t != "" { out.push(cc_compile_target_flag_with(t, blood.drive_core.env_text(MACOS_DEPLOYMENT_TARGET_ENV))) }
+    for f in cc_pgo_flags(pgo) { out.push(f.clone()) }
+    if cc_parsed_target(t) is Option.Some { value: pt } && blood.drive_core.apple_sdk_flag(pt) is Option.Some { value: flag } { out.push(flag) }
+    out
+}
+
+/// The final target flags of one `CcIdentity` for a `kind` build: the pure purpose/target/CPU/LTO
+/// set, the `pgo` switches (`cc_pgo_mode_for` already gated them to native Clang Release), the
+/// Apple SDK sysroot when the target needs one (so two Xcode selections never share an object
+/// key), and `-mtls-dialect=gnu2` for a Linux musl x86_64 `--cdylib` on Clang 19+.
+pub fn cc_target_flags_for_kind(purpose: blood.drive_core.EmitPurpose, target: str, cpu_override: str, lto: blood.drive_core.LtoMode, pgo: blood.drive_core.PgoMode, kind: blood.drive_core.LinkKind) -> Vec<str> needs { std.os.Libc } {
+    let supported = cc_tls_gnu2_needed(kind, target) && (blood.drive_core.probe_clang_major(blood.drive_core.cc_program()) ?? 0u64) >= 19u64
+    cc_target_flags_for_kind_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto, pgo, kind, supported)
+}
+
+/// [[cc_target_flags_for_kind]] with an explicit Clang version string, so a caller holding a
+/// probed identity keys the same flags without another probe and tests pin Clang 18 vs 19.
+pub fn cc_target_flags_for_kind_with_version(purpose: blood.drive_core.EmitPurpose, target: str, cpu_override: str, lto: blood.drive_core.LtoMode, pgo: blood.drive_core.PgoMode, kind: blood.drive_core.LinkKind, clang_version: str) -> Vec<str> needs { std.os.Libc } {
+    cc_target_flags_for_kind_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto, pgo, kind, cc_tls_gnu2_supported_version(clang_version))
+}
+
+/// The `CcIdentity` for one `clang --version` + `clang -dumpmachine` probe. Pure so the Xcode and
+/// Command Line Tools outputs can be compared without spawning either compiler.
+priv fn cc_identity_probed(version_raw: str, target_raw: str, purpose: blood.drive_core.EmitPurpose, cpu_override: str, lto: blood.drive_core.LtoMode) -> CcIdentity {
+    let target = cc_target_normalized(target_raw)
+    CcIdentity {
+        version: cc_version_normalized(version_raw),
+        target: target.clone(),
+        flags: cc_identity_flags(purpose, target, cpu_override, lto),
+    }
+}
+
+/// One package's native link request: the `LinkInputs` its manifest declares, and the
+/// `c_sources` that compile before link with the include dirs and flags they are built under. A
+/// package's `Link` fills the `c_sources` half; a link with none is exactly its `inputs`.
+/// `units` (from `pkg_native_link`) scopes `include_dirs` and `c_flags` per package: a source a
+/// unit claims compiles with that unit's alone, and any other source with the flat lists.
+@derive(bind.Pack)
+pub struct NativeLinkSpec {
+    inputs: blood.drive_core.LinkInputs = blood.drive_core.LinkInputs {}
+    c_sources: Vec<str> = []
+    include_dirs: Vec<str> = []
+    c_flags: Vec<str> = []
+    units: Vec<blood.drive_core.NativeUnitGroup> = []
+}
+
+/// Environment variable overriding the default macOS `15.0` deployment pin (`--target=*-apple-macosx<ver>`).
+priv const MACOS_DEPLOYMENT_TARGET_ENV: str = "MACOSX_DEPLOYMENT_TARGET"
+priv const MACOS_VERSION_MAJOR_MIN: u16 = 14u16
+priv const MACOS_VERSION_MINOR_MIN: u16 = 4u16
+priv const MACOS_VERSION_MAJOR_MAX: u16 = 999u16
+priv const MACOS_VERSION_MINOR_MAX: u16 = 99u16
+priv const MACOS_VERSION_PATCH_MAX: u16 = 99u16
+
+/// Validated macOS deployment target parsed from `MACOSX_DEPLOYMENT_TARGET` (`major`,
+/// `major.minor`, or `major.minor.patch`). The lower bound (`14.4`) matches
+/// `os_sync_wait_on_address` availability; the upper bounds (`999`, `99`, `99`) match
+/// Apple/LLVM Clang's `Darwin::AddDeploymentTarget` limits (avoiding Clang's invalid-version
+/// error and the silent `0.0` promotion to the host SDK) and fit strictly inside Mach-O
+/// `LC_BUILD_VERSION` `XXXX.YY.ZZ` packing (`(major << 16) | (minor << 8) | patch`, max
+/// `65535.255.255`). `sdk` is stamped independently by Clang/`ld64` from the active SDK (not
+/// clamped to `minos`, and absent on non-macOS cross-compiles).
+@derive(Eq, Show, Copy)
+priv struct MacOsVersion { priv major: u16, priv minor: u8, priv patch: u8 }
+
+priv fn cc_macos_triple_prefix(target: blood.drive_core.Target) -> Option<str> {
+    match target.llvm_target() {
+        compiler.LlvmTarget.Aarch64MacOs => Option.Some { value: "--target=arm64-apple-macosx" }
+        compiler.LlvmTarget.X86_64MacOs => Option.Some { value: "--target=x86_64-apple-macosx" }
+        _ => Option<str>.None
+    }
+}
+
+/// `link_effective_target_flag(target)` with `macos_deployment_target` applied to macOS targets
+/// (`Aarch64MacOs`, `X86_64MacOs`) when valid; other targets and Apple app slices stay untouched.
+priv fn cc_effective_target_flag_with(target: blood.drive_core.Target, macos_deployment_target: str) -> str {
+    if cc_macos_triple_prefix(target) is Option.Some { value: prefix }
+        && cc_parse_macos_deployment_target(macos_deployment_target) is Option.Some { value: ver }
+    {
+        return "${prefix}${cc_macos_deployment_target_text(ver)}"
+    }
+    blood.drive_core.link_effective_target_flag(target)
+}
+
+/// `cc_effective_target_flag_with` fed from `MACOSX_DEPLOYMENT_TARGET`.
+priv fn cc_effective_target_flag(target: blood.drive_core.Target) -> str needs { std.os.Libc } {
+    cc_effective_target_flag_with(target, blood.drive_core.env_text(MACOS_DEPLOYMENT_TARGET_ENV))
+}
+
+/// The last validated `--target=<arch>-apple-macosx<ver>` flag in `cc.flags` when `cc` already
+/// compiles for macOS `target` (never borrowed across a cross-target identity).
+priv fn cc_identity_macos_target_flag(cc: CcIdentity, target: blood.drive_core.Target) -> Option<str> {
+    let Option.Some { value: prefix } = cc_macos_triple_prefix(target) else { return Option<str>.None }
+    let tcc = cc_identity_for_target(cc, target)
+    let found: Option<str> = Option<str>.None
+    for f in tcc.flags {
+        if f.starts_with(prefix) {
+            let suffix = f[prefix.len..f.len].clone()
+            if suffix == std.text.trim(suffix) && cc_parse_macos_deployment_target(suffix) is Option.Some { value: ver } {
+                found = Option.Some { value: "${prefix}${cc_macos_deployment_target_text(ver)}" }
+            }
+        }
+    }
+    found
+}
+
+/// The `--target=` flag native C compilation and linking use for `target`: preserves `cc`'s own
+/// macOS deployment pin when present so objects, C sources, and the final link agree, otherwise
+/// reads `MACOSX_DEPLOYMENT_TARGET` (or `link_effective_target_flag` for non-macOS targets).
+priv fn cc_target_flag_for_identity(cc: CcIdentity, target: blood.drive_core.Target) -> str needs { std.os.Libc } {
+    cc_identity_macos_target_flag(cc, target) ?? cc_effective_target_flag(target)
+}
+
+/// When linking a macOS image whose resolved `target_flag` overrides `link_effective_target_flag`'s
+/// default `15.0` pin, prepend `-target <triple>` ahead of `inputs.ld_flags` so `link_argv_with_ver`'s
+/// earlier `--target=...15.0` is overridden and `unwrap_posix_driver_ld_argv` routes through Clang
+/// instead of a cached direct-`ld64` prefix probed at `15.0.0`. Unset/default `15.0`, static
+/// archives, and non-macOS targets stay untouched, preserving the direct-`ld64` fast path.
+priv fn cc_link_inputs_for_target(inputs: blood.drive_core.LinkInputs, target: blood.drive_core.Target, kind: blood.drive_core.LinkKind, target_flag: str) -> blood.drive_core.LinkInputs {
+    if kind is blood.drive_core.LinkKind.StaticLib || cc_macos_triple_prefix(target) is Option.None { return inputs.clone() }
+    let default_flag = blood.drive_core.link_effective_target_flag(target)
+    if target_flag == "" || target_flag == default_flag || !target_flag.starts_with("--target=") { return inputs.clone() }
+    let triple = target_flag[9u64..target_flag.len].clone()
+    if triple == "" { return inputs.clone() }
+    if inputs.ld_flags.len() >= 2u64 && inputs.ld_flags[0] == "-target" && inputs.ld_flags[1] == triple { return inputs.clone() }
+    let ld_flags: Vec<str> = ["-target", triple]
+    for f in inputs.ld_flags { ld_flags.push(f.clone()) }
+    blood.drive_core.LinkInputs {
+        native_objs: inputs.native_objs.clone(),
+        libs: inputs.libs.clone(),
+        lib_dirs: inputs.lib_dirs.clone(),
+        frameworks: inputs.frameworks.clone(),
+        ld_flags,
+    }
+}
+
+/// The `--target` a compile passes for `target`, honoring `macos_deployment_target` on macOS
+/// targets, else `link_effective_target_flag`'s canonical triple (or `--target=$t` verbatim).
+priv fn cc_compile_target_flag_with(target: str, macos_deployment_target: str) -> str {
+    let t = std.text.trim(target)
+    if t == "" { return "" }
+    match cc_parsed_target(t) {
+        Option.Some { value: pt } => cc_effective_target_flag_with(pt, macos_deployment_target)
+        Option.None => "--target=$t"
+    }
+}
+
+/// The `--target` a native `c_sources` compile passes: `link_target_flag`'s Darwin/Windows
+/// pin, else the plan's own triple spelled out, exactly as `link_argv` names the link that
+/// consumes the object, so an ELF cross-target C source is never built for the host.
+priv fn cc_compile_target_flag(target: str) -> str {
+    cc_compile_target_flag_with(target, "")
+}
+
+/// `spec.inputs` with one object per `c_sources` entry that `native.blood` builds into
+/// `objs_dir` for `target` (the link's own target, so the `--target=` and the driver match the
+/// link that consumes the objects exactly as `link_package_with_proof` derives them), answered
+/// with how many `clang` children that took (zero on a warm cache). No `c_sources` answers the
+/// inputs untouched: no native plan, no header walk, no disk read, no `clang`, so a package with
+/// no C source pays nothing for the seam.
+priv fn link_inputs_native(
+    spec: NativeLinkSpec, purpose: blood.drive_core.EmitPurpose, target: blood.drive_core.Target,
+    objs_dir: str, cc_path: str, cc: CcIdentity, mut disk: blood.drive_core.Disk,
+    host_cache: Option<str> = .None, host_cache_access: HostCacheAccess = .ReadOnly,
+) -> (blood.drive_core.LinkInputs, u64) needs { std.os.Libc } fails {
+    NativeFault, std.NotFound, blood.drive_core.IoFailed
+} {
+    let inputs = spec.inputs.clone()
+    if spec.c_sources.len() == 0 { return (inputs, 0) }
+    let eff_cc = native_prepare_cc(spec, cc_path, target)?
+    let plan = native_plan_for_target(spec, objs_dir, eff_cc, cc, target, purpose)?
+    plan.host_cache = host_cache.clone()
+    plan.host_cache_access = host_cache_access
+    let receipt = emit_native_objs(plan, mut disk)?
+    for o: str in receipt.objects { inputs.native_objs.push(o.clone()) }
+    (inputs, receipt.spawned)
+}
+
+/// Validate `spec` and verify the resolved compiler driver supports `target` before compiling any
+/// native `c_sources`; shared by `link_inputs_native` and `lp_compile_native_sources`.
+priv fn native_prepare_cc(
+    spec: NativeLinkSpec,
+    cc_path: str,
+    target: blood.drive_core.Target,
+) -> str needs { std.os.Libc } fails { NativeFault } {
+    native_spec_gate(spec)?
+    let eff_cc = blood.drive_core.cc_resolve_for_target(cc_path, target)
+    if target.is_wasm() && blood.drive_core.check_cc_supports_target(emit_toolchain_cache_dir(), eff_cc, target) is .Some(diag) {
+        fail .Cc { at: "compile ${target.triple()}", exit: 2, stderr: diag }
+    }
+    eff_cc
+}
+
+/// Refuse, before any `clang` starts, a spec carrying an `@file` source path or a flag the
+/// `c_flags` allowlist rejects (`native_spec_refused`): a manifest never writes either, so only a
+/// caller assembling a spec by hand can reach this.
+priv fn native_spec_gate(spec: NativeLinkSpec) fails { NativeFault } {
+    if native_spec_source_hazard(spec) is .Some(bad) {
+        fail NativeFault.Cc { at: bad.clone(), exit: 2, stderr: "refused source path `$bad` before starting clang: leading `@` is expanded as a response file" }
+    }
+    if native_spec_refused(spec) is .Some(bad) {
+        fail NativeFault.Cc { at: "c_flags", exit: 2, stderr: "refused `$bad` before starting clang: not a flag the package c_flags allowlist admits" }
+    }
+}
+
+/// Native `CDylib` links keep package C helpers out of the dynamic symbol table and match the
+/// TLS dialect the Blood objects were compiled with: ELF adds `-fPIC` when the manifest omits it,
+/// x86_64 Linux musl with a Clang 19+ driver (`gnu2_supported`) adds `-mtls-dialect=gnu2`, and
+/// ELF/Mach-O add `-fvisibility=hidden` so non-exported C functions do not leak or defeat ThinLTO
+/// internalization. AArch64 ELF already uses TLSDESC and rejects the dialect option; older Clang
+/// keeps default `-fPIC` TLS. WebAssembly is position-independent already and has no TLS dialect,
+/// and COFF has no ELF-style visibility, so neither takes these flags.
+pub fn link_spec_for_kind_with_support(spec: NativeLinkSpec, kind: blood.drive_core.LinkKind, target: str, gnu2_supported: bool) -> NativeLinkSpec {
+    if !(kind is blood.drive_core.LinkKind.CDylib) || spec.c_sources.len() == 0 { return spec.clone() }
+    let Option.Some { value: pt } = cc_target_resolved(target) else { return spec.clone() }
+    if pt.is_coff() || pt.is_wasm() { return spec.clone() }
+    let gnu2 = gnu2_supported && cc_tls_gnu2_needed(kind, target)
+    let units = [blood.drive_core.NativeUnitGroup {
+        pkg: u.pkg.clone(),
+        sources: u.sources.clone(),
+        include_dirs: u.include_dirs.clone(),
+        c_flags: cc_cdylib_c_flags(u.c_flags, pt.is_elf(), gnu2),
+        name: u.name.clone(),
+        root: u.root.clone(),
+        is_external: u.is_external,
+    } for u in spec.units]
+    NativeLinkSpec {
+        inputs: spec.inputs.clone(),
+        c_sources: spec.c_sources.clone(),
+        include_dirs: spec.include_dirs.clone(),
+        c_flags: cc_cdylib_c_flags(spec.c_flags, pt.is_elf(), gnu2),
+        units,
+    }
+}
+
+/// `c_flags` with the `CDylib` compile flags `link_spec_for_kind_with_support` adds, each only
+/// when the list does not already set it; applied to the flat list and to every package unit, so
+/// no package's sources miss them.
+priv fn cc_cdylib_c_flags(flags: Vec<str>, elf: bool, gnu2: bool) -> Vec<str> {
+    // Keep an `@file` or trailing two-arg flag last and verbatim so `native_flags_hazard`
+    // rejects it before it swallows `-fPIC`, `-mtls-dialect=gnu2`, or `-fvisibility=hidden`.
+    if native_flags_hazard(flags) is .Some(_) { return flags.clone() }
+    let c_flags = flags.clone()
+    if elf && !c_flags.contains("-fPIC") && !c_flags.contains("-fpic") {
+        c_flags.push("-fPIC")
+    }
+    if gnu2 && !c_flags.contains("-mtls-dialect=gnu2") {
+        c_flags.push("-mtls-dialect=gnu2")
+    }
+    let has_visibility = for f: str in c_flags { if f.starts_with("-fvisibility=") { break true } } else { false }
+    if !has_visibility { c_flags.push("-fvisibility=hidden") }
+    c_flags
+}
+
+/// Package C link flags for `target` (the link's own target, or the identity's when empty) read
+/// from an already-resolved compiler identity (`cc.flags`), so the C helpers take
+/// `-mtls-dialect=gnu2` exactly when the Blood objects did, without another `clang --version`
+/// probe, and digest-reconstructed identities (`cc_identity_from_digest`, whose `version` is a
+/// hex hash rather than raw `clang --version` output) keep that parity.
+pub fn link_spec_for_identity(spec: NativeLinkSpec, kind: blood.drive_core.LinkKind, target: str, cc: CcIdentity) -> NativeLinkSpec {
+    let t = if target != "" { target.clone() } else { cc.target.clone() }
+    link_spec_for_kind_with_support(spec, kind, t, cc.flags.contains("-mtls-dialect=gnu2"))
+}
+
+/// Link `plan` with everything a package's `Link` adds: its `c_sources` compiled first, then its
+/// objects, declared libs and frameworks handed to `link_objects_with` in one call, so a caller
+/// cannot link a package and forget the C its manifest names. A package with no `c_sources` links
+/// exactly the objects `plan` names (no compiler started, no disk read).
+/// When `host_cache` is set (non-empty), `c_sources` objects may be reused or direct-published
+/// there; `host_cache_access` defaults to `.ReadOnly`, and callers sharing a pruned cache must
+/// hold the shared `objs/` reader lease across compile, link, and `dsymutil`.
+pub fn link_package(
+    plan: blood.drive_core.LinkPlan, spec: NativeLinkSpec, objs_dir: str, cc_path: str,
+    cc: CcIdentity, mut disk: blood.drive_core.Disk,
+    host_cache: Option<str> = .None, host_cache_access: HostCacheAccess = .ReadOnly,
+) -> (blood.drive_core.LinkReceipt, u64) needs { std.os.Libc } fails {
+    std.os.Errno, blood.drive_core.LinkFault, NativeFault, std.NotFound, blood.drive_core.IoFailed
+} {
+    link_package_with_host(
+        plan, spec, objs_dir, cc_path, cc, blood.drive_core.physical_host_target(), mut disk,
+        host_cache, host_cache_access,
+    )?
+}
+
+priv fn link_package_with_host(
+    plan: blood.drive_core.LinkPlan, spec: NativeLinkSpec, objs_dir: str, cc_path: str,
+    cc: CcIdentity, host: blood.drive_core.Target, mut disk: blood.drive_core.Disk,
+    host_cache: Option<str> = .None, host_cache_access: HostCacheAccess = .ReadOnly,
+) -> (blood.drive_core.LinkReceipt, u64) needs { std.os.Libc } fails {
+    std.os.Errno, blood.drive_core.LinkFault, NativeFault, std.NotFound, blood.drive_core.IoFailed
+} {
+    let eff_spec = link_spec_for_identity(spec, plan.kind, plan.target.triple(), cc)
+    let (inputs, spawned) = link_inputs_native(
+        eff_spec, plan.purpose, plan.target, objs_dir, cc_path, cc, mut disk,
+        host_cache, host_cache_access,
+    )?
+    let eff_inputs = cc_link_inputs_for_target(inputs, plan.target, plan.kind, cc_target_flag_for_identity(cc, plan.target))
+    let eff_plan = link_plan_for(plan, cc, objs_dir, blood.drive_core.link_emit_relocs())
+    // A shared ThinLTO root that aliases the build's own object directory must never fall back
+    // to the unlocked per-DB `<objs_dir>/thinlto/<hex>` inside that same shared tree, even when
+    // the shared path is skipped (unsafe inputs, static archive or non-Clang driver).
+    let shared_disable = if plan.knobs.thinlto_cache_shared {
+        match plan.thinlto_cache_dir {
+            Option.Some { value: sdir } => sdir == "" || emit_thinlto_has_dotdot(std.path.host_flavor(), sdir) || emit_thinlto_roots_may_alias(emit_thinlto_hc_dir_of(sdir), objs_dir),
+            Option.None => false,
+        }
+    } else {
+        false
+    }
+    let link_fmt = eff_plan.target.obj_format()
+    let is_elf = eff_plan.target.is_elf()
+    let has_shared_dirs = plan.knobs.thinlto_cache_shared
+        && plan.thinlto_cache_dir is .Some(p0) && p0 != ""
+        && eff_plan.thinlto_cache_dir is .Some(e0) && e0 != ""
+    let is_rel_thin = (plan.purpose is .Release) && (eff_plan.knobs.lto is .Thin)
+    // Only ELF `ld.lld` and COFF `lld-link` honor the shared cache policy; Mach-O `ld64` and
+    // Wasm stay on the per-DB cache (ld64 would still prune its shared directory unsynchronized).
+    let shared_fmt = is_elf || (link_fmt is .Coff)
+    let shared_eligible = !shared_disable && has_shared_dirs && is_rel_thin && shared_fmt
+        && blood.drive_core.link_is_image(plan.kind)
+        && blood.drive_core.link_inputs_safe_for_shared_thinlto(eff_plan.target, eff_inputs)
+        && blood.drive_core.link_plan_safe_for_shared_thinlto(eff_plan)
+    let needs_rt_elf = is_elf
+        && blood.drive_core.link_needs_clang_rt(eff_plan.kind, eff_plan.purpose, eff_plan.knobs)
+    let need_driver = shared_eligible || needs_rt_elf
+    let resolved_cc = if need_driver {
+        blood.drive_core.cc_resolve_for_target(cc_path, eff_plan.target)
+    } else {
+        ""
+    }
+    let is_clang = need_driver && blood.drive_core.link_driver_is_clang(
+        eff_plan.target, eff_plan.kind, resolved_cc, eff_plan.knobs.lto,
+    )
+    // Resolve ELF driver triple, `ld.lld` choice, and TLSDESC once so shared ThinLTO `flock`
+    // locking, fallback to per-DB/disabled cache, and `link_objects_with` share one pinned choice
+    // without re-probing `-dumpmachine` or TLSDESC. When shared ThinLTO is eligible,
+    // `emit_thinlto_prove_linker` separately runs `lp_prove_elf_lld` (`resolve_elf_lld`), which
+    // spawns at most one uncached `clang -print-prog-name=<lld> -v` probe (including on warm
+    // repeats; opaque paths, slashless hits, and environment overrides fail closed before
+    // spawning) for unpinned `.Lld`/`.Versioned` choices to prove the concrete executable and
+    // check it against this pinned choice.
+    let cc_prog: Option<str> = if is_clang {
+        .Some(blood.drive_core.link_cc_program(
+            eff_plan.kind, eff_plan.target, resolved_cc, eff_plan.knobs.lto,
+        ))
+    } else {
+        .None
+    }
+    let elf_choice: Option<blood.drive_core.ElfLinkChoice> = if is_elf && cc_prog is .Some(prog) {
+        let c = blood.drive_core.link_resolve_elf_choice(
+            eff_plan, eff_inputs.ld_flags, cc_path, prog, host,
+        )
+        eff_plan.knobs.probed_target = .Some(c.target_triple.clone())
+        eff_plan.knobs.probed_lld = .Some(c.lld.clone())
+        eff_plan.knobs.probed_tlsdesc = .Some(c.lld_tlsdesc)
+        .Some(c)
+    } else {
+        .None
+    }
+    let shared_thinlto_dir: Option<str> = .None
+    let thinlto_lock: Option<std.os.Fd> = if is_rel_thin {
+        let jobs: u64 = emit_cc_width()
+        let cap_jobs = if jobs > blood.drive_core.THINLTO_MAX_JOBS {
+            blood.drive_core.THINLTO_MAX_JOBS
+        } else {
+            jobs
+        }
+        eff_plan.knobs.thinlto_jobs = .Some(cap_jobs)
+        if has_shared_dirs {
+            let tcc = cc_identity_for_target(cc, plan.target)
+            let flavor = std.path.host_flavor()
+            let per_db: Option<str> = if objs_dir != "" {
+                .Some(std.path.join_in(
+                    flavor,
+                    std.path.join_in(flavor, emit_trim_slash(objs_dir), "thinlto"),
+                    emit_thinlto_partition_hex(tcc),
+                ))
+            } else {
+                .None
+            }
+            let lock_opt: Option<std.os.Fd> = if shared_eligible && cc_prog is .Some(prog) {
+                let (lld, lld_tlsdesc): (blood.drive_core.LinkLld, bool) = match elf_choice {
+                    .Some(c) => (c.lld.clone(), c.lld_tlsdesc)
+                    .None => (.Absent, false)
+                }
+                eff_plan.knobs.lld_tlsdesc = lld_tlsdesc
+                if blood.drive_core.link_lto_flag(
+                    eff_plan.target, eff_plan.purpose, lld, eff_plan.knobs.lto,
+                ) is .Some(_) {
+                    if blood.drive_core.link_thinlto_cache_dir(
+                        eff_plan, lld, eff_plan.knobs,
+                    ) is .Some(eff_dir) {
+                        let tlsdesc = blood.drive_core.link_tls_args_for(
+                            eff_plan, lld, eff_plan.knobs,
+                        ).len() > 0
+                        // Non-ELF targets (including Windows COFF Release ThinLTO, which passes
+                        // `-flto=thin` so `link_win_lld_argv` rejects it and `clang` drives the
+                        // link) have `elf_choice == None` and fail closed to per-DB (or disable on
+                        // alias) until they have a dispatch-matched linker proof.
+                        let proved_linker: Option<ThinLtoLinkerIdentity> = match elf_choice {
+                            .Some(choice) => emit_thinlto_prove_linker(
+                                emit_toolchain_cache_dir(),
+                                eff_plan.target,
+                                cc_path,
+                                prog,
+                                choice,
+                                eff_inputs.ld_flags,
+                            ),
+                            .None => .None,
+                        }
+                        let prepared = match proved_linker {
+                            .Some(linker) => {
+                                let digest = emit_thinlto_partition_digest(
+                                    eff_plan, tcc, tlsdesc, linker, eff_inputs.ld_flags,
+                                )
+                                emit_thinlto_prepare_shared(eff_dir, objs_dir, digest)
+                            }
+                            .None => emit_thinlto_prepare_fallback(
+                                emit_thinlto_hc_dir_of(eff_dir), objs_dir,
+                            ),
+                        }
+                        match prepared {
+                            .Locked { fd } => {
+                                shared_thinlto_dir = .Some(eff_dir.clone())
+                                eff_plan.knobs.thinlto_cache_shared = true
+                                .Some(move fd)
+                            }
+                            .FallbackPerDb => .None,
+                            .DisableCache => {
+                                shared_disable = true
+                                .None
+                            }
+                        }
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            if lock_opt is .None {
+                if shared_disable {
+                    eff_plan.thinlto_cache_dir = .None
+                } else {
+                    eff_plan.thinlto_cache_dir = move per_db
+                }
+                eff_plan.knobs.lld_tlsdesc = false
+                eff_plan.knobs.thinlto_cache_shared = false
+                if elf_choice is .None {
+                    eff_plan.knobs.probed_lld = .None
+                    eff_plan.knobs.probed_tlsdesc = .None
+                }
+            }
+            lock_opt
+        } else {
+            if shared_disable || plan.knobs.thinlto_cache_shared {
+                eff_plan.thinlto_cache_dir = .None
+                eff_plan.knobs.lld_tlsdesc = false
+                eff_plan.knobs.thinlto_cache_shared = false
+                if elf_choice is .None {
+                    eff_plan.knobs.probed_lld = .None
+                    eff_plan.knobs.probed_tlsdesc = .None
+                }
+            }
+            .None
+        }
+    } else {
+        if plan.knobs.thinlto_cache_shared {
+            eff_plan.thinlto_cache_dir = Option.None
+            eff_plan.knobs.thinlto_cache_shared = false
+        }
+        Option.None
+    }
+    let link_res: Result<blood.drive_core.LinkReceipt, blood.drive_core.LinkFault> = {
+        defer emit_close_opt_fd(move thinlto_lock)
+        try {
+            Result.Ok(blood.drive_core.link_objects_with(eff_plan, eff_inputs, cc_path)?)
+        } catch {
+            std.os.Errno { code } => fail std.os.Errno { code }
+            fault => Result.Err(fault)
+        }
+    }
+    // `thinlto_lock` is now unlocked and closed; on stack-frame overflow purge under an
+    // exclusive non-blocking sibling lock without self-blocking or upgrading in place.
+    match link_res {
+        Result.Ok(linked) => (linked, spawned),
+        Result.Err(blood.drive_core.LinkFault.Cc { at, exit, stderr }) => {
+            if shared_thinlto_dir is Option.Some(cache_dir) {
+                blood.drive_core.link_purge_thinlto_cache_on_overflow(cache_dir, stderr)
+            }
+            fail blood.drive_core.LinkFault.Cc { at, exit, stderr }
+        }
+        Result.Err(other) => fail other,
+    }
+}
+
+/// `plan` as the compile identity `cc` links it: its LTO and PGO knobs read from `cc.flags`
+/// (`link_knobs_of_flags`), so the link passes exactly the `-flto=` and the `-fprofile-use=`
+/// snapshot the objects were compiled with and never what `BLOOD_LTO` / `BLOOD_PGO_*` say now,
+/// beside `emit_relocs` (`BLOOD_EMIT_RELOCS`); and for Release, the identity-keyed ThinLTO
+/// cache and the CPU and features the LTO backend codegens with. Pure, so a test pins the argv a
+/// snapshotted profile reaches. `cc` is read as the identity that compiles for `plan.target`
+/// ([[cc_identity_for_target]]), so a host identity handed a cross-target plan never leaks its own
+/// CPU (an x86-64 `-march=x86-64-v3`) into an AArch64 link's `-mllvm -mcpu=`.
+pub fn link_plan_for(plan: blood.drive_core.LinkPlan, cc: CcIdentity, objs_dir: str, emit_relocs: bool) -> blood.drive_core.LinkPlan {
+    let tcc = cc_identity_for_target(cc, plan.target)
+    let knobs = blood.drive_core.link_knobs_of_flags(tcc.flags, emit_relocs)
+    let (thinlto_cache_dir, wasm_lto_features, lto_cpu, lto_features) = if plan.purpose is blood.drive_core.EmitPurpose.Release {
+        // The ThinLTO backend's cache is keyed by the compiler identity that made the bitcode, so a
+        // later build with another CPU flag set (`BLOOD_CPU`, `-march=x86-64-v3` vs `native`) can
+        // never read an optimized object another target produced. Wasm keeps its own dir and
+        // target features. A TLSDESC link caches in this dir's `-tlsdesc` sibling
+        // (`link_thinlto_cache_dir`), since LLVM's cache key omits the dialect.
+        let cache = if tcc.trust is .Unverified {
+            Option<str>.None
+        } else {
+            match plan.thinlto_cache_dir {
+                Option.Some { value } => Option<str>.Some { value: value.clone() }
+                Option.None => if objs_dir != "" {
+                    let flavor = std.path.host_flavor()
+                    Option<str>.Some { value: std.path.join_in(flavor, std.path.join_in(flavor, emit_trim_slash(objs_dir), "thinlto"), emit_thinlto_partition_hex(tcc)) }
+                } else { Option<str>.None }
+            }
+        }
+        let llvm_opts = emit_llvm_options(tcc)
+        if plan.target.is_wasm() {
+            let feats = if plan.wasm_lto_features != "" { plan.wasm_lto_features.clone() } else { llvm_opts.features }
+            (cache, feats, plan.lto_cpu.clone(), plan.lto_features.clone())
+        } else {
+            let cpu = if plan.lto_cpu != "" { plan.lto_cpu.clone() } else { llvm_opts.cpu }
+            let feats = if plan.lto_features != "" { plan.lto_features.clone() } else { llvm_opts.features }
+            (cache, plan.wasm_lto_features.clone(), cpu, feats)
+        }
+    } else {
+        let cache = if tcc.trust is .Unverified { Option<str>.None } else { plan.thinlto_cache_dir.clone() }
+        (cache, plan.wasm_lto_features.clone(), plan.lto_cpu.clone(), plan.lto_features.clone())
+    }
+    // List every `LinkPlan` field (including defaulted fields) explicitly here because there is no `..plan.clone()` spread.
+    blood.drive_core.LinkPlan {
+        objects: plan.objects.clone(),
+        out_path: plan.out_path.clone(),
+        purpose: plan.purpose,
+        target: plan.target,
+        keep_syms: plan.keep_syms,
+        debug_symbols: plan.debug_symbols,
+        kind: plan.kind,
+        export_symbols: plan.export_symbols.clone(),
+        state_abi: plan.state_abi,
+        thinlto_cache_dir,
+        wasm_lto_features,
+        lto_cpu,
+        lto_features,
+        knobs,
+        rt_prefix: plan.rt_prefix.clone(),
+        output_mode: plan.output_mode,
+    }
+}
+
+/// The 16-hex ThinLTO partition name for compiler identity `tcc`.
+priv fn emit_thinlto_partition_hex(tcc: CcIdentity) -> str {
+    compiler.hash_hex(blood.Hash.def(cc_identity_digest(tcc)), 16)
+}
+
+/// Whether one host-cache path segment is forbidden (matching S6a's prune allowlist): `.`, `..`,
+/// or `.blood` (ASCII case-insensitive; on Windows trailing ASCII dots/spaces are stripped first
+/// to match Win32 path normalization).
+priv fn emit_thinlto_seg_forbidden(flavor: std.path.PathFlavor, seg: str) -> bool {
+    if flavor is std.path.PathFlavor.Windows {
+        let end: u64 = seg.len
+        while end > 0u64 && (seg.byte(end - 1u64) == '.' || seg.byte(end - 1u64) == ' ') {
+            end = end - 1u64
+        }
+        if end == 0u64 { return true }
+        return seg[0u64..end].eq_ignore_ascii_case(".blood")
+    }
+    seg == "." || seg == ".." || seg.eq_ignore_ascii_case(".blood")
+}
+
+/// Whether `s` contains an embedded NUL byte.
+priv fn emit_thinlto_has_nul(s: str) -> bool {
+    for i in 0..s.len {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+/// Strips a clean Windows `\\?\` verbatim drive or UNC prefix via
+/// [[blood.drive_core.strip_win_verbatim]], returning `path` unchanged on POSIX or when the
+/// prefix cannot be stripped without changing Win32 path meaning.
+priv fn emit_thinlto_strip_win_verbatim(flavor: std.path.PathFlavor, path: str) -> str {
+    if !(flavor is .Windows) { return path.clone() }
+    blood.drive_core.strip_win_verbatim(path) ?? path.clone()
+}
+
+/// Whether the top-level POSIX OS directories `/tmp`, `/var` and `/home` are verified
+/// aliases (`/private/tmp`, `/private/var`, and OSTree Linux `/var/home`), probed once per
+/// shared-root preparation.
+@derive(Copy)
+priv struct ThinLtoOsAliases { priv tmp_private: bool, priv var_private: bool, priv home_var: bool }
+
+/// Whether `alias_path` resolves on this host to `expected` (normalized POSIX path).
+priv fn emit_thinlto_probe_os_alias(alias_path: str, expected: str) -> bool needs { std.os.Libc } {
+    let resolved = provide { std.sys.SystemFs } { (try std.sys.Fs.resolve(alias_path)).ok() }
+    match resolved {
+        Option.Some { value: rv } => std.path.normalize_in(std.path.PathFlavor.Posix, rv) == expected,
+        Option.None => false,
+    }
+}
+
+/// Verifies the host's OS directory aliases (S6a's `hc_system_alias_target`): only known
+/// top-level `/tmp`, `/var` and `/home` aliases are probed; Windows has none.
+priv fn emit_thinlto_os_aliases(flavor: std.path.PathFlavor) -> ThinLtoOsAliases needs { std.os.Libc } {
+    if flavor is std.path.PathFlavor.Windows {
+        return ThinLtoOsAliases { tmp_private: false, var_private: false, home_var: false }
+    }
+    ThinLtoOsAliases {
+        tmp_private: emit_thinlto_probe_os_alias("/tmp", "/private/tmp"),
+        var_private: emit_thinlto_probe_os_alias("/var", "/private/var"),
+        home_var: emit_thinlto_probe_os_alias("/home", "/var/home"),
+    }
+}
+
+/// Rewrites a normalized POSIX path through verified OS aliases (S6a's
+/// `hc_apply_system_aliases`), preserving exact case so a case-sensitive volume never equates
+/// `/tmp/foo` with `/private/tmp/FOO`.
+priv fn emit_thinlto_apply_os_aliases(flavor: std.path.PathFlavor, norm: str, aliases: ThinLtoOsAliases) -> str {
+    if !(flavor is std.path.PathFlavor.Posix) { return norm.clone() }
+    if aliases.tmp_private {
+        if norm == "/tmp" { return "/private/tmp" }
+        if norm.starts_with("/tmp/") { return "/private/tmp${norm[4u64..norm.len]}" }
+    }
+    if aliases.var_private {
+        if norm == "/var" { return "/private/var" }
+        if norm.starts_with("/var/") { return "/private/var${norm[4u64..norm.len]}" }
+    }
+    if aliases.home_var {
+        if norm == "/home" { return "/var/home" }
+        if norm.starts_with("/home/") { return "/var/home${norm[5u64..norm.len]}" }
+    }
+    norm.clone()
+}
+
+/// Path equality under `case_insensitive`, matching S6a's `hc_path_eq_for`.
+priv fn emit_thinlto_path_eq(case_insensitive: bool, a: str, b: str) -> bool {
+    if case_insensitive { a.eq_ignore_ascii_case(b) } else { a == b }
+}
+
+/// Whether normalized host-cache path `norm` is a filesystem root, one of S6a's 14 built-in
+/// POSIX roots, or equals a normalized absolute `env_vals` entry (matching S6a's
+/// `hc_is_forbidden_root`).
+priv fn emit_thinlto_is_forbidden_root_for(flavor: std.path.PathFlavor, case_insensitive: bool, norm: str, env_vals: [str]) -> bool {
+    if std.path.is_root_in(flavor, norm) { return true }
+    if flavor is std.path.PathFlavor.Posix {
+        let builtins: Vec<str> = [
+            "/tmp", "/var/tmp", "/private", "/private/tmp", "/private/var", "/private/var/tmp",
+            "/private/var/home", "/var", "/var/home", "/etc", "/usr", "/Users", "/home", "/root",
+        ]
+        for bad in builtins.view_of() {
+            if emit_thinlto_path_eq(case_insensitive, norm, bad) { return true }
+        }
+    }
+    for raw in env_vals {
+        let tv = raw.trim()
+        if tv == "" || emit_thinlto_has_nul(tv) { continue }
+        if !std.path.is_abs_in(flavor, tv) { continue }
+        let nv = std.path.normalize_in(flavor, tv)
+        if nv != "" && emit_thinlto_path_eq(case_insensitive, norm, nv) { return true }
+    }
+    false
+}
+
+/// The forbidden root paths named by the 7 root environment variables (`HOME`,
+/// `XDG_CACHE_HOME`, `LOCALAPPDATA`, `USERPROFILE`, `TMPDIR`, `TEMP`, `TMP`), normalized
+/// with verified POSIX OS aliases and symlink-resolved even for relative values (S6a's
+/// `hc_matches_resolved_forbidden`). Collected once per shared-root preparation.
+priv fn emit_thinlto_forbidden_env_vars(flavor: std.path.PathFlavor, aliases: ThinLtoOsAliases) -> Vec<str> needs { std.os.Libc } {
+    let vars: Vec<str> = [
+        blood.drive_core.env_text("HOME"),
+        blood.drive_core.env_text("XDG_CACHE_HOME"),
+        blood.drive_core.env_text("LOCALAPPDATA"),
+        blood.drive_core.env_text("USERPROFILE"),
+        blood.drive_core.env_text("TMPDIR"),
+        blood.drive_core.env_text("TEMP"),
+        blood.drive_core.env_text("TMP"),
+    ]
+    let out: Vec<str> = []
+    for raw in vars.view_of() {
+        let tv = raw.trim()
+        if tv == "" || emit_thinlto_has_nul(tv) { continue }
+        if std.path.is_abs_in(flavor, tv) || ((flavor is std.path.PathFlavor.Windows) && tv.starts_with("\\\\?\\")) {
+            let nv = std.path.normalize_in(flavor, emit_thinlto_strip_win_verbatim(flavor, tv))
+            if nv != "" {
+                out.push(nv.clone())
+                if flavor is std.path.PathFlavor.Posix {
+                    let aliased = emit_thinlto_apply_os_aliases(flavor, nv, aliases)
+                    if aliased != nv { out.push(aliased) }
+                }
+            }
+        }
+        let resolved = provide { std.sys.SystemFs } { (try std.sys.Fs.resolve(tv)).ok() }
+        if resolved is Option.Some { value: rv } {
+            let nv = std.path.normalize_in(flavor, emit_thinlto_strip_win_verbatim(flavor, rv))
+            if nv != "" { out.push(nv) }
+        }
+    }
+    out
+}
+
+/// Whether `hc` is a usable host cache root for a shared ThinLTO partition: trimmed, NUL-free,
+/// absolute with a `DriveAbs` prefix on Windows, non-root, not UNC/verbatim, free of `.`,
+/// `..`, `.blood` or Windows dot/space-only and `:` segments, and not a built-in forbidden root
+/// (matching S6a, so roots `blood cache prune` refuses never receive the shared
+/// `prune_interval=87600h` policy).
+priv fn emit_thinlto_hc_valid(flavor: std.path.PathFlavor, hc: str) -> bool {
+    if hc.len == 0u64 || hc.trim() != hc { return false }
+    if emit_thinlto_has_nul(hc) { return false }
+    if hc.starts_with("\\\\") || hc.starts_with("//") { return false }
+    let seg_start: u64 = match flavor {
+        std.path.PathFlavor.Posix => {
+            if !std.path.is_abs_in(std.path.PathFlavor.Posix, hc) { return false }
+            if std.path.is_root_in(std.path.PathFlavor.Posix, hc) { return false }
+            1u64
+        }
+        std.path.PathFlavor.Windows => {
+            if !std.path.is_fully_qualified_win(hc) { return false }
+            if std.path.is_root_in(std.path.PathFlavor.Windows, hc) { return false }
+            let raw_b = std.bytes.of_str(hc)
+            let wp = std.path.parse_win_prefix(raw_b.view_of())
+            if !(wp.kind is std.path.WinPrefixKind.DriveAbs) { return false }
+            wp.root_end
+        }
+    }
+    let trimmed_end: u64 = hc.len
+    while trimmed_end > seg_start && std.path.is_sep_in(flavor, hc.byte(trimmed_end - 1u64)) {
+        trimmed_end = trimmed_end - 1u64
+    }
+    if hc[0u64..trimmed_end].trim() != hc[0u64..trimmed_end] { return false }
+    let at: u64 = seg_start
+    while at < trimmed_end {
+        while at < trimmed_end && std.path.is_sep_in(flavor, hc.byte(at)) { at = at + 1u64 }
+        if at >= trimmed_end { break }
+        let end: u64 = at
+        while end < trimmed_end && !std.path.is_sep_in(flavor, hc.byte(end)) { end = end + 1u64 }
+        if emit_thinlto_seg_forbidden(flavor, hc[at..end]) { return false }
+        if flavor is std.path.PathFlavor.Windows {
+            let bi: u64 = at
+            while bi < end {
+                if hc.byte(bi) == ':' { return false }
+                bi = bi + 1u64
+            }
+        }
+        at = end
+    }
+    let norm = std.path.normalize_in(flavor, hc)
+    let ci = (flavor is std.path.PathFlavor.Windows) || ((flavor is std.path.PathFlavor.Posix) && std.os.macos())
+    if emit_thinlto_is_forbidden_root_for(flavor, ci, norm, []) { return false }
+    true
+}
+
+/// Whether `name` is a shared ThinLTO partition leaf: 16 lowercase hex chars, or the 24-char
+/// `<16 lowercase hex>-tlsdesc` sibling.
+priv fn emit_thinlto_leaf_ok(name: str) -> bool {
+    if name.len == 16u64 { return emit_thinlto_lower_hex(name, 0u64, 16u64) }
+    if name.len == 24u64 {
+        return name[16u64..24u64] == "-tlsdesc" && emit_thinlto_lower_hex(name, 0u64, 16u64)
+    }
+    false
+}
+
+priv fn emit_thinlto_lower_hex(s: str, at: u64, len: u64) -> bool {
+    if at + len > s.len { return false }
+    let i: u64 = 0u64
+    while i < len {
+        let b = s.byte(at + i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// The shared host ThinLTO partition directory for `cc` and `target`, or `None` when `cc` is
+/// unverified, `target` is not ELF or COFF, `host_cache` is the build's own `objs_dir`, or
+/// `host_cache` is not a valid managed cache root. Mach-O `ld64` rejects the shared cache policy
+/// and would still prune its shared directory unsynchronized, and Wasm keeps its own per-DB cache.
+pub fn emit_thinlto_cache_dir(host_cache: str, objs_dir: str, cc: CcIdentity, target: blood.drive_core.Target) -> Option<str> {
+    if cc.trust is .Unverified { return Option.None }
+    let fmt = target.obj_format()
+    if !((fmt is compiler.ObjFormat.Elf) || (fmt is compiler.ObjFormat.Coff)) { return Option.None }
+    let Option.Some { value: hc } = emit_host_cache_guard(host_cache, emit_trim_slash(objs_dir)) else { return Option.None }
+    let flavor = std.path.host_flavor()
+    if !emit_thinlto_hc_valid(flavor, hc) { return Option.None }
+    let tcc = cc_identity_for_target(cc, target)
+    Option.Some { value: std.path.join_in(flavor, std.path.join_in(flavor, hc, "thinlto"), emit_thinlto_partition_hex(tcc)) }
+}
+
+/// Proved ELF `ld.lld` identity encoded into [[ThinLtoPartitionKey]]: the [[lp_lld_tag]] of the
+/// resolved choice, selected path (`argv[0]` / directory), canonical target, and 256-bit tool
+/// identity digest from [[tool_content]] under the trusted-toolchain contract (embedded ELF64
+/// `NT_GNU_BUILD_ID` or Mach-O `LC_UUID` unless absent or `BLOOD_VERIFY=1` / `full`; no `stat`
+/// metadata or zero-digest sentinel in the key).
+@derive(bind.Pack)
+priv struct ThinLtoLinkerIdentity {
+    priv lld_tag: str
+    priv program: str
+    priv real_path: str
+    priv digest: blood.Hash
+}
+
+/// Canonical input struct hashed under `blood.thinlto.partition.v4`.
+@derive(bind.Pack)
+priv struct ThinLtoPartitionKey {
+    priv cc_digest: blood.Hash
+    priv target_triple: str
+    priv lto_cpu: str
+    priv lto_features: str
+    priv wasm_lto_features: str
+    priv tlsdesc: bool
+    priv linker: ThinLtoLinkerIdentity
+    priv ld_flags: Vec<str>
+}
+
+/// Prove and identify the concrete ELF `ld.lld` executable for a shared ThinLTO link, delegating
+/// to [[lp_prove_elf_lld]] (shared with `prove_native_inputs`) and requiring exact agreement with
+/// the `choice` pinned for `link_objects_with`. Non-ELF targets have no `ElfLinkChoice` and are
+/// rejected by the caller before reaching this helper.
+priv fn emit_thinlto_prove_linker(
+    cache_dir: str,
+    target: blood.drive_core.Target,
+    raw_cc: str,
+    cc_prog: str,
+    choice: blood.drive_core.ElfLinkChoice,
+    ld_flags: Vec<str>,
+) -> Option<ThinLtoLinkerIdentity> needs { std.os.Libc } {
+    let proved = lp_prove_elf_lld(cache_dir, blood.drive_core.ElfLldRequest {
+        target,
+        cc_path: cc_prog.clone(),
+        raw_cc: .Some(raw_cc.clone()),
+        ld_flags: ld_flags.clone(),
+        target_triple: .Some(choice.target_triple.clone()),
+    }) ?? return .None
+    if proved.lld != choice.lld { return .None }
+    .Some(ThinLtoLinkerIdentity {
+        lld_tag: lp_lld_tag(proved.lld),
+        program: proved.program,
+        real_path: proved.real_path,
+        digest: proved.digest,
+    })
+}
+
+/// Domain-separated 256-bit digest of the shared ThinLTO partition identity: compiler identity,
+/// canonical target triple, backend CPU and features (plus `wasm_lto_features` as defensive keying;
+/// Wasm does not enter the shared ThinLTO path), the probed TLS dialect (`tlsdesc`), the proved
+/// linker identity ([[tool_content]] trusted-toolchain contract), and ordered `ld_flags`.
+priv fn emit_thinlto_partition_digest(
+    plan: blood.drive_core.LinkPlan,
+    tcc: CcIdentity,
+    tlsdesc: bool,
+    linker: ThinLtoLinkerIdentity,
+    ld_flags: Vec<str>,
+) -> str {
+    let key = ThinLtoPartitionKey {
+        cc_digest: cc_identity_digest(tcc),
+        target_triple: plan.target.triple(),
+        lto_cpu: plan.lto_cpu.clone(),
+        lto_features: plan.lto_features.clone(),
+        wasm_lto_features: plan.wasm_lto_features.clone(),
+        tlsdesc,
+        linker: linker.clone(),
+        ld_flags: ld_flags.clone(),
+    }
+    let packed = blood.codec.pack(key)
+    blood.Hash.hex(blood.digest("blood.thinlto.partition.v4", packed.view_of()))
+}
+
+/// Closes `opt`'s descriptor when present, releasing any ThinLTO shared lock first.
+priv fn emit_close_opt_fd(move opt: Option<std.os.Fd>) needs { std.os.Libc } {
+    match move opt {
+        Option.Some { value: fd } => emit_thinlto_drop_lock(move fd),
+        Option.None => (),
+    }
+}
+
+/// Takes `mode` on `fd` around a blocking bracket; false on Wasm or any `flock` error.
+priv fn emit_thinlto_flock_blocking(fd: std.os.Fd, mode: std.os.FlockMode) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Wasm { return false }
+    let tok = std.rt.enter_blocking(std.rt.BlockKind.Syscall)
+    defer std.rt.exit_blocking(tok)
+    try { std.os.flock(fd, mode)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Whether `st` is owned by the effective user (always true on Windows/Wasm, where POSIX
+/// ownership does not apply, so Windows guarantees regular-file validation without an ownership
+/// check).
+priv fn emit_thinlto_owned_by_euid(st: std.sys.CStat) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return true }
+    std.sys.stat_uid(st) == blood.drive_core.dir_cache_euid()
+}
+
+/// Whether `dir_fd` is a real directory owned by the effective user.
+priv fn emit_thinlto_fd_is_owned_dir(dir_fd: std.os.DirFd) -> bool needs { std.os.Libc } {
+    let st_opt: Option<std.sys.CStat> = (try dir_fd.borrow().fstat()).ok()
+    let Option.Some { value: st } = st_opt else { return false }
+    (std.sys.stat_meta(st).kind is std.sys.FileKind.Dir) && emit_thinlto_owned_by_euid(st)
+}
+
+/// Whether open directory `dir_fd` is the same real directory as `path` (opened without following
+/// a trailing symlink), comparing their `FileId` directly.
+priv fn emit_thinlto_dir_matches_path(dir_fd: std.os.DirFd, path: str) -> bool needs { std.os.Libc } {
+    if path == "" { return false }
+    let p_opt: Option<std.os.DirFd> = (try emit_open_real_dir(path)).ok()
+    let Option.Some { value: p_fd } = p_opt else { return false }
+    defer std.os.DirFd.close_quiet(move p_fd)
+    let sa: Option<std.sys.CStat> = (try dir_fd.borrow().fstat()).ok()
+    let Option.Some { value: sta } = sa else { return false }
+    let sb: Option<std.sys.CStat> = (try p_fd.borrow().fstat()).ok()
+    let Option.Some { value: stb } = sb else { return false }
+    if !(std.sys.stat_meta(sta).kind is std.sys.FileKind.Dir) || !(std.sys.stat_meta(stb).kind is std.sys.FileKind.Dir) {
+        return false
+    }
+    let Option.Some { value: ia } = std.sys.stat_meta(sta).file_id() else { return false }
+    let Option.Some { value: ib } = std.sys.stat_meta(stb).file_id() else { return false }
+    ia == ib
+}
+
+/// Whether `path` contains a `..` segment under `flavor` (both separators on Windows).
+priv fn emit_thinlto_has_dotdot(flavor: std.path.PathFlavor, path: str) -> bool {
+    let at: u64 = 0u64
+    while at < path.len {
+        while at < path.len && std.path.is_sep_in(flavor, path.byte(at)) { at = at + 1u64 }
+        if at >= path.len { break }
+        let end: u64 = at
+        while end < path.len && !std.path.is_sep_in(flavor, path.byte(end)) { end = end + 1u64 }
+        if path[at..end] == ".." { return true }
+        at = end
+    }
+    false
+}
+
+/// Whether `p` is a fully qualified non-verbatim Windows path: drive-absolute (`C:\...`) or a
+/// complete UNC share (`\\srv\share`).
+priv fn emit_thinlto_win_fully_qualified_non_verbatim(p: str) -> bool {
+    let raw_b = std.bytes.of_str(p)
+    let pp = std.path.parse_win_prefix(raw_b.view_of())
+    (pp.kind is std.path.WinPrefixKind.DriveAbs)
+        || ((pp.kind is .Unc) && std.path.win_prefix_is_complete(p, pp))
+}
+
+/// Resolves `path` to a canonical host path even when its leaf (or several trailing components)
+/// are absent: walks up to the nearest existing ancestor (`lstat_code` 0 after verifying a final
+/// symlink target exists with `stat_follow_os`), resolves it with `SystemFs.resolve` (which
+/// itself permits missing trailing components), and replays the absent tail. Fails closed
+/// (`None`) on NUL/`..`, unsupported Windows prefix forms, a dangling symlink, symlink or
+/// permission errors, or a root that cannot resolve.
+priv fn emit_thinlto_resolve_nearest(flavor: std.path.PathFlavor, path: str) -> Option<str> needs { std.os.Libc } {
+    if path == "" || emit_thinlto_has_nul(path) || emit_thinlto_has_dotdot(flavor, path) {
+        return Option<str>.None
+    }
+    let stripped = emit_thinlto_strip_win_verbatim(flavor, path)
+    if flavor is std.path.PathFlavor.Windows {
+        let raw_b = std.bytes.of_str(stripped)
+        let pp = std.path.parse_win_prefix(raw_b.view_of())
+        if pp.kind is std.path.WinPrefixKind.Device
+            || pp.kind is std.path.WinPrefixKind.DriveRel
+            || pp.kind is std.path.WinPrefixKind.Rooted
+            || pp.kind is std.path.WinPrefixKind.VerbatimDrive
+            || pp.kind is std.path.WinPrefixKind.VerbatimUnc
+            || pp.kind is std.path.WinPrefixKind.Verbatim
+            || (pp.kind is .Unc && !std.path.win_prefix_is_complete(stripped, pp))
+        {
+            return Option<str>.None
+        }
+    }
+    let cur = std.path.trim_dir_in(flavor, stripped)
+    let tail: Vec<str> = []
+    loop {
+        let st: std.sys.CStat = std.sys.zero_stat()
+        let code: i32 = std.os.lstat_code(cur, mut st)
+        if code == 0 {
+            if std.sys.stat_meta(st).kind is std.sys.FileKind.Symlink {
+                let exists_target: bool = provide { std.sys.SystemFs } {
+                    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cur))).ok() is Option.Some { .. }
+                }
+                if !exists_target { return Option<str>.None }
+            }
+            let resolved = provide { std.sys.SystemFs } { (try std.sys.Fs.resolve(cur)).ok() }
+            let Option.Some { value: rv } = resolved else { return Option<str>.None }
+            let stripped_rv = emit_thinlto_strip_win_verbatim(flavor, rv)
+            let base = std.path.normalize_in(flavor, stripped_rv)
+            if base == "" { return Option<str>.None }
+            if flavor is std.path.PathFlavor.Windows {
+                if !emit_thinlto_win_fully_qualified_non_verbatim(stripped_rv) || !emit_thinlto_win_fully_qualified_non_verbatim(base) {
+                    return Option<str>.None
+                }
+            }
+            let i: u64 = tail.len()
+            while i > 0u64 {
+                i = i - 1u64
+                base = std.path.join_in(flavor, base, tail[i])
+            }
+            return Option<str>.Some { value: std.path.normalize_in(flavor, base) }
+        }
+        if code != std.os.ENOENT { return Option<str>.None }
+        let leaf_opt: Option<str> = (try std.path.file_name_in(flavor, cur)).ok()
+        let Option.Some { value: leaf } = leaf_opt else { return Option<str>.None }
+        let par_opt: Option<str> = (try std.path.parent_in(flavor, cur)).ok()
+        let Option.Some { value: par } = par_opt else { return Option<str>.None }
+        if par == cur || leaf == "" || leaf == "." || leaf == ".." { return Option<str>.None }
+        tail.push(leaf)
+        cur = par
+    }
+}
+
+/// Whether `objs_dir` is disjoint from the opened host-cache directory `hc_id` at canonical
+/// `canon_hc`: empty is trivially disjoint, `..` fails closed, a missing directory (`ENOENT`)
+/// compares its nearest resolved path to `canon_hc` (so an absent alias is still detected), and
+/// any other open error (`EACCES`, `ELOOP`, `ENOTDIR`, ...) fails closed as not disjoint.
+priv fn emit_thinlto_objs_dir_disjoint(hc_id: std.sys.FileId, canon_hc: str, objs_dir: str) -> bool needs { std.os.Libc } {
+    if objs_dir == "" { return true }
+    let flavor = std.path.host_flavor()
+    if emit_thinlto_has_dotdot(flavor, objs_dir) { return false }
+    let ofd: std.os.DirFd = try {
+        std.os.DirFd.open_dir(objs_dir)?
+    } catch {
+        std.os.Errno { code } => {
+            if code != std.os.ENOENT { return false }
+            let Option.Some { value: ro } = emit_thinlto_resolve_nearest(flavor, objs_dir) else { return false }
+            let ci = (flavor is std.path.PathFlavor.Windows) || std.os.macos()
+            return !emit_thinlto_path_eq(ci, canon_hc, ro)
+        }
+    }
+    defer std.os.DirFd.close_quiet(move ofd)
+    let met_opt: Option<std.sys.CStat> = (try ofd.borrow().fstat()).ok()
+    let Option.Some { value: meta } = met_opt else { return false }
+    let smeta = std.sys.stat_meta(meta)
+    if !(smeta.kind is std.sys.FileKind.Dir) { return false }
+    let Option.Some { value: oid } = smeta.file_id() else { return false }
+    oid != hc_id
+}
+
+/// Quietly unlinks `rel` under `dir_fd`; returns whether it succeeded.
+priv fn emit_thinlto_unlink_quiet(dir_fd: std.os.DirFd, rel: str, flags: i32) -> bool needs { std.os.Libc } {
+    try {
+        dir_fd.unlink_at(rel, flags)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+/// State of `dir_fd`'s `llvmcache.timestamp`: fresh (owned regular file under a day old,
+/// future mtimes treated as fresh), refreshable (missing or stale owned regular file), or invalid
+/// (symlink, foreign-owned or non-regular entry, or a stat error other than `ENOENT`).
+priv enum ThinLtoTimestamp { Fresh, Refreshable, Invalid }
+
+/// Classifies `dir_fd`'s `llvmcache.timestamp` without following symlinks.
+priv fn emit_thinlto_timestamp_state(dir_fd: std.os.DirFd) -> ThinLtoTimestamp needs { std.os.Libc } {
+    let st: std.sys.CStat = try {
+        dir_fd.fstatat("llvmcache.timestamp", std.os.AT_SYMLINK_NOFOLLOW)?
+    } catch {
+        std.os.Errno { code } => return if code == std.os.ENOENT { ThinLtoTimestamp.Refreshable } else { ThinLtoTimestamp.Invalid }
+    }
+    let meta = std.sys.stat_meta(st)
+    if !(meta.kind is std.sys.FileKind.File) || !emit_thinlto_owned_by_euid(st) { return ThinLtoTimestamp.Invalid }
+    let mtime_ns: i64 = meta.modified.ns
+    let now_ns: i64 = std.rt.wall_ns()
+    let fresh_ns: i64 = 86_400_000_000_000i64
+    if now_ns < std.i64.MIN + fresh_ns || mtime_ns > now_ns - fresh_ns { return ThinLtoTimestamp.Fresh }
+    ThinLtoTimestamp.Refreshable
+}
+
+/// Atomically writes `bytes` to `file_name` under `dir_fd` without any pathname write: an
+/// exclusive temp file in the same verified directory is closed, then renamed into place. On
+/// Windows `replace` stats `file_name` directly with `AT_SYMLINK_NOFOLLOW` and unlinks it only
+/// when it is a regular file (a symlink or non-regular destination refuses the write;
+/// `emit_thinlto_owned_by_euid` is a POSIX check and always returns `true` on Windows), then
+/// uses handle-relative `win_rename_at_noreplace`.
+priv fn emit_thinlto_write_file_at(dir_fd: std.os.DirFd, file_name: str, bytes: [u8], replace: bool) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Wasm { return false }
+    let pid: i32 = std.os.current_pid().to_i32()
+    let nonce: u64 = std.rt.temp_nonce(pid, "thinlto")
+    let tmp_name = ".tmp.${pid.to_i64()}.$nonce"
+    let tmp_raw = std.bytes.of_str(tmp_name)
+    let dst_raw = std.bytes.of_str(file_name)
+    let flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    let tfd: std.os.Fd = try {
+        dir_fd.open_at_bytes(tmp_raw.view_of(), flags, 420u32)?
+    } catch {
+        std.os.Errno { .. } => return false
+    }
+    if bytes.len > 0u64 {
+        let w_ok: bool = try {
+            std.os.write_all(tfd, bytes)?
+            true
+        } catch {
+            std.os.Errno { .. } => false
+        }
+        if !w_ok {
+            std.os.close_quiet(move tfd)
+            emit_thinlto_unlink_quiet(dir_fd, tmp_name, 0)
+            return false
+        }
+    }
+    std.os.close_quiet(move tfd)
+    if std.os.target() is .Windows {
+        if replace {
+            let st_opt: Option<std.sys.CStat> = try {
+                Option.Some { value: dir_fd.fstatat(file_name, std.os.AT_SYMLINK_NOFOLLOW)? }
+            } catch {
+                std.os.Errno { code } => if code == std.os.ENOENT {
+                    Option<std.sys.CStat>.None
+                } else {
+                    emit_thinlto_unlink_quiet(dir_fd, tmp_name, 0)
+                    return false
+                }
+            }
+            if st_opt is Option.Some { value: st } {
+                let meta = std.sys.stat_meta(st)
+                if !(meta.kind is std.sys.FileKind.File) || !emit_thinlto_owned_by_euid(st) {
+                    emit_thinlto_unlink_quiet(dir_fd, tmp_name, 0)
+                    return false
+                }
+                if !emit_thinlto_unlink_quiet(dir_fd, file_name, 0) {
+                    emit_thinlto_unlink_quiet(dir_fd, tmp_name, 0)
+                    return false
+                }
+            }
+        }
+        let werr: i32 = try {
+            std.rt.win_rename_at_noreplace(dir_fd.borrow_dir().raw_fd(), tmp_raw.view_of(), dst_raw.view_of())?
+            0
+        } catch {
+            std.os.Errno { code } => code
+        }
+        if werr != 0 {
+            emit_thinlto_unlink_quiet(dir_fd, tmp_name, 0)
+            return false
+        }
+        return true
+    }
+    let rerr: i32 = try {
+        std.os.DirFd.rename_at_bytes(dir_fd, tmp_raw.view_of(), dir_fd, dst_raw.view_of())?
+        0
+    } catch {
+        std.os.Errno { code } => code
+    }
+    if rerr != 0 {
+        emit_thinlto_unlink_quiet(dir_fd, tmp_name, 0)
+        return false
+    }
+    true
+}
+
+/// Whether `dir_fd`'s `.partition-digest` is a regular, owned, 64-byte file equal to `digest_hex`.
+priv fn emit_thinlto_digest_matches_fd(dir_fd: std.os.DirFd, digest_hex: str) -> bool needs { std.os.Libc } {
+    if digest_hex.len() != 64u64 { return false }
+    let name_raw = std.bytes.of_str(".partition-digest")
+    let flags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let opt: Option<std.os.Fd> = try {
+        Option.Some { value: dir_fd.open_at_bytes(name_raw.view_of(), flags, 0u32)? }
+    } catch {
+        std.os.Errno { .. } => Option.None
+    }
+    let Option.Some { value: fd } = opt else { return false }
+    let raw_fd: i32 = fd.raw
+    defer std.os.close_quiet(move fd)
+    let st_opt: Option<std.sys.CStat> = (try fd.borrow().fstat()).ok()
+    let Option.Some { value: st } = st_opt else { return false }
+    let meta = std.sys.stat_meta(st)
+    if !(meta.kind is std.sys.FileKind.File) || meta.len != 64u64 || !emit_thinlto_owned_by_euid(st) { return false }
+    let Option.Some { value: bytes } = emit_read_fd_exact(raw_fd, 64u64) else { return false }
+    if bytes.len() != 64u64 { return false }
+    for i in 0..64u64 {
+        if bytes[i] != digest_hex.byte(i) { return false }
+    }
+    true
+}
+
+/// Whether `lock_name` under `parent_fd` is the same regular file as `lock_id`, comparing their
+/// `FileId` directly (which includes the device).
+priv fn emit_thinlto_lock_matches(parent_fd: std.os.DirFd, lock_name: str, lock_id: std.sys.FileId) -> bool needs { std.os.Libc } {
+    let raw = std.bytes.of_str(lock_name)
+    let st_opt: Option<std.sys.CStat> = (try parent_fd.fstatat_bytes(raw.view_of(), std.os.AT_SYMLINK_NOFOLLOW)).ok()
+    let Option.Some { value: st } = st_opt else { return false }
+    let meta = std.sys.stat_meta(st)
+    if !(meta.kind is std.sys.FileKind.File) || !emit_thinlto_owned_by_euid(st) { return false }
+    let Option.Some { value: got } = meta.file_id() else { return false }
+    got == lock_id
+}
+
+/// Releases the advisory lock held on `fd`; false on error.
+priv fn emit_thinlto_unlock(fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    try {
+        std.os.flock(fd, std.os.FlockMode.Unlock)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+/// Releases any lock held on `fd` and closes it on an error or cleanup path.
+priv fn emit_thinlto_drop_lock(move fd: std.os.Fd) needs { std.os.Libc } {
+    let _ = emit_thinlto_unlock(fd)
+    std.os.close_quiet(move fd)
+}
+
+/// Outcome of acquiring the shared ThinLTO partition for one link.
+priv enum ThinLtoPrepare {
+    Locked { fd: std.os.Fd }
+    FallbackPerDb
+    DisableCache
+}
+
+/// The host-cache root `<hc>` of a shared partition path `<hc>/thinlto/<leaf>`.
+priv fn emit_thinlto_hc_dir_of(cache_dir: str) -> str {
+    let flavor = std.path.host_flavor()
+    let parent = (try std.path.parent_in(flavor, cache_dir)).ok() ?? ""
+    if parent == "" { return "" }
+    (try std.path.parent_in(flavor, parent)).ok() ?? ""
+}
+
+/// Whether directories `a_path` and `b_path` may be the same real directory. Empty paths
+/// cannot alias and `..` fails closed. Both are opened with symlinks followed: if both open,
+/// compare `Dir` kind and `FileId` (any stat/kind/identity failure fails closed); if either is
+/// `ENOENT`, compare their nearest-resolved paths (`emit_thinlto_resolve_nearest`, failing
+/// closed when either cannot resolve); any other open error fails closed.
+priv fn emit_thinlto_dirs_may_alias(a_path: str, b_path: str) -> bool needs { std.os.Libc } {
+    if a_path == "" || b_path == "" { return false }
+    let flavor = std.path.host_flavor()
+    if emit_thinlto_has_dotdot(flavor, a_path) || emit_thinlto_has_dotdot(flavor, b_path) { return true }
+    let ci = (flavor is std.path.PathFlavor.Windows) || std.os.macos()
+    let a_opt: Option<std.os.DirFd> = try {
+        Option.Some { value: std.os.DirFd.open_dir(a_path)? }
+    } catch {
+        std.os.Errno { code } => {
+            if code != std.os.ENOENT { return true }
+            Option<std.os.DirFd>.None
+        }
+    }
+    let Option.Some { value: a_fd } = a_opt else {
+        let Option.Some { value: ra } = emit_thinlto_resolve_nearest(flavor, a_path) else { return true }
+        let Option.Some { value: rb } = emit_thinlto_resolve_nearest(flavor, b_path) else { return true }
+        return emit_thinlto_path_eq(ci, ra, rb)
+    }
+    defer std.os.DirFd.close_quiet(move a_fd)
+    let b_opt: Option<std.os.DirFd> = try {
+        Option.Some { value: std.os.DirFd.open_dir(b_path)? }
+    } catch {
+        std.os.Errno { code } => {
+            if code != std.os.ENOENT { return true }
+            Option<std.os.DirFd>.None
+        }
+    }
+    let Option.Some { value: b_fd } = b_opt else {
+        let Option.Some { value: ra } = emit_thinlto_resolve_nearest(flavor, a_path) else { return true }
+        let Option.Some { value: rb } = emit_thinlto_resolve_nearest(flavor, b_path) else { return true }
+        return emit_thinlto_path_eq(ci, ra, rb)
+    }
+    defer std.os.DirFd.close_quiet(move b_fd)
+    let sa_opt: Option<std.sys.CStat> = (try a_fd.borrow().fstat()).ok()
+    let sb_opt: Option<std.sys.CStat> = (try b_fd.borrow().fstat()).ok()
+    let Option.Some { value: sta } = sa_opt else { return true }
+    let Option.Some { value: stb } = sb_opt else { return true }
+    let ma = std.sys.stat_meta(sta)
+    let mb = std.sys.stat_meta(stb)
+    if !(ma.kind is std.sys.FileKind.Dir) || !(mb.kind is std.sys.FileKind.Dir) { return true }
+    let Option.Some { value: aid } = ma.file_id() else { return true }
+    let Option.Some { value: bid } = mb.file_id() else { return true }
+    aid == bid
+}
+
+/// Whether root directories `a_root` and `b_root` or their `thinlto` children may alias;
+/// empty roots never alias.
+pub fn emit_thinlto_roots_may_alias(a_root: str, b_root: str) -> bool needs { std.os.Libc } {
+    if a_root == "" || b_root == "" { return false }
+    if emit_thinlto_dirs_may_alias(a_root, b_root) { return true }
+    let flavor = std.path.host_flavor()
+    let a_thin = std.path.join_in(flavor, emit_trim_slash(a_root), "thinlto")
+    let b_thin = std.path.join_in(flavor, emit_trim_slash(b_root), "thinlto")
+    emit_thinlto_dirs_may_alias(a_thin, b_thin)
+}
+
+/// What a shared-root prep failure means for the caller's cache: disable the cache entirely
+/// when `objs_dir` aliases the shared root, else allow the per-DB fallback.
+priv fn emit_thinlto_prepare_fallback(hc_dir: str, objs_dir: str) -> ThinLtoPrepare needs { std.os.Libc } {
+    if emit_thinlto_roots_may_alias(hc_dir, objs_dir) { ThinLtoPrepare.DisableCache } else { ThinLtoPrepare.FallbackPerDb }
+}
+
+/// Opens `canon_path` component-by-component from its root without following any symlinked
+/// ancestor, creating missing intermediate directories (mode 0755) and opening each with
+/// `O_NOFOLLOW | O_DIRECTORY`. Skips repeated separators; refuses an empty path, `.`, `..`,
+/// NUL, and Windows `:` / oversized (`> 32767`-byte) segments, non-`DriveAbs` Windows paths, a
+/// zero-depth root, and any non-`ENOENT` open error (symlink, non-directory, denied).
+priv fn emit_thinlto_open_or_create_dir_chain(flavor: std.path.PathFlavor, canon_path: str) -> Option<std.os.DirFd> needs { std.os.Libc } {
+    if canon_path == "" || emit_thinlto_has_nul(canon_path) { return Option.None }
+    let start: u64 = match flavor {
+        std.path.PathFlavor.Posix => {
+            if !canon_path.starts_with("/") { return Option.None }
+            1u64
+        }
+        std.path.PathFlavor.Windows => {
+            let raw_b = std.bytes.of_str(canon_path)
+            let wp = std.path.parse_win_prefix(raw_b.view_of())
+            if !(wp.kind is std.path.WinPrefixKind.DriveAbs) { return Option.None }
+            wp.root_end
+        }
+    }
+    let root_path: str = match flavor {
+        std.path.PathFlavor.Posix => "/",
+        std.path.PathFlavor.Windows => canon_path[0u64..start].clone(),
+    }
+    let root_opt: Option<std.os.DirFd> = (try std.os.DirFd.open_dir_nofollow(root_path)).ok()
+    let Option.Some { value: cur } = root_opt else { return Option.None }
+    let depth: u64 = 0u64
+    let at: u64 = start
+    while at < canon_path.len {
+        while at < canon_path.len && std.path.is_sep_in(flavor, canon_path.byte(at)) { at = at + 1u64 }
+        if at >= canon_path.len { break }
+        let end: u64 = at
+        while end < canon_path.len && !std.path.is_sep_in(flavor, canon_path.byte(end)) { end = end + 1u64 }
+        let seg = canon_path[at..end].clone()
+        at = end
+        if seg == "."
+            || seg == ".."
+            || ((flavor is std.path.PathFlavor.Windows) && (seg.contains(":") || seg.len > 32767u64))
+        {
+            std.os.DirFd.close_quiet(move cur)
+            return Option.None
+        }
+        let next_opt: Option<std.os.DirFd> = try {
+            Option.Some { value: cur.open_dir_at_nofollow(seg)? }
+        } catch {
+            std.os.Errno { code } => {
+                if code != std.os.ENOENT {
+                    std.os.DirFd.close_quiet(move cur)
+                    return Option.None
+                }
+                Option<std.os.DirFd>.None
+            }
+        }
+        match next_opt {
+            Option.Some { value: next } => {
+                std.os.DirFd.close_quiet(move cur)
+                cur = next
+                depth = depth + 1u64
+            }
+            Option.None => {
+                let sb = std.bytes.of_str(seg)
+                let mk_err: Option<i32> = try {
+                    cur.mkdir_at_bytes(sb.view_of(), 493u32)?
+                    Option<i32>.None
+                } catch {
+                    std.os.Errno { code } => Option<i32>.Some { value: code },
+                }
+                if mk_err is Option.Some { value: code } && code != std.os.EEXIST {
+                    std.os.DirFd.close_quiet(move cur)
+                    return Option.None
+                }
+                let created_opt: Option<std.os.DirFd> = (try cur.open_dir_at_nofollow(seg)).ok()
+                let Option.Some { value: next } = created_opt else {
+                    std.os.DirFd.close_quiet(move cur)
+                    return Option.None
+                }
+                std.os.DirFd.close_quiet(move cur)
+                cur = next
+                depth = depth + 1u64
+            }
+        }
+    }
+    if depth == 0u64 {
+        std.os.DirFd.close_quiet(move cur)
+        return Option.None
+    }
+    Option.Some { value: move cur }
+}
+
+/// Acquires the shared flock for a ThinLTO partition `dir`, creates/repairs its digest and
+/// timestamp under an exclusive flock, and returns the held descriptor (shared lock), a per-DB
+/// fallback, or `DisableCache` when `objs_dir` aliases the shared host-cache root (never write an
+/// unlocked per-DB partition inside the shared tree). All creation/open/cleanup is pinned to the
+/// verified host-cache `hc_fd` (opened/created component-by-component with `O_NOFOLLOW` from
+/// the root after verified POSIX OS aliases, so no symlinked ancestor is followed and no
+/// directory is created through one), `thinlto` parent_fd and partition `dir_fd` (never
+/// pathname `remove_all`), every level is checked against the effective user, forbidden roots
+/// (`norm`/`canon` `hc_dir` and `thinlto` parent) and alias roots are checked before creating
+/// anything, and `objs_dir` is compared against the opened host-cache descriptor so an aliasing
+/// symlink or `<objs>/missing/..` refuses the shared path.
+priv fn emit_thinlto_prepare_shared(dir: str, objs_dir: str, digest_hex: str) -> ThinLtoPrepare needs { std.os.Libc } {
+    let flavor = std.path.host_flavor()
+    if dir != "" && emit_thinlto_has_dotdot(flavor, dir) {
+        return ThinLtoPrepare.DisableCache
+    }
+    if std.os.target() is .Wasm || dir == "" || digest_hex.len() != 64u64 {
+        return emit_thinlto_prepare_fallback(emit_thinlto_hc_dir_of(dir), objs_dir)
+    }
+    let parent = (try std.path.parent_in(flavor, dir)).ok() ?? ""
+    if parent == "" { return emit_thinlto_prepare_fallback("", objs_dir) }
+    let hc_dir = (try std.path.parent_in(flavor, parent)).ok() ?? ""
+    if hc_dir == "" || !emit_thinlto_hc_valid(flavor, hc_dir) {
+        return emit_thinlto_prepare_fallback(hc_dir, objs_dir)
+    }
+    let pbase = (try std.path.file_name_in(flavor, parent)).ok() ?? ""
+    if pbase != "thinlto" { return emit_thinlto_prepare_fallback(hc_dir, objs_dir) }
+    let name = (try std.path.file_name_in(flavor, dir)).ok() ?? ""
+    if !emit_thinlto_leaf_ok(name) { return emit_thinlto_prepare_fallback(hc_dir, objs_dir) }
+
+    let aliases = emit_thinlto_os_aliases(flavor)
+    let norm_hc = std.path.normalize_in(flavor, hc_dir)
+    let canon_hc = emit_thinlto_apply_os_aliases(flavor, norm_hc, aliases)
+    let norm_parent = std.path.join_in(flavor, norm_hc, "thinlto")
+    let canon_parent = std.path.join_in(flavor, canon_hc, "thinlto")
+    let ci = (flavor is std.path.PathFlavor.Windows) || std.os.macos()
+    let forbidden = emit_thinlto_forbidden_env_vars(flavor, aliases)
+    let forbidden_view: [str] = forbidden.view_of()
+    if emit_thinlto_is_forbidden_root_for(flavor, ci, norm_hc, forbidden_view)
+        || emit_thinlto_is_forbidden_root_for(flavor, ci, norm_parent, forbidden_view)
+        || emit_thinlto_is_forbidden_root_for(flavor, ci, canon_hc, forbidden_view)
+        || emit_thinlto_is_forbidden_root_for(flavor, ci, canon_parent, forbidden_view)
+    {
+        return emit_thinlto_prepare_fallback(hc_dir, objs_dir)
+    }
+    if emit_thinlto_roots_may_alias(hc_dir, objs_dir) || emit_thinlto_roots_may_alias(canon_hc, objs_dir) {
+        return ThinLtoPrepare.DisableCache
+    }
+
+    let hc_opt: Option<std.os.DirFd> = emit_thinlto_open_or_create_dir_chain(flavor, canon_hc)
+    let Option.Some { value: hc_fd } = hc_opt else { return emit_thinlto_prepare_fallback(hc_dir, objs_dir) }
+    defer std.os.DirFd.close_quiet(move hc_fd)
+    let hst_opt: Option<std.sys.CStat> = (try hc_fd.borrow().fstat()).ok()
+    let Option.Some { value: hst } = hst_opt else { return ThinLtoPrepare.DisableCache }
+    if !(std.sys.stat_meta(hst).kind is std.sys.FileKind.Dir) || !emit_thinlto_owned_by_euid(hst) {
+        return ThinLtoPrepare.DisableCache
+    }
+    let Option.Some { value: hc_id } = std.sys.stat_meta(hst).file_id() else { return ThinLtoPrepare.DisableCache }
+    if !emit_thinlto_objs_dir_disjoint(hc_id, canon_hc, objs_dir) { return ThinLtoPrepare.DisableCache }
+
+    let thin_raw = std.bytes.of_str("thinlto")
+    let mk_thin_err: Option<i32> = try {
+        hc_fd.mkdir_at_bytes(thin_raw.view_of(), 493u32)?
+        Option<i32>.None
+    } catch {
+        std.os.Errno { code } => Option<i32>.Some { value: code }
+    }
+    if mk_thin_err is Option.Some { value: code } && code != std.os.EEXIST { return ThinLtoPrepare.FallbackPerDb }
+    let parent_opt: Option<std.os.DirFd> = (try hc_fd.open_dir_at_nofollow("thinlto")).ok()
+    let Option.Some { value: parent_fd } = parent_opt else { return ThinLtoPrepare.FallbackPerDb }
+    defer std.os.DirFd.close_quiet(move parent_fd)
+    let pst_opt: Option<std.sys.CStat> = (try parent_fd.borrow().fstat()).ok()
+    let Option.Some { value: pst } = pst_opt else { return ThinLtoPrepare.FallbackPerDb }
+    if !(std.sys.stat_meta(pst).kind is std.sys.FileKind.Dir) || !emit_thinlto_owned_by_euid(pst) {
+        return ThinLtoPrepare.FallbackPerDb
+    }
+
+    let lock_name = "${name}.lock"
+    let lock_raw = std.bytes.of_str(lock_name)
+    let lock_flags: i32 = std.os.O_RDWR | std.os.O_CREAT | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let lock_opt: Option<std.os.Fd> = try {
+        Option.Some { value: parent_fd.open_at_bytes(lock_raw.view_of(), lock_flags, 420u32)? }
+    } catch {
+        std.os.Errno { .. } => Option.None
+    }
+    let Option.Some { value: lock_fd } = lock_opt else { return ThinLtoPrepare.FallbackPerDb }
+    let lst_opt: Option<std.sys.CStat> = (try lock_fd.borrow().fstat()).ok()
+    let Option.Some { value: lst } = lst_opt else {
+        std.os.close_quiet(move lock_fd)
+        return ThinLtoPrepare.FallbackPerDb
+    }
+    let lmeta = std.sys.stat_meta(lst)
+    if !(lmeta.kind is std.sys.FileKind.File) || !emit_thinlto_owned_by_euid(lst) {
+        std.os.close_quiet(move lock_fd)
+        return ThinLtoPrepare.FallbackPerDb
+    }
+    let Option.Some { value: lock_id } = lmeta.file_id() else {
+        std.os.close_quiet(move lock_fd)
+        return ThinLtoPrepare.FallbackPerDb
+    }
+    if !emit_thinlto_flock_blocking(lock_fd, std.os.FlockMode.Shared) {
+        std.os.close_quiet(move lock_fd)
+        return ThinLtoPrepare.FallbackPerDb
+    }
+    if !emit_thinlto_lock_matches(parent_fd, lock_name, lock_id) {
+        emit_thinlto_drop_lock(move lock_fd)
+        return ThinLtoPrepare.FallbackPerDb
+    }
+    match (try parent_fd.open_dir_at_nofollow(name)).ok() {
+        Option.Some { value: fast_fd } => {
+            let fast_ok = emit_thinlto_fd_is_owned_dir(fast_fd)
+                && emit_thinlto_digest_matches_fd(fast_fd, digest_hex)
+                && (emit_thinlto_timestamp_state(fast_fd) is ThinLtoTimestamp.Fresh)
+                && emit_thinlto_dir_matches_path(parent_fd, parent)
+                && emit_thinlto_dir_matches_path(fast_fd, dir)
+            std.os.DirFd.close_quiet(move fast_fd)
+            if fast_ok { return ThinLtoPrepare.Locked { fd: move lock_fd } }
+        }
+        Option.None => {}
+    }
+    // Windows LockFileEx cannot upgrade a held handle from Shared to Exclusive, so release first.
+    if !emit_thinlto_unlock(lock_fd) {
+        std.os.close_quiet(move lock_fd)
+        return ThinLtoPrepare.FallbackPerDb
+    }
+    if !emit_thinlto_flock_blocking(lock_fd, std.os.FlockMode.Exclusive) {
+        std.os.close_quiet(move lock_fd)
+        return ThinLtoPrepare.FallbackPerDb
+    }
+    if !emit_thinlto_lock_matches(parent_fd, lock_name, lock_id) {
+        emit_thinlto_drop_lock(move lock_fd)
+        return ThinLtoPrepare.FallbackPerDb
+    }
+    let name_raw = std.bytes.of_str(name)
+    let mk_err: Option<i32> = try {
+        parent_fd.mkdir_at_bytes(name_raw.view_of(), 493u32)?
+        Option<i32>.None
+    } catch {
+        std.os.Errno { code } => Option<i32>.Some { value: code }
+    }
+    if mk_err is Option.None {
+        let dir_opt: Option<std.os.DirFd> = (try parent_fd.open_dir_at_nofollow(name)).ok()
+        let Option.Some { value: dir_fd } = dir_opt else {
+            emit_thinlto_unlink_quiet(parent_fd, name, std.os.AT_REMOVEDIR)
+            emit_thinlto_drop_lock(move lock_fd)
+            return ThinLtoPrepare.FallbackPerDb
+        }
+        let base_ok = emit_thinlto_fd_is_owned_dir(dir_fd)
+            && emit_thinlto_dir_matches_path(parent_fd, parent)
+            && emit_thinlto_dir_matches_path(dir_fd, dir)
+        if !base_ok {
+            std.os.DirFd.close_quiet(move dir_fd)
+            emit_thinlto_unlink_quiet(parent_fd, name, std.os.AT_REMOVEDIR)
+            emit_thinlto_drop_lock(move lock_fd)
+            return ThinLtoPrepare.FallbackPerDb
+        }
+        let dig_bytes = std.bytes.of_str(digest_hex)
+        if !emit_thinlto_write_file_at(dir_fd, ".partition-digest", dig_bytes.view_of(), false) {
+            emit_thinlto_unlink_quiet(dir_fd, ".partition-digest", 0)
+            std.os.DirFd.close_quiet(move dir_fd)
+            emit_thinlto_unlink_quiet(parent_fd, name, std.os.AT_REMOVEDIR)
+            emit_thinlto_drop_lock(move lock_fd)
+            return ThinLtoPrepare.FallbackPerDb
+        }
+        let ts_bytes: [u8] = []
+        if !emit_thinlto_write_file_at(dir_fd, "llvmcache.timestamp", ts_bytes, false) {
+            emit_thinlto_unlink_quiet(dir_fd, ".partition-digest", 0)
+            emit_thinlto_unlink_quiet(dir_fd, "llvmcache.timestamp", 0)
+            std.os.DirFd.close_quiet(move dir_fd)
+            emit_thinlto_unlink_quiet(parent_fd, name, std.os.AT_REMOVEDIR)
+            emit_thinlto_drop_lock(move lock_fd)
+            return ThinLtoPrepare.FallbackPerDb
+        }
+        let created_ok = emit_thinlto_digest_matches_fd(dir_fd, digest_hex) && (emit_thinlto_timestamp_state(dir_fd) is ThinLtoTimestamp.Fresh)
+        if !created_ok {
+            emit_thinlto_unlink_quiet(dir_fd, ".partition-digest", 0)
+            emit_thinlto_unlink_quiet(dir_fd, "llvmcache.timestamp", 0)
+            std.os.DirFd.close_quiet(move dir_fd)
+            emit_thinlto_unlink_quiet(parent_fd, name, std.os.AT_REMOVEDIR)
+            emit_thinlto_drop_lock(move lock_fd)
+            return ThinLtoPrepare.FallbackPerDb
+        }
+        std.os.DirFd.close_quiet(move dir_fd)
+    } else {
+        let code: i32 = mk_err ?? 0
+        if code != std.os.EEXIST {
+            emit_thinlto_drop_lock(move lock_fd)
+            return ThinLtoPrepare.FallbackPerDb
+        }
+        let dir_opt: Option<std.os.DirFd> = (try parent_fd.open_dir_at_nofollow(name)).ok()
+        let Option.Some { value: dir_fd } = dir_opt else {
+            emit_thinlto_drop_lock(move lock_fd)
+            return ThinLtoPrepare.FallbackPerDb
+        }
+        let existing_ok = emit_thinlto_fd_is_owned_dir(dir_fd) && emit_thinlto_digest_matches_fd(dir_fd, digest_hex)
+        if !existing_ok {
+            std.os.DirFd.close_quiet(move dir_fd)
+            emit_thinlto_drop_lock(move lock_fd)
+            return ThinLtoPrepare.FallbackPerDb
+        }
+        match emit_thinlto_timestamp_state(dir_fd) {
+            ThinLtoTimestamp.Fresh => ()
+            ThinLtoTimestamp.Invalid => {
+                std.os.DirFd.close_quiet(move dir_fd)
+                emit_thinlto_drop_lock(move lock_fd)
+                return ThinLtoPrepare.FallbackPerDb
+            }
+            ThinLtoTimestamp.Refreshable => {
+                let ts_bytes: [u8] = []
+                if !emit_thinlto_write_file_at(dir_fd, "llvmcache.timestamp", ts_bytes, true)
+                    || !(emit_thinlto_timestamp_state(dir_fd) is ThinLtoTimestamp.Fresh)
+                {
+                    std.os.DirFd.close_quiet(move dir_fd)
+                    emit_thinlto_drop_lock(move lock_fd)
+                    return ThinLtoPrepare.FallbackPerDb
+                }
+            }
+        }
+        std.os.DirFd.close_quiet(move dir_fd)
+    }
+    // Release Exclusive before retaking Shared for the same Windows LockFileEx reason.
+    if !emit_thinlto_unlock(lock_fd) {
+        std.os.close_quiet(move lock_fd)
+        return ThinLtoPrepare.FallbackPerDb
+    }
+    if !emit_thinlto_flock_blocking(lock_fd, std.os.FlockMode.Shared) {
+        std.os.close_quiet(move lock_fd)
+        return ThinLtoPrepare.FallbackPerDb
+    }
+    if !emit_thinlto_lock_matches(parent_fd, lock_name, lock_id) {
+        emit_thinlto_drop_lock(move lock_fd)
+        return ThinLtoPrepare.FallbackPerDb
+    }
+    let final_opt: Option<std.os.DirFd> = (try parent_fd.open_dir_at_nofollow(name)).ok()
+    let Option.Some { value: final_fd } = final_opt else {
+        emit_thinlto_drop_lock(move lock_fd)
+        return ThinLtoPrepare.FallbackPerDb
+    }
+    let final_ok = emit_thinlto_fd_is_owned_dir(final_fd)
+        && emit_thinlto_digest_matches_fd(final_fd, digest_hex)
+        && (emit_thinlto_timestamp_state(final_fd) is ThinLtoTimestamp.Fresh)
+        && emit_thinlto_dir_matches_path(parent_fd, parent)
+        && emit_thinlto_dir_matches_path(final_fd, dir)
+    std.os.DirFd.close_quiet(move final_fd)
+    if !final_ok {
+        emit_thinlto_drop_lock(move lock_fd)
+        return ThinLtoPrepare.FallbackPerDb
+    }
+    ThinLtoPrepare.Locked { fd: move lock_fd }
+}
+
+/// Whether `name` is one path component an object directory may hold: not empty, not `.` or `..`,
+/// and no separator or NUL on any host (`/` and `\`, and `:` so a Windows drive or stream cannot
+/// prefix it). A receipt or cache header naming anything else is a miss — joined onto an object
+/// directory it would reach outside it.
+priv fn emit_obj_name_ok(name: str) -> bool {
+    if name == "" || name == "." || name == ".." { return false }
+    for i: u64 in 0..name.len {
+        let b = name.byte(i)
+        if b == 47u8 || b == 92u8 || b == 58u8 || b == 0u8 { break false }
+    } else { true }
+}
+
+/// Resolve one verified regular backing object named `name` inside `backing_objs`, refusing
+/// `remarks`, empty directories, unsafe filenames (`emit_obj_name_ok`), symlinks (`O_NOFOLLOW`),
+/// directories, empty files, and oversized objects (`> EMIT_MAX_OBJ_BYTES`). Returns `None` when
+/// `local` (when non-empty) already exists as a regular non-empty file or the entry is absent.
+priv fn emit_backing_obj(local: str, name: str, backing_objs: Option<str>, remarks: bool) -> Option<str> needs { std.os.Libc } {
+    if remarks { return Option.None }
+    let Option.Some { value: dir } = backing_objs else { return Option.None }
+    if std.text.trim(dir) == "" { return Option.None }
+    if local != "" && emit_regular_file_present(local, true) { return Option.None }
+    if !emit_obj_name_ok(name) { return Option.None }
+    let path = std.path.join_in(std.path.host_flavor(), dir, name)
+    if emit_regular_obj_present(path) { Option.Some { value: path } } else { Option.None }
+}

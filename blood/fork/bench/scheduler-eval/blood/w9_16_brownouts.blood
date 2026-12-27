@@ -1,0 +1,461 @@
+/// Brownout benchmarks w9..w16 (real-world failure modes & saturation cliffs).
+/// Each workload follows `common.blood` conventions (`spin`, `mix`, `fold`, `Tally`, `pct`, `Mark`).
+namespace bench.sched;
+
+@overflow(wrap)
+fn bitrev12(x: u64) -> u64 {
+    let v = x & 0xFFFu64
+    let r: u64 = 0
+    for _i in 0..12 {
+        r = (r << 1) | (v & 1)
+        v = v >> 1
+    }
+    r
+}
+
+fn add_to(tally: std.sync.Mutex<Tally>, v: u64) {
+    tally.with(|mut t: Tally| { t = t.add(v) })
+}
+
+fn spin_locked(m: std.sync.Mutex<u64>, seed: u64, steps: u64) -> u64 {
+    m.with(|mut x: u64| -> u64 { x = spin(seed, steps); x })
+}
+
+fn sleep_ns(ns: u64) {
+    if ns == 0 { return }
+    let f = std.sync.WaitFlag.new()
+    let _ = f.wait_timeout(ns)
+    f.close()
+}
+
+/// w9: dead connection pool. Fork `n` RPCs waiting on an empty cap-128 credit channel; after 100 ms,
+/// fork a reconnect callback on the same scheduler supplying `n` credits. External 2 s watchdog
+/// reports `status=TIMEOUT` if the pool cannot run the reconnect callback (e.g. `n >= POOL_SLOTS`).
+pub fn w9_dead_conn_pool(n: u64, head: str) -> str needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Process, CpuClock } {
+    let credits = std.sync.Channel.new<u64>(128)
+    let done = std.sync.WaitFlag.new()
+    let completed = std.sync.Atomic.new<u64>(0)
+    let mark = Mark.begin()
+    let recover_ns: u64 = 0
+    let checksum: u64 = 0
+    let t_rec_start = std.sync.Atomic.new<u64>(0)
+    let t_rec_end = std.sync.Atomic.new<u64>(0)
+    let tally = std.sync.Mutex.new<Tally>(Tally { sum: 0, xor: 0, count: 0 })
+    scope {
+        let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(n + 1)
+        for i in 0..n {
+            let j: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let c = credits.recv() ?? 0
+                let v = if c != 0 { spin(i + 1, 4096) } else { 0 }
+                add_to(tally, v)
+                let k = completed.fetch_add(1, .AcqRel) + 1
+                if k == n {
+                    t_rec_end.store(std.perf.now_ns(), .Release)
+                    done.notify_all()
+                }
+            }
+            jobs.push_linear(move j)
+        }
+        std.sys.Clock.sleep(std.time.nanos(100_000_000))
+        t_rec_start.store(std.perf.now_ns(), .Release)
+        let rec: std.tasks.Task<(), std.tasks.NoError> = fork {
+            for i in 0..n {
+                let _ = credits.send(i + 1)
+            }
+        }
+        jobs.push_linear(move rec)
+        let ok = done.wait_timeout(2_000_000_000)
+        if !ok {
+            let comp = completed.load(.Acquire)
+            let took = mark.end()
+            emit("$head width=${std.tasks.Tasks.width()} status=TIMEOUT rpcs=$n completed=$comp ${took.fields()} checksum=0")
+            std.sys.Process.exit(3)
+        }
+        for j in move jobs { let _ = std.tasks.Task.join(move j) }
+    }
+    let took = mark.end()
+    let rs = t_rec_start.load(.Acquire)
+    let re = t_rec_end.load(.Acquire)
+    recover_ns = if re > rs { re - rs } else { 0 }
+    tally.with(|mut t: Tally| { checksum = t.checksum() })
+    let _ = std.sync.Mutex.into_inner<Tally>(move tally)
+    let _ = std.sync.Atomic.into_inner<u64>(move completed)
+    let _ = std.sync.Atomic.into_inner<u64>(move t_rec_start)
+    let _ = std.sync.Atomic.into_inner<u64>(move t_rec_end)
+    done.close()
+    credits.release()
+    "status=OK rpcs=$n completed=$n recover_ns=$recover_ns ${took.fields()} checksum=$checksum"
+}
+
+/// w10: Kubernetes pids.max cliff (run under cgroup `cpu.max=50000 100000`, `pids.max=128..512`).
+/// 1 warmup wave + 64 waves of 512 compute jobs (`spin(i, 8192)`).
+pub fn w10_pids_cliff(waves: u64) -> str needs { std.tasks.Tasks, CpuClock } {
+    let per_wave: u64 = 512
+    // Warmup wave (1)
+    let warm: u64 = scope {
+        let jobs: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.with_capacity(per_wave)
+        for i in 0..per_wave {
+            let j: std.tasks.Task<u64, std.tasks.NoError> = fork { spin(i + 1, 8192) }
+            jobs.push_linear(move j)
+        }
+        let a: u64 = 0
+        for j in move jobs { a = fold(a, j.join_ok()) }
+        a
+    }
+    let lats: Vec<u64> = Vec.with_capacity(waves)
+    let acc: u64 = warm
+    let mark = Mark.begin()
+    for w in 0..waves {
+        let t0 = std.perf.now_ns()
+        let wa: u64 = scope {
+            let jobs: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.with_capacity(per_wave)
+            for i in 0..per_wave {
+                let id = (w + 1) * per_wave + i + 1
+                let j: std.tasks.Task<u64, std.tasks.NoError> = fork { spin(id, 8192) }
+                jobs.push_linear(move j)
+            }
+            let a: u64 = 0
+            for j in move jobs { a = fold(a, j.join_ok()) }
+            a
+        }
+        lats.push(std.perf.now_ns() - t0)
+        acc = fold(acc, wa)
+    }
+    let took = mark.end()
+    lats.sort()
+    "waves=$waves jobs=${waves * per_wave} wave_p50_ns=${pct(lats, 50)} wave_p99_ns=${pct(lats, 99)} wave_max_ns=${lats[lats.len() - 1]} ${took.fields()} checksum=$acc"
+}
+
+/// w11: cancelled agents blocking on full cap-8 output queue; cancelled at 10 ms, reaper closes
+/// channel at 250 ms on an independent reaper task. Measures cancel-to-scope-exit latency.
+pub fn w11_cancelled_agents(rounds: u64) -> str needs { std.tasks.Tasks, CpuClock } {
+    let lats: Vec<u64> = Vec.with_capacity(rounds)
+    let acc: u64 = 0
+    let mark = Mark.begin()
+    for r in 0..rounds {
+        let ch = std.sync.Channel.new<u64>(8)
+        for k in 0..8 { let _ = ch.try_send(r * 1000 + k + 1) }
+        let tally = std.sync.Mutex.new<Tally>(Tally { sum: 0, xor: 0, count: 0 })
+        // Spawn transport reaper on PoolTasks (parked senders release P via park_point).
+        let round_sum: u64 = provide { std.tasks.PoolTasks } {
+            scope {
+                let reaper: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    sleep_ns(250_000_000)
+                    ch.close()
+                }
+                let t_cancel: u64 = 0
+                let t_exit: u64 = 0
+                provide { std.tasks.PoolTasks } {
+                    scope {
+                        let tok = std.tasks.scope_token()
+                        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(24)
+                        for i in 0..24 {
+                            let j: std.tasks.Task<(), std.tasks.NoError> = fork {
+                                let v = spin(r * 100 + i + 1, 16_384)
+                                match ch.send(v) {
+                                    .Ok => (),
+                                    .Err(_) => { add_to(tally, v) }
+                                }
+                            }
+                            workers.push_linear(move j)
+                        }
+                        sleep_ns(10_000_000)
+                        t_cancel = std.perf.now_ns()
+                        tok.cancel()
+                        for j in move workers { let _ = std.tasks.Task.join(move j) }
+                    }
+                    t_exit = std.perf.now_ns()
+                }
+                let dt = if t_exit > t_cancel { t_exit - t_cancel } else { 0 }
+                let _ = std.tasks.Task.join(move reaper)
+                dt
+            }
+        }
+        lats.push(round_sum)
+        let drained: Vec<u64> = Vec.new()
+        let _ = ch.drain(mut drained)
+        tally.with(|mut t: Tally| {
+            for v in drained { t = t.add(v) }
+            acc = fold(acc, t.checksum())
+        })
+        let _ = std.sync.Mutex.into_inner<Tally>(move tally)
+        ch.release()
+    }
+    let took = mark.end()
+    lats.sort()
+    "rounds=$rounds cancel_p50_ns=${pct(lats, 50)} cancel_p99_ns=${pct(lats, 99)} cancel_max_ns=${lats[lats.len() - 1]} ${took.fields()} checksum=$acc"
+}
+
+/// w12: fork turns into a blocking syscall (caller-runs backpressure). Coordinator submits `n` jobs
+/// (default 8192; control 2048); every 32nd runs 300k steps, others 8192. Checks control gap every 32
+/// submissions and counts how many jobs ran inline on the producer thread *before* submitting finished.
+pub fn w12_fork_caller_runs(n: u64, waves: u64) -> str needs { std.tasks.Tasks, CpuClock } {
+    let prod_tid = std.perf.thread_id()
+    let submitting = std.sync.Atomic.new<u32>(0)
+    let inline_runs = std.sync.Atomic.new<u64>(0)
+    let sub_lats: Vec<u64> = Vec.with_capacity(waves * n)
+    let gaps: Vec<u64> = Vec.with_capacity(waves * (n / 32 + 1))
+    let acc: u64 = 0
+    let mark = Mark.begin()
+    for w in 0..waves {
+        let wa: u64 = scope {
+            let jobs: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.with_capacity(n)
+            submitting.store(1, .Release)
+            let last_ctl = std.perf.now_ns()
+            for i in 0..n {
+                let steps: u64 = if (i & 31) == 0 { 300_000 } else { 8192 }
+                let seed = w * 100_000 + i + 1
+                let ts = std.perf.now_ns()
+                let j: std.tasks.Task<u64, std.tasks.NoError> = fork {
+                    if submitting.load(.Acquire) != 0 && std.perf.thread_id() == prod_tid {
+                        let _ = inline_runs.fetch_add(1, .Relaxed)
+                    }
+                    spin(seed, steps)
+                }
+                sub_lats.push(std.perf.now_ns() - ts)
+                jobs.push_linear(move j)
+                if (i & 31) == 31 {
+                    let now = std.perf.now_ns()
+                    gaps.push(now - last_ctl)
+                    last_ctl = now
+                }
+            }
+            submitting.store(0, .Release)
+            let a: u64 = 0
+            for j in move jobs { a = fold(a, j.join_ok()) }
+            a
+        }
+        acc = fold(acc, wa)
+    }
+    let took = mark.end()
+    let inl = std.sync.Atomic.into_inner<u64>(move inline_runs)
+    let _ = std.sync.Atomic.into_inner<u32>(move submitting)
+    sub_lats.sort()
+    gaps.sort()
+    "n=$n waves=$waves inline_runs=$inl sub_p99_ns=${pct(sub_lats, 99)} sub_max_ns=${sub_lats[sub_lats.len() - 1]} gap_p99_ns=${pct(gaps, 99)} gap_max_ns=${gaps[gaps.len() - 1]} ${took.fields()} checksum=$acc"
+}
+
+/// w13: four locked shards black out the server. 4 independent Mutex-guarded rebuilds (`spin` 24M)
+/// run concurrently; after 5 ms, 64 independent health RPCs (`spin` 1024) arrive every 1 ms.
+pub fn w13_locked_shards(use_lock: bool, rounds: u64) -> str needs { std.tasks.Tasks, CpuClock } {
+    let m0 = std.sync.Mutex.new<u64>(0)
+    let m1 = std.sync.Mutex.new<u64>(0)
+    let m2 = std.sync.Mutex.new<u64>(0)
+    let m3 = std.sync.Mutex.new<u64>(0)
+    let lats: Vec<u64> = Vec.with_capacity(rounds * 64)
+    let acc: u64 = 0
+    let mark = Mark.begin()
+    for r in 0..rounds {
+        let base = r * 100
+        let ra: u64 = scope {
+            let s0: std.tasks.Task<u64, std.tasks.NoError> = fork {
+                if use_lock { spin_locked(m0, base + 1, 24_000_000) } else { spin(base + 1, 24_000_000) }
+            }
+            let s1: std.tasks.Task<u64, std.tasks.NoError> = fork {
+                if use_lock { spin_locked(m1, base + 2, 24_000_000) } else { spin(base + 2, 24_000_000) }
+            }
+            let s2: std.tasks.Task<u64, std.tasks.NoError> = fork {
+                if use_lock { spin_locked(m2, base + 3, 24_000_000) } else { spin(base + 3, 24_000_000) }
+            }
+            let s3: std.tasks.Task<u64, std.tasks.NoError> = fork {
+                if use_lock { spin_locked(m3, base + 4, 24_000_000) } else { spin(base + 4, 24_000_000) }
+            }
+            let epoch = std.perf.now_ns() + 5_000_000
+            let probes: Vec<std.tasks.Task<(u64, u64), std.tasks.NoError>> = Vec.with_capacity(64)
+            for k in 0..64 {
+                let due = epoch + k * 1_000_000
+                let now = std.perf.now_ns()
+                if now < due { sleep_ns(due - now) }
+                let seed = base + 10 + k
+                let p: std.tasks.Task<(u64, u64), std.tasks.NoError> = fork {
+                    let v = spin(seed, 1024)
+                    let done = std.perf.now_ns()
+                    (v, if done > due { done - due } else { 0 })
+                }
+                probes.push_linear(move p)
+            }
+            let a = fold(fold(fold(s0.join_ok(), s1.join_ok()), s2.join_ok()), s3.join_ok())
+            for p in move probes {
+                let (v, lat) = p.join_ok()
+                lats.push(lat)
+                a = fold(a, v)
+            }
+            a
+        }
+        acc = fold(acc, ra)
+    }
+    let took = mark.end()
+    let _ = std.sync.Mutex.into_inner<u64>(move m0)
+    let _ = std.sync.Mutex.into_inner<u64>(move m1)
+    let _ = std.sync.Mutex.into_inner<u64>(move m2)
+    let _ = std.sync.Mutex.into_inner<u64>(move m3)
+    lats.sort()
+    let mode = if use_lock { "lock" } else { "nolock" }
+    "mode=$mode rounds=$rounds health_p50_ns=${pct(lats, 50)} health_p99_ns=${pct(lats, 99)} blackout_max_ns=${lats[lats.len() - 1]} ${took.fields()} checksum=$acc"
+}
+
+/// w14: cache-fill wakequake. 48 subscribers await 1 shared WaitFlag (or 12 staggered groups of 4);
+/// on notify_all, each immediately decodes `spin(i, 2_000_000)`. Measures time to first 4 responses.
+pub fn w14_wakequake(waves: u64) -> str needs { std.tasks.Tasks, CpuClock } {
+    let first4: Vec<u64> = Vec.with_capacity(waves)
+    let w_lats: Vec<u64> = Vec.with_capacity(waves)
+    let acc: u64 = 0
+    let mark = Mark.begin()
+    for w in 0..waves {
+        let gate = std.sync.WaitFlag.new()
+        let count = std.sync.Atomic.new<u64>(0)
+        let t_4th = std.sync.Atomic.new<u64>(0)
+        let t_go = std.sync.Atomic.new<u64>(0)
+        let wa: u64 = scope {
+            let subs: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.with_capacity(48)
+            for i in 0..48 {
+                let seed = w * 100 + i + 1
+                let j: std.tasks.Task<u64, std.tasks.NoError> = fork {
+                    let _ = gate.wait_timeout(10_000_000_000)
+                    let v = spin(seed, 2_000_000)
+                    let k = count.fetch_add(1, .AcqRel) + 1
+                    if k == 4 { t_4th.store(std.perf.now_ns(), .Release) }
+                    v
+                }
+                subs.push_linear(move j)
+            }
+            sleep_ns(15_000_000)
+            t_go.store(std.perf.now_ns(), .Release)
+            gate.notify_all()
+            let a: u64 = 0
+            for j in move subs { a = fold(a, j.join_ok()) }
+            a
+        }
+        let go = std.sync.Atomic.into_inner<u64>(move t_go)
+        let f4 = std.sync.Atomic.into_inner<u64>(move t_4th)
+        let done = std.perf.now_ns()
+        first4.push(if f4 > go { f4 - go } else { 0 })
+        w_lats.push(if done > go { done - go } else { 0 })
+        let _ = std.sync.Atomic.into_inner<u64>(move count)
+        gate.close()
+        acc = fold(acc, wa)
+    }
+    let took = mark.end()
+    first4.sort()
+    w_lats.sort()
+    "waves=$waves subs=48 first4_p50_ns=${pct(first4, 50)} first4_p99_ns=${pct(first4, 99)} wave_p99_ns=${pct(w_lats, 99)} ${took.fields()} checksum=$acc"
+}
+
+/// w15: quadratic join trap. Fork 4,096 tasks (`spin(i, 256)`), join in `fifo`, `rev`, or `bitrev`
+/// order over `waves` waves. Uses O(1) swap-remove index mapping so task-vector lookup isn't quadratic.
+pub fn w15_join_order(order: str, waves: u64) -> str needs { std.tasks.Tasks, CpuClock } {
+    let n: u64 = 4096
+    let w_lats: Vec<u64> = Vec.with_capacity(waves)
+    let j_lats: Vec<u64> = Vec.with_capacity(waves * n)
+    let acc: u64 = 0
+    let mark = Mark.begin()
+    for w in 0..waves {
+        let t0 = std.perf.now_ns()
+        let wa: u64 = scope {
+            let jobs: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.with_capacity(n)
+            for i in 0..n {
+                let seed = w * n + i + 1
+                let j: std.tasks.Task<u64, std.tasks.NoError> = fork { spin(seed, 256) }
+                jobs.push_linear(move j)
+            }
+            let a: u64 = 0
+            if order == "fifo" {
+                for j in move jobs {
+                    let tj = std.perf.now_ns()
+                    a = fold(a, j.join_ok())
+                    j_lats.push(std.perf.now_ns() - tj)
+                }
+            } else if order == "rev" {
+                while jobs.len() > 0 {
+                    let tj = std.perf.now_ns()
+                    let j = try { jobs.swap_remove(jobs.len() - 1)? } catch { std.NotFound {} => break }
+                    a = fold(a, j.join_ok())
+                    j_lats.push(std.perf.now_ns() - tj)
+                }
+                for j in move jobs { let _ = std.tasks.Task.join(move j) }
+            } else {
+                let pos_of: Vec<u64> = Vec.with_capacity(n)
+                let id_at: Vec<u64> = Vec.with_capacity(n)
+                for i in 0..n { pos_of.push(i); id_at.push(i) }
+                for k in 0..n {
+                    let orig = bitrev12(k)
+                    let s = pos_of[orig]
+                    let last = jobs.len() - 1
+                    let last_id = id_at[last]
+                    let tj = std.perf.now_ns()
+                    let j = try { jobs.swap_remove(s)? } catch { std.NotFound {} => break }
+                    if s < last {
+                        id_at[s] = last_id
+                        pos_of[last_id] = s
+                    }
+                    id_at.truncate(last)
+                    a = fold(a, j.join_ok())
+                    j_lats.push(std.perf.now_ns() - tj)
+                }
+                for j in move jobs { let _ = std.tasks.Task.join(move j) }
+            }
+            a
+        }
+        w_lats.push(std.perf.now_ns() - t0)
+        acc = fold(acc, wa)
+    }
+    let took = mark.end()
+    w_lats.sort()
+    j_lats.sort()
+    "order=$order waves=$waves n=$n wave_p50_ns=${pct(w_lats, 50)} wave_p99_ns=${pct(w_lats, 99)} join_p99_ns=${pct(j_lats, 99)} ${took.fields()} checksum=$acc"
+}
+
+/// w16: one flush permanently poisons the Vyukov ring fast path. 3 producers, 1 consumer, cap-1024
+/// channel, 10 epochs of 65,536 messages per producer. Between epochs 3 and 4, preload 1,024 items
+/// and call `ch.drain` (or consume individually in `control`). Compares median post/pre epoch time.
+pub fn w16_drain_poison(do_drain: bool) -> str needs { std.tasks.Tasks, CpuClock } {
+    let ch = std.sync.Channel.new<u64>(1024)
+    let per_prod: u64 = 65_536
+    let epochs: u64 = 10
+    let pre: Vec<u64> = Vec.with_capacity(4)
+    let post: Vec<u64> = Vec.with_capacity(6)
+    let tally = Tally { sum: 0, xor: 0, count: 0 }
+    let mark = Mark.begin()
+    for ep in 0..epochs {
+        if ep == 4 {
+            for k in 0..1024 { let _ = ch.try_send(mix(0xBEEF0000 + k)) }
+            if do_drain {
+                let buf: Vec<u64> = Vec.with_capacity(1024)
+                let _ = ch.drain(mut buf)
+                for v in buf { tally = tally.add(v) }
+            } else {
+                for _k in 0..1024 { tally = tally.add(ch.recv() ?? 0) }
+            }
+        }
+        let t0 = std.perf.now_ns()
+        let ep_t: Tally = scope {
+            let prods: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(3)
+            for p in 0..3 {
+                let base = ep * 1_000_000 + p * per_prod + 1
+                let j: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    for i in 0..per_prod { let _ = ch.send(mix(base + i)) }
+                }
+                prods.push_linear(move j)
+            }
+            let ct = Tally { sum: 0, xor: 0, count: 0 }
+            for _i in 0..(per_prod * 3) {
+                ct = ct.add(ch.recv() ?? 0)
+            }
+            for j in move prods { let _ = std.tasks.Task.join(move j) }
+            ct
+        }
+        let dt = std.perf.now_ns() - t0
+        if ep >= 1 && ep <= 3 { pre.push(dt) }
+        if ep >= 4 { post.push(dt) }
+        tally = tally.merge(ep_t)
+    }
+    let took = mark.end()
+    ch.release()
+    pre.sort()
+    post.sort()
+    let pre_med = pre[pre.len() / 2]
+    let post_med = post[post.len() / 2]
+    let ratio_x1000: u64 = if pre_med > 0 { (post_med * 1000) / pre_med } else { 0 }
+    let mode = if do_drain { "drain" } else { "control" }
+    "mode=$mode epochs=$epochs pre_ns=$pre_med post_ns=$post_med ratio_x1000=$ratio_x1000 ${took.fields()} checksum=${tally.checksum()}"
+}

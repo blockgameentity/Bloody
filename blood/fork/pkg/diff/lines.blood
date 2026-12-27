@@ -1,0 +1,549 @@
+namespace diff
+
+/// A file split into lines. `starts[i]` is line `i`'s first byte and `starts[n]` is the file's
+/// length, so line `i` is `[starts[i], starts[i + 1])` and its trailing `\n`, when it has one, is
+/// part of the line. A last line without a newline therefore stays different from the same text
+/// with one, which is what `diff` reports.
+pub struct Lines {
+    priv starts: Vec<u64>
+    /// Each line's word-wise FNV-1a hash: a filter, never the answer. `same` always confirms a
+    /// match against the bytes, so a collision can cost work but can never make two lines equal.
+    priv hashes: Vec<u64>
+}
+
+@inline(always)
+pub fn Lines.len(l: Lines) -> u64 {
+    l.hashes.len()
+}
+
+/// Inline byte-slice equality with overlapping `u8x32` fast path for 33..64-byte lines
+/// (covering typical source lines without an out-of-line call to `common_prefix_len_long`).
+@inline(always)
+@overflow(wrap)
+priv fn bytes_eq_inline(a: [u8], b: [u8]) -> bool {
+    let n = a.len
+    if n != b.len { return false }
+    if n <= 32 {
+        if n >= 8 {
+            let d = (std.bytes.load_u64_le(a, 0) ^ std.bytes.load_u64_le(b, 0))
+                | (std.bytes.load_u64_le(a, n - 8) ^ std.bytes.load_u64_le(b, n - 8))
+            if d != 0 || n <= 16 { return d == 0 }
+            return ((std.bytes.load_u64_le(a, 8) ^ std.bytes.load_u64_le(b, 8))
+                | (std.bytes.load_u64_le(a, n - 16) ^ std.bytes.load_u64_le(b, n - 16))) == 0
+        }
+        if n >= 4 {
+            return ((std.bytes.load_u32_le(a, 0) ^ std.bytes.load_u32_le(b, 0))
+                | (std.bytes.load_u32_le(a, n - 4) ^ std.bytes.load_u32_le(b, n - 4))) == 0u32
+        }
+        if n == 0 { return true }
+        return ((a[0] ^ b[0]) | (a[n >> 1] ^ b[n >> 1]) | (a[n - 1] ^ b[n - 1])) == 0
+    }
+    if n <= 64 {
+        let m0 = std.simd.u8x32.load(a, 0) != std.simd.u8x32.load(b, 0)
+        let m1 = std.simd.u8x32.load(a, n - 32) != std.simd.u8x32.load(b, n - 32)
+        return !(m0 | m1).any()
+    }
+    std.bytes.common_prefix_len(a, b) == n
+}
+
+/// Byte-level equality for two lines whose hashes already match.
+@inline(always)
+priv fn same_bytes(l: Lines, a: [u8], i: u64, other: Lines, b: [u8], j: u64) -> bool {
+    let sa = l.starts[i]
+    let ea = l.starts[i + 1]
+    let sb = other.starts[j]
+    let eb = other.starts[j + 1]
+    ea - sa == eb - sb && bytes_eq_inline(a[sa..ea], b[sb..eb])
+}
+
+/// Whether line `i` of `l` is byte-identical to line `j` of `other`.
+@inline
+pub fn Lines.same(l: Lines, a: [u8], i: u64, other: Lines, b: [u8], j: u64) -> bool {
+    l.hashes[i] == other.hashes[j] && same_bytes(l, a, i, other, b, j)
+}
+
+/// The 64-bit FNV-1a offset basis and prime, the one pair every line hash in this package uses.
+pub const FNV_OFFSET: u64 = std.hash.FNV_BASIS
+pub const FNV_PRIME: u64 = std.hash.FNV_PRIME
+
+/// Fast word-wise filter hash with overlapping tail reads; `same` / `eq` always confirm bytes.
+/// Uses a single multiplier constant (`HASH_MIX`) and a branch-lean 16..64-byte path to avoid
+/// spilling constants in `hashed` / `split_lines`.
+@inline(always)
+@overflow(wrap)
+priv fn hash_line(d: [u8]) -> u64 {
+    let n = d.len
+    let h: u64 = FNV_OFFSET ^ n
+    if n >= 16 {
+        let i: u64 = 0
+        let limit = n - 16
+        while i < limit {
+            let a = std.bytes.load_u64_le(d, i)
+            let b = std.bytes.load_u64_le(d, i + 8)
+            h = (h ^ a ^ b.rotate_left(29)).wrapping_mul(HASH_MIX)
+            i += 16
+        }
+        let a = std.bytes.load_u64_le(d, limit)
+        let b = std.bytes.load_u64_le(d, limit + 8)
+        return (h ^ a ^ b.rotate_left(29)).wrapping_mul(HASH_MIX)
+    }
+    if n >= 8 {
+        let a = std.bytes.load_u64_le(d, 0)
+        let b = std.bytes.load_u64_le(d, n - 8)
+        return (h ^ a ^ b.rotate_left(29)).wrapping_mul(HASH_MIX)
+    }
+    if n >= 4 {
+        let w = std.bytes.load_u32_le(d, 0).to_u64() | (std.bytes.load_u32_le(d, n - 4).to_u64() << 32)
+        return (h ^ w).wrapping_mul(HASH_MIX)
+    }
+    if n > 0 {
+        let w = d[0].to_u64() | (d[n >> 1].to_u64() << 8) | (d[n - 1].to_u64() << 16)
+        h = (h ^ w).wrapping_mul(HASH_MIX)
+    }
+    h
+}
+
+/// Estimates line count by sampling the first 16 KiB on large inputs instead of scanning twice.
+@inline
+@overflow(wrap)
+priv fn estimate_lines(d: [u8]) -> u64 {
+    if d.len >= 65536 {
+        let sample = std.bytes.count_byte(d[0..16384], '\n')
+        if sample == 0 { (d.len >> 14) + 16 }
+        else { (d.len >> 14) * (sample + (sample >> 3) + 1) + 64 }
+    } else {
+        (d.len >> 5) + 2
+    }
+}
+
+/// `d` as lines with each line's hash: the [[Lines]] a diff runs on.
+/// Advances whole SIMD blocks, consuming every set bit before the next
+/// load; for long inputs sizes its buffers via `estimate_lines` (16 KiB
+/// sample) to avoid scanning twice.
+@overflow(wrap)
+priv fn split_lines(d: [u8]) -> Lines {
+    let est = estimate_lines(d)
+    let starts = Vec.with_capacity<u64>(est + 1)
+    let hashes = Vec.with_capacity<u64>(est)
+    let from: u64 = 0
+    let base: u64 = 0
+    let nl = std.simd.u8x32.splat('\n')
+    if d.len >= 64 {
+        let limit = d.len - 64
+        while base <= limit {
+            let m0 = (std.simd.u8x32.load(d, base) == nl).bitmask().to_u64()
+            let m1 = (std.simd.u8x32.load(d, base + 32) == nl).bitmask().to_u64()
+            let mask = m0 | (m1 << 32)
+            while mask != 0 {
+                let end = base + mask.trailing_zeros() + 1
+                starts.push(from)
+                hashes.push(hash_line(d[from..end]))
+                from = end
+                mask &= mask - 1
+            }
+            base += 64
+        }
+    }
+    if d.len - base >= 32 {
+        let mask = (std.simd.u8x32.load(d, base) == nl).bitmask()
+        while mask != 0u32 {
+            let end = base + mask.trailing_zeros().to_u64() + 1
+            starts.push(from)
+            hashes.push(hash_line(d[from..end]))
+            from = end
+            mask &= mask - 1u32
+        }
+        base += 32
+    }
+    for i in base..d.len {
+        if d[i] == '\n' {
+            starts.push(from)
+            hashes.push(hash_line(d[from..i + 1]))
+            from = i + 1
+        }
+    }
+    if from < d.len {
+        starts.push(from)
+        hashes.push(hash_line(d[from..d.len]))
+    }
+    starts.push(d.len)
+    Lines { starts, hashes }
+}
+
+/// Line start offsets of `d` without computing hashes, for callers like `compare` and
+/// `apply_unified`: line `i` is `[starts[i], starts[i + 1])` and `starts[n]` is `d.len`.
+/// Samples the first 16 KiB on large inputs instead of scanning the full file twice.
+@overflow(wrap)
+priv fn split_starts(d: [u8]) -> Vec<u64> {
+    let starts = Vec.with_capacity<u64>(estimate_lines(d) + 1)
+    index_into(d, mut starts)
+    starts
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn push_mask64(mut starts: Vec<u64>, base: u64, raw: u64) {
+    let mask = raw
+    while mask != 0 { starts.push(base + mask.trailing_zeros() + 1); mask &= mask - 1 }
+}
+
+@overflow(wrap)
+priv fn index_into(d: [u8], mut starts: Vec<u64>) {
+    starts.clear()
+    starts.push(0u64)
+    let base: u64 = 0
+    let nl = std.simd.u8x32.splat('\n')
+    if d.len >= 128 {
+        let limit = d.len - 128
+        while base <= limit {
+            let c0 = std.simd.u8x32.load(d, base) == nl
+            let c1 = std.simd.u8x32.load(d, base + 32) == nl
+            let c2 = std.simd.u8x32.load(d, base + 64) == nl
+            let c3 = std.simd.u8x32.load(d, base + 96) == nl
+            if ((c0 | c1) | (c2 | c3)).bitmask() != 0u32 {
+                push_mask64(mut starts, base, c0.bitmask().to_u64() | (c1.bitmask().to_u64() << 32))
+                push_mask64(mut starts, base + 64, c2.bitmask().to_u64() | (c3.bitmask().to_u64() << 32))
+            }
+            base += 128
+        }
+    }
+    if d.len - base >= 32 {
+        let mask = (std.simd.u8x32.load(d, base) == nl).bitmask()
+        while mask != 0u32 {
+            starts.push(base + mask.trailing_zeros().to_u64() + 1)
+            mask &= mask - 1u32
+        }
+        base += 32
+    }
+    if d.len - base >= 16 {
+        let mask = (std.simd.u8x16.load(d, base) == std.simd.u8x16.splat('\n')).bitmask()
+        while mask != 0u32 {
+            starts.push(base + mask.trailing_zeros().to_u64() + 1)
+            mask &= mask - 1u32
+        }
+        base += 16
+    }
+    for i in base..d.len {
+        if d[i] == '\n' { starts.push(i + 1) }
+    }
+    if starts[starts.len() - 1] < d.len { starts.push(d.len) }
+}
+
+/// jsdiff has its own grouping rules but emits the same line bytes.
+priv fn push_lines(mut out: std.bytes.Bytes, d: [u8], starts: [u64], at: u64, len: u64, prefix: str) {
+    let w = Rows {}
+    let _ = w.push(mut out, d, starts, at, at + len, prefix, .Plain, Presentation {}, std.u64.MAX)
+}
+
+/// Length of the longest byte-identical prefix of `a` and `b`.
+@inline(always)
+priv fn common_prefix_bytes(a: [u8], b: [u8]) -> u64 {
+    std.bytes.common_prefix_len(a, b)
+}
+
+/// Snaps a raw byte prefix length `p` back to the end of the last complete line (`\n`),
+/// using SIMD `rfind_byte` for long prefixes so multi-megabyte single lines stay at memory speed.
+@inline(always)
+@overflow(wrap)
+priv fn snap_prefix_line(a: [u8], p: u64) -> u64 {
+    if p == 0 || a[p - 1] == '\n' { return p }
+    if p >= 64 {
+        return match std.bytes.rfind_byte(a[0..p], '\n') {
+            .Some(idx) => idx + 1,
+            .None => 0,
+        }
+    }
+    let i = p - 1
+    let sub = a[0..i]
+    while i > 0 && sub[i - 1] != '\n' {
+        i -= 1
+    }
+    i
+}
+
+@inline
+@overflow(wrap)
+priv fn sum_u8x32(v: simd<u8, 32>) -> u64 {
+    let arr = std.simd.u8x32.to_array(v); let s: u64 = 0; for k in 0..32u64 { s += arr[k].to_u64() }; s
+}
+
+/// Returns `(p, nl)` where `p` is the longest byte-identical prefix of `a` and `b` and `nl` is the
+/// exact number of `\n` bytes inside `a[0..p]`, computed in one 4x32-byte SIMD pass.
+@overflow(wrap)
+priv fn common_prefix_with_lines(a: [u8], b: [u8]) -> (u64, u64) {
+    let n = std.num.min(a.len, b.len)
+    let sa = a[0..n]
+    let sb = b[0..n]
+    let at: u64 = 0
+    let lines: u64 = 0
+    let nl = std.simd.u8x32.splat('\n')
+    let zero = std.simd.u8x32.splat(0u8)
+    let one = std.simd.u8x32.splat(1u8)
+    if sa.len == n && sb.len == n {
+        if n >= 128 {
+            let limit = n - 128
+            let acc = zero
+            let batch: u64 = 0
+            while at <= limit {
+                let a0 = std.simd.u8x32.load(sa, at)
+                let a1 = std.simd.u8x32.load(sa, at + 32)
+                let a2 = std.simd.u8x32.load(sa, at + 64)
+                let a3 = std.simd.u8x32.load(sa, at + 96)
+                let e0 = (a0 == std.simd.u8x32.load(sb, at)) & (a1 == std.simd.u8x32.load(sb, at + 32))
+                let e1 = (a2 == std.simd.u8x32.load(sb, at + 64)) & (a3 == std.simd.u8x32.load(sb, at + 96))
+                if (e0 & e1).bitmask() != 0xffff_ffffu32 { break }
+                acc = acc + std.simd.u8x32.select(a0 == nl, one, zero) + std.simd.u8x32.select(a1 == nl, one, zero)
+                acc = acc + std.simd.u8x32.select(a2 == nl, one, zero) + std.simd.u8x32.select(a3 == nl, one, zero)
+                batch += 1
+                if batch == 63 { lines += sum_u8x32(acc); acc = zero; batch = 0 }
+                at += 128
+            }
+            if batch > 0 { lines += sum_u8x32(acc) }
+        }
+        while n - at >= 32 {
+            let va = std.simd.u8x32.load(sa, at)
+            let diff = (va != std.simd.u8x32.load(sb, at)).bitmask()
+            if diff != 0u32 {
+                let k = diff.trailing_zeros().to_u64()
+                let keep = (diff & (0u32 - diff)) - 1u32
+                return (at + k, lines + ((va == nl).bitmask() & keep).popcount().to_u64())
+            }
+            lines += (va == nl).bitmask().popcount().to_u64()
+            at += 32
+        }
+        while at < n && sa[at] == sb[at] {
+            if sa[at] == '\n' { lines += 1 }
+            at += 1
+        }
+    }
+    (at, lines)
+}
+
+/// Length of the longest complete-line common suffix in bytes strictly after `pref_end`, using
+/// 4x32-byte SIMD chunks without `u8x64`.
+@overflow(wrap)
+priv fn common_suffix_lines(a: [u8], b: [u8], pref_end: u64) -> u64 {
+    let limit = std.num.min(a.len - pref_end, b.len - pref_end)
+    let sa = a[a.len - limit..a.len]
+    let sb = b[b.len - limit..b.len]
+    let pos = limit
+    if sa.len == limit && sb.len == limit {
+        while pos >= 128 {
+            let p = pos - 128
+            let e0 = (std.simd.u8x32.load(sa, p) == std.simd.u8x32.load(sb, p))
+                & (std.simd.u8x32.load(sa, p + 32) == std.simd.u8x32.load(sb, p + 32))
+            let e1 = (std.simd.u8x32.load(sa, p + 64) == std.simd.u8x32.load(sb, p + 64))
+                & (std.simd.u8x32.load(sa, p + 96) == std.simd.u8x32.load(sb, p + 96))
+            if (e0 & e1).bitmask() != 0xffff_ffffu32 { break }
+            pos = p
+        }
+        while pos >= 32 {
+            let p = pos - 32
+            let diff = (std.simd.u8x32.load(sa, p) != std.simd.u8x32.load(sb, p)).bitmask()
+            if diff != 0u32 {
+                pos = p + (32 - diff.leading_zeros().to_u64())
+                break
+            }
+            pos = p
+        }
+        while pos > 0 && sa[pos - 1] == sb[pos - 1] {
+            pos -= 1
+        }
+    }
+    let s = limit - pos
+    if s == 0 { return 0 }
+    let a_s = a.len - s
+    let b_s = b.len - s
+    if (a_s == 0 || a[a_s - 1] == '\n') && (b_s == 0 || b[b_s - 1] == '\n') {
+        return s
+    }
+    let nl = std.bytes.find_byte(a, a_s, a.len, '\n')
+    if nl < a.len { a.len - (nl + 1) } else { 0 }
+}
+
+/// Returns `(suf, nl)` where `suf` is the longest complete-line common suffix strictly after
+/// `pref_end` and `nl` is the number of `\n` bytes inside `a[a.len - suf..a.len]`.
+@overflow(wrap)
+priv fn common_suffix_lines_counted(a: [u8], b: [u8], pref_end: u64) -> (u64, u64) {
+    let limit = std.num.min(a.len - pref_end, b.len - pref_end)
+    let sa = a[a.len - limit..a.len]
+    let sb = b[b.len - limit..b.len]
+    let pos = limit
+    let lines: u64 = 0
+    let nl = std.simd.u8x32.splat('\n')
+    let zero = std.simd.u8x32.splat(0u8)
+    let one = std.simd.u8x32.splat(1u8)
+    if sa.len == limit && sb.len == limit {
+        let acc = zero
+        let batch: u64 = 0
+        while pos >= 128 {
+            let p = pos - 128
+            let a0 = std.simd.u8x32.load(sa, p)
+            let a1 = std.simd.u8x32.load(sa, p + 32)
+            let a2 = std.simd.u8x32.load(sa, p + 64)
+            let a3 = std.simd.u8x32.load(sa, p + 96)
+            let e0 = (a0 == std.simd.u8x32.load(sb, p)) & (a1 == std.simd.u8x32.load(sb, p + 32))
+            let e1 = (a2 == std.simd.u8x32.load(sb, p + 64)) & (a3 == std.simd.u8x32.load(sb, p + 96))
+            if (e0 & e1).bitmask() != 0xffff_ffffu32 { break }
+            acc = acc + std.simd.u8x32.select(a0 == nl, one, zero) + std.simd.u8x32.select(a1 == nl, one, zero)
+            acc = acc + std.simd.u8x32.select(a2 == nl, one, zero) + std.simd.u8x32.select(a3 == nl, one, zero)
+            batch += 1
+            if batch == 63 { lines += sum_u8x32(acc); acc = zero; batch = 0 }
+            pos = p
+        }
+        if batch > 0 { lines += sum_u8x32(acc) }
+        let stopped = false
+        while pos >= 32 {
+            let p = pos - 32
+            let va = std.simd.u8x32.load(sa, p)
+            let diff = (va != std.simd.u8x32.load(sb, p)).bitmask()
+            if diff != 0u32 {
+                let lz = diff.leading_zeros().to_u64()
+                if lz > 0 {
+                    let keep = 0xffff_ffffu32 << (32 - lz).to_u32()
+                    lines += ((va == nl).bitmask() & keep).popcount().to_u64()
+                }
+                pos = p + (32 - lz)
+                stopped = true
+                break
+            }
+            lines += (va == nl).bitmask().popcount().to_u64()
+            pos = p
+        }
+        if !stopped {
+            while pos > 0 && sa[pos - 1] == sb[pos - 1] {
+                pos -= 1
+                if sa[pos] == '\n' { lines += 1 }
+            }
+        }
+    }
+    let s = limit - pos
+    if s == 0 { return (0, 0) }
+    let a_s = a.len - s
+    let b_s = b.len - s
+    if (a_s == 0 || a[a_s - 1] == '\n') && (b_s == 0 || b[b_s - 1] == '\n') {
+        return (s, lines)
+    }
+    let found = std.bytes.find_byte(a, a_s, a.len, '\n')
+    if found < a.len { (a.len - (found + 1), lines - 1) } else { (0, 0) }
+}
+
+/// Walks back up to `context` complete lines before `pos` (where `pos == 0 || d[pos - 1] == '\n'`).
+@overflow(wrap)
+pub fn rewind_lines(d: [u8], pos: u64, context: u64) -> u64 {
+    if pos == 0 || context == 0 { return pos }
+    let at = pos
+    let left = context
+    while at > 0 && left > 0 {
+        at = snap_prefix_line(d, at - 1)
+        left -= 1
+    }
+    at
+}
+
+/// Advances up to `want` lines forward from `pos`, returning `(new_pos, moved)`.
+@overflow(wrap)
+priv fn advance_lines_lazy(d: [u8], pos: u64, want: u64) -> (u64, u64) {
+    let at = pos
+    let left = want
+    if left >= 4 && d.len >= 64 {
+        let nl = std.simd.u8x32.splat('\n')
+        let limit = d.len - 64
+        while at <= limit {
+            let m0 = (std.simd.u8x32.load(d, at) == nl).bitmask().to_u64()
+            let m1 = (std.simd.u8x32.load(d, at + 32) == nl).bitmask().to_u64()
+            let mask = m0 | (m1 << 32)
+            let cnt = mask.popcount()
+            if cnt < left {
+                left -= cnt
+                at += 64
+            } else {
+                let rem = mask
+                while left > 1 {
+                    rem &= rem - 1
+                    left -= 1
+                }
+                return (at + rem.trailing_zeros() + 1, want)
+            }
+        }
+        if at == d.len && at > pos && d[d.len - 1] != '\n' {
+            left -= 1
+        }
+    }
+    while at < d.len && left > 0 {
+        let nl = std.bytes.find_byte(d, at, d.len, '\n')
+        at = if nl < d.len { nl + 1 } else { d.len }
+        left -= 1
+    }
+    (at, want - left)
+}
+
+/// Advances up to `context` complete lines forward from `pos`.
+pub fn advance_lines(d: [u8], pos: u64, context: u64) -> u64 {
+    advance_lines_lazy(d, pos, context).0
+}
+
+/// How many lines `d` splits into: its newlines, plus a last line that has none.
+@inline(always)
+pub fn line_count(d: [u8]) -> u64 {
+    if d.len == 0 {
+        0
+    } else if d[d.len - 1] == '\n' {
+        std.bytes.count_byte(d, '\n')
+    } else {
+        std.bytes.count_byte(d, '\n') + 1
+    }
+}
+
+/// Whether `d` looks binary: a NUL byte in its first 8 KiB, for the editor/library API.
+pub fn is_binary(d: [u8]) -> bool {
+    let window = if d.len < 8192 { d.len } else { 8192 }
+    std.bytes.find_byte(d, 0, window, 0u8) < window
+}
+
+/// A complete-line view enclosing all byte changes and up to `context`
+/// extra lines per side. `base` counts omitted lines (not bytes); `lead` and
+/// `trail` count common lines kept inside the window before/after the change.
+@derive(Copy)
+pub struct Window { priv start: u64, priv a_end: u64, priv b_end: u64, priv base: u64, priv lead: u64 = 0, priv trail: u64 = 0 }
+
+/// First byte retained in each input.
+@inline
+pub fn Window.start(w: Window) -> u64 { w.start }
+
+/// End of the retained bytes in the first input.
+@inline
+pub fn Window.a_end(w: Window) -> u64 { w.a_end }
+
+/// End of the retained bytes in the second input.
+@inline
+pub fn Window.b_end(w: Window) -> u64 { w.b_end }
+
+/// Number of common lines before the retained window.
+@inline
+pub fn Window.base(w: Window) -> u64 { w.base }
+
+priv fn window_from_bounds(a: [u8], b: [u8], raw_pref: u64, has_pl: bool, pref_lines: u64, context: u64) -> Window {
+    let pref = snap_prefix_line(a, raw_pref)
+    let suf = common_suffix_lines(a, b, pref)
+    let start = rewind_lines(a, pref, context)
+    let a_suf = a.len - suf
+    let a_end = advance_lines(a, a_suf, context)
+    let b_end = advance_lines(b, b.len - suf, context)
+    let lead = line_count(a[start..pref])
+    let base = if has_pl { pref_lines - lead } else { std.bytes.count_byte(a[0..start], '\n') }
+    Window { start, a_end, b_end, base, lead, trail: line_count(a[a_suf..a_end]) }
+}
+
+priv fn window_from_prefix(a: [u8], b: [u8], raw_pref: u64, pref_lines: u64, context: u64) -> Window {
+    window_from_bounds(a, b, raw_pref, true, pref_lines, context)
+}
+
+priv fn window_from_raw(a: [u8], b: [u8], raw_pref: u64, context: u64) -> Window {
+    window_from_bounds(a, b, raw_pref, false, 0u64, context)
+}
+
+pub fn window(a: [u8], b: [u8], context: u64) -> Window {
+    let (raw_pref, pref_lines) = common_prefix_with_lines(a, b)
+    window_from_prefix(a, b, raw_pref, pref_lines, context)
+}

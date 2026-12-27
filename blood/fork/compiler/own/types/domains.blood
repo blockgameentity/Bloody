@@ -1,0 +1,810 @@
+/// Body-domain pre-pass helpers (local leaves, cross-block temps, callee sig paths) and
+/// `build_body_domains_from` construction for `types.blood`.
+namespace blood.own;
+
+/// Builds flat CSR `(local_leaf_off, local_leaf_ids)` grouping leaf indices by owning local.
+priv fn own_build_local_leaves(n_locals: u64, leaves: Vec<LeafInfo>) -> (Vec<u32>, Vec<u32>) {
+    let counts: Vec<u32> = Vec.filled(n_locals, 0u32)
+    let total: u64 = 0
+    for i in 0..leaves.len() {
+        if leaves[i].root_local is Option.Some(value) && value.to_u64() < n_locals {
+            counts[value.to_u64()] = counts[value.to_u64()] + 1u32
+            total += 1
+        }
+    }
+    let off: Vec<u32> = Vec.with_capacity(n_locals + 1)
+    let cur: u32 = 0
+    for li in 0..n_locals {
+        off.push(cur)
+        cur = cur + counts[li]
+        counts[li] = off[li]
+    }
+    off.push(cur)
+    let ids: Vec<u32> = Vec.filled(total, 0u32)
+    for i in 0..leaves.len() {
+        if leaves[i].root_local is Option.Some(value) && value.to_u64() < n_locals {
+            let l = value.to_u64()
+            let pos = counts[l].to_u64()
+            ids[pos] = i.to_u32()
+            counts[l] = counts[l] + 1u32
+        }
+    }
+    (off, ids)
+}
+
+/// Detects which `TempId`s are used in a block other than their defining block.
+priv fn compute_cross_block_temps(g: blood.cfg.Cfg, op_touch_off: Vec<u32>, op_touches: Vec<blood.cfg.Touch>, op_def_temp: Vec<u32>) -> Vec<bool> {
+    let n_temps = g.temps.rows.len()
+    let def_block: Vec<u32> = Vec.filled(n_temps, std.u32.MAX)
+    let cross: Vec<bool> = Vec.filled(n_temps, false)
+    for bi in 0..g.blocks.rows.len() {
+        let blk = g.blocks.rows[bi]
+        for bp in blk.params {
+            let ti = blood.Ordinal.index(bp.temp)
+            if ti < n_temps { def_block[ti] = bi.to_u32(); cross[ti] = true }
+        }
+        for op_id in blk.ops {
+            let dt = op_def_temp[blood.Ordinal.index(op_id)]
+            if dt != std.u32.MAX && dt.to_u64() < n_temps { def_block[dt.to_u64()] = bi.to_u32() }
+        }
+        if blk.term is blood.cfg.Term.Fallible { failures, .. } {
+            for c in failures {
+                let ti = blood.Ordinal.index(c.error)
+                // An error is made by the call that ends this block, like a block param by its
+                // edge: what it holds is flowed here and read at `c.to`.
+                if ti < n_temps { def_block[ti] = blood.Ordinal.index(c.to).to_u32(); cross[ti] = true }
+            }
+        }
+    }
+    for bi in 0..g.blocks.rows.len() {
+        let b = bi.to_u32()
+        let blk = g.blocks.rows[bi]
+        for op_id in blk.ops {
+            let oi = blood.Ordinal.index(op_id)
+            let lo = op_touch_off[oi].to_u64()
+            let hi = op_touch_off[oi + 1].to_u64()
+            for ti in lo..hi {
+                let t = op_touches[ti]
+                if t.access is blood.cfg.Access.Define { continue }
+                match t.operand {
+                    blood.cfg.Operand.Temp { temp } => mark_temp_use_cross(temp, b, def_block, mut cross)
+                    blood.cfg.Operand.Site { site } => mark_place_temps_cross(g, g.uses.rows[blood.Ordinal.index(site)].place, b, def_block, mut cross)
+                    blood.cfg.Operand.Place { place } => mark_place_temps_cross(g, place, b, def_block, mut cross)
+                    blood.cfg.Operand.Local => ()
+                }
+            }
+        }
+        match blk.term {
+            blood.cfg.Term.Branch { cond, .. } => mark_temp_use_cross(cond, b, def_block, mut cross)
+            blood.cfg.Term.Switch { on, .. } => mark_temp_use_cross(on, b, def_block, mut cross)
+            blood.cfg.Term.Return { value } | blood.cfg.Term.Raise { value, .. } => mark_temp_use_cross(value, b, def_block, mut cross)
+            _ => ()
+        }
+        for ea in blk.edge_args {
+            for t in ea.args { mark_temp_use_cross(t, b, def_block, mut cross) }
+        }
+    }
+    cross
+}
+
+priv fn mark_temp_use_cross(t: blood.cfg.TempId, use_b: u32, def_block: Vec<u32>, mut cross: Vec<bool>) {
+    let ti = blood.Ordinal.index(t)
+    if ti < def_block.len() && def_block[ti] != use_b { cross[ti] = true }
+}
+
+priv fn mark_place_temps_cross(g: blood.cfg.Cfg, place: blood.cfg.PlaceId, use_b: u32, def_block: Vec<u32>, mut cross: Vec<bool>) {
+    let pl = g.place(place)
+    if pl.root is blood.cfg.Root.Temp { temp } { mark_temp_use_cross(temp, use_b, def_block, mut cross) }
+    for st in pl.steps {
+        if st is blood.cfg.Step.Element { at } { mark_temp_use_cross(at, use_b, def_block, mut cross) }
+    }
+}
+
+priv fn arg_base_own_path(g: blood.cfg.Cfg, mut tree: OwnPathTree, arg: blood.cfg.Arg) -> OwnPathId {
+    match arg {
+        blood.cfg.Arg.Site { site } => {
+            let pid = g.place_view(g.use_site(site).place).path
+            tree.cfg_to_own[blood.Ordinal.index(pid)]
+        }
+        blood.cfg.Arg.Temp { temp } => own_path_root(mut tree, blood.cfg.Root.Temp { temp })
+    }
+}
+
+priv fn seed_callee_sig_paths(
+    g: blood.cfg.Cfg,
+    env: blood.Sigs,
+    callee_sigs: Vec<Option<blood.FactsSig>>,
+    mut m: TypeMemo,
+    mut tree: OwnPathTree,
+    mut extra_view_paths: Vec<OwnPathId>,
+) {
+    let handles = Map.new<u64, Vec<blood.ParamPath>>()
+    for oi in 0..g.ops.rows.len() {
+        match g.ops.rows[oi] {
+            blood.cfg.Op.SpliceMut { site } => {
+                let arg = blood.cfg.Arg.Site { site }
+                if mut_formal_handle_step(g, env, sg_arg_ty(g, arg)) is Option.Some(step) {
+                    let base = arg_base_own_path(g, mut tree, arg)
+                    let _ = own_path_extend(mut tree, base, [step])
+                }
+            }
+            blood.cfg.Op.Call { callee, args, conventions, .. } => {
+                // The nested handle paths of a value depend on its type in this
+                // body. Only the steps are shared; each argument supplies its own base.
+                // A move needs its base even when it reaches no handles.
+                for i in 0..args.len() {
+                    if i >= conventions.len() || !(conventions[i] is .Mut | .Move) { continue }
+                    let ty = sg_arg_ty(g, args[i])
+                    let index = blood.Ordinal.index(ty)
+                    let at = handles.index_of_opt(index) ?? handles.put(index, sg_mut_formal_changes(g, env, mut m, 0, ty))
+                    let paths = handles.values_view()[at].view_of()
+                    if conventions[i] is .Mut && paths.len() == 1 { continue }
+                    let base = arg_base_own_path(g, mut tree, args[i])
+                    for p in paths { let _ = own_path_extend(mut tree, base, p.steps) }
+                }
+                if callee is .Slot { slot } && slot.to_u64() < callee_sigs.len() && callee_sigs[slot.to_u64()] is .Some(sig) {
+                    seed_sig_paths(g, env, oi, sig, args, SeedResults.Skip, mut tree, mut extra_view_paths)
+                }
+            }
+            blood.cfg.Op.Intrinsic { row, args, .. } => {
+                let spec = blood.intrinsics.row_at(row)
+                let buffer = row is blood.intrinsics.IntrinsicId.BufPush | blood.intrinsics.IntrinsicId.BufPushWithinCap | blood.intrinsics.IntrinsicId.BufSet | blood.intrinsics.IntrinsicId.BufFilled
+                for i in 0..args.len() {
+                    if (buffer && i == 0) || blood.intrinsics.writes_elements_at(spec, i) {
+                        let base = arg_base_own_path(g, mut tree, args[i])
+                        extra_view_paths.push(own_path_child(mut tree, base, blood.PathStep.Element))
+                    }
+                }
+                if spec.element_of is .Some(input) && input < args.len() {
+                    // A read needs the exact path for flow_sigma, but no extra slot:
+                    // flow_read_path must still find the collapsed container's loans.
+                    let base = arg_base_own_path(g, mut tree, args[input])
+                    let _ = own_path_child(mut tree, base, blood.PathStep.Element)
+                } else if row is blood.intrinsics.IntrinsicId.AtomicIntoInner && args.len() > 0 {
+                    let base = arg_base_own_path(g, mut tree, args[0])
+                    let _ = own_path_child(mut tree, base, blood.PathStep.Field { index: 0 })
+                } else if row is blood.intrinsics.IntrinsicId.SliceSplitAtMut && args.len() > 0 {
+                    let base = arg_base_own_path(g, mut tree, args[0])
+                    let _ = own_path_child(mut tree, base, blood.PathStep.Element)
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// The holder window `op` is the get of, if any.
+priv fn domains_buf_holder(d: BodyDomains, op: blood.cfg.OpId) -> Option<BufWindow> {
+    for w in d.buf_holders { if w.get == op { return Option.Some(w) } }
+    Option.None
+}
+
+/// A linear struct or single-variant enum whose fields are plain bits: destructuring its
+/// payload leaves no owner or reference in the shell.
+priv fn linear_bits_shell(g: TypeGrants, types: blood.Types, env: blood.Sigs, mut m: TypeMemo, ty: blood.TyId) -> bool {
+    let a = try { tm_arg(g.def_hash, types, env, 0, m, 0, ty)? } catch { blood.Unsupported { .. } => return false }
+    let home = try { tm_open(g.def_hash, types, env, 0, mut m, a)? } catch { blood.Unsupported { .. } => return false }
+    let TypeTable.Sig { row } = m.keys[home.to_u64()].table else { return false }
+    let sig = env.sig_view(row.to_u64())
+    let fields = match sig.node {
+        blood.SigNode.Struct { fields, ownership: blood.DeclOwnership.Linear } => fields.clone()
+        blood.SigNode.Enum { variants, ownership: blood.DeclOwnership.Linear } if variants.len() == 1 => variants[0].fields.clone()
+        _ => return false
+    }
+    let root: Vec<StackFrame> = [StackFrame { id: 0, q: CrossingQ.Portable, guards: 0 }]
+    let empty: Vec<StackFrame> = []
+    for f in fields {
+        let bits = tm_is_or(g, types, env, mut m, TypeQ.Kind, mut root, home, f.ty, 0, false)
+        let linear = tm_is_or(g, types, env, mut m, TypeQ.Linear, mut empty, home, f.ty, 1, true)
+        let holds = tm_is_or(g, types, env, mut m, TypeQ.Reference, mut root, home, f.ty, 1, true)
+        if !bits || linear || holds { return false }
+    }
+    true
+}
+
+@inline
+priv fn own_may_hold_view(own: TypeOwn) -> bool {
+    own.holds_ref || own.is_str || own.is_scope_frame || own.is_task || own.is_cancel_token || own.has_param
+}
+
+/// Shared read-only inputs across `build_body_domains_in` phases before imported sig types are appended to `type_own`.
+@derive(Copy)
+priv struct DomainCtx { g: view blood.cfg.Cfg, env: view blood.Sigs, grants: view TypeGrants, type_own: view Vec<TypeOwn> }
+
+/// Presence of scope-frame, task, and closure types in the body table and visible signature env.
+@derive(Copy)
+priv struct EnvOriginFlags { has_sf: bool, has_task: bool, has_closure: bool }
+
+/// Per-local capabilities, roots, opened-pattern flags, and demanded leaves from `collect_local_domains`.
+priv struct LocalDomains { body_has_str_param: bool, local_root_cap: Vec<RootCap>, local_roots: Vec<OwnPathId>, opened: Vec<bool>, leaves: Vec<LeafInfo>, body_types: blood.Types, enum_prefixes: Vec<(OwnPathId, blood.TyId)> }
+
+/// Registered view slots, cross-block markers, reverse path map, cut catch-all roots, uncut
+/// closure-own slots, cut slots, and unslotted cut roots.
+priv struct ViewSlotTable {
+    priv view_slots: Vec<OwnPathId>
+    priv type_slot_count: u64
+    priv view_slot_cross_block: Vec<bool>
+    priv path_view_slot: Vec<Option<ViewSlotId>>
+    priv catch_all_roots: Vec<OwnPathId>
+    priv uncut_cl_own_slots: Vec<OwnPathId>
+    priv cut_slots: Vec<OwnPathId>
+    priv unslotted_cut_roots: Vec<OwnPathId>
+}
+
+/// Per-place linear/cell ancestor crossings (Probe D / Pain #136) and whether any use takes an indexed element.
+priv struct PlaceCrossings { linear: Vec<bool>, target: Vec<CrossedTarget>, cell: Vec<bool>, has_element_take: bool }
+
+/// Type- and path-level scope-frame, task, closure, handle, heap, and frame-slot tables.
+priv struct OriginTables {
+    priv path_handle: Vec<HandleKind>
+    priv path_heap: Vec<bool>
+    priv path_plain_slice: Vec<bool>
+    priv path_scope_frame: Vec<bool>
+    priv path_contains_scope_frame: Vec<bool>
+    priv param_scope_frame: Vec<bool>
+    priv type_scope_frame: Vec<bool>
+    priv type_task: Vec<bool>
+    priv type_closure: Vec<bool>
+    priv type_is_closure: Vec<bool>
+    priv path_closure: Vec<bool>
+    priv path_contains_closure: Vec<bool>
+    priv frame_slots: Vec<ViewSlotId>
+}
+
+/// Phase 1: intern every path in `ctx.g.paths` (keeping 1-to-1 `cfg_to_own`) and record closure-capture packet proofs.
+priv fn seed_domain_path_tree(ctx: DomainCtx, mut m: TypeMemo) -> OwnPathTree {
+    let tree = own_path_tree_new()
+    for pi in 0..ctx.g.paths.rows.len() {
+        let p = ctx.g.paths.rows[pi]
+        let oid = own_path_intern(mut tree, p.root, p.steps)
+        tree.cfg_to_own.push(oid)
+    }
+    // The capture site knows the type of the actual place. Keep the proof on
+    // its path so both rebind and scope checks can consult it without rescanning.
+    if ctx.g.closures.rows.len() != 0 {
+        let stack: Vec<StackFrame> = []
+        for op in ctx.g.ops.rows {
+            let blood.cfg.Op.Closure { captures } = op else { continue }
+            for uid in captures {
+                let place = ctx.g.place(ctx.g.use_site(uid).place)
+                if place.steps.len() != 0 { continue }
+                let ti = blood.Ordinal.index(place.ty)
+                let own = ctx.type_own[ti]
+                let snapshot = match ctx.g.types.nodes[ti] {
+                    blood.TyNode.Slice | blood.TyNode.View | blood.TyNode.Str => true
+                    // Match `task_packet_plan` (`!compiler.owns_buf`): `fn`-bearing captures stay `ByPtr`.
+                    _ => own_is_bits(own) && !own.inline_cell && !own.reaches_fn
+                        && tm_is_or(ctx.grants, ctx.g.types, ctx.env, mut m, TypeQ.Packet, mut stack, 0, place.ty, 1, false)
+                }
+                let path = tree.cfg_to_own[blood.Ordinal.index(place.path)]
+                tree.paths[blood.Ordinal.index(path)].packet_value = snapshot
+            }
+        }
+    }
+    tree
+}
+
+/// Phase 2: determine `body_has_str_param`, root capabilities, opened pattern roots, and demanded leaves per local.
+priv fn collect_local_domains(ctx: DomainCtx, mut m: TypeMemo, mut tree: OwnPathTree) -> LocalDomains fails { blood.Unsupported } {
+    let body_has_str_param = false
+    for pi in 0..ctx.g.header.param_count.to_u64() {
+        if pi < ctx.g.locals.rows.len() {
+            let ti = blood.Ordinal.index(ctx.g.locals.rows[pi].ty)
+            if ti < ctx.type_own.len() && ctx.type_own[ti].has_str { body_has_str_param = true }
+        }
+    }
+    let local_root_cap: Vec<RootCap> = []
+    let local_roots: Vec<OwnPathId> = []
+    // `body_types` is seeded from `ctx.g.types` on the first import only (`own_body_seed`).
+    let sink = DemandedLeafOut { leaves: [], body_types: blood.Types { nodes: [] }, ix: blood.check.type_interner_new(), imports: Map.new(), enums: [] }
+    // A `linear struct` a pattern takes apart on every path is its fields from the destructure
+    // on; a linear enum of one variant and plain bits has no field to track, and is spent with it.
+    let opened: Vec<bool> = []
+    for li in 0..ctx.g.locals.rows.len() {
+        let ti = blood.Ordinal.index(ctx.g.locals.rows[li].ty)
+        opened.push(root_taken_apart(ctx.g, li) && ti < ctx.type_own.len() && ctx.type_own[ti].is_linear_nominal && (ctx.type_own[ti].variant_count == 0 || linear_bits_shell(ctx.grants, ctx.g.types, ctx.env, mut m, ctx.g.locals.rows[li].ty)))
+    }
+    let split_demanded = collect_split_demanded(ctx.g, ctx.type_own, tree)
+    for li in 0..ctx.g.locals.rows.len() {
+        let loc = ctx.g.locals.rows[li]
+        let cap = if li >= ctx.g.header.param_count.to_u64() { RootCap.Owned } else {
+            match loc.binder {
+                blood.Binder.View => RootCap.ReadOnly
+                blood.Binder.Mut => RootCap.Inout
+                blood.Binder.Move => RootCap.Owned
+            }
+        }
+        local_root_cap.push(cap)
+        let lid: blood.LocalId = blood.Ordinal.of(li)
+        let rpath = own_path_root(mut tree, blood.cfg.Root.Local { local: lid })
+        local_roots.push(rpath)
+        let ti = blood.Ordinal.index(loc.ty)
+        if ti < ctx.type_own.len() && needs_leaf_tracking(ctx.type_own[ti]) {
+            let lctx = DemandedLeafCtx { g: ctx.grants, types: ctx.g.types, env: ctx.env, type_own: ctx.type_own, split_demanded, root_local: Option<u32>.Some(li.to_u32()) }
+            collect_demanded_leaves(lctx, mut m, mut tree, LeafPos { home: 0, ty: loc.ty, base: rpath, depth: 0, open: opened[li] }, mut sink)?
+        }
+    }
+    LocalDomains { body_has_str_param, local_root_cap, local_roots, opened, leaves: sink.leaves, body_types: sink.body_types, enum_prefixes: sink.enums }
+}
+
+/// Phase 3: scan `g.types` and `env.sigs` once for scope-frame, task, and closure presence.
+priv fn scan_env_origins(g: blood.cfg.Cfg, env: blood.Sigs) -> EnvOriginFlags {
+    let has_sf = false
+    let has_task = false
+    let has_closure = for n in g.types.nodes {
+        if n is blood.TyNode.Closure { break true }
+    } else { false }
+    for i in 0..env.sig_count() {
+        let sig = env.sig_view(i)
+        if sig_origin(sig) is Option.Some(origin) {
+            if origin == blood.STD_TASKS_SCOPE_FRAME_ORIGIN { has_sf = true }
+            if origin == blood.STD_TASKS_TASK_ORIGIN { has_task = true }
+        }
+        if !has_closure {
+            if sig.node is blood.SigNode.Struct | blood.SigNode.Enum | blood.SigNode.Refined {
+                has_closure = for n in sig.types.nodes {
+                    if n is blood.TyNode.Closure { break true }
+                } else { false }
+            }
+        }
+        if has_sf && has_task && has_closure { break }
+    }
+    EnvOriginFlags { has_sf, has_task, has_closure }
+}
+
+/// Marks a newly registered extra view slot `path` in `cut_slots` when its nearest enclosing
+/// existing view slot is in `catch_all_roots`, `unslotted_cut_roots`, or `cut_slots`, so late
+/// slots cannot shadow a cut ancestor with an uncut storage slot.
+priv fn inherit_cut_slot(
+    tree: OwnPathTree, path_view_slot: Vec<Option<ViewSlotId>>,
+    catch_all_roots: Vec<OwnPathId>, unslotted_cut_roots: Vec<OwnPathId>,
+    mut cut_slots: Vec<OwnPathId>, path: OwnPathId,
+) {
+    if catch_all_roots.len() == 0 && unslotted_cut_roots.len() == 0 && cut_slots.len() == 0 { return }
+    let up = tree.paths[blood.Ordinal.index(path)].up
+    while up is .Some(at) {
+        let ai = blood.Ordinal.index(at)
+        if ai < path_view_slot.len() && path_view_slot[ai] is .Some {
+            if (catch_all_roots.contains(at) || unslotted_cut_roots.contains(at) || cut_slots.contains(at)) && !cut_slots.contains(path) {
+                cut_slots.push(path)
+            }
+            break
+        }
+        up = tree.paths[ai].up
+    }
+}
+
+@inline
+priv fn push_view_slot(op: OwnPathId, is_cross: bool, mut slots: ViewSlotTable) {
+    let oi = blood.Ordinal.index(op)
+    compiler.grow_to(mut slots.path_view_slot, oi + 1u64, Option<ViewSlotId>.None)
+    if slots.path_view_slot[oi] is Option.None {
+        let vid: ViewSlotId = blood.Ordinal.of(slots.view_slots.len())
+        slots.path_view_slot[oi] = Option<ViewSlotId>.Some(vid)
+        slots.view_slots.push(op)
+        slots.view_slot_cross_block.push(is_cross)
+    }
+}
+
+/// Phase 4: compute pruned per-type view paths for referenced local/temp types (reusing the
+/// single-walk cut flag and a dedicated `OriginMemo` for closure-cut replay) and register local,
+/// temp, and extra slots.
+priv fn register_view_slots(ctx: DomainCtx, flags: EnvOriginFlags, locals: LocalDomains, cross_temps: Vec<bool>, extra_view_paths: Vec<OwnPathId>, mut m: TypeMemo, mut tree: OwnPathTree) -> ViewSlotTable {
+    let nt = ctx.g.types.nodes.len()
+    let dh = ctx.g.header.hash
+    let need_vp = Vec.filled(nt, false)
+    for li in 0..ctx.g.locals.rows.len() {
+        let ti = blood.Ordinal.index(ctx.g.locals.rows[li].ty)
+        if ti < nt { need_vp[ti] = true }
+    }
+    for ti_idx in 0..ctx.g.temps.rows.len() {
+        let ti = blood.Ordinal.index(ctx.g.temps.rows[ti_idx])
+        if ti < nt { need_vp[ti] = true }
+    }
+    let ty_vpaths: Vec<Vec<Vec<blood.PathStep>>> = Vec.filled(nt, Vec.new<Vec<blood.PathStep>>())
+    let ty_cut: Vec<bool> = Vec.filled(nt, false)
+    let ty_root_cut: Vec<bool> = Vec.filled(nt, false)
+    let ty_uncut_cl: Vec<Vec<Vec<blood.PathStep>>> = []
+    let ty_cut_slots: Vec<Vec<Vec<blood.PathStep>>> = []
+    let probe_cl: Vec<u64> = []
+    let first_skip = nt
+    for ti in 0..nt {
+        if !need_vp[ti] {
+            if flags.has_closure && first_skip == nt && own_may_hold_view(ctx.type_own[ti]) { first_skip = ti }
+            continue
+        }
+        let own = ctx.type_own[ti]
+        let ty: blood.TyId = blood.Ordinal.of(ti)
+        let may_hold = own_may_hold_view(own)
+        let (paths, cut) = if may_hold {
+            let vp = collect_view_paths_with(dh, ctx.g.types, ctx.env, ctx.type_own, mut m, ty)
+            if is_closure_own_root(own) && own.kind_refused is .None && vp.uncut_cl.len() > 0 {
+                if ty_uncut_cl.len() == 0 { ty_uncut_cl = Vec.filled(nt, Vec.new<Vec<blood.PathStep>>()) }
+                ty_uncut_cl[ti] = vp.uncut_cl
+            }
+            if vp.cut_slots.len() > 0 {
+                if ty_cut_slots.len() == 0 { ty_cut_slots = Vec.filled(nt, Vec.new<Vec<blood.PathStep>>()) }
+                ty_cut_slots[ti] = vp.cut_slots
+            }
+            if vp.root_cut { ty_root_cut[ti] = true }
+            (vp.paths, vp.cut)
+        } else { (Vec.new<Vec<blood.PathStep>>(), false) }
+        if flags.has_closure && may_hold && paths.len() < MAX_VIEW_PATHS && cut {
+            probe_cl.push(ti)
+        } else {
+            ty_cut[ti] = paths.len() >= MAX_VIEW_PATHS
+        }
+        if (ty_root_cut[ti] || !(own_kind_bits(own) || own_closure_lent(own)) || is_closure_own_root(own) || (locals.body_has_str_param && own.has_str)) && !paths.contains(Vec.new<blood.PathStep>()) { paths.push([]) }
+        ty_vpaths[ti] = paths
+    }
+    if probe_cl.len() > 0 {
+        let pre_cl_om = origin_memo_new()
+        let replay_end = nt
+        for ti in probe_cl {
+            let ty: blood.TyId = blood.Ordinal.of(ti)
+            let cl_cut = key_has_origin(dh, ctx.g.types, ctx.env, mut m, mut pre_cl_om, ArgKey { home: 0, ty }, ScopeOriginKind.Closure, 0)
+            ty_cut[ti] = cl_cut
+            if cl_cut && ti > first_skip { replay_end = ti }
+        }
+        // `key_has_origin` caches `ClosedState.Absent` across queries, so skipping an earlier unused
+        // cut type can turn a deep used type's `Miss` into a depth-64 `Cut` (`true`). Replay on a
+        // fresh memo with unused cut types up to `replay_end` when a `true` follows a skipped type.
+        if replay_end < nt {
+            let warm_om = origin_memo_new()
+            let pi: u64 = 0
+            for ti in 0..(replay_end + 1) {
+                let ty: blood.TyId = blood.Ordinal.of(ti)
+                if pi < probe_cl.len() && probe_cl[pi] == ti {
+                    pi += 1
+                    ty_cut[ti] = key_has_origin(dh, ctx.g.types, ctx.env, mut m, mut warm_om, ArgKey { home: 0, ty }, ScopeOriginKind.Closure, 0)
+                } else if !need_vp[ti] && own_may_hold_view(ctx.type_own[ti]) {
+                    let (paths, cut) = collect_view_paths(dh, ctx.g.types, ctx.env, ctx.type_own, mut m, ty)
+                    if paths.len() < MAX_VIEW_PATHS && cut {
+                        let _ = key_has_origin(dh, ctx.g.types, ctx.env, mut m, mut warm_om, ArgKey { home: 0, ty }, ScopeOriginKind.Closure, 0)
+                    }
+                }
+            }
+        }
+        for ti in probe_cl {
+            if ty_cut[ti] && !ty_vpaths[ti].contains(Vec.new<blood.PathStep>()) { ty_vpaths[ti].push(Vec.new<blood.PathStep>()) }
+        }
+    }
+    let slots = ViewSlotTable {
+        view_slots: [],
+        type_slot_count: 0,
+        view_slot_cross_block: [],
+        path_view_slot: Vec.filled(tree.paths.len(), .None),
+        catch_all_roots: [],
+        uncut_cl_own_slots: [],
+        cut_slots: [],
+        unslotted_cut_roots: [],
+    }
+    for li in 0..ctx.g.locals.rows.len() {
+        let ti = blood.Ordinal.index(ctx.g.locals.rows[li].ty)
+        if ti < ty_vpaths.len() {
+            let rpath = locals.local_roots[li]
+            if ty_cut[ti] { slots.catch_all_roots.push(rpath) }
+            for vp in ty_vpaths[ti] { push_view_slot(own_path_extend(mut tree, rpath, vp), true, mut slots) }
+            if ti < ty_uncut_cl.len() {
+                for vp in ty_uncut_cl[ti] { slots.uncut_cl_own_slots.push(own_path_extend(mut tree, rpath, vp)) }
+            }
+            if ti < ty_cut_slots.len() {
+                for vp in ty_cut_slots[ti] { slots.cut_slots.push(own_path_extend(mut tree, rpath, vp)) }
+            }
+            if ty_root_cut[ti] && !ty_cut[ti] { slots.unslotted_cut_roots.push(rpath) }
+        }
+    }
+    for ti_idx in 0..ctx.g.temps.rows.len() {
+        let ti = blood.Ordinal.index(ctx.g.temps.rows[ti_idx])
+        if ti < ty_vpaths.len() && ty_vpaths[ti].len() > 0 {
+            let rpath = own_path_root(mut tree, blood.cfg.Root.Temp { temp: blood.Ordinal.of(ti_idx) })
+            if ty_cut[ti] { slots.catch_all_roots.push(rpath) }
+            let is_cross = ti_idx < cross_temps.len() && cross_temps[ti_idx]
+            for vp in ty_vpaths[ti] { push_view_slot(own_path_extend(mut tree, rpath, vp), is_cross, mut slots) }
+            if ti < ty_uncut_cl.len() {
+                for vp in ty_uncut_cl[ti] { slots.uncut_cl_own_slots.push(own_path_extend(mut tree, rpath, vp)) }
+            }
+            if ti < ty_cut_slots.len() {
+                for vp in ty_cut_slots[ti] { slots.cut_slots.push(own_path_extend(mut tree, rpath, vp)) }
+            }
+            if ty_root_cut[ti] && !ty_cut[ti] { slots.unslotted_cut_roots.push(rpath) }
+        }
+    }
+    compiler.grow_to(mut slots.path_view_slot, tree.paths.len(), Option<ViewSlotId>.None)
+    slots.type_slot_count = slots.view_slots.len()
+    for op in extra_view_paths {
+        let oi = blood.Ordinal.index(op)
+        if slots.path_view_slot[oi] is Option.None {
+            inherit_cut_slot(tree, slots.path_view_slot, slots.catch_all_roots, slots.unslotted_cut_roots, mut slots.cut_slots, op)
+            let is_cross = match tree.paths[oi].root {
+                blood.cfg.Root.Temp { temp } => {
+                    let ti_idx = blood.Ordinal.index(temp)
+                    ti_idx < cross_temps.len() && cross_temps[ti_idx]
+                }
+                _ => true
+            }
+            push_view_slot(op, is_cross, mut slots)
+        }
+    }
+    slots
+}
+
+/// Phase 5: populate `slice_elem`, per-place linear/cell ancestor crossings (Probe D / Pain #136), and `has_element_take`.
+priv fn collect_place_crossings(ctx: DomainCtx, opened: Vec<bool>, mut m: TypeMemo, mut tree: OwnPathTree) -> PlaceCrossings {
+    let nt = ctx.g.types.nodes.len()
+    let linear: Vec<bool> = Vec.with_capacity(ctx.g.places.rows.len())
+    let target: Vec<CrossedTarget> = Vec.with_capacity(ctx.g.places.rows.len())
+    let cell: Vec<bool> = []
+    for pli in 0..ctx.g.places.rows.len() {
+        let oi = blood.Ordinal.index(tree.cfg_to_own[blood.Ordinal.index(ctx.g.places.rows[pli].path)])
+        let pti = blood.Ordinal.index(ctx.g.places.rows[pli].ty)
+        if pti < nt {
+            if ctx.g.types.nodes[pti] is blood.TyNode.Slice { elem } {
+                tree.paths[oi].slice_elem = .Some(elem)
+            }
+        }
+        let crosses = tree.paths[oi].linear_ancestor
+        let crosses_enum = tree.paths[oi].linear_enum_ancestor
+        let crosses_cell = tree.paths[oi].cell_ancestor
+        if ctx.g.places.rows[pli].steps.len() > 0 && (!crosses || !crosses_enum || !crosses_cell) {
+            let cur_p = pli
+            while ctx.g.places.rows[cur_p].up is Option.Some(up_id) {
+                let up_i = blood.Ordinal.index(up_id)
+                let uti = blood.Ordinal.index(ctx.g.places.rows[up_i].ty)
+                if !crosses || !crosses_enum {
+                    let apart = ctx.g.places.rows[up_i].steps.len() == 0 && ctx.g.places.rows[up_i].root is blood.cfg.Root.Local { local } && opened[blood.Ordinal.index(local)]
+                    if uti < ctx.type_own.len() && ctx.type_own[uti].is_linear_nominal && !apart {
+                        crosses = true
+                        if ctx.type_own[uti].is_linear_enum { crosses_enum = true }
+                    }
+                }
+                if !crosses_cell {
+                    let sn = ctx.g.places.rows[cur_p].steps.len()
+                    let is_vf = sn > 0 && ctx.g.places.rows[cur_p].steps[sn - 1] is blood.cfg.Step.VariantField
+                    if is_vf && uti < ctx.type_own.len() && !ctx.type_own[uti].is_linear_enum && ctx.type_own[uti].variant_count > 0
+                        && ty_is_cell_enum(ctx.grants.def_hash, ctx.g.types, ctx.env, mut m, ctx.g.places.rows[up_i].ty) {
+                        crosses_cell = true
+                    }
+                }
+                if crosses_enum && crosses_cell { break }
+                cur_p = up_i
+            }
+        }
+        let ct = if !crosses { CrossedTarget.None }
+            else if crosses_enum { CrossedTarget.Blocked }
+            else { crossed_target_of(ctx.grants, ctx.g, ctx.env, ctx.type_own, tree, mut m, pli, oi) }
+        linear.push(crosses)
+        target.push(ct)
+        if crosses_cell {
+            if cell.len() == 0 { cell = Vec.filled(pli, false) }
+            cell.push(true)
+        } else if cell.len() > 0 {
+            cell.push(false)
+        }
+    }
+    let has_element_take = for u in ctx.g.uses.rows {
+        let pl = ctx.g.place(u.place)
+        let ti = blood.Ordinal.index(pl.ty)
+        let takes = u.how is blood.cfg.Use.Move
+            || (u.how is blood.cfg.Use.Value && ti < ctx.type_own.len() && !own_is_bits(ctx.type_own[ti]))
+        if pl.indexes() && takes { break true }
+    } else { false }
+    PlaceCrossings { linear, target, cell, has_element_take }
+}
+
+/// Phase 6: compute per-type, per-param, and per-path origin flags (scope frame, task, closure) plus `frame_slots`.
+/// Uses a fresh `OriginMemo` separate from `register_view_slots` so depth-64 cutoffs match.
+priv fn collect_origin_tables(ctx: DomainCtx, flags: EnvOriginFlags, tree: OwnPathTree, view_slots: Vec<OwnPathId>, mut m: TypeMemo) -> OriginTables {
+    let nt = ctx.g.types.nodes.len()
+    let dh = ctx.g.header.hash
+    let type_scope_frame: Vec<bool> = Vec.filled(nt, false)
+    let type_task: Vec<bool> = Vec.filled(nt, false)
+    let type_closure: Vec<bool> = if flags.has_closure { Vec.filled(nt, false) } else { [] }
+    let type_is_closure: Vec<bool> = if flags.has_closure { Vec.filled(nt, false) } else { [] }
+    let any_closure = false
+    let origin_memo = origin_memo_new()
+    if flags.has_sf || flags.has_task || flags.has_closure {
+        for ti in 0..nt {
+            let own = ctx.type_own[ti]
+            let ty: blood.TyId = blood.Ordinal.of(ti)
+            if flags.has_sf {
+                type_scope_frame[ti] = own.is_scope_frame || (own.holds_ref && key_has_origin(dh, ctx.g.types, ctx.env, mut m, mut origin_memo, ArgKey { home: 0, ty }, ScopeOriginKind.ScopeFrame, 0))
+            }
+            if flags.has_task {
+                type_task[ti] = own.is_task || (own.holds_ref && key_has_origin(dh, ctx.g.types, ctx.env, mut m, mut origin_memo, ArgKey { home: 0, ty }, ScopeOriginKind.Task, 0))
+            }
+            if flags.has_closure {
+                if own.holds_ref || ctx.g.types.nodes[ti] is blood.TyNode.Closure {
+                    let is_c = is_closure_opt(dh, ctx.g.types, ctx.env, mut m, Option.Some(ArgKey { home: 0, ty }))
+                    type_is_closure[ti] = is_c
+                    let has_c = is_c || key_has_origin(dh, ctx.g.types, ctx.env, mut m, mut origin_memo, ArgKey { home: 0, ty }, ScopeOriginKind.Closure, 0)
+                    type_closure[ti] = has_c
+                    if has_c { any_closure = true }
+                }
+            }
+        }
+        if flags.has_closure && !any_closure { type_closure = []; type_is_closure = [] }
+    }
+    let param_scope_frame: Vec<bool> = Vec.with_capacity(ctx.g.header.param_count.to_u64())
+    for pi in 0..ctx.g.header.param_count.to_u64() {
+        let has_sf = if pi < ctx.g.locals.rows.len() {
+            let pti = blood.Ordinal.index(ctx.g.locals.rows[pi].ty)
+            pti < type_scope_frame.len() && type_scope_frame[pti]
+        } else { false }
+        param_scope_frame.push(has_sf)
+    }
+    let path_handle: Vec<HandleKind> = Vec.with_capacity(tree.paths.len())
+    let path_heap: Vec<bool> = Vec.with_capacity(tree.paths.len())
+    let path_plain_slice: Vec<bool> = Vec.with_capacity(tree.paths.len())
+    let path_scope_frame: Vec<bool> = Vec.with_capacity(tree.paths.len())
+    let path_contains_scope_frame: Vec<bool> = Vec.with_capacity(tree.paths.len())
+    let path_closure: Vec<bool> = if any_closure { Vec.with_capacity(tree.paths.len()) } else { [] }
+    let path_contains_closure: Vec<bool> = if any_closure { Vec.with_capacity(tree.paths.len()) } else { [] }
+    for path in tree.paths {
+        let is_arena = path.root is blood.cfg.Root.Arena
+        let root_ty: blood.TyId = flow_root_ty(ctx.g, path.root) ?? blood.Ordinal.of(0)
+        let rti = blood.Ordinal.index(root_ty)
+        if is_arena {
+            path_heap.push(false)
+            path_handle.push(.Storage)
+            path_plain_slice.push(false)
+            path_scope_frame.push(false); path_contains_scope_frame.push(false)
+            if any_closure { path_closure.push(false); path_contains_closure.push(false) }
+        } else if path.steps.len() == 0 && rti < nt && !(ctx.g.types.nodes[rti] is blood.TyNode.Named) {
+            path_heap.push(heap_node(ctx.g.types.nodes[rti]))
+            path_handle.push(handle_node(ctx.g.types.nodes[rti]))
+            let root_key = ArgKey { home: 0, ty: root_ty }
+            let is_plain = ctx.g.types.nodes[rti] is .Slice
+                && own_slice_of_bits(dh, ctx.g.types, ctx.env, mut m, root_key)
+            path_plain_slice.push(is_plain)
+            let root_sf = if ctx.type_own[rti].is_scope_frame { true } else if flags.has_sf && ctx.type_own[rti].holds_ref {
+                let is_nom = ctx.g.types.nodes[rti] is blood.TyNode.Named | blood.TyNode.Variant
+                is_nom && is_scope_frame_key(dh, ctx.g.types, ctx.env, mut m, Option.Some(ArgKey { home: 0, ty: root_ty }), true)
+            } else { false }
+            path_scope_frame.push(root_sf)
+            path_contains_scope_frame.push(type_scope_frame[rti])
+            if any_closure { path_closure.push(type_is_closure[rti]); path_contains_closure.push(type_closure[rti]) }
+        } else {
+            let key = own_project_key(dh, ctx.g.types, ctx.env, mut m, root_ty, path.steps)
+            let root_sf: Option<bool> = if path.steps.len() == 0 && rti < nt { .Some(type_scope_frame[rti]) } else { .None }
+            let check_cl = any_closure && rti < nt && type_closure[rti]
+            let root_cl: Option<bool> = if path.steps.len() == 0 { .Some(true) } else { .None }
+            let pf = classify_projected_path(ctx.g, ctx.env, mut m, mut origin_memo, key, flags.has_sf, root_sf, check_cl, root_cl)
+            path_heap.push(pf.heap)
+            path_handle.push(pf.handle)
+            let plain = own_path_plain_slice(
+                dh, ctx.g.types, ctx.env, mut m, .Some(root_ty), path, key, pf,
+            )
+            path_plain_slice.push(plain)
+            path_scope_frame.push(pf.scope_frame)
+            path_contains_scope_frame.push(pf.contains_scope_frame)
+            if any_closure { path_closure.push(pf.closure); path_contains_closure.push(pf.contains_closure) }
+        }
+    }
+    let frame_slots: Vec<ViewSlotId> = []
+    if flags.has_sf {
+        for vi in 0..view_slots.len() {
+            let pi = blood.Ordinal.index(view_slots[vi])
+            if pi < path_scope_frame.len() && path_scope_frame[pi] { frame_slots.push(blood.Ordinal.of(vi)) }
+        }
+    }
+    OriginTables {
+        path_handle,
+        path_heap,
+        path_plain_slice,
+        path_scope_frame,
+        path_contains_scope_frame,
+        param_scope_frame,
+        type_scope_frame,
+        type_task,
+        type_closure,
+        type_is_closure,
+        path_closure,
+        path_contains_closure,
+        frame_slots,
+    }
+}
+
+/// Phase 7: filter buffer window shapes to owning, reference-free, non-linear get results.
+priv fn collect_buf_holders(g: blood.cfg.Cfg, op_def_temp: Vec<u32>, type_own: Vec<TypeOwn>) -> Vec<BufWindow> {
+    let buf_holders: Vec<BufWindow> = []
+    for w in buf_window_shapes(g) {
+        if w.holder is Option.None { continue }
+        let dt = op_def_temp[blood.Ordinal.index(w.get)]
+        if dt == std.u32.MAX { continue }
+        let ti = blood.Ordinal.index(g.temp_ty(blood.Ordinal.of(dt.to_u64())))
+        if ti >= type_own.len() { continue }
+        let own = type_own[ti]
+        if !own_is_bits(own) && !own.holds_ref && !own.linear { buf_holders.push(w) }
+    }
+    buf_holders
+}
+
+/// The one build; `known` reuses an earlier `type_own` over the same types and env
+/// (a recursion group's next round, or a rebuild after `copy_element_args`), or empty.
+priv fn build_body_domains_from(g: blood.cfg.Cfg, env: blood.Sigs, callee_sigs: Vec<Option<blood.FactsSig>>, known: Vec<TypeOwn>) -> BodyDomains fails { blood.Unsupported } {
+    let m = type_memo_new()
+    build_body_domains_with_memo(g, env, callee_sigs, known, mut m)?
+}
+
+priv fn build_body_domains_with_memo(g: blood.cfg.Cfg, env: blood.Sigs, callee_sigs: Vec<Option<blood.FactsSig>>, known: Vec<TypeOwn>, mut m: TypeMemo) -> BodyDomains fails { blood.Unsupported } {
+    let grants = type_grants(g.header.hash, g.types, env, g.evidence, g.header.linear_params)
+    let nt = g.types.nodes.len()
+    let type_own = if known.len() >= nt { [known[i] for i in 0..nt] } else { type_own_range(grants, g.types, env, mut m, 0) }
+    build_body_domains_in(g, env, callee_sigs, grants, move type_own, mut m)?
+}
+
+priv fn build_body_domains_in(g: blood.cfg.Cfg, env: blood.Sigs, callee_sigs: Vec<Option<blood.FactsSig>>, grants: TypeGrants, move type_own: Vec<TypeOwn>, mut m: TypeMemo) -> BodyDomains fails { blood.Unsupported } {
+    let nt = g.types.nodes.len()
+    let ctx = DomainCtx { g, env, grants, type_own }
+    let tree = seed_domain_path_tree(ctx, mut m)
+    let locals = collect_local_domains(ctx, mut m, mut tree)?
+    let extra_view_paths: Vec<OwnPathId> = []
+    seed_callee_sig_paths(g, env, callee_sigs, mut m, mut tree, mut extra_view_paths)
+    let (op_touch_off, op_touches, op_def_temp) = own_build_op_touches(g)
+    let (local_leaf_off, local_leaf_ids) = own_build_local_leaves(g.locals.rows.len(), locals.leaves)
+    let cross_temps = compute_cross_block_temps(g, op_touch_off, op_touches, op_def_temp)
+    let flags = scan_env_origins(g, env)
+    let slots = register_view_slots(ctx, flags, locals, cross_temps, extra_view_paths, mut m, mut tree)
+    own_path_finish_euler(mut tree)
+    let crossings = collect_place_crossings(ctx, locals.opened, mut m, mut tree)
+    let origins = collect_origin_tables(ctx, flags, tree, slots.view_slots, mut m)
+    if locals.body_types.nodes.len() > nt {
+        for own in type_own_range(grants, locals.body_types, env, mut m, nt) { type_own.push(own) }
+    }
+    let buf_holders = collect_buf_holders(g, op_def_temp, type_own)
+    BodyDomains {
+        types: locals.body_types,
+        path_handle: origins.path_handle,
+        path_heap: origins.path_heap,
+        path_plain_slice: origins.path_plain_slice,
+        path_scope_frame: origins.path_scope_frame,
+        path_contains_scope_frame: origins.path_contains_scope_frame,
+        param_scope_frame: origins.param_scope_frame,
+        type_scope_frame: origins.type_scope_frame,
+        type_task: origins.type_task,
+        type_closure: origins.type_closure,
+        type_is_closure: origins.type_is_closure,
+        path_closure: origins.path_closure,
+        path_contains_closure: origins.path_contains_closure,
+        frame_slots: origins.frame_slots,
+        type_own,
+        tree,
+        leaves: locals.leaves,
+        local_root_cap: locals.local_root_cap,
+        place_crosses_linear: crossings.linear,
+        place_crossed_target: crossings.target,
+        place_crosses_cell: crossings.cell,
+        view_slots: slots.view_slots,
+        type_slot_count: slots.type_slot_count,
+        view_slot_cross_block: slots.view_slot_cross_block,
+        path_view_slot: slots.path_view_slot,
+        catch_all_roots: slots.catch_all_roots,
+        uncut_cl_own_slots: slots.uncut_cl_own_slots,
+        cut_slots: slots.cut_slots,
+        unslotted_cut_roots: slots.unslotted_cut_roots,
+        body_has_str_param: locals.body_has_str_param,
+        blocks_count: g.blocks.rows.len().to_u32(),
+        ops_count: g.ops.rows.len().to_u32(),
+        has_element_take: crossings.has_element_take,
+        opened_roots: locals.opened,
+        enum_prefixes: locals.enum_prefixes,
+        buf_holders,
+        temp_read: own_temp_reads(g),
+        op_touch_off,
+        op_touches,
+        op_def_temp,
+        local_leaf_off,
+        local_leaf_ids,
+    }
+}
+priv fn own_temp_reads(g: blood.cfg.Cfg) -> Vec<Option<blood.cfg.UseId>> {
+    let out = Vec.filled(g.temps.rows.len(), Option<blood.cfg.UseId>.None)
+    for oi in 0..g.ops.rows.len() {
+        if g.ops.rows[oi] is blood.cfg.Op.Read { dst, site } {
+            let di = blood.Ordinal.index(dst)
+            if di < out.len() && out[di] is Option.None { out[di] = Option.Some { value: site } }
+        }
+    }
+    out
+}

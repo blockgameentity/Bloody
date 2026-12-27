@@ -1,0 +1,1249 @@
+namespace bsqlite;
+
+// Spine witnesses for freelist grants and frees, overflow chains,
+// cursor order and the one bottom-up balance over all four node kinds at
+// tiny pages with four frames. Every test runs on real temporary files.
+
+priv fn tt_stamp(n: u64, j: u64) -> u8 { ((n >> (8 * (3 - j % 4))) & 0xff).to_u8() }
+
+/// Page 1 an empty schema leaf, then one empty leaf root per kind byte, then
+/// spare zeroed pages. Every trailer byte [U, S) carries its page number as a
+/// repeated BE32 stamp.
+priv fn tt_image(size: u64, reserved: u8, kinds: [u8], spare: u64) -> Vec<u8> fails { Error } {
+    let h = virtual_head()
+    h.header.page_size = size
+    h.header.reserved = reserved
+    let n = 1 + kinds.len + spare
+    h.header.page_count = n
+    let u = size - reserved.to_u64()
+    let b = std.bytes.Bytes.zeroed(n * size)
+    encode_head(h, mut b)?
+    for i in 0..n {
+        let base = i * size
+        let off = if i == 0 { 100u64 } else { 0u64 }
+        if i <= kinds.len {
+            b.set(base + off, if i == 0 { PAGE_LEAF_TABLE } else { kinds[i - 1] })
+            if u != 65536 { b.put_u16_le(base + off + 5, u.to_u16().swap_bytes()) }
+        }
+        for j in u..size { b.set(base + j, tt_stamp(i + 1, j - u)) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn tt_table(root: u32) -> TreeSpec {
+    TreeSpec { id: TreeId { raw: 1 }, root: pg(root), kind: .Rowids(TableId { raw: 0 }), slots: [], order: [], unique: .None }
+}
+
+priv fn tt_index(root: u32) -> TreeSpec {
+    TreeSpec {
+        id: TreeId { raw: 2 }, root: pg(root), kind: .Secondary(IndexId { raw: 0 }),
+        slots: [.Column(ColumnId { raw: 0 }), .Rowid],
+        order: [SortTerm { field: 0, coll: .Binary, direction: .Asc }, SortTerm { field: 1, coll: .Binary, direction: .Asc }],
+        unique: .None,
+    }
+}
+
+priv fn tt_schema() -> TreeSpec {
+    TreeSpec { id: TreeId { raw: 0 }, root: pg(1), kind: .Schema, slots: [], order: [], unique: .None }
+}
+
+priv fn tt_text(id: u64, width: u64) -> Vec<u8> {
+    let text: Vec<u8> = []
+    for k in 0..width { text.push((97 + id.wrapping_add(k) % 26).to_u8()) }
+    text
+}
+
+/// Table row: (id, text of width bytes).
+priv fn tt_row(id: i64, width: u64) -> std.bytes.Bytes fails { Error } {
+    let vals: Vec<OwnedVal> = [OwnedVal.Int(id), OwnedVal.Text(tt_text(id.to_u64(), width))]
+    let out = std.bytes.Bytes.new()
+    put_record(vals.view_of(), id, [], mut out)?
+    out
+}
+
+/// Index key: four-digit k padded with x to width, then the rowid.
+priv fn tt_key(k: u64, id: i64, width: u64) -> std.bytes.Bytes fails { Error } {
+    let text: Vec<u8> = []
+    for d in [1000u64, 100, 10, 1] { text.push((48 + (k / d) % 10).to_u8()) }
+    while text.len() < width { text.push(120) }
+    let vals: Vec<OwnedVal> = [OwnedVal.Text(text)]
+    let out = std.bytes.Bytes.new()
+    let slots: Vec<Field> = [.Column(ColumnId { raw: 0 }), .Rowid]
+    put_record(vals.view_of(), id, slots.view_of(), mut out)?
+    out
+}
+
+priv fn tt_open(dir: str, name: str, image: [u8], frames: u64) -> Pager needs { std.sys.Fs } fails { Error } {
+    lp_seed("$dir/$name", image)?
+    let p = lp_open("$dir/$name", dir, frames)?
+    p
+}
+
+priv fn tt_put(mut p: Pager, spec: TreeSpec, id: i64, width: u64, mut w: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let row = tt_row(id, width)?
+    change_cell(mut p, spec, .Add(.Rowid(id), row.view_of()), mut w)?
+}
+
+priv fn tt_del(mut p: Pager, spec: TreeSpec, id: i64, mut w: TreeWork) needs { std.sys.Fs } fails { Error } {
+    change_cell(mut p, spec, .Remove(.Rowid(id)), mut w)?
+}
+
+priv fn tt_kput(mut p: Pager, spec: TreeSpec, k: u64, id: i64, width: u64, mut w: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let key = tt_key(k, id, width)?
+    change_cell(mut p, spec, .Add(.Record(key.view_of(), 2), key.view_of()), mut w)?
+}
+
+priv fn tt_kdel(mut p: Pager, spec: TreeSpec, k: u64, id: i64, width: u64, mut w: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let key = tt_key(k, id, width)?
+    change_cell(mut p, spec, .Remove(.Record(key.view_of(), 2)), mut w)?
+}
+
+/// Rowids in cursor order.
+priv fn tt_scan(mut p: Pager, spec: TreeSpec, dir: Direction) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let c = open_cursor(p, spec, .Current, dir)
+    let d = decode_new()
+    let out: Vec<i64> = []
+    let at = first(mut p, spec, mut c)?
+    while at is .Some(pos) {
+        out.push(place_rowid(mut p, spec, c, pos)?)
+        at = advance(mut p, spec, mut c, mut d)?
+    }
+    out
+}
+
+/// The rowid field of an index entry's full payload.
+priv fn tt_entry_id(mut p: Pager, spec: TreeSpec, c: Cursor, pos: Place, mut d: Decode) -> i64 needs { std.sys.Fs } fails { Error } {
+    let data = payload_at(mut p, spec, c, pos)?
+    load_payload(mut p, c.at, data, mut d.bytes)?
+    rec_fill(d.bytes.view_of(), 2, mut d.left)?
+    match rec_val(d.bytes.view_of(), d.left, 1)? {
+        .Int(x) => x
+        _ => fail Error.Corrupt
+    }
+}
+
+/// Index rowids in cursor order.
+priv fn tt_kscan(mut p: Pager, spec: TreeSpec, dir: Direction) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let c = open_cursor(p, spec, .Current, dir)
+    let d = decode_new()
+    let out: Vec<i64> = []
+    let at = first(mut p, spec, mut c)?
+    while at is .Some(pos) {
+        out.push(tt_entry_id(mut p, spec, c, pos, mut d)?)
+        at = advance(mut p, spec, mut c, mut d)?
+    }
+    out
+}
+
+priv fn tt_seek(mut p: Pager, spec: TreeSpec, dir: Direction, key: i64, bound: BoundKind) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let c = open_cursor(p, spec, .Current, dir)
+    let d = decode_new()
+    match seek(mut p, spec, mut c, .Rowid(key), bound, mut d)? {
+        .Some(pos) => .Some(place_rowid(mut p, spec, c, pos)?)
+        .None => .None
+    }
+}
+
+/// Prove every node, uniform leaf depth, table fences and chain links; record each
+/// tree and overflow page once. Returns the subtree's rowid range for table trees.
+priv fn tt_walk(mut p: Pager, spec: TreeSpec, id: PageId, depth: u64, mut leaf_depth: u64, mut seen: Vec<u32>, mut check: LayoutScratch) -> Option<(i64, i64)> needs { std.sys.Fs } fails { Error } {
+    if depth > MAX_BTREE_DEPTH { fail Error.Corrupt }
+    seen.push(id.raw)
+    let t = fetch(mut p, id, .Current, .Seek)?
+    let n = check_node(page_view(p, t)?, id, p.pool.geometry, spec, mut check)?
+    let g = p.pool.geometry
+    let lo: Option<i64> = .None
+    let hi: Option<i64> = .None
+    for k in 0..n.count {
+        let (cell, data) = tr_cell(mut p, .Current, id, n, k)?
+        if data is .Some(dd) {
+            if dd.first is .Some(f) {
+                let left = dd.total - dd.local.to_u64()
+                let cur = f
+                loop {
+                    seen.push(cur.raw)
+                    let t = fetch(mut p, cur, .Current, .Seek)?
+                    let raw = be32(page_view(p, t)?, 0)?
+                    let take = std.num.min(left, g.usable - 4)
+                    left -= take
+                    if left == 0 {
+                        if raw != 0 { fail Error.Corrupt }
+                        break
+                    }
+                    cur = node_page_ref(g, cur, raw)?
+                }
+            }
+        }
+        if n.kind is .TableLeaf {
+            let .Some(r) = cell.rowid else { fail Error.Corrupt }
+            if lo is .None { lo = .Some(r) }
+            if hi is .Some(h) { if h >= r { fail Error.Corrupt } }
+            hi = .Some(r)
+        }
+    }
+    if tr_leaf(n.kind) {
+        if leaf_depth == 0 { leaf_depth = depth + 1 } else if leaf_depth != depth + 1 { fail Error.Corrupt }
+        if lo is .Some(a) {
+            if hi is .Some(b) { return .Some((a, b)) }
+        }
+        return .None
+    }
+    let prev: Option<i64> = .None
+    let out_lo: Option<i64> = .None
+    let out_hi: Option<i64> = .None
+    for k in 0..n.count + 1 {
+        let child = tr_child(mut p, .Current, id, n, k)?
+        let range = tt_walk(mut p, spec, child, depth + 1, mut leaf_depth, mut seen, mut check)?
+        if n.kind is .TableBranch {
+            let .Some((a, b)) = range else { fail Error.Corrupt }
+            if prev is .Some(f) { if a <= f { fail Error.Corrupt } }
+            if k < n.count {
+                let (cell, _) = tr_cell(mut p, .Current, id, n, k)?
+                let .Some(fence) = cell.rowid else { fail Error.Corrupt }
+                if b > fence { fail Error.Corrupt }
+                prev = .Some(fence)
+            }
+            if out_lo is .None { out_lo = .Some(a) }
+            out_hi = .Some(b)
+        }
+    }
+    if out_lo is .Some(a) {
+        if out_hi is .Some(b) { return .Some((a, b)) }
+    }
+    .None
+}
+
+/// Every page from 1 to the extent is exactly one of: a fixed page, a tree or
+/// overflow page of the given trees, or a freelist entry.
+priv fn tt_account(mut p: Pager, trees: [TreeSpec], fixed: [u32]) -> bool needs { std.sys.Fs } fails { Error } {
+    let seen: Vec<u32> = []
+    for f in fixed { seen.push(f) }
+    let check = layout_new()
+    for spec in trees {
+        let depth = 0u64
+        let _ = tt_walk(mut p, spec, spec.root, 0, mut depth, mut seen, mut check)?
+    }
+    for f in freelist_pages(mut p)? { seen.push(f) }
+    let n = page_count(p)
+    let marks: Vec<bool> = Vec.filled(n + 1, false)
+    for s in seen {
+        if s == 0 || s.to_u64() > n || marks[s.to_u64()] { return false }
+        marks[s.to_u64()] = true
+    }
+    seen.len() == n
+}
+
+priv fn tt_width(k: u64, wide: u64) -> u64 {
+    if k == 12 { 8 } else if k == 36 { 56 } else if k == 40 { 58 } else if k % 4 == 3 { wide } else { 57 }
+}
+
+/// Pull a bare chain through the same walk a cell payload uses.
+priv fn tt_pull(mut p: Pager, first_page: PageId, total: u64, mut got: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let walk = walk_payload(Payload { page: pg(2), off: 0, total, local: 0, first: .Some(first_page) })?
+    pull_payload(mut p, .Current, mut walk, total, mut got)?
+    if walk.next is .Some { fail Error.Corrupt }
+}
+
+priv fn tt_link(mut p: Pager, page: u32, next: u8) needs { std.sys.Fs } fails { Error } {
+    let link = std.bytes.Bytes.zeroed(4)
+    link.set(3, next)
+    let wt = writable(mut p, permit_page(p, pg(page), .Existing)?)?
+    patch_page(mut p, move wt, .Replace(0, link.view_of()))?
+}
+
+/// A schema body change publishes only with its cookie change.
+priv fn tt_cookie(mut p: Pager) fails { Error } {
+    let h = header(p)
+    h.schema_cookie += 1
+    edit_header(mut p, h)?
+}
+
+/// The frozen encode_record shape over put_record: -1 NULL, -2 rowid, k column k.
+priv fn tt_record(vals: Vec<OwnedVal>, id: i64, slots: Vec<i64>) -> Vec<u8> fails { Error } {
+    let fields: Vec<Field> = []
+    for s in slots {
+        if s == -1 { fields.push(.NullAlias) }
+        else if s == -2 { fields.push(.Rowid) }
+        else if s < 0 { fail Error.Usage }
+        else { fields.push(.Column(ColumnId { raw: s.to_u32() })) }
+    }
+    let out = std.bytes.Bytes.new()
+    put_record(vals.view_of(), id, fields.view_of(), mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn tt_scramble(i: u64, n: u64) -> u64 { (i * 7919 + 13) % n }
+
+priv fn tt_node(mut p: Pager, spec: TreeSpec, id: u32) -> Node needs { std.sys.Fs } fails { Error } {
+    let check = layout_new()
+    let t = fetch(mut p, pg(id), .Current, .Seek)?
+    check_node(page_view(p, t)?, pg(id), p.pool.geometry, spec, mut check)?
+}
+
+test "tree table rows split the fixed root, scan both ways and seek both bounds at 512 bytes with four frames" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-table")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 0, [PAGE_LEAF_TABLE], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let spec = tt_table(2)
+        let w = tree_work()
+        begin(mut p, .Explicit)?
+        let n = 400u64
+        for i in 0..n {
+            let id = tt_scramble(i, n)
+            let width = if id % 37 == 0 { 700u64 } else { 4 + (id * 13) % 117 }
+            tt_put(mut p, spec, (id * 2).to_i64(), width, mut w)?
+        }
+        assert tt_account(mut p, [tt_table(2)], [1])?
+        let root = tt_node(mut p, spec, 2)?
+        assert root.kind is .TableBranch && root.count >= 1
+        let asc = tt_scan(mut p, spec, .Asc)?
+        assert asc.len() == n
+        for i in 0..n { assert asc[i] == (2 * i).to_i64() }
+        let desc = tt_scan(mut p, spec, .Desc)?
+        for i in 0..n { assert desc[i] == (2 * (n - 1 - i)).to_i64() }
+        assert tt_seek(mut p, spec, .Asc, 101, .Lower)? == .Some(102)
+        assert tt_seek(mut p, spec, .Asc, 102, .Lower)? == .Some(102)
+        assert tt_seek(mut p, spec, .Asc, 102, .Upper)? == .Some(104)
+        assert tt_seek(mut p, spec, .Desc, 101, .Lower)? == .Some(100)
+        assert tt_seek(mut p, spec, .Desc, 102, .Lower)? == .Some(102)
+        assert tt_seek(mut p, spec, .Desc, 102, .Upper)? == .Some(100)
+        assert tt_seek(mut p, spec, .Asc, 798, .Upper)? is .None
+        assert tt_seek(mut p, spec, .Desc, 0, .Upper)? is .None
+        assert tt_seek(mut p, spec, .Asc, -5, .Lower)? == .Some(0)
+        assert try { tt_put(mut p, spec, 10, 8, mut w)?; false } catch { e => e is .Corrupt }
+    }
+}
+
+test "tree table deletes shrink to one row, then an empty root leaf, with every page accounted" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-shrink")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 0, [PAGE_LEAF_TABLE], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let spec = tt_table(2)
+        let w = tree_work()
+        begin(mut p, .Explicit)?
+        let n = 300u64
+        for i in 0..n { tt_put(mut p, spec, i.to_i64(), if i % 29 == 0 { 900u64 } else { 30u64 }, mut w)? }
+        for i in 0..n {
+            let id = tt_scramble(i, n)
+            if id != 77 { tt_del(mut p, spec, id.to_i64(), mut w)? }
+            if i % 50 == 0 { assert tt_account(mut p, [tt_table(2)], [1])? }
+        }
+        let one = tt_scan(mut p, spec, .Asc)?
+        assert one.len() == 1 && one[0] == 77
+        let root = tt_node(mut p, spec, 2)?
+        assert root.kind is .TableLeaf && root.count == 1
+        assert try { tt_del(mut p, spec, 78, mut w)?; false } catch { e => e is .Corrupt }
+        tt_del(mut p, spec, 77, mut w)?
+        let empty = tt_node(mut p, spec, 2)?
+        assert empty.kind is .TableLeaf && empty.count == 0
+        assert tt_account(mut p, [tt_table(2)], [1])?
+        assert freelist_pages(mut p)?.len() == page_count(p) - 2
+    }
+}
+
+test "tree replace moves a row into overflow and back, freeing the old chain once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-replace")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 32, [PAGE_LEAF_TABLE], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let spec = tt_table(2)
+        let w = tree_work()
+        begin(mut p, .Explicit)?
+        for i in 0..6u64 { tt_put(mut p, spec, i.to_i64(), 20, mut w)? }
+        let big = tt_row(3, 2200)?
+        change_cell(mut p, spec, .Replace(.Rowid(3), big.view_of()), mut w)?
+        assert tt_account(mut p, [tt_table(2)], [1])?
+        let grown = page_count(p)
+        assert grown >= 2 + (2200 / 476)
+        let small = tt_row(3, 20)?
+        change_cell(mut p, spec, .Replace(.Rowid(3), small.view_of()), mut w)?
+        assert tt_account(mut p, [tt_table(2)], [1])?
+        assert freelist_pages(mut p)?.len() == grown - 2
+        let c = open_cursor(p, spec, .Current, .Asc)
+        let d = decode_new()
+        let pos = seek(mut p, spec, mut c, .Rowid(3), .Lower, mut d)?
+        let .Some(at) = pos else { fail Error.Corrupt }
+        let data = payload_at(mut p, spec, c, at)?
+        load_payload(mut p, .Current, data, mut d.bytes)?
+        assert d.bytes.view_of().eq(small.view_of())
+        assert try { let x = tt_row(99, 4)?; change_cell(mut p, spec, .Replace(.Rowid(99), x.view_of()), mut w)?; false } catch { e => e is .Corrupt }
+    }
+}
+
+test "tree index entries promote real records and branch deletes keep every other key exactly once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-index")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 0, [PAGE_LEAF_TABLE, PAGE_LEAF_INDEX], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let spec = tt_index(3)
+        let w = tree_work()
+        begin(mut p, .Explicit)?
+        let n = 360u64
+        for i in 0..n {
+            let k = tt_scramble(i, n)
+            tt_kput(mut p, spec, k, k.to_i64(), if k % 41 == 0 { 140u64 } else { 30u64 }, mut w)?
+        }
+        assert tt_account(mut p, [tt_table(2), tt_index(3)], [1])?
+        let root = tt_node(mut p, spec, 3)?
+        assert root.kind is .IndexBranch
+        let ids = tt_kscan(mut p, spec, .Asc)?
+        assert ids.len() == n
+        for i in 0..n { assert ids[i] == i.to_i64() }
+        assert try { tt_kput(mut p, spec, 5, 5, 30, mut w)?; false } catch { e => e is .Corrupt }
+        // Delete whatever key sits first in the root, repeatedly: each is a branch hit.
+        let gone: Vec<i64> = []
+        for _round in 0..25 {
+            let top = tt_node(mut p, spec, 3)?
+            if !(top.kind is .IndexBranch) { break }
+            let (_, data) = tr_cell(mut p, .Current, pg(3), top, 0)?
+            let .Some(dd) = data else { fail Error.Corrupt }
+            load_payload(mut p, .Current, dd, mut w.decode.aux)?
+            rec_fill(w.decode.aux.view_of(), 2, mut w.decode.right)?
+            let id = match rec_val(w.decode.aux.view_of(), w.decode.right, 1)? {
+                .Int(x) => x
+                _ => fail Error.Corrupt
+            }
+            tt_kdel(mut p, spec, id.to_u64(), id, if id % 41 == 0 { 140u64 } else { 30u64 }, mut w)?
+            gone.push(id)
+            assert tt_account(mut p, [tt_table(2), tt_index(3)], [1])?
+        }
+        assert gone.len() >= 3
+        let left = tt_kscan(mut p, spec, .Asc)?
+        assert left.len() == n - gone.len()
+        let back = tt_kscan(mut p, spec, .Desc)?
+        for i in 0..left.len() { assert back[i] == left[left.len() - 1 - i] }
+        for i in 1..left.len() { assert left[i - 1] < left[i] }
+        for g in gone { for x in left { assert x != g } }
+        for x in left { tt_kdel(mut p, spec, x.to_u64(), x, if x % 41 == 0 { 140u64 } else { 30u64 }, mut w)? }
+        let empty = tt_node(mut p, spec, 3)?
+        assert empty.kind is .IndexLeaf && empty.count == 0
+        assert tt_account(mut p, [tt_table(2), tt_index(3)], [1])?
+    }
+}
+
+test "tree P05 page 1 takes a zero-cell 0x05 top for one 445-byte schema record and collapses on delete" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-genesis")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 0, [], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let spec = tt_schema()
+        let w = tree_work()
+        let row = tt_row(1, 441)?
+        assert row.len() == 445
+        begin(mut p, .Explicit)?
+        change_cell(mut p, spec, .Add(.Rowid(1), row.view_of()), mut w)?
+        let top = tt_node(mut p, spec, 1)?
+        let .Some(child) = top.right else { fail Error.Corrupt }
+        assert top.kind is .TableBranch && top.count == 0 && child.raw == 2
+        let below = tt_node(mut p, spec, 2)?
+        assert below.kind is .TableLeaf && below.count == 1
+        assert tt_scan(mut p, spec, .Asc)?.len() == 1
+        tt_cookie(mut p)?
+        match seal(mut p)? {
+            .Some(batch) => publish(mut p, move batch, Settings {})?
+            .None => fail Error.Corrupt
+        }
+        let main = lp_read("$dir/db")?
+        assert main[100] == PAGE_INTERIOR_TABLE && main[103] == 0 && main[104] == 0 && be32(main.view_of(), 108)? == 2
+        begin(mut p, .Explicit)?
+        tt_del(mut p, spec, 1, mut w)?
+        tt_cookie(mut p)?
+        let back = tt_node(mut p, spec, 1)?
+        assert back.kind is .TableLeaf && back.count == 0
+        let free = freelist_pages(mut p)?
+        assert free.len() == 1 && free[0] == 2
+        assert tt_account(mut p, [tt_schema()], [])?
+    }
+}
+
+test "tree a three-level index root delete installs the wider predecessor exactly once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-donor")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        for wide in [34u64, 110] {
+            let image = tt_image(512, 0, [PAGE_LEAF_TABLE, PAGE_LEAF_INDEX], 0)?
+            let p = tt_open(dir, "db$wide", image.view_of(), 4)?
+            defer Pager.close(move p)
+            let spec = tt_index(3)
+            let w = tree_work()
+            begin(mut p, .Explicit)?
+            for k in 1..200u64 { tt_kput(mut p, spec, k, k.to_i64(), tt_width(k, wide), mut w)? }
+            let top = tt_node(mut p, spec, 3)?
+            assert top.kind is .IndexBranch
+            let (_, data) = tr_cell(mut p, .Current, pg(3), top, 0)?
+            let .Some(dd) = data else { fail Error.Corrupt }
+            load_payload(mut p, .Current, dd, mut w.decode.aux)?
+            rec_fill(w.decode.aux.view_of(), 2, mut w.decode.right)?
+            let id = match rec_val(w.decode.aux.view_of(), w.decode.right, 1)? {
+                .Int(x) => x
+                _ => fail Error.Corrupt
+            }
+            tt_kdel(mut p, spec, id.to_u64(), id, tt_width(id.to_u64(), wide), mut w)?
+            assert w.pending_replace is .None
+            let ids = tt_kscan(mut p, spec, .Asc)?
+            assert ids.len() == 198
+            let j = 0u64
+            for k in 1..200u64 {
+                if k.to_i64() == id { continue }
+                assert ids[j] == k.to_i64()
+                j += 1
+            }
+            assert tt_account(mut p, [tt_table(2), tt_index(3)], [1])?
+            assert tt_node(mut p, spec, 3)?.kind is .IndexBranch
+        }
+    }
+}
+
+test "tree committed trees reopen intact and an aborted transaction leaves no trace" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-reopen")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 0, [PAGE_LEAF_TABLE], 0)?
+        lp_seed("$dir/db", image.view_of())?
+        let spec = tt_table(2)
+        let w = tree_work()
+        {
+            let p = lp_open("$dir/db", dir, 4)?
+            defer Pager.close(move p)
+            begin(mut p, .Explicit)?
+            for i in 0..150u64 { tt_put(mut p, spec, i.to_i64(), 40, mut w)? }
+            match seal(mut p)? {
+                .Some(batch) => publish(mut p, move batch, Settings {})?
+                .None => fail Error.Corrupt
+            }
+        }
+        let q = lp_open("$dir/db", dir, 4)?
+        defer Pager.close(move q)
+        assert tt_scan(mut q, spec, .Asc)?.len() == 150
+        begin(mut q, .Explicit)?
+        for i in 150..300u64 { tt_put(mut q, spec, i.to_i64(), 40, mut w)? }
+        for i in 0..100u64 { tt_del(mut q, spec, i.to_i64(), mut w)? }
+        assert tt_scan(mut q, spec, .Asc)?.len() == 200
+        abort(mut q)?
+        let ids = tt_scan(mut q, spec, .Asc)?
+        assert ids.len() == 150 && ids[0] == 0 && ids[149] == 149
+    }
+}
+
+test "space freelist pops the head trunk's last leaf, then the empty trunk, then extends; frees respect U/4-8" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-free")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 32, [], 140)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let g = p.pool.geometry
+        assert trunk_capacity(g) == 118 && trunk_fill_limit(g) == 112
+        begin(mut p, .Explicit)?
+        for n in 2u32..115 { free_page(mut p, Detached { page: pg(n), use_as: .FreeTrunk })? }
+        assert header(p).freelist_trunk == 2 && header(p).freelist_pages == 113
+        free_page(mut p, Detached { page: pg(115), use_as: .FreeTrunk })?
+        let list = freelist_pages(mut p)?
+        assert list.len() == 114 && list[0] == 115 && list[1] == 2 && list[2] == 3 && list[113] == 114
+        let a = allocate_page(mut p, .FreeTrunk)?
+        let aid = detached_page(a)
+        free_page(mut p, move a)?
+        assert aid == pg(115)
+        let b = allocate_page(mut p, .FreeTrunk)?
+        let bid = detached_page(b)
+        attach_page(mut p, move b, pg(1), 0)?
+        assert bid == pg(115)
+        let c = allocate_page(mut p, .FreeTrunk)?
+        let cid = detached_page(c)
+        attach_page(mut p, move c, pg(1), 0)?
+        assert cid == pg(114) && header(p).freelist_pages == 112
+        let q = tt_open(dir, "db2", image.view_of(), 4)?
+        defer Pager.close(move q)
+        begin(mut q, .Explicit)?
+        for n in 2u32..6 { free_page(mut q, Detached { page: pg(n), use_as: .FreeTrunk })? }
+        for want in [5u32, 4, 3, 2, 142, 143] {
+            let d = allocate_page(mut q, .Node(TreeId { raw: 1 }))?
+            let did = detached_page(d)
+            attach_page(mut q, move d, pg(1), 0)?
+            assert did == pg(want)
+        }
+        assert header(q).freelist_trunk == 0 && header(q).freelist_pages == 0 && page_count(q) == 143
+    }
+}
+
+test "space a trunk over floor(U/4)-2 leaves is Corrupt before any grant" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-trunk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 32, [], 130)?
+        let bytes = std.bytes.Bytes.from_vec(move image)
+        bytes.put_u32_le(32, 2u32.swap_bytes())
+        bytes.put_u32_le(36, 120u32.swap_bytes())
+        bytes.put_u32_le(512 + 4, 119u32.swap_bytes())
+        for i in 0..119u64 { bytes.put_u32_le(512 + 8 + 4 * i, (3 + i).to_u32().swap_bytes()) }
+        let p = tt_open(dir, "db", bytes.view_of(), 4)?
+        defer Pager.close(move p)
+        begin(mut p, .Explicit)?
+        assert try { let d = allocate_page(mut p, .FreeTrunk)?; abort_detached(mut p, move d); false } catch { e => e is .Corrupt }
+    }
+}
+
+test "space freelist_pages preserves encounter order across trunks and rejects cycles, duplicates and huge counts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-free-dup")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        // Large valid multi-trunk chain: 6 trunks of 100 leaves each (606 free pages, 512B page, usable 480).
+        let (trunks, per_trunk) = (6u64, 100u64)
+        let total = trunks * (1 + per_trunk)
+        let big_img = tt_image(512, 32, [], total)?
+        let big = std.bytes.Bytes.from_vec(move big_img)
+        big.put_u32_be(32, 2)
+        big.put_u32_be(36, total.to_u32())
+        let expected: Vec<u32> = Vec.with_capacity(total)
+        let cursor = 2u32
+        for ti in 0..trunks {
+            let tpg = cursor
+            cursor += 1
+            expected.push(tpg)
+            let base = (tpg.to_u64() - 1) * 512
+            big.put_u32_be(base, if ti + 1 < trunks { tpg + 1 + per_trunk.to_u32() } else { 0u32 })
+            big.put_u32_be(base + 4, per_trunk.to_u32())
+            for li in 0..per_trunk {
+                let lpg = cursor
+                cursor += 1
+                expected.push(lpg)
+                big.put_u32_be(base + 8 + 4 * li, lpg)
+            }
+        }
+        let pb = tt_open(dir, "big", big.view_of(), 8)?
+        defer Pager.close(move pb)
+        begin(mut pb, .Explicit)?
+        let got = freelist_pages(mut pb)?
+        assert got.len() == expected.len()
+        for i in 0..expected.len() { assert got[i] == expected[i] }
+
+        // Empty freelist returns empty.
+        let empty_img = tt_image(512, 32, [], 4)?
+        let pe = tt_open(dir, "empty", empty_img.view_of(), 4)?
+        defer Pager.close(move pe)
+        begin(mut pe, .Explicit)?
+        assert freelist_pages(mut pe)?.len() == 0
+
+        // Corrupt cases: (name, extra_pages, trunk, count, patches of (off, val)).
+        // 0: zero trunk + nonzero count; 1: self-cycle 2->2; 2: 2-trunk cycle 2->3->2;
+        // 3: duplicate leaf 3 across trunks 2 and 4; 4: leaf equals trunk 2;
+        // 5: inflated header count > page_count - 1; 6: trunk leaf count exceeds remaining.
+        let cases: [(str, u64, u32, u32, [(u64, u32)])] = [
+            ("zbad", 4, 0, 1, []),
+            ("cyc1", 4, 2, 3, [(512, 2)]),
+            ("cyc2", 6, 2, 4, [(512, 3), (1024, 2)]),
+            ("dupl", 6, 2, 4, [(512, 4), (516, 1), (520, 3), (1536, 0), (1540, 1), (1544, 3)]),
+            ("lself", 4, 2, 2, [(516, 1), (520, 2)]),
+            ("huge", 4, 2, 0x7fff_ffff, []),
+            ("over", 6, 2, 2, [(516, 2), (520, 3), (524, 4)]),
+        ]
+        for c in cases {
+            let img = tt_image(512, 32, [], c.1)?
+            let b = std.bytes.Bytes.from_vec(move img)
+            b.put_u32_be(32, c.2)
+            b.put_u32_be(36, c.3)
+            for pw in c.4 { b.put_u32_be(pw.0, pw.1) }
+            let p = tt_open(dir, c.0, b.view_of(), 4)?
+            defer Pager.close(move p)
+            begin(mut p, .Explicit)?
+            assert (try freelist_pages(mut p)) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "space overflow chains take ceil(len/(U-4)) pages, end in a zero link and free exactly once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-chain")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 32, [PAGE_LEAF_TABLE], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let spec = tt_table(2)
+        begin(mut p, .Explicit)?
+        let data = tt_text(5, 1000)
+        let chain = write_chain(mut p, spec, data.view_of())?
+        let bytes = chain_bytes(chain)
+        let first_page = chain_first(chain)
+        let got = std.bytes.Bytes.new()
+        let pulled = try tt_pull(mut p, first_page, 1000, mut got)
+        free_chain(mut p, move chain)?
+        assert pulled is .Ok && bytes == 1000 && page_count(p) == 5
+        assert got.view_of().eq(data.view_of())
+        assert freelist_pages(mut p)?.len() == 3
+        let bad = write_chain(mut p, spec, data.view_of())?
+        let broke = try tt_link(mut p, 5, 9)
+        let freed = try free_chain(mut p, move bad)
+        assert broke is .Ok
+        assert match freed { .Ok(_) => false, .Err(e) => e is .Corrupt }
+    }
+}
+
+test "space trailers survive reuse at their physical addresses and new addresses get zero trailers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-trailer")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 32, [PAGE_LEAF_TABLE, PAGE_LEAF_INDEX], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let spec = tt_table(2)
+        let ix = tt_index(3)
+        let w = tree_work()
+        let original = 3u64
+        for round in 0..4u64 {
+            begin(mut p, .Explicit)?
+            let _ = push_mark(mut p, .Named("grow"))?
+            for i in 0..12u64 { if round == 0 { tt_put(mut p, spec, i.to_i64(), 90, mut w)? } }
+            let big = tt_row(5, 2200)?
+            change_cell(mut p, spec, .Replace(.Rowid(5), big.view_of()), mut w)?
+            tt_kput(mut p, ix, round, round.to_i64(), 91, mut w)?
+            if round == 1 {
+                rollback_to(mut p, mark_named(p, "grow")?)?
+            }
+            let small = tt_row(5, 90)?
+            change_cell(mut p, spec, .Replace(.Rowid(5), small.view_of()), mut w)?
+            match seal(mut p)? {
+                .Some(batch) => publish(mut p, move batch, Settings {})?
+                .None => ()
+            }
+            if round == 0 { original = page_count(p) }
+        }
+        assert tt_account(mut p, [tt_table(2), tt_index(3)], [1])?
+        let main = lp_read("$dir/db")?
+        let pages = main.len() / 512
+        assert pages == page_count(p)
+        for n in 0..pages {
+            for j in 480u64..512 {
+                let want = if n < 3 { tt_stamp(n + 1, j - 480) } else { 0u8 }
+                assert main[n * 512 + j] == want
+            }
+        }
+        assert original >= 8
+    }
+}
+
+test "space the extent skips the lock page when it grows past 1 GiB at 4096 bytes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        uj_sparse("$dir/db", 262144)?
+        let p = lp_open("$dir/db", dir, 4)?
+        defer Pager.close(move p)
+        begin(mut p, .Explicit)?
+        let d = allocate_page(mut p, .FreeTrunk)?
+        let did = detached_page(d)
+        let count = page_count(p)
+        free_page(mut p, move d)?
+        assert did == pg(262146) && count == 262146
+        assert freelist_pages(mut p)?.len() == 1
+    }
+}
+
+test "tree a full 65536-byte leaf spells its empty content area as zero" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-wide")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(65536, 0, [PAGE_LEAF_TABLE], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let spec = tt_table(2)
+        let w = tree_work()
+        begin(mut p, .Explicit)?
+        for i in 0..40u64 { tt_put(mut p, spec, i.to_i64(), 3000, mut w)? }
+        assert tt_node(mut p, spec, 2)?.kind is .TableBranch
+        for i in 0..40u64 { tt_del(mut p, spec, i.to_i64(), mut w)? }
+        let t = fetch(mut p, pg(2), .Current, .Seek)?
+        let v = page_view(p, t)?
+        assert v[0] == PAGE_LEAF_TABLE && v[3] == 0 && v[4] == 0 && v[5] == 0 && v[6] == 0
+        assert tt_account(mut p, [tt_table(2)], [1])?
+    }
+}
+
+test "tree random long sequences at 512 bytes and four frames match a model, commit and reopen" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-random")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 16, [PAGE_LEAF_TABLE, PAGE_LEAF_INDEX], 0)?
+        lp_seed("$dir/db", image.view_of())?
+        let spec = tt_table(2)
+        let ix = tt_index(3)
+        let w = tree_work()
+        let keys = 300u64
+        let model: Vec<u64> = Vec.filled(keys, 0)
+        let rng = std.rand.seeded(7u64)
+        for round in 0..3u64 {
+            let p = lp_open("$dir/db", dir, 4)?
+            defer Pager.close(move p)
+            begin(mut p, .Explicit)?
+            for _op in 0..700u64 {
+                let r = rng.next()
+                let k = r % keys
+                let width = if (r >> 12) % 23 == 0 { 600 + (r >> 20) % 900 } else { 1 + (r >> 16) % 90 }
+                let id = k.to_i64()
+                if model[k] == 0 {
+                    tt_put(mut p, spec, id, width, mut w)?
+                    tt_kput(mut p, ix, k, id, 4 + width % 50, mut w)?
+                    model[k] = width
+                } else if (r >> 8) % 3 == 0 {
+                    let row = tt_row(id, width)?
+                    change_cell(mut p, spec, .Replace(.Rowid(id), row.view_of()), mut w)?
+                    tt_kdel(mut p, ix, k, id, 4 + model[k] % 50, mut w)?
+                    tt_kput(mut p, ix, k, id, 4 + width % 50, mut w)?
+                    model[k] = width
+                } else {
+                    tt_del(mut p, spec, id, mut w)?
+                    tt_kdel(mut p, ix, k, id, 4 + model[k] % 50, mut w)?
+                    model[k] = 0
+                }
+            }
+            let want: Vec<i64> = []
+            for k in 0..keys { if model[k] != 0 { want.push(k.to_i64()) } }
+            let got = tt_scan(mut p, spec, .Asc)?
+            let kgot = tt_kscan(mut p, ix, .Asc)?
+            assert got.len() == want.len() && kgot.len() == want.len()
+            for i in 0..want.len() { assert got[i] == want[i] && kgot[i] == want[i] }
+            assert tt_account(mut p, [tt_table(2), tt_index(3)], [1])?
+            if round == 1 {
+                abort(mut p)?
+                for _undo in 0..700u64 { let _ = rng.next() }
+            } else {
+                match seal(mut p)? {
+                    .Some(batch) => publish(mut p, move batch, Settings {})?
+                    .None => fail Error.Corrupt
+                }
+            }
+            if round == 1 {
+                // The aborted round's model changes are undone by replaying the committed state.
+                let q = lp_open("$dir/db", dir, 4)?
+                defer Pager.close(move q)
+                let back = tt_scan(mut q, spec, .Asc)?
+                for k in 0..keys { model[k] = 0 }
+                for x in back {
+                    let c = open_cursor(q, spec, .Current, .Asc)
+                    let d = decode_new()
+                    let .Some(pos) = seek(mut q, spec, mut c, .Rowid(x), .Lower, mut d)? else { fail Error.Corrupt }
+                    let data = payload_at(mut q, spec, c, pos)?
+                    load_payload(mut q, .Current, data, mut d.bytes)?
+                    rec_fill(d.bytes.view_of(), 2, mut d.left)?
+                    let text = rec_val(d.bytes.view_of(), d.left, 1)?
+                    let n = match text {
+                        .Text { off: _, len } => len.to_u64()
+                        _ => fail Error.Corrupt
+                    }
+                    model[x.to_u64()] = n
+                }
+            }
+        }
+    }
+}
+
+test "tree codec varints round-trip every width, including negative rowids" {
+    let vals: Vec<u64> = [0, 1, 127, 128, 16_383, 16_384, 2_097_151, 2_097_152,
+                          34_359_738_367, 34_359_738_368, 4_398_046_511_103,
+                          562_949_953_421_311, 72_057_594_037_927_935,
+                          18_014_398_509_481_983, std.u64.MAX]
+    for v in vals {
+        let out = std.bytes.Bytes.new()
+        put_varint(mut out, v)
+        let (enc, enc_n) = encode_varint(v)
+        assert out.len() == varint_len(v)
+        assert std.slice.eq(enc[0..enc_n], out.view_of())
+        let (got, next) = varint(out.view_of(), 0)?
+        assert got == v
+        assert next == out.len()
+    }
+    for neg in [-1i64, std.i64.MIN] {
+        let out = std.bytes.Bytes.new()
+        put_varint(mut out, neg.to_u64())
+        let (enc, enc_n) = encode_varint(neg.to_u64())
+        assert out.len() == 9
+        assert std.slice.eq(enc[0..enc_n], out.view_of())
+        let (got, _) = varint(out.view_of(), 0)?
+        assert got.to_i64() == neg
+    }
+}
+
+test "tree codec a record uses the smallest serial type and SQLite constant encodings" {
+    let text: Vec<u8> = b"hi"
+    let blob: Vec<u8> = b"\x01\x02"
+    let vals: Vec<OwnedVal> = [OwnedVal.Int(0), OwnedVal.Int(1), OwnedVal.Int(-1),
+                               OwnedVal.Null, OwnedVal.Text(text), OwnedVal.Blob(blob),
+                               OwnedVal.Real(1.5)]
+    let got: Vec<u8> = tt_record(vals, 7, [])?
+    let want: Vec<u8> = b"\x08\x08\x09\x01\x00\x11\x10\x07\xff\x68\x69\x01\x02\x3f\xf8\x00\x00\x00\x00\x00\x00"
+    assert bk_same(got, want)
+}
+
+test "tree codec slots encode NULL and the rowid in the caller's field order" {
+    let text: Vec<u8> = b"x"
+    let vals: Vec<OwnedVal> = [OwnedVal.Int(10), OwnedVal.Text(text)]
+    let got: Vec<u8> = tt_record(vals, -5, [-2, -1, 0])?
+    let want: Vec<u8> = b"\x04\x01\x00\x01\xfb\x0a"
+    assert bk_same(got, want)
+    assert (try tt_record([], 1, [3])) is .Err(.Usage)
+}
+
+
+test "tree a virtual database materializes page 1 once, before its first node write or grant" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-virtual")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let p = acquire("$dir/db", .Exclusive, dir)?
+        defer Pager.close(move p)
+        virtual_geometry(mut p, 512, 0)?
+        assert is_virtual(p) && page_count(p) == 1
+        begin(mut p, .Explicit)?
+        let w = tree_work()
+        let vals: Vec<OwnedVal> = [OwnedVal.Text(b"table"), OwnedVal.Text(b"t"), OwnedVal.Text(b"t"), OwnedVal.Int(2),
+            OwnedVal.Text(b"CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)")]
+        let row = std.bytes.Bytes.new()
+        put_record(vals.view_of(), 1, [], mut row)?
+        change_cell(mut p, tt_schema(), .Add(.Rowid(1), row.view_of()), mut w)?
+        let grant = allocate_page(mut p, .Root(TreeId { raw: 1 }))?
+        let id = detached_page(grant)
+        let r = try tt_leaf_root(mut p, grant)
+        match r {
+            .Ok(_) => attach_page(mut p, move grant, pg(1), 0)?
+            .Err(e) => {
+                abort_detached(mut p, move grant)
+                fail e
+            }
+        }
+        assert id == pg(2) && page_count(p) == 2
+        tt_put(mut p, tt_table(2), 7, 30, mut w)?
+        tt_cookie(mut p)?
+        match seal(mut p)? {
+            .Some(batch) => publish(mut p, move batch, Settings {})?
+            .None => fail Error.Corrupt
+        }
+        assert !is_virtual(p) && lp_read("$dir/db")?.len() == 1024
+        let q = lp_open("$dir/db", dir, 4)?
+        defer Pager.close(move q)
+        let got = tt_scan(mut q, tt_table(2), .Asc)?
+        assert got.len() == 1 && got[0] == 7
+    }
+}
+
+priv fn tt_leaf_root(mut p: Pager, grant: Detached) needs { std.sys.Fs } fails { Error } {
+    let leaf = std.bytes.Bytes.zeroed(8)
+    leaf.set(0, PAGE_LEAF_TABLE)
+    leaf.put_u16_le(5, 512u16.swap_bytes())
+    let permit = permit_new(p, grant)?
+    let w = writable(mut p, move permit)?
+    patch_page(mut p, move w, .Replace(0, leaf.view_of()))?
+}
+
+test "tree local edits patch the leaf in place, keep its trailer and fall back to balance when full" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-local")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 16, [PAGE_LEAF_TABLE], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let spec = tt_table(2)
+        let w = tree_work()
+        begin(mut p, .Explicit)?
+        for id in 1i64..5 { tt_put(mut p, spec, id, 20, mut w)? }
+        tt_del(mut p, spec, 2, mut w)?
+        let t = fetch(mut p, pg(2), .Current, .Seek)?
+        let page = page_view(p, t)?.to_vec()
+        // A rebuild would have compacted; the local path leaves SQLite's freeblock.
+        let head = be16(page.view_of(), 1)?.to_u64()
+        assert head != 0 && be16(page.view_of(), 3)? == 3
+        for j in 496u64..512 { assert page[j] == tt_stamp(2, j - 496) }
+        let row = tt_row(3, 5)?
+        change_cell(mut p, spec, .Replace(.Rowid(3), row.view_of()), mut w)?
+        assert tt_scan(mut p, spec, .Asc)?.len() == 3
+        let id = 10i64
+        while tt_node(mut p, spec, 2)?.kind is .TableLeaf {
+            tt_put(mut p, spec, id, 20, mut w)?
+            id += 1
+        }
+        assert tt_node(mut p, spec, 2)?.kind is .TableBranch
+        assert tt_account(mut p, [spec.clone()], [1])?
+        let t2 = fetch(mut p, pg(2), .Current, .Seek)?
+        let again = page_view(p, t2)?
+        for j in 496u64..512 { assert again[j] == tt_stamp(2, j - 496) }
+        match seal(mut p)? {
+            .Some(batch) => publish(mut p, move batch, Settings {})?
+            .None => fail Error.Corrupt
+        }
+        assert tt_scan(mut p, spec, .Asc)?.len() == (id - 10 + 3).to_u64()
+    }
+}
+
+test "tree a failed cell operation is close-only once editing started and recoverable before" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-poison")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let page = ne_table(2, 512, 0, [(1i64, 99u64)])?
+        page.put_u16_le(1, (399u16).swap_bytes())
+        page.put_u16_le(5, (399u16).swap_bytes())
+        page.put_u16_le(399, 0)
+        page.put_u16_le(401, (12u16).swap_bytes())
+        let image = tt_image(512, 0, [PAGE_LEAF_TABLE, PAGE_LEAF_TABLE], 0)?
+        for k in 0..512u64 { image[1024 + k] = page.byte(k) }
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let w = tree_work()
+        begin(mut p, .Explicit)?
+        tt_put(mut p, tt_table(2), 1, 600, mut w)?
+        let spec = tt_table(3)
+        let free = header(p).freelist_pages
+        // The unabsorbed block fails at the check, before the old chain or the
+        // page moves: the transaction stays live.
+        let row = tt_row(1, 10)?
+        assert try { change_cell(mut p, spec, .Replace(.Rowid(1), row.view_of()), mut w)?; false } catch { e => e is .Corrupt }
+        assert phase_name(p) == "Editing" && header(p).freelist_pages == free
+        // So does a missing key.
+        assert try { change_cell(mut p, tt_table(2), .Remove(.Rowid(77)), mut w)?; false } catch { e => e is .Corrupt }
+        assert phase_name(p) == "Editing"
+        // An abort after an edit started pins the pager even with nothing staged.
+        tr_abort(mut p, .None)
+        assert phase_name(p) == "Poisoned"
+    }
+}
+
+priv fn tt_check_ovf_bounds(mut p: Pager, first_page: PageId, data: [u8]) needs { std.sys.Fs } fails { Error } {
+    let got_big = std.bytes.Bytes.new()
+    let w_big = walk_payload(Payload { page: pg(2), off: 0, total: 2_147_483_647, local: 0, first: .Some(first_page) })?
+    assert (try pull_payload(mut p, .Current, mut w_big, 476, mut got_big)) is .Err(.Corrupt)
+    assert got_big.len() == 0
+
+    let got_b = std.bytes.Bytes.new()
+    let w_p2_over = walk_payload(Payload { page: pg(2), off: 0, total: 4 * 476, local: 0, first: .Some(first_page) })?
+    assert (try pull_payload(mut p, .Current, mut w_p2_over, 16, mut got_b)) is .Err(.Corrupt)
+    let w_p1_over = walk_payload(Payload { page: pg(1), off: 0, total: 5 * 476, local: 0, first: .Some(first_page) })?
+    assert (try pull_payload(mut p, .Current, mut w_p1_over, 16, mut got_b)) is .Err(.Corrupt)
+    let w_self = walk_payload(Payload { page: pg(2), off: 0, total: 476, local: 0, first: .Some(pg(2)) })?
+    assert (try pull_payload(mut p, .Current, mut w_self, 16, mut got_b)) is .Err(.Corrupt)
+    let w_p1_first = walk_payload(Payload { page: pg(2), off: 0, total: 476, local: 0, first: .Some(pg(1)) })?
+    assert (try pull_payload(mut p, .Current, mut w_p1_first, 16, mut got_b)) is .Err(.Corrupt)
+
+    let got_part = std.bytes.Bytes.new()
+    let w_part = walk_payload(Payload { page: pg(2), off: 0, total: 1000, local: 0, first: .Some(first_page) })?
+    while w_part.remaining > 0 {
+        let take = std.num.min(17u64, w_part.remaining)
+        pull_payload(mut p, .Current, mut w_part, take, mut got_part)?
+    }
+    assert got_part.view_of().eq(data)
+}
+
+priv fn tt_check_ovf_cycles(mut p: Pager, first_page: PageId) needs { std.sys.Fs } fails { Error } {
+    assert page_count(p) >= 12
+    let p3 = first_page.raw
+    let p4 = p3 + 1
+    tt_link(mut p, p3, p4.to_u8())?
+    tt_link(mut p, p4, p3.to_u8())?
+    let got_cyc = std.bytes.Bytes.new()
+    assert (try tt_pull(mut p, first_page, 4 * 476, mut got_cyc)) is .Err(.Corrupt)
+    tt_link(mut p, p3, 2u8)?
+    let got_leaf = std.bytes.Bytes.new()
+    assert (try tt_pull(mut p, first_page, 3 * 476, mut got_leaf)) is .Err(.Corrupt)
+}
+
+test "pull_payload rejects oversized overflow claims and overflow cycles including across partial pulls" {
+    provide { std.sys.MemFs } {
+        // usable = 512 - 32 = 480, cap = 476 bytes per overflow page.
+        let image = tt_image(512, 32, [PAGE_LEAF_TABLE], 0)?
+        let p = tt_open("/", "ovf-bound", image.view_of(), 16)?
+        defer Pager.close(move p)
+        let spec = tt_table(2)
+        begin(mut p, .Explicit)?
+        let data = tt_text(5, 1000)
+        let chain = write_chain(mut p, spec, data.view_of())?
+        let first_page = chain_first(chain)
+        let ok1 = try { assert page_count(p) == 5; tt_check_ovf_bounds(mut p, first_page, data.view_of())? }
+        let pad = tt_text(9, 4000)
+        let extra = match (try write_chain(mut p, spec, pad.view_of())) {
+            .Ok(e) => e,
+            .Err(err) => { let _ = try free_chain(mut p, move chain); fail err }
+        }
+        let ok2: Result<(), Error> = if ok1 is .Ok { try tt_check_ovf_cycles(mut p, first_page) } else { .Ok(()) }
+        let fe = try free_chain(mut p, move extra)
+        let fc = try free_chain(mut p, move chain)
+        if ok1 is .Err(err) { fail err }
+        if ok2 is .Err(err) { fail err }
+        if fe is .Err(err) { fail err }
+        assert fc is .Err(.Corrupt)
+    }
+}
+
+priv fn tt_be16_set(mut img: Vec<u8>, off: u64, v: u64) {
+    img[off] = ((v >> 8) & 0xff).to_u8()
+    img[off + 1] = (v & 0xff).to_u8()
+}
+
+priv fn tt_be32_set(mut img: Vec<u8>, off: u64, v: u64) {
+    img[off] = ((v >> 24) & 0xff).to_u8()
+    img[off + 1] = ((v >> 16) & 0xff).to_u8()
+    img[off + 2] = ((v >> 8) & 0xff).to_u8()
+    img[off + 3] = (v & 0xff).to_u8()
+}
+
+priv fn tt_corrupt_gap_image() -> Vec<u8> fails { Error } {
+    let img = tt_image(512, 0, [PAGE_INTERIOR_TABLE, PAGE_LEAF_TABLE, PAGE_LEAF_TABLE], 0)?
+    // Page 2: interior root with left child 3 (key 2) and right child 4.
+    let p2 = 512u64
+    tt_be16_set(mut img, p2 + 3, 1)
+    tt_be16_set(mut img, p2 + 5, 507)
+    tt_be32_set(mut img, p2 + 8, 4)
+    tt_be16_set(mut img, p2 + 12, 507)
+    tt_be32_set(mut img, p2 + 507, 3)
+    img[p2 + 511] = 2u8
+    // Page 4: non-empty right sibling leaf holding rowid 100.
+    let r4 = tt_row(100, 12)?
+    let c4 = std.bytes.Bytes.new()
+    cell_body(.TableLeaf, .Some(100), r4.view_of(), .None, 512, mut c4)?
+    let p4 = 3u64 * 512u64
+    let o4 = 512u64 - c4.len()
+    tt_be16_set(mut img, p4 + 3, 1)
+    tt_be16_set(mut img, p4 + 5, o4)
+    tt_be16_set(mut img, p4 + 8, o4)
+    for k in 0..c4.len() { img[p4 + o4 + k] = c4.view_of()[k] }
+    // Page 3: non-root leaf with two cells separated by a 1-byte unaccounted gap
+    // plus a 4-byte freeblock and frag = 0; deleting rowid 1 is quiet and must
+    // fail Corrupt with identical pager phase under fast_paths 1 and 0.
+    let r0 = tt_row(1, 2)?
+    let c0 = std.bytes.Bytes.new()
+    cell_body(.TableLeaf, .Some(1), r0.view_of(), .None, 512, mut c0)?
+    let r1 = tt_row(2, 290)?
+    let c1 = std.bytes.Bytes.new()
+    cell_body(.TableLeaf, .Some(2), r1.view_of(), .None, 512, mut c1)?
+    let o1 = 512u64 - c1.len()
+    let fb = o1 - 4u64
+    let o0 = fb - 1u64 - c0.len()
+    let p3 = 2u64 * 512u64
+    tt_be16_set(mut img, p3 + 1, fb)
+    tt_be16_set(mut img, p3 + 3, 2)
+    tt_be16_set(mut img, p3 + 5, o0)
+    img[p3 + 7] = 0u8
+    tt_be16_set(mut img, p3 + 8, o0)
+    tt_be16_set(mut img, p3 + 10, o1)
+    for k in 0..c0.len() { img[p3 + o0 + k] = c0.view_of()[k] }
+    tt_be16_set(mut img, p3 + fb, 0)
+    tt_be16_set(mut img, p3 + fb + 2, 4)
+    for k in 0..c1.len() { img[p3 + o1 + k] = c1.view_of()[k] }
+    img
+}
+
+priv fn tt_phase_tag(p: Pager) -> u8 {
+    match p.phase { .Poisoned => 1u8, .Editing => 2u8, _ => 3u8 }
+}
+
+test "tr_remove_hit matches fast_paths 1/0 error and poison phase on corrupt freeblock and inflated frags" {
+    provide { std.sys.MemFs } {
+        let gap_img = tt_corrupt_gap_image()?
+        let phases: [u8; 2] = [0u8, 0u8]
+        for run in 0..2 {
+            let p = tt_open("/", "rem-gap-$run", gap_img.view_of(), 16)?
+            defer Pager.close(move p)
+            p.fast_paths = run == 0
+            begin(mut p, .Explicit)?
+            let w = tree_work()
+            assert (try tt_del(mut p, tt_table(2), 1, mut w)) is .Err(.Corrupt)
+            phases[run] = tt_phase_tag(p)
+        }
+        assert phases[0] == 1u8 && phases[1] == 1u8
+
+        // Root leaf with head == 0 and frags == 60 (within MAX_FRAG_BYTES so tr_table_head
+        // admits it) while total cell extent < 60, exercising tr_remove_hit's nf guard and
+        // fallthrough to begin_layout before editing begins.
+        let frag_img = tt_image(512, 0, [PAGE_LEAF_TABLE], 0)?
+        let ra = tt_row(1, 20)?
+        let ca = std.bytes.Bytes.new()
+        cell_body(.TableLeaf, .Some(1), ra.view_of(), .None, 512, mut ca)?
+        let rb = tt_row(2, 20)?
+        let cb = std.bytes.Bytes.new()
+        cell_body(.TableLeaf, .Some(2), rb.view_of(), .None, 512, mut cb)?
+        let ob = 512u64 - cb.len()
+        let oa = ob - ca.len()
+        assert 512u64 - oa < 60u64
+        let base = 512u64
+        tt_be16_set(mut frag_img, base + 3, 2)
+        tt_be16_set(mut frag_img, base + 5, oa)
+        frag_img[base + 7] = 60u8
+        tt_be16_set(mut frag_img, base + 8, oa)
+        tt_be16_set(mut frag_img, base + 10, ob)
+        for k in 0..ca.len() { frag_img[base + oa + k] = ca.view_of()[k] }
+        for k in 0..cb.len() { frag_img[base + ob + k] = cb.view_of()[k] }
+        for run in 0..2 {
+            let p = tt_open("/", "rem-frag-$run", frag_img.view_of(), 16)?
+            defer Pager.close(move p)
+            p.fast_paths = run == 0
+            begin(mut p, .Explicit)?
+            let w = tree_work()
+            assert (try tt_del(mut p, tt_table(2), 1, mut w)) is .Err(.Corrupt)
+            phases[run] = tt_phase_tag(p)
+        }
+        assert phases[0] == 2u8 && phases[1] == 2u8
+    }
+}
+
+priv fn ref_serial_int(v: i64) -> u64 {
+    if v == 0 { 8 }
+    else if v == 1 { 9 }
+    else if v >= -128 && v <= 127 { 1 }
+    else if v >= -32_768 && v <= 32_767 { 2 }
+    else if v >= -8_388_608 && v <= 8_388_607 { 3 }
+    else if v >= -2_147_483_648 && v <= 2_147_483_647 { 4 }
+    else if v >= -140_737_488_355_328 && v <= 140_737_488_355_327 { 5 }
+    else { 6 }
+}
+
+test "serial_int and tr_int_width match SQLite integer serial boundaries" {
+    let cases: Vec<i64> = [
+        std.i64.MIN, std.i64.MIN + 1, std.i64.MIN + 2,
+        -2, -1, 0, 1, 2,
+        std.i64.MAX - 2, std.i64.MAX - 1, std.i64.MAX,
+    ]
+    for k in 0..63u64 {
+        let p = (1u64 << k).to_i64()
+        for d in [-2i64, -1i64, 0i64, 1i64, 2i64] {
+            cases.push(p + d)
+            cases.push(-p + d)
+        }
+    }
+    for v in cases {
+        assert serial_int(v) == ref_serial_int(v)
+    }
+
+    let widths: [u64; 17] = [0, 1, 2, 3, 4, 6, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for t in 0..17u64 {
+        assert tr_int_width(t) == widths[t]
+    }
+    // Values above 6, including u8 truncation edges and low bytes in 1..=6, must return 0.
+    for t in [127u64, 128u64, 255u64, 256u64, 257u64, 262u64, 0x1_0000_0001u64, std.u64.MAX] {
+        assert tr_int_width(t) == 0
+    }
+}

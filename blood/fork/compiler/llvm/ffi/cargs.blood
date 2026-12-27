@@ -1,0 +1,834 @@
+namespace compiler;
+
+/// The record classification the call's signature gave the parameter `c_arg` is writing
+/// ([[c_sig_abi]]); a site built without one (a lone argument) classifies the record alone.
+pub fn c_site_agg(s: CSite, c: FnCtx, m: BirModule, mut memo: EmitMemo, def: u32) -> CAgg fails { BodyGap } {
+    if s.at < s.aggs.len() { if s.aggs[s.at] is .Some(value) { return value.clone() } }
+    let hfa = if !s.fixed && c.target is LlvmTarget.Aarch64Windows { AapcsHfa.Gpr } else { AapcsHfa.Allow }
+    c_aggregate_param(m, mut memo, c.target, def, hfa)?
+}
+
+/// A scalar C argument for `target`. In a variadic tail C's default promotions apply: an integer
+/// narrower than `int` (and `bool`) widens to `i32`, sign-extended when signed and zero-extended
+/// when not, and a `half` or `float` widens to `double`, as clang passes them.
+pub fn c_scalar_arg(mut out: str, mut fe: FnEmitter, target: LlvmTarget, mut s: CSite, scalar: BirScalar, v: str, is_bool: bool) {
+    let lty = llvm_scalar(scalar)
+    if s.fixed {
+        c_operand(mut s, lty, c_scalar_param_for(target, scalar), v)
+        return
+    }
+    let r = scalar_row(scalar)
+    if r.float && r.bits < 64 {
+        let n = fresh_tmp(mut fe)
+        let cvpf = ir_id("%cvpf_", n)
+        inst_ir3(mut out, fe, "  ~0 = fpext ~1 ~2 to double", cvpf, lty, v)
+        c_operand(mut s, "double", "double", cvpf)
+    } else if !r.float && r.bits < 32 {
+        let n = fresh_tmp(mut fe)
+        let ext: str = if r.signed && !is_bool { "sext" } else { "zext" }
+        let cvpi = ir_id("%cvpi_", n)
+        inst_ir4(mut out, fe, "  ~0 = ~1 ~2 ~3 to i32", cvpi, ext, lty, v)
+        c_operand(mut s, "i32", "i32", cvpi)
+    } else { c_operand(mut s, lty, lty, v) }
+}
+
+pub fn check_c_layout_target_int(m: BirModule, t: LlvmTarget, ty: u32) fails { BodyGap } {
+    if c_layout_target_int_mismatch(m, t, ty, 0) is .Some(bits) {
+        fail BodyGap { reason: "std.ffi target-sized integer is $bits bits in C on this target but one 64-bit word in Blood, so it cannot sit inside a C layout here" }
+    }
+}
+
+pub fn check_c_def_target_int(m: BirModule, t: LlvmTarget, def: u32) fails { BodyGap } {
+    if c_def_target_int_mismatch(m, t, def, 0) is .Some(bits) {
+        fail BodyGap { reason: "std.ffi target-sized integer is $bits bits in C on this target but one 64-bit word in Blood, so it cannot sit inside a C layout here" }
+    }
+}
+
+/// The Blood word `word` (an `i64`) as the target's C integer: cut to 32 bits where the target's
+/// is, trapping first when the value does not fit.
+pub fn c_target_int_arg(mut out: str, mut fe: FnEmitter, c: FnCtx, mut s: CSite, kind: CTargetIntKind, signed: bool, word: str) {
+    let scalar = c_target_int_scalar(c.target, kind, signed)
+    if bit_width(scalar) == 64 { return c_scalar_arg(mut out, mut fe, c.target, mut s, scalar, word, false) }
+    let cut = c_target_int_cut(mut out, mut fe, signed, word)
+    c_scalar_arg(mut out, mut fe, c.target, mut s, scalar, cut, false)
+}
+
+/// The Blood word `word` cut to a 32-bit C integer, trapping first when it does not fit.
+priv fn c_target_int_cut(mut out: str, mut fe: FnEmitter, signed: bool, word: str) -> str {
+    let n = fresh_tmp(mut fe)
+    let ctbad = ir_id("%ctbad_", n)
+    if signed {
+        let ctlo = ir_id("%ctlo_", n)
+        let cthi = ir_id("%cthi_", n)
+        push_ir_icmp(mut out, fe, ctlo, IcmpPred.Slt, "i64", word, "-2147483648")
+        push_ir_icmp(mut out, fe, cthi, IcmpPred.Sgt, "i64", word, "2147483647")
+        inst_ir3(mut out, fe, "  ~0 = or i1 ~1, ~2", ctbad, ctlo, cthi)
+    } else { push_ir_icmp(mut out, fe, ctbad, IcmpPred.Ugt, "i64", word, "4294967295") }
+    let ctrap = ir_id("ctrap_", n)
+    let ctok = ir_id("ctok_", n)
+    push_ir_cond_br(mut out, fe, ctbad, ctrap, ctok)
+    push_ir_label(mut out, ctrap); inst_trap(mut out, mut fe, "assertion_failed"); push_ir_label(mut out, ctok)
+    let ctn = ir_id("%ctn_", n)
+    inst_ir2(mut out, fe, "  ~0 = trunc i64 ~1 to i32", ctn, word)
+    ctn
+}
+
+/// The word a `TargetInt` argument's `std.ffi` wrapper holds, read from its cell at `ptr`.
+/// When `freeze_u` is set, freezes the loaded word before returning it.
+priv fn c_target_int_word(mut out: str, mut fe: FnEmitter, ptr: str, freeze_u: bool) -> str {
+    let n = fresh_tmp(mut fe)
+    let raw = ir_id("%ctw_", n)
+    push_ir_load(mut out, fe, raw, "i64", ptr, 8)
+    if !freeze_u { return raw }
+    let fn_id = fresh_tmp(mut fe)
+    let ctwf = ir_id("%ctwf_", fn_id)
+    inst_ir2(mut out, fe, "  ~0 = freeze i64 ~1", ctwf, raw)
+    ctwf
+}
+
+/// Rejects a fieldless enum whose tag width differs from the C scalar pointer LLVM type `lty`.
+priv fn c_check_scalar_enum_width(m: BirModule, memo: AbiMemo, ty: u32, lty: str) fails { BodyGap } {
+    let base: u32 = peel_ref_ty(m, ty)
+    let .Some(row) = c_fieldless_enum_row_in(m, memo, base) else { return }
+    let e = m.enums[row]
+    if llvm_scalar(enum_tag_scalar(e)) != lty {
+        fail BodyGap { reason: "C scalar pointer width ($lty) does not match fieldless enum tag width" }
+    }
+}
+
+/// Suffixes for the SSA temporaries emitted by [[c_load_bool_byte]].
+priv struct CBoolTmp { priv raw: view str, priv frz: view str, priv masked: view str, priv plain: view str, priv zext: view str }
+
+/// Loads a `bool` byte (`i8`, align 1) from `src` and widens it to `lty` when `lty != "i8"`.
+/// When `freeze_u` is set, freezes and masks to `{0, 1}` instead of attaching `!range !{i8 0, i8 2}`.
+priv fn c_load_bool_byte(mut out: str, fe: FnEmitter, pfx: view str, n: u64, src: view str, lty: view str, freeze_u: bool, tmp: CBoolTmp) -> str {
+    let byte: str = if freeze_u {
+        let nid = ir_id("", n)
+        inst_ir4(mut out, fe, "  %~0~1_~2 = load i8, ptr ~3, align 1", pfx, tmp.raw, nid, src)
+        inst_ir4(mut out, fe, "  %~0~1_~2 = freeze i8 %~0~3_~2", pfx, tmp.frz, nid, tmp.raw)
+        let masked = "%${pfx}${tmp.masked}_${n}"
+        inst_ir4(mut out, fe, "  ~0 = and i8 %~1~2_~3, 1", masked, pfx, tmp.frz, nid)
+        masked
+    } else {
+        let plain = "%${pfx}${tmp.plain}_${n}"
+        inst_ir2(mut out, fe, "  ~0 = load i8, ptr ~1, align 1, !range !{i8 0, i8 2}", plain, src)
+        plain
+    }
+    if lty == "i8" { return byte }
+    let zext = "%${pfx}${tmp.zext}_${n}"
+    inst_ir3(mut out, fe, "  ~0 = zext i8 ~1 to ~2", zext, byte, lty)
+    zext
+}
+
+/// Scalar layout and load flags for [[c_stage_scalar_ptr]].
+@derive(Copy)
+priv struct CScalarStage {
+    priv lty: view str
+    priv sal: u64
+    priv scalar: BirScalar
+    priv is_bool: bool
+    priv freeze_u: bool
+}
+
+/// Stages a scalar (or `bool`, stored as one `i8` byte at align 1) from `src` into scratch cell
+/// `stk` typed `spec.lty` at `align ${spec.sal}`, naming temporaries with `pfx` (`"so"` or `"sp"`).
+priv fn c_stage_scalar_ptr(mut out: str, fe: FnEmitter, pfx: str, n: u64, src: str, stk: str, spec: CScalarStage) fails { BodyGap } {
+    let CScalarStage { lty, sal, scalar, is_bool, freeze_u } = spec
+    if is_bool && is_float(scalar) {
+        fail BodyGap { reason: "a C scalar pointer for bool needs an integer scalar" }
+    }
+    let init: str = if is_bool {
+        let leaf: view str = if lty == "i8" { "init" } else { "binit" }
+        c_load_bool_byte(mut out, fe, pfx, n, src, lty, freeze_u, CBoolTmp { raw: "braw", frz: "bfrz", masked: leaf, plain: leaf, zext: "init" })
+    } else if freeze_u {
+        let init = "%${pfx}init_${n}"
+        let nid = ir_id("", n)
+        emit_ir4(mut out, fe, "  %~0raw_~1 = load ~2, ptr ~3, align ~n\n", sal, pfx, nid, lty, src)
+        inst_ir4(mut out, fe, "  ~0 = freeze ~1 %~2raw_~3", init, lty, pfx, nid)
+        init
+    } else {
+        let init = "%${pfx}init_${n}"
+        push_ir_load(mut out, fe, init, lty, src, sal)
+        init
+    }
+    push_ir_store(mut out, fe, lty, init, stk, sal)
+}
+
+/// How a C-written place relates to union storage: `Plain` holds no union and is not backed by
+/// one, `InUnion` is backed by union storage without holding a `@repr(C, union)` itself, and
+/// `ContainsUnion` already holds one.
+@derive(Copy)
+priv enum CWriteUnion { Plain, InUnion, ContainsUnion }
+
+/// Whether a C-writable `pad_ty` must be frozen after the call: either it already holds a
+/// `@repr(C, union)` (`ContainsUnion`), or the place is backed by union storage (`InUnion`) and
+/// `pad_ty` may carry unwritten padding or inactive variant bytes.
+priv fn c_write_needs_freeze(m: BirModule, mut memo: AbiMemo, write_union: CWriteUnion, pad_ty: u32) -> bool {
+    match write_union {
+        CWriteUnion.ContainsUnion => true
+        CWriteUnion.InUnion => ty_may_have_padding(m, mut memo, pad_ty, 0)
+        CWriteUnion.Plain => false
+    }
+}
+
+/// Whether a writable C slice of `elem` at `place` needs a post-call freeze (`freeze_u` already
+/// covers `place_has_union_field(place) || place_targets_union_slice(fe, place)`).
+priv fn c_slice_needs_freeze(fe: FnEmitter, m: BirModule, mut memo: AbiMemo, place: BirPlace, freeze_u: bool, elem: u32) -> bool {
+    let has_union = ty_contains_union(m, memo, elem, 0)
+    let in_union = freeze_u || place_is_union_slice(fe, place)
+    let wu: CWriteUnion = if has_union { CWriteUnion.ContainsUnion } else if in_union { CWriteUnion.InUnion } else { CWriteUnion.Plain }
+    c_write_needs_freeze(m, mut memo, wu, elem)
+}
+
+/// Lowers a non-nullable C slice or string place, emits its pointer operand, queues post-call
+/// freeze and foreign-tag checks when `access` is writable, and returns its length SSA value.
+priv fn c_push_slice_arg(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, mut s: CSite, place: BirPlace, pty: u32, access: CEntryAccess, freeze_u: bool) -> str fails { BodyGap } {
+    let writable = access is CEntryAccess.Writable
+    let (p, l): (str, str) = c_slice_or_str(mut out, mut fe, c, m, mut memo, place)?
+    c_operand(mut s, "ptr", c_lent_arg(m, memo.abi, writable, pty), p)
+    // C may write any byte into a `mut [T]`: freeze union-carrying elements first and
+    // check `bool`s and tags when the call returns, on every path, before Blood reads them.
+    if writable && c_slice_elem(m, pty) is .Some(elem) {
+        if c_slice_needs_freeze(fe, m, mut memo.abi, place, freeze_u, elem) {
+            s.restores.push(c_slice_freeze_ir(mut fe, m, mut memo.abi, p, l, elem))
+        }
+        s.restores.push(c_foreign_slice_tags(mut fe, m, mut memo.abi, p, l, elem))
+    }
+    l
+}
+
+/// Queues post-call freeze and foreign-tag checks for a writable C record pointer `ptr` (`none` is
+/// the nullable `i1` guard, or `""` when non-nullable).
+priv fn c_queue_struct_out(m: BirModule, mut memo: AbiMemo, mut s: CSite, ty: u32, ptr: str, none: str, freeze_u: bool) {
+    let .Some(def) = c_record_def(m, ty) else { return }
+    let has_union = struct_contains_union(m, memo, def, 0)
+    let wu: CWriteUnion = if has_union { CWriteUnion.ContainsUnion } else if freeze_u { CWriteUnion.InUnion } else { CWriteUnion.Plain }
+    if c_write_needs_freeze(m, mut memo, wu, peel_ref_ty(m, ty)) {
+        let fsa = def_size_align(m, mut memo, def)
+        if fsa.size > 0 { s.freeze_outs.push(CFreezeOut { ptr: ptr.clone(), size: fsa.size, align: fsa.align, none: none.clone() }) }
+    }
+    s.tag_outs.push(CTagOut { ptr: ptr.clone(), def, none: none.clone() })
+}
+
+@derive(Copy)
+priv struct CPlaceFlags { priv freeze_u: bool, priv tag_read: CTagRead }
+
+/// The [[CEntryAccess]] for a C parameter's `writable` flag.
+priv fn c_access(writable: bool) -> CEntryAccess {
+    if writable { CEntryAccess.Writable } else { CEntryAccess.ReadOnly }
+}
+
+priv fn c_arg_by_value(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, mut s: CSite, cp: CParam, reg: u32) fails { BodyGap } {
+    match cp {
+        CParam.TargetInt { kind, signed } => {
+            let rty = body_reg_ty(c, reg).to_u64()
+            if rty >= m.types.len() { fail BodyGap { reason: "C argument type out of range" } }
+            let word = if m.types[rty] is BirTypeNode.Scalar { reg_ssa(fe, reg) } else { c_target_int_word(mut out, mut fe, "%areg_$reg", false) }
+            c_target_int_arg(mut out, mut fe, c, mut s, kind, signed, word)
+        }
+        CParam.Int { scalar } | CParam.Float { scalar } => {
+            let rty = body_reg_ty(c, reg)
+            if rty.to_u64() >= m.types.len() { fail BodyGap { reason: "C argument type out of range" } }
+            let is_bool = m.types[rty.to_u64()] is BirTypeNode.Bool
+            let v: str = if is_bool {
+                let n = fresh_tmp(mut fe)
+                let cbz = ir_id("%cbz_", n)
+                inst_ir3(mut out, fe, "  ~0 = zext i1 ~1 to ~2", cbz, reg_ssa(fe, reg), llvm_scalar(scalar))
+                cbz
+            } else if uses_reg_cell(m, mut memo.abi, rty) {
+                let n = fresh_tmp(mut fe)
+                let lty = llvm_scalar(scalar)
+                let cas = ir_id("%cas_", n)
+                push_ir_load(mut out, fe, cas, lty, ir_id("%areg_", reg.to_u64()), scalar_layout(scalar).align)
+                cas
+            } else { reg_ssa(fe, reg) }
+            c_scalar_arg(mut out, mut fe, c.target, mut s, scalar, v, is_bool)
+        }
+        CParam.StructVal { def } => c_arg_struct_val_ptr(mut out, mut fe, c, m, mut memo, mut s, "%areg_$reg", def, false)?,
+        _ => fail BodyGap { reason: "C argument needs a place" }
+    }
+}
+
+/// The target-sized C integer shape a `CParam.TargetInt` / `TargetIntPtr` argument passes, and
+/// whether the place it reads is union-backed.
+@derive(Copy)
+priv struct CTargetIntArg { priv kind: CTargetIntKind, priv signed: bool, priv freeze_u: bool }
+
+priv fn c_arg_target_int_place(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, mut s: CSite, place: BirPlace, target: CTargetIntArg) fails { BodyGap } {
+    let CTargetIntArg { kind, signed, freeze_u } = target
+    let (pptr, _): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, false)?
+    let word = c_target_int_word(mut out, mut fe, pptr, freeze_u)
+    c_target_int_arg(mut out, mut fe, c, mut s, kind, signed, word)
+}
+
+priv fn c_arg_scalar_place(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, mut s: CSite, place: BirPlace, scalar: BirScalar, freeze_u: bool) fails { BodyGap } {
+    let (pptr, pty): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, false)?
+    if pty.to_u64() >= m.types.len() { fail BodyGap { reason: "C argument type out of range" } }
+    let n = fresh_tmp(mut fe); let lty = llvm_scalar(scalar)
+    let is_bool = m.types[pty.to_u64()] is BirTypeNode.Bool
+    let v: str = if is_bool {
+        c_load_bool_byte(mut out, fe, "cbp", n, pptr, lty, freeze_u, CBoolTmp { raw: "l", frz: "f", masked: "m", plain: "l", zext: "z" })
+    } else if freeze_u {
+        let cval = ir_id("%cval_", n)
+        let cvalf = ir_id("%cvalf_", n)
+        push_ir_load(mut out, fe, cval, lty, pptr, scalar_layout(scalar).align)
+        inst_ir3(mut out, fe, "  ~0 = freeze ~1 ~2", cvalf, lty, cval)
+        cvalf
+    } else {
+        let cval = ir_id("%cval_", n)
+        push_ir_load(mut out, fe, cval, lty, pptr, scalar_layout(scalar).align)
+        cval
+    }
+    c_scalar_arg(mut out, mut fe, c.target, mut s, scalar, v, is_bool)
+}
+
+/// Stages record `def` read from `raw_ptr` for a `StructVal` C argument, freezing through a
+/// `%cfzsv_` cell when `freeze_u` is set or the record holds a union.
+priv fn c_arg_struct_val_ptr(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, mut s: CSite, raw_ptr: str, def: u32, freeze_u: bool) fails { BodyGap } {
+    let a = c_site_agg(s, c, m, mut memo, def)?
+    let frz = freeze_u || struct_contains_union(m, memo.abi, def, 0)
+    let pptr: str = if frz {
+        if a.size > 0 {
+            let n = fresh_tmp(mut fe)
+            let tmp = ir_id("%cfzsv_", n)
+            c_push_entry_alloca(mut fe, tmp, c_agg_type_name(m, mut memo, def)?, a.align)
+            if a.pass is CPass.Scalar && a.ty == "i1" && a.size == 1 {
+                let v = c_load_bool_byte(mut out, fe, "cfzs", n, raw_ptr, "i8", true, CBoolTmp { raw: "b", frz: "f", masked: "m", plain: "b", zext: "" })
+                push_ir_store(mut out, fe, "i8", v, tmp, 1)
+            } else {
+                push_frozen_copy(mut out, mut fe, tmp, a.align, raw_ptr, a.align, a.size)
+            }
+            tmp
+        } else { raw_ptr }
+    } else { raw_ptr }
+    c_agg_arg_ptr(mut out, mut fe, mut s, pptr, a)
+}
+
+priv fn c_arg_struct_val_place(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, mut s: CSite, place: BirPlace, def: u32, freeze_u: bool) fails { BodyGap } {
+    let (raw_ptr, _): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, false)?
+    c_arg_struct_val_ptr(mut out, mut fe, c, m, mut memo, mut s, raw_ptr, def, freeze_u)?
+}
+
+priv fn c_arg_slice(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, mut s: CSite, place: BirPlace, access: CEntryAccess, freeze_u: bool) fails { BodyGap } {
+    let pty = place_type(c.f, place)
+    check_c_layout_target_int(m, c.target, pty)?
+    let l = c_push_slice_arg(mut out, mut fe, c, m, mut memo, mut s, place, pty, access, freeze_u)?
+    if c_abi_ptr(c_abi(c.target)) is PtrWidth.B32 {
+        let n = fresh_tmp(mut fe)
+        let gt = ir_id("%cslen_gt_", n)
+        let trap = ir_id("cslen_trap_", n)
+        let ok = ir_id("cslen_ok_", n)
+        push_ir_icmp(mut out, fe, gt, IcmpPred.Ugt, "i64", l, "4294967295")
+        push_ir_cond_br(mut out, fe, gt, trap, ok)
+        push_ir_label(mut out, trap); inst_trap(mut out, mut fe, "assertion_failed"); push_ir_label(mut out, ok)
+        let len32 = ir_id("%cslen32_", n)
+        inst_ir2(mut out, fe, "  ~0 = trunc i64 ~1 to i32", len32, l)
+        c_operand(mut s, "i32", "i32", len32)
+    } else { c_operand(mut s, "i64", "i64", l) }
+}
+
+priv fn c_arg_slice_ptr(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, mut s: CSite, place: BirPlace, access: CEntryAccess, nullable: bool, pf: CPlaceFlags) fails { BodyGap } {
+    let writable = access is CEntryAccess.Writable
+    let pty = place_type(c.f, place)
+    check_c_layout_target_int(m, c.target, pty)?
+    if !nullable {
+        let _ = c_push_slice_arg(mut out, mut fe, c, m, mut memo, mut s, place, pty, access, pf.freeze_u)?
+        return
+    }
+    // `None` is `NULL`; `Some` lends its slice's data pointer, as `[T]` does.
+    let (pptr, _): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, writable)?
+    let eh = c_enum(m, pty)?
+    let layout = body_layout(m, mut memo.abi, eh)?
+    let inner = c_option_inner_ty_in(m, memo.abi, eh)?
+    let freeze_elem: Option<u32> = if writable && c_slice_elem(m, inner) is .Some(elem) {
+        if has_foreign_tags(m, mut memo.abi, elem, 0) {
+            fail BodyGap { reason: "a nullable C slice pointer C writes holds tags it would have to check" }
+        }
+        if c_slice_needs_freeze(fe, m, mut memo.abi, place, pf.freeze_u, elem) { Option<u32>.Some(elem) } else { Option<u32>.None }
+    } else { Option<u32>.None }
+    let (n, val): (u64, str) = if niche_in_payload(layout) {
+        let raw = encoded_unit(layout, 0) ?? fail BodyGap {
+            reason: "a nullable C slice pointer argument needs None as variant 0",
+        }
+        let n = fresh_tmp(mut fe)
+        let otagp = byte_gep(mut out, fe, ir_id("%otagp_", n), pptr, niche_offset(layout))
+        c_none_word_at(mut out, fe, layout.tag, otagp, n, ir_id("", raw), pf.tag_read)
+        c_some_branch(mut out, fe, n, "sp")
+        (n, pptr.clone())
+    } else {
+        let opt = require_tagged(m, mut memo, eh, "a nullable C slice pointer argument")?
+        let n = c_none_at(mut out, mut fe, opt, pptr, pf.tag_read)
+        let val = c_some(mut out, fe, m, mut memo.abi, n, "sp", opt, pptr, true)
+        (n, val)
+    }
+    let pal = if c_abi_ptr(c_abi(c.target)) is PtrWidth.B32 { 4u64 } else { 8u64 }
+    let nid = ir_id("", n)
+    push_ir_load(mut out, fe, ir_id("%spd_", n), "ptr", val, pal)
+    if freeze_elem is Option.Some {
+        let idx_ty = ptr_idx_ty(fe.ptr_width)
+        inst_ir3(mut out, fe, "  %splp_~0 = getelementptr inbounds { ptr, i64 }, ptr ~1, ~2 0, i32 1", nid, val, idx_ty)
+        inst_ir1(mut out, fe, "  %spld_~0 = load i64, ptr %splp_~0, align 8", nid)
+    }
+    let spdone = ir_id("spdone_", n)
+    push_ir_br(mut out, fe, spdone)
+    push_ir_label(mut out, spdone)
+    let spp = ir_id("%spp_", n)
+    inst_ir2(mut out, fe, "  ~0 = phi ptr [ null, %spnone_~1 ], [ %spd_~1, %spsome_~1 ]", spp, nid)
+    if freeze_elem is .Some(elem) {
+        let spl = ir_id("%spl_", n)
+        inst_ir2(mut out, fe, "  ~0 = phi i64 [ 0, %spnone_~1 ], [ %spld_~1, %spsome_~1 ]", spl, nid)
+        s.restores.push(c_slice_freeze_ir(mut fe, m, mut memo.abi, spp, spl, elem))
+    }
+    c_operand(mut s, "ptr", c_lent_arg(m, memo.abi, writable, inner), spp)
+}
+
+priv fn c_arg_iovecs(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, mut s: CSite, place: BirPlace) fails { BodyGap } {
+    let (p, len_s): (str, str) = slice_slot_parts(mut out, mut fe, c, m, mut memo, place)?
+    let n = fresh_tmp(mut fe)
+    let nid = ir_id("", n)
+    let cnt = ir_id("%ciov_cnt_", n)
+    inst_ir2(mut out, fe, "  %ciov_gt_~0 = icmp ugt i64 ~1, 2147483647", nid, len_s)
+    inst_ir2(mut out, fe, "  %ciov_cl_~0 = select i1 %ciov_gt_~0, i64 2147483647, i64 ~1", nid, len_s)
+    inst_ir2(mut out, fe, "  ~0 = trunc i64 %ciov_cl_~1 to i32", cnt, nid)
+    c_operand(mut s, "ptr", c_lent(false), p); c_operand(mut s, "i32", "i32", cnt)
+}
+
+priv fn c_arg_cstr_or_argv(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, mut s: CSite, place: BirPlace, is_argv: bool) fails { BodyGap } {
+    let temp: CStringTemp = if is_argv {
+        let (ptr, len): (str, str) = c_argv_items(mut out, mut fe, c, m, mut memo, place)?
+        CStringTemp { id: fresh_tmp(mut fe), ptr, len, kind: CStrKind.Argv }
+    } else {
+        let stk = c_slot(mut fe)
+        let (ptr, len): (str, str) = c_slice_or_str(mut out, mut fe, c, m, mut memo, place)?
+        let arena_alloc: str = if c.f.uses_arena {
+            for r in m.runtime { if r.name == "std.rt.arena_alloc" { break memo_fn_symbol(m, memo, r.def)? } } else { "" }
+        } else { "" }
+        let kind = if arena_alloc.len() > 0 { CStrKind.StackOrArena { stk, alloc_sym: arena_alloc } } else { CStrKind.StackOrHeap { stk } }
+        CStringTemp { id: fresh_tmp(mut fe), ptr, len, kind }
+    }
+    let idx = s.strings.len()
+    let tid = temp.id
+    s.guards.push(CGuard.StringTemp { index: idx }); s.strings.push(temp)
+    c_operand(mut s, "ptr", "ptr noalias readonly", "%cstrbuf_${tid}")
+}
+
+priv fn c_arg_struct_ptr(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, mut s: CSite, place: BirPlace, access: CEntryAccess, nullable: bool, pf: CPlaceFlags) fails { BodyGap } {
+    let writable = access is CEntryAccess.Writable
+    let (pptr, pty): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, writable)?
+    check_c_layout_target_int(m, c.target, pty)?
+    let v: str = if nullable {
+        let eh = c_enum(m, pty)?
+        let opt = require_tagged(m, mut memo, eh, "a nullable C struct argument")?
+        let n = c_none_at(mut out, mut fe, opt, pptr, pf.tag_read)
+        let is_none: str = "%oisn_$n"
+        let copay = ir_id("%copay_", n)
+        let coptr = ir_id("%coptr_", n)
+        push_ir_gep_field(mut out, fe, copay, enum_type_name(opt), pptr, 1)
+        inst_ir3(mut out, fe, "  ~0 = select i1 ~1, ptr null, ptr ~2", coptr, is_none, copay)
+        if writable {
+            let inner = c_option_inner_ty_in(m, memo.abi, eh)?
+            c_queue_struct_out(m, mut memo.abi, mut s, inner, copay, is_none, pf.freeze_u)
+        }
+        coptr
+    } else {
+        if writable { c_queue_struct_out(m, mut memo.abi, mut s, pty, pptr, "", pf.freeze_u) }
+        if writable && is_string_pool_ty(m, pty) {
+            let n = fresh_tmp(mut fe)
+            let spolenp = ir_id("%spolenp_", n)
+            let spolen = ir_id("%spolen_", n)
+            inst_ir3(mut out, fe, "  ~0 = getelementptr inbounds i8, ptr ~1, i64 ~2", spolenp, pptr, ir_id("", BYTES_LEN_OFFSET))
+            push_ir_load(mut out, fe, spolen, "i64", spolenp, 8)
+            s.pools.push(CStrPoolCheck { ptr: pptr.clone(), old_len: spolen, id: n })
+        }
+        pptr
+    }
+    c_operand(mut s, "ptr", c_lent_arg(m, memo.abi, writable, pty), v)
+}
+
+priv fn c_arg_target_int_ptr(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, mut s: CSite, place: BirPlace, target: CTargetIntArg) fails { BodyGap } {
+    let CTargetIntArg { kind, signed, freeze_u } = target
+    // The scratch cell is the target's width: the word is cut into it (trapping when it
+    // does not fit) and `c_writeback_outs` widens what C left there back into the word.
+    let (pptr, _): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, true)?
+    let word = c_target_int_word(mut out, mut fe, pptr, freeze_u)
+    let stk = c_slot(mut fe)
+    let n = fresh_tmp(mut fe)
+    if bit_width(c_target_int_scalar(c.target, kind, signed)) == 64 {
+        push_ir_store(mut out, fe, "i64", word, stk, 8)
+        s.copies.push(CCopy { lty: "i64", sal: 8, stk: stk.clone(), dest: pptr, opt: Option<TaggedEnum>.None, id: n })
+    } else {
+        let cut = c_target_int_cut(mut out, mut fe, signed, word)
+        push_ir_store(mut out, fe, "i32", cut, stk, 4)
+        s.copies.push(CCopy { lty: "i32", sal: 4, stk: stk.clone(), dest: pptr, opt: Option<TaggedEnum>.None, id: n, widen: if signed { "sext" } else { "zext" } })
+    }
+    c_operand(mut s, "ptr", c_lent(true), stk)
+}
+
+priv fn c_arg_scalar_ptr(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, mut s: CSite, place: BirPlace, scalar: BirScalar, nullable: bool, pf: CPlaceFlags) fails { BodyGap } {
+    let (pptr, pty): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, true)?
+    let stk = c_slot(mut fe)
+    let sal = scalar_layout(scalar).align
+    let lty = llvm_scalar(scalar)
+    let cb: CCopy = if nullable {
+        let eh = c_enum(m, pty)?
+        let opt = require_tagged(m, mut memo, eh, "a nullable C scalar pointer argument")?
+        let inner = c_option_inner_ty_in(m, memo.abi, eh)?
+        c_check_scalar_enum_width(m, memo.abi, inner, lty)?
+        let is_bool = inner.to_u64() < m.types.len() && m.types[inner.to_u64()] is BirTypeNode.Bool
+        let n = c_none_at(mut out, mut fe, opt, pptr, pf.tag_read)
+        let val_ptr = c_some(mut out, fe, m, mut memo.abi, n, "so", opt, pptr, true)
+        c_stage_scalar_ptr(mut out, fe, "so", n, val_ptr, stk, CScalarStage { lty, sal, scalar, is_bool, freeze_u: pf.freeze_u })?
+        let sodone = ir_id("sodone_", n)
+        push_ir_br(mut out, fe, sodone)
+        push_ir_label(mut out, sodone)
+        let nid = ir_id("", n)
+        let soptr = ir_id("%soptr_", n)
+        inst_ir3(mut out, fe, "  ~0 = phi ptr [ null, %sonone_~1 ], [ ~2, %sosome_~1 ]", soptr, nid, stk)
+        c_operand(mut s, "ptr", c_lent(true), soptr)
+        CCopy { lty, sal, stk, dest: pptr, opt: Option<TaggedEnum>.Some(opt), id: n, is_bool, ty: Option<u32>.Some(inner) }
+    } else {
+        let n = fresh_tmp(mut fe)
+        c_check_scalar_enum_width(m, memo.abi, pty, lty)?
+        let is_bool = pty.to_u64() < m.types.len() && m.types[pty.to_u64()] is BirTypeNode.Bool
+        c_stage_scalar_ptr(mut out, fe, "sp", n, pptr, stk, CScalarStage { lty, sal, scalar, is_bool, freeze_u: pf.freeze_u })?
+        c_operand(mut s, "ptr", c_lent(true), stk)
+        CCopy { lty, sal, stk, dest: pptr, opt: Option<TaggedEnum>.None, id: n, is_bool, ty: Option<u32>.Some(pty) }
+    }
+    s.copies.push(cb)
+}
+
+priv fn c_arg_handle(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, mut s: CSite, place: BirPlace, nullable: bool, pf: CPlaceFlags) fails { BodyGap } {
+    let (pptr, pty): (str, u32) = read_call_place(mut out, mut fe, c, m, mut memo, place)?
+    let n: u64 = if nullable {
+        let def = c_enum(m, pty)?
+        let opt = require_tagged(m, mut memo, def, "a nullable C handle argument")?
+        let id = c_none_at(mut out, mut fe, opt, pptr, pf.tag_read)
+        let ptr = c_some(mut out, fe, m, mut memo.abi, id, "ho", opt, pptr, true)
+        let inner = c_option_inner_ty_in(m, memo.abi, def)?
+        let fld_ptr = c_handle_addr_ptr(mut out, fe, m, mut memo, id, inner, ptr)?
+        let n = id
+        c_load_handle_addr(mut out, fe, memo.abi.ptr, fld_ptr, n, pf.freeze_u, "hh")
+        let hodone = ir_id("hodone_", n)
+        push_ir_br(mut out, fe, hodone)
+        push_ir_label(mut out, hodone)
+        let nid = ir_id("", n)
+        inst_ir1(mut out, fe, "  %hoptr_~0 = phi ptr [ null, %honone_~0 ], [ %hhptr_~0, %hosome_~0 ]", nid)
+        inst_ir1(mut out, fe, "  %hobad_~0 = phi i1 [ false, %honone_~0 ], [ %hhbad_~0, %hosome_~0 ]", nid)
+        id
+    } else {
+        let n = fresh_tmp(mut fe)
+        let fld_ptr = c_handle_addr_ptr(mut out, fe, m, mut memo, n, pty, pptr)?
+        c_load_handle_addr(mut out, fe, memo.abi.ptr, fld_ptr, n, pf.freeze_u, "ho")
+        n
+    }
+    s.guards.push(CGuard.Handle { id: n })
+    c_operand(mut s, "ptr", "ptr", "%hoptr_$n")
+}
+
+priv fn c_arg_handle_ptr(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, mut s: CSite, place: BirPlace, nullable: bool, pf: CPlaceFlags) fails { BodyGap } {
+    let (pptr, pty): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, true)?
+    let is_b32 = memo.abi.ptr is PtrWidth.B32
+    let stk = c_slot(mut fe)
+    if nullable {
+        let def = c_enum(m, pty)?
+        let opt = require_tagged(m, mut memo, def, "a nullable C handle out-parameter")?
+        let n = fresh_tmp(mut fe)
+        let isn = c_none_at(mut out, mut fe, opt, pptr, pf.tag_read)
+        let val = c_some(mut out, fe, m, mut memo.abi, n, "ho", opt, pptr, false)
+        let inner = c_option_inner_ty_in(m, memo.abi, def)?
+        let word = c_handle_addr_ptr(mut out, fe, m, mut memo, n, inner, val)?
+        let nid = ir_id("", n)
+        if pf.freeze_u {
+            inst_ir2(mut out, fe, "  %hokeraw_~0 = load i64, ptr ~1, align 8", nid, word)
+            inst_ir1(mut out, fe, "  %hokept_~0 = freeze i64 %hokeraw_~0", nid)
+        } else {
+            inst_ir2(mut out, fe, "  %hokept_~0 = load i64, ptr ~1, align 8", nid, word)
+        }
+        inst_ir2(mut out, fe, "  %hokw_~0 = select i1 ~1, i64 0, i64 %hokept_~0", nid, ir_id("%oisn_", isn))
+        if is_b32 {
+            inst_ir1(mut out, fe, "  %hokp_~0 = inttoptr i64 %hokw_~0 to ptr", nid)
+            inst_ir2(mut out, fe, "  store ptr %hokp_~0, ptr ~1, align 4", nid, stk)
+            s.outs.push(CWordOut { pptr: pptr.clone(), opt, stk: stk.clone(), word, scratch: CScratchKind.Ptr, id: n })
+        } else {
+            inst_ir2(mut out, fe, "  store i64 %hokw_~0, ptr ~1, align 8", nid, stk)
+            s.outs.push(CWordOut { pptr: pptr.clone(), opt, stk: stk.clone(), word, scratch: CScratchKind.Word, id: n })
+        }
+        c_operand(mut s, "ptr", "ptr", stk)
+    } else {
+        let n = fresh_tmp(mut fe)
+        let word = c_handle_addr_ptr(mut out, fe, m, mut memo, n, pty, pptr)?
+        let nid = ir_id("", n)
+        if pf.freeze_u {
+            inst_ir2(mut out, fe, "  %hnhraw_~0 = load i64, ptr ~1, align 8", nid, word)
+            inst_ir1(mut out, fe, "  %hnh_~0 = freeze i64 %hnhraw_~0", nid)
+        } else {
+            inst_ir2(mut out, fe, "  %hnh_~0 = load i64, ptr ~1, align 8", nid, word)
+        }
+        if is_b32 {
+            inst_ir1(mut out, fe, "  %hnp_~0 = inttoptr i64 %hnh_~0 to ptr", nid)
+            inst_ir2(mut out, fe, "  store ptr %hnp_~0, ptr ~1, align 4", nid, stk)
+            s.null_outs.push(CNullOut { pptr: word, stk: stk.clone(), scratch: CScratchKind.Ptr, id: n })
+        } else {
+            inst_ir2(mut out, fe, "  store i64 %hnh_~0, ptr ~1, align 8", nid, stk)
+            s.null_outs.push(CNullOut { pptr: word, stk: stk.clone(), scratch: CScratchKind.Word, id: n })
+        }
+        c_operand(mut s, "ptr", "ptr", stk)
+    }
+}
+
+pub fn c_arg(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, mut s: CSite, cp: CParam, arg: BirCallArg) fails { BodyGap } {
+    match arg {
+        BirCallArg.ByValue { reg, convention: _ } => c_arg_by_value(mut out, mut fe, c, m, mut memo, mut s, cp, reg)?
+        BirCallArg.ByPlace { place, convention: _ } => {
+            let freeze_u = place_has_union_field(place) || place_targets_union_slice(fe, place)
+            let pf = CPlaceFlags { freeze_u, tag_read: if freeze_u { CTagRead.Frozen } else { CTagRead.Plain } }
+            match cp {
+                CParam.TargetInt { kind, signed } => c_arg_target_int_place(mut out, mut fe, c, m, mut memo, mut s, place, CTargetIntArg { kind, signed, freeze_u })?
+                CParam.Int { scalar } | CParam.Float { scalar } => c_arg_scalar_place(mut out, mut fe, c, m, mut memo, mut s, place, scalar, freeze_u)?
+                CParam.StructVal { def } => c_arg_struct_val_place(mut out, mut fe, c, m, mut memo, mut s, place, def, freeze_u)?
+                CParam.Slice { writable } => c_arg_slice(mut out, mut fe, c, m, mut memo, mut s, place, c_access(writable), freeze_u)?
+                CParam.SlicePtr { writable, nullable } => c_arg_slice_ptr(mut out, mut fe, c, m, mut memo, mut s, place, c_access(writable), nullable, pf)?
+                CParam.IoVecs => c_arg_iovecs(mut out, mut fe, c, m, mut memo, mut s, place)?
+                CParam.CStr | CParam.Argv => c_arg_cstr_or_argv(mut out, mut fe, c, m, mut memo, mut s, place, cp is CParam.Argv)?
+                CParam.StructPtr { writable, nullable } => c_arg_struct_ptr(mut out, mut fe, c, m, mut memo, mut s, place, c_access(writable), nullable, pf)?
+                CParam.TargetIntPtr { kind, signed } => c_arg_target_int_ptr(mut out, mut fe, c, m, mut memo, mut s, place, CTargetIntArg { kind, signed, freeze_u })?
+                CParam.ScalarPtr { scalar, nullable } => c_arg_scalar_ptr(mut out, mut fe, c, m, mut memo, mut s, place, scalar, nullable, pf)?
+                CParam.Handle { nullable } => c_arg_handle(mut out, mut fe, c, m, mut memo, mut s, place, nullable, pf)?
+                CParam.HandlePtr { nullable } => c_arg_handle_ptr(mut out, mut fe, c, m, mut memo, mut s, place, nullable, pf)?
+                _ => fail BodyGap { reason: "invalid C place argument" }
+            }
+        }
+    }
+}
+
+pub fn c_enum(m: BirModule, ty: u32) -> u32 fails { BodyGap } {
+    if ty.to_u64() >= m.types.len() { fail BodyGap { reason: "expected C handle or option" } }
+    match m.types[ty.to_u64()] { BirTypeNode.Enum { def } => def, _ => fail BodyGap { reason: "expected C handle or option" } }
+}
+
+/// Emits `%<pfx>bad_<nid>` (`i1`): true when `addr` (`i64`) is zero, or on `PtrWidth.B32` when
+/// it exceeds `0xFFFF_FFFF` and would truncate in `inttoptr i64 ... to ptr`.
+priv fn c_check_handle_addr(
+    mut out: str, fe: FnEmitter, pw: PtrWidth, addr: str, pfx: str, nid: str,
+) {
+    match pw {
+        .B64 => inst_ir3(mut out, fe, "  %~0bad_~1 = icmp eq i64 ~2, 0", pfx, nid, addr)
+        .B32 => {
+            inst_ir3(mut out, fe, "  %~0z_~1 = icmp eq i64 ~2, 0", pfx, nid, addr)
+            inst_ir3(mut out, fe, "  %~0hi_~1 = icmp ugt i64 ~2, 4294967295", pfx, nid, addr)
+            inst_ir2(mut out, fe, "  %~0bad_~1 = or i1 %~0z_~1, %~0hi_~1", pfx, nid)
+        }
+    }
+}
+
+priv fn c_load_handle_addr(
+    mut out: str, fe: FnEmitter, pw: PtrWidth, fld_ptr: str, n: u64, freeze_u: bool, out_pfx: str,
+) {
+    let nid = ir_id("", n)
+    if freeze_u {
+        inst_ir2(mut out, fe, "  %hhraw_~0 = load i64, ptr ~1, align 8", nid, fld_ptr)
+        inst_ir1(mut out, fe, "  %hhaddr_~0 = freeze i64 %hhraw_~0", nid)
+    } else {
+        inst_ir2(mut out, fe, "  %hhaddr_~0 = load i64, ptr ~1, align 8", nid, fld_ptr)
+    }
+    c_check_handle_addr(mut out, fe, pw, ir_id("%hhaddr_", n), out_pfx, nid)
+    inst_ir2(mut out, fe, "  %~0ptr_~1 = inttoptr i64 %hhaddr_~1 to ptr", out_pfx, nid)
+}
+
+pub fn c_handle_addr_ptr(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo, id: u64, ty: u32, base: str) -> str fails { BodyGap } {
+    if is_transparent_u64_struct(m, ty) { base.clone() } else { let h = require_tagged(m, mut memo, c_enum(m, ty)?, "a C handle")?; c_addr(mut out, fe, m, mut memo.abi, id, h, base) }
+}
+
+/// The payload type inside the nullable C option at `row` (`variants[1].fields[0]`), failing
+/// closed on a missing or payload-less option.
+priv fn c_option_inner_ty_row(m: BirModule, row: Option<u32>) -> u32 fails { BodyGap } {
+    match row {
+        .None => fail BodyGap { reason: "missing C option" }
+        .Some(value) => {
+            let vs = m.enums[value.to_u64()].variants
+            if vs.len() < 2 || vs[1].fields.len() == 0 { fail BodyGap { reason: "C option is missing its Some payload" } }
+            vs[1].fields[0].ty
+        }
+    }
+}
+
+/// Indexed counterpart to [[c_option_inner_ty]] using `memo`'s enum-row lookup.
+priv fn c_option_inner_ty_in(m: BirModule, memo: AbiMemo, def: u32) -> u32 fails { BodyGap } {
+    c_option_inner_ty_row(m, memo_enum_row(memo, def))?
+}
+
+/// The payload type inside a nullable C option (`variants[1].fields[0]`). `verify_fn` checks the
+/// nullable C shapes of every `CCall` (`VerifyRule.COptionShape`); the bounds check also protects
+/// direct emitter callers on malformed options.
+pub fn c_option_inner_ty(m: BirModule, def: u32) -> u32 fails { BodyGap } {
+    c_option_inner_ty_row(m, enum_at(m, def))?
+}
+
+@derive(Copy)
+priv enum CTagRead { Plain, Frozen }
+
+priv fn c_none_word_at(
+    mut out: str, fe: FnEmitter, tag: BirScalar, otagp: str, n: u64, none_raw: str, mode: CTagRead,
+) {
+    let tag_lty = llvm_scalar(tag)
+    let tag_al = scalar_layout(tag).align
+    let otag = ir_id("%otag_", n)
+    match mode {
+        CTagRead.Plain => push_ir_load(mut out, fe, otag, tag_lty, otagp, tag_al),
+        CTagRead.Frozen => {
+            let otagr = ir_id("%otagr_", n)
+            push_ir_load(mut out, fe, otagr, tag_lty, otagp, tag_al)
+            inst_ir3(mut out, fe, "  ~0 = freeze ~1 ~2", otag, tag_lty, otagr)
+        }
+    }
+    push_ir_icmp(mut out, fe, ir_id("%oisn_", n), IcmpPred.Eq, tag_lty, otag, none_raw)
+}
+
+priv fn c_none_at(
+    mut out: str, mut fe: FnEmitter, opt: TaggedEnum, pptr: str, mode: CTagRead,
+) -> u64 {
+    let n = fresh_tmp(mut fe)
+    let otagp = ir_id("%otagp_", n)
+    push_ir_gep_field(mut out, fe, otagp, enum_type_name(opt), pptr, 0)
+    c_none_word_at(mut out, fe, opt.layout.tag, otagp, n, "0", mode)
+    n
+}
+
+priv fn c_some_branch(mut out: str, fe: FnEmitter, n: u64, pfx: str) {
+    let is_none = ir_id("%oisn_", n)
+    let nid = ir_id("", n)
+    inst_ir3(mut out, fe, "  br i1 ~0, label %~1none_~2, label %~1some_~2", is_none, pfx, nid)
+    emit_ir2(mut out, fe, "~0none_~1:~r", 0u64, pfx, nid)
+    inst_ir2(mut out, fe, "  br label %~0done_~1", pfx, nid)
+    emit_ir2(mut out, fe, "~0some_~1:~r", 0u64, pfx, nid)
+}
+
+pub fn c_some(mut out: str, fe: FnEmitter, m: BirModule, mut memo: AbiMemo, n: u64, pfx: str, opt: TaggedEnum, pptr: str, branch: bool) -> str {
+    let opt_ety = enum_type_name(opt)
+    let opt_vty1 = enum_variant_type_name(opt, 1)
+    let slot = variant_field_slot(m, mut memo, opt.def, 1, 0)
+    let nid = ir_id("", n)
+    if branch { c_some_branch(mut out, fe, n, pfx) }
+    inst_ir4(mut out, fe, "  %~0pay_~1 = getelementptr inbounds ~2, ptr ~3, i64 0, i32 1", pfx, nid, opt_ety, pptr)
+    let val = "%${pfx}val_${n}"
+    emit_ir4(mut out, fe, "  ~0 = getelementptr inbounds ~1, ptr %~2pay_~3, i64 0, i32 ~n\n", slot, val, opt_vty1, pfx, nid)
+    val
+}
+
+pub fn c_addr(mut out: str, fe: FnEmitter, m: BirModule, mut memo: AbiMemo, n: u64, handle: TaggedEnum, hptr: str) -> str {
+    let h_ety = enum_type_name(handle)
+    let h_vty0 = enum_variant_type_name(handle, 0)
+    let slot = variant_field_slot(m, mut memo, handle.def, 0, 0)
+    let pay = ir_id("%hhpay_", n)
+    let fld = ir_id("%hhfld_", n)
+    push_ir_gep_field(mut out, fe, pay, h_ety, hptr, 1)
+    push_ir_gep_field(mut out, fe, fld, h_vty0, pay, slot)
+    fld
+}
+
+/// The record definition a C struct pointer names: `ty` itself, or what a `view`/`mut` of it views.
+pub fn c_record_def(m: BirModule, ty: u32) -> Option<u32> {
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Struct { def } | BirTypeNode.Enum { def } => .Some(def)
+        BirTypeNode.View { elem } | BirTypeNode.Mut { elem } => c_record_def(m, elem)
+        _ => .None
+    }
+}
+
+/// Zero-copy (ptr, len) extraction for slices, view str (`{ ptr, i64 }`), and owned str
+/// (`{ ptr, i64, i64 }`, read through the SSO-aware `str_ptr_len_at`). A deref of a `view str`
+/// is the 16-byte pair that points at a str, never a 24-byte str: `place_type` unwraps the
+/// deref, so only the place itself says which load is safe (`place_is_str`).
+pub fn c_slice_or_str(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, place: BirPlace) -> (str, str) fails { BodyGap } {
+    let pty = place_type(c.f, place)
+    if place_is_str(m, place, pty) {
+        let (pptr, _): (str, u32) = place_ptr(mut out, mut fe, c, m, mut memo, place)?
+        let s = str_ptr_len_at(mut out, mut fe, pptr)
+        (s.ptr, s.len)
+    } else {
+        slice_slot_parts(mut out, mut fe, c, m, mut memo, place)?
+    }
+}
+
+/// One entry-block staging cell for the site that needs it: the definition renders every cell
+/// under its entry label, so a cell inside a loop is allocated once per call.
+pub fn c_push_entry_alloca(mut fe: FnEmitter, name: str, ty: str, align: u64) {
+    fe.allocas.push(IrAlloca { name: name.clone(), ty: ty.clone(), align })
+}
+
+pub fn c_push_entry_alloca_init(mut fe: FnEmitter, name: str, ty: str, align: u64, init: AllocaInit) {
+    fe.allocas.push(IrAlloca { name: name.clone(), ty: ty.clone(), align, init })
+}
+
+/// The cells the walk took so far, leaving none behind.
+pub fn take_entry_allocas(mut fe: FnEmitter) -> Vec<IrAlloca> {
+    fe.has_buf_cow_tmp = false
+    std.mem.take(mut fe.allocas)
+}
+
+pub fn c_capture(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, mut s: CSite, sig: CSignature, cb: CCallback, args: Vec<BirCallArg>, first: u64, has_ctx: bool) -> str fails { BodyGap } {
+    let key: u32 = match cb.target { .None => fail BodyGap { reason: "missing callback target" }, .Some(value) => value }
+    let hash = memo_cb_tag(m, memo, key)?
+    c_operand(mut s, "ptr", "ptr", "@__blood_cb_$hash")
+    if sig.kind is FfiKind.ClassAddMethod { c_operand(mut s, "ptr", "ptr", memo_cbenc_symbol(m, memo, key)?) }
+    let f = m.functions[fn_row_or_gap(memo.abi.functions, key)?].function
+    let is_fallible = f.fails is Option.Some
+    if cb.captures == 0 && !is_fallible { return "null" }
+    let abi = callee_abi(m, mut memo.abi, key, f)
+    let (env_ty, env_al, _, _, res_al): (str, u64, u64, str, u64) = cb_env_layout(m, mut memo, f, abi, cb)
+    let n = fresh_tmp(mut fe)
+    let ctx: str = if is_fallible {
+        c_push_entry_alloca(mut fe, "%cbenv_$n", env_ty, env_al)
+        "%cbenv_$n"
+    } else { c_slot(mut fe) }
+    for k in 0..cb.captures {
+        let j = cb.params.len() + k
+        let arg = args[first + k]
+        if arg is BirCallArg.ByValue { reg, .. } && owns_buf(m, body_reg_ty(c, reg), mut memo.abi) {
+            fail BodyGap { reason: "a callback capture moves a buffer owner by value: every call would drop its handle words" }
+        }
+        let pa = abi.params[j]
+        let pty = f.params[j].ty
+        let cell = env_capture_cell(mut out, mut fe, c, m, mut memo, arg, pa, pty)?
+        queue_capture_arg_union_freezes(mut out, mut fe, c, m, mut memo.abi, arg, pa, pty, cell, Option<(str, str)>.None, mut s.freeze_post)
+        emit_ir4(mut out, fe, "  %cbw_~n_~0 = getelementptr inbounds [~1 x ptr], ptr ~2, i64 0, i64 ~0\n  store ptr ~3, ptr %cbw_~n_~0, align ~p\n", n, "${k}", "${cb.captures}", ctx, cell)
+    }
+    if f.fails is .Some(cb_res) {
+        emit_ir2(mut out, fe, "  %cbes_~n = getelementptr inbounds ~0, ptr ~1, i64 0, i32 1\n  store i64 0, ptr %cbes_~n, align 8\n", n, env_ty, ctx)
+        s.fail_cbs.push(CFallibleCb { env_ptr: ctx.clone(), env_ty: env_ty.clone(), cb_res_def: cb_res.def, cb_res_al: res_al, id: n })
+    }
+    if !has_ctx {
+        let pal = ptr_bytes(memo.abi.ptr)
+        let slot: str = "@__blood_cbctx_$hash"
+        emit_ir2(mut out, fe, "  %cbslot_~n = call ptr @llvm.threadlocal.address.p0(ptr ~0)\n  %cbold_~n = load ptr, ptr %cbslot_~n, align ~p\n  store ptr ~1, ptr %cbslot_~n, align ~p\n", n, slot, ctx)
+        // Ahead of any `mut [T]` tag check already queued, so a trap there leaves the slot restored.
+        let back: str = "  store ptr %cbold_$n, ptr %cbslot_$n, align $pal\n"
+        // A trap `_longjmp`s past that restore, so the slot also links a node in this frame that
+        // `@__blood_export_unwind` replays (`@__blood_ctx_restore_head`, unlinked with the restore).
+        if cbctx_chain(c) {
+            c_push_entry_alloca(mut fe, "%cbnode_$n", "[4 x ptr]", pal)
+            for sym in ["@__blood_ctx_restore_head", "@__blood_export_jmp"] {
+                if rt_export_tls_row(c.rt_mode, c.target, sym) is .Some(row) { fe.traps.sites.push(row) }
+            }
+            let ctx_call = rt_tls_addr_call(c.rt_mode, c.target, "@__blood_ctx_restore_head")
+            let jmp_call = rt_tls_addr_call(c.rt_mode, c.target, "@__blood_export_jmp")
+            emit_ir2(mut out, fe, "  %cbhp_~n = ~0\n  %cbhd_~n = load ptr, ptr %cbhp_~n, align ~p\n  store ptr %cbhd_~n, ptr %cbnode_~n, align ~p\n  %cbns_~n = getelementptr inbounds [4 x ptr], ptr %cbnode_~n, i64 0, i64 1\n  store ptr %cbslot_~n, ptr %cbns_~n, align ~p\n  %cbno_~n = getelementptr inbounds [4 x ptr], ptr %cbnode_~n, i64 0, i64 2\n  store ptr %cbold_~n, ptr %cbno_~n, align ~p\n  %cbja_~n = ~1\n  %cbjp_~n = load ptr, ptr %cbja_~n, align ~p\n  %cbnj_~n = getelementptr inbounds [4 x ptr], ptr %cbnode_~n, i64 0, i64 3\n  store ptr %cbjp_~n, ptr %cbnj_~n, align ~p\n  store ptr %cbnode_~n, ptr %cbhp_~n, align ~p\n", n, ctx_call, jmp_call)
+            back.push("  store ptr %cbhd_$n, ptr %cbhp_$n, align $pal\n")
+        }
+        back.push(s.restores)
+        s.restores = back
+    }
+    ctx
+}
+
+/// Whether a C call that publishes `@__blood_cbctx_*` slots also links a restore node on
+/// `@__blood_ctx_restore_head`: a native `--cdylib`, `--export-rt` or `--dylib` build, whose trap
+/// `_longjmp`s past the call's own restore. A program or resident image exits on a trap instead.
+pub fn cbctx_chain(c: FnCtx) -> bool {
+    (c.rt_mode is RtMode.Library || c.rt_mode is RtMode.HostExport || c.rt_mode is RtMode.Shared) && !target_is_wasm(c.target)
+}
+
+/// The checks [[foreign_tags_ir]] writes for memory C filled: each branches to `bad` on a tag (or a
+/// `bool`) outside its type and otherwise falls through; `pfx` and `n` keep their names apart.
+/// `looped` once a fixed array's walk wrote a loop, for the definition that takes `ir`.
+pub struct TagWalk { ir: str, pfx: str, n: u64, bad: str, looped: bool = false }

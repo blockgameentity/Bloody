@@ -1,0 +1,460 @@
+/// Unit and subprocess trap/fault tests for `std.ffi.CStr`: page-guarded `Arena` lifetime safety
+/// across Blood accessors and C `CParam.Handle` calls, plus C-originated `CStr` round-trips.
+namespace std.ffi;
+
+/// The C entry points this file's round-trip tests call beside the shared trap harness.
+priv extern service CStrLibc {
+    fn strlen(p: std.ffi.CStr) -> std.ffi.CSize = "strlen";
+    fn strerror(errnum: i32) -> std.ffi.CStr = "strerror";
+    fn getenv(name: std.ffi.CStr) -> Option<std.ffi.CStr> = "getenv";
+}
+
+priv fn expect_prot_none_fault(run: || -> ()) needs { std.os.Libc, std.test.TrapChild, std.test.Asserts } fails { std.os.Errno } {
+    if std.os.target_os() >= 2u8 { return }
+    let status: i32 = std.test.run_child(run)?
+    let sig: i32 = status & 127i32
+    // SIGSEGV (11) on Linux & macOS, or SIGBUS (10 on Darwin / 7 on Linux).
+    let sigbus: i32 = if std.os.target() is .MacOs { 10i32 } else { 7i32 }
+    assert sig == 11i32 || sig == sigbus
+}
+
+priv fn read_cstr_without_arena(c: CStr) -> (u64, u64, str) fails { std.Malformed } {
+    (c.as_ptr(), c.len(), c.to_str()?)
+}
+
+test "CStr round-trips empty, UTF-8, >255B, >1MiB, and C-originated const char * without Arena" {
+    provide { CStrLibc } {
+        // C-originated CStr returned from libc `strerror(ENOENT)` and `getenv("PATH")` works with zero `Arena` provided.
+        let c_err: CStr = CStrLibc.strerror(std.os.ENOENT)
+        let (c_ptr, c_len, c_txt): (u64, u64, str) = read_cstr_without_arena(c_err)?
+        assert c_ptr != 0u64 && c_len > 0u64 && c_txt.len == c_len
+        assert CStrLibc.strlen(c_err).to_u64() == c_len
+
+        let opt_unset: Option<CStr> = provide { std.mem.Arena } {
+            CStrLibc.getenv(CStr.from_str("__BLOOD_DEFINITELY_UNSET_ENV_99182736__")?)
+        }
+        assert opt_unset is Option.None
+
+        let opt_path: Option<CStr> = provide { std.mem.Arena } {
+            CStrLibc.getenv(CStr.from_str("PATH")?)
+        }
+        if opt_path is Option.Some(c_path) {
+            let (p_ptr, p_len, p_txt): (u64, u64, str) = read_cstr_without_arena(c_path)?
+            assert p_ptr != 0u64 && p_txt.len == p_len
+        }
+    }
+
+    provide { std.mem.Arena, CStrLibc } {
+        let empty: CStr = CStr.from_str("")?
+        assert empty.as_ptr() != 0u64 && empty.len() == 0u64 && empty.to_str()? == ""
+        assert CStrLibc.strlen(empty).to_u64() == 0u64
+
+        let utf: CStr = CStr.from_str("hello-λ-🔥")?
+        let (u_ptr, u_len, u_txt): (u64, u64, str) = read_cstr_without_arena(utf)?
+        assert u_ptr != 0u64 && u_len == 13u64 && u_txt == "hello-λ-🔥"
+        assert CStrLibc.strlen(utf).to_u64() == 13u64
+
+        let mid: str = std.text.repeat("0123456789abcdef", 40u64)
+        assert mid.len == 640u64 && mid.len > CSTR_STACK_MAX
+        let mid_c: CStr = CStr.from_str(mid)?
+        assert mid_c.len() == 640u64 && mid_c.to_str()? == mid
+        assert CStrLibc.strlen(mid_c).to_u64() == 640u64
+
+        let huge: str = std.text.repeat("abcdefghijklmnop", 70000u64)
+        let huge_c: CStr = CStr.from_str(huge)?
+        assert huge_c.len() == huge.len && huge_c.to_str()? == huge
+        assert CStrLibc.strlen(huge_c).to_u64() == huge.len
+
+        for (bad, want_at) in [("\0abc", 0u64), ("ab\0c", 2u64), ("abc\0", 3u64)] {
+            let refused: bool = try {
+                let _ = CStr.from_str(bad)?
+                false
+            } catch {
+                std.Malformed { at } => at == want_at,
+            }
+            assert refused
+        }
+    }
+}
+
+test "CStr traps use_after_free in Blood and faults PROT_NONE across CParam.Handle immediately on Arena exit" {
+    provide { std.os.Libc, std.test.TrapChild, CStrLibc } {
+        // 0. Null CStr (`addr == 0`, e.g. forged across an unchecked `@export` boundary) traps use_after_free.
+        std.test.expect_trap_msg("use_after_free", || {
+            let null_cstr: CStr = CStr.Raw { addr: 0u64 }
+            let _ = null_cstr.len()
+        })
+
+        // 1. Escaping provide { Arena } completely (no outer Arena provided!) traps use_after_free.
+        std.test.expect_trap_msg("use_after_free", || {
+            let dangling: CStr = provide { std.mem.Arena } {
+                CStr.from_str("no-outer-arena") ?? CStr.Raw { addr: 0u64 }
+            }
+            let _ = dangling.len()
+        })
+
+        // 2. Escaping provide { Arena } across C `CParam.Handle` (`strlen`) with ZERO subsequent
+        // allocations immediately faults on the `PROT_NONE` retired slot instead of reading stale bytes.
+        expect_prot_none_fault(|| {
+            let dangling: CStr = provide { std.mem.Arena } {
+                CStr.from_str("secret-across-handle") ?? CStr.Raw { addr: 0u64 }
+            }
+            provide { CStrLibc } {
+                let _ = std.u64.black_box(CStrLibc.strlen(dangling).to_u64())
+            }
+        })?
+
+        // 3. Escaping an inner provide { Arena } into an outer provide { Arena }.
+        std.test.expect_trap_msg("use_after_free", || {
+            provide { std.mem.Arena } {
+                let _anchor: [u8] = std.slice.new<u8>(32u64, 1u8)
+                let dangling: CStr = provide { std.mem.Arena } {
+                    CStr.from_str("ephemeral") ?? CStr.Raw { addr: 0u64 }
+                }
+                let _ = dangling.len()
+            }
+        })
+
+        std.test.expect_trap_msg("use_after_free", || {
+            provide { std.mem.Arena } {
+                let _anchor: [u8] = std.slice.new<u8>(32u64, 1u8)
+                let dangling: CStr = provide { std.mem.Arena } {
+                    CStr.from_str("ephemeral") ?? CStr.Raw { addr: 0u64 }
+                }
+                let _ = (try dangling.to_str()).is_ok()
+            }
+        })
+
+        std.test.expect_trap_msg("use_after_free", || {
+            provide { std.mem.Arena } {
+                let _anchor: [u8] = std.slice.new<u8>(32u64, 1u8)
+                let dangling: CStr = provide { std.mem.Arena } {
+                    CStr.from_str("ephemeral") ?? CStr.Raw { addr: 0u64 }
+                }
+                let _ = dangling.as_ptr()
+            }
+        })
+
+        // 4. Outer Arena subsequently overwrites the rewound bytes with non-NUL 0xFF data.
+        std.test.expect_trap_msg("use_after_free", || {
+            provide { std.mem.Arena } {
+                let dangling: CStr = provide { std.mem.Arena } {
+                    CStr.from_str("overwritten-soon") ?? CStr.Raw { addr: 0u64 }
+                }
+                let _clobber: [u8] = std.slice.new<u8>(256u64, 0xFFu8)
+                let _ = dangling.len()
+            }
+        })
+
+        // 5. Multi-slot (>1MiB) CStr escaping an inner Arena traps use_after_free in Blood and faults in C.
+        std.test.expect_trap_msg("use_after_free", || {
+            let big: str = std.text.repeat("x", 1300000u64)
+            provide { std.mem.Arena } {
+                let dangling_big: CStr = provide { std.mem.Arena } {
+                    CStr.from_str(big) ?? CStr.Raw { addr: 0u64 }
+                }
+                let _bigger: [u8] = std.slice.new<u8>(3000000u64, 0xAAu8)
+                let _ = dangling_big.len()
+            }
+        })
+    }
+}
+
+test "inline-arena CStr traps use_after_free even when page-guarded region is active" {
+    provide { std.os.Libc, std.test.TrapChild, CStrLibc } {
+        std.test.expect_trap_msg("use_after_free", || {
+            provide { std.mem.Arena } {
+                let _g: CStr = CStr.from_str("ensure-region-initialized") ?? CStr.Raw { addr: 0u64 }
+                let dangling_inline: CStr = provide { std.mem.Arena } {
+                    CStr.Raw { addr: std.rt.ffi_cstr_test_inline("stale-inline") }
+                }
+                let _ = dangling_inline.len()
+            }
+        })
+    }
+}
+
+pub const STATIC_RODATA_EMPTY: CStr = cstr_static("");
+pub const STATIC_RODATA_GREETING: CStr = cstr_static("hello-static-cstr-λ");
+
+test "cstr_static consts and CStr.from_bytes round-trip across C extern service calls and reject interior NULs" {
+    provide { CStrLibc } {
+        let (e_ptr, e_len, e_txt): (u64, u64, str) = read_cstr_without_arena(STATIC_RODATA_EMPTY)?
+        assert e_ptr != 0u64 && e_len == 0u64 && e_txt == ""
+        assert CStrLibc.strlen(STATIC_RODATA_EMPTY).to_u64() == 0u64
+
+        let (g_ptr, g_len, g_txt): (u64, u64, str) = read_cstr_without_arena(STATIC_RODATA_GREETING)?
+        assert g_ptr != 0u64 && g_len == 20u64 && g_txt == "hello-static-cstr-λ"
+        assert CStrLibc.strlen(STATIC_RODATA_GREETING).to_u64() == 20u64
+
+        let inline_lit: CStr = cstr_static("PATH")
+        assert CStrLibc.strlen(inline_lit).to_u64() == 4u64
+        let _ = CStrLibc.getenv(inline_lit)
+    }
+
+    provide { std.mem.Arena, CStrLibc } {
+        let raw_ascii: [u8; 5] = [104u8, 101u8, 108u8, 108u8, 111u8]
+        let c_ascii: CStr = CStr.from_bytes(raw_ascii)?
+        assert c_ascii.len() == 5u64 && c_ascii.to_str()? == "hello"
+        assert CStrLibc.strlen(c_ascii).to_u64() == 5u64
+
+        // Empty slice succeeds in CStr.from_bytes.
+        let empty_bytes: [u8] = []
+        let c_empty: CStr = CStr.from_bytes(empty_bytes)?
+        assert c_empty.len() == 0u64 && c_empty.to_str()? == ""
+
+        // Non-UTF-8 binary bytes (without interior NUL) succeed in CStr.from_bytes and strlen,
+        // and fail to_str() with the exact first invalid byte offset.
+        let raw_bin: [u8; 3] = [0xFFu8, 0x80u8, 0x41u8]
+        let c_bin: CStr = CStr.from_bytes(raw_bin)?
+        assert c_bin.len() == 3u64 && CStrLibc.strlen(c_bin).to_u64() == 3u64
+        assert try { let _ = c_bin.to_str()?; false } catch { std.Malformed { at } => at == 0u64 }
+
+        let bad_bytes: [u8; 4] = [65u8, 0u8, 66u8, 67u8]
+        let refused: bool = try {
+            let _ = CStr.from_bytes(bad_bytes)?
+            false
+        } catch {
+            std.Malformed { at } => at == 1u64,
+        }
+        assert refused
+    }
+}
+
+test "CStr.to_str and ffi_cstr_to_str report exact Malformed UTF-8 offsets" {
+    assert std.rt.ffi_cstr_to_str(0u64)? == ""
+    provide { std.mem.Arena } {
+        let cases: Vec<(Vec<u8>, u64)> = [
+            // Invalid lead after ASCII prefix (within and past 8-byte SWAR chunk).
+            ([0x61u8, 0x62u8, 0x63u8, 0xFFu8], 3u64),
+            ([0x61u8, 0x62u8, 0x63u8, 0x80u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8], 3u64),
+            ([0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8, 0xFFu8], 8u64),
+            // Overlong, surrogate, and > U+10FFFF (matching std.bytes.validate_utf8).
+            ([0x61u8, 0x62u8, 0xC0u8, 0xAFu8], 2u64),
+            ([0x61u8, 0x62u8, 0xE0u8, 0x9Fu8, 0x80u8], 3u64),
+            ([0x61u8, 0x62u8, 0xEDu8, 0xA0u8, 0x80u8], 3u64),
+            ([0x61u8, 0x62u8, 0xF0u8, 0x8Fu8, 0x80u8, 0x80u8], 3u64),
+            ([0x61u8, 0x62u8, 0xF4u8, 0x90u8, 0x80u8, 0x80u8], 3u64),
+            // Truncated sequences at end-of-buffer report `n`.
+            ([0x61u8, 0x62u8, 0xC3u8], 3u64),
+            ([0x61u8, 0x62u8, 0xE2u8, 0x82u8], 4u64),
+            ([0x61u8, 0x62u8, 0xF0u8, 0x9Fu8, 0x98u8], 5u64),
+            // Bad trailing continuation and stray continuation after a valid scalar.
+            ([0x61u8, 0x62u8, 0xE2u8, 0x82u8, 0x41u8], 4u64),
+            ([0x61u8, 0x62u8, 0xF0u8, 0x9Fu8, 0x98u8, 0x41u8], 5u64),
+            ([0x61u8, 0x62u8, 0xC3u8, 0xA9u8, 0x80u8], 4u64),
+        ]
+        for (raw, want_at) in cases {
+            let ref_at: Option<u64> = try {
+                std.bytes.validate_utf8(raw.view_of())?
+                Option<u64>.None
+            } catch {
+                std.Malformed { at } => Option<u64>.Some(at),
+            }
+            assert ref_at == Option<u64>.Some(want_at)
+            let c: CStr = CStr.from_bytes(raw.view_of())?
+            let arena_at: Option<u64> = try {
+                let _ = c.to_str()?
+                Option<u64>.None
+            } catch {
+                std.Malformed { at } => Option<u64>.Some(at),
+            }
+            let raw_at: Option<u64> = try {
+                let _ = std.rt.ffi_cstr_to_str(c.as_ptr())?
+                Option<u64>.None
+            } catch {
+                std.Malformed { at } => Option<u64>.Some(at),
+            }
+            assert arena_at == ref_at && raw_at == ref_at
+        }
+    }
+}
+
+test "CStr.from_bytes and CStr.from_str reject interior NUL at first offset across SWAR/SIMD boundaries" {
+    provide { std.mem.Arena } {
+        let offsets: [u64; 14] = [0u64, 1u64, 7u64, 8u64, 15u64, 31u64, 32u64, 63u64, 64u64, 127u64, 128u64, 160u64, 256u64, 299u64]
+        for pos in offsets {
+            let buf: Vec<u8> = Vec.filled<u8>(300u64, 97u8)
+            buf[pos] = 0u8
+            if pos + 20u64 < 300u64 { buf[pos + 20u64] = 0u8; }
+            let got_bytes: u64 = try {
+                let _ = CStr.from_bytes(buf.view_of())?
+                999u64
+            } catch {
+                std.Malformed { at } => at,
+            }
+            let s: str = std.text.from_utf8(buf)?
+            let got_str: u64 = try {
+                let _ = CStr.from_str(s)?
+                999u64
+            } catch {
+                std.Malformed { at } => at,
+            }
+            assert got_bytes == pos && got_str == pos
+        }
+    }
+}
+
+/// Retired region slots come back once more than `FFI_CSTR_POOL_QUARANTINE_*` later runs are
+/// parked, so `ROOT_CSTR_CUR` stops advancing; a stale `CStr` whose slot was just retired keeps
+/// trapping even after another allocation, because the newest slots are never handed out first.
+test "CStr recycles retired region slots after a quarantine while stale CStrs keep trapping" {
+    let cur_at: u64 = std.rt.root_at(std.rt.ROOT_CSTR_CUR)
+    provide { std.os.Libc, std.test.TrapChild, CStrLibc } {
+        for _w in 0..300 {
+            provide { std.mem.Arena } {
+                let c: CStr = CStr.from_str("warmup-1slot")?
+                assert c.len() == 12
+            }
+        }
+        let cur_1: u64 = std.rt.atomic_load_at<u64>(cur_at, std.sync.Ordering.Acquire)
+        // The page-guarded region is live (its bump cursor starts past the owner table).
+        assert cur_1 > 0
+        for _i in 0..500 {
+            provide { std.mem.Arena } {
+                let c: CStr = CStr.from_str("recycled-slot")?
+                assert c.len() == 13 && c.to_str()? == "recycled-slot"
+                assert CStrLibc.strlen(c).to_u64() == 13
+            }
+        }
+        // Slack covers other tests allocating fresh slots concurrently; 500 bump steps would fail.
+        assert std.rt.atomic_load_at<u64>(cur_at, std.sync.Ordering.Acquire) - cur_1 < 64
+
+        // Multi-slot (>32 KiB) runs recycle the same way.
+        let big: str = std.text.repeat("0123456789abcdef", 2500)
+        for _w in 0..24 {
+            provide { std.mem.Arena } {
+                let wm: CStr = CStr.from_str(big)?
+                assert wm.len() == 40000
+            }
+        }
+        let cur_m: u64 = std.rt.atomic_load_at<u64>(cur_at, std.sync.Ordering.Acquire)
+        for _j in 0..40 {
+            provide { std.mem.Arena } {
+                let cm: CStr = CStr.from_str(big)?
+                assert cm.len() == 40000 && cm.to_str()? == big
+            }
+        }
+        assert std.rt.atomic_load_at<u64>(cur_at, std.sync.Ordering.Acquire) - cur_m < 64
+
+        // A just-retired slot is never the next one handed out, so a stale CStr still traps in
+        // Blood and faults on PROT_NONE in C after a fresh allocation.
+        std.test.expect_trap_msg("use_after_free", || {
+            let stale: CStr = provide { std.mem.Arena } {
+                CStr.from_str("retired-to-freelist") ?? CStr.Raw { addr: 0 }
+            }
+            provide { std.mem.Arena } {
+                let fresh: CStr = CStr.from_str("retired-to-freelist") ?? CStr.Raw { addr: 0 }
+                let _ = fresh.len()
+                let _ = stale.len()
+            }
+        })
+        expect_prot_none_fault(|| {
+            let stale: CStr = provide { std.mem.Arena } {
+                CStr.from_str("retired-to-freelist-c") ?? CStr.Raw { addr: 0 }
+            }
+            provide { std.mem.Arena } {
+                let _ = CStr.from_str("retired-to-freelist-d") ?? CStr.Raw { addr: 0 }
+                provide { CStrLibc } {
+                    let _ = std.u64.black_box(CStrLibc.strlen(stale).to_u64())
+                }
+            }
+        })?
+    }
+}
+
+/// The `owner_table` word recording who owns `page_addr`'s slot in the page-guarded `CStr` region
+/// (its first `owner_slots << shift` bytes are that table): the arena base itself at a run's head,
+/// that base tagged with `FFI_CSTR_CONT_TAG` on one of its continuation slots.
+priv fn cstr_owner_word_at(page_addr: u64) -> u64 {
+    let cbase: u64 = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_CSTR_BASE), std.sync.Ordering.Acquire)
+    let shift: u64 = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_CSTR_SHIFT), std.sync.Ordering.Acquire)
+    cbase + (((page_addr - cbase) >> shift) << 3u64)
+}
+
+/// A retire must claim the run its own arena base owns. A slot that another arena base owns is
+/// refused before any owner word or mapping is touched. The forged call traps `double_free`; were
+/// it to return, the `utf8_boundary` trap after it would report instead.
+test "a forged retire of a slot another arena base owns traps double_free" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| {
+            provide { std.mem.Arena } {
+                let live: CStr = CStr.from_str("live-owner-cstr") ?? CStr.Raw { addr: 0u64 }
+                let page: u64 = live.as_ptr() - std.rt.FFI_CSTR_SLOT_HDR_BYTES
+                let owner_at: u64 = cstr_owner_word_at(page)
+                let owner: u64 = std.rt.atomic_load_at<u64>(owner_at, std.sync.Ordering.Acquire)
+                std.rt.atomic_store_at<u64>(owner_at, owner + 64u64, std.sync.Ordering.Release)
+                std.rt.ffi_cstr_retire_slot(page)
+                std.rt.ffi_trap_utf8()
+            }
+        })?
+        let code: i32 = (status >> 8i32) & 255i32
+        assert (status & 127i32) == 0i32 && code == 101i32
+        assert msg.contains("double_free")
+        assert !msg.contains("utf8_boundary")
+    }
+}
+
+/// The slot size the page-guarded region chose, once its first `CStr` has created it.
+priv fn cstr_slot_bytes() -> u64 {
+    let shift: u64 = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_CSTR_SHIFT), std.sync.Ordering.Acquire)
+    1u64 << shift
+}
+
+/// A string one byte too long for a single slot, so it spans exactly two.
+priv fn cstr_two_slot_text() -> str {
+    std.text.repeat("0123456789abcdef", cstr_slot_bytes() / 16u64)
+}
+
+/// A multi-slot run owns its head with the arena base itself and every continuation slot with that
+/// base tagged by bit 1 (`FFI_CSTR_CONT_TAG`), so only the head can pass for a live `CStr`.
+test "a multi-slot CStr owns its continuation slots with a tagged arena base" {
+    provide { std.mem.Arena } {
+        let warm: CStr = CStr.from_str("warm")?
+        assert warm.len() == 4u64
+        let slot_bytes: u64 = cstr_slot_bytes()
+        let big: str = cstr_two_slot_text()
+        assert big.len == slot_bytes
+        let live: CStr = CStr.from_str(big)?
+        let need: u64 = std.rt.FFI_CSTR_SLOT_HDR_BYTES + live.len() + 1u64
+        assert need > slot_bytes && need <= 2u64 * slot_bytes
+        let page: u64 = live.as_ptr() - std.rt.FFI_CSTR_SLOT_HDR_BYTES
+        let head: u64 = std.rt.atomic_load_at<u64>(cstr_owner_word_at(page), std.sync.Ordering.Acquire)
+        let interior: u64 = std.rt.atomic_load_at<u64>(cstr_owner_word_at(page + slot_bytes), std.sync.Ordering.Acquire)
+        assert (head & 3u64) == 0u64
+        assert interior == (head | 2u64)
+    }
+}
+
+/// Forging the interior page's header cannot authorize a retire: only the run's head carries the
+/// arena base itself, so `ffi_cstr_retire_slot` traps `double_free` before reading that page or
+/// decommitting it. Were it to return, the `utf8_boundary` trap after it would report instead.
+test "a forged retire of a multi-slot CStr's interior page traps double_free" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| {
+            provide { std.mem.Arena } {
+                let warm: CStr = CStr.from_str("warm") ?? CStr.Raw { addr: 0u64 }
+                let _ = warm.len()
+                let slot_bytes: u64 = cstr_slot_bytes()
+                let big: str = cstr_two_slot_text()
+                let live: CStr = CStr.from_str(big) ?? CStr.Raw { addr: 0u64 }
+                let raw: u64 = live.as_ptr()
+                let page: u64 = raw - std.rt.FFI_CSTR_SLOT_HDR_BYTES
+                let interior: u64 = page + slot_bytes
+                // A header the interior page could have written as the head of a run starting there.
+                let head_tag: u64 = std.rt.atomic_load_at<u64>(page, std.sync.Ordering.Acquire)
+                let forged_tag: u64 = head_tag ^ raw ^ (interior + std.rt.FFI_CSTR_SLOT_HDR_BYTES)
+                std.rt.atomic_store_at<u64>(interior, forged_tag, std.sync.Ordering.Release)
+                std.rt.atomic_store_at<u64>(interior + 8u64, 1u64, std.sync.Ordering.Release)
+                std.rt.ffi_cstr_retire_slot(interior)
+                std.rt.ffi_trap_utf8()
+            }
+        })?
+        let code: i32 = (status >> 8i32) & 255i32
+        assert (status & 127i32) == 0i32 && code == 101i32
+        assert msg.contains("double_free")
+        assert !msg.contains("utf8_boundary")
+    }
+}

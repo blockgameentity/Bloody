@@ -1,0 +1,1258 @@
+/// Predecessor join: candidate intersection, field-anchor marking, length-bound DP/commit, shared fields, and scaled edges.
+namespace blood.prove;
+
+@derive(Copy, Eq)
+priv enum PredDiffMode {
+    Empty
+    DenseBf(u32)
+    DenseSpfa(u32)
+    Sparse
+}
+
+/// Per-predecessor difference-bound query state backed by a caller-owned `DiffScratch`.
+/// Only one `PredDiffQuery` may be active on a `DiffScratch` at a time, and every
+/// `pred_diff_bound_to_root` call must pass the same `edges` passed to `pred_diff_new`.
+priv struct PredDiffQuery {
+    priv pn: u64
+    priv mode: PredDiffMode
+    /// `.None` when unsolved; `.Some((from, .None))` on a reachable negative cycle;
+    /// `.Some((from, .Some(base)))` when `from` is cached in `sc.bell_stamp` at `base`.
+    priv last_dense: Option<(u32, Option<u32>)>
+    priv sparse: VbDistMemo
+}
+
+priv fn pred_diff_empty(pn: u64) -> PredDiffQuery {
+    let sparse = VbDistMemo { idx: Map.new(), rows: [] }
+    PredDiffQuery { pn, mode: .Empty, last_dense: .None, sparse }
+}
+
+/// Build query state for `edges`. `plan` must come from `diff_plan(pn, edges)` (or an edge list
+/// with identical length and weights, such as `vb_rev_edges(edges)`); `.DenseSpfa` relies on
+/// `diff_edges_overflow_free` for `n`-invariance.
+priv fn pred_diff_new(
+    pn: u64, plan: DiffPlan, edges: Vec<DiffEdge>, mut sc: DiffScratch,
+) -> PredDiffQuery {
+    if pn == 0 || edges.len() == 0 { return pred_diff_empty(pn) }
+    let mode: PredDiffMode = match plan {
+        .DenseBf => {
+            let om = sc.join_out_stamp.alloc(pn, 1, DENSE_DIFF_LIMIT)
+            for ei: u64 in 0..edges.len() {
+                let ea = edges.items.get(ei).a.to_u64()
+                if ea < pn { sc.join_out_stamp.set(ea, om) }
+            }
+            .DenseBf(om)
+        }
+        .DenseSpfa => .DenseSpfa(diff_build_adj(pn, edges, mut sc))
+        .Sparse => .Sparse
+    }
+    let sparse = VbDistMemo { idx: Map.new(), rows: [] }
+    PredDiffQuery { pn, mode, last_dense: .None, sparse }
+}
+
+@inline priv fn PredDiffQuery.bound_dense(
+    mut q: PredDiffQuery, edges: Vec<DiffEdge>, mut sc: DiffScratch, from: u32, to: u32,
+) -> Option<i64> {
+    let lu = from.to_u64()
+    let ru = to.to_u64()
+    let has_out = match q.mode {
+        .DenseSpfa(mark) => sc.adj_stamp.get(lu) == mark
+        .DenseBf(mark) => sc.join_out_stamp.get(lu) == mark
+        .Empty | .Sparse => false
+    }
+    if !has_out { return .None }
+    let base = if q.last_dense is .Some((prev, cached)) && prev == from {
+        cached
+    } else {
+        let solved: Option<u32> = match q.mode {
+            .DenseSpfa(mark) => diff_bounds_spfa_with_adj(q.pn, edges, from, mark, mut sc)
+            .DenseBf(_) => diff_bounds_dense_into(q.pn, edges, from, mut sc)
+            .Empty | .Sparse => .None
+        }
+        q.last_dense = .Some((from, solved))
+        solved
+    }
+    let .Some(b) = base else { return .None }
+    if sc.bell_stamp.get(ru) < b { .None } else { .Some(sc.bell_dist.get(ru)) }
+}
+
+priv fn pred_diff_bound_to_root(
+    mut q: PredDiffQuery, edges: Vec<DiffEdge>, mut sc: DiffScratch, lhs: Aff, rhs_root: u32,
+) -> Option<i64> {
+    if lhs.scale != 1 { return .None }
+    if lhs.root == rhs_root { return .Some(lhs.offset) }
+    if edges.len() == 0 || lhs.root.to_u64() >= q.pn || rhs_root.to_u64() >= q.pn { return .None }
+    let raw: Option<i64> = match q.mode {
+        .Empty => .None
+        .DenseBf(_) | .DenseSpfa(_) => q.bound_dense(edges, mut sc, lhs.root, rhs_root)
+        .Sparse => {
+            let row = match q.sparse.idx.get_cloned(lhs.root) {
+                .Some(value) => value
+                .None => {
+                    q.sparse.rows.push(diff_bounds_from(q.pn, edges, lhs.root))
+                    let r = q.sparse.rows.len() - 1
+                    q.sparse.idx.insert(lhs.root, r)
+                    r
+                }
+            }
+            q.sparse.rows[row].get_cloned(rhs_root)
+        }
+    }
+    match raw { .Some(d) => add_i64(d, lhs.offset), .None => .None }
+}
+
+priv fn vb_scaled_bound_to_root(scaled: Vec<ScaledEdge>, lhs: Aff, rhs_root: u32) -> Option<i64> {
+    for se in scaled {
+        if se.a == lhs.root && se.sa == lhs.scale && se.sb == 1 && se.b == rhs_root {
+            return add_i64(se.c, lhs.offset)
+        }
+    }
+    Option.None
+}
+
+priv fn vb_join_one_pred_z(k: u64, n: u64, nw: u64, max_val: u64, anc_mark: u32, all_v: buf<bool>, sparse: bool, psv: Vec<Option<Aff>>, compact: bool, slot_spans: Vec<Option<Span>>, pn: u64, spans: Vec<Option<Span>>, edges: Vec<DiffEdge>, scaled: Vec<ScaledEdge>, j_spans: Vec<Option<Span>>, mut zbits: Vec<u8>, mut sc: DiffScratch, mut cands: Vec<VbCand>, mut z_cands: Vec<VbCand>) {
+    let q = pred_diff_new(pn, diff_plan(pn, edges), edges, mut sc)
+    let eanc: Vec<u32> = if k == 0 {
+        let tmp_e = std.mem.replace<Vec<u32>>(mut sc.join_eanc, [])
+        vb_collect_edge_ancs(edges, .Dst, max_val, anc_mark, mut sc.join_anc_stamp, mut tmp_e)
+        tmp_e
+    } else { [] }
+    for wi: u64 in 0..nw {
+        if !all_v.get(wi) { continue }
+        let si = sc.join_wslots.items.get(wi)
+        let pi = if sparse { sc.join_worig.items.get(wi) } else { si }
+        let .Some(pa) = psv[pi] else { continue }
+        sc.join_spans_k[wi * n + k] = if compact { slot_spans[pi] } else { vb_aff_span_raw(spans, pa) }
+        if k == 0 && j_spans.len() > 0 { let u0 = vb_u_zero_bits(sc.join_spans_k[wi * n]); if u0 > 0u8 { compiler.grow_to(mut zbits, nw, 0u8); zbits[wi] = u0; continue } }
+        if k == 0 {
+            vb_join_seed_one(
+                si, 0u8, pa, max_val, anc_mark, eanc, edges, scaled, j_spans,
+                mut sc, mut q, mut cands,
+            )
+        }
+    }
+    if k == 0 { sc.join_eanc = move eanc }
+    if k > 0 {
+        let wi_cur: u64 = 0
+        for ci: u64 in 0..cands.len() {
+            let c0 = cands[ci]; if !c0.ok { continue }
+            while wi_cur < nw && sc.join_wslots.items.get(wi_cur) != c0.si { wi_cur += 1 }
+            let pi = if sparse { if wi_cur < nw { sc.join_worig.items.get(wi_cur) } else { psv.len() } } else { c0.si }
+            let u0 = if wi_cur < nw && j_spans.len() > 0 { vb_u_zero_bits(sc.join_spans_k[wi_cur * n + k]) } else { 0u8 }
+            vb_join_intersect_cand(
+                edges, scaled, j_spans, psv, pi, u0, mut sc, mut q, mut cands, ci,
+            )
+        }
+        if j_spans.len() > 0 && zbits.len() == nw {
+            vb_join_zero_step(
+                k, n, nw, max_val, anc_mark, all_v, sparse, psv, edges, scaled, j_spans,
+                mut zbits, mut sc, mut q, mut z_cands,
+            )
+        }
+    }
+}
+
+@inline priv fn vb_mark_anchor(len_of: Vec<Option<Aff>>, a: Aff, max_val: u64, anc_mark: u32, mut stamp: compiler.StampBuf) {
+    if a.scale != 1 { return () }
+    let ar = a.root.to_u64()
+    if ar < max_val { stamp.set(ar, anc_mark) }
+    if ar < len_of.len() && len_of[ar] is .Some(la) && la.scale == 1 && la.root.to_u64() < max_val { stamp.set(la.root.to_u64(), anc_mark) }
+}
+
+@inline priv fn vb_field_val_head_raw(head: Vec<u32>, parent: u32) -> u32 {
+    let pu = parent.to_u64()
+    if pu < head.len() { head.items.get(pu) } else { 0u32 }
+}
+
+/// BFS from seeded unchanged-slot roots through each parent's `field_val` chain and the current
+/// epoch's `field_root` links, stamping field-child roots and their `len_of`. Intentionally has no
+/// global pool-size cap: `Mode.Check` walks dead subtrees that `Mode.Infer` skips, so
+/// `pool.field_val`/`pool.field_root` can be larger in `Mode.Check` and a size cutoff would break
+/// `Infer`/`Check` parity.
+priv fn vb_mark_field_anchors(field_val: Vec<(u64, u32)>, field_root: Vec<(u64, u32)>, field_val_next: Vec<u32>, field_val_head: Vec<u32>, len_of: Vec<Option<Aff>>, field_epoch: u32, max_val: u64, anc_mark: u32, mut stamp: compiler.StampBuf, mut work: Vec<u32>) {
+    if field_val.len() == 0 { return () }
+    if field_epoch != 0 {
+        let lo_ep = field_epoch.to_u64()
+        for (rk, fv) in field_root {
+            let base = rk >> 32
+            let fvu = fv.to_u64()
+            if (rk & 0xFFFF_FFFFu64) == lo_ep && base < max_val && fvu < max_val && stamp.get(base) == anc_mark && stamp.get(fvu) != anc_mark {
+                stamp.set(fvu, anc_mark)
+                if vb_field_val_head_raw(field_val_head, fv) != 0u32 { work.push(fv) }
+            }
+        }
+    }
+    let wi: u64 = 0
+    while wi < work.len() {
+        let base = work.items.get(wi)
+        wi += 1
+        let bu = base.to_u64()
+        if bu < max_val {
+            let cur = vb_field_val_head_raw(field_val_head, base)
+            while cur != 0u32 {
+                let i = (cur - 1u32).to_u64()
+                let nxt = field_val_next.items.get(i)
+                let (key, fv) = field_val.items.get(i)
+                let fvu = fv.to_u64()
+                if (key >> 16) == bu && fvu < max_val && stamp.get(fvu) != anc_mark {
+                    stamp.set(fvu, anc_mark)
+                    if vb_field_val_head_raw(field_val_head, fv) != 0u32 { work.push(fv) }
+                    if fvu < len_of.len() && len_of[fvu] is .Some(la) && la.scale == 1 && la.root.to_u64() < max_val && stamp.get(la.root.to_u64()) != anc_mark {
+                        stamp.set(la.root.to_u64(), anc_mark)
+                        if vb_field_val_head_raw(field_val_head, la.root) != 0u32 { work.push(la.root) }
+                    }
+                }
+                cur = nxt
+            }
+        }
+    }
+}
+
+/// Bit width of an exact unsigned-zero span `[0, 0]`, or `0` otherwise.
+priv fn vb_u_zero_bits(sp: Option<Span>) -> u8 {
+    match sp {
+        Option.Some { value: Span.Unsigned { bits, lo: 0, hi: 0 } } => bits
+        _ => 0u8
+    }
+}
+
+/// Whether anchor root `anc` has an unsigned span of width `bits` in `j_spans`.
+priv fn vb_anc_u_bits(j_spans: Vec<Option<Span>>, anc: u32, bits: u8) -> bool {
+    let i = anc.to_u64()
+    bits > 0u8 && i < j_spans.len() && j_spans.items.get(i) is Option.Some { value: Span.Unsigned { bits: ab, .. } } && ab == bits
+}
+
+@inline priv fn vb_join_cand_max(zb: u8, c: i64) -> i64 { if zb > 0u8 && c < 0 { 0 } else { c } }
+
+priv fn vb_join_intersect_cand(
+    edges: Vec<DiffEdge>, scaled: Vec<ScaledEdge>,
+    j_spans: Vec<Option<Span>>, psv: Vec<Option<Aff>>, pi: u64, u0: u8,
+    mut sc: DiffScratch, mut q: PredDiffQuery, mut cands: Vec<VbCand>, ci: u64,
+) {
+    let c0 = cands[ci]
+    let bnd: Option<i64> = if pi < psv.len() && psv[pi] is .Some(pa) {
+        if pa.scale == 1 { pred_diff_bound_to_root(mut q, edges, mut sc, pa, c0.anc) }
+        else if pa.scale >= 2 { vb_scaled_bound_to_root(scaled, pa, c0.anc) }
+        else { Option.None }
+    } else { Option.None }
+    match bnd {
+        .Some(c) => { if c > c0.max_c { cands[ci].max_c = c }; if u0 == 0u8 && c > c0.nz_c { cands[ci].nz_c = c } }
+        .None => if vb_anc_u_bits(j_spans, c0.anc, u0) { if 0i64 > c0.max_c { cands[ci].max_c = 0i64 } } else { cands[ci].ok = false }
+    }
+}
+
+priv fn vb_join_seed_one(
+    si: u64, zb: u8, pa: Aff, max_val: u64, anc_mark: u32, eanc: Vec<u32>,
+    edges: Vec<DiffEdge>, scaled: Vec<ScaledEdge>,
+    j_spans: Vec<Option<Span>>, mut sc: DiffScratch, mut q: PredDiffQuery, mut out: Vec<VbCand>,
+) {
+    if pa.scale == 1 {
+        let had = false
+        for ai: u64 in 0..eanc.len() {
+            let anc = eanc.items.get(ai)
+            if anc == pa.root { had = true }
+            if (zb == 0u8 || vb_anc_u_bits(j_spans, anc, zb))
+                && pred_diff_bound_to_root(mut q, edges, mut sc, pa, anc) is .Some(c) {
+                out.push(VbCand { si, anc, max_c: vb_join_cand_max(zb, c), nz_c: c, ok: true })
+            }
+        }
+        if !had && pa.root.to_u64() < max_val && sc.join_anc_stamp.get(pa.root.to_u64()) == anc_mark && (zb == 0u8 || vb_anc_u_bits(j_spans, pa.root, zb)) {
+            out.push(VbCand { si, anc: pa.root, max_c: vb_join_cand_max(zb, pa.offset), nz_c: pa.offset, ok: true })
+        }
+    } else if pa.scale >= 2 {
+        for se in scaled {
+            if se.a == pa.root && se.sa == pa.scale && se.sb == 1 && se.b.to_u64() < max_val && sc.join_anc_stamp.get(se.b.to_u64()) == anc_mark
+                && (zb == 0u8 || vb_anc_u_bits(j_spans, se.b, zb)) && add_i64(se.c, pa.offset) is .Some(c) {
+                out.push(VbCand { si, anc: se.b, max_c: vb_join_cand_max(zb, c), nz_c: c, ok: true })
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum EdgeEnd { Src, Dst }
+
+/// Collect distinct edge endpoints (`e.a` or `e.b`) `< max_val` marked with `anc_mark` in
+/// `O(edges.len())`, using `anc_mark + 1` (reserved via `step >= 2` on `join_anc_stamp`) as a
+/// temporary dedup tag and restoring `anc_mark` over `out` before returning.
+priv fn vb_collect_edge_ancs(
+    edges: Vec<DiffEdge>, end: EdgeEnd, max_val: u64, anc_mark: u32,
+    mut stamp: compiler.StampBuf, mut out: Vec<u32>,
+) {
+    let seen = anc_mark + 1u32
+    let start = out.len()
+    for ei: u64 in 0..edges.len() {
+        let e = edges.items.get(ei)
+        let ev = match end { .Src => e.a, .Dst => e.b }
+        let eu = ev.to_u64()
+        if eu < max_val && stamp.get(eu) == anc_mark { stamp.set(eu, seen); out.push(ev) }
+    }
+    for ai: u64 in start..out.len() { stamp.set(out.items.get(ai).to_u64(), anc_mark) }
+}
+
+/// Intersect existing deferred zero-prefix join candidates `z_cands` against arm `k`, then seed
+/// new candidates into `z_cands` for any slot `wi` whose prior arms `0..k` were all unsigned `0`
+/// (width `zbits[wi]`) and whose arm `k` is non-zero (`max_c = max(0, c)` since `0 <= anc + 0`).
+priv fn vb_join_zero_step(
+    k: u64, n: u64, nw: u64, max_val: u64, anc_mark: u32, all_v: buf<bool>, sparse: bool,
+    psv: Vec<Option<Aff>>, edges: Vec<DiffEdge>, scaled: Vec<ScaledEdge>,
+    j_spans: Vec<Option<Span>>, mut zbits: Vec<u8>, mut sc: DiffScratch,
+    mut q: PredDiffQuery, mut z_cands: Vec<VbCand>,
+) {
+    if k == 0 { return () }
+    for ci: u64 in 0..z_cands.len() {
+        let c0 = z_cands[ci]; if !c0.ok { continue }
+        let mut_wi: u64 = nw
+        for wi: u64 in 0..nw { if sc.join_wslots.items.get(wi) == c0.si { mut_wi = wi; break } }
+        if mut_wi >= nw { z_cands[ci].ok = false; continue }
+        let pi = if sparse { sc.join_worig.items.get(mut_wi) } else { c0.si }
+        let u0 = vb_u_zero_bits(sc.join_spans_k[mut_wi * n + k])
+        vb_join_intersect_cand(
+            edges, scaled, j_spans, psv, pi, u0, mut sc, mut q, mut z_cands, ci,
+        )
+    }
+    let any_z = false
+    for wi: u64 in 0..nw { if all_v.get(wi) && zbits[wi] > 0u8 && vb_u_zero_bits(sc.join_spans_k[wi * n + k]) != zbits[wi] { any_z = true; break } }
+    if !any_z { return () }
+    let eanc: Vec<u32> = []
+    vb_collect_edge_ancs(edges, .Dst, max_val, anc_mark, mut sc.join_anc_stamp, mut eanc)
+    for wi: u64 in 0..nw {
+        if !all_v.get(wi) || zbits[wi] == 0u8 { continue }
+        let zb = zbits[wi]
+        if vb_u_zero_bits(sc.join_spans_k[wi * n + k]) == zb { continue }
+        zbits[wi] = 0u8
+        let si = sc.join_wslots.items.get(wi)
+        let pi = if sparse { sc.join_worig.items.get(wi) } else { si }
+        let .Some(pa) = psv[pi] else { continue }
+        vb_join_seed_one(
+            si, zb, pa, max_val, anc_mark, eanc, edges, scaled, j_spans,
+            mut sc, mut q, mut z_cands,
+        )
+    }
+}
+
+/// Partition written dynamic-sequence (`Slice`/`Str`/`Buf`) slots whose joined root has no
+/// `len_of` yet into direct anchor/constant reuses (`len_same_la`), identical anchored-root
+/// lazy reuses (`len_same_pa`, preserving `Infer`/`Check` parity when only one mode had already
+/// materialized `len_of`), and multi-arm span/anchor joins (`len_wi`).
+priv fn vb_join_len_plan(
+    types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, n: u64, preds: Vec<u64>, pred_envs: Vec<Option<PredSnap>>,
+    nw: u64, wl_len: u64, join_bb: u64, max_val: u64, anc_mark: u32, all_v: buf<bool>, pool: BirPool, j_env: BirEnv,
+    mut len_wi: Vec<u64>, mut len_scale1: Vec<bool>, mut len_affs_k: Vec<Aff>,
+    mut len_same_la: Vec<(u64, Aff)>, mut len_same_pa: Vec<(u64, u32)>,
+) {
+    if pool.field_alias_hazard { return () }
+    let tmp_las: Vec<Aff> = []
+    let j_slen = j_env.facts.spans.len()
+    let br_len = pool.base_ranges.len()
+    let lo_len = pool.len_of.len()
+    for wi: u64 in 0..nw {
+        if !all_v.get(wi) { continue }
+        let si = pool.sc.join_wslots.items.get(wi)
+        if si >= f.slots.len() || !vb_is_dyn_seq_ty(types, f.slots[si].ty) { continue }
+        let .Some(ja) = j_env.slot_val[si] else { continue }
+        if ja.scale != 1 || ja.offset != 0 { continue }
+        let jai = ja.root.to_u64()
+        if jai >= br_len || (jai < lo_len && pool.len_of[jai] is Option.Some) { continue }
+        tmp_las.clear()
+        let ok = true; let same_pa = true; let pa0_root = 0u32
+        let all_la = true; let same_la = true; let all_s1 = true
+        for k: u64 in 0..n {
+            let .Some(pk) = pred_envs[preds[k]] else { ok = false; break }
+            let worig = pool.sc.join_worig.items.get(wi)
+            let .Some(pi) = pred_snap_slot_index(pk, join_bb, wl_len, worig, si) else {
+                ok = false
+                break
+            }
+            if pi >= pk.slot_val.len() { ok = false; break }
+            let .Some(pa) = pk.slot_val[pi] else { ok = false; break }
+            if pa.scale != 1 || pa.offset != 0 { ok = false; break }
+            if k == 0 { pa0_root = pa.root } else if pa.root != pa0_root { same_pa = false }
+            let pr = pa.root.to_u64()
+            if pr < lo_len && pool.len_of[pr] is .Some(la) {
+                if all_la {
+                    if la.scale != 1 { all_s1 = false }
+                    if k > 0 && !vb_aff_eq(la, tmp_las[0]) { same_la = false }
+                    tmp_las.push(la)
+                }
+            } else {
+                all_la = false
+            }
+        }
+        if !ok { continue }
+        if all_la {
+            if same_la {
+                let la0 = tmp_las[0]
+                let lr = la0.root.to_u64()
+                if lr < max_val && lr < br_len && lr < j_slen && la0.scale >= 1 {
+                    let la0_u64 = match FlowFacts.aff_span(j_env.facts, la0) {
+                        .Some(Span.Unsigned { bits: 64, lo, hi }) if lo <= hi => true
+                        _ => false
+                    }
+                    let la0_const = la0.scale == 1 && la0.offset == 0 && match pool.base_ranges[lr] {
+                        .Some(Span.Unsigned { bits: 64, lo, hi }) if lo == hi && hi < compiler.CAP_LIMIT => true
+                        _ => false
+                    }
+                    if la0_u64 && (pool.sc.join_anc_stamp.get(lr) == anc_mark || la0_const) {
+                        len_same_la.push((jai, la0))
+                        continue
+                    }
+                }
+            }
+            len_wi.push(wi)
+            len_scale1.push(all_s1)
+            for k: u64 in 0..n { len_affs_k.push(tmp_las[k]) }
+        } else if same_pa && pa0_root.to_u64() < max_val && pool.sc.join_anc_stamp.get(pa0_root.to_u64()) == anc_mark {
+            len_same_pa.push((jai, pa0_root))
+        }
+    }
+}
+
+priv fn vb_rev_edges(edges: Vec<DiffEdge>) -> Vec<DiffEdge> {
+    let ne = edges.len()
+    let re: Vec<DiffEdge> = Vec.with_capacity(ne)
+    for ei: u64 in 0..ne {
+        let e = edges.items.get(ei)
+        re.push(DiffEdge { a: e.b, b: e.a, c: e.c })
+    }
+    move re
+}
+
+@derive(Copy)
+priv struct VbJoinLenMeta { n: u64, max_val: u64, anc_mark: u32, sp_ok: bool }
+
+@derive(Copy)
+priv struct VbJoinPred { k: u64, compact: bool, pn: u64 }
+
+/// Record per-pred length spans and seed/intersect exact upper (`la - anc <= c`) and lower
+/// (`anc - la <= d`, queried on reversed edges for one SSSP per length root) bounds for `D5`.
+priv fn vb_join_len_pred(
+    meta: VbJoinLenMeta, pred: VbJoinPred, slot_len_spans: Vec<Option<Span>>,
+    spans: Vec<Option<Span>>, edges: Vec<DiffEdge>, base_ranges: Vec<Option<Span>>,
+    len_wi: Vec<u64>, len_scale1: Vec<bool>, len_affs_k: Vec<Aff>,
+    mut len_spans_k: Vec<Option<Span>>, mut sc: DiffScratch, mut up_cands: Vec<VbCand>, mut lo_cands: Vec<VbCand>,
+) {
+    let k = pred.k
+    let compact = pred.compact
+    let pn = pred.pn
+    let n = meta.n
+    let max_val = meta.max_val
+    let anc_mark = meta.anc_mark
+    let sp_ok = meta.sp_ok
+    let len_n = len_wi.len()
+    let any_s1 = false
+    for li: u64 in 0..len_n {
+        if len_scale1[li] { any_s1 = true }
+        let wi = len_wi[li]
+        let pi = if sp_ok { sc.join_worig.items.get(wi) } else { sc.join_wslots.items.get(wi) }
+        let la = len_affs_k[li * n + k]
+        let lsp: Option<Span> = if compact {
+            let s0 = if pi < slot_len_spans.len() { slot_len_spans[pi] } else { Option<Span>.None }
+            match s0 { .Some(_) => s0, .None => vb_aff_span_raw(base_ranges, la) }
+        } else if la.root.to_u64() < spans.len() {
+            vb_aff_span_raw(spans, la)
+        } else {
+            vb_aff_span_raw(base_ranges, la)
+        }
+        len_spans_k[li * n + k] = lsp
+    }
+    if !any_s1 { return () }
+    let ne = edges.len()
+    let plan = diff_plan(pn, edges)
+    if k == 0 {
+        let eanc: Vec<u32> = []
+        if ne > 0 {
+            vb_collect_edge_ancs(edges, .Dst, max_val, anc_mark, mut sc.join_anc_stamp, mut eanc)
+        }
+        let q = if eanc.len() > 0 {
+            pred_diff_new(pn, plan, edges, mut sc)
+        } else {
+            pred_diff_empty(pn)
+        }
+        for li: u64 in 0..len_n {
+            if !len_scale1[li] { continue }
+            let la = len_affs_k[li * n]
+            let had = false
+            for ai: u64 in 0..eanc.len() {
+                let anc = eanc.items.get(ai)
+                if anc == la.root { had = true }
+                if pred_diff_bound_to_root(mut q, edges, mut sc, la, anc) is .Some(c) {
+                    up_cands.push(VbCand { si: li, anc, max_c: c, nz_c: 0, ok: true })
+                }
+            }
+            if !had && la.root.to_u64() < max_val && sc.join_anc_stamp.get(la.root.to_u64()) == anc_mark {
+                up_cands.push(VbCand { si: li, anc: la.root, max_c: la.offset, nz_c: 0, ok: true })
+            }
+        }
+        let sanc: Vec<u32> = []
+        if ne > 0 {
+            vb_collect_edge_ancs(edges, .Src, max_val, anc_mark, mut sc.join_anc_stamp, mut sanc)
+        }
+        let rev_edges: Vec<DiffEdge> = if sanc.len() > 0 { vb_rev_edges(edges) } else { [] }
+        let rq = pred_diff_new(pn, plan, rev_edges, mut sc)
+        for li: u64 in 0..len_n {
+            if !len_scale1[li] { continue }
+            let la = len_affs_k[li * n]
+            let lr_aff = Aff { root: la.root, offset: 0 }
+            let had = false
+            for ai: u64 in 0..sanc.len() {
+                let anc = sanc.items.get(ai)
+                if anc == la.root { had = true }
+                if pred_diff_bound_to_root(mut rq, rev_edges, mut sc, lr_aff, anc) is .Some(d) {
+                    if sub_i64(d, la.offset) is .Some(dk) {
+                        lo_cands.push(VbCand { si: li, anc, max_c: dk, nz_c: 0, ok: true })
+                    }
+                }
+            }
+            if !had && la.root.to_u64() < max_val && sc.join_anc_stamp.get(la.root.to_u64()) == anc_mark {
+                if sub_i64(0i64, la.offset) is .Some(dk) {
+                    lo_cands.push(VbCand { si: li, anc: la.root, max_c: dk, nz_c: 0, ok: true })
+                }
+            }
+        }
+        return ()
+    }
+    let has_up = for ci: u64 in 0..up_cands.len() { if up_cands[ci].ok { break true } } else { false }
+    if has_up {
+        let q = pred_diff_new(pn, plan, edges, mut sc)
+        for ci: u64 in 0..up_cands.len() {
+            let c0 = up_cands[ci]; if !c0.ok { continue }
+            let la = len_affs_k[c0.si * n + k]
+            match pred_diff_bound_to_root(mut q, edges, mut sc, la, c0.anc) {
+                .Some(c) => if c > c0.max_c { up_cands[ci].max_c = c }
+                .None => up_cands[ci].ok = false
+            }
+        }
+    }
+    let has_lo = for ci: u64 in 0..lo_cands.len() { if lo_cands[ci].ok { break true } } else { false }
+    if has_lo {
+        let rev_edges: Vec<DiffEdge> = if ne > 0 { vb_rev_edges(edges) } else { [] }
+        let rq = pred_diff_new(pn, plan, rev_edges, mut sc)
+        for ci: u64 in 0..lo_cands.len() {
+            let c0 = lo_cands[ci]; if !c0.ok { continue }
+            let la = len_affs_k[c0.si * n + k]
+            let lr_aff = Aff { root: la.root, offset: 0 }
+            match pred_diff_bound_to_root(mut rq, rev_edges, mut sc, lr_aff, c0.anc) {
+                .Some(d) => match sub_i64(d, la.offset) {
+                    .Some(dk) => if dk > c0.max_c { lo_cands[ci].max_c = dk }
+                    .None => lo_cands[ci].ok = false
+                }
+                .None => lo_cands[ci].ok = false
+            }
+        }
+    }
+}
+
+priv fn vb_join_len_commit(
+    n: u64, len_wi: Vec<u64>, len_spans_k: Vec<Option<Span>>, len_up_cands: Vec<VbCand>, len_lo_cands: Vec<VbCand>,
+    len_same_la: Vec<(u64, Aff)>, len_same_pa: Vec<(u64, u32)>, mut pool: BirPool, mut j_env: BirEnv,
+) -> bool {
+    let added = false
+    for (jai, la0) in len_same_la {
+        if jai < pool.base_ranges.len() && (jai >= pool.len_of.len() || pool.len_of[jai] is Option.None) {
+            vb_pool_set(mut pool.len_of, jai, move la0)
+        }
+    }
+    for (jai, pr0) in len_same_pa {
+        if jai < pool.base_ranges.len() && (jai >= pool.len_of.len() || pool.len_of[jai] is Option.None) {
+            let la0 = vb_len_of(mut pool, mut j_env, pr0)
+            vb_pool_set(mut pool.len_of, jai, move la0)
+        }
+    }
+    if len_wi.len() == 0 { return false }
+    let cap_m1 = compiler.CAP_LIMIT - 1u64
+    let ui_cur: u64 = 0; let li_cur: u64 = 0
+    for li: u64 in 0..len_wi.len() {
+        while ui_cur < len_up_cands.len() && len_up_cands[ui_cur].si < li { ui_cur += 1 }
+        let u_end = ui_cur; let has_u = false
+        while u_end < len_up_cands.len() && len_up_cands[u_end].si == li {
+            if len_up_cands[u_end].ok { has_u = true }
+            u_end += 1
+        }
+        while li_cur < len_lo_cands.len() && len_lo_cands[li_cur].si < li { li_cur += 1 }
+        let l_end = li_cur; let has_l = false
+        while l_end < len_lo_cands.len() && len_lo_cands[l_end].si == li {
+            if len_lo_cands[l_end].ok { has_l = true }
+            l_end += 1
+        }
+        let min_lo: u64 = std.u64.MAX; let max_hi: u64 = 0u64; let sp_ok_l = true
+        for k: u64 in 0..n {
+            match len_spans_k[li * n + k] {
+                .Some(Span.Unsigned { bits: 64, lo, hi }) if lo <= hi => {
+                    if lo < min_lo { min_lo = lo }
+                    if hi > max_hi { max_hi = hi }
+                }
+                _ => { sp_ok_l = false; break }
+            }
+        }
+        let clamped_hi = if max_hi > cap_m1 { cap_m1 } else { max_hi }
+        if sp_ok_l && min_lo <= clamped_hi && (min_lo > 0u64 || clamped_hi < cap_m1 || has_u || has_l) {
+            let si = pool.sc.join_wslots.items.get(len_wi[li])
+            if si < j_env.slot_val.len() && j_env.slot_val[si] is .Some(ja) && ja.scale == 1 && ja.offset == 0 {
+                let jai = ja.root.to_u64()
+                if jai < pool.base_ranges.len() && (jai >= pool.len_of.len() || pool.len_of[jai] is Option.None) {
+                    let lv = vb_mint(mut pool, mut j_env, Option.Some { value: Span.Unsigned { bits: 64, lo: min_lo, hi: clamped_hi } })
+                    vb_pool_set(mut pool.len_of, jai, move Aff { root: lv, offset: 0 })
+                    for ci: u64 in ui_cur..u_end {
+                        let c = len_up_cands[ci]
+                        if c.ok { facts_push_edge(mut j_env.facts, DiffEdge { a: lv, b: c.anc, c: c.max_c }); added = true }
+                    }
+                    for ci: u64 in li_cur..l_end {
+                        let c = len_lo_cands[ci]
+                        if c.ok { facts_push_edge(mut j_env.facts, DiffEdge { a: c.anc, b: lv, c: c.max_c }); added = true }
+                    }
+                }
+            }
+        }
+        ui_cur = u_end; li_cur = l_end
+    }
+    added
+}
+
+/// Propagate `field_val` entries `(fi, fv)` (`fi < 65536`) shared identically across every
+/// predecessor onto a written `Struct` or `Tuple` slot's freshly minted joined root (`C4d`).
+/// Reads each predecessor's epoch-resolved field root via read-only `vb_field_root_get` (never
+/// minting, and using `PredSnap.slot_ep` / `field_epoch` rather than `!haz`). `Tuple` is safe
+/// alongside `C7` because `REG_EP_TUPLE` lives strictly on `reg_ep` (stripped into `slot_ep`
+/// by `StorePlace`) and `ExtractField` requires `REG_EP_TUPLE`. Intentionally uncapped on
+/// `pool.field_val`/`pool.field_root` size so dead-subtree entries in `Mode.Check` cannot
+/// break `Infer`/`Check` parity.
+priv fn vb_join_shared_fields(
+    types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, n: u64, preds: Vec<u64>, pred_envs: Vec<Option<PredSnap>>,
+    nw: u64, wl_len: u64, join_bb: u64, all_v: buf<bool>, mut pool: BirPool, mut j_env: BirEnv,
+) {
+    if n < 2 || pool.field_val.len() == 0 { return () }
+    let pred_bases: Vec<u32> = []
+    for wi: u64 in 0..nw {
+        if !all_v.get(wi) { continue }
+        let si = pool.sc.join_wslots.items.get(wi)
+        if si >= f.slots.len() { continue }
+        let st = f.slots[si].ty.to_u64()
+        if st >= types.len() || !(types[st] is compiler.BirTypeNode.Struct || types[st] is compiler.BirTypeNode.Tuple) { continue }
+        let .Some(ja) = j_env.slot_val[si] else { continue }
+        if ja.scale != 1 || ja.offset != 0 { continue }
+        let su = si.to_u32()
+        let is_loc = vb_slot_is_field_local(pool, su)
+        pred_bases.clear()
+        let ok = true
+        for k: u64 in 0..n {
+            let .Some(pk) = pred_envs[preds[k]] else { ok = false; break }
+            let worig = pool.sc.join_worig.items.get(wi)
+            let .Some(pi) = pred_snap_slot_index(pk, join_bb, wl_len, worig, si) else {
+                ok = false
+                break
+            }
+            if pi >= pk.slot_val.len() { ok = false; break }
+            let .Some(pa) = pk.slot_val[pi] else { ok = false; break }
+            if pa.scale != 1 || pa.offset != 0 || pa.root == ja.root || pa.root.to_u64() >= pk.span_len { ok = false; break }
+            let ep_k = if is_loc {
+                if pi < pk.slot_ep.len() { pk.slot_ep.items.get(pi) } else { 0u32 }
+            } else {
+                pk.field_epoch
+            }
+            let .Some(pb) = vb_field_root_get(pool, pa.root, ep_k) else { ok = false; break }
+            pred_bases.push(pb)
+        }
+        if !ok { continue }
+        let b0 = pred_bases[0]
+        let j_ep = if is_loc { vb_slot_ep(j_env, su) } else { j_env.field_epoch }
+        let fv_len0 = pool.field_val.len()
+        let jb_opt: Option<u32> = Option.None
+        let cur = vb_field_val_head(pool, b0)
+        while cur != 0u32 {
+            let fvi = (cur - 1u32).to_u64()
+            if fvi >= fv_len0 { break }
+            let nxt = pool.field_val_next.items.get(fvi)
+            let (key, fv) = pool.field_val.items.get(fvi)
+            if (key >> 16) != b0.to_u64() { cur = nxt; continue }
+            if fv == ja.root || fv.to_u64() >= pool.base_ranges.len() { cur = nxt; continue }
+            let fi = key & 0xFFFFu64
+            if !vb_field_val_is_first(pool, b0, fi, fvi) { cur = nxt; continue }
+            let same = true
+            for k: u64 in 1..n {
+                let bk = pred_bases[k]
+                if bk == b0 { continue }
+                match vb_field_val_get(pool, bk, fi) {
+                    .Some(fvk) if fvk == fv => ()
+                    _ => { same = false; break }
+                }
+            }
+            if !same { cur = nxt; continue }
+            let jb = match jb_opt {
+                .Some(v) => v
+                .None => {
+                    let v = vb_field_root_at(mut pool, mut j_env, ja.root, j_ep)
+                    jb_opt = Option.Some { value: v }
+                    v
+                }
+            }
+            if jb == fv { cur = nxt; continue }
+            if vb_field_val_get(pool, jb, fi) is Option.None {
+                vb_field_val_push(mut pool, jb, fi, fv)
+            }
+            cur = nxt
+        }
+    }
+}
+
+priv fn vb_scaled_edge_subsumed(edges: Vec<ScaledEdge>, se: ScaledEdge) -> bool {
+    for ji: u64 in 0..edges.len() {
+        let je = edges.items.get(ji)
+        if je.a == se.a && je.sa == se.sa && je.b == se.b && je.sb == se.sb { return je.c <= se.c }
+    }
+    false
+}
+
+priv fn vb_scaled_has_cand(n: u64, preds: Vec<u64>, pred_envs: Vec<Option<PredSnap>>, max_val: u64, j_slen: u64, existing: Vec<ScaledEdge>, check_unstamped: bool, am: u32, rm: u32, stamp: compiler.StampBuf) -> bool {
+    if n == 0 { return false }
+    let .Some(p0) = pred_envs[preds[0]] else { return false }
+    let p0_end = if p0.scaled_edges.len() > MAX_SCALED_EDGES { MAX_SCALED_EDGES } else { p0.scaled_edges.len() }
+    for si: u64 in 0..p0_end {
+        let se = p0.scaled_edges.items.get(si)
+        if se.sa < 1 || se.sb < 1 || se.sa == se.sb { continue }
+        let au = se.a.to_u64(); let bu = se.b.to_u64()
+        if au >= max_val || bu >= max_val || au >= j_slen || bu >= j_slen || au >= p0.span_len || bu >= p0.span_len { continue }
+        if check_unstamped {
+            let a_ok = stamp.get(au) == am || stamp.get(au) == rm
+            let b_ok = stamp.get(bu) == am || stamp.get(bu) == rm
+            if a_ok && b_ok { continue }
+        }
+        if vb_scaled_edge_subsumed(existing, se) { continue }
+        let shared = true
+        for k: u64 in 1..n {
+            let .Some(pk) = pred_envs[preds[k]] else { shared = false; break }
+            if au >= pk.span_len || bu >= pk.span_len { shared = false; break }
+            let pk_end = if pk.scaled_edges.len() > MAX_SCALED_EDGES { MAX_SCALED_EDGES } else { pk.scaled_edges.len() }
+            let found = false
+            for ki: u64 in 0..pk_end {
+                let ek = pk.scaled_edges.items.get(ki)
+                if ek.a == se.a && ek.sa == se.sa && ek.b == se.b && ek.sb == se.sb && !vb_scaled_edge_subsumed(existing, ek) { found = true; break }
+            }
+            if !found { shared = false; break }
+        }
+        if shared { return true }
+    }
+    false
+}
+
+priv fn vb_join_scaled_edges(n: u64, preds: Vec<u64>, pred_envs: Vec<Option<PredSnap>>, max_val: u64, anc_mark: u32, anc_stamp: compiler.StampBuf, mut j_env: BirEnv) -> bool {
+    if n == 0 { return false }
+    let .Some(p0) = pred_envs[preds[0]] else { return false }
+    let p0_end = if p0.scaled_edges.len() > MAX_SCALED_EDGES { MAX_SCALED_EDGES } else { p0.scaled_edges.len() }
+    let j_slen = j_env.facts.spans.len()
+    let added = false
+    for si: u64 in 0..p0_end {
+        let se = p0.scaled_edges.items.get(si)
+        if se.sa < 1 || se.sb < 1 || se.sa == se.sb { continue }
+        let au = se.a.to_u64(); let bu = se.b.to_u64()
+        if au >= max_val || bu >= max_val || au >= j_slen || bu >= j_slen { continue }
+        if au >= p0.span_len || bu >= p0.span_len { continue }
+        if anc_stamp.get(au) != anc_mark || anc_stamp.get(bu) != anc_mark { continue }
+        let dup = false
+        for pj: u64 in 0..si {
+            let pe0 = p0.scaled_edges.items.get(pj)
+            if pe0.a == se.a && pe0.sa == se.sa && pe0.b == se.b && pe0.sb == se.sb { dup = true; break }
+        }
+        if dup { continue }
+        let max_c = se.c
+        for pj: u64 in (si + 1)..p0_end {
+            let pe0 = p0.scaled_edges.items.get(pj)
+            if pe0.a == se.a && pe0.sa == se.sa && pe0.b == se.b && pe0.sb == se.sb && pe0.c < max_c { max_c = pe0.c }
+        }
+        let already = false
+        for ji: u64 in 0..j_env.facts.scaled_edges.len() {
+            let je = j_env.facts.scaled_edges.items.get(ji)
+            if je.a == se.a && je.sa == se.sa && je.b == se.b && je.sb == se.sb {
+                if je.c <= max_c { already = true }
+                break
+            }
+        }
+        if already { continue }
+        let shared = true
+        for k: u64 in 1..n {
+            let .Some(pk) = pred_envs[preds[k]] else { shared = false; break }
+            if au >= pk.span_len || bu >= pk.span_len { shared = false; break }
+            let pk_end = if pk.scaled_edges.len() > MAX_SCALED_EDGES { MAX_SCALED_EDGES } else { pk.scaled_edges.len() }
+            let found = false; let best_k = std.i64.MAX
+            for ki: u64 in 0..pk_end {
+                let ek = pk.scaled_edges.items.get(ki)
+                if ek.a == se.a && ek.sa == se.sa && ek.b == se.b && ek.sb == se.sb {
+                    if !found || ek.c < best_k { best_k = ek.c; found = true }
+                }
+            }
+            if !found { shared = false; break }
+            if best_k > max_c { max_c = best_k }
+        }
+        if shared && facts_add_scaled_rel_hit(mut j_env.facts, se.a, se.sa, se.b, se.sb, max_c) { added = true }
+    }
+    added
+}
+
+priv fn vb_join_preds(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, cfg: BirCfg, block_guard: Vec<Option<u32>>, stop: u64, join_bb: u64, preds: Vec<u64>, pred_envs: Vec<Option<PredSnap>>, ns: u64, wmark: u32, haz: bool, mut j_env: BirEnv) {
+    let n = preds.len(); if n == 0 { return () }
+    let wl_len = pool.sc.written_list.len()
+    pool.sc.join_wslots.clear(); pool.sc.join_worig.clear()
+    for i: u64 in 0..wl_len {
+        let si = pool.sc.written_list.items.get(i)
+        if si < j_env.slot_val.len() && (j_env.slot_val[si] is .Some || si < f.slots.len()) { pool.sc.join_wslots.push(si); pool.sc.join_worig.push(i) }
+    }
+    let nw = pool.sc.join_wslots.len()
+    if nw == 0 {
+        let has_sc = true
+        for k: u64 in 0..n {
+            let pk = preds[k]
+            if pk >= pred_envs.len() { has_sc = false; break }
+            match pred_envs[pk] {
+                .Some(pe) => if pe.scaled_edges.len() == 0 { has_sc = false; break }
+                .None => { has_sc = false; break }
+            }
+        }
+        if !has_sc { return () }
+    }
+    vb_sync_ranges(pool, mut j_env)
+    let all_v = std.mem.replace<buf<bool>>(mut pool.join_all_v, std.buf.new<bool>())
+    if all_v.len() < nw { all_v = std.buf.filled<bool>(nw, true) } else { for wi: u64 in 0..nw { all_v.set(wi, true) } }
+    let any_bool = false
+    let base_ne = j_env.facts.edges.len()
+    let base_sr_len = j_env.facts.sub_rels.len()
+    let has_any_sr = false
+    let has_any_arm_edge = false
+    let has_any_scaled = true
+    for k: u64 in 0..n {
+        let .Some(pe) = pred_envs[preds[k]] else { pool.join_all_v = move all_v; return () }
+        let layout_opt = pred_snap_slot_layout(pe, join_bb, wl_len)
+        if nw > 0 {
+            if pe.slot_bool.len() > 0 && layout_opt is .Some(_) { any_bool = true }
+            if !has_any_sr && base_sr_len < MAX_SUBREL_SCAN
+                && pred_snap_sub_rels_for(pe, join_bb, base_sr_len) is .Some
+            {
+                has_any_sr = true
+            }
+            if !has_any_arm_edge {
+                let has_delta = pred_snap_delta_for(pe, join_bb, base_ne) is .Some(d)
+                    && (d.adds.len() > 0 || d.mods.len() > 0)
+                if has_delta || pe.scaled_edges.len() > 0 { has_any_arm_edge = true }
+            }
+        }
+        if pe.scaled_edges.len() == 0 { has_any_scaled = false }
+        match layout_opt {
+            .Some(layout) => for wi in 0..nw {
+                if all_v.get(wi) {
+                    let pi = if layout is .Sparse {
+                        pool.sc.join_worig.items.get(wi)
+                    } else {
+                        pool.sc.join_wslots.items.get(wi)
+                    }
+                    if pi >= pe.slot_val.len() || pe.slot_val[pi] is .None {
+                        all_v.set(wi, false)
+                    }
+                }
+            }
+            .None => for wi in 0..nw { all_v.set(wi, false) }
+        }
+    }
+    let any_v = for wi: u64 in 0..nw { if all_v.get(wi) { break true } } else { false }
+    if any_v {
+        for wi: u64 in 0..nw {
+            if all_v.get(wi) {
+                vb_ensure_slot(types, f, mut pool, mut j_env, pool.sc.join_wslots.items.get(wi).to_u32())
+            }
+        }
+    }
+    let max_val = pool.base_ranges.len()
+    if !any_v && has_any_scaled && !vb_scaled_has_cand(n, preds, pred_envs, max_val, j_env.facts.spans.len(), j_env.facts.scaled_edges, false, 0u32, 0u32, pool.sc.join_anc_stamp) {
+        has_any_scaled = false
+    }
+    if !any_v && !any_bool && !has_any_sr && !has_any_scaled { pool.join_all_v = move all_v; return () }
+    let anc_mark = if any_v || has_any_scaled {
+        let am = pool.sc.join_anc_stamp.alloc(max_val, 2, DENSE_DIFF_LIMIT)
+        let field_work: Vec<u32> = []
+        let seed_fields = !haz && pool.field_val.len() > 0
+        let ws_len = pool.sc.written_stamp.len()
+        for sj: u64 in 0..ns {
+            if !(sj < ws_len && pool.sc.written_stamp.get(sj) == wmark) && vb_slot_val_peek(pool, j_env, sj.to_u32()) is .Some(a) {
+                if seed_fields && a.scale == 1 {
+                    let ar = a.root.to_u64()
+                    if ar < max_val && pool.sc.join_anc_stamp.get(ar) != am && vb_field_val_head(pool, a.root) != 0u32 { field_work.push(a.root) }
+                    if ar < pool.len_of.len() && pool.len_of[ar] is .Some(la) && la.scale == 1 && la.root.to_u64() < max_val && pool.sc.join_anc_stamp.get(la.root.to_u64()) != am && vb_field_val_head(pool, la.root) != 0u32 { field_work.push(la.root) }
+                }
+                vb_mark_anchor(pool.len_of, a, max_val, am, mut pool.sc.join_anc_stamp)
+            }
+        }
+        let run_field = any_v
+        if !any_v && pool.field_val.len() > 0 && (!haz || pool.slot_field_local.len() > 0) {
+            let rm = am + 1u32
+            for a_o in j_env.reg_val {
+                if a_o is .Some(a) && a.scale == 1 {
+                    let ar = a.root.to_u64()
+                    if ar < max_val && pool.sc.join_anc_stamp.get(ar) != am { pool.sc.join_anc_stamp.set(ar, rm) }
+                    if ar < pool.len_of.len() && pool.len_of[ar] is .Some(la) && la.scale == 1 {
+                        let lr = la.root.to_u64()
+                        if lr < max_val && pool.sc.join_anc_stamp.get(lr) != am { pool.sc.join_anc_stamp.set(lr, rm) }
+                    }
+                }
+            }
+            run_field = vb_scaled_has_cand(n, preds, pred_envs, max_val, j_env.facts.spans.len(), j_env.facts.scaled_edges, true, am, rm, pool.sc.join_anc_stamp)
+        }
+        if run_field && !haz { vb_mark_field_anchors(pool.field_val, pool.field_root, pool.field_val_next, pool.field_val_head, pool.len_of, j_env.field_epoch, max_val, am, mut pool.sc.join_anc_stamp, mut field_work) }
+        if run_field && pool.slot_field_local.len() > 0 && pool.field_val.len() > 0 {
+            let lm = pool.sc.join_out_stamp.alloc(max_val, 1, DENSE_DIFF_LIMIT)
+            let loc_work: Vec<u32> = []
+            for sj: u64 in 0..ns {
+                if sj < pool.slot_field_local.len() && pool.slot_field_local[sj] && !(sj < ws_len && pool.sc.written_stamp.get(sj) == wmark) && vb_slot_val_peek(pool, j_env, sj.to_u32()) is .Some(a) && a.scale == 1 && a.offset == 0 {
+                    let ep = vb_slot_ep(j_env, sj.to_u32())
+                    let ro = vb_field_root_get(pool, a.root, ep)
+                    if ro is .Some(r) && r.to_u64() < max_val {
+                        let ru = r.to_u64()
+                        if pool.sc.join_out_stamp.get(ru) != lm {
+                            pool.sc.join_out_stamp.set(ru, lm)
+                            if vb_field_val_head(pool, r) != 0u32 { loc_work.push(r) }
+                        }
+                    }
+                }
+            }
+            let lwi: u64 = 0
+            while lwi < loc_work.len() {
+                let base = loc_work.items.get(lwi)
+                lwi += 1
+                let bu = base.to_u64()
+                if bu < max_val {
+                    let cur = vb_field_val_head(pool, base)
+                    while cur != 0u32 {
+                        let i = (cur - 1u32).to_u64()
+                        let nxt = pool.field_val_next.items.get(i)
+                        let (key, fv) = pool.field_val.items.get(i)
+                        let fvu = fv.to_u64()
+                        if (key >> 16) == bu && fvu < max_val && pool.sc.join_out_stamp.get(fvu) != lm {
+                            pool.sc.join_out_stamp.set(fvu, lm)
+                            vb_mark_anchor(pool.len_of, Aff { root: fv, offset: 0 }, max_val, am, mut pool.sc.join_anc_stamp)
+                            if vb_field_val_head(pool, fv) != 0u32 { loc_work.push(fv) }
+                        }
+                        cur = nxt
+                    }
+                }
+            }
+        }
+        for a_o in j_env.reg_val { if a_o is .Some(a) { vb_mark_anchor(pool.len_of, a, max_val, am, mut pool.sc.join_anc_stamp) } }
+        am
+    } else { 0u32 }
+    pool.sc.join_eanc.clear()
+    let eguards: Vec<Option<u32>> = []
+    let cells = nw * n
+    if any_v {
+        pool.sc.join_spans_k.clear()
+        for _c: u64 in 0..cells { pool.sc.join_spans_k.push(Option<Span>.None) }
+    }
+    if any_bool {
+        pool.sc.join_bools_k.clear()
+        for _c: u64 in 0..cells { pool.sc.join_bools_k.push(Option<u32>.None) }
+    }
+    let len_wi: Vec<u64> = []; let len_scale1: Vec<bool> = []; let len_affs_k: Vec<Aff> = []
+    let len_same_la: Vec<(u64, Aff)> = []; let len_same_pa: Vec<(u64, u32)> = []
+    if any_v {
+        vb_join_len_plan(types, f, n, preds, pred_envs, nw, wl_len, join_bb, max_val, anc_mark, all_v, pool, j_env, mut len_wi, mut len_scale1, mut len_affs_k, mut len_same_la, mut len_same_pa)
+    }
+    let len_n = len_wi.len()
+    let len_spans_k: Vec<Option<Span>> = if len_n > 0 { Vec.filled(len_n * n, Option<Span>.None) } else { [] }
+    let len_up_cands: Vec<VbCand> = []; let len_lo_cands: Vec<VbCand> = []
+    let cands: Vec<VbCand> = []; let z_cands: Vec<VbCand> = []; let zbits: Vec<u8> = []
+    for k: u64 in 0..n {
+        let .Some(pe) = pred_envs[preds[k]] else { pool.join_all_v = move all_v; return () }
+        let .Some(layout) = pred_snap_slot_layout(pe, join_bb, wl_len) else { continue }
+        let sp_ok = layout is .Sparse
+        let len_meta = VbJoinLenMeta { n, max_val, anc_mark, sp_ok }
+        if any_bool && pe.slot_bool.len() > 0 {
+            for wi in 0..nw {
+                let pi = if sp_ok {
+                    pool.sc.join_worig.items.get(wi)
+                } else {
+                    pool.sc.join_wslots.items.get(wi)
+                }
+                if pi < pe.slot_bool.len() { pool.sc.join_bools_k[wi * n + k] = pe.slot_bool[pi] }
+            }
+        }
+        if !any_v { continue }
+        match pe.kind {
+            .Full { spans, edges, sub_rels, term_bool, term_discr } => {
+                let dg = vb_term_edge_guard_from(
+                    types, f, mut pool, term_bool, term_discr, preds[k], join_bb,
+                )
+                match dg {
+                    .Some(dgid) => {
+                        let pf = FlowFacts {
+                            spans: spans.clone(),
+                            edges: edges.clone(),
+                            scaled_edges: pe.scaled_edges.clone(),
+                            sub_rels: sub_rels.clone(),
+                        }
+                        vb_sync_facts_ranges(pool, mut pf)
+                        let _ = facts_apply_bool_with(
+                            mut pf, pool.bools, dgid, true, 0, mut pool.sc,
+                        )
+                        vb_join_one_pred_z(
+                            k, n, nw, max_val, anc_mark, all_v, sp_ok, pe.slot_val, false, [],
+                            pf.spans.len(), pf.spans, pf.edges, pf.scaled_edges, j_env.facts.spans,
+                            mut zbits, mut pool.sc, mut cands, mut z_cands,
+                        )
+                        if len_n > 0 {
+                            let jp = VbJoinPred { k, compact: false, pn: pf.spans.len() }
+                            vb_join_len_pred(
+                                len_meta, jp, [], pf.spans, pf.edges, pool.base_ranges, len_wi,
+                                len_scale1, len_affs_k, mut len_spans_k, mut pool.sc,
+                                mut len_up_cands, mut len_lo_cands,
+                            )
+                        }
+                    }
+                    .None => {
+                        vb_join_one_pred_z(
+                            k, n, nw, max_val, anc_mark, all_v, sp_ok, pe.slot_val, false, [],
+                            pe.span_len, spans, edges, pe.scaled_edges, j_env.facts.spans,
+                            mut zbits, mut pool.sc, mut cands, mut z_cands,
+                        )
+                        if len_n > 0 {
+                            let jp = VbJoinPred { k, compact: false, pn: pe.span_len }
+                            vb_join_len_pred(
+                                len_meta, jp, [], spans, edges, pool.base_ranges, len_wi,
+                                len_scale1, len_affs_k, mut len_spans_k, mut pool.sc,
+                                mut len_up_cands, mut len_lo_cands,
+                            )
+                        }
+                    }
+                }
+            }
+            .CompactSparse { slot_spans, slot_len_spans, edges, .. } => {
+                vb_join_one_pred_z(
+                    k, n, nw, max_val, anc_mark, all_v, sp_ok, pe.slot_val, true, slot_spans,
+                    pe.span_len, [], edges, pe.scaled_edges, j_env.facts.spans,
+                    mut zbits, mut pool.sc, mut cands, mut z_cands,
+                )
+                if len_n > 0 {
+                    let jp = VbJoinPred { k, compact: true, pn: pe.span_len }
+                    vb_join_len_pred(
+                        len_meta, jp, slot_len_spans, [], edges, pool.base_ranges, len_wi,
+                        len_scale1, len_affs_k, mut len_spans_k, mut pool.sc,
+                        mut len_up_cands, mut len_lo_cands,
+                    )
+                }
+            }
+            .CompactDelta { slot_spans, slot_len_spans, .. } => {
+                match pred_snap_delta_for(pe, join_bb, j_env.facts.edges.len()) {
+                    .Some(d) => {
+                        let cur_base = d.base_ne
+                        let nm = d.mods.len()
+                        let restore: Vec<(u32, i64)> = if nm > 0 {
+                            Vec.with_capacity(nm)
+                        } else {
+                            []
+                        }
+                        for mi in 0..nm {
+                            let (idx, nc) = d.mods.items.get(mi)
+                            let iu = idx.to_u64()
+                            if iu < cur_base {
+                                restore.push((idx, j_env.facts.edges[iu].c))
+                                j_env.facts.edges[iu].c = nc
+                            }
+                        }
+                        for ai in 0..d.adds.len() {
+                            j_env.facts.edges.push(d.adds.items.get(ai))
+                        }
+                        let had_delta = restore.len() > 0 || d.adds.len() > 0
+                        let saved_ver = j_env.facts.edges_ver
+                        let saved_hash = j_env.facts.edges_hash
+                        let saved_sssp = pool.sc.sssp_ver
+                        if had_delta { facts_invalidate_edges(mut j_env.facts) }
+                        vb_join_one_pred_z(
+                            k, n, nw, max_val, anc_mark, all_v, sp_ok, pe.slot_val, true,
+                            slot_spans, pe.span_len, [], j_env.facts.edges, pe.scaled_edges,
+                            j_env.facts.spans, mut zbits, mut pool.sc, mut cands, mut z_cands,
+                        )
+                        if len_n > 0 {
+                            let jp = VbJoinPred { k, compact: true, pn: pe.span_len }
+                            vb_join_len_pred(
+                                len_meta, jp, slot_len_spans, [], j_env.facts.edges,
+                                pool.base_ranges, len_wi, len_scale1, len_affs_k, mut len_spans_k,
+                                mut pool.sc, mut len_up_cands, mut len_lo_cands,
+                            )
+                        }
+                        if had_delta {
+                            j_env.facts.edges.truncate(cur_base)
+                            let ri = restore.len()
+                            while ri > 0 {
+                                ri -= 1
+                                let (idx, oc) = restore.items.get(ri)
+                                j_env.facts.edges[idx.to_u64()].c = oc
+                            }
+                            if pool.sc.sssp_ver == saved_sssp {
+                                j_env.facts.edges_ver = saved_ver
+                                j_env.facts.edges_hash = saved_hash
+                            } else {
+                                facts_invalidate_edges(mut j_env.facts)
+                            }
+                        }
+                    }
+                    .None => {
+                        // A mismatched delta's `adds` are not a full edge set; pass empty edges so
+                        // earlier-arm candidates are intersected conservatively instead of trusted.
+                        vb_join_one_pred_z(
+                            k, n, nw, max_val, anc_mark, all_v, sp_ok, pe.slot_val, true,
+                            slot_spans, pe.span_len, [], [], pe.scaled_edges, j_env.facts.spans,
+                            mut zbits, mut pool.sc, mut cands, mut z_cands,
+                        )
+                        if len_n > 0 {
+                            let jp = VbJoinPred { k, compact: true, pn: pe.span_len }
+                            vb_join_len_pred(
+                                len_meta, jp, slot_len_spans, [], [], pool.base_ranges, len_wi,
+                                len_scale1, len_affs_k, mut len_spans_k, mut pool.sc,
+                                mut len_up_cands, mut len_lo_cands,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    vb_sync_ranges(pool, mut j_env)
+    let added = false
+    if has_any_scaled && vb_join_scaled_edges(n, preds, pred_envs, max_val, anc_mark, pool.sc.join_anc_stamp, mut j_env) { added = true }
+    if has_any_sr {
+        if pred_envs[preds[0]] is .Some(p0)
+            && pred_snap_sub_rels_for(p0, join_bb, base_sr_len) is .Some(p0_sr)
+        {
+            let p0_end = if p0_sr.len() > MAX_SUBREL_SCAN { MAX_SUBREL_SCAN } else { p0_sr.len() }
+            for si in 0..p0_end {
+                if j_env.facts.sub_rels.len() >= MAX_SUBREL_SCAN { break }
+                let sr = p0_sr.items.get(si)
+                if sub_rel_contains_bounded(j_env.facts.sub_rels, sr, MAX_SUBREL_SCAN) { continue }
+                let shared = true
+                for k in 1..n {
+                    let .Some(pk) = pred_envs[preds[k]] else { shared = false; break }
+                    let .Some(pk_sr) = pred_snap_sub_rels_for(pk, join_bb, base_sr_len) else {
+                        shared = false
+                        break
+                    }
+                    if !sub_rel_contains_bounded(pk_sr, sr, MAX_SUBREL_SCAN) {
+                        shared = false
+                        break
+                    }
+                }
+                if shared && facts_try_add_sub_rel(mut j_env.facts, sr) { added = true }
+            }
+        }
+    }
+    let arm_sr: Vec<Option<u32>> = []
+    let want_sr = has_any_sr && j_env.facts.sub_rels.len() < MAX_SUBREL_SCAN
+    if any_bool && (want_sr || has_any_arm_edge) {
+        let span_len = j_env.facts.spans.len()
+        let need: Vec<bool> = []
+        for wi: u64 in 0..nw {
+            let si = pool.sc.join_wslots.items.get(wi)
+            if si >= j_env.slot_val.len() { continue }
+            let any_b = false; let nf: u64 = 0; let ok_t: u64 = 0; let nt: u64 = 0; let ok_f: u64 = 0
+            for k: u64 in 0..n {
+                let bk = pool.sc.join_bools_k[wi * n + k]
+                if bk is Option.Some { any_b = true }
+                if !BoolArena.is_const(pool.bools, bk, false) { nf += 1; ok_t = k }
+                if !BoolArena.is_const(pool.bools, bk, true) { nt += 1; ok_f = k }
+            }
+            if !any_b || nf == 0 || nt == 0 || (nf != 1 && nt != 1) { continue }
+            compiler.ensure_vec(mut need, n, false)
+            if nf == 1 { need[ok_t] = true }
+            if nt == 1 { need[ok_f] = true }
+        }
+        if need.len() > 0 && has_any_arm_edge && eguards.len() == 0 {
+            for k: u64 in 0..n {
+                if pred_envs[preds[k]] is .Some(pe) { eguards.push(vb_arm_guard(types, f, mut pool, cfg, block_guard, stop, preds[k], pe, join_bb)) }
+            }
+        }
+        for k: u64 in 0..need.len() {
+            if !need[k] { continue }
+            let .Some(pk) = pred_envs[preds[k]] else { continue }
+            let st_sr: Option<u32> = if want_sr {
+                match pred_snap_sub_rels_for(pk, join_bb, base_sr_len) {
+                    .Some(pk_sr) => {
+                        vb_sub_rels_bool(mut pool.bools, j_env.facts.sub_rels, span_len, pk_sr)
+                    }
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            let st_ed: Option<u32> = if has_any_arm_edge {
+                let gk = if k < eguards.len() { eguards[k] } else { Option<u32>.None }
+                vb_arm_edges_bool(mut pool.bools, gk, j_env.facts.edges, j_env.facts.scaled_edges, base_ne, join_bb, span_len, pk)
+            } else { Option.None }
+            let st: Option<u32> = match (st_sr, st_ed) {
+                (.Some(a), .Some(b)) => Option.Some { value: BoolArena.push(mut pool.bools, BoolNode.WithSub { inner: a, rels: b, on_sense: true }) }
+                (.Some(a), .None) => Option.Some { value: a }
+                (.None, .Some(b)) => Option.Some { value: b }
+                (.None, .None) => Option.None
+            }
+            if st is .Some(sv) {
+                if arm_sr.len() == 0 { arm_sr = Vec.filled(n, Option<u32>.None) }
+                arm_sr[k] = Option.Some { value: sv }
+            }
+        }
+    }
+    let nz0 = j_env.nz_bounds.len()
+    let ci_cur: u64 = 0
+    let nc = cands.len()
+    for wi: u64 in 0..nw {
+        let si = pool.sc.join_wslots.items.get(wi)
+        if all_v.get(wi) && j_env.slot_val[si] is .Some(ja) {
+            let rj: Option<Span> = .None; let rok = true
+            for k: u64 in 0..n {
+                match pool.sc.join_spans_k[wi * n + k] {
+                    .Some(rp) => rj = match rj { .None => Option.Some { value: rp }, .Some(a) => match join_span(a, rp) { .Some(u) => Option.Some { value: u }, .None => { rok = false; Option.None } } }
+                    .None => rok = false
+                }
+                if !rok { break }
+            }
+            if rok && rj is .Some(r) && ja.root.to_u64() < j_env.facts.spans.len() { FlowFacts.set_span(mut j_env.facts, ja.root.to_u64(), Option.Some { value: r }) }
+            while ci_cur < nc && cands[ci_cur].si == si {
+                let c = cands[ci_cur]
+                if c.ok {
+                    facts_push_edge(mut j_env.facts, DiffEdge { a: ja.root, b: c.anc, c: c.max_c }); added = true
+                    if rok { vb_record_nz_cand(mut j_env, ja, rj, c) }
+                }
+                ci_cur += 1
+            }
+            for c in z_cands {
+                if c.ok && c.si == si {
+                    facts_push_edge(mut j_env.facts, DiffEdge { a: ja.root, b: c.anc, c: c.max_c }); added = true
+                    if rok { vb_record_nz_cand(mut j_env, ja, rj, c) }
+                }
+            }
+        }
+        if any_bool && si < j_env.slot_val.len() && (for k: u64 in 0..n { if pool.sc.join_bools_k[wi * n + k] is Option.Some { break true } } else { false }) {
+            if eguards.len() == 0 {
+                for k: u64 in 0..n {
+                    if pred_envs[preds[k]] is .Some(pe) { eguards.push(vb_arm_guard(types, f, mut pool, cfg, block_guard, stop, preds[k], pe, join_bb)) }
+                }
+            }
+            {
+                let ab: Vec<Option<u32>> = [pool.sc.join_bools_k[wi * n + k] for k: u64 in 0..n]
+                let jb = if arm_sr.len() == 0 { BoolArena.join_arms(mut pool.bools, ab, eguards) } else { bool_join_arms_with_sub(mut pool.bools, ab, eguards, arm_sr) }
+                if jb is .Some { vb_ensure_slot(types, f, mut pool, mut j_env, si.to_u32()) }
+                vb_set_slot_bool(mut j_env, si.to_u32(), jb)
+            }
+        }
+    }
+    if len_n > 0 || len_same_la.len() > 0 || len_same_pa.len() > 0 {
+        if vb_join_len_commit(n, len_wi, len_spans_k, len_up_cands, len_lo_cands, len_same_la, len_same_pa, mut pool, mut j_env) { added = true }
+    }
+    if any_v && n >= 2 && pool.field_val.len() > 0 {
+        vb_join_shared_fields(types, f, n, preds, pred_envs, nw, wl_len, join_bb, all_v, mut pool, mut j_env)
+    }
+    pool.join_all_v = move all_v
+    if added { let _ = FlowFacts.propagate_edges_with(mut j_env.facts, mut pool.sc) }
+    if j_env.nz_bounds.len() > nz0 { let _ = vb_discharge_nz(mut j_env.facts, j_env.nz_bounds, mut pool.sc) }
+}
+priv fn vb_record_nz_cand(mut j_env: BirEnv, ja: Aff, rj: Option<Span>, c: VbCand) {
+    if c.nz_c >= c.max_c || c.nz_c >= 0i64 || c.nz_c == std.i64.MIN || ja.offset != 0i64 || ja.scale != 1i64 || j_env.nz_bounds.len() >= MAX_NZ_BOUNDS { return }
+    let .Some(Span.Unsigned { bits: jb, .. }) = rj else { return }
+    if !vb_anc_u_bits(j_env.facts.spans, c.anc, jb) { return }
+    for i: u64 in 0..j_env.nz_bounds.len() {
+        let e = j_env.nz_bounds[i]
+        if e.a == ja.root && e.b == c.anc && e.c <= c.nz_c { return }
+    }
+    j_env.nz_bounds.push(DiffEdge { a: ja.root, b: c.anc, c: c.nz_c })
+}

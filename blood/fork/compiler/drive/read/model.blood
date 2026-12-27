@@ -1,0 +1,379 @@
+/// Read-only verbs over one prepared K2 checkout: `show` and `map`. Every row is read at
+/// the prepared cursor and every answer is refused after the pin moves. `show` and the `map`
+/// listings open an index of the admitted declarations and decode only the rows they print
+/// (`cli_k2_read_lazy.blood`); callers, expansions and the module graph decode the whole
+/// catalog. Function and module spellings are display data; identity is the K2 `DefId`.
+namespace blood.drive;
+
+struct K2Def {
+    id: blood_core.DefId
+    name: blood_core.DefName
+    display: str
+    path: str
+    private: bool
+    trust: blood.PackageTrust
+    tag: str
+    stem: blood.Hash
+    source: str
+    spans: Vec<blood.ingest.ExprSpan>
+    /// Bytes of synthetic `namespace ...;` prefix prepended to `source`; item spans start after it.
+    prefix: u32
+    /// The pin's own item anchor: its file byte offset and first line, never a live-disk scan.
+    anchor: Option<blood.ingest.ItemAnchor>
+    line: u64
+    slots: Vec<blood_core.DefId>
+    attached: Option<blood_core.DefId>
+    sidecar: blood.query.FormSidecar
+    def: blood.Def
+    open: Vec<blood.Open>
+    dots: Vec<blood.DotCandidate>
+    dot_sites: Vec<blood.find.ExprDots> = []
+    /// Whether the member form is decoded. A lazy read's index row carries only its name, display,
+    /// path, privacy and trust until a command touches it (`k2_need`).
+    loaded: bool = true
+    /// Whether `id` is bound; a lazy index row binds its id at the pin's fence when it is loaded.
+    bound: bool = true
+    /// Whether `source` is settled; a warm read fetches a mounted `std` row's snippet on demand.
+    text: bool = true
+}
+
+struct K2Read {
+    pin: blood.query.PinnedCheckout
+    request: blood.query.QueryRequest
+    /// The library this read mounted (read by `k2_std_frame` for warm-read sysroot frames).
+    lib: QueryStd
+    root: str
+    branch: str
+    /// Whether the preparation staged working-tree edits over the accepted head.
+    dirty: bool
+    /// Which catalog slot supplied `decls` (`.Staged` is unchecked and labeled on output).
+    priv catalog_slot: CatalogSlot = .Accepted
+    defs: Vec<K2Def>
+    by_id: Map<blood_core.DefId, u64>
+    /// Each bound id's display name, for slot printing without rebuilding the table per row.
+    by_id_names: Map<blood_core.DefId, str>
+    by_stem: Map<blood.Hash, u64>
+    by_display: Map<str, Vec<u64>>
+    public_names: Vec<str>
+    captured: Map<str, blood_core.ContentDigest>
+    skipped: u64
+    dots_done: Vec<bool> = []
+    dot_index: Option<K2DotIndex> = .None
+    /// The admitted declarations (paths, binding keys, lineages) and each name's position in them.
+    decls: Vec<V2Decl> = []
+    decl_at: Map<blood_core.DefName, u64> = Map.new()
+    /// Captured item text, read when a row is loaded.
+    sites: ImportSites = ImportSites {}
+    /// The prepared cursor a lazy read binds ids through, at the pin's fence.
+    ids: Option<blood.store_v2.Session> = .None
+    /// Whether mounted `std` text comes from the sysroot frames rather than the import's sites.
+    std_text: bool = false
+    std_pack: Option<Vec<u8>> = .None
+    std_files: Vec<StdFile> = []
+    std_file_at: Map<str, u64> = Map.new()
+    /// Resolved read-only per-user package cache for formatting virtual `.blood/pkgs/` paths.
+    priv package_cache: Option<str> = .None
+}
+
+/// Whether any indexed declaration lives under the virtual external-package prefix.
+priv fn read_has_external_paths(defs: [K2Def]) -> bool {
+    for d in defs {
+        if blood.pkg_root_holds(blood.host.EXTERNAL_PACKAGE_PREFIX, d.path) { return true }
+    }
+    false
+}
+
+/// Format a stored declaration path for user-facing `map` and `show` output. Virtual external
+/// package keys (`.blood/pkgs/<64hex>/<inner>`) do not exist in the checkout, so resolve them
+/// through `package_cache` when the cached file exists on disk; otherwise emit a distinct virtual
+/// label pointing callers to `blood show NAME`.
+priv fn read_display_path(package_cache: Option<str>, path: str, mut memo: Map<str, str>) -> str needs { std.sys.Fs } {
+    if !blood.pkg_root_holds(blood.host.EXTERNAL_PACKAGE_PREFIX, path) { return path.clone() }
+    if memo.get_cloned_str(path) is .Some(hit) { return hit }
+    let .Some(parsed) = blood.drive_core.pkg_external_split(path) else { return path.clone() }
+    let out: str = if package_cache is .Some(cache)
+        && blood.drive_core.pkg_external_cache_path(cache, parsed) is .Some(real)
+        && (try std.sys.Fs.stat(real)).ok() is .Some(st)
+        && (if parsed.inner is .Some { st.kind is .File } else { st.kind is .Dir })
+    {
+        real
+    } else {
+        let tag = parsed.hash_hex[0u64..12u64]
+        match parsed.inner {
+            .Some(inner) => "<cached pkg $tag/$inner; use blood show NAME>"
+            .None => "<cached pkg $tag; use blood show NAME>"
+        }
+    }
+    memo.insert(path.clone(), out.clone())
+    out
+}
+
+/// Inverse of [[read_display_path]] for `map` and `show` path inputs: maps an absolute path inside
+/// `package_cache` back to its canonical virtual store key (`.blood/pkgs/<64hex>[/<inner>]`).
+priv fn read_store_path(package_cache: Option<str>, raw: str) -> Option<str> {
+    let .Some(cache) = package_cache else { return .None }
+    let trimmed = raw.trim()
+    if cache == "" || !blood.drive_core.path_is_abs(trimmed) { return .None }
+    let norm_raw = blood.drive_core.path_to_slashes(trimmed)
+    let rel = cli_rel_to_root(cache, trimmed)
+    if rel == "" || rel == norm_raw || blood.drive_core.path_is_abs(rel) { return .None }
+    let rel_clean = if rel.ends_with("/") { rel[0u64..rel.len() - 1u64].clone() } else { rel }
+    let virt = "${blood.host.EXTERNAL_PACKAGE_PREFIX}/$rel_clean"
+    if blood.drive_core.pkg_external_split(virt) is .Some { .Some(virt) } else { .None }
+}
+
+/// Single-path form of [[read_display_path]] for one-off `show` outputs.
+priv fn read_display_path_one(package_cache: Option<str>, path: str) -> str needs { std.sys.Fs } {
+    let memo: Map<str, str> = Map.new()
+    read_display_path(package_cache, path, mut memo)
+}
+
+fn k2_display(name: blood_core.DefName) -> str { blood.declared_join(name.ns, name.label) }
+
+fn k2_name_at(names: Map<blood_core.DefId, str>, id: blood_core.DefId) -> Option<str> { names.get_cloned(id) }
+
+priv fn k2_def_presentation(d: blood.Def, display: str, label: str, side: blood.query.FormSidecar, slots: Vec<str>) -> blood.Presentation {
+    let leaf = if d.kind is .Test { label.clone() } else { "" }
+    let pres = blood.Presentation {
+        name: display.clone()
+        leaf
+        docs: side.docs.clone()
+        locals: side.locals.clone()
+        slots: slots.clone()
+        type_params: side.type_params.clone()
+        member_docs: side.member_docs.clone()
+    }
+    // A service with method bodies keeps its resolved binders (parameters and body locals).
+    if d.kind is .Trait { defaults: .None, .. } || d.kind is .Service { defaults: .None, .. } {
+        pres.locals = []
+        for params in side.op_params { pres.locals.append_move(move params.clone()) }
+    }
+    pres
+}
+
+fn k2_print_def(d: blood.Def, display: str, label: str, side: blood.query.FormSidecar, slots: Vec<str>, open: Vec<blood.Open>) -> Option<str> {
+    let pres = k2_def_presentation(d, display, label, side, slots)
+    let printed = blood.print.print_open(d, pres, open) ?? return .None
+    .Some(printed.text)
+}
+
+fn k2_print_op(d: blood.Def, display: str, label: str, side: blood.query.FormSidecar, slots: Vec<str>, open: Vec<blood.Open>, op_name: str) -> Option<str> {
+    let pres = k2_def_presentation(d, display, label, side, slots)
+    let maybe = blood.print.print_op(d, pres, open, op_name) ?? return .None
+    let .Some(printed) = maybe else { return .None }
+    .Some(printed.text)
+}
+
+/// Print every service or trait operation signature in declaration order in a single pass.
+priv fn k2_print_op_sigs(d: blood.Def, display: str, label: str, side: blood.query.FormSidecar, slots: Vec<str>, open: Vec<blood.Open>) -> Option<Vec<str>> {
+    let pres = k2_def_presentation(d, display, label, side, slots)
+    blood.print.print_op_sigs(d, pres, open) ?? .None
+}
+
+/// A definition's source: the captured item text when this pin has one, else its printed form.
+/// Printing a mounted `std` definition is paid only by the command that asks for it.
+fn k2_def_source(read: K2Read, d: K2Def) -> str {
+    if d.source != "" { return d.source.clone() }
+    k2_def_text(read, d)
+}
+
+fn k2_attached(d: blood.Def, slots: Vec<blood_core.DefId>) -> Option<blood_core.DefId> {
+    let .Impl { self_type, derive_site, ops, .. } = d.kind else { return .None }
+    let .Some(site) = derive_site else { return .None }
+    if blood.ingest.derive_site_is_companion(site) || ops.len() != 0 { return .None }
+    if self_type.id >= d.types.len() { return .None }
+    let .Named { def, .. } = d.types[self_type.id] else { return .None }
+    if def.id >= d.refs.len() { return .None }
+    let .External { slot } = d.refs[def.id] else { return .None }
+    if slot.to_u64() >= slots.len() { return .None }
+    .Some(slots[slot.to_u64()])
+}
+
+@derive(Eq, Hash, Copy)
+struct K2OwnerKey {
+    kind: u8
+    a: u64
+    b: u64
+}
+
+@derive(Eq, Hash)
+struct K2CompanionKey {
+    owner: K2OwnerKey
+    member: str
+}
+
+@derive(Copy)
+enum K2CandKind {
+    Companion
+    TraitHelper
+    TraitOp
+}
+
+@derive(Copy)
+struct K2MethodCand {
+    m_row: u64
+    owner: blood.DotOwner
+    kind: K2CandKind
+    bytes_recv: bool
+    target: blood.Hash
+}
+
+@derive(Copy)
+struct K2ImplTrait {
+    trait_id: blood_core.DefId
+    impl_row: u64
+}
+
+struct K2DotIndex {
+    cands: Vec<K2MethodCand> = []
+    by_key: Map<K2CompanionKey, Vec<u64>> = Map.new()
+    by_member: Map<str, Vec<u64>> = Map.new()
+    impl_traits: Map<K2OwnerKey, Vec<K2ImplTrait>> = Map.new()
+    wildcard_traits: Vec<K2ImplTrait> = []
+    iface_owners: Map<u64, Option<Vec<K2OwnerKey>>> = Map.new()
+}
+
+@derive(Copy)
+struct K2TyRef {
+    row: u64
+    ty: u64
+}
+
+@derive(Copy, Eq)
+enum K2SubstSlot {
+    SelfType
+    Param { index: u32 }
+}
+
+@derive(Copy)
+enum K2SubstBase {
+    None
+    Uninstantiated
+    NamedArgs { ref: K2TyRef }
+    CallTypeArgs { row: u64, call_expr: u64 }
+    SingleTy { slot: K2SubstSlot, ref: K2TyRef }
+    SingleNominal { slot: K2SubstSlot, id: blood_core.DefId }
+    SingleBuiltin { slot: K2SubstSlot, head: K2BuiltinRecv }
+    SingleStructural { slot: K2SubstSlot }
+}
+
+@derive(Copy)
+struct K2Subst {
+    s0: K2SubstBase = .None
+    s1: K2SubstBase = .None
+    s2: K2SubstBase = .None
+    s3: K2SubstBase = .None
+}
+
+@derive(Copy)
+enum K2BuiltinRecv {
+    Text
+    Bool
+    Buf
+    Slice
+    Bytes
+    Array
+    Scalar { kind: std.meta.Scalar }
+    Simd { lane: std.meta.Scalar, width: u32 }
+}
+
+@derive(Copy)
+enum K2Val {
+    Written { ref: K2TyRef, subst: K2Subst }
+    SliceOf { elem_ref: K2TyRef, subst: K2Subst }
+    SliceNominal { id: blood_core.DefId, args_subst: K2Subst }
+    SliceBuiltin { head: K2BuiltinRecv }
+    Nominal { id: blood_core.DefId, args_subst: K2Subst }
+    Builtin { head: K2BuiltinRecv }
+    Structural
+    Unresolved
+}
+
+@derive(Copy)
+enum K2RecvHead {
+    Nominal { id: blood_core.DefId, args_subst: K2Subst }
+    TypeParam { row: u64, index: u32 }
+    Builtin { head: K2BuiltinRecv }
+    Structural
+    Unresolved
+}
+
+@derive(Copy)
+enum K2PatSource {
+    Destructure { expr: u32 }
+    MatchArm { expr: u32, arm: u32 }
+    IsExpr { expr: u32 }
+    ForBinder { expr: u32 }
+    CatchArm { expr: u32, arm: u32 }
+}
+
+@derive(Copy)
+enum K2LocalBind {
+    Unbound
+    Let { expr: u64 }
+    Typed { ty: u64 }
+    Loop { ty: u64, value: u64 }
+    RangeU64
+    ForSeqElem { seq_expr: u32 }
+    Pat { source: K2PatSource, bind_pat: u32 }
+    Opaque
+}
+
+@derive(Eq, Hash)
+struct K2DotCandKey {
+    owner_kind: u8
+    oa: u64
+    ob: u64
+    oc: u64
+    od: u64
+    ta: u64
+    tb: u64
+    tc: u64
+    td: u64
+    member: str
+}
+
+const K2_OPEN_LET: u8 = 1u8
+const K2_OPEN_FOR: u8 = 2u8
+const K2_OPEN_COPY: u8 = 4u8
+const K2_OPEN_CLOSURE: u8 = 8u8
+const K2_OPEN_LOOP_INIT: u8 = 16u8
+
+@derive(Copy, Eq)
+enum K2SlotState {
+    Unset
+    InProgress
+    Empty
+    Ready { index: u64 }
+}
+
+@derive(Copy, Eq)
+enum K2SiteState {
+    Unset
+    InProgress
+    Done
+}
+
+struct K2DefDotCtx {
+    fi: u64
+    dot_exprs: Vec<(u32, str)> = []
+    dot_site_of_expr: Vec<Option<u64>> = []
+    open_flags: Vec<u8> = []
+    local_binds: Vec<K2LocalBind> = []
+    expr_ops: Vec<Option<u32>> = []
+    expr_slot: Vec<K2SlotState> = []
+    expr_vals: Vec<K2Val> = []
+    pat_slot: Vec<K2SlotState> = []
+    pat_vals: Vec<K2Val> = []
+    local_cands: Vec<K2MethodCand> = []
+    local_by_key: Map<K2CompanionKey, Vec<u64>> = Map.new()
+    local_owners: Vec<K2OwnerKey> = []
+    pinned_dots: Vec<blood.DotCandidate> = []
+    site_state: Vec<K2SiteState> = []
+    site_cands: Vec<Vec<blood.DotCandidate>> = []
+    site_target: Vec<Option<u64>> = []
+    site_intercepted: Vec<bool> = []
+    fallback_ready: bool = false
+    fallback_wide: bool = false
+    fallback_owners: Vec<K2OwnerKey> = []
+}

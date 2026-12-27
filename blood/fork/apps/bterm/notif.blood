@@ -1,0 +1,258 @@
+/// Pure bounded `OSC 9`/`777` and multi-chunk Kitty `OSC 99` notification helpers for `bterm` (`namespace bterm`).
+/// Kept separate from `main.blood` so `args_tests.blood` can exercise chunk reassembly, `close`,
+/// entry eviction, oversized-ID rejection, and UTF-8-safe length caps without the GUI host loop.
+namespace bterm
+
+priv const dm_NOTIF_MAX_PENDING: u64 = 16u64
+priv const dm_NOTIF_MAX_BYTES: u64 = 4096u64
+priv const dm_NOTIF_MAX_B64_BYTES: u64 = 5464u64
+
+priv struct DmNotifPending {
+    id: str,
+    title: Vec<u8>,
+    title_truncated: bool,
+    body: Vec<u8>,
+    body_truncated: bool,
+    app_name: str,
+}
+
+@derive(Eq, Show)
+priv struct DmReadyNotif {
+    title: str,
+    body: str,
+    identifier: Option<str>,
+}
+
+@derive(Eq, Show)
+priv enum DmNotifAction {
+    None,
+    Post(DmReadyNotif),
+    Dismiss(str),
+}
+
+priv fn dm_push_bytes_capped(mut dst: Vec<u8>, src: [u8], max_bytes: u64) -> bool {
+    if src.len() == 0u64 {
+        return false
+    }
+    if dst.len() >= max_bytes {
+        return true
+    }
+    let avail: u64 = max_bytes - dst.len()
+    let take: u64 = if src.len() <= avail { src.len() } else { avail }
+    let i: u64 = 0u64
+    while i < take {
+        dst.push_byte(src[i])
+        i += 1u64
+    }
+    src.len() > avail
+}
+
+priv fn dm_append_notif_payload(mut dst: Vec<u8>, mut truncated: bool, payload: str, encoding_base64: bool) {
+    if payload.len() == 0u64 {
+        return
+    }
+    let raw_bytes: Vec<u8> = std.bytes.of_str(payload)
+    let raw: [u8] = raw_bytes.view_of()
+    if !encoding_base64 {
+        if dm_push_bytes_capped(mut dst, raw, dm_NOTIF_MAX_BYTES) {
+            truncated = true
+        }
+        return
+    }
+    let b64_slice: [u8] = if raw.len() > dm_NOTIF_MAX_B64_BYTES {
+        truncated = true
+        let cut: u64 = (dm_NOTIF_MAX_B64_BYTES / 4u64) * 4u64
+        raw[0u64..cut]
+    } else {
+        raw
+    }
+    let decoded: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec_with(
+            b64_slice,
+            std.enc.Base64.Standard,
+            std.enc.Base64Mode.Lenient,
+        )?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if move decoded is .Some(bytes) {
+        if dm_push_bytes_capped(mut dst, bytes.view_of(), dm_NOTIF_MAX_BYTES) {
+            truncated = true
+        }
+    }
+}
+
+priv fn dm_push_str_capped(mut dst: str, src: str, max_bytes: u64) {
+    if src.len() == 0u64 || dst.len() >= max_bytes {
+        return
+    }
+    let avail: u64 = max_bytes - dst.len()
+    if src.len() <= avail {
+        dst.push(src)
+        return
+    }
+    let take: u64 = avail
+    while take > 0u64 && (src.byte(take) & 0xC0u8) == 0x80u8 {
+        take -= 1u64
+    }
+    if take > 0u64 {
+        dst.push(src[0u64..take])
+    }
+}
+
+priv fn dm_try_utf8(raw: [u8]) -> Option<str> {
+    try {
+        .Some(std.bytes.to_str(raw)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn dm_bytes_to_utf8(raw: [u8], truncated: bool) -> str {
+    if raw.len() == 0u64 {
+        return ""
+    }
+    if dm_try_utf8(raw) is .Some(s) {
+        return s
+    }
+    if !truncated {
+        return ""
+    }
+    // Trim a single incomplete trailing UTF-8 scalar cut off at `dm_NOTIF_MAX_BYTES`.
+    let end: u64 = raw.len()
+    let dropped: u64 = 0u64
+    while end > 0u64 && dropped < 4u64 {
+        end -= 1u64
+        dropped += 1u64
+        if dm_try_utf8(raw[0u64..end]) is .Some(s) {
+            return s
+        }
+    }
+    ""
+}
+
+priv fn dm_find_notif(buf: [DmNotifPending], id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Folds one `vt.KittyNotification` chunk into `notif_buf` (capped at `dm_NOTIF_MAX_PENDING` IDs
+/// and `dm_NOTIF_MAX_BYTES` bytes per field) and returns `DmNotifAction.Post` when `done`.
+/// Rejects oversized identifiers; buffers raw bytes across chunks so UTF-8 scalars split across
+/// base64 chunks decode intact. `p=close` with a non-empty ID removes any buffered entry and
+/// returns `DmNotifAction.Dismiss(id)` so already-posted notifications are also dismissed.
+priv fn dm_notif_ingest(
+    notification: vt.KittyNotification,
+    mut notif_buf: Vec<DmNotifPending>,
+) -> DmNotifAction {
+    if notification.id.len() > dm_NOTIF_MAX_BYTES {
+        return .None
+    }
+    if notification.payload_type == "close" {
+        if notification.id.len() > 0u64 {
+            if dm_find_notif(notif_buf.view_of(), notification.id) is .Some(idx) {
+                let _ = notif_buf.try_remove(idx)
+            }
+            return DmNotifAction.Dismiss(notification.id.clone())
+        }
+        return .None
+    }
+    let is_body: bool = notification.payload_type == "body"
+    let is_title: bool = notification.payload_type.len() == 0u64 || notification.payload_type == "title"
+    if !notification.done {
+        if notification.id.len() == 0u64 {
+            return .None
+        }
+        if dm_find_notif(notif_buf.view_of(), notification.id) is .Some(idx) {
+            if is_body {
+                dm_append_notif_payload(mut notif_buf[idx].body, mut notif_buf[idx].body_truncated, notification.payload, notification.encoding_base64)
+            } else if is_title {
+                dm_append_notif_payload(mut notif_buf[idx].title, mut notif_buf[idx].title_truncated, notification.payload, notification.encoding_base64)
+            }
+            if notif_buf[idx].app_name.len() == 0u64 && notification.app_name.len() > 0u64 {
+                dm_push_str_capped(mut notif_buf[idx].app_name, notification.app_name, dm_NOTIF_MAX_BYTES)
+            }
+        } else {
+            if notif_buf.len() >= dm_NOTIF_MAX_PENDING {
+                notif_buf.drop_front(notif_buf.len() - dm_NOTIF_MAX_PENDING + 1u64)
+            }
+            let title: Vec<u8> = Vec.new<u8>()
+            let title_truncated: bool = false
+            let body: Vec<u8> = Vec.new<u8>()
+            let body_truncated: bool = false
+            let app_name: str = ""
+            if is_body {
+                dm_append_notif_payload(mut body, mut body_truncated, notification.payload, notification.encoding_base64)
+            } else if is_title {
+                dm_append_notif_payload(mut title, mut title_truncated, notification.payload, notification.encoding_base64)
+            }
+            dm_push_str_capped(mut app_name, notification.app_name, dm_NOTIF_MAX_BYTES)
+            notif_buf.push(DmNotifPending {
+                id: notification.id.clone(),
+                title,
+                title_truncated,
+                body,
+                body_truncated,
+                app_name,
+            })
+        }
+        return .None
+    }
+    let title_b: Vec<u8> = Vec.new<u8>()
+    let title_trunc: bool = false
+    let body_b: Vec<u8> = Vec.new<u8>()
+    let body_trunc: bool = false
+    let app_name: str = ""
+    if notification.id.len() > 0u64 {
+        if dm_find_notif(notif_buf.view_of(), notification.id) is .Some(idx) {
+            if notif_buf.try_remove(idx) is .Some(pending) {
+                let DmNotifPending { title: pt, title_truncated: ptt, body: pb, body_truncated: pbt, app_name: pa, .. } = move pending
+                title_b = move pt
+                title_trunc = ptt
+                body_b = move pb
+                body_trunc = pbt
+                app_name = move pa
+            }
+        }
+    }
+    if is_body {
+        dm_append_notif_payload(mut body_b, mut body_trunc, notification.payload, notification.encoding_base64)
+    } else if is_title {
+        dm_append_notif_payload(mut title_b, mut title_trunc, notification.payload, notification.encoding_base64)
+    }
+    if app_name.len() == 0u64 && notification.app_name.len() > 0u64 {
+        dm_push_str_capped(mut app_name, notification.app_name, dm_NOTIF_MAX_BYTES)
+    }
+    let title: str = dm_bytes_to_utf8(title_b.view_of(), title_trunc)
+    let body: str = dm_bytes_to_utf8(body_b.view_of(), body_trunc)
+    if title.len() == 0u64 && body.len() == 0u64 {
+        return .None
+    }
+    if title.len() == 0u64 {
+        title = if app_name.len() > 0u64 { move app_name } else { "bterm" }
+    }
+    let identifier: Option<str> = if notification.id.len() > 0u64 { .Some(notification.id.clone()) } else { .None }
+    DmNotifAction.Post(DmReadyNotif { title, body, identifier })
+}
+
+/// Bounds and normalizes a single-shot `OSC 9` or `OSC 777;notify` payload to `dm_NOTIF_MAX_BYTES`
+/// per field (UTF-8-safe), defaulting an empty title to `"bterm"`.
+priv fn simple_notification(raw_title: str, raw_body: str) -> DmNotifAction {
+    let title = ""
+    let body = ""
+    dm_push_str_capped(mut title, raw_title, dm_NOTIF_MAX_BYTES)
+    dm_push_str_capped(mut body, raw_body, dm_NOTIF_MAX_BYTES)
+    if title.len() == 0 && body.len() == 0 {
+        return .None
+    }
+    if title.len() == 0 {
+        title = "bterm"
+    }
+    .Post(DmReadyNotif { title, body, identifier: .None })
+}

@@ -1,0 +1,545 @@
+/// Fast, witness-validated BIR optimizations for the direct dev backend (`blood.emit`).
+///
+/// Runs conservative Scalar Replacement of Aggregates (SROA) for non-escaping,
+/// pure-scalar `Struct` and `Tuple` locals/temps (1..=8 `Bool`/`Scalar` fields, excluding `F16`,
+/// `Union`, `@repr(C)` packed/over-aligned, `linear`, and `@interior_mut`), conservative enum
+/// jump-to-match threading ([[quick_opt_jump_to_match_vm]]) past pure register/`LoadPlace` tag
+/// dispatches and `TakeSlot` move chains (with optional payload-extraction trampoline forwarding),
+/// and contiguous 4/8-byte little-endian byte-load merging ([[quick_opt_byte_load_merge_vm]] in
+/// `byte_load_opt.blood`). Every witness-producing pass is validated independently by
+/// [[check_bir_rewrite_vm]] (including full [[blood.prove.VerifiedModule.check_unit]]), retaining
+/// only validated rewrites and restoring the original function if validation ultimately fails.
+/// Post-inline bounds reproof ([[qo_reprove_after_inline]]) produces no witness; instead
+/// [[blood.prove.VerifiedModule.infer_unit]] validates any applied edits via `Mode.Check`
+/// (`concrete = true`) and rolls them back on `BirFault`.
+namespace blood.emit;
+
+/// Outcome of running [[run_quick_opt_unit]] or one of its passes.
+priv struct QuickOptResult {
+    changed: bool
+    witnesses: Vec<RewriteWitness>
+}
+
+/// Run conservative Scalar Replacement of Aggregates (SROA) on `f` against `m` (with `vm` bound to
+/// `m`), validating any rewrite through [[check_bir_rewrite_vm]] and restoring `f` unchanged on refusal.
+priv fn quick_opt_sroa_vm(
+    m: compiler.BirModule,
+    mut vm: blood.prove.VerifiedModule,
+    mut f: compiler.BirFunction,
+) -> QuickOptResult {
+    let .Some((before, witnesses)) = qo_sroa_rewrite(m, vm, mut f) else { return qo_no_change() }
+    if check_bir_rewrite_vm(m, mut vm, before, f, witnesses) is .Some {
+        f = before
+        return qo_no_change()
+    }
+    QuickOptResult { changed: true, witnesses }
+}
+
+priv fn qo_sroa_rewrite(
+    m: compiler.BirModule,
+    vm: blood.prove.VerifiedModule,
+    mut f: compiler.BirFunction,
+) -> Option<(compiler.BirFunction, Vec<RewriteWitness>)> {
+    let ns = f.slots.len()
+    let nb = f.blocks.len()
+    if ns == 0u64 || nb == 0u64 { return .None }
+    let .Some(own) = f.counted else { return .None }
+    if !compiler.counted_bounds_ok(own, f) { return .None }
+
+    let .Some(cands) = qo_sroa_seed_candidates(m, vm, f, own) else { return .None }
+    let eligible = cands.eligible
+    let shapes = cands.shapes
+
+    // Pass 1: global register def/use facts and counted ownership mentions.
+    let loc = compiler.LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+    let stats = cbr_collect_reg_stats(f, mut loc)
+
+    // Pass 2: verify every use of every candidate slot (exhaustive via `BirIds.push_locals`).
+    let scan = qo_sroa_scan_uses(f, own, stats, shapes, mut loc, mut eligible)
+    let .Some(promoted) = qo_sroa_select_promoted(eligible, scan.field_accesses, shapes) else {
+        return .None
+    }
+
+    // At least one slot survived: snapshot `before` for validation and fail-safe rollback.
+    let before = f.clone()
+    let new_own = match std.mem.replace<Option<compiler.FnOwnership>>(mut f.counted, .None) {
+        .Some(v) => v
+        .None => { f = before; return .None }
+    }
+    let trap_fillers: Vec<bool> = [qo_is_trap_filler(f.blocks[bi], new_own.blocks[bi].entry) for bi in 0..nb]
+    let layout = qo_sroa_alloc_field_slots(ns, promoted.slots, promoted.total_new, shapes, mut f, mut new_own)
+    let old_to_w = layout.old_to_w
+    let flat_fields = layout.flat_fields
+    let witnesses = layout.witnesses
+
+    for bi in 0..nb {
+        if !qo_sroa_rewrite_block(bi, ns, shapes, old_to_w, flat_fields, scan.make_for_store[bi], mut f, mut new_own) {
+            f = before
+            return .None
+        }
+    }
+
+    qo_fill_new_slot_states(f, trap_fillers, ns, promoted.total_new, old_to_w, mut new_own)
+    f.counted = .Some(new_own)
+    .Some((before, witnesses))
+}
+
+@derive(Copy)
+priv struct QoJtmPred {
+    priv variant_idx: u32
+    priv make_ii: u64
+    priv store_ii: u64
+    priv r_make: u32
+}
+
+priv fn qo_jtm_match_pred(
+    ctx: QoJtmCtx, pb: u64, join: CbrJtmJoin, mut loc: compiler.LocalOperands,
+) -> Option<QoJtmPred> {
+    let pblk = ctx.f.blocks[pb]
+    let pb32 = pb.to_u32()
+    let nr = ctx.f.reg_types.len()
+    if join.kind is .Reg {
+        let ru = join.r_enum.to_u64()
+        if ru >= nr || ctx.stats.def_count[ru] != 1u32 || ctx.stats.def_block[ru] != pb32 { return .None }
+        let mi = ctx.stats.def_inst[ru].to_u64()
+        let minst = pblk.insts[mi]
+        if !(minst.ownership is .None) { return .None }
+        let .MakeEnum { dst, enum_hash, variant_idx, .. } = minst.op else { return .None }
+        if dst != join.r_enum || enum_hash != join.enum_hash { return .None }
+        return .Some(QoJtmPred { variant_idx, make_ii: mi, store_ii: 0u64, r_make: std.u32.MAX })
+    }
+    let pob = ctx.own.blocks[pb]
+    let pni = pblk.insts.len()
+    let store_ii: u64 = 0u64
+    let r_make: u32 = std.u32.MAX
+    let found = false
+    for back in 0..pni {
+        let k = pni - 1u64 - back
+        let inst = pblk.insts[k]
+        if inst.op is .StorePlace { place, src } {
+            if place.root == join.in_slot {
+                if place.projections.len() == 0u64 {
+                    if inst.ownership is .None {
+                        store_ii = k
+                        r_make = src
+                        found = true
+                    }
+                }
+                break
+            }
+        }
+        if cbr_jtm_inst_touches_slot(inst, pob.insts[k], join.in_slot, mut loc) { break }
+    }
+    if !found { return .None }
+    let rmu = r_make.to_u64()
+    if rmu >= nr
+        || ctx.stats.def_count[rmu] != 1u32
+        || ctx.stats.def_block[rmu] != pb32
+        || ctx.stats.def_inst[rmu].to_u64() >= store_ii
+    {
+        return .None
+    }
+    let make_ii = ctx.stats.def_inst[rmu].to_u64()
+    let minst = pblk.insts[make_ii]
+    if !(minst.ownership is .None) { return .None }
+    let .MakeEnum { dst, enum_hash, variant_idx, .. } = minst.op else { return .None }
+    if dst != r_make || enum_hash != join.enum_hash { return .None }
+    .Some(QoJtmPred { variant_idx, make_ii, store_ii, r_make })
+}
+
+priv fn qo_jtm_check_take(
+    ctx: QoJtmCtx, pb: u64, join: CbrJtmJoin, pred: QoJtmPred, binds: Vec<CbrJtmBind>,
+) -> Option<(bool, Vec<u32>)> {
+    if qo_jtm_slot_state_before(ctx.own, pb, pred.store_ii, join.in_slot) != QO_ST_UNINIT { return .None }
+    let pob = ctx.own.blocks[pb]
+    let sio = pob.insts[pred.store_ii]
+    if !cbr_jtm_no_liveness(sio) || !qo_jtm_single_change(sio.changes, join.in_slot, QO_ST_INIT) { return .None }
+    let rmu = pred.r_make.to_u64()
+    let mio = pob.insts[pred.make_ii]
+    let elide_make = ctx.stats.use_count[rmu] == 1u32
+        && !ctx.stats.own_reg_used[rmu]
+        && cbr_jtm_no_liveness(mio)
+        && mio.changes.len() == 0u64
+        && !ctx.own.regs[rmu].borrowed
+        && !ctx.own.regs[rmu].needs_zero
+    let pni = ctx.f.blocks[pb].insts.len()
+    // Unreachable: `qo_jtm_match_pred` already verified `pred.make_ii` is `.MakeEnum`.
+    let .MakeEnum { fields, .. } = ctx.f.blocks[pb].insts[pred.make_ii].op else { return .None }
+    let nr = ctx.f.reg_types.len()
+    let field_regs: Vec<u32> = Vec.with_capacity(binds.len())
+    for b in binds {
+        if b.field_idx >= fields.len() { return .None }
+        let fr = fields[b.field_idx]
+        let fru = fr.to_u64()
+        if fru >= nr
+            || ctx.stats.def_count[fru] != 1u32
+            || ctx.f.reg_types[fru] != b.ty
+            || ctx.own.regs[fru].borrowed
+            || ctx.own.regs[fru].needs_zero
+        {
+            return .None
+        }
+        let dead = for ii in pred.make_ii..pni {
+            let io_mid = pob.insts[ii]
+            if cbr_u32_vec_contains(io_mid.dead_uses, fr) || cbr_u32_vec_contains(io_mid.single_use_dead, fr) {
+                break true
+            }
+        } else { false }
+        if dead { return .None }
+        field_regs.push(fr)
+    }
+    .Some((elide_make, field_regs))
+}
+
+priv fn qo_jtm_plan_narrow_slots(
+    ctx: QoJtmCtx, mut vm: blood.prove.VerifiedModule, pb: u64, jb: u64,
+    join: CbrJtmJoin, tramp_arm: Option<u32>, binds: Vec<CbrJtmBind>,
+) -> Option<Vec<u32>> {
+    let pred_exit = qo_jtm_pred_exit_states(ctx.own, pb)
+    let job_entry = ctx.own.blocks[jb].entry
+    let narrow_slots: Vec<u32> = []
+    for s in 0..ctx.f.slots.len() {
+        let s32 = s.to_u32()
+        let pe = pred_exit[s]
+        let je = qo_state_to_u8(job_entry[s])
+        if pe == je {
+            if tramp_arm is .Some(arm_bb) {
+                if qo_jtm_binds_has_slot(binds, s32) && pe != qo_state_to_u8(ctx.own.blocks[arm_bb.to_u64()].entry[s]) {
+                    return .None
+                }
+            }
+        } else if je == QO_ST_MAYBE
+            && !cbr_u32_vec_contains(join.chain_slots, s32)
+            && !qo_jtm_binds_has_slot(binds, s32)
+            && cbr_jtm_plain_slot(mut vm, ctx.f, ctx.own, s32, false)
+        {
+            narrow_slots.push(s32)
+        } else {
+            return .None
+        }
+    }
+    .Some(narrow_slots)
+}
+
+priv fn qo_jtm_plan_pred(
+    ctx: QoJtmCtx, mut vm: blood.prove.VerifiedModule, joins: Vec<Option<CbrJtmJoin>>,
+    pb: u64, mut loc: compiler.LocalOperands,
+) -> Option<QoJtmPlan> {
+    let .Jump { target: join_bb } = ctx.f.blocks[pb].term else { return .None }
+    let pb32 = pb.to_u32()
+    let jb = join_bb.to_u64()
+    let nb = ctx.f.blocks.len()
+    if jb >= nb || pb32 == join_bb { return .None }
+    let .Some(join) = joins[jb] else { return .None }
+
+    let pred = qo_jtm_match_pred(ctx, pb, join, mut loc)?
+    if pred.variant_idx.to_u64() >= join.n_variants || !cbr_jtm_fits_uint(pred.variant_idx.to_u64(), join.tag_bw) {
+        return .None
+    }
+    let arm_bb = cbr_jtm_resolve_arm(ctx.f.blocks[jb].term, join, pred.variant_idx)
+    if arm_bb.to_u64() >= nb || arm_bb == join_bb { return .None }
+
+    let is_take = join.kind is .TakeChain
+    let target_bb = arm_bb
+    let binds: Vec<CbrJtmBind> = []
+    let tramp_arm: Option<u32> = .None
+    if is_take {
+        if qo_jtm_parse_trampoline(
+            ctx, mut vm, join, join_bb, pb32, arm_bb, pred.variant_idx,
+        ) is .Some((body_bb, tb)) {
+            target_bb = body_bb
+            binds = tb
+            tramp_arm = .Some(arm_bb)
+        } else if pb32 == arm_bb {
+            return .None
+        }
+    }
+    if join_bb == target_bb { return .None }
+
+    let elide_make = false
+    let field_regs: Vec<u32> = []
+    if is_take {
+        let (em, frs) = qo_jtm_check_take(ctx, pb, join, pred, binds)?
+        elide_make = em
+        field_regs = frs
+    }
+    let narrow_slots = qo_jtm_plan_narrow_slots(ctx, mut vm, pb, jb, join, tramp_arm, binds)?
+    .Some(QoJtmPlan {
+        pred_bb: pb32, join_bb, arm_bb, target_bb, variant_idx: pred.variant_idx,
+        is_take_chain: is_take, used_tramp: tramp_arm is .Some, elide_make,
+        make_ii: pred.make_ii, store_ii: pred.store_ii, field_regs, binds, narrow_slots,
+    })
+}
+
+priv fn qo_jtm_filter_plans(
+    ctx: QoJtmCtx, joins: Vec<Option<CbrJtmJoin>>, plans: Vec<QoJtmPlan>,
+) -> Option<(Vec<bool>, u64)> {
+    // Drop mutually conflicting plans (pred overlaps a trampoline/join, or r_enum would escape).
+    // Relies on `qo_jtm_plan_pred`: each plan has a unique `pred_bb` terminating in
+    // `.Jump { target: join_bb }` with `join_bb < nb`, `join_bb != target_bb`, and (when
+    // `used_tramp`) `arm_bb < nb`.
+    let np = plans.len()
+    if np == 0u64 { return .None }
+    let nb = ctx.f.blocks.len()
+    let active: Vec<bool> = Vec.filled(np, true)
+    let join_cnt: Vec<u32> = Vec.filled(nb, 0u32)
+    let tramp_cnt: Vec<u32> = Vec.filled(nb, 0u32)
+    let has_take = false
+    for pi in 0..np {
+        let plan = plans[pi]
+        let jbu = plan.join_bb.to_u64()
+        join_cnt[jbu] += 1u32
+        if plan.used_tramp {
+            let abu = plan.arm_bb.to_u64()
+            tramp_cnt[abu] += 1u32
+        }
+        if !has_take && joins[jbu] is .Some(join) && join.kind is .TakeChain { has_take = true }
+    }
+    let pred_count_after: Vec<u32> = if has_take { cbr_jtm_pred_counts(ctx.f) } else { [] }
+    if has_take {
+        for pi in 0..np {
+            let plan = plans[pi]
+            let jbu = plan.join_bb.to_u64()
+            pred_count_after[jbu] -= 1u32
+            let tu = plan.target_bb.to_u64()
+            if tu < nb { pred_count_after[tu] = std.u32.saturating_add(pred_count_after[tu], 1u32) }
+        }
+    }
+    let enum_cache = qo_jtm_enum_cache()
+    let to_drop: Vec<u64> = []
+    let kept = np
+    loop {
+        if kept == 0u64 { return .None }
+        to_drop.clear()
+        for pi in 0..np {
+            if !active[pi] { continue }
+            let plan = plans[pi]
+            let pbu = plan.pred_bb.to_u64()
+            let jbu = plan.join_bb.to_u64()
+            let .Some(join) = joins[jbu] else { to_drop.push(pi); continue }
+            if join_cnt[pbu] > 0u32
+                || tramp_cnt[pbu] > 0u32
+                || !qo_jtm_enum_reg_ok(
+                    ctx.f, jbu, join, ctx.stats, plan.pred_bb, plan.target_bb, pred_count_after, mut enum_cache,
+                )
+            {
+                to_drop.push(pi)
+            }
+        }
+        if to_drop.len() == 0u64 { return .Some((active, kept)) }
+        // Apply drops after the scan so every plan in a round observes the same snapshot.
+        for pi in to_drop {
+            let plan = plans[pi]
+            let jbu = plan.join_bb.to_u64()
+            active[pi] = false
+            kept -= 1u64
+            join_cnt[jbu] -= 1u32
+            if plan.used_tramp {
+                let abu = plan.arm_bb.to_u64()
+                tramp_cnt[abu] -= 1u32
+            }
+            if has_take {
+                let tu = plan.target_bb.to_u64()
+                if tu < nb { pred_count_after[tu] -= 1u32 }
+                pred_count_after[jbu] = std.u32.saturating_add(pred_count_after[jbu], 1u32)
+            }
+        }
+    }
+}
+
+priv fn qo_jtm_rewrite_take_pred(
+    plan: QoJtmPlan, pb: u64, mut f: compiler.BirFunction, mut new_own: compiler.FnOwnership,
+) {
+    let old_insts = std.mem.replace<Vec<compiler.BirInst>>(mut f.blocks[pb].insts, [])
+    let old_ios = std.mem.replace<Vec<compiler.InstOwnership>>(mut new_own.blocks[pb].insts, [])
+    let ni = old_insts.len()
+    let out_insts: Vec<compiler.BirInst> = Vec.with_capacity(ni + plan.binds.len())
+    let out_ios: Vec<compiler.InstOwnership> = Vec.with_capacity(ni + plan.binds.len())
+    for ii in 0..ni {
+        if (plan.elide_make && ii == plan.make_ii) || ii == plan.store_ii { continue }
+        out_insts.push(old_insts[ii].clone())
+        out_ios.push(old_ios[ii].clone())
+    }
+    for j in 0..plan.binds.len() {
+        let b = plan.binds[j]
+        out_insts.push(compiler.BirInst {
+            ownership: .None, origin: b.origin,
+            op: .StorePlace { place: compiler.BirPlace { root: b.slot, projections: [] }, src: plan.field_regs[j] },
+            body_start: b.body_start, body_len: b.body_len,
+        })
+        let chs: Vec<compiler.SlotChange> = if b.init_change {
+            [compiler.SlotChange { slot: b.slot, state: .Init }]
+        } else { [] }
+        out_ios.push(compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: chs })
+    }
+    f.blocks[pb].insts = out_insts
+    new_own.blocks[pb].insts = out_ios
+}
+
+priv fn qo_jtm_apply_plans(
+    plans: Vec<QoJtmPlan>, active: Vec<bool>, kept: u64,
+    mut f: compiler.BirFunction, mut new_own: compiler.FnOwnership,
+) -> (Vec<RewriteWitness>, Vec<u32>) {
+    let ns = f.slots.len()
+    let witnesses: Vec<RewriteWitness> = Vec.with_capacity(kept)
+    let mslots: Vec<u32> = []
+    let mslot_seen: Vec<bool> = []
+    for pi in 0..plans.len() {
+        if !active[pi] { continue }
+        let plan = plans[pi]
+        let pb = plan.pred_bb.to_u64()
+        f.blocks[pb].term = .Jump { target: plan.target_bb }
+        if plan.narrow_slots.len() > 0u64 {
+            if mslot_seen.len() == 0u64 { mslot_seen = Vec.filled(ns, false) }
+            for s32 in plan.narrow_slots {
+                let su = s32.to_u64()
+                if !mslot_seen[su] {
+                    mslot_seen[su] = true
+                    mslots.push(s32)
+                }
+            }
+        }
+        if plan.is_take_chain { qo_jtm_rewrite_take_pred(plan, pb, mut f, mut new_own) }
+        witnesses.push(.JumpToMatch(JumpToMatchWitness {
+            pred_bb: plan.pred_bb, join_bb: plan.join_bb, target_bb: plan.target_bb, variant_idx: plan.variant_idx,
+        }))
+    }
+    (witnesses, mslots)
+}
+
+priv fn qo_jtm_can_run(f: compiler.BirFunction) -> bool {
+    let nb = f.blocks.len()
+    if nb < 3u64 { return false }
+    let .Some(own) = f.counted else { return false }
+    if !qo_has_jtm_candidate(f) { return false }
+    if !compiler.counted_bounds_ok(own, f) { return false }
+    for bi in 0..nb {
+        if f.blocks[bi].id.to_u64() != bi { return false }
+    }
+    true
+}
+
+/// Thread unconditional `Jump`s from reachable known-`MakeEnum` predecessors directly to their
+/// resolved match arm (skipping pure register/`LoadPlace` tag dispatches or `TakeSlot` move
+/// chains and optional payload-extraction trampolines). Validated by [[check_bir_rewrite_vm]] and
+/// rolled back unchanged on any refusal.
+priv fn quick_opt_jump_to_match_vm(
+    m: compiler.BirModule,
+    mut vm: blood.prove.VerifiedModule,
+    mut f: compiler.BirFunction,
+) -> QuickOptResult {
+    if !qo_jtm_can_run(f) { return qo_no_change() }
+    let .Some(own) = f.counted else { return qo_no_change() }
+    let nb = f.blocks.len()
+    let loc = compiler.LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+    let stats = cbr_collect_reg_stats(f, mut loc)
+    let joins: Vec<Option<CbrJtmJoin>> = Vec.filled(nb, .None)
+    let any_join = false
+    for bi in 0..nb {
+        let j = qo_jtm_parse_join(m, mut vm, f, own, stats, bi)
+        if j is .Some { any_join = true }
+        joins[bi] = j
+    }
+    if !any_join { return qo_no_change() }
+
+    let ctx = QoJtmCtx { m, f, own, stats }
+    let reached = cbr_reachable_blocks(f)
+    let plans: Vec<QoJtmPlan> = []
+    for pb in 0..nb {
+        if !reached[pb] { continue }
+        if qo_jtm_plan_pred(ctx, mut vm, joins, pb, mut loc) is .Some(plan) { plans.push(plan) }
+    }
+    if plans.len() == 0u64 { return qo_no_change() }
+    let .Some((active, kept)) = qo_jtm_filter_plans(ctx, joins, plans) else { return qo_no_change() }
+
+    let before = f.clone()
+    let new_own = match std.mem.replace<Option<compiler.FnOwnership>>(mut f.counted, .None) {
+        .Some(v) => v
+        .None => { f = before; return qo_no_change() }
+    }
+    let (witnesses, mslots) = qo_jtm_apply_plans(plans, active, kept, mut f, mut new_own)
+    if mslots.len() > 0u64 {
+        let .Some(before_own) = before.counted else { f = before; return qo_no_change() }
+        if !qo_jtm_narrow_entries(f, before_own, mut new_own, mslots) {
+            f = before
+            return qo_no_change()
+        }
+    }
+    f.counted = .Some(new_own)
+
+    if check_bir_rewrite_vm(m, mut vm, before, f, witnesses) is .Some {
+        f = before
+        return qo_no_change()
+    }
+    QuickOptResult { changed: true, witnesses }
+}
+
+/// Re-run `Mode.Infer` bounds reproof after inlining spliced callee bodies into the caller.
+/// Returns `true` when at least one edit was applied and passed `Mode.Check`; on `BirFault`,
+/// [[blood.prove.VerifiedModule.infer_unit]] rolls back applied edits in place and this returns `false`.
+priv fn qo_reprove_after_inline(mut vm: blood.prove.VerifiedModule, mut f: compiler.BirFunction) -> bool {
+    try { vm.infer_unit(mut f)? } catch {
+        blood.prove.BirFault { .. } => false
+    }
+}
+
+/// Run the dev-backend quick-optimizer pipeline on one BIR function against an already-opened `vm`:
+/// [[quick_opt_sroa_vm]], [[quick_opt_jump_to_match_vm]], and [[quick_opt_byte_load_merge_vm]] in
+/// order, validating each pass's witnesses independently against its own before/after snapshot,
+/// retaining only validated rewrites, and restoring the snapshot if validation ultimately fails.
+/// When `reprove` is `true`, re-runs `Mode.Infer` bounds reproof via [[qo_reprove_after_inline]]
+/// between jump-to-match and byte-load merge (setting `changed: true` even when no witness-producing
+/// pass fires). The returned `witnesses` list concatenates every pass's witnesses for
+/// reporting/stats; callers wanting to re-run [[check_bir_rewrite_vm]] must invoke each pass
+/// separately because [[check_bir_rewrite_vm]] rejects mixed witness kinds.
+priv fn run_quick_opt_in(
+    m: compiler.BirModule,
+    mut vm: blood.prove.VerifiedModule,
+    mut f: compiler.BirFunction,
+    reprove: bool,
+) -> QuickOptResult {
+    let sroa = quick_opt_sroa_vm(m, mut vm, mut f)
+    let jtm = quick_opt_jump_to_match_vm(m, mut vm, mut f)
+    let reproved = if reprove { qo_reprove_after_inline(mut vm, mut f) } else { false }
+    let blm = quick_opt_byte_load_merge_vm(m, mut vm, mut f)
+    if !sroa.changed && !jtm.changed && !blm.changed {
+        return QuickOptResult { changed: reproved, witnesses: [] }
+    }
+    if !sroa.changed && !jtm.changed { return blm }
+    if !sroa.changed && !blm.changed { return jtm }
+    if !jtm.changed && !blm.changed { return sroa }
+    let all = move sroa.witnesses
+    all.append_move(move jtm.witnesses)
+    all.append_move(move blm.witnesses)
+    QuickOptResult { changed: true, witnesses: all }
+}
+
+/// Run [[quick_opt_inline_vm]] (when `uin.steps is .Off` and both `uin.leaves` and `uin.callees`
+/// are non-empty) followed by [[run_quick_opt_in]] on a direct-backend [[compiler.UnitInput]],
+/// avoiding module construction and verifier setup when no pass has a candidate. When
+/// [[quick_opt_inline_vm]] made a change, the post-inline pipeline also re-runs `Mode.Infer` bounds
+/// reproof (between [[quick_opt_jump_to_match_vm]] and [[quick_opt_byte_load_merge_vm]]) so newly
+/// exposed caller bounds can promote spliced callee checks to `Proved`. The returned witnesses are
+/// for reporting/stats only even when every witness is `.Inline`, because post-inline `Mode.Infer`
+/// reproof (which can also promote overflow/div/shift checks) can rewrite the final body beyond the
+/// original inline witnesses.
+priv fn run_quick_opt_unit(mut uin: compiler.UnitInput) -> QuickOptResult {
+    let has_leaves = uin.steps is .Off && uin.leaves.len() > 0u64 && uin.callees.len() > 0u64
+    let has_local = qo_unit_has_candidate(uin)
+    if (!has_leaves && !has_local) || !(uin.function.counted is .Some) { return qo_no_change() }
+    let m = compiler.unit_input_own_module(uin, uin.function)
+    compiler.populate_unit_const_scalars(mut m, uin.consts)
+    let .Some(vm) = cbr_open_vm(m) else { return qo_no_change() }
+    let inl = if has_leaves {
+        quick_opt_inline_vm(m, mut vm, mut uin.function, uin.callees, uin.leaves)
+    } else {
+        qo_no_change()
+    }
+    if !inl.changed && !has_local { return inl }
+    let rest = run_quick_opt_in(m, mut vm, mut uin.function, inl.changed)
+    if !inl.changed { return rest }
+    if !rest.changed { return inl }
+    let all = move inl.witnesses
+    all.append_move(move rest.witnesses)
+    QuickOptResult { changed: true, witnesses: all }
+}

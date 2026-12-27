@@ -1,0 +1,938 @@
+/// Interactive `PipeChild` (`win_spawn_stdin*`), `ReadPipeChild` (`win_spawn_stdout_raw`),
+/// and `win_run_raw_inherit` helpers for `win_process.blood`.
+namespace std;
+
+// ---------------------------------------------------------------------------
+// `PipeChild` (`spawn_stdin`, `write_all`, `close`, `abort`) over IOCP
+// ---------------------------------------------------------------------------
+
+/// Closes `wp.handle` (sending EOF to the child) even while `wp.in_flight` is `true`, requesting
+/// cancellation of any pending overlapped write first. Frees the pinned `OVERLAPPED` `wp.block`
+/// only once `!wp.in_flight`, mirroring [[winp_finalize_cancelled_read_pipe]] so a stuck kernel
+/// I/O cannot cause use-after-free while the parent handle never leaks or stalls EOF delivery.
+priv fn winp_finalize_write_pipe(mut wp: WinWritePipe) {
+    if wp.handle != 0u64 {
+        if wp.in_flight && wp.block != 0u64 {
+            let _ = winp_cancel_io_ex(wp.handle, wp.block)
+        }
+        winp_close_handle(wp.handle)
+        wp.handle = 0u64
+    }
+    if !wp.in_flight && wp.block != 0u64 {
+        std.rt.cell_free(wp.block)
+        wp.block = 0u64
+    }
+}
+
+priv fn winp_on_write_drained_completion(mut wp: WinWritePipe) {
+    wp.in_flight = false
+    if wp.handle == 0u64 {
+        winp_finalize_write_pipe(mut wp)
+    }
+}
+
+priv fn winp_slice_wait_ms(full_ms: u32) -> (u32, bool) {
+    let slice_ns: u64 = if full_ms > 0u32 { std.rt.pool_host_wait_slice_ns() } else { 0u64 }
+    let slice_ms: u32 = if slice_ns == 0u64 {
+        0u32
+    } else {
+        std.sys.poll_timeout_ms(std.Option.Some { value: slice_ns }).to_u32()
+    }
+    let sliced: bool = slice_ms != 0u32 && (full_ms == WINP_INFINITE || full_ms > slice_ms)
+    if sliced { (slice_ms, true) } else { (full_ms, false) }
+}
+
+/// Calls `GetQueuedCompletionStatusEx`, bracketing blocking waits (`wait_ms > 0`) with
+/// [[std.rt.enter_blocking]] / [[std.rt.exit_blocking]] and capturing `GetLastError` inside the
+/// bracket before scheduler code can clobber it. A finite `deadline` is re-measured after
+/// `enter_blocking` so a slow scheduler handoff never stretches the wait past it.
+priv fn winp_poll_completions(
+    port: u64,
+    entries_ptr: u64,
+    mut removed: u32,
+    wait_ms: u32,
+    deadline: std.Option<u64>,
+    pool_sliced: bool,
+) -> (i32, u32) {
+    let tok: std.rt.BlockToken = if wait_ms > 0u32 {
+        std.rt.enter_blocking(.Syscall)
+    } else {
+        std.rt.block_token_none()
+    }
+    defer std.rt.exit_blocking(tok)
+    let step_ms: u32 = match deadline {
+        std.Option.None => wait_ms,
+        std.Option.Some { value: end } => if wait_ms > 0u32 {
+            let left: u32 = std.os.remaining_ms(end, std.rt.monotonic_ns()).to_u32()
+            if left < wait_ms { left } else { wait_ms }
+        } else {
+            0u32
+        },
+    }
+    let n: i32 = winp_get_completions(port, entries_ptr, WINP_IOCP_BATCH, mut removed, step_ms)
+    let e: u32 = if n == 0 { winp_get_last_error() } else { 0u32 }
+    if pool_sliced && step_ms == wait_ms && n == 0 && e == WINP_WAIT_TIMEOUT {
+        std.rt.pool_block_hint()
+    }
+    (n, e)
+}
+
+
+priv fn winp_drain_read_quiet(mut p: WinReadPipe, mut out: std.Vec<u8>, program: str) {
+    let _: std.Option<std.sys.IoError> = try {
+        winp_on_read_completion(mut p, mut out, program, ReadDrain.Capture)?
+        std.Option.None
+    } catch {
+        std.sys.IoError { kind, path } => std.Option.Some { value: std.sys.io(kind, path) },
+    }
+}
+
+priv fn winp_append_pinned_ok(mut out: std.Vec<u8>, src_addr: u64, n: u64, program: str) -> bool {
+    try {
+        winp_append_pinned(mut out, src_addr, n, std.sys.MAX_CAPTURE_BYTES, program)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn winp_on_cancelled_read_packet(mut p: WinReadPipe, mut out: std.Vec<u8>, program: str) {
+    p.in_flight = false
+    if p.closed_eof || p.handle == 0u64 {
+        winp_release_idle_read_pipe(mut p)
+        return
+    }
+    let transferred: u32 = 0u32
+    let ok: i32 = winp_get_overlapped_result(p.handle, p.block, mut transferred)
+    if ok != 0 {
+        if transferred == 0u32 {
+            p.closed_eof = true
+            winp_release_idle_read_pipe(mut p)
+        } else if !winp_append_pinned_ok(mut out, p.block + WINP_OV_BYTES, transferred.to_u64(), program) {
+            p.closed_eof = true
+            winp_release_idle_read_pipe(mut p)
+        }
+    } else {
+        let err: u32 = winp_get_last_error()
+        let append_ok: bool = if transferred > 0u32 {
+            winp_append_pinned_ok(mut out, p.block + WINP_OV_BYTES, transferred.to_u64(), program)
+        } else {
+            true
+        }
+        if !append_ok || err != WINP_ERROR_OPERATION_ABORTED {
+            p.closed_eof = true
+            winp_release_idle_read_pipe(mut p)
+        }
+    }
+}
+
+/// Cancels an in-flight overlapped read on `stream` and drains its IOCP completion up to
+/// `WINP_STUCK_REAP_MS` without closing the pipe on `ERROR_OPERATION_ABORTED`, preserving any bytes
+/// that completed before `CancelIoEx` took effect. If the completion cannot be confirmed, closes
+/// the handle via [[winp_finalize_cancelled_read_pipe]] while leaving the pinned block allocated.
+priv fn winp_cancel_and_drain_read(
+    mut wp: WinPipeChild,
+    stream: PipeStream,
+    program: str,
+    mut out_bytes: std.Vec<u8>,
+    mut err_bytes: std.Vec<u8>,
+) {
+    let target_key: u64 = match stream {
+        PipeStream.Stdout => 0u64,
+        PipeStream.Stderr => 1u64,
+    }
+    let (in_flight, handle, block): (bool, u64, u64) = match stream {
+        PipeStream.Stdout => (wp.child.out_pipe.in_flight, wp.child.out_pipe.handle, wp.child.out_pipe.block),
+        PipeStream.Stderr => (wp.child.err_pipe.in_flight, wp.child.err_pipe.handle, wp.child.err_pipe.block),
+    }
+    if !in_flight {
+        return
+    }
+    if handle != 0u64 && block != 0u64 {
+        let _ = winp_cancel_io_ex(handle, block)
+    }
+    if wp.iocp == 0u64 || wp.entries_ptr == 0u64 {
+        match stream {
+            PipeStream.Stdout => winp_finalize_cancelled_read_pipe(mut wp.child.out_pipe),
+            PipeStream.Stderr => winp_finalize_cancelled_read_pipe(mut wp.child.err_pipe),
+        }
+        return
+    }
+    let drain_end: u64 = pipe_deadline_from(std.rt.monotonic_ns(), WINP_STUCK_REAP_MS.to_u64() * 1_000_000u64)
+    let polled: bool = false
+    loop {
+        let still_in_flight: bool = match stream {
+            PipeStream.Stdout => wp.child.out_pipe.in_flight,
+            PipeStream.Stderr => wp.child.err_pipe.in_flight,
+        }
+        if !still_in_flight { break }
+        let rem: i32 = std.os.remaining_ms(drain_end, std.rt.monotonic_ns())
+        let raw_ms: u32 = if !polled {
+            0u32
+        } else if rem <= 0i32 {
+            break
+        } else {
+            rem.to_u32()
+        }
+        polled = true
+        let (wait_ms, pool_sliced): (u32, bool) = winp_slice_wait_ms(raw_ms)
+        let dr: u32 = 0u32
+        let (got, err): (i32, u32) = winp_poll_completions(
+            wp.iocp,
+            wp.entries_ptr,
+            mut dr,
+            wait_ms,
+            std.Option.Some { value: drain_end },
+            pool_sliced,
+        )
+        if got == 0 {
+            if err == WINP_WAIT_TIMEOUT && std.rt.monotonic_ns() < drain_end {
+                continue
+            }
+            break
+        }
+        for k: u64 in 0u64..dr.to_u64() {
+            let off: u64 = k * WINP_OV_BYTES
+            let key: u64 = winp_rt_load_u64(wp.entries_ptr, off + WINP_OV_ENTRY_OFF_KEY)
+            if key == target_key {
+                match stream {
+                    PipeStream.Stdout => winp_on_cancelled_read_packet(mut wp.child.out_pipe, mut out_bytes, program),
+                    PipeStream.Stderr => winp_on_cancelled_read_packet(mut wp.child.err_pipe, mut err_bytes, program),
+                }
+            } else if key == 0u64 {
+                winp_drain_read_quiet(mut wp.child.out_pipe, mut out_bytes, program)
+            } else if key == 1u64 {
+                winp_drain_read_quiet(mut wp.child.err_pipe, mut err_bytes, program)
+            } else if key == 2u64 {
+                winp_on_job_notification(mut wp.child, wp.entries_ptr, off)
+            } else if key == 3u64 {
+                winp_on_write_drained_completion(mut wp.stdin_pipe)
+            }
+        }
+    }
+    match stream {
+        PipeStream.Stdout => if wp.child.out_pipe.in_flight {
+            winp_finalize_cancelled_read_pipe(mut wp.child.out_pipe)
+        },
+        PipeStream.Stderr => if wp.child.err_pipe.in_flight {
+            winp_finalize_cancelled_read_pipe(mut wp.child.err_pipe)
+        },
+    }
+}
+
+/// Cancels an in-flight overlapped `stdin` write and drains its IOCP completion up to
+/// `WINP_STUCK_REAP_MS`, buffering concurrent `stdout`/`stderr` completions and job exit
+/// notifications. If the completion cannot be confirmed before the bound or on IOCP failure,
+/// finalizes the write pipe via [[winp_finalize_write_pipe]] so its handle is closed immediately
+/// while the pinned `OVERLAPPED` block stays allocated until the kernel releases it.
+priv fn winp_cancel_and_drain_write(
+    mut wp: WinPipeChild,
+    program: str,
+    mut out_bytes: std.Vec<u8>,
+    mut err_bytes: std.Vec<u8>,
+) {
+    if !wp.stdin_pipe.in_flight {
+        return
+    }
+    if wp.stdin_pipe.handle != 0u64 && wp.stdin_pipe.block != 0u64 {
+        let _ = winp_cancel_io_ex(wp.stdin_pipe.handle, wp.stdin_pipe.block)
+    }
+    if wp.iocp == 0u64 || wp.entries_ptr == 0u64 {
+        winp_finalize_write_pipe(mut wp.stdin_pipe)
+        return
+    }
+    let drain_end: u64 = pipe_deadline_from(std.rt.monotonic_ns(), WINP_STUCK_REAP_MS.to_u64() * 1_000_000u64)
+    let polled: bool = false
+    while wp.stdin_pipe.in_flight {
+        let rem: i32 = std.os.remaining_ms(drain_end, std.rt.monotonic_ns())
+        let raw_ms: u32 = if !polled {
+            0u32
+        } else if rem <= 0i32 {
+            break
+        } else {
+            rem.to_u32()
+        }
+        polled = true
+        let (wait_ms, pool_sliced): (u32, bool) = winp_slice_wait_ms(raw_ms)
+        let dr: u32 = 0u32
+        let (got, err): (i32, u32) = winp_poll_completions(
+            wp.iocp,
+            wp.entries_ptr,
+            mut dr,
+            wait_ms,
+            std.Option.Some { value: drain_end },
+            pool_sliced,
+        )
+        if got == 0 {
+            if err == WINP_WAIT_TIMEOUT && std.rt.monotonic_ns() < drain_end {
+                continue
+            }
+            break
+        }
+        for k: u64 in 0u64..dr.to_u64() {
+            let off: u64 = k * WINP_OV_BYTES
+            let key: u64 = winp_rt_load_u64(wp.entries_ptr, off + WINP_OV_ENTRY_OFF_KEY)
+            if key == 3u64 {
+                winp_on_write_drained_completion(mut wp.stdin_pipe)
+            } else if key == 0u64 {
+                winp_drain_read_quiet(mut wp.child.out_pipe, mut out_bytes, program)
+            } else if key == 1u64 {
+                winp_drain_read_quiet(mut wp.child.err_pipe, mut err_bytes, program)
+            } else if key == 2u64 {
+                winp_on_job_notification(mut wp.child, wp.entries_ptr, off)
+            }
+        }
+    }
+    if wp.stdin_pipe.in_flight {
+        winp_finalize_write_pipe(mut wp.stdin_pipe)
+    }
+}
+
+priv fn win_spawn_stdin(cmd: std.sys.Command) -> WinPipeChild fails { std.sys.IoError } {
+    win_spawn_stdin_in(cmd, std.sys.StdinMode.Pipe, WinGroupMode.KillTree, win_console_for(false, cmd.stdout, cmd.stderr))?
+}
+
+priv fn win_spawn_stdin_raw(cmd: std.sys.Command, opts: std.sys.SpawnOptions) -> WinPipeChild fails { std.sys.IoError } {
+    let group: WinGroupMode = if opts.own_group { WinGroupMode.KillTree } else { WinGroupMode.Ungrouped }
+    let console: WinConsoleMode = win_console_for(false, cmd.stdout, cmd.stderr)
+    win_spawn_stdin_in(cmd, std.sys.StdinMode.Pipe, group, console)?
+}
+
+priv fn win_spawn_io(cmd: std.sys.Command, options: std.sys.SpawnOptions) -> WinPipeChild fails { std.sys.IoError } {
+    let group: WinGroupMode = if options.detached {
+        WinGroupMode.Detached
+    } else if options.own_group {
+        WinGroupMode.KillTree
+    } else {
+        WinGroupMode.Ungrouped
+    }
+    let console: WinConsoleMode = win_console_for(options.stdin is std.sys.StdinMode.Inherit, cmd.stdout, cmd.stderr)
+    win_spawn_stdin_in(cmd, options.stdin, group, console)?
+}
+
+priv fn win_spawn_stdin_in(cmd: std.sys.Command, stdin_opt: std.sys.StdinMode, group: WinGroupMode, console: WinConsoleMode) -> WinPipeChild fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, cmd.program)
+    }
+    let iocp: u64 = winp_create_iocp(WINP_INVALID_HANDLE, 0u64, 0u64)
+    if iocp == 0u64 {
+        fail std.sys.win_error_to_io(winp_get_last_error(), cmd.program)
+    }
+    let entries_ptr: u64 = try { winp_alloc_zeroed(WINP_IOCP_BATCH.to_u64() * WINP_OV_BYTES)? } catch {
+        e => {
+            winp_close_handle(iocp)
+            fail e
+        },
+    }
+    let stdin_child: u64 = 0u64
+    let stdin_pipe: WinWritePipe = winp_write_pipe_empty()
+    let stdin_mode: WinStdinMode = match stdin_opt {
+        std.sys.StdinMode.Pipe => {
+            let (stdin_parent, child_end): (u64, u64) = try {
+                winp_make_pipe_pair(WinPipeDir.ParentWrite, iocp, 3u64, cmd.program)?
+            } catch {
+                e => {
+                    std.rt.cell_free(entries_ptr)
+                    winp_close_handle(iocp)
+                    fail e
+                },
+            }
+            let stdin_block: u64 = try {
+                winp_alloc_zeroed(WINP_OV_BYTES + WINP_WRITE_CHUNK)?
+            } catch {
+                e => {
+                    winp_close_handle(stdin_parent)
+                    winp_close_handle(child_end)
+                    std.rt.cell_free(entries_ptr)
+                    winp_close_handle(iocp)
+                    fail e
+                },
+            }
+            stdin_child = child_end
+            stdin_pipe = WinWritePipe {
+                handle: stdin_parent,
+                block: stdin_block,
+                cap: WINP_WRITE_CHUNK,
+                in_flight: false,
+            }
+            WinStdinMode.Pipe { handle: child_end }
+        },
+        std.sys.StdinMode.Null => WinStdinMode.Null,
+        std.sys.StdinMode.Inherit => WinStdinMode.Inherit,
+    }
+    let child: WinChild = try {
+        winp_spawn_child(
+            cmd,
+            iocp,
+            0u64,
+            1u64,
+            2u64,
+            stdin_mode,
+            group,
+            console,
+        )?
+    } catch {
+        e => {
+            if stdin_child != 0u64 { winp_close_handle(stdin_child) }
+            winp_finalize_write_pipe(mut stdin_pipe)
+            std.rt.cell_free(entries_ptr)
+            winp_close_handle(iocp)
+            fail e
+        },
+    }
+    // Close parent's copy of child stdin read end immediately after CreateProcessW!
+    if stdin_child != 0u64 { winp_close_handle(stdin_child) }
+
+    let arm_err: std.Option<std.sys.IoError> = try {
+        winp_arm_read(mut child.out_pipe, cmd.program)?
+        winp_arm_read(mut child.err_pipe, cmd.program)?
+        std.Option.None
+    } catch {
+        e => std.Option.Some { value: e },
+    }
+    if arm_err is .Some(value) {
+        winp_finalize_write_pipe(mut stdin_pipe)
+        winp_kill_child_tree(mut child)
+        winp_drain_cancelled_single(iocp, entries_ptr, mut child)
+        let _ = winp_reap_child_handles(mut child)
+        std.rt.cell_free(entries_ptr)
+        winp_close_handle(iocp)
+        fail value
+    }
+
+    WinPipeChild {
+        iocp,
+        entries_ptr,
+        child,
+        stdin_pipe,
+        active: true,
+    }
+}
+
+priv fn win_pipe_write_all(
+    mut wp: WinPipeChild,
+    program: str,
+    mut out_bytes: std.Vec<u8>,
+    mut err_bytes: std.Vec<u8>,
+    bytes: [u8],
+) fails { std.sys.IoError } {
+    if bytes.len == 0u64 { return () }
+    if wp.stdin_pipe.handle == 0u64 || wp.stdin_pipe.block == 0u64 || wp.stdin_pipe.in_flight {
+        fail std.sys.io(std.sys.IoKind.BrokenPipe, program)
+    }
+    if winp_budget_wait_ms(wp.child.budget) is .Some(0u32) {
+        fail std.sys.io(std.sys.IoKind.TimedOut, program)
+    }
+    if io_scope_cancelled() {
+        fail std.sys.io_of(std.os.EINTR, program)
+    }
+    // Re-arm captured read pipes in case a previous timed-out read cancelled its overlapped read,
+    // so bidirectional children cannot stall on a full stdout/stderr buffer while stdin writes.
+    winp_arm_read(mut wp.child.out_pipe, program)?
+    winp_arm_read(mut wp.child.err_pipe, program)?
+    let cancel_ms: u32 = std.sys.poll_timeout_ms(std.Option.Some { value: IO_CANCEL_SLICE_NS }).to_u32()
+    let budget_dl: std.Option<u64> = pipe_effective_deadline(wp.child.budget, std.Option.None)
+    let src_ptr: u64 = winp_slice_u8_ptr(bytes)
+    let total: u64 = bytes.len
+    loop (at: u64 = 0u64) {
+        if at >= total { break }
+        if winp_budget_wait_ms(wp.child.budget) is .Some(0u32) {
+            fail std.sys.io(std.sys.IoKind.TimedOut, program)
+        }
+        if io_scope_cancelled() {
+            fail std.sys.io_of(std.os.EINTR, program)
+        }
+        let rem: u64 = total - at
+        let chunk: u64 = if rem > wp.stdin_pipe.cap { wp.stdin_pipe.cap } else { rem }
+        winp_zero_words(wp.stdin_pipe.block, 4u64)
+        winp_rt_memcpy(wp.stdin_pipe.block, WINP_OV_BYTES, src_ptr, at, chunk)
+        let ok: i32 = winp_write_file_ov(
+            wp.stdin_pipe.handle,
+            wp.stdin_pipe.block + WINP_OV_BYTES,
+            chunk.to_u32(),
+            wp.stdin_pipe.block,
+        )
+        if ok != 0 {
+            wp.stdin_pipe.in_flight = true
+        } else {
+            let err: u32 = winp_get_last_error()
+            if err == WINP_ERROR_IO_PENDING {
+                wp.stdin_pipe.in_flight = true
+            } else {
+                fail std.sys.win_error_to_io(err, program)
+            }
+        }
+
+        // Wait on the SAME IOCP for stdin write completion while concurrently draining any
+        // stdout/stderr completions so bidirectional filters never deadlock.
+        let wrote_step: u64 = 0u64
+        let write_err: std.Option<std.sys.IoError> = std.Option.None
+        while wp.stdin_pipe.in_flight {
+            let scope_state: u8 = std.rt.cancel_scope_state()
+            if scope_state == std.rt.CANCEL_SCOPE_CANCELLED {
+                write_err = std.Option.Some { value: std.sys.io_of(std.os.EINTR, program) }
+                winp_cancel_and_drain_write(mut wp, program, mut out_bytes, mut err_bytes)
+                break
+            }
+            let raw_ms: u32 = match winp_budget_wait_ms(wp.child.budget) {
+                .Some(0u32) => {
+                    write_err = std.Option.Some { value: std.sys.io(std.sys.IoKind.TimedOut, program) }
+                    winp_cancel_and_drain_write(mut wp, program, mut out_bytes, mut err_bytes)
+                    break
+                },
+                .Some(ms) => if ms > WINP_IOCP_SLICE_MS { WINP_IOCP_SLICE_MS } else { ms },
+                .None => WINP_IOCP_SLICE_MS,
+            }
+            let live_scope: bool = scope_state == std.rt.CANCEL_SCOPE_LIVE
+            let full_ms: u32 = if live_scope && raw_ms > cancel_ms { cancel_ms } else { raw_ms }
+            let (wait_ms, sliced): (u32, bool) = winp_slice_wait_ms(full_ms)
+            let removed: u32 = 0u32
+            let (got, err): (i32, u32) = winp_poll_completions(
+                wp.iocp,
+                wp.entries_ptr,
+                mut removed,
+                wait_ms,
+                budget_dl,
+                sliced,
+            )
+            if got == 0 {
+                if err == WINP_WAIT_TIMEOUT { continue }
+                write_err = std.Option.Some { value: std.sys.win_error_to_io(err, program) }
+                winp_cancel_and_drain_write(mut wp, program, mut out_bytes, mut err_bytes)
+                break
+            }
+            for i: u64 in 0u64..removed.to_u64() {
+                let off: u64 = i * WINP_OV_BYTES
+                let key: u64 = winp_rt_load_u64(wp.entries_ptr, off + WINP_OV_ENTRY_OFF_KEY)
+                if key == 3u64 {
+                    wp.stdin_pipe.in_flight = false
+                    let n_written: u32 = 0u32
+                    let res_ok: i32 = winp_get_overlapped_result(wp.stdin_pipe.handle, wp.stdin_pipe.block, mut n_written)
+                    if res_ok == 0 {
+                        write_err = std.Option.Some { value: std.sys.win_error_to_io(winp_get_last_error(), program) }
+                    } else if n_written == 0u32 {
+                        write_err = std.Option.Some { value: std.sys.io(std.sys.IoKind.BrokenPipe, program) }
+                    } else {
+                        wrote_step = n_written.to_u64()
+                    }
+                } else if key == 0u64 {
+                    let r_err: std.Option<std.sys.IoError> = try {
+                        winp_on_read_completion(mut wp.child.out_pipe, mut out_bytes, program, ReadDrain.Capture)?
+                        std.Option.None
+                    } catch {
+                        e => std.Option.Some { value: e },
+                    }
+                    if r_err is .Some(_) && write_err is .None {
+                        write_err = r_err
+                    }
+                } else if key == 1u64 {
+                    let r_err: std.Option<std.sys.IoError> = try {
+                        winp_on_read_completion(mut wp.child.err_pipe, mut err_bytes, program, ReadDrain.Capture)?
+                        std.Option.None
+                    } catch {
+                        e => std.Option.Some { value: e },
+                    }
+                    if r_err is .Some(_) && write_err is .None {
+                        write_err = r_err
+                    }
+                } else if key == 2u64 {
+                    winp_on_job_notification(mut wp.child, wp.entries_ptr, off)
+                }
+            }
+            if write_err is .Some(_) && wp.stdin_pipe.in_flight {
+                winp_cancel_and_drain_write(mut wp, program, mut out_bytes, mut err_bytes)
+                break
+            }
+        }
+        if write_err is .Some(value) {
+            fail value
+        }
+        continue(at + wrote_step)
+    }
+    let _keep_bytes: u64 = bytes.len
+}
+
+priv fn win_pipe_close(
+    mut wp: WinPipeChild,
+    program: str,
+    mut out_bytes: std.Vec<u8>,
+    mut err_bytes: std.Vec<u8>,
+) -> std.sys.Output fails { std.sys.IoError } {
+    let started: u64 = wp.child.budget.started
+    let status: std.sys.Exit = win_pipe_close_exit(mut wp, program, mut out_bytes, mut err_bytes)?
+    let now: u64 = std.rt.monotonic_ns()
+    let elapsed_ms: u64 = if now > started { (now - started) / 1000000u64 } else { 0u64 }
+    std.sys.Output {
+        status,
+        stdout: std.sys.decode_utf8_lossy(out_bytes),
+        stderr: std.sys.decode_utf8_lossy(err_bytes),
+        elapsed_ms,
+    }
+}
+
+priv fn win_pipe_close_exit(
+    mut wp: WinPipeChild,
+    program: str,
+    mut out_bytes: std.Vec<u8>,
+    mut err_bytes: std.Vec<u8>,
+) -> std.sys.Exit fails { std.sys.IoError } {
+    winp_finalize_write_pipe(mut wp.stdin_pipe)
+    if wp.stdin_pipe.in_flight && wp.iocp != 0u64 && wp.entries_ptr != 0u64 {
+        // Drain any queued or freshly cancelled key-3 stdin write completion before
+        // `winp_drain_single_child` polls the shared IOCP, since it only dispatches keys 0-2.
+        winp_cancel_and_drain_write(mut wp, program, mut out_bytes, mut err_bytes)
+    }
+    let drain_err: std.Option<std.sys.IoError> = try {
+        winp_drain_single_child(wp.iocp, wp.entries_ptr, mut wp.child, program, mut out_bytes, mut err_bytes)?
+        std.Option.None
+    } catch {
+        e => std.Option.Some { value: e },
+    }
+    let drained_all: bool = false
+    if drain_err is .Some(_) {
+        winp_kill_child_tree(mut wp.child)
+        if wp.iocp != 0u64 && wp.entries_ptr != 0u64 {
+            winp_drain_cancelled_all(wp.iocp, wp.entries_ptr, mut wp.child, mut wp.stdin_pipe)
+        } else {
+            winp_finalize_write_pipe(mut wp.stdin_pipe)
+            winp_finalize_cancelled_read_pipe(mut wp.child.out_pipe)
+            winp_finalize_cancelled_read_pipe(mut wp.child.err_pipe)
+        }
+        drained_all = true
+    }
+    let status: std.sys.Exit = if winp_child_in_flight(wp.child) {
+        // Cancellation failed to confirm completion; kill and wait bounded so close never hangs.
+        winp_kill_child_tree(mut wp.child)
+        let reaped: std.Option<std.sys.Exit> = winp_reap_child_handles_bounded(mut wp.child, WINP_STUCK_REAP_MS)
+        if drain_err is .None {
+            drain_err = std.Option.Some {
+                value: if wp.child.spent || (reaped is .None) {
+                    std.sys.io(std.sys.IoKind.TimedOut, program)
+                } else {
+                    std.sys.win_error_to_io(WINP_ERROR_IO_INCOMPLETE, program)
+                },
+            }
+        }
+        std.sys.Exit.Unknown
+    } else {
+        winp_reap_child_handles(mut wp.child)
+    }
+    if !drained_all && wp.stdin_pipe.in_flight && wp.iocp != 0u64 && wp.entries_ptr != 0u64 {
+        winp_drain_cancelled_all(wp.iocp, wp.entries_ptr, mut wp.child, mut wp.stdin_pipe)
+    }
+    if wp.entries_ptr != 0u64 {
+        std.rt.cell_free(wp.entries_ptr)
+        wp.entries_ptr = 0u64
+    }
+    if wp.iocp != 0u64 {
+        winp_close_handle(wp.iocp)
+        wp.iocp = 0u64
+    }
+    wp.active = false
+    if drain_err is .Some(value) {
+        fail value
+    }
+    if wp.child.spent {
+        fail std.sys.io(std.sys.IoKind.TimedOut, program)
+    }
+    status
+}
+
+priv fn win_pipe_abort(mut wp: WinPipeChild) {
+    winp_finalize_write_pipe(mut wp.stdin_pipe)
+    winp_kill_child_tree(mut wp.child)
+    if wp.iocp != 0u64 && wp.entries_ptr != 0u64 {
+        winp_drain_cancelled_all(wp.iocp, wp.entries_ptr, mut wp.child, mut wp.stdin_pipe)
+    } else {
+        winp_finalize_cancelled_read_pipe(mut wp.child.out_pipe)
+        winp_finalize_cancelled_read_pipe(mut wp.child.err_pipe)
+    }
+    let _ = winp_reap_child_handles(mut wp.child)
+    if wp.entries_ptr != 0u64 {
+        std.rt.cell_free(wp.entries_ptr)
+        wp.entries_ptr = 0u64
+    }
+    if wp.iocp != 0u64 {
+        winp_close_handle(wp.iocp)
+        wp.iocp = 0u64
+    }
+    wp.active = false
+}
+
+/// Cancels any pending parent-side `stdin` write and `stdout`/`stderr` reads and drains their
+/// IOCP completions (including key 3 for late `stdin` write completions after an earlier timed-out
+/// cancel) up to `WINP_STUCK_REAP_MS` without re-arming reads, freeing each pinned block once its
+/// completion arrives and finalizing any still-in-flight pipes safely.
+priv fn winp_drain_cancelled_all(iocp: u64, entries_ptr: u64, mut child: WinChild, mut stdin_pipe: WinWritePipe) {
+    winp_finalize_write_pipe(mut stdin_pipe)
+    winp_cancel_read(mut child.out_pipe)
+    winp_cancel_read(mut child.err_pipe)
+    let budget = winp_stuck_reap_budget()
+    let polled_after_expiry = false
+    while winp_child_drainable_in_flight(child) || stdin_pipe.in_flight {
+        let .Some(wait_ms) = winp_cancel_drain_wait_ms(budget, mut polled_after_expiry) else {
+            break
+        }
+        let removed: u32 = 0u32
+        if winp_get_completions(iocp, entries_ptr, WINP_IOCP_BATCH, mut removed, wait_ms) == 0 {
+            if winp_get_last_error() == WINP_WAIT_TIMEOUT && !polled_after_expiry { continue }
+            break
+        }
+        for i in 0u64..removed.to_u64() {
+            let key: u64 = winp_rt_load_u64(entries_ptr, i * WINP_OV_BYTES)
+            if key == 0u64 {
+                child.out_pipe.in_flight = false
+                winp_release_idle_read_pipe(mut child.out_pipe)
+            } else if key == 1u64 {
+                child.err_pipe.in_flight = false
+                winp_release_idle_read_pipe(mut child.err_pipe)
+            } else if key == 3u64 {
+                winp_on_write_drained_completion(mut stdin_pipe)
+            }
+        }
+    }
+    winp_finalize_write_pipe(mut stdin_pipe)
+    winp_finalize_cancelled_read_pipe(mut child.out_pipe)
+    winp_finalize_cancelled_read_pipe(mut child.err_pipe)
+}
+
+/// Clears `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on `wp`'s own grouped Job Object using a
+/// stack-allocated buffer before any pipe, IOCP, or process handle is touched. On failure, leaves
+/// `wp` completely intact so the caller retains ownership of `IoChild`.
+priv fn win_pipe_prepare_detach(mut wp: WinPipeChild, program: str) fails { std.sys.IoError } {
+    if wp.active && wp.child.h_job != 0u64 && wp.child.grouped {
+        if winp_clear_job_kill_on_close(wp.child.h_job) == 0 {
+            fail std.sys.win_error_to_io(winp_get_last_error(), program)
+        }
+        wp.child.grouped = false
+    }
+}
+
+/// Releases all parent-side pipes, IOCP, process, and job handles without terminating or waiting
+/// on the child, returning its PID (`0` if inactive or already reaped). Caller must have succeeded
+/// in [[win_pipe_prepare_detach]] first so `h_job` no longer carries `KILL_ON_JOB_CLOSE`.
+priv fn win_pipe_detach(mut wp: WinPipeChild) -> u32 {
+    let pid: u32 = if wp.active && !wp.child.reaped { wp.child.pid } else { 0u32 }
+    if wp.iocp != 0u64 && wp.entries_ptr != 0u64 {
+        winp_drain_cancelled_all(wp.iocp, wp.entries_ptr, mut wp.child, mut wp.stdin_pipe)
+    } else {
+        winp_finalize_write_pipe(mut wp.stdin_pipe)
+        winp_finalize_cancelled_read_pipe(mut wp.child.out_pipe)
+        winp_finalize_cancelled_read_pipe(mut wp.child.err_pipe)
+    }
+    if wp.child.h_process != 0u64 {
+        winp_close_handle(wp.child.h_process)
+        wp.child.h_process = 0u64
+    }
+    if wp.child.h_job != 0u64 {
+        winp_close_handle(wp.child.h_job)
+        wp.child.h_job = 0u64
+    }
+    wp.child.reaped = true
+    if wp.entries_ptr != 0u64 {
+        std.rt.cell_free(wp.entries_ptr)
+        wp.entries_ptr = 0u64
+    }
+    if wp.iocp != 0u64 {
+        winp_close_handle(wp.iocp)
+        wp.iocp = 0u64
+    }
+    wp.active = false
+    pid
+}
+
+priv fn win_pipe_write_some(
+    mut wp: WinPipeChild,
+    program: str,
+    mut out_bytes: std.Vec<u8>,
+    mut err_bytes: std.Vec<u8>,
+    bytes: [u8],
+) -> u64 fails { std.sys.IoError } {
+    if bytes.len == 0u64 { return 0u64 }
+    if wp.stdin_pipe.handle == 0u64 || wp.stdin_pipe.block == 0u64 || wp.stdin_pipe.in_flight {
+        fail std.sys.io(std.sys.IoKind.BrokenPipe, program)
+    }
+    let chunk: u64 = if bytes.len > wp.stdin_pipe.cap { wp.stdin_pipe.cap } else { bytes.len }
+    win_pipe_write_all(mut wp, program, mut out_bytes, mut err_bytes, bytes[0u64..chunk])?
+    chunk
+}
+
+priv fn win_pipe_try_wait(mut wp: WinPipeChild) -> std.Option<std.sys.Exit> {
+    if !(std.os.target() is .Windows) {
+        return std.Option.Some { value: std.sys.Exit.Unknown }
+    }
+    if !wp.active || wp.child.reaped {
+        return std.Option.Some { value: wp.child.exit }
+    }
+    if wp.child.h_process == 0u64 {
+        wp.child.reaped = true
+        wp.child.exit_pending = false
+        wp.child.exit = std.sys.Exit.Unknown
+        return std.Option.Some { value: std.sys.Exit.Unknown }
+    }
+    if winp_wait_single(wp.child.h_process, 0u32) == WINP_WAIT_TIMEOUT {
+        return std.Option.None
+    }
+    let code: u32 = 0u32
+    let ok: i32 = winp_get_exit_code_process(wp.child.h_process, mut code)
+    let exit: std.sys.Exit = if ok != 0 { std.sys.win_exit_code_to_exit(code) } else { std.sys.Exit.Unknown }
+    winp_close_handle(wp.child.h_process)
+    wp.child.h_process = 0u64
+    // Keep h_job open (preserving KILL_ON_JOB_CLOSE when grouped) until a consuming
+    // close, wait, abort, or detach runs, so polling does not kill surviving descendants.
+    wp.child.reaped = true
+    wp.child.process_exited = true
+    wp.child.exit_pending = false
+    wp.child.exit = exit
+    std.Option.Some { value: exit }
+}
+
+priv fn win_pipe_wait_within(
+    mut wp: WinPipeChild,
+    program: str,
+    mut out_bytes: std.Vec<u8>,
+    mut err_bytes: std.Vec<u8>,
+    deadline: std.Option<u64>,
+    drain: ReadDrain,
+) -> std.Option<std.sys.Exit> fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    if win_pipe_try_wait(mut wp) is std.Option.Some { value } {
+        return std.Option.Some { value }
+    }
+    winp_arm_read(mut wp.child.out_pipe, program)?
+    winp_arm_read(mut wp.child.err_pipe, program)?
+    loop {
+        let now: u64 = std.rt.monotonic_ns()
+        let budget_rem: std.Option<u64> = poll_wait_ns_at(wp.child.budget, now, program)?
+        if io_scope_cancelled() {
+            break std.Option.None
+        }
+        let call_rem: std.Option<u64> = match deadline {
+            std.Option.None => std.Option.None,
+            std.Option.Some { value: end } => {
+                if now >= end { break std.Option.None }
+                std.Option.Some { value: end - now }
+            },
+        }
+        let step_ns: u64 = io_wait_step_ns(budget_rem, call_rem, RUN_EXIT_POLL_NS)
+        let step_end: u64 = pipe_deadline_from(now, step_ns)
+        let full_ms: u32 = std.os.remaining_ms(step_end, now).to_u32()
+        let (step_ms, sliced): (u32, bool) = winp_slice_wait_ms(full_ms)
+        let wait_job_iocp = wp.child.job_iocp_attached && !wp.child.exit_pending
+        if wp.iocp != 0 && wp.entries_ptr != 0
+            && (wp.child.out_pipe.in_flight || wp.child.err_pipe.in_flight || wait_job_iocp)
+        {
+            let removed: u32 = 0u32
+            let (got, err): (i32, u32) = winp_poll_completions(
+                wp.iocp,
+                wp.entries_ptr,
+                mut removed,
+                step_ms,
+                std.Option.Some { value: step_end },
+                sliced,
+            )
+            if got == 0 {
+                if err != WINP_WAIT_TIMEOUT {
+                    fail std.sys.win_error_to_io(err, program)
+                }
+            } else {
+                let step_err: std.Option<std.sys.IoError> = std.Option.None
+                for i: u64 in 0u64..removed.to_u64() {
+                    let off: u64 = i * WINP_OV_BYTES
+                    let key: u64 = winp_rt_load_u64(wp.entries_ptr, off + WINP_OV_ENTRY_OFF_KEY)
+                    if key == 0u64 {
+                        try {
+                            winp_on_read_completion(mut wp.child.out_pipe, mut out_bytes, program, drain)?
+                        } catch {
+                            e => if step_err is std.Option.None { step_err = std.Option.Some { value: e } },
+                        }
+                    } else if key == 1u64 {
+                        try {
+                            winp_on_read_completion(mut wp.child.err_pipe, mut err_bytes, program, drain)?
+                        } catch {
+                            e => if step_err is std.Option.None { step_err = std.Option.Some { value: e } },
+                        }
+                    } else if key == 2u64 {
+                        winp_on_job_notification(mut wp.child, wp.entries_ptr, off)
+                    } else if key == 3u64 {
+                        winp_on_write_drained_completion(mut wp.stdin_pipe)
+                    }
+                }
+                if step_err is std.Option.Some { value } {
+                    fail value
+                }
+            }
+        } else if wp.child.h_process != 0u64 {
+            let tok: std.rt.BlockToken = if step_ms > 0u32 {
+                std.rt.enter_blocking(.Syscall)
+            } else {
+                std.rt.block_token_none()
+            }
+            defer std.rt.exit_blocking(tok)
+            let left: u32 = if step_ms > 0u32 {
+                let rem: u32 = std.os.remaining_ms(step_end, std.rt.monotonic_ns()).to_u32()
+                if rem < step_ms { rem } else { step_ms }
+            } else {
+                0u32
+            }
+            let w: u32 = winp_wait_single(wp.child.h_process, left)
+            if sliced && left == step_ms && w == WINP_WAIT_TIMEOUT { std.rt.pool_block_hint() }
+        }
+        if win_pipe_try_wait(mut wp) is std.Option.Some { value } {
+            break std.Option.Some { value }
+        }
+        continue
+    }
+}
+
+priv fn win_pipe_wait(
+    mut wp: WinPipeChild,
+    program: str,
+    mut out_bytes: std.Vec<u8>,
+    mut err_bytes: std.Vec<u8>,
+) -> std.sys.Exit fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    let budget_dl: std.Option<u64> = pipe_effective_deadline(wp.child.budget, std.Option.None)
+    let outcome: std.Result<std.Option<std.sys.Exit>, std.sys.IoError> = try {
+        std.Result.Ok(win_pipe_wait_within(mut wp, program, mut out_bytes, mut err_bytes, budget_dl, ReadDrain.Discard)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match move outcome {
+        std.Result.Ok { value: std.Option.Some { value } } => {
+            winp_finalize_write_pipe(mut wp.stdin_pipe)
+            if wp.iocp != 0u64 && wp.entries_ptr != 0u64 {
+                winp_drain_cancelled_single(wp.iocp, wp.entries_ptr, mut wp.child)
+            } else {
+                winp_finalize_cancelled_read_pipe(mut wp.child.out_pipe)
+                winp_finalize_cancelled_read_pipe(mut wp.child.err_pipe)
+            }
+            let _ = winp_reap_child_handles(mut wp.child)
+            if wp.entries_ptr != 0u64 {
+                std.rt.cell_free(wp.entries_ptr)
+                wp.entries_ptr = 0u64
+            }
+            if wp.iocp != 0u64 {
+                winp_close_handle(wp.iocp)
+                wp.iocp = 0u64
+            }
+            wp.active = false
+            value
+        },
+        std.Result.Ok { value: std.Option.None } => {
+            win_pipe_abort(mut wp)
+            if io_scope_cancelled() {
+                fail std.sys.io_of(std.os.EINTR, program)
+            }
+            fail std.sys.io(std.sys.IoKind.TimedOut, program)
+        },
+        std.Result.Err { error: std.sys.IoError { kind, path } } => {
+            win_pipe_abort(mut wp)
+            fail std.sys.io(kind, path)
+        },
+    }
+}

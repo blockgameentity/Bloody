@@ -1,0 +1,227 @@
+/// Disposable branch-local cache. The workspace root identifies the tree; a
+/// source hit must still match the digest of the checkout being probed.
+namespace blood.drive;
+
+@derive(Copy)
+pub struct StatFileV3 { observed: blood.drive_core.ProbeStat, digest: blood.Hash }
+
+/// Discovery owns its encoded payload. A cone-only probe must preserve it.
+pub struct StatCacheV3 {
+    sources: Map<str, StatFileV3> = Map.new()
+    discovery: Vec<u8> = []
+    dirty: bool = false
+}
+
+/// The frame tag: the eight bytes "BLSTC4" and two NULs read little-endian. Older v2/v3 frames hold
+/// a different tag, and every truncated, resealed or older spelling is a miss, never a partial hit.
+priv const STAT_V3_MAGIC: u64 = 0x0000344354534c42
+/// The frame head: `[8B tag][32B root key][u64 count][u32 discovery len][16B boot_id]`.
+priv const STAT_V3_HEAD: u64 = 68
+/// One entry's fixed bytes: `[u32 path len][64B ProbeStat][32B digest]`.
+priv const STAT_V3_ENTRY: u64 = 100u64
+/// The eight `ProbeStat` words, each little-endian.
+priv const STAT_V3_STAT: u64 = 64u64
+/// A 32-byte BLAKE3 of everything before it closes the frame, so a torn write or a flipped byte
+/// is a miss rather than a cache of digits no file ever held.
+priv const STAT_V3_TRAILER: u64 = 32u64
+/// A sidecar larger than this is not a shard this compiler wrote; refuse it without reading.
+priv const STAT_V3_MAX_BYTES: u64 = 67108864u64
+/// The domain of a root's identity: the canonical workspace path, never a checkout head, so a
+/// landing keeps every still-matching entry.
+priv const STAT_V3_ROOT_DOMAIN: str = "blood.stat-root.v3"
+/// The domain of the frame's closing checksum.
+priv const STAT_V3_SUM_DOMAIN: str = "blood.stat-cache.v4"
+/// Every mode word's file-type field, and the one bit pattern a source may hold.
+priv const STAT_V3_TYPE_MASK: u16 = 61440u16
+priv const STAT_V3_TYPE_FILE: u16 = 32768u16
+priv const STAT_V3_NSEC_LIMIT: i64 = 1000000000i64
+
+priv fn stat_v3_regular(mode: u16) -> bool { (mode & STAT_V3_TYPE_MASK) == STAT_V3_TYPE_FILE }
+
+/// Both nanosecond fields of a real timestamp, so a frame holding `-1` or `1000000000` cannot
+/// name a file any machine could hold.
+priv fn stat_v3_nsec_ok(st: blood.drive_core.ProbeStat) -> bool {
+    let m: bool = st.mtime_nsec >= 0i64 && st.mtime_nsec < STAT_V3_NSEC_LIMIT
+    let c: bool = st.ctime_nsec >= 0i64 && st.ctime_nsec < STAT_V3_NSEC_LIMIT
+    m && c
+}
+
+/// Whether one recorded entry still proves `want`: the whole observation this probe just took,
+/// the same nonzero digest, and an observation old enough for the shared cutoff to trust. An
+/// equal or coarse timestamp that has not cleared the write-race window is not a hit, so the
+/// caller reads the bytes instead of believing a stat.
+priv fn stat_v3_hit(recorded: Option<StatFileV3>, now: blood.drive_core.ProbeStat, want: blood.Hash, cutoff: (i64, i64)) -> bool {
+    let .Some(rec) = recorded else { return false }
+    if want.eq(blood.zero_hash()) || rec.digest.eq(blood.zero_hash()) { return false }
+    if !rec.digest.eq(want) || !rec.observed.eq(now) { return false }
+    blood.drive_core.probe_stat_safe(rec.observed, cutoff)
+}
+
+priv fn stat_v3_put_stat(mut out: Vec<u8>, st: blood.drive_core.ProbeStat) {
+    blood.codec.put_le(mut out, st.dev, 8); blood.codec.put_le(mut out, st.ino, 8)
+    blood.codec.put_le(mut out, st.mode.to_u64(), 8); blood.codec.put_le(mut out, st.size, 8)
+    blood.codec.put_le(mut out, st.mtime_sec.to_u64(), 8); blood.codec.put_le(mut out, st.mtime_nsec.to_u64(), 8)
+    blood.codec.put_le(mut out, st.ctime_sec.to_u64(), 8); blood.codec.put_le(mut out, st.ctime_nsec.to_u64(), 8)
+}
+
+/// The eight words at `at`, already proven in bounds by the caller's length checks.
+priv fn stat_v3_read_stat(bs: [u8], at: u64) -> blood.drive_core.ProbeStat {
+    blood.drive_core.ProbeStat {
+        dev: std.bytes.load_u64_le(bs, at),
+        ino: std.bytes.load_u64_le(bs, at + 8u64),
+        mode: std.bytes.load_u64_le(bs, at + 16u64).to_u16(),
+        size: std.bytes.load_u64_le(bs, at + 24u64),
+        mtime_sec: std.bytes.load_u64_le(bs, at + 32u64).to_i64(),
+        mtime_nsec: std.bytes.load_u64_le(bs, at + 40u64).to_i64(),
+        ctime_sec: std.bytes.load_u64_le(bs, at + 48u64).to_i64(),
+        ctime_nsec: std.bytes.load_u64_le(bs, at + 56u64).to_i64()
+    }
+}
+
+/// The identity of the workspace at `root`: a domain-separated BLAKE3 of its canonical path. A
+/// `Mem` disk holds no canonical host path and a directory that does not resolve has no identity,
+/// so both are `None` and their callers keep the cache out of the story entirely.
+pub fn stat_v3_root_key(disk: blood.drive_core.Disk, root: str) -> Option<blood.Hash> needs { std.os.Libc } {
+    if !disk.is_system() { return Option<blood.Hash>.None }
+    let .Some(canon) = checkout_dir_key(disk, root) else { return Option<blood.Hash>.None }
+    .Some(blood.digest(STAT_V3_ROOT_DOMAIN, std.bytes.of_str(canon)))
+}
+
+/// One bounded frame: tag, root key, entry count, discovery length, 16-byte boot ID, entries in
+/// path order, the opaque discovery payload, and a closing checksum. Paths are sorted, so equal
+/// caches encode to equal bytes for a given boot ID.
+priv fn stat_v3_encode(cache: StatCacheV3, root_key: blood.Hash, boot_id: blood.drive_core.BootId) -> Vec<u8> {
+    let keys = cache.sources.keys_view()
+    let vals = cache.sources.values_view()
+    let n: u64 = keys.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let path_bytes: u64 = 0u64
+    for i in 0..n {
+        order.push(i)
+        path_bytes = path_bytes + keys[i].len()
+    }
+    // Map keys are distinct, so unstable sorting yields the same canonical order without scratch.
+    order.sort_unstable_by(|a: u64, b: u64| -> Ordering { std.Ord.cmp(keys[a], keys[b]) })
+    let out: Vec<u8> = Vec.with_capacity_u8(STAT_V3_HEAD + n * STAT_V3_ENTRY + path_bytes + cache.discovery.len() + STAT_V3_TRAILER)
+    blood.codec.put_le(mut out, STAT_V3_MAGIC, 8)
+    blood.codec.put_hash(mut out, root_key)
+    blood.codec.put_le(mut out, n, 8)
+    blood.codec.put_le(mut out, cache.discovery.len(), 4)
+    let boot_bytes = boot_id.to_bytes()
+    out.push_bytes(boot_bytes[0..16])
+    for idx in order {
+        let p = keys[idx]
+        let f = vals[idx]
+        blood.codec.put_le(mut out, p.len(), 4)
+        out.push_str(p)
+        stat_v3_put_stat(mut out, f.observed)
+        blood.codec.put_hash(mut out, f.digest)
+    }
+    out.push_bytes(cache.discovery.view_of())
+    let sum: blood.Hash = blood.digest(STAT_V3_SUM_DOMAIN, out.view_of())
+    blood.codec.put_hash(mut out, sum)
+    out
+}
+
+/// The frame's entries when every check holds: the tag, this root, this boot ID, the closing
+/// checksum, bounded and exactly-consumed lengths, normalized unique paths, a regular-file mode and
+/// both nanosecond ranges. Anything else (a wrong root or boot ID, a truncation, a trailing byte,
+/// or a corrupt or older v2/v3 frame) is `None`, so neither `sources` nor `discovery` can certify a
+/// file across a reboot. A zero digest never proves a clean hit, so such an entry is dropped while
+/// the rest of the shard survives.
+priv fn stat_v3_decode(raw: [u8], root_key: blood.Hash, boot_id: blood.drive_core.BootId) -> Option<StatCacheV3> {
+    let len: u64 = raw.len()
+    if len > STAT_V3_MAX_BYTES || len < STAT_V3_HEAD + STAT_V3_TRAILER { return Option<StatCacheV3>.None }
+    if std.bytes.load_u64_le(raw, 0) != STAT_V3_MAGIC { return Option<StatCacheV3>.None }
+    if !try { blood.codec.slice_hash_at_checked(raw, 8)?.eq(root_key) } catch { std.Malformed { .. } => false } { return Option<StatCacheV3>.None }
+    let want_boot = boot_id.to_bytes()
+    if !std.bytes.eq(raw[52..68], want_boot[0..16]) { return .None }
+    let body: u64 = len - STAT_V3_TRAILER
+    let sum: blood.Hash = blood.digest(STAT_V3_SUM_DOMAIN, raw[0u64..body])
+    if !try { blood.codec.slice_hash_at_checked(raw, body)?.eq(sum) } catch { std.Malformed { .. } => false } { return Option<StatCacheV3>.None }
+    let count: u64 = std.bytes.load_u64_le(raw, 40)
+    if count > (body - STAT_V3_HEAD) / STAT_V3_ENTRY { return Option<StatCacheV3>.None }
+    let dlen: u64 = std.bytes.load_u32_le(raw, 48).to_u64()
+    if dlen > body - STAT_V3_HEAD - count * STAT_V3_ENTRY { return Option<StatCacheV3>.None }
+    let sources: Map<str, StatFileV3> = Map.with_capacity<str, StatFileV3>(count)
+    // `sources` already tracks every non-zero path; only dropped zero-digest entries need a
+    // secondary set, avoiding a duplicate `Set<str>` and one `path.clone()` per cached file.
+    let zero_seen: Set<str> = Set.new<str>()
+    let zero: blood.Hash = blood.zero_hash()
+    let at: u64 = STAT_V3_HEAD
+    for _ in 0..count {
+        if body - at < STAT_V3_ENTRY { return Option<StatCacheV3>.None }
+        let plen: u64 = std.bytes.load_u32_le(raw, at).to_u64()
+        at = at + 4u64
+        if plen > body - at || body - at - plen < STAT_V3_STAT + 32u64 { return Option<StatCacheV3>.None }
+        let path: str = try { std.bytes.to_str(raw[at..at + plen])? } catch { std.Malformed { .. } => return Option<StatCacheV3>.None }
+        at = at + plen
+        if std.bytes.load_u64_le(raw, at + 16) > 65535 { return .None }
+        let observed: blood.drive_core.ProbeStat = stat_v3_read_stat(raw, at)
+        at = at + STAT_V3_STAT
+        let digest: blood.Hash = try { blood.codec.slice_hash_at_checked(raw, at)? } catch { std.Malformed { .. } => return Option<StatCacheV3>.None }
+        at = at + 32u64
+        if checkout_rel_fault(path) is .Some { return .None }
+        if !stat_v3_regular(observed.mode) || !stat_v3_nsec_ok(observed) { return .None }
+        if digest.eq(zero) {
+            if sources.contains(path) || !zero_seen.insert(move path) { return .None }
+        } else {
+            if zero_seen.len() != 0u64 && zero_seen.contains(path) { return .None }
+            let prev = sources.len()
+            sources.insert(move path, StatFileV3 { observed, digest })
+            if sources.len() == prev { return .None }
+        }
+    }
+    if body - at != dlen { return .None }
+    let discovery: Vec<u8> = Vec.with_capacity_u8(dlen)
+    discovery.push_bytes(raw[at..body])
+    .Some(StatCacheV3 { sources: move sources, discovery, dirty: false })
+}
+
+/// The saved shard for `key` on the current kernel boot, or an empty cache: an absent, refused,
+/// oversized, non-regular, pre-reboot or undecodable sidecar is a cold start, never a fault, and a
+/// `Mem` disk, missing key or unavailable `host_boot_id` bypasses the read. A link, FIFO, directory
+/// or device at `path` is rejected by `lstat` without opening, and the regular-file open is
+/// non-blocking and verified against `lstat`'s `file_id()`.
+pub fn stat_v3_load(mut disk: blood.drive_core.Disk, path: str, key: Option<blood.Hash>) -> StatCacheV3 needs { std.os.Libc } {
+    let .Some(want) = key else { return StatCacheV3 {} }
+    if path == "" || !disk.is_system() { return StatCacheV3 {} }
+    let .Some(boot_id) = blood.drive_core.host_boot_id() else { return StatCacheV3 {} }
+    let raw_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } {
+        CheckoutFile { path: path.clone(), limit: STAT_V3_MAX_BYTES }.read()
+    }
+    match raw_opt {
+        .Some(raw) => match stat_v3_decode(raw.view_of(), want, boot_id) {
+            .Some(cache) => cache
+            .None => StatCacheV3 {}
+        }
+        .None => StatCacheV3 {}
+    }
+}
+
+/// Best-effort atomic write of a dirty shard stamped with the current kernel boot ID. Nothing else
+/// is worth persisting, a keyless, `Mem` or boot-ID-less caller is skipped without writing, and a
+/// refused write is forgotten: the cache is disposable.
+pub fn stat_v3_save(mut disk: blood.drive_core.Disk, path: str, key: Option<blood.Hash>, cache: StatCacheV3) needs { std.os.Libc } {
+    if path == "" || !cache.dirty || !disk.is_system() { return }
+    let .Some(want) = key else { return }
+    let .Some(boot_id) = blood.drive_core.host_boot_id() else { return }
+    let bytes: Vec<u8> = stat_v3_encode(cache, want, boot_id)
+    if bytes.len() > STAT_V3_MAX_BYTES { return }
+    let _ = try { blood.drive_core.disk_replace_fast(mut disk, path, bytes)?; true } catch { blood.drive_core.IoFailed { .. } => false }
+}
+
+fn stat_v3_evict(mut cache: StatCacheV3, rel: str) {
+    if cache.sources.remove(rel) is .Some { cache.dirty = true }
+}
+
+/// A leaf lstat follows intermediate links. A directory renamed and linked
+/// back into place can leave every field of the leaf stat unchanged.
+fn stat_v3_parents(root: str, rel: str) -> bool needs { std.os.Libc } {
+    for i in 0..rel.len() {
+        if rel.byte(i) != '/' { continue }
+        let .Some(st) = blood.drive_core.probe_stat(cli_disk_for_rel(root, rel[0u64..i].clone())) else { return false }
+        if (st.mode & STAT_V3_TYPE_MASK) != 16384 { return false }
+    }
+    true
+}

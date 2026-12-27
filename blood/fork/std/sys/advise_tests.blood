@@ -1,0 +1,342 @@
+/// Tests for `std/sys/advise.blood`: argument validation, every `FileAdvice` on a real temp file,
+/// in-place `Option<Fd>` borrowing via `borrow_fd_opt`, per-OS `set_file_nocache` behavior,
+/// closed/negative descriptors, and virtual descriptors that never reach the host.
+namespace std.sys.advise_tests;
+
+priv fn remove_tree_quiet(path: str) needs { std.os.Libc } {
+    let _ = try std.os.remove_all(path)
+}
+
+priv fn close_opt_fd(move opt: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move opt {
+        Option.Some(fd) => std.sys.close_quiet(move fd),
+        Option.None => (),
+    }
+}
+
+priv fn close_fd_pool(move pool: Vec<Option<std.os.Fd>>) needs { std.sys.Fs } {
+    loop {
+        match move pool.into_empty() {
+            .Ok(()) => break,
+            .Err(rest) => {
+                pool = move rest
+                let popped: Option<Option<std.os.Fd>> = try {
+                    Option.Some(pool.pop()?)
+                } catch {
+                    std.NotFound { .. } => Option.None,
+                }
+                match move popped {
+                    Option.Some(slot) => close_opt_fd(move slot),
+                    Option.None => continue,
+                }
+            }
+        }
+    }
+}
+
+priv fn read_opt_at(opt: Option<std.os.Fd>, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    match opt {
+        Option.Some(f) => std.sys.Fs.read_at(f, at, len, mut into)?,
+        Option.None => 0u64,
+    }
+}
+
+priv fn write_opt_at(opt: Option<std.os.Fd>, at: u64, bytes: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    match opt {
+        Option.Some(f) => std.sys.Fs.write_at(f, at, bytes)?,
+        Option.None => 0u64,
+    }
+}
+
+priv fn advise_kind(fd: std.os.BorrowedFd, offset: u64, len: u64, advice: std.sys.FileAdvice) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
+    try {
+        std.sys.advise_file(fd, offset, len, advice)?;
+        Option.None
+    } catch {
+        std.sys.IoError { kind, .. } => Option.Some(kind),
+    }
+}
+
+priv fn nocache_kind(fd: std.os.BorrowedFd, enabled: bool) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
+    try {
+        std.sys.set_file_nocache(fd, enabled)?;
+        Option.None
+    } catch {
+        std.sys.IoError { kind, .. } => Option.Some(kind),
+    }
+}
+
+priv fn all_advice() -> [std.sys.FileAdvice; 5] {
+    [
+        std.sys.FileAdvice.Normal,
+        std.sys.FileAdvice.Random,
+        std.sys.FileAdvice.Sequential,
+        std.sys.FileAdvice.WillNeed,
+        std.sys.FileAdvice.DontNeed,
+    ]
+}
+
+@derive(Copy)
+priv struct NativeProbeState {
+    calls: u64,
+    last_fd: i32,
+}
+
+priv fn probe_snapshot(state: std.sync.Shared<std.sync.Mutex<NativeProbeState>>) -> NativeProbeState {
+    std.sync.Shared.with_mutex<NativeProbeState, NativeProbeState>(
+        state,
+        |mut st: NativeProbeState| -> NativeProbeState { st },
+    )
+}
+
+priv layer NonNativeFs(move state: std.sync.Shared<std.sync.Mutex<NativeProbeState>>): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> {
+        let raw: i32 = fd.borrow().raw_fd()
+        std.sync.Shared.with_mutex<NativeProbeState, ()>(state, |mut st: NativeProbeState| {
+            st.calls += 1u64
+            st.last_fd = raw
+        })
+        std.Option.None
+    }
+    ..
+}
+
+test "SystemFs advise_file and set_file_nocache reject a negative descriptor" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let bad: std.os.Fd = std.os.from_raw(-1)
+        defer { let _ = std.os.into_raw(move bad) }
+        let want: std.sys.IoKind = std.sys.io_of(std.os.EBADF, "").kind
+        assert advise_kind(bad.borrow(), 0u64, 0u64, std.sys.FileAdvice.Normal) == Option.Some(want)
+        assert nocache_kind(bad.borrow(), true) == Option.Some(want)
+    }
+}
+
+test "SystemFs advise_file rejects offset or len above i64::MAX as Invalid" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir: str = std.os.temp_dir("/tmp", "b2_advise_inval")?
+        defer remove_tree_quiet(dir)
+        let fd: std.os.Fd = std.sys.Fs.open(std.path.join(dir, "f.bin"), std.sys.OpenHow.ReadWriteCreate)?
+        defer std.sys.close_quiet(move fd)
+        let want: Option<std.sys.IoKind> = Option.Some(std.sys.IoKind.Invalid)
+        assert advise_kind(fd.borrow(), std.u64.MAX, 0u64, std.sys.FileAdvice.Normal) == want
+        assert advise_kind(fd.borrow(), 0u64, std.u64.MAX, std.sys.FileAdvice.Normal) == want
+        assert advise_kind(fd.borrow(), 0x8000_0000_0000_0000u64, 0u64, std.sys.FileAdvice.Normal) == want
+        assert advise_kind(fd.borrow(), 0u64, 0x8000_0000_0000_0000u64, std.sys.FileAdvice.Normal) == want
+    }
+}
+
+test "SystemFs advise_file accepts every FileAdvice on a real file" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir: str = std.os.temp_dir("/tmp", "b2_advise_all")?
+        defer remove_tree_quiet(dir)
+        let fd: std.os.Fd = std.sys.Fs.open(std.path.join(dir, "data.bin"), std.sys.OpenHow.ReadWriteCreate)?
+        defer std.sys.close_quiet(move fd)
+        assert std.sys.Fs.write_at(fd, 0u64, b"0123456789abcdef")? == 16u64
+        let all: [std.sys.FileAdvice; 5] = all_advice()
+        for i in 0u64..5u64 {
+            assert advise_kind(fd.borrow(), 0u64, 16u64, all[i]) is Option.None
+        }
+        assert advise_kind(fd.borrow(), 0u64, 0u64, std.sys.FileAdvice.Sequential) is Option.None
+    }
+}
+
+test "SystemFs set_file_nocache toggles on macOS and reports ENOTSUP elsewhere" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir: str = std.os.temp_dir("/tmp", "b2_advise_nocache")?
+        defer remove_tree_quiet(dir)
+        let fd: std.os.Fd = std.sys.Fs.open(std.path.join(dir, "n.bin"), std.sys.OpenHow.ReadWriteCreate)?
+        defer std.sys.close_quiet(move fd)
+        if std.os.target_os() == 1u8 {
+            assert nocache_kind(fd.borrow(), true) is Option.None
+            assert nocache_kind(fd.borrow(), false) is Option.None
+        } else {
+            let want: Option<std.sys.IoKind> = Option.Some(std.sys.io_of(std.os.ENOTSUP, "").kind)
+            assert nocache_kind(fd.borrow(), true) == want
+            assert nocache_kind(fd.borrow(), false) == want
+        }
+    }
+}
+
+test "MemFs descriptors make advise_file a no-op and set_file_nocache ENOTSUP without touching the host" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/advise", [1u8, 2u8, 3u8, 4u8])?
+        let fd: std.os.Fd = std.sys.Fs.open("/advise", std.sys.OpenHow.ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        assert std.sys.Fs.native_fd(fd) is Option.None
+        let all: [std.sys.FileAdvice; 5] = all_advice()
+        for i in 0u64..5u64 {
+            assert advise_kind(fd.borrow(), 0u64, 4u64, all[i]) is Option.None
+        }
+        let want: Option<std.sys.IoKind> = Option.Some(std.sys.io_of(std.os.ENOTSUP, "").kind)
+        assert nocache_kind(fd.borrow(), true) == want
+        assert nocache_kind(fd.borrow(), false) == want
+        assert advise_kind(fd.borrow(), std.u64.MAX, 0u64, std.sys.FileAdvice.Normal) == Option.Some(std.sys.IoKind.Invalid)
+    }
+}
+
+test "SimFs descriptors make advise_file a no-op and set_file_nocache ENOTSUP without touching the host" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.write("/advise", [1u8, 2u8, 3u8, 4u8])?
+        let fd: std.os.Fd = std.sys.Fs.open("/advise", std.sys.OpenHow.ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        assert std.sys.Fs.native_fd(fd) is Option.None
+        let all: [std.sys.FileAdvice; 5] = all_advice()
+        for i in 0u64..5u64 {
+            assert advise_kind(fd.borrow(), 0u64, 4u64, all[i]) is Option.None
+        }
+        let want: Option<std.sys.IoKind> = Option.Some(std.sys.io_of(std.os.ENOTSUP, "").kind)
+        assert nocache_kind(fd.borrow(), true) == want
+    }
+}
+
+test "SystemFs advise_file and set_file_nocache borrow Option<Fd> in place via borrow_fd_opt" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir: str = std.os.temp_dir("/tmp", "b2_advise_opt")?
+        defer remove_tree_quiet(dir)
+        let slot: Option<std.os.Fd> = Option.Some(std.sys.Fs.open(std.path.join(dir, "s1.bin"), std.sys.OpenHow.ReadWriteCreate)?)
+        defer close_opt_fd(move slot)
+        assert write_opt_at(slot, 0u64, b"hello-advise")? == 12u64
+        let empty: Option<std.os.Fd> = Option.None
+        defer close_opt_fd(move empty)
+        assert std.os.borrow_fd_opt(empty) is Option.None
+
+        let pool: Vec<Option<std.os.Fd>> = Vec.new()
+        defer close_fd_pool(move pool)
+        pool.push(Option.None)
+        pool.push(Option.Some(std.sys.Fs.open(std.path.join(dir, "s2.bin"), std.sys.OpenHow.ReadWriteCreate)?))
+        assert write_opt_at(pool[1], 0u64, b"pool-fd")? == 7u64
+
+        let want_nocache: Option<std.sys.IoKind> = if std.os.target() is .MacOs {
+            Option.None
+        } else {
+            Option.Some(std.sys.io_of(std.os.ENOTSUP, "").kind)
+        }
+
+        match std.os.borrow_fd_opt(slot) {
+            Option.Some(bfd) => {
+                assert advise_kind(bfd, 0u64, 12u64, std.sys.FileAdvice.Sequential) is Option.None
+                assert advise_kind(bfd, 0u64, 0u64, std.sys.FileAdvice.Normal) is Option.None
+                assert nocache_kind(bfd, false) == want_nocache
+            }
+            Option.None => assert false,
+        }
+        assert std.os.borrow_fd_opt(pool[0]) is Option.None
+        match std.os.borrow_fd_opt(pool[1]) {
+            Option.Some(bfd) => {
+                assert advise_kind(bfd, 0u64, 7u64, std.sys.FileAdvice.WillNeed) is Option.None
+                assert nocache_kind(bfd, true) == want_nocache
+            }
+            Option.None => assert false,
+        }
+
+        // Borrowing and checking Fs.native_fd must leave both descriptors open and in place.
+        assert slot is Option.Some
+        assert pool[1] is Option.Some
+        let buf1: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert read_opt_at(slot, 0u64, 12u64, mut buf1)? == 12u64
+        assert std.bytes.eq(buf1.view_of(), b"hello-advise")
+        let buf2: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert read_opt_at(pool[1], 0u64, 7u64, mut buf2)? == 7u64
+        assert std.bytes.eq(buf2.view_of(), b"pool-fd")
+    }
+}
+
+test "Custom virtual Fs returning None from native_fd gates BorrowedFd advise and nocache" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir: str = std.os.temp_dir("/tmp", "b2_advise_virt")?
+        defer remove_tree_quiet(dir)
+        let real: std.os.Fd = std.sys.Fs.open(std.path.join(dir, "v.bin"), std.sys.OpenHow.ReadWriteCreate)?
+        defer std.sys.close_quiet(move real)
+        assert std.sys.Fs.write_at(real, 0u64, b"ok")? == 2u64
+        let real_raw: i32 = real.borrow().raw_fd()
+
+        let closed_fd: std.os.Fd = std.sys.Fs.open(std.path.join(dir, "c.bin"), std.sys.OpenHow.ReadWriteCreate)?
+        let closed_raw: i32 = std.os.into_raw(move closed_fd)
+        std.os.close(std.os.from_raw(closed_raw))?
+        let stale: std.os.Fd = std.os.from_raw(closed_raw)
+        defer { let _ = std.os.into_raw(move stale) }
+
+        let bad: std.os.Fd = std.os.from_raw(-1)
+        defer { let _ = std.os.into_raw(move bad) }
+
+        let state: std.sync.Shared<std.sync.Mutex<NativeProbeState>> = std.sync.Shared.new_mutex<NativeProbeState>(NativeProbeState {
+            calls: 0u64,
+            last_fd: 0,
+        })
+        defer std.sync.Shared.release_mutex<NativeProbeState>(move state)
+        let want_notsup: Option<std.sys.IoKind> = Option.Some(std.sys.io_of(std.os.ENOTSUP, "").kind)
+        let layer_state: std.sync.Shared<std.sync.Mutex<NativeProbeState>> = state.share()
+        provide { NonNativeFs(move layer_state) } {
+            // Range validation runs before Fs.native_fd.
+            assert advise_kind(bad.borrow(), std.u64.MAX, 0u64, std.sys.FileAdvice.Normal) == Option.Some(std.sys.IoKind.Invalid)
+            assert probe_snapshot(state).calls == 0u64
+
+            // Negative and closed descriptors do not reach the OS when Fs.native_fd returns None.
+            assert advise_kind(bad.borrow(), 0u64, 0u64, std.sys.FileAdvice.Normal) is Option.None
+            let s1: NativeProbeState = probe_snapshot(state)
+            assert s1.calls == 1u64 && s1.last_fd == -1
+
+            assert nocache_kind(bad.borrow(), true) == want_notsup
+            let s2: NativeProbeState = probe_snapshot(state)
+            assert s2.calls == 2u64 && s2.last_fd == -1
+
+            assert advise_kind(stale.borrow(), 0u64, 0u64, std.sys.FileAdvice.Sequential) is Option.None
+            let s3: NativeProbeState = probe_snapshot(state)
+            assert s3.calls == 3u64 && s3.last_fd == closed_raw
+
+            assert advise_kind(real.borrow(), 0u64, 2u64, std.sys.FileAdvice.Random) is Option.None
+            assert nocache_kind(real.borrow(), true) == want_notsup
+            let s4: NativeProbeState = probe_snapshot(state)
+            assert s4.calls == 5u64 && s4.last_fd == real_raw
+        }
+
+        // Real host descriptor stays open and readable after virtual-layer checks.
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert std.sys.Fs.read_at(real, 0u64, 2u64, mut out)? == 2u64
+        assert std.bytes.eq(out.view_of(), b"ok")
+    }
+}
+
+test "SystemFs advise_file and set_file_nocache reject a closed BorrowedFd on POSIX" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir: str = std.os.temp_dir("/tmp", "b2_advise_closed")?
+        defer remove_tree_quiet(dir)
+        let fd: std.os.Fd = std.sys.Fs.open(std.path.join(dir, "gone.bin"), std.sys.OpenHow.ReadWriteCreate)?
+        let raw: i32 = std.os.into_raw(move fd)
+        std.os.close(std.os.from_raw(raw))?
+        let closed: std.os.Fd = std.os.from_raw(raw)
+        defer { let _ = std.os.into_raw(move closed) }
+
+        let want_badf: Option<std.sys.IoKind> = Option.Some(std.sys.io_of(std.os.EBADF, "").kind)
+        let want_notsup: Option<std.sys.IoKind> = Option.Some(std.sys.io_of(std.os.ENOTSUP, "").kind)
+        if std.os.linux() {
+            assert advise_kind(closed.borrow(), 0u64, 0u64, std.sys.FileAdvice.Normal) == want_badf
+            assert nocache_kind(closed.borrow(), true) == want_notsup
+        } else if std.os.target() is .MacOs {
+            assert advise_kind(closed.borrow(), 0u64, 0u64, std.sys.FileAdvice.Normal) == want_badf
+            assert nocache_kind(closed.borrow(), true) == want_badf
+        } else {
+            assert advise_kind(closed.borrow(), 0u64, 0u64, std.sys.FileAdvice.Normal) is Option.None
+            assert nocache_kind(closed.borrow(), true) == want_notsup
+        }
+    }
+}
+
+test "MemFs borrow_fd_opt leaves descriptor open and keeps advise_file a no-op" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/opt", [9u8, 8u8, 7u8])?
+        let slot: Option<std.os.Fd> = Option.Some(std.sys.Fs.open("/opt", std.sys.OpenHow.ReadWrite)?)
+        defer close_opt_fd(move slot)
+        match std.os.borrow_fd_opt(slot) {
+            Option.Some(bfd) => {
+                assert advise_kind(bfd, 0u64, 3u64, std.sys.FileAdvice.DontNeed) is Option.None
+                assert nocache_kind(bfd, true) == Option.Some(std.sys.io_of(std.os.ENOTSUP, "").kind)
+            }
+            Option.None => assert false,
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = read_opt_at(slot, 0u64, 3u64, mut out)?
+        let view: [u8] = out.view_of()
+        assert n == 3u64 && view.len == 3u64 && view[0] == 9u8 && view[1] == 8u8 && view[2] == 7u8
+    }
+}

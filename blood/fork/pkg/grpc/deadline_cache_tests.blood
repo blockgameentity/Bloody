@@ -1,0 +1,331 @@
+/// Lazy earliest-deadline lower-bound cache invariants for `ServerConnection` and `Channel`.
+namespace grpc;
+
+priv struct DcService {
+    priv cancelled: u64 = 0,
+}
+
+impl ServerHandler for DcService {
+    fn start(mut h: Self, mut call: ServerCall) fails { Status } {
+        let _ = call.id()
+        let _ = h.cancelled
+    }
+
+    fn message(mut h: Self, mut call: ServerCall, payload: Vec<u8>) fails { Status } {
+        let _ = call.id()
+        let _ = payload.len()
+        let _ = h.cancelled
+    }
+
+    fn half_close(mut h: Self, mut call: ServerCall) fails { Status } {
+        let _ = call.id()
+        let _ = h.cancelled
+    }
+
+    fn cancel(mut h: Self, mut call: ServerCall, cause: CancelCause) {
+        let _ = call.id()
+        if cause is .DeadlineExceeded { h.cancelled += 1 }
+    }
+}
+
+priv fn dc_open_channel(port: u16) -> Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { Status } {
+    let cfg = ChannelConfig.cleartext("127.0.0.1", port)?
+        .with_private_ips()
+        .with_connect_timeout_ms(2_000)
+    Channel.open(move cfg)?
+}
+
+priv fn dc_server_call(stream: u32, deadline: Option<u64>) -> ServerCall {
+    ServerCall.new(
+        stream,
+        "/dc/call",
+        Metadata.new(),
+        Compression.Identity,
+        deadline,
+        EnvelopeLimits.default(),
+        RequestState.HalfClosed,
+    )
+}
+
+priv fn dc_server_body(mut conn: ServerConnection<DcService>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    assert conn.active_deadlines == 0 && conn.earliest_deadline == std.u64.MAX && conn.earliest_exact
+    assert server_poll_deadline<DcService>(mut conn, 500u64, 100u64) == 500u64
+
+    // Pushing .None and higher deadlines leaves the exact minimum untouched; lower updates it.
+    server_retire_call<DcService>(mut conn, dc_server_call(1u32, .None))
+    assert conn.active_deadlines == 0 && conn.earliest_deadline == std.u64.MAX && conn.earliest_exact
+    server_retire_call<DcService>(mut conn, dc_server_call(3u32, .Some(500u64)))
+    assert conn.active_deadlines == 1 && conn.earliest_deadline == 500u64 && conn.earliest_exact
+    server_retire_call<DcService>(mut conn, dc_server_call(5u32, .Some(800u64)))
+    assert conn.active_deadlines == 2 && conn.earliest_deadline == 500u64 && conn.earliest_exact
+    server_retire_call<DcService>(mut conn, dc_server_call(7u32, .Some(200u64)))
+    assert conn.active_deadlines == 3 && conn.earliest_deadline == 200u64 && conn.earliest_exact
+
+    // Removing a non-min keeps exactness; removing the min keeps it as a lazy lower bound.
+    assert server_take_call<DcService>(mut conn, 5u32) is .Some(_)
+    assert conn.earliest_deadline == 200u64 && conn.earliest_exact
+    assert server_take_call<DcService>(mut conn, 7u32) is .Some(_)
+    assert conn.earliest_deadline == 200u64 && !conn.earliest_exact
+
+    // Checks below the lower bound skip scanning (earliest_exact stays false).
+    server_expire_due<DcService>(mut conn, 150u64)
+    assert !conn.earliest_exact && conn.earliest_deadline == 200u64 && conn.handler.cancelled == 0
+    assert server_poll_deadline<DcService>(mut conn, 180u64, 150u64) == 180u64
+    assert !conn.earliest_exact
+
+    // expire_due past the stale lower bound recomputes the exact next minimum without spurious cancel.
+    server_expire_due<DcService>(mut conn, 300u64)
+    assert conn.earliest_deadline == 500u64 && conn.earliest_exact && conn.handler.cancelled == 0
+
+    // Removing the last timed call resets to MAX and exact.
+    assert server_take_call<DcService>(mut conn, 3u32) is .Some(_)
+    assert conn.active_deadlines == 0 && conn.earliest_deadline == std.u64.MAX && conn.earliest_exact
+
+    // Tied minimums, poll-deadline recompute, expiration, and saturated std.u64.MAX deadlines.
+    server_retire_call<DcService>(mut conn, dc_server_call(11u32, .Some(400u64)))
+    server_retire_call<DcService>(mut conn, dc_server_call(13u32, .Some(100u64)))
+    server_retire_call<DcService>(mut conn, dc_server_call(15u32, .Some(100u64)))
+    server_retire_call<DcService>(mut conn, dc_server_call(17u32, .Some(std.u64.MAX)))
+    assert conn.earliest_deadline == 100u64 && conn.earliest_exact
+    assert server_take_call<DcService>(mut conn, 13u32) is .Some(_)
+    assert conn.earliest_deadline == 100u64 && !conn.earliest_exact
+    assert server_poll_deadline<DcService>(mut conn, 900u64, 50u64) == 100u64
+    assert conn.earliest_exact
+
+    server_retire_call<DcService>(mut conn, dc_server_call(19u32, .Some(60u64)))
+    assert conn.earliest_deadline == 60u64 && conn.earliest_exact
+    server_expire_due<DcService>(mut conn, 100u64)
+    assert conn.handler.cancelled == 2 && conn.active_deadlines == 2
+    assert conn.earliest_deadline == 400u64 && conn.earliest_exact
+
+    assert server_take_call<DcService>(mut conn, 11u32) is .Some(_)
+    assert conn.active_deadlines == 1 && conn.earliest_deadline == 400u64 && !conn.earliest_exact
+    assert server_poll_deadline<DcService>(mut conn, std.u64.MAX, 100u64) == std.u64.MAX
+    assert conn.earliest_deadline == std.u64.MAX && conn.earliest_exact
+    server_expire_due<DcService>(mut conn, std.u64.MAX - 1u64)
+    assert conn.handler.cancelled == 2
+    server_expire_due<DcService>(mut conn, std.u64.MAX)
+    assert conn.handler.cancelled == 3 && conn.active_deadlines == 0
+    assert conn.earliest_deadline == std.u64.MAX && conn.earliest_exact
+
+    // Pushing a call equal to an inexact lower bound restores exactness immediately.
+    server_retire_call<DcService>(mut conn, dc_server_call(21u32, .Some(200u64)))
+    server_retire_call<DcService>(mut conn, dc_server_call(23u32, .Some(500u64)))
+    assert server_take_call<DcService>(mut conn, 21u32) is .Some(_)
+    assert !conn.earliest_exact
+    server_retire_call<DcService>(mut conn, dc_server_call(25u32, .Some(200u64)))
+    assert conn.earliest_deadline == 200u64 && conn.earliest_exact
+
+    server_disconnect<DcService>(mut conn)
+    assert conn.active_deadlines == 0 && conn.earliest_deadline == std.u64.MAX && conn.earliest_exact
+}
+
+priv fn dc_channel_body(mut ch: Channel)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let lim = EnvelopeLimits.default()
+    assert ch.active_deadlines == 0 && ch.earliest_deadline == std.u64.MAX && ch.earliest_exact
+    assert channel_earliest_deadline(ch, 900u64) == 900u64
+
+    let _ = channel_push_call(mut ch, CallState.new(1u32, std.u64.MAX, Compression.Identity, lim, 8, 1024))
+    assert ch.active_deadlines == 0 && ch.earliest_deadline == std.u64.MAX && ch.earliest_exact
+    let _ = channel_push_call(mut ch, CallState.new(3u32, 500u64, Compression.Identity, lim, 8, 1024))
+    let _ = channel_push_call(mut ch, CallState.new(5u32, 900u64, Compression.Identity, lim, 8, 1024))
+    let _ = channel_push_call(mut ch, CallState.new(7u32, 200u64, Compression.Identity, lim, 8, 1024))
+    assert ch.active_deadlines == 3 && ch.earliest_deadline == 200u64 && ch.earliest_exact
+
+    // Removing a non-min keeps exactness; removing the min retains a lazy lower bound.
+    let .Some(idx5) = channel_find(ch, 5u32) else { assert false; return }
+    assert channel_take_call_at(mut ch, idx5) is .Some(_)
+    assert ch.earliest_deadline == 200u64 && ch.earliest_exact
+    let .Some(idx7) = channel_find(ch, 7u32) else { assert false; return }
+    assert channel_take_call_at(mut ch, idx7) is .Some(_)
+    assert ch.earliest_deadline == 200u64 && !ch.earliest_exact
+
+    // Queries below the lower bound skip scanning.
+    channel_expire_due(mut ch, 150u64)
+    assert !ch.earliest_exact && ch.earliest_deadline == 200u64
+    assert channel_earliest_deadline_mut(mut ch, 180u64) == 180u64
+    assert !ch.earliest_exact
+
+    // Immutable lookup returns exact value without mutating; mutable lookup caches it.
+    assert channel_earliest_deadline(ch, 999u64) == 500u64
+    assert !ch.earliest_exact
+    assert channel_earliest_deadline_mut(mut ch, 999u64) == 500u64
+    assert ch.earliest_deadline == 500u64 && ch.earliest_exact
+
+    // Finishing the minimum call in-place invalidates exactness; releasing it later does not.
+    let _ = channel_push_call(mut ch, CallState.new(9u32, 300u64, Compression.Identity, lim, 8, 1024))
+    assert ch.earliest_deadline == 300u64 && ch.earliest_exact
+    Channel.cancel(mut ch, CallReceiver { stream: 9u32, nonce: ch.nonce })
+    assert ch.active_deadlines == 2 && ch.earliest_deadline == 300u64 && !ch.earliest_exact
+    assert channel_earliest_deadline(ch, 999u64) == 500u64
+    assert channel_earliest_deadline_mut(mut ch, 999u64) == 500u64
+    assert ch.earliest_deadline == 500u64 && ch.earliest_exact
+    let .Some(idx9) = channel_find(ch, 9u32) else { assert false; return }
+    assert channel_take_call_at(mut ch, idx9) is .Some(_)
+    assert ch.active_deadlines == 1 && ch.earliest_deadline == 500u64 && ch.earliest_exact
+
+    // Expiration advances the exact minimum across unfinished calls only; MAX means no deadline.
+    let _ = channel_push_call(mut ch, CallState.new(11u32, 400u64, Compression.Identity, lim, 8, 1024))
+    let _ = channel_push_call(mut ch, CallState.new(13u32, 700u64, Compression.Identity, lim, 8, 1024))
+    assert ch.earliest_deadline == 400u64 && ch.earliest_exact
+    channel_expire_due(mut ch, 500u64)
+    assert ch.earliest_deadline == 700u64 && ch.earliest_exact
+    let .Some(idx3) = channel_find(ch, 3u32) else { assert false; return }
+    let .Some(idx11) = channel_find(ch, 11u32) else { assert false; return }
+    let .Some(idx13) = channel_find(ch, 13u32) else { assert false; return }
+    assert ch.calls[idx3].is_finished() && ch.calls[idx11].is_finished() && !ch.calls[idx13].is_finished()
+    channel_expire_due(mut ch, 600u64)
+    assert !ch.calls[idx13].is_finished() && ch.earliest_deadline == 700u64 && ch.earliest_exact
+    channel_expire_due(mut ch, 700u64)
+    assert ch.calls[idx13].is_finished() && ch.earliest_deadline == std.u64.MAX && ch.earliest_exact
+    channel_expire_due(mut ch, std.u64.MAX)
+    assert ch.earliest_deadline == std.u64.MAX && ch.earliest_exact
+
+    dc_drain_channel(mut ch)
+    dc_channel_release_and_abort(mut ch)
+}
+
+priv fn dc_drain_channel(mut ch: Channel) {
+    while ch.calls.len() > 0 {
+        let _ = channel_take_call_at(mut ch, ch.calls.len() - 1)
+    }
+    assert ch.active_deadlines == 0 && ch.earliest_deadline == std.u64.MAX && ch.earliest_exact
+}
+
+priv fn dc_channel_release_and_abort(mut ch: Channel)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let lim = EnvelopeLimits.default()
+
+    // (a) Channel.release on an unfinished min-deadline call with an active timed sibling.
+    let _ = channel_push_call(mut ch, CallState.new(15u32, 600u64, Compression.Identity, lim, 8, 1024))
+    let _ = channel_push_call(mut ch, CallState.new(17u32, 200u64, Compression.Identity, lim, 8, 1024))
+    assert ch.active_deadlines == 2 && ch.earliest_deadline == 200u64 && ch.earliest_exact
+    Channel.release(mut ch, CallReceiver { stream: 17u32, nonce: ch.nonce })
+    assert ch.active_deadlines == 1 && !ch.earliest_exact
+    assert channel_earliest_deadline(ch, std.u64.MAX) == 600u64
+    assert !ch.earliest_exact
+    assert channel_earliest_deadline_mut(mut ch, std.u64.MAX) == 600u64
+    assert ch.earliest_deadline == 600u64 && ch.earliest_exact
+    dc_drain_channel(mut ch)
+
+    // (b) Channel.release on an unfinished min-deadline call with an already-finished timed sibling.
+    let _ = channel_push_call(mut ch, CallState.new(19u32, 600u64, Compression.Identity, lim, 8, 1024))
+    let _ = channel_push_call(mut ch, CallState.new(21u32, 200u64, Compression.Identity, lim, 8, 1024))
+    Channel.cancel(mut ch, CallReceiver { stream: 19u32, nonce: ch.nonce })
+    assert ch.active_deadlines == 2 && ch.earliest_deadline == 200u64 && ch.earliest_exact
+    Channel.release(mut ch, CallReceiver { stream: 21u32, nonce: ch.nonce })
+    assert ch.active_deadlines == 1 && !ch.earliest_exact
+    assert channel_earliest_deadline(ch, std.u64.MAX) == std.u64.MAX
+    assert !ch.earliest_exact
+    assert channel_earliest_deadline_mut(mut ch, std.u64.MAX) == std.u64.MAX
+    assert ch.earliest_deadline == std.u64.MAX && ch.earliest_exact
+    dc_drain_channel(mut ch)
+
+    // (c) Channel.release on an unfinished min-deadline call when it is the sole timed call.
+    let _ = channel_push_call(mut ch, CallState.new(23u32, std.u64.MAX, Compression.Identity, lim, 8, 1024))
+    let _ = channel_push_call(mut ch, CallState.new(25u32, 200u64, Compression.Identity, lim, 8, 1024))
+    assert ch.active_deadlines == 1 && ch.earliest_deadline == 200u64 && ch.earliest_exact
+    Channel.release(mut ch, CallReceiver { stream: 25u32, nonce: ch.nonce })
+    assert ch.active_deadlines == 0 && ch.earliest_deadline == std.u64.MAX && ch.earliest_exact
+    assert channel_earliest_deadline(ch, std.u64.MAX) == std.u64.MAX
+    assert channel_earliest_deadline_mut(mut ch, std.u64.MAX) == std.u64.MAX
+    dc_drain_channel(mut ch)
+
+    // channel_fail_call and channel_abort_call on a min-deadline call invalidate the cached min.
+    let _ = channel_push_call(mut ch, CallState.new(27u32, 800u64, Compression.Identity, lim, 8, 1024))
+    let _ = channel_push_call(mut ch, CallState.new(29u32, 400u64, Compression.Identity, lim, 8, 1024))
+    let _ = channel_push_call(mut ch, CallState.new(31u32, 200u64, Compression.Identity, lim, 8, 1024))
+    assert ch.earliest_deadline == 200u64 && ch.earliest_exact
+    let .Some(idx31) = channel_find(ch, 31u32) else { assert false; return }
+    channel_fail_call(mut ch, idx31, Status.internal("fail min"))
+    assert !ch.earliest_exact
+    assert channel_earliest_deadline(ch, std.u64.MAX) == 400u64
+    assert channel_earliest_deadline_mut(mut ch, std.u64.MAX) == 400u64
+    assert ch.earliest_deadline == 400u64 && ch.earliest_exact
+    let .Some(idx29) = channel_find(ch, 29u32) else { assert false; return }
+    channel_abort_call(mut ch, idx29, Status.internal("abort min"))
+    assert !ch.earliest_exact
+    assert channel_earliest_deadline(ch, std.u64.MAX) == 800u64
+    assert channel_earliest_deadline_mut(mut ch, std.u64.MAX) == 800u64
+    assert ch.earliest_deadline == 800u64 && ch.earliest_exact
+
+    // channel_abort_call after feed_data already marked .Finished on queue_exceeded.
+    let _ = channel_push_call(mut ch, CallState.new(33u32, 300u64, Compression.Identity, lim, 1, 1024))
+    assert ch.earliest_deadline == 300u64 && ch.earliest_exact
+    let .Some(idx33) = channel_find(ch, 33u32) else { assert false; return }
+    let overflow_err: Option<Status> = try {
+        let head = ResponseHead {
+            http_status: 200u16,
+            content_type: ContentType.GrpcProto,
+            encoding: Compression.Identity,
+            metadata: Metadata.new(),
+        }
+        ch.calls[idx33].apply_initial_headers(move head)?
+        let a = frame_message(b"one", Compression.Identity, lim)?
+        let b = frame_message(b"two", Compression.Identity, lim)?
+        let chunk: Vec<u8> = []
+        chunk.push_bytes(a.view_of())
+        chunk.push_bytes(b.view_of())
+        ch.calls[idx33].feed_data(chunk.view_of())?
+        .None
+    } catch { e => .Some(e) }
+    let .Some(err) = overflow_err else { assert false; return }
+    assert err.code is .ResourceExhausted && ch.calls[idx33].is_finished() && ch.earliest_exact
+    channel_abort_call(mut ch, idx33, err)
+    assert !ch.earliest_exact
+    assert channel_earliest_deadline(ch, std.u64.MAX) == 800u64
+    assert channel_earliest_deadline_mut(mut ch, std.u64.MAX) == 800u64
+    assert ch.earliest_deadline == 800u64 && ch.earliest_exact
+    dc_drain_channel(mut ch)
+}
+
+test "server and channel lazy earliest_deadline cache stays exact across push remove cancel and expire" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let ch: Channel = dc_open_channel(port)?
+        let peer_res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.accept(listener)?)
+        } catch { e => .Err(e) }
+        let peer: std.os.Fd = match move peer_res {
+            .Ok(fd) => fd,
+            .Err(e) => { Channel.close(move ch); fail e },
+        }
+        dc_channel_body(mut ch)
+        let sock_res: Result<http.H2Socket, http.FetchError> = try {
+            .Ok(http.H2Socket.accept(move peer, http.H2Config.streaming())?)
+        } catch { e => .Err(e) }
+        let socket: http.H2Socket = match move sock_res {
+            .Ok(s) => s,
+            .Err(e) => { Channel.close(move ch); fail e },
+        }
+        let conn = ServerConnection.new(move socket, DcService {})
+        dc_server_body(mut conn)
+            // Verify early_ids / early_pos stay synchronized across retire, swap-remove, cleanup, and disconnect.
+    let ec1 = ServerCall.new(101u32, "/dc/e", Metadata.new(), Compression.Identity, .None, EnvelopeLimits.default(), RequestState.Open)
+    ec1.finish(Status.ok())
+    let ec2 = ServerCall.new(103u32, "/dc/e", Metadata.new(), Compression.Identity, .None, EnvelopeLimits.default(), RequestState.Open)
+    ec2.finish(Status.ok())
+    let ec3 = ServerCall.new(105u32, "/dc/e", Metadata.new(), Compression.Identity, .None, EnvelopeLimits.default(), RequestState.Open)
+    ec3.finish(Status.ok())
+    let oc = ServerCall.new(107u32, "/dc/o", Metadata.new(), Compression.Identity, .None, EnvelopeLimits.default(), RequestState.Open)
+    server_retire_call<DcService>(mut conn, move ec1)
+    server_retire_call<DcService>(mut conn, move oc)
+    server_retire_call<DcService>(mut conn, move ec2)
+    server_retire_call<DcService>(mut conn, move ec3)
+    assert conn.early_pending == 3 && conn.early_ids.len() == 3
+    assert server_take_call<DcService>(mut conn, 101u32) is .Some(_)
+    assert conn.early_pending == 2 && conn.early_ids.len() == 2
+    server_cleanup_early_responses<DcService>(mut conn)
+    assert conn.early_pending == 0 && conn.early_ids.len() == 0
+    assert server_take_call<DcService>(mut conn, 107u32) is .Some(_)
+    conn.close()
+        Channel.close(move ch)
+    }
+}

@@ -1,0 +1,2011 @@
+/// Cache-line-padded sharded concurrent keyed rate limiter (`ShardedKeyedLimiter<K>`).
+///
+/// For exact-GCRA-eligible rates on `u64` and inline `str` (`<= 55` bytes — covering IPv4/IPv6,
+/// UUIDs, tenant/account IDs, and short routes) keys, a 32-stripe thread-indexed reader-writer
+/// gate (`4 KiB` total) pairs with one contiguous flattened `Vec<Atomic<u64>>` fast table
+/// partitioned across shards:
+/// - Existing-key hits run lock-free on the calling thread's L1D-local reader stripe with a
+///   single per-entry `Atomic<u64>` GCRA CAS (zero `Mutex.with`, zero closure indirection, zero
+///   heap allocations, zero cross-core bouncing on the reader gate).
+/// - New-key inserts publish lock-free (`Release` key store paired with reader `Acquire` load)
+///   under the per-shard `Mutex` without quiescing readers.
+/// - Deletions (`remove`, `retain_recent`, `clear`, and horizon/reserve migration) quiesce active
+///   readers across the 32 stripes and compact with Knuth Algorithm R backward-shift deletion
+///   (zero tombstones, zero ABA).
+/// - Strings `> 55` bytes, sentinel `u64.MAX` keys, extreme timestamps (`> fast_max_now_ns`),
+///   pacing reservations/cancels, non-GCRA rates, and keys past the 75% shard load ceiling route
+///   cleanly to the per-shard `KeyedLimiter<K>` overflow map (lazily empty until spill).
+namespace ratelimit
+
+/// Number of thread-indexed cache-line-padded reader stripes (power of two; 32 * 128 B = 4 KiB).
+priv const RW_STRIPES: u64 = 32
+/// Upper 16 bits of each stripe hold the count of active quiescing writers (`+1` per writer).
+priv const RW_WRITER_INC: u32 = 0x0001_0000u32
+priv const RW_WRITER_MASK: u32 = 0xFFFF_0000u32
+/// Lower 16 bits of each stripe hold the count of active fast-path readers on that stripe.
+priv const RW_READER_MASK: u32 = 0x0000_FFFFu32
+/// Maximum byte length stored inline in a `str` fast-table slot (8 * u64 = 64 B: 1 len byte + 55 data bytes + 8 B TAT).
+priv const FAST_STR_MAX_LEN: u64 = 55
+/// Sentinel TAT ceiling never reached by a valid fast-table entry.
+priv const FAST_TAT_LIMIT: u64 = std.u64.MAX
+/// Fast-table mode constants.
+priv const SHARD_FAST_OFF: u8 = 0
+priv const SHARD_FAST_NS: u8 = 1
+priv const SHARD_FAST_SCALED: u8 = 2
+/// Maximum reduced numerator supported in exact scaled-tick fast mode.
+priv const SHARD_MAX_EXACT_SCALE: u64 = 1024
+
+/// Inline 56-byte injective encoding of a `str` of length `0..=55` (`k0 != 0`; `k0 == 0` iff `len > 55`).
+@derive(Copy)
+priv struct EncStr {
+    priv k0: u64,
+    priv k1: u64,
+    priv k2: u64,
+    priv k3: u64,
+    priv k4: u64,
+    priv k5: u64,
+    priv k6: u64,
+}
+
+/// Heap-indirected shard handle (24 bytes) holding one [[KeyedLimiter]].
+pub struct Shard<K> {
+    priv inner: Vec<KeyedLimiter<K>>,
+}
+
+/// Attempts to consume `1` token for `key` inside `shard`.
+@inline
+pub fn Shard.allow<K: Eq + Hash + Clone>(mut shard: Shard<K>, key: K, now_ns: u64) -> bool fails { Error } {
+    shard.inner[0].allow(key, now_ns)?
+}
+
+/// Attempts to consume `weight` tokens for `key` inside `shard`.
+@inline
+pub fn Shard.allow_n<K: Eq + Hash + Clone>(mut shard: Shard<K>, key: K, now_ns: u64, weight: u64) -> bool fails { Error } {
+    shard.inner[0].allow_n(key, now_ns, weight)?
+}
+
+/// Checks and consumes `1` token for `key` inside `shard`.
+@inline
+pub fn Shard.check<K: Eq + Hash + Clone>(mut shard: Shard<K>, key: K, now_ns: u64) -> Decision fails { Error } {
+    shard.inner[0].check(key, now_ns)?
+}
+
+/// Checks and consumes `weight` tokens for `key` inside `shard`.
+@inline
+pub fn Shard.check_n<K: Eq + Hash + Clone>(mut shard: Shard<K>, key: K, now_ns: u64, weight: u64) -> Decision fails { Error } {
+    shard.inner[0].check_n(key, now_ns, weight)?
+}
+
+/// Reserves `1` token for `key` inside `shard`.
+@inline
+pub fn Shard.reserve<K: Eq + Hash + Clone>(mut shard: Shard<K>, key: K, now_ns: u64, max_wait_ns: u64) -> ReserveDecision fails { Error } {
+    shard.inner[0].reserve(key, now_ns, max_wait_ns)?
+}
+
+/// Reserves `weight` tokens for `key` inside `shard`.
+@inline
+pub fn Shard.reserve_n<K: Eq + Hash + Clone>(mut shard: Shard<K>, key: K, now_ns: u64, weight: u64, max_wait_ns: u64) -> ReserveDecision fails { Error } {
+    shard.inner[0].reserve_n(key, now_ns, weight, max_wait_ns)?
+}
+
+/// Cancels a reservation for `key` inside `shard`.
+@inline
+pub fn Shard.cancel<K: Eq + Hash>(mut shard: Shard<K>, key: K, now_ns: u64, reservation: Reservation) {
+    shard.inner[0].cancel(key, now_ns, reservation)
+}
+
+/// Returns whole tokens currently available for `key` inside `shard`.
+@inline
+pub fn Shard.available_tokens<K: Eq + Hash>(shard: Shard<K>, key: K, now_ns: u64) -> u64 {
+    shard.inner[0].available_tokens(key, now_ns)
+}
+
+/// Evicts idle buckets inside `shard`.
+@inline
+pub fn Shard.retain_recent<K: Eq + Hash>(mut shard: Shard<K>, now_ns: u64) -> u64 {
+    shard.inner[0].retain_recent(now_ns)
+}
+
+/// Removes `key` from `shard`.
+@inline
+pub fn Shard.remove<K: Eq + Hash>(mut shard: Shard<K>, key: K) -> bool {
+    shard.inner[0].remove(key)
+}
+
+/// Clears all entries in `shard`.
+@inline
+pub fn Shard.clear<K>(mut shard: Shard<K>) {
+    shard.inner[0].clear()
+}
+
+/// Returns the number of tracked keys in `shard`.
+@inline
+pub fn Shard.len<K>(shard: Shard<K>) -> u64 {
+    shard.inner[0].len()
+}
+
+/// Per-shard live-entry count cell for the flattened fast table (mutated only under shard mutex).
+priv struct CountCell {
+    priv count: std.sync.Atomic<u64>,
+}
+
+/// Concurrent per-key rate limiter sharded across power-of-two cache-line-padded shards
+/// (structurally linear, `Portable + Shareable`).
+///
+/// - For `u64` and `str` keys, direct methods (`allow_u64`, `check_u64`, `check_u64_n`,
+///   `reserve_u64`, `reserve_u64_n`, `cancel_u64`, `retain_recent_u64`, `remove_u64`,
+///   `available_tokens_u64`, and the matching `*_str` family) use a 32-stripe thread-indexed
+///   reader-writer gate and flattened open-addressed `Vec<Atomic<u64>>` fast table on
+///   existing-key hits (`u64 != u64.MAX`, `str.len <= 55`), with exact per-shard
+///   `Mutex<Shard<K>>` fallback for misses, overflow, pacing/cancel, longer strings (`> 55` B),
+///   and extreme timestamps.
+/// - For any other concrete `K: Eq + Hash + Clone + Portable`, borrow the key's shard mutex with
+///   [[ShardedKeyedLimiter.shard_for]] (or [[ShardedKeyedLimiter.shard_at]]) and run
+///   `std.sync.Mutex.with` directly.
+///
+/// Because `ShardedKeyedLimiter` owns `std.sync.Mutex` shards, it is structurally linear and must
+/// be disposed with [[ShardedKeyedLimiter.release]] (or `Shared.release_with(..., |move s| s.release())`).
+pub struct ShardedKeyedLimiter<K> {
+    priv config: KeyedConfig,
+    priv params: RateParams,
+    priv shard_mask: u64,
+    priv fast_mode: u8,
+    priv fast_step_ticks: u64,
+    priv fast_burst_ticks: u64,
+    priv fast_max_debt_one: u64,
+    priv fast_scale: u64,
+    priv fast_max_now_ns: u64,
+    priv shard_words_shift: u64,
+    priv words_per_shard: u64,
+    priv u64_slot_mask: u64,
+    priv u64_max_load: u64,
+    priv str_slot_mask: u64,
+    priv str_max_load: u64,
+    priv rw_stripes: Vec<std.sync.CachePadded<std.sync.Atomic<u32>>>,
+    priv fast_words: Vec<std.sync.Atomic<u64>>,
+    priv fast_counts: Vec<CountCell>,
+    priv shards: Vec<std.sync.CachePadded<std.sync.Mutex<Shard<K>>>>,
+    priv live_keys: std.sync.CachePadded<std.sync.Atomic<u64>>,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn shard_index<K: Hash>(key: K, mask: u64) -> u64 {
+    let h: u64 = std.Hash.hash(key)
+    let mixed: u64 = h.wrapping_mul(0xd134_2543_de82_ef95u64)
+    (mixed >> 32) & mask
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn shard_index_u64(key: u64, mask: u64) -> u64 {
+    let mixed: u64 = key.wrapping_mul(0xd134_2543_de82_ef95u64)
+    (mixed >> 32) & mask
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn u64_slot_home(key: u64, mask: u64) -> u64 {
+    let mixed: u64 = key.wrapping_mul(0xd134_2543_de82_ef95u64)
+    (mixed >> 48) & mask
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn str_slot_home(e: EncStr, mask: u64) -> u64 {
+    let n: u64 = (e.k0 & 0xff) - 1
+    let x: u64 = if n <= 15 {
+        e.k0 ^ e.k1.rotate_left(13)
+    } else if n <= 23 {
+        e.k0 ^ e.k1.rotate_left(13) ^ e.k2.rotate_left(26)
+    } else {
+        e.k0 ^ e.k1.rotate_left(13) ^ e.k2.rotate_left(26) ^ e.k3.rotate_left(39)
+            ^ e.k4.rotate_left(52) ^ e.k5.rotate_left(7) ^ e.k6.rotate_left(21)
+    }
+    (x.wrapping_mul(0xd134_2543_de82_ef95u64) >> 48) & mask
+}
+
+/// Encodes any `str` of length `0..=55` bytes injectively into 7 `u64` words (`k0 != 0`) with
+/// zero heap allocations and zero calls. Returns `k0 == 0` when `key.len > 55`.
+@inline(always)
+@overflow(wrap)
+priv fn encode_inline_str(key: str) -> EncStr {
+    let n: u64 = key.len
+    if n > FAST_STR_MAX_LEN {
+        return EncStr { k0: 0, k1: 0, k2: 0, k3: 0, k4: 0, k5: 0, k6: 0 }
+    }
+    if n >= 8 {
+        let k0: u64 = (n + 1) | (std.bytes.load_u64_le(key, 0) << 8)
+        if n <= 15 {
+            let k1: u64 = std.bytes.load_u64_le(key, n - 8) >> ((15 - n) << 3)
+            return EncStr { k0, k1, k2: 0, k3: 0, k4: 0, k5: 0, k6: 0 }
+        }
+        let k1: u64 = std.bytes.load_u64_le(key, 7)
+        if n <= 23 {
+            let k2: u64 = std.bytes.load_u64_le(key, n - 8) >> ((23 - n) << 3)
+            return EncStr { k0, k1, k2, k3: 0, k4: 0, k5: 0, k6: 0 }
+        }
+        let k2: u64 = std.bytes.load_u64_le(key, 15)
+        if n <= 31 {
+            let k3: u64 = std.bytes.load_u64_le(key, n - 8) >> ((31 - n) << 3)
+            return EncStr { k0, k1, k2, k3, k4: 0, k5: 0, k6: 0 }
+        }
+        let k3: u64 = std.bytes.load_u64_le(key, 23)
+        if n <= 39 {
+            let k4: u64 = std.bytes.load_u64_le(key, n - 8) >> ((39 - n) << 3)
+            return EncStr { k0, k1, k2, k3, k4, k5: 0, k6: 0 }
+        }
+        let k4: u64 = std.bytes.load_u64_le(key, 31)
+        if n <= 47 {
+            let k5: u64 = std.bytes.load_u64_le(key, n - 8) >> ((47 - n) << 3)
+            return EncStr { k0, k1, k2, k3, k4, k5, k6: 0 }
+        }
+        let k5: u64 = std.bytes.load_u64_le(key, 39)
+        let k6: u64 = std.bytes.load_u64_le(key, n - 8) >> ((55 - n) << 3)
+        return EncStr { k0, k1, k2, k3, k4, k5, k6 }
+    }
+    let k0: u64 = n + 1
+    if n >= 4 {
+        let lo: u64 = std.bytes.load_u32_le(key, 0).to_u64()
+        let hi: u64 = std.bytes.load_u32_le(key, n - 4).to_u64()
+        let body: u64 = lo | (hi << ((n - 4) << 3))
+        return EncStr { k0: k0 | (body << 8), k1: 0, k2: 0, k3: 0, k4: 0, k5: 0, k6: 0 }
+    }
+    if n == 0 {
+        return EncStr { k0: 1, k1: 0, k2: 0, k3: 0, k4: 0, k5: 0, k6: 0 }
+    }
+    if n == 1 {
+        return EncStr { k0: k0 | (key.byte(0).to_u64() << 8), k1: 0, k2: 0, k3: 0, k4: 0, k5: 0, k6: 0 }
+    }
+    if n == 2 {
+        return EncStr {
+            k0: k0 | (key.byte(0).to_u64() << 8) | (key.byte(1).to_u64() << 16),
+            k1: 0, k2: 0, k3: 0, k4: 0, k5: 0, k6: 0,
+        }
+    }
+    EncStr {
+        k0: k0 | (key.byte(0).to_u64() << 8) | (key.byte(1).to_u64() << 16) | (key.byte(2).to_u64() << 24),
+        k1: 0, k2: 0, k3: 0, k4: 0, k5: 0, k6: 0,
+    }
+}
+
+/// Checks whether the remaining words `words[base_w + 1 .. +7]` match `e` after `w0 == e.k0`.
+/// Short strings (`<= 15` B) check only `w1` without touching `w2..w6`.
+@inline(always)
+@overflow(wrap)
+priv fn fast_str_tail_matches(words: [std.sync.Atomic<u64>], base_w: u64, e: EncStr) -> bool {
+    let n: u64 = (e.k0 & 0xff) - 1
+    if n <= 7 {
+        return true
+    }
+    if std.sync.Atomic.load<u64>(words[base_w + 1], std.sync.Ordering.Relaxed) != e.k1 {
+        return false
+    }
+    if n <= 15 {
+        return true
+    }
+    if std.sync.Atomic.load<u64>(words[base_w + 2], std.sync.Ordering.Relaxed) != e.k2 {
+        return false
+    }
+    if n <= 23 {
+        return true
+    }
+    let diff: u64 = (std.sync.Atomic.load<u64>(words[base_w + 3], std.sync.Ordering.Relaxed) ^ e.k3)
+        | (std.sync.Atomic.load<u64>(words[base_w + 4], std.sync.Ordering.Relaxed) ^ e.k4)
+        | (std.sync.Atomic.load<u64>(words[base_w + 5], std.sync.Ordering.Relaxed) ^ e.k5)
+        | (std.sync.Atomic.load<u64>(words[base_w + 6], std.sync.Ordering.Relaxed) ^ e.k6)
+    diff == 0
+}
+
+/// Maps the calling thread to its L1D-local reader stripe (`0..31`).
+@inline(always)
+@overflow(wrap)
+priv fn rw_thread_stripe() -> u64 {
+    (std.perf.thread_id().wrapping_mul(0x9e37_79b9_7f4a_7c15u64)) >> 59
+}
+
+@inline(always)
+priv fn rw_try_read_enter(rw: std.sync.Atomic<u32>) -> bool {
+    if (std.sync.Atomic.load<u32>(rw, std.sync.Ordering.Relaxed) & RW_WRITER_MASK) != 0u32 {
+        return false
+    }
+    let prev: u32 = std.sync.Atomic.fetch_add<u32>(rw, 1u32, std.sync.Ordering.Acquire)
+    if (prev & RW_WRITER_MASK) == 0u32 {
+        return true
+    }
+    let _ = std.sync.Atomic.fetch_sub<u32>(rw, 1u32, std.sync.Ordering.Release)
+    false
+}
+
+@inline(always)
+priv fn rw_read_exit(rw: std.sync.Atomic<u32>) {
+    let _ = std.sync.Atomic.fetch_sub<u32>(rw, 1u32, std.sync.Ordering.Release)
+}
+
+@inline(always)
+priv fn rw_stripe_mark_writer(rw: std.sync.Atomic<u32>) {
+    let _ = std.sync.Atomic.fetch_add<u32>(rw, RW_WRITER_INC, std.sync.Ordering.AcqRel)
+}
+
+@inline(always)
+priv fn rw_stripe_wait_readers(rw: std.sync.Atomic<u32>) {
+    while (std.sync.Atomic.load<u32>(rw, std.sync.Ordering.Acquire) & RW_READER_MASK) != 0u32 {
+    }
+}
+
+@inline(always)
+priv fn rw_stripe_unmark_writer(rw: std.sync.Atomic<u32>) {
+    let _ = std.sync.Atomic.fetch_sub<u32>(rw, RW_WRITER_INC, std.sync.Ordering.Release)
+}
+
+priv fn rw_write_quiesce(stripes: Vec<std.sync.CachePadded<std.sync.Atomic<u32>>>) {
+    for s: u64 in 0..RW_STRIPES {
+        rw_stripe_mark_writer(stripes[s].value)
+    }
+    for s: u64 in 0..RW_STRIPES {
+        rw_stripe_wait_readers(stripes[s].value)
+    }
+}
+
+priv fn rw_write_release(stripes: Vec<std.sync.CachePadded<std.sync.Atomic<u32>>>) {
+    for s: u64 in 0..RW_STRIPES {
+        rw_stripe_unmark_writer(stripes[s].value)
+    }
+}
+
+@inline(always)
+priv fn count_load(c: CountCell, order: std.sync.Ordering) -> u64 {
+    std.sync.Atomic.load<u64>(c.count, order)
+}
+
+@inline(always)
+priv fn count_store(c: CountCell, val: u64, order: std.sync.Ordering) {
+    std.sync.Atomic.store<u64>(c.count, val, order)
+}
+
+priv fn sharded_compute_fast_params(config: KeyedConfig) -> (u8, u64, u64, u64, u64, u64) {
+    let r: Rate = config.rate
+    let b: u64 = config.burst
+    if !r.is_finite_positive() || b == 0 {
+        return (SHARD_FAST_OFF, 0, 0, 0, 1, 0)
+    }
+    if r.num == 1 {
+        let w: std.u64.Wide = b.mul_wide(r.den)
+        if w.hi == 0 && w.lo < FAST_TAT_LIMIT - 1 {
+            let max_one: u64 = w.lo - r.den
+            let max_now: u64 = (FAST_TAT_LIMIT - 1) - w.lo
+            return (SHARD_FAST_NS, r.den, w.lo, max_one, 1, max_now)
+        }
+        return (SHARD_FAST_OFF, 0, 0, 0, 1, 0)
+    }
+    if r.num <= SHARD_MAX_EXACT_SCALE {
+        let w: std.u64.Wide = b.mul_wide(r.den)
+        if w.hi == 0 && w.lo < FAST_TAT_LIMIT - 1 {
+            let max_one: u64 = w.lo - r.den
+            let max_now: u64 = ((FAST_TAT_LIMIT - 1) - w.lo) / r.num
+            return (SHARD_FAST_SCALED, r.den, w.lo, max_one, r.num, max_now)
+        }
+    }
+    (SHARD_FAST_OFF, 0, 0, 0, 1, 0)
+}
+
+priv fn next_pow2_shift(n: u64, lo: u64, lo_shift: u64, hi: u64) -> (u64, u64) {
+    let v: u64 = lo
+    let sh: u64 = lo_shift
+    while v < n && v < hi {
+        v = v << 1
+        sh += 1
+    }
+    (v, sh)
+}
+
+/// Ceiling division `ceil(n / d)` without `u64` overflow for any `d > 0`.
+@inline
+priv fn sharded_ceil_div_u64(n: u64, d: u64) -> u64 requires d > 0u64 {
+    if n == 0u64 { 0u64 } else { 1u64 + (n - 1u64) / d }
+}
+
+/// Computes `(words_per_shard, shift)` for `fast_words`. Uses `key_size_hint` (`size_of<K>()`)
+/// solely as a capacity-sizing hint so `u64` (2 words/slot) stays compact (`64 KiB` default)
+/// while `str` (8 words/slot, up to 55 B inline) fits ~1,536 keys in `128 KiB`.
+priv fn sharded_fast_words_geom(
+    cap: u64,
+    max_keys: u64,
+    n_shards: u64,
+    key_size_hint: u64,
+) -> (u64, u64) {
+    let target_total: u64 = if cap > 0 {
+        cap
+    } else if max_keys > 0 && max_keys < 1024 {
+        max_keys
+    } else {
+        1024
+    }
+    let per_shard: u64 = sharded_ceil_div_u64(target_total, n_shards)
+    if key_size_hint >= 16 {
+        // 8 words/slot for `str`: target <= 50% load (16 words/key), capped at 4096 words/shard.
+        next_pow2_shift(std.u64.saturating_mul(per_shard, 16u64), 64, 6, 4096)
+    } else {
+        // 2 words/slot for `u64`: target <= 50% load (4 words/key; 128 words/shard default = 64 KiB).
+        if per_shard <= 32 {
+            next_pow2_shift(std.u64.saturating_mul(per_shard, 8u64), 32, 5, 128)
+        } else {
+            next_pow2_shift(std.u64.saturating_mul(per_shard, 4u64), 128, 7, 4096)
+        }
+    }
+}
+
+/// Creates a new [[ShardedKeyedLimiter]] after validating `config`.
+pub fn ShardedKeyedLimiter.new<K: Eq + Hash + std.Portable>(
+    config: KeyedConfig,
+) -> ShardedKeyedLimiter<K> fails { Error } {
+    ShardedKeyedLimiter.with_capacity<K>(config, 0)?
+}
+
+/// Creates a new [[ShardedKeyedLimiter]] pre-sized for `cap` total keys distributed across shards.
+pub fn ShardedKeyedLimiter.with_capacity<K: Eq + Hash + std.Portable>(
+    config: KeyedConfig,
+    cap: u64,
+) -> ShardedKeyedLimiter<K> fails { Error } {
+    config.validate()?
+    let n_shards: u64 = resolved_shards(config)
+    let (fast_mode, fast_step, fast_burst, fast_max_one, fast_scale, fast_max_now):
+        (u8, u64, u64, u64, u64, u64) = sharded_compute_fast_params(config)
+    let (words_per_shard, shard_words_shift): (u64, u64) = if fast_mode != SHARD_FAST_OFF {
+        sharded_fast_words_geom(cap, config.max_keys, n_shards, std.mem.size_of<K>())
+    } else {
+        (0, 0)
+    }
+    let total_fast_words: u64 = n_shards * words_per_shard
+    let overflow_per_shard: u64 = if fast_mode != SHARD_FAST_OFF || cap == 0u64 {
+        0u64
+    } else {
+        sharded_ceil_div_u64(cap, n_shards)
+    }
+    let shard_cfg: KeyedConfig = KeyedConfig {
+        rate: config.rate,
+        burst: config.burst,
+        max_keys: 0,
+        shards: 0,
+    }
+    let rw_stripes: Vec<std.sync.CachePadded<std.sync.Atomic<u32>>> =
+        Vec.with_capacity<std.sync.CachePadded<std.sync.Atomic<u32>>>(RW_STRIPES)
+    for _: u64 in 0..RW_STRIPES {
+        rw_stripes.push(std.sync.CachePadded.new<std.sync.Atomic<u32>>(std.sync.Atomic.new<u32>(0u32)))
+    }
+    let fast_words: Vec<std.sync.Atomic<u64>> = std.Vec.zeroed_atomic_u64(total_fast_words)
+    let fast_counts: Vec<CountCell> = Vec.with_capacity<CountCell>(n_shards)
+    let shards: Vec<std.sync.CachePadded<std.sync.Mutex<Shard<K>>>> =
+        Vec.with_capacity<std.sync.CachePadded<std.sync.Mutex<Shard<K>>>>(n_shards)
+    for _: u64 in 0..n_shards {
+        fast_counts.push(CountCell { count: std.sync.Atomic.new<u64>(0u64) })
+        let box_vec: Vec<KeyedLimiter<K>> = Vec.with_capacity<KeyedLimiter<K>>(1)
+        box_vec.push(keyed_with_capacity_unchecked<K>(shard_cfg, overflow_per_shard))
+        shards.push(std.sync.CachePadded.new<std.sync.Mutex<Shard<K>>>(
+            std.sync.Mutex.new<Shard<K>>(Shard<K> { inner: move box_vec }),
+        ))
+    }
+    let u64_slots: u64 = words_per_shard >> 1
+    let str_slots: u64 = words_per_shard >> 3
+    let u64_slot_mask: u64 = if u64_slots > 0 { u64_slots - 1 } else { 0 }
+    let str_slot_mask: u64 = if str_slots > 0 { str_slots - 1 } else { 0 }
+    let u64_max_load: u64 = u64_slots - (u64_slots >> 2)
+    let str_max_load: u64 = str_slots - (str_slots >> 2)
+    ShardedKeyedLimiter<K> {
+        config,
+        params: rate_params_new(Config { rate: config.rate, burst: config.burst }),
+        shard_mask: n_shards - 1,
+        fast_mode,
+        fast_step_ticks: fast_step,
+        fast_burst_ticks: fast_burst,
+        fast_max_debt_one: fast_max_one,
+        fast_scale,
+        fast_max_now_ns: fast_max_now,
+        shard_words_shift,
+        words_per_shard,
+        u64_slot_mask,
+        u64_max_load,
+        str_slot_mask,
+        str_max_load,
+        rw_stripes,
+        fast_words,
+        fast_counts,
+        shards,
+        live_keys: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0)),
+    }
+}
+
+/// Consumes `lim` and releases every shard mutex cleanly.
+pub fn ShardedKeyedLimiter.release<K: std.Portable>(move lim: ShardedKeyedLimiter<K>) {
+    let ShardedKeyedLimiter { shards, .. } = move lim
+    for padded in move shards {
+        let m: std.sync.Mutex<Shard<K>> =
+            std.sync.CachePadded.into_inner<std.sync.Mutex<Shard<K>>>(move padded)
+        let _ = std.sync.Mutex.into_inner<Shard<K>>(move m)
+    }
+}
+
+/// Returns `lim`'s configuration.
+@inline
+pub fn ShardedKeyedLimiter.config<K>(lim: ShardedKeyedLimiter<K>) -> KeyedConfig {
+    lim.config
+}
+
+/// Returns the number of shards in `lim`.
+@inline
+pub fn ShardedKeyedLimiter.shard_count<K>(lim: ShardedKeyedLimiter<K>) -> u64 {
+    lim.shards.len()
+}
+
+/// Borrows the shard mutex responsible for `key` (for custom key types other than `u64`/`str`).
+@inline
+pub fn ShardedKeyedLimiter.shard_for<K: Hash + std.Portable>(
+    lim: ShardedKeyedLimiter<K>,
+    key: K,
+) -> view std.sync.Mutex<Shard<K>> from { lim } {
+    let si: u64 = shard_index<K>(key, lim.shard_mask)
+    lim.shards[si].value
+}
+
+/// Borrows shard `idx` (`idx < lim.shard_count()`).
+@inline
+pub fn ShardedKeyedLimiter.shard_at<K: std.Portable>(
+    lim: ShardedKeyedLimiter<K>,
+    idx: u64,
+) -> view std.sync.Mutex<Shard<K>> from { lim } {
+    lim.shards[idx].value
+}
+
+/// Returns the current number of tracked keys across all shards.
+pub fn ShardedKeyedLimiter.len<K: std.Portable>(lim: ShardedKeyedLimiter<K>) -> u64 {
+    if lim.config.max_keys > 0 {
+        return std.sync.Atomic.load<u64>(lim.live_keys.value, std.sync.Ordering.Acquire)
+    }
+    let total: u64 = 0
+    let n: u64 = lim.shards.len()
+    for i: u64 in 0..n {
+        total += count_load(lim.fast_counts[i], std.sync.Ordering.Acquire)
+        total += std.sync.Mutex.with<Shard<K>, u64>(
+            lim.shards[i].value,
+            |mut sh: Shard<K>| -> u64 { sh.inner[0].len() },
+        )
+    }
+    total
+}
+
+/// Clears all tracked buckets across every shard while retaining allocated capacities.
+pub fn ShardedKeyedLimiter.clear<K: std.Portable>(lim: ShardedKeyedLimiter<K>) {
+    let n: u64 = lim.shards.len()
+    let track: bool = lim.config.max_keys > 0
+    let has_fast: bool = lim.fast_mode != SHARD_FAST_OFF
+    let wps: u64 = lim.words_per_shard
+    let sh_shift: u64 = lim.shard_words_shift
+    for i: u64 in 0..n {
+        std.sync.Mutex.with<Shard<K>, ()>(
+            lim.shards[i].value,
+            |mut sh: Shard<K>| {
+                let ov_len: u64 = sh.inner[0].len()
+                sh.inner[0].clear()
+                let fast_len: u64 = 0
+                if has_fast {
+                    fast_len = count_load(lim.fast_counts[i], std.sync.Ordering.Relaxed)
+                    if fast_len > 0 {
+                        rw_write_quiesce(lim.rw_stripes)
+                        let words: [std.sync.Atomic<u64>] = lim.fast_words.view_of()
+                        let base_off: u64 = i << sh_shift
+                        for j: u64 in 0..wps {
+                            std.sync.Atomic.store<u64>(words[base_off + j], 0u64, std.sync.Ordering.Relaxed)
+                        }
+                        count_store(lim.fast_counts[i], 0u64, std.sync.Ordering.Release)
+                        rw_write_release(lim.rw_stripes)
+                    }
+                }
+                let removed: u64 = ov_len + fast_len
+                if track && removed > 0 {
+                    let _ = std.sync.Atomic.fetch_sub<u64>(lim.live_keys.value, removed, std.sync.Ordering.Release)
+                }
+            },
+        )
+    }
+}
+
+@inline
+priv fn try_claim_key_slot(counter: std.sync.Atomic<u64>, max_keys: u64) -> bool {
+    let cur: u64 = std.sync.Atomic.load<u64>(counter, std.sync.Ordering.Relaxed)
+    loop {
+        if cur >= max_keys {
+            return false
+        }
+        let (prev, won): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
+            counter,
+            cur,
+            cur + 1,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Relaxed,
+        )
+        if won {
+            return true
+        }
+        cur = prev
+    }
+}
+
+priv fn bucket_state_from_tat(tat_ticks: u64, scale: u64) -> BucketState {
+    if scale == 1 {
+        BucketState {
+            last_ns: 0,
+            debt_lo: tat_ticks,
+            debt_hi: 0,
+            debt_rem: 0,
+            last_event_ns: 0,
+        }
+    } else {
+        let q: u64 = tat_ticks / scale
+        let rem: u64 = tat_ticks - q * scale
+        BucketState {
+            last_ns: 0,
+            debt_lo: q,
+            debt_hi: 0,
+            debt_rem: rem,
+            last_event_ns: 0,
+        }
+    }
+}
+
+// =========================================================================
+// Fast-table writer helpers
+// =========================================================================
+
+@overflow(wrap)
+priv fn fast_u64_delete_at(words: [std.sync.Atomic<u64>], base_off: u64, mask: u64, del_idx: u64) {
+    let hole: u64 = del_idx
+    let cur: u64 = (hole + 1) & mask
+    loop {
+        let cur_w: u64 = base_off + (cur << 1)
+        let ck: u64 = std.sync.Atomic.load<u64>(words[cur_w], std.sync.Ordering.Relaxed)
+        if ck == 0 {
+            let hole_w: u64 = base_off + (hole << 1)
+            std.sync.Atomic.store<u64>(words[hole_w], 0u64, std.sync.Ordering.Relaxed)
+            std.sync.Atomic.store<u64>(words[hole_w + 1], 0u64, std.sync.Ordering.Relaxed)
+            return
+        }
+        let home: u64 = u64_slot_home(ck - 1, mask)
+        if ((hole - home) & mask) < ((cur - home) & mask) {
+            let ct: u64 = std.sync.Atomic.load<u64>(words[cur_w + 1], std.sync.Ordering.Relaxed)
+            let hole_w: u64 = base_off + (hole << 1)
+            std.sync.Atomic.store<u64>(words[hole_w], ck, std.sync.Ordering.Relaxed)
+            std.sync.Atomic.store<u64>(words[hole_w + 1], ct, std.sync.Ordering.Relaxed)
+            hole = cur
+        }
+        cur = (cur + 1) & mask
+    }
+}
+
+priv fn fast_u64_find_locked(
+    words: [std.sync.Atomic<u64>],
+    base_off: u64,
+    mask: u64,
+    key: u64,
+) -> Option<u64> {
+    let enc: u64 = key + 1
+    let idx: u64 = u64_slot_home(key, mask)
+    loop {
+        let k: u64 = std.sync.Atomic.load<u64>(words[base_off + (idx << 1)], std.sync.Ordering.Relaxed)
+        if k == enc {
+            return .Some(idx)
+        }
+        if k == 0 {
+            return .None
+        }
+        idx = (idx + 1) & mask
+    }
+}
+
+priv fn fast_u64_insert_publish(
+    words: [std.sync.Atomic<u64>],
+    base_off: u64,
+    mask: u64,
+    key: u64,
+    tat: u64,
+) {
+    let enc: u64 = key + 1
+    let idx: u64 = u64_slot_home(key, mask)
+    loop {
+        let base_w: u64 = base_off + (idx << 1)
+        let k: u64 = std.sync.Atomic.load<u64>(words[base_w], std.sync.Ordering.Relaxed)
+        if k == 0 {
+            std.sync.Atomic.store<u64>(words[base_w + 1], tat, std.sync.Ordering.Relaxed)
+            std.sync.Atomic.store<u64>(words[base_w], enc, std.sync.Ordering.Release)
+            return
+        }
+        idx = (idx + 1) & mask
+    }
+}
+
+priv fn fast_u64_prune_locked(
+    words: [std.sync.Atomic<u64>],
+    base_off: u64,
+    mask: u64,
+    count_cell: CountCell,
+    rel_ticks: u64,
+) -> u64 {
+    let cnt: u64 = count_load(count_cell, std.sync.Ordering.Relaxed)
+    if cnt == 0 {
+        return 0
+    }
+    let slots: u64 = mask + 1
+    let removed: u64 = 0
+    let i: u64 = 0
+    while i < slots {
+        let base_w: u64 = base_off + (i << 1)
+        let k: u64 = std.sync.Atomic.load<u64>(words[base_w], std.sync.Ordering.Relaxed)
+        if k != 0 {
+            let tat: u64 = std.sync.Atomic.load<u64>(words[base_w + 1], std.sync.Ordering.Relaxed)
+            if tat <= rel_ticks {
+                fast_u64_delete_at(words, base_off, mask, i)
+                removed += 1
+                continue
+            }
+        }
+        i += 1
+    }
+    if removed > 0 {
+        count_store(count_cell, cnt - removed, std.sync.Ordering.Release)
+    }
+    removed
+}
+
+/// Knuth Algorithm R backward-shift deletion at `del_idx` in a `str` shard slice (8 words/slot).
+@overflow(wrap)
+priv fn fast_str_delete_at(words: [std.sync.Atomic<u64>], base_off: u64, mask: u64, del_idx: u64) {
+    let hole: u64 = del_idx
+    let cur: u64 = (hole + 1) & mask
+    loop {
+        let cur_w: u64 = base_off + (cur << 3)
+        let ck0: u64 = std.sync.Atomic.load<u64>(words[cur_w], std.sync.Ordering.Relaxed)
+        if ck0 == 0 {
+            let hole_w: u64 = base_off + (hole << 3)
+            for j: u64 in 0..8 {
+                std.sync.Atomic.store<u64>(words[hole_w + j], 0u64, std.sync.Ordering.Relaxed)
+            }
+            return
+        }
+        let ce: EncStr = EncStr {
+            k0: ck0,
+            k1: std.sync.Atomic.load<u64>(words[cur_w + 1], std.sync.Ordering.Relaxed),
+            k2: std.sync.Atomic.load<u64>(words[cur_w + 2], std.sync.Ordering.Relaxed),
+            k3: std.sync.Atomic.load<u64>(words[cur_w + 3], std.sync.Ordering.Relaxed),
+            k4: std.sync.Atomic.load<u64>(words[cur_w + 4], std.sync.Ordering.Relaxed),
+            k5: std.sync.Atomic.load<u64>(words[cur_w + 5], std.sync.Ordering.Relaxed),
+            k6: std.sync.Atomic.load<u64>(words[cur_w + 6], std.sync.Ordering.Relaxed),
+        }
+        let home: u64 = str_slot_home(ce, mask)
+        if ((hole - home) & mask) < ((cur - home) & mask) {
+            let ct: u64 = std.sync.Atomic.load<u64>(words[cur_w + 7], std.sync.Ordering.Relaxed)
+            let hole_w: u64 = base_off + (hole << 3)
+            std.sync.Atomic.store<u64>(words[hole_w], ce.k0, std.sync.Ordering.Relaxed)
+            std.sync.Atomic.store<u64>(words[hole_w + 1], ce.k1, std.sync.Ordering.Relaxed)
+            std.sync.Atomic.store<u64>(words[hole_w + 2], ce.k2, std.sync.Ordering.Relaxed)
+            std.sync.Atomic.store<u64>(words[hole_w + 3], ce.k3, std.sync.Ordering.Relaxed)
+            std.sync.Atomic.store<u64>(words[hole_w + 4], ce.k4, std.sync.Ordering.Relaxed)
+            std.sync.Atomic.store<u64>(words[hole_w + 5], ce.k5, std.sync.Ordering.Relaxed)
+            std.sync.Atomic.store<u64>(words[hole_w + 6], ce.k6, std.sync.Ordering.Relaxed)
+            std.sync.Atomic.store<u64>(words[hole_w + 7], ct, std.sync.Ordering.Relaxed)
+            hole = cur
+        }
+        cur = (cur + 1) & mask
+    }
+}
+
+priv fn fast_str_find_locked(
+    words: [std.sync.Atomic<u64>],
+    base_off: u64,
+    mask: u64,
+    e: EncStr,
+) -> Option<u64> {
+    let idx: u64 = str_slot_home(e, mask)
+    loop {
+        let base_w: u64 = base_off + (idx << 3)
+        let w0: u64 = std.sync.Atomic.load<u64>(words[base_w], std.sync.Ordering.Relaxed)
+        if w0 == e.k0 && fast_str_tail_matches(words, base_w, e) {
+            return .Some(idx)
+        }
+        if w0 == 0 {
+            return .None
+        }
+        idx = (idx + 1) & mask
+    }
+}
+
+priv fn fast_str_insert_publish(
+    words: [std.sync.Atomic<u64>],
+    base_off: u64,
+    mask: u64,
+    e: EncStr,
+    tat: u64,
+) {
+    let idx: u64 = str_slot_home(e, mask)
+    loop {
+        let base_w: u64 = base_off + (idx << 3)
+        let w0: u64 = std.sync.Atomic.load<u64>(words[base_w], std.sync.Ordering.Relaxed)
+        if w0 == 0 {
+            std.sync.Atomic.store<u64>(words[base_w + 7], tat, std.sync.Ordering.Relaxed)
+            std.sync.Atomic.store<u64>(words[base_w + 6], e.k6, std.sync.Ordering.Relaxed)
+            std.sync.Atomic.store<u64>(words[base_w + 5], e.k5, std.sync.Ordering.Relaxed)
+            std.sync.Atomic.store<u64>(words[base_w + 4], e.k4, std.sync.Ordering.Relaxed)
+            std.sync.Atomic.store<u64>(words[base_w + 3], e.k3, std.sync.Ordering.Relaxed)
+            std.sync.Atomic.store<u64>(words[base_w + 2], e.k2, std.sync.Ordering.Relaxed)
+            std.sync.Atomic.store<u64>(words[base_w + 1], e.k1, std.sync.Ordering.Relaxed)
+            std.sync.Atomic.store<u64>(words[base_w], e.k0, std.sync.Ordering.Release)
+            return
+        }
+        idx = (idx + 1) & mask
+    }
+}
+
+priv fn fast_str_prune_locked(
+    words: [std.sync.Atomic<u64>],
+    base_off: u64,
+    mask: u64,
+    count_cell: CountCell,
+    rel_ticks: u64,
+) -> u64 {
+    let cnt: u64 = count_load(count_cell, std.sync.Ordering.Relaxed)
+    if cnt == 0 {
+        return 0
+    }
+    let slots: u64 = mask + 1
+    let removed: u64 = 0
+    let i: u64 = 0
+    while i < slots {
+        let base_w: u64 = base_off + (i << 3)
+        let w0: u64 = std.sync.Atomic.load<u64>(words[base_w], std.sync.Ordering.Relaxed)
+        if w0 != 0 {
+            let tat: u64 = std.sync.Atomic.load<u64>(words[base_w + 7], std.sync.Ordering.Relaxed)
+            if tat <= rel_ticks {
+                fast_str_delete_at(words, base_off, mask, i)
+                removed += 1
+                continue
+            }
+        }
+        i += 1
+    }
+    if removed > 0 {
+        count_store(count_cell, cnt - removed, std.sync.Ordering.Release)
+    }
+    removed
+}
+
+@inline(always)
+priv fn fast_tat_check(
+    tat_cell: std.sync.Atomic<u64>,
+    rel_ticks: u64,
+    cost_ticks: u64,
+    max_debt: u64,
+    scale: u64,
+) -> Decision {
+    let cur: u64 = std.sync.Atomic.load<u64>(tat_cell, std.sync.Ordering.Relaxed)
+    loop {
+        let base: u64 = if cur > rel_ticks { cur } else { rel_ticks }
+        let debt: u64 = base - rel_ticks
+        if debt > max_debt {
+            let wait_ticks: u64 = debt - max_debt
+            let wait_ns: u64 = if scale == 1 {
+                wait_ticks
+            } else {
+                (wait_ticks - 1) / scale + 1
+            }
+            return .Denied { retry_after_ns: wait_ns }
+        }
+        let next_tat: u64 = base + cost_ticks
+        let (prev, won): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
+            tat_cell,
+            cur,
+            next_tat,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Relaxed,
+        )
+        if won {
+            return .Allowed
+        }
+        cur = prev
+    }
+}
+
+@inline
+priv fn fast_rel_ticks_sat(now_ns: u64, scale: u64) -> u64 {
+    if scale == 1 {
+        if now_ns >= FAST_TAT_LIMIT { FAST_TAT_LIMIT - 1 } else { now_ns }
+    } else {
+        let w: std.u64.Wide = now_ns.mul_wide(scale)
+        if w.hi > 0 || w.lo >= FAST_TAT_LIMIT { FAST_TAT_LIMIT - 1 } else { w.lo }
+    }
+}
+
+// =========================================================================
+// Direct methods for `u64` keys
+// =========================================================================
+
+/// Lean single-lock fallback for `allow_u64` after a fast-table miss.
+/// - `max_keys == 0` (unbounded): takes the per-shard shard mutex and checks `overflow` FIRST
+///   (zero redundant `fast_words` probe on overflow hits), probing/inserting `fast_words` only on
+///   overflow miss.
+/// - `max_keys > 0` (bounded): runs `sharded_u64_check_slow`, which probes `fast_words` before
+///   the bounded overflow map and prunes on overflow, then retries once.
+priv fn sharded_u64_allow_slow(
+    lim: ShardedKeyedLimiter<u64>,
+    si: u64,
+    key: u64,
+    now_ns: u64,
+) -> bool fails { Error } {
+    if lim.config.max_keys == 0 {
+        let base_off: u64 = si << lim.shard_words_shift
+        return std.sync.Mutex.with<Shard<u64>, bool>(
+            lim.shards[si].value,
+            |mut sh: Shard<u64>| -> bool {
+                if sh.inner[0].entries.index_of_opt(key) is .Some(idx) {
+                    let p: RateParams = sh.inner[0].params
+                    let vals: [BucketState] = sh.inner[0].entries.values_view_mut()
+                    return bucket_allow_one(p, mut vals[idx], now_ns)
+                }
+                let words: [std.sync.Atomic<u64>] = lim.fast_words.view_of()
+                let mask: u64 = lim.u64_slot_mask
+                if fast_u64_find_locked(words, base_off, mask, key) is .Some(fidx) {
+                    let base_w: u64 = base_off + (fidx << 1)
+                    return fast_tat_check(words[base_w + 1], now_ns, lim.fast_step_ticks, lim.fast_max_debt_one, 1).is_allowed()
+                }
+                let cnt: u64 = count_load(lim.fast_counts[si], std.sync.Ordering.Relaxed)
+                if cnt < lim.u64_max_load {
+                    fast_u64_insert_publish(words, base_off, mask, key, now_ns + lim.fast_step_ticks)
+                    count_store(lim.fast_counts[si], cnt + 1, std.sync.Ordering.Release)
+                    return true
+                }
+                let st: BucketState = bucket_state_new()
+                let ok: bool = bucket_allow_one(sh.inner[0].params, mut st, now_ns)
+                if ok {
+                    let _ = sh.inner[0].entries.put(key, st)
+                }
+                ok
+            },
+        )
+    }
+    let (dec, need_prune): (Decision, bool) = sharded_u64_check_slow(lim, si, key, now_ns, 1)
+    if !need_prune {
+        return dec.is_allowed()
+    }
+    let _ = lim.retain_recent_u64(now_ns)
+    let (dec2, need_prune2): (Decision, bool) = sharded_u64_check_slow(lim, si, key, now_ns, 1)
+    if need_prune2 {
+        fail Error.KeyLimitReached
+    }
+    dec2.is_allowed()
+}
+
+/// Lock-free-hit `allow` (weight `1`) for `u64`-keyed [[ShardedKeyedLimiter]].
+@inline
+@overflow(wrap)
+pub fn ShardedKeyedLimiter.allow_u64(
+    lim: ShardedKeyedLimiter<u64>,
+    key: u64,
+    now_ns: u64,
+) -> bool fails { Error } {
+    if lim.fast_mode == SHARD_FAST_NS && key != std.u64.MAX && now_ns <= lim.fast_max_now_ns {
+        let mixed: u64 = key.wrapping_mul(0xd134_2543_de82_ef95u64)
+        let si: u64 = (mixed >> 32) & lim.shard_mask
+        let stripe: u64 = rw_thread_stripe()
+        if rw_try_read_enter(lim.rw_stripes[stripe].value) {
+            let base_off: u64 = si << lim.shard_words_shift
+            let words: [std.sync.Atomic<u64>] = lim.fast_words.view_of()
+            let mask: u64 = lim.u64_slot_mask
+            let enc: u64 = key + 1
+            let idx: u64 = (mixed >> 48) & mask
+            let step: u64 = lim.fast_step_ticks
+            let max_debt: u64 = lim.fast_max_debt_one
+            loop {
+                let base_w: u64 = base_off + (idx << 1)
+                let k: u64 = std.sync.Atomic.load<u64>(words[base_w], std.sync.Ordering.Acquire)
+                if k == enc {
+                    let cur: u64 = std.sync.Atomic.load<u64>(words[base_w + 1], std.sync.Ordering.Relaxed)
+                    let ok: bool = loop {
+                        let base: u64 = if cur > now_ns { cur } else { now_ns }
+                        let debt: u64 = base - now_ns
+                        if debt > max_debt {
+                            break false
+                        }
+                        let next_tat: u64 = base + step
+                        let (prev, won): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
+                            words[base_w + 1],
+                            cur,
+                            next_tat,
+                            std.sync.Ordering.AcqRel,
+                            std.sync.Ordering.Relaxed,
+                        )
+                        if won {
+                            break true
+                        }
+                        cur = prev
+                    }
+                    rw_read_exit(lim.rw_stripes[stripe].value)
+                    return ok
+                }
+                if k == 0 {
+                    break
+                }
+                idx = (idx + 1) & mask
+            }
+            rw_read_exit(lim.rw_stripes[stripe].value)
+        }
+        return sharded_u64_allow_slow(lim, si, key, now_ns)?
+    }
+    lim.check_u64_n(key, now_ns, 1)?.is_allowed()
+}
+
+/// Weighted `allow_n` for `u64`-keyed [[ShardedKeyedLimiter]].
+@inline
+pub fn ShardedKeyedLimiter.allow_u64_n(
+    lim: ShardedKeyedLimiter<u64>,
+    key: u64,
+    now_ns: u64,
+    weight: u64,
+) -> bool fails { Error } {
+    lim.check_u64_n(key, now_ns, weight)?.is_allowed()
+}
+
+/// Single-token `check` for `u64`-keyed [[ShardedKeyedLimiter]].
+@inline
+pub fn ShardedKeyedLimiter.check_u64(
+    lim: ShardedKeyedLimiter<u64>,
+    key: u64,
+    now_ns: u64,
+) -> Decision fails { Error } {
+    lim.check_u64_n(key, now_ns, 1)?
+}
+
+/// Weighted `check_n` for `u64`-keyed [[ShardedKeyedLimiter]].
+pub fn ShardedKeyedLimiter.check_u64_n(
+    lim: ShardedKeyedLimiter<u64>,
+    key: u64,
+    now_ns: u64,
+    weight: u64,
+) -> Decision fails { Error } {
+    if weight == 0 || lim.params.rate.is_unlimited() {
+        return .Allowed
+    }
+    if weight > lim.params.burst {
+        return .ExceedsBurst
+    }
+    let si: u64 = shard_index_u64(key, lim.shard_mask)
+    if lim.fast_mode != SHARD_FAST_OFF && key != std.u64.MAX && now_ns <= lim.fast_max_now_ns {
+        let stripe: u64 = rw_thread_stripe()
+        if rw_try_read_enter(lim.rw_stripes[stripe].value) {
+            let base_off: u64 = si << lim.shard_words_shift
+            let words: [std.sync.Atomic<u64>] = lim.fast_words.view_of()
+            let mask: u64 = lim.u64_slot_mask
+            let enc: u64 = key + 1
+            let idx: u64 = u64_slot_home(key, mask)
+            loop {
+                let base_w: u64 = base_off + (idx << 1)
+                let k: u64 = std.sync.Atomic.load<u64>(words[base_w], std.sync.Ordering.Acquire)
+                if k == enc {
+                    let cost: u64 = weight.wrapping_mul(lim.fast_step_ticks)
+                    let max_debt: u64 = lim.fast_burst_ticks - cost
+                    let rel_ticks: u64 = if lim.fast_scale == 1 { now_ns } else { now_ns.wrapping_mul(lim.fast_scale) }
+                    let dec: Decision = fast_tat_check(words[base_w + 1], rel_ticks, cost, max_debt, lim.fast_scale)
+                    rw_read_exit(lim.rw_stripes[stripe].value)
+                    return dec
+                }
+                if k == 0 {
+                    break
+                }
+                idx = (idx + 1) & mask
+            }
+            rw_read_exit(lim.rw_stripes[stripe].value)
+        }
+    }
+    let (dec, need_prune): (Decision, bool) = sharded_u64_check_slow(lim, si, key, now_ns, weight)
+    if !need_prune {
+        return dec
+    }
+    let _ = lim.retain_recent_u64(now_ns)
+    let (dec2, need_prune2): (Decision, bool) = sharded_u64_check_slow(lim, si, key, now_ns, weight)
+    if need_prune2 {
+        fail Error.KeyLimitReached
+    }
+    dec2
+}
+
+@cold
+priv fn sharded_u64_check_slow(
+    lim: ShardedKeyedLimiter<u64>,
+    si: u64,
+    key: u64,
+    now_ns: u64,
+    weight: u64,
+) -> (Decision, bool) {
+    let max_k: u64 = lim.config.max_keys
+    let has_fast: bool = lim.fast_mode != SHARD_FAST_OFF
+    let fast_eligible: bool = has_fast && key != std.u64.MAX && now_ns <= lim.fast_max_now_ns
+    let base_off: u64 = si << lim.shard_words_shift
+    std.sync.Mutex.with<Shard<u64>, (Decision, bool)>(
+        lim.shards[si].value,
+        |mut sh: Shard<u64>| -> (Decision, bool) {
+            if has_fast && key != std.u64.MAX {
+                let words: [std.sync.Atomic<u64>] = lim.fast_words.view_of()
+                let mask: u64 = lim.u64_slot_mask
+                if fast_u64_find_locked(words, base_off, mask, key) is .Some(idx) {
+                    let base_w: u64 = base_off + (idx << 1)
+                    if fast_eligible {
+                        let cost: u64 = weight.wrapping_mul(lim.fast_step_ticks)
+                        let max_debt: u64 = lim.fast_burst_ticks - cost
+                        let rel_ticks: u64 = if lim.fast_scale == 1 { now_ns } else { now_ns.wrapping_mul(lim.fast_scale) }
+                        let dec: Decision = fast_tat_check(words[base_w + 1], rel_ticks, cost, max_debt, lim.fast_scale)
+                        return (dec, false)
+                    }
+                    rw_write_quiesce(lim.rw_stripes)
+                    let tat: u64 = std.sync.Atomic.load<u64>(words[base_w + 1], std.sync.Ordering.Relaxed)
+                    fast_u64_delete_at(words, base_off, mask, idx)
+                    let cnt: u64 = count_load(lim.fast_counts[si], std.sync.Ordering.Relaxed)
+                    count_store(lim.fast_counts[si], cnt - 1, std.sync.Ordering.Release)
+                    rw_write_release(lim.rw_stripes)
+                    let st: BucketState = bucket_state_from_tat(tat, lim.fast_scale)
+                    let dec: Decision = bucket_check_n(sh.inner[0].params, mut st, now_ns, weight)
+                    let _ = sh.inner[0].entries.put(key, st)
+                    return (dec, false)
+                }
+            }
+            if sh.inner[0].entries.index_of_opt(key) is .Some(idx) {
+                let p: RateParams = sh.inner[0].params
+                let vals: [BucketState] = sh.inner[0].entries.values_view_mut()
+                let dec: Decision = bucket_check_n(p, mut vals[idx], now_ns, weight)
+                return (dec, false)
+            }
+            if max_k > 0 {
+                if !try_claim_key_slot(lim.live_keys.value, max_k) {
+                    let pruned: u64 = sh.inner[0].retain_recent(now_ns)
+                    if has_fast && count_load(lim.fast_counts[si], std.sync.Ordering.Relaxed) > 0 {
+                        rw_write_quiesce(lim.rw_stripes)
+                        let rel_t: u64 = fast_rel_ticks_sat(now_ns, lim.fast_scale)
+                        pruned += fast_u64_prune_locked(lim.fast_words.view_of(), base_off, lim.u64_slot_mask, lim.fast_counts[si], rel_t)
+                        rw_write_release(lim.rw_stripes)
+                    }
+                    if pruned > 0 {
+                        let _ = std.sync.Atomic.fetch_sub<u64>(lim.live_keys.value, pruned, std.sync.Ordering.Release)
+                    }
+                    if pruned == 0 || !try_claim_key_slot(lim.live_keys.value, max_k) {
+                        return (.ExceedsBurst, true)
+                    }
+                }
+            }
+            if fast_eligible {
+                let cnt: u64 = count_load(lim.fast_counts[si], std.sync.Ordering.Relaxed)
+                if cnt < lim.u64_max_load {
+                    let cost: u64 = weight.wrapping_mul(lim.fast_step_ticks)
+                    let rel_ticks: u64 = if lim.fast_scale == 1 { now_ns } else { now_ns.wrapping_mul(lim.fast_scale) }
+                    fast_u64_insert_publish(lim.fast_words.view_of(), base_off, lim.u64_slot_mask, key, rel_ticks + cost)
+                    count_store(lim.fast_counts[si], cnt + 1, std.sync.Ordering.Release)
+                    return (.Allowed, false)
+                }
+            }
+            let dec: Decision = sh.inner[0].check_n(key, now_ns, weight) ?? .ExceedsBurst
+            if !dec.is_allowed() && max_k > 0 {
+                let _ = std.sync.Atomic.fetch_sub<u64>(lim.live_keys.value, 1, std.sync.Ordering.Release)
+            }
+            (dec, false)
+        },
+    )
+}
+
+/// Pacing `reserve` (weight `1`) for `u64`-keyed [[ShardedKeyedLimiter]].
+@inline
+pub fn ShardedKeyedLimiter.reserve_u64(
+    lim: ShardedKeyedLimiter<u64>,
+    key: u64,
+    now_ns: u64,
+    max_wait_ns: u64,
+) -> ReserveDecision fails { Error } {
+    lim.reserve_u64_n(key, now_ns, 1, max_wait_ns)?
+}
+
+/// Weighted pacing `reserve_n` for `u64`-keyed [[ShardedKeyedLimiter]].
+pub fn ShardedKeyedLimiter.reserve_u64_n(
+    lim: ShardedKeyedLimiter<u64>,
+    key: u64,
+    now_ns: u64,
+    weight: u64,
+    max_wait_ns: u64,
+) -> ReserveDecision fails { Error } {
+    if weight == 0 || lim.params.rate.is_unlimited() {
+        return .Reserved(Reservation {
+            issued_at_ns: now_ns,
+            wait_ns: 0,
+            ready_at_ns: now_ns,
+            weight,
+            cost_hi: 0,
+            cost_lo: 0,
+            cost_rem: 0,
+            rate_num: lim.params.rate.num,
+            rate_den: lim.params.rate.den,
+            zero_rate: false,
+        })
+    }
+    if weight > lim.params.burst {
+        return .ExceedsBurst
+    }
+    let si: u64 = shard_index_u64(key, lim.shard_mask)
+    let (dec, need_prune): (ReserveDecision, bool) =
+        sharded_u64_reserve_once(lim, si, key, now_ns, weight, max_wait_ns)
+    if !need_prune {
+        return dec
+    }
+    let _ = lim.retain_recent_u64(now_ns)
+    let (dec2, need_prune2): (ReserveDecision, bool) =
+        sharded_u64_reserve_once(lim, si, key, now_ns, weight, max_wait_ns)
+    if need_prune2 {
+        fail Error.KeyLimitReached
+    }
+    dec2
+}
+
+priv fn sharded_u64_reserve_once(
+    lim: ShardedKeyedLimiter<u64>,
+    si: u64,
+    key: u64,
+    now_ns: u64,
+    weight: u64,
+    max_wait_ns: u64,
+) -> (ReserveDecision, bool) {
+    let max_k: u64 = lim.config.max_keys
+    let has_fast: bool = lim.fast_mode != SHARD_FAST_OFF
+    let base_off: u64 = si << lim.shard_words_shift
+    std.sync.Mutex.with<Shard<u64>, (ReserveDecision, bool)>(
+        lim.shards[si].value,
+        |mut sh: Shard<u64>| -> (ReserveDecision, bool) {
+            if has_fast && key != std.u64.MAX {
+                let words: [std.sync.Atomic<u64>] = lim.fast_words.view_of()
+                let mask: u64 = lim.u64_slot_mask
+                if fast_u64_find_locked(words, base_off, mask, key) is .Some(idx) {
+                    rw_write_quiesce(lim.rw_stripes)
+                    let tat: u64 = std.sync.Atomic.load<u64>(words[base_off + (idx << 1) + 1], std.sync.Ordering.Relaxed)
+                    fast_u64_delete_at(words, base_off, mask, idx)
+                    let cnt: u64 = count_load(lim.fast_counts[si], std.sync.Ordering.Relaxed)
+                    count_store(lim.fast_counts[si], cnt - 1, std.sync.Ordering.Release)
+                    rw_write_release(lim.rw_stripes)
+                    let st: BucketState = bucket_state_from_tat(tat, lim.fast_scale)
+                    let dec: ReserveDecision = bucket_reserve_n(sh.inner[0].params, mut st, now_ns, weight, max_wait_ns)
+                    let _ = sh.inner[0].entries.put(key, st)
+                    return (dec, false)
+                }
+            }
+            if sh.inner[0].entries.index_of_opt(key) is .Some(idx) {
+                let p: RateParams = sh.inner[0].params
+                let vals: [BucketState] = sh.inner[0].entries.values_view_mut()
+                let dec: ReserveDecision = bucket_reserve_n(p, mut vals[idx], now_ns, weight, max_wait_ns)
+                return (dec, false)
+            }
+            if max_k > 0 {
+                if !try_claim_key_slot(lim.live_keys.value, max_k) {
+                    let pruned: u64 = sh.inner[0].retain_recent(now_ns)
+                    if has_fast && count_load(lim.fast_counts[si], std.sync.Ordering.Relaxed) > 0 {
+                        rw_write_quiesce(lim.rw_stripes)
+                        let rel_t: u64 = fast_rel_ticks_sat(now_ns, lim.fast_scale)
+                        pruned += fast_u64_prune_locked(lim.fast_words.view_of(), base_off, lim.u64_slot_mask, lim.fast_counts[si], rel_t)
+                        rw_write_release(lim.rw_stripes)
+                    }
+                    if pruned > 0 {
+                        let _ = std.sync.Atomic.fetch_sub<u64>(lim.live_keys.value, pruned, std.sync.Ordering.Release)
+                    }
+                    if pruned == 0 || !try_claim_key_slot(lim.live_keys.value, max_k) {
+                        return (.ExceedsBurst, true)
+                    }
+                }
+            }
+            let dec: ReserveDecision = sh.inner[0].reserve_n(key, now_ns, weight, max_wait_ns) ?? .ExceedsBurst
+            if !dec.is_reserved() && max_k > 0 {
+                let _ = std.sync.Atomic.fetch_sub<u64>(lim.live_keys.value, 1, std.sync.Ordering.Release)
+            }
+            (dec, false)
+        },
+    )
+}
+
+/// Cancels a previously granted [[Reservation]] for `key` on a `u64`-keyed [[ShardedKeyedLimiter]].
+pub fn ShardedKeyedLimiter.cancel_u64(
+    lim: ShardedKeyedLimiter<u64>,
+    key: u64,
+    now_ns: u64,
+    reservation: Reservation,
+) {
+    let si: u64 = shard_index_u64(key, lim.shard_mask)
+    std.sync.Mutex.with<Shard<u64>, ()>(
+        lim.shards[si].value,
+        |mut sh: Shard<u64>| { sh.inner[0].cancel(key, now_ns, reservation) },
+    )
+}
+
+/// Removes `key` from a `u64`-keyed [[ShardedKeyedLimiter]], returning `true` if present.
+pub fn ShardedKeyedLimiter.remove_u64(lim: ShardedKeyedLimiter<u64>, key: u64) -> bool {
+    let si: u64 = shard_index_u64(key, lim.shard_mask)
+    let has_fast: bool = lim.fast_mode != SHARD_FAST_OFF && key != std.u64.MAX
+    let base_off: u64 = si << lim.shard_words_shift
+    let removed: bool = std.sync.Mutex.with<Shard<u64>, bool>(
+        lim.shards[si].value,
+        |mut sh: Shard<u64>| -> bool {
+            if has_fast {
+                let words: [std.sync.Atomic<u64>] = lim.fast_words.view_of()
+                let mask: u64 = lim.u64_slot_mask
+                if fast_u64_find_locked(words, base_off, mask, key) is .Some(idx) {
+                    rw_write_quiesce(lim.rw_stripes)
+                    fast_u64_delete_at(words, base_off, mask, idx)
+                    let cnt: u64 = count_load(lim.fast_counts[si], std.sync.Ordering.Relaxed)
+                    count_store(lim.fast_counts[si], cnt - 1, std.sync.Ordering.Release)
+                    rw_write_release(lim.rw_stripes)
+                    return true
+                }
+            }
+            sh.inner[0].remove(key)
+        },
+    )
+    if removed && lim.config.max_keys > 0 {
+        let _ = std.sync.Atomic.fetch_sub<u64>(lim.live_keys.value, 1, std.sync.Ordering.Release)
+    }
+    removed
+}
+
+/// Returns whole tokens currently available for `key` on a `u64`-keyed [[ShardedKeyedLimiter]].
+pub fn ShardedKeyedLimiter.available_tokens_u64(
+    lim: ShardedKeyedLimiter<u64>,
+    key: u64,
+    now_ns: u64,
+) -> u64 {
+    if lim.params.rate.is_unlimited() {
+        return std.u64.MAX
+    }
+    let si: u64 = shard_index_u64(key, lim.shard_mask)
+    let base_off: u64 = si << lim.shard_words_shift
+    if lim.fast_mode != SHARD_FAST_OFF && key != std.u64.MAX && now_ns <= lim.fast_max_now_ns {
+        let stripe: u64 = rw_thread_stripe()
+        if rw_try_read_enter(lim.rw_stripes[stripe].value) {
+            let words: [std.sync.Atomic<u64>] = lim.fast_words.view_of()
+            let mask: u64 = lim.u64_slot_mask
+            let enc: u64 = key + 1
+            let idx: u64 = u64_slot_home(key, mask)
+            loop {
+                let base_w: u64 = base_off + (idx << 1)
+                let k: u64 = std.sync.Atomic.load<u64>(words[base_w], std.sync.Ordering.Acquire)
+                if k == enc {
+                    let tat: u64 = std.sync.Atomic.load<u64>(words[base_w + 1], std.sync.Ordering.Acquire)
+                    rw_read_exit(lim.rw_stripes[stripe].value)
+                    let rel_ticks: u64 = if lim.fast_scale == 1 { now_ns } else { now_ns.wrapping_mul(lim.fast_scale) }
+                    let debt: u64 = std.u64.saturating_sub(tat, rel_ticks)
+                    if debt >= lim.fast_burst_ticks {
+                        return 0
+                    }
+                    return (lim.fast_burst_ticks - debt) / lim.fast_step_ticks
+                }
+                if k == 0 {
+                    break
+                }
+                idx = (idx + 1) & mask
+            }
+            rw_read_exit(lim.rw_stripes[stripe].value)
+        }
+    }
+    std.sync.Mutex.with<Shard<u64>, u64>(
+        lim.shards[si].value,
+        |mut sh: Shard<u64>| -> u64 {
+            if lim.fast_mode != SHARD_FAST_OFF && key != std.u64.MAX {
+                let words: [std.sync.Atomic<u64>] = lim.fast_words.view_of()
+                let mask: u64 = lim.u64_slot_mask
+                if fast_u64_find_locked(words, base_off, mask, key) is .Some(idx) {
+                    let tat: u64 = std.sync.Atomic.load<u64>(words[base_off + (idx << 1) + 1], std.sync.Ordering.Acquire)
+                    let st: BucketState = bucket_state_from_tat(tat, lim.fast_scale)
+                    return bucket_available_tokens(sh.inner[0].params, st, now_ns)
+                }
+            }
+            sh.inner[0].available_tokens(key, now_ns)
+        },
+    )
+}
+
+/// Evicts idle buckets across all shards for a `u64`-keyed [[ShardedKeyedLimiter]].
+pub fn ShardedKeyedLimiter.retain_recent_u64(lim: ShardedKeyedLimiter<u64>, now_ns: u64) -> u64 {
+    let total: u64 = 0
+    let n: u64 = lim.shards.len()
+    let track: bool = lim.config.max_keys > 0
+    let has_fast: bool = lim.fast_mode != SHARD_FAST_OFF
+    let rel_ticks: u64 = if has_fast { fast_rel_ticks_sat(now_ns, lim.fast_scale) } else { 0 }
+    let sh_shift: u64 = lim.shard_words_shift
+    for i: u64 in 0..n {
+        let removed: u64 = std.sync.Mutex.with<Shard<u64>, u64>(
+            lim.shards[i].value,
+            |mut sh: Shard<u64>| -> u64 {
+                let r: u64 = sh.inner[0].retain_recent(now_ns)
+                if has_fast && count_load(lim.fast_counts[i], std.sync.Ordering.Relaxed) > 0 {
+                    rw_write_quiesce(lim.rw_stripes)
+                    r += fast_u64_prune_locked(lim.fast_words.view_of(), i << sh_shift, lim.u64_slot_mask, lim.fast_counts[i], rel_ticks)
+                    rw_write_release(lim.rw_stripes)
+                }
+                r
+            },
+        )
+        if track && removed > 0 {
+            let _ = std.sync.Atomic.fetch_sub<u64>(lim.live_keys.value, removed, std.sync.Ordering.Release)
+        }
+        total += removed
+    }
+    total
+}
+
+// =========================================================================
+// Direct methods for `str` keys (inline fast table up to 55 B, lean overflow for > 55 B)
+// =========================================================================
+
+/// Lean single-lock fast path for very long strings (`key.len > 55`) on `allow_str`.
+priv fn sharded_str_long_allow(
+    lim: ShardedKeyedLimiter<str>,
+    key: str,
+    now_ns: u64,
+) -> bool fails { Error } {
+    if lim.params.rate.is_unlimited() {
+        return true
+    }
+    if lim.params.burst == 0 {
+        return false
+    }
+    let si: u64 = shard_index<str>(key, lim.shard_mask)
+    if lim.config.max_keys == 0 {
+        return std.sync.Mutex.with<Shard<str>, bool>(
+            lim.shards[si].value,
+            |mut sh: Shard<str>| -> bool {
+                if sh.inner[0].entries.index_of_opt(key) is .Some(idx) {
+                    let p: RateParams = sh.inner[0].params
+                    let vals: [BucketState] = sh.inner[0].entries.values_view_mut()
+                    return bucket_allow_one(p, mut vals[idx], now_ns)
+                }
+                let st: BucketState = bucket_state_new()
+                let ok: bool = bucket_allow_one(sh.inner[0].params, mut st, now_ns)
+                if ok {
+                    let _ = sh.inner[0].entries.put(key.clone(), st)
+                }
+                ok
+            },
+        )
+    }
+    let (dec, need_prune): (Decision, bool) = sharded_str_check_slow(lim, si, key, now_ns, 1)
+    if !need_prune {
+        return dec.is_allowed()
+    }
+    let _ = lim.retain_recent_str(now_ns)
+    let (dec2, need_prune2): (Decision, bool) = sharded_str_check_slow(lim, si, key, now_ns, 1)
+    if need_prune2 {
+        fail Error.KeyLimitReached
+    }
+    dec2.is_allowed()
+}
+
+/// Lean single-lock fallback for inline-eligible strings (`<= 55` B) after a fast-table miss.
+priv fn sharded_str_inline_allow_slow(
+    lim: ShardedKeyedLimiter<str>,
+    si: u64,
+    key: str,
+    e: EncStr,
+    now_ns: u64,
+) -> bool fails { Error } {
+    if lim.config.max_keys == 0 {
+        let base_off: u64 = si << lim.shard_words_shift
+        return std.sync.Mutex.with<Shard<str>, bool>(
+            lim.shards[si].value,
+            |mut sh: Shard<str>| -> bool {
+                if sh.inner[0].entries.index_of_opt(key) is .Some(idx) {
+                    let p: RateParams = sh.inner[0].params
+                    let vals: [BucketState] = sh.inner[0].entries.values_view_mut()
+                    return bucket_allow_one(p, mut vals[idx], now_ns)
+                }
+                let words: [std.sync.Atomic<u64>] = lim.fast_words.view_of()
+                let mask: u64 = lim.str_slot_mask
+                if fast_str_find_locked(words, base_off, mask, e) is .Some(fidx) {
+                    let base_w: u64 = base_off + (fidx << 3)
+                    return fast_tat_check(words[base_w + 7], now_ns, lim.fast_step_ticks, lim.fast_max_debt_one, 1).is_allowed()
+                }
+                let cnt: u64 = count_load(lim.fast_counts[si], std.sync.Ordering.Relaxed)
+                if cnt < lim.str_max_load {
+                    fast_str_insert_publish(words, base_off, mask, e, now_ns + lim.fast_step_ticks)
+                    count_store(lim.fast_counts[si], cnt + 1, std.sync.Ordering.Release)
+                    return true
+                }
+                let st: BucketState = bucket_state_new()
+                let ok: bool = bucket_allow_one(sh.inner[0].params, mut st, now_ns)
+                if ok {
+                    let _ = sh.inner[0].entries.put(key.clone(), st)
+                }
+                ok
+            },
+        )
+    }
+    let (dec, need_prune): (Decision, bool) = sharded_str_check_slow(lim, si, key, now_ns, 1)
+    if !need_prune {
+        return dec.is_allowed()
+    }
+    let _ = lim.retain_recent_str(now_ns)
+    let (dec2, need_prune2): (Decision, bool) = sharded_str_check_slow(lim, si, key, now_ns, 1)
+    if need_prune2 {
+        fail Error.KeyLimitReached
+    }
+    dec2.is_allowed()
+}
+
+/// Lock-free-hit `allow` (weight `1`) for `str`-keyed [[ShardedKeyedLimiter]].
+@inline
+@overflow(wrap)
+pub fn ShardedKeyedLimiter.allow_str(
+    lim: ShardedKeyedLimiter<str>,
+    key: str,
+    now_ns: u64,
+) -> bool fails { Error } {
+    if key.len > FAST_STR_MAX_LEN {
+        return sharded_str_long_allow(lim, key, now_ns)?
+    }
+    if lim.fast_mode == SHARD_FAST_NS && now_ns <= lim.fast_max_now_ns {
+        let e: EncStr = encode_inline_str(key)
+        let si: u64 = shard_index<str>(key, lim.shard_mask)
+        let stripe: u64 = rw_thread_stripe()
+        if rw_try_read_enter(lim.rw_stripes[stripe].value) {
+            let base_off: u64 = si << lim.shard_words_shift
+            let words: [std.sync.Atomic<u64>] = lim.fast_words.view_of()
+            let mask: u64 = lim.str_slot_mask
+            let idx: u64 = str_slot_home(e, mask)
+            let step: u64 = lim.fast_step_ticks
+            let max_debt: u64 = lim.fast_max_debt_one
+            loop {
+                let base_w: u64 = base_off + (idx << 3)
+                let w0: u64 = std.sync.Atomic.load<u64>(words[base_w], std.sync.Ordering.Acquire)
+                if w0 == e.k0 && fast_str_tail_matches(words, base_w, e) {
+                    let cur: u64 = std.sync.Atomic.load<u64>(words[base_w + 7], std.sync.Ordering.Relaxed)
+                    let ok: bool = loop {
+                        let base: u64 = if cur > now_ns { cur } else { now_ns }
+                        let debt: u64 = base - now_ns
+                        if debt > max_debt {
+                            break false
+                        }
+                        let next_tat: u64 = base + step
+                        let (prev, won): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
+                            words[base_w + 7],
+                            cur,
+                            next_tat,
+                            std.sync.Ordering.AcqRel,
+                            std.sync.Ordering.Relaxed,
+                        )
+                        if won {
+                            break true
+                        }
+                        cur = prev
+                    }
+                    rw_read_exit(lim.rw_stripes[stripe].value)
+                    return ok
+                }
+                if w0 == 0 {
+                    break
+                }
+                idx = (idx + 1) & mask
+            }
+            rw_read_exit(lim.rw_stripes[stripe].value)
+        }
+        return sharded_str_inline_allow_slow(lim, si, key, e, now_ns)?
+    }
+    lim.check_str_n(key, now_ns, 1)?.is_allowed()
+}
+
+/// Weighted `allow_n` for `str`-keyed [[ShardedKeyedLimiter]].
+@inline
+pub fn ShardedKeyedLimiter.allow_str_n(
+    lim: ShardedKeyedLimiter<str>,
+    key: str,
+    now_ns: u64,
+    weight: u64,
+) -> bool fails { Error } {
+    lim.check_str_n(key, now_ns, weight)?.is_allowed()
+}
+
+/// Single-token `check` for `str`-keyed [[ShardedKeyedLimiter]].
+@inline
+pub fn ShardedKeyedLimiter.check_str(
+    lim: ShardedKeyedLimiter<str>,
+    key: str,
+    now_ns: u64,
+) -> Decision fails { Error } {
+    lim.check_str_n(key, now_ns, 1)?
+}
+
+/// Weighted `check_n` for `str`-keyed [[ShardedKeyedLimiter]].
+pub fn ShardedKeyedLimiter.check_str_n(
+    lim: ShardedKeyedLimiter<str>,
+    key: str,
+    now_ns: u64,
+    weight: u64,
+) -> Decision fails { Error } {
+    if weight == 0 || lim.params.rate.is_unlimited() {
+        return .Allowed
+    }
+    if weight > lim.params.burst {
+        return .ExceedsBurst
+    }
+    let si: u64 = shard_index<str>(key, lim.shard_mask)
+    if lim.fast_mode != SHARD_FAST_OFF && key.len <= FAST_STR_MAX_LEN && now_ns <= lim.fast_max_now_ns {
+        let e: EncStr = encode_inline_str(key)
+        let stripe: u64 = rw_thread_stripe()
+        if rw_try_read_enter(lim.rw_stripes[stripe].value) {
+            let base_off: u64 = si << lim.shard_words_shift
+            let words: [std.sync.Atomic<u64>] = lim.fast_words.view_of()
+            let mask: u64 = lim.str_slot_mask
+            let idx: u64 = str_slot_home(e, mask)
+            loop {
+                let base_w: u64 = base_off + (idx << 3)
+                let w0: u64 = std.sync.Atomic.load<u64>(words[base_w], std.sync.Ordering.Acquire)
+                if w0 == e.k0 && fast_str_tail_matches(words, base_w, e) {
+                    let cost: u64 = weight.wrapping_mul(lim.fast_step_ticks)
+                    let max_debt: u64 = lim.fast_burst_ticks - cost
+                    let rel_ticks: u64 = if lim.fast_scale == 1 { now_ns } else { now_ns.wrapping_mul(lim.fast_scale) }
+                    let dec: Decision = fast_tat_check(words[base_w + 7], rel_ticks, cost, max_debt, lim.fast_scale)
+                    rw_read_exit(lim.rw_stripes[stripe].value)
+                    return dec
+                }
+                if w0 == 0 {
+                    break
+                }
+                idx = (idx + 1) & mask
+            }
+            rw_read_exit(lim.rw_stripes[stripe].value)
+        }
+    }
+    let (dec, need_prune): (Decision, bool) = sharded_str_check_slow(lim, si, key, now_ns, weight)
+    if !need_prune {
+        return dec
+    }
+    let _ = lim.retain_recent_str(now_ns)
+    let (dec2, need_prune2): (Decision, bool) = sharded_str_check_slow(lim, si, key, now_ns, weight)
+    if need_prune2 {
+        fail Error.KeyLimitReached
+    }
+    dec2
+}
+
+@cold
+priv fn sharded_str_check_slow(
+    lim: ShardedKeyedLimiter<str>,
+    si: u64,
+    key: str,
+    now_ns: u64,
+    weight: u64,
+) -> (Decision, bool) {
+    let max_k: u64 = lim.config.max_keys
+    let has_fast: bool = lim.fast_mode != SHARD_FAST_OFF
+    let e: EncStr = if has_fast && key.len <= FAST_STR_MAX_LEN {
+        encode_inline_str(key)
+    } else {
+        EncStr { k0: 0, k1: 0, k2: 0, k3: 0, k4: 0, k5: 0, k6: 0 }
+    }
+    let fast_eligible: bool = e.k0 != 0 && now_ns <= lim.fast_max_now_ns
+    let base_off: u64 = si << lim.shard_words_shift
+    std.sync.Mutex.with<Shard<str>, (Decision, bool)>(
+        lim.shards[si].value,
+        |mut sh: Shard<str>| -> (Decision, bool) {
+            if e.k0 != 0 {
+                let words: [std.sync.Atomic<u64>] = lim.fast_words.view_of()
+                let mask: u64 = lim.str_slot_mask
+                if fast_str_find_locked(words, base_off, mask, e) is .Some(idx) {
+                    let base_w: u64 = base_off + (idx << 3)
+                    if fast_eligible {
+                        let cost: u64 = weight.wrapping_mul(lim.fast_step_ticks)
+                        let max_debt: u64 = lim.fast_burst_ticks - cost
+                        let rel_ticks: u64 = if lim.fast_scale == 1 { now_ns } else { now_ns.wrapping_mul(lim.fast_scale) }
+                        let dec: Decision = fast_tat_check(words[base_w + 7], rel_ticks, cost, max_debt, lim.fast_scale)
+                        return (dec, false)
+                    }
+                    rw_write_quiesce(lim.rw_stripes)
+                    let tat: u64 = std.sync.Atomic.load<u64>(words[base_w + 7], std.sync.Ordering.Relaxed)
+                    fast_str_delete_at(words, base_off, mask, idx)
+                    let cnt: u64 = count_load(lim.fast_counts[si], std.sync.Ordering.Relaxed)
+                    count_store(lim.fast_counts[si], cnt - 1, std.sync.Ordering.Release)
+                    rw_write_release(lim.rw_stripes)
+                    let st: BucketState = bucket_state_from_tat(tat, lim.fast_scale)
+                    let dec: Decision = bucket_check_n(sh.inner[0].params, mut st, now_ns, weight)
+                    let _ = sh.inner[0].entries.put(key.clone(), st)
+                    return (dec, false)
+                }
+            }
+            if sh.inner[0].entries.index_of_opt(key) is .Some(idx) {
+                let p: RateParams = sh.inner[0].params
+                let vals: [BucketState] = sh.inner[0].entries.values_view_mut()
+                let dec: Decision = bucket_check_n(p, mut vals[idx], now_ns, weight)
+                return (dec, false)
+            }
+            if max_k > 0 {
+                if !try_claim_key_slot(lim.live_keys.value, max_k) {
+                    let pruned: u64 = sh.inner[0].retain_recent(now_ns)
+                    if has_fast && count_load(lim.fast_counts[si], std.sync.Ordering.Relaxed) > 0 {
+                        rw_write_quiesce(lim.rw_stripes)
+                        let rel_t: u64 = fast_rel_ticks_sat(now_ns, lim.fast_scale)
+                        pruned += fast_str_prune_locked(lim.fast_words.view_of(), base_off, lim.str_slot_mask, lim.fast_counts[si], rel_t)
+                        rw_write_release(lim.rw_stripes)
+                    }
+                    if pruned > 0 {
+                        let _ = std.sync.Atomic.fetch_sub<u64>(lim.live_keys.value, pruned, std.sync.Ordering.Release)
+                    }
+                    if pruned == 0 || !try_claim_key_slot(lim.live_keys.value, max_k) {
+                        return (.ExceedsBurst, true)
+                    }
+                }
+            }
+            if fast_eligible {
+                let cnt: u64 = count_load(lim.fast_counts[si], std.sync.Ordering.Relaxed)
+                if cnt < lim.str_max_load {
+                    let cost: u64 = weight.wrapping_mul(lim.fast_step_ticks)
+                    let rel_ticks: u64 = if lim.fast_scale == 1 { now_ns } else { now_ns.wrapping_mul(lim.fast_scale) }
+                    fast_str_insert_publish(lim.fast_words.view_of(), base_off, lim.str_slot_mask, e, rel_ticks + cost)
+                    count_store(lim.fast_counts[si], cnt + 1, std.sync.Ordering.Release)
+                    return (.Allowed, false)
+                }
+            }
+            let dec: Decision = sh.inner[0].check_n(key, now_ns, weight) ?? .ExceedsBurst
+            if !dec.is_allowed() && max_k > 0 {
+                let _ = std.sync.Atomic.fetch_sub<u64>(lim.live_keys.value, 1, std.sync.Ordering.Release)
+            }
+            (dec, false)
+        },
+    )
+}
+
+/// Pacing `reserve` (weight `1`) for `str`-keyed [[ShardedKeyedLimiter]].
+@inline
+pub fn ShardedKeyedLimiter.reserve_str(
+    lim: ShardedKeyedLimiter<str>,
+    key: str,
+    now_ns: u64,
+    max_wait_ns: u64,
+) -> ReserveDecision fails { Error } {
+    lim.reserve_str_n(key, now_ns, 1, max_wait_ns)?
+}
+
+/// Weighted pacing `reserve_n` for `str`-keyed [[ShardedKeyedLimiter]].
+pub fn ShardedKeyedLimiter.reserve_str_n(
+    lim: ShardedKeyedLimiter<str>,
+    key: str,
+    now_ns: u64,
+    weight: u64,
+    max_wait_ns: u64,
+) -> ReserveDecision fails { Error } {
+    if weight == 0 || lim.params.rate.is_unlimited() {
+        return .Reserved(Reservation {
+            issued_at_ns: now_ns,
+            wait_ns: 0,
+            ready_at_ns: now_ns,
+            weight,
+            cost_hi: 0,
+            cost_lo: 0,
+            cost_rem: 0,
+            rate_num: lim.params.rate.num,
+            rate_den: lim.params.rate.den,
+            zero_rate: false,
+        })
+    }
+    if weight > lim.params.burst {
+        return .ExceedsBurst
+    }
+    let si: u64 = shard_index<str>(key, lim.shard_mask)
+    let (dec, need_prune): (ReserveDecision, bool) =
+        sharded_str_reserve_once(lim, si, key, now_ns, weight, max_wait_ns)
+    if !need_prune {
+        return dec
+    }
+    let _ = lim.retain_recent_str(now_ns)
+    let (dec2, need_prune2): (ReserveDecision, bool) =
+        sharded_str_reserve_once(lim, si, key, now_ns, weight, max_wait_ns)
+    if need_prune2 {
+        fail Error.KeyLimitReached
+    }
+    dec2
+}
+
+priv fn sharded_str_reserve_once(
+    lim: ShardedKeyedLimiter<str>,
+    si: u64,
+    key: str,
+    now_ns: u64,
+    weight: u64,
+    max_wait_ns: u64,
+) -> (ReserveDecision, bool) {
+    let max_k: u64 = lim.config.max_keys
+    let has_fast: bool = lim.fast_mode != SHARD_FAST_OFF
+    let e: EncStr = if has_fast && key.len <= FAST_STR_MAX_LEN {
+        encode_inline_str(key)
+    } else {
+        EncStr { k0: 0, k1: 0, k2: 0, k3: 0, k4: 0, k5: 0, k6: 0 }
+    }
+    let base_off: u64 = si << lim.shard_words_shift
+    std.sync.Mutex.with<Shard<str>, (ReserveDecision, bool)>(
+        lim.shards[si].value,
+        |mut sh: Shard<str>| -> (ReserveDecision, bool) {
+            if e.k0 != 0 {
+                let words: [std.sync.Atomic<u64>] = lim.fast_words.view_of()
+                let mask: u64 = lim.str_slot_mask
+                if fast_str_find_locked(words, base_off, mask, e) is .Some(idx) {
+                    rw_write_quiesce(lim.rw_stripes)
+                    let tat: u64 = std.sync.Atomic.load<u64>(words[base_off + (idx << 3) + 7], std.sync.Ordering.Relaxed)
+                    fast_str_delete_at(words, base_off, mask, idx)
+                    let cnt: u64 = count_load(lim.fast_counts[si], std.sync.Ordering.Relaxed)
+                    count_store(lim.fast_counts[si], cnt - 1, std.sync.Ordering.Release)
+                    rw_write_release(lim.rw_stripes)
+                    let st: BucketState = bucket_state_from_tat(tat, lim.fast_scale)
+                    let dec: ReserveDecision = bucket_reserve_n(sh.inner[0].params, mut st, now_ns, weight, max_wait_ns)
+                    let _ = sh.inner[0].entries.put(key.clone(), st)
+                    return (dec, false)
+                }
+            }
+            if sh.inner[0].entries.index_of_opt(key) is .Some(idx) {
+                let p: RateParams = sh.inner[0].params
+                let vals: [BucketState] = sh.inner[0].entries.values_view_mut()
+                let dec: ReserveDecision = bucket_reserve_n(p, mut vals[idx], now_ns, weight, max_wait_ns)
+                return (dec, false)
+            }
+            if max_k > 0 {
+                if !try_claim_key_slot(lim.live_keys.value, max_k) {
+                    let pruned: u64 = sh.inner[0].retain_recent(now_ns)
+                    if has_fast && count_load(lim.fast_counts[si], std.sync.Ordering.Relaxed) > 0 {
+                        rw_write_quiesce(lim.rw_stripes)
+                        let rel_t: u64 = fast_rel_ticks_sat(now_ns, lim.fast_scale)
+                        pruned += fast_str_prune_locked(lim.fast_words.view_of(), base_off, lim.str_slot_mask, lim.fast_counts[si], rel_t)
+                        rw_write_release(lim.rw_stripes)
+                    }
+                    if pruned > 0 {
+                        let _ = std.sync.Atomic.fetch_sub<u64>(lim.live_keys.value, pruned, std.sync.Ordering.Release)
+                    }
+                    if pruned == 0 || !try_claim_key_slot(lim.live_keys.value, max_k) {
+                        return (.ExceedsBurst, true)
+                    }
+                }
+            }
+            let dec: ReserveDecision = sh.inner[0].reserve_n(key, now_ns, weight, max_wait_ns) ?? .ExceedsBurst
+            if !dec.is_reserved() && max_k > 0 {
+                let _ = std.sync.Atomic.fetch_sub<u64>(lim.live_keys.value, 1, std.sync.Ordering.Release)
+            }
+            (dec, false)
+        },
+    )
+}
+
+/// Cancels a previously granted [[Reservation]] for `key` on a `str`-keyed [[ShardedKeyedLimiter]].
+pub fn ShardedKeyedLimiter.cancel_str(
+    lim: ShardedKeyedLimiter<str>,
+    key: str,
+    now_ns: u64,
+    reservation: Reservation,
+) {
+    let si: u64 = shard_index<str>(key, lim.shard_mask)
+    std.sync.Mutex.with<Shard<str>, ()>(
+        lim.shards[si].value,
+        |mut sh: Shard<str>| { sh.inner[0].cancel(key, now_ns, reservation) },
+    )
+}
+
+/// Removes `key` from a `str`-keyed [[ShardedKeyedLimiter]], returning `true` if present.
+pub fn ShardedKeyedLimiter.remove_str(lim: ShardedKeyedLimiter<str>, key: str) -> bool {
+    let si: u64 = shard_index<str>(key, lim.shard_mask)
+    let e: EncStr = if lim.fast_mode != SHARD_FAST_OFF && key.len <= FAST_STR_MAX_LEN {
+        encode_inline_str(key)
+    } else {
+        EncStr { k0: 0, k1: 0, k2: 0, k3: 0, k4: 0, k5: 0, k6: 0 }
+    }
+    let base_off: u64 = si << lim.shard_words_shift
+    let removed: bool = std.sync.Mutex.with<Shard<str>, bool>(
+        lim.shards[si].value,
+        |mut sh: Shard<str>| -> bool {
+            if e.k0 != 0 {
+                let words: [std.sync.Atomic<u64>] = lim.fast_words.view_of()
+                let mask: u64 = lim.str_slot_mask
+                if fast_str_find_locked(words, base_off, mask, e) is .Some(idx) {
+                    rw_write_quiesce(lim.rw_stripes)
+                    fast_str_delete_at(words, base_off, mask, idx)
+                    let cnt: u64 = count_load(lim.fast_counts[si], std.sync.Ordering.Relaxed)
+                    count_store(lim.fast_counts[si], cnt - 1, std.sync.Ordering.Release)
+                    rw_write_release(lim.rw_stripes)
+                    return true
+                }
+            }
+            sh.inner[0].remove(key)
+        },
+    )
+    if removed && lim.config.max_keys > 0 {
+        let _ = std.sync.Atomic.fetch_sub<u64>(lim.live_keys.value, 1, std.sync.Ordering.Release)
+    }
+    removed
+}
+
+/// Returns whole tokens currently available for `key` on a `str`-keyed [[ShardedKeyedLimiter]].
+pub fn ShardedKeyedLimiter.available_tokens_str(
+    lim: ShardedKeyedLimiter<str>,
+    key: str,
+    now_ns: u64,
+) -> u64 {
+    if lim.params.rate.is_unlimited() {
+        return std.u64.MAX
+    }
+    let si: u64 = shard_index<str>(key, lim.shard_mask)
+    let base_off: u64 = si << lim.shard_words_shift
+    if lim.fast_mode != SHARD_FAST_OFF && key.len <= FAST_STR_MAX_LEN && now_ns <= lim.fast_max_now_ns {
+        let e: EncStr = encode_inline_str(key)
+        let stripe: u64 = rw_thread_stripe()
+        if rw_try_read_enter(lim.rw_stripes[stripe].value) {
+            let words: [std.sync.Atomic<u64>] = lim.fast_words.view_of()
+            let mask: u64 = lim.str_slot_mask
+            let idx: u64 = str_slot_home(e, mask)
+            loop {
+                let base_w: u64 = base_off + (idx << 3)
+                let w0: u64 = std.sync.Atomic.load<u64>(words[base_w], std.sync.Ordering.Acquire)
+                if w0 == e.k0 && fast_str_tail_matches(words, base_w, e) {
+                    let tat: u64 = std.sync.Atomic.load<u64>(words[base_w + 7], std.sync.Ordering.Acquire)
+                    rw_read_exit(lim.rw_stripes[stripe].value)
+                    let rel_ticks: u64 = if lim.fast_scale == 1 { now_ns } else { now_ns.wrapping_mul(lim.fast_scale) }
+                    let debt: u64 = std.u64.saturating_sub(tat, rel_ticks)
+                    if debt >= lim.fast_burst_ticks {
+                        return 0
+                    }
+                    return (lim.fast_burst_ticks - debt) / lim.fast_step_ticks
+                }
+                if w0 == 0 {
+                    break
+                }
+                idx = (idx + 1) & mask
+            }
+            rw_read_exit(lim.rw_stripes[stripe].value)
+        }
+    }
+    let e: EncStr = if lim.fast_mode != SHARD_FAST_OFF && key.len <= FAST_STR_MAX_LEN {
+        encode_inline_str(key)
+    } else {
+        EncStr { k0: 0, k1: 0, k2: 0, k3: 0, k4: 0, k5: 0, k6: 0 }
+    }
+    std.sync.Mutex.with<Shard<str>, u64>(
+        lim.shards[si].value,
+        |mut sh: Shard<str>| -> u64 {
+            if e.k0 != 0 {
+                let words: [std.sync.Atomic<u64>] = lim.fast_words.view_of()
+                let mask: u64 = lim.str_slot_mask
+                if fast_str_find_locked(words, base_off, mask, e) is .Some(idx) {
+                    let tat: u64 = std.sync.Atomic.load<u64>(words[base_off + (idx << 3) + 7], std.sync.Ordering.Acquire)
+                    let st: BucketState = bucket_state_from_tat(tat, lim.fast_scale)
+                    return bucket_available_tokens(sh.inner[0].params, st, now_ns)
+                }
+            }
+            sh.inner[0].available_tokens(key, now_ns)
+        },
+    )
+}
+
+/// Evicts idle buckets across all shards for a `str`-keyed [[ShardedKeyedLimiter]].
+pub fn ShardedKeyedLimiter.retain_recent_str(lim: ShardedKeyedLimiter<str>, now_ns: u64) -> u64 {
+    let total: u64 = 0
+    let n: u64 = lim.shards.len()
+    let track: bool = lim.config.max_keys > 0
+    let has_fast: bool = lim.fast_mode != SHARD_FAST_OFF
+    let rel_ticks: u64 = if has_fast { fast_rel_ticks_sat(now_ns, lim.fast_scale) } else { 0 }
+    let sh_shift: u64 = lim.shard_words_shift
+    for i: u64 in 0..n {
+        let removed: u64 = std.sync.Mutex.with<Shard<str>, u64>(
+            lim.shards[i].value,
+            |mut sh: Shard<str>| -> u64 {
+                let r: u64 = sh.inner[0].retain_recent(now_ns)
+                if has_fast && count_load(lim.fast_counts[i], std.sync.Ordering.Relaxed) > 0 {
+                    rw_write_quiesce(lim.rw_stripes)
+                    r += fast_str_prune_locked(lim.fast_words.view_of(), i << sh_shift, lim.str_slot_mask, lim.fast_counts[i], rel_ticks)
+                    rw_write_release(lim.rw_stripes)
+                }
+                r
+            },
+        )
+        if track && removed > 0 {
+            let _ = std.sync.Atomic.fetch_sub<u64>(lim.live_keys.value, removed, std.sync.Ordering.Release)
+        }
+        total += removed
+    }
+    total
+}

@@ -1,0 +1,769 @@
+/// Maranget's usefulness test over a normalized match: which arms can no value reach.
+///
+/// The checker normalizes each arm's pattern to the `Pat` here before calling, so this module
+/// never reads source, a type table or a name: it walks constructor matrices and returns the
+/// 0-based indices of arms that are redundant. That is `unreachable_match_arm`'s whole answer.
+/// `Ctor` keeps only what equality needs (`Bytes` keeps its text, and a struct or enum keeps
+/// its id).
+///
+/// A guarded arm is tested against the arms before it like any other, but it covers nothing
+/// after it: it may evaluate to `false` at run time.
+///
+/// The caller maps each column type to a [`ColTy`]: `Unit`, `Bool`, `Tuple`, `Struct` and
+/// `Enum` keep their shape, and every other type (a scalar, `str`, a slice, an array, `buf`,
+/// a function value or a SIMD lane) is `Open`, the type whose values a match cannot enumerate.
+/// A refined unsigned integer domain is an `IntSpan` of the values its refinement admits, so a
+/// match over `{0, 1}` is exhaustive with no wildcard, and a refinement nothing satisfies is
+/// `Empty`, whose column has no constructor at all.
+namespace blood.check;
+
+/// A normalized constructor: one shape a column's values have.
+@derive(Eq, bind.Pack)
+pub enum Ctor {
+    Unit,
+    Bool { value: bool },
+    Int { bits: u64 },
+    Bytes { text: str },
+    Tuple { arity: u64 },
+    Struct { id: u64 },
+    Variant { id: u64, index: u64 },
+}
+
+/// A normalized pattern, with each surface pattern resolved to a constructor and its fields.
+@derive(bind.Pack)
+pub enum Pat {
+    Wild,
+    Ctor { ctor: Ctor, args: Vec<Pat> },
+    Or { alts: Vec<Pat> },
+}
+
+/// A pattern in the current column after expanding alternatives. Its fields are still raw:
+/// an alternative inside a constructor is not visited until that column is reached.
+pub enum MatchHead {
+    Wild,
+    Ctor { ctor: Ctor, args: Vec<Pat> },
+}
+
+pub struct MatchRow {
+    pub head: MatchHead,
+    pub tail: Vec<Pat>,
+}
+
+/// Emit one row per head alternative in source order, sharing the same untouched tail.
+priv fn expand_head(mut rows: Vec<MatchRow>, p: Pat, tail: Vec<Pat>) {
+    match p {
+        Pat.Or { alts } => {
+            for i in 0..alts.len() { expand_head(mut rows, alts[i], tail); }
+        },
+        Pat.Wild => rows.push(MatchRow { head: MatchHead.Wild, tail: tail.clone() }),
+        Pat.Ctor { ctor, args } => rows.push(MatchRow { head: MatchHead.Ctor { ctor: ctor.clone(), args: args.clone() }, tail: tail.clone() }),
+    }
+}
+
+/// The constructors one column's type has. `Open` is a type a match cannot enumerate: a number,
+/// a string, a slice, an inhabited array or a function value. `IntSpan` is a refined unsigned
+/// integer's reachable values `lo..=hi`, and `Empty` a type with none.
+@derive(bind.Pack)
+pub enum ColTy {
+    Unit,
+    Bool,
+    Tuple { args: Vec<ColTy> },
+    Struct { id: u64, fields: Vec<ColTy> },
+    Enum { id: u64, variants: Vec<Vec<ColTy>> },
+    IntSpan { lo: u64, hi: u64 },
+    Empty,
+    Open,
+}
+
+/// One match arm: its normalized pattern, and whether it has a guard.
+@derive(bind.Pack)
+pub struct Arm {
+    pub pattern: Pat,
+    pub guarded: bool,
+}
+
+@inline
+priv fn pat_to_head(p: Pat) -> Option<MatchHead> {
+    match p {
+        Pat.Wild => .Some(MatchHead.Wild),
+        Pat.Ctor { ctor, args } => .Some(MatchHead.Ctor { ctor: ctor.clone(), args: args.clone() }),
+        Pat.Or { .. } => .None,
+    }
+}
+
+/// Shared step budget for usefulness specialization and inhabitation probes, matching the
+/// decision-tree base fuel so exponential constructor matrices fall back conservatively to default
+/// rows instead of hanging. Sibling branches share one counter (`mut fuel`).
+priv const USEFUL_FUEL: u64 = 8192
+
+/// Maximum nesting depth walked by `col_ty_inhabited` before returning `true` conservatively.
+priv const INHABITED_MAX_DEPTH: u64 = 64
+
+priv fn useful_fuel(rows: u64) -> u64 {
+    USEFUL_FUEL + 4 * rows
+}
+
+@inline
+priv fn take_fuel(mut fuel: u64) -> bool {
+    if fuel == 0 {
+        false
+    } else {
+        fuel -= 1
+        true
+    }
+}
+
+/// Per-variant coverage summary and lazy ascending intrusive row chains for top-level `ColTy.Enum`
+/// queries (`tail.len() == 0`). `state[i]` is `0` unseen, `1` seen partial, `2` covered whole
+/// (unguarded all-wild args of matching arity). `head`/`tail`/`next` allocate only on the first
+/// partial row so all-wild enum matches stay a single `nv`-byte table.
+priv struct EnumCoverIndex {
+    priv active: bool,
+    priv id: u64,
+    priv nv: u64,
+    priv full: u64,
+    priv state: Vec<u8>,
+    priv head: Vec<u64>,
+    priv tail: Vec<u64>,
+    priv next: Vec<u64>,
+}
+
+priv struct EvalPrefix {
+    priv dead: Vec<u64>,
+    priv covered: Vec<MatchRow>,
+    priv eix: EnumCoverIndex,
+    priv wild_seen: bool,
+    priv fuel: u64,
+}
+
+priv fn enum_cover_new(scrutinee: ColTy, want_active: bool) -> EnumCoverIndex {
+    match scrutinee {
+        ColTy.Enum { id, variants } if want_active && variants.len() > 0 => EnumCoverIndex {
+            active: true, id, nv: variants.len(), full: 0,
+            state: Vec.filled<u8>(variants.len(), 0u8), head: [], tail: [], next: [],
+        },
+        _ => EnumCoverIndex { active: false, id: 0, nv: 0, full: 0, state: [], head: [], tail: [], next: [] },
+    }
+}
+
+priv fn enum_cover_record(mut ix: EnumCoverIndex, row_idx: u64, head: MatchHead, variants: Vec<Vec<ColTy>>) {
+    if !ix.active { return }
+    let MatchHead.Ctor { ctor: Ctor.Variant { id: cid, index }, args } = head else { return }
+    if cid != ix.id || index >= ix.nv || args.len() != variants[index].len() { return }
+    let prev = ix.state[index]
+    if prev == 2u8 { return }
+    if all_wild_pats(args) { ix.state[index] = 2u8; ix.full += 1; return }
+    if prev == 0u8 { ix.state[index] = 1u8 }
+    if ix.head.len() == 0 {
+        ix.head = Vec.filled<u64>(ix.nv, std.u64.MAX)
+        ix.tail = Vec.filled<u64>(ix.nv, std.u64.MAX)
+    }
+    while ix.next.len() <= row_idx { ix.next.push(std.u64.MAX) }
+    let prev_tail = ix.tail[index]
+    if prev_tail == std.u64.MAX { ix.head[index] = row_idx } else { ix.next[prev_tail] = row_idx }
+    ix.tail[index] = row_idx
+}
+
+priv fn enum_cover_spec(covered: Vec<MatchRow>, ix: EnumCoverIndex, index: u64) -> Vec<Vec<Pat>> {
+    let spec: Vec<Vec<Pat>> = []
+    if index >= ix.head.len() { return spec }
+    let cur = ix.head[index]
+    while cur < covered.len() {
+        if covered[cur].head is MatchHead.Ctor { args, .. } { spec.push(args.clone()) }
+        if cur >= ix.next.len() { break }
+        cur = ix.next[cur]
+    }
+    spec
+}
+
+/// Whether `useful_head` over a `covered` matrix already containing an unguarded top-level `Wild`
+/// is guaranteed to return `false` without spending any fuel on `head`.
+@inline
+priv fn useful_wild_row_fuel_free(scrutinee: ColTy, head: MatchHead) -> bool {
+    match scrutinee {
+        ColTy.Empty => true,
+        ColTy.Open => match head {
+            MatchHead.Wild => true,
+            MatchHead.Ctor { args, .. } => args.len() == 0,
+        },
+        ColTy.Enum { .. } | ColTy.IntSpan { .. } => head is MatchHead.Ctor { .. },
+        ColTy.Unit | ColTy.Bool => head is MatchHead.Ctor { args, .. } && args.len() == 0,
+        ColTy.Tuple { .. } | ColTy.Struct { .. } => false,
+    }
+}
+
+/// Accumulated coverage state and remaining fuel for one usefulness evaluation.
+priv struct UsefulState { priv wild_seen: bool, priv eix: EnumCoverIndex, priv span_active: bool, priv seen_span: Set<u64>, priv open_active: bool, priv seen_int: Set<u64>, priv seen_str: Set<str>, priv fuel: u64 }
+
+priv fn useful_row(covered: Vec<MatchRow>, scrutinee: ColTy, scrutinees: Vec<ColTy>, mut st: UsefulState, row: MatchRow) -> bool {
+    if st.wild_seen {
+        return if useful_wild_row_fuel_free(scrutinee, row.head) { false } else { useful_head(covered, row, scrutinees, mut st.fuel) }
+    }
+    if st.eix.active {
+        let ColTy.Enum { variants, .. } = scrutinee else { return false }
+        match row.head {
+            MatchHead.Wild => if st.eix.full == st.eix.nv { st.fuel == 0 } else { useful_wild_in(covered, row.tail, scrutinees[0], [], mut st.fuel) },
+            MatchHead.Ctor { ctor: Ctor.Variant { id: cid, index }, args } if cid == st.eix.id && index < st.eix.nv => {
+                let vargs = variants[index]
+                if args.len() != vargs.len() { return false }
+                let seen = st.eix.state[index]
+                if seen == 2u8 { false }
+                else if seen == 0u8 { if all_wild_pats(args) { cols_inhabited(vargs, 0, mut st.fuel) } else { useful_in([], args, vargs, mut st.fuel) } }
+                else {
+                    let spec = enum_cover_spec(covered, st.eix, index)
+                    useful_in(spec, args, vargs, mut st.fuel)
+                }
+            }
+            MatchHead.Ctor { .. } => false,
+        }
+    } else if st.span_active {
+        let ColTy.IntSpan { lo, hi } = scrutinee else { return false }
+        match row.head {
+            MatchHead.Ctor { ctor: Ctor.Int { bits }, .. } => bits >= lo && bits <= hi && !st.seen_span.contains(bits),
+            MatchHead.Ctor { .. } => false,
+            MatchHead.Wild => {
+                let k = st.seen_span.len()
+                if st.fuel == 0 || k == 0 || (k - 1) < (hi - lo) { true }
+                else if st.fuel >= k { st.fuel -= k; false }
+                else { st.fuel = 0; true }
+            }
+        }
+    } else if st.open_active {
+        match row.head {
+            MatchHead.Ctor { ctor: Ctor.Int { bits }, args } if args.len() == 0 => !st.seen_int.contains(bits),
+            MatchHead.Ctor { ctor: Ctor.Bytes { text }, args } if args.len() == 0 => !st.seen_str.contains(text),
+            _ => useful_head(covered, row, scrutinees, mut st.fuel),
+        }
+    } else {
+        useful_head(covered, row, scrutinees, mut st.fuel)
+    }
+}
+
+priv fn useful_row_record(scrutinee: ColTy, mut st: UsefulState, row_idx: u64, head: MatchHead) {
+    if head is MatchHead.Wild { st.wild_seen = true; return }
+    if st.eix.active {
+        if scrutinee is ColTy.Enum { variants, .. } { enum_cover_record(mut st.eix, row_idx, head, variants) }
+    } else if st.span_active {
+        // Match `specialize(..., 0)` by recording only nullary `Ctor.Int` rows.
+        if scrutinee is ColTy.IntSpan { lo, hi } && head is MatchHead.Ctor { ctor: Ctor.Int { bits }, args } && args.len() == 0 && bits >= lo && bits <= hi {
+            let _ = st.seen_span.insert(bits)
+        }
+    } else if st.open_active {
+        match head {
+            MatchHead.Ctor { ctor: Ctor.Int { bits }, args } if args.len() == 0 => { let _ = st.seen_int.insert(bits) }
+            MatchHead.Ctor { ctor: Ctor.Bytes { text }, args } if args.len() == 0 => { let _ = st.seen_str.insert_str_view(text) }
+            _ => (),
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn useful_eval_arms(arms: Vec<Arm>, scrutinee: ColTy, init_fuel: u64, force_enum: bool, record_dead: bool) -> EvalPrefix {
+    let n = arms.len()
+    let covered: Vec<MatchRow> = Vec.with_capacity(n)
+    let dead: Vec<u64> = Vec.new()
+    let scrutinees: Vec<ColTy> = [scrutinee.clone()]
+    let want_enum: bool = scrutinee is ColTy.Enum { variants, .. } && variants.len() > 0 && (force_enum || (n >= 4 && variants.len() <= 4 * n))
+    let span_active: bool = scrutinee is ColTy.IntSpan { lo, hi } && n >= 4 && lo <= hi
+    let open_active: bool = n >= 8 && scrutinee is ColTy.Open
+    let st = UsefulState {
+        wild_seen: false,
+        eix: enum_cover_new(scrutinee, want_enum),
+        span_active,
+        seen_span: Set.new<u64>(),
+        open_active,
+        seen_int: Set.new<u64>(),
+        seen_str: Set.new<str>(),
+        fuel: init_fuel,
+    }
+    for i in 0..n {
+        let arm: Arm = arms[i]
+        match pat_to_head(arm.pattern) {
+            .Some(head) => {
+                let row = MatchRow { head, tail: Vec.new() }
+                if !useful_row(covered, scrutinee, scrutinees, mut st, row) {
+                    if record_dead { dead.push(i) }
+                }
+                if !arm.guarded {
+                    useful_row_record(scrutinee, mut st, covered.len(), row.head)
+                    covered.push(row)
+                }
+            }
+            .None => {
+                let alts: Vec<MatchRow> = Vec.new()
+                expand_head(mut alts, arm.pattern, Vec.new())
+                let na = alts.len()
+                let useful: bool = if na > 1 && st.fuel == 0 { true } else {
+                    for j in 0..na {
+                        if j > 0 && !take_fuel(mut st.fuel) { break true }
+                        if useful_row(covered, scrutinee, scrutinees, mut st, alts[j]) {
+                            break true
+                        }
+                    } else { false }
+                }
+                if !useful && record_dead { dead.push(i) }
+                if !arm.guarded {
+                    let base = covered.len()
+                    for j in 0..na {
+                        useful_row_record(scrutinee, mut st, base + j, alts[j].head)
+                    }
+                    covered.append_move(move alts)
+                }
+            }
+        }
+    }
+    EvalPrefix { dead, covered, eix: st.eix, wild_seen: st.wild_seen, fuel: st.fuel }
+}
+
+/// The 0-based indices of `arms` that no value can reach, in strictly ascending order.
+pub fn unreachable_arms(arms: Vec<Arm>, scrutinee: ColTy) -> Vec<u64> {
+    useful_eval_arms(arms, scrutinee, useful_fuel(arms.len()), false, true).dead
+}
+
+/// Top-level constructor indices of `scrutinee` (`0..variants.len()` for an enum, `0`=`false` and
+/// `1`=`true` for `bool`, empty otherwise) that an unguarded wildcard-fielded arm added after
+/// `arms` would still be useful against. Evaluates the prefix once with `useful_fuel(n + 1)` and
+/// reuses its coverage index and remaining `fuel` for each candidate constructor.
+@overflow(wrap)
+priv fn missing_ctors(arms: Vec<Arm>, scrutinee: ColTy) -> Vec<u64> {
+    let n = arms.len()
+    match scrutinee {
+        ColTy.Bool => {
+            let has0 = false
+            let has1 = false
+            let alts: Vec<MatchRow> = []
+            for i in 0..n {
+                if arms[i].guarded { continue }
+                alts.truncate(0)
+                expand_head(mut alts, arms[i].pattern, [])
+                for j in 0..alts.len() {
+                    match alts[j].head {
+                        MatchHead.Wild => return [],
+                        MatchHead.Ctor { ctor: Ctor.Bool { value }, args } if args.len() == 0 => {
+                            if value { has1 = true } else { has0 = true }
+                            if has0 && has1 { return [] }
+                        }
+                        _ => (),
+                    }
+                }
+            }
+            let out: Vec<u64> = []
+            if !has0 { out.push(0) }
+            if !has1 { out.push(1) }
+            out
+        }
+        ColTy.Enum { variants, .. } => {
+            let nv = variants.len()
+            if nv == 0 { return [] }
+            let ev = useful_eval_arms(arms, scrutinee, useful_fuel(n + 1), true, false)
+            if ev.wild_seen || ev.eix.full == nv { return [] }
+            let out: Vec<u64> = []
+            for c in 0..nv {
+                let st = ev.eix.state[c]
+                if st == 2u8 { continue }
+                let pfuel: u64 = ev.fuel
+                let vargs = variants[c]
+                let miss: bool = if st == 0u8 {
+                    cols_inhabited(vargs, 0, mut pfuel)
+                } else {
+                    useful_in(enum_cover_spec(ev.covered, ev.eix, c), Vec.filled<Pat>(vargs.len(), Pat.Wild), vargs, mut pfuel)
+                }
+                if miss { out.push(c) }
+            }
+            out
+        }
+        _ => [],
+    }
+}
+
+@overflow(wrap)
+priv fn useful_in(covered: Vec<Vec<Pat>>, query: Vec<Pat>, tys: Vec<ColTy>, mut fuel: u64) -> bool {
+    if query.len() == 0 {
+        covered.len() == 0
+    } else if tys.len() == 0 {
+        false
+    } else {
+        let nc = covered.len()
+        let rows: Vec<MatchRow> = Vec.with_capacity(nc)
+        for i in 0..nc {
+            let row: Vec<Pat> = covered[i]
+            if row.len() == 0 { continue }
+            expand_head(mut rows, row[0], tail_of(row))
+        }
+        let alternatives: Vec<MatchRow> = Vec.with_capacity(1)
+        expand_head(mut alternatives, query[0], tail_of(query))
+        any_useful(rows, alternatives, tys, mut fuel)
+    }
+}
+
+priv fn any_useful(covered: Vec<MatchRow>, alternatives: Vec<MatchRow>, tys: Vec<ColTy>, mut fuel: u64) -> bool {
+    let na = alternatives.len()
+    if na > 1 && fuel == 0 { return true }
+    for i in 0..na {
+        if i > 0 && !take_fuel(mut fuel) { return true }
+        if useful_head(covered, alternatives[i], tys, mut fuel) { return true }
+    }
+    false
+}
+
+@inline
+@overflow(wrap)
+priv fn all_wild_pats(ps: Vec<Pat>) -> bool {
+    let n = ps.len()
+    for i in 0..n { if !(ps[i] is Pat.Wild) { return false } }
+    true
+}
+
+/// Whether at least one value inhabits `ty`. `ColTy` is always a finite tree because
+/// `pat_column` stops recursive nominals at `ColTy.Open` once a repeated row has no pattern demand.
+/// Returns `true` conservatively when `depth` reaches `INHABITED_MAX_DEPTH` or `fuel` runs out.
+priv fn col_ty_inhabited(ty: ColTy, depth: u64, mut fuel: u64) -> bool {
+    if depth >= INHABITED_MAX_DEPTH || !take_fuel(mut fuel) { return true }
+    match ty {
+        ColTy.Unit | ColTy.Bool | ColTy.Open => true,
+        ColTy.Empty => false,
+        ColTy.IntSpan { lo, hi } => lo <= hi,
+        ColTy.Tuple { args } => cols_inhabited(args, depth + 1, mut fuel),
+        ColTy.Struct { fields, .. } => cols_inhabited(fields, depth + 1, mut fuel),
+        ColTy.Enum { variants, .. } => enum_has_inhabited(variants, depth + 1, mut fuel),
+    }
+}
+
+/// Whether every column in `tys` admits at least one value.
+priv fn cols_inhabited(tys: Vec<ColTy>, depth: u64, mut fuel: u64) -> bool {
+    let n = tys.len()
+    if n == 0 || depth >= INHABITED_MAX_DEPTH || fuel == 0 { return true }
+    for i in 0..n {
+        if !col_ty_inhabited(tys[i], depth, mut fuel) { return false }
+        if fuel == 0 { return true }
+    }
+    true
+}
+
+/// Whether at least one variant in `variants` has all inhabited fields.
+priv fn enum_has_inhabited(variants: Vec<Vec<ColTy>>, depth: u64, mut fuel: u64) -> bool {
+    let nv = variants.len()
+    for c in 0..nv {
+        if cols_inhabited(variants[c], depth, mut fuel) { return true }
+    }
+    false
+}
+
+/// Marks each variant `0..nv`: `0` unseen, `1` seen partial, `2` fully covered (all-wild args, empty tail).
+/// Returns `None` when an unseen variant is inhabited (or fuel runs out before proving it empty);
+/// when `Some(seen)` is returned, every remaining `0` entry is uninhabited.
+@overflow(wrap)
+priv fn enum_coverage_states(covered: Vec<MatchRow>, id: u64, variants: Vec<Vec<ColTy>>, track_full: bool, mut fuel: u64) -> Option<buf<u8>> {
+    let nv = variants.len()
+    let nc = covered.len()
+    let seen: buf<u8> = std.buf.filled<u8>(nv, 0u8)
+    let distinct: u64 = 0
+    for i in 0..nc {
+        match covered[i].head {
+            MatchHead.Ctor { ctor: Ctor.Variant { id: cid, index }, args } if cid == id && index < nv => {
+                if args.len() != variants[index].len() { continue }
+                let prev = seen[index]
+                if prev == 0u8 { distinct = distinct + 1 }
+                if prev < 2u8 {
+                    let st: u8 = if track_full && covered[i].tail.len() == 0 && all_wild_pats(args) { 2u8 } else { 1u8 }
+                    if st > prev { seen.set(index, st) }
+                }
+            }
+            _ => (),
+        }
+    }
+    if distinct < nv {
+        for c in 0..nv {
+            if seen[c] == 0u8 && cols_inhabited(variants[c], 0, mut fuel) { return .None }
+        }
+    }
+    .Some(seen)
+}
+
+priv fn bool_both_present(covered: Vec<MatchRow>) -> bool {
+    let has_t = false
+    let has_f = false
+    let nc = covered.len()
+    for i in 0..nc {
+        if covered[i].head is MatchHead.Ctor { ctor: Ctor.Bool { value }, .. } {
+            if value { has_t = true } else { has_f = true }
+            if has_t && has_f { return true }
+        }
+    }
+    false
+}
+
+priv fn useful_wild_in(covered: Vec<MatchRow>, query_tail: Vec<Pat>, head_ty: ColTy, tail_tys: Vec<ColTy>, mut fuel: u64) -> bool {
+    match head_ty {
+        ColTy.Empty => false,
+        ColTy.Unit => {
+            if fuel > 0 && present(covered, Ctor.Unit) {
+                fuel -= 1
+                useful_in(specialize(covered, Ctor.Unit, 0), query_tail, tail_tys, mut fuel)
+            } else {
+                useful_in(default_rows(covered), query_tail, tail_tys, mut fuel)
+            }
+        }
+        ColTy.Bool => {
+            if fuel > 0 && bool_both_present(covered) {
+                fuel -= 1
+                if useful_in(specialize(covered, Ctor.Bool { value: true }, 0), query_tail, tail_tys, mut fuel) {
+                    true
+                } else if take_fuel(mut fuel) {
+                    useful_in(specialize(covered, Ctor.Bool { value: false }, 0), query_tail, tail_tys, mut fuel)
+                } else {
+                    useful_in(default_rows(covered), query_tail, tail_tys, mut fuel)
+                }
+            } else {
+                useful_in(default_rows(covered), query_tail, tail_tys, mut fuel)
+            }
+        }
+        ColTy.Tuple { args } => {
+            if fuel == 0 {
+                return useful_in(default_rows(covered), query_tail, tail_tys, mut fuel)
+            }
+            let ctor = Ctor.Tuple { arity: args.len() }
+            if present(covered, ctor) {
+                fuel -= 1
+                useful_in(specialize(covered, ctor, args.len()), prefixed_wild(args.len(), query_tail), prefixed(args, tail_tys), mut fuel)
+            } else {
+                cols_inhabited(args, 0, mut fuel) && useful_in(default_rows(covered), query_tail, tail_tys, mut fuel)
+            }
+        }
+        ColTy.Struct { id, fields } => {
+            if fuel == 0 {
+                return useful_in(default_rows(covered), query_tail, tail_tys, mut fuel)
+            }
+            let ctor = Ctor.Struct { id }
+            if present(covered, ctor) {
+                fuel -= 1
+                useful_in(specialize(covered, ctor, fields.len()), prefixed_wild(fields.len(), query_tail), prefixed(fields, tail_tys), mut fuel)
+            } else {
+                cols_inhabited(fields, 0, mut fuel) && useful_in(default_rows(covered), query_tail, tail_tys, mut fuel)
+            }
+        }
+        ColTy.Enum { id, variants } => {
+            let nv = variants.len()
+            if nv == 0 { return false }
+            let no_tail = query_tail.len() == 0
+            if covered.len() == 0 {
+                return enum_has_inhabited(variants, 0, mut fuel) && useful_in(Vec.new(), query_tail, tail_tys, mut fuel)
+            }
+            if fuel == 0 {
+                return useful_in(default_rows(covered), query_tail, tail_tys, mut fuel)
+            }
+            match enum_coverage_states(covered, id, variants, no_tail, mut fuel) {
+                .Some(seen) => {
+                    for c in 0..nv {
+                        let st = seen[c]
+                        if st == 0u8 || (no_tail && st == 2u8) { continue }
+                        if !take_fuel(mut fuel) {
+                            return useful_in(default_rows(covered), query_tail, tail_tys, mut fuel)
+                        }
+                        let vargs = variants[c]
+                        let ar = vargs.len()
+                        let ctor = Ctor.Variant { id, index: c }
+                        if useful_in(specialize(covered, ctor, ar), prefixed_wild(ar, query_tail), prefixed(vargs, tail_tys), mut fuel) {
+                            return true
+                        }
+                    }
+                    false
+                }
+                .None => useful_in(default_rows(covered), query_tail, tail_tys, mut fuel),
+            }
+        }
+        ColTy.IntSpan { lo, hi } => if lo > hi { false } else { useful_in(default_rows(covered), query_tail, tail_tys, mut fuel) },
+        ColTy.Open => useful_in(default_rows(covered), query_tail, tail_tys, mut fuel),
+    }
+}
+
+priv fn useful_ctor(covered: Vec<MatchRow>, ctor: Ctor, args: Vec<Pat>, query_tail: Vec<Pat>, head_ty: ColTy, tail_tys: Vec<ColTy>, mut fuel: u64) -> bool {
+    match head_ty {
+        ColTy.Empty => false,
+        ColTy.Unit => if ctor is Ctor.Unit && args.len() == 0 { useful_in(specialize(covered, ctor, 0), query_tail, tail_tys, mut fuel) } else { false },
+        ColTy.Bool => if ctor is Ctor.Bool && args.len() == 0 { useful_in(specialize(covered, ctor, 0), query_tail, tail_tys, mut fuel) } else { false },
+        ColTy.Tuple { args: targs } => match ctor {
+            Ctor.Tuple { arity } if arity == targs.len() && args.len() == arity => useful_in(specialize(covered, ctor, arity), prefixed(args, query_tail), prefixed(targs, tail_tys), mut fuel),
+            _ => false,
+        },
+        ColTy.Struct { id, fields } => match ctor {
+            Ctor.Struct { id: cid } if cid == id && args.len() == fields.len() => useful_in(specialize(covered, ctor, fields.len()), prefixed(args, query_tail), prefixed(fields, tail_tys), mut fuel),
+            _ => false,
+        },
+        ColTy.Enum { id, variants } => match ctor {
+            Ctor.Variant { id: cid, index } if cid == id && index < variants.len() => {
+                let vargs = variants[index]
+                if args.len() != vargs.len() { return false }
+                if query_tail.len() == 0 {
+                    let any_match = false
+                    let nc = covered.len()
+                    for i in 0..nc {
+                        match covered[i].head {
+                            MatchHead.Wild => {
+                                if covered[i].tail.len() == 0 { return false }
+                                any_match = true
+                            }
+                            MatchHead.Ctor { ctor: Ctor.Variant { id: rid, index: ridx }, args: rargs } if rid == id && ridx == index => {
+                                if rargs.len() != vargs.len() { continue }
+                                if covered[i].tail.len() == 0 && all_wild_pats(rargs) { return false }
+                                any_match = true
+                            }
+                            _ => (),
+                        }
+                    }
+                    if !any_match && all_wild_pats(args) { return cols_inhabited(vargs, 0, mut fuel) }
+                }
+                useful_in(specialize(covered, ctor, vargs.len()), prefixed(args, query_tail), prefixed(vargs, tail_tys), mut fuel)
+            }
+            _ => false,
+        },
+        ColTy.IntSpan { .. } | ColTy.Open => {
+            let ar = args.len()
+            let t: Vec<ColTy> = if tail_tys.len() == 0 {
+                Vec.filled(ar, ColTy.Open)
+            } else {
+                let out: Vec<ColTy> = Vec.with_capacity(ar + tail_tys.len())
+                for _ in 0..ar { out.push(ColTy.Open) }
+                out.append_cloned(tail_tys)
+                out
+            }
+            useful_in(specialize(covered, ctor, ar), prefixed(args, query_tail), t, mut fuel)
+        }
+    }
+}
+
+priv fn useful_head(covered: Vec<MatchRow>, query: MatchRow, tys: Vec<ColTy>, mut fuel: u64) -> bool {
+    let head_ty = tys[0]
+    match head_ty {
+        ColTy.Empty => false,
+        ColTy.IntSpan { lo, hi } => useful_int_span(covered, query, lo, hi, tail_of(tys), mut fuel),
+        _ => match query.head {
+            MatchHead.Wild => useful_wild_in(covered, query.tail, head_ty, tail_of(tys), mut fuel),
+            MatchHead.Ctor { ctor, args } => useful_ctor(covered, ctor, args, query.tail, head_ty, tail_of(tys), mut fuel),
+        },
+    }
+}
+
+/// Usefulness on an unsigned integer interval `lo..=hi` (`lo <= hi`) without enumerating its
+/// values: a literal outside the interval is unreachable, and a wildcard sees a complete
+/// signature iff the distinct in-domain literals in `covered` number `(hi - lo) + 1`, tested
+/// overflow-free as `k - 1 == hi - lo` for `k > 0`.
+priv fn useful_int_span(covered: Vec<MatchRow>, query: MatchRow, lo: u64, hi: u64, tail_tys: Vec<ColTy>, mut fuel: u64) -> bool {
+    if lo > hi { return false }
+    match query.head {
+        MatchHead.Ctor { ctor, args: _ } => match ctor {
+            Ctor.Int { bits } => {
+                if bits < lo || bits > hi {
+                    false
+                } else {
+                    let spec: Vec<Vec<Pat>> = specialize(covered, ctor, 0)
+                    useful_in(spec, query.tail, tail_tys, mut fuel)
+                }
+            },
+            _ => false,
+        },
+        MatchHead.Wild => {
+            let nc = covered.len()
+            if fuel == 0 || nc == 0 || (nc - 1) < (hi - lo) {
+                return useful_in(default_rows(covered), query.tail, tail_tys, mut fuel)
+            }
+            let seen: Set<u64> = Set.new()
+            let values: Vec<u64> = Vec.new()
+            for i in 0..nc {
+                let head: MatchHead = covered[i].head
+                if head is MatchHead.Ctor { ctor, args: _ } && ctor is Ctor.Int { bits } {
+                    if bits >= lo && bits <= hi && seen.insert(bits) { values.push(bits); }
+                }
+            }
+            if values.len() > 0 && (values.len() - 1) == (hi - lo) {
+                for i in 0..values.len() {
+                    if !take_fuel(mut fuel) {
+                        return useful_in(default_rows(covered), query.tail, tail_tys, mut fuel)
+                    }
+                    let spec: Vec<Vec<Pat>> = specialize(covered, Ctor.Int { bits: values[i] }, 0)
+                    if useful_in(spec, query.tail, tail_tys, mut fuel) { return true }
+                }
+                false
+            } else {
+                useful_in(default_rows(covered), query.tail, tail_tys, mut fuel)
+            }
+        },
+    }
+}
+
+priv fn present(covered: Vec<MatchRow>, want: Ctor) -> bool {
+    for i in 0..covered.len() {
+        match covered[i].head {
+            MatchHead.Ctor { ctor, args: _ } => {
+                if ctor == want { break true }
+            },
+            _ => (),
+        }
+    } else {
+        false
+    }
+}
+
+/// The rows whose head is `ctor`, with its fields spliced in ahead of the rest of the row.
+@overflow(wrap)
+priv fn specialize(covered: Vec<MatchRow>, ctor: Ctor, arity: u64) -> Vec<Vec<Pat>> {
+    let out: Vec<Vec<Pat>> = Vec.new()
+    let nc = covered.len()
+    for i in 0..nc {
+        let row: MatchRow = covered[i]
+        match row.head {
+            MatchHead.Wild => out.push(prefixed_wild(arity, row.tail)),
+            MatchHead.Ctor { ctor: c, args } => {
+                if c == ctor && args.len() == arity { out.push(prefixed(args, row.tail)); }
+            },
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn default_rows(covered: Vec<MatchRow>) -> Vec<Vec<Pat>> {
+    let out: Vec<Vec<Pat>> = Vec.new()
+    let nc = covered.len()
+    for i in 0..nc {
+        let row: MatchRow = covered[i]
+        if row.head is MatchHead.Wild {
+            out.push(row.tail.clone())
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn prefixed_wild(arity: u64, tail: Vec<Pat>) -> Vec<Pat> {
+    let nt = tail.len()
+    if arity == 0 && nt == 0 { return Vec.new() }
+    if nt == 0 { return Vec.filled(arity, Pat.Wild) }
+    let out: Vec<Pat> = Vec.with_capacity(arity + nt)
+    for _ in 0..arity { out.push(Pat.Wild) }
+    out.append_cloned(tail)
+    out
+}
+
+@overflow(wrap)
+priv fn prefixed<T: std.Clone>(front: Vec<T>, tail: Vec<T>) -> Vec<T> {
+    let nf = front.len()
+    let nt = tail.len()
+    if nf == 0 && nt == 0 { return Vec.new() }
+    if nt == 0 { return front.clone() }
+    if nf == 0 { return tail.clone() }
+    let out: Vec<T> = Vec.with_capacity(nf + nt)
+    out.append_cloned(front)
+    out.append_cloned(tail)
+    out
+}
+
+@inline
+@overflow(wrap)
+priv fn tail_of<T: std.Clone>(xs: Vec<T>) -> Vec<T> {
+    let n = xs.len()
+    if n <= 1 { return Vec.new() }
+    let out: Vec<T> = Vec.with_capacity(n - 1)
+    for k in 1..n { out.push(xs[k].clone()) }
+    out
+}

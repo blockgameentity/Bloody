@@ -1,0 +1,909 @@
+/// Focus/hover settling, render pass loop, layered canvas iteration, event routing, and the
+/// terminal `run` loop for `Runtime<Msg>`. Internal to `pkg/tui`.
+namespace tui
+
+/// Reusable O(overlays + canvases) bucket-sort scratch buffers for layered canvas rendering.
+priv struct CanvasScratch {
+    priv order: Vec<u64>,
+    priv offsets: Vec<u64>,
+    priv ov_layer: Vec<u64>,
+    priv slot_layer: Vec<u64>,
+    /// True when the immediately preceding canvas frame requested a one-shot OSC 8 rollover retry.
+    priv link_retry: bool = false,
+}
+
+priv fn canvas_scratch_new() -> CanvasScratch {
+    CanvasScratch {
+        order: Vec.with_capacity<u64>(0u64),
+        offsets: Vec.with_capacity<u64>(0u64),
+        ov_layer: Vec.with_capacity<u64>(0u64),
+        slot_layer: Vec.with_capacity<u64>(0u64),
+    }
+}
+
+priv fn patch_focus_flags(mut d: tui.engine.Decl, old_id: Id, new_id: Id) {
+    let old_node = d.find(old_id)
+    if old_node != tui.engine.NO_NODE {
+        let i = old_node.to_u64()
+        d.focus_flags[i] = d.focus_flags[i] & (0xffu8 ^ tui.engine.FOCUS_ACTIVE)
+    }
+    let new_node = d.find(new_id)
+    if new_node != tui.engine.NO_NODE {
+        let j = new_node.to_u64()
+        d.focus_flags[j] = d.focus_flags[j] | tui.engine.FOCUS_ACTIVE
+    }
+}
+
+priv fn chains_equal(a: Vec<Id>, b: Vec<Id>) -> bool {
+    let n = a.len()
+    if n != b.len() { return false }
+    for i in 0..n {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn reset_hover<Msg>(mut rt: Runtime<Msg>) {
+    let had_hover = !rt.focus.hovered.is_none()
+        || rt.hover_chain.len() > 0
+        || rt.prev_hover_chain.len() > 0
+    rt.focus.hovered = Id.none()
+    rt.hover_chain.clear()
+    rt.prev_hover_chain.clear()
+    rt.last_hover_msg_id = Id.none()
+    rt.last_hover_owner_id = 0
+    rt.mouse_col = -1
+    rt.mouse_row = -1
+    if had_hover {
+        rt.dirty = true; rt.layout_dirty = true
+    }
+}
+
+priv fn backdrop_msg(d: tui.engine.Decl, l: tui.engine.Laid) -> Option<u32> {
+    let n_ov = d.overlays.len()
+    let n_nodes = d.len()
+    let check_laid = l.rect.len() >= n_nodes
+    loop (k: u64 = n_ov) {
+        if k == 0 { break }
+        let sl = d.overlays[k - 1]
+        let nu = sl.node.to_u64()
+        if nu < n_nodes && (d.style[nu].flags & tui.engine.SFLAG_BACKDROP) != 0 && (!check_laid || tui.engine.is_laid_overlay(l, sl.node)) {
+            if sl.backdrop_msg_idx >= 0 {
+                return .Some(sl.backdrop_msg_idx.to_u32())
+            } else {
+                return .None
+            }
+        }
+        continue(k - 1)
+    }
+    .None
+}
+
+priv fn is_disabled(d: tui.engine.Decl, i: u64) -> bool {
+    (d.focus_flags[i] & tui.engine.FOCUS_DISABLED) != 0
+}
+
+priv fn can_activate(d: tui.engine.Decl, i: u64) -> bool {
+    !is_disabled(d, i) && d.msg_idx[i] >= 0
+}
+
+priv fn node_collapsed(d: tui.engine.Decl, l: tui.engine.Laid, i: u64) -> bool {
+    if (d.focus_flags[i] & tui.engine.FOCUS_COLLAPSED) != 0 { return true }
+    l.rect.len() == d.len() && tui.engine.tui_node_is_collapsed(d, l, i)
+}
+
+priv fn walk_clickable(d: tui.engine.Decl, start: u32) -> u32 {
+    let cur = start
+    loop {
+        if cur == tui.engine.NO_NODE { break tui.engine.NO_NODE }
+        let i = cur.to_u64()
+        let ff = d.focus_flags[i]
+        // Stop at disabled controls so explicit on_click callbacks neither fire nor bubble through.
+        if is_disabled(d, i) { break tui.engine.NO_NODE }
+        let can_focus = (ff & tui.engine.FOCUS_CAN) != 0
+        if can_focus || can_activate(d, i) { break cur }
+        if d.kind[i] is tui.engine.NodeKind.Overlay { break tui.engine.NO_NODE }
+        cur = d.parent[i]
+    }
+}
+
+priv fn begin_render<Msg>(mut rt: Runtime<Msg>, now_ns: u64) {
+    rt.view.reset(rt.cols, rt.rows, now_ns, rt.focus.current, rt.focus.hovered, rt.theme)
+    rt.view.width_method = rt.caps.width_method
+    rt.view.set_hover_state(rt.hover_chain, rt.mouse_col, rt.mouse_row)
+}
+
+priv fn hover_msg_id(d: tui.engine.Decl, msg_node: u32) -> Id {
+    let raw_hid = d.id[msg_node.to_u64()]
+    if raw_hid.is_none() {
+        Id { bits: msg_node.to_u64() | 0x8000_0000_0000_0000u64 }
+    } else {
+        raw_hid
+    }
+}
+
+/// Nearest keyed ancestor `Id.bits` for an anonymous hover handler node, or `0` for keyed nodes
+/// (whose own `Id` already encodes their ancestor chain) or unowned anonymous nodes.
+priv fn hover_owner_id(d: tui.engine.Decl, msg_node: u32) -> u64 {
+    let n = d.len()
+    let mu = msg_node.to_u64()
+    if mu >= n || !d.id[mu].is_none() { return 0u64 }
+    let cur = d.parent[mu]
+    let guard = 0u64
+    while cur != tui.engine.NO_NODE && cur.to_u64() < n && guard < tui.engine.MAX_TREE_DEPTH {
+        let ci = cur.to_u64()
+        let cid = d.id[ci]
+        if !cid.is_none() { return cid.bits }
+        if d.kind[ci] is tui.engine.NodeKind.Overlay { break }
+        cur = d.parent[ci]
+        guard = guard + 1
+    }
+    0u64
+}
+
+/// Re-hits `(c, r)` against the laid-out tree, refreshes `hover_chain` and `focus.hovered`, and
+/// returns `(chain_changed, hover_msg_node)`. `FOCUS_HOVERED` is stamped during rebuild in
+/// `view_push_node`.
+priv fn rehit_hover<Msg>(mut rt: Runtime<Msg>, c: u16, r: u16) -> (bool, u32) {
+    let hit = tui.engine.hit_test(rt.view.decl, rt.laid, c, r)
+    rt.hover_chain.clear()
+    let msg_node = tui.engine.NO_NODE
+    if hit is .Some(h) {
+        let n_nodes = rt.view.decl.len()
+        let cur = h.node
+        let guard = 0u64
+        while cur != tui.engine.NO_NODE && cur.to_u64() < n_nodes && guard < tui.engine.MAX_TREE_DEPTH {
+            let ci = cur.to_u64()
+            let cid = rt.view.decl.id[ci]
+            if !cid.is_none() { rt.hover_chain.push(cid) }
+            if msg_node == tui.engine.NO_NODE && rt.view.decl.hover_msg_idx[ci] >= 0 { msg_node = cur }
+            if rt.view.decl.kind[ci] is tui.engine.NodeKind.Overlay { break }
+            cur = rt.view.decl.parent[ci]
+            guard = guard + 1
+        }
+    }
+    rt.focus.hovered = if rt.hover_chain.len() > 0 { rt.hover_chain[0u64] } else { Id.none() }
+    let changed = !chains_equal(rt.hover_chain, rt.prev_hover_chain)
+    if changed {
+        rt.prev_hover_chain.clear()
+        let cn = rt.hover_chain.len()
+        for k in 0..cn { rt.prev_hover_chain.push(rt.hover_chain[k]) }
+        rt.dirty = true; rt.layout_dirty = true
+    }
+    (changed, msg_node)
+}
+
+/// Lays out `rt.view.decl`, syncs automatic focus and stored hover against the new geometry, and
+/// returns `true` when focus or hover chain changed so callers can run one bounded redraw pass.
+priv fn sync_layout_focus<Msg>(mut rt: Runtime<Msg>) -> bool {
+    rt.laid.width_method = rt.caps.width_method
+    tui.engine.layout(rt.view.decl, rt.cols, rt.rows, mut rt.laid)
+    tui.engine.sync_collapsed_focus(mut rt.view.decl, rt.laid)
+    let old_focus = rt.focus.current
+    rt.focus.sync_with_layout(rt.view.decl, rt.laid)
+    let focus_changed = rt.focus.current != old_focus
+    if focus_changed {
+        patch_focus_flags(mut rt.view.decl, old_focus, rt.focus.current)
+    }
+    rt.view.focused = rt.focus.current
+    let hover_changed = if rt.mouse_col >= 0 && rt.mouse_row >= 0 {
+        let (hc, msg_node) = rehit_hover(mut rt, rt.mouse_col.to_u16(), rt.mouse_row.to_u16())
+        if msg_node == tui.engine.NO_NODE
+            || hover_msg_id(rt.view.decl, msg_node) != rt.last_hover_msg_id
+            || hover_owner_id(rt.view.decl, msg_node) != rt.last_hover_owner_id {
+            rt.last_hover_msg_id = Id.none()
+            rt.last_hover_owner_id = 0
+        }
+        rt.view.hovered = rt.focus.hovered
+        rt.view.set_hover_state(rt.hover_chain, rt.mouse_col, rt.mouse_row)
+        hc
+    } else if !rt.focus.hovered.is_none() || rt.hover_chain.len() > 0 || rt.prev_hover_chain.len() > 0 {
+        reset_hover(mut rt)
+        rt.view.hovered = Id.none()
+        rt.view.set_hover_state(rt.hover_chain, rt.mouse_col, rt.mouse_row)
+        true
+    } else {
+        false
+    }
+    focus_changed || hover_changed
+}
+
+priv fn single_canvas_clip(d: tui.engine.Decl, l: tui.engine.Laid) -> Option<ui.tokens.Area> {
+    if d.canvases.len() != 1 { return .None }
+    let slot = d.canvases[0u64]
+    .Some(tui.engine.node_visible_inner_rect(d, l, slot.node.to_u64()))
+}
+
+/// Bounded settling pass cap for chained focus/hover layout updates (e.g. focus moves a widget
+/// under a stationary pointer, requiring a third pass to rebuild its hovered label and messages).
+pub const RENDER_PASSES: u8 = 4u8
+/// Paced retry interval (ms) when `render` exits dirty after exhausting `RENDER_PASSES`,
+/// so finite multi-pass chains still settle without busy-looping oscillating layouts.
+priv const SETTLE_RETRY_MS: u64 = 16u64
+/// Maximum queued incoming messages drained per loop iteration before rendering and polling.
+priv const MAX_RX_BATCH: u64 = 256u64
+
+priv fn finish_render_overlays<Msg>(mut rt: Runtime<Msg>) {
+    tui.engine.paint_overlays(rt.view.decl, rt.laid, rt.theme, mut rt.grid)
+}
+
+priv fn end_pass_needs_redraw<Msg>(mut rt: Runtime<Msg>) -> bool {
+    rt.view.finish_build()
+    sync_layout_focus(mut rt)
+}
+
+priv fn paint_and_encode<Msg>(mut rt: Runtime<Msg>, settled: bool) -> u64 {
+    tui.engine.paint(rt.view.decl, rt.laid, rt.theme, mut rt.grid)
+    rt.canvas.link_retry = false
+    rt.dirty = !settled; rt.layout_dirty = !settled
+    encode_frame(mut rt)
+}
+
+/// Updates dirty flags after a canvas paint pass. `paint_base` already retried a base-only
+/// rollover; if a canvas or overlay rolled over `rt.grid.links`, schedule at most one follow-up
+/// frame (instead of invoking `after_paint` twice) so an over-capacity static frame still settles.
+priv fn finish_canvas_dirty<Msg>(mut rt: Runtime<Msg>, settled: bool, link_gen: u64) {
+    let rolled = terminal.link_generation(rt.grid) != link_gen
+    let retry_links = rolled && (rt.layout_dirty || !rt.canvas.link_retry)
+    rt.canvas.link_retry = retry_links
+    rt.dirty = !settled || retry_links
+    rt.layout_dirty = !settled
+}
+
+/// Builds, lays out, paints and encodes one incremental frame delta into `rt.out` (clearing the
+/// previous `rt.out` and consuming `meta_dirty`), returning the encoded byte count. Pair with
+/// `flush` when driving a live host; use `paint_with_canvas` + `commit` to skip intermediate encodes.
+@inline
+pub fn Runtime.render<Msg>(mut rt: Runtime<Msg>, now_ns: u64, draw: |mut View<Msg>| -> ()) -> u64 {
+    let settled = for _pass: u8 in 0..RENDER_PASSES {
+        begin_render(mut rt, now_ns)
+        draw(mut rt.view)
+        if !end_pass_needs_redraw(mut rt) { break true }
+    } else {
+        false
+    }
+    paint_and_encode(mut rt, settled)
+}
+
+priv fn has_overlay_canvas(d: tui.engine.Decl) -> bool {
+    let n = d.canvases.len()
+    for i in 0..n {
+        if tui.engine.canvas_owner_overlay(d, d.canvases[i].node) != tui.engine.NO_NODE {
+            return true
+        }
+    }
+    false
+}
+
+priv const ZERO_U64: [u64; 64] = [0u64; 64]
+
+priv fn zero_u64s(mut v: Vec<u64>, len: u64) {
+    v.clear()
+    if len == 0 { return }
+    v.reserve(len)
+    let pos = 0u64
+    while pos < len {
+        let rem = len - pos
+        let chunk = if rem > 64 { 64u64 } else { rem }
+        std.buf.copy_from_slice<u64>(mut v.items, pos, ZERO_U64, 0u64, chunk)
+        pos += chunk
+    }
+}
+
+/// Bucket-sorts canvas slot indices by `(layer, decl_order)` in O(overlays + canvases) into `scratch`
+/// so `canvas_iter_next` visits each canvas once.
+/// After returning, layer `li`'s slots occupy `order[start..offsets[li]]` where `start` is `0` for
+/// `li == 0` and `offsets[li - 1]` otherwise.
+priv fn bucket_canvases(d: tui.engine.Decl, l: tui.engine.Laid, steps: u64, mut scratch: CanvasScratch) {
+    let n_nodes = d.len()
+    let n_dov = d.overlays.len()
+    let n_ov = l.overlays.len()
+    let cn = d.canvases.len()
+    zero_u64s(mut scratch.ov_layer, n_dov)
+    for k in 0..n_ov {
+        let ov_id = l.overlays[k]
+        let ov = ov_id.to_u64()
+        if ov < n_nodes {
+            let si = d.slot[ov].to_u64()
+            if si < n_dov && d.overlays[si].node == ov_id {
+                scratch.ov_layer[si] = k + 1
+            }
+        }
+    }
+    let end_k = steps + 1
+    zero_u64s(mut scratch.offsets, end_k)
+    zero_u64s(mut scratch.slot_layer, cn)
+    for ci in 0..cn {
+        let owner = tui.engine.canvas_owner_overlay(d, d.canvases[ci].node)
+        let li = if owner == tui.engine.NO_NODE {
+            0u64
+        } else {
+            let ou = owner.to_u64()
+            let mapped = if ou < n_nodes {
+                let si = d.slot[ou].to_u64()
+                if si < n_dov && d.overlays[si].node == owner {
+                    scratch.ov_layer[si]
+                } else {
+                    0u64
+                }
+            } else {
+                0u64
+            }
+            if mapped == 0 { steps } else { mapped }
+        }
+        scratch.slot_layer[ci] = li
+        if li < steps {
+            scratch.offsets[li + 1] = scratch.offsets[li + 1] + 1
+        }
+    }
+    for k in 1..end_k {
+        scratch.offsets[k] = scratch.offsets[k] + scratch.offsets[k - 1]
+    }
+    let total = scratch.offsets[steps]
+    zero_u64s(mut scratch.order, total)
+    for ci in 0..cn {
+        let li = scratch.slot_layer[ci]
+        if li < steps {
+            let p = scratch.offsets[li]
+            scratch.order[p] = ci
+            scratch.offsets[li] = p + 1
+        }
+    }
+}
+
+/// Prepares one canvas callback invocation for slot `ci`, keeping `rt.view.decl.canvases` intact
+/// and filtering active helpers via `active_canvas_slot`. Resolves `ci`'s visible inner bounds
+/// directly from its node, pushes any clip onto `rt.grid`, and returns
+/// `(should_invoke, pushed_clip)`.
+priv fn enter_canvas_step<Msg>(mut rt: Runtime<Msg>, ci: u64, layered: bool) -> (bool, bool) {
+    if !layered {
+        return match single_canvas_clip(rt.view.decl, rt.laid) {
+            .Some(ca) => { terminal.push_clip(mut rt.grid, ca); (true, true) },
+            .None => (true, false),
+        }
+    }
+    let slot = rt.view.decl.canvases[ci]
+    let vis = tui.engine.node_visible_inner_rect(rt.view.decl, rt.laid, slot.node.to_u64())
+    if vis.is_empty() { return (false, false) }
+    rt.view.decl.active_canvas_slot = ci.to_u32()
+    terminal.push_clip(mut rt.grid, vis)
+    (true, true)
+}
+
+/// Advances to canvas layer `li` (0 = base, `k + 1` = overlay `k`), painting overlay `k` when
+/// entering it.
+priv fn enter_canvas_layer<Msg>(mut rt: Runtime<Msg>, li: u64) {
+    if li == 0 { return }
+    let ov = rt.laid.overlays[li - 1]
+    tui.engine.paint_overlay_node(rt.view.decl, rt.laid, rt.theme, mut rt.grid, ov)
+}
+
+@derive(Copy)
+priv struct CanvasIter {
+    layered: bool,
+    steps: u64,
+    li: u64,
+    pos: u64,
+    end: u64,
+    layer_entered: bool,
+}
+
+priv fn canvas_iter_begin<Msg>(mut rt: Runtime<Msg>) -> CanvasIter {
+    tui.engine.paint_base(rt.view.decl, rt.laid, rt.theme, mut rt.grid)
+    let layered = has_overlay_canvas(rt.view.decl)
+    let steps = if layered { 1u64 + rt.laid.overlays.len() } else { 1u64 }
+    if layered {
+        bucket_canvases(rt.view.decl, rt.laid, steps, mut rt.canvas)
+    }
+    CanvasIter { layered, steps, li: 0, pos: 0, end: 0, layer_entered: false }
+}
+
+priv fn canvas_iter_next<Msg>(mut rt: Runtime<Msg>, mut it: CanvasIter) -> Option<bool> {
+    while it.li < it.steps {
+        if !it.layer_entered {
+            if it.layered {
+                enter_canvas_layer(mut rt, it.li)
+                it.pos = if it.li == 0 { 0u64 } else { rt.canvas.offsets[it.li - 1] }
+                it.end = rt.canvas.offsets[it.li]
+            } else {
+                it.pos = 0
+                it.end = 1
+            }
+            it.layer_entered = true
+        }
+        while it.pos < it.end {
+            let p = it.pos
+            it.pos = p + 1
+            let ci = if it.layered { rt.canvas.order[p] } else { 0u64 }
+            let (run, clipped) = enter_canvas_step(mut rt, ci, it.layered)
+            if run { return .Some(clipped) }
+        }
+        it.li = it.li + 1
+        it.layer_entered = false
+    }
+    if !it.layered { finish_render_overlays(mut rt) }
+    .None
+}
+
+priv fn canvas_iter_leave<Msg>(mut rt: Runtime<Msg>, clipped: bool) {
+    if clipped { terminal.pop_clip(mut rt.grid) }
+    rt.view.decl.active_canvas_slot = tui.engine.NO_NODE
+}
+
+/// Builds, lays out, and paints one frame (including canvases in their owning layer and overlays)
+/// without encoding or advancing the terminal diff encoder (re-checking focus and stationary-mouse
+/// hover up to `RENDER_PASSES`). Pair with `commit` before `flush` to emit the encoded delta.
+/// If a canvas or overlay rolls over `Grid.links`, `is_dirty()` stays `true` for at most one
+/// retry frame (re-armed on the next `layout_dirty` redraw) instead of calling `after_paint` twice.
+@inline
+pub fn Runtime.paint_with_canvas<Msg>(
+    mut rt: Runtime<Msg>,
+    now_ns: u64,
+    draw: |mut View<Msg>| -> (),
+    after_paint: |tui.engine.Decl, tui.engine.Laid, mut terminal.Grid| -> (),
+) {
+    let settled = for _pass: u8 in 0..RENDER_PASSES {
+        begin_render(mut rt, now_ns)
+        draw(mut rt.view)
+        if !end_pass_needs_redraw(mut rt) { break true }
+    } else {
+        false
+    }
+    let it = canvas_iter_begin(mut rt)
+    let link_gen = terminal.link_generation(rt.grid)
+    loop {
+        match canvas_iter_next(mut rt, mut it) {
+            .None => break,
+            .Some(clipped) => {
+                defer { canvas_iter_leave(mut rt, clipped) }
+                after_paint(rt.view.decl, rt.laid, mut rt.grid)
+            },
+        }
+    }
+    finish_canvas_dirty(mut rt, settled, link_gen)
+}
+
+/// Encodes the latest painted frame into `rt.out` without altering current dirty flags and
+/// returns the encoded byte count.
+pub fn Runtime.commit<Msg>(mut rt: Runtime<Msg>) -> u64 {
+    encode_frame(mut rt)
+}
+
+/// Like `render`, then invokes `after_paint` for each canvas's owning layer (after that layer's
+/// background and before higher overlays) so direct canvas painting lands before encoding.
+/// If a canvas or overlay rolls over `Grid.links`, the current frame is still encoded (with
+/// earlier links cleared) and `is_dirty()` stays `true` for at most one retry frame.
+@inline
+pub fn Runtime.render_with_canvas<Msg>(
+    mut rt: Runtime<Msg>,
+    now_ns: u64,
+    draw: |mut View<Msg>| -> (),
+    after_paint: |tui.engine.Decl, tui.engine.Laid, mut terminal.Grid| -> (),
+) -> u64 {
+    let settled = for _pass: u8 in 0..RENDER_PASSES {
+        begin_render(mut rt, now_ns)
+        draw(mut rt.view)
+        if !end_pass_needs_redraw(mut rt) { break true }
+    } else {
+        false
+    }
+    let it = canvas_iter_begin(mut rt)
+    let link_gen = terminal.link_generation(rt.grid)
+    loop {
+        match canvas_iter_next(mut rt, mut it) {
+            .None => break,
+            .Some(clipped) => {
+                defer { canvas_iter_leave(mut rt, clipped) }
+                after_paint(rt.view.decl, rt.laid, mut rt.grid)
+            },
+        }
+    }
+    finish_canvas_dirty(mut rt, settled, link_gen)
+    encode_frame(mut rt)
+}
+
+priv fn route_key<Msg>(mut rt: Runtime<Msg>, code: u32, mods: u8, kind: u8) -> Option<u32> {
+    if kind == terminal.KEY_RELEASE { return .None }
+    if code == terminal.KEY_TAB && (mods & (tui.engine.KEY_MOD_MASK & ~terminal.MOD_SHIFT)) == 0 {
+        let old = rt.focus.current
+        let changed = if (mods & terminal.MOD_SHIFT) != 0 {
+            rt.focus.prev(rt.view.decl)
+        } else {
+            rt.focus.next(rt.view.decl)
+        }
+        if changed {
+            patch_focus_flags(mut rt.view.decl, old, rt.focus.current)
+            rt.view.focused = rt.focus.current
+            rt.dirty = true; rt.layout_dirty = true
+        }
+        return .None
+    }
+    if (code == terminal.KEY_ENTER || code == 32) && (mods & tui.engine.KEY_MOD_MASK) == 0 {
+        let f = rt.focus.current
+        if f.is_none() { return .None }
+        let node = rt.view.decl.find(f)
+        if node == tui.engine.NO_NODE { return .None }
+        let i = node.to_u64()
+        if !can_activate(rt.view.decl, i) || node_collapsed(rt.view.decl, rt.laid, i) {
+            return .None
+        }
+        let k = rt.view.decl.kind[i]
+        if k is tui.engine.NodeKind.Input { return .None }
+        return .Some(rt.view.decl.msg_idx[i].to_u32())
+    }
+    .None
+}
+
+priv fn route_mouse<Msg>(mut rt: Runtime<Msg>, kind: u8, button: u8, col: u32, row: u32) -> Option<u32> {
+    let c = u16_from_u32(col)
+    let r = u16_from_u32(row)
+    if kind == terminal.MOUSE_LEAVE {
+        reset_hover(mut rt)
+        return .None
+    }
+    if kind == terminal.MOUSE_MOVE || kind == terminal.MOUSE_PRESS || kind == terminal.MOUSE_DRAG || kind == terminal.MOUSE_RELEASE {
+        if c >= rt.cols || r >= rt.rows {
+            reset_hover(mut rt)
+            return .None
+        } else {
+            rt.mouse_col = if c > 32767 { 32767i16 } else { c.to_i16() }
+            rt.mouse_row = if r > 32767 { 32767i16 } else { r.to_i16() }
+            let (_changed, msg_node) = rehit_hover(mut rt, c, r)
+            if kind == terminal.MOUSE_MOVE {
+                if msg_node != tui.engine.NO_NODE {
+                    let hid = hover_msg_id(rt.view.decl, msg_node)
+                    let owner = hover_owner_id(rt.view.decl, msg_node)
+                    if hid != rt.last_hover_msg_id || owner != rt.last_hover_owner_id {
+                        rt.last_hover_msg_id = hid
+                        rt.last_hover_owner_id = owner
+                        return .Some(rt.view.decl.hover_msg_idx[msg_node.to_u64()].to_u32())
+                    }
+                } else {
+                    rt.last_hover_msg_id = Id.none()
+                    rt.last_hover_owner_id = 0
+                }
+                return .None
+            }
+            if msg_node == tui.engine.NO_NODE
+                || hover_msg_id(rt.view.decl, msg_node) != rt.last_hover_msg_id
+                || hover_owner_id(rt.view.decl, msg_node) != rt.last_hover_owner_id {
+                rt.last_hover_msg_id = Id.none()
+                rt.last_hover_owner_id = 0
+            }
+        }
+    }
+    if kind == terminal.MOUSE_PRESS && button == 0 {
+        let hit = tui.engine.hit_test(rt.view.decl, rt.laid, c, r)
+        match hit {
+            .None => backdrop_msg(rt.view.decl, rt.laid),
+            .Some(h) => {
+                let node = walk_clickable(rt.view.decl, h.node)
+                if node == tui.engine.NO_NODE { return .None }
+                let trap = tui.engine.active_trap_in_layout(rt.view.decl, rt.laid)
+                if trap != tui.engine.NO_NODE && !tui.engine.in_focus_scope(rt.view.decl, trap, node) { return .None }
+                let i = node.to_u64()
+                if node_collapsed(rt.view.decl, rt.laid, i) { return .None }
+                let ff = rt.view.decl.focus_flags[i]
+                let can_focus = (ff & tui.engine.FOCUS_CAN) != 0 && (ff & tui.engine.FOCUS_DISABLED) == 0
+                let node_id = rt.view.decl.id[i]
+                if can_focus && !node_id.is_none() {
+                    let old = rt.focus.current
+                    let moved = rt.focus.set(rt.view.decl, node_id)
+                    if moved || rt.focus.current != old {
+                        patch_focus_flags(mut rt.view.decl, old, rt.focus.current)
+                        rt.view.focused = rt.focus.current
+                        rt.dirty = true; rt.layout_dirty = true
+                    }
+                }
+                let mi = rt.view.decl.msg_idx[i]
+                if mi >= 0 { return .Some(mi.to_u32()) }
+                .None
+            },
+        }
+    } else {
+        .None
+    }
+}
+
+/// Latches `Decoder.resumed` into `rt.pending_resumed` and consumes it on the next `Event.Resize`.
+/// Because `terminal.Event.Resize` carries no `resumed` bit, latching ensures callers that coalesce
+/// identical resize events in one drained batch never suppress a SIGCONT resume redraw.
+priv fn take_resumed<Msg>(mut rt: Runtime<Msg>, ev: terminal.Event) -> bool {
+    if rt.keys.cursor.resumed {
+        rt.keys.cursor.resumed = false
+        rt.pending_resumed = true
+    }
+    if ev is terminal.Event.Resize { .. } {
+        let res = rt.pending_resumed
+        rt.pending_resumed = false
+        res
+    } else {
+        false
+    }
+}
+
+/// Routes one decoded terminal event with explicit `resumed` provenance into runtime state.
+priv fn route_terminal_event<Msg>(mut rt: Runtime<Msg>, ev: terminal.Event, resumed: bool) -> Option<u32> {
+    if rt.ground.follow || !(ev is terminal.Event.Background { .. }) {
+        rt.modes.hear(ev, rt.keys.cursor.form)
+    }
+    match ev {
+        terminal.Event.Resize { cols, rows, width: _, height: _, inband } => {
+            apply_resize_event(mut rt, cols, rows, inband, resumed)
+            .None
+        },
+        terminal.Event.Focus { gained } => {
+            rt.focused_win = gained
+            if !gained {
+                reset_hover(mut rt)
+            }
+            rt.dirty = true; rt.layout_dirty = true
+            .None
+        },
+        terminal.Event.Mode { mode, value } => {
+            terminal.encoder_on_mode(mut rt.enc, mode.to_u64(), value.to_u64())
+            let old_color = rt.caps.color
+            if rt.caps.apply_event(ev) {
+                apply_caps(mut rt, old_color, true)
+            }
+            .None
+        },
+        terminal.Event.Truecolor => {
+            let old_color = rt.caps.color
+            if rt.caps.apply_event(ev) {
+                apply_caps(mut rt, old_color, true)
+            }
+            .None
+        },
+        terminal.Event.TermVersion { kind: _, major: _, minor: _, patch: _ } => {
+            let old_color = rt.caps.color
+            let changed = rt.caps.apply_event(ev)
+            apply_caps(mut rt, old_color, changed)
+            .None
+        },
+        .KittyFlags { flags: _ } | .DeviceAttrs => {
+            let old_color = rt.caps.color
+            if rt.caps.apply_event(ev) {
+                apply_caps(mut rt, old_color, true)
+            }
+            .None
+        },
+        terminal.Event.Background { light, rgb } => {
+            note_background(mut rt, light, rgb)
+            .None
+        },
+        terminal.Event.Key { code, mods, kind, key: _, us_key: _ } => route_key(mut rt, code, mods, kind),
+        terminal.Event.Mouse { kind, button, col, row, mods: _, sub_x: _, sub_y: _ } => route_mouse(mut rt, kind, button, col, row),
+        _ => .None,
+    }
+}
+
+/// Routes one decoded terminal event into runtime state, returning a message index when the
+/// focused or clicked node dispatches one.
+pub fn Runtime.route_event<Msg>(mut rt: Runtime<Msg>, ev: terminal.Event) -> Option<u32> {
+    let res = take_resumed(mut rt, ev)
+    route_terminal_event(mut rt, ev, res)
+}
+
+priv fn is_ctrl_c(ev: terminal.Event) -> bool {
+    if ev is terminal.Event.Key { code, mods, kind, key, us_key } {
+        if kind == terminal.KEY_RELEASE { return false }
+        let m = mods & tui.engine.KEY_MOD_MASK
+        if m == terminal.MOD_CTRL {
+            if code == 99 || code == 67 || code == 3 { return true }
+            if key != 0 && (key == 99 || key == 67) { return true }
+            let non_ascii = key > 127 || (key == 0 && code > 127)
+            let us_is_c = match us_key {
+                .Some(u) => u == 99 || u == 67,
+                .None => false,
+            }
+            if non_ascii && us_is_c { return true }
+        }
+        return code == 3 && m == 0
+    }
+    false
+}
+
+/// Runs up to `RENDER_PASSES` render passes directly into `rt.view` until focus/hover
+/// settles, returning `true` when no further pass is needed.
+priv fn settle_view<S: std.Storable, Msg: std.Storable>(
+    mut rt: Runtime<Msg>,
+    mut state: S,
+    now_ns: u64,
+    draw: |mut S, mut View<Msg>| -> (),
+) -> bool {
+    for _pass: u8 in 0..RENDER_PASSES {
+        begin_render(mut rt, now_ns)
+        draw(mut state, mut rt.view)
+        if !end_pass_needs_redraw(mut rt) { return true }
+    }
+    false
+}
+
+/// Applies the `Action` returned for one event, marking `rt` dirty on `Redraw` and returning
+/// `true` when the loop should quit (including unhandled Ctrl-C).
+priv fn apply_event_action<Msg>(mut rt: Runtime<Msg>, routed: Option<u32>, ev: terminal.Event, act: Action) -> bool {
+    match act {
+        Action.Quit => true,
+        Action.Redraw => { rt.mark_dirty(); false },
+        Action.None => (routed is .None) && is_ctrl_c(ev),
+    }
+}
+
+/// Dispatches decoded `events` against `state` without compacting `rt.rx`, rebuilding the
+/// declaration and layout before the next event whenever `rt` becomes dirty. Returns `true`
+/// when a callback requested quit or left Ctrl-C unhandled.
+priv fn dispatch_events<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
+    mut rt: Runtime<Msg>,
+    mut state: S,
+    events: [terminal.Event],
+    now_ns: u64,
+    draw: |mut S, mut View<Msg>| -> (),
+    on: |mut S, move Msg| -> Action,
+    on_event: |mut S, terminal.Event, [u8]| -> Action,
+) -> bool {
+    for ev in events {
+        if rt.layout_dirty {
+            rt.layout_dirty = !settle_view(mut rt, mut state, now_ns, draw)
+        }
+        let routed = rt.route_event(ev)
+        let act = match routed {
+            .Some(ix) => match rt.msg_at(ix) {
+                .Some(m) => on(mut state, move m),
+                .None => Action.None,
+            },
+            .None => on_event(mut state, ev, rt.rx.view_of()),
+        }
+        if apply_event_action(mut rt, routed, ev, act) {
+            return true
+        }
+    }
+    false
+}
+
+/// Drains at most `max_batch` queued messages from `rx_ch`, returning `(quit, dirty, more_rx)`.
+/// `more_rx` is true when the batch filled so the loop can render pending frames and poll
+/// non-blockingly before draining again.
+priv fn drain_rx_batch<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
+    rx_ch: std.sync.Channel<Msg>,
+    mut state: S,
+    on: |mut S, move Msg| -> Action,
+    max_batch: u64,
+) -> (bool, bool, bool) {
+    let dirty = false
+    let drained = 0u64
+    while drained < max_batch {
+        let got = rx_ch.try_recv()
+        match move got {
+            .Ok(msg) => {
+                match on(mut state, move msg) {
+                    Action.Quit => return (true, dirty, false),
+                    Action.Redraw => { dirty = true },
+                    Action.None => (),
+                }
+                drained = drained + 1u64
+            },
+            .Err(_) => break,
+        }
+    }
+    (false, dirty, max_batch > 0u64 && drained == max_batch)
+}
+
+/// Runs the terminal event loop on `rt` until quit or terminal loss, draining messages from
+/// `rx_ch` and input from the terminal. `state` is borrowed mutably so the caller keeps the final
+/// state after exit. `draw` declares the frame directly into `mut View<Msg>` (and may be invoked
+/// multiple times per frame and between batched events while settling focus/hover), `on` updates
+/// `state` from routed widget messages or `rx_ch`, and `on_event` receives decoded events that
+/// produced no widget message (with `rx` borrowed uncompacted so `Event.Paste` spans stay valid).
+/// Returning `Action.None` for Ctrl-C exits cleanly through `terminal.Host.close`. Clears pending
+/// frame-flush state before closing its host; create a fresh `Runtime` for any subsequent `run`
+/// call or replacement `Host`.
+pub fn run<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
+    mut rt: Runtime<Msg>,
+    mut state: S,
+    config: RunConfig,
+    wch: terminal.WakeChannel,
+    rx_ch: std.sync.Channel<Msg>,
+    draw: |mut S, mut View<Msg>| -> (),
+    on: |mut S, move Msg| -> Action,
+    on_event: |mut S, terminal.Event, [u8]| -> Action,
+) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+    let h = open_host(config)
+    run_with_host(mut rt, mut state, move h, config, wch, rx_ch, draw, on, on_event)
+}
+
+priv fn run_with_host<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
+    mut rt: Runtime<Msg>,
+    mut state: S,
+    move h: terminal.Host,
+    cfg: RunConfig,
+    wch: terminal.WakeChannel,
+    rx_ch: std.sync.Channel<Msg>,
+    draw: |mut S, mut View<Msg>| -> (),
+    on: |mut S, move Msg| -> Action,
+    on_event: |mut S, terminal.Event, [u8]| -> Action,
+) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    if !h.is_tty() {
+        clear_flush_state(mut rt)
+        return terminal.Host.close(move h)
+    }
+    let ws = h.size()
+    if ws.ws_col > 0 && ws.ws_row > 0 {
+        rt.resize(ws.ws_col, ws.ws_row)
+        note_host_size(mut rt, ws)
+    }
+    let scratch: [u8; 4096] = [0; 4096]
+    let events = Vec.with_capacity<terminal.Event>(64u64)
+    let quit = false
+    let status = 0i32
+    let next_tick = if cfg.tick_ms > 0 { add_ns(h.now(), cfg.tick_ms) } else { 0u64 }
+    while !quit && h.is_tty() {
+        // Drain prequeued or woken messages before rendering/blocking.
+        let (rx_quit, rx_dirty, more_rx) = drain_rx_batch(rx_ch, mut state, on, MAX_RX_BATCH)
+        if rx_dirty { rt.mark_dirty() }
+        if rx_quit { break }
+        if rt.modes.want != 0 {
+            if !h.apply(mut rt.modes) {
+                status = 1
+                break
+            }
+        }
+        let retry_dl = 0u64
+        if rt.is_dirty() {
+            let now = h.now()
+            let settled = settle_view(mut rt, mut state, now, draw)
+            let _ = paint_and_encode(mut rt, settled)
+            if !rt.flush(mut h) {
+                status = 1
+                break
+            }
+            if rt.is_dirty() {
+                retry_dl = add_ns(h.now(), SETTLE_RETRY_MS)
+            }
+        }
+        let wait_base = min_deadline(next_tick, retry_dl)
+        let deadline = rt.keys.wait_deadline(wait_base)
+        compact_rx_impl(mut rt)
+        let poll_dl = if more_rx { 1u64 } else { deadline }
+        let ready = rt.poll_host(mut h, wch, poll_dl, mut scratch)
+        if ready < 0 {
+            status = 1
+            break
+        }
+        let input_ready = (ready & terminal.WAIT_INPUT) != 0 || rt.rx.len() > 0
+        let has_now = false
+        let ev_now = 0u64
+        let dl_due = if !input_ready && rt.keys.deadline != 0 {
+            let key_timed_out = ready == 0 && !more_rx && (wait_base == 0 || wait_base >= rt.keys.deadline)
+            if key_timed_out {
+                true
+            } else {
+                ev_now = h.now()
+                has_now = true
+                deadline_due(if ready == 0 { terminal.WAIT_WAKE } else { ready }, rt.keys.deadline, ev_now)
+            }
+        } else {
+            false
+        }
+        if input_ready || dl_due {
+            if !has_now { ev_now = h.now() }
+            events.clear()
+            drain_events(mut rt, ev_now, mut events)
+            h.sync_input_deadline(rt.keys.deadline)
+            if dispatch_events(mut rt, mut state, events.view_of(), ev_now, draw, on, on_event) {
+                quit = true
+            }
+        }
+        if cfg.tick_ms > 0 {
+            let now2 = h.now()
+            if now2 >= next_tick {
+                next_tick = add_ns(now2, cfg.tick_ms)
+                rt.mark_dirty()
+            }
+        }
+    }
+    clear_host_progress(mut rt, mut h)
+    clear_flush_state(mut rt)
+    let hc = terminal.Host.close(move h)
+    if hc != 0 { hc } else { status }
+}

@@ -1,0 +1,173 @@
+namespace blood.drive;
+
+/// One `app` package's `units` imported into a fresh store at `store`, drafting on `workers`,
+/// with every registry row and import site the batch recorded, spelled in recording order.
+priv fn qd_import_rows(store: str, units: Vec<blood.ingest.SourceUnit>, workers: u64) -> (Vec<blood_core.EditOp>, Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { blood.store_v2.DiskFault, std.sys.IoError, ImportFault } {
+    let cuts = blood.store_v2.Cuts {}
+    blood.store_v2.initialize(store, blood.query.IMAGE_WRITER, blood.query.IMAGE_BRANCH, mut cuts)?
+    let owner = blood.store_v2.recover_tip(store)?
+    let app = blood.PkgMeta { id: blood.PackageId.of_root("app"), root: "app", entry: "", trust: .User, allow_ffi: false }
+    let names = Map.new<blood.PackageId, str>()
+    names.insert(app.id, "app")
+    let delta = blood.ingest.IngestDelta { pkgs: [app], ops: [blood.ingest.DeltaOp.Upsert { unit: u.clone() } for u in units] }
+    let registry: Vec<V2Decl> = []
+    let sites = ImportSites {}
+    let edits = import_query_edits(mut owner, QueryStd {}, delta, .WhenClean, [], workers, names, mut registry, mut sites)?
+    let rows: Vec<str> = []
+    for r in registry {
+        let test_mark = if r.is_test { "test" } else { "item" }
+        rows.push("decl ${r.store_name} ${r.name.pkg}:${r.name.ns}.${r.name.label} ${r.path} $test_mark ${r.lineage.hi}:${r.lineage.lo}")
+    }
+    for i in 0..sites.names.keys.len() {
+        let n = sites.names.keys.get(i)
+        let s = sites.names.values.get(i)
+        rows.push("site ${n.pkg}:${n.ns}.${n.label} ${s.path} ${s.lineage.hi}:${s.lineage.lo} ${s.text.to_u64()} ${s.map.to_u64()}")
+    }
+    (edits, rows)
+}
+
+test "import_query_edits drafts a pool-sized batch identically on 1 and 8 workers" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            // Three declarations per file (a struct, its companion and a caller): 72 in all.
+            let units: Vec<blood.ingest.SourceUnit> = []
+            for i in 0..24 {
+                units.push(blood.ingest.SourceUnit {
+                    path: "app/m_${i}.blood", batch: "app",
+                    text: "namespace app; pub struct S${i} { v: u64 } pub fn S${i}.get(s: S${i}) -> u64 { s.v + ${i} } pub fn f_${i}() -> u64 { S${i}.get(S${i} { v: ${i} }) }",
+                })
+            }
+            let (one, one_rows) = qd_import_rows("/store1", units, 1)?
+            let (pooled, pooled_rows) = qd_import_rows("/store8", units, 8)?
+            assert one.len() >= QV2_PAR_DRAFT_MIN
+            assert one == pooled
+            assert one_rows == pooled_rows
+        }
+    }
+}
+
+test "import_query_edits scopes a pool-sized batch on the pool and registers it in declaration order" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            // Per file: a public nominal with a method, a private nominal whose method a
+            // same-file dot call reaches (scoped on the pool), a caller and a test: 144 in all.
+            // No `std` is mounted, so the test calls without `assert` (it binds `std.test.Asserts`).
+            let units: Vec<blood.ingest.SourceUnit> = []
+            for i in 0..24 {
+                units.push(blood.ingest.SourceUnit {
+                    path: "app/p_${i}.blood", batch: "app",
+                    text: "namespace app;\npub struct S${i} { v: u64 }\npub fn S${i}.get(s: S${i}) -> u64 { s.v + ${i} }\npriv struct Q${i} { w: u64 }\npriv fn Q${i}.twice(q: Q${i}) -> u64 { q.w * 2 }\npub fn g_${i}() -> u64 { Q${i} { w: ${i} }.twice() + S${i}.get(S${i} { v: 1 }) }\ntest \"g ${i}\" { let _ = g_${i}(); () }\n",
+                })
+            }
+            let (one, one_rows) = qd_import_rows("/store1", units, 1)?
+            let (pooled, pooled_rows) = qd_import_rows("/store8", units, 8)?
+            assert one.len() >= QV2_PAR_DRAFT_MIN
+            assert one == pooled
+            assert one_rows.len() > one.len()
+            assert one_rows == pooled_rows
+            assert one_rows.any(|r: str| -> bool { r.starts_with("decl ") && r.contains(" test ") })
+        }
+    }
+}
+
+/// A declaration named `pkg:ns.label` for the sort tests; only its name is read.
+priv fn qd_named(pkg: str, ns: str, label: str) -> ImportDecl {
+    let binding = blood.ingest.Binding {
+        name: label.clone(), lineage: blood.ingest.zero_lineage(), form: blood.zero_hash(), targets: []
+        def: blood.zero_hash(), text: .None
+    }
+    ImportDecl {
+        name: blood_core.DefName { pkg: pkg.clone(), ns: ns.clone(), label: label.clone() }, lexical: ""
+        lineage: blood.ingest.zero_lineage(), binding, visibility: .Public, members: Map.new(), op_params: []
+    }
+}
+
+test "qv2_decl_order sorts by DefName, ties in capture order, identically on 1 and 8 workers" {
+    // Packages out of order and prefixes of one another, namespaces and labels sharing 8 or more
+    // leading bytes, and every name captured twice: 1,200 declarations, past the pool threshold.
+    let pkgs: Vec<str> = ["zeta", "app_longer_name", "app", "ap"]
+    let nss: Vec<str> = ["", "core_ext_longname", "core_ext_longnamf", "core_ext", "corf", "core"]
+    let labels: Vec<str> = ["x_twelve_bytes", "x", "x_twelve_bytez", "x_twelve", "y"]
+    let decls: Vec<ImportDecl> = []
+    let pkg_of: Vec<u32> = []
+    for i in 0..1200 {
+        // 7919 is prime to 600, so each of the 600 names lands on two capture indices.
+        let j = (i * 7919) % 600
+        let a = j / 24
+        decls.push(qd_named(pkgs[j % 4], nss[(j / 4) % 6], "${labels[a % 5]}${a / 5}"))
+        pkg_of.push((j % 4).to_u32())
+    }
+    let dv = decls.view_of()
+    let want: Vec<u32> = [i.to_u32() for i in 0..decls.len()]
+    want.sort_unstable_by(|a: u32, b: u32| -> std.Ordering {
+        let by_name = dv[a.to_u64()].name.cmp(dv[b.to_u64()].name)
+        if by_name is std.Ordering.Equal { qv2_order(a.to_u64(), b.to_u64()) } else { by_name }
+    })
+    let one = qv2_decl_order(dv, pkgs.view_of(), pkg_of.view_of(), 1)
+    let pooled = qv2_decl_order(dv, pkgs.view_of(), pkg_of.view_of(), 8)
+    assert decls.len() >= QV2_POOL_ROWS_MIN
+    assert one == want
+    assert pooled == want
+}
+
+test "qv2_peek_slot_form_bytes classifies tags without decoding and rejects bad framing" {
+    assert qv2_peek_slot_form_bytes([]) is .None
+    let bad_ver: Vec<u8> = []
+    blood.codec.put_le(mut bad_ver, blood.ingest.SLOT_FORM_MAGIC.to_u64(), 4u64)
+    assert qv2_peek_slot_form_bytes(bad_ver.view_of()) is .None
+    bad_ver.push(0u8)
+    bad_ver.push(0u8)
+    assert qv2_peek_slot_form_bytes(bad_ver.view_of()) is .None
+    assert qv2_peek_slot_form_bytes([0u8, 0u8, 0u8, 0u8, blood.ingest.SLOT_FORM_VERSION]) is .None
+
+    let empty_canon = blood.ingest.slot_form_encode(blood.ingest.SlotForm {
+        stem: blood.zero_hash(),
+        iface_stem: blood.zero_hash(),
+        canon: [],
+        uses: [],
+        slots: [],
+    })
+    assert qv2_peek_slot_form_bytes(empty_canon.view_of()) is .None
+
+    let cases: Vec<(u8, bool)> = [
+        (blood.codec.def_tag_byte(.Fn), false),
+        (blood.codec.def_tag_byte(.Const), false),
+        (blood.codec.def_tag_byte(.Test), false),
+        (blood.codec.def_tag_byte(.Service), false),
+        (blood.codec.def_tag_byte(.Layer), false),
+        (blood.codec.def_tag_byte(.Bundle), false),
+        (blood.codec.def_tag_byte(.Struct), true),
+        (blood.codec.def_tag_byte(.Enum), true),
+        (blood.codec.def_tag_byte(.Trait), true),
+        (blood.codec.def_tag_byte(.Refined), true),
+        (blood.codec.def_tag_byte(.Impl), false),
+        (254u8, false),
+    ]
+    for pair in cases {
+        let (tb, want_reg) = pair
+        let raw = blood.ingest.slot_form_encode(blood.ingest.SlotForm {
+            stem: blood.Hash { a: 1u64, b: 2u64, c: 3u64, d: 4u64 },
+            iface_stem: blood.Hash { a: 5u64, b: 6u64, c: 7u64, d: 8u64 },
+            canon: [tb, 0u8, 1u8],
+            uses: [],
+            slots: [],
+        })
+        assert qv2_peek_slot_form_bytes(raw.view_of()) == Option.Some((tb, want_reg))
+        // Truncated inside header (4), version (5), hashes (10), length (13), canon start (14), and canon (16) -> None.
+        for cut in [4u64, 5u64, 10u64, 13u64, 14u64, 16u64] {
+            assert qv2_peek_slot_form_bytes(raw.view_of()[0u64..cut]) is .None
+        }
+    }
+
+    // Multi-byte varint hashes + companion-tagged Impl ("~comp:0") must request pass-1 registration.
+    let impl_tb = blood.codec.def_tag_byte(.Impl)
+    let comp_canon: Vec<u8> = [impl_tb, 0u8, 126u8, 99u8, 111u8, 109u8, 112u8, 58u8, 48u8]
+    let raw_comp = blood.ingest.slot_form_encode(blood.ingest.SlotForm {
+        stem: blood.Hash { a: std.u64.MAX, b: 1u64 << 56u64, c: 128u64, d: 16384u64 },
+        iface_stem: blood.Hash { a: 1u64 << 63u64, b: (1u64 << 56u64) - 1u64, c: 0u64, d: 127u64 },
+        canon: comp_canon,
+        uses: [],
+        slots: [],
+    })
+    assert qv2_peek_slot_form_bytes(raw_comp.view_of()) == Option.Some((impl_tb, true))
+}

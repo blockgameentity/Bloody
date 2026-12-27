@@ -1,0 +1,872 @@
+namespace bsqlite;
+
+// B8 acceptance: VACUUM MAIN through bounded 64 KiB journal and install runs,
+// the allocation-free arrival spool, and CREATE INDEX parity. Judged by exact
+// row digests and, where a sqlite3 binary is installed, stock SQLite's
+// integrity_check and row listing (our integrity_check certifies only small
+// secondary indexes).
+
+/// Run sql against db with dir as scratch and return its text output.
+priv fn b8_run(dir: str, db: str, sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    let path = "$dir/out"
+    let fd: std.os.Fd = try { std.sys.Fs.open(path, .Truncate)? } catch { e => fail Error.Io }
+    let raw: i32 = std.os.into_raw(move fd)
+    try { let _ = execute_script_in(db, sql, false, raw, dir)? } catch {
+        e => { std.sys.close_quiet(std.os.from_raw(raw)); fail e }
+    }
+    std.sys.close_quiet(std.os.from_raw(raw))
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { e => fail Error.Io }
+    std.text.from_utf8_slice(bytes.view_of()) ?? "<bad>"
+}
+
+/// Whether a stock sqlite3 binary can be run at all.
+priv fn b8_has_stock() -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut cmd, "sqlite3")
+    std.sys.arg(mut cmd, "-version")
+    let out: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match out {
+        .Ok(o) => o.status is std.sys.Exit.Code { code: 0 }
+        .Err(_) => false
+    }
+}
+
+/// Stock sqlite3's tab-separated answer with extra CLI flags; any failure to run it is Io.
+priv fn run_stock_sqlite3(
+    db: str,
+    sql: str,
+    extra: [str],
+) -> str needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("/usr/bin/env")
+    // SQLite's -tabs mode quotes spaces, non-ASCII, and empty strings.
+    for arg in ["sqlite3", "-batch", "-list", "-separator", "\t"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    for arg in extra {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.arg(mut cmd, db)
+    std.sys.arg(mut cmd, sql)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError => fail .Io }
+    if !(out.status is .Code(0)) { fail .Io }
+    out.stdout
+}
+
+/// Stock sqlite3's tab-separated answer; any failure to run it is Io.
+priv fn b8_stock(db: str, sql: str) -> str needs { std.sys.Process } fails { Error } {
+    run_stock_sqlite3(db, sql, [])?
+}
+
+/// A decimal answer line.
+priv fn b8_num(s: str) -> u64 fails { Error } {
+    try { std.text.parse_u64(s.trim())? } catch { e => fail Error.Corrupt }
+}
+
+/// A 3,000-byte text that always spills to overflow pages.
+priv fn b8_long() -> str {
+    let s = ""
+    for _ in 0..300 { s.push("qwertyuiop") }
+    s
+}
+
+/// Seed sqlite_schema with an AUTOINCREMENT table, an index, a trigger and
+/// rows 1..n (every 50th overflowing), then delete every third row.
+priv fn b8_seed_sql(n: u64, pre: str) -> str {
+    let long = b8_long()
+    let sql = "${pre}CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT, b BLOB); CREATE INDEX t_v ON t(v); CREATE TABLE log(n INTEGER); CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN INSERT INTO log VALUES(new.id); END; BEGIN;"
+    for i in 1..n + 1 {
+        if i % 50 == 0 { sql.push(" INSERT INTO t(v, b) VALUES('$long$i', zeroblob(${i % 7}));") }
+        else { sql.push(" INSERT INTO t(v, b) VALUES('row-$i-abcdefghijklmnopqrstuvwxyz', x'0${i % 10}ff');") }
+    }
+    sql.push(" COMMIT; DELETE FROM t WHERE id % 3 = 0;")
+    sql
+}
+
+/// The exact digest of every row, the sequence, the trigger log and the index.
+priv const B8_DIGEST: str = "SELECT count(*), sum(id), sum(length(v)), sum(length(b)) FROM t; SELECT seq FROM sqlite_sequence WHERE name='t'; SELECT count(*), sum(n) FROM log; SELECT count(*) FROM t INDEXED BY t_v WHERE v >= ''; SELECT id, length(v), substr(v, 1, 12), hex(b) FROM t ORDER BY id"
+/// The row listing stock SQLite must agree with byte for byte.
+priv const B8_ROWS: str = "SELECT id, length(v), substr(v, 1, 12), hex(b) FROM t ORDER BY id"
+
+/// VACUUM db and prove parity, an empty freelist, a smaller or equal file,
+/// no journal, stock integrity and a working AUTOINCREMENT afterwards.
+priv fn b8_vacuum_parity(dir: str, db: str, stock: bool) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let before = b8_run(dir, db, B8_DIGEST)?
+    let pages = b8_run(dir, db, "PRAGMA page_count")?
+    assert b8_run(dir, db, "VACUUM MAIN; PRAGMA freelist_count")? == "0\n"
+    assert b8_run(dir, db, B8_DIGEST)? == before
+    let after = b8_run(dir, db, "PRAGMA page_count")?
+    assert b8_num(after)? <= b8_num(pages)?
+    assert !(try { std.sys.Fs.exists("$db-journal")? } catch { e => fail Error.Io })
+    if stock {
+        assert b8_stock(db, "PRAGMA integrity_check")? == "ok\n"
+        assert b8_stock(db, B8_ROWS)? == b8_run(dir, db, B8_ROWS)?
+    }
+    let seq = b8_run(dir, db, "SELECT seq FROM sqlite_sequence WHERE name='t'")?
+    let next = b8_num(seq)? + 1
+    assert b8_run(dir, db, "INSERT INTO t(v) VALUES('after'); SELECT max(id) FROM t")? == "$next\n"
+    if stock { assert b8_stock(db, "PRAGMA integrity_check")? == "ok\n" }
+}
+
+test "b8 VACUUM MAIN keeps exact rows across one-page, medium and multi-run tables in DELETE and WAL" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("b8-vac")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let stock = b8_has_stock()
+        for n in [4u64, 300, 2000] {
+            for wal in [false, true] {
+                if wal && n != 2000 { continue }
+                let mode = if wal { "w" } else { "d" }
+                let db = "$dir/t$n$mode"
+                let pre = if wal { "PRAGMA journal_mode=WAL; " } else { "" }
+                let _ = b8_run(dir, db, b8_seed_sql(n, pre))?
+                b8_vacuum_parity(dir, db, stock)?
+            }
+        }
+    }
+}
+
+test "b8 VACUUM MAIN at 512, 4096 and 65536-byte pages empties a real freelist" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("b8-ps")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let stock = b8_has_stock()
+        for ps in [512u64, 4096, 65536] {
+            let db = "$dir/p$ps"
+            let junk = "CREATE TABLE junk(x BLOB); BEGIN;"
+            for i in 0..120u64 { junk.push(" INSERT INTO junk VALUES(zeroblob(${2000 + i}));") }
+            junk.push(" COMMIT;")
+            let _ = b8_run(dir, db, b8_seed_sql(600, "PRAGMA page_size=$ps; $junk "))?
+            let _ = b8_run(dir, db, "DROP TABLE junk")?
+            let free = b8_run(dir, db, "PRAGMA freelist_count")?
+            assert b8_num(free)? > 0
+            assert b8_run(dir, db, "PRAGMA page_size")? == "$ps\n"
+            b8_vacuum_parity(dir, db, stock)?
+            assert b8_run(dir, db, "PRAGMA page_size")? == "$ps\n"
+        }
+    }
+}
+
+/// Run sql against the simulated /db.
+priv fn b8_sim(sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    let fd: std.os.Fd = try { std.sys.Fs.open("/out", .Truncate)? } catch { e => fail Error.Io }
+    let raw: i32 = std.os.into_raw(move fd)
+    try { let _ = execute_script("/db", sql, false, raw)? } catch {
+        e => { std.sys.close_quiet(std.os.from_raw(raw)); fail e }
+    }
+    std.sys.close_quiet(std.os.from_raw(raw))
+    let bytes: Vec<u8> = try { std.sys.Fs.read("/out")? } catch { e => fail Error.Io }
+    std.text.from_utf8_slice(bytes.view_of()) ?? ""
+}
+
+test "b8 VACUUM MAIN failing at any write or sync of a multi-run batch leaves the old rows after a crash" {
+    if std.os.target_os() == 2 { return }
+    let seeded = provide { std.sys.MemFs } {
+        let _ = b8_sim(b8_seed_sql(1500, ""))?
+        let digest = b8_sim(B8_DIGEST)?
+        (std.sys.Fs.read("/db")?, digest)
+    }
+    let (db, digest) = seeded
+    let finished = false
+    let failed = 0u64
+    // Op 1 is the seed write itself; the first possible VACUUM fault is op 2.
+    for cut in 2..400u64 {
+        if finished { break }
+        provide { std.sim.SimDisk } {
+            let done = provide { std.sys.SimFs } {
+                std.sys.Fs.write("/db", db)?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0 })
+                let ran = try b8_sim("VACUUM MAIN")
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                ran is .Ok
+            }
+            if !done { failed += 1 }
+            finished = done
+            std.sim.Disk.crash(cut)
+            provide { std.sys.SimFs } {
+                // VACUUM never changes content: old or new image, same rows.
+                assert b8_sim(B8_DIGEST)? == digest
+                // The next writer retires any hot journal the cut left.
+                let _ = b8_sim("CREATE TABLE z(x); DROP TABLE z")?
+                assert !std.sys.Fs.exists("/db-journal")?
+                assert b8_sim(B8_DIGEST)? == digest
+            }
+        }
+    }
+    assert finished && failed > 8
+}
+
+test "b8 spool keeps empty, boundary and spilled rows in arrival order" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("b8-spool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 0, [PAGE_LEAF_TABLE], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        // 0 bytes, an exact 64 KiB fill with its prefix, then rows past the spill.
+        let widths: Vec<u64> = [0, 65_528, 0, 1, 7, 8, 9, 4096, 0]
+        for i in 0..600u64 { widths.push((i * 131) % 700) }
+        let s = spool_new()
+        for i in 0..widths.len() {
+            let row = tt_text(i, widths[i])
+            spool_row(mut p.work, mut s, row.view_of())?
+        }
+        let got = std.bytes.Bytes.new()
+        for i in 0..widths.len() {
+            assert spool_next(mut p.work, mut s, mut got)?
+            let want = tt_text(i, widths[i])
+            assert got.len() == widths[i] && got.view_of().eq(want.view_of())
+        }
+        assert !spool_next(mut p.work, mut s, mut got)? && got.len() == 0
+        assert !spool_next(mut p.work, mut s, mut got)?
+    }
+}
+
+test "b8 CREATE INDEX and spilled UPDATE targets agree with stock on extreme keys, NOCASE and overflow" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("b8-ix")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let db = "$dir/db"
+        let stock = b8_has_stock()
+        let long = b8_long()
+        let sql = "CREATE TABLE c(id INTEGER PRIMARY KEY, v TEXT, b BLOB); INSERT INTO c VALUES(-9223372036854775808, '', x''), (9223372036854775807, NULL, NULL), (-5, 'Abc', x'00ff'), (0, 'abc', zeroblob(4000)), (1, 'ABD', x'7f'), (2, '$long', NULL), (3, 'abd', x''), (-1, NULL, x'00');"
+        sql.push(" CREATE TABLE big(id INTEGER PRIMARY KEY, v TEXT); BEGIN;")
+        for i in 0..3000u64 {
+            let id = (i * 7919) % 3001
+            sql.push(" INSERT INTO big VALUES(${id.to_i64() - 1500}, 'k${(i * 37) % 997}-pad-pad-pad-pad-pad-pad-pad-pad-pad-pad-pad-pad-pad-pad');")
+        }
+        sql.push(" COMMIT;")
+        let _ = b8_run(dir, db, sql)?
+        let _ = b8_run(dir, db, "CREATE INDEX c_v ON c(v COLLATE NOCASE); CREATE INDEX c_b ON c(b); CREATE INDEX big_v ON big(v)")?
+        let listing = "SELECT id, v IS NULL, length(v), hex(b) FROM c INDEXED BY c_v WHERE v IS NOT NULL ORDER BY v COLLATE NOCASE, id; SELECT id FROM c INDEXED BY c_b WHERE b IS NOT NULL ORDER BY b, id; SELECT count(*), sum(id), sum(length(v)) FROM big INDEXED BY big_v WHERE v >= ''"
+        let mine = b8_run(dir, db, listing)?
+        if stock { assert b8_stock(db, "PRAGMA integrity_check")? == "ok\n" }
+        // Every big row is an UPDATE target: the spool crosses its 64 KiB budget.
+        let _ = b8_run(dir, db, "UPDATE big SET v = v || '!'")?
+        assert b8_run(dir, db, "SELECT count(*) FROM big WHERE v LIKE '%!'")? == "3000\n"
+        assert b8_run(dir, db, "SELECT count(*) FROM big INDEXED BY big_v WHERE v >= ''")? == "3000\n"
+        assert b8_run(dir, db, "VACUUM MAIN; PRAGMA freelist_count")? == "0\n"
+        assert b8_run(dir, db, listing)? != mine
+        assert b8_run(dir, db, "SELECT count(*), min(id), max(id) FROM big INDEXED BY big_v WHERE v >= ''")? == "3000\t-1500\t1500\n"
+        if stock {
+            assert b8_stock(db, "PRAGMA integrity_check")? == "ok\n"
+            let theirs = b8_stock(db, "SELECT id, v IS NULL, length(v), hex(b) FROM c INDEXED BY c_v WHERE v IS NOT NULL ORDER BY v COLLATE NOCASE, id")?
+            assert mine.starts_with(theirs)
+        }
+    }
+}
+/// The sector-closure pages a sealed batch must journal, in journal order:
+/// page 1's band, then each touched page's band, merged and clipped to n.
+priv fn b8_band_pages(size: u64, n: u64, touched: [u32]) -> Vec<u64> {
+    let q = 65_536 / size
+    let want: Vec<bool> = Vec.filled(n + 1, false)
+    let starts: Vec<u64> = [1]
+    for t in touched { starts.push(1 + q * ((t.to_u64() - 1) / q)) }
+    for s in starts {
+        for k in s..std.num.min(s + q, n + 1) { want[k] = true }
+    }
+    let out: Vec<u64> = []
+    for k in 1..n + 1 { if want[k] { out.push(k) } }
+    out
+}
+
+test "b8 undo runs journal every band page once with exact preimages at 512, 4096 and 65536 bytes, then install" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("b8-uj")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let sizes: Vec<u64> = [512, 4096, 65536]
+        let counts: Vec<u64> = [300, 60, 6]
+        let touches: Vec<Vec<u32>> = [[2, 130, 131, 299], [2, 17, 18, 40, 60], [2, 5]]
+        for c in 0..3u64 {
+            let size = sizes[c]
+            let n = counts[c]
+            let path = "$dir/db$size"
+            let image = lp_pages(size, n)?
+            lp_seed(path, image.view_of())?
+            let old = lp_read(path)?
+            let p = lp_open(path, dir, 4)?
+            let batch = uj_seal_pages(mut p, touches[c].view_of())?
+            let armed = try arm_undo(mut p, batch, .Default)
+            abort_sealed(mut p, move batch)
+            Pager.close(move p)
+            assert armed is .Ok
+            let j = lp_read("$path-journal")?
+            let want = b8_band_pages(size, n, touches[c].view_of())
+            let stride = size + 8
+            assert j[0] == 0xd9 && be32(j.view_of(), 8)?.to_u64() == want.len()
+            assert j.len() == 65_536 + want.len() * stride
+            let nonce = be32(j.view_of(), 12)?
+            for i in 0..want.len() {
+                let off = 65_536 + i * stride
+                let page = want[i]
+                assert be32(j.view_of(), off)?.to_u64() == page
+                let body = j.view_of()[off + 4..off + 4 + size]
+                assert body.eq(old.view_of()[(page - 1) * size..page * size])
+                assert be32(j.view_of(), off + 4 + size)? == uj_sum(nonce, body)
+            }
+            // A full publication installs consecutive runs and page 1 last.
+            let pub_path = "$dir/pub$size"
+            lp_seed(pub_path, old.view_of())?
+            let q = lp_open(pub_path, dir, 4)?
+            let sealed = uj_seal_pages(mut q, touches[c].view_of())?
+            publish(mut q, move sealed, Settings {})?
+            Pager.close(move q)
+            let main = lp_read(pub_path)?
+            assert main.len() == old.len() && !lp_exists("$pub_path-journal")?
+            for k in 2..n + 1 {
+                let at = (k - 1) * size
+                let hit = false
+                for t in touches[c] { if t.to_u64() == k { hit = true } }
+                if hit { assert main.view_of()[at + 8..at + 12].eq(b"undo") }
+                else { assert main.view_of()[at..at + size].eq(old.view_of()[at..at + size]) }
+            }
+        }
+    }
+}
+
+/// Deterministic byte payload for buffered spool/sorter tests (0 bytes stays empty).
+priv fn b8b_bytes(tag: u64, width: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(width, 0u8)
+    let x = tag.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ width.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    let i = 0u64
+    while i < width {
+        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+        out[i] = ((x >> 33) & 0xff).to_u8()
+        i += 1
+    }
+    out
+}
+
+test "b8b sorter handles 3-pass merge, boundary-straddling, empty, oversized keys, rewind and reset" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("b8b-sort")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 0, [PAGE_LEAF_TABLE, PAGE_LEAF_INDEX], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let cat = bk_catalog(mut p, [3])?
+        cat.trees[1].order.clear()
+        let tree = TreeId { raw: 1 }
+        // Exact lengths straddling BK_HEAD_BUF (16 KiB) and BK_STREAM_BUF (64 KiB),
+        // plus empty and oversized keys, and 33 pairs to force > 64 runs (3 passes).
+        let widths: Vec<u64> = [
+            0, 0, 0, 1, 7, 16_360, 16_361, 16_383, 16_384, 16_385,
+            65_512, 65_513, 65_535, 65_536, 65_537, 80_000, 140_000,
+        ]
+        let tags: Vec<u64> = []
+        for i in 0..widths.len() { tags.push((i * 13 + 5) % 97) }
+        for i in 0..33u64 {
+            widths.push(1 + (i % 19))
+            tags.push(1000 + i * 7)
+            widths.push(65_536)
+            tags.push(2000 + (32 - i) * 11)
+        }
+        for i in 0..320u64 {
+            widths.push((i * 257) % 1500)
+            tags.push(5000 + (i * 37) % 53)
+        }
+        let n = widths.len()
+        let r = sort_new(.BuildKeys)
+        for i in 0..n {
+            let k = b8b_bytes(tags[i], widths[i])
+            sort_add(mut p.work, mut r, cat, tree, .Add, i, k.view_of())?
+        }
+        sort_seal(mut p.work, mut r, cat)?
+        assert r.input.runs > 64
+        assert p.work.spool_top <= r.input.span.start + 2 * r.input.span.len
+        assert r.data.cap() <= BK_STREAM_BUF * 2
+        let start = r.position
+        let key = std.bytes.Bytes.new()
+        let prev = std.bytes.Bytes.new()
+        for _ in 0..2u64 {
+            let seen: Vec<bool> = Vec.filled(n, false)
+            let count = 0u64
+            let prev_seq = 0u64
+            prev.clear()
+            while sort_next(mut p.work, mut r, mut key)? is .Some(it) {
+                assert it.sequence < n && !seen[it.sequence]
+                seen[it.sequence] = true
+                assert it.len == widths[it.sequence] && key.len() == it.len
+                let want = b8b_bytes(tags[it.sequence], widths[it.sequence])
+                assert key.view_of().eq(want.view_of())
+                if count > 0 {
+                    let ord = std.slice.cmp<u8>(prev.view_of(), key.view_of())
+                    assert !(ord is .Greater)
+                    if ord is .Equal { assert prev_seq < it.sequence }
+                }
+                prev.clear()
+                prev.push_bytes(key.view_of())
+                prev_seq = it.sequence
+                count += 1
+            }
+            assert count == n && r.data.cap() <= BK_STREAM_BUF * 2
+            // Rewind like bk_sorted_check does between verification and build.
+            r.position = start
+        }
+        // Statement-work reset clears only public fields; a fresh run at offset 0 must not see stale bytes.
+        r.data.clear()
+        r.items.clear()
+        r.input = bk_stream()
+        r.output = bk_stream()
+        r.heads.clear()
+        r.position = 0
+        p.work.spool_top = 0
+        for i in 0..40u64 {
+            let k = b8b_bytes(90_000 + i, 4000)
+            sort_add(mut p.work, mut r, cat, tree, .Add, i, k.view_of())?
+        }
+        sort_seal(mut p.work, mut r, cat)?
+        assert r.input.runs >= 2
+        let count2 = 0u64
+        while sort_next(mut p.work, mut r, mut key)? is .Some(it) {
+            let want = b8b_bytes(90_000 + it.sequence, 4000)
+            assert key.view_of().eq(want.view_of())
+            count2 += 1
+        }
+        assert count2 == 40
+    }
+}
+
+test "b8b spool handles boundary, oversized, rewind, interleaved append and reset" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("b8b-spool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 0, [PAGE_LEAF_TABLE], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let widths: Vec<u64> = [0, 1, 7, 65_528, 65_529, 65_536, 80_000, 140_000, 0, 65_520, 16, 65_528]
+        for i in 0..300u64 { widths.push((i * 313) % 1024) }
+        let s = spool_new()
+        for i in 0..widths.len() {
+            let row = b8b_bytes(i + 1, widths[i])
+            spool_row(mut p.work, mut s, row.view_of())?
+        }
+        assert s.span is .Some && s.memory.cap() <= BK_SPOOL_MEM * 2
+        let got = std.bytes.Bytes.new()
+        // Read first 4 rows, then interleave writes (empty, oversized, small) before draining.
+        for i in 0..4u64 {
+            assert spool_next(mut p.work, mut s, mut got)?
+            let want = b8b_bytes(i + 1, widths[i])
+            assert got.view_of().eq(want.view_of())
+        }
+        let extra: Vec<u64> = [0, 70_000, 17]
+        for j in 0..extra.len() {
+            let idx = widths.len()
+            widths.push(extra[j])
+            let row = b8b_bytes(idx + 1, extra[j])
+            spool_row(mut p.work, mut s, row.view_of())?
+        }
+        for i in 4..widths.len() {
+            assert spool_next(mut p.work, mut s, mut got)?
+            let want = b8b_bytes(i + 1, widths[i])
+            assert got.view_of().eq(want.view_of())
+        }
+        assert !spool_next(mut p.work, mut s, mut got)? && got.len() == 0
+        assert s.memory.cap() <= BK_SPOOL_MEM * 2
+        // Rewind to 0 like guard_actions and verify the full sequence including interleaved rows.
+        s.pos = 0
+        for i in 0..widths.len() {
+            assert spool_next(mut p.work, mut s, mut got)?
+            let want = b8b_bytes(i + 1, widths[i])
+            assert got.view_of().eq(want.view_of())
+        }
+        assert !spool_next(mut p.work, mut s, mut got)?
+        // Statement-work reset clears only public fields; a fresh spilled spool at offset 0 stays isolated.
+        s.memory.clear()
+        s.span = .None
+        s.pos = 0
+        p.work.spool_top = 0
+        for i in 0..30u64 {
+            let row = b8b_bytes(50_000 + i, 5000)
+            spool_row(mut p.work, mut s, row.view_of())?
+        }
+        assert s.span is .Some
+        for i in 0..30u64 {
+            assert spool_next(mut p.work, mut s, mut got)?
+            let want = b8b_bytes(50_000 + i, 5000)
+            assert got.view_of().eq(want.view_of())
+        }
+        assert !spool_next(mut p.work, mut s, mut got)?
+    }
+}
+
+test "b8b interleaved spools keep their reserved ranges and charge their read window" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("b8b-two")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 0, [PAGE_LEAF_TABLE], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        // Each one-byte row spills its spool and stays buffered past the other's spill.
+        let a = spool_new()
+        let b = spool_new()
+        let widths: Vec<u64> = [65_528, 1]
+        for i in 0..2u64 {
+            let row = b8b_bytes(100 + i, widths[i])
+            spool_row(mut p.work, mut a, row.view_of())?
+        }
+        for i in 0..2u64 {
+            let row = b8b_bytes(200 + i, widths[i])
+            spool_row(mut p.work, mut b, row.view_of())?
+        }
+        assert a.span is .Some && b.span is .Some
+        let got = std.bytes.Bytes.new()
+        for i in 0..2u64 {
+            assert spool_next(mut p.work, mut a, mut got)?
+            let want = b8b_bytes(100 + i, widths[i])
+            assert got.view_of().eq(want.view_of())
+        }
+        assert !spool_next(mut p.work, mut a, mut got)?
+        for i in 0..2u64 {
+            assert spool_next(mut p.work, mut b, mut got)?
+            let want = b8b_bytes(200 + i, widths[i])
+            assert got.view_of().eq(want.view_of())
+        }
+        assert !spool_next(mut p.work, mut b, mut got)?
+        // A tiny row then a direct-written oversized row leave a small buffer;
+        // the charge covers the window the first read allocates.
+        let c = spool_new()
+        let tiny = b8b_bytes(300, 100)
+        let wide = b8b_bytes(301, 70_000)
+        spool_row(mut p.work, mut c, tiny.view_of())?
+        spool_row(mut p.work, mut c, wide.view_of())?
+        let retained = spool_retained(c)
+        assert c.span is .Some && c.memory.cap() < BK_STREAM_BUF && retained == BK_STREAM_BUF
+        assert spool_next(mut p.work, mut c, mut got)? && got.view_of().eq(tiny.view_of())
+        assert spool_next(mut p.work, mut c, mut got)? && got.view_of().eq(wide.view_of())
+        assert !spool_next(mut p.work, mut c, mut got)?
+        assert c.memory.cap() <= retained
+        let d = spool_new()
+        spool_row(mut p.work, mut d, tiny.view_of())?
+        assert d.span is .None && spool_retained(d) == d.memory.cap()
+    }
+}
+
+test "b8b truncated spool fails cleanly and SimDisk eio_at protects spilled CREATE INDEX" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("b8b-trunc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let image = tt_image(512, 0, [PAGE_LEAF_TABLE, PAGE_LEAF_INDEX], 0)?
+        let p = tt_open(dir, "db", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let s = spool_new()
+        for i in 0..20u64 {
+            let row = b8b_bytes(i, 5000)
+            spool_row(mut p.work, mut s, row.view_of())?
+        }
+        let got = std.bytes.Bytes.new()
+        assert spool_next(mut p.work, mut s, mut got)?
+        s.span = .Some(SpillRange { start: 0, len: 500_000 })
+        p.work.spool_top = 500_000
+        s.pos = 200_000
+        assert (try spool_next(mut p.work, mut s, mut got)) is .Err(.Io)
+        let cat = bk_catalog(mut p, [3])?
+        cat.trees[1].order.clear()
+        let r = sort_new(.BuildKeys)
+        p.work.spool_top = 0
+        for i in 0..30u64 {
+            let k = b8b_bytes(i, 4000)
+            sort_add(mut p.work, mut r, cat, TreeId { raw: 1 }, .Add, i, k.view_of())?
+        }
+        sort_seal(mut p.work, mut r, cat)?
+        let real_end = r.output.span.start + r.output.span.len
+        r.output.span.len += 10
+        p.work.spool_top = real_end + 10
+        r.position = real_end
+        assert (try sort_next(mut p.work, mut r, mut got)) is .Err(.Corrupt)
+        r.output.span.len = 500_000
+        p.work.spool_top = r.output.span.start + 500_000
+        r.position = r.output.span.start + 300_000
+        assert (try sort_next(mut p.work, mut r, mut got)) is .Err(.Io)
+    }
+    if std.os.target_os() == 2 { return }
+    let seed_sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); BEGIN;"
+    for i in 1..1601u64 {
+        seed_sql.push(" INSERT INTO t VALUES($i, 'k${(i * 37) % 997}-abcdefghijklmnopqrstuvwxyz0123456789');")
+    }
+    seed_sql.push(" COMMIT;")
+    let check_sql = "SELECT count(*), sum(id), sum(length(v)) FROM t"
+    let seeded = provide { std.sys.MemFs } {
+        let _ = b8_sim(seed_sql)?
+        let digest = b8_sim(check_sql)?
+        (std.sys.Fs.read("/db")?, digest)
+    }
+    let (db, digest) = seeded
+    let finished = false
+    let failed = 0u64
+    for cut in 2..400u64 {
+        if finished { break }
+        provide { std.sim.SimDisk } {
+            let done = provide { std.sys.SimFs } {
+                std.sys.Fs.write("/db", db)?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0 })
+                let ran = try b8_sim("CREATE INDEX t_v ON t(v)")
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                ran is .Ok
+            }
+            if !done { failed += 1 }
+            finished = done
+            std.sim.Disk.crash(cut)
+            provide { std.sys.SimFs } {
+                assert b8_sim(check_sql)? == digest
+                // The index is absent or complete: every row is reachable through it.
+                let has = b8_sim("SELECT count(*) FROM sqlite_schema WHERE name = 't_v'")?
+                if done { assert has == "1\n" }
+                if has == "1\n" {
+                    assert b8_sim("$check_sql INDEXED BY t_v WHERE v >= ''")? == digest
+                } else {
+                    assert has == "0\n"
+                }
+            }
+        }
+    }
+    assert finished && failed > 0
+}
+
+// ---- CREATE INDEX on a single integer key ------------------------------------
+
+test "b8i put_index_int_record is put_record byte for byte on every integer width boundary" {
+    let slots: Vec<Field> = [.Column(ColumnId { raw: 0 }), .Rowid]
+    let edge: Vec<i64> = [std.i64.MIN, -140_737_488_355_329, -140_737_488_355_328, -2_147_483_649, -2_147_483_648,
+        -8_388_609, -8_388_608, -32_769, -32_768, -129, -128, -1, 0, 1, 2, 127, 128, 32_767, 32_768,
+        8_388_607, 8_388_608, 2_147_483_647, 2_147_483_648, 140_737_488_355_327, 140_737_488_355_328, std.i64.MAX]
+    let mine = std.bytes.Bytes.new()
+    let theirs = std.bytes.Bytes.new()
+    for rowid in edge {
+        let null: Vec<OwnedVal> = [OwnedVal.Null]
+        put_index_int_record(.None, rowid, mut mine)
+        put_record(null.view_of(), rowid, slots.view_of(), mut theirs)?
+        assert mine.view_of().eq(theirs.view_of())
+        for key in edge {
+            let vals: Vec<OwnedVal> = [OwnedVal.Int(key)]
+            put_index_int_record(.Some(key), rowid, mut mine)
+            put_record(vals.view_of(), rowid, slots.view_of(), mut theirs)?
+            assert mine.view_of().eq(theirs.view_of())
+        }
+    }
+}
+
+/// t(id, a, s) with n rows in scrambled rowid order; s cycles through NULL,
+/// ties and integer-width boundaries spanning exactly 2^44 - 1. Then tail.
+priv fn b8i_seed(n: u64, tail: str) -> str {
+    let keys: Vec<str> = ["NULL", "0", "1", "-1", "127", "128", "-128", "-129", "32767", "32768", "-32768", "-32769",
+        "8388608", "-8388609", "2147483648", "-2147483649", "8796093022207", "-8796093022208", "5", "5"]
+    let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, s INT); BEGIN;"
+    for i in 0..n {
+        let id = (i * 7919) % n
+        sql.push(" INSERT INTO t VALUES(${id.to_i64() - 50}, 'r$i', ${keys[i % keys.len()]});")
+    }
+    sql.push("$tail COMMIT;")
+    sql
+}
+
+/// Index ix's rowids in index order, and whether the integer-key path takes
+/// it now (it reads only the table).
+priv fn b8i_index(dir: str, db: str) -> (Vec<i64>, bool) needs { std.sys.Fs } fails { Error } {
+    let p = lp_open(db, dir, 16)?
+    defer Pager.close(move p)
+    let cat = read_catalog(mut p, .Committed)?
+    let ti: u64 = 0
+    while !name_eq(cat.schema.tables[ti].name, "t") { ti += 1 }
+    let tree = cat.tables[ti].secondaries[0]
+    let fast = scan_int_keys(mut p, cat, ti, tree, BK_INT_KEY_MEM)? is .Ready(_)
+    (tt_kscan(mut p, cat.trees[tree.raw], .Asc)?, fast)
+}
+
+/// CREATE INDEX ix ON t(def) after seed: the entries follow a full scan's
+/// ORDER BY order, the path taken is the expected one, and a range scan of
+/// ix (when col can use it) and stock integrity_check agree.
+priv fn b8i_case(dir: str, name: str, seed: str, def: str, order: str, col: str, fast: bool) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let db = "$dir/$name"
+    let _ = b8_run(dir, db, seed)?
+    let _ = b8_run(dir, db, "CREATE INDEX ix ON t($def)")?
+    let (ids, took) = b8i_index(dir, db)?
+    assert took == fast
+    let got = ""
+    for id in ids { got.push("$id\n") }
+    assert got == b8_run(dir, db, "SELECT id FROM t NOT INDEXED ORDER BY $order, id")?
+    if col != "" {
+        let range = "WHERE $col >= -9000000000000 AND $col <= 9000000000000"
+        assert b8_run(dir, db, "SELECT count(*), sum(id) FROM t INDEXED BY ix $range")? ==
+            b8_run(dir, db, "SELECT count(*), sum(id) FROM t NOT INDEXED $range")?
+    }
+    if b8_has_stock() { assert b8_stock(db, "PRAGMA integrity_check")? == "ok\n" }
+}
+
+test "GLOB partial indexes survive reopen and track writes across SQLite engines" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-glob")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let db = "$dir/files.db"
+        let setup = """
+            CREATE TABLE files(name TEXT);
+            INSERT INTO files VALUES('old.txt'),('keep.TXT'),(NULL);
+            CREATE INDEX docs ON files(name) WHERE name GLOB '*.txt';
+            CREATE TABLE other(x);
+            INSERT INTO other VALUES(7);
+            """
+        let stock = b8_has_stock()
+        if stock { let _ = b8_stock(db, setup)? }
+        else { let _ = b8_run(dir, db, setup)? }
+        assert b8_run(dir, db, "SELECT x FROM other")? == "7\n"
+        let indexed = "SELECT name FROM files INDEXED BY docs WHERE name GLOB '*.txt' ORDER BY name"
+        assert b8_run(dir, db, indexed)? == "old.txt\n"
+        let _ = b8_run(dir, db, """
+            CREATE INDEX rest ON files(name) WHERE name NOT GLOB '*.txt';
+            UPDATE files SET name='old.md' WHERE name='old.txt';
+            INSERT INTO files VALUES('β.txt'),('new.md'),(NULL);
+            DELETE FROM files WHERE name='keep.TXT';
+            """)?
+        let rest = "SELECT name FROM files INDEXED BY rest WHERE name NOT GLOB '*.txt' ORDER BY name"
+        assert b8_run(dir, db, indexed)? == "β.txt\n"
+        assert b8_run(dir, db, rest)? == "new.md\nold.md\n"
+        if stock {
+            assert b8_stock(db, indexed)? == "β.txt\n"
+            assert b8_stock(db, "PRAGMA integrity_check")? == "ok\n"
+        }
+    }
+}
+
+test "GLOB partial indexes keep malformed UTF-8 entries on backfill and insert" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-glob-utf8")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let db = "$dir/files.db"
+        let stock = b8_has_stock()
+        // Some distributions build SQLite with SQLITE_LIKE_DOESNT_MATCH_BLOBS.
+        let name = if stock && b8_stock(db, "SELECT X'61' GLOB 'a'")? == "0\n" {
+            "CAST(X'C22E747874' AS TEXT)"
+        } else { "X'C22E747874'" }
+        let _ = b8_run(dir, db, """
+            CREATE TABLE files(name TEXT);
+            INSERT INTO files VALUES(CAST(X'C32E747874' AS TEXT));
+            CREATE INDEX docs ON files(name) WHERE name GLOB '*.txt';
+            INSERT INTO files VALUES($name),(CAST(X'FF2E747874' AS TEXT)),(X'C22E6D64');
+            """)?
+        let indexed = "SELECT hex(name) FROM files INDEXED BY docs WHERE name GLOB '*.txt' ORDER BY rowid"
+        let scan = "SELECT hex(name) FROM files NOT INDEXED WHERE name GLOB '*.txt' ORDER BY rowid"
+        let expected = "C32E747874\nC22E747874\nFF2E747874\n"
+        assert b8_run(dir, db, indexed)? == expected
+        assert b8_run(dir, db, scan)? == expected
+        if stock {
+            assert b8_stock(db, "PRAGMA integrity_check")? == "ok\n"
+            assert b8_stock(db, indexed)? == expected
+            assert b8_stock(db, scan)? == expected
+        }
+    }
+}
+
+test "b8i CREATE INDEX on one integer key sorts in memory with NULL ends and rowid ties, else falls back exactly" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("b8-intix")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let seed = b8i_seed(3000, "")
+        b8i_case(dir, "asc", seed, "s", "s", "s", true)?
+        b8i_case(dir, "desc", seed, "s DESC", "s DESC", "s", true)?
+        b8i_case(dir, "alias", seed, "id DESC", "id DESC", "id", true)?
+        b8i_case(dir, "empty", b8i_seed(0, ""), "s", "s", "s", true)?
+        b8i_case(dir, "one", b8i_seed(1, ""), "s DESC", "s DESC", "s", true)?
+        let long = b8_long()
+        b8i_case(dir, "wide", b8i_seed(3000, " INSERT INTO t VALUES(9000, 'w', 8796093022208);"), "s", "s", "s", true)?
+        b8i_case(dir, "ends", b8i_seed(300, " INSERT INTO t VALUES(9000, 'lo', -9223372036854775808), (9001, 'hi', 9223372036854775807);"), "s DESC", "s DESC", "s", true)?
+        b8i_case(dir, "text", b8i_seed(3000, " INSERT INTO t VALUES(9000, 'x', 'z');"), "s", "s", "s", false)?
+        b8i_case(dir, "real", b8i_seed(3000, " INSERT INTO t VALUES(9000, 'x', 1.5);"), "s DESC", "s DESC", "s", false)?
+        b8i_case(dir, "spill", b8i_seed(300, " INSERT INTO t VALUES(9000, '$long$long', 3);"), "s", "s", "s", false)?
+        b8i_case(dir, "nocase", seed, "s COLLATE NOCASE", "s COLLATE NOCASE", "", false)?
+        let old = "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT); INSERT INTO t VALUES(4, 'a'), (2, 'b'); ALTER TABLE t ADD COLUMN s INT"
+        let rest = "; INSERT INTO t VALUES(3, 'c', -4), (1, 'd', NULL), (5, 'e', 9), (6, 'f', 7)"
+        b8i_case(dir, "added", "$old$rest", "s", "s", "s", true)?
+        b8i_case(dir, "dflt", "$old DEFAULT 7$rest", "s", "s", "s", false)?
+    }
+}
+
+test "b8i CREATE UNIQUE INDEX on an integer key refuses a repeat before writing and lets NULLs repeat" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(id INTEGER PRIMARY KEY, s INT); INSERT INTO t VALUES(1, 5), (2, NULL), (3, -5), (4, NULL), (5, 5)")?
+        let s = write_session("/db", "/")?
+        defer close_session(move s)
+        let out = Output.memory()
+        defer out.release()
+        let auto_bad = try execute_one(mut s, "CREATE UNIQUE INDEX ux ON t(s)", false, mut out)
+        assert auto_bad is .Err(.Constraint) && !in_transaction(s.pager)
+        let _ = execute_one(mut s, "BEGIN", false, mut out)?
+        let bad = try execute_one(mut s, "CREATE UNIQUE INDEX ux ON t(s DESC)", false, mut out)
+        assert bad is .Err(.Constraint) && in_transaction(s.pager)
+        let _ = execute_one(mut s, "DELETE FROM t WHERE id = 5", false, mut out)?
+        let _ = execute_one(mut s, "CREATE UNIQUE INDEX ux ON t(s)", false, mut out)?
+        let _ = execute_one(mut s, "COMMIT", false, mut out)?
+        out.buf.clear()
+        for q in ["SELECT count(*) FROM sqlite_schema WHERE name='ux'", "SELECT id FROM t INDEXED BY ux WHERE s >= -9",
+                  "SELECT count(*) FROM t INDEXED BY ux WHERE s IS NULL"] {
+            let _ = execute_one(mut s, q, false, mut out)?
+        }
+        assert std.text.from_utf8_slice(out.buf.view_of())? == "1\n3\n1\n2\n"
+        let dup = try execute_one(mut s, "INSERT INTO t VALUES(6, -5)", false, mut out)
+        assert dup is .Err(.Constraint)
+    }
+}
+
+test "b8b bk_flush rejects interleaved spool append without overwriting bytes or rewinding spool_top" {
+    provide { std.sys.MemFs } {
+        let image = tt_image(512, 0, [PAGE_LEAF_TABLE, PAGE_LEAF_INDEX], 0)?
+        let p = tt_open("", "sort-interleave", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let cat = bk_catalog(mut p, [3])?
+        cat.trees[1].order.clear()
+        let r = sort_new(.BuildKeys)
+        for i in 0..20u64 {
+            let k = b8b_bytes(i, 4000)
+            sort_add(mut p.work, mut r, cat, TreeId { raw: 1 }, .Add, i, k.view_of())?
+        }
+        assert r.input.runs >= 1 && r.items.len() >= 1
+        let top_after_run = p.work.spool_top
+        let s = spool_new()
+        let sentinel = b8b_bytes(999, 70_000)
+        spool_row(mut p.work, mut s, sentinel.view_of())?
+        let top_after_spool = p.work.spool_top
+        assert top_after_spool > top_after_run
+        assert (try sort_seal(mut p.work, mut r, cat)) is .Err(.Corrupt)
+        assert p.work.spool_top == top_after_spool
+        let got = std.bytes.Bytes.new()
+        assert spool_next(mut p.work, mut s, mut got)? && got.view_of().eq(sentinel.view_of())
+        assert !spool_next(mut p.work, mut s, mut got)?
+    }
+}
+
+test "b8b spool_row spills an oversized first row immediately while keeping exact-budget row in memory" {
+    provide { std.sys.MemFs } {
+        let image = tt_image(512, 0, [PAGE_LEAF_TABLE], 0)?
+        let p = tt_open("", "spool-first", image.view_of(), 4)?
+        defer Pager.close(move p)
+        let exact = b8b_bytes(302, BK_SPOOL_MEM - 8)
+        let s_exact = spool_new()
+        spool_row(mut p.work, mut s_exact, exact.view_of())?
+        assert s_exact.span is .None
+
+        let over = b8b_bytes(303, BK_SPOOL_MEM - 7)
+        let s_over = spool_new()
+        spool_row(mut p.work, mut s_over, over.view_of())?
+        assert s_over.span is .Some && s_over.memory.len() == 0 && s_over.memory.cap() < BK_STREAM_BUF
+
+        let wide = b8b_bytes(304, 70_000)
+        let s_wide = spool_new()
+        spool_row(mut p.work, mut s_wide, wide.view_of())?
+        assert s_wide.span is .Some && s_wide.memory.len() == 0 && s_wide.memory.cap() < BK_STREAM_BUF
+
+        let got = std.bytes.Bytes.new()
+        assert spool_next(mut p.work, mut s_exact, mut got)? && got.view_of().eq(exact.view_of())
+        assert spool_next(mut p.work, mut s_over, mut got)? && got.view_of().eq(over.view_of())
+        assert spool_next(mut p.work, mut s_wide, mut got)? && got.view_of().eq(wide.view_of())
+    }
+}

@@ -1,0 +1,346 @@
+/// Windows interactive console UTF-8 write reassembly for `std/sys/pal/win/host.blood`.
+///
+/// Interactive consoles emit valid UTF-8 segments via surrogate-safe UTF-16 `WriteConsoleW` so
+/// legacy output code pages (such as CP 437) never garble non-ASCII text, buffer `1..=3` trailing
+/// bytes that form a valid proper prefix of an RFC 3629 scalar (or `1..=2` remaining orphaned raw
+/// bytes after a partial `WriteFile` flush failure) until the next console write on that slot and
+/// handle, and route invalid or orphaned bytes through chunked `WriteFile`.
+namespace std
+
+/// One step produced by [[win_console_write_next]] for a Windows console write call.
+@derive(Copy, std.Eq)
+priv enum WinConsoleWriteAction {
+    /// Emit `buf[..len]` (one completed scalar assembled from pending bytes plus `advance` bytes
+    /// of the current slice) via `WriteConsoleW`.
+    WritePendingScalar { buf: [u8; 4], len: u64, advance: u64 },
+    /// Emit orphaned `buf[..len]` (`1..=3` bytes) from the pending buffer via `WriteFile`.
+    FlushPendingRaw { buf: [u8; 3], len: u64 },
+    /// Emit valid UTF-8 `bytes[pos..end]` (`end > pos`) via `WriteConsoleW`.
+    WriteUtf8(u64),
+    /// Emit invalid UTF-8 (and intervening ASCII) `bytes[pos..end]` (`end > pos`) via `WriteFile`.
+    WriteRaw(u64),
+    /// Save `buf[..len]` (`1..=3` bytes, a valid proper UTF-8 prefix) and finish the call.
+    Stash { buf: [u8; 3], len: u64 },
+    /// Every byte of the call has been handled.
+    Done,
+}
+
+/// One host or test-sink emission dispatched by [[win_console_write_drive]].
+priv enum WinConsoleEmit {
+    Utf8(str),
+    Raw([u8]),
+}
+
+/// Whether `bytes` is a `1..=3` byte proper prefix of a single valid RFC 3629 UTF-8 scalar.
+/// Relies on [[std.bytes.utf8_safe_prefix_len]] stripping at most one trailing valid proper
+/// prefix (not looping), so e.g. `b"\xE4\xE4"` returns `1` rather than `0`.
+priv fn win_console_is_utf8_prefix(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    n > 0 && n <= 3 && std.bytes.utf8_safe_prefix_len(bytes, n) == 0
+}
+
+/// Packs `count` leading bytes (`0..=3`) of `src` into a zero-padded `[u8; 3]` array.
+priv fn win_console_copy_tail3(
+    src: [u8],
+    count: u64,
+) -> [u8; 3] requires count <= 3 && count <= src.len() {
+    let out: [u8; 3] = [0, 0, 0]
+    for i in 0..count {
+        out[i] = src[i]
+    }
+    out
+}
+
+/// Returns the length (`1..=rest.len()`) of the raw run starting at invalid byte `rest[0]`,
+/// stopping only at the first valid multi-byte UTF-8 scalar or trailing valid proper UTF-8 prefix.
+/// ASCII stays inside the raw run to avoid per-byte `WriteFile`/`WriteConsoleW` amplification on
+/// mixed binary or legacy code-page data.
+priv fn win_console_raw_run_end(rest: [u8]) -> u64 requires rest.len() > 0 {
+    let n = rest.len()
+    let i = std.bytes.find_non_ascii(rest, 1, n)
+    while i < n {
+        let step: Option<u64> = try {
+            .Some(std.bytes.utf8_step(rest, i)?)
+        } catch {
+            std.Malformed => .None,
+        }
+        if step is .Some {
+            break
+        }
+        if win_console_is_utf8_prefix(rest[i..n]) {
+            break
+        }
+        i = std.bytes.find_non_ascii(rest, i + 1, n)
+    }
+    i
+}
+
+/// Computes the next write action for `bytes[pos..]` given pending spill `st` (length `0..=3`).
+/// Relies on [[std.bytes.validate_utf8]] checking second-byte RFC 3629 bounds before reading
+/// further bytes so `rest[..utf8_safe_prefix_len(rest, bad_at)]` is always valid UTF-8.
+priv fn win_console_write_next(
+    st: WinConsoleSpill,
+    bytes: [u8],
+    pos: u64,
+) -> WinConsoleWriteAction requires pos <= bytes.len() {
+    let total = bytes.len()
+    if pos >= total {
+        return .Done
+    }
+    let p_len = (st.packed & 0xFF).to_u64()
+    if p_len > 0 && p_len <= 3 {
+        let head: [u8; 4] = [0, 0, 0, 0]
+        for i in 0..p_len {
+            head[i] = win_console_spill_byte(st.packed, i)
+        }
+        let rem = total - pos
+        let room = 4 - p_len
+        let take = if rem < room { rem } else { room }
+        for i in 0..take {
+            head[p_len + i] = bytes[pos + i]
+        }
+        let head_len = p_len + take
+        let width: Option<u64> = try {
+            .Some(std.bytes.utf8_step(head[..head_len], 0)?)
+        } catch {
+            std.Malformed => .None,
+        }
+        if width is .Some(k) && k > p_len {
+            return .WritePendingScalar { buf: head, len: k, advance: k - p_len }
+        }
+        if head_len < 4 && win_console_is_utf8_prefix(head[..head_len]) {
+            return .Stash { buf: win_console_copy_tail3(head, head_len), len: head_len }
+        }
+        return .FlushPendingRaw { buf: win_console_copy_tail3(head, p_len), len: p_len }
+    }
+    let rest = bytes[pos..total]
+    let bad: Option<u64> = try {
+        std.bytes.validate_utf8(rest)?
+        .None
+    } catch {
+        std.Malformed { at } => .Some(at),
+    }
+    let .Some(bad_at) = bad else {
+        return .WriteUtf8(total)
+    }
+    let valid_rel = std.bytes.utf8_safe_prefix_len(rest, bad_at)
+    if valid_rel > 0 {
+        return .WriteUtf8(pos + valid_rel)
+    }
+    if win_console_is_utf8_prefix(rest) {
+        return .Stash { buf: win_console_copy_tail3(rest, rest.len()), len: rest.len() }
+    }
+    .WriteRaw(pos + win_console_raw_run_end(rest))
+}
+
+/// Serialized interactive console write state-machine driver shared by production writes and
+/// host-independent tests. Persists `st` back to `tbl` under `slot`'s lock whenever it changes,
+/// including when a stale handle is discarded or a call fails partway through, and records the
+/// accepted byte count of `bytes` in `at`.
+priv fn win_console_write_drive(
+    tbl: u64,
+    slot: WinConsoleWriteSlot,
+    h: u64,
+    bytes: [u8],
+    mut at: u64,
+    emit: (WinConsoleEmit, mut u64) -> () fails E,
+) fails E requires at == 0 {
+    let total = bytes.len()
+    if total == 0 {
+        return
+    }
+    win_console_write_lock(tbl, slot)
+    defer win_console_write_unlock(tbl, slot)
+    let orig = win_console_write_spill_load(tbl, slot)
+    let st = win_console_spill_for_handle(orig, h)
+    defer {
+        if st != orig {
+            win_console_write_spill_store(tbl, slot, st)
+        }
+    }
+    let pos: u64 = 0
+    loop {
+        match win_console_write_next(st, bytes, pos) {
+            .WritePendingScalar { buf, len: n, advance } => {
+                // `win_console_write_next` validated `buf[..n]` via `utf8_step`; `raw_str_view`
+                // copies it into an owned `str` without re-validating.
+                let text = raw_str_view(buf[..n])
+                let wrote: u64 = 0
+                errdefer {
+                    if wrote == n {
+                        st = win_console_spill_empty()
+                        at = pos + advance
+                    }
+                }
+                emit(.Utf8(text), mut wrote)?
+                st = win_console_spill_empty()
+                pos += advance
+                at = pos
+            },
+            .FlushPendingRaw { buf, len: n } => {
+                let wrote: u64 = 0
+                errdefer { st = win_console_spill_drop(st, h, wrote) }
+                emit(.Raw(buf[..n]), mut wrote)?
+                st = win_console_spill_empty()
+            },
+            .WriteUtf8(end) => {
+                // `win_console_write_next` validated `bytes[pos..end]` via `validate_utf8` and
+                // `utf8_safe_prefix_len`; `raw_str_view` copies it into an owned `str`.
+                let text = raw_str_view(bytes[pos..end])
+                let wrote: u64 = 0
+                errdefer { at = pos + wrote }
+                emit(.Utf8(text), mut wrote)?
+                pos = end
+                at = pos
+            },
+            .WriteRaw(end) => {
+                let wrote: u64 = 0
+                errdefer { at = pos + wrote }
+                emit(.Raw(bytes[pos..end]), mut wrote)?
+                pos = end
+                at = pos
+            },
+            .Stash { buf, len } => {
+                st = win_console_spill_from_bytes(h, buf[..len])
+                at = total
+                break
+            },
+            .Done => break,
+        }
+    }
+}
+
+/// Writes all of `bytes` to raw Win32 handle `h` via chunked `WriteFile`, recording the accepted
+/// byte count in `at` even on failure.
+priv fn win_write_file_all(
+    h: u64,
+    bytes: [u8],
+    kind: WinStdioHandleKind,
+    mut at: u64,
+) fails { std.os.Errno } requires at == 0 {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let total = bytes.len()
+    while at < total {
+        let rem = total - at
+        let chunk_len = if rem > WIN_WRITE_CHUNK_MAX { WIN_WRITE_CHUNK_MAX } else { rem }
+        let slice = bytes[at..at + chunk_len]
+        let n = {
+            let wrote: u64 = 0
+            errdefer { at += std.num.min(wrote, chunk_len) }
+            win_stdio_io_once(
+                h, .Write, win_u8_slice_ptr(slice), chunk_len.to_u32(), kind, mut wrote,
+            )?
+        }
+        write_step(.Done(n), chunk_len, mut at)?
+    }
+}
+
+/// Writes validated UTF-8 `text` to console handle `h` via `WriteConsoleW`, updating `at` with
+/// complete UTF-8 scalars written if a call fails partway through.
+priv fn win_write_console_str(
+    h: u64,
+    text: str,
+    mut at: u64,
+) fails { std.os.Errno } requires at == 0 {
+    let wide = std.sys.utf8_to_utf16_nul(text)
+    let units_len = wide.len() - 1
+    let units: u64 = 0
+    errdefer { at = win_console_bytes_written(text, units) }
+    win_write_console_wide(h, wide, units_len, mut units)?
+    at = text.len()
+}
+
+/// Clears standard-stream `slot` inside `tbl` under `slot`'s lock, waiting for any writer already
+/// holding the lock before clearing.
+priv fn win_console_write_clear_slot_in(
+    tbl: u64,
+    slot: WinConsoleWriteSlot,
+) requires !(slot is .Handle) {
+    // Skip the unlocked `packed == 0` peek: a writer holding `slot`'s lock has not yet published
+    // its trailing UTF-8 prefix, so returning early would let that tail survive a redirect or
+    // disconnect and splice into a later console write on the restored handle.
+    win_console_write_lock(tbl, slot)
+    defer win_console_write_unlock(tbl, slot)
+    let st = win_console_write_spill_load(tbl, slot)
+    if st != win_console_spill_empty() {
+        win_console_write_spill_store(tbl, slot, win_console_spill_empty())
+    }
+}
+
+/// Clears stale buffered console bytes for `slot` inside `tbl` after `h` is observed not to be a
+/// console. `.Stdout` and `.Stderr` always lock and clear unconditionally via
+/// [[win_console_write_clear_slot_in]]; `.Handle` peeks `packed` and `handle` unlocked and clears
+/// under the lock only when `h` still owns a non-empty spill.
+priv fn win_console_write_clear_stale_in(tbl: u64, slot: WinConsoleWriteSlot, h: u64) {
+    match slot {
+        .Stdout | .Stderr => {
+            win_console_write_clear_slot_in(tbl, slot)
+            return
+        },
+        .Handle => {},
+    }
+    if win_console_write_spill_peek_packed(tbl, .Handle) == 0 {
+        return
+    }
+    if win_console_write_spill_peek_handle(tbl, .Handle) != h {
+        return
+    }
+    win_console_write_lock(tbl, .Handle)
+    defer win_console_write_unlock(tbl, .Handle)
+    let st = win_console_write_spill_load(tbl, .Handle)
+    if st.packed != 0 && st.handle == h {
+        win_console_write_spill_store(tbl, .Handle, win_console_spill_empty())
+    }
+}
+
+/// Clears stale buffered console bytes for `slot` without allocating the shared signal table.
+/// When the table is already published, delegates to [[win_console_write_clear_stale_in]].
+priv fn win_console_write_clear_stale(slot: WinConsoleWriteSlot, h: u64) {
+    let tbl = win_console_table_peek()
+    if tbl != 0 {
+        win_console_write_clear_stale_in(tbl, slot, h)
+    }
+}
+
+/// Writes all of `bytes` to Win32 handle `h` using `slot` for interactive console UTF-8
+/// reassembly, recording accepted bytes in `at` even on failure. Redirected pipes and synchronous
+/// files write directly via `WriteFile` without allocating the shared signal table (overlapped disk
+/// files allocate it only on the cursor-lock fallback); when the table is already
+/// published, nonempty redirected `.Stdout`/`.Stderr` writes clear under `slot`'s lock while
+/// `.Handle` peeks unlocked first. Null and `INVALID_HANDLE_VALUE` fail with `EBADF`, clearing
+/// `.Stdout`/`.Stderr` under `slot`'s lock first when the table is already published (without
+/// allocating) and leaving `.Handle` untouched.
+priv fn win_write_handle_slot(
+    slot: WinConsoleWriteSlot,
+    h: u64,
+    bytes: [u8],
+    mut at: u64,
+) fails { std.os.Errno } requires at == 0 {
+    if !(std.os.target() is .Windows) {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    if h == 0 || h == WIN_INVALID_HANDLE {
+        if !(slot is .Handle) {
+            win_console_write_clear_stale(slot, h)
+        }
+        fail std.os.Errno { code: std.os.EBADF }
+    }
+    if bytes.len() == 0 {
+        return
+    }
+    let kind = win_stdio_handle_kind(h)
+    if !(kind is .Console) {
+        win_console_write_clear_stale(slot, h)
+        win_write_file_all(h, bytes, kind, mut at)?
+        return
+    }
+    let tbl = win_console_table_get()
+    win_console_write_drive(tbl, slot, h, bytes, mut at) { op, mut wrote =>
+        match op {
+            .Utf8(text) => win_write_console_str(h, text, mut wrote)?,
+            .Raw(raw) => win_write_file_all(h, raw, .Console, mut wrote)?,
+        }
+    }?
+}

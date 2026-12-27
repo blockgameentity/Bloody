@@ -1,0 +1,824 @@
+/// Regression tests for the Linux `bdu -s` fast summarize scanner.
+namespace bdu
+
+priv fn raw_word(s: str) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    b.push_str(s)
+    b
+}
+
+priv fn sf_scratch() -> FastScratch {
+    FastScratch {
+        buf: std.bytes.Bytes.new(),
+        stx: std.os.zero_statx(),
+        st: std.sys.zero_stat(),
+        path_buf: std.bytes.Bytes.with_capacity(256u64),
+        sub_names: std.bytes.Bytes.new(),
+        subs: [],
+        anc: [],
+        hl_seen: FastInoSet.new(),
+        hl_hits: [],
+        deferred_jobs: [],
+        diags: [],
+        total: 0u64,
+        errors: 0u64,
+    }
+}
+
+priv fn sf_lstat(p: str) -> std.sys.CStat needs { std.os.Libc } {
+    let b: std.bytes.Bytes = raw_word(p)
+    match lstat_via_parent_bytes(b.view_of()) { .Ok(s) => s, .Err(_) => { assert false; std.sys.zero_stat() } }
+}
+
+priv fn sf_cmd(prog: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command(prog)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let outs: Vec<std.sys.Output> = std.sys.run_batch([cmd], 1)?
+    assert outs.len() == 1u64 && (outs[0].status is std.sys.Exit.Code { code: 0u8 })
+}
+
+test "du summary options preserve short bundles, block units, and raw roots" {
+    let separate = parse_args(["-s", "-B", "1", "-j", "8", "dir"])?
+    assert separate.mode is OutputMode.Du && separate.report.summarize
+    assert separate.scan.threads == 8 && separate.path == "dir"
+    assert !separate.report.apparent && separate.report.block == BlockUnit.Blocks { size: 1 }
+
+    let bundled = parse_args(["-sbclx"])?
+    assert bundled.mode is OutputMode.Du && bundled.report.summarize && bundled.report.total
+    assert bundled.report.block is BlockUnit.Bytes && bundled.report.apparent
+    assert bundled.scan.count_links && bundled.scan.one_file_system && bundled.scan.threads == 0
+    assert bundled.path == "." && std.bytes.eq(bundled.raw_path.view_of(), b".")
+
+    let attached = parse_args(["dir", "-sB1", "-j01"])?
+    assert attached.scan.threads == 1 && attached.path == "dir"
+    assert attached.report.block == BlockUnit.Blocks { size: 1 }
+    let human = parse_args(["-sh", "--", "-dir"])?
+    assert human.report.block is BlockUnit.Human && human.path == "-dir"
+    assert parse_named(["-skm", "."]).is_some()
+    assert parse_named(["-sbk", "."]).is_some()
+    assert parse_named(["-s", "-B1", "-h", "."]).is_some()
+    assert parse_named(["-s", "-B1", "-B1", "."]).is_some()
+    assert parse_named(["-s", "-j1", "-j2", "."]).is_some()
+    assert parse_named(["-s", "-j", "abc", "."]).is_some()
+}
+
+test "fast_open_cap_for honors tight RLIMIT_NOFILE budgets" {
+    assert fast_open_cap_for(6u64, 17u64) == 0u32
+    assert fast_open_cap_for(1u64, 17u64) == 9u32
+    assert fast_open_cap_for(8u64, 1024u64) == FAST_OPEN_CAP_MT
+    assert fast_open_cap_for(1u64, 1024u64) == FAST_OPEN_CAP_1T
+}
+
+test "fast_frame_fits_u32 rejects u32 overflow and fast_merge_and_replay_mt returns None" {
+    let max32: u64 = std.u32.MAX_U64
+    let over: u64 = max32 + 1u64
+    assert fast_frame_fits_u32(max32, max32, max32, max32)
+    assert !fast_frame_fits_u32(over, max32, max32, max32)
+    assert !fast_frame_fits_u32(max32, over, max32, max32)
+    assert !fast_frame_fits_u32(max32, max32, over, max32)
+    assert !fast_frame_fits_u32(max32, max32, max32, over)
+    provide { std.os.Libc } {
+        let cfg: FastSumCfg = FastSumCfg {
+            apparent: false, count_links: false, one_file_system: false,
+            root_dev: 0u64, open_cap: 1u32, defer_hl: true,
+        }
+        let ok_w: FastScratch = sf_scratch()
+        let ov_w: FastScratch = sf_scratch()
+        ov_w.overflow = true
+        assert fast_merge_and_replay_mt(cfg, [move ok_w, move ov_w]) is .None
+    }
+}
+
+test "fast_process_chunk rejects min-length dot dirent without out-of-bounds read" {
+    provide { std.os.Libc } {
+        let cfg: FastSumCfg = FastSumCfg {
+            apparent: false, count_links: false, one_file_system: false,
+            root_dev: 0u64, open_cap: 1u32, defer_hl: false,
+        }
+        let sc: FastScratch = FastScratch {
+            buf: std.bytes.Bytes.new(),
+            stx: std.os.zero_statx(),
+            st: std.sys.zero_stat(),
+            path_buf: std.bytes.Bytes.new(),
+            sub_names: std.bytes.Bytes.new(),
+            subs: [],
+            anc: [],
+            hl_seen: FastInoSet.new(),
+            hl_hits: [],
+            deferred_jobs: [],
+            diags: [],
+            total: 0u64,
+            errors: 0u64,
+        }
+        for _ in 0..16 { sc.buf.push_byte(0u8) }
+        sc.buf.push_byte(20u8)
+        sc.buf.push_byte(0u8)
+        sc.buf.push_byte(0u8)
+        sc.buf.push_byte(46u8)
+        let dir: std.os.DirFd = std.os.DirFd.from_raw(-1)
+        let ok: bool = fast_process_chunk(cfg, dir, 20u64, mut sc)
+        let _: i32 = std.os.DirFd.into_raw(move dir)
+        assert !ok && sc.errors == 1u64 && sc.diags.len() == 1u64 && sc.diags[0].code == std.os.EINVAL
+        // SWAR decode_linux_dirent lengths 1..20 (crossing reclen=27 boundary) and FastExcl u64 word rules.
+        let buf: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+        for bad in [0u8, 18u8, 19u8, 65u8] { buf[16u64] = bad; assert decode_linux_dirent(buf.view_of(), 0u64) is .None }
+        assert decode_linux_dirent(buf.view_of(), 45u64) is .None
+        for nlen in 1u64..=20u64 {
+            let reclen: u64 = 20u64 + nlen; let off: u64 = 4u64
+            let b: Vec<u8> = Vec.filled<u8>(reclen + off, 0x5Au8)
+            b[off + 16u64] = reclen.to_u8(); b[off + 17u64] = 0u8; b[off + 18u64] = 8u8
+            assert decode_linux_dirent(b.view_of(), off) is .None
+            b[off + 19u64 + nlen] = 0u8
+            match decode_linux_dirent(b.view_of(), off) {
+                .Some(de) => assert de.next_at == off + reclen && de.name_off == off + 19u64 && de.name_len == nlen && de.dtype == 8u8,
+                .None => assert false,
+            }
+            b[off + 19u64] = 0u8; assert decode_linux_dirent(b.view_of(), off) is .None
+            if nlen >= 2u64 {
+                b[off + 19u64] = 0x5Au8; b[off + 20u64] = 0u8
+                match decode_linux_dirent(b.view_of(), off) { .Some(de) => assert de.name_len == 1u64, .None => assert false }
+            }
+        }
+        let pats: Vec<walk.Glob> = []
+        for p in ["*.dat", "*z", "pre*", "exact", "eightchr", "ninechars", "*.longsuffix", "d_only/"] { pats.push(walk.Glob.parse(p)) }
+        let rules: Vec<FastExcl> = match compile_fast_excludes(pats.view_of()) { .Some(r) => r, .None => { assert false; return } }
+        assert !fast_excl_matches(rules.view_of(), b"", false)
+        assert fast_excl_matches(rules.view_of(), b"f_00000.dat", false) && fast_excl_matches(rules.view_of(), b"a.dat", false)
+        assert !fast_excl_matches(rules.view_of(), b"a.dax", false) && !fast_excl_matches(rules.view_of(), b"f_00000.dax", false)
+        assert fast_excl_matches(rules.view_of(), b"z", false) && fast_excl_matches(rules.view_of(), b"abcdefghz", false)
+        assert fast_excl_matches(rules.view_of(), b"pre", false) && fast_excl_matches(rules.view_of(), b"prefix_long", false) && !fast_excl_matches(rules.view_of(), b"prx_long", false)
+        assert fast_excl_matches(rules.view_of(), b"exact", false) && !fast_excl_matches(rules.view_of(), b"exact2", false)
+        assert fast_excl_matches(rules.view_of(), b"eightchr", false) && !fast_excl_matches(rules.view_of(), b"eightchx", false)
+        assert fast_excl_matches(rules.view_of(), b"ninechars", false) && !fast_excl_matches(rules.view_of(), b"ninecharx", false)
+        assert fast_excl_matches(rules.view_of(), b"x.longsuffix", false) && !fast_excl_matches(rules.view_of(), b"x.longsuffiy", false)
+        assert !fast_excl_matches(rules.view_of(), b"d_only", false) && fast_excl_matches(rules.view_of(), b"d_only", true)
+        let mid: Vec<walk.Glob> = [walk.Glob.parse("*mid*")]; assert compile_fast_excludes(mid.view_of()) is .None
+    }
+}
+
+test "try_scan_du_summarize_linux matches scan_summary_bytes across 1T/4T and edge cases" {
+    if !std.os.linux() { return }
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.FdAtSys, walk.DarwinBulkSys,
+        std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let td = std.r#test.TempDir.with_prefix("bdu-fast-sum")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        std.sys.Fs.make_dir_all("$root/a/sub/empty")?
+        std.sys.Fs.make_dir_all("$root/b/chain1/chain2/chain3")?
+        std.sys.Fs.make_dir_all("$root/c")?
+        std.sys.write_text("$root/a/shared.bin", "hello world payload 1234567890")?
+        sf_cmd("ln", ["$root/a/shared.bin", "$root/b/chain1/shared_hl.bin"])?
+        sf_cmd("ln", ["$root/a/shared.bin", "$root/c/shared_hl2.bin"])?
+        sf_cmd("ln", ["-s", "shared.bin", "$root/a/sym_file"])?
+        sf_cmd("ln", ["-s", "$root/a", "$root/c/sym_dir"])?
+        sf_cmd("ln", ["-s", "missing_target", "$root/c/dangling"])?
+        std.sys.write_text("$root/b/chain1/chain2/chain3/leaf.txt", "abc")?
+
+        let locked: str = "$root/c/locked"
+        std.sys.Fs.make_dir_all(locked)?
+        std.sys.write_text("$locked/secret.txt", "hidden")?
+        sf_cmd("chmod", ["000", locked.clone()])?
+        defer { let _ = try sf_cmd("chmod", ["755", locked.clone()]) }
+
+        let root_sym: str = "${root}-link"
+        sf_cmd("ln", ["-s", root.clone(), root_sym.clone()])?
+        defer { let _ = try sf_cmd("rm", ["-f", root_sym.clone()]) }
+
+        // Nonexistent, file, and symlink-without-trailing-slash roots defer to scan_summary_bytes.
+        let base_fo: FastSumOpts = FastSumOpts { threads: 1u64, apparent: false, count_links: false, one_file_system: false }
+        let miss: std.bytes.Bytes = raw_word("$root/does-not-exist")
+        assert try_scan_du_summarize_linux(miss.view_of(), base_fo, []) is .None
+        let solo: std.bytes.Bytes = raw_word("$root/a/shared.bin")
+        assert try_scan_du_summarize_linux(solo.view_of(), base_fo, []) is .None
+        let sl_no_trail: std.bytes.Bytes = raw_word(root_sym)
+        assert try_scan_du_summarize_linux(sl_no_trail.view_of(), base_fo, []) is .None
+
+        // Symlink root with trailing slash resolves cleanly and matches scan_summary_bytes.
+        let sl_trail: std.bytes.Bytes = raw_word("${root_sym}/")
+        let ro_trail: ReportOpts = ReportOpts.default()
+        ro_trail.summarize = true
+        ro_trail.apparent = true
+        let ref_trail: SummaryReport = match scan_summary_bytes(sl_trail.view_of(), ScanOpts.default(), ro_trail) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let fo_trail: FastSumOpts = FastSumOpts { threads: 1u64, apparent: true, count_links: false, one_file_system: false }
+        match try_scan_du_summarize_linux(sl_trail.view_of(), fo_trail, []) {
+            .Some(res) => {
+                assert res.total == ref_trail.root_asize
+                assert res.errors == ref_trail.error_count
+            },
+            .None => assert false,
+        }
+
+        // Cross-check 1T and 4T across (apparent, count_links, one_file_system).
+        let raw_r: std.bytes.Bytes = raw_word(root)
+        let threads_list: [u64; 2] = [1u64, 4u64]
+        let bools: [bool; 2] = [false, true]
+        for th in threads_list {
+            for app in bools {
+                for cl in bools {
+                    for xdev in bools {
+                        let so: ScanOpts = ScanOpts.default()
+                        so.threads = th; so.count_links = cl; so.one_file_system = xdev
+                        let ro: ReportOpts = ReportOpts.default()
+                        ro.summarize = true; ro.apparent = app
+                        let want: SummaryReport = match scan_summary_bytes(raw_r.view_of(), move so, ro) {
+                            .Ok(r) => r,
+                            .Err(_) => { assert false; return },
+                        }
+                        let fo: FastSumOpts = FastSumOpts { threads: th, apparent: app, count_links: cl, one_file_system: xdev }
+                        match try_scan_du_summarize_linux(raw_r.view_of(), fo, []) {
+                            .Some(got) => {
+                                let want_sz: u64 = if app { want.root_asize } else { want.root_dsize }
+                                assert got.total == want_sz
+                                assert got.errors == want.error_count
+                                assert got.diags.len() == want.diag_errors.len()
+                            },
+                            .None => assert false,
+                        }
+                        for du_only in bools {
+                            let s2: ScanOpts = ScanOpts.default()
+                            s2.threads = th; s2.count_links = cl; s2.one_file_system = xdev
+                            s2.excludes = [walk.Glob.parse("*.txt")]
+                            let r2: ReportOpts = ReportOpts.default()
+                            r2.apparent = app; r2.by_ext = !du_only
+                            if du_only { r2.top = .Some(0u64) } else { r2.top = .Some(2u64); r2.skip_hl_dups = true }
+                            let w2: SummaryReport = match scan_summary_bytes(raw_r.view_of(), s2.clone_opts(), r2) { .Ok(r) => r, .Err(_) => { assert false; return } }
+                            match try_scan_summary_linux(raw_r.view_of(), s2, r2, du_only) {
+                                .Some(g2) => {
+                                    if du_only {
+                                        assert (if app { g2.root_asize } else { g2.root_dsize }) == (if app { w2.root_asize } else { w2.root_dsize })
+                                    } else {
+                                        assert g2.root_dsize == w2.root_dsize && g2.root_asize == w2.root_asize
+                                        assert g2.file_count == w2.file_count && g2.symlink_count == w2.symlink_count && g2.dir_count == w2.dir_count
+                                        assert g2.excluded_count == w2.excluded_count && g2.exts.len() == w2.exts.len() && g2.top_files.len() == w2.top_files.len()
+                                    }
+                                    assert g2.error_count == w2.error_count && g2.diag_errors.len() == w2.diag_errors.len() && g2.dirs.len() == w2.dirs.len()
+                                },
+                                .None => assert false,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "nul_mask_u64 and is_ascii_printable handle every lane and boundary" {
+    assert nul_mask_u64(0x0102_0304_0506_0708u64) == 0u64
+    assert nul_mask_u64(0x8080_8080_8080_8080u64) == 0u64
+    for lane in 0u64..8u64 {
+        let w: u64 = 0x5A5A_5A5A_5A5A_5A5Au64 & ~(0xFFu64 << (lane * 8u64))
+        let m: u64 = nul_mask_u64(w)
+        assert m != 0u64 && (m.trailing_zeros() >> 3u64) == lane
+        let w2: u64 = w & ~(0xFFu64 << (7u64 * 8u64))
+        assert (nul_mask_u64(w2).trailing_zeros() >> 3u64) == lane
+    }
+    assert is_ascii_printable(b"") && is_ascii_printable(b" ~abc_09")
+    assert !is_ascii_printable(b"\x1f") && !is_ascii_printable(b"\x7f") && !is_ascii_printable(b"\x80") && !is_ascii_printable(b"a\nb")
+    let dev_cases: [(u32, u32); 6] = [(0u32, 0u32), (8u32, 1u32), (259u32, 1u32), (259u32, 3u32), (0xFFFu32, 0xFFFu32), (0x12345u32, 0x6789Au32)]
+    for (maj, min) in dev_cases {
+        let sx: std.os.StatxBuf = std.os.zero_statx()
+        sx.dev_major = maj; sx.dev_minor = min
+        assert stx_dev(sx) == std.os.linux_makedev(maj, min)
+    }
+}
+
+test "fast scanner skips cross-filesystem non-directories and unreadable directories silently" {
+    if !std.os.linux() { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("bdu-fast-xdev")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.write_text("$root/file.bin", "cross filesystem payload 0123456789")?
+        sf_cmd("ln", ["$root/file.bin", "$root/file_hl.bin"])?
+        sf_cmd("ln", ["-s", "file.bin", "$root/sym_file"])?
+        sf_cmd("mkfifo", ["$root/fifo"])?
+        std.sys.write_text("$root/sub/inner.bin", "nested")?
+
+        let locked: str = "$root/locked"
+        std.sys.Fs.make_dir_all(locked.clone())?
+        std.sys.write_text("$locked/secret.bin", "hidden")?
+        sf_cmd("chmod", ["000", locked.clone()])?
+        defer { let _ = try sf_cmd("chmod", ["755", locked.clone()]) }
+
+        let raw_r: std.bytes.Bytes = raw_word(root)
+        let rdir: std.os.DirFd = std.os.DirFd.open_dir_bytes(raw_r.view_of())?
+        defer std.os.DirFd.close_quiet(move rdir)
+        let stx: std.os.StatxBuf = std.os.zero_statx()
+        rdir.statx_self(std.os.STATX_INO | std.os.STATX_BLOCKS, mut stx)?
+        let real_dev: u64 = stx.dev()
+
+        let bools: [bool; 2] = [false, true]
+        for app in bools {
+            for def_hl in bools {
+                let rdir_x: std.os.DirFd = std.os.DirFd.open_dir_bytes(raw_r.view_of())?
+                defer std.os.DirFd.close_quiet(move rdir_x)
+                let cfg_x: FastSumCfg = FastSumCfg {
+                    apparent: app, count_links: false, one_file_system: true,
+                    root_dev: real_dev ^ 1u64, open_cap: 4u32, defer_hl: def_hl,
+                }
+                let sc_x: FastScratch = sf_scratch()
+                sc_x.path_buf.push_bytes(raw_r.view_of())
+                assert fast_read_dir_all(cfg_x, rdir_x, 0u64, false, mut sc_x)
+                assert sc_x.total == 0u64
+                assert sc_x.errors == 0u64
+                assert sc_x.diags.len() == 0u64
+                assert sc_x.subs.len() == 0u64
+                assert sc_x.hl_seen.len == 0u64
+                assert sc_x.hl_hits.len() == 0u64
+            }
+        }
+
+        let is_root_uid: bool = (try std.os.exists("$locked/secret.bin")) is Result.Ok { value: true }
+        if !is_root_uid {
+            let rdir_same: std.os.DirFd = std.os.DirFd.open_dir_bytes(raw_r.view_of())?
+            let cfg_same: FastSumCfg = FastSumCfg {
+                apparent: false, count_links: false, one_file_system: true,
+                root_dev: real_dev, open_cap: 4u32, defer_hl: false,
+            }
+            let sc_same: FastScratch = sf_scratch()
+            sc_same.path_buf.push_bytes(raw_r.view_of())
+            let frames: Vec<FastFrame> = []
+            let open_fds: u32 = 0u32
+            fast_push_frame_for_dir(cfg_same, move rdir_same, 0u32, real_dev, stx.ino, mut frames, mut open_fds, mut sc_same)
+            fast_drain_1t(cfg_same, mut frames, mut open_fds, mut sc_same)
+            assert sc_same.errors == 1u64
+            assert sc_same.diags.len() == 1u64
+            assert sc_same.total > 0u64
+            assert open_fds == 0u32
+        }
+    }
+}
+
+test "fast scanner suppresses diagnostics for unreadable foreign mountpoints and cycles" {
+    if !std.os.linux() { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("bdu-fast-cyc")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let locked: str = "$root/locked"
+        std.sys.Fs.make_dir_all(locked.clone())?
+        std.sys.write_text("$locked/secret.bin", "hidden")?
+        sf_cmd("chmod", ["000", locked.clone()])?
+        defer { let _ = try sf_cmd("chmod", ["755", locked.clone()]) }
+
+        let raw_r: std.bytes.Bytes = raw_word(root)
+        let raw_l: std.bytes.Bytes = raw_word(locked)
+        let rdir: std.os.DirFd = std.os.DirFd.open_dir_bytes(raw_r.view_of())?
+        let r_raw: i32 = std.os.DirFd.into_raw(move rdir)
+        defer std.os.DirFd.close_quiet(std.os.DirFd.from_raw(r_raw))
+
+        let lst: std.sys.CStat = match lstat_via_parent_bytes(raw_l.view_of()) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let l_dev: u64 = std.sys.stat_dev(lst)
+        let l_ino: u64 = std.sys.stat_ino(lst)
+        let l_disk: u64 = stat_disk_bytes(lst)
+        assert l_ino != 0u64
+
+        let parents: [i32; 2] = [r_raw, -1]
+        for praw in parents {
+            // Same-FS non-cycle deferred open error emits diagnostic and counts own directory disk size.
+            let cfg_same: FastSumCfg = FastSumCfg {
+                apparent: false, count_links: false, one_file_system: true,
+                root_dev: l_dev, open_cap: 1u32, defer_hl: false,
+            }
+            let sc_same: FastScratch = sf_scratch()
+            sc_same.path_buf.push_bytes(raw_l.view_of())
+            sc_same.sub_names.push_str("locked")
+            sc_same.sub_names.push_byte(0u8)
+            let sub: FastSub = FastSub { name_off: 0u64, name_len: 6u16, need_stat: true, dev: 0u64, ino: 0u64 }
+            fast_handle_open_err(cfg_same, praw, sub, std.os.EACCES, mut sc_same)
+            assert sc_same.errors == 1u64 && sc_same.diags.len() == 1u64 && sc_same.total == l_disk
+
+            // Cross-FS deferred open error returns silently with zero bytes.
+            let cfg_other: FastSumCfg = FastSumCfg {
+                apparent: false, count_links: false, one_file_system: true,
+                root_dev: l_dev ^ 1u64, open_cap: 1u32, defer_hl: false,
+            }
+            let sc_other: FastScratch = sf_scratch()
+            sc_other.path_buf.push_bytes(raw_l.view_of())
+            sc_other.sub_names.push_str("locked")
+            sc_other.sub_names.push_byte(0u8)
+            fast_handle_open_err(cfg_other, praw, sub, std.os.EACCES, mut sc_other)
+            assert sc_other.errors == 0u64 && sc_other.diags.len() == 0u64 && sc_other.total == 0u64
+
+            // Unreadable ancestor cycle returns silently with zero bytes.
+            let cfg_cyc: FastSumCfg = FastSumCfg {
+                apparent: false, count_links: false, one_file_system: false,
+                root_dev: l_dev, open_cap: 1u32, defer_hl: false,
+            }
+            let sc_cyc: FastScratch = sf_scratch()
+            sc_cyc.path_buf.push_bytes(raw_l.view_of())
+            sc_cyc.sub_names.push_str("locked")
+            sc_cyc.sub_names.push_byte(0u8)
+            sc_cyc.anc.push(l_dev)
+            sc_cyc.anc.push(l_ino)
+            fast_handle_open_err(cfg_cyc, praw, sub, std.os.EACCES, mut sc_cyc)
+            assert sc_cyc.errors == 0u64 && sc_cyc.diags.len() == 0u64 && sc_cyc.total == 0u64
+        }
+
+        // End-to-end deferred DT_DIR open of an unreadable ancestor cycle stays silent and zero-byte.
+        let is_root_uid: bool = (try std.os.exists("$locked/secret.bin")) is Result.Ok { value: true }
+        if !is_root_uid {
+            let stx2: std.os.StatxBuf = std.os.zero_statx()
+            {
+                let rp: std.os.DirFd = std.os.DirFd.open_dir_bytes(raw_r.view_of())?
+                defer std.os.DirFd.close_quiet(move rp)
+                rp.statx_self(std.os.STATX_INO, mut stx2)?
+            }
+            let rd2: std.os.DirFd = std.os.DirFd.open_dir_bytes(raw_r.view_of())?
+            let cfg_walk: FastSumCfg = FastSumCfg {
+                apparent: false, count_links: false, one_file_system: false,
+                root_dev: l_dev, open_cap: 1u32, defer_hl: false,
+            }
+            let sc_walk: FastScratch = sf_scratch()
+            sc_walk.path_buf.push_bytes(raw_r.view_of())
+            sc_walk.anc.push(l_dev)
+            sc_walk.anc.push(l_ino)
+            let frames: Vec<FastFrame> = []
+            let open_fds: u32 = 0u32
+            fast_push_frame_for_dir(cfg_walk, move rd2, 0u32, stx2.dev(), stx2.ino, mut frames, mut open_fds, mut sc_walk)
+            fast_drain_1t(cfg_walk, mut frames, mut open_fds, mut sc_walk)
+            assert sc_walk.errors == 0u64 && sc_walk.diags.len() == 0u64 && sc_walk.total == 0u64 && open_fds == 0u32
+        }
+    }
+}
+
+test "fast_donate_shallow retains unsent slots on closed channel and tight open_cap matches 1T/2T" {
+    // Closed channel leaves sub_end untouched and restores out_cnt.
+    let ch_closed: std.sync.Channel<FastJob> = std.sync.Channel.unbounded<FastJob>()
+    ch_closed.close()
+    let out_cnt: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1u64)
+    let sc_d: FastScratch = sf_scratch()
+    sc_d.path_buf.push_str("/tmp")
+    for i in 0..4 {
+        let name: str = "d$i"
+        let off: u64 = sc_d.sub_names.len()
+        sc_d.sub_names.push_str(name)
+        sc_d.sub_names.push_byte(0u8)
+        sc_d.subs.push(FastSub { name_off: off, name_len: name.len.to_u16(), need_stat: true, dev: 0u64, ino: 0u64 })
+    }
+    let dframes: Vec<FastFrame> = [FastFrame {
+        sub_base: 0u32, sub_idx: 0u32, sub_end: 4u32, name_base: 0u64,
+        path_len: 4u32, parent_path_len: 0u32, anc_len: 0u32, has_anc: false, raw_fd: -1,
+    }]
+    fast_donate_shallow(mut dframes, sc_d, ch_closed, out_cnt)
+    assert dframes[0].sub_end == 4u32
+    assert std.sync.Atomic.into_inner<u64>(move out_cnt) == 1u64
+    let _ = std.sync.Channel.into_vec<FastJob>(move ch_closed)
+
+    if !std.os.linux() { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bdu-fast-cap")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        std.sys.Fs.make_dir_all("$root/a/b/c/d/e")?
+        std.sys.Fs.make_dir_all("$root/a/b/sib1/x")?
+        std.sys.Fs.make_dir_all("$root/a/sib2/y/z")?
+        std.sys.Fs.make_dir_all("$root/p/q/r")?
+        std.sys.write_text("$root/a/b/c/d/e/leaf.txt", "deep payload")?
+        std.sys.write_text("$root/a/b/sib1/x/s1.txt", "sib one")?
+        std.sys.write_text("$root/a/sib2/y/z/s2.txt", "sib two")?
+        sf_cmd("ln", ["$root/a/b/c/d/e/leaf.txt", "$root/p/q/r/leaf_hl.txt"])?
+
+        let raw_r: std.bytes.Bytes = raw_word(root)
+        let root_stx: std.os.StatxBuf = std.os.zero_statx()
+        {
+            let rp: std.os.DirFd = std.os.DirFd.open_dir_bytes(raw_r.view_of())?
+            defer std.os.DirFd.close_quiet(move rp)
+            rp.statx_self(std.os.STATX_INO | std.os.STATX_BLOCKS, mut root_stx)?
+        }
+        let rdev: u64 = root_stx.dev()
+        let rino: u64 = root_stx.ino
+        let rblocks: u64 = root_stx.blocks
+        let caps: [u32; 3] = [256u32, 1u32, 0u32]
+        let ref_total: u64 = 0u64
+        for ci in 0..caps.len {
+            let rd: std.os.DirFd = std.os.DirFd.open_dir_bytes(raw_r.view_of())?
+            let cfg: FastSumCfg = FastSumCfg {
+                apparent: false, count_links: false, one_file_system: false,
+                root_dev: rdev, open_cap: caps[ci], defer_hl: false,
+            }
+            let sc: FastScratch = sf_scratch()
+            sc.total = u64_blocks_to_disk_bytes(rblocks)
+            sc.path_buf.push_bytes(raw_r.view_of())
+            let frames: Vec<FastFrame> = []
+            let open_fds: u32 = 0u32
+            fast_push_frame_for_dir(cfg, move rd, 0u32, rdev, rino, mut frames, mut open_fds, mut sc)
+            fast_drain_1t(cfg, mut frames, mut open_fds, mut sc)
+            assert sc.errors == 0u64 && open_fds == 0u32
+            if ci == 0u64 { ref_total = sc.total } else { assert sc.total == ref_total }
+        }
+
+        // 2-worker run with open_cap = 1 matches ref_total.
+        let cfg_mt: FastSumCfg = FastSumCfg {
+            apparent: false, count_links: false, one_file_system: false,
+            root_dev: rdev, open_cap: 1u32, defer_hl: true,
+        }
+        let ch: std.sync.Channel<FastJob> = std.sync.Channel.unbounded<FastJob>()
+        let _ = ch.send(FastJob { path: raw_word(root), anc: [], need_stat: true, dev: 0u64, ino: 0u64 })
+        let oc: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1u64)
+        let idle: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+        let fdp: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+        let outs: Vec<FastScratch> = []
+        fast_fork_workers(1u64, cfg_mt, ch, oc, idle, fdp, sf_scratch(), mut outs)
+        let _ = std.sync.Channel.into_vec<FastJob>(move ch)
+        let _ = std.sync.Atomic.into_inner<u64>(move oc)
+        let _ = std.sync.Atomic.into_inner<u32>(move idle)
+        let _ = std.sync.Atomic.into_inner<u32>(move fdp)
+        match fast_merge_and_replay_mt(cfg_mt, move outs) {
+            .Some((mt_total, mt_errs, _mt_diags)) => assert mt_errs == 0u64 && mt_total == ref_total,
+            .None => assert false,
+        }
+    }
+}
+
+test "fast_handle_open_err counts stale DT_DIR replaced by non-directory cleanly" {
+    if !std.os.linux() { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("bdu-fast-stale")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let reg1: str = "$root/reg1"
+        let reg2: str = "$root/reg2"
+        let sym: str = "$root/sym_dir"
+        let target: str = "$root/target_dir"
+        std.sys.Fs.make_dir_all(target.clone())?
+        std.sys.write_text(reg1.clone(), "stale directory replaced by regular file payload")?
+        sf_cmd("ln", [reg1.clone(), reg2.clone()])?
+        sf_cmd("ln", ["-s", target.clone(), sym.clone()])?
+        let fifo: str = "$root/pipe"
+        sf_cmd("mkfifo", [fifo.clone()])?
+
+        let st_r1: std.sys.CStat = sf_lstat(reg1)
+        let st_sym: std.sys.CStat = sf_lstat(sym)
+        let st_fifo: std.sys.CStat = sf_lstat(fifo)
+        let dev: u64 = std.sys.stat_dev(st_r1)
+        assert std.sys.stat_nlink(st_r1) >= 2u64
+
+        let raw_root: std.bytes.Bytes = raw_word(root)
+        let rdir: std.os.DirFd = std.os.DirFd.open_dir_bytes(raw_root.view_of())?
+        let r_raw: i32 = std.os.DirFd.into_raw(move rdir)
+        defer std.os.DirFd.close_quiet(std.os.DirFd.from_raw(r_raw))
+
+        let parents: [i32; 2] = [r_raw, -1]
+        let bools: [bool; 2] = [false, true]
+        for praw in parents {
+            for app in bools {
+                let r1_sz: u64 = if app { stat_apparent_bytes(st_r1) } else { stat_disk_bytes(st_r1) }
+                let sym_sz: u64 = if app { stat_apparent_bytes(st_sym) } else { stat_disk_bytes(st_sym) }
+                let fifo_sz: u64 = if app { stat_apparent_bytes(st_fifo) } else { stat_disk_bytes(st_fifo) }
+
+                // Two hardlinks counted once when count_links is false; symlink and FIFO counted without error.
+                let cfg_dedup: FastSumCfg = FastSumCfg {
+                    apparent: app, count_links: false, one_file_system: true,
+                    root_dev: dev, open_cap: 1u32, defer_hl: false,
+                }
+                let sc: FastScratch = sf_scratch()
+                let o1: u64 = sc.sub_names.len()
+                sc.sub_names.push_str("reg1")
+                sc.sub_names.push_byte(0u8)
+                let o2: u64 = sc.sub_names.len()
+                sc.sub_names.push_str("reg2")
+                sc.sub_names.push_byte(0u8)
+                let os: u64 = sc.sub_names.len()
+                sc.sub_names.push_str("sym_dir")
+                sc.sub_names.push_byte(0u8)
+                let of: u64 = sc.sub_names.len()
+                sc.sub_names.push_str("pipe")
+                sc.sub_names.push_byte(0u8)
+
+                sc.path_buf.clear(); sc.path_buf.push_str(reg1)
+                fast_handle_open_err(cfg_dedup, praw, FastSub { name_off: o1, name_len: 4u16, need_stat: true, dev: 0u64, ino: 0u64 }, std.os.ENOTDIR, mut sc)
+                sc.path_buf.clear(); sc.path_buf.push_str(reg2)
+                fast_handle_open_err(cfg_dedup, praw, FastSub { name_off: o2, name_len: 4u16, need_stat: true, dev: 0u64, ino: 0u64 }, std.os.ENOTDIR, mut sc)
+                sc.path_buf.clear(); sc.path_buf.push_str(sym)
+                fast_handle_open_err(cfg_dedup, praw, FastSub { name_off: os, name_len: 7u16, need_stat: true, dev: 0u64, ino: 0u64 }, std.os.ELOOP, mut sc)
+                sc.path_buf.clear(); sc.path_buf.push_str(fifo)
+                fast_handle_open_err(cfg_dedup, praw, FastSub { name_off: of, name_len: 4u16, need_stat: true, dev: 0u64, ino: 0u64 }, std.os.ENOTDIR, mut sc)
+                assert sc.errors == 0u64 && sc.diags.len() == 0u64
+                assert sc.total == r1_sz + sym_sz + fifo_sz
+
+                // count_links = true counts both hardlink names.
+                let cfg_cl: FastSumCfg = FastSumCfg {
+                    apparent: app, count_links: true, one_file_system: false,
+                    root_dev: dev, open_cap: 1u32, defer_hl: false,
+                }
+                let sc_cl: FastScratch = sf_scratch()
+                sc_cl.sub_names.push_str("reg1")
+                sc_cl.sub_names.push_byte(0u8)
+                let o2_cl: u64 = sc_cl.sub_names.len()
+                sc_cl.sub_names.push_str("reg2")
+                sc_cl.sub_names.push_byte(0u8)
+                sc_cl.path_buf.push_str(reg1)
+                fast_handle_open_err(cfg_cl, praw, FastSub { name_off: 0u64, name_len: 4u16, need_stat: true, dev: 0u64, ino: 0u64 }, std.os.ENOTDIR, mut sc_cl)
+                sc_cl.path_buf.clear(); sc_cl.path_buf.push_str(reg2)
+                fast_handle_open_err(cfg_cl, praw, FastSub { name_off: o2_cl, name_len: 4u16, need_stat: true, dev: 0u64, ino: 0u64 }, std.os.ENOTDIR, mut sc_cl)
+                assert sc_cl.errors == 0u64 && sc_cl.diags.len() == 0u64 && sc_cl.total == r1_sz + r1_sz
+
+                // Cross-filesystem non-directory under -x is skipped silently with zero bytes.
+                let cfg_x: FastSumCfg = FastSumCfg {
+                    apparent: app, count_links: false, one_file_system: true,
+                    root_dev: dev ^ 1u64, open_cap: 1u32, defer_hl: false,
+                }
+                let sc_x: FastScratch = sf_scratch()
+                sc_x.sub_names.push_str("reg1")
+                sc_x.sub_names.push_byte(0u8)
+                sc_x.path_buf.push_str(reg1)
+                fast_handle_open_err(cfg_x, praw, FastSub { name_off: 0u64, name_len: 4u16, need_stat: true, dev: 0u64, ino: 0u64 }, std.os.ENOTDIR, mut sc_x)
+                assert sc_x.errors == 0u64 && sc_x.diags.len() == 0u64 && sc_x.total == 0u64 && sc_x.hl_seen.len == 0u64
+            }
+
+            // Deferred hardlink recording (MT mode) pushes one FastHl for duplicate hardlinks.
+            let cfg_def: FastSumCfg = FastSumCfg {
+                apparent: true, count_links: false, one_file_system: false,
+                root_dev: dev, open_cap: 1u32, defer_hl: true,
+            }
+            let sc_def: FastScratch = sf_scratch()
+            sc_def.sub_names.push_str("reg1")
+            sc_def.sub_names.push_byte(0u8)
+            sc_def.path_buf.push_str(reg1)
+            fast_handle_open_err(cfg_def, praw, FastSub { name_off: 0u64, name_len: 4u16, need_stat: true, dev: 0u64, ino: 0u64 }, std.os.ENOTDIR, mut sc_def)
+            fast_handle_open_err(cfg_def, praw, FastSub { name_off: 0u64, name_len: 4u16, need_stat: true, dev: 0u64, ino: 0u64 }, std.os.ENOTDIR, mut sc_def)
+            assert sc_def.errors == 0u64 && sc_def.total == 0u64 && sc_def.hl_hits.len() == 1u64
+            assert sc_def.hl_hits[0].size == stat_apparent_bytes(st_r1)
+
+            // Non-ENOTDIR/ELOOP error on a non-directory still emits a diagnostic.
+            let cfg_err: FastSumCfg = FastSumCfg {
+                apparent: true, count_links: false, one_file_system: false,
+                root_dev: dev, open_cap: 1u32, defer_hl: false,
+            }
+            let sc_err: FastScratch = sf_scratch()
+            sc_err.sub_names.push_str("reg1")
+            sc_err.sub_names.push_byte(0u8)
+            sc_err.path_buf.push_str(reg1)
+            fast_handle_open_err(cfg_err, praw, FastSub { name_off: 0u64, name_len: 4u16, need_stat: true, dev: 0u64, ino: 0u64 }, std.os.EACCES, mut sc_err)
+            assert sc_err.errors == 1u64 && sc_err.diags.len() == 1u64 && sc_err.diags[0].code == std.os.EACCES && sc_err.total == 0u64
+        }
+    }
+}
+
+test "fast_merge_and_replay_mt replays deferred jobs with cross-worker hardlink deduplication" {
+    if !std.os.linux() { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("bdu-fast-replay")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        std.sys.Fs.make_dir_all("$root/seen")?
+        std.sys.Fs.make_dir_all("$root/d1")?
+        std.sys.Fs.make_dir_all("$root/d2/nested")?
+        std.sys.write_text("$root/seen/shared.bin", "shared-worker-payload")?
+        sf_cmd("ln", ["$root/seen/shared.bin", "$root/d1/shared_hl.bin"])?
+        std.sys.write_text("$root/d1/pair.bin", "pair-deferred-payload-123")?
+        sf_cmd("ln", ["$root/d1/pair.bin", "$root/d2/nested/pair_hl.bin"])?
+        std.sys.write_text("$root/d2/unique.bin", "only-once")?
+
+        let st_sh: std.sys.CStat = sf_lstat("$root/seen/shared.bin")
+        let st_d1: std.sys.CStat = sf_lstat("$root/d1")
+        let st_d2: std.sys.CStat = sf_lstat("$root/d2")
+        let st_n: std.sys.CStat = sf_lstat("$root/d2/nested")
+        let st_p: std.sys.CStat = sf_lstat("$root/d1/pair.bin")
+        let st_u: std.sys.CStat = sf_lstat("$root/d2/unique.bin")
+        let dev: u64 = std.sys.stat_dev(st_sh)
+        let sh_ino: u64 = std.sys.stat_ino(st_sh)
+
+        // Apparent mode: duplicate worker hl_hits, shared file in d1, paired hardlink across d1/d2,
+        // and one missing deferred directory reporting ENOENT.
+        let cfg_a: FastSumCfg = FastSumCfg {
+            apparent: true, count_links: false, one_file_system: false,
+            root_dev: dev, open_cap: 8u32, defer_hl: true,
+        }
+        let w0: FastScratch = sf_scratch()
+        w0.total = 100u64
+        w0.hl_hits.push(FastHl { dev, ino: sh_ino, size: stat_apparent_bytes(st_sh) })
+        w0.deferred_jobs.push(FastJob { path: raw_word("$root/d1"), anc: [], need_stat: true, dev: 0u64, ino: 0u64 })
+        w0.deferred_jobs.push(FastJob { path: raw_word("$root/d2"), anc: [], need_stat: false, dev: std.sys.stat_dev(st_d2), ino: std.sys.stat_ino(st_d2) })
+        let w1: FastScratch = sf_scratch()
+        w1.hl_hits.push(FastHl { dev, ino: sh_ino, size: stat_apparent_bytes(st_sh) })
+        w1.deferred_jobs.push(FastJob { path: raw_word("$root/missing_def"), anc: [], need_stat: true, dev: 0u64, ino: 0u64 })
+        match fast_merge_and_replay_mt(cfg_a, [move w0, move w1]) {
+            .Some((tot_a, err_a, diag_a)) => {
+                assert tot_a == 100u64 + stat_apparent_bytes(st_sh) + stat_apparent_bytes(st_p) + stat_apparent_bytes(st_u)
+                assert err_a == 1u64 && diag_a.len() == 1u64 && diag_a[0].code == std.os.ENOENT
+            },
+            .None => assert false,
+        }
+
+        // Disk mode: d2 has need_stat = false so its pre-counted own directory blocks are not added twice.
+        let cfg_d: FastSumCfg = FastSumCfg {
+            apparent: false, count_links: false, one_file_system: false,
+            root_dev: dev, open_cap: 8u32, defer_hl: true,
+        }
+        let wd: FastScratch = sf_scratch()
+        wd.total = stat_disk_bytes(st_d2)
+        wd.hl_hits.push(FastHl { dev, ino: sh_ino, size: stat_disk_bytes(st_sh) })
+        wd.deferred_jobs.push(FastJob { path: raw_word("$root/d1"), anc: [], need_stat: true, dev: 0u64, ino: 0u64 })
+        wd.deferred_jobs.push(FastJob { path: raw_word("$root/d2"), anc: [], need_stat: false, dev: std.sys.stat_dev(st_d2), ino: std.sys.stat_ino(st_d2) })
+        let want_d: u64 = stat_disk_bytes(st_d2) + stat_disk_bytes(st_d1) + stat_disk_bytes(st_n)
+            + stat_disk_bytes(st_sh) + stat_disk_bytes(st_p) + stat_disk_bytes(st_u)
+        match fast_merge_and_replay_mt(cfg_d, [move wd]) {
+            .Some((tot_d, err_d, diag_d)) => assert tot_d == want_d && err_d == 0u64 && diag_d.len() == 0u64,
+            .None => assert false,
+        }
+
+        // Genuine EMFILE during 1T open reports EMFILE and counts own directory disk size.
+        let sc_em: FastScratch = sf_scratch()
+        sc_em.path_buf.push_str("$root/d1")
+        fast_handle_open_err(cfg_d, -1, FastSub { name_off: 0u64, name_len: 0u16, need_stat: true, dev: 0u64, ino: 0u64 }, std.os.EMFILE, mut sc_em)
+        assert sc_em.errors == 1u64 && sc_em.diags.len() == 1u64 && sc_em.diags[0].code == std.os.EMFILE
+        assert sc_em.total == stat_disk_bytes(st_d1)
+    }
+}
+
+test "FastSub name_off and FastFrame name_base hold u64 offsets" {
+    let big: u64 = 0x1_0000_0100u64
+    let sub: FastSub = FastSub { name_off: big, name_len: 255u16, need_stat: true, dev: 0u64, ino: 0u64 }
+    let frame: FastFrame = FastFrame {
+        sub_base: 0u32, sub_idx: 0u32, sub_end: 1u32, name_base: big,
+        path_len: 1u32, parent_path_len: 0u32, anc_len: 0u32, has_anc: false, raw_fd: -1,
+    }
+    assert sub.name_off == big && frame.name_base == big
+}
+
+test "du summary prints a directory total and falls back for a single file" {
+    if !std.os.linux() { return }
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, terminal.HostSys,
+        std.sys.Stdio.Capture, std.os.FdAtSys, walk.DarwinBulkSys,
+        std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let td = std.r#test.TempDir.with_prefix("bdu-fast-disp")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let solo = "$root/solo.bin"
+        std.sys.write_text(solo.clone(), "abc")?
+        assert run_words(["-sbc", "-j1", root.clone()])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "3\t$root\n3\ttotal\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_words(["-sb", "-j1", solo.clone()])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "3\t$solo\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "fast_scan_flat_dir_mt handles inline forks and keeps deterministic diagnostic order" {
+    if !std.os.linux() { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bdu-fast-flat-diag")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let pad: str = "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789"
+        let nfiles: u64 = 900u64
+        for i in 0..nfiles {
+            std.sys.write_text("$root/e_${i}_${pad}", "abcd")?
+        }
+
+        // Inline fork path: call fast_scan_flat_dir_mt directly under Tasks.Deterministic.
+        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            let dir: std.os.DirFd = std.os.DirFd.open_dir_nofollow(root)?
+            defer std.os.DirFd.close_quiet(move dir)
+            let cur: std.os.DirCursor = std.os.DirCursor.new()
+            let sc: FastScratch = sf_scratch()
+            sc.path_buf.push_str(root)
+            assert cur.read_chunk(dir, mut sc.buf, DENT_BUF_BYTES)?
+            let filled: u64 = cur.chunk_bytes()
+            assert filled >= FAST_FLAT_FALLBACK_BYTES
+            let cfg: FastSumCfg = FastSumCfg {
+                apparent: true, count_links: false, one_file_system: false,
+                root_dev: 0u64, open_cap: 0u32, defer_hl: true,
+            }
+            fast_scan_flat_dir_mt(cfg, dir, 4u64, mut cur, filled, mut sc)
+            assert sc.total == nfiles * 4u64 && sc.errors == 0u64
+        }
+
+        // Non-searchable readable directory: every statx fails with EACCES (skipped when root).
+        sf_cmd("chmod", ["0444", root.clone()])?
+        defer { let _ = try sf_cmd("chmod", ["0755", root.clone()]) }
+        let raw_r: std.bytes.Bytes = raw_word(root)
+        let fo1: FastSumOpts = FastSumOpts { threads: 1u64, apparent: true, count_links: false, one_file_system: false }
+        let ref_res: FastSumResult = match try_scan_du_summarize_linux(raw_r.view_of(), fo1, []) {
+            .Some(r) => r,
+            .None => { assert false; return },
+        }
+        if ref_res.diags.len() < nfiles { return }
+        let fo8: FastSumOpts = FastSumOpts { threads: 8u64, apparent: true, count_links: false, one_file_system: false }
+        for _run in 0..3u64 {
+            let got: FastSumResult = match try_scan_du_summarize_linux(raw_r.view_of(), fo8, []) {
+                .Some(r) => r,
+                .None => { assert false; return },
+            }
+            assert got.errors == ref_res.errors && got.diags.len() == ref_res.diags.len()
+            for i in 0..ref_res.diags.len() {
+                assert got.diags[i].path == ref_res.diags[i].path && got.diags[i].code == ref_res.diags[i].code
+            }
+        }
+    }
+}

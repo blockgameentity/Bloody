@@ -1,0 +1,926 @@
+/// Working-tree and index status (`HEAD` vs index vs worktree, merge conflicts, untracked files,
+/// and `.gitignore` / `.git/info/exclude` filtering via `pkg/walk`'s pure `walk.Ignore`).
+/// Pure Blood (`needs { std.sys.Fs }`, zero FFI, zero shell-outs).
+namespace git.status
+
+/// Maximum `.gitignore` or `.git/info/exclude` file size (4 MiB).
+priv const MAX_IGNORE_BYTES: u64 = 4_194_304u64
+
+/// Maximum directory recursion depth while scanning the working tree.
+priv const MAX_WALK_DEPTH: u64 = 128u64
+
+/// Staged state (`HEAD` vs index).
+@derive(Eq, Show, Copy)
+pub enum IndexState {
+    Unchanged
+    Added
+    Modified
+    Deleted
+    TypeChanged
+}
+
+/// Unstaged / worktree state (index vs working tree).
+@derive(Eq, Show, Copy)
+pub enum WorktreeState {
+    Unchanged
+    /// Intent-to-add (`git add -N`) present on disk (`" A"` in porcelain-v1).
+    Added
+    Modified
+    Deleted
+    TypeChanged
+    Untracked
+    Ignored
+}
+
+/// Unmerged conflict state (stages 1, 2, 3 in the index), matching Git's `wt-status.c`.
+@derive(Eq, Show, Copy)
+pub enum ConflictState {
+    None
+    /// Both deleted (`DD`, stage 1 only).
+    BothDeleted
+    /// Added by us (`AU`, stage 2 only).
+    AddedByUs
+    /// Deleted by them (`UD`, stages 1 + 2).
+    DeletedByThem
+    /// Added by them (`UA`, stage 3 only).
+    AddedByThem
+    /// Deleted by us (`DU`, stages 1 + 3).
+    DeletedByUs
+    /// Both added (`AA`, stages 2 + 3).
+    BothAdded
+    /// Both modified (`UU`, stages 1 + 2 + 3).
+    BothModified
+}
+
+/// One status entry in `git status --porcelain=v1` form.
+///
+/// Tracked paths combine staged (`index`) and unstaged (`worktree`) changes into one entry.
+/// A staged deletion whose file still exists on disk as untracked or ignored emits two entries
+/// for the same path (`D  <path>` and `?? <path>` or `!! <path>`), matching Git.
+@derive(Eq, Show)
+pub struct Entry {
+    pub path: str
+    pub index: IndexState
+    pub worktree: WorktreeState
+    pub conflict: ConflictState
+}
+
+/// Formats the exact two-character `git status --porcelain=v1` status code (`XY`).
+pub fn Entry.xy(e: Entry) -> str {
+    match e.conflict {
+        ConflictState.BothDeleted => return "DD",
+        ConflictState.AddedByUs => return "AU",
+        ConflictState.DeletedByThem => return "UD",
+        ConflictState.AddedByThem => return "UA",
+        ConflictState.DeletedByUs => return "DU",
+        ConflictState.BothAdded => return "AA",
+        ConflictState.BothModified => return "UU",
+        ConflictState.None => (),
+    }
+    if e.worktree is WorktreeState.Untracked { return "??" }
+    if e.worktree is WorktreeState.Ignored { return "!!" }
+    let x: str = match e.index {
+        IndexState.Unchanged => " ",
+        IndexState.Added => "A",
+        IndexState.Modified => "M",
+        IndexState.Deleted => "D",
+        IndexState.TypeChanged => "T",
+    }
+    let y: str = match e.worktree {
+        WorktreeState.Unchanged => " ",
+        WorktreeState.Added => "A",
+        WorktreeState.Modified => "M",
+        WorktreeState.Deleted => "D",
+        WorktreeState.TypeChanged => "T",
+        WorktreeState.Untracked => "?",
+        WorktreeState.Ignored => "!",
+    }
+    "${x}${y}"
+}
+
+/// Configuration for [[status]].
+@derive(Eq, Show, Copy)
+pub struct Options {
+    /// Scan the worktree for untracked files (`true` by default).
+    pub include_untracked: bool = true
+    /// Also include ignored files (`!!`, matching `git status --ignored`).
+    pub include_ignored: bool = false
+    /// Evaluate `.git/info/exclude` and `.gitignore` rules via `walk.Ignore` (`true` by default).
+    pub respect_ignore: bool = true
+    /// List every file inside untracked directories (`-uall`) and, when combined with
+    /// `include_ignored`, inside ignored directories (`-uall --ignored`), vs collapsing whole
+    /// directories to `"dir/"` (`-unormal`).
+    pub recurse_untracked_dirs: bool = true
+}
+
+pub fn Options.default() -> Options { Options {} }
+
+/// Maps a 3-bit conflict stage mask (`bit0=stage1, bit1=stage2, bit2=stage3`) to [[ConflictState]].
+priv fn conflict_from_mask(mask: u8) -> ConflictState {
+    match mask {
+        1u8 => ConflictState.BothDeleted,
+        2u8 => ConflictState.AddedByUs,
+        3u8 => ConflictState.DeletedByThem,
+        4u8 => ConflictState.AddedByThem,
+        5u8 => ConflictState.DeletedByUs,
+        6u8 => ConflictState.BothAdded,
+        7u8 => ConflictState.BothModified,
+        _ => ConflictState.None,
+    }
+}
+
+priv fn index_state_from_delta(k: git.diff.DeltaKind) -> IndexState {
+    match k {
+        git.diff.DeltaKind.Added => IndexState.Added,
+        git.diff.DeltaKind.Deleted => IndexState.Deleted,
+        git.diff.DeltaKind.Modified => IndexState.Modified,
+        git.diff.DeltaKind.TypeChanged => IndexState.TypeChanged,
+    }
+}
+
+priv fn wt_state_from_delta(k: git.diff.DeltaKind) -> WorktreeState {
+    match k {
+        git.diff.DeltaKind.Added => WorktreeState.Added,
+        git.diff.DeltaKind.Deleted => WorktreeState.Deleted,
+        git.diff.DeltaKind.Modified => WorktreeState.Modified,
+        git.diff.DeltaKind.TypeChanged => WorktreeState.TypeChanged,
+    }
+}
+
+/// Porcelain-v1 section order: tracked/conflicted (0), untracked (1), ignored (2).
+priv fn entry_section_rank(e: Entry) -> u8 {
+    if e.worktree is WorktreeState.Untracked { 1u8 }
+    else if e.worktree is WorktreeState.Ignored { 2u8 }
+    else { 0u8 }
+}
+
+/// Records an unstaged worktree change for `path`, merging with any staged entry already present.
+priv fn record_wt_change(
+    path: str, wt: WorktreeState, has_conflicts: bool,
+    conflict_masks: std.Map<str, u8>, mut entries: std.Map<str, Entry>,
+) {
+    if has_conflicts && conflict_masks.get_view(path) is .Some(_) { return }
+    if entries.get_cloned(path) is .Some(existing) {
+        entries.insert(path.clone(), Entry {
+            path: existing.path,
+            index: existing.index,
+            worktree: wt,
+            conflict: ConflictState.None,
+        })
+    } else {
+        entries.insert(path.clone(), Entry {
+            path: path.clone(),
+            index: IndexState.Unchanged,
+            worktree: wt,
+            conflict: ConflictState.None,
+        })
+    }
+}
+
+/// Computes the full working-tree status for `repo` (staged, unstaged, unmerged conflicts,
+/// untracked, and optionally ignored), sorted in `git status --porcelain=v1` order.
+pub fn status(
+    repo: git.Repo, options: Options,
+) -> Vec<Entry> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if repo.bare { return [] }
+    let store: git.object.Store = git.object.Store.open(repo)?
+    let head_tree: Option<git.Oid> = match git.refs.resolve_head_fmt(repo, store.format)? {
+        .Some(hid) => .Some(store.peel_to_tree(hid)?),
+        .None => .None,
+    }
+    let ix: git.index.Index = try {
+        git.index.read_with(repo.git_dir, git.index.Options.all_with_oids())?
+    } catch {
+        git.index.Error.NotARepo => fail git.Error.NotARepo,
+        git.index.Error.BadGitFile => fail git.Error.BadGitFile,
+        git.index.Error.TooShort { at } => fail git.Error.Index { error: git.index.Error.TooShort { at } },
+        git.index.Error.BadMagic => fail git.Error.Index { error: git.index.Error.BadMagic },
+        git.index.Error.UnsupportedVersion { version } => fail git.Error.Index { error: git.index.Error.UnsupportedVersion { version } },
+        git.index.Error.Truncated { at } => fail git.Error.Index { error: git.index.Error.Truncated { at } },
+        git.index.Error.BadEntry { at } => fail git.Error.Index { error: git.index.Error.BadEntry { at } },
+        git.index.Error.BadPath { at } => fail git.Error.Index { error: git.index.Error.BadPath { at } },
+        git.index.Error.BadExtension { at } => fail git.Error.Index { error: git.index.Error.BadExtension { at } },
+        git.index.Error.BadChecksum { at } => fail git.Error.Index { error: git.index.Error.BadChecksum { at } },
+        git.index.Error.UnsupportedExtension { code } => fail git.Error.Index { error: git.index.Error.UnsupportedExtension { code } },
+        _ => ?,
+    }
+
+    let entries: std.Map<str, Entry> = std.Map.new()
+    let extra: Vec<Entry> = []
+    let conflict_masks: std.Map<str, u8> = std.Map.new()
+    let has_conflicts: bool = ix.has_conflicts()
+
+    // 1. Collect unmerged conflict stages (stage 1, 2, 3) only when conflicts exist
+    if has_conflicts {
+        for i in 0u64..ix.len() {
+            let .Some(e) = ix.entry(i) else { continue }
+            if e.stage == 0u8 { continue }
+            let p: str = std.text.from_utf8_lossy(e.path(ix))
+            let bit: u8 = 1u8 << (e.stage - 1u8)
+            let prev: u8 = conflict_masks.get_cloned(p) ?? 0u8
+            conflict_masks.insert(p, prev | bit)
+        }
+        for p in conflict_masks.keys() {
+            let mask: u8 = conflict_masks.get_cloned(p) ?? 0u8
+            entries.insert(p.clone(), Entry {
+                path: p.clone(),
+                index: IndexState.Unchanged,
+                worktree: WorktreeState.Unchanged,
+                conflict: conflict_from_mask(mask),
+            })
+        }
+    }
+
+    // 2. Staged changes: HEAD tree vs stage-0 index (O(1) via TREE cache-tree when clean)
+    let staged: Vec<git.diff.FileDiff> = git.diff.diff_tree_to_index(mut store, head_tree, ix, git.diff.TreeDiffOptions.default())?
+    for fd in staged {
+        if has_conflicts && conflict_masks.get_view(fd.path) is .Some(_) { continue }
+        entries.insert(fd.path.clone(), Entry {
+            path: fd.path.clone(),
+            index: index_state_from_delta(fd.kind),
+            worktree: WorktreeState.Unchanged,
+            conflict: ConflictState.None,
+        })
+    }
+
+    // 3 + 4. Index vs worktree + untracked/ignored scan
+    if ix.is_sorted() && (options.include_untracked || options.include_ignored) {
+        let file_mode = git.internal.repo_file_mode(repo)?
+        let check = git.internal.WorktreeCheck.new(repo, file_mode, .Some(move store))
+        let index_mtime_s: i64 = try {
+            std.sys.Fs.stat(repo.index_path())?.modified.ns / 1_000_000_000i64
+        } catch { std.sys.IoError { .. } => 0i64 }
+        let ig: walk.Ignore = walk.Ignore.empty()
+        if options.respect_ignore {
+            load_exclude_file(repo.common_dir, mut ig)?
+        }
+        let rel_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        let abs_scratch: str = std.text.with_capacity(repo.root.len() + 256u64)
+        scan_worktree_dir(
+            repo.root, "", ix, 0, ix.len(), index_mtime_s, mut check,
+            mut ig, false, options, 0, has_conflicts, conflict_masks,
+            mut rel_buf, mut abs_scratch, mut entries, mut extra,
+        )?
+    } else {
+        let unstaged: Vec<git.diff.FileDiff> = git.diff.diff_index_to_worktree(repo, ix, git.diff.TreeDiffOptions.default())?
+        for fd in unstaged {
+            record_wt_change(fd.path, wt_state_from_delta(fd.kind), has_conflicts, conflict_masks, mut entries)
+        }
+        if options.include_untracked || options.include_ignored {
+            let ig: walk.Ignore = walk.Ignore.empty()
+            if options.respect_ignore {
+                load_exclude_file(repo.common_dir, mut ig)?
+            }
+            walk_untracked_fallback(repo.root, "", ix, mut ig, false, options, 0u64, mut extra)?
+        }
+    }
+
+    let out: Vec<Entry> = move extra
+    for k in entries.keys() {
+        if entries.get_cloned(k) is .Some(se) { out.push(se) }
+    }
+    out.sort_by(|a: Entry, b: Entry| -> std.Ordering {
+        let ra: u8 = entry_section_rank(a)
+        let rb: u8 = entry_section_rank(b)
+        if ra != rb { return if ra < rb { .Less } else { .Greater } }
+        a.path.cmp(b.path)
+    })
+    out
+}
+
+/// Loads `<common_dir>/info/exclude` into `ig` at `walk.Tier.Exclude` if present.
+priv fn load_exclude_file(common_dir: str, mut ig: walk.Ignore) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let p: str = std.path.join_in(flavor, std.path.join_in(flavor, common_dir, "info"), "exclude")
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(p, MAX_IGNORE_BYTES)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return,
+        std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => return,
+        std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => return,
+        _ => ?,
+    }
+    ig.add_bytes_tiered("", walk.BaseKind.UnderRoot, raw.view_of(), walk.Tier.Exclude)
+}
+
+/// Loads a regular `<abs_dir>/.gitignore` into `ig` at `walk.Tier.Gitignore` if present.
+/// The no-follow open also refuses a symlink swapped in after the directory listing.
+priv fn load_gitignore_in(abs_dir: str, rel_dir: str, mut ig: walk.Ignore) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p: str = std.path.join_in(std.path.host_flavor(), abs_dir, ".gitignore")
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(p, MAX_IGNORE_BYTES)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return,
+        std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => return,
+        std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => return,
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ELOOP => return,
+        _ => ?,
+    }
+    ig.add_bytes_tiered(rel_dir, walk.BaseKind.UnderRoot, raw.view_of(), walk.Tier.Gitignore)
+}
+
+/// Compares two directory entry names in Git's index byte order: directories compare as if
+/// suffixed with `'/'`, so `foo-bar` (`'-' = 45`) < `foo/` (`'/' = 47`) < `foo0` (`'0' = 48`).
+@inline
+priv fn cmp_git_name(a: [u8], a_dir: bool, b: [u8], b_dir: bool) -> std.Ordering {
+    let na: u64 = a.len
+    let nb: u64 = b.len
+    let m: u64 = if na < nb { na } else { nb }
+    for i in 0u64..m {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if na == nb {
+        if a_dir == b_dir { return .Equal }
+        return if a_dir { .Greater } else { .Less }
+    }
+    if na < nb {
+        let ca: u8 = if a_dir { '/' } else { 0u8 }
+        let cb: u8 = b[na]
+        if ca < cb { .Less } else if ca > cb { .Greater } else { .Less }
+    } else {
+        let ca: u8 = a[nb]
+        let cb: u8 = if b_dir { '/' } else { 0u8 }
+        if ca < cb { .Less } else if ca > cb { .Greater } else { .Greater }
+    }
+}
+
+/// Advances past one immediate child segment or exact-path group at `pos` inside sorted
+/// `ix[lo..hi]` where every entry begins with a directory prefix of length `plen`.
+priv fn next_ix_seg(ix: git.index.Index, pos: u64, hi: u64, plen: u64) -> (u64, u64, bool) {
+    let .Some(e0) = ix.entry(pos) else { return (pos, pos, false) }
+    let p0: [u8] = e0.path(ix)
+    let slash: u64 = std.bytes.find_byte(p0, plen, p0.len, '/')
+    if slash < p0.len {
+        let dir_pre: [u8] = p0[plen..slash + 1u64]
+        let end: u64 = pos + 1u64
+        while end < hi {
+            let .Some(ek) = ix.entry(end) else { break }
+            let pk: [u8] = ek.path(ix)
+            if pk.len <= plen + dir_pre.len || !std.bytes.eq(pk[plen..plen + dir_pre.len], dir_pre) {
+                break
+            }
+            end += 1u64
+        }
+        (pos, end, true)
+    } else {
+        let end: u64 = pos + 1u64
+        while end < hi {
+            let .Some(ek) = ix.entry(end) else { break }
+            if !std.bytes.eq(ek.path(ix), p0) { break }
+            end += 1u64
+        }
+        (pos, end, false)
+    }
+}
+
+/// Fills `rel_buf` with `rel_dir + "/" + leaf` (or `leaf` when `rel_dir` is empty) without heap
+/// string allocation.
+@inline
+priv fn fill_rel_buf(mut rel_buf: std.bytes.Bytes, rel_dir: str, leaf: str) {
+    rel_buf.clear()
+    if rel_dir.len() > 0u64 {
+        rel_buf.push_str(rel_dir)
+        rel_buf.push_byte('/')
+    }
+    rel_buf.push_str(leaf)
+}
+
+/// Joins `abs_dir` and `leaf` using the host path separator without normalizing.
+@inline
+priv fn join_child_abs(abs_dir: str, leaf: str, is_win: bool) -> str {
+    if is_win { std.path.join_in(std.path.PathFlavor.Windows, abs_dir, leaf) }
+    else {
+        let s: str = std.text.with_capacity(abs_dir.len() + 1u64 + leaf.len())
+        std.text.push(mut s, abs_dir)
+        std.text.push_byte(mut s, '/')
+        std.text.push(mut s, leaf)
+        s
+    }
+}
+
+/// Writes `abs_dir + sep + leaf` into reusable `abs_scratch` with zero heap allocation on POSIX.
+@inline
+priv fn fill_child_abs(mut abs_scratch: str, abs_dir: str, leaf: str, is_win: bool) {
+    std.text.clear(mut abs_scratch)
+    std.text.push(mut abs_scratch, abs_dir)
+    std.text.push_byte(mut abs_scratch, if is_win { '\\' } else { '/' })
+    std.text.push(mut abs_scratch, leaf)
+}
+
+/// Marks every stage-0 non-skip-worktree entry in `ix[lo..hi]` as `WorktreeState.Deleted`.
+priv fn emit_missing_range(
+    ix: git.index.Index, lo: u64, hi: u64,
+    has_conflicts: bool, conflict_masks: std.Map<str, u8>, mut entries: std.Map<str, Entry>,
+) {
+    for i in lo..hi {
+        let .Some(e) = ix.entry(i) else { continue }
+        if !e.stage0() || e.skip_worktree() { continue }
+        record_wt_change(std.text.from_utf8_lossy(e.path(ix)), WorktreeState.Deleted, has_conflicts, conflict_masks, mut entries)
+    }
+}
+
+/// Whether `rel` matches a gitlink (submodule, `S_IFGITLINK`) entry in `ix`.
+priv fn is_tracked_gitlink_path(ix: git.index.Index, rel: [u8]) -> bool {
+    if !ix.has_gitlinks() { return false }
+    let .Some(idx) = ix.find(rel) else { return false }
+    let .Some(e) = ix.entry(idx) else { return false }
+    (e.mode & 0xF000u32) == git.index.MODE_GITLINK
+}
+
+/// Single-pass fused worktree scan + index-to-worktree comparison for sorted index slice
+/// `ix[lo..hi]` rooted at `(abs_dir, rel_dir)`.
+///
+/// Calls `Fs.list(abs_dir)` once, reads `.gitignore` only when present in the directory listing,
+/// checks `.git` from the listing (no extra `lstat` per subdir), and two-pointer merges sorted
+/// directory entries against `ix[lo..hi]` with zero per-file relative-path allocations for clean
+/// tracked files.
+priv fn scan_worktree_dir(
+    abs_dir: str,
+    rel_dir: str,
+    ix: git.index.Index,
+    lo: u64,
+    hi: u64,
+    index_mtime_s: i64,
+    mut check: git.internal.WorktreeCheck,
+    mut ig: walk.Ignore,
+    parent_ignored: bool,
+    options: Options,
+    depth: u64,
+    has_conflicts: bool,
+    conflict_masks: std.Map<str, u8>,
+    mut rel_buf: std.bytes.Bytes,
+    mut abs_scratch: str,
+    mut entries: std.Map<str, Entry>,
+    mut extra: Vec<Entry>,
+) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if depth > MAX_WALK_DEPTH { return }
+    let dir_entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(abs_dir)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            emit_missing_range(ix, lo, hi, has_conflicts, conflict_masks, mut entries)
+            return
+        },
+        std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => {
+            emit_missing_range(ix, lo, hi, has_conflicts, conflict_masks, mut entries)
+            return
+        },
+        std.sys.IoError { kind: .Denied | .NotPermitted, .. } => return,
+        _ => ?,
+    }
+
+    // One in-memory pass over dir_entries: detect `.git` (nested repo) and `.gitignore` presence
+    // without issuing speculative `lstat`/`open` syscalls!
+    let has_gitignore: bool = false
+    let has_dot_git: bool = false
+    for de in dir_entries {
+        if de.name == ".gitignore" && de.kind is std.sys.FileKind.File {
+            has_gitignore = true
+        } else if depth > 0u64 && de.name == ".git" {
+            has_dot_git = true
+        }
+    }
+    if has_dot_git && lo == hi {
+        // Nested Git repository: report as `?? rel_dir/` or `!! rel_dir/` and stop.
+        let wt_state: Option<WorktreeState> = if parent_ignored {
+            if options.include_ignored { .Some(WorktreeState.Ignored) } else { .None }
+        } else if options.include_untracked {
+            .Some(WorktreeState.Untracked)
+        } else {
+            .None
+        }
+        if wt_state is .Some(worktree) {
+            extra.push(Entry {
+                path: "${rel_dir}/", index: IndexState.Unchanged,
+                worktree, conflict: ConflictState.None,
+            })
+        }
+        return
+    }
+
+    let mark: (u64, u64) = ig.mark()
+    defer ig.rewind(mark)
+    if !parent_ignored && options.respect_ignore && has_gitignore {
+        load_gitignore_in(abs_dir, rel_dir, mut ig)?
+    }
+
+    // Check if dir_entries is already sorted in Git's virtual-'/' order (APFS returns sorted order
+    // for ~99% of directories), avoiding unnecessary sort overhead.
+    let dn: u64 = dir_entries.len()
+    let de_sorted: bool = for i in 1u64..dn {
+        if cmp_git_name(
+            dir_entries[i - 1u64].name, dir_entries[i - 1u64].kind is std.sys.FileKind.Dir,
+            dir_entries[i].name, dir_entries[i].kind is std.sys.FileKind.Dir,
+        ) is .Greater {
+            break false
+        }
+    } else { true }
+    if !de_sorted {
+        dir_entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+            cmp_git_name(a.name, a.kind is std.sys.FileKind.Dir, b.name, b.kind is std.sys.FileKind.Dir)
+        })
+    }
+
+    let is_win: bool = std.path.host_flavor() is std.path.PathFlavor.Windows
+    let plen: u64 = if rel_dir.len() == 0u64 { 0u64 } else { rel_dir.len() + 1u64 }
+    let di: u64 = 0u64
+    let ip: u64 = lo
+
+    while di < dn || ip < hi {
+        // Skip `.git`, `.`, `..` in directory entries without cloning
+        if di < dn {
+            if dir_entries[di].name == ".git" || dir_entries[di].name == "." || dir_entries[di].name == ".." {
+                di += 1u64
+                continue
+            }
+        }
+        if di < dn && ip < hi {
+            let (seg_lo, seg_hi, ix_dir): (u64, u64, bool) = next_ix_seg(ix, ip, hi, plen)
+            let .Some(e_seg) = ix.entry(seg_lo) else { ip = seg_hi; continue }
+            let p_seg: [u8] = e_seg.path(ix)
+            let seg_end: u64 = if ix_dir { std.bytes.find_byte(p_seg, plen, p_seg.len, '/') } else { p_seg.len }
+            let ix_name: [u8] = p_seg[plen..seg_end]
+
+            let de_is_dir: bool = dir_entries[di].kind is std.sys.FileKind.Dir
+            match cmp_git_name(dir_entries[di].name, de_is_dir, ix_name, ix_dir) {
+                .Equal => {
+                    if ix_dir {
+                        let leaf: str = dir_entries[di].name.clone()
+                        let child_abs: str = join_child_abs(abs_dir, leaf, is_win)
+                        fill_rel_buf(mut rel_buf, rel_dir, leaf)
+                        let dir_ignored: bool = parent_ignored
+                            || (options.respect_ignore && ig.ignored_bytes(rel_buf.view_of(), walk.EntryKind.Dir))
+                        let child_rel: str = if rel_dir.len() == 0u64 { leaf } else { "${rel_dir}/${leaf}" }
+                        scan_worktree_dir(
+                            child_abs, child_rel, ix, seg_lo, seg_hi, index_mtime_s, mut check,
+                            mut ig, dir_ignored, options, depth + 1, has_conflicts,
+                            conflict_masks, mut rel_buf, mut abs_scratch, mut entries, mut extra,
+                        )?
+                    } else {
+                        // Exact tracked file/symlink match: zero-alloc reusable abs_scratch!
+                        fill_child_abs(mut abs_scratch, abs_dir, dir_entries[di].name, is_win)
+                        for k in seg_lo..seg_hi {
+                            let .Some(ek) = ix.entry(k) else { continue }
+                            if !ek.stage0() || ek.skip_worktree() { continue }
+                            let fd_opt = git.internal.check_worktree_entry_at(
+                                abs_scratch, ix, k, index_mtime_s, mut check,
+                            )?
+                            if fd_opt is .Some(fd) {
+                                record_wt_change(
+                                    fd.path, wt_state_from_delta(fd.kind), has_conflicts,
+                                    conflict_masks, mut entries,
+                                )
+                            }
+                        }
+                    }
+                    di += 1u64
+                    ip = seg_hi
+                },
+                .Less => {
+                    // Disk entry has no matching tracked entry at this position -> untracked / ignored (or gitlink dir)
+                    handle_untracked_dirent(
+                        abs_dir, rel_dir, dir_entries[di].name, dir_entries[di].kind,
+                        ix, index_mtime_s, mut check, mut ig, parent_ignored, options, depth,
+                        has_conflicts, conflict_masks, is_win, mut rel_buf, mut abs_scratch,
+                        mut entries, mut extra,
+                    )?
+                    di += 1u64
+                },
+                .Greater => {
+                    // Index entry/dir has no matching entry on disk -> Deleted (except gitlink dir which sits later)
+                    handle_missing_ix_group(
+                        abs_dir, ix, seg_lo, seg_hi, ix_dir, plen, index_mtime_s, mut check,
+                        is_win, has_conflicts, conflict_masks, mut entries,
+                    )?
+                    ip = seg_hi
+                },
+            }
+        } else if di < dn {
+            handle_untracked_dirent(
+                abs_dir, rel_dir, dir_entries[di].name, dir_entries[di].kind,
+                ix, index_mtime_s, mut check, mut ig, parent_ignored, options, depth,
+                has_conflicts, conflict_masks, is_win, mut rel_buf, mut abs_scratch,
+                mut entries, mut extra,
+            )?
+            di += 1u64
+        } else {
+            let (seg_lo, seg_hi, ix_dir): (u64, u64, bool) = next_ix_seg(ix, ip, hi, plen)
+            handle_missing_ix_group(
+                abs_dir, ix, seg_lo, seg_hi, ix_dir, plen, index_mtime_s, mut check,
+                is_win, has_conflicts, conflict_masks, mut entries,
+            )?
+            ip = seg_hi
+        }
+    }
+}
+
+/// Handles an index group `[seg_lo..seg_hi)` that had no direct match in `dir_entries`.
+/// Regular files/dirs are immediately `Deleted` (zero `lstat`); rare gitlink entries (`0xE000`)
+/// check `lstat` because their directory sorts at `name + "/"` in `dir_entries`.
+priv fn handle_missing_ix_group(
+    abs_dir: str,
+    ix: git.index.Index,
+    seg_lo: u64,
+    seg_hi: u64,
+    ix_dir: bool,
+    plen: u64,
+    index_mtime_s: i64,
+    mut check: git.internal.WorktreeCheck,
+    is_win: bool,
+    has_conflicts: bool,
+    conflict_masks: std.Map<str, u8>,
+    mut entries: std.Map<str, Entry>,
+) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if ix_dir || !ix.has_gitlinks() {
+        emit_missing_range(ix, seg_lo, seg_hi, has_conflicts, conflict_masks, mut entries)
+        return
+    }
+    for k in seg_lo..seg_hi {
+        let .Some(ek) = ix.entry(k) else { continue }
+        if !ek.stage0() || ek.skip_worktree() { continue }
+        if (ek.mode & 0xF000u32) == git.index.MODE_GITLINK {
+            let raw: [u8] = ek.path(ix)
+            let leaf: str = std.text.from_utf8_lossy(raw[plen..raw.len])
+            let child_abs: str = join_child_abs(abs_dir, leaf, is_win)
+            let fd_opt = git.internal.check_worktree_entry_at(
+                child_abs, ix, k, index_mtime_s, mut check,
+            )?
+            if fd_opt is .Some(fd) {
+                record_wt_change(
+                    fd.path, wt_state_from_delta(fd.kind), has_conflicts,
+                    conflict_masks, mut entries,
+                )
+            }
+        } else {
+            record_wt_change(std.text.from_utf8_lossy(ek.path(ix)), WorktreeState.Deleted, has_conflicts, conflict_masks, mut entries)
+        }
+    }
+}
+
+/// Handles a single untracked/ignored disk entry discovered during `scan_worktree_dir`.
+priv fn handle_untracked_dirent(
+    abs_dir: str,
+    rel_dir: str,
+    leaf: str,
+    kind: std.sys.FileKind,
+    ix: git.index.Index,
+    index_mtime_s: i64,
+    mut check: git.internal.WorktreeCheck,
+    mut ig: walk.Ignore,
+    parent_ignored: bool,
+    options: Options,
+    depth: u64,
+    has_conflicts: bool,
+    conflict_masks: std.Map<str, u8>,
+    is_win: bool,
+    mut rel_buf: std.bytes.Bytes,
+    mut abs_scratch: str,
+    mut entries: std.Map<str, Entry>,
+    mut extra: Vec<Entry>,
+) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    match kind {
+        .Dir => {
+            fill_rel_buf(mut rel_buf, rel_dir, leaf)
+            if is_tracked_gitlink_path(ix, rel_buf.view_of()) { return }
+            let dir_ignored: bool = parent_ignored
+                || (options.respect_ignore && ig.ignored_bytes(rel_buf.view_of(), walk.EntryKind.Dir))
+            if dir_ignored && !options.include_ignored { return }
+            let child_abs: str = join_child_abs(abs_dir, leaf, is_win)
+            let child_rel: str = if rel_dir.len() == 0u64 { leaf } else { "${rel_dir}/${leaf}" }
+            if !options.recurse_untracked_dirs {
+                let vis: DirVisibility = if dir_ignored { .Ignored } else { .Normal }
+                collapse_untracked_dir(
+                    child_abs, child_rel, vis, ix, mut ig, options, depth, mut extra,
+                )?
+                return
+            }
+            scan_worktree_dir(
+                child_abs, child_rel, ix, 0, 0, index_mtime_s, mut check,
+                mut ig, dir_ignored, options, depth + 1, has_conflicts, conflict_masks,
+                mut rel_buf, mut abs_scratch, mut entries, mut extra,
+            )?
+        },
+        .File | .Symlink => {
+            fill_rel_buf(mut rel_buf, rel_dir, leaf)
+            let ignored: bool = parent_ignored
+                || (options.respect_ignore && ig.ignored_bytes(rel_buf.view_of(), walk.EntryKind.File))
+            if ignored {
+                if options.include_ignored {
+                    let child_rel: str = if rel_dir.len() == 0u64 { leaf.clone() } else { "${rel_dir}/${leaf}" }
+                    extra.push(Entry {
+                        path: child_rel, index: IndexState.Unchanged,
+                        worktree: WorktreeState.Ignored, conflict: ConflictState.None,
+                    })
+                }
+            } else if options.include_untracked {
+                let child_rel: str = if rel_dir.len() == 0u64 { leaf.clone() } else { "${rel_dir}/${leaf}" }
+                extra.push(Entry {
+                    path: child_rel, index: IndexState.Unchanged,
+                    worktree: WorktreeState.Untracked, conflict: ConflictState.None,
+                })
+            }
+        },
+        .Other => (),
+    }
+}
+
+/// Fallback untracked walk used only when `!ix.is_sorted()`.
+priv fn walk_untracked_fallback(
+    abs_dir: str,
+    rel_dir: str,
+    ix: git.index.Index,
+    mut ig: walk.Ignore,
+    parent_ignored: bool,
+    options: Options,
+    depth: u64,
+    mut extra: Vec<Entry>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > MAX_WALK_DEPTH { return }
+    let dir_entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(abs_dir)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return,
+        std.sys.IoError { kind: .Denied | .NotPermitted, .. } => return,
+        std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => return,
+        _ => ?,
+    }
+    let has_gitignore: bool = for de in dir_entries {
+        if de.name == ".gitignore" && de.kind is std.sys.FileKind.File { break true }
+    } else { false }
+    let mark: (u64, u64) = ig.mark()
+    defer ig.rewind(mark)
+    if !parent_ignored && options.respect_ignore && has_gitignore {
+        load_gitignore_in(abs_dir, rel_dir, mut ig)?
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    for de in dir_entries {
+        if de.name == ".git" || de.name == "." || de.name == ".." { continue }
+        let child_rel: str = if rel_dir.len() == 0u64 { de.name.clone() } else { "${rel_dir}/${de.name}" }
+        let child_abs: str = std.path.join_in(flavor, abs_dir, de.name)
+        match de.kind {
+            .Dir => {
+                if is_tracked_gitlink_path(ix, child_rel) { continue }
+                let has_tracked: bool = ix.has_dir_prefix(child_rel)
+                let ignored: bool = parent_ignored || (options.respect_ignore && ig.ignored_bytes(child_rel, walk.EntryKind.Dir))
+                if ignored && !has_tracked && !options.include_ignored { continue }
+                if !has_tracked && !options.recurse_untracked_dirs {
+                    let vis: DirVisibility = if ignored { .Ignored } else { .Normal }
+                    collapse_untracked_dir(
+                        child_abs, child_rel, vis, ix, mut ig, options, depth, mut extra,
+                    )?
+                    continue
+                }
+                walk_untracked_fallback(child_abs, child_rel, ix, mut ig, ignored, options, depth + 1u64, mut extra)?
+            },
+            .File | .Symlink => {
+                if ix.find(child_rel) is .Some(_) { continue }
+                let ignored: bool = parent_ignored || (options.respect_ignore && ig.ignored_bytes(child_rel, walk.EntryKind.File))
+                if ignored {
+                    if options.include_ignored {
+                        extra.push(Entry {
+                            path: child_rel, index: IndexState.Unchanged,
+                            worktree: WorktreeState.Ignored, conflict: ConflictState.None,
+                        })
+                    }
+                } else if options.include_untracked {
+                    extra.push(Entry {
+                        path: child_rel, index: IndexState.Unchanged,
+                        worktree: WorktreeState.Untracked, conflict: ConflictState.None,
+                    })
+                }
+            },
+            .Other => (),
+        }
+    }
+}
+
+/// Whether a directory itself matched an ignore rule (or sits under an ignored parent).
+@derive(Copy, Eq)
+priv enum DirVisibility { Normal, Ignored }
+
+/// Classification of an untracked directory when collapsing in `-unormal` mode.
+@derive(Copy, Eq)
+priv enum DirContent { Empty, AllIgnored, HasUntracked }
+
+/// Builds an untracked or ignored worktree-only status entry.
+priv fn worktree_entry(move path: str, worktree: WorktreeState) -> Entry {
+    Entry { path, index: .Unchanged, worktree, conflict: .None }
+}
+
+/// Classifies an untracked directory for `-unormal` collapsing, bounded by [[MAX_WALK_DEPTH]].
+///
+/// For [[DirVisibility.Ignored]], returns [[DirContent.AllIgnored]] on the first file, symlink, or
+/// nested `.git` entry (without reading `.gitignore` or pushing to `extra`). For
+/// [[DirVisibility.Normal]], stops on the first unignored entry when `!options.include_ignored`
+/// (returning [[DirContent.Empty]] rather than [[DirContent.AllIgnored]] for all-ignored dirs);
+/// otherwise appends ignored descendants when returning [[DirContent.HasUntracked]] and rolls them
+/// back when returning [[DirContent.AllIgnored]] so the caller emits one collapsed `"dir/"` entry.
+priv fn classify_untracked_dir(
+    abs_dir: str,
+    rel_dir: str,
+    vis: DirVisibility,
+    mut ig: walk.Ignore,
+    options: Options,
+    depth: u64,
+    mut extra: Vec<Entry>,
+) -> DirContent needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > MAX_WALK_DEPTH { return .Empty }
+    let dir_entries = try { std.sys.Fs.list(abs_dir)? } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => return .Empty,
+        std.sys.IoError { kind: .Denied | .NotPermitted, .. } => return .Empty,
+        _ => ?,
+    }
+    let ignored_dir = vis is .Ignored
+    let has_gitignore = false
+    for de in dir_entries {
+        if de.name == ".git" { return if ignored_dir { .AllIgnored } else { .HasUntracked } }
+        if ignored_dir && (de.kind is .File | .Symlink) { return .AllIgnored }
+        if !ignored_dir && de.name == ".gitignore" && de.kind is .File { has_gitignore = true }
+    }
+    let flavor = std.path.host_flavor()
+    if ignored_dir {
+        for de in dir_entries {
+            if de.kind is .Dir && de.name != "." && de.name != ".." {
+                let child_abs = std.path.join_in(flavor, abs_dir, de.name)
+                if classify_untracked_dir(
+                    child_abs, "", .Ignored, mut ig, options, depth + 1, mut extra,
+                )? is .AllIgnored { return .AllIgnored }
+            }
+        }
+        return .Empty
+    }
+    let mark = ig.mark()
+    defer ig.rewind(mark)
+    if options.respect_ignore && has_gitignore {
+        load_gitignore_in(abs_dir, rel_dir, mut ig)?
+    }
+    let saved_extra = extra.len()
+    let has_untracked = false
+    for de in dir_entries {
+        if de.name == ".git" || de.name == "." || de.name == ".." { continue }
+        match de.kind {
+            .File | .Symlink => {
+                let child_rel = "${rel_dir}/${de.name}"
+                if options.respect_ignore && ig.ignored_bytes(child_rel, .File) {
+                    if options.include_ignored {
+                        extra.push(worktree_entry(move child_rel, .Ignored))
+                    }
+                } else if !options.include_ignored {
+                    return .HasUntracked
+                } else {
+                    has_untracked = true
+                }
+            },
+            .Dir => {
+                let child_rel = "${rel_dir}/${de.name}"
+                let child_vis: DirVisibility =
+                    if options.respect_ignore && ig.ignored_bytes(child_rel, .Dir) {
+                        .Ignored
+                    } else {
+                        .Normal
+                    }
+                if child_vis is .Ignored && !options.include_ignored { continue }
+                let child_abs = std.path.join_in(flavor, abs_dir, de.name)
+                match classify_untracked_dir(
+                    child_abs, child_rel, child_vis, mut ig, options, depth + 1, mut extra,
+                )? {
+                    .Empty => {},
+                    .AllIgnored => extra.push(worktree_entry("${child_rel}/", .Ignored)),
+                    .HasUntracked => {
+                        if !options.include_ignored { return .HasUntracked }
+                        has_untracked = true
+                    },
+                }
+            },
+            .Other => {},
+        }
+    }
+    if has_untracked { return .HasUntracked }
+    if extra.len() == saved_extra { return .Empty }
+    extra.truncate(saved_extra)
+    .AllIgnored
+}
+
+/// Emits collapsed `-unormal` entries for a directory with no tracked descendants.
+priv fn collapse_untracked_dir(
+    child_abs: str,
+    child_rel: str,
+    vis: DirVisibility,
+    ix: git.index.Index,
+    mut ig: walk.Ignore,
+    options: Options,
+    depth: u64,
+    mut extra: Vec<Entry>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Match Git dir.c: in -unormal mode, a directory shadowing a tracked file of the same path
+    // omits its own `?? dir/` or `!! dir/` row while keeping ignored descendants when mixed.
+    let standalone = ix.find(child_rel) is .None
+    if vis is .Ignored && (!standalone || !options.include_ignored) { return }
+    if !options.include_ignored && (!standalone || !options.include_untracked) { return }
+    match classify_untracked_dir(
+        child_abs, child_rel, vis, mut ig, options, depth + 1, mut extra,
+    )? {
+        .Empty => {},
+        .AllIgnored => if standalone { extra.push(worktree_entry("${child_rel}/", .Ignored)) },
+        .HasUntracked => if standalone && options.include_untracked {
+            extra.push(worktree_entry("${child_rel}/", .Untracked))
+        },
+    }
+}

@@ -1,0 +1,594 @@
+namespace blood.check;
+
+/// Whether `try` wraps one direct call (`try f()`) or a braced block (`try { a()?; b()? }`).
+@derive(Copy)
+priv enum TryScope { Call, Block }
+
+priv fn TryScope.label(scope: TryScope) -> str {
+    match scope {
+        .Call => "call"
+        .Block => "block"
+    }
+}
+
+priv fn TryScope.infallible_reject(scope: TryScope, value: std.meta.Expr) -> blood.Rejected {
+    reject(site(value), .TypeMismatch, [.Word("this ${scope.label()} does not fail: drop the `try`")])
+}
+
+/// A validated `std.Result<T, E>` type together with its `Ok` and `Err` payload types.
+@derive(Copy)
+priv struct ResultParts {
+    priv ty: blood.TyId
+    priv ok: blood.TyId
+    priv err: blood.TyId
+}
+
+/// The enclosing site's expected type for `failure_result` once `std.Option` is handled.
+@derive(Copy)
+priv enum TryExpected { Open, Result(ResultParts), Other }
+
+/// One checked `try` operand and its open handler frame, paired with its failure row at the caller.
+priv struct TryOperand {
+    priv value: std.meta.Expr
+    priv scope: TryScope
+    priv handler: HandlerFrame
+    priv node: u32
+    priv hint: Option<blood.TyId>
+}
+
+/// How `failure_result_wrap` obtains the target `std.Result<T, E>` and its `(Ok, Err)` types.
+@derive(Copy)
+priv enum ResultTarget { Open(std.meta.Ty), Closed(ResultParts) }
+
+/// How `failure_result_option_finish` obtains the target `std.Option<T>`, its `EnumShape`, and any
+/// `SealPatch` to record on the enclosing expression.
+priv enum OptionTarget {
+    Closed { ty: blood.TyId, shape: EnumShape }
+    OpenResult { ty: blood.TyId, shape: EnumShape }
+    TryOkKnown { ty: blood.TyId, shape: EnumShape }
+    TryOkSlot(blood.SlotPath)
+}
+
+priv fn OptionTarget.for_try_ok(env: Env, mut s: State, elab: Mode, move opt_path: blood.SlotPath, at: blood.Site) -> (OptionTarget, Option<blood.TyId>) fails { blood.Rejected, blood.Unsupported } {
+    if Mode.closed(mut s, elab)? is .Some(w) && failure_is_option(env, mut s, w, at)? {
+        let (shape, carried) = failure_result_option_shape(env, mut s, w, at)?
+        return (.TryOkKnown { ty: w, shape }, .Some(carried))
+    }
+    (.TryOkSlot(move opt_path), .None)
+}
+
+/// Where an open `(try ...).ok()` receiver carries its `try` result: a direct
+/// `FailValue { on_fail: Result }`, or the synthetic
+/// `Let { body: Block { has_tail: true, tail: FailValue { on_fail: Result } } }` that
+/// `try tag"..."` lowers to.
+@derive(Copy)
+pub enum TryOkReceiver {
+    Direct { fv: u64 },
+    LetBlock { body: u64, fv: u64 },
+}
+
+/// Classify `recv` as an open `try` receiver, rejecting out-of-range or cyclic draft links.
+pub fn try_ok_receiver(d: blood.Def, recv: u64) -> Option<TryOkReceiver> {
+    if recv >= d.exprs.len() { return Option.None }
+    match d.exprs[recv] {
+        std.meta.ExprNode.FailValue { on_fail: std.meta.OnFail.Result { .. }, .. } => Option.Some(TryOkReceiver.Direct { fv: recv })
+        std.meta.ExprNode.Let { body, .. } => {
+            let b = body.id
+            if b >= d.exprs.len() || b == recv { return Option.None }
+            match d.exprs[b] {
+                std.meta.ExprNode.Block { has_tail: true, tail, .. } => {
+                    let t = tail.id
+                    if t >= d.exprs.len() || t == recv || t == b { return Option.None }
+                    match d.exprs[t] {
+                        std.meta.ExprNode.FailValue { on_fail: std.meta.OnFail.Result { .. }, .. } => Option.Some(TryOkReceiver.LetBlock { body: b, fv: t }),
+                        _ => Option.None
+                    }
+                }
+                _ => Option.None
+            }
+        }
+        _ => Option.None
+    }
+}
+
+priv fn try_ok_fv(t: TryOkReceiver) -> u64 {
+    match t {
+        TryOkReceiver.Direct { fv } => fv
+        TryOkReceiver.LetBlock { fv, .. } => fv
+    }
+}
+
+/// Classify `try`'s operand strictly by its syntax boundary: direct calls (`Call` / `CallClosure`)
+/// catch only the call's own failures (`TryScope.Call`), braced blocks (`Block` / `Let` /
+/// `Destructure` / `Defer` / `Errdefer`) catch every `?`/`fail` inside (`TryScope.Block`), and any
+/// other braceless expression is rejected.
+priv fn try_result_scope(d: blood.Def, value: std.meta.Expr) -> TryScope fails { blood.Rejected, blood.Unsupported } {
+    if fail_operand(d, value)? is Option.Some { return TryScope.Call }
+    match d.exprs[value.id] {
+        std.meta.ExprNode.Block | std.meta.ExprNode.Let | std.meta.ExprNode.Destructure | std.meta.ExprNode.Defer | std.meta.ExprNode.Errdefer => TryScope.Block
+        _ => fail reject(site(value), blood.Code.TypeMismatch, [blood.DiagArg.Word { text: "the operand of `try` is a call or a `{ ... }` block — write `try { ... }` to catch failures inside an expression" }])
+    }
+}
+
+priv fn failure_try_operand(env: Env, mut s: State, r: Request, value: std.meta.Expr, hint: Option<blood.TyId>, scope: TryScope) -> (TryOperand, Vec<blood.SlotPath>) fails { blood.Rejected, blood.Unsupported } {
+    let req = child(r, value, hint)
+    if scope is TryScope.Call { req.ctx.mode = FailureMode.Propagate }
+    let h = s.b.open_handler()
+    // A frame of its own, so a dot call deferred inside it is refused rather than failing past it.
+    let body = failure_body(env, mut s, req)?
+    let _ = s.b.pop_handler()?
+    let n = body.body
+    let row = if scope is TryScope.Call {
+        for p in body.raised { raise_path(env, mut s, p, site(value))? }
+        failure_row(s, n)
+    } else {
+        body.raised
+    }
+    (TryOperand { value, scope, handler: h, node: n, hint }, row)
+}
+
+/// `try f()` or `try { ... }` into a `Result`: the value as `Ok`, each landing of its one failure as `Err`.
+pub fn failure_result(env: Env, mut s: State, r: Request, value: std.meta.Expr, written: std.meta.Ty) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(r.expr)
+    let scope = try_result_scope(env.d, value)?
+    let open = open_result(env.open, r.expr.id.to_u32())
+    let expected: Option<blood.TyId> = if open { Mode.closed(mut s, r.ctx.elab)? } else { Option.Some(annotation(env, mut s, written, at)?) }
+    if expected is .Some(wrapper) && failure_is_option(env, mut s, wrapper, at)? {
+        return failure_result_option(env, mut s, r, value, wrapper, open, scope, at)?
+    }
+    let target: TryExpected = match expected {
+        .Some(wrapper) => if !open || failure_is_std_enum(env, s, wrapper, blood.STD_RESULT_ORIGIN, at)? {
+            let parts = failure_parts(env, mut s, wrapper, blood.STD_RESULT_ORIGIN, at)?
+            if parts.len() != 2 || parts[0].len() != 1 || parts[1].len() != 1 { fail reject(at, .TypeMismatch, [.Word("the annotated `Result` has exactly two variants: `Ok(T)` and `Err(E)`")]) }
+            .Result(ResultParts { ty: wrapper, ok: parts[0][0], err: parts[1][0] })
+        } else {
+            // Check the operand before rejecting an open non-Option/Result expected type, so an
+            // infallible `try` says to drop it and a single-failure one names its error.
+            .Other
+        }
+        .None => .Open
+    }
+    let hint: Option<blood.TyId> = match target {
+        .Result(parts) => .Some(parts.ok)
+        // Use a fresh expected type so a bare tail literal or `[]` defers instead of failing
+        // before the `try` diagnostic runs; `.Other` always rejects below.
+        .Other => .Some(elab_fresh(mut s, .Slot { site: site(value) }, .General)?.1)
+        .Open => .None
+    }
+    let (op, row) = if target is .Other {
+        // Isolate `recovered_diags` so `push_recovered_diags` still records a repeated operand
+        // error during a re-checked `catch` arm (`suppress_patches > 0`), and restore earlier
+        // diagnostics (leaving `lit_blames` intact) on every exit.
+        let dots_from = s.elab.dots.len()
+        let saved_rec = std.mem.take(mut s.recovered_diags)
+        let checked = try { failure_try_operand(env, mut s, r, value, hint, scope)? } catch {
+            err => {
+                let inner = std.mem.replace(mut s.recovered_diags, move saved_rec)
+                push_recovered_diags(mut s, move inner)
+                fail err
+            }
+        }
+        let inner = std.mem.replace(mut s.recovered_diags, move saved_rec)
+        if inner.len() != 0 { fail blood.Rejected { diags: inner } }
+        if try_pending_dot(s, scope, checked.0.node, dots_from) is .Some(i) {
+            fail try_pending_dot_reject(s.elab.dots[i])
+        }
+        checked
+    } else {
+        failure_try_operand(env, mut s, r, value, hint, scope)?
+    }
+    let distinct = if row.len() <= 1 { row } else { failure_distinct_row(env, row, at)? }
+    if distinct.len() == 0 { fail scope.infallible_reject(value) }
+    if distinct.len() != 1 {
+        fail reject(site(value), .TypeMismatch, [.Word("`try` wraps exactly one failure into a `Result<T, E>` and this ${scope.label()} names ${distinct.len()}: write `let x: Option<T> = try ...` to drop them, or catch them at the call")])
+    }
+    if target is .Other {
+        check_result_error(env, mut s, distinct[0], at)?
+        fail try_without_catch_reject(env, scope, distinct[0], at)
+    }
+    let wrap_target: ResultTarget = if open {
+        .Open(written)
+    } else {
+        let .Result(parts) = target else { fail missing(at, .Malformed) }
+        .Closed(parts)
+    }
+    failure_result_wrap(env, mut s, r.expr, op, wrap_target, distinct[0])?
+}
+
+/// An unsettled dot call whose failure row (or unchecked deferred arguments) leaves `try`'s row
+/// unknown: the direct call itself for `TryScope.Call`, or any unfinished dot call opened inside
+/// `TryScope.Block` (closures already reject their own via `closure_dots_settled`).
+priv fn try_pending_dot(s: State, scope: TryScope, n: u32, dots_from: u64) -> Option<u64> {
+    match scope {
+        .Call => pending_dot_at(s, n)
+        .Block => for i in dots_from..s.elab.dots.len() {
+            if !s.elab.dots[i].done { break .Some(i) }
+        } else { .None }
+    }
+}
+
+/// Refuse an open `try` at a non-`std.Option`/`std.Result` site when an unsettled dot call leaves
+/// its failure row unknown, mirroring `??` in `propagate.blood`.
+priv fn try_pending_dot_reject(pd: PendingDot) -> blood.Rejected {
+    let member = blood.print.escape_path(".${pd.member}")
+    let text = match pd.kind {
+        .Method { .. } => "`try` cannot tell whether `${member}(..)` fails while its receiver's type is still open: name the receiver's type"
+        .Leading => "`try` cannot tell whether `${member}(..)` fails while its owner type is still open: write `Type${member}(..)` (a `try` without `catch` expects `std.Result` or `std.Option`)"
+    }
+    reject(pd.at, .DotCall, [.Word { text }])
+}
+
+/// Reject an open forwarded failure row or a non-error type before wrapping or suggesting a `Result`.
+priv fn check_result_error(env: Env, mut s: State, err_path: blood.SlotPath, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    if err_path.forwarded { fail open_row_catch(at) }
+    if !failure_type(env, mut s, err_path, at)? { fail reject(at, .InvalidErrorType, []) }
+}
+
+/// The refusal when an open `try` without `catch` yields one failure into a site whose expected
+/// type is neither `std.Option` nor `std.Result`.
+priv fn try_without_catch_reject(env: Env, scope: TryScope, err_path: blood.SlotPath, at: blood.Site) -> blood.Rejected {
+    let pattern = error_pattern(env, err_path)
+    let err = match call_slot_display(env, err_path) {
+        .Some(name) => blood.print.escape_path(name)
+        .None => "E"
+    }
+    let handle = match scope {
+        .Block => "add `catch { $pattern => ... }`"
+        .Call => "write `try { ...? } catch { $pattern => ... }`"
+    }
+    reject(at, .TypeMismatch, [.Word { text: "`try` without `catch` makes a `std.Result`: $handle, or change the expected type to `std.Result<T, $err>` (or `std.Option<T>` to drop the error)" }])
+}
+
+/// Collapse duplicate failure entries (by nominal origin via `same_effect`, keeping at most one
+/// forwarded tail marker without calling `same_effect` on it).
+priv fn failure_distinct_row(env: Env, row: Vec<blood.SlotPath>, at: blood.Site) -> Vec<blood.SlotPath> fails { blood.Unsupported } {
+    let out: Vec<blood.SlotPath> = []
+    for p in row {
+        if p.forwarded {
+            let has_fwd = for q in out { if q.forwarded { break true } } else { false }
+            if !has_fwd { out.push(p.clone()) }
+            continue
+        }
+        let seen = for q in out { if !q.forwarded && same_effect(env, p.clone(), q.clone(), at)? { break true } } else { false }
+        if !seen { out.push(p.clone()) }
+    }
+    out
+}
+
+/// Wrap an already-checked single-failure operand `op` and its handler landings into
+/// `std.Result<T, E>`, recording `SealPatch.ResultTy` on `origin` when `target` is `.Open`.
+priv fn failure_result_wrap(
+    env: Env,
+    mut s: State,
+    origin: std.meta.Expr,
+    op: TryOperand,
+    target: ResultTarget,
+    err_path: blood.SlotPath,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(origin)
+    check_result_error(env, mut s, err_path, at)?
+    let err = ty(mut s, .Named { slot: err_path.clone(), args: [] }, at)?
+    // `.Closed` is only built when `op.hint` is `.Some(parts.ok)`, so one refine covers both.
+    let ok_node = match op.hint {
+        .Some(want) => failure_refine_read(env, mut s, op.node, want, op.value)?
+        .None => op.node
+    }
+    let (t, ok_ty, err_ty) = match target {
+        .Open(written) => {
+            let built = failure_open_result(env, mut s, written, ok_node, op.hint, err, at)?
+            let ps = failure_parts(env, mut s, built, blood.STD_RESULT_ORIGIN, at)?
+            if ps.len() != 2 || ps[0].len() != 1 || ps[1].len() != 1 { fail reject(at, .TypeMismatch, [.Word("this `Result` has exactly two variants: `Ok(T)` and `Err(E)`")]) }
+            seal_patch(mut s, .ResultTy { expr: origin.id.to_u32(), ty: built })
+            (built, ps[0][0], ps[1][0])
+        }
+        .Closed(parts) => (parts.ty, parts.ok, parts.err)
+    }
+    // Both payloads feed `v_make_vals` (`Op.Make`) with no view peel, so require `Rel.Write`.
+    let _ = unify_rel(env, s.b.g.types, TyPair { left: err_ty, right: err }, UnifyGoal { code: .TypeMismatch, rel: .Write, origin: .Slot { site: at } })?
+    let _ = elab_expect(env, mut s, ok_node, ok_ty, .Write, .Slot { site: site(op.value) }, .TypeMismatch)?
+    // Pass the unrefined `op.node` so `failure_own_landings` keeps `VInfo.Call.op`.
+    let mine = if op.scope is .Call { failure_own_landings(env, mut s, op.handler, op.node)? } else { s.b.landings(op.handler)? }
+    let ok = v_make_vals(env, mut s, .Enum(0), [ok_node], [], t, origin)?
+    let ends: Vec<VArmEnd> = [v_arm_end(mut s, ok)]
+    for a in mine {
+        s.b.enter(a.to)?
+        let read = v_local_use(mut s, blood.Ordinal.index(a.local).to_u32(), move [], err, origin)
+        let bad = v_make_vals(env, mut s, .Enum(1), [read], [], t, origin)?
+        ends.push(v_arm_end(mut s, bad))
+    }
+    v_join_ends(env, mut s, ends, t, origin)?
+}
+
+/// Whether `t` is the std enum with nominal origin `want`.
+priv fn failure_is_std_enum(env: Env, s: State, t: blood.TyId, want: blood.NominalOrigin, at: blood.Site) -> bool fails { blood.Unsupported } {
+    match pat_node(s.b.g.types, t, at)? {
+        .Named { slot, .. } => nominal_sig_view(env, slot, at)?.node is .Enum { origin, .. } && origin == want,
+        _ => false,
+    }
+}
+
+/// Whether `t` is the std `Option` enum, by origin: `try` and `??` read Option and Result by
+/// shape, and only the origin says which argument order the site may write.
+pub fn failure_is_option(env: Env, mut s: State, t: blood.TyId, at: blood.Site) -> bool fails { blood.Unsupported } {
+    failure_is_std_enum(env, s, t, blood.STD_OPTION_ORIGIN, at)?
+}
+
+/// `t` with the arguments `args`: the type the caller wrote (an Option's payload), without a
+/// second lookup of the definition.
+pub fn failure_named(mut s: State, t: blood.TyId, args: Vec<blood.TyId>, at: blood.Site) -> blood.TyId fails { blood.Rejected, blood.Unsupported } {
+    let blood.TyNode.Named { slot, .. } = pat_node(s.b.g.types, t, at)? else { fail missing(at, blood.Construct.Malformed) }
+    ty(mut s, blood.TyNode.Named { slot: slot.clone(), args: args.clone() }, at)?
+}
+
+priv fn failure_result_option_shape(env: Env, mut s: State, w: blood.TyId, at: blood.Site) -> (EnumShape, blood.TyId) fails { blood.Rejected, blood.Unsupported } {
+    let parts = failure_parts(env, mut s, w, blood.STD_OPTION_ORIGIN, at)?
+    let shape = option_shaped(parts) ?? fail reject(at, blood.Code.TypeMismatch, [blood.DiagArg.Word { text: "the annotated `Option` has one empty variant and one value variant" }])
+    (shape, parts[shape.full.to_u64()][0])
+}
+
+/// `try f()` where the site wants an `Option`: the call's value is `Some` and every failure it
+/// names becomes `None`, so the number of failure types costs nothing and no error type is
+/// invented (`(try f()).ok()` in one step). One catch arm per error, as `??` on a call does.
+pub fn failure_result_option(env: Env, mut s: State, r: Request, value: std.meta.Expr, wrapper: blood.TyId, open: bool, scope: TryScope, at: blood.Site) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let (shape, carried) = failure_result_option_shape(env, mut s, wrapper, at)?
+    let (op, row) = failure_try_operand(env, mut s, r, value, .Some(carried), scope)?
+    let target: OptionTarget = if open { .OpenResult { ty: wrapper, shape } } else { .Closed { ty: wrapper, shape } }
+    failure_result_option_finish(env, mut s, r.expr, op, target, row, at)?
+}
+
+priv fn failure_result_option_finish(
+    env: Env,
+    mut s: State,
+    origin: std.meta.Expr,
+    op: TryOperand,
+    target: OptionTarget,
+    row: Vec<blood.SlotPath>,
+    at: blood.Site,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    if row.len() == 0 { fail op.scope.infallible_reject(op.value) }
+    let carried: blood.TyId = match op.hint {
+        .Some(c) => c
+        .None => known_ty(mut s, op.node, site(op.value))?
+    }
+    let ok_node = failure_refine_read(env, mut s, op.node, carried, op.value)?
+    // `ok_node` feeds `v_make_vals` (`Op.Make`) with no view peel, matching `Option.Some`.
+    let _ = elab_expect(env, mut s, ok_node, carried, .Write, .Slot { site: site(op.value) }, .TypeMismatch)?
+    let (t, shape) = match target {
+        .Closed { ty: w, shape } => (w, shape)
+        .OpenResult { ty: w, shape } | .TryOkKnown { ty: w, shape } =>
+            (failure_named(mut s, w, [carried], at)?, shape)
+        .TryOkSlot(slot) => {
+            let built = ty(mut s, .Named { slot: slot.clone(), args: [carried] }, at)?
+            (built, failure_result_option_shape(env, mut s, built, at)?.0)
+        }
+    }
+    match target {
+        .TryOkKnown { .. } | .TryOkSlot(_) => seal_patch(mut s, .TryOk { expr: origin.id.to_u32(), ty: t })
+        .OpenResult { .. } => seal_patch(mut s, .ResultTy { expr: origin.id.to_u32(), ty: t })
+        .Closed { .. } => ()
+    }
+    for error in row {
+        if error.forwarded { fail open_row_catch(at) }
+        if !failure_type(env, mut s, error, at)? { fail reject(at, blood.Code.InvalidErrorType, [blood.DiagArg.Def { slot: error.clone() }]) }
+    }
+    let mine = if op.scope is .Call { failure_own_landings(env, mut s, op.handler, op.node)? } else { s.b.landings(op.handler)? }
+    let some = v_make_vals(env, mut s, .Enum(shape.full), [ok_node], [], t, origin)?
+    let ends: Vec<VArmEnd> = [v_arm_end(mut s, some)]
+    for a in mine {
+        s.b.enter(a.to)?
+        let none = v_make(mut s, .Enum(shape.empty), [], [], t, origin)?
+        ends.push(v_arm_end(mut s, none))
+    }
+    v_join_ends(env, mut s, ends, t, origin)?
+}
+
+/// Finish a single-failure `(try ...).ok()` through the ordinary dot-call dispatch path after
+/// `recv_n` has already been checked and wrapped as `std.Result<T, E>`.
+priv fn try_result_ok_dispatch(env: Env, mut s: State, r: Request, recv_n: u32, type_args: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>, at: blood.Site) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    stage_dot_slot(env.d, r.expr.id.to_u32())?
+    let (recv_cty, recv_wire) = dot_recv_info(env, mut s, recv_n, at)?
+    let t: Target = match dot_head(mut s.elab.inf, s.b.g.types, env.sigs, recv_cty) {
+        HeadState.Known { head } => resolve_dot(env, mut s, DotResolveKind.Method { receiver: recv_n }, "ok", env.open.dots, recv_cty, recv_wire, head, r.ctx.elab, at)?
+        HeadState.Pending => return elab_defer_dot(env, mut s, r, PendingDotKind.Method { recv_node: recv_n, recv_expr: args[0].value }, recv_cty, "ok", type_args, args)?
+        HeadState.Headless => fail reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text: "ok" }])
+    }
+    let receiver: Option<u32> = Option.Some(fill_dot_place(env, mut s, t, "ok", recv_n, args[0].value))
+    call_sealed_op(env, t.sig, t.path, "ok", at)?
+    match t.sig.node {
+        blood.SigNode.Service | blood.SigNode.Layer => fail gap(at, blood.Feature.Service)
+        blood.SigNode.Trait => trait_call_after_receiver(env, mut s, r, t, "ok", type_args, args, receiver, Option.None)?
+        blood.SigNode.Fn { params, defaults, .. } => {
+            let hint = Mode.closed(mut s, r.ctx.elab)?
+            let inf = fn_call_start(env, mut s, r, t, type_args, hint)?
+            let checked = check_call_args_defaults(env, mut s, r, t, params, mut inf, args, receiver, t.path, t.sig, defaults)?
+            fn_call_finish(env, mut s, r, t, inf, checked)?
+        }
+        _ => fail missing(at, blood.Construct.DefKind)
+    }
+}
+
+/// Expose `std.Option` as a closing candidate slot when an open draft contains `(try ...).ok()`
+/// whose inner `try` carries `Open.ResultType` (matching `try_result_ok`'s `open_result` guard),
+/// directly or in the `Let { body: Block { has_tail: true, tail: FailValue } }` shape emitted by
+/// `try tag"..."`, and `std.Result.ok` pulled `std.Option` into `sigs.sigs` without naming
+/// `Option` directly.
+pub fn ensure_option_slot(d: blood.Def, open: Vec<blood.Open>, mut sigs: blood.Sigs) {
+    if !blood.slot_rows_ok(sigs.slot.len() + 1) { return }
+    let has_try_ok = if open.len() >= 2 {
+        let has_open_result = false
+        let has_ok_dot = false
+        for o in open {
+            match o {
+                blood.Open.ResultType { .. } => { has_open_result = true }
+                blood.Open.DotCall { member, .. } => { if member == "ok" { has_ok_dot = true } }
+                _ => ()
+            }
+        }
+        if has_open_result && has_ok_dot {
+            let open_results: Set<u64> = Set.new()
+            for o in open {
+                if o is blood.Open.ResultType { expr } { let _ = open_results.insert(expr.to_u64()) }
+            }
+            for o in open {
+                let blood.Open.DotCall { expr, member } = o else { continue }
+                if member != "ok" || expr.to_u64() >= d.exprs.len() { continue }
+                let std.meta.ExprNode.Call { has_member: false, type_args, args, .. } = d.exprs[expr.to_u64()] else { continue }
+                if type_args.len() != 0 || args.len() != 1 || args[0].value.id >= d.exprs.len() { continue }
+                let recv = args[0].value.id
+                let target = try_ok_receiver(d, recv) ?? continue
+                if !open_results.contains(try_ok_fv(target)) { continue }
+                break true
+            } else { false }
+        } else { false }
+    } else { false }
+    let has_fwd_cb = if !has_try_ok {
+        let has_cb_expr = for e in d.exprs {
+            if e is std.meta.ExprNode.Closure { break true }
+            if e is std.meta.ExprNode.Call { args, .. } {
+                let hit_def = for a in args {
+                    if a.value.id < d.exprs.len() && d.exprs[a.value.id] is std.meta.ExprNode.Def { break true }
+                } else { false }
+                if hit_def { break true }
+            }
+        } else { false }
+        if has_cb_expr {
+            let lim = if sigs.sig_count() < sigs.defs.len() { sigs.sig_count() } else { sigs.defs.len() }
+            for r in 0..lim {
+                if sigs.sig_view(r).node is blood.SigNode.Fn { forwards_fails: true, .. } { break true }
+            } else { false }
+        } else { false }
+    } else { false }
+    if !has_try_ok && !has_fwd_cb { return }
+    let want = blood.STD_OPTION_ORIGIN
+    for sr in sigs.slot {
+        let r = sr.to_u64()
+        if r < sigs.sig_count() {
+            let sig = sigs.sig_view(r)
+            if sig.generics.len() == 1 {
+                let blood.SigNode.Enum { origin, .. } = sig.node else { continue }
+                if origin == want { return }
+            }
+        }
+    }
+    let limit = if sigs.sig_count() < sigs.defs.len() { sigs.sig_count() } else { sigs.defs.len() }
+    for r in 0..limit {
+        let sig = sigs.sig_view(r)
+        if sig.generics.len() == 1 {
+            let blood.SigNode.Enum { origin, .. } = sig.node else { continue }
+            if origin == want {
+                sigs.slot.push(r.to_u32())
+                retable_sigs_in_place(mut sigs)
+                return
+            }
+        }
+    }
+}
+
+/// `(try f()).ok()`, `(try { ... }).ok()`, or the synthetic
+/// `Let { body: Block { has_tail: true, tail: FailValue } }` emitted by `try tag"..."`, on an
+/// open `try` whose `std.Result` has a unique pure companion `.ok<T, E>(Result<T, E>) -> std.Option<T>`:
+/// when the operand names two or more distinct failure types, lower directly into `Option<T>`
+/// without needing a summed error type. Zero-failure operands keep the `drop the try`
+/// rejection, and single-failure operands stay on the ordinary `Result` + `.ok()` dispatch path.
+pub fn try_result_ok(env: Env, mut s: State, r: Request) -> Option<u32> fails { blood.Rejected, blood.Unsupported } {
+    let std.meta.ExprNode.Call { callee, type_args, has_member: false, member, args } = env.d.exprs[r.expr.id] else { return .None }
+    if member != "" || type_args.len() != 0 || args.len() != 1 || !(args[0].convention is std.meta.Convention.Read) { return .None }
+    let recv = args[0].value
+    if recv.id >= env.d.exprs.len() { return .None }
+    let ok_recv = try_ok_receiver(env.d, recv.id) ?? return Option.None
+    let fv_e = std.meta.Expr { id: try_ok_fv(ok_recv) }
+    let std.meta.ExprNode.FailValue { value, on_fail } = env.d.exprs[fv_e.id] else { return .None }
+    let std.meta.OnFail.Result { result: written } = on_fail else { return .None }
+    if !open_result(env.open, fv_e.id.to_u32()) { return .None }
+    let .Some(name) = open_dot(env.open, r.expr.id.to_u32()) else { return .None }
+    if name != "ok" { return .None }
+    if callee.id >= env.d.refs.len() || !(env.d.refs[callee.id] is blood.DefRef.Open) { return .None }
+    if written.id >= env.d.types.len() { return .None }
+    let std.meta.TyNode.Named { def: res_def, args: res_args } = env.d.types[written.id] else { return .None }
+    if res_args.len() != 0 { return .None }
+    let recv_at = site(recv)
+    let res_path = target_path_only(env, res_def, recv_at)?
+    if res_path.slots.len() == 0 { return .None }
+    let res_row = row_of(env, res_path, recv_at)?
+    let sig = env.sigs.sig_view(res_row)
+    if sig.generics.len() != 2 { return .None }
+    let blood.SigNode.Enum { origin, .. } = sig.node else { return .None }
+    if origin != blood.STD_RESULT_ORIGIN { return .None }
+    let at = site(r.expr)
+    let .Some(opt_path) = dot_result_ok_option(env, mut s, res_row, at)? else { return .None }
+    match ok_recv {
+        TryOkReceiver.Direct { .. } => {
+            visit_expr(mut s, recv)?
+            if env.own.node is blood.SigNode.Const { fail reject(recv_at, blood.Code.InvalidConstExpression, []) }
+            let scope = try_result_scope(env.d, value)?
+            let (opt_target, hint) = OptionTarget.for_try_ok(env, mut s, r.ctx.elab, move opt_path, at)?
+            let (op, row) = failure_try_operand(env, mut s, r, value, hint, scope)?
+            let distinct = if row.len() <= 1 { row } else { failure_distinct_row(env, row, recv_at)? }
+            if distinct.len() == 0 { fail scope.infallible_reject(value) }
+            if distinct.len() == 1 {
+                let recv_n = failure_result_wrap(env, mut s, recv, op, .Open(written), distinct[0])?
+                elab_settle(mut s, recv_n)?
+                return .Some(try_result_ok_dispatch(env, mut s, r, recv_n, type_args, args, at)?)
+            }
+            .Some(failure_result_option_finish(env, mut s, r.expr, op, opt_target, distinct, at)?)
+        }
+        TryOkReceiver.LetBlock { .. } => {
+            let std.meta.ExprNode.Let { ty: l_ty, value: l_val, name: l_name, body: l_body } = env.d.exprs[recv.id] else { return Option.None }
+            let std.meta.ExprNode.Block { stmts, .. } = env.d.exprs[l_body.id] else { return Option.None }
+            let fv_at = site(fv_e)
+            if env.own.node is blood.SigNode.Const { fail reject(fv_at, blood.Code.InvalidConstExpression, []) }
+            let scope = try_result_scope(env.d, value)?
+            let (opt_target, hint) = OptionTarget.for_try_ok(env, mut s, r.ctx.elab, move opt_path, at)?
+            visit_expr(mut s, recv)?
+            let saved_depth = s.elab.depth
+            let let_ctx = Context { mode: .Plain, value: r.ctx.value, elab: .Synth }
+            let (f0, blk_n, is_single) = {
+                s.elab.depth = saved_depth + 1
+                defer { s.elab.depth = saved_depth }
+                let body_ctx = Context { mode: .Plain, value: r.ctx.value, elab: r.ctx.elab }
+                let body_req = child_as_mode(r, l_body, r.ctx.elab)
+                let (id0, dead0, value_ty0, _) = flow_let_bind(env, mut s, recv, let_ctx, LetParts { written: l_ty, value: l_val, name: l_name.clone(), body: l_body }, mut body_req)?
+                body_req.expr = l_body
+                body_req.ctx = body_ctx
+                body_req.scope.push(Binding { name: l_name.clone(), local: id0 })
+                let scope0 = s.b.open_scope([blood.Ordinal.of(id0.to_u64())])
+                errdefer s.b.unwinds.truncate(scope0)
+                let f0 = LetFrame { expr: recv, scope: scope0, dead: dead0, value_ty: value_ty0 }
+                visit_expr(mut s, l_body)?
+                let blk_req = child_as_mode(body_req, l_body, r.ctx.elab)
+                let dead = flow_block_stmts(env, mut s, blk_req, stmts)?
+                visit_expr(mut s, fv_e)?
+                let tail_req = child_as_mode(body_req, fv_e, r.ctx.elab)
+                let (op, row) = failure_try_operand(env, mut s, tail_req, value, hint, scope)?
+                let distinct = if row.len() <= 1 { row } else { failure_distinct_row(env, row, fv_at)? }
+                if distinct.len() == 0 { fail scope.infallible_reject(value) }
+                let is_single = distinct.len() == 1
+                let fv_n = if is_single {
+                    failure_result_wrap(env, mut s, fv_e, op, .Open(written), distinct[0])?
+                } else {
+                    failure_result_option_finish(env, mut s, r.expr, op, opt_target, distinct, at)?
+                }
+                check_view_diags(mut s)?
+                let blk_n = flow_block_tail(env, mut s, l_body, fv_n, dead)?
+                check_view_diags(mut s)?
+                (f0, blk_n, is_single)
+            }
+            let let_n = flow_let_finish(env, mut s, let_ctx, f0, blk_n)?
+            check_view_diags(mut s)?
+            if is_single {
+                elab_settle(mut s, let_n)?
+                return Option.Some(try_result_ok_dispatch(env, mut s, r, let_n, type_args, args, at)?)
+            }
+            Option.Some(let_n)
+        }
+    }
+}
+
+pub fn failure_open_result(env: Env, mut s: State, written: std.meta.Ty, n: u32, hint: Option<blood.TyId>, err: blood.TyId, at: blood.Site) -> blood.TyId fails { blood.Rejected, blood.Unsupported } {
+    if written.id >= env.d.types.len() || n.to_u64() >= s.vals.len() { fail missing(at, blood.Construct.Malformed) }
+    let std.meta.TyNode.Named { def, .. } = env.d.types[written.id] else { fail missing(at, blood.Construct.Malformed) }
+    let path = target(env, def, at)?.path
+    let ok = known_ty(mut s, n, at)?
+    let ok_ty = if s.b.g.types.nodes[blood.Ordinal.index(ok)] is blood.TyNode.Never { hint ?? ok } else { ok }
+    ty(mut s, blood.TyNode.Named { slot: path, args: [ok_ty, err] }, at)?
+}

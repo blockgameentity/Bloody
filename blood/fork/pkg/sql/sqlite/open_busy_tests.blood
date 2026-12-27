@@ -1,0 +1,1014 @@
+/// Tests for `sql.sqlite.Open` busy-timeout and backoff handling (deterministic schedule and
+/// fault-count checks, plus bounded real-time smoke checks).
+namespace sql.sqlite
+
+priv const RT_SMOKE_MAX_NS: u64 = 5_000_000_000
+priv const RT_SMOKE_MIN_NS: u64 = 20_000_000
+
+@derive(Copy, Eq)
+priv enum ProbeFault {
+    None,
+    LockBusy { from_db_open: u32, count: u32 },
+    LockBusyOnOpen(u32),
+    ExclLockBusy(u32),
+    DelayThenBusy { delay_ms: u32, from_db_open: u32 },
+    LockErrno(i32),
+    WalCreateExists(u32),
+    WalCreateErrno(i32),
+    DenyRwOpen,
+}
+
+@derive(Copy)
+priv struct ProbeState {
+    priv opens: u32 = 0,
+    priv closes: u32 = 0,
+    priv db_opens: u32 = 0,
+    priv rw_opens: u32 = 0,
+    priv mkdirs: u32 = 0,
+    priv locks: u32 = 0,
+    priv busy_locks: u32 = 0,
+    priv wal_creates: u32 = 0,
+    priv faults_hit: u32 = 0,
+    priv fault: ProbeFault = .None,
+}
+
+@derive(Copy, Eq)
+priv enum TxOutcome {
+    Commit,
+    Rollback,
+}
+
+priv shareable service OpenProbe {
+    fn snap() -> ProbeState
+    fn set_fault(fault: ProbeFault)
+    fn on_rw_open() -> bool
+    fn on_opened(is_db_rw: bool)
+    fn on_close()
+    fn on_mkdir()
+    fn on_wal_create() -> Option<std.sys.IoKind>
+    fn on_lock(is_excl: bool) -> Option<std.sys.IoKind>
+    fn on_busy_lock()
+    fn wait_busy(ns: u64) -> bool
+    fn wake_busy()
+}
+
+priv fn new_probe_mutex(fault: ProbeFault) -> std.sync.Mutex<ProbeState> {
+    std.sync.Mutex.new(ProbeState { fault })
+}
+
+priv fn park_for_ms(flag: std.sync.WaitFlag, delay_ms: u32) {
+    let until = std.perf.now_ns().saturating_add(delay_ms.to_u64() * NS_PER_MS)
+    loop {
+        let now = std.perf.now_ns()
+        if now >= until { break }
+        let _ = flag.wait_timeout(until - now)
+    }
+}
+
+priv layer OpenProbe.Memory(fault: ProbeFault, wake_after: u32): OpenProbe {
+    let state: std.sync.Mutex<ProbeState> = new_probe_mutex(fault)
+    let woke: std.sync.WaitFlag = std.sync.WaitFlag.new()
+
+    fn snap() -> ProbeState {
+        state.with { mut s => s }
+    }
+
+    fn set_fault(fault: ProbeFault) {
+        state.with { mut s => s.fault = fault }
+    }
+
+    fn on_rw_open() -> bool {
+        state.with { mut s =>
+            s.rw_opens += 1
+            s.fault is .DenyRwOpen
+        }
+    }
+
+    fn on_opened(is_db_rw: bool) {
+        state.with { mut s =>
+            s.opens += 1
+            if is_db_rw { s.db_opens += 1 }
+        }
+    }
+
+    fn on_close() {
+        state.with { mut s => s.closes += 1 }
+    }
+
+    fn on_mkdir() {
+        state.with { mut s => s.mkdirs += 1 }
+    }
+
+    fn on_wal_create() -> Option<std.sys.IoKind> {
+        state.with { mut s =>
+            s.wal_creates += 1
+            match s.fault {
+                .WalCreateExists(count) => {
+                    if count > 0 {
+                        s.faults_hit += 1
+                        if count < std.u32.MAX {
+                            s.fault = .WalCreateExists(count - 1)
+                        }
+                        .Some(.Exists)
+                    } else {
+                        .None
+                    }
+                }
+                .WalCreateErrno(code) => .Some(.Other { code }),
+                _ => .None,
+            }
+        }
+    }
+
+    fn on_lock(is_excl: bool) -> Option<std.sys.IoKind> {
+        let (kind, delay_ms): (Option<std.sys.IoKind>, u32) = state.with { mut s =>
+            s.locks += 1
+            match s.fault {
+                .LockBusy { from_db_open, count } => {
+                    if s.db_opens >= from_db_open && count > 0 {
+                        s.faults_hit += 1
+                        if count < std.u32.MAX {
+                            s.fault = .LockBusy { from_db_open, count: count - 1 }
+                        }
+                        (.Some(.WouldBlock), 0)
+                    } else {
+                        (.None, 0)
+                    }
+                }
+                .LockBusyOnOpen(open_id) => {
+                    if s.db_opens == open_id {
+                        s.faults_hit += 1
+                        (.Some(.WouldBlock), 0)
+                    } else {
+                        (.None, 0)
+                    }
+                }
+                .ExclLockBusy(count) => {
+                    if is_excl && count > 0 {
+                        s.faults_hit += 1
+                        if count < std.u32.MAX {
+                            s.fault = .ExclLockBusy(count - 1)
+                        }
+                        (.Some(.WouldBlock), 0)
+                    } else {
+                        (.None, 0)
+                    }
+                }
+                .DelayThenBusy { delay_ms, from_db_open } => {
+                    if delay_ms > 0 {
+                        s.fault = .DelayThenBusy { delay_ms: 0, from_db_open }
+                        (.None, delay_ms)
+                    } else if s.db_opens >= from_db_open {
+                        s.faults_hit += 1
+                        (.Some(.WouldBlock), 0)
+                    } else {
+                        (.None, 0)
+                    }
+                }
+                .LockErrno(code) => (.Some(.Other { code }), 0),
+                _ => (.None, 0),
+            }
+        }
+        if delay_ms > 0 { park_for_ms(woke, delay_ms) }
+        kind
+    }
+
+    fn on_busy_lock() {
+        let hits = state.with { mut s =>
+            s.busy_locks += 1
+            s.busy_locks
+        }
+        if wake_after > 0 && hits == wake_after { woke.notify_all() }
+    }
+
+    fn wait_busy(ns: u64) -> bool {
+        woke.wait_timeout(ns)
+    }
+
+    fn wake_busy() {
+        woke.notify_all()
+    }
+}
+
+priv layer Fs.Probe: std.sys.Fs needs { std.sys.Fs, OpenProbe } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let is_rw = how is .ReadWrite
+        if is_rw && OpenProbe.on_rw_open() {
+            fail std.sys.io(.Denied, path)
+        }
+        let fd = std.sys.Fs.open(path, how)?
+        OpenProbe.on_opened(is_rw && path.ends_with(".db"))
+        move fd
+    }
+
+    fn open_mode_os(
+        path: std.path.OsPath,
+        how: std.sys.OpenHow,
+        mode: u32,
+    ) -> std.os.Fd fails { std.sys.IoError } {
+        let shown = path.display_safe()
+        if (how is .CreateNew) && shown.ends_with("-wal") {
+            if OpenProbe.on_wal_create() is .Some(kind) {
+                fail std.sys.io(kind, shown)
+            }
+        }
+        let fd = std.sys.Fs.open_mode_os(path, how, mode)?
+        OpenProbe.on_opened(false)
+        move fd
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        OpenProbe.on_close()
+        std.sys.Fs.close(move fd)?
+    }
+
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        OpenProbe.on_mkdir()
+        std.sys.Fs.make_dir_all(path)?
+    }
+
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        let is_unlock = how is .Unlock | .RangeUnlock { .. }
+        if !is_unlock {
+            let is_excl = how is .Exclusive | .ExclusiveNonBlocking | .RangeExclusive { .. }
+            if OpenProbe.on_lock(is_excl) is .Some(kind) {
+                fail std.sys.io(kind, "")
+            }
+        }
+        try {
+            std.sys.Fs.lock(fd, how)?
+        } catch {
+            e => {
+                if !is_unlock && (e.kind is .WouldBlock) {
+                    OpenProbe.on_busy_lock()
+                }
+                fail e
+            }
+        }
+    }
+
+    ..
+}
+
+priv fn seed_rollback_db(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE t(n INTEGER NOT NULL); INSERT INTO t(n) VALUES (10);")?
+}
+
+priv fn probe_open_err(
+    path: str,
+    busy_ms: u64,
+    fault: ProbeFault,
+) -> (Option<sql.Error>, ProbeState) needs { std.sys.Fs, std.sys.Clock } {
+    provide { OpenProbe.Memory(fault, 0) } {
+        let res: Result<(), sql.Error> = try {
+            provide { Fs.Probe } {
+                provide { Open(path, busy_ms: busy_ms) } {
+                    // Reach std.sys.Clock for lint without masking an Open success behind a pragma.
+                    let _ = try Sqlite.pragma_i64("busy_timeout")
+                }
+            }
+        }
+        (err_of(res), OpenProbe.snap())
+    }
+}
+
+priv fn probe_writer_until_err(
+    path: str,
+    busy_ms: u64,
+    deadline: u64,
+    fault: ProbeFault,
+) -> (Option<sql.Error>, ProbeState) needs { std.sys.Fs } {
+    provide { OpenProbe.Memory(fault, 0) } {
+        let err: Option<sql.Error> = provide { Fs.Probe } {
+            let attempt = try open_and_configure_writer_until(
+                path,
+                busy_ms,
+                deadline,
+                DEFAULT_STMT_CACHE_CAP,
+                false,
+                .None,
+                .On,
+            )
+            match move attempt {
+                .Ok((c, _)) => {
+                    conn_close(move c)
+                    .None
+                }
+                .Err(e) => .Some(e),
+            }
+        }
+        (err, OpenProbe.snap())
+    }
+}
+
+priv fn assert_reader_busy_timeouts(
+    ch: std.sync.Channel<Conn>,
+    want_count: u64,
+    want_ms: i64,
+) needs { std.sys.Fs } {
+    let checked: Vec<Conn> = Vec.new_linear()
+    let all_match = true
+    for _ in 0..want_count {
+        match move std.sync.Channel.recv_timeout(ch, 0) {
+            .Ok(conn) => {
+                let got = try {
+                    let rows = stmt_query_rows(mut conn.db, "PRAGMA busy_timeout", [])?
+                    decode_scalar_i64_rows(rows)?
+                }
+                if got != .Ok(want_ms) { all_match = false }
+                checked.push_linear(move conn)
+            }
+            .Err(_) => all_match = false,
+        }
+    }
+    for conn in move checked {
+        return_or_close(ch, move conn)
+    }
+    assert all_match
+}
+
+priv fn hold_exclusive_tx(
+    path: str,
+    outcome: TxOutcome,
+    locked: std.sync.WaitFlag,
+    done: std.sync.WaitFlag,
+) -> i32 needs { std.sys.Fs, OpenProbe } {
+    let keep_open = supports_wal_readers()
+    let db = match move (try bsqlite.Database.open_rw(path)) {
+        .Ok(d) => move d,
+        .Err(_) => {
+            locked.notify_all()
+            return -1
+        }
+    }
+    defer bsqlite.Database.close(move db)
+    let begun = (try db.exec("BEGIN EXCLUSIVE; INSERT INTO t(n) VALUES (20);")).is_ok()
+    locked.notify_all()
+    if !begun { return -2 }
+    let saw = OpenProbe.wait_busy(RT_SMOKE_MAX_NS)
+    let end_sql = match outcome {
+        .Commit => "COMMIT",
+        .Rollback => "ROLLBACK",
+    }
+    let ended = (try db.exec(end_sql)).is_ok()
+    if !saw { return -3 }
+    if !ended { return -4 }
+    if keep_open && !done.wait_timeout(RT_SMOKE_MAX_NS) { return -5 }
+    0
+}
+
+priv fn assert_exclusive_tx_release(
+    path: str,
+    outcome: TxOutcome,
+) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bsqlite.Error } {
+    seed_rollback_db(path)?
+    let locked = std.sync.WaitFlag.new()
+    let done = std.sync.WaitFlag.new()
+    let (holder_rc, open_res, s) = provide { OpenProbe.Memory(.None, 2) } {
+        let rc: i32 = -99
+        let res: Result<i64, sql.Error> = .Err(.Internal)
+        scope {
+            let t = fork { hold_exclusive_tx(path, outcome, locked, done) }
+            if locked.wait_timeout(RT_SMOKE_MAX_NS) {
+                res = try {
+                    provide { Fs.Probe } {
+                        provide { Open(path, busy_ms: 5_000) } {
+                            if Sqlite.pragma_i64("busy_timeout")? != 5_000 {
+                                fail sql.Error.Internal
+                            }
+                            if Sqlite.pragma_i64("foreign_keys")? != 1 {
+                                fail sql.Error.Internal
+                            }
+                            if Sqlite.pragma_i64("synchronous")? != 1 {
+                                fail sql.Error.Internal
+                            }
+                            let count = sql.scalar<i64>("SELECT count(*) FROM t", [])?
+                            let _ = sql.exec("INSERT INTO t(n) VALUES (30)", [])?
+                            count
+                        }
+                    }
+                }
+            }
+            OpenProbe.wake_busy()
+            done.notify_all()
+            rc = match std.tasks.Task.join(move t) {
+                .Ok(v) => v,
+                .Err(_) => -9,
+            }
+        }
+        (rc, res, OpenProbe.snap())
+    }
+    assert holder_rc == 0 && s.busy_locks >= 2 && s.opens > 0 && s.opens == s.closes
+    let want: i64 = match outcome {
+        .Commit => 2,
+        .Rollback => 1,
+    }
+    match open_res {
+        .Ok(count) => assert count == want,
+        .Err(_) => assert false,
+    }
+}
+
+priv fn assert_backoff_schedule(start: u64, busy_ms: u64, expected: [u64]) -> u64 {
+    let now = start
+    let deadline = open_deadline_from(start, busy_ms)
+    let wait = OPEN_WAIT_MIN_NS
+    for want in expected {
+        let nap = open_backoff_step(deadline, now, mut wait)
+        assert nap == want
+        now += nap
+        assert now <= deadline
+    }
+    let saved = wait
+    assert open_backoff_step(deadline, now, mut wait) == 0 && wait == saved
+    assert open_backoff_step(deadline, deadline, mut wait) == 0
+    assert open_backoff_step(deadline, deadline + 1, mut wait) == 0
+    now
+}
+
+test "sql.sqlite open deadline, remaining ms, and backoff schedule match guard_wait_for_slot" {
+    assert open_deadline_ns(0) == 0
+    assert open_deadline_from(123, 0) == 0
+    assert open_deadline_from(0, 1) == 1_000_000
+    assert open_deadline_from(1_000, 50) == 50_001_000
+    assert open_deadline_from(0, std.u64.MAX) == 2_147_483_647_000_000
+    assert open_deadline_from(std.u64.MAX, 50) == std.u64.MAX
+    assert open_deadline_from(std.u64.MAX - 100, 50) == std.u64.MAX
+
+    // Remaining ms rounds up sub-ms remainders, returns 0 when zero/expired, and clamps.
+    assert open_remaining_ms_from(0, 0) == 0
+    assert open_remaining_ms_from(100, 100) == 0
+    assert open_remaining_ms_from(100, 101) == 0
+    assert open_remaining_ms_from(1_000_001, 1_000_000) == 1
+    assert open_remaining_ms_from(1_999_999, 1_000_000) == 1
+    assert open_remaining_ms_from(2_000_000, 1_000_000) == 1
+    assert open_remaining_ms_from(2_000_001, 1_000_000) == 2
+    assert open_remaining_ms_from(50_000_000, 0) == 50
+    assert open_remaining_ms_from(std.u64.MAX, 0) == 2_147_483_647
+    assert open_remaining_timeout(0).ns == 0
+
+    let end_15 = assert_backoff_schedule(0, 15, [
+        500_000, 1_000_000, 2_000_000, 4_000_000, 7_500_000,
+    ])
+    assert end_15 == 15_000_000
+
+    let end_50 = assert_backoff_schedule(10_000, 50, [
+        500_000, 1_000_000, 2_000_000, 4_000_000,
+        8_000_000, 10_000_000, 10_000_000, 10_000_000,
+        4_500_000,
+    ])
+    assert end_50 == 50_010_000
+
+    assert assert_backoff_schedule(0, 1, [500_000, 500_000]) == 1_000_000
+
+    let sub = OPEN_WAIT_MIN_NS
+    assert open_backoff_step(1_000_000, 800_000, mut sub) == 200_000 && sub == 1_000_000
+    assert open_backoff_step(1_000_000, 1_000_000, mut sub) == 0 && sub == 1_000_000
+
+    let kept: u64 = 1_234_567
+    assert open_backoff_step(0, 0, mut kept) == 0
+    assert !open_backoff_wait(0, mut kept)
+    assert kept == 1_234_567
+}
+
+test "sql.sqlite.Open enforces zero and expired deadlines without retrying or leaking" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        seed_rollback_db("/zero.db")?
+        std.sys.Fs.make_dir_all("/zero_scratch")?
+
+        {
+            let holder = bsqlite.Database.open_rw("/zero.db")?
+            defer bsqlite.Database.close(move holder)
+            let _ = holder.exec("BEGIN EXCLUSIVE; INSERT INTO t(n) VALUES (99);")?
+
+            for trusted in [false, true] {
+                for scratch in [Option<str>.None, .Some("/zero_scratch")] {
+                    let (err, s) = provide { OpenProbe.Memory(.None, 0) } {
+                        let res: Result<(), sql.Error> = try {
+                            provide { Fs.Probe } {
+                                provide {
+                                    Open(
+                                        "/zero.db",
+                                        busy_ms: 0,
+                                        trusted: trusted,
+                                        scratch: scratch.clone(),
+                                    )
+                                } {
+                                    ()
+                                }
+                            }
+                        }
+                        (err_of(res), OpenProbe.snap())
+                    }
+                    assert err == .Some(.Busy) && s.busy_locks == 1
+                    assert s.opens > 0 && s.opens == s.closes
+                }
+            }
+
+            if !(std.os.target() is .Wasm) {
+                let (e_exp, s_exp) = probe_writer_until_err("/zero.db", 5_000, 1, .None)
+                assert e_exp == .Some(.Busy) && s_exp.busy_locks == 1
+                assert s_exp.opens > 0 && s_exp.opens == s_exp.closes
+            }
+
+            let _ = holder.exec("ROLLBACK")?
+        }
+
+        provide { OpenProbe.Memory(.None, 0) } {
+            provide { Fs.Probe } {
+                provide { Open("/zero.db", busy_ms: 0) } {
+                    assert sql.scalar<i64>("SELECT count(*) FROM t", [])? == 1
+                }
+            }
+            let sa = OpenProbe.snap()
+            assert sa.opens > 0 && sa.opens == sa.closes
+        }
+
+        let (ez, sz) = probe_open_err("/cfg_zero/a.db", 0, .WalCreateExists(std.u32.MAX))
+        assert ez == .Some(.Busy) && sz.wal_creates == 1 && sz.mkdirs == 1
+        assert sz.opens == sz.closes
+
+        if !(std.os.target() is .Wasm) && supports_wal_readers() {
+            seed_rollback_db("/cfg_rb_exp.db")?
+            let (e1, s1) = probe_writer_until_err(
+                "/cfg_rb_exp.db",
+                5_000,
+                1,
+                .ExclLockBusy(std.u32.MAX),
+            )
+            assert e1 == .Some(.Busy) && s1.faults_hit == 1 && s1.db_opens == 1
+            assert s1.opens > 0 && s1.opens == s1.closes
+
+            let keep = bsqlite.Database.open_rw("/wal_zero.db")?
+            defer bsqlite.Database.close(move keep)
+            let _ = keep.exec("PRAGMA journal_mode = WAL; CREATE TABLE t(n INT);")?
+
+            for dl in [0u64, 1u64] {
+                provide { OpenProbe.Memory(.LockBusy { from_db_open: 0, count: std.u32.MAX }, 0) } {
+                    provide { Fs.Probe } {
+                        let (ch, n) = populate_readers(
+                            "/wal_zero.db",
+                            2,
+                            5_000,
+                            dl,
+                            DEFAULT_STMT_CACHE_CAP,
+                        )
+                        assert n == 0 && OpenProbe.snap().faults_hit == 1
+                        close_all(move ch)
+                    }
+                    let s = OpenProbe.snap()
+                    assert s.opens > 0 && s.opens == s.closes
+                }
+            }
+
+            // Second reader failing on an expired deadline closes the already-opened first reader.
+            provide { OpenProbe.Memory(.LockBusy { from_db_open: 2, count: std.u32.MAX }, 0) } {
+                provide { Fs.Probe } {
+                    let (ch, n) = populate_readers(
+                        "/wal_zero.db",
+                        2,
+                        5_000,
+                        1,
+                        DEFAULT_STMT_CACHE_CAP,
+                    )
+                    assert n == 0 && OpenProbe.snap().faults_hit == 1
+                    close_all(move ch)
+                }
+                let s = OpenProbe.snap()
+                assert s.opens > 0 && s.opens == s.closes
+            }
+        }
+    }
+}
+
+test "sql.sqlite.Open retries exact faults, avoids rollback reopen, and applies busy_timeout" {
+    if std.os.target() is .Wasm { return }
+
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        seed_rollback_db("/release.db")?
+        provide { OpenProbe.Memory(.LockBusy { from_db_open: 0, count: 3 }, 0) } {
+            provide { Fs.Probe } {
+                provide { Open("/release.db", busy_ms: 5_000) } {
+                    assert OpenProbe.snap().faults_hit == 3
+                    assert std.sys.Clock.Test.reading() == 1_700_000_000_000_000_000
+                    assert Sqlite.pragma_i64("busy_timeout")? == 5_000
+                    assert Sqlite.pragma_str("journal_mode")? == "wal"
+                    assert Sqlite.pragma_i64("foreign_keys")? == 1
+                    assert Sqlite.pragma_i64("synchronous")? == 1
+                    assert sql.scalar<i64>("SELECT count(*) FROM t", [])? == 1
+                    let _ = sql.exec("INSERT INTO t(n) VALUES (20)", [])?
+                }
+            }
+            let s = OpenProbe.snap()
+            assert s.opens > 0 && s.opens == s.closes
+        }
+        provide { Open("/release.db", busy_ms: 0) } {
+            assert sql.scalar<i64>("SELECT count(*) FROM t", [])? == 2
+        }
+    }
+
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        provide { OpenProbe.Memory(.WalCreateExists(2), 0) } {
+            provide { Fs.Probe } {
+                provide { Open("/new_parent/fresh.db", busy_ms: 5_000) } {
+                    assert Sqlite.pragma_str("journal_mode")? == "wal"
+                    assert Sqlite.pragma_i64("busy_timeout")? == 5_000
+                }
+            }
+            let sf = OpenProbe.snap()
+            assert sf.faults_hit == 2 && sf.mkdirs == 1 && sf.opens > 0 && sf.opens == sf.closes
+        }
+
+        if supports_wal_readers() {
+            // Rollback-mode WAL promotion waits inside bsqlite without reopening the database.
+            seed_rollback_db("/cfg_ok.db")?
+            provide { OpenProbe.Memory(.ExclLockBusy(2), 0) } {
+                provide { Fs.Probe } {
+                    provide { Open("/cfg_ok.db", busy_ms: 5_000) } {
+                        // Snapshot before exit: closing a newly created WAL retires its -shm via a
+                        // separate ReadWrite open of the main file in bsqlite's guard_retire.
+                        let live = OpenProbe.snap()
+                        assert live.faults_hit == 2 && live.db_opens == 1
+                        assert Sqlite.pragma_str("journal_mode")? == "wal"
+                        assert Sqlite.pragma_i64("busy_timeout")? == 5_000
+                    }
+                }
+                let sc = OpenProbe.snap()
+                assert sc.opens > 0 && sc.opens == sc.closes
+            }
+
+            let keep = bsqlite.Database.open_rw("/wal_readers.db")?
+            defer bsqlite.Database.close(move keep)
+            let _ = keep.exec(
+                "PRAGMA journal_mode = WAL; CREATE TABLE t(n INT); INSERT INTO t VALUES (1);",
+            )?
+
+            for from_open in [0u32, 2u32] {
+                provide { OpenProbe.Memory(.LockBusy { from_db_open: from_open, count: 2 }, 0) } {
+                    provide { Fs.Probe } {
+                        let (ch, n) = populate_readers(
+                            "/wal_readers.db",
+                            2,
+                            2_345,
+                            open_deadline_ns(5_000),
+                            DEFAULT_STMT_CACHE_CAP,
+                        )
+                        assert n == 2 && OpenProbe.snap().faults_hit == 2
+                        assert_reader_busy_timeouts(ch, 2, 2_345)
+                        close_all(move ch)
+                    }
+                    let s = OpenProbe.snap()
+                    assert s.opens > 0 && s.opens == s.closes
+                }
+            }
+
+            provide { OpenProbe.Memory(.LockBusy { from_db_open: 0, count: 3 }, 0) } {
+                provide { Fs.Probe } {
+                    let p = pool_open("/wal_readers.db", 2, 2_345)?
+                    assert pool_reader_count(p) == 2 && OpenProbe.snap().faults_hit == 3
+                    assert_reader_busy_timeouts(p.readers, 2, 2_345)
+                    pool_close(move p)
+                }
+                let s = OpenProbe.snap()
+                assert s.opens > 0 && s.opens == s.closes
+            }
+
+            // Poisoned writer replacement retries under a fresh busy_ms budget.
+            for (busy_ms, count, want_poisoned, want_hits) in [
+                (5_000u64, 2u32, false, 2u32),
+                (0u64, std.u32.MAX, true, 1u32),
+            ] {
+                provide { OpenProbe.Memory(.None, 0) } {
+                    provide { Fs.Probe } {
+                        let fp = pool_open("/wal_readers.db", 0, busy_ms)?
+                        defer pool_close(move fp)
+                        let tid = pool_begin(fp, .Immediate)?
+                        let _ = pool_run(fp, .In(tid), .Exec, "INSERT INTO t VALUES (99)", [], 0)?
+                        let ActiveTx { id, conn, restore_fk, .. } = lock_matching_tx(fp, tid)?
+                        latch_poisoned_tx(fp, id, move conn, restore_fk)
+                        // Arm on the replacement open so the old writer's close-time
+                        // WAL checkpoint lock does not consume a replacement fault.
+                        let next_open = OpenProbe.snap().db_opens + 1
+                        OpenProbe.set_fault(.LockBusy { from_db_open: next_open, count })
+                        pool_rollback(fp, tid)?
+                        assert is_poisoned(fp) == want_poisoned
+                        assert OpenProbe.snap().faults_hit == want_hits
+                        if !want_poisoned {
+                            let rows = pool_rows_at(
+                                fp,
+                                .Auto,
+                                .Query,
+                                "SELECT count(*) FROM t",
+                                [],
+                                0,
+                            )?
+                            assert rows.items.len() == 1 && rows.items[0].vals[0] == sql.int(1)
+                        }
+                    }
+                    let s = OpenProbe.snap()
+                    assert s.opens > 0 && s.opens == s.closes
+                }
+            }
+
+            // Poisoned reader replacement retries under a fresh busy_ms budget.
+            for (busy_ms, fault, want_readers, want_hits) in [
+                (2_345u64, ProbeFault.LockBusy { from_db_open: 0, count: 2 }, 1u64, 2u32),
+                (0u64, ProbeFault.LockBusy { from_db_open: 0, count: std.u32.MAX }, 0u64, 1u32),
+            ] {
+                provide { OpenProbe.Memory(.None, 0) } {
+                    provide { Fs.Probe } {
+                        let fp = pool_open("/wal_readers.db", 1, busy_ms)?
+                        defer pool_close(move fp)
+                        let .Some(rconn) = move try_acquire_reader(fp)? else {
+                            assert false
+                            return
+                        }
+                        OpenProbe.set_fault(fault)
+                        release_reader(fp, move rconn, true)
+                        assert pool_reader_count(fp) == want_readers
+                        assert OpenProbe.snap().faults_hit == want_hits
+                        if want_readers == 1 {
+                            assert_reader_busy_timeouts(fp.readers, 1, 2_345)
+                        }
+                    }
+                    let s = OpenProbe.snap()
+                    assert s.opens > 0 && s.opens == s.closes
+                }
+            }
+        }
+    }
+}
+
+test "sql.sqlite.Open real-time timeout smoke checks and shared writer-reader budget" {
+    if std.os.target() is .Wasm { return }
+
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        seed_rollback_db("/rt_timeout.db")?
+        {
+            let holder = bsqlite.Database.open_rw("/rt_timeout.db")?
+            defer bsqlite.Database.close(move holder)
+            let _ = holder.exec("BEGIN EXCLUSIVE; INSERT INTO t(n) VALUES (99);")?
+
+            let t0 = std.perf.now_ns()
+            let (err_to, sto) = probe_open_err("/rt_timeout.db", 40, .None)
+            let elapsed = std.perf.now_ns() - t0
+            assert err_to == .Some(.Busy) && sto.busy_locks >= 1
+            assert elapsed >= RT_SMOKE_MIN_NS && elapsed < RT_SMOKE_MAX_NS
+            assert sto.opens > 0 && sto.opens == sto.closes
+
+            let _ = holder.exec("ROLLBACK")?
+        }
+
+        let t_cfg = std.perf.now_ns()
+        let (ec, sc) = probe_open_err("/rt_cfg/a.db", 40, .WalCreateExists(std.u32.MAX))
+        let elapsed_cfg = std.perf.now_ns() - t_cfg
+        assert ec == .Some(.Busy) && sc.wal_creates >= 1 && sc.mkdirs == 1
+        assert elapsed_cfg >= RT_SMOKE_MIN_NS && elapsed_cfg < RT_SMOKE_MAX_NS
+        assert sc.opens == sc.closes
+
+        if supports_wal_readers() {
+            seed_rollback_db("/rt_rb.db")?
+            let t_rb = std.perf.now_ns()
+            let (e2, s2) = probe_writer_until_err(
+                "/rt_rb.db",
+                30_000,
+                open_deadline_ns(40),
+                .ExclLockBusy(std.u32.MAX),
+            )
+            let elapsed_rb = std.perf.now_ns() - t_rb
+            assert e2 == .Some(.Busy) && s2.db_opens == 1 && s2.faults_hit >= 1
+            assert elapsed_rb >= RT_SMOKE_MIN_NS && elapsed_rb < RT_SMOKE_MAX_NS
+            assert s2.opens > 0 && s2.opens == s2.closes
+
+            let keep = bsqlite.Database.open_rw("/rt_wal.db")?
+            defer bsqlite.Database.close(move keep)
+            let _ = keep.exec(
+                "PRAGMA journal_mode = WAL; CREATE TABLE t(n INT); INSERT INTO t VALUES (1);",
+            )?
+
+            let t_rd = std.perf.now_ns()
+            provide { OpenProbe.Memory(.LockBusy { from_db_open: 2, count: std.u32.MAX }, 0) } {
+                provide { Fs.Probe } {
+                    let (ch, n) = populate_readers(
+                        "/rt_wal.db",
+                        2,
+                        40,
+                        open_deadline_ns(40),
+                        DEFAULT_STMT_CACHE_CAP,
+                    )
+                    assert n == 0
+                    close_all(move ch)
+                }
+                let elapsed_rd = std.perf.now_ns() - t_rd
+                let s = OpenProbe.snap()
+                assert s.faults_hit >= 1
+                assert elapsed_rd >= RT_SMOKE_MIN_NS && elapsed_rd < RT_SMOKE_MAX_NS
+                assert s.opens > 0 && s.opens == s.closes
+            }
+
+            // Writer delay consumes the shared deadline so contended initial readers do not retry.
+            provide { OpenProbe.Memory(.DelayThenBusy { delay_ms: 70, from_db_open: 2 }, 0) } {
+                provide { Fs.Probe } {
+                    let p = pool_open("/rt_wal.db", 2, 50)?
+                    let live = OpenProbe.snap()
+                    assert pool_reader_count(p) == 0 && live.faults_hit == 1 && live.db_opens == 2
+                    pool_close(move p)
+                }
+                let s = OpenProbe.snap()
+                assert s.opens > 0 && s.opens == s.closes
+            }
+        }
+    }
+}
+
+test "sql.sqlite.Open waits for rollback-mode EXCLUSIVE tx rollback and commit before deadline" {
+    if std.os.target() is .Wasm { return }
+
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert_exclusive_tx_release("/rb_rollback.db", .Rollback)?
+        assert_exclusive_tx_release("/rb_commit.db", .Commit)?
+    }
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("sql-sqlite-open-busy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        assert_exclusive_tx_release(std.path.join(root, "rollback.db"), .Rollback)?
+        assert_exclusive_tx_release(std.path.join(root, "commit.db"), .Commit)?
+    }
+}
+
+test "sql.sqlite.Open does not retry non-Busy errors or caller body failures" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        seed_rollback_db("/err.db")?
+
+        let (e_eio, s_eio) = probe_open_err("/err.db", 5_000, .LockErrno(std.os.EIO))
+        assert e_eio == .Some(.Connection) && s_eio.locks == 1
+        assert s_eio.opens > 0 && s_eio.opens == s_eio.closes
+
+        let (e_nosys, s_nosys) = probe_open_err("/err.db", 5_000, .LockErrno(std.os.ENOSYS))
+        assert e_nosys == .Some(.Usage) && s_nosys.locks == 1
+        assert s_nosys.opens > 0 && s_nosys.opens == s_nosys.closes
+
+        let (e_deny, s_deny) = probe_open_err("/err.db", 5_000, .DenyRwOpen)
+        assert e_deny == .Some(.Connection) && s_deny.rw_opens == 1 && s_deny.locks == 0
+        assert s_deny.opens == s_deny.closes
+
+        let nospc = ProbeFault.WalCreateErrno(std.os.ENOSPC)
+        let (e_nospc, s_nospc) = probe_open_err("/nospc/a.db", 5_000, nospc)
+        assert e_nospc == .Some(.Internal) && s_nospc.wal_creates == 1 && s_nospc.mkdirs == 1
+        assert s_nospc.opens == s_nospc.closes
+
+        std.sys.Fs.write("/bad.db", Vec.filled(4096, 0x5A))?
+        let (e_bad, s_bad) = probe_open_err("/bad.db", 5_000, .None)
+        assert e_bad == .Some(.Internal) && s_bad.rw_opens == 1
+        assert s_bad.opens > 0 && s_bad.opens == s_bad.closes
+
+        provide { OpenProbe.Memory(.None, 0) } {
+            let res: Result<(), sql.Error> = try {
+                provide { Fs.Probe } {
+                    provide { Open("/err.db", busy_ms: 5_000, stmt_cache: .Lru { cap: 0 }) } { () }
+                }
+            }
+            let s = OpenProbe.snap()
+            assert err_of(res) == .Some(.Usage) && s.opens == 0 && s.closes == 0
+        }
+
+        seed_rollback_db("/body.db")?
+        let body_runs: u64 = 0
+        provide { OpenProbe.Memory(.None, 0) } {
+            let res: Result<(), sql.Error> = try {
+                provide { Fs.Probe } {
+                    provide { Open("/body.db", busy_ms: 5_000) } {
+                        body_runs += 1
+                        let _ = sql.exec("INSERT INTO t(n) VALUES (42)", [])?
+                        fail sql.Error.Busy
+                    }
+                }
+            }
+            let s = OpenProbe.snap()
+            assert err_of(res) == .Some(.Busy) && body_runs == 1
+            assert s.opens > 0 && s.opens == s.closes
+        }
+        provide { Open("/body.db", busy_ms: 0) } {
+            assert sql.scalar<i64>("SELECT count(*) FROM t", [])? == 2
+        }
+    }
+}
+
+test "begin_with_foreign_keys handles early begin failure and restore failure by replacing or poisoning" {
+    // Early begin failure (closed active channel after BEGIN IMMEDIATE) rolls back and restores ON.
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
+        let ap = pool_open_memory(100)?
+        defer pool_close(move ap)
+        let taken = lock_active(ap)?
+        std.sync.Channel.close<Option<ActiveTx>>(ap.active)
+        close_opt_tx(move taken)
+        assert err_of(try pool_begin_with_foreign_keys(ap, .Off)) == .Some(.Transaction)
+        assert !is_poisoned(ap)
+        assert pool_pragma_i64(ap, "foreign_keys")? == 1
+
+        // Poisoned in-memory writer with restore_fk poisons the pool instead of returning dirty.
+        let mp = pool_open_memory(100)?
+        defer pool_close(move mp)
+        let (tid, prior) = pool_begin_with_foreign_keys(mp, .Off)?
+        assert prior == .On
+        let ActiveTx { id, conn, restore_fk, .. } = lock_matching_tx(mp, tid)?
+        latch_poisoned_tx(mp, id, move conn, restore_fk)
+        pool_rollback(mp, tid)?
+        assert is_poisoned(mp)
+        assert err_of(try pool_begin_with_foreign_keys(mp, .Off)) == .Some(.Transaction)
+    }
+
+    // File-backed WAL: restore failure under LockBusy replaces the writer configured to prior
+    // (including prior == .Off), or poisons the pool when replacement also fails.
+    if !supports_wal_readers() { return }
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let keep = bsqlite.Database.open_rw("/fk_restore.db")?
+        defer bsqlite.Database.close(move keep)
+        let _ = keep.exec("PRAGMA journal_mode = WAL; CREATE TABLE t(n INT); INSERT INTO t VALUES (1);")?
+
+        // BEGIN IMMEDIATE failing Busy after toggling OFF restores ON before returning the writer.
+        {
+            let bp = pool_open("/fk_restore.db", 0, 0)?
+            defer pool_close(move bp)
+            let _ = keep.exec("BEGIN IMMEDIATE")?
+            let got = err_of(try pool_begin_with_foreign_keys(bp, .Off))
+            let _ = keep.exec("ROLLBACK")?
+            assert got == .Some(.Busy)
+            assert !is_poisoned(bp)
+            assert pool_pragma_i64(bp, "foreign_keys")? == 1
+        }
+
+        // Poisoned scoped tx starting from OFF (both unchanged OFF->OFF and toggled OFF->ON)
+        // replaces the file-backed writer configured to OFF rather than the pool default ON.
+        let poison_targets: [sql.ForeignKeysMode] = [.Off, .On]
+        for target_mode in poison_targets {
+            let pp = pool_open("/fk_restore.db", 0, 0)?
+            defer pool_close(move pp)
+            pool_pragma_exec(pp, "foreign_keys = OFF")?
+            let (tid, got_prior) = pool_begin_with_foreign_keys(pp, target_mode)?
+            assert got_prior == .Off
+            let ActiveTx { id, conn, restore_fk, .. } = lock_matching_tx(pp, tid)?
+            latch_poisoned_tx(pp, id, move conn, restore_fk)
+            pool_rollback(pp, tid)?
+            assert !is_poisoned(pp)
+            assert pool_pragma_i64(pp, "foreign_keys")? == 0
+        }
+
+        let cases: [(sql.ForeignKeysMode, sql.ForeignKeysMode, bool)] = [
+            (.On, .Off, false),
+            (.On, .Off, true),
+            (.Off, .On, false),
+            (.Off, .On, true),
+        ]
+        for (prior_mode, target_mode, want_poisoned) in cases {
+            provide { OpenProbe.Memory(.None, 0) } {
+                provide { Fs.Probe } {
+                    let fp = pool_open("/fk_restore.db", 0, 0)?
+                    defer pool_close(move fp)
+                    if prior_mode is .Off {
+                        pool_pragma_exec(fp, "foreign_keys = OFF")?
+                    }
+                    let (tid, got_prior) = pool_begin_with_foreign_keys(fp, target_mode)?
+                    assert got_prior == prior_mode
+                    let ActiveTx { conn, restore_fk, .. } = lock_matching_tx(fp, tid)?
+                    clear_active(fp)
+                    let rb_ok = (try conn.db.exec("ROLLBACK")).is_ok()
+                    let still_in_tx = conn.db.is_in_transaction()
+                    assert rb_ok && !still_in_tx
+                    let opens_before = OpenProbe.snap().db_opens
+                    // Fail every lock on the current writer so restore_conn_foreign_keys fails Busy;
+                    // either let the replacement open succeed or fail it too to force pool poison.
+                    let fault: ProbeFault = if want_poisoned {
+                        .LockBusy { from_db_open: 0, count: std.u32.MAX }
+                    } else {
+                        .LockBusyOnOpen(opens_before)
+                    }
+                    OpenProbe.set_fault(fault)
+                    release_writer_with_fk(fp, move conn, false, restore_fk)
+                    OpenProbe.set_fault(.None)
+                    assert OpenProbe.snap().faults_hit >= 1
+                    assert is_poisoned(fp) == want_poisoned
+                    if !want_poisoned {
+                        assert OpenProbe.snap().db_opens == opens_before + 1
+                        let want_i64: i64 = if prior_mode is .On { 1 } else { 0 }
+                        assert pool_pragma_i64(fp, "foreign_keys")? == want_i64
+                    } else {
+                        assert err_of(try pool_begin_with_foreign_keys(fp, target_mode)) == .Some(.Transaction)
+                    }
+                }
+                let s = OpenProbe.snap()
+                assert s.opens > 0 && s.opens == s.closes
+            }
+        }
+    }
+}

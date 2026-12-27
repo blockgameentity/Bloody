@@ -1,0 +1,819 @@
+/// `EagerFrontCompact` (`Advice`, `Perf`): flags `b.copy_within(0, off, rem)` paired with
+/// `b.truncate(rem)` on `std.Vec` or `std.bytes.Bytes` when not guarded by an amortization,
+/// threshold, or capacity check (so repeated partial-frame callers avoid O(n^2) shifts).
+/// Leaves `truncate_zeroize` untouched, skips `buf<T>` internals, and skips constant-size shifts.
+namespace blood.lint;
+
+@derive(Copy)
+priv struct EfcGuard {
+    cond: std.meta.Expr
+    want_true: bool
+    born: u64
+    live: bool
+    shadow: u32
+}
+
+@derive(Copy)
+priv enum EfcAliasKind { Len, Cap, Shadow }
+
+priv struct EfcAlias {
+    name: str
+    kind: EfcAliasKind
+    buf: std.meta.Expr
+    born: u64
+    live: bool
+    shadow: u32
+}
+
+@derive(Copy)
+priv struct EfcCopySite {
+    site: u32
+    buf_kind: PerfBufKind
+    recv: std.meta.Expr
+    src: std.meta.Expr
+    count: std.meta.Expr
+    has_wrap_cond: bool
+    wrap_cond: std.meta.Expr
+}
+
+/// Fast O(|open| + |refs| + |exprs|) gate so definitions lacking both `copy_within` and
+/// `truncate` skip `perf_index` and guard tracking completely.
+priv fn efc_may_contain_pair(subject: LintSubject) -> bool {
+    let has_cw: bool = false
+    let has_tr: bool = false
+    for o in subject.open {
+        if o is blood.Open.DotCall { member, .. } {
+            if member == "copy_within" { has_cw = true }
+            else if member == "truncate" { has_tr = true }
+            if has_cw && has_tr { return true }
+        }
+    }
+    if subject.presentation is Option.Some(pres) {
+        for nm in pres.slots {
+            if !has_cw && leaf_eq(nm, "copy_within") { has_cw = true }
+            else if !has_tr && leaf_eq(nm, "truncate") { has_tr = true }
+            if has_cw && has_tr { return true }
+        }
+    }
+    for r in subject.def.refs {
+        if r is blood.DefRef.External { slot } {
+            if !has_cw && id_env_slot_leaf_eq(subject, slot, "copy_within") { has_cw = true }
+            else if !has_tr && id_env_slot_leaf_eq(subject, slot, "truncate") { has_tr = true }
+            if has_cw && has_tr { return true }
+        }
+    }
+    for e in subject.def.exprs {
+        if e is std.meta.ExprNode.Call { has_member: true, member, .. } {
+            if member == "copy_within" { has_cw = true }
+            else if member == "truncate" { has_tr = true }
+            if has_cw && has_tr { return true }
+        }
+    }
+    false
+}
+
+priv fn check_eager_front_compact(
+    subject: LintSubject,
+    idx: PerfIndex,
+    mut budget: u64,
+    mut out: LintReport,
+) {
+    let guards: Vec<EfcGuard> = []
+    let aliases: Vec<EfcAlias> = []
+    match subject.def.kind {
+        blood.DefKind.Fn { func } => efc_walk_fn(subject, idx, func, mut guards, mut aliases, mut budget, mut out),
+        blood.DefKind.Const { value, .. } => efc_walk(subject, idx, value, 0u64, 0u64, 0u64, false, mut guards, mut aliases, mut budget, mut out),
+        blood.DefKind.Impl { ops, .. } => {
+            for op in ops { efc_walk_fn(subject, idx, op.func, mut guards, mut aliases, mut budget, mut out) }
+        }
+        blood.DefKind.Layer { steps, ops, .. } => {
+            for step in steps {
+                guards.clear(); aliases.clear()
+                match step {
+                    blood.LayerStep.Let { state } => efc_walk(subject, idx, state.value, 0u64, 0u64, 0u64, false, mut guards, mut aliases, mut budget, mut out)
+                    blood.LayerStep.Cleanup { action, .. } => efc_walk(subject, idx, action, 0u64, 0u64, 0u64, false, mut guards, mut aliases, mut budget, mut out)
+                }
+            }
+            for op in ops { efc_walk_fn(subject, idx, op.func, mut guards, mut aliases, mut budget, mut out) }
+        }
+        blood.DefKind.Service { ops, defaults: Option.Some(methods), .. }
+        | blood.DefKind.Trait { ops, defaults: Option.Some(methods), .. } => {
+            for i in 0..ops.len() {
+                if methods.body(i) is Option.Some(body) {
+                    guards.clear(); aliases.clear()
+                    efc_walk(subject, idx, body, 0u64, 0u64, 0u64, false, mut guards, mut aliases, mut budget, mut out)
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn efc_walk_fn(
+    subject: LintSubject,
+    idx: PerfIndex,
+    func: blood.DefFn,
+    mut guards: Vec<EfcGuard>,
+    mut aliases: Vec<EfcAlias>,
+    mut budget: u64,
+    mut out: LintReport,
+) {
+    for pre in func.pre {
+        guards.clear(); aliases.clear()
+        efc_walk(subject, idx, pre, 0u64, 0u64, 0u64, false, mut guards, mut aliases, mut budget, mut out)
+    }
+    for post in func.post {
+        guards.clear(); aliases.clear()
+        efc_walk(subject, idx, post, 0u64, 0u64, 0u64, false, mut guards, mut aliases, mut budget, mut out)
+    }
+    guards.clear(); aliases.clear()
+    efc_walk(subject, idx, func.body, 0u64, 0u64, 0u64, false, mut guards, mut aliases, mut budget, mut out)
+}
+
+priv fn efc_charge(mut budget: u64, n: u64) -> bool {
+    if budget <= n {
+        budget = 0u64
+        false
+    } else {
+        budget -= n
+        true
+    }
+}
+
+priv fn efc_expr_mentions_local(exprs: Vec<std.meta.ExprNode>, e: std.meta.Expr, name: str, depth: u64, mut budget: u64) -> bool {
+    if depth >= 16u64 || !efc_charge(mut budget, 1u64) { return true }
+    let p = id_peel_block_move(exprs, e)
+    if p.id >= exprs.len() { return false }
+    match exprs[p.id] {
+        std.meta.ExprNode.Local { name: ln } => ln == name
+        std.meta.ExprNode.Field { base, .. } => efc_expr_mentions_local(exprs, base, name, depth + 1u64, mut budget)
+        std.meta.ExprNode.Unary { operand, .. } => efc_expr_mentions_local(exprs, operand, name, depth + 1u64, mut budget)
+        std.meta.ExprNode.Binary { lhs, rhs, .. } => {
+            efc_expr_mentions_local(exprs, lhs, name, depth + 1u64, mut budget)
+                || efc_expr_mentions_local(exprs, rhs, name, depth + 1u64, mut budget)
+        }
+        std.meta.ExprNode.Call { args, .. } => {
+            for a in args { if efc_expr_mentions_local(exprs, a.value, name, depth + 1u64, mut budget) { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn efc_expr_mentions_place(exprs: Vec<std.meta.ExprNode>, e: std.meta.Expr, place: std.meta.Expr, depth: u64, mut budget: u64) -> bool {
+    if depth >= 16u64 || !efc_charge(mut budget, 1u64) { return true }
+    let p = id_peel_block_move(exprs, e)
+    if p.id >= exprs.len() { return false }
+    if id_place_depth(exprs, p) is Option.Some { return id_places_overlap(exprs, p, place) }
+    match exprs[p.id] {
+        std.meta.ExprNode.Unary { operand, .. } => efc_expr_mentions_place(exprs, operand, place, depth + 1u64, mut budget)
+        std.meta.ExprNode.Binary { lhs, rhs, .. } => {
+            efc_expr_mentions_place(exprs, lhs, place, depth + 1u64, mut budget)
+                || efc_expr_mentions_place(exprs, rhs, place, depth + 1u64, mut budget)
+        }
+        std.meta.ExprNode.Call { args, .. } => {
+            for a in args { if efc_expr_mentions_place(exprs, a.value, place, depth + 1u64, mut budget) { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Invalidates guards and aliases depending on `place` across all scopes (including outer scopes
+/// outside a loop), using the innermost lexical binding index of `place`'s root so mutating a
+/// shadowing inner local does not kill an outer binding with the same name — while mutating an
+/// unshadowed outer variable *does* kill an outer guard even while another dependency is shadowed.
+priv fn efc_kill_place(
+    exprs: Vec<std.meta.ExprNode>,
+    place: std.meta.Expr,
+    mut guards: Vec<EfcGuard>,
+    mut aliases: Vec<EfcAlias>,
+    mut budget: u64,
+) {
+    let min_born: u64 = 0u64
+    if id_place_local_root(exprs, place) is Option.Some(root_nm) {
+        let k = aliases.len()
+        while k > 0u64 {
+            k -= 1u64
+            if aliases[k].name == root_nm {
+                min_born = aliases[k].born
+                break ()
+            }
+        }
+    }
+    for guard in mut guards {
+        if budget == 0u64 { return }
+        if guard.live && guard.born >= min_born && efc_expr_mentions_place(exprs, guard.cond, place, 0u64, mut budget) {
+            guard.live = false
+        }
+    }
+    for alias in mut aliases {
+        if budget == 0u64 { return }
+        if alias.live && !(alias.kind is EfcAliasKind.Shadow) && alias.born >= min_born {
+            let hit_buf = id_place_depth(exprs, alias.buf) is Option.Some && id_places_overlap(exprs, alias.buf, place)
+            let hit_name = efc_expr_mentions_local(exprs, place, alias.name, 0u64, mut budget)
+            if hit_buf || hit_name { alias.live = false }
+        }
+    }
+}
+
+priv const EFC_MAX_ALIASES: u64 = 128u64
+
+priv fn efc_push_alias(mut aliases: Vec<EfcAlias>, move name: str, kind: EfcAliasKind, buf: std.meta.Expr) {
+    if aliases.len() < EFC_MAX_ALIASES {
+        let born = aliases.len() + 1u64
+        aliases.push(EfcAlias { name, kind, buf, born, live: true, shadow: 0u32 })
+    }
+}
+
+priv fn efc_push_shadow(mut aliases: Vec<EfcAlias>, name: str, buf: std.meta.Expr) {
+    if aliases.len() < EFC_MAX_ALIASES {
+        efc_push_alias(mut aliases, name.clone(), EfcAliasKind.Shadow, buf)
+    }
+}
+
+priv fn efc_push_pat_shadows(pats: Vec<std.meta.PatNode>, pat: std.meta.Pat, buf: std.meta.Expr, mut aliases: Vec<EfcAlias>, mut budget: u64) -> bool {
+    let names: Vec<str> = []
+    if !lint_collect_pat_names(pats, pat, 0u64, mut budget, mut names) { budget = 0u64; return false }
+    for nm in move names {
+        efc_push_alias(mut aliases, move nm, EfcAliasKind.Shadow, buf)
+    }
+    true
+}
+
+priv fn efc_kill_closure_args(exprs: Vec<std.meta.ExprNode>, args: Vec<std.meta.CallArg>, mut guards: Vec<EfcGuard>, mut aliases: Vec<EfcAlias>, mut budget: u64) {
+    for a in args {
+        if budget == 0u64 { return }
+        if efc_conv_is_mut(a.convention) && id_place_depth(exprs, a.value) is Option.Some {
+            efc_kill_place(exprs, a.value, mut guards, mut aliases, mut budget)
+        }
+    }
+}
+
+priv fn efc_kill_source(subject: LintSubject, idx: PerfIndex, src: std.meta.ForSource, mut guards: Vec<EfcGuard>, mut aliases: Vec<EfcAlias>, depth: u64, mut budget: u64) {
+    match src {
+        std.meta.ForSource.Range { start, end } => {
+            efc_kill_all_writes(subject, idx, start, mut guards, mut aliases, depth, mut budget)
+            efc_kill_all_writes(subject, idx, end, mut guards, mut aliases, depth, mut budget)
+        }
+        std.meta.ForSource.Seq { seq, .. } => {
+            efc_kill_all_writes(subject, idx, seq, mut guards, mut aliases, depth, mut budget)
+            if budget > 0u64 && efc_source_is_mut(src) && id_place_depth(subject.def.exprs, seq) is Option.Some {
+                efc_kill_place(subject.def.exprs, seq, mut guards, mut aliases, mut budget)
+            }
+        }
+    }
+}
+
+priv fn efc_kill_list_item(subject: LintSubject, idx: PerfIndex, item: std.meta.ListItem, mut guards: Vec<EfcGuard>, mut aliases: Vec<EfcAlias>, depth: u64, mut budget: u64) {
+    match item {
+        std.meta.ListItem.Value { expr } => efc_kill_all_writes(subject, idx, expr, mut guards, mut aliases, depth, mut budget)
+        std.meta.ListItem.Keyed { key, value } => {
+            efc_kill_all_writes(subject, idx, key, mut guards, mut aliases, depth, mut budget)
+            efc_kill_all_writes(subject, idx, value, mut guards, mut aliases, depth, mut budget)
+        }
+    }
+}
+
+/// Conservatively kills every outer guard/alias written anywhere in `e` while respecting nested
+/// lexical bindings so writes to shadowing inner locals do not invalidate outer facts.
+priv fn efc_kill_all_writes(
+    subject: LintSubject,
+    idx: PerfIndex,
+    e: std.meta.Expr,
+    mut guards: Vec<EfcGuard>,
+    mut aliases: Vec<EfcAlias>,
+    depth: u64,
+    mut budget: u64,
+) {
+    let exprs = subject.def.exprs
+    if depth >= MAX_LINT_DEPTH || !efc_charge(mut budget, 1u64) { return }
+    let p = id_peel_block_move(exprs, e)
+    if p.id >= exprs.len() { return }
+    match exprs[p.id] {
+        std.meta.ExprNode.Quote | std.meta.ExprNode.Closure => ()
+        std.meta.ExprNode.Assign { place, value } => {
+            efc_kill_all_writes(subject, idx, value, mut guards, mut aliases, depth + 1u64, mut budget)
+            if budget > 0u64 && id_place_depth(exprs, place) is Option.Some {
+                efc_kill_place(exprs, place, mut guards, mut aliases, mut budget)
+            }
+        }
+        std.meta.ExprNode.Call { has_member, member, args, .. } => {
+            for ai in 0..args.len() {
+                if budget == 0u64 { return }
+                efc_kill_all_writes(subject, idx, args[ai].value, mut guards, mut aliases, depth + 1u64, mut budget)
+                if budget > 0u64 && efc_arg_may_mutate(subject, idx, p.id, has_member, member, ai, args[ai].convention) {
+                    if id_place_depth(exprs, args[ai].value) is Option.Some {
+                        efc_kill_place(exprs, args[ai].value, mut guards, mut aliases, mut budget)
+                    }
+                }
+            }
+        }
+        std.meta.ExprNode.CallClosure { args, .. } => {
+            for a in args {
+                if budget == 0u64 { return }
+                efc_kill_all_writes(subject, idx, a.value, mut guards, mut aliases, depth + 1u64, mut budget)
+            }
+            efc_kill_closure_args(exprs, args, mut guards, mut aliases, mut budget)
+        }
+        std.meta.ExprNode.Let { name, value, body, .. } => {
+            efc_kill_all_writes(subject, idx, value, mut guards, mut aliases, depth + 1u64, mut budget)
+            if budget == 0u64 { return }
+            let sa = aliases.len()
+            efc_push_shadow(mut aliases, name, value)
+            efc_kill_all_writes(subject, idx, body, mut guards, mut aliases, depth + 1u64, mut budget)
+            aliases.truncate(sa)
+        }
+        std.meta.ExprNode.Destructure { pattern, value, else_body, body, .. } => {
+            efc_kill_all_writes(subject, idx, value, mut guards, mut aliases, depth + 1u64, mut budget)
+            if budget == 0u64 { return }
+            if else_body is Option.Some(eb) {
+                efc_kill_all_writes(subject, idx, eb, mut guards, mut aliases, depth + 1u64, mut budget)
+            }
+            if budget == 0u64 { return }
+            let sa = aliases.len()
+            if !efc_push_pat_shadows(subject.def.pats, pattern, value, mut aliases, mut budget) { budget = 0u64; return }
+            efc_kill_all_writes(subject, idx, body, mut guards, mut aliases, depth + 1u64, mut budget)
+            aliases.truncate(sa)
+        }
+        std.meta.ExprNode.Match { scrutinee: head, arms } | std.meta.ExprNode.Try { body: head, arms, .. } => {
+            efc_kill_all_writes(subject, idx, head, mut guards, mut aliases, depth + 1u64, mut budget)
+            for arm in arms {
+                if budget == 0u64 { return }
+                let sa = aliases.len()
+                if !efc_push_pat_shadows(subject.def.pats, arm.pat, head, mut aliases, mut budget) { budget = 0u64; return }
+                if arm.has_guard {
+                    efc_kill_all_writes(subject, idx, arm.guard, mut guards, mut aliases, depth + 1u64, mut budget)
+                }
+                efc_kill_all_writes(subject, idx, arm.body, mut guards, mut aliases, depth + 1u64, mut budget)
+                aliases.truncate(sa)
+            }
+        }
+        std.meta.ExprNode.TailLoop { inits, body } => {
+            let sa = aliases.len()
+            for init in inits {
+                if budget == 0u64 { break () }
+                efc_kill_all_writes(subject, idx, init.value, mut guards, mut aliases, depth + 1u64, mut budget)
+                efc_push_shadow(mut aliases, init.name, init.value)
+            }
+            if budget > 0u64 {
+                efc_kill_all_writes(subject, idx, body, mut guards, mut aliases, depth + 1u64, mut budget)
+            }
+            aliases.truncate(sa)
+        }
+        std.meta.ExprNode.For { each } => {
+            efc_kill_source(subject, idx, each.source, mut guards, mut aliases, depth + 1u64, mut budget)
+            if each.else_body is Option.Some(eb) {
+                efc_kill_all_writes(subject, idx, eb, mut guards, mut aliases, depth + 1u64, mut budget)
+            }
+            if budget == 0u64 { return }
+            let sa = aliases.len()
+            if !efc_push_pat_shadows(subject.def.pats, each.binder, p, mut aliases, mut budget) { budget = 0u64; return }
+            efc_kill_all_writes(subject, idx, each.body, mut guards, mut aliases, depth + 1u64, mut budget)
+            aliases.truncate(sa)
+        }
+        std.meta.ExprNode.List { items, clause: Option.Some(cl) } => {
+            for item in items {
+                if budget == 0u64 { return }
+                efc_kill_list_item(subject, idx, item, mut guards, mut aliases, depth + 1u64, mut budget)
+            }
+            efc_kill_source(subject, idx, cl.source, mut guards, mut aliases, depth + 1u64, mut budget)
+            if budget == 0u64 { return }
+            let sa = aliases.len()
+            efc_push_shadow(mut aliases, cl.binder, p)
+            if cl.filter is Option.Some(flt) {
+                efc_kill_all_writes(subject, idx, flt, mut guards, mut aliases, depth + 1u64, mut budget)
+            }
+            efc_kill_list_item(subject, idx, cl.body, mut guards, mut aliases, depth + 1u64, mut budget)
+            aliases.truncate(sa)
+        }
+        node => {
+            let kids: Vec<u32> = []
+            blood.push_expr_children(mut kids, node)
+            for k in kids {
+                if budget == 0u64 { return }
+                efc_kill_all_writes(subject, idx, std.meta.Expr { id: k.to_u64() }, mut guards, mut aliases, depth + 1u64, mut budget)
+            }
+        }
+    }
+}
+
+priv fn efc_shadow_local(
+    exprs: Vec<std.meta.ExprNode>,
+    name: str,
+    mut guards: Vec<EfcGuard>,
+    mut aliases: Vec<EfcAlias>,
+    mut g_undo: Vec<u64>,
+    mut a_undo: Vec<u64>,
+    mut budget: u64,
+) {
+    for i in 0..guards.len() {
+        if budget == 0u64 { return }
+        if efc_expr_mentions_local(exprs, guards[i].cond, name, 0u64, mut budget) {
+            guards[i].shadow += 1u32
+            g_undo.push(i)
+        }
+    }
+    for j in 0..aliases.len() {
+        if budget == 0u64 { return }
+        if !(aliases[j].kind is EfcAliasKind.Shadow) {
+            if aliases[j].name == name || efc_expr_mentions_local(exprs, aliases[j].buf, name, 0u64, mut budget) {
+                aliases[j].shadow += 1u32
+                a_undo.push(j)
+            }
+        }
+    }
+}
+
+priv fn efc_unshadow(mut guards: Vec<EfcGuard>, g_undo: Vec<u64>, mut aliases: Vec<EfcAlias>, a_undo: Vec<u64>) {
+    for i in g_undo { if i < guards.len() && guards[i].shadow > 0u32 { guards[i].shadow -= 1u32 } }
+    for j in a_undo { if j < aliases.len() && aliases[j].shadow > 0u32 { aliases[j].shadow -= 1u32 } }
+}
+
+priv fn efc_snap_guards(guards: Vec<EfcGuard>, to: u64, mut budget: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    if !efc_charge(mut budget, to) { return out }
+    for i in 0..to { out.push(guards[i].live) }
+    out
+}
+
+priv fn efc_snap_aliases(aliases: Vec<EfcAlias>, to: u64, mut budget: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    if !efc_charge(mut budget, to) { return out }
+    for i in 0..to { out.push(aliases[i].live) }
+    out
+}
+
+priv fn efc_apply_guards(mut guards: Vec<EfcGuard>, snap: Vec<bool>) {
+    for k in 0..snap.len() { guards[k].live = snap[k] }
+}
+
+priv fn efc_apply_aliases(mut aliases: Vec<EfcAlias>, snap: Vec<bool>) {
+    for k in 0..snap.len() { aliases[k].live = snap[k] }
+}
+
+/// Walk `match` or `try` `arms` in order, keeping failed-guard writes visible to later arms,
+/// shadowing pattern binders against `shadow_buf`, and joining liveness across non-exiting arms.
+priv fn efc_walk_arms(
+    subject: LintSubject,
+    idx: PerfIndex,
+    shadow_buf: std.meta.Expr,
+    arms: Vec<std.meta.MatchArm>,
+    guard_base: u64,
+    alias_base: u64,
+    depth: u64,
+    mut guards: Vec<EfcGuard>,
+    mut aliases: Vec<EfcAlias>,
+    mut budget: u64,
+    mut out: LintReport,
+) {
+    let exprs = subject.def.exprs
+    let sg = guards.len(); let sa = aliases.len()
+    let g_cur = efc_snap_guards(guards, sg, mut budget)
+    let a_cur = efc_snap_aliases(aliases, sa, mut budget)
+    let gj = efc_snap_guards(guards, sg, mut budget)
+    let aj = efc_snap_aliases(aliases, sa, mut budget)
+    if budget == 0u64 { return }
+    for arm in arms {
+        if budget == 0u64 { break () }
+        efc_apply_guards(mut guards, g_cur)
+        efc_apply_aliases(mut aliases, a_cur)
+        let names: Vec<str> = []
+        if !lint_collect_pat_names(subject.def.pats, arm.pat, 0u64, mut budget, mut names) { budget = 0u64; return }
+        let g_undo: Vec<u64> = []; let a_undo: Vec<u64> = []
+        for nm in move names {
+            efc_shadow_local(exprs, nm, mut guards, mut aliases, mut g_undo, mut a_undo, mut budget)
+            efc_push_alias(mut aliases, move nm, EfcAliasKind.Shadow, shadow_buf)
+        }
+        if arm.has_guard {
+            efc_walk(subject, idx, arm.guard, guard_base, alias_base, depth, false, mut guards, mut aliases, mut budget, mut out)
+            // Mutations inside a failed arm guard stay visible to subsequent arms.
+            for k in 0..sg { g_cur[k] = guards[k].live }
+            for k in 0..sa { a_cur[k] = aliases[k].live }
+            efc_push_guard(subject, idx, arm.guard, true, aliases.len(), mut guards, mut budget)
+        }
+        efc_walk(subject, idx, arm.body, guard_base, alias_base, depth, false, mut guards, mut aliases, mut budget, mut out)
+        guards.truncate(sg); aliases.truncate(sa)
+        efc_unshadow(mut guards, g_undo, mut aliases, a_undo)
+        if !efc_always_exits(exprs, arm.body, 0u64) {
+            for k in 0..sg { gj[k] = gj[k] && guards[k].live }
+            for k in 0..sa { aj[k] = aj[k] && aliases[k].live }
+        }
+    }
+    efc_apply_guards(mut guards, gj)
+    efc_apply_aliases(mut aliases, aj)
+}
+
+priv fn efc_walk_source(subject: LintSubject, idx: PerfIndex, src: std.meta.ForSource, guard_base: u64, alias_base: u64, depth: u64, mut guards: Vec<EfcGuard>, mut aliases: Vec<EfcAlias>, mut budget: u64, mut out: LintReport) {
+    match src {
+        std.meta.ForSource.Range { start, end } => {
+            efc_walk(subject, idx, start, guard_base, alias_base, depth, false, mut guards, mut aliases, mut budget, mut out)
+            efc_walk(subject, idx, end, guard_base, alias_base, depth, false, mut guards, mut aliases, mut budget, mut out)
+        }
+        std.meta.ForSource.Seq { seq, .. } => {
+            efc_walk(subject, idx, seq, guard_base, alias_base, depth, false, mut guards, mut aliases, mut budget, mut out)
+            if budget > 0u64 && efc_source_is_mut(src) && id_place_depth(subject.def.exprs, seq) is Option.Some {
+                efc_kill_place(subject.def.exprs, seq, mut guards, mut aliases, mut budget)
+            }
+        }
+    }
+}
+
+priv fn efc_walk_list_item(subject: LintSubject, idx: PerfIndex, item: std.meta.ListItem, guard_base: u64, alias_base: u64, depth: u64, mut guards: Vec<EfcGuard>, mut aliases: Vec<EfcAlias>, mut budget: u64, mut out: LintReport) {
+    match item {
+        std.meta.ListItem.Value { expr } => efc_walk(subject, idx, expr, guard_base, alias_base, depth, false, mut guards, mut aliases, mut budget, mut out)
+        std.meta.ListItem.Keyed { key, value } => {
+            efc_walk(subject, idx, key, guard_base, alias_base, depth, false, mut guards, mut aliases, mut budget, mut out)
+            efc_walk(subject, idx, value, guard_base, alias_base, depth, false, mut guards, mut aliases, mut budget, mut out)
+        }
+    }
+}
+
+priv fn efc_walk(
+    subject: LintSubject,
+    idx: PerfIndex,
+    e: std.meta.Expr,
+    guard_base: u64,
+    alias_base: u64,
+    depth: u64,
+    keep_exit_guards: bool,
+    mut guards: Vec<EfcGuard>,
+    mut aliases: Vec<EfcAlias>,
+    mut budget: u64,
+    mut out: LintReport,
+) {
+    let exprs = subject.def.exprs
+    if depth >= MAX_LINT_DEPTH || !efc_charge(mut budget, 1u64) || e.id >= exprs.len() { return }
+    match exprs[e.id] {
+        std.meta.ExprNode.Quote => ()
+        std.meta.ExprNode.Assign { place, value } => {
+            efc_walk(subject, idx, value, guard_base, alias_base, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+            if budget > 0u64 && id_place_depth(exprs, place) is Option.Some {
+                efc_kill_place(exprs, place, mut guards, mut aliases, mut budget)
+            }
+        }
+        std.meta.ExprNode.Call { has_member, member, args, .. } => {
+            for a in args {
+                if budget == 0u64 { return }
+                efc_walk(subject, idx, a.value, guard_base, alias_base, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+            }
+            for ai in 0..args.len() {
+                if budget == 0u64 { return }
+                if efc_arg_may_mutate(subject, idx, e.id, has_member, member, ai, args[ai].convention) {
+                    if id_place_depth(exprs, args[ai].value) is Option.Some {
+                        efc_kill_place(exprs, args[ai].value, mut guards, mut aliases, mut budget)
+                    }
+                }
+            }
+        }
+        std.meta.ExprNode.CallClosure { args, .. } => {
+            for a in args {
+                if budget == 0u64 { return }
+                efc_walk(subject, idx, a.value, guard_base, alias_base, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+            }
+            efc_kill_closure_args(exprs, args, mut guards, mut aliases, mut budget)
+        }
+        std.meta.ExprNode.Block { stmts, has_tail, tail } => {
+            let saved_g = guards.len()
+            let saved_a = aliases.len()
+            let sn = stmts.len()
+            for j in 0..sn {
+                if budget == 0u64 { break () }
+                let next_opt = if j + 1u64 < sn {
+                    id_first_stmt(exprs, stmts[j + 1u64])
+                } else if has_tail {
+                    id_first_stmt(exprs, tail)
+                } else {
+                    Option<std.meta.Expr>.None
+                }
+                if next_opt is Option.Some(next_e) {
+                    efc_check_pair(subject, idx, stmts[j], next_e, mut guards, guard_base, mut aliases, alias_base, mut budget, mut out)
+                }
+                // Let single-branch-exiting `if` statements keep the surviving branch's live guards
+                // (already invalidated if the continuing branch itself mutated them).
+                efc_walk(subject, idx, stmts[j], guard_base, alias_base, depth + 1u64, true, mut guards, mut aliases, mut budget, mut out)
+            }
+            if has_tail && budget > 0u64 {
+                efc_walk(subject, idx, tail, guard_base, alias_base, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+            }
+            guards.truncate(saved_g)
+            aliases.truncate(saved_a)
+        }
+        std.meta.ExprNode.Let { name, value, body, .. } => {
+            if id_first_stmt(exprs, body) is Option.Some(next_e) {
+                efc_check_pair(subject, idx, value, next_e, mut guards, guard_base, mut aliases, alias_base, mut budget, mut out)
+            }
+            efc_walk(subject, idx, value, guard_base, alias_base, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+            if budget == 0u64 { return }
+            let saved_g = guards.len()
+            let saved_a = aliases.len()
+            let g_undo: Vec<u64> = []
+            let a_undo: Vec<u64> = []
+            efc_shadow_local(exprs, name, mut guards, mut aliases, mut g_undo, mut a_undo, mut budget)
+            if aliases.len() < EFC_MAX_ALIASES {
+                match efc_buf_prop_call(subject, idx, value) {
+                    Option.Some((kind, buf)) => efc_push_alias(mut aliases, name.clone(), kind, buf)
+                    Option.None => efc_push_alias(mut aliases, name.clone(), EfcAliasKind.Shadow, value)
+                }
+            }
+            efc_walk(subject, idx, body, guard_base, alias_base, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+            aliases.truncate(saved_a)
+            guards.truncate(saved_g)
+            efc_unshadow(mut guards, g_undo, mut aliases, a_undo)
+        }
+        std.meta.ExprNode.Destructure { pattern, value, else_body, body, .. } => {
+            if else_body is Option.None {
+                if id_first_stmt(exprs, body) is Option.Some(next_e) {
+                    efc_check_pair(subject, idx, value, next_e, mut guards, guard_base, mut aliases, alias_base, mut budget, mut out)
+                }
+            }
+            efc_walk(subject, idx, value, guard_base, alias_base, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+            if budget == 0u64 { return }
+            if else_body is Option.Some(eb) {
+                let sg = guards.len(); let sa = aliases.len()
+                let gb = efc_snap_guards(guards, sg, mut budget)
+                let ab = efc_snap_aliases(aliases, sa, mut budget)
+                if budget == 0u64 { return }
+                efc_walk(subject, idx, eb, guard_base, alias_base, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+                guards.truncate(sg); aliases.truncate(sa)
+                efc_apply_guards(mut guards, gb)
+                efc_apply_aliases(mut aliases, ab)
+            }
+            let names: Vec<str> = []
+            if !lint_collect_pat_names(subject.def.pats, pattern, 0u64, mut budget, mut names) { budget = 0u64; return }
+            let saved_g = guards.len(); let saved_a = aliases.len()
+            let g_undo: Vec<u64> = []; let a_undo: Vec<u64> = []
+            for nm in move names {
+                efc_shadow_local(exprs, nm, mut guards, mut aliases, mut g_undo, mut a_undo, mut budget)
+                efc_push_alias(mut aliases, move nm, EfcAliasKind.Shadow, value)
+            }
+            efc_walk(subject, idx, body, guard_base, alias_base, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+            guards.truncate(saved_g); aliases.truncate(saved_a)
+            efc_unshadow(mut guards, g_undo, mut aliases, a_undo)
+        }
+        std.meta.ExprNode.If { cond, then_branch, else_branch } => {
+            efc_walk(subject, idx, cond, guard_base, alias_base, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+            if budget == 0u64 { return }
+            let sg = guards.len(); let sa = aliases.len()
+            let gb = efc_snap_guards(guards, sg, mut budget)
+            let ab = efc_snap_aliases(aliases, sa, mut budget)
+            if budget == 0u64 { return }
+            let then_ex = efc_always_exits(exprs, then_branch, 0u64)
+            let else_ex = efc_always_exits(exprs, else_branch, 0u64)
+
+            efc_push_guard(subject, idx, cond, true, sa, mut guards, mut budget)
+            let then_g_end = guards.len()
+            efc_walk(subject, idx, then_branch, guard_base, alias_base, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+            let gt = efc_snap_guards(guards, then_g_end, mut budget)
+            let at = efc_snap_aliases(aliases, sa, mut budget)
+            guards.truncate(sg); aliases.truncate(sa)
+            if budget == 0u64 { return }
+
+            efc_apply_guards(mut guards, gb)
+            efc_apply_aliases(mut aliases, ab)
+            efc_push_guard(subject, idx, cond, false, sa, mut guards, mut budget)
+            let else_g_end = guards.len()
+            efc_walk(subject, idx, else_branch, guard_base, alias_base, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+            guards.truncate(else_g_end); aliases.truncate(sa)
+
+            if then_ex && !else_ex {
+                if !keep_exit_guards { guards.truncate(sg) }
+            } else if else_ex && !then_ex {
+                guards.truncate(sg)
+                efc_apply_aliases(mut aliases, at)
+                for k in 0..sg { guards[k].live = gt[k] }
+                if keep_exit_guards && then_g_end > sg {
+                    efc_push_guard(subject, idx, cond, true, sa, mut guards, mut budget)
+                    let limit = if guards.len() < gt.len() { guards.len() } else { gt.len() }
+                    let k = sg
+                    while k < limit { guards[k].live = gt[k]; k += 1u64 }
+                }
+            } else {
+                guards.truncate(sg)
+                for k in 0..sg { guards[k].live = gt[k] && guards[k].live }
+                for k in 0..sa { aliases[k].live = at[k] && aliases[k].live }
+            }
+        }
+        std.meta.ExprNode.Match { scrutinee, arms } => {
+            efc_walk(subject, idx, scrutinee, guard_base, alias_base, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+            if budget == 0u64 { return }
+            efc_walk_arms(subject, idx, scrutinee, arms, guard_base, alias_base, depth + 1u64, mut guards, mut aliases, mut budget, mut out)
+        }
+        std.meta.ExprNode.Try { body: head, arms, .. } => {
+            let sg = guards.len(); let sa = aliases.len()
+            efc_walk(subject, idx, head, guard_base, alias_base, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+            guards.truncate(sg); aliases.truncate(sa)
+            // Fold all writes inside `head` (including branches that `fail`) so catch handlers and
+            // post-`try` code never observe a stale pre-failure guard or alias.
+            efc_kill_all_writes(subject, idx, head, mut guards, mut aliases, 0u64, mut budget)
+            if budget == 0u64 { return }
+            efc_walk_arms(subject, idx, head, arms, guard_base, alias_base, depth + 1u64, mut guards, mut aliases, mut budget, mut out)
+        }
+        std.meta.ExprNode.TailLoop { inits, body } => {
+            let sa = aliases.len()
+            for init in inits {
+                if budget == 0u64 { break () }
+                efc_walk(subject, idx, init.value, guard_base, alias_base, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+                efc_push_shadow(mut aliases, init.name, init.value)
+            }
+            if budget > 0u64 {
+                efc_walk(subject, idx, body, guards.len(), aliases.len(), depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+                // Also fold writes on `break`/`continue` paths back into outer guards/aliases.
+                efc_kill_all_writes(subject, idx, body, mut guards, mut aliases, 0u64, mut budget)
+            }
+            aliases.truncate(sa)
+        }
+        std.meta.ExprNode.For { each } => {
+            efc_walk_source(subject, idx, each.source, guard_base, alias_base, depth + 1u64, mut guards, mut aliases, mut budget, mut out)
+            if budget == 0u64 { return }
+            let sa = aliases.len()
+            if !efc_push_pat_shadows(subject.def.pats, each.binder, e, mut aliases, mut budget) { budget = 0u64; return }
+            efc_walk(subject, idx, each.body, guards.len(), aliases.len(), depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+            efc_kill_all_writes(subject, idx, each.body, mut guards, mut aliases, 0u64, mut budget)
+            aliases.truncate(sa)
+            if budget > 0u64 {
+                if each.else_body is Option.Some(eb) {
+                    efc_walk(subject, idx, eb, guard_base, alias_base, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+                }
+            }
+        }
+        std.meta.ExprNode.List { items, clause: Option.Some(cl) } => {
+            for item in items {
+                if budget == 0u64 { return }
+                efc_walk_list_item(subject, idx, item, guard_base, alias_base, depth + 1u64, mut guards, mut aliases, mut budget, mut out)
+            }
+            efc_walk_source(subject, idx, cl.source, guard_base, alias_base, depth + 1u64, mut guards, mut aliases, mut budget, mut out)
+            if budget == 0u64 { return }
+            let sg = guards.len(); let sa = aliases.len()
+            efc_push_shadow(mut aliases, cl.binder, e)
+            let gb = guards.len(); let ab = aliases.len()
+            if cl.filter is Option.Some(flt) {
+                efc_walk(subject, idx, flt, gb, ab, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+                efc_kill_all_writes(subject, idx, flt, mut guards, mut aliases, 0u64, mut budget)
+            }
+            if budget > 0u64 {
+                efc_walk_list_item(subject, idx, cl.body, gb, ab, depth + 1u64, mut guards, mut aliases, mut budget, mut out)
+                efc_kill_list_item(subject, idx, cl.body, mut guards, mut aliases, 0u64, mut budget)
+            }
+            guards.truncate(sg); aliases.truncate(sa)
+        }
+        std.meta.ExprNode.Defer { action, body } => {
+            let sg = guards.len(); let sa = aliases.len()
+            efc_walk(subject, idx, body, guard_base, alias_base, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+            guards.truncate(sg); aliases.truncate(sa)
+            if budget == 0u64 { return }
+            let gb = efc_snap_guards(guards, sg, mut budget)
+            let ab = efc_snap_aliases(aliases, sa, mut budget)
+            if budget == 0u64 { return }
+            // `defer` runs on both normal and early exits, so fold exiting-branch writes before `action`.
+            efc_kill_all_writes(subject, idx, body, mut guards, mut aliases, 0u64, mut budget)
+            if budget > 0u64 {
+                efc_walk(subject, idx, action, guard_base, alias_base, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+                guards.truncate(sg); aliases.truncate(sa)
+            }
+            efc_apply_guards(mut guards, gb)
+            efc_apply_aliases(mut aliases, ab)
+            if budget > 0u64 {
+                efc_kill_all_writes(subject, idx, action, mut guards, mut aliases, 0u64, mut budget)
+            }
+        }
+        std.meta.ExprNode.Errdefer { action, body } => {
+            let sg = guards.len(); let sa = aliases.len()
+            efc_walk(subject, idx, body, guard_base, alias_base, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+            guards.truncate(sg); aliases.truncate(sa)
+            if budget == 0u64 { return }
+            let post_g = efc_snap_guards(guards, sg, mut budget)
+            let post_a = efc_snap_aliases(aliases, sa, mut budget)
+            if budget == 0u64 { return }
+            // Fold all writes in `body` (including pre-fail and inner `defer` writes) on top of
+            // `post_g`/`post_a` before walking `action`, then restore normal-exit `post_g`/`post_a`.
+            efc_kill_all_writes(subject, idx, body, mut guards, mut aliases, 0u64, mut budget)
+            if budget > 0u64 {
+                efc_walk(subject, idx, action, guard_base, alias_base, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+                guards.truncate(sg); aliases.truncate(sa)
+            }
+            efc_apply_guards(mut guards, post_g)
+            efc_apply_aliases(mut aliases, post_a)
+        }
+        std.meta.ExprNode.Closure { closure } => {
+            // Closures may run later under arbitrary state, so snapshot outer liveness instead of
+            // assuming the closure executes immediately here.
+            let sg = guards.len(); let sa = aliases.len()
+            let gb = efc_snap_guards(guards, sg, mut budget)
+            let ab = efc_snap_aliases(aliases, sa, mut budget)
+            if budget == 0u64 { return }
+            efc_walk(subject, idx, closure.body, sg, sa, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+            guards.truncate(sg); aliases.truncate(sa)
+            efc_apply_guards(mut guards, gb)
+            efc_apply_aliases(mut aliases, ab)
+        }
+        node => {
+            let kids: Vec<u32> = []
+            blood.push_expr_children(mut kids, node)
+            for k in kids {
+                if budget == 0u64 { break () }
+                efc_walk(subject, idx, std.meta.Expr { id: k.to_u64() }, guard_base, alias_base, depth + 1u64, false, mut guards, mut aliases, mut budget, mut out)
+            }
+        }
+    }
+}

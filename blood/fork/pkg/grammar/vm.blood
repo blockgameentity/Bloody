@@ -1,0 +1,622 @@
+/// Zero-allocation bytecode VM, O(1) Dynamic-Horizon counter-automaton fast paths,
+/// On-the-Fly JSON-Escape UTF-8 Transducer, multi-state fork execution, per-Matcher
+/// preallocated ring rollback & 64-slot mask memoization (`CompiledGrammar` 100% immutable!).
+/// Pure safe Blood: no unchecked blocks, no implicit copies, no capabilities.
+namespace grammar;
+
+priv const DEDUP_INACTIVE: u32 = 0xffff_ffffu32;
+priv const DEDUP_HASH_THRESHOLD: u64 = 8u64;
+
+@inline
+priv fn next_compact_watermark(live: u64) -> u64 {
+    let doubled: u64 = if live >= 0x8000_0000_0000_0000u64 {
+        0xffff_ffff_ffff_ffffu64
+    } else {
+        live * 2u64
+    };
+    if doubled > COMPACT_WATERMARK_MIN { doubled } else { COMPACT_WATERMARK_MIN }
+}
+
+@inline
+priv fn is_stop_for_matcher(v: VocabIndex, m: Matcher, tu: u64) -> bool {
+    if m.has_override_stops {
+        m.override_is_stop[tu] != 0u8
+    } else {
+        v.is_stop[tu] != 0u8
+    }
+}
+
+priv fn accept_token_state_det(
+    v: VocabIndex,
+    g: CompiledGrammar,
+    m: Matcher,
+    mut ar: VmArena,
+    st_in: MachineState,
+    token_id: i32,
+) -> Option<MachineState> {
+    if token_id < 0i32 { return .None };
+    let tid: u32 = token_id.to_u32();
+    if tid >= v.n_tokens || st_in.terminated { return .None };
+    if st_in.trig != 0u16 {
+        let next_trig: i32 = trig_step_token(m, st_in.trig, token_id);
+        if next_trig < 0i32 { return .None };
+        if next_trig == TRIG_OFF.to_i32() {
+            let ns: MachineState = m.init;
+            ns.trig = TRIG_OFF;
+            return .Some(ns)
+        };
+        let ns: MachineState = st_in;
+        ns.trig = next_trig.to_u16();
+        return .Some(ns)
+    };
+    let tu: u64 = tid.to_u64();
+    if is_stop_for_matcher(v, m, tu) {
+        let fm: u64 = ar.frames.len();
+        let eof_ok: bool = can_eof_det(g, mut ar, st_in);
+        truncate_frames(mut ar, fm);
+        if ar.limit_hit || !eof_ok { return .None };
+        let done: MachineState = st_in;
+        done.terminated = true;
+        return .Some(done)
+    };
+    if v.is_special[tu] != 0u8 {
+        return .None
+    };
+
+    let inst0: Inst = g.insts[st_in.pc.to_u64()];
+    if inst0 is .TagDispatch { td_id, .. } && st_in.sub == 0u32 && st_in.utf8_state == 0u8 && g.tds[td_id.to_u64()].all_lt && v.dialect == g.dialect {
+        if (v.free_no_lt[tu >> 5u64] & (1u32 << (tu & 31u64).to_u32())) != 0u32 {
+            return .Some(st_in)
+        };
+    };
+
+    let s: u64 = v.offsets[tu].to_u64();
+    let e: u64 = v.offsets[tu + 1u64].to_u64();
+    if e <= s { return .None };
+    let cur: MachineState = st_in;
+    let i: u64 = s;
+    while i < e {
+        match step_byte_det(g, mut ar, cur, v.data[i]) {
+            .Some(ns) => { cur = ns; }
+            .None => { return .None }
+        };
+        i += 1u64;
+    };
+    if m.terminate_without_stop {
+        let fm: u64 = ar.frames.len();
+        let eof_ok: bool = can_eof_det(g, mut ar, cur);
+        truncate_frames(mut ar, fm);
+        if ar.limit_hit { return .None };
+        if eof_ok { cur.terminated = true; };
+    };
+    .Some(cur)
+}
+
+@inline(always)
+priv fn hist_advance(mut m: Matcher, slot: u64) {
+    m.hist_head = ((slot + 1u64) & (HIST_CAP - 1u64)).to_u32();
+    if m.hist_len < HIST_CAP.to_u32() { m.hist_len += 1u32; };
+}
+
+@inline
+priv fn finish_ring_hist_multi_entry(mut m: Matcher, slot: u64, off: u32, cnt: u64, cur: MachineState) {
+    m.ring_set_off[slot] = off;
+    m.ring_set_cnt[slot] = cnt.to_u32();
+    m.ring_set_trig[slot] = cur.trig;
+    m.ring_set_term[slot] = if cur.terminated { 1u8 } else { 0u8 };
+    hist_advance(mut m, slot);
+    compact_ring_set_if_needed(mut m);
+}
+
+@inline
+priv fn push_ring_hist_det(mut m: Matcher, prev: MachineState) {
+    if m.ring_hist.len() != HIST_CAP { ensure_ring_hist_det(mut m); };
+    let slot: u64 = m.hist_head.to_u64();
+    m.ring_hist[slot] = prev;
+    hist_advance(mut m, slot);
+}
+
+priv fn compact_ring_set_if_needed(mut m: Matcher) {
+    if m.ring_set_items.len() <= m.ring_set_compact_at { return };
+    let hlen: u64 = m.hist_len.to_u64();
+    let head: u64 = m.hist_head.to_u64();
+    let old_items: Vec<MachineState> = std.mem.take(mut m.ring_set_items);
+    for k in 0..hlen {
+        let slot: u64 = (head + HIST_CAP - hlen + k) & (HIST_CAP - 1u64);
+        let old_off: u64 = m.ring_set_off[slot].to_u64();
+        let cnt: u64 = m.ring_set_cnt[slot].to_u64();
+        let new_off: u32 = m.ring_set_items.len().to_u32();
+        for j in 0..cnt {
+            m.ring_set_items.push(old_items[old_off + j]);
+        };
+        m.ring_set_off[slot] = new_off;
+    };
+    m.ring_set_compact_at = next_compact_watermark(m.ring_set_items.len());
+}
+
+priv fn push_ring_hist_multi(mut m: Matcher) {
+    if m.ring_set_off.len() != HIST_CAP { ensure_ring_hist_multi(mut m); };
+    let slot: u64 = m.hist_head.to_u64();
+    let cnt: u64 = m.cur_set.len();
+    let off: u32 = m.ring_set_items.len().to_u32();
+    for i in 0..cnt {
+        let st: MachineState = m.cur_set[i];
+        m.ring_set_items.push(st);
+    };
+    let cur: MachineState = m.cur;
+    finish_ring_hist_multi_entry(mut m, slot, off, cnt, cur);
+}
+
+priv fn matcher_accept_token_det(v: VocabIndex, g: CompiledGrammar, mut m: Matcher, token_id: i32, record_hist: bool) -> i32 {
+    let prev: MachineState = m.cur;
+    let ar: VmArena = m.arena;
+    m.arena = empty_vm_arena();
+    ar.limit_hit = false;
+    let fmark: u64 = ar.frames.len();
+    let res: Option<MachineState> = accept_token_state_det(v, g, m, mut ar, prev, token_id);
+    let hit: bool = ar.limit_hit;
+    if !hit {
+        if res is .Some(ns) {
+            m.arena = move ar;
+            if record_hist { push_ring_hist_det(mut m, prev); };
+            m.cur = ns;
+            bump_state_gen(mut m);
+            if record_hist { compact_frames_if_needed(mut m); };
+            return 1i32
+        };
+    };
+    truncate_frames(mut ar, fmark);
+    m.arena = move ar;
+    if hit { ERR_LIMIT } else { 0i32 }
+}
+
+priv fn matcher_accept_token_ex(
+    v: VocabIndex,
+    g: CompiledGrammar,
+    mut m: Matcher,
+    token_id: i32,
+    record_hist: bool,
+) -> i32 {
+    if !g.has_forks {
+        return matcher_accept_token_det(v, g, mut m, token_id, record_hist)
+    };
+
+    if m.cur.trig != 0u16 {
+        if token_id < 0i32 { return 0i32 };
+        let fid: u32 = token_id.to_u32();
+        if fid >= v.n_tokens { return 0i32 };
+        let next_trig: i32 = trig_step_token(m, m.cur.trig, token_id);
+        if next_trig < 0i32 { return 0i32 };
+        if record_hist { push_ring_hist_multi(mut m); };
+        m.cur.trig = next_trig.to_u16();
+        if next_trig == TRIG_OFF.to_i32() {
+            m.cur.terminated = m.init.terminated;
+            m.cur_set.clear();
+            for i in 0..m.init_set.len() { m.cur_set.push(m.init_set[i]); };
+        };
+        bump_state_gen(mut m);
+        return 1i32
+    };
+
+    if token_id < 0i32 || m.cur.terminated { return 0i32 };
+    let tid: u32 = token_id.to_u32();
+    if tid >= v.n_tokens { return 0i32 };
+    let tu: u64 = tid.to_u64();
+
+    if is_stop_for_matcher(v, m, tu) {
+        let eof_rc: i32 = matcher_is_complete_once(g, mut m);
+        if eof_rc < 0i32 { return eof_rc };
+        if eof_rc == 0i32 { return 0i32 };
+        if record_hist { push_ring_hist_multi(mut m); };
+        m.cur.terminated = true;
+        bump_state_gen(mut m);
+        return 1i32
+    };
+    if v.is_special[tu] != 0u8 { return 0i32 };
+
+    if m.cur_set.len() == 1u64 {
+        let s0: MachineState = m.cur_set[0];
+        let inst0: Inst = g.insts[s0.pc.to_u64()];
+        if inst0 is .TagDispatch { td_id, .. } && s0.sub == 0u32 && s0.utf8_state == 0u8 && g.tds[td_id.to_u64()].all_lt && v.dialect == g.dialect {
+            if (v.free_no_lt[tu >> 5u64] & (1u32 << (tu & 31u64).to_u32())) != 0u32 {
+                if record_hist { push_ring_hist_multi(mut m); };
+                return 1i32
+            };
+        };
+    };
+
+    let s: u64 = v.offsets[tu].to_u64();
+    let e: u64 = v.offsets[tu + 1u64].to_u64();
+    if e <= s { return 0i32 };
+
+    accept_bytes_multi(g, mut m, v.data.view_of()[s..e], record_hist)
+}
+
+priv fn accept_bytes_multi(g: CompiledGrammar, mut m: Matcher, bytes: [u8], record_hist: bool) -> i32 {
+    let ar: VmArena = m.arena;
+    m.arena = empty_vm_arena();
+    ar.limit_hit = false;
+    let fmark: u64 = ar.frames.len();
+    let cur_tmp: Vec<MachineState> = m.cur_scratch;
+    m.cur_scratch = [];
+    let nxt_tmp: Vec<MachineState> = m.nxt_scratch;
+    m.nxt_scratch = [];
+    cur_tmp.clear();
+    nxt_tmp.clear();
+    for i in 0..m.cur_set.len() { cur_tmp.push(m.cur_set[i]); };
+    let ok: bool = for bi in 0..bytes.len {
+        nxt_tmp.clear();
+        ar.dedup_len = DEDUP_INACTIVE;
+        let ch: u8 = bytes[bi];
+        for si in 0..cur_tmp.len() {
+            step_byte_multi(g, mut ar, cur_tmp[si], ch, mut nxt_tmp);
+            if ar.limit_hit { break };
+        };
+        if ar.limit_hit || nxt_tmp.len() == 0u64 { break false };
+        std.mem.swap<Vec<MachineState>>(mut cur_tmp, mut nxt_tmp);
+    } else { true };
+    let any_eof: bool = false;
+    if ok && m.terminate_without_stop {
+        let fm_e: u64 = ar.frames.len();
+        for i in 0..cur_tmp.len() {
+            if can_eof_single(g, mut ar, cur_tmp[i]) { any_eof = true; break };
+            if ar.limit_hit { ok = false; break };
+        };
+        truncate_frames(mut ar, fm_e);
+    };
+    let hit: bool = ar.limit_hit;
+    if !ok || hit {
+        truncate_frames(mut ar, fmark);
+        m.arena = move ar;
+        m.cur_scratch = move cur_tmp;
+        m.nxt_scratch = move nxt_tmp;
+        return if hit { ERR_LIMIT } else { 0i32 }
+    };
+    m.arena = move ar;
+    if record_hist { push_ring_hist_multi(mut m); };
+    m.cur_set.clear();
+    for i in 0..cur_tmp.len() { m.cur_set.push(cur_tmp[i]); };
+    if any_eof { m.cur.terminated = true; };
+    bump_state_gen(mut m);
+    m.cur_scratch = move cur_tmp;
+    m.nxt_scratch = move nxt_tmp;
+    if record_hist { compact_frames_if_needed(mut m); };
+    1i32
+}
+priv fn matcher_accept_token_impl(v: VocabIndex, g: CompiledGrammar, mut m: Matcher, token_id: i32) -> i32 {
+    let rc: i32 = matcher_accept_token_ex(v, g, mut m, token_id, true);
+    if rc == ERR_LIMIT && reclaim_deferred_frames(mut m) {
+        return matcher_accept_token_ex(v, g, mut m, token_id, true)
+    };
+    rc
+}
+
+priv fn matcher_accept_token_no_hist(v: VocabIndex, g: CompiledGrammar, mut m: Matcher, token_id: i32) -> i32 {
+    matcher_accept_token_ex(v, g, mut m, token_id, false)
+}
+
+priv fn commit_deferred_accept(g: CompiledGrammar, mut m: Matcher, saved_cur: MachineState, saved_set: [MachineState]) {
+    if !g.has_forks {
+        push_ring_hist_det(mut m, saved_cur);
+    } else {
+        if m.ring_set_off.len() != HIST_CAP { ensure_ring_hist_multi(mut m); };
+        let slot: u64 = m.hist_head.to_u64();
+        let cnt: u64 = saved_set.len();
+        let off: u32 = m.ring_set_items.len().to_u32();
+        for i in 0..cnt {
+            m.ring_set_items.push(saved_set[i]);
+        };
+        finish_ring_hist_multi_entry(mut m, slot, off, cnt, saved_cur);
+    };
+    compact_frames_if_needed(mut m);
+}
+
+priv fn restore_matcher_snapshot(g: CompiledGrammar, mut m: Matcher, saved_cur: MachineState, saved_set: [MachineState], fmark: u64) {
+    m.cur = saved_cur;
+    if g.has_forks {
+        m.cur_set.clear();
+        for i in 0..saved_set.len() { m.cur_set.push(saved_set[i]); };
+    };
+    truncate_frames(mut m.arena, fmark);
+}
+
+priv fn abort_deferred_accept(g: CompiledGrammar, mut m: Matcher, saved_cur: MachineState, saved_set: [MachineState], fmark: u64) {
+    restore_matcher_snapshot(g, mut m, saved_cur, saved_set, fmark);
+    m.arena.limit_hit = false;
+    invalidate_matcher_memos(mut m);
+}
+
+priv fn matcher_accept_bytes_once(g: CompiledGrammar, mut m: Matcher, bytes: [u8]) -> i32 {
+    if m.cur.terminated { return 0i32 };
+    if m.cur.trig >= TRIG_FORCED_BASE {
+        return ERR_ARGS
+    };
+    if m.cur.trig != 0u16 || bytes.len == 0u64 {
+        if !g.has_forks { push_ring_hist_det(mut m, m.cur); }
+        else { push_ring_hist_multi(mut m); };
+        return 1i32
+    };
+
+    if !g.has_forks {
+        let ar: VmArena = m.arena;
+        m.arena = empty_vm_arena();
+        ar.limit_hit = false;
+        let fmark: u64 = ar.frames.len();
+        let prev: MachineState = m.cur;
+        let cur: MachineState = prev;
+        let ok: bool = for i in 0..bytes.len {
+            match step_byte_det(g, mut ar, cur, bytes[i]) {
+                .Some(ns) => { cur = ns; }
+                .None => { break false }
+            };
+        } else { true };
+        if ok && m.terminate_without_stop {
+            let fm_e: u64 = ar.frames.len();
+            let eof_ok: bool = can_eof_det(g, mut ar, cur);
+            truncate_frames(mut ar, fm_e);
+            if ar.limit_hit { ok = false; } else if eof_ok { cur.terminated = true; };
+        };
+        let hit: bool = ar.limit_hit;
+        if !ok || hit {
+            truncate_frames(mut ar, fmark);
+            m.arena = move ar;
+            return if hit { ERR_LIMIT } else { 0i32 }
+        };
+        m.arena = move ar;
+        push_ring_hist_det(mut m, prev);
+        m.cur = cur;
+        bump_state_gen(mut m);
+        compact_frames_if_needed(mut m);
+        return 1i32
+    };
+
+    accept_bytes_multi(g, mut m, bytes, true)
+}
+
+priv fn matcher_accept_bytes_impl(g: CompiledGrammar, mut m: Matcher, bytes: [u8]) -> i32 {
+    let rc: i32 = matcher_accept_bytes_once(g, mut m, bytes);
+    if rc == ERR_LIMIT && reclaim_deferred_frames(mut m) {
+        return matcher_accept_bytes_once(g, mut m, bytes)
+    };
+    rc
+}
+
+priv fn matcher_rollback_det(mut m: Matcher, num_tokens: u32) -> i32 {
+    if num_tokens == 0u32 { return 0i32 };
+    if num_tokens > m.hist_len || m.ring_hist.len() < HIST_CAP { return ERR_ARGS };
+    let target_slot: u64 = (m.hist_head.to_u64() + HIST_CAP - num_tokens.to_u64()) & (HIST_CAP - 1u64);
+    m.cur = m.ring_hist[target_slot];
+    m.hist_head = target_slot.to_u32();
+    m.hist_len -= num_tokens;
+    bump_state_gen(mut m);
+    0i32
+}
+
+priv fn matcher_rollback_impl(g: CompiledGrammar, mut m: Matcher, num_tokens: u32) -> i32 {
+    if num_tokens == 0u32 { return 0i32 };
+    if !g.has_forks {
+        return matcher_rollback_det(mut m, num_tokens)
+    };
+    if num_tokens > m.hist_len || m.ring_set_off.len() < HIST_CAP { return ERR_ARGS };
+    let target_slot: u64 = (m.hist_head.to_u64() + HIST_CAP - num_tokens.to_u64()) & (HIST_CAP - 1u64);
+    let off: u64 = m.ring_set_off[target_slot].to_u64();
+    let cnt: u64 = m.ring_set_cnt[target_slot].to_u64();
+    m.cur.terminated = m.ring_set_term[target_slot] != 0u8;
+    m.cur.trig = m.ring_set_trig[target_slot];
+    m.cur_set.clear();
+    for i in 0..cnt {
+        m.cur_set.push(m.ring_set_items[off + i]);
+    };
+    m.hist_head = target_slot.to_u32();
+    m.hist_len -= num_tokens;
+    m.ring_set_items.truncate(off)
+    let next_rs: u64 = next_compact_watermark(m.ring_set_items.len());
+    if next_rs < m.ring_set_compact_at {
+        m.ring_set_compact_at = next_rs;
+    };
+    bump_state_gen(mut m);
+    0i32
+}
+
+/// Returns `1` if the matcher currently has a valid completion (EOF closure, including nullable
+/// branches), `0` if not, or `ERR_LIMIT` if a VM safety budget is exhausted.
+priv fn matcher_is_complete_once(g: CompiledGrammar, mut m: Matcher) -> i32 {
+    if m.cur.trig != 0u16 { return 0i32 };
+    if m.cur.terminated { return 1i32 };
+    let ar: VmArena = m.arena;
+    m.arena = empty_vm_arena();
+    ar.limit_hit = false;
+    let fmark: u64 = ar.frames.len();
+    let found: bool = if !g.has_forks {
+        can_eof_det(g, mut ar, m.cur)
+    } else {
+        for i in 0..m.cur_set.len() {
+            if can_eof_single(g, mut ar, m.cur_set[i]) { break true };
+            if ar.limit_hit { break false };
+        } else { false }
+    };
+    let hit: bool = ar.limit_hit;
+    truncate_frames(mut ar, fmark);
+    m.arena = move ar;
+    if hit { ERR_LIMIT } else if found { 1i32 } else { 0i32 }
+}
+
+priv fn matcher_is_complete_impl(g: CompiledGrammar, mut m: Matcher) -> i32 {
+    let rc: i32 = matcher_is_complete_once(g, mut m);
+    if rc == ERR_LIMIT && reclaim_deferred_frames(mut m) {
+        return matcher_is_complete_once(g, mut m)
+    };
+    rc
+}
+
+/// DOMINO opportunistic single-token fast probe (leaves matcher state and stack arena unchanged).
+priv fn matcher_probe_token_once(v: VocabIndex, g: CompiledGrammar, mut m: Matcher, token_id: i32) -> i32 {
+    if !g.has_forks {
+        let ar: VmArena = m.arena;
+        m.arena = empty_vm_arena();
+        ar.limit_hit = false;
+        let fmark: u64 = ar.frames.len();
+        let ok: bool = accept_token_state_det(v, g, m, mut ar, m.cur, token_id) is .Some(_);
+        let hit: bool = ar.limit_hit;
+        truncate_frames(mut ar, fmark);
+        m.arena = move ar;
+        return if hit { ERR_LIMIT } else if ok { 1i32 } else { 0i32 }
+    };
+    if m.cur.trig != 0u16 {
+        if token_id < 0i32 { return 0i32 };
+        let fid: u32 = token_id.to_u32();
+        if fid >= v.n_tokens { return 0i32 };
+        return if trig_step_token(m, m.cur.trig, token_id) >= 0i32 { 1i32 } else { 0i32 }
+    };
+    if token_id < 0i32 || m.cur.terminated { return 0i32 };
+    let tid: u32 = token_id.to_u32();
+    if tid >= v.n_tokens { return 0i32 };
+    let tu: u64 = tid.to_u64();
+    if is_stop_for_matcher(v, m, tu) {
+        return matcher_is_complete_once(g, mut m)
+    };
+    if v.is_special[tu] != 0u8 { return 0i32 };
+    if m.cur_set.len() == 1u64 {
+        let s0: MachineState = m.cur_set[0];
+        let inst0: Inst = g.insts[s0.pc.to_u64()];
+        if inst0 is .TagDispatch { td_id, .. } && s0.sub == 0u32 && s0.utf8_state == 0u8 && g.tds[td_id.to_u64()].all_lt && v.dialect == g.dialect {
+            if (v.free_no_lt[tu >> 5u64] & (1u32 << (tu & 31u64).to_u32())) != 0u32 { return 1i32 };
+        };
+    };
+    let s: u64 = v.offsets[tu].to_u64();
+    let e: u64 = v.offsets[tu + 1u64].to_u64();
+    if e <= s { return 0i32 };
+    let ar: VmArena = m.arena;
+    m.arena = empty_vm_arena();
+    ar.limit_hit = false;
+    let fmark: u64 = ar.frames.len();
+    let ok: bool = step_bytes_multi_ok(g, mut ar, m.cur_set.view_of(), v.data.view_of(), s, e);
+    let hit: bool = ar.limit_hit;
+    truncate_frames(mut ar, fmark);
+    m.arena = move ar;
+    if hit { ERR_LIMIT } else if ok { 1i32 } else { 0i32 }
+}
+
+priv fn matcher_probe_token_impl(v: VocabIndex, g: CompiledGrammar, mut m: Matcher, token_id: i32) -> i32 {
+    let rc: i32 = matcher_probe_token_once(v, g, mut m, token_id);
+    if rc == ERR_LIMIT && reclaim_deferred_frames(mut m) {
+        return matcher_probe_token_once(v, g, mut m, token_id)
+    };
+    rc
+}
+
+/// Forced-prefix lookahead (restores temporary stack frames on exit).
+priv fn matcher_find_jump_forward_once(g: CompiledGrammar, mut m: Matcher, mut out_bytes: [u8]) -> i32 {
+    if m.cur.terminated || m.cur.trig != 0u16 || out_bytes.len == 0u64 { return 0i32 };
+    let ar: VmArena = m.arena;
+    m.arena = empty_vm_arena();
+    ar.limit_hit = false;
+    let fmark: u64 = ar.frames.len();
+    let written: u64 = 0u64;
+
+    if !g.has_forks {
+        let st: MachineState = m.cur;
+        while written < out_bytes.len {
+            let fm_e: u64 = ar.frames.len();
+            let eof_now: bool = can_eof_det(g, mut ar, st);
+            truncate_frames(mut ar, fm_e);
+            if ar.limit_hit || eof_now { break };
+            let inst: Inst = g.insts[st.pc.to_u64()];
+            if inst is .Lit { off, len, next } {
+                let rem: u64 = (len - st.sub).to_u64();
+                let take: u64 = if written + rem <= out_bytes.len { rem } else { out_bytes.len - written };
+                for k in 0..take {
+                    out_bytes[written + k] = g.lits[off.to_u64() + st.sub.to_u64() + k];
+                };
+                written += take;
+                if take < rem {
+                    st.sub = st.sub + take.to_u32();
+                    break
+                };
+                st.pc = next;
+                st.sub = 0u32;
+                if !normalize_eps_det(g, mut ar, mut st) || ar.limit_hit { break };
+            } else {
+                let count: u32 = 0u32;
+                let only_b: u8 = 0u8;
+                let only_ns: MachineState = st;
+                for ch_u in 0..256u64 {
+                    if step_byte_det(g, mut ar, st, ch_u.to_u8()) is .Some(ns) {
+                        count += 1u32;
+                        only_b = ch_u.to_u8();
+                        only_ns = ns;
+                        if count > 1u32 { break };
+                    };
+                    if ar.limit_hit { break };
+                };
+                if ar.limit_hit || count != 1u32 { break };
+                out_bytes[written] = only_b;
+                written += 1u64;
+                st = only_ns;
+            };
+        };
+        let hit: bool = ar.limit_hit;
+        truncate_frames(mut ar, fmark);
+        m.arena = move ar;
+        return if hit { ERR_LIMIT } else { written.to_i32() }
+    };
+
+    let cur_tmp: Vec<MachineState> = m.cur_scratch;
+    m.cur_scratch = [];
+    let probe_set: Vec<MachineState> = m.nxt_scratch;
+    m.nxt_scratch = [];
+    let best_set: Vec<MachineState> = m.step_scratch;
+    m.step_scratch = [];
+    cur_tmp.clear();
+    for i in 0..m.cur_set.len() { cur_tmp.push(m.cur_set[i]); };
+
+    while written < out_bytes.len {
+        let fm_e: u64 = ar.frames.len();
+        let any_eof: bool = for i in 0..cur_tmp.len() {
+            if can_eof_single(g, mut ar, cur_tmp[i]) { break true };
+            if ar.limit_hit { break false };
+        } else { false };
+        truncate_frames(mut ar, fm_e);
+        if ar.limit_hit || any_eof { break };
+
+        let count: u32 = 0u32;
+        let only_b: u8 = 0u8;
+        best_set.clear();
+        for ch_u in 0..256u64 {
+            probe_set.clear();
+            ar.dedup_len = DEDUP_INACTIVE;
+            let cb: u8 = ch_u.to_u8();
+            for si in 0..cur_tmp.len() {
+                step_byte_multi(g, mut ar, cur_tmp[si], cb, mut probe_set);
+                if ar.limit_hit { break };
+            };
+            if ar.limit_hit { break };
+            if probe_set.len() > 0u64 {
+                count += 1u32;
+                if count > 1u32 { break };
+                only_b = cb;
+                for pi in 0..probe_set.len() { best_set.push(probe_set[pi]); };
+            };
+        };
+        if ar.limit_hit || count != 1u32 { break };
+        out_bytes[written] = only_b;
+        written += 1u64;
+        cur_tmp.clear();
+        for bi in 0..best_set.len() { cur_tmp.push(best_set[bi]); };
+    };
+    let hit: bool = ar.limit_hit;
+    truncate_frames(mut ar, fmark);
+    m.arena = move ar;
+    m.cur_scratch = move cur_tmp;
+    m.nxt_scratch = move probe_set;
+    m.step_scratch = move best_set;
+    if hit { ERR_LIMIT } else { written.to_i32() }
+}
+
+priv fn matcher_find_jump_forward_impl(g: CompiledGrammar, mut m: Matcher, mut out_bytes: [u8]) -> i32 {
+    let rc: i32 = matcher_find_jump_forward_once(g, mut m, mut out_bytes);
+    if rc == ERR_LIMIT && reclaim_deferred_frames(mut m) {
+        return matcher_find_jump_forward_once(g, mut m, mut out_bytes)
+    };
+    rc
+}

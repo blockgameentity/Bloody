@@ -1,0 +1,536 @@
+/// Primary 64-bit radix key encoding for bytes, folded/LUT text, numbers, and human sizes.
+namespace bsort
+
+/// Returns whether equal packed words `key` prove two records have equal keys under `plan`.
+@inline
+priv fn rdx_key_exact(key: u64, plan: Primary) -> bool {
+    let raw: u64 = rdx_reverse(key, plan.spec.flags.reverse)
+    match plan.spec.flags.mode {
+        .Byte => plan.no_nul && (plan.all_le8 || (raw & 0xFFu64) == 0u64),
+        .Numeric => (raw & 1u64) == 0u64,
+        .HumanNumeric => (raw & 1u64) == 0u64,
+        .Month => true,
+        _ => false,
+    }
+}
+
+@inline
+priv fn rdx_span(line: [u8], plan: Primary) -> [u8] {
+    if plan.whole {
+        return if plan.spec.flags.ignore_blanks_start { key_skip_leading_blanks(line) } else { line }
+    }
+    let span = if plan.sep is .Some(sep) && plan.sep_field {
+        key_extract_sep_field(line, 0, line.len, plan.spec.start_field, sep)
+    } else {
+        key_extract(line, 0, line.len, plan.spec, plan.sep)
+    }
+    line[span.lo..span.hi]
+}
+
+/// The unsigned big-endian prefix orders just like memcmp. Short prefixes are
+/// zero-padded. A genuine NUL and a padding zero can tie; never skip those bytes
+/// when resolving a collision (e.g. "a" vs "a\0").
+/// Cold byte-by-byte fallback for `rdx_bytes_in` when fewer than 8 bytes remain in `data`.
+@cold
+@overflow(wrap)
+priv fn rdx_bytes_tail(data: [u8], lo: u64, len: u64) -> u64 {
+    let dn: u64 = data.len()
+    if lo >= dn || len == 0u64 { return 0u64 }
+    let avail: u64 = dn - lo
+    let n: u64 = if len < avail { len } else { avail }
+    if n >= 8u64 { return std.bytes.load_u64_be(data, lo) }
+    let key: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        key |= data[lo + i].to_u64() << (56u64 - 8u64 * i)
+        i += 1u64
+    }
+    key
+}
+
+/// Zero-padded big-endian 8-byte prefix of `data[lo..lo + len]` using a single masked
+/// 64-bit load whenever at least 8 bytes remain in `data` (avoids byte loops on short fields).
+@inline(always)
+@overflow(wrap)
+priv fn rdx_bytes_in(data: [u8], lo: u64, len: u64) -> u64 {
+    let dn: u64 = data.len()
+    if len == 0u64 || lo >= dn { return 0u64 }
+    let avail: u64 = dn - lo
+    if avail >= 8u64 {
+        let w: u64 = std.bytes.load_u64_be(data, lo)
+        if len >= 8u64 { return w }
+        return w & (std.u64.MAX << ((8u64 - len) * 8u64))
+    }
+    rdx_bytes_tail(data, lo, len)
+}
+
+/// SWAR ASCII lowercase-to-uppercase fold across all 8 bytes of `w` (zero inter-lane carry;
+/// bytes >= 0x80 and non-lowercase bytes remain unchanged).
+@inline(always)
+@overflow(wrap)
+priv fn rdx_fold_u64(w: u64) -> u64 {
+    let low7: u64 = w & 0x7F7F_7F7F_7F7F_7F7Fu64
+    let ge_a: u64 = low7 + 0x1F1F_1F1F_1F1F_1F1Fu64
+    let gt_z: u64 = low7 + 0x0505_0505_0505_0505u64
+    let lower_msb: u64 = ge_a & (gt_z ^ 0x8080_8080_8080_8080u64) & (w ^ std.u64.MAX) & 0x8080_8080_8080_8080u64
+    w ^ (lower_msb >> 2u64)
+}
+
+/// Branchless 8-byte key pack at `skip == 0` using a 256-byte filter/fold lookup table
+/// where `0` means dropped and `1..255` is the emitted byte.
+@inline
+@overflow(wrap)
+priv fn rdx_text_lut_0(s: [u8], lut: [u8]) -> u64 {
+    if lut.len() < 256u64 { return 0u64 }
+    let n: u64 = s.len()
+    let key: u64 = 0u64
+    let pos: u64 = 0u64
+    let i: u64 = 0u64
+    if n >= 8u64 {
+        for j in 0u64..8u64 {
+            let b: u64 = lut[s[j].to_u64()].to_u64()
+            let keep: u64 = if b != 0u64 { 1u64 } else { 0u64 }
+            key = (key << (keep << 3u64)) | b
+            pos += keep
+        }
+        if pos == 8u64 { return key }
+        i = 8u64
+    }
+    while i < n {
+        let b: u64 = lut[s[i].to_u64()].to_u64()
+        let keep: u64 = if b != 0u64 { 1u64 } else { 0u64 }
+        key = (key << (keep << 3u64)) | b
+        pos += keep
+        if pos == 8u64 { return key }
+        i += 1u64
+    }
+    if pos > 0u64 { key << ((8u64 - pos) * 8u64) } else { 0u64 }
+}
+
+/// 8-byte key pack at arbitrary `skip` using a 256-byte filter/fold lookup table.
+@overflow(wrap)
+priv fn rdx_text_lut(s: [u8], skip: u64, lut: [u8]) -> u64 {
+    if lut.len() < 256u64 { return 0u64 }
+    if skip == 0u64 { return rdx_text_lut_0(s, lut) }
+    if skip > std.u64.MAX - 8u64 { return 0u64 }
+    let stop: u64 = skip + 8u64
+    let n: u64 = s.len()
+    let key: u64 = 0u64
+    let pos: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u64 = lut[s[i].to_u64()].to_u64()
+        if b != 0u64 {
+            if pos >= skip { key = (key << 8u64) | b }
+            pos += 1u64
+            if pos == stop { return key }
+        }
+        i += 1u64
+    }
+    if pos > skip { key << ((stop - pos) * 8u64) } else { 0u64 }
+}
+
+@inline
+@overflow(wrap)
+priv fn rdx_bytes(s: [u8]) -> u64 {
+    rdx_bytes_in(s, 0u64, s.len())
+}
+
+@overflow(wrap)
+priv fn rdx_text(s: [u8], flags: KeyFlags, skip: u64) -> u64 {
+    let n: u64 = s.len()
+    if !flags.dictionary && !flags.ignore_nonprinting {
+        if skip >= n { return 0u64 }
+        let w: u64 = rdx_bytes_in(s, skip, n - skip)
+        return if flags.ignore_case { rdx_fold_u64(w) } else { w }
+    }
+    if flags.dictionary {
+        if flags.ignore_case { return rdx_text_lut(s, skip, KEY_LUT_DICT_FOLD) }
+        return rdx_text_lut(s, skip, KEY_LUT_DICT)
+    }
+    if skip == 0u64 && n >= 8u64 {
+        let w: u64 = std.bytes.load_u64_be(s, 0u64)
+        if key_is_all_print_u64(w) {
+            return if flags.ignore_case { rdx_fold_u64(w) } else { w }
+        }
+    }
+    if flags.ignore_case { rdx_text_lut(s, skip, KEY_LUT_PRINT_FOLD) } else { rdx_text_lut(s, skip, KEY_LUT_PRINT) }
+}
+
+/// Most -n keys fit a single multiply-add scan. Reserve four fractional places
+/// through 14 integer digits, and place an inexact marker in bit 0 (0 = exact
+/// value `(raw - RDX_SIGN) / 20_000`, 1 = truncated/nonzero tail). Because
+/// `RDX_SIGN` is even, `RDX_SIGN +/- ((v << 1) | inexact)` preserves strict
+/// monotonicity for both signs (e.g. `-1.00001 < -1.0000` and `1.0000 < 1.00001`)
+/// while letting ties with bit 0 == 0 skip `cmp_numeric` completely.
+/// Branchless SWAR parser for `1..=8` ASCII digits packed in the low `n` bytes of `w_le`.
+/// Returns `std.u64.MAX` if `n == 0`, `n > 8`, or any of the `n` bytes is outside `'0'..='9'`.
+@inline(always)
+@overflow(wrap)
+priv fn rdx_parse_u64_1to8(w_le: u64, n: u64) -> u64 {
+    if n == 0u64 || n > 8u64 { return std.u64.MAX }
+    let padded: u64 = if n == 8u64 {
+        w_le
+    } else {
+        let sh: u64 = (8u64 - n) * 8u64
+        (w_le << sh) | (0x3030_3030_3030_3030u64 >> (n * 8u64))
+    }
+    let lo: u64 = padded & 0x0F0F_0F0F_0F0F_0F0Fu64
+    if (padded & 0xF0F0_F0F0_F0F0_F0F0u64) != 0x3030_3030_3030_3030u64
+        || ((lo + 0x0606_0606_0606_0606u64) & 0x1010_1010_1010_1010u64) != 0u64
+    {
+        return std.u64.MAX
+    }
+    let a: u64 = (lo * 2561u64) >> 8u64
+    let b: u64 = ((a & 0x00FF_00FF_00FF_00FFu64) * 6553601u64) >> 16u64
+    ((b & 0x0000_FFFF_0000_FFFFu64) * 42949672960001u64) >> 32u64
+}
+
+/// Always-inline SWAR numeric key packer over `data[lo..hi]` using full `data` slack so
+/// `1..=14`-digit signed/unsigned integers and `1..=7`-int + `1..=8`-frac decimals bypass
+/// scalar digit loops and `@cold rdx_number`.
+@inline(always)
+@overflow(wrap)
+priv fn rdx_number_fast_at(data: [u8], lo: u64, hi: u64) -> u64 {
+    let dn: u64 = data.len()
+    if lo > hi || hi > dn { return RDX_SIGN }
+    let n: u64 = hi - lo
+    if n == 0u64 { return RDX_SIGN }
+    if n <= 16u64 && dn >= 16u64 && lo <= dn - 16u64 {
+        let neg: bool = data[lo] == '-'
+        let i: u64 = if neg { lo + 1u64 } else { lo }
+        if i >= hi { return RDX_SIGN }
+        let rem: u64 = hi - i
+        let w0: u64 = std.bytes.load_u64_le(data, i)
+        if rem <= 8u64 {
+            let v: u64 = rdx_parse_u64_1to8(w0, rem)
+            if v != std.u64.MAX {
+                let mag: u64 = (v * 10_000u64) << 1u64
+                return if neg { RDX_SIGN - mag } else { RDX_SIGN + mag }
+            }
+        } else if rem <= 14u64 {
+            let v0: u64 = rdx_parse_u64_1to8(w0, 8u64)
+            if v0 != std.u64.MAX {
+                let v: u64 = v0
+                let j: u64 = i + 8u64
+                let ok: bool = true
+                while j < hi {
+                    let d: u8 = data[j] - '0'
+                    if d > 9u8 { ok = false; break }
+                    v = v * 10u64 + d.to_u64()
+                    j += 1u64
+                }
+                if ok {
+                    let mag: u64 = (v * 10_000u64) << 1u64
+                    return if neg { RDX_SIGN - mag } else { RDX_SIGN + mag }
+                }
+            }
+        }
+        return rdx_number_dec_at(data, lo, hi, neg, w0)
+    }
+    rdx_number(data[lo..hi])
+}
+
+/// Out-of-line SWAR decimal helper for `1..=7` integer digits + `'.'` + `1..=8` fractional digits
+/// (keeps `rdx_number_fast_at` compact so pure-integer callers avoid register spills).
+/// Callers pass `w0 = std.bytes.load_u64_le(data, i)` (where `i = if neg { lo + 1 } else { lo }`);
+/// remains bounds-safe for arbitrary `w0`.
+@overflow(wrap)
+priv fn rdx_number_dec_at(data: [u8], lo: u64, hi: u64, neg: bool, w0: u64) -> u64 {
+    let dn: u64 = data.len()
+    if lo > hi || hi > dn || dn < 8u64 { return RDX_SIGN }
+    let i: u64 = if neg { lo + 1u64 } else { lo }
+    if i >= hi || i > dn - 8u64 { return rdx_number(data[lo..hi]) }
+    let rem: u64 = hi - i
+    let xd: u64 = w0 ^ 0x2E2E_2E2E_2E2E_2E2Eu64
+    let dm: u64 = (xd - 0x0101_0101_0101_0101u64) & (xd ^ std.u64.MAX) & 0x8080_8080_8080_8080u64
+    if dm != 0u64 {
+        let dp: u64 = dm.trailing_zeros() >> 3u64
+        if dp > 0u64 && dp < rem {
+            let iv: u64 = rdx_parse_u64_1to8(w0, dp)
+            let f_lo: u64 = i + dp + 1u64
+            let fn_rem: u64 = hi - f_lo
+            if iv != std.u64.MAX && fn_rem >= 1u64 && fn_rem <= 8u64 && f_lo <= dn - 8u64 {
+                let wf: u64 = std.bytes.load_u64_le(data, f_lo)
+                if fn_rem <= 4u64 {
+                    let fv: u64 = rdx_parse_u64_1to8(wf, fn_rem)
+                    if fv != std.u64.MAX {
+                        let mag: u64 = (iv * 10_000u64 + fv * RDX_POW10_4[fn_rem]) << 1u64
+                        return if neg { RDX_SIGN - mag } else { RDX_SIGN + mag }
+                    }
+                } else {
+                    let f4: u64 = rdx_parse_u64_1to8(wf, 4u64)
+                    if f4 != std.u64.MAX {
+                        let t_rem: u64 = fn_rem - 4u64
+                        let tw: u64 = wf >> 32u64
+                        let tsh: u64 = (4u64 - t_rem) * 8u64
+                        let tpad: u64 = ((tw << tsh) & 0xFFFF_FFFFu64) | (0x3030_3030u64 >> (t_rem * 8u64))
+                        let tlo: u64 = tpad & 0x0F0F_0F0Fu64
+                        if (tpad & 0xF0F0_F0F0u64) == 0x3030_3030u64 && ((tlo + 0x0606_0606u64) & 0x1010_1010u64) == 0u64 {
+                            let inx: u64 = if tlo != 0u64 { 1u64 } else { 0u64 }
+                            let mag: u64 = ((iv * 10_000u64 + f4) << 1u64) | inx
+                            return if neg { RDX_SIGN - mag } else { RDX_SIGN + mag }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rdx_number(data[lo..hi])
+}
+
+/// Always-inline fast path for plain signed/unsigned decimal integers of 1..14 bytes
+/// (no leading blanks, no decimal point, no trailing non-digits), delegating all other
+/// numeric strings to `rdx_number`.
+@inline(always)
+@overflow(wrap)
+priv fn rdx_number_fast(s: [u8]) -> u64 {
+    let n: u64 = s.len()
+    if n > 0u64 && n <= 14u64 {
+        let neg: bool = s[0u64] == '-'
+        let i: u64 = if neg { 1u64 } else { 0u64 }
+        if i < n {
+            let v: u64 = 0u64
+            if n - i >= 8u64 {
+                let w: u64 = std.bytes.load_u64_le(s, i)
+                let lo: u64 = w & 0x0F0F_0F0F_0F0F_0F0Fu64
+                if (w & 0xF0F0_F0F0_F0F0_F0F0u64) == 0x3030_3030_3030_3030u64
+                    && ((lo + 0x0606_0606_0606_0606u64) & 0x1010_1010_1010_1010u64) == 0u64
+                {
+                    let a: u64 = (lo * 2561u64) >> 8u64
+                    let b: u64 = ((a & 0x00FF_00FF_00FF_00FFu64) * 6553601u64) >> 16u64
+                    v = ((b & 0x0000_FFFF_0000_FFFFu64) * 42949672960001u64) >> 32u64
+                    i += 8u64
+                } else {
+                    let xd: u64 = w ^ 0x2E2E_2E2E_2E2E_2E2Eu64
+                    let dm: u64 = (xd - 0x0101_0101_0101_0101u64) & (xd ^ std.u64.MAX) & 0x8080_8080_8080_8080u64
+                    if dm != 0u64 {
+                        let dp: u64 = dm.trailing_zeros() >> 3u64
+                        if dp > 0u64 {
+                            let iv: u64 = rdx_parse_u64_1to8(w, dp)
+                            if iv != std.u64.MAX {
+                                let j: u64 = i + dp + 1u64
+                                let frac: u64 = 0u64
+                                let fc: u64 = 0u64
+                                let inx: u64 = 0u64
+                                while fc < 4u64 && j < n && key_is_digit(s[j]) {
+                                    frac = frac * 10u64 + (s[j] - '0').to_u64()
+                                    fc += 1u64
+                                    j += 1u64
+                                }
+                                while j < n && key_is_digit(s[j]) {
+                                    if s[j] != '0' { inx = 1u64; break }
+                                    j += 1u64
+                                }
+                                let mag: u64 = ((iv * 10_000u64 + frac * RDX_POW10_4[fc]) << 1u64) | inx
+                                return if neg { RDX_SIGN - mag } else { RDX_SIGN + mag }
+                            }
+                        }
+                    }
+                    return rdx_number(s)
+                }
+            }
+            let ok: bool = true
+            while i < n {
+                let d: u8 = s[i] - '0'
+                if d > 9u8 {
+                    ok = false
+                    break
+                }
+                v = v * 10u64 + d.to_u64()
+                i += 1u64
+            }
+            if ok {
+                let mag: u64 = (v * 10_000u64) << 1u64
+                return if neg { RDX_SIGN - mag } else { RDX_SIGN + mag }
+            }
+            if i < n && s[i] == '.' {
+                let j: u64 = i + 1u64
+                let frac: u64 = 0u64
+                let fc: u64 = 0u64
+                let inx: u64 = 0u64
+                while fc < 4u64 && j < n && key_is_digit(s[j]) {
+                    frac = frac * 10u64 + (s[j] - '0').to_u64()
+                    fc += 1u64
+                    j += 1u64
+                }
+                while j < n && key_is_digit(s[j]) {
+                    if s[j] != '0' { inx = 1u64; break }
+                    j += 1u64
+                }
+                let mag: u64 = ((v * 10_000u64 + frac * RDX_POW10_4[fc]) << 1u64) | inx
+                return if neg { RDX_SIGN - mag } else { RDX_SIGN + mag }
+            }
+        }
+    }
+    rdx_number(s)
+}
+
+@cold
+@overflow(wrap)
+priv fn rdx_number(s: [u8]) -> u64 {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n && key_is_blank(s[i]) { i += 1u64 }
+    let neg: bool = i < n && s[i] == '-'
+    if neg { i += 1u64 }
+    while i < n && s[i] == '0' { i += 1u64 }
+    let start: u64 = i
+    let end: u64 = rdx_min(n, i + 14u64)
+    let v: u64 = 0u64
+    while i < end && key_is_digit(s[i]) {
+        v = v * 10u64 + (s[i] - '0').to_u64()
+        i += 1u64
+    }
+    let mag: u64 = if i < n && key_is_digit(s[i]) {
+        while i < n && key_is_digit(s[i]) { i += 1u64 }
+        let extra: u64 = i - start - 14u64
+        if extra >= 16_384u64 {
+            0x7FFF_FFFF_FFFF_FFFFu64
+        } else {
+            ((1_000_000_000_000_000_000u64 + (extra << 47u64) + v) << 1u64) | 1u64
+        }
+    } else {
+        let frac: u64 = 0u64
+        let fc: u64 = 0u64
+        let inexact: u64 = 0u64
+        if i < n && s[i] == '.' {
+            i += 1u64
+            while fc < 4u64 && i < n && key_is_digit(s[i]) {
+                frac = frac * 10u64 + (s[i] - '0').to_u64()
+                fc += 1u64
+                i += 1u64
+            }
+            while i < n && key_is_digit(s[i]) {
+                if s[i] != '0' {
+                    inexact = 1u64
+                    break
+                }
+                i += 1u64
+            }
+        }
+        ((v * 10_000u64 + frac * RDX_POW10_4[fc]) << 1u64) | inexact
+    }
+    if neg { RDX_SIGN - mag } else { RDX_SIGN + mag }
+}
+
+/// Single-pass order-preserving 64-bit radix key for `-h` (human numeric).
+/// Top 5 bits store `unit_order + 10` (`0..=20`); bottom 59 bits store signed fixed-point
+/// magnitude centered at `RDX_HUM_MID` with bit 0 marking inexactness (`0` = exact equality
+/// of unit, sign, and up to 13 integer + 4 fractional digits).
+/// Cold full-width fallback for `rdx_human_key` (leading blanks, leading zeros, or `> 8` digits).
+@cold
+@overflow(wrap)
+priv fn rdx_human_key_slow(s: [u8], fold: bool) -> u64 {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n && key_is_blank(s[i]) { i += 1u64 }
+    let neg: bool = i < n && s[i] == '-'
+    if neg { i += 1u64 }
+    while i < n && s[i] == '0' { i += 1u64 }
+    let start: u64 = i
+    let end: u64 = if start + 13u64 < n { start + 13u64 } else { n }
+    let v: u64 = 0u64
+    while i < end {
+        let d: u8 = s[i] - '0'
+        if d > 9u8 { break }
+        v = v * 10u64 + d.to_u64()
+        i += 1u64
+    }
+    let mag: u64 = 0u64
+    let nonzero: bool = i > start
+    if i < n && key_is_digit(s[i]) {
+        while i < n && key_is_digit(s[i]) { i += 1u64 }
+        let extra: u64 = i - start - 13u64
+        if i < n && s[i] == '.' {
+            i += 1u64
+            while i < n && key_is_digit(s[i]) { i += 1u64 }
+        }
+        mag = if extra >= 2048u64 {
+            RDX_HUM_MID - 1u64
+        } else {
+            ((100_000_000_000_000_000u64 + (extra << 44u64) + v) << 1u64) | 1u64
+        }
+    } else {
+        let frac: u64 = 0u64
+        let fc: u64 = 0u64
+        let inexact: u64 = 0u64
+        if i < n && s[i] == '.' {
+            i += 1u64
+            while fc < 4u64 && i < n {
+                let d: u8 = s[i] - '0'
+                if d > 9u8 { break }
+                if d != 0u8 { nonzero = true }
+                frac = frac * 10u64 + d.to_u64()
+                fc += 1u64
+                i += 1u64
+            }
+            while i < n {
+                let c: u8 = s[i]
+                if (c - '0') > 9u8 { break }
+                if c != '0' {
+                    nonzero = true
+                    inexact = 1u64
+                }
+                i += 1u64
+            }
+        }
+        mag = ((v * 10_000u64 + frac * RDX_POW10_4[fc]) << 1u64) | inexact
+    }
+    if !nonzero { return (10u64 << 59u64) | RDX_HUM_MID }
+    let u_raw: u64 = if i < n {
+        if fold { CMP_UNIT_LUT_FOLD[s[i].to_u64()].to_u64() } else { CMP_UNIT_LUT[s[i].to_u64()].to_u64() }
+    } else {
+        0u64
+    }
+    let u_bucket: u64 = if neg { 10u64 - u_raw } else { 10u64 + u_raw }
+    let low: u64 = if neg { RDX_HUM_MID - mag } else { RDX_HUM_MID + mag }
+    (u_bucket << 59u64) | low
+}
+
+/// Always-inline fast path for common `-h` strings (`1..=8` leading digits, optional `.` and
+/// `<= 4` fractional digits, optional 1-byte unit suffix), delegating everything else to `rdx_human_key_slow`.
+@inline(always)
+@overflow(wrap)
+priv fn rdx_human_key(s: [u8], fold: bool) -> u64 {
+    let n: u64 = s.len()
+    if n == 0u64 { return (10u64 << 59u64) | RDX_HUM_MID }
+    let neg: bool = s[0u64] == '-'
+    let i: u64 = if neg { 1u64 } else { 0u64 }
+    if i >= n { return (10u64 << 59u64) | RDX_HUM_MID }
+    let c0: u8 = s[i]
+    if c0 <= '0' || c0 > '9' { return rdx_human_key_slow(s, fold) }
+    let v: u64 = (c0 - '0').to_u64()
+    i += 1u64
+    let ilim: u64 = if i + 7u64 < n { i + 7u64 } else { n }
+    while i < ilim {
+        let d: u8 = s[i] - '0'
+        if d > 9u8 { break }
+        v = v * 10u64 + d.to_u64()
+        i += 1u64
+    }
+    if i < n && key_is_digit(s[i]) { return rdx_human_key_slow(s, fold) }
+    let frac: u64 = 0u64
+    let fc: u64 = 0u64
+    if i < n && s[i] == '.' {
+        i += 1u64
+        let flim: u64 = if i + 4u64 < n { i + 4u64 } else { n }
+        while i < flim {
+            let d: u8 = s[i] - '0'
+            if d > 9u8 { break }
+            frac = frac * 10u64 + d.to_u64()
+            fc += 1u64
+            i += 1u64
+        }
+        if i < n && key_is_digit(s[i]) { return rdx_human_key_slow(s, fold) }
+    }
+    let u_raw: u64 = if i < n {
+        if fold { CMP_UNIT_LUT_FOLD[s[i].to_u64()].to_u64() } else { CMP_UNIT_LUT[s[i].to_u64()].to_u64() }
+    } else {
+        0u64
+    }
+    let u_bucket: u64 = if neg { 10u64 - u_raw } else { 10u64 + u_raw }
+    let mag: u64 = (v * 10_000u64 + frac * RDX_POW10_4[fc]) << 1u64
+    let low: u64 = if neg { RDX_HUM_MID - mag } else { RDX_HUM_MID + mag }
+    (u_bucket << 59u64) | low
+}

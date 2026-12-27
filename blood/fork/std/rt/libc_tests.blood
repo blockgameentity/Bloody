@@ -1,0 +1,350 @@
+/// Tests for `std/rt/libc.blood` heap-trim `dlsym` once-init caching, absent-symbol handling,
+/// and concurrent `ReadView` Treiber freelist slot reuse.
+namespace std.rt;
+
+priv fn rv_freelist_churn(rounds: u64) -> u64 {
+    let tbase: u64 = rv_ensure_table()
+    if tbase == 0u64 { return 0u64 }
+    let done: u64 = 0u64
+    for _ in 0u64..rounds {
+        let s1: u64 = rv_alloc_slot(tbase)
+        let s2: u64 = rv_alloc_slot(tbase)
+        if s1 == 0u64 || s2 == 0u64 || s1 == s2 { return 0u64 }
+        std.rt.atomic_store_at<u64>(tbase + (s1 << RV_SLOT_SHIFT) + 24u64, 0u64, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u64>(tbase + (s2 << RV_SLOT_SHIFT) + 24u64, 0u64, std.sync.Ordering.Relaxed)
+        rv_recycle_slot(tbase, s1)
+        rv_recycle_slot(tbase, s2)
+        done = done + 2u64
+    }
+    done
+}
+
+test "malloc_trim_fp caches resolved symbol and missing-symbol zero in the runtime root" {
+    let state_at: u64 = root_at(ROOT_TRIM_STATE)
+    let first: u64 = malloc_trim_fp()
+    assert std.rt.atomic_load_at<u32>(state_at, std.sync.Ordering.Acquire) == 2u32
+    assert rt_atomic_load_u64(root_at(ROOT_TRIM_FP), 0u64) == first
+    assert malloc_trim_fp() == first
+
+    // Simulate a host lacking the symbol (e.g. musl): cached 0 must return 0 and false without dlsym.
+    let saved_fp: u64 = first
+    defer {
+        rt_atomic_store_u64(root_at(ROOT_TRIM_FP), 0u64, saved_fp)
+        std.rt.atomic_store_at<u32>(state_at, 2u32, std.sync.Ordering.Release)
+    }
+    rt_atomic_store_u64(root_at(ROOT_TRIM_FP), 0u64, 0u64)
+    std.rt.atomic_store_at<u32>(state_at, 2u32, std.sync.Ordering.Release)
+    assert malloc_trim_fp() == 0u64
+    if std.os.target_os() != 2u8 {
+        assert !std.rt.trim_heap()
+    }
+
+    // A sentinel cached address proves fast-path reads the atomic slot instead of calling dlsym.
+    let sentinel: u64 = 0x1234_5678u64
+    rt_atomic_store_u64(root_at(ROOT_TRIM_FP), 0u64, sentinel)
+    std.rt.atomic_store_at<u32>(state_at, 2u32, std.sync.Ordering.Release)
+    assert malloc_trim_fp() == sentinel
+}
+
+test "std.rt.trim_heap reuses cached function pointer across repeated calls" {
+    let first: u64 = malloc_trim_fp()
+    let slabs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(128u64)
+    for i in 0u64..128u64 {
+        let buf: Vec<u8> = Vec.with_capacity<u8>(16384u64)
+        for _ in 0u64..16384u64 { buf.push((i & 255u64).to_u8()) }
+        slabs.push(buf)
+    }
+    slabs = Vec.new<Vec<u8>>()
+    let trimmed_a: bool = std.rt.trim_heap()
+    let trimmed_b: bool = std.rt.trim_heap()
+    assert std.rt.atomic_load_at<u32>(root_at(ROOT_TRIM_STATE), std.sync.Ordering.Acquire) == 2u32
+    assert rt_atomic_load_u64(root_at(ROOT_TRIM_FP), 0u64) == first
+    if std.os.target_os() != 2u8 {
+        if first == 0u64 {
+            assert !trimmed_a && !trimmed_b
+        } else if std.os.linux() && !std.rt.rt_guard_active() {
+            assert trimmed_a
+        }
+    }
+}
+
+test "ReadView Treiber freelist allocates and recycles slots concurrently without corruption" {
+    let tbase: u64 = rv_ensure_table()
+    assert tbase != 0u64
+    let bump_before: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_RV_BUMP), std.sync.Ordering.Acquire)
+    let rounds: u64 = 512u64
+    let work: Vec<u64> = Vec.filled<u64>(8u64, rounds)
+    let outs: Vec<u64> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(work.view_of(), rv_freelist_churn)
+    }
+    assert outs.len() == 8u64
+    for got in outs { assert got == rounds * 2u64 }
+    let bump_after: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_RV_BUMP), std.sync.Ordering.Acquire)
+    // 8 workers holding at most 2 slots each should reuse recycled slots instead of leaking 8,192.
+    assert bump_after - bump_before <= 64u64
+}
+
+test "a refused shared view registration answers ENOMEM and unmaps instead of trapping" {
+    let tbase: u64 = rv_ensure_table()
+    assert tbase != 0u64
+    // No free slot answers the empty view.
+    assert rv_fill_slot(tbase, 0u64, 4096u64, 1u64).len() == 0u64
+    // An exhausted generation answers the empty view too; that slot stays retired.
+    let slot: u64 = rv_alloc_slot(tbase)
+    assert slot != 0u64
+    let entry: u64 = tbase + (slot << RV_SLOT_SHIFT)
+    std.rt.atomic_store_at<u64>(entry, 0xFFFF_FFFF_FFFFu64 << RV_GEN_SHIFT, std.sync.Ordering.Release)
+    assert rv_fill_slot(tbase, slot, 4096u64, 1u64).len() == 0u64
+    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { return }
+    // The registration of a refused real mapping unmaps it and fails ENOMEM.
+    let addr: u64 = provide { std.rt.RtSys } {
+        std.rt.RtSys.mmap(0u64, 4096u64, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0u64)
+    }
+    assert addr != std.rt.MAP_FAILED
+    let code: i32 = try { let _ = shared_view_adopt(addr, 4096u64, std.rt.ReadView.empty())?; 0 } catch {
+        std.os.Errno { code } => code,
+    }
+    assert code == std.os.ENOMEM
+}
+
+test "rv_ensure_table and malloc_trim_fp park contenders until initializer wakes them" {
+    if pool_start() <= 1u64 { return }
+
+    // 1. rv_ensure_table parks past 64 spins when state == 1 and returns real_base (never 0).
+    let real_base: u64 = rv_ensure_table()
+    assert real_base != 0u64
+    let rv_state_at: u64 = root_at(ROOT_RV_STATE)
+    let rv_ready = std.sync.Atomic.new<u32>(0u32)
+    let rv_armed = std.sync.Atomic.new<u32>(0u32)
+    let got_base: u64 = 0u64
+    defer {
+        std.rt.atomic_store_at<u32>(rv_state_at, 2u32, std.sync.Ordering.Release)
+        std.rt.wake_all_u32(rv_state_at)
+    }
+    provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let waker = fork {
+                std.sync.Atomic.store(rv_ready, 1u32, std.sync.Ordering.Release)
+                while std.sync.Atomic.load(rv_armed, std.sync.Ordering.Acquire) == 0u32 { pool_yield() }
+                let t0: u64 = std.perf.now_ns()
+                while std.perf.now_ns() - t0 < 2_000_000u64 { pool_yield() }
+                std.rt.atomic_store_at<u32>(rv_state_at, 2u32, std.sync.Ordering.Release)
+                std.rt.wake_all_u32(rv_state_at)
+            }
+            while std.sync.Atomic.load(rv_ready, std.sync.Ordering.Acquire) == 0u32 { pool_yield() }
+            std.rt.atomic_store_at<u32>(rv_state_at, 1u32, std.sync.Ordering.Release)
+            std.sync.Atomic.store(rv_armed, 1u32, std.sync.Ordering.Release)
+            got_base = rv_ensure_table()
+            let _ = waker.join()
+        }
+    }
+    let _ = std.sync.Atomic.into_inner(move rv_ready)
+    let _ = std.sync.Atomic.into_inner(move rv_armed)
+    assert got_base == real_base
+
+    // 2. malloc_trim_fp parks past 64 spins when state == 1 and returns published sentinel (no uncached dlsym).
+    let real_fp: u64 = malloc_trim_fp()
+    let trim_state_at: u64 = root_at(ROOT_TRIM_STATE)
+    let sentinel: u64 = 0x55AA_1234u64
+    let trim_ready = std.sync.Atomic.new<u32>(0u32)
+    let trim_armed = std.sync.Atomic.new<u32>(0u32)
+    let got_fp: u64 = 0u64
+    defer {
+        rt_atomic_store_u64(root_at(ROOT_TRIM_FP), 0u64, real_fp)
+        std.rt.atomic_store_at<u32>(trim_state_at, 2u32, std.sync.Ordering.Release)
+        std.rt.wake_all_u32(trim_state_at)
+    }
+    provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let waker = fork {
+                std.sync.Atomic.store(trim_ready, 1u32, std.sync.Ordering.Release)
+                while std.sync.Atomic.load(trim_armed, std.sync.Ordering.Acquire) == 0u32 { pool_yield() }
+                let t0: u64 = std.perf.now_ns()
+                while std.perf.now_ns() - t0 < 2_000_000u64 { pool_yield() }
+                rt_atomic_store_u64(root_at(ROOT_TRIM_FP), 0u64, sentinel)
+                std.rt.atomic_store_at<u32>(trim_state_at, 2u32, std.sync.Ordering.Release)
+                std.rt.wake_all_u32(trim_state_at)
+            }
+            while std.sync.Atomic.load(trim_ready, std.sync.Ordering.Acquire) == 0u32 { pool_yield() }
+            std.rt.atomic_store_at<u32>(trim_state_at, 1u32, std.sync.Ordering.Release)
+            std.sync.Atomic.store(trim_armed, 1u32, std.sync.Ordering.Release)
+            got_fp = malloc_trim_fp()
+            let _ = waker.join()
+        }
+    }
+    let _ = std.sync.Atomic.into_inner(move trim_ready)
+    let _ = std.sync.Atomic.into_inner(move trim_armed)
+    assert got_fp == sentinel
+}
+
+test "rt_dlsym_optional drains dlerror on miss and resolves present symbols" {
+    if std.os.target_os() >= 2 {
+        assert rt_dlsym_optional(0, "free") == 0
+        return
+    }
+    let rtld = if std.os.linux() { LINUX_RTLD_DEFAULT } else { DARWIN_RTLD_DEFAULT }
+    let missing = "__blood_rt_dlsym_optional_absent_symbol"
+    provide { std.rt.RtSys } {
+        let _ = std.rt.RtSys.dlerror()
+        // Control: raw RtSys.dlsym on a missing symbol populates dlerror (and reading clears it).
+        assert std.rt.RtSys.dlsym(rtld, missing) == 0
+        assert std.rt.RtSys.dlerror() != 0
+        // Absent symbol returns 0 and leaves no pending dlerror (both from clean and armed state).
+        assert rt_dlsym_optional(rtld, missing) == 0
+        assert std.rt.RtSys.dlerror() == 0
+        assert std.rt.RtSys.dlsym(rtld, missing) == 0
+        assert rt_dlsym_optional(rtld, missing) == 0
+        assert std.rt.RtSys.dlerror() == 0
+        // Present symbol resolves to the same non-zero address as direct RtSys.dlsym.
+        let got = rt_dlsym_optional(rtld, "free")
+        let want = std.rt.RtSys.dlsym(rtld, "free")
+        let _ = std.rt.RtSys.dlerror()
+        assert got != 0
+        assert got == want
+    }
+}
+
+test "rt_linux_lib_symbol and wait-mode/pidfd caches guard non-Linux, drain dlerror, and latch" {
+    if !std.os.linux() {
+        assert rt_linux_lib_symbol("libc.so", "free") is .None
+    } else {
+        provide { std.rt.RtSys } { let _ = std.rt.RtSys.dlerror() }
+        assert rt_linux_lib_symbol("__blood_nonexistent_lib_probe.so", "free") is .None
+        assert provide { std.rt.RtSys } { std.rt.RtSys.dlerror() } == 0
+        if rt_linux_lib_symbol("libc.so.6", "free") is .Some(fp) {
+            assert fp != 0
+            assert rt_linux_lib_symbol("libc.so.6", "__blood_absent_sym_probe") == .Some(0)
+            assert provide { std.rt.RtSys } { std.rt.RtSys.dlerror() } == 0
+        }
+    }
+    let slot = root_at(ROOT_LINUX_WAIT_MODE)
+    let saved = std.rt.atomic_load_at<u32>(slot, .Acquire)
+    defer std.rt.atomic_store_at<u32>(slot, saved, .Release)
+    std.rt.atomic_store_at<u32>(slot, 0, .Release)
+    let probes: u64 = 0
+    assert rt_linux_wait_mode_cached({ => probes = probes + 1; 2 }) == 2
+    assert rt_linux_wait_mode_cached({ => probes = probes + 1; 1 }) == 2
+    assert probes == 1
+
+    let pslot = root_at(ROOT_LINUX_PIDFD_STATE)
+    let psaved = std.rt.atomic_load_at<u32>(pslot, .Acquire)
+    defer std.rt.atomic_store_at<u32>(pslot, psaved, .Release)
+    assert_linux_pidfd_cache_and_latch(pslot)
+
+    // Exercise the 2-bit CAS protocol on an isolated word (never fabricating ALLOWED in RtRoot).
+    let cell = std.rt.cell_alloc_aligned(8, 8)
+    assert cell != 0
+    defer std.rt.cell_free_aligned(cell, 8)
+    assert_linux_syscall_gate_cas(cell)
+
+    // Force all three gates unavailable in RtRoot and verify every entry point falls back cleanly.
+    let gslot = root_at(ROOT_LINUX_SYSCALL_GATE)
+    let gsaved = std.rt.atomic_load_at<u32>(gslot, .Acquire)
+    defer std.rt.atomic_store_at<u32>(gslot, gsaved, .Release)
+    let all_off = LINUX_SYSCALL_GATE_UNAVAILABLE
+        | (LINUX_SYSCALL_GATE_UNAVAILABLE << 2)
+        | (LINUX_SYSCALL_GATE_UNAVAILABLE << 4)
+    std.rt.atomic_store_at<u32>(gslot, all_off, .Release)
+    assert_linux_syscall_gate_fallbacks()
+}
+
+/// Verifies independent 2-bit slot caching, invalid-tag rejection, and CAS-loss retries on `cell`.
+priv fn assert_linux_syscall_gate_cas(cell: u64) {
+    std.rt.atomic_store_at<u32>(cell, LINUX_SYSCALL_GATE_UNSET, .Release)
+    // Only tags 1 and 2 latch; 0, 3, and 5 fail closed without writing.
+    assert rt_linux_syscall_gate_cached_at(cell, 0, { => 0 }) == LINUX_SYSCALL_GATE_UNSET
+    assert rt_linux_syscall_gate_cached_at(cell, 0, { => 3 }) == LINUX_SYSCALL_GATE_UNSET
+    assert rt_linux_syscall_gate_cached_at(cell, 0, { => 5 }) == LINUX_SYSCALL_GATE_UNSET
+    assert std.rt.atomic_load_at<u32>(cell, .Acquire) == 0
+
+    // Concurrent neighbor-slot write during probe forces a CAS retry without clobbering slot 1.
+    let probes: u64 = 0
+    let s0 = rt_linux_syscall_gate_cached_at(cell, 0, { =>
+        probes += 1
+        std.rt.atomic_store_at<u32>(cell, LINUX_SYSCALL_GATE_UNAVAILABLE << 2, .Release)
+        LINUX_SYSCALL_GATE_ALLOWED
+    })
+    assert s0 == LINUX_SYSCALL_GATE_ALLOWED
+    let s0_again = rt_linux_syscall_gate_cached_at(cell, 0, { =>
+        probes += 1
+        LINUX_SYSCALL_GATE_UNAVAILABLE
+    })
+    assert s0_again == LINUX_SYSCALL_GATE_ALLOWED
+    let s1 = rt_linux_syscall_gate_cached_at(cell, 2, { =>
+        probes += 1
+        LINUX_SYSCALL_GATE_ALLOWED
+    })
+    assert s1 == LINUX_SYSCALL_GATE_UNAVAILABLE
+    assert probes == 1
+
+    // Concurrent same-slot write during probe: first non-zero writer wins.
+    let s2 = rt_linux_syscall_gate_cached_at(cell, 4, { =>
+        let cur = std.rt.atomic_load_at<u32>(cell, .Acquire)
+        std.rt.atomic_store_at<u32>(cell, cur | (LINUX_SYSCALL_GATE_UNAVAILABLE << 4), .Release)
+        LINUX_SYSCALL_GATE_ALLOWED
+    })
+    assert s2 == LINUX_SYSCALL_GATE_UNAVAILABLE
+
+    // Top 2-bit slot (shift 30, including bit 31) persists and preserves lower slots.
+    let s15 = rt_linux_syscall_gate_cached_at(cell, 30, { => LINUX_SYSCALL_GATE_UNAVAILABLE })
+    assert s15 == LINUX_SYSCALL_GATE_UNAVAILABLE
+    let word = std.rt.atomic_load_at<u32>(cell, .Acquire)
+    assert (word >> 30) == LINUX_SYSCALL_GATE_UNAVAILABLE
+    let s15_again = rt_linux_syscall_gate_cached_at(cell, 30, { =>
+        probes += 1
+        LINUX_SYSCALL_GATE_ALLOWED
+    })
+    assert s15_again == LINUX_SYSCALL_GATE_UNAVAILABLE
+    assert probes == 1
+    let want_low = LINUX_SYSCALL_GATE_ALLOWED
+        | (LINUX_SYSCALL_GATE_UNAVAILABLE << 2)
+        | (LINUX_SYSCALL_GATE_UNAVAILABLE << 4)
+    assert (word & 0x3f) == want_low
+}
+
+namespace std;
+
+priv fn std.rt.assert_linux_pidfd_cache_and_latch(pslot: u64) {
+    std.rt.atomic_store_at<u32>(pslot, LINUX_PIDFD_UNSET, .Release)
+    let probes: u64 = 0
+    assert linux_pidfd_cached({ => probes += 1; LINUX_PIDFD_ALLOWED }) == LINUX_PIDFD_ALLOWED
+    assert linux_pidfd_cached({ => probes += 1; LINUX_PIDFD_UNAVAILABLE }) == LINUX_PIDFD_ALLOWED
+    assert probes == 1
+    linux_pidfd_disable()
+    assert linux_pidfd_cached({ => probes += 1; LINUX_PIDFD_ALLOWED }) == LINUX_PIDFD_UNAVAILABLE
+    assert probes == 1
+}
+
+/// Verifies gated `Caps.Live`, `statx_cpath_raw`, and `uring_try_setup` return before `syscall(2)`.
+priv fn std.rt.assert_linux_syscall_gate_fallbacks() {
+    assert !linux_io_uring_allowed()
+    assert !linux_membarrier_allowed()
+    assert !linux_statx_allowed()
+    if std.os.linux() {
+        provide { std.os.Libc } {
+            provide { std.sys.Caps.Live } {
+                assert std.sys.Caps.query(.IoUring) == .No
+                assert std.sys.Caps.query(.IoUringDeferTaskrun) == .No
+                assert std.sys.Caps.query(.IoUringNoSqarray) == .No
+                assert std.sys.Caps.query(.MembarrierPrivateExpedited) == .No
+            }
+        }
+        // Dummy fd -1 and null path would fail EBADF/EFAULT if the gate did not short-circuit.
+        let stx = std.os.zero_statx()
+        let code = try {
+            statx_cpath_raw(-1, mk_raw_cpath(0), 0, std.os.STATX_INO, mut stx)?
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        assert code == std.os.ENOSYS
+        assert_linux_uring_gate_off()
+    }
+}
+
+namespace std.sys
+
+/// Verifies `uring_try_setup` returns `-ENOSYS` before touching `params_addr` when gated off.
+priv fn std.assert_linux_uring_gate_off() {
+    assert uring_try_setup(0, 1, 0) == -std.os.ENOSYS
+}

@@ -1,0 +1,394 @@
+namespace blood;
+/// Paths stay unresolved until binding. Keep the spelling dotted, including variant types.
+pub fn parse_type_path(mut c: ParseCursor) -> str fails { Rejected } {
+    parse_name_path(mut c, WordPosition.Name)?
+}
+
+priv fn parse_name_path(mut c: ParseCursor, first: WordPosition) -> str fails { Rejected } {
+    let name = parse_word_name(mut c, first)?;
+    while eat_punct(mut c, Punct.Dot) {
+        let part = parse_word_name(mut c, WordPosition.Member)?;
+        name.push("."); name.push(part);
+    };
+    name
+}
+
+/// The rest a greedy closing-angle token owes the type parser: `>>` another `>`, `>=` an `=`.
+/// One page for it, so the lookahead and `type_gt` cannot disagree about which tokens close.
+priv fn close_angle_tail(p: Punct) -> Option<Punct> {
+    match p {
+        Punct.Shr => Option.Some(Punct.Gt),
+        Punct.Ge => Option.Some(Punct.Assign),
+        _ => Option.None,
+    }
+}
+
+/// Whether a token's leading byte closes a type-argument list: `>` itself, or the `>` that
+/// starts `>>` or `>=`.
+priv fn opens_close_angle(p: Punct) -> bool { p is Punct.Gt || p is Punct.Shr || p is Punct.Ge }
+
+/// A closing angle can be the first byte of an operator token (`Vec<Vec<T>>`, `f<T>= x`). The
+/// type parser takes that byte and keeps the rest on the cursor as `angle_tail`, so the token
+/// stream itself is never rewritten and a later re-read still sees the source as it was.
+pub fn type_gt(mut c: ParseCursor) fails { Rejected } {
+    let rest: Option<Punct> = match peek_kind(c) { Tok.Punct { p } => close_angle_tail(p), _ => Option.None };
+    if rest is Option.Some(tail) {
+        let sp = peek_span(c); let mid = sp.lo + 1;
+        skip_token(mut c);
+        c.last_hi = mid
+        c.angle_tail = Option.Some(AngleTail { p: tail, span: TextSpan { lo: mid, hi: sp.hi } });
+    } else { expect_punct(mut c, Punct.Gt)? };
+    if c.generic_depth > 0 { c.generic_depth = c.generic_depth - 1 }
+}
+
+/// A type close closes only the argument list that opened it, counted by `generic_depth`.
+@inline
+pub fn type_close_follows(c: ParseCursor) -> bool {
+    if c.generic_depth == 0 { false } else { match peek_kind(c) { Tok.Punct { p } => opens_close_angle(p), _ => false } }
+}
+
+/// Open one type-argument list, owing its closing angle to `type_gt`.
+@inline
+pub fn open_generics(mut c: ParseCursor) { c.generic_depth = c.generic_depth + 1 }
+
+/// `A, mut B` up to and including `close`, each input with its binder.
+priv fn type_inputs(mut c: ParseCursor, mut tree: Surface, close: Punct) -> Vec<SurfaceTypeArg> fails { Rejected } {
+    let params: Vec<SurfaceTypeArg> = Vec.new();
+    loop {
+        if eat_punct(mut c, close) { break }
+        let binder = if eat_kw(mut c, Keyword.Move) { Binder.Move } else if eat_mut(mut c) { Binder.Mut } else { Binder.View };
+        params.push(SurfaceTypeArg { binder, ty: parse_type(mut c, mut tree)? });
+        if !eat_punct(mut c, Punct.Comma) && !at_punct(c, close) { fail parse_gap(peek_lo(c), "expected `,` or ${Tokens.spelling(close)}") }
+        continue
+    };
+    params
+}
+
+priv fn type_ret(mut c: ParseCursor, mut tree: Surface) -> Option<SurfaceTyId> fails { Rejected } {
+    if eat_punct(mut c, .Arrow) { .Some(parse_type_in(mut c, mut tree, .Result)?) } else { .None }
+}
+
+/// The forwarded failure row is the marker word `E`, read in row position and never as a
+/// definition lookup. A closure type forwards with `fails E` and a fn whose callback forwards
+/// names the same marker inside its own row, so both forms read it here.
+@inline
+pub fn at_forward_marker(c: ParseCursor) -> bool {
+    c.angle_tail is Option.None && c.pos < c.tokens.len() && c.tokens[c.pos].kind is Tok.Word && c.tokens[c.pos].text == "E"
+}
+
+/// A closure type's `fails E`: it forwards whatever its literal fails with. Any other row is refused.
+priv fn type_forwards(mut c: ParseCursor) -> bool fails { Rejected } {
+    if eat_ctx(mut c, ContextWord.Fails) {
+        if !at_forward_marker(c) { fail parse_gap(peek_lo(c), "a closure type forwards `fails E`") }
+        skip_token(mut c);
+        true
+    } else { false }
+}
+
+/// Parse a comma- or newline-separated identifier list up to and including `}` (after `{`).
+priv fn parse_braced_idents(mut c: ParseCursor) -> Vec<str> fails { Rejected } {
+    let names: Vec<str> = Vec.new()
+    loop {
+        if eat_punct(mut c, Punct.RBrace) { break }
+        names.push(parse_ident(mut c)?);
+        parse_sep(mut c, Punct.RBrace, "comma, newline")?;
+        continue
+    }
+    names
+}
+
+/// A closure type's `from { a, b }` after its result: the sibling parameters its result may
+/// hold. Braces always: a bare list would run into the parameter list's own commas, and
+/// `from` with no brace after it is the next parameter's name.
+priv fn type_ceiling(mut c: ParseCursor) -> Option<Vec<str>> fails { Rejected } {
+    if !(at_ctx(c, ContextWord.From) && next_kind(c) is Tok.Punct { p: Punct.LBrace }) { Option.None } else {
+        skip_token(mut c)
+        expect_punct(mut c, Punct.LBrace)?
+        Option.Some(parse_braced_idents(mut c)?)
+    }
+}
+
+@derive(Copy)
+priv enum LiteralU64Role { ArrayLength, TypeSize, ScopeMaxConcurrency }
+
+priv fn literal_u64_token_message(role: LiteralU64Role) -> str {
+    match role {
+        .ArrayLength =>
+            "expected a written-out number as the array's length, as in `[u8; 4]` or `[0; 4]`; for any other length, use a `Vec` (`Vec.filled(n, x)`, where `n` is a `u64`) or take a slice (`[u8]`)",
+        .TypeSize => "expected literal type size",
+        .ScopeMaxConcurrency =>
+            "expected integer literal for `max_concurrency`; use `std.tasks.for_n_bounded` for a runtime limit",
+    }
+}
+
+priv fn literal_u64_numeric_message(role: LiteralU64Role) -> str {
+    match role {
+        .ArrayLength | .TypeSize => "expected integer type size",
+        .ScopeMaxConcurrency => "expected unsuffixed, `u32`, or `u64` integer literal for `max_concurrency`",
+    }
+}
+
+/// Parse an unsuffixed, `u32`, or `u64` integer literal with role-specific diagnostics.
+priv fn literal_u64(mut c: ParseCursor, role: LiteralU64Role) -> u64 fails { Rejected } {
+    let t = take_token(mut c);
+    if !(t.kind is Tok.Number) {
+        let msg = match role {
+            .TypeSize => literal_u64_token_message(role),
+            .ArrayLength | .ScopeMaxConcurrency => if t.kind is Tok.Punct { p: Punct.Minus } {
+                literal_u64_numeric_message(role)
+            } else {
+                literal_u64_token_message(role)
+            },
+        }
+        fail parse_gap(t.span.lo, msg)
+    }
+    let parsed = try lex_integer(t.text, t.span.lo)
+    // `parse()` already range-checked integer tokens in `lex_decimal`/`lex_radix`.
+    // This fallback catches non-integer numeric tokens such as floats without masking range errors.
+    let (n, suffix) = match role {
+        .ArrayLength | .TypeSize => parsed?,
+        .ScopeMaxConcurrency => match parsed {
+            .Ok(value) => value,
+            .Err(_) => fail parse_gap(t.span.lo, literal_u64_numeric_message(role)),
+        },
+    }
+    if !type_size_suffix(suffix) {
+        fail parse_gap(t.span.lo, literal_u64_numeric_message(role))
+    }
+    n
+}
+
+/// Arrays and SIMD types store a literal u32 size, never a truncated integer or expression.
+priv fn type_len(mut c: ParseCursor, role: LiteralU64Role) -> u32 fails { Rejected } {
+    let lo = peek_span(c).lo
+    let n = literal_u64(mut c, role)?
+    if n > std.u32.MAX.to_u64() { fail parse_gap(lo, "type size overflows u32") }
+    n.to_u32()
+}
+
+/// A written type size carries no suffix, or an unsigned word of at least 32 bits: `SCALARS` says
+/// which spellings those are. No other suffix has a size in it.
+priv fn type_size_suffix(suffix: str) -> bool {
+    if suffix.len == 0 { true } else if blood.codec.scalar_spelled(suffix) is Option.Some(k) {
+        let r = blood.codec.scalar_row(k)
+        !r.float && !r.signed && r.bits >= 32
+    } else { false }
+}
+
+/// Numeric scalar names are shared by SIMD lane parsing and builtin type resolution.
+/// The result is bits-only, so reading a borrowed suffix cannot retain it.
+pub fn type_scalar(name: str) -> Option<std.meta.Scalar> { blood.codec.scalar_spelled(name) }
+
+/// A SIMD lane is a numeric scalar or `bool`, a lane compare's result lanes; `str` and named
+/// types stay refused. `bool` is not in the numeric scalar table (it has no width or sign), so
+/// its word is read here beside the table's own spellings.
+priv fn type_lane(name: str) -> Option<std.meta.Scalar> {
+    let lane = type_scalar(name)
+    if lane is Option.None && name == "bool" { Option<std.meta.Scalar>.Some(std.meta.Scalar.Bool) } else { lane }
+}
+
+/// Parse a vector of a numeric scalar or `bool` (a lane compare's result); lane count is 1..=64
+/// (`0` would emit invalid `<0 x T>` LLVM IR). Target support is checked later.
+priv fn type_simd(mut c: ParseCursor) -> SurfaceTypeKind fails { Rejected } {
+    skip_token(mut c)
+    expect_punct(mut c, Punct.Lt)?
+    let outer_generic = c.generic_depth
+    open_generics(mut c)
+    defer { c.generic_depth = outer_generic }
+    let at = peek_lo(c)
+    let name = parse_word_name(mut c, WordPosition.Name)?
+    let lane = type_lane(name) ?? fail parse_gap(at, "expected numeric or bool SIMD lane type")
+    expect_punct(mut c, Punct.Comma)?
+    let width_at = peek_lo(c)
+    let width = type_len(mut c, .TypeSize)?
+    if width == 0 || width > 64 { fail parse_gap(width_at, "SIMD lane count must be between 1 and 64") }
+    type_gt(mut c)?
+    SurfaceTypeKind.Simd { lane, width }
+}
+
+/// `view` starts a `view T` type only when followed on the same line by a type start, never
+/// before a separator, closer, `.`, `<`, or signature/clause keyword (`from`, `needs`, `fails`,
+/// `where`, `in`, `is`, `as`, `catch`).
+priv fn eat_view_type(mut c: ParseCursor) -> bool {
+    if !at_kw(c, Keyword.View) || c.pos + 1 >= c.tokens.len() || c.tokens[c.pos + 1].newline { false }
+    else if view_type_start(c.tokens[c.pos + 1].kind, c.quote_depth) { skip_token(mut c); true }
+    else { false }
+}
+
+@inline
+priv fn emit_type(mut tree: Surface, span: TextSpan, move kind: SurfaceTypeKind) -> SurfaceTyId {
+    let id: SurfaceTyId = Ordinal.of(tree.types.len()); tree.types.push(SurfaceType { span, kind }); id
+}
+
+@derive(Copy)
+priv enum TypePosition { Param, Field, Local, Result, Other }
+
+priv fn mut_type_message(pos: TypePosition) -> str {
+    match pos {
+        .Param => "mutability goes before the parameter name: write `mut x: T` instead of `x: mut T`",
+        .Field => "fields cannot be marked `mut`; drop `mut` (fields are mutable through a mutable binding)",
+        .Local => "local types cannot be marked `mut`; drop `mut` (locals are mutable until borrowed)",
+        .Result => "a return type cannot be `mut`; drop `mut` (Blood has no `mut` return type)",
+        .Other => "`mut` is not allowed in this type; it only marks a parameter (`mut x: T`) or a callable input (`(mut T) -> R`)",
+    }
+}
+
+/// Consume one type whose leading `mut` diagnostic reflects the enclosing syntax slot;
+/// nested types (such as `Vec<mut T>`) still report `TypePosition.Other`.
+priv fn parse_type_in(mut c: ParseCursor, mut tree: Surface, pos: TypePosition) -> SurfaceTyId fails { Rejected } {
+    if at_kw(c, .Mut) { fail parse_gap(peek_lo(c), mut_type_message(pos)) }
+    parse_type(mut c, mut tree)?
+}
+
+/// Consume one type with concrete recursive calls; children always precede their parent.
+/// Stops before `=>`, so brace-closure headers and match-guard typed holes share this entry point.
+pub fn parse_type(mut c: ParseCursor, mut tree: Surface) -> SurfaceTyId fails { Rejected } {
+    let lo = peek_lo(c)
+    let (head, allow_arrow) = parse_type_head(mut c, mut tree)?
+    if allow_arrow && eat_punct(mut c, Punct.Arrow) {
+        if c.depth >= MAX_PARSE_DEPTH { fail parse_gap(peek_lo(c), "type nesting exceeds maximum parser depth") }
+        c.depth = c.depth + 1
+        defer { c.depth = c.depth - 1 }
+        let ret = parse_type_in(mut c, mut tree, .Result)?
+        let from_clause = type_ceiling(mut c)?
+        let forwards_fails = type_forwards(mut c)?
+        emit_type(mut tree, parsed_span(c, lo), move SurfaceTypeKind.Closure {
+            params: [SurfaceTypeArg { binder: Binder.View, ty: head }],
+            ret: Option.Some(ret),
+            from_clause,
+            forwards_fails,
+        })
+    } else { head }
+}
+
+/// Parse one type before any bare `->`. Returns `allow_arrow = true` for atoms (including
+/// `view <atom>` and `dyn <atom>`) so `view A -> B` binds as `(view A) -> B`, and `false` for
+/// explicit callable heads (`(...) ->`, `fn(...)`, `||`, `|...|`) whose own syntax governs `->`,
+/// preserving existing `view fn(A) -> B`, `view |A| -> B`, and `view (mut A) -> B` spellings.
+priv fn parse_type_head(mut c: ParseCursor, mut tree: Surface) -> (SurfaceTyId, bool) fails { Rejected } {
+    if c.depth >= MAX_PARSE_DEPTH { fail parse_gap(peek_lo(c), "type nesting exceeds maximum parser depth") }
+    c.depth = c.depth + 1
+    defer { c.depth = c.depth - 1 }
+    let lo = peek_lo(c)
+    if at_punct(c, .LParen) && type_arrow_follows(c) {
+        skip_token(mut c);
+        let params = type_inputs(mut c, mut tree, Punct.RParen)?;
+        skip_token(mut c);
+        let ret = parse_type_in(mut c, mut tree, .Result)?
+        let from_clause = type_ceiling(mut c)?;
+        let forwards_fails = type_forwards(mut c)?;
+        (emit_type(mut tree, parsed_span(c, lo), move SurfaceTypeKind.Closure { params, ret: Option.Some(ret), from_clause, forwards_fails }), false)
+    } else if eat_kw(mut c, Keyword.Fn) {
+        expect_punct(mut c, Punct.LParen)?;
+        let params = type_inputs(mut c, mut tree, Punct.RParen)?;
+        let ret = type_ret(mut c, mut tree)?
+        (emit_type(mut tree, parsed_span(c, lo), move SurfaceTypeKind.Fn { params, ret }), false)
+    } else if eat_punct(mut c, Punct.Or) {
+        let ret = type_ret(mut c, mut tree)?
+        let from_clause = type_ceiling(mut c)?;
+        let forwards_fails = type_forwards(mut c)?;
+        (emit_type(mut tree, parsed_span(c, lo), move SurfaceTypeKind.Closure { params: Vec.new(), ret, from_clause, forwards_fails }), false)
+    } else if eat_punct(mut c, Punct.Pipe) {
+        let params = type_inputs(mut c, mut tree, Punct.Pipe)?;
+        let ret = type_ret(mut c, mut tree)?
+        let from_clause = type_ceiling(mut c)?;
+        let forwards_fails = type_forwards(mut c)?;
+        (emit_type(mut tree, parsed_span(c, lo), move SurfaceTypeKind.Closure { params, ret, from_clause, forwards_fails }), false)
+    } else if eat_view_type(mut c) {
+        let (elem, allow_arrow) = parse_type_head(mut c, mut tree)?
+        (emit_type(mut tree, parsed_span(c, lo), move SurfaceTypeKind.View { elem }), allow_arrow)
+    } else {
+        (parse_type_atom(mut c, mut tree)?, true)
+    }
+}
+
+/// Parse one primary type or `dyn <atom>` without consuming a trailing bare `->`.
+priv fn parse_type_atom(mut c: ParseCursor, mut tree: Surface) -> SurfaceTyId fails { Rejected } {
+    let lo = peek_lo(c);
+    let pk = peek_kind(c)
+    let kind: SurfaceTypeKind = if pk is Tok.Word {
+        let name = parse_name_path(mut c, WordPosition.TypeHead)?;
+        let args: Vec<SurfaceTyId> = if at_punct(c, Punct.Lt) { parse_expr_type_args(mut c, mut tree)? } else { Vec.new() };
+        SurfaceTypeKind.Path { name, args }
+    } else if eat_punct(mut c, Punct.LBracket) {
+        let elem = parse_type(mut c, mut tree)?;
+        let bracket: SurfaceTypeKind = if eat_punct(mut c, Punct.Semi) {
+            let len = type_len(mut c, .ArrayLength)?; SurfaceTypeKind.Array { elem, len }
+        } else { SurfaceTypeKind.Slice { elem } };
+        expect_punct(mut c, Punct.RBracket)?; bracket
+    } else if c.quote_depth > 0 && eat_punct(mut c, Punct.Dollar) {
+        SurfaceTypeKind.Splice { expr: parse_quote_splice_value(mut c, mut tree)? }
+    } else if at_type_head(c, TypeHead.Dyn) {
+        let at = lo
+        skip_token(mut c)
+        let valid_head = c.angle_tail is .None
+            && c.pos < c.tokens.len()
+            && is_dyn_path_head(c.tokens[c.pos], next_kind(c))
+        if !valid_head {
+            fail parse_gap(at, "`dyn` names a trait, as in `dyn Shape`")
+        }
+        if c.depth >= MAX_PARSE_DEPTH { fail parse_gap(peek_lo(c), "type nesting exceeds maximum parser depth") }
+        c.depth = c.depth + 1
+        defer { c.depth = c.depth - 1 }
+        let inner = parse_type_atom(mut c, mut tree)?
+        if !(tree.types[inner.index()].kind is SurfaceTypeKind.Path) {
+            fail parse_gap(at, "`dyn` names a trait, as in `dyn Shape`")
+        }
+        SurfaceTypeKind.Any { ty: inner }
+    } else if at_type_head(c, TypeHead.Simd) && next_kind(c) is Tok.Punct { p: Punct.Lt } {
+        type_simd(mut c)?
+    } else if at_type_head(c, TypeHead.Buf) && next_kind(c) is Tok.Punct { p: Punct.Lt } {
+        skip_token(mut c)
+        expect_punct(mut c, Punct.Lt)?;
+        let outer_generic = c.generic_depth
+        open_generics(mut c);
+        defer { c.generic_depth = outer_generic }
+        let elem = parse_type(mut c, mut tree)?;
+        type_gt(mut c)?;
+        SurfaceTypeKind.Buf { elem }
+    } else if eat_punct(mut c, Punct.LParen) {
+        if eat_punct(mut c, Punct.RParen) { SurfaceTypeKind.Unit } else {
+            let first = parse_type(mut c, mut tree)?;
+            if eat_punct(mut c, Punct.RParen) {
+                tree.types[first.index()].span = parsed_span(c, lo); return first
+            } else {
+                let items: Vec<SurfaceTyId> = [first];
+                while !eat_punct(mut c, Punct.RParen) {
+                    if !eat_punct(mut c, Punct.Comma) && !peek_newline(c) { fail parse_gap(peek_lo(c), "expected tuple separator") };
+                    if !at_punct(c, Punct.RParen) { items.push(parse_type(mut c, mut tree)?) };
+                };
+                SurfaceTypeKind.Tuple { items }
+            }
+        }
+    } else if at_kw(c, Keyword.SelfType) {
+        skip_token(mut c); SurfaceTypeKind.Path { name: "Self", args: Vec.new() }
+    } else if at_kw(c, Keyword.Mut) {
+        fail parse_gap(lo, mut_type_message(.Other))
+    } else {
+        let name = parse_name_path(mut c, WordPosition.TypeHead)?;
+        let args: Vec<SurfaceTyId> = if at_punct(c, Punct.Lt) { parse_expr_type_args(mut c, mut tree)? } else { Vec.new() };
+        SurfaceTypeKind.Path { name, args }
+    };
+    emit_type(mut tree, parsed_span(c, lo), move kind)
+}
+
+/// Whether the parenthesis at the cursor closes right before `->`: `(A, B) -> R` is a closure
+/// type, where `(A, B)` alone is a tuple and `(A)` a grouped type. A signature's own arrow
+/// follows its parameter list's `)`, which `parse_type` never reads, and `=>` is never a type
+/// arrow so brace-closure headers and match-guard typed holes stop before it.
+priv fn type_arrow_follows(c: ParseCursor) -> bool {
+    let n = c.tokens.len()
+    loop (i: u64 = c.pos, depth: u64 = 0) {
+        if i >= n { break false }
+        let k = c.tokens[i].kind
+        if k is Tok.Punct { p: Punct.LParen } { continue(i + 1, depth + 1) }
+        else if k is Tok.Punct { p: Punct.RParen } {
+            if depth == 0 { break false }
+            else if depth == 1 {
+                if i + 1 >= n { break false }
+                let after = c.tokens[i + 1].kind
+                break after is .Punct(.Arrow)
+            } else { continue(i + 1, depth - 1) }
+        } else { continue(i + 1, depth) }
+    }
+}

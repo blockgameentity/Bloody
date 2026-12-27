@@ -1,0 +1,754 @@
+/// Clean, single-pass PDF 1.7 writer for `split` and `merge`.
+///
+/// Uses raw-span token rewriting to copy verbatim object/stream bytes while
+/// renumbering indirect references (`N G R`) densely, unpacking `/Type /ObjStm`
+/// objects when referenced, rewriting page `/Parent` to the new `/Pages` root,
+/// and materializing inherited `/MediaBox`, `/CropBox`, `/Resources`, and `/Rotate`.
+namespace pdf
+
+priv const REMAP_SKIP: u32 = 0xFFFF_FFFF
+
+@inline
+priv fn check_out_grow(w: Writer, add: u64) fails { Error } {
+    if add > MAX_FILE_SIZE || w.out.len() > MAX_FILE_SIZE - add {
+        fail .LimitExceeded { what: "output PDF size" }
+    }
+}
+
+@inline
+priv fn check_out_size(w: Writer) fails { Error } {
+    if w.out.len() > MAX_FILE_SIZE {
+        fail .LimitExceeded { what: "output PDF size" }
+    }
+}
+
+@inline(always)
+priv fn name_tok_eq(src: [u8], tok: Token, lit: [u8]) -> bool fails { Error } {
+    match tok.kind {
+        .Name { has_hash: false } => tok_eq(src, tok, lit),
+        .Name { has_hash: true } => {
+            let tmp = std.bytes.Bytes.with_capacity(tok.end - tok.start)
+            decode_name_into(src, tok.start, tok.end, mut tmp)?
+            std.bytes.eq(tmp.view_of(), lit)
+        },
+        _ => false,
+    }
+}
+
+pub struct Writer {
+    pub out: std.bytes.Bytes,
+    priv offsets: Vec<u64>,
+    priv next_id: u32,
+    priv page_ids: Vec<u32>,
+}
+
+@derive(Copy, Eq, Show)
+priv struct WorkItem {
+    priv old_num: u32,
+    priv new_num_override: u32,
+    priv page_idx: Option<u32>,
+}
+
+pub fn Writer.new(estimated_bytes: u64) -> Writer {
+    let cap = if estimated_bytes < 4096 { 4096 } else if estimated_bytes > MAX_PREALLOC { MAX_PREALLOC } else { estimated_bytes }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_str("%PDF-1.7\n")
+    out.push_bytes([37, 226, 227, 207, 211, 10])
+    let offsets: Vec<u64> = Vec.with_capacity(256)
+    offsets.push(0) // obj 0 (free head)
+    offsets.push(out.len()) // obj 1 (Catalog)
+    out.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    offsets.push(0) // obj 2 (Pages root, written in finish_pdf)
+    Writer { out, offsets, next_id: 3, page_ids: Vec.with_capacity(256) }
+}
+
+@inline
+priv fn alloc_out_id(mut w: Writer) -> u32 fails { Error } {
+    if w.next_id.to_u64() >= MAX_XREF_SIZE {
+        fail .LimitExceeded { what: "output PDF object count" }
+    }
+    let id = w.next_id
+    w.next_id += 1
+    w.offsets.push(0)
+    id
+}
+
+priv fn assign_or_get(
+    mut w: Writer,
+    doc: Doc,
+    mut remap: Vec<u32>,
+    mut queue: Vec<WorkItem>,
+    old_num: u32,
+    old_gen: u16,
+) -> Option<u32> fails { Error } {
+    let idx = old_num.to_u64()
+    if idx == 0 || idx >= remap.len() { return .None }
+    if !xref_gen_matches(doc, old_num, old_gen) { return .None }
+    let existing = remap[idx]
+    if existing == REMAP_SKIP { return .None }
+    if existing != 0 { return .Some(existing) }
+    let nid = alloc_out_id(mut w)?
+    remap[idx] = nid
+    queue.push(WorkItem { old_num, new_num_override: nid, page_idx: .None })
+    .Some(nid)
+}
+
+priv fn rollback_skipped_obj(
+    mut w: Writer,
+    old_num: u32,
+    body_start: u64,
+    q_start: u64,
+    id_start: u32,
+    mut remap: Vec<u32>,
+    mut queue: Vec<WorkItem>,
+) {
+    w.out.truncate(body_start)
+    for qi in q_start..queue.len() {
+        remap[queue[qi].old_num.to_u64()] = 0
+    }
+    queue.truncate(q_start)
+    w.offsets.truncate(id_start.to_u64())
+    w.next_id = id_start
+    remap[old_num.to_u64()] = REMAP_SKIP
+    w.out.push_str("null\nendobj\n")
+}
+
+pub fn append_doc_pages(
+    mut w: Writer,
+    data: [u8],
+    mut doc: Doc,
+    pages: [PageInfo],
+    selected: [u64],
+) fails { Error } {
+    let n_xref = doc.xref.len()
+    let remap: Vec<u32> = Vec.filled(n_xref, 0u32)
+    // Pre-mark all pages, interior /Pages nodes, and the old /Catalog as skipped so
+    // cross-page references (e.g. /Annots -> /Dest, /P, /B) to unselected pages emit
+    // null instead of dragging in the unselected page and its /Parent tree.
+    for i in 0..pages.len() {
+        let idx = pages[i].obj_num.to_u64()
+        if idx < n_xref { remap[idx] = REMAP_SKIP }
+    }
+    for i in 0..doc.tree_nodes.len() {
+        let idx = doc.tree_nodes[i].to_u64()
+        if idx < n_xref { remap[idx] = REMAP_SKIP }
+    }
+    if doc.root_ref is .Some((rnum, _)) {
+        let ridx = rnum.to_u64()
+        if ridx < n_xref { remap[ridx] = REMAP_SKIP }
+    }
+    let queue: Vec<WorkItem> = Vec.with_capacity(selected.len() * 2 + 16)
+    for i in 0..selected.len() {
+        let pi = selected[i]
+        if pi >= pages.len() {
+            fail .InvalidPageRange { msg: "selected page index out of bounds" }
+        }
+        let p = pages[pi]
+        let old_idx = p.obj_num.to_u64()
+        if old_idx == 0u64 || old_idx >= n_xref { fail .ObjectNotFound { obj_num: old_idx } }
+        let nid = alloc_out_id(mut w)?
+        if remap[old_idx] == 0 || remap[old_idx] == REMAP_SKIP {
+            remap[old_idx] = nid
+        }
+        w.page_ids.push(nid)
+        queue.push(WorkItem { old_num: p.obj_num, new_num_override: nid, page_idx: .Some(pi.to_u32()) })
+    }
+
+    let inh_map: Map<ObjId, u32> = Map.new()
+    // Pre-mark direct compound inherited attrs shared by >= 2 selected pages (0 = shared, needs id).
+    if selected.len() >= 2u64 {
+        let inh_seen: Set<ObjId> = Set.new()
+        let last_shared: [Option<ObjId>; 3] = [.None, .None, .None]
+        for i in 0..selected.len() {
+            let p = pages[selected[i]]
+            let cands: [Option<ObjId>; 3] = [
+                if !p.has_mediabox { p.inh_mediabox } else { .None },
+                if !p.has_cropbox { p.inh_cropbox } else { .None },
+                if !p.has_resources { p.inh_resources } else { .None },
+            ]
+            for ci in 0u64..3u64 {
+                if cands[ci] is .Some(id) {
+                    if last_shared[ci] is .Some(prev) && prev == id { continue }
+                    if (arena_get(doc.arena, id) is .Dict { .. } | .Array { .. }) && !inh_seen.insert(id) {
+                        inh_map.insert(id, 0u32)
+                        last_shared[ci] = .Some(id)
+                    }
+                }
+            }
+        }
+    }
+    let inh_queue: Vec<(ObjId, u32)> = []
+    let head: u64 = 0
+    let inh_head: u64 = 0
+    while head < queue.len() || inh_head < inh_queue.len() {
+        while head < queue.len() {
+            let item = queue[head]
+            head += 1
+            let new_num = item.new_num_override
+            let page_opt: Option<PageInfo> = match item.page_idx {
+                .Some(pi) => .Some(pages[pi.to_u64()]),
+                .None => .None,
+            }
+            emit_remapped_indirect(mut w, data, mut doc, item.old_num, new_num, page_opt, mut remap, mut queue, mut inh_map, mut inh_queue)?
+            check_out_size(w)?
+        }
+        while inh_head < inh_queue.len() {
+            let (obj_id, nid) = inh_queue[inh_head]
+            inh_head += 1
+            w.offsets[nid.to_u64()] = w.out.len()
+            w.out.push_u64(nid.to_u64())
+            w.out.push_str(" 0 obj\n")
+            emit_obj_remapped(mut w, data, doc, obj_id, mut remap, mut queue, 0)?
+            w.out.push_str("\nendobj\n")
+            check_out_size(w)?
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum StreamLenRef {
+    None,
+    Direct(u64),
+    Indirect(u32),
+    Skipped,
+}
+
+priv fn emit_remapped_indirect(
+    mut w: Writer,
+    data: [u8],
+    mut doc: Doc,
+    old_num: u32,
+    new_num: u32,
+    page_opt: Option<PageInfo>,
+    mut remap: Vec<u32>,
+    mut queue: Vec<WorkItem>,
+    mut inh_map: Map<ObjId, u32>,
+    mut inh_queue: Vec<(ObjId, u32)>,
+) fails { Error } {
+    let old_idx = old_num.to_u64()
+    if old_idx == 0u64 || old_idx >= doc.xref.len() { fail .ObjectNotFound { obj_num: old_idx } }
+    let entry = doc.xref[old_idx]
+    match entry.kind {
+        .InUse => {
+            let off = entry.field2
+            if off < doc.header_offset || off >= data.len() {
+                fail .InvalidObject { obj_num: old_num.to_u64(), at: off }
+            }
+            let lex = read_indirect_header(data, off, old_num, entry.field3, false)?
+            skip_ws_comments(data, mut lex)
+            w.offsets[new_num.to_u64()] = w.out.len()
+            w.out.push_u64(new_num.to_u64())
+            w.out.push_str(" 0 obj\n")
+            let body_start = w.out.len()
+            let q_start = queue.len()
+            let id_start = w.next_id
+            let len_ref = rewrite_single_value(mut w, data, data, .Main, doc, mut lex, page_opt, mut remap, mut queue, mut inh_map, mut inh_queue)?
+            if len_ref is .Skipped {
+                rollback_skipped_obj(mut w, old_num, body_start, q_start, id_start, mut remap, mut queue)
+                return
+            }
+            let ap = lex.pos
+            let after = next_token(data, mut lex)?
+            if after.kind is .Kw && tok_eq(data, after, "stream") {
+                let st_start = advance_stream_eol(data, lex.pos, old_num.to_u64())?
+                let slen: u64 = match len_ref {
+                    .Direct(v) => v,
+                    .Indirect(lnum) => {
+                        let lid = get_obj(data, mut doc, lnum)?
+                        let lres = resolve_obj(data, mut doc, lid)?
+                        match arena_get(doc.arena, lres) {
+                            .Int(v) => if v >= 0 { v.to_u64() } else { fail .InvalidStream { obj_num: old_num.to_u64() } },
+                            _ => fail .InvalidStream { obj_num: old_num.to_u64() },
+                        }
+                    },
+                    .None | .Skipped => fail .InvalidStream { obj_num: old_num.to_u64() },
+                }
+                if slen > data.len() || st_start > data.len() - slen {
+                    fail .InvalidStream { obj_num: old_num.to_u64() }
+                }
+                let _ = verify_endstream(data, st_start + slen, old_num.to_u64())?
+                check_out_grow(w, slen + 26u64)?
+                w.out.push_str("\nstream\n")
+                w.out.push_bytes(data[st_start..(st_start + slen)])
+                w.out.push_str("\nendstream\nendobj\n")
+            } else if after.kind is .Kw && tok_eq(data, after, "endobj") {
+                w.out.push_str("\nendobj\n")
+            } else {
+                fail .InvalidObject { obj_num: old_num.to_u64(), at: ap }
+            }
+        },
+        .Compressed => {
+            let stm_num = clamp_u32(entry.field2)
+            let slot_idx = entry.field3.to_u64()
+            let (sstart, send) = locate_objstm_slot(data, mut doc, stm_num, slot_idx, old_num, 0)?
+            let lex = Lexer.new(sstart, send)
+            skip_ws_comments(doc.objstm_pool.view_of(), mut lex)
+            w.offsets[new_num.to_u64()] = w.out.len()
+            w.out.push_u64(new_num.to_u64())
+            w.out.push_str(" 0 obj\n")
+            let body_start = w.out.len()
+            let q_start = queue.len()
+            let id_start = w.next_id
+            let res = rewrite_single_value(mut w, data, doc.objstm_pool.view_of(), .ObjStm, doc, mut lex, page_opt, mut remap, mut queue, mut inh_map, mut inh_queue)?
+            if res is .Skipped {
+                rollback_skipped_obj(mut w, old_num, body_start, q_start, id_start, mut remap, mut queue)
+                return
+            }
+            w.out.push_str("\nendobj\n")
+        },
+        .Free | .Unset => {
+            w.offsets[new_num.to_u64()] = w.out.len()
+            w.out.push_u64(new_num.to_u64())
+            w.out.push_str(" 0 obj\nnull\nendobj\n")
+        },
+    }
+}
+
+/// Scans one PDF value from `lex`, copying verbatim bytes except:
+/// - `N G R` indirect references are rewritten via `remap` and enqueued.
+/// - For a `Page` top-level dict (`depth == 1`), `/Parent` is rewritten to `2 0 R`,
+///   and inherited attributes missing from the page dict are appended before `>>`.
+/// - For a top-level dict, captures `/Length` in case a `stream` follows.
+priv fn rewrite_single_value(
+    mut w: Writer,
+    main: [u8],
+    src: [u8],
+    _src_kind: SpanSrc,
+    doc: Doc,
+    mut lex: Lexer,
+    page_opt: Option<PageInfo>,
+    mut remap: Vec<u32>,
+    mut queue: Vec<WorkItem>,
+    mut inh_map: Map<ObjId, u32>,
+    mut inh_queue: Vec<(ObjId, u32)>,
+) -> StreamLenRef fails { Error } {
+    let copy_from = lex.pos
+    let depth: u64 = 0
+    // Bit `d - 1` indicates whether container at depth `d` is a dict, and whether next token is a value.
+    let is_dict_mask: u64 = 0
+    let is_val_mask: u64 = 0
+    let replace_parent_next = false
+    let drop_attr_next = false
+    let capture_length_next = false
+    let check_type_next = false
+    let len_ref: StreamLenRef = .None
+
+    while true {
+        let tok = next_token(src, mut lex)?
+        if tok.kind is .Eof {
+            fail .UnexpectedEof { at: tok.tok_start }
+        }
+        let bit: u64 = if depth > 0 { 1 << (depth - 1) } else { 0 }
+        let in_dict = depth > 0 && (is_dict_mask & bit) != 0
+        let at_key = in_dict && (is_val_mask & bit) == 0
+
+        if tok.kind is .RDict {
+            if !in_dict || drop_attr_next { fail .Syntax { at: tok.tok_start, msg: "unexpected '>>'" } }
+            if depth == 1 {
+                if page_opt is .Some(p) {
+                    check_out_grow(w, tok.tok_start - copy_from + 32u64)?
+                    w.out.push_bytes(src[copy_from..tok.tok_start])
+                    emit_inherited_page_attrs(mut w, main, doc, p, mut remap, mut queue, mut inh_map, mut inh_queue)?
+                    w.out.push_str(">>")
+                    copy_from = tok.tok_end
+                }
+            }
+            depth -= 1
+            if depth == 0 { break }
+            let pbit: u64 = 1 << (depth - 1)
+            if (is_dict_mask & pbit) != 0 {
+                is_val_mask ^= pbit
+            }
+            continue
+        }
+        if tok.kind is .RBracket {
+            if depth == 0 || in_dict { fail .Syntax { at: tok.tok_start, msg: "unexpected ']'" } }
+            depth -= 1
+            if depth == 0 { break }
+            let pbit: u64 = 1 << (depth - 1)
+            if (is_dict_mask & pbit) != 0 {
+                is_val_mask ^= pbit
+            }
+            continue
+        }
+
+        if at_key {
+            if !(tok.kind is .Name { .. }) {
+                fail .Syntax { at: tok.tok_start, msg: "expected dictionary name key" }
+            }
+            if depth == 1 {
+                if page_opt is .Some(p) {
+                    if name_tok_eq(src, tok, "Parent")? {
+                        replace_parent_next = true
+                    } else if (!p.has_rotate && name_tok_eq(src, tok, "Rotate")?)
+                        || (!p.has_mediabox && name_tok_eq(src, tok, "MediaBox")?)
+                        || (!p.has_cropbox && name_tok_eq(src, tok, "CropBox")?)
+                        || (!p.has_resources && name_tok_eq(src, tok, "Resources")?) {
+                        check_out_grow(w, tok.tok_start - copy_from + 16u64)?
+                        w.out.push_bytes(src[copy_from..tok.tok_start])
+                        copy_from = lex.pos
+                        drop_attr_next = true
+                    } else if name_tok_eq(src, tok, "Length")? {
+                        capture_length_next = true
+                    }
+                } else if name_tok_eq(src, tok, "Length")? {
+                    capture_length_next = true
+                } else if name_tok_eq(src, tok, "Type")? {
+                    check_type_next = true
+                }
+            }
+            is_val_mask ^= bit
+            continue
+        }
+
+        if check_type_next {
+            check_type_next = false
+            if tok.kind is .Name { .. } {
+                if name_tok_eq(src, tok, "Page")? || name_tok_eq(src, tok, "Pages")? || name_tok_eq(src, tok, "Catalog")? {
+                    return .Skipped
+                }
+            }
+        }
+
+        if drop_attr_next {
+            drop_attr_next = false
+            skip_one_value(src, tok, mut lex, 0)?
+            copy_from = lex.pos
+            is_val_mask ^= bit
+            continue
+        }
+
+        if replace_parent_next {
+            replace_parent_next = false
+            // Flush up to this value, skip the old value (e.g. `12 0 R`), emit `2 0 R`.
+            check_out_grow(w, tok.tok_start - copy_from + 32u64)?
+            w.out.push_bytes(src[copy_from..tok.tok_start])
+            skip_one_value(src, tok, mut lex, 0)?
+            if w.out.len() > 0u64 && is_pdf_regular(w.out.byte(w.out.len() - 1u64)) {
+                w.out.push_byte(' ')
+            }
+            w.out.push_str("2 0 R")
+            copy_from = lex.pos
+            is_val_mask ^= bit
+            continue
+        }
+
+        if tok.kind is .LDict {
+            capture_length_next = false
+            depth += 1
+            if depth > MAX_DEPTH { fail .DepthLimitExceeded }
+            let nbit: u64 = 1 << (depth - 1)
+            is_dict_mask |= nbit
+            is_val_mask &= (0xFFFF_FFFF_FFFF_FFFF ^ nbit)
+            continue
+        }
+        if tok.kind is .LBracket {
+            capture_length_next = false
+            depth += 1
+            if depth > MAX_DEPTH { fail .DepthLimitExceeded }
+            let nbit: u64 = 1 << (depth - 1)
+            is_dict_mask &= (0xFFFF_FFFF_FFFF_FFFF ^ nbit)
+            is_val_mask &= (0xFFFF_FFFF_FFFF_FFFF ^ nbit)
+            continue
+        }
+
+        // Scalar value: check for `N G R` indirect reference.
+        if tok.kind is .Int(v) {
+            if v >= 0 && v <= 0xFFFF_FFFF {
+                if try_read_ref_tail(src, mut lex) is .Some((old_gen, r_end)) {
+                    let old_ref = v.to_u32()
+                    if capture_length_next {
+                        len_ref = if xref_gen_matches(doc, old_ref, old_gen) { .Indirect(old_ref) } else { .None }
+                        capture_length_next = false
+                    }
+                    check_out_grow(w, tok.tok_start - copy_from + 32u64)?
+                    w.out.push_bytes(src[copy_from..tok.tok_start])
+                    match assign_or_get(mut w, doc, mut remap, mut queue, old_ref, old_gen)? {
+                        .Some(nid) => {
+                            w.out.push_u64(nid.to_u64())
+                            w.out.push_str(" 0 R")
+                        },
+                        .None => w.out.push_str("null"),
+                    }
+                    copy_from = r_end
+                    if depth == 0 { break }
+                    if in_dict { is_val_mask ^= bit }
+                    continue
+                }
+            }
+            if capture_length_next {
+                if v >= 0 { len_ref = .Direct(v.to_u64()) }
+                capture_length_next = false
+            }
+        } else {
+            capture_length_next = false
+        }
+
+        if depth == 0 { break }
+        if in_dict { is_val_mask ^= bit }
+    }
+    check_out_grow(w, lex.pos - copy_from + 32u64)?
+    w.out.push_bytes(src[copy_from..lex.pos])
+    len_ref
+}
+
+priv fn skip_one_value(src: [u8], first: Token, mut lex: Lexer, depth: u64) fails { Error } {
+    if depth > MAX_DEPTH { fail .DepthLimitExceeded }
+    match first.kind {
+        .LDict => {
+            while true {
+                let t = next_token(src, mut lex)?
+                if t.kind is .RDict { return }
+                skip_one_value(src, t, mut lex, depth + 1)?
+            }
+        },
+        .LBracket => {
+            while true {
+                let t = next_token(src, mut lex)?
+                if t.kind is .RBracket { return }
+                skip_one_value(src, t, mut lex, depth + 1)?
+            }
+        },
+        .Int(v) => if v >= 0 && v <= 0xFFFF_FFFF {
+            let _ = try_read_ref_tail(src, mut lex)
+        },
+        .Eof => fail .UnexpectedEof { at: first.tok_start },
+        _ => {},
+    }
+}
+
+priv fn emit_inherited_attr(
+    mut w: Writer,
+    main: [u8],
+    doc: Doc,
+    key: str,
+    id: ObjId,
+    mut remap: Vec<u32>,
+    mut queue: Vec<WorkItem>,
+    mut inh_map: Map<ObjId, u32>,
+    mut inh_queue: Vec<(ObjId, u32)>,
+) fails { Error } {
+    check_out_grow(w, key.len() + 32u64)?
+    w.out.push_str(key)
+    let found: Option<u32> = if inh_map.is_empty() { .None } else { inh_map.get_cloned(id) }
+    match found {
+        .Some(existing) => {
+            let nid: u32 = if existing != 0u32 {
+                existing
+            } else {
+                let fresh = alloc_out_id(mut w)?
+                inh_map.insert(id, fresh)
+                inh_queue.push((id, fresh))
+                fresh
+            }
+            w.out.push_u64(nid.to_u64())
+            w.out.push_str(" 0 R")
+        },
+        .None => emit_obj_remapped(mut w, main, doc, id, mut remap, mut queue, 0)?,
+    }
+}
+
+priv fn emit_inherited_page_attrs(
+    mut w: Writer,
+    main: [u8],
+    doc: Doc,
+    p: PageInfo,
+    mut remap: Vec<u32>,
+    mut queue: Vec<WorkItem>,
+    mut inh_map: Map<ObjId, u32>,
+    mut inh_queue: Vec<(ObjId, u32)>,
+) fails { Error } {
+    if !p.has_mediabox {
+        if p.inh_mediabox is .Some(mb) {
+            emit_inherited_attr(mut w, main, doc, " /MediaBox ", mb, mut remap, mut queue, mut inh_map, mut inh_queue)?
+        }
+    }
+    if !p.has_cropbox {
+        if p.inh_cropbox is .Some(cb) {
+            emit_inherited_attr(mut w, main, doc, " /CropBox ", cb, mut remap, mut queue, mut inh_map, mut inh_queue)?
+        }
+    }
+    if !p.has_resources {
+        if p.inh_resources is .Some(res) {
+            emit_inherited_attr(mut w, main, doc, " /Resources ", res, mut remap, mut queue, mut inh_map, mut inh_queue)?
+        }
+    }
+    if !p.has_rotate {
+        if p.inh_rotate is .Some(rot) {
+            check_out_grow(w, 64u64)?
+            w.out.push_str(" /Rotate ")
+            w.out.push_i64(rot)
+        }
+    }
+    w.out.push_byte(' ')
+}
+
+priv fn emit_obj_remapped(
+    mut w: Writer,
+    main: [u8],
+    doc: Doc,
+    id: ObjId,
+    mut remap: Vec<u32>,
+    mut queue: Vec<WorkItem>,
+    depth: u64,
+) fails { Error } {
+    if depth > MAX_DEPTH { fail .DepthLimitExceeded }
+    check_out_size(w)?
+    let pool = doc.arena.pool.view_of()
+    let os = doc.objstm_pool.view_of()
+    match arena_get(doc.arena, id) {
+        .Null => w.out.push_str("null"),
+        .Bool(true) => w.out.push_str("true"),
+        .Bool(false) => w.out.push_str("false"),
+        .Int(v) => w.out.push_i64(v),
+        .Real(sp) => { check_out_grow(w, sp.len + 16u64)?; push_span(mut w.out, main, pool, os, sp) },
+        .Name(sp) => {
+            check_out_grow(w, sp.len * 3u64 + 16u64)?
+            w.out.push_byte('/')
+            emit_escaped_name(mut w.out, main, pool, os, sp)
+        },
+        .Str(sp) => {
+            check_out_grow(w, sp.len * 2u64 + 16u64)?
+            w.out.push_byte('(')
+            emit_escaped_str(mut w.out, main, pool, os, sp)
+            w.out.push_byte(')')
+        },
+        .Ref { num, gen } => {
+            match assign_or_get(mut w, doc, mut remap, mut queue, num, gen)? {
+                .Some(nid) => {
+                    w.out.push_u64(nid.to_u64())
+                    w.out.push_str(" 0 R")
+                },
+                .None => w.out.push_str("null"),
+            }
+        },
+        .Array { start, len } => {
+            w.out.push_str("[ ")
+            let s = start.to_u64()
+            let n = len.to_u64()
+            for i in 0..n {
+                emit_obj_remapped(mut w, main, doc, doc.arena.items[s + i], mut remap, mut queue, depth + 1)?
+                w.out.push_byte(' ')
+            }
+            w.out.push_byte(']')
+        },
+        .Dict { start, len } => {
+            w.out.push_str("<< ")
+            let s = start.to_u64()
+            let n = len.to_u64()
+            for i in 0..n {
+                let e = doc.arena.entries[s + i]
+                check_out_grow(w, e.key.len * 3u64 + 16u64)?
+                w.out.push_byte('/')
+                emit_escaped_name(mut w.out, main, pool, os, e.key)
+                w.out.push_byte(' ')
+                emit_obj_remapped(mut w, main, doc, e.val, mut remap, mut queue, depth + 1)?
+                w.out.push_byte(' ')
+            }
+            w.out.push_str(">>")
+        },
+        .Stream { .. } => fail .Syntax { at: 0, msg: "inline stream object" },
+    }
+}
+
+priv fn emit_escaped_name(mut out: std.bytes.Bytes, main: [u8], pool: [u8], os: [u8], sp: ByteSpan) {
+    let src: [u8] = match sp.src {
+        .Main => main,
+        .Pool => pool,
+        .ObjStm => os,
+    }
+    let end = std.num.min<u64>(sp.start + sp.len, src.len())
+    let run = sp.start
+    for i in sp.start..end {
+        let b = src[i]
+        if b < 33u8 || b > 126u8 || b == '#' || !is_pdf_regular(b) {
+            if i > run { out.push_bytes(src[run..i]) }
+            out.push_byte('#')
+            out.push_hex(b.to_u64(), 2u64, .Upper)
+            run = i + 1u64
+        }
+    }
+    if end > run { out.push_bytes(src[run..end]) }
+}
+
+priv fn emit_escaped_str(mut out: std.bytes.Bytes, main: [u8], pool: [u8], os: [u8], sp: ByteSpan) {
+    let src: [u8] = match sp.src {
+        .Main => main,
+        .Pool => pool,
+        .ObjStm => os,
+    }
+    let end = std.num.min<u64>(sp.start + sp.len, src.len())
+    if sp.start >= end { return }
+    out.reserve(end - sp.start)
+    let at: u64 = sp.start
+    let h1: u64 = std.bytes.find_byte3(src, at, end, '(', ')', '\\')
+    while at < end {
+        let hit: u64 = std.bytes.find_byte(src, at, h1, '\r')
+        if hit > at { out.push_bytes(src[at..hit]) }
+        if hit >= end { break }
+        if hit < h1 {
+            out.push_str("\\r")
+            at = hit + 1u64
+        } else {
+            out.push_byte('\\')
+            out.push_byte(src[hit])
+            at = hit + 1u64
+            if at < end { h1 = std.bytes.find_byte3(src, at, end, '(', ')', '\\') }
+        }
+    }
+}
+
+pub fn finish_pdf(mut w: Writer) fails { Error } {
+    let total = w.next_id.to_u64()
+    // Reserve space for Pages root + 20-byte xref table + trailer.
+    let tail_est = w.page_ids.len() * 12u64 + total * 20u64 + 256u64
+    check_out_grow(w, tail_est)?
+    w.out.reserve(tail_est)
+    w.offsets[2] = w.out.len()
+    w.out.push_str("2 0 obj\n<< /Type /Pages /Count ")
+    w.out.push_u64(w.page_ids.len())
+    w.out.push_str(" /Kids [ ")
+    for i in 0..w.page_ids.len() {
+        w.out.push_u64(w.page_ids[i].to_u64())
+        w.out.push_str(" 0 R ")
+    }
+    w.out.push_str("] >>\nendobj\n")
+
+    let xref_off = w.out.len()
+    w.out.push_str("xref\n0 ")
+    w.out.push_u64(total)
+    w.out.push_str("\n0000000000 65535 f \n")
+    let pairs: [u8] = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+    if total > 1u64 {
+        let n_rows = total - 1u64
+        let base = w.out.len()
+        w.out.resize(base + n_rows * 20u64, 0u8)
+        let dst = w.out.slice_mut(base, base + n_rows * 20u64)
+        let offs = w.offsets.view_of()
+        let at: u64 = 0u64
+        for i in 1u64..total {
+            let off = offs[i]
+            if off > 9_999_999_999u64 {
+                w.out.truncate(base + at)
+                fail .LimitExceeded { what: "classic xref 10-digit offset" }
+            }
+            let hi = off / 100_000_000u64; let r1 = off - hi * 100_000_000u64
+            let p1 = r1 / 1_000_000u64; let r2 = r1 - p1 * 1_000_000u64
+            let p2 = r2 / 10_000u64; let r3 = r2 - p2 * 10_000u64
+            let p3 = r3 / 100u64; let p4 = r3 - p3 * 100u64
+            std.bytes.store_u16_le_slice(mut dst, at, std.bytes.load_u16_le(pairs, hi * 2u64))
+            std.bytes.store_u16_le_slice(mut dst, at + 2u64, std.bytes.load_u16_le(pairs, p1 * 2u64))
+            std.bytes.store_u16_le_slice(mut dst, at + 4u64, std.bytes.load_u16_le(pairs, p2 * 2u64))
+            std.bytes.store_u16_le_slice(mut dst, at + 6u64, std.bytes.load_u16_le(pairs, p3 * 2u64))
+            std.bytes.store_u16_le_slice(mut dst, at + 8u64, std.bytes.load_u16_le(pairs, p4 * 2u64))
+            std.bytes.store_u64_le_slice(mut dst, at + 10u64, 0x6E20_3030_3030_3020u64)
+            std.bytes.store_u16_le_slice(mut dst, at + 18u64, 0x0A20u16)
+            at += 20u64
+        }
+    }
+    w.out.push_str("trailer\n<< /Size ")
+    w.out.push_u64(total)
+    w.out.push_str(" /Root 1 0 R >>\nstartxref\n")
+    w.out.push_u64(xref_off)
+    w.out.push_str("\n%%EOF\n")
+}

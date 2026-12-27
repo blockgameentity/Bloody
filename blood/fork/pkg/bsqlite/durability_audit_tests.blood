@@ -1,0 +1,453 @@
+namespace bsqlite;
+
+// Durability, crash-recovery, and MVCC audit regressions.
+
+/// A symbolic link at `link` naming `target`, made by the host's `ln -s`.
+priv fn da_symlink(target: str, link: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command("ln")
+    std.sys.arg(mut cmd, "-s")
+    std.sys.arg(mut cmd, target)
+    std.sys.arg(mut cmd, link)
+    let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+    let ok: std.sys.Exit = std.sys.Exit.Code { code: 0u8 }
+    if out.status != ok { fail std.sys.io(std.sys.IoKind.Invalid, "ln -s failed") }
+}
+
+/// The length of the file open as `raw`; a failed fstat is an error, never 0.
+priv fn da_fd_len(raw: i32) -> u64 needs { std.sys.Fs } fails { Error } {
+    match fd_io(raw, |fd: std.os.Fd| -> Result<std.sys.Stat, std.sys.IoError> {
+        try std.sys.Fs.stat_fd(fd)
+    }) {
+        .Ok(st) => st.len,
+        .Err(_) => fail Error.Io,
+    }
+}
+
+test "durability audit P0-1 a torn or zeroed unpinned WAL header recovers as zero frames" {
+    provide { std.sys.MemFs } {
+        // Zero-filled 32-byte header.
+        std.sys.Fs.write("/wal", test_bytes(FIXTURE_WAL_DB))?
+        let zeros = std.bytes.Bytes.zeroed(32)
+        std.sys.Fs.write("/wal-wal", std.bytes.Bytes.into_vec(move zeros))?
+        let z = open_test_log()?
+        assert wal_pages(z) == 0 && page_count(z) == 2
+        assert resolve(mut z, pg(1), .Current)? is .Main
+        Pager.close(move z)
+        // A torn header over a whole committed log: its checksum no longer
+        // matches, so every frame behind it is ignored rather than refused.
+        let torn = std.bytes.Bytes.from_vec(test_bytes(FIXTURE_WAL))
+        torn.set(24, torn.view_of()[24] ^ 1)
+        std.sys.Fs.write("/wal-wal", std.bytes.Bytes.into_vec(move torn))?
+        let t = open_test_log()?
+        assert wal_pages(t) == 0 && page_count(t) == 2
+        assert resolve(mut t, pg(2), .Current)? is .Main
+        Pager.close(move t)
+        // A checksum-valid header of an unknown version still fails closed.
+        let version = wal_header(WAL_MAGIC_NATIVE, WAL_VERSION + 1, 4096, 7, 9)
+        let (s1, s2) = wal_cksum(version.view_of()[0..24], 0, 0, false)
+        assert be32(version.view_of(), 24)? == s1 && be32(version.view_of(), 28)? == s2
+        std.sys.Fs.write("/wal-wal", version)?
+        assert try { let p = open_test_log()?; Pager.close(move p); false } catch { e => e is .Unsupported }
+        // A checksum-valid header for a different page size is still Corrupt.
+        std.sys.Fs.write("/wal-wal", wal_header(WAL_MAGIC_NATIVE, WAL_VERSION, 512, 7, 9))?
+        assert try { let p = open_test_log()?; Pager.close(move p); false } catch { e => e is .Corrupt }
+    }
+}
+
+test "durability audit P1-1 dangling symlink and racing empty journal are refused by O_EXCL" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("da-journal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let original = numbered_pages(12)?
+        let empty = std.bytes.Bytes.new()
+        // A dangling symlink at the journal name must never be followed or created.
+        let db1 = "$dir/db1"
+        lp_seed(db1, original.view_of())?
+        let p = lp_open(db1, dir, 4)?
+        // Seal first: faulting pages rechecks the lease, which would refuse
+        // the planted name before the journal is ever created.
+        let touch1: Vec<u32> = [3]
+        let batch1 = uj_seal_pages(mut p, touch1.view_of())?
+        let target = "$dir/gone"
+        let linked = try da_symlink(target, "$db1-journal")
+        let armed1 = match linked {
+            .Ok(_) => try arm_undo(mut p, batch1, .Default),
+            .Err(e) => {
+                abort_sealed(mut p, move batch1)
+                Pager.close(move p)
+                fail e
+            }
+        }
+        abort_sealed(mut p, move batch1)
+        Pager.close(move p)
+        match armed1 {
+            .Ok(_) => fail Error.Corrupt,
+            .Err(e) => assert e is .Busy,
+        }
+        assert !lp_exists(target)?
+        assert std.sys.Fs.lstat("$db1-journal")?.kind is .Symlink
+        let main1 = lp_read(db1)?
+        assert main1.view_of().eq(original.view_of())
+        // A racing zero-byte foreign journal is never adopted or unlinked.
+        let db2 = "$dir/db2"
+        lp_seed(db2, original.view_of())?
+        let q = lp_open(db2, dir, 4)?
+        let touch2: Vec<u32> = [4]
+        let batch2 = uj_seal_pages(mut q, touch2.view_of())?
+        let seeded = try lp_seed("$db2-journal", empty.view_of())
+        let armed2 = match seeded {
+            .Ok(_) => try arm_undo(mut q, batch2, .Default),
+            .Err(e) => {
+                abort_sealed(mut q, move batch2)
+                Pager.close(move q)
+                fail e
+            }
+        }
+        abort_sealed(mut q, move batch2)
+        Pager.close(move q)
+        match armed2 {
+            .Ok(_) => fail Error.Corrupt,
+            .Err(e) => assert e is .Busy,
+        }
+        let raced = lp_read("$db2-journal")?
+        let main2 = lp_read(db2)?
+        assert lp_exists("$db2-journal")? && raced.len() == 0
+        assert main2.view_of().eq(original.view_of())
+    }
+}
+
+test "durability audit P1-2 check_lease refuses sidecars appearing after an absent slot" {
+    provide { std.sys.MemFs } {
+        let main = numbered_pages(4)?
+        lp_seed("/db", main.view_of())?
+        let p = lp_open("/db", "/", 4)?
+        defer Pager.close(move p)
+        check_lease(p)?
+        let empty = std.bytes.Bytes.new()
+        for path in ["/db-shm", "/db-wal", "/db-journal"] {
+            lp_seed(path, empty.view_of())?
+            assert try { check_lease(p)?; false } catch { e => e is .Busy }
+            std.sys.Fs.remove(path)?
+            check_lease(p)?
+        }
+    }
+}
+
+test "a sealed dynamic rollback pager checks sidecars even without a main lock" {
+    provide { std.sys.MemFs } {
+        let main = numbered_pages(4)?
+        lp_seed("/db", main.view_of())?
+        let p = lp_open("/db", "/", 4)?
+        defer Pager.close(move p)
+        let batch = uj_seal_pages(mut p, [4])?
+        defer abort_sealed(mut p, move batch)
+        p.rollback_dynamic = true
+        p.main_lock = .None
+        assert is_rollback_dynamic(p)
+        assert p.lease.guard is .Private
+        assert p.phase is .Sealed
+        assert p.main_lock is .None
+        check_lease(p)?
+        std.sys.Fs.write("/db-wal", [42])?
+        assert (try check_lease(p)) is .Err(.Busy)
+    }
+}
+
+test "durability audit P1-2 an absent main refuses a new or replaced empty sidecar" {
+    provide { std.sys.MemFs } {
+        let empty = std.bytes.Bytes.new()
+        lp_seed("/new-journal", empty.view_of())?
+        let p = acquire("/new", .Exclusive, "/")?
+        defer Pager.close(move p)
+        assert p.lease.guard is .Absent && p.files.journal is .Some && p.files.wal is .None
+        check_lease(p)?
+        // A new empty WAL name belongs to another creator.
+        lp_seed("/new-wal", empty.view_of())?
+        assert try { check_lease(p)?; false } catch { e => e is .Busy }
+        std.sys.Fs.remove("/new-wal")?
+        check_lease(p)?
+        // The sampled empty journal replaced by a different empty file.
+        lp_seed("/stage", empty.view_of())?
+        std.sys.Fs.rename("/stage", "/new-journal")?
+        assert try { check_lease(p)?; false } catch { e => e is .Busy }
+    }
+}
+
+test "durability audit P1-3 restore_hot never forges Proof.Closed for an unadmitted pager" {
+    provide { std.sys.MemFs } {
+        let _ = uj_hot_fixture()?
+        let p = lp_open("/db", "/", 4)?
+        p.proof = .Needed
+        restore_hot(mut p)?
+        assert p.proof is .Needed && !vs_proven(p) && p.phase is .Snapshot
+        assert try { begin(mut p, .Auto)?; false } catch { e => e is .Transaction }
+        Pager.close(move p)
+        let _ = uj_hot_fixture()?
+        let q = lp_open("/db", "/", 4)?
+        assert vs_proven(q)
+        restore_hot(mut q)?
+        assert vs_proven(q) && q.proof is .Closed
+        Pager.close(move q)
+    }
+}
+
+test "durability audit P1-4 change_mode refuses an unadmitted WAL pager without unlinking sidecars" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("da-mode")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        ww_seed(dir)?
+        let index = std.bytes.Bytes.zeroed(32768)
+        lp_seed("$dir/db-shm", index.view_of())?
+        ww_mark_index("$dir/db-shm")?
+        let wal_before = lp_read("$dir/db-wal")?
+        let main_before = lp_read("$dir/db")?
+        let shm_before = lp_read("$dir/db-shm")?
+        {
+            let p = acquire("$dir/db", .Exclusive, dir)?
+            defer Pager.close(move p)
+            assert p.proof is .Needed && p.lease.guard is .IdleLocked
+            let cfg = Settings {}
+            let refused = try { let _ = change_mode(mut p, .Rollback, mut cfg)?; false } catch { e => e is .Transaction }
+            assert refused
+            assert p.phase is .Snapshot && p.snap.base is .Wal
+            assert lp_exists("$dir/db-wal")? && lp_exists("$dir/db-shm")?
+        }
+        // Close before reading: Windows mandatorily locks -shm[120, 129).
+        let wal_after = lp_read("$dir/db-wal")?
+        let shm_after = lp_read("$dir/db-shm")?
+        let main_after = lp_read("$dir/db")?
+        assert wal_after.view_of().eq(wal_before.view_of())
+        assert shm_after.view_of().eq(shm_before.view_of())
+        assert main_after.view_of().eq(main_before.view_of())
+    }
+}
+
+test "durability audit P1-4 a retire that fails after unlinking the log poisons the pager" {
+    provide { std.sys.MemFs, DaFaultCtrlMem } {
+        lp_seed("/db", FIXTURE_WAL_DB)?
+        lp_seed("/db-wal", FIXTURE_WAL)?
+        let p = lp_open("/db", "/", 4)?
+        defer Pager.close(move p)
+        // An idle stock index held under the exclusive lock, adopted after open.
+        let index = std.bytes.Bytes.zeroed(32768)
+        lp_seed("/db-shm", index.view_of())?
+        p.files.shm = .Some(test_slot("/db-shm")?)
+        p.lease.guard = .IdleLocked
+        let cfg = Settings {}
+        DaFaultCtrl.arm(DA_FAIL_SHM_REMOVE)
+        let failed = false
+        provide { DaFaultFs } {
+            failed = try { change_mode(mut p, .Rollback, mut cfg)?; false } catch { e => e is .Io }
+        }
+        assert failed && p.phase is .Poisoned && !DaFaultCtrl.take(DA_FAIL_SHM_REMOVE, "/db-shm")
+        // The log was unlinked; the index whose unlink failed is still named.
+        assert !lp_exists("/db-wal")? && lp_exists("/db-shm")?
+    }
+}
+
+/// lp_open with the directory cap set before the hot journal is scanned, so a
+/// journal with more records than flat_keys opens in replay mode.
+priv fn da_open_capped(path: str, flat_keys: u32) -> Pager needs { std.sys.Fs } fails { Error } {
+    let p = opening_pager(path, .Exclusive, "/")?
+    errdefer Pager.close(move p)
+    p.files.main = .Some(test_slot(path)?)
+    p.files.journal = .Some(test_slot("$path-journal")?)
+    p.lease.guard = .Private
+    p.work.limits.flat_keys = flat_keys
+    finish_open(mut p)?
+    limit_frames(mut p, 4)?
+    p.proof = .Closed(p.lease.id, p.snap.id)
+    p
+}
+
+/// Two stock segments over a four-page main: segment 1 lists page 2, segment 2
+/// lists page 2 again (with different bytes) and page 3.
+priv fn da_dup_journal(original: [u8], second_page: [u8]) -> std.bytes.Bytes {
+    let j = uj_header(1, 11, 4, 512, 512)
+    let r2 = uj_record(2, original[512..1024], 11)
+    j.push_bytes(r2.view_of())
+    while j.len() % 512 != 0 { j.push_byte(0) }
+    let h1 = uj_header(2, 2222, 4, 512, 512)
+    j.push_bytes(h1.view_of())
+    let r2b = uj_record(2, second_page, 2222)
+    let r3 = uj_record(3, original[1024..1536], 2222)
+    j.push_bytes(r2b.view_of())
+    j.push_bytes(r3.view_of())
+    while j.len() % 512 != 0 { j.push_byte(0) }
+    let tail = std.bytes.Bytes.zeroed(512)
+    j.push_bytes(tail.view_of())
+    j
+}
+
+test "durability audit P1-5 multi-segment hot journal duplicate page restores its last valid record" {
+    provide { std.sys.MemFs } {
+        let original = lp_pages(512, 4)?
+        let damaged = original.clone()
+        for i in 512..1536 { damaged[i] = 0xee }
+        let second = std.bytes.Bytes.from_vec(test_bytes(original.view_of()[512..1024]))
+        second.set(8, 0x99)
+        let j = da_dup_journal(original.view_of(), second.view_of())
+        // Indexed directory mode.
+        lp_seed("/db", damaged.view_of())?
+        lp_seed("/db-journal", j.view_of())?
+        let p = lp_open("/db", "/", 4)?
+        assert p.snap.base is .Recovered
+        match p.snap.base {
+            .Recovered(rec) => assert rec.map is .Indexed,
+            _ => fail Error.Corrupt,
+        }
+        assert lp_is(mut p, 2, 8, b"\x99\x00\x00\x00")?
+        restore_hot(mut p)?
+        let restored = lp_read("/db")?
+        assert restored.view_of()[512..1024].eq(second.view_of())
+        assert restored.view_of()[1024..1536].eq(original.view_of()[1024..1536])
+        assert !lp_exists("/db-journal")?
+        Pager.close(move p)
+        // Replay directory mode: three records exceed a two-key cap.
+        lp_seed("/db", damaged.view_of())?
+        lp_seed("/db-journal", j.view_of())?
+        let q = da_open_capped("/db", 2)?
+        match q.snap.base {
+            .Recovered(rec) => assert rec.map is .Replay,
+            _ => fail Error.Corrupt,
+        }
+        assert lp_is(mut q, 2, 8, b"\x99\x00\x00\x00")?
+        restore_hot(mut q)?
+        let replayed = lp_read("/db")?
+        assert replayed.view_of()[512..1024].eq(second.view_of())
+        assert replayed.view_of()[1024..1536].eq(original.view_of()[1024..1536])
+        assert !lp_exists("/db-journal")?
+        Pager.close(move q)
+    }
+}
+
+test "durability audit P2-1 build_index maps only the final extent of the committed log" {
+    let data = std.bytes.Bytes.zeroed(512)
+    let w = wal_header(WAL_MAGIC_NATIVE, WAL_VERSION, 512, 7, 9)
+    let h = parse_wal_header(w.view_of())?
+    let (c1, c2) = h_wal_frame(mut w, 4, 0, data.view_of(), 7, 9, h.cksum1, h.cksum2)
+    let (c3, c4) = h_wal_frame(mut w, 2, 0, data.view_of(), 7, 9, c1, c2)
+    let (c5, c6) = h_wal_frame(mut w, 1, 4, data.view_of(), 7, 9, c3, c4)
+    let (c7, c8) = h_wal_frame(mut w, 3, 0, data.view_of(), 7, 9, c5, c6)
+    let (c9, c10) = h_wal_frame(mut w, 1, 2, data.view_of(), 7, 9, c7, c8)
+    let frames: std.SecureMap<u32, u64> = std.SecureMap.with_key<u32, u64>(default_hash_key())
+    let info = WalInfo { page_size: 0, frames: 0, last_db_size: 0, valid: false }
+    assert build_index(w.view_of(), 512, mut frames, mut info)?
+    assert info.valid && info.frames == 5 && info.last_db_size == 2
+    assert frames.len() == 2
+    assert frames.get_cloned(1) == .Some(5) && frames.get_cloned(2) == .Some(2)
+    assert frames.get_cloned(3) == .None && frames.get_cloned(4) == .None
+    // Regrowing to 4 pages without new frames for 3 and 4 maps their newest
+    // committed frames again, exactly as wal_directory reads the final extent.
+    let _ = h_wal_frame(mut w, 2, 4, data.view_of(), 7, 9, c9, c10)
+    assert build_index(w.view_of(), 512, mut frames, mut info)?
+    assert info.frames == 6 && info.last_db_size == 4 && frames.len() == 4
+    assert frames.get_cloned(1) == .Some(5) && frames.get_cloned(2) == .Some(6)
+    assert frames.get_cloned(3) == .Some(4) && frames.get_cloned(4) == .Some(1)
+}
+
+test "durability audit P2-2 parse_header refuses asymmetric version bytes" {
+    let page = std.bytes.Bytes.zeroed(512)
+    page.copy_from_slice(0, DB_MAGIC, 0, DB_MAGIC_LEN)
+    page.set(16, 0x02)
+    page.set(17, 0x00)
+    page.set(18, 1)
+    page.set(19, 2)
+    page.set(21, 64)
+    page.set(22, 32)
+    page.set(23, 32)
+    assert try { let _ = parse_header(page.view_of())?; false } catch { e => e is .InvalidHeader }
+    page.set(18, 2)
+    page.set(19, 1)
+    assert try { let _ = parse_header(page.view_of())?; false } catch { e => e is .InvalidHeader }
+    page.set(18, 1)
+    page.set(19, 1)
+    assert parse_header(page.view_of())?.page_size == 512
+    page.set(18, 2)
+    page.set(19, 2)
+    assert parse_header(page.view_of())?.write_version == 2
+}
+
+test "durability audit P2-4 clear_private truncates the spilled body file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("da-bodies")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let original = numbered_pages(30)?
+        std.sys.Fs.write("$dir/db", original)?
+        let p = vt_pager("$dir/db", dir, 4)?
+        defer Pager.close(move p)
+        begin(mut p, .Explicit)?
+        for n in 2..10 {
+            let mark = std.bytes.Bytes.zeroed(4)
+            mark.put_u32_le(0, (n * 1111).to_u32().swap_bytes())
+            vt_put(mut p, n.to_u32(), 8, mark.view_of())?
+        }
+        assert p.work.body_high > 0
+        let .Some(body) = p.work.bodies else { fail Error.Io }
+        assert da_fd_len(body.write)? > 0
+        abort(mut p)?
+        assert p.work.body_high == 0
+        let .Some(after_body) = p.work.bodies else { fail Error.Io }
+        assert da_fd_len(after_body.write)? == 0
+    }
+}
+
+/// Fail the next path stat.
+priv const DA_FAIL_STAT: u8 = 1
+/// Fail the next unlink of a `-shm` name.
+priv const DA_FAIL_SHM_REMOVE: u8 = 2
+
+shareable service DaFaultCtrl {
+    fn arm(mode: u8);
+    fn take(mode: u8, path: str) -> bool;
+}
+
+layer DaFaultCtrlMem: DaFaultCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<u8>> = std.sync.Shared.new_mutex(0u8);
+    fn arm(mode: u8) {
+        state.with_mutex(|mut s: u8| { s = mode; });
+    }
+    fn take(mode: u8, path: str) -> bool {
+        state.with_mutex(|mut s: u8| -> bool {
+            if s == mode && (mode != DA_FAIL_SHM_REMOVE || path.ends_with("-shm")) {
+                s = 0u8;
+                true
+            } else {
+                false
+            }
+        })
+    }
+}
+
+layer DaFaultFs: std.sys.Fs needs { std.sys.Fs, DaFaultCtrl } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> {
+        Option.None
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if DaFaultCtrl.take(DA_FAIL_STAT, path) { fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, path) }
+        std.sys.Fs.stat(path)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        if DaFaultCtrl.take(DA_FAIL_SHM_REMOVE, path) { fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, path) }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+test "durability audit P2-3 ws_unlinked leaves no orphan scratch name when verification fails" {
+    provide { std.sys.MemFs, DaFaultCtrlMem } {
+        let w = workspace_new(.Directory("/"))
+        defer close_workspace(move w)
+        DaFaultCtrl.arm(DA_FAIL_STAT)
+        let failed = false
+        provide { DaFaultFs } {
+            failed = try { ensure_private(mut w, .Bodies)?; false } catch { e => e is .Io }
+        }
+        assert failed && !DaFaultCtrl.take(DA_FAIL_STAT, "")
+        assert std.sys.Fs.list("/")?.len() == 0
+    }
+}

@@ -1,0 +1,452 @@
+/// Everyday ETL pipeline: paginated JSON API fetch with retries, chunked streaming CSV parsing,
+/// `std.Map` join and dedupe, single-transaction parameterized SQLite load, and atomic outputs.
+namespace bench.everyday.etl
+
+priv const VERSION: str = "0.1.0"
+priv const DEFAULT_CHUNK_BYTES: u64 = 65_536
+priv const MAX_RETRIES: u64 = 4
+priv const MAX_PAGES: u64 = 1_000
+priv const BASE_BACKOFF_NS: u64 = 1_000_000_000
+priv const MAX_BACKOFF_NS: u64 = 8_000_000_000
+
+priv const SCHEMA_SQL: str = "CREATE TABLE IF NOT EXISTS accounts (email TEXT PRIMARY KEY, plan TEXT NOT NULL, spend_cents INTEGER NOT NULL, last_seen TEXT NOT NULL, segment TEXT NOT NULL)"
+priv const INSERT_SQL: str = "INSERT INTO accounts(email, plan, spend_cents, last_seen, segment) VALUES(?, ?, ?, ?, ?)"
+
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(long: "base-url", help: "base URL of the paginated users API") priv base_url: str,
+    @cli.Command(long: "token", help: "bearer token for API requests") priv token: str,
+    @cli.Command(long: "csv", help: "path to input accounts CSV") priv csv_path: str,
+    @cli.Command(long: "db", help: "path to output SQLite database") priv db_path: str,
+    @cli.Command(long: "out-csv", help: "path to atomic output CSV") priv out_csv: str,
+    @cli.Command(long: "out-json", help: "path to atomic summary JSON") priv out_json: str,
+}
+
+pub struct EtlConfig {
+    base_url: str,
+    token: str,
+    csv_path: str,
+    db_path: str,
+    out_csv: str,
+    out_json: str,
+    chunk_bytes: u64 = DEFAULT_CHUNK_BYTES,
+    max_retries: u64 = MAX_RETRIES,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ApiUser {
+    id: u64,
+    email: str,
+    plan: str,
+    created_at: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ApiPage {
+    data: Vec<ApiUser>,
+    next_cursor: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct CsvAccount {
+    email: str,
+    spend_cents: u64,
+    last_seen: str,
+    segment: str,
+}
+
+@derive(Eq, Show)
+pub struct JoinedRow {
+    email: str,
+    plan: str,
+    spend_cents: u64,
+    last_seen: str,
+    segment: str,
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Summary {
+    pages: u64,
+    api_users: u64,
+    csv_accounts: u64,
+    joined: u64,
+    inserted: u64,
+    elapsed_ms: u64,
+}
+
+pub struct EtlReport {
+    summary: Summary,
+    summary_json: str,
+    markdown: str,
+}
+
+@derive(Eq, Show)
+pub enum EtlError {
+    BadHeader { detail: str },
+    Http { page: u64, detail: str },
+    HttpStatus { page: u64, status: u16 },
+    TooManyPages { limit: u64 },
+    Json { page: u64, detail: str },
+    Io { path: str, detail: str },
+    Csv { detail: str },
+    CsvRow { row: u64, line: u64, field: str, detail: str },
+    Store { detail: str },
+}
+
+pub fn format_error(err: EtlError) -> str {
+    match err {
+        .BadHeader { detail } => "bad header: $detail",
+        .Http { page, detail } => "http error on page $page: $detail",
+        .HttpStatus { page, status } => "unexpected status $status on page $page",
+        .TooManyPages { limit } => "exceeded page limit $limit",
+        .Json { page, detail } => "invalid JSON on page $page: $detail",
+        .Io { path, detail } => "I/O error for $path: $detail",
+        .Csv { detail } => "CSV syntax error: $detail",
+        .CsvRow { row, line, field, detail } => "CSV row $row (line $line) field '$field': $detail",
+        .Store { detail } => "SQLite error: $detail",
+    }
+}
+
+priv fn text_val(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+priv fn retry_schedule(max_retries: u64) -> schedule.Schedule {
+    let base: schedule.Schedule = schedule.exponential(BASE_BACKOFF_NS)
+    let capped: schedule.Schedule = base.capped(MAX_BACKOFF_NS) ?? base
+    capped.with_recurs(max_retries) ?? schedule.recurs(max_retries)
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+pub fn fetch_paginated(base_url: str, token: str, max_retries: u64) -> (Vec<ApiUser>, u64)
+    needs { http.Client, std.sys.Clock }
+    fails { EtlError }
+{
+    let clean_base: str = trim_trailing_slashes(base_url)
+    let users: Vec<ApiUser> = []
+    let cursor: Option<str> = .None
+    let page: u64 = 0
+    loop {
+        if page >= MAX_PAGES {
+            fail .TooManyPages { limit: MAX_PAGES }
+        }
+        page += 1
+        let url: str = std.text.with_capacity(clean_base.len() + 64)
+        url.push("$clean_base/users?limit=100")
+        if cursor is .Some(c) {
+            url.push("&cursor=")
+            std.url.encode_component(mut url, c)
+        }
+        let req: http.ClientRequest = try {
+            http.ClientRequest.get(url)
+                .with_bearer(token)?
+                .with_header("Accept", "application/json")?
+                .with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 })
+        } catch {
+            _ => fail .BadHeader { detail: "invalid bearer token or request header" },
+        }
+        let rcfg: http.RetryConfig = http.RetryConfig {
+            schedule: retry_schedule(max_retries),
+            seed: page,
+            retry_non_idempotent: false,
+            respect_retry_after: true,
+        }
+        let resp: http.ClientResponse = http.execute_with_retry(req, move rcfg) catch {
+            err => fail .Http { page, detail: err.describe() },
+        }
+        if resp.status != 200 {
+            fail .HttpStatus { page, status: resp.status }
+        }
+        let decoded: ApiPage = std.json.decode_bytes<ApiPage>(resp.bytes()) catch {
+            bad => fail .Json { page, detail: bad.format_in(resp.bytes()) },
+        }
+        let ApiPage { data, next_cursor } = move decoded
+        let got: u64 = data.len()
+        for user in data {
+            users.push(ApiUser {
+                id: user.id,
+                email: user.email.clone(),
+                plan: user.plan.clone(),
+                created_at: user.created_at.clone(),
+            })
+        }
+        if got == 0 {
+            break (users, page)
+        }
+        match next_cursor {
+            .Some(next) if next.len() > 0 => cursor = .Some(next),
+            .Some(_) | .None => break (users, page),
+        }
+    }
+}
+
+priv fn field_text(rec: csv.OwnedRecord, index: u64, row: u64, line: u64, name: str) -> str fails { EtlError } {
+    std.bytes.to_str(rec.field(index)) catch {
+        std.Malformed { .. } => fail .CsvRow { row, line, field: name.clone(), detail: "not valid UTF-8" },
+    }
+}
+
+priv fn validate_header(rec: csv.OwnedRecord, row: u64, line: u64) fails { EtlError } {
+    if rec.len() != 4 {
+        fail .CsvRow { row, line, field: "header", detail: "expected 4 columns" }
+    }
+    let h0: str = field_text(rec, 0, row, line, "header")?
+    let h1: str = field_text(rec, 1, row, line, "header")?
+    let h2: str = field_text(rec, 2, row, line, "header")?
+    let h3: str = field_text(rec, 3, row, line, "header")?
+    if h0 != "email" || h1 != "spend_cents" || h2 != "last_seen" || h3 != "segment" {
+        fail .CsvRow { row, line, field: "header", detail: "expected email,spend_cents,last_seen,segment" }
+    }
+}
+
+priv fn parse_account_row(rec: csv.OwnedRecord, row: u64, line: u64) -> CsvAccount fails { EtlError } {
+    if rec.len() != 4 {
+        fail .CsvRow { row, line, field: "*", detail: "expected 4 columns" }
+    }
+    let email: str = std.text.lower(field_text(rec, 0, row, line, "email")?.trim())
+    if email.len() == 0 || !email.contains("@") {
+        fail .CsvRow { row, line, field: "email", detail: "invalid email" }
+    }
+    let spend_raw: str = field_text(rec, 1, row, line, "spend_cents")?.trim()
+    let spend_cents: u64 = std.text.parse_u64(spend_raw) catch {
+        std.Malformed { .. } => fail .CsvRow { row, line, field: "spend_cents", detail: "not an unsigned integer" },
+        std.Overflow => fail .CsvRow { row, line, field: "spend_cents", detail: "integer overflow" },
+    }
+    if spend_cents > std.i64.MAX.to_u64() {
+        fail .CsvRow { row, line, field: "spend_cents", detail: "exceeds SQLite 64-bit signed integer maximum" }
+    }
+    let seen_raw: str = field_text(rec, 2, row, line, "last_seen")?.trim()
+    let seen: std.time.Timestamp = std.time.parse_rfc3339(seen_raw) catch {
+        std.Malformed { .. } => fail .CsvRow { row, line, field: "last_seen", detail: "invalid RFC 3339 timestamp" },
+    }
+    let segment: str = std.text.lower(field_text(rec, 3, row, line, "segment")?.trim())
+    CsvAccount {
+        email,
+        spend_cents,
+        last_seen: std.time.format_rfc3339(seen),
+        segment,
+    }
+}
+
+priv fn drain_csv(mut reader: csv.StreamReader, mut rec: csv.OwnedRecord, mut row_no: u64, mut rows: Vec<CsvAccount>) fails { EtlError } {
+    loop {
+        // `csv.Row.line` is the 1-based line of the *next* record; capture before stepping.
+        let start_line: u64 = reader.line()
+        let step: csv.StreamStep = reader.next_record(mut rec) catch {
+            _ => fail .Csv { detail: "malformed record at line ${start_line}" },
+        }
+        match step {
+            .Row { .. } => {
+                row_no += 1
+                if row_no == 1 {
+                    validate_header(rec, row_no, start_line)?
+                } else {
+                    rows.push(parse_account_row(rec, row_no, start_line)?)
+                }
+            }
+            .NeedMore | .Eof => break,
+        }
+    }
+}
+
+/// Parses RFC 4180 CSV bytes in `chunk_bytes` slices (min 1) so tests can stress split boundaries.
+pub fn parse_accounts_csv_bytes(data: [u8], chunk_bytes: u64) -> Vec<CsvAccount> fails { EtlError } {
+    let step_size: u64 = if chunk_bytes == 0 { DEFAULT_CHUNK_BYTES } else { chunk_bytes }
+    let reader: csv.StreamReader = csv.StreamReader.new(csv.Options.rfc4180())
+    let rec: csv.OwnedRecord = csv.OwnedRecord.new()
+    let rows: Vec<CsvAccount> = []
+    let row_no: u64 = 0
+    let off: u64 = 0
+    while off < data.len() {
+        let rem: u64 = data.len() - off
+        let take: u64 = if rem < step_size { rem } else { step_size }
+        reader.feed(data[off..off + take])
+        off += take
+        drain_csv(mut reader, mut rec, mut row_no, mut rows)?
+    }
+    reader.finish()
+    drain_csv(mut reader, mut rec, mut row_no, mut rows)?
+    rows
+}
+
+/// Normalizes, dedupes (first valid entry wins), and inner-joins API users with CSV accounts by email.
+pub fn join_and_dedupe(api: Vec<ApiUser>, accounts: Vec<CsvAccount>) -> (Vec<JoinedRow>, u64, u64) {
+    let plan_by_email: Map<str, str> = Map.with_capacity(api.len())
+    for u in api {
+        let email: str = std.text.lower(u.email.trim())
+        if u.id == 0 || !email.contains("@") || plan_by_email.contains_str(email) {
+            continue
+        }
+        let plan: str = std.text.lower(u.plan.trim())
+        plan_by_email.insert(move email, move plan)
+    }
+    let seen_accounts: std.Set<str> = std.Set.with_capacity(accounts.len())
+    let joined: Vec<JoinedRow> = []
+    for acc in accounts {
+        if seen_accounts.contains_str(acc.email) {
+            continue
+        }
+        let key: str = acc.email.clone()
+        let _ = seen_accounts.insert(move key)
+        if plan_by_email.get_cloned_str(acc.email) is .Some(plan) {
+            joined.push(JoinedRow {
+                email: acc.email.clone(),
+                plan,
+                spend_cents: acc.spend_cents,
+                last_seen: acc.last_seen.clone(),
+                segment: acc.segment.clone(),
+            })
+        }
+    }
+    joined.sort_by(|a: JoinedRow, b: JoinedRow| -> Ordering { std.text.cmp(a.email, b.email) })
+    (joined, plan_by_email.len(), seen_accounts.len())
+}
+
+pub fn persist_rows(mut db: bsqlite.Database, rows: Vec<JoinedRow>) -> u64
+    needs { std.sys.Fs }
+    fails { EtlError }
+{
+    let _ = db.exec(SCHEMA_SQL) catch {
+        err => fail .Store { detail: bsqlite.error_text(err) },
+    }
+    if rows.len() == 0 {
+        return 0
+    }
+    for row in rows {
+        if row.spend_cents > std.i64.MAX.to_u64() {
+            fail .Store { detail: "spend_cents exceeds SQLite 64-bit signed integer maximum" }
+        }
+    }
+    db.transaction(|mut tx: bsqlite.Database| -> u64 {
+        let inserted: u64 = 0
+        for row in rows {
+            let params: Vec<bsqlite.OwnedVal> = [
+                text_val(row.email),
+                text_val(row.plan),
+                bsqlite.OwnedVal.Int(row.spend_cents.to_i64()),
+                text_val(row.last_seen),
+                text_val(row.segment),
+            ]
+            let n: i64 = tx.exec_params(INSERT_SQL, params.view_of())?
+            if n > 0 {
+                inserted += n.to_u64()
+            }
+        }
+        inserted
+    }) catch {
+        err => fail .Store { detail: bsqlite.error_text(err) },
+    }
+}
+
+pub fn format_markdown(rows: Vec<JoinedRow>) -> str {
+    let md: str = std.text.with_capacity(rows.len() * 48 + 64)
+    md.push("| email | plan | spend_cents | segment |\n|---|---|---:|---|\n")
+    for row in rows {
+        md.push("| ${row.email} | ${row.plan} | ${row.spend_cents} | ${row.segment} |\n")
+    }
+    md
+}
+
+pub fn format_csv(rows: Vec<JoinedRow>) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rows.len() * 64 + 48)
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    let opts: csv.Options = csv.Options.rfc4180()
+    out.push_str("email,plan,spend_cents,last_seen,segment\r\n")
+    for row in rows {
+        csv.write_field(mut out, row.email, opts)
+        out.push_byte(',')
+        csv.write_field(mut out, row.plan, opts)
+        out.push_byte(',')
+        tmp.clear()
+        tmp.push_u64(row.spend_cents)
+        csv.write_field(mut out, tmp.view_of(), opts)
+        out.push_byte(',')
+        csv.write_field(mut out, row.last_seen, opts)
+        out.push_byte(',')
+        csv.write_field(mut out, row.segment, opts)
+        out.push_str("\r\n")
+    }
+    out
+}
+
+pub fn run_etl_with_db(cfg: EtlConfig, mut db: bsqlite.Database) -> EtlReport
+    needs { http.Client, std.sys.Fs, std.sys.Clock }
+    fails { EtlError }
+{
+    let timer: std.time.Timer = std.time.Timer.start()
+    let (api_users, pages) = fetch_paginated(cfg.base_url, cfg.token, cfg.max_retries)?
+    let raw_csv: Vec<u8> = std.sys.Fs.read(cfg.csv_path) catch {
+        _ => fail .Io { path: cfg.csv_path.clone(), detail: "read failed" },
+    }
+    let accounts: Vec<CsvAccount> = parse_accounts_csv_bytes(raw_csv.view_of(), cfg.chunk_bytes)?
+    let (joined, unique_api, unique_csv) = join_and_dedupe(api_users, accounts)
+    let inserted: u64 = persist_rows(mut db, joined)?
+    let summary: Summary = Summary {
+        pages,
+        api_users: unique_api,
+        csv_accounts: unique_csv,
+        joined: joined.len(),
+        inserted,
+        elapsed_ms: timer.elapsed_ms(),
+    }
+    let summary_json: str = std.json.encode(summary)
+    let csv_bytes: std.bytes.Bytes = format_csv(joined)
+    let markdown: str = format_markdown(joined)
+    std.sys.Fs.write_atomic(cfg.out_csv, csv_bytes.view_of()) catch {
+        _ => fail .Io { path: cfg.out_csv.clone(), detail: "write failed" },
+    }
+    std.sys.Fs.write_atomic(cfg.out_json, summary_json) catch {
+        _ => fail .Io { path: cfg.out_json.clone(), detail: "write failed" },
+    }
+    EtlReport { summary, summary_json, markdown }
+}
+
+pub fn run_etl(cfg: EtlConfig) -> EtlReport
+    needs { http.Client, std.sys.Fs, std.sys.Clock }
+    fails { EtlError }
+{
+    let db: bsqlite.Database = bsqlite.Database.open_writer(cfg.db_path, "${cfg.db_path}.work") catch {
+        err => fail .Store { detail: bsqlite.error_text(err) },
+    }
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(5_000))
+    run_etl_with_db(cfg, mut db)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Cli = cli.try_parse_env_as<Cli>("bench-etl", VERSION) catch {
+            usage => return cli.report(move usage),
+        }
+        let cfg: EtlConfig = EtlConfig {
+            base_url: args.base_url,
+            token: args.token,
+            csv_path: args.csv_path,
+            db_path: args.db_path,
+            out_csv: args.out_csv,
+            out_json: args.out_json,
+        }
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+            let report: EtlReport = run_etl(cfg) catch {
+                err => {
+                    std.sys.Stdio.eprintln("error: ${format_error(err)}")
+                    return 1
+                }
+            }
+            let _ = try {
+                std.sys.Stdio.write_out("${report.summary_json}\n${report.markdown}")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            0
+        }
+    }
+}

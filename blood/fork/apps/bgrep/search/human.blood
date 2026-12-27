@@ -1,0 +1,554 @@
+/// Streaming plain output and inverted scanning (-v): matching lines written straight into the
+/// caller's buffer with zero Vec<LineMatch> allocation, the fused AVX2 dual-mask inverted byte
+/// sweeps, and [[invert]] for scan-level line inversion.
+namespace bgrep
+
+/// Summary returned by [[scan_human_block]] alongside the updated line-number cursor.
+@derive(Copy)
+pub struct HumanHit {
+    pub matched_lines: u64,
+    pub last_full_end: u64,
+    pub counted_at: u64,
+    pub number: u64,
+    pub matches: u64 = 0u64,
+}
+
+/// Emits all complete/trailing unmatched lines inside `data[from..to]` into the sink's own buffer,
+/// returning `true` when `limit` is reached. It takes the sink whole because a call that takes
+/// `mut s.out` while a loan of `s.path`/`s.sep` is live is refused by the BIR lender check.
+@inline
+priv fn emit_unmatched_gap(mut s: InvertHumanSink, data: [u8], from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    if !s.trim && !s.show_path && !s.show_line && (s.limit is Option.None) {
+        let seg: [u8] = data[from..to]
+        let nl_c: u64 = count_byte_avx2(seg, NL)
+        let trailing: bool = seg[seg.len - 1] != NL
+        s.matched_lines = s.matched_lines + if trailing { nl_c + 1 } else { nl_c }
+        std.bytes.Bytes.push_bytes(mut s.out, seg)
+        if trailing { std.bytes.Bytes.push_byte(mut s.out, NL) }
+        s.last_full_end = to
+        return false
+    }
+    let at: u64 = from
+    while at < to {
+        let nl: u64 = std.bytes.find_byte(data, at, to, NL)
+        let full_end: u64 = if nl < to { nl + 1 } else { to }
+        if s.show_path {
+            let shown: [u8] = s.path.view_of()
+            s.out.push_bytes(shown)
+            let sep: [u8] = s.sep.view_of()
+            s.out.push_bytes(sep)
+        }
+        if s.show_line {
+            push_u64_direct(mut s.out, s.number)
+            let sep: [u8] = s.sep.view_of()
+            s.out.push_bytes(sep)
+        }
+        let body_end: u64 = if nl < to { nl } else { full_end }
+        let tstart: u64 = at
+        if s.trim { while tstart < body_end && is_trim_ws(data[tstart]) { tstart += 1 } }
+        std.bytes.Bytes.push_bytes(mut s.out, data[tstart..full_end])
+        if full_end == to && data[full_end - 1] != NL {
+            std.bytes.Bytes.push_byte(mut s.out, NL)
+        }
+        s.matched_lines = s.matched_lines + 1
+        s.last_full_end = full_end
+        if nl < to { s.number = s.number + 1 }
+        if reached_limit(s.matched_lines, s.limit) { return true }
+        at = full_end
+    }
+    false
+}
+
+/// Fused 32-byte AVX2 dual-mask inverted single-byte scanner (`(v == needle)` + `(v == NL)` in one
+/// load per 32 bytes): zero `Vec<LineMatch>` allocs and bulk-copies contiguous unmatched runs.
+@overflow(wrap)
+priv fn scan_invert_byte_avx2(
+    data: [u8],
+    b0: u8,
+    b1: u8,
+    path: view [u8],
+    sep: view [u8],
+    show_path: bool,
+    show_line: bool,
+    first_line: u64,
+    limit: Option<u64>,
+    move out_in: std.bytes.Bytes,
+) -> (HumanHit, std.bytes.Bytes) {
+    let out: std.bytes.Bytes = move out_in
+    let plain_bulk: bool = !show_path && !show_line
+    let has_limit: bool = limit is Option.Some
+    let lim_n: u64 = match limit { Option.None => 0, Option.Some(n) => n }
+    let fold_two: bool = b0 != b1
+    let vnl: simd<u8, 32> = std.simd.u8x32.splat(NL)
+    let vb0: simd<u8, 32> = std.simd.u8x32.splat(b0)
+    let vb1: simd<u8, 32> = std.simd.u8x32.splat(b1)
+    let line_start: u64 = 0
+    let run_start: u64 = 0
+    let in_run: bool = false
+    let line_has_hit: bool = false
+    let line_no: u64 = first_line
+    let matched_lines: u64 = 0
+    let last_full_end: u64 = 0
+    let pos: u64 = 0
+    while pos + 32 <= data.len {
+        let v: simd<u8, 32> = std.simd.u8x32.load(data, pos)
+        let nl_m: u32 = (v == vnl).bitmask()
+        let hit_m: u64 = (if fold_two { ((v == vb0) | (v == vb1)).bitmask() } else { (v == vb0).bitmask() }).to_u64()
+        if nl_m == 0u32 {
+            if hit_m != 0 { line_has_hit = true }
+            pos += 32
+            continue
+        }
+        let prev_bit: u64 = 0
+        while nl_m != 0u32 {
+            let tz: u64 = nl_m.trailing_zeros().to_u64()
+            let span_mask: u64 = (1u64 << tz) - (1u64 << prev_bit)
+            let hit: bool = line_has_hit || ((hit_m & span_mask) != 0)
+            let full_end: u64 = pos + tz + 1
+            if !hit {
+                matched_lines += 1
+                last_full_end = full_end
+                if plain_bulk {
+                    if !in_run { run_start = line_start; in_run = true }
+                } else {
+                    if show_path {
+                        std.bytes.Bytes.push_bytes(mut out, path)
+                        std.bytes.Bytes.push_bytes(mut out, sep)
+                    }
+                    if show_line {
+                        push_u64_direct(mut out, line_no)
+                        std.bytes.Bytes.push_bytes(mut out, sep)
+                    }
+                    std.bytes.Bytes.push_bytes(mut out, data[line_start..full_end])
+                }
+                if has_limit && matched_lines >= lim_n {
+                    if in_run { std.bytes.Bytes.push_bytes(mut out, data[run_start..full_end]) }
+                    return (HumanHit { matched_lines, last_full_end, counted_at: full_end, number: line_no + 1 }, out)
+                }
+            } else if in_run {
+                std.bytes.Bytes.push_bytes(mut out, data[run_start..line_start])
+                in_run = false
+            }
+            line_start = full_end
+            line_has_hit = false
+            line_no += 1
+            prev_bit = tz + 1
+            nl_m = nl_m & (nl_m - 1u32)
+        }
+        if prev_bit < 32 && (hit_m >> prev_bit) != 0 {
+            line_has_hit = true
+        }
+        pos += 32
+    }
+    while pos < data.len {
+        let c: u8 = data[pos]
+        if c == NL {
+            let full_end: u64 = pos + 1
+            if !line_has_hit {
+                matched_lines += 1
+                last_full_end = full_end
+                if plain_bulk {
+                    if !in_run { run_start = line_start; in_run = true }
+                } else {
+                    if show_path {
+                        std.bytes.Bytes.push_bytes(mut out, path)
+                        std.bytes.Bytes.push_bytes(mut out, sep)
+                    }
+                    if show_line {
+                        push_u64_direct(mut out, line_no)
+                        std.bytes.Bytes.push_bytes(mut out, sep)
+                    }
+                    std.bytes.Bytes.push_bytes(mut out, data[line_start..full_end])
+                }
+                if has_limit && matched_lines >= lim_n {
+                    if in_run { std.bytes.Bytes.push_bytes(mut out, data[run_start..full_end]) }
+                    return (HumanHit { matched_lines, last_full_end, counted_at: full_end, number: line_no + 1 }, out)
+                }
+            } else if in_run {
+                std.bytes.Bytes.push_bytes(mut out, data[run_start..line_start])
+                in_run = false
+            }
+            line_start = full_end
+            line_has_hit = false
+            line_no += 1
+        } else if c == b0 || (fold_two && c == b1) {
+            line_has_hit = true
+        }
+        pos += 1
+    }
+    if line_start < data.len {
+        if !line_has_hit {
+            matched_lines += 1
+            last_full_end = data.len
+            if plain_bulk {
+                let rs: u64 = if in_run { run_start } else { line_start }
+                std.bytes.Bytes.push_bytes(mut out, data[rs..data.len])
+                std.bytes.Bytes.push_byte(mut out, NL)
+                in_run = false
+            } else {
+                if show_path {
+                    std.bytes.Bytes.push_bytes(mut out, path)
+                    std.bytes.Bytes.push_bytes(mut out, sep)
+                }
+                if show_line {
+                    push_u64_direct(mut out, line_no)
+                    std.bytes.Bytes.push_bytes(mut out, sep)
+                }
+                std.bytes.Bytes.push_bytes(mut out, data[line_start..data.len])
+                std.bytes.Bytes.push_byte(mut out, NL)
+            }
+        } else if in_run {
+            std.bytes.Bytes.push_bytes(mut out, data[run_start..line_start])
+            in_run = false
+        }
+    }
+    if in_run {
+        std.bytes.Bytes.push_bytes(mut out, data[run_start..line_start])
+    }
+    (HumanHit { matched_lines, last_full_end, counted_at: data.len, number: line_no }, out)
+}
+
+/// Fused 32-byte AVX2 dual-mask inverted single-byte line counter (`-c -v`).
+@overflow(wrap)
+priv fn count_invert_byte_avx2(data: [u8], b0: u8, b1: u8) -> u64 {
+    let fold_two: bool = b0 != b1
+    let vnl: simd<u8, 32> = std.simd.u8x32.splat(NL)
+    let vb0: simd<u8, 32> = std.simd.u8x32.splat(b0)
+    let vb1: simd<u8, 32> = std.simd.u8x32.splat(b1)
+    let line_start: u64 = 0
+    let line_has_hit: bool = false
+    let non_match: u64 = 0
+    let pos: u64 = 0
+    while pos + 32 <= data.len {
+        let v: simd<u8, 32> = std.simd.u8x32.load(data, pos)
+        let nl_m: u32 = (v == vnl).bitmask()
+        let hit_m: u64 = (if fold_two { ((v == vb0) | (v == vb1)).bitmask() } else { (v == vb0).bitmask() }).to_u64()
+        if nl_m == 0u32 {
+            if hit_m != 0 { line_has_hit = true }
+            pos += 32
+            continue
+        }
+        let prev_bit: u64 = 0
+        while nl_m != 0u32 {
+            let tz: u64 = nl_m.trailing_zeros().to_u64()
+            let span_mask: u64 = (1u64 << tz) - (1u64 << prev_bit)
+            if !line_has_hit && (hit_m & span_mask) == 0 { non_match += 1 }
+            line_start = pos + tz + 1
+            line_has_hit = false
+            prev_bit = tz + 1
+            nl_m = nl_m & (nl_m - 1u32)
+        }
+        if prev_bit < 32 && (hit_m >> prev_bit) != 0 {
+            line_has_hit = true
+        }
+        pos += 32
+    }
+    while pos < data.len {
+        let c: u8 = data[pos]
+        if c == NL {
+            if !line_has_hit { non_match += 1 }
+            line_start = pos + 1
+            line_has_hit = false
+        } else if c == b0 || (fold_two && c == b1) {
+            line_has_hit = true
+        }
+        pos += 1
+    }
+    if line_start < data.len && !line_has_hit {
+        non_match += 1
+    }
+    non_match
+}
+
+priv fn single_byte_invert_pair(e: Engine, word: bool) -> Option<(u8, u8)> {
+    if word { return .None }
+    match e {
+        Engine.Literal { needle, fold, .. } => {
+            if needle.len() != 1 { return .None }
+            let b: u8 = needle[0]
+            if b == NL { return .None }
+            if !fold { return .Some((b, b)) }
+            if b >= 128u8 { return .None }
+            let lo: u8 = std.text.ascii_lower(b)
+            if lo == 's' || lo == 'k' { return .None }
+            let hi: u8 = if lo >= 'a' && lo <= 'z' { lo - 32u8 } else { lo }
+            .Some((lo, hi))
+        },
+        _ => .None,
+    }
+}
+
+/// Zero-allocation streaming sink for inverted plain output (`-v`): emits unmatched gaps directly.
+pub struct InvertHumanSink {
+    pub out: std.bytes.Bytes,
+    /// Owned for the same reason as [[HumanSink]]; empty unless the path is printed.
+    pub path: std.bytes.Bytes,
+    /// Owned for the same reason as [[HumanSink]].
+    pub sep: std.bytes.Bytes,
+    pub show_path: bool,
+    pub show_line: bool,
+    pub trim: bool,
+    pub cursor: u64,
+    pub number: u64,
+    pub matched_lines: u64,
+    pub last_full_end: u64,
+    pub stopped: bool,
+    pub limit: Option<u64>,
+}
+
+@inline
+priv fn invert_skip_line(mut s: InvertHumanSink, data: [u8], start: u64, line_end: u64) -> bool {
+    if s.stopped { return true }
+    if start > s.cursor {
+        if emit_unmatched_gap(mut s, data, s.cursor, start) {
+            s.cursor = s.last_full_end
+            s.stopped = true
+            return true
+        }
+    }
+    let full_end: u64 = if line_end < data.len { line_end + 1 } else { data.len }
+    if full_end > s.cursor {
+        if s.show_line && line_end < data.len { s.number += 1 }
+        s.cursor = full_end
+    }
+    false
+}
+
+impl MatchSink for InvertHumanSink {
+    @inline
+    fn on_span(mut s: Self, data: [u8], at: u64, end: u64, _spans: bool, _limit: Option<u64>) -> u64 {
+        let start: u64 = if at <= s.cursor {
+            s.cursor
+        } else if std.bytes.find_byte(data, s.cursor, at, NL) >= at {
+            s.cursor
+        } else {
+            line_begin(data, at)
+        }
+        let line_end: u64 = std.bytes.find_byte(data, end, data.len, NL)
+        if invert_skip_line(mut s, data, start, line_end) { return data.len }
+        s.cursor
+    }
+
+    fn on_empty(mut s: Self, data: [u8], _spans: bool, _byte_mode: bool, _limit: Option<u64>) {
+        if s.show_line { s.number += count_byte_avx2(data[s.cursor..data.len], NL) }
+        s.cursor = data.len
+    }
+
+    @inline
+    fn on_regex_line(mut s: Self, data: [u8], start: u64, line_end: u64, m: regex.Matcher, ascii_m: Option<regex.Matcher>, anchor: Option<AnchorWindow>, flags: MatchFlags, _limit: Option<u64>) -> bool {
+        let te: u64 = crlf_text_end(data, start, line_end, flags.crlf)
+        if !regex_line_is_match_anchored(data[start..te], m, ascii_m, anchor, flags.anchor_hit) { return false }
+        invert_skip_line(mut s, data, start, line_end)
+    }
+
+    @inline
+    fn on_regex_tail(mut s: Self, data: [u8], from: u64, p: u64, line_end: u64, m: regex.Matcher, ascii_m: Option<regex.Matcher>, flags: MatchFlags, _limit: Option<u64>) -> bool {
+        let te: u64 = crlf_text_end(data, p, line_end, flags.crlf)
+        if !regex_line_is_match(data[p..te], m, ascii_m) { return false }
+        let start: u64 = if p == from || data[p - 1] == NL { p } else { line_begin(data, p) }
+        invert_skip_line(mut s, data, start, line_end)
+    }
+}
+
+/// The bytes a human sink echoes before `:line:`: copied once when the path is printed, and left
+/// empty otherwise so the renderer stays allocation-free for a single explicit file.
+priv fn display_path(path: [u8], show: bool) -> std.bytes.Bytes {
+    if !show { return std.bytes.Bytes.new() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len)
+    out.push_bytes(path)
+    out
+}
+
+/// The separator a human sink writes after the path and the line number, owned for the same reason
+/// as the path and left empty when neither is printed, so the streaming renderer allocates nothing.
+priv fn display_sep(sep: [u8], show: bool) -> std.bytes.Bytes {
+    if !show || sep.len == 0 { return std.bytes.Bytes.new() }
+    path_bytes(sep)
+}
+
+priv fn scan_invert_human_block(data: [u8], path: [u8], first_line: u64, opts: Options, e: Engine, limit: Option<u64>, mut out: std.bytes.Bytes) -> HumanHit fails { std.os.Errno } {
+    if !opts.trim && single_byte_invert_pair(e, opts.word) is .Some(pair) {
+        let taken: std.bytes.Bytes = move out
+        out = std.bytes.Bytes.new()
+        let (hit, ret_out) = scan_invert_byte_avx2(data, pair.0, pair.1, path, field_sep_bytes(opts), opts.with_filename, opts.line_number, first_line, limit, move taken)
+        out = move ret_out
+        return hit
+    }
+    let flags: MatchFlags = MatchFlags { fold: opts.ignore_case, word: opts.word, spans: false, crlf: opts.crlf, ascii_fold: query_no_unicode(opts) }
+    let taken: std.bytes.Bytes = move out
+    out = std.bytes.Bytes.new()
+    let isink: InvertHumanSink = InvertHumanSink {
+        out: taken,
+        path: display_path(path, opts.with_filename),
+        sep: display_sep(field_sep_bytes(opts), opts.with_filename || opts.line_number),
+        show_path: opts.with_filename,
+        show_line: opts.line_number,
+        trim: opts.trim,
+        cursor: 0,
+        number: first_line,
+        matched_lines: 0,
+        last_full_end: 0,
+        stopped: false,
+        limit,
+    }
+    let err_code: i32 = try { let _ = drive_engine(data, e, flags, .None, mut isink)?; 0 } catch { std.os.Errno { code } => code }
+    if err_code != 0 {
+        let ret_out: std.bytes.Bytes = move isink.out
+        out = move ret_out
+        fail std.os.Errno { code: err_code }
+    }
+    if !isink.stopped && isink.cursor < data.len {
+        let hit_lim: bool = emit_unmatched_gap(mut isink, data, isink.cursor, data.len)
+        isink.cursor = if hit_lim { isink.last_full_end } else { data.len }
+    }
+    let counted_at: u64 = if opts.line_number { isink.cursor } else { 0 }
+    let hit: HumanHit = HumanHit {
+        matched_lines: isink.matched_lines,
+        last_full_end: isink.last_full_end,
+        counted_at,
+        number: isink.number,
+    }
+    let ret_out: std.bytes.Bytes = move isink.out
+    out = move ret_out
+    hit
+}
+
+/// Streams plain matching (or `-v` inverted) lines of `data` directly into `out` with zero `Vec<LineMatch>` alloc.
+pub fn scan_human_block(data: [u8], path: [u8], first_line: u64, opts: Options, e: Engine, limit: Option<u64>, move out: std.bytes.Bytes) -> (HumanHit, std.bytes.Bytes) fails { std.os.Errno } {
+    if budget_spent(limit) || data.len == 0 {
+        return (HumanHit { matched_lines: 0, last_full_end: 0, counted_at: 0, number: first_line }, out)
+    }
+    if opts.invert {
+        let inv_out: std.bytes.Bytes = move out
+        let hit: HumanHit = scan_invert_human_block(data, path, first_line, opts, e, limit, mut inv_out)?
+        return (hit, inv_out)
+    }
+    let flags: MatchFlags = MatchFlags { fold: opts.ignore_case, word: opts.word, spans: false, crlf: opts.crlf, ascii_fold: query_no_unicode(opts) }
+    let need_sep: bool = opts.with_filename || opts.line_number
+    let fsep: [u8] = field_sep_bytes(opts)
+    let sep_byte: u8 = if need_sep && fsep.len == 1 { fsep[0] } else { 0u8 }
+    let sep_buf: std.bytes.Bytes = if need_sep && sep_byte == 0u8 { display_sep(fsep, true) } else { std.bytes.Bytes.new() }
+    let hs: HumanSink = HumanSink {
+        out,
+        path: display_path(path, opts.with_filename),
+        sep_byte,
+        sep: sep_buf,
+        show_path: opts.with_filename,
+        show_line: opts.line_number,
+        trim: opts.trim,
+        counted_at: 0,
+        number: first_line,
+        matched_lines: 0,
+        last_full_end: 0,
+    }
+    let _ = drive_engine(data, e, flags, limit, mut hs)?
+    let hit: HumanHit = HumanHit {
+        matched_lines: hs.matched_lines,
+        last_full_end: hs.last_full_end,
+        counted_at: hs.counted_at,
+        number: hs.number,
+    }
+    (hit, hs.out)
+}
+
+/// Direct zero-allocation `-o` twin of [[scan_human_block_reuse]].
+priv fn scan_only_match_block_reuse(data: [u8], mut path_buf: std.bytes.Bytes, first_line: u64, opts: Options, e: Engine, limit: Option<u64>, mut out: std.bytes.Bytes) -> HumanHit fails { std.os.Errno } {
+    let orig_len: u64 = path_buf.len()
+    let flags: MatchFlags = MatchFlags { fold: opts.ignore_case, word: opts.word, spans: true, pike_spans: opts_needs_pike_spans(opts, e), crlf: opts.crlf, ascii_fold: query_no_unicode(opts) }
+    let need_sep: bool = opts.with_filename || opts.line_number
+    let fsep: [u8] = field_sep_bytes(opts)
+    let sep_byte: u8 = if need_sep && fsep.len == 1 { fsep[0] } else { 0u8 }
+    let sep: std.bytes.Bytes = if need_sep && sep_byte == 0u8 { display_sep(fsep, true) } else { std.bytes.Bytes.new() }
+    let taken_out: std.bytes.Bytes = move out; out = std.bytes.Bytes.new()
+    let taken_path: std.bytes.Bytes = move path_buf; path_buf = std.bytes.Bytes.new()
+    let oms: OnlyMatchSink = OnlyMatchSink {
+        out: taken_out, path: taken_path, sep_byte, sep, show_path: opts.with_filename, show_line: opts.line_number,
+        counted_at: 0, number: first_line, matched_lines: 0, last_line_end: 0, last_full_end: 0,
+        has_open: false, full: false, spans_buf: std.buf.new<regex.Span>(),
+    }
+    let res: Result<(), i32> = try { let _ = drive_engine(data, e, flags, limit, mut oms)?; .Ok(()) } catch { std.os.Errno { code } => .Err(code) }
+    let hit: HumanHit = HumanHit { matched_lines: oms.matched_lines, last_full_end: oms.last_full_end, counted_at: oms.counted_at, number: oms.number, matches: oms.matches }
+    let ro: std.bytes.Bytes = move oms.out; let rp: std.bytes.Bytes = move oms.path
+    rp.truncate(orig_len); out = move ro; path_buf = move rp
+    match move res { .Ok(_) => hit, .Err(code) => fail std.os.Errno { code } }
+}
+
+/// Zero-allocation variant of [[scan_human_block]] that borrows a caller-owned reusable `path_buf`
+/// (moving it into `HumanSink` and returning it untouched) so non-matching files allocate nothing.
+pub fn scan_human_block_reuse(
+    data: [u8], mut path_buf: std.bytes.Bytes, first_line: u64, opts: Options, e: Engine,
+    limit: Option<u64>, mut out: std.bytes.Bytes,
+) -> HumanHit fails { std.os.Errno } {
+    if budget_spent(limit) || data.len == 0 {
+        return HumanHit { matched_lines: 0, last_full_end: 0, counted_at: 0, number: first_line }
+    }
+    if opts.only_matching {
+        return scan_only_match_block_reuse(data, mut path_buf, first_line, opts, e, limit, mut out)?
+    }
+    if opts.invert {
+        return scan_invert_human_block(data, path_buf.view_of(), first_line, opts, e, limit, mut out)?
+    }
+    let orig_path_len: u64 = path_buf.len()
+    let flags: MatchFlags = MatchFlags { fold: opts.ignore_case, word: opts.word, spans: false, crlf: opts.crlf, ascii_fold: query_no_unicode(opts) }
+    let need_sep: bool = opts.with_filename || opts.line_number
+    let fsep: [u8] = field_sep_bytes(opts)
+    let sep_byte: u8 = if need_sep && fsep.len == 1 { fsep[0] } else { 0u8 }
+    let sep_buf: std.bytes.Bytes = if need_sep && sep_byte == 0u8 { display_sep(fsep, true) } else { std.bytes.Bytes.new() }
+    let taken_out: std.bytes.Bytes = move out
+    out = std.bytes.Bytes.new()
+    let taken_path: std.bytes.Bytes = move path_buf
+    path_buf = std.bytes.Bytes.new()
+    let hs: HumanSink = HumanSink {
+        out: taken_out,
+        path: taken_path,
+        sep_byte,
+        sep: sep_buf,
+        show_path: opts.with_filename,
+        show_line: opts.line_number,
+        trim: opts.trim,
+        counted_at: 0,
+        number: first_line,
+        matched_lines: 0,
+        last_full_end: 0,
+    }
+    let drive_res: Result<(), i32> = try {
+        let _ = drive_engine(data, e, flags, limit, mut hs)?
+        .Ok(())
+    } catch { std.os.Errno { code } => .Err(code) }
+    let hit: HumanHit = HumanHit {
+        matched_lines: hs.matched_lines,
+        last_full_end: hs.last_full_end,
+        counted_at: hs.counted_at,
+        number: hs.number,
+    }
+    let ret_out: std.bytes.Bytes = move hs.out
+    let ret_path: std.bytes.Bytes = move hs.path
+    ret_path.truncate(orig_path_len)
+    out = move ret_out
+    path_buf = move ret_path
+    match move drive_res {
+        .Ok(_) => hit,
+        .Err(code) => fail std.os.Errno { code },
+    }
+}
+
+/// Non-matching lines for `-v`, reported whole with no submatches up to `limit`.
+pub fn invert(data: [u8], found: Scan, limit: Option<u64>) -> Scan {
+    let out: Vec<LineMatch> = Vec.new()
+    if budget_spent(limit) { return Scan { lines: out, binary: false } }
+    let at: u64 = 0; let number: u64 = 1; let k: u64 = 0
+    while at < data.len {
+        let end: u64 = std.bytes.find_byte(data, at, data.len, NL)
+        let full_end: u64 = if end < data.len { end + 1 } else { end }
+        if k < found.lines.len() && found.lines[k].number == number {
+            k = k + 1
+        } else {
+            out.push(LineMatch { number, start: at, text_end: end, full_end, matches: Vec.new() })
+            if reached_limit(out.len(), limit) { break }
+        }
+        if full_end == end && end == data.len { break }
+        at = full_end; number = number + 1
+    }
+    Scan { lines: out, binary: false }
+}

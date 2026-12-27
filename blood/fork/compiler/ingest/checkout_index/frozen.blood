@@ -1,0 +1,435 @@
+/// `FrozenCheckoutHeader` parsing, verified/mapped backing attachment, lifecycle
+/// helpers, and `FrozenCheckoutLookup` overlay queries for `checkout_index`.
+namespace blood.ingest;
+
+/// Validated O(1)-parsed header and shifted slab spans for a packed `FrozenCheckoutIndex`.
+@derive(Eq)
+pub struct FrozenCheckoutHeader {
+    priv count: u64
+    priv digest_hash: blood.Hash
+    priv spans: FrozenCheckoutSpans
+}
+
+/// Number of declarations named by a parsed `FrozenCheckoutHeader`.
+pub fn FrozenCheckoutHeader.len(h: FrozenCheckoutHeader) -> u64 { h.count }
+
+@derive(Copy)
+priv struct FrozenSlabLen {
+    slots: u64
+    rows: u64
+}
+
+@derive(Copy)
+priv struct FrozenCheckoutLens {
+    public: FrozenSlabLen
+    privs: FrozenSlabLen
+    dots: FrozenSlabLen
+    by_lineage: FrozenSlabLen
+    by_file: FrozenSlabLen
+}
+
+priv fn frozen_span_len(s: FrozenLookupSpan) -> FrozenSlabLen {
+    FrozenSlabLen { slots: s.slots_len(), rows: s.rows_len() }
+}
+
+priv fn frozen_checkout_spans_lens(spans: FrozenCheckoutSpans) -> FrozenCheckoutLens {
+    FrozenCheckoutLens {
+        public: frozen_span_len(spans.public),
+        privs: frozen_span_len(spans.privs),
+        dots: frozen_span_len(spans.dots),
+        by_lineage: frozen_span_len(spans.by_lineage),
+        by_file: frozen_span_len(spans.by_file),
+    }
+}
+
+/// Empty slabs have either 0 slot bytes (`FrozenLookup.empty()`) or one 16-byte vacant slot
+/// (`frozen_lookup_builder(0)`); non-empty slabs require a non-zero multiple of `FROZEN_SLOT_BYTES`.
+priv fn frozen_slab_shape_ok(slots_len: u64, rows_len: u64) -> bool {
+    if rows_len == 0u64 { return slots_len == 0u64 || slots_len == FROZEN_SLOT_BYTES }
+    slots_len != 0u64 && slots_len % FROZEN_SLOT_BYTES == 0u64
+}
+
+priv fn frozen_span_in_bounds(s: FrozenLookupSpan, limit: u64) -> bool {
+    s.slots_lo <= s.slots_hi && s.slots_hi <= limit && s.rows_lo <= s.rows_hi && s.rows_hi <= limit
+}
+
+priv fn frozen_span_shift(s: FrozenLookupSpan, base_off: u64) -> FrozenLookupSpan {
+    FrozenLookupSpan {
+        slots_lo: s.slots_lo + base_off,
+        slots_hi: s.slots_hi + base_off,
+        rows_lo: s.rows_lo + base_off,
+        rows_hi: s.rows_hi + base_off,
+    }
+}
+
+priv fn frozen_checkout_lens_valid(count: u64, digest_hash: blood.Hash, lens: FrozenCheckoutLens) -> bool {
+    if !frozen_slab_shape_ok(lens.public.slots, lens.public.rows) ||
+        !frozen_slab_shape_ok(lens.privs.slots, lens.privs.rows) ||
+        !frozen_slab_shape_ok(lens.dots.slots, lens.dots.rows) ||
+        !frozen_slab_shape_ok(lens.by_lineage.slots, lens.by_lineage.rows) ||
+        !frozen_slab_shape_ok(lens.by_file.slots, lens.by_file.rows) {
+        return false
+    }
+    if count == 0u64 {
+        return digest_hash == EMPTY_CHECKOUT_INDEX_DIGEST &&
+            lens.public.rows == 0u64 && lens.privs.rows == 0u64 && lens.dots.rows == 0u64 &&
+            lens.by_lineage.rows == 0u64 && lens.by_file.rows == 0u64
+    }
+    if digest_hash == blood.zero_hash() { return false }
+    if count > (std.u64.MAX - FROZEN_SLOT_BYTES) / (2u64 * FROZEN_SLOT_BYTES) { return false }
+    let expect_lin_slots = (count * 2u64 + 1u64) * FROZEN_SLOT_BYTES
+    if lens.by_lineage.slots != expect_lin_slots || lens.by_lineage.rows == 0u64 { return false }
+    if lens.by_file.slots < FROZEN_SLOT_BYTES || lens.by_file.rows == 0u64 { return false }
+    true
+}
+
+priv fn backing_len(backing: std.MmapTableBacking) -> u64 {
+    match backing {
+        .Mapped { rv } => rv.len()
+        .Mem { bytes } => bytes.len()
+    }
+}
+
+/// Parse and structurally validate a packed `FrozenCheckoutIndex` slice (starting at byte offset
+/// `base_off` inside an enclosing authenticated frame) without copying its ten byte slabs.
+pub fn frozen_checkout_index_parse(payload: [u8], base_off: u64, max_bytes: u64) -> Option<FrozenCheckoutHeader> {
+    if payload.len > max_bytes || base_off > std.u64.MAX - payload.len { return .None }
+    let r = (try bind.reader_with_limit(payload, max_bytes)).ok() ?? return .None
+    let (count, digest_hash, spans) = (try {
+        bind.enter_record(mut r, FROZEN_CHECKOUT_PACK_COST)?
+        defer bind.leave(mut r)
+        let count: u64 = bind.Pack.unpack(payload, mut r)?
+        let digest_hash: blood.Hash = bind.Pack.unpack(payload, mut r)?
+        let public = frozen_lookup_skip(payload, mut r)?
+        let privs = frozen_lookup_skip(payload, mut r)?
+        let dots = frozen_lookup_skip(payload, mut r)?
+        let by_lineage = frozen_lookup_skip(payload, mut r)?
+        let by_file = frozen_lookup_skip(payload, mut r)?
+        bind.finished(payload, r)?
+        (count, digest_hash, FrozenCheckoutSpans {
+            payload_lo: base_off,
+            payload_hi: base_off + payload.len,
+            public: frozen_span_shift(public, base_off),
+            privs: frozen_span_shift(privs, base_off),
+            dots: frozen_span_shift(dots, base_off),
+            by_lineage: frozen_span_shift(by_lineage, base_off),
+            by_file: frozen_span_shift(by_file, base_off),
+        })
+    }).ok() ?? return .None
+    if !frozen_checkout_lens_valid(count, digest_hash, frozen_checkout_spans_lens(spans)) {
+        return .None
+    }
+    .Some(FrozenCheckoutHeader { count, digest_hash, spans })
+}
+
+priv fn frozen_read_u64_verified(rv: std.rt.ReadView, auth: ChunkAuth, base_off: u64, payload_len: u64, mut pos: u64, mut scratch: [u8; 10]) -> Option<u64> {
+    if pos >= payload_len { return .None }
+    let take = std.num.min<u64>(payload_len - pos, 10u64)
+    if !auth.verify_range(rv, base_off + pos, take) { return .None }
+    if !rv.read_into(base_off + pos, mut scratch[0u64..take]) { return .None }
+    let lr = bind.reader_with_budget(0u64, 16u64, 16u64)
+    let v: u64 = (try bind.Pack.unpack<u64>(scratch[0u64..take], mut lr)).ok() ?? return .None
+    if lr.at == 0u64 || lr.at > take { return .None }
+    pos += lr.at
+    .Some(v)
+}
+
+priv fn frozen_skip_lookup_verified(rv: std.rt.ReadView, auth: ChunkAuth, base_off: u64, payload_len: u64, mut r: bind.Reader, mut scratch: [u8; 10]) -> Option<FrozenLookupSpan> {
+    (try frozen_lookup_skip_with(mut r, payload_len, |mut lr| {
+        frozen_read_u64_verified(rv, auth, base_off, payload_len, mut lr.at, mut scratch)
+    })).ok()
+}
+
+/// Parse and structurally validate a packed `FrozenCheckoutIndex` stored at
+/// `[base_off, base_off + payload_len)` inside `rv`, verifying up to `min(remaining, 10)` bytes
+/// at each header varint through `auth` before reading it (so a varint within 9 bytes of a chunk
+/// boundary also verifies the adjacent payload chunk; untouched slab bodies remain unread).
+pub fn frozen_checkout_index_parse_verified(rv: std.rt.ReadView, auth: ChunkAuth, base_off: u64, payload_len: u64, max_bytes: u64) -> Option<FrozenCheckoutHeader> {
+    if payload_len > max_bytes || base_off > std.u64.MAX - payload_len { return .None }
+    let end = base_off + payload_len
+    if end > rv.len() || base_off < auth.data_lo() || end > auth.data_hi() { return .None }
+    let scaled = if payload_len > std.u64.MAX / 256u64 { std.u64.MAX } else { payload_len * 256u64 }
+    let r = bind.reader_with_budget(0u64, if scaled > 1_048_576u64 { scaled } else { 1_048_576u64 }, 1_048_576u64)
+    if (try bind.enter_record(mut r, FROZEN_CHECKOUT_PACK_COST)).ok() is .None { return .None }
+    defer bind.leave(mut r)
+    let scratch: [u8; 10] = [0u8; 10]
+    let count = frozen_read_u64_verified(rv, auth, base_off, payload_len, mut r.at, mut scratch)?
+    if (try bind.enter_record(mut r, 5u64)).ok() is .None { return .None }
+    let ha = frozen_read_u64_verified(rv, auth, base_off, payload_len, mut r.at, mut scratch)?
+    let hb = frozen_read_u64_verified(rv, auth, base_off, payload_len, mut r.at, mut scratch)?
+    let hc = frozen_read_u64_verified(rv, auth, base_off, payload_len, mut r.at, mut scratch)?
+    let hd = frozen_read_u64_verified(rv, auth, base_off, payload_len, mut r.at, mut scratch)?
+    bind.leave(mut r)
+    let digest_hash = blood.Hash { a: ha, b: hb, c: hc, d: hd }
+    let public = frozen_skip_lookup_verified(rv, auth, base_off, payload_len, mut r, mut scratch)?
+    let privs = frozen_skip_lookup_verified(rv, auth, base_off, payload_len, mut r, mut scratch)?
+    let dots = frozen_skip_lookup_verified(rv, auth, base_off, payload_len, mut r, mut scratch)?
+    let by_lineage = frozen_skip_lookup_verified(rv, auth, base_off, payload_len, mut r, mut scratch)?
+    let by_file = frozen_skip_lookup_verified(rv, auth, base_off, payload_len, mut r, mut scratch)?
+    if r.at != payload_len { return .None }
+    let spans = FrozenCheckoutSpans {
+        payload_lo: base_off,
+        payload_hi: end,
+        public: frozen_span_shift(public, base_off),
+        privs: frozen_span_shift(privs, base_off),
+        dots: frozen_span_shift(dots, base_off),
+        by_lineage: frozen_span_shift(by_lineage, base_off),
+        by_file: frozen_span_shift(by_file, base_off),
+    }
+    if !frozen_checkout_lens_valid(count, digest_hash, frozen_checkout_spans_lens(spans)) {
+        return .None
+    }
+    .Some(FrozenCheckoutHeader { count, digest_hash, spans })
+}
+
+/// Attach `backing` (which must cover `0..header.payload_hi`) to a validated `FrozenCheckoutHeader`.
+/// Closes any `.Mapped` `ReadView` before returning `.None` if the backing is too short.
+pub fn frozen_checkout_index_from_backing(move header: FrozenCheckoutHeader, move backing: std.MmapTableBacking) -> Option<FrozenCheckoutIndex> {
+    if backing_len(backing) < header.spans.payload_hi {
+        if backing is .Mapped { rv } && rv.len() != 0u64 {
+            defer { let _ = try std.rt.ReadView.close(rv) }
+        }
+        return .None
+    }
+    .Some(FrozenCheckoutIndex {
+        count: header.count,
+        digest_hash: header.digest_hash,
+        storage: .Backed { backing, spans: move header.spans },
+    })
+}
+
+/// Attach an OS-mapped `ReadView` with lazy per-chunk authentication `auth` to a validated
+/// `FrozenCheckoutHeader`. Closes `rv` before returning `.None` if bounds fail or `auth` is corrupt.
+pub fn frozen_checkout_index_from_mapped_verified(move header: FrozenCheckoutHeader, rv: std.rt.ReadView, move auth: ChunkAuth) -> Option<FrozenCheckoutIndex> {
+    if !auth.is_active() || header.spans.payload_lo > header.spans.payload_hi || rv.len() < header.spans.payload_hi || header.spans.payload_lo < auth.data_lo() || header.spans.payload_hi > auth.data_hi() || auth.is_corrupt() {
+        if rv.len() != 0u64 {
+            let _ = try std.rt.ReadView.close(rv)
+        }
+        return .None
+    }
+    .Some(FrozenCheckoutIndex {
+        count: header.count,
+        digest_hash: header.digest_hash,
+        storage: .Backed { backing: .Mapped { rv }, spans: move header.spans },
+        auth: move auth,
+    })
+}
+
+/// Whether a lazily authenticated mapped `FrozenCheckoutIndex` detected chunk corruption or an
+/// invalid read during any prior probe. Always `false` for owned or eagerly verified indices.
+pub fn frozen_checkout_index_is_corrupt(f: FrozenCheckoutIndex) -> bool {
+    f.auth.is_corrupt()
+}
+
+/// Release any OS mapping held by `f`. Idempotent; subsequent probes on a closed mapped index
+/// trap rather than returning empty misses. No-op on owned or in-memory indices.
+pub fn frozen_checkout_index_close(f: FrozenCheckoutIndex) {
+    if !frozen_checkout_index_is_mapped(f) { return }
+    if f.storage is .Backed { backing: .Mapped { rv }, .. } {
+        defer { let _ = try std.rt.ReadView.close(rv) }
+    }
+}
+
+/// Whether `f` is currently backed by a live OS `ReadView` mapping rather than owned/in-memory slabs.
+pub fn frozen_checkout_index_is_mapped(f: FrozenCheckoutIndex) -> bool {
+    if f.storage is .Backed { backing: .Mapped { rv }, .. } {
+        return rv.len() != 0u64
+    }
+    false
+}
+
+/// Approximate packed byte size of `f`, for pre-reserving framing buffers.
+pub fn FrozenCheckoutIndex.packed_size_hint(f: FrozenCheckoutIndex) -> u64 {
+    if f.storage is .Backed { spans, .. } {
+        return (spans.payload_hi - spans.payload_lo) + 128u64
+    }
+    frozen_lookup_bytes(f.public) +
+        frozen_lookup_bytes(f.privs) +
+        frozen_lookup_bytes(f.dots) +
+        frozen_lookup_bytes(f.by_lineage) +
+        frozen_lookup_bytes(f.by_file) +
+        128u64
+}
+
+/// Unhashed empty `FrozenCheckoutIndex` used as a vacuous catalog placeholder.
+pub fn frozen_checkout_index_empty() -> FrozenCheckoutIndex { FrozenCheckoutIndex {} }
+
+/// Number of declarations held by this frozen index.
+pub fn frozen_checkout_index_len(f: FrozenCheckoutIndex) -> u64 { f.count }
+
+/// Check unpacked structural invariants of a `FrozenCheckoutIndex` in O(1)
+/// without decoding every bucket: rejects unhashed/zero digests, misaligned
+/// slot slabs, and inconsistent `count` versus `by_lineage` / `by_file` sizes.
+pub fn frozen_checkout_index_valid(f: FrozenCheckoutIndex) -> bool {
+    if f.auth.is_corrupt() { return false }
+    if f.storage is .Backed { backing, spans, .. } {
+        let n = backing_len(backing)
+        return spans.payload_lo <= spans.payload_hi &&
+            spans.payload_hi <= n &&
+            frozen_span_in_bounds(spans.public, n) &&
+            frozen_span_in_bounds(spans.privs, n) &&
+            frozen_span_in_bounds(spans.dots, n) &&
+            frozen_span_in_bounds(spans.by_lineage, n) &&
+            frozen_span_in_bounds(spans.by_file, n) &&
+            frozen_checkout_lens_valid(f.count, f.digest_hash, frozen_checkout_spans_lens(spans))
+    }
+    frozen_checkout_lens_valid(f.count, f.digest_hash, FrozenCheckoutLens {
+        public: FrozenSlabLen { slots: f.public.slots.len(), rows: f.public.rows.len() },
+        privs: FrozenSlabLen { slots: f.privs.slots.len(), rows: f.privs.rows.len() },
+        dots: FrozenSlabLen { slots: f.dots.slots.len(), rows: f.dots.rows.len() },
+        by_lineage: FrozenSlabLen { slots: f.by_lineage.slots.len(), rows: f.by_lineage.rows.len() },
+        by_file: FrozenSlabLen { slots: f.by_file.slots.len(), rows: f.by_file.rows.len() },
+    })
+}
+
+/// Catalog row index of `lineage`, if present.
+/// On lazily-authenticated mapped indices, callers must check `frozen_checkout_index_is_corrupt`
+/// when a probe misses (`.None`).
+pub fn FrozenCheckoutIndex.row_of(f: FrozenCheckoutIndex, lineage: Lineage) -> Option<u64> {
+    match f.storage {
+        .Owned => f.by_lineage.probe(lineage)
+        .Backed { backing, spans } => frozen_lookup_probe_backing_verified<Lineage, u64>(backing, spans.by_lineage, f.auth, lineage)
+    }
+}
+
+/// Exact public lookup (without `std.test`/`std.testing` alias retry).
+/// On lazily-authenticated mapped indices, callers must check `frozen_checkout_index_is_corrupt`
+/// when a probe returns `.Missing`.
+pub fn FrozenCheckoutIndex.public_exact(f: FrozenCheckoutIndex, ns: str, name: str) -> ProbeHit {
+    let key = CatalogName { ns: ns.clone(), name: name.clone() }
+    let hit = match f.storage {
+        .Owned => f.public.probe(key)
+        .Backed { backing, spans } => frozen_lookup_probe_backing_verified<CatalogName, Lineage>(backing, spans.public, f.auth, key)
+    }
+    match hit {
+        .Some(lineage) => .Hit { lineage }
+        .None => .Missing
+    }
+}
+
+/// Sorted, deduplicated public store names whose short member name is `member`.
+/// On lazily-authenticated mapped indices, callers must check `frozen_checkout_index_is_corrupt`
+/// when an empty bucket is returned.
+pub fn FrozenCheckoutIndex.dot_bucket(f: FrozenCheckoutIndex, member: str) -> Vec<str> {
+    let hit = match f.storage {
+        .Owned => f.dots.probe(member)
+        .Backed { backing, spans } => frozen_lookup_probe_backing_verified<str, Vec<str>>(backing, spans.dots, f.auth, member)
+    }
+    hit ?? []
+}
+
+/// All live declarations owned by `path`, sorted by `row` ascending.
+/// On lazily-authenticated mapped indices, callers must check `frozen_checkout_index_is_corrupt`
+/// when an empty list is returned.
+pub fn FrozenCheckoutIndex.file_entries(f: FrozenCheckoutIndex, path: str) -> Vec<CheckoutEntry> {
+    let hit = match f.storage {
+        .Owned => f.by_file.probe(path)
+        .Backed { backing, spans } => frozen_lookup_probe_backing_verified<str, Vec<CheckoutEntry>>(backing, spans.by_file, f.auth, path)
+    }
+    hit ?? []
+}
+
+priv fn lookup_public_exact(
+    names: NameIndex, index: FrozenCheckoutIndex, removed: Set<Lineage>, ns: str, name: str,
+) -> ProbeHit {
+    if index.public_exact(ns, name) is .Hit { lineage } && !removed.contains(lineage) {
+        return .Hit { lineage }
+    }
+    if names.entries.len() > 0 {
+        let key = BindKey.Item { scope: .Public, ns: ns.clone(), name: name.clone() }
+        if names.entries.get_view(key) is .Some(entry) { return .Hit { lineage: entry.lineage } }
+    }
+    .Missing
+}
+
+priv fn lookup_public(
+    names: NameIndex, index: FrozenCheckoutIndex, removed: Set<Lineage>, ns: str, name: str,
+) -> ProbeHit {
+    if lookup_public_exact(names, index, removed, ns, name) is .Hit { lineage } {
+        return .Hit { lineage }
+    }
+    let .Some((ans, ashort)) = testing_alias_parts(ns, name) else { return .Missing }
+    lookup_public_exact(names, index, removed, ans, ashort)
+}
+
+priv fn lookup_key_over(
+    names: NameIndex, index: FrozenCheckoutIndex, removed: Set<Lineage>, key: BindKey,
+) -> ProbeHit {
+    match key {
+        .Impl => .Missing
+        .Item { scope: .Private, .. } => lookup_key(names, key)
+        .Item { scope: .Public, ns, name } => lookup_public(names, index, removed, ns, name)
+    }
+}
+
+priv fn lookup_priv_over(
+    names: NameIndex,
+    index: FrozenCheckoutIndex,
+    namespaces: Set<str>,
+    file: str,
+    pkg: blood.PackageId,
+    ns: str,
+    short: str,
+    trust: Option<blood.PackageTrust>,
+    include_file_only: bool,
+    removed: Set<Lineage> = Set.new(),
+) -> ProbeHit {
+    if !namespaces.contains_str(ns) { return .Missing }
+    if names.privs.len() > 0 {
+        let pk = NsShortKey { pkg, ns: ns.clone(), short: short.clone() }
+        if ix_probe_priv_hit(ix_probe_priv(names, pk, file, trust, include_file_only)) is .Some(hit) { return hit }
+    }
+    let pkey = CatalogName { ns: ns.clone(), name: short.clone() }
+    let cands = (match index.storage {
+        .Owned => index.privs.probe(pkey)
+        .Backed { backing, spans } => frozen_lookup_probe_backing_verified<CatalogName, Vec<CheckoutPriv>>(backing, spans.privs, index.auth, pkey)
+    }) ?? return .Missing
+    let i = cands.len()
+    while i > 0 {
+        i -= 1
+        let cand = cands[i]
+        if removed.contains(cand.lineage) || pkg_id_of_path(names.pkgs, cand.unit_path) != pkg {
+            continue
+        }
+        let owner_trust = sv3_owner_trust(names.pkgs, cand.path)
+        return ix_probe_priv_hit(ix_priv_gate(cand.unit_path, cand.lineage, owner_trust, cand.file_only, include_file_only, file, ns, short, trust)) ?? .Missing
+    }
+    .Missing
+}
+
+/// Zero-copy `NameLookup` combining the edited-file overlay with a `FrozenCheckoutIndex`
+/// while hiding tombstoned lineages removed from claimless edited files.
+@derive(Copy)
+priv struct FrozenCheckoutLookup {
+    names: view NameIndex
+    index: view FrozenCheckoutIndex
+    namespaces: view Set<str>
+    priv removed: view Set<Lineage>
+}
+
+impl NameLookup for FrozenCheckoutLookup {
+    fn hit(n: Self, key: BindKey) -> ProbeHit {
+        lookup_key_over(n.names, n.index, n.removed, key)
+    }
+    fn hit_public(n: Self, full: str) -> ProbeHit {
+        let (ns, short) = ing_split_qualified(full)
+        lookup_public(n.names, n.index, n.removed, ns, short)
+    }
+    fn hit_public_parts(n: Self, ns: str, short: str) -> ProbeHit {
+        lookup_public(n.names, n.index, n.removed, ns, short)
+    }
+    fn fast_miss(n: Self) -> bool { let _ = n; false }
+    fn lookup_priv_pkg(
+        n: Self,
+        file: str,
+        pkg: blood.PackageId,
+        ns: str,
+        short: str,
+        trust: Option<blood.PackageTrust>,
+    ) -> ProbeHit {
+        lookup_priv_over(
+            n.names, n.index, n.namespaces, file, pkg, ns, short, trust, false, n.removed,
+        )
+    }
+    fn pkg_id(n: Self, file: str) -> blood.PackageId { pkg_id_of_path(n.names.pkgs, file) }
+}

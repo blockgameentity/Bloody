@@ -1,0 +1,466 @@
+namespace blood.own;
+
+priv fn sg_has_may_facts(sig: blood.FactsSig) -> bool {
+    if sig.escapes.len() > 0 { return true }
+    for r in sig.reads { if r.len() > 0 { return true } }
+    for c in sig.changes { if c.len() > 0 { return true } }
+    for e in sig.origins { for slot in e { if slot.len() > 0 { return true } } }
+    for e in sig.result_origins { if e.len() > 0 { return true } }
+    false
+}
+
+priv fn sg_empty_may_from(prev: blood.FactsSig) -> blood.FactsSig {
+    let s = prev.clone()
+    s.reads = [Vec.new<blood.ParamPath>() for _ in 0..prev.reads.len()]
+    s.changes = [Vec.new<blood.ParamPath>() for _ in 0..prev.changes.len()]
+    s.origins = [Vec.new<Vec<blood.ParamPath>>() for _ in 0..prev.origins.len()]
+    s.result_origins = [Vec.new<blood.ResultOrigin>() for _ in 0..prev.result_origins.len()]
+    s.escapes = []
+    s
+}
+
+priv fn sg_sig_exceeds_cap(sig: blood.FactsSig) -> bool {
+    for r in sig.reads { if r.len() > MAX_VIEW_PATHS { return true } }
+    for c in sig.changes { if c.len() > MAX_VIEW_PATHS { return true } }
+    for e in sig.origins {
+        let cnt: u64 = 0
+        for slot in e { cnt += slot.len() }
+        if cnt > MAX_VIEW_PATHS { return true }
+    }
+    for e in sig.result_origins {
+        if e.len() > MAX_VIEW_PATHS { return true }
+        for r in e { if r.sources.len() > MAX_VIEW_PATHS { return true } }
+    }
+    if sig.escapes.len() > MAX_VIEW_PATHS { return true }
+    for r in sig.escapes { if sg_escape_sources_exceed_cap(r.sources) { return true } }
+    false
+}
+
+priv fn merge_exact_rows(mut dst: Vec<Vec<blood.ParamPath>>, src: Vec<Vec<blood.ParamPath>>, through: bool) {
+    for i in 0..src.len() {
+        if src[i].len() == 0 { continue }
+        let r = std.mem.replace<Vec<blood.ParamPath>>(mut dst[i], Vec.new<blood.ParamPath>())
+        if src[i].len() <= 4 && r.len() >= 16 {
+            if through {
+                for p in src[i] { sg_note_change(mut r, p) }
+            } else {
+                for p in src[i] { sg_note(mut r, p) }
+            }
+        } else {
+            let extra = src[i].clone()
+            r.append_move(move extra)
+            sg_canonicalize_paths(mut r, through)
+        }
+        let _ = std.mem.replace<Vec<blood.ParamPath>>(mut dst[i], move r)
+    }
+}
+
+priv fn sg_join_exact_into(mut s: blood.FactsSig, src: blood.FactsSig) {
+    let n = if src.reads.len() > s.reads.len() { src.reads.len() } else { s.reads.len() }
+    while s.reads.len() < n { s.reads.push([]) }
+    while s.changes.len() < n { s.changes.push([]) }
+    merge_exact_rows(mut s.reads, src.reads, false)
+    merge_exact_rows(mut s.changes, src.changes, true)
+    while s.origins.len() < src.origins.len() { s.origins.push([]) }
+    for e in 0..src.origins.len() {
+        let flat: Vec<blood.ParamPath> = Vec.new<blood.ParamPath>()
+        let old_slots = std.mem.replace<Vec<Vec<blood.ParamPath>>>(mut s.origins[e], Vec.new<Vec<blood.ParamPath>>())
+        for slot in move old_slots { flat.append_move(move slot) }
+        for slot in src.origins[e] {
+            let extra = slot.clone()
+            flat.append_move(move extra)
+        }
+        sg_canonicalize_paths(mut flat, false)
+        s.origins[e] = if flat.len() == 0 { [] } else { [flat] }
+    }
+    while s.result_origins.len() < src.result_origins.len() { s.result_origins.push([]) }
+    for e in 0..src.result_origins.len() {
+        let had_rows = s.result_origins[e].len() != 0
+        let direct = if had_rows { s.result_origins[e].any({ r => r.direct_slice is .Some(_) }) }
+            else { src.result_origins[e].any({ r => r.direct_slice is .Some(_) }) }
+        let faithful = direct && (!had_rows || s.result_origins[e] == src.result_origins[e])
+        for r in src.result_origins[e] {
+            let merged = false
+            for k in 0..s.result_origins[e].len() {
+                if sg_steps_eq(s.result_origins[e][k].out_steps, r.out_steps) {
+                    let srcs = s.result_origins[e][k].sources.clone()
+                    sg_note_sources(mut srcs, r.sources)
+                    s.result_origins[e][k].sources = srcs
+                    s.result_origins[e][k].kind = sg_join_kind(s.result_origins[e][k].kind, r.kind)
+                    merged = true
+                    break
+                }
+            }
+            if !merged {
+                let add = r.clone()
+                if had_rows { add.direct_slice = .None }
+                s.result_origins[e].push(move add)
+            }
+        }
+        if direct && (!faithful || s.result_origins[e] != src.result_origins[e]) {
+            for r in mut s.result_origins[e] { r.direct_slice = .None }
+        }
+    }
+    for r in src.escapes { sg_note_escape(mut s.escapes, r.into_param, r.into_steps, r.kind, r.sources, r.transfer) }
+}
+
+priv fn sg_merge_paths_batch(mut dst: Vec<blood.ParamPath>, move extra: Vec<blood.ParamPath>, through: bool) {
+    if extra.len() == 0 { return }
+    if dst.len() == 0 {
+        dst = extra
+        sg_canonicalize_paths(mut dst, through)
+        return
+    }
+    dst.append_move(move extra)
+    sg_canonicalize_paths(mut dst, through)
+}
+
+priv fn sg_join_widen_into(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, mut s: blood.FactsSig, src: blood.FactsSig, mut wstate: SgWidenState) {
+    let dh = g.header.hash
+    let max_depth = MAX_TYPE_DEPTH.to_u64()
+    let n = if src.reads.len() > s.reads.len() { src.reads.len() } else { s.reads.len() }
+    while s.reads.len() < n { s.reads.push([]) }
+    while s.changes.len() < n { s.changes.push([]) }
+    for i in 0..src.reads.len() {
+        if src.reads[i].len() == 0 { continue }
+        let r = std.mem.replace<Vec<blood.ParamPath>>(mut s.reads[i], Vec.new<blood.ParamPath>())
+        let ty = sg_param_ty(g, i)
+        let widened_r = false
+        let pending: Vec<blood.ParamPath> = Vec.new<blood.ParamPath>()
+        for p in src.reads[i] {
+            if sg_path_subsumed(r, p, false) || sg_path_subsumed(pending, p, false) { continue }
+            let (ws, w) = sg_widen_prefix(dh, g.types, env, mut memo, ty, p.steps, max_depth)
+            if w { widened_r = true }
+            sg_note(mut pending, blood.ParamPath { input: p.input, steps: ws })
+            if pending.len() >= 32 {
+                sg_merge_paths_batch(mut r, std.mem.replace<Vec<blood.ParamPath>>(mut pending, Vec.new<blood.ParamPath>()), false)
+            }
+        }
+        sg_merge_paths_batch(mut r, std.mem.replace<Vec<blood.ParamPath>>(mut pending, Vec.new<blood.ParamPath>()), false)
+        if widened_r && r.len() > MAX_VIEW_PATHS { sg_collapse_paths(mut r) }
+        let _ = std.mem.replace<Vec<blood.ParamPath>>(mut s.reads[i], move r)
+    }
+    for i in 0..src.changes.len() {
+        compiler.grow_to(mut wstate.chg_storage_top, i + 1, false)
+        if src.changes[i].len() == 0 { continue }
+        let c = std.mem.replace<Vec<blood.ParamPath>>(mut s.changes[i], Vec.new<blood.ParamPath>())
+        let ty = sg_param_ty(g, i)
+        let whole = sg_whole(i)
+        let root_trunc: Option<blood.ParamPath> = .None
+        let at_top = false
+        if c.len() >= 2 && sg_path_contains(c, whole) {
+            let tr_p = sg_root_trunc(dh, g.types, env, mut memo, ty, i.to_u32())
+            at_top = sg_path_contains(c, tr_p)
+            root_trunc = .Some(tr_p)
+        }
+        if !at_top {
+            let pending: Vec<blood.ParamPath> = Vec.new<blood.ParamPath>()
+            let widened_s = false
+            let widened_h = false
+            for p in src.changes[i] {
+                if sg_path_subsumed(c, p, true) || sg_path_subsumed(pending, p, true) { continue }
+                match sg_widen_change_into(dh, g.types, env, mut memo, ty, p, wstate.chg_storage_top[i], mut pending) {
+                    SgWidenKind.Unchanged => {}
+                    SgWidenKind.StorageOnly => { widened_s = true }
+                    SgWidenKind.HasHandle => { widened_h = true }
+                }
+                if pending.len() >= 32 {
+                    sg_merge_paths_batch(mut c, std.mem.replace<Vec<blood.ParamPath>>(mut pending, Vec.new<blood.ParamPath>()), true)
+                }
+            }
+            sg_merge_paths_batch(mut c, std.mem.replace<Vec<blood.ParamPath>>(mut pending, Vec.new<blood.ParamPath>()), true)
+            if widened_s && c.len() > MAX_VIEW_PATHS {
+                let kept: Vec<blood.ParamPath> = [whole.clone()]
+                for q in c {
+                    if sg_path_has_handle(dh, g.types, env, mut memo, ty, q.steps) { kept.push(q.clone()) }
+                }
+                sg_canonicalize_paths(mut kept, true)
+                c = kept
+                wstate.chg_storage_top[i] = true
+            }
+            if widened_h && c.len() > MAX_VIEW_PATHS {
+                let tr_p = root_trunc ?? sg_root_trunc(dh, g.types, env, mut memo, ty, i.to_u32())
+                let top: Vec<blood.ParamPath> = []
+                sg_note_change(mut top, whole)
+                sg_note_change(mut top, tr_p)
+                c = top
+                wstate.chg_storage_top[i] = true
+            }
+        }
+        let _ = std.mem.replace<Vec<blood.ParamPath>>(mut s.changes[i], move c)
+    }
+    while s.origins.len() < src.origins.len() { s.origins.push([]) }
+    for e in 0..src.origins.len() {
+        let flat: Vec<blood.ParamPath> = Vec.new<blood.ParamPath>()
+        let old_slots = std.mem.replace<Vec<Vec<blood.ParamPath>>>(mut s.origins[e], Vec.new<Vec<blood.ParamPath>>())
+        for slot in move old_slots { flat.append_move(move slot) }
+        sg_canonicalize_paths(mut flat, false)
+        let pending: Vec<blood.ParamPath> = Vec.new<blood.ParamPath>()
+        let widened_o = false
+        for slot in src.origins[e] {
+            for p in slot {
+                if sg_path_subsumed(flat, p, false) || sg_path_subsumed(pending, p, false) { continue }
+                let (ws, w) = sg_widen_prefix(dh, g.types, env, mut memo, sg_param_ty(g, p.input.to_u64()), p.steps, max_depth)
+                if w { widened_o = true }
+                sg_note(mut pending, blood.ParamPath { input: p.input, steps: ws })
+                if pending.len() >= 32 {
+                    sg_merge_paths_batch(mut flat, std.mem.replace<Vec<blood.ParamPath>>(mut pending, Vec.new<blood.ParamPath>()), false)
+                }
+            }
+        }
+        sg_merge_paths_batch(mut flat, std.mem.replace<Vec<blood.ParamPath>>(mut pending, Vec.new<blood.ParamPath>()), false)
+        if widened_o && flat.len() > MAX_VIEW_PATHS { sg_collapse_paths(mut flat) }
+        s.origins[e] = if flat.len() == 0 { [] } else { [flat] }
+    }
+    while s.result_origins.len() < src.result_origins.len() { s.result_origins.push([]) }
+    for e in 0..src.result_origins.len() {
+        compiler.grow_to(mut wstate.res_top, e + 1, false)
+        let had_rows = s.result_origins[e].len() != 0
+        let direct = if had_rows { s.result_origins[e].any({ r => r.direct_slice is .Some(_) }) }
+            else { src.result_origins[e].any({ r => r.direct_slice is .Some(_) }) }
+        let faithful = direct && (!had_rows || s.result_origins[e] == src.result_origins[e])
+        let ety = sg_exit_ty(g, e)
+        let widened_res = false
+        let widened_any_src = false
+        for r in src.result_origins[e] {
+            let (out_steps, wo) = if wstate.res_top[e] { (Vec.new<blood.PathStep>(), true) } else { sg_widen_prefix(dh, g.types, env, mut memo, ety, r.out_steps, max_depth) }
+            if wo { widened_res = true }
+            let (srcs_in, ws) = sg_widen_sources(g, env, mut memo, r.sources, max_depth)
+            if ws { widened_any_src = true }
+            let direct_slice = if !wo && !ws && srcs_in == r.sources { r.direct_slice } else { Option<u32>.None }
+            let merged = false
+            for k in 0..s.result_origins[e].len() {
+                if sg_steps_eq(s.result_origins[e][k].out_steps, out_steps) {
+                    let srcs = s.result_origins[e][k].sources.clone()
+                    sg_note_sources(mut srcs, srcs_in)
+                    if ws && srcs.len() > MAX_VIEW_PATHS { sg_collapse_sources(mut srcs) }
+                    s.result_origins[e][k].sources = srcs
+                    s.result_origins[e][k].kind = sg_join_kind(s.result_origins[e][k].kind, r.kind)
+                    merged = true
+                    break
+                }
+            }
+            if !merged { s.result_origins[e].push(blood.ResultOrigin { out_steps, kind: r.kind, sources: srcs_in, direct_slice: if had_rows { .None } else { direct_slice } }) }
+        }
+        if direct && (!faithful || widened_res || widened_any_src || s.result_origins[e] != src.result_origins[e]) {
+            for r in mut s.result_origins[e] { r.direct_slice = .None }
+        }
+        if widened_res && s.result_origins[e].len() > MAX_VIEW_PATHS {
+            wstate.res_top[e] = true
+            s.result_origins[e] = sg_collapse_result_exit(s.result_origins[e], widened_any_src)
+        }
+    }
+    let origin_cache = origin_memo_new()
+    let esc_saw_handle: Vec<bool> = []
+    for r in src.escapes {
+        let into = r.into_param.to_u64()
+        compiler.grow_to(mut wstate.esc_top, into + 1, SgEscTop.Open)
+        compiler.grow_to(mut wstate.esc_widened, into + 1, false)
+        compiler.grow_to(mut esc_saw_handle, into + 1, false)
+        let ty = sg_param_ty(g, into)
+        let (into_steps, wi, has_h) = match wstate.esc_top[into] {
+            SgEscTop.HandleTop => (sg_escape_root_trunc(dh, g.types, env, mut memo, ty), true, true)
+            SgEscTop.StorageTop => {
+                let hh = sg_path_has_escape_handle(dh, g.types, env, mut memo, mut origin_cache, ty, r.into_steps)
+                if hh {
+                    wstate.esc_top[into] = SgEscTop.HandleTop
+                    (sg_escape_root_trunc(dh, g.types, env, mut memo, ty), true, true)
+                } else {
+                    (Vec.new<blood.PathStep>(), true, false)
+                }
+            }
+            SgEscTop.Open => {
+                let (ws_steps, wk, hh) = sg_widen_escape_steps(dh, g.types, env, mut memo, mut origin_cache, ty, r.into_steps, max_depth)
+                (ws_steps, !(wk is SgWidenKind.Unchanged), hh)
+            }
+        }
+        if wi { wstate.esc_widened[into] = true }
+        if has_h { esc_saw_handle[into] = true }
+        let (srcs_in, _) = sg_widen_sources_in(g, env, mut memo, r.sources, max_depth, false)
+        let transfer: blood.EscapeTransfer = if r.transfer is .StoreBehind { .StoreBehind } else if !wi && srcs_in == r.sources { r.transfer } else { .Borrow }
+        sg_note_escape(mut s.escapes, r.into_param, into_steps.clone(), r.kind, srcs_in, transfer)
+    }
+    for into in 0..wstate.esc_top.len() {
+        compiler.grow_to(mut wstate.esc_widened, into + 1, false)
+        let into_u32 = into.to_u32()
+        let count: u64 = 0
+        for row in s.escapes { if row.into_param == into_u32 { count += 1 } }
+        if count == 0 { continue }
+        let need_collapse = match wstate.esc_top[into] {
+            SgEscTop.HandleTop | SgEscTop.StorageTop => count > 1
+            SgEscTop.Open => wstate.esc_widened[into] && count > MAX_VIEW_PATHS
+        }
+        if need_collapse {
+            let ty = sg_param_ty(g, into)
+            let use_trunc = wstate.esc_top[into] is SgEscTop.HandleTop
+                || (into < esc_saw_handle.len() && esc_saw_handle[into])
+                || s.escapes.any(|row| row.into_param == into_u32 && sg_path_has_escape_handle(dh, g.types, env, mut memo, mut origin_cache, ty, row.into_steps))
+            wstate.esc_top[into] = if use_trunc { SgEscTop.HandleTop } else { SgEscTop.StorageTop }
+            let collapsed_steps = if use_trunc { sg_escape_root_trunc(dh, g.types, env, mut memo, ty) } else { Vec.new<blood.PathStep>() }
+            s.escapes = sg_collapse_escape_param(s.escapes, into_u32, collapsed_steps)
+        }
+    }
+    // Enforce the independent per-bucket source cap across every normalized row (including
+    // single-row `HandleTop` and `StorageTop`), setting `esc_src_overflow` when distinct `(tag, id)`
+    // buckets exceed `MAX_VIEW_PATHS` so `solve_scc_sigs` fails closed with `Feature.Budget`.
+    for k in 0..s.escapes.len() {
+        if s.escapes[k].sources.len() > MAX_VIEW_PATHS {
+            let srcs = s.escapes[k].sources.clone()
+            if sg_collapse_sources_capped(mut srcs) { wstate.esc_src_overflow = true }
+            s.escapes[k].sources = srcs
+            if !(s.escapes[k].transfer is .StoreBehind) { s.escapes[k].transfer = .Borrow }
+        }
+    }
+}
+
+priv fn sg_may_eq(a: blood.FactsSig, b: blood.FactsSig) -> bool {
+    a.reads == b.reads && a.changes == b.changes && a.origins == b.origins && a.result_origins == b.result_origins && a.escapes == b.escapes
+}
+
+priv fn sg_sources_max_depth(srcs: Vec<blood.OriginSource>, best: u64) -> u64 {
+    let m = best
+    for x in srcs {
+        let len: u64 = match x {
+            blood.OriginSource.Storage { steps, .. } | blood.OriginSource.Held { steps, .. } | blood.OriginSource.TypeSlot { steps, .. } | blood.OriginSource.CallableEnv { steps, .. } => steps.len()
+            blood.OriginSource.ScopedService { .. } | blood.OriginSource.CopiedReadOnly => 0u64
+        }
+        if len > m { m = len }
+    }
+    m
+}
+
+priv fn sg_sig_max_depth(s: blood.FactsSig) -> u64 {
+    let m: u64 = 0u64
+    for r in s.reads { for p in r { if p.steps.len() > m { m = p.steps.len() } } }
+    for c in s.changes { for p in c { if p.steps.len() > m { m = p.steps.len() } } }
+    for e in s.origins { for slot in e { for p in slot { if p.steps.len() > m { m = p.steps.len() } } } }
+    for e in s.result_origins {
+        for r in e {
+            if r.out_steps.len() > m { m = r.out_steps.len() }
+            m = sg_sources_max_depth(r.sources, m)
+        }
+    }
+    for r in s.escapes {
+        if r.into_steps.len() > m { m = r.into_steps.len() }
+        m = sg_sources_max_depth(r.sources, m)
+    }
+    m
+}
+
+/// True when `wstate` is inactive and non-overflowing (the cheap state predicate shared by
+/// `sg_join_can_skip_inactive` and `sg_join_in` before scanning `sg_sig_exceeds_cap`).
+priv fn sg_join_inactive_state_ok(wstate: SgWidenState) -> bool {
+    !wstate.active && !wstate.esc_src_overflow
+}
+
+/// True when an inactive, non-overflowing, below-cap join has matching trusted hashes and can be
+/// skipped without invoking `sg_join_exact_into` or `sorted_slot_bounds`. Evaluates the cheap
+/// state and hash checks before calling `sg_sig_exceeds_cap(prev)`.
+priv fn sg_join_can_skip_inactive(prev: blood.FactsSig, next: blood.FactsSig, wstate: SgWidenState) -> bool {
+    sg_join_inactive_state_ok(wstate) && prev.hash.eq(next.hash) && !sg_sig_exceeds_cap(prev)
+}
+
+/// May-sets join by union with optional widening over recursive paths (only invoked inside
+/// `solve_scc_sigs` for recursive groups); must-sets keep `prev` in phase 1 and meet in phase 2.
+/// Convergent groups stay exact while every row remains within `MAX_VIEW_PATHS` (including on the
+/// threshold round if the exact may-set join already equals `prev`); once widening activates,
+/// `prev` is monotonically re-widened and widening stays active for the rest of the fixpoint.
+/// `prev`'s path sets (`reads`, `changes`, `escapes`) must already be canonical/sorted when
+/// entering `sg_join_exact_into`, `sg_note_escape`, or active `sg_join_widen_into`.
+/// `trusted_hashes` lets a caller whose inputs carry valid `sig_hash` digests skip a redundant
+/// equal join; in that mode `prev` must be consistent with `wstate` when `wstate.active` is
+/// true, and an active equal-hash skip only applies when `prev.escapes` and every
+/// `prev.result_origins[e]` are empty. `sg_join` always passes `false` for unhashed synthetic
+/// inputs. Because `sig_hash` hashes every `FactsSig` field, equal hashes mean `next` is
+/// structurally equal to `prev` (modulo collision), so `next` only needs a valid `sig_hash`
+/// (as at the `solve_scc_sigs_with` callers `sg_run_join_slot` and `sg_join_member`, which pass
+/// `summarize_body` output as `next`, and the pre-dispatch skip in `solve_scc_sigs_with_options`,
+/// which passes `last[i]`); unequal hashes normalize `next` through the join path.
+/// When not active, an equal-hash `trusted_hashes` skip bypasses `sg_join_exact_into` and
+/// `sorted_slot_bounds`; an active skip (`active_skip_ok`) bypasses `sg_join_widen_into` and
+/// `sorted_slot_bounds` (not `sg_join_exact_into`). Either way `prev` must be a `sg_top_sig`
+/// or `sg_join_in` output: every `origins[e]` is `[]` or `[flat]` with non-empty `flat`
+/// (ruling out `[[]]`, which `summarize_body` emits for a `result_origins[e]` row with only
+/// non-param sources), `slot_bounds` is sorted/merged, every `result_origins[e]` is
+/// deduplicated and canonical (rows merged by `out_steps`), and `reads.len() <= changes.len()`
+/// (so the exact join's row-length extension is a no-op). `summarize_body` already satisfies
+/// sorted/merged `slot_bounds`, deduplicated/canonical `result_origins`, and
+/// `reads.len() <= changes.len()` — only its `origins[e]` flattening fails; any caller outside
+/// `solve_scc_sigs_with` needs a parity assertion.
+priv fn sg_join_in(g: blood.cfg.Cfg, env: blood.Sigs, prev: blood.FactsSig, next: blood.FactsSig, descend: bool, widen: bool, trusted_hashes: bool, mut wstate: SgWidenState, mut memo_opt: Option<TypeMemo>) -> blood.FactsSig {
+    let cap_prev_opt: Option<bool> = Option.None
+    if trusted_hashes && prev.hash.eq(next.hash) {
+        if wstate.active {
+            if prev.escapes.len() == 0 && !prev.result_origins.any(|e| e.len() != 0) { return prev.clone() }
+        } else if sg_join_inactive_state_ok(wstate) {
+            let cap = sg_sig_exceeds_cap(prev)
+            if !cap { return prev.clone() }
+            cap_prev_opt = Option.Some { value: cap }
+        }
+    }
+    let do_widen = wstate.active || (cap_prev_opt ?? sg_sig_exceeds_cap(prev)) || sg_sig_exceeds_cap(next)
+    let s: blood.FactsSig = if !do_widen {
+        let exact = prev.clone()
+        sg_join_exact_into(mut exact, next)
+        if sg_sig_exceeds_cap(exact) || (widen && !sg_may_eq(prev, exact)) {
+            do_widen = true
+            if !wstate.active && sg_has_may_facts(prev) { sg_empty_may_from(prev) } else { prev.clone() }
+        } else {
+            exact
+        }
+    } else {
+        if !wstate.active && sg_has_may_facts(prev) { sg_empty_may_from(prev) } else { prev.clone() }
+    }
+    if do_widen {
+        let memo = match std.mem.replace<Option<TypeMemo>>(mut memo_opt, Option<TypeMemo>.None) {
+            Option.Some { value: m } => m
+            Option.None => type_memo_new()
+        }
+        if !wstate.active {
+            wstate.active = true
+            if sg_has_may_facts(prev) {
+                sg_join_widen_into(g, env, mut memo, mut s, prev, mut wstate)
+            }
+        }
+        sg_join_widen_into(g, env, mut memo, mut s, next, mut wstate)
+        memo_opt = Option.Some { value: memo }
+    }
+    let bounds = prev.slot_bounds.clone()
+    for b in next.slot_bounds { bounds.push(b) }
+    s.slot_bounds = sorted_slot_bounds(bounds)
+    s.unshared_extern = unshared_join(prev.unshared_extern, next.unshared_extern)
+    s.host_reach = prev.host_reach | next.host_reach
+    s.may_interrupt = prev.may_interrupt || next.may_interrupt
+    if descend {
+        s.total = prev.total && next.total
+        s.deterministic = prev.deterministic && next.deterministic
+        s.worker_sync = prev.worker_sync && next.worker_sync
+        let t: Vec<u32> = []
+        for i in prev.transient { if next.transient.contains(i) { t.push(i) } }
+        s.transient = t
+        let lo: Vec<u32> = []
+        for i in prev.lent_only { if next.lent_only.contains(i) { lo.push(i) } }
+        s.lent_only = lo
+    }
+    s.hash = sig_hash(s)
+    s
+}
+
+priv fn sg_join(g: blood.cfg.Cfg, env: blood.Sigs, prev: blood.FactsSig, next: blood.FactsSig, descend: bool, widen: bool, mut wstate: SgWidenState) -> blood.FactsSig {
+    let no_memo: Option<TypeMemo> = Option.None
+    sg_join_in(g, env, prev, next, descend, widen, false, mut wstate, mut no_memo)
+}
+
+/// The phase-1 start: empty may-sets, every must-set at its top.
+priv fn sg_top_sig(g: blood.cfg.Cfg) -> blood.FactsSig {
+    let pc = g.header.param_count.to_u64()
+    let ex = g.header.fails.len() + 1
+    let ids = [i.to_u32() for i: u64 in 0..pc]
+    let s = blood.FactsSig {
+        hash: blood.zero_hash(), reads: Vec.filled(pc, Vec.new<blood.ParamPath>()), changes: Vec.filled(pc, Vec.new<blood.ParamPath>()),
+        origins: Vec.filled(ex, Vec.new<Vec<blood.ParamPath>>()), total: true, deterministic: true, worker_sync: true,
+        transient: ids.clone(), lent_only: ids, result_origins: Vec.filled(ex, Vec.new<blood.ResultOrigin>()),
+    }
+    s.hash = sig_hash(s)
+    s
+}

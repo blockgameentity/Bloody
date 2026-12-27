@@ -1,0 +1,333 @@
+/// OTLP/HTTP configuration, environment loading, validation, and endpoint helpers.
+namespace otel.http
+
+/// Errors raised by `otel.http` configuration validation, queue construction, and HTTP transport.
+/// Never contains header values, URL userinfo, query strings, or fragments.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Transport { status: Option<u16>, retryable: bool, message: str },
+    InvalidEndpoint { endpoint: str },
+    UserinfoNotAllowed,
+    InvalidHeader { name: str },
+    InvalidDuration { field: str },
+    UnsupportedProtocol,
+    InvalidQueueCapacity,
+    InvalidBatchSize,
+}
+
+/// OTLP signal used to select `OTEL_EXPORTER_OTLP_<SIGNAL>_*` environment variables and resolve
+/// `Config.Endpoint.Base` paths.
+@derive(std.Eq, std.Show, Copy)
+pub enum Signal {
+    Traces,
+    Logs,
+}
+
+/// OTLP/HTTP wire serialization format.
+/// `Protocol.Json` is traces-only: `LogSink.Config.logs` supports `.Protobuf` only and rejects
+/// `.Json` with `Error.UnsupportedProtocol`, while `Exporter` and `LogSink.Config.traces` accept
+/// both `.Protobuf` and `.Json`.
+@derive(std.Eq, std.Show, Copy)
+pub enum Protocol {
+    Protobuf,
+    Json,
+}
+
+/// Wire `Content-Type` header value for `p`.
+@inline
+pub fn Protocol.content_type(p: Protocol) -> str {
+    match p {
+        .Protobuf => "application/x-protobuf",
+        .Json => "application/json",
+    }
+}
+
+/// Target URL for a single-signal `Config`.
+/// `.Base` appends `/v1/traces` or `/v1/logs` (via `traces_url` / `logs_url`) when resolved for a
+/// `Signal`; `.Exact` is sent verbatim with no path suffix appended.
+@derive(std.Eq, std.Show)
+pub enum Config.Endpoint {
+    Base(str),
+    Exact(str),
+}
+
+/// Single-signal OTLP/HTTP transport configuration for `Exporter` and each signal of
+/// `LogSink.Config` (`logs` and `traces`).
+/// Header values use `std.Redacted<str>`, so `Show` redacts them safely and `Eq` is omitted.
+/// Construct defaults with `Config {}`.
+@derive(std.Show)
+pub struct Config {
+    pub endpoint: Config.Endpoint = .Base("http://127.0.0.1:4318"),
+    pub protocol: Protocol = .Protobuf,
+    pub compression: otel.Compression = .Identity,
+    pub headers: Vec<otel.Header> = [],
+    pub timeout: std.time.Duration = std.time.millis(10_000),
+    pub max_retries: u32 = 3,
+    pub initial_backoff: std.time.Duration = std.time.millis(100),
+    pub max_backoff: std.time.Duration = std.time.millis(2_000),
+    pub max_response_bytes: u64 = 1_048_576,
+}
+
+/// Reads environment variable `name`, trimming only ASCII space and horizontal tab (OWS) so
+/// CR/LF remain visible to `validate()`. Returns `.None` when unset or OWS-only.
+priv fn read_env_ows(name: str) -> Option<str> needs { std.sys.Env } {
+    let raw: str = std.sys.Env.var(name)?
+    let trimmed: str = std.text.trim_matches(raw, " \t")
+    if trimmed.len() == 0u64 { .None } else { .Some(trimmed) }
+}
+
+/// Reads OWS-trimmed `primary`, falling back to `fallback` when `primary` is unset or OWS-only.
+priv fn env_var_ows(primary: str, fallback: str) -> Option<str> needs { std.sys.Env } {
+    match read_env_ows(primary) {
+        .Some(v) => .Some(v),
+        .None => read_env_ows(fallback),
+    }
+}
+
+priv fn strip_trailing_slashes(endpoint: str) -> str {
+    let end: u64 = endpoint.len()
+    while end > 0u64 && endpoint.byte(end - 1u64) == '/' { end -= 1u64 }
+    endpoint[0u64..end].clone()
+}
+
+priv fn strip_query_and_fragment(url: str) -> str {
+    let end: u64 = url.len()
+    for i in 0u64..url.len() {
+        let b: u8 = url.byte(i)
+        if b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    url[0u64..end].clone()
+}
+
+priv fn is_scheme_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.'
+}
+
+priv fn url_has_at_before_path(url: str) -> bool {
+    let prefix: str = strip_query_and_fragment(url)
+    let n: u64 = prefix.len()
+    let i: u64 = 0u64
+    while i < n && prefix.byte(i) <= ' ' { i += 1u64 }
+    if i < n && std.text.is_ascii_alpha(prefix.byte(i)) {
+        let j: u64 = i + 1u64
+        while j < n && is_scheme_char(prefix.byte(j)) { j += 1u64 }
+        if j < n && prefix.byte(j) == ':' { i = j + 1u64 }
+    }
+    while i < n && prefix.byte(i) == '/' { i += 1u64 }
+    while i < n {
+        let b: u8 = prefix.byte(i)
+        if b == '/' { return false }
+        if b == '@' { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sanitize_endpoint_for_error(url: str) -> str {
+    let prefix: str = strip_query_and_fragment(url)
+    if prefix.contains("@") { return "<redacted endpoint>" }
+    prefix
+}
+
+priv fn parse_validated_endpoint(endpoint: str) -> bool fails { Error } {
+    if url_has_at_before_path(endpoint) { fail Error.UserinfoNotAllowed }
+    let parsed: std.url.View = try {
+        std.url.parse_view(endpoint)?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidEndpoint { endpoint: sanitize_endpoint_for_error(endpoint) },
+    }
+    let is_http: bool = std.text.eq_ignore_ascii_case(parsed.scheme, "http")
+    let is_https: bool = std.text.eq_ignore_ascii_case(parsed.scheme, "https")
+    if (!is_http && !is_https) || parsed.host.len() == 0u64 || parsed.host == "[]" {
+        fail Error.InvalidEndpoint { endpoint: sanitize_endpoint_for_error(endpoint) }
+    }
+    if parsed.port is .Some(p) && p == 0u16 {
+        fail Error.InvalidEndpoint { endpoint: sanitize_endpoint_for_error(endpoint) }
+    }
+    if parsed.userinfo.len() > 0u64 { fail Error.UserinfoNotAllowed }
+    if parsed.query is .Some || parsed.fragment is .Some {
+        fail Error.InvalidEndpoint { endpoint: sanitize_endpoint_for_error(endpoint) }
+    }
+    let _: http.Url = try {
+        http.parse_url(endpoint)?
+    } catch {
+        http.BadUrl { .. } => fail Error.InvalidEndpoint { endpoint: sanitize_endpoint_for_error(endpoint) },
+    }
+    is_http && parsed.host == "127.0.0.1"
+}
+
+priv fn config_from_env_unvalidated(signal: Signal) -> Config needs { std.sys.Env } fails { otel.Error } {
+    let prefix: str = match signal {
+        .Traces => "OTEL_EXPORTER_OTLP_TRACES_",
+        .Logs => "OTEL_EXPORTER_OTLP_LOGS_",
+    }
+    let cfg: Config = Config {}
+    if read_env_ows("${prefix}ENDPOINT") is .Some(ep) {
+        cfg.endpoint = .Exact(ep)
+    } else if read_env_ows("OTEL_EXPORTER_OTLP_ENDPOINT") is .Some(base) {
+        cfg.endpoint = .Base(strip_trailing_slashes(base))
+    }
+    if env_var_ows("${prefix}PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL") is .Some(p) {
+        if std.text.eq_ignore_ascii_case(p, "http/protobuf") {
+            cfg.protocol = .Protobuf
+        } else if std.text.eq_ignore_ascii_case(p, "http/json") {
+            cfg.protocol = .Json
+        } else {
+            fail otel.Error.InvalidConfig { detail: "unsupported OTLP protocol: $p" }
+        }
+    }
+    if env_var_ows("${prefix}COMPRESSION", "OTEL_EXPORTER_OTLP_COMPRESSION") is .Some(c) {
+        cfg.compression = otel.Compression.parse(c)?
+    }
+    if env_var_ows("${prefix}HEADERS", "OTEL_EXPORTER_OTLP_HEADERS") is .Some(h) {
+        cfg.headers = otel.parse_headers_env(h)?
+    }
+    if env_var_ows("${prefix}TIMEOUT", "OTEL_EXPORTER_OTLP_TIMEOUT") is .Some(t) {
+        cfg.timeout = otel.parse_timeout_env(t)?
+    }
+    cfg
+}
+
+/// Loads and validates a single-signal `Config` from standard OpenTelemetry environment variables
+/// for `signal` (`OTEL_EXPORTER_OTLP_TRACES_*` or `OTEL_EXPORTER_OTLP_LOGS_*`), falling back to
+/// generic `OTEL_EXPORTER_OTLP_*` for `ENDPOINT`, `PROTOCOL`, `COMPRESSION`, `HEADERS`, and
+/// `TIMEOUT`. Never reads another signal's variables, and skips `OTEL_EXPORTER_OTLP_ENDPOINT`
+/// when the signal-specific `ENDPOINT` is set (stored as `.Exact`; generic is stored as `.Base`
+/// with trailing slashes stripped).
+///
+/// Values are trimmed of ASCII space and tab (OWS) only; OWS-only values count as unset. Unknown
+/// protocol strings fail with `otel.Error.InvalidConfig` (while `LogSink.Config.validate` rejects
+/// `Protocol.Json` on `logs` with `Error.UnsupportedProtocol`). Calls `Config.validate` before
+/// returning.
+pub fn Config.from_env(signal: Signal = .Traces) -> Config needs { std.sys.Env } fails { otel.Error, Error } {
+    let cfg: Config = config_from_env_unvalidated(signal)?
+    cfg.validate()?
+    cfg
+}
+
+/// Validates `config.endpoint`, durations, and all configured header names and values (including
+/// caller-supplied `Content-Type` and `Content-Encoding`, which are replaced on the wire after
+/// validation) without leaking header values, userinfo, query strings, or fragments.
+pub fn Config.validate(config: Config) fails { Error } {
+    match config.endpoint {
+        .Base(ep) | .Exact(ep) => {
+            let _: bool = parse_validated_endpoint(ep)?
+        },
+    }
+    if config.timeout.ns <= 0i64 {
+        fail Error.InvalidDuration { field: "timeout" }
+    }
+    if config.initial_backoff.ns < 0i64 {
+        fail Error.InvalidDuration { field: "initial_backoff" }
+    }
+    if config.max_backoff.ns < 0i64 || config.max_backoff.ns < config.initial_backoff.ns {
+        fail Error.InvalidDuration { field: "max_backoff" }
+    }
+    let checked: http.ClientHeaders = http.ClientHeaders.new()
+    for i in 0u64..config.headers.len() {
+        let name: str = config.headers[i].name.clone()
+        let value: str = std.Redacted.expose<str>(config.headers[i].value).to_owned()
+        if (try checked.append(name, value)) is .Err {
+            fail Error.InvalidHeader { name: name.clone() }
+        }
+    }
+}
+
+priv fn signal_url(endpoint: str, suffix: str) -> str {
+    let trimmed: str = std.text.trim_matches(endpoint, " \t")
+    let base: str = strip_trailing_slashes(trimmed)
+    if base.ends_with(suffix) { base } else { "${base}${suffix}" }
+}
+
+/// OTLP/HTTP traces URL for `endpoint`, trimming OWS, stripping trailing slashes, and appending
+/// `/v1/traces` unless already present.
+pub fn traces_url(endpoint: str) -> str {
+    signal_url(endpoint, "/v1/traces")
+}
+
+/// OTLP/HTTP logs URL for `endpoint`, trimming OWS, stripping trailing slashes, and appending
+/// `/v1/logs` unless already present.
+pub fn logs_url(endpoint: str) -> str {
+    signal_url(endpoint, "/v1/logs")
+}
+
+/// Resolves `config.endpoint` to the target URL for `signal` (`.Exact` verbatim; `.Base` via
+/// `traces_url` or `logs_url`).
+pub fn Config.url(config: Config, signal: Signal = .Traces) -> str {
+    match config.endpoint {
+        .Exact(ep) => ep.clone(),
+        .Base(base) => match signal {
+            .Traces => traces_url(base),
+            .Logs => logs_url(base),
+        },
+    }
+}
+
+/// Whether HTTP `status` is retryable under the OTLP/HTTP specification (`429`, `502`, `503`, `504`).
+@inline
+pub fn is_retryable_status(status: u16) -> bool {
+    status == 429u16 || status == 502u16 || status == 503u16 || status == 504u16
+}
+
+priv fn endpoint_is_loopback(endpoint: Config.Endpoint) -> bool {
+    match endpoint {
+        .Base(ep) | .Exact(ep) => parse_validated_endpoint(ep) ?? false,
+    }
+}
+
+priv fn fetch_config_for_loopback(is_loopback: bool) -> http.ClientFetchConfig {
+    if is_loopback {
+        http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    } else {
+        http.ClientFetchConfig.default()
+    }
+}
+
+/// Returns an `http.ClientFetchConfig` for `config.endpoint`. Only the cleartext IPv4 loopback
+/// literal `127.0.0.1` (with a valid non-zero port when given, without userinfo, query, or
+/// fragment, and valid under `http.parse_url`) opts into HTTP and private addresses; every other
+/// endpoint keeps the fail-closed default policy because `http`'s live transports currently reject
+/// IPv6 addresses (`[::1]` included).
+///
+/// The returned `ClientFetchConfig` widens `allow_http` / `allow_private_ips` **scope-wide** for
+/// that `ClientFetch` layer rather than acting as a per-host allowlist, so keep it dedicated to
+/// OTLP or shadow it with `http.Client.Live` inside `body` for outbound application calls.
+/// For `LogSink`, use `LogSink.Config.client_fetch_config` so both signals are checked together.
+pub fn Config.client_fetch_config(config: Config) -> http.ClientFetchConfig {
+    fetch_config_for_loopback(endpoint_is_loopback(config.endpoint))
+}
+
+priv fn clone_endpoint(endpoint: Config.Endpoint) -> Config.Endpoint {
+    match endpoint {
+        .Base(ep) => .Base(ep.clone()),
+        .Exact(ep) => .Exact(ep.clone()),
+    }
+}
+
+priv fn clone_headers(headers: Vec<otel.Header>) -> Vec<otel.Header> {
+    let out: Vec<otel.Header> = Vec.with_capacity(headers.len())
+    for i in 0u64..headers.len() {
+        out.push(otel.Header {
+            name: headers[i].name.clone(),
+            value: std.Redacted.new<str>(std.Redacted.expose<str>(headers[i].value).to_owned()),
+        })
+    }
+    out
+}
+
+priv fn clone_http_config(config: Config) -> Config {
+    Config {
+        endpoint: clone_endpoint(config.endpoint),
+        protocol: config.protocol,
+        compression: config.compression,
+        headers: clone_headers(config.headers),
+        timeout: config.timeout,
+        max_retries: config.max_retries,
+        initial_backoff: config.initial_backoff,
+        max_backoff: config.max_backoff,
+        max_response_bytes: config.max_response_bytes,
+    }
+}

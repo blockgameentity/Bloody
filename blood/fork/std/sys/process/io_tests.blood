@@ -1,0 +1,1378 @@
+/// Live tests for full-duplex `std.sys.IoChild` and `std.sys.spawn_io`: interactive ping-pong,
+/// separate and merged stdout/stderr, bounded read timeouts without hanging, non-blocking
+/// `write_some`, `SIGPIPE`-safe `BrokenPipe` handling with disposition restoration, `try_wait` /
+/// `wait_within` / `wait` keeping stdin open, process-group `abort`, partial-spawn FD hygiene,
+/// non-native `Process` layer denial, single `enter_blocking`, and scope cancellation.
+namespace std;
+
+priv fn io_test_sh(script: str) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    cmd
+}
+
+priv fn io_test_has_nl(bytes: std.bytes.Bytes) -> bool {
+    let view: [u8] = bytes.view_of()
+    for b in view {
+        if b == '\n' { return true }
+    }
+    false
+}
+
+priv fn io_test_lowest_fd() -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    let fd: std.os.Fd = std.os.open("/dev/null", std.os.O_RDONLY, 0)?
+    let raw: i32 = fd.borrow().raw_fd()
+    std.os.close_quiet(move fd)
+    raw
+}
+
+priv fn io_test_fd_count() -> u64 fails { std.sys.IoError } {
+    if std.os.linux() {
+        provide { std.sys.FsSys, std.sys.SystemFs } { std.sys.Fs.list("/proc/self/fd")?.len() }
+    } else if std.os.target() is .MacOs {
+        provide { std.sys.FsSys, std.sys.SystemFs } { std.sys.Fs.list("/dev/fd")?.len() }
+    } else {
+        0u64
+    }
+}
+
+priv fn io_test_gone(pid: i32) -> bool needs { std.os.Libc } {
+    if pid <= 0i32 { return true }
+    loop (turn: u64 = 0u64) {
+        let alive: bool = try {
+            provide { std.sys.SystemProcess } { std.sys.Process.kill(pid.to_u64(), 0)? }
+            true
+        } catch {
+            std.os.Errno { code } => code != std.os.ESRCH,
+        }
+        if !alive { break true }
+        if turn >= 200u64 { break false }
+        provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(10_000) }
+        continue(turn + 1u64)
+    }
+}
+
+priv fn io_test_read_line(
+    mut c: std.sys.IoChild,
+    stderr: bool,
+    mut into: std.bytes.Bytes,
+    timeout_ns: u64,
+) fails { std.sys.IoError } {
+    while !io_test_has_nl(into) {
+        let n: u64 = if stderr {
+            c.read_stderr_within(mut into, timeout_ns)?
+        } else {
+            c.read_stdout_within(mut into, timeout_ns)?
+        }
+        if n == 0u64 { break }
+    }
+}
+
+priv fn io_test_query_sigpipe() -> u64 needs { std.sys.ProcSys } {
+    if std.os.target() is .MacOs {
+        let old: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
+        let ok: bool = try {
+            let _ = std.sys.ProcSys.darwin_sigaction(std.sys.SIGPIPE, .None, mut old)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        if ok { old.handler } else { 0u64 }
+    } else if std.os.linux() {
+        let old: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+        let ok: bool = try {
+            let _ = std.sys.ProcSys.linux_sigaction(std.sys.SIGPIPE, .None, mut old)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        if ok { old.handler } else { 0u64 }
+    } else {
+        0u64
+    }
+}
+
+priv fn io_test_expect_spawn_kind(cmd: std.sys.Command, options: std.sys.SpawnOptions, want: std.sys.IoKind) -> bool needs { std.sys.Process } {
+    try {
+        let child: std.sys.IoChild = std.sys.spawn_io(cmd, options)?
+        child.abort()
+        false
+    } catch {
+        std.sys.IoError { kind, .. } => kind == want,
+    }
+}
+
+test "IoChild interactive full-duplex ping-pong on stdout and stderr with close_stdin and EOF" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let fds_before: u64 = io_test_fd_count()?
+    let lowest_before: i32 = provide { std.os.Libc } { io_test_lowest_fd()? }
+
+    provide { std.sys.SystemProcess } {
+        let script: str = "while IFS= read -r line; do printf 'out:%s\\n' \"$$line\"; printf 'err:%s\\n' \"$$line\" >&2; done"
+        let c: std.sys.IoChild = std.sys.spawn_io(io_test_sh(script), std.sys.SpawnOptions.piped())?
+        assert c.pid() > 0u32
+        let out1: std.bytes.Bytes = std.bytes.Bytes.new()
+        let err1: std.bytes.Bytes = std.bytes.Bytes.new()
+        let out2: std.bytes.Bytes = std.bytes.Bytes.new()
+        let err2: std.bytes.Bytes = std.bytes.Bytes.new()
+        let eof_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let write_after_all: Option<std.sys.IoKind> = .None
+        let write_after_some: Option<std.sys.IoKind> = .None
+        let out_eof: u64 = 99u64
+        let err_eof: u64 = 99u64
+        let step_err: Option<std.sys.IoError> = try {
+            c.write_all("alpha\n")?
+            io_test_read_line(mut c, false, mut out1, 5_000_000_000u64)?
+            io_test_read_line(mut c, true, mut err1, 5_000_000_000u64)?
+            c.write_all("beta\n")?
+            io_test_read_line(mut c, false, mut out2, 5_000_000_000u64)?
+            io_test_read_line(mut c, true, mut err2, 5_000_000_000u64)?
+            c.close_stdin()
+            c.close_stdin()
+            write_after_all = try {
+                c.write_all("late\n")?
+                .None
+            } catch {
+                std.sys.IoError { kind, .. } => .Some(kind),
+            }
+            write_after_some = try {
+                let _ = c.write_some("late\n")?
+                .None
+            } catch {
+                std.sys.IoError { kind, .. } => .Some(kind),
+            }
+            out_eof = c.read_stdout_within(mut eof_buf, 5_000_000_000u64)?
+            err_eof = c.read_stderr_within(mut eof_buf, 5_000_000_000u64)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if step_err is .Some(err) {
+            c.abort()
+            fail err
+        }
+        let status: std.sys.Exit = c.close_exit()?
+        assert status == std.sys.Exit.Code { code: 0u8 }
+        assert out1.to_str()? == "out:alpha\n"
+        assert err1.to_str()? == "err:alpha\n"
+        assert out2.to_str()? == "out:beta\n"
+        assert err2.to_str()? == "err:beta\n"
+        assert write_after_all == .Some(std.sys.IoKind.BrokenPipe)
+        assert write_after_some == .Some(std.sys.IoKind.BrokenPipe)
+        assert out_eof == 0u64 && err_eof == 0u64 && eof_buf.is_empty()
+    }
+
+    assert (provide { std.os.Libc } { io_test_lowest_fd()? }) == lowest_before
+    assert io_test_fd_count()? == fds_before
+}
+
+test "IoChild cat close drains remaining output, MergeStdout combines streams, and Null stdin fails BrokenPipe" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let fds_before: u64 = io_test_fd_count()?
+    let lowest_before: i32 = provide { std.os.Libc } { io_test_lowest_fd()? }
+
+    provide { std.sys.SystemProcess } {
+        // 1. cat with trailing unread line returned by close(move c)
+        let cat: std.sys.IoChild = std.sys.spawn_io(std.sys.command("/bin/cat"), std.sys.SpawnOptions.piped())?
+        let line1: std.bytes.Bytes = std.bytes.Bytes.new()
+        let cat_err: Option<std.sys.IoError> = try {
+            let wrote: u64 = cat.write_some("first\n")?
+            assert wrote > 0u64
+            if wrote < 6u64 {
+                cat.write_all("first\n"[wrote..6u64])?
+            }
+            io_test_read_line(mut cat, false, mut line1, 5_000_000_000u64)?
+            cat.write_all("second\n")?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if cat_err is .Some(err) {
+            cat.abort()
+            fail err
+        }
+        let out: std.sys.Output = cat.close()?
+        assert out.status == std.sys.Exit.Code { code: 0u8 }
+        assert line1.to_str()? == "first\n"
+        assert out.stdout == "second\n"
+        assert out.stderr == ""
+
+        // 2. MergeStdout folds stderr into stdout while read_stderr_within returns 0
+        let merged_opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .MergeStdout,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let merged: std.sys.IoChild = std.sys.spawn_io(io_test_sh("printf 'A'; printf 'B' >&2"), merged_opts)?
+        let merged_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let stderr_empty: std.bytes.Bytes = std.bytes.Bytes.new()
+        let null_write_broken: bool = false
+        let stderr_n: u64 = 99u64
+        let m_err: Option<std.sys.IoError> = try {
+            null_write_broken = try {
+                merged.write_all("x")?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is .BrokenPipe,
+            }
+            stderr_n = merged.read_stderr_within(mut stderr_empty, 0u64)?
+            while merged.read_stdout_within(mut merged_buf, 5_000_000_000u64)? > 0u64 {}
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if m_err is .Some(err) {
+            merged.abort()
+            fail err
+        }
+        let m_exit: std.sys.Exit = merged.close_exit()?
+        assert m_exit == std.sys.Exit.Code { code: 0u8 }
+        assert null_write_broken
+        assert stderr_n == 0u64 && stderr_empty.is_empty()
+        let merged_text: str = merged_buf.to_str()?
+        assert merged_text.contains("A") && merged_text.contains("B") && merged_text.len() == 2u64
+    }
+
+    assert (provide { std.os.Libc } { io_test_lowest_fd()? }) == lowest_before
+    assert io_test_fd_count()? == fds_before
+}
+
+test "IoChild read_stdout_within and read_stderr_within time out cleanly and abort kills sleep and grandchild" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let fds_before: u64 = io_test_fd_count()?
+    let lowest_before: i32 = provide { std.os.Libc } { io_test_lowest_fd()? }
+
+    provide { std.os.Libc, std.sys.SystemProcess } {
+        // 1. Both stdout and stderr captured: zero and 20 ms timeouts preserve buffer
+        let sleeper: std.sys.IoChild = std.sys.spawn_io(io_test_sh("sleep 30"), std.sys.SpawnOptions.piped())?
+        let sleeper_pid: i32 = sleeper.pid().to_i32()
+        assert sleeper_pid > 0i32
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        buf.push_byte('z')
+        for timeout_ns in [0u64, 20_000_000u64] {
+            let t0: u64 = std.rt.monotonic_ns()
+            let out_to: bool = try {
+                let _ = sleeper.read_stdout_within(mut buf, timeout_ns)?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is .TimedOut,
+            }
+            assert out_to && buf.len() == 1u64 && buf.byte(0u64) == 'z'
+            if timeout_ns > 0u64 {
+                assert std.rt.monotonic_ns() - t0 >= timeout_ns
+            }
+            let err_to: bool = try {
+                let _ = sleeper.read_stderr_within(mut buf, timeout_ns)?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is .TimedOut,
+            }
+            assert err_to && buf.len() == 1u64 && buf.byte(0u64) == 'z'
+        }
+        let abort_t0: u64 = std.rt.monotonic_ns()
+        sleeper.abort()
+        assert std.rt.monotonic_ns() - abort_t0 < 5_000_000_000u64
+        assert io_test_gone(sleeper_pid)
+
+        // 2. Single captured pipe (stderr = Null) exercises read_fd_within path directly
+        let single_opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let single: std.sys.IoChild = std.sys.spawn_io(io_test_sh("sleep 30"), single_opts)?
+        defer std.sys.IoChild.abort(move single)
+        let sbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let single_to: bool = try {
+            let _ = single.read_stdout_within(mut sbuf, 15_000_000u64)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .TimedOut,
+        }
+        assert single_to && sbuf.is_empty() && sbuf.cap() == 0u64
+
+        // 3. Process-group abort kills background grandchild and leader without zombie
+        let tree: std.sys.IoChild = std.sys.spawn_io(io_test_sh("sleep 30 & echo $!; wait"), std.sys.SpawnOptions.piped())?
+        let leader_pid: i32 = tree.pid().to_i32()
+        let pid_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let tree_err: Option<std.sys.IoError> = try {
+            io_test_read_line(mut tree, false, mut pid_buf, 5_000_000_000u64)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        tree.abort()
+        if tree_err is .Some(err) { fail err }
+        let gc_pid: i32 = (std.num.parse_u64(pid_buf.to_str()?.trim()) ?? 0u64).to_i32()
+        assert gc_pid > 0i32
+        assert io_test_gone(leader_pid)
+        assert io_test_gone(gc_pid)
+    }
+
+    assert (provide { std.os.Libc } { io_test_lowest_fd()? }) == lowest_before
+    assert io_test_fd_count()? == fds_before
+}
+
+test "IoChild write_all returns BrokenPipe without SIGPIPE crash and restores SIGPIPE on close_stdin" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let before_sig: u64 = provide { std.sys.ProcSys } { io_test_query_sigpipe() }
+
+    provide { std.os.Libc, std.sys.SystemProcess } {
+        let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let c: std.sys.IoChild = std.sys.spawn_io(io_test_sh("exec 0<&-; sleep 2"), opts)?
+        let pid: i32 = c.pid().to_i32()
+        assert (provide { std.sys.ProcSys } { io_test_query_sigpipe() }) == std.os.SIG_IGN
+        let saw_epipe: bool = loop (turn: u64 = 0u64) {
+            let step: Option<std.sys.IoKind> = try {
+                c.write_all("0123456789abcdef0123456789abcdef")?
+                .None
+            } catch {
+                std.sys.IoError { kind, .. } => .Some(kind),
+            }
+            if step is .Some(kind) {
+                break kind is .BrokenPipe
+            }
+            if turn >= 200u64 { break false }
+            provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(5_000) }
+            continue(turn + 1u64)
+        }
+        c.close_stdin()
+        if before_sig == std.os.SIG_DFL {
+            assert (provide { std.sys.ProcSys } { io_test_query_sigpipe() }) == std.os.SIG_DFL
+        }
+        c.abort()
+        assert saw_epipe
+        assert io_test_gone(pid)
+
+        // write_some returns WouldBlock when stdin pipe buffer fills without blocking forever
+        let blocker: std.sys.IoChild = std.sys.spawn_io(io_test_sh("sleep 30"), opts)?
+        defer std.sys.IoChild.abort(move blocker)
+        let block_chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        block_chunk.resize(4096u64, 'k')
+        let saw_wouldblock: bool = loop (turn: u64 = 0u64) {
+            let step: std.Result<u64, std.sys.IoKind> = try {
+                std.Result.Ok(blocker.write_some(block_chunk.view_of())?)
+            } catch {
+                std.sys.IoError { kind, .. } => std.Result.Err(kind),
+            }
+            match step {
+                std.Result.Ok(n) => {
+                    assert n > 0u64
+                    if turn >= 1024u64 { break false }
+                    continue(turn + 1u64)
+                },
+                std.Result.Err(kind) => break kind is .WouldBlock,
+            }
+        }
+        assert saw_wouldblock
+    }
+
+    if before_sig == std.os.SIG_DFL {
+        assert (provide { std.sys.ProcSys } { io_test_query_sigpipe() }) == std.os.SIG_DFL
+    }
+}
+
+priv struct IoTestSavedSigpipe {
+    priv linux: std.os.LinuxSigaction,
+    priv darwin: std.os.DarwinSigaction,
+}
+
+priv fn io_test_reset_sigpipe_dfl() -> IoTestSavedSigpipe fails { std.os.Errno } {
+    let orig_linux: std.os.LinuxSigaction = std.os.LinuxSigaction {
+        handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64,
+    }
+    let orig_darwin: std.os.DarwinSigaction = std.os.DarwinSigaction {
+        handler: 0u64, mask: 0u32, flags: 0i32,
+    }
+    provide { std.sys.ProcSys } {
+        if std.os.linux() {
+            let dfl: std.os.LinuxSigaction = std.os.LinuxSigaction {
+                handler: std.os.SIG_DFL, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64,
+            }
+            let _ = std.sys.ProcSys.linux_sigaction(std.sys.SIGPIPE, .Some(dfl), mut orig_linux)?
+        } else if std.os.target() is .MacOs {
+            let dfl: std.os.DarwinSigaction = std.os.DarwinSigaction {
+                handler: std.os.SIG_DFL, mask: 0u32, flags: 0i32,
+            }
+            let _ = std.sys.ProcSys.darwin_sigaction(std.sys.SIGPIPE, .Some(dfl), mut orig_darwin)?
+        }
+    }
+    IoTestSavedSigpipe { linux: orig_linux, darwin: orig_darwin }
+}
+
+priv fn io_test_restore_sigpipe(saved: IoTestSavedSigpipe) {
+    provide { std.sys.ProcSys } {
+        if std.os.linux() {
+            let dummy: std.os.LinuxSigaction = std.os.LinuxSigaction {
+                handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64,
+            }
+            let _ = try std.sys.ProcSys.linux_sigaction(
+                std.sys.SIGPIPE, .Some(saved.linux), mut dummy,
+            )
+        } else if std.os.target() is .MacOs {
+            let dummy: std.os.DarwinSigaction = std.os.DarwinSigaction {
+                handler: 0u64, mask: 0u32, flags: 0i32,
+            }
+            let _ = try std.sys.ProcSys.darwin_sigaction(
+                std.sys.SIGPIPE, .Some(saved.darwin), mut dummy,
+            )
+        }
+    }
+}
+
+priv fn io_test_pipe_saw_epipe(mut c: std.sys.PipeChild) -> bool needs { std.sys.Process } {
+    loop (turn: u64 = 0u64) {
+        let step: Option<std.sys.IoKind> = try {
+            c.write_all("0123456789abcdef0123456789abcdef")?
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some(kind),
+        }
+        if step is .Some(kind) {
+            break kind is .BrokenPipe
+        }
+        if turn >= 200u64 { break false }
+        provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(5_000) }
+        continue(turn + 1u64)
+    }
+}
+
+test "PipeChild write_all returns BrokenPipe and restores SIGPIPE without leaking SIG_IGN" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let saved_sigpipe: IoTestSavedSigpipe = io_test_reset_sigpipe_dfl()?
+    defer io_test_restore_sigpipe(saved_sigpipe)
+
+    provide { std.os.Libc, std.sys.SystemProcess, std.sys.SystemEnv } {
+        // 1. Non-blocking spawn_stdin (timeout set): BrokenPipe and restore on close_stdin.
+        let nb_cmd: std.sys.Command = io_test_sh("exec 0<&-; sleep 2")
+        nb_cmd.stdout = .Null
+        nb_cmd.stderr = .Null
+        std.sys.timeout(mut nb_cmd, 5_000_000_000u64)
+        let nb: std.sys.PipeChild = std.sys.spawn_stdin(nb_cmd)?
+        let nb_pid: i32 = nb.pid().to_i32()
+        assert (provide { std.sys.ProcSys } { io_test_query_sigpipe() }) == std.os.SIG_IGN
+        let nb_epipe: bool = io_test_pipe_saw_epipe(mut nb)
+        nb.close_stdin()
+        assert (provide { std.sys.ProcSys } { io_test_query_sigpipe() }) == std.os.SIG_DFL
+        nb.abort()
+        assert nb_epipe
+        assert io_test_gone(nb_pid)
+
+        // 2. Blocking spawn_stdin (no capture, no timeout): BrokenPipe and restore on close.
+        let blk_cmd: std.sys.Command = io_test_sh("exec 0<&-; exit 0")
+        blk_cmd.stdout = .Null
+        blk_cmd.stderr = .Null
+        let blk: std.sys.PipeChild = std.sys.spawn_stdin(blk_cmd)?
+        assert (provide { std.sys.ProcSys } { io_test_query_sigpipe() }) == std.os.SIG_IGN
+        let blk_epipe: bool = io_test_pipe_saw_epipe(mut blk)
+        let blk_out: std.sys.Output = blk.close()?
+        assert blk_epipe
+        assert blk_out.status == std.sys.Exit.Code { code: 0u8 }
+        assert (provide { std.sys.ProcSys } { io_test_query_sigpipe() }) == std.os.SIG_DFL
+
+        // 3. abort without close_stdin restores SIGPIPE.
+        let ab_cmd: std.sys.Command = io_test_sh("sleep 30")
+        ab_cmd.stdout = .Null
+        ab_cmd.stderr = .Null
+        let ab: std.sys.PipeChild = std.sys.spawn_stdin(ab_cmd)?
+        let ab_pid: i32 = ab.pid().to_i32()
+        assert (provide { std.sys.ProcSys } { io_test_query_sigpipe() }) == std.os.SIG_IGN
+        ab.abort()
+        assert (provide { std.sys.ProcSys } { io_test_query_sigpipe() }) == std.os.SIG_DFL
+        assert io_test_gone(ab_pid)
+
+        // 4. spawn_stdin_raw: BrokenPipe and restore on close_exit without close_stdin.
+        let raw_opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: false,
+        }
+        let raw: std.sys.PipeChild = std.sys.spawn_stdin_raw(
+            std.sys.raw_shell_command_for(.Posix, "exec 0<&-; exit 0")?, raw_opts,
+        )?
+        assert (provide { std.sys.ProcSys } { io_test_query_sigpipe() }) == std.os.SIG_IGN
+        let raw_epipe: bool = io_test_pipe_saw_epipe(mut raw)
+        let raw_exit: std.sys.Exit = raw.close_exit()?
+        assert raw_epipe
+        assert raw_exit == std.sys.Exit.Code { code: 0u8 }
+        assert (provide { std.sys.ProcSys } { io_test_query_sigpipe() }) == std.os.SIG_DFL
+
+        // 5. Neither the spawned PipeChild nor a sibling spawn inherits the temporary SIG_IGN.
+        let self_cmd: std.sys.Command = io_test_sh("kill -PIPE $$$$; exit 0")
+        self_cmd.stdout = .Null
+        self_cmd.stderr = .Null
+        let self_pc: std.sys.PipeChild = std.sys.spawn_stdin(self_cmd)?
+        let sibling_res = try std.sys.Process.run_status(
+            io_test_sh("kill -PIPE $$$$; exit 0"),
+        )
+        let self_exit: std.sys.Exit = self_pc.close_exit()?
+        let sibling: std.sys.Output = sibling_res?
+        assert self_exit == std.sys.Exit.Signal { number: 13u8 }
+        assert sibling.status == std.sys.Exit.Signal { number: 13u8 }
+        assert (provide { std.sys.ProcSys } { io_test_query_sigpipe() }) == std.os.SIG_DFL
+
+        let raw_self: std.sys.PipeChild = std.sys.spawn_stdin_raw(
+            std.sys.raw_shell_command_for(.Posix, "kill -PIPE $$$$; exit 0")?, raw_opts,
+        )?
+        assert raw_self.close_exit()? == std.sys.Exit.Signal { number: 13u8 }
+        assert (provide { std.sys.ProcSys } { io_test_query_sigpipe() }) == std.os.SIG_DFL
+    }
+}
+
+test "IoChild try_wait, wait_within, and wait keep stdin open and preserve buffered output" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let fds_before: u64 = io_test_fd_count()?
+    let lowest_before: i32 = provide { std.os.Libc } { io_test_lowest_fd()? }
+
+    provide { std.sys.SystemProcess } {
+        // 1. try_wait and wait_within keep stdin open so a later write finishes the child
+        let script: str = "IFS= read -r line; printf 'got:%s\\n' \"$$line\"; exit 42"
+        let c: std.sys.IoChild = std.sys.spawn_io(io_test_sh(script), std.sys.SpawnOptions.piped())?
+        let polled: Option<std.sys.Exit> = .None
+        let early: Option<std.sys.Exit> = .None
+        let finished: Option<std.sys.Exit> = .None
+        let step_err: Option<std.sys.IoError> = try {
+            polled = c.try_wait()?
+            early = c.wait_within(25_000_000u64)?
+            c.write_all("hello\n")?
+            finished = c.wait_within(5_000_000_000u64)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if step_err is .Some(err) {
+            c.abort()
+            fail err
+        }
+        assert c.pid() == 0u32
+        let out: std.sys.Output = c.close()?
+        assert polled is .None
+        assert early is .None
+        assert finished == .Some(std.sys.Exit.Code { code: 42u8 })
+        assert out.status == std.sys.Exit.Code { code: 42u8 }
+        assert out.stdout == "got:hello\n"
+
+        // 2. wait(move c) keeps stdin open while waiting and discards unread output
+        let w: std.sys.IoChild = std.sys.spawn_io(io_test_sh("IFS= read -r _; printf 'ignored\\n'; exit 7"), std.sys.SpawnOptions.piped())?
+        let w_err: Option<std.sys.IoError> = try {
+            w.write_all("go\n")?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if w_err is .Some(err) {
+            w.abort()
+            fail err
+        }
+        let w_status: std.sys.Exit = w.wait()?
+        assert w_status == std.sys.Exit.Code { code: 7u8 }
+    }
+
+    assert (provide { std.os.Libc } { io_test_lowest_fd()? }) == lowest_before
+    assert io_test_fd_count()? == fds_before
+}
+
+test "IoChild handles large bidirectional transfer without deadlocking and drains large stderr" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let fds_before: u64 = io_test_fd_count()?
+    provide { std.sys.SystemProcess } {
+        let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+        let total: u64 = 262_144u64
+        payload.resize(total, 'x')
+        let cat: std.sys.IoChild = std.sys.spawn_io(std.sys.command("/bin/cat"), std.sys.SpawnOptions.piped())?
+        let recv: std.bytes.Bytes = std.bytes.Bytes.new()
+        let err: Option<std.sys.IoError> = try {
+            cat.write_all(payload.view_of())?
+            cat.close_stdin()
+            while cat.read_stdout_some(mut recv)? > 0u64 {}
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if err is .Some(e) {
+            cat.abort()
+            fail e
+        }
+        let status: std.sys.Exit = cat.close_exit()?
+        assert status == std.sys.Exit.Code { code: 0u8 }
+        assert recv.len() == total
+
+        // Child writes 128 KiB to stderr before writing "done" to stdout
+        let noisy: std.sys.IoChild = std.sys.spawn_io(
+            io_test_sh("{ dd if=/dev/zero bs=1024 count=128 2>/dev/null; } 1>&2; printf 'done\\n'"),
+            std.sys.SpawnOptions.piped(),
+        )?
+        let nout: std.bytes.Bytes = std.bytes.Bytes.new()
+        let nerr_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n_err: Option<std.sys.IoError> = try {
+            io_test_read_line(mut noisy, false, mut nout, 10_000_000_000u64)?
+            while noisy.read_stderr_some(mut nerr_buf)? > 0u64 {}
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if n_err is .Some(e) {
+            noisy.abort()
+            fail e
+        }
+        assert noisy.close_exit()? == std.sys.Exit.Code { code: 0u8 }
+        assert nout.to_str()? == "done\n"
+        assert nerr_buf.len() == 131_072u64
+    }
+    assert io_test_fd_count()? == fds_before
+}
+
+test "IoChild refuses non-native Process layers and cleans up on spawn failures without FD leaks" {
+    provide { std.sys.Process.Test } {
+        assert io_test_expect_spawn_kind(std.sys.command("/bin/sh"), std.sys.SpawnOptions.piped(), std.sys.IoKind.Denied)
+    }
+    if std.os.target() is .Windows | .Wasm { return }
+    let fds_before: u64 = io_test_fd_count()?
+    let lowest_before: i32 = provide { std.os.Libc } { io_test_lowest_fd()? }
+
+    provide { std.sys.SystemProcess } {
+        let bad_merge: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .MergeStdout,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        for _turn in 0u64..8u64 {
+            assert io_test_expect_spawn_kind(std.sys.command(""), std.sys.SpawnOptions.piped(), std.sys.IoKind.NotFound)
+            assert io_test_expect_spawn_kind(std.sys.command("/bin/sh"), bad_merge, std.sys.IoKind.Invalid)
+            let missing_bin: std.sys.Command = std.sys.command("/no-such-dir/b2-missing-io-child")
+            assert io_test_expect_spawn_kind(missing_bin, std.sys.SpawnOptions.piped(), std.sys.IoKind.NotFound)
+            let bad_dir: std.sys.Command = std.sys.command("/bin/sh")
+            std.sys.in_dir(mut bad_dir, "/no-such-dir/b2-missing-io-cwd")
+            assert io_test_expect_spawn_kind(bad_dir, std.sys.SpawnOptions.piped(), std.sys.IoKind.NotFound)
+        }
+    }
+
+    assert (provide { std.os.Libc } { io_test_lowest_fd()? }) == lowest_before
+    assert io_test_fd_count()? == fds_before
+}
+
+test "IoChild respects cancelled task scope promptly and abort_if_cancelled reaps child" {
+    if std.os.target() is .Windows | .Wasm { return }
+    if std.rt.fibers_active() { return }
+    provide { std.os.Libc, std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ok: bool = scope {
+            let single_opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+                stdin: .Pipe,
+                stdout: .Capture,
+                stderr: .Null,
+                own_group: true,
+                reset_sigpipe: true,
+            }
+            let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try {
+                std.Result.Ok(std.sys.spawn_io(io_test_sh("sleep 30"), single_opts)?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            match move spawned {
+                .Err { .. } => false,
+                .Ok { value: child } => {
+                    let pid: i32 = child.pid().to_i32()
+                    std.tasks.scope_token().cancel()
+                    let t0: u64 = std.rt.monotonic_ns()
+                    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                    let read_eintr: bool = try {
+                        let _ = child.read_stdout_within(mut buf, 10_000_000_000u64)?
+                        false
+                    } catch {
+                        std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Other { code: std.os.EINTR },
+                    }
+                    let wait_none: bool = try {
+                        (child.wait_within(10_000_000_000u64)?) is .None
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    let elapsed: u64 = std.rt.monotonic_ns() - t0
+                    let left: Option<std.sys.IoChild> = child.abort_if_cancelled()
+                    let was_aborted: bool = match move left {
+                        .None => true,
+                        .Some { value } => {
+                            value.abort()
+                            false
+                        },
+                    }
+                    read_eintr && wait_none && elapsed < 1_000_000_000u64 && was_aborted && io_test_gone(pid)
+                },
+            }
+        }
+        assert ok
+    }
+}
+
+
+priv fn io_test_probe_block_token() -> std.rt.BlockToken {
+    let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall)
+    std.rt.exit_blocking(tok)
+    tok
+}
+
+priv fn io_test_check_blocking_entries() -> i32 {
+    provide { std.sys.SystemProcess } {
+        let single_opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try {
+            std.Result.Ok(std.sys.spawn_io(io_test_sh("sleep 5"), single_opts)?)
+        } catch {
+            e => std.Result.Err(e),
+        }
+        match move spawned {
+            .Err { .. } => 1i32,
+            .Ok { value: c } => {
+                defer std.sys.IoChild.abort(move c)
+                let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                let b0: std.rt.BlockToken = io_test_probe_block_token()
+                let r0: bool = try {
+                    let _ = c.read_stdout_within(mut buf, 0u64)?
+                    false
+                } catch {
+                    std.sys.IoError { kind, .. } => kind is .TimedOut,
+                }
+                let a0: std.rt.BlockToken = io_test_probe_block_token()
+                if !r0 { return 2i32 }
+                // Zero-timeout poll enters blocking 0 times (probe advances gen by 2).
+                if !std.rt.block_token_held(b0) { return 100i32 }
+                if a0.slot != b0.slot || a0.gen != b0.gen + 2u64 { return 3i32 }
+                let b1: std.rt.BlockToken = io_test_probe_block_token()
+                let r1: bool = try {
+                    let _ = c.read_stdout_within(mut buf, 10_000_000u64)?
+                    false
+                } catch {
+                    std.sys.IoError { kind, .. } => kind is .TimedOut,
+                }
+                let a1: std.rt.BlockToken = io_test_probe_block_token()
+                if !r1 { return 4i32 }
+                // Note: inside a PoolTasks `scope`, the scope is live (`CANCEL_SCOPE_LIVE`), and
+                // 10 ms < IO_CANCEL_SLICE_NS (20 ms), so read_fd_within runs once (+4, not +6).
+                if !std.rt.block_token_held(b1) { return 100i32 }
+                if a1.slot != b1.slot || a1.gen != b1.gen + 4u64 { return 5i32 }
+                0i32
+            },
+        }
+    }
+}
+
+test "IoChild read_stdout_within enters blocking once for timed reads and zero times for zero-timeout reads" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let rc: i32 = scope {
+            let t = fork { io_test_check_blocking_entries() }
+            match std.tasks.Task.join(move t) {
+                .Ok { value: code } => code,
+                .Err { .. } => -1i32,
+            }
+        }
+        if std.rt.pool_width() >= 2u64 {
+            assert rc == 0i32
+        } else {
+            assert rc == 0i32 || rc == 100i32
+        }
+    }
+}
+
+/// Waits for a child between two probes of the calling thread's blocking generation.
+priv fn io_test_check_child_wait() -> i32 {
+    provide { std.sys.ProcSys } {
+        let pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0 }
+        let rc: i32 = try {
+            std.sys.ProcSys.spawn_attrs(mut pid, "/bin/sh", .None, .None, ["/bin/sh", "-c", "exit 7"], [])?
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        if rc != 0i32 { return 1i32 }
+        let before: std.rt.BlockToken = io_test_probe_block_token()
+        let ended_by_itself: bool = wait_blocking(pid) == std.sys.Exit.Code { code: 7u8 }
+        let after: std.rt.BlockToken = io_test_probe_block_token()
+        if !ended_by_itself { return 2i32 }
+        if !std.rt.block_token_held(before) { return 100i32 }
+        // The probe advances gen by 2, and so does the one wait.
+        if after.slot != before.slot || after.gen != before.gen + 4u64 { return 3i32 }
+        0i32
+    }
+}
+
+test "a blocking child wait gives up the runnable token exactly once" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let rc: i32 = scope {
+            let t = fork { io_test_check_child_wait() }
+            match std.tasks.Task.join(move t) {
+                .Ok { value: code } => code,
+                .Err { .. } => -1i32,
+            }
+        }
+        if std.rt.pool_width() >= 2u64 {
+            assert rc == 0i32
+        } else {
+            assert rc == 0i32 || rc == 100i32
+        }
+    }
+}
+
+test "IoChild abort_if_cancelled preserves live child when scope is not cancelled" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemProcess } {
+        let c: std.sys.IoChild = std.sys.spawn_io(io_test_sh("exit 0"), std.sys.SpawnOptions.piped())?
+        let kept: Option<std.sys.IoChild> = c.abort_if_cancelled()
+        match move kept {
+            .Some { value: live } => assert live.wait()? == std.sys.Exit.Code { code: 0u8 },
+            .None => assert false,
+        }
+    }
+}
+
+test "IoChild forwards custom env and enforces timeout_ns in wait" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let fds_before: u64 = io_test_fd_count()?
+    provide { std.sys.SystemProcess } {
+        let env_cmd: std.sys.Command = io_test_sh("printf '%s' \"$$IO_CHILD_TEST_VAR\"")
+        env_cmd.env = .Some(["IO_CHILD_TEST_VAR=hello-env"])
+        let c_env: std.sys.IoChild = std.sys.spawn_io(env_cmd, std.sys.SpawnOptions.piped())?
+        let out: std.sys.Output = c_env.close()?
+        assert out.status == std.sys.Exit.Code { code: 0u8 }
+        assert out.stdout == "hello-env"
+
+        let slow: std.sys.Command = io_test_sh("sleep 30")
+        std.sys.timeout(mut slow, 30_000_000u64)
+        let c_slow: std.sys.IoChild = std.sys.spawn_io(slow, std.sys.SpawnOptions.piped())?
+        let pid: i32 = c_slow.pid().to_i32()
+        let timed_out: bool = try {
+            let _ = c_slow.wait()?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .TimedOut,
+        }
+        assert timed_out
+        assert (provide { std.os.Libc } { io_test_gone(pid) })
+    }
+    assert io_test_fd_count()? == fds_before
+}
+
+test "IoChild piped stdin does not leak SIG_IGN to unrelated spawns while preserving inherited SIG_IGN" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let saved_sigpipe: IoTestSavedSigpipe = io_test_reset_sigpipe_dfl()?
+    defer io_test_restore_sigpipe(saved_sigpipe)
+
+    let opts_keep: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let opts_reset: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+
+    provide { std.sys.SystemProcess } {
+        // 1. Parent started at SIG_DFL: owning SigpipeGuard ignores SIGPIPE in parent, while
+        //    plain spawns and spawn_io(..., reset_sigpipe: false) still receive SIG_DFL.
+        let _: () = {
+            let holder: std.sys.IoChild = std.sys.spawn_io(io_test_sh("sleep 30"), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move holder)
+            assert (provide { std.sys.ProcSys } { io_test_query_sigpipe() }) == std.os.SIG_IGN
+            let plain: std.sys.Output = std.sys.Process.run_status(io_test_sh("kill -PIPE $$$$; exit 0"))?
+            assert plain.status == std.sys.Exit.Signal { number: 13u8 }
+            let sibling: std.sys.IoChild = std.sys.spawn_io(io_test_sh("kill -PIPE $$$$; exit 0"), opts_keep)?
+            let sib_status: std.sys.Exit = sibling.wait()?
+            assert sib_status == std.sys.Exit.Signal { number: 13u8 }
+        }
+        assert (provide { std.sys.ProcSys } { io_test_query_sigpipe() }) == std.os.SIG_DFL
+
+        // 2. Parent already had SIG_IGN: sigpipe_owned is false, so plain spawns and
+        //    reset_sigpipe: false keep SIG_IGN while reset_sigpipe: true still resets to SIG_DFL.
+        let set_ign_ok: bool = provide { std.sys.ProcSys } {
+            if std.os.linux() {
+                let ign: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: std.os.SIG_IGN, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+                let dummy: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+                (try std.sys.ProcSys.linux_sigaction(std.sys.SIGPIPE, .Some(ign), mut dummy)).is_ok()
+            } else {
+                let ign: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: std.os.SIG_IGN, mask: 0u32, flags: 0i32 }
+                let dummy: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
+                (try std.sys.ProcSys.darwin_sigaction(std.sys.SIGPIPE, .Some(ign), mut dummy)).is_ok()
+            }
+        }
+        assert set_ign_ok
+        let _: () = {
+            let holder_ign: std.sys.IoChild = std.sys.spawn_io(io_test_sh("sleep 30"), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move holder_ign)
+            let plain_ign: std.sys.Output = std.sys.Process.run_status(io_test_sh("kill -PIPE $$$$; exit 0"))?
+            assert plain_ign.status == std.sys.Exit.Code { code: 0u8 }
+            let sib_keep: std.sys.IoChild = std.sys.spawn_io(io_test_sh("kill -PIPE $$$$; exit 0"), opts_keep)?
+            assert sib_keep.wait()? == std.sys.Exit.Code { code: 0u8 }
+            let sib_reset: std.sys.IoChild = std.sys.spawn_io(io_test_sh("kill -PIPE $$$$; exit 0"), opts_reset)?
+            assert sib_reset.wait()? == std.sys.Exit.Signal { number: 13u8 }
+        }
+        assert (provide { std.sys.ProcSys } { io_test_query_sigpipe() }) == std.os.SIG_IGN
+    }
+}
+
+test "IoChild abort kills surviving process-group grandchild after leader is reaped" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let fds_before: u64 = io_test_fd_count()?
+    let lowest_before: i32 = provide { std.os.Libc } { io_test_lowest_fd()? }
+
+    provide { std.os.Libc, std.sys.SystemProcess } {
+        let c: std.sys.IoChild = std.sys.spawn_io(
+            io_test_sh("sleep 30 </dev/null >/dev/null 2>&1 & echo $!"),
+            std.sys.SpawnOptions.piped(),
+        )?
+        let pid_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let leader_exit: Option<std.sys.Exit> = .None
+        let step_err: Option<std.sys.IoError> = try {
+            io_test_read_line(mut c, false, mut pid_buf, 5_000_000_000u64)?
+            leader_exit = c.wait_within(5_000_000_000u64)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        let pid_after_reap: u32 = c.pid()
+        let gc_pid: i32 = match (try pid_buf.to_str()) {
+            .Ok(text) => (std.num.parse_u64(text.trim()) ?? 0u64).to_i32(),
+            .Err(_) => 0i32,
+        }
+        let alive_before_abort: bool = if gc_pid > 0i32 {
+            (try std.sys.Process.kill(gc_pid.to_u64(), 0)).is_ok()
+        } else {
+            false
+        }
+        c.abort()
+        if step_err is .Some(err) {
+            if gc_pid > 0i32 { let _ = try std.sys.Process.kill(gc_pid.to_u64(), std.sys.SIGKILL) }
+            fail err
+        }
+        assert gc_pid > 0i32
+        assert leader_exit == .Some(std.sys.Exit.Code { code: 0u8 })
+        assert pid_after_reap == 0u32
+        assert alive_before_abort
+        assert io_test_gone(gc_pid)
+
+        // When no descendant remains after reaping, abort still succeeds without retaining pgid.
+        let solo: std.sys.IoChild = std.sys.spawn_io(io_test_sh("exit 0"), std.sys.SpawnOptions.piped())?
+        let solo_exit: Option<std.sys.Exit> = try {
+            solo.wait_within(5_000_000_000u64)?
+        } catch {
+            e => {
+                solo.abort()
+                fail e
+            },
+        }
+        let solo_empty_pgid: bool = solo.child.phase is std.sys.ChildPhase.Reaped { exit: _, pgid: std.Option.None }
+        solo.abort()
+        assert solo_exit == .Some(std.sys.Exit.Code { code: 0u8 })
+        assert solo_empty_pgid
+    }
+
+    assert (provide { std.os.Libc } { io_test_lowest_fd()? }) == lowest_before
+    assert io_test_fd_count()? == fds_before
+}
+
+test "IoChild io_exit_poll_step backs off exponentially without overflow or busy-spin" {
+    let want: [u64; 10] = [
+        50_000u64,
+        100_000u64,
+        200_000u64,
+        400_000u64,
+        800_000u64,
+        1_600_000u64,
+        3_200_000u64,
+        6_400_000u64,
+        RUN_EXIT_POLL_NS,
+        RUN_EXIT_POLL_NS,
+    ]
+    let nap: u64 = IO_EXIT_POLL_INIT_NS
+    for expected in want {
+        let (sleep_ns, next_nap): (u64, u64) = io_exit_poll_step(RUN_EXIT_POLL_NS, nap)
+        assert sleep_ns == expected
+        assert next_nap >= IO_EXIT_POLL_INIT_NS && next_nap <= RUN_EXIT_POLL_NS
+        nap = next_nap
+    }
+    assert nap == RUN_EXIT_POLL_NS
+    // Zero and smaller remaining slices are preserved instead of overshooting deadline/budget.
+    assert io_exit_poll_step(0u64, IO_EXIT_POLL_INIT_NS) == (0u64, 100_000u64)
+    assert io_exit_poll_step(12_345u64, IO_EXIT_POLL_INIT_NS) == (12_345u64, 100_000u64)
+    assert io_exit_poll_step(500_000u64, 1_600_000u64) == (500_000u64, 3_200_000u64)
+    // Out-of-range nap values clamp safely: never 0-ns busy-spin and never overflow on doubling.
+    assert io_exit_poll_step(RUN_EXIT_POLL_NS, 0u64) == (IO_EXIT_POLL_INIT_NS, 100_000u64)
+    assert io_exit_poll_step(RUN_EXIT_POLL_NS, std.u64.MAX) == (RUN_EXIT_POLL_NS, RUN_EXIT_POLL_NS)
+}
+
+priv fn io_test_check_wait_zero_blocking() -> i32 {
+    provide { std.sys.SystemProcess } {
+        let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try {
+            std.Result.Ok(std.sys.spawn_io(io_test_sh("sleep 30"), opts)?)
+        } catch {
+            e => std.Result.Err(e),
+        }
+        match move spawned {
+            .Err { .. } => 1i32,
+            .Ok { value: c } => {
+                defer std.sys.IoChild.abort(move c)
+                let before: std.rt.BlockToken = io_test_probe_block_token()
+                let polled_none: bool = try {
+                    (c.wait_within(0u64)?) is .None
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let after: std.rt.BlockToken = io_test_probe_block_token()
+                if !polled_none { return 2i32 }
+                if !std.rt.block_token_held(before) { return 100i32 }
+                if after.slot != before.slot || after.gen != before.gen + 2u64 { return 3i32 }
+                0i32
+            },
+        }
+    }
+}
+
+test "IoChild wait_within handles post-EOF exit, still-live child, zero timeout, and budget" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let lowest_before: i32 = provide { std.os.Libc } { io_test_lowest_fd()? }
+    let fds_before: u64 = io_test_fd_count()?
+
+    provide { std.sys.SystemProcess } {
+        // 1. Exiting child after draining stdout to EOF (issue #709 path), plus cached zero-timeout wait.
+        let echo_cmd: std.sys.Command = std.sys.command("/bin/echo")
+        std.sys.arg(mut echo_cmd, "hi")
+        let echo_child: std.sys.IoChild = std.sys.spawn_io(echo_cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .MergeStdout,
+            own_group: false,
+            reset_sigpipe: true,
+        })?
+        let echo_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let echo_exit: Option<std.sys.Exit> = .None
+        let echo_zero: Option<std.sys.Exit> = .None
+        let echo_err: Option<std.sys.IoError> = try {
+            loop {
+                if echo_child.read_stdout_some(mut echo_buf)? == 0u64 { break }
+            }
+            echo_exit = echo_child.wait_within(5_000_000_000u64)?
+            echo_zero = echo_child.wait_within(0u64)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if echo_err is .Some(err) {
+            echo_child.abort()
+            fail err
+        }
+        assert echo_buf.view_of().eq(b"hi\n")
+        assert echo_exit == .Some(std.sys.Exit.Code { code: 0u8 })
+        assert echo_zero == .Some(std.sys.Exit.Code { code: 0u8 })
+        assert echo_child.close_exit()? == std.sys.Exit.Code { code: 0u8 }
+
+        // 2. Still-live child that closes stdout/stderr early: stays None across zero timeout and
+        // past the full backoff ramp, then returns its exit status once released via stdin.
+        let live_script: str = "printf 'ready\\n'; exec 1>&- 2>&-; IFS= read -r _; exit 11"
+        let live: std.sys.IoChild = std.sys.spawn_io(io_test_sh(live_script), std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Capture,
+            stderr: .MergeStdout,
+            own_group: true,
+            reset_sigpipe: true,
+        })?
+        let live_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let live_zero: Option<std.sys.Exit> = .Some(std.sys.Exit.Unknown)
+        let live_early: Option<std.sys.Exit> = .Some(std.sys.Exit.Unknown)
+        let live_pid: u32 = 0u32
+        let live_done: Option<std.sys.Exit> = .None
+        let live_err: Option<std.sys.IoError> = try {
+            loop {
+                if live.read_stdout_some(mut live_buf)? == 0u64 { break }
+            }
+            live_zero = live.wait_within(0u64)?
+            live_early = live.wait_within(25_000_000u64)?
+            live_pid = live.pid()
+            live.write_all("go\n")?
+            live_done = live.wait_within(5_000_000_000u64)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if live_err is .Some(err) {
+            live.abort()
+            fail err
+        }
+        assert live_buf.view_of().eq(b"ready\n")
+        assert live_zero is .None
+        assert live_early is .None
+        assert live_pid != 0u32
+        assert live_done == .Some(std.sys.Exit.Code { code: 11u8 })
+        assert live.close_exit()? == std.sys.Exit.Code { code: 11u8 }
+
+        // 3. Still-live child with no open pipes still fails TimedOut when cmd.timeout_ns expires,
+        // including on a subsequent zero-timeout wait.
+        let budgeted: std.sys.Command = io_test_sh("sleep 30")
+        std.sys.timeout(mut budgeted, 25_000_000u64)
+        let bc: std.sys.IoChild = std.sys.spawn_io(budgeted, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        })?
+        defer std.sys.IoChild.abort(move bc)
+        let timed_out: bool = try {
+            let _ = bc.wait_within(5_000_000_000u64)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .TimedOut,
+        }
+        let zero_after_budget: bool = try {
+            let _ = bc.wait_within(0u64)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .TimedOut,
+        }
+        assert timed_out && zero_after_budget
+    }
+
+    // 4. Zero-timeout wait_within on a live child with no open pipes does not enter blocking.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let rc: i32 = scope {
+            let t = fork { io_test_check_wait_zero_blocking() }
+            match std.tasks.Task.join(move t) {
+                .Ok { value: code } => code,
+                .Err { .. } => -1i32,
+            }
+        }
+        if std.rt.pool_width() >= 2u64 {
+            assert rc == 0i32
+        } else {
+            assert rc == 0i32 || rc == 100i32
+        }
+    }
+
+    assert (provide { std.os.Libc } { io_test_lowest_fd()? }) == lowest_before
+    assert io_test_fd_count()? == fds_before
+}
+
+test "IoChild wait_within caps wait slice by remaining command budget and fails TimedOut" {
+    assert io_wait_step_ns(.Some(2_000_000u64), .Some(100_000_000u64), 10_000_000u64) == 2_000_000u64
+    assert io_wait_step_ns(.Some(5_000_000u64), .Some(3_000_000u64), 10_000_000u64) == 3_000_000u64
+    assert io_wait_step_ns(.None, .Some(50_000_000u64), 10_000_000u64) == 10_000_000u64
+    assert io_wait_step_ns(.None, .None, 50_000_000u64) == IO_CANCEL_SLICE_NS
+    assert io_wait_step_ns(.Some(1_000_000u64), .None, 10_000_000u64) == 1_000_000u64
+
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemProcess } {
+        let slow: std.sys.Command = io_test_sh("sleep 30")
+        std.sys.timeout(mut slow, 25_000_000u64)
+        let c: std.sys.IoChild = std.sys.spawn_io(slow, std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move c)
+        let t0: u64 = std.rt.monotonic_ns()
+        let timed_out: bool = try {
+            let _ = c.wait_within(5_000_000_000u64)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .TimedOut,
+        }
+        let elapsed: u64 = std.rt.monotonic_ns() - t0
+        assert timed_out && elapsed < 1_000_000_000u64
+    }
+}
+
+@target(os: "linux", os: "macos")
+priv extern service IoTestSessionSys {
+    fn getsid(pid: i32) -> i32 fails { std.os.Errno } = "getsid";
+    fn getpgid(pid: i32) -> i32 fails { std.os.Errno } = "getpgid";
+}
+
+priv fn io_test_reap_pid(pid: u32, kill_first: bool) needs { std.sys.ProcSys } {
+    if pid == 0u32 { return }
+    if std.os.target() is .Windows | .Wasm { return }
+    let ipid: i32 = pid.to_i32()
+    if kill_first {
+        let _ = std.sys.ProcSys.kill(0 - ipid, std.sys.SIGKILL)
+        let _ = std.sys.ProcSys.kill(ipid, std.sys.SIGKILL)
+    }
+    let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let got: std.os.Attempt<i32> = try {
+            std.os.Attempt.Done { value: std.sys.ProcSys.wait(ipid, mut st, 0)? }
+        } catch {
+            std.os.Errno { code } => std.os.interrupted<i32>(code),
+        }
+        match got {
+            std.os.Attempt.Again => continue,
+            _ => break,
+        }
+    }
+}
+
+priv fn io_test_detach_ok(move c: std.sys.IoChild) -> u32 needs { std.sys.Process } fails { std.sys.IoError } {
+    match std.sys.IoChild.detach(move c) {
+        std.Result.Ok { value } => value,
+        std.Result.Err { error: std.sys.IoDetachError { child, error } } => {
+            child.abort()
+            fail error
+        },
+    }
+}
+
+test "IoChild spawn_io detached starts a new session, detaches without blocking, appends log, and leaks no FDs" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let lowest_before: i32 = provide { std.os.Libc } { io_test_lowest_fd()? }
+    let fds_before: u64 = io_test_fd_count()?
+    let sigpipe_before: u64 = provide { std.sys.ProcSys } { io_test_query_sigpipe() }
+
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let root: str = provide { std.os.Libc } { std.os.temp_dir("/tmp", "b2_io_detach")? }
+        defer { provide { std.os.Libc } { let _ = try std.os.remove_all(root) } }
+
+        let log: str = std.path.join(root, "job.log")
+        let ready: str = std.path.join(root, "ready")
+        let stop: str = std.path.join(root, "stop")
+        std.sys.write_text(log, "seed\n")?
+
+        let cmd: std.sys.Command = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "printf 'started\\n'; : > \"$$1\"; i=0; while [ ! -f \"$$2\" ] && [ \"$$i\" -lt 250 ]; do sleep 0.02; i=$$((i+1)); done; printf 'done\\n'; printf 'err\\n' >&2")
+        std.sys.arg(mut cmd, "_")
+        std.sys.arg(mut cmd, ready)
+        std.sys.arg(mut cmd, stop)
+
+        let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.File { path: log.clone(), append: true },
+            stderr: std.sys.Stream.MergeStdout,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: true,
+        }
+        let t0: u64 = std.rt.monotonic_ns()
+        let c: std.sys.IoChild = std.sys.spawn_io(cmd, opts)?
+        let spawn_pid: u32 = c.pid()
+        let dpid: u32 = io_test_detach_ok(move c)?
+        let detach_elapsed: u64 = std.rt.monotonic_ns() - t0
+        let reaped_1: bool = false
+        defer {
+            if !reaped_1 {
+                provide { std.sys.ProcSys } { io_test_reap_pid(dpid, true) }
+            }
+        }
+        assert dpid > 0u32 && dpid == spawn_pid
+        assert detach_elapsed < 2_000_000_000u64
+
+        // Wait until the detached child writes its ready marker while staying alive for stop.
+        let saw_ready: bool = loop (turn: u64 = 0u64) {
+            if std.sys.Fs.exists(ready)? { break true }
+            if turn >= 250u64 { break false }
+            provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(20_000) }
+            continue(turn + 1u64)
+        }
+        assert saw_ready
+        assert (try std.sys.Process.kill(dpid.to_u64(), 0)).is_ok()
+
+        let (my_sid, child_sid, child_pgid): (i32, i32, i32) = provide { IoTestSessionSys } {
+            (IoTestSessionSys.getsid(0)?, IoTestSessionSys.getsid(dpid.to_i32())?, IoTestSessionSys.getpgid(dpid.to_i32())?)
+        }
+        assert child_sid == dpid.to_i32()
+        assert child_pgid == dpid.to_i32()
+        assert child_sid != my_sid
+
+        std.sys.write_text(stop, "go")?
+        provide { std.sys.ProcSys } { io_test_reap_pid(dpid, false) }
+        reaped_1 = true
+        assert std.sys.Fs.read_text(log)? == "seed\nstarted\ndone\nerr\n"
+
+        // Case 2: detaching a piped child closes stdin (sending EOF), closes stdout/stderr pipes,
+        // and restores the scoped SIGPIPE guard without leaking descriptors.
+        let piped_out: str = std.path.join(root, "piped.log")
+        let pcmd: std.sys.Command = std.sys.command("/bin/sh")
+        std.sys.arg(mut pcmd, "-c")
+        std.sys.arg(mut pcmd, "cat >> \"$$1\"")
+        std.sys.arg(mut pcmd, "_")
+        std.sys.arg(mut pcmd, piped_out)
+        let pc: std.sys.IoChild = std.sys.spawn_io(pcmd, std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Pipe,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: true,
+        })?
+        let w_err: Option<std.sys.IoError> = try {
+            pc.write_all(b"from-stdin\n")?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        let dpid2: u32 = if w_err is Option.Some(err) {
+            pc.abort()
+            fail err
+        } else {
+            io_test_detach_ok(move pc)?
+        }
+        assert dpid2 > 0u32
+        provide { std.sys.ProcSys } { io_test_reap_pid(dpid2, false) }
+        assert std.sys.Fs.read_text(piped_out)? == "from-stdin\n"
+
+        // Case 3: detaching an already-reaped IoChild returns 0 cleanly.
+        let done_child: std.sys.IoChild = std.sys.spawn_io(io_test_sh("exit 0"), std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: true,
+        })?
+        let waited: Option<std.sys.Exit> = try {
+            done_child.wait_within(5_000_000_000u64)?
+        } catch {
+            e => {
+                done_child.abort()
+                fail e
+            },
+        }
+        match waited {
+            Option.Some(exit) => {
+                let dp: u32 = io_test_detach_ok(move done_child)?
+                assert dp == 0u32 && exit == std.sys.Exit.Code { code: 0u8 }
+            },
+            Option.None => {
+                done_child.abort()
+                assert false
+            },
+        }
+    }
+
+    assert (provide { std.sys.ProcSys } { io_test_query_sigpipe() }) == sigpipe_before
+    assert (provide { std.os.Libc } { io_test_lowest_fd()? }) == lowest_before
+    assert io_test_fd_count()? == fds_before
+}

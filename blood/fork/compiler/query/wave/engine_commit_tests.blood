@@ -1,0 +1,218 @@
+namespace blood.query;
+
+priv const EC_IO_STORE: str = "/ec-io-store"
+
+/// Forwards `Fs` and fails `open` on the publish journal at `EC_IO_STORE` with `Denied`,
+/// so `Session.publish` returns an unmapped `IoError`.
+priv layer EcIoFaultFs: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == "$EC_IO_STORE/journal" {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv fn ec_stage_leaf(mut owner: blood.store_v2.Session, tag: u32, label: str) needs { std.sys.Fs } fails { QueryFault } {
+    let leaf = draft_definition(cutoff_member("old", "n", "u64", "n + 1", []))?
+    let _ = ingest_k2(mut owner, [.CreateDef {
+        birth: .Fresh(blood_core.DraftId { index: tag })
+        name: blood.store_v2.named("main", "sample", label)
+        body: leaf
+    }])?
+}
+
+priv fn ec_store_with_candidate(dir: str, tag: u32, label: str) -> blood.store_v2.Session needs { std.sys.Fs, std.sys.Process } fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError } {
+    let cuts = blood.store_v2.Cuts {}
+    blood.store_v2.initialize(dir, 7, "cutoff", mut cuts)?
+    let owner = blood.store_v2.recover_tip(dir)?
+    ec_stage_leaf(mut owner, tag, label)?
+    owner
+}
+
+test "engine_commit preserves QueryFault.Io when Session.publish fails with an IoError" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let dir = EC_IO_STORE
+            let owner = ec_store_with_candidate(dir, 1, "leaf")?
+            let before = blood.store_v2.disk_anchor(dir)?
+            let request = cutoff_request()
+            let preserved = provide { EcIoFaultFs } {
+                try {
+                    engine_commit(mut owner, request)?
+                    false
+                } catch {
+                    QueryFault.Io(error) => error.kind is std.sys.IoKind.Denied && error.path == "$dir/journal"
+                    _ => ?
+                }
+            }
+            assert preserved
+            assert blood.store_v2.disk_anchor(dir)? == before
+        }
+    }
+}
+
+test "engine_commit returns QueryFault.Source(Superseded) when a rival advances HEAD" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let dir = "/ec-superseded-store"
+            let owner = ec_store_with_candidate(dir, 1, "leaf")?
+            let rival = blood.store_v2.recover_tip(dir)?
+            ec_stage_leaf(mut rival, 2, "rival")?
+            let cuts = blood.store_v2.Cuts {}
+            rival.publish(mut cuts)?
+            let before = blood.store_v2.disk_anchor(dir)?
+            let request = cutoff_request()
+            let superseded = try {
+                engine_commit(mut owner, request)?
+                false
+            } catch {
+                QueryFault.Source(.Superseded) => true
+                _ => ?
+            }
+            assert superseded
+            assert blood.store_v2.disk_anchor(dir)? == before
+        }
+    }
+}
+
+test "engine_commit returns QueryFault.Source(Corrupt) when HEAD is damaged before publish" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let dir = "/ec-corrupt-store"
+            let owner = ec_store_with_candidate(dir, 1, "leaf")?
+            std.sys.Fs.write("$dir/HEAD", [0u8])?
+            let request = cutoff_request()
+            let corrupt = try {
+                engine_commit(mut owner, request)?
+                false
+            } catch {
+                QueryFault.Source(.Corrupt) => true
+                _ => ?
+            }
+            assert corrupt
+        }
+    }
+}
+
+priv const EC_RACE_STORE: str = "/ec-race-store"
+priv const EC_RACE_CACHE: str = "/ec-race-cache"
+priv const EC_RACE_COLD_CACHE: str = "/ec-race-cold-cache"
+priv const EC_RACE_ARM: str = "/ec-race-arm"
+priv const EC_RACE_RIVAL_HEAD: str = "/ec-race-rival-head"
+
+priv fn ec_stage_named(mut owner: blood.store_v2.Session, tag: u32, label: str, body_text: str) -> CacheStamp needs { std.sys.Fs } fails { QueryFault } {
+    let leaf = draft_definition(cutoff_member("old", "n", "u64", body_text, []))?
+    ingest_k2(mut owner, [.CreateDef {
+        birth: .Fresh(blood_core.DraftId { index: tag })
+        name: blood.store_v2.named("main", "sample", label)
+        body: leaf
+    }])?
+}
+
+/// Advances HEAD from a second session on the underlying store.
+priv fn ec_race_publish_rival() needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    try {
+        let rival = blood.store_v2.recover_tip(EC_RACE_STORE)?
+        let _ = ec_stage_named(mut rival, 3, "rival_leaf", "n + 2")?
+        let cuts = blood.store_v2.Cuts {}
+        rival.publish(mut cuts)?
+        let head = std.sys.Fs.read("$EC_RACE_STORE/HEAD")?
+        std.sys.Fs.write(EC_RACE_RIVAL_HEAD, head)?
+    } catch {
+        std.sys.IoError { kind, path: err_path, .. } => fail std.sys.io(kind, err_path)
+        _ => fail std.sys.io(std.sys.IoKind.Invalid, EC_RACE_STORE)
+    }
+}
+
+/// Forwards `Fs`; the exclusive owner open that begins `Session.publish` disarms
+/// `EC_RACE_ARM` and publishes a rival session before forwarding.
+priv layer EcRaceRivalFs: std.sys.Fs needs { std.sys.Fs, std.sys.Process } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == "$EC_RACE_STORE/owner" && how is std.sys.OpenHow.ReadWriteCreateNoFollow && std.sys.Fs.exists(EC_RACE_ARM)? {
+            std.sys.Fs.remove(EC_RACE_ARM)?
+            ec_race_publish_rival()?
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "rival head advance after a clean wave fails Superseded without sealing and reopens cold-equivalent" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all(EC_RACE_CACHE)?
+            std.sys.Fs.make_dir_all(EC_RACE_COLD_CACHE)?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize(EC_RACE_STORE, 7, "cutoff", mut cuts)?
+            let seed = blood.store_v2.recover_tip(EC_RACE_STORE)?
+            let _ = ec_stage_named(mut seed, 1, "leaf", "n + 1")?
+            let seed_cuts = blood.store_v2.Cuts {}
+            seed.publish(mut seed_cuts)?
+            let request = cutoff_request()
+            request.cache_dir = EC_RACE_CACHE
+            let baseline = run_query(blood.store_v2.recover_tip(EC_RACE_STORE)?, CutoffStage<WaveRecorder> {}, request, .WhenClean)?
+            assert baseline.result.issues.len() == 0
+            assert baseline.result.stats.producers > 0
+            let pin0 = read_seal(EC_RACE_CACHE)?
+            assert pin0.pin == baseline.result.evaluated
+            assert pin0.pin.fence == baseline.result.owner
+            let loser = blood.store_v2.recover_tip(EC_RACE_STORE)?
+            let loser_stamp = ec_stage_named(mut loser, 2, "loser_leaf", "n + 3")?
+            assert loser_stamp.fence != pin0.pin.fence
+            std.sys.Fs.write(EC_RACE_ARM, [1u8])?
+            let superseded = provide { EcRaceRivalFs } {
+                try {
+                    let _ = run_query(move loser, CutoffStage<WaveRecorder> {}, request, .WhenClean)?
+                    false
+                } catch {
+                    QueryFault.Source(.Superseded) => true
+                    _ => ?
+                }
+            }
+            assert superseded
+            assert !(std.sys.Fs.exists(EC_RACE_ARM)?)
+            assert std.sys.Fs.exists(EC_RACE_RIVAL_HEAD)?
+            let rival_head = std.sys.Fs.read(EC_RACE_RIVAL_HEAD)?
+            assert std.sys.Fs.read("$EC_RACE_STORE/HEAD")? == rival_head
+            let rival_anchor = blood.store_v2.disk_anchor(EC_RACE_STORE)?
+            assert rival_anchor.fence != loser_stamp.fence
+            assert read_seal(EC_RACE_CACHE)? == pin0
+            let opened = blood.store_v2.recover_tip(EC_RACE_STORE)?
+            let catalog = opened.admit_catalog()?
+            let saw_leaf = false
+            let saw_rival = false
+            let saw_loser = false
+            for row in catalog {
+                if row.name.label == "leaf" { saw_leaf = true }
+                if row.name.label == "rival_leaf" { saw_rival = true }
+                if row.name.label == "loser_leaf" { saw_loser = true }
+            }
+            assert saw_leaf && saw_rival && !saw_loser
+            let warm_owner = blood.store_v2.recover_tip(EC_RACE_STORE)?
+            let rival_stamp = CacheStamp.of(warm_owner)
+            assert rival_stamp.fence == rival_anchor.fence
+            assert rival_stamp.fence != loser_stamp.fence
+            let warm = run_query(move warm_owner, CutoffStage<WaveRecorder> {}, request, .WhenClean)?
+            assert warm.result.issues.len() == 0
+            assert warm.result.evaluated == rival_stamp
+            assert warm.result.owner == rival_anchor.fence
+            let warm_seal = read_seal(EC_RACE_CACHE)?
+            assert warm_seal.pin == rival_stamp
+            assert warm_seal.pin != loser_stamp
+            let cold_req = QueryRequest { mode: .Cold, cache_dir: EC_RACE_COLD_CACHE, ..request.clone() }
+            let cold = run_query(blood.store_v2.recover_tip(EC_RACE_STORE)?, CutoffStage<WaveRecorder> {}, cold_req, .WhenClean)?
+            assert cold.result.issues.len() == 0
+            assert cold.result.evaluated == rival_stamp
+            assert cold.result.owner == rival_anchor.fence
+            assert (try read_seal(EC_RACE_COLD_CACHE)) is .Err(.Missing)
+            let leaf_check = member_product(blood_core.DefId { hi: 7, lo: 1 }, .Check)
+            let rival_check = member_product(blood_core.DefId { hi: 7, lo: 2 }, .Check)
+            assert (for answer in warm.result.answers { if answer.product == leaf_check { break true } } else { false })
+            assert (for answer in warm.result.answers { if answer.product == rival_check { break true } } else { false })
+            assert warm.result.answers.len() == cold.result.answers.len()
+            assert answers_agree(warm.result, cold.result)
+        }
+    }
+}

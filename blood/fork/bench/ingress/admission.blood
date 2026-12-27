@@ -1,0 +1,117 @@
+/// Explicit request admission. A key names caller-owned work, never a child owed to a join.
+namespace ingress
+
+/// An admission refusal: the queue is full or its head is too old.
+@derive(std.Eq, std.Show, Copy) pub struct Overloaded {}
+
+@derive(Copy)
+pub struct IngressStats {
+    queued: u64 = 0, running: u64 = 0, completed: u64 = 0,
+    oldest_ns: u64 = 0, max_wait_ns: u64 = 0,
+    full: u64 = 0, aged: u64 = 0,
+}
+
+@derive(Copy)
+priv struct Arrival { priv key: u64, priv at_ns: u64 }
+
+priv struct Inbox {
+    priv ring: Vec<Arrival>, priv head: u64, priv capacity: u64, priv runners: u64, priv max_age_ns: u64,
+    priv stats: IngressStats,
+}
+
+pub struct Ingress { priv inbox: std.sync.Mutex<Inbox> }
+
+/// Capacity bounds queued plus running requests; runners limit only independent handlers.
+/// Give blocking and compute work separate inboxes. A zero capacity disables admission.
+pub fn Ingress.new(capacity: u64, runners: u64, max_age_ns: u64) -> Ingress {
+    let q = Inbox {
+        ring: Vec.with_capacity(capacity), head: 0, capacity, runners, max_age_ns,
+        stats: IngressStats {},
+    }
+    Ingress { inbox: std.sync.Mutex.new(move q) }
+}
+
+priv fn Inbox.oldest(q: Inbox, now: u64) -> u64 {
+    if q.stats.queued == 0 { 0 } else { now.saturating_sub(q.ring[q.head].at_ns) }
+}
+
+priv fn Inbox.offer(mut q: Inbox, item: Arrival) -> bool {
+    if q.runners == 0 || q.stats.queued + q.stats.running >= q.capacity {
+        q.stats.full += 1
+        return false
+    }
+    if q.stats.queued > 0 && q.oldest(item.at_ns) >= q.max_age_ns {
+        q.stats.aged += 1
+        return false
+    }
+    let tail = (q.head + q.stats.queued) % q.capacity
+    if tail == q.ring.len() { q.ring.push(item) } else { q.ring[tail] = item }
+    q.stats.queued += 1
+    true
+}
+
+/// Reserve and enqueue in one step: no permit is taken and the caller still owns the request on
+/// every refusal.
+pub fn Ingress.try_submit(g: Ingress, key: u64) needs { std.sys.Clock } fails { Overloaded } {
+    // Read the clock under the lock, in FIFO order. A delayed producer cannot publish a stale timestamp.
+    let ok = g.inbox.with(|mut q: Inbox| -> bool {
+        q.offer(Arrival { key, at_ns: std.sys.Clock.now() })
+    })
+    if !ok { fail Overloaded {} }
+}
+
+pub fn Ingress.snapshot(g: Ingress) -> IngressStats needs { std.sys.Clock } {
+    g.inbox.with(|mut q: Inbox| -> IngressStats {
+        let s = q.stats
+        s.oldest_ns = q.oldest(std.sys.Clock.now())
+        s
+    })
+}
+
+/// hand: keep the stateful clock read in one inline block; only the caller knows
+/// which key to select, so this helper just samples time under the sealed mutex.
+priv fn timed_inbox(inbox: std.sync.Mutex<Inbox>, body: (mut Inbox, u64) -> Option<u64>) -> Option<u64> needs { std.sys.Clock } {
+    inbox.with(|mut q: Inbox| -> Option<u64> {
+        let now = std.sys.Clock.now()
+        body(mut q, now)
+    })
+}
+
+/// Called by a scoped worker. No queue lock across user code, including nested joins. Cancellation
+/// and handler errors release the same permit as success; false means no runnable request.
+@inline
+pub fn Ingress.run_one(g: view Ingress, body: |u64| -> () from { body } fails E) -> bool needs { std.sys.Clock } fails E {
+    let item = timed_inbox(g.inbox, |mut q: Inbox, now: u64| -> Option<u64> {
+        if q.stats.queued == 0 || q.stats.running >= q.runners { .None } else {
+            let waited = q.oldest(now)
+            q.stats.max_wait_ns = std.num.max(q.stats.max_wait_ns, waited)
+            let key = q.ring[q.head].key
+            q.head = (q.head + 1) % q.capacity
+            q.stats.queued -= 1
+            q.stats.running += 1
+            .Some(key)
+        }
+    })
+    if item is .Some(key) {
+        defer g.inbox.with(|mut q: Inbox| {
+            q.stats.running -= 1
+            q.stats.completed += 1
+        })
+        body(key)?
+        true
+    } else { false }
+}
+
+/// Start a measurement interval, retaining the queue and its outstanding requests.
+pub fn Ingress.reset_stats(g: Ingress) {
+    g.inbox.with(|mut q: Inbox| {
+        q.stats = IngressStats { queued: q.stats.queued, running: q.stats.running }
+    })
+}
+
+/// Drain before closing: accepted work cannot silently disappear on shutdown.
+pub fn Ingress.close(move g: Ingress) {
+    let Ingress { inbox } = move g
+    let q = std.sync.Mutex.into_inner(move inbox)
+    assert q.stats.queued == 0 && q.stats.running == 0
+}

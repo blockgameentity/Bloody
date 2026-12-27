@@ -1,0 +1,557 @@
+/// Per-store advisory lock (`$db/k2-test.lock`), handle-relative path confinement, ancestor lock
+/// tracking (`BLOOD_TEST_LOCKED_STORES` / `BLOOD_TEST_LOCKED_IDS`), and the mid-flight hard-link
+/// guard layer for writable `blood test` checkouts.
+namespace blood.drive
+
+priv const K2_TEST_STORE_LOCK_LEAF: str = "k2-test.lock"
+priv const K2_TEST_STORE_DIR_MODE: u32 = 448
+priv const K2_TEST_STORE_LOCK_MODE: u32 = 384
+
+@derive(Copy, Eq)
+priv enum K2TestStoreLockPolicy {
+    AcquireWritable
+    Skip
+}
+
+@derive(Copy, Eq)
+priv enum K2TestFsBacking {
+    System
+    Virtual
+}
+
+@derive(Copy, Eq)
+priv enum K2DirWalkMode {
+    CreateMissing
+    OpenExistingOnly
+}
+
+priv struct K2HeldStoreLock {
+    priv fd: std.os.Fd
+    priv store_dir: str
+    priv lock_id: std.sys.FileId
+}
+
+/// Active test-store lock scope held across a checkout (and across `--update` expect rewrites):
+/// carries the verified canonical store directory when this invocation holds `k2-test.lock`
+/// (`.None` when locking was skipped or contended in nested non-blocking mode) and the merged set
+/// of outer + ancestor `FileId`s enforced by `K2TestLockGuardFs` and propagated via
+/// `BLOOD_TEST_LOCKED_IDS`.
+priv struct K2TestLockScope {
+    priv locked_store: Option<str>
+    priv held_lock_ids: Vec<std.sys.FileId>
+}
+
+/// Owned handle pairing an optionally acquired `k2-test.lock` descriptor with its lock scope.
+priv struct K2AcquiredStoreLock {
+    priv held: Option<K2HeldStoreLock>
+    priv scope: K2TestLockScope
+}
+
+/// Guard layer installed while any outer or ancestor `k2-test.lock` `FileId` is held: rejects any
+/// inner `std.sys.Fs.lock` call (`k2.init.lock`, `k2-staged-checkout.lock`, `k2/owner`, `dev_lock`,
+/// `revocation.lock`, execution-cache locks) whose opened descriptor matches any held `FileId` (or
+/// lacks a `FileId`), preventing mid-flight hard-link or rename self-deadlocks even after unlinking
+/// the original lock name. Store-local witness persistence (`witnesses.blood`) routes through
+/// `blood.host.StageDir` and this guard via `std.sys.Fs.lock`, and final receipt logging
+/// (`log.blood`) switches to non-blocking mode whenever ancestor lock IDs are present. Per-DB
+/// ThinLTO locks (`link_exec.blood`) use `SharedNonBlocking` + `nlink == 1` (disabling the
+/// partition cache on contention instead of blocking), while host-cache compiler locks
+/// (`cc.blood`) remain outside the store.
+priv layer K2TestLockGuardFs(held_ids: Vec<std.sys.FileId>): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if !(how is .Unlock) && held_ids.len() != 0 {
+            let st = std.sys.Fs.stat_fd(fd)?
+            let .Some(got) = st.file_id() else {
+                fail std.sys.io(.Invalid, K2_TEST_STORE_LOCK_LEAF)
+            }
+            if held_ids.contains(got) {
+                fail std.sys.io(.Invalid, K2_TEST_STORE_LOCK_LEAF)
+            }
+        }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+priv fn k2_store_lock_policy(
+    disk: blood.drive_core.Disk,
+    db: str,
+    frozen: bool,
+    backing: K2TestFsBacking,
+) -> K2TestStoreLockPolicy {
+    if (backing is .Virtual) || frozen || db == "" || !disk.is_system() || (std.os.target() is .Wasm) {
+        .Skip
+    } else {
+        .AcquireWritable
+    }
+}
+
+priv fn k2_test_store_lock_path(db: str) -> Option<str> {
+    let trimmed = k2_run_trim_dir(db)
+    if trimmed == "" { return .None }
+    .Some(std.path.join_in(std.path.host_flavor(), trimmed, K2_TEST_STORE_LOCK_LEAF))
+}
+
+priv fn k2_encode_file_id(id: std.sys.FileId) -> str {
+    "${id.dev}:${id.low}:${id.high}"
+}
+
+priv fn k2_decode_file_id(raw: str) -> Option<std.sys.FileId> {
+    let parts = raw.split(":")
+    if parts.len() != 3 { return .None }
+    let dev = std.num.parse_u64(parts[0]) ?? return .None
+    let low = std.num.parse_u64(parts[1]) ?? return .None
+    let high = std.num.parse_u64(parts[2]) ?? return .None
+    .Some(std.sys.FileId { dev, low, high })
+}
+
+priv fn k2_same_path_spelling_in(flavor: std.path.PathFlavor, a: str, b: str) -> bool {
+    let ka = cli_collapse_path_key_for(flavor, a)
+    let kb = cli_collapse_path_key_for(flavor, b)
+    if flavor is .Windows {
+        std.text.ascii_lower_str(ka) == std.text.ascii_lower_str(kb)
+    } else {
+        ka == kb
+    }
+}
+
+priv fn k2_abs_or_resolve(path: str) -> str needs { std.os.Libc, std.sys.Fs } {
+    if (try std.sys.Fs.resolve(path)) is .Ok(resolved) {
+        return resolved
+    }
+    let flavor = std.path.host_flavor()
+    if !std.path.is_abs_in(flavor, path) {
+        if blood.drive_core.call_cwd() is .Some(cwd) && cwd != "" {
+            return std.path.join_in(flavor, cwd, path)
+        }
+    }
+    path.clone()
+}
+
+priv fn k2_stores_match(a: str, b: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if a == "" || b == "" { return false }
+    if (try std.sys.Fs.lstat(a)) is .Ok(sa) && (try std.sys.Fs.lstat(b)) is .Ok(sb) {
+        if sa.file_id() is .Some(fa) && sb.file_id() is .Some(fb) {
+            if fa == fb { return true }
+            if (sa.kind is .Dir) && (sb.kind is .Dir) { return false }
+        }
+    }
+    k2_same_path_spelling_in(std.path.host_flavor(), k2_abs_or_resolve(a), k2_abs_or_resolve(b))
+}
+
+priv fn k2_ancestor_locked_stores() -> Vec<str> needs { std.os.Libc } {
+    let raw = blood.drive_core.env_text(blood.runner.WS_TEST_LOCKED_STORES_ENV)
+    if raw == "" { return [] }
+    std.json.decode<Vec<str>>(raw) ?? []
+}
+
+priv fn k2_ancestor_locked_ids() -> Vec<std.sys.FileId> needs { std.os.Libc } {
+    let raw = blood.drive_core.env_text(blood.runner.WS_TEST_LOCKED_IDS_ENV)
+    if raw == "" { return [] }
+    let encoded: Vec<str> = std.json.decode<Vec<str>>(raw) ?? return []
+    let out: Vec<std.sys.FileId> = []
+    for item in encoded {
+        if k2_decode_file_id(item) is .Some(fid) {
+            if !out.contains(fid) { out.push(fid) }
+        }
+    }
+    out
+}
+
+priv fn k2_merge_held_lock_ids(local_id: Option<std.sys.FileId>) -> Vec<std.sys.FileId> needs { std.os.Libc } {
+    let ids = k2_ancestor_locked_ids()
+    if local_id is .Some(lid) && !ids.contains(lid) {
+        ids.push(lid)
+    }
+    ids
+}
+
+priv fn k2_store_in_list(db: str, ancestors: Vec<str>) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if db == "" { return false }
+    for held in ancestors {
+        if k2_stores_match(db, held) { return true }
+    }
+    false
+}
+
+/// Apply Windows Win32 ordinary-path lexical `.`/`..` folding after anchoring relative paths
+/// against the logical process `base_cwd` (so a junction cwd with `--db ..\db` resolves `..`
+/// lexically before following reparse points, matching ordinary Win32 store opens).
+priv fn k2_win_lock_effective_path(base_cwd: Option<str>, trimmed: str) -> Option<str> {
+    let pp = std.path.parse_win_prefix(trimmed)
+    let anchored = if pp.kind is .DriveAbs || pp.kind is .Unc || std.path.win_kind_seps_literal(pp.kind) {
+        trimmed.clone()
+    } else if base_cwd is .Some(cwd) && cwd != "" {
+        let logical = k2_win_logical_cwd(cwd) ?? cwd.clone()
+        k2_win_anchor_logical(logical, trimmed)?
+    } else {
+        trimmed.clone()
+    }
+    k2_win_effective_path(anchored)
+}
+
+/// Strip trailing `/.` (and `\.` on Windows) segments without collapsing `..`, delegating root
+/// floor preservation (`C:\`, `C:/`, `\\?\C:\`, UNC) to `std.path.trim_dir_in`.
+priv fn k2_strip_trailing_dot_segs(flavor: std.path.PathFlavor, path: str) -> str {
+    let cur = std.path.trim_dir_in(flavor, path)
+    let win = flavor is .Windows
+    loop {
+        if cur.len() > 2 {
+            let last = cur.byte(cur.len() - 1)
+            let prev = cur.byte(cur.len() - 2)
+            if last == '.' && (prev == '/' || (win && prev == '\\')) {
+                cur = std.path.trim_dir_in(flavor, cur[0..cur.len() - 1].clone())
+                continue
+            }
+        }
+        break cur
+    }
+}
+
+/// Canonicalize the deepest existing ancestor of `trimmed` once (matching `cli_symlinked_store_refusal`
+/// so explicit external `--db` symlinks, parent aliases above `.blood`, and macOS `/tmp`/`/var`
+/// anchors resolve cleanly), skipping harmless `.` segments in uncreated suffixes, and return
+/// `(canon_existing, missing_leaves_reversed, canon_db)`.
+priv fn k2_resolve_store_dir_plan(
+    trimmed: str,
+) -> (str, Vec<str>, str) needs { std.os.Libc, std.sys.Fs } fails { blood.drive_core.IoFailed } {
+    let flavor = std.path.host_flavor()
+    let missing: Vec<str> = []
+    let cur = k2_strip_trailing_dot_segs(flavor, trimmed)
+    loop {
+        match (try std.sys.Fs.lstat(cur)) {
+            .Ok(_) => break
+            .Err(err) => {
+                if !(err.kind is .NotFound) {
+                    fail blood.drive_core.fs_io(cur, err.kind)
+                }
+                let .Some((parent, leaf)) = test_run_log_split_parent_leaf(cur) else {
+                    fail blood.drive_core.fs_io(cur, err.kind)
+                }
+                if leaf != "." {
+                    missing.push(leaf)
+                }
+                cur = k2_strip_trailing_dot_segs(flavor, parent)
+            }
+        }
+    }
+    let canon_cur = try { std.sys.Fs.resolve(cur)? } catch {
+        std.sys.IoError { kind, .. } => fail blood.drive_core.fs_io(cur, kind)
+    }
+    let canon_db = canon_cur.clone()
+    let idx = missing.len()
+    while idx > 0 {
+        idx -= 1
+        canon_db = std.path.join_in(flavor, canon_db, missing[idx])
+    }
+    (canon_cur, move missing, canon_db)
+}
+
+/// Walk `segs` (in forward order) strictly handle-relatively from `dir_fd`, trying
+/// `hc_open_child_dir_nofollow` FIRST (avoiding failing `mkdirat` on existing read-only dirs and
+/// preventing Windows dangling reparse traversal). Only on `ENOENT` under `.CreateMissing` does
+/// this create the missing component with `0o700` via `mkdir_at_bytes` and reopen it no-follow.
+priv fn k2_walk_dir_pinned_forward(
+    move dir_fd: std.os.DirFd,
+    segs: Vec<str>,
+    err_path: str,
+    mode: K2DirWalkMode,
+) -> std.os.DirFd needs { std.os.Libc } fails { blood.drive_core.IoFailed } {
+    errdefer std.os.DirFd.close_quiet(move dir_fd)
+    for part in segs {
+        let next_fd = match move (try hc_open_child_dir_nofollow(dir_fd, part)) {
+            .Ok(opened) => move opened
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.ENOENT || !(mode is .CreateMissing) {
+                    fail blood.drive_core.io(err_path, code)
+                }
+                let part_bytes = std.bytes.of_str(part)
+                let mk_err: Option<i32> = try {
+                    dir_fd.mkdir_at_bytes(part_bytes.view_of(), K2_TEST_STORE_DIR_MODE)?
+                    .None
+                } catch {
+                    std.os.Errno { code: mk_code } => if mk_code == std.os.EEXIST { .None } else { .Some(mk_code) }
+                }
+                if mk_err is .Some(mk_code) {
+                    fail blood.drive_core.io(err_path, mk_code)
+                }
+                try { hc_open_child_dir_nofollow(dir_fd, part)? } catch {
+                    std.os.Errno { code: open_code } => fail blood.drive_core.io(err_path, open_code)
+                }
+            }
+        }
+        std.os.DirFd.close_quiet(move dir_fd)
+        dir_fd = move next_fd
+    }
+    move dir_fd
+}
+
+/// Pin `canon_cur` via `DirFd` + `O_NOFOLLOW` and walk each trailing component (passed reversed
+/// from `k2_resolve_store_dir_plan`) handle-relatively under `mode`.
+priv fn k2_open_test_store_dir_pinned(
+    canon_cur: str,
+    missing_rev: Vec<str>,
+    canon_db: str,
+    mode: K2DirWalkMode,
+) -> std.os.DirFd needs { std.os.Libc } fails { blood.drive_core.IoFailed } {
+    let dir_fd = try { std.os.DirFd.open_dir_nofollow(canon_cur)? } catch {
+        std.os.Errno { code } => fail blood.drive_core.io(canon_cur, code)
+    }
+    let forward: Vec<str> = []
+    let remaining = missing_rev.len()
+    while remaining > 0 {
+        remaining -= 1
+        forward.push(missing_rev[remaining].clone())
+    }
+    k2_walk_dir_pinned_forward(move dir_fd, forward, canon_db, mode)?
+}
+
+@derive(Copy, Eq)
+priv enum K2TailSegNorm {
+    Win32
+    Literal
+}
+
+priv fn k2_tail_seg_norm_for(flavor: std.path.PathFlavor, effective_db: str) -> K2TailSegNorm {
+    if flavor is .Windows && !std.path.win_kind_seps_literal(std.path.parse_win_prefix(effective_db).kind) {
+        .Win32
+    } else {
+        .Literal
+    }
+}
+
+/// Reject `..` (and dot/space-only ordinary Win32 segments) in `.blood/` tail segments. Under
+/// `.Win32` strips trailing ASCII `.` and `' '` before handle-relative `NtCreateFile` traversal so
+/// ordinary Win32 spellings like `.blood.\store` lock the same directory as `.blood\store`; under
+/// `.Literal` (POSIX and Win32 verbatim `\\?\` paths) preserves trailing dots and spaces verbatim.
+priv fn k2_normalize_confined_tail_segs(norm_mode: K2TailSegNorm, raw_segs: Vec<str>) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for seg in raw_segs {
+        if seg == ".." { return .None }
+        match norm_mode {
+            .Win32 => {
+                let norm = cli_win_strip_trailing_dots_spaces(seg)
+                if norm == "" { return .None }
+                out.push(norm)
+            }
+            .Literal => out.push(seg.clone())
+        }
+    }
+    .Some(out)
+}
+
+/// Open (and optionally create under `.CreateMissing`) and pin `effective_db` via `DirFd`,
+/// returning `.None` when the canonical store matches any entry in `ancestors` or
+/// `.Some((pinned_dir_fd, canon_db))` otherwise. For `.blood/` paths, runs pinned confinement
+/// BEFORE checking `ancestors` so internal `.blood/` symlinks still fail closed with `ELOOP`.
+/// Pass `[]` and `.OpenExistingOnly` when re-verifying store identity after `flock`.
+priv fn k2_open_confined_store_dir(
+    disk: blood.drive_core.Disk,
+    flavor: std.path.PathFlavor,
+    effective_db: str,
+    ancestors: Vec<str>,
+    mode: K2DirWalkMode,
+) -> Option<(std.os.DirFd, str)> needs { std.os.Libc, std.sys.Fs } fails { blood.drive_core.IoFailed } {
+    if cli_dot_blood_split_for(flavor, effective_db) is .Some((lex_raw, raw_tail_segs)) {
+        if cli_symlinked_store_refusal(disk, effective_db, .Compact) is .Some(_) {
+            fail blood.drive_core.io(effective_db, std.os.ELOOP)
+        }
+        let .Some(tail_segs) = k2_normalize_confined_tail_segs(k2_tail_seg_norm_for(flavor, effective_db), raw_tail_segs) else {
+            fail blood.drive_core.io(effective_db, std.os.ELOOP)
+        }
+        let (canon_base, missing_base, canon_root) = k2_resolve_store_dir_plan(lex_raw)?
+        let canon_full = canon_root.clone()
+        for seg in tail_segs {
+            canon_full = std.path.join_in(flavor, canon_full, seg)
+        }
+        let root_fd = k2_open_test_store_dir_pinned(canon_base, missing_base, canon_root, mode)?
+        let store_fd = k2_walk_dir_pinned_forward(move root_fd, tail_segs, canon_full, mode)?
+        if k2_store_in_list(canon_full, ancestors) {
+            std.os.DirFd.close_quiet(move store_fd)
+            return .None
+        }
+        .Some((move store_fd, canon_full))
+    } else {
+        let (canon_cur, missing, canon_ext) = k2_resolve_store_dir_plan(effective_db)?
+        if k2_store_in_list(canon_ext, ancestors) { return .None }
+        let store_fd = k2_open_test_store_dir_pinned(canon_cur, missing, canon_ext, mode)?
+        .Some((move store_fd, canon_ext))
+    }
+}
+
+/// Shared non-creating post-`flock` re-verification used after both blocking `.Exclusive` and
+/// acquired `.ExclusiveNonBlocking` locks: confirms `fd` still has `nlink == 1` and `lock_id`,
+/// re-opens `effective_db` with `.OpenExistingOnly` (never recreating a removed store), confirms
+/// the store directory `FileId` and lockfile leaf `FileId` still match, and returns the verified
+/// post-wait canonical path `post_canon`.
+priv fn k2_verify_locked_store_identity(
+    disk: blood.drive_core.Disk,
+    flavor: std.path.PathFlavor,
+    effective_db: str,
+    canon_db: str,
+    lock_path: str,
+    fd: std.os.Fd,
+    pre_dir_id: Option<std.sys.FileId>,
+    lock_id: std.sys.FileId,
+) -> str needs { std.os.Libc, std.sys.Fs } fails { blood.drive_core.IoFailed } {
+    let post_cst = try { fd.borrow().fstat()? } catch {
+        std.os.Errno { code } => fail blood.drive_core.io(lock_path, code)
+    }
+    let post_meta = std.sys.stat_meta(post_cst)
+    if !(post_meta.kind is .File) || std.sys.stat_nlink(post_cst) != 1 || post_meta.file_id() != .Some(lock_id) {
+        fail blood.drive_core.io(lock_path, std.os.EINVAL)
+    }
+    let .Some((post_dfd, post_canon)) = k2_open_confined_store_dir(disk, flavor, effective_db, [], .OpenExistingOnly)? else {
+        fail blood.drive_core.io(canon_db, std.os.EINVAL)
+    }
+    defer std.os.DirFd.close_quiet(move post_dfd)
+    let post_dir_st = try { post_dfd.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+        std.os.Errno { code } => fail blood.drive_core.io(post_canon, code)
+    }
+    let post_dir_id = std.sys.stat_meta(post_dir_st).file_id()
+    if pre_dir_id is .None || post_dir_id != pre_dir_id {
+        fail blood.drive_core.io(canon_db, std.os.EINVAL)
+    }
+    let post_at = try { post_dfd.fstatat(K2_TEST_STORE_LOCK_LEAF, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+        std.os.Errno { code } => fail blood.drive_core.io(lock_path, code)
+    }
+    let post_at_meta = std.sys.stat_meta(post_at)
+    if !(post_at_meta.kind is .File) || std.sys.stat_nlink(post_at) != 1 || post_at_meta.file_id() != .Some(lock_id) {
+        fail blood.drive_core.io(lock_path, std.os.EINVAL)
+    }
+    post_canon
+}
+
+/// Acquire the per-store advisory exclusive lock (`$db/k2-test.lock`) that serializes concurrent
+/// writable CLI `blood test` cache-miss checkouts (and `--update` runs across checkout + expect
+/// updates) sharing `db`. Warm `k2-runs` run/list recall hits stay lock-free, and `$db/k2-runs`
+/// record writes rely on their own `k2_run_may_keep` guard.
+///
+/// Path confinement and symlink policy:
+/// - On Windows, anchors relative paths against logical `call_cwd()` via `k2_win_lock_effective_path`
+///   so `..` folds lexically before reparse resolution (matching ordinary Win32 store opens).
+/// - For store paths under a lexical `.blood/` directory, runs `cli_symlinked_store_refusal`,
+///   resolves only the project parent above `.blood` once, pins it via `DirFd`, and walks `.blood`
+///   and every descendant segment handle-relatively (open-before-mkdir via `hc_open_child_dir_nofollow`
+///   and `0o700` `mkdir_at_bytes` on `ENOENT`) so any symlink inside `.blood/` fails closed
+///   atomically with `ELOOP`, even when an ancestor already holds the target store.
+/// - For explicit external `--db` paths, resolves the deepest existing ancestor once (handling
+///   external symlinks and macOS `/tmp`/`/var`), pins it via `DirFd`, and walks missing leaves
+///   handle-relatively.
+/// - Opens `$db/k2-test.lock` relative to that pinned `DirFd` with `O_NOFOLLOW | O_NONBLOCK |
+///   O_CLOEXEC` (`0o600`), verifies regular + `nlink == 1` + present `FileId` distinct from any
+///   inherited ancestor lock `FileId`, verifies `std.sys.Fs.native_fd` and takes `std.sys.Fs.lock`
+///   (so `SystemFs` brackets blocking waits and `K2TestLockGuardFs` applies), and runs shared
+///   non-creating post-lock store/lock identity re-verification after
+///   both blocking and non-blocking acquisitions before returning the verified `post_canon` path.
+///
+/// Top-level runs (`BLOOD_TEST_LOCKED_STORES` empty) take blocking `.Exclusive`. Nested children
+/// whose ancestors already hold another store lock skip ancestor stores (`A -> A`, `A -> B -> B`)
+/// and use `.ExclusiveNonBlocking` on distinct stores (falling back to `.None` on `EAGAIN` so
+/// opposing `A -> B` / `B -> A` nested trees never circularly deadlock). Real I/O errors and
+/// confinement violations fail closed with `IoFailed`.
+priv fn k2_acquire_test_store_lock(
+    disk: blood.drive_core.Disk,
+    db: str,
+    policy: K2TestStoreLockPolicy,
+) -> Option<K2HeldStoreLock> needs { std.os.Libc, std.sys.Fs } fails { blood.drive_core.IoFailed } {
+    if policy is .Skip { return .None }
+    let trimmed = k2_run_trim_dir(db)
+    if trimmed == "" { return .None }
+    let flavor = std.path.host_flavor()
+    let effective_db = if flavor is .Windows {
+        let .Some(eff) = k2_win_lock_effective_path(blood.drive_core.call_cwd(), trimmed) else {
+            fail blood.drive_core.io(trimmed, std.os.EINVAL)
+        }
+        eff
+    } else {
+        trimmed
+    }
+    let ancestors = k2_ancestor_locked_stores()
+    let ancestor_ids = k2_ancestor_locked_ids()
+    let .Some((dfd, canon_db)) = k2_open_confined_store_dir(disk, flavor, effective_db, ancestors, .CreateMissing)? else {
+        return .None
+    }
+    defer std.os.DirFd.close_quiet(move dfd)
+    let .Some(lock_path) = k2_test_store_lock_path(canon_db) else { return .None }
+    let pre_dir_st = try { dfd.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+        std.os.Errno { code } => fail blood.drive_core.io(canon_db, code)
+    }
+    let pre_dir_id = std.sys.stat_meta(pre_dir_st).file_id()
+    let lock_bytes = std.bytes.of_str(K2_TEST_STORE_LOCK_LEAF)
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = try { dfd.open_at_bytes(lock_bytes.view_of(), flags, K2_TEST_STORE_LOCK_MODE)? } catch {
+        std.os.Errno { code } => fail blood.drive_core.io(lock_path, code)
+    }
+    errdefer std.os.close_quiet(move fd)
+    let cst = try { fd.borrow().fstat()? } catch {
+        std.os.Errno { code } => fail blood.drive_core.io(lock_path, code)
+    }
+    let pre_meta = std.sys.stat_meta(cst)
+    if !(pre_meta.kind is .File) || std.sys.stat_nlink(cst) != 1 {
+        fail blood.drive_core.io(lock_path, std.os.EINVAL)
+    }
+    let .Some(lock_id) = pre_meta.file_id() else {
+        fail blood.drive_core.io(lock_path, std.os.EINVAL)
+    }
+    if ancestor_ids.contains(lock_id) {
+        fail blood.drive_core.io(lock_path, std.os.EINVAL)
+    }
+    if std.sys.Fs.native_fd(fd) is .None {
+        fail blood.drive_core.io(lock_path, std.os.ENOTSUP)
+    }
+    let non_blocking = ancestors.len() != 0
+    let how = if non_blocking { std.os.FlockMode.ExclusiveNonBlocking } else { std.os.FlockMode.Exclusive }
+    if (try std.sys.Fs.lock(fd, how)) is .Err(err) {
+        if non_blocking && (err.kind is .WouldBlock) {
+            std.os.close_quiet(move fd)
+            return .None
+        }
+        fail blood.drive_core.fs_io(lock_path, err.kind)
+    }
+    let verified_store = k2_verify_locked_store_identity(
+        disk,
+        flavor,
+        effective_db,
+        canon_db,
+        lock_path,
+        fd,
+        pre_dir_id,
+        lock_id,
+    )?
+    .Some(K2HeldStoreLock { fd: move fd, store_dir: verified_store, lock_id })
+}
+
+priv fn k2_close_held_lock(move opt: Option<K2HeldStoreLock>) needs { std.os.Libc } {
+    if move opt is .Some(K2HeldStoreLock { fd, .. }) { std.os.close_quiet(move fd) }
+}
+
+/// Acquire `k2-test.lock` when the policy permits and bundle the verified canonical store path
+/// (if locked) with the merged outer + ancestor `FileId` guard set in one `K2AcquiredStoreLock`.
+priv fn k2_acquire_test_lock_scope(
+    disk: blood.drive_core.Disk,
+    db: str,
+    frozen: bool,
+    backing: K2TestFsBacking,
+) -> K2AcquiredStoreLock needs { std.os.Libc, std.sys.Fs } fails { blood.drive_core.IoFailed } {
+    let held = k2_acquire_test_store_lock(disk, db, k2_store_lock_policy(disk, db, frozen, backing))?
+    let locked_store: Option<str> = if held is .Some(h) { .Some(h.store_dir.clone()) } else { .None }
+    let local_id: Option<std.sys.FileId> = if held is .Some(h) { .Some(h.lock_id) } else { .None }
+    let held_lock_ids = k2_merge_held_lock_ids(local_id)
+    K2AcquiredStoreLock {
+        held: move held,
+        scope: K2TestLockScope { locked_store, held_lock_ids },
+    }
+}
+
+priv fn k2_close_acquired_lock(move acquired: K2AcquiredStoreLock) needs { std.os.Libc } {
+    k2_close_held_lock(move acquired.held)
+}
+
+priv fn k2_inv_with_lock_scope(inv: CliInvocation, scope: K2TestLockScope) -> CliInvocation {
+    if scope.locked_store is .Some(s) {
+        CliInvocation { db: s.clone(), ..inv.clone() }
+    } else {
+        inv.clone()
+    }
+}

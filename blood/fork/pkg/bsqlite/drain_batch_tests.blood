@@ -1,0 +1,1805 @@
+namespace bsqlite
+
+priv fn dbt_bind_str(st: u64, idx: u32, s: str) -> i32 {
+    let b = std.bytes.of_str(s)
+    abi_bind(st, idx, .Text(b.view_of()))
+}
+
+priv fn dbt_open_ro(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let db = abi_open(path, ABI_READER)?
+    let handle = 0u64
+    if publish_db(move db, mut handle) != ABI_OK || handle == 0 { fail Error.Io }
+    handle
+}
+
+priv fn dbt_mix(h: u64, v: u64) -> u64 {
+    h ^ (v.wrapping_add(0x9e37_79b9_7f4a_7c15u64).wrapping_add(h << 6).wrapping_add(h >> 2))
+}
+
+priv fn dbt_hash_bytes(h0: u64, s: [u8]) -> u64 {
+    let h = dbt_mix(h0, s.len)
+    for i in 0..s.len {
+        h = dbt_mix(h, s[i].to_u64())
+    }
+    h
+}
+
+priv fn dbt_col_int(st: u64, col: u32) -> i64 fails { Error } {
+    let ch = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+    defer put_child(move ch)
+    let .Some(v) = read_column_cell(ch.data[0].stmt, col) else { fail Error.Io }
+    match v {
+        .Int(i) => i,
+        _ => fail Error.Io,
+    }
+}
+
+priv fn dbt_col_text_eq(st: u64, col: u32, want: [u8]) -> bool fails { Error } {
+    let ch = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+    defer put_child(move ch)
+    let .Some(v) = read_column_cell(ch.data[0].stmt, col) else { fail Error.Io }
+    match v {
+        .Text(b) => {
+            let s = b.view_of()
+            if s.len != want.len { return false }
+            for i in 0..want.len {
+                if s[i] != want[i] { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn dbt_hash_col_step(st: u64, col: u32, h0: u64) -> u64 fails { Error } {
+    let ch = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+    defer put_child(move ch)
+    let .Some(v) = read_column_cell(ch.data[0].stmt, col) else { fail Error.Io }
+    match v {
+        .Null => dbt_mix(h0, ABI_NULL.to_u64()),
+        .Int(i) => dbt_mix(dbt_mix(h0, ABI_INTEGER.to_u64()), i.to_u64()),
+        .Real(f) => dbt_mix(dbt_mix(h0, ABI_FLOAT.to_u64()), f.to_bits()),
+        .Text(b) => dbt_hash_bytes(dbt_mix(h0, ABI_TEXT.to_u64()), b.view_of()),
+        .Blob(b) => dbt_hash_bytes(dbt_mix(h0, ABI_BLOB.to_u64()), b.view_of()),
+    }
+}
+
+/// Drain a prepared statement using the exact same protocol as the C shim
+/// (2 steps, then loop `c_bs_drain_rows` with deferred advance and fallback to `step_child_live`).
+priv fn dbt_drain_all(st: u64, ncol: u32, max_rows: u32, buf_cap: u64,
+                 mut saw_drain_rows: u64) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    let rows = 0u64
+    let h = 0xcbf2_9ce4_8422_2325u64
+    let tags: Vec<u8> = Vec.filled(max_rows.to_u64() * ncol.to_u64() + 1, 0u8)
+    let vals: Vec<u64> = Vec.filled(max_rows.to_u64() * ncol.to_u64() + 1, 0u64)
+    let bytes: Vec<u8> = Vec.filled(buf_cap + 1, 0x5au8)
+    let empty: [u8; 0] = []
+    let has_bytes = false
+    let step_cnt = 0u64
+    let out_rows = 0u32
+    let out_bytes = 0u32
+    let out_status = 0i32
+    let pend_adv = 0u32
+    let arm_step = 0u64
+    loop {
+        if arm_step < 2 {
+            if pend_adv > 0 {
+                assert drain_child(st, ncol, 0, pend_adv, mut tags.view_of_mut(), mut vals.view_of_mut(),
+                                       mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+                pend_adv = 0
+            }
+            let rc = provide { FixedClockLayer } { step_child_live(st) }
+            if rc == ABI_DONE { break }
+            if rc != ABI_ROW { fail Error.Io }
+            for c in 0..ncol { h = dbt_hash_col_step(st, c, h)? }
+            rows += 1
+            step_cnt += 1
+            arm_step += 1
+            continue
+        }
+        let rc = if has_bytes {
+            drain_child(st, ncol, max_rows, pend_adv, mut tags.view_of_mut(), mut vals.view_of_mut(),
+                            mut bytes.slice_mut(0, buf_cap), mut out_rows, mut out_bytes, mut out_status)
+        } else {
+            drain_child(st, ncol, max_rows, pend_adv, mut tags.view_of_mut(), mut vals.view_of_mut(),
+                            mut empty, mut out_rows, mut out_bytes, mut out_status)
+        }
+        assert rc == ABI_OK
+        pend_adv = 0
+        if out_status == DRAIN_NEED_BYTES && !has_bytes && buf_cap > 0 {
+            has_bytes = true
+            continue
+        }
+        if out_rows == 0 {
+            arm_step = 1
+            continue
+        }
+        if has_bytes { assert bytes[buf_cap] == 0x5au8 }
+        saw_drain_rows += out_rows.to_u64()
+        let is_b1 = out_status == DRAIN_RANGE_B1 || out_status == DRAIN_RANGE_B1_STEP_NEXT
+        let rb_base = if is_b1 { 1u32 } else { 0u32 }
+        let is_rng = out_status >= DRAIN_RANGE_ROWS
+        for r in 0..out_rows.to_u64() {
+            let base = r * ncol.to_u64()
+            for c in 0..ncol.to_u64() {
+                let tag = tags[base + c].to_u32()
+                let raw = vals[base + c]
+                h = dbt_mix(h, tag.to_u64())
+                if tag == ABI_INTEGER || tag == ABI_FLOAT {
+                    h = dbt_mix(h, raw)
+                } else if tag == ABI_TEXT || tag == ABI_BLOB {
+                    if raw == 0 {
+                        h = dbt_mix(h, 0)
+                    } else {
+                        let off = raw >> 32
+                        let len = raw & 0xffff_ffffu64
+                        assert len > 0 && off + len < out_bytes.to_u64()
+                        assert bytes[off + len] == 0u8
+                        h = dbt_hash_bytes(h, bytes.view_of()[off..(off + len)])
+                    }
+                } else {
+                    assert tag == ABI_NULL
+                }
+            }
+            rows += 1
+        }
+        if is_rng && out_rows > rb_base {
+            pend_adv = out_rows - rb_base
+        }
+        if out_status == DRAIN_ROWS_STEP_NEXT || out_status == DRAIN_RANGE_ROWS_STEP_NEXT ||
+            out_status == DRAIN_RANGE_B1_STEP_NEXT {
+            arm_step = 1
+        }
+    }
+    if pend_adv > 0 {
+        assert drain_child(st, ncol, 0, pend_adv, mut tags.view_of_mut(), mut vals.view_of_mut(),
+                               mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+    }
+    (rows, h)
+}
+
+priv fn dbt_step_all(st: u64, ncol: u32) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    let rows = 0u64
+    let h = 0xcbf2_9ce4_8422_2325u64
+    loop {
+        let rc = call_child(st, .Step)
+        if rc == ABI_DONE { break }
+        if rc != ABI_ROW { fail Error.Io }
+        for c in 0..ncol { h = dbt_hash_col_step(st, c, h)? }
+        rows += 1
+    }
+    (rows, h)
+}
+
+priv fn dbt_assert_parity(db: u64, sql: [u8], ncol: u32, expect_drained: bool) needs { std.sys.Fs } fails { Error } {
+    assert api_exec(db, b"PRAGMA bsqlite_fast_paths = 0;") == ABI_OK
+    let s0 = api_prepare(db, sql)?
+    let (r0, h0) = dbt_step_all(s0, ncol)?
+    assert call_child(s0, .Finish) == ABI_OK
+
+    assert api_exec(db, b"PRAGMA bsqlite_fast_paths = 1;") == ABI_OK
+    let s1 = api_prepare(db, sql)?
+    let drained = 0u64
+    let (r1, h1) = dbt_drain_all(s1, ncol, 64, 4096, mut drained)?
+    assert call_child(s1, .Finish) == ABI_OK
+    assert r0 == r1 && h0 == h1
+    if expect_drained { assert drained > 0 }
+}
+
+test "drain_range_batch: all types, REAL affinity, embedded NUL, 2-byte serial, ALTER TABLE defaults, overflow" {
+    provide { std.sys.MemFs } {
+        let db = api_open()?
+        assert api_exec(db, b"CREATE TABLE t(id INTEGER PRIMARY KEY, c TEXT, a INT, v REAL, b BLOB);") == ABI_OK
+        assert api_exec(db, b"BEGIN;") == ABI_OK
+        let ins = api_prepare(db, b"INSERT INTO t VALUES(?1, ?2, ?3, ?4, ?5)")?
+        let big = Vec.filled(10000u64, 'X')
+        let s64 = Vec.filled(64u64, 'm')
+        let s58 = Vec.filled(58u64, 'k')
+        for i in 1i64..201i64 {
+            assert abi_bind_int64(ins, 1, i) == ABI_OK
+            if i == 1 {
+                assert abi_bind(ins, 2, .Text(b"")) == ABI_OK
+                assert abi_bind_int64(ins, 3, 0) == ABI_OK
+                assert abi_bind(ins, 4, .Real(-0.0)) == ABI_OK
+                assert abi_bind(ins, 5, .Blob(b"")) == ABI_OK
+            } else if i == 2 {
+                assert abi_bind(ins, 2, .Text(b"a\0b\0c")) == ABI_OK
+                assert abi_bind_int64(ins, 3, 1) == ABI_OK
+                assert abi_bind_int64(ins, 4, 42) == ABI_OK
+                assert abi_bind(ins, 5, .Blob(b"\0\x01\0\xff")) == ABI_OK
+            } else if i == 3 {
+                assert abi_bind(ins, 2, .Text(b"")) == ABI_OK
+                assert abi_bind_int64(ins, 3, -1) == ABI_OK
+                assert abi_bind_int64(ins, 4, 0) == ABI_OK
+                assert abi_bind(ins, 5, .Null) == ABI_OK
+            } else if i == 4 {
+                assert abi_bind(ins, 2, .Text(b"hi\0there_embedded")) == ABI_OK
+                assert abi_bind_int64(ins, 3, std.i64.MIN) == ABI_OK
+                assert abi_bind(ins, 4, .Real(std.f64.NAN)) == ABI_OK
+                assert abi_bind(ins, 5, .Blob(b"")) == ABI_OK
+            } else if i == 5 {
+                assert abi_bind(ins, 2, .Text(b"utf8_\xc3\xa9_\xe2\x9c\x93")) == ABI_OK
+                assert abi_bind_int64(ins, 3, std.i64.MAX) == ABI_OK
+                assert abi_bind_int64(ins, 4, 1) == ABI_OK
+                assert abi_bind(ins, 5, .Blob(b"\xde\xad\xbe\xef")) == ABI_OK
+            } else if i == 6 {
+                assert abi_bind(ins, 2, .Null) == ABI_OK
+                assert abi_bind(ins, 3, .Null) == ABI_OK
+                assert abi_bind(ins, 4, .Null) == ABI_OK
+                assert abi_bind(ins, 5, .Null) == ABI_OK
+            } else if i == 7 {
+                // 58B and 64B strings have serial types >= 129 (2-byte varint)
+                assert abi_bind(ins, 2, .Text(s58.view_of())) == ABI_OK
+                assert abi_bind_int64(ins, 3, 0x1234_5678_9abci64) == ABI_OK
+                assert abi_bind(ins, 4, .Real(3.141592653589793)) == ABI_OK
+                assert abi_bind(ins, 5, .Blob(s64.view_of())) == ABI_OK
+            } else if i == 15 {
+                // Overflow row mid-batch (10 KiB)
+                assert abi_bind(ins, 2, .Text(big.view_of())) == ABI_OK
+                assert abi_bind_int64(ins, 3, 999) == ABI_OK
+                assert abi_bind_int64(ins, 4, -77) == ABI_OK
+                assert abi_bind(ins, 5, .Blob(b"ok")) == ABI_OK
+            } else if i == 130 {
+                // 2-byte serial inside text+int
+                assert abi_bind(ins, 2, .Text(s64.view_of())) == ABI_OK
+                assert abi_bind_int64(ins, 3, i * 17) == ABI_OK
+                assert abi_bind(ins, 4, .Real(-0.0)) == ABI_OK
+                assert abi_bind(ins, 5, .Blob(b"z")) == ABI_OK
+            } else {
+                let s = "row_val_${i}_abcdef"
+                assert dbt_bind_str(ins, 2, s) == ABI_OK
+                assert abi_bind_int64(ins, 3, i * 31 - 100) == ABI_OK
+                if i % 3 == 0 {
+                    assert abi_bind_int64(ins, 4, i) == ABI_OK
+                } else {
+                    assert abi_bind(ins, 4, .Real(i.to_f64() * 0.25)) == ABI_OK
+                }
+                assert abi_bind(ins, 5, .Blob(b"bl")) == ABI_OK
+            }
+            assert call_child(ins, .Step) == ABI_DONE
+            assert call_child(ins, .Reset) == ABI_OK
+        }
+        assert call_child(ins, .Finish) == ABI_OK
+        assert api_exec(db, b"COMMIT;") == ABI_OK
+
+        // Also add trailing NULL-default column and non-NULL-default column
+        assert api_exec(db, b"ALTER TABLE t ADD COLUMN opt_null TEXT;") == ABI_OK
+        assert api_exec(db, b"ALTER TABLE t ADD COLUMN opt_def INT DEFAULT 777;") == ABI_OK
+        assert api_exec(db, b"INSERT INTO t VALUES(201, 'new', 5, 5, x'01', 'present', 888);") == ABI_OK
+
+        dbt_assert_parity(db, b"SELECT c, a FROM t", 2, true)?
+        dbt_assert_parity(db, b"SELECT id, c FROM t", 2, true)?
+        dbt_assert_parity(db, b"SELECT c, id FROM t", 2, true)?
+        dbt_assert_parity(db, b"SELECT id, a FROM t", 2, true)?
+        dbt_assert_parity(db, b"SELECT c, a, v, b FROM t", 4, true)?
+        dbt_assert_parity(db, b"SELECT id, c, a, v, b, opt_null FROM t", 6, true)?
+        dbt_assert_parity(db, b"SELECT id, c, opt_def FROM t", 3, false)?
+        dbt_assert_parity(db, b"SELECT v FROM t", 1, true)?
+        dbt_assert_parity(db, b"SELECT c, a FROM t WHERE id BETWEEN 10 AND 190", 2, true)?
+        // Exact batch-cap boundaries on the SelectPlan path (RowRange narrowing, no q.bounds).
+        dbt_assert_parity(db, b"SELECT c, a FROM t WHERE id <= 0", 2, false)?
+        dbt_assert_parity(db, b"SELECT c, a FROM t WHERE id <= 1", 2, false)?
+        dbt_assert_parity(db, b"SELECT c, a FROM t WHERE id <= 128", 2, true)?
+        dbt_assert_parity(db, b"SELECT c, a FROM t WHERE id <= 129", 2, true)?
+        dbt_assert_parity(db, b"SELECT c, a FROM t WHERE id <= 130", 2, true)?
+        dbt_assert_parity(db, b"SELECT c, a FROM t WHERE id <= 131", 2, true)?
+        // Prepared LIMIT/OFFSET populates q.bounds (not SelectPlan); verify exact parity.
+        dbt_assert_parity(db, b"SELECT c, a FROM t LIMIT 0", 2, false)?
+        dbt_assert_parity(db, b"SELECT c, a FROM t LIMIT 1", 2, false)?
+        dbt_assert_parity(db, b"SELECT c, a FROM t LIMIT 2", 2, false)?
+        dbt_assert_parity(db, b"SELECT c, a FROM t LIMIT 3", 2, false)?
+        dbt_assert_parity(db, b"SELECT c, a FROM t LIMIT 4", 2, false)?
+        dbt_assert_parity(db, b"SELECT c, a FROM t LIMIT 66", 2, false)?
+        dbt_assert_parity(db, b"SELECT c, a FROM t LIMIT 131", 2, false)?
+        dbt_assert_parity(db, b"SELECT c, a FROM t LIMIT 50 OFFSET 0", 2, false)?
+        dbt_assert_parity(db, b"SELECT c, a FROM t LIMIT 50 OFFSET 5", 2, false)?
+        dbt_assert_parity(db, b"SELECT c, a FROM t LIMIT 50 OFFSET 999", 2, false)?
+
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+test "drain_range_batch: exact byte-cap canary, NEED_BYTES, empty text, and row > byte_cap" {
+    provide { std.sys.MemFs } {
+        let db = api_open()?
+        assert api_exec(db, b"CREATE TABLE b(id INTEGER PRIMARY KEY, c TEXT, a INT);") == ABI_OK
+        assert api_exec(db, b"INSERT INTO b VALUES(1,'r1',1),(2,'r2',2),(3,'hello',3),(4,'',4),(5,'world!',5),(6,'x',6);") == ABI_OK
+        let st = api_prepare(db, b"SELECT c, a FROM b")?
+        assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+        assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+        let tags = [0u8; 32]
+        let vals = [0u64; 32]
+        let empty: [u8; 0] = []
+        let out_rows = 0u32
+        let out_bytes = 0u32
+        let out_status = 0i32
+        // Empty bytes buffer -> DRAIN_NEED_BYTES
+        assert drain_child(st, 2, 16, 0, mut tags, mut vals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 0 && out_status == DRAIN_NEED_BYTES
+        // 5-byte buffer: 'hello' needs 6 (5 + NUL) -> DRAIN_FALLBACK_KEEP, canary untouched
+        let buf: Vec<u8> = Vec.filled(32u64, 0xa5u8)
+        assert drain_child(st, 2, 16, 0, mut tags, mut vals, mut buf.slice_mut(0, 5), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 0 && out_status == DRAIN_FALLBACK_KEEP && buf[5] == 0xa5u8
+        // 6-byte buffer: 'hello' (6B) + '' (0B) both fit; 'world!' does not fit (7B > 6B -> TOO_BIG -> STEP_NEXT)
+        assert drain_child(st, 2, 16, 0, mut tags, mut vals, mut buf.slice_mut(0, 6), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 2 && out_bytes == 6 && buf[5] == 0u8 && buf[6] == 0xa5u8
+        assert tags[0] == ABI_TEXT.to_u8() && (vals[0] & 0xffff_ffffu64) == 5 && vals[1] == 3
+        assert tags[2] == ABI_TEXT.to_u8() && vals[2] == 0 && vals[3] == 4
+        assert out_status == DRAIN_RANGE_ROWS_STEP_NEXT
+        // Over-advance must return ABI_MISUSE
+        assert drain_child(st, 2, 0, 3, mut tags, mut vals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_MISUSE
+        // Advance by 0 (rewind!): next step returns row 3 ('hello', 3)
+        assert call_child(st, .Step) == ABI_ROW
+        assert dbt_col_int(st, 1)? == 3
+        assert call_child(st, .Finish) == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+test "drain_range_batch: multi-leaf read-only Window scan, RW pooled scan, and partial-consume + DML + ABI_BUSY" {
+    provide { std.sys.MemFs } {
+        let path = "/dbt_multi_leaf.db"
+        {
+            let wdb = api_open_native(path)?
+            assert api_exec(wdb, b"PRAGMA page_size=4096; CREATE TABLE m(id INTEGER PRIMARY KEY, c TEXT, a INT); BEGIN;") == ABI_OK
+            let ins = api_prepare(wdb, b"INSERT INTO m VALUES(?1, ?2, ?3)")?
+            for i in 1i64..601i64 {
+                if i == 150 { continue }
+                let s = "payload_string_0000_${i}_xyz12345"
+                assert abi_bind_int64(ins, 1, i) == ABI_OK
+                assert dbt_bind_str(ins, 2, s) == ABI_OK
+                assert abi_bind_int64(ins, 3, i * 13) == ABI_OK
+                assert call_child(ins, .Step) == ABI_DONE
+                assert call_child(ins, .Reset) == ABI_OK
+            }
+            assert call_child(ins, .Finish) == ABI_OK
+            assert api_exec(wdb, b"COMMIT;") == ABI_OK
+            assert close_handle(wdb) == ABI_OK
+        }
+        // Read-only (exercises .Window path across multiple 4 KiB leaves)
+        {
+            let rdb = dbt_open_ro(path)?
+            assert api_exec(rdb, b"BEGIN;") == ABI_OK
+            dbt_assert_parity(rdb, b"SELECT c, a FROM m", 2, true)?
+            dbt_assert_parity(rdb, b"SELECT id, a FROM m", 2, true)?
+            dbt_assert_parity(rdb, b"SELECT c, a FROM m WHERE id BETWEEN 50 AND 550", 2, true)?
+            assert api_exec(rdb, b"COMMIT;") == ABI_OK
+            assert close_handle(rdb) == ABI_OK
+        }
+        // Read-write: warm leaves into buffer pool via point seeks (full scan uses proof_run window),
+        // then verify a single drain call spans multiple leaves (129 rows) plus partial consume + DML + ABI_BUSY.
+        {
+            let wdb = api_open_native(path)?
+            assert api_exec(wdb, b"BEGIN;") == ABI_OK
+            let pk = api_prepare(wdb, b"SELECT id FROM m WHERE id = ?1")?
+            let probe_ids = [1i64, 50, 100, 149, 200, 250, 300]
+            for pid in probe_ids {
+                assert abi_bind_int64(pk, 1, pid) == ABI_OK
+                assert call_child(pk, .Step) == ABI_ROW
+                assert call_child(pk, .Reset) == ABI_OK
+            }
+            assert call_child(pk, .Finish) == ABI_OK
+            let st = api_prepare(wdb, b"SELECT id, c, a FROM m")?
+            assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+            assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+            let tags: Vec<u8> = Vec.filled(129 * 3, 0u8)
+            let vals: Vec<u64> = Vec.filled(129 * 3, 0u64)
+            let bytes: Vec<u8> = Vec.filled(32768, 0u8)
+            let out_rows = 0u32
+            let out_bytes = 0u32
+            let out_status = 0i32
+            assert drain_child(st, 3, 129, 0, mut tags.view_of_mut(), mut vals.view_of_mut(), mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+            assert out_rows == 129 && vals[0] == 3
+            // Hold parent -> ABI_BUSY must leave rb_pos untouched (still 0)
+            let held = match claim_db(wdb) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+            let empty: [u8; 0] = []
+            let br = drain_child(st, 3, 10, 5, mut tags.view_of_mut(), mut vals.view_of_mut(), mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status)
+            assert br == ABI_BUSY && out_rows == 0
+            put_db(move held)
+            // Consume only 5 rows (ids 3..7), then mutate id=10 (delete), id=15 (update), id=150 (insert)
+            assert drain_child(st, 3, 0, 5, mut tags.view_of_mut(), mut vals.view_of_mut(), mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+            assert api_exec(wdb, b"DELETE FROM m WHERE id = 10; UPDATE m SET a = -999 WHERE id = 15; INSERT INTO m VALUES(150, 'ins150', 15000);") == ABI_OK
+            let prev = 7i64
+            let saw10 = false
+            let saw15 = 0i64
+            let saw150 = false
+            while call_child(st, .Step) == ABI_ROW {
+                let id = dbt_col_int(st, 0)?
+                let a = dbt_col_int(st, 2)?
+                assert id > prev
+                if id == 10 { saw10 = true }
+                if id == 15 { saw15 = a }
+                if id == 150 { assert a == 15000; saw150 = true }
+                prev = id
+            }
+            assert !saw10 && saw15 == -999 && saw150 && prev == 600
+            assert call_child(st, .Finish) == ABI_OK
+            assert api_exec(wdb, b"COMMIT;") == ABI_OK
+            assert close_handle(wdb) == ABI_OK
+        }
+    }
+}
+
+test "drain_index_batch: composite, non-unique, DESC, re-bind, RO & RW, and mid-batch DML" {
+    provide { std.sys.MemFs } {
+        let path = "/dbt_idx.db"
+        {
+            let wdb = api_open_native(path)?
+            assert api_exec(wdb, b"PRAGMA page_size=4096; CREATE TABLE comp(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT); CREATE INDEX ic ON comp(a, b); CREATE INDEX id_desc ON comp(a, b DESC); BEGIN;") == ABI_OK
+            let ins = api_prepare(wdb, b"INSERT INTO comp VALUES(?1, ?2, ?3, ?4)")?
+            for i in 1i64..401i64 {
+                let a = (i - 1) / 200
+                let b = (i - 1) % 200
+                if a == 0 && b == 25 { continue }
+                let s = "cmp_row_${i}_val"
+                assert abi_bind_int64(ins, 1, i) == ABI_OK
+                assert abi_bind_int64(ins, 2, a) == ABI_OK
+                assert abi_bind_int64(ins, 3, b) == ABI_OK
+                assert dbt_bind_str(ins, 4, s) == ABI_OK
+                assert call_child(ins, .Step) == ABI_DONE
+                assert call_child(ins, .Reset) == ABI_OK
+            }
+            // Non-unique & DESC index tables with NULLs
+            assert api_exec(wdb, b"CREATE TABLE nu(id INTEGER PRIMARY KEY, k INT, v TEXT); CREATE INDEX inu ON nu(k); CREATE TABLE dr(id INTEGER PRIMARY KEY, k INT, v TEXT); CREATE INDEX idr ON dr(k DESC);") == ABI_OK
+            let inu = api_prepare(wdb, b"INSERT INTO nu VALUES(?1, ?2, ?3)")?
+            let idr = api_prepare(wdb, b"INSERT INTO dr VALUES(?1, ?2, ?3)")?
+            for i in 1i64..151i64 {
+                assert abi_bind_int64(inu, 1, i) == ABI_OK
+                assert abi_bind_int64(idr, 1, i) == ABI_OK
+                if i <= 5 {
+                    assert abi_bind(inu, 2, .Null) == ABI_OK
+                    assert abi_bind(idr, 2, .Null) == ABI_OK
+                } else {
+                    assert abi_bind_int64(inu, 2, (i - 6) / 30) == ABI_OK
+                    assert abi_bind_int64(idr, 2, i) == ABI_OK
+                }
+                let s = "v_${i}"
+                assert dbt_bind_str(inu, 3, s) == ABI_OK
+                assert dbt_bind_str(idr, 3, s) == ABI_OK
+                assert call_child(inu, .Step) == ABI_DONE && call_child(inu, .Reset) == ABI_OK
+                assert call_child(idr, .Step) == ABI_DONE && call_child(idr, .Reset) == ABI_OK
+            }
+            assert call_child(ins, .Finish) == ABI_OK
+            assert call_child(inu, .Finish) == ABI_OK
+            assert call_child(idr, .Finish) == ABI_OK
+            assert api_exec(wdb, b"COMMIT;") == ABI_OK
+            assert close_handle(wdb) == ABI_OK
+        }
+        // Read-only parity (need_keys == false)
+        {
+            let rdb = dbt_open_ro(path)?
+            assert api_exec(rdb, b"BEGIN;") == ABI_OK
+            // Literal index range parity (strip_index_eq keeps range residual in filter)
+            dbt_assert_parity(rdb, b"SELECT id, c FROM comp WHERE a = 0 AND b BETWEEN 10 AND 180", 2, false)?
+            dbt_assert_parity(rdb, b"SELECT id, c FROM comp WHERE a = 0 AND b BETWEEN 10 AND 180 AND id > 50", 2, false)?
+            dbt_assert_parity(rdb, b"SELECT id, v FROM nu WHERE k BETWEEN 1 AND 3", 2, false)?
+            dbt_assert_parity(rdb, b"SELECT id, v FROM dr WHERE k BETWEEN 20 AND 120", 2, false)?
+            // Parameterized index range parity (plan_param_index strips range -> FastRange active -> drained > 0!)
+            assert api_exec(rdb, b"PRAGMA bsqlite_fast_paths = 1;") == ABI_OK
+            let warm_c = api_prepare(rdb, b"SELECT id, c FROM comp WHERE a = ?1 AND b BETWEEN ?2 AND ?3")?
+            assert abi_bind_int64(warm_c, 1, 0) == ABI_OK
+            assert abi_bind_int64(warm_c, 2, 10) == ABI_OK
+            assert abi_bind_int64(warm_c, 3, 180) == ABI_OK
+            let _ = dbt_step_all(warm_c, 2)?
+            assert call_child(warm_c, .Reset) == ABI_OK
+            let dr_c = 0u64
+            let (rc1, hc1) = dbt_drain_all(warm_c, 2, 64, 4096, mut dr_c)?
+            assert call_child(warm_c, .Finish) == ABI_OK
+            assert api_exec(rdb, b"PRAGMA bsqlite_fast_paths = 0;") == ABI_OK
+            let ref_c = api_prepare(rdb, b"SELECT id, c FROM comp WHERE a = ?1 AND b BETWEEN ?2 AND ?3")?
+            assert abi_bind_int64(ref_c, 1, 0) == ABI_OK
+            assert abi_bind_int64(ref_c, 2, 10) == ABI_OK
+            assert abi_bind_int64(ref_c, 3, 180) == ABI_OK
+            let (rc0, hc0) = dbt_step_all(ref_c, 2)?
+            assert call_child(ref_c, .Finish) == ABI_OK
+            assert rc1 == rc0 && hc1 == hc0 && dr_c > 100
+            // Parameterized DESC index range (drained > 0)
+            assert api_exec(rdb, b"PRAGMA bsqlite_fast_paths = 1;") == ABI_OK
+            let sd = api_prepare(rdb, b"SELECT id, v FROM dr WHERE k BETWEEN ?1 AND ?2")?
+            assert abi_bind_int64(sd, 1, 20) == ABI_OK
+            assert abi_bind_int64(sd, 2, 120) == ABI_OK
+            let _ = dbt_step_all(sd, 2)?
+            assert call_child(sd, .Reset) == ABI_OK
+            let dr_d = 0u64
+            let (rd1, hd1) = dbt_drain_all(sd, 2, 64, 4096, mut dr_d)?
+            assert call_child(sd, .Finish) == ABI_OK
+            assert api_exec(rdb, b"PRAGMA bsqlite_fast_paths = 0;") == ABI_OK
+            let sd0 = api_prepare(rdb, b"SELECT id, v FROM dr WHERE k BETWEEN ?1 AND ?2")?
+            assert abi_bind_int64(sd0, 1, 20) == ABI_OK
+            assert abi_bind_int64(sd0, 2, 120) == ABI_OK
+            let (rd0, hd0) = dbt_step_all(sd0, 2)?
+            assert call_child(sd0, .Finish) == ABI_OK
+            assert rd1 == rd0 && hd1 == hd0 && dr_d > 50
+            assert api_exec(rdb, b"COMMIT;") == ABI_OK
+            assert close_handle(rdb) == ABI_OK
+        }
+        // Read-write partial consume + mid-batch index mutation (INSERT/DELETE/UPDATE on indexed column!)
+        {
+            let wdb = api_open_native(path)?
+            assert api_exec(wdb, b"BEGIN;") == ABI_OK
+            // Warm table/index pages into pool
+            let warm = api_prepare(wdb, b"SELECT id, c FROM comp WHERE a = 0 AND b BETWEEN 0 AND 199")?
+            let _ = dbt_step_all(warm, 2)?
+            assert call_child(warm, .Finish) == ABI_OK
+
+            let st = api_prepare(wdb, b"SELECT id, b, c FROM comp WHERE a = ?1 AND b BETWEEN ?2 AND ?3")?
+            assert abi_bind_int64(st, 1, 0) == ABI_OK
+            assert abi_bind_int64(st, 2, 10) == ABI_OK
+            assert abi_bind_int64(st, 3, 180) == ABI_OK
+            // Step 2 rows: b=10, b=11
+            assert call_child(st, .Step) == ABI_ROW
+            assert call_child(st, .Step) == ABI_ROW
+            let tags: Vec<u8> = Vec.filled(129 * 3, 0u8)
+            let vals: Vec<u64> = Vec.filled(129 * 3, 0u64)
+            let bytes: Vec<u8> = Vec.filled(32768, 0u8)
+            let empty: [u8; 0] = []
+            let out_rows = 0u32
+            let out_bytes = 0u32
+            let out_status = 0i32
+            assert drain_child(st, 3, 64, 0, mut tags.view_of_mut(), mut vals.view_of_mut(), mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+            assert out_rows >= 33 && vals[1] == 12 && vals[((out_rows - 1) * 3 + 1).to_u64()] >= 45
+            // Over-advance must fail
+            assert drain_child(st, 3, 0, out_rows + 1, mut tags.view_of_mut(), mut vals.view_of_mut(), mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_MISUSE
+            // Consume only 3 rows (b=12, 13, 14), then mutate index & table!
+            assert drain_child(st, 3, 0, 3, mut tags.view_of_mut(), mut vals.view_of_mut(), mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+            assert api_exec(wdb, b"INSERT INTO comp VALUES(999, 0, 25, 'inserted'); DELETE FROM comp WHERE a = 0 AND b = 30; UPDATE comp SET c = 'upd35' WHERE a = 0 AND b = 35; UPDATE comp SET b = 45, c = 'moved40' WHERE a = 0 AND b = 40;") == ABI_OK
+            let got: Vec<i64> = []
+            let saw25 = false
+            let saw30 = false
+            let saw35 = false
+            let saw40 = false
+            let saw45_moved = false
+            let saw45_orig = false
+            while call_child(st, .Step) == ABI_ROW {
+                let id = dbt_col_int(st, 0)?
+                let bv = dbt_col_int(st, 1)?
+                got.push(bv)
+                if bv == 25 { assert !saw25 && id == 999 && dbt_col_text_eq(st, 2, b"inserted")?; saw25 = true }
+                if bv == 30 { saw30 = true }
+                if bv == 35 { assert !saw35 && id == 36 && dbt_col_text_eq(st, 2, b"upd35")?; saw35 = true }
+                if bv == 40 { saw40 = true }
+                if bv == 45 {
+                    if id == 41 { assert !saw45_moved && !saw45_orig && dbt_col_text_eq(st, 2, b"moved40")?; saw45_moved = true }
+                    else if id == 46 { assert !saw45_orig && dbt_col_text_eq(st, 2, b"cmp_row_46_val")?; saw45_orig = true }
+                    else { assert false }
+                }
+            }
+            assert got.len() == 165 && got[0] == 15 && got[got.len() - 1] == 180
+            assert saw25 && !saw30 && saw35 && !saw40 && saw45_moved && saw45_orig
+            // Re-bind to empty range (0 rows), 1-row range, and moved indexed keys
+            assert call_child(st, .Reset) == ABI_OK
+            assert abi_bind_int64(st, 2, 500) == ABI_OK
+            assert abi_bind_int64(st, 3, 600) == ABI_OK
+            assert call_child(st, .Step) == ABI_DONE
+            assert call_child(st, .Reset) == ABI_OK
+            assert abi_bind_int64(st, 2, 25) == ABI_OK
+            assert abi_bind_int64(st, 3, 25) == ABI_OK
+            assert call_child(st, .Step) == ABI_ROW
+            assert dbt_col_int(st, 0)? == 999 && dbt_col_text_eq(st, 2, b"inserted")?
+            assert call_child(st, .Step) == ABI_DONE
+            assert call_child(st, .Reset) == ABI_OK
+            assert abi_bind_int64(st, 2, 40) == ABI_OK
+            assert abi_bind_int64(st, 3, 40) == ABI_OK
+            assert call_child(st, .Step) == ABI_DONE
+            assert call_child(st, .Reset) == ABI_OK
+            assert abi_bind_int64(st, 2, 45) == ABI_OK
+            assert abi_bind_int64(st, 3, 45) == ABI_OK
+            assert call_child(st, .Step) == ABI_ROW
+            assert dbt_col_int(st, 0)? == 41 && dbt_col_text_eq(st, 2, b"moved40")?
+            assert call_child(st, .Step) == ABI_ROW
+            assert dbt_col_int(st, 0)? == 46 && dbt_col_text_eq(st, 2, b"cmp_row_46_val")?
+            assert call_child(st, .Step) == ABI_DONE
+            assert call_child(st, .Finish) == ABI_OK
+            assert api_exec(wdb, b"ROLLBACK;") == ABI_OK
+            assert close_handle(wdb) == ABI_OK
+        }
+    }
+}
+
+test "drain_range_batch: corrupt record mid-batch stops cleanly without premature error" {
+    provide { std.sys.MemFs } {
+        let db = api_open()?
+        assert api_exec(db, b"PRAGMA page_size=4096; CREATE TABLE k(id INTEGER PRIMARY KEY, s TEXT); BEGIN;") == ABI_OK
+        let ins = api_prepare(db, b"INSERT INTO k VALUES(?1, ?2)")?
+        for i in 1i64..41i64 {
+            let s = "item_${i}_abcdef"
+            assert abi_bind_int64(ins, 1, i) == ABI_OK
+            assert dbt_bind_str(ins, 2, s) == ABI_OK
+            assert call_child(ins, .Step) == ABI_DONE
+            assert call_child(ins, .Reset) == ABI_OK
+        }
+        assert call_child(ins, .Finish) == ABI_OK
+        assert api_exec(db, b"COMMIT;") == ABI_OK
+        // Corrupt row 10's text serial type to reserved 10 directly in the exported image
+        let needed = 0u64
+        let empty: [u8; 0] = []
+        assert call_parent(db, .Export, [], mut empty, mut needed) == ABI_OK && needed >= 8192
+        let img: Vec<u8> = Vec.filled(needed, 0u8)
+        assert call_parent(db, .Export, [], mut img.view_of_mut(), mut needed) == ABI_OK
+        assert close_handle(db) == ABI_OK
+        // Page 2 starts at offset 4096; find cell 9 (1-based row 10)
+        let p2 = 4096u64
+        assert img[p2] == PAGE_LEAF_TABLE
+        let ptr = p2 + 8 + 9 * 2
+        let off = p2 + ((img[ptr].to_u64() << 8) | img[ptr + 1].to_u64())
+        // Layout: [total<128][rowid=10][hdr_len=3][0][serial_s]
+        assert img[off + 2] == 3u8 && img[off + 3] == 0u8
+        img[off + 4] = 10u8 // reserved serial type -> Corrupt
+
+        // Early break at row 3: must NOT report error
+        let cdb = 0u64
+        assert abi_open_volume(img.view_of(), ABI_READER, mut cdb) == ABI_OK
+        let st = api_prepare(cdb, b"SELECT s, id FROM k")?
+        assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW // row 1
+        assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW // row 2
+        let tags = [0u8; 128]
+        let vals = [0u64; 128]
+        let bytes: Vec<u8> = Vec.filled(4096, 0u8)
+        let out_rows = 0u32
+        let out_bytes = 0u32
+        let out_status = 0i32
+        assert drain_child(st, 2, 32, 0, mut tags, mut vals, mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        // Rows 3..9 = 7 clean rows; stops right before corrupt row 10!
+        assert out_rows == 7 && out_status == DRAIN_RANGE_ROWS_STEP_NEXT
+        assert vals[1] == 3 && vals[13] == 9
+        // Finish early -> ABI_OK (no premature error!)
+        assert call_child(st, .Finish) == ABI_OK
+
+        // Stepping all the way to row 10 triggers ABI_CORRUPT right at row 10
+        let st2 = api_prepare(cdb, b"SELECT s, id FROM k")?
+        assert provide { FixedClockLayer } { step_child_live(st2) } == ABI_ROW
+        assert provide { FixedClockLayer } { step_child_live(st2) } == ABI_ROW
+        assert drain_child(st2, 2, 32, 0, mut tags, mut vals, mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 7
+        assert drain_child(st2, 2, 0, 7, mut tags, mut vals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert call_child(st2, .Step) == ABI_UNSUPPORTED
+        let _ = call_child(st2, .Finish)
+        assert close_handle(cdb) == ABI_OK
+
+        // Also test hdr_len == 0 -> exact Corrupt at row 10 after 7 clean rows
+        img[off + 2] = 0u8
+        let cdb2 = 0u64
+        assert abi_open_volume(img.view_of(), ABI_READER, mut cdb2) == ABI_OK
+        let st3 = api_prepare(cdb2, b"SELECT s, id FROM k")?
+        assert provide { FixedClockLayer } { step_child_live(st3) } == ABI_ROW
+        assert provide { FixedClockLayer } { step_child_live(st3) } == ABI_ROW
+        assert drain_child(st3, 2, 32, 0, mut tags, mut vals, mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 7 && out_status == DRAIN_RANGE_ROWS_STEP_NEXT
+        assert drain_child(st3, 2, 0, 7, mut tags, mut vals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert call_child(st3, .Step) == abi_code(.Corrupt)
+        let _ = call_child(st3, .Finish)
+        assert close_handle(cdb2) == ABI_OK
+    }
+}
+
+test "drain_range_batch: bounded proven leaf preserves walk.last on same-connection INSERT" {
+    provide { std.sys.MemFs } {
+        // Case A: leaf [1, 2, 3, 10], WHERE k >= 1 AND k <= 5; insert (4, 'd') while parked on row 3.
+        let out_a0: Vec<i64> = []
+        let out_a1: Vec<i64> = []
+        for fast in [false, true] {
+            let path = if fast { "/dbt_b1_a1.db" } else { "/dbt_b1_a0.db" }
+            {
+                let wdb = api_open_native(path)?
+                assert api_exec(wdb, b"PRAGMA page_size=4096; CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'a'),(2,'b'),(3,'c'),(10,'j');") == ABI_OK
+                assert close_handle(wdb) == ABI_OK
+            }
+            {
+                let wdb = api_open_native(path)?
+                if fast {
+                    assert api_exec(wdb, b"PRAGMA bsqlite_fast_paths = 1;") == ABI_OK
+                } else {
+                    assert api_exec(wdb, b"PRAGMA bsqlite_fast_paths = 0;") == ABI_OK
+                }
+                assert api_exec(wdb, b"BEGIN;") == ABI_OK
+                // Warm leaf into buffer pool so next_ordered_leaf marks it proven with end = 3, high = 10.
+                let pk = api_prepare(wdb, b"SELECT k FROM t WHERE k = 1")?
+                assert call_child(pk, .Step) == ABI_ROW
+                assert call_child(pk, .Finish) == ABI_OK
+
+                let st = api_prepare(wdb, b"SELECT k, v FROM t WHERE k >= 1 AND k <= 5")?
+                let got: Vec<i64> = []
+                assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+                got.push(dbt_col_int(st, 0)?)
+                assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+                got.push(dbt_col_int(st, 0)?)
+                if fast {
+                    let tags = [0u8; 32]
+                    let vals = [0u64; 32]
+                    let bytes: Vec<u8> = Vec.filled(4096, 0u8)
+                    let empty: [u8; 0] = []
+                    let out_rows = 0u32
+                    let out_bytes = 0u32
+                    let out_status = 0i32
+                    assert drain_child(st, 2, 16, 0, mut tags, mut vals, mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+                    assert out_rows == 1 && out_status == DRAIN_RANGE_ROWS_STEP_NEXT
+                    assert tags[0] == ABI_INTEGER.to_u8() && vals[0] == 3
+                    assert tags[1] == ABI_TEXT.to_u8() && (vals[1] & 0xffff_ffffu64) == 1
+                    assert bytes[vals[1] >> 32] == b"c"[0]
+                    // Consume the single drained row (parked on row 3 before stepping to DONE).
+                    assert drain_child(st, 2, 0, 1, mut tags, mut vals, mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+                    got.push(3)
+                } else {
+                    assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+                    got.push(dbt_col_int(st, 0)?)
+                }
+                assert api_exec(wdb, b"INSERT INTO t VALUES(4, 'd');") == ABI_OK
+                let saw4d = false
+                while call_child(st, .Step) == ABI_ROW {
+                    let k = dbt_col_int(st, 0)?
+                    if k == 4 && dbt_col_text_eq(st, 1, b"d")? { saw4d = true }
+                    got.push(k)
+                }
+                assert saw4d
+                assert call_child(st, .Finish) == ABI_OK
+                assert api_exec(wdb, b"COMMIT;") == ABI_OK
+                assert close_handle(wdb) == ABI_OK
+                if fast { out_a1 = move got } else { out_a0 = move got }
+            }
+        }
+        assert out_a0.len() == 4 && out_a1.len() == 4
+        assert out_a0[0] == 1 && out_a0[1] == 2 && out_a0[2] == 3 && out_a0[3] == 4
+        for i in 0..4u64 { assert out_a0[i] == out_a1[i] }
+
+        // Case B: pull_range_slow leaves at == cur.end on bounded proven leaf [1, 10] (WHERE k >= 1 AND k <= 5).
+        let out_b0: Vec<i64> = []
+        let out_b1: Vec<i64> = []
+        for fast in [false, true] {
+            let path = if fast { "/dbt_b1_b1.db" } else { "/dbt_b1_b0.db" }
+            {
+                let wdb = api_open_native(path)?
+                assert api_exec(wdb, b"PRAGMA page_size=4096; CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'a'),(10,'j');") == ABI_OK
+                assert close_handle(wdb) == ABI_OK
+            }
+            {
+                let wdb = api_open_native(path)?
+                if fast {
+                    assert api_exec(wdb, b"PRAGMA bsqlite_fast_paths = 1;") == ABI_OK
+                } else {
+                    assert api_exec(wdb, b"PRAGMA bsqlite_fast_paths = 0;") == ABI_OK
+                }
+                assert api_exec(wdb, b"BEGIN;") == ABI_OK
+                let pk = api_prepare(wdb, b"SELECT k FROM t WHERE k = 1")?
+                assert call_child(pk, .Step) == ABI_ROW
+                assert call_child(pk, .Finish) == ABI_OK
+
+                let st = api_prepare(wdb, b"SELECT k, v FROM t WHERE k >= 1 AND k <= 5")?
+                let got: Vec<i64> = []
+                assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+                got.push(dbt_col_int(st, 0)?)
+                if fast {
+                    let tags = [0u8; 32]
+                    let vals = [0u64; 32]
+                    let bytes: Vec<u8> = Vec.filled(4096, 0u8)
+                    let out_rows = 0u32
+                    let out_bytes = 0u32
+                    let out_status = 0i32
+                    assert drain_child(st, 2, 16, 0, mut tags, mut vals, mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+                    assert out_rows == 0 && out_status == DRAIN_FALLBACK_KEEP
+                }
+                assert api_exec(wdb, b"INSERT INTO t VALUES(4, 'd');") == ABI_OK
+                let saw4d = false
+                while call_child(st, .Step) == ABI_ROW {
+                    let k = dbt_col_int(st, 0)?
+                    if k == 4 && dbt_col_text_eq(st, 1, b"d")? { saw4d = true }
+                    got.push(k)
+                }
+                assert saw4d
+                assert call_child(st, .Finish) == ABI_OK
+                assert api_exec(wdb, b"COMMIT;") == ABI_OK
+                assert close_handle(wdb) == ABI_OK
+                if fast { out_b1 = move got } else { out_b0 = move got }
+            }
+        }
+        assert out_b0.len() == 2 && out_b1.len() == 2
+        assert out_b0[0] == 1 && out_b0[1] == 4
+        assert out_b1[0] == 1 && out_b1[1] == 4
+    }
+}
+
+test "drain_range_batch & drain_index_batch: WAL mode with uncheckpointed committed frames" {
+    provide { std.sys.MemFs } {
+        let path = "/dbt_wal_unckpt.db"
+        let wal_path = "/dbt_wal_unckpt.db-wal"
+        {
+            let wdb = api_open_native(path)?
+            assert api_exec(wdb, b"PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE wt(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT); CREATE INDEX wix ON wt(a, b); BEGIN;") == ABI_OK
+            let ins = api_prepare(wdb, b"INSERT INTO wt VALUES(?1, ?2, ?3, ?4)")?
+            for i in 1i64..201i64 {
+                let s = "wal_base_${i}_abcdef"
+                assert abi_bind_int64(ins, 1, i) == ABI_OK
+                assert abi_bind_int64(ins, 2, 0) == ABI_OK
+                assert abi_bind_int64(ins, 3, i) == ABI_OK
+                assert dbt_bind_str(ins, 4, s) == ABI_OK
+                assert call_child(ins, .Step) == ABI_DONE && call_child(ins, .Reset) == ABI_OK
+            }
+            assert api_exec(wdb, b"COMMIT; PRAGMA wal_checkpoint(TRUNCATE);") == ABI_OK
+            // Write uncheckpointed committed WAL frames (inserts, update, delete).
+            assert api_exec(wdb, b"BEGIN;") == ABI_OK
+            for i in 201i64..321i64 {
+                let s = "wal_tail_${i}_xyz123"
+                assert abi_bind_int64(ins, 1, i) == ABI_OK
+                assert abi_bind_int64(ins, 2, 0) == ABI_OK
+                assert abi_bind_int64(ins, 3, i) == ABI_OK
+                assert dbt_bind_str(ins, 4, s) == ABI_OK
+                assert call_child(ins, .Step) == ABI_DONE && call_child(ins, .Reset) == ABI_OK
+            }
+            assert call_child(ins, .Finish) == ABI_OK
+            assert api_exec(wdb, b"UPDATE wt SET c = 'wal_upd_11' WHERE id = 11; DELETE FROM wt WHERE id = 21; COMMIT;") == ABI_OK
+            assert close_handle_inner(wdb, .Keep) == ABI_OK
+        }
+        assert std.sys.Fs.stat(wal_path)?.len > 32
+        {
+            let rdb = api_open_native(path)?
+            assert api_exec(rdb, b"PRAGMA wal_autocheckpoint=0; BEGIN;") == ABI_OK
+            // drain_range_batch parity over uncheckpointed WAL frames (fast_paths=0 warms pages into memo).
+            dbt_assert_parity(rdb, b"SELECT c, b FROM wt", 2, true)?
+            dbt_assert_parity(rdb, b"SELECT id, c, b FROM wt WHERE id BETWEEN 5 AND 300", 3, true)?
+            // drain_index_batch parity over uncheckpointed WAL frames.
+            assert api_exec(rdb, b"PRAGMA bsqlite_fast_paths = 1;") == ABI_OK
+            let si = api_prepare(rdb, b"SELECT id, c FROM wt WHERE a = ?1 AND b BETWEEN ?2 AND ?3")?
+            assert abi_bind_int64(si, 1, 0) == ABI_OK
+            assert abi_bind_int64(si, 2, 5) == ABI_OK
+            assert abi_bind_int64(si, 3, 300) == ABI_OK
+            let _ = dbt_step_all(si, 2)?
+            assert call_child(si, .Reset) == ABI_OK
+            let drained_idx = 0u64
+            let (r1, h1) = dbt_drain_all(si, 2, 64, 4096, mut drained_idx)?
+            assert call_child(si, .Finish) == ABI_OK
+            assert api_exec(rdb, b"PRAGMA bsqlite_fast_paths = 0;") == ABI_OK
+            let si0 = api_prepare(rdb, b"SELECT id, c FROM wt WHERE a = ?1 AND b BETWEEN ?2 AND ?3")?
+            assert abi_bind_int64(si0, 1, 0) == ABI_OK
+            assert abi_bind_int64(si0, 2, 5) == ABI_OK
+            assert abi_bind_int64(si0, 3, 300) == ABI_OK
+            let (r0, h0) = dbt_step_all(si0, 2)?
+            assert call_child(si0, .Finish) == ABI_OK
+            assert r1 == r0 && h1 == h0 && drained_idx > 100
+            assert api_exec(rdb, b"COMMIT;") == ABI_OK
+            assert std.sys.Fs.stat(wal_path)?.len > 32
+            assert close_handle(rdb) == ABI_OK
+        }
+        assert !std.sys.Fs.exists(wal_path)?
+    }
+}
+
+priv fn dbt_read_u16_be(img: [u8], off: u64) -> u64 {
+    (img[off].to_u64() << 8) | img[off + 1].to_u64()
+}
+
+priv fn dbt_read_u32_be(img: [u8], off: u64) -> u32 {
+    (img[off].to_u32() << 24) | (img[off + 1].to_u32() << 16) |
+        (img[off + 2].to_u32() << 8) | img[off + 3].to_u32()
+}
+
+priv fn dbt_build_two_leaf_img(nrows: i64) -> (Vec<u8>, u32, u32, u32, u64, u64) needs { std.sys.Fs } fails { Error } {
+    let db = api_open()?
+    assert api_exec(db, b"PRAGMA page_size=4096; CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT); BEGIN;") == ABI_OK
+    let ins = api_prepare(db, b"INSERT INTO t VALUES(?1, ?2)")?
+    let pad = Vec.filled(55u64, 'a')
+    for i in 1i64..(nrows + 1) {
+        assert abi_bind_int64(ins, 1, i) == ABI_OK
+        assert abi_bind(ins, 2, .Text(pad.view_of())) == ABI_OK
+        assert call_child(ins, .Step) == ABI_DONE && call_child(ins, .Reset) == ABI_OK
+    }
+    assert call_child(ins, .Finish) == ABI_OK
+    assert api_exec(db, b"COMMIT;") == ABI_OK
+    let needed = 0u64
+    let empty: [u8; 0] = []
+    assert call_parent(db, .Export, [], mut empty, mut needed) == ABI_OK && needed >= 16384
+    let img: Vec<u8> = Vec.filled(needed, 0u8)
+    assert call_parent(db, .Export, [], mut img.view_of_mut(), mut needed) == ABI_OK
+    assert close_handle(db) == ABI_OK
+    let npages = (needed / 4096).to_u32()
+    let root_pg = 0u32
+    let pg = 2u32
+    while pg <= npages {
+        if img[(pg - 1).to_u64() * 4096] == PAGE_INTERIOR_TABLE {
+            root_pg = pg
+            break
+        }
+        pg += 1
+    }
+    assert root_pg >= 2
+    let roff = (root_pg - 1).to_u64() * 4096
+    let rcnt = dbt_read_u16_be(img.view_of(), roff + 3)
+    assert rcnt == 1
+    let cptr = dbt_read_u16_be(img.view_of(), roff + 12)
+    let l0_pg = dbt_read_u32_be(img.view_of(), roff + cptr)
+    let l1_pg = dbt_read_u32_be(img.view_of(), roff + 8)
+    assert l0_pg >= 2 && l1_pg >= 2 && l0_pg != l1_pg
+    let l0_off = (l0_pg - 1).to_u64() * 4096
+    let l1_off = (l1_pg - 1).to_u64() * 4096
+    assert img[l0_off] == PAGE_LEAF_TABLE && img[l1_off] == PAGE_LEAF_TABLE
+    let n0 = dbt_read_u16_be(img.view_of(), l0_off + 3)
+    let n1 = dbt_read_u16_be(img.view_of(), l1_off + 3)
+    assert n0 >= 10 && n0 <= 125 && n1 >= 10 && n0 + n1 == nrows.to_u64()
+    (move img, root_pg, l0_pg, l1_pg, n0, n1)
+}
+
+priv fn dbt_warm_pooled_unchecked(db: u64, pgno: u32) needs { std.sys.Fs } fails { Error } {
+    let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+    let res = try fetch(mut held.data[0].db.session.pager, PageId { raw: pgno }, .Current, .Scan)
+    let ok = match res {
+        .Ok(tk) => (tk.tag.version is .Main) && (cached_seek_layout(held.data[0].db.session.pager.pool, tk) is .None),
+        .Err(_) => false,
+    }
+    put_db(move held)
+    assert ok
+}
+
+priv fn dbt_pager_stats(db: u64) -> (u64, u32, u64) fails { Error } {
+    let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+    defer put_db(move held)
+    let lm = held.data[0].db.session.pager.memo.leaf
+    (held.data[0].db.session.pager.requests, lm.page, lm.gen)
+}
+
+priv fn dbt_set_requests(db: u64, val: u64) fails { Error } {
+    let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+    defer put_db(move held)
+    held.data[0].db.session.pager.requests = val
+}
+
+test "drain_range_batch: bounded pooled leaf without cached SeekLayout falls back cleanly" {
+    provide { std.sys.MemFs } {
+        let (img, _, l0_pg, l1_pg, n0, n1) = dbt_build_two_leaf_img(80)?
+        // Swap the last two cell pointers on leaf 2 so page_layout and leading cells are valid
+        // while verify_seek_page_local / seek_layout rejects the out-of-order tail with Corrupt.
+        let l1_off = (l1_pg - 1).to_u64() * 4096
+        let p_a = l1_off + 8 + (n1 - 2) * 2
+        let p_b = l1_off + 8 + (n1 - 1) * 2
+        let a0 = img[p_a]
+        let a1 = img[p_a + 1]
+        img[p_a] = img[p_b]
+        img[p_a + 1] = img[p_b + 1]
+        img[p_b] = a0
+        img[p_b + 1] = a1
+        let path = "/dbt_r3_b1_unverified_leaf.db"
+        std.sys.Fs.write(path, img)?
+        // Upper bound stays strictly before the swapped tail; only seek_layout catches it.
+        let hi = (n0 + 2).to_i64()
+
+        // Reference: single-step with fast_paths = 1 yields leaf 1 (n0 rows) then ABI_CORRUPT.
+        let ref_rows = 0u64
+        let ref_rc = 0i32
+        {
+            let db = dbt_open_ro(path)?
+            assert api_exec(db, b"PRAGMA bsqlite_fast_paths = 1; BEGIN;") == ABI_OK
+            let cnt = api_prepare(db, b"SELECT COUNT(*) FROM t")?
+            assert call_child(cnt, .Step) == ABI_ROW && dbt_col_int(cnt, 0)? == 80
+            assert call_child(cnt, .Finish) == ABI_OK
+            dbt_warm_pooled_unchecked(db, l1_pg)?
+            let st = api_prepare(db, b"SELECT id, s FROM t WHERE id >= 1 AND id <= ?1")?
+            assert abi_bind_int64(st, 1, hi) == ABI_OK
+            loop {
+                let rc = call_child(st, .Step)
+                if rc == ABI_ROW {
+                    ref_rows += 1
+                    continue
+                }
+                ref_rc = rc
+                break
+            }
+            let _ = call_child(st, .Finish)
+            assert api_exec(db, b"COMMIT;") == ABI_OK
+            assert close_handle(db) == ABI_OK
+        }
+        assert ref_rows == n0 && ref_rc == ABI_CORRUPT
+
+        // Drain with fast_paths = 1 and l1_pg pooled without cached SeekLayout: must NOT emit
+        // rows from l1_pg or increment p.requests when rejecting it, and must fail identically.
+        {
+            let db = dbt_open_ro(path)?
+            assert api_exec(db, b"PRAGMA bsqlite_fast_paths = 1; BEGIN;") == ABI_OK
+            let cnt = api_prepare(db, b"SELECT COUNT(*) FROM t")?
+            assert call_child(cnt, .Step) == ABI_ROW && dbt_col_int(cnt, 0)? == 80
+            assert call_child(cnt, .Finish) == ABI_OK
+            dbt_warm_pooled_unchecked(db, l0_pg)?
+            dbt_warm_pooled_unchecked(db, l1_pg)?
+            let st = api_prepare(db, b"SELECT id, s FROM t WHERE id >= 1 AND id <= ?1")?
+            assert abi_bind_int64(st, 1, hi) == ABI_OK
+            assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+            assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+            let tags: Vec<u8> = Vec.filled(129 * 2, 0u8)
+            let vals: Vec<u64> = Vec.filled(129 * 2, 0u64)
+            let bytes: Vec<u8> = Vec.filled(16384, 0u8)
+            let empty: [u8; 0] = []
+            let out_rows = 0u32
+            let out_bytes = 0u32
+            let out_status = 0i32
+            let (req_before, _, _) = dbt_pager_stats(db)?
+            assert drain_child(st, 2, 128, 0, mut tags.view_of_mut(), mut vals.view_of_mut(), mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+            let (req_after, _, _) = dbt_pager_stats(db)?
+            // Only the remaining (n0 - 2) rows of leaf 1 are emitted; leaf 2 is not popped or charged.
+            assert out_rows.to_u64() == n0 - 2
+            assert out_status == DRAIN_RANGE_ROWS_STEP_NEXT
+            assert req_after == req_before
+            assert drain_child(st, 2, 0, out_rows, mut tags.view_of_mut(), mut vals.view_of_mut(), mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+            // Verify l1_pg is still pending and unverified right before stepping fails with Corrupt.
+            {
+                let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+                let plen = held.data[0].db.session.frame[0].walk.pending.len()
+                let top_pg = if plen == 1 { held.data[0].db.session.frame[0].walk.pending[0].pgno } else { 0u32 }
+                put_db(move held)
+                assert plen == 1 && top_pg == l1_pg
+            }
+            assert call_child(st, .Step) == ABI_CORRUPT
+            let _ = call_child(st, .Finish)
+            assert api_exec(db, b"COMMIT;") == ABI_OK
+            assert close_handle(db) == ABI_OK
+        }
+    }
+}
+
+test "drain_range_batch: partial rewind preserves traversal on unchanged snapshot and re-seeks on DML" {
+    provide { std.sys.MemFs } {
+        // Case A: adjacent leaves [1..n0] and [n0..80] with malformed divider (n0 - 1).
+        let (img, root_pg, l0_pg, l1_pg, n0, _) = dbt_build_two_leaf_img(80)?
+        let roff = (root_pg - 1).to_u64() * 4096
+        let cptr = dbt_read_u16_be(img.view_of(), roff + 12)
+        assert img[roff + cptr + 4] == n0.to_u8()
+        img[roff + cptr + 4] = (n0 - 1).to_u8()
+        let l1_off = (l1_pg - 1).to_u64() * 4096
+        let l1_c0 = dbt_read_u16_be(img.view_of(), l1_off + 8)
+        assert img[l1_off + l1_c0] < 0x80 && img[l1_off + l1_c0 + 1] == (n0 + 1).to_u8()
+        img[l1_off + l1_c0 + 1] = n0.to_u8()
+        let path = "/dbt_r3_b2_dup_boundary.db"
+        std.sys.Fs.write(path, img)?
+
+        let tags: Vec<u8> = Vec.filled(129 * 2, 0u8)
+        let vals: Vec<u64> = Vec.filled(129 * 2, 0u64)
+        let bytes: Vec<u8> = Vec.filled(16384, 0u8)
+        let empty: [u8; 0] = []
+        let out_rows = 0u32
+        let out_bytes = 0u32
+        let out_status = 0i32
+
+        // Reference single-step: yields 1..n0 then ABI_CORRUPT at leaf 2's duplicate n0.
+        {
+            let db = dbt_open_ro(path)?
+            assert api_exec(db, b"PRAGMA bsqlite_fast_paths = 1; BEGIN;") == ABI_OK
+            let st = api_prepare(db, b"SELECT id, s FROM t")?
+            let seen = 0i64
+            loop {
+                let rc = call_child(st, .Step)
+                if rc == ABI_ROW {
+                    seen += 1
+                    assert dbt_col_int(st, 0)? == seen
+                    continue
+                }
+                assert rc == ABI_CORRUPT && seen.to_u64() == n0
+                break
+            }
+            let _ = call_child(st, .Finish)
+            assert api_exec(db, b"COMMIT;") == ABI_OK
+            assert close_handle(db) == ABI_OK
+        }
+
+        // Partial consume through (n0 - 1) on unchanged snapshot (both .Window and .Pooled):
+        // must keep traversal on leaf 1, emit n0, then report ABI_CORRUPT on leaf 2.
+        for warm_pool in [false, true] {
+            for mode in 0u64..3u64 {
+                let db = dbt_open_ro(path)?
+                assert api_exec(db, b"PRAGMA bsqlite_fast_paths = 1; BEGIN;") == ABI_OK
+                let cnt = api_prepare(db, b"SELECT COUNT(*) FROM t")?
+                assert call_child(cnt, .Step) == ABI_ROW && dbt_col_int(cnt, 0)? == 80
+                assert call_child(cnt, .Finish) == ABI_OK
+                if warm_pool {
+                    dbt_warm_pooled_unchecked(db, l0_pg)?
+                    dbt_warm_pooled_unchecked(db, l1_pg)?
+                }
+                let st = api_prepare(db, b"SELECT id, s FROM t")?
+                assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW && dbt_col_int(st, 0)? == 1
+                assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW && dbt_col_int(st, 0)? == 2
+                assert drain_child(st, 2, 128, 0, mut tags.view_of_mut(), mut vals.view_of_mut(), mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+                assert out_rows.to_u64() == n0 - 2 && out_status == DRAIN_RANGE_ROWS_STEP_NEXT
+                let want_next = if mode == 0 {
+                    3i64
+                } else if mode == 1 {
+                    let adv = (n0 - 3).to_u32() // consumes 3..(n0 - 1), leaving row n0 unconsumed
+                    assert drain_child(st, 2, 0, adv, mut tags.view_of_mut(), mut vals.view_of_mut(), mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+                    n0.to_i64()
+                } else {
+                    let adv = (n0 - 2).to_u32() // exact boundary of leaf 2
+                    assert drain_child(st, 2, 0, adv, mut tags.view_of_mut(), mut vals.view_of_mut(), mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+                    (n0 + 1).to_i64()
+                }
+                while want_next <= n0.to_i64() {
+                    assert call_child(st, .Step) == ABI_ROW
+                    assert dbt_col_int(st, 0)? == want_next
+                    want_next += 1
+                }
+                assert call_child(st, .Step) == ABI_CORRUPT
+                let _ = call_child(st, .Finish)
+                assert api_exec(db, b"COMMIT;") == ABI_OK
+                assert close_handle(db) == ABI_OK
+            }
+        }
+
+        // Case B: valid multi-leaf table (200 rows minus 15 and 115) -- unchanged-snapshot partial
+        // consume (adv=5 and adv=0) undoes popped-leaf request counts and preserves exact order;
+        // same-connection INSERT still triggers re-seek and surfaces newly inserted rows.
+        let vpath = "/dbt_r3_b2_valid_multi.db"
+        {
+            let wdb = api_open_native(vpath)?
+            assert api_exec(wdb, b"PRAGMA page_size=4096; CREATE TABLE v(id INTEGER PRIMARY KEY, s TEXT); BEGIN;") == ABI_OK
+            let ins = api_prepare(wdb, b"INSERT INTO v VALUES(?1, ?2)")?
+            let pad = Vec.filled(55u64, 'b')
+            for i in 1i64..201i64 {
+                if i == 15 || i == 115 { continue }
+                assert abi_bind_int64(ins, 1, i) == ABI_OK
+                assert abi_bind(ins, 2, .Text(pad.view_of())) == ABI_OK
+                assert call_child(ins, .Step) == ABI_DONE && call_child(ins, .Reset) == ABI_OK
+            }
+            assert call_child(ins, .Finish) == ABI_OK
+            assert api_exec(wdb, b"COMMIT;") == ABI_OK
+            assert close_handle(wdb) == ABI_OK
+        }
+        for adv in [0u32, 5u32] {
+            let rdb = dbt_open_ro(vpath)?
+            assert api_exec(rdb, b"PRAGMA bsqlite_fast_paths = 1; BEGIN;") == ABI_OK
+            let warm = api_prepare(rdb, b"SELECT id FROM v WHERE id = ?1")?
+            for pid in [1i64, 30, 60, 90, 120, 150, 180] {
+                assert abi_bind_int64(warm, 1, pid) == ABI_OK
+                assert call_child(warm, .Step) == ABI_ROW && call_child(warm, .Reset) == ABI_OK
+            }
+            assert call_child(warm, .Finish) == ABI_OK
+            let st = api_prepare(rdb, b"SELECT id, s FROM v")?
+            assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+            assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+            let (req0, _, _) = dbt_pager_stats(rdb)?
+            assert drain_child(st, 2, 129, 0, mut tags.view_of_mut(), mut vals.view_of_mut(), mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+            assert out_rows == 129
+            let (req1, _, _) = dbt_pager_stats(rdb)?
+            assert req1 > req0
+            if adv > 0 {
+                assert drain_child(st, 2, 0, adv, mut tags.view_of_mut(), mut vals.view_of_mut(), mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+            }
+            assert call_child(st, .Step) == ABI_ROW
+            let first = dbt_col_int(st, 0)?
+            assert first == (3 + adv).to_i64()
+            let (req2, _, _) = dbt_pager_stats(rdb)?
+            assert req2 == req0
+            let prev = first
+            let total = 2u64 + adv.to_u64() + 1u64
+            while call_child(st, .Step) == ABI_ROW {
+                let id = dbt_col_int(st, 0)?
+                assert id > prev && id != 15 && id != 115
+                prev = id
+                total += 1
+            }
+            assert total == 198 && prev == 200
+            assert call_child(st, .Finish) == ABI_OK
+            assert api_exec(rdb, b"COMMIT;") == ABI_OK
+            assert close_handle(rdb) == ABI_OK
+        }
+        // Same-connection INSERT after multi-leaf drain + partial consume (adv = 5 and adv = 0).
+        for adv in [0u32, 5u32] {
+            let wdb = api_open_native(vpath)?
+            assert api_exec(wdb, b"PRAGMA bsqlite_fast_paths = 1; BEGIN;") == ABI_OK
+            let warm = api_prepare(wdb, b"SELECT id FROM v WHERE id = ?1")?
+            for pid in [1i64, 30, 60, 90, 120, 150, 180] {
+                assert abi_bind_int64(warm, 1, pid) == ABI_OK
+                assert call_child(warm, .Step) == ABI_ROW && call_child(warm, .Reset) == ABI_OK
+            }
+            assert call_child(warm, .Finish) == ABI_OK
+            let st = api_prepare(wdb, b"SELECT id, s FROM v")?
+            assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+            assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+            assert drain_child(st, 2, 129, 0, mut tags.view_of_mut(), mut vals.view_of_mut(), mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+            assert out_rows == 129
+            if adv > 0 {
+                assert drain_child(st, 2, 0, adv, mut tags.view_of_mut(), mut vals.view_of_mut(), mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+            }
+            assert api_exec(wdb, b"INSERT INTO v VALUES(15, 'ins15'), (115, 'ins115');") == ABI_OK
+            let saw15 = false
+            let saw115 = false
+            let prev = (2 + adv).to_i64()
+            while call_child(st, .Step) == ABI_ROW {
+                let id = dbt_col_int(st, 0)?
+                assert id > prev
+                if id == 15 { saw15 = true }
+                if id == 115 { saw115 = true }
+                prev = id
+            }
+            assert saw15 && saw115 && prev == 200
+            assert call_child(st, .Finish) == ABI_OK
+            assert api_exec(wdb, b"ROLLBACK;") == ABI_OK
+            assert close_handle(wdb) == ABI_OK
+        }
+    }
+}
+
+test "drain_index_batch: rejected phase B lookup rolls back speculative request and leaf memo" {
+    provide { std.sys.MemFs } {
+        let path = "/dbt_r3_b3_idx_rb.db"
+        {
+            let wdb = api_open_native(path)?
+            assert api_exec(wdb, b"PRAGMA page_size=4096; CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT); CREATE INDEX ix ON t(a, b); BEGIN;") == ABI_OK
+            let ins = api_prepare(wdb, b"INSERT INTO t VALUES(?1, ?2, ?3, ?4)")?
+            let big = Vec.filled(6000u64, 'Z')
+            for i in 1i64..21i64 {
+                assert abi_bind_int64(ins, 1, i) == ABI_OK
+                assert abi_bind_int64(ins, 2, 0) == ABI_OK
+                assert abi_bind_int64(ins, 3, i) == ABI_OK
+                if i == 5 {
+                    assert abi_bind(ins, 4, .Text(big.view_of())) == ABI_OK
+                } else {
+                    assert abi_bind(ins, 4, .Text(b"short_row_val")) == ABI_OK
+                }
+                assert call_child(ins, .Step) == ABI_DONE && call_child(ins, .Reset) == ABI_OK
+            }
+            let pad = Vec.filled(55u64, 'q')
+            for i in 101i64..221i64 {
+                assert abi_bind_int64(ins, 1, i) == ABI_OK
+                assert abi_bind_int64(ins, 2, 1) == ABI_OK
+                assert abi_bind_int64(ins, 3, i) == ABI_OK
+                assert abi_bind(ins, 4, .Text(pad.view_of())) == ABI_OK
+                assert call_child(ins, .Step) == ABI_DONE && call_child(ins, .Reset) == ABI_OK
+            }
+            assert call_child(ins, .Finish) == ABI_OK
+            assert api_exec(wdb, b"COMMIT;") == ABI_OK
+            assert close_handle(wdb) == ABI_OK
+        }
+
+        let tags: Vec<u8> = Vec.filled(129 * 2, 0u8)
+        let vals: Vec<u64> = Vec.filled(129 * 2, 0u64)
+        let bytes: Vec<u8> = Vec.filled(8192, 0u8)
+        let empty: [u8; 0] = []
+        let out_rows = 0u32
+        let out_bytes = 0u32
+        let out_status = 0i32
+
+        let db = dbt_open_ro(path)?
+        assert api_exec(db, b"PRAGMA bsqlite_fast_paths = 1; BEGIN;") == ABI_OK
+        let warm = api_prepare(db, b"SELECT id, c FROM t WHERE a = 0 AND b BETWEEN 1 AND 20")?
+        let _ = dbt_step_all(warm, 2)?
+        assert call_child(warm, .Finish) == ABI_OK
+
+        // Measure exact single-step request cost for rows 3 and 4 after stepping 1 and 2.
+        let ref_st = api_prepare(db, b"SELECT id, c FROM t WHERE a = ?1 AND b BETWEEN ?2 AND ?3")?
+        assert abi_bind_int64(ref_st, 1, 0) == ABI_OK
+        assert abi_bind_int64(ref_st, 2, 1) == ABI_OK
+        assert abi_bind_int64(ref_st, 3, 20) == ABI_OK
+        assert call_child(ref_st, .Step) == ABI_ROW && call_child(ref_st, .Step) == ABI_ROW
+        let (r_ref0, _, _) = dbt_pager_stats(db)?
+        assert call_child(ref_st, .Step) == ABI_ROW // 3
+        let (r_ref1, _, _) = dbt_pager_stats(db)?
+        assert call_child(ref_st, .Step) == ABI_ROW // 4
+        let (r_ref2, _, _) = dbt_pager_stats(db)?
+        let cost_3 = r_ref1 - r_ref0
+        let cost_34 = r_ref2 - r_ref0
+        assert call_child(ref_st, .Finish) == ABI_OK
+
+        // 3a. NEED_BYTES (bytes.len == 0) via seek_resident_rowid: rollback both requests and leaf memo.
+        let st = api_prepare(db, b"SELECT id, c FROM t WHERE a = ?1 AND b BETWEEN ?2 AND ?3")?
+        assert abi_bind_int64(st, 1, 0) == ABI_OK
+        assert abi_bind_int64(st, 2, 1) == ABI_OK
+        assert abi_bind_int64(st, 3, 20) == ABI_OK
+        assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+        assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+        // Clear leaf memo so row 3 traverses root -> leaf and would overwrite memo.leaf if unrolled.
+        {
+            let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+            defer put_db(move held)
+            held.data[0].db.session.pager.memo.leaf.page = 0
+            held.data[0].db.session.pager.memo.leaf.gen = 0
+        }
+        let (req0, lmp0, lmg0) = dbt_pager_stats(db)?
+        assert drain_child(st, 2, 16, 0, mut tags.view_of_mut(), mut vals.view_of_mut(), mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 0 && out_status == DRAIN_NEED_BYTES
+        let (req0_a, lmp0_a, lmg0_a) = dbt_pager_stats(db)?
+        assert req0_a == req0 && lmp0_a == lmp0 && lmg0_a == lmg0
+
+        // 3b. DRAIN_ROW_FULL on last_leaf cache hit (row 3 fits in 20B, row 4 does not).
+        assert call_child(st, .Reset) == ABI_OK
+        assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+        assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+        let (req_f0, _, _) = dbt_pager_stats(db)?
+        assert drain_child(st, 2, 16, 0, mut tags.view_of_mut(), mut vals.view_of_mut(), mut bytes.slice_mut(0, 20), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 1 && out_status == DRAIN_RANGE_ROWS && vals[0] == 3
+        let (req_f1, _, _) = dbt_pager_stats(db)?
+        assert req_f1 - req_f0 == cost_3
+        assert drain_child(st, 2, 0, 1, mut tags.view_of_mut(), mut vals.view_of_mut(), mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+
+        // 3c. Overflow at row 5 after emitting row 4 (via cache hit when same leaf) AND directly
+        //     right before row 5 (via seek_resident_rowid with last_leaf = None).
+        assert call_child(st, .Reset) == ABI_OK
+        assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+        assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+        let saved_req = dbt_pager_stats(db)?.0
+        dbt_set_requests(db, std.u64.MAX - cost_34 - 1)?
+        assert drain_child(st, 2, 16, 0, mut tags.view_of_mut(), mut vals.view_of_mut(), mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 2 && out_status == DRAIN_RANGE_ROWS_STEP_NEXT && vals[0] == 3 && vals[2] == 4
+        // Exactly 1 request must remain (row 5's speculative lookup rolled back; not MAX).
+        assert dbt_pager_stats(db)?.0 == std.u64.MAX - 1
+        assert drain_child(st, 2, 0, 2, mut tags.view_of_mut(), mut vals.view_of_mut(), mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        // Drain again parked directly on overflow row 5 (last_leaf = None): must stay at MAX - 1.
+        assert drain_child(st, 2, 16, 0, mut tags.view_of_mut(), mut vals.view_of_mut(), mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 0 && out_status == DRAIN_FALLBACK_KEEP
+        assert dbt_pager_stats(db)?.0 == std.u64.MAX - 1
+        dbt_set_requests(db, saved_req)?
+        assert call_child(st, .Step) == ABI_ROW && dbt_col_int(st, 0)? == 5
+        assert call_child(st, .Finish) == ABI_OK
+
+        // 3d. Non-resident descendant in seek_resident_rowid: evict table leaf covering id = 103
+        //     after warming index + a=1 table leaves, confirm 0 speculative requests when bailing.
+        let warm1 = api_prepare(db, b"SELECT id, c FROM t WHERE a = 1 AND b BETWEEN 101 AND 220")?
+        let _ = dbt_step_all(warm1, 2)?
+        assert call_child(warm1, .Finish) == ABI_OK
+        let st1 = api_prepare(db, b"SELECT id, c FROM t WHERE a = ?1 AND b BETWEEN ?2 AND ?3")?
+        assert abi_bind_int64(st1, 1, 1) == ABI_OK
+        assert abi_bind_int64(st1, 2, 101) == ABI_OK
+        assert abi_bind_int64(st1, 3, 120) == ABI_OK
+        assert provide { FixedClockLayer } { step_child_live(st1) } == ABI_ROW && dbt_col_int(st1, 0)? == 101
+        assert provide { FixedClockLayer } { step_child_live(st1) } == ABI_ROW && dbt_col_int(st1, 0)? == 102
+        {
+            let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+            let lm = held.data[0].db.session.pager.memo.leaf
+            let ok_lm = lm.page >= 2 && lm.low <= 103 && 103 <= lm.high
+            let ev_ok = if ok_lm {
+                (try evict(mut held.data[0].db.session.pager, FrameId { raw: lm.slot })) is .Ok
+            } else { false }
+            held.data[0].db.session.pager.memo.leaf.page = 0
+            held.data[0].db.session.pager.memo.leaf.gen = 0
+            put_db(move held)
+            assert ok_lm && ev_ok
+        }
+        let (req_nr0, lmp_nr0, lmg_nr0) = dbt_pager_stats(db)?
+        assert drain_child(st1, 2, 16, 0, mut tags.view_of_mut(), mut vals.view_of_mut(), mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows == 0 && out_status == DRAIN_FALLBACK_KEEP
+        let (req_nr1, lmp_nr1, lmg_nr1) = dbt_pager_stats(db)?
+        assert req_nr1 == req_nr0 && lmp_nr1 == lmp_nr0 && lmg_nr1 == lmg_nr0
+        assert call_child(st1, .Finish) == ABI_OK
+        assert api_exec(db, b"COMMIT;") == ABI_OK
+        assert close_handle(db) == ABI_OK
+
+        // 3e. Malformed record at row 5 near p.requests = u64::MAX: exact error-ordering parity
+        //     between single-step and drain (ResourceLimit when 0 left, ABI_UNSUPPORTED when 1 left).
+        let cpath = "/dbt_r3_b3_idx_corrupt.db"
+        {
+            let mdb = api_open()?
+            assert api_exec(mdb, b"PRAGMA page_size=4096; CREATE TABLE k(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT); CREATE INDEX kix ON k(a, b); BEGIN;") == ABI_OK
+            let ins = api_prepare(mdb, b"INSERT INTO k VALUES(?1, 0, ?1, 'short_ok_1234')")?
+            for i in 1i64..15i64 {
+                assert abi_bind_int64(ins, 1, i) == ABI_OK
+                assert call_child(ins, .Step) == ABI_DONE && call_child(ins, .Reset) == ABI_OK
+            }
+            assert call_child(ins, .Finish) == ABI_OK
+            assert api_exec(mdb, b"COMMIT;") == ABI_OK
+            let needed = 0u64
+            assert call_parent(mdb, .Export, [], mut empty, mut needed) == ABI_OK && needed >= 8192
+            let cimg: Vec<u8> = Vec.filled(needed, 0u8)
+            assert call_parent(mdb, .Export, [], mut cimg.view_of_mut(), mut needed) == ABI_OK
+            assert close_handle(mdb) == ABI_OK
+            // Page 2 is table k's single leaf; corrupt cell 4 (rowid 5) column c serial type to 10.
+            let p2 = 4096u64
+            assert cimg[p2] == PAGE_LEAF_TABLE
+            let off = p2 + dbt_read_u16_be(cimg.view_of(), p2 + 8 + 4 * 2)
+            // [total<128][rowid=5][hdr_len=5][0][8 (a=0)][1 (b=5)][serial_c]
+            assert cimg[off + 1] == 5u8 && cimg[off + 2] == 5u8
+            cimg[off + 6] = 10u8
+            std.sys.Fs.write(cpath, cimg)?
+        }
+        for spare in [0u64, 1u64] {
+            let ref_rc = 0i32
+            let drn_rc = 0i32
+            for use_drain in [false, true] {
+                let cdb = dbt_open_ro(cpath)?
+                assert api_exec(cdb, b"PRAGMA bsqlite_fast_paths = 1; BEGIN;") == ABI_OK
+                let w = api_prepare(cdb, b"SELECT id FROM k WHERE a = 0 AND b BETWEEN 1 AND 14")?
+                let _ = dbt_step_all(w, 1)?
+                assert call_child(w, .Finish) == ABI_OK
+                let s = api_prepare(cdb, b"SELECT id, c FROM k WHERE a = ?1 AND b BETWEEN ?2 AND ?3")?
+                assert abi_bind_int64(s, 1, 0) == ABI_OK
+                assert abi_bind_int64(s, 2, 1) == ABI_OK
+                assert abi_bind_int64(s, 3, 14) == ABI_OK
+                assert provide { FixedClockLayer } { step_child_live(s) } == ABI_ROW
+                assert provide { FixedClockLayer } { step_child_live(s) } == ABI_ROW
+                let (rq_base, _, _) = dbt_pager_stats(cdb)?
+                // Rows 3 and 4 each cost 1 request on the single memoized leaf, plus spare.
+                dbt_set_requests(cdb, std.u64.MAX - 2 - spare)?
+                if use_drain {
+                    assert drain_child(s, 2, 16, 0, mut tags.view_of_mut(), mut vals.view_of_mut(), mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+                    assert out_rows == 2 && out_status == DRAIN_RANGE_ROWS_STEP_NEXT
+                    assert dbt_pager_stats(cdb)?.0 == std.u64.MAX - spare
+                    assert drain_child(s, 2, 0, 2, mut tags.view_of_mut(), mut vals.view_of_mut(), mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+                    drn_rc = call_child(s, .Step)
+                } else {
+                    assert call_child(s, .Step) == ABI_ROW
+                    assert call_child(s, .Step) == ABI_ROW
+                    assert dbt_pager_stats(cdb)?.0 == std.u64.MAX - spare
+                    ref_rc = call_child(s, .Step)
+                }
+                dbt_set_requests(cdb, rq_base)?
+                let _ = call_child(s, .Finish)
+                assert api_exec(cdb, b"COMMIT;") == ABI_OK
+                assert close_handle(cdb) == ABI_OK
+            }
+            let want = if spare == 0 { abi_code(.ResourceLimit) } else { ABI_UNSUPPORTED }
+            assert ref_rc == want && drn_rc == want
+        }
+    }
+}
+priv fn dbt_evict_page(db: u64, pgno: u32) -> bool needs { std.sys.Fs } fails { Error } {
+    let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+    let tag = Tag { page: PageId { raw: pgno }, version: .Main(held.data[0].db.session.pager.snap.main_epoch) }
+    let evicted = match resident(held.data[0].db.session.pager.pool, tag) {
+        .Some(tk) => (try evict(mut held.data[0].db.session.pager, tk.slot)) is .Ok,
+        .None => false,
+    }
+    held.data[0].db.session.pager.io.proof_run = .None
+    put_db(move held)
+    evicted
+}
+
+priv fn dbt_build_three_leaf_img() -> (Vec<u8>, u32, u32, u32, u32, u64, u64, u64) needs { std.sys.Fs } fails { Error } {
+    let db = api_open()?
+    assert api_exec(db, b"PRAGMA page_size=4096; CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT);") == ABI_OK
+    let pad = Vec.filled(80u64, 'a')
+    let empty: [u8; 0] = []
+    let next_id = 1i64
+    let img: Vec<u8> = []
+    let root_pg = 0u32
+    let l0_pg = 0u32
+    let l1_pg = 0u32
+    let l2_pg = 0u32
+    let n0 = 0u64
+    let n1 = 0u64
+    let n2 = 0u64
+    let rounds = 0u64
+    while rounds < 20 {
+        assert api_exec(db, b"BEGIN;") == ABI_OK
+        let ins = api_prepare(db, b"INSERT INTO t VALUES(?1, ?2)")?
+        let batch = if next_id == 1 { 50i64 } else { 10i64 }
+        for _ in 0..batch {
+            assert abi_bind_int64(ins, 1, next_id) == ABI_OK
+            assert abi_bind(ins, 2, .Text(pad.view_of())) == ABI_OK
+            assert call_child(ins, .Step) == ABI_DONE && call_child(ins, .Reset) == ABI_OK
+            next_id += 1
+        }
+        assert call_child(ins, .Finish) == ABI_OK
+        assert api_exec(db, b"COMMIT;") == ABI_OK
+        let needed = 0u64
+        assert call_parent(db, .Export, [], mut empty, mut needed) == ABI_OK
+        img = Vec.filled(needed, 0u8)
+        assert call_parent(db, .Export, [], mut img.view_of_mut(), mut needed) == ABI_OK
+        let npages = (needed / 4096).to_u32()
+        root_pg = 0u32
+        let pg = 2u32
+        while pg <= npages {
+            if img[(pg - 1).to_u64() * 4096] == PAGE_INTERIOR_TABLE {
+                root_pg = pg
+                break
+            }
+            pg += 1
+        }
+        if root_pg >= 2 {
+            let roff = (root_pg - 1).to_u64() * 4096
+            let rcnt = dbt_read_u16_be(img.view_of(), roff + 3)
+            if rcnt == 2 {
+                let p0 = dbt_read_u16_be(img.view_of(), roff + 12)
+                let p1 = dbt_read_u16_be(img.view_of(), roff + 14)
+                l0_pg = dbt_read_u32_be(img.view_of(), roff + p0)
+                l1_pg = dbt_read_u32_be(img.view_of(), roff + p1)
+                l2_pg = dbt_read_u32_be(img.view_of(), roff + 8)
+                n0 = dbt_read_u16_be(img.view_of(), (l0_pg - 1).to_u64() * 4096 + 3)
+                n1 = dbt_read_u16_be(img.view_of(), (l1_pg - 1).to_u64() * 4096 + 3)
+                n2 = dbt_read_u16_be(img.view_of(), (l2_pg - 1).to_u64() * 4096 + 3)
+                if n2 >= 10 { break }
+            }
+        }
+        rounds += 1
+    }
+    assert close_handle(db) == ABI_OK
+    let total = (next_id - 1).to_u64()
+    assert root_pg >= 2 && l0_pg >= 2 && l1_pg >= 2 && l2_pg >= 2
+    assert l0_pg != l1_pg && l1_pg != l2_pg && l0_pg != l2_pg
+    assert n0 >= 10 && n1 >= 10 && n2 >= 10 && n0 + n1 <= 120 && n0 + n1 + n2 == total && total <= 125
+    (move img, root_pg, l0_pg, l1_pg, l2_pg, n0, n1, n2)
+}
+
+test "drain_range_batch: leaf-boundary rewind refunds unconsumed popped leaf on eviction" {
+    provide { std.sys.MemFs } {
+        let (img, _, l0_pg, l1_pg, n0, n1) = dbt_build_two_leaf_img(80)?
+        let path = "/dbt_r4_boundary_2leaf.db"
+        std.sys.Fs.write(path, img)?
+
+        let tags: Vec<u8> = Vec.filled(129 * 2, 0u8)
+        let vals: Vec<u64> = Vec.filled(129 * 2, 0u64)
+        let bytes: Vec<u8> = Vec.filled(16384, 0u8)
+        let empty: [u8; 0] = []
+        let out_rows = 0u32
+        let out_bytes = 0u32
+        let out_status = 0i32
+
+        // (a) Single-step reference vs drain at exact leaf-2 boundary (consumed == seg[1].start_n).
+        // Start at MAX - 1 after 2 steps, evict leaf 2 without changing snapshot, then step row n0 + 1.
+        for mode in 0u64..3u64 {
+            let db = dbt_open_ro(path)?
+            assert api_exec(db, b"PRAGMA bsqlite_fast_paths = 1; BEGIN;") == ABI_OK
+            let warm = api_prepare(db, b"SELECT id FROM t WHERE id = ?1")?
+            for pid in [1i64, (n0 + 1).to_i64()] {
+                assert abi_bind_int64(warm, 1, pid) == ABI_OK
+                assert call_child(warm, .Step) == ABI_ROW && call_child(warm, .Reset) == ABI_OK
+            }
+            assert call_child(warm, .Finish) == ABI_OK
+            let st = api_prepare(db, b"SELECT id, s FROM t")?
+            assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW && dbt_col_int(st, 0)? == 1
+            assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW && dbt_col_int(st, 0)? == 2
+            let saved_req = dbt_pager_stats(db)?.0
+            dbt_set_requests(db, std.u64.MAX - 1)?
+            let mut0 = {
+                let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+                let m = held.data[0].db.session.pager.mutation
+                put_db(move held)
+                m
+            }
+            if mode == 0 {
+                // Ordinary stepping through leaf 1, evict leaf 2, then step leaf 2.
+                for want in 3i64..(n0 + 1).to_i64() {
+                    assert call_child(st, .Step) == ABI_ROW && dbt_col_int(st, 0)? == want
+                }
+                assert dbt_pager_stats(db)?.0 == std.u64.MAX - 1
+                assert dbt_evict_page(db, l1_pg)?
+                assert call_child(st, .Step) == ABI_ROW && dbt_col_int(st, 0)? == (n0 + 1).to_i64()
+                assert dbt_pager_stats(db)?.0 == std.u64.MAX
+            } else {
+                // Drain both leaves, acknowledge exactly n0 - 2 rows (boundary of leaf 2), evict leaf 2.
+                assert drain_child(st, 2, 128, 0, mut tags.view_of_mut(), mut vals.view_of_mut(), mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+                assert out_rows == 78 && dbt_pager_stats(db)?.0 == std.u64.MAX
+                let adv = (n0 - 2).to_u32()
+                assert dbt_evict_page(db, l1_pg)?
+                if mode == 1 {
+                    assert drain_child(st, 2, 0, adv, mut tags.view_of_mut(), mut vals.view_of_mut(), mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+                    assert call_child(st, .Step) == ABI_ROW && dbt_col_int(st, 0)? == (n0 + 1).to_i64()
+                    assert dbt_pager_stats(db)?.0 == std.u64.MAX
+                } else {
+                    // Refill drain directly with adv = n0 - 2 after eviction: refunds leaf 2 and bails cleanly.
+                    assert drain_child(st, 2, 128, adv, mut tags.view_of_mut(), mut vals.view_of_mut(), mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+                    assert out_rows == 0 && out_status == DRAIN_FALLBACK_KEEP
+                    assert dbt_pager_stats(db)?.0 == std.u64.MAX - 1
+                    {
+                        let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+                        let leaf_none = held.data[0].db.session.frame[0].leaf is .None
+                        let plen = held.data[0].db.session.frame[0].walk.pending.len()
+                        let top_pg = if plen == 1 { held.data[0].db.session.frame[0].walk.pending[0].pgno } else { 0u32 }
+                        put_db(move held)
+                        assert leaf_none && plen == 1 && top_pg == l1_pg
+                    }
+                    assert call_child(st, .Step) == ABI_ROW && dbt_col_int(st, 0)? == (n0 + 1).to_i64()
+                    assert dbt_pager_stats(db)?.0 == std.u64.MAX
+                }
+            }
+            let mut1 = {
+                let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+                let m = held.data[0].db.session.pager.mutation
+                put_db(move held)
+                m
+            }
+            assert mut1 == mut0
+            dbt_set_requests(db, saved_req)?
+            for want in (n0 + 2).to_i64()..81i64 {
+                assert call_child(st, .Step) == ABI_ROW && dbt_col_int(st, 0)? == want
+            }
+            assert call_child(st, .Step) == ABI_DONE
+            assert call_child(st, .Finish) == ABI_OK
+            assert api_exec(db, b"COMMIT;") == ABI_OK
+            assert close_handle(db) == ABI_OK
+        }
+
+        // (b) consumed == 0 when the batch starts by popping leaf 2:
+        // mode 0: initial leaf is .None after stepping n0 rows, then Step directly after eviction.
+        // mode 1: initial leaf is .None after stepping n0 rows, then refill drain before Step.
+        // mode 2: initial leaf is .Some(l0) with at == l0.end; evict both l0 and l1 before Step.
+        for mode in 0u64..3u64 {
+            let db = dbt_open_ro(path)?
+            assert api_exec(db, b"PRAGMA bsqlite_fast_paths = 1; BEGIN;") == ABI_OK
+            let warm = api_prepare(db, b"SELECT id FROM t WHERE id = ?1")?
+            for pid in [1i64, (n0 + 1).to_i64()] {
+                assert abi_bind_int64(warm, 1, pid) == ABI_OK
+                assert call_child(warm, .Step) == ABI_ROW && call_child(warm, .Reset) == ABI_OK
+            }
+            assert call_child(warm, .Finish) == ABI_OK
+            let st = api_prepare(db, b"SELECT id, s FROM t")?
+            for want in 1i64..n0.to_i64() {
+                assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW && dbt_col_int(st, 0)? == want
+            }
+            let saved_l0 = {
+                let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+                let lf = held.data[0].db.session.frame[0].leaf
+                put_db(move held)
+                lf
+            }
+            assert saved_l0 is .Some
+            assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW && dbt_col_int(st, 0)? == n0.to_i64()
+            if mode == 2 {
+                let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+                held.data[0].db.session.frame[0].leaf = saved_l0
+                if saved_l0 is .Some(l0c) { held.data[0].db.session.frame[0].at = l0c.end }
+                put_db(move held)
+            } else {
+                let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+                let leaf_none = held.data[0].db.session.frame[0].leaf is .None
+                put_db(move held)
+                assert leaf_none
+            }
+            let saved_req = dbt_pager_stats(db)?.0
+            dbt_set_requests(db, std.u64.MAX - 1)?
+            assert drain_child(st, 2, 128, 0, mut tags.view_of_mut(), mut vals.view_of_mut(), mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+            assert out_rows.to_u64() == n1 && dbt_pager_stats(db)?.0 == std.u64.MAX
+            if mode == 2 { assert dbt_evict_page(db, l0_pg)? }
+            assert dbt_evict_page(db, l1_pg)?
+            if mode == 1 {
+                assert drain_child(st, 2, 128, 0, mut tags.view_of_mut(), mut vals.view_of_mut(), mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+                assert out_rows == 0 && out_status == DRAIN_FALLBACK_KEEP
+                assert dbt_pager_stats(db)?.0 == std.u64.MAX - 1
+            }
+            assert call_child(st, .Step) == ABI_ROW && dbt_col_int(st, 0)? == (n0 + 1).to_i64()
+            assert dbt_pager_stats(db)?.0 == std.u64.MAX
+            dbt_set_requests(db, saved_req)?
+            assert call_child(st, .Finish) == ABI_OK
+            assert api_exec(db, b"COMMIT;") == ABI_OK
+            assert close_handle(db) == ABI_OK
+        }
+
+        // (c) Trailing 0-emitted pop on DRAIN_ROW_FULL at exact leaf boundary is unpopped immediately.
+        {
+            let db = dbt_open_ro(path)?
+            assert api_exec(db, b"PRAGMA bsqlite_fast_paths = 1; BEGIN;") == ABI_OK
+            let warm = api_prepare(db, b"SELECT id FROM t WHERE id = ?1")?
+            for pid in [1i64, (n0 + 1).to_i64()] {
+                assert abi_bind_int64(warm, 1, pid) == ABI_OK
+                assert call_child(warm, .Step) == ABI_ROW && call_child(warm, .Reset) == ABI_OK
+            }
+            assert call_child(warm, .Finish) == ABI_OK
+            let st = api_prepare(db, b"SELECT id, s FROM t")?
+            assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+            assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+            let saved_req = dbt_pager_stats(db)?.0
+            dbt_set_requests(db, std.u64.MAX - 1)?
+            let exact_cap = (n0 - 2) * 56u64
+            assert drain_child(st, 2, 128, 0, mut tags.view_of_mut(), mut vals.view_of_mut(), mut bytes.slice_mut(0, exact_cap), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+            assert out_rows.to_u64() == n0 - 2 && out_status == DRAIN_RANGE_ROWS
+            assert dbt_pager_stats(db)?.0 == std.u64.MAX - 1
+            {
+                let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+                let leaf_none = held.data[0].db.session.frame[0].leaf is .None
+                let plen = held.data[0].db.session.frame[0].walk.pending.len()
+                let top_pg = if plen == 1 { held.data[0].db.session.frame[0].walk.pending[0].pgno } else { 0u32 }
+                put_db(move held)
+                assert leaf_none && plen == 1 && top_pg == l1_pg
+            }
+            assert dbt_evict_page(db, l1_pg)?
+            assert drain_child(st, 2, 0, (n0 - 2).to_u32(), mut tags.view_of_mut(), mut vals.view_of_mut(), mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+            assert call_child(st, .Step) == ABI_ROW && dbt_col_int(st, 0)? == (n0 + 1).to_i64()
+            assert dbt_pager_stats(db)?.0 == std.u64.MAX
+            dbt_set_requests(db, saved_req)?
+            assert call_child(st, .Finish) == ABI_OK
+            assert api_exec(db, b"COMMIT;") == ABI_OK
+            assert close_handle(db) == ABI_OK
+        }
+    }
+}
+
+test "drain_range_batch: 3-leaf partial rewind LIFO, leaf-boundary refund, and malformed divider" {
+    provide { std.sys.MemFs } {
+        let (img, root_pg, l0_pg, l1_pg, l2_pg, n0, n1, n2) = dbt_build_three_leaf_img()?
+        let total = n0 + n1 + n2
+        let path = "/dbt_r4_3leaf.db"
+        std.sys.Fs.write(path, img)?
+
+        let tags: Vec<u8> = Vec.filled(129 * 2, 0u8)
+        let vals: Vec<u64> = Vec.filled(129 * 2, 0u64)
+        let bytes: Vec<u8> = Vec.filled(16384, 0u8)
+        let empty: [u8; 0] = []
+        let out_rows = 0u32
+        let out_bytes = 0u32
+        let out_status = 0i32
+
+        // 0: mid-leaf-2 rewind (refunds leaf 3 only, keeps leaf 2).
+        // 1: mid-leaf-1 rewind (refunds leaf 2 and leaf 3 in LIFO order).
+        // 2: exact leaf-3 boundary rewind at MAX - 2 with leaf 3 evicted.
+        for mode in 0u64..3u64 {
+            let db = dbt_open_ro(path)?
+            assert api_exec(db, b"PRAGMA bsqlite_fast_paths = 1; BEGIN;") == ABI_OK
+            let warm = api_prepare(db, b"SELECT id FROM t WHERE id = ?1")?
+            for pid in [1i64, (n0 + 1).to_i64(), (n0 + n1 + 1).to_i64()] {
+                assert abi_bind_int64(warm, 1, pid) == ABI_OK
+                assert call_child(warm, .Step) == ABI_ROW && call_child(warm, .Reset) == ABI_OK
+            }
+            assert call_child(warm, .Finish) == ABI_OK
+            let st = api_prepare(db, b"SELECT id, s FROM t")?
+            assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+            assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW
+            let saved_req = dbt_pager_stats(db)?.0
+            if mode == 2 { dbt_set_requests(db, std.u64.MAX - 2)? }
+            let req0 = dbt_pager_stats(db)?.0
+            assert drain_child(st, 2, 129, 0, mut tags.view_of_mut(), mut vals.view_of_mut(), mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+            assert out_rows.to_u64() == total - 2
+            assert dbt_pager_stats(db)?.0 == req0 + 2
+            let adv = if mode == 0 {
+                (n0 - 2 + 5).to_u32()
+            } else if mode == 1 {
+                5u32
+            } else {
+                (n0 - 2 + n1).to_u32()
+            }
+            assert drain_child(st, 2, 0, adv, mut tags.view_of_mut(), mut vals.view_of_mut(), mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+            if mode == 2 { assert dbt_evict_page(db, l2_pg)? }
+            let expect_first = (2 + adv.to_u64() + 1).to_i64()
+            assert call_child(st, .Step) == ABI_ROW && dbt_col_int(st, 0)? == expect_first
+            if mode == 0 {
+                assert dbt_pager_stats(db)?.0 == req0 + 1
+                let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+                let plen = held.data[0].db.session.frame[0].walk.pending.len()
+                let top_pg = if plen == 1 { held.data[0].db.session.frame[0].walk.pending[0].pgno } else { 0u32 }
+                put_db(move held)
+                assert plen == 1 && top_pg == l2_pg
+            } else if mode == 1 {
+                assert dbt_pager_stats(db)?.0 == req0
+                let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+                let plen = held.data[0].db.session.frame[0].walk.pending.len()
+                let p_bot = if plen == 2 { held.data[0].db.session.frame[0].walk.pending[0].pgno } else { 0u32 }
+                let p_top = if plen == 2 { held.data[0].db.session.frame[0].walk.pending[1].pgno } else { 0u32 }
+                put_db(move held)
+                assert plen == 2 && p_bot == l2_pg && p_top == l1_pg
+            } else {
+                assert dbt_pager_stats(db)?.0 == std.u64.MAX
+            }
+            dbt_set_requests(db, saved_req)?
+            for want in (expect_first + 1)..(total + 1).to_i64() {
+                assert call_child(st, .Step) == ABI_ROW && dbt_col_int(st, 0)? == want
+            }
+            assert call_child(st, .Step) == ABI_DONE
+            assert call_child(st, .Finish) == ABI_OK
+            assert api_exec(db, b"COMMIT;") == ABI_OK
+            assert close_handle(db) == ABI_OK
+        }
+
+        // Malformed divider between leaf 1 and leaf 2: replace divider (n0 + n1) with
+        // (n0 + n1 - 1) and leaf 2's first rowid (n0 + n1 + 1) with duplicate (n0 + n1).
+        let boundary = n0 + n1
+        let bad = img.clone()
+        let roff = (root_pg - 1).to_u64() * 4096
+        let p1 = dbt_read_u16_be(bad.view_of(), roff + 14)
+        assert bad[roff + p1 + 4] == boundary.to_u8()
+        bad[roff + p1 + 4] = (boundary - 1).to_u8()
+        let l2_off = (l2_pg - 1).to_u64() * 4096
+        let l2_c0 = dbt_read_u16_be(bad.view_of(), l2_off + 8)
+        assert bad[l2_off + l2_c0] < 0x80 && bad[l2_off + l2_c0 + 1] == (boundary + 1).to_u8()
+        bad[l2_off + l2_c0 + 1] = boundary.to_u8()
+        let bpath = "/dbt_r4_3leaf_bad_div.db"
+        std.sys.Fs.write(bpath, bad)?
+
+        let db = dbt_open_ro(bpath)?
+        assert api_exec(db, b"PRAGMA bsqlite_fast_paths = 1; BEGIN;") == ABI_OK
+        let warm = api_prepare(db, b"SELECT COUNT(*) FROM t")?
+        assert call_child(warm, .Step) == ABI_ROW && dbt_col_int(warm, 0)?.to_u64() == total
+        assert call_child(warm, .Finish) == ABI_OK
+        dbt_warm_pooled_unchecked(db, l0_pg)?
+        dbt_warm_pooled_unchecked(db, l1_pg)?
+        dbt_warm_pooled_unchecked(db, l2_pg)?
+        let st = api_prepare(db, b"SELECT id, s FROM t")?
+        assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW && dbt_col_int(st, 0)? == 1
+        assert provide { FixedClockLayer } { step_child_live(st) } == ABI_ROW && dbt_col_int(st, 0)? == 2
+        let saved_req = dbt_pager_stats(db)?.0
+        dbt_set_requests(db, std.u64.MAX - 2)?
+        // Drains leaf 0 and leaf 1; leaf 2 bails on duplicate rowid (boundary) and is unpopped.
+        assert drain_child(st, 2, 129, 0, mut tags.view_of_mut(), mut vals.view_of_mut(), mut bytes.view_of_mut(), mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert out_rows.to_u64() == boundary - 2 && out_status == DRAIN_RANGE_ROWS_STEP_NEXT
+        assert dbt_pager_stats(db)?.0 == std.u64.MAX - 1
+        // Rewind to exact boundary of leaf 1, evict leaf 1, then step leaf 1 and hit ABI_CORRUPT on leaf 2.
+        assert drain_child(st, 2, 0, (n0 - 2).to_u32(), mut tags.view_of_mut(), mut vals.view_of_mut(), mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+        assert dbt_evict_page(db, l1_pg)?
+        for want in (n0 + 1).to_i64()..(boundary + 1).to_i64() {
+            assert call_child(st, .Step) == ABI_ROW && dbt_col_int(st, 0)? == want
+        }
+        assert dbt_pager_stats(db)?.0 == std.u64.MAX - 1
+        assert call_child(st, .Step) == ABI_CORRUPT
+        dbt_set_requests(db, saved_req)?
+        let _ = call_child(st, .Finish)
+        assert api_exec(db, b"COMMIT;") == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}

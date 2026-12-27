@@ -1,0 +1,299 @@
+/// Landmines: code that looks finished and is not. A catch-all that drops a failure
+/// (`silent_catch.blood`), a test that cannot fail (`test_quality.blood`), a public function only
+/// its tests reach (`unwired.blood`). This file is their shared ground: pattern-binder collection
+/// and borrowed zero-allocation leaf matchers. Expression walking and `blood.Walk` over
+/// `std.meta.ExprNode` live in `compiler/derive/walk.blood`.
+namespace blood.lint;
+
+/// The receiver of a builtin copy call at `value`, when `value` is one: either spelling, `.copy()`
+/// or `.clone()` (`blood.builtin_copy_member`). Takes `subject` by view so callers never copy `Def`.
+priv fn landmine_copy_receiver(subject: LintSubject, value: std.meta.Expr) -> Option<std.meta.Expr> {
+    if value.id >= subject.def.exprs.len() { return Option<std.meta.Expr>.None }
+    if subject.def.exprs[value.id] is std.meta.ExprNode.Call { has_member, member, args, .. } {
+        if has_member && blood.builtin_copy_member(member) && args.len() == 1 && args[0].value.id < subject.def.exprs.len() {
+            return Option<std.meta.Expr>.Some { value: args[0].value }
+        }
+    }
+    Option<std.meta.Expr>.None
+}
+
+/// Push one finding at the rule's default severity with an actionable suggestion.
+priv fn flag_finding(mut out: LintReport, rule: RuleId, def_name: str, site: blood.Site, move message: str, move suggestion: str) {
+    LintReport.push(mut out, LintFinding {
+        rule, severity: rule_meta(rule).severity, def_name: def_name.clone(), site,
+        message, suggestion: Option<str>.Some { value: suggestion },
+    })
+}
+
+/// Collect every local binder name introduced by pattern `pat` onto `out`, bounded by
+/// `MAX_LINT_DEPTH` and the shared `budget` (decremented once per visited `PatNode`). Returns
+/// `false` on depth, bounds (`pat.id >= pats.len()`), or budget exhaustion.
+priv fn lint_collect_pat_names(pats: Vec<std.meta.PatNode>, pat: std.meta.Pat, depth: u64, mut budget: u64, mut out: Vec<str>) -> bool {
+    if depth >= MAX_LINT_DEPTH || pat.id >= pats.len() || budget == 0u64 { return false }
+    budget = budget - 1u64
+    match pats[pat.id] {
+        std.meta.PatNode.Bind { name } => {
+            out.push(name.clone())
+            true
+        }
+        std.meta.PatNode.Variant { fields, .. } | std.meta.PatNode.Struct { fields, .. } => {
+            for f in fields {
+                if !lint_collect_pat_names(pats, f.pat, depth + 1u64, mut budget, mut out) { return false }
+            }
+            true
+        }
+        std.meta.PatNode.Tuple { items } => {
+            for item in items {
+                if !lint_collect_pat_names(pats, item, depth + 1u64, mut budget, mut out) { return false }
+            }
+            true
+        }
+        std.meta.PatNode.Or { alts } => {
+            for alt in alts {
+                if !lint_collect_pat_names(pats, alt, depth + 1u64, mut budget, mut out) { return false }
+            }
+            true
+        }
+        std.meta.PatNode.Slice { prefix, rest, suffix } => {
+            for item in prefix {
+                if !lint_collect_pat_names(pats, item, depth + 1u64, mut budget, mut out) { return false }
+            }
+            for item in suffix {
+                if !lint_collect_pat_names(pats, item, depth + 1u64, mut budget, mut out) { return false }
+            }
+            match rest {
+                Option.Some(std.meta.SliceRest.Bind { name }) => out.push(name.clone()),
+                _ => ()
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Exact byte equality of `s[off..]` against `target`, zero allocation.
+@inline @overflow(wrap)
+priv fn str_eq_at(s: str, off: u64, target: str) -> bool {
+    if off > s.len || s.len - off != target.len { return false }
+    for i: u64 in 0..target.len {
+        if s.byte(off + i) != target.byte(i) { return false }
+    }
+    true
+}
+
+/// Whether `s[off..]` starts with `prefix`, zero allocation.
+@inline @overflow(wrap)
+priv fn str_starts_with_at(s: str, off: u64, prefix: str) -> bool {
+    if off > s.len || s.len - off < prefix.len { return false }
+    for i: u64 in 0..prefix.len {
+        if s.byte(off + i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+/// Byte index of the last dotted segment of `name` (`std.sys.Clock.sleep` -> index of `sleep`).
+@inline @overflow(wrap)
+priv fn leaf_start(name: str) -> u64 {
+    let i: u64 = name.len
+    loop {
+        if i == 0 { break 0 }
+        let prev = i - 1
+        if name.byte(prev) == '.' { break i }
+        i = prev
+    }
+}
+
+@inline
+priv fn leaf_eq(name: str, target: str) -> bool {
+    str_eq_at(name, leaf_start(name), target)
+}
+
+@inline
+priv fn leaf_ends_with(name: str, suffix: str) -> bool {
+    let start = leaf_start(name)
+    name.len - start >= suffix.len && name.ends_with(suffix)
+}
+
+/// Resolve `def`'s slot `slot` to its row in `env` by target identity rather than indexing
+/// `env.slot` directly, because draft lint pairs `draft.def` with a checked `env` whose slot
+/// order and length may differ. When `env.lineages` is non-empty, followed lineage handles
+/// (`blood.slot_lineage_words`) match `env.lineages` and return `None` on a miss without falling
+/// back to `env.defs`; when `env.lineages` is empty, they fall through to `env.defs` alongside
+/// other non-zero targets.
+priv fn def_slot_env_row_in(def: blood.Def, env: blood.Sigs, slot: u16) -> Option<u64> {
+    let si = slot.to_u64()
+    if si >= def.slots.len() { return Option<u64>.None }
+    let target = def.slots[si].target
+    if target == blood.zero_hash() { return Option<u64>.None }
+    if blood.slot_lineage_words(target) is Option.Some((hi, lo)) && env.lineages.len() > 0u64 {
+        let want = blood.DefSubject.Definition { hi, lo }
+        if si < env.slot.len() {
+            let row = env.slot[si].to_u64()
+            if row < env.lineages.len() && env.lineages[row] == want {
+                return Option.Some(row)
+            }
+        }
+        for r in 0..env.lineages.len() {
+            if env.lineages[r] == want { return Option.Some(r) }
+        }
+        return Option<u64>.None
+    }
+    if si < env.slot.len() {
+        let row = env.slot[si].to_u64()
+        if row < env.defs.len() && env.defs[row] == target {
+            return Option.Some(row)
+        }
+    }
+    for r in 0..env.defs.len() {
+        if env.defs[r] == target { return Option.Some(r) }
+    }
+    Option<u64>.None
+}
+
+/// Slot index in `subject.presentation.slots` for `ref_`, when it is an in-bounds `External` ref.
+@inline
+priv fn slot_name_idx(subject: LintSubject, ref_: std.meta.Def) -> Option<u64> {
+    if ref_.id >= subject.def.refs.len() { return Option<u64>.None }
+    if subject.def.refs[ref_.id] is blood.DefRef.External { slot } {
+        let Option.Some { value: pres } = subject.presentation else { return Option<u64>.None }
+        let at = slot.to_u64()
+        if at < pres.slots.len() { return Option<u64>.Some { value: at } }
+    }
+    Option<u64>.None
+}
+
+priv fn slot_leaf_eq(subject: LintSubject, ref_: std.meta.Def, target: str) -> bool {
+    let Option.Some { value: at } = slot_name_idx(subject, ref_) else { return false }
+    let Option.Some { value: pres } = subject.presentation else { return false }
+    leaf_eq(pres.slots[at], target)
+}
+
+priv fn slot_leaf_is_err_type(subject: LintSubject, ty: std.meta.Def) -> bool {
+    let Option.Some { value: at } = slot_name_idx(subject, ty) else { return false }
+    let Option.Some { value: pres } = subject.presentation else { return false }
+    let s = pres.slots[at]
+    leaf_ends_with(s, "Fault") || leaf_ends_with(s, "Error") || leaf_ends_with(s, "Err")
+}
+
+priv fn name_reports(name: str) -> bool {
+    let start = leaf_start(name)
+    str_eq_at(name, start, "dbg")
+        || str_starts_with_at(name, start, "log")
+        || str_starts_with_at(name, start, "warn")
+        || str_starts_with_at(name, start, "report")
+        || str_starts_with_at(name, start, "record")
+}
+
+priv fn call_parts_reports(subject: LintSubject, callee: std.meta.Def, has_member: bool, member: str) -> bool {
+    if has_member { return name_reports(member) }
+    let Option.Some { value: at } = slot_name_idx(subject, callee) else { return false }
+    let Option.Some { value: pres } = subject.presentation else { return false }
+    name_reports(pres.slots[at])
+}
+
+priv const STD_TEST_SKIP_NAME: str = "std.test.skip"
+
+/// Public `std.test` helpers that unconditionally stop the calling test as failed or skipped
+/// (and lack an assert/expect/check/verify leaf prefix). Direct `std.test.fail_msg` calls normally
+/// desugar to `ExprNode.Assert` in `compiler/resolve/call.blood`; listing it here also covers
+/// undesugared calls and `HelperFacts.from_name`.
+priv const STD_TEST_OUTCOME_NAMES: [str; 3] = [
+    "std.test.fail_msg",
+    "std.test.fail_tagged",
+    STD_TEST_SKIP_NAME,
+]
+
+/// Whether canonical `name` (with `r#` stripped during parsing) is an unconditional `std.test`
+/// outcome helper in `STD_TEST_OUTCOME_NAMES`. Matches by canonical `ns.label` name rather than
+/// package provenance or visibility, so a private same-name shadow declared inside
+/// `namespace std.test` also matches.
+priv fn is_std_test_outcome(name: view str) -> bool {
+    for i in 0..STD_TEST_OUTCOME_NAMES.len() {
+        if name == STD_TEST_OUTCOME_NAMES[i] { return true }
+    }
+    false
+}
+
+/// Public asserting `pkg/verify` entry points whose leaf lacks an assert/expect/check/verify prefix.
+priv const VERIFY_CHECK_NAMES: [str; 11] = [
+    "verify.property",
+    "verify.compare",
+    "verify.Spec.explore",
+    "verify.Spec.liveness",
+    "verify.Spec.liveness_of",
+    "verify.Spec.conform",
+    "verify.Spec.refine",
+    "verify.Spec.refine_out",
+    "verify.Spec.linearizable",
+    "verify.Spec.campaign",
+    "verify.Spec.walk",
+]
+
+/// Public non-asserting `pkg/verify` entry points whose leaf starts with an
+/// assert/expect/check/verify prefix and therefore must not satisfy `AssertlessTest`.
+priv const VERIFY_NON_CHECK_NAMES: [str; 4] = [
+    "verify.check",
+    "verify.check_compare",
+    "verify.ReachTracker.expect",
+    "verify.ReachTracker.check_all",
+]
+
+priv fn name_has_check_prefix(name: str) -> bool {
+    let start = leaf_start(name)
+    str_starts_with_at(name, start, "assert")
+        || str_starts_with_at(name, start, "expect")
+        || str_starts_with_at(name, start, "check")
+        || str_starts_with_at(name, start, "verify")
+}
+
+/// Whether `name`'s last dotted segment starts with `assert`, `expect`, `check`, or `verify`
+/// (excluding `VERIFY_NON_CHECK_NAMES`, `pkg/verify`'s pure/non-asserting entry points),
+/// or `name` is a failing `std.test` outcome helper (`STD_TEST_OUTCOME_NAMES` except
+/// `STD_TEST_SKIP_NAME`, excluded so flow-insensitive helper scans do not treat conditional skip
+/// guards as checks) or one of `pkg/verify`'s fail-by-default assertion drivers (`verify.property`,
+/// `verify.compare`, or asserting `verify.Spec.*` methods).
+priv fn name_checks(name: str) -> bool {
+    if name != STD_TEST_SKIP_NAME && is_std_test_outcome(name) { return true }
+    for i in 0..VERIFY_NON_CHECK_NAMES.len() {
+        if name == VERIFY_NON_CHECK_NAMES[i] { return false }
+    }
+    for i in 0..VERIFY_CHECK_NAMES.len() {
+        if name == VERIFY_CHECK_NAMES[i] { return true }
+    }
+    name_has_check_prefix(name)
+}
+
+/// Like `name_checks`, also accepting `STD_TEST_SKIP_NAME` for flow-sensitive call-site checks.
+priv fn name_checks_or_skips(name: str) -> bool {
+    name == STD_TEST_SKIP_NAME || name_checks(name)
+}
+
+/// Whether `member` matches the leaf of a type-owned (`verify.Type.method`) entry in
+/// `VERIFY_NON_CHECK_NAMES`. Unresolved `Open.DotCall` sites with such a leaf must wait for the
+/// checked CFG's canonical callee name rather than setting `checks = true` from the bare leaf.
+priv fn is_deferred_open_check_leaf(member: str) -> bool {
+    for i in 0..VERIFY_NON_CHECK_NAMES.len() {
+        let entry = VERIFY_NON_CHECK_NAMES[i]
+        let start = leaf_start(entry)
+        if start > 0 && str_eq_at(entry, start, member) {
+            let owner_start = leaf_start(entry[0..start - 1])
+            if owner_start > 0 && entry.byte(owner_start) >= 'A' && entry.byte(owner_start) <= 'Z' {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The written name of the definition `ref_` refers to (`demo.note`, `std.sys.Clock`), or `""`.
+priv fn lm_slot_name(subject: LintSubject, ref_: std.meta.Def) -> str {
+    let Option.Some { value: at } = slot_name_idx(subject, ref_) else { return "" }
+    let Option.Some { value: pres } = subject.presentation else { return "" }
+    pres.slots[at].clone()
+}
+
+/// The last dotted segment of `name` (`std.sys.Clock.sleep` -> `sleep`).
+priv fn lm_leaf(name: str) -> str {
+    let cut = leaf_start(name)
+    if cut == 0 { name.clone() } else { name[cut..name.len].clone() }
+}

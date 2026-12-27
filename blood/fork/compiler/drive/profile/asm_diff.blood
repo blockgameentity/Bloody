@@ -1,0 +1,504 @@
+/// Side-by-side instruction-mix, trap/CoW/alloc call census, and rival-binary disassembly diff
+/// for `blood profile ENTRY --fn <substr> --asm --diff-asm <PATH[:SYM]> [--mca]`.
+/// Reuses `prof_asm_collect_symbols`, `prof_asm_match_symbols`, `prof_asm_disasm_args`,
+/// `prof_asm_exec_checked`, `prof_asm_extract_objdump`/`otool`, and `prof_asm_run_mca`.
+namespace blood.drive;
+
+/// Instruction-mix counts for one disassembled function (x86-64 AT&T/Intel and AArch64).
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct ProfileAsmMix {
+    total: u64 = 0,
+    jcc: u64 = 0,
+    jmp: u64 = 0,
+    cmov: u64 = 0,
+    setcc: u64 = 0,
+    cmp_test: u64 = 0,
+    calls: u64 = 0,
+    trap_calls: u64 = 0,
+    cow_calls: u64 = 0,
+    alloc_calls: u64 = 0,
+    trap_insns: u64 = 0,
+    stack_mem: u64 = 0,
+    ext: u64 = 0,
+    bmi: u64 = 0,
+    xmm: u64 = 0,
+    ymm: u64 = 0,
+    zmm: u64 = 0,
+}
+
+/// One callee frequency entry inside a disassembled function.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileAsmCallCount {
+    name: str,
+    count: u64,
+}
+
+/// One side of a `--diff-asm` comparison.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileAsmDiffSide {
+    label: str,
+    sym: str,
+    size_bytes: u64 = 0,
+    mix: ProfileAsmMix,
+    top_calls: Vec<ProfileAsmCallCount> = [],
+    mca: Option<ProfileMca> = Option.None,
+}
+
+/// Side-by-side comparison attached to `ProfileAsm.diff` when `--diff-asm` is passed.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileAsmDiff {
+    blood: ProfileAsmDiffSide,
+    rival: ProfileAsmDiffSide,
+    rival_path: str,
+}
+
+/// Splits `--diff-asm <PATH[:SYM]>` on the last `:` that sits after any `/` or `\`, allowing
+/// colons inside Rust/Rattle symbol names (`deflate::planned::search`) when passed as
+/// `/path/to/bin:deflate::planned::search` (splits on the first `:` after the last path separator).
+pub fn prof_asm_diff_parse_spec(raw: str) -> (str, str) {
+    let last_sep = 0u64
+    let has_sep = false
+    for i in 0u64..raw.len {
+        let b = raw.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = i
+            has_sep = true
+        }
+    }
+    let start = if has_sep { last_sep + 1u64 } else { 0u64 }
+    for i in start..raw.len {
+        if raw.byte(i) == ':' {
+            let path = raw[0u64..i].clone()
+            let sym = raw[(i + 1u64)..raw.len].clone()
+            return (path, sym)
+        }
+    }
+    (raw.clone(), "")
+}
+
+fn prof_asm_diff_split_insn(trimmed: str) -> (str, str) {
+    let i = 0u64
+    while i < trimmed.len && trimmed.byte(i) != ' ' && trimmed.byte(i) != '\t' {
+        i += 1u64
+    }
+    let mnem = trimmed[0u64..i].clone()
+    while i < trimmed.len && (trimmed.byte(i) == ' ' || trimmed.byte(i) == '\t') {
+        i += 1u64
+    }
+    let ops = trimmed[i..trimmed.len].clone()
+    (mnem, ops)
+}
+
+fn prof_asm_diff_strip_suffix_len(m: str) -> str {
+    // Normalize AT&T operand-size suffixes on common mnemonics without touching `call`/`jmp`.
+    if m.len >= 4u64 {
+        let last = m.byte(m.len - 1u64)
+        if (last == 'b' || last == 'w' || last == 'l' || last == 'q')
+            && (m.starts_with("cmov") || m.starts_with("cmp") || m.starts_with("test") || m.starts_with("call") || m.starts_with("movz") || m.starts_with("movs"))
+        {
+            return m[0u64..(m.len - 1u64)].clone()
+        }
+    }
+    m.clone()
+}
+
+fn prof_asm_diff_is_jcc(m: str) -> bool {
+    if m.starts_with("j") && m != "jmp" && m != "jmpq" && m.len >= 2u64 { return true }
+    if m.starts_with("b.") || m == "cbz" || m == "cbnz" || m == "tbz" || m == "tbnz" { return true }
+    false
+}
+
+fn prof_asm_diff_is_call(m: str) -> bool {
+    m == "call" || m == "callq" || m == "bl" || m == "blr"
+}
+
+fn prof_asm_diff_is_bmi(m: str) -> bool {
+    m.starts_with("lzcnt") || m.starts_with("tzcnt") || m.starts_with("popcnt")
+        || m.starts_with("bswap") || m.starts_with("shlx") || m.starts_with("shrx")
+        || m.starts_with("sarx") || m.starts_with("rorx") || m.starts_with("andn")
+        || m.starts_with("blsi") || m.starts_with("blsr") || m.starts_with("bzhi")
+        || m.starts_with("pext") || m.starts_with("pdep") || m.starts_with("mulx")
+        || m == "clz" || m == "rbit" || m == "rev"
+}
+
+fn prof_asm_diff_extract_callee(ops: str) -> str {
+    let o = std.text.find_from(ops, "<", 0u64) ?? ops.len
+    if o < ops.len {
+        let c = std.text.find_from(ops, ">", o + 1u64) ?? ops.len
+        if c < ops.len && c > o + 1u64 {
+            return ops[(o + 1u64)..c].clone()
+        }
+    }
+    // otool: `bl 0x1000 ; symbol stub for: _foo`
+    let s = std.text.find_from(ops, ";", 0u64) ?? ops.len
+    if s + 1u64 < ops.len {
+        return ops[(s + 1u64)..ops.len].trim_view().to_owned()
+    }
+    ops.trim_view().to_owned()
+}
+
+fn prof_asm_diff_is_trap_callee(name: str) -> bool {
+    name.contains("blood_trap") || name.contains("rt_trap") || name.contains("panic") || name.contains("abort") || name.contains("bounds_check")
+}
+
+fn prof_asm_diff_is_cow_callee(name: str) -> bool {
+    name.contains("blood_buf_cow") || name.contains("_buf_cow_") || name.contains("buf_cow")
+}
+
+fn prof_asm_diff_is_alloc_callee(name: str) -> bool {
+    name.contains("buf_alloc") || name.contains("buf_grow") || name.contains("buf_regrow")
+        || name.contains("cell_alloc") || name.contains("rt_alloc") || name.contains("allocate")
+        || name.contains("malloc") || name.contains("calloc") || name.contains("realloc")
+}
+
+priv fn prof_asm_diff_is_call_reloc(kind: str) -> bool {
+    kind.contains("PLT32") || kind.contains("PC32") || kind.contains("CALL")
+        || kind.contains("JUMP") || kind.contains("BRANCH") || kind.contains("GOTPCREL")
+        || kind == "X86_64_RELOC_GOT" || kind == "X86_64_RELOC_SIGNED" || kind == "IMAGE_REL_AMD64_REL32"
+}
+
+priv fn prof_asm_diff_strip_reloc_suffix(kind: str, raw: str) -> str {
+    // ELF appends `@PLT`, `@GOTPCREL`, or version tags; Mach-O x86-64 appends only `@GOT[PCREL]`
+    // and `@TLV[P]`. Keep embedded `@` in Mach-O, COFF (such as MSVC C++), and Wasm symbol names.
+    let end = if kind.starts_with("R_X86_64_") || kind.starts_with("R_AARCH64_") {
+        std.text.find_from(raw, "@", 0) ?? raw.len()
+    } else if kind == "X86_64_RELOC_GOT" || kind == "X86_64_RELOC_GOT_LOAD" {
+        if raw.ends_with("@GOTPCREL") { raw.len() - "@GOTPCREL".len() }
+        else if raw.ends_with("@GOT") { raw.len() - "@GOT".len() }
+        else { raw.len() }
+    } else if kind == "X86_64_RELOC_TLV" {
+        if raw.ends_with("@TLVP") { raw.len() - "@TLVP".len() }
+        else if raw.ends_with("@TLV") { raw.len() - "@TLV".len() }
+        else { raw.len() }
+    } else {
+        raw.len()
+    }
+    let s = raw[0..end].clone()
+    // Strip trailing `+0x...` / `-0x...` / `+N` / `-N` addend when present.
+    let i = s.len
+    while i > 0u64 {
+        let ch = s.byte(i - 1u64)
+        if ch == '+' || ch == '-' {
+            let tail = s[i..s.len]
+            if tail.len > 0u64 {
+                let start = if tail.len > 2u64 && tail.byte(0u64) == '0' && (tail.byte(1u64) == 'x' || tail.byte(1u64) == 'X') { 2u64 } else { 0u64 }
+                let all_digits = start < tail.len()
+                let k = start
+                while k < tail.len() {
+                    let b = tail.byte(k)
+                    let is_digit = if start == 2 { std.text.is_ascii_hexdigit(b) } else { std.text.is_ascii_digit(b) }
+                    if !is_digit {
+                        all_digits = false
+                        break
+                    }
+                    k += 1
+                }
+                if all_digits && i > 1 {
+                    return s[0u64..(i - 1u64)].clone()
+                }
+            }
+            break
+        }
+        if !std.text.is_ascii_hexdigit(ch) && ch != 'x' && ch != 'X' { break }
+        i -= 1u64
+    }
+    s
+}
+
+/// Parses an `objdump -d -r` / `llvm-objdump -d -r` relocation line (ELF, Mach-O, COFF, or Wasm),
+/// such as `0000000000000001:  R_X86_64_PLT32\t__blood_trap-0x4` or
+/// `0000000000000064:  ARM64_RELOC_BRANCH26\t_malloc`, into `(kind, symbol)`.
+pub fn prof_asm_diff_parse_reloc(line: str) -> Option<(str, str)> {
+    let t = std.text.trim_start(line)
+    let i = 0u64
+    while i < t.len() && i < 16u64 && std.text.is_ascii_hexdigit(t.byte(i)) { i += 1u64 }
+    if i == 0u64 || i >= t.len() || t.byte(i) != ':' { return .None }
+    i += 1u64
+    while i < t.len() && (t.byte(i) == ' ' || t.byte(i) == '	') { i += 1u64 }
+    if i >= t.len() { return .None }
+    let ks = i
+    while i < t.len() && t.byte(i) != ' ' && t.byte(i) != '	' { i += 1u64 }
+    let kind = t[ks..i].clone()
+    if !profile_is_reloc_kind(kind) { return .None }
+    while i < t.len() && (t.byte(i) == ' ' || t.byte(i) == '	') { i += 1u64 }
+    if i >= t.len() { return .None }
+    let ts = i
+    while i < t.len() && t.byte(i) != ' ' && t.byte(i) != '	' && t.byte(i) != '#' && t.byte(i) != ';' { i += 1u64 }
+    let sym = prof_asm_diff_strip_reloc_suffix(kind, t[ts..i])
+    if sym == "" { return .None }
+    .Some((kind, sym))
+}
+
+fn prof_asm_diff_has_stack_mem(ops: str) -> bool {
+    ops.contains("(%rsp)") || ops.contains("(%rbp)") || ops.contains("(%esp)") || ops.contains("(%ebp)")
+        || ops.contains("[rsp") || ops.contains("[rbp") || ops.contains("[esp") || ops.contains("[ebp")
+        || ops.contains("[sp,") || ops.contains("[sp]")
+}
+
+/// Classifies raw disassembled lines (from `prof_asm_extract_objdump` / `prof_asm_extract_otool`)
+/// into instruction-mix counts and top callee frequencies (sorted descending, capped at 6).
+priv fn prof_asm_diff_add_callee(mut mix: ProfileAsmMix, mut call_map: Map<str, u64>, mut call_keys: Vec<str>, callee: str) {
+    if callee == "" { return }
+    let existed = call_map.get_view(callee) is .Some
+    let prev = call_map.get_view(callee) ?? 0u64
+    if !existed { call_keys.push(callee.clone()) }
+    call_map.insert(callee.clone(), prev + 1u64)
+    if prof_asm_diff_is_trap_callee(callee) { mix.trap_calls += 1u64 }
+    if prof_asm_diff_is_cow_callee(callee) { mix.cow_calls += 1u64 }
+    if prof_asm_diff_is_alloc_callee(callee) { mix.alloc_calls += 1u64 }
+}
+
+priv fn prof_asm_diff_sub_callee(mut mix: ProfileAsmMix, mut call_map: Map<str, u64>, callee: str) {
+    if callee == "" { return }
+    let prev = call_map.get_view(callee) ?? 0u64
+    if prev == 0u64 { return }
+    call_map.insert(callee.clone(), prev - 1u64)
+    if prof_asm_diff_is_trap_callee(callee) && mix.trap_calls > 0u64 { mix.trap_calls -= 1u64 }
+    if prof_asm_diff_is_cow_callee(callee) && mix.cow_calls > 0u64 { mix.cow_calls -= 1u64 }
+    if prof_asm_diff_is_alloc_callee(callee) && mix.alloc_calls > 0u64 { mix.alloc_calls -= 1u64 }
+}
+
+pub fn prof_asm_diff_classify(raw_lines: Vec<str>) -> (ProfileAsmMix, Vec<ProfileAsmCallCount>) {
+    let mix = ProfileAsmMix {}
+    let call_map = Map.new<str, u64>()
+    let call_keys: Vec<str> = []
+    let last_kind: u8 = 0u8
+    let last_callee = ""
+    for ln in raw_lines {
+        if prof_asm_diff_parse_reloc(ln) is .Some((rkind, rsym)) {
+            // Mach-O ARM64 emits ARM64_RELOC_ADDEND right before its paired target relocation.
+            if rkind == "ARM64_RELOC_ADDEND" { continue }
+            if prof_asm_diff_is_call_reloc(rkind) {
+                if last_kind == 1u8 {
+                    prof_asm_diff_sub_callee(mut mix, mut call_map, last_callee)
+                    prof_asm_diff_add_callee(mut mix, mut call_map, mut call_keys, rsym)
+                } else if last_kind == 2u8 {
+                    // Unconditional branch with a call/jump relocation is a tail call.
+                    if mix.jmp > 0u64 { mix.jmp -= 1u64 }
+                    mix.calls += 1u64
+                    prof_asm_diff_add_callee(mut mix, mut call_map, mut call_keys, rsym)
+                }
+            }
+            last_kind = 0u8
+            last_callee = ""
+            continue
+        }
+        let .Some(insn_raw) = prof_asm_strip_addr(ln) else { continue }
+        let trimmed: view str = insn_raw.trim_view()
+        if trimmed == "" || trimmed.starts_with(";") || trimmed.starts_with("#") { continue }
+        let (mnem, ops) = prof_asm_diff_split_insn(trimmed)
+        if mnem == "" || profile_is_reloc_kind(mnem) { continue }
+        last_kind = 0u8
+        last_callee = ""
+        // Skip objdump padding/prefix-only pseudo tokens
+        if mnem == "nop" || mnem == "nopl" || mnem == "nopw" || mnem == "endbr64" || mnem == "data16" { continue }
+        mix.total += 1u64
+        let norm = prof_asm_diff_strip_suffix_len(mnem)
+        if prof_asm_diff_is_jcc(mnem) {
+            mix.jcc += 1u64
+        } else if mnem == "jmp" || mnem == "jmpq" || mnem == "b" {
+            mix.jmp += 1u64
+            last_kind = 2u8
+        } else if norm.starts_with("cmov") || mnem == "csel" || mnem == "csinc" || mnem == "csinv" || mnem == "csneg" {
+            mix.cmov += 1u64
+        } else if mnem.starts_with("set") && mnem.len <= 6u64 {
+            mix.setcc += 1u64
+        } else if norm == "cmp" || norm == "test" || mnem == "cmn" || mnem == "tst" || mnem == "ucomiss" || mnem == "ucomisd" {
+            mix.cmp_test += 1u64
+        } else if prof_asm_diff_is_call(mnem) {
+            mix.calls += 1u64
+            let callee = prof_asm_diff_extract_callee(ops)
+            prof_asm_diff_add_callee(mut mix, mut call_map, mut call_keys, callee)
+            last_kind = 1u8
+            last_callee = callee
+        } else if mnem == "ud2" || mnem == "int3" || mnem == "brk" {
+            mix.trap_insns += 1u64
+        }
+        if (norm.starts_with("movz") || norm.starts_with("movs") || mnem == "uxtb" || mnem == "uxth" || mnem == "sxtb" || mnem == "sxth" || mnem == "sxtw") {
+            mix.ext += 1u64
+        }
+        if prof_asm_diff_is_bmi(mnem) {
+            mix.bmi += 1u64
+        }
+        if mnem != "lea" && mnem != "leaq" && mnem != "leal" && prof_asm_diff_has_stack_mem(ops) {
+            mix.stack_mem += 1u64
+        }
+        if ops.contains("zmm") {
+            mix.zmm += 1u64
+        } else if ops.contains("ymm") {
+            mix.ymm += 1u64
+        } else if ops.contains("xmm") {
+            mix.xmm += 1u64
+        }
+    }
+    let pairs: Vec<(str, u64)> = []
+    for k in move call_keys {
+        let cnt: u64 = call_map.lookup(k) ?? 0u64
+        if cnt > 0u64 { pairs.push((move k, cnt)) }
+    }
+    // Simple selection sort for top 6 (avoids closure/trait variance across versions)
+    let top: Vec<ProfileAsmCallCount> = []
+    let used: Vec<bool> = [false for _ in 0u64..pairs.len()]
+    let cap = if pairs.len() < 6u64 { pairs.len() } else { 6u64 }
+    for _ in 0u64..cap {
+        let best_i = 0u64
+        let best_v = 0u64
+        let found = false
+        for i in 0u64..pairs.len() {
+            if used[i] { continue }
+            let pv = pairs[i].1
+            if !found || pv > best_v || (pv == best_v && pairs[i].0 < pairs[best_i].0) {
+                best_i = i
+                best_v = pv
+                found = true
+            }
+        }
+        if !found { break }
+        used[best_i] = true
+        top.push(ProfileAsmCallCount { name: pairs[best_i].0.clone(), count: best_v })
+    }
+    (mix, top)
+}
+
+fn prof_asm_diff_ratio(a: u64, b: u64) -> str {
+    if b == 0u64 {
+        if a == 0u64 { return "-" }
+        return "inf"
+    }
+    let r = (a.to_f64()) / (b.to_f64())
+    "${prof_fmt_f64(r, 2u8)}x"
+}
+
+fn prof_asm_diff_pad_l(s: str, w: u64) -> str {
+    if s.len >= w { return s.clone() }
+    let out = ""
+    for _ in 0u64..(w - s.len) { out.push(" ") }
+    out.push(s)
+    out
+}
+
+fn prof_asm_diff_pad_r(s: str, w: u64) -> str {
+    if s.len >= w { return s.clone() }
+    let out = s.clone()
+    for _ in 0u64..(w - s.len) { out.push(" ") }
+    out
+}
+
+/// Renders a compact plain-text side-by-side instruction-mix diff table into `lines`.
+pub fn prof_asm_diff_render_tty(d: ProfileAsmDiff, mut lines: Vec<str>) {
+    let a = d.blood.mix
+    let b = d.rival.mix
+    lines.push("")
+    lines.push("ASM DIFF: ${d.blood.label} (${d.blood.size_bytes}B) vs ${d.rival.label} (${d.rival.size_bytes}B) [${d.rival_path}]")
+    lines.push("  ${prof_asm_diff_pad_r("metric", 20u64)}  ${prof_asm_diff_pad_l("blood", 7u64)}  ${prof_asm_diff_pad_l("rival", 7u64)}  ${prof_asm_diff_pad_l("ratio", 7u64)}")
+    lines.push("  ${prof_asm_diff_pad_r("total insns", 20u64)}  ${prof_asm_diff_pad_l("${a.total}", 7u64)}  ${prof_asm_diff_pad_l("${b.total}", 7u64)}  ${prof_asm_diff_pad_l(prof_asm_diff_ratio(a.total, b.total), 7u64)}")
+    lines.push("  ${prof_asm_diff_pad_r("branches (jcc)", 20u64)}  ${prof_asm_diff_pad_l("${a.jcc}", 7u64)}  ${prof_asm_diff_pad_l("${b.jcc}", 7u64)}  ${prof_asm_diff_pad_l(prof_asm_diff_ratio(a.jcc, b.jcc), 7u64)}")
+    lines.push("  ${prof_asm_diff_pad_r("jumps (jmp)", 20u64)}  ${prof_asm_diff_pad_l("${a.jmp}", 7u64)}  ${prof_asm_diff_pad_l("${b.jmp}", 7u64)}  ${prof_asm_diff_pad_l(prof_asm_diff_ratio(a.jmp, b.jmp), 7u64)}")
+    lines.push("  ${prof_asm_diff_pad_r("branchless (cmov)", 20u64)}  ${prof_asm_diff_pad_l("${a.cmov}", 7u64)}  ${prof_asm_diff_pad_l("${b.cmov}", 7u64)}  ${prof_asm_diff_pad_l(prof_asm_diff_ratio(a.cmov, b.cmov), 7u64)}")
+    lines.push("  ${prof_asm_diff_pad_r("setcc", 20u64)}  ${prof_asm_diff_pad_l("${a.setcc}", 7u64)}  ${prof_asm_diff_pad_l("${b.setcc}", 7u64)}  ${prof_asm_diff_pad_l(prof_asm_diff_ratio(a.setcc, b.setcc), 7u64)}")
+    lines.push("  ${prof_asm_diff_pad_r("compares", 20u64)}  ${prof_asm_diff_pad_l("${a.cmp_test}", 7u64)}  ${prof_asm_diff_pad_l("${b.cmp_test}", 7u64)}  ${prof_asm_diff_pad_l(prof_asm_diff_ratio(a.cmp_test, b.cmp_test), 7u64)}")
+    lines.push("  ${prof_asm_diff_pad_r("calls", 20u64)}  ${prof_asm_diff_pad_l("${a.calls}", 7u64)}  ${prof_asm_diff_pad_l("${b.calls}", 7u64)}  ${prof_asm_diff_pad_l(prof_asm_diff_ratio(a.calls, b.calls), 7u64)}")
+    lines.push("  ${prof_asm_diff_pad_r("  trap/bounds calls", 20u64)}  ${prof_asm_diff_pad_l("${a.trap_calls}", 7u64)}  ${prof_asm_diff_pad_l("${b.trap_calls}", 7u64)}  ${prof_asm_diff_pad_l(prof_asm_diff_ratio(a.trap_calls, b.trap_calls), 7u64)}")
+    lines.push("  ${prof_asm_diff_pad_r("  cow calls", 20u64)}  ${prof_asm_diff_pad_l("${a.cow_calls}", 7u64)}  ${prof_asm_diff_pad_l("${b.cow_calls}", 7u64)}  ${prof_asm_diff_pad_l(prof_asm_diff_ratio(a.cow_calls, b.cow_calls), 7u64)}")
+    lines.push("  ${prof_asm_diff_pad_r("  alloc/grow calls", 20u64)}  ${prof_asm_diff_pad_l("${a.alloc_calls}", 7u64)}  ${prof_asm_diff_pad_l("${b.alloc_calls}", 7u64)}  ${prof_asm_diff_pad_l(prof_asm_diff_ratio(a.alloc_calls, b.alloc_calls), 7u64)}")
+    lines.push("  ${prof_asm_diff_pad_r("trap insns (ud2)", 20u64)}  ${prof_asm_diff_pad_l("${a.trap_insns}", 7u64)}  ${prof_asm_diff_pad_l("${b.trap_insns}", 7u64)}  ${prof_asm_diff_pad_l(prof_asm_diff_ratio(a.trap_insns, b.trap_insns), 7u64)}")
+    lines.push("  ${prof_asm_diff_pad_r("stack accesses", 20u64)}  ${prof_asm_diff_pad_l("${a.stack_mem}", 7u64)}  ${prof_asm_diff_pad_l("${b.stack_mem}", 7u64)}  ${prof_asm_diff_pad_l(prof_asm_diff_ratio(a.stack_mem, b.stack_mem), 7u64)}")
+    lines.push("  ${prof_asm_diff_pad_r("xmm / ymm / zmm", 20u64)}  ${prof_asm_diff_pad_l("${a.xmm}/${a.ymm}/${a.zmm}", 7u64)}  ${prof_asm_diff_pad_l("${b.xmm}/${b.ymm}/${b.zmm}", 7u64)}  ${prof_asm_diff_pad_l(prof_asm_diff_ratio(a.ymm, b.ymm), 7u64)}")
+    if d.blood.top_calls.len() > 0u64 {
+        let cs: Vec<str> = ["${c.name} x${c.count}" for c in d.blood.top_calls]
+        lines.push("  blood calls: ${std.text.join(cs, ", ")}")
+    }
+    if d.rival.top_calls.len() > 0u64 {
+        let cs: Vec<str> = ["${c.name} x${c.count}" for c in d.rival.top_calls]
+        lines.push("  rival calls: ${std.text.join(cs, ", ")}")
+    }
+    if d.rival.mca is Option.Some(m) {
+        lines.push("  rival mca (${m.mcpu}, ${m.insns} insns): IPC ${prof_fmt_f64(m.ipc, 2u8)}  RThroughput ${prof_fmt_f64(m.block_rthroughput, 2u8)}")
+    }
+}
+
+/// Target, CPU, compiler and scratch paths for a `--diff-asm` comparison run.
+pub struct ProfAsmDiffSpec {
+    target_triple: str,
+    mcpu: str,
+    cc_path: str,
+    scratch: str,
+}
+
+/// Disassembles `rival_spec` (`<PATH[:SYM]>`) using `tool` and builds a `ProfileAsmDiff` against
+/// the first matched Blood function (`first_sym`, `first_raw_lines`, `blood_mca`).
+fn prof_asm_run_diff(
+    rival_spec: str,
+    blood_sym: AsmSymbol,
+    blood_raw_lines: Vec<str>,
+    blood_mca: Option<ProfileMca>,
+    tool: AsmDisasmTool,
+    want_mca: bool,
+    move spec: ProfAsmDiffSpec,
+    host_os: u8,
+) -> Result<ProfileAsmDiff, str> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let ProfAsmDiffSpec { target_triple, mcpu, cc_path, scratch } = move spec
+    let (rival_path, rival_sym_q) = prof_asm_diff_parse_spec(rival_spec)
+    if rival_path == "" {
+        return Result.Err("--diff-asm requires <PATH> or <PATH:SYM>")
+    }
+    if !prof_asm_arg_safe(rival_path) {
+        return Result.Err("--diff-asm path contains unsupported characters")
+    }
+    let query = if rival_sym_q != "" { rival_sym_q } else { blood_sym.display_name.clone() }
+    let empty_labels = Map.new<str, (str, str)>()
+    let (rsyms, _) = prof_asm_collect_symbols([rival_path.clone()], empty_labels)
+    let rmatches = prof_asm_match_symbols(rsyms, query)
+    if rmatches.len() == 0u64 {
+        return Result.Err("no symbol matching '$query' in rival binary '$rival_path'")
+    }
+    let rsym = rmatches[0u64]
+    let args = prof_asm_disasm_args(tool, rsym.obj_path, rsym.obj_sym, false)
+    let stdout = match prof_asm_exec_checked(tool, args) {
+        .Ok(s) => s
+        .Err(e) => return Result.Err(e)
+    }
+    let rival_raw_lines = if tool.kind is AsmDisasmKind.Otool {
+        prof_asm_extract_otool(stdout, rsym.obj_sym)
+    } else {
+        prof_asm_extract_objdump(stdout, rsym.obj_sym)
+    }
+    let (bmix, bcalls) = prof_asm_diff_classify(blood_raw_lines)
+    let (rmix, rcalls) = prof_asm_diff_classify(rival_raw_lines)
+    let rival_mca: Option<ProfileMca> = .None
+    if want_mca && rival_raw_lines.len() > 0u64 {
+        let is_arm64 = target_triple.starts_with("aarch64") || target_triple.starts_with("arm64")
+        let (clean_asm, insn_count) = prof_asm_sanitize_for_mca(rival_raw_lines, is_arm64)
+        let mca_tool = blood.drive_core.find_host_tool_for_cc("llvm-mca", blood.drive_core.ToolKind.Llvm, cc_path)
+        let (mo, _) = prof_asm_run_mca(move ProfAsmMcaRunSpec {
+            tool: mca_tool,
+            clean_asm,
+            insn_count,
+            fn_name: rsym.display_name.clone(),
+            triple: move target_triple,
+            mcpu: move mcpu,
+            scratch: move scratch,
+            target_os: host_os,
+        })
+        rival_mca = mo
+    }
+    Result.Ok(ProfileAsmDiff {
+        blood: ProfileAsmDiffSide {
+            label: blood_sym.display_name.clone(),
+            sym: blood_sym.raw_sym.clone(),
+            size_bytes: blood_sym.size_bytes,
+            mix: bmix,
+            top_calls: bcalls,
+            mca: blood_mca.clone(),
+        },
+        rival: ProfileAsmDiffSide {
+            label: rsym.display_name.clone(),
+            sym: rsym.raw_sym.clone(),
+            size_bytes: rsym.size_bytes,
+            mix: rmix,
+            top_calls: rcalls,
+            mca: rival_mca,
+        },
+        rival_path: prof_asm_basename(rival_path),
+    })
+}

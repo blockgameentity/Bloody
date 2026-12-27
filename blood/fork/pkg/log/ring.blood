@@ -1,0 +1,207 @@
+/// Bounded in-memory ring-buffer sink for tests and diagnostics.
+namespace log;
+
+priv struct RingState {
+    cap: u64,
+    min_level: std.log.Level,
+    dropped: u64,
+    entries: std.VecDeque<OwnedRecord>,
+    ids: SpanTracker.IdGen,
+    spans: SpanTracker,
+}
+
+/// Caller-owned bounded ring buffer passed by read borrow into `log.Ring`.
+/// Evicts the oldest record once full; tracks at most 1,024 concurrent active spans (additional
+/// spans return `.None` without emitting `SpanBegin`); consume via `Ring.Buffer.close`.
+/// This non-`linear` wrapper struct remains structurally linear via `Shared<Mutex<RingState>>`,
+/// so it can be embedded in non-`linear` application structs and released with `close`.
+pub struct Ring.Buffer {
+    priv inner: std.sync.Shared<std.sync.Mutex<RingState>>,
+}
+
+/// Creates a `Ring.Buffer` holding at most `capacity` records (accepting all levels from `Trace`).
+pub fn Ring.Buffer.new(capacity: u64) -> Ring.Buffer { Ring.Buffer.with_min_level(capacity, .Trace) }
+
+/// Upper bound enforced on `Ring.Buffer` capacity.
+pub const MAX_RING_CAPACITY: u64 = 1_048_576u64
+
+/// Creates a `Ring.Buffer` holding at most `capacity` records (clamped to `MAX_RING_CAPACITY`)
+/// at or above `min_level`. Storage grows lazily on insert.
+pub fn Ring.Buffer.with_min_level(capacity: u64, min_level: std.log.Level) -> Ring.Buffer {
+    let cap: u64 = if capacity > MAX_RING_CAPACITY { MAX_RING_CAPACITY } else { capacity }
+    let st = RingState {
+        cap,
+        min_level,
+        dropped: 0,
+        entries: std.VecDeque.new<OwnedRecord>(),
+        ids: SpanTracker.IdGen.monotonic(),
+        spans: SpanTracker.new(),
+    }
+    Ring.Buffer { inner: std.sync.Shared.new_mutex<RingState>(move st) }
+}
+
+/// Number of records currently stored in `buf`.
+pub fn Ring.Buffer.len(buf: Ring.Buffer) -> u64 {
+    std.sync.Shared.with_mutex<RingState, u64>(buf.inner, |mut st: RingState| -> u64 { st.entries.len() })
+}
+
+/// Maximum number of records `buf` retains before evicting the oldest.
+pub fn Ring.Buffer.cap(buf: Ring.Buffer) -> u64 {
+    std.sync.Shared.with_mutex<RingState, u64>(buf.inner, |mut st: RingState| -> u64 { st.cap })
+}
+
+/// Total number of records evicted or dropped due to reaching `cap`.
+pub fn Ring.Buffer.dropped(buf: Ring.Buffer) -> u64 {
+    std.sync.Shared.with_mutex<RingState, u64>(buf.inner, |mut st: RingState| -> u64 { st.dropped })
+}
+
+/// Removes all stored records from `buf` without resetting `dropped`.
+pub fn Ring.Buffer.clear(buf: Ring.Buffer) {
+    std.sync.Shared.with_mutex<RingState, ()>(buf.inner, |mut st: RingState| -> () { st.entries.clear() })
+}
+
+/// Returns a cloned FIFO snapshot of all currently buffered records.
+pub fn Ring.Buffer.snapshot(buf: Ring.Buffer) -> Vec<OwnedRecord> {
+    std.sync.Shared.with_mutex<RingState, Vec<OwnedRecord>>(buf.inner, |mut st: RingState| -> Vec<OwnedRecord> {
+        let n = st.entries.len()
+        let out: Vec<OwnedRecord> = Vec.with_capacity(n)
+        for i in 0..n {
+            if st.entries.get(i) is .Some(rec) { out.push(rec.to_owned()) }
+        }
+        out
+    })
+}
+
+/// Moves all currently buffered records out in FIFO order, leaving `buf` empty.
+pub fn Ring.Buffer.drain(buf: Ring.Buffer) -> Vec<OwnedRecord> {
+    std.sync.Shared.with_mutex<RingState, Vec<OwnedRecord>>(buf.inner, |mut st: RingState| -> Vec<OwnedRecord> {
+        let out: Vec<OwnedRecord> = Vec.with_capacity(st.entries.len())
+        while st.entries.pop_front() is .Some(rec) { out.push(move rec) }
+        out
+    })
+}
+
+/// Releases a `Ring.Buffer`.
+pub fn Ring.Buffer.close(move buf: Ring.Buffer) {
+    let Ring.Buffer { inner } = move buf
+    std.sync.Shared.release_mutex<RingState>(move inner)
+}
+
+// Callers handle st.cap == 0 before constructing OwnedRecord.
+priv fn ring_push(mut st: RingState, move rec: OwnedRecord) {
+    if st.entries.len() >= st.cap {
+        let _ = st.entries.pop_front()
+        st.dropped += 1
+    }
+    st.entries.push_back(move rec)
+}
+
+priv fn ring_enabled(buf: Ring.Buffer, level: std.log.Level) -> bool {
+    std.sync.Shared.with_mutex<RingState, bool>(buf.inner, |mut st: RingState| -> bool {
+        level_at_least(level, st.min_level)
+    })
+}
+
+priv fn ring_preflight(buf: Ring.Buffer, level: std.log.Level, parent: Option<std.log.SpanContext>) -> SpanTracker.Preflight {
+    std.sync.Shared.with_mutex<RingState, SpanTracker.Preflight>(buf.inner, { mut st: RingState =>
+        SpanTracker.preflight(st.spans, level_at_least(level, st.min_level), parent)
+    })
+}
+
+priv fn ring_resolve_ctx(buf: Ring.Buffer, ctx: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> {
+    match ctx {
+        .Some(c) => .Some(c),
+        .None => std.sync.Shared.with_mutex<RingState, Option<std.log.SpanContext>>(buf.inner, |mut st: RingState| -> Option<std.log.SpanContext> {
+            SpanTracker.current(st.spans)
+        }),
+    }
+}
+
+priv fn ring_emit(buf: Ring.Buffer, ts_ns: i64, level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) -> Option<std.log.SpanContext> {
+    std.sync.Shared.with_mutex<RingState, Option<std.log.SpanContext>>(buf.inner, |mut st: RingState| -> Option<std.log.SpanContext> {
+        let eff_ctx = resolve_ctx(st.spans, ctx)
+        if !level_at_least(level, st.min_level) { return eff_ctx }
+        if st.cap == 0 { st.dropped += 1; return eff_ctx }
+        ring_push(mut st, event_record(ts_ns, level, target, eff_ctx, msg, fields))
+        eff_ctx
+    })
+}
+
+priv fn ring_begin(buf: Ring.Buffer, ts_ns: i64, now_ns: u64, level: std.log.Level, target: str, eff_parent: Option<std.log.SpanContext>, inner: Option<SpanTracker.Meta>, name: str, fields: [std.log.Field]) -> Option<SpanTracker.Meta> {
+    std.sync.Shared.with_mutex<RingState, Option<SpanTracker.Meta>>(buf.inner, { mut st: RingState =>
+        let (meta, ds_opened) = SpanTracker.IdGen.resolve(st.ids, eff_parent, inner, now_ns)
+        if !SpanTracker.begin_emitted(mut st.spans, meta, level, target, name, ds_opened) {
+            return if ds_opened { .Some(meta) } else { .None }
+        }
+        if st.cap == 0 { st.dropped += 1; return .Some(meta) }
+        ring_push(mut st, span_begin_record(ts_ns, level, target, meta, name, fields))
+        .Some(meta)
+    })
+}
+
+priv fn ring_enter_shadow(buf: Ring.Buffer, meta: SpanTracker.Meta, level: std.log.Level) {
+    std.sync.Shared.with_mutex<RingState, ()>(buf.inner, |mut st: RingState| -> () {
+        SpanTracker.enter_shadow(mut st.spans, meta, level)
+    })
+}
+
+priv fn ring_end(buf: Ring.Buffer, ts_ns: i64, now_ns: u64, meta: SpanTracker.Meta, status: std.log.SpanStatus, fields: [std.log.Field]) -> bool {
+    std.sync.Shared.with_mutex<RingState, bool>(buf.inner, |mut st: RingState| -> bool {
+        let (act_opt, forward) = SpanTracker.leave_emitted(mut st.spans, meta.ctx)
+        let .Some(act) = act_opt else { return forward }
+        if st.cap == 0 { st.dropped += 1; return forward }
+        ring_push(mut st, span_end_record(ts_ns, now_ns, meta, act.level, move act.target, act.parent_id, move act.name, status, fields))
+        forward
+    })
+}
+
+/// Self-wrapping in-memory ring-buffer `std.Log` sink (OR-gates `enabled`, mints monotonic
+/// process-unique IDs without `Random` via `std.sync.next_unique_id`, tracks at most 1,024
+/// concurrent active spans, and forwards `end_span` downstream only when opened downstream).
+pub layer Ring(buf: Ring.Buffer): std.Log needs { std.Log, std.sys.Clock } {
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        ring_enabled(buf, level) || std.Log.enabled(level, target)
+    }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let eff_ctx: Option<std.log.SpanContext> = if ring_enabled(buf, level) {
+            let ts_ns = std.sys.Clock.wall().ns
+            ring_emit(buf, ts_ns, level, target, ctx, msg, fields)
+        } else {
+            ring_resolve_ctx(buf, ctx)
+        }
+        std.Log.emit(level, target, eff_ctx, msg, fields)
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        match ring_preflight(buf, level, parent) {
+            .Full => .None,
+            .Shadow(eff_parent) => match std.Log.begin_span(level, target, eff_parent, name, fields) {
+                .Some(open) => {
+                    let meta = SpanTracker.Meta.from_open(move open)
+                    ring_enter_shadow(buf, meta, level)
+                    .Some(SpanTracker.Meta.to_open(meta))
+                },
+                .None => .None,
+            },
+            .Ready(eff_parent) => {
+                let inner: Option<SpanTracker.Meta> = match std.Log.begin_span(level, target, eff_parent, name, fields) {
+                    .Some(open) => .Some(SpanTracker.Meta.from_open(move open)),
+                    .None => .None,
+                }
+                let ts_ns = std.sys.Clock.wall().ns
+                let now_ns = std.sys.Clock.now()
+                match ring_begin(buf, ts_ns, now_ns, level, target, eff_parent, inner, name, fields) {
+                    .Some(meta) => .Some(SpanTracker.Meta.to_open(meta)),
+                    .None => .None,
+                }
+            },
+        }
+    }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let meta = SpanTracker.Meta.from_open(move open)
+        let ts_ns = std.sys.Clock.wall().ns
+        let now_ns = std.sys.Clock.now()
+        if ring_end(buf, ts_ns, now_ns, meta, status, fields) {
+            std.Log.end_span(SpanTracker.Meta.to_open(meta), status, fields)
+        }
+    }
+}

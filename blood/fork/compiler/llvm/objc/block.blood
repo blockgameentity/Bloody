@@ -1,0 +1,685 @@
+/// Zero-RC Darwin Objective-C `Block_literal_1` + `Block_descriptor_1` emitter (`BlockView`,
+/// `OnceBlock`, `ObjcBlock`): exact 32-byte 64-bit Apple ABI header (`PtrWidth.B64` required;
+/// 32-bit targets fail with `BodyGap` in `objc_block_layout` and `objc_block_type_encoding`), `_NSConcreteStackBlock`,
+/// `_Block_copy` / `_Block_release`, `objc_autoreleasePoolPush` / `Pop`, and B0-FFI-2
+/// foreign-pthread arena adoption/cleanup (`@__blood_cb_arena_exit`) with zero RC on Blood values.
+/// Non-Darwin 64-bit targets still emit layout/helpers paired with trapping runtime stubs.
+namespace compiler;
+
+/// 64-bit Apple `Block_literal_1` header size (`<{ ptr, i32, i32, ptr, ptr }>` = 32 bytes at `PtrWidth.B64`).
+/// All offsets, alignments (`align 8`), and `OBJC_BLOCK_DESC_TY` require `PtrWidth.B64`.
+pub const OBJC_BLOCK_HEADER_BYTES: u64 = 32
+pub const OBJC_BLOCK_USE_STRET: u32 = 536870912
+pub const OBJC_BLOCK_FLAGS_OWNING: u32 = 1107296256
+pub const OBJC_BLOCK_DESC_TY: str = "{ i64, i64, ptr, ptr, ptr }"
+
+pub struct ObjcBlockCap {
+    field_idx: u64, ty: u32, llvm_ty: str, align: u64, size: u64,
+    by_ptr: bool, is_slice: bool, owns: bool, is_move: bool,
+}
+
+pub struct ObjcBlockLayout {
+    struct_ty: str, header_size: u64, total_size: u64, align: u64, flags: u32,
+    use_sret: bool, claim_field: Option<u64>, claim_offset: Option<u64>, caps: Vec<ObjcBlockCap>,
+}
+
+priv const OBJC_BLOCK_SYMS: [str; 4] = [
+    "_Block_copy",
+    "_Block_release",
+    "objc_autoreleasePoolPush",
+    "objc_autoreleasePoolPop",
+]
+
+/// Canonical LLVM prototype for the four Apple block / autorelease-pool runtime symbols, shared
+/// by `objc_block_decls` and `collect_ccall_decls` so a unit using both a `CParam.Block` and a
+/// direct `extern service` call emits one unified declaration or non-Darwin stub per symbol.
+/// `_Block_copy`, `_Block_release`, and `objc_autoreleasePoolPop` omit `nounwind` because on
+/// Darwin their copy/dispose helpers and `-dealloc` can raise an `NSException`. All four symbols
+/// are Darwin-only ([[is_darwin_only]]), so non-Darwin targets route them through
+/// [[stub_missing_c_decl]], which marks the trapping stubs `nounwind`. `objc_autoreleasePoolPush`
+/// stays `nounwind` because it only pushes a pool sentinel without invoking user code (and the
+/// Objective-C ARC specification forbids throwing from it).
+pub fn objc_block_c_sig(symbol: str) -> Option<RtCSig> {
+    match symbol {
+        "_Block_copy" => Option.Some(RtCSig { sym: "_Block_copy", ret: "ptr", params: "ptr", attrs: "" })
+        "_Block_release" => Option.Some(RtCSig { sym: "_Block_release", ret: "void", params: "ptr", attrs: "" })
+        "objc_autoreleasePoolPush" => Option.Some(RtCSig { sym: "objc_autoreleasePoolPush", ret: "ptr", params: "", attrs: " nounwind" })
+        "objc_autoreleasePoolPop" => Option.Some(RtCSig { sym: "objc_autoreleasePoolPop", ret: "void", params: "ptr", attrs: "" })
+        _ => Option.None
+    }
+}
+
+pub fn objc_block_decls(target: LlvmTarget) -> Vec<EmitRow> {
+    let darwin = target_is_darwin(target)
+    let out: Vec<EmitRow> = [if darwin {
+        external_global_row("@_NSConcreteStackBlock", "@_NSConcreteStackBlock = external global ptr")
+    } else {
+        global_row("@_NSConcreteStackBlock", "@_NSConcreteStackBlock = internal global ptr null, align 8", true)
+    }]
+    for i in 0..OBJC_BLOCK_SYMS.len() {
+        if objc_block_c_sig(OBJC_BLOCK_SYMS[i]) is Option.Some(s) {
+            out.push(if darwin { c_decl(s.sym, c_sig_decl(s)) } else { stub_missing_c_decl(s) })
+        }
+    }
+    if !darwin { out.push(c_decl("llvm.trap", DECL_TRAP)) }
+    out
+}
+
+priv fn objc_block_kind_suffix(kind: ObjcBlockKind) -> str {
+    match kind { ObjcBlockKind.View => "v", ObjcBlockKind.Once => "o", ObjcBlockKind.Repeatable => "r" }
+}
+
+priv fn objc_block_tag(m: BirModule, memo: EmitMemo, key: u32, kind: ObjcBlockKind) -> str fails { BodyGap } {
+    "${memo_cb_tag(m, memo, key)?}_${objc_block_kind_suffix(kind)}"
+}
+
+pub fn objc_block_uses_sret(m: BirModule, mut memo: EmitMemo, target: LlvmTarget, ret: CRet) -> bool fails { BodyGap } {
+    match ret {
+        CRet.StructVal { def } => c_in_memory(c_aggregate(m, mut memo, target, def)?)
+        _ => false
+    }
+}
+
+/// Enforce the 64-bit Apple `Block_literal_1` ABI pointer width required by both
+/// [[objc_block_layout]] and [[objc_block_type_encoding]].
+priv fn require_objc_block_b64(target: LlvmTarget, ptr: PtrWidth) fails { BodyGap } {
+    if !(target_ptr_width(target) is PtrWidth.B64) {
+        fail BodyGap { reason: "Objective-C blocks require a 64-bit target (PtrWidth.B64); 32-bit targets are unsupported by the 64-bit Block_literal_1 emitter" }
+    }
+    if !(ptr is PtrWidth.B64) {
+        fail BodyGap { reason: "Objective-C blocks require a 64-bit ABI memo (PtrWidth.B64)" }
+    }
+}
+
+/// Apple ObjC block type encoding string: `<ret><frame>@?0<p0><off0>...`, each offset the running
+/// total of the sizes before it from the block pointer's 8, as clang writes `@encode` of a block.
+/// Enforces `PtrWidth.B64` via [[require_objc_block_b64]], suspends `memo.track_types`, validates
+/// `StructVal` records via [[tramp_check_cb_records]] and [[objc_encode_record]], enforces
+/// [[OBJC_ENC_MAX_DEPTH]], [[OBJC_ENC_MAX_VISITS]], and [[OBJC_ENC_MAX_BYTES]] cumulatively, and
+/// uses checked `u64` addition for the running frame offset.
+pub fn objc_block_type_encoding(m: BirModule, mut memo: EmitMemo, target: LlvmTarget, cb: CCallback) -> str fails { BodyGap } {
+    require_objc_block_b64(target, memo.abi.ptr)?
+    objc_enc_check_params(cb.params.len())?
+    let was_track_types = memo.track_types
+    memo.track_types = false
+    defer { memo.track_types = was_track_types }
+    let seen: Vec<u32> = Vec.new()
+    let spill = SpillU32Set {}
+    tramp_check_cb_records(m, mut memo.abi, cb, "Objective-C block", mut seen, mut spill)?
+    let target_row = objc_cb_fn_row(m, memo.abi, cb)?
+    let st = ObjcEncState {}
+    let r = ""
+    let ret_hint = objc_cb_ret_bool(m, target_row)
+    objc_encode_ret(mut r, m, mut memo, target, cb.ret, ret_hint, mut st)?
+    let off: u64 = 8
+    let tail = ""
+    objc_enc_push(mut tail, mut st, "@?0")?
+    for pi in 0..cb.params.len() {
+        objc_enc_take_visit(mut st)?
+        let hint = objc_cb_param_bool(m, target_row, cb.captures, pi)
+        let slot = ObjcParamSlot { param: cb.params[pi], form: .Block, hint }
+        objc_encode_param(mut tail, mut off, m, mut memo, target, slot, mut st)?
+    }
+    let frame_txt = "$off"
+    objc_enc_take_bytes(mut st, frame_txt.len())?
+    "$r$frame_txt$tail"
+}
+
+/// Whether `sig` has any `CParam.Block` parameter.
+pub fn sig_has_objc_block(sig: CSignature) -> bool {
+    for p in sig.params { if p is CParam.Block { return true } }
+    false
+}
+
+/// The `ObjcBlockKind` of callback ordinal `ci` if `sig.params` passes it as `CParam.Block`.
+pub fn sig_block_kind_for(sig: CSignature, ci: u64) -> Option<ObjcBlockKind> {
+    for p in sig.params {
+        if p is CParam.Block { index, kind } && index.to_u64() == ci { return Option.Some(kind) }
+    }
+    Option.None
+}
+
+/// Compute exact 64-bit Apple 32-byte `Block_literal_1` header + optional `Once` atomic claim +
+/// captures, enforcing `PtrWidth.B64`, bounded type ids and representable signature/capture layouts
+/// ([[tramp_check_sig_ty]] / [[layout_or_gap]]), checked `u64` offset arithmetic,
+/// [[MAX_STACK_FRAME_BYTES]] (including alignment slack via [[fn_frame_charge]]), and each Zero-RC
+/// tier's capture discipline.
+pub fn objc_block_layout(m: BirModule, mut memo: EmitMemo, target: LlvmTarget, key: u32, kind: ObjcBlockKind, cb: CCallback) -> ObjcBlockLayout fails { BodyGap } {
+    require_objc_block_b64(target, memo.abi.ptr)?
+    let f = m.functions[fn_row_or_gap(memo.abi.functions, key)?].function
+    if f.fails is Option.Some { fail BodyGap { reason: "Objective-C blocks cannot unwind Blood failures" } }
+    if cb.captures > f.params.len() || cb.params.len() != f.params.len() - cb.captures {
+        fail BodyGap { reason: "Objective-C block parameter + capture count does not match target function" }
+    }
+    let ty_seen: Vec<u32> = Vec.new()
+    let ty_spill = SpillU32Set {}
+    let cap_layouts: Vec<TypeLayout> = Vec.with_capacity(cb.captures)
+    for i in 0..f.params.len() {
+        let is_cap = i >= cb.params.len()
+        let site = if is_cap { "Objective-C block capture ${i - cb.params.len()}" } else { "Objective-C block param $i" }
+        let sa = tramp_check_sig_ty(m, mut memo.abi, f.params[i].ty, site, mut ty_seen, mut ty_spill)?
+        if is_cap { cap_layouts.push(sa) }
+    }
+    let _ = tramp_check_sig_ty(m, mut memo.abi, f.return_type, "Objective-C block return", mut ty_seen, mut ty_spill)?
+    tramp_check_cb_records(m, mut memo.abi, cb, "Objective-C block", mut ty_seen, mut ty_spill)?
+    let abi = callee_abi(m, mut memo.abi, key, f)
+    for i in 0..cb.params.len() {
+        if cb.params[i] is CParam.StructVal { def } {
+            let _ = c_aggregate(m, mut memo, target, def)?
+        }
+    }
+    let use_sret = objc_block_uses_sret(m, mut memo, target, cb.ret)?
+    let flags: u32 = if use_sret && target is LlvmTarget.X86_64MacOs {
+        OBJC_BLOCK_FLAGS_OWNING | OBJC_BLOCK_USE_STRET
+    } else { OBJC_BLOCK_FLAGS_OWNING }
+    let fields: Vec<str> = ["ptr", "i32", "i32", "ptr", "ptr"]
+    let off: u64 = OBJC_BLOCK_HEADER_BYTES
+    let max_al: u64 = 8
+    let (claim_field, claim_offset): (Option<u64>, Option<u64>) = if kind is ObjcBlockKind.Once {
+        fields.push("i32")
+        off = off + 4
+        (Option.Some(5u64), Option.Some(OBJC_BLOCK_HEADER_BYTES))
+    } else { (Option<u64>.None, Option<u64>.None) }
+    let caps: Vec<ObjcBlockCap> = Vec.new()
+    let offs: Vec<u64> = Vec.new()
+    for k in 0..cb.captures {
+        let pj = cb.params.len() + k
+        let p = f.params[pj]
+        let pa = abi.params[pj]
+        let cty = p.ty
+        let cap_sa = cap_layouts[k]
+        let owns = owns_buf(m, cty, mut memo.abi)
+        let is_move = p.convention is ParamConvention.Move
+        match kind {
+            ObjcBlockKind.View => if is_move && owns {
+                fail BodyGap { reason: "BlockView cannot move an owning value; borrow it or use OnceBlock" }
+            }
+            ObjcBlockKind.Once => if p.convention is ParamConvention.Inout {
+                fail BodyGap { reason: "OnceBlock cannot capture mut borrows; use BlockView or move an owned value" }
+            } else if owns && !is_move {
+                fail BodyGap { reason: "OnceBlock cannot borrow an owning value; move it or capture a bitwise-copyable value" }
+            }
+            ObjcBlockKind.Repeatable => if p.convention is ParamConvention.Inout || is_move {
+                fail BodyGap { reason: "ObjcBlock captures must be read-only Shareable values; use OnceBlock for move or BlockView for mut" }
+            } else if owns {
+                fail BodyGap { reason: "ObjcBlock cannot borrow an owning value; capture a bitwise-copyable value or use OnceBlock with move" }
+            }
+        }
+        // A view of interior-mutable state reads it where it lives, when the block runs.
+        let shared_read = kind is ObjcBlockKind.View && (pa is ParamAbi.Scalar || pa is ParamAbi.Coerced) && interior_mut(m, mut memo.abi, cty)
+        let (store_ty, sz, al, by_ptr, is_slice): (str, u64, u64, bool, bool) = if shared_read { ("ptr", 8u64, 8u64, true, false) } else if kind is ObjcBlockKind.View {
+            match pa {
+                ParamAbi.RefPtr { .. } | ParamAbi.AggregateByMovePtr { .. } => ("ptr", 8u64, 8u64, true, false)
+                ParamAbi.UnpackedSlice { .. } => ("{ ptr, i64 }", 16u64, 8u64, false, true)
+                ParamAbi.Coerced | ParamAbi.Scalar { .. } => {
+                    // A word pair is captured as the value it is (a compact 9..15-byte pair is not 16).
+                    (mem_ty(m, mut memo, cty), cap_sa.size, cap_sa.align, false, false)
+                }
+            }
+        } else {
+            if pa is ParamAbi.UnpackedSlice || wraps_borrow(m, memo.abi, cty) {
+                fail BodyGap { reason: "escaping ObjC block cannot capture a borrowed slice or view" }
+            }
+            if wraps_linear(m, memo.abi, cty) {
+                fail BodyGap { reason: "escaping ObjC block cannot capture a linear value; borrow it in a BlockView or capture a bitwise-copyable value" }
+            }
+            if inline_atomic(m, memo.abi, cty) {
+                fail BodyGap { reason: "escaping ObjC block would copy an atomic by value: a plain copy of it races its writers and detaches it; capture a shared handle instead" }
+            }
+            if cap_sa.align > 16 {
+                fail BodyGap { reason: "escaping ObjC block cannot capture a value aligned to ${cap_sa.align}: _Block_copy moves the block to a 16-byte-aligned heap copy; capture a view of it in a BlockView, or a handle" }
+            }
+            (mem_ty(m, mut memo, cty), cap_sa.size, cap_sa.align, false, false)
+        }
+        fn_frame_charge(mut off, mut max_al, sz, al, "Objective-C block")?
+        offs.push(off - sz)
+        caps.push(ObjcBlockCap { field_idx: 0u64, ty: cty, llvm_ty: store_ty, align: al, size: sz, by_ptr, is_slice, owns, is_move })
+    }
+    // The literal is packed with explicit padding, so each capture sits at the offset its own
+    // alignment gives it (an `@align` record's LLVM type knows only its fields' alignment).
+    let end: u64 = OBJC_BLOCK_HEADER_BYTES + if kind is ObjcBlockKind.Once { 4u64 } else { 0u64 }
+    for k in 0..caps.len() {
+        if offs[k] > end { fields.push("[${offs[k] - end} x i8]") }
+        caps[k].field_idx = fields.len()
+        fields.push(caps[k].llvm_ty.clone())
+        end = checked_add(offs[k], caps[k].size) ?? fail BodyGap { reason: "Objective-C block: layout size overflow" }
+    }
+    let total_size: u64 = align_up(off, max_al) ?? fail BodyGap { reason: "Objective-C block: layout size overflow" }
+    if total_size > end { fields.push("[${total_size - end} x i8]") }
+    ObjcBlockLayout { struct_ty: "<{ ${c_join(fields)} }>", header_size: OBJC_BLOCK_HEADER_BYTES, total_size, align: max_al, flags, use_sret, claim_field, claim_offset, caps }
+}
+
+/// Whether `ty` holds a `view` or `mut` anywhere inside it: an escaping block that copies such a
+/// field outlives the borrow it names, so a capture that wraps one is refused exactly as a bare
+/// view is, through structs, enums, tuples and arrays alike.
+@derive(Copy)
+priv enum BlockWrapKind { Borrow, Linear }
+
+pub fn wraps_borrow(m: BirModule, memo: AbiMemo, ty: u32) -> bool {
+    let seen: Vec<u32> = Vec.new()
+    let spill = SpillU32Set {}
+    block_wraps_walk(m, memo, ty, BlockWrapKind.Borrow, mut seen, mut spill)
+}
+
+/// Whether `ty` is or contains a `linear` struct or enum anywhere inside it (structs, enums,
+/// tuples, arrays, views, muts): an escaping block (`Once` / `Repeatable`) copies captures via
+/// `_Block_copy` without retaining referents or running linear destructors, so borrowing a linear
+/// handle (e.g. `objc.Retained<T>`) would UAF after caller drop and moving one would leak on cancel.
+pub fn wraps_linear(m: BirModule, memo: AbiMemo, ty: u32) -> bool {
+    let seen: Vec<u32> = Vec.new()
+    let spill = SpillU32Set {}
+    block_wraps_walk(m, memo, ty, BlockWrapKind.Linear, mut seen, mut spill)
+}
+
+priv fn block_wraps_walk(m: BirModule, memo: AbiMemo, ty: u32, kind: BlockWrapKind, mut seen: Vec<u32>, mut spill: SpillU32Set) -> bool {
+    let slot = ty.to_u64()
+    if slot >= m.types.len() { return true }
+    if spill_u32_has(seen, mut spill, ty) { return false }
+    spill_u32_push(mut seen, mut spill, ty)
+    match m.types[slot] {
+        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Str
+        | BirTypeNode.Simd { .. } | BirTypeNode.Fn { .. } => false
+        BirTypeNode.Closure { .. } => true
+        BirTypeNode.View { elem } | BirTypeNode.Mut { elem } | BirTypeNode.Slice { elem } => match kind {
+            BlockWrapKind.Borrow => true
+            BlockWrapKind.Linear => block_wraps_walk(m, memo, elem, kind, mut seen, mut spill)
+        }
+        BirTypeNode.Buf { elem } | BirTypeNode.Array { elem, .. } | BirTypeNode.RuntimeCell { elem, .. } =>
+            block_wraps_walk(m, memo, elem, kind, mut seen, mut spill)
+        BirTypeNode.Struct { def } => match memo_struct_row(memo, def) {
+            Option.Some(row) => {
+                let s = m.structs[row.to_u64()]
+                if kind is BlockWrapKind.Linear && s.linear { return true }
+                for f in s.fields { if block_wraps_walk(m, memo, f.ty, kind, mut seen, mut spill) { break true } } else { false }
+            }
+            Option.None => true
+        }
+        BirTypeNode.Enum { def } => match memo_enum_row(memo, def) {
+            Option.Some(row) => {
+                let e = m.enums[row.to_u64()]
+                if kind is BlockWrapKind.Linear && e.linear { return true }
+                for v in e.variants {
+                    for f in v.fields { if block_wraps_walk(m, memo, f.ty, kind, mut seen, mut spill) { return true } }
+                }
+                false
+            }
+            Option.None => true
+        }
+        BirTypeNode.Tuple { items } => for i in 0..items.len() { if block_wraps_walk(m, memo, items[i], kind, mut seen, mut spill) { break true } } else { false }
+    }
+}
+
+/// Emit `%ObjcBlock_<tag>`, shared `%ObjcBlockDesc`, signature global, descriptor constant,
+/// `copy_helper`, `dispose_helper`, and `invoke` with autorelease pool + foreign-thread arena guard.
+/// Under [[cdylib_firewall]], helpers that can trap save and null `@__blood_export_jmp` before any
+/// trapping operation and restore it on normal return (after `objc_autoreleasePoolPop` in `invoke`).
+/// Emitted rows are staged locally; on `BodyGap`, newly recorded TLS tracking, `TrapSiteTable`
+/// entries, and `trap_interns` are rolled back (clearing the private lazy site index when `sites`
+/// shrinks), leaving `rows`, `memo.tracking.meta.tls`, and `traps` records intact.
+pub fn emit_objc_block_helpers(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, mut traps: TrapSiteTable, target: LlvmTarget, flags: HeadFlags, key: u32, kind: ObjcBlockKind, cb: CCallback, rt_mode: RtMode, apple_objc: bool) -> ObjcBlockLayout fails { BodyGap } {
+    if target_is_darwin(target) && !apple_objc {
+        fail BodyGap { reason: "Darwin Objective-C block helpers require apple_objc (libobjc unwind personality and guarded pool pop)" }
+    }
+    let tls_mark = memo.tracking.meta.tls.len()
+    let sites_mark = traps.sites.len()
+    let allocs_mark = traps.allocs.len()
+    let interns_mark = traps.trap_interns
+    let committed: bool = false
+    defer {
+        if !committed {
+            memo.tracking.meta.tls.truncate(tls_mark)
+            if traps.sites.len() != sites_mark {
+                traps.sites.truncate(sites_mark)
+                reset_trap_site_index(mut traps)
+            }
+            traps.allocs.truncate(allocs_mark)
+            traps.trap_interns = interns_mark
+        }
+    }
+    let layout = objc_block_layout(m, mut memo, target, key, kind, cb)?
+    let tag = objc_block_tag(m, memo, key, kind)?
+    let bty = "%ObjcBlock_$tag"
+    let blame_sym = memo_blame_symbol(m, memo, key)?
+    let sig_txt = objc_block_type_encoding(m, mut memo, target, cb)?
+    let guard_jmp: bool = cdylib_firewall(rt_mode, target)
+    let staged: Vec<EmitRow> = Vec.with_capacity(6u64)
+    staged.push(named_row(bty, "$bty = type ${layout.struct_ty}\n"))
+    staged.push(cstr_row("@__blood_blk_sig_$tag", sig_txt))
+    staged.push(global_row("@__blood_blk_desc_$tag", "@__blood_blk_desc_$tag = internal constant $OBJC_BLOCK_DESC_TY { i64 0, i64 ${layout.total_size}, ptr @__blood_blk_copy_$tag, ptr @__blood_blk_dispose_$tag, ptr @__blood_blk_sig_$tag }, align 8\n", true))
+    let copy: str = ""
+    if kind is ObjcBlockKind.View && layout.caps.len() > 0 {
+        let site = intern_site(mut traps, blame_sym, Option<u32>.None, target)
+        let copy_i: Vec<str> = Vec.new()
+        if guard_jmp {
+            declare_cb_export_jmp(mut traps, rt_mode, target)
+            copy_i.push(CB_JMP_ALLOCA_INST.clone())
+            for i in 0..CB_JMP_SAVE_INSTS.len() { copy_i.push(CB_JMP_SAVE_INSTS[i].clone()) }
+        }
+        copy_i.push("call void @__blood_trap_assertion_failed(ptr $site) #1")
+        copy_i.push("unreachable")
+        push_ir_fn(mut copy, "define internal void @__blood_blk_copy_$tag(ptr %dst, ptr %src) #0", [("entry", copy_i)])
+    } else {
+        push_ir_fn(mut copy, "define internal void @__blood_blk_copy_$tag(ptr %dst, ptr %src) #0", [("entry", ["ret void"])])
+    }
+    staged.push(text_def_row("@__blood_blk_copy_$tag", copy, true))
+    let dispose: str = ""
+    let disp_i: Vec<str> = Vec.new()
+    if !(kind is ObjcBlockKind.View) {
+        for i in 0..layout.caps.len() {
+            let cap = layout.caps[i]
+            if cap.owns && cap.is_move {
+                let g = type_glue_tag_in(m, memo, cap.ty)?
+                disp_i.push("%dp$i = getelementptr inbounds $bty, ptr %src, i64 0, i32 ${cap.field_idx}")
+                disp_i.push("call void @__blood_drop_$g(ptr nonnull %dp$i)")
+            }
+        }
+    }
+    let guard_disp: bool = guard_jmp && disp_i.len() > 0
+    if guard_disp {
+        declare_cb_export_jmp(mut traps, rt_mode, target)
+        let guarded: Vec<str> = Vec.new()
+        for i in 0..CB_JMP_SAVE_INSTS.len() { guarded.push(CB_JMP_SAVE_INSTS[i].clone()) }
+        guarded.append_move(move disp_i)
+        let rest = cb_jmp_restore_insts("ret")
+        for i in 0..rest.len() { guarded.push(rest[i].clone()) }
+        disp_i = guarded
+    }
+    if kind is ObjcBlockKind.Once && disp_i.len() > 0 {
+        let entry_i: Vec<str> = [
+            "%clp = getelementptr inbounds $bty, ptr %src, i64 0, i32 5",
+            "%cl = load atomic i32, ptr %clp acquire, align 4",
+            "%uninvoked = icmp eq i32 %cl, 0",
+            "br i1 %uninvoked, label %drop_caps, label %done",
+        ]
+        if guard_disp { push_front(mut entry_i, CB_JMP_ALLOCA_INST) }
+        disp_i.push("br label %done")
+        push_ir_fn(mut dispose, "define internal void @__blood_blk_dispose_$tag(ptr %src) #0", [
+            ("entry", entry_i),
+            ("drop_caps", disp_i),
+            ("done", ["ret void"]),
+        ])
+    } else {
+        if guard_disp { push_front(mut disp_i, CB_JMP_ALLOCA_INST) }
+        disp_i.push("ret void")
+        push_ir_fn(mut dispose, "define internal void @__blood_blk_dispose_$tag(ptr %src) #0", [("entry", disp_i)])
+    }
+    staged.push(text_def_row("@__blood_blk_dispose_$tag", dispose, true))
+    let invoke: str = ""
+    let inv_sym = "@__blood_blk_invoke_$tag"
+    let inv_ctx = ObjcBlockInvokeCtx {
+        m, target, flags, key, kind, cb, layout, bty, rt_mode, apple_objc,
+    }
+    emit_objc_block_invoke(mut invoke, mut memo, mut traps, inv_ctx, inv_sym)?
+    staged.push(text_def_row(inv_sym, invoke, true))
+    move_rows_into(mut rows, move staged)
+    committed = true
+    layout
+}
+
+/// Shared read-only inputs for [[emit_objc_block_invoke]].
+@derive(Copy)
+priv struct ObjcBlockInvokeCtx {
+    priv m: view BirModule
+    priv target: LlvmTarget
+    priv flags: HeadFlags
+    priv key: u32
+    priv kind: ObjcBlockKind
+    priv cb: view CCallback
+    priv layout: view ObjcBlockLayout
+    priv bty: view str
+    priv rt_mode: RtMode
+    priv apple_objc: bool
+}
+
+priv fn emit_objc_block_invoke(mut out: str, mut memo: EmitMemo, mut traps: TrapSiteTable, ctx: ObjcBlockInvokeCtx, inv_sym: str) fails { BodyGap } {
+    let ObjcBlockInvokeCtx { m, target, flags, key, kind, cb, layout, bty, rt_mode, apple_objc } = ctx
+    let f = m.functions[fn_row_or_gap(memo.abi.functions, key)?].function
+    if f.signal_safe {
+        fail BodyGap { reason: "signal_safe function cannot be lowered as an Objective-C block; pass its @c_symbol instead" }
+    }
+    let abi = callee_abi(m, mut memo.abi, key, f)
+    let sym = memo_fn_symbol(m, memo, key)?
+    let blame_sym = memo_blame_symbol(m, memo, key)?
+    let t = Tramp { allocas: "", site_fn: blame_sym.clone(), target }
+    let pw = target_ptr_width(target)
+    let TrampParams { c_params, args, backs, regions, body, post_disjoint } = tramp_lower_params(mut t, mut traps, m, mut memo, f, abi, cb, .ObjcBlock)?
+    let c_sret = layout.use_sret
+    let sret = if c_sret { TrampSret.Indirect } else { TrampSret.Direct }
+    let (rt, ext) = tramp_lower_ret(m, mut memo, target, cb.ret, sret, mut c_params, mut regions, "unsupported ObjC block return")?
+    let guard_jmp: bool = cdylib_firewall(rt_mode, target)
+    let head: str = ""
+    if guard_jmp { push_cb_jmp_save(mut traps, mut t, mut head, rt_mode)? }
+    if kind is ObjcBlockKind.Once {
+        let site = intern_site(mut traps, blame_sym, Option<u32>.None, target)
+        head.push("  %clp = getelementptr inbounds $bty, ptr %block, i64 0, i32 5\n  %cas = cmpxchg ptr %clp, i32 0, i32 1 acq_rel acquire, align 4\n  %ok = extractvalue { i32, i1 } %cas, 1\n  br i1 %ok, label %blk_run, label %blk_double_call\nblk_double_call:\n  call void @__blood_trap_assertion_failed(ptr $site) #1\n  unreachable\nblk_run:\n")
+    }
+    let wrap_pool = !(cb.ret is CRet.Handle)
+    if wrap_pool { head.push("  %arp = call ptr @objc_autoreleasePoolPush()\n") }
+    if m.uses_arena {
+        head.push("  %cb_base_p = ${rt_tls_addr_call(rt_mode, target, "@__blood_arena_base")}\n  %cb_base_in = load ptr, ptr %cb_base_p, align 8\n  %cb_arena_owned = icmp eq ptr %cb_base_in, null\n  %wm_p = ${rt_tls_addr_call(rt_mode, target, "@__blood_arena_wm")}\n  %wm_in = load i64, ptr %wm_p, align 8\n")
+        track_tls(mut memo, ["@__blood_arena_base", "@__blood_arena_wm"])
+    }
+    for k in 0..layout.caps.len() {
+        let cap = layout.caps[k]
+        let pj = cb.params.len() + k
+        let pa = abi.params[pj]
+        head.push("  %cap_p$k = getelementptr inbounds $bty, ptr %block, i64 0, i32 ${cap.field_idx}\n")
+        match pa {
+            ParamAbi.Scalar { value: av } => {
+                let llvm_ty = llvm_value_ty(av)
+                let tsa = layout_or_gap(m, mut memo.abi, cap.ty, "Objective-C block capture $k")?
+                if tsa.size == 0 {
+                    args.push("$llvm_ty 0")
+                } else {
+                    let (from, al): (str, u64) = if cap.by_ptr { head.push("  %cap_q$k = load ptr, ptr %cap_p$k, align 8\n"); ("%cap_q$k", tsa.align) } else { ("%cap_p$k", cap.align) }
+                    push_scalar_load(mut head, plain_frame(), "%cap_v$k", llvm_ty, from, al)
+                    args.push("$llvm_ty %cap_v$k")
+                }
+            }
+            ParamAbi.Coerced => {
+                let tsa = layout_or_gap(m, mut memo.abi, cap.ty, "Objective-C block capture $k")?
+                if !pair_exact(tsa.size, tsa.align) { tramp_alloca(mut t, "%capw$k", WORD_PAIR_TY, 16u64, 8u64)? }
+                let from: str = if cap.by_ptr { head.push("  %cap_q$k = load ptr, ptr %cap_p$k, align 8\n"); "%cap_q$k" } else { "%cap_p$k" }
+                load_word_pair(mut head, "%cap_v$k", from, tsa.size, tsa.align, "%capw$k")
+                args.push("{ i64, i64 } %cap_v$k")
+            }
+            ParamAbi.UnpackedSlice { elem_align, .. } => {
+                head.push("  %cap_sv$k = load { ptr, i64 }, ptr %cap_p$k, align 8\n  %cv$k = extractvalue { ptr, i64 } %cap_sv$k, 0\n  %cl$k = extractvalue { ptr, i64 } %cap_sv$k, 1\n")
+                let slice_pa = if cap.is_move { ParamAbi.UnpackedSlice { elem_align, access: SliceAccess.ReadInteriorMut } } else { pa }
+                args.push(render_operand(render_call_param(slice_pa, PtrAlias.Shared), "%cv$k"))
+                args.push("i64 %cl$k")
+                tramp_capture_region(mut body, mut regions, m, mut memo.abi, pa, cap.ty, pj, k, "%cv$k", "%cl$k")
+            }
+            ParamAbi.RefPtr { align, access, via, .. } => {
+                let eff_access = if access.is_writable() || cap.is_move || has_interior_mut(m, memo.abi, cap.ty) { RefAccess.SharedInteriorMut } else { access }
+                let attrs = ref_ptr_attrs(align, eff_access, PtrAlias.Shared, 0u64, PtrEscape.May, AbiSite.Call)
+                if cap.by_ptr {
+                    // The field holds the capture's cell; a thin `view T` passes the `T*` that cell holds.
+                    if via is RefVia.ThinView { head.push("  %cvc$k = load ptr, ptr %cap_p$k, align 8\n  %cv$k = load ptr, ptr %cvc$k, align 8\n") }
+                    else { head.push("  %cv$k = load ptr, ptr %cap_p$k, align 8\n") }
+                    args.push(render_operand(attrs, "%cv$k"))
+                    tramp_capture_region(mut body, mut regions, m, mut memo.abi, pa, cap.ty, pj, k, "%cv$k", "")
+                } else {
+                    args.push(render_operand(attrs, "%cap_p$k"))
+                }
+            }
+            ParamAbi.AggregateByMovePtr { size: pa_size, align, .. } => {
+                // A moved aggregate is the callee's own value, written in place at will — so a block
+                // that runs more than once hands it a copy of the capture, never the capturing cell
+                // itself, or one run's write would reach the next run's input.
+                let cap_size: u64 = layout_or_gap(m, mut memo.abi, cap.ty, "Objective-C block capture $k")?.size
+                let slot_size: u64 = if cap_size > pa_size { cap_size } else { pa_size }
+                let cell: str = if cap.by_ptr {
+                    head.push("  %cv$k = load ptr, ptr %cap_p$k, align 8\n")
+                    "%cv$k"
+                } else { "%cap_p$k" }
+                tramp_alloca(mut t, "%capw$k", mem_ty(m, mut memo, cap.ty), slot_size, align)?
+                head.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align $align %capw$k, ptr nonnull align $align $cell, i64 $cap_size, i1 false)\n")
+                args.push(render_operand(render_call_param(pa, PtrAlias.Shared), "%capw$k"))
+                tramp_capture_region(mut body, mut regions, m, mut memo.abi, pa, cap.ty, pj, k, cell, "")
+            }
+        }
+    }
+    tramp_disjoint(mut body, t, mut traps, pw, regions)
+    if post_disjoint.len() > 0 { body.push(post_disjoint) }
+    let is_once: bool = kind is ObjcBlockKind.Once
+    let embeds_eh: bool = darwin_frame_eh(target, rt_mode, apple_objc)
+    let unwind_eh: bool = embeds_eh || (target_is_darwin(target) && apple_objc)
+    let blk_uw_save: bool = unwind_eh && !embeds_eh
+    let blk_mask_node: bool = !unwind_eh && !guard_jmp && (rt_mode is RtMode.HostExport || rt_mode is RtMode.Shared) && !target_is_wasm(target)
+    let guarded_pop: bool = wrap_pool && target_is_darwin(target) && apple_objc
+    let pop_sym: str = if guarded_pop { "blood_objc_try_pool_pop" } else { "objc_autoreleasePoolPop" }
+    push_cb_cont_save_clear(mut body, mut t, mut traps, rt_mode)?
+    if embeds_eh {
+        push_export_personality_decl(mut traps, rt_mode)
+        push_cb_eh_enter(mut body, mut t, mut memo, mut traps, rt_mode, m.uses_arena)?
+        push_cb_cont_node(mut body, mut t, mut traps, rt_mode)?
+    } else if unwind_eh {
+        push_cb_objc_uw_save(mut body, mut t, mut traps, rt_mode)?
+    } else if blk_mask_node {
+        push_cb_mask_node(mut body, mut t, mut traps, rt_mode)?
+        push_cb_cont_node(mut body, mut t, mut traps, rt_mode)?
+    }
+    if guarded_pop {
+        let pop_link: str = if rt_mode is RtMode.HostExport { "" } else { "hidden " }
+        traps.sites.push(decl_row("@blood_objc_try_pool_pop", "declare ${pop_link}void @blood_objc_try_pool_pop(ptr) nounwind"))
+    }
+    let unwind_mode = if unwind_eh { TrampUnwind.EhCleanup } else { TrampUnwind.Plain }
+    let value = tramp_call(mut body, mut t, m, mut memo, f, abi, sym, move args, cb.ret, c_sret, "", "", "", 8, flags, unwind_mode)?
+    for b in backs { body.push(b) }
+    if is_once {
+        body.push("  store atomic i32 2, ptr %clp release, align 4\n")
+    }
+    let result = tramp_c_value(mut body, mut t, mut traps, m, mut memo, cb.ret, .Some(f.return_type), value)?
+    let pers: str = if embeds_eh { " personality ptr @__blood_export_personality" } else if unwind_eh { " personality ptr @__objc_personality_v0" } else { "" }
+    out.push("define internal $ext$rt $inv_sym(${c_join(c_params)}) ${loop_align(t.looped)}#0$pers {\nentry:\n${t.allocas}$head$body")
+    tramp_arena_restore(mut out, m, flags)
+    if m.uses_arena {
+        out.push("  br i1 %cb_arena_owned, label %blk_arena_out, label %blk_ret\nblk_arena_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %blk_ret\nblk_ret:\n")
+    }
+    if wrap_pool { out.push("  call void @$pop_sym(ptr %arp)\n") }
+    push_cb_sentinel_pop(mut out, embeds_eh, blk_mask_node, ptr_bytes(pw))
+    if guard_jmp { push_cb_jmp_restore(mut out, "ret") }
+    out.push(export_cont_restore_from_ptr_ir(rt_mode, target, "cbr", "%cb_csave", "cbr_done"))
+    out.push("cbr_done:\n")
+    match result { Option.Some(v) => out.push("  ret $rt $v\n"), Option.None => out.push("  ret void\n") }
+    if unwind_eh {
+        out.push("cb_eh_cleanup:\n  %cb_lp = landingpad { ptr, i32 } cleanup\n")
+        if blk_uw_save { out.push(embed_unwind_restore_ir(rt_mode, target, "e")) }
+        if is_once { out.push("  store atomic i32 2, ptr %clp release, align 4\n") }
+        let exit_arena_eh: bool = m.uses_arena && (!embeds_eh || guard_jmp)
+        if m.uses_arena && !embeds_eh { tramp_arena_restore(mut out, m, flags) }
+        let clear_eh_cont: bool = embeds_eh && (exit_arena_eh || wrap_pool)
+        if clear_eh_cont { out.push(cb_cont_clear_ir(rt_mode, target, "cbec")) }
+        if exit_arena_eh {
+            out.push("  br i1 %cb_arena_owned, label %cb_eh_arena_out, label %cb_eh_ret\ncb_eh_arena_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_eh_ret\ncb_eh_ret:\n")
+        }
+        if wrap_pool { out.push("  call void @$pop_sym(ptr %arp)\n") }
+        if guard_jmp { push_cb_jmp_restore(mut out, "eh") }
+        if embeds_eh && !is_once && !exit_arena_eh && !wrap_pool && !guard_jmp {
+            out.push("  call void asm sideeffect \"\", \"\"() nounwind\n")
+        }
+        if clear_eh_cont {
+            out.push(export_cont_restore_from_ptr_ir(rt_mode, target, "cber", "%cb_csave", "cber_done"))
+            out.push("cber_done:\n")
+        }
+        if blk_uw_save {
+            out.push(export_cont_restore_from_ptr_ir(rt_mode, target, "cbe", "%cb_csave", "cbe_done"))
+            out.push("cbe_done:\n")
+        }
+        out.push("  resume { ptr, i32 } %cb_lp\n")
+    }
+    out.push("}\n\n")
+}
+
+/// Emit a stack 32-byte `Block_literal_1` in the caller's entry block, populate its captures,
+/// and for `Once` / `Repeatable` heap-promote via `_Block_copy` with an OOM null trap.
+pub fn emit_objc_block_literal(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, key: u32, kind: ObjcBlockKind, cb: CCallback, args: Vec<BirCallArg>, first: u64, mut freeze_post: Vec<PostFreeze>) -> str fails { BodyGap } {
+    let layout = objc_block_layout(m, mut memo, c.target, key, kind, cb)?
+    let abi = callee_abi(m, mut memo.abi, key, m.functions[fn_row_or_gap(memo.abi.functions, key)?].function)
+    let tag = objc_block_tag(m, memo, key, kind)?
+    let id = fresh_tmp(mut fe)
+    let bty = "%ObjcBlock_$tag"
+    let blk = "%oblk_$id"
+    c_push_entry_alloca(mut fe, blk, bty, layout.align)
+    for h in [
+        (0u64, "ptr", "@_NSConcreteStackBlock", 8u64),
+        (1u64, "i32", "${layout.flags}", 4u64),
+        (2u64, "i32", "0", 4u64),
+        (3u64, "ptr", "@__blood_blk_invoke_$tag", 8u64),
+        (4u64, "ptr", "@__blood_blk_desc_$tag", 8u64),
+    ] {
+        let (fi, ty, val, al): (u64, str, str, u64) = h
+        emit_ir3(mut out, fe, "  %bi_~n_~0 = getelementptr inbounds ~1, ptr ~2, i64 0, i32 ~0\n", id, "${fi}", bty, blk)
+        emit_ir4(mut out, fe, "  store ~0 ~1, ptr %bi_~n_~2, align ~3\n", id, ty, val, "${fi}", "${al}")
+    }
+    if layout.claim_field is Option.Some(cf) {
+        emit_ir3(mut out, fe, "  %bi_clm_~n = getelementptr inbounds ~0, ptr ~1, i64 0, i32 ~2\n  store i32 0, ptr %bi_clm_~n, align 4\n", id, bty, blk, "${cf}")
+    }
+    // Only `BlockView` can borrow caller storage across a call (`Once` moves owning captures and
+    // `Repeatable` forbids them; both inline all captures and reject `UnpackedSlice` /
+    // `wraps_borrow`, excluding both `PostFreeze.Span`/`Slice` and `PostFreeze.FnCap`).
+    let is_view = kind is ObjcBlockKind.View
+    let ncaps = layout.caps.len()
+    if ncaps > abi.params.len() || cb.params.len() > abi.params.len() - ncaps || ncaps > args.len() || first > args.len() - ncaps {
+        fail BodyGap { reason: "Objective-C block capture count exceeds argument or parameter list" }
+    }
+    for k in 0..ncaps {
+        let cap = layout.caps[k]
+        let pa = abi.params[cb.params.len() + k]
+        let arg = args[first + k]
+        let dst_p = "%bi_c_${id}_$k"
+        emit_ir4(mut out, fe, "  ~0 = getelementptr inbounds ~1, ptr ~2, i64 0, i32 ~3\n", 0, dst_p, bty, blk, "${cap.field_idx}")
+        match arg {
+            BirCallArg.ByPlace { place, convention } => if cap.by_ptr {
+                let p = env_capture_cell(mut out, mut fe, c, m, mut memo, arg, pa, cap.ty)?
+                if is_view { queue_capture_arg_union_freezes(mut out, mut fe, c, m, mut memo.abi, arg, pa, cap.ty, p, Option<(str, str)>.None, mut freeze_post) }
+                emit_ir2(mut out, fe, "  store ptr ~0, ptr ~1, align 8\n", 0, p, dst_p)
+            } else if cap.is_slice {
+                let (p, l): (str, str) = c_slice_or_str(mut out, mut fe, c, m, mut memo, place)?
+                if is_view { queue_capture_arg_union_freezes(mut out, mut fe, c, m, mut memo.abi, arg, pa, cap.ty, "", Option<(str, str)>.Some((p.clone(), l.clone())), mut freeze_post) }
+                emit_ir4(mut out, fe, "  %bs0_~n_~0 = insertvalue { ptr, i64 } poison, ptr ~1, 0\n  %bs1_~n_~0 = insertvalue { ptr, i64 } %bs0_~n_~0, i64 ~2, 1\n  store { ptr, i64 } %bs1_~n_~0, ptr ~3, align 8\n", id, "${k}", p, l, dst_p)
+            } else {
+                if cap.owns && !(convention is ParamConvention.Move) {
+                    fail BodyGap { reason: "escaping ObjC block owning capture requires a move argument" }
+                }
+                let (raw, pty): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, cap.owns)?
+                // A place holding a thin `view T` captured as the `T` it points at copies the `T`, not the pointer.
+                let (p, held): (str, u32) = (raw, pty)
+                while thin_depth(m, held) > thin_depth(m, cap.ty) { let (q, inner): (str, u32) = deref_thin_view_ptr(mut out, mut fe, m, move p, held); p = q; held = inner }
+                if is_view { queue_capture_arg_union_freezes(mut out, mut fe, c, m, mut memo.abi, arg, pa, cap.ty, p, Option<(str, str)>.None, mut freeze_post) }
+                push_memcpy(mut out, fe, dst_p, cap.align, p, cap.align, cap.size)
+                if cap.owns {
+                    if place.projections.len() > 0 {
+                        zero_value(mut out, fe, c, m, mut memo, cap.ty, p, ValueStorage.Slot)
+                    } else if place.root.to_u64() < c.ownership.slots.len() {
+                        consume_slot_place(mut out, fe, c, m, mut memo, place.root, cap.ty, p)
+                    }
+                }
+            }
+            BirCallArg.ByValue { reg, convention } => if cap.by_ptr {
+                let p = env_capture_cell(mut out, mut fe, c, m, mut memo, arg, pa, cap.ty)?
+                if is_view { queue_capture_arg_union_freezes(mut out, mut fe, c, m, mut memo.abi, arg, pa, cap.ty, p, Option<(str, str)>.None, mut freeze_post) }
+                emit_ir2(mut out, fe, "  store ptr ~0, ptr ~1, align 8\n", 0, p, dst_p)
+            } else if cap.is_slice {
+                fail BodyGap { reason: "BlockView borrow capture needs a place" }
+            } else if cap.owns && !(convention is ParamConvention.Move) {
+                fail BodyGap { reason: "escaping ObjC block owning capture requires a move argument" }
+            } else if uses_reg_cell(m, mut memo.abi, body_reg_ty(c, reg)) {
+                if is_view { queue_capture_arg_union_freezes(mut out, mut fe, c, m, mut memo.abi, arg, pa, cap.ty, "%areg_$reg", Option<(str, str)>.None, mut freeze_post) }
+                push_memcpy(mut out, fe, dst_p, cap.align, "%areg_$reg", cap.align, cap.size)
+                if cap.owns { mark_move(mut out, mut fe, c, m, mut memo, reg) }
+            } else {
+                if is_view { queue_capture_arg_union_freezes(mut out, mut fe, c, m, mut memo.abi, arg, pa, cap.ty, "", Option<(str, str)>.None, mut freeze_post) }
+                if cap.size != 0 { push_scalar_store(mut out, fe, llvm_ty(m, mut memo, cap.ty), reg_ssa(fe, reg), dst_p, cap.align, "%bi_cz_${id}_$k") }
+                if cap.owns { mark_move(mut out, mut fe, c, m, mut memo, reg) }
+            }
+        }
+    }
+    if kind is ObjcBlockKind.View { blk } else {
+        emit_ir1(mut out, fe, "  %oblkh_~n = call ptr @_Block_copy(ptr nonnull ~0)\n  %oblkn_~n = icmp eq ptr %oblkh_~n, null\n  br i1 %oblkn_~n, label %oblkoom_~n, label %oblkok_~n\noblkoom_~:", id, blk)
+        inst_trap(mut out, mut fe, "arena_out_of_memory")
+        emit_ir0(mut out, fe, "oblkok_~:", id)
+        "%oblkh_$id"
+    }
+}

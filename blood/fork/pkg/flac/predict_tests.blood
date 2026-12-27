@@ -1,0 +1,800 @@
+namespace flac
+
+priv fn assert_samples(got: [i64], want: [i32]) {
+    assert got.len() == want.len()
+    for i in 0..got.len() { assert got[i] == want[i].to_i64() }
+}
+
+priv fn filter_block(filter: Filter, samples: [i32], wasted: u64, mut folded: [u32]) -> bool {
+    filter_block_depth(filter, samples, 25, wasted, mut folded)
+}
+
+priv fn consider_linear(mut best: Plan, filter: Filter, samples: [i32], depth: u64, wasted: u64, mut folded: [u32]) {
+    consider_linear_depth(mut best, filter, samples, depth, 25, wasted, mut folded)
+}
+
+priv fn initial_plan(samples: [i32], depth: u64, wasted: u64, short: Option<Filter>, mut folded: [u32]) -> Plan {
+    initial_plan_depth(samples, depth, 25, wasted, short, mut folded)
+}
+
+priv fn choose_plan(samples: [i32], depth: u64, wasted: u64, mut folded: [u32]) -> Plan {
+    let alt: [u32; 4096] = [0; 4096]
+    let (plan, use_alt) = choose_plan_into(samples, depth, 25, wasted, mut folded, mut alt)
+    if use_alt {
+        let order = match plan.prediction {
+            .Linear(f) => f.order,
+            _ => 0u64,
+        }
+        for i in order..samples.len() { folded[i] = alt[i] }
+    }
+    plan
+}
+
+priv fn write_subframe(mut w: Writer, samples: [i32], depth: u64) {
+    let errors: [u32; 4096] = [0; 4096]
+    let alt: [u32; 4096] = [0; 4096]
+    let out = Vec.filled(RICE_STAGE_LEN, 0u8)
+    write_subframe_into(
+        mut w, samples, depth, mut errors, mut alt, mut out.slice_mut(0, RICE_STAGE_LEN),
+    )
+}
+
+priv fn write_partition(mut w: Writer, codes: [u32], k: u64) {
+    assert k <= 30 && w.used < 8
+    let out = Vec.filled(RICE_STAGE_LEN, 0u8)
+    write_partition_into(mut w, codes, k, mut out.slice_mut(0, RICE_STAGE_LEN))
+}
+
+// Ten cycles per 100 samples is a ten-sample integer cosine period.
+priv const TONE: [i32; 10] = [
+    7_000_000, 5_663_119, 2_163_119, -2_163_119, -5_663_119,
+    -7_000_000, -5_663_119, -2_163_119, 2_163_119, 5_663_119,
+]
+
+test "predict constant subframe is compact and roundtrips" {
+    let samples: [i32; 48] = [1000i32; 48]
+    let w = Writer { bytes: [], held: 0, used: 0 }
+    write_subframe(mut w, samples, 16)
+    pad_byte(mut w)
+    assert w.bytes.len() == 3
+    assert ((w.bytes[0] >> 1u8) & 63u8) == 0u8
+    let b = Bits {}
+    let out: [i64; 48] = [0i64; 48]
+    read_subframe(mut b, w.bytes.view_of(), 16, mut out)?
+    for i in 0..48u64 {
+        assert out[i] == samples[i].to_i64()
+    }
+
+    let negative: [i32; 16] = [-1000i32; 16]
+    let wn = Writer { bytes: [], held: 0, used: 0 }
+    write_subframe(mut wn, negative, 16)
+    pad_byte(mut wn)
+    let bn = Bits {}
+    let outn: [i64; 16] = [0i64; 16]
+    read_subframe(mut bn, wn.bytes.view_of(), 16, mut outn)?
+    for i in 0..16u64 {
+        assert outn[i] == negative[i].to_i64()
+    }
+}
+
+test "predict ramp chooses fixed predictor and roundtrips" {
+    let samples: [i32; 64] = [0i32; 64]
+    for i in 0..64u64 {
+        samples[i] = i.to_i32() * 4i32 - 60i32
+    }
+    let w = Writer { bytes: [], held: 0, used: 0 }
+    write_subframe(mut w, samples, 16)
+    pad_byte(mut w)
+    assert w.bytes.len() < 16
+    assert ((w.bytes[0] >> 1u8) & 63u8) == 10u8
+    let b = Bits {}
+    let out: [i64; 64] = [0i64; 64]
+    read_subframe(mut b, w.bytes.view_of(), 16, mut out)?
+    for i in 0..64u64 {
+        assert out[i] == samples[i].to_i64()
+    }
+}
+
+test "fixed sums match direct predictions across warm-ups and partitions" {
+    // Cover the full signed 25-bit range. Clearing 24 low bits leaves
+    // two distinct values: zero and the most negative sample.
+    let values: [i32; 9] = [-16_777_216, 16_777_215, -3, 16, -1, 2, 8192, 0, -8_388_609]
+    let samples: [i32; 4096] = [0; 4096]
+    for wasted in [0u64, 1, 24] {
+        let mask = -(1i32 << wasted.to_i32())
+        for i in 0..samples.len() { samples[i] = values[i % values.len()] & mask }
+        for n in [1u64, 2, 3, 4, 5, 15, 16, 31, 32, 33, 48, 64, 128, 256, 512, BLOCK_SAMPLES] {
+            let parts = partition_count(n)
+            let size = n / parts
+            let fixed: [[u64; 5]; 32] = [[0; 5]; 32]
+            fixed_sums(samples[..n], wasted, mut fixed[..parts])
+            for part in 0..parts {
+                for order in 0..5u64 {
+                    let expected = 0u64
+                    for i in part * size..(part + 1) * size {
+                        if i < order { continue }
+                        let r = samples[i] - fixed_prediction_i32(samples, i, order)
+                        expected += fold_residual((r >> wasted.to_i32()).to_i64())
+                    }
+                    assert fixed[part][order] == expected
+                }
+            }
+        }
+    }
+}
+
+test "fixed sums have a complete warm-up before any partition boundary" {
+    // fixed_sums gets one row per equal partition. Only a single-partition
+    // block can end before all four warm-up samples have been read.
+    for n in 1..=BLOCK_SAMPLES {
+        let parts = partition_count(n)
+        assert parts >= 1 && parts <= 32 && n % parts == 0
+        assert parts == 1 || n / parts >= 16
+    }
+
+    // A 25-bit quadratic with one wasted bit has zero third differences.
+    // Exercise the planner with both 16 and 32 partitions.
+    let samples: [i32; 4096] = [0; 4096]
+    for i in 0..samples.len() {
+        let x = i.to_i32() - 2048
+        samples[i] = 2 * x * x
+    }
+    for n in [256u64, 512, BLOCK_SAMPLES] {
+        let folded: [u32; 4096] = [1; 4096]
+        let plan = initial_plan(samples[..n], 24, 1, .None, mut folded[..n])
+        let .Fixed(order) = plan.prediction else { assert false; return }
+        assert order == 3
+        assert plan.partition_order == 0 && plan.rice[0] == 0
+        assert plan.bits == 3 * 24 + 6 + 4 + (n - 3)
+        for r in folded[3..n] { assert r == 0 }
+    }
+}
+
+test "predict exact order zero Rice bits" {
+    let samples: [i32; 4] = [0i32, 1i32, -1i32, 1i32]
+    let w = Writer { bytes: [], held: 0, used: 0 }
+    write_subframe(mut w, samples, 16)
+    pad_byte(mut w)
+    assert w.bytes.view_of().eq([0x10u8, 0x00u8, 0x25u8, 0x20u8])
+    let b = Bits {}
+    let out: [i64; 4] = [0i64; 4]
+    read_subframe(mut b, w.bytes.view_of(), 16, mut out)?
+    for i in 0..4u64 {
+        assert out[i] == samples[i].to_i64()
+    }
+}
+
+test "predict short blocks and 16-bit extrema roundtrip" {
+    let two: [i32; 2] = [-32768i32, 32767i32]
+    let w2 = Writer { bytes: [], held: 0, used: 0 }
+    write_subframe(mut w2, two, 16)
+    pad_byte(mut w2)
+    let b2 = Bits {}
+    let o2: [i64; 2] = [0i64; 2]
+    read_subframe(mut b2, w2.bytes.view_of(), 16, mut o2)?
+    assert o2[0] == two[0].to_i64() && o2[1] == two[1].to_i64()
+
+    let four: [i32; 4] = [32767i32, -32768i32, 32767i32, -32768i32]
+    let w4 = Writer { bytes: [], held: 0, used: 0 }
+    write_subframe(mut w4, four, 16)
+    pad_byte(mut w4)
+    let b4 = Bits {}
+    let o4: [i64; 4] = [0i64; 4]
+    read_subframe(mut b4, w4.bytes.view_of(), 16, mut o4)?
+    for i in 0..4u64 {
+        assert o4[i] == four[i].to_i64()
+    }
+
+    let five: [i32; 5] = [0i32, -1i32, 1i32, -2i32, 2i32]
+    let w5 = Writer { bytes: [], held: 0, used: 0 }
+    write_subframe(mut w5, five, 16)
+    pad_byte(mut w5)
+    let b5 = Bits {}
+    let o5: [i64; 5] = [0i64; 5]
+    read_subframe(mut b5, w5.bytes.view_of(), 16, mut o5)?
+    for i in 0..5u64 {
+        assert o5[i] == five[i].to_i64()
+    }
+}
+
+test "predict 25-bit signed near extrema roundtrips" {
+    let samples: [i32; 8] = [-16777216i32, 16777215i32, -16777215i32, 16777214i32, 0i32, -16777216i32, 16777215i32, 1i32]
+    let w = Writer { bytes: [], held: 0, used: 0 }
+    write_subframe(mut w, samples, 25)
+    pad_byte(mut w)
+    let b = Bits {}
+    let out: [i64; 8] = [0i64; 8]
+    read_subframe(mut b, w.bytes.view_of(), 25, mut out)?
+    for i in 0..8u64 {
+        assert out[i] == samples[i].to_i64()
+    }
+}
+
+test "predict high entropy falls back to verbatim" {
+    let samples: [i32; 64] = [0i32; 64]
+    let x: u64 = 0x1234_5678u64
+    for i in 0..64u64 {
+        x = x.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let raw: u64 = (x >> 51) & 8191u64
+        let mag: i32 = 16385i32 + raw.to_i32() * 2i32
+        samples[i] = if i % 2u64 == 0u64 { mag } else { 0i32 - mag }
+    }
+    let w = Writer { bytes: [], held: 0, used: 0 }
+    write_subframe(mut w, samples, 16)
+    pad_byte(mut w)
+    assert w.bytes.len() == 129
+    assert ((w.bytes[0] >> 1u8) & 63u8) == 1u8
+    let b = Bits {}
+    let out: [i64; 64] = [0i64; 64]
+    read_subframe(mut b, w.bytes.view_of(), 16, mut out)?
+    for i in 0..64u64 {
+        assert out[i] == samples[i].to_i64()
+    }
+}
+
+test "a single distant outlier crosses a buffered Rice word" {
+    let samples = Vec.filled(4096, 0i32)
+    samples[733] = -8_388_607
+    let w = Writer { bytes: [] }
+    write_subframe(mut w, samples, 24)
+    pad_byte(mut w)
+    assert w.bytes[0] == 16
+    let decoded = Vec.filled(samples.len(), 0i64)
+    let reader = Bits {}
+    read_subframe(mut reader, w.bytes, 24, mut decoded)?
+    assert_samples(decoded.view_of(), samples.view_of())
+}
+
+test "partitioned Rice tracks a transition between silence and noise" {
+    let samples = Vec.filled(4096, 0i32)
+    let state = 15u32
+    for i in 2048..samples.len() {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+        samples[i] = (state >> 11).to_i32() - 1_048_576
+    }
+    let errors: [u32; 4096] = [0; 4096]
+    let plan = choose_plan(samples, 24, 0, mut errors)
+    assert plan.partition_order > 0
+    assert plan.parameter_bits == 5
+    assert plan.rice[0] == 0 && plan.rice[(1u64 << plan.partition_order) - 1] >= 15
+    let w = Writer { bytes: [] }
+    write_subframe(mut w, samples, 24)
+    pad_byte(mut w)
+    let b = Bits {}
+    let decoded = Vec.filled(samples.len(), 0i64)
+    read_subframe(mut b, w.bytes, 24, mut decoded)?
+    assert_samples(decoded.view_of(), samples.view_of())
+}
+
+test "linear prediction at the length cutoff, a partial vector and a full block" {
+    let pattern: [i32; 8] = [0, 8, 11, 6, -2, -9, -10, -4]
+    for n in [127u64, 128, 133, 4096] {
+        let samples = Vec.filled(n, 0i32)
+        for i in 0..n { samples[i] = pattern[i % pattern.len()] * 8 }
+        let w = Writer { bytes: [] }
+        write_subframe(mut w, samples, 16)
+        pad_byte(mut w)
+        // This pattern first favors eight taps. In a full block the
+        // extra four taps save enough residual bits to pay for themselves.
+        if n == 4096 {
+            assert w.bytes[0] == ((43u8 << 1) | 1)
+            assert w.bytes.len() < 1000
+        } else {
+            assert (w.bytes[0] == ((39u8 << 1) | 1)) == (n >= 128)
+        }
+        let b = Bits {}
+        let out = Vec.filled(n, 0i64)
+        read_subframe(mut b, w.bytes, 16, mut out)?
+        assert_samples(out.view_of(), samples.view_of())
+    }
+}
+
+test "twelve-tap linear prediction tracks a twelve-sample recurrence" {
+    let pattern: [i32; 12] = [
+        151, -89, 73, -127, 41, -163, 117, -53, 137, -101, 29, -143,
+    ]
+    for n in [133u64, 4096] {
+        let samples = Vec.filled(n, 0i32)
+        for i in 0..n { samples[i] = pattern[i % pattern.len()] * 16 }
+        let w = Writer { bytes: [] }
+        write_subframe(mut w, samples, 16)
+        pad_byte(mut w)
+        // Kind 43 is twelfth-order LPC. The low bit signals wasted bits.
+        assert ((w.bytes[0] >> 1u8) & 63u8) == 43u8
+        assert (w.bytes[0] & 1u8) == 1u8
+        let b = Bits {}
+        let out = Vec.filled(n, 0i64)
+        read_subframe(mut b, w.bytes, 16, mut out)?
+        assert_samples(out.view_of(), samples.view_of())
+    }
+}
+
+test "exact Rice2 cost includes warm-ups and counts each quotient separately" {
+    // Eight residuals have k=1 and sixteen have k=16. Each quotient
+    // is one; summing before shifting adds four and fifteen extra bits.
+    let filter = Filter { coeffs: [0; 12], order: 8, shift: 0 }
+    let folded = [3u32; 32]
+    for i in 16..32u64 { folded[i] = 131_071 }
+    let sums: [u64; 32] = [0; 32]
+    sums[0] = 8 * 3
+    sums[1] = 16 * 131_071
+    let plan = Plan { bits: 32 * 24 }
+    consider(mut plan, .Linear(filter), 32, 24, mut sums)
+    assert plan.partition_order == 1 && plan.parameter_bits == 5
+    assert plan.rice[0] == 1 && plan.rice[1] == 16
+    let header = 8u64 * 24 + 4 + 5 + 8 * 15 + 6 + 2 * 5
+    let bits = header + 8 * 3 + 16 * 18
+    assert plan.bits == bits + 4 + 15
+    assert exact_bits(plan, folded) == bits
+}
+
+test "Rice2 costs at the full block remainder limit" {
+    // A quotient of one and every remainder bit set. At 21 bits the
+    // sum of remainders no longer fits in a single 32-bit reduction.
+    let folded = [0u32; 4096]
+    for k in [20u64, 21, 30] {
+        let code = (2u64 << k) - 1
+        for i in 0..folded.len() { folded[i] = code.to_u32() }
+        let sums: [u64; 32] = [code * 128; 32]
+        let plan = Plan { bits: 4096 * 40 }
+        consider(mut plan, .Fixed(0), folded.len(), 25, mut sums)
+        assert plan.partition_order == 0 && plan.rice[0].to_u64() == k
+        assert exact_bits(plan, folded) == 6 + 5 + folded.len() * (k + 2)
+    }
+}
+
+test "predict a quadratic with zero third differences stays fixed" {
+    let samples = Vec.filled(4096, 0i32)
+    for i in 0..samples.len() {
+        let x = i.to_i32() - 2048
+        samples[i] = x * x
+    }
+    let w = Writer { bytes: [] }
+    write_subframe(mut w, samples, 24)
+    pad_byte(mut w)
+    assert w.bytes[0] == 22
+    assert w.bytes.len() < 530
+    let b = Bits {}
+    let out = Vec.filled(samples.len(), 0i64)
+    read_subframe(mut b, w.bytes, 24, mut out)?
+    assert_samples(out.view_of(), samples.view_of())
+}
+
+test "autocorrelation crosses the chunk boundary and zero pads the last lanes" {
+    // Every weighted sample and product here is an exactly representable integer.
+    let samples = [0i32; 517]
+    for i in 0..samples.len() { samples[i] = (i % 19).to_i32() - 9 }
+    let corr = autocorrelation(samples)
+    let last = samples.len() - 1
+    for lag in 0..corr.len() {
+        let sum = 0i64
+        for i in lag..samples.len() {
+            let j = i - lag
+            let a = samples[i].to_i64() * (i * (last - i)).to_i64()
+            let b = samples[j].to_i64() * (j * (last - j)).to_i64()
+            sum += a * b
+        }
+        assert corr[lag] == sum.to_f64()
+    }
+}
+
+test "high-gain LPC checks both signed residual limits with and without wasted bits" {
+    // The oldest tap predicts ±(2^31 - 2^17). Move the last error from
+    // the legal limit through the first two forbidden magnitudes.
+    let filter = Filter {
+        coeffs: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16_383],
+        order: 12,
+        shift: 0,
+    }
+    for scale in [1i64, 4] {
+        let wasted = scale.to_u64().trailing_zeros()
+        for sign in [-1i64, 1] {
+            let step = sign * scale
+            let samples: [i32; 14] = [0; 14]
+            let errors: [u32; 14] = [0; 14]
+            samples[1] = (-131_072 * step).to_i32()
+            samples[13] = (131_071 * step).to_i32()
+            assert filter_block(filter, samples, wasted, mut errors)
+            assert errors[13].to_u64() == fold_residual(sign * 2_147_483_647)
+            for _ in 0..2u64 {
+                samples[13] += step.to_i32()
+                assert !filter_block(filter, samples, wasted, mut errors)
+            }
+        }
+    }
+}
+
+test "high-gain LPC keeps the short filter bound and rounds negative predictions down" {
+    assert quantize([15.75f64; 8]) is .Some(_)
+    assert quantize([16.0f64; 8]) is .None
+    let filter = Filter { coeffs: [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], order: 12, shift: 1 }
+    let samples: [i32; 13] = [0; 13]
+    samples[11] = -12
+    samples[12] = -20
+    let errors: [u32; 13] = [1; 13]
+    assert filter_block(filter, samples, 2, mut errors)
+    assert errors[12] == 0 // After removing two low zeros, floor(-3 * 3 / 2) = -5.
+}
+
+test "high-gain LPC can restore wide predictions with the largest legal Rice2 errors" {
+    // Construct a subframe directly. Its predictions are ±(2^31 + 8192),
+    // and the errors bring them back to ±8193.
+    let w = Writer { bytes: [] }
+    write_bits(mut w, 8, 86) // LPC order 12
+    write_bits(mut w, 24, 262_145)
+    write_bits(mut w, 24, (-262_145i64).to_u64())
+    for _ in 0..10u64 { write_bits(mut w, 24, 0) }
+    write_bits(mut w, 4, 14) // 15-bit coefficients
+    write_bits(mut w, 5, 0)
+    for _ in 0..11u64 { write_bits(mut w, 15, 0) }
+    write_bits(mut w, 15, 8192)
+    write_bits(mut w, 2, 1) // Rice2, one partition
+    write_bits(mut w, 4, 0)
+    write_bits(mut w, 5, 30)
+    write_partition(mut w, [4_294_967_293u32, 4_294_967_294], 30)
+    pad_byte(mut w)
+    let b = Bits {}
+    let out: [i64; 14] = [0; 14]
+    read_subframe(mut b, w.bytes, 24, mut out)?
+    assert out[12] == 8193
+    assert out[13] == -8193
+}
+
+test "high-gain LPC rejects an early error that folds to zero in 32 bits" {
+    // The first prediction is -2^32. Narrowing the folded error would
+    // make every residual zero and admit an invalid plan. A trial may
+    // overwrite its own scratch on failure; keep live codes separate.
+    let filter = Filter {
+        coeffs: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8192],
+        order: 12,
+        shift: 0,
+    }
+    let samples: [i32; 128] = [0; 128]
+    samples[0] = -524_288
+    let errors: [u32; 128] = [0; 128]
+    let best = Plan { bits: samples.len() * 24 }
+    consider_linear(mut best, filter, samples, 24, 0, mut errors)
+    assert best.prediction is .Verbatim
+    assert best.bits == samples.len() * 24
+}
+
+test "high-gain LPC leaves the eight-tap residuals intact when the longer fit overflows" {
+    // A frequency sweep ends in ten full-scale side samples. The fitting
+    // window tapers the tail, but the last errors still have to fit.
+    let samples = Vec.filled(4096, 0i32)
+    for i in 0..4086u64 {
+        samples[i] = (std.f64.cos((i * i).to_f64() / 4096.0) * 16_777_215.0).to_i32()
+    }
+    for i in 4086..4096u64 {
+        samples[i] = if i % 2 == 0 { 16_777_215 } else { -16_777_215 }
+    }
+    let .Some(long) = fit(samples).long else { assert false; return }
+    let errors: [u32; 4096] = [0; 4096]
+    assert !filter_block(long, samples, 0, mut errors)
+    let w = Writer { bytes: [] }
+    write_subframe(mut w, samples, 25)
+    pad_byte(mut w)
+    assert w.bytes[0] == 78 // LPC order 8
+    let b = Bits {}
+    let out = Vec.filled(samples.len(), 0i64)
+    read_subframe(mut b, w.bytes, 25, mut out)?
+    assert_samples(out.view_of(), samples.view_of())
+}
+
+test "high-gain LPC compresses smoothed noise with twelve taps" {
+    // Twelve moving sums strongly correlate adjacent samples. The fitted
+    // coefficients are large, but their products mostly cancel.
+    let samples = Vec.filled(4096, 0i32)
+    let delay: [i64; 12] = [0; 12]
+    let state = 42u32
+    for i in 0..4160u64 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+        let v = (state >> 8).to_i64() - 8_388_608
+        for j in 0..12u64 {
+            let previous = delay[j]
+            delay[j] = v
+            v += previous
+        }
+        if i >= 64 { samples[i - 64] = (v >> 12).to_i32() }
+    }
+    let .Some(long) = fit(samples).long else { assert false; return }
+    let norm = 0u64
+    for coefficient in long.coeffs { norm += coefficient.to_i64().unsigned_abs() }
+    assert norm > (126u64 << long.shift.to_u64())
+    let w = Writer { bytes: [] }
+    write_subframe(mut w, samples, 24)
+    pad_byte(mut w)
+    assert w.bytes[0] == 86 // LPC order 12 without wasted bits.
+    let b = Bits {}
+    let out = Vec.filled(samples.len(), 0i64)
+    read_subframe(mut b, w.bytes, 24, mut out)?
+    assert_samples(out.view_of(), samples.view_of())
+}
+
+test "large linear errors stay in range and avoid the Rice2 escape code" {
+    // At the coefficient bound, with one loud partition on a 25-bit channel.
+    let filter = Filter { coeffs: [126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], order: 8, shift: 0 }
+    let samples = Vec.filled(4096, 0i32)
+    for i in 0..128u64 {
+        samples[i] = if i % 2 == 0 { -16_777_216 } else { 16_777_215 }
+    }
+    let errors: [u32; 4096] = [0; 4096]
+    assert filter_block(filter, samples, 0, mut errors)
+    assert errors[8].to_u64() == fold_residual(-16_777_216 - 126 * 16_777_215)
+    assert errors[9].to_u64() == fold_residual(16_777_215 + 126 * 16_777_216)
+    let sums: [u64; 32] = [0; 32]
+    for i in 8..errors.len() { sums[i / 128] += errors[i].to_u64() }
+    let plan = Plan { bits: samples.len() * 25 }
+    consider(mut plan, .Linear(filter), samples.len(), 25, mut sums)
+    assert plan.parameter_bits == 5 && plan.rice[0] == 30
+    let w = Writer { bytes: [] }
+    write_partition(mut w, errors[8..128], 30)
+    pad_byte(mut w)
+    let b = Bits {}
+    let residuals = Vec.filled(120, 0i64)
+    read_partition(mut b, w.bytes, 30, mut residuals)?
+    for i in 0..residuals.len() {
+        assert fold_residual(residuals[i]) == errors[8 + i].to_u64()
+    }
+}
+
+test "gated tone ending on a partition stays compact" {
+    for stop in [128u64, 127] {
+        let samples = Vec.filled(4096, 0i32)
+        for i in 0..samples.len() {
+            let phase = i % 256
+            if phase >= stop - 64 && phase < stop {
+                samples[i] = TONE[i % 10]
+            }
+        }
+        let w = Writer { bytes: [] }
+        write_subframe(mut w, samples, 24)
+        pad_byte(mut w)
+        assert w.bytes.len() < 7_000
+        let b = Bits {}
+        let out = Vec.filled(samples.len(), 0i64)
+        read_subframe(mut b, w.bytes, 24, mut out)?
+        assert_samples(out.view_of(), samples.view_of())
+    }
+}
+
+test "separated bursts stay compact" {
+    let samples = Vec.filled(4096, 0i32)
+    for start in [0u64, 256, 512] {
+        for i in start..start + 128 {
+            samples[i] = TONE[i % 10]
+        }
+    }
+    let w = Writer { bytes: [] }
+    write_subframe(mut w, samples, 24)
+    pad_byte(mut w)
+    assert w.bytes.len() < 1_800
+    let b = Bits {}
+    let out = Vec.filled(samples.len(), 0i64)
+    read_subframe(mut b, w.bytes, 24, mut out)?
+    assert_samples(out.view_of(), samples.view_of())
+}
+
+test "a loud burst over a quiet background keeps the compact fixed predictor" {
+    for ramp in [false, true] {
+        let samples = Vec.filled(4096, 501i32)
+        if ramp {
+            for i in 0..samples.len() { samples[i] = i.to_i32() - 2048 }
+        }
+        for i in 1984..2112u64 {
+            samples[i] += if i % 2 == 0 { 25_000i32 } else { -25_000i32 }
+        }
+        let w = Writer { bytes: [] }
+        write_subframe(mut w, samples, 16)
+        pad_byte(mut w)
+        // A first or second difference is zero outside the burst.
+        assert w.bytes[0] == (if ramp { 20u8 } else { 18u8 })
+        assert w.bytes.len() < 1200
+        let b = Bits {}
+        let out = Vec.filled(samples.len(), 0i64)
+        read_subframe(mut b, w.bytes, 16, mut out)?
+        assert_samples(out.view_of(), samples.view_of())
+    }
+}
+
+test "short FLAC block keeps a final burst local" {
+    let samples = Vec.filled(128, 0i32)
+    let state = 15u32
+    for i in 116..samples.len() {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+        samples[i] = (state >> 8).to_i32() - 8_388_608
+    }
+    let w = Writer { bytes: [] }
+    write_subframe(mut w, samples, 24)
+    pad_byte(mut w)
+    // Sixteen-sample parts keep the earlier silence cheap and charge the burst
+    // only to the final part. A single partition spreads the burst's Rice
+    // parameter across the whole block, inflating the subframe well past this.
+    assert w.bytes.len() < 96
+
+    // The largest power of two up to 32 that divides the block and leaves at
+    // least 16 samples per part, or one when none does.
+    assert partition_count(2) == 1
+    assert partition_count(3) == 1
+    assert partition_count(127) == 1
+    assert partition_count(128) == 8
+    assert partition_count(129) == 1
+    assert partition_count(132) == 4
+    assert partition_count(256) == 16
+    assert partition_count(264) == 8
+    assert partition_count(4096) == 32
+
+    let b = Bits {}
+    let decoded = Vec.filled(samples.len(), 0i64)
+    read_subframe(mut b, w.bytes, 24, mut decoded)?
+    assert_samples(decoded.view_of(), samples.view_of())
+}
+
+test "filter_block_depth i32 fast path matches wide path at depths 16 and 17" {
+    let cases: [(u64, u64, i32, u64); 10] = [
+        (16, 8, -32_768, 65_533),
+        (16, 8, -32_768, 65_534),
+        (16, 8, -32_768, 65_535),
+        (16, 12, -32_768, 65_533),
+        (16, 12, -32_768, 65_534),
+        (17, 8, -65_535, 32_765),
+        (17, 8, -65_535, 32_766),
+        (17, 8, -65_535, 32_767),
+        (17, 12, -65_535, 32_765),
+        (17, 12, -65_535, 32_766),
+    ]
+    for c in cases {
+        let (raw_depth, order, neg_peak, target_norm) = c
+        let pos_peak = if raw_depth == 16 { 32_767i32 } else { 65_535i32 }
+        let coeffs: [i16; 12] = [0; 12]
+        let rem = target_norm
+        for j in 0..order {
+            let take = std.num.min<u64>(rem, 16_384)
+            rem -= take
+            let signed = if j % 2 == 0 { take.to_i32() } else { -take.to_i32() }
+            coeffs[j] = signed.to_i16()
+        }
+        assert rem == 0
+        for wasted in [0u64, 3u64] {
+            let mask = -(1i32 << wasted.to_i32())
+            let samples: [i32; 64] = [0; 64]
+            for i in 0..64u64 {
+                let v = if i < 20 {
+                    if i % 2 == 0 { neg_peak } else { pos_peak }
+                } else if i < 40 {
+                    neg_peak
+                } else {
+                    pos_peak
+                }
+                samples[i] = v & mask
+            }
+            for shift in [0u8, 12u8] {
+                let f = Filter { coeffs, order, shift }
+                let fast: [u32; 64] = [0; 64]
+                let wide: [u32; 64] = [0; 64]
+                let ok_fast = filter_block_depth(f, samples, raw_depth, wasted, mut fast)
+                let ok_wide = filter_block_depth(f, samples, 25, wasted, mut wide)
+                assert ok_fast == ok_wide
+                if ok_fast {
+                    for i in order..64u64 {
+                        assert fast[i] == wide[i]
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "write_partition handles a full 4096-sample block of 32-bit codes and long-code resets" {
+    let codes = Vec.filled(4096u64, 31u32)
+    let w = Writer { bytes: [], held: 0x55, used: 7 }
+    write_partition(mut w, codes.view_of(), 0)
+    assert w.used == 7
+    assert w.bytes.len() == 16384
+    pad_byte(mut w)
+    let b = Bits {}
+    assert read_bits(mut b, w.bytes.view_of(), 7)? == 0x55
+    let decoded = Vec.filled(4096u64, 0i64)
+    read_partition(mut b, w.bytes.view_of(), 0, mut decoded.slice_mut(0, 4096))?
+    let expected = unfold(31)?
+    for v in decoded { assert v == expected }
+    align_zero(mut b, w.bytes.view_of())?
+
+    // Mix 32-bit codes with a >32-bit code that flushes and resets the staging offset.
+    let mixed: [u32; 4] = [31u32, 80u32, 0u32, 31u32]
+    let wm = Writer { bytes: [], held: 0x5, used: 3 }
+    write_partition(mut wm, mixed, 0)
+    pad_byte(mut wm)
+    let bm = Bits {}
+    assert read_bits(mut bm, wm.bytes.view_of(), 3)? == 0x5
+    let dm: [i64; 4] = [0; 4]
+    read_partition(mut bm, wm.bytes.view_of(), 0, mut dm)?
+    for i in 0..4u64 { assert dm[i] == unfold(mixed[i].to_u64())? }
+    align_zero(mut bm, wm.bytes.view_of())?
+}
+
+priv fn assert_partition_roundtrip(codes: [u32], k: u64, held0: u64, used0: u64, mut dec: [i64]) fails { Error } {
+    let w = Writer { bytes: [], held: held0, used: used0 }
+    write_partition(mut w, codes, k)
+    pad_byte(mut w)
+    let b = Bits {}
+    assert read_bits(mut b, w.bytes.view_of(), used0)? == held0
+    read_partition(mut b, w.bytes.view_of(), k, mut dec[..codes.len()])?
+    for i in 0..codes.len() { assert dec[i] == unfold(codes[i].to_u64())? }
+    align_zero(mut b, w.bytes.view_of())?
+}
+
+test "write_partition scanners handle restarts, short lengths, and wide codes" {
+    let stage = Vec.filled(RICE_STAGE_LEN, 0u8)
+    for k in 11..=15u64 {
+        let mask = (1u32 << k.to_u32()) - 1
+        for used0 in [0u64, 1, 7] {
+            let held0 = (1u64 << used0) - 1
+            for n in 0..=8u64 {
+                let codes: [u32; 8] = [0; 8]
+                for i in 0..n {
+                    let q = (i % 3).to_u32()
+                    codes[i] = (q << k.to_u32()) | (((i.to_u32() * 97 + 13) * 37) & mask)
+                }
+                let dec: [i64; 8] = [0; 8]
+                assert_partition_roundtrip(codes[..n], k, held0, used0, mut dec)?
+            }
+        }
+    }
+    // At k=15 (base width 16), pack a triple (16+16+16=48<=56), step singly
+    // through [3..=6] as each candidate triple exceeds 56 bits (57, 77, 114, 110),
+    // exit to write_long_rice on the 57-bit code at [7] (q=41), and resume triple
+    // packing on [8..=10] (17+16+16=49<=56).
+    let k = 15u64
+    let seq: [u32; 11] = [
+        0x1234u32, 0x5678u32, 0x7fffu32,
+        0x0001u32, (4u32 << 15) | 0x2222u32,
+        (5u32 << 15) | 0x3333u32, (20u32 << 15) | 0x4444u32,
+        (41u32 << 15) | 0x5555u32,
+        (1u32 << 15) | 0x0002u32, 0x0003u32, 0x0004u32,
+    ]
+    let dec: [i64; 11] = [0; 11]
+    assert_partition_roundtrip(seq, k, 0x2a, 6, mut dec)?
+
+    // Quad scanner (k=10, base 11): quad 4x11=44, wide 31+11+11+11=64 -> single 31,
+    // resume quad 4x11=44, final single 11.
+    let q_seq: [u32; 10] = [
+        0x001u32, 0x002u32, 0x3ffu32, 0x155u32,
+        (20u32 << 10) | 0x2aau32,
+        0x003u32, 0x004u32, 0x005u32, 0x006u32,
+        0x007u32,
+    ]
+    assert_partition_roundtrip(q_seq, 10, 0x05, 3, mut dec)?
+    // Pin direct scanner exit points: q_seq has only <= RICE_MAX_BITS codes (including a
+    // wide quad), so scan_4 exhausts all 10; seq has a 57-bit code at index 7, so scan_3
+    // stops at 7 (likewise scan_2 stops at index 5 below).
+    assert write_partition_scan_4(q_seq, 10, mut stage.slice_mut(0, RICE_STAGE_LEN), 0, 0).done == 10
+    assert write_partition_scan_3(seq, 15, mut stage.slice_mut(0, RICE_STAGE_LEN), 0, 0).done == 7
+
+    // Pair scanner boundary (k=16 base 17, k=17 base 18): pair -> wide single (46 bits,
+    // pair 63/64>56) -> resumed pair -> 57-bit long-code exit -> resumed pair (and odd tail at n=7).
+    for kp in [16u64, 17u64] {
+        let ks = kp.to_u32()
+        let q_mid = (RICE_MAX_BITS - (kp + 1) - 10).to_u32()
+        let q_long = (RICE_MAX_BITS - kp).to_u32()
+        let p_seq: [u32; 8] = [
+            0x0001u32, 0x0002u32,
+            (q_mid << ks) | 0x0003u32,
+            0x0004u32, 0x0005u32,
+            (q_long << ks) | 0x0006u32,
+            0x0007u32, 0x0008u32,
+        ]
+        for used0 in [0u64, 5u64] {
+            let held0 = (1u64 << used0) - 1
+            for n in [0u64, 1, 2, 7, 8] {
+                assert_partition_roundtrip(p_seq[..n], kp, held0, used0, mut dec)?
+            }
+        }
+        assert write_partition_scan_2(p_seq, kp, mut stage.slice_mut(0, RICE_STAGE_LEN), 0, 0).done == 5
+    }
+
+    // At k=28 (base 29), every pair is at least 58 bits (>56), so every u32 code
+    // (max quotient 15, width 44) steps singly without leaving the scanner.
+    let s_seq: [u32; 4] = [0x0000_0001u32, (1u32 << 28) | 0x1234, (15u32 << 28) | 0x0fff_fffe, 0u32]
+    assert_partition_roundtrip(s_seq, 28, 0x03, 2, mut dec)?
+}

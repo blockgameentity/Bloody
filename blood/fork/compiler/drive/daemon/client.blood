@@ -1,0 +1,774 @@
+/// Stampede-safe, single-deadline client helpers for connecting to, spawning, querying, and
+/// stopping `blood daemon`.
+///
+/// Lock order matches `compiler/comptime/worker.blood`: `.spawn.lock` -> `.alive`
+/// (and `.alive` is never unlinked). All connect attempts use `unix_connect_nonblocking` plus
+/// client-side `same_uid_peer`, and contention on `.alive` or `.spawn.lock` drops locks before
+/// sleeping so a retiring daemon can always acquire `.spawn.lock`.
+namespace blood.drive;
+
+@derive(Copy, Eq)
+priv enum DaemonConnectOutcome {
+    Connected { fd: i32 }
+    Retryable
+    Unavailable
+}
+
+priv fn daemon_sleep_brief(deadline_ns: u64) {
+    let now = std.rt.monotonic_ns()
+    if now >= deadline_ns { return }
+    let rem_ms = (deadline_ns - now) / 1_000_000u64
+    let step = if rem_ms > 2u64 { 2u64 } else if rem_ms == 0u64 { 1u64 } else { rem_ms }
+    provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.millis(step.to_i64())) }
+}
+
+/// Nonblocking single connect attempt verifying `same_uid_peer`. Never blocks on a full backlog.
+priv fn daemon_connect_once(endpoint: str) -> DaemonConnectOutcome needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 { return .Unavailable }
+    match (try std.os.unix_connect_nonblocking(endpoint)) {
+        .Ok(fd) => {
+            let raw = std.os.into_raw(move fd)
+            if blood.dev.same_uid_peer(raw).is_some() {
+                .Connected { fd: raw }
+            } else {
+                std.sys.close_raw(raw)
+                .Unavailable
+            }
+        }
+        .Err(e) => {
+            if e.code == std.os.EINTR || e.code == std.os.EAGAIN || e.code == std.os.EINPROGRESS || e.code == std.os.ECONNREFUSED {
+                .Retryable
+            } else {
+                .Unavailable
+            }
+        }
+    }
+}
+
+priv fn daemon_try_connect(endpoint: str) -> Option<i32> needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 { return .None }
+    match daemon_connect_once(endpoint) {
+        .Connected { fd } => .Some(fd)
+        _ => .None
+    }
+}
+
+/// Duplicate `fd` to the lowest descriptor `>= min_fd` with `FD_CLOEXEC` when `fd < min_fd`,
+/// returning `(result_fd, duplicated)` and retrying across `EINTR`.
+priv fn daemon_dup_above_errno(
+    fd: i32,
+    min_fd: i32,
+) -> (i32, bool) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target_os() > 1 { fail std.os.Errno { code: std.os.ENOSYS } }
+    if fd >= min_fd { return (fd, false) }
+    loop {
+        match (try std.os.Libc.fcntl(fd, DAEMON_F_DUPFD_CLOEXEC, min_fd)) {
+            .Ok(dup) => return (dup, true)
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.EINTR { fail std.os.Errno { code } }
+            }
+        }
+    }
+}
+
+priv fn daemon_dup_above(
+    fd: i32,
+    min_fd: i32,
+) -> Result<(i32, bool), str> needs { std.os.Libc } {
+    if std.os.target_os() > 1 { return .Err("blood daemon requires Linux or macOS") }
+    try { .Ok(daemon_dup_above_errno(fd, min_fd)?) } catch {
+        std.os.Errno { code } => .Err("fcntl(F_DUPFD_CLOEXEC) failed: errno $code")
+    }
+}
+
+priv fn daemon_lock_exclusive_until(fd: std.os.Fd, deadline_ns: u64) -> bool needs { std.sys.Fs } {
+    if std.os.target_os() > 1u8 { return false }
+    loop {
+        match (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) {
+            .Ok(_) => return true
+            .Err(e) => {
+                if e.is_interrupted() { continue }
+                if !(e.kind is .WouldBlock) || std.rt.monotonic_ns() >= deadline_ns {
+                    return false
+                }
+                daemon_sleep_brief(deadline_ns)
+            }
+        }
+    }
+}
+
+priv fn daemon_kill_and_reap(pid: i32) needs { std.sys.ProcSys } {
+    if std.os.target_os() > 1u8 || pid <= 0i32 { return }
+    let _ = std.sys.ProcSys.kill(0i32 - pid, std.sys.SIGKILL)
+    let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+    let _ = blood.dev.reap_pid(pid)
+}
+
+/// Bounded `WNOHANG` reap for the intermediate detaching child; requires exit code `0`.
+priv fn daemon_reap_detach_until(pid: i32, deadline_ns: u64) -> Result<(), str> needs { std.sys.ProcSys } {
+    if std.os.target_os() > 1u8 { return .Err("blood daemon requires Linux or macOS") }
+    if pid <= 0i32 { return .Err("invalid daemon pid") }
+    let st = std.sys.SpawnStatus { value: 0i32 }
+    loop {
+        match (try std.sys.ProcSys.wait(pid, mut st, std.sys.WNOHANG)) {
+            .Ok(got) => {
+                if got == pid {
+                    return if std.sys.wait_exit(st.value) == .Code(0u8) { .Ok(()) } else { .Err("daemon detach exited non-zero") }
+                }
+            }
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.EINTR { return .Err("waitpid on daemon detach failed: errno $code") }
+            }
+        }
+        if std.rt.monotonic_ns() >= deadline_ns {
+            daemon_kill_and_reap(pid)
+            return .Err("daemon detach timed out")
+        }
+        daemon_sleep_brief(deadline_ns)
+    }
+}
+
+/// Duplicates `(listener_raw, alive_raw, ready_wr)` above `DAEMON_FIRST_FREE_FD` (closing the
+/// temporary duplicates immediately upon return via `defer`), spawns `exe --internal-daemon ...`
+/// with `BLOOD_DAEMON*` stripped from `env`, and returns the intermediate child PID.
+priv fn daemon_spawn_child(
+    listener_raw: i32,
+    alive_raw: i32,
+    ready_wr: i32,
+    exe: str,
+    endpoint: str,
+    bound_ino: u64,
+    idle_ms: i32,
+    max_rss_bytes: u64,
+    identity_access: blood.host.CacheAccess,
+) -> Result<i32, str> needs { std.os.Libc, std.sys.ProcSys } {
+    if std.os.target_os() > 1u8 { return .Err("blood daemon requires Linux or macOS") }
+    let (l_src, l_dup) = daemon_dup_above(listener_raw, DAEMON_FIRST_FREE_FD)?
+    defer { if l_dup { std.sys.close_raw(l_src) } }
+    let (a_src, a_dup) = daemon_dup_above(alive_raw, DAEMON_FIRST_FREE_FD)?
+    defer { if a_dup { std.sys.close_raw(a_src) } }
+    let (r_src, r_dup) = daemon_dup_above(ready_wr, DAEMON_FIRST_FREE_FD)?
+    defer { if r_dup { std.sys.close_raw(r_src) } }
+
+    let id_arg = match identity_access {
+        .ReadOnly => "ro"
+        .ReadWrite => "rw"
+    }
+    let argv: Vec<str> = [exe.clone(), DAEMON_INTERNAL_FLAG, endpoint.clone(), "$bound_ino", "$idle_ms", "$max_rss_bytes", id_arg]
+    let env = daemon_filter_child_env(std.sys.inherited_env())
+    let pass_fds: Vec<(i32, i32)> = [(l_src, DAEMON_LISTENER_FD), (a_src, DAEMON_ALIVE_FD), (r_src, DAEMON_READY_FD)]
+    match (try blood.dev.spawn_isolated_worker(exe, argv, env, pass_fds, DAEMON_FIRST_FREE_FD)) {
+        .Ok(pid) => .Ok(pid)
+        .Err(blood.dev.Fallback { reason }) => .Err(reason)
+    }
+}
+
+priv enum DaemonRoundtrip {
+    Reply { reply: DaemonReply }
+    EofBeforeReply
+    Err { reason: str }
+}
+
+priv fn daemon_roundtrip_raw_ex(fd: i32, req: DaemonRequest, timeout_ms: i32) -> DaemonRoundtrip needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 { return .Err { reason: "blood daemon requires Linux or macOS" } }
+    let deadline_ns: Option<u64> = if timeout_ms >= 0i32 {
+        .Some(blood.dev.deadline_after_ms(timeout_ms.to_u64()))
+    } else { .None }
+    if daemon_send_request_until(fd, true, req, deadline_ns) is .Err(reason) {
+        return .Err { reason }
+    }
+    if deadline_ns is .Some(dl) && std.rt.monotonic_ns() >= dl {
+        return .Err { reason: "daemon reply timed out" }
+    }
+    let fallback_ms: i32 = if timeout_ms < 0i32 { -1i32 } else { 0i32 }
+    match daemon_recv_frame_with(fd, fallback_ms, fallback_ms, deadline_ns, DAEMON_MAX_FRAME_BYTES) {
+        .Data { bytes } => match (try blood.dev.decode<DaemonReply>(bytes.view_of())) {
+            .Ok(reply) => .Reply { reply }
+            .Err(blood.dev.Fallback { reason }) => .Err { reason }
+        }
+        .Eof => .EofBeforeReply
+        .TimedOut => .Err { reason: "daemon reply timed out" }
+        .Failed { reason } => .Err { reason }
+    }
+}
+
+/// Sends `req` on connected Unix socket `fd` and waits up to `timeout_ms` total for a single reply.
+/// Leaves closing `fd` to the caller.
+priv fn daemon_roundtrip_raw(fd: i32, req: DaemonRequest, timeout_ms: i32) -> Result<DaemonReply, str> needs { std.os.Libc } {
+    match daemon_roundtrip_raw_ex(fd, req, timeout_ms) {
+        .Reply { reply } => .Ok(reply)
+        .EofBeforeReply => .Err("daemon closed connection before replying")
+        .Err { reason } => .Err(reason)
+    }
+}
+
+priv const DAEMON_NOT_RUNNING_MSG: str = "daemon is not running"
+
+priv fn daemon_roundtrip_endpoint(endpoint: str, req: DaemonRequest, timeout_ms: i32) -> Result<DaemonReply, str> needs { std.os.Libc, std.sys.Fs } {
+    if std.os.target_os() > 1u8 { return .Err("blood daemon requires Linux or macOS") }
+    let total_deadline: Option<u64> = if timeout_ms >= 0i32 {
+        .Some(blood.dev.deadline_after_ms(timeout_ms.to_u64()))
+    } else { .None }
+    let cap_ms: u64 = if timeout_ms > 0i32 {
+        std.num.min<u64>(timeout_ms.to_u64(), DAEMON_READY_TIMEOUT_MS)
+    } else if timeout_ms < 0i32 {
+        DAEMON_READY_TIMEOUT_MS
+    } else { 0u64 }
+    let conn_deadline = blood.dev.deadline_after_ms(cap_ms)
+    let fd: i32 = loop {
+        match daemon_connect_once(endpoint) {
+            .Connected { fd } => break fd
+            .Retryable => {
+                if std.rt.monotonic_ns() >= conn_deadline || !daemon_is_alive(endpoint) {
+                    return .Err(DAEMON_NOT_RUNNING_MSG)
+                }
+                daemon_sleep_brief(conn_deadline)
+            }
+            .Unavailable => return .Err(DAEMON_NOT_RUNNING_MSG)
+        }
+    }
+    defer std.sys.close_raw(fd)
+    let rem_ms: i32 = match total_deadline {
+        .Some(total_dl) => {
+            let now = std.rt.monotonic_ns()
+            if now >= total_dl { 0i32 } else { std.os.remaining_ms(total_dl, now) }
+        }
+        .None => timeout_ms
+    }
+    daemon_roundtrip_raw(fd, req, rem_ms)
+}
+
+/// Waits for the 1-byte readiness signal on `ready_rd` before `deadline_ns`.
+priv fn daemon_wait_ready_until(ready_rd: i32, deadline_ns: u64) -> bool needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 || ready_rd < 0i32 { return false }
+    let buf = std.bytes.Bytes.zeroed(1u64)
+    loop {
+        if !daemon_poll_events_until(ready_rd, std.os.POLLIN, deadline_ns) { return false }
+        let part = buf.slice_mut(0u64, 1u64)
+        match (try std.sys.read_raw(ready_rd, mut part)) {
+            .Ok(1u64) => return buf.view_of()[0u64] == DAEMON_READY_BYTE
+            .Ok(_) => return false
+            .Err(e) => if e.code != std.os.EINTR && e.code != std.os.EAGAIN { return false }
+        }
+    }
+}
+
+priv fn daemon_wait_ready_byte(ready_rd: i32, timeout_ms: u64) -> bool needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 || ready_rd < 0i32 { return false }
+    let clamped = blood.dev.clamp_i32_ms(timeout_ms)
+    if clamped == 0u64 {
+        if !daemon_poll_now(ready_rd, std.os.POLLIN) { return false }
+        let buf = std.bytes.Bytes.zeroed(1u64)
+        let part = buf.slice_mut(0u64, 1u64)
+        return match (try std.sys.read_raw(ready_rd, mut part)) {
+            .Ok(1u64) => buf.view_of()[0u64] == DAEMON_READY_BYTE
+            _ => false
+        }
+    }
+    daemon_wait_ready_until(ready_rd, blood.dev.deadline_after_ms(clamped))
+}
+
+/// Unlinks `endpoint` (iff its inode still equals `bound_ino`) when no live daemon holds
+/// `$endpoint.alive`. Callers must hold `LOCK_EX` on `$endpoint.spawn.lock`.
+priv fn daemon_cleanup_stale_socket(endpoint: str, bound_ino: Option<u64>) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if std.os.target_os() > 1u8 { return false }
+    if !daemon_alive_unlocked(daemon_alive_path(endpoint)) { return false }
+    match bound_ino {
+        .Some(ino) => blood.dev.unlink_if_inode(endpoint, ino)
+        .None => {
+            std.os.unlink_quiet(endpoint)
+            true
+        }
+    }
+}
+
+/// Connects to a running daemon at `endpoint`, or spawns `exe --internal-daemon ...` under a
+/// single bounded deadline covering `.spawn.lock`, `.alive`, `WNOHANG` detach reaping, readiness,
+/// and nonblocking connect retries. Drops `.spawn.lock` whenever `.alive` is contended so a
+/// retiring daemon can retire cleanly without deadlock.
+priv fn daemon_ensure_and_connect(
+    endpoint: str,
+    exe: str,
+    idle_ms: i32,
+    max_rss_bytes: u64,
+    identity_access: blood.host.CacheAccess,
+    ready_timeout_ms: u64,
+) -> Result<i32, str> needs { std.os.Libc, std.sys.Fs, std.sys.ProcSys } {
+    if std.os.target_os() > 1u8 { return .Err("blood daemon requires Linux or macOS") }
+    if daemon_try_connect(endpoint) is .Some(fd) { return .Ok(fd) }
+
+    let clamped = blood.dev.clamp_i32_ms(ready_timeout_ms)
+    let deadline_ns = blood.dev.deadline_after_ms(clamped)
+    loop {
+        if daemon_try_connect(endpoint) is .Some(fd) { return .Ok(fd) }
+        if std.rt.monotonic_ns() >= deadline_ns { return .Err("timed out connecting to blood daemon") }
+
+        let lock = match (try std.sys.Fs.open(daemon_spawn_lock_path(endpoint), .ReadWriteCreateNoFollow)) {
+            .Ok(f) => f
+            .Err(e) => return .Err("cannot open daemon spawn lock: ${e.kind.message()}")
+        }
+        let locked = daemon_lock_exclusive_until(lock, deadline_ns)
+        if !locked {
+            std.sys.Fs.close(move lock) ?? ()
+            return .Err("timed out waiting for daemon spawn lock")
+        }
+        let retry_unlocked = false
+        let attempt: Result<Option<i32>, str> = {
+            if daemon_try_connect(endpoint) is .Some(fd) {
+                .Ok(.Some(fd))
+            } else {
+                let alive_file_res = try std.sys.Fs.open(daemon_alive_path(endpoint), .ReadWriteCreateNoFollow)
+                match move alive_file_res {
+                    .Err(e) => .Err("cannot open daemon alive lock: ${e.kind.message()}")
+                    .Ok(alive_file) => {
+                        let (alive_lock_res, alive_dup_res) =
+                            daemon_lock_and_dup_alive(move alive_file)
+                        match alive_lock_res {
+                            .Err(e) => {
+                                if e.kind is .WouldBlock {
+                                    retry_unlocked = true
+                                    .Ok(.None)
+                                } else {
+                                    .Err("daemon alive lock failed: ${e.kind.message()}")
+                                }
+                            }
+                            .Ok(_) => match alive_dup_res {
+                                .Some(.Ok(alive_fd)) => daemon_spawn_locked(endpoint, exe, idle_ms, max_rss_bytes, identity_access, alive_fd, deadline_ns)
+                                .Some(.Err(e)) => .Err("fcntl(F_DUPFD_CLOEXEC) on alive lock failed: errno ${e.code}")
+                                .None => .Err("daemon alive lock unavailable")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        std.sys.Fs.lock(lock, .Unlock) ?? ()
+        std.sys.Fs.close(move lock) ?? ()
+        if move attempt? is .Some(fd) { return .Ok(fd) }
+        if !retry_unlocked || std.rt.monotonic_ns() >= deadline_ns {
+            return .Err("daemon alive lock held but socket unreachable")
+        }
+        daemon_sleep_brief(deadline_ns)
+    }
+}
+
+/// Runs while holding `LOCK_EX` on `.spawn.lock` with exclusive `alive_raw` (`>= DAEMON_FIRST_FREE_FD`).
+/// Takes ownership of `alive_raw` and closes it (along with `listener_raw` and `ready.write`)
+/// immediately after `daemon_spawn_child` returns — before reaping, readiness wait, or connect.
+priv fn daemon_spawn_locked(
+    endpoint: str,
+    exe: str,
+    idle_ms: i32,
+    max_rss_bytes: u64,
+    identity_access: blood.host.CacheAccess,
+    alive_raw_in: i32,
+    deadline_ns: u64,
+) -> Result<Option<i32>, str> needs { std.os.Libc, std.sys.Fs, std.sys.ProcSys } {
+    if std.os.target_os() > 1u8 { return .Err("blood daemon requires Linux or macOS") }
+    let alive_raw = alive_raw_in
+    defer { if alive_raw >= 0i32 { std.sys.close_raw(alive_raw) } }
+
+    std.os.unlink_quiet(endpoint)
+    let listener = match (try std.os.unix_listen(endpoint, DAEMON_LISTEN_BACKLOG)) {
+        .Ok(l) => l
+        .Err(e) => return .Err("daemon listen failed: errno ${e.code}")
+    }
+    let listener_raw = std.os.into_raw(move listener)
+    defer { if listener_raw >= 0i32 { std.sys.close_raw(listener_raw) } }
+    let bound_ino = match (try std.os.lstat(endpoint)) {
+        .Ok(st) => std.sys.stat_ino(st)
+        .Err(e) => {
+            std.os.unlink_quiet(endpoint)
+            return .Err("daemon lstat failed: errno ${e.code}")
+        }
+    }
+    let ready = match (try blood.dev.open_cloexec_pipe()) {
+        .Ok(p) => p
+        .Err(blood.dev.Fallback { reason }) => {
+            let _ = blood.dev.unlink_if_inode(endpoint, bound_ino)
+            return .Err(reason)
+        }
+    }
+    defer std.sys.close_raw(ready.read)
+
+    let pid_res = daemon_spawn_child(listener_raw, alive_raw, ready.write, exe, endpoint, bound_ino, idle_ms, max_rss_bytes, identity_access)
+    // Close all parent copies immediately (`daemon_spawn_child` already closed its temporary dups)
+    // so an early daemon exit delivers EOF on `ready.read` and releases `listener` and `.alive`.
+    std.sys.close_raw(ready.write)
+    std.sys.close_raw(listener_raw)
+    listener_raw = -1i32
+    std.sys.close_raw(alive_raw)
+    alive_raw = -1i32
+
+    let pid = match pid_res {
+        .Ok(p) => p
+        .Err(reason) => {
+            let _ = daemon_cleanup_stale_socket(endpoint, .Some(bound_ino))
+            return .Err(reason)
+        }
+    }
+    if daemon_reap_detach_until(pid, deadline_ns) is .Err(reason) {
+        let _ = daemon_cleanup_stale_socket(endpoint, .Some(bound_ino))
+        return .Err(reason)
+    }
+    // `daemon_internal_main` writes its 4-byte LE grandchild PID right after `detach_worker_process`,
+    // and `daemon_serve_socket` follows with the 1-byte `DAEMON_READY_BYTE` once listening.
+    let grandchild_pid: i32 = 0i32
+    let raw_rem: i32 = std.os.remaining_ms(deadline_ns, std.rt.monotonic_ns())
+    let pid_head_ms: i32 = if raw_rem < 0i32 { 0i32 } else { raw_rem }
+    let pid_body_ms: i32 = if pid_head_ms > 0i32 { pid_head_ms } else { 50i32 }
+    if daemon_read_exact(ready.read, 4u64, pid_head_ms, pid_body_ms) is .Data { bytes } {
+        let raw_pid = std.bytes.load_u32_le(bytes.view_of(), 0u64)
+        if raw_pid > 0u32 && raw_pid <= std.i32.MAX.to_u32() {
+            grandchild_pid = raw_pid.to_i32()
+        }
+    }
+    let ready_ok = grandchild_pid > 0i32 && daemon_wait_ready_until(ready.read, deadline_ns)
+    if ready_ok {
+        let unavailable = false
+        loop {
+            match daemon_connect_once(endpoint) {
+                .Connected { fd } => return .Ok(.Some(fd))
+                .Retryable => {
+                    if std.rt.monotonic_ns() >= deadline_ns { break }
+                    daemon_sleep_brief(deadline_ns)
+                }
+                .Unavailable => { unavailable = true; break }
+            }
+        }
+        // Leave the live daemon untouched (another stampeding client may have filled the backlog
+        // after readiness); cleanup is a no-op while `.alive` stays held.
+        let _ = daemon_cleanup_stale_socket(endpoint, .Some(bound_ino))
+        if unavailable {
+            return .Err("spawned daemon became unavailable after signaling readiness")
+        }
+        return .Err("timed out connecting to blood daemon")
+    }
+    // Kill a wedged detached grandchild (and its own process group) only when it never signaled
+    // readiness and still holds `.alive` under our `.spawn.lock`, preventing PID-reuse kills.
+    if grandchild_pid > 0i32 && !daemon_alive_unlocked(daemon_alive_path(endpoint)) {
+        let _ = std.sys.ProcSys.kill(0i32 - grandchild_pid, std.sys.SIGKILL)
+        let _ = std.sys.ProcSys.kill(grandchild_pid, std.sys.SIGKILL)
+        let wait_dl = blood.dev.deadline_after_ms(50u64)
+        while std.rt.monotonic_ns() < wait_dl && !daemon_alive_unlocked(daemon_alive_path(endpoint)) {
+            daemon_sleep_brief(wait_dl)
+        }
+    }
+    let _ = daemon_cleanup_stale_socket(endpoint, .Some(bound_ino))
+    .Err("spawned daemon did not become ready")
+}
+
+priv fn daemon_request_status(endpoint: str) -> Result<DaemonStatus, str> needs { std.os.Libc, std.sys.Fs } {
+    match daemon_roundtrip_endpoint(endpoint, DaemonRequest { kind: .Status }, DAEMON_REQ_READ_MS)? {
+        .Status { status } => .Ok(status)
+        .Error { message } => .Err(message)
+        _ => .Err("unexpected daemon reply to status")
+    }
+}
+
+priv fn daemon_request_stop(endpoint: str) -> Result<(), str> needs { std.os.Libc, std.sys.Fs } {
+    match daemon_roundtrip_endpoint(endpoint, DaemonRequest { kind: .Stop }, DAEMON_REQ_READ_MS)? {
+        .Stopped => .Ok(())
+        .Error { message } => .Err(message)
+        _ => .Err("unexpected daemon reply to stop")
+    }
+}
+
+/// Sends `req` to `endpoint`, retrying once via `daemon_ensure_and_connect` when an existing
+/// daemon closes the fast-path connection before replying (e.g. concurrent idle retirement).
+priv fn daemon_run_via_client(
+    endpoint: str,
+    exe: str,
+    idle_ms: i32,
+    max_rss_bytes: u64,
+    identity_access: blood.host.CacheAccess,
+    req: DaemonRequest,
+    timeout_ms: i32,
+) -> Result<DaemonReply, str> needs { std.os.Libc, std.sys.Fs, std.sys.ProcSys } {
+    if daemon_try_connect(endpoint) is .Some(fast_fd) {
+        let res = daemon_roundtrip_raw_ex(fast_fd, req, timeout_ms)
+        std.sys.close_raw(fast_fd)
+        match res {
+            .Reply { reply } => return .Ok(reply)
+            .Err { reason } => return .Err(reason)
+            .EofBeforeReply => ()
+        }
+    }
+    let fd = daemon_ensure_and_connect(endpoint, exe, idle_ms, max_rss_bytes, identity_access, DAEMON_READY_TIMEOUT_MS)?
+    defer std.sys.close_raw(fd)
+    daemon_roundtrip_raw(fd, req, timeout_ms)
+}
+
+/// Resolves the checkout root matching `qv2_checkout_root` (`query_v2_resolve_root_from`)
+/// against the current working directory. Passes raw `inv.db` so `symlink/..` cannot collapse
+/// lexically before workspace-mismatch detection, and returns `.None` when `inv.db` or the
+/// resulting root cannot be resolved via `std.sys.Fs.resolve` (for example `missing/..`) or
+/// when an explicit store triggers a workspace-mismatch warning so the caller falls back
+/// in-process without duplicating the warning or misrouting the store.
+priv fn daemon_resolve_route_root(
+    mut disk: blood.drive_core.Disk,
+    inv: CliInvocation,
+) -> Option<str> needs { std.os.Libc } {
+    if inv.db.len() == 0u64 { return .None }
+    let db_ok = provide { std.sys.SystemFs } { daemon_resolve_path(inv.db).is_some() }
+    if !db_ok { return .None }
+    let (raw_root, warning) = query_v2_resolve_root_from(
+        mut disk,
+        inv.cmd,
+        inv.db,
+        inv.branch,
+        inv.db_explicit,
+        query_v2_db_flag_label(inv.argv),
+        ".",
+    )
+    if warning is .Some(_) { return .None }
+    provide { std.sys.SystemFs } { daemon_resolve_path(raw_root) }
+}
+
+/// Clears `BLOOD_DAEMON*` from the process environment before entering a long-lived
+/// `blood daemon serve` loop so nested child commands (`CC`/`BLOOD_CC`/`git` hooks) cannot
+/// inherit `BLOOD_DAEMON=1` and deadlock against the same single-threaded daemon.
+priv fn daemon_strip_process_control_env(env_entries: [str]) -> Result<(), str> needs { std.os.Libc } {
+    let has_ctrl: bool = for entry in env_entries {
+        if daemon_split_env(entry) is .Some((k, _)) && daemon_is_control_env(k) { break true }
+    } else { false }
+    if !has_ctrl { return .Ok(()) }
+    let single = provide { std.sys.SystemFs } { blood.dev.single_threaded() }
+    if !single {
+        return .Err("cannot run `blood daemon serve` with BLOOD_DAEMON* set in a multi-threaded process")
+    }
+    for i in 0u64..DAEMON_CONTROL_ENV.len() {
+        blood.drive_core.host_unsetenv(DAEMON_CONTROL_ENV[i])
+    }
+    .Ok(())
+}
+
+/// Attempts to route an eligible `check` or `build` invocation (`BLOOD_DAEMON=1`) through the
+/// resident daemon. Returns `.None` to fall back cleanly to in-process execution whenever the
+/// invocation is ineligible, outside a project, or the daemon fails to respond.
+priv fn daemon_try_route_cli(
+    mut disk: blood.drive_core.Disk,
+    args: Vec<str>,
+    inv: CliInvocation,
+    default_db: str,
+    default_format: blood.diag.RenderFormat,
+) -> Option<(blood.diag.Rendered, bool)> needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 || !disk.is_system() { return .None }
+    if (provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_DAEMON") } ?? "") != "1" { return .None }
+    let env_entries = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+    let env_digest = daemon_eligible(inv, env_entries.view_of()) ?? return .None
+    let cwd = blood.drive_core.call_cwd() ?? return .None
+    if !cwd.starts_with("/") { return .None }
+    let resolved = match cli_resolve_invocation_db(mut disk, inv, .ReadWrite, .Require, .Suppress) {
+        .Ok(r) => r
+        .Err => return .None
+    }
+    let resolved_db = resolved.db
+    let identity_access = resolved.identity_access
+    let exe = blood.drive_core.self_image_path() ?? return .None
+    let idle_ms = daemon_parse_idle_ms(daemon_env_lookup(env_entries.view_of(), "BLOOD_DAEMON_IDLE_MS") ?? "")
+    let max_rss_bytes = daemon_parse_max_rss_bytes(daemon_env_lookup(env_entries.view_of(), "BLOOD_DAEMON_MAX_MB") ?? "")
+    let route_inv = CliInvocation { db: resolved_db.clone(), ..inv.clone() }
+    let root = daemon_resolve_route_root(mut disk, route_inv) ?? return .None
+    let req = DaemonRequest {
+        kind: .Run {
+            cwd,
+            root,
+            default_db: if inv.db_explicit { default_db.clone() } else { "" },
+            db_explicit: inv.db_explicit,
+            format: daemon_format_to_u8(default_format),
+            args: args.clone(),
+        },
+    }
+    provide { std.sys.SystemFs, std.sys.ProcSys } {
+        let endpoint = match daemon_endpoint_resolve(resolved_db, inv.branch, exe, env_digest) {
+            .Ok(ep) => ep
+            .Err(_) => return .None
+        }
+        match daemon_run_via_client(endpoint, exe, idle_ms, max_rss_bytes, identity_access, req, DAEMON_REPLY_TIMEOUT_MS) {
+            .Ok(.Ran { code, text, to_stdout, warnings, doc, compact_text }) => {
+                build_product_replay_warnings(warnings.view_of())
+                .Some((blood.diag.Rendered { text, code, doc, compact_text }, to_stdout))
+            }
+            _ => .None
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct DaemonMsgJson {
+    priv ok: bool
+    priv status: str = ""
+    priv endpoint: str = ""
+    priv error: str = ""
+}
+
+@derive(std.Json)
+priv struct DaemonStatusJson {
+    priv ok: bool = true
+    priv pid: u32
+    priv uptime_ms: u64
+    priv requests: u64
+    priv slot_count: u64
+    priv rss_bytes: u64
+    priv session_hits: u64
+    priv session_misses: u64
+    priv cache_hits: u64
+    priv cache_misses: u64
+    priv cache_retained: u64
+    priv cache_discarded: u64
+    priv cache_evicted: u64
+}
+
+priv fn daemon_render_err(msg: str, fmt: blood.diag.RenderFormat, code: u8) -> blood.diag.Rendered {
+    if fmt is blood.diag.RenderFormat.Json {
+        blood.diag.Rendered.json(DaemonMsgJson { ok: false, error: msg.clone() }, code)
+    } else {
+        blood.diag.Rendered { text: "error: $msg\n", code }
+    }
+}
+
+priv fn daemon_render_msg(status: str, endpoint: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    if fmt is blood.diag.RenderFormat.Json {
+        blood.diag.Rendered.json(DaemonMsgJson { ok: true, status: status.clone(), endpoint: endpoint.clone() }, 0u8)
+    } else {
+        let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty { .Some(.Clean { verb: "daemon", subject: status.clone() }) } else { .None }
+        blood.diag.Rendered { text: "daemon $status\n", code: 0, doc }
+    }
+}
+
+priv fn daemon_render_status(status: DaemonStatus, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    if fmt is .Json {
+        blood.diag.Rendered.json(DaemonStatusJson {
+            pid: status.pid,
+            uptime_ms: status.uptime_ms,
+            requests: status.requests,
+            slot_count: status.slot_count,
+            rss_bytes: status.rss_bytes,
+            session_hits: status.session_hits,
+            session_misses: status.session_misses,
+            cache_hits: status.cache_hits,
+            cache_misses: status.cache_misses,
+            cache_retained: status.cache_retained,
+            cache_discarded: status.cache_discarded,
+            cache_evicted: status.cache_evicted,
+        }, 0)
+    } else {
+        let text = "pid=${status.pid} uptime_ms=${status.uptime_ms} requests=${status.requests} slots=${status.slot_count} rss_bytes=${status.rss_bytes} sessions=${status.session_hits}/${status.session_misses} caches=${status.cache_hits}/${status.cache_misses} retained=${status.cache_retained} discarded=${status.cache_discarded} evicted=${status.cache_evicted}\n"
+        let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty { .Some(build_daemon_status_doc(status)) } else { .None }
+        blood.diag.Rendered { text, code: 0, doc }
+    }
+}
+
+/// Verifies that an already-initialized store at `db` belongs to `branch` by reading `k2/HEAD`
+/// once without locking `k2/owner`, creating directories, or initializing a missing store.
+priv fn daemon_check_store_branch(db: str, branch: str) -> Result<(), str> needs { std.sys.Fs } {
+    let store_dir = k2_store_dir(db)
+    try {
+        let anchor = blood.store_v2.disk_anchor(store_dir)?
+        if anchor.fence.scope != blood.store_v2.branch_scope(blood.query.K2_WRITER, branch) {
+            .Err(admit_open_error_text(.WrongBranch, store_dir))
+        } else {
+            .Ok(())
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound {
+                .Ok(())
+            } else {
+                let detail = blood.drive_core.io_error_text(std.sys.io(kind, path), "$store_dir/HEAD")
+                .Err("the store at $store_dir cannot be opened: $detail")
+            }
+        }
+        fault => .Err("the store at $store_dir cannot be opened: store recovery failed: $fault")
+    }
+}
+
+/// Executes `blood daemon start|stop|status|serve [--stdio]`.
+priv fn exec_daemon(
+    mut disk: blood.drive_core.Disk,
+    req: DaemonCommand,
+    inv: CliInvocation,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 || !disk.is_system() {
+        return cli_usage_refusal("blood daemon requires Linux or macOS on a live filesystem", inv.format)
+    }
+    let env_entries = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+    let idle_ms = daemon_parse_idle_ms(daemon_env_lookup(env_entries.view_of(), "BLOOD_DAEMON_IDLE_MS") ?? "")
+    let max_rss_bytes = daemon_parse_max_rss_bytes(daemon_env_lookup(env_entries.view_of(), "BLOOD_DAEMON_MAX_MB") ?? "")
+    if req is .Serve { stdio: true } {
+        if daemon_strip_process_control_env(env_entries.view_of()) is .Err(msg) {
+            return daemon_render_err(msg, inv.format, 1)
+        }
+        // Each request supplies its own workspace root and validates caches before running.
+        let id = match resolve_cli_identity(inv, .Image, .None, .ReadOnly) {
+            .Ok(v) => v
+            .Err(refusal) => return refusal
+        }
+        let code = daemon_serve_stdio(0i32, 1i32, id, idle_ms, max_rss_bytes)
+        return blood.diag.Rendered { text: "", code }
+    }
+    let env_digest = match daemon_env_digest(env_entries.view_of()) {
+        .Ok(d) => d
+        .Err(why) => return cli_usage_refusal("blood daemon is disabled for this environment (${daemon_env_reject_reason(why)})", inv.format)
+    }
+    let (access, missing): (blood.host.CacheAccess, CliStoreMissing) = match req {
+        .Status | .Stop => (.ReadOnly, .AbsentEmpty)
+        .Start | .Serve => (.ReadWrite, .Require)
+    }
+    let resolved = match cli_resolve_invocation_db(mut disk, inv, access, missing, .EmitStderr) {
+        .Ok(r) => r
+        .Err(refusal) => return refusal
+    }
+    let resolved_db = resolved.db
+    let identity_access = resolved.identity_access
+    if resolved_db == "" {
+        return daemon_render_err(DAEMON_NOT_RUNNING_MSG, inv.format, 1)
+    }
+    if req is .Start | .Serve {
+        let branch_check = provide { std.sys.SystemFs } { daemon_check_store_branch(resolved_db, inv.branch) }
+        if branch_check is .Err(msg) {
+            return daemon_render_err(msg, inv.format, 2)
+        }
+    }
+    let .Some(exe) = blood.drive_core.self_image_path() else {
+        return daemon_render_err("cannot locate running blood executable", inv.format, 1)
+    }
+    provide { std.sys.SystemFs, std.sys.ProcSys } {
+        let endpoint = match daemon_endpoint_resolve(resolved_db, inv.branch, exe, env_digest) {
+            .Ok(ep) => ep
+            .Err(msg) => return daemon_render_err(msg, inv.format, 1)
+        }
+        match req {
+            .Start => match daemon_ensure_and_connect(endpoint, exe, idle_ms, max_rss_bytes, identity_access, DAEMON_READY_TIMEOUT_MS) {
+                .Ok(fd) => {
+                    std.sys.close_raw(fd)
+                    daemon_render_msg("started", endpoint, inv.format)
+                }
+                .Err(msg) => daemon_render_err(msg, inv.format, 1)
+            }
+            .Stop => match daemon_request_stop(endpoint) {
+                .Ok(_) => daemon_render_msg("stopped", endpoint, inv.format)
+                .Err(msg) => daemon_render_err(msg, inv.format, 1)
+            }
+            .Status => match daemon_request_status(endpoint) {
+                .Ok(st) => daemon_render_status(st, inv.format)
+                .Err(msg) => daemon_render_err(msg, inv.format, 1)
+            }
+            .Serve { .. } => {
+                if daemon_strip_process_control_env(env_entries.view_of()) is .Err(msg) {
+                    return daemon_render_err(msg, inv.format, 1)
+                }
+                let resolved_inv = CliInvocation { db: resolved_db.clone(), ..inv.clone() }
+                let id = match resolve_cli_identity(resolved_inv, .Image, .None, identity_access) {
+                    .Ok(v) => v
+                    .Err(refusal) => return refusal
+                }
+                match daemon_serve_foreground(endpoint, id, idle_ms, max_rss_bytes) {
+                    .Ok(code) => blood.diag.Rendered { text: "", code }
+                    .Err(msg) => daemon_render_err(msg, inv.format, 1)
+                }
+            }
+        }
+    }
+}

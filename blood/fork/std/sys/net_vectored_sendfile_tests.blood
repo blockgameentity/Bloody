@@ -1,0 +1,821 @@
+/// Tests for `std.os.send_vectored2`, `std.os.sendfile`, `std.sys.Net.send_vectored2`, and
+/// `std.sys.Net.sendfile`: scatter-gather writes and zero-copy file sends over real loopback TCP
+/// sockets (Linux `sendmsg`/`sendfile`, Darwin `writev`/`sendfile`), plus SimNet parity.
+namespace std.sys.net_vectored_sendfile_tests;
+
+priv fn pattern(len: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        let v: u64 = (i * 131u64 + seed * 17u64) % 251u64
+        out.push(v.to_u8())
+    }
+    out
+}
+
+priv fn real_pair() -> (std.os.Fd, std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
+    let listener: std.os.Fd = std.os.tcp_listen(0x7f00_0001u32, 0u16, 16i32)?
+    defer std.os.close_quiet(move listener)
+    let port: u16 = std.os.port_of(listener)?
+    let client: std.os.Fd = std.os.tcp_connect(0x7f00_0001u32, port, Option.None)?
+    let server: std.os.Fd = try {
+        std.os.accept(listener)?
+    } catch {
+        e => {
+            std.os.close_quiet(move client)
+            fail e
+        },
+    };
+    (client, server)
+}
+
+priv fn recv_to_eof(fd: std.os.Fd) -> std.bytes.Bytes needs { std.os.Libc } fails { std.os.Errno } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let buf: [u8; 32768] = [0u8; 32768]
+    loop {
+        let n: u64 = std.os.recv(fd, mut buf)?
+        if n == 0u64 { break }
+        out.push_bytes(buf[0u64..n])
+    }
+    out
+}
+
+priv fn write_temp_file(dir: str, name: str, data: Vec<u8>) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let file_path: str = std.path.join(dir, name)
+    let wfd: std.os.Fd = std.os.open(file_path, std.os.O_RDWR | std.os.O_CREAT | std.os.O_TRUNC, 384u32)?
+    let write_failed: bool = try {
+        std.os.write_all(wfd, data.view_of())?
+        false
+    } catch {
+        std.os.Errno { code } => {
+            std.os.close_quiet(move wfd)
+            fail std.os.Errno { code }
+        },
+    }
+    let _ = write_failed
+    std.os.close_quiet(move wfd)
+    std.os.open(file_path, std.os.O_RDONLY, 0u32)?
+}
+
+priv fn is_eagain_io(e: std.sys.IoError) -> bool {
+    match e.kind {
+        std.sys.IoKind.WouldBlock => true,
+        _ => false,
+    }
+}
+
+/// Sends from `file` to a peer-closed socket until `std.os.sendfile` reports an error, returning its
+/// errno (or `0` if it somehow sent every byte).
+priv fn raw_closed_peer_code(sender: std.os.Fd, file: std.os.Fd, total: u64) -> i32 needs { std.os.Libc } {
+    let code: i32 = 0
+    let offset: u64 = 0
+    let turns: u64 = 0
+    while offset < total && turns < 512u64 {
+        turns += 1
+        let outcome: Result<u64, std.os.Errno> = try {
+            .Ok(std.os.sendfile(sender.borrow(), file.borrow(), offset, total - offset)?)
+        } catch {
+            e => .Err(e),
+        }
+        match outcome {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                offset += n
+            },
+            .Err(e) => {
+                match e { std.os.Errno { code: c } => code = c }
+                break
+            },
+        }
+        provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+    code
+}
+
+/// Same closed-peer probe through the capability-safe `std.sys.Net.sendfile` entry point.
+priv fn net_closed_peer_ok(sender: std.os.Fd, file: std.os.Fd, total: u64) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Fs } {
+    let ok: bool = false
+    let offset: u64 = 0
+    let turns: u64 = 0
+    while offset < total && turns < 512u64 {
+        turns += 1
+        let outcome: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.sendfile(sender, file, offset, total - offset)?)
+        } catch {
+            e => .Err(e),
+        }
+        match outcome {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                offset += n
+            },
+            .Err(e) => {
+                ok = match e.kind {
+                    std.sys.IoKind.BrokenPipe => true,
+                    std.sys.IoKind.Other { code } => code == std.os.ECONNRESET || code == std.os.ENOTCONN,
+                    _ => false,
+                }
+                break
+            },
+        }
+        provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+    ok
+}
+
+priv fn drain_socket_nb(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let eof: bool = false
+    let guard: u64 = 0
+    while guard < 100000u64 {
+        guard += 1
+        let status: i32 = try {
+            let n: u64 = std.sys.Net.recv(fd, mut rx)?
+            if n == 0u64 { 1i32 } else { 0i32 }
+        } catch {
+            e => if is_eagain_io(e) { 2i32 } else { fail e },
+        }
+        if status == 1i32 {
+            eof = true
+            break
+        }
+        if status == 2i32 {
+            break
+        }
+    }
+    eof
+}
+
+priv fn stream_sendfile_nb(
+    client: std.os.Fd,
+    server: std.os.Fd,
+    file: std.os.Fd,
+    offset: u64,
+    len: u64,
+    mut rx: std.bytes.Bytes,
+) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let sent: u64 = 0
+    let turns: u64 = 0
+    while sent < len && turns < 4096u64 {
+        turns += 1
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.sendfile(client, file, offset + sent, len - sent)?)
+        } catch {
+            e => .Err(e),
+        }
+        let status: i32 = match step {
+            .Ok(n) => {
+                if n == 0u64 {
+                    2i32
+                } else {
+                    sent += n
+                    0i32
+                }
+            },
+            .Err(e) => if is_eagain_io(e) { 1i32 } else { fail e },
+        }
+        if status == 2i32 {
+            break
+        }
+        let _ = drain_socket_nb(server, mut rx)?
+        if status == 1i32 {
+            std.sys.Clock.sleep(std.time.nanos(100_000))
+        }
+    }
+    if sent < len {
+        return false
+    }
+    std.sys.Net.shutdown_write(client)?
+    let eof: bool = false
+    let tail_turns: u64 = 0
+    while !eof && tail_turns < 4096u64 {
+        tail_turns += 1
+        eof = drain_socket_nb(server, mut rx)?
+        if !eof {
+            std.sys.Clock.sleep(std.time.nanos(100_000))
+        }
+    }
+    eof && rx.len() == len
+}
+
+test "send_vectored2 over loopback TCP writes two slices in order and skips empty ones" {
+    provide { std.os.Libc, std.sys.Net.Live } {
+        let (client, server) = real_pair()?
+        defer std.os.close_quiet(move client)
+        defer std.os.close_quiet(move server)
+        assert std.os.send_vectored2(client.borrow(), b"he", b"llo")? == 5u64
+        assert std.sys.Net.send_vectored2(client, b" ", b"world")? == 6u64
+        assert std.os.send_vectored2(client.borrow(), b"", b"first-empty")? == 11u64
+        assert std.os.send_vectored2(client.borrow(), b"second-empty", b"")? == 12u64
+        assert std.os.send_vectored2(client.borrow(), b"", b"")? == 0u64
+        assert std.sys.Net.send_vectored2(client, b"", b"")? == 0u64
+        assert std.sys.Net.send_vectored2(client, b"", b"tail")? == 4u64
+        std.sys.Net.shutdown_write(client)?
+        let rx: std.bytes.Bytes = recv_to_eof(server)?
+        assert rx.view_of().eq(b"hello worldfirst-emptysecond-emptytail")
+    }
+}
+
+test "send_vectored2 reports partial writes on a small send buffer and EAGAIN when nonblocking" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Clock.Live } {
+        let (client, server) = real_pair()?
+        defer std.os.close_quiet(move client)
+        defer std.os.close_quiet(move server)
+        std.os.set_option(client, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 4096i32)?
+        std.sys.Net.set_nonblocking(client, true)?
+        let a_vec: Vec<u8> = pattern(1_048_576u64, 3u64)
+        let b_vec: Vec<u8> = pattern(1_048_576u64, 9u64)
+        let a_view: [u8] = a_vec.view_of()
+        let b_view: [u8] = b_vec.view_of()
+        let a_len: u64 = a_view.len
+        let b_len: u64 = b_view.len
+        let a_off: u64 = 0
+        let b_off: u64 = 0
+        let total_sent: u64 = 0
+        let saw_partial: bool = false
+        let saw_eagain: bool = false
+        for _turn in 0u64..2048u64 {
+            let a_rem: [u8] = if a_off < a_len { a_view[a_off..a_len] } else { b"" }
+            let b_rem: [u8] = if b_off < b_len { b_view[b_off..b_len] } else { b"" }
+            if a_rem.len == 0u64 && b_rem.len == 0u64 { break }
+            let req: u64 = a_rem.len + b_rem.len
+            let step: Result<u64, std.os.Errno> = try {
+                .Ok(std.os.send_vectored2(client.borrow(), a_rem, b_rem)?)
+            } catch {
+                e => .Err(e),
+            }
+            match step {
+                .Ok(n) => {
+                    if n == 0u64 { break }
+                    if n < req { saw_partial = true }
+                    let take_a: u64 = if n < a_rem.len { n } else { a_rem.len }
+                    a_off += take_a
+                    let rem: u64 = n - take_a
+                    if rem > b_rem.len { break }
+                    b_off += rem
+                    total_sent += n
+                },
+                .Err(e) => {
+                    match e {
+                        std.os.Errno { code } => {
+                            if code == std.os.EAGAIN {
+                                saw_eagain = true
+                                break
+                            } else {
+                                fail e
+                            }
+                        },
+                    }
+                },
+            }
+        }
+        let extra_sent: u64 = 0
+        if std.os.target_os() == 2u8 && !saw_eagain {
+            // Windows loopback buffers multiple non-blocking WSASend calls before EAGAIN even
+            // with SO_SNDBUF=4096; keep sending until the socket refuses with EAGAIN.
+            for _fill in 0..64 {
+                match try std.os.send_vectored2(client.borrow(), a_view, b_view) {
+                    .Ok(n) => {
+                        if n == 0 { break }
+                        extra_sent += n
+                    },
+                    .Err(std.os.Errno { code }) => {
+                        if code == std.os.EAGAIN {
+                            saw_eagain = true
+                            break
+                        }
+                        fail std.os.Errno { code }
+                    },
+                }
+            }
+        }
+        if std.os.target_os() == 2u8 {
+            assert saw_eagain
+            assert total_sent > 0u64 && total_sent <= a_len + b_len
+        } else {
+            assert saw_partial && saw_eagain
+            assert total_sent > 0u64 && total_sent < a_len + b_len
+        }
+        std.sys.Net.shutdown_write(client)?
+        let rx: std.bytes.Bytes = recv_to_eof(server)?
+        assert rx.len() == total_sent + extra_sent
+        let rv: [u8] = rx.view_of()
+        if total_sent <= a_len {
+            assert rv.eq(a_view[0u64..total_sent])
+        } else {
+            assert rv[0u64..a_len].eq(a_view)
+            assert rv[a_len..total_sent].eq(b_view[0u64..(total_sent - a_len)])
+        }
+    }
+}
+
+test "send_vectored2 fails on a closed peer without dying of SIGPIPE" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.ProcSys, std.sys.SleepSys } {
+        let (client, server) = real_pair()?
+        defer std.os.close_quiet(move client)
+        std.os.close_quiet(move server)
+        let was: u64 = provide { std.sys.ProcSys } { std.sys.ProcSys.signal(std.os.SIGPIPE, 0u64) }
+        defer {
+            let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.signal(std.os.SIGPIPE, was) }
+        }
+        let chunk: Vec<u8> = Vec.filled<u8>(65536u64, 65u8)
+        let failed_code: i32 = 0
+        for _turn in 0u64..256u64 {
+            let outcome: Result<u64, std.os.Errno> = try {
+                .Ok(std.os.send_vectored2(client.borrow(), chunk.view_of(), b"x")?)
+            } catch {
+                e => .Err(e),
+            }
+            match outcome {
+                .Ok { .. } => (),
+                .Err(e) => {
+                    match e {
+                        std.os.Errno { code } => { failed_code = code; }
+                    }
+                    break
+                },
+            }
+            provide { std.sys.SleepSys } { let _ = std.sys.SleepSys.usleep(2000i32) }
+        }
+        assert failed_code == std.os.EPIPE || failed_code == std.os.ECONNRESET
+    }
+}
+
+test "sendfile sends from an explicit offset with length limits and treats len zero as a no-op" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.SystemFs } {
+        let dir: str = std.os.temp_dir("/tmp", "b2_net_sendfile_small")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let payload: Vec<u8> = pattern(1024u64, 5u64)
+        let file: std.os.Fd = write_temp_file(dir, "small.bin", payload)?
+        defer std.os.close_quiet(move file)
+        let (client, server) = real_pair()?
+        defer std.os.close_quiet(move client)
+        defer std.os.close_quiet(move server)
+        assert std.os.sendfile(client.borrow(), file.borrow(), 0u64, 5u64)? == 5u64
+        assert std.os.sendfile(client.borrow(), file.borrow(), 7u64, 11u64)? == 11u64
+        assert std.os.sendfile(client.borrow(), file.borrow(), 2u64, 3u64)? == 3u64
+        assert std.os.sendfile(client.borrow(), file.borrow(), 0u64, 0u64)? == 0u64
+        assert std.sys.Net.sendfile(client, file, 20u64, 4u64)? == 4u64
+        assert std.os.sendfile(client.borrow(), file.borrow(), 1024u64, 10u64)? == 0u64
+        assert std.os.sendfile(client.borrow(), file.borrow(), 5000u64, 10u64)? == 0u64
+        assert std.sys.Net.sendfile(client, file, 1024u64, 10u64)? == 0u64
+        let too_big: bool = try {
+            let _ = std.os.sendfile(client.borrow(), file.borrow(), std.sys.MAX_FILE_LEN + 1u64, 1u64)?
+            false
+        } catch { std.os.Errno { code } => code == std.os.EINVAL }
+        assert too_big
+        let net_too_big: bool = try {
+            let _ = std.sys.Net.sendfile(client, file, std.sys.MAX_FILE_LEN + 1u64, 0u64)?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Invalid }
+        assert net_too_big
+        let bad_sock: std.os.Fd = std.os.from_raw(-1)
+        let bad_sock_err: bool = try {
+            let _ = std.os.sendfile(bad_sock.borrow(), file.borrow(), 0u64, 4u64)?
+            false
+        } catch { std.os.Errno { .. } => true }
+        std.os.close_quiet(move bad_sock)
+        assert bad_sock_err
+        let bad_file: std.os.Fd = std.os.from_raw(-1)
+        let bad_file_err: bool = try {
+            let _ = std.os.sendfile(client.borrow(), bad_file.borrow(), 0u64, 4u64)?
+            false
+        } catch { std.os.Errno { .. } => true }
+        std.os.close_quiet(move bad_file)
+        assert bad_file_err
+        std.sys.Net.shutdown_write(client)?
+        let rx: std.bytes.Bytes = recv_to_eof(server)?
+        let expected: std.bytes.Bytes = std.bytes.Bytes.with_capacity(23u64)
+        expected.push_bytes(payload.view_of()[0u64..5u64])
+        expected.push_bytes(payload.view_of()[7u64..18u64])
+        expected.push_bytes(payload.view_of()[2u64..5u64])
+        expected.push_bytes(payload.view_of()[20u64..24u64])
+        assert rx.view_of().eq(expected.view_of())
+        let cur: u64 = std.os.Fd.lseek(file, 0i64, std.os.SEEK_CUR)?
+        assert cur == 0u64
+    }
+}
+
+test "sendfile streams a file larger than 256 KiB over nonblocking loopback TCP byte-for-byte" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir: str = std.os.temp_dir("/tmp", "b2_net_sendfile_big")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let payload: Vec<u8> = pattern(320_000u64, 13u64)
+        let file: std.os.Fd = write_temp_file(dir, "big.bin", payload)?
+        defer std.os.close_quiet(move file)
+        let (client, server) = real_pair()?
+        defer std.os.close_quiet(move client)
+        defer std.os.close_quiet(move server)
+        std.os.set_option(client, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 4096i32)?
+        std.sys.Net.set_nonblocking(client, true)?
+        std.sys.Net.set_nonblocking(server, true)?
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let streamed: bool = stream_sendfile_nb(client, server, file, 0u64, payload.len(), mut rx)?
+        assert streamed
+        assert rx.len() == payload.len()
+        assert rx.view_of().eq(payload.view_of())
+    }
+}
+
+test "MemFs + SimNet send_vectored2 and sendfile mirror Net.Live semantics and faults" {
+    provide { std.sys.MemFs, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet } {
+        let payload: Vec<u8> = pattern(256u64, 21u64)
+        std.sys.Fs.write("/sim.bin", payload.clone())?
+        let file: std.os.Fd = std.sys.Fs.open("/sim.bin", std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server: std.os.Fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+
+        assert std.sys.Net.send_vectored2(client, b"he", b"llo")? == 5u64
+        assert std.sys.Net.send_vectored2(client, b"", b"!")? == 1u64
+        assert std.sys.Net.send_vectored2(client, b"?", b"")? == 1u64
+        assert std.sys.Net.send_vectored2(client, b"", b"")? == 0u64
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        while rx.len() < 7u64 {
+            let n: u64 = std.sys.Net.recv(server, mut rx)?
+            if n == 0u64 { break }
+        }
+        assert rx.view_of().eq(b"hello!?")
+
+        assert std.sys.Net.sendfile(client, file, 3u64, 100u64)? == 100u64
+        let rx2: std.bytes.Bytes = std.bytes.Bytes.new()
+        while rx2.len() < 100u64 {
+            let n: u64 = std.sys.Net.recv(server, mut rx2)?
+            if n == 0u64 { break }
+        }
+        assert rx2.view_of().eq(payload.view_of()[3u64..103u64])
+        assert std.sys.Net.sendfile(client, file, 0u64, 0u64)? == 0u64
+
+        // short_io caps both scatter-gather writes and sendfile to the same tape-drawn prefix.
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true })
+        std.sim.TapeCtrl.load([2u64])
+        assert std.sys.Net.send_vectored2(client, b"abcd", b"efgh")? == 4u64
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        let rx3: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n3: u64 = std.sys.Net.recv(server, mut rx3)?
+        assert n3 == 4u64 && rx3.view_of().eq(b"abcd")
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true })
+        std.sim.TapeCtrl.load([2u64])
+        assert std.sys.Net.sendfile(client, file, 0u64, 20u64)? == 10u64
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        let rx4: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n4: u64 = std.sys.Net.recv(server, mut rx4)?
+        assert n4 == 10u64 && rx4.view_of().eq(payload.view_of()[0u64..10u64])
+
+        // Nonblocking EAGAIN parity for both operations.
+        std.sys.Net.set_nonblocking(client, true)?
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { eagain_one_in: 1u64 })
+        let eagain_vec: bool = try {
+            let _ = std.sys.Net.send_vectored2(client, b"x", b"y")?
+            false
+        } catch {
+            e => is_eagain_io(e),
+        }
+        assert eagain_vec
+        let eagain_file: bool = try {
+            let _ = std.sys.Net.sendfile(client, file, 0u64, 10u64)?
+            false
+        } catch {
+            e => is_eagain_io(e),
+        }
+        assert eagain_file
+        assert std.sys.Net.send_vectored2(client, b"", b"")? == 0u64
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+    }
+}
+
+test "SimFs + SimNet sendfile reads virtual SimFs descriptors in bounded chunks" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet } {
+        let payload: Vec<u8> = pattern(40_000u64, 33u64)
+        std.sys.Fs.write("/disk.bin", payload.clone())?
+        let file: std.os.Fd = std.sys.Fs.open("/disk.bin", std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server: std.os.Fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+
+        // One call moves at most the 32 KiB virtual fallback chunk; a second call finishes the file.
+        let first: u64 = std.sys.Net.sendfile(client, file, 11u64, payload.len() - 11u64)?
+        assert first == 32768u64
+        let second: u64 = std.sys.Net.sendfile(client, file, 11u64 + first, 4000u64)?
+        assert second == 4000u64
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        while rx.len() < first + second {
+            let n: u64 = std.sys.Net.recv(server, mut rx)?
+            if n == 0u64 { break }
+        }
+        assert rx.len() == first + second
+        assert rx.view_of().eq(payload.view_of()[11u64..(11u64 + first + second)])
+        assert std.sys.Net.sendfile(client, file, 99_999u64, 16u64)? == 0u64
+    }
+}
+
+test "SimNet sendfile reads a native SystemFs file through the capability-safe fallback" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet } {
+        let dir: str = std.os.temp_dir("/tmp", "b2_sim_net_native_fallback")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let payload: Vec<u8> = pattern(512u64, 23u64)
+        let file: std.os.Fd = write_temp_file(dir, "native.bin", payload.clone())?
+        defer std.os.close_quiet(move file)
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server: std.os.Fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        assert std.sys.Fs.native_fd(file) is Option.Some { .. }
+        assert std.sys.Net.sendfile(client, file, 9u64, 123u64)? == 123u64
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        while rx.len() < 123u64 {
+            let n: u64 = std.sys.Net.recv(server, mut rx)?
+            if n == 0u64 { break }
+        }
+        assert rx.view_of().eq(payload.view_of()[9u64..132u64])
+    }
+}
+
+test "MemFs + Net.Live sendfile never passes a virtual file descriptor to the kernel" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Net.Live } {
+        let payload: Vec<u8> = pattern(300u64, 57u64)
+        std.sys.Fs.write("/virt.bin", payload.clone())?
+        let vfile: std.os.Fd = std.sys.Fs.open("/virt.bin", std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move vfile)
+        let (client, server) = real_pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        assert std.sys.Fs.native_fd(vfile) is Option.None
+        assert std.sys.Net.sendfile(client, vfile, 17u64, 200u64)? == 200u64
+        std.sys.Net.shutdown_write(client)?
+        let rx: std.bytes.Bytes = recv_to_eof(server)?
+        assert rx.view_of().eq(payload.view_of()[17u64..217u64])
+    }
+}
+
+test "Fs.native_fd answers Some only for SystemFs host descriptors" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir: str = std.os.temp_dir("/tmp", "b2_native_fd")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let path: str = std.path.join(dir, "n.bin")
+        std.sys.Fs.write(path, [1u8, 2u8])?
+        let f: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        let native: bool = std.sys.Fs.native_fd(f) is Option.Some { .. }
+        std.sys.Fs.close_quiet(move f)
+        assert native
+    }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/m", [1u8])?
+        let f: std.os.Fd = std.sys.Fs.open("/m", std.sys.OpenHow.Read)?
+        let native: bool = std.sys.Fs.native_fd(f) is Option.Some { .. }
+        std.sys.Fs.close_quiet(move f)
+        assert !native
+    }
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.write("/s", [1u8])?
+        let f: std.os.Fd = std.sys.Fs.open("/s", std.sys.OpenHow.Read)?
+        let native: bool = std.sys.Fs.native_fd(f) is Option.Some { .. }
+        std.sys.Fs.close_quiet(move f)
+        assert !native
+    }
+}
+
+test "sendfile on a client socket fails under SIG_DFL without killing the process" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.SystemFs, std.sys.ProcSys, std.sys.SleepSys } {
+        let dir: str = std.os.temp_dir("/tmp", "b2_net_sendfile_sigpipe")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let payload: Vec<u8> = pattern(1_048_576u64, 71u64)
+        let file: std.os.Fd = write_temp_file(dir, "pipe.bin", payload)?
+        defer std.os.close_quiet(move file)
+        let (client, server) = real_pair()?
+        defer std.os.close_quiet(move client)
+        std.os.close_quiet(move server)
+        let was: u64 = provide { std.sys.ProcSys } { std.sys.ProcSys.signal(std.os.SIGPIPE, 0u64) }
+        defer {
+            let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.signal(std.os.SIGPIPE, was) }
+        }
+        // Darwin's sendfile reports EPIPE with partial len first, then ENOTCONN once the peer
+        // has reset the connection; Linux reports EPIPE directly.
+        let code: i32 = raw_closed_peer_code(client, file, 1_048_576u64)
+        assert code == std.os.EPIPE || code == std.os.ECONNRESET || code == std.os.ENOTCONN
+    }
+}
+
+test "sendfile on an accepted socket with a closed client fails under SIG_DFL" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.SystemFs, std.sys.ProcSys, std.sys.SleepSys } {
+        let dir: str = std.os.temp_dir("/tmp", "b2_net_sendfile_accept_sigpipe")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let payload: Vec<u8> = pattern(1_048_576u64, 73u64)
+        let file: std.os.Fd = write_temp_file(dir, "accept.bin", payload)?
+        defer std.os.close_quiet(move file)
+        let (client, server) = real_pair()?
+        defer std.os.close_quiet(move server)
+        std.os.close_quiet(move client)
+        let was: u64 = provide { std.sys.ProcSys } { std.sys.ProcSys.signal(std.os.SIGPIPE, 0u64) }
+        defer {
+            let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.signal(std.os.SIGPIPE, was) }
+        }
+        assert net_closed_peer_ok(server, file, 1_048_576u64)
+    }
+}
+
+@timeout(ms: 5000)
+test "Net.send_vectored2 writes both slices when socket waits are sliced" {
+    if (std.os.target() is .Wasm) || std.rt.fibers_active() { return }
+    provide { std.os.Libc, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let (client, server) = real_pair()?
+        defer std.os.close_quiet(move client)
+        defer std.os.close_quiet(move server)
+        with_timeout(std.time.seconds(2)) {
+            assert std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_NONE
+            assert std.sys.Net.send_vectored2(client, b"hello", b"world")? == 10
+            assert std.sys.Net.send_vectored2(client, b"", b"tail")? == 4
+            assert std.sys.Net.send_vectored2(client, b"head", b"")? == 4
+            assert std.sys.Net.send_vectored2(client, b"", b"")? == 0
+        }
+        std.sys.Net.shutdown_write(client)?
+        let rx = recv_to_eof(server)?
+        assert rx.view_of().eq(b"helloworldtailhead")
+
+        let (nb_client, nb_server) = real_pair()?
+        defer std.os.close_quiet(move nb_client)
+        defer std.os.close_quiet(move nb_server)
+        std.sys.Net.set_nonblocking(nb_client, true)?
+        with_timeout(std.time.seconds(2)) {
+            assert std.sys.Net.send_vectored2(nb_client, b"nb-", b"ok")? == 5
+        }
+        std.sys.Net.shutdown_write(nb_client)?
+        let nb_rx = recv_to_eof(nb_server)?
+        assert nb_rx.view_of().eq(b"nb-ok")
+    }
+}
+
+@timeout(ms: 5000)
+test "Net.send_vectored2 caps sliced two-slice writes and cancels on a full buffer" {
+    if (std.os.target() is .Wasm) || std.rt.fibers_active() { return }
+    provide { std.os.Libc, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let a = pattern(40_000, 5)
+        let b = pattern(40_000, 11)
+        let (client, server) = real_pair()?
+        defer std.os.close_quiet(move client)
+        defer std.os.close_quiet(move server)
+        let sent = with_timeout(std.time.seconds(2)) {
+            std.sys.Net.send_vectored2(client, a.view_of(), b.view_of())?
+        }
+        if std.os.target() is .Windows {
+            assert sent > 40_000
+            assert sent <= 65_536
+        } else {
+            assert sent > 0
+            assert sent <= 80_000
+        }
+        std.sys.Net.shutdown_write(client)?
+        let rx = recv_to_eof(server)?
+        assert rx.len() == sent
+        let a_take = std.num.min<u64>(sent, a.len())
+        assert rx.view_of()[0..a_take].eq(a.view_of()[0..a_take])
+        if sent > a_take {
+            assert rx.view_of()[a_take..sent].eq(b.view_of()[0..(sent - a_take)])
+        }
+
+        if std.os.target() is .Windows {
+            for len in [65_536u64, 70_000u64] {
+                let big = pattern(len, 13)
+                let (c, s) = real_pair()?
+                defer std.os.close_quiet(move c)
+                defer std.os.close_quiet(move s)
+                let n = with_timeout(std.time.seconds(2)) {
+                    std.sys.Net.send_vectored2(c, big.view_of(), b"extra")?
+                }
+                assert n > 0
+                assert n <= 65_536
+                std.sys.Net.shutdown_write(c)?
+                let got = recv_to_eof(s)?
+                assert got.view_of().eq(big.view_of()[0..n])
+            }
+        }
+
+        // Exercise both slices under backpressure so a timeout cancels the two-buffer path.
+        let half = pattern(32_768, 19)
+        let hv = half.view_of()
+        let (full_client, full_server) = real_pair()?
+        defer std.os.close_quiet(move full_client)
+        defer std.os.close_quiet(move full_server)
+        let code = std.sync.Atomic.new<i32>(-1)
+        let timed_out = try {
+            with_timeout(std.time.millis(50)) {
+                let got = try {
+                    while std.sys.Net.send_vectored2(full_client, hv, hv)? > 0 {}
+                    0i32
+                } catch {
+                    std.sys.IoError { kind, .. } => match kind {
+                        .Other { code: c } => c,
+                        _ => -2i32,
+                    },
+                }
+                code.store(got, .Release)
+            }
+            false
+        } catch {
+            std.tasks.Timeout => true,
+        }
+        assert timed_out
+        assert std.sync.Atomic.into_inner<i32>(move code) == std.os.ECANCELED
+    }
+}
+
+@timeout(ms: 5000)
+test "Net.send_vectored2 cancels past readiness on a constrained receive window" {
+    if !(std.os.target() is .Windows) || std.rt.fibers_active() { return }
+    provide { std.os.Libc, std.sys.Net.Live, std.tasks.PoolTasks } {
+        // SO_RCVBUF=4096 on the peer and SO_SNDBUF=0 on the sender make WSAPoll report writable
+        // while a 1 + 65,535 byte WSASend stays pending until the peer drains.
+        let listener = std.os.tcp_listen(0x7f00_0001, 0, 4)?
+        defer std.os.close_quiet(move listener)
+        std.os.set_option(listener, std.os.SOL_SOCKET, std.os.SO_RCVBUF, 4096)?
+        let port = std.os.port_of(listener)?
+        let client = std.sys.Net.socket(.V4, .Stream)?
+        defer std.os.close_quiet(move client)
+        std.os.set_option(client, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 0)?
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), port)
+        std.sys.Net.connect_fd(client, addr)?
+        let server = std.os.accept(listener)?
+        defer std.os.close_quiet(move server)
+        std.os.set_option(server, std.os.SOL_SOCKET, std.os.SO_RCVBUF, 4096)?
+
+        let body = pattern(65_535, 23)
+        let bv = body.view_of()
+        let code = std.sync.Atomic.new<i32>(-1)
+        let started = std.rt.monotonic_ns()
+        let timed_out = try {
+            with_timeout(std.time.millis(50)) {
+                let got = try {
+                    let _ = std.sys.Net.send_vectored2(client, b"H", bv)?
+                    0i32
+                } catch {
+                    std.sys.IoError { kind, .. } => match kind {
+                        .Other { code: c } => c,
+                        _ => -2i32,
+                    },
+                }
+                code.store(got, .Release)
+            }
+            false
+        } catch {
+            std.tasks.Timeout => true,
+        }
+        let elapsed_ns = std.rt.monotonic_ns() - started
+        assert timed_out
+        assert std.sync.Atomic.into_inner<i32>(move code) == std.os.ECANCELED
+        assert elapsed_ns < 2_000_000_000
+
+        // Also verify a pending overlapped 1 + 65,535 byte send completes cleanly when drained.
+        let c2 = std.sys.Net.socket(.V4, .Stream)?
+        defer std.os.close_quiet(move c2)
+        std.os.set_option(c2, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 0)?
+        std.sys.Net.connect_fd(c2, addr)?
+        let s2 = std.os.accept(listener)?
+        defer std.os.close_quiet(move s2)
+        std.os.set_option(s2, std.os.SOL_SOCKET, std.os.SO_RCVBUF, 4096)?
+        let (sent, rx) = scope {
+            let reader = fork {
+                let out = std.bytes.Bytes.new()
+                while std.sys.Net.recv_upto(s2, mut out, 32_768)? > 0 {}
+                out
+            }
+            let send_res: Result<u64, i32> = try {
+                let n = with_timeout(std.time.seconds(2)) {
+                    std.sys.Net.send_vectored2(c2, b"H", bv)?
+                }
+                .Ok(n)
+            } catch {
+                std.tasks.Timeout => .Err(-1),
+                std.sys.IoError => .Err(-2),
+            }
+            let _ = try std.sys.Net.shutdown_write(c2)
+            let got = std.tasks.Task.join(move reader)?
+            let n = match send_res {
+                .Ok(v) => v,
+                .Err(e) => {
+                    assert e == 0
+                    0
+                },
+            }
+            (n, got)
+        }
+        assert sent == 65_536
+        assert rx.len() == 65_536
+        assert rx.view_of()[0] == 'H'
+        assert rx.view_of()[1..65_536].eq(bv)
+    }
+}

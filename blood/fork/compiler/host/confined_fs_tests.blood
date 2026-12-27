@@ -1,0 +1,696 @@
+/// Tests for `blood.host.StageDir` and `blood.host.Lock` across `Pinned` and `Virtual` backings.
+namespace blood.host
+
+priv extern service CfsTestPosix {
+    @target(os: "linux", os: "macos") fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
+}
+
+/// Forwards `native_fd` while denying native child mutations; traps if `temp_seed` is read.
+priv layer CfsDenyNativeMutFs: std.sys.Fs needs { std.sys.Fs } {
+    fn allow_native_child_mutations(_dir: std.os.Fd) -> bool { false }
+    fn temp_seed(_leaf: str) -> (i32, u64) { assert false; (0i32, 0u64) }
+    ..
+}
+
+/// Hides `native_fd` so `StageDir` exercises `Virtual` and catches host-fd leakage into `Fs.lock`.
+priv layer CfsHideNativeFs: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    ..
+}
+
+/// Records `.Unlock` calls and asserts `create_dir_mode` strips bits outside `STAGE_PERM_MASK`.
+priv layer CfsCheckVirtualFs(unlock_marker: str): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if how is .Unlock { std.sys.Fs.write(unlock_marker, std.bytes.of_str("1"))? }
+        std.sys.Fs.lock(fd, how)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        if mode != 0o750u32 { fail std.sys.io(.Invalid, path) }
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    ..
+}
+
+/// Replaces `target` with a fresh regular file once (while `marker` exists) right after `Fs.lock`.
+priv layer CfsReplaceOnLockFs(target: str, marker: str): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        std.sys.Fs.lock(fd, how)?
+        if std.sys.Fs.exists(marker)? {
+            std.sys.Fs.remove(marker)?
+            let tmp = "${target}.swap"
+            let nfd = std.sys.Fs.open(tmp, .CreateNew)?
+            std.sys.Fs.close(move nfd)?
+            std.sys.Fs.rename(tmp, target)?
+        }
+    }
+    ..
+}
+
+priv fn cfs_dir_err(move r: Result<StageDir, FsError>) -> Option<FsError.Kind> {
+    match move r { .Ok(d) => { StageDir.close(move d); .None }, .Err(e) => .Some(e.kind) }
+}
+priv fn cfs_lock_err(move r: Result<Lock, FsError>) -> Option<FsError.Kind> needs { std.sys.Fs } {
+    match move r { .Ok(l) => { Lock.release(move l); .None }, .Err(e) => .Some(e.kind) }
+}
+priv fn cfs_try_lock_err(move r: Result<Option<Lock>, FsError>) -> Option<FsError.Kind> needs { std.sys.Fs } {
+    match move r {
+        .Ok(.Some(l)) => { Lock.release(move l); .None }
+        .Ok(.None) => .None
+        .Err(e) => .Some(e.kind)
+    }
+}
+
+test "confined_fs: leaf validation, control-byte escaping, and MemFs round-trip" {
+    provide { std.sys.MemFs } {
+        let dir = StageDir.open("/work/sub", StageDir.OpenOptions { create: .CreateMissing })?
+        defer StageDir.close(move dir)
+
+        for bad in ["", ".", "..", "a/b", "a\\b", "../escape", "a\x00b"] {
+            assert (try dir.read_bounded(bad, 64)) is .Err(e) && e.kind is .InvalidLeaf
+            assert (try dir.write(bad, "x", StageDir.WriteOptions {})) is .Err(e) && e.kind is .InvalidLeaf
+            assert cfs_dir_err(try dir.open_child(bad, StageDir.OpenOptions {})) == .Some(.InvalidLeaf)
+            assert (try dir.remove_file(bad)) is .Err(e) && e.kind is .InvalidLeaf
+            assert cfs_try_lock_err(try dir.try_lock(bad, Lock.Options {})) == .Some(.InvalidLeaf)
+        }
+
+        let esc = try dir.read_bounded("bad\x1b[31m\x7f", 16)
+        assert esc is .Err(e) && e.path.contains("\\x1b") && e.path.contains("\\x7f") && !e.path.contains("\x1b")
+
+        dir.write("note.txt", "hello", StageDir.WriteOptions { durability: .File(.Ordered) })?
+        assert (try dir.read_bounded("note.txt", 5)?.to_str()).ok() == .Some("hello")
+        assert (try dir.read_bounded("note.txt", 4)) is .Err(e) && e.kind is .TooLarge
+        assert (try dir.read_bounded("missing.txt", 16)) is .Err(e) && e.kind is .NotFound
+        assert dir.list()?.len() == 1
+
+        // `.Private` fails closed on Virtual backings without creating entries.
+        let p_open = StageDir.OpenOptions { ownership: .Private }
+        let p_mk = StageDir.OpenOptions { create: .CreateMissing, ownership: .Private }
+        let p_lk = Lock.Options { ownership: .Private }
+        assert cfs_dir_err(try StageDir.open("/work/sub", p_open)) == .Some(.Unsupported)
+        assert cfs_dir_err(try StageDir.open("/work/newp", p_mk)) == .Some(.Unsupported)
+        assert cfs_dir_err(try dir.open_child("priv", p_mk)) == .Some(.Unsupported)
+        assert cfs_lock_err(try dir.lock("p.lock", p_lk)) == .Some(.Unsupported)
+        assert cfs_try_lock_err(try dir.try_lock("p.lock", p_lk)) == .Some(.Unsupported)
+        assert !(std.sys.Fs.exists("/work/newp") ?? true)
+        assert !(std.sys.Fs.exists("/work/sub/p.lock") ?? true)
+
+        {
+            let lk = dir.lock("run.lock", Lock.Options {})?
+            defer Lock.release(move lk)
+            match dir.try_lock("run.lock", Lock.Options {})? {
+                .None => (),
+                .Some(extra) => { Lock.release(move extra); assert false }
+            }
+            for ms in [0i64, -5i64, 10i64] {
+                let r = try dir.lock("run.lock", Lock.Options {}, .Some(std.time.millis(ms)))
+                assert cfs_lock_err(move r) == .Some(.TimedOut)
+            }
+        }
+        let .Some(lk2) = dir.try_lock("run.lock", Lock.Options {})? else { assert false; return }
+        Lock.release(move lk2)
+
+        // Virtual open_child masks mode bits to STAGE_PERM_MASK, and post-lock swap unlocks before close.
+        let masked = provide { CfsCheckVirtualFs("/work/sub/unused") } {
+            dir.open_child("masked", StageDir.OpenOptions { create: .CreateMissing, mode: 0o40750 })?
+        }
+        StageDir.close(move masked)
+        std.sys.Fs.write("/work/sub/vswap.once", std.bytes.of_str("1"))?
+        let swapped = provide { CfsCheckVirtualFs("/work/sub/unlocked"), CfsReplaceOnLockFs("/work/sub/run.lock", "/work/sub/vswap.once") } {
+            cfs_try_lock_err(try dir.try_lock("run.lock", Lock.Options {}))
+        }
+        assert swapped == .Some(.IdentityChanged)
+        assert !std.sys.Fs.exists("/work/sub/vswap.once")?
+        assert (std.sys.Fs.exists("/work/sub/unlocked") ?? false)
+
+        dir.remove_file("note.txt")?
+        assert (try dir.remove_file("note.txt")) is .Err(e) && e.kind is .NotFound
+    }
+}
+
+
+/// Verifies `dir.lock` retries onto the replacement inode after `CfsReplaceOnLockFs` fires,
+/// consuming the marker, changing `FileId` when `leaf` already existed, and holding the new lock.
+priv fn assert_lock_swap_retry(
+    dir: StageDir,
+    dir_path: str,
+    leaf: str,
+    options: Lock.Options,
+    timeout: Option<std.time.Duration> = .None,
+) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno, FsError } {
+    let target = "${dir_path}/${leaf}"
+    let marker = "${dir_path}/${leaf}.swap.once"
+    let before_id = (try std.sys.Fs.lstat(target)).ok()
+    std.os.replace_file(marker, std.bytes.of_str("1"), .RenameOnly)?
+    let slk = provide { CfsReplaceOnLockFs(target.clone(), marker.clone()) } {
+        dir.lock(leaf, options, timeout)?
+    }
+    defer Lock.release(move slk)
+    assert !std.sys.Fs.exists(marker)?
+    if before_id is .Some(st) {
+        let after_id = (std.sys.Fs.lstat(target)?).file_id()
+        assert after_id is .Some(_) && after_id != st.file_id()
+    }
+    match dir.try_lock(leaf, options)? {
+        .None => (),
+        .Some(extra) => { Lock.release(move extra); assert false }
+    }
+}
+
+/// Shared symlink, hard-link, and lock-swap checks run on both `Pinned` and `Virtual` handles.
+priv fn assert_posix_confinement(
+    dir: StageDir,
+    dir_path: str,
+    outside: str,
+) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno, FsError } {
+    assert cfs_dir_err(try dir.open_child("sym_child", StageDir.OpenOptions {})) == .Some(.Symlink)
+    assert cfs_dir_err(try dir.open_child("sym_child", StageDir.OpenOptions { create: .CreateMissing })) == .Some(.Symlink)
+    assert (try dir.read_bounded("sym_file", 64)) is .Err(e) && e.kind is .Symlink
+    assert (try dir.remove_file("sym_file")) is .Err(e) && e.kind is .Symlink
+    assert cfs_lock_err(try dir.lock("sym_file", Lock.Options {})) == .Some(.Symlink)
+    // Neither the symlink itself nor its outside-root target may be removed or modified.
+    assert (std.sys.Fs.lstat("${dir_path}/sym_file")?).kind is .Symlink
+    assert (std.sys.Fs.lstat("${outside}/secret")?).kind is .File
+    assert (try std.sys.Fs.read("${outside}/secret")?.to_str()).ok() == .Some("keep")
+
+    // Hard-linked lock file is refused before `fchmod` when `tighten_mode` is set.
+    assert cfs_lock_err(try dir.lock("hl.lock", Lock.Options { mode: 0o600, tighten_mode: true })) == .Some(.HardLinked)
+    assert ((std.sys.Fs.lstat("${outside}/hl_src")?).mode & 0o7777u16) == 0o644u16
+
+    // Lock file replaced while waiting: `lock` retries onto the new inode; `try_lock` fails.
+    let swap_path = "${dir_path}/swap.lock"
+    let marker = "${dir_path}/swap.once"
+    std.os.replace_file(swap_path, std.bytes.of_str("0"), .RenameOnly)?
+    assert_lock_swap_retry(dir, dir_path, "swap.lock", Lock.Options {})?
+    std.os.replace_file(marker, std.bytes.of_str("1"), .RenameOnly)?
+    let try_swap = provide { CfsReplaceOnLockFs(swap_path, marker.clone()) } {
+        cfs_try_lock_err(try dir.try_lock("swap.lock", Lock.Options {}))
+    }
+    assert try_swap == .Some(.IdentityChanged)
+    assert !std.sys.Fs.exists(marker)?
+}
+
+/// Verifies every `Pinned` operation except `close` fails `.Unsupported` with no host mutation
+/// inside a nested virtual or narrowing `std.sys.Fs` layer.
+priv fn assert_pinned_refused_in_layer(
+    dir: StageDir,
+    nested: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert cfs_dir_err(try dir.open_child("cross_dir", StageDir.OpenOptions { create: .CreateMissing })) == .Some(.Unsupported)
+    assert cfs_dir_err(try dir.open_child("existing_dir", StageDir.OpenOptions {})) == .Some(.Unsupported)
+    assert (try dir.read_bounded("keep.bin", 64)) is .Err(e) && e.kind is .Unsupported
+    assert (try dir.write("cross.bin", "nope", StageDir.WriteOptions {})) is .Err(e) && e.kind is .Unsupported
+    assert (try dir.list()) is .Err(e) && e.kind is .Unsupported
+    assert (try dir.remove_file("keep.bin")) is .Err(e) && e.kind is .Unsupported
+    assert cfs_try_lock_err(try dir.try_lock("cross.lock", Lock.Options {})) == .Some(.Unsupported)
+    assert cfs_lock_err(try dir.lock("cross.lock", Lock.Options {})) == .Some(.Unsupported)
+    assert !std.sys.Fs.exists("${nested}/cross_dir")?
+    assert !std.sys.Fs.exists("${nested}/cross.bin")?
+    assert !std.sys.Fs.exists("${nested}/cross.lock")?
+    assert (try std.sys.Fs.read("${nested}/keep.bin")?.to_str()).ok() == .Some("stay")
+}
+
+@target(os: "linux", os: "macos")
+test "confined_fs: POSIX symlinks at every level, FIFO, hard link, lock swap, and Fs decorators" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "b2-cfs-test")?
+        defer { std.os.remove_all(root) ?? () }
+        let outside = "${root}/outside"
+        std.sys.Fs.create_dir_mode(outside, 0o700)?
+        std.os.replace_file("${outside}/secret", std.bytes.of_str("keep"), .RenameOnly)?
+
+        // Symlinked directory (with trailing `/` and `/.`) and symlinked ancestor with missing tail.
+        std.os.symlink(outside, "${root}/sym_dir")?
+        assert cfs_dir_err(try StageDir.open("${root}/sym_dir", StageDir.OpenOptions {})) == .Some(.Symlink)
+        assert cfs_dir_err(try StageDir.open("${root}/sym_dir/", StageDir.OpenOptions {})) == .Some(.Symlink)
+        assert cfs_dir_err(try StageDir.open("${root}/sym_dir/.", StageDir.OpenOptions {})) == .Some(.Symlink)
+        assert cfs_dir_err(try StageDir.open("${root}/sym_dir/new_child", StageDir.OpenOptions { create: .CreateMissing })) == .Some(.Symlink)
+        assert !(std.sys.Fs.exists("${outside}/new_child") ?? true)
+
+        // Decorator forwarding `native_fd` while denying native child mutations fails closed.
+        let denied = provide { CfsDenyNativeMutFs } { cfs_dir_err(try StageDir.open(root, StageDir.OpenOptions {})) }
+        assert denied == .Some(.Unsupported)
+
+        // `from_pinned` refuses both `CfsDenyNativeMutFs` and virtual `CfsHideNativeFs`.
+        let dfd1 = std.os.DirFd.open_dir_nofollow(root)?
+        assert provide { CfsDenyNativeMutFs } { cfs_dir_err(try StageDir.from_pinned(move dfd1, "r")) } == .Some(.Unsupported)
+        let dfd2 = std.os.DirFd.open_dir_nofollow(root)?
+        assert provide { CfsHideNativeFs } { cfs_dir_err(try StageDir.from_pinned(move dfd2, "r")) } == .Some(.Unsupported)
+
+        // Pinned operations: nested narrowing/virtual Fs layers refuse every op except close.
+        let dir = StageDir.open("${root}/real/nested", StageDir.OpenOptions { create: .CreateMissing })?
+        defer StageDir.close(move dir)
+        assert dir.backing is .Pinned(_)
+        let nested = "${root}/real/nested"
+        std.sys.Fs.create_dir_mode("${nested}/existing_dir", 0o700)?
+        std.os.replace_file("${nested}/keep.bin", std.bytes.of_str("stay"), .RenameOnly)?
+        let before_count = dir.list()?.len()
+        provide { CfsHideNativeFs } { assert_pinned_refused_in_layer(dir, nested)? }
+        provide { CfsDenyNativeMutFs } { assert_pinned_refused_in_layer(dir, nested)? }
+        assert dir.list()?.len() == before_count
+
+        // Symlink, hard-link, and lock-swap guards hold on both `Pinned` and `Virtual` handles.
+        std.os.symlink(outside, "${nested}/sym_child")?
+        std.os.symlink("${outside}/secret", "${nested}/sym_file")?
+        std.os.replace_file("${outside}/hl_src", std.bytes.of_str("x"), .RenameOnly)?
+        {
+            let hfd = std.os.open("${outside}/hl_src", std.os.O_WRONLY, 0)?
+            defer std.os.close_quiet(move hfd)
+            std.os.fchmod(hfd.borrow().raw_fd(), 0o644)?
+        }
+        std.os.link("${outside}/hl_src", "${nested}/hl.lock")?
+        assert_posix_confinement(dir, nested, outside)?
+        provide { CfsHideNativeFs } {
+            let vdir = StageDir.open(nested, StageDir.OpenOptions {})?
+            defer StageDir.close(move vdir)
+            assert vdir.backing is .Virtual(_)
+            assert_posix_confinement(vdir, nested, outside)?
+        }
+
+        // FIFO as lock file and read target fails `.NotRegular` without blocking.
+        let _ = provide { CfsTestPosix } { CfsTestPosix.mkfifo("${nested}/fifo.lock", 0o600)? }
+        assert cfs_lock_err(try dir.lock("fifo.lock", Lock.Options {})) == .Some(.NotRegular)
+        assert (try dir.read_bounded("fifo.lock", 64)) is .Err(e) && e.kind is .NotRegular
+
+        // `tighten_mode` narrows a single-link 0o644 lock file to 0o600 without truncating it.
+        std.os.replace_file("${nested}/wide.lock", std.bytes.of_str("ok"), .RenameOnly)?
+        {
+            let wfd = std.os.open("${nested}/wide.lock", std.os.O_WRONLY, 0)?
+            defer std.os.close_quiet(move wfd)
+            std.os.fchmod(wfd.borrow().raw_fd(), 0o644)?
+        }
+        let wlk = dir.lock("wide.lock", Lock.Options { mode: 0o600, tighten_mode: true })?
+        Lock.release(move wlk)
+        assert ((std.sys.Fs.lstat("${nested}/wide.lock")?).mode & 0o7777u16) == 0o600u16
+        assert (try dir.read_bounded("wide.lock", 16)?.to_str()).ok() == .Some("ok")
+
+        // Atomic write with `.File(.Ordered)` and `remove_file` on Pinned.
+        dir.write("data.bin", "payload", StageDir.WriteOptions { mode: 0o600, durability: .File(.Ordered) })?
+        assert (try dir.read_bounded("data.bin", 64)?.to_str()).ok() == .Some("payload")
+        let n1 = dir.list()?.len()
+        let n2 = dir.list()?.len()
+        assert n1 > 0 && n1 == n2
+        dir.remove_file("data.bin")?
+    }
+}
+
+priv fn cfs_fd_err(
+    move r: Result<std.os.Fd, FsError>,
+) -> Option<FsError.Kind> needs { std.os.Libc } {
+    match move r { .Ok(fd) => { std.os.close_quiet(move fd); .None }, .Err(e) => .Some(e.kind) }
+}
+
+@target(os: "linux", os: "macos")
+test "confined_fs: Ownership.Private, bounded lock timeout, and open_private_rw_at" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let base = std.os.temp_dir("/tmp", "blood-cfs-priv")?
+        defer { std.os.remove_all(base) ?? () }
+        let p_open = StageDir.OpenOptions { ownership: .Private }
+        let p_mk = StageDir.OpenOptions { create: .CreateMissing, ownership: .Private }
+        let priv_path = "${base}/priv"
+        let dir = StageDir.open(priv_path, p_mk)?
+        defer StageDir.close(move dir)
+        let hid = provide { CfsHideNativeFs } { cfs_dir_err(try StageDir.open(priv_path, p_open)) }
+        assert hid == .Some(.Unsupported)
+
+        // Loose and sticky directories fail `.Private` on `open` and `open_child`.
+        let loose = "${priv_path}/loose"
+        std.sys.Fs.create_dir_mode(loose, 0o700)?
+        let lfd = std.os.DirFd.open_dir_nofollow(loose)?
+        defer std.os.DirFd.close_quiet(move lfd)
+        for m in [0o750u32, 0o1700u32] {
+            std.os.fchmod(lfd.raw_fd(), m)?
+            assert cfs_dir_err(try StageDir.open(loose, p_open)) == .Some(.InsecurePermissions)
+            assert cfs_dir_err(try dir.open_child("loose", p_open)) == .Some(.InsecurePermissions)
+        }
+        // `.CreateMissing` under a non-0700 existing ancestor still checks the created child.
+        std.os.fchmod(lfd.raw_fd(), 0o750u32)?
+        StageDir.close(StageDir.open("${loose}/ok", p_mk)?)
+        assert ((std.sys.Fs.lstat("${loose}/ok")?).mode & 0o7777u16) == 0o700u16
+        let bad_mk = StageDir.OpenOptions { create: .CreateMissing, ownership: .Private, mode: 0o500 }
+        assert cfs_dir_err(try StageDir.open("${loose}/bad", bad_mk)) == .Some(.InsecurePermissions)
+        assert cfs_dir_err(try dir.open_child("loose", p_mk)) == .Some(.InsecurePermissions)
+
+        // `open_private_rw_at` and `.Private` checked before `tighten_mode` `fchmod`.
+        let dfd = std.os.DirFd.open_dir_nofollow(priv_path)?
+        defer std.os.DirFd.close_quiet(move dfd)
+        assert cfs_fd_err(try open_private_rw_at(dfd, "ep.busy", .Existing)) == .Some(.NotFound)
+        {
+            let fd = open_private_rw_at(dfd, "ep.busy")?
+            defer std.os.close_quiet(move fd)
+            assert ((std.sys.Fs.lstat("${priv_path}/ep.busy")?).mode & 0o7777u16) == 0o600u16
+            let tight = Lock.Options { ownership: .Private, mode: 0o600, tighten_mode: true }
+            for m in [0o620u32, 0o602u32] {
+                std.os.fchmod(fd.borrow().raw_fd(), m)?
+                let got = cfs_fd_err(try open_private_rw_at(dfd, "ep.busy", .Existing))
+                assert got == .Some(.InsecurePermissions)
+                assert cfs_lock_err(try dir.lock("ep.busy", tight)) == .Some(.InsecurePermissions)
+                let cur = (std.sys.Fs.lstat("${priv_path}/ep.busy")?).mode.to_u32() & 0o7777u32
+                assert cur == m
+            }
+            std.os.fchmod(fd.borrow().raw_fd(), 0o600u32)?
+        }
+        std.os.close_quiet(open_private_rw_at(dfd, "ep.busy", .Existing)?)
+
+        // Symlink, directory, socket, and invalid leaves fail closed.
+        std.os.symlink("${priv_path}/ep.busy", "${priv_path}/sym.lock")?
+        assert cfs_fd_err(try open_private_rw_at(dfd, "sym.lock", .Existing)) == .Some(.Symlink)
+        assert cfs_fd_err(try open_private_rw_at(dfd, "sym.lock")) == .Some(.Symlink)
+        assert cfs_fd_err(try open_private_rw_at(dfd, "loose")) == .Some(.NotRegular)
+        let sock = std.os.unix_listen("${priv_path}/sock.lock", 1)?
+        defer std.os.close_quiet(move sock)
+        assert cfs_fd_err(try open_private_rw_at(dfd, "sock.lock")) is .Some(_)
+        for bad in ["", ".", "..", "loose/child", "a\\b", "a\x00b"] {
+            assert cfs_fd_err(try open_private_rw_at(dfd, bad)) == .Some(.InvalidLeaf)
+        }
+        assert !(std.sys.Fs.exists("${loose}/child") ?? true)
+
+        // Bounded timeout on contention, acquire after release, and retry on swap.
+        let p_lk = Lock.Options { ownership: .Private }
+        {
+            let held = dir.lock("ep.busy", p_lk, .Some(std.time.millis(200)))?
+            defer Lock.release(move held)
+            for ms in [0i64, -1i64, 20i64] {
+                let r = try dir.lock("ep.busy", p_lk, .Some(std.time.millis(ms)))
+                assert cfs_lock_err(move r) == .Some(.TimedOut)
+            }
+        }
+        assert_lock_swap_retry(dir, priv_path, "ep.busy", p_lk, .Some(std.time.millis(100)))?
+
+        // `open_private_rw_at` stays pinned to `dfd` across directory rename and replacement.
+        let moved = "${base}/moved"
+        std.sys.Fs.rename(priv_path, moved)?
+        std.sys.Fs.create_dir_mode(priv_path, 0o700)?
+        std.os.close_quiet(open_private_rw_at(dfd, "pool.lock")?)
+        assert std.sys.Fs.exists("${moved}/pool.lock")?
+        assert !std.sys.Fs.exists("${priv_path}/pool.lock")?
+    }
+}
+
+test "confined_fs: TrustedInstall mode/uid predicate and MemFs backing" {
+    let euid = 1000u32
+    let extra = Option<u32>.Some(2000u32)
+    for uid in [0u32, 1000u32, 2000u32] {
+        for dm in [0o755u16, 0o555u16, 0o700u16, 0o2755u16, 0o1755u16] {
+            assert is_trusted_install_mode_uid(0x4000u16 | dm, uid, euid, extra, 0x4000u16)
+        }
+        for fm in [0o644u16, 0o444u16, 0o600u16] {
+            assert is_trusted_install_mode_uid(0x8000u16 | fm, uid, euid, extra, 0x8000u16)
+        }
+    }
+    assert !is_trusted_install_mode_uid(0x4000u16 | 0o755u16, 3000u32, euid, extra, 0x4000u16)
+    assert !is_trusted_install_mode_uid(0x8000u16 | 0o644u16, 3000u32, euid, extra, 0x8000u16)
+    assert !is_trusted_install_mode_uid(0x4000u16 | 0o755u16, 2000u32, euid, .None, 0x4000u16)
+    for bad_dir in [0o775u16, 0o757u16, 0o1777u16, 0o2775u16, 0o720u16, 0o702u16] {
+        assert !is_trusted_install_mode_uid(0x4000u16 | bad_dir, 0u32, euid, extra, 0x4000u16)
+    }
+    for bad_file in [0o664u16, 0o646u16, 0o620u16, 0o602u16] {
+        assert !is_trusted_install_mode_uid(0x8000u16 | bad_file, 0u32, euid, extra, 0x8000u16)
+    }
+    assert !is_trusted_install_mode_uid(0x8000u16 | 0o644u16, 0u32, euid, extra, 0x4000u16)
+    assert !is_trusted_install_mode_uid(0x4000u16 | 0o755u16, 0u32, euid, extra, 0x8000u16)
+    assert !is_trusted_install_mode_uid(0xa000u16 | 0o755u16, 0u32, euid, extra, 0x8000u16)
+    assert !is_trusted_install_mode_uid(0x1000u16 | 0o644u16, 0u32, euid, extra, 0x8000u16)
+
+    provide { std.sys.MemFs } {
+        let own = StageDir.Ownership.for_executable("/opt/blood/blood")
+        assert own == .TrustedInstall { extra_uid: .None }
+        let mk = StageDir.OpenOptions { create: .CreateMissing, ownership: own, mode: 0o755 }
+        let root = StageDir.open("/opt/blood", mk)?
+        defer StageDir.close(move root)
+        let sub = root.open_child("share", mk)?
+        defer StageDir.close(move sub)
+        sub.write("to-0.0.24.blood", "ok", StageDir.WriteOptions { mode: 0o644 })?
+        assert (try sub.read_bounded("to-0.0.24.blood", 16)?.to_str()).ok() == .Some("ok")
+        let lk = Lock.Options { ownership: own }
+        assert cfs_lock_err(try sub.lock("t.lock", lk)) == .Some(.Unsupported)
+        assert cfs_try_lock_err(try sub.try_lock("t.lock", lk)) == .Some(.Unsupported)
+        assert !(std.sys.Fs.exists("/opt/blood/share/t.lock") ?? true)
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "confined_fs: Ownership.TrustedInstall, for_executable, and read_bounded on POSIX" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let euid = std.os.current_euid() ?? fail NotFound {}
+        let base = std.os.temp_dir("/tmp", "blood-cfs-inst")?
+        defer { std.os.remove_all(base) ?? () }
+        let inst = "${base}/inst"
+        let sub = "${inst}/share"
+        std.sys.Fs.create_dir_mode(inst, 0o755)?
+        std.sys.Fs.create_dir_mode(sub, 0o755)?
+        let inst_fd = std.os.DirFd.open_dir_nofollow(inst)?
+        defer std.os.DirFd.close_quiet(move inst_fd)
+        let sub_fd = std.os.DirFd.open_dir_nofollow(sub)?
+        defer std.os.DirFd.close_quiet(move sub_fd)
+        std.os.fchmod(inst_fd.raw_fd(), 0o755u32)?
+        std.os.fchmod(sub_fd.raw_fd(), 0o755u32)?
+
+        let exe = "${inst}/blood"
+        std.sys.Fs.write(exe, std.bytes.of_str("bin"))?
+        let exe_fd = std.os.open(exe, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow(), 0)?
+        defer std.os.close_quiet(move exe_fd)
+        let no_extra = StageDir.Ownership.TrustedInstall { extra_uid: .None }
+        let with_euid = StageDir.Ownership.TrustedInstall { extra_uid: .Some(euid) }
+        for m in [0o755u32, 0o711u32] {
+            std.os.fchmod(exe_fd.borrow().raw_fd(), m)?
+            assert StageDir.Ownership.for_executable(exe) == with_euid
+        }
+        std.os.fchmod(exe_fd.borrow().raw_fd(), 0o775u32)?
+        assert StageDir.Ownership.for_executable(exe) == no_extra
+        std.os.fchmod(exe_fd.borrow().raw_fd(), 0o755u32)?
+        std.os.fchmod(inst_fd.raw_fd(), 0o775u32)?
+        assert StageDir.Ownership.for_executable(exe) == no_extra
+        std.os.fchmod(inst_fd.raw_fd(), 0o755u32)?
+
+        std.os.symlink(exe, "${inst}/blood-link")?
+        std.os.symlink(inst, "${base}/inst-link")?
+        provide { CfsTestPosix } { let _ = CfsTestPosix.mkfifo("${inst}/blood-fifo", 0o600u32)? }
+        for bad in ["${inst}/blood-link", "${base}/inst-link/blood", "${inst}/blood-fifo", "${inst}/missing", "${inst}/", ""] {
+            assert StageDir.Ownership.for_executable(bad) == no_extra
+        }
+        assert (provide { CfsHideNativeFs } { StageDir.Ownership.for_executable(exe) }) == no_extra
+        assert (provide { CfsDenyNativeMutFs } { StageDir.Ownership.for_executable(exe) }) == no_extra
+
+        let t_open = StageDir.OpenOptions { ownership: no_extra }
+        assert (provide { CfsDenyNativeMutFs } { cfs_dir_err(try StageDir.open(inst, t_open)) }) == .Some(.Unsupported)
+        let dir = StageDir.open(inst, t_open)?
+        defer StageDir.close(move dir)
+        let child = dir.open_child("share", t_open)?
+        defer StageDir.close(move child)
+        child.write("data.blood", "hello", StageDir.WriteOptions { mode: 0o644 })?
+        assert (try child.read_bounded("data.blood", 16)?.to_str()).ok() == .Some("hello")
+
+        // `0o022` directories (including sticky `0o1777`) fail on `open` and `open_child`.
+        for m in [0o775u32, 0o757u32, 0o1777u32] {
+            std.os.fchmod(sub_fd.raw_fd(), m)?
+            assert cfs_dir_err(try StageDir.open(sub, t_open)) == .Some(.InsecurePermissions)
+            assert cfs_dir_err(try dir.open_child("share", t_open)) == .Some(.InsecurePermissions)
+            let (v_open, v_child) = provide { CfsHideNativeFs } {
+                let vd = StageDir.open(inst, t_open)?
+                defer StageDir.close(move vd)
+                (cfs_dir_err(try StageDir.open(sub, t_open)), cfs_dir_err(try vd.open_child("share", t_open)))
+            }
+            assert v_open == .Some(.InsecurePermissions)
+            assert v_child == .Some(.InsecurePermissions)
+        }
+        std.os.fchmod(sub_fd.raw_fd(), 0o755u32)?
+
+        // `read_bounded` enforces `dir`'s ownership policy for `.TrustedInstall` (Pinned and POSIX
+        // Virtual) and `.Private`, while `from_pinned` leaves ownership at `.Any`.
+        let data_fd = std.os.open("${sub}/data.blood", std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow(), 0)?
+        defer std.os.close_quiet(move data_fd)
+        let priv_dir = StageDir.open("${base}/priv", StageDir.OpenOptions { create: .CreateMissing, ownership: .Private })?
+        defer StageDir.close(move priv_dir)
+        priv_dir.write("p.txt", "ok", StageDir.WriteOptions { mode: 0o644 })?
+        assert (try priv_dir.read_bounded("p.txt", 16)?.to_str()).ok() == .Some("ok")
+        let p_fd = std.os.open("${base}/priv/p.txt", std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow(), 0)?
+        defer std.os.close_quiet(move p_fd)
+        for m in [0o664u32, 0o646u32] {
+            std.os.fchmod(data_fd.borrow().raw_fd(), m)?
+            assert (try child.read_bounded("data.blood", 16)) is .Err(e) && e.kind is .InsecurePermissions
+            let v_read = provide { CfsHideNativeFs } {
+                let vd = StageDir.open(sub, t_open)?
+                defer StageDir.close(move vd)
+                try vd.read_bounded("data.blood", 16)
+            }
+            assert v_read is .Err(ve) && ve.kind is .InsecurePermissions
+            std.os.fchmod(p_fd.borrow().raw_fd(), m)?
+            assert (try priv_dir.read_bounded("p.txt", 16)) is .Err(pe) && pe.kind is .InsecurePermissions
+        }
+        let dup_sub = std.os.DirFd.open_dir_nofollow(sub)?
+        let adopted = StageDir.from_pinned(move dup_sub, "adopted")?
+        defer StageDir.close(move adopted)
+        assert (try adopted.read_bounded("data.blood", 16)?.to_str()).ok() == .Some("hello")
+
+        // `lock` and `try_lock` reject `.TrustedInstall` before opening, creating, or `fchmod`.
+        std.os.fchmod(data_fd.borrow().raw_fd(), 0o644u32)?
+        let tight = Lock.Options { ownership: no_extra, mode: 0o600, tighten_mode: true }
+        assert cfs_lock_err(try child.lock("data.blood", tight)) == .Some(.Unsupported)
+        assert cfs_try_lock_err(try child.try_lock("new.lock", tight)) == .Some(.Unsupported)
+        assert ((std.sys.Fs.lstat("${sub}/data.blood")?).mode & 0o7777u16) == 0o644u16
+        assert !(std.sys.Fs.exists("${sub}/new.lock") ?? true)
+        let v_ok = provide { CfsHideNativeFs } {
+            let vd = StageDir.open(inst, t_open)?
+            defer StageDir.close(move vd)
+            let vc = vd.open_child("share", t_open)?
+            defer StageDir.close(move vc)
+            assert cfs_lock_err(try vc.lock("new.lock", tight)) == .Some(.Unsupported)
+            (try vc.read_bounded("data.blood", 16)?.to_str()).ok()
+        }
+        assert v_ok == .Some("hello")
+
+        // Root-owned non-`0o022` `/` is accepted by `.TrustedInstall` (unlike `.Private`).
+        let root_st = std.os.lstat("/")?
+        if std.sys.stat_uid(root_st) == 0u32
+            && (std.sys.stat_mode(root_st) & GROUP_OTHER_WRITE_MASK) == 0u16
+        {
+            assert cfs_dir_err(try StageDir.open("/", t_open)) is .None
+            if euid != 0u32 {
+                let p_open = StageDir.OpenOptions { ownership: .Private }
+                assert cfs_dir_err(try StageDir.open("/", p_open)) == .Some(.InsecurePermissions)
+            }
+        }
+    }
+}
+
+priv fn cfs_temp_err(
+    move r: Result<(str, std.os.Fd), std.os.Errno>,
+) -> Option<i32> needs { std.os.Libc } {
+    match move r {
+        .Ok((_, fd)) => { std.os.close_quiet(move fd); .None }
+        .Err(std.os.Errno { code }) => .Some(code)
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "confined_fs: create_temp_at, seeded collisions, and write_atomic_at" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let base = std.os.temp_dir("/tmp", "blood-cfs-atomic")?
+        defer { std.os.remove_all(base) ?? () }
+        let work = "${base}/work"
+        let moved = "${base}/moved"
+        let other = "${base}/other"
+        std.sys.Fs.create_dir_mode(work, 0o700)?
+        std.sys.Fs.create_dir_mode(other, 0o700)?
+        let dfd = std.os.DirFd.open_dir_nofollow(work)?
+        defer std.os.DirFd.close_quiet(move dfd)
+
+        let bad_leaves = ["", ".", "..", "a/b", "a\\b", "a\0b"]
+        for bad in bad_leaves {
+            assert cfs_temp_err(try create_temp_at(dfd, bad)) == .Some(std.os.EINVAL)
+        }
+        assert std.sys.Fs.list(work)?.len() == 0
+
+        let (tname, tfd) = create_temp_at(dfd, "probe")?
+        let tst = try tfd.borrow().fstat()
+        std.os.close(move tfd)?
+        assert tname.starts_with(".probe.blood-tmp-")
+        assert tst is .Ok(st) && (std.sys.stat_mode(st) & 0o7777u16) == 0o600u16
+        dfd.unlink_at(tname, 0)?
+
+        let long_tag = std.text.repeat("\u{e9}", 150)
+        assert long_tag.len() == 300
+        let (lname, lfd) = create_temp_at(dfd, long_tag)?
+        std.os.close(move lfd)?
+        assert lname.len() <= 255 && lname.contains(".blood-tmp-")
+        assert (try std.text.from_utf8_slice(std.bytes.of_str(lname).view_of())).is_ok()
+        dfd.unlink_at(lname, 0)?
+
+        // Seeded helper skips a colliding attempt-0 entry and fails EEXIST after 64 collisions.
+        let coll = "${base}/coll"
+        std.sys.Fs.create_dir_mode(coll, 0o700)?
+        let cfd = std.os.DirFd.open_dir_nofollow(coll)?
+        defer std.os.DirFd.close_quiet(move cfd)
+        let n0 = std.os.temp_name_in(.Posix, "", "seed", 77, 1000)
+        std.sys.Fs.write("${coll}/${n0}", std.bytes.of_str("keep"))?
+        let (got1, fd1) = create_temp_seeded_at(cfd, "seed", 77, 1000)?
+        std.os.close(move fd1)?
+        assert got1 == std.os.temp_name_in(.Posix, "", "seed", 77, 1001)
+        assert std.sys.Fs.read("${coll}/${n0}")? == std.bytes.of_str("keep")
+        for i in 2..STAGE_TEMP_ATTEMPTS {
+            let ni = std.os.temp_name_in(.Posix, "", "seed", 77, 1000 + i)
+            std.sys.Fs.write("${coll}/${ni}", [])?
+        }
+        assert cfs_temp_err(try create_temp_seeded_at(cfd, "seed", 77, 1000))
+            == .Some(std.os.EEXIST)
+
+        // Default write_atomic_at writes 0o600 and stays pinned across rename + replacement.
+        std.sys.Fs.rename(work, moved)?
+        std.sys.Fs.rename(other, work)?
+        write_atomic_at(dfd, "pin.bin", b"v1")?
+        assert std.sys.Fs.read("${moved}/pin.bin")? == std.bytes.of_str("v1")
+        assert ((std.sys.Fs.lstat("${moved}/pin.bin")?).mode & 0o7777u16) == 0o600u16
+        assert !std.sys.Fs.exists("${work}/pin.bin")?
+
+        // Explicit 0o400 + .File(.Stable) replaces a file and a symlink without following it.
+        let ro = StageDir.WriteOptions { mode: 0o400, durability: .File(.Stable) }
+        write_atomic_at(dfd, "pin.bin", b"v2", ro)?
+        assert std.sys.Fs.read("${moved}/pin.bin")? == std.bytes.of_str("v2")
+        assert ((std.sys.Fs.lstat("${moved}/pin.bin")?).mode & 0o7777u16) == 0o400u16
+        let target = "${base}/target"
+        std.sys.Fs.write(target, std.bytes.of_str("orig"))?
+        std.os.symlink(target, "${moved}/link.bin")?
+        write_atomic_at(dfd, "link.bin", b"new", ro)?
+        let lst = std.sys.Fs.lstat("${moved}/link.bin")?
+        assert (lst.kind is .File) && (lst.mode & 0o7777u16) == 0o400u16
+        assert std.sys.Fs.read("${moved}/link.bin")? == std.bytes.of_str("new")
+        assert std.sys.Fs.read(target)? == std.bytes.of_str("orig")
+
+        // Invalid leaves fail EINVAL; colliding directory fails EISDIR with no leftover temp.
+        for bad in bad_leaves {
+            let r = try write_atomic_at(dfd, bad, b"x")
+            assert r is .Err(std.os.Errno { code }) && code == std.os.EINVAL
+        }
+        std.sys.Fs.create_dir_mode("${moved}/sub", 0o700)?
+        let dr = try write_atomic_at(dfd, "sub", b"x")
+        assert dr is .Err(std.os.Errno { code }) && code == std.os.EISDIR
+        for entry in std.sys.Fs.list(moved)? {
+            assert !entry.name.contains(".blood-tmp-")
+        }
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "is_safe_cache_ancestor checks directory kind, owner, and sticky bit" {
+    provide { std.os.Libc } {
+        assert STICKY_BIT == 0o1000
+        let .Some(euid) = std.os.current_euid() else { assert false; return }
+        let other_uid = if euid == 1 { 2 } else { 1 }
+        let scratch = std.os.temp_dir("/tmp", "blood-cache-ancestor")?
+        defer { std.os.remove_all(scratch) ?? () }
+
+        let dir = "$scratch/dir"
+        std.os.mkdir(dir, 0o700)?
+        let dfd = std.os.DirFd.open_dir_nofollow(dir)?
+        defer std.os.DirFd.close_quiet(move dfd)
+        defer { std.os.fchmod(dfd.borrow().raw_fd(), 0o700) ?? () }
+
+        for allowed_mode in [0o700u32, 0o755, 0o1770, 0o1777] {
+            std.os.fchmod(dfd.borrow().raw_fd(), allowed_mode)?
+            assert is_safe_cache_ancestor(std.os.lstat(dir)?, euid)
+        }
+        for rejected_mode in [0o770u32, 0o702, 0o777] {
+            std.os.fchmod(dfd.borrow().raw_fd(), rejected_mode)?
+            assert !is_safe_cache_ancestor(std.os.lstat(dir)?, euid)
+        }
+
+        if euid != 0 {
+            std.os.fchmod(dfd.borrow().raw_fd(), 0o700)?
+            assert !is_safe_cache_ancestor(std.os.lstat(dir)?, other_uid)
+            std.os.fchmod(dfd.borrow().raw_fd(), 0o1777)?
+            assert !is_safe_cache_ancestor(std.os.lstat(dir)?, other_uid)
+        }
+
+        let root_stat = std.os.lstat("/")?
+        if std.sys.stat_uid(root_stat) == 0
+            && (std.sys.stat_mode(root_stat) & GROUP_OTHER_WRITE_MASK) == 0
+        {
+            assert is_safe_cache_ancestor(root_stat, other_uid)
+        }
+
+        let file = "$scratch/file"
+        let fd = std.os.open(file, std.os.O_RDWR | std.os.O_CREAT, 0o600)?
+        std.os.close_quiet(move fd)
+        assert !is_safe_cache_ancestor(std.os.lstat(file)?, euid)
+    }
+}

@@ -1,0 +1,641 @@
+/// Streaming `Pread` index/fence validation, pair digests, and backing integrity checks.
+namespace kv
+
+priv fn sst_verify_fanout_slice(s: [u8], off: u64, block_count: u32) fails { Error } {
+    if block_count == 0u32 { return }
+    if off > s.len { fail Error.Corrupt }
+    if FANOUT_BYTES > s.len - off { fail Error.Corrupt }
+    let fan: [u8] = s[off..off + FANOUT_BYTES]
+    let prev: u32 = 0u32
+    for i: u64 in 0u64..FANOUT_LEN {
+        let cur: u32 = std.bytes.load_u32_le(fan, i << 2u64)
+        if cur < prev || cur > block_count { fail Error.Corrupt }
+        prev = cur
+    }
+    if prev != block_count { fail Error.Corrupt }
+}
+
+/// Fails Error.Corrupt unless the decoded fanout table equals the running inclusive prefix sum
+/// of per-bucket index-row counts (fanout-to-row agreement).
+priv fn sst_check_fanout_prefix(fan: [u32; 256], counts: [u32; 256]) fails { Error } {
+    let running: u32 = 0u32
+    for b: u64 in 0u64..FANOUT_LEN {
+        running = running + counts[b]
+        if running != fan[b] { fail Error.Corrupt }
+    }
+}
+
+/// Slice variant of [[sst_check_fanout_prefix]] over a leading 1024-byte fanout table.
+priv fn sst_check_fanout_slice_counts(fan_bytes: [u8], counts: [u32; 256]) fails { Error } {
+    if FANOUT_BYTES > fan_bytes.len { fail Error.Corrupt }
+    let running: u32 = 0u32
+    for b: u64 in 0u64..FANOUT_LEN {
+        running = running + counts[b]
+        if running != std.bytes.load_u32_le(fan_bytes, b << 2u64) { fail Error.Corrupt }
+    }
+}
+
+priv const PREAD_META_CHUNK: u64 = 65536u64
+priv const IDX_FANOUT_WORDS: u64 = 128u64
+
+/// Batched 16-byte `(fence_off, first_prefix_be)` digest used by [[sst_validate_pread_index_stream]]
+/// to match every row against its sequentially packed fence entry in one bounded-memory pass.
+priv struct SstPairDigest {
+    priv hasher: std.hash.Blake3,
+    priv buf: [u8; 1024],
+    priv fill: u64,
+}
+
+priv fn sst_pair_digest_new() -> SstPairDigest {
+    SstPairDigest { hasher: std.hash.Blake3.new(), buf: [0u8; 1024], fill: 0u64 }
+}
+
+priv fn sst_pair_digest_push(mut d: SstPairDigest, a: u64, b: u64) {
+    // `fill` starts at 0 and only steps by 16, so `> 1008` holds iff `fill == 1024`.
+    let f: u64 = d.fill
+    if f > 1008u64 {
+        d.hasher.update(d.buf)
+        f = 0u64
+    }
+    for k: u64 in 0u64..8u64 {
+        d.buf[f + k] = ((a >> (k * 8u64)) & 255u64).to_u8()
+        d.buf[f + 8u64 + k] = ((b >> (k * 8u64)) & 255u64).to_u8()
+    }
+    d.fill = f + 16u64
+}
+
+priv fn sst_pair_digest_finish(mut d: SstPairDigest) -> [u8; 32] requires d.fill <= 1024u64 {
+    if d.fill > 0u64 {
+        d.hasher.update(d.buf[0u64..d.fill])
+        d.fill = 0u64
+    }
+    d.hasher.finish()
+}
+
+@inline
+priv fn sst_read_hashed_chunk(
+    b: TableBacking, off: u64, take: u64,
+    full: bool, mut meta_hasher: std.hash.Xxh64, mut seal: std.hash.Blake3,
+    mut buf: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { Error } {
+    backing_read_exact(b, off, take, mut buf)?
+    let s: [u8] = buf.view_of()
+    meta_hasher.update(s)
+    if full { seal.update(s) }
+}
+
+@inline(always)
+priv fn fence_order_ok(ord: std.Ordering, allow_equal: bool) -> bool {
+    match ord {
+        std.Ordering.Less => true
+        std.Ordering.Equal => allow_equal
+        std.Ordering.Greater => false
+    }
+}
+
+/// Streaming full-fence comparator used by [[sst_validate_pread_index_stream]] only when at least
+/// one adjacent row pair shares an 8-byte prefix. Keeps only the previous fence (capped at
+/// `PREAD_META_CHUNK`, above `MAX_KEY_LEN`) in `buf`, overwriting bytes as the next fence streams.
+priv struct StreamFenceCmp {
+    priv buf: std.bytes.Bytes,
+    priv prev_len: u64,
+    priv prev_fp: u64,
+    priv has_prev: bool,
+    priv active: bool,
+    priv need_cmp: bool,
+    priv cur_len: u64,
+    priv pos: u64,
+    priv state: u8,
+}
+
+priv fn stream_fence_cmp_new() -> StreamFenceCmp {
+    StreamFenceCmp {
+        buf: std.bytes.Bytes.new(),
+        prev_len: 0u64, prev_fp: 0u64,
+        has_prev: false, active: false, need_cmp: false,
+        cur_len: 0u64, pos: 0u64, state: 0u8,
+    }
+}
+
+priv fn stream_fence_cmp_feed(mut fc: StreamFenceCmp, chunk: [u8], allow_equal: bool) -> bool {
+    let s: u64 = chunk.len
+    if s > 0u64 {
+        if fc.need_cmp && fc.state == 0u8 {
+            if fc.pos < fc.prev_len {
+                let rem_prev: u64 = fc.prev_len - fc.pos
+                let clen: u64 = if s < rem_prev { s } else { rem_prev }
+                match std.bytes.cmp(fc.buf.view_range(fc.pos, fc.pos + clen), chunk[0u64..clen]) {
+                    std.Ordering.Less => fc.state = 1u8
+                    std.Ordering.Greater => return false
+                    std.Ordering.Equal => ()
+                }
+            }
+            if fc.state == 0u8 && fc.pos + s > fc.prev_len {
+                fc.state = 1u8
+            }
+        }
+        let blen: u64 = fc.buf.len()
+        let ov: u64 = if fc.pos < blen {
+            let rem_b: u64 = blen - fc.pos
+            if s < rem_b { s } else { rem_b }
+        } else {
+            0u64
+        }
+        if ov > 0u64 { fc.buf.copy_from_slice(fc.pos, chunk, 0u64, ov) }
+        if ov < s { fc.buf.push_bytes(chunk[ov..s]) }
+        fc.pos = fc.pos + s
+    }
+    if fc.pos == fc.cur_len {
+        if fc.buf.len() > fc.cur_len { fc.buf.truncate(fc.cur_len) }
+        let ok: bool = if !fc.need_cmp || fc.state == 1u8 {
+            true
+        } else if fc.cur_len < fc.prev_len {
+            false
+        } else {
+            allow_equal
+        }
+        fc.prev_len = fc.cur_len
+        fc.has_prev = true
+        fc.active = false
+        return ok
+    }
+    true
+}
+
+priv fn stream_fence_cmp_begin(mut fc: StreamFenceCmp, fp: u64, cur_len: u64, pfx_bytes: [u8], allow_equal: bool) -> bool {
+    if cur_len > PREAD_META_CHUNK || (fc.has_prev && fp < fc.prev_fp) { return false }
+    fc.need_cmp = fc.has_prev && fp == fc.prev_fp
+    fc.prev_fp = fp
+    fc.cur_len = cur_len
+    fc.pos = 0u64
+    fc.state = 0u8
+    fc.active = true
+    // Reserve the full cap once on first non-empty fence so growing ties never double past it.
+    if cur_len > 0u64 && fc.buf.cap() == 0u64 {
+        fc.buf = std.bytes.Bytes.with_capacity(PREAD_META_CHUNK)
+    }
+    stream_fence_cmp_feed(mut fc, pfx_bytes, allow_equal)
+}
+
+priv fn sst_cmp_pread_ranges(
+    b: TableBacking, a_off: u64, a_len: u64, b_off: u64, b_len: u64,
+    chunk: u64, cap: u64, mut buf_a: std.bytes.Bytes, mut buf_b: std.bytes.Bytes,
+) -> std.Ordering needs { std.sys.Fs } fails { Error } {
+    let common: u64 = if a_len < b_len { a_len } else { b_len }
+    if common > 0u64 {
+        if buf_a.cap() == 0u64 { buf_a.reserve(cap) }
+        if buf_b.cap() == 0u64 { buf_b.reserve(cap) }
+        let at: u64 = 0u64
+        while at < common {
+            let rem: u64 = common - at
+            let take: u64 = if rem < chunk { rem } else { chunk }
+            backing_read_exact(b, a_off + at, take, mut buf_a)?
+            backing_read_exact(b, b_off + at, take, mut buf_b)?
+            let ord: std.Ordering = std.bytes.cmp(buf_a.view_of(), buf_b.view_of())
+            if !(ord is std.Ordering.Equal) { return ord }
+            at = at + take
+        }
+    }
+    if a_len < b_len { std.Ordering.Less }
+    else if a_len > b_len { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+@inline
+priv fn sst_check_stream_row(
+    src: [u8], off: u64, filter_off: u64, fence_pool_len: u64, idx: u64,
+    mut prev_p: u64, mut prev_f_rel: u64, mut prev_end: u64, mut counts: [u32; 256],
+    mut canon_ok: bool, mut has_prefix_tie: bool, mut h_rows: SstPairDigest,
+) fails { Error } {
+    let row_p: u64 = std.bytes.load_u64_le(src, off)
+    let boff: u64 = std.bytes.load_u64_le(src, off + 8u64)
+    let blen: u64 = std.bytes.load_u32_le(src, off + 16u64).to_u64()
+    if !fits_to(filter_off, boff, blen) { fail Error.Corrupt }
+    if blen < BLOCK_TRAILER_LEN + BLK_HDR_LEN || boff < prev_end { fail Error.Corrupt }
+    prev_end = boff + blen
+    let bkt: u64 = row_p >> 56u64
+    counts[bkt] = counts[bkt] + 1u32
+    let f_rel: u64 = std.bytes.load_u32_le(src, off + 20u64).to_u64()
+    if !fits_to(fence_pool_len, f_rel, 4u64) { fail Error.Corrupt }
+    if idx > 0u64 {
+        if row_p < prev_p { fail Error.Corrupt }
+        if row_p == prev_p { has_prefix_tie = true }
+    }
+    prev_p = row_p
+    if canon_ok {
+        if idx == 0u64 {
+            if f_rel != 0u64 { canon_ok = false }
+        } else if f_rel < prev_f_rel + 4u64 {
+            canon_ok = false
+        }
+        if canon_ok {
+            sst_pair_digest_push(mut h_rows, f_rel, row_p)
+            prev_f_rel = f_rel
+        }
+    }
+}
+
+/// Bounded-scratch fence-prefix and full-order verification used only after `meta_crc` passes on
+/// an index whose fences are not packed sequentially from offset 0 (shared, gapped, or reordered
+/// fence offsets, an equal-prefix order mismatch, an oversized fence on a prefix tie, or a resealed
+/// prefix mismatch). Preserves exact parity with [[sst_verify_index_slice]] without materializing
+/// the full index.
+priv fn sst_verify_index_fences_fallback(
+    b: TableBacking, m: TableMeta, rows_base: u64, fence_base: u64, fence_pool_len: u64,
+    step: u64, mut rbuf: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { Error } {
+    let bc: u64 = m.block_count.to_u64()
+    let rows_per_batch: u64 = if step >= BLOCK_INDEX_ROW_LEN { step / BLOCK_INDEX_ROW_LEN } else { 1u64 }
+    let win_cap: u64 = if step < 12u64 { 12u64 } else { step }
+    let fbuf_cap: u64 = if win_cap < fence_pool_len { win_cap } else { fence_pool_len }
+    let fbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(fbuf_cap)
+    let cmp_cap: u64 = if step < fence_pool_len { step } else { fence_pool_len }
+    let cmp_a: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cmp_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let win_off: u64 = 0u64
+    let win_len: u64 = 0u64
+    let prev_p: u64 = 0u64
+    let prev_f_rel: u64 = 0u64
+    let prev_flen: u64 = 0u64
+    let done: u64 = 0u64
+    while done < bc {
+        let rem_rows: u64 = bc - done
+        let batch: u64 = if rem_rows < rows_per_batch { rem_rows } else { rows_per_batch }
+        let batch_bytes: u64 = batch * BLOCK_INDEX_ROW_LEN
+        backing_read_exact(b, rows_base + done * BLOCK_INDEX_ROW_LEN, batch_bytes, mut rbuf)?
+        let rs: [u8] = rbuf.view_of()
+        for i: u64 in 0u64..batch {
+            let ro: u64 = i * BLOCK_INDEX_ROW_LEN
+            let row_p: u64 = std.bytes.load_u64_le(rs, ro)
+            let f_rel: u64 = std.bytes.load_u32_le(rs, ro + 20u64).to_u64()
+            if !fits_to(fence_pool_len, f_rel, 4u64) { fail Error.Corrupt }
+            let avail_f: u64 = fence_pool_len - f_rel
+            let need: u64 = if avail_f < 12u64 { avail_f } else { 12u64 }
+            if f_rel < win_off || !fits_to(win_len, f_rel - win_off, need) {
+                let aligned: u64 = f_rel - (f_rel % win_cap)
+                let aligned_rem: u64 = fence_pool_len - aligned
+                let aligned_take: u64 = if aligned_rem < win_cap { aligned_rem } else { win_cap }
+                let anchor: u64 = if fits_to(aligned_take, f_rel - aligned, need) { aligned } else { f_rel }
+                let anchor_rem: u64 = fence_pool_len - anchor
+                let take: u64 = if anchor_rem < win_cap { anchor_rem } else { win_cap }
+                backing_read_exact(b, fence_base + anchor, take, mut fbuf)?
+                win_off = anchor
+                win_len = take
+            }
+            let fo: u64 = f_rel - win_off
+            let fs: [u8] = fbuf.view_of()
+            let flen: u64 = std.bytes.load_u32_le(fs, fo).to_u64()
+            if !fits_to(fence_pool_len, f_rel + 4u64, flen) { fail Error.Corrupt }
+            let pfx_len: u64 = if flen < 8u64 { flen } else { 8u64 }
+            if row_p != key_prefix_be_at(fs, fo + 4u64, pfx_len) { fail Error.Corrupt }
+            if done + i > 0u64 {
+                if row_p < prev_p { fail Error.Corrupt }
+                if row_p == prev_p {
+                    let ord: std.Ordering = if f_rel == prev_f_rel && flen == prev_flen {
+                        std.Ordering.Equal
+                    } else {
+                        sst_cmp_pread_ranges(
+                            b, fence_base + prev_f_rel + 4u64, prev_flen,
+                            fence_base + f_rel + 4u64, flen,
+                            step, cmp_cap, mut cmp_a, mut cmp_b,
+                        )?
+                    }
+                    if !fence_order_ok(ord, m.has_split_key) { fail Error.Corrupt }
+                }
+            }
+            prev_p = row_p
+            prev_f_rel = f_rel
+            prev_flen = flen
+        }
+        done = done + batch
+    }
+}
+
+/// Streams `[m.index_off .. footer_off)` in `step`-byte chunks, updating `meta_hasher` (and `seal`
+/// when `full`), checking fanout monotonicity, row bounds/ordering, and matching each row's
+/// `(fence_off, first_prefix_be)` against sequentially packed fence entries in a single pass.
+priv fn sst_validate_pread_index_stream(
+    b: TableBacking, m: TableMeta, footer_off: u64, step: u64,
+    full: bool, mut meta_hasher: std.hash.Xxh64, mut seal: std.hash.Blake3,
+    mut buf: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { Error } {
+    if step == 0u64 { fail Error.InvalidOption }
+    let bc: u64 = m.block_count.to_u64()
+    let index_len: u64 = footer_off - m.index_off
+    let rows_bytes: u64 = bc * BLOCK_INDEX_ROW_LEN
+    if !fits_to(index_len, 0u64, FANOUT_BYTES) || !fits_to(index_len, FANOUT_BYTES, rows_bytes) {
+        fail Error.Corrupt
+    }
+    let rows_base: u64 = m.index_off + FANOUT_BYTES
+    let fence_base: u64 = rows_base + rows_bytes
+    let fence_pool_len: u64 = footer_off - fence_base
+
+    // 1. Fanout table (256 u32 LE entries).
+    let fan_prev: u32 = 0u32
+    let fan: [u32; 256] = [0u32; 256]
+    let fan_idx: u64 = 0u64
+    let fan_carry: [u8; 4] = [0u8; 4]
+    let fan_fill: u64 = 0u64
+    let at: u64 = 0u64
+    while at < FANOUT_BYTES {
+        let rem: u64 = FANOUT_BYTES - at
+        let take: u64 = if rem < step { rem } else { step }
+        sst_read_hashed_chunk(b, m.index_off + at, take, full, mut meta_hasher, mut seal, mut buf)?
+        let c: [u8] = buf.view_of()
+        let pos: u64 = 0u64
+        if fan_fill > 0u64 {
+            let need: u64 = 4u64 - fan_fill
+            let avail: u64 = c.len - pos
+            let take_c: u64 = if avail < need { avail } else { need }
+            for k: u64 in 0u64..take_c { fan_carry[fan_fill + k] = c[pos + k] }
+            fan_fill = fan_fill + take_c
+            pos = pos + take_c
+            if fan_fill == 4u64 {
+                let cur: u32 = std.bytes.load_u32_le(fan_carry, 0u64)
+                if cur < fan_prev || cur > m.block_count { fail Error.Corrupt }
+                fan_prev = cur
+                fan[fan_idx] = cur
+                fan_idx = fan_idx + 1u64
+                fan_fill = 0u64
+            }
+        }
+        while c.len - pos >= 4u64 {
+            let cur: u32 = std.bytes.load_u32_le(c, pos)
+            if cur < fan_prev || cur > m.block_count { fail Error.Corrupt }
+            fan_prev = cur
+            fan[fan_idx] = cur
+            fan_idx = fan_idx + 1u64
+            pos = pos + 4u64
+        }
+        while pos < c.len {
+            fan_carry[fan_fill] = c[pos]
+            fan_fill = fan_fill + 1u64
+            pos = pos + 1u64
+        }
+        at = at + take
+    }
+    if fan_fill != 0u64 || fan_prev != m.block_count || fan_idx != FANOUT_LEN { fail Error.Corrupt }
+
+    // 2. Block index rows (bc * 24 bytes).
+    let h_rows: SstPairDigest = sst_pair_digest_new()
+    let prev_p: u64 = 0u64
+    let prev_f_rel: u64 = 0u64
+    let prev_end: u64 = 0u64
+    let counts: [u32; 256] = [0u32; 256]
+    let canon_ok: bool = true
+    let has_prefix_tie: bool = false
+    let row_idx: u64 = 0u64
+    let row_carry: [u8; 24] = [0u8; 24]
+    let row_fill: u64 = 0u64
+    at = 0u64
+    while at < rows_bytes {
+        let rem: u64 = rows_bytes - at
+        let take: u64 = if rem < step { rem } else { step }
+        sst_read_hashed_chunk(b, rows_base + at, take, full, mut meta_hasher, mut seal, mut buf)?
+        let c: [u8] = buf.view_of()
+        let pos: u64 = 0u64
+        if row_fill > 0u64 {
+            let need: u64 = BLOCK_INDEX_ROW_LEN - row_fill
+            let avail: u64 = c.len - pos
+            let take_c: u64 = if avail < need { avail } else { need }
+            for k: u64 in 0u64..take_c { row_carry[row_fill + k] = c[pos + k] }
+            row_fill = row_fill + take_c
+            pos = pos + take_c
+            if row_fill == BLOCK_INDEX_ROW_LEN {
+                sst_check_stream_row(
+                    row_carry, 0u64, m.filter_off, fence_pool_len, row_idx,
+                    mut prev_p, mut prev_f_rel, mut prev_end, mut counts, mut canon_ok, mut has_prefix_tie, mut h_rows,
+                )?
+                row_idx = row_idx + 1u64
+                row_fill = 0u64
+            }
+        }
+        while c.len - pos >= BLOCK_INDEX_ROW_LEN {
+            sst_check_stream_row(
+                c, pos, m.filter_off, fence_pool_len, row_idx,
+                mut prev_p, mut prev_f_rel, mut prev_end, mut counts, mut canon_ok, mut has_prefix_tie, mut h_rows,
+            )?
+            row_idx = row_idx + 1u64
+            pos = pos + BLOCK_INDEX_ROW_LEN
+        }
+        while pos < c.len {
+            row_carry[row_fill] = c[pos]
+            row_fill = row_fill + 1u64
+            pos = pos + 1u64
+        }
+        at = at + take
+    }
+    if row_fill != 0u64 || row_idx != bc { fail Error.Corrupt }
+    sst_check_fanout_prefix(fan, counts)?
+
+    // 3. Fence pool ([u32 flen][key bytes], plus any trailing padding already permitted by slice validation).
+    let h_fences: SstPairDigest = sst_pair_digest_new()
+    let fcmp: StreamFenceCmp = stream_fence_cmp_new()
+    let fences_seen: u64 = 0u64
+    let cur_fence_off: u64 = 0u64
+    let skip_rem: u64 = 0u64
+    let fhdr: [u8; 4] = [0u8; 4]
+    let fhdr_fill: u64 = 0u64
+    let cur_flen: u64 = 0u64
+    let fpfx: [u8; 8] = [0u8; 8]
+    let fpfx_fill: u64 = 0u64
+    let fpfx_need: u64 = 0u64
+    at = 0u64
+    while at < fence_pool_len {
+        let rem: u64 = fence_pool_len - at
+        let take: u64 = if rem < step { rem } else { step }
+        sst_read_hashed_chunk(b, fence_base + at, take, full, mut meta_hasher, mut seal, mut buf)?
+        if canon_ok && (fences_seen < bc || (has_prefix_tie && skip_rem > 0u64)) {
+            let c: [u8] = buf.view_of()
+            let pos: u64 = 0u64
+            while canon_ok && (fences_seen < bc || (has_prefix_tie && skip_rem > 0u64)) && pos < c.len {
+                if skip_rem > 0u64 {
+                    let avail: u64 = c.len - pos
+                    let s: u64 = if avail < skip_rem { avail } else { skip_rem }
+                    if has_prefix_tie && !stream_fence_cmp_feed(mut fcmp, c[pos..pos + s], m.has_split_key) {
+                        canon_ok = false
+                        break
+                    }
+                    pos = pos + s
+                    skip_rem = skip_rem - s
+                } else if fhdr_fill < 4u64 {
+                    if fhdr_fill == 0u64 && c.len - pos >= 4u64 {
+                        cur_flen = std.bytes.load_u32_le(c, pos).to_u64()
+                        pos = pos + 4u64
+                        fhdr_fill = 4u64
+                    } else {
+                        let need: u64 = 4u64 - fhdr_fill
+                        let avail: u64 = c.len - pos
+                        let s: u64 = if avail < need { avail } else { need }
+                        for k: u64 in 0u64..s { fhdr[fhdr_fill + k] = c[pos + k] }
+                        fhdr_fill = fhdr_fill + s
+                        pos = pos + s
+                        if fhdr_fill < 4u64 { break }
+                        cur_flen = std.bytes.load_u32_le(fhdr, 0u64).to_u64()
+                    }
+                    if !fits_to(fence_pool_len, cur_fence_off, 4u64) || !fits_to(fence_pool_len, cur_fence_off + 4u64, cur_flen) {
+                        canon_ok = false
+                        break
+                    }
+                    // MAX_KEY_LEN < PREAD_META_CHUNK, so builder-written fences stay single-pass;
+                    // oversized crafted fences defer to the chunked fallback after meta_crc.
+                    if has_prefix_tie && cur_flen > PREAD_META_CHUNK {
+                        canon_ok = false
+                        break
+                    }
+                    fpfx_need = if cur_flen < 8u64 { cur_flen } else { 8u64 }
+                    fpfx_fill = 0u64
+                    if fpfx_need == 0u64 {
+                        if has_prefix_tie && !stream_fence_cmp_begin(mut fcmp, 0u64, 0u64, b"", m.has_split_key) {
+                            canon_ok = false
+                            break
+                        }
+                        sst_pair_digest_push(mut h_fences, cur_fence_off, 0u64)
+                        fences_seen = fences_seen + 1u64
+                        cur_fence_off = cur_fence_off + 4u64
+                        fhdr_fill = 0u64
+                    }
+                } else {
+                    let fp: u64 = 0u64
+                    let inline_pfx: bool = fpfx_fill == 0u64 && c.len - pos >= fpfx_need
+                    let pfx_start: u64 = pos
+                    if inline_pfx {
+                        fp = key_prefix_be_at(c, pos, fpfx_need)
+                        pos = pos + fpfx_need
+                    } else {
+                        let need: u64 = fpfx_need - fpfx_fill
+                        let avail: u64 = c.len - pos
+                        let s: u64 = if avail < need { avail } else { need }
+                        for k: u64 in 0u64..s { fpfx[fpfx_fill + k] = c[pos + k] }
+                        fpfx_fill = fpfx_fill + s
+                        pos = pos + s
+                        if fpfx_fill < fpfx_need { break }
+                        fp = key_prefix_be_at(fpfx, 0u64, fpfx_need)
+                    }
+                    if has_prefix_tie {
+                        let pfx_s: [u8] = if inline_pfx { c[pfx_start..pos] } else { fpfx[0u64..fpfx_need] }
+                        if !stream_fence_cmp_begin(mut fcmp, fp, cur_flen, pfx_s, m.has_split_key) {
+                            canon_ok = false
+                            break
+                        }
+                    }
+                    sst_pair_digest_push(mut h_fences, cur_fence_off, fp)
+                    fences_seen = fences_seen + 1u64
+                    cur_fence_off = cur_fence_off + 4u64 + cur_flen
+                    skip_rem = cur_flen - fpfx_need
+                    fhdr_fill = 0u64
+                    fpfx_fill = 0u64
+                }
+            }
+        }
+        at = at + take
+    }
+
+    if meta_hasher.finish() != m.meta_crc { fail Error.Corrupt }
+    if canon_ok && fences_seen == bc && (!has_prefix_tie || (skip_rem == 0u64 && !fcmp.active)) && std.crypto.ct_eq(sst_pair_digest_finish(mut h_rows), sst_pair_digest_finish(mut h_fences)) {
+        return
+    }
+    sst_verify_index_fences_fallback(b, m, rows_base, fence_base, fence_pool_len, step, mut buf)?
+}
+
+@derive(Copy)
+priv enum MetaRetain { Drop, Keep }
+
+/// Validates a `Pread` table's footer, `meta_crc`, structural index, and (in `Full` mode) whole-file
+/// `BLAKE3` seal in one sequential pass. When `retain` is `.Keep` and the full
+/// `[filter_off .. footer_off)` tail fits within `stream_bound`, keeps those verified bytes in
+/// `meta_out` with no second read; otherwise indexes up to `stream_bound` reuse one buffer and
+/// larger indexes stream in `chunk_size` slices so scratch stays bounded and bytes are never read
+/// twice (for `SstBuilder`'s canonical fence layout).
+priv fn sst_validate_pread_into(
+    b: TableBacking, verify: VerifyMode, stream_bound: u64, chunk_size: u64,
+    retain: MetaRetain, mut meta_out: std.bytes.Bytes,
+) -> TableMeta needs { std.sys.Fs } fails { Error } {
+    meta_out.clear()
+    errdefer meta_out.clear()
+    let file_len: u64 = backing_len(b)
+    if file_len < SST_FOOTER_LEN { fail Error.Corrupt }
+    let footer_off: u64 = footer_off_of(file_len)
+    let fbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SST_FOOTER_LEN)
+    backing_read_exact(b, footer_off, SST_FOOTER_LEN, mut fbuf)?
+    let m: TableMeta = sst_parse_footer_slice(fbuf.view_of(), file_len)?
+    let full: bool = verify is VerifyMode.Full
+    let seal: std.hash.Blake3 = if full { std.hash.Blake3.derive_key(SST_SEAL_DOMAIN) } else { std.hash.Blake3.new() }
+    if m.block_count == 0u32 {
+        if xxh64(b"") != m.meta_crc { fail Error.Corrupt }
+        if full {
+            seal.update(fbuf.view_range(0u64, SST_FOOTER_SEAL_AT))
+            if !std.crypto.ct_eq(seal.finish(), m.seal) { fail Error.Corrupt }
+        }
+        return m
+    }
+    let step: u64 = if chunk_size == 0u64 { 1u64 } else { chunk_size }
+    let index_len: u64 = footer_off - m.index_off
+    let filter_len: u64 = m.index_off - m.filter_off
+    let meta_len: u64 = footer_off - m.filter_off
+    let keep_meta: bool = (retain is .Keep) && meta_len <= stream_bound
+    let stream_index: bool = index_len > stream_bound
+    let max_scan: u64 = if full { footer_off } else { meta_len }
+    let base_cap: u64 = if max_scan < step { max_scan } else { step }
+    let buf_cap: u64 = if keep_meta {
+        if full { if m.filter_off < step { m.filter_off } else { step } } else { 0 }
+    } else if !stream_index && index_len > base_cap {
+        index_len
+    } else {
+        base_cap
+    }
+    let buf: std.bytes.Bytes = if buf_cap == 0 { std.bytes.Bytes.new() } else { std.bytes.Bytes.with_capacity(buf_cap) }
+    if full {
+        let dat: u64 = 0u64
+        while dat < m.filter_off {
+            let rem: u64 = m.filter_off - dat
+            let take: u64 = if rem < step { rem } else { step }
+            backing_read_exact(b, dat, take, mut buf)?
+            seal.update(buf.view_of())
+            dat = dat + take
+        }
+    }
+    let meta_hasher: std.hash.Xxh64 = xxh64_new()
+    if keep_meta {
+        sst_read_hashed_chunk(b, m.filter_off, meta_len, full, mut meta_hasher, mut seal, mut meta_out)?
+        if meta_hasher.finish() != m.meta_crc { fail .Corrupt }
+        sst_verify_index_slice(meta_out.view_range(filter_len, meta_len), m)?
+    } else {
+        let fat: u64 = 0
+        while fat < filter_len {
+            let rem: u64 = filter_len - fat
+            let take: u64 = if rem < step { rem } else { step }
+            sst_read_hashed_chunk(b, m.filter_off + fat, take, full, mut meta_hasher, mut seal, mut buf)?
+            fat = fat + take
+        }
+        if stream_index {
+            sst_validate_pread_index_stream(b, m, footer_off, step, full, mut meta_hasher, mut seal, mut buf)?
+        } else {
+            sst_read_hashed_chunk(b, m.index_off, index_len, full, mut meta_hasher, mut seal, mut buf)?
+            if meta_hasher.finish() != m.meta_crc { fail .Corrupt }
+            sst_verify_index_slice(buf.view_of(), m)?
+        }
+    }
+    if full {
+        seal.update(fbuf.view_range(0u64, SST_FOOTER_SEAL_AT))
+        if !std.crypto.ct_eq(seal.finish(), m.seal) { fail Error.Corrupt }
+    }
+    m
+}
+
+priv fn sst_validate_backing_into(
+    b: TableBacking, verify: VerifyMode, retain: MetaRetain, mut meta_out: std.bytes.Bytes,
+) -> TableMeta needs { std.sys.Fs } fails { Error } {
+    meta_out.clear()
+    match b.kind {
+        .Mapped => return sst_validate_slice(b.map.view_of(), verify)?
+        .Mem => return sst_validate_slice(b.bytes.view_of(), verify)?
+        .Pread => ()
+    }
+    sst_validate_pread_into(b, verify, SST_STREAM_BOUND, PREAD_META_CHUNK, retain, mut meta_out)?
+}
+
+priv fn sst_validate_backing(b: TableBacking, verify: VerifyMode) -> TableMeta needs { std.sys.Fs } fails { Error } {
+    let unused: std.bytes.Bytes = std.bytes.Bytes.new()
+    sst_validate_backing_into(b, verify, .Drop, mut unused)?
+}

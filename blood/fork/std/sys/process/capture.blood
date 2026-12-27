@@ -1,0 +1,827 @@
+/// A child's captured output and its ending: draining both pipes, waiting on or reaping it, and
+/// the `PipeChild` stdin pipe that writes to a child while it runs.
+namespace std;
+
+priv linear struct PipeChildGuard {}
+priv fn PipeChildGuard.open() -> PipeChildGuard { PipeChildGuard {} }
+priv fn PipeChildGuard.close(move g: PipeChildGuard) { let PipeChildGuard {} = g; }
+
+/// A running child process with a writable `stdin` pipe (`std.sys.spawn_stdin`).
+/// Structurally linear via `guard` and `sigpipe` (which holds a scoped, reference-counted
+/// `SIG_IGN` while a POSIX `stdin` pipe is open): every handle must be consumed by
+/// `PipeChild.close(move c)`, `PipeChild.close_exit(move c)`, or `PipeChild.abort(move c)`,
+/// leaving zero leaked descriptors, lingering `SIGPIPE` overrides, or zombie processes.
+pub struct std.sys.PipeChild {
+    priv guard: PipeChildGuard,
+    priv child: std.sys.Child,
+    priv stdin: std.sys.PipeEnds,
+    priv nonblock_in: bool,
+    priv poller: std.Vec<std.sys.Poller>,
+    priv events: std.Vec<std.sys.PollEvent>,
+    priv scratch: buf<u8>,
+    priv program: str,
+    priv out_bytes: std.Vec<u8>,
+    priv err_bytes: std.Vec<u8>,
+    priv win: WinPipeChild,
+    priv sigpipe: std.Option<std.sys.SigpipeGuard>,
+}
+
+/// Spawns `cmd` in its own process group with a writable `stdin` pipe (`fd 0`) and returns a
+/// structurally linear `PipeChild`. Callers stream input via `PipeChild.write_all` and consume
+/// the handle via `PipeChild.close(move c)` or `PipeChild.abort(move c)`. On POSIX, the handle
+/// holds a scoped [[std.sys.SigpipeGuard]] acquired after spawn so broken writes fail with
+/// `IoKind.BrokenPipe` instead of ending the caller with `SIGPIPE`, without leaking `SIG_IGN`
+/// into the spawned child.
+pub fn std.sys.spawn_stdin(cmd: std.sys.Command) -> std.sys.PipeChild needs { std.sys.Process } fails { std.sys.IoError } {
+    if !std.sys.allows_native_spawn() {
+        fail std.sys.io(std.sys.IoKind.Denied, cmd.program)
+    };
+    if cmd.program.len == 0 {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    };
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, cmd.program)
+    };
+    if std.os.target() is .Windows {
+        let win: WinPipeChild = win_spawn_stdin(cmd)?;
+        return std.sys.PipeChild {
+            guard: PipeChildGuard.open(),
+            child: std.sys.Child {
+                actions: std.sys.SpawnActions { words: [0; 12] },
+                out: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+                err: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+                phase: std.sys.ChildPhase.Built,
+                budget: std.sys.RunBudget { started: 0u64, limit_ns: cmd.timeout_ns },
+            },
+            stdin: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+            nonblock_in: false,
+            poller: std.Vec.new(),
+            events: std.Vec.new(),
+            scratch: std.buf.new<u8>(),
+            program: cmd.program.clone(),
+            out_bytes: std.Vec.new(),
+            err_bytes: std.Vec.new(),
+            win,
+            sigpipe: .None,
+        }
+    };
+    provide { std.os.Libc, std.sys.ProcSys } {
+        validate_command(cmd)?;
+        let stdin: std.sys.PipeEnds = std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed };
+        let child: std.sys.Child = std.sys.Child {
+            actions: std.sys.SpawnActions { words: [0; 12] },
+            out: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+            err: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+            phase: std.sys.ChildPhase.Built,
+            budget: std.sys.RunBudget { started: std.rt.monotonic_ns(), limit_ns: cmd.timeout_ns },
+        };
+        let nonblock_in: bool = false;
+        let poller: std.Vec<std.sys.Poller> = std.Vec.new();
+        let events: std.Vec<std.sys.PollEvent> = std.Vec.new();
+        let scratch: buf<u8> = std.buf.new<u8>();
+        try {
+            pipe_into(mut stdin, cmd.program)?;
+            spawn_child(mut child, cmd, SpawnStdin.Pipe { raw: raw_of(stdin.read) }, SpawnGroup.OwnGroup)?;
+            close_read(mut stdin);
+            let out_fd: i32 = raw_of(child.out.read);
+            let err_fd: i32 = raw_of(child.err.read);
+            if out_fd >= 0 || err_fd >= 0 || cmd.timeout_ns > 0u64 {
+                let in_fd: i32 = raw_of(stdin.write);
+                try {
+                    std.os.fcntl_nonblocking(in_fd, true)?;
+                    if out_fd >= 0 { std.os.fcntl_nonblocking(out_fd, true)? };
+                    if err_fd >= 0 { std.os.fcntl_nonblocking(err_fd, true)? };
+                } catch {
+                    std.os.Errno { code } => fail std.sys.io_of(code, cmd.program),
+                };
+                provide { std.sys.Poll.Live } {
+                    let p: std.sys.Poller = std.sys.Poll.open()?;
+                    let reg_err: std.Option<std.sys.IoError> = try {
+                        std.sys.Poll.register(mut p, in_fd, std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Writable))?;
+                        if out_fd >= 0 {
+                            std.sys.Poll.register(mut p, out_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+                        };
+                        if err_fd >= 0 {
+                            std.sys.Poll.register(mut p, err_fd, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
+                        };
+                        std.Option.None
+                    } catch {
+                        std.sys.IoError { kind, path } => std.Option.Some { value: std.sys.io(kind, path) },
+                    };
+                    if reg_err is std.Option.Some { value } {
+                        let _ = try std.sys.Poll.close(mut p);
+                        fail value
+                    };
+                    poller.push(move p)
+                };
+                let zero_ev: std.sys.PollEvent = std.sys.PollEvent {
+                    token: std.sys.Token { raw: 0u64 },
+                    readable: false,
+                    writable: false,
+                    hangup: false,
+                    error: false,
+                };
+                events = std.Vec.filled<std.sys.PollEvent>(std.sys.POLL_BATCH, zero_ev);
+                events.clear();
+                if out_fd >= 0 || err_fd >= 0 {
+                    scratch = std.buf.filled<u8>(std.sys.READ_CHUNK, 0u8)
+                };
+                nonblock_in = true
+            }
+        } catch {
+            std.sys.IoError { kind, path } => {
+                pipe_close_poller_quiet(mut poller);
+                close_read(mut stdin);
+                close_write(mut stdin);
+                if child.phase is std.sys.ChildPhase.Spawned { pid } { kill_tree(pid, child.grouped) };
+                child.budget.limit_ns = 0u64;
+                let _ = abandon(mut child);
+                fail std.sys.io(kind, path)
+            },
+        };
+        let sigpipe: std.Option<std.sys.SigpipeGuard> =
+            io_acquire_sigpipe(mut poller, mut stdin, mut child, cmd.program)?
+        std.sys.PipeChild {
+            guard: PipeChildGuard.open(),
+            child,
+            stdin,
+            nonblock_in,
+            poller,
+            events,
+            scratch,
+            program: cmd.program.clone(),
+            out_bytes: std.Vec.new(),
+            err_bytes: std.Vec.new(),
+            win: win_pipe_child_empty(),
+            sigpipe,
+        }
+    }
+}
+
+/// Closes `c`'s `stdin` pipe, drains remaining captured `stdout`/`stderr`, and reaps the child.
+pub fn std.sys.PipeChild.close(move c: std.sys.PipeChild) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let std.sys.PipeChild {
+        guard, child, stdin, nonblock_in: _, poller, events: _, scratch: _,
+        program, out_bytes, err_bytes, win, sigpipe,
+    } = move c
+    PipeChildGuard.close(move guard)
+    defer io_restore_sigpipe(move sigpipe)
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    };
+    if std.os.target() is .Windows {
+        return win_pipe_close(mut win, program, mut out_bytes, mut err_bytes)?
+    };
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let started: u64 = child.budget.started;
+        let status: std.sys.Exit = pipe_close_posix_status(mut child, mut stdin, mut poller, program, mut out_bytes, mut err_bytes)?;
+        let now: u64 = std.rt.monotonic_ns();
+        let elapsed_ms: u64 = if now > started { (now - started) / 1000000u64 } else { 0u64 };
+        std.sys.Output {
+            status,
+            stdout: std.sys.decode_utf8_lossy(out_bytes),
+            stderr: std.sys.decode_utf8_lossy(err_bytes),
+            elapsed_ms,
+        }
+    }
+}
+
+/// Closes `c`'s `stdin` pipe, drains any captured streams, reaps the child, and returns its raw
+/// [[std.sys.Exit]] without decoding output to UTF-8.
+pub fn std.sys.PipeChild.close_exit(move c: std.sys.PipeChild) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    let std.sys.PipeChild {
+        guard, child, stdin, nonblock_in: _, poller, events: _, scratch: _,
+        program, out_bytes, err_bytes, win, sigpipe,
+    } = move c
+    PipeChildGuard.close(move guard)
+    defer io_restore_sigpipe(move sigpipe)
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    };
+    if std.os.target() is .Windows {
+        return win_pipe_close_exit(mut win, program, mut out_bytes, mut err_bytes)?
+    };
+    provide { std.os.Libc, std.sys.ProcSys } {
+        pipe_close_posix_status(mut child, mut stdin, mut poller, program, mut out_bytes, mut err_bytes)?
+    }
+}
+
+/// Immediately closes `c`'s pipes, kills its process group via `kill_tree`, and reaps it cleanly.
+pub fn std.sys.PipeChild.abort(move c: std.sys.PipeChild) needs { std.sys.Process } {
+    let std.sys.PipeChild { guard, child, stdin, poller, win, sigpipe, .. } = move c
+    PipeChildGuard.close(move guard)
+    defer io_restore_sigpipe(move sigpipe)
+    if std.os.target() is .Wasm {
+        return ()
+    };
+    if std.os.target() is .Windows {
+        win_pipe_abort(mut win);
+        return
+    };
+    provide { std.os.Libc, std.sys.ProcSys } {
+        pipe_close_poller_quiet(mut poller);
+        close_write(mut stdin);
+        close_read(mut stdin);
+        child.budget.limit_ns = 0u64;
+        kill_child_phase(mut child);
+        let _ = abandon(mut child)
+    }
+}
+
+priv fn empty_child(limit_ns: u64, started: u64) -> std.sys.Child {
+    std.sys.Child {
+        actions: std.sys.SpawnActions { words: [0; 12] },
+        out: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+        err: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+        phase: std.sys.ChildPhase.Built,
+        budget: std.sys.RunBudget { started, limit_ns },
+    }
+}
+
+priv fn raw_cmd_empty(cmd: std.sys.RawCommand) -> bool {
+    cmd.argv.len() == 0u64 || cmd.argv[0u64].len() == 0u64
+}
+
+/// Rejects ill-formed UTF-8 in `cmd.argv` before Windows lowers `RawCommand` through
+/// `command_of_raw` (which wraps raw bytes via unchecked UTF-8 for POSIX).
+priv fn validate_raw_utf8_for_windows(cmd: std.sys.RawCommand, label: str) fails { std.sys.IoError } {
+    for k in 0u64..cmd.argv.len() {
+        try {
+            std.bytes.validate_utf8(cmd.argv[k].view_of())?
+        } catch {
+            std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, label),
+        }
+    }
+}
+
+priv fn spawn_stdin_mode_nonpipe(mode: std.sys.StdinMode, label: str) -> SpawnStdin fails { std.sys.IoError } {
+    match mode {
+        std.sys.StdinMode.Inherit => SpawnStdin.Inherit,
+        std.sys.StdinMode.Null => SpawnStdin.Null,
+        std.sys.StdinMode.Pipe => fail std.sys.io(std.sys.IoKind.Invalid, label),
+    }
+}
+
+/// Spawns raw-byte command `cmd` with a writable `stdin` pipe according to `opts`.
+/// Requires `opts.stdin is StdinMode.Pipe` and forbids `Stream.Capture` on `stdout` and `stderr`
+/// as well as `opts.detached` (failing `IoKind.Invalid`). On POSIX, holds a scoped
+/// [[std.sys.SigpipeGuard]] acquired after spawn so broken writes fail with `IoKind.BrokenPipe`
+/// instead of ending the caller with `SIGPIPE`. Fails `IoKind.Denied` when the active `Process`
+/// layer disallows native spawning.
+pub fn std.sys.spawn_stdin_raw(cmd: std.sys.RawCommand, opts: std.sys.SpawnOptions) -> std.sys.PipeChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let label: str = raw_program_label(cmd);
+    if !std.sys.allows_native_spawn() {
+        fail std.sys.io(std.sys.IoKind.Denied, label)
+    };
+    if !(opts.stdin is std.sys.StdinMode.Pipe) || is_capture(opts.stdout) || is_capture(opts.stderr) || opts.detached {
+        fail std.sys.io(std.sys.IoKind.Invalid, label)
+    };
+    if raw_cmd_empty(cmd) {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    };
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, label)
+    };
+    if std.os.target() is .Windows {
+        validate_raw_utf8_for_windows(cmd, label)?
+    };
+    let c: std.sys.Command = command_of_raw(cmd);
+    c.stdout = opts.stdout.clone();
+    c.stderr = opts.stderr.clone();
+    if std.os.target() is .Windows {
+        let win: WinPipeChild = try {
+            win_spawn_stdin_raw(c, opts)?
+        } catch {
+            e => fail std.sys.slot_spawn_error(e),
+        };
+        return std.sys.PipeChild {
+            guard: PipeChildGuard.open(),
+            child: empty_child(0u64, 0u64),
+            stdin: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+            nonblock_in: false,
+            poller: std.Vec.new(),
+            events: std.Vec.new(),
+            scratch: std.buf.new<u8>(),
+            program: label,
+            out_bytes: std.Vec.new(),
+            err_bytes: std.Vec.new(),
+            win,
+            sigpipe: .None,
+        }
+    };
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let stdin: std.sys.PipeEnds = std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed };
+        let child: std.sys.Child = empty_child(0u64, std.rt.monotonic_ns());
+        let group: SpawnGroup = SpawnGroup.Raw { own_group: opts.own_group, reset_sigpipe: opts.reset_sigpipe };
+        try {
+            validate_command(c)?;
+            pipe_into(mut stdin, c.program)?;
+            spawn_child(mut child, c, SpawnStdin.Pipe { raw: raw_of(stdin.read) }, group)?;
+            close_read(mut stdin);
+        } catch {
+            e => {
+                close_read(mut stdin);
+                close_write(mut stdin);
+                if child.phase is std.sys.ChildPhase.Spawned { pid } { kill_tree(pid, child.grouped) };
+                child.budget.limit_ns = 0u64;
+                let _ = abandon(mut child);
+                fail std.sys.slot_spawn_error(e)
+            },
+        };
+        let poller: std.Vec<std.sys.Poller> = std.Vec.new()
+        let sigpipe: std.Option<std.sys.SigpipeGuard> =
+            io_acquire_sigpipe(mut poller, mut stdin, mut child, label)?
+        std.sys.PipeChild {
+            guard: PipeChildGuard.open(),
+            child,
+            stdin,
+            nonblock_in: false,
+            poller,
+            events: std.Vec.new(),
+            scratch: std.buf.new<u8>(),
+            program: label,
+            out_bytes: std.Vec.new(),
+            err_bytes: std.Vec.new(),
+            win: win_pipe_child_empty(),
+            sigpipe,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `IoChild` (`spawn_io`): full-duplex streaming child with bounded waits
+// ---------------------------------------------------------------------------
+
+/// Slice duration (20 ms) used to re-check `std.rt.cancel_scope_state()` while waiting inside a
+/// live cancellation scope (matching `CANCEL_POLL_SLICE_NS` in `std/sys/poll.blood`).
+priv const IO_CANCEL_SLICE_NS: u64 = 20_000_000u64
+
+/// A running child process with independent, full-duplex `stdin`, `stdout`, and `stderr` pipes
+/// ([[std.sys.spawn_io]]).
+///
+/// Structurally linear via `guard` (`PipeChildGuard`) and `sigpipe` (which holds a scoped,
+/// reference-counted `SIG_IGN` while a POSIX `stdin` pipe is open): every handle must be consumed
+/// by [[std.sys.IoChild.close]], [[std.sys.IoChild.close_exit]], [[std.sys.IoChild.wait]],
+/// [[std.sys.IoChild.abort]], [[std.sys.IoChild.abort_if_cancelled]], or [[std.sys.IoChild.detach]],
+/// leaving zero leaked parent descriptors or lingering `SIGPIPE` overrides (and zero zombies
+/// except when intentionally disowned via `detach` while the parent stays alive).
+pub struct std.sys.IoChild {
+    priv guard: PipeChildGuard,
+    priv child: std.sys.Child,
+    priv stdin: std.sys.PipeEnds,
+    priv poller: std.Vec<std.sys.Poller>,
+    priv events: std.Vec<std.sys.PollEvent>,
+    priv scratch: buf<u8>,
+    priv program: str,
+    priv out_bytes: std.Vec<u8>,
+    priv err_bytes: std.Vec<u8>,
+    priv win: WinPipeChild,
+    priv sigpipe: std.Option<std.sys.SigpipeGuard>,
+    priv exit_waiter: ProcExitWaitState,
+}
+
+/// Default full-duplex options for [[std.sys.spawn_io]]: piped `stdin`, separately captured
+/// `stdout` and `stderr`, the child placed in its own process group (`own_group = true`), and
+/// `SIGPIPE` reset to default in the child (`reset_sigpipe = true`).
+pub fn std.sys.SpawnOptions.piped() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+}
+
+/// Spawns `cmd` for full-duplex streaming I/O according to `options` (honoring `cmd.cwd`,
+/// `cmd.env`, `cmd.timeout_ns`, and `cmd.raw_win_args`; `options.stdout` and `options.stderr`
+/// override `cmd`'s streams, supporting separate `Stream.Capture` pipes or `Stream.MergeStdout`).
+/// Set `options.detached = true` and consume the handle with [[std.sys.IoChild.detach]] to start a
+/// child in its own session/process group that can outlive the launcher.
+///
+/// Every parent pipe end is created close-on-exec (`FD_CLOEXEC`) and non-blocking on POSIX, and
+/// child pipe ends are closed in the parent immediately after spawn. If any pipe creation, setup,
+/// or spawn step fails, all already-opened descriptors are closed (and a started child is killed
+/// and reaped) before failing. When `options.stdin` is `StdinMode.Pipe` on POSIX, `IoChild` holds
+/// a scoped [[std.sys.SigpipeGuard]] acquired after spawn so broken writes fail with
+/// `IoKind.BrokenPipe` instead of killing the caller with `SIGPIPE`; [[std.sys.WatchedSpawn]]
+/// resets `SIGPIPE` to `SIG_DFL` in children while an owning guard is live so unrelated spawns
+/// never inherit the temporary `SIG_IGN` (preserving an already-ignored parent `SIGPIPE` unless
+/// `options.reset_sigpipe` is `true`). Fails `IoKind.Denied` when the active
+/// [[std.sys.Process]] layer does not authorize native spawning.
+pub fn std.sys.spawn_io(cmd: std.sys.Command, options: std.sys.SpawnOptions) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    if !std.sys.allows_native_spawn() {
+        fail std.sys.io(std.sys.IoKind.Denied, cmd.program)
+    }
+    if cmd.program.len == 0 {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, cmd.program)
+    }
+    let launched: std.sys.Command = std.sys.Command {
+        program: cmd.program.clone(),
+        args: cmd.args.clone(),
+        cwd: cmd.cwd.clone(),
+        env: cmd.env.clone(),
+        stdout: options.stdout.clone(),
+        stderr: options.stderr.clone(),
+        timeout_ns: cmd.timeout_ns,
+        raw_win_args: cmd.raw_win_args.clone(),
+    }
+    if std.os.target() is .Windows {
+        let win: WinPipeChild = win_spawn_io(launched, options)?
+        return std.sys.IoChild {
+            guard: PipeChildGuard.open(),
+            child: empty_child(cmd.timeout_ns, 0u64),
+            stdin: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+            poller: std.Vec.new(),
+            events: std.Vec.new(),
+            scratch: std.buf.new<u8>(),
+            program: cmd.program.clone(),
+            out_bytes: std.Vec.new(),
+            err_bytes: std.Vec.new(),
+            win,
+            sigpipe: std.Option.None,
+            exit_waiter: .Unopened,
+        }
+    }
+    let child: std.sys.Child = empty_child(cmd.timeout_ns, std.rt.monotonic_ns())
+    let stdin: std.sys.PipeEnds = std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed }
+    let poller: std.Vec<std.sys.Poller> = std.Vec.new()
+    let events: std.Vec<std.sys.PollEvent> = std.Vec.new()
+    let scratch: buf<u8> = std.buf.new<u8>()
+    let sigpipe: std.Option<std.sys.SigpipeGuard> = provide { std.os.Libc, std.sys.ProcSys } {
+        io_spawn_posix_setup(
+            launched, options, mut child, mut stdin, mut poller, mut events, mut scratch,
+        )?
+        io_acquire_sigpipe(mut poller, mut stdin, mut child, cmd.program)?
+    }
+    std.sys.IoChild {
+        guard: PipeChildGuard.open(),
+        child,
+        stdin,
+        poller,
+        events,
+        scratch,
+        program: cmd.program.clone(),
+        out_bytes: std.Vec.new(),
+        err_bytes: std.Vec.new(),
+        win: win_pipe_child_empty(),
+        sigpipe,
+        exit_waiter: .Unopened,
+    }
+}
+
+/// The OS process ID of `c` while running, or `0` once reaped.
+pub fn std.sys.IoChild.pid(c: std.sys.IoChild) -> u32 {
+    if std.os.target() is .Windows {
+        if c.win.active && !c.win.child.reaped { c.win.child.pid } else { 0u32 }
+    } else {
+        match c.child.phase {
+            std.sys.ChildPhase.Spawned { pid } => if pid.value > 0 { pid.value.to_u32() } else { 0u32 },
+            _ => 0u32,
+        }
+    }
+}
+
+/// Streams all of `bytes` into `c`'s `stdin` pipe, interleaving non-blocking drains of any
+/// captured `stdout`/`stderr` pipes whenever `stdin` fills so bidirectional children never
+/// deadlock. Retries `EINTR`, fails `IoKind.BrokenPipe` when `stdin` is unpiped, closed, or the
+/// child closed its read end (without raising `SIGPIPE` on POSIX), fails `IoKind.TimedOut` when
+/// `cmd.timeout_ns` expires, and fails `EINTR` early if the calling task scope is cancelled.
+pub fn std.sys.IoChild.write_all(mut c: std.sys.IoChild, bytes: [u8]) fails { std.sys.IoError } {
+    if bytes.len == 0u64 { return }
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, c.program)
+    }
+    if std.os.target() is .Windows {
+        win_pipe_write_all(mut c.win, c.program, mut c.out_bytes, mut c.err_bytes, bytes)?
+        return
+    }
+    let in_fd: i32 = raw_of(c.stdin.write)
+    if in_fd < 0 {
+        fail std.sys.io(std.sys.IoKind.BrokenPipe, c.program)
+    }
+    provide { std.os.Libc } {
+        pipe_write_all_nonblock_posix(
+            in_fd, mut c.child, mut c.poller, mut c.events, mut c.scratch,
+            c.program, mut c.out_bytes, mut c.err_bytes, bytes, true,
+        )?
+    }
+}
+
+/// Performs a single non-blocking write attempt to `c`'s `stdin` pipe on POSIX, returning the
+/// number of bytes accepted (`0` when `bytes` is empty). Retries `EINTR`, fails
+/// `IoKind.WouldBlock` when the pipe buffer is full, and fails `IoKind.BrokenPipe` when `stdin` is
+/// unpiped, closed, or its reader exited. On Windows, writes up to one overlapped pipe chunk.
+pub fn std.sys.IoChild.write_some(mut c: std.sys.IoChild, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+    if bytes.len == 0u64 { return 0u64 }
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, c.program)
+    }
+    if std.os.target() is .Windows {
+        return win_pipe_write_some(mut c.win, c.program, mut c.out_bytes, mut c.err_bytes, bytes)?
+    }
+    let in_fd: i32 = raw_of(c.stdin.write)
+    if in_fd < 0 {
+        fail std.sys.io(std.sys.IoKind.BrokenPipe, c.program)
+    }
+    let tail: [u8] = bytes[0u64..std.os.io_end(0u64, bytes.len)]
+    provide { Arena, std.os.FdAtSys } {
+        loop {
+            let res: std.Result<u64, i32> = try {
+                let rc: i64 = std.os.FdAtSys.write(in_fd, tail)?
+                if rc <= 0 { std.Result.Err(std.os.EPIPE) } else { std.Result.Ok(rc.to_u64()) }
+            } catch {
+                std.os.Errno { code } => std.Result.Err(code),
+            }
+            match res {
+                std.Result.Ok(step) => break step,
+                std.Result.Err(code) => if code == std.os.EINTR {
+                    continue
+                } else {
+                    fail std.sys.io_of(code, c.program)
+                },
+            }
+        }
+    }
+}
+
+/// Closes `c`'s `stdin` write end to send EOF without waiting or closing `stdout`/`stderr`, and
+/// releases `c`'s scoped `SIGPIPE` guard. Safe to call more than once; subsequent non-empty writes
+/// fail with `IoKind.BrokenPipe`.
+pub fn std.sys.IoChild.close_stdin(mut c: std.sys.IoChild) needs { std.sys.Process } {
+    io_close_stdin(mut c.win, mut c.poller, mut c.stdin, mut c.sigpipe)
+}
+
+/// Reads once from `c`'s `stdout` pipe, appending raw bytes onto `into` (flushing any bytes
+/// already buffered during an earlier write or sibling read first). Returns `0` at EOF or when
+/// `stdout` was not captured. Drains any open `stderr` pipe while waiting to prevent deadlock.
+pub fn std.sys.IoChild.read_stdout_some(mut c: std.sys.IoChild, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+    io_read_stream(mut c.poller, mut c.child, mut c.win, mut c.out_bytes, mut c.err_bytes, mut c.scratch, c.program, PipeStream.Stdout, mut into, std.Option.None)?
+}
+
+/// Like [[std.sys.IoChild.read_stdout_some]], waiting at most `timeout_ns` (also bounded by
+/// `cmd.timeout_ns`). Zero polls once. Fails `IoKind.TimedOut` on timeout (leaving `into`
+/// unchanged and all pipes open), fails `EINTR` early if the calling task scope is cancelled, and
+/// returns `0` at EOF. When `stderr` is not open, delegates directly to [[std.sys.read_fd_within]].
+pub fn std.sys.IoChild.read_stdout_within(mut c: std.sys.IoChild, mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { std.sys.IoError } {
+    io_read_stream(mut c.poller, mut c.child, mut c.win, mut c.out_bytes, mut c.err_bytes, mut c.scratch, c.program, PipeStream.Stdout, mut into, std.Option.Some { value: timeout_ns })?
+}
+
+/// Reads once from `c`'s `stderr` pipe, appending raw bytes onto `into` (flushing any bytes
+/// already buffered first). Returns `0` at EOF or when `stderr` was not separately captured (for
+/// example when merged with `Stream.MergeStdout`). Drains any open `stdout` pipe while waiting.
+pub fn std.sys.IoChild.read_stderr_some(mut c: std.sys.IoChild, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+    io_read_stream(mut c.poller, mut c.child, mut c.win, mut c.out_bytes, mut c.err_bytes, mut c.scratch, c.program, PipeStream.Stderr, mut into, std.Option.None)?
+}
+
+/// Like [[std.sys.IoChild.read_stderr_some]], waiting at most `timeout_ns` (also bounded by
+/// `cmd.timeout_ns`). Zero polls once. Fails `IoKind.TimedOut` on timeout (leaving `into`
+/// unchanged and all pipes open), fails `EINTR` early if the calling task scope is cancelled, and
+/// returns `0` at EOF. When `stdout` is not open, delegates directly to [[std.sys.read_fd_within]].
+pub fn std.sys.IoChild.read_stderr_within(mut c: std.sys.IoChild, mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { std.sys.IoError } {
+    io_read_stream(mut c.poller, mut c.child, mut c.win, mut c.out_bytes, mut c.err_bytes, mut c.scratch, c.program, PipeStream.Stderr, mut into, std.Option.Some { value: timeout_ns })?
+}
+
+/// Polls whether `c` has exited without blocking and without closing `stdin`, `stdout`, or
+/// `stderr`. Returns `Some(exit)` once the child has exited (caching the exit status so repeated
+/// calls and the eventual consuming close return the same status), or `None` while still running.
+pub fn std.sys.IoChild.try_wait(mut c: std.sys.IoChild) -> std.Option<std.sys.Exit> fails { std.sys.IoError } {
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, c.program)
+    }
+    if std.os.target() is .Windows {
+        return win_pipe_try_wait(mut c.win)
+    }
+    provide { std.sys.ProcSys } {
+        io_try_wait_posix(mut c.child)?
+    }
+}
+
+/// Waits up to `timeout_ns` for `c` to exit while keeping `stdin` open and without consuming `c`.
+/// Drains any ready bytes from captured `stdout`/`stderr` pipes into `c`'s internal buffers so a
+/// child writing before exit cannot deadlock (subsequent reads and `close` return those bytes).
+/// Returns `Some(exit)` once exited, or `None` if still running after `timeout_ns` (or if the
+/// calling task scope is cancelled). Fails `IoKind.TimedOut` if `cmd.timeout_ns` expires.
+pub fn std.sys.IoChild.wait_within(mut c: std.sys.IoChild, timeout_ns: u64) -> std.Option<std.sys.Exit> fails { std.sys.IoError } {
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, c.program)
+    }
+    let now: u64 = std.rt.monotonic_ns()
+    let call_dl: std.Option<u64> = std.Option.Some { value: pipe_deadline_from(now, timeout_ns) }
+    if std.os.target() is .Windows {
+        return win_pipe_wait_within(mut c.win, c.program, mut c.out_bytes, mut c.err_bytes, call_dl, ReadDrain.Capture)?
+    }
+    provide { std.os.Libc, std.sys.ProcSys } {
+        io_wait_within_posix(
+            mut c.poller,
+            mut c.child,
+            mut c.out_bytes,
+            mut c.err_bytes,
+            mut c.scratch,
+            mut c.exit_waiter,
+            c.program,
+            call_dl,
+            false,
+        )?
+    }
+}
+
+/// Closes `c`'s `stdin` pipe, drains remaining captured `stdout`/`stderr`, reaps `c`, restores the
+/// scoped `SIGPIPE` guard, and returns [[std.sys.Output]].
+pub fn std.sys.IoChild.close(move c: std.sys.IoChild) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch: _, program, out_bytes, err_bytes, win, sigpipe, exit_waiter } = move c
+    PipeChildGuard.close(move guard)
+    defer io_restore_sigpipe(move sigpipe)
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    if std.os.target() is .Windows {
+        return win_pipe_close(mut win, program, mut out_bytes, mut err_bytes)?
+    }
+    provide { std.os.Libc, std.sys.ProcSys } {
+        proc_exit_waiter_close(mut exit_waiter)
+        let started: u64 = child.budget.started
+        let status: std.sys.Exit = pipe_close_posix_status(mut child, mut stdin, mut poller, program, mut out_bytes, mut err_bytes)?
+        let now: u64 = std.rt.monotonic_ns()
+        let elapsed_ms: u64 = if now > started { (now - started) / 1_000_000u64 } else { 0u64 }
+        std.sys.Output {
+            status,
+            stdout: std.sys.decode_utf8_lossy(out_bytes),
+            stderr: std.sys.decode_utf8_lossy(err_bytes),
+            elapsed_ms,
+        }
+    }
+}
+
+/// Closes `c`'s `stdin` pipe, drains remaining captured `stdout`/`stderr`, reaps `c`, restores the
+/// scoped `SIGPIPE` guard, and returns its raw [[std.sys.Exit]] without UTF-8 decoding.
+pub fn std.sys.IoChild.close_exit(move c: std.sys.IoChild) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch: _, program, out_bytes, err_bytes, win, sigpipe, exit_waiter } = move c
+    PipeChildGuard.close(move guard)
+    defer io_restore_sigpipe(move sigpipe)
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    if std.os.target() is .Windows {
+        return win_pipe_close_exit(mut win, program, mut out_bytes, mut err_bytes)?
+    }
+    provide { std.os.Libc, std.sys.ProcSys } {
+        proc_exit_waiter_close(mut exit_waiter)
+        pipe_close_posix_status(mut child, mut stdin, mut poller, program, mut out_bytes, mut err_bytes)?
+    }
+}
+
+/// Waits for `c` to exit while keeping `stdin` open (discarding unread captured `stdout`/`stderr`
+/// so the child cannot stall on a full pipe), then closes all pipes, restores the scoped `SIGPIPE`
+/// guard, and returns its [[std.sys.Exit]]. If `cmd.timeout_ns` expires or the calling task scope
+/// is cancelled, kills and reaps `c` before failing (`IoKind.TimedOut` or `EINTR`).
+pub fn std.sys.IoChild.wait(move c: std.sys.IoChild) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch, program, out_bytes, err_bytes, win, sigpipe, exit_waiter } = move c
+    PipeChildGuard.close(move guard)
+    defer io_restore_sigpipe(move sigpipe)
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    if std.os.target() is .Windows {
+        return win_pipe_wait(mut win, program, mut out_bytes, mut err_bytes)?
+    }
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let budget_dl: std.Option<u64> = pipe_effective_deadline(child.budget, std.Option.None)
+        let outcome: std.Result<std.Option<std.sys.Exit>, std.sys.IoError> = try {
+            std.Result.Ok(io_wait_within_posix(
+                mut poller,
+                mut child,
+                mut out_bytes,
+                mut err_bytes,
+                mut scratch,
+                mut exit_waiter,
+                program,
+                budget_dl,
+                true,
+            )?)
+        } catch {
+            e => std.Result.Err(e),
+        }
+        proc_exit_waiter_close(mut exit_waiter)
+        pipe_close_poller_quiet(mut poller)
+        close_write(mut stdin)
+        close_read(mut stdin)
+        match move outcome {
+            std.Result.Ok { value: std.Option.Some { value } } => {
+                let _ = abandon(mut child)
+                value
+            },
+            std.Result.Ok { value: std.Option.None } => {
+                child.budget.limit_ns = 0u64
+                kill_child_phase(mut child)
+                let _ = abandon(mut child)
+                if io_scope_cancelled() {
+                    fail std.sys.io_of(std.os.EINTR, program)
+                }
+                fail std.sys.io(std.sys.IoKind.TimedOut, program)
+            },
+            std.Result.Err { error: std.sys.IoError { kind, path } } => {
+                child.budget.limit_ns = 0u64
+                kill_child_phase(mut child)
+                let _ = abandon(mut child)
+                fail std.sys.io(kind, path)
+            },
+        }
+    }
+}
+
+/// Immediately closes all open pipes of `c`, kills its process group (when `own_group` was set) or
+/// process tree, reaps it cleanly, and restores the scoped `SIGPIPE` guard. If the leader was
+/// already reaped (for example via [[std.sys.IoChild.try_wait]] or [[std.sys.IoChild.wait_within]])
+/// while `own_group` was set and at least one descendant remained in the group at reap time,
+/// `abort` still signals `-pgid` (never the positive reaped leader pid) and clears `pgid` to
+/// terminate remaining group members still holding it (subject to the standard POSIX caveat if
+/// the last descendant exits before `abort` and the OS wraps PIDs). On Windows, a child launched
+/// with `SpawnOptions.detached = true` has no Job Object created for this handle, so `abort`
+/// terminates only the direct child process (not grandchildren, unlike POSIX `kill(-pid)`).
+pub fn std.sys.IoChild.abort(move c: std.sys.IoChild) needs { std.sys.Process } {
+    let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch: _, program: _, out_bytes: _, err_bytes: _, win, sigpipe, exit_waiter } = move c
+    PipeChildGuard.close(move guard)
+    defer io_restore_sigpipe(move sigpipe)
+    if std.os.target() is .Wasm {
+        return
+    }
+    if std.os.target() is .Windows {
+        win_pipe_abort(mut win)
+        return
+    }
+    provide { std.os.Libc, std.sys.ProcSys } {
+        proc_exit_waiter_close(mut exit_waiter)
+        io_abort_posix(mut poller, mut stdin, mut child)
+    }
+}
+
+/// Returned by [[std.sys.IoChild.detach]] when clearing `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on a
+/// Windows grouped handle fails, returning the untouched linear `child` alongside the `error` so
+/// the caller can call `abort`, `wait`, or retry without leaking the handle.
+pub struct std.sys.IoDetachError {
+    pub child: std.sys.IoChild,
+    pub error: std.sys.IoError,
+}
+
+/// Disowns the running child without killing or waiting on it, returning `Ok(pid)` with its OS
+/// process ID (or `0` if already reaped or on WASM).
+///
+/// Closes every parent-side pipe descriptor and poller, releases the scoped `SIGPIPE` guard, and
+/// stops enforcing `cmd.timeout_ns`. On POSIX, `detach` always returns `Ok` and does not call
+/// `waitpid`: once the caller process exits, PID 1 (or the nearest subreaper) adopts and reaps the
+/// child; while the caller remains alive, an exited direct child stays a zombie unless reaped
+/// separately. On Windows, launch with `SpawnOptions.detached = true` so no kill-on-close Job Object
+/// is created for this handle (note the child still inherits any enclosing Job Object the launcher
+/// itself belongs to). For Windows handles spawned with `own_group = true` and `detached = false`,
+/// `detach` clears `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` using a stack-allocated buffer before
+/// touching any pipe or handle; if that call fails, `detach` returns `Err(IoDetachError)` with the
+/// untouched `IoChild` so nothing is leaked or closed.
+pub fn std.sys.IoChild.detach(move c: std.sys.IoChild) -> std.Result<u32, std.sys.IoDetachError> needs { std.sys.Process } {
+    let owned: std.sys.IoChild = move c
+    if std.os.target() is .Windows {
+        let prep: std.Result<(), std.sys.IoError> = try win_pipe_prepare_detach(mut owned.win, owned.program)
+        if prep is std.Result.Err { error } {
+            return std.Result.Err { error: std.sys.IoDetachError { child: move owned, error } }
+        }
+    }
+    let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch: _, program: _, out_bytes: _, err_bytes: _, win, sigpipe, exit_waiter } = move owned
+    PipeChildGuard.close(move guard)
+    defer io_restore_sigpipe(move sigpipe)
+    if std.os.target() is .Wasm {
+        return std.Result.Ok { value: 0u32 }
+    }
+    if std.os.target() is .Windows {
+        return std.Result.Ok { value: win_pipe_detach(mut win) }
+    }
+    let pid: u32 = match child.phase {
+        std.sys.ChildPhase.Spawned { pid } => if pid.value > 0 { pid.value.to_u32() } else { 0u32 },
+        _ => 0u32,
+    }
+    provide { std.os.Libc, std.sys.ProcSys } {
+        proc_exit_waiter_close(mut exit_waiter)
+        pipe_close_poller_quiet(mut poller)
+        close_write(mut stdin)
+        close_read(mut stdin)
+        close_read(mut child.out)
+        close_read(mut child.err)
+        close_write(mut child.out)
+        close_write(mut child.err)
+        close_actions(mut child)
+    }
+    std.Result.Ok { value: pid }
+}
+
+/// Kill-on-cancel helper: if the calling task scope is cancelled, aborts and reaps `c` and returns
+/// `None`; otherwise returns `Some(c)` untouched.
+pub fn std.sys.IoChild.abort_if_cancelled(move c: std.sys.IoChild) -> std.Option<std.sys.IoChild> needs { std.sys.Process } {
+    if io_scope_cancelled() {
+        std.sys.IoChild.abort(move c)
+        std.Option.None
+    } else {
+        std.Option.Some { value: c }
+    }
+}

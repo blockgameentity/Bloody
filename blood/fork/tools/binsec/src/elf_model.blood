@@ -1,0 +1,470 @@
+/// ELF modeling (`PT_TLS`, CPUID latches, PLT stubs, abort traps) and aligned leak context.
+namespace blood_binsec;
+
+priv const FS_BASE: u64 = 536870912u64
+/// Scratch buffers in `scripts/*.ini` occupy `0x10000000..0x10030000`; keep TLS above `0x11000000`.
+priv const TLS_MIN_ADDR: u64 = 285212672u64
+priv const MIN_TLS_ZERO_SPAN: u64 = 8192u64
+pub const U64_MAX: u64 = 18446744073709551615u64
+
+pub struct ElfInputs {
+    pub phdrs: str,
+    pub shdrs: str,
+    pub nm: str,
+    pub nms: str,
+    pub plt: str,
+}
+
+priv fn has_elf_section(shdrs: str, want: str) -> bool {
+    for raw in std.text.lines(shdrs) {
+        let line = trim_ascii(raw)
+        if !line.starts_with("[") { continue }
+        let close = std.text.find(line, "]") ?? continue
+        let idx_part = trim_ascii(line[1..close].clone())
+        if idx_part.len() == 0 { continue }
+        let all_digits = true
+        for i in 0u64..idx_part.len() {
+            if !is_digit(idx_part.byte(i)) {
+                all_digits = false
+                break
+            }
+        }
+        if !all_digits { continue }
+        let rest = split_ws(line[close + 1..line.len()].clone())
+        if rest.len() > 0 && rest[0] == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_forbidden_plt_section(shdrs: str) -> bool {
+    has_elf_section(shdrs, ".plt.sec") || has_elf_section(shdrs, ".plt.got")
+}
+
+priv fn align_up_checked(val: u64, align: u64) -> Option<u64> {
+    if align == 0 { return .None }
+    let rem = val % align
+    if rem == 0 { return .Some(val) }
+    let add = align - rem
+    if U64_MAX - val < add { return .None }
+    .Some(val + add)
+}
+
+priv fn emit_tls_init(phdrs: str, bin_label: str, mut out: str) fails { DriverError } {
+    let zero_span = MIN_TLS_ZERO_SPAN
+    let has_tdata = false
+    let tls_start = 0u64
+    let tls_vaddr_raw = ""
+    let tls_filesz = 0u64
+
+    for raw in std.text.lines(phdrs) {
+        let cols = split_ws(raw)
+        if cols.len() >= 8 && cols[0] == "TLS" {
+            tls_vaddr_raw = cols[2].clone()
+            let vaddr = parse_c_uint(cols[2]) ?? fail .Runtime { message: "invalid TLS vaddr in $bin_label: ${cols[2]}" }
+            let filesz = parse_c_uint(cols[4]) ?? fail .Runtime { message: "invalid TLS filesz in $bin_label: ${cols[4]}" }
+            let memsz = parse_c_uint(cols[5]) ?? fail .Runtime { message: "invalid TLS memsz in $bin_label: ${cols[5]}" }
+            let align_raw = parse_c_uint(cols[7]) ?? fail .Runtime { message: "invalid TLS align in $bin_label: ${cols[7]}" }
+            let align = if align_raw == 0 { 1u64 } else { align_raw }
+            if (align & (align - 1)) != 0 {
+                fail .Runtime { message: "TLS alignment is not a power of 2: $align" }
+            }
+            if memsz < filesz {
+                fail .Runtime { message: "TLS memsz < filesz in $bin_label" }
+            }
+            if vaddr % align != 0 {
+                fail .Runtime { message: "unsupported nonzero TLS alignment residue in $bin_label" }
+            }
+            if FS_BASE % align != 0 {
+                fail .Runtime { message: "TLS alignment exceeds fs_base alignment: $align" }
+            }
+            let tls_span = align_up_checked(memsz, align) ?? fail .Runtime { message: "TLS span overflow in $bin_label" }
+            let rounded = align_up_checked(tls_span, 4096u64) ?? fail .Runtime { message: "TLS zero span overflow in $bin_label" }
+            zero_span = if rounded < MIN_TLS_ZERO_SPAN { MIN_TLS_ZERO_SPAN } else { rounded }
+            if tls_span >= FS_BASE || FS_BASE - tls_span <= TLS_MIN_ADDR {
+                fail .Runtime { message: "TLS region overlaps scratch buffer window" }
+            }
+            tls_start = FS_BASE - tls_span
+            if filesz > 0 {
+                has_tdata = true
+                tls_filesz = filesz
+            }
+            break
+        }
+    }
+
+    if zero_span >= FS_BASE || FS_BASE - zero_span <= TLS_MIN_ADDR {
+        fail .Runtime { message: "TLS zero window overlaps scratch buffer window" }
+    }
+    let zero_start = FS_BASE - zero_span
+    if has_tdata {
+        out.push("load sections .tdata from file\n")
+    }
+    out.push("@[0x${format_hex_u64(zero_start, 1)}, $zero_span] := 0\n")
+    if has_tdata {
+        out.push("@[0x${format_hex_u64(tls_start, 1)}, $tls_filesz] := @[$tls_vaddr_raw, $tls_filesz]\n")
+    }
+}
+
+priv fn is_data_sym_kind(k: str) -> bool {
+    k == "b" || k == "B" || k == "d" || k == "D"
+}
+
+priv fn is_code_sym_kind(k: str) -> bool {
+    k == "T" || k == "t" || k == "W" || k == "w"
+}
+
+priv fn is_abort_blood_sym(name: str) -> bool {
+    name.starts_with("__blood_trap_") ||
+        name.starts_with("__blood_panic") ||
+        name.starts_with("__blood_abort") ||
+        name.starts_with("__blood_arena_alloc")
+}
+
+priv fn parse_plt_header(line: str) -> Option<(str, str)> {
+    let cols = split_ws(line)
+    if cols.len() != 2 { return .None }
+    let label = cols[1].clone()
+    if !label.starts_with("<") || !label.ends_with("@plt>:") { return .None }
+    let sym = label[1..label.len() - 6].clone()
+    if sym.len() == 0 || sym.contains(">") { return .None }
+    let addr = cols[0].clone()
+    if addr.ends_with(":") {
+        addr = addr[0..addr.len() - 1].clone()
+    }
+    if !is_lower_hex(addr) { return .None }
+    .Some((addr, sym))
+}
+
+priv fn push_memcpy_stub(mut out: str, addr: str) {
+    out.push("replace 0x$addr (stub_dst, stub_src, stub_n) by\n")
+    out.push("  stub_i<64> := 0\n")
+    out.push("  while stub_i < stub_n do\n")
+    out.push("    @[stub_dst + stub_i] := @[stub_src + stub_i]\n")
+    out.push("    stub_i := stub_i + 1\n")
+    out.push("  end\n")
+    out.push("  return stub_dst\n")
+    out.push("end\n")
+}
+
+priv fn push_memset_stub(mut out: str, addr: str) {
+    out.push("replace 0x$addr (stub_dst, stub_val, stub_n) by\n")
+    out.push("  stub_i<64> := 0\n")
+    out.push("  while stub_i < stub_n do\n")
+    out.push("    @[stub_dst + stub_i] := stub_val{7..0}\n")
+    out.push("    stub_i := stub_i + 1\n")
+    out.push("  end\n")
+    out.push("  return stub_dst\n")
+    out.push("end\n")
+}
+
+priv fn push_memmove_stub(mut out: str, addr: str) {
+    out.push("replace 0x$addr (stub_dst, stub_src, stub_n) by\n")
+    out.push("  if stub_dst >u stub_src then\n")
+    out.push("    stub_i<64> := stub_n\n")
+    out.push("    while stub_i >u 0 do\n")
+    out.push("      stub_i := stub_i - 1\n")
+    out.push("      @[stub_dst + stub_i] := @[stub_src + stub_i]\n")
+    out.push("    end\n")
+    out.push("  else\n")
+    out.push("    stub_i<64> := 0\n")
+    out.push("    while stub_i <u stub_n do\n")
+    out.push("      @[stub_dst + stub_i] := @[stub_src + stub_i]\n")
+    out.push("      stub_i := stub_i + 1\n")
+    out.push("    end\n")
+    out.push("  end\n")
+    out.push("  return stub_dst\n")
+    out.push("end\n")
+}
+
+/// Pure generator for `env.ini` from `readelf`, `nm`, and `objdump` outputs.
+pub fn build_env_ini(inp: ElfInputs, bin_label: str) -> str fails { DriverError } {
+    if has_forbidden_plt_section(inp.shdrs) {
+        fail .Runtime { message: "unsupported ELF PLT section (.plt.sec or .plt.got) in $bin_label" }
+    }
+
+    let out = ""
+    emit_tls_init(inp.phdrs, bin_label, mut out)?
+    if has_elf_section(inp.shdrs, ".rodata") {
+        out.push("load sections .rodata from file\n")
+    }
+
+    // Latch every 1-byte `__blood_cpuid_*` probe to 1 (scalar path); fail closed on any other layout/size.
+    let saw_shani = false
+    let saw_aesni = false
+    let saw_pclmul = false
+    let nms_cpuid_addrs: Vec<u64> = []
+    for line in std.text.lines(inp.nms) {
+        let cols = split_ws(line)
+        if cols.len() == 0 { continue }
+        let last = cols[cols.len() - 1].clone()
+        if !last.starts_with("__blood_cpuid_") { continue }
+        if cols.len() != 4 || !is_lower_hex(cols[0]) || !is_lower_hex(cols[1]) || !is_data_sym_kind(cols[2]) {
+            fail .Runtime { message: "unsupported __blood_cpuid_* symbol record in nm -nS: $line" }
+        }
+        let sz = parse_hex_u64(cols[1]) ?? 0u64
+        if sz != 1u64 {
+            fail .Runtime { message: "unexpected size for $last: ${cols[1]}" }
+        }
+        let addr = parse_hex_u64(cols[0]) ?? fail .Runtime { message: "invalid nm -nS address for $last: ${cols[0]}" }
+        if last == "__blood_cpuid_shani" {
+            saw_shani = true
+        } else if last == "__blood_cpuid_aesni" {
+            saw_aesni = true
+        } else if last == "__blood_cpuid_pclmul" {
+            saw_pclmul = true
+        }
+        nms_cpuid_addrs.push(addr)
+        out.push("@[0x${cols[0]}, 1] := 1\n")
+    }
+
+    let saw_sha256_dispatch = false
+    let saw_aesni_dispatch = false
+    let saw_pclmul_dispatch = false
+    let trap_count = 0u64
+    let aborts: Vec<u64> = []
+    let nm_cpuid_addrs: Vec<u64> = []
+    for line in std.text.lines(inp.nm) {
+        let cols = split_ws(line)
+        if cols.len() == 0 { continue }
+        let last = cols[cols.len() - 1].clone()
+        if last.starts_with("__blood_cpuid_") {
+            if cols.len() != 3 || !is_lower_hex(cols[0]) || !is_data_sym_kind(cols[1]) {
+                fail .Runtime { message: "unsupported __blood_cpuid_* symbol record in nm -n: $line" }
+            }
+            let addr = parse_hex_u64(cols[0]) ?? fail .Runtime { message: "invalid nm -n address for $last: ${cols[0]}" }
+            nm_cpuid_addrs.push(addr)
+            continue
+        }
+        if cols.len() == 3 && is_lower_hex(cols[0]) && is_code_sym_kind(cols[1]) {
+            if last == "__blood_sha256_dispatch" {
+                saw_sha256_dispatch = true
+            } else if last == "__blood_has_aesni" || last == "__blood_try_aes_ctr" {
+                saw_aesni_dispatch = true
+            } else if last == "__blood_has_pclmul" || last == "__blood_probe_pclmul"
+                || last == "__blood_try_ghash" || last == "__blood_try_ghash_pows"
+            {
+                saw_pclmul_dispatch = true
+            }
+            if is_abort_blood_sym(last) {
+                let addr = parse_hex_u64(cols[0]) ?? fail .Runtime { message: "invalid nm address for $last: ${cols[0]}" }
+                aborts.push(addr)
+                if last.starts_with("__blood_trap_") {
+                    trap_count += 1
+                }
+            }
+        }
+    }
+
+    nm_cpuid_addrs.sort_u64()
+    nms_cpuid_addrs.sort_u64()
+    if nm_cpuid_addrs.len() != nms_cpuid_addrs.len() {
+        fail .Runtime { message: "__blood_cpuid_* count mismatch between nm -n and nm -nS" }
+    }
+    for i in 0u64..nm_cpuid_addrs.len() {
+        if nm_cpuid_addrs[i] != nms_cpuid_addrs[i] {
+            fail .Runtime { message: "__blood_cpuid_* address mismatch between nm -n and nm -nS" }
+        }
+    }
+    if saw_sha256_dispatch && !saw_shani {
+        fail .Runtime { message: "__blood_sha256_dispatch present without 1-byte __blood_cpuid_shani latch" }
+    }
+    if saw_aesni_dispatch && !saw_aesni {
+        fail .Runtime { message: "__blood_has_aesni/__blood_try_aes_ctr present without 1-byte __blood_cpuid_aesni latch" }
+    }
+    if saw_pclmul_dispatch && !saw_pclmul {
+        let msg = "__blood_has_pclmul/__blood_probe_pclmul/__blood_try_ghash"
+        msg.push("/__blood_try_ghash_pows present without 1-byte __blood_cpuid_pclmul latch")
+        fail .Runtime { message: msg }
+    }
+    if trap_count == 0 {
+        fail .Runtime { message: "no __blood_trap_* handlers found in $bin_label" }
+    }
+
+    let memcpy_addr = ""
+    let memset_addr = ""
+    let memmove_addr = ""
+    for line in std.text.lines(inp.plt) {
+        if parse_plt_header(line) is .Some((addr, sym)) {
+            if sym == "memcpy" {
+                if memcpy_addr.len() == 0 { memcpy_addr = addr }
+            } else if sym == "memset" {
+                if memset_addr.len() == 0 { memset_addr = addr }
+            } else if sym == "memmove" {
+                if memmove_addr.len() == 0 { memmove_addr = addr }
+            } else {
+                let v = parse_hex_u64(addr) ?? fail .Runtime { message: "invalid PLT address for $sym: $addr" }
+                aborts.push(v)
+            }
+        }
+    }
+
+    if memcpy_addr.len() > 0 { push_memcpy_stub(mut out, memcpy_addr) }
+    if memset_addr.len() > 0 { push_memset_stub(mut out, memset_addr) }
+    if memmove_addr.len() > 0 { push_memmove_stub(mut out, memmove_addr) }
+
+    aborts.sort_u64()
+    aborts.dedup()
+    if aborts.len() == 0 {
+        fail .Runtime { message: "empty abort list generated for $bin_label" }
+    }
+    out.push("abort at ")
+    for i in 0u64..aborts.len() {
+        if i > 0 { out.push(", ") }
+        out.push("0x${format_hex_u64(aborts[i], 16)}")
+    }
+    out.push("\n")
+    out
+}
+
+pub fn generate_env_ini(bin_path: str, ini_dir: str) -> (str, str)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { DriverError }
+{
+    let phdrs = run_capture(env_command("readelf", [], ["-lW", "--", bin_path.clone()]), "readelf -lW")?
+    require_exit_zero(phdrs, "readelf -lW")?
+    let shdrs = run_capture(env_command("readelf", [], ["-SW", "--", bin_path.clone()]), "readelf -SW")?
+    require_exit_zero(shdrs, "readelf -SW")?
+    let nm = run_capture(env_command("nm", [], ["-n", "--", bin_path.clone()]), "nm -n")?
+    require_exit_zero(nm, "nm -n")?
+    let nms = run_capture(env_command("nm", [], ["-nS", "--", bin_path.clone()]), "nm -nS")?
+    require_exit_zero(nms, "nm -nS")?
+    let plt = run_capture(env_command("objdump", [], ["-d", "-j", ".plt", "--", bin_path.clone()]), "objdump -d -j .plt")?
+    require_exit_zero(plt, "objdump -d -j .plt")?
+
+    let nm_text = nm.stdout.clone()
+    let env_text = build_env_ini(
+        ElfInputs {
+            phdrs: phdrs.stdout,
+            shdrs: shdrs.stdout,
+            nm: nm.stdout,
+            nms: nms.stdout,
+            plt: plt.stdout,
+        },
+        bin_path,
+    )?
+    write_text_atomic(std.path.join(ini_dir, "nm.txt"), nm_text)?
+    write_text_atomic(std.path.join(ini_dir, "env.ini"), env_text)?
+    (env_text, nm_text)
+}
+
+/// Extracts up to 5 unique failing instruction PCs from a BINSEC log, sorted ascending.
+pub fn extract_leak_pcs(log: str) -> Vec<u64> {
+    let pcs: Vec<u64> = []
+    for line in std.text.lines(log) {
+        if line.starts_with("[checkct:result] Instruction 0x") {
+            let cols = split_ws(line)
+            if cols.len() >= 4 && cols[3] == "has" {
+                if parse_prefixed_hex_u64(cols[2]) is .Some(pc) {
+                    pcs.push(pc)
+                }
+            }
+        } else if line.starts_with("[checkct:result] Secret-erasure check failure @ 0x") {
+            let cols = split_ws(line)
+            if cols.len() >= 6 {
+                if parse_prefixed_hex_u64(cols[5]) is .Some(pc) {
+                    pcs.push(pc)
+                }
+            }
+        }
+    }
+    pcs.sort_u64()
+    pcs.dedup()
+    if pcs.len() > 5 {
+        pcs.truncate(5)
+    }
+    pcs
+}
+
+pub fn find_enclosing_symbol(nm_text: str, pc: u64) -> Option<(u64, str)> {
+    let best_addr = 0u64
+    let best_name = ""
+    let found = false
+    for line in std.text.lines(nm_text) {
+        let cols = split_ws(line)
+        if cols.len() == 3 && is_lower_hex(cols[0]) && is_code_sym_kind(cols[1]) {
+            if parse_hex_u64(cols[0]) is .Some(addr) {
+                if addr <= pc && (!found || addr >= best_addr) {
+                    best_addr = addr
+                    best_name = cols[2].clone()
+                    found = true
+                }
+            }
+        }
+    }
+    if found { .Some((best_addr, best_name)) } else { .None }
+}
+
+pub fn format_objdump_window(od_text: str, pc: u64) -> str {
+    let target = format_hex_u64(pc, 1)
+    let insns: Vec<str> = []
+    let hit = 0u64
+    let has_hit = false
+    for line in std.text.lines(od_text) {
+        let trimmed = trim_ascii(line)
+        let colon = std.text.find(trimmed, ":") ?? continue
+        let addr = trimmed[0..colon].clone()
+        if !is_lower_hex(addr) { continue }
+        if addr == target {
+            hit = insns.len()
+            has_hit = true
+        }
+        insns.push(line.clone())
+    }
+    let out = ""
+    if has_hit {
+        let lo = if hit >= 2 { hit - 2 } else { 0u64 }
+        let hi_excl = if hit + 5 < insns.len() { hit + 5 } else { insns.len() }
+        for i in lo..hi_excl {
+            let mark = if i == hit { "=>" } else { "  " }
+            out.push("$mark${insns[i]}\n")
+        }
+    } else {
+        let hi_excl = if insns.len() < 6 { insns.len() } else { 6u64 }
+        for i in 0u64..hi_excl {
+            out.push("  ${insns[i]}\n")
+        }
+    }
+    out
+}
+
+priv fn disassemble_leak_pc(bin_path: str, nm_text: str, pc: u64, mut report: str)
+    needs { std.sys.Process }
+{
+    let pc_str = "0x${format_hex_u64(pc, 1)}"
+    let (start_addr, enc_name) = match find_enclosing_symbol(nm_text, pc) {
+        .Some((a, name)) => (a, name),
+        .None => (pc, "<unknown>"),
+    }
+    let stop_addr = if U64_MAX - pc < 24u64 { U64_MAX } else { pc + 24u64 }
+    report.push("--- leak at $pc_str (in $enc_name) ---\n")
+    let args: Vec<str> = [
+        "-d",
+        "--start-address=0x${format_hex_u64(start_addr, 1)}",
+        "--stop-address=0x${format_hex_u64(stop_addr, 1)}",
+        "--",
+        bin_path.clone(),
+    ]
+    let od = try {
+        std.sys.Process.run_status(env_command("objdump", [], args))?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Output { status: .Code { code: 1u8 }, stdout: "", stderr: "" },
+    }
+    let od_text = if od.status is .Code { code: 0u8 } { od.stdout } else { "" }
+    report.push(format_objdump_window(od_text, pc))
+}
+
+pub fn dump_leak_context(bin_path: str, nm_text: str, log: str, leak_file: str) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { DriverError }
+{
+    let pcs = extract_leak_pcs(log)
+    if pcs.len() == 0 { return "" }
+    let report = ""
+    for pc in pcs {
+        disassemble_leak_pc(bin_path, nm_text, pc, mut report)
+    }
+    write_text_atomic(leak_file, report)?
+    report
+}

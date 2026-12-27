@@ -1,0 +1,405 @@
+/// Unit tests for `Pool<T>`: configuration validation, LIFO reuse, idle TTL, `min_idle`,
+/// `max_lifetime_ns`, backwards clock safety, `release_if_healthy`, `discard`, `close` with live
+/// leases, linear `?Discard` resources with zero leaks, `Portable` compatibility, and concurrent
+/// `Shared<Mutex<Pool<T>>>` usage across worker threads.
+namespace pool
+
+priv linear struct Conn {
+    priv id: u64,
+}
+
+priv fn close_conn(move c: Conn, mut closed: Vec<u64>) {
+    let Conn { id } = move c
+    closed.push(id)
+}
+
+priv fn close_conn_vec(move cs: Vec<Conn>, mut closed: Vec<u64>) {
+    for c in move cs {
+        close_conn(move c, mut closed)
+    }
+}
+
+priv fn close_conn_opt(move opt: Option<Conn>, mut closed: Vec<u64>) {
+    match move opt {
+        .Some(c) => close_conn(move c, mut closed),
+        .None => (),
+    }
+}
+
+priv fn trap_value<T: ?Discard>() -> T {
+    assert false
+    trap_value<T>()
+}
+
+priv fn must_ok<T: ?Discard, E>(move r: Result<T, E>) -> T {
+    match move r {
+        .Ok(v) => move v,
+        .Err(_) => trap_value<T>(),
+    }
+}
+
+priv fn must_pool<T: ?Discard>(config: Config) -> Pool<T> {
+    must_ok<Pool<T>, Error>(try Pool.new<T>(config))
+}
+
+priv fn must_acquire<T: ?Discard>(mut p: Pool<T>, now_ns: u64) -> AcquireOutcome<T> {
+    must_ok<AcquireOutcome<T>, Error>(try p.acquire(now_ns))
+}
+
+priv fn must_create_u64(mut p: Pool<u64>, now_ns: u64) -> LeaseTicket {
+    match move must_acquire<u64>(mut p, now_ns) {
+        .Create { ticket } => move ticket,
+        .Reused { ticket, .. } => { p.discard(move ticket); trap_value<LeaseTicket>() },
+    }
+}
+
+priv fn must_reused_u64(mut p: Pool<u64>, now_ns: u64) -> (u64, LeaseTicket) {
+    match move must_acquire<u64>(mut p, now_ns) {
+        .Reused { value, ticket } => (value, move ticket),
+        .Create { ticket } => { p.discard(move ticket); trap_value<(u64, LeaseTicket)>() },
+    }
+}
+
+priv fn must_create_conn(mut p: Pool<Conn>, now_ns: u64, mut closed: Vec<u64>) -> LeaseTicket {
+    match move must_acquire<Conn>(mut p, now_ns) {
+        .Create { ticket } => move ticket,
+        .Reused { value, ticket } => { close_conn(move value, mut closed); p.discard(move ticket); trap_value<LeaseTicket>() },
+    }
+}
+
+priv fn assert_portable<T: ?Discard + std.Portable>() {}
+
+priv fn pool_worker(
+    sh: std.sync.Shared<std.sync.Mutex<Pool<u64>>>,
+    next_id: std.sync.Shared<std.sync.Atomic<u64>>,
+    iters: u64,
+) -> u64 {
+    let completed: u64 = 0
+    for i in 0..iters {
+        let got: Result<AcquireOutcome<u64>, Error> =
+            std.sync.Shared.with_mutex<Pool<u64>, Result<AcquireOutcome<u64>, Error>>(
+                sh,
+                |mut p: Pool<u64>| -> Result<AcquireOutcome<u64>, Error> { try p.acquire(i) },
+            )
+        match move got {
+            .Ok(outcome) => match move outcome {
+                .Reused { value, ticket } => {
+                    completed += 1
+                    let _ = std.sync.Shared.with_mutex<Pool<u64>, Option<u64>>(
+                        sh,
+                        |mut p: Pool<u64>| -> Option<u64> {
+                            p.release(move ticket, value + 1, i + 1)
+                        },
+                    )
+                },
+                .Create { ticket } => {
+                    completed += 1
+                    let id: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(
+                        next_id,
+                        |a: std.sync.Atomic<u64>| -> u64 {
+                            std.sync.Atomic.fetch_add<u64>(a, 1, std.sync.Ordering.Relaxed) + 1
+                        },
+                    )
+                    if i % 7 == 0 {
+                        std.sync.Shared.with_mutex<Pool<u64>, ()>(sh, |mut p: Pool<u64>| {
+                            p.discard(move ticket)
+                        })
+                    } else {
+                        let _ = std.sync.Shared.with_mutex<Pool<u64>, Option<u64>>(
+                            sh,
+                            |mut p: Pool<u64>| -> Option<u64> { p.release(move ticket, id, i + 1) },
+                        )
+                    }
+                },
+            },
+            .Err(err) => {
+                assert err == Error.Full
+            },
+        }
+    }
+    completed
+}
+
+test "Config validation accepts valid bounds and rejects invalid ones" {
+    assert (try Pool.new<u64>(Config { max_size: 0 })).is_err()
+    assert (try Pool.new<u64>(Config { max_size: 2, min_idle: 3 })).is_err()
+    let bad_zero: Error = match (try Pool.new<u64>(Config { max_size: 0 })) {
+        .Err(e) => e,
+        .Ok(_) => Error.Full,
+    }
+    assert bad_zero == Error.InvalidConfig
+    let bad_min: Error = match (try Pool.new<u64>(Config { max_size: 2, min_idle: 5 })) {
+        .Err(e) => e,
+        .Ok(_) => Error.Full,
+    }
+    assert bad_min == Error.InvalidConfig
+
+    let p1: Pool<u64> = must_pool<u64>(Config { max_size: 4, min_idle: 4 })
+    let p2: Pool<u64> = must_pool<u64>(Config { max_size: 1 })
+    assert p1.id() != 0 && p2.id() != 0 && p1.id() != p2.id()
+    assert p1.config().max_size == 4
+    assert p1.idle_deficit() == 4
+    assert !p1.is_closed()
+}
+
+test "Pool reuses idle items in LIFO order and tracks stats and Full" {
+    assert_portable<Pool<u64>>()
+    assert_portable<Pool<Conn>>()
+
+    let p: Pool<u64> = must_pool<u64>(Config { max_size: 2 })
+    let t1: LeaseTicket = must_create_u64(mut p, 10)
+    let t2: LeaseTicket = must_create_u64(mut p, 11)
+    let full_err: Error = match move (try p.acquire(12)) {
+        .Err(e) => e,
+        .Ok(out) => {
+            match move out {
+                .Create { ticket } => p.discard(move ticket),
+                .Reused { ticket, .. } => p.discard(move ticket),
+            }
+            Error.Closed
+        },
+    }
+    assert full_err == Error.Full
+    assert p.stats().in_use == 2 && p.stats().rejected_full == 1
+
+    assert p.release(move t1, 100, 20).is_none()
+    assert p.release(move t2, 200, 21).is_none()
+    assert p.stats().idle == 2 && p.stats().in_use == 0
+
+    // LIFO: 200 (returned most recently) comes out before 100.
+    let (v1, t3): (u64, LeaseTicket) = must_reused_u64(mut p, 25)
+    assert v1 == 200 && t3.created_at_ns() == 11 && t3.pool_id() == p.id()
+
+    let (v2, t4): (u64, LeaseTicket) = must_reused_u64(mut p, 26)
+    assert v2 == 100 && t4.created_at_ns() == 10
+
+    p.discard(move t3)
+    assert p.release_if_healthy(move t4, 100, false, 30) is .Some(100)
+    let st: Stats = p.stats()
+    assert st.idle == 0 && st.in_use == 0 && st.max_size == 2
+    assert st.hits == 2 && st.misses == 2 && st.invalidated == 2 && st.rejected_full == 1
+}
+
+test "Pool evicts idle TTL preserving min_idle and LIFO order, and always enforces max_lifetime" {
+    let p: Pool<u64> = must_pool<u64>(Config {
+        max_size: 4,
+        min_idle: 2,
+        idle_ttl_ns: 100,
+        max_lifetime_ns: 500,
+    })
+    let t1: LeaseTicket = must_create_u64(mut p, 0)
+    let t2: LeaseTicket = must_create_u64(mut p, 100)
+    let t3: LeaseTicket = must_create_u64(mut p, 200)
+    assert p.release(move t1, 1, 200).is_none()
+    assert p.release(move t2, 2, 210).is_none()
+    assert p.release(move t3, 3, 220).is_none()
+
+    // Backwards clock jump does not expire anything.
+    assert p.evict_expired(50).is_empty()
+    assert p.stats().idle == 3
+
+    // At t=350, all 3 are past idle_ttl_ns (100), none past max_lifetime_ns (500).
+    // min_idle = 2 keeps the two warmest (2 and 3) and evicts oldest (1).
+    let ev1: Vec<u64> = p.evict_expired(350)
+    assert ev1.len() == 1 && ev1[0] == 1
+    assert p.stats().idle == 2 && p.stats().evicted_idle == 1 && p.stats().evicted_lifetime == 0
+
+    // Warmest (3) is still popped first even though idle > ttl, because min_idle protects it.
+    let (got, tg): (u64, LeaseTicket) = must_reused_u64(mut p, 360)
+    assert got == 3
+    // Returning 3 past its max_lifetime_ns (created at 200, max 500 -> expires at 700).
+    assert p.release(move tg, 3, 700) is .Some(3)
+    assert p.stats().evicted_lifetime == 1
+
+    // Item 2 (created at 100) is past max_lifetime_ns at t=700, evicted even though idle < min_idle.
+    let ev2: Vec<u64> = p.evict_expired(700)
+    assert ev2.len() == 1 && ev2[0] == 2
+    assert p.stats().idle == 0 && p.stats().evicted_lifetime == 2
+    assert p.idle_deficit() == 2
+}
+
+test "Pool handles linear Conn across acquire, lazy TTL eviction, close while checked out, and into_idle" {
+    let closed: Vec<u64> = []
+    let p: Pool<Conn> = must_pool<Conn>(Config {
+        max_size: 2,
+        idle_ttl_ns: 50,
+    })
+
+    let t1: LeaseTicket = must_create_conn(mut p, 0, mut closed)
+    let t2: LeaseTicket = must_create_conn(mut p, 10, mut closed)
+    close_conn_opt(move p.release(move t1, Conn { id: 1 }, 20), mut closed)
+    assert closed.is_empty()
+
+    // Acquire at t=100 lazily retires Conn(1) instead of returning it stale.
+    let t3: LeaseTicket = must_create_conn(mut p, 100, mut closed)
+    assert p.retired_len() == 1 && p.stats().evicted_idle == 1
+    close_conn_opt(move p.release(move t3, Conn { id: 3 }, 105), mut closed)
+
+    // Close while t2 is still checked out; returns both retired Conn(1) and idle Conn(3).
+    close_conn_vec(move p.close(), mut closed)
+    assert p.is_closed()
+    assert p.idle_deficit() == 0
+    assert p.stats().idle == 0 && p.stats().in_use == 1 && p.retired_len() == 0
+    assert closed.len() == 2
+
+    // Subsequent acquire fails Closed.
+    let closed_err: Error = match move (try p.acquire(110)) {
+        .Err(e) => e,
+        .Ok(out) => {
+            match move out {
+                .Create { ticket } => p.discard(move ticket),
+                .Reused { value, ticket } => { close_conn(move value, mut closed); p.discard(move ticket) },
+            }
+            Error.Full
+        },
+    }
+    assert closed_err == Error.Closed
+
+    // Release t2 after close returns .Some(Conn(2)) and drains in_use to 0.
+    close_conn_opt(move p.release(move t2, Conn { id: 2 }, 120), mut closed)
+    assert p.stats().in_use == 0
+    assert closed.len() == 3
+
+    // Consume linear Pool<Conn> cleanly.
+    close_conn_vec(move p.into_idle(), mut closed)
+    assert closed.len() == 3
+}
+
+test "Pool skips lifetime-expired entries, trims min_idle lazily, and works with linear Shared<Mutex>" {
+    // Skip a lifetime-expired top entry and reuse a younger entry underneath it.
+    let p: Pool<u64> = must_pool<u64>(Config { max_size: 3, max_lifetime_ns: 100 })
+    let t_old: LeaseTicket = must_create_u64(mut p, 0)
+    let t_new: LeaseTicket = must_create_u64(mut p, 80)
+    // Release younger first, then older so older sits on top of the LIFO stack.
+    assert p.release(move t_new, 2, 85).is_none()
+    assert p.release(move t_old, 1, 90).is_none()
+    // At t=120, older (created at 0) is lifetime-expired; younger (created at 80) is still valid.
+    let (v, tg): (u64, LeaseTicket) = must_reused_u64(mut p, 120)
+    assert v == 2 && p.stats().evicted_lifetime == 1 && p.retired_len() == 1
+    let drained: Vec<u64> = p.drain_retired()
+    assert drained.len() == 1 && drained[0] == 1 && p.retired_len() == 0
+    assert p.release_if_healthy(move tg, v, true, 125).is_none()
+    assert p.close().len() == 1
+    assert p.close().is_empty()
+
+    // Lazy min_idle trim during acquire when idle > min_idle and top is idle-expired.
+    let pm: Pool<u64> = must_pool<u64>(Config { max_size: 4, min_idle: 1, idle_ttl_ns: 50 })
+    let m1: LeaseTicket = must_create_u64(mut pm, 0)
+    let m2: LeaseTicket = must_create_u64(mut pm, 0)
+    assert pm.release(move m1, 10, 10).is_none()
+    assert pm.release(move m2, 20, 20).is_none()
+    let (mv, mt): (u64, LeaseTicket) = must_reused_u64(mut pm, 100)
+    assert mv == 20 && pm.stats().evicted_idle == 1 && pm.retired_len() == 1
+    pm.discard(move mt)
+
+    // Linear Pool<Conn> inside Shared<Mutex<Pool<Conn>>> unwrapped and drained with zero leaks.
+    let closed: Vec<u64> = []
+    let lp: Pool<Conn> = must_pool<Conn>(Config { max_size: 2 })
+    let lsh: std.sync.Shared<std.sync.Mutex<Pool<Conn>>> =
+        std.sync.Shared.new_mutex<Pool<Conn>>(move lp)
+    let out: AcquireOutcome<Conn> = must_ok<AcquireOutcome<Conn>, Error>(
+        std.sync.Shared.with_mutex<Pool<Conn>, Result<AcquireOutcome<Conn>, Error>>(
+            lsh,
+            |mut inner: Pool<Conn>| -> Result<AcquireOutcome<Conn>, Error> { try inner.acquire(0) },
+        ),
+    )
+    let lt: LeaseTicket = match move out {
+        .Create { ticket } => move ticket,
+        .Reused { value, ticket } => { close_conn(move value, mut closed); assert false; move ticket },
+    }
+    let ret: Option<Conn> = std.sync.Shared.with_mutex<Pool<Conn>, Option<Conn>>(
+        lsh,
+        |mut inner: Pool<Conn>| -> Option<Conn> { inner.release(move lt, Conn { id: 55 }, 1) },
+    )
+    close_conn_opt(move ret, mut closed)
+    let unwrapped: Pool<Conn> = match move std.sync.Shared.try_unwrap_mutex<Pool<Conn>>(move lsh) {
+        .Ok(inner) => move inner,
+        .Err(rem) => {
+            std.sync.Shared.release_mutex_with<Pool<Conn>>(move rem, |move rem_p: Pool<Conn>| {
+                close_conn_vec(move rem_p.into_idle(), mut closed)
+            })
+            assert false
+            must_pool<Conn>(Config { max_size: 1 })
+        },
+    }
+    close_conn_vec(move unwrapped.into_idle(), mut closed)
+    assert closed.len() == 1 && closed[0] == 55
+}
+
+test "Pool works inside Shared<Mutex<Pool<u64>>> across concurrent worker threads" {
+    let p: Pool<u64> = must_pool<u64>(Config { max_size: 2 })
+    let sh: std.sync.Shared<std.sync.Mutex<Pool<u64>>> = std.sync.Shared.new_mutex<Pool<u64>>(move p)
+    let next_id: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+
+    let total_done: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let f1 = fork { pool_worker(sh, next_id, 200) }
+            let f2 = fork { pool_worker(sh, next_id, 200) }
+            let f3 = fork { pool_worker(sh, next_id, 200) }
+            let f4 = fork { pool_worker(sh, next_id, 200) }
+            let r1: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f1).ok() ?? 0
+            let r2: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f2).ok() ?? 0
+            let r3: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f3).ok() ?? 0
+            let r4: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f4).ok() ?? 0
+            r1 + r2 + r3 + r4
+        }
+    }
+
+    let st: Stats = std.sync.Shared.with_mutex<Pool<u64>, Stats>(
+        sh,
+        |mut inner: Pool<u64>| -> Stats { inner.stats() },
+    )
+    assert st.in_use == 0
+    assert st.idle <= 2
+    assert st.hits + st.misses == total_done
+    assert total_done + st.rejected_full == 800
+    assert total_done > 0
+
+    std.sync.Shared.release_atomic<u64>(move next_id)
+    std.sync.Shared.release_mutex<Pool<u64>>(move sh)
+}
+test "Pool enforces exact TTL and lifetime boundaries without u64 overflow" {
+    let p: Pool<u64> = must_pool<u64>(Config {
+        max_size: 2,
+        min_idle: 2,
+        idle_ttl_ns: 100,
+        max_lifetime_ns: 250,
+    })
+    let t1: LeaseTicket = must_create_u64(mut p, 10)
+    // With 1 in-use and 0 idle, min_idle=2 wants 2 but only 1 slot remains.
+    assert p.idle_deficit() == 1
+    assert p.release(move t1, 42, 20).is_none()
+    assert p.idle_deficit() == 1
+
+    // Exact lifetime boundary: created at 10, max 250 -> alive at 259, expired at 260.
+    let (v1, t2): (u64, LeaseTicket) = must_reused_u64(mut p, 259)
+    assert v1 == 42
+    let t3: LeaseTicket = must_create_u64(mut p, 259)
+    assert p.release(move t2, 42, 259).is_none()
+    assert p.release(move t3, 99, 259).is_none()
+    assert p.idle_deficit() == 0
+    // At 260, item 42 (created at 10) is evicted by max_lifetime; item 99 (created at 259) stays.
+    let ev: Vec<u64> = p.evict_expired(260)
+    assert ev.len() == 1 && ev[0] == 42 && p.stats().idle == 1
+
+    // Exact idle_ttl boundary with min_idle = 0, and near-u64.MAX timestamps.
+    let hi: u64 = std.u64.MAX - 50
+    let p_hi: Pool<u64> = must_pool<u64>(Config {
+        max_size: 1,
+        idle_ttl_ns: 100,
+        max_lifetime_ns: 200,
+    })
+    let th: LeaseTicket = must_create_u64(mut p_hi, hi)
+    assert p_hi.release(move th, 7, std.u64.MAX - 10).is_none()
+    assert p_hi.evict_expired(std.u64.MAX).is_empty()
+    let (vh, th2): (u64, LeaseTicket) = must_reused_u64(mut p_hi, std.u64.MAX)
+    assert vh == 7
+    p_hi.discard(move th2)
+
+    let p_ttl: Pool<u64> = must_pool<u64>(Config { max_size: 1, idle_ttl_ns: 100 })
+    let tt: LeaseTicket = must_create_u64(mut p_ttl, 0)
+    assert p_ttl.release(move tt, 11, 50).is_none()
+    assert p_ttl.evict_expired(149).is_empty()
+    let ev_ttl: Vec<u64> = p_ttl.evict_expired(150)
+    assert ev_ttl.len() == 1 && ev_ttl[0] == 11
+}

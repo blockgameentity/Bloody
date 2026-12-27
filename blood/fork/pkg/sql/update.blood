@@ -1,0 +1,519 @@
+/// Parameterized `Update` builder for `pkg/sql`.
+namespace sql;
+
+priv enum SetOp {
+    Value { val: Val },
+    Null,
+    Default,
+}
+
+priv struct SetItem {
+    col: str,
+    op: SetOp,
+}
+
+priv enum WhereItem {
+    Eq { col: str, val: Val },
+    Query { query: Query },
+}
+
+priv enum ReturningMode {
+    None,
+    All,
+    Cols { cols: Vec<str> },
+}
+
+/// Safe, dialect-aware `UPDATE` statement builder.
+/// Validates table, column, and `RETURNING` identifiers via `validate_ident` (emitting them
+/// dialect-quoted: backticks on MySQL, double quotes elsewhere), rejects duplicate `SET` columns,
+/// rejects empty `SET` lists, and rejects
+/// unbounded `UPDATE` statements lacking a `WHERE` clause unless `allow_unbounded` is called.
+pub struct Update {
+    priv table: str,
+    priv sets: Vec<SetItem>,
+    priv set_idx: buf<u32>,
+    priv wheres: Vec<WhereItem>,
+    priv unbounded: bool,
+    priv has_upper: bool,
+    priv has_default: bool,
+    priv static_shape: bool,
+    priv returning: ReturningMode,
+}
+
+/// Start a new `UPDATE` targeting `table`. Fails with `Error.Usage` if `table` is invalid.
+pub fn Update.new(table: str) -> Update fails { Error } {
+    validate_ident(table)?
+    Update {
+        table: table.clone(),
+        sets: Vec.new<SetItem>(),
+        set_idx: std.buf.new<u32>(),
+        wheres: Vec.new<WhereItem>(),
+        unbounded: false,
+        has_upper: false,
+        has_default: false,
+        static_shape: true,
+        returning: ReturningMode.None,
+    }
+}
+
+@inline @overflow(wrap)
+priv fn upd_col_hash_ci(s: str) -> u64 {
+    let bs: [u8] = s
+    let h: u64 = std.hash.FNV_BASIS
+    for i in 0u64..bs.len {
+        let lb: u8 = std.text.ascii_lower(bs[i])
+        h = (h ^ lb.to_u64()) * std.hash.FNV_PRIME
+    }
+    h ^ (h >> 33u64)
+}
+
+@overflow(wrap)
+priv fn upd_rebuild_idx(mut u: Update, new_cap: u64) {
+    let tbl: buf<u32> = std.buf.filled<u32>(new_cap, 0u32)
+    let mask: u64 = new_cap - 1u64
+    for i in 0u64..u.sets.len() {
+        let slot: u64 = col_hash(u.sets[i].col) & mask
+        while tbl.get(slot) != 0u32 { slot = (slot + 1u64) & mask }
+        tbl.set(slot, (i + 1u64).to_u32())
+    }
+    u.set_idx = move tbl
+}
+
+@overflow(wrap)
+priv fn Update.push_new_col_cls(mut u: Update, col: str, cls: u8, move op: SetOp) fails { Error } {
+    let cap: u64 = u.set_idx.len()
+    let n: u64 = u.sets.len()
+    let is_def: bool = op is SetOp.Default
+    if cap == 0u64 {
+        for i: u64 in 0u64..n {
+            if u.sets[i].col == col { fail Error.Usage }
+        }
+        u.sets.push(SetItem { col: col.clone(), op })
+        if cls == 1u8 { u.has_upper = true }
+        if is_def { u.has_default = true }
+        if n + 1u64 > 16u64 { upd_rebuild_idx(mut u, 64u64) }
+        return
+    }
+    let mask: u64 = cap - 1u64
+    let slot: u64 = col_hash(col) & mask
+    loop {
+        let tag: u32 = u.set_idx.get(slot)
+        if tag == 0u32 { break }
+        if u.sets[(tag - 1u32).to_u64()].col == col { fail Error.Usage }
+        slot = (slot + 1u64) & mask
+    }
+    u.sets.push(SetItem { col: col.clone(), op })
+    if cls == 1u8 { u.has_upper = true }
+    if is_def { u.has_default = true }
+    if (n + 1u64) * 10u64 >= cap * 7u64 {
+        upd_rebuild_idx(mut u, cap << 1u64)
+    } else {
+        u.set_idx.set(slot, (n + 1u64).to_u32())
+    }
+}
+
+@inline
+priv fn Update.push_new_col(mut u: Update, col: str, move op: SetOp) fails { Error } {
+    let cls: u8 = classify_ident(col)
+    if cls >= 2u8 { fail Error.Usage }
+    u.push_new_col_cls(col, cls, move op)?
+}
+
+/// Assign `"col" = <placeholder>` bound to `val`.
+/// Fails with `Error.Usage` if `col` is invalid or was already assigned in `u`.
+pub fn Update.set(mut u: Update, col: str, move val: Val) fails { Error } {
+    u.push_new_col(col, SetOp.Value { val })?
+}
+
+/// Assign `"col" = NULL` without consuming a bind parameter slot.
+/// Fails with `Error.Usage` if `col` is invalid or was already assigned in `u`.
+pub fn Update.set_null(mut u: Update, col: str) fails { Error } {
+    u.push_new_col(col, SetOp.Null)?
+}
+
+/// Assign `"col" = DEFAULT` (or backtick-quoted on MySQL) without consuming a bind parameter slot.
+/// Fails with `Error.Usage` if `col` is invalid or was already assigned in `u`. Building for a
+/// dialect where `!dialect.caps().has_set_default` (such as SQLite) fails with `Error.Usage`.
+pub fn Update.set_default(mut u: Update, col: str) fails { Error } {
+    u.push_new_col(col, SetOp.Default)?
+}
+
+/// Apply a `PatchField` (`std.FieldPatch<T>` or `sql.FieldPatch<T>`) for `col`.
+/// `.Unchanged` skips the column (still validating `col`). `.Default` (on `sql.FieldPatch<T>`)
+/// emits `"col" = DEFAULT` with no bind slot (rejected at build time on dialects where
+/// `!dialect.caps().has_set_default`, such as SQLite). When `not_null` is `false` (default),
+/// `.Clear` and any `.Set` encoding to `Val.Null` (such as `.Set(.None)` on `Option<T>`) emit
+/// `"col" = NULL` with no bind slot; when `not_null` is `true`, they fail with
+/// `Error.Constraint` (while `.Default` stays allowed). `.Set(v)` binds the converted `Val`.
+@inline
+pub fn Update.set_patch<F: PatchField>(
+    mut u: Update,
+    col: str,
+    p: F,
+    not_null: bool = false,
+) fails { Error } {
+    PatchField.apply_field(p, mut u, col, not_null)?
+}
+
+priv fn upd_apply_std_patch<T: ToVal>(
+    mut u: Update,
+    col: str,
+    p: std.FieldPatch<T>,
+    not_null: bool,
+) fails { Error } {
+    let cls: u8 = classify_ident(col)
+    if cls >= 2u8 { fail Error.Usage }
+    match p {
+        std.FieldPatch.Unchanged => (),
+        std.FieldPatch.Clear => {
+            if not_null { fail Error.Constraint }
+            u.push_new_col_cls(col, cls, SetOp.Null)?
+        },
+        std.FieldPatch.Set { value } => {
+            let v: Val = ToVal.to_val(value)?
+            if v is Val.Null {
+                if not_null { fail Error.Constraint }
+                u.push_new_col_cls(col, cls, SetOp.Null)?
+            } else {
+                u.push_new_col_cls(col, cls, SetOp.Value { val: move v })?
+            }
+        },
+    }
+}
+
+priv fn upd_apply_sql_patch<T: ToVal>(
+    mut u: Update,
+    col: str,
+    p: FieldPatch<T>,
+    not_null: bool,
+) fails { Error } {
+    let cls: u8 = classify_ident(col)
+    if cls >= 2u8 { fail Error.Usage }
+    match p {
+        FieldPatch.Unchanged => (),
+        FieldPatch.Clear => {
+            if not_null { fail Error.Constraint }
+            u.push_new_col_cls(col, cls, SetOp.Null)?
+        },
+        FieldPatch.Default => u.push_new_col_cls(col, cls, SetOp.Default)?,
+        FieldPatch.Set { value } => {
+            let v: Val = ToVal.to_val(value)?
+            if v is Val.Null {
+                if not_null { fail Error.Constraint }
+                u.push_new_col_cls(col, cls, SetOp.Null)?
+            } else {
+                u.push_new_col_cls(col, cls, SetOp.Value { val: move v })?
+            }
+        },
+    }
+}
+
+/// Assign `col` when `opt` is `.Some(v)`; skips `.None` (still validating `col`).
+pub fn Update.set_if_some<T: ToVal>(
+    mut u: Update,
+    col: str,
+    opt: Option<T>,
+) fails { Error } {
+    validate_ident(col)?
+    if opt is Option.Some { value } {
+        let v: Val = ToVal.to_val(value)?
+        if v is Val.Null {
+            u.set_null(col)?
+        } else {
+            u.set(col, move v)?
+        }
+    }
+}
+
+/// Append a `"col" = <placeholder>` predicate joined with `AND`.
+pub fn Update.where_eq(mut u: Update, col: str, move val: Val) fails { Error } {
+    validate_ident(col)?
+    u.wheres.push(WhereItem.Eq { col: col.clone(), val })
+}
+
+/// Scan the rendered `WHERE` fragment `src[start..]` under `dialect`'s quoting and comment rules.
+/// Returns `true` when `src[start..]` ends inside an unterminated line comment (`--`, requiring
+/// trailing whitespace/control/EOF — `0x00..=0x20`, `0x7F`, or EOF — on MySQL; plus `#` on MySQL;
+/// stopping at `\r` or `\n` on PostgreSQL/DuckDB and `\n` elsewhere) so callers can append `\n`.
+/// Fails with `Error.Syntax { at }` (with `at` relative to `start`) on unterminated quotes,
+/// bracket identifiers, dollar-quotes, or block comments (non-nested on SQLite/MySQL, nested on
+/// PostgreSQL/DuckDB) so e.g. an unclosed `/*` on SQLite cannot silently swallow `)`, `AND`, or
+/// `RETURNING`. Assumes default server modes (MySQL `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` off,
+/// with `'...'` and `"..."` honoring `\` escapes and `/*!...*/` scanned as opaque non-nested block
+/// comments; PostgreSQL/DuckDB `standard_conforming_strings = on`).
+/// Starts scanning fresh at `start` without inspecting bytes before `start` (so callers such
+/// as `qb_push_wheres` precede `start` with `' '` or `'('`).
+priv fn where_ends_in_line_comment(src: str, start: u64, dialect: Dialect) -> bool fails { Error } {
+    if start >= src.len() { return false }
+    let scan: GuardScan = guard_scan_new(dialect, start)
+    guard_scan_advance(mut scan, src)
+    guard_scan_finish_where(scan)?
+}
+
+priv fn wheres_cap(wheres: [WhereItem]) -> (u64, u64) {
+    let wn: u64 = wheres.len()
+    if wn == 0u64 { return (0u64, 0u64) }
+    let sql_cap: u64 = sat_add_u64(7u64, if wn - 1u64 > U64_MAX / 5u64 { U64_MAX } else { (wn - 1u64) * 5u64 })
+    let param_cap: u64 = 0u64
+    for i in 0u64..wn {
+        match wheres[i] {
+            WhereItem.Eq { col, .. } => {
+                sql_cap = sat_add_u64(sql_cap, sat_add_u64(col.len(), 5u64))
+                param_cap = sat_add_u64(param_cap, 1u64)
+            },
+            WhereItem.Query { query } => {
+                sql_cap = sat_add_u64(sql_cap, sat_add_u64(query.sql.len(), 3u64))
+                for j in 0u64..query.holes.len() {
+                    match query.holes[j] {
+                        QueryHole.Ident { name, .. } => {
+                            sql_cap = sat_add_u64(sql_cap, sat_add_u64(name.len(), 2u64))
+                        },
+                        QueryHole.GuardEnd { .. } => sql_cap = sat_add_u64(sql_cap, 1u64),
+                        _ => {},
+                    }
+                }
+                param_cap = sat_add_u64(param_cap, query.param_count)
+            },
+        }
+    }
+    (sql_cap, param_cap)
+}
+
+priv fn qb_push_wheres(mut q: QueryBuf, wheres: [WhereItem], dialect: Dialect) fails { Error } {
+    let wn: u64 = wheres.len()
+    if wn == 0u64 { return }
+    qb_push_sql(mut q, " WHERE ")
+    for i in 0u64..wn {
+        if i > 0u64 { qb_push_sql(mut q, " AND ") }
+        match wheres[i] {
+            WhereItem.Eq { col, val } => {
+                push_ident_raw(dialect, mut q.buf, col)
+                qb_push_bound(mut q, " = ", val.clone())?
+            },
+            WhereItem.Query { query } => {
+                if wn > 1u64 { qb_push_sql(mut q, "(") }
+                let frag_start: u64 = q.buf.len()
+                qb_push_query(mut q, query)?
+                if where_ends_in_line_comment(q.buf, frag_start, dialect)? {
+                    qb_push_sql(mut q, "\n")
+                }
+                if wn > 1u64 { qb_push_sql(mut q, ")") }
+            },
+        }
+    }
+}
+
+/// Append a dialect-neutral `Query` `WHERE` predicate joined with `AND` (wrapped in
+/// parentheses when more than one `WHERE` predicate is present).
+/// Fails with `q`'s deferred error (if any), or `Error.Usage` if `q` is empty or contains
+/// only ASCII whitespace with no bound parameters or deferred identifiers (clause-joiner guard
+/// markers do not count; comment-only predicates are not rejected eagerly).
+/// During `build`, each rendered fragment is scanned with `dialect`'s quoting and comment rules:
+/// unterminated literals, identifiers, dollar-quotes, or block comments (non-nested on
+/// SQLite/MySQL, nested on PostgreSQL/DuckDB) fail with `Error.Syntax { at }` (offset relative
+/// to the rendered fragment), and an unterminated trailing line comment (`--`, requiring trailing
+/// whitespace/control/EOF on MySQL; plus `#` on MySQL; `--` also ends at `\r` on
+/// PostgreSQL/DuckDB) is terminated with `\n` so it cannot swallow `)`, `AND`, or `RETURNING`.
+/// Assumes default server settings (MySQL `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` off, with
+/// `/*!...*/` scanned as opaque non-nested block comments; PostgreSQL/DuckDB
+/// `standard_conforming_strings = on`). Dynamic shape propagates so `Update` runners skip automatic
+/// prepared-statement caching when `q` is dynamic-shape; `q`'s per-query `PrepareMode` is ignored
+/// (matching `QueryBuilder.push_query`).
+pub fn Update.where_query(mut u: Update, q: Query) fails { Error } {
+    if q.err is Option.Some(e) { fail e }
+    if q.is_empty() { fail Error.Usage }
+    if !query_has_value_or_ident(q) {
+        let bs: [u8] = q.sql
+        if !has_non_ascii_ws(bs, 0u64, bs.len) { fail Error.Usage }
+    }
+    if !q.static_shape { u.static_shape = false }
+    u.wheres.push(WhereItem.Query { query: q.clone() })
+}
+
+/// Explicitly permit building an `UPDATE` with zero `WHERE` clauses.
+@inline
+pub fn Update.allow_unbounded(mut u: Update) {
+    u.unbounded = true
+}
+
+/// Append `RETURNING "c1", "c2", ...`. Fails with `Error.Usage` if `cols` is empty or
+/// contains an invalid identifier.
+pub fn Update.returning(mut u: Update, cols: [str]) fails { Error } {
+    if cols.len() == 0u64 { fail Error.Usage }
+    let out: Vec<str> = Vec.with_capacity<str>(cols.len())
+    for i: u64 in 0u64..cols.len() {
+        validate_ident(cols[i])?
+        out.push(cols[i].clone())
+    }
+    u.returning = ReturningMode.Cols { cols: out }
+}
+
+/// Append `RETURNING *`.
+@inline
+pub fn Update.returning_star(mut u: Update) {
+    u.returning = ReturningMode.All
+}
+
+/// True when zero `SET` assignments have been recorded.
+@inline
+pub fn Update.is_empty(u: Update) -> bool { u.sets.len() == 0u64 }
+
+/// Number of recorded `SET` assignments.
+@inline
+pub fn Update.set_count(u: Update) -> u64 { u.sets.len() }
+
+priv fn push_returning_cols(mut q: QueryBuf, cols: [str]) fails { Error } {
+    if cols.len() == 0u64 { fail Error.Usage }
+    qb_push_sql(mut q, " RETURNING ")
+    for i: u64 in 0u64..cols.len() {
+        if i > 0u64 { qb_push_sql(mut q, ", ") }
+        qb_push_ident(mut q, cols[i])?
+    }
+}
+
+priv fn update_build_for(
+    u: Update,
+    dialect: Dialect,
+    default_returning: Option<[str]>,
+) -> (str, Vec<Val>) fails { Error } {
+    if u.sets.len() == 0u64 { fail Error.Usage }
+    if u.wheres.len() == 0u64 && !u.unbounded { fail Error.Usage }
+    let has_returning: bool = match u.returning {
+        ReturningMode.None => default_returning is Option.Some { .. },
+        ReturningMode.All | ReturningMode.Cols { .. } => true,
+    }
+    let caps: DialectCaps = dialect.caps()
+    if has_returning && !caps.has_returning { fail Error.Usage }
+    if u.has_default && !caps.has_set_default { fail Error.Usage }
+    if u.has_upper && dialect is Dialect.Sqlite | Dialect.Mysql | Dialect.Duckdb {
+        let sn: u64 = u.sets.len()
+        if sn <= 16u64 {
+            for i in 0u64..sn {
+                for prev in 0u64..i {
+                    if std.text.eq_ignore_ascii_case(u.sets[prev].col, u.sets[i].col) {
+                        fail Error.Usage
+                    }
+                }
+            }
+        } else {
+            let cap: u64 = 64u64
+            while sn * 10u64 >= cap * 7u64 { cap = cap << 1u64 }
+            let mask: u64 = cap - 1u64
+            let tbl: buf<u32> = std.buf.filled<u32>(cap, 0u32)
+            for i in 0u64..sn {
+                let col: str = u.sets[i].col
+                let slot: u64 = upd_col_hash_ci(col) & mask
+                loop {
+                    let tag: u32 = tbl.get(slot)
+                    if tag == 0u32 { tbl.set(slot, (i + 1u64).to_u32()); break }
+                    if std.text.eq_ignore_ascii_case(u.sets[(tag - 1u32).to_u64()].col, col) {
+                        fail Error.Usage
+                    }
+                    slot = (slot + 1u64) & mask
+                }
+            }
+        }
+    }
+    let sn: u64 = u.sets.len()
+    let sql_cap: u64 = 14u64 + u.table.len()
+    let param_cap: u64 = 0u64
+    for i in 0u64..sn {
+        sql_cap += u.sets[i].col.len() + 4u64
+        match u.sets[i].op {
+            SetOp.Null => sql_cap += 7u64,
+            SetOp.Default => sql_cap += 10u64,
+            SetOp.Value { .. } => { sql_cap += 3u64; param_cap += 1u64 },
+        }
+    }
+    let (w_sql_cap, w_param_cap) = wheres_cap(u.wheres.view_of())
+    sql_cap = sat_add_u64(sql_cap, w_sql_cap)
+    param_cap = sat_add_u64(param_cap, w_param_cap)
+    sql_cap = sat_add_u64(sql_cap, placeholder_bytes_range(dialect, 1u64, param_cap))
+    match u.returning {
+        ReturningMode.None => if default_returning is Option.Some { value: cols } { sql_cap = sat_add_u64(sql_cap, sat_add_u64(11u64, bulk_cols_bytes(cols))) },
+        ReturningMode.All => sql_cap = sat_add_u64(sql_cap, 12u64),
+        ReturningMode.Cols { cols } => sql_cap = sat_add_u64(sql_cap, sat_add_u64(11u64, bulk_cols_bytes(cols.view_of()))),
+    }
+    let q: QueryBuf = qb_with_capacity(dialect, sql_cap, param_cap)
+    qb_push_sql(mut q, "UPDATE ")
+    push_ident_raw(dialect, mut q.buf, u.table)
+    qb_push_sql(mut q, " SET ")
+    for i in 0u64..sn {
+        if i > 0u64 { qb_push_sql(mut q, ", ") }
+        push_ident_raw(dialect, mut q.buf, u.sets[i].col)
+        match u.sets[i].op {
+            SetOp.Null => qb_push_sql(mut q, " = NULL"),
+            SetOp.Default => qb_push_sql(mut q, " = DEFAULT"),
+            SetOp.Value { val } => qb_push_bound(mut q, " = ", val.clone())?,
+        }
+    }
+    qb_push_wheres(mut q, u.wheres.view_of(), dialect)?
+    match u.returning {
+        ReturningMode.None => {
+            if default_returning is Option.Some { value: cols } {
+                push_returning_cols(mut q, cols)?
+            }
+        },
+        ReturningMode.All => qb_push_sql(mut q, " RETURNING *"),
+        ReturningMode.Cols { cols } => {
+            if cols.len() == 0u64 { fail Error.Usage }
+            qb_push_sql(mut q, " RETURNING ")
+            for i in 0u64..cols.len() {
+                if i > 0u64 { qb_push_sql(mut q, ", ") }
+                push_ident_raw(dialect, mut q.buf, cols[i])
+            }
+        },
+    }
+    qb_finish(move q)
+}
+
+@inline
+priv fn update_stmt_id(u: Update, s: str) -> u64 {
+    if u.static_shape { stmt_id_for_sql(s) } else { 0u64 }
+}
+
+/// Build the parameterized `UPDATE` statement for `dialect` without consuming `u`.
+/// Fails with `Error.Usage` if zero columns are set, if no `WHERE` clause was added without
+/// calling `allow_unbounded`, if `dialect` is `Sqlite`, `Mysql`, or `Duckdb` and two `SET`
+/// columns differ only by ASCII case, if `RETURNING` is requested when
+/// `!dialect.caps().has_returning` (such as `Dialect.Mysql`), or if `set_default` is used when
+/// `!dialect.caps().has_set_default` (such as `Dialect.Sqlite`). Also fails with
+/// `Error.Syntax { at }` (offset relative to the rendered fragment) if a `where_query` fragment
+/// contains an unterminated literal, identifier, dollar-quote, or block comment.
+pub fn Update.build(u: Update, dialect: Dialect) -> (str, Vec<Val>) fails { Error } {
+    update_build_for(u, dialect, Option<[str]>.None)?
+}
+
+/// Build `u` for `Db.dialect()` and execute it via `Db.run`, auto-caching the statement when
+/// `u` is static-shape (no dynamic-shape `where_query` predicates).
+pub fn Update.exec(u: Update) -> i64 needs { Db } fails { Error } {
+    let (s, params) = u.build(Db.dialect())?
+    db_run_exec(TxScope.Auto, s, params.view_of(), update_stmt_id(u, s))?
+}
+
+/// Build `u` for `Db.dialect()` and execute it with `RETURNING` via `Db.run`, auto-caching when
+/// `u` is static-shape. Defaults to `RETURNING <T.columns()>` when neither `returning` nor
+/// `returning_star` was set.
+pub fn Update.returning_one<T: Row>(u: Update) -> T needs { Db } fails { Error } {
+    let cols: Vec<str> = T.columns()
+    let (s, params) = update_build_for(u, Db.dialect(), Option.Some { value: cols.view_of() })?
+    decode_rows_one<T>(db_run_rows(TxScope.Auto, BatchKind.Returning, s, params.view_of(), update_stmt_id(u, s))?)?
+}
+
+/// Build `u` for `Db.dialect()` and execute it with `RETURNING` via `Db.run`, auto-caching when
+/// `u` is static-shape. Defaults to `RETURNING <T.columns()>` when neither `returning` nor
+/// `returning_star` was set.
+pub fn Update.returning_opt<T: Row>(u: Update) -> Option<T> needs { Db } fails { Error } {
+    let cols: Vec<str> = T.columns()
+    let (s, params) = update_build_for(u, Db.dialect(), Option.Some { value: cols.view_of() })?
+    decode_rows_opt<T>(db_run_rows(TxScope.Auto, BatchKind.Returning, s, params.view_of(), update_stmt_id(u, s))?)?
+}
+
+/// Build `u` for `Db.dialect()` and execute it with `RETURNING` via `Db.run`, auto-caching when
+/// `u` is static-shape. Defaults to `RETURNING <T.columns()>` when neither `returning` nor
+/// `returning_star` was set.
+pub fn Update.returning_all<T: Row>(u: Update) -> Vec<T> needs { Db } fails { Error } {
+    let cols: Vec<str> = T.columns()
+    let (s, params) = update_build_for(u, Db.dialect(), Option.Some { value: cols.view_of() })?
+    decode_rows_all<T>(db_run_rows(TxScope.Auto, BatchKind.Returning, s, params.view_of(), update_stmt_id(u, s))?)?
+}

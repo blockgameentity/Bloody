@@ -1,0 +1,859 @@
+/// S2 lender eligibility, bitset/sparse loan tables (`S2LoanTab`), BIR temp/place queries,
+/// and stack-closure capture touch analysis for `plan.blood`.
+namespace blood.own;
+
+priv fn plan_s2_eligible_local(source: blood.cfg.Cfg, env: blood.cfg.WriteEnv, domains: BodyDomains, in_place: Vec<bool>, slot_loan: bool, loc: u64, mut memo: compiler.AbiMemo) -> bool {
+    let pc = source.header.param_count.to_u64()
+    let nl = source.locals.rows.len()
+    let ns = env.header.slots.len()
+    if loc < pc || loc >= nl || loc >= ns { return false }
+    if loc >= domains.local_root_cap.len() || domains.local_root_cap[loc] != RootCap.Owned { return false }
+    let is_in_place = loc < in_place.len() && in_place[loc]
+    if !slot_loan && is_in_place { return false }
+    let ti = blood.Ordinal.index(source.locals.rows[loc].ty)
+    // Linear locals (including structs, tuples, and enums holding linear fields) are excluded:
+    // on unreachable paths their live drop is skipped, so a `DropKind.ScopeEnd` marker would emit
+    // `DropSlot` on an initialized linear slot and trip `OwnRule.LinearAtExit`.
+    if ti >= domains.type_own.len() || domains.type_own[ti].linear { return false }
+    !compiler.owns_buf(env.module, env.header.slots[loc].ty, mut memo)
+}
+
+/// Non-owning frame locals whose own storage is lent (`Lend`, implicit slot-borrowing call args,
+/// stack/by-place closure captures, or inline storage borrows such as slicing an inline array).
+/// Each receives a whole-slot no-free `DropSlot` marker (`DropKind.ScopeEnd`) before every
+/// non-conflicting `Op.ScopeEnd`, and slots with at least one surviving marker keep
+/// `BirSlotOwn.Ordinary` in `plan_boundary_kinds`.
+priv fn plan_s2_lenders(source: blood.cfg.Cfg, env: blood.cfg.WriteEnv, domains: BodyDomains, mode: ModeResult, flow: FlowResult, mut memo: compiler.AbiMemo) -> Vec<bool> {
+    let nl = source.locals.rows.len()
+    let pc = source.header.param_count.to_u64()
+    let out = Vec.filled(nl, false)
+    if nl <= pc || flow.loans.metas.len() == 0 { return out }
+    let in_place = mode_in_place_borrow_locals(source, domains, mode)
+    for li in 0..flow.loans.metas.len() {
+        let meta = flow.loans.metas[li]
+        if meta.starts is blood.cfg.Point.BlockEntry { continue }
+        if meta.role is LoanRole.Entry || meta.role is LoanRole.Copy || meta.role is LoanRole.FrameAlias { continue }
+        let slot = check_slot_loan(source, domains, flow.loans, li)
+        let borrows_storage = if slot { true }
+            else if meta.role is LoanRole.Use { source.op_view(meta.site) is blood.cfg.Op.Closure }
+            else if meta.role is LoanRole.Result {
+                match source.op_view(meta.site) {
+                    blood.cfg.Op.Intrinsic => true
+                    blood.cfg.Op.Call => plan_call_mints_borrow(source, domains, mode, meta.site)
+                    _ => false
+                }
+            } else { false }
+        if !borrows_storage { continue }
+        for k in 0..meta.lender_len.to_u64() {
+            let lp = flow.loans.lender_pool[meta.lender_off.to_u64() + k]
+            let pi = blood.Ordinal.index(lp)
+            if pi >= domains.tree.paths.len() { continue }
+            let blood.cfg.Root.Local { local } = domains.tree.paths[pi].root else { continue }
+            let loc = blood.Ordinal.index(local)
+            if !slot && (source.op_view(meta.site) is blood.cfg.Op.Call) && !plan_call_passes_by_place(source, env, meta.site, blood.cfg.Root.Local { local }) { continue }
+            if flow_behind_handle(domains, lp) || !(slot || path_handle(domains, lp) == HandleKind.Storage) { continue }
+            if plan_s2_eligible_local(source, env, domains, in_place, slot, loc, mut memo) { out[loc] = true }
+        }
+        if meta.source is LoanSource.FrameLocal { root: blood.cfg.Root.Local { local } } {
+            let loc = blood.Ordinal.index(local)
+            if (slot || !(source.op_view(meta.site) is blood.cfg.Op.Call) || plan_call_passes_by_place(source, env, meta.site, blood.cfg.Root.Local { local }))
+                && plan_s2_eligible_local(source, env, domains, in_place, slot, loc, mut memo) {
+                out[loc] = true
+            }
+        }
+    }
+    out
+}
+
+priv const S2_CAP_UNK: u64 = 1u64 << 63
+
+@derive(Copy)
+priv struct S2StackCap { priv slot: u32, priv mutates: bool, priv is_target: bool, priv keep_plain: bool, priv block: u32 }
+
+@derive(Copy)
+priv struct S2CapTouch { priv slot: u32, priv is_target: bool, priv keep_plain: bool }
+
+priv struct S2LoanTab {
+    priv bits: Vec<u64>
+    /// Loans held by slice elements. Empty until a slice has a distinct backing loan;
+    /// otherwise unknown rows conservatively retain all their ordinary loan bits.
+    priv elements: Vec<u64> = []
+    priv in_act: Vec<bool>
+    priv active: Vec<u32>
+    priv words: u64
+}
+
+@inline
+priv fn s2_bit_has(bits: Vec<u64>, words: u64, row: u64, bit_idx: u64) -> bool {
+    let wi = bit_idx >> 6
+    wi < words && (bits[row * words + wi] & (1u64 << (bit_idx & 63))) != 0
+}
+
+@inline
+priv fn s2_bit_set(mut bits: Vec<u64>, words: u64, row: u64, bit_idx: u64) {
+    let wi = bit_idx >> 6
+    if wi < words {
+        let at = row * words + wi
+        bits[at] = bits[at] | (1u64 << (bit_idx & 63))
+    }
+}
+
+@inline
+priv fn s2_bit_clear(mut bits: Vec<u64>, words: u64, row: u64, bit_idx: u64) {
+    let wi = bit_idx >> 6
+    if wi < words {
+        let at = row * words + wi
+        let mask = 1u64 << (bit_idx & 63)
+        bits[at] = (bits[at] | mask) ^ mask
+    }
+}
+
+priv fn s2_tab_new(rows: u64, words: u64) -> S2LoanTab {
+    S2LoanTab { bits: Vec.filled(rows * words, 0u64), in_act: Vec.filled(rows, false), active: [], words }
+}
+
+priv fn s2_tab_reset(mut t: S2LoanTab) {
+    for id in t.active {
+        let r = id.to_u64()
+        t.in_act[r] = false
+        let base = r * t.words
+        for w in 0..t.words {
+            t.bits[base + w] = 0
+            if t.elements.len() > 0 { t.elements[base + w] = 0 }
+        }
+    }
+    t.active.clear()
+}
+
+priv fn s2_tab_clear_row(mut t: S2LoanTab, id: u32) {
+    let r = id.to_u64()
+    if r >= t.in_act.len() || !t.in_act[r] { return }
+    let base = r * t.words
+    for w in 0..t.words {
+        t.bits[base + w] = 0
+        if t.elements.len() > 0 { t.elements[base + w] = 0 }
+    }
+}
+
+@inline
+priv fn s2_tab_elements(t: S2LoanTab, at: u64) -> u64 {
+    if t.elements.len() > 0 { t.elements[at] } else { t.bits[at] }
+}
+
+priv fn s2_tab_or_pair(mut t: S2LoanTab, id: u32, wi: u64, mask: u64, elements: u64) {
+    if mask == 0u64 { return }
+    let r = id.to_u64()
+    if r >= t.in_act.len() || wi >= t.words { return }
+    if !t.in_act[r] { t.in_act[r] = true; t.active.push(id) }
+    let at = r * t.words + wi
+    if mask != elements && t.elements.len() == 0 { t.elements = t.bits.clone() }
+    if t.elements.len() > 0 { t.elements[at] = t.elements[at] | elements }
+    t.bits[at] = t.bits[at] | mask
+}
+
+@inline
+priv fn s2_tab_or_word(mut t: S2LoanTab, id: u32, wi: u64, mask: u64) {
+    s2_tab_or_pair(mut t, id, wi, mask, mask)
+}
+
+priv fn s2_tab_set_bit(mut t: S2LoanTab, id: u32, bit_idx: u32) {
+    let bu = bit_idx.to_u64()
+    s2_tab_or_word(mut t, id, bu >> 6, 1u64 << (bu & 63))
+}
+
+priv fn s2_tab_copy_from(mut dst_t: S2LoanTab, dst_id: u32, src_t: S2LoanTab, src_id: u32) {
+    let su = src_id.to_u64()
+    if su >= src_t.in_act.len() || !src_t.in_act[su] { return }
+    let sbase = su * src_t.words
+    for w in 0..src_t.words {
+        let m = src_t.bits[sbase + w]
+        if m != 0u64 { s2_tab_or_word(mut dst_t, dst_id, w, m) }
+    }
+}
+
+priv fn s2_tab_forget_slice(mut t: S2LoanTab, id: u32) {
+    let u = id.to_u64()
+    if t.elements.len() == 0 || u >= t.in_act.len() || !t.in_act[u] { return }
+    let base = u * t.words
+    for w in 0..t.words { t.elements[base + w] = t.bits[base + w] }
+}
+
+priv fn s2_tab_copy_self(mut t: S2LoanTab, dst_id: u32, src_id: u32) {
+    if dst_id == src_id { s2_tab_forget_slice(mut t, dst_id); return }
+    let su = src_id.to_u64()
+    if su >= t.in_act.len() || !t.in_act[su] { return }
+    let sbase = su * t.words
+    for w in 0..t.words {
+        let m = t.bits[sbase + w]
+        if m != 0u64 { s2_tab_or_word(mut t, dst_id, w, m) }
+    }
+}
+
+/// A whole slice assignment preserves the backing/element distinction. Other copies may
+/// put the value itself inside an element, so the ordinary copy helpers retain all loans.
+priv fn s2_tab_copy_slice(mut dst_t: S2LoanTab, dst_id: u32, src_t: S2LoanTab, src_id: u32) {
+    let su = src_id.to_u64()
+    if su >= src_t.in_act.len() || !src_t.in_act[su] { return }
+    let base = su * src_t.words
+    for w in 0..src_t.words {
+        s2_tab_or_pair(mut dst_t, dst_id, w, src_t.bits[base + w], s2_tab_elements(src_t, base + w))
+    }
+}
+
+priv fn s2_tab_copy_slice_self(mut t: S2LoanTab, dst_id: u32, src_id: u32) {
+    let su = src_id.to_u64()
+    if dst_id == src_id || su >= t.in_act.len() || !t.in_act[su] { return }
+    let base = su * t.words
+    for w in 0..t.words {
+        let bits = t.bits[base + w]
+        let elements = s2_tab_elements(t, base + w)
+        s2_tab_or_pair(mut t, dst_id, w, bits, elements)
+    }
+}
+
+priv fn s2_tab_copy_elements(mut dst_t: S2LoanTab, dst_id: u32, src_t: S2LoanTab, src_id: u32) {
+    let su = src_id.to_u64()
+    if su >= src_t.in_act.len() || !src_t.in_act[su] { return }
+    let base = su * src_t.words
+    for w in 0..src_t.words { s2_tab_or_word(mut dst_t, dst_id, w, s2_tab_elements(src_t, base + w)) }
+}
+
+priv fn s2_tab_or_saved(mut t: S2LoanTab, dst_id: u32, saved: Vec<u64>) {
+    for w in 0..saved.len() {
+        if saved[w] != 0u64 { s2_tab_or_word(mut t, dst_id, w, saved[w]) }
+    }
+}
+
+priv fn s2_tab_load(mut t: S2LoanTab, entry: Vec<(u32, u32, u64, u64)>) {
+    s2_tab_reset(mut t)
+    for (h, wu, bits, elements) in entry { s2_tab_or_pair(mut t, h, wu.to_u64(), bits, elements) }
+}
+
+priv fn s2_sparse_or(
+    mut entry: Vec<(u32, u32, u64, u64)>, h: u32, wu: u32, bits: u64, elements: u64, first: bool,
+) -> bool {
+    if first { entry.push((h, wu, bits, elements)); return true }
+    for row in mut entry {
+        if row.0 == h && row.1 == wu {
+            let next = row.2 | bits
+            let held = row.3 | elements
+            if next != row.2 || held != row.3 { row.2 = next; row.3 = held; return true }
+            return false
+        }
+    }
+    entry.push((h, wu, bits, elements))
+    true
+}
+
+priv fn s2_sparse_merge(
+    mut entry: Vec<(u32, u32, u64, u64)>, t: S2LoanTab, live_in: Vec<u64>, lwords: u64,
+    succ_bi: u64, limit: u64, first: bool,
+) -> bool {
+    let ch = false
+    for h in t.active {
+        let hu = h.to_u64()
+        if hu >= limit || !s2_bit_has(live_in, lwords, succ_bi, hu) { continue }
+        let base = hu * t.words
+        for w in 0..t.words {
+            let bits = t.bits[base + w]
+            if bits != 0 && s2_sparse_or(mut entry, h, w.to_u32(), bits, s2_tab_elements(t, base + w), first) { ch = true }
+        }
+    }
+    ch
+}
+
+/// The BIR type of register `t`: a CFG temp's own type, or an expansion register's
+/// (`lower_fresh_temp` appends `Op.Bind`'s `bind_reg` and staged loads to `layout.extra` past
+/// `g.temps`, as `emit_bir_core` numbers `reg_types`). One past the module's types when unknown.
+priv fn s2_temp_bir_ty(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, p: blood.cfg.Plan, t: blood.cfg.TempId) -> u32 {
+    let ri = blood.Ordinal.index(t)
+    let nrows = g.temps.rows.len()
+    let unknown = env.module.types.len().to_u32()
+    if ri >= nrows && ri - nrows >= p.temps.layout.extra.len() { return unknown }
+    let ty: blood.TyId = if ri < nrows { g.temps.rows[ri] } else { p.temps.layout.extra[ri - nrows].ty }
+    let ti = blood.Ordinal.index(ty)
+    if ti < env.types.len() { env.types[ti] } else { unknown }
+}
+
+@inline
+priv fn s2_place_bir_ty(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, pid: blood.cfg.PlaceId) -> u32 {
+    let ti = blood.Ordinal.index(g.place_view(pid).ty)
+    if ti < env.types.len() { env.types[ti] } else { env.module.types.len().to_u32() }
+}
+
+@inline
+priv fn s2_temp_borrowed(p: blood.cfg.Plan, t: blood.cfg.TempId) -> bool {
+    let ti = blood.Ordinal.index(t)
+    ti < p.temps.flags.len() && p.temps.flags[ti].kind.borrowed()
+}
+
+@inline
+priv fn s2_temp_tracked(p: blood.cfg.Plan, t: blood.cfg.TempId) -> bool {
+    let ti = blood.Ordinal.index(t)
+    ti < p.temps.flags.len() && (p.temps.flags[ti].kind.storage is blood.cfg.TempStorage.Counted)
+}
+
+@inline
+priv fn s2_temp_carries(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, p: blood.cfg.Plan, tb: Vec<bool>, vn: Vec<bool>, t: blood.cfg.TempId) -> bool {
+    let bty = s2_temp_bir_ty(g, env, p, t)
+    if s2_temp_borrowed(p, t) || blood.prove.own_ty_borrows(tb, bty) { return true }
+    !s2_temp_tracked(p, t) && bty.to_u64() < env.module.types.len()
+        && !(compiler.reads_by_value_immediate(env.module, bty) ?? blood.prove.own_ty_value_nominal(vn, bty))
+}
+
+@inline
+priv fn s2_cap_get(tab: Vec<u64>, idx: u64) -> u64 {
+    if idx < tab.len() { tab[idx] } else { S2_CAP_UNK }
+}
+
+/// Out-of-range indices are implicitly `S2_CAP_UNK` (read via `s2_cap_get`), so
+/// ignoring a write with `idx >= tab.len()` preserves the upper bound (`top | bits == top`)
+/// and keeps the fixpoint terminating.
+@inline
+priv fn s2_cap_or(mut tab: Vec<u64>, idx: u64, bits: u64) -> bool {
+    if bits == 0u64 || idx >= tab.len() { return false }
+    let next = tab[idx] | bits
+    if next != tab[idx] { tab[idx] = next; true } else { false }
+}
+
+@inline
+priv fn s2_callee_cap_bits(slot_cap: Vec<u64>, callee: blood.Callee) -> u64 {
+    match callee {
+        blood.Callee.Local { local } => s2_cap_get(slot_cap, local.to_u64())
+        _ => 0u64
+    }
+}
+
+/// A store of `bits` through a deref in `pid` may land in any callable-holding slot
+/// (`vb_place_deref_mut` in `vb_cap_map_with_defs`); any `Step.Deref` over-approximates a `mut` one.
+priv fn s2_cap_broadcast_deref(g: blood.cfg.Cfg, pid: blood.cfg.PlaceId, slot_hold: Vec<bool>, mut slot_cap: Vec<u64>, bits: u64) -> bool {
+    if bits == 0u64 || !g.place_view(pid).steps.any(|st| st is blood.cfg.Step.Deref) { return false }
+    let ch = false
+    for si in 0..slot_hold.len() { if slot_hold[si] && s2_cap_or(mut slot_cap, si, bits) { ch = true } }
+    ch
+}
+
+@inline
+priv fn s2_ty_holds_callable(hold: Vec<bool>, bir_ty: u32) -> bool {
+    bir_ty.to_u64() >= hold.len() || hold[bir_ty.to_u64()]
+}
+
+priv fn s2_arg_cap_bits(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, reg_cap: Vec<u64>, slot_cap: Vec<u64>, arg: blood.cfg.Arg) -> u64 {
+    match arg {
+        blood.cfg.Arg.Temp { temp } => s2_cap_get(reg_cap, blood.Ordinal.index(temp))
+        blood.cfg.Arg.Site { site } => {
+            let pl = g.place_view(g.use_site(site).place)
+            if pl.root is blood.cfg.Root.Temp { temp } && blood.cfg.cfg_defines(env, temp) {
+                s2_cap_get(reg_cap, blood.Ordinal.index(temp))
+            } else if plan_root_slot_fast(env, pl.root) is .Some(s) {
+                s2_cap_get(slot_cap, s)
+            } else {
+                0u64
+            }
+        }
+    }
+}
+
+/// CFG blocks in the order `emit_bir`'s `cold_trap_tails_last` leaves their BIR blocks: block 0 and
+/// every other block that does not trap, then the trapping ones. `vb_cap_map_with_defs` numbers
+/// stack-closure captures in that order. `hoist_loop_guards` runs first, but it only rewrites a
+/// latch in place and appends a capture-free step block, so it moves no capture.
+priv fn s2_cold_last_order(g: blood.cfg.Cfg) -> Vec<u64> {
+    let nb = g.blocks.rows.len()
+    let order = Vec.with_capacity<u64>(nb)
+    if nb == 0 { return order }
+    for bi in 0..nb { if bi == 0 || !blood.cfg.term_traps(g.blocks.rows[bi].term) { order.push(bi) } }
+    for bi in 1..nb { if blood.cfg.term_traps(g.blocks.rows[bi].term) { order.push(bi) } }
+    order
+}
+
+@inline
+priv fn s2_mark_defined(op: blood.cfg.Op, nt: u64, mut defined: Vec<bool>) {
+    if op.defined_temp() is .Some(dt) {
+        let di = blood.Ordinal.index(dt)
+        if di < nt { defined[di] = true }
+    }
+}
+
+@inline
+priv fn s2_push_cap_touch(mut dst: Vec<S2CapTouch>, cap: S2StackCap) {
+    if cap.slot == std.u32.MAX { return }
+    for touch in mut dst {
+        if touch.slot == cap.slot {
+            if (cap.is_target && !touch.is_target) || (cap.keep_plain && !touch.keep_plain) {
+                touch = S2CapTouch {
+                    slot: cap.slot,
+                    is_target: touch.is_target || cap.is_target,
+                    keep_plain: touch.keep_plain || cap.keep_plain,
+                }
+            }
+            return
+        }
+    }
+    dst.push(S2CapTouch { slot: cap.slot, is_target: cap.is_target, keep_plain: cap.keep_plain })
+}
+
+priv struct S2CapScan { priv caps: Vec<S2StackCap>, priv defined: Vec<bool>, priv has_mut: bool, priv def_pos: u64, priv def_op: u64 }
+
+/// Read-only inputs shared across the capture-propagation fixpoint and call-touch collection.
+@derive(Copy)
+priv struct S2CapCtx {
+    priv g: view blood.cfg.Cfg
+    priv env: view blood.cfg.WriteEnv
+    priv p: view blood.cfg.Plan
+    priv reg_hold: view Vec<bool>
+    priv slot_hold: view Vec<bool>
+    priv caps: view Vec<S2StackCap>
+    priv mut_hold_slots: view Vec<u32>
+    priv mut_hold_mask: u64
+}
+
+@inline
+priv fn s2_is_closure_temp(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, p: blood.cfg.Plan, dst: blood.cfg.TempId) -> bool {
+    let dty = s2_temp_bir_ty(g, env, p, dst).to_u64()
+    dty < env.module.types.len() && (env.module.types[dty] is compiler.BirTypeNode.Closure)
+}
+
+/// Scans non-elided stack-closure captures in `order`, lazily allocating `defined` on the first capture.
+priv fn s2_collect_stack_caps(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, p: blood.cfg.Plan, tb: Vec<bool>, order: Vec<u64>) -> S2CapScan {
+    let nt = g.temps.rows.len()
+    let caps: Vec<S2StackCap> = []
+    let has_mut = false
+    // Allocate `defined` lazily on the first stack-closure capture so closure-free functions pay zero overhead.
+    let defined: Vec<bool> = []
+    let def_pos: u64 = 0
+    let def_op: u64 = 0
+    for pos in 0..order.len() {
+        let bi = order[pos]
+        for j in 0..g.blocks.rows[bi].ops.len() {
+            let oi = g.blocks.rows[bi].ops[j]
+            if env.op_elide_read(oi) { continue }
+            let op = g.op_view(oi)
+            if defined.len() > 0 { s2_mark_defined(op, nt, mut defined) }
+            let blood.cfg.Op.Closure { dst, captures } = op else { continue }
+            if !s2_is_closure_temp(g, env, p, dst) { continue }
+            if caps.len() == 0 && captures.len() > 0 && nt > 0 {
+                defined = Vec.filled(nt, false)
+                def_pos = pos
+                def_op = j
+                let di = blood.Ordinal.index(dst)
+                if di < nt { defined[di] = true }
+            }
+            // `emit_bir` lowers every capture to a `ByPlace` `MakeStackFn` argument, and
+            // `vb_cap_map_with_defs` numbers each one: a capture with no frame slot keeps its index.
+            for cs in captures {
+                let u = g.use_site(cs)
+                let slot = match plan_place_slot(g, env, u.place) { .Some(s) => s.to_u32(), .None => std.u32.MAX }
+                let mutates = u.how is blood.cfg.Use.Mut
+                let (is_target, keep_plain) = if mutates && tb.len() > 0 {
+                    match s2_place_inout_target(g, env, tb, u.place) {
+                        .Some(t) => (true, t.keep_plain)
+                        .None => (false, false)
+                    }
+                } else {
+                    (false, false)
+                }
+                if mutates { has_mut = true }
+                caps.push(S2StackCap { slot, mutates, is_target, keep_plain, block: bi.to_u32() })
+            }
+        }
+    }
+    S2CapScan { caps, defined, has_mut, def_pos, def_op }
+}
+
+/// Computes which stack-closure captures may already have been created on entry to each CFG block.
+priv fn s2_stack_cap_entry_made(nb: u64, caps: Vec<S2StackCap>, succ_off: Vec<u32>, succ_ids: Vec<u32>) -> std.BitMatrix {
+    let ncaps = caps.len()
+    // `order` visits each block once, so captures originating in the same block are contiguous in `caps`.
+    // Run one generation-stamped reachability pass per distinct origin block using reused scratch.
+    let entry_made = std.BitMatrix.new(nb, ncaps)
+    assert entry_made.rows() == nb && entry_made.cols() == ncaps
+    let seen_gen = Vec.filled(nb, 0u32)
+    let work: Vec<u32> = Vec.with_capacity(nb)
+    let gen: u32 = 0u32
+    let lo: u64 = 0
+    while lo < ncaps {
+        let b0_u32 = caps[lo].block
+        let hi = lo + 1
+        while hi < ncaps && caps[hi].block == b0_u32 { hi += 1 }
+        let b0 = b0_u32.to_u64()
+        let s_lo = succ_off[b0].to_u64()
+        let s_hi = succ_off[b0 + 1].to_u64()
+        if s_lo < s_hi {
+            gen += 1u32
+            for si in s_lo..s_hi { work.push(succ_ids[si]) }
+            while work.len() > 0 {
+                let bu = (work.pop() ?? break).to_u64()
+                if bu >= nb || seen_gen[bu] == gen { continue }
+                seen_gen[bu] = gen
+                for ci in lo..hi { let _ = entry_made.set(bu, ci) }
+                for si in succ_off[bu].to_u64()..succ_off[bu + 1].to_u64() { work.push(succ_ids[si]) }
+            }
+        }
+        lo = hi
+    }
+    entry_made
+}
+
+/// Propagates stack-closure capability bits across one `Op.Intrinsic`, returning whether any bit changed.
+priv fn s2_cap_step_intrinsic(ctx: S2CapCtx, dst: blood.cfg.TempId, row: blood.intrinsics.IntrinsicId, args: Vec<blood.cfg.Arg>, mut reg_cap: Vec<u64>, mut slot_cap: Vec<u64>) -> bool {
+    let di = blood.Ordinal.index(dst)
+    let nt = ctx.reg_hold.len()
+    let ch = false
+    match row {
+        blood.intrinsics.IntrinsicId.Lend | blood.intrinsics.IntrinsicId.SliceSub
+        | blood.intrinsics.IntrinsicId.BufSlice | blood.intrinsics.IntrinsicId.BufSliceMut | blood.intrinsics.IntrinsicId.SliceSplitAtMut
+        | blood.intrinsics.IntrinsicId.RtSliceFromParts | blood.intrinsics.IntrinsicId.RtBindBorrow | blood.intrinsics.IntrinsicId.BufGet
+        | blood.intrinsics.IntrinsicId.BufTake | blood.intrinsics.IntrinsicId.BufPop => if args.len() > 0 {
+            let bits = s2_arg_cap_bits(ctx.g, ctx.env, reg_cap, slot_cap, args[0])
+            if args.len() > 1 {
+                if row is blood.intrinsics.IntrinsicId.RtBindBorrow { bits = bits | s2_arg_cap_bits(ctx.g, ctx.env, reg_cap, slot_cap, args[1]) }
+            }
+            if s2_cap_or(mut reg_cap, di, bits) { ch = true }
+        }
+        blood.intrinsics.IntrinsicId.BufFilled | blood.intrinsics.IntrinsicId.RegionSliceNew => if args.len() > 1 {
+            let bits = s2_arg_cap_bits(ctx.g, ctx.env, reg_cap, slot_cap, args[1])
+            if s2_cap_or(mut reg_cap, di, bits) { ch = true }
+        }
+        // `BufPush`/`BufSet` store into their place and `SliceSwap`/`BufSwap` lower to
+        // `SwapPlaces` on two elements of it: like `Op.Fill`, a store through a deref
+        // reaches every callable-holding slot (`vb_cap_map_with_defs`).
+        blood.intrinsics.IntrinsicId.BufPush | blood.intrinsics.IntrinsicId.BufPushWithinCap | blood.intrinsics.IntrinsicId.BufSet => if args.len() > 1 {
+            let elem = if row is blood.intrinsics.IntrinsicId.BufSet { 2u64 } else { 1u64 }
+            if elem < args.len() {
+                let bits = s2_arg_cap_bits(ctx.g, ctx.env, reg_cap, slot_cap, args[elem])
+                if row is blood.intrinsics.IntrinsicId.BufPushWithinCap {
+                    if s2_cap_or(mut reg_cap, di, bits) { ch = true }
+                }
+                if args[0] is blood.cfg.Arg.Site { site } {
+                    let pid = ctx.g.use_site(site).place
+                    if plan_place_slot(ctx.g, ctx.env, pid) is .Some(s) {
+                        if s2_cap_or(mut slot_cap, s, bits) { ch = true }
+                    }
+                    if s2_cap_broadcast_deref(ctx.g, pid, ctx.slot_hold, mut slot_cap, bits) { ch = true }
+                }
+            }
+        }
+        blood.intrinsics.IntrinsicId.SliceSwap | blood.intrinsics.IntrinsicId.BufSwap => if args.len() > 0 {
+            if args[0] is blood.cfg.Arg.Site { site } {
+                let pid = ctx.g.use_site(site).place
+                let bits = s2_arg_cap_bits(ctx.g, ctx.env, reg_cap, slot_cap, args[0])
+                if s2_cap_broadcast_deref(ctx.g, pid, ctx.slot_hold, mut slot_cap, bits) { ch = true }
+            }
+        }
+        _ => if di < nt && ctx.reg_hold[di] && s2_cap_or(mut reg_cap, di, S2_CAP_UNK) { ch = true }
+    }
+    ch
+}
+
+/// Propagates stack-closure capability bits across one `Op.Call`, returning whether any bit changed.
+priv fn s2_cap_step_call(ctx: S2CapCtx, dst: blood.cfg.TempId, callee: blood.Callee, args: Vec<blood.cfg.Arg>, conventions: Vec<blood.Binder>, oi: blood.cfg.OpId, mut reg_cap: Vec<u64>, mut slot_cap: Vec<u64>) -> bool {
+    let nt = ctx.reg_hold.len()
+    let ns = ctx.slot_hold.len()
+    let ch = false
+    let cm: u64 = s2_callee_cap_bits(slot_cap, callee)
+    let deref_mut = false
+    let staged = ctx.env.op_staged(oi)
+    for j in 0..args.len() {
+        cm = cm | s2_arg_cap_bits(ctx.g, ctx.env, reg_cap, slot_cap, args[j])
+        if staged is Option.Some(sas) {
+            for sa in sas {
+                if sa.index == j && sa.slot.to_u64() < ns {
+                    if s2_cap_or(mut slot_cap, sa.slot.to_u64(), s2_arg_cap_bits(ctx.g, ctx.env, reg_cap, slot_cap, args[j])) { ch = true }
+                }
+            }
+        }
+        let binder = if j < conventions.len() { conventions[j] } else { blood.Binder.View }
+        if !(binder is blood.Binder.View) {
+            if args[j] is blood.cfg.Arg.Site { site } {
+                let pid = ctx.g.use_site(site).place
+                if plan_place_slot(ctx.g, ctx.env, pid) is .Some(s) {
+                    if s < ns && ctx.slot_hold[s] && s2_cap_or(mut slot_cap, s, S2_CAP_UNK) { ch = true }
+                }
+                if ctx.g.place_view(pid).steps.any(|st| st is blood.cfg.Step.Deref) { deref_mut = true }
+            }
+        }
+    }
+    if cm != 0u64 {
+        if ctx.mut_hold_slots.len() > 0 {
+            if (cm & S2_CAP_UNK) != 0u64 {
+                for mi in 0..ctx.mut_hold_slots.len() {
+                    if s2_cap_or(mut slot_cap, ctx.mut_hold_slots[mi].to_u64(), S2_CAP_UNK) { ch = true }
+                }
+            } else {
+                let bits = cm & ctx.mut_hold_mask
+                while bits != 0u64 {
+                    let ci = bits.trailing_zeros()
+                    bits = bits & (bits - 1u64)
+                    if s2_cap_or(mut slot_cap, ctx.caps[ci].slot.to_u64(), S2_CAP_UNK) { ch = true }
+                }
+            }
+        }
+        if deref_mut {
+            for si in 0..ns { if ctx.slot_hold[si] && s2_cap_or(mut slot_cap, si, cm) { ch = true } }
+        }
+    }
+    let di = blood.Ordinal.index(dst)
+    if di < nt && ctx.reg_hold[di] && s2_cap_or(mut reg_cap, di, S2_CAP_UNK) { ch = true }
+    ch
+}
+
+/// Iterates register and slot stack-closure capability bits to a fixpoint over `order`.
+priv fn s2_solve_cap_bits(ctx: S2CapCtx, order: Vec<u64>, mut reg_cap: Vec<u64>, mut slot_cap: Vec<u64>) {
+    let nt = ctx.reg_hold.len()
+    loop {
+        let ch = false
+        let next_cap: u64 = 0
+        for bi in order {
+            for oi in ctx.g.blocks.rows[bi].ops {
+                if ctx.env.op_elide_read(oi) { continue }
+                let idx = blood.Ordinal.index(oi)
+                match ctx.g.ops.rows[idx] {
+                    blood.cfg.Op.Closure { dst, captures } => if s2_is_closure_temp(ctx.g, ctx.env, ctx.p, dst) {
+                        let bits: u64 = 0
+                        for cs in captures {
+                            let u = ctx.g.use_site(cs)
+                            bits = bits | (if next_cap < 63 { 1u64 << next_cap } else { S2_CAP_UNK })
+                            if plan_place_slot(ctx.g, ctx.env, u.place) is .Some(s) { bits = bits | s2_cap_get(slot_cap, s) }
+                            next_cap += 1
+                        }
+                        if s2_cap_or(mut reg_cap, blood.Ordinal.index(dst), bits) { ch = true }
+                    }
+                    blood.cfg.Op.Read { dst, site } => {
+                        let bits = s2_arg_cap_bits(ctx.g, ctx.env, reg_cap, slot_cap, blood.cfg.Arg.Site { site })
+                        if s2_cap_or(mut reg_cap, blood.Ordinal.index(dst), bits) { ch = true }
+                    }
+                    blood.cfg.Op.Bind { local, site } => {
+                        let bits = s2_arg_cap_bits(ctx.g, ctx.env, reg_cap, slot_cap, blood.cfg.Arg.Site { site })
+                        if s2_cap_or(mut slot_cap, blood.Ordinal.index(local), bits) { ch = true }
+                    }
+                    blood.cfg.Op.Fill { dst, src } => {
+                        let bits = s2_cap_get(reg_cap, blood.Ordinal.index(src))
+                        if plan_place_slot(ctx.g, ctx.env, dst) is .Some(s) {
+                            if s2_cap_or(mut slot_cap, s, bits) { ch = true }
+                        }
+                        if s2_cap_broadcast_deref(ctx.g, dst, ctx.slot_hold, mut slot_cap, bits) { ch = true }
+                    }
+                    blood.cfg.Op.Make { dst, shape, parts } => {
+                        let bits: u64 = 0
+                        if shape is blood.cfg.Shape.Repeat {
+                            if parts.len() > 0 { bits = s2_cap_get(reg_cap, blood.Ordinal.index(parts[0])) }
+                        } else {
+                            for pt in parts { bits = bits | s2_cap_get(reg_cap, blood.Ordinal.index(pt)) }
+                        }
+                        if s2_cap_or(mut reg_cap, blood.Ordinal.index(dst), bits) { ch = true }
+                    }
+                    blood.cfg.Op.Intrinsic { dst, row, args } => if s2_cap_step_intrinsic(ctx, dst, row, args, mut reg_cap, mut slot_cap) { ch = true }
+                    blood.cfg.Op.Call { dst, callee, args, conventions } => if s2_cap_step_call(ctx, dst, callee, args, conventions, oi, mut reg_cap, mut slot_cap) { ch = true }
+                    _ => if ctx.g.ops.rows[idx].defined_temp() is .Some(dst) {
+                        let di = blood.Ordinal.index(dst)
+                        if di < nt && ctx.reg_hold[di] && s2_cap_or(mut reg_cap, di, S2_CAP_UNK) { ch = true }
+                    }
+                }
+            }
+        }
+        if !ch { break }
+    }
+}
+
+/// Flattens reachable stack-closure capture touches for each `Op.Call` into CSR `(off, flat)`.
+priv fn s2_collect_call_touches(ctx: S2CapCtx, order: Vec<u64>, reg_cap: Vec<u64>, slot_cap: Vec<u64>, mut entry_made: std.BitMatrix) -> (Vec<u32>, Vec<S2CapTouch>) {
+    let ncaps = ctx.caps.len()
+    let low_n = if ncaps < 63 { ncaps } else { 63u64 }
+    let cap_mask: u64 = (1u64 << low_n) - 1u64
+    let no = ctx.g.ops.rows.len()
+    let per_op: Vec<Vec<S2CapTouch>> = Vec.filled(no, Vec.new<S2CapTouch>())
+    let next_cap: u64 = 0
+    // `order` is a permutation of `0..nb`, so each row of `entry_made` is updated in place and never reread.
+    for bi in order {
+        for oi in ctx.g.blocks.rows[bi].ops {
+            if ctx.env.op_elide_read(oi) { continue }
+            let idx = blood.Ordinal.index(oi)
+            match ctx.g.ops.rows[idx] {
+                blood.cfg.Op.Call { callee, args } => {
+                    let cm: u64 = s2_callee_cap_bits(slot_cap, callee)
+                    for a in args { cm = cm | s2_arg_cap_bits(ctx.g, ctx.env, reg_cap, slot_cap, a) }
+                    if cm != 0u64 {
+                        if (cm & S2_CAP_UNK) != 0u64 {
+                            entry_made.row_for_each_set(bi, |ci| { s2_push_cap_touch(mut per_op[idx], ctx.caps[ci]) })
+                        } else {
+                            let bits = cm & cap_mask
+                            while bits != 0u64 {
+                                let ci = bits.trailing_zeros()
+                                bits = bits & (bits - 1u64)
+                                if entry_made.get(bi, ci) { s2_push_cap_touch(mut per_op[idx], ctx.caps[ci]) }
+                            }
+                        }
+                    }
+                }
+                blood.cfg.Op.Closure { dst, captures } => if s2_is_closure_temp(ctx.g, ctx.env, ctx.p, dst) {
+                    for _cs in captures {
+                        if next_cap < ncaps { let _ = entry_made.set(bi, next_cap) }
+                        next_cap += 1
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    let off: Vec<u32> = Vec.with_capacity(no + 1)
+    let flat: Vec<S2CapTouch> = []
+    for i in 0..no {
+        off.push(flat.len().to_u32())
+        for t in per_op[i] { flat.push(t) }
+    }
+    off.push(flat.len().to_u32())
+    (off, flat)
+}
+
+/// Synthetic stack-closure capture touches per CFG op, matching `vb_cap_map_with_defs` + `own_places`
+/// in `verify_bir` / `verify_bir_own` so an opaque callable invoked after a stack-captured local's
+/// `Op.ScopeEnd` never trips `OwnRule.UseUninit`, and `s2_xfer_call_inout` includes reachable
+/// stack-closure captures as `Inout` targets and source snapshots.
+/// Strictly more conservative than `vb_cap_map_with_defs` for bare incoming callable parameters,
+/// which keep `S2_CAP_UNK` here even when `vb_cap_map_with_defs` proves them isolated.
+priv fn s2_stack_closure_call_touches(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, p: blood.cfg.Plan, memo: compiler.AbiMemo, tb: Vec<bool>, succ_off: Vec<u32>, succ_ids: Vec<u32>) -> (Vec<u32>, Vec<S2CapTouch>) {
+    let nb = g.blocks.rows.len()
+    let nt = g.temps.rows.len()
+    let order = s2_cold_last_order(g)
+    let scan = s2_collect_stack_caps(g, env, p, tb, order)
+    let S2CapScan { caps, defined, has_mut, def_pos, def_op } = move scan
+    let ncaps = caps.len()
+    if ncaps == 0 { return ([], []) }
+    let entry_made = s2_stack_cap_entry_made(nb, caps, succ_off, succ_ids)
+    let hold = blood.prove.own_callable_carrier_types(env.module, memo)
+    let ns = env.header.slots.len()
+    let reg_hold = [s2_ty_holds_callable(hold, s2_temp_bir_ty(g, env, p, blood.Ordinal.of(ti))) for ti in 0..nt]
+    let slot_hold = [s2_ty_holds_callable(hold, env.header.slots[si].ty) for si in 0..ns]
+    // A register no op defines starts fully unknown, as `vb_cap_map_with_defs` seeds it.
+    // Backfill only the ops visited before the first stack-closure capture allocated `defined`.
+    if nt > 0 {
+        for pos in 0..def_pos {
+            for oi in g.blocks.rows[order[pos]].ops {
+                if !env.op_elide_read(oi) { s2_mark_defined(g.op_view(oi), nt, mut defined) }
+            }
+        }
+        let b_first = order[def_pos]
+        for j in 0..def_op {
+            let oi = g.blocks.rows[b_first].ops[j]
+            if !env.op_elide_read(oi) { s2_mark_defined(g.op_view(oi), nt, mut defined) }
+        }
+    }
+    let mut_hold_slots: Vec<u32> = []
+    let mut_hold_mask: u64 = 0u64
+    if has_mut {
+        for ci in 0..ncaps {
+            if caps[ci].mutates {
+                let r = caps[ci].slot.to_u64()
+                if r < ns && slot_hold[r] {
+                    mut_hold_slots.push(caps[ci].slot)
+                    if ci < 63 { mut_hold_mask = mut_hold_mask | (1u64 << ci) }
+                }
+            }
+        }
+    }
+    let reg_cap = [if !defined[ti] && reg_hold[ti] { S2_CAP_UNK } else { 0u64 } for ti in 0..nt]
+    let slot_cap = [
+        if !(env.header.slots[si].kind is compiler.BirSlotKind.Local || env.header.slots[si].kind is compiler.BirSlotKind.Temp) && slot_hold[si] {
+            S2_CAP_UNK
+        } else {
+            0u64
+        }
+        for si in 0..ns
+    ]
+    let ctx = S2CapCtx { g, env, p, reg_hold, slot_hold, caps, mut_hold_slots, mut_hold_mask }
+    s2_solve_cap_bits(ctx, order, mut reg_cap, mut slot_cap)
+    s2_collect_call_touches(ctx, order, reg_cap, slot_cap, mut entry_made)
+}
+
+priv fn s2_push_place_reg_reads(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, pid: blood.cfg.PlaceId, mut out: Vec<u32>) {
+    let pl = g.place_view(pid)
+    if pl.root is blood.cfg.Root.Temp { temp } && blood.cfg.cfg_defines(env, temp) {
+        out.push(blood.Ordinal.index(temp).to_u32())
+    }
+    for st in pl.steps {
+        if st is blood.cfg.Step.Element { at } { out.push(blood.Ordinal.index(at).to_u32()) }
+    }
+}
+
+priv fn s2_push_op_reg_reads(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, oi: blood.cfg.OpId, mut out: Vec<u32>) {
+    out.clear()
+    if env.op_elide_read(oi) { return }
+    match g.op_view(oi) {
+        blood.cfg.Op.Read { site } | blood.cfg.Op.Bind { site } => s2_push_place_reg_reads(g, env, g.use_site(site).place, mut out)
+        blood.cfg.Op.Fill { dst, src } => {
+            out.push(blood.Ordinal.index(src).to_u32())
+            s2_push_place_reg_reads(g, env, dst, mut out)
+        }
+        blood.cfg.Op.Make { parts } => for pt in parts { out.push(blood.Ordinal.index(pt).to_u32()) }
+        blood.cfg.Op.Call { args } | blood.cfg.Op.Intrinsic { args } | blood.cfg.Op.Pure { args } => {
+            for a in args {
+                match a {
+                    blood.cfg.Arg.Temp { temp } => out.push(blood.Ordinal.index(temp).to_u32())
+                    blood.cfg.Arg.Site { site } => s2_push_place_reg_reads(g, env, g.use_site(site).place, mut out)
+                }
+            }
+        }
+        blood.cfg.Op.Closure { captures } => {
+            for cs in captures { s2_push_place_reg_reads(g, env, g.use_site(cs).place, mut out) }
+        }
+        blood.cfg.Op.Assert { cond } => out.push(blood.Ordinal.index(cond).to_u32())
+        blood.cfg.Op.Enter | blood.cfg.Op.Leave | blood.cfg.Op.ScopeEnd | blood.cfg.Op.SpliceMut => ()
+    }
+}
+
+priv fn s2_op_slot_access(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, oi: blood.cfg.OpId, cap_off: Vec<u32>, cap_touches: Vec<S2CapTouch>, mut reads: Vec<u32>) -> Option<u32> {
+    reads.clear()
+    if env.op_elide_read(oi) { return .None }
+    let idx = blood.Ordinal.index(oi)
+    let whole: Option<u32> = match g.ops.rows[idx] {
+        blood.cfg.Op.Read { site } => {
+            if plan_place_slot(g, env, g.use_site(site).place) is .Some(s) { reads.push(s.to_u32()) }
+            Option.None
+        }
+        blood.cfg.Op.Bind { local, site } => {
+            if plan_place_slot(g, env, g.use_site(site).place) is .Some(s) { reads.push(s.to_u32()) }
+            Option.Some(blood.Ordinal.index(local).to_u32())
+        }
+        blood.cfg.Op.Fill { dst } => {
+            if plan_place_slot(g, env, dst) is .Some(s) {
+                if g.place_view(dst).steps.len() == 0 {
+                    Option.Some(s.to_u32())
+                } else {
+                    reads.push(s.to_u32())
+                    Option.None
+                }
+            } else {
+                Option.None
+            }
+        }
+        blood.cfg.Op.Call { callee, args } => {
+            if callee is blood.Callee.Local { local } { reads.push(local) }
+            for a in args {
+                if a is blood.cfg.Arg.Site { site } && plan_place_slot(g, env, g.use_site(site).place) is .Some(s) {
+                    reads.push(s.to_u32())
+                }
+            }
+            if idx + 1 < cap_off.len() {
+                for ci in cap_off[idx].to_u64()..cap_off[idx + 1].to_u64() { reads.push(cap_touches[ci].slot) }
+            }
+            Option.None
+        }
+        blood.cfg.Op.Intrinsic { args } | blood.cfg.Op.Pure { args } => {
+            for a in args {
+                if a is blood.cfg.Arg.Site { site } && plan_place_slot(g, env, g.use_site(site).place) is .Some(s) {
+                    reads.push(s.to_u32())
+                }
+            }
+            Option.None
+        }
+        blood.cfg.Op.Closure { captures } => {
+            for cs in captures {
+                if plan_place_slot(g, env, g.use_site(cs).place) is .Some(s) { reads.push(s.to_u32()) }
+            }
+            Option.None
+        }
+        blood.cfg.Op.Make | blood.cfg.Op.Assert | blood.cfg.Op.Enter | blood.cfg.Op.Leave | blood.cfg.Op.ScopeEnd | blood.cfg.Op.SpliceMut => Option.None
+    }
+    whole
+}

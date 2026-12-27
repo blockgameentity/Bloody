@@ -1,0 +1,476 @@
+/// Profile parsing, run records, and statistical summaries for `bdev ab` (`blood-ab.v1`).
+namespace bdev;
+
+/// Report schema version emitted by `bdev ab --json`.
+pub const AB_SCHEMA: str = "blood-ab.v1"
+
+/// Host 1-minute load-average warning threshold as a fraction of logical CPUs.
+pub const AB_LOAD_WARN_RATIO: f64 = 0.5
+
+/// Maximum non-blank trailing lines saved in `stderr_tail` for a failing run.
+priv const AB_STDERR_TAIL_LINES: u64 = 5u64
+
+/// Maximum trailing bytes kept in `stderr_tail` (clipped on a UTF-8 boundary).
+priv const AB_STDERR_TAIL_BYTES: u64 = 500u64
+
+/// Which binary of an A/B pair ran.
+@derive(std.Eq, std.Show, Copy)
+pub enum AbSide {
+    Base,
+    Cand,
+}
+
+/// Canonical JSON/text label for `side`.
+pub fn AbSide.label(side: AbSide) -> str {
+    match side {
+        AbSide.Base => "base",
+        AbSide.Cand => "cand",
+    }
+}
+
+/// Host 1-, 5-, and 15-minute load averages.
+@derive(std.Eq, std.Show, Copy)
+pub struct AbLoadAvg {
+    m1: f64,
+    m5: f64,
+    m15: f64,
+}
+
+/// Aggregated duration (nanoseconds) for one compiler stage inside a single run.
+@derive(std.Eq, std.Show)
+pub struct AbStageEntry {
+    stage: str,
+    total_ns: f64,
+}
+
+/// One entry in a profile's `slowest` array.
+@derive(std.Eq, std.Show)
+pub struct AbSlowestItem {
+    stage: str,
+    name: str,
+    ns: f64,
+    detail: str,
+}
+
+/// Metrics parsed from a single run's `--self-profile-json` record.
+pub struct AbMetrics {
+    has_profile: bool,
+    profile_wall_ns: Option<f64>,
+    peak_rss_bytes: Option<f64>,
+    main_thread_allocs: Option<f64>,
+    main_thread_alloc_bytes: Option<f64>,
+    total_allocs: Option<f64>,
+    stages: Vec<AbStageEntry>,
+    slowest: Vec<AbSlowestItem>,
+}
+
+/// One executed child invocation inside `bdev ab`.
+pub struct AbRun {
+    round: u64,
+    order: str,
+    seq: u64,
+    side: AbSide,
+    exit_code: u64,
+    wall_ns: u64,
+    metrics: AbMetrics,
+    loadavg: Option<AbLoadAvg>,
+    stderr_tail: Option<str>,
+}
+
+/// Type-7 quantile summary for a non-empty numeric sample.
+@derive(std.Eq, std.Show, Copy)
+pub struct AbSeries {
+    n: u64,
+    median: f64,
+    min: f64,
+    max: f64,
+    p25: f64,
+    p75: f64,
+    iqr: f64,
+}
+
+/// Paired baseline vs candidate summary with median delta percentage.
+@derive(std.Eq, std.Show)
+pub struct AbComp {
+    base: Option<AbSeries>,
+    cand: Option<AbSeries>,
+    delta_pct: Option<f64>,
+}
+
+/// Comparison row for one compiler stage.
+pub struct AbStageComp {
+    stage: str,
+    comp: AbComp,
+}
+
+/// Comparison row for one `slowest` item (`stage:name`, or `name` when `stage` is empty).
+pub struct AbSlowestComp {
+    key: str,
+    stage: str,
+    name: str,
+    comp: AbComp,
+}
+
+/// Aggregate comparisons over exit-0 runs.
+pub struct AbSummary {
+    wall_ns: Option<AbComp>,
+    profile_wall_ns: Option<AbComp>,
+    peak_rss_bytes: Option<AbComp>,
+    main_thread_allocs: Option<AbComp>,
+    main_thread_alloc_bytes: Option<AbComp>,
+    total_allocs: Option<AbComp>,
+    stages: Vec<AbStageComp>,
+    slowest: Vec<AbSlowestComp>,
+}
+
+/// Per-side invocation counts in the final report.
+pub struct AbSideInfo {
+    bin: str,
+    ok: u64,
+    total: u64,
+    profiled: u64,
+}
+
+/// Host metadata in the final report.
+@derive(Copy)
+pub struct AbHostInfo {
+    cpu_count: u64,
+    load_warn_threshold: f64,
+    loadavg_start: Option<AbLoadAvg>,
+    loadavg_max_1m: Option<f64>,
+}
+
+/// Complete `blood-ab.v1` report rendered to JSON or text.
+pub struct AbReport {
+    rounds: u64,
+    order: Vec<str>,
+    workdir: str,
+    args: Vec<str>,
+    injected_db: bool,
+    injected_self_profile_json: bool,
+    isolate_obj_cache: bool,
+    std_from_source: bool,
+    host: AbHostInfo,
+    warnings: Vec<str>,
+    base: AbSideInfo,
+    cand: AbSideInfo,
+    summary: AbSummary,
+    runs: Vec<AbRun>,
+}
+
+/// Finite `f64` value of JSON number `v`, or `None` for booleans, nulls, strings, and non-finite numbers.
+pub fn ab_as_number(v: std.json.Value) -> Option<f64> {
+    let .Some(x) = jnum(v) else { return .None }
+    if x.is_finite() { .Some(x) } else { .None }
+}
+
+/// Type-7 quantile summary for `values`, or `None` when empty.
+pub fn ab_summarize(values: [f64]) -> Option<AbSeries> {
+    if values.len == 0u64 { return .None }
+    let xs: Vec<f64> = Vec.with_capacity(values.len)
+    for v in values { xs.push(v) }
+    std.perf.stats.sort_f64(mut xs)
+    let n: u64 = xs.len()
+    let p25: f64 = std.perf.stats.quantile_sorted(xs.view_of(), 0.25)
+    let p75: f64 = std.perf.stats.quantile_sorted(xs.view_of(), 0.75)
+    let median: f64 = std.perf.stats.quantile_sorted(xs.view_of(), 0.5)
+    .Some(AbSeries {
+        n,
+        median,
+        min: xs[0u64],
+        max: xs[n - 1u64],
+        p25,
+        p75,
+        iqr: p75 - p25,
+    })
+}
+
+/// Relative change `((cand - base) / base) * 100`, clamping sub-`1e-12` noise to `0.0`.
+pub fn ab_delta_pct(base_med: Option<f64>, cand_med: Option<f64>) -> Option<f64> {
+    let .Some(bm) = base_med else { return .None }
+    let .Some(cm) = cand_med else { return .None }
+    if bm == 0.0 { return .None }
+    let pct: f64 = ((cm - bm) / bm) * 100.0
+    if pct.abs() < 1e-12 { return .Some(0.0) }
+    .Some(pct)
+}
+
+/// Compares baseline and candidate samples, returning `None` when both sides are empty.
+pub fn ab_compare_series(base_vals: [f64], cand_vals: [f64]) -> Option<AbComp> {
+    let bs: Option<AbSeries> = ab_summarize(base_vals)
+    let cs: Option<AbSeries> = ab_summarize(cand_vals)
+    if bs is .None && cs is .None { return .None }
+    let bm: Option<f64> = match bs { .Some(s) => .Some(s.median), .None => .None }
+    let cm: Option<f64> = match cs { .Some(s) => .Some(s.median), .None => .None }
+    .Some(AbComp { base: bs, cand: cs, delta_pct: ab_delta_pct(bm, cm) })
+}
+
+/// Scans `text` bottom-up for the last JSON object containing `"profile"` with `mode != "off"`.
+pub fn ab_parse_profile_from_text(text: str) -> Option<std.json.Value> {
+    let lines: Vec<str> = std.text.split(text, "\n")
+    let i: u64 = lines.len()
+    while i > 0u64 {
+        i -= 1u64
+        let stripped: str = lines[i].trim()
+        if !stripped.starts_with("{") || !stripped.contains("\"profile\"") { continue }
+        let obj: std.json.Value = try { std.json.Value.parse(stripped)? } catch { std.json.Bad { .. } => continue }
+        if obj is std.json.Value.Object { .. } && jhas(obj, "profile") && !jstr_is(jget(obj, "mode"), "off") {
+            return .Some(obj)
+        }
+    }
+    .None
+}
+
+/// Locates the profile JSON object in `stderr_text`, falling back to `stdout_text`.
+pub fn ab_parse_profile_json(stderr_text: str, stdout_text: str) -> Option<std.json.Value> {
+    if ab_parse_profile_from_text(stderr_text) is .Some(prof) { return .Some(prof) }
+    ab_parse_profile_from_text(stdout_text)
+}
+
+priv fn ab_empty_metrics() -> AbMetrics {
+    AbMetrics {
+        has_profile: false,
+        profile_wall_ns: .None,
+        peak_rss_bytes: .None,
+        main_thread_allocs: .None,
+        main_thread_alloc_bytes: .None,
+        total_allocs: .None,
+        stages: [],
+        slowest: [],
+    }
+}
+
+priv fn ab_pick_alloc(prof: std.json.Value, alloc: std.json.Value, key: str) -> Option<f64> {
+    if ab_as_number(jget(alloc, key)) is .Some(v) { return .Some(v) }
+    ab_as_number(jget(prof, key))
+}
+
+/// Extracts scalar, stage, and `slowest` metrics from an optional profile object.
+pub fn ab_extract_profile_metrics(prof_opt: Option<std.json.Value>) -> AbMetrics {
+    let .Some(prof) = prof_opt else { return ab_empty_metrics() }
+    let raw_alloc: std.json.Value = jget(prof, "alloc")
+    let alloc: std.json.Value = if raw_alloc is std.json.Value.Object { .. } { raw_alloc } else { std.json.Value.Null }
+
+    let stages: Vec<AbStageEntry> = []
+    let stage_idx: Map<str, u64> = Map.new<str, u64>()
+    for item in jitems(jget(prof, "stages")) {
+        if !(item is std.json.Value.Object { .. }) { continue }
+        let .Some(name) = jstr(jget(item, "stage")) else { continue }
+        if name.len() == 0u64 { continue }
+        let .Some(total_ns) = ab_as_number(jget(item, "total_ns")) else { continue }
+        match stage_idx.get_cloned(name) {
+            .Some(pos) => { stages[pos].total_ns += total_ns },
+            .None => {
+                stage_idx.insert(name.clone(), stages.len())
+                stages.push(AbStageEntry { stage: name, total_ns })
+            },
+        }
+    }
+
+    let slowest: Vec<AbSlowestItem> = []
+    for item in jitems(jget(prof, "slowest")) {
+        if !(item is std.json.Value.Object { .. }) { continue }
+        let .Some(name) = jstr(jget(item, "name")) else { continue }
+        if name.len() == 0u64 { continue }
+        let .Some(ns) = ab_as_number(jget(item, "ns")) else { continue }
+        let stage: str = jstr(jget(item, "stage")) ?? ""
+        let detail: str = jstr(jget(item, "detail")) ?? ""
+        slowest.push(AbSlowestItem { stage, name, ns, detail })
+    }
+
+    AbMetrics {
+        has_profile: true,
+        profile_wall_ns: ab_as_number(jget(prof, "wall_ns")),
+        peak_rss_bytes: ab_as_number(jget(prof, "peak_rss_bytes")),
+        main_thread_allocs: ab_pick_alloc(prof, alloc, "main_thread_allocs"),
+        main_thread_alloc_bytes: ab_pick_alloc(prof, alloc, "main_thread_alloc_bytes"),
+        total_allocs: ab_pick_alloc(prof, alloc, "total_allocs"),
+        stages,
+        slowest,
+    }
+}
+
+/// Last 5 non-blank lines of `text`, right-trimmed and clipped to at most 500 trailing UTF-8 bytes.
+pub fn ab_tail_text(text: str) -> str {
+    let lines: Vec<str> = []
+    for raw in std.text.split(text, "\n") {
+        if raw.trim().len() > 0u64 {
+            lines.push(raw.trim_end())
+        }
+    }
+    let start: u64 = if lines.len() > AB_STDERR_TAIL_LINES { lines.len() - AB_STDERR_TAIL_LINES } else { 0u64 }
+    let tail: Vec<str> = []
+    for i in start..lines.len() { tail.push(lines[i].clone()) }
+    let joined: str = std.text.join(tail, "\n")
+    if joined.len() <= AB_STDERR_TAIL_BYTES { return joined }
+    let b: [u8] = joined
+    let cut: u64 = b.len() - AB_STDERR_TAIL_BYTES
+    while cut < b.len() && (b[cut] & 0xc0u8) == 0x80u8 {
+        cut += 1u64
+    }
+    joined[cut..b.len()].clone()
+}
+
+priv fn ab_cmp_desc_median(a_comp: AbComp, a_name: str, b_comp: AbComp, b_name: str) -> std.Ordering {
+    let ab: f64 = match a_comp.base { .Some(s) => s.median, .None => -1.0 }
+    let ac: f64 = match a_comp.cand { .Some(s) => s.median, .None => -1.0 }
+    let a_max: f64 = if ab > ac { ab } else { ac }
+    let bb: f64 = match b_comp.base { .Some(s) => s.median, .None => -1.0 }
+    let bc: f64 = match b_comp.cand { .Some(s) => s.median, .None => -1.0 }
+    let b_max: f64 = if bb > bc { bb } else { bc }
+    if a_max > b_max { return std.Ordering.Less }
+    if a_max < b_max { return std.Ordering.Greater }
+    a_name.cmp(b_name)
+}
+
+priv struct AbSlowBucket {
+    priv key: str,
+    priv stage: str,
+    priv name: str,
+    priv base: Vec<f64>,
+    priv cand: Vec<f64>,
+}
+
+priv struct AbStageBucket {
+    priv stage: str,
+    priv base: Vec<f64>,
+    priv cand: Vec<f64>,
+}
+
+priv fn ab_push_opt(mut dst: Vec<f64>, val: Option<f64>) {
+    if val is .Some(x) { dst.push(x) }
+}
+
+/// Computes aggregate base-vs-candidate comparisons using only exit-0 runs.
+pub fn ab_build_summary(runs: [AbRun]) -> AbSummary {
+    let b_wall: Vec<f64> = []
+    let c_wall: Vec<f64> = []
+    let b_pwall: Vec<f64> = []
+    let c_pwall: Vec<f64> = []
+    let b_rss: Vec<f64> = []
+    let c_rss: Vec<f64> = []
+    let b_ma: Vec<f64> = []
+    let c_ma: Vec<f64> = []
+    let b_mab: Vec<f64> = []
+    let c_mab: Vec<f64> = []
+    let b_ta: Vec<f64> = []
+    let c_ta: Vec<f64> = []
+
+    let stage_buckets: Vec<AbStageBucket> = []
+    let stage_idx: Map<str, u64> = Map.new<str, u64>()
+    let slow_buckets: Vec<AbSlowBucket> = []
+    let slow_idx: Map<str, u64> = Map.new<str, u64>()
+
+    for r in runs {
+        if r.exit_code != 0u64 { continue }
+        let is_base: bool = r.side is AbSide.Base
+        let w: f64 = r.wall_ns.to_f64()
+        if is_base {
+            b_wall.push(w)
+            ab_push_opt(mut b_pwall, r.metrics.profile_wall_ns)
+            ab_push_opt(mut b_rss, r.metrics.peak_rss_bytes)
+            ab_push_opt(mut b_ma, r.metrics.main_thread_allocs)
+            ab_push_opt(mut b_mab, r.metrics.main_thread_alloc_bytes)
+            ab_push_opt(mut b_ta, r.metrics.total_allocs)
+        } else {
+            c_wall.push(w)
+            ab_push_opt(mut c_pwall, r.metrics.profile_wall_ns)
+            ab_push_opt(mut c_rss, r.metrics.peak_rss_bytes)
+            ab_push_opt(mut c_ma, r.metrics.main_thread_allocs)
+            ab_push_opt(mut c_mab, r.metrics.main_thread_alloc_bytes)
+            ab_push_opt(mut c_ta, r.metrics.total_allocs)
+        }
+
+        for st in r.metrics.stages {
+            let pos: u64 = match stage_idx.get_cloned(st.stage) {
+                .Some(p) => p,
+                .None => {
+                    let p: u64 = stage_buckets.len()
+                    stage_idx.insert(st.stage.clone(), p)
+                    stage_buckets.push(AbStageBucket { stage: st.stage.clone(), base: [], cand: [] })
+                    p
+                },
+            }
+            if is_base { stage_buckets[pos].base.push(st.total_ns) } else { stage_buckets[pos].cand.push(st.total_ns) }
+        }
+
+        let per_run_keys: Vec<str> = []
+        let per_run_vals: Vec<f64> = []
+        let per_run_idx: Map<str, u64> = Map.new<str, u64>()
+        let per_run_stage: Vec<str> = []
+        let per_run_name: Vec<str> = []
+        for item in r.metrics.slowest {
+            let key: str = if item.stage.len() > 0u64 { "${item.stage}:${item.name}" } else { item.name.clone() }
+            match per_run_idx.get_cloned(key) {
+                .Some(p) => {
+                    if item.ns > per_run_vals[p] { per_run_vals[p] = item.ns }
+                },
+                .None => {
+                    let p: u64 = per_run_keys.len()
+                    per_run_idx.insert(key.clone(), p)
+                    per_run_keys.push(key)
+                    per_run_vals.push(item.ns)
+                    per_run_stage.push(item.stage.clone())
+                    per_run_name.push(item.name.clone())
+                },
+            }
+        }
+        for i in 0u64..per_run_keys.len() {
+            let key: str = per_run_keys[i].clone()
+            let pos: u64 = match slow_idx.get_cloned(key) {
+                .Some(p) => p,
+                .None => {
+                    let p: u64 = slow_buckets.len()
+                    slow_idx.insert(key.clone(), p)
+                    slow_buckets.push(AbSlowBucket {
+                        key: key.clone(),
+                        stage: per_run_stage[i].clone(),
+                        name: per_run_name[i].clone(),
+                        base: [],
+                        cand: [],
+                    })
+                    p
+                },
+            }
+            if is_base {
+                // Base metadata wins over candidate on key collision, matching `{**c_meta, **b_meta}`.
+                slow_buckets[pos].stage = per_run_stage[i].clone()
+                slow_buckets[pos].name = per_run_name[i].clone()
+                slow_buckets[pos].base.push(per_run_vals[i])
+            } else {
+                slow_buckets[pos].cand.push(per_run_vals[i])
+            }
+        }
+    }
+
+    let stages: Vec<AbStageComp> = []
+    for sb in stage_buckets {
+        if ab_compare_series(sb.base.view_of(), sb.cand.view_of()) is .Some(comp) {
+            stages.push(AbStageComp { stage: sb.stage.clone(), comp })
+        }
+    }
+    stages.sort_by(|a: AbStageComp, b: AbStageComp| -> std.Ordering {
+        ab_cmp_desc_median(a.comp, a.stage, b.comp, b.stage)
+    })
+
+    let slowest: Vec<AbSlowestComp> = []
+    for sb in slow_buckets {
+        if ab_compare_series(sb.base.view_of(), sb.cand.view_of()) is .Some(comp) {
+            slowest.push(AbSlowestComp { key: sb.key.clone(), stage: sb.stage.clone(), name: sb.name.clone(), comp })
+        }
+    }
+    slowest.sort_by(|a: AbSlowestComp, b: AbSlowestComp| -> std.Ordering {
+        ab_cmp_desc_median(a.comp, a.key, b.comp, b.key)
+    })
+
+    AbSummary {
+        wall_ns: ab_compare_series(b_wall.view_of(), c_wall.view_of()),
+        profile_wall_ns: ab_compare_series(b_pwall.view_of(), c_pwall.view_of()),
+        peak_rss_bytes: ab_compare_series(b_rss.view_of(), c_rss.view_of()),
+        main_thread_allocs: ab_compare_series(b_ma.view_of(), c_ma.view_of()),
+        main_thread_alloc_bytes: ab_compare_series(b_mab.view_of(), c_mab.view_of()),
+        total_allocs: ab_compare_series(b_ta.view_of(), c_ta.view_of()),
+        stages,
+        slowest,
+    }
+}

@@ -1,0 +1,1441 @@
+/// Closed-world dead-branch and dead-variant pruning for Release builds.
+///
+/// Facts start at `Known.Never` and grow monotonically to a fixpoint. Any type
+/// whose values may come from outside what this pass models (roots, exports, C
+/// calls and callbacks, raw memory, `RtCellAddr`, unions, `@interior_mut`
+/// structs, unmodeled place writes, and `MakeFn`/`MakeStackFn` targets) is
+/// opened: every variant may exist and every field holds `Any`. Once converged,
+/// any live tag read on a non-`Never` value with no observed variant opens its
+/// enum, and any live branch or switch with zero arms widens to `Any`, so a
+/// live switch never collapses into a trap. `sink_verified` checks every
+/// rewritten body before it replaces the original.
+namespace blood.link;
+
+/// Abstract value held by a register, slot, return, or nominal field.
+/// `Case` means an enum value of that variant index with any payload.
+@derive(Copy, Eq)
+priv enum Known { Never, Bits { v: u64 }, Case { v: u32 }, Any }
+
+/// A baked constant passed to [[prune_dead_branches]], keyed by the definition
+/// hash that `LinkUnit.refs` loads it through.
+pub struct KnownConst {
+    pub def: blood.Hash,
+    pub nodes: Vec<compiler.BirConstNode>,
+    pub root: u32,
+    pub slice: UnitConstSlice,
+}
+
+priv const KNOWN_NONE: u32 = std.u32.MAX
+priv const KNOWN_MAX_BAKE_DEPTH: u64 = 128
+priv const KNOWN_BUDGET_FACTOR: u64 = 128
+priv const KNOWN_BUDGET_BASE: u64 = 1_000_000
+
+priv struct KnownCase { priv name: str, priv fields: Vec<str>, priv tys: Vec<u32> }
+
+priv struct KnownNominal {
+    priv cases: Vec<KnownCase>,
+    priv types: Vec<compiler.BirTypeNode>,
+    priv defs: Vec<u32>,
+    /// When `!= KNOWN_NONE`, `cases[..].tys` index `units[unit_owner]` (used for
+    /// synthetic `ResultOf` enums without cloning types).
+    priv unit_owner: u32,
+}
+
+priv struct KnownUnit {
+    priv f: compiler.BirFunction,
+    priv types: Vec<compiler.BirTypeNode>,
+    priv noms: Vec<u32>,
+    priv fns: Vec<u32>,
+    priv consts: Vec<u32>,
+    priv inout_slots: std.BitSet,
+}
+
+priv struct KnownProgram {
+    priv noms: Vec<KnownNominal>,
+    priv units: Vec<KnownUnit>,
+    priv consts: [KnownConst],
+    priv const_defs: Vec<Vec<u32>>,
+    priv callers: Vec<Vec<u32>>,
+    priv nom_readers: Vec<Vec<u32>>,
+}
+
+priv struct KnownScratch {
+    priv reads: Vec<u32>,
+    priv ops: Vec<compiler.OpOperand>,
+    priv succs: Vec<u32>,
+    priv arms: Vec<u64>,
+    priv seen_case: Vec<u32>,
+    priv case_stamp: u32,
+    priv blk_q: Vec<u32>,
+}
+
+priv struct KnownFacts {
+    priv made: Vec<Vec<bool>>,
+    priv made_count: Vec<u64>,
+    priv first_made: Vec<u32>,
+    priv fields: Vec<Vec<Vec<Known>>>,
+    priv open: Vec<bool>,
+    priv escaped: Vec<bool>,
+    priv regs: Vec<Vec<Known>>,
+    priv slots: Vec<Vec<Known>>,
+    priv rets: Vec<Known>,
+    priv run: Vec<Vec<bool>>,
+    /// Enum row + 1 when a register holds that closed enum's tag; `0` if unset,
+    /// `KNOWN_NONE` once it may hold any other value (including opened enums).
+    priv tags: Vec<Vec<u32>>,
+    priv live: Vec<bool>,
+    priv queued: Vec<bool>,
+    priv queue: Vec<u32>,
+    priv q_head: u64,
+    /// Currently visited unit index (`std.u64.MAX` outside [[known_visit]]).
+    priv cur: u64,
+    priv local_dirty: bool,
+    priv budget: u64,
+    /// Lazy per-const `(scope, ty)` stamp per node for cycle-safe DAG walking.
+    priv baked: Vec<Vec<u64>>,
+    /// Set on abort-class malformed inputs, reached `FnSummary`, or budget hit.
+    priv abort: bool,
+}
+
+priv fn known_join(a: Known, b: Known) -> Known {
+    if a is .Never || a == b { b } else if b is .Never { a } else { .Any }
+}
+priv fn known_row(rows: Vec<u32>, def: u32) -> u32 {
+    if def.to_u64() < rows.len() { rows[def.to_u64()] } else { KNOWN_NONE }
+}
+priv fn known_reg(x: KnownFacts, b: u64, r: u32) -> Known {
+    if r.to_u64() < x.regs[b].len() { x.regs[b][r.to_u64()] } else { .Any }
+}
+priv fn known_slot(x: KnownFacts, b: u64, s: u32) -> Known {
+    if s.to_u64() < x.slots[b].len() { x.slots[b][s.to_u64()] } else { .Any }
+}
+priv fn known_tag(x: KnownFacts, b: u64, r: u32) -> u32 {
+    if r.to_u64() < x.tags[b].len() { x.tags[b][r.to_u64()] } else { KNOWN_NONE }
+}
+priv fn known_reg_ty(w: KnownProgram, b: u64, r: u32) -> Option<u32> {
+    let i = r.to_u64()
+    if i < w.units[b].f.reg_types.len() { .Some(w.units[b].f.reg_types[i]) } else { .None }
+}
+priv fn known_flag(on: bool) -> Known { .Bits { v: if on { 1 } else { 0 } } }
+priv fn known_scalar(s: compiler.BirScalar, bits: u64) -> Known {
+    if compiler.is_float(s) { .Any } else { .Bits { v: compiler.canonical_scalar_bits(s, bits) } }
+}
+
+priv fn known_spend(mut x: KnownFacts, cost: u64) -> bool {
+    if x.budget < cost { x.budget = 0; x.abort = true; false } else { x.budget -= cost; true }
+}
+
+priv fn known_enqueue(mut x: KnownFacts, b: u64) {
+    if b == x.cur { x.local_dirty = true; return }
+    if b < x.live.len() && x.live[b] && !x.queued[b] {
+        x.queued[b] = true
+        x.queue.push(b.to_u32())
+    }
+}
+
+priv fn known_wake_list(mut x: KnownFacts, list: Vec<u32>) {
+    if list.is_empty() || !known_spend(mut x, list.len()) { return }
+    for u in list { known_enqueue(mut x, u.to_u64()) }
+}
+
+priv fn known_pop_queue(mut x: KnownFacts) -> Option<u64> {
+    if x.q_head >= x.queue.len() { return .None }
+    let b = x.queue[x.q_head].to_u64()
+    x.q_head += 1
+    if x.q_head == x.queue.len() { x.queue.clear(); x.q_head = 0 }
+    x.queued[b] = false
+    .Some(b)
+}
+
+priv fn known_grow_field(
+    w: KnownProgram, mut x: KnownFacts, nom: u32, case: u64, i: u64, v: Known,
+) {
+    if nom == KNOWN_NONE { return }
+    let n = nom.to_u64()
+    if n >= x.fields.len() || case >= x.fields[n].len() || i >= x.fields[n][case].len() { return }
+    let old = x.fields[n][case][i]
+    let now = known_join(old, v)
+    if now != old {
+        x.fields[n][case][i] = now
+        known_wake_list(mut x, w.nom_readers[n])
+    }
+}
+
+priv fn known_field(x: KnownFacts, nom: u32, case: u64, i: u64) -> Known {
+    if nom == KNOWN_NONE { return .Any }
+    let n = nom.to_u64()
+    if n >= x.fields.len() || case >= x.fields[n].len() || i >= x.fields[n][case].len() {
+        return .Any
+    }
+    x.fields[n][case][i]
+}
+
+priv fn known_grow_slot(w: KnownProgram, mut x: KnownFacts, b: u64, s: u32, v: Known) {
+    let i = s.to_u64()
+    if i >= x.slots[b].len() { x.abort = true; return }
+    let now = known_join(x.slots[b][i], v)
+    if now != x.slots[b][i] {
+        x.slots[b][i] = now
+        known_enqueue(mut x, b)
+        if w.units[b].inout_slots.get(i) { known_wake_list(mut x, w.callers[b]) }
+    }
+}
+
+priv fn known_grow_reg(mut x: KnownFacts, b: u64, r: u32, v: Known) -> bool {
+    let i = r.to_u64()
+    if i >= x.regs[b].len() { x.abort = true; return false }
+    let now = known_join(x.regs[b][i], v)
+    if now == x.regs[b][i] { return false }
+    x.regs[b][i] = now
+    known_enqueue(mut x, b)
+    true
+}
+
+priv fn known_make(w: KnownProgram, mut x: KnownFacts, nom: u32, case: u32) {
+    if nom == KNOWN_NONE { return }
+    let (n, c) = (nom.to_u64(), case.to_u64())
+    if n < x.made.len() && c < x.made[n].len() && !x.made[n][c] {
+        x.made[n][c] = true
+        if x.made_count[n] == 0 { x.first_made[n] = case }
+        x.made_count[n] += 1
+        known_wake_list(mut x, w.nom_readers[n])
+    }
+}
+
+priv fn known_is_made(x: KnownFacts, nom: u32, case: u64) -> bool {
+    let n = nom.to_u64()
+    n < x.made.len() && case < x.made[n].len() && x.made[n][case]
+}
+
+priv fn known_any_made(x: KnownFacts, nom: u32) -> bool {
+    let n = nom.to_u64()
+    n < x.made_count.len() && x.made_count[n] > 0
+}
+
+priv fn known_enter(mut x: KnownFacts, b: u64) {
+    if b < x.live.len() && !x.live[b] {
+        x.live[b] = true
+        known_enqueue(mut x, b)
+    }
+}
+
+priv fn known_tag_def(mut x: KnownFacts, b: u64, r: u32, nom: u32) -> bool {
+    let i = r.to_u64()
+    if i >= x.tags[b].len() { x.abort = true; return false }
+    let want = if nom >= KNOWN_NONE - 1 { KNOWN_NONE } else { nom + 1 }
+    let old = x.tags[b][i]
+    if old == want || old == KNOWN_NONE { return false }
+    x.tags[b][i] = if old == 0 { want } else { KNOWN_NONE }
+    known_enqueue(mut x, b)
+    true
+}
+
+/// Cycle-safe walk of `ty` in `types`. When `escape_only` is true, covariant
+/// nominals go into `esc` while only writable/callable positions (`Mut`,
+/// `RuntimeCell`, and `Fn`/`Closure` params) flip to full opening in `open`,
+/// avoiding opening plain return enums such as `main`'s `Result`. Returns
+/// `false` on an out-of-bounds type index or unresolved nominal so callers
+/// abort the pass untouched instead of silently skipping a payload.
+priv fn known_collect_noms(
+    types: Vec<compiler.BirTypeNode>, defs: Vec<u32>, ty: u32,
+    escape_only: bool, mut esc: Vec<u64>, mut open: Vec<u64>,
+) -> bool {
+    if ty.to_u64() >= types.len() { return false }
+    match types[ty.to_u64()] {
+        .Unit | .Bool | .Scalar | .Str | .Simd => return true
+        .Struct { def } | .Enum { def } => {
+            let nom = known_row(defs, def)
+            if nom == KNOWN_NONE { return false }
+            if escape_only { esc.push(nom.to_u64()) } else { open.push(nom.to_u64()) }
+            return true
+        }
+        _ => ()
+    }
+    let seen: Set<u64> = Set.new()
+    let work: Vec<(u32, bool)> = [(ty, escape_only)]
+    loop {
+        let (cur, eo) = work.pop() ?? break
+        if cur.to_u64() >= types.len() { return false }
+        let key = (cur.to_u64() << 1) | if eo { 1u64 } else { 0u64 }
+        if !seen.insert(key) { continue }
+        match types[cur.to_u64()] {
+            .Struct { def } | .Enum { def } => {
+                let nom = known_row(defs, def)
+                if nom == KNOWN_NONE { return false }
+                if eo { esc.push(nom.to_u64()) } else { open.push(nom.to_u64()) }
+            }
+            .Tuple { items } => for it in items { work.push((it, eo)) }
+            .Array { elem, .. } | .Slice { elem } | .Buf { elem } | .View { elem } => {
+                work.push((elem, eo))
+            }
+            .Mut { elem } | .RuntimeCell { elem, .. } => work.push((elem, false))
+            .Fn { params, ret } | .Closure { params, ret, .. } => {
+                for p in params { work.push((p.ty, false)) }
+                work.push((ret, eo))
+            }
+            .Unit | .Bool | .Scalar | .Str | .Simd => ()
+        }
+    }
+    true
+}
+
+priv fn known_collect_nom_field(
+    w: KnownProgram, n: u64, fty: u32, escape_only: bool,
+    mut esc: Vec<u64>, mut open: Vec<u64>,
+) -> bool {
+    let uo = w.noms[n].unit_owner
+    if uo == KNOWN_NONE {
+        known_collect_noms(w.noms[n].types, w.noms[n].defs, fty, escape_only, mut esc, mut open)
+    } else {
+        let ui = uo.to_u64()
+        known_collect_noms(w.units[ui].types, w.units[ui].noms, fty, escape_only, mut esc, mut open)
+    }
+}
+
+priv fn known_drain_open(w: KnownProgram, mut x: KnownFacts, mut pending: Vec<u64>) {
+    let unused: Vec<u64> = []
+    loop {
+        let n = pending.pop() ?? break
+        if n >= w.noms.len() || x.open[n] { continue }
+        let nc = w.noms[n].cases.len()
+        x.open[n] = true; x.escaped[n] = true
+        x.made_count[n] = nc
+        if nc > 0 { x.first_made[n] = 0 }
+        known_wake_list(mut x, w.nom_readers[n])
+        for c in 0..nc {
+            x.made[n][c] = true
+            for i in 0..w.noms[n].cases[c].tys.len() {
+                x.fields[n][c][i] = .Any
+                let fty = w.noms[n].cases[c].tys[i]
+                if !known_collect_nom_field(w, n, fty, false, mut unused, mut pending) {
+                    x.abort = true; return
+                }
+            }
+        }
+    }
+}
+
+priv fn known_open_row(w: KnownProgram, mut x: KnownFacts, n: u64) {
+    if n >= w.noms.len() || x.open[n] { return }
+    let pending: Vec<u64> = [n]
+    known_drain_open(w, mut x, mut pending)
+}
+
+priv fn known_open(
+    w: KnownProgram, mut x: KnownFacts, types: Vec<compiler.BirTypeNode>, defs: Vec<u32>, ty: u32,
+) {
+    let esc: Vec<u64> = []
+    let open: Vec<u64> = []
+    if !known_collect_noms(types, defs, ty, false, mut esc, mut open) { x.abort = true; return }
+    if !open.is_empty() { known_drain_open(w, mut x, mut open) }
+}
+
+priv fn known_open_in(w: KnownProgram, mut x: KnownFacts, b: u64, ty: u32) {
+    known_open(w, mut x, w.units[b].types, w.units[b].noms, ty)
+}
+
+priv fn known_open_reg(w: KnownProgram, mut x: KnownFacts, b: u64, r: u32) {
+    let .Some(ty) = known_reg_ty(w, b, r) else { x.abort = true; return }
+    known_open_in(w, mut x, b, ty)
+}
+
+priv fn known_open_escape_in(w: KnownProgram, mut x: KnownFacts, b: u64, ty: u32) {
+    let esc: Vec<u64> = []
+    let open: Vec<u64> = []
+    if !known_collect_noms(w.units[b].types, w.units[b].noms, ty, true, mut esc, mut open) {
+        x.abort = true; return
+    }
+    loop {
+        let n = esc.pop() ?? break
+        if n >= w.noms.len() || x.escaped[n] { continue }
+        x.escaped[n] = true
+        for c in 0..w.noms[n].cases.len() {
+            for fty in w.noms[n].cases[c].tys {
+                if !known_collect_nom_field(w, n, fty, true, mut esc, mut open) {
+                    x.abort = true; return
+                }
+            }
+        }
+    }
+    if !open.is_empty() { known_drain_open(w, mut x, mut open) }
+}
+
+priv fn known_place_type(f: compiler.BirFunction, p: compiler.BirPlace, back: u64) -> Option<u32> {
+    let n = p.projections.len()
+    if back > n { return .None }
+    if n == back {
+        let r = p.root.to_u64()
+        return if r < f.slots.len() { .Some(f.slots[r].ty) } else { .None }
+    }
+    .Some(compiler.proj_ty(p.projections[n - back - 1]))
+}
+
+priv fn known_place_field(
+    w: KnownProgram, b: u64, p: compiler.BirPlace,
+) -> Option<(u32, u64, u64)> {
+    let n = p.projections.len()
+    if n == 0 { return .None }
+    let ty = (known_place_type(w.units[b].f, p, 1) ?? return .None).to_u64()
+    if ty >= w.units[b].types.len() { return .None }
+    match (p.projections[n - 1], w.units[b].types[ty]) {
+        (.Field { field_idx, .. }, .Struct { def }) => {
+            .Some((known_row(w.units[b].noms, def), 0, field_idx))
+        }
+        (.Variant { variant_idx, field_idx, .. }, .Enum { def }) => {
+            .Some((known_row(w.units[b].noms, def), variant_idx.to_u64(), field_idx))
+        }
+        _ => .None
+    }
+}
+
+priv fn known_held(w: KnownProgram, x: KnownFacts, b: u64, p: compiler.BirPlace) -> Known {
+    if p.projections.is_empty() { return known_slot(x, b, p.root) }
+    let (nom, case, i) = known_place_field(w, b, p) ?? return .Any
+    known_field(x, nom, case, i)
+}
+
+/// Joins `v` into `p`. Unmodeled writes (`.Deref`, `.Index`, `.UnionField`,
+/// tuple `.Field`, or unresolved nominals) open the written type (and the
+/// enclosing union for `.UnionField`) rather than silently dropping the write.
+priv fn known_put(w: KnownProgram, mut x: KnownFacts, b: u64, p: compiler.BirPlace, v: Known) {
+    let f = w.units[b].f
+    if p.root.to_u64() >= f.slots.len() { x.abort = true; return }
+    if p.projections.is_empty() { known_grow_slot(w, mut x, b, p.root, v); return }
+    if p.projections[0] is .Field | .Index | .UnionField {
+        known_grow_slot(w, mut x, b, p.root, .Any)
+    }
+    if known_place_field(w, b, p) is .Some((nom, case, i)) && nom != KNOWN_NONE {
+        let n = nom.to_u64()
+        if n < x.fields.len() && case < x.fields[n].len() && i < x.fields[n][case].len() {
+            known_grow_field(w, mut x, nom, case, i, v)
+            return
+        }
+    }
+    if known_place_type(f, p, 0) is .Some(ty) { known_open_in(w, mut x, b, ty) }
+    if p.projections[p.projections.len() - 1] is .UnionField { .. } {
+        if known_place_type(f, p, 1) is .Some(uty) { known_open_in(w, mut x, b, uty) }
+    }
+}
+
+priv fn known_scalar_fits_nom(w: KnownProgram, sc: compiler.BirScalar, nom: u32) -> bool {
+    if compiler.is_float(sc) || compiler.is_signed_int(sc) { return false }
+    let n = nom.to_u64()
+    if n >= w.noms.len() { return false }
+    let bits = compiler.bit_width(sc)
+    bits >= 64 || w.noms[n].cases.len() <= (1u64 << bits)
+}
+
+priv fn known_tag_fits(w: KnownProgram, b: u64, dst: u32, nom: u32) -> bool {
+    if nom == KNOWN_NONE { return false }
+    let ty = (known_reg_ty(w, b, dst) ?? return false).to_u64()
+    ty < w.units[b].types.len()
+        && w.units[b].types[ty] is .Scalar { scalar }
+        && known_scalar_fits_nom(w, scalar, nom)
+}
+
+/// Tag of enum value `v` for row `nom`. Stays `Never` while `made[nom]` is
+/// empty during the inner fixpoint for monotonicity; [[known_widen_empty_live]]
+/// opens any enum whose tag is read from a live non-`Never` value when
+/// `made[nom]` remains empty at convergence. Opened enums return `Any` for
+/// non-`Case` values so out-of-range tags (e.g. `@repr(u8)` via union or raw
+/// pointer) preserve their `default_bb` trap and tag comparisons.
+priv fn known_tag_of(x: KnownFacts, nom: u32, v: Known) -> Known {
+    match v {
+        .Case { v: c } => return .Bits { v: c.to_u64() }
+        .Never => return .Never
+        .Bits | .Any => ()
+    }
+    if nom == KNOWN_NONE { return .Any }
+    let n = nom.to_u64()
+    if n >= x.made.len() || x.open[n] || x.made[n].is_empty() { return .Any }
+    let mc = x.made_count[n]
+    if mc == 0 { .Never } else if mc == 1 { .Bits { v: x.first_made[n].to_u64() } } else { .Any }
+}
+
+priv fn known_binary(
+    w: KnownProgram, x: KnownFacts, b: u64, op: compiler.BirBinOp, ty: u32, l: u32, r: u32,
+) -> Known {
+    if ty.to_u64() >= w.units[b].types.len() { return .Any }
+    let (is_bool, unsigned) = match w.units[b].types[ty.to_u64()] {
+        .Bool => (true, true)
+        .Scalar { scalar } => {
+            if compiler.is_float(scalar) { return .Any }
+            (false, !compiler.is_signed_int(scalar))
+        }
+        _ => return .Any
+    }
+    let (a, c) = (known_reg(x, b, l), known_reg(x, b, r))
+    if a is .Never || c is .Never { return .Never }
+    if a is .Bits { v: p } && c is .Bits { v: q } {
+        return match op {
+            .Eq => known_flag(p == q), .Ne => known_flag(p != q)
+            .Lt if unsigned => known_flag(p < q), .Le if unsigned => known_flag(p <= q)
+            .Gt if unsigned => known_flag(p > q), .Ge if unsigned => known_flag(p >= q)
+            .BitAnd => .Bits { v: p & q }, .BitOr => .Bits { v: p | q }
+            _ => .Any
+        }
+    }
+    for (tag, other) in [(l, c), (r, a)] {
+        let e = known_tag(x, b, tag)
+        if e != 0 && e != KNOWN_NONE && !x.open[(e - 1).to_u64()] && other is .Bits { v: q } {
+            if !known_any_made(x, e - 1) { return .Never }
+            if !known_is_made(x, e - 1, q) {
+                if op is .Eq { return known_flag(false) }
+                if op is .Ne { return known_flag(true) }
+            }
+        }
+    }
+    if is_bool {
+        if op is .BitAnd && (a == known_flag(false) || c == known_flag(false)) {
+            return known_flag(false)
+        }
+        if op is .BitOr && (a == known_flag(true) || c == known_flag(true)) {
+            return known_flag(true)
+        }
+    }
+    .Any
+}
+
+/// Learns node `id` of constant `k` at `ty` in `(types, defs)` (`scope` is `0`
+/// for the constant's own slice, or `nom + 1` for a nominal).
+priv fn known_bake(
+    w: KnownProgram, mut x: KnownFacts, k: u64, id: u32, scope: u32,
+    types: Vec<compiler.BirTypeNode>, defs: Vec<u32>, ty: u32, depth: u64,
+) -> Known {
+    let nodes = w.consts[k].nodes
+    if id.to_u64() >= nodes.len() || ty.to_u64() >= types.len() { x.abort = true; return .Any }
+    if depth > KNOWN_MAX_BAKE_DEPTH { known_open(w, mut x, types, defs, ty); return .Any }
+    // Handle leaves and primitive-element arrays before allocating the per-node stamp table.
+    match (nodes[id.to_u64()], types[ty.to_u64()]) {
+        (.FnSummary, _) => { x.abort = true; return .Any }
+        (.Unit, .Unit) => return .Bits { v: 0 }
+        (.Bool { value }, .Bool) => return known_flag(value)
+        (.Scalar { scalar, bits }, .Scalar { scalar: want }) if scalar == want => {
+            return known_scalar(scalar, bits)
+        }
+        (.Str, .Str) => return .Any
+        (.Array { .. }, .Array { elem, .. } | .Slice { elem } | .Buf { elem }) => {
+            if elem.to_u64() >= types.len() { x.abort = true; return .Any }
+            if types[elem.to_u64()] is .Bool | .Scalar | .Str | .Unit { return .Any }
+        }
+        _ => ()
+    }
+    if x.baked[k].is_empty() { x.baked[k] = Vec.filled(nodes.len(), 0u64) }
+    let stamp = ((scope.to_u64() + 1u64) << 32) | ty.to_u64()
+    let prev = x.baked[k][id.to_u64()]
+    if prev != 0u64 && prev != stamp { known_open(w, mut x, types, defs, ty); return .Any }
+    let first = prev == 0u64
+    x.baked[k][id.to_u64()] = stamp
+    match (nodes[id.to_u64()], types[ty.to_u64()]) {
+        (.Struct { fields, .. }, .Struct { def }) => {
+            let nom = known_row(defs, def)
+            if first && !known_bake_fields(w, mut x, k, nom, 0, fields, depth + 1) {
+                known_open(w, mut x, types, defs, ty)
+            }
+            .Any
+        }
+        (.Enum { variant, fields, .. }, .Enum { def }) => {
+            let nom = known_row(defs, def)
+            let n = if nom == KNOWN_NONE { 0 } else { w.noms[nom.to_u64()].cases.len() }
+            for c in 0..n {
+                if w.noms[nom.to_u64()].cases[c].name != variant { continue }
+                known_make(w, mut x, nom, c.to_u32())
+                if first && !known_bake_fields(w, mut x, k, nom, c, fields, depth + 1) {
+                    known_open(w, mut x, types, defs, ty)
+                }
+                return .Case { v: c.to_u32() }
+            }
+            known_open(w, mut x, types, defs, ty); .Any
+        }
+        (.Tuple { items }, .Tuple { items: tys }) if items.len() == tys.len() => {
+            if first {
+                for i in 0..items.len() {
+                    let _ = known_bake(w, mut x, k, items[i], scope, types, defs, tys[i], depth + 1)
+                }
+            }
+            .Any
+        }
+        (.Array { items }, .Array { elem, .. } | .Slice { elem } | .Buf { elem }) => {
+            if first {
+                for it in items {
+                    let _ = known_bake(w, mut x, k, it, scope, types, defs, elem, depth + 1)
+                }
+            }
+            .Any
+        }
+        _ => { known_open(w, mut x, types, defs, ty); .Any }
+    }
+}
+
+/// Baked constants require positional field-name agreement (`compiler.same_field_names`
+/// in `consts.blood`); a mismatch returns `false` so the caller opens the nominal.
+priv fn known_bake_fields(
+    w: KnownProgram, mut x: KnownFacts, k: u64, nom: u32, case: u64,
+    fields: Vec<compiler.BirConstField>, depth: u64,
+) -> bool {
+    if nom >= KNOWN_NONE - 1 { return false }
+    let n = nom.to_u64()
+    if case >= w.noms[n].cases.len() || w.noms[n].cases[case].fields.len() != fields.len() {
+        return false
+    }
+    for i in 0..fields.len() {
+        if fields[i].name != w.noms[n].cases[case].fields[i] { return false }
+    }
+    let uo = w.noms[n].unit_owner
+    for i in 0..fields.len() {
+        let fty = w.noms[n].cases[case].tys[i]
+        let v = if uo == KNOWN_NONE {
+            known_bake(
+                w, mut x, k, fields[i].value, nom + 1,
+                w.noms[n].types, w.noms[n].defs, fty, depth,
+            )
+        } else {
+            let ui = uo.to_u64()
+            known_bake(
+                w, mut x, k, fields[i].value, nom + 1,
+                w.units[ui].types, w.units[ui].noms, fty, depth,
+            )
+        }
+        known_grow_field(w, mut x, nom, case, i, v)
+    }
+    true
+}
+
+priv fn known_const(
+    w: KnownProgram, mut x: KnownFacts, b: u64, def: u32, ty: Option<u32>,
+) -> Known {
+    let k = known_row(w.units[b].consts, def)
+    if k == KNOWN_NONE { if ty is .Some(t) { known_open_in(w, mut x, b, t) }; return .Any }
+    let at = k.to_u64()
+    known_bake(
+        w, mut x, at, w.consts[at].root, 0u32,
+        w.consts[at].slice.types, w.const_defs[at], w.consts[at].slice.ty, 0u64,
+    )
+}
+
+priv fn known_open_call_args(
+    w: KnownProgram, mut x: KnownFacts, b: u64, args: Vec<compiler.BirCallArg>,
+) {
+    for a in args {
+        match a {
+            .ByValue { reg, .. } => known_open_reg(w, mut x, b, reg)
+            .ByPlace { place, .. } => {
+                known_put(w, mut x, b, place, .Any)
+                if known_place_type(w.units[b].f, place, 0) is .Some(ty) {
+                    known_open_in(w, mut x, b, ty)
+                }
+            }
+        }
+    }
+}
+
+priv fn known_call(
+    w: KnownProgram, mut x: KnownFacts, b: u64, dst: u32, callee: u32,
+    args: Vec<compiler.BirCallArg>,
+) -> Known {
+    let row = known_row(w.units[b].fns, callee)
+    if row == KNOWN_NONE || args.len() != w.units[row.to_u64()].f.params.len() {
+        known_open_call_args(w, mut x, b, args)
+        known_open_reg(w, mut x, b, dst)
+        if row != KNOWN_NONE { known_root(w, mut x, row.to_u64()) }
+        return .Any
+    }
+    let to = row.to_u64()
+    known_enter(mut x, to)
+    let params = w.units[to].f.params
+    for i in 0..params.len() {
+        let s = params[i].slot
+        match args[i] {
+            .ByValue { reg, .. } => {
+                if reg.to_u64() >= x.regs[b].len() { x.abort = true; return .Any }
+                let v = x.regs[b][reg.to_u64()]
+                known_grow_slot(w, mut x, to, s, v)
+            }
+            .ByPlace { place, convention } => {
+                let v = known_held(w, x, b, place)
+                known_grow_slot(w, mut x, to, s, v)
+                if params[i].convention is .Inout {
+                    let back = known_slot(x, to, s)
+                    known_put(w, mut x, b, place, back)
+                } else if convention is .Inout {
+                    known_put(w, mut x, b, place, .Any)
+                }
+            }
+        }
+    }
+    x.rets[to]
+}
+
+priv fn known_root(w: KnownProgram, mut x: KnownFacts, b: u64) {
+    if b >= w.units.len() { return }
+    known_enter(mut x, b)
+    for p in w.units[b].f.params {
+        known_grow_slot(w, mut x, b, p.slot, .Any)
+        known_open_in(w, mut x, b, p.ty)
+    }
+    known_open_escape_in(w, mut x, b, w.units[b].f.return_type)
+}
+
+/// Ops that only forward already-constructed values (plus explicit rules in
+/// [[known_other]]). Every other op opens its read, written, and defined types.
+priv fn known_passes(op: compiler.BirOp) -> bool {
+    op is .BufGet | .BufPop | .BufNew | .BufFilled | .BufSlice | .BufSet | .BufPush
+        | .BufLen | .BufTruncate | .BufDropFrom | .SliceLen | .SliceSub | .CheckBounds
+        | .MakeArrayRepeat | .MakeTuple | .LendPlace | .RtBindBorrow | .BlackBox
+        | .ArenaAllocSlice | .ArenaEmptySlice | .CallFn | .MakeFn | .MakeStackFn
+        | .DropSlot | .TypeSize | .BufPushWithinCap | .BufGrowU8 | .BufCopyBytes
+}
+
+priv fn known_lend_may_write(w: KnownProgram, b: u64, dst: u32) -> bool {
+    let ty = (known_reg_ty(w, b, dst) ?? return true).to_u64()
+    if ty >= w.units[b].types.len() { return true }
+    let .View { elem } = w.units[b].types[ty] else { return true }
+    elem.to_u64() >= w.units[b].types.len() || w.units[b].types[elem.to_u64()] is .Mut { .. }
+}
+
+priv fn known_learn_tag(
+    w: KnownProgram, x: KnownFacts, b: u64, dst: u32, enum_hash: u32, src_val: Known,
+) -> (u32, Known) {
+    let nom = known_row(w.units[b].noms, enum_hash)
+    if !known_tag_fits(w, b, dst, nom) { return (KNOWN_NONE, .Any) }
+    let owner = if x.open[nom.to_u64()] { KNOWN_NONE } else { nom }
+    (owner, known_tag_of(x, nom, src_val))
+}
+
+priv fn known_learn(
+    w: KnownProgram, mut x: KnownFacts, b: u64, op: compiler.BirOp, mut sc: KnownScratch,
+) {
+    let noms = w.units[b].noms
+    let tag: u32 = KNOWN_NONE
+    let v: Option<(u32, Known)> = match op {
+        .Const { dst, value } => .Some((dst, match value {
+            .Unit => .Bits { v: 0 }
+            .Bool { value: on } => known_flag(on)
+            .Scalar { scalar, bits } => known_scalar(scalar, bits)
+        }))
+        .Copy { dst, src } => .Some((dst, known_reg(x, b, src)))
+        .Unary { dst, op: .BoolNot, src, .. } => .Some((dst, match known_reg(x, b, src) {
+            .Never => .Never, .Bits { v } => known_flag(v == 0), _ => .Any
+        }))
+        .Binary { dst, operand_ty, op: o, lhs, rhs } => {
+            .Some((dst, known_binary(w, x, b, o, operand_ty, lhs, rhs)))
+        }
+        .MakeStruct { dst, struct_hash, fields } => {
+            let nom = known_row(noms, struct_hash)
+            let ok = nom != KNOWN_NONE && w.noms[nom.to_u64()].cases.len() == 1
+                && w.noms[nom.to_u64()].cases[0].tys.len() == fields.len()
+            if ok {
+                for i in 0..fields.len() {
+                    let fv = known_reg(x, b, fields[i]); known_grow_field(w, mut x, nom, 0, i, fv)
+                }
+            } else {
+                known_open_reg(w, mut x, b, dst)
+                for r in fields { known_open_reg(w, mut x, b, r) }
+            }
+            .Some((dst, .Any))
+        }
+        .MakeEnum { dst, enum_hash, variant_idx, fields }
+        | .ConstructRec { dst, enum_hash, variant_idx, fields } => {
+            let (nom, vi) = (known_row(noms, enum_hash), variant_idx.to_u64())
+            let ok = nom != KNOWN_NONE && vi < w.noms[nom.to_u64()].cases.len()
+                && w.noms[nom.to_u64()].cases[vi].tys.len() == fields.len()
+            if ok {
+                known_make(w, mut x, nom, variant_idx)
+                for i in 0..fields.len() {
+                    let fv = known_reg(x, b, fields[i])
+                    known_grow_field(w, mut x, nom, vi, i, fv)
+                }
+                .Some((dst, .Case { v: variant_idx }))
+            } else {
+                known_open_reg(w, mut x, b, dst)
+                for r in fields { known_open_reg(w, mut x, b, r) }
+                .Some((dst, .Any))
+            }
+        }
+        .ExtractField { dst, base_ty, field_idx, .. } => {
+            let out = if base_ty.to_u64() < w.units[b].types.len()
+                && w.units[b].types[base_ty.to_u64()] is .Struct { def }
+            { known_field(x, known_row(noms, def), 0, field_idx) } else { Known.Any }
+            .Some((dst, out))
+        }
+        .ExtractEnumField { dst, enum_hash, variant_idx, field_idx, .. }
+        | .TakeRec { dst, enum_hash, variant_idx, field_idx, .. } => {
+            let nom = known_row(noms, enum_hash)
+            .Some((dst, known_field(x, nom, variant_idx.to_u64(), field_idx)))
+        }
+        .ExtractEnumTag { dst, enum_hash, src } => {
+            let (t, tv) = known_learn_tag(w, x, b, dst, enum_hash, known_reg(x, b, src))
+            tag = t; .Some((dst, tv))
+        }
+        .ReadRecTag { dst, enum_hash, place } => {
+            let (t, tv) = known_learn_tag(w, x, b, dst, enum_hash, known_held(w, x, b, place))
+            tag = t; .Some((dst, tv))
+        }
+        .LoadPlace { dst, place } => .Some((dst, known_held(w, x, b, place)))
+        .TakeSlot { dst, slot } => .Some((dst, known_slot(x, b, slot)))
+        .StorePlace { place, src } => {
+            let sv = known_reg(x, b, src); known_put(w, mut x, b, place, sv); .None
+        }
+        .SwapPlaces { a, b: c } => {
+            let (va, vc) = (known_held(w, x, b, a), known_held(w, x, b, c))
+            known_put(w, mut x, b, a, vc); known_put(w, mut x, b, c, va); .None
+        }
+        .LoadConstDef { dst, def_hash } => {
+            .Some((dst, known_const(w, mut x, b, def_hash, known_reg_ty(w, b, dst))))
+        }
+        .Call { dst, callee, args } => .Some((dst, known_call(w, mut x, b, dst, callee, args)))
+        _ => { known_other(w, mut x, b, op, mut sc); return }
+    }
+    if v is .Some((dst, now)) {
+        let _ = known_tag_def(mut x, b, dst, tag)
+        let _ = known_grow_reg(mut x, b, dst, now)
+    }
+}
+
+priv fn known_other(
+    w: KnownProgram, mut x: KnownFacts, b: u64, op: compiler.BirOp, mut sc: KnownScratch,
+) {
+    let passes = known_passes(op)
+    let lend_writes = match op {
+        .LendPlace { dst, .. } => known_lend_may_write(w, b, dst)
+        _ => true
+    }
+    match op {
+        .BufLen { source: .Const { def, .. }, .. } => {
+            let _ = known_const(w, mut x, b, def, .None)
+        }
+        .BufGet { dst, source: .Const { def, .. }, .. } => {
+            let _ = known_const(w, mut x, b, def, known_reg_ty(w, b, dst))
+        }
+        .MakeFn { dst, code, captures } => {
+            let row = known_row(w.units[b].fns, code)
+            if row != KNOWN_NONE { known_root(w, mut x, row.to_u64()) } else {
+                known_open_reg(w, mut x, b, dst)
+                for r in captures { known_open_reg(w, mut x, b, r) }
+            }
+        }
+        .MakeStackFn { dst, code, captures } => {
+            let row = known_row(w.units[b].fns, code)
+            if row != KNOWN_NONE { known_root(w, mut x, row.to_u64()) } else {
+                known_open_reg(w, mut x, b, dst)
+                known_open_call_args(w, mut x, b, captures)
+            }
+        }
+        .CCall { sig, .. } => for c in sig.callbacks {
+            if c.target is .Some(t) {
+                let row = known_row(w.units[b].fns, t)
+                if row != KNOWN_NONE { known_root(w, mut x, row.to_u64()) }
+            }
+        }
+        // Zeroed runtime singletons carry `ty` on the op, not on `dst` (`u64`).
+        .RtCellAddr { ty, .. } | .TypeSize { ty, query: .FieldOffset { .. }, .. } => {
+            known_open_in(w, mut x, b, ty)
+        }
+        .RtSliceFromParts { elem_ty, .. } | .RtBufFromParts { elem_ty, .. } => {
+            known_open_in(w, mut x, b, elem_ty)
+        }
+        .AtomicAddr { place, .. } => {
+            known_grow_slot(w, mut x, b, place.root, .Any)
+            let ri = place.root.to_u64()
+            if ri < w.units[b].f.slots.len() {
+                known_open_in(w, mut x, b, w.units[b].f.slots[ri].ty)
+            }
+        }
+        .BufPushWithinCap { dst, enum_hash, .. } => {
+            let nom = known_row(w.units[b].noms, enum_hash)
+            if nom == KNOWN_NONE { known_open_reg(w, mut x, b, dst) } else {
+                let n = nom.to_u64()
+                for c in 0..w.noms[n].cases.len() {
+                    known_make(w, mut x, nom, c.to_u32())
+                    for fi in 0..w.noms[n].cases[c].tys.len() {
+                        known_grow_field(w, mut x, nom, c, fi, .Any)
+                    }
+                }
+                if known_reg_ty(w, b, dst) is .Some(dty) {
+                    let same = dty.to_u64() < w.units[b].types.len()
+                        && w.units[b].types[dty.to_u64()] is .Enum { def }
+                        && known_row(w.units[b].noms, def) == nom
+                    if !same { known_open_in(w, mut x, b, dty) }
+                }
+            }
+        }
+        _ => ()
+    }
+    let _ = compiler.any_op_place(op, { p, how =>
+        let ro = match how {
+            .Read | .Call { convention: .Read | .Move }
+            | .StackCapture { convention: .Read | .Move } => true
+            .Lend => !lend_writes
+            _ => false
+        }
+        if !ro { known_put(w, mut x, b, p, .Any) }
+        if !passes && known_place_type(w.units[b].f, p, 0) is .Some(ty) {
+            known_open_in(w, mut x, b, ty)
+        }
+        false
+    })
+    if !passes {
+        sc.reads.clear()
+        compiler.op_push_reads(op, mut sc.reads)
+        for r in sc.reads { known_open_reg(w, mut x, b, r) }
+        // Root any callee or const operand on unmodeled ops so future `BirOp`
+        // variants carrying callees cannot silently stay unrooted.
+        sc.ops.clear()
+        compiler.bir_op_operands(op, mut sc.ops)
+        for operand in sc.ops {
+            match operand {
+                .Callee { id } => {
+                    let row = known_row(w.units[b].fns, id)
+                    if row != KNOWN_NONE { known_root(w, mut x, row.to_u64()) }
+                }
+                .Const { id } => { let _ = known_const(w, mut x, b, id, .None) }
+                .Type | .Layout | .Quote => ()
+            }
+        }
+    }
+    let (d1, d2) = compiler.op_defs(op)
+    for d in [d1, d2] {
+        let r = d ?? continue
+        if !passes { known_open_reg(w, mut x, b, r) }
+        let _ = known_tag_def(mut x, b, r, KNOWN_NONE)
+        let _ = known_grow_reg(mut x, b, r, .Any)
+    }
+}
+
+priv fn known_arms_into(
+    w: KnownProgram, x: KnownFacts, b: u64, term: compiler.BirTerminator, mut sc: KnownScratch,
+) {
+    sc.arms.clear()
+    match term {
+        .Jump => sc.arms.push(0)
+        .Branch { cond, .. } => match known_reg(x, b, cond) {
+            .Never => ()
+            .Bits { v } => sc.arms.push(if v != 0 { 0 } else { 1 })
+            _ => { sc.arms.push(0); sc.arms.push(1) }
+        }
+        .Switch { discr, discr_ty, cases, .. } => match known_reg(x, b, discr) {
+            .Never => ()
+            .Bits { v } => {
+                if compiler.is_float(discr_ty) {
+                    for i in 0..cases.len() + 1 { sc.arms.push(i) }
+                    return
+                }
+                for i in 0..cases.len() {
+                    if compiler.canonical_scalar_bits(discr_ty, cases[i].case) == v {
+                        sc.arms.push(i); return
+                    }
+                }
+                sc.arms.push(cases.len())
+            }
+            _ => {
+                let e = known_tag(x, b, discr)
+                if e == 0 || e == KNOWN_NONE || x.open[(e - 1).to_u64()]
+                    || !known_scalar_fits_nom(w, discr_ty, e - 1)
+                {
+                    for i in 0..cases.len() + 1 { sc.arms.push(i) }
+                    return
+                }
+                let n = (e - 1).to_u64()
+                let nv = x.made[n].len()
+                if sc.seen_case.len() < nv {
+                    let dbl = if sc.seen_case.len() <= std.u64.MAX / 2 {
+                        sc.seen_case.len() * 2
+                    } else {
+                        nv
+                    }
+                    sc.seen_case = Vec.filled(if dbl > nv { dbl } else { nv }, 0u32)
+                    sc.case_stamp = 1u32
+                } else if sc.case_stamp == std.u32.MAX {
+                    for slot in mut sc.seen_case { slot = 0u32 }
+                    sc.case_stamp = 1u32
+                } else {
+                    sc.case_stamp += 1u32
+                }
+                let stamp = sc.case_stamp
+                let covered: u64 = 0
+                for i in 0..cases.len() {
+                    let cv = compiler.canonical_scalar_bits(discr_ty, cases[i].case)
+                    if cv < nv && x.made[n][cv] {
+                        sc.arms.push(i)
+                        if sc.seen_case[cv] != stamp { sc.seen_case[cv] = stamp; covered += 1 }
+                    }
+                }
+                if covered < x.made_count[n] { sc.arms.push(cases.len()) }
+            }
+        }
+        .Return | .Trap | .Interrupt => ()
+    }
+}
+
+priv fn known_visit(w: KnownProgram, mut x: KnownFacts, b: u64, mut sc: KnownScratch) {
+    let f = w.units[b].f
+    let nb = f.blocks.len()
+    if nb == 0 { return }
+    x.cur = b
+    x.run[b][0] = true
+    loop {
+        if !known_spend(mut x, nb) { break }
+        x.local_dirty = false
+        sc.blk_q.clear()
+        for i in 0..nb { if x.run[b][i] { sc.blk_q.push(i.to_u32()) } }
+        let head: u64 = 0
+        while head < sc.blk_q.len() {
+            let i = sc.blk_q[head].to_u64()
+            head += 1
+            let bb = f.blocks[i]
+            if !known_spend(mut x, bb.insts.len() + 1) { break }
+            for inst in bb.insts {
+                known_learn(w, mut x, b, inst.op, mut sc)
+                if x.abort { break }
+            }
+            if x.abort { break }
+            sc.succs.clear()
+            compiler.term_push_succs(bb.term, mut sc.succs)
+            if !known_spend(mut x, sc.succs.len()) { break }
+            known_arms_into(w, x, b, bb.term, mut sc)
+            for a in sc.arms {
+                if a >= sc.succs.len() || sc.succs[a].to_u64() >= nb { x.abort = true; break }
+                let t = sc.succs[a].to_u64()
+                if !x.run[b][t] { x.run[b][t] = true; sc.blk_q.push(t.to_u32()) }
+            }
+            if x.abort { break }
+            if bb.term is .Return { value, .. } {
+                if value.to_u64() >= x.regs[b].len() { x.abort = true; break }
+                let now = known_join(x.rets[b], x.regs[b][value.to_u64()])
+                if now != x.rets[b] {
+                    x.rets[b] = now
+                    known_wake_list(mut x, w.callers[b])
+                    if x.abort { break }
+                }
+            }
+        }
+        if x.abort || !x.local_dirty { break }
+    }
+    x.cur = std.u64.MAX
+}
+
+/// Ensures no live non-`Never` tag read stays on an empty `made` set and no live
+/// `Branch`/`Switch` finishes with zero arms. Returns `true` if `x` grew.
+priv fn known_widen_empty_live(
+    w: KnownProgram, mut x: KnownFacts, mut sc: KnownScratch,
+) -> bool {
+    if !known_spend(mut x, w.units.len()) { return false }
+    let grew = false
+    for b in 0..w.units.len() {
+        if !x.live[b] { continue }
+        let f = w.units[b].f
+        if !known_spend(mut x, f.blocks.len() + 1) { return false }
+        for i in 0..f.blocks.len() {
+            if !x.run[b][i] { continue }
+            if !known_spend(mut x, f.blocks[i].insts.len()) { return false }
+            for inst in f.blocks[i].insts {
+                let hit: Option<(u32, u32, Known)> = match inst.op {
+                    .ExtractEnumTag { dst, enum_hash, src } => {
+                        .Some((dst, enum_hash, known_reg(x, b, src)))
+                    }
+                    .ReadRecTag { dst, enum_hash, place } => {
+                        .Some((dst, enum_hash, known_held(w, x, b, place)))
+                    }
+                    _ => .None
+                }
+                if hit is .Some((dst, eh, sv)) && !(sv is .Never) {
+                    let nom = known_row(w.units[b].noms, eh)
+                    if nom != KNOWN_NONE && !known_any_made(x, nom) {
+                        let n = nom.to_u64()
+                        if n < x.made.len() && !x.made[n].is_empty() {
+                            known_open_row(w, mut x, n)
+                            grew = true
+                        } else {
+                            if known_tag_def(mut x, b, dst, KNOWN_NONE) { grew = true }
+                            if known_grow_reg(mut x, b, dst, .Any) { grew = true }
+                        }
+                    }
+                }
+            }
+            let term = f.blocks[i].term
+            if term is .Branch { cond: r, .. } | .Switch { discr: r, .. } {
+                let ncases = if term is .Switch { cases, .. } { cases.len() } else { 0 }
+                if ncases > 0 && !known_spend(mut x, ncases) { return false }
+                known_arms_into(w, x, b, term, mut sc)
+                if sc.arms.is_empty() {
+                    if known_tag_def(mut x, b, r, KNOWN_NONE) { grew = true }
+                    if known_grow_reg(mut x, b, r, .Any) { grew = true }
+                }
+            }
+            if x.abort { return false }
+        }
+    }
+    grew
+}
+
+priv fn known_states(
+    mut f: compiler.BirFunction, mut fr: compiler.BirFrames,
+    mut c: compiler.FnOwnership, run: Vec<bool>,
+) -> bool {
+    let (nb, ns) = (f.blocks.len(), f.slots.len())
+    if nb == 0 || c.blocks[0].entry.len() != ns { return false }
+    let entry: Vec<Vec<compiler.SlotState>> = Vec.filled(nb, [])
+    entry[0] = c.blocks[0].entry.clone()
+    let seen = Vec.filled(nb, false); let queued = Vec.filled(nb, false)
+    seen[0] = true; let work: Vec<u64> = [0]
+    loop {
+        let b = work.pop() ?? break
+        queued[b] = false
+        let at = entry[b].clone()
+        for row in c.blocks[b].insts {
+            for ch in row.changes { if ch.slot.to_u64() >= ns { return false } }
+            compiler.step_ownership(mut at, row)
+        }
+        for s in compiler.successors(f.blocks[b].term) {
+            let t = s.to_u64()
+            if t >= nb { return false }
+            let grew = !seen[t]
+            if grew { seen[t] = true; entry[t] = at.clone() } else {
+                for i in 0..at.len() {
+                    let same = match at[i] {
+                        .Uninit => entry[t][i] is .Uninit
+                        .Init => entry[t][i] is .Init
+                        .Maybe => false
+                    }
+                    if !same && !(entry[t][i] is .Maybe) { entry[t][i] = .Maybe; grew = true }
+                }
+            }
+            if grew && !queued[t] { queued[t] = true; work.push(t) }
+        }
+    }
+    for b in 0..nb {
+        if !seen[b] || !run[b] { c.blocks[b].entry = Vec.filled(ns, .Maybe); continue }
+        let at = entry[b].clone()
+        c.blocks[b].entry = std.mem.replace(mut entry[b], [])
+        let n = f.blocks[b].insts.len()
+        let keep = Vec.filled(n, true)
+        for i in 0..n {
+            let fx = fr.blocks[b].insts[i]
+            if f.blocks[b].insts[i].op is .DropSlot { slot } && slot.to_u64() < ns
+                && at[slot.to_u64()] is .Uninit && fx.before.is_empty() && fx.after.is_empty()
+            { keep[i] = false }
+            compiler.step_ownership(mut at, c.blocks[b].insts[i])
+        }
+        if keep.all(|k| k) { continue }
+        f.blocks[b].insts = [f.blocks[b].insts[i].clone() for i in 0..n if keep[i]]
+        c.blocks[b].insts = [c.blocks[b].insts[i].clone() for i in 0..n if keep[i]]
+        fr.blocks[b].insts = [fr.blocks[b].insts[i].clone() for i in 0..n if keep[i]]
+    }
+    true
+}
+
+/// Conservatively marks every surviving `dead_on_entry` register `needs_zero`
+/// after pruning edges or blocks instead of duplicating `reg_plan` /
+/// `verify_bir_own`'s backward liveness solver. Every `dead_on_entry` register
+/// is ownership-tracked (enforced by `sink_verified`), and `needs_zero` makes an
+/// entry drop on a non-live-out edge a no-op in both backends.
+priv fn known_drops(mut c: compiler.FnOwnership, run: Vec<bool>) -> bool {
+    let nr = c.regs.len()
+    for b in 0..c.blocks.len() {
+        if !run[b] { continue }
+        for r in c.blocks[b].dead_on_entry {
+            let ri = r.to_u64()
+            if ri >= nr { return false }
+            c.regs[ri].needs_zero = true
+        }
+    }
+    true
+}
+
+priv fn known_cuts(w: KnownProgram, x: KnownFacts, b: u64, mut sc: KnownScratch) -> bool {
+    let f = w.units[b].f
+    if f.counted is .None { return false }
+    for i in 0..f.blocks.len() {
+        let bb = f.blocks[i]
+        if !x.run[b][i] {
+            if !bb.insts.is_empty() || !(bb.term is .Trap { .. }) { return true }
+        } else {
+            sc.succs.clear()
+            compiler.term_push_succs(bb.term, mut sc.succs)
+            known_arms_into(w, x, b, bb.term, mut sc)
+            if !sc.arms.is_empty() && sc.arms.len() != sc.succs.len() { return true }
+        }
+    }
+    false
+}
+
+/// Empties unreachable blocks into traps (keeping `RequiresViolation` for the
+/// caller-site blame ABI, and already-empty traps as-is) and, when `arms` is
+/// true, trims dead outgoing arms. Returns `true` only when `d` changed.
+priv fn known_cut(
+    w: KnownProgram, x: KnownFacts, b: u64, mut d: DecodedUnit, arms: bool, mut sc: KnownScratch,
+) -> bool {
+    let c = d.function.counted.take() ?? return false
+    let nb = d.function.blocks.len()
+    if c.blocks.len() != nb || d.frames.blocks.len() != nb
+        || c.regs.len() != d.function.reg_types.len() { return false }
+    for i in 0..nb {
+        let ni = d.function.blocks[i].insts.len()
+        if c.blocks[i].insts.len() != ni || d.frames.blocks[i].insts.len() != ni { return false }
+    }
+    let trap = compiler.BirTerminator.Trap { kind: .AssertionFailed, origin: .None }
+    let changed = false
+    for i in 0..nb {
+        if !x.run[b][i] {
+            if !d.function.blocks[i].insts.is_empty()
+                || !(d.function.blocks[i].term is .Trap { .. })
+            {
+                d.function.blocks[i].insts = []
+                if !(d.function.blocks[i].term is .Trap { kind: .RequiresViolation, .. }) {
+                    d.function.blocks[i].term = trap.clone()
+                }
+                changed = true
+            }
+            c.blocks[i].dead_on_entry = []; c.blocks[i].insts = []
+            d.frames.blocks[i] = compiler.BirBlockEffects { insts: [], result: .None, edges: [[]] }
+            continue
+        }
+        if !arms { continue }
+        let old = d.function.blocks[i].term.clone()
+        sc.succs.clear()
+        compiler.term_push_succs(old, mut sc.succs)
+        known_arms_into(w, x, b, old, mut sc)
+        if sc.arms.is_empty() || sc.arms.len() == sc.succs.len() { continue }
+        if d.frames.blocks[i].edges.len() != sc.succs.len() { return false }
+        d.function.blocks[i].term = if sc.arms.len() == 1 {
+            .Jump { target: sc.succs[sc.arms[0]] }
+        } else {
+            let .Switch { discr, discr_ty, cases, .. } = old else { continue }
+            let last = sc.arms.len() - 1
+            .Switch {
+                discr, discr_ty,
+                cases: [cases[sc.arms[k]] for k in 0..last],
+                default_bb: sc.succs[sc.arms[last]],
+            }
+        }
+        d.frames.blocks[i].edges = [d.frames.blocks[i].edges[a].clone() for a in sc.arms]
+        changed = true
+    }
+    if !changed || !known_states(mut d.function, mut d.frames, mut c, x.run[b])
+        || !known_drops(mut c, x.run[b]) { return false }
+    d.function.counted = .Some(move c)
+    if !d.function.call_muts.is_empty() {
+        d.function.call_muts = sink_remap_call_muts(d.function, [])
+    }
+    true
+}
+
+priv fn known_rewrite(
+    w: KnownProgram, x: KnownFacts, b: u64, fr: compiler.BirFrames,
+    arms: bool, inputs: SinkInputs, mut sc: KnownScratch,
+) -> Option<LinkUnit> {
+    let d = DecodedUnit { function: w.units[b].f.clone(), frames: fr.clone() }
+    if !known_cut(w, x, b, mut d, arms, mut sc) { return .None }
+    if !sink_verified(inputs.units[b], d.function, inputs, []) { return .None }
+    known_encode(inputs.units[b], move d)
+}
+
+/// Rewrites live units of a closed program to remove branches and blocks no run
+/// can reach, returning the rewritten indices in ascending order.
+///
+/// `roots` are indices into `units` (any unit with `export_name` is also
+/// rooted). `units` keeps its length and order. Returns `[]` with `units`
+/// untouched on decode failure, duplicate IDs, out-of-bounds root, unresolved
+/// nominal or OOB type during opening, OOB const node/type, a reached
+/// `FnSummary` constant node (within depth 128), OOB write/def/return/successor
+/// or call-`ByValue` index, or work-budget exhaustion. OOB reads widen to
+/// `Any`, and any unit with mismatched ownership/frame tables or a rewrite
+/// failing `sink_verified` stays unchanged (after retrying with branch
+/// terminators kept over emptied dead blocks so proof-carrying guards survive).
+pub fn prune_dead_branches(
+    mut units: Vec<LinkUnit>, roots: [u64], consts: [KnownConst],
+    nominals: Map<LayoutId, NominalLayout>,
+) -> Vec<u64> {
+    let (n, cap) = (units.len(), (KNOWN_NONE - 1).to_u64())
+    if n == 0 || n >= cap || nominals.len() >= cap || consts.len >= cap { return [] }
+    for r in roots { if r >= n { return [] } }
+    let (nom_keys, nom_vals) = (nominals.keys_view(), nominals.values_view())
+    let nom_of: Map<blood.Hash, u32> = Map.with_capacity(nom_keys.len())
+    for i in 0..nom_keys.len() {
+        if nom_of.contains(nom_keys[i].hash) { return [] }
+        nom_of.insert(nom_keys[i].hash, i.to_u32())
+    }
+    let fn_of: Map<blood.Hash, u32> = Map.with_capacity(n)
+    for i in 0..n {
+        if fn_of.contains(units[i].id) { return [] }
+        fn_of.insert(units[i].id, i.to_u32())
+    }
+    let const_of: Map<blood.Hash, u32> = Map.with_capacity(consts.len)
+    for i in 0..consts.len {
+        if const_of.contains(consts[i].def) { return [] }
+        const_of.insert(consts[i].def, i.to_u32())
+    }
+    let probe: Vec<compiler.BirRef> = []
+    let decoded: Vec<compiler.BirFunction> = Vec.with_capacity(n)
+    let frames: Vec<compiler.BirFrames> = Vec.with_capacity(n)
+    for lu in units {
+        let .Some(d) = sink_decode_with(lu, mut probe) else { return [] }
+        let DecodedUnit { function, frames: fr } = move d
+        decoded.push(move function)
+        frames.push(move fr)
+    }
+    // `ClosedBundle.nominals` already holds `CallbackResult` layouts but omits
+    // synthetic `ResultOf` enums; register them before mapping ref tables.
+    let .Some(synth) = known_collect_synth(units, decoded, cap, mut nom_of) else { return [] }
+    let noms: Vec<KnownNominal> = Vec.with_capacity(nom_vals.len() + synth.len())
+    for i in 0..nom_vals.len() { noms.push(known_nominal(nom_vals[i], nom_of)) }
+    for (owner, cases) in move synth {
+        noms.push(KnownNominal { cases, types: [], defs: [], unit_owner: owner })
+    }
+    let nn = noms.len()
+    let rows: Vec<KnownUnit> = Vec.with_capacity(n)
+    let callers: Vec<Vec<u32>> = [Vec.new<u32>() for _i in 0..n]
+    let nom_readers: Vec<Vec<u32>> = [Vec.new<u32>() for _i in 0..nn]
+    let fn_seen: Vec<u32> = Vec.filled(n, KNOWN_NONE)
+    let nom_seen: Vec<u32> = Vec.filled(nn, KNOWN_NONE)
+    let total_ops: u64 = nn
+    let bi: u64 = 0
+    for function in move decoded {
+        let lu = units[bi]
+        let b32 = bi.to_u32()
+        total_ops += 1 + function.blocks.len()
+        for bb in function.blocks {
+            total_ops += bb.insts.len()
+            if bb.term is .Switch { cases, .. } { total_ops += cases.len() }
+        }
+        let inout_slots = std.BitSet.new()
+        for p in function.params {
+            if p.convention is .Inout && p.slot.to_u64() < function.slots.len() {
+                let _ = inout_slots.set(p.slot.to_u64())
+            }
+        }
+        let u_noms = known_rows(lu.refs, nom_of)
+        let u_fns = known_rows(lu.refs, fn_of)
+        for nr in u_noms {
+            if nr != KNOWN_NONE && nom_seen[nr.to_u64()] != b32 {
+                nom_seen[nr.to_u64()] = b32; nom_readers[nr.to_u64()].push(b32)
+            }
+        }
+        for fr_id in u_fns {
+            if fr_id != KNOWN_NONE && fn_seen[fr_id.to_u64()] != b32 {
+                fn_seen[fr_id.to_u64()] = b32; callers[fr_id.to_u64()].push(b32)
+            }
+        }
+        rows.push(KnownUnit {
+            f: move function, types: lu.unit.types.clone(),
+            noms: move u_noms, fns: move u_fns,
+            consts: known_rows(lu.refs, const_of), inout_slots,
+        })
+        bi += 1
+    }
+    let const_defs = [
+        [nom_of.get_cloned(d.hash) ?? KNOWN_NONE for d in c.slice.defs] for c in consts
+    ]
+    let budget = if total_ops > (std.u64.MAX - KNOWN_BUDGET_BASE) / KNOWN_BUDGET_FACTOR {
+        std.u64.MAX
+    } else {
+        total_ops * KNOWN_BUDGET_FACTOR + KNOWN_BUDGET_BASE
+    }
+    let w = KnownProgram {
+        noms: move noms, units: move rows, consts, const_defs,
+        callers: move callers, nom_readers: move nom_readers,
+    }
+    let x = KnownFacts {
+        made: [Vec.filled(m.cases.len(), false) for m in w.noms],
+        made_count: Vec.filled(nn, 0u64), first_made: Vec.filled(nn, 0u32),
+        fields: [[Vec.filled(c.tys.len(), Known.Never) for c in m.cases] for m in w.noms],
+        open: Vec.filled(nn, false), escaped: Vec.filled(nn, false),
+        regs: [Vec.filled(u.f.reg_types.len(), Known.Never) for u in w.units],
+        slots: [Vec.filled(u.f.slots.len(), Known.Never) for u in w.units],
+        rets: Vec.filled(n, Known.Never),
+        run: [Vec.filled(u.f.blocks.len(), false) for u in w.units],
+        tags: [Vec.filled(u.f.reg_types.len(), 0u32) for u in w.units],
+        live: Vec.filled(n, false), queued: Vec.filled(n, false),
+        queue: Vec.new(), q_head: 0, cur: std.u64.MAX, local_dirty: false, budget,
+        baked: [Vec.new<u64>() for _c in 0..consts.len], abort: false,
+    }
+    // Unions alias bytes across fields; `@interior_mut` structs mutate behind shared views.
+    for i in 0..nom_vals.len() {
+        if nom_vals[i] is .Struct { repr: .Union, .. } | .Struct { interior_mut: true, .. } {
+            known_open_row(w, mut x, i)
+        }
+    }
+    for r in roots { known_root(w, mut x, r) }
+    for b in 0..n { if w.units[b].f.export_name is .Some(_) { known_root(w, mut x, b) } }
+    if x.abort { return [] }
+    let sc = KnownScratch {
+        reads: [], ops: [], succs: [], arms: [], seen_case: [], case_stamp: 0, blk_q: [],
+    }
+    loop {
+        while known_pop_queue(mut x) is .Some(b) {
+            known_visit(w, mut x, b, mut sc)
+            if x.abort { return [] }
+        }
+        let widened = known_widen_empty_live(w, mut x, mut sc)
+        if x.abort { return [] }
+        if !widened { break }
+    }
+    let deep_im = nominal_deep_interior_mut_set(nominals)
+    let inputs = SinkInputs { units, nominals, deep_im }
+    for b in 0..n { inputs.by_id.insert(units[b].id, b) }
+    for c in consts {
+        if c.slice.static_scalar is .Some(_) { inputs.scalars.insert(c.def, c.slice.clone()) }
+    }
+    let done: Vec<(u64, LinkUnit)> = []
+    for b in 0..n {
+        if !x.live[b] || !known_cuts(w, x, b, mut sc) { continue }
+        let lu = known_rewrite(w, x, b, frames[b], true, inputs, mut sc)
+            ?? known_rewrite(w, x, b, frames[b], false, inputs, mut sc)
+            ?? continue
+        done.push((b, move lu))
+    }
+    let touched: Vec<u64> = Vec.with_capacity(done.len())
+    for (b, lu) in move done { units[b] = move lu; touched.push(b) }
+    touched
+}
+
+priv fn known_collect_synth(
+    units: Vec<LinkUnit>, decoded: Vec<compiler.BirFunction>,
+    cap: u64, mut nom_of: Map<blood.Hash, u32>,
+) -> Option<Vec<(u32, Vec<KnownCase>)>> {
+    let synth: Vec<(u32, Vec<KnownCase>)> = []
+    for b in 0..units.len() {
+        let lu = units[b]
+        if decoded[b].fails is .Some(fen) && sink_fails_ref_ok(lu, decoded[b])
+            && lu.refs[fen.def.to_u64()] is .Some(rh) && !nom_of.contains(rh)
+        {
+            if nom_of.len() >= cap { return .None }
+            nom_of.insert(rh, nom_of.len().to_u32())
+            synth.push((b.to_u32(), [known_case(v.name, v.fields) for v in fen.variants]))
+        }
+    }
+    .Some(move synth)
+}
+
+priv fn known_rows(refs: Vec<Option<blood.Hash>>, of: Map<blood.Hash, u32>) -> Vec<u32> {
+    [match r { .Some(h) => of.get_cloned(h) ?? KNOWN_NONE, .None => KNOWN_NONE } for r in refs]
+}
+
+priv fn known_nominal(l: NominalLayout, of: Map<blood.Hash, u32>) -> KnownNominal {
+    match l {
+        .Struct { fields, types, defs, .. } => KnownNominal {
+            cases: [known_case("", fields)], types: types.clone(),
+            defs: [of.get_cloned(d.hash) ?? KNOWN_NONE for d in defs],
+            unit_owner: KNOWN_NONE,
+        }
+        .Enum { variants, types, defs, .. } => KnownNominal {
+            cases: [known_case(v.name, v.fields) for v in variants], types: types.clone(),
+            defs: [of.get_cloned(d.hash) ?? KNOWN_NONE for d in defs],
+            unit_owner: KNOWN_NONE,
+        }
+    }
+}
+
+priv fn known_case(name: str, fields: Vec<compiler.BirField>) -> KnownCase {
+    KnownCase {
+        name: name.clone(), fields: [f.name.clone() for f in fields], tys: [f.ty for f in fields],
+    }
+}
+
+priv fn known_encode(lu: LinkUnit, move d: DecodedUnit) -> Option<LinkUnit> {
+    let DecodedUnit { function: f, frames: fr } = move d
+    let (hash, strings, body) = reencode_unit_body(
+        lu, lu.unit.types, lu.unit.refs, move f, move fr,
+    ) ?? return .None
+    .Some(LinkUnit { unit: blood.Unit { hash, strings, body, ..lu.unit.clone() }, ..lu.clone() })
+}

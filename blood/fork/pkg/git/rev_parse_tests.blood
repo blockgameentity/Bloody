@@ -1,0 +1,649 @@
+/// Regression tests for revision suffix integer bounds, shallow commit boundaries, cumulative parent
+/// hop budgets, and cyclic traversal rejection in `pkg/git/rev.blood`.
+namespace git.rev
+
+// ---------------------------------------------------------------------------------------------
+// Local helpers (prefixed rp_ to stay disjoint from sibling test files)
+// ---------------------------------------------------------------------------------------------
+
+priv fn rp_git_prog() -> str needs { std.sys.Env } {
+    std.sys.Env.var("GIT") ?? "git"
+}
+
+priv fn rp_git_env(ts_opt: Option<str>) -> Vec<str> needs { std.sys.Env } {
+    let path_v: str = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let env: Vec<str> = [
+        "PATH=${path_v}",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_AUTHOR_NAME=Blood Test",
+        "GIT_AUTHOR_EMAIL=test@blood.dev",
+        "GIT_COMMITTER_NAME=Blood Test",
+        "GIT_COMMITTER_EMAIL=test@blood.dev",
+    ]
+    if ts_opt is .Some(ts) {
+        env.push("GIT_AUTHOR_DATE=${ts}")
+        env.push("GIT_COMMITTER_DATE=${ts}")
+    }
+    env
+}
+
+priv fn rp_run_git(dir: str, words: Vec<str>, ts_opt: Option<str>) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command(rp_git_prog())
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    cmd.env = .Some(rp_git_env(ts_opt))
+    for w in words { std.sys.arg(mut cmd, w) }
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn rp_exit_code(status: std.sys.Exit) -> Option<u8> {
+    match status {
+        .Code(c) => .Some(c),
+        .Signal { .. } | .Unknown => .None,
+    }
+}
+
+priv fn rp_git_ok(dir: str, words: Vec<str>) -> std.sys.Output needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let out: std.sys.Output = rp_run_git(dir, words, .None)?
+    if rp_exit_code(out.status) != .Some(0u8) { std.sys.Stdio.eprintln("git failed: ${out.stderr}") }
+    assert rp_exit_code(out.status) == .Some(0u8)
+    out
+}
+
+priv fn rp_git_ok_dated(dir: str, words: Vec<str>, ts: str) -> std.sys.Output needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let out: std.sys.Output = rp_run_git(dir, words, .Some(ts.clone()))?
+    if rp_exit_code(out.status) != .Some(0u8) { std.sys.Stdio.eprintln("git failed: ${out.stderr}") }
+    assert rp_exit_code(out.status) == .Some(0u8)
+    out
+}
+
+priv fn rp_write_rel(dir: str, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p: str = std.path.join_in(std.path.host_flavor(), dir, rel)
+    let parent: str = try { std.path.parent_in(std.path.host_flavor(), p)? } catch { std.NotFound { .. } => dir.clone() }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write(p, std.bytes.of_str(content))?
+}
+
+priv fn rp_trim_nl(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 && (s.byte(end - 1u64) == '\n' || s.byte(end - 1u64) == '\r') { end -= 1u64 }
+    s[0u64..end].clone()
+}
+
+/// Copies a loose object file written under its real hash to a forged object path.
+priv fn rp_forge_loose(dir: str, actual_hex: str, target_hex: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let objects: str = std.path.join_in(flavor, dir, ".git/objects")
+    let src_dir: str = std.path.join_in(flavor, objects, actual_hex[0u64..2u64].clone())
+    let src: str = std.path.join_in(flavor, src_dir, actual_hex[2u64..actual_hex.len()].clone())
+    let dst_dir: str = std.path.join_in(flavor, objects, target_hex[0u64..2u64].clone())
+    std.sys.Fs.make_dir_all(dst_dir)?
+    let dst: str = std.path.join_in(flavor, dst_dir, target_hex[2u64..target_hex.len()].clone())
+    let raw: Vec<u8> = std.sys.Fs.read(src)?
+    std.sys.Fs.write(dst, raw)?
+}
+
+/// Creates a repository at `dir` and returns one shared tree OID for `git commit-tree`.
+priv fn rp_init_dir(dir: str) -> str needs { std.test.Asserts, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let _ = rp_git_ok(dir, ["init", "-q", "-b", "main"])?
+    rp_write_rel(dir, "f.txt", "0\n")?
+    let _ = rp_git_ok(dir, ["add", "f.txt"])?
+    rp_trim_nl(rp_git_ok(dir, ["write-tree"])?.stdout)
+}
+
+/// Creates one commit with explicit unix offset `sec` and ordered parent commits.
+priv fn rp_commit(
+    dir: str, tree: str, msg: str, sec: u64, parents: Vec<str>,
+) -> str needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let words: Vec<str> = ["commit-tree", tree.clone(), "-m", msg.clone()]
+    for p in parents {
+        words.push("-p")
+        words.push(p.clone())
+    }
+    let ts: str = "${1700000000u64 + sec} +0000"
+    rp_trim_nl(rp_git_ok_dated(dir, words, ts)?.stdout)
+}
+
+priv fn rp_parse_num_ok(spec: str, want: u64, want_i: u64) needs { std.test.Asserts } fails { git.Error } {
+    let i: u64 = 0u64
+    let got: u64 = parse_rev_num(spec, mut i)?
+    assert got == want
+    assert i == want_i
+}
+
+priv fn rp_parse_num_bad(spec: str) needs { std.test.Asserts } fails { git.Error } {
+    let i: u64 = 0u64
+    let hit: bool = try {
+        let _ = parse_rev_num(spec, mut i)?
+        false
+    } catch {
+        git.Error.BadRevSpec => true,
+        e => fail e,
+    }
+    assert hit
+}
+
+priv fn rp_assert_bad_rev(
+    repo: git.Repo, mut store: git.object.Store, spec: str,
+) needs { std.test.Asserts, std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let hit: bool = try {
+        let _ = rev_parse(repo, mut store, spec)?
+        false
+    } catch {
+        git.Error.BadRevSpec => true,
+        e => fail e,
+    }
+    assert hit
+}
+
+priv fn rp_assert_bad_rev_budget(
+    repo: git.Repo, mut store: git.object.Store, spec: str, max_hops: u64,
+) needs { std.test.Asserts, std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let hit: bool = try {
+        let _ = rev_parse_expr_with_budget(repo, mut store, spec, max_hops)?
+        false
+    } catch {
+        git.Error.BadRevSpec => true,
+        e => fail e,
+    }
+    assert hit
+}
+
+priv fn rp_assert_bad_object(
+    repo: git.Repo, mut store: git.object.Store, spec: str,
+) needs { std.test.Asserts, std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let hit: bool = try {
+        let _ = rev_parse(repo, mut store, spec)?
+        false
+    } catch {
+        git.Error.BadObject { .. } => true,
+        e => fail e,
+    }
+    assert hit
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. Pure integer parser ceiling
+// ---------------------------------------------------------------------------------------------
+
+test "parse_rev_num enforces exact 1_000_000 ceiling without overflow" {
+    rp_parse_num_ok("0", 0u64, 1u64)?
+    rp_parse_num_ok("1", 1u64, 1u64)?
+    rp_parse_num_ok("42^1", 42u64, 2u64)?
+    rp_parse_num_ok("999999", 999999u64, 6u64)?
+    rp_parse_num_ok("1000000", 1000000u64, 7u64)?
+    rp_parse_num_ok("00001000000", 1000000u64, 11u64)?
+    rp_parse_num_ok("000000000000000000000000", 0u64, 24u64)?
+    rp_parse_num_bad("1000001")?
+    rp_parse_num_bad("1000010")?
+    rp_parse_num_bad("10000000")?
+    rp_parse_num_bad("10000009")?
+    rp_parse_num_bad("99999999")?
+    rp_parse_num_bad("18446744073709551615")?
+    rp_parse_num_bad("99999999999999999999999999")?
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. Pure acyclic edge checker
+// ---------------------------------------------------------------------------------------------
+
+test "rev_check_acyclic accepts chains and rejects self-loops and cycles" {
+    let a: git.Oid = git.Oid.from_sha1([1u8; 20])
+    let b: git.Oid = git.Oid.from_sha1([2u8; 20])
+    let c: git.Oid = git.Oid.from_sha1([3u8; 20])
+    let d: git.Oid = git.Oid.from_sha1([4u8; 20])
+
+    let chain: std.BTreeSet<SeenOid> = std.BTreeSet.new()
+    rev_check_acyclic(mut chain, a, b)?
+    rev_check_acyclic(mut chain, b, c)?
+    rev_check_acyclic(mut chain, c, d)?
+    assert chain.len() == 4u64
+
+    let self_seen: std.BTreeSet<SeenOid> = std.BTreeSet.new()
+    let self_hit: bool = try {
+        rev_check_acyclic(mut self_seen, a, a)?
+        false
+    } catch {
+        git.Error.BadRevSpec => true,
+        e => fail e,
+    }
+    assert self_hit
+    assert self_seen.len() == 0u64
+
+    let two_seen: std.BTreeSet<SeenOid> = std.BTreeSet.new()
+    rev_check_acyclic(mut two_seen, a, b)?
+    let two_hit: bool = try {
+        rev_check_acyclic(mut two_seen, b, a)?
+        false
+    } catch {
+        git.Error.BadRevSpec => true,
+        e => fail e,
+    }
+    assert two_hit
+
+    let three_seen: std.BTreeSet<SeenOid> = std.BTreeSet.new()
+    rev_check_acyclic(mut three_seen, a, b)?
+    rev_check_acyclic(mut three_seen, b, c)?
+    let three_hit: bool = try {
+        rev_check_acyclic(mut three_seen, c, a)?
+        false
+    } catch {
+        git.Error.BadRevSpec => true,
+        e => fail e,
+    }
+    assert three_hit
+
+    let lasso_seen: std.BTreeSet<SeenOid> = std.BTreeSet.new()
+    rev_check_acyclic(mut lasso_seen, a, b)?
+    rev_check_acyclic(mut lasso_seen, b, c)?
+    let lasso_hit: bool = try {
+        rev_check_acyclic(mut lasso_seen, c, b)?
+        false
+    } catch {
+        git.Error.BadRevSpec => true,
+        e => fail e,
+    }
+    assert lasso_hit
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Public rev_parse suffix bounds and shallow stops
+// ---------------------------------------------------------------------------------------------
+
+test "rev_parse respects shallow boundaries and rejects >1_000_000 suffixes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-git-rp-bounds")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.path.join_in(std.path.host_flavor(), tmp.path(), "repo")
+        let tree: str = rp_init_dir(dir)?
+        let c1: str = rp_commit(dir, tree, "c1", 50u64, [])?
+        let c2: str = rp_commit(dir, tree, "c2", 60u64, [c1.clone()])?
+        let c3: str = rp_commit(dir, tree, "c3", 70u64, [c2.clone()])?
+        let b1: str = rp_commit(dir, tree, "b1", 65u64, [c1])?
+        let m: str = rp_commit(dir, tree, "m", 80u64, [c3.clone(), b1])?
+        let _ = rp_git_ok(dir, ["update-ref", "HEAD", m.clone()])?
+
+        let repo: git.Repo = git.open(dir)?
+        let store: git.object.Store = git.object.Store.open(repo)?
+        rp_write_rel(dir, "bad-commit.txt", "not a commit\n")?
+        let bad_commit_hex: str = rp_trim_nl(rp_git_ok(dir, ["hash-object", "-t", "commit", "--literally", "-w", "bad-commit.txt"])?.stdout)
+        for sp in ["${bad_commit_hex}~1000001", "${bad_commit_hex}~10000009", "${bad_commit_hex}^1000001"] {
+            rp_assert_bad_rev(repo, mut store, sp)?
+        }
+        for sp in ["${bad_commit_hex}~1000000", "${bad_commit_hex}~0", "${bad_commit_hex}^1000000"] {
+            rp_assert_bad_object(repo, mut store, sp)?
+        }
+        rp_assert_bad_rev_budget(repo, mut store, "${bad_commit_hex}~1", 0u64)?
+        rp_assert_bad_rev_budget(repo, mut store, "${bad_commit_hex}^1", 0u64)?
+
+        rp_write_rel(dir, ".git/shallow", "${c2}\n")?
+        let repo_s: git.Repo = git.open(dir)?
+        let store_s: git.object.Store = git.object.Store.open(repo_s)?
+        let c2_oid: git.Oid = git.Oid.parse(c2)?
+        assert store_s.is_shallow(c2_oid)
+        assert rev_parse(repo_s, mut store_s, "${c3}~1")? == c2_oid
+        assert rev_parse(repo_s, mut store_s, "${c3}~1~0")? == c2_oid
+        assert rev_parse(repo_s, mut store_s, "${c3}~1^0")? == c2_oid
+        assert rev_parse(repo_s, mut store_s, "${c2}~0")? == c2_oid
+        assert rev_parse(repo_s, mut store_s, "${c2}^0")? == c2_oid
+        for sp in [
+            "${c3}~2", "${c3}~1~1", "${c3}~1^1",
+            "${c2}~1", "${c2}^", "${c2}^1",
+        ] {
+            rp_assert_bad_rev(repo_s, mut store_s, sp)?
+        }
+
+        rp_write_rel(dir, ".git/shallow", "${m}\n")?
+        let repo_m: git.Repo = git.open(dir)?
+        let store_m: git.object.Store = git.object.Store.open(repo_m)?
+        let m_oid: git.Oid = git.Oid.parse(m)?
+        assert store_m.is_shallow(m_oid)
+        assert rev_parse(repo_m, mut store_m, "HEAD~0")? == m_oid
+        assert rev_parse(repo_m, mut store_m, "HEAD^0")? == m_oid
+        for sp in ["HEAD~1", "HEAD^", "HEAD^1", "HEAD^2"] {
+            rp_assert_bad_rev(repo_m, mut store_m, sp)?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. Cumulative hop budget across mixed ~N and ^N suffixes
+// ---------------------------------------------------------------------------------------------
+
+test "rev_parse_expr_with_budget enforces cumulative hop cap across ~N and ^N" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-git-rp-budget")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.path.join_in(std.path.host_flavor(), tmp.path(), "repo")
+        let tree: str = rp_init_dir(dir)?
+        let c1: str = rp_commit(dir, tree, "c1", 50u64, [])?
+        let c2: str = rp_commit(dir, tree, "c2", 60u64, [c1])?
+        let c3: str = rp_commit(dir, tree, "c3", 70u64, [c2.clone()])?
+        let c4: str = rp_commit(dir, tree, "c4", 75u64, [c3.clone()])?
+        let b1: str = rp_commit(dir, tree, "b1", 65u64, [c2.clone()])?
+        let m: str = rp_commit(dir, tree, "m", 80u64, [c4.clone(), b1.clone()])?
+        let _ = rp_git_ok(dir, ["update-ref", "HEAD", m.clone()])?
+
+        let repo: git.Repo = git.open(dir)?
+        let store: git.object.Store = git.object.Store.open(repo)?
+        let m_oid: git.Oid = git.Oid.parse(m)?
+        let b1_oid: git.Oid = git.Oid.parse(b1)?
+        let c3_oid: git.Oid = git.Oid.parse(c3)?
+        let c2_oid: git.Oid = git.Oid.parse(c2)?
+
+        assert rev_parse_expr_with_budget(repo, mut store, "HEAD", 0u64)? == m_oid
+        assert rev_parse_expr_with_budget(repo, mut store, "HEAD~0", 0u64)? == m_oid
+        assert rev_parse_expr_with_budget(repo, mut store, "HEAD^0", 0u64)? == m_oid
+        assert rev_parse_expr_with_budget(repo, mut store, "HEAD~0^0", 0u64)? == m_oid
+        for sp in ["HEAD~1", "HEAD^1", "HEAD^2"] {
+            rp_assert_bad_rev_budget(repo, mut store, sp, 0u64)?
+        }
+
+        assert rev_parse_expr_with_budget(repo, mut store, "${c4}~2", 2u64)? == c2_oid
+        assert rev_parse_expr_with_budget(repo, mut store, "${c4}~1~1", 2u64)? == c2_oid
+        assert rev_parse_expr_with_budget(repo, mut store, "${c4}~1^1", 2u64)? == c2_oid
+        assert rev_parse_expr_with_budget(repo, mut store, "${c4}^1~1", 2u64)? == c2_oid
+        assert rev_parse_expr_with_budget(repo, mut store, "${c4}~2~0^0", 2u64)? == c2_oid
+        assert rev_parse_expr_with_budget(repo, mut store, "${c4}~1^{commit}~1", 2u64)? == c2_oid
+        assert rev_parse_expr_with_budget(repo, mut store, "${m}^2", 2u64)? == b1_oid
+        assert rev_parse_expr_with_budget(repo, mut store, "${m}^2", 1u64)? == b1_oid
+        assert rev_parse_expr_with_budget(repo, mut store, "${m}^2~1", 2u64)? == c2_oid
+        assert rev_parse_expr_with_budget(repo, mut store, "${m}~1^1", 2u64)? == c3_oid
+        rp_assert_bad_rev_budget(repo, mut store, "${m}^2~1", 1u64)?
+        for sp in [
+            "${c4}~3", "${c4}~1~1~1", "${c4}~2~1", "${c4}~1^1~1",
+            "${c4}^1^1^1", "${c4}~2^1", "${c4}~1^{commit}~2", "${m}~1~1~1",
+        ] {
+            rp_assert_bad_rev_budget(repo, mut store, sp, 2u64)?
+        }
+
+        rp_assert_bad_rev(repo, mut store, "HEAD~1000000~1")?
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. Corrupt-store direct and tag-mediated cycles plus pre-peel budget
+// ---------------------------------------------------------------------------------------------
+
+test "rev_parse rejects direct and tag-mediated parent cycles in corrupt store" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-git-rp-cycles")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.path.join_in(std.path.host_flavor(), tmp.path(), "repo")
+        let tree: str = rp_init_dir(dir)?
+        let c1: str = rp_commit(dir, tree, "c1", 50u64, [])?
+        let c1_oid: git.Oid = git.Oid.parse(c1)?
+        let c2: str = rp_commit(dir, tree, "c2", 60u64, [c1])?
+
+        let s_hex: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let self_body: str = "tree ${tree}\nparent ${s_hex}\nauthor Blood Test <test@blood.dev> 1700000090 +0000\ncommitter Blood Test <test@blood.dev> 1700000090 +0000\n\nself\n"
+        rp_write_rel(dir, "forge-self.txt", self_body)?
+        let tmp_s: str = rp_trim_nl(rp_git_ok(dir, ["hash-object", "-t", "commit", "--literally", "-w", "forge-self.txt"])?.stdout)
+        rp_forge_loose(dir, tmp_s, s_hex)?
+
+        let a_hex: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let tag_body: str = "object ${a_hex}\ntype commit\ntag loop\ntagger Blood Test <test@blood.dev> 1700000090 +0000\n\nloop\n"
+        rp_write_rel(dir, "forge-tag.txt", tag_body)?
+        let t_hex: str = rp_trim_nl(rp_git_ok(dir, ["hash-object", "-t", "tag", "--literally", "-w", "forge-tag.txt"])?.stdout)
+        let a_body: str = "tree ${tree}\nparent ${t_hex}\nparent ${c2}\nauthor Blood Test <test@blood.dev> 1700000090 +0000\ncommitter Blood Test <test@blood.dev> 1700000090 +0000\n\na\n"
+        rp_write_rel(dir, "forge-a.txt", a_body)?
+        let tmp_a: str = rp_trim_nl(rp_git_ok(dir, ["hash-object", "-t", "commit", "--literally", "-w", "forge-a.txt"])?.stdout)
+        rp_forge_loose(dir, tmp_a, a_hex)?
+
+        let d_parent: str = "1111111111111111111111111111111111111111"
+        let d_body: str = "tree ${tree}\nparent ${d_parent}\nauthor Blood Test <test@blood.dev> 1700000090 +0000\ncommitter Blood Test <test@blood.dev> 1700000090 +0000\n\nd\n"
+        rp_write_rel(dir, "forge-d.txt", d_body)?
+        let d_hex: str = rp_trim_nl(rp_git_ok(dir, ["hash-object", "-t", "commit", "--literally", "-w", "forge-d.txt"])?.stdout)
+
+        let ta_hex: str = "cccccccccccccccccccccccccccccccccccccccc"
+        let tb_hex: str = "dddddddddddddddddddddddddddddddddddddddd"
+        let tb_tag_body: str = "object ${tb_hex}\ntype commit\ntag loop-tb\ntagger Blood Test <test@blood.dev> 1700000090 +0000\n\nloop\n"
+        rp_write_rel(dir, "forge-tb-tag.txt", tb_tag_body)?
+        let tb_tag_hex: str = rp_trim_nl(rp_git_ok(dir, ["hash-object", "-t", "tag", "--literally", "-w", "forge-tb-tag.txt"])?.stdout)
+        let ta_body: str = "tree ${tree}\nparent ${tb_tag_hex}\nparent ${c2}\nauthor Blood Test <test@blood.dev> 1700000090 +0000\ncommitter Blood Test <test@blood.dev> 1700000090 +0000\n\nta\n"
+        rp_write_rel(dir, "forge-ta.txt", ta_body)?
+        let tmp_ta: str = rp_trim_nl(rp_git_ok(dir, ["hash-object", "-t", "commit", "--literally", "-w", "forge-ta.txt"])?.stdout)
+        rp_forge_loose(dir, tmp_ta, ta_hex)?
+        let tb_body: str = "tree ${ta_hex}\nauthor Blood Test <test@blood.dev> 1700000090 +0000\ncommitter Blood Test <test@blood.dev> 1700000090 +0000\n\ntb\n"
+        rp_write_rel(dir, "forge-tb.txt", tb_body)?
+        let tmp_tb: str = rp_trim_nl(rp_git_ok(dir, ["hash-object", "-t", "commit", "--literally", "-w", "forge-tb.txt"])?.stdout)
+        rp_forge_loose(dir, tmp_tb, tb_hex)?
+
+        let da_hex: str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        let db_hex: str = "ffffffffffffffffffffffffffffffffffffffff"
+        let da_body: str = "tree ${tree}\nparent ${db_hex}\nparent ${c2}\nauthor Blood Test <test@blood.dev> 1700000090 +0000\ncommitter Blood Test <test@blood.dev> 1700000090 +0000\n\nda\n"
+        rp_write_rel(dir, "forge-da.txt", da_body)?
+        let tmp_da: str = rp_trim_nl(rp_git_ok(dir, ["hash-object", "-t", "commit", "--literally", "-w", "forge-da.txt"])?.stdout)
+        rp_forge_loose(dir, tmp_da, da_hex)?
+        let db_body: str = "tree ${da_hex}\nauthor Blood Test <test@blood.dev> 1700000090 +0000\ncommitter Blood Test <test@blood.dev> 1700000090 +0000\n\ndb\n"
+        rp_write_rel(dir, "forge-db.txt", db_body)?
+        let tmp_db: str = rp_trim_nl(rp_git_ok(dir, ["hash-object", "-t", "commit", "--literally", "-w", "forge-db.txt"])?.stdout)
+        rp_forge_loose(dir, tmp_db, db_hex)?
+
+        let st_hex: str = "2222222222222222222222222222222222222222"
+        let st_body: str = "tree ${st_hex}\nauthor Blood Test <test@blood.dev> 1700000090 +0000\ncommitter Blood Test <test@blood.dev> 1700000090 +0000\n\nst\n"
+        rp_write_rel(dir, "forge-st.txt", st_body)?
+        let tmp_st: str = rp_trim_nl(rp_git_ok(dir, ["hash-object", "-t", "commit", "--literally", "-w", "forge-st.txt"])?.stdout)
+        rp_forge_loose(dir, tmp_st, st_hex)?
+
+        let nt_b_hex: str = "3333333333333333333333333333333333333333"
+        let nt_t2_body: str = "object ${nt_b_hex}\ntype commit\ntag nt-t2\ntagger Blood Test <test@blood.dev> 1700000090 +0000\n\nnt-t2\n"
+        rp_write_rel(dir, "forge-nt-t2.txt", nt_t2_body)?
+        let nt_t2_hex: str = rp_trim_nl(rp_git_ok(dir, ["hash-object", "-t", "tag", "--literally", "-w", "forge-nt-t2.txt"])?.stdout)
+        let nt_t1_body: str = "object ${nt_t2_hex}\ntype commit\ntag nt-t1\ntagger Blood Test <test@blood.dev> 1700000090 +0000\n\nnt-t1\n"
+        rp_write_rel(dir, "forge-nt-t1.txt", nt_t1_body)?
+        let nt_t1_hex: str = rp_trim_nl(rp_git_ok(dir, ["hash-object", "-t", "tag", "--literally", "-w", "forge-nt-t1.txt"])?.stdout)
+        let nt_b_body: str = "tree ${nt_t2_hex}\nparent ${nt_t2_hex}\nauthor Blood Test <test@blood.dev> 1700000090 +0000\ncommitter Blood Test <test@blood.dev> 1700000090 +0000\n\nntb\n"
+        rp_write_rel(dir, "forge-nt-b.txt", nt_b_body)?
+        let tmp_nt_b: str = rp_trim_nl(rp_git_ok(dir, ["hash-object", "-t", "commit", "--literally", "-w", "forge-nt-b.txt"])?.stdout)
+        rp_forge_loose(dir, tmp_nt_b, nt_b_hex)?
+        let nt_a_body: str = "tree ${tree}\nparent ${nt_t1_hex}\nparent ${c2}\nauthor Blood Test <test@blood.dev> 1700000090 +0000\ncommitter Blood Test <test@blood.dev> 1700000090 +0000\n\nnta\n"
+        rp_write_rel(dir, "forge-nt-a.txt", nt_a_body)?
+        let nt_a_hex: str = rp_trim_nl(rp_git_ok(dir, ["hash-object", "-t", "commit", "--literally", "-w", "forge-nt-a.txt"])?.stdout)
+
+        let nt_cyc_hex: str = "4444444444444444444444444444444444444444"
+        let nt_cyc_body: str = "object ${nt_cyc_hex}\ntype commit\ntag nt-cyc\ntagger Blood Test <test@blood.dev> 1700000090 +0000\n\nnt-cyc\n"
+        rp_write_rel(dir, "forge-nt-cyc.txt", nt_cyc_body)?
+        let tmp_nt_cyc: str = rp_trim_nl(rp_git_ok(dir, ["hash-object", "-t", "tag", "--literally", "-w", "forge-nt-cyc.txt"])?.stdout)
+        rp_forge_loose(dir, tmp_nt_cyc, nt_cyc_hex)?
+
+        let ok_t2_body: str = "object ${c2}\ntype commit\ntag ok-t2\ntagger Blood Test <test@blood.dev> 1700000090 +0000\n\nok-t2\n"
+        rp_write_rel(dir, "forge-ok-t2.txt", ok_t2_body)?
+        let ok_t2_hex: str = rp_trim_nl(rp_git_ok(dir, ["hash-object", "-t", "tag", "--literally", "-w", "forge-ok-t2.txt"])?.stdout)
+        let ok_t1_body: str = "object ${ok_t2_hex}\ntype commit\ntag ok-t1\ntagger Blood Test <test@blood.dev> 1700000090 +0000\n\nok-t1\n"
+        rp_write_rel(dir, "forge-ok-t1.txt", ok_t1_body)?
+        let ok_t1_hex: str = rp_trim_nl(rp_git_ok(dir, ["hash-object", "-t", "tag", "--literally", "-w", "forge-ok-t1.txt"])?.stdout)
+
+        let dt_tree: str = "5555555555555555555555555555555555555555"
+        let dt_body: str = "tree ${dt_tree}\nauthor Blood Test <test@blood.dev> 1700000090 +0000\ncommitter Blood Test <test@blood.dev> 1700000090 +0000\n\ndt\n"
+        rp_write_rel(dir, "forge-dt.txt", dt_body)?
+        let dt_hex: str = rp_trim_nl(rp_git_ok(dir, ["hash-object", "-t", "commit", "--literally", "-w", "forge-dt.txt"])?.stdout)
+
+        let repo: git.Repo = git.open(dir)?
+        let store: git.object.Store = git.object.Store.open(repo)?
+        let s_oid: git.Oid = git.Oid.parse(s_hex)?
+        let c2_oid: git.Oid = git.Oid.parse(c2)?
+        let tree_oid: git.Oid = git.Oid.parse(tree)?
+        let d_parent_oid: git.Oid = git.Oid.parse(d_parent)?
+        let dt_tree_oid: git.Oid = git.Oid.parse(dt_tree)?
+        assert rev_parse(repo, mut store, "${s_hex}~0")? == s_oid
+        assert rev_parse(repo, mut store, "${s_hex}^0")? == s_oid
+        rp_assert_bad_rev(repo, mut store, "${s_hex}~1")?
+        rp_assert_bad_rev(repo, mut store, "${s_hex}~50")?
+        rp_assert_bad_rev(repo, mut store, "${s_hex}^1")?
+        assert rev_parse(repo, mut store, "${a_hex}^2")? == c2_oid
+        for sp in [
+            "${a_hex}^1^{commit}", "${a_hex}^1^{}", "${a_hex}^1^0",
+            "${a_hex}^1~0", "${a_hex}^1^2", "${a_hex}^1~1",
+            "${a_hex}^1^{tree}", "${a_hex}^1:f.txt",
+        ] {
+            rp_assert_bad_rev(repo, mut store, sp)?
+        }
+        assert rev_parse(repo, mut store, "${d_hex}^1")? == d_parent_oid
+        rp_assert_bad_rev_budget(repo, mut store, "${d_hex}^1~1", 1u64)?
+
+        assert rev_parse(repo, mut store, "${ta_hex}^2")? == c2_oid
+        for sp in [
+            "${ta_hex}^1^{tree}", "${ta_hex}^1^{tree}^2", "${ta_hex}^1:f.txt",
+        ] {
+            rp_assert_bad_rev(repo, mut store, sp)?
+        }
+        for sp in [
+            "${da_hex}^1^{tree}", "${da_hex}^1^{tree}^2", "${da_hex}^1:f.txt",
+        ] {
+            rp_assert_bad_rev(repo, mut store, sp)?
+        }
+        for sp in ["${st_hex}^{tree}", "${st_hex}:f.txt"] {
+            rp_assert_bad_rev(repo, mut store, sp)?
+        }
+        assert rev_parse(repo, mut store, "${c2}^{tree}")? == tree_oid
+        assert rev_parse(repo, mut store, "${c2}^1^{tree}")? == tree_oid
+        assert rev_parse(repo, mut store, "${c2}^{tree}^{tree}")? == tree_oid
+        assert rev_parse(repo, mut store, "${c2}^{tree}:f.txt")? == rev_parse(repo, mut store, "${c2}:f.txt")?
+
+        assert rev_parse(repo, mut store, "${nt_a_hex}^2")? == c2_oid
+        for sp in [
+            "${nt_a_hex}^1^{tree}", "${nt_a_hex}^1^{tree}^{tag}",
+            "${nt_a_hex}^1:f.txt", "${nt_a_hex}^1^1",
+            "${nt_t1_hex}^{tree}", "${nt_t1_hex}^1",
+        ] {
+            rp_assert_bad_rev(repo, mut store, sp)?
+        }
+        for sp in ["${nt_cyc_hex}^{}", "${nt_cyc_hex}^{commit}"] {
+            rp_assert_bad_rev(repo, mut store, sp)?
+        }
+        assert rev_parse(repo, mut store, "${ok_t1_hex}^{commit}")? == c2_oid
+        assert rev_parse(repo, mut store, "${ok_t1_hex}^{tree}")? == tree_oid
+        assert rev_parse(repo, mut store, "${ok_t1_hex}^{tree}^{tree}")? == tree_oid
+        assert rev_parse(repo, mut store, "${ok_t1_hex}:f.txt")? == rev_parse(repo, mut store, "${c2}:f.txt")?
+        assert rev_parse(repo, mut store, "${ok_t1_hex}^1")? == c1_oid
+        assert rev_parse(repo, mut store, "${dt_hex}^{tree}")? == dt_tree_oid
+    }
+}
+
+/// Asserts `read_ref` and `resolve_ref` reject `name` with `BadRef` and `rev_parse` with
+/// `BadRevSpec`.
+priv fn assert_bad_special_head(
+    repo: git.Repo, mut store: git.object.Store, name: str,
+) needs { std.test.Asserts, std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let read_bad = try { let _ = git.refs.read_ref(repo, name)?; false } catch {
+        git.Error.BadRef => true,
+        e => fail e,
+    }
+    assert read_bad
+    let resolve_bad = try { let _ = git.refs.resolve_ref(repo, name)?; false } catch {
+        git.Error.BadRef => true,
+        e => fail e,
+    }
+    assert resolve_bad
+    rp_assert_bad_rev(repo, mut store, name)?
+}
+
+test "read_ref, resolve_ref, and rev_parse read FETCH_HEAD and multi-parent MERGE_HEAD" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-git-special-heads")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let flavor = std.path.host_flavor()
+        let up = std.path.join_in(flavor, tmp.path(), "upstream")
+        let dir = std.path.join_in(flavor, tmp.path(), "repo")
+        let tree = rp_init_dir(up)?
+        let base = rp_commit(up, tree, "base", 10, [])?
+        let main_tip = rp_commit(up, tree, "main2", 20, [base.clone()])?
+        let other = rp_commit(up, tree, "other", 30, [base.clone()])?
+        let _ = rp_git_ok(up, ["update-ref", "refs/heads/main", main_tip.clone()])?
+        let _ = rp_git_ok(up, ["update-ref", "refs/heads/other", other.clone()])?
+
+        let _ = rp_git_ok(tmp.path(), ["clone", "-q", up, dir.clone()])?
+        let _ = rp_git_ok(dir, ["fetch", "-q", "origin"])?
+        let fh_hex = rp_trim_nl(rp_git_ok(dir, ["rev-parse", "FETCH_HEAD"])?.stdout)
+        let want_fh = git.Oid.parse(fh_hex)?
+
+        let repo = git.open(dir)?
+        let store = git.object.Store.open(repo)?
+        assert git.refs.read_ref(repo, "FETCH_HEAD")?.target == .Direct { oid: want_fh }
+        assert git.refs.resolve_ref(repo, "FETCH_HEAD")? == want_fh
+        assert rev_parse(repo, mut store, "FETCH_HEAD")? == want_fh
+        assert rev_parse(repo, mut store, "FETCH_HEAD~1")? == git.Oid.parse(base)?
+
+        // Real octopus merge writes a multi-line MERGE_HEAD; first parent line wins.
+        let _ = rp_git_ok(dir, ["checkout", "-q", "-b", "b1"])?
+        rp_write_rel(dir, "b1.txt", "b1\n")?
+        let _ = rp_git_ok(dir, ["add", "b1.txt"])?
+        let _ = rp_git_ok(dir, ["commit", "-q", "-m", "b1"])?
+        let b1 = rp_trim_nl(rp_git_ok(dir, ["rev-parse", "HEAD"])?.stdout)
+        let _ = rp_git_ok(dir, ["checkout", "-q", "-b", "b2", "main"])?
+        rp_write_rel(dir, "b2.txt", "b2\n")?
+        let _ = rp_git_ok(dir, ["add", "b2.txt"])?
+        let _ = rp_git_ok(dir, ["commit", "-q", "-m", "b2"])?
+        let b2 = rp_trim_nl(rp_git_ok(dir, ["rev-parse", "HEAD"])?.stdout)
+        let _ = rp_git_ok(dir, ["checkout", "-q", "main"])?
+        let _ = rp_git_ok(dir, ["merge", "-q", "--no-commit", "b1", "b2"])?
+        let mh_hex = rp_trim_nl(rp_git_ok(dir, ["rev-parse", "MERGE_HEAD"])?.stdout)
+        let want_mh = git.Oid.parse(mh_hex)?
+        assert want_mh == git.Oid.parse(b1)?
+        assert git.refs.read_ref(repo, "MERGE_HEAD")?.target == .Direct { oid: want_mh }
+        assert git.refs.resolve_ref(repo, "MERGE_HEAD")? == want_mh
+        assert rev_parse(repo, mut store, "MERGE_HEAD")? == want_mh
+
+        // Delimiters, not-for-merge first line, uppercase hex, and >4 KiB FETCH_HEAD.
+        let b2_oid = git.Oid.parse(b2)?
+        let b2_upper = std.text.ascii_upper_str(b2)
+        let big = "${b2}\tnot-for-merge\tbranch 'b2'\n"
+        for i in 0..80 {
+            big.push("${b1}\tnot-for-merge\tbranch 'extra-${i}' of https://example.invalid/r.git\n")
+        }
+        assert big.len() > 4096
+        for body in [
+            "${b2}\tnot-for-merge\tbranch 'b2'\n${b1}\t\tbranch 'b1'\n",
+            "${b2} trailing\n",
+            "${b2}\r\n${b1}\r\n",
+            b2.clone(),
+            "${b2_upper}\t\tok\n",
+            big,
+        ] {
+            rp_write_rel(dir, ".git/FETCH_HEAD", body)?
+            assert git.refs.resolve_ref(repo, "FETCH_HEAD")? == b2_oid
+        }
+        // Non-UTF-8 trailing bytes after the delimiter are ignored.
+        let fh_path = std.path.join_in(flavor, dir, ".git/FETCH_HEAD")
+        let raw_fh = std.bytes.of_str("${b2}\t\t")
+        raw_fh.push(0xff)
+        raw_fh.push('\n')
+        std.sys.Fs.write(fh_path, raw_fh)?
+        assert git.refs.resolve_ref(repo, "FETCH_HEAD")? == b2_oid
+
+        // Reject empty, leading space, non-whitespace trailing bytes, and symrefs.
+        for bad in ["", " ${b2}\n", "${b2}xyz\n", "${b2}\x0bok\n", "${b2}\x0cok\n",
+            "${b2}\x00ok\n", "ref: refs/heads/main\n"] {
+            rp_write_rel(dir, ".git/FETCH_HEAD", bad)?
+            assert_bad_special_head(repo, mut store, "FETCH_HEAD")?
+            rp_write_rel(dir, ".git/MERGE_HEAD", bad)?
+            assert_bad_special_head(repo, mut store, "MERGE_HEAD")?
+        }
+
+        // Ordinary loose refs stay strict, and a directory at FETCH_HEAD is RefNotFound.
+        rp_write_rel(dir, ".git/ORIG_HEAD", "${b1}\n${b2}\n")?
+        assert_bad_special_head(repo, mut store, "ORIG_HEAD")?
+        std.sys.Fs.remove(fh_path)?
+        std.sys.Fs.make_dir_all(fh_path)?
+        let dir_missing = try { let _ = git.refs.read_ref(repo, "FETCH_HEAD")?; false } catch {
+            git.Error.RefNotFound => true,
+            e => fail e,
+        }
+        assert dir_missing
+
+        // SHA-256 repository parses the 64-hex-char leading OID.
+        let dir256 = std.path.join_in(flavor, tmp.path(), "repo256")
+        std.sys.Fs.make_dir_all(dir256)?
+        let _ = rp_git_ok(dir256, ["init", "-q", "--object-format=sha256", "-b", "main"])?
+        rp_write_rel(dir256, "a.txt", "1\n")?
+        let _ = rp_git_ok(dir256, ["add", "a.txt"])?
+        let _ = rp_git_ok(dir256, ["commit", "-q", "-m", "c1"])?
+        let s1 = rp_trim_nl(rp_git_ok(dir256, ["rev-parse", "HEAD"])?.stdout)
+        rp_write_rel(dir256, ".git/FETCH_HEAD", "${s1}\t\tbranch 'main'\n")?
+        let repo256 = git.open(dir256)?
+        assert git.refs.resolve_ref(repo256, "FETCH_HEAD")? == git.Oid.parse(s1)?
+    }
+}

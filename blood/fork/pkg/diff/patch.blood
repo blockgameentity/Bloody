@@ -1,0 +1,601 @@
+namespace diff
+
+/// Why a patch could not be applied: it holds no hunk, a hunk header does not parse, or a
+/// context or deleted line does not match the file at the line the header named. Every `at`
+/// field is the 0-based patch line index where the error occurred.
+@derive(std.Eq, std.Show, Copy)
+pub enum PatchError {
+    NotAPatch
+    BadHunk { at: u64 }
+    Mismatch { at: u64 }
+    /// A second `--- ` or `diff --git ` header: one file's hunks cannot be applied to another.
+    MultiFile { at: u64 }
+}
+
+/// One parsed `@@` header: the 1-based starts and the line counts it names, so a renderer reads
+/// a patch's own counts instead of scanning the same digits a second time.
+@derive(std.Eq, std.Show, Copy)
+pub struct HunkHeader {
+    pub a_start: u64
+    pub a_count: u64
+    pub b_start: u64
+    pub b_count: u64
+}
+
+/// Half-open byte span `[start, end)` into the patch slice passed to [[patch_rows]].
+@derive(Copy, std.Eq, std.Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+/// Byte length of `span` (`0` when `span.start >= span.end`).
+@inline(always)
+pub fn Span.len(span: Span) -> u64 {
+    if span.end >= span.start { span.end - span.start } else { 0 }
+}
+
+/// Whether `span` covers zero bytes.
+@inline(always)
+pub fn Span.is_empty(span: Span) -> bool {
+    span.start >= span.end
+}
+
+/// Borrow `data[span.start..span.end]`, returning an empty slice when out of bounds.
+@inline(always)
+pub fn Span.slice(span: Span, data: [u8]) -> [u8] {
+    if span.start <= span.end && span.end <= data.len { data[span.start..span.end] } else { data[0..0] }
+}
+
+/// Which preceding hunk row a `\ No newline at end of file` marker qualifies.
+@derive(Copy, std.Eq, std.Show)
+pub enum NoNewlineTarget {
+    Context
+    Add
+    Delete
+    Unknown
+}
+
+/// One display-oriented row yielded by [[PatchRows]].
+///
+/// `raw` covers the line's exact original bytes in the input slice, including its trailing
+/// `\r\n` or `\n` when present, so yielded rows partition `0..patch.len()` without gaps or
+/// overlaps. `label`, `section`, and `text` omit the row's leading marker (when any) and any
+/// trailing `\r\n` or `\n` (a bare `\r` without `\n` is kept).
+@derive(Copy, std.Eq, std.Show)
+pub enum PatchRow {
+    /// A `--- ` or `---\t` old-file header outside an active hunk. `label` follows the 4-byte prefix.
+    OldFile { label: Span, raw: Span }
+    /// A `+++ ` or `+++\t` new-file header outside an active hunk. `label` follows the 4-byte prefix.
+    NewFile { label: Span, raw: Span }
+    /// A `@@ -A[,N] +B[,M] @@` header parsed with [[hunk_header]]. `section` holds the optional
+    /// heading after the closing `@@`, skipping at most one separating space or tab.
+    HunkHeader { header: HunkHeader, section: Span, raw: Span }
+    /// An unchanged hunk line (prefixed with `' '`, or a bare empty line inside a hunk).
+    /// `old_line` and `new_line` are 1-based and saturate at `std.u64.MAX`.
+    Context { old_line: u64, new_line: u64, text: Span, raw: Span }
+    /// An added hunk line (prefixed with `'+'`). `new_line` is 1-based and saturates at `std.u64.MAX`.
+    Add { new_line: u64, text: Span, raw: Span }
+    /// A deleted hunk line (prefixed with `'-'`). `old_line` is 1-based and saturates at `std.u64.MAX`.
+    Delete { old_line: u64, text: Span, raw: Span }
+    /// A `\ ` missing-newline marker inside a hunk or immediately following its last body line.
+    NoNewline { target: NoNewlineTarget, raw: Span }
+    /// Any other line outside an active hunk: `diff --git`, `index`, mode or rename lines, binary
+    /// notices, preamble text, unparseable `@@` lines, or trailing lines after a completed hunk.
+    Meta { text: Span, raw: Span }
+}
+
+/// The full input span `raw` (including any trailing `\r\n` or `\n`) covered by `row`.
+@inline(always)
+pub fn PatchRow.raw(row: PatchRow) -> Span {
+    match row {
+        .OldFile { raw, .. } => raw,
+        .NewFile { raw, .. } => raw,
+        .HunkHeader { raw, .. } => raw,
+        .Context { raw, .. } => raw,
+        .Add { raw, .. } => raw,
+        .Delete { raw, .. } => raw,
+        .NoNewline { raw, .. } => raw,
+        .Meta { raw, .. } => raw,
+    }
+}
+
+/// Zero-copy, pull-based cursor over the display rows of a unified patch (including multi-file
+/// `git diff` output and arbitrary preamble text). Copy a cursor to bookmark and rewind.
+///
+/// The cursor borrows the caller's `[u8]` slice without copying or allocating; do not use it after
+/// the underlying slice's storage is freed or mutated.
+@derive(Copy)
+pub struct PatchRows {
+    priv patch: [u8]
+    priv at: u64
+    priv a_line: u64
+    priv b_line: u64
+    priv a_rem: u64
+    priv b_rem: u64
+    priv last_target: NoNewlineTarget
+}
+
+/// Starts a [[PatchRows]] cursor at byte `0` of `patch`. `str` and `Bytes` coerce to `[u8]`.
+@inline(always)
+pub fn patch_rows(patch: [u8]) -> PatchRows {
+    PatchRows {
+        patch,
+        at: 0,
+        a_line: 0,
+        b_line: 0,
+        a_rem: 0,
+        b_rem: 0,
+        last_target: .Unknown,
+    }
+}
+
+/// Advances `r` by one physical line and classifies it, returning `.None` at EOF and on every
+/// subsequent call. Allocates no heap memory and never traps on truncated or malformed input.
+pub fn PatchRows.next(mut r: PatchRows) -> Option<PatchRow> {
+    let d = r.patch
+    let n = d.len()
+    let start = r.at
+    if start >= n { return .None }
+    let nl = std.bytes.find_byte(d, start, n, '\n')
+    let next_at = if nl < n { nl + 1 } else { n }
+    let line_end = if nl > start && nl < n && d[nl - 1] == '\r' { nl - 1 } else { nl }
+    r.at = next_at
+    let raw = Span { start, end: next_at }
+    let a_rem = r.a_rem
+    let b_rem = r.b_rem
+    let in_hunk = a_rem > 0 || b_rem > 0
+    if (in_hunk || !(r.last_target is .Unknown)) && is_no_newline(d, start, line_end) {
+        let target = r.last_target
+        r.last_target = .Unknown
+        return .Some(.NoNewline { target, raw })
+    }
+    if in_hunk {
+        if a_rem > 0 && b_rem > 0 && (line_end == start || d[start] == ' ') {
+            let old_line = r.a_line
+            let new_line = r.b_line
+            r.a_line = std.u64.saturating_add(old_line, 1)
+            r.b_line = std.u64.saturating_add(new_line, 1)
+            r.a_rem = a_rem - 1
+            r.b_rem = b_rem - 1
+            r.last_target = .Context
+            let text_start = if line_end == start { start } else { start + 1 }
+            return .Some(.Context { old_line, new_line, text: Span { start: text_start, end: line_end }, raw })
+        }
+        if line_end > start {
+            let tag = d[start]
+            if tag == '-' && a_rem > 0 {
+                let old_line = r.a_line
+                r.a_line = std.u64.saturating_add(old_line, 1)
+                r.a_rem = a_rem - 1
+                r.last_target = .Delete
+                return .Some(.Delete { old_line, text: Span { start: start + 1, end: line_end }, raw })
+            }
+            if tag == '+' && b_rem > 0 {
+                let new_line = r.b_line
+                r.b_line = std.u64.saturating_add(new_line, 1)
+                r.b_rem = b_rem - 1
+                r.last_target = .Add
+                return .Some(.Add { new_line, text: Span { start: start + 1, end: line_end }, raw })
+            }
+        }
+        r.a_rem = 0
+        r.b_rem = 0
+    }
+    r.last_target = .Unknown
+    if line_end > start {
+        let first = d[start]
+        if first == '@' && hunk_header_with_end(d, start, line_end) is .Some(parsed) {
+            let (header, after) = parsed
+            let sec_start = if after < line_end && (d[after] == ' ' || d[after] == '\t') {
+                after + 1
+            } else {
+                after
+            }
+            r.a_line = header.a_start
+            r.b_line = header.b_start
+            r.a_rem = header.a_count
+            r.b_rem = header.b_count
+            return .Some(.HunkHeader { header, section: Span { start: sec_start, end: line_end }, raw })
+        }
+        if first == '-' && is_file_header(d, start, line_end) {
+            return .Some(.OldFile { label: Span { start: start + 4, end: line_end }, raw })
+        }
+        if first == '+' && is_plus_header(d, start, line_end) {
+            return .Some(.NewFile { label: Span { start: start + 4, end: line_end }, raw })
+        }
+    }
+    .Some(.Meta { text: Span { start, end: line_end }, raw })
+}
+
+@derive(Copy)
+priv enum FilePhase {
+    BeforeFile
+    AfterGitHeader
+    InFile
+    InSignature
+}
+
+/// `a` and `b` as one unified patch: `--- label_a`, `+++ label_b`, then one `@@` hunk per change
+/// group. Lines are copied byte for byte, and a side whose last line has no newline gets the
+/// `\ No newline at end of file` marker, so `/bin/patch` reads exactly what `diff -u` writes.
+pub fn format_unified(a: [u8], b: [u8], label_a: str, label_b: str, context: u64) -> std.bytes.Bytes {
+    format_unified_raw(a, b, label_a, label_b, context)
+}
+
+/// Bound the byte count without allocating hunk vectors. The old span
+/// includes every context and deletion line; only insertions remain.
+priv fn patch_capacity(c: Comparison, a: [u8], b: [u8], context: u64) -> u64 {
+    let size: u64 = 74 // two title delimiters and up to two EOF markers
+    let at: u64 = 0
+    while c.next(a, b, context, mut at) is .Some(h) {
+        size += 96 + (h.a1 - h.a0) + c.left[h.a1] - c.left[h.a0]
+        for i in h.from..h.to {
+            let e = c.edits[i]
+            if e.op is .Insert {
+                size += e.b_len + c.right[e.b_start + e.b_len] - c.right[e.b_start]
+            }
+        }
+    }
+    size
+}
+
+/// Exact label bytes, including labels not representable as UTF-8. Labels containing `\n` or `\r`
+/// are C-quoted by [[push_title]] so they stay on a single header line.
+pub fn format_unified_raw(a: [u8], b: [u8], label_a: [u8], label_b: [u8], context: u64) -> std.bytes.Bytes {
+    let margin = context_gap(context)
+    let w = if a.len == b.len {
+        let raw_pref = std.bytes.common_prefix_len(a, b)
+        if raw_pref == a.len { return std.bytes.Bytes.with_capacity(0) }
+        window_from_raw(a, b, raw_pref, margin)
+    } else {
+        let (raw_pref, pref_lines) = common_prefix_with_lines(a, b)
+        window_from_prefix(a, b, raw_pref, pref_lines, margin)
+    }
+    let wa = a[w.start..w.a_end]
+    let wb = b[w.start..w.b_end]
+    let base = w.base
+    let c = compare_pretrimmed(wa, wb, Options {}, w, context)
+    let out = std.bytes.Bytes.with_capacity(label_a.len + label_b.len + patch_capacity(c, wa, wb, context))
+    push_title(mut out, "--- ", label_a, false)
+    push_title(mut out, "+++ ", label_b, false)
+    let at: u64 = 0
+    while c.next(wa, wb, context, mut at) is .Some(h) {
+        let w = Unified {}
+        let _ = w.push(mut out, wa, wb, c, h, base, Presentation {}, std.u64.MAX)
+    }
+    out
+}
+
+/// Maximum `base.len() + patch.len()` written through one pre-sized `SpareWriter` pass.
+priv const APPLY_SPARE_LIMIT: u64 = 67_108_864u64
+
+/// Monomorphized output target sharing [[apply_unified_into]] between the pre-sized
+/// [[std.bytes.SpareWriter]] buffer and the growing [[std.bytes.Bytes]] buffer.
+priv trait PatchSink {
+    fn patch_push(mut sink: Self, src: [u8])
+    fn patch_tail(mut sink: Self, src: [u8])
+}
+
+impl PatchSink for std.bytes.SpareWriter {
+    @inline(always)
+    fn patch_push(mut sink: std.bytes.SpareWriter, src: [u8]) {
+        spare_push_bytes_fast(mut sink, src)
+    }
+    @inline(always)
+    fn patch_tail(mut sink: std.bytes.SpareWriter, src: [u8]) {
+        sink.push_bytes(src)
+    }
+}
+
+impl PatchSink for std.bytes.Bytes {
+    @inline(always)
+    fn patch_push(mut sink: std.bytes.Bytes, src: [u8]) {
+        sink.push_bytes(src)
+    }
+    @inline(always)
+    fn patch_tail(mut sink: std.bytes.Bytes, src: [u8]) {
+        sink.push_bytes(src)
+    }
+}
+
+/// Shared hunk walker and validator feeding either output sink identically.
+@overflow(wrap)
+priv fn apply_unified_into<S: PatchSink>(mut sink: S, base: [u8], patch: [u8], ps: [u64]) -> () fails { PatchError } {
+    let p_len = ps.len() - 1
+    let bi: u64 = 0
+    let b_pos: u64 = 0
+    let at: u64 = 0
+    let applied: u64 = 0
+    let phase = FilePhase.BeforeFile
+    let ended_no_nl = false
+    let ended_at: u64 = 0
+    while at < p_len {
+        let start = ps[at]
+        let end = ps[at + 1]
+        let first_b = if start < end { patch[start] } else { 0u8 }
+        if first_b == 'd' && has_prefix(patch, start, end, "diff --git ") {
+            match phase {
+                .BeforeFile => phase = .AfterGitHeader,
+                .AfterGitHeader | .InFile | .InSignature => fail .MultiFile { at: at },
+            }
+            at += 1
+        } else if first_b == '-' && is_file_header(patch, start, end) {
+            match phase {
+                .BeforeFile | .AfterGitHeader => phase = .InFile,
+                .InFile | .InSignature => fail .MultiFile { at: at },
+            }
+            at += 1
+        } else if first_b == '-' && applied > 0 && phase is .InFile
+            && is_mail_signature(patch, start, end) {
+            phase = .InSignature
+            at += 1
+        } else if first_b == '@' && end - start >= 2 && patch[start + 1] == '@' {
+            if phase is .InSignature { fail .BadHunk { at: at } }
+            let h = parse_hunk(patch, start, end, at)?
+            if (h.a_count > 0 && h.a_start == 0) || (h.b_count > 0 && h.b_start == 0) {
+                fail PatchError.BadHunk { at: at }
+            }
+            let target = if h.a_count == 0 { h.a_start } else { h.a_start - 1 }
+            if target < bi { fail PatchError.BadHunk { at: at } }
+            if bi < target {
+                let want = target - bi
+                let (next_pos, moved) = advance_lines_lazy(base, b_pos, want)
+                if moved < want { fail PatchError.Mismatch { at: at } }
+                if ended_no_nl { fail PatchError.BadHunk { at: at } }
+                PatchSink.patch_push(mut sink, base[b_pos..next_pos])
+                if next_pos > b_pos && base[next_pos - 1] != '\n' {
+                    ended_no_nl = true
+                    ended_at = at
+                }
+                b_pos = next_pos
+                bi = target
+            }
+            at += 1
+            let seen: u64 = 0
+            let made: u64 = 0
+            while at < p_len {
+                let s = ps[at]
+                let e = ps[at + 1]
+                let raw_tag = patch[s]
+                let blank = raw_tag == '\n'
+                if blank && seen == h.a_count && made == h.b_count { break }
+                let tag = if blank { ' ' } else { raw_tag }
+                let text = if blank { s } else { s + 1 }
+                if seen == h.a_count && made == h.b_count && raw_tag == '-' {
+                    if is_mail_signature(patch, s, e) { break }
+                    if is_file_header(patch, s, e) && at + 1 < p_len
+                        && is_plus_header(patch, ps[at + 1], ps[at + 2]) { break }
+                }
+                if tag == ' ' || tag == '-' || tag == '+' {
+                    if e <= text || patch[e - 1] != '\n' { fail PatchError.BadHunk { at: at } }
+                    let body = e
+                    let next = at + 1
+                    let has_no_nl = false
+                    if next < p_len && patch[ps[next]] == '\\' && is_no_newline(patch, ps[next], ps[next + 1]) {
+                        if blank { fail PatchError.BadHunk { at: at } }
+                        body -= 1
+                        next += 1
+                        has_no_nl = true
+                    }
+                    if tag == ' ' {
+                        if ended_no_nl || seen == h.a_count || made == h.b_count { fail PatchError.BadHunk { at: at } }
+                        let line_end = context_line(base, b_pos, patch, text, body, at)?
+                        PatchSink.patch_push(mut sink, base[b_pos..line_end])
+                        b_pos = line_end
+                        bi += 1
+                        seen += 1
+                        made += 1
+                        if has_no_nl { ended_no_nl = true; ended_at = at }
+                    } else if tag == '-' {
+                        if seen == h.a_count { fail PatchError.BadHunk { at: at } }
+                        b_pos = context_line(base, b_pos, patch, s + 1, body, at)?
+                        bi += 1
+                        seen += 1
+                    } else {
+                        if ended_no_nl || made == h.b_count { fail PatchError.BadHunk { at: at } }
+                        PatchSink.patch_push(mut sink, patch[s + 1..body])
+                        made += 1
+                        if has_no_nl { ended_no_nl = true; ended_at = at }
+                    }
+                    at = next
+                } else {
+                    break
+                }
+            }
+            if seen != h.a_count || made != h.b_count { fail PatchError.BadHunk { at: at } }
+            phase = FilePhase.InFile
+            applied += 1
+        } else {
+            at += 1
+        }
+    }
+    if applied == 0 { fail PatchError.NotAPatch }
+    if b_pos < base.len() {
+        if ended_no_nl { fail PatchError.BadHunk { at: ended_at } }
+        PatchSink.patch_tail(mut sink, base[b_pos..base.len()])
+    }
+}
+
+priv fn apply_unified_spare(mut sw: std.bytes.SpareWriter, base: [u8], patch: [u8], ps: [u64]) -> () fails { PatchError } {
+    apply_unified_into<std.bytes.SpareWriter>(mut sw, base, patch, ps)?
+}
+
+priv fn apply_unified_with_limit(base: [u8], patch: [u8], spare_limit: u64) -> std.bytes.Bytes fails { PatchError } {
+    let ps_vec = split_starts(patch)
+    let ps = ps_vec.view_of()
+    let fits_spare = base.len() <= std.u64.MAX - patch.len() && base.len() + patch.len() <= spare_limit
+    let max_out: u64 = if fits_spare {
+        base.len() + patch.len()
+    } else if base.len() > std.u64.MAX - 4096 {
+        base.len()
+    } else {
+        base.len() + 4096
+    }
+    let out = std.bytes.Bytes.with_capacity(max_out)
+    if fits_spare {
+        let err: Option<PatchError> = .None
+        let _ = out.write_spare(max_out, |mut sw: std.bytes.SpareWriter| -> () {
+            try {
+                apply_unified_spare(mut sw, base, patch, ps)?
+            } catch {
+                e => err = .Some(e),
+            }
+        })
+        if err is .Some(e) { fail e }
+        return out
+    }
+    apply_unified_into<std.bytes.Bytes>(mut out, base, patch, ps)?
+    out
+}
+
+/// Rebuilds `base` with `patch` applied. Every context and deleted line is compared byte for byte
+/// against the line the header names, so a patch that does not fit its file is refused by name
+/// rather than producing a file that is silently wrong.
+pub fn apply_unified(base: [u8], patch: [u8]) -> std.bytes.Bytes fails { PatchError } {
+    apply_unified_with_limit(base, patch, APPLY_SPARE_LIMIT)?
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn has_prefix(d: [u8], start: u64, end: u64, prefix: [u8]) -> bool {
+    end - start >= prefix.len && bytes_eq_inline(d[start..start + prefix.len], prefix)
+}
+
+/// Whether `d[start..end]` is the RFC 3676 / `git format-patch` signature separator (`-- `).
+@inline(always)
+@overflow(wrap)
+priv fn is_mail_signature(d: [u8], start: u64, end: u64) -> bool {
+    let body = if end > start && d[end - 1] == '\n' { end - 1 } else { end }
+    let trimmed = if body < end && body > start && d[body - 1] == '\r' { body - 1 } else { body }
+    trimmed - start == 3 && d[start] == '-' && d[start + 1] == '-' && d[start + 2] == ' '
+}
+
+/// Whether `d[start..end]` is the `--- label` (space or tab) line that opens a file section.
+@inline(always)
+@overflow(wrap)
+priv fn is_file_header(d: [u8], start: u64, end: u64) -> bool {
+    end - start >= 4 && d[start] == '-' && d[start + 1] == '-' && d[start + 2] == '-'
+        && (d[start + 3] == ' ' || d[start + 3] == '\t')
+}
+
+/// Whether `d[start..end]` is the `+++ label` (space or tab) line paired with a `---` header.
+@inline(always)
+@overflow(wrap)
+priv fn is_plus_header(d: [u8], start: u64, end: u64) -> bool {
+    end - start >= 4 && d[start] == '+' && d[start + 1] == '+' && d[start + 2] == '+'
+        && (d[start + 3] == ' ' || d[start + 3] == '\t')
+}
+
+/// Locale-safe check for `\ No newline at end of file` (GNU `patch` checks the `\ ` prefix).
+@inline(always)
+@overflow(wrap)
+priv fn is_no_newline(d: [u8], start: u64, end: u64) -> bool {
+    end - start >= 2 && d[start] == '\\' && d[start + 1] == ' '
+}
+
+/// The base line at `b_pos` must be exactly `d[from..to]`, the patch line's bytes without its tag.
+@inline(always)
+@overflow(wrap)
+priv fn context_line(base: [u8], b_pos: u64, d: [u8], from: u64, to: u64, at: u64) -> u64 fails { PatchError } {
+    if b_pos >= base.len() { fail PatchError.Mismatch { at: at } }
+    let want = to - from
+    if base.len() - b_pos < want { fail PatchError.Mismatch { at: at } }
+    let end = b_pos + want
+    if (want == 0 || d[to - 1] != '\n') && end != base.len() { fail PatchError.Mismatch { at: at } }
+    if !bytes_eq_inline(base[b_pos..end], d[from..to]) { fail PatchError.Mismatch { at: at } }
+    end
+}
+
+/// Shared `@@ -A[,N] +B[,M] @@` parser returning the header and the offset immediately after `@@`.
+priv fn hunk_header_with_end(d: [u8], start: u64, end: u64) -> Option<(HunkHeader, u64)> {
+    if end < start || end - start < 2 || d[start] != '@' || d[start + 1] != '@' { return .None }
+    let at = start + 2
+    let spaces_a = at
+    while at < end && d[at] == ' ' { at += 1 }
+    if at == spaces_a || at >= end || d[at] != '-' { return .None }
+    at += 1
+    let (a_start, after_a) = match hunk_u64(d, at, end) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    at = after_a
+    let a_count: u64 = 1
+    if at < end && d[at] == ',' {
+        at += 1
+        let (count, after_count) = match hunk_u64(d, at, end) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        a_count = count
+        at = after_count
+    }
+    let spaces_b = at
+    while at < end && d[at] == ' ' { at += 1 }
+    if at == spaces_b || at >= end || d[at] != '+' { return .None }
+    at += 1
+    let (b_start, after_b) = match hunk_u64(d, at, end) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    at = after_b
+    let b_count: u64 = 1
+    if at < end && d[at] == ',' {
+        at += 1
+        let (count, after_count) = match hunk_u64(d, at, end) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        b_count = count
+        at = after_count
+    }
+    let spaces_end = at
+    while at < end && d[at] == ' ' { at += 1 }
+    if at == spaces_end || !has_prefix(d, at, end, "@@") { return .None }
+    let after = at + 2
+    if after < end && d[after] != ' ' && d[after] != '\t' && d[after] != '\n' && d[after] != '\r' {
+        return .None
+    }
+    if (a_count > 0 && a_start == 0) || (b_count > 0 && b_start == 0) { return .None }
+    .Some((HunkHeader { a_start: a_start, a_count: a_count, b_start: b_start, b_count: b_count }, after))
+}
+
+/// The `@@ -A[,N] +B[,M] @@` header on the one line `d[start..end]`, or `.None` when that line
+/// is not a hunk header. `apply_unified` refuses such a line by name, while a renderer (a pager
+/// coloring a patch it did not make) reads the counts the patch already carries. When a count is
+/// `0`, its start is the line before, which can be `0` (`@@ -0,0 +1 @@`), so check the count before
+/// you subtract 1.
+pub fn hunk_header(d: [u8], start: u64, end: u64) -> Option<HunkHeader> {
+    match hunk_header_with_end(d, start, end) {
+        .Some(parsed) => {
+            let (header, _) = parsed
+            .Some(header)
+        }
+        .None => .None,
+    }
+}
+
+/// A decimal number at `at` and the offset just past it, or `.None` when no digit is there or the
+/// run passes eighteen digits (past any file).
+@inline(always)
+@overflow(wrap)
+priv fn hunk_u64(d: [u8], at: u64, end: u64) -> Option<(u64, u64)> {
+    let from = at
+    let i = at
+    let v: u64 = 0
+    while i < end && d[i] >= '0' && d[i] <= '9' {
+        if i - from >= 18 { return .None }
+        v = v * 10 + (d[i] - '0').to_u64()
+        i += 1
+    }
+    if i == from { return .None }
+    Option.Some((v, i))
+}
+
+/// `@@ -A[,N] +B[,M] @@`: the first two numbers of each side, defaulting a missing count to one.
+priv fn parse_hunk(d: [u8], start: u64, end: u64, line: u64) -> HunkHeader fails { PatchError } {
+    match hunk_header(d, start, end) {
+        .Some(h) => h,
+        .None => fail PatchError.BadHunk { at: line },
+    }
+}

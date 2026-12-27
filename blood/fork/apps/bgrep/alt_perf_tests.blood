@@ -1,0 +1,471 @@
+/// Focused tests for w7 `bgrep` optimizations: `push_u64_sep_direct` / `push_u64_direct`,
+/// 2/3/4/5/8-needle alternation parity (including 3-byte `quad_teddy3` seams and `best_quad_trigram_col`),
+/// and bounded `par_pread_file` stripe buffer recycling (`PreadBufPool` and multi-stripe runs).
+namespace bgrep
+
+priv fn w7_bytes(xs: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(xs.len)
+    for i in 0u64..xs.len { v.push(xs[i]) }
+    v
+}
+
+priv fn w7_naive_alt_all(data: [u8], needles: Vec<Vec<u8>>, fold: bool, word: bool) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let p: u64 = 0u64
+    while p < data.len {
+        let matched: bool = false
+        for i in 0u64..needles.len() {
+            let h: [u8] = needles[i].view_of()
+            if h.len == 0u64 || p + h.len > data.len { continue }
+            let eq: bool = if fold { fold_holds(data, p, h) } else { lit_holds(data, p, h) }
+            if eq && (!word || word_ok(data, p, p + h.len)) {
+                out.push((p, p + h.len))
+                p += h.len
+                matched = true
+                break
+            }
+        }
+        if !matched { p += 1u64 }
+    }
+    out
+}
+
+priv fn w7_plan_alt_all(data: [u8], plan: AltPlan, fold: bool, word: bool) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let p: u64 = 0u64
+    let mode: u8 = 0u8
+    let fp: u64 = 0u64
+    let flags: MatchFlags = MatchFlags { fold, word, spans: true, crlf: false }
+    let sink: CollectSink = CollectSink.new()
+    drive_alternation_plan(data, plan, flags, .None, mut sink)
+    // Verify `alt_next_dispatch` non-overlapping spans against `CollectSink` matched line count and naive.
+    while p < data.len {
+        let found: Option<Submatch> = if plan.each {
+            let cached: Vec<u64> = Vec.filled<u64>(plan.needles.len(), NO_POS)
+            alt_next_each(data, p, plan.needles, mut cached, fold, word)
+        } else {
+            alt_next_dispatch(data, p, plan, word, mut mode, mut fp)
+        }
+        match found {
+            .None => break,
+            .Some(sm) => {
+                out.push((sm.start, sm.end))
+                p = sm.end
+            },
+        }
+    }
+    let cs: CountSink = CountSink { count: 0u64 }
+    drive_alternation_plan(data, plan, MatchFlags { fold, word, spans: false, crlf: false }, .None, mut cs)
+    assert cs.count == sink.lines.len()
+    w7_assert_spans_eq(w7_collect_sink_spans(sink), out)
+    out
+}
+
+priv fn w7_collect_sink_spans(sink: CollectSink) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for ln in sink.lines {
+        for m in ln.matches {
+            out.push((ln.start + m.start, ln.start + m.end))
+        }
+    }
+    out
+}
+
+priv fn w7_assert_spans_eq(got: Vec<(u64, u64)>, want: Vec<(u64, u64)>) {
+    assert got.len() == want.len()
+    for i in 0u64..want.len() {
+        assert got[i].0 == want[i].0 && got[i].1 == want[i].1
+    }
+}
+
+priv fn w7_check_alt_lines_parity(data: [u8], needles: Vec<Vec<u8>>, fold: bool, word: bool) {
+    let plan: AltPlan = AltPlan.build(needles, fold)
+    let want: Vec<(u64, u64)> = w7_naive_alt_all(data, needles, fold, word)
+    let got: Vec<(u64, u64)> = w7_plan_alt_all(data, plan, fold, word)
+    w7_assert_spans_eq(got, want)
+    // Count distinct lines holding at least one match in `want`.
+    let want_lines: u64 = 0u64
+    let last_nl: u64 = std.u64.MAX
+    for i in 0u64..want.len() {
+        let s: u64 = want[i].0
+        let lb: u64 = if s == 0u64 { 0u64 } else { line_begin(data, s) }
+        if lb != last_nl { want_lines += 1u64; last_nl = lb }
+    }
+    let cs: CountSink = CountSink { count: 0u64 }
+    drive_alternation_plan(data, plan, MatchFlags { fold, word, spans: false, crlf: false }, .None, mut cs)
+    assert cs.count == want_lines
+}
+
+priv fn w7_huge_search(path: str, args: [str], threads: u64) -> (FileHit, std.bytes.Bytes) needs { std.os.Libc, std.tasks.Tasks } fails { Fault, regex.Refused, std.os.Errno, NotFound } {
+    let opts: Options = t_opts(args)?
+    opts.threads = threads
+    let e: Engine = Engine.new(opts)?
+    let color: bool = opts.color is std.sys.ColorMode.Always
+    let shape: Shape = file_shape(opts)
+    let carry: std.bytes.Bytes = std.bytes.Bytes.new()
+    let load: Load = read_lean(path, mut carry, ReadPolicy {})
+    let sink: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ctx: Ctx = Ctx.new(opts.before, opts.after)
+    let paint: Paint = make_paint(path, opts, color, shape)
+    match move load {
+        Load.Huge { fd, size } => {
+            let hit: FileHit = search_huge(path, opts, e, move fd, size, PathOrigin.Walked, mut carry, mut sink, mut ctx, paint, shape, SinkMode.Buffer)?
+            (hit, sink)
+        },
+        Load.HugeBom { fd, .. } => { std.os.close_quiet(move fd); fail NotFound {} },
+        Load.Binary { .. } | Load.Whole | Load.Failed { .. } => fail NotFound {},
+    }
+}
+
+priv fn w7_bytes_eq(a: std.bytes.Bytes, b: std.bytes.Bytes) -> bool {
+    std.bytes.eq(a.view_of(), b.view_of())
+}
+
+test "w7 push_u64_sep_direct and push_u64_direct cover boundaries, prefixes, and spare caps" {
+    let vals: [u64] = [
+        0u64, 1u64, 9u64, 10u64, 99u64, 100u64,
+        9_999_999u64, 10_000_000u64, 99_999_999u64, 100_000_000u64,
+        1_234_567_890u64, std.u64.MAX,
+    ]
+    let seps: [u8] = [b":"[0], b"-"[0], 0u8, b"\t"[0]]
+    for vi in 0u64..vals.len {
+        let x: u64 = vals[vi]
+        let expected: std.bytes.Bytes = std.bytes.Bytes.new()
+        expected.push_u64(x)
+        // Without separator (both helpers), across tiny initial capacities exercising growth and truncate.
+        for cap in 0u64..=12u64 {
+            let a: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+            a.push_bytes(b"pre|")
+            push_u64_sep_direct(mut a, x, b":"[0], false)
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+            b.push_bytes(b"pre|")
+            push_u64_direct(mut b, x)
+            let want: std.bytes.Bytes = std.bytes.Bytes.new()
+            want.push_bytes(b"pre|")
+            want.push_bytes(expected.view_of())
+            assert w7_bytes_eq(a, want)
+            assert w7_bytes_eq(b, want)
+        }
+        // With single-byte separator including NUL.
+        for si in 0u64..seps.len {
+            let sep: u8 = seps[si]
+            let got: std.bytes.Bytes = std.bytes.Bytes.new()
+            got.push_byte(b"["[0])
+            push_u64_sep_direct(mut got, x, sep, true)
+            let want: std.bytes.Bytes = std.bytes.Bytes.new()
+            want.push_byte(b"["[0])
+            want.push_bytes(expected.view_of())
+            want.push_byte(sep)
+            assert w7_bytes_eq(got, want)
+        }
+    }
+    // Single-file human emission with and without -n and with/without trailing newline.
+    let opts_n: Options = t_opts(["-H", "-n", "hit"])?
+    let eng_n: Engine = Engine.new(opts_n)?
+    let (hn, on) = scan_human_block(b"no\nhit1\nno\nhit2", b"f", 10u64, opts_n, eng_n, .None, std.bytes.Bytes.new())?
+    assert hn.matched_lines == 2u64 && std.bytes.eq(on.view_of(), b"f:11:hit1\nf:13:hit2\n")
+    let opts_p: Options = t_opts(["-I", "-N", "hit"])?
+    let eng_p: Engine = Engine.new(opts_p)?
+    let (hp, op) = scan_human_block(b"no\nhit1\nhit2", b"f", 1u64, opts_p, eng_p, .Some(1u64), std.bytes.Bytes.new())?
+    assert hp.matched_lines == 1u64 && std.bytes.eq(op.view_of(), b"hit1\n")
+}
+
+test "w7 alternation parity for 2/3/4/5/8 needles, short haystacks, SIMD seams, -i, -w, overlaps, non-ASCII" {
+    let sets: Vec<Vec<Vec<u8>>> = [
+        [w7_bytes(b"fn "), w7_bytes(b"struct ")],
+        [w7_bytes(b"fn "), w7_bytes(b"struct "), w7_bytes(b"enum ")],
+        [w7_bytes(b"fn "), w7_bytes(b"type "), w7_bytes(b"struct "), w7_bytes(b"enum ")],
+        [w7_bytes(b"if "), w7_bytes(b"for "), w7_bytes(b"while "), w7_bytes(b"match ")],
+        [w7_bytes(b"const "), w7_bytes(b"static "), w7_bytes(b"pub "), w7_bytes(b"priv ")],
+        [w7_bytes(b"if"), w7_bytes(b"fn"), w7_bytes(b"do"), w7_bytes(b"in")],
+        [w7_bytes(b"foo"), w7_bytes(b"foobar"), w7_bytes(b"baz"), w7_bytes(b"qux")],
+        [w7_bytes(b"fn "), w7_bytes(b"fn "), w7_bytes(b"type "), w7_bytes(b"type ")],
+        [w7_bytes(b"std_aaa"), w7_bytes(b"std_bbb"), w7_bytes(b"std_ccc"), w7_bytes(b"std_ddd")],
+        [w7_bytes(b""), w7_bytes(b"fn "), w7_bytes(b"type "), w7_bytes(b"struct "), w7_bytes(b"enum ")],
+        [w7_bytes(b"fn "), w7_bytes(b"type "), w7_bytes(b"struct "), w7_bytes(b"enum "), w7_bytes(b"trait ")],
+        [w7_bytes(b"fn "), w7_bytes(b"type "), w7_bytes(b"struct "), w7_bytes(b"enum "), w7_bytes(b"trait "), w7_bytes(b"impl "), w7_bytes(b"const "), w7_bytes(b"let ")],
+    ]
+    // Shared prefix picks trigram offset > 0.
+    assert best_quad_trigram_col(b"std_aaa", b"std_bbb", b"std_ccc", b"std_ddd", 7u64) > 0u64
+
+    // Rich haystack containing near-misses (`str`, `typ`, `enu`, `fn_`), matches, and upper-case.
+    let base_hay: [u8] = b"str typ enu fn_ FN type struct enum foobar baz std_ccc xif for while match const pub priv trait impl let do in\n"
+    let rich: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..4u64 { rich.push_bytes(base_hay) }
+    rich.push_bytes(b"end-fn ")
+
+    for si in 0u64..sets.len() {
+        let ns: view Vec<Vec<u8>> = sets[si]
+        w7_check_alt_lines_parity(b"", ns, false, false)
+        w7_check_alt_lines_parity(b"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", ns, false, false)
+        w7_check_alt_lines_parity(rich.view_of(), ns, false, false)
+        w7_check_alt_lines_parity(rich.view_of(), ns, true, false)
+        w7_check_alt_lines_parity(rich.view_of(), ns, false, true)
+    }
+
+    // Short haystacks 0..=65 B plus 32B/64B alignr seam placements for 4-needle exact alternation.
+    let q4: Vec<Vec<u8>> = [w7_bytes(b"fn "), w7_bytes(b"type "), w7_bytes(b"struct "), w7_bytes(b"enum ")]
+    let hay: std.bytes.Bytes = std.bytes.Bytes.new()
+    for n in 0u64..=65u64 {
+        hay.clear()
+        for j in 0u64..n { hay.push_byte(if j % 5u64 == 0u64 { b"\n"[0] } else { b"."[0] }) }
+        w7_check_alt_lines_parity(hay.view_of(), q4, false, false)
+        if n >= 3u64 {
+            hay.clear()
+            for _ in 0u64..(n - 3u64) { hay.push_byte(b"."[0]) }
+            hay.push_bytes(b"fn ")
+            w7_check_alt_lines_parity(hay.view_of(), q4, false, false)
+        }
+    }
+    let seam_offs: [u64] = [0u64, 1u64, 2u64, 29u64, 30u64, 31u64, 32u64, 33u64, 61u64, 62u64, 63u64, 64u64, 65u64, 94u64, 95u64, 96u64]
+    let tail_lens: [u64] = [0u64, 1u64, 2u64, 31u64, 32u64, 33u64, 34u64]
+    for oi in 0u64..seam_offs.len {
+        for ti in 0u64..tail_lens.len {
+            hay.clear()
+            for _ in 0u64..seam_offs[oi] { hay.push_byte(b"."[0]) }
+            hay.push_bytes(b"fn ")
+            for _ in 0u64..tail_lens[ti] { hay.push_byte(b"."[0]) }
+            w7_check_alt_lines_parity(hay.view_of(), q4, false, false)
+        }
+    }
+
+    // Raw non-ASCII high-bit bytes (0x80..0xff) exercise swizzle nibble masking (no >=16 index).
+    let raw_ns: Vec<Vec<u8>> = [
+        w7_bytes([0x80u8, 0xffu8, 0xfeu8]),
+        w7_bytes([0xc3u8, 0xa9u8, 0x20u8]),
+        w7_bytes([0xf0u8, 0x9fu8, 0x94u8, 0xa5u8]),
+        w7_bytes([0xa1u8, 0xb2u8, 0xc3u8]),
+    ]
+    let raw_hay: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..31u64 { raw_hay.push_byte(0x7fu8) }
+    raw_hay.push_bytes([0x80u8, 0xffu8, 0xfeu8])
+    for _ in 0u64..28u64 { raw_hay.push_byte(0xeeu8) }
+    raw_hay.push_bytes([0xf0u8, 0x9fu8, 0x94u8, 0xa5u8])
+    for _ in 0u64..40u64 { raw_hay.push_byte(0x0au8) }
+    raw_hay.push_bytes([0xa1u8, 0xb2u8, 0xc3u8])
+    w7_check_alt_lines_parity(raw_hay.view_of(), raw_ns, false, false)
+    w7_check_alt_lines_parity("café alpha βγδ\n", [std.bytes.of_str("café"), std.bytes.of_str("βγδ"), std.bytes.of_str("εζη"), std.bytes.of_str("θικ")], false, false)
+
+    // Guarded limit = 0 and limit = 2 on drive_small_quad.
+    let qplan: AltPlan = AltPlan.build(q4, false)
+    let .Some(sq) = qplan.small_quad else { assert false; return }
+    let c0: CountSink = CountSink { count: 0u64 }
+    drive_small_quad(rich.view_of(), sq, qplan, MatchFlags { fold: false, word: false, spans: false, crlf: false }, .Some(0u64), mut c0)
+    assert c0.count == 0u64
+    let c2: CountSink = CountSink { count: 0u64 }
+    drive_small_quad(rich.view_of(), sq, qplan, MatchFlags { fold: false, word: false, spans: false, crlf: false }, .Some(2u64), mut c2)
+    assert c2.count == 2u64
+}
+
+test "w7 drive_quad_teddy3 covers trigram_col > 0, mixed high-bit bytes, exact spans, and -o output" {
+    // 1. Common ASCII prefixes so `!sq.rare_c0`, `common_pair is .None`, and `trigram_col > 0`.
+    let ns_col: Vec<Vec<u8>> = [w7_bytes(b"etadlp"), w7_bytes(b"taeluc"), w7_bytes(b"oanscm"), w7_bytes(b"inrdpf")]
+    let plan_col: AltPlan = AltPlan.build(ns_col, false)
+    assert plan_col.common_pair is .None && plan_col.min_len == 6u64
+    let .Some(sq_col) = plan_col.small_quad else { assert false; return }
+    assert !sq_col.rare_c0
+    assert best_quad_trigram_col(b"etadlp", b"taeluc", b"oanscm", b"inrdpf", 6u64) > 0u64
+
+    let hay_col_s: str = "etadlp..eta...dlp..taeluc oanscm__xetadlpy__................................inrdpf..taeluc\n..................................oanscm..inrdpf!..........................etadlp"
+    let hay_col: Vec<u8> = std.bytes.of_str(hay_col_s)
+    assert hay_col.len() >= plan_col.min_len + 32u64
+    w7_check_alt_lines_parity(hay_col.view_of(), ns_col, false, false)
+    w7_check_alt_lines_parity(hay_col.view_of(), ns_col, false, true)
+    let qs_col: CollectSink = CollectSink.new()
+    assert drive_quad_teddy3(hay_col.view_of(), plan_col, MatchFlags { fold: false, word: false, spans: true, crlf: false }, .None, mut qs_col)
+    w7_assert_spans_eq(w7_collect_sink_spans(qs_col), w7_naive_alt_all(hay_col.view_of(), ns_col, false, false))
+    assert whole_out(hay_col_s, t_opts(["-I", "-o", "etadlp|taeluc|oanscm|inrdpf"])?)?
+        == "etadlp\ntaeluc\noanscm\netadlp\ninrdpf\ntaeluc\noanscm\ninrdpf\netadlp\n"
+    assert whole_out(hay_col_s, t_opts(["-I", "-o", "-w", "etadlp|taeluc|oanscm|inrdpf"])?)?
+        == "etadlp\ntaeluc\ninrdpf\ntaeluc\noanscm\ninrdpf\netadlp\n"
+
+    // Seam placements around 32B/64B boundaries with `trigram_col > 0` and `len >= min_len + 32`.
+    let seam: std.bytes.Bytes = std.bytes.Bytes.new()
+    for off in [0u64, 1u64, 2u64, 3u64, 27u64, 28u64, 29u64, 30u64, 31u64, 32u64, 33u64, 60u64, 61u64, 62u64, 63u64, 64u64] {
+        for tail in [0u64, 1u64, 3u64, 31u64, 32u64, 33u64, 40u64] {
+            seam.clear()
+            for _ in 0u64..off { seam.push_byte(b"."[0]) }
+            seam.push_bytes(b"oanscm")
+            for _ in 0u64..tail { seam.push_byte(b"."[0]) }
+            w7_check_alt_lines_parity(seam.view_of(), ns_col, false, false)
+        }
+    }
+
+    // 2. Mixed raw 0x80..0xff bytes inside the active Teddy trigram while keeping `!sq.rare_c0`.
+    let ns_mix: Vec<Vec<u8>> = [
+        w7_bytes([0x80u8, b"e"[0], b"t"[0], b"a"[0], 0xffu8]),
+        w7_bytes([b"e"[0], 0xfeu8, b"a"[0], b"t"[0], b"o"[0]]),
+        w7_bytes([b"t"[0], b"a"[0], 0xffu8, b"o"[0], b"i"[0]]),
+        w7_bytes([b"a"[0], b"o"[0], b"i"[0], 0xc3u8, b"n"[0]]),
+    ]
+    let plan_mix: AltPlan = AltPlan.build(ns_mix, false)
+    assert plan_mix.common_pair is .None && plan_mix.min_len == 5u64
+    let .Some(sq_mix) = plan_mix.small_quad else { assert false; return }
+    assert !sq_mix.rare_c0
+    let hay_mix: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..16u64 { hay_mix.push_byte(0x7fu8) }
+    // High-bit-flipped near-misses (`0x00`, `0x7e`, `0x7f`) must not match.
+    hay_mix.push_bytes([0x00u8, b"e"[0], b"t"[0], b"a"[0], 0x7fu8])
+    hay_mix.push_bytes([b"e"[0], 0x7eu8, b"a"[0], b"t"[0], b"o"[0]])
+    hay_mix.push_bytes([0x80u8, b"e"[0], b"t"[0], b"a"[0], 0xffu8])
+    for _ in 0u64..29u64 { hay_mix.push_byte(0x81u8) }
+    hay_mix.push_bytes([b"e"[0], 0xfeu8, b"a"[0], b"t"[0], b"o"[0]])
+    hay_mix.push_byte(b"\n"[0])
+    for _ in 0u64..32u64 { hay_mix.push_byte(0x01u8) }
+    hay_mix.push_bytes([b"t"[0], b"a"[0], 0xffu8, b"o"[0], b"i"[0]])
+    hay_mix.push_bytes([b"a"[0], b"o"[0], b"i"[0], 0xc3u8, b"n"[0]])
+    assert hay_mix.len() >= plan_mix.min_len + 32u64
+    w7_check_alt_lines_parity(hay_mix.view_of(), ns_mix, false, false)
+    let qs_mix: CollectSink = CollectSink.new()
+    assert drive_quad_teddy3(hay_mix.view_of(), plan_mix, MatchFlags { fold: false, word: false, spans: true, crlf: false }, .None, mut qs_mix)
+    w7_assert_spans_eq(w7_collect_sink_spans(qs_mix), w7_naive_alt_all(hay_mix.view_of(), ns_mix, false, false))
+
+    // 3. Valid UTF-8 mixed high-bit bytes with `!sq.rare_c0` and `trigram_col > 0`, verified via `-o`.
+    let ns_u8: Vec<Vec<u8>> = [
+        std.bytes.of_str("étai"),
+        std.bytes.of_str("téoan"),
+        std.bytes.of_str("aoéir"),
+        std.bytes.of_str("inréa"),
+    ]
+    let plan_u8: AltPlan = AltPlan.build(ns_u8, false)
+    assert plan_u8.common_pair is .None && plan_u8.min_len == 5u64
+    let .Some(sq_u8) = plan_u8.small_quad else { assert false; return }
+    assert !sq_u8.rare_c0
+    assert best_quad_trigram_col(ns_u8[0].view_of(), ns_u8[1].view_of(), ns_u8[2].view_of(), ns_u8[3].view_of(), 5u64) > 0u64
+    let hay_u8_s: str = "................................étai--etai--téoan................................aoéir\n..................................inréa"
+    let hay_u8: Vec<u8> = std.bytes.of_str(hay_u8_s)
+    assert hay_u8.len() >= plan_u8.min_len + 32u64
+    w7_check_alt_lines_parity(hay_u8.view_of(), ns_u8, false, false)
+    let qs_u8: CollectSink = CollectSink.new()
+    assert drive_quad_teddy3(hay_u8.view_of(), plan_u8, MatchFlags { fold: false, word: false, spans: true, crlf: false }, .None, mut qs_u8)
+    w7_assert_spans_eq(w7_collect_sink_spans(qs_u8), w7_naive_alt_all(hay_u8.view_of(), ns_u8, false, false))
+    assert whole_out(hay_u8_s, t_opts(["-I", "-o", "étai|téoan|aoéir|inréa"])?)?
+        == "étai\ntéoan\naoéir\ninréa\n"
+}
+
+test "w7 PreadBufPool enforces single-buffer and aggregate capacity caps" {
+    let pool: PreadBufPool = PreadBufPool.new()
+    assert pool.len() == 0u64
+    assert pool.take().cap() == 0u64
+
+    // Zero-capacity buffer is ignored.
+    pool.give(std.bytes.Bytes.new())
+    assert pool.len() == 0u64
+
+    // Within-cap buffer is cleared and returned.
+    let ok_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    ok_buf.push_bytes(b"stale data")
+    pool.give(move ok_buf)
+    assert pool.len() == 1u64
+    let reused: std.bytes.Bytes = pool.take()
+    assert reused.len() == 0u64 && reused.cap() >= 4096u64
+    assert pool.len() == 0u64
+
+    // Oversize buffer (> PREAD_MAX_RECYCLE_CAP) is dropped instead of retained.
+    let huge_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PREAD_MAX_RECYCLE_CAP + 4096u64)
+    pool.give(move huge_buf)
+    assert pool.len() == 0u64
+
+    // Aggregate cap stops admitting once full, then admits again after take.
+    let max_items: u64 = PREAD_MAX_POOL_BYTES / PREAD_MAX_RECYCLE_CAP
+    for _ in 0u64..(max_items + 3u64) {
+        pool.give(std.bytes.Bytes.with_capacity(PREAD_MAX_RECYCLE_CAP))
+    }
+    assert pool.len() == max_items
+    let _popped: std.bytes.Bytes = pool.take()
+    assert pool.len() == max_items - 1u64
+    pool.give(std.bytes.Bytes.with_capacity(PREAD_MAX_RECYCLE_CAP))
+    assert pool.len() == max_items
+
+    // `clear` drops all retained buffers and resets aggregate capacity accounting.
+    pool.clear()
+    assert pool.len() == 0u64
+    assert pool.take().cap() == 0u64
+    for _ in 0u64..max_items {
+        pool.give(std.bytes.Bytes.with_capacity(PREAD_MAX_RECYCLE_CAP))
+    }
+    assert pool.len() == max_items
+}
+
+test "w7 par_pread_file multi-stripe recycling parity: ordering, dense, empty, -n/-c/-l/-m, NUL, long line" {
+    provide { std.sys.SystemFs, std.os.Libc, std.tasks.Tasks.Deterministic } {
+        let root: str = std.os.temp_dir("/tmp", "b2_bgrep_w7_pread")?
+        defer t_cleanup(root)
+
+        // 1. ~3 MiB mixed file: alternating dense matching stripes and completely empty stripes.
+        let p_mix: str = std.path.join(root, "mix.txt")
+        let mix: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3_400_000u64)
+        let pad: str = "............................................................\n"
+        for blk in 0u64..10u64 {
+            let dense: bool = blk == 0u64 || blk == 2u64 || blk == 5u64 || blk == 9u64
+            let target: u64 = mix.len() + 320_000u64
+            let li: u64 = 0u64
+            while mix.len() < target {
+                if dense {
+                    mix.push_str("row "); mix.push_u64(blk); mix.push_byte(b":"[0]); mix.push_u64(li); mix.push_str(" needle_ok\n")
+                } else {
+                    mix.push_str(pad)
+                }
+                li += 1u64
+            }
+        }
+        mix.push_str("final needle_ok no_nl")
+        let fm: std.os.Fd = std.sys.Fs.open(p_mix, std.sys.OpenHow.Truncate)?
+        defer std.sys.close_quiet(move fm)
+        std.sys.Fs.write_all(fm, mix.view_of())?
+
+        let cases: Vec<Vec<str>> = [
+            ["-N", "needle_ok"],
+            ["-N", "-n", "needle_ok"],
+            ["-N", "-o", "needle_ok"],
+            ["-N", "-c", "needle_ok"],
+            ["-l", "needle_ok"],
+            ["-N", "-m", "1", "needle_ok"],
+            ["-N", "-m", "5", "needle_ok"],
+            ["-N", "ZZZ_NO_MATCH"],
+            ["-N", "-n", "ZZZ_NO_MATCH"],
+            ["-N", "-c", "ZZZ_NO_MATCH"],
+        ]
+        for ci in 0u64..cases.len() {
+            let av: [str] = cases[ci].view_of()
+            let (h1, o1) = w7_huge_search(p_mix, av, 1u64)?
+            let (h4, o4) = w7_huge_search(p_mix, av, 4u64)?
+            let (h8, o8) = w7_huge_search(p_mix, av, 8u64)?
+            assert h4.matched == h1.matched && h4.matched_lines == h1.matched_lines
+            assert h8.matched == h1.matched && h8.matched_lines == h1.matched_lines
+            assert w7_bytes_eq(o4, o1) && w7_bytes_eq(o8, o1)
+        }
+
+        // 2. Late NUL past PAR_HUGE_MIN triggers identical binary handling vs -j1.
+        let p_nul: str = std.path.join(root, "nul.txt")
+        let nb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PAR_HUGE_MIN + 262_144u64)
+        for _ in 0u64..4000u64 { nb.push_str("alpha line filler for pread wave\n") }
+        while nb.len() < PAR_HUGE_MIN + 131_072u64 { nb.push_str(pad) }
+        nb.push_str("before_nul alpha\n")
+        nb.push_byte(0u8)
+        nb.push_str("after_nul alpha\n")
+        let fnul: std.os.Fd = std.sys.Fs.open(p_nul, std.sys.OpenHow.Truncate)?
+        defer std.sys.close_quiet(move fnul)
+        std.sys.Fs.write_all(fnul, nb.view_of())?
+        let (hn1, on1) = w7_huge_search(p_nul, ["-N", "alpha"], 1u64)?
+        let (hn4, on4) = w7_huge_search(p_nul, ["-N", "alpha"], 4u64)?
+        assert hn4.matched == hn1.matched && hn4.matched_lines == hn1.matched_lines && w7_bytes_eq(on4, on1)
+
+        // 3. Very long line (> PREAD_MAX_RECYCLE_CAP) followed by normal matching stripes.
+        let p_long: str = std.path.join(root, "long.txt")
+        let lb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PREAD_MAX_RECYCLE_CAP + 400_000u64)
+        lb.push_str("lead_hit\n")
+        for _ in 0u64..(PREAD_MAX_RECYCLE_CAP / 64u64 + 1024u64) {
+            lb.push_str("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+        }
+        lb.push_str("MID_HIT\n")
+        while lb.len() < PREAD_MAX_RECYCLE_CAP + 350_000u64 { lb.push_str(pad) }
+        lb.push_str("trail_hit\n")
+        let fl: std.os.Fd = std.sys.Fs.open(p_long, std.sys.OpenHow.Truncate)?
+        defer std.sys.close_quiet(move fl)
+        std.sys.Fs.write_all(fl, lb.view_of())?
+        let (hl1, ol1) = w7_huge_search(p_long, ["-N", "-n", "lead_hit|MID_HIT|trail_hit|none"], 1u64)?
+        let (hl4, ol4) = w7_huge_search(p_long, ["-N", "-n", "lead_hit|MID_HIT|trail_hit|none"], 4u64)?
+        assert hl4.matched_lines == 3u64 && hl4.matched_lines == hl1.matched_lines && w7_bytes_eq(ol4, ol1)
+    }
+}

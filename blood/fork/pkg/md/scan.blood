@@ -1,0 +1,896 @@
+namespace md
+
+/// A list starts with its first item. Its tightness is decided once, on
+/// that event, and every direct paragraph remembers the same index.
+@derive(Copy, Eq, Show)
+pub enum ItemPosition {
+    First { fit: Fit }
+    Next
+}
+
+/// One block-level event in a drained `Batch`.
+///
+/// Every `Span` indexes the batch's normalized `text` slice (LF line endings, BOM and container
+/// prefixes stripped, trailing whitespace trimmed from headings and paragraphs), except
+/// `TableColumn.cell`, which indexes the table's own `text` slice. Pass any normalized `Span`
+/// into `Batch.source_span` to recover its covering half-open byte range in the original input
+/// stream, or read `Batch.sources[index]` for the full raw byte range of the block event itself
+/// (including delimiters such as `# `, fences, `===`, `---`, `> `, and `- `). `Code.info` is the raw,
+/// undecoded, untrimmed fence info string (for example, ``` ``` c\+\+ ``` yields `" c\\+\\+"`).
+/// `Quote`/`EndQuote` collapse
+/// `count` nested markers, and `EndList` closes the final item together with `count` nested lists
+/// of the same kind. For `Para`, `parent` indexes the enclosing list's first `Item` in the same
+/// batch; call `is_tight_para(events, index)` to test tightness.
+@derive(Copy, Eq, Show)
+pub enum Block {
+    Quote { count: u64 }
+    EndQuote { count: u64 }
+    /// Closes the final list item of each closed list without emitting `Block.EndItem`.
+    EndList { kind: ListKind, count: u64 }
+    Item { kind: ListKind, position: ItemPosition, task: TaskState }
+    EndItem
+    Heading { level: u64, text: Span }
+    Para { text: Span, parent: Option<u64> }
+    Rule
+    Code { info: Span, text: Span }
+    Raw { text: Span }
+    Table { text: Span, layout: TableLayout }
+}
+
+/// True when `events[at]` is a `Block.Para` directly inside a tight list.
+@inline(always)
+pub fn is_tight_para(events: [Block], at: u64) -> bool {
+    if at < events.len && events[at] is .Para { parent: .Some(list), .. } {
+        return list < events.len && events[list] is .Item { position: .First { fit: .Tight }, .. }
+    }
+    false
+}
+
+/// Whether a list item has already consumed a stripped link reference definition.
+@derive(Copy)
+priv enum ItemContent {
+    Empty
+    Defined
+}
+
+@derive(Copy)
+priv enum Frame {
+    Quote { previous: u64, count: u64 }
+    // At most three spaces, a ten-byte marker and four spaces of padding.
+    Item { list: u64, item: u64, pad: u8, delim: u8, content: ItemContent }
+}
+
+@derive(Copy)
+priv enum Leaf {
+    Idle
+    Para { last: u64 }
+    Indented { end: u64 }
+    Fence { ch: u8, count: u64, indent: u64, info: Span }
+    Raw { kind: RawBlock }
+    Table { layout: TableLayout }
+}
+
+/// Maps a contiguous half-open slice `[norm_start, norm_end)` of `Batch.text` (where
+/// `norm_start` is the previous entry's `norm_end`, or `0`) to its original input byte range
+/// `[orig_start, orig_end)`. When the normalized and original byte lengths match, bytes map 1:1;
+/// otherwise the entry is an atomic normalization token (`\r\n` -> `\n`, synthetic EOF `\n`, or
+/// 2-3 spare spaces from a partially consumed `\t`).
+@derive(Copy)
+priv struct SourceRun {
+    priv norm_end: u64
+    priv orig_start: u64
+    priv orig_end: u64
+}
+
+@inline(always) @overflow(wrap)
+priv fn col_src_start(p: Blocks, pos: Column) -> u64 {
+    p.line_start + (if pos.spare > 0u64 { pos.at - 1u64 } else { pos.at })
+}
+
+priv struct Blocks {
+    priv path: Vec<Frame>
+    priv events: Vec<Block>
+    priv columns: Vec<TableColumn>
+    priv sources: Vec<Span>
+    priv runs: Vec<SourceRun>
+    priv open_events: Vec<u64>
+    priv text: Out
+    priv leaf: Leaf
+    priv start: u64
+    priv quote_depth: u64
+    priv separated: bool
+    priv first_line: bool = true
+    priv track_offsets: bool = false
+    priv line_start: u64 = 0u64
+    priv line_end: u64 = 0u64
+    priv line_next: u64 = 0u64
+    priv leaf_src_start: u64 = 0u64
+    priv leaf_src_end: u64 = 0u64
+    priv last_content_end: u64 = 0u64
+    priv flavor: Flavor
+}
+
+priv fn blocks_new(flavor: Flavor, track_offsets: bool) -> Blocks {
+    Blocks {
+        path: [], events: [], columns: [], sources: [], runs: [], open_events: [],
+        text: Out.new(0), leaf: .Idle, start: 0, quote_depth: 0, separated: false,
+        track_offsets, flavor,
+    }
+}
+
+@inline(always)
+priv fn set_line_span(mut b: Blocks, start: u64, end: u64, next: u64) {
+    b.line_start = start
+    b.line_end = end
+    b.line_next = next
+}
+
+@inline(always)
+priv fn push_event_src(mut p: Blocks, ev: Block, start: u64, end: u64) {
+    p.events.push(ev)
+    if p.track_offsets { p.sources.push(Span { start, end }) }
+}
+
+@inline
+priv fn record_run(mut p: Blocks, norm_start: u64, norm_end: u64, orig_start: u64, orig_end: u64) {
+    if norm_end <= norm_start { return }
+    let nlen: u64 = norm_end - norm_start
+    let olen: u64 = orig_end - orig_start
+    let count: u64 = p.runs.len()
+    if count > 0u64 && nlen == olen {
+        let last: SourceRun = p.runs[count - 1u64]
+        let prev_ns: u64 = if count == 1u64 { 0u64 } else { p.runs[count - 2u64].norm_end }
+        if last.norm_end - prev_ns == last.orig_end - last.orig_start
+            && last.norm_end == norm_start
+            && last.orig_end == orig_start
+        {
+            p.runs[count - 1u64] = SourceRun { norm_end, orig_start: last.orig_start, orig_end }
+            return
+        }
+    }
+    p.runs.push(SourceRun { norm_end, orig_start, orig_end })
+}
+
+@inline
+priv fn runs_find_byte(runs: [SourceRun], at: u64) -> u64 {
+    if runs.len == 1u64 { return 0u64 }
+    let lo: u64 = 0u64
+    let hi: u64 = runs.len - 1u64
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        if runs[mid].norm_end > at { hi = mid } else { lo = mid + 1u64 }
+    }
+    lo
+}
+
+@inline
+priv fn runs_byte_start(runs: [SourceRun], at: u64) -> u64 {
+    let i: u64 = runs_find_byte(runs, at)
+    let ns: u64 = if i == 0u64 { 0u64 } else { runs[i - 1u64].norm_end }
+    let r: SourceRun = runs[i]
+    if r.norm_end - ns == r.orig_end - r.orig_start { r.orig_start + (at - ns) } else { r.orig_start }
+}
+
+@inline
+priv fn runs_byte_end(runs: [SourceRun], at: u64) -> u64 {
+    let i: u64 = runs_find_byte(runs, at)
+    let ns: u64 = if i == 0u64 { 0u64 } else { runs[i - 1u64].norm_end }
+    let r: SourceRun = runs[i]
+    if r.norm_end - ns == r.orig_end - r.orig_start { r.orig_start + (at - ns) + 1u64 } else { r.orig_end }
+}
+
+priv fn runs_map_span(runs: [SourceRun], span: Span, fallback: u64) -> Span {
+    if runs.len == 0u64 { return Span { start: fallback, end: fallback } }
+    let text_len: u64 = runs[runs.len - 1u64].norm_end
+    let s: u64 = std.num.min<u64>(span.start, text_len)
+    let e: u64 = if span.end < span.start { s } else { std.num.min<u64>(span.end, text_len) }
+    if s == e {
+        let pos: u64 = if s == text_len {
+            runs[runs.len - 1u64].orig_end
+        } else {
+            runs_byte_start(runs, s)
+        }
+        return Span { start: pos, end: pos }
+    }
+    Span { start: runs_byte_start(runs, s), end: runs_byte_end(runs, e - 1u64) }
+}
+
+/// A tab may straddle the edge of a marker. Only the consumed part advances
+/// the column; `spare` spaces belong to the next container or the literal.
+@derive(Copy)
+priv struct Column {
+    priv at: u64 = 0
+    priv col: u64 = 0
+    priv spare: u64 = 0
+}
+
+@inline(always) @overflow(wrap)
+priv fn indent(s: [u8], pos: Column, limit: u64) -> Column {
+    if pos.spare == 0 && (pos.at >= s.len || (s[pos.at] != ' ' && s[pos.at] != '\t')) {
+        return pos
+    }
+    let c = pos
+    let take = std.num.min<u64>(c.spare, limit)
+    c.spare -= take
+    c.col += take
+    while c.col - pos.col < limit && c.at < s.len {
+        let b = s[c.at]
+        if b == ' ' {
+            c.at += 1
+            c.col += 1
+            c.spare = 0
+        } else if b == '\t' {
+            let width: u64 = 4 - (c.col & 3)
+            let n = std.num.min<u64>(width, limit - (c.col - pos.col))
+            c.at += 1
+            c.col += n
+            c.spare = width - n
+        } else { break }
+    }
+    c
+}
+
+/// Unbounded indent skip (equivalent to `indent(s, pos, std.u64.MAX)` without limit clamping).
+@inline(always) @overflow(wrap)
+priv fn skip_indent(s: [u8], pos: Column) -> Column {
+    let c = pos
+    c.col += c.spare
+    c.spare = 0
+    while c.at < s.len {
+        let b = s[c.at]
+        if b == ' ' {
+            c.at += 1
+            c.col += 1
+        } else if b == '\t' {
+            c.at += 1
+            c.col += 4 - (c.col & 3)
+        } else { break }
+    }
+    c
+}
+
+@inline(always) @overflow(wrap)
+priv fn past_marker(s: [u8], mark: Column, size: u64) -> Column {
+    indent(s, Column { at: mark.at + size, col: mark.col + size }, 1)
+}
+
+@derive(Copy)
+priv struct Marker {
+    priv kind: ListKind
+    priv delim: u8
+    priv width: u64
+}
+
+@inline
+priv fn marker_at(s: [u8], at: u64) -> Option<Marker> {
+    let b = s[at]
+    if b == '-' || b == '*' || b == '+' {
+        if at + 1 < s.len && !is_space(s[at + 1]) { return .None }
+        return .Some(Marker { kind: .Bullet, delim: b, width: 1 })
+    }
+    if !std.text.is_ascii_digit(b) { return .None }
+    let n = digit_run_b(s, at, s.len)
+    let d = at + n
+    if n > 9 || d == s.len || (s[d] != '.' && s[d] != ')') { return .None }
+    if d + 1 < s.len && !is_space(s[d + 1]) { return .None }
+    .Some(Marker { kind: .Ordered { start: parse_small_u64_b(s, at, d) }, delim: s[d], width: n + 1 })
+}
+
+/// A failed thematic break also rules out every suffix starting on the
+/// same run. Without this frontier, `- - ... - text` tests its tail at every depth.
+@inline
+priv fn thematic(s: [u8], at: u64, mut ruled_out: u64) -> bool {
+    if at < ruled_out { return false }
+    let ch = s[at]
+    let count: u64 = 0
+    for i in at..s.len {
+        if s[i] == ch { count += 1 }
+        else if !is_space(s[i]) { ruled_out = i; return false }
+    }
+    count >= 3
+}
+
+@derive(Copy)
+priv enum Opening {
+    Text
+    Indented
+    Quote
+    List { marker: Marker }
+    Fence { fence: FenceSpan }
+    Heading { heading: AtxSpan }
+    Raw { kind: RawBlock }
+    Rule
+}
+
+@derive(Copy)
+priv enum Position {
+    Block
+    Continuation
+    Lazy
+}
+
+/// Classify once, after matching container prefixes. A paragraph ignores
+/// indented code, empty list markers, non-1 ordered markers and type 7 HTML.
+@inline @overflow(wrap)
+priv fn opening(s: [u8], pos: Column, first: Column, context: Position, mut ruled_out: u64) -> Opening {
+    if first.col - pos.col >= 4 {
+        return if context is .Block { .Indented } else { .Text }
+    }
+    let at = first.at
+    let b = s[at]
+    if b == '>' { return .Quote }
+    if b == '#' || b == '`' || b == '~' {
+        if b == '#' {
+            if atx_open_b(s, at) is .Some(h) { return .Heading { heading: h } }
+        } else if fence_open_b(s, at) is .Some(f) {
+            return .Fence { fence: f }
+        }
+    } else if b == '<' {
+        if raw_block_start(s[at..s.len], !(context is .Block)) is .Some(kind) { return .Raw { kind } }
+    } else if b == '*' || b == '-' || b == '_' || b == '+' || std.text.is_ascii_digit(b) {
+        if (b == '*' || b == '-' || b == '_') && thematic(s, at, mut ruled_out) { return .Rule }
+        if marker_at(s, at) is .Some(m) {
+            if context is .Continuation {
+                if m.kind is .Ordered { start } && start != 1 { return .Text }
+                if blank_between_b(s, at + m.width, s.len) { return .Text }
+            }
+            return .List { marker: m }
+        }
+    }
+    .Text
+}
+
+/// Match only as many columns as each item consumes. A blank line can cross
+/// all the remaining list frames in O(1), but cannot omit a quote marker.
+/// Return whole frames matched and markers kept in the next quote run.
+@overflow(wrap)
+priv fn match_path_deep(p: Blocks, s: [u8], mut pos: Column) -> (u64, u64) {
+    let depth = p.path.len()
+    for i in 0..depth {
+        match p.path[i] {
+            .Quote { count, .. } => {
+                for k in 0..count {
+                    let q = indent(s, pos, 3)
+                    if q.spare > 0 || q.at >= s.len || s[q.at] != '>' { return (i, k) }
+                    pos = past_marker(s, q, 1)
+                }
+            }
+            .Item { pad: width, item, content, .. } => {
+                let pad = width.to_u64()
+                // An empty item cannot absorb content after a blank line, but further blank
+                // lines keep its list frame open until the next non-blank line (CommonMark §5.2-5.3).
+                // A stripped link reference definition leaves the item non-empty without an event.
+                if p.separated && content is .Empty && item + 1 == p.events.len()
+                    && p.leaf is .Idle && !blank_between_b(s, pos.at, s.len())
+                {
+                    return (i, 0)
+                }
+                let c = indent(s, pos, pad)
+                if c.at >= s.len && i >= p.quote_depth {
+                    // Retain any indentation beyond the marker for literal code lines.
+                    if i + 1 == depth || c.col - pos.col < pad { pos = c; return (depth, 0) }
+                }
+                if c.col - pos.col < pad && c.at < s.len { return (i, 0) }
+                pos = c
+            }
+        }
+    }
+    (depth, 0)
+}
+
+@inline(always)
+priv fn match_path(p: Blocks, s: [u8], mut pos: Column) -> (u64, u64) {
+    if p.path.len() == 0 { return (0, 0) }
+    match_path_deep(p, s, mut pos)
+}
+
+@inline(always)
+priv fn parent_list(p: Blocks) -> Option<u64> {
+    if p.path.len() > 0 && p.path[p.path.len() - 1] is .Item { list, .. } { return .Some(list) }
+    .None
+}
+
+priv fn loosen(mut p: Blocks, list: u64) {
+    if p.events[list] is .Item { kind, task, .. } {
+        p.events[list] = .Item { kind, task, position: .First { fit: .Loose } }
+    }
+}
+
+@overflow(wrap)
+priv fn close_path(mut p: Blocks, depth: u64, keep: u64) {
+    let at = p.path.len()
+    if at == depth { return }
+    while at > depth {
+        at -= 1
+        match p.path[at] {
+            .Quote { previous, count } => {
+                // Blanks inside a closed quote cannot loosen an enclosing list (CommonMark §5.3);
+                // a blank line outside it recomputes `separated` after `close_path`.
+                p.separated = false
+                if at == depth && keep > 0 {
+                    p.events.push(.EndQuote { count: count - keep })
+                    if p.track_offsets {
+                        let q_idx: u64 = p.open_events[at]
+                        let close_end: u64 = std.num.max<u64>(p.sources[q_idx].end, p.last_content_end)
+                        p.sources.push(Span { start: close_end, end: close_end })
+                    }
+                    p.path[at] = .Quote { previous, count: keep }
+                    at += 1
+                    break
+                }
+                p.events.push(.EndQuote { count })
+                if p.track_offsets {
+                    let q_idx: u64 = p.open_events[at]
+                    let open_sp: Span = p.sources[q_idx]
+                    let close_end: u64 = std.num.max<u64>(open_sp.end, p.last_content_end)
+                    p.sources[q_idx] = Span { start: open_sp.start, end: close_end }
+                    p.sources.push(Span { start: close_end, end: close_end })
+                }
+                p.quote_depth = previous
+            }
+            .Item { list, .. } => {
+                // The last item and its list always end together. Multiple
+                // nested lists of the same kind close as a single run.
+                let close_end: u64 = 0u64
+                if p.track_offsets {
+                    let item_idx: u64 = p.open_events[at]
+                    let open_sp: Span = p.sources[item_idx]
+                    close_end = std.num.max<u64>(open_sp.end, p.last_content_end)
+                    p.sources[item_idx] = Span { start: open_sp.start, end: close_end }
+                }
+                if p.events[list] is .Item { kind, .. } {
+                    let last = p.events.len() - 1
+                    if p.events[last] is .EndList { kind: prev, count } && (prev is .Bullet) == (kind is .Bullet) {
+                        p.events[last] = .EndList { kind, count: count + 1 }
+                    } else { push_event_src(mut p, .EndList { kind, count: 1 }, close_end, close_end) }
+                }
+            }
+        }
+    }
+    p.path.truncate(at)
+    if p.track_offsets { p.open_events.truncate(at) }
+}
+
+@cold
+priv fn append_line_tracked(mut p: Blocks, s: [u8], pos: Column, off: u64) {
+    if pos.spare > 0u64 {
+        let ns: u64 = out_len(p.text)
+        out_repeat(mut p.text, ' ', pos.spare)
+        let tab: u64 = p.line_start + off + pos.at - 1u64
+        record_run(mut p, ns, ns + pos.spare, tab, tab + 1u64)
+    }
+    let ns: u64 = out_len(p.text)
+    if pos.at < s.len {
+        let n: u64 = s.len - pos.at
+        let src_st: u64 = p.line_start + off + pos.at
+        out_line(mut p.text, if pos.at == 0u64 { s } else { s[pos.at..s.len] })
+        if src_st + n == p.line_end && p.line_next == p.line_end + 1u64 { record_run(mut p, ns, ns + n + 1u64, src_st, p.line_next) }
+        else { record_run(mut p, ns, ns + n, src_st, src_st + n); record_run(mut p, ns + n, ns + n + 1u64, p.line_end, p.line_next) }
+    } else {
+        out_byte(mut p.text, '\n')
+        record_run(mut p, ns, ns + 1u64, p.line_end, p.line_next)
+    }
+}
+
+@inline(always)
+priv fn append_line_at(mut p: Blocks, s: [u8], pos: Column, off: u64) {
+    if p.track_offsets { append_line_tracked(mut p, s, pos, off); return }
+    if pos.spare > 0 { out_repeat(mut p.text, ' ', pos.spare) }
+    if pos.at == 0 { out_line(mut p.text, s) }
+    else if pos.at < s.len { out_line(mut p.text, s[pos.at..s.len]) }
+    else { out_byte(mut p.text, '\n') }
+}
+
+@inline(always)
+priv fn append_line(mut p: Blocks, s: [u8], pos: Column) {
+    append_line_at(mut p, s, pos, 0u64)
+}
+
+@inline(always)
+priv fn append_full_line(mut b: Blocks, s: [u8]) {
+    if b.track_offsets { append_line_tracked(mut b, s, Column {}, 0u64); return }
+    out_line(mut b.text, s)
+}
+
+@inline(always)
+priv fn store_text_at(mut p: Blocks, s: [u8], off: u64) -> Span {
+    let start = out_len(p.text)
+    out_bytes(mut p.text, s)
+    let end = out_len(p.text)
+    if p.track_offsets && end > start {
+        record_run(mut p, start, end, p.line_start + off, p.line_start + off + s.len)
+    }
+    Span { start, end }
+}
+
+/// Reference definitions are legal only at the front of a paragraph, including
+/// paragraphs inside a quote/list. Strip them before deciding setext precedence.
+@overflow(wrap)
+priv fn finish_para(mut p: Blocks, end: u64, level: u64, mut refs: RefBook) -> bool {
+    let st = p.start
+    if st + 2u64 < end && out_byte_at(p.text, st) == '[' {
+        let tv = out_view_range(p.text, st, end)
+        let cb: u64 = std.bytes.find_byte(tv, 1u64, tv.len, ']')
+        if cb + 1u64 < tv.len && (tv[cb + 1u64] == ':' || tv[cb - 1u64] == '\\') {
+            st += ref_prefix(tv, mut refs)
+        }
+    }
+    let en = end
+    while en > st && md_is_ascii_space(out_byte_at(p.text, en - 1)) { en -= 1 }
+    p.leaf = .Idle
+    if en == st {
+        if st > p.start && p.path.len() > 0 {
+            let top = p.path.len() - 1
+            if p.path[top] is .Item { list, item, pad, delim, .. } {
+                p.path[top] = .Item { list, item, pad, delim, content: .Defined }
+            }
+        }
+        return false
+    }
+    if level != 0 {
+        p.events.push(.Heading { level, text: Span { start: st, end: en } })
+        if p.track_offsets {
+            let src_st: u64 = runs_map_span(p.runs.view_of(), Span { start: st, end: st }, p.line_start).start
+            p.sources.push(Span { start: src_st, end: std.num.max<u64>(src_st, p.line_end) })
+        }
+        return true
+    }
+    let parent = parent_list(p)
+    if parent is .Some { .. } && !(p.flavor is .CommonMark) && out_byte_at(p.text, st) == '[' && p.events.len() > 0 {
+        let last = p.events.len() - 1
+        if p.events[last] is .Item { kind, position, .. } {
+            let (task, start) = strip_task_b(p.text.view_of(), st, en)
+            p.events[last] = .Item { kind, position, task }
+            st = start
+        }
+    }
+    let span = Span { start: st, end: en }
+    p.events.push(.Para { text: span, parent })
+    if p.track_offsets {
+        p.sources.push(runs_map_span(p.runs.view_of(), span, p.line_start))
+    }
+    true
+}
+
+priv fn close_leaf(mut p: Blocks, mut refs: RefBook) {
+    let text = Span { start: p.start, end: out_len(p.text) }
+    match p.leaf {
+        .Idle => (),
+        .Para { .. } => { let _ = finish_para(mut p, text.end, 0, mut refs) }
+        .Indented { end } => push_event_src(mut p, .Code { info: Span { start: 0, end: 0 }, text: Span { start: p.start, end } }, p.leaf_src_start, p.leaf_src_end),
+        .Fence { info, .. } => push_event_src(mut p, .Code { text, info }, p.leaf_src_start, p.leaf_src_end),
+        .Raw { .. } => push_event_src(mut p, .Raw { text }, p.leaf_src_start, p.leaf_src_end),
+        .Table { layout } => push_event_src(mut p, .Table { text, layout }, p.leaf_src_start, p.leaf_src_end),
+    }
+    p.leaf = .Idle
+}
+
+@inline
+priv fn code_line(mut p: Blocks, s: [u8], pos: Column) {
+    append_line(mut p, s, indent(s, pos, 4))
+    p.leaf = .Indented { end: out_len(p.text) }
+    if p.track_offsets { p.leaf_src_end = p.line_end }
+}
+
+@overflow(wrap)
+priv fn begin_item(mut p: Blocks, s: [u8], pos: Column, first: Column, m: Marker, peer: bool) -> Column {
+    let after = Column { at: first.at + m.width, col: first.col + m.width }
+    let body = indent(s, after, 5)
+    let pad = body.col - after.col
+    if pad == 0 || pad > 4 || body.at == s.len {
+        pad = 1
+        body = indent(s, after, 1)
+    }
+    let item = p.events.len()
+    let list = item
+    let kind = m.kind
+    if peer {
+        let last = p.path.len() - 1
+        if p.path[last] is .Item { list: prior, item: prev, .. } {
+            list = prior
+            if p.events[prev] is .Item { kind: .Ordered { start }, .. } {
+                kind = .Ordered { start: start + 1 }
+            }
+        }
+        p.path.truncate(last)
+        let close_end: u64 = 0u64
+        if p.track_offsets {
+            let prev_idx: u64 = p.open_events[last]
+            let open_sp: Span = p.sources[prev_idx]
+            close_end = std.num.max<u64>(open_sp.end, p.last_content_end)
+            p.sources[prev_idx] = Span { start: open_sp.start, end: close_end }
+            p.open_events.truncate(last)
+        }
+        push_event_src(mut p, .EndItem, close_end, close_end)
+        if p.separated { loosen(mut p, list) }
+        item = p.events.len()
+    }
+    let position: ItemPosition = if peer { .Next } else { .First { fit: .Tight } }
+    push_event_src(mut p, .Item { kind, position, task: .None }, p.line_start + first.at, p.line_end)
+    if p.track_offsets { p.open_events.push(item) }
+    p.path.push(.Item {
+        list, item, pad: (after.col - pos.col + pad).to_u8(), delim: m.delim, content: .Empty,
+    })
+    body
+}
+
+@overflow(wrap)
+priv fn begin_blocks(mut p: Blocks, s: [u8], start: Column, mark: Column, initial: Opening, peer: bool, mut ruled_out: u64) {
+    let pos = start
+    let first = mark
+    let which = initial
+    let sibling = peer
+    // Avoid repeatedly copying the whole container stack as a chain of
+    // bullets opens. This is only a capacity hint; parse each marker below.
+    if initial is .List { marker } && marker.kind is .Bullet {
+        let i = mark.at
+        while i + 1 < s.len && s[i] == marker.delim && s[i + 1] == ' ' { i += 2 }
+        let count = (i - mark.at) / 2
+        if count > 1 {
+            p.path.reserve(count)
+            p.events.reserve(count + 2)
+        }
+    }
+    loop {
+        p.start = out_len(p.text)
+        match which {
+            .Text => { append_line(mut p, s, first); p.leaf = .Para { last: p.start }; break }
+            .Indented => {
+                if p.track_offsets { p.leaf_src_start = col_src_start(p, pos) }
+                code_line(mut p, s, pos)
+                break
+            }
+            .Rule => { push_event_src(mut p, .Rule, p.line_start + first.at, p.line_end); break }
+            .Heading { heading } => {
+                let text = store_text_at(mut p, s[heading.st..heading.en], heading.st)
+                push_event_src(mut p, .Heading { level: heading.level, text }, p.line_start + first.at, p.line_end)
+                break
+            }
+            .Fence { fence } => {
+                let info = store_text_at(mut p, s[fence.info.start..fence.info.end], fence.info.start)
+                if p.track_offsets {
+                    p.leaf_src_start = p.line_start + first.at
+                    p.leaf_src_end = p.line_end
+                }
+                p.start = out_len(p.text)
+                p.leaf = .Fence { ch: fence.ch, count: fence.run, indent: first.col - pos.col, info }
+                break
+            }
+            .Raw { kind } => {
+                let raw_st: u64 = if p.track_offsets { col_src_start(p, pos) } else { 0u64 }
+                append_line(mut p, s, pos)
+                if raw_block_closes(kind, s[first.at..s.len]) {
+                    push_event_src(mut p, .Raw { text: Span { start: p.start, end: out_len(p.text) } }, raw_st, p.line_end)
+                } else {
+                    if p.track_offsets {
+                        p.leaf_src_start = raw_st
+                        p.leaf_src_end = p.line_end
+                    }
+                    p.leaf = .Raw { kind }
+                }
+                break
+            }
+            .Quote => {
+                // One frame for a run of quotes. Each marker still consumes
+                // its own indentation and optional (possibly partial) tab.
+                let q_st: u64 = p.line_start + first.at
+                let count: u64 = 1
+                pos = past_marker(s, first, 1)
+                loop {
+                    let q = indent(s, pos, 3)
+                    if q.spare > 0 || q.at == s.len || s[q.at] != '>' { break }
+                    pos = past_marker(s, q, 1)
+                    count += 1
+                }
+                let q_idx: u64 = p.events.len()
+                push_event_src(mut p, .Quote { count }, q_st, p.line_end)
+                if p.track_offsets { p.open_events.push(q_idx) }
+                p.path.push(.Quote { previous: p.quote_depth, count })
+                p.quote_depth = p.path.len()
+            }
+            .List { marker } => { pos = begin_item(mut p, s, pos, first, marker, sibling) }
+        }
+        p.separated = false
+        sibling = false
+        first = skip_indent(s, pos)
+        if first.at == s.len { break }
+        which = if first.col - pos.col < 4u64 && PLAIN_LINE_START[s[first.at].to_u64()] != 0u8 {
+            .Text
+        } else {
+            opening(s, pos, first, .Block, mut ruled_out)
+        }
+    }
+    p.separated = false
+    if p.track_offsets { p.last_content_end = p.line_end }
+}
+
+/// Return true when the open literal consumes the line, including a closing
+/// fence. Trailing blanks in indented code only count if code resumes.
+priv fn literal_line(mut p: Blocks, s: [u8], pos: Column, first: Column, mut refs: RefBook) -> bool {
+    let blank = first.at == s.len
+    match p.leaf {
+        .Fence { ch, count, indent: margin, .. } => {
+            if !blank && first.col - pos.col <= 3 && s[first.at] == ch {
+                let n = run_len_b(s, first.at, s.len, ch)
+                if n >= count && blank_between_b(s, first.at + n, s.len) {
+                    if p.track_offsets {
+                        p.leaf_src_end = p.line_end
+                        p.last_content_end = p.line_end
+                    }
+                    close_leaf(mut p, mut refs)
+                    return true
+                }
+            }
+            append_line(mut p, s, indent(s, pos, margin))
+            if p.track_offsets {
+                p.leaf_src_end = p.line_end
+                p.last_content_end = p.line_end
+            }
+            true
+        }
+        .Raw { kind } => {
+            if blank && kind is .UntilBlank { return false }
+            append_line(mut p, s, pos)
+            if p.track_offsets {
+                p.leaf_src_end = p.line_end
+                p.last_content_end = p.line_end
+            }
+            if raw_block_closes(kind, s[pos.at..s.len]) { close_leaf(mut p, mut refs) }
+            p.separated = blank
+            true
+        }
+        .Indented { .. } => {
+            if blank {
+                append_line(mut p, s, indent(s, pos, 4))
+                p.separated = true
+                return true
+            }
+            if first.col - pos.col < 4 { return false }
+            code_line(mut p, s, pos)
+            if p.track_offsets { p.last_content_end = p.line_end }
+            p.separated = false
+            true
+        }
+        .Idle | .Para { .. } | .Table { .. } => false,
+    }
+}
+
+/// A delimiter row can promote the previous line to a table header, even
+/// immediately after prose. Commit the split only once every column matches.
+priv fn may_table(mut p: Blocks, last: u64, line: [u8], line_off: u64, mut sc: Inlines) -> bool {
+    if p.flavor is .CommonMark || (last != p.start && !(p.flavor is .Gfm)) { return false }
+    if line[0] != '|' && line[0] != '-' && line[0] != ':' { return false }
+    let header = out_view_range(p.text, last, out_len(p.text) - 1)
+    if std.bytes.find_byte(header, 0, header.len, '|') == header.len { return false }
+    split_row_spans(header, 0, header.len, mut sc.rspans)
+    if sc.rspans.len() == 1 && !has_unescaped_pipe_b(header, 0, header.len) { return false }
+    split_row_spans(line, 0, line.len, mut sc.dspans)
+    if sc.rspans.len() != sc.dspans.len() { return false }
+    let start = p.columns.len()
+    for i in 0..sc.dspans.len() {
+        let span = sc.dspans[i]
+        let .Some(align) = align_of_b(line, span.start, span.end) else {
+            p.columns.truncate(start)
+            return false
+        }
+        p.columns.push(TableColumn { cell: sc.rspans[i], align })
+    }
+    if last != p.start {
+        let _ = finish_para(mut p, last, 0, mut sc.inl.refs)
+        p.start = last
+    }
+    append_line_at(mut p, line, Column {}, line_off)
+    if p.track_offsets {
+        p.leaf_src_start = runs_map_span(p.runs.view_of(), Span { start: last, end: last }, p.line_start).start
+        p.leaf_src_end = p.line_end
+        p.last_content_end = p.line_end
+    }
+    let layout = TableLayout { start, end: p.columns.len(), body: out_len(p.text) - last }
+    p.leaf = .Table { layout }
+    true
+}
+
+/// Missing markers may continue only an open paragraph. At a root boundary
+/// return the pending opener, so the old block can be emitted before starting
+/// the new one, even without a blank line between them.
+priv struct Root {
+    priv first: Column
+    priv open: Opening
+    priv ruled_out: u64
+}
+
+@overflow(wrap)
+priv fn scan_line(mut p: Blocks, s: [u8], mut sc: Inlines) -> Option<Root> {
+    let pos = Column {}
+    if p.first_line {
+        p.first_line = false
+        if s.len >= 3 && s[0] == 0xef && s[1] == 0xbb && s[2] == 0xbf { pos.at = 3 }
+    }
+    let (matched, keep) = match_path(p, s, mut pos)
+    let full = matched == p.path.len()
+    let first = skip_indent(s, pos)
+    if full && (p.leaf is .Fence { .. } | .Raw { .. } | .Indented { .. }) && literal_line(mut p, s, pos, first, mut sc.inl.refs) { return .None }
+    if first.at == s.len {
+        if !(p.leaf is .Idle) { close_leaf(mut p, mut sc.inl.refs) }
+        if p.path.len() > matched { close_path(mut p, matched, keep) }
+        if p.track_offsets {
+            for i in 0u64..p.quote_depth {
+                let idx: u64 = p.open_events[i]
+                let sp: Span = p.sources[idx]
+                p.sources[idx] = Span { start: sp.start, end: std.num.max<u64>(sp.end, p.line_end) }
+            }
+        }
+        p.separated = parent_list(p) is .Some { .. }
+        return .None
+    }
+    let at = first.at
+    if full && p.leaf is .Para { last } && first.col - pos.col <= 3 {
+        let ch = s[at]
+        if (ch == '|' || ch == '-' || ch == ':') && may_table(mut p, last, s[at..s.len], at, mut sc) { return .None }
+        if ch == '=' || ch == '-' {
+            let level = setext_level_b(s, at)
+            if level > 0 {
+                let end = out_len(p.text)
+                if !finish_para(mut p, end, level, mut sc.inl.refs) {
+                    p.start = out_len(p.text)
+                    if level == 2 && run_len_b(s, at, s.len(), '-') >= 3 {
+                        push_event_src(mut p, .Rule, p.line_start + at, p.line_end)
+                    } else {
+                        // Definitions alone leave a non-rule underline as paragraph text.
+                        append_line(mut p, s, first)
+                        p.leaf = .Para { last: p.start }
+                    }
+                }
+                if p.track_offsets { p.last_content_end = p.line_end }
+                return .None
+            }
+        }
+    }
+    let ruled_out: u64 = 0
+    let para = p.leaf is .Para { .. }
+    let open: Opening = if first.col - pos.col < 4u64 && PLAIN_LINE_START[s[at].to_u64()] != 0u8 {
+        .Text
+    } else if first.col - pos.col < 4u64 && (s[at] == '-' || s[at] == '*' || s[at] == '+')
+        && at + 2u64 < s.len && s[at + 1u64] == ' ' && s[at + 2u64] != s[at] && !is_space(s[at + 2u64])
+    {
+        .List { marker: Marker { kind: .Bullet, delim: s[at], width: 1u64 } }
+    } else {
+        let context: Position = if !para { .Block } else if full { .Continuation } else { .Lazy }
+        opening(s, pos, first, context, mut ruled_out)
+    }
+    if para && open is .Text {
+        let last = out_len(p.text)
+        append_line(mut p, s, first)
+        if p.track_offsets { p.last_content_end = p.line_end }
+        p.leaf = .Para { last }
+        return .None
+    }
+    if full && p.leaf is .Table { .. } && open is .Text {
+        if p.flavor is .Gfm || has_unescaped_pipe_b(s, at, s.len) {
+            append_line(mut p, s, first)
+            if p.track_offsets {
+                p.leaf_src_end = p.line_end
+                p.last_content_end = p.line_end
+            }
+            return .None
+        }
+    }
+    if !(p.leaf is .Idle) { close_leaf(mut p, mut sc.inl.refs) }
+    let peer = false
+    if !full && open is .List { marker } && p.path[matched] is .Item { delim, .. } {
+        peer = marker.delim == delim
+    }
+    let target = if peer { matched + 1 } else { matched }
+    if p.path.len() > target { close_path(mut p, target, keep) }
+    if p.path.len() == 0 && p.events.len() > 0 {
+        return .Some(Root { first, open, ruled_out })
+    }
+    if !peer && p.separated && p.path.len() > 0
+        && p.path[p.path.len() - 1] is .Item { list, item, .. }
+        && item + 1 < p.events.len()
+    {
+        loosen(mut p, list)
+    }
+    begin_blocks(mut p, s, pos, first, open, peer, mut ruled_out)
+    .None
+}

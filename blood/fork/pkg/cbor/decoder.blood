@@ -1,0 +1,1171 @@
+/// Zero-copy, allocation-free RFC 8949 pull decoder (`Decoder`) and single-pass validator
+/// (`validate`). Uses a two-tier iterative skipper with an inline frame stack and in-place handoff.
+namespace cbor
+
+/// Saved parent frame limit before spilling to a heap `Vec`; with one active frame, `depth <= 65`
+/// stays inline.
+priv const INLINE_STACK_CAP: u64 = 64
+
+priv const FRAME_ARRAY_DEF: u8 = 0
+priv const FRAME_ARRAY_INDEF: u8 = 1
+priv const FRAME_MAP_DEF: u8 = 2
+priv const FRAME_MAP_INDEF: u8 = 3
+priv const FRAME_TAG: u8 = 4
+priv const FRAME_BYTES_INDEF: u8 = 5
+priv const FRAME_TEXT_INDEF: u8 = 6
+
+priv const ASCII_HIGH_BITS: u64 = 0x8080_8080_8080_8080
+
+@derive(Copy, Eq)
+priv enum StringKind {
+    Bytes
+    Text
+}
+
+/// Precedence when `0xff` appears at `items == max_items` in a definite or root slot.
+@derive(Copy, Eq)
+priv enum BreakAtLimit {
+    /// Report `ItemLimit`, matching `validate` and `Doc.parse_with` on non-strict definite input.
+    ItemLimit
+    /// Report `UnexpectedBreak`, matching `Decoder.next` and `Decoder.skip`.
+    UnexpectedBreak
+}
+
+@derive(Copy)
+priv struct Cursor {
+    priv at: u64
+    priv items: u64
+}
+
+@inline(always)
+priv fn span_slice(data: [u8], start: u64, len: u64) -> Option<[u8]> from { data } {
+    let n = data.len()
+    if start > n || len > n - start { return .None }
+    .Some(data[start..start + len])
+}
+
+/// Cold RFC 3629 UTF-8 validation fallback for non-ASCII or long/tail slices.
+@cold
+priv fn check_utf8_slow(data: [u8], start: u64, len: u64) fails { Error } {
+    let .Some(raw) = span_slice(data, start, len) else { fail err_eof(start) }
+    try { std.bytes.validate_utf8(raw)? } catch {
+        std.Malformed { at } => fail err_invalid_utf8(start.saturating_add(at)),
+    }
+}
+
+/// Branchless register-only ASCII check for short slices (`<= 16` bytes). Only lengths `1..=8`
+/// need 8-byte readable lookahead; `9..=16` reads strictly within `start..start + len`.
+/// Returns `true` when guaranteed valid ASCII UTF-8, or `false` to invoke `check_utf8_slow`.
+@inline(always)
+priv fn is_short_ascii(data: [u8], start: u64, len: u64) -> bool {
+    if len == 0 { return true }
+    let n = data.len()
+    if start > n { return false }
+    let rem = n - start
+    if len <= 8 {
+        if rem < 8 { return false }
+        let mask = ASCII_HIGH_BITS >> ((8 - len) << 3)
+        return (std.bytes.load_u64_le(data, start) & mask) == 0
+    }
+    if len <= 16 && rem >= len {
+        let w0 = std.bytes.load_u64_le(data, start)
+        let w1 = std.bytes.load_u64_le(data, start + (len - 8))
+        return ((w0 | w1) & ASCII_HIGH_BITS) == 0
+    }
+    false
+}
+
+/// Fast ASCII-first RFC 3629 UTF-8 validation for CBOR text string slices.
+@inline(always)
+priv fn check_utf8_slice(data: [u8], start: u64, len: u64) fails { Error } {
+    if !is_short_ascii(data, start, len) { check_utf8_slow(data, start, len)? }
+}
+
+/// Decodes a multi-byte CBOR integer argument (`ai >= 24`) for major types 0..6.
+@inline(always)
+priv fn decode_arg_wide(
+    data: [u8], at: u64, ai: u8, require_canonical: bool,
+) -> (u64, u64) fails { Error } {
+    let n = data.len()
+    if at >= n { fail err_eof(at) }
+    let rem = n - at
+    if ai == AI_UINT8 {
+        if rem < 2 { fail err_eof(at) }
+        let v = data[at + 1].to_u64()
+        if require_canonical && v < 24 { fail err_non_canonical_int(at) }
+        return (v, at + 2)
+    }
+    if ai == AI_UINT16 {
+        if rem < 3 { fail err_eof(at) }
+        let v = std.bytes.load_u16_be(data, at + 1).to_u64()
+        if require_canonical && v <= 0xff { fail err_non_canonical_int(at) }
+        return (v, at + 3)
+    }
+    if ai == AI_UINT32 {
+        if rem < 5 { fail err_eof(at) }
+        let v = std.bytes.load_u32_be(data, at + 1).to_u64()
+        if require_canonical && v <= 0xffff { fail err_non_canonical_int(at) }
+        return (v, at + 5)
+    }
+    if ai == AI_UINT64 {
+        if rem < 9 { fail err_eof(at) }
+        let v = std.bytes.load_u64_be(data, at + 1)
+        if require_canonical && v <= 0xffff_ffff { fail err_non_canonical_int(at) }
+        return (v, at + 9)
+    }
+    fail err_reserved_ai(at, ai)
+}
+
+/// Decodes an integer argument for major types 0..6 from `data[at..]` given `ai = data[at] & 0x1f`.
+/// Returns `(arg, next_pos)`. Caller handles `ai == 31` before calling.
+@inline(always)
+priv fn decode_arg(
+    data: [u8], at: u64, ai: u8, require_canonical: bool,
+) -> (u64, u64) fails { Error } {
+    if ai < 24 {
+        if at >= data.len() { fail err_eof(at) }
+        return (ai.to_u64(), at + 1)
+    }
+    decode_arg_wide(data, at, ai, require_canonical)?
+}
+
+@inline(always)
+priv fn is_plain_policy(opts: Options) -> bool {
+    !opts.require_canonical && !opts.require_sorted_keys && !opts.reject_duplicate_keys
+}
+
+@cold
+priv fn decode_indef(at: u64, major: u8, opts: Options) -> Event fails { Error } {
+    if major < MAJOR_BYTES || major > MAJOR_MAP { fail err_invalid_indef(at, major) }
+    if !opts.allow_indefinite { fail err_indef_not_allowed(at) }
+    match major {
+        MAJOR_BYTES => .BytesIndef,
+        MAJOR_TEXT => .TextIndef,
+        MAJOR_ARRAY => .Array { len: .None },
+        _ => .Map { len: .None },
+    }
+}
+
+/// Decodes uncommon major-7 items (f16, f32, undefined, simple values, or unexpected break).
+/// Callers handle `false`, `true`, `null`, `f64`, and any valid closing `0xff` before calling.
+@cold
+priv fn decode_major7_rare(
+    slice: [u8], at: u64, ai: u8, check: FloatCheck,
+) -> (Event, u64) fails { Error } {
+    let n = slice.len()
+    if at >= n { fail err_eof(at) }
+    let rem = n - at
+    if ai == AI_UINT16 {
+        if rem < 3 { fail err_eof(at) }
+        let bits = std.bytes.load_u16_be(slice, at + 1)
+        if check is .Canonical && !f16_is_canonical(bits) { fail err_non_canonical_float(at) }
+        return (.Float16 { bits }, at + 3)
+    }
+    if ai == AI_UINT32 {
+        if rem < 5 { fail err_eof(at) }
+        let value = std.f32.from_bits(std.bytes.load_u32_be(slice, at + 1))
+        if check is .Canonical && !f32_is_canonical(value) { fail err_non_canonical_float(at) }
+        return (.Float32 { value }, at + 5)
+    }
+    if ai == SIMPLE_UNDEFINED || ai < SIMPLE_FALSE {
+        let ev: Event = if ai == SIMPLE_UNDEFINED { .Undefined } else { .Simple { value: ai } }
+        return (ev, at + 1)
+    }
+    if ai == AI_UINT8 {
+        if rem < 2 { fail err_eof(at) }
+        let value = slice[at + 1]
+        if value < 32 { fail err_invalid_simple(at, value) }
+        return (.Simple { value }, at + 2)
+    }
+    if ai == AI_INDEF { fail err_unexpected_break(at) }
+    fail err_reserved_ai(at, ai)
+}
+
+/// Forward, zero-copy pull decoder over one CBOR byte slice.
+///
+/// `Decoder` is `Copy`; pass the same `data` slice to every method. On error, the cursor
+/// position and item count are left unchanged ([[Decoder.for_each]] stops at the failing item).
+@derive(Copy)
+pub struct Decoder {
+    priv at: u64
+    priv limit: u64
+    priv items: u64
+    priv opts: Options
+}
+
+/// Creates a decoder over `data` with `options`, rejecting inputs larger than `options.max_bytes`.
+@inline
+pub fn Decoder.new(data: [u8], options: Options) -> Decoder fails { Error } {
+    let n = data.len()
+    if n > options.max_bytes { fail err_input_too_large(n, options.max_bytes) }
+    Decoder { at: 0, limit: n, items: 0, opts: options }
+}
+
+/// Creates a decoder over `data` with [[Options.standard]].
+@inline
+pub fn Decoder.standard(data: [u8]) -> Decoder fails { Error } {
+    Decoder.new(data, Options.standard())?
+}
+
+/// Current byte offset in the input slice.
+@inline
+pub fn Decoder.at(d: Decoder) -> u64 { d.at }
+
+/// Unread bytes remaining in the input slice.
+@inline
+pub fn Decoder.remaining(d: Decoder) -> u64 { if d.limit > d.at { d.limit - d.at } else { 0 } }
+
+/// True when the cursor has reached the end of the slice.
+@inline
+pub fn Decoder.is_empty(d: Decoder) -> bool { d.at >= d.limit }
+
+/// Number of CBOR items read so far.
+@inline
+pub fn Decoder.items_read(d: Decoder) -> u64 { d.items }
+
+/// The decode policy configured on `d`.
+@inline
+pub fn Decoder.options(d: Decoder) -> Options { d.opts }
+
+/// Fails `TrailingBytes` if unread bytes remain (unless `options.allow_trailing` is true).
+@inline
+pub fn Decoder.expect_end(d: Decoder) fails { Error } {
+    if !d.opts.allow_trailing && d.at < d.limit { fail err_trailing(d.at) }
+}
+
+@inline(always)
+priv fn Decoder.bounded_slice(d: Decoder, data: [u8]) -> [u8] from { data } {
+    let n = data.len()
+    let lim = if d.limit < n { d.limit } else { n }
+    data[0..lim]
+}
+
+@inline(always)
+priv fn Decoder.cursor(d: Decoder) -> Cursor { Cursor { at: d.at, items: d.items } }
+
+@inline(always)
+priv fn Decoder.restore(mut d: Decoder, saved: Cursor) {
+    d.at = saved.at
+    d.items = saved.items
+}
+
+@cold
+priv fn Decoder.reject_type(mut d: Decoder, saved: Cursor, expected: Kind, ev: Event) -> Error {
+    d.restore(saved)
+    err_unexpected_type(saved.at, expected, ev.kind())
+}
+
+/// Inspects the [[Kind]] of the next item without advancing the cursor.
+@inline
+pub fn Decoder.peek_kind(d: Decoder, data: [u8]) -> Kind fails { Error } {
+    let slice = d.bounded_slice(data)
+    if d.at >= slice.len() { fail err_eof(d.at) }
+    let ib = slice[d.at]
+    let ai = ib & 0x1f
+    match ib >> 5 {
+        MAJOR_UNSIGNED => .Unsigned,
+        MAJOR_NEGATIVE => .Negative,
+        MAJOR_BYTES => .Bytes,
+        MAJOR_TEXT => .Text,
+        MAJOR_ARRAY => .Array,
+        MAJOR_MAP => .Map,
+        MAJOR_TAG => .Tag,
+        _ => match ai {
+            SIMPLE_FALSE | SIMPLE_TRUE => .Bool,
+            SIMPLE_NULL => .Null,
+            SIMPLE_UNDEFINED => .Undefined,
+            AI_UINT8 => .Simple,
+            AI_UINT16 => .Float16,
+            AI_UINT32 => .Float32,
+            AI_UINT64 => .Float64,
+            AI_INDEF => .Break,
+            _ => if ai < SIMPLE_FALSE { .Simple } else { fail err_reserved_ai(d.at, ai) },
+        },
+    }
+}
+
+/// Decodes and returns the next low-level CBOR [[Event]], advancing the cursor.
+///
+/// Enforces `max_items`, `max_string_bytes`, `allow_indefinite`, `require_canonical`, and
+/// RFC 3629 UTF-8 on text strings, without checking container framing, `max_depth`, or map keys.
+@inline
+pub fn Decoder.next(mut d: Decoder, data: [u8]) -> Event fails { Error } {
+    let at = d.at
+    let n = data.len()
+    let lim = if d.limit < n { d.limit } else { n }
+    if at >= lim { fail err_eof(at) }
+    let ib = data[at]
+    let major = ib >> 5
+    let ai = ib & 0x1f
+    let items = d.items
+    let max_items = d.opts.max_items
+
+    if major == MAJOR_SIMPLE {
+        if ai == AI_INDEF {
+            d.at = at + 1
+            return .Break
+        }
+        if items >= max_items { fail err_item_limit(at, max_items) }
+        if ai == AI_UINT64 {
+            if lim - at < 9 { fail err_eof(at) }
+            let value = std.f64.from_bits(std.bytes.load_u64_be(data, at + 1))
+            if d.opts.require_canonical && !f64_is_canonical(value) {
+                fail err_non_canonical_float(at)
+            }
+            d.at = at + 9
+            d.items = items + 1
+            return .Float64 { value }
+        }
+        if ai >= SIMPLE_FALSE && ai <= SIMPLE_NULL {
+            d.at = at + 1
+            d.items = items + 1
+            return if ai == SIMPLE_NULL { .Null } else { .Bool { value: ai == SIMPLE_TRUE } }
+        }
+        let check: FloatCheck = if d.opts.require_canonical { .Canonical } else { .Any }
+        let (rare_ev, end) = decode_major7_rare(data[0..lim], at, ai, check)?
+        d.at = end
+        d.items = items + 1
+        return rare_ev
+    }
+
+    if items >= max_items { fail err_item_limit(at, max_items) }
+    let arg = ai.to_u64()
+    let next = at + 1
+    // Gate AI_INDEF and decode_arg_wide behind ai >= 24 to avoid decode_arg's escaped Result
+    // stack-slot stores on inline arguments (#4864).
+    if ai >= 24 {
+        if ai == AI_INDEF {
+            let ev = decode_indef(at, major, d.opts)?
+            d.at = next
+            d.items = items + 1
+            return ev
+        }
+        let (wide_arg, wide_next) = decode_arg_wide(
+            data[0..lim], at, ai, d.opts.require_canonical,
+        )?
+        // decode_arg_wide yields wide_next <= lim; the intraprocedural prover needs a local bound.
+        if wide_next > lim { fail err_eof(at) }
+        arg = wide_arg
+        next = wide_next
+    }
+
+    let rem = lim - next
+    let next_items = items + 1
+    let ev: Event = match major {
+        MAJOR_UNSIGNED => .Unsigned { value: arg },
+        MAJOR_NEGATIVE => .Negative { value: arg },
+        MAJOR_BYTES | MAJOR_TEXT => {
+            let max_str = d.opts.max_string_bytes
+            if arg > max_str { fail err_string_too_large(at, arg, max_str) }
+            if arg > rem { fail err_eof(at) }
+            if major == MAJOR_TEXT { check_utf8_slice(data[0..lim], next, arg)? }
+            d.at = next + arg
+            d.items = next_items
+            if major == MAJOR_TEXT { return .Text { start: next, len: arg } }
+            return .Bytes { start: next, len: arg }
+        },
+        MAJOR_ARRAY => {
+            if arg > rem { fail err_eof(at) }
+            if arg > max_items - next_items { fail err_item_limit(at, max_items) }
+            .Array { len: .Some(arg) }
+        },
+        MAJOR_MAP => {
+            if arg > (rem >> 1) { fail err_eof(at) }
+            if arg > ((max_items - next_items) >> 1) { fail err_item_limit(at, max_items) }
+            .Map { len: .Some(arg) }
+        },
+        _ => .Tag { tag: arg },
+    }
+    d.at = next
+    d.items = next_items
+    ev
+}
+
+/// Streams every remaining CBOR [[Event]] in `data` to `on_event` in a block-expanded loop with
+/// zero heap allocations, enforcing the same per-event rules as [[Decoder.next]] (`max_items`,
+/// `max_string_bytes`, `allow_indefinite`, `require_canonical`, and RFC 3629 UTF-8). Because
+/// `Decoder` is a stateless `Copy` cursor without a container stack, it does not enforce
+/// `max_depth`, `require_sorted_keys`, `reject_duplicate_keys`, `allow_trailing`, or balanced
+/// containers; use [[validate]], [[Doc.parse_with]], or [[StreamDecoder]] for full validation.
+/// On error, `on_event` has run for all prior items and `d` stops at the failing item.
+@inline
+pub fn Decoder.for_each(
+    mut d: Decoder,
+    data: [u8],
+    on_event: Event -> () from { on_event },
+) fails { Error } {
+    // Keep cursor and options in locals instead of calling d.next to avoid Result slots (#4864).
+    let slice = d.bounded_slice(data)
+    let lim = slice.len()
+    let at = d.at
+    let items = d.items
+    let max_items = d.opts.max_items
+    let max_str = d.opts.max_string_bytes
+    let req_canon = d.opts.require_canonical
+
+    // Every iteration advances at/items only after its fallible checks, so one post-loop commit
+    // restores the failing item's cursor without per-exit errdefer cleanup guards.
+    let outcome = try {
+        while at < lim {
+            let ib = slice[at]
+            let major = ib >> 5
+            let ai = ib & 0x1f
+            // Full-width initializer kills the prior iteration's payload across the loop backedge
+            // so LLVM SROA does not split Event's payload into (i8, i56) for .Bool/.Null.
+            let ev: Event = .Bytes { start: 0, len: 0 }
+
+            if major == MAJOR_SIMPLE {
+                if ai == AI_INDEF {
+                    at += 1
+                    ev = .Break
+                } else {
+                    if items >= max_items { fail err_item_limit(at, max_items) }
+                    if ai == AI_UINT64 {
+                        if lim - at < 9 { fail err_eof(at) }
+                        let value = std.f64.from_bits(std.bytes.load_u64_be(slice, at + 1))
+                        if req_canon && !f64_is_canonical(value) {
+                            fail err_non_canonical_float(at)
+                        }
+                        at += 9
+                        ev = .Float64 { value }
+                    } else if ai >= SIMPLE_FALSE && ai <= SIMPLE_NULL {
+                        at += 1
+                        ev = if ai == SIMPLE_NULL { .Null }
+                            else { .Bool { value: ai == SIMPLE_TRUE } }
+                    } else {
+                        let check: FloatCheck = if req_canon { .Canonical } else { .Any }
+                        let (rare_ev, end) = decode_major7_rare(slice, at, ai, check)?
+                        at = end
+                        ev = rare_ev
+                    }
+                    items += 1
+                }
+            } else {
+                if items >= max_items { fail err_item_limit(at, max_items) }
+                let next_items = items + 1
+                if ai == AI_INDEF {
+                    ev = decode_indef(at, major, d.opts)?
+                    at += 1
+                } else {
+                    let arg = ai.to_u64()
+                    let next = at + 1
+                    if ai >= 24 {
+                        let (wide_arg, wide_next) = decode_arg_wide(slice, at, ai, req_canon)?
+                        if wide_next > lim { fail err_eof(at) }
+                        arg = wide_arg
+                        next = wide_next
+                    }
+                    ev = match major {
+                        MAJOR_UNSIGNED => {
+                            at = next
+                            .Unsigned { value: arg }
+                        },
+                        MAJOR_NEGATIVE => {
+                            at = next
+                            .Negative { value: arg }
+                        },
+                        MAJOR_BYTES => {
+                            if arg > max_str { fail err_string_too_large(at, arg, max_str) }
+                            if arg > lim - next { fail err_eof(at) }
+                            at = next + arg
+                            .Bytes { start: next, len: arg }
+                        },
+                        MAJOR_TEXT => {
+                            if arg > max_str { fail err_string_too_large(at, arg, max_str) }
+                            if arg > lim - next { fail err_eof(at) }
+                            check_utf8_slice(slice, next, arg)?
+                            at = next + arg
+                            .Text { start: next, len: arg }
+                        },
+                        MAJOR_ARRAY => {
+                            if arg > lim - next { fail err_eof(at) }
+                            if arg > max_items - next_items { fail err_item_limit(at, max_items) }
+                            at = next
+                            .Array { len: .Some(arg) }
+                        },
+                        MAJOR_MAP => {
+                            if arg > ((lim - next) >> 1) { fail err_eof(at) }
+                            if arg > ((max_items - next_items) >> 1) {
+                                fail err_item_limit(at, max_items)
+                            }
+                            at = next
+                            .Map { len: .Some(arg) }
+                        },
+                        _ => {
+                            at = next
+                            .Tag { tag: arg }
+                        },
+                    }
+                }
+                items = next_items
+            }
+            on_event(ev)
+        }
+    }
+    d.at = at
+    d.items = items
+    if outcome is .Err(err) { fail err }
+}
+
+/// Reads an unsigned 64-bit integer (major type 0).
+@inline
+pub fn Decoder.u64(mut d: Decoder, data: [u8]) -> u64 fails { Error } {
+    let saved = d.cursor()
+    let ev = d.next(data)?
+    if ev is .Unsigned { value } { return value }
+    fail d.reject_type(saved, .Unsigned, ev)
+}
+
+/// Reads a negative integer argument `n` representing `-1 - n` (major type 1).
+@inline
+pub fn Decoder.neg(mut d: Decoder, data: [u8]) -> u64 fails { Error } {
+    let saved = d.cursor()
+    let ev = d.next(data)?
+    if ev is .Negative { value } { return value }
+    fail d.reject_type(saved, .Negative, ev)
+}
+
+/// Reads a signed 64-bit integer from major 0 (`0..=i64.MAX`) or major 1 (`i64.MIN..=-1`).
+pub fn Decoder.i64(mut d: Decoder, data: [u8]) -> i64 fails { Error } {
+    let saved = d.cursor()
+    let ev = d.next(data)?
+    match ev {
+        .Unsigned { value } | .Negative { value } => {
+            if value > MAX_I64_AS_U64 {
+                d.restore(saved)
+                fail err_int_overflow(saved.at)
+            }
+            let bits = if ev is .Negative { value ^ 0xffff_ffff_ffff_ffff } else { value }
+            bits.to_i64()
+        },
+        _ => fail d.reject_type(saved, .Unsigned, ev),
+    }
+}
+
+/// Reads a boolean (`false` or `true`).
+@inline
+pub fn Decoder.bool(mut d: Decoder, data: [u8]) -> bool fails { Error } {
+    let saved = d.cursor()
+    let ev = d.next(data)?
+    if ev is .Bool { value } { return value }
+    fail d.reject_type(saved, .Bool, ev)
+}
+
+/// Consumes a `null` item (`0xf6`).
+@inline
+pub fn Decoder.null(mut d: Decoder, data: [u8]) fails { Error } {
+    let saved = d.cursor()
+    let ev = d.next(data)?
+    if ev is .Null { return }
+    fail d.reject_type(saved, .Null, ev)
+}
+
+/// Reads an IEEE 754 float of any width (f16, f32, or f64) widened losslessly to `f64`.
+@inline
+pub fn Decoder.f64(mut d: Decoder, data: [u8]) -> f64 fails { Error } {
+    let saved = d.cursor()
+    let ev = d.next(data)?
+    match ev {
+        .Float16 { bits } => f16_to_f64(bits),
+        .Float32 { value } => value.to_f64(),
+        .Float64 { value } => value,
+        _ => fail d.reject_type(saved, .Float64, ev),
+    }
+}
+
+priv fn Decoder.read_string_slice(
+    mut d: Decoder, data: [u8], kind: StringKind,
+) -> [u8] from { data } fails { Error } {
+    let saved = d.cursor()
+    let ev = d.next(data)?
+    match (kind, ev) {
+        (.Bytes, .Bytes { start, len }) | (.Text, .Text { start, len }) => {
+            if span_slice(data, start, len) is .Some(raw) { return raw }
+            d.restore(saved)
+            fail err_eof(start)
+        },
+        (.Bytes, .BytesIndef) | (.Text, .TextIndef) => {
+            d.restore(saved)
+            fail err_indef_not_allowed(saved.at)
+        },
+        _ => fail d.reject_type(saved, if kind is .Bytes { .Bytes } else { .Text }, ev),
+    }
+}
+
+/// Reads one definite chunk of an open indefinite-length string, returning `.None` on `0xff`.
+/// Calls `d.next` before checking the chunk major so malformed chunks (such as invalid UTF-8)
+/// report their decode error first. Callers must restore `d` on error.
+@inline
+priv fn Decoder.next_indef_chunk(
+    mut d: Decoder, data: [u8], kind: StringKind, acc: u64,
+) -> Option<(u64, u64)> fails { Error } {
+    let chunk_at = d.at
+    let ev = d.next(data)?
+    if ev is .Break { return .None }
+    let (start, len) = match (kind, ev) {
+        (.Bytes, .Bytes { start, len }) | (.Text, .Text { start, len }) => (start, len),
+        _ => {
+            let expected = if kind is .Bytes { MAJOR_BYTES } else { MAJOR_TEXT }
+            let got = if chunk_at < data.len() { data[chunk_at] >> 5 } else { MAJOR_SIMPLE }
+            fail err_invalid_chunk(chunk_at, expected, got)
+        },
+    }
+    let max_str = d.opts.max_string_bytes
+    if acc > max_str || len > max_str - acc {
+        fail err_string_too_large(chunk_at, acc.saturating_add(len), max_str)
+    }
+    .Some((start, len))
+}
+
+priv fn Decoder.read_indef_string(
+    mut d: Decoder, data: [u8], kind: StringKind,
+) -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let .Some((start, len)) = d.next_indef_chunk(data, kind, out.len())? else { break }
+        if len != 0 {
+            let .Some(raw) = span_slice(data, start, len) else { fail err_eof(start) }
+            out.push_bytes(raw)
+        }
+    }
+    out
+}
+
+priv fn Decoder.skip_indef_string(mut d: Decoder, data: [u8], kind: StringKind) fails { Error } {
+    let acc: u64 = 0
+    loop {
+        let .Some((_, len)) = d.next_indef_chunk(data, kind, acc)? else { break }
+        acc = acc.saturating_add(len)
+    }
+}
+
+/// Reads a definite-length byte string as a zero-copy borrowed slice into `data`.
+/// Fails `IndefiniteNotAllowed` if the item is an indefinite-length byte string.
+@inline
+pub fn Decoder.bytes_slice(mut d: Decoder, data: [u8]) -> [u8] from { data } fails { Error } {
+    d.read_string_slice(data, .Bytes)?
+}
+
+/// Reads a definite- or indefinite-length byte string into an owned `Vec<u8>`.
+pub fn Decoder.bytes(mut d: Decoder, data: [u8]) -> Vec<u8> fails { Error } {
+    let saved = d.cursor()
+    let ev = d.next(data)?
+    match ev {
+        .Bytes { start, len } => {
+            if len == 0 { return Vec.new<u8>() }
+            let .Some(raw) = span_slice(data, start, len) else {
+                d.restore(saved)
+                fail err_eof(start)
+            }
+            let out = std.bytes.Bytes.with_capacity(len)
+            out.push_bytes(raw)
+            out.into_vec()
+        },
+        .BytesIndef => match try d.read_indef_string(data, .Bytes) {
+            .Ok(out) => out.into_vec(),
+            .Err(err) => {
+                d.restore(saved)
+                fail err
+            },
+        },
+        _ => fail d.reject_type(saved, .Bytes, ev),
+    }
+}
+
+/// Reads a definite-length UTF-8 text string as a zero-copy validated `[u8]` slice into `data`.
+/// Fails `IndefiniteNotAllowed` if the item is an indefinite-length text string.
+@inline
+pub fn Decoder.str_slice(mut d: Decoder, data: [u8]) -> [u8] from { data } fails { Error } {
+    d.read_string_slice(data, .Text)?
+}
+
+/// Reads a definite- or indefinite-length UTF-8 text string into an owned `str`.
+pub fn Decoder.text(mut d: Decoder, data: [u8]) -> str fails { Error } {
+    let saved = d.cursor()
+    let ev = d.next(data)?
+    match ev {
+        .Text { start, len } => {
+            let .Some(raw) = span_slice(data, start, len) else {
+                d.restore(saved)
+                fail err_eof(start)
+            }
+            try { std.bytes.to_str(raw)? } catch {
+                std.Malformed { at } => {
+                    d.restore(saved)
+                    fail err_invalid_utf8(start.saturating_add(at))
+                },
+            }
+        },
+        .TextIndef => {
+            let out = match try d.read_indef_string(data, .Text) {
+                .Ok(buf) => buf,
+                .Err(err) => {
+                    d.restore(saved)
+                    fail err
+                },
+            }
+            try { out.into_str()? } catch {
+                std.Malformed { at } => {
+                    d.restore(saved)
+                    fail err_invalid_utf8(saved.at.saturating_add(at))
+                },
+            }
+        },
+        _ => fail d.reject_type(saved, .Text, ev),
+    }
+}
+
+/// Reads an array header, returning `.Some(len)` for definite arrays or `.None` for indefinite.
+@inline
+pub fn Decoder.array(mut d: Decoder, data: [u8]) -> Option<u64> fails { Error } {
+    let saved = d.cursor()
+    let ev = d.next(data)?
+    if ev is .Array { len } { return len }
+    fail d.reject_type(saved, .Array, ev)
+}
+
+/// Reads a map header, returning `.Some(pairs)` for definite maps or `.None` for indefinite.
+@inline
+pub fn Decoder.map(mut d: Decoder, data: [u8]) -> Option<u64> fails { Error } {
+    let saved = d.cursor()
+    let ev = d.next(data)?
+    if ev is .Map { len } { return len }
+    fail d.reject_type(saved, .Map, ev)
+}
+
+/// Reads a semantic tag header (major type 6), returning its tag number.
+@inline
+pub fn Decoder.tag(mut d: Decoder, data: [u8]) -> u64 fails { Error } {
+    let saved = d.cursor()
+    let ev = d.next(data)?
+    if ev is .Tag { tag } { return tag }
+    fail d.reject_type(saved, .Tag, ev)
+}
+
+/// Consumes a break stop code (`0xff`).
+@inline
+pub fn Decoder.break_code(mut d: Decoder, data: [u8]) fails { Error } {
+    let saved = d.cursor()
+    let ev = d.next(data)?
+    if ev is .Break { return }
+    fail d.reject_type(saved, .Break, ev)
+}
+
+priv struct WireDups {
+    priv tracker: KeyTracker
+    priv scratch: KeyCanonScratch
+    priv peak: u64
+}
+
+priv fn record_wire_key(
+    mut dups: WireDups, data: [u8], key_end: u64, opts: Options,
+) fails { Error } {
+    let key_start = dups.tracker.active.key_start
+    if key_start > key_end || key_end > data.len() { fail err_eof(key_start) }
+    let wire = data[key_start..key_end]
+    let off = dups.tracker.keys.len()
+    // require_canonical only enforces minimal primitives, not definite-only or sorted nested keys.
+    canonicalize_key_wire_with(wire, opts, mut dups.scratch, mut dups.tracker.keys.out)?
+    let end = dups.tracker.keys.len()
+    if end > dups.peak { dups.peak = end }
+    let .Some(new_root) = dup_insert(
+        mut dups.tracker.nodes, dups.tracker.active.root, dups.tracker.keys.view_of(), off, end,
+    ) else {
+        fail err_duplicate_key(key_start)
+    }
+    dups.tracker.active.root = new_root
+}
+
+/// Full-policy iterative skip loop over `slice` (already bounded to `d.limit`). Owns no drop-heavy
+/// state so all error exits share `skip_general_run`'s single drop site. Callers restore `d` on
+/// error.
+@inline(never)
+priv fn skip_general_loop(
+    mut d: Decoder, slice: [u8], parents: [u64], active_rem: Option<u64>,
+    mut frames: FrameStack, mut sorted: SortedTracker, mut sorted_buf: [SortedKey],
+    mut dups: [WireDups],
+) fails { Error } {
+    let opts = d.opts
+    let max_depth = opts.max_depth
+    let req_sorted = opts.require_sorted_keys
+    let track_dups = dups.len() > 0
+    let track_keys = req_sorted || track_dups
+
+    // Under plain options every handed-off definite frame is purely an undeducted item count.
+    let count = if parents.len() < FAST_STACK_CAP { parents.len() } else { FAST_STACK_CAP }
+    for i in 0..count {
+        frame_stack_push(mut frames, ParseFrame {
+            kind: FRAME_ARRAY_DEF, rem: parents[i], ..EMPTY_PARSE_FRAME
+        })
+    }
+    let depth: u64 = 0
+    let cur = EMPTY_PARSE_FRAME
+    if active_rem is .Some(rem) {
+        depth = count + 1
+        cur = ParseFrame { kind: FRAME_ARRAY_DEF, rem, ..EMPTY_PARSE_FRAME }
+    }
+
+    loop {
+        let item_at = d.at
+        let ev = d.next(slice)?
+        if ev is .Break {
+            if depth == 0 || (cur.kind != FRAME_ARRAY_INDEF && cur.kind != FRAME_MAP_INDEF) {
+                fail err_unexpected_break(item_at)
+            }
+            let is_map = cur.kind == FRAME_MAP_INDEF
+            if is_map && cur.expect_val { fail err_odd_map(item_at) }
+            if cur.track_dups && dups.len() > 0 { key_tracker_leave_map(mut dups[0].tracker) }
+            if is_map && req_sorted { sorted_tracker_leave_map(mut sorted, sorted_buf) }
+            depth -= 1
+            if depth == 0 { break }
+            cur = frame_stack_pop(mut frames) ?? EMPTY_PARSE_FRAME
+        } else {
+            if track_keys && depth > 0 && !cur.expect_val
+                && (cur.kind == FRAME_MAP_DEF || cur.kind == FRAME_MAP_INDEF)
+            {
+                if req_sorted { sorted_tracker_begin_key(mut sorted, item_at) }
+                if cur.track_dups && dups.len() > 0 {
+                    key_tracker_begin_key(mut dups[0].tracker, item_at, 0)
+                }
+            }
+            match ev {
+                .Array { len } | .Map { len } => {
+                    if depth >= max_depth { fail err_depth_limit(item_at, max_depth) }
+                    if !(len is .Some(0)) {
+                        let is_map = ev is .Map
+                        let rem = len ?? 0
+                        let kind = if len is .Some {
+                            if is_map { FRAME_MAP_DEF } else { FRAME_ARRAY_DEF }
+                        } else if is_map { FRAME_MAP_INDEF } else { FRAME_ARRAY_INDEF }
+                        // A 1-entry definite map cannot have duplicate keys.
+                        let want_dups = is_map && track_dups && (len is .None || rem > 1)
+                        if depth > 0 { frame_stack_push(mut frames, cur) }
+                        if want_dups && dups.len() > 0 {
+                            key_tracker_enter_map(mut dups[0].tracker)
+                        }
+                        if is_map && req_sorted {
+                            sorted_tracker_enter_map(mut sorted, mut sorted_buf, max_depth)
+                        }
+                        cur = ParseFrame { kind, track_dups: want_dups, rem, ..EMPTY_PARSE_FRAME }
+                        depth += 1
+                        continue
+                    }
+                },
+                .Tag => {
+                    if depth >= max_depth { fail err_depth_limit(item_at, max_depth) }
+                    if depth > 0 { frame_stack_push(mut frames, cur) }
+                    cur = ParseFrame { kind: FRAME_TAG, rem: 1, ..EMPTY_PARSE_FRAME }
+                    depth += 1
+                    continue
+                },
+                .BytesIndef | .TextIndef => {
+                    if depth >= max_depth { fail err_depth_limit(item_at, max_depth) }
+                    d.skip_indef_string(slice, if ev is .BytesIndef { .Bytes } else { .Text })?
+                },
+                _ => {},
+            }
+        }
+
+        // Complete one child of `cur` and unwind finished parent containers and tags.
+        while depth > 0 {
+            if cur.kind == FRAME_ARRAY_DEF || cur.kind == FRAME_TAG {
+                if cur.rem > 1 {
+                    cur.rem -= 1
+                    break
+                }
+            } else if cur.kind == FRAME_ARRAY_INDEF {
+                break
+            } else if !cur.expect_val {
+                let key_end = d.at
+                if req_sorted { sorted_tracker_check(mut sorted, slice, key_end)? }
+                if cur.track_dups && dups.len() > 0 {
+                    record_wire_key(mut dups[0], slice, key_end, opts)?
+                }
+                cur.expect_val = true
+                break
+            } else {
+                cur.expect_val = false
+                if cur.kind == FRAME_MAP_INDEF { break }
+                if cur.rem > 1 {
+                    cur.rem -= 1
+                    break
+                }
+                if cur.track_dups && dups.len() > 0 { key_tracker_leave_map(mut dups[0].tracker) }
+                if req_sorted { sorted_tracker_leave_map(mut sorted, sorted_buf) }
+            }
+            depth -= 1
+            if depth == 0 { break }
+            cur = frame_stack_pop(mut frames) ?? EMPTY_PARSE_FRAME
+        }
+        if depth == 0 { break }
+    }
+}
+
+/// Owns the frame and sorted-key stacks for one `skip_general_loop` call so errors unwind through
+/// a single drop site. Callers must restore `d` on error.
+@inline(never)
+priv fn skip_general_run(
+    mut d: Decoder, slice: [u8], parents: [u64], active_rem: Option<u64>,
+    mut sorted_buf: [SortedKey], mut dups: [WireDups],
+) fails { Error } {
+    let frames = frame_stack_new()
+    let sorted = sorted_tracker_new()
+    skip_general_loop(
+        mut d, slice, parents, active_rem, mut frames, mut sorted, mut sorted_buf, mut dups,
+    )?
+}
+
+@inline(never)
+priv fn skip_sorted(mut d: Decoder, slice: [u8], mut dups: [WireDups]) fails { Error } {
+    let sorted_buf = [EMPTY_SORTED_KEY; 64]
+    skip_general_run(mut d, slice, [], .None, mut sorted_buf, mut dups)?
+}
+
+@inline(never)
+priv fn skip_with_dups(mut d: Decoder, slice: [u8]) -> (u64, u64) fails { Error } {
+    let dups = [WireDups {
+        tracker: key_tracker_new(), scratch: key_canon_scratch_empty(), peak: 0,
+    }]
+    if d.opts.require_sorted_keys {
+        skip_sorted(mut d, slice, mut dups)?
+    } else {
+        let empty_sorted: [SortedKey; 0] = []
+        skip_general_run(mut d, slice, [], .None, mut empty_sorted, mut dups)?
+    }
+    (dups[0].peak, dups[0].tracker.keys.len())
+}
+
+/// Skips one item under full policy options, fast-returning scalars and empty definite containers
+/// before initializing frame or key-tracker storage. Leaves `d` unchanged on error.
+priv fn skip_full(mut d: Decoder, slice: [u8]) -> (u64, u64) fails { Error } {
+    if d.at >= slice.len() { fail err_eof(d.at) }
+    let ib = slice[d.at]
+    let major = ib >> 5
+    let ai = ib & 0x1f
+    let is_scalar = (major <= MAJOR_TEXT || major == MAJOR_SIMPLE) && ai != AI_INDEF
+    let is_empty_container = (major == MAJOR_ARRAY || major == MAJOR_MAP)
+        && ai == 0 && d.opts.max_depth > 0
+    if is_scalar || is_empty_container {
+        let _ = d.next(slice)?
+        return (0, 0)
+    }
+    let saved = d.cursor()
+    let opts = d.opts
+    let track_dups = opts.reject_duplicate_keys
+        && !(opts.require_canonical && !opts.allow_indefinite && opts.require_sorted_keys)
+    let outcome: Result<(u64, u64), Error> = try {
+        if track_dups {
+            skip_with_dups(mut d, slice)?
+        } else {
+            let empty_dups: [WireDups; 0] = []
+            if opts.require_sorted_keys {
+                skip_sorted(mut d, slice, mut empty_dups)?
+            } else {
+                let empty_sorted: [SortedKey; 0] = []
+                skip_general_run(mut d, slice, [], .None, mut empty_sorted, mut empty_dups)?
+            }
+            (0, 0)
+        }
+    }
+    match outcome {
+        .Ok(counts) => counts,
+        .Err(err) => {
+            d.restore(saved)
+            fail err
+        },
+    }
+}
+
+/// Fast zero-allocation skipper for definite-length CBOR items (`depth <= 16`, plain policy).
+/// Hands off in place to `skip_general_run` on an indefinite-length item or a 17th open frame
+/// without re-scanning. Leaves `d` unchanged on error.
+priv fn skip_fast(mut d: Decoder, slice: [u8], on_break: BreakAtLimit) fails { Error } {
+    let n = slice.len()
+    let stack: [u64; 16] = [0; 16]
+    let depth: u64 = 0
+    let cur_rem: u64 = 1
+    let at = d.at
+    let items = d.items
+    let max_items = d.opts.max_items
+    let max_str = d.opts.max_string_bytes
+    let max_depth = d.opts.max_depth
+
+    loop {
+        if at >= n { fail err_eof(at) }
+        if items >= max_items {
+            if on_break is .UnexpectedBreak && slice[at] == BYTE_BREAK {
+                fail err_unexpected_break(at)
+            }
+            fail err_item_limit(at, max_items)
+        }
+        let ib = slice[at]
+        let major = ib >> 5
+        let ai = ib & 0x1f
+        let next_items = items + 1
+
+        if major < MAJOR_SIMPLE {
+            let arg = ai.to_u64()
+            let next = at + 1
+            // Gate AI_INDEF and decode_arg_wide behind ai >= 24 to avoid decode_arg's escaped
+            // Result stack-slot stores on inline arguments (#4864).
+            if ai >= 24 {
+                if ai == AI_INDEF {
+                    if major < MAJOR_BYTES || major > MAJOR_MAP {
+                        fail err_invalid_indef(at, major)
+                    }
+                    if !d.opts.allow_indefinite { fail err_indef_not_allowed(at) }
+                    break
+                }
+                let (wide_arg, wide_next) = decode_arg_wide(slice, at, ai, false)?
+                if wide_next > n { fail err_eof(at) }
+                arg = wide_arg
+                next = wide_next
+            }
+            match major {
+                MAJOR_UNSIGNED | MAJOR_NEGATIVE => at = next,
+                MAJOR_BYTES => {
+                    if arg > max_str { fail err_string_too_large(at, arg, max_str) }
+                    if arg > n - next { fail err_eof(at) }
+                    at = next + arg
+                },
+                MAJOR_TEXT => {
+                    if arg > max_str { fail err_string_too_large(at, arg, max_str) }
+                    if arg > n - next { fail err_eof(at) }
+                    check_utf8_slice(slice, next, arg)?
+                    at = next + arg
+                },
+                MAJOR_ARRAY => {
+                    if arg > n - next { fail err_eof(at) }
+                    if arg > max_items - next_items { fail err_item_limit(at, max_items) }
+                    if depth >= max_depth { fail err_depth_limit(at, max_depth) }
+                    if arg > 0 {
+                        if depth >= FAST_STACK_CAP { break }
+                        stack[depth] = cur_rem
+                        depth += 1
+                        cur_rem = arg
+                        at = next
+                        items = next_items
+                        continue
+                    }
+                    at = next
+                },
+                MAJOR_MAP => {
+                    if arg > ((n - next) >> 1) { fail err_eof(at) }
+                    if arg > ((max_items - next_items) >> 1) { fail err_item_limit(at, max_items) }
+                    if depth >= max_depth { fail err_depth_limit(at, max_depth) }
+                    if arg > 0 {
+                        if depth >= FAST_STACK_CAP { break }
+                        stack[depth] = cur_rem
+                        depth += 1
+                        cur_rem = arg << 1
+                        at = next
+                        items = next_items
+                        continue
+                    }
+                    at = next
+                },
+                _ => {
+                    if depth >= max_depth { fail err_depth_limit(at, max_depth) }
+                    if depth >= FAST_STACK_CAP { break }
+                    stack[depth] = cur_rem
+                    depth += 1
+                    cur_rem = 1
+                    at = next
+                    items = next_items
+                    continue
+                },
+            }
+        } else if ai < 24 {
+            at += 1
+        } else if ai == AI_UINT64 {
+            if n - at < 9 { fail err_eof(at) }
+            at += 9
+        } else if ai == AI_UINT16 {
+            if n - at < 3 { fail err_eof(at) }
+            at += 3
+        } else if ai == AI_UINT32 {
+            if n - at < 5 { fail err_eof(at) }
+            at += 5
+        } else {
+            let (_, next_at) = decode_major7_rare(slice, at, ai, .Any)?
+            at = next_at
+        }
+
+        items = next_items
+        if cur_rem > 1 {
+            cur_rem -= 1
+            continue
+        }
+        loop {
+            if depth == 0 {
+                d.at = at
+                d.items = items
+                return
+            }
+            depth -= 1
+            if depth >= FAST_STACK_CAP { fail err_depth_limit(at, max_depth) }
+            let parent_rem = stack[depth]
+            if parent_rem > 1 {
+                cur_rem = parent_rem - 1
+                break
+            }
+        }
+    }
+
+    let saved = d.cursor()
+    d.at = at
+    d.items = items
+    let empty_sorted: [SortedKey; 0] = []
+    let empty_dups: [WireDups; 0] = []
+    let outcome = if depth == 0 {
+        try skip_general_run(mut d, slice, [], .None, mut empty_sorted, mut empty_dups)
+    } else {
+        let cap = if depth <= FAST_STACK_CAP { depth } else { FAST_STACK_CAP }
+        try skip_general_run(
+            mut d, slice, stack[1..cap], .Some(cur_rem), mut empty_sorted, mut empty_dups,
+        )
+    }
+    if outcome is .Err(err) {
+        d.restore(saved)
+        fail err
+    }
+}
+
+priv fn skip_one(mut d: Decoder, data: [u8], on_break: BreakAtLimit) -> (u64, u64) fails { Error } {
+    let slice = d.bounded_slice(data)
+    if is_plain_policy(d.opts) {
+        skip_fast(mut d, slice, on_break)?
+        return (0, 0)
+    }
+    skip_full(mut d, slice)?
+}
+
+/// Skips and validates one complete item while tracking peak and final canonical duplicate-key
+/// buffer bytes.
+priv fn skip_track_canon(mut d: Decoder, data: [u8]) -> (u64, u64) fails { Error } {
+    skip_one(mut d, data, .UnexpectedBreak)?
+}
+
+/// Skips and fully validates one complete CBOR data item at the current offset, enforcing the
+/// configured `options` (RFC 8949 well-formedness, UTF-8, depth, item count, string size,
+/// canonical forms, and sorted/unique map keys). Uses an inline stack for `depth <= 65` (one
+/// active frame plus 64 saved parent frames), with zero heap allocations unless
+/// `reject_duplicate_keys` is set when `!(require_canonical && !allow_indefinite &&
+/// require_sorted_keys)` (which may allocate on definite maps with 2 or more entries or
+/// indefinite maps).
+pub fn Decoder.skip(mut d: Decoder, data: [u8]) fails { Error } {
+    let _ = skip_track_canon(mut d, data)?
+}
+
+/// Validates one complete CBOR data item without allocating a DOM; when `options.allow_trailing`
+/// is true, bytes after that first item are left unvalidated (though `data.len()` is still checked
+/// against `options.max_bytes`). Zero heap allocations for `depth <= 65` (one active frame plus
+/// 64 saved parent frames) unless `reject_duplicate_keys` is set when `!(require_canonical &&
+/// !allow_indefinite && require_sorted_keys)` (which may allocate on definite maps with 2 or more
+/// entries or indefinite maps).
+@inline(never)
+pub fn validate(data: [u8], options: Options) fails { Error } {
+    let d = Decoder.new(data, options)?
+    let _ = skip_one(mut d, data, .ItemLimit)?
+    d.expect_end()?
+}

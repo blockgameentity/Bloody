@@ -1,0 +1,450 @@
+/// SIMD plain-LF slice scanning, CRLF validation/compaction (`crlf_mask_ok`, `append_plain_crlf_mapped`), and ordered/reordered column projection fast paths.
+namespace bcsv
+
+@inline(always)
+@overflow(wrap)
+priv fn nth_set_bit(mask_in: u64, k1: u64) -> u64 {
+    let m = mask_in
+    let r = k1 - 1u64
+    while r > 0u64 {
+        m = m & (m - 1u64)
+        r -= 1u64
+    }
+    m.trailing_zeros() & 63u64
+}
+
+@derive(Copy)
+priv struct SlicePlainSpan {
+    priv copy_from: u64
+    priv copy_to: u64
+    priv rows: u64
+}
+
+/// Locate the byte span `[copy_from..copy_to]` covering rows `[skip..skip + take)` inside a
+/// quote-free LF-terminated prefix `data[0..end]`; returns `rows: 0u64` on the `end_row == skip` early exit.
+@overflow(wrap)
+priv fn scan_slice_plain_lf(data: [u8], end: u64, skip: u64, take: Option<u64>) -> SlicePlainSpan {
+    let has_cap: bool = take is .Some(_)
+    let end_row: u64 = match take {
+        .None => std.u64.MAX,
+        .Some(n) => if n > std.u64.MAX - skip { std.u64.MAX } else { skip + n },
+    }
+    if has_cap && end_row == skip {
+        return SlicePlainSpan { copy_from: 0u64, copy_to: 0u64, rows: 0u64 }
+    }
+    let copy_from: u64 = if skip == 0u64 { 0u64 } else { end }
+    let copy_to: u64 = end
+    let rows: u64 = 0u64
+    let at: u64 = 0u64
+    let vnl = std.simd.u8x32.splat(10u8)
+    while end - at >= 64u64 {
+        let w = data[at..at + 64u64]
+        let m0 = (std.simd.u8x32.load(w, 0u64) == vnl).bitmask().to_u64()
+        let m1 = (std.simd.u8x32.load(w, 32u64) == vnl).bitmask().to_u64()
+        let nl = m0 | (m1 << 32u64)
+        let cnt = nl.popcount()
+        if cnt > 0u64 {
+            if skip > rows && skip <= rows + cnt {
+                copy_from = at + nth_set_bit(nl, skip - rows) + 1u64
+            }
+            if has_cap && end_row > rows && end_row <= rows + cnt {
+                copy_to = at + nth_set_bit(nl, end_row - rows) + 1u64
+            }
+            rows += cnt
+        }
+        at += 64u64
+    }
+    while at < end {
+        if data[at] == 10u8 {
+            rows += 1u64
+            if rows == skip { copy_from = at + 1u64 }
+            if has_cap && rows == end_row { copy_to = at + 1u64 }
+        }
+        at += 1u64
+    }
+    SlicePlainSpan { copy_from, copy_to, rows }
+}
+
+/// Verify every CR bit in `cr0`/`cr1` immediately precedes an LF in `lf` (or `data[next]`).
+@inline(always)
+@overflow(wrap)
+priv fn crlf_mask_ok(data: [u8], end: u64, next: u64, cr0: u32, cr1: u32, lf: u64) -> bool {
+    let cr_m = cr0.to_u64() | (cr1.to_u64() << 32u64)
+    if ((cr_m & 0x7fff_ffff_ffff_ffffu64) & ~(lf >> 1u64)) != 0u64 { return false }
+    (cr_m >> 63u64) == 0u64 || (next < end && data[next] == 10u8)
+}
+
+/// Append `data[from..to]` (guaranteed CRLF-only by caller) into `out`, stripping every CR
+/// and replacing `delim` with `rep` when `delim != rep`.
+@overflow(wrap)
+priv fn append_plain_crlf_mapped(mut out: Out, data: [u8], from: u64, to: u64, delim: u8, rep: u8) {
+    if to <= from || to > data.len { return }
+    let n: u64 = to - from
+    let base_out: u64 = out.len
+    out.ensure(n)
+    let dst: [u8] = out.b.slice_mut(base_out, base_out + n)
+    let wp: u64 = 0u64
+    let at: u64 = from
+    let map_d: bool = delim != rep
+    let vd = std.simd.u8x32.splat(delim)
+    let vr = std.simd.u8x32.splat(rep)
+    let vcr = std.simd.u8x32.splat(13u8)
+    while to - at >= 64u64 {
+        let w = data[at..at + 64u64]
+        let v0 = std.simd.u8x32.load(w, 0u64)
+        let v1 = std.simd.u8x32.load(w, 32u64)
+        let cr = (v0 == vcr).bitmask().to_u64() | ((v1 == vcr).bitmask().to_u64() << 32u64)
+        let o0 = if map_d { std.simd.u8x32.select(v0 == vd, vr, v0) } else { v0 }
+        let o1 = if map_d { std.simd.u8x32.select(v1 == vd, vr, v1) } else { v1 }
+        std.simd.u8x32.store(o0, mut dst, wp)
+        std.simd.u8x32.store(o1, mut dst, wp + 32u64)
+        if cr == 0u64 {
+            wp += 64u64
+        } else {
+            let r = cr.trailing_zeros() & 63u64
+            if (cr & (cr - 1u64)) == 0u64 {
+                let tail = 63u64 - r
+                if tail >= 32u64 {
+                    let a = std.simd.u8x32.load(dst, wp + r + 1u64)
+                    std.simd.u8x32.store(a, mut dst, wp + r)
+                    std.simd.u8x32.store(o1, mut dst, wp + 31u64)
+                } else if tail >= 16u64 {
+                    let a = std.simd.u8x16.load(dst, wp + r + 1u64)
+                    let b = std.simd.u8x16.load(dst, wp + 48u64)
+                    std.simd.u8x16.store(a, mut dst, wp + r)
+                    std.simd.u8x16.store(b, mut dst, wp + 47u64)
+                } else if tail >= 8u64 {
+                    let a = std.bytes.load_u64_le(dst, wp + r + 1u64)
+                    let b = std.bytes.load_u64_le(dst, wp + 56u64)
+                    std.bytes.store_u64_le_slice(mut dst, wp + r, a)
+                    std.bytes.store_u64_le_slice(mut dst, wp + 55u64, b)
+                } else {
+                    let j = r
+                    while j < 63u64 { dst[wp + j] = dst[wp + j + 1u64]; j += 1u64 }
+                }
+                wp += 63u64
+            } else {
+                let out_p = wp + r
+                let j = r + 1u64
+                while j < 64u64 {
+                    let b = dst[wp + j]
+                    if b != 13u8 { dst[out_p] = b; out_p += 1u64 }
+                    j += 1u64
+                }
+                wp = out_p
+            }
+        }
+        at += 64u64
+    }
+    while at < to {
+        let b = data[at]
+        if b != 13u8 { dst[wp] = if map_d && b == delim { rep } else { b }; wp += 1u64 }
+        at += 1u64
+    }
+    out.len = base_out + wp
+}
+
+/// Advance `(col, fstart)` past `d` and capture target column `target` if it ends in `d`.
+/// Returns `fend + 1` (so `0` means target did not fall in `d`), updating `col`, `fstart`, and `hit_start`.
+@inline(always)
+@overflow(wrap)
+priv fn scan_target_delims(base: u64, d: u64, target: u64, mut col: u64, mut fstart: u64, mut hit_start: u64) -> u64 {
+    let d_cnt = d.popcount()
+    let end_col = col + d_cnt
+    let res: u64 = 0u64
+    if target >= col && target < end_col {
+        let rem_s = target - col
+        let dd = d
+        let hs = fstart
+        while rem_s > 0u64 {
+            hs = base + (dd.trailing_zeros() & 63u64) + 1u64
+            dd = dd & (dd - 1u64)
+            rem_s -= 1u64
+        }
+        hit_start = hs
+        res = base + (dd.trailing_zeros() & 63u64) + 1u64
+    }
+    col = end_col
+    fstart = base + 64u64 - d.leading_zeros()
+    res
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn select_plain_delims(
+    reordered: bool, data: [u8], base: u64, d: u64, delim: u8, cols: [u64], ncols: u64,
+    mut slots: Vec<csv.FieldSpan>, mut dst: [u8], mut pos: u64, dlim: u64, dlim64: u64,
+    mut col: u64, mut fstart: u64, mut emitted: u64, mut want: u64, mut first_empty: bool,
+) -> bool {
+    let end_col = col + d.popcount()
+    if emitted < ncols && want < end_col {
+        let dd = d
+        while dd != 0u64 {
+            let stop = base + (dd.trailing_zeros() & 63u64)
+            dd = dd & (dd - 1u64)
+            if col == want {
+                if !reordered {
+                    let .Some(np) = select_plain_emit_field(mut dst, pos, dlim, dlim64, data, fstart, stop - fstart, delim, emitted, ncols, mut first_empty) else { return false }
+                    pos = np
+                } else {
+                    slots[emitted] = csv.FieldSpan { start: fstart, end: stop, quoting: .Plain }
+                }
+                emitted += 1u64
+                col += 1u64
+                fstart = stop + 1u64
+                if emitted >= ncols { break }
+                want = cols[emitted]
+                if want >= end_col { break }
+            } else {
+                col += 1u64
+                fstart = stop + 1u64
+            }
+        }
+        if dd != 0u64 { fstart = base + 64u64 - dd.leading_zeros() }
+        col = end_col
+    } else {
+        col = end_col
+        fstart = base + 64u64 - d.leading_zeros()
+    }
+    true
+}
+
+@derive(Copy)
+priv struct SelectPlainStep {
+    priv next: u64
+    priv rows: u64
+    priv pos: u64
+}
+
+@cold
+@overflow(wrap)
+priv fn select_plain_emit_field_slow(
+    mut dst: [u8], pos_in: u64, dlim: u64, data: [u8], fstart: u64, flen: u64,
+    delim: u8, emitted: u64, ncols: u64, mut first_empty: bool,
+) -> Option<u64> {
+    let pos = pos_in
+    let pfx: u64 = if emitted > 0u64 { 1u64 } else { 0u64 }
+    let room = dlim - pos
+    if pfx > room || flen > room - pfx { return .None }
+    if emitted > 0u64 { dst[pos] = delim; pos += 1u64 }
+    if ncols == 1u64 && flen == 0u64 { first_empty = true }
+    if flen > 0u64 { pos = copy_into(mut dst, pos, data, fstart, flen) }
+    .Some(pos)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn select_plain_emit_field(
+    mut dst: [u8], pos_in: u64, dlim: u64, dlim64: u64, data: [u8], fstart: u64, flen: u64,
+    delim: u8, emitted: u64, ncols: u64, mut first_empty: bool,
+) -> Option<u64> {
+    if flen <= 32u64 && pos_in <= dlim64 {
+        let pos = pos_in
+        if emitted > 0u64 { dst[pos] = delim; pos += 1u64 }
+        if ncols == 1u64 && flen == 0u64 { first_empty = true }
+        json_copy_wild32(mut dst, pos, data, fstart)
+        return .Some(pos + flen)
+    }
+    select_plain_emit_field_slow(mut dst, pos_in, dlim, data, fstart, flen, delim, emitted, ncols, mut first_empty)
+}
+
+@cold
+@overflow(wrap)
+priv fn select_plain_finish_row_slow(
+    mut dst: [u8], pos_in: u64, dlim: u64, delim: u8, q: u8, emitted: u64, ncols: u64, first_empty: bool,
+) -> Option<u64> {
+    if ncols == 1u64 {
+        if (emitted != 0u64 && !first_empty) || dlim - pos_in < 3u64 { return .None }
+        dst[pos_in] = q; dst[pos_in + 1u64] = q; dst[pos_in + 2u64] = 10u8
+        return .Some(pos_in + 3u64)
+    }
+    let pad: u64 = if emitted == 0u64 { ncols - 1u64 } else { ncols - emitted }
+    if dlim - pos_in < pad + 1u64 { return .None }
+    let p: u64 = 0u64
+    while p < pad { dst[pos_in + p] = delim; p += 1u64 }
+    dst[pos_in + pad] = 10u8
+    .Some(pos_in + pad + 1u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn select_plain_finish_row(
+    mut dst: [u8], pos_in: u64, dlim: u64, delim: u8, q: u8, emitted: u64, ncols: u64, first_empty: bool,
+) -> Option<u64> {
+    if emitted == ncols && !first_empty && pos_in < dlim { dst[pos_in] = 10u8; return .Some(pos_in + 1u64) }
+    select_plain_finish_row_slow(mut dst, pos_in, dlim, delim, q, emitted, ncols, first_empty)
+}
+
+@inline
+@overflow(wrap)
+priv fn select_reordered_emit_row(
+    data: [u8], delim: u8, remap: [u64], slots: Vec<csv.FieldSpan>, next_ui: u64,
+    fast32: bool, mut dst: [u8], pos_in: u64, dlim: u64, dlim64: u64,
+) -> Option<u64> {
+    let pos = pos_in
+    for i in 0..remap.len {
+        let sl = remap[i]
+        if sl < next_ui {
+            let sp = slots[sl]
+            let flen = sp.end - sp.start
+            if fast32 && flen <= 32u64 && pos <= dlim64 {
+                if i > 0u64 { dst[pos] = delim; pos += 1u64 }
+                json_copy_wild32(mut dst, pos, data, sp.start)
+                pos += flen
+            } else {
+                let pfx: u64 = if i > 0u64 { 1u64 } else { 0u64 }
+                let room = dlim - pos
+                if pfx > room || flen > room - pfx { return .None }
+                if i > 0u64 { dst[pos] = delim; pos += 1u64 }
+                if flen > 0u64 { pos = copy_into(mut dst, pos, data, sp.start, flen) }
+            }
+        } else if i > 0u64 {
+            if pos >= dlim { return .None }
+            dst[pos] = delim
+            pos += 1u64
+        }
+    }
+    if pos >= dlim { return .None }
+    dst[pos] = 10u8
+    .Some(pos + 1u64)
+}
+
+@inline
+@overflow(wrap)
+priv fn select_plain_flush_row(
+    reordered: bool, fast32: bool, data: [u8], row_start: u64, nl_pos: u64, fstart: u64,
+    delim: u8, q: u8, strip_cr: bool, target_len: u64, remap: [u64], mut slots: Vec<csv.FieldSpan>,
+    col: u64, emitted_in: u64, want: u64, first_empty_in: bool,
+    mut dst: [u8], pos_in: u64, dlim: u64, dlim64: u64,
+) -> Option<u64> {
+    let pos = pos_in
+    let emitted = emitted_in
+    let first_empty = first_empty_in
+    let rstop = if strip_cr && nl_pos > row_start && data[nl_pos - 1u64] == 13u8 { nl_pos - 1u64 } else { nl_pos }
+    if !reordered {
+        if row_start < rstop && emitted < target_len && col == want {
+            let flen = rstop - fstart
+            let np_opt = if fast32 {
+                select_plain_emit_field(mut dst, pos, dlim, dlim64, data, fstart, flen, delim, emitted, target_len, mut first_empty)
+            } else {
+                select_plain_emit_field_slow(mut dst, pos, dlim, data, fstart, flen, delim, emitted, target_len, mut first_empty)
+            }
+            let .Some(np) = np_opt else { return .None }
+            pos = np
+            emitted += 1u64
+        }
+        select_plain_finish_row(mut dst, pos, dlim, delim, q, emitted, target_len, first_empty)
+    } else {
+        if row_start < rstop && emitted < target_len && col == want {
+            slots[emitted] = csv.FieldSpan { start: fstart, end: rstop, quoting: .Plain }
+            emitted += 1u64
+        }
+        select_reordered_emit_row(data, delim, remap, slots, emitted, fast32, mut dst, pos, dlim, dlim64)
+    }
+}
+
+@overflow(wrap)
+priv fn emit_select_plain_core(
+    reordered: bool, data: [u8], from: u64, end: u64, delim: u8, q: u8, strip_cr: bool,
+    cols: [u64], remap: [u64], mut slots: Vec<csv.FieldSpan>, mut out: Out,
+) -> SelectPlainStep {
+    let target_len: u64 = cols.len
+    let dlim: u64 = out.b.len()
+    let dst: [u8] = out.b.slice_mut(0u64, dlim)
+    let pos: u64 = out.len
+    if target_len == 0u64 || (reordered && remap.len == 0u64) {
+        return SelectPlainStep { next: from, rows: 0u64, pos }
+    }
+    let dlim64: u64 = if dlim >= 64u64 { dlim - 64u64 } else { 0u64 }
+    let end96: u64 = if end >= 96u64 { end - 96u64 } else { 0u64 }
+    let row_start: u64 = from
+    let row_out_start: u64 = pos
+    let fstart: u64 = from
+    let col: u64 = 0u64
+    let emitted: u64 = 0u64
+    let first_empty: bool = false
+    let want: u64 = cols[0u64]
+    let rows: u64 = 0u64
+    let base: u64 = from
+    let vd = std.simd.u8x32.splat(delim)
+    let vnl = std.simd.u8x32.splat(10u8)
+    if end >= 96u64 && dlim >= 64u64 {
+        while base <= end96 {
+            let w = data[base..base + 64u64]
+            let v0 = std.simd.u8x32.load(w, 0u64)
+            let v1 = std.simd.u8x32.load(w, 32u64)
+            let nl = (v0 == vnl).bitmask().to_u64() | ((v1 == vnl).bitmask().to_u64() << 32u64)
+            let d_all = (v0 == vd).bitmask().to_u64() | ((v1 == vd).bitmask().to_u64() << 32u64)
+            while nl != 0u64 {
+                let ebit = nl.trailing_zeros() & 63u64
+                nl = nl & (nl - 1u64)
+                let before = (1u64 << ebit) - 1u64
+                let d = d_all & before
+                d_all = d_all & ~before
+                if d != 0u64 {
+                    if !select_plain_delims(reordered, data, base, d, delim, cols, target_len, mut slots, mut dst, mut pos, dlim, dlim64, mut col, mut fstart, mut emitted, mut want, mut first_empty) {
+                        return SelectPlainStep { next: row_start, rows, pos: row_out_start }
+                    }
+                }
+                let nl_pos = base + ebit
+                let .Some(np) = select_plain_flush_row(reordered, true, data, row_start, nl_pos, fstart, delim, q, strip_cr, target_len, remap, mut slots, col, emitted, want, first_empty, mut dst, pos, dlim, dlim64) else {
+                    return SelectPlainStep { next: row_start, rows, pos: row_out_start }
+                }
+                pos = np; rows += 1u64; row_start = nl_pos + 1u64; row_out_start = pos
+                fstart = row_start; col = 0u64; emitted = 0u64; first_empty = false; want = cols[0u64]
+            }
+            if d_all != 0u64 {
+                if !select_plain_delims(reordered, data, base, d_all, delim, cols, target_len, mut slots, mut dst, mut pos, dlim, dlim64, mut col, mut fstart, mut emitted, mut want, mut first_empty) {
+                    return SelectPlainStep { next: row_start, rows, pos: row_out_start }
+                }
+            }
+            base += 64u64
+        }
+    }
+    while base < end {
+        let b = data[base]
+        if b == delim {
+            if emitted < target_len && col == want {
+                if !reordered {
+                    let .Some(np) = select_plain_emit_field_slow(mut dst, pos, dlim, data, fstart, base - fstart, delim, emitted, target_len, mut first_empty) else {
+                        return SelectPlainStep { next: row_start, rows, pos: row_out_start }
+                    }
+                    pos = np
+                } else {
+                    slots[emitted] = csv.FieldSpan { start: fstart, end: base, quoting: .Plain }
+                }
+                emitted += 1u64
+                if emitted < target_len { want = cols[emitted] }
+            }
+            col += 1u64
+            fstart = base + 1u64
+        } else if b == 10u8 {
+            let .Some(np) = select_plain_flush_row(reordered, false, data, row_start, base, fstart, delim, q, strip_cr, target_len, remap, mut slots, col, emitted, want, first_empty, mut dst, pos, dlim, dlim64) else {
+                return SelectPlainStep { next: row_start, rows, pos: row_out_start }
+            }
+            pos = np; rows += 1u64; row_start = base + 1u64; row_out_start = pos
+            fstart = row_start; col = 0u64; emitted = 0u64; first_empty = false; want = cols[0u64]
+        }
+        base += 1u64
+    }
+    SelectPlainStep { next: row_start, rows, pos: row_out_start }
+}
+
+/// Direct 64-byte `2x u8x32` projection for strictly-increasing `cols` over a plain (quote-free,
+/// LF or CRLF-only) prefix `data[from..end]`, writing straight into `out` with branchless 32-byte
+/// overlapping copies when `flen <= 32` and 64 bytes of spare tail remain.
+priv fn emit_select_plain_ordered_into(
+    data: [u8], from: u64, end: u64, delim: u8, q: u8, strip_cr: bool, cols: [u64], mut out: Out,
+) -> SelectPlainStep {
+    let empty_slots: Vec<csv.FieldSpan> = []
+    emit_select_plain_core(false, data, from, end, delim, q, strip_cr, cols, [], mut empty_slots, mut out)
+}
+
+/// Direct 64-byte `2x u8x32` projection for reordered/repeated `remap` over a plain (quote-free,
+/// LF or CRLF-only) prefix `data[from..end]`, writing straight into `out`.
+priv fn emit_select_plain_reordered_into(
+    data: [u8], from: u64, end: u64, delim: u8, strip_cr: bool, uniq: [u64], remap: [u64],
+    mut slots: Vec<csv.FieldSpan>, mut out: Out,
+) -> SelectPlainStep {
+    emit_select_plain_core(true, data, from, end, delim, 0u8, strip_cr, uniq, remap, mut slots, mut out)
+}

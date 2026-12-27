@@ -1,0 +1,2260 @@
+/// Tests for opt-in runtime lockdep (`std/rt/lockdep.blood`), `*_raw` futex/mutex primitives,
+/// `RtRoot`/`RtTls` ABI reservations, and `2 -> 1 -> 2` `@export` trap-unwind reconciliation.
+namespace std.rt;
+
+priv fn ld_exited(status: i32, want: i32) -> bool {
+    (status & 127i32) == 0i32 && ((status >> 8i32) & 255i32) == want
+}
+
+priv fn ld_cstr(s: str) -> u64 {
+    let (p, n, _): (u64, u64, u64) = rt_str_parts(s);
+    let buf: u64 = rt_alloc_host(n + 1u64);
+    assert buf != 0u64;
+    if n > 0u64 { rt_memcpy(buf, 0u64, p, 0u64, n) }
+    rt_store_u8(buf, n, 0u8);
+    buf
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service LdTestThreadSym {
+    @c_symbol("ld_test_pthread_entry") fn entry() -> std.ffi.CFn<u64>;
+}
+
+/// Shared raw-pthread test worker dispatched on `arg[0]` (`1` lock/unlock and exit, `2` hold
+/// `G_LOCK` briefly, `3` hammer mutexes until `stop != 0`, `4` lock with `POOL_WORKER_BIT` set).
+@c_fn("ld_test_pthread_entry")
+@overflow(wrap)
+priv fn ld_test_pthread_entry(arg: u64) -> u64 {
+    if arg == 0u64 { return 0u64 }
+    let kind: u64 = rt_load_u64(arg, 0u64);
+    let a: u64 = rt_load_u64(arg, 16u64);
+    let b: u64 = rt_load_u64(arg, 24u64);
+    if kind == 1u64 {
+        std.rt.mutex_lock_at(a, b);
+        std.rt.mutex_unlock_at(a, b);
+    } else if kind == 2u64 {
+        assert lockdep_lock_graph(a);
+        std.rt.atomic_store_at<u32>(arg + 8u64, 1u32, std.sync.Ordering.Release);
+        std.rt.wake_all_u32_raw(arg + 8u64);
+        while std.rt.atomic_load_at<u32>(arg + 12u64, std.sync.Ordering.Acquire) == 0u32 {
+            std.rt.park_u32_raw(arg + 12u64, 0u32);
+        }
+        lockdep_unlock_graph(a);
+    } else if kind == 3u64 {
+        let sa: u64 = a;
+        let oa: u64 = a + 8u64;
+        let sb: u64 = b;
+        let ob: u64 = b + 8u64;
+        let signaled: bool = false;
+        while std.rt.atomic_load_at<u32>(arg + 12u64, std.sync.Ordering.Acquire) == 0u32 {
+            std.rt.mutex_lock_at(sa, oa);
+            std.rt.mutex_lock_at(sb, ob);
+            std.rt.mutex_unlock_at(sb, ob);
+            std.rt.mutex_unlock_at(sa, oa);
+            if !signaled {
+                signaled = true;
+                std.rt.atomic_store_at<u32>(arg + 8u64, 1u32, std.sync.Ordering.Release);
+                std.rt.wake_all_u32_raw(arg + 8u64);
+            }
+        }
+    } else if kind == 4u64 {
+        let saved: u64 = tls_get(TLS_FLAGS);
+        tls_set(TLS_FLAGS, saved | POOL_WORKER_BIT);
+        std.rt.mutex_lock_at(a, b);
+        std.rt.mutex_unlock_at(a, b);
+        tls_set(TLS_FLAGS, saved);
+    } else if kind == 5u64 {
+        // Attempt to acquire a slot (saturates when table is full or G_KEY_OK == 0 on foreign
+        // thread), record resulting TLS_LOCKDEP into arg[8], then retire `a` if `a != 0`.
+        let ts: u64 = lockdep_before_lock(b, 0u64);
+        if ts != 0u64 {
+            lockdep_after_acquire(ts, b, 0u64);
+            lockdep_on_unlock(b);
+        }
+        rt_store_u64(arg, 8u64, tls_get(TLS_LOCKDEP));
+        if a != 0u64 {
+            assert lockdep_maybe_retire();
+            lockdep_retire_if_ready(a);
+        }
+    } else if kind == 6u64 {
+        // Contend on `a`'s graph lock `b` times, verifying ownership and same-thread re-entry
+        // rejection while incrementing the shared non-atomic u64 at `arg[8]`.
+        let counter_at: u64 = rt_load_u64(arg, 8u64);
+        let me: u64 = lockdep_os_tid();
+        let i: u64 = 0u64;
+        while i < b {
+            assert lockdep_lock_graph(a);
+            assert std.rt.atomic_load_at<u64>(a + G_LOCK_OWNER, std.sync.Ordering.Relaxed) == me;
+            assert !lockdep_lock_graph(a);
+            rt_store_u64(counter_at, 0u64, rt_load_u64(counter_at, 0u64) + 1u64);
+            lockdep_unlock_graph(a);
+            i = i + 1u64;
+        }
+    }
+    0u64
+}
+
+priv fn ld_spawn_thread(arg: u64) -> u64 {
+    if false { let _ = ld_test_pthread_entry(0u64) }
+    let entry: u64 = std.ffi.CFn.raw(provide { LdTestThreadSym } { LdTestThreadSym.entry() });
+    let tid: u64 = 0u64;
+    let rc: i32 = provide { ThreadSys } { ThreadSys.create(mut tid, std.Option.None, thread_ptr(entry), thread_ptr(arg)) };
+    assert rc == 0i32;
+    tid
+}
+
+priv fn ld_join_thread(tid: u64) {
+    let rc: i32 = provide { ThreadSys } { ThreadSys.join(thread_ptr(tid), std.Option.None) };
+    assert rc == 0i32;
+}
+
+priv fn ld_wait_ready(addr: u64) {
+    while std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) == 0u32 {
+        std.rt.park_u32_raw(addr, 0u32);
+    }
+}
+
+/// Clears transient lockdep hook state while preserving `LD_HOOK_ATFORK_REG` (since POSIX
+/// `pthread_atfork` registrations stay installed for the lifetime of the forked child process).
+priv fn child_reset_lockdep_hooks() {
+    lockdep_hooks_clear(LD_HOOK_ATFORK_REG ^ 0xFFFF_FFFFu32);
+}
+
+/// Resets `ROOT_LOCKDEP_STATE` / graph pointers / `TLS_LOCKDEP` in a forked child process.
+priv fn child_reset_lockdep() {
+    child_reset_lockdep_hooks();
+    std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_GRAPH_LO), 0u32, std.sync.Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_GRAPH_HI), 0u32, std.sync.Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), LD_STATE_UNSET, std.sync.Ordering.Release);
+    tls_set(TLS_LOCKDEP, 0u64);
+}
+
+/// Installs a fresh, isolated `LockdepGraph` in a forked single-threaded child process via the
+/// real [[lockdep_ensure_graph]] path (registering TLS destructor key and atfork hooks once).
+priv fn child_enable_lockdep(mode: LockdepMode) -> u64 {
+    let pending: u32 = match mode {
+        LockdepMode.Strict => LD_STATE_PENDING_STRICT,
+        LockdepMode.On => LD_STATE_PENDING_ON,
+        LockdepMode.Off => LD_STATE_OFF,
+    };
+    child_reset_lockdep_hooks();
+    std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_GRAPH_LO), 0u32, std.sync.Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_GRAPH_HI), 0u32, std.sync.Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), pending, std.sync.Ordering.Release);
+    tls_set(TLS_LOCKDEP, 0u64);
+    let g: u64 = lockdep_ensure_graph();
+    assert (mode is LockdepMode.Off) || g != 0u64;
+    g
+}
+
+priv fn child_lock_pair(first: view std.sync.Mutex<u64>, second: view std.sync.Mutex<u64>) {
+    first.with(|mut _a: u64| -> () {
+        second.with(|mut _b: u64| -> () { () })
+    })
+}
+
+priv fn child_inc_one(m: view std.sync.Mutex<u64>) {
+    m.with(|mut v: u64| -> () { v = v + 1u64 })
+}
+
+priv fn child_inc_pair(b: view std.sync.Mutex<u64>, c: view std.sync.Mutex<u64>) {
+    b.with(|mut vb: u64| -> () {
+        vb = vb + 1u64;
+        child_inc_one(c)
+    })
+}
+
+priv fn child_lock_triple(a: view std.sync.Mutex<u64>, b: view std.sync.Mutex<u64>, c: view std.sync.Mutex<u64>) {
+    a.with(|mut va: u64| -> () {
+        va = va + 1u64;
+        child_inc_pair(b, c)
+    })
+}
+
+priv fn child_lock_then_try(first: view std.sync.Mutex<u64>, second: view std.sync.Mutex<u64>) -> bool {
+    first.with(|mut _v1: u64| -> bool {
+        second.try_with(|mut v2: u64| -> u64 { v2 }) is Option.Some
+    })
+}
+
+priv fn child_try_then_lock(first: view std.sync.Mutex<u64>, second: view std.sync.Mutex<u64>) {
+    let _ = first.try_with(|mut _v1: u64| -> () {
+        second.with(|mut _v2: u64| -> () { () })
+    });
+}
+
+priv fn child_same_order_body() {
+    let _ = child_enable_lockdep(LockdepMode.Strict);
+    assert lockdep_active() && lockdep_strict();
+    assert lockdep_mapped_bytes() == LOCKDEP_GRAPH_BYTES;
+    let a: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0u64);
+    let b: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0u64);
+    let c: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0u64);
+    let i: u64 = 0u64;
+    while i < 200u64 {
+        child_lock_triple(a, b, c);
+        i = i + 1u64;
+    }
+    // try_lock(a) while holding b must NOT record blocking inversion b -> a (succeeding or failing).
+    let ok_try: bool = child_lock_then_try(b, a);
+    let busy_try: bool = child_lock_then_try(a, a);
+    let va: u64 = std.sync.Mutex.into_inner<u64>(move a);
+    let vb: u64 = std.sync.Mutex.into_inner<u64>(move b);
+    let vc: u64 = std.sync.Mutex.into_inner<u64>(move c);
+    assert va == 200u64 && vb == 200u64 && vc == 200u64;
+    assert ok_try && !busy_try;
+
+    // Non-LIFO hand-over-hand unlock drains held stack cleanly.
+    let sa: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32);
+    let oa: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64);
+    let sb: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32);
+    let ob: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64);
+    let saa: u64 = std.rt.atomic_addr<u32>(sa);
+    let oaa: u64 = std.rt.atomic_addr<u64>(oa);
+    let sba: u64 = std.rt.atomic_addr<u32>(sb);
+    let oba: u64 = std.rt.atomic_addr<u64>(ob);
+    std.rt.mutex_lock_at(saa, oaa);
+    std.rt.mutex_lock_at(sba, oba);
+    std.rt.mutex_unlock_at(saa, oaa);
+    std.rt.mutex_unlock_at(sba, oba);
+    let ts: u64 = tls_get(TLS_LOCKDEP);
+    let held: u32 = ld_u32(ts, TS_HELD_LEN);
+    let _ = std.sync.Atomic.into_inner<u32>(move sa);
+    let _ = std.sync.Atomic.into_inner<u64>(move oa);
+    let _ = std.sync.Atomic.into_inner<u32>(move sb);
+    let _ = std.sync.Atomic.into_inner<u64>(move ob);
+    assert held == 0u32;
+}
+
+priv fn child_try_lock_invert_body() {
+    let _ = child_enable_lockdep(LockdepMode.On);
+    let a: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(1u64);
+    let b: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(2u64);
+    child_lock_pair(a, b);
+    child_try_then_lock(b, a);
+    let _ = std.sync.Mutex.into_inner<u64>(move a);
+    let _ = std.sync.Mutex.into_inner<u64>(move b);
+}
+
+priv fn sim_mutex_unwind(depth: u64) {
+    let new_depth: u64 = if depth > 0u64 { depth - 1u64 } else { 0u64 };
+    tls_set(std.sync.TLS_EXPORT_DEPTH, new_depth);
+    if depth > 0u64 {
+        let ts: u64 = tls_get(TLS_LOCKDEP);
+        if ts > LOCKDEP_TLS_OFF {
+            rt_store_u64(ts, LOCKDEP_TS_UNWIND_EPOCH, rt_load_u64(ts, LOCKDEP_TS_UNWIND_EPOCH) + 1u64);
+            let cur_min: u64 = rt_load_u64(ts, LOCKDEP_TS_UNWIND_MIN_DEPTH);
+            if new_depth < cur_min {
+                rt_store_u64(ts, LOCKDEP_TS_UNWIND_MIN_DEPTH, new_depth);
+            }
+        }
+    }
+}
+
+priv fn ts_has_held(ts: u64, addr: u64) -> bool {
+    let n: u32 = ld_u32(ts, TS_HELD_LEN);
+    let i: u32 = 0u32;
+    while i < n {
+        if rt_load_u64(held_ptr(ts, i), HELD_ADDR) == addr { return true }
+        i = i + 1u32;
+    }
+    false
+}
+
+test "lockdep ABI layout: RtRoot 1024 B, RtTls 512 B, TLS_LOCKDEP word 30, graph <= 8 MiB" {
+    assert std.mem.size_of<RtRoot>() == 1024u64;
+    assert std.mem.size_of<RtTls>() == 512u64;
+    assert TLS_LOCKDEP == 240u64 && TLS_LOCKDEP / 8u64 == 30u64;
+    assert ROOT_LOCKDEP_STATE == ROOT_GLIBC_ONCE + 4u64 && ROOT_LOCKDEP_STATE == 4u64;
+    assert ROOT_LOCKDEP_HOOKS == ROOT_SAN_ONCE + 4u64 && ROOT_LOCKDEP_HOOKS == 12u64;
+    assert ROOT_LOCKDEP_GRAPH_LO == ROOT_TRIM_STATE + 4u64 && ROOT_LOCKDEP_GRAPH_LO == 20u64;
+    assert ROOT_LOCKDEP_GRAPH_HI == ROOT_LIBLLVM_TARGETS + 4u64 && ROOT_LOCKDEP_GRAPH_HI == 44u64;
+    assert LOCKDEP_TLS_OFF == 1u64;
+    assert LOCKDEP_TS_UNWIND_EPOCH == 0u64 && LOCKDEP_TS_UNWIND_MIN_DEPTH == 8u64;
+    assert LOCKDEP_MAX_NODES == 16384u32 && LOCKDEP_NODE_SLOTS == 16385u32;
+    assert LOCKDEP_MAX_EDGES == 65536u32 && LOCKDEP_EDGE_SLOTS == 65537u32;
+    assert G_NEXT_MUTEX_ID == 96u64 && G_NEXT_MUTEX_ID + 4u64 <= G_HASH_OFF;
+    assert G_LOCK_OWNER == 104u64 && G_LOCK_OWNER % 8u64 == 0u64 && G_LOCK_OWNER + 8u64 <= G_HASH_OFF;
+    assert G_HASH_OFF + LOCKDEP_NODE_BUCKETS.to_u64() * 4u64 <= G_NODES_OFF;
+    assert G_NODES_OFF % 16u64 == 0u64 && G_EDGES_OFF % 8u64 == 0u64;
+    assert G_NODES_OFF + LOCKDEP_NODE_SLOTS.to_u64() * 16u64 <= G_EDGES_OFF;
+    assert G_EDGES_OFF + LOCKDEP_EDGE_SLOTS.to_u64() * EDGE_STRIDE <= G_BFS_VISIT_OFF;
+    assert G_BFS_VISIT_OFF + LOCKDEP_NODE_SLOTS.to_u64() * 4u64 <= G_BFS_QUEUE_OFF;
+    assert G_BFS_QUEUE_OFF + LOCKDEP_NODE_SLOTS.to_u64() * 4u64 <= G_BFS_PARENT_OFF;
+    assert G_BFS_PARENT_OFF + LOCKDEP_NODE_SLOTS.to_u64() * 4u64 <= G_REPORT_OFF;
+    assert G_REPORT_OFF + LOCKDEP_REPORT_BYTES <= G_TLS_OFF;
+    assert G_TLS_OFF + LOCKDEP_MAX_THREADS.to_u64() * LOCKDEP_TLS_BYTES == LOCKDEP_GRAPH_BYTES;
+    assert LOCKDEP_GRAPH_BYTES <= 8u64 * 1024u64 * 1024u64;
+    assert TS_FORK_GEN + 8u64 <= TS_HELD_OFF;
+    assert TS_HELD_OFF + LOCKDEP_MAX_HELD.to_u64() * 32u64 <= TS_CACHE_OFF;
+    assert TS_CACHE_OFF + LOCKDEP_CACHE_SLOTS * CACHE_STRIDE <= LOCKDEP_TLS_BYTES;
+}
+
+test "lockdep env parser handles unset, 0, 1, strict, invalid, and WinKey casing" {
+    assert lockdep_parse_env(0u64, EnvCase.Exact) is LockdepMode.Off;
+    let env: u64 = rt_alloc_host(24u64);
+    assert env != 0u64;
+    defer rt_free_host(env);
+    let e_other: u64 = ld_cstr("FOO=bar");
+    let e_zero: u64 = ld_cstr("BLOOD_RT_LOCKDEP=0");
+    let e_bad: u64 = ld_cstr("BLOOD_RT_LOCKDEP=yes");
+    let e_one: u64 = ld_cstr("BLOOD_RT_LOCKDEP=1");
+    let e_strict: u64 = ld_cstr("BLOOD_RT_LOCKDEP=strict");
+    let e_lower: u64 = ld_cstr("blood_rt_lockdep=1");
+    defer {
+        rt_free_host(e_other);
+        rt_free_host(e_zero);
+        rt_free_host(e_bad);
+        rt_free_host(e_one);
+        rt_free_host(e_strict);
+        rt_free_host(e_lower);
+    }
+    rt_store_u64(env, 0u64, e_other);
+    rt_store_u64(env, 8u64, 0u64);
+    assert lockdep_parse_env(env, EnvCase.Exact) is LockdepMode.Off;
+
+    rt_store_u64(env, 8u64, e_zero);
+    rt_store_u64(env, 16u64, 0u64);
+    assert lockdep_parse_env(env, EnvCase.Exact) is LockdepMode.Off;
+
+    rt_store_u64(env, 8u64, e_bad);
+    assert lockdep_parse_env(env, EnvCase.Exact) is LockdepMode.Off;
+
+    rt_store_u64(env, 8u64, e_one);
+    assert lockdep_parse_env(env, EnvCase.Exact) is LockdepMode.On;
+
+    rt_store_u64(env, 8u64, e_strict);
+    assert lockdep_parse_env(env, EnvCase.Exact) is LockdepMode.Strict;
+
+    rt_store_u64(env, 8u64, e_lower);
+    assert lockdep_parse_env(env, EnvCase.Exact) is LockdepMode.Off;
+    assert lockdep_parse_env(env, EnvCase.WinKey) is LockdepMode.On;
+}
+
+test "raw futex and raw mutex primitives lock, unlock, wake, and time out without hooking" {
+    let word: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32);
+    let wa: u64 = std.rt.atomic_addr<u32>(word);
+    // Mismatched expected value returns immediately.
+    std.rt.park_u32_raw(wa, 99u32);
+    std.rt.park_u32_timeout_raw(wa, 99u32, 10_000_000u64);
+    std.rt.wake_one_u32_raw(wa);
+    std.rt.wake_all_u32_raw(wa);
+    // Matching expected value with 0 timeout returns immediately; short timeout expires cleanly.
+    std.rt.park_u32_timeout_raw(wa, 0u32, 0u64);
+    std.rt.park_u32_timeout_raw(wa, 0u32, 1_000_000u64);
+
+    // Raw mutex acquire/release leaves word unlocked (0).
+    std.rt.mutex_lock_raw(wa);
+    let locked_st: u32 = std.sync.Atomic.load(word, std.sync.Ordering.Acquire);
+    std.rt.mutex_unlock_raw(wa);
+    let unlocked_st: u32 = std.sync.Atomic.into_inner<u32>(move word);
+    assert locked_st == std.sync.MUTEX_LOCKED && unlocked_st == std.sync.MUTEX_UNLOCKED;
+}
+
+test "lockdep disabled by default maps 0 B and honors BLOOD_RT_LOCKDEP env when set" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    let env_mode: LockdepMode = lockdep_parse_env(rt_state_get(STATE_ENVIRON), EnvCase.Exact);
+    if env_mode is LockdepMode.Off {
+        provide { std.os.Libc, std.test.TrapChild } {
+            let (status, msg): (i32, str) = std.test.child_report(|| {
+                std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), LD_STATE_UNSET, std.sync.Ordering.Release);
+                std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_GRAPH_LO), 0u32, std.sync.Ordering.Relaxed);
+                std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_GRAPH_HI), 0u32, std.sync.Ordering.Relaxed);
+                tls_set(TLS_LOCKDEP, 0u64);
+                let a: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(1u64);
+                let b: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(2u64);
+                child_lock_pair(a, b);
+                child_lock_pair(b, a);
+                let _ = std.sync.Mutex.into_inner<u64>(move a);
+                let _ = std.sync.Mutex.into_inner<u64>(move b);
+                assert !lockdep_active();
+                assert !lockdep_strict();
+                assert lockdep_mapped_bytes() == 0u64;
+                assert tls_get(TLS_LOCKDEP) == LOCKDEP_TLS_OFF;
+            })?;
+            assert ld_exited(status, 0i32) && msg.len() == 0u64;
+        }
+    } else {
+        let want_strict: bool = env_mode is LockdepMode.Strict;
+        provide { std.os.Libc, std.test.TrapChild } {
+            let (status, msg): (i32, str) = std.test.child_report(|| {
+                std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), LD_STATE_UNSET, std.sync.Ordering.Release);
+                std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_GRAPH_LO), 0u32, std.sync.Ordering.Relaxed);
+                std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_GRAPH_HI), 0u32, std.sync.Ordering.Relaxed);
+                tls_set(TLS_LOCKDEP, 0u64);
+                let a: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(1u64);
+                let b: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(2u64);
+                child_lock_pair(a, b);
+                let _ = std.sync.Mutex.into_inner<u64>(move a);
+                let _ = std.sync.Mutex.into_inner<u64>(move b);
+                assert lockdep_active();
+                assert lockdep_strict() == want_strict;
+                assert lockdep_mapped_bytes() == LOCKDEP_GRAPH_BYTES;
+                assert tls_get(TLS_LOCKDEP) > LOCKDEP_TLS_OFF;
+            })?;
+            assert ld_exited(status, 0i32) && msg.len() == 0u64;
+        }
+    }
+}
+
+test "lockdep detects 2-lock AB-BA inversion with TRAP_DEADLOCK and cycle report" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| {
+            let _ = child_enable_lockdep(LockdepMode.On);
+            let a: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(1u64);
+            let b: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(2u64);
+            child_lock_pair(a, b);
+            child_lock_pair(b, a);
+            let _ = std.sync.Mutex.into_inner<u64>(move a);
+            let _ = std.sync.Mutex.into_inner<u64>(move b);
+        })?;
+        assert ld_exited(status, 101i32);
+        assert msg.contains("blood lockdep: lock-order inversion");
+        assert msg.contains("cycle (2 edges)");
+        assert msg.contains("blood trap:");
+        assert msg.contains("deadlock");
+        assert msg.contains(" at ");
+    }
+}
+
+test "lockdep detects 3-lock A-B-C-A cycle with TRAP_DEADLOCK" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| {
+            let _ = child_enable_lockdep(LockdepMode.On);
+            let a: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(1u64);
+            let b: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(2u64);
+            let c: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(3u64);
+            child_lock_pair(a, b);
+            child_lock_pair(b, c);
+            child_lock_pair(c, a);
+            let _ = std.sync.Mutex.into_inner<u64>(move a);
+            let _ = std.sync.Mutex.into_inner<u64>(move b);
+            let _ = std.sync.Mutex.into_inner<u64>(move c);
+        })?;
+        assert ld_exited(status, 101i32);
+        assert msg.contains("cycle (3 edges)");
+        assert msg.contains("deadlock");
+    }
+}
+
+test "lockdep allows repeated same-order acquires, try_lock without inversion, and non-LIFO unlocks" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| { child_same_order_body() })?;
+        assert ld_exited(status, 0i32) && msg.len() == 0u64;
+    }
+}
+
+test "lockdep catches blocking lock(a) after successful try_lock(b) when a -> b exists" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| { child_try_lock_invert_body() })?;
+        assert ld_exited(status, 101i32) && msg.contains("deadlock");
+    }
+}
+
+test "lockdep retire clears stale ordering across address reuse and reclaims nodes/edges" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| {
+            let g: u64 = child_enable_lockdep(LockdepMode.On);
+            let a: u64 = 0x10000u64;
+            let b: u64 = 0x20000u64;
+            let i: u64 = 0u64;
+            while i < 100u64 {
+                let ts1: u64 = lockdep_before_lock(a, std.dbg_site());
+                lockdep_after_acquire(ts1, a, std.dbg_site());
+                let ts2: u64 = lockdep_before_lock(b, std.dbg_site());
+                lockdep_after_acquire(ts2, b, std.dbg_site());
+                lockdep_on_unlock(b);
+                lockdep_on_unlock(a);
+                lockdep_retire_if_ready(a);
+                // Reversed order must succeed after retiring `a`.
+                let ts3: u64 = lockdep_before_lock(b, std.dbg_site());
+                lockdep_after_acquire(ts3, b, std.dbg_site());
+                let ts4: u64 = lockdep_before_lock(a, std.dbg_site());
+                lockdep_after_acquire(ts4, a, std.dbg_site());
+                lockdep_on_unlock(a);
+                lockdep_on_unlock(b);
+                lockdep_retire_if_ready(b);
+                i = i + 1u64;
+            }
+            lockdep_retire_if_ready(a);
+            assert ld_u32(g, G_NODE_LIVE) == 0u32;
+            assert ld_u32(g, G_NODE_BUMP) <= 4u32;
+            assert ld_u32(g, G_EDGE_BUMP) <= 4u32;
+            let m: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(7u64);
+            let v: u64 = m.with(|mut x: u64| -> u64 { x = x + 1u64; x });
+            let out: u64 = std.sync.Mutex.into_inner<u64>(move m);
+            assert v == 8u64 && out == 8u64;
+        })?;
+        assert ld_exited(status, 0i32) && msg.len() == 0u64;
+    }
+}
+
+test "lockdep reconciles stale held locks across @export unwind depth 2 -> 1 -> 2" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| {
+            let _ = child_enable_lockdep(LockdepMode.On);
+            let a: u64 = 0x11000u64;
+            let b: u64 = 0x22000u64;
+            let c: u64 = 0x33000u64;
+            let d: u64 = 0x44000u64;
+            tls_set(std.sync.TLS_EXPORT_DEPTH, 0u64);
+            let t0: u64 = lockdep_before_lock(a, 0u64);
+            lockdep_after_acquire(t0, a, 0u64);
+
+            tls_set(std.sync.TLS_EXPORT_DEPTH, 1u64);
+            let t1: u64 = lockdep_before_lock(b, 0u64);
+            lockdep_after_acquire(t1, b, 0u64);
+
+            tls_set(std.sync.TLS_EXPORT_DEPTH, 2u64);
+            let t2: u64 = lockdep_before_lock(c, 0u64);
+            lockdep_after_acquire(t2, c, 0u64);
+            assert ld_u32(t0, TS_HELD_LEN) == 3u32;
+
+            // Trap unwinds depth 2 -> 1, then outer frame re-enters depth 2 before touching any mutex.
+            sim_mutex_unwind(2u64);
+            tls_set(std.sync.TLS_EXPORT_DEPTH, 2u64);
+
+            // Acquiring `d` at depth 2 must drop stale `c` while keeping `a` (0) and `b` (1).
+            let t3: u64 = lockdep_before_lock(d, 0u64);
+            lockdep_after_acquire(t3, d, 0u64);
+            assert ld_u32(t0, TS_HELD_LEN) == 3u32;
+            assert ts_has_held(t0, a) && ts_has_held(t0, b) && ts_has_held(t0, d) && !ts_has_held(t0, c);
+            assert rt_load_u64(t0, LOCKDEP_TS_UNWIND_MIN_DEPTH) == std.u64.MAX;
+
+            // Unlocking stale `c` is a harmless no-op; releasing remaining locks leaves 0 held.
+            lockdep_on_unlock(c);
+            lockdep_on_unlock(d);
+            lockdep_on_unlock(b);
+            lockdep_on_unlock(a);
+            assert ld_u32(t0, TS_HELD_LEN) == 0u32;
+            tls_set(std.sync.TLS_EXPORT_DEPTH, 0u64);
+        })?;
+        assert ld_exited(status, 0i32) && msg.len() == 0u64;
+    }
+}
+
+test "lockdep thread_exit reuses slot and saturation emits a single warning without crashing" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| {
+            let g: u64 = child_enable_lockdep(LockdepMode.On);
+            let ts1: u64 = lockdep_before_lock(0x51000u64, 0u64);
+            assert ts1 > LOCKDEP_TLS_OFF && ld_u32(g, G_TLS_BUMP) == 1u32 && ld_u32(g, G_TLS_LIVE) == 1u32;
+            lockdep_thread_exit();
+            assert tls_get(TLS_LOCKDEP) == LOCKDEP_TLS_OFF && ld_u32(g, G_TLS_LIVE) == 0u32;
+            tls_set(TLS_LOCKDEP, 0u64);
+            let ts2: u64 = lockdep_before_lock(0x51000u64, 0u64);
+            assert ts2 == ts1 && ld_u32(g, G_TLS_BUMP) == 1u32 && ld_u32(g, G_TLS_LIVE) == 1u32;
+
+            // Index 0 is reserved, so slot 16384 is still usable and the next node saturates once.
+            st_u32(g, G_NODE_BUMP, LOCKDEP_MAX_NODES);
+            st_u32(g, G_NODE_FREE, 0u32);
+            let last_node: u32 = graph_intern_node(g, 0x50000u64);
+            assert last_node == LOCKDEP_MAX_NODES && graph_intern_node(g, 0x50008u64) == 0u32;
+            lockdep_after_acquire(ts2, 0x51000u64, 0u64);
+            let _ = lockdep_before_lock(0x52000u64, 0u64);
+            let _ = lockdep_before_lock(0x53000u64, 0u64);
+            lockdep_on_unlock(0x51000u64);
+        })?;
+        assert ld_exited(status, 0i32);
+        assert std.text.count(msg, "node table saturated") == 1u64;
+    }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| {
+            let g: u64 = child_enable_lockdep(LockdepMode.On);
+            st_u32(g, G_EDGE_BUMP, LOCKDEP_MAX_EDGES);
+            st_u32(g, G_EDGE_FREE, 0u32);
+            let last_edge: u32 = graph_alloc_edge(g);
+            assert last_edge == LOCKDEP_MAX_EDGES && graph_alloc_edge(g) == 0u32;
+            let ts: u64 = lockdep_before_lock(0x61000u64, 0u64);
+            lockdep_after_acquire(ts, 0x61000u64, 0u64);
+            let _ = lockdep_before_lock(0x62000u64, 0u64);
+            let _ = lockdep_before_lock(0x63000u64, 0u64);
+            lockdep_on_unlock(0x61000u64);
+        })?;
+        assert ld_exited(status, 0i32);
+        assert std.text.count(msg, "edge table saturated") == 1u64;
+    }
+}
+
+priv fn shared_lock_pair(first: view std.sync.Shared<std.sync.Mutex<u64>>, second: view std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    let prev_depth: u64 = tls_get(std.sync.TLS_EXPORT_DEPTH);
+    tls_set(std.sync.TLS_EXPORT_DEPTH, if prev_depth == 0u64 { 1u64 } else { prev_depth });
+    let sa: u64 = std.sync.Shared.with_mutex<u64, u64>(first, |mut _a: u64| -> u64 {
+        std.sync.Shared.with_mutex<u64, u64>(second, |mut _b: u64| -> u64 {
+            let head: u64 = tls_get(std.sync.TLS_HELD_MUTEX);
+            if head != 0u64 { rt_load_u64(head, 8u64) } else { 0u64 }
+        })
+    });
+    tls_set(std.sync.TLS_EXPORT_DEPTH, prev_depth);
+    sa
+}
+
+priv fn child_shared_reuse_body() {
+    let g: u64 = child_enable_lockdep(LockdepMode.On);
+    let anchor: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64);
+    let reused: u64 = 0u64;
+    let unwrap_ok: bool = true;
+    let i: u64 = 0u64;
+    while i < 240u64 {
+        let s1: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(1u64);
+        let p1: u64 = std.rt.shared_mutex_raw_ptr<u64>(s1);
+        let _ = shared_lock_pair(anchor, s1);
+        let mode: u64 = i % 3u64;
+        if mode == 0u64 {
+            std.sync.Shared.release_mutex<u64>(move s1);
+        } else if mode == 1u64 {
+            std.sync.Shared.release_mutex_with<u64>(move s1, |move _v: u64| -> () { () });
+        } else {
+            let res: std.Result<u64, std.sync.Shared<std.sync.Mutex<u64>>> = std.sync.Shared.try_unwrap_mutex<u64>(move s1);
+            match move res {
+                std.Result.Ok { value } => { if value != 1u64 { unwrap_ok = false } },
+                std.Result.Err { error } => {
+                    std.sync.Shared.release_mutex<u64>(move error);
+                    unwrap_ok = false;
+                }
+            }
+        }
+        let s2: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(2u64);
+        let p2: u64 = std.rt.shared_mutex_raw_ptr<u64>(s2);
+        if p2 == p1 { reused = reused + 1u64 }
+        // Reverse order on a freshly allocated (and slab-reused) box must never false-positive.
+        let _ = shared_lock_pair(s2, anchor);
+        std.sync.Shared.release_mutex<u64>(move s2);
+        i = i + 1u64;
+    }
+    let no_reuse_san: bool = (rt_sanitize_flags() & (CACHE_GUARD_ON | CACHE_NOCACHE_ON)) != 0u64;
+    std.sync.Shared.release_mutex<u64>(move anchor);
+    assert unwrap_ok;
+    assert no_reuse_san || reused > 0u64;
+    assert ld_u32(g, G_NODE_LIVE) == 0u32;
+}
+
+priv fn child_shared_poison_body() {
+    let g: u64 = child_enable_lockdep(LockdepMode.On);
+    let anchor: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64);
+    let s1: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(11u64);
+    let sa1: u64 = shared_lock_pair(anchor, s1);
+    let n1_before: u32 = ld_u32(g, G_NODE_LIVE);
+    // Simulate @__blood_mutex_unwind poisoning state directly without calling lockdep_retire_if_ready.
+    if sa1 != 0u64 { std.rt.atomic_store_at<u32>(sa1, std.sync.MUTEX_POISONED, std.sync.Ordering.Release) }
+    let n1_poisoned: u32 = ld_u32(g, G_NODE_LIVE);
+    std.sync.Shared.release_mutex<u64>(move s1);
+    let n1_after: u32 = ld_u32(g, G_NODE_LIVE);
+
+    let s2: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(22u64);
+    let sa2: u64 = shared_lock_pair(anchor, s2);
+    let n2_before: u32 = ld_u32(g, G_NODE_LIVE);
+    if sa2 != 0u64 { std.rt.atomic_store_at<u32>(sa2, std.sync.MUTEX_POISONED, std.sync.Ordering.Release) }
+    std.sync.Shared.release_mutex_with<u64>(move s2, |move _v: u64| -> () { () });
+    let n2_after: u32 = ld_u32(g, G_NODE_LIVE);
+
+    std.sync.Shared.release_mutex<u64>(move anchor);
+    assert sa1 != 0u64 && n1_before == 2u32 && n1_poisoned == 2u32 && n1_after == 1u32;
+    assert sa2 != 0u64 && n2_before == 2u32 && n2_after == 1u32;
+    assert ld_u32(g, G_NODE_LIVE) == 0u32;
+}
+
+test "lockdep retires in-place Shared<Mutex> state on slab reuse and poisoned-box release" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| { child_shared_reuse_body() })?;
+        assert ld_exited(status, 0i32) && msg.len() == 0u64;
+    }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| { child_shared_poison_body() })?;
+        assert ld_exited(status, 0i32) && msg.len() == 0u64;
+    }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, _msg): (i32, str) = std.test.child_report(|| {
+            let _ = child_enable_lockdep(LockdepMode.On);
+            let anchor: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64);
+            let s: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(33u64);
+            let sa: u64 = shared_lock_pair(anchor, s);
+            if sa != 0u64 { std.rt.atomic_store_at<u32>(sa, std.sync.MUTEX_POISONED, std.sync.Ordering.Release) }
+            std.sync.Shared.release_mutex<u64>(move anchor);
+            let res: std.Result<u64, std.sync.Shared<std.sync.Mutex<u64>>> = std.sync.Shared.try_unwrap_mutex<u64>(move s);
+            match move res {
+                std.Result.Ok { value: _ } => (),
+                std.Result.Err { error } => std.sync.Shared.release_mutex<u64>(move error),
+            }
+        })?;
+        assert ld_exited(status, 101i32);
+    }
+}
+
+test "lockdep reclaims TLS slots automatically across > 512 exited pthreads" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| {
+            let g: u64 = child_enable_lockdep(LockdepMode.On);
+            let mem: u64 = rt_alloc_host(48u64);
+            assert mem != 0u64;
+            rt_store_u64(mem, 0u64, 1u64);
+            rt_store_u64(mem, 8u64, 0u64);
+            rt_store_u64(mem, 16u64, mem + 32u64);
+            rt_store_u64(mem, 24u64, mem + 40u64);
+            rt_store_u64(mem, 32u64, 0u64);
+            rt_store_u64(mem, 40u64, 0u64);
+            let i: u32 = 0u32;
+            while i < LOCKDEP_MAX_THREADS + 88u32 {
+                let tid: u64 = ld_spawn_thread(mem);
+                ld_join_thread(tid);
+                i = i + 1u32;
+            }
+            assert ld_u32(g, G_TLS_LIVE) == 0u32;
+            assert ld_u32(g, G_TLS_BUMP) <= 4u32;
+            rt_free_host(mem);
+        })?;
+        assert ld_exited(status, 0i32) && msg.len() == 0u64;
+    }
+}
+
+priv fn child_startup_capture_worker(env_entry: str, want_strict: bool) {
+    child_reset_lockdep();
+    let env: u64 = rt_alloc_host(16u64);
+    assert env != 0u64;
+    let s: u64 = ld_cstr(env_entry);
+    rt_store_u64(env, 0u64, s);
+    rt_store_u64(env, 8u64, 0u64);
+    let reg: bool = lockdep_capture_env(env);
+    assert reg;
+    lockdep_register_atfork();
+    let want_pending: u32 = if want_strict { LD_STATE_PENDING_STRICT } else { LD_STATE_PENDING_ON };
+    assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == want_pending;
+    assert !lockdep_active() && lockdep_mapped_bytes() == 0u64;
+    // First lock happens on a worker thread with POOL_WORKER_BIT set after startup capture.
+    let mem: u64 = rt_alloc_host(48u64);
+    assert mem != 0u64;
+    rt_store_u64(mem, 0u64, 4u64);
+    rt_store_u64(mem, 8u64, 0u64);
+    rt_store_u64(mem, 16u64, mem + 32u64);
+    rt_store_u64(mem, 24u64, mem + 40u64);
+    rt_store_u64(mem, 32u64, 0u64);
+    rt_store_u64(mem, 40u64, 0u64);
+    let tid: u64 = ld_spawn_thread(mem);
+    ld_join_thread(tid);
+    assert lockdep_active() && lockdep_strict() == want_strict;
+    assert lockdep_mapped_bytes() == LOCKDEP_GRAPH_BYTES;
+    rt_free_host(mem);
+    rt_free_host(s);
+    rt_free_host(env);
+}
+
+test "lockdep startup capture stays 0 B until worker-thread first lock, silent on unavailable/unset, warns on map fail" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| { child_startup_capture_worker("BLOOD_RT_LOCKDEP=1", false) })?;
+        assert ld_exited(status, 0i32) && msg.len() == 0u64;
+    }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| { child_startup_capture_worker("BLOOD_RT_LOCKDEP=strict", true) })?;
+        assert ld_exited(status, 0i32) && msg.len() == 0u64;
+    }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| {
+            child_reset_lockdep();
+            let saved: u64 = tls_get(TLS_FLAGS);
+            tls_set(TLS_FLAGS, saved | POOL_WORKER_BIT);
+            let ts: u64 = lockdep_before_lock(0x71000u64, 0u64);
+            tls_set(TLS_FLAGS, saved);
+            assert ts == 0u64 && !lockdep_active();
+            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_OFF;
+            assert tls_get(TLS_LOCKDEP) == LOCKDEP_TLS_OFF;
+        })?;
+        assert ld_exited(status, 0i32) && msg.len() == 0u64;
+    }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| {
+            child_reset_lockdep();
+            let reg: bool = lockdep_capture_env(0u64);
+            assert !reg;
+            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_OFF;
+            let ts: u64 = lockdep_before_lock(0x71004u64, 0u64);
+            assert ts == 0u64 && !lockdep_active() && tls_get(TLS_LOCKDEP) == LOCKDEP_TLS_OFF;
+        })?;
+        assert ld_exited(status, 0i32) && msg.len() == 0u64;
+    }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| {
+            child_reset_lockdep();
+            lockdep_handle_map_failure(root_at(ROOT_LOCKDEP_STATE), LockdepMode.On);
+            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_OFF;
+        })?;
+        assert ld_exited(status, 0i32) && msg.contains("lockdep disabled");
+    }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| {
+            child_reset_lockdep();
+            lockdep_handle_map_failure(root_at(ROOT_LOCKDEP_STATE), LockdepMode.Strict);
+        })?;
+        assert ld_exited(status, 101i32) && msg.contains("BLOOD_RT_LOCKDEP=strict");
+    }
+}
+
+priv fn child_fork_under_glock_body() {
+    let g: u64 = child_enable_lockdep(LockdepMode.On);
+    let arg: u64 = rt_alloc_host(32u64);
+    assert arg != 0u64;
+    rt_store_u64(arg, 0u64, 2u64);
+    rt_store_u64(arg, 8u64, 0u64);
+    rt_store_u64(arg, 16u64, g);
+    rt_store_u64(arg, 24u64, 0u64);
+    let tid: u64 = ld_spawn_thread(arg);
+    ld_wait_ready(arg + 8u64);
+    // Fork while the worker holds g + G_LOCK until woken post-fork; child-only atfork never waits.
+    let (st, msg): (i32, str) = provide { std.os.Libc, std.test.TrapChild } {
+        try {
+            std.test.child_report(|| {
+                assert lockdep_active();
+                assert tls_get(TLS_LOCKDEP) == 0u64;
+                assert ld_u32(g, G_LOCK) == 0u32 && std.rt.atomic_load_at<u64>(g + G_LOCK_OWNER, std.sync.Ordering.Acquire) == 0u64 && ld_u32(g, G_TLS_LIVE) == 0u32;
+                let a: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(1u64);
+                let b: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(2u64);
+                child_lock_pair(a, b);
+                let _ = std.sync.Mutex.into_inner<u64>(move a);
+                let _ = std.sync.Mutex.into_inner<u64>(move b);
+                assert ld_u32(g, G_TLS_LIVE) == 1u32;
+            })?
+        } catch { std.os.Errno { .. } => (-1i32, "fork failed") }
+    };
+    std.rt.atomic_store_at<u32>(arg + 12u64, 1u32, std.sync.Ordering.Release);
+    std.rt.wake_all_u32_raw(arg + 12u64);
+    ld_join_thread(tid);
+    rt_free_host(arg);
+    assert ld_exited(st, 0i32) && msg.len() == 0u64;
+}
+
+priv fn child_fork_concurrent_locks_body() {
+    let g: u64 = child_enable_lockdep(LockdepMode.On);
+    let mem: u64 = rt_alloc_host(64u64);
+    assert mem != 0u64;
+    rt_store_u64(mem, 0u64, 3u64);
+    rt_store_u64(mem, 8u64, 0u64);
+    rt_store_u64(mem, 16u64, mem + 32u64);
+    rt_store_u64(mem, 24u64, mem + 48u64);
+    rt_store_u64(mem, 32u64, 0u64);
+    rt_store_u64(mem, 40u64, 0u64);
+    rt_store_u64(mem, 48u64, 0u64);
+    rt_store_u64(mem, 56u64, 0u64);
+    // Parent records 0x81000 -> 0x82000 and keeps 0x81000 held across fork.
+    let tp: u64 = lockdep_before_lock(0x81000u64, 0u64);
+    lockdep_after_acquire(tp, 0x81000u64, 0u64);
+    let tp2: u64 = lockdep_before_lock(0x82000u64, 0u64);
+    lockdep_after_acquire(tp2, 0x82000u64, 0u64);
+    lockdep_on_unlock(0x82000u64);
+    let tid: u64 = ld_spawn_thread(mem);
+    ld_wait_ready(mem + 8u64);
+    let (st, msg): (i32, str) = provide { std.os.Libc, std.test.TrapChild } {
+        try {
+            std.test.child_report(|| {
+                // Child hook preserves the surviving thread's slot in place without writing TLS.
+                assert lockdep_active() && tls_get(TLS_LOCKDEP) == tp && ld_u32(tp, TS_HELD_LEN) == 0u32 && ld_u32(g, G_TLS_LIVE) == 1u32;
+                // A freshly spawned child thread must receive a distinct slot (no aliasing with tp).
+                let cmem: u64 = rt_alloc_host(48u64);
+                assert cmem != 0u64;
+                rt_store_u64(cmem, 0u64, 5u64);
+                rt_store_u64(cmem, 8u64, 0u64);
+                rt_store_u64(cmem, 16u64, 0u64);
+                rt_store_u64(cmem, 24u64, 0x83000u64);
+                let ctid: u64 = ld_spawn_thread(cmem);
+                ld_join_thread(ctid);
+                let peer_ts: u64 = rt_load_u64(cmem, 8u64);
+                rt_free_host(cmem);
+                assert peer_ts > LOCKDEP_TLS_OFF && peer_ts != tp && ld_u32(g, G_TLS_LIVE) == 1u32;
+                // Parent's 0x81000 hold and 0x81000 -> 0x82000 edge are both cleared in the child.
+                let tc1: u64 = lockdep_before_lock(0x82000u64, 0u64);
+                assert tc1 == tp && ld_u32(tc1, TS_HELD_LEN) == 0u32;
+                lockdep_after_acquire(tc1, 0x82000u64, 0u64);
+                let tc2: u64 = lockdep_before_lock(0x81000u64, 0u64);
+                lockdep_after_acquire(tc2, 0x81000u64, 0u64);
+                lockdep_on_unlock(0x81000u64);
+                lockdep_on_unlock(0x82000u64);
+            })?
+        } catch { std.os.Errno { .. } => (-1i32, "fork failed") }
+    };
+    std.rt.atomic_store_at<u32>(mem + 12u64, 1u32, std.sync.Ordering.Release);
+    ld_join_thread(tid);
+    // Parent still has its 0x81000 hold intact after fork.
+    assert ld_u32(tp, TS_HELD_LEN) == 1u32;
+    lockdep_on_unlock(0x81000u64);
+    rt_free_host(mem);
+    assert ld_exited(st, 0i32) && msg.len() == 0u64;
+}
+
+test "lockdep fork safety: child does not deadlock when parent worker holds G_LOCK or locks concurrently" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| { child_fork_under_glock_body() })?;
+        assert ld_exited(status, 0i32) && msg.len() == 0u64;
+    }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| { child_fork_concurrent_locks_body() })?;
+        assert ld_exited(status, 0i32) && msg.len() == 0u64;
+    }
+}
+
+test "lockdep skips mutex_lock_no_hint_at cycle check while TLS_UNWIND_TRAP_CODE is non-zero" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| {
+            let _ = child_enable_lockdep(LockdepMode.On);
+            let mem: u64 = rt_alloc_host(32u64);
+            assert mem != 0u64;
+            rt_store_u64(mem, 0u64, 0u64);
+            rt_store_u64(mem, 8u64, 0u64);
+            rt_store_u64(mem, 16u64, 0u64);
+            rt_store_u64(mem, 24u64, 0u64);
+            let sa: u64 = mem;
+            let oa: u64 = mem + 8u64;
+            let sb: u64 = mem + 16u64;
+            let ob: u64 = mem + 24u64;
+            std.rt.mutex_lock_at(sa, oa);
+            std.rt.mutex_lock_at(sb, ob);
+            std.rt.mutex_unlock_at(sb, ob);
+            std.rt.mutex_unlock_at(sa, oa);
+            tls_set(TLS_UNWIND_TRAP_CODE, 1u64);
+            std.rt.mutex_lock_at(sb, ob);
+            std.rt.mutex_lock_no_hint_at(sa, oa);
+            std.rt.mutex_unlock_at(sa, oa);
+            std.rt.mutex_unlock_at(sb, ob);
+            tls_set(TLS_UNWIND_TRAP_CODE, 0u64);
+            rt_free_host(mem);
+        })?;
+        assert ld_exited(status, 0i32) && msg.len() == 0u64;
+    }
+}
+
+priv fn ld_zero_buf(bytes: u64) -> u64 {
+    let p: u64 = rt_alloc_host(bytes);
+    assert p != 0u64;
+    let i: u64 = 0u64;
+    while i < bytes {
+        rt_store_u64(p, i, 0u64);
+        i = i + 8u64;
+    }
+    p
+}
+
+priv fn child_unwind_skips_try_lock_and_unlock_body() {
+    let page: u64 = ld_zero_buf(POOL_PAGE_BYTES);
+    let meta: u64 = ld_zero_buf(SMETA_BYTES);
+    let live: u64 = ld_zero_buf(8u64);
+    let cancel: u64 = ld_zero_buf(8u64);
+    let node: u64 = ld_zero_buf(24u64);
+    let mem: u64 = ld_zero_buf(64u64);
+    let sa: u64 = mem;
+    let oa: u64 = mem + 8u64;
+    let outer_s: u64 = mem + 16u64;
+    let outer_o: u64 = mem + 24u64;
+    let inner_s: u64 = mem + 32u64;
+    let inner_o: u64 = mem + 40u64;
+    let after_s: u64 = mem + 48u64;
+    let after_o: u64 = mem + 56u64;
+    let inj_s: u64 = page + INJ_LOCK_OFF;
+    let inj_o: u64 = page + INJ_OWNER_OFF;
+    let sm_s: u64 = page + SCOPE_META_LOCK_OFF;
+    let saved_scope: u64 = rt_state_get(STATE_ACTIVE_SCOPE);
+    let saved_depth: u64 = tls_get(std.sync.TLS_EXPORT_DEPTH);
+
+    // Register a live tracked scope before enabling lockdep so sub-case 1 starts with TLS_LOCKDEP == 0.
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 1u64);
+    scope_meta_register_at(page, meta, live, cancel, 0u64);
+    pool_scope_link(node, cancel, live);
+    assert (std.rt.atomic_load_at<u64>(live, std.sync.Ordering.Acquire) & LIVE_META_BIT) != 0u64;
+
+    let g: u64 = child_enable_lockdep(LockdepMode.On);
+    assert tls_get(TLS_LOCKDEP) == 0u64 && ld_u32(g, G_TLS_LIVE) == 0u32;
+
+    // 1. Uninitialized thread under active lockdep: hold G_LOCK across unwind so any entry into
+    // lockdep_init_thread or lockdep_ensure_id_key would deadlock.
+    let next_id0: u32 = ld_u32(g, G_NEXT_MUTEX_ID);
+    let peer_owner: u64 = if lockdep_os_tid() == 1u64 { 2u64 } else { 1u64 };
+    std.rt.atomic_store_at<u64>(g + G_LOCK_OWNER, peer_owner, std.sync.Ordering.Release);
+    tls_set(TLS_UNWIND_TRAP_CODE, TRAP_STEP_BUDGET_EXCEEDED.to_u64());
+    sim_mutex_unwind(1u64);
+    assert std.rt.mutex_try_lock_at(sa, oa);
+    std.rt.mutex_unlock_at(sa, oa);
+    assert unwind_try_lock(inj_s, inj_o, pool_tid());
+    std.rt.mutex_unlock_at(inj_s, inj_o);
+    let mu1: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(7u64);
+    let r1: std.Option<u64> = mu1.try_with(|mut v: u64| -> u64 { v = v + 1u64; v });
+    let r1_ok: bool = r1 is std.Option.Some { value } && value == 8u64;
+    let mu1_val: u64 = std.sync.Mutex.into_inner<u64>(move mu1);
+    assert r1_ok && mu1_val == 8u64;
+    scope_unwind_with(saved_scope, page);
+    assert tls_get(TLS_LOCKDEP) == 0u64 && ld_u32(g, G_TLS_LIVE) == 0u32;
+    assert ld_u32(g, G_NEXT_MUTEX_ID) == next_id0 && std.rt.atomic_load_at<u64>(g + G_LOCK_OWNER, std.sync.Ordering.Acquire) == peer_owner && ld_u32(g, G_LOCK) == 0u32;
+    assert std.rt.atomic_load_at<u32>(sa, std.sync.Ordering.Acquire) == 0u32;
+    assert std.rt.atomic_load_at<u32>(inj_s, std.sync.Ordering.Acquire) == 0u32;
+    assert std.rt.atomic_load_at<u32>(sm_s, std.sync.Ordering.Acquire) == 0u32;
+    assert (std.rt.atomic_load_at<u64>(live, std.sync.Ordering.Acquire) & LIVE_META_BIT) == 0u64;
+    assert std.rt.atomic_load_at<u64>(cancel, std.sync.Ordering.Acquire) == 1u64;
+    assert rt_state_get(STATE_ACTIVE_SCOPE) == saved_scope;
+    tls_set(TLS_UNWIND_TRAP_CODE, 0u64);
+    std.rt.atomic_store_at<u64>(g + G_LOCK_OWNER, 0u64, std.sync.Ordering.Release);
+
+    // 2. Active thread with an outer depth-0 lock, inner depth-1 locks (including INJ_LOCK_OFF), and
+    // a live tracked scope: unwind skips lockdep completely (TS_SEEN_EPOCH / MIN_DEPTH unchanged,
+    // G_LOCK held untouched), then the next budgeted mutex call reconciles depth > 0 entries while
+    // keeping the outer depth-0 lock intact.
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 0u64);
+    std.rt.mutex_lock_at(outer_s, outer_o);
+    let ts: u64 = tls_get(TLS_LOCKDEP);
+    assert ts > LOCKDEP_TLS_OFF && ld_u32(ts, TS_HELD_LEN) == 1u32;
+
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 1u64);
+    rt_store_u64(live, 0u64, 0u64);
+    rt_store_u64(cancel, 0u64, 0u64);
+    let mi: u64 = 0u64;
+    while mi < SMETA_BYTES {
+        rt_store_u64(meta, mi, 0u64);
+        mi = mi + 8u64;
+    }
+    scope_meta_register_at(page, meta, live, cancel, 0u64);
+    pool_scope_link(node, cancel, live);
+    std.rt.mutex_lock_at(inner_s, inner_o);
+    std.rt.mutex_lock_no_hint_at(inj_s, inj_o);
+    assert ld_u32(ts, TS_HELD_LEN) == 3u32;
+    let next_id1: u32 = ld_u32(g, G_NEXT_MUTEX_ID);
+
+    tls_set(TLS_UNWIND_TRAP_CODE, TRAP_STEP_BUDGET_EXCEEDED.to_u64());
+    sim_mutex_unwind(1u64);
+    let ep1: u64 = rt_load_u64(ts, LOCKDEP_TS_UNWIND_EPOCH);
+    let seen1: u64 = rt_load_u64(ts, TS_SEEN_EPOCH);
+    assert ep1 != seen1 && rt_load_u64(ts, LOCKDEP_TS_UNWIND_MIN_DEPTH) == 0u64;
+    std.rt.atomic_store_at<u64>(g + G_LOCK_OWNER, peer_owner, std.sync.Ordering.Release);
+    scope_unwind_with(saved_scope, page);
+    assert std.rt.mutex_try_lock_at(sa, oa);
+    std.rt.mutex_unlock_at(sa, oa);
+    let mu2: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(19u64);
+    let r2: std.Option<u64> = mu2.try_with(|mut v: u64| -> u64 { v = v + 1u64; v });
+    let r2_ok: bool = r2 is std.Option.Some { value } && value == 20u64;
+    let mu2_val: u64 = std.sync.Mutex.into_inner<u64>(move mu2);
+    assert r2_ok && mu2_val == 20u64;
+    std.rt.mutex_unlock_at(inner_s, inner_o);
+    std.rt.mutex_unlock_at(inner_s, inner_o);
+    assert rt_load_u64(ts, TS_SEEN_EPOCH) == seen1;
+    assert rt_load_u64(ts, LOCKDEP_TS_UNWIND_MIN_DEPTH) == 0u64;
+    assert ld_u32(ts, TS_HELD_LEN) == 3u32 && ld_u32(g, G_NEXT_MUTEX_ID) == next_id1;
+    assert std.rt.atomic_load_at<u32>(inj_s, std.sync.Ordering.Acquire) == 0u32;
+    assert std.rt.atomic_load_at<u32>(sm_s, std.sync.Ordering.Acquire) == 0u32;
+    assert std.rt.atomic_load_at<u32>(inner_s, std.sync.Ordering.Acquire) == 0u32;
+    assert std.rt.atomic_load_at<u32>(sa, std.sync.Ordering.Acquire) == 0u32;
+    assert (std.rt.atomic_load_at<u64>(live, std.sync.Ordering.Acquire) & LIVE_META_BIT) == 0u64;
+    assert std.rt.atomic_load_at<u64>(g + G_LOCK_OWNER, std.sync.Ordering.Acquire) == peer_owner && ld_u32(g, G_LOCK) == 0u32;
+    std.rt.atomic_store_at<u64>(g + G_LOCK_OWNER, 0u64, std.sync.Ordering.Release);
+    tls_set(TLS_UNWIND_TRAP_CODE, 0u64);
+
+    // Re-enter depth 1 before the next budgeted mutex call; min(min_depth, live_depth) == 0 must
+    // still drop inner and INJ_LOCK_OFF while retaining outer.
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 1u64);
+    assert ld_test_budgeted_mutex_inc(41u64) == 42u64;
+    assert rt_load_u64(ts, TS_SEEN_EPOCH) == ep1;
+    assert rt_load_u64(ts, LOCKDEP_TS_UNWIND_MIN_DEPTH) == std.u64.MAX;
+    assert ld_u32(ts, TS_HELD_LEN) == 1u32 && ts_has_held(ts, outer_s);
+    assert !ts_has_held(ts, inner_s) && !ts_has_held(ts, inj_s) && !ts_has_held(ts, sm_s) && !ts_has_held(ts, sa);
+    // Acquiring `after` and then `after -> inner` verifies no phantom `inner -> after` edge exists.
+    std.rt.mutex_lock_at(after_s, after_o);
+    std.rt.mutex_unlock_at(after_s, after_o);
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 0u64);
+    std.rt.mutex_unlock_at(outer_s, outer_o);
+    assert ld_u32(ts, TS_HELD_LEN) == 0u32;
+    std.rt.mutex_lock_at(after_s, after_o);
+    std.rt.mutex_lock_at(inner_s, inner_o);
+    std.rt.mutex_unlock_at(inner_s, inner_o);
+    std.rt.mutex_unlock_at(after_s, after_o);
+    lockdep_forbid_waker_under_lock(LOCKDEP_WAKER_WAKE, 0u64);
+
+    // 3. Outer-depth runtime lock released by unwind_recover_self_locks during a nested rt_try_run
+    // trap (depth 2 -> 1, e.g. pool_inject_on / pool_rescue_start): the outer caller's
+    // matching mutex_unlock_at sees MUTEX_UNLOCKED and must still pop its depth-1 lockdep entry.
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 1u64);
+    std.rt.mutex_lock_no_hint_at(inj_s, inj_o);
+    assert ld_u32(ts, TS_HELD_LEN) == 1u32 && ts_has_held(ts, inj_s);
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 2u64);
+    tls_set(TLS_UNWIND_TRAP_CODE, TRAP_STEP_BUDGET_EXCEEDED.to_u64());
+    sim_mutex_unwind(2u64);
+    let seen2: u64 = rt_load_u64(ts, TS_SEEN_EPOCH);
+    unwind_recover_self_locks(page, pool_tid());
+    assert std.rt.atomic_load_at<u32>(inj_s, std.sync.Ordering.Acquire) == 0u32;
+    assert ld_u32(ts, TS_HELD_LEN) == 1u32 && rt_load_u64(ts, TS_SEEN_EPOCH) == seen2;
+    tls_set(TLS_UNWIND_TRAP_CODE, 0u64);
+    std.rt.mutex_unlock_at(inj_s, inj_o);
+    assert ld_u32(ts, TS_HELD_LEN) == 0u32 && !ts_has_held(ts, inj_s);
+    lockdep_forbid_waker_under_lock(LOCKDEP_WAKER_WAKE, 0u64);
+
+    tls_set(std.sync.TLS_EXPORT_DEPTH, saved_depth);
+    rt_free_host(mem);
+    rt_free_host(node);
+    rt_free_host(cancel);
+    rt_free_host(live);
+    rt_free_host(meta);
+    rt_free_host(page);
+}
+
+test "lockdep skips try_lock and unlock notify during scope unwind and reconciles cleanly" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| { child_unwind_skips_try_lock_and_unlock_body() })?;
+        assert ld_exited(status, 0i32) && msg.len() == 0u64;
+    }
+}
+
+priv struct LdWrappedMutex { pad: u64, mu: std.sync.Mutex<u64> }
+
+priv fn ld_drop_wrapped(move w: LdWrappedMutex) {
+    let LdWrappedMutex { pad: _, mu } = move w;
+    let _ = std.sync.Mutex.into_inner<u64>(move mu);
+}
+
+priv fn child_embedded_and_channel_retire_body() {
+    let g: u64 = child_enable_lockdep(LockdepMode.On);
+    let anchor: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0u64);
+    let reused: u64 = 0u64;
+    let live_ok: bool = true;
+    let unwrap_ok: bool = true;
+    let i: u64 = 0u64;
+    while i < 120u64 {
+        let s1: std.sync.Shared<LdWrappedMutex> = std.sync.Shared.new<LdWrappedMutex>(
+            move LdWrappedMutex { pad: i, mu: std.sync.Mutex.new<u64>(1u64) },
+        );
+        let p1: u64 = std.rt.shared_raw_ptr<LdWrappedMutex>(s1);
+        std.sync.Shared.with<LdWrappedMutex, ()>(s1, |w: LdWrappedMutex| -> () { child_lock_pair(anchor, w.mu) });
+        if (i & 1u64) == 0u64 {
+            std.sync.Shared.release_with<LdWrappedMutex>(move s1, |move w: LdWrappedMutex| -> () { ld_drop_wrapped(move w) });
+        } else {
+            let res: std.Result<LdWrappedMutex, std.sync.Shared<LdWrappedMutex>> = std.sync.Shared.try_unwrap<LdWrappedMutex>(move s1);
+            match move res {
+                std.Result.Ok { value } => ld_drop_wrapped(move value),
+                std.Result.Err { error } => {
+                    std.sync.Shared.release_with<LdWrappedMutex>(move error, |move w: LdWrappedMutex| -> () { ld_drop_wrapped(move w) });
+                    unwrap_ok = false;
+                }
+            }
+        }
+        if ld_u32(g, G_NODE_LIVE) != 1u32 { live_ok = false }
+        let s2: std.sync.Shared<LdWrappedMutex> = std.sync.Shared.new<LdWrappedMutex>(
+            move LdWrappedMutex { pad: i + 1000u64, mu: std.sync.Mutex.new<u64>(2u64) },
+        );
+        if std.rt.shared_raw_ptr<LdWrappedMutex>(s2) == p1 { reused = reused + 1u64 }
+        std.sync.Shared.with<LdWrappedMutex, ()>(s2, |w: LdWrappedMutex| -> () { child_lock_pair(w.mu, anchor) });
+        std.sync.Shared.release_with<LdWrappedMutex>(move s2, |move w: LdWrappedMutex| -> () { ld_drop_wrapped(move w) });
+        if ld_u32(g, G_NODE_LIVE) != 1u32 { live_ok = false }
+        i = i + 1u64;
+    }
+    let j: u64 = 0u64;
+    while j < 64u64 {
+        let ch: std.sync.Channel<u64> = std.sync.Channel.unbounded<u64>();
+        anchor.with(|mut _a: u64| -> () {
+            let _ = ch.try_send(j);
+        });
+        let _ = std.sync.Channel.into_vec<u64>(move ch);
+        if ld_u32(g, G_NODE_LIVE) != 1u32 { live_ok = false }
+        j = j + 1u64;
+    }
+    let no_reuse_san: bool = (rt_sanitize_flags() & (CACHE_GUARD_ON | CACHE_NOCACHE_ON)) != 0u64;
+    let _ = std.sync.Mutex.into_inner<u64>(move anchor);
+    assert live_ok && unwrap_ok && (no_reuse_san || reused > 0u64);
+    assert ld_u32(g, G_NODE_LIVE) == 0u32;
+}
+
+test "lockdep retires embedded Shared<Wrapper> mutexes, moved inline Mutexes, and ChanCell mutexes" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| { child_embedded_and_channel_retire_body() })?;
+        assert ld_exited(status, 0i32) && msg.len() == 0u64;
+    }
+    // Moving an inline Mutex preserves its lockdep identity (and retires on into_inner).
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| {
+            let g: u64 = child_enable_lockdep(LockdepMode.On);
+            let a: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(1u64);
+            let b: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(2u64);
+            child_lock_pair(a, b);
+            let b_moved: std.sync.Mutex<u64> = move b;
+            child_lock_pair(a, b_moved);
+            let live_mid: u32 = ld_u32(g, G_NODE_LIVE);
+            let _ = std.sync.Mutex.into_inner<u64>(move b_moved);
+            let _ = std.sync.Mutex.into_inner<u64>(move a);
+            assert live_mid == 2u32 && ld_u32(g, G_NODE_LIVE) == 0u32;
+        })?;
+        assert ld_exited(status, 0i32) && msg.len() == 0u64;
+    }
+}
+
+test "lockdep saturated thread still retires shared mutexes and failed TLS key bind does not leak slots" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| {
+            let g: u64 = child_enable_lockdep(LockdepMode.On);
+            let t1: u64 = lockdep_before_lock(0x91000u64, 0u64);
+            lockdep_after_acquire(t1, 0x91000u64, 0u64);
+            let t2: u64 = lockdep_before_lock(0x92000u64, 0u64);
+            lockdep_after_acquire(t2, 0x92000u64, 0u64);
+            lockdep_on_unlock(0x92000u64);
+            lockdep_on_unlock(0x91000u64);
+            assert ld_u32(g, G_NODE_LIVE) == 2u32;
+            // Simulate a saturated 512-slot table; 513th thread must still retire 0x92000.
+            let saved_bump: u32 = ld_u32(g, G_TLS_BUMP);
+            let saved_free: u32 = ld_u32(g, G_TLS_FREE);
+            st_u32(g, G_TLS_BUMP, LOCKDEP_MAX_THREADS);
+            st_u32(g, G_TLS_FREE, LOCKDEP_NO_TLS);
+            let arg: u64 = rt_alloc_host(32u64);
+            assert arg != 0u64;
+            rt_store_u64(arg, 0u64, 5u64);
+            rt_store_u64(arg, 8u64, 0u64);
+            rt_store_u64(arg, 16u64, 0x92000u64);
+            rt_store_u64(arg, 24u64, 0x93000u64);
+            let tid: u64 = ld_spawn_thread(arg);
+            ld_join_thread(tid);
+            assert rt_load_u64(arg, 8u64) == LOCKDEP_TLS_OFF;
+            assert ld_u32(g, G_NODE_LIVE) == 1u32;
+            st_u32(g, G_TLS_BUMP, saved_bump);
+            st_u32(g, G_TLS_FREE, saved_free);
+            // Reverse order 0x92000 -> 0x91000 succeeds because the saturated thread retired 0x92000.
+            let t3: u64 = lockdep_before_lock(0x92000u64, 0u64);
+            lockdep_after_acquire(t3, 0x92000u64, 0u64);
+            let t4: u64 = lockdep_before_lock(0x91000u64, 0u64);
+            lockdep_after_acquire(t4, 0x91000u64, 0u64);
+            lockdep_on_unlock(0x91000u64);
+            lockdep_on_unlock(0x92000u64);
+            // Simulate TLS key unavailability on a foreign thread: slot must be returned, not leaked.
+            let live_before: u32 = ld_u32(g, G_TLS_LIVE);
+            let saved_key_ok: u32 = ld_u32(g, G_KEY_OK);
+            st_u32(g, G_KEY_OK, 0u32);
+            rt_store_u64(arg, 16u64, 0x91000u64);
+            let tid2: u64 = ld_spawn_thread(arg);
+            ld_join_thread(tid2);
+            st_u32(g, G_KEY_OK, saved_key_ok);
+            assert rt_load_u64(arg, 8u64) == LOCKDEP_TLS_OFF;
+            assert ld_u32(g, G_TLS_LIVE) == live_before;
+            assert ld_u32(g, G_NODE_LIVE) == 1u32;
+            lockdep_retire_if_ready(0x92000u64);
+            assert ld_u32(g, G_NODE_LIVE) == 0u32;
+            rt_free_host(arg);
+        })?;
+        assert ld_exited(status, 0i32) && msg.contains("thread table saturated (512)");
+    }
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service LdTestAtforkSym {
+    @c_symbol("ld_test_prepare_reenter") fn prepare() -> std.ffi.CFn<u64>;
+}
+
+@c_fn("ld_test_prepare_reenter")
+priv fn ld_test_prepare_reenter() {
+    let m: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(7u64);
+    child_inc_one(m);
+    let _ = std.sync.Mutex.into_inner<u64>(move m);
+}
+
+test "lockdep child-only atfork avoids prepare/init deadlocks, handles TS_IN_LOCKDEP, and fails closed" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        // 1. Real fork() while READY with an earlier-registered prepare callback taking a Blood
+        //    mutex, AND with this thread holding an instrumented lock across fork().
+        let (s1, m1): (i32, str) = std.test.child_report(|| {
+            child_reset_lockdep();
+            // Register unconditionally inside this isolated child (lockdep has no prepare hook,
+            // so `ld_test_prepare_reenter` always executes on fork even under BLOOD_RT_LOCKDEP=1).
+            if false { ld_test_prepare_reenter() }
+            let prep: std.ffi.CFn<u64> = provide { LdTestAtforkSym } { LdTestAtforkSym.prepare() };
+            let rc: i32 = provide { LockdepAtforkSys } { LockdepAtforkSys.atfork(std.Option.Some(prep), std.Option.None, std.Option.None) };
+            assert rc == 0i32;
+            let g: u64 = child_enable_lockdep(LockdepMode.On);
+            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire)
+                == lockdep_tag_pid(LD_STATE_READY, lockdep_os_pid());
+            let tp: u64 = lockdep_before_lock(0xA1000u64, 0u64);
+            lockdep_after_acquire(tp, 0xA1000u64, 0u64);
+            assert ld_u32(tp, TS_HELD_LEN) == 1u32;
+            let id_before: u32 = ld_u32(g, G_NEXT_MUTEX_ID);
+            let (cst, cmsg): (i32, str) = provide { std.os.Libc, std.test.TrapChild } {
+                try {
+                    std.test.child_report(|| {
+                        // Child hook clears upper owner-PID bits back to untagged LD_STATE_READY.
+                        assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_READY;
+                        assert lockdep_active() && ld_u32(g, G_LOCK) == 0u32;
+                        assert tls_get(TLS_LOCKDEP) == tp && ld_u32(tp, TS_HELD_LEN) == 0u32;
+                        assert ld_u32(g, G_TLS_LIVE) == 1u32;
+                        // Unlocking a lock held across fork() when TS_HELD_LEN == 0 is a safe no-op.
+                        lockdep_on_unlock(0xA1000u64);
+                        assert ld_u32(tp, TS_HELD_LEN) == 0u32;
+                        ld_test_prepare_reenter();
+                    })?
+                } catch { std.os.Errno { .. } => (-1i32, "fork failed") }
+            };
+            assert ld_exited(cst, 0i32) && cmsg.len() == 0u64;
+            assert ld_u32(g, G_NEXT_MUTEX_ID) > id_before;
+            assert ld_u32(tp, TS_HELD_LEN) == 1u32;
+            lockdep_on_unlock(0xA1000u64);
+        })?;
+        assert ld_exited(s1, 0i32) && m1.len() == 0u64;
+
+        // 2-5. Separate child (no custom prepare handler installed) covering BUSY + ATFORK_INIT
+        //      across real fork(), PENDING_ON preservation, TS_IN_LOCKDEP != 0, and failed atfork.
+        let (s2, m2): (i32, str) = std.test.child_report(|| {
+            let _ = child_enable_lockdep(LockdepMode.On);
+            let tp: u64 = lockdep_before_lock(0xA1500u64, 0u64);
+            lockdep_after_acquire(tp, 0xA1500u64, 0u64);
+            lockdep_on_unlock(0xA1500u64);
+            // 2. Real fork() while LD_STATE_BUSY is held on this thread (reentrant init) and
+            //    LD_HOOK_ATFORK_INIT is set: parent must not park, child settles to OFF and
+            //    clears LD_HOOK_ATFORK_INIT -> LD_HOOK_ATFORK_REG.
+            let my_pid: u32 = lockdep_os_pid();
+            std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), lockdep_tag_pid(LD_STATE_BUSY, my_pid), std.sync.Ordering.Release);
+            std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_HOOKS), lockdep_tag_pid(LD_HOOK_ATFORK_INIT, my_pid) | LD_HOOK_ATFORK_REG, std.sync.Ordering.Release);
+            let (bst, bmsg): (i32, str) = provide { std.os.Libc, std.test.TrapChild } {
+                try {
+                    std.test.child_report(|| {
+                        let hs: u32 = std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_HOOKS), std.sync.Ordering.Acquire);
+                        assert hs == LD_HOOK_ATFORK_REG;
+                        assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_OFF;
+                        assert lockdep_ensure_graph() == 0u64;
+                        assert lockdep_before_lock(0xA2000u64, 0u64) == 0u64;
+                        assert tls_get(TLS_LOCKDEP) == LOCKDEP_TLS_OFF;
+                    })?
+                } catch { std.os.Errno { .. } => (-1i32, "fork failed") }
+            };
+            child_reset_lockdep_hooks();
+            std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), LD_STATE_OFF, std.sync.Ordering.Release);
+            assert ld_exited(bst, 0i32) && bmsg.len() == 0u64;
+
+            // 3. LD_STATE_PENDING_ON stays pending across fork() and initializes lazily in child.
+            child_reset_lockdep();
+            std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), LD_STATE_PENDING_ON, std.sync.Ordering.Release);
+            let (pst, pmsg): (i32, str) = provide { std.os.Libc, std.test.TrapChild } {
+                try {
+                    std.test.child_report(|| {
+                        assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_PENDING_ON;
+                        assert lockdep_ensure_graph() != 0u64 && lockdep_active();
+                    })?
+                } catch { std.os.Errno { .. } => (-1i32, "fork failed") }
+            };
+            assert ld_exited(pst, 0i32) && pmsg.len() == 0u64;
+            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_PENDING_ON;
+
+            // 4. Child hook called while surviving thread had TS_IN_LOCKDEP != 0 disables lockdep
+            //    and clears the slot; next lock caches LOCKDEP_TLS_OFF without touching `g`.
+            let g2: u64 = child_enable_lockdep(LockdepMode.On);
+            let tp2: u64 = lockdep_before_lock(0xA3000u64, 0u64);
+            lockdep_after_acquire(tp2, 0xA3000u64, 0u64);
+            rt_store_u64(tp2, TS_IN_LOCKDEP, 1u64);
+            lockdep_atfork_child();
+            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_OFF_GRAPH;
+            assert ld_u32(g2, G_LOCK) == 0u32 && rt_load_u64(tp2, TS_IN_LOCKDEP) == 0u64 && ld_u32(tp2, TS_HELD_LEN) == 0u32;
+            assert lockdep_before_lock(0xA4000u64, 0u64) == 0u64 && tls_get(TLS_LOCKDEP) == LOCKDEP_TLS_OFF;
+
+            // 5. Simulated pthread_atfork failure (LD_HOOK_ATFORK_FAIL without REG) fails closed.
+            child_reset_lockdep();
+            lockdep_hooks_clear(LD_HOOK_ATFORK_REG);
+            let _ = std.rt.atomic_fetch_or_at<u32>(root_at(ROOT_LOCKDEP_HOOKS), LD_HOOK_ATFORK_FAIL, std.sync.Ordering.Release);
+            std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), LD_STATE_PENDING_ON, std.sync.Ordering.Release);
+            let gf: u64 = lockdep_ensure_graph();
+            assert gf == 0u64;
+            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_OFF;
+        })?;
+        assert ld_exited(s2, 0i32) && std.text.count(m2, "pthread_atfork failed") == 1u64;
+    }
+}
+
+test "lockdep sweeps stale parent-PID BUSY and ATFORK_INIT latches across pre-registration fork" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        // Trigger one-time sanitizer init before probing `LD_HOOK_ATFORK_REG` so `child_report`'s
+        // first buffer allocation cannot lazily install `lockdep_atfork_child` mid-test.
+        let _ = rt_sanitize_flags();
+        let already_reg: bool = (std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_HOOKS), std.sync.Ordering.Acquire) & LD_HOOK_ATFORK_REG) != 0u32;
+        if !already_reg {
+            // (a) Real fork() before pthread_atfork registration with parent-PID-tagged BUSY.
+            let (s_busy, m_busy): (i32, str) = std.test.child_report(|| {
+                child_reset_lockdep();
+                lockdep_hooks_clear(0xFFFF_FFFFu32);
+                let parent_pid: u32 = lockdep_os_pid();
+                let tagged_busy: u32 = lockdep_tag_pid(LD_STATE_BUSY, parent_pid);
+                std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), tagged_busy, std.sync.Ordering.Release);
+                let (cst, cmsg): (i32, str) = provide { std.os.Libc, std.test.TrapChild } {
+                    try {
+                        std.test.child_report(|| {
+                            assert lockdep_os_pid() != parent_pid;
+                            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == tagged_busy;
+                            ld_test_prepare_reenter();
+                            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_OFF;
+                            assert tls_get(TLS_LOCKDEP) == LOCKDEP_TLS_OFF;
+                        })?
+                    } catch { std.os.Errno { .. } => (-1i32, "fork failed") }
+                };
+                std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), LD_STATE_OFF, std.sync.Ordering.Release);
+                assert ld_exited(cst, 0i32) && cmsg.len() == 0u64;
+            })?;
+            assert ld_exited(s_busy, 0i32) && m_busy.len() == 0u64;
+
+            // (b) Real fork() before pthread_atfork registration with parent-PID-tagged ATFORK_INIT.
+            let (s_init, m_init): (i32, str) = std.test.child_report(|| {
+                child_reset_lockdep();
+                lockdep_hooks_clear(0xFFFF_FFFFu32);
+                let parent_pid: u32 = lockdep_os_pid();
+                let tagged_init: u32 = lockdep_tag_pid(LD_HOOK_ATFORK_INIT, parent_pid);
+                std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_HOOKS), tagged_init, std.sync.Ordering.Release);
+                std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), LD_STATE_PENDING_ON, std.sync.Ordering.Release);
+                let (cst, cmsg): (i32, str) = provide { std.os.Libc, std.test.TrapChild } {
+                    try {
+                        std.test.child_report(|| {
+                            assert lockdep_os_pid() != parent_pid;
+                            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_HOOKS), std.sync.Ordering.Acquire) == tagged_init;
+                            ld_test_prepare_reenter();
+                            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_HOOKS), std.sync.Ordering.Acquire) == LD_HOOK_ATFORK_FAIL;
+                            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_OFF;
+                            assert tls_get(TLS_LOCKDEP) == LOCKDEP_TLS_OFF;
+                        })?
+                    } catch { std.os.Errno { .. } => (-1i32, "fork failed") }
+                };
+                std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_HOOKS), 0u32, std.sync.Ordering.Release);
+                std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), LD_STATE_OFF, std.sync.Ordering.Release);
+                assert ld_exited(cst, 0i32) && std.text.count(cmsg, "pthread_atfork failed") == 1u64;
+            })?;
+            assert ld_exited(s_init, 0i32) && m_init.len() == 0u64;
+        }
+
+        // Always execute child-side stale-PID sweeps (even when the outer test runner already
+        // registered `lockdep_atfork_child` under BLOOD_RT_LOCKDEP=1/strict).
+        let (s_sim, m_sim): (i32, str) = std.test.child_report(|| {
+            let my_pid: u32 = lockdep_os_pid();
+            let fake_pid: u32 = if my_pid == 1u32 { 2u32 } else { my_pid - 1u32 };
+            assert !lockdep_pid_is_stale(LD_STATE_BUSY);
+            assert !lockdep_pid_is_stale(lockdep_tag_pid(LD_STATE_BUSY, my_pid));
+            assert lockdep_pid_is_stale(lockdep_tag_pid(LD_STATE_BUSY, fake_pid));
+            assert !lockdep_pid_is_stale(lockdep_tag_pid(LD_HOOK_ATFORK_INIT, my_pid));
+            assert lockdep_pid_is_stale(lockdep_tag_pid(LD_HOOK_ATFORK_INIT, fake_pid));
+
+            // Stale BUSY -> OFF.
+            child_reset_lockdep();
+            lockdep_hooks_clear(0xFFFF_FFFFu32);
+            std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), lockdep_tag_pid(LD_STATE_BUSY, fake_pid), std.sync.Ordering.Release);
+            ld_test_prepare_reenter();
+            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_OFF;
+            assert tls_get(TLS_LOCKDEP) == LOCKDEP_TLS_OFF;
+
+            // Stale ATFORK_INIT -> FAIL, PENDING_ON -> OFF (warns once).
+            child_reset_lockdep();
+            lockdep_hooks_clear(0xFFFF_FFFFu32);
+            std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_HOOKS), lockdep_tag_pid(LD_HOOK_ATFORK_INIT, fake_pid), std.sync.Ordering.Release);
+            std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), LD_STATE_PENDING_ON, std.sync.Ordering.Release);
+            ld_test_prepare_reenter();
+            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_HOOKS), std.sync.Ordering.Acquire) == LD_HOOK_ATFORK_FAIL;
+            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_OFF;
+            assert tls_get(TLS_LOCKDEP) == LOCKDEP_TLS_OFF;
+        })?;
+        assert ld_exited(s_sim, 0i32) && std.text.count(m_sim, "pthread_atfork failed") == 1u64;
+    }
+}
+
+test "lockdep G_NEXT_MUTEX_ID saturates without wraparound, warns once, and persists across fork" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| {
+            // Sequential tagged IDs preserve low bits instead of collapsing in `>> 3`.
+            let hash_distinct: bool = lockdep_hash_addr(LOCKDEP_ID_TAG | 1u64) != lockdep_hash_addr(LOCKDEP_ID_TAG | 2u64);
+            let g: u64 = child_enable_lockdep(LockdepMode.On);
+            let m_old: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(10u64);
+            child_inc_one(m_old);
+            st_u32(g, G_NEXT_MUTEX_ID, LOCKDEP_ID_EXHAUSTED - 1u32);
+            let m_last: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(20u64);
+            child_inc_one(m_last);
+            let ok_sat1: bool = ld_u32(g, G_NEXT_MUTEX_ID) == LOCKDEP_ID_EXHAUSTED;
+            let live_before: u32 = ld_u32(g, G_NODE_LIVE);
+            let m_ex1: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(30u64);
+            let m_ex2: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(40u64);
+            // Exhausted mutexes must never wrap to 0/1 or alias `m_old` (id 1).
+            child_lock_pair(m_old, m_last);
+            child_lock_pair(m_ex1, m_old);
+            child_lock_pair(m_old, m_ex1);
+            child_lock_pair(m_ex1, m_last);
+            child_lock_pair(m_last, m_ex1);
+            child_lock_pair(m_ex1, m_ex2);
+            child_lock_pair(m_ex2, m_ex1);
+            let ok_try: bool = child_lock_then_try(m_ex1, m_ex2);
+            let ok_sat2: bool = ld_u32(g, G_NEXT_MUTEX_ID) == LOCKDEP_ID_EXHAUSTED;
+            let ok_live: bool = ld_u32(g, G_NODE_LIVE) == live_before + 2u32;
+            // Fork reset must preserve LOCKDEP_ID_EXHAUSTED and LD_WARN_IDS verbatim.
+            let ok_reset: bool = lockdep_reset_graph_after_fork(g, lockdep_os_tid());
+            let ok_sat3: bool = ld_u32(g, G_NEXT_MUTEX_ID) == LOCKDEP_ID_EXHAUSTED;
+            let ok_warn: bool = (ld_u32(g, G_WARNED) & LD_WARN_IDS) != 0u32;
+            let m_ex3: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(50u64);
+            child_inc_one(m_ex3);
+            let ok_sat4: bool = ld_u32(g, G_NEXT_MUTEX_ID) == LOCKDEP_ID_EXHAUSTED;
+            let _ = std.sync.Mutex.into_inner<u64>(move m_ex3);
+            let _ = std.sync.Mutex.into_inner<u64>(move m_ex2);
+            let _ = std.sync.Mutex.into_inner<u64>(move m_ex1);
+            let _ = std.sync.Mutex.into_inner<u64>(move m_last);
+            let _ = std.sync.Mutex.into_inner<u64>(move m_old);
+            assert hash_distinct && ok_sat1 && ok_try && ok_sat2 && ok_live && ok_reset && ok_sat3 && ok_warn && ok_sat4;
+        })?;
+        assert ld_exited(status, 0i32) && std.text.count(msg, "mutex ID space exhausted") == 1u64;
+    }
+}
+
+test "lockdep retires CancelHub stack locks on nested and root scope exit" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| {
+            let g: u64 = child_enable_lockdep(LockdepMode.On);
+            provide { std.tasks.Tasks.Deterministic } {
+                scope {
+                    let t0: std.tasks.CancelToken = std.tasks.scope_token();
+                    scope {
+                        let t1: std.tasks.CancelToken = std.tasks.scope_token();
+                        let wn: std.tasks.CancelWaitNode = std.rt.cancel_wait_futex_node(0u64);
+                        let _ = std.rt.cancel_wait_register(t1, wn);
+                        t0.cancel();
+                        std.rt.cancel_wait_unregister(wn);
+                        assert ld_u32(g, G_NODE_LIVE) == 2u32;
+                    }
+                    assert ld_u32(g, G_NODE_LIVE) == 1u32;
+                }
+                assert ld_u32(g, G_NODE_LIVE) == 0u32;
+            }
+            provide { std.tasks.Tasks.Deterministic } {
+                scope {
+                    let t0: std.tasks.CancelToken = std.tasks.scope_token();
+                    let wn: std.tasks.CancelWaitNode = std.rt.cancel_wait_futex_node(0u64);
+                    let _ = std.rt.cancel_wait_register(t0, wn);
+                    t0.cancel();
+                    std.rt.cancel_wait_unregister(wn);
+                }
+                assert ld_u32(g, G_NODE_LIVE) == 0u32;
+            }
+        })?;
+        assert ld_exited(status, 0i32) && msg.len() == 0u64;
+    }
+}
+
+priv fn child_cancel_source_retire_body() {
+    let g: u64 = child_enable_lockdep(LockdepMode.On);
+    let unused: std.tasks.CancelSource = std.tasks.CancelSource.new();
+    std.tasks.CancelSource.close(move unused);
+    assert ld_u32(g, G_NODE_LIVE) == 0u32 && ld_u32(g, G_NODE_BUMP) == 1u32;
+    let anchor: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0u64);
+    let ok: bool = true;
+    let i: u64 = 0u64;
+    while i < 64u64 {
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new();
+        let peer: std.tasks.CancelSource = src.share();
+        let mode: u64 = i % 3u64;
+        // Hold `anchor` so lockdep interns the hub lock (single unnested locks skip interning).
+        anchor.with(|mut _a: u64| -> () {
+            if mode == 0u64 {
+                let wn: std.tasks.CancelWaitNode = std.rt.cancel_wait_futex_node(0u64);
+                let _ = std.rt.cancel_wait_register(src.token(), wn);
+                src.cancel();
+                std.rt.cancel_wait_unregister(wn);
+            } else if mode == 1u64 {
+                let wn: std.tasks.CancelWaitNode = std.rt.cancel_wait_futex_node(0u64);
+                let _ = std.rt.cancel_wait_register(src.token(), wn);
+                std.rt.cancel_wait_unregister(wn);
+            } else {
+                src.cancel();
+            }
+        });
+        let live_before: u32 = ld_u32(g, G_NODE_LIVE);
+        std.tasks.CancelSource.close(move peer);
+        let live_mid: u32 = ld_u32(g, G_NODE_LIVE);
+        std.tasks.CancelSource.close(move src);
+        let live_after: u32 = ld_u32(g, G_NODE_LIVE);
+        if live_before != 2u32 || live_mid != 2u32 || live_after != 1u32 { ok = false }
+        i = i + 1u64;
+    }
+    let bump: u32 = ld_u32(g, G_NODE_BUMP);
+    let _ = std.sync.Mutex.into_inner<u64>(move anchor);
+    assert ok && bump == 3u32 && ld_u32(g, G_NODE_LIVE) == 0u32;
+}
+
+test "lockdep retires CancelSource heap hub lock on final close" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| { child_cancel_source_retire_body() })?;
+        assert ld_exited(status, 0i32) && msg.len() == 0u64;
+    }
+}
+
+priv fn ld_test_install_raw_ready_graph(pid: u32) -> u64 {
+    child_reset_lockdep();
+    lockdep_hooks_clear(0xFFFF_FFFFu32);
+    let g: u64 = guard_map_rw(LOCKDEP_GRAPH_BYTES);
+    assert guard_mapped(g);
+    lockdep_init_graph_mem(g, LockdepMode.On);
+    lockdep_init_tls_key(g);
+    std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_GRAPH_LO), (g & 0xFFFF_FFFFu64).to_u32(), std.sync.Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_GRAPH_HI), (g >> 32u64).to_u32(), std.sync.Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), lockdep_tag_pid(LD_STATE_READY, pid), std.sync.Ordering.Release);
+    g
+}
+
+test "lockdep sweeps stale parent-PID READY latch with held G_LOCK across fork" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let _ = rt_sanitize_flags();
+        let already_reg: bool = (std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_HOOKS), std.sync.Ordering.Acquire) & LD_HOOK_ATFORK_REG) != 0u32;
+        if !already_reg {
+            // (a) Real fork() without lockdep's child hook, parent-PID-tagged READY, held G_LOCK,
+            //     and uncached TLS (TLS_LOCKDEP == 0).
+            let (su, mu): (i32, str) = std.test.child_report(|| {
+                let parent_pid: u32 = lockdep_os_pid();
+                let tagged_ready: u32 = lockdep_tag_pid(LD_STATE_READY, parent_pid);
+                let g: u64 = ld_test_install_raw_ready_graph(parent_pid);
+                let peer_owner: u64 = if lockdep_os_tid() == 1u64 { 2u64 } else { 1u64 };
+                std.rt.atomic_store_at<u64>(g + G_LOCK_OWNER, peer_owner, std.sync.Ordering.Release);
+                std.rt.atomic_store_at<u32>(g + G_LOCK, 1u32, std.sync.Ordering.Release);
+                let (cst, cmsg): (i32, str) = provide { std.os.Libc, std.test.TrapChild } {
+                    try {
+                        std.test.child_report(|| {
+                            assert lockdep_os_pid() != parent_pid;
+                            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == tagged_ready;
+                            assert ld_u32(g, G_LOCK) == 1u32 && std.rt.atomic_load_at<u64>(g + G_LOCK_OWNER, std.sync.Ordering.Acquire) == peer_owner && tls_get(TLS_LOCKDEP) == 0u64 && !lockdep_active();
+                            let m: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(10u64);
+                            child_inc_one(m);
+                            let st_after: u32 = std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire);
+                            let tls_after: u64 = tls_get(TLS_LOCKDEP);
+                            let gl_after: u32 = ld_u32(g, G_LOCK);
+                            let own_after: u64 = std.rt.atomic_load_at<u64>(g + G_LOCK_OWNER, std.sync.Ordering.Acquire);
+                            let v: u64 = std.sync.Mutex.into_inner<u64>(move m);
+                            assert st_after == LD_STATE_OFF_GRAPH && tls_after == LOCKDEP_TLS_OFF && gl_after == 1u32 && own_after == peer_owner && v == 11u64;
+                        })?
+                    } catch { std.os.Errno { .. } => (-1i32, "fork failed") }
+                };
+                std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), LD_STATE_OFF, std.sync.Ordering.Release);
+                std.rt.atomic_store_at<u64>(g + G_LOCK_OWNER, 0u64, std.sync.Ordering.Release);
+                std.rt.atomic_store_at<u32>(g + G_LOCK, 0u32, std.sync.Ordering.Release);
+                assert ld_exited(cst, 0i32) && cmsg.len() == 0u64;
+            })?;
+            assert ld_exited(su, 0i32) && mu.len() == 0u64;
+
+            // (b) Same glibc-snapshot race with cached TLS (TLS_LOCKDEP == tp) and a held lock.
+            let (sc, mc): (i32, str) = std.test.child_report(|| {
+                let parent_pid: u32 = lockdep_os_pid();
+                let tagged_ready: u32 = lockdep_tag_pid(LD_STATE_READY, parent_pid);
+                let g: u64 = ld_test_install_raw_ready_graph(parent_pid);
+                let tp: u64 = lockdep_before_lock(0xB1000u64, 0u64);
+                assert tp > LOCKDEP_TLS_OFF && tls_get(TLS_LOCKDEP) == tp;
+                lockdep_after_acquire(tp, 0xB1000u64, 0u64);
+                let peer_owner: u64 = if lockdep_os_tid() == 1u64 { 2u64 } else { 1u64 };
+                std.rt.atomic_store_at<u64>(g + G_LOCK_OWNER, peer_owner, std.sync.Ordering.Release);
+                std.rt.atomic_store_at<u32>(g + G_LOCK, 1u32, std.sync.Ordering.Release);
+                let (cst, cmsg): (i32, str) = provide { std.os.Libc, std.test.TrapChild } {
+                    try {
+                        std.test.child_report(|| {
+                            assert lockdep_os_pid() != parent_pid;
+                            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == tagged_ready;
+                            assert ld_u32(g, G_LOCK) == 1u32 && std.rt.atomic_load_at<u64>(g + G_LOCK_OWNER, std.sync.Ordering.Acquire) == peer_owner && tls_get(TLS_LOCKDEP) == tp && !lockdep_active();
+                            let m: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(20u64);
+                            child_inc_one(m);
+                            let st_after: u32 = std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire);
+                            let tls_after: u64 = tls_get(TLS_LOCKDEP);
+                            let gl_after: u32 = ld_u32(g, G_LOCK);
+                            let own_after: u64 = std.rt.atomic_load_at<u64>(g + G_LOCK_OWNER, std.sync.Ordering.Acquire);
+                            let v: u64 = std.sync.Mutex.into_inner<u64>(move m);
+                            assert st_after == LD_STATE_OFF_GRAPH && tls_after == LOCKDEP_TLS_OFF && gl_after == 1u32 && own_after == peer_owner && v == 21u64;
+                        })?
+                    } catch { std.os.Errno { .. } => (-1i32, "fork failed") }
+                };
+                std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), LD_STATE_OFF, std.sync.Ordering.Release);
+                std.rt.atomic_store_at<u64>(g + G_LOCK_OWNER, 0u64, std.sync.Ordering.Release);
+                std.rt.atomic_store_at<u32>(g + G_LOCK, 0u32, std.sync.Ordering.Release);
+                tls_set(TLS_LOCKDEP, LOCKDEP_TLS_OFF);
+                assert ld_exited(cst, 0i32) && cmsg.len() == 0u64;
+            })?;
+            assert ld_exited(sc, 0i32) && mc.len() == 0u64;
+        }
+
+        // Always execute child-side stale-READY sweeps (even when BLOOD_RT_LOCKDEP=1/strict already
+        // registered `lockdep_atfork_child` in the outer runner).
+        let (ss, ms): (i32, str) = std.test.child_report(|| {
+            let my_pid: u32 = lockdep_os_pid();
+            let fake_pid: u32 = if my_pid == 1u32 { 2u32 } else { my_pid - 1u32 };
+            let stale: u32 = lockdep_tag_pid(LD_STATE_READY, fake_pid);
+            let g: u64 = ld_test_install_raw_ready_graph(my_pid);
+            let tp: u64 = lockdep_before_lock(0xB2000u64, 0u64);
+            assert tp > LOCKDEP_TLS_OFF;
+            lockdep_after_acquire(tp, 0xB2000u64, 0u64);
+            let peer_owner: u64 = if lockdep_os_tid() == 1u64 { 2u64 } else { 1u64 };
+            std.rt.atomic_store_at<u64>(g + G_LOCK_OWNER, peer_owner, std.sync.Ordering.Release);
+            std.rt.atomic_store_at<u32>(g + G_LOCK, 1u32, std.sync.Ordering.Release);
+
+            // Uncached TLS -> lockdep_ensure_graph sweeps stale READY -> OFF without touching G_LOCK.
+            tls_set(TLS_LOCKDEP, 0u64);
+            std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), stale, std.sync.Ordering.Release);
+            assert !lockdep_active() && lockdep_maybe_retire();
+            let m1: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(1u64);
+            child_inc_one(m1);
+            let st1: u32 = std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire);
+            let tls1: u64 = tls_get(TLS_LOCKDEP);
+            let gl1: u32 = ld_u32(g, G_LOCK);
+            let v1: u64 = std.sync.Mutex.into_inner<u64>(move m1);
+            assert st1 == LD_STATE_OFF_GRAPH && tls1 == LOCKDEP_TLS_OFF && gl1 == 1u32 && v1 == 2u64;
+
+            // Cached TLS -> lockdep_before_lock sweeps stale READY -> OFF without touching G_LOCK.
+            tls_set(TLS_LOCKDEP, tp);
+            std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), stale, std.sync.Ordering.Release);
+            let m2: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(3u64);
+            child_inc_one(m2);
+            let st2: u32 = std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire);
+            let tls2: u64 = tls_get(TLS_LOCKDEP);
+            let gl2: u32 = ld_u32(g, G_LOCK);
+            let v2: u64 = std.sync.Mutex.into_inner<u64>(move m2);
+            assert st2 == LD_STATE_OFF_GRAPH && tls2 == LOCKDEP_TLS_OFF && gl2 == 1u32 && v2 == 4u64;
+
+            // try_lock, lockdep_lock_graph, retire, retire_range, thread_exit, and tls_dtor all bail cleanly.
+            tls_set(TLS_LOCKDEP, tp);
+            std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), stale, std.sync.Ordering.Release);
+            assert lockdep_prepare_try_lock() == 0u64;
+            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_OFF_GRAPH;
+            assert tls_get(TLS_LOCKDEP) == LOCKDEP_TLS_OFF && ld_u32(g, G_LOCK) == 1u32;
+
+            std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), stale, std.sync.Ordering.Release);
+            assert !lockdep_lock_graph(g);
+            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_OFF_GRAPH;
+            assert !lockdep_lock_graph(g) && ld_u32(g, G_LOCK) == 1u32;
+
+            std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), stale, std.sync.Ordering.Release);
+            lockdep_retire_if_ready(0xB2000u64);
+            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_OFF_GRAPH;
+
+            std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), stale, std.sync.Ordering.Release);
+            lockdep_retire_range_if_ready(0xB2000u64, 16u64);
+            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_OFF_GRAPH;
+
+            tls_set(TLS_LOCKDEP, tp);
+            std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), stale, std.sync.Ordering.Release);
+            lockdep_thread_exit();
+            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_OFF_GRAPH;
+            assert tls_get(TLS_LOCKDEP) == LOCKDEP_TLS_OFF && ld_u32(g, G_LOCK) == 1u32;
+
+            std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), stale, std.sync.Ordering.Release);
+            lockdep_tls_dtor(tp);
+            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_OFF_GRAPH;
+            assert ld_u32(g, G_LOCK) == 1u32;
+
+            // lockdep_atfork_child resets the graph and clears upper PID bits back to LD_STATE_READY.
+            std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), stale, std.sync.Ordering.Release);
+            lockdep_atfork_child();
+            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_READY;
+            assert ld_u32(g, G_LOCK) == 0u32 && std.rt.atomic_load_at<u64>(g + G_LOCK_OWNER, std.sync.Ordering.Acquire) == 0u64 && lockdep_active();
+            std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), LD_STATE_OFF, std.sync.Ordering.Release);
+        })?;
+        assert ld_exited(ss, 0i32) && ms.len() == 0u64;
+    }
+}
+
+@budget(max_steps: 100000)
+priv fn ld_test_budgeted_mutex_inc(x: u64) -> u64 {
+    let m: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(x);
+    m.with(|mut v: u64| -> () { v = v + 1u64 });
+    std.sync.Mutex.into_inner<u64>(move m)
+}
+
+test "lockdep mutex works inside @budget(max_steps) function" {
+    assert ld_test_budgeted_mutex_inc(41u64) == 42u64;
+}
+
+test "lockdep guards G_LOCK_OWNER and TS_IN_LOCKDEP across init, retire, release, and fork reset" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = std.test.child_report(|| {
+            let g: u64 = child_enable_lockdep(LockdepMode.On);
+            let me: u64 = lockdep_os_tid();
+            assert me != 0u64 && std.rt.atomic_load_at<u64>(g + G_LOCK_OWNER, std.sync.Ordering.Acquire) == 0u64;
+
+            // 1. lockdep_init_thread clears TS_IN_LOCKDEP and G_LOCK_OWNER on success.
+            let ts: u64 = lockdep_init_thread();
+            assert ts > LOCKDEP_TLS_OFF && tls_get(TLS_LOCKDEP) == ts;
+            assert std.rt.atomic_load_at<u64>(ts + TS_IN_LOCKDEP, std.sync.Ordering.Acquire) == 0u64;
+            assert ld_u32(g, G_LOCK) == 0u32 && std.rt.atomic_load_at<u64>(g + G_LOCK_OWNER, std.sync.Ordering.Acquire) == 0u64;
+
+            // 2. retire_on and retire_range_on stay balanced on live, empty, and OFF graphs.
+            let t1: u64 = lockdep_before_lock(0xC1000u64, 0u64);
+            lockdep_after_acquire(t1, 0xC1000u64, 0u64);
+            let t2: u64 = lockdep_before_lock(0xC2000u64, 0u64);
+            lockdep_after_acquire(t2, 0xC2000u64, 0u64);
+            lockdep_on_unlock(0xC2000u64);
+            lockdep_on_unlock(0xC1000u64);
+            assert ld_u32(g, G_NODE_LIVE) == 2u32;
+
+            lockdep_retire_on(g, 0xC1000u64);
+            assert ld_u32(g, G_NODE_LIVE) == 1u32;
+            assert std.rt.atomic_load_at<u64>(ts + TS_IN_LOCKDEP, std.sync.Ordering.Acquire) == 0u64;
+            assert ld_u32(g, G_LOCK) == 0u32 && std.rt.atomic_load_at<u64>(g + G_LOCK_OWNER, std.sync.Ordering.Acquire) == 0u64;
+
+            lockdep_retire_range_on(g, 0xC2000u64, 16u64);
+            assert ld_u32(g, G_NODE_LIVE) == 0u32;
+            assert std.rt.atomic_load_at<u64>(ts + TS_IN_LOCKDEP, std.sync.Ordering.Acquire) == 0u64;
+            lockdep_retire_range_on(g, 0xC2000u64, 16u64);
+            assert std.rt.atomic_load_at<u64>(ts + TS_IN_LOCKDEP, std.sync.Ordering.Acquire) == 0u64;
+
+            let saved_st: u32 = std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire);
+            std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), LD_STATE_OFF, std.sync.Ordering.Release);
+            lockdep_retire_on(g, 0xC3000u64);
+            assert std.rt.atomic_load_at<u64>(ts + TS_IN_LOCKDEP, std.sync.Ordering.Acquire) == 0u64;
+            st_u32(g, G_NODE_LIVE, 1u32);
+            lockdep_retire_range_on(g, 0xC3000u64, 16u64);
+            st_u32(g, G_NODE_LIVE, 0u32);
+            assert std.rt.atomic_load_at<u64>(ts + TS_IN_LOCKDEP, std.sync.Ordering.Acquire) == 0u64;
+            std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), saved_st, std.sync.Ordering.Release);
+
+            // 3. Re-entry while TS_IN_LOCKDEP == 1 skips retire and teardown without clearing it.
+            let t3: u64 = lockdep_before_lock(0xC4000u64, 0u64);
+            lockdep_after_acquire(t3, 0xC4000u64, 0u64);
+            let t4: u64 = lockdep_before_lock(0xC4010u64, 0u64);
+            lockdep_after_acquire(t4, 0xC4010u64, 0u64);
+            lockdep_on_unlock(0xC4010u64);
+            lockdep_on_unlock(0xC4000u64);
+            assert ld_u32(g, G_NODE_LIVE) == 2u32;
+            rt_store_u64(ts, TS_IN_LOCKDEP, 1u64);
+            lockdep_retire_on(g, 0xC4000u64);
+            lockdep_retire_range_on(g, 0xC4000u64, 32u64);
+            lockdep_thread_exit();
+            lockdep_tls_dtor(ts);
+            assert std.rt.atomic_load_at<u64>(ts + TS_IN_LOCKDEP, std.sync.Ordering.Acquire) == 1u64;
+            assert tls_get(TLS_LOCKDEP) == ts && ld_u32(g, G_TLS_LIVE) == 1u32 && ld_u32(g, G_NODE_LIVE) == 2u32;
+            rt_store_u64(ts, TS_IN_LOCKDEP, 0u64);
+            lockdep_retire_range_on(g, 0xC4000u64, 32u64);
+            assert ld_u32(g, G_NODE_LIVE) == 0u32 && std.rt.atomic_load_at<u64>(ts + TS_IN_LOCKDEP, std.sync.Ordering.Acquire) == 0u64;
+
+            // 4. retire_range_if_ready covers raw-address nodes only, never LOCKDEP_ID_TAG | id.
+            let mu: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(1u64);
+            mu.with(|mut _v: u64| -> () {
+                let tr: u64 = lockdep_before_lock(0xC5000u64, 0u64);
+                lockdep_after_acquire(tr, 0xC5000u64, 0u64);
+                lockdep_on_unlock(0xC5000u64);
+            });
+            let live_before: u32 = ld_u32(g, G_NODE_LIVE);
+            lockdep_retire_range_if_ready(0xC5000u64, std.u64.MAX);
+            let live_after_sat: u32 = ld_u32(g, G_NODE_LIVE);
+            lockdep_retire_range_if_ready(LOCKDEP_ID_TAG, 1024u64);
+            let live_after_tag: u32 = ld_u32(g, G_NODE_LIVE);
+            let mu_val: u64 = std.sync.Mutex.into_inner<u64>(move mu);
+            assert live_before == 2u32 && live_after_sat == 1u32 && live_after_tag == 1u32 && mu_val == 1u64;
+            assert ld_u32(g, G_NODE_LIVE) == 0u32;
+
+            // 5. thread_exit and tls_dtor clear TS_IN_LOCKDEP and G_LOCK_OWNER on release.
+            lockdep_thread_exit();
+            assert tls_get(TLS_LOCKDEP) == LOCKDEP_TLS_OFF && ld_u32(g, G_TLS_LIVE) == 0u32;
+            assert ld_u32(ts, TS_IN_USE) == 0u32 && std.rt.atomic_load_at<u64>(ts + TS_IN_LOCKDEP, std.sync.Ordering.Acquire) == 0u64;
+            assert ld_u32(g, G_LOCK) == 0u32 && std.rt.atomic_load_at<u64>(g + G_LOCK_OWNER, std.sync.Ordering.Acquire) == 0u64;
+
+            // Re-init, then release via lockdep_tls_dtor (owned_tls == true) and repeat stale call.
+            tls_set(TLS_LOCKDEP, 0u64);
+            let ts2: u64 = lockdep_init_thread();
+            assert ts2 == ts && std.rt.atomic_load_at<u64>(ts2 + TS_IN_LOCKDEP, std.sync.Ordering.Acquire) == 0u64;
+            lockdep_tls_dtor(ts2);
+            lockdep_tls_dtor(ts2);
+            assert tls_get(TLS_LOCKDEP) == LOCKDEP_TLS_OFF && ld_u32(g, G_TLS_LIVE) == 0u32;
+            assert ld_u32(ts2, TS_IN_USE) == 0u32 && std.rt.atomic_load_at<u64>(ts2 + TS_IN_LOCKDEP, std.sync.Ordering.Acquire) == 0u64;
+            assert std.rt.atomic_load_at<u64>(g + G_LOCK_OWNER, std.sync.Ordering.Acquire) == 0u64;
+
+            // 6. Failed TLS destructor bind returns slot with TS_IN_LOCKDEP == 0 and G_LOCK_OWNER == 0.
+            let saved_flags: u64 = tls_get(TLS_FLAGS);
+            let saved_key_ok: u32 = ld_u32(g, G_KEY_OK);
+            tls_set(TLS_FLAGS, saved_flags & ((POOL_WORKER_BIT | BLK_WORKER_BIT) ^ std.u64.MAX));
+            st_u32(g, G_KEY_OK, 0u32);
+            tls_set(TLS_LOCKDEP, 0u64);
+            assert lockdep_init_thread() == 0u64;
+            st_u32(g, G_KEY_OK, saved_key_ok);
+            tls_set(TLS_FLAGS, saved_flags);
+            assert tls_get(TLS_LOCKDEP) == LOCKDEP_TLS_OFF && ld_u32(g, G_TLS_LIVE) == 0u32;
+            assert ld_u32(ts, TS_IN_USE) == 0u32 && std.rt.atomic_load_at<u64>(ts + TS_IN_LOCKDEP, std.sync.Ordering.Acquire) == 0u64;
+            assert ld_u32(g, G_LOCK) == 0u32 && std.rt.atomic_load_at<u64>(g + G_LOCK_OWNER, std.sync.Ordering.Acquire) == 0u64;
+
+            // 7. Fork mid-lockdep_init_thread while G_LOCK_OWNER == me with partially tagged slot 0
+            //    (outside G_TLS_BUMP and missing TS_FORK_GEN) fails closed to LD_STATE_OFF, and
+            //    same-thread re-entrant init bails without poisoning TLS_LOCKDEP.
+            let g2: u64 = child_enable_lockdep(LockdepMode.On);
+            assert lockdep_lock_graph(g2);
+            assert ld_u32(g2, G_LOCK) == 0u32 && std.rt.atomic_load_at<u64>(g2 + G_LOCK_OWNER, std.sync.Ordering.Acquire) == me;
+            assert !lockdep_lock_graph(g2);
+            let sp0: u64 = tls_slot_ptr(g2, 0u32);
+            st_u32(sp0, TS_IN_USE, 1u32);
+            rt_store_u64(sp0, TS_OWNER_TID, me);
+            rt_store_u64(sp0, TS_FORK_GEN, 0u64);
+            assert lockdep_init_thread() == 0u64 && tls_get(TLS_LOCKDEP) == 0u64;
+            st_u32(g2, G_LOCK, 1u32);
+            assert !lockdep_reset_graph_after_fork(g2, me);
+            assert ld_u32(g2, G_LOCK) == 0u32 && std.rt.atomic_load_at<u64>(g2 + G_LOCK_OWNER, std.sync.Ordering.Acquire) == 0u64;
+
+            // Same scenario through lockdep_atfork_child settles ROOT_LOCKDEP_STATE to LD_STATE_OFF.
+            let g3: u64 = child_enable_lockdep(LockdepMode.On);
+            assert lockdep_lock_graph(g3);
+            st_u32(g3, G_LOCK, 1u32);
+            lockdep_atfork_child();
+            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_OFF_GRAPH;
+            assert ld_u32(g3, G_LOCK) == 0u32 && std.rt.atomic_load_at<u64>(g3 + G_LOCK_OWNER, std.sync.Ordering.Acquire) == 0u64;
+
+            // 8. Fork while a *different* thread owns G_LOCK resets cleanly to LD_STATE_READY.
+            let g4: u64 = child_enable_lockdep(LockdepMode.On);
+            let other_tid: u64 = if me == 1u64 { 2u64 } else { 1u64 };
+            st_u32(g4, G_LOCK, 1u32);
+            std.rt.atomic_store_at<u64>(g4 + G_LOCK_OWNER, other_tid, std.sync.Ordering.Release);
+            lockdep_atfork_child();
+            assert std.rt.atomic_load_at<u32>(root_at(ROOT_LOCKDEP_STATE), std.sync.Ordering.Acquire) == LD_STATE_READY;
+            assert ld_u32(g4, G_LOCK) == 0u32 && std.rt.atomic_load_at<u64>(g4 + G_LOCK_OWNER, std.sync.Ordering.Acquire) == 0u64;
+
+            // 9. Re-entrant lockdep_init_thread reuses an already-populated TLS_LOCKDEP slot
+            //    (and honors LOCKDEP_TLS_OFF) without allocating a duplicate slot.
+            tls_set(TLS_LOCKDEP, 0u64);
+            let ts4: u64 = lockdep_init_thread();
+            assert ts4 > LOCKDEP_TLS_OFF && ld_u32(g4, G_TLS_LIVE) == 1u32 && ld_u32(g4, G_TLS_BUMP) == 1u32;
+            assert lockdep_init_thread() == ts4 && ld_u32(g4, G_TLS_LIVE) == 1u32 && ld_u32(g4, G_TLS_BUMP) == 1u32;
+            assert std.rt.atomic_load_at<u64>(g4 + G_LOCK_OWNER, std.sync.Ordering.Acquire) == 0u64;
+            tls_set(TLS_LOCKDEP, LOCKDEP_TLS_OFF);
+            assert lockdep_init_thread() == 0u64 && ld_u32(g4, G_TLS_LIVE) == 1u32 && ld_u32(g4, G_TLS_BUMP) == 1u32;
+            assert std.rt.atomic_load_at<u64>(g4 + G_LOCK_OWNER, std.sync.Ordering.Acquire) == 0u64;
+
+            // 10. Parked waiter wakeup and multi-thread contention on single-word G_LOCK_OWNER.
+            let mem: u64 = rt_alloc_host(40u64);
+            assert mem != 0u64;
+            let counter_at: u64 = mem + 32u64;
+            rt_store_u64(counter_at, 0u64, 0u64);
+            rt_store_u64(mem, 0u64, 6u64);
+            rt_store_u64(mem, 8u64, counter_at);
+            rt_store_u64(mem, 16u64, g4);
+            rt_store_u64(mem, 24u64, 1u64);
+            assert lockdep_lock_graph(g4);
+            assert std.rt.atomic_load_at<u64>(g4 + G_LOCK_OWNER, std.sync.Ordering.Acquire) == me && ld_u32(g4, G_LOCK) == 0u32;
+            let wt1: u64 = ld_spawn_thread(mem);
+            while std.rt.atomic_load_at<u32>(g4 + G_LOCK, std.sync.Ordering.Acquire) == 0u32 {
+                let _ = provide { ThreadSys } { ThreadSys.yield_now() };
+            }
+            lockdep_unlock_graph(g4);
+            ld_join_thread(wt1);
+            assert rt_load_u64(counter_at, 0u64) == 1u64;
+            assert ld_u32(g4, G_LOCK) == 0u32 && std.rt.atomic_load_at<u64>(g4 + G_LOCK_OWNER, std.sync.Ordering.Acquire) == 0u64;
+
+            rt_store_u64(mem, 24u64, 2000u64);
+            let c0: u64 = ld_spawn_thread(mem);
+            let c1: u64 = ld_spawn_thread(mem);
+            let c2: u64 = ld_spawn_thread(mem);
+            let c3: u64 = ld_spawn_thread(mem);
+            ld_join_thread(c0);
+            ld_join_thread(c1);
+            ld_join_thread(c2);
+            ld_join_thread(c3);
+            assert rt_load_u64(counter_at, 0u64) == 8001u64;
+            assert ld_u32(g4, G_LOCK) == 0u32 && std.rt.atomic_load_at<u64>(g4 + G_LOCK_OWNER, std.sync.Ordering.Acquire) == 0u64;
+            rt_free_host(mem);
+        })?;
+        assert ld_exited(status, 0i32) && msg.contains("failed to bind thread-exit destructor");
+    }
+}
+
+test "lockdep_dispatch_run recovers owner across READY and OFF states, clears wake flag, and preserves outer re-entry" {
+    if std.os.target_os() >= 2u8 { return () }
+    let shm: u64 = provide { std.rt.RtSys } {
+        std.rt.RtSys.mmap(
+            0u64, 4096u64, std.rt.PROT_READ | std.rt.PROT_WRITE,
+            std.rt.MAP_SHARED | std.rt.MAP_ANON, -1i32, 0u64,
+        )
+    };
+    assert shm != 0u64 && shm != std.rt.MAP_FAILED;
+    defer {
+        let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(shm, 4096u64) };
+        ()
+    }
+    let ts_a: u64 = shm + 256u64;
+    provide { std.os.Libc, std.test.TrapChild } {
+        // Case A: trap while holding G_LOCK_OWNER in READY releases lock, clears G_LOCK & TS_IN_LOCKDEP.
+        std.rt.atomic_store_at<u64>(shm + 512u64, 0u64, std.sync.Ordering.SeqCst);
+        let (st_a, msg_a) = std.test.child_report(|| {
+            let root: u64 = rt_root_addr<RtRoot>();
+            let ready: u32 = lockdep_tag_pid(LD_STATE_READY, lockdep_os_pid());
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_LO, (shm & 0xFFFF_FFFFu64).to_u32(), std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_HI, (shm >> 32u64).to_u32(), std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_STATE, ready, std.sync.Ordering.Release);
+            std.rt.atomic_store_at<u64>(ts_a + TS_IN_LOCKDEP, 0u64, std.sync.Ordering.SeqCst);
+            tls_set(TLS_LOCKDEP, ts_a);
+            let me: u64 = lockdep_os_tid();
+            let hook = rt_job_parts_fn(|| -> () {
+                std.rt.atomic_store_at<u64>(ts_a + TS_IN_LOCKDEP, 1u64, std.sync.Ordering.SeqCst);
+                std.rt.atomic_store_at<u64>(shm + G_LOCK_OWNER, me, std.sync.Ordering.SeqCst);
+                std.rt.atomic_store_at<u32>(shm + G_LOCK, 1u32, std.sync.Ordering.SeqCst);
+                std.rt.atomic_store_at<u64>(shm + 512u64, 11u64, std.sync.Ordering.SeqCst);
+                tls_set(TLS_JOB_TRAP_CODE, TRAP_STEP_BUDGET_EXCEEDED.to_u64());
+            });
+            lockdep_dispatch_run(hook);
+            let _ = std.u64.black_box(hook.1);
+            std.rt.atomic_store_at<u64>(shm + 512u64, 99u64, std.sync.Ordering.SeqCst);
+        })?;
+        assert !ld_exited(st_a, 0i32) && msg_a.contains("step_budget_exceeded");
+        assert std.rt.atomic_load_at<u64>(shm + 512u64, std.sync.Ordering.Acquire) == 11u64;
+        assert std.rt.atomic_load_at<u64>(shm + G_LOCK_OWNER, std.sync.Ordering.Acquire) == 0u64;
+        assert std.rt.atomic_load_at<u32>(shm + G_LOCK, std.sync.Ordering.Acquire) == G_LOCK_CLOSED;
+        assert std.rt.atomic_load_at<u64>(ts_a + TS_IN_LOCKDEP, std.sync.Ordering.Acquire) == 0u64;
+
+        // Case B: another thread disabled lockdep to OFF while we held G_LOCK_OWNER; still unlocks & closes G_LOCK.
+        std.rt.atomic_store_at<u64>(shm + 520u64, 0u64, std.sync.Ordering.SeqCst);
+        let (st_b, msg_b) = std.test.child_report(|| {
+            let root: u64 = rt_root_addr<RtRoot>();
+            let ready: u32 = lockdep_tag_pid(LD_STATE_READY, lockdep_os_pid());
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_LO, (shm & 0xFFFF_FFFFu64).to_u32(), std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_HI, (shm >> 32u64).to_u32(), std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_STATE, ready, std.sync.Ordering.Release);
+            tls_set(TLS_LOCKDEP, ts_a);
+            let me: u64 = lockdep_os_tid();
+            let hook = rt_job_parts_fn(|| -> () {
+                std.rt.atomic_store_at<u64>(shm + G_LOCK_OWNER, me, std.sync.Ordering.SeqCst);
+                std.rt.atomic_store_at<u32>(shm + G_LOCK, 1u32, std.sync.Ordering.SeqCst);
+                std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_STATE, LD_STATE_OFF_GRAPH, std.sync.Ordering.Release);
+                std.rt.atomic_store_at<u64>(shm + 520u64, 22u64, std.sync.Ordering.SeqCst);
+                tls_set(TLS_JOB_TRAP_CODE, TRAP_STEP_BUDGET_EXCEEDED.to_u64());
+            });
+            lockdep_dispatch_run(hook);
+            let _ = std.u64.black_box(hook.1);
+            std.rt.atomic_store_at<u64>(shm + 520u64, 99u64, std.sync.Ordering.SeqCst);
+        })?;
+        assert !ld_exited(st_b, 0i32) && msg_b.contains("step_budget_exceeded");
+        assert std.rt.atomic_load_at<u64>(shm + 520u64, std.sync.Ordering.Acquire) == 22u64;
+        assert std.rt.atomic_load_at<u64>(shm + G_LOCK_OWNER, std.sync.Ordering.Acquire) == 0u64;
+        assert std.rt.atomic_load_at<u32>(shm + G_LOCK, std.sync.Ordering.Acquire) == G_LOCK_CLOSED;
+
+        // Case C: re-entrant trap when G_LOCK_OWNER and TS_IN_LOCKDEP were already held preserves outer ownership.
+        std.rt.atomic_store_at<u64>(shm + 528u64, 0u64, std.sync.Ordering.SeqCst);
+        let (st_c, msg_c) = std.test.child_report(|| {
+            let root: u64 = rt_root_addr<RtRoot>();
+            let ready: u32 = lockdep_tag_pid(LD_STATE_READY, lockdep_os_pid());
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_LO, (shm & 0xFFFF_FFFFu64).to_u32(), std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_HI, (shm >> 32u64).to_u32(), std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_STATE, ready, std.sync.Ordering.Release);
+            let me: u64 = lockdep_os_tid();
+            std.rt.atomic_store_at<u64>(shm + G_LOCK_OWNER, me, std.sync.Ordering.SeqCst);
+            std.rt.atomic_store_at<u64>(ts_a + TS_IN_LOCKDEP, 1u64, std.sync.Ordering.SeqCst);
+            tls_set(TLS_LOCKDEP, ts_a);
+            let hook = rt_job_parts_fn(|| -> () {
+                std.rt.atomic_store_at<u64>(shm + 528u64, 33u64, std.sync.Ordering.SeqCst);
+                tls_set(TLS_JOB_TRAP_CODE, TRAP_STEP_BUDGET_EXCEEDED.to_u64());
+            });
+            lockdep_dispatch_run(hook);
+            let _ = std.u64.black_box(hook.1);
+            std.rt.atomic_store_at<u64>(shm + 528u64, 99u64, std.sync.Ordering.SeqCst);
+        })?;
+        assert !ld_exited(st_c, 0i32) && msg_c.contains("step_budget_exceeded");
+        assert std.rt.atomic_load_at<u64>(shm + 528u64, std.sync.Ordering.Acquire) == 33u64;
+        assert std.rt.atomic_load_at<u64>(shm + G_LOCK_OWNER, std.sync.Ordering.Acquire) != 0u64;
+        assert std.rt.atomic_load_at<u64>(ts_a + TS_IN_LOCKDEP, std.sync.Ordering.Acquire) == 1u64;
+        std.rt.atomic_store_at<u64>(shm + G_LOCK_OWNER, 0u64, std.sync.Ordering.SeqCst);
+        std.rt.atomic_store_at<u64>(ts_a + TS_IN_LOCKDEP, 0u64, std.sync.Ordering.SeqCst);
+
+        // Case D: unlock wake-window trap (G_LOCK_OWNER already 0, G_LOCK == 1) clears G_LOCK.
+        std.rt.atomic_store_at<u64>(shm + 536u64, 0u64, std.sync.Ordering.SeqCst);
+        let (st_d, msg_d) = std.test.child_report(|| {
+            let root: u64 = rt_root_addr<RtRoot>();
+            let ready: u32 = lockdep_tag_pid(LD_STATE_READY, lockdep_os_pid());
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_LO, (shm & 0xFFFF_FFFFu64).to_u32(), std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_HI, (shm >> 32u64).to_u32(), std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_STATE, ready, std.sync.Ordering.Release);
+            let hook = rt_job_parts_fn(|| -> () {
+                std.rt.atomic_store_at<u32>(shm + G_LOCK, 1u32, std.sync.Ordering.SeqCst);
+                std.rt.atomic_store_at<u64>(shm + 536u64, 44u64, std.sync.Ordering.SeqCst);
+                tls_set(TLS_JOB_TRAP_CODE, TRAP_STEP_BUDGET_EXCEEDED.to_u64());
+            });
+            lockdep_dispatch_run(hook);
+            let _ = std.u64.black_box(hook.1);
+            std.rt.atomic_store_at<u64>(shm + 536u64, 99u64, std.sync.Ordering.SeqCst);
+        })?;
+        assert !ld_exited(st_d, 0i32) && msg_d.contains("step_budget_exceeded");
+        assert std.rt.atomic_load_at<u64>(shm + 536u64, std.sync.Ordering.Acquire) == 44u64;
+        assert std.rt.atomic_load_at<u32>(shm + G_LOCK, std.sync.Ordering.Acquire) == 0u32;
+
+        // Case E: OFF already set at entry while outer invocation owns G_LOCK_OWNER preserves outer owner on nested trap.
+        std.rt.atomic_store_at<u64>(shm + 544u64, 0u64, std.sync.Ordering.SeqCst);
+        let (st_e, msg_e) = std.test.child_report(|| {
+            let root: u64 = rt_root_addr<RtRoot>();
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_LO, (shm & 0xFFFF_FFFFu64).to_u32(), std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_HI, (shm >> 32u64).to_u32(), std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_STATE, LD_STATE_OFF_GRAPH, std.sync.Ordering.Release);
+            let me: u64 = lockdep_os_tid();
+            std.rt.atomic_store_at<u64>(shm + G_LOCK_OWNER, me, std.sync.Ordering.SeqCst);
+            let hook = rt_job_parts_fn(|| -> () {
+                std.rt.atomic_store_at<u64>(shm + 544u64, 55u64, std.sync.Ordering.SeqCst);
+                tls_set(TLS_JOB_TRAP_CODE, TRAP_STEP_BUDGET_EXCEEDED.to_u64());
+            });
+            lockdep_dispatch_run(hook);
+            let _ = std.u64.black_box(hook.1);
+            std.rt.atomic_store_at<u64>(shm + 544u64, 99u64, std.sync.Ordering.SeqCst);
+        })?;
+        assert !ld_exited(st_e, 0i32) && msg_e.contains("step_budget_exceeded");
+        assert std.rt.atomic_load_at<u64>(shm + 544u64, std.sync.Ordering.Acquire) == 55u64;
+        assert std.rt.atomic_load_at<u64>(shm + G_LOCK_OWNER, std.sync.Ordering.Acquire) != 0u64;
+        std.rt.atomic_store_at<u64>(shm + G_LOCK_OWNER, 0u64, std.sync.Ordering.SeqCst);
+
+        // Case F: plain LD_STATE_OFF (e.g. aborted BUSY / reentrant fork) never dereferences poisoned LO/HI.
+        std.rt.atomic_store_at<u64>(shm + 552u64, 0u64, std.sync.Ordering.SeqCst);
+        let (st_f, msg_f) = std.test.child_report(|| {
+            let root: u64 = rt_root_addr<RtRoot>();
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_LO, 0xDEAD_BEEFu32, std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_HI, 0x0000_0001u32, std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_STATE, LD_STATE_OFF, std.sync.Ordering.Release);
+            let hook = rt_job_parts_fn(|| -> () {
+                std.rt.atomic_store_at<u64>(shm + 552u64, 66u64, std.sync.Ordering.SeqCst);
+                tls_set(TLS_JOB_TRAP_CODE, TRAP_STEP_BUDGET_EXCEEDED.to_u64());
+            });
+            lockdep_dispatch_run(hook);
+            let _ = std.u64.black_box(hook.1);
+        })?;
+        assert !ld_exited(st_f, 0i32) && msg_f.contains("step_budget_exceeded");
+        assert std.rt.atomic_load_at<u64>(shm + 552u64, std.sync.Ordering.Acquire) == 66u64;
+
+        // Case G: lockdep_dispatch_body records caller_depth captured before JobSys.run (not inflated TLS_EXPORT_DEPTH).
+        let (st_g, msg_g) = std.test.child_report(|| {
+            let _ = child_enable_lockdep(LockdepMode.On);
+            tls_set(std.sync.TLS_EXPORT_DEPTH, 1u64);
+            let ts: u64 = lockdep_before_lock(0xC1000u64, 0u64);
+            assert ts > LOCKDEP_TLS_OFF;
+            // Simulate Library-mode JobSys.run pushing an extra export frame (1 -> 2).
+            tls_set(std.sync.TLS_EXPORT_DEPTH, 2u64);
+            let rbuf = JobEnv { cell: 0u64, w1: 0u64, w2: 0u64, w3: 0u64, w4: 0u64 };
+            let rbuf_a: u64 = job_env_addr(rbuf);
+            lockdep_dispatch_body(LD_OP_AFTER_ACQUIRE, ts, 0xC1000u64, 0u64, 1u64, rbuf_a);
+            let _ = std.u64.black_box(rbuf_a);
+            assert ld_u32(ts, TS_HELD_LEN) == 1u32;
+            assert rt_load_u64(held_ptr(ts, 0u32), HELD_DEPTH) == 1u64;
+            // Unwinding a nested frame back to depth 1 must keep the outer depth-1 lock.
+            rt_store_u64(ts, LOCKDEP_TS_UNWIND_MIN_DEPTH, 1u64);
+            lockdep_reconcile_unwind(ts, 1u64, 1u64);
+            assert ld_u32(ts, TS_HELD_LEN) == 1u32;
+            // Unwinding past depth 1 to depth 0 drops it.
+            rt_store_u64(ts, LOCKDEP_TS_UNWIND_MIN_DEPTH, 0u64);
+            lockdep_reconcile_unwind(ts, 2u64, 0u64);
+            assert ld_u32(ts, TS_HELD_LEN) == 0u32;
+        })?;
+        assert ld_exited(st_g, 0i32) && msg_g.len() == 0u64;
+    }
+}
+
+test "lockdep G_LOCK_CLOSED stays absorbing across late unlock and slow-path waiters" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (st, msg): (i32, str) = std.test.child_report(|| {
+            let g: u64 = rt_alloc(4096u64);
+            assert g != 0u64;
+            for zi in 0u64..512u64 { rt_store_u64(g, zi << 3u64, 0u64) }
+            defer { rt_free(g) }
+            let root: u64 = rt_root_addr<RtRoot>();
+            let me: u64 = lockdep_os_tid();
+            let peer: u64 = if me == 1u64 { 2u64 } else { 1u64 };
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_STATE, LD_STATE_OFF_GRAPH, std.sync.Ordering.Release);
+
+            // 1. Late unlock does not overwrite G_LOCK_CLOSED back to 0.
+            std.rt.atomic_store_at<u64>(g + G_LOCK_OWNER, me, std.sync.Ordering.SeqCst);
+            std.rt.atomic_store_at<u32>(g + G_LOCK, G_LOCK_CLOSED, std.sync.Ordering.SeqCst);
+            lockdep_unlock_graph(g);
+            assert std.rt.atomic_load_at<u64>(g + G_LOCK_OWNER, std.sync.Ordering.Acquire) == 0u64;
+            assert std.rt.atomic_load_at<u32>(g + G_LOCK, std.sync.Ordering.Acquire) == G_LOCK_CLOSED;
+
+            // 2. Late slow-path waiter seeing !ready with G_LOCK == G_LOCK_CLOSED returns false and keeps 2.
+            std.rt.atomic_store_at<u64>(g + G_LOCK_OWNER, peer, std.sync.Ordering.SeqCst);
+            assert !lockdep_lock_graph_slow(g, me, peer);
+            assert std.rt.atomic_load_at<u32>(g + G_LOCK, std.sync.Ordering.Acquire) == G_LOCK_CLOSED;
+
+            // 3. Slow-path waiter seeing G_LOCK == G_LOCK_CLOSED even while state is READY returns false without setting 1.
+            let ready: u32 = lockdep_tag_pid(LD_STATE_READY, lockdep_os_pid());
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_STATE, ready, std.sync.Ordering.Release);
+            assert !lockdep_lock_graph_slow(g, me, peer);
+            assert std.rt.atomic_load_at<u32>(g + G_LOCK, std.sync.Ordering.Acquire) == G_LOCK_CLOSED;
+
+            // 4. Slow-path waiter seeing !ready while G_LOCK == 1 transitions it to G_LOCK_CLOSED (never leaves 1).
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_STATE, LD_STATE_OFF_GRAPH, std.sync.Ordering.Release);
+            std.rt.atomic_store_at<u32>(g + G_LOCK, 1u32, std.sync.Ordering.SeqCst);
+            assert !lockdep_lock_graph_slow(g, me, peer);
+            assert std.rt.atomic_load_at<u32>(g + G_LOCK, std.sync.Ordering.Acquire) == G_LOCK_CLOSED;
+
+            // 5. Atfork child hook closes G_LOCK == 1 -> G_LOCK_CLOSED on LD_STATE_OFF_GRAPH snapshot,
+            //    and never dereferences ROOT_LOCKDEP_GRAPH_LO/HI on plain LD_STATE_OFF.
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_LO, (g & 0xFFFF_FFFFu64).to_u32(), std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_HI, (g >> 32u64).to_u32(), std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_STATE, LD_STATE_OFF_GRAPH, std.sync.Ordering.Release);
+            std.rt.atomic_store_at<u32>(g + G_LOCK, 1u32, std.sync.Ordering.SeqCst);
+            lockdep_atfork_child();
+            assert std.rt.atomic_load_at<u32>(g + G_LOCK, std.sync.Ordering.Acquire) == G_LOCK_CLOSED;
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_LO, 0xDEAD_BEEFu32, std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_HI, 0u32, std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_STATE, LD_STATE_OFF, std.sync.Ordering.Release);
+            lockdep_atfork_child();
+            assert std.rt.atomic_load_at<u32>(root + ROOT_LOCKDEP_STATE, std.sync.Ordering.Acquire) == LD_STATE_OFF;
+
+            // 6. Saved stale parent-PID READY tag across a successful child reset to untagged READY
+            //    must neither report swept nor close the live child graph's G_LOCK.
+            let my_pid: u32 = lockdep_os_pid();
+            let stale_pid: u32 = if my_pid == 1u32 { 2u32 } else { 1u32 };
+            let stale_ready: u32 = lockdep_tag_pid(LD_STATE_READY, stale_pid);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_LO, (g & 0xFFFF_FFFFu64).to_u32(), std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_HI, (g >> 32u64).to_u32(), std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u32>(g + G_LOCK, 0u32, std.sync.Ordering.SeqCst);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_STATE, LD_STATE_READY, std.sync.Ordering.Release);
+            assert !lockdep_sweep_stale_ready(root + ROOT_LOCKDEP_STATE, stale_ready);
+            assert std.rt.atomic_load_at<u32>(root + ROOT_LOCKDEP_STATE, std.sync.Ordering.Acquire) == LD_STATE_READY;
+            lockdep_close_waiters(g);
+            assert std.rt.atomic_load_at<u32>(g + G_LOCK, std.sync.Ordering.Acquire) == 0u32;
+            // Restore plain LD_STATE_OFF and clear GRAPH_LO/HI before defer frees `g`.
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_STATE, LD_STATE_OFF, std.sync.Ordering.Release);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_LO, 0u32, std.sync.Ordering.Relaxed);
+            std.rt.atomic_store_at<u32>(root + ROOT_LOCKDEP_GRAPH_HI, 0u32, std.sync.Ordering.Relaxed);
+        })?;
+        assert ld_exited(st, 0i32) && msg.len() == 0u64;
+    }
+}
+
+test "lockdep_after_acquire resolves active thread on ts == 0 and honors LOCKDEP_TLS_OFF" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (st, msg): (i32, str) = std.test.child_report(|| {
+            // Disabled graph: ts == 0 caches LOCKDEP_TLS_OFF without mapping a graph.
+            let _ = child_enable_lockdep(LockdepMode.Off);
+            lockdep_after_acquire(0u64, 0xD1000u64, 0u64);
+            assert tls_get(TLS_LOCKDEP) == LOCKDEP_TLS_OFF && lockdep_mapped_bytes() == 0u64;
+
+            let g: u64 = child_enable_lockdep(LockdepMode.On);
+            assert tls_get(TLS_LOCKDEP) == 0u64 && ld_u32(g, G_TLS_BUMP) == 0u32 && ld_u32(g, G_TLS_LIVE) == 0u32;
+
+            // state_a == 0 and explicit LOCKDEP_TLS_OFF are immediate no-ops without touching TLS_LOCKDEP or allocating.
+            lockdep_after_acquire(0u64, 0u64, 0u64);
+            lockdep_after_acquire(LOCKDEP_TLS_OFF, 0xD1000u64, 0u64);
+            assert tls_get(TLS_LOCKDEP) == 0u64 && ld_u32(g, G_TLS_BUMP) == 0u32 && ld_u32(g, G_TLS_LIVE) == 0u32;
+
+            // Cached LOCKDEP_TLS_OFF stays a no-op for both ts == LOCKDEP_TLS_OFF and ts == 0, never resetting TLS_LOCKDEP to 0.
+            tls_set(TLS_LOCKDEP, LOCKDEP_TLS_OFF);
+            lockdep_after_acquire(LOCKDEP_TLS_OFF, 0xD1000u64, 0u64);
+            lockdep_after_acquire(0u64, 0xD1000u64, 0u64);
+            assert tls_get(TLS_LOCKDEP) == LOCKDEP_TLS_OFF && ld_u32(g, G_TLS_BUMP) == 0u32 && ld_u32(g, G_TLS_LIVE) == 0u32;
+
+            // Unsettled TLS (e.g. continuation resumed on a fresh carrier): ts == 0 resolves active thread state and pushes.
+            tls_set(TLS_LOCKDEP, 0u64);
+            lockdep_after_acquire(0u64, 0xD1000u64, 0u64);
+            let ts: u64 = tls_get(TLS_LOCKDEP);
+            assert ts > LOCKDEP_TLS_OFF && ld_u32(g, G_TLS_BUMP) == 1u32 && ld_u32(g, G_TLS_LIVE) == 1u32;
+            assert ld_u32(ts, TS_HELD_LEN) == 1u32 && ts_has_held(ts, 0xD1000u64);
+
+            // Subsequent ts == 0 reuses the cached slot; LOCKDEP_TLS_OFF remains a no-op even with live TLS.
+            lockdep_after_acquire(0u64, 0xD2000u64, 0u64);
+            assert tls_get(TLS_LOCKDEP) == ts && ld_u32(g, G_TLS_BUMP) == 1u32 && ld_u32(g, G_TLS_LIVE) == 1u32;
+            assert ld_u32(ts, TS_HELD_LEN) == 2u32 && ts_has_held(ts, 0xD2000u64);
+            lockdep_after_acquire(LOCKDEP_TLS_OFF, 0xD3000u64, 0u64);
+            assert tls_get(TLS_LOCKDEP) == ts && ld_u32(ts, TS_HELD_LEN) == 2u32;
+
+            // Re-entrant ts == 0 skips while TS_IN_LOCKDEP is set.
+            rt_store_u64(ts, TS_IN_LOCKDEP, 1u64);
+            lockdep_after_acquire(0u64, 0xD4000u64, 0u64);
+            assert ld_u32(ts, TS_HELD_LEN) == 2u32;
+            rt_store_u64(ts, TS_IN_LOCKDEP, 0u64);
+
+            lockdep_on_unlock(0xD2000u64);
+            lockdep_on_unlock(0xD1000u64);
+            assert ld_u32(ts, TS_HELD_LEN) == 0u32;
+        })?;
+        assert ld_exited(st, 0i32) && msg.len() == 0u64;
+    }
+}

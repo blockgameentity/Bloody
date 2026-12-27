@@ -1,0 +1,777 @@
+/// Bulk byte fills and sub-4 KiB host realloc: `Bytes.resize` word fills, `slice.copy_from`
+/// bulk copies, host `realloc` eligibility across classes 2..14 and uncached blocks, and growth and
+/// shrink across the 16..8192 boundaries under both normal and poisoned runs.
+namespace std.rt;
+
+/// Realloc eligibility at `data = 8` (non-null, never dereferenced): tests the size/align/flag gate.
+priv fn rr_can_realloc(cap: u64, new_cap: u64, elem_size: u64, elem_align: u64) -> bool {
+    buf_reallocs_aligned(8u64, cap, new_cap, elem_size, elem_align)
+}
+
+/// Fills a freshly taken block of `total`'s class with garbage and hands it back to the cache,
+/// so a following allocation through that class must zero it.
+priv fn rr_dirty_cached(total: u64) {
+    let k: u64 = class_of(total)
+    let d: u64 = buf_block(total, 16u64)
+    let span: u64 = alloc_size(k)
+    for i in 0..span { rt_store_u8(d, i, 0xAAu8) }
+    buf_free_bytes(d, total)
+}
+
+/// Grows a non-divisor item block through the host realloc path, drops it into the cache, then
+/// immediately takes that class's full usable span as a `Bytes` and fills every byte.
+priv fn rr_nondivisor_realloc_cycle(elem_size: u64, old_cap: u64, target_cap: u64) -> bool {
+    let old_items: u64 = old_cap * elem_size
+    let h: u64 = buf_alloc_checked(old_cap, elem_size, 0u64)
+    for i in 0..old_items { rt_store_u8(h, i, rr_byte_at(i)) }
+    let before: u64 = rt_state_get(STATE_HEAP_BYTES)
+    let (grown, _, new_cap): (u64, u64, u64) = buf_regrow_u8_val_aligned(h, old_cap, old_cap, elem_size, target_cap, false, item_align(elem_size), 0u64)
+    assert new_cap == target_cap
+    let new_total: u64 = new_cap * elem_size + BUF_GUARD_BYTES
+    let k: u64 = class_of(new_total)
+    assert k >= SLAB_CLASSES && k < BUF_CACHE_CLASSES
+    assert rt_state_get(STATE_HEAP_BYTES) == before + alloc_size(k)
+    for i in 0..old_items { assert rt_load_u8(grown, i) == rr_byte_at(i) }
+    assert rt_load_u64(grown, new_cap * elem_size) == 0u64
+    buf_free_sized(grown, new_cap, elem_size)
+    let usable: u64 = alloc_size(k) - BUF_GUARD_BYTES
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(usable)
+    assert b.cap() == usable
+    b.resize(usable, 0x5Au8)
+    for i in 0..usable { assert b.byte(i) == 0x5Au8 }
+    true
+}
+
+/// Deterministic byte pattern for index `i`, independent of buffer growth step.
+priv fn rr_byte_at(i: u64) -> u8 { ((i * 37u64 + 11u64) & 255u64).to_u8() }
+
+priv fn rr_bytes_match(ptr: u64, len: u64) -> bool {
+    let ok = true
+    for i in 0..len { ok = ok && rt_load_u8(ptr, i) == rr_byte_at(i) }
+    ok
+}
+
+/// Compile-time smoke for the bulk tail fill: BIR VM `Bytes.resize` must match runtime.
+priv fn rr_vm_resize() -> bool {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.resize(37u64, 0xA5u8)
+    if b.len() != 37u64 { return false }
+    let ok = true
+    for i in 0..37u64 { ok = ok && b.byte(i) == 0xA5u8 }
+    b.resize(9u64, 0u8)
+    ok && b.len() == 9u64 && b.byte(8u64) == 0xA5u8
+}
+
+priv const RR_VM_RESIZE_CHECK: bool = rr_vm_resize();
+
+@derive(Copy)
+@align(32)
+pub struct RRAligned32 {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+test "Bytes.resize zero and non-zero fills cover every tail width and preserve prefixes across shrink and grow" {
+    assert RR_VM_RESIZE_CHECK
+    let lens: [u64; 42] = [
+        0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 15u64, 16u64, 17u64,
+        23u64, 24u64, 25u64, 31u64, 32u64, 33u64, 37u64, 63u64, 64u64, 65u64, 120u64,
+        121u64, 127u64, 128u64, 129u64, 255u64, 256u64, 257u64, 511u64, 512u64, 513u64,
+        1016u64, 1017u64, 2040u64, 2041u64, 4088u64, 4089u64, 8192u64, 8193u64,
+    ]
+    for fill in [0u8, 1u8, 0x5Au8, 0xFFu8] {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        let prev: u64 = 0u64
+        for k in 0..lens.len {
+            let n: u64 = lens[k]
+            b.resize(n, fill)
+            assert b.len() == n
+            for i in prev..n { assert b.byte(i) == fill }
+            prev = n
+        }
+        // Shrink in place leaves the prefix; grow back with a different fill.
+        b.resize(1000u64, 0u8)
+        assert b.len() == 1000u64 && b.byte(0u64) == fill && b.byte(999u64) == fill
+        b.resize(8193u64, fill ^ 0x5Au8)
+        for i in 0..1000u64 { assert b.byte(i) == fill }
+        for i in 1000u64..8193u64 { assert b.byte(i) == (fill ^ 0x5Au8) }
+        // Re-grow within existing capacity with every small fill path.
+        b.resize(17u64, 0u8)
+        assert b.len() == 17u64
+        for i in 0..17u64 { assert b.byte(i) == fill }
+        b.resize(37u64, 0x33u8)
+        for i in 17u64..37u64 { assert b.byte(i) == 0x33u8 }
+    }
+}
+
+test "slice.copy_from copies all lengths and element widths with no allocation and keeps destination tails" {
+    provide { Arena } {
+        for n in [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 37u64] {
+            let src_u8: [u8] = std.slice.new<u8>(n, 0u8)
+            for i in 0..n { src_u8[i] = (i * 13u64 + 5u64).to_u8() }
+            let dst_u8: [u8] = std.slice.new<u8>(n + 3u64, 0xEEu8)
+            for i in 0..n + 3u64 { dst_u8[i] = 0xEEu8 }
+            let before = std.perf.heap_allocs()
+            assert std.slice.copy_from<u8>(mut dst_u8, src_u8) == n
+            assert std.perf.heap_allocs() == before
+            for i in 0..n { assert dst_u8[i] == src_u8[i] }
+            for i in n..n + 3u64 { assert dst_u8[i] == 0xEEu8 }
+
+            let src_u32: [u32] = std.slice.new<u32>(n, 0u32)
+            for i in 0..n { src_u32[i] = (i * 37u64 + 11u64).to_u32() }
+            let dst_u32: [u32] = std.slice.new<u32>(n + 2u64, 0u32)
+            for i in 0..n + 2u64 { dst_u32[i] = 0xDEADBEEFu32 }
+            assert std.slice.copy_from<u32>(mut dst_u32, src_u32) == n
+            for i in 0..n { assert dst_u32[i] == src_u32[i] }
+            for i in n..n + 2u64 { assert dst_u32[i] == 0xDEADBEEFu32 }
+
+            let src_u64: [u64] = std.slice.new<u64>(n, 0u64)
+            for i in 0..n { src_u64[i] = i * 0x0101_0101u64 + 7u64 }
+            let dst_u64: [u64] = std.slice.new<u64>(n, 0u64)
+            for i in 0..n { dst_u64[i] = 0xFFFF_FFFF_FFFF_FFFFu64 }
+            assert std.slice.copy_from<u64>(mut dst_u64, src_u64) == n
+            for i in 0..n { assert dst_u64[i] == src_u64[i] }
+        }
+        // Longer source truncates to the destination and never touches the source tail.
+        let long_src: [u32] = std.slice.new<u32>(20u64, 0u32)
+        for i in 0..20u64 { long_src[i] = (i + 1u64).to_u32() }
+        let short_dst: [u32] = std.slice.new<u32>(7u64, 0u32)
+        assert std.slice.copy_from<u32>(mut short_dst, long_src) == 7u64
+        for i in 0..7u64 { assert short_dst[i] == (i + 1u64).to_u32() }
+        for i in 7u64..20u64 { assert long_src[i] == (i + 1u64).to_u32() }
+    }
+}
+
+test "sub-4KiB host blocks regrow by realloc across classes 2..14 and uncached sizes with bytes and guard intact" {
+    let saved = tls_get(TLS_FLAGS)
+    buf_flush()
+    tls_set(TLS_FLAGS, CACHE_SAN_INIT)
+    let sizes: [u64; 38] = [
+        16u64, 17u64, 24u64, 25u64, 32u64, 33u64, 56u64, 57u64, 64u64, 65u64,
+        120u64, 121u64, 128u64, 129u64, 248u64, 249u64, 256u64, 257u64, 504u64, 505u64,
+        512u64, 513u64, 1016u64, 1017u64, 1024u64, 1025u64, 2040u64, 2041u64, 2048u64, 2049u64,
+        4088u64, 4089u64, 4095u64, 4096u64, 4097u64, 8191u64, 8192u64, 8193u64,
+    ]
+    let first: u64 = sizes[0]
+    let start = buf_alloc_exact_buf_aligned(first, 1u64, 1u64, 0u64)
+    for i in 0..first { rt_store_u8(start, i, rr_byte_at(i)) }
+    let ptr: u64 = start
+    let len: u64 = first
+    let cap: u64 = first
+    assert rr_bytes_match(ptr, len) && rt_load_u64(ptr, cap) == 0u64
+    let grown_ptr: u64 = ptr
+    let grown_len: u64 = len
+    let grown_cap: u64 = cap
+    for k in 1u64..sizes.len {
+        let target: u64 = sizes[k]
+        let (fresh, new_len, new_cap): (u64, u64, u64) = buf_regrow_u8_val_aligned(grown_ptr, grown_len, grown_cap, grown_len, target, true, 1u64, 0u64)
+        for i in grown_len..new_len { rt_store_u8(fresh, i, rr_byte_at(i)) }
+        grown_ptr = fresh
+        grown_len = new_len
+        grown_cap = new_cap
+        assert grown_len == target
+        assert rr_bytes_match(grown_ptr, grown_len)
+        assert rt_load_u64(grown_ptr, grown_cap) == 0u64
+    }
+    let shrunk_ptr: u64 = grown_ptr
+    let shrunk_len: u64 = grown_len
+    let shrunk_cap: u64 = grown_cap
+    for k in 1u64..sizes.len {
+        let target: u64 = sizes[sizes.len - 1u64 - k]
+        let (fresh, new_len, new_cap): (u64, u64, u64) = buf_regrow_u8_val_aligned(shrunk_ptr, shrunk_len, shrunk_cap, shrunk_len, target, true, 1u64, 0u64)
+        shrunk_ptr = fresh
+        shrunk_len = new_len
+        shrunk_cap = new_cap
+        assert shrunk_len == target
+        assert rr_bytes_match(shrunk_ptr, shrunk_len)
+        assert rt_load_u64(shrunk_ptr, shrunk_cap) == 0u64
+    }
+    buf_flush()
+    tls_set(TLS_FLAGS, saved)
+    buf_free_sized(shrunk_ptr, shrunk_cap, 1u64)
+    buf_flush()
+}
+
+test "realloc eligibility starts past slab class 1 and refuses over-aligned items and active sanitizers" {
+    let saved = tls_get(TLS_FLAGS)
+    buf_flush()
+    tls_set(TLS_FLAGS, CACHE_SAN_INIT)
+    if std.os.target_os() != 2u8 && std.os.target_os() != 3u8 {
+        // Slab classes 0 and 1 include the 8-byte guard: total <= 64 is never host-reallocated.
+        assert !rr_can_realloc(56u64, 120u64, 1u64, 1u64) && !rr_can_realloc(120u64, 56u64, 1u64, 1u64)
+        assert !rr_can_realloc(7u64, 16u64, 8u64, 8u64) && !rr_can_realloc(16u64, 7u64, 8u64, 8u64)
+        assert !rr_can_realloc(0u64, 120u64, 1u64, 1u64) && !rr_can_realloc(120u64, 0u64, 1u64, 1u64)
+        assert rr_can_realloc(57u64, 57u64, 1u64, 1u64) && rr_can_realloc(120u64, 120u64, 1u64, 1u64)
+        // Host-backed classes 2..14 (72..4104 B) and uncached blocks (>4096 B), both directions.
+        for (cap, new_cap, elem) in [
+            (57u64, 96u64, 1u64), (96u64, 97u64, 1u64), (128u64, 129u64, 1u64),
+            (256u64, 257u64, 1u64), (384u64, 385u64, 1u64), (512u64, 513u64, 1u64),
+            (768u64, 769u64, 1u64), (1024u64, 1025u64, 1u64), (1536u64, 1537u64, 1u64),
+            (2048u64, 2049u64, 1u64), (3072u64, 3073u64, 1u64), (4096u64, 4097u64, 1u64),
+            (5000u64, 9000u64, 1u64),
+            (8u64, 16u64, 8u64), (16u64, 32u64, 8u64), (32u64, 64u64, 8u64),
+            (64u64, 128u64, 8u64), (128u64, 256u64, 8u64), (256u64, 512u64, 8u64),
+            (500u64, 1024u64, 8u64),
+        ] {
+            assert rr_can_realloc(cap, new_cap, elem, 16u64) && rr_can_realloc(new_cap, cap, elem, 16u64)
+        }
+        // 32- and 64-byte aligned items never take host realloc (malloc only promises 16).
+        assert !rr_can_realloc(100u64, 200u64, 32u64, 32u64) && !rr_can_realloc(200u64, 100u64, 32u64, 32u64)
+        assert !rr_can_realloc(100u64, 200u64, 64u64, 64u64)
+    }
+    // Active sanitizer flags keep the copying regrowth.
+    for flags in [CACHE_SCRUB_ON, CACHE_NOCACHE_ON, CACHE_GUARD_ON, CACHE_SCRUB_ON | CACHE_NOCACHE_ON | CACHE_GUARD_ON] {
+        tls_set(TLS_FLAGS, CACHE_SAN_INIT | flags)
+        assert !rr_can_realloc(120u64, 121u64, 1u64, 1u64)
+    }
+    tls_set(TLS_FLAGS, saved)
+}
+
+
+test "non-divisor element sizes grow by realloc and return full class blocks to cache without heap corruption" {
+    let saved = tls_get(TLS_FLAGS)
+    buf_flush()
+    tls_set(TLS_FLAGS, CACHE_SAN_INIT)
+    for (elem_size, old_cap, target_cap) in [(24u64, 5u64, 10u64), (48u64, 2u64, 5u64), (80u64, 1u64, 3u64), (200u64, 1u64, 2u64), (1032u64, 1u64, 3u64)] {
+        assert rr_nondivisor_realloc_cycle(elem_size, old_cap, target_cap)
+        buf_flush()
+    }
+    tls_set(TLS_FLAGS, saved)
+}
+
+test "buf_alloc_zeroed_buf zeroes pre-dirtied cached blocks across every total from 8 through 65" {
+    let saved = tls_get(TLS_FLAGS)
+    buf_flush()
+    tls_set(TLS_FLAGS, CACHE_SAN_INIT)
+    for total in 8u64..=65u64 {
+        buf_flush()
+        rr_dirty_cached(total)
+        let want: u64 = if total == 8u64 { 1u64 } else { total - 8u64 }
+        let elem: u64 = if total == 8u64 { 0u64 } else { 1u64 }
+        let p: u64 = buf_alloc_zeroed_buf(want, elem, 0u64)
+        for i in 0..total { assert rt_load_u8(p, i) == 0u8 }
+        buf_free_sized(p, want, elem)
+    }
+    for n in 1u64..=8u64 {
+        buf_flush()
+        rr_dirty_cached(n * 8u64 + BUF_GUARD_BYTES)
+        let v: Vec<u64> = Vec.filled(n, 0u64)
+        assert v.len() == n
+        for i in 0..n { assert v[i] == 0u64 }
+    }
+    for n in 1u64..=16u64 {
+        buf_flush()
+        rr_dirty_cached(n * 4u64 + BUF_GUARD_BYTES)
+        let v: Vec<u32> = Vec.filled(n, 0u32)
+        assert v.len() == n
+        for i in 0..n { assert v[i] == 0u32 }
+    }
+    for n in 1u64..=24u64 {
+        buf_flush()
+        rr_dirty_cached(n * 2u64 + BUF_GUARD_BYTES)
+        let v: Vec<u16> = Vec.filled(n, 0u16)
+        assert v.len() == n
+        for i in 0..n { assert v[i] == 0u16 }
+    }
+    buf_flush()
+    tls_set(TLS_FLAGS, saved)
+}
+
+test "Vec, Bytes and 32-byte aligned items grow and shrink across 16..8192 boundaries with non-zero fills under the active sanitizer" {
+    assert std.mem.align_of<RRAligned32>() == 32u64 && std.mem.size_of<RRAligned32>() == 32u64
+
+    let v = Vec.new<u64>()
+    for i in 0..1100u64 { v.push(i * 7u64 + 3u64) }
+    assert v.len() == 1100u64
+    for i in 0..1100u64 { assert v[i] == i * 7u64 + 3u64 }
+    v.truncate(17u64)
+    assert v.len() == 17u64
+    for i in 0..17u64 { assert v[i] == i * 7u64 + 3u64 }
+    for i in 17u64..300u64 { v.push(i * 7u64 + 3u64) }
+    for i in 0..300u64 { assert v[i] == i * 7u64 + 3u64 }
+
+    let words: Vec<u32> = Vec.filled(257u64, 0xA5A5_5A5Au32)
+    assert words.len() == 257u64
+    for i in 0..257u64 { assert words[i] == 0xA5A5_5A5Au32 }
+    let bytes: Vec<u8> = Vec.filled(4099u64, 0x7Eu8)
+    assert bytes.len() == 4099u64
+    for i in 0..4099u64 { assert bytes[i] == 0x7Eu8 }
+
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let prev: u64 = 0u64
+    for n in [16u64, 17u64, 33u64, 57u64, 65u64, 121u64, 129u64, 249u64, 257u64, 505u64, 513u64, 1017u64, 1025u64, 2041u64, 2049u64, 4089u64, 4097u64, 8192u64, 8193u64] {
+        b.resize(n, 0x5Au8)
+        for i in prev..n { assert b.byte(i) == 0x5Au8 }
+        prev = n
+    }
+    b.resize(37u64, 0u8)
+    assert b.len() == 37u64
+    for i in 0..37u64 { assert b.byte(i) == 0x5Au8 }
+    b.resize(5000u64, 0xC3u8)
+    for i in 0..37u64 { assert b.byte(i) == 0x5Au8 }
+    for i in 37u64..5000u64 { assert b.byte(i) == 0xC3u8 }
+
+    let al = Vec.new<RRAligned32>()
+    for i in 0..300u64 {
+        al.push(RRAligned32 { a: i, b: i * 3u64 + 1u64, c: i * 5u64 + 2u64, d: i * 7u64 + 3u64 })
+    }
+    assert al.len() == 300u64
+    for i in 0..300u64 {
+        let x: RRAligned32 = al[i]
+        assert x.a == i && x.b == i * 3u64 + 1u64 && x.c == i * 5u64 + 2u64 && x.d == i * 7u64 + 3u64
+    }
+    al.truncate(5u64)
+    assert al.len() == 5u64
+    for i in 0..5u64 {
+        assert al[i].a == i && al[i].b == i * 3u64 + 1u64 && al[i].c == i * 5u64 + 2u64 && al[i].d == i * 7u64 + 3u64
+    }
+}
+
+test "sub-4KiB resize swaps into a warm TLS head across classes 2..14 and handles same-class, full old list, uncached shrink, and clamping" {
+    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { return () }
+    let saved = tls_get(TLS_FLAGS)
+    buf_flush()
+    tls_set(TLS_FLAGS, CACHE_SAN_INIT)
+
+    // 1. Growing across every adjacent cached pair k=2..13 -> k+1 reuses the warm head, zeroes
+    //    the guard word, preserves bytes, charges exact alloc/byte counts, and caches the old block.
+    for old_k in BUF_CACHE_CELL_CLASSES..(BUF_CACHE_CLASSES - 1u64) {
+        buf_flush()
+        let dst_k: u64 = old_k + 1u64
+        let old_usable: u64 = alloc_size(old_k) - BUF_GUARD_BYTES
+        let dst_usable: u64 = alloc_size(dst_k) - BUF_GUARD_BYTES
+        let old: u64 = buf_block(alloc_size(old_k), 16u64)
+        for i in 0..old_usable { rt_store_u8(old, i, rr_byte_at(i)) }
+        let warm: u64 = buf_block(alloc_size(dst_k), 16u64)
+        for i in 0..alloc_size(dst_k) { rt_store_u8(warm, i, 0xCCu8) }
+        buf_free_bytes(warm, alloc_size(dst_k))
+        let a0: u64 = rt_state_get(STATE_HEAP_ALLOCS)
+        let b0: u64 = rt_state_get(STATE_HEAP_BYTES)
+        let (grown, new_len, new_cap): (u64, u64, u64) = buf_regrow_u8_val_aligned(old, old_usable, old_usable, old_usable, old_usable + 1u64, true, 1u64, 0u64)
+        assert grown == warm && new_len == old_usable + 1u64 && new_cap == dst_usable
+        assert rt_state_get(STATE_HEAP_ALLOCS) == a0 + 1u64
+        assert rt_state_get(STATE_HEAP_BYTES) == b0 + alloc_size(dst_k)
+        assert rr_bytes_match(grown, old_usable)
+        assert rt_load_u64(grown, new_cap) == 0u64
+        let reused_old: u64 = buf_block(alloc_size(old_k), 16u64)
+        assert reused_old == old
+        buf_free_bytes(reused_old, alloc_size(old_k))
+        buf_free_sized(grown, new_cap, 1u64)
+    }
+
+    // 2. Mod-32 structs with align = 8 via buf_grow_val_aligned under buf_cap(want) (32B: 8->16
+    //    crossing class 6 -> 8, 64B: 8->16 crossing class 8 -> 10).
+    for (elem, cap0, cap1, k0, k1) in [(32u64, 8u64, 16u64, 6u64, 8u64), (64u64, 8u64, 16u64, 8u64, 10u64)] {
+        buf_flush()
+        let old: u64 = buf_block(alloc_size(k0), 8u64)
+        let keep: u64 = cap0 * elem
+        for i in 0..keep { rt_store_u8(old, i, rr_byte_at(i)) }
+        let warm: u64 = buf_block(alloc_size(k1), 8u64)
+        buf_free_bytes(warm, alloc_size(k1))
+        let a0: u64 = rt_state_get(STATE_HEAP_ALLOCS)
+        let b0: u64 = rt_state_get(STATE_HEAP_BYTES)
+        let (grown, new_cap): (u64, u64) = buf_grow_val_aligned(old, cap0, cap0, elem, 8u64, 0u64)
+        assert grown == warm && new_cap == cap1
+        assert rt_state_get(STATE_HEAP_ALLOCS) == a0 + 1u64
+        assert rt_state_get(STATE_HEAP_BYTES) == b0 + alloc_size(k1)
+        assert rr_bytes_match(grown, keep)
+        assert rt_load_u64(grown, new_cap * elem) == 0u64
+        assert buf_block(alloc_size(k0), 8u64) == old
+        buf_free_bytes(old, alloc_size(k0))
+        buf_free_sized(grown, new_cap, elem)
+    }
+
+    // 3. Same-class resize (old_k == k == 2, 72 B class) leaves the warm head untouched and stays on realloc.
+    buf_flush()
+    let same_old: u64 = buf_alloc_checked_aligned(60u64, 1u64, 1u64, 0u64)
+    for i in 0..60u64 { rt_store_u8(same_old, i, rr_byte_at(i)) }
+    let same_warm: u64 = buf_block(72u64, 16u64)
+    buf_free_bytes(same_warm, 72u64)
+    let (same_grown, same_len, same_cap): (u64, u64, u64) = buf_regrow_u8_val_aligned(same_old, 60u64, 60u64, 60u64, 64u64, true, 1u64, 0u64)
+    assert same_grown != same_warm && same_len == 64u64 && same_cap == 64u64
+    assert rr_bytes_match(same_grown, 60u64) && rt_load_u64(same_grown, 64u64) == 0u64
+    let still_warm: u64 = buf_block(72u64, 16u64)
+    assert still_warm == same_warm
+    buf_free_bytes(still_warm, 72u64)
+    buf_free_sized(same_grown, same_cap, 1u64)
+
+    // 4. Full old-class list (k=7, depth 16): swaps into warm k=8 and releases old via host free
+    //    without overflowing k=7's list or corrupting the top entry.
+    buf_flush()
+    assert buf_cache_depth(7u64) == 16u64
+    let full_old: u64 = buf_block(392u64, 16u64)
+    for i in 0..384u64 { rt_store_u8(full_old, i, rr_byte_at(i)) }
+    let full_warm: u64 = buf_block(520u64, 16u64)
+    buf_free_bytes(full_warm, 520u64)
+    let hold: [u64; 16] = [0u64; 16]
+    for i in 0..16u64 { hold[i] = buf_block(392u64, 16u64) }
+    for i in 0..16u64 { buf_free_bytes(hold[i], 392u64) }
+    let top_before: u64 = hold[15]
+    let (full_grown, _, full_cap): (u64, u64, u64) = buf_regrow_u8_val_aligned(full_old, 384u64, 384u64, 384u64, 385u64, true, 1u64, 0u64)
+    assert full_grown == full_warm && full_cap == 512u64
+    assert rr_bytes_match(full_grown, 384u64) && rt_load_u64(full_grown, full_cap) == 0u64
+    let top_after: u64 = buf_block(392u64, 16u64)
+    assert top_after == top_before && top_after != full_old
+    buf_free_bytes(top_after, 392u64)
+    buf_free_sized(full_grown, full_cap, 1u64)
+
+    // 5. Shrink from uncached (5000 B, old_k >= 15) into warm class 6 (264 B usable 256) and clamp keep.
+    buf_flush()
+    let big: u64 = buf_alloc_checked_aligned(5000u64, 1u64, 1u64, 0u64)
+    for i in 0..300u64 { rt_store_u8(big, i, rr_byte_at(i)) }
+    let sh_warm: u64 = buf_block(264u64, 16u64)
+    buf_free_bytes(sh_warm, 264u64)
+    let (sh_grown, sh_len, sh_cap): (u64, u64, u64) = buf_regrow_u8_val_aligned(big, 5000u64, 5000u64, 9000u64, 200u64, true, 1u64, 0u64)
+    assert sh_grown == sh_warm && sh_len == 200u64 && sh_cap == 256u64
+    assert rr_bytes_match(sh_grown, 256u64) && rt_load_u64(sh_grown, sh_cap) == 0u64
+    buf_free_sized(sh_grown, sh_cap, 1u64)
+
+    // 6. Zero-keep resize and keep > cap * elem_size on a warm class transition.
+    buf_flush()
+    let z_old: u64 = buf_block(136u64, 16u64)
+    let z_warm: u64 = buf_block(264u64, 16u64)
+    buf_free_bytes(z_warm, 264u64)
+    let (z_grown, _, z_cap): (u64, u64, u64) = buf_regrow_u8_val_aligned(z_old, 0u64, 120u64, 0u64, 200u64, true, 1u64, 0u64)
+    assert z_grown == z_warm && rt_load_u64(z_grown, z_cap) == 0u64
+    assert buf_block(136u64, 16u64) == z_old
+    buf_free_bytes(z_old, 136u64)
+    buf_free_sized(z_grown, z_cap, 1u64)
+
+    buf_flush()
+    let c_old: u64 = buf_block(136u64, 16u64)
+    for i in 0..120u64 { rt_store_u8(c_old, i, rr_byte_at(i)) }
+    rt_store_u8(c_old, 120u64, 0xEEu8)
+    let c_warm: u64 = buf_block(264u64, 16u64)
+    for i in 0..256u64 { rt_store_u8(c_warm, i, 0xAAu8) }
+    buf_free_bytes(c_warm, 264u64)
+    let (c_grown, _, c_cap): (u64, u64, u64) = buf_regrow_u8_val_aligned(c_old, 500u64, 120u64, 500u64, 200u64, true, 1u64, 0u64)
+    assert c_grown == c_warm && rr_bytes_match(c_grown, 120u64) && rt_load_u8(c_grown, 120u64) == 0xAAu8 && rt_load_u64(c_grown, c_cap) == 0u64
+    assert buf_block(136u64, 16u64) == c_old
+    buf_free_bytes(c_old, 136u64)
+    buf_free_sized(c_grown, c_cap, 1u64)
+
+    buf_flush()
+    tls_set(TLS_FLAGS, saved)
+    buf_flush()
+}
+
+test "extended cache-class LUTs match class_of_ext and alloc_size_ext across all cached sizes" {
+    for ib in 57u64..=(BUF_CACHE_CLASS_MAX - BUF_GUARD_BYTES) {
+        assert buf_class_ext_fast(ib) == class_of_ext(ib + BUF_GUARD_BYTES)
+        assert buf_class_ext_fast(ib) >= 2u64 && buf_class_ext_fast(ib) < BUF_CACHE_CLASSES
+    }
+    for k in 0u64..BUF_CACHE_CLASSES {
+        let expected: u64 = if k < 2u64 { BUF_CACHE_MIN << k } else { alloc_size_ext(k) }
+        assert buf_alloc_size_fast(k) == expected
+        assert alloc_size(k) == expected
+    }
+    assert buf_alloc_size_fast(BUF_CACHE_CLASSES) == 0u64
+}
+
+test "str_free_val caches extended classes 2..=14 inline in plain mode and delegates full lists and uncached sizes" {
+    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { return () }
+    let saved = tls_get(TLS_FLAGS)
+    buf_flush()
+    tls_set(TLS_FLAGS, CACHE_SAN_INIT)
+
+    for k in 2u64..BUF_CACHE_CLASSES {
+        buf_flush()
+        let span: u64 = alloc_size(k)
+        let cap: u64 = span - BUF_GUARD_BYTES
+        let p0: u64 = buf_block(span, 16u64)
+        str_free_val(p0, cap)
+        assert buf_block(span, 16u64) == p0
+        assert tls_get(TLS_BUF_EXT) >= 8u64
+        str_free_val(p0, cap)
+        assert rt_load_u64(tls_get(TLS_BUF_EXT), k << 3u64) == p0
+        assert buf_block(span, 16u64) == p0
+        buf_free_bytes(p0, span)
+    }
+
+    buf_flush()
+    let p57: u64 = buf_block(72u64, 16u64)
+    str_free_val(p57, 57u64)
+    assert tls_get(TLS_BUF_EXT) >= 8u64
+    assert rt_load_u64(tls_get(TLS_BUF_EXT), 2u64 << 3u64) == p57
+    assert buf_block(72u64, 16u64) == p57
+    str_free_val(p57, 57u64)
+    assert rt_load_u64(tls_get(TLS_BUF_EXT), 2u64 << 3u64) == p57
+    assert buf_block(72u64, 16u64) == p57
+    buf_free_bytes(p57, 72u64)
+
+    buf_flush()
+    assert buf_cache_depth(14u64) == 8u64
+    let hold: [u64; 9] = [0u64; 9]
+    for i in 0..9u64 { hold[i] = buf_block(4104u64, 16u64) }
+    for i in 0..9u64 { str_free_val(hold[i], 4096u64) }
+    assert tls_get(TLS_BUF_EXT) >= 8u64
+    assert rt_load_u64(tls_get(TLS_BUF_EXT), 14u64 << 3u64) == hold[7]
+    assert rt_load_u64(hold[7], 8u64) == 8u64
+    buf_flush()
+
+    // cap = 4097 (span 4105) is uncached: str_free_val leaves the warm table and head cells
+    // untouched.
+    let warm: u64 = buf_block(72u64, 16u64)
+    str_free_val(warm, 64u64)
+    let table0: u64 = tls_get(TLS_BUF_EXT)
+    assert table0 >= 8u64
+    let snap0: [u64; 15] = [0u64; 15]
+    for k in 0..BUF_CACHE_CLASSES { snap0[k] = rt_load_u64(table0, k << 3u64) }
+    assert snap0[2] == warm
+    let head0_0: u64 = tls_get(TLS_BUF_HEAD_0)
+    let head0_1: u64 = tls_get(TLS_BUF_HEAD_1)
+    let pu: u64 = buf_block(4105u64, 16u64)
+    str_free_val(pu, 4097u64)
+    assert tls_get(TLS_BUF_EXT) == table0
+    assert tls_get(TLS_BUF_HEAD_0) == head0_0 && tls_get(TLS_BUF_HEAD_1) == head0_1
+    for k in 0..BUF_CACHE_CLASSES { assert rt_load_u64(table0, k << 3u64) == snap0[k] }
+    buf_flush()
+
+    // Active sanitizer (NOCACHE): the inline extended-class link is bypassed and the block goes
+    // straight to the host, leaving the warm table untouched.
+    tls_set(TLS_FLAGS, CACHE_SAN_INIT)
+    let wn: u64 = buf_block(72u64, 16u64)
+    str_free_val(wn, 64u64)
+    let tn: u64 = tls_get(TLS_BUF_EXT)
+    assert tn >= 8u64
+    let snap_n: [u64; 15] = [0u64; 15]
+    for k in 0..BUF_CACHE_CLASSES { snap_n[k] = rt_load_u64(tn, k << 3u64) }
+    assert snap_n[2] == wn
+    let hn0: u64 = tls_get(TLS_BUF_HEAD_0)
+    let hn1: u64 = tls_get(TLS_BUF_HEAD_1)
+    tls_set(TLS_FLAGS, CACHE_SAN_INIT | CACHE_NOCACHE_ON)
+    let pn: u64 = rt_alloc(72u64)
+    assert pn != 0u64
+    str_free_val(pn, 64u64)
+    assert tls_get(TLS_BUF_EXT) == tn
+    assert tls_get(TLS_BUF_HEAD_0) == hn0 && tls_get(TLS_BUF_HEAD_1) == hn1
+    for k in 0..BUF_CACHE_CLASSES { assert rt_load_u64(tn, k << 3u64) == snap_n[k] }
+    tls_set(TLS_FLAGS, CACHE_SAN_INIT)
+    buf_flush()
+
+    // BLOOD_RT_SCRUB keeps the cache on: the inline link is bypassed and the block goes through
+    // buf_free_bytes -> cache_give_scrub, which scrubs it and tags its link word. Warm TLS_BUF_EXT
+    // through class 3 (104-byte span, cap 96) so slot 2 stays empty (depth 0), ensuring the scrub
+    // result can only come from str_free_slow rather than a tagged depth masking str_plain_cache.
+    tls_set(TLS_FLAGS, CACHE_SAN_INIT | CACHE_SCRUB_ON)
+    let w3: u64 = rt_alloc(104u64)
+    assert w3 != 0u64
+    buf_free_bytes(w3, 104u64)
+    let ts: u64 = tls_get(TLS_BUF_EXT)
+    assert ts >= 8u64
+    assert rt_load_u64(ts, 3u64 << 3u64) == w3
+    assert rt_load_u64(ts, 2u64 << 3u64) == 0u64
+    let ps: u64 = rt_alloc(72u64)
+    assert ps != 0u64
+    rt_store_u8(ps, 16u64, 0x42u8)
+    rt_store_u8(ps, 63u64, 0x42u8)
+    str_free_val(ps, 64u64)
+    assert tls_get(TLS_BUF_EXT) == ts
+    assert rt_load_u64(ts, 2u64 << 3u64) == ps
+    assert rt_load_u64(ts, 3u64 << 3u64) == w3
+    assert rt_load_u64(ps, 8u64) != 1u64
+    assert (rt_load_u64(ps, 8u64) & 0xFFFF_FFFF_FFFF_FE00u64) != 0u64
+    assert cache_links_intact(ps) && cache_scrub_intact(ps, 2u64)
+    assert rt_load_u8(ps, 16u64) == 0xDDu8 && rt_load_u8(ps, 63u64) == 0xDDu8
+    tls_set(TLS_FLAGS, CACHE_SAN_INIT)
+    buf_flush()
+
+    // Active site + live profiler: CACHE_PROF_SITES_ON is the only bit in CACHE_ALLOC_FAST_MASK
+    // (CACHE_PROF_LIVE_ON sits outside it), so it alone makes str_plain_cache false; the slow path
+    // runs rt_prof_live_free before re-caching through cache_give_ext into slot 2. Run in a forked
+    // child so the profile retain block and TLS state never pollute the parent.
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, _) = std.test.child_report(|| {
+            tls_set(TLS_FLAGS, CACHE_SAN_INIT)
+            buf_flush()
+            std.rt.atomic_store_at<u64>(root_at(ROOT_PROF_CTL), 0u64, std.sync.Ordering.Release)
+            // Class 3 (104-byte span, cap 96) warms TLS_BUF_EXT with slot 2 empty (depth 0).
+            let wp: u64 = rt_alloc(104u64)
+            assert wp != 0u64
+            buf_free_bytes(wp, 104u64)
+            let tp: u64 = tls_get(TLS_BUF_EXT)
+            assert tp >= 8u64
+            assert rt_load_u64(tp, 3u64 << 3u64) == wp
+            assert rt_load_u64(tp, 2u64 << 3u64) == 0u64
+            let cfg = ProfRetainConfig { want_sites: false, want_live: true, sample_word: 0 }
+            rt_prof_init_retain(cfg)
+            let ptr: u64 = rt_prof_retain_ptr()
+            assert ptr != 0u64
+            let shards = std.rt.atomic_load_at<u64>(ptr + PROF_RET_LIVE_SHARDS, .Acquire)
+            assert shards != 0
+            let pp: u64 = buf_block(72u64, 16u64)
+            assert pp != 0u64
+            prof_live_alloc_in(ptr, shards, pp, 11, 1, 64)
+            assert prof_live_totals_quiescent(ptr).0 == 1u64
+            tls_set(TLS_FLAGS, CACHE_SAN_INIT | CACHE_PROF_SITES_ON | CACHE_PROF_LIVE_ON)
+            assert !str_plain_cache()
+            str_free_val(pp, 64u64)
+            assert tls_get(TLS_BUF_EXT) == tp
+            assert rt_load_u64(tp, 2u64 << 3u64) == pp
+            assert rt_load_u64(tp, 3u64 << 3u64) == wp
+            assert prof_live_totals_quiescent(ptr).0 == 0u64
+        })?
+        assert status == 0i32
+    }
+
+    // Unlatched flags (0): str_plain_cache is false, so str_free_val delegates to buf_free_bytes,
+    // which latches flags through rt_sanitize_init: a settled ROOT_SAN_ONCE is inherited as-is (the
+    // environment is read only when ROOT_SAN_ONCE == 0). Run in a forked child so setting
+    // ROOT_SAN_ONCE and latching TLS_FLAGS never leak into the parent; the child pins ROOT_SAN_ONCE
+    // to scrub-on so the assertions hold identically under default, BLOOD_RT_SCRUB=1, and
+    // BLOOD_RT_NOCACHE=1 environments.
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, _) = std.test.child_report(|| {
+            tls_set(TLS_FLAGS, CACHE_SAN_INIT)
+            buf_flush()
+            std.rt.atomic_store_at<u64>(root_at(ROOT_PROF_CTL), 0u64, std.sync.Ordering.Release)
+            std.rt.atomic_store_at<u32>(root_at(ROOT_SAN_ONCE), (CACHE_SAN_INIT | CACHE_SCRUB_ON).to_u32(), std.sync.Ordering.Release)
+            // Class 3 (104-byte span, cap 96) warms TLS_BUF_EXT with slot 2 empty (depth 0).
+            let wu: u64 = rt_alloc(104u64)
+            assert wu != 0u64
+            str_free_val(wu, 96u64)
+            let tu: u64 = tls_get(TLS_BUF_EXT)
+            assert tu >= 8u64
+            assert rt_load_u64(tu, 3u64 << 3u64) == wu
+            assert rt_load_u64(tu, 2u64 << 3u64) == 0u64
+            let pu0: u64 = buf_block(72u64, 16u64)
+            assert pu0 != 0u64
+            rt_store_u8(pu0, 16u64, 0x42u8)
+            rt_store_u8(pu0, 63u64, 0x42u8)
+            tls_set(TLS_FLAGS, 0u64)
+            assert !str_plain_cache()
+            str_free_val(pu0, 64u64)
+            let latched: u64 = tls_get(TLS_FLAGS)
+            assert (latched & CACHE_SAN_INIT) != 0u64
+            assert (latched & (CACHE_SAN_INIT | CACHE_SCRUB_ON)) == (CACHE_SAN_INIT | CACHE_SCRUB_ON)
+            assert tls_get(TLS_BUF_EXT) == tu
+            assert rt_load_u64(tu, 2u64 << 3u64) == pu0
+            assert rt_load_u64(tu, 3u64 << 3u64) == wu
+            assert rt_load_u8(pu0, 16u64) == 0xDDu8 && rt_load_u8(pu0, 63u64) == 0xDDu8
+            assert cache_links_intact(pu0) && cache_scrub_intact(pu0, 2u64)
+        })?
+        assert status == 0i32
+    }
+
+    // Drain any plain-mode blocks the child_report stderr buffers left cached in the parent
+    // (under TLS_FLAGS = CACHE_SAN_INIT) before restoring the environment's scrub flags above.
+    tls_set(TLS_FLAGS, CACHE_SAN_INIT)
+    buf_flush()
+    tls_set(TLS_FLAGS, saved)
+    buf_flush()
+    let sp: u64 = buf_block(72u64, 16u64)
+    str_free_val(sp, 64u64)
+    buf_flush()
+    let ext_before: u64 = tls_get(TLS_BUF_EXT)
+    let h2_before: u64 = if ext_before >= 8u64 { rt_load_u64(ext_before, 2u64 << 3u64) } else { 0u64 }
+    str_free_val(0u64, 64u64)
+    assert tls_get(TLS_BUF_EXT) == ext_before
+    if ext_before >= 8u64 { assert rt_load_u64(ext_before, 2u64 << 3u64) == h2_before }
+}
+
+test "str_free_val traps double_free on duplicate heads and slab-owned mismatches" {
+    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { return () }
+    let saved = tls_get(TLS_FLAGS)
+    buf_flush()
+    tls_set(TLS_FLAGS, CACHE_SAN_INIT)
+
+    // Extended-class duplicate head: p heads TLS_BUF_EXT[2], so str_free_link declines and
+    // buf_free_bytes' plain path traps its own O(1) head check.
+    let p: u64 = buf_block(72u64, 16u64)
+    str_free_val(p, 64u64)
+    let table: u64 = tls_get(TLS_BUF_EXT)
+    assert table >= 8u64 && rt_load_u64(table, 2u64 << 3u64) == p
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("double_free", || {
+            tls_set(TLS_FLAGS, CACHE_SAN_INIT)
+            str_free_val(p, 64u64)
+        })
+    }
+
+    // Small-class duplicate head: p0 heads TLS_BUF_HEAD_0 and cache_give_small traps.
+    buf_flush()
+    let p0: u64 = buf_block(32u64, 16u64)
+    str_free_val(p0, 24u64)
+    assert tls_get(TLS_BUF_HEAD_0) == p0
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("double_free", || {
+            std.rt.atomic_store_at<u32>(root_at(ROOT_SAN_ONCE), CACHE_SAN_INIT.to_u32(), std.sync.Ordering.Release)
+            tls_set(TLS_FLAGS, CACHE_SAN_INIT)
+            assert str_plain_free()
+            str_free_val(p0, 24u64)
+        })
+    }
+
+    // Slab-owned mismatch: a slab's 32-byte block passed as a 64-byte-capacity (72-byte span)
+    // extended class reaches block_release with k = 2 >= SLAB_CLASSES and traps.
+    buf_flush()
+    let sp: u64 = buf_block(32u64, 16u64)
+    assert slab_holds(sp)
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("double_free", || {
+            tls_set(TLS_FLAGS, CACHE_SAN_INIT)
+            str_free_val(sp, 64u64)
+        })
+    }
+    str_free_val(sp, 24u64)
+
+    buf_flush()
+    tls_set(TLS_FLAGS, saved)
+    buf_flush()
+}
+
+test "Darwin huge realloc boundary routes > 2 MiB cross-size resizes to copy-and-free" {
+    let max_items = DARWIN_REALLOC_MAX_BYTES - BUF_GUARD_BYTES
+    assert max_items == 2_097_144
+    let san = rt_sanitize_flags()
+    if std.os.target_os() < 2u8 {
+        let saved = tls_get(TLS_FLAGS)
+        buf_flush()
+        let keep_mask = CACHE_SAN_ACTIVE ^ 0xFFFF_FFFF_FFFF_FFFFu64
+        tls_set(TLS_FLAGS, (saved & keep_mask) | CACHE_SAN_INIT)
+        defer {
+            buf_flush()
+            tls_set(TLS_FLAGS, saved)
+            buf_flush()
+        }
+        let big: u64 = 4_194_304
+        let is_darwin = std.os.target_os() == 1u8
+        assert rr_can_realloc(max_items, big, 1, 1)
+        assert rr_can_realloc(big, max_items, 1, 1)
+        assert rr_can_realloc(big, big, 1, 1)
+        assert rr_can_realloc(max_items + 1, big, 1, 1) == !is_darwin
+        assert rr_can_realloc(big, max_items + 1, 1, 1) == !is_darwin
+        let max_words = max_items / 8
+        let big_words = big / 8
+        assert rr_can_realloc(max_words, big_words, 8, 8)
+        assert rr_can_realloc(max_words + 1, big_words, 8, 8) == !is_darwin
+    }
+    if std.os.target_os() < 2u8 && std.perf.steps() == 0 && (san & CACHE_GUARD_ON) == 0 {
+        let start_cap: u64 = 2_097_152
+        let mid_cap: u64 = 4_194_304
+        let p = buf_alloc_checked(start_cap, 1, 0)
+        rt_store_u8(p, 0, 0x3Cu8)
+        rt_store_u8(p, start_cap - 1, 0xA5u8)
+        let (p2, l2, c2) = buf_regrow_u8_val(p, start_cap, start_cap, start_cap, mid_cap, true, 0)
+        assert l2 == mid_cap
+        assert c2 == mid_cap
+        assert rt_load_u8(p2, 0) == 0x3Cu8
+        assert rt_load_u8(p2, start_cap - 1) == 0xA5u8
+        assert rt_load_u64(p2, mid_cap) == 0
+        if std.os.target_os() == 1u8 {
+            assert p2 != p
+        }
+        let (p3, l3, c3) = buf_regrow_u8_val(p2, mid_cap, mid_cap, start_cap, start_cap, true, 0)
+        assert l3 == start_cap
+        assert c3 == start_cap
+        assert rt_load_u8(p3, 0) == 0x3Cu8
+        assert rt_load_u8(p3, start_cap - 1) == 0xA5u8
+        assert rt_load_u64(p3, start_cap) == 0
+        if std.os.target_os() == 1u8 {
+            assert p3 != p2
+        }
+        buf_free_sized(p3, c3, 1)
+    }
+}

@@ -1,0 +1,648 @@
+namespace blood.check;
+
+pub fn guard_method_fixture(method: str, caller: str) -> (blood.Draft, blood.Sigs) fails { blood.Rejected, blood.Unsupported } {
+    let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: [] }
+    let dep = blood.resolve.resolve(blood.parse(method)?, 0, names)?.def
+    let h = blood.resolve.group_plain_hash(dep, blood.TextSpan { lo: 0, hi: 0 })?
+    names.bindings.insert("std.text.ok", h)
+    let d = blood.resolve.resolve(blood.parse(caller)?, 0, names)?
+    let empty = blood.Sigs.empty()
+    (d, blood.Sigs { slot: [std.u32.MAX, 0], defs: [h], sigs: [sig_of(dep, empty)?], edges: [[]] })
+}
+
+test "match guards check the selected method rather than its unsigned dot slot" {
+    let body = "fn f(a: str) -> u8 { match true { _ if a.ok() => 1, _ => 0 } }"
+    let (d, env) = guard_method_fixture("namespace std.text; fn ok(a: str) -> bool { true }", body)?
+    let c = check_draft(d, env)?
+    assert c.cfg.blocks.rows.len() != 0
+    let (bad, deps) = guard_method_fixture("namespace std.text; fn ok(mut a: str) -> bool { true }", "fn f(mut a: str) -> u8 { match true { _ if a.ok() => 1, _ => 0 } }")?
+    assert try { check_draft(bad, deps)?; false } catch { blood.Rejected { diags } => diags[0].code is blood.Code.InvalidPatternGuard, _ => ? }
+}
+
+/// `take(o)` holds an inference variable until `let c2: Opt<Bag> = o` binds it, so `b.bump()`
+/// settles in `elab_finalize`, after this guard's own nodes. The guard refuses that call rather
+/// than pass a mut receiver (or a service `needs`) it never read; naming the receiver's type
+/// (`let b: Bag = take(o)`) settles it and the call is checked as any other guard call.
+test "a match guard refuses a dot call whose receiver settles only at finalize" {
+    let open = "${PV_HEAD}${PV_OPEN}fn Bag.bump(mut b: Bag) -> bool { true }\n"
+    let got = pv_status("${open}fn probe(k: Opt<u32>) -> u32 { match k { _ if { let o = none(); let b = take(o); let r = b.bump(); let c2: Opt<Bag> = o; r } => 1, _ => 0 } }")
+    assert got.starts_with("rej:dot_call:") && got.contains("proven read-only")
+}
+
+/// A bound says how an operation takes its arguments, but an impl can still need a service.
+test "a match guard requires evidence of purity for a generic trait bound" {
+    let src = "namespace t; struct Key { n: u64 }\ntrait Idx { fn index(id: Self) -> u64 }\nfn probe<T: Idx>(x: T) -> u32 { match true { _ if Idx.index(x) < 4u64 => 1u32, _ => 0u32 } }"
+    assert pv_status(src).starts_with("rej:invalid_pattern_guard")
+}
+
+/// Reading the resolved callee is not a pass: the op's own params still decide it.
+test "a match guard refuses a static trait call with a mut parameter" {
+    let src = "namespace t; trait Bump { fn bump(mut v: Self) -> bool }\nfn probe<T: Bump>(mut x: T) -> u32 { match true { _ if Bump.bump(mut x) => 1u32, _ => 0u32 } }"
+    assert pv_status(src).starts_with("rej:invalid_pattern_guard")
+}
+
+test "a match guard refuses a static trait call that can fail" {
+    let src = "namespace t; struct Bad {}\ntrait Risky { fn risky(v: Self) -> bool fails { Bad } }\nfn probe<T: Risky>(x: T) -> u32 { match true { _ if Risky.risky(x) => 1u32, _ => 0u32 } }"
+    assert pv_status(src).starts_with("rej:unhandled_failure")
+}
+
+/// A guard's intrinsic must be a read-only predicate: a static owner call answers as an intrinsic
+/// with no signature to read, so its registry row is the whole rule.
+test "a guard's intrinsic op must be a pure read-only predicate" {
+    assert pat_guard_intrinsic("str_len") && pat_guard_intrinsic("buf_get") && pat_guard_intrinsic("slice_len")
+    assert !pat_guard_intrinsic("buf_push") && !pat_guard_intrinsic("buf_set") && !pat_guard_intrinsic("str_push")
+    assert !pat_guard_intrinsic("now_ns") && !pat_guard_intrinsic("buf_slice") && !pat_guard_intrinsic("no_such_op")
+}
+
+priv fn guard_impl_fixture(op: blood.SigOp, op_needs: Vec<blood.SigOpNeeds>) -> (Env, State) fails { blood.Unsupported } {
+    let tr = fx_sig([blood.TyNode.Bool], blood.SigNode.Trait { origin: blood.NominalOrigin { a: 1, b: 1 }, ops: [op.clone()] })
+    let imp = fx_sig([blood.TyNode.Int { signed: false, bits: 64 }], blood.SigNode.Impl { target: blood.SlotPath { slots: [0] }, args: [], self_ty: blood.Ordinal.of(0), ops: [0], op_needs: op_needs.clone() })
+    let env = fx_env([std.meta.ExprNode.Unit], tr)
+    env.sigs = blood.Sigs { slot: [0u32, 1u32], defs: [fx_hash(10), fx_hash(11)], sigs: [tr, imp], edges: [[], [Option<u32>.Some(0)]] }
+    let s = fx_state(env)
+    let dst = s.b.temp(blood.Ordinal.of(0))
+    // Production emits the trait slot on the operation and the chosen impl in evidence.
+    let callee = blood.Callee.Op { slot: 0, op: 0 }
+    s.b.g.evidence.push(blood.Evidence.Impl { slot: blood.SlotPath { slots: [1] }, args: [], inner: [] })
+    let _ = v_emit(mut s, fx_e(0), blood.cfg.Op.Call { dst, callee, type_args: [], evidence: [blood.Ordinal.of(0)], args: [], conventions: [] })?
+    s.elab.patches.push(SealPatch.DotCall { expr: 0, callee, type_args: [], recv_access: .Some(blood.Binder.View) })
+    (env, s)
+}
+
+/// A match guard calling a trait impl op (`SigNode.Impl`) must rebase `target` onto the impl's
+/// slot to read the `Trait` row, accepting pure read-only impl ops and refusing mut, failing
+/// or service-needing ones.
+test "a match guard resolves an impl op through its rebased trait row" {
+    let ok_op = blood.SigOp { name: "ok", params: [blood.SigParam { ty: blood.Ordinal.of(0), binder: blood.Binder.View }], ret: blood.Ordinal.of(0), fails: [], symbol: Option.None }
+    let (e_ok, s_ok) = guard_impl_fixture(ok_op.clone(), [])?
+    pat_guard_method(e_ok, s_ok, blood.Ordinal.of(0), "ok", blood.Site.Whole)?
+
+    let (e_needs, s_needs) = guard_impl_fixture(ok_op.clone(), [blood.SigOpNeeds { needs: [blood.SlotPath { slots: [0] }] }])?
+    assert try { pat_guard_method(e_needs, s_needs, blood.Ordinal.of(0), "ok", blood.Site.Whole)?; false } catch { blood.Rejected { diags } => diags[0].code is blood.Code.InvalidPatternGuard, _ => ? }
+
+    let mut_op = blood.SigOp { name: "ok", params: [blood.SigParam { ty: blood.Ordinal.of(0), binder: blood.Binder.Mut }], ret: blood.Ordinal.of(0), fails: [], symbol: Option.None }
+    let (e_mut, s_mut) = guard_impl_fixture(mut_op, [])?
+    assert try { pat_guard_method(e_mut, s_mut, blood.Ordinal.of(0), "ok", blood.Site.Whole)?; false } catch { blood.Rejected { diags } => diags[0].code is blood.Code.InvalidPatternGuard, _ => ? }
+
+    let fail_op = blood.SigOp { name: "ok", params: [blood.SigParam { ty: blood.Ordinal.of(0), binder: blood.Binder.View }], ret: blood.Ordinal.of(0), fails: [blood.SlotPath { slots: [0] }], symbol: Option.None }
+    let (e_fail, s_fail) = guard_impl_fixture(fail_op, [])?
+    assert try { pat_guard_method(e_fail, s_fail, blood.Ordinal.of(0), "ok", blood.Site.Whole)?; false } catch { blood.Rejected { diags } => diags[0].code is blood.Code.InvalidPatternGuard, _ => ? }
+}
+
+test "a settled guard method cannot hide an unknown dictionary behind a pure trait" {
+    let op = blood.SigOp { name: "ok", params: [], ret: blood.Ordinal.of(0), fails: [], symbol: .None }
+    let (env, s) = guard_impl_fixture(op, [])?
+    s.b.g.evidence.push(blood.Evidence.Bound { param: 0, bound: 0 })
+    s.b.g.evidence[0] = blood.Evidence.Impl { slot: blood.SlotPath { slots: [1] }, args: [], inner: [blood.Ordinal.of(1)] }
+    assert try { pat_guard_method(env, s, blood.Ordinal.of(0), "ok", fx_at(0))?; false } catch {
+        blood.Rejected { diags } => diags[0].code is blood.Code.InvalidPatternGuard && fx_site_is(diags[0].site, 0)
+        _ => ?
+    }
+}
+
+/// A static owner call resolved to a pure read-only intrinsic (`SealPatch.DotOwner`) must return
+/// as accepted from `pat_guard_method` rather than falling through to the deferred-dot rejection.
+test "a match guard accepts a pure DotOwner intrinsic and refuses an impure one" {
+    let sig = fx_sig([blood.TyNode.Bool], blood.SigNode.Trait { origin: blood.NominalOrigin { a: 1, b: 1 }, ops: [] })
+    let env = fx_env([std.meta.ExprNode.Unit], sig)
+    let s_ok = fx_state(env)
+    let dst = s_ok.b.temp(blood.Ordinal.of(0))
+    let row = blood.intrinsics.id_of("str_len") ?? fail missing(blood.Site.Whole, blood.Construct.Guard)
+    let _ = v_emit(mut s_ok, fx_e(0), blood.cfg.Op.Intrinsic { dst, row, args: [] })?
+    s_ok.elab.patches.push(SealPatch.DotOwner { expr: 0u32, member: "len" })
+    pat_guard_method(env, s_ok, blood.Ordinal.of(0), "len", blood.Site.Whole)?
+
+    let s_bad = fx_state(env)
+    let dst = s_bad.b.temp(blood.Ordinal.of(0))
+    let row = blood.intrinsics.id_of("buf_push") ?? fail missing(blood.Site.Whole, blood.Construct.Guard)
+    let _ = v_emit(mut s_bad, fx_e(0), blood.cfg.Op.Intrinsic { dst, row, args: [] })?
+    s_bad.elab.patches.push(SealPatch.DotOwner { expr: 0u32, member: "push" })
+    assert try { pat_guard_method(env, s_bad, blood.Ordinal.of(0), "push", blood.Site.Whole)?; false } catch { blood.Unsupported { rule, .. } => rule == 0u32, _ => ? }
+}
+
+priv fn pg_cast_check(move src_node: blood.TyNode, move dst_node: blood.TyNode) -> bool fails { blood.Rejected } {
+    let sig = fx_sig([], blood.SigNode.Trait { origin: blood.NominalOrigin { a: 1, b: 1 }, ops: [] })
+    let env = fx_env([std.meta.ExprNode.Unit], sig)
+    let st = fx_state(env)
+    let src_ty = try { ty(mut st, src_node, blood.Site.Whole)? } catch { blood.Unsupported { .. } => return false }
+    let dst_ty = try { ty(mut st, dst_node, blood.Site.Whole)? } catch { blood.Unsupported { .. } => return false }
+    let src = st.b.temp(src_ty)
+    let dst = st.b.temp(dst_ty)
+    let row = blood.intrinsics.IntrinsicId.Cast
+    let _ = try { v_emit(mut st, fx_e(0), blood.cfg.Op.Intrinsic { dst, row, args: [blood.cfg.Arg.Temp { temp: src }] })? } catch { blood.Unsupported { .. } => return false }
+    st.elab.patches.push(SealPatch.DotOwner { expr: 0u32, member: "index" })
+    try { pat_guard_method(env, st, blood.Ordinal.of(0), "index", blood.Site.Whole)?; true } catch {
+        blood.Unsupported { .. } => false
+        _ => ?
+    }
+}
+
+test "pat_guard_method admits lossless integer DotOwner casts and refuses narrowing or sign-flip casts" {
+    assert pg_cast_check(blood.TyNode.Int { signed: false, bits: 32 }, blood.TyNode.Int { signed: false, bits: 64 })?
+    assert pg_cast_check(blood.TyNode.Int { signed: false, bits: 8 }, blood.TyNode.Int { signed: true, bits: 16 })?
+    assert pg_cast_check(blood.TyNode.Int { signed: true, bits: 16 }, blood.TyNode.Int { signed: true, bits: 64 })?
+    assert !pg_cast_check(blood.TyNode.Int { signed: false, bits: 64 }, blood.TyNode.Int { signed: false, bits: 32 })?
+    assert !pg_cast_check(blood.TyNode.Int { signed: false, bits: 32 }, blood.TyNode.Int { signed: true, bits: 32 })?
+    assert !pg_cast_check(blood.TyNode.Int { signed: true, bits: 32 }, blood.TyNode.Int { signed: false, bits: 64 })?
+    assert !pg_cast_check(blood.TyNode.Float { bits: 64 }, blood.TyNode.Int { signed: true, bits: 64 })?
+}
+
+test "pat_guard_emitted tags non-lossless guard casts with GUARD_NON_LOSSLESS_CAST" {
+    let env = array_fx([std.meta.ExprNode.Unit])
+    let st = fx_state(env)
+    let u32_ty = ty(mut st, blood.TyNode.Int { signed: false, bits: 32 }, fx_at(0))?
+    let u8_ty = ty(mut st, blood.TyNode.Int { signed: false, bits: 8 }, fx_at(0))?
+    let i32_ty = ty(mut st, blood.TyNode.Int { signed: true, bits: 32 }, fx_at(0))?
+    let f64_ty = ty(mut st, blood.TyNode.Float { bits: 64 }, fx_at(0))?
+    for (src_ty, dst_ty) in [(u32_ty, u8_ty), (u32_ty, i32_ty), (f64_ty, i32_ty)] {
+        let src = st.b.temp(src_ty)
+        let dst = st.b.temp(dst_ty)
+        let op = blood.cfg.Op.Intrinsic { dst, row: blood.intrinsics.IntrinsicId.Cast, args: [blood.cfg.Arg.Temp { temp: src }] }
+        let tagged = try { pat_guard_emitted(env, st, op, fx_at(0), fx_at(0))?; false } catch {
+            blood.Unsupported { feature, rule, .. } => feature is .Construct { what: .Guard } && rule == blood.GUARD_NON_LOSSLESS_CAST
+            _ => ?
+        }
+        assert tagged
+    }
+}
+
+test "mutating match guards report invalid_pattern_guard instead of const or contract diagnostics" {
+    let assign_src = "namespace t; fn probe(x: u64) -> u64 { let y = 0u64; match x { v if { y = 1u64; true } => v + y, _ => 0u64 } }"
+    assert pv_status(assign_src).starts_with("rej:invalid_pattern_guard")
+
+    let mut_call_src = "namespace t; fn bump(mut y: u64) -> bool { y = y + 1u64; true }\nfn probe(x: u64) -> u64 { let y = 0u64; match x { v if bump(mut y) => v + y, _ => 0u64 } }"
+    assert pv_status(mut_call_src).starts_with("rej:invalid_pattern_guard")
+
+    let move_src = "namespace t; fn take(move y: u64) -> bool { y > 0u64 }\nfn probe(x: u64) -> u64 { let y = 1u64; match x { v if take(move y) => v, _ => 0u64 } }"
+    assert pv_status(move_src).starts_with("rej:invalid_pattern_guard")
+
+    // Pure read-only calls inside a match guard remain accepted.
+    let pure_src = "namespace t; fn is_big(y: u64) -> bool { y > 10u64 }\nfn probe(x: u64) -> u64 { match x { v if is_big(v) => v, _ => 0u64 } }"
+    assert pv_status(pure_src) == "ok"
+
+    // The repair hint names match guards and read-only rules, never `const` or `requires`.
+    let hint = blood.diag_fix(blood.Diag { code: blood.Code.InvalidPatternGuard, site: blood.Site.Whole, args: [] })
+    assert hint.contains("`match` guard") && hint.contains("read-only")
+    assert !hint.contains("`const`") && !hint.contains("`requires`")
+}
+
+const GUARD_FLAG: str = """
+namespace t;
+service Clock { fn peek() -> bool }
+struct Key { n: u64 }
+trait Flag {
+    fn ok(x: Self) -> bool
+    fn plain(x: Self) -> bool
+}
+impl Flag for Key {
+    fn plain(x: Key) -> bool { true }
+    fn ok(x: Key) -> bool { true }
+}
+fn probe(x: Key) -> u64 needs { Clock } { match true { _ if
+"""
+
+priv fn guard_flag_verdict(expr: str, member: str, attach_ok_need: bool) -> str {
+    let src = "$GUARD_FLAG $expr => 1u64, _ => 0u64 } }"
+    try {
+        let tree = blood.parse(src)?
+        let ids: Vec<u32> = [i.to_u32() for i in 0..tree.items.len()]
+        let rows = blood.resolve.resolve_items(tree, ids, blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: [] })?
+        let env = blood.Sigs.empty()
+        let last = rows.len() - 1
+        for i in 0..rows.len() {
+            let d = rows[i].draft.def
+            env.slot = []
+            let edges: Vec<Option<u32>> = []
+            for sl in d.slots {
+                if sl.target == blood.zero_hash() {
+                    env.slot.push(std.u32.MAX)
+                    edges.push(Option.None)
+                } else {
+                    let row = env.defs.index_of(sl.target) ?? fail missing(blood.Site.Whole, blood.Construct.Malformed)
+                    env.slot.push(row.to_u32())
+                    edges.push(Option.Some(row.to_u32()))
+                }
+            }
+            if i < last {
+                let sig = sig_of(d, env)?
+                let h = blood.resolve.group_plain_hash(d, tree.items[i].span)?
+                let _ = blood.Sigs.push_instance(mut env, h, sig, edges)
+            }
+        }
+        // Attach Clock only to trait op index 0 (`ok`), leaving sibling `plain` (index 1) pure.
+        if attach_ok_need { cs_attach_impl_need(mut env, 3, 0u32, 0, 2)? }
+        let draft = rows[last].draft.clone()
+        for r in 0..env.sigs.len() { if env.sigs[r].node is blood.SigNode.Impl && !env.slot.contains(r.to_u32()) { env.slot.push(r.to_u32()) } }
+        let flag_h = blood.resolve.group_plain_hash(rows[2].draft.def, tree.items[2].span)?
+        draft.dots.push(blood.resolve.dot_trait_fallback(member, flag_h))
+        let _ = check_draft(draft, fill_restore_dot_slots(draft, env))?
+        "ok"
+    } catch {
+        blood.Rejected { diags } => if diags.len() == 0 { "empty" } else { diags[0].code.name() }
+        blood.Unsupported { feature, .. } => "unsupported:${feature.name()}"
+    }
+}
+
+test "a match guard checks the selected impl operation even when reordered" {
+    let impure = "namespace t;\nservice Clock { fn peek() -> bool }\nstruct Key { n: u64 }\ntrait Flag { fn ok(x: Self) -> bool }\nimpl Flag for Key { fn ok(x: Key) -> bool needs { Clock } { Clock.peek() } }\nfn probe(x: Key) -> u64 { 0u64 }"
+    assert dtc_verdict(impure, "ok", [2u64]) == "old_syntax"
+    assert guard_flag_verdict("Flag.plain(x)", "plain", true) == "ok"
+    assert guard_flag_verdict("Flag.ok(x)", "ok", true) == "invalid_pattern_guard"
+    assert guard_flag_verdict("Flag.ok(x)", "ok", false) == "ok"
+}
+
+test "a match guard checks the evidence of a trait dot call" {
+    assert guard_flag_verdict("x.plain()", "plain", true) == "ok"
+    assert guard_flag_verdict("x.ok()", "ok", true) == "invalid_pattern_guard"
+    assert guard_flag_verdict("x.ok()", "ok", false) == "ok"
+}
+
+const GUARD_HELPERS: str = """
+namespace app;
+service Clock { fn peek() -> bool }
+trait Flag { fn ok(x: Self) -> bool }
+struct Key { n: u64 }
+struct Plain { n: u64 }
+impl Flag for Key { fn ok(x: Key) -> bool { true } }
+impl Flag for Plain { fn ok(x: Plain) -> bool { true } }
+fn helper<T: Flag>(x: T) -> bool { Flag.ok(x) }
+fn make_any<T>() -> T { $$v: T }
+"""
+
+fn guard_helper_status(src: str) -> str fails { blood.Rejected, blood.Unsupported } {
+    let w = cs_world("app", GUARD_HELPERS, CS_APP)?
+    cs_attach_impl_need(mut w.env, 4, 0u32, 0, 1)?
+    cs_status_impls(w, "namespace app; $src", "app.probe")
+}
+
+test "predicate purity checks a helper's concrete evidence" {
+    let tail = "needs { Clock } { match true { _ if helper(x) => 1u64, _ => 0u64 } }"
+    assert guard_helper_status("fn probe(x: Plain) -> u64 $tail")? == "ok"
+    assert guard_helper_status("fn probe(x: Key) -> u64 $tail")? == "rej:invalid_pattern_guard:"
+}
+
+test "predicate purity rejects unknown evidence passed through a helper" {
+    assert guard_helper_status("fn probe<U: Flag>(x: U) -> bool { match true { _ if helper(x) => true, _ => false } }")? == "rej:invalid_pattern_guard:"
+}
+
+test "predicate purity checks the evidence of calls in requires" {
+    let src = "fn probe<U: Flag>(x: U) -> bool requires helper(x) { true }"
+    assert guard_helper_status("fn probe(x: Plain) -> bool requires helper(x) { true }")? == "ok"
+    assert guard_helper_status(src)? == "ok"
+    assert guard_helper_status("fn probe(x: Key) -> bool needs { Clock } requires helper(x) { true }")? == "unsup:construct: requires"
+}
+
+test "predicate purity follows a bounded helper through a deferred call" {
+    let head = "fn probe() -> bool needs { Clock } { match true { _ if { let x = make_any(); let b = helper(x); let y: "
+    let tail = " = x; b } => true, _ => false } }"
+    assert guard_helper_status("${head}Plain$tail")? == "ok"
+    assert guard_helper_status("${head}Key$tail")? == "rej:invalid_pattern_guard:"
+}
+
+test "predicate purity keeps ordinary generic calls and scalar comparisons" {
+    let src = "namespace t; fn id<T>(x: T) -> T { x }\nfn probe(v: u64, n: u64) -> bool { match true { _ if id(v.clone()) == 1u64 || v < n => true, _ => false } }"
+    assert cs_check_with_impls(src) == "ok"
+}
+
+test "predicate purity rejects an indirect callback or function pointer" {
+    let body = "-> u64 { match true { _ if f() => x, _ => 0u64 } }"
+    assert cs_check_with_impls("namespace t; @inline fn choose(x: u64, f: || -> bool) $body") == "rej:invalid_pattern_guard"
+    assert cs_check_with_impls("namespace t; fn choose(x: u64, f: fn() -> bool) $body") == "rej:invalid_pattern_guard"
+}
+
+test "predicate purity rejects callbacks forwarded through helpers in guards and requires" {
+    let cb_guard = """
+namespace t;
+fn run_cb(g: || -> bool) -> bool { g() }
+fn choose(x: u64, f: || -> bool) -> u64 { match true { _ if run_cb(f) => x, _ => 0u64 } }
+"""
+    assert cs_check_with_impls(cb_guard) == "rej:invalid_pattern_guard"
+
+    let fn_guard = """
+namespace t;
+fn run_fn(g: fn() -> bool) -> bool { g() }
+fn choose(x: u64, f: fn() -> bool) -> u64 { match true { _ if run_fn(f) => x, _ => 0u64 } }
+"""
+    assert cs_check_with_impls(fn_guard) == "rej:invalid_pattern_guard"
+
+    let gen_guard = """
+namespace t;
+fn accept_any<T>(x: T) -> bool { true }
+fn choose(x: u64, f: fn() -> bool) -> u64 { match true { _ if accept_any(f) => x, _ => 0u64 } }
+"""
+    assert cs_check_with_impls(gen_guard) == "rej:invalid_pattern_guard"
+
+    let cb_req = """
+namespace t;
+fn run_cb(g: || -> bool) -> bool { g() }
+fn guarded(x: u64, f: || -> bool) -> u64 requires run_cb(f) { x }
+"""
+    assert cs_check_with_impls(cb_req) == "unsup:construct: requires"
+
+    let fn_req = """
+namespace t;
+fn run_fn(g: fn() -> bool) -> bool { g() }
+fn guarded(x: u64, f: fn() -> bool) -> u64 requires run_fn(f) { x }
+"""
+    assert cs_check_with_impls(fn_req) == "unsup:construct: requires"
+}
+
+const GUARD_COMPARE: str = """
+namespace std;
+service Clock { fn peek() -> bool }
+trait Eq { fn eq(a: Self, b: Self) -> bool }
+enum Ordering { Less, Equal, Greater }
+trait Ord { fn cmp(a: Self, b: Self) -> Ordering; fn unordered(v: Self) -> bool; }
+struct Key { n: u64 }
+impl Eq for Key { fn eq(a: Key, b: Key) -> bool { a.n == b.n } }
+impl Ord for Key {
+    fn cmp(a: Key, b: Key) -> Ordering { Ordering.Equal }
+    fn unordered(v: Key) -> bool { false }
+}
+fn make_any<T>() -> T { $$v: T }
+fn probe() -> bool needs { Clock } { match true { _ if { let x = make_any(); let y = make_any();
+"""
+
+fn guard_compare(op: str, ty: str) -> str {
+    cs_check_with_impls_needs("$GUARD_COMPARE let b = x $op y; let a: $ty = x; let c: $ty = y; b } => true, _ => false } }", [(5, 0u32, 0, 1), (6, 0u32, 0, 2)])
+}
+
+test "predicate purity checks deferred equality at its inferred type" {
+    assert guard_compare("==", "u64") == "ok"
+    assert guard_compare("==", "Key") == "rej:invalid_pattern_guard"
+}
+
+test "predicate purity checks deferred ordering at its inferred type" {
+    assert guard_compare("<", "u64") == "ok"
+    assert guard_compare("<", "Key") == "rej:invalid_pattern_guard"
+}
+
+test "a buffer slice signature is a contract read but not a guard read" {
+    let sig = gs_fn([blood.TyNode.Param { index: 0 }, blood.TyNode.Buf { elem: blood.Ordinal.of(0) }, blood.TyNode.Slice { elem: blood.Ordinal.of(0) }],
+        [blood.SigParam { binder: blood.Binder.View, ty: blood.Ordinal.of(1) }], 2, .Some("buf_slice"))
+    let env = fx_env([], sig)
+    predicate_fn_sig(env, Option.Some(0u32), sig, fx_at(0), PredicateContext.Contract)?
+    assert try { pat_guard_signature(env, blood.SlotPath { slots: [0u16] }, sig, fx_at(0))?; false } catch {
+        blood.Rejected { diags } => diags[0].code is blood.Code.InvalidPatternGuard
+    }
+}
+
+test "direct and resolved dot guards reject a clock even with read-only signatures" {
+    let sig = gs_fn([blood.TyNode.Int { signed: false, bits: 64 }], [], 0, .Some("now_ns"))
+    let env = fx_env([gs_call([], [])], sig)
+    assert try { pat_guard_source(env, env.d.exprs[0], fx_at(0))?; false } catch {
+        blood.Rejected { diags } => diags[0].code is blood.Code.InvalidPatternGuard
+        _ => ?
+    }
+    let s = fx_state(env)
+    let dst = s.b.temp(blood.Ordinal.of(0))
+    let id = v_emit(mut s, fx_e(0), blood.cfg.Op.Intrinsic { dst, row: blood.intrinsics.IntrinsicId.NowNs, args: [] })?
+    s.elab.patches.push(SealPatch.DotCall { expr: 0, callee: blood.Callee.Slot { slot: 0 }, type_args: [], recv_access: .Some(blood.Binder.View) })
+    assert try { pat_guard_method(env, s, id, "now", fx_at(0))?; false } catch {
+        blood.Rejected { diags } => diags[0].code is blood.Code.InvalidPatternGuard
+        _ => ?
+    }
+}
+
+test "filling a deferred guard checks the emitted intrinsic and local moves" {
+    let env = array_fx([std.meta.ExprNode.Unit])
+    let s = fx_state(env)
+    let word = ty(mut s, blood.TyNode.Int { signed: false, bits: 64 }, fx_at(0))?
+    let byte = ty(mut s, blood.TyNode.Int { signed: false, bits: 8 }, fx_at(0))?
+    let arg = s.b.temp(word)
+    let gap = s.b.pending_gap(byte)?
+    gap.guard = .Some(fx_at(0))
+    let fill = v_resume(mut s, gap, 0)?
+    let dst = s.b.intrinsic(byte, blood.intrinsics.IntrinsicId.Cast, [blood.cfg.Arg.Temp { temp: arg }], [])?
+    let n = v_temp(mut s, dst, byte, fx_e(0))
+    assert try { v_fill_gap(env, mut s, fill, n, byte)?; false } catch {
+        blood.Unsupported { feature } => feature is blood.Feature.Construct { what: blood.Construct.Guard }
+        _ => ?
+    }
+    let local = new_local(mut s, word, blood.Binder.Move)
+    let place = s.b.local(blood.Ordinal.of(local.to_u64()))?
+    let other = s.b.pending_gap(word)?
+    other.guard = .Some(fx_at(0))
+    let resumed = v_resume(mut s, other, 0)?
+    let moved = s.b.read(place, blood.cfg.Use.Move)?
+    let value = v_temp(mut s, moved, word, fx_e(0))
+    assert try { v_fill_gap(env, mut s, resumed, value, word)?; false } catch {
+        blood.Rejected { diags } => diags[0].code is blood.Code.UseAfterMove
+        _ => ?
+    }
+}
+
+test "deferred enum initializers keep guard purity checks" {
+    let head = "namespace t; struct Boxed { n: u64 }\nenum R<E> { Good { value: Boxed }, Bad { err: E } }\nfn inspect<E>(r: R<E>, e: E) -> bool { true }\n"
+    let eager = "${head}fn probe(move p: Boxed) -> bool { match 0u64 { _ if inspect(R<bool>.Good { value: move p }, true) => true, _ => false } }"
+    let deferred = "${head}fn probe(move p: Boxed) -> bool { match 0u64 { _ if inspect(R.Good { value: move p }, true) => true, _ => false } }"
+    let pure = "${head}fn probe(p: Boxed) -> bool { match 0u64 { _ if inspect(R.Good { value: p }, true) => true, _ => false } }"
+    assert pv_status(eager) == "rej:use_after_move:"
+    assert pv_status(deferred) == "rej:use_after_move:"
+    assert pv_status(pure) == "ok"
+
+    let scalar = "namespace t; enum S<E> { Good { value: u64 }, Bad { err: E } }\nfn inspect<E>(r: S<E>, e: E) -> bool { true }\n"
+    assert pv_status("${scalar}fn probe(move p: u64) -> bool { match 0u64 { _ if inspect(S.Good { value: move p }, true) => true, _ => false } }") == "rej:use_after_move:"
+    assert pv_status("${scalar}fn probe(move p: u64) -> bool { match 0u64 { _ if inspect(S<bool>.Good(move p), true) => true, _ => false } }") == "rej:invalid_pattern_guard:"
+    assert pv_status("${scalar}fn probe(move p: u64) -> bool { match 0u64 { _ if inspect(S.Good(move p), true) => true, _ => false } }") == "rej:invalid_pattern_guard:"
+    assert pv_status("${head}fn probe(move p: Boxed) -> bool { match 0u64 { _ if inspect(R.Good(move p), true) => true, _ => false } }") == "rej:invalid_pattern_guard:"
+    assert pv_status("${scalar}fn probe(p: u64) -> bool { match 0u64 { _ if inspect(S.Good { value: p }, true) => true, _ => false } }") == "ok"
+    assert pv_status("${scalar}fn probe(p: u64) -> bool { match 0u64 { _ if inspect(S.Good(p), true) => true, _ => false } }") == "ok"
+}
+priv fn pg_suspend_dot_fixture(arg_intrinsic: Option<str>, guarded: bool) -> (Env, State, PendingDot, blood.TyId) fails { blood.Unsupported } {
+    let dot_fn = fx_sig([blood.TyNode.Int { signed: false, bits: 64 }, blood.TyNode.Bool], blood.SigNode.Fn {
+        params: [blood.SigParam { binder: blood.Binder.View, ty: blood.Ordinal.of(0) }],
+        ret: blood.Ordinal.of(1), needs: [], fails: [], has_requires: false, intrinsic: Option.None, inline: false, budget: Option.None, from: [],
+    })
+    let arg_fn = fx_sig([blood.TyNode.Int { signed: false, bits: 64 }], blood.SigNode.Fn {
+        params: [], ret: blood.Ordinal.of(0), needs: [], fails: [], has_requires: false, intrinsic: arg_intrinsic.clone(), inline: false, budget: Option.None, from: [],
+    })
+    let sigs = blood.Sigs {
+        slot: [0u32, 1u32],
+        defs: [fx_hash(2), fx_hash(3)],
+        sigs: [dot_fn, arg_fn],
+        edges: [[], []],
+    }
+    retable_sigs_in_place(mut sigs)
+    let call_arg = std.meta.ExprNode.Call { callee: std.meta.Def { id: 1 }, type_args: [], has_member: false, member: "", args: [] }
+    let d = fx_def([std.meta.ExprNode.Unit, call_arg], [fx_slot(2), fx_slot(3)], [blood.DefRef.External { slot: 0 }, blood.DefRef.External { slot: 1 }])
+    let env = Env { d, sigs, own: fx_sig([], blood.SigNode.Test { params: [] }) }
+    env.open = OpenSet { dots: [blood.DotCandidate { member: "take_word", owner: blood.DotOwner.Nominal { hash: fx_hash(2) }, target: fx_hash(2) }] }
+    let s = fx_state(env)
+    let word = ty(mut s, blood.TyNode.Int { signed: false, bits: 64 }, fx_at(0))?
+    let flag = ty(mut s, blood.TyNode.Bool, fx_at(0))?
+    let (node, gap) = v_pending_gap(mut s, flag, fx_e(0))?
+    if guarded { gap.guard = .Some(fx_at(0)) }
+    let pd = PendingDot {
+        node,
+        req: Request { expr: fx_e(0), scope: [], ctx: ordinary(.Some(flag), fx_at(0)) },
+        ob: blood.Ordinal.of(0),
+        kind: PendingDotKind.Leading,
+        recv_cty: flag,
+        member: "take_word",
+        type_args: [],
+        args: [std.meta.CallArg { convention: std.meta.Convention.Read, value: fx_e(1) }],
+        result_cty: flag,
+        at: fx_at(0),
+        flow: dot_flow(s),
+        gap,
+        body: s.cur,
+    }
+    (env, s, pd, word)
+}
+
+test "suspending a deferred dot guard checks pre-suspend ops without scanning outer ops" {
+    let (env_bad, s_bad, pd_bad, _) = pg_suspend_dot_fixture(.Some("now_ns"), true)?
+    let refused_pre: bool = try {
+        elab_finish_dot(env_bad, mut s_bad, pd_bad, 0)?
+        let pc = s_bad.elab.calls.pop() ?? fail missing(fx_at(0), blood.Construct.Malformed)
+        elab_finish_call(env_bad, mut s_bad, move pc)?
+        false
+    } catch {
+        blood.Unsupported { feature, .. } => feature is blood.Feature.Construct { what: blood.Construct.Guard }
+        _ => ?
+    }
+    assert refused_pre
+    assert s_bad.elab.calls.len() == 0
+
+    let (env_ok, s_ok, pd_ok, word) = pg_suspend_dot_fixture(Option.None, true)?
+    elab_finish_dot(env_ok, mut s_ok, pd_ok, 0)?
+    assert s_ok.elab.calls.len() == 1
+    // Emit ops forbidden inside a guard between suspend and resume (e.g. an outer match arm body).
+    let local = new_local(mut s_ok, word, blood.Binder.Move)
+    let place = s_ok.b.local(blood.Ordinal.of(local.to_u64()))?
+    let _ = s_ok.b.read(place, blood.cfg.Use.Move)?
+    let _ = s_ok.b.intrinsic(word, blood.intrinsics.IntrinsicId.NowNs, [], [])?
+    let _ = s_ok.b.emit(blood.cfg.Op.Enter { arena: blood.Ordinal.of(0) })?
+    let pc = s_ok.elab.calls.pop() ?? fail missing(fx_at(0), blood.Construct.Malformed)
+    elab_finish_call(env_ok, mut s_ok, move pc)?
+
+    // An unguarded deferred dot is unaffected by ops disallowed inside guards.
+    let (env_free, s_free, pd_free, _) = pg_suspend_dot_fixture(.Some("now_ns"), false)?
+    elab_finish_dot(env_free, mut s_free, pd_free, 0)?
+    let pc_free = s_free.elab.calls.pop() ?? fail missing(fx_at(0), blood.Construct.Malformed)
+    elab_finish_call(env_free, mut s_free, move pc_free)?
+}
+
+priv fn pg_emit_outer_impure(mut s: State, word: blood.TyId, byte: blood.TyId, place: blood.cfg.PlaceId) fails { blood.Unsupported } {
+    let _ = s.b.read(place, blood.cfg.Use.Move)?
+    let _ = s.b.intrinsic(word, blood.intrinsics.IntrinsicId.NowNs, [], [])?
+    let _ = s.b.emit(blood.cfg.Op.Enter { arena: blood.Ordinal.of(0) })?
+    let arg = s.b.temp(word)
+    let _ = s.b.intrinsic(byte, blood.intrinsics.IntrinsicId.Cast, [blood.cfg.Arg.Temp { temp: arg }], [])?
+}
+
+test "v_suspend checks guard ops per cycle and restores body on rejection" {
+    let env = array_fx([std.meta.ExprNode.Unit])
+    let s = fx_state(env)
+    let word = ty(mut s, blood.TyNode.Int { signed: false, bits: 64 }, fx_at(0))?
+    let byte = ty(mut s, blood.TyNode.Int { signed: false, bits: 8 }, fx_at(0))?
+    let local = new_local(mut s, word, blood.Binder.Move)
+    let place = s.b.local(blood.Ordinal.of(local.to_u64()))?
+
+    // Pre-suspend local move, narrowing cast, and arena enter are rejected right at v_suspend.
+    let g_move = s.b.pending_gap(word)?
+    g_move.guard = .Some(fx_at(0))
+    let saved_move = s.b.at
+    let f_move = v_resume_owned(mut s, move g_move, 0)?
+    let _ = s.b.read(place, blood.cfg.Use.Move)?
+    assert try { let _ = v_suspend(env, mut s, move f_move)?; false } catch {
+        blood.Rejected { diags } => diags[0].code is blood.Code.UseAfterMove
+        _ => ?
+    }
+    assert s.b.at == saved_move
+
+    let g_cast = s.b.pending_gap(byte)?
+    g_cast.guard = .Some(fx_at(0))
+    let f_cast = v_resume_owned(mut s, move g_cast, 0)?
+    let big = s.b.temp(word)
+    let _ = s.b.intrinsic(byte, blood.intrinsics.IntrinsicId.Cast, [blood.cfg.Arg.Temp { temp: big }], [])?
+    assert try { let _ = v_suspend(env, mut s, move f_cast)?; false } catch {
+        blood.Unsupported { feature, .. } => feature is blood.Feature.Construct { what: blood.Construct.Guard }
+        _ => ?
+    }
+
+    let g_enter = s.b.pending_gap(word)?
+    g_enter.guard = .Some(fx_at(0))
+    let f_enter = v_resume_owned(mut s, move g_enter, 0)?
+    let _ = s.b.emit(blood.cfg.Op.Enter { arena: blood.Ordinal.of(0) })?
+    assert try { let _ = v_suspend(env, mut s, move f_enter)?; false } catch {
+        blood.Rejected { diags } => diags[0].code is blood.Code.InvalidPatternGuard
+        _ => ?
+    }
+
+    // Multiple suspend-resume cycles with legal guard ops tolerate interleaved outer impure ops.
+    let g_multi = s.b.pending_gap(word)?
+    g_multi.guard = .Some(fx_at(0))
+    let fm1 = v_resume_owned(mut s, move g_multi, 0)?
+    let small = s.b.temp(byte)
+    let _ = s.b.intrinsic(word, blood.intrinsics.IntrinsicId.Cast, [blood.cfg.Arg.Temp { temp: small }], [])?
+    let g_multi2 = v_suspend(env, mut s, move fm1)?
+    pg_emit_outer_impure(mut s, word, byte, place)?
+    let fm2 = v_resume_owned(mut s, move g_multi2, 0)?
+    let _ = s.b.read(place, blood.cfg.Use.Copy)?
+    let g_multi3 = v_suspend(env, mut s, move fm2)?
+    pg_emit_outer_impure(mut s, word, byte, place)?
+    let fm3 = v_resume_owned(mut s, move g_multi3, 0)?
+    let ok_tmp = s.b.read(place, blood.cfg.Use.Copy)?
+    let ok_node = v_temp(mut s, ok_tmp, word, fx_e(0))
+    v_fill_gap_owned(env, mut s, move fm3, ok_node, word)?
+
+    // A forbidden op emitted in a later cycle before suspend is rejected on that suspend.
+    let g_cyc = s.b.pending_gap(word)?
+    g_cyc.guard = .Some(fx_at(0))
+    let fc1 = v_resume_owned(mut s, move g_cyc, 0)?
+    let _ = s.b.read(place, blood.cfg.Use.Copy)?
+    let g_cyc2 = v_suspend(env, mut s, move fc1)?
+    pg_emit_outer_impure(mut s, word, byte, place)?
+    let fc2 = v_resume_owned(mut s, move g_cyc2, 0)?
+    let _ = s.b.read(place, blood.cfg.Use.Move)?
+    assert try { let _ = v_suspend(env, mut s, move fc2)?; false } catch {
+        blood.Rejected { diags } => diags[0].code is blood.Code.UseAfterMove
+        _ => ?
+    }
+
+    // A forbidden op emitted after the final resume is still rejected by v_fill_gap.
+    let g_post = s.b.pending_gap(word)?
+    g_post.guard = .Some(fx_at(0))
+    let fp1 = v_resume_owned(mut s, move g_post, 0)?
+    let _ = s.b.read(place, blood.cfg.Use.Copy)?
+    let g_post2 = v_suspend(env, mut s, move fp1)?
+    pg_emit_outer_impure(mut s, word, byte, place)?
+    let fp2 = v_resume_owned(mut s, move g_post2, 0)?
+    let bad_tmp = s.b.read(place, blood.cfg.Use.Move)?
+    let bad_node = v_temp(mut s, bad_tmp, word, fx_e(0))
+    assert try { v_fill_gap_owned(env, mut s, move fp2, bad_node, word)?; false } catch {
+        blood.Rejected { diags } => diags[0].code is blood.Code.UseAfterMove
+        _ => ?
+    }
+
+    // Unguarded suspend allows arbitrary ops.
+    let g_free = s.b.pending_gap(word)?
+    let ff = v_resume_owned(mut s, move g_free, 0)?
+    pg_emit_outer_impure(mut s, word, byte, place)?
+    let _ = v_suspend(env, mut s, move ff)?
+
+    // Cross-body suspend inspects the gap's body (not the caller's) and restores s.cur on error.
+    let child = v_open_body(mut s, word, 0, [], word, BodyKind.Lifted, BodyAmbient.PlainFn, fx_e(0))?
+    let cg_ok = s.b.pending_gap(word)?
+    cg_ok.guard = .Some(fx_at(0))
+    let cg_bad = s.b.pending_gap(word)?
+    cg_bad.guard = .Some(fx_at(0))
+    let child_saved = s.b.at
+    v_switch(mut s, 0)?
+    assert s.cur == 0
+    pg_emit_outer_impure(mut s, word, byte, place)?
+    let cf_ok = v_resume_owned(mut s, move cg_ok, child)?
+    let _ = v_suspend(env, mut s, move cf_ok)?
+    assert s.cur == 0
+    let cf_bad = v_resume_owned(mut s, move cg_bad, child)?
+    let _ = s.b.emit(blood.cfg.Op.Enter { arena: blood.Ordinal.of(0) })?
+    assert try { let _ = v_suspend(env, mut s, move cf_bad)?; false } catch {
+        blood.Rejected { diags } => diags[0].code is blood.Code.InvalidPatternGuard
+        _ => ?
+    }
+    assert s.cur == 0
+    v_switch(mut s, child)?
+    assert s.b.at == child_saved
+}

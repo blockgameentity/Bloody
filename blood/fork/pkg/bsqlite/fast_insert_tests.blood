@@ -1,0 +1,677 @@
+namespace bsqlite
+
+// Prepared single-row INSERT inside an open transaction appends at the cached
+// right edge without a statement mark. Every other shape, and every row the
+// edge cannot prove, takes ordinary DML with its exact error and counters.
+
+priv fn fi_row(mut st: Statement, mut db: Database, id: OwnedVal, v: i64) -> StepResult needs { std.sys.Fs } fails { Error } {
+    st.bind(1, id)?
+    st.bind(2, .Int(v))?
+    let result = try st.step(mut db)
+    let reset = try st.reset(mut db)
+    match result {
+        .Ok(r) => {
+            if reset is .Err(e) { fail e }
+            r
+        }
+        .Err(e) => fail e,
+    }
+}
+
+priv fn fi_rows(mut st: Statement, mut db: Database, from: i64, to: i64) needs { std.sys.Fs } fails { Error } {
+    let k = from
+    while k <= to {
+        if fi_row(mut st, mut db, .Int(k), k * 3)? != .Done { fail Error.Corrupt }
+        if db.changes() != 1 || db.last_insert_rowid() != k { fail Error.Corrupt }
+        k += 1
+    }
+}
+
+priv fn fi_plan(mut db: Database, sql: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let st = db.prepare(sql)?
+    let fast = st.plan.fast is .Some(.Insert(_))
+    checked_finish(move st, mut db)?
+    fast
+}
+
+test "fast INSERT appends across splits and agrees with reads, commit and reopen" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE w(id INTEGER PRIMARY KEY, val INT, kind INT); BEGIN")?
+        let st = db.prepare("INSERT INTO w VALUES(?1, ?2, ?3)")?
+        let run = try {
+            assert st.plan.fast is .Some
+            let total = db.total_changes()
+            let fast = 0u64
+            for k in 1..10001 {
+                let n = k.to_i64()
+                st.bind(1, .Int(n))?
+                st.bind(2, .Int(n * 17))?
+                st.bind(3, .Int(n % 8))?
+                assert st.step(mut db)? == .Done
+                st.reset(mut db)?
+                if db.session.insert.mark is .Some { fast += 1 }
+                assert db.changes() == 1 && db.last_insert_rowid() == n && db.total_changes() == total + n
+                if n % 2500 == 0 {
+                    assert connection_int(mut db, "SELECT count(*) FROM w")? == n
+                    assert connection_int(mut db, "SELECT sum(val) FROM w")? == 17 * n * (n + 1) / 2
+                    assert connection_int(mut db, "SELECT kind FROM w WHERE id = 2499")? == 3
+                }
+            }
+            // A row that fills its leaf splits it through a fresh descent and
+            // leaves no cached edge; the next row descends again.
+            assert fast > 9800
+            assert db.session.pager.observed.compiles == 1
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+        let _ = db.exec("COMMIT")?
+        assert connection_int(mut db, "SELECT count(*) FROM w")? == 10000
+        assert connection_int(mut db, "SELECT max(id) - min(id) FROM w")? == 9999
+    }
+    provide { std.sys.MemFs } {
+        fi_fill("/db")?
+        // A writer reopening the file proves the whole tree before use.
+        let again = Database.open_writer("/db", "")?
+        defer Database.close(move again)
+        assert connection_int(mut again, "SELECT count(*) FROM w")? == 3000
+        assert connection_int(mut again, "SELECT sum(val) FROM w")? == 4501500
+        assert connection_int(mut again, "SELECT count(*) FROM w WHERE kind IS NULL")? == 3000
+    }
+}
+
+test "ascending secondary keys fill old leaves and keep promoted records searchable" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_rw("/asc")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); CREATE INDEX ix ON t(v); BEGIN")?
+        let st = db.prepare("INSERT INTO t VALUES(?, ?)")?
+        let run = try fi_rows(mut st, mut db, 1, 4096)
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+        let _ = db.exec("COMMIT")?
+        // The table and index each need about 80 packed leaves. Half-full
+        // index splits alone would consume about 160 pages.
+        assert connection_int(mut db, "PRAGMA page_count")? < 190
+        assert connection_int(mut db, "SELECT count(*) FROM t INDEXED BY ix WHERE v BETWEEN 3 AND 12288")? == 4096
+        assert connection_int(mut db, "SELECT sum(k) FROM t INDEXED BY ix WHERE v >= 3")? == 8390656
+    }
+}
+
+priv fn fi_fill(path: str) needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_writer(path, "")?
+    defer Database.close(move db)
+    fi_fill_rows(mut db)?
+}
+
+priv fn fi_fill_rows(mut db: Database) needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec("CREATE TABLE w(id INTEGER PRIMARY KEY, val INT, kind INT); BEGIN")?
+    let st = db.prepare("INSERT INTO w VALUES(?1, ?2, ?3)")?
+    let run = try {
+        for k in 1..3001 {
+            st.bind(1, .Int(k.to_i64()))?
+            st.bind(2, .Int(k.to_i64()))?
+            if st.step(mut db)? != .Done { fail Error.Corrupt }
+            st.reset(mut db)?
+        }
+    }
+    checked_finish(move st, mut db)?
+    if run is .Err(e) { fail e }
+    let _ = db.exec("COMMIT")?
+}
+
+test "fast INSERT assigns rowids, defaults and affinity like ordinary DML" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE a(id INTEGER PRIMARY KEY, t TEXT, n NUMERIC, d INT DEFAULT 7, s TEXT DEFAULT 'x', r REAL); INSERT INTO a VALUES(1,'a',1,1,'a',1); BEGIN")?
+        let st = db.prepare("INSERT INTO a(t, n, r) VALUES(?1, ?2, 5)")?
+        let run = try {
+            assert st.plan.fast is .Some
+            for _ in 0..3 {
+                st.bind(1, .Int(5))?
+                st.bind(2, .Text([49, 50]))?
+                assert st.step(mut db)? == .Done
+                st.reset(mut db)?
+            }
+            assert db.last_insert_rowid() == 4 && db.changes() == 1
+            assert db.session.insert.mark is .Some
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+        let where_ok = "SELECT count(*) FROM a WHERE typeof(t)='text' AND t='5' AND typeof(n)='integer' AND n=12 AND d=7 AND s='x' AND typeof(r)='real'"
+        assert connection_int(mut db, where_ok)? == 3
+        let rowid = db.prepare("INSERT INTO a(rowid, t) VALUES(?1, ?2)")?
+        let named = try {
+            assert rowid.plan.fast is .Some
+            assert fi_row(mut rowid, mut db, .Real(10.0), 0)? == .Done
+            assert db.last_insert_rowid() == 10
+            assert fi_row(mut rowid, mut db, .Null, 0)? == .Done
+            assert db.last_insert_rowid() == 11
+            assert fi_row(mut rowid, mut db, .Text([50, 48]), 0)? == .Done
+            assert db.last_insert_rowid() == 20
+        }
+        checked_finish(move rowid, mut db)?
+        if named is .Err(e) { fail e }
+        let _ = db.exec("COMMIT")?
+        assert connection_int(mut db, "SELECT sum(id) FROM a")? == 1 + 2 + 3 + 4 + 10 + 11 + 20
+        assert connection_int(mut db, "SELECT count(*) FROM a WHERE id >= 10 AND t = '0'")? == 3
+    }
+}
+
+test "fast INSERT respects savepoints, ROLLBACK TO and ROLLBACK" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); BEGIN")?
+        let st = db.prepare("INSERT INTO t VALUES(?1, ?2)")?
+        let run = try {
+            fi_rows(mut st, mut db, 1, 100)?
+            assert statement_run(mut db, "SAVEPOINT s1")? == .Done
+            fi_rows(mut st, mut db, 101, 400)?
+            assert connection_int(mut db, "SELECT count(*) FROM t")? == 400
+            assert statement_run(mut db, "ROLLBACK TO s1")? == .Done
+            assert connection_int(mut db, "SELECT count(*) FROM t")? == 100
+            assert fi_row(mut st, mut db, .Null, 1)? == .Done
+            assert db.last_insert_rowid() == 101
+            fi_rows(mut st, mut db, 102, 150)?
+            assert statement_run(mut db, "SAVEPOINT s2")? == .Done
+            fi_rows(mut st, mut db, 151, 160)?
+            assert statement_run(mut db, "RELEASE s2")? == .Done
+            assert statement_run(mut db, "RELEASE s1")? == .Done
+            assert statement_run(mut db, "COMMIT")? == .Done
+            assert connection_int(mut db, "SELECT count(*) FROM t")? == 160
+            assert connection_int(mut db, "SELECT sum(v) FROM t")? == 3 * (160 * 161 / 2) - 3 * 101 + 1
+            assert statement_run(mut db, "BEGIN")? == .Done
+            fi_rows(mut st, mut db, 161, 900)?
+            assert connection_int(mut db, "SELECT count(*) FROM t")? == 900
+            assert statement_run(mut db, "ROLLBACK")? == .Done
+            assert connection_int(mut db, "SELECT count(*) FROM t")? == 160
+            assert statement_run(mut db, "BEGIN")? == .Done
+            fi_rows(mut st, mut db, 161, 170)?
+            assert statement_run(mut db, "COMMIT")? == .Done
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+        assert connection_int(mut db, "SELECT count(*) FROM t")? == 170
+        assert connection_int(mut db, "SELECT max(id) FROM t")? == 170
+    }
+}
+
+test "fast INSERT interleaves with reads, UPDATE, DELETE, DDL and another table" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE a(id INTEGER PRIMARY KEY, v INT); CREATE TABLE b(id INTEGER PRIMARY KEY, v INT); BEGIN")?
+        let ia = db.prepare("INSERT INTO a VALUES(?1, ?2)")?
+        let ib = match (try db.prepare("INSERT INTO b VALUES(?1, ?2)")) {
+            .Ok(st) => st,
+            .Err(e) => { checked_finish(move ia, mut db)?; fail e }
+        }
+        let run = try {
+            fi_rows(mut ia, mut db, 1, 50)?
+            let _ = db.exec("UPDATE a SET v = v + 1 WHERE id = 50")?
+            fi_rows(mut ia, mut db, 51, 60)?
+            let _ = db.exec("DELETE FROM a WHERE id = 60")?
+            assert fi_row(mut ia, mut db, .Null, 1)? == .Done
+            assert db.last_insert_rowid() == 60
+            for k in 1..41 {
+                let n = k.to_i64()
+                assert fi_row(mut ib, mut db, .Int(n), n)? == .Done
+                assert fi_row(mut ia, mut db, .Int(60 + n), 0)? == .Done
+                assert db.last_insert_rowid() == 60 + n
+            }
+            let _ = db.exec("CREATE TABLE c(x); INSERT INTO c VALUES(1)")?
+            fi_rows(mut ia, mut db, 101, 300)?
+            let _ = db.exec("DROP TABLE c")?
+            fi_rows(mut ib, mut db, 41, 60)?
+            assert connection_int(mut db, "SELECT count(*) FROM a")? == 300
+            let _ = db.exec("DELETE FROM a WHERE id > 250")?
+            assert fi_row(mut ia, mut db, .Null, 7)? == .Done
+            assert db.last_insert_rowid() == 251
+        }
+        let fa = try checked_finish(move ia, mut db)
+        let fb = try checked_finish(move ib, mut db)
+        if run is .Err(e) { fail e }
+        if fa is .Err(e) { fail e }
+        if fb is .Err(e) { fail e }
+        let _ = db.exec("COMMIT")?
+        assert connection_int(mut db, "SELECT count(*) FROM a")? == 251
+        assert connection_int(mut db, "SELECT sum(v) FROM a WHERE id <= 60")? == 3 * (59 * 60 / 2) + 1 + 1
+        assert connection_int(mut db, "SELECT count(*) FROM b")? == 60
+        assert connection_int(mut db, "SELECT sum(v) FROM b")? == (40 * 41 / 2) + 3 * (41 + 60) * 20 / 2
+    }
+}
+
+test "fast INSERT falls back to ordinary DML with exact errors and counters" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT NOT NULL); BEGIN")?
+        let st = db.prepare("INSERT INTO t VALUES(?1, ?2)")?
+        let run = try {
+            fi_rows(mut st, mut db, 1, 3)?
+            let total = db.total_changes()
+            assert (try fi_row(mut st, mut db, .Int(2), 1)) is .Err(.Constraint)
+            assert db.changes() == 0 && db.total_changes() == total && db.last_insert_rowid() == 3
+            st.bind(1, .Int(4))?
+            st.bind(2, .Null)?
+            assert (try st.step(mut db)) is .Err(.Constraint)
+            let _ = try st.reset(mut db)
+            assert db.changes() == 0 && db.total_changes() == total && db.last_insert_rowid() == 3
+            assert (try fi_row(mut st, mut db, .Text([97]), 1)) is .Err(.Mismatch)
+            assert db.changes() == 0 && db.last_insert_rowid() == 3
+            assert fi_row(mut st, mut db, .Int(-5), 1)? == .Done
+            assert db.changes() == 1 && db.total_changes() == total + 1 && db.last_insert_rowid() == -5
+            fi_rows(mut st, mut db, 4, 5)?
+            assert db.session.insert.mark is .Some
+            assert fi_row(mut st, mut db, .Int(std.i64.MAX), 1)? == .Done
+            assert db.last_insert_rowid() == std.i64.MAX
+            assert fi_row(mut st, mut db, .Null, 1)? == .Done
+            let random = db.last_insert_rowid()
+            assert db.changes() == 1 && random != std.i64.MAX && random > 0
+            assert db.total_changes() == total + 5
+            assert connection_int(mut db, "SELECT count(*) FROM t")? == 8
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+        let _ = db.exec("ROLLBACK")?
+        assert connection_int(mut db, "SELECT count(*) FROM t")? == 0
+    }
+}
+
+test "fast INSERT plans only plain shapes and leaves the rest to ordinary DML" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE p(id INTEGER PRIMARY KEY, v INT); CREATE TABLE s(id INTEGER PRIMARY KEY, v INT) STRICT")?
+        let _ = db.exec("CREATE TABLE ai(id INTEGER PRIMARY KEY AUTOINCREMENT, v INT); CREATE TABLE ck(id INTEGER PRIMARY KEY, v INT CHECK(v > 0))")?
+        let _ = db.exec("CREATE TABLE u(id INTEGER PRIMARY KEY, v INT UNIQUE); CREATE TABLE g(id INTEGER PRIMARY KEY, v INT, w INT AS (v * 2))")?
+        let _ = db.exec("CREATE TABLE ts(id INTEGER PRIMARY KEY, v INT, at TEXT DEFAULT CURRENT_TIMESTAMP); CREATE TABLE wr(id INT PRIMARY KEY, v INT) WITHOUT ROWID")?
+        let _ = db.exec("CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT REFERENCES p(id)); CREATE TABLE lg(x INT); CREATE TABLE tr(id INTEGER PRIMARY KEY, v INT)")?
+        let _ = db.exec("CREATE TRIGGER tr_log AFTER INSERT ON tr BEGIN INSERT INTO lg VALUES(new.v); END")?
+        assert fi_plan(mut db, "INSERT INTO p VALUES(?1, ?2)")?
+        assert fi_plan(mut db, "INSERT OR IGNORE INTO p VALUES(?1, ?2)")?
+        assert fi_plan(mut db, "INSERT INTO s VALUES(?1, ?2)")?
+        assert fi_plan(mut db, "INSERT INTO c VALUES(?1, ?2)")?
+        let _ = db.exec(
+            "CREATE TABLE ckd(id INTEGER PRIMARY KEY, v TEXT CHECK(date(v) IS NOT NULL))"
+        )?
+        assert fi_plan(mut db, "INSERT INTO tr VALUES(?1, ?2)")?
+        let _ = db.exec(
+            "CREATE TABLE pu(id INTEGER PRIMARY KEY, v INT); CREATE INDEX ipu ON pu(v) WHERE v > 0"
+        )?
+        assert fi_plan(mut db, "INSERT INTO ck VALUES(?1, ?2)")?
+        assert fi_plan(mut db, "INSERT INTO u VALUES(?1, ?2)")?
+        for sql in ["INSERT OR REPLACE INTO p VALUES(?1, ?2)", "INSERT INTO p VALUES(?1, ?2) RETURNING id",
+                    "INSERT INTO p VALUES(?1, ?2 + 1)", "INSERT INTO p VALUES(?1, ?2), (?1 + 1, ?2)",
+                    "INSERT INTO p VALUES(?1, ?2) ON CONFLICT(id) DO UPDATE SET v = 0", "INSERT INTO p SELECT ?1, ?2",
+                    "INSERT INTO ai VALUES(?1, ?2)", "INSERT INTO ckd VALUES(?1, ?2)",
+                    "INSERT INTO pu VALUES(?1, ?2)",
+                    "INSERT INTO g(id, v) VALUES(?1, ?2)", "INSERT INTO ts(id, v) VALUES(?1, ?2)", "INSERT INTO wr VALUES(?1, ?2)",
+                    "INSERT OR FAIL INTO p VALUES(?1, ?2)"] {
+            assert !fi_plan(mut db, sql)?
+        }
+        let _ = db.exec("PRAGMA foreign_keys = ON; BEGIN; INSERT INTO p VALUES(1, 1)")?
+        let ign = db.prepare("INSERT OR IGNORE INTO p VALUES(?1, ?2)")?
+        let ignored = try {
+            assert fi_row(mut ign, mut db, .Int(2), 2)? == .Done
+            assert db.changes() == 1
+            assert fi_row(mut ign, mut db, .Int(2), 9)? == .Done
+            assert db.changes() == 0 && db.last_insert_rowid() == 2
+        }
+        checked_finish(move ign, mut db)?
+        if ignored is .Err(e) { fail e }
+        let strict = db.prepare("INSERT INTO s VALUES(?1, ?2)")?
+        let typed = try {
+            assert fi_row(mut strict, mut db, .Int(1), 1)? == .Done
+            assert fi_row(mut strict, mut db, .Int(2), 2)? == .Done
+            st_text(mut strict, mut db)?
+        }
+        checked_finish(move strict, mut db)?
+        if typed is .Err(e) { fail e }
+        let child = db.prepare("INSERT INTO c VALUES(?1, ?2)")?
+        let referenced = try {
+            assert fi_row(mut child, mut db, .Int(1), 1)? == .Done
+            assert (try fi_row(mut child, mut db, .Int(2), 99)) is .Err(.Constraint)
+        }
+        checked_finish(move child, mut db)?
+        if referenced is .Err(e) { fail e }
+        let fired = db.prepare("INSERT INTO tr VALUES(?1, ?2)")?
+        let triggered = try {
+            assert fi_row(mut fired, mut db, .Int(1), 5)? == .Done
+            assert fi_row(mut fired, mut db, .Int(2), 6)? == .Done
+            assert connection_int(mut db, "SELECT sum(x) FROM lg")? == 11
+        }
+        checked_finish(move fired, mut db)?
+        if triggered is .Err(e) { fail e }
+        let _ = db.exec("COMMIT")?
+        assert connection_int(mut db, "SELECT sum(v) FROM p")? == 3
+        assert connection_int(mut db, "SELECT count(*) FROM s")? == 2
+        assert connection_int(mut db, "SELECT count(*) FROM c")? == 1
+    }
+}
+
+priv fn st_text(mut st: Statement, mut db: Database) needs { std.sys.Fs } fails { Error } {
+    st.bind(1, .Int(3))?
+    st.bind(2, .Text([120]))?
+    let failed = try st.step(mut db)
+    let _ = try st.reset(mut db)
+    if !(failed is .Err(.Constraint)) { fail Error.Corrupt }
+    if db.changes() != 0 { fail Error.Corrupt }
+}
+
+priv fn fi_wal_seed(path: str) needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_writer(path, "/")?
+    defer Database.close(move db)
+    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")?
+}
+
+test "fast INSERT on WAL writers sees the other connection's commits" {
+    provide { std.sys.MemFs } {
+        fi_wal_seed("/db")?
+        let a = Database.open_writer("/db", "/")?
+        defer Database.close(move a)
+        let b = Database.open_writer("/db", "/")?
+        defer Database.close(move b)
+        let ia = a.prepare("INSERT INTO t VALUES(?1, ?2)")?
+        let ib = match (try b.prepare("INSERT INTO t VALUES(?1, ?2)")) {
+            .Ok(st) => st,
+            .Err(e) => { checked_finish(move ia, mut a)?; fail e }
+        }
+        let run = try {
+            let _ = a.exec("BEGIN")?
+            fi_rows(mut ia, mut a, 1, 300)?
+            assert a.session.insert.mark is .Some
+            assert connection_int(mut b, "SELECT count(*) FROM t")? == 0
+            let _ = a.exec("COMMIT")?
+            let _ = b.exec("BEGIN IMMEDIATE")?
+            assert fi_row(mut ib, mut b, .Null, 1)? == .Done
+            assert b.last_insert_rowid() == 301
+            fi_rows(mut ib, mut b, 302, 600)?
+            let _ = b.exec("COMMIT")?
+            let _ = a.exec("BEGIN IMMEDIATE")?
+            assert fi_row(mut ia, mut a, .Null, 1)? == .Done
+            assert a.last_insert_rowid() == 601
+            fi_rows(mut ia, mut a, 602, 700)?
+            let _ = a.exec("COMMIT")?
+            assert connection_int(mut b, "SELECT count(*) FROM t")? == 700
+            assert connection_int(mut b, "SELECT max(id) FROM t")? == 700
+        }
+        let fa = try checked_finish(move ia, mut a)
+        let fb = try checked_finish(move ib, mut b)
+        if run is .Err(e) { fail e }
+        if fa is .Err(e) { fail e }
+        if fb is .Err(e) { fail e }
+        let again = Database.open_writer("/db", "/")?
+        defer Database.close(move again)
+        assert connection_int(mut again, "SELECT count(*) FROM t")? == 700
+        assert connection_int(mut again, "SELECT sum(id) FROM t")? == 700 * 701 / 2
+    }
+}
+
+priv fn fi_scratch_clear(db: Database) -> bool {
+    db.session.insert.row.vals.len() == 0 && db.session.insert.record.bytes.cap() <= SS_KEEP_BYTES
+}
+
+test "fast INSERT stays off while the database file is absent and a racing creator fails the step" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/fresh", "")?
+        defer Database.close(move db)
+        let _ = db.exec("BEGIN; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")?
+        assert db.session.pager.lease.guard is .Absent
+        let st = db.prepare("INSERT INTO t VALUES(?1, ?2)")?
+        let run = try {
+            assert st.plan.fast is .Some
+            fi_rows(mut st, mut db, 1, 40)?
+            // The closing lease check could fail after an unmarked row.
+            assert db.session.insert.mark is .None && fi_scratch_clear(db)
+            assert (try std.sys.Fs.write("/fresh", [1u8, 2, 3])) is .Ok
+            let total = db.total_changes()
+            assert (try fi_row(mut st, mut db, .Int(41), 1)) is .Err(.Busy)
+            assert db.total_changes() == total && db.last_insert_rowid() == 40
+        }
+        let _ = try checked_finish(move st, mut db)
+        let _ = try db.exec("ROLLBACK")
+        if run is .Err(e) { fail e }
+    }
+}
+
+test "fast INSERT measures operands before copying and leaves outsized rows to ordinary DML" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE b(id INTEGER PRIMARY KEY, x, y); BEGIN")?
+        let st = db.prepare("INSERT INTO b VALUES(?1, ?2, ?2)")?
+        let run = try {
+            assert st.plan.fast is .Some
+            st.bind(1, .Int(1))?
+            st.bind(2, .Blob(Vec.filled(10, 7u8)))?
+            assert st.step(mut db)? == .Done
+            st.reset(mut db)?
+            assert db.session.insert.mark is .Some && fi_scratch_clear(db)
+            // Two 3000-byte copies overflow the leaf: ordinary DML chains them.
+            st.bind(1, .Int(2))?
+            st.bind(2, .Blob(Vec.filled(3000, 8u8)))?
+            assert st.step(mut db)? == .Done
+            st.reset(mut db)?
+            assert db.changes() == 1 && db.last_insert_rowid() == 2
+            // Ordinary DML moved the pager past the cached edge.
+            assert db.session.insert.mark is .Some(m) && m.edge.revision != db.session.pager.mutation
+            assert fi_scratch_clear(db)
+            // One 34 MiB slot named twice exceeds the record budget.
+            let total = db.total_changes()
+            st.bind(1, .Int(3))?
+            st.bind(2, .Blob(Vec.filled(34 * 1_048_576, 9u8)))?
+            assert (try st.step(mut db)) is .Err(.ResourceLimit)
+            let _ = try st.reset(mut db)
+            assert db.changes() == 0 && db.total_changes() == total
+            assert fi_scratch_clear(db)
+            st.bind(2, .Null)?
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+        let _ = db.exec("COMMIT")?
+        assert connection_int(mut db, "SELECT count(*) FROM b")? == 2
+        assert connection_int(mut db, "SELECT sum(length(x)) + sum(length(y)) FROM b")? == 6020
+    }
+}
+
+test "fast INSERT keeps the original error and resets changes when a spill poisons the pager" {
+    provide { TraceDisk } {
+        provide { std.sys.SimFs } {
+            let db = Database.open_writer("/db", "/")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE s(id INTEGER PRIMARY KEY, t TEXT); PRAGMA cache_size = 10; BEGIN")?
+            let st = db.prepare("INSERT INTO s VALUES(?1, ?2)")?
+            let run = try {
+                let text = Vec.filled(900, 97u8)
+                st.bind(2, .Text(text.clone()))?
+                fi_rows_text(mut st, mut db, 1, 20)?
+                assert db.session.insert.mark is .Some
+                // Every write is now a private-page spill inside a fast row.
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1, space: 0 })
+                let failed: Option<Error> = .None
+                let k = 21i64
+                while k < 3000 && failed is .None {
+                    st.bind(1, .Int(k))?
+                    let r = try st.step(mut db)
+                    let _ = try st.reset(mut db)
+                    if r is .Err(e) { failed = .Some(e) }
+                    k += 1
+                }
+                assert failed is .Some(.Io)
+                assert db.session.pager.phase is .Poisoned
+                assert db.changes() == 0 && fi_scratch_clear(db)
+            }
+            let _ = try checked_finish(move st, mut db)
+            if run is .Err(e) { fail e }
+        }
+    }
+}
+
+priv fn fi_rows_text(mut st: Statement, mut db: Database, from: i64, to: i64) needs { std.sys.Fs } fails { Error } {
+    let k = from
+    while k <= to {
+        st.bind(1, .Int(k))?
+        if st.step(mut db)? != .Done { fail Error.Corrupt }
+        st.reset(mut db)?
+        k += 1
+    }
+}
+/// A SimDisk whose fault counts reads: eio_at=k fails the k-th ReadAt after
+/// the request once, as a transient media error does. Writes never fail.
+priv struct ReadFaults { priv sim: std.sim.SimFs, priv left: u64 }
+
+priv fn fi_read_run(mut s: ReadFaults, op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+    if op is std.sim.SimOp.ReadAt { .. } && s.left != 0 {
+        s.left -= 1
+        if s.left == 0 { fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, "") }
+    }
+    std.sim.sim_fs_run(mut s.sim, op)?
+}
+
+layer ReadFaultDisk(): std.sim.Disk {
+    let st: std.sync.Shared<std.sync.Mutex<ReadFaults>> = std.sync.Shared.new_mutex<ReadFaults>(ReadFaults {
+        sim: std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }), left: 0,
+    })
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: Result<std.sim.SimOut, std.sys.IoError> = .Err(std.sys.io(std.sys.IoKind.Invalid, ""))
+        std.sync.Shared.with_mutex<ReadFaults, ()>(st, |mut m: ReadFaults| { got = try fi_read_run(mut m, op) })
+        match got {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+    fn crash(seed: u64) {
+        std.sync.Shared.with_mutex<ReadFaults, ()>(st, |mut m: ReadFaults| { std.sim.sim_fs_crash(mut m.sim, seed) })
+    }
+    fn crash_from(mut t: std.Tape) {
+        std.sync.Shared.with_mutex<ReadFaults, ()>(st, |mut m: ReadFaults| { std.sim.sim_fs_crash_from(mut m.sim, mut t) })
+    }
+    fn faults(f: std.sim.SimFsFaults) {
+        std.sync.Shared.with_mutex<ReadFaults, ()>(st, |mut m: ReadFaults| { m.left = f.eio_at })
+    }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        let f = std.sim.sim_fs_faults_from(mut t, max_eio_op, max_space)
+        std.sync.Shared.with_mutex<ReadFaults, ()>(st, |mut m: ReadFaults| { m.left = f.eio_at })
+    }
+}
+
+test "fast INSERT reports a transient read error in its descent and leaves the transaction live" {
+    provide { ReadFaultDisk } {
+        provide { std.sys.SimFs } {
+            let db = Database.open_writer("/db", "/")?
+            defer Database.close(move db)
+            fi_fill_rows(mut db)?
+            let _ = db.exec("CREATE TABLE z(id INTEGER PRIMARY KEY, v INT, k INT); INSERT INTO z SELECT id, val, kind FROM w")?
+            let _ = db.exec("PRAGMA cache_size = 10; BEGIN; UPDATE z SET v = 0 WHERE id = 1")?
+            assert db.session.pager.lease.guard is .Private
+            let st = db.prepare("INSERT INTO w VALUES(?1, ?2, ?3)")?
+            let run = try {
+                assert st.plan.fast is .Some
+                // Point reads across z evict the committed right edge of w.
+                for k in 1..30 { let _ = connection_int(mut db, "SELECT v FROM z WHERE id = ${k * 100}")? }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1, space: 0 })
+                let total = db.total_changes()
+                assert (try fi_row(mut st, mut db, .Int(3001), 1)) is .Err(.Io)
+                assert !(db.session.pager.phase is .Poisoned)
+                assert db.changes() == 0 && db.total_changes() == total && fi_scratch_clear(db)
+                assert fi_row(mut st, mut db, .Int(3001), 1)? == .Done
+                assert db.session.insert.mark is .Some && db.total_changes() == total + 1
+            }
+            checked_finish(move st, mut db)?
+            if run is .Err(e) { fail e }
+            let _ = db.exec("COMMIT")?
+            assert connection_int(mut db, "SELECT count(*) FROM w")? == 3001
+        }
+    }
+}
+
+test "fast INSERT leaves an IdleLocked index lease to ordinary DML" {
+    provide { std.sys.MemFs } {
+        let seed = Database.open_writer("/db", "")?
+        let made = try seed.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")
+        Database.close(move seed)
+        if made is .Err(e) { fail e }
+        // An idle index beside an exclusive writer is held, not live.
+        std.sys.Fs.write("/db-shm", [])?
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("BEGIN; INSERT INTO t VALUES(1, 3)")?
+        assert db.session.pager.lease.guard is .IdleLocked
+        let st = db.prepare("INSERT INTO t VALUES(?1, ?2)")?
+        let run = try {
+            assert st.plan.fast is .Some
+            fi_rows(mut st, mut db, 2, 20)?
+            assert db.session.insert.mark is .None
+            assert connection_int(mut db, "SELECT sum(id) FROM t")? == 20 * 21 / 2
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+    }
+}
+
+test "fast INSERT keeps 8-byte lazy header mark across WAL autocommits and invalidates on rollback or peer write" {
+    provide { std.sys.MemFs } {
+        fi_wal_seed("/db")?
+        let a = Database.open_writer("/db", "/")?
+        defer Database.close(move a)
+        let b = Database.open_writer("/db", "/")?
+        defer Database.close(move b)
+        let ia = a.prepare("INSERT INTO t VALUES(?1, ?2)")?
+        let run = try {
+            assert ia.plan.fast is .Some
+            let hits = 0u64
+            let lazy_hits = 0u64
+            let prev_snap = a.session.pager.snap.id.raw
+            for k in 1..421u64 {
+                assert fi_row(mut ia, mut a, .Int(k.to_i64()), (k * 3).to_i64())? == .Done
+                if a.session.insert.mark is .Some(m) {
+                    hits += 1
+                    assert m.snapshot.raw == a.session.pager.snap.id.raw
+                    assert m.snapshot.raw != prev_snap
+                    assert m.edge.ticket is .None
+                    if a.session.insert.image.len() == 8 { lazy_hits += 1 }
+                }
+                prev_snap = a.session.pager.snap.id.raw
+            }
+            // Non-split autocommits keep the mark and the 8-byte header-only image.
+            assert hits >= 400 && lazy_hits >= 400
+            // Opening a fresh transaction hits fast_edge() directly on the carried mark,
+            // and rollback clears it.
+            let _ = a.exec("BEGIN")?
+            let _ = a.exec("SELECT 1")?
+            if a.session.insert.mark is .Some(cm) {
+                if a.session.catalog is .Some(cat) {
+                    assert fast_edge(a.session, cm.table, cat.epoch) is .Some
+                } else {
+                    fail Error.Corrupt
+                }
+            } else {
+                fail Error.Corrupt
+            }
+            assert fi_row(mut ia, mut a, .Int(999), 1)? == .Done
+            assert a.session.insert.mark is .Some
+            let _ = a.exec("ROLLBACK")?
+            assert a.session.insert.mark is .None
+            // Re-arm on a clean autocommit, then verify a peer commit invalidates it.
+            assert fi_row(mut ia, mut a, .Int(421), 1263)? == .Done
+            let .Some(armed) = a.session.insert.mark else { fail Error.Corrupt }
+            let armed_snap = armed.snapshot.raw
+            let _ = b.exec("INSERT INTO t VALUES(422, 1266)")?
+            assert fi_row(mut ia, mut a, .Null, 77)? == .Done
+            assert a.last_insert_rowid() == 423
+            assert a.session.pager.snap.id.raw != armed_snap
+            // Fragment the rightmost leaf and verify the lazy 8-byte header reloads for the slow path.
+            let _ = a.exec("DELETE FROM t WHERE id = 420")?
+            assert fi_row(mut ia, mut a, .Int(424), 1272)? == .Done
+            assert connection_int(mut b, "SELECT count(*) FROM t")? == 423
+            assert connection_int(mut b, "SELECT max(id) FROM t")? == 424
+        }
+        let fin = try checked_finish(move ia, mut a)
+        if run is .Err(e) { fail e }
+        if fin is .Err(e) { fail e }
+    }
+}

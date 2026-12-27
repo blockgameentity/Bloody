@@ -1,0 +1,196 @@
+/// Relocatable objects: the target-neutral image the encoders produce ([[compiler.ObjImage]]),
+/// shared ELF64 constants, relocation helpers, and symbol-table helpers reused by `obj_macho64`
+/// and `compiler/dev_x64/`.
+///
+/// The image is a section pair (`.text`, `.rodata`), the symbols it defines or imports, and one
+/// [[compiler.RelocSite]] per field an instruction left for the linker. The test-only ELF64
+/// `ET_REL` writer (`elf64_object`) and its private helpers live in `obj_elf64_tests.blood`.
+namespace compiler
+
+/// The instruction set an object targets.
+@derive(std.Eq, std.Hash, std.Show, bind.Pack, Copy)
+pub enum ObjTarget { X86_64, Aarch64 }
+
+/// One of the two sections an image carries.
+@derive(std.Eq, std.Hash, std.Show, bind.Pack, Copy)
+pub enum ObjSection { Text, Rodata }
+
+/// A symbol's binding and whether it lives in this object.
+@derive(std.Eq, std.Hash, std.Show, bind.Pack, Copy)
+pub enum ObjSymKind { Local, Global, Undefined }
+
+/// One symbol of an image: its name, binding, the section it lives in and its offset there.
+@derive(bind.Pack)
+pub struct ObjSymDef {
+    name: str
+    kind: ObjSymKind
+    section: ObjSection
+    at: u64
+}
+
+/// The link-time fixups the encoders record, one spelling per machine-level field.
+///
+/// `Pc32` is a 4-byte PC-relative field, `Plt32` the call form a linker may route through a PLT,
+/// `Branch26`/`Jump26` an AArch64 `bl`/`b`, `Page21`/`PageOff12` the `adrp`/`add` pair, and
+/// `Abs64` an eight-byte absolute address.
+@derive(std.Eq, std.Hash, std.Show, bind.Pack, Copy)
+pub enum RelocKind { Pc32, Plt32, Abs64, Branch26, Jump26, Page21, PageOff12, GotPcRel }
+
+/// One field waiting for the linker: where it is, which symbol fills it, and the addend the
+/// ELF `S + A - P` rule applies.
+@derive(bind.Pack)
+pub struct RelocSite {
+    section: ObjSection
+    at: u64
+    symbol: str
+    kind: RelocKind
+    addend: i64
+}
+
+/// A whole relocatable image, target-neutral: what both object writers consume.
+@derive(bind.Pack)
+pub struct ObjImage {
+    target: ObjTarget
+    text: Vec<u8>
+    rodata: Vec<u8>
+    symbols: Vec<ObjSymDef>
+    relocs: Vec<RelocSite>
+}
+
+/// One definition's exact linker symbol, when the caller knows it. A shard lowered for a
+/// `--dev` or `blood test` build says each function's name the way the LLVM emitter does, so a
+/// native `.o` and an LLVM `.o` in the same link resolve one function to one name.
+pub struct AsmSymbol {
+    def: u32
+    symbol: str
+}
+
+/// `syms`'s name for `def`, or `Option.None` when the image names it itself.
+pub fn asm_symbol_lookup(syms: Vec<AsmSymbol>, def: u32) -> Option<str> {
+    for s in syms { if s.def == def { break Option.Some(s.symbol.clone()) } } else { Option<str>.None }
+}
+
+/// The one refusal an object writer raises.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum ObjError {
+    /// A relocation kind this target has no type for.
+    UnsupportedReloc
+    /// A relocation field or defined symbol offset lies outside its holding section.
+    FieldOutsideSection
+    /// A section offset, count, or symbol index exceeds the object format's integer width.
+    Overflow
+}
+
+// ---------------------------------------------------------------------------
+// ELF64 constants
+// ---------------------------------------------------------------------------
+
+pub const ELF_SHDR_BYTES: u64 = 64
+pub const ELF_SYM_BYTES: u64 = 24
+pub const ELF_RELA_BYTES: u64 = 24
+
+pub const SHT_PROGBITS: u32 = 1
+pub const SHT_STRTAB: u32 = 3
+pub const SHT_RELA: u32 = 4
+
+pub const SHF_ALLOC: u64 = 2
+pub const SHF_EXECINSTR: u64 = 4
+
+pub const STB_GLOBAL: u8 = 1
+pub const STT_NOTYPE: u8 = 0
+
+/// The bytes a relocation's field occupies.
+pub fn reloc_width(kind: RelocKind) -> u64 {
+    match kind {
+        RelocKind.Pc32 => 4,
+        RelocKind.Plt32 | .GotPcRel => 4,
+        RelocKind.Abs64 => 8,
+        RelocKind.Branch26 => 4,
+        RelocKind.Jump26 => 4,
+        RelocKind.Page21 => 4,
+        RelocKind.PageOff12 => 4,
+    }
+}
+
+/// `addr + addend` with overflow/underflow refused (never wrapping across `0` or `u64::MAX`).
+pub fn reloc_adjusted(addr: u64, addend: i64) -> Option<u64> {
+    let end = addr.wrapping_add(addend.to_u64())
+    if (addend < 0i64 && end > addr) || (addend >= 0i64 && end < addr) { return .None }
+    .Some(end)
+}
+
+/// Signed 32-bit PC-relative displacement `target - pc`, or `.None` when out of range.
+pub fn reloc_rel32(target: u64, pc: u64) -> Option<u32> {
+    if (target >= pc && target - pc > 2147483647u64) || (target < pc && pc - target > 2147483648u64) {
+        return .None
+    }
+    .Some(target.wrapping_sub(pc).to_u32())
+}
+
+/// Ensures every defined (`Local` or `Global`) symbol offset lands within (or at the end of) its
+/// section, so `s.at` never overflows a section-base address calculation or points out of bounds.
+priv fn obj_check_defined_symbols(syms: [ObjSymDef], text_len: u64, rodata_len: u64) fails { ObjError } {
+    for s in syms {
+        match s.kind {
+            ObjSymKind.Local | .Global => {
+                let limit: u64 = match s.section { ObjSection.Text => text_len, ObjSection.Rodata => rodata_len }
+                if s.at > limit { fail ObjError.FieldOutsideSection }
+            }
+            ObjSymKind.Undefined => ()
+        }
+    }
+}
+
+priv fn obj_checked_add(a: u64, b: u64) -> u64 fails { ObjError } { checked_add(a, b) ?? fail ObjError.Overflow }
+priv fn obj_checked_mul(a: u64, b: u64) -> u64 fails { ObjError } { checked_mul(a, b) ?? fail ObjError.Overflow }
+priv fn obj_checked_align_up(v: u64, a: u64) -> u64 fails { ObjError } { align_up(v, a) ?? fail ObjError.Overflow }
+
+/// Whether `s` is bound locally (the symbol table groups those first).
+priv fn is_local_sym(s: ObjSymDef) -> bool { s.kind is ObjSymKind.Local }
+
+/// Appends `sym` to `out` and records its 1-based index in `index` on first occurrence, preserving
+/// first-match lookup semantics when a caller passes duplicate symbol names.
+priv fn obj_push_symbol(mut out: Vec<ObjSymDef>, mut index: Map<str, u64>, move sym: ObjSymDef) {
+    if !index.contains_str(sym.name) {
+        index.insert(sym.name.clone(), out.len() + 1)
+    }
+    out.push(move sym)
+}
+
+/// The full symbol list (locals, then globals and imports, then one undefined symbol for every
+/// relocation that named a symbol the caller never declared) paired with its first-match 1-based
+/// name index (`0` is reserved for the ELF null symbol).
+priv fn elf64_symbols(symbols: [ObjSymDef], relocs: [RelocSite]) -> (Vec<ObjSymDef>, Map<str, u64>) {
+    let out: Vec<ObjSymDef> = Vec.with_capacity<ObjSymDef>(symbols.len)
+    let index: Map<str, u64> = Map.with_capacity<str, u64>(symbols.len)
+    for s in symbols {
+        if is_local_sym(s) {
+            obj_push_symbol(mut out, mut index, ObjSymDef { name: s.name.clone(), kind: s.kind, section: s.section, at: s.at })
+        }
+    }
+    for s in symbols {
+        if !is_local_sym(s) {
+            obj_push_symbol(mut out, mut index, ObjSymDef { name: s.name.clone(), kind: s.kind, section: s.section, at: s.at })
+        }
+    }
+    for r in relocs {
+        if !index.contains_str(r.symbol) {
+            index.insert(r.symbol.clone(), out.len() + 1)
+            out.push(ObjSymDef { name: r.symbol.clone(), kind: ObjSymKind.Undefined, section: ObjSection.Text, at: 0 })
+        }
+    }
+    (out, index)
+}
+
+/// The first-match 1-based symbol-table index of `name`, or `0` when absent.
+priv fn symbol_index(index: Map<str, u64>, name: str) -> u64 {
+    index.get_cloned_str(name) ?? 0
+}
+
+/// The ELF section index a defined symbol belongs to.
+priv fn section_index(sec: ObjSection) -> u16 {
+    match sec {
+        ObjSection.Text => 1,
+        ObjSection.Rodata => 2,
+    }
+}

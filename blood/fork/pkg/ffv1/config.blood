@@ -1,0 +1,445 @@
+namespace ffv1
+
+/// Each set contains five sign-symmetric tables for 8-bit differences.
+/// Scales convert the five bins to a single mixed-radix context index.
+priv struct Quant {
+    values: Vec<i32>
+    contexts: u64
+    /// Custom initial range-coder states (`STATE_SIZE * contexts` bytes) when
+    /// `states_coded == 1` (RFC 9043 §§4.2.14–4.2.15), or empty for all-128.
+    initial: Vec<u8> = []
+}
+
+/// Entropy coder mode declared in FFV1 Parameters (RFC 9043 §4.2.3).
+priv enum Coder {
+    Rice,
+    RangeDefault,
+    /// 512-byte transition table: `zero_state[0..256]` followed by `one_state[0..256]`.
+    RangeCustom(Vec<u8>),
+}
+
+priv struct Config {
+    format: PixelFormat
+    cols: u64
+    rows: u64
+    crc: bool
+    intra_only: bool
+    coder: Coder
+    max_bits_per_byte: u64
+    tables: Vec<Quant>
+}
+
+/// Validate that every state in `seeds` (plus `128`) is nonzero and every state
+/// reachable from them transitions only to states in `1..=255`, returning an upper
+/// bound on bits decoded per input byte across those reachable states (starting
+/// `min_p = 127` to cover the sentinel state `129`).
+priv fn validate_and_bound_transition(tab: [u8], seeds: [u64; 4]) -> u64 fails { Error } {
+    if tab.len() != 512 { fail .InvalidBuffer }
+    if (seeds[0] & 1) != 0 { fail .Malformed }
+    let seen: [bool; 256] = [false; 256]
+    let queue: [u8; 256] = [0; 256]
+    let head = 0u64
+    let tail = 0u64
+    for s in 1..256u64 {
+        if s == 128 || ((seeds[s >> 6] >> (s & 63)) & 1) != 0 {
+            seen[s] = true
+            queue[tail] = s.to_u8()
+            tail += 1
+        }
+    }
+    let min_p = 127u32
+    while head < tail {
+        let s = queue[head].to_u64()
+        head += 1
+        let p = s.to_u32()
+        let edge = if p < 256 - p { p } else { 256 - p }
+        if edge < min_p { min_p = edge }
+        let z = tab[s].to_u64()
+        let o = tab[256 + s].to_u64()
+        if z == 0 || o == 0 { fail .Malformed }
+        if !seen[z] {
+            seen[z] = true
+            queue[tail] = z.to_u8()
+            tail += 1
+        }
+        if !seen[o] {
+            seen[o] = true
+            queue[tail] = o.to_u8()
+            tail += 1
+        }
+    }
+    let span = 65280u32
+    let steps = 0u64
+    while span >= 256 {
+        let drop = (span * min_p) >> 8
+        span -= if drop == 0 { 1 } else { drop }
+        steps += 1
+    }
+    steps
+}
+
+priv const MAX_SLICES: u64 = 256
+/// RFC 9043 §5: frames above 352x288 (101,376 px) cap each slice to a quarter of the raster.
+priv const RFC9043_MIN_MULTI_SLICE_PIXELS: u64 = 101_376
+priv const MAX_CONTEXTS: u64 = 32768
+priv const STATE_SIZE: u64 = 32
+priv const TABLE_SIZE: u64 = 5 * 256
+
+/// Return the bitset of states in `1..=255` from which `0` is unreachable under
+/// `tab` (`zero_state[0..256]` followed by `one_state[256..512]`).
+priv fn safe_states(tab: [u8]) -> [u64; 4] {
+    assert tab.len() == 512
+    let safe: [bool; 256] = [true; 256]
+    safe[0] = false
+    loop {
+        let changed = false
+        for s in 1..256u64 {
+            if safe[s] && (!safe[tab[s].to_u64()] || !safe[tab[256 + s].to_u64()]) {
+                safe[s] = false
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    let bits: [u64; 4] = [0; 4]
+    for s in 1..256u64 {
+        if safe[s] { bits[s >> 6] |= 1u64 << (s & 63) }
+    }
+    bits
+}
+
+priv fn mirror(mut values: Vec<i32>, start: u64) {
+    let last = values[start + 127]
+    values.push(-last)
+    for i in 1..128 {
+        let positive = values[start + 128 - i]
+        values.push(-positive)
+    }
+}
+
+/// Luma and chroma both use the standard three-gradient model.
+priv fn encoder_runs(j: u64) -> [u8; 6] {
+    if j < 3 { [1, 1, 3, 7, 23, 93] } else { [128, 0, 0, 0, 0, 0] }
+}
+
+priv fn encoder_quant() -> Quant {
+    let values: Vec<i32> = Vec.with_capacity(TABLE_SIZE)
+    let scale = 1u64
+    for j in 0..5 {
+        let start = values.len()
+        let bins = 0u64
+        for length in encoder_runs(j) {
+            if length == 0 { break }
+            for _ in 0..length.to_u64() { values.push((scale * bins).to_i32()) }
+            bins += 1
+        }
+        mirror(mut values, start)
+        scale *= 2 * bins - 1
+    }
+    Quant { values, contexts: (scale + 1) / 2 }
+}
+
+/// Write an FFV1 version 3.4 configuration record using the default range coder,
+/// default initial states, and one three-gradient table set.
+priv fn encode_config(format: PixelFormat, cols: u64, rows: u64, crc_enabled: bool, intra_only: bool) -> Vec<u8> {
+    let w = RangeWriter { bytes: [] }
+    let states: [u8; 32] = [128; 32]
+    let (hs, vs) = fmt_shifts(format)
+    write_symbol(mut w, mut states, .Unsigned, 3) // version
+    write_symbol(mut w, mut states, .Unsigned, 4) // micro_version
+    write_symbol(mut w, mut states, .Unsigned, 1) // default range coder
+    write_symbol(mut w, mut states, .Unsigned, if fmt_is_rgb(format) { 1 } else { 0 })
+    write_symbol(mut w, mut states, .Unsigned, fmt_bits(format).to_i32())
+    write_bit(mut w, mut states[0], if fmt_has_chroma(format) { 1 } else { 0 })
+    write_symbol(mut w, mut states, .Unsigned, hs.to_i32())
+    write_symbol(mut w, mut states, .Unsigned, vs.to_i32())
+    write_bit(mut w, mut states[0], if fmt_has_alpha(format) { 1 } else { 0 })
+    write_symbol(mut w, mut states, .Unsigned, (cols - 1).to_i32())
+    write_symbol(mut w, mut states, .Unsigned, (rows - 1).to_i32())
+    write_symbol(mut w, mut states, .Unsigned, 1) // one table set
+    for j in 0..5 {
+        let run_states: [u8; 32] = [128; 32]
+        for length in encoder_runs(j) {
+            if length == 0 { break }
+            write_symbol(mut w, mut run_states, .Unsigned, length.to_i32() - 1)
+        }
+    }
+    write_bit(mut w, mut states[0], 0) // default initial states
+    write_symbol(mut w, mut states, .Unsigned, if crc_enabled { 1 } else { 0 })
+    write_symbol(mut w, mut states, .Unsigned, if intra_only { 1 } else { 0 }) // intra
+    finish_range(mut w, .Configuration)
+    let crc = parity(w.bytes)
+    w.bytes.push_u32_be(crc)
+    w.bytes
+}
+
+/// Return the configuration record for all packets written by `encode` (2×2 YUV 4:2:0, CRC).
+pub fn configuration() -> Vec<u8> {
+    encode_config(.Yuv420p, 2, 2, true, true)
+}
+
+priv fn read_quant(mut r: RangeReader, data: [u8]) -> Quant fails { Error } {
+    let values: Vec<i32> = Vec.with_capacity(TABLE_SIZE)
+    let scale = 1u64
+    for _ in 0..5 {
+        let start = values.len()
+        let states: [u8; 32] = [128; 32]
+        let bins = 0u64
+        while values.len() < start + 128 {
+            let length = read_symbol(mut r, data, mut states, .Unsigned)?.to_u64() + 1
+            if length > start + 128 - values.len() { fail .Malformed }
+            for _ in 0..length { values.push((scale * bins).to_i32()) }
+            bins += 1
+        }
+        mirror(mut values, start)
+        scale *= 2 * bins - 1
+        if scale > 2 * MAX_CONTEXTS { fail .Malformed }
+    }
+    Quant { values, contexts: (scale + 1) / 2 }
+}
+
+/// Read `contexts * STATE_SIZE` delta-coded initial range-coder states for one
+/// quantization table set (RFC 9043 §4.2.15) in Closed mode (§3.8.1.1.1, where
+/// bytes past `data.len()` read as zero). `state2` (`32 * 32` bytes, initially
+/// `128`) is allocated lazily and shared across table sets. When `keep` is true,
+/// each decoded state is checked against `safe` immediately so a zero-tailed
+/// table cannot allocate or loop past its first unsafe state (for a valid
+/// stream, up to 8 table sets x 32,768 contexts x 32 bytes = 8 MiB worst case;
+/// an all-zero-delta range-coded config compresses that to ~48 KB). When `keep` is
+/// false (Golomb-Rice), symbols are parsed and discarded; once `low == 0` past
+/// `data.len()`, all remaining Closed-mode reads yield `0` bits unconditionally.
+@inline(never)
+@overflow(wrap)
+priv fn read_initial_states(
+    mut r: RangeReader,
+    data: [u8],
+    mut state2: Vec<u8>,
+    contexts: u64,
+    keep: bool,
+    safe: [u64; 4],
+    mut seeds: [u64; 4],
+) -> Vec<u8> fails { Error } {
+    if contexts == 0 || contexts > MAX_CONTEXTS { fail .Malformed }
+    if !keep && r.low == 0 && r.pos >= data.len() { return [] }
+    if state2.is_empty() {
+        state2.resize_u8(STATE_SIZE * STATE_SIZE, 128u8)
+    }
+    let need = contexts * STATE_SIZE
+    let initial: Vec<u8> = if keep {
+        Vec.with_capacity_u8(std.num.min<u64>(need, 4096))
+    } else {
+        []
+    }
+    let prev: [u8; 32] = [128; 32]
+    for _ in 0..contexts {
+        if !keep && r.low == 0 && r.pos >= data.len() { break }
+        for k in 0..STATE_SIZE {
+            let delta = read_symbol(mut r, data, mut state2.slice_mut(k * STATE_SIZE, (k + 1) * STATE_SIZE), .Signed)?
+            let st = ((prev[k].to_i32() + delta) & 255).to_u8()
+            prev[k] = st
+            if keep {
+                let idx = st.to_u64()
+                if ((safe[idx >> 6] >> (idx & 63)) & 1) == 0 { fail .Malformed }
+                seeds[idx >> 6] |= 1u64 << (idx & 63)
+                initial.push(st)
+            }
+        }
+    }
+    initial
+}
+
+priv fn rgb_format(alpha: bool, bits: i32) -> PixelFormat {
+    if bits == 8 { if alpha { .Rgba8 } else { .Rgb8 } }
+    else if bits == 10 { if alpha { .Rgba10le } else { .Rgb10le } }
+    else if bits == 12 { if alpha { .Rgba12le } else { .Rgb12le } }
+    else { if alpha { .Rgba16le } else { .Rgb16le } }
+}
+
+priv fn planar_gray_format(alpha: bool, bits: i32) -> PixelFormat {
+    if bits == 8 { if alpha { .Ya8p } else { .Gray8 } }
+    else if bits == 10 { if alpha { .Ya10ple } else { .Gray10le } }
+    else if bits == 12 { if alpha { .Ya12ple } else { .Gray12le } }
+    else { if alpha { .Ya16ple } else { .Gray16le } }
+}
+
+/// `sub`: `0` = 4:2:0, `1` = 4:2:2, `2` = 4:4:4.
+priv fn planar_yuv_format(sub: u8, alpha: bool, bits: i32) -> PixelFormat {
+    if sub == 0 {
+        if bits == 8 { if alpha { .Yuva420p } else { .Yuv420p } }
+        else if bits == 10 { if alpha { .Yuva420p10le } else { .Yuv420p10le } }
+        else if bits == 12 { if alpha { .Yuva420p12le } else { .Yuv420p12le } }
+        else { if alpha { .Yuva420p16le } else { .Yuv420p16le } }
+    } else if sub == 1 {
+        if bits == 8 { if alpha { .Yuva422p } else { .Yuv422p } }
+        else if bits == 10 { if alpha { .Yuva422p10le } else { .Yuv422p10le } }
+        else if bits == 12 { if alpha { .Yuva422p12le } else { .Yuv422p12le } }
+        else { if alpha { .Yuva422p16le } else { .Yuv422p16le } }
+    } else {
+        if bits == 8 { if alpha { .Yuva444p } else { .Yuv444p } }
+        else if bits == 10 { if alpha { .Yuva444p10le } else { .Yuv444p10le } }
+        else if bits == 12 { if alpha { .Yuva444p12le } else { .Yuv444p12le } }
+        else { if alpha { .Yuva444p16le } else { .Yuv444p16le } }
+    }
+}
+
+priv fn parse_config(record: [u8]) -> Config fails { Error } {
+    if record.len() < 6 { fail .Truncated }
+    if parity(record) != 0 { fail .ChecksumMismatch }
+    let data = record[..record.len() - 4]
+    let r = start_range(data, .Configuration)?
+    let states: [u8; 32] = [128; 32]
+    let version = read_symbol(mut r, data, mut states, .Unsigned)?
+    if version != 3 { fail .Unsupported }
+    let micro = read_symbol(mut r, data, mut states, .Unsigned)?
+    let coder_id = read_symbol(mut r, data, mut states, .Unsigned)?
+    if micro < 4 || (coder_id != 0 && coder_id != 1 && coder_id != 2) { fail .Unsupported }
+    let default_seeds: [u64; 4] = [0, 0, 1, 0] // state 128
+    let max_bits = MAX_BITS_PER_SLICE_BYTE
+    let coder = if coder_id == 0 {
+        Coder.Rice
+    } else if coder_id == 1 {
+        Coder.RangeDefault
+    } else {
+        let tab = Vec.zeroed_u8(512)
+        for i in 1..256u64 {
+            let delta = read_symbol(mut r, data, mut states, .Signed)?
+            // Guard before adding ONE_STATE[i] so a near-i32::MAX symbol cannot trap.
+            if delta < -256 || delta > 256 { fail .Malformed }
+            let st = ONE_STATE[i].to_i32() + delta
+            if st < 0 || st > 255 { fail .Malformed }
+            tab[256 + i] = st.to_u8()
+            tab[256 - i] = if st == 0 { 0u8 } else { (256 - st).to_u8() }
+        }
+        max_bits = validate_and_bound_transition(tab.view_of(), default_seeds)?
+        Coder.RangeCustom(tab)
+    }
+    let colorspace = read_symbol(mut r, data, mut states, .Unsigned)?
+    let bits = read_symbol(mut r, data, mut states, .Unsigned)?
+    let chroma = read_bit(mut r, data, mut states[0])?
+    let horizontal = read_symbol(mut r, data, mut states, .Unsigned)?
+    let vertical = read_symbol(mut r, data, mut states, .Unsigned)?
+    let extra = read_bit(mut r, data, mut states[0])?
+    if colorspace != 0 && colorspace != 1 { fail .Unsupported }
+    let eff_bits = if bits == 0 { 8i32 } else { bits }
+    if eff_bits != 8 && eff_bits != 10 && eff_bits != 12 && eff_bits != 16 {
+        fail .Unsupported
+    }
+    if eff_bits > 8 && coder_id == 0 {
+        // RFC 9043 §4.2.3: Golomb-Rice SHOULD NOT be used with bits_per_raw_sample > 8;
+        // FFmpeg forces range coding for version 3 streams above 8 bits.
+        fail .Unsupported
+    }
+    if horizontal < 0 || vertical < 0 { fail .Malformed }
+    let format = if colorspace == 1 {
+        // RFC 9043 §4.2.5: JPEG 2000 RCT requires chroma_planes == 1 and zero subsampling.
+        if chroma != 1 || horizontal != 0 || vertical != 0 { fail .Unsupported }
+        rgb_format(extra != 0, eff_bits)
+    } else if chroma == 0 {
+        if horizontal > 4 || vertical > 4 { fail .Unsupported }
+        planar_gray_format(extra != 0, eff_bits)
+    } else if horizontal == 1 && vertical == 1 {
+        planar_yuv_format(0, extra != 0, eff_bits)
+    } else if horizontal == 1 && vertical == 0 {
+        planar_yuv_format(1, extra != 0, eff_bits)
+    } else if horizontal == 0 && vertical == 0 {
+        planar_yuv_format(2, extra != 0, eff_bits)
+    } else {
+        fail .Unsupported
+    }
+    let columns_minus_one = read_symbol(mut r, data, mut states, .Unsigned)?
+    let rows_minus_one = read_symbol(mut r, data, mut states, .Unsigned)?
+    if columns_minus_one < 0 || rows_minus_one < 0 { fail .Malformed }
+    if columns_minus_one >= MAX_SLICES.to_i32() || rows_minus_one >= MAX_SLICES.to_i32() {
+        fail .Unsupported
+    }
+    let cols = columns_minus_one.to_u64() + 1
+    let rows = rows_minus_one.to_u64() + 1
+    if cols * rows > MAX_SLICES { fail .Unsupported }
+    let count = read_symbol(mut r, data, mut states, .Unsigned)?.to_u64()
+    if count < 1 || count > 8 { fail .Malformed }
+    let tables: Vec<Quant> = Vec.with_capacity(count)
+    for _ in 0..count { tables.push(read_quant(mut r, data)?) }
+    let keep_initial = !(coder is .Rice)
+    let has_custom_states = false
+    let safe: [u64; 4] = [0; 4]
+    let seeds = default_seeds
+    let state2: Vec<u8> = []
+    for q in mut tables {
+        if read_bit(mut r, data, mut states[0])? != 0 {
+            if keep_initial && !has_custom_states {
+                safe = match coder {
+                    .RangeCustom(tab) => safe_states(tab.view_of()),
+                    _ => safe_states(TRANSITION),
+                }
+            }
+            let init = read_initial_states(mut r, data, mut state2, q.contexts, keep_initial, safe, mut seeds)?
+            if keep_initial {
+                q.initial = init
+                has_custom_states = true
+            }
+        }
+    }
+    if has_custom_states {
+        max_bits = match coder {
+            .RangeCustom(tab) => validate_and_bound_transition(tab.view_of(), seeds)?,
+            .RangeDefault => validate_and_bound_transition(TRANSITION, seeds)?,
+            .Rice => max_bits,
+        }
+    }
+    let crc = read_symbol(mut r, data, mut states, .Unsigned)?
+    let intra = read_symbol(mut r, data, mut states, .Unsigned)?
+    if (crc != 0 && crc != 1) || (intra != 0 && intra != 1) { fail .Unsupported }
+    // RFC 9043 §4.3.1 requires readers to ignore future fields here.
+    Config { format, cols, rows, crc: crc == 1, intra_only: intra == 1, coder, max_bits_per_byte: max_bits, tables }
+}
+
+/// RFC 9043 §4.9.3, MSB-first parity with initial remainder zero.
+/// Slice-by-eight tables advance eight bytes per step.
+priv fn parity_table() -> [u32; 2048] {
+    let table: [u32; 2048] = [0; 2048]
+    for i in 0..256 {
+        let crc = i.to_u32() << 24
+        for _ in 0..8 {
+            let tap = if crc >= 0x8000_0000 { 0x04c1_1db7u32 } else { 0u32 }
+            crc = (crc << 1) ^ tap
+        }
+        table[i] = crc
+    }
+    for i in 256..2048 {
+        let crc = table[i - 256]
+        table[i] = (crc << 8) ^ table[(crc >> 24).to_u64()]
+    }
+    table
+}
+
+priv const PARITY: [u32; 2048] = parity_table()
+
+@overflow(wrap)
+priv fn parity(data: [u8]) -> u32 {
+    let n = data.len()
+    let crc = 0u32
+    let i = 0u64
+    if n >= 8 {
+        let end = n - 8
+        while i <= end {
+            let word = std.bytes.load_u64_be(data, i)
+            let hi = (word >> 32).to_u32() ^ crc
+            let lo = word.to_u32()
+            crc = PARITY[1792 + (hi >> 24).to_u64()]
+                ^ PARITY[1536 + ((hi >> 16) & 255).to_u64()]
+                ^ PARITY[1280 + ((hi >> 8) & 255).to_u64()]
+                ^ PARITY[1024 + (hi & 255).to_u64()]
+                ^ PARITY[768 + (lo >> 24).to_u64()]
+                ^ PARITY[512 + ((lo >> 16) & 255).to_u64()]
+                ^ PARITY[256 + ((lo >> 8) & 255).to_u64()]
+                ^ PARITY[(lo & 255).to_u64()]
+            i += 8
+        }
+    }
+    while i < n {
+        let index = (crc >> 24) ^ data[i].to_u32()
+        crc = (crc << 8) ^ PARITY[index.to_u64()]
+        i += 1
+    }
+    crc
+}

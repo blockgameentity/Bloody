@@ -1,0 +1,923 @@
+/// Unit tests for `Migration.parse` and two-phase atomic `Migration.Plan` (`RefSite` renames,
+/// origin scoping, simultaneous swaps/chains with remapped post-stage handles, capture checks,
+/// shorthand expansion, and separate `blocked` vs `notes` findings).
+namespace blood.rewrite
+
+priv fn test_names(extra: Vec<str>) -> blood.Names {
+    let full = blood.resolve.implicit_std_names()
+    for name in blood.resolve.quote_std_names() { full.push(name.clone()) }
+    for name in extra { full.push(name.clone()) }
+    let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
+    for i in 0..full.len() {
+        let key = full[i]
+        if !names.bindings.contains_str(key) {
+            blood.Names.bind(mut names, key, blood.Hash { a: i + 1, b: 0x4d494752u64, c: 0, d: 0 })
+        }
+    }
+    names
+}
+
+priv fn test_unit(path: str, scope: Migration.FileScope = .Selected) -> Migration.Unit {
+    Migration.Unit { path: path.clone(), batch: "", trust: .Some(.User), scope }
+}
+
+priv fn project_names(names: blood.Names, surf: blood.Surface) -> (blood.Names, Vec<Option<blood.Hash>>) {
+    let selfs: Vec<Option<blood.Hash>> = []
+    for it in surf.items {
+        if it.private_item || it.name == "" || it.kind is .Test | .Impl | .DerivedImpl {
+            selfs.push(.None)
+        } else {
+            selfs.push(names.bindings.get_cloned(blood.surface_binding(surf, it)))
+        }
+    }
+    (names.clone(), selfs)
+}
+
+/// Simulate a fresh `stage_v3` post-stage `Names` for `.Local` `.Move` rules, assigning each
+/// destination its prior occupant's handle (on swaps/chains, mirroring `BindKey.lineage`) or a
+/// fresh handle. `.External` `.Move` destinations stay absent so `overlay_external_moves` is tested.
+priv fn post_names_fixture(names: blood.Names, plan: Migration.Plan) -> (blood.Names, Map<blood.Hash, blood.Hash>) {
+    let removed: Set<blood.Hash> = Set.new()
+    let remap: Map<blood.Hash, blood.Hash> = Map.new()
+    for i in 0..plan.local_moves.len() {
+        let mv = plan.local_moves[i]
+        let _ = removed.insert(mv.target)
+        let post_h = names.bindings.get_cloned(mv.to)
+            ?? blood.Hash { a: i + 1, b: 0x504f5354u64, c: 0, d: 0 }
+        remap.insert(mv.target, post_h)
+    }
+    let out = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: names.prelude.clone() }
+    let ks = names.bindings.keys_view()
+    let vs = names.bindings.values_view()
+    for i in 0..ks.len() {
+        if ks[i].contains("\n") || !removed.contains(vs[i]) {
+            out.bindings.insert(ks[i].clone(), vs[i])
+        }
+    }
+    for mv in plan.local_moves {
+        let post_h = remap.get_cloned(mv.target) ?? mv.target
+        out.bindings.insert(mv.to.clone(), post_h)
+        if blood.testing_alias(mv.to) is .Some(alt) { out.bindings.insert(alt, post_h) }
+    }
+    (out, remap)
+}
+
+priv fn make_plan_fixture(
+    mig_src: str,
+    names: blood.Names,
+    origins: Map<str, Migration.Origin>,
+    external: Set<str> = Set.new(),
+) -> Migration.Plan fails { Error } {
+    let mig = Migration.parse(mig_src)?
+    Migration.Plan.new(mig) { full =>
+        match names.bindings.get_cloned(full) {
+            .Some(target) => {
+                let origin = origins.get_cloned(full) ?? .Workspace
+                let scope: Migration.DeclScope = if external.contains(full) { .External } else { .Local }
+                .Some(Migration.Symbol { target, origin, scope })
+            }
+            .None => .None
+        }
+    }?
+}
+
+/// Run the atomic two-phase pipeline on one file: if any blocker is produced, return `src` unchanged.
+priv fn run_plan_fixture(
+    mig_src: str,
+    src: str,
+    names: blood.Names,
+    origins: Map<str, Migration.Origin>,
+    external: Set<str> = Set.new(),
+) -> (str, Vec<Migration.Note>, Vec<Migration.Note>) fails { Error } {
+    let plan = make_plan_fixture(mig_src, names, origins, external)?
+    let session = Migration.Session {}
+    let unit = test_unit("src/app.blood")
+    let fp = plan.scan_file(src, unit, mut session) { surf => project_names(names, surf) }?
+    let blocked = plan.blocked.clone()
+    if blocked.len() == 0 && fp.blocked.len() == 0 {
+        let (post_names, remap) = post_names_fixture(names, plan)
+        plan.verify_file(src, unit, mut fp, remap, mut session) { surf => project_names(post_names, surf) }?
+    }
+    for b in fp.blocked { blocked.push(b.clone()) }
+    if blocked.len() > 0 { return (src.clone(), fp.notes, blocked) }
+    let next = apply_span_edits(src, move fp.edits)?
+    (next, fp.notes, [])
+}
+
+test "migration parse accepts valid schema, defaults schema_version, and reports spans" {
+    let src = """
+        Migration {
+            schema_version: 1
+            rules: [
+                .Rename { from: "cache.LoadingConfig", to: "cache.Loading.Config", origin: .Blood }
+                .Rename { from: "cache.LoadingConfig", to: "cache.LocalConfig", origin: .Workspace }
+                .Rename { from: "std.r#test.Old", to: "std.r#test.New", origin: .Std }
+                .Note { symbol: "std.meta.value_stack", message: "removed in 0.0.21", origin: .Std }
+                .Pass { name: "namespace-semicolon" }
+            ]
+        }
+    """
+    let m = Migration.parse(src)?
+    assert m.schema_version == MIGRATION_SCHEMA_VERSION
+    assert m.rules.len() == 5
+    assert m.needs_resolve()
+    assert m.rules[2] is .Rename { from, to, origin: .Some(.Std) }
+        && from == "std.test.Old" && to == "std.test.New"
+    assert m.to is .None && !m.bridge
+    assert m.rules[4] is .Pass { pass: .NamespaceSemicolon, from_before: .None }
+
+    // `schema_version` defaults to 1; `to`, `bridge`, and `.Pass.from_before` are optional.
+    let def_m = Migration.parse("Migration { rules: [] }")?
+    assert def_m.schema_version == 1 && def_m.to is .None && !def_m.bridge && def_m.rules.len() == 0 && !def_m.needs_resolve()
+
+    let rel_m = Migration.parse("Migration { to: \"0.0.24\", bridge: true, rules: [.Pass { name: \"flip-visibility\", from_before: \"0.0.24\" }] }")?
+    assert rel_m.to == .Some("0.0.24") && rel_m.bridge
+    assert rel_m.rules[0] is .Pass { pass: .FlipVisibility, from_before: .Some(fb) } && fb == "0.0.24"
+    let rel_false = Migration.parse("Migration { bridge: false, rules: [] }")?
+    assert !rel_false.bridge
+
+    let kw_m = Migration.parse("Migration { rules: [.Rename { from: \"std.test.Old\", to: \"std.test.New\" }] }")?
+    assert kw_m.rules[0] is .Rename { from: kf, to: kt, .. } && kf == "std.test.Old" && kt == "std.test.New"
+
+    let pass_only = Migration.parse("Migration { rules: [.Pass { name: \"attribute-syntax\" }] }")?
+    assert !pass_only.needs_resolve() && pass_only.rules[0] is .Pass { pass: .AttributeSyntax, from_before: .None }
+    let rep_raw = Migration.parse(r##"Migration { rules: [.Replace { pattern: r#"$x.cap()"#, to: r#"$x.capacity()"# }] }"##)?
+    let rep_esc = Migration.parse(r#"Migration { rules: [.Replace { pattern: "$$x.cap()", to: "$$x.capacity()" }] }"#)?
+    let want_rep = Migration.Rule.Replace { pattern: r#"$x.cap()"#, to: r#"$x.capacity()"# }
+    assert rep_raw.needs_resolve() && rep_raw.rules == [want_rep.clone()] && rep_esc.rules == [want_rep]
+    let ld_only = Migration.parse("Migration { rules: [.Pass { name: \"leading-dot\" }] }")?
+    assert ld_only.needs_resolve() && ld_only.rules[0] is .Pass { pass: .LeadingDot, from_before: .None }
+    assert Pass.all().len() == 6
+
+    // Syntax and schema errors preserve `Error.at` and parser diagnostic text (not "at byte").
+    let syn_err = try Migration.parse("Migration {\n  rules: [\n")
+    assert syn_err is .Err(Error { kind: .InvalidMigration, message: sm, at: .Some(off) })
+        && off > 0 && !sm.contains("at byte") && sm != ""
+    let field_err = try Migration.parse("Migration {\n  extra: \"0.0.23\"\n  rules: []\n}")
+    assert field_err is .Err(Error { kind: .InvalidMigration, message: fm, at: .Some(foff) })
+        && foff > 10 && fm.contains("unknown field `extra`")
+
+    let bad: Vec<str> = [
+        "Package { name: \"x\" }",
+        "Migration {}",
+        "Migration { schema_version: 0, rules: [] }",
+        "Migration { schema_version: 2, rules: [] }",
+        "Migration { schema_version: 01, rules: [] }",
+        "Migration { schema_version: 1u64, rules: [] }",
+        "Migration { schema_version: \"1\", rules: [] }",
+        "Migration { schema_version: 1, to: \"\", rules: [] }",
+        "Migration { schema_version: 1, to: \"   \", rules: [] }",
+        "Migration { schema_version: 1, to: 23, rules: [] }",
+        "Migration { schema_version: 1, to: \"0.0.$$x\", rules: [] }",
+        "Migration { schema_version: 1, bridge: \"true\", rules: [] }",
+        "Migration { schema_version: 1, bridge: 1, rules: [] }",
+        "Migration { rules: [.Pass { name: \"namespace-semicolon\", from_before: \"\" }] }",
+        "Migration { rules: [.Pass { name: \"namespace-semicolon\", from_before: \"  \" }] }",
+        "Migration { rules: [.Pass { name: \"namespace-semicolon\", from_before: 1 }] }",
+        "Migration { rules: [.Pass { name: \"namespace-semicolon\", when_from_lt: \"0.0.24\" }] }",
+        "Migration { schema_version: 1, schema_version: 1, rules: [] }",
+        "Migration { rules: [Rename { from: \"a.B\", to: \"a.C\" }] }",
+        "Migration { rules: [.Bogus { pattern: \"x\", to: \"y\" }] }",
+        "Migration { rules: [.Replace { pattern: \"\", to: \"y\" }] }",
+        "Migration { rules: [.Replace { pattern: \"  \", to: \"y\" }] }",
+        "Migration { rules: [.Replace { pattern: \"x\", to: \"\" }] }",
+        "Migration { rules: [.Replace { pattern: \"x\", to: \" \t \" }] }",
+        "Migration { rules: [.Replace { pattern: \"x\" }] }",
+        "Migration { rules: [.Replace { pattern: \"x\", to: \"y\", origin: .Std }] }",
+        "Migration { rules: [.Replace { pattern: \"$$x.cap()\", to: \"y\" }] }",
+        "Migration { rules: [.Rename { from: \"a.B\", to: \"a.B\" }] }",
+        "Migration { rules: [.Rename { from: \"a.B\", to: \"a.r#B\" }] }",
+        "Migration { rules: [.Rename { from: \"a.B\", to: \"a.C\" }, .Rename { from: \"a.B\", to: \"a.D\", origin: .Std }] }",
+        "Migration { rules: [.Rename { from: \"a.B\", to: \"a.C\", origin: .Official }] }",
+        "Migration { rules: [.Rename { from: \"a.B\", to: \"a.C\", origin: Std }] }",
+        "Migration { rules: [.Rename { from: \"a. B\", to: \"a.C\" }] }",
+        "Migration { rules: [.Rename { from: \"a.0\", to: \"a.C\" }] }",
+        "Migration { rules: [.Rename { from: \"a.B\", to: \"Self\" }] }",
+        "Migration { rules: [.Rename { from: \"a.B\", to: \"fn.C\" }] }",
+        "Migration { rules: [.Note { symbol: \"a.B\", message: \"   \" }] }",
+        "Migration { rules: [.Note { symbol: \"a.B\", message: \"hi $$x\" }] }",
+        "Migration { rules: [.Pass { name: \"no-such-pass\" }] }",
+        "Migration { rules: [], ..base }",
+        "Migration { rules: [] } 1",
+    ]
+    for case in bad {
+        assert (try Migration.parse(case)) is .Err(Error { kind: .InvalidMigration, .. })
+    }
+}
+
+test "migration rename is simultaneous for swaps and rewrites all RefSite shapes" {
+    let names = test_names([
+        "t.A", "t.B", "t.C", "t.Boxed", "t.E", "t.MyAttr", "t.Node", "t.Kw",
+        "pkg.Old", "pkg.Gone", "other.Old", "ext.X", "ext.Y",
+    ])
+    let origins: Map<str, Migration.Origin> = Map.new()
+    origins.insert("pkg.Old", .Blood)
+    origins.insert("pkg.Gone", .Blood)
+    origins.insert("other.Old", .Workspace)
+    let external: Set<str> = Set.new()
+    let _ = external.insert("pkg.Old")
+    let _ = external.insert("pkg.Gone")
+    let _ = external.insert("ext.X")
+    let _ = external.insert("ext.Y")
+
+    let mig = """
+        Migration {
+            rules: [
+                .Rename { from: "t.A", to: "t.B" }
+                .Rename { from: "t.B", to: "t.A" }
+                .Rename { from: "t.Boxed", to: "t.Wrap" }
+                .Rename { from: "t.E", to: "t.Choice" }
+                .Rename { from: "t.MyAttr", to: "t.Tag" }
+                .Rename { from: "t.Node", to: "t.TreeNode" }
+                .Rename { from: "t.Kw", to: "t.r#test" }
+                .Rename { from: "pkg.Old", to: "pkg.New.Item", origin: .Blood }
+                .Rename { from: "other.Old", to: "other.Nope", origin: .Blood }
+                .Rename { from: "ext.X", to: "ext.Y" }
+                .Rename { from: "ext.Y", to: "ext.X" }
+                .Note { symbol: "pkg.Gone", message: "use pkg.Fresh", origin: .Blood }
+            ]
+        }
+    """
+    let src = """
+        namespace t
+        pub fn A() -> u64 { B() }
+        pub fn B() -> u64 { A() }
+        pub fn Kw() -> u64 { 3 }
+        pub struct Node { @MyAttr(flag: true) pub next: Option<Node>, pub b: Boxed<A> }
+        pub fn use_all(e: E, p: pkg.Old, o: other.Old) -> u64 {
+            // A pkg.Old
+            let _s = "A pkg.Old"
+            let _g = pkg.Gone()
+            let _k = Kw()
+            let _x = Boxed<u64> { v: 1 }
+            let _y = match e {
+                E.V { x } => x
+                E.Unit => 0
+                .Unit => 1
+            }
+            let _ = t.A() + ext.X() + ext.Y()
+            0
+        }
+    """
+    let (out, notes, blocked) = run_plan_fixture(mig, src, names, origins, external)?
+    assert blocked.len() == 0
+    assert out.find("pub fn B() -> u64 { A() }")? < out.find("pub fn A() -> u64 { B() }")?
+    assert out.contains("pub fn r#test() -> u64 { 3 }")
+    assert out.contains("let _k = r#test()")
+    assert out.contains("pub struct TreeNode { @Tag(flag: true) pub next: Option<TreeNode>, pub b: Wrap<B> }")
+    assert out.contains("pub fn use_all(e: Choice, p: pkg.New.Item, o: other.Old) -> u64")
+    assert out.contains("// A pkg.Old")
+    assert out.contains("let _s = \"A pkg.Old\"")
+    assert out.contains("let _x = Wrap<u64> { v: 1 }")
+    assert out.contains("Choice.V { x } => x")
+    assert out.contains("Choice.Unit => 0")
+    assert out.contains("let _ = t.B() + ext.Y() + ext.X()")
+    assert notes.len() == 1
+    assert notes[0].symbol == "pkg.Gone" && notes[0].message == "use pkg.Fresh"
+}
+
+test "migration rename handles open chains, occupied chains, and missing-target merges" {
+    let origins: Map<str, Migration.Origin> = Map.new()
+    let open_names = test_names(["t.A", "t.B"])
+    let chain_mig = "Migration { rules: [.Rename { from: \"t.A\", to: \"t.B\" }, .Rename { from: \"t.B\", to: \"t.C\" }] }"
+    let (open_out, open_notes, open_blocked) = run_plan_fixture(
+        chain_mig, "namespace t\npub fn A() -> u64 { 1 }\npub fn B() -> u64 { 2 }\npub fn f() -> u64 { A() + B() }\n",
+        open_names, origins,
+    )?
+    assert open_blocked.len() == 0 && open_notes.len() == 0
+    assert open_out == "namespace t\npub fn B() -> u64 { 1 }\npub fn C() -> u64 { 2 }\npub fn f() -> u64 { B() + C() }\n"
+
+    // Occupied chain A -> B, B -> C (C exists): B is a merge keeping its decl, so A -> B blocks atomically.
+    let occ_names = test_names(["t.A", "t.B", "t.C"])
+    let occ_src = "namespace t\npub fn A() -> u64 { 1 }\npub fn B() -> u64 { 2 }\npub fn C() -> u64 { 3 }\npub fn f() -> u64 { A() + B() }\n"
+    let (occ_out, _, occ_blocked) = run_plan_fixture(chain_mig, occ_src, occ_names, origins)?
+    assert occ_out == occ_src
+    assert occ_blocked.len() == 1 && occ_blocked[0].symbol == "t.A" && occ_blocked[0].message.contains("retained")
+
+    // Two local rules targeting a nonexistent `Missing` are both blocked.
+    let dup_mig = "Migration { rules: [.Rename { from: \"t.A\", to: \"t.Missing\" }, .Rename { from: \"t.B\", to: \"t.Missing\" }] }"
+    let dup_src = "namespace t\npub fn A() -> u64 { 1 }\npub fn B() -> u64 { 2 }\npub fn f() -> u64 { A() + B() }\n"
+    let (dup_out, _, dup_blocked) = run_plan_fixture(dup_mig, dup_src, open_names, origins)?
+    assert dup_out == dup_src && dup_blocked.len() == 2
+
+    // Two external rules targeting a newly added external symbol may merge callers.
+    let ext: Set<str> = Set.new()
+    let _ = ext.insert("t.A")
+    let _ = ext.insert("t.B")
+    let (ext_out, ext_notes, ext_blocked) = run_plan_fixture(
+        dup_mig, "namespace t\npub fn f() -> u64 { A() + B() }\n", open_names, origins, ext,
+    )?
+    assert ext_blocked.len() == 0 && ext_notes.len() == 0
+    assert ext_out == "namespace t\npub fn f() -> u64 { Missing() + Missing() }\n"
+
+    // External occupied shift chain A -> B, B -> C, C -> D (D exists) merges callers in place.
+    let shift_names = test_names(["t.A", "t.B", "t.C", "t.D"])
+    let shift_ext: Set<str> = Set.new()
+    for s in ["t.A", "t.B", "t.C", "t.D"] { let _ = shift_ext.insert(s.clone()) }
+    let shift_mig = "Migration { rules: [.Rename { from: \"t.A\", to: \"t.B\" }, .Rename { from: \"t.B\", to: \"t.C\" }, .Rename { from: \"t.C\", to: \"t.D\" }] }"
+    let (shift_out, shift_notes, shift_blocked) = run_plan_fixture(
+        shift_mig, "namespace app\npub fn f() -> u64 { t.A() + t.B() + t.C() }\n", shift_names, origins, shift_ext,
+    )?
+    assert shift_blocked.len() == 0 && shift_notes.len() == 0
+    assert shift_out == "namespace app\npub fn f() -> u64 { t.B() + t.C() + t.D() }\n"
+
+    // Local move onto a moving external declaration is blocked (external decl stays in place).
+    let le_ext: Set<str> = Set.new()
+    let _ = le_ext.insert("t.B")
+    let le_plan = make_plan_fixture(chain_mig, open_names, origins, le_ext)?
+    assert le_plan.blocked.len() == 1 && le_plan.blocked[0].symbol == "t.A" && le_plan.blocked[0].message.contains("external")
+}
+
+test "migration rename upgrades shadowed short names and keeps external per-site notes" {
+    let names = test_names([
+        "t.Foo", "t.Existing", "t.Keep", "t.Move",
+        "pkg.Old", "t.pkg.New", "t.Vec", "t.Vec.cap",
+    ])
+    let origins: Map<str, Migration.Origin> = Map.new()
+    let external: Set<str> = Set.new()
+    let _ = external.insert("t.Foo")
+    let _ = external.insert("pkg.Old")
+    let _ = external.insert("t.Vec.cap")
+    let mig = """
+        Migration {
+            rules: [
+                .Rename { from: "t.Foo", to: "t.Bar" }
+                .Rename { from: "t.Keep", to: "t.Existing" }
+                .Rename { from: "pkg.Old", to: "pkg.New" }
+                .Rename { from: "t.Vec.cap", to: "t.Vec.capacity" }
+            ]
+        }
+    """
+    let src = """
+        namespace t
+        pub fn Keep() -> u64 { 1 }
+        pub fn Move() -> u64 { 2 }
+        pub fn local_shadow() -> u64 {
+            let Bar = 10
+            let _ = Bar
+            Foo()
+        }
+        pub fn type_shadow<Bar>(x: Foo) -> u64 { 0 }
+        pub fn both_shadowed(t: u64) -> u64 {
+            let Bar = 10
+            let _ = Bar + t
+            Foo()
+        }
+        pub fn ns_shadow() -> u64 { pkg.Old() }
+        pub fn merge_call() -> u64 { Keep() + Move() }
+        pub fn comment_path() -> u64 {
+            t. // keep comment
+            Foo() + Foo()
+        }
+        pub fn dot_call(v: Vec) -> u64 { v.cap() + Vec.cap(v) }
+    """
+    let (out, notes, blocked) = run_plan_fixture(mig, src, names, origins, external)?
+    assert blocked.len() == 0
+    assert out.contains("let _ = Bar\n        t.Bar()")
+    assert out.contains("pub fn type_shadow<Bar>(x: t.Bar) -> u64")
+    assert out.contains("let _ = Bar + t\n        Foo()")
+    assert out.contains("pub fn ns_shadow() -> u64 { pkg.Old() }")
+    assert out.contains("pub fn Keep() -> u64 { 1 }")
+    assert out.contains("pub fn merge_call() -> u64 { Existing() + Move() }")
+    assert out.contains("t. // keep comment\n        Foo() + Bar()")
+    assert out.contains("v.cap() + Vec.capacity(v)")
+    assert notes.len() == 5
+
+    // Local cross-namespace move blocks atomically.
+    let (mv_out, _, mv_blocked) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"t.Move\", to: \"other.Move\" }] }",
+        src, names, origins, external,
+    )?
+    assert mv_out == src && mv_blocked.len() == 1 && mv_blocked[0].message.contains("another namespace")
+}
+
+test "migration rename blocks local moves atomically on shadows, captures, dot calls, and tagged strings" {
+    let names = test_names([
+        "t.Foo", "t.html.begin", "t.AliasA", "t.old", "size",
+        "t.Point", "t.Point.norm", "t.Buf", "t.Buf.push", "t.SwapA", "t.SwapB",
+    ])
+    names.bindings.insert(blood.resolve.unqual_key("t", "Bar"), blood.Hash { a: 9999, b: 0x50524956u64, c: 0, d: 0 })
+    let origins: Map<str, Migration.Origin> = Map.new()
+
+    let pre_plan = make_plan_fixture(
+        "Migration { rules: [.Rename { from: \"t.Foo\", to: \"t.Bar\" }, .Rename { from: \"t.html.begin\", to: \"t.html.start\" }, .Rename { from: \"t.old\", to: \"t.size\" }] }",
+        names, origins,
+    )?
+    assert pre_plan.may_match("let _ = Foo()")
+    assert pre_plan.may_match("let _ = html\"hi\"")
+    assert pre_plan.may_match("let _ = size()")
+    assert !pre_plan.may_match("let _ = Unrelated()")
+
+    let src = """
+        namespace t
+        pub fn Foo() -> u64 { 1 }
+        pub fn call_foo() -> u64 { Foo() }
+        pub fn tag() { let _ = html"hi" }
+        pub fn old() -> u64 { size() }
+        pub fn Point.norm(p: Point) -> u64 { 0 }
+        pub fn use_point(p: Point) -> u64 { p.norm() + Point.norm(p) }
+        pub fn SwapA() -> u64 { 1 }
+        pub fn SwapB() -> u64 { 2 }
+        pub fn use_swap() -> u64 {
+            t. // keep
+            SwapB() + SwapA()
+        }
+    """
+    // Phase 1 blockers (tagged string, receiver dot call, comment-in-path swap) all surface together.
+    let (p1_out, _, p1_blk) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"t.html.begin\", to: \"t.html.start\" }, .Rename { from: \"t.Point.norm\", to: \"t.Point.length\" }, .Rename { from: \"t.SwapA\", to: \"t.SwapB\" }, .Rename { from: \"t.SwapB\", to: \"t.SwapA\" }] }",
+        src, names, origins,
+    )?
+    assert p1_out == src && p1_blk.len() == 3
+
+    // Phase 2 blockers: private shadow on declaration and capture of root `size`.
+    let (p2_out, _, p2_blk) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"t.Foo\", to: \"t.Bar\" }, .Rename { from: \"t.old\", to: \"t.size\" }] }",
+        src, names, origins,
+    )?
+    assert p2_out == src
+    assert p2_blk.any { b => b.symbol == "t.Foo" && b.message.contains("private") }
+    assert p2_blk.any { b => b.symbol == "t.old" && b.message.contains("capture") }
+
+    // A file that only mentions the destination leaf `size` still detects capture of root `size`.
+    let other_src = "namespace t\npub fn only_dest() -> u64 { size() }\n"
+    let (other_out, other_notes, other_blocked) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"t.old\", to: \"t.size\" }] }", other_src, names, origins,
+    )?
+    assert other_out == other_src && other_blocked.len() == 1 && other_notes.len() == 0
+
+    // Compiler-synthesized `push` inside string interpolation does not trigger a dot-call blocker.
+    let fmt_src = "namespace t\npub fn Buf.push(b: Buf) {}\npub fn greet(x: u64) -> str { \"hi $$x\" }\n"
+    let (fmt_out, fmt_notes, fmt_blocked) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"t.Buf.push\", to: \"t.Buf.append\" }] }", fmt_src, names, origins,
+    )?
+    assert fmt_blocked.len() == 0 && fmt_notes.len() == 0
+    assert fmt_out.contains("pub fn Buf.append(b: Buf) {}")
+
+    // Conflicting aliases fail closed; agreeing aliases do not falsely mark the target shared.
+    let alias_h = names.bindings.get_cloned("t.AliasA") ?? blood.zero_hash()
+    let conflict = Migration.parse("Migration { rules: [.Rename { from: \"t.AliasA\", to: \"t.X\" }, .Rename { from: \"t.AliasB\", to: \"t.Y\" }] }")?
+    assert (try Migration.Plan.new(conflict) { _ => .Some(Migration.Symbol { target: alias_h, origin: .Workspace, scope: .Local }) })
+        is .Err(Error { kind: .InvalidMigration, .. })
+
+    let same_alias = Migration.parse("Migration { rules: [.Rename { from: \"t.AliasA\", to: \"t.X\" }, .Rename { from: \"t.AliasB\", to: \"t.X\" }] }")?
+    let alias_plan = Migration.Plan.new(same_alias) { full =>
+        if full == "t.AliasA" || full == "t.AliasB" {
+            .Some(Migration.Symbol { target: alias_h, origin: .Workspace, scope: .Local })
+        } else { .None }
+    }?
+    assert alias_plan.blocked.len() == 0
+    let alias_src = "namespace t\npub fn AliasA() -> u64 { 1 }\npub fn call() -> u64 { AliasA() }\n"
+    let alias_session = Migration.Session {}
+    let alias_fp = alias_plan.scan_file(alias_src, test_unit("t.blood"), mut alias_session) { surf => project_names(names, surf) }?
+    let (ap_names, ap_remap) = post_names_fixture(names, alias_plan)
+    alias_plan.verify_file(alias_src, test_unit("t.blood"), mut alias_fp, ap_remap, mut alias_session) { surf => project_names(ap_names, surf) }?
+    assert alias_fp.blocked.len() == 0 && alias_fp.notes.len() == 0
+    assert apply_span_edits(alias_src, move alias_fp.edits)? == "namespace t\npub fn X() -> u64 { 1 }\npub fn call() -> u64 { X() }\n"
+}
+
+test "dedup_candidates drops entire connected overlap groups and records every rule" {
+    let names = test_names(["t.A", "t.B", "t.C", "t.D"])
+    let ext: Set<str> = Set.new()
+    for s in ["t.A", "t.B", "t.C", "t.D"] { let _ = ext.insert(s.clone()) }
+    let plan = make_plan_fixture(
+        "Migration { rules: [.Rename { from: \"t.A\", to: \"t.A2\" }, .Rename { from: \"t.B\", to: \"t.B2\" }, .Rename { from: \"t.C\", to: \"t.C2\" }, .Rename { from: \"t.D\", to: \"t.D2\" }] }",
+        names, Map.new(), ext,
+    )?
+    let raw: Vec<CandidateEdit> = [
+        CandidateEdit { item: 0, rule_idx: 0, lo: 0, hi: 3, short_after: "A2", full_after: "t.A2", kind: .Ref, state: .Short },
+        CandidateEdit { item: 0, rule_idx: 1, lo: 2, hi: 5, short_after: "B2", full_after: "t.B2", kind: .Ref, state: .Short },
+        CandidateEdit { item: 0, rule_idx: 2, lo: 4, hi: 7, short_after: "C2", full_after: "t.C2", kind: .Ref, state: .Short },
+        CandidateEdit { item: 0, rule_idx: 3, lo: 7, hi: 9, short_after: "D2", full_after: "t.D2", kind: .Ref, state: .Short },
+    ]
+    let sink = Findings {}
+    let out = dedup_candidates(plan, move raw, mut sink)
+    assert out.len() == 2 && out[0].state is .Dropped && out[1].rule_idx == 3 && out[1].state is .Short
+    assert sink.notes.len() == 3
+
+    let merge_names = test_names(["t.A", "t.B", "t.C", "t.M"])
+    let merge_plan = make_plan_fixture(
+        "Migration { rules: [.Rename { from: \"t.A\", to: \"t.M\" }, .Rename { from: \"t.B\", to: \"t.M\" }, .Rename { from: \"t.C\", to: \"t.C2\" }] }",
+        merge_names, Map.new(), ext,
+    )?
+    let merge_raw: Vec<CandidateEdit> = [
+        CandidateEdit { item: 0, rule_idx: 0, lo: 0, hi: 3, short_after: "M", full_after: "t.M", kind: .Ref, state: .Short },
+        CandidateEdit { item: 0, rule_idx: 1, lo: 0, hi: 3, short_after: "M", full_after: "t.M", kind: .Ref, state: .Short },
+        CandidateEdit { item: 0, rule_idx: 2, lo: 2, hi: 5, short_after: "C2", full_after: "t.C2", kind: .Ref, state: .Short },
+    ]
+    let merge_sink = Findings {}
+    let merge_out = dedup_candidates(merge_plan, move merge_raw, mut merge_sink)
+    assert merge_out.len() == 1 && merge_out[0].state is .Dropped && merge_sink.notes.len() == 3
+
+    // Enclosing overlap `[0, 7)` spanning disjoint `[0, 3)` and `[4, 7)` drops all three;
+    // same-span candidates with differing `kind` or `role` are not collapsed.
+    let enc_raw: Vec<CandidateEdit> = [
+        CandidateEdit { item: 0, rule_idx: 0, lo: 0, hi: 3, short_after: "A2", full_after: "t.A2", kind: .Ref, state: .Short },
+        CandidateEdit { item: 0, rule_idx: 1, lo: 4, hi: 7, short_after: "B2", full_after: "t.B2", kind: .Ref, state: .Short },
+        CandidateEdit { item: 0, rule_idx: 2, lo: 0, hi: 7, short_after: "C2", full_after: "t.C2", kind: .Ref, state: .Short },
+    ]
+    let enc_sink = Findings {}
+    let enc_out = dedup_candidates(plan, move enc_raw, mut enc_sink)
+    assert enc_out.len() == 1 && enc_out[0].state is .Dropped && enc_sink.notes.len() == 3
+
+    let role_raw: Vec<CandidateEdit> = [
+        CandidateEdit { item: 0, rule_idx: 0, lo: 0, hi: 3, short_after: "M", full_after: "t.M", kind: .Ref, state: .Short },
+        CandidateEdit { item: 0, rule_idx: 1, lo: 0, hi: 3, short_after: "M", full_after: "t.M", role: RefRole { is_member: true, is_enum_init: false }, kind: .Ref, state: .Short },
+    ]
+    let role_sink = Findings {}
+    let role_out = dedup_candidates(merge_plan, move role_raw, mut role_sink)
+    assert role_out.len() == 1 && role_out[0].state is .Dropped && role_sink.notes.len() == 2
+
+    let kind_raw: Vec<CandidateEdit> = [
+        CandidateEdit { item: 0, rule_idx: 0, lo: 0, hi: 3, short_after: "M", full_after: "t.M", kind: .Decl, state: .Short },
+        CandidateEdit { item: 0, rule_idx: 1, lo: 0, hi: 3, short_after: "M", full_after: "t.M", kind: .Ref, state: .Short },
+    ]
+    let kind_sink = Findings {}
+    let kind_out = dedup_candidates(merge_plan, move kind_raw, mut kind_sink)
+    assert kind_out.len() == 1 && kind_out[0].state is .Dropped && kind_sink.notes.len() == 2
+}
+
+test "migration rename guards path-growth capture, dot owners, bad spans, and projection alignment" {
+    let origins: Map<str, Migration.Origin> = Map.new()
+
+    // Path-growth capture: `E.Red` resolves to `app.Other` after `app.Other -> app.E.Red`; blocks atomically.
+    let cap_names = test_names(["E", "app.Other", "app.Keep"])
+    let cap_src = "namespace app\npub const Other: E = E.Blue\npub fn read() -> E { E.Red }\npub fn Keep() -> u64 { 1 }\n"
+    let (cap_out, cap_notes, cap_blocked) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"app.Other\", to: \"app.E.Red\" }, .Rename { from: \"app.Keep\", to: \"app.Kept\" }] }",
+        cap_src, cap_names, origins,
+    )?
+    assert cap_out == cap_src && cap_notes.len() == 0
+    assert cap_blocked.len() == 1 && cap_blocked[0].symbol == "app.Other"
+
+    // Renaming a nominal owner without its companion blocks on a handwritten receiver dot call.
+    let dot_names = test_names(["t.Point", "t.Point.norm"])
+    let dot_src = "namespace t\npub struct Point { pub v: u64 }\npub fn Point.norm(p: Point) -> u64 { p.v }\npub fn use_pt(p: Point) -> u64 { p.norm() }\n"
+    let (dot_out, _, dot_blocked) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"t.Point\", to: \"t.Vector\" }] }", dot_src, dot_names, origins,
+    )?
+    assert dot_out == dot_src && dot_blocked.len() == 1 && dot_blocked[0].symbol == "t.Point"
+
+    // Invalid `name_span` emits a blocker and still records `decl_sites`.
+    let bad_names = test_names(["t.A"])
+    let bad_h = bad_names.bindings.get_cloned("t.A") ?? blood.zero_hash()
+    let bad_plan = make_plan_fixture("Migration { rules: [.Rename { from: \"t.A\", to: \"t.B\" }] }", bad_names, origins)?
+    let bad_src = "namespace t\npub fn A() -> u64 { 1 }\n"
+    let bad_tree = parse_unit(bad_src, test_unit("a.blood"))?
+    let bad_item = bad_tree.items[0].clone()
+    bad_item.name_span = blood.TextSpan { lo: 5, hi: 5 }
+    let st = ScanState { orig_expr_count: 0 }
+    collect_decl_candidate(bad_plan, bad_src, bad_item, 0, "t", .Some(bad_h), mut st)
+    assert st.candidates.len() == 0 && st.decl_sites.len() == 1
+    assert st.sink.blocked.len() == 1 && st.sink.blocked[0].message.contains("could not isolate")
+
+    // Misaligned `self_targets` fails closed with `Error.Kind.Resolve` in both phases.
+    let session = Migration.Session {}
+    let init_fail = try bad_plan.scan_file(bad_src, test_unit("a.blood"), mut session) { _ => (bad_names.clone(), []) }
+    assert init_fail is .Err(Error { kind: .Resolve, .. })
+    let fp = bad_plan.scan_file(bad_src, test_unit("a.blood"), mut session) { surf => project_names(bad_names, surf) }?
+    let ver_fail = try bad_plan.verify_file(bad_src, test_unit("a.blood"), mut fp, Map.new(), mut session) { _ => (bad_names.clone(), []) }
+    assert ver_fail is .Err(Error { kind: .Resolve, .. })
+}
+
+test "migration rename guards dot companions, bindings, reverse owners, observe-only, shorthand, and captures" {
+    let origins: Map<str, Migration.Origin> = Map.new()
+    let session = Migration.Session {}
+
+    // Shared-destination diagnostic distinguishes a moving occupant from an absent name.
+    let sd_names = test_names(["t.A", "t.B", "t.C"])
+    let sd_plan = make_plan_fixture(
+        "Migration { rules: [.Rename { from: \"t.A\", to: \"t.B\" }, .Rename { from: \"t.C\", to: \"t.B\" }, .Rename { from: \"t.B\", to: \"t.D\" }] }",
+        sd_names, origins,
+    )?
+    assert sd_plan.blocked.len() == 2
+    for b in sd_plan.blocked { assert b.message.contains("moving") && !b.message.contains("does not exist") }
+
+    // New exact-companion candidate: local move blocks, external move keeps direct edit and notes.
+    let nc_names = test_names(["app.Box", "app.box_norm", "ext.Box", "ext.box_norm"])
+    let nc_ext: Set<str> = Set.new()
+    let _ = nc_ext.insert("ext.box_norm")
+    let nc_src = "namespace app\npub struct Box {}\npub fn box_norm(b: Box) -> u64 { 7 }\npub fn use_it(b: Box, e: ext.Box) -> u64 { b.norm() + ext.box_norm(e) }\n"
+    let (nc_l_out, _, nc_l_blk) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"app.box_norm\", to: \"app.Box.norm\" }] }", nc_src, nc_names, origins, nc_ext,
+    )?
+    assert nc_l_out == nc_src && nc_l_blk.any { b => b.symbol == "app.box_norm" && b.message.contains("companion candidate") }
+    let (nc_e_out, nc_e_notes, nc_e_blk) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"ext.box_norm\", to: \"ext.Box.norm\" }] }", nc_src, nc_names, origins, nc_ext,
+    )?
+    assert nc_e_blk.len() == 0 && nc_e_out.contains("ext.Box.norm(e)")
+    assert nc_e_notes.any { n => n.symbol == "ext.box_norm" && n.message.contains("companion candidate") }
+
+    // Minimal projection omitting `ext.Box`: `ext_owners` restores a stationary owner, not a moving one.
+    let min_all = test_names(["ext.box_norm", "ext.get_box", "ext.Box"])
+    let min_post = test_names(["ext.box_norm", "ext.get_box"])
+    let min_ext: Set<str> = Set.new()
+    let _ = min_ext.insert("ext.Box"); let _ = min_ext.insert("ext.box_norm")
+    let min_src = "namespace app\npub fn use_it() -> u64 { ext.get_box().norm() }\n"
+    let min_unit = test_unit("src/min.blood")
+    let min_sess = Migration.Session {}
+    let min_stay = make_plan_fixture("Migration { rules: [.Rename { from: \"ext.box_norm\", to: \"ext.Box.norm\" }] }", min_all, origins, min_ext)?
+    let min_fp = min_stay.scan_file(min_src, min_unit, mut min_sess) { surf => project_names(min_post, surf) }?
+    min_stay.verify_file(min_src, min_unit, mut min_fp, Map.new(), mut min_sess) { surf => project_names(min_post, surf) }?
+    assert min_fp.blocked.len() == 0 && min_fp.notes.len() == 1 && min_fp.notes[0].symbol == "ext.box_norm" && min_fp.notes[0].message.contains("companion candidate")
+    let min_move = make_plan_fixture("Migration { rules: [.Rename { from: \"ext.Box\", to: \"ext.Other\" }, .Rename { from: \"ext.box_norm\", to: \"ext.Box.norm\" }] }", min_all, origins, min_ext)?
+    let min_mfp = min_move.scan_file(min_src, min_unit, mut min_sess) { surf => project_names(min_post, surf) }?
+    min_move.verify_file(min_src, min_unit, mut min_mfp, Map.new(), mut min_sess) { surf => project_names(min_post, surf) }?
+    assert min_mfp.blocked.len() == 0 && min_mfp.notes.len() == 0
+
+    // Paired owner + companion move leaves `b.len()` unblocked.
+    let pair_names = test_names(["app.Box", "app.Box.len"])
+    let pair_src = "namespace app\npub struct Box {}\npub fn Box.len(b: Box) -> u64 { 1 }\npub fn use_it(b: Box) -> u64 { b.len() }\n"
+    let (pair_out, _, pair_blk) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"app.Box\", to: \"app.Crate\" }, .Rename { from: \"app.Box.len\", to: \"app.Crate.len\" }] }",
+        pair_src, pair_names, origins,
+    )?
+    assert pair_blk.len() == 0 && pair_out.contains("pub struct Crate {}") && pair_out.contains("b.len()")
+    let alias_pair_names = test_names(["std.test.Box", "std.test.Box.len"])
+    let alias_pair_src = "namespace app\npub fn use_it(b: std.r#test.Box) -> u64 { b.len() }\n"
+    let (ap_out, ap_notes, ap_blk) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"std.test.Box\", to: \"std.test.Crate\" }, .Rename { from: \"std.test.Box.len\", to: \"std.testing.Crate.len\" }] }",
+        alias_pair_src, alias_pair_names, origins,
+    )?
+    assert ap_blk.len() == 0 && !ap_notes.any { n => n.message.contains("receiver dot call") } && ap_out.contains("Crate")
+
+    // External moves targeting `std.test.X` and `std.testing.X` share one normalized destination.
+    let ta_names = test_names(["ext.A", "ext.B"])
+    let ta_ext: Set<str> = Set.new()
+    let _ = ta_ext.insert("ext.A"); let _ = ta_ext.insert("ext.B")
+    let ta_src = "namespace app\npub fn f() -> u64 { ext.A() + ext.B() }\n"
+    let (ta_out, ta_notes, ta_blk) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"ext.A\", to: \"std.test.X\" }, .Rename { from: \"ext.B\", to: \"std.testing.X\" }] }",
+        ta_src, ta_names, origins, ta_ext,
+    )?
+    assert ta_blk.len() == 0 && ta_notes.len() == 0 && ta_out.contains("std.test.X() + std.testing.X()")
+
+    // Unrelated dotted declaration rebinding via `mark_local_companions` blocks atomically.
+    let rb_names = test_names(["app.Old", "foo.bar", "app.Keep"])
+    let rb_src = "namespace app\npub struct Old {}\npub fn foo.bar() -> u64 { 1 }\npub fn Keep() -> u64 { 2 }\n"
+    let (rb_out, _, rb_blk) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"app.Old\", to: \"app.foo\" }, .Rename { from: \"app.Keep\", to: \"app.Kept\" }] }",
+        rb_src, rb_names, origins,
+    )?
+    assert rb_out == rb_src && rb_blk.any { b => b.message.contains("unrelated declaration `foo.bar`") }
+
+    // Reverse-owner capture when `Box` appears only in `namespace app.Box`, outside `it.span`.
+    let ro_names = test_names(["app.Old", "app.Box.clone"])
+    let (_, _, ro_blk) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"app.Old\", to: \"app.Box\" }] }",
+        "namespace app.Box\npub fn clone() -> u64 { 1 }\n", ro_names, origins,
+    )?
+    assert ro_blk.len() >= 1
+
+    // `ObserveOnly` suppresses `.External` move edits and still detects capture by a local move.
+    let obs_names = test_names(["size", "app.old"])
+    let obs_ext: Set<str> = Set.new()
+    let _ = obs_ext.insert("size")
+    let obs_plan = make_plan_fixture(
+        "Migration { rules: [.Rename { from: \"size\", to: \"fresh\" }, .Rename { from: \"app.old\", to: \"app.size\" }] }",
+        obs_names, origins, obs_ext,
+    )?
+    let obs_src = "namespace app\npub fn read() -> u64 { size() }\n"
+    let obs_unit = test_unit("other/use.blood", .ObserveOnly)
+    let obs_fp = obs_plan.scan_file(obs_src, obs_unit, mut session) { surf => project_names(obs_names, surf) }?
+    assert obs_fp.edits.len() == 0 && !obs_fp.has_local_edit
+    let (obs_post, obs_remap) = post_names_fixture(obs_names, obs_plan)
+    obs_plan.verify_file(obs_src, obs_unit, mut obs_fp, obs_remap, mut session) { surf => project_names(obs_post, surf) }?
+    assert obs_fp.blocked.len() == 1 && obs_fp.blocked[0].symbol == "app.old"
+
+    // `blood.testing_alias` alternate spelling is accepted regardless of which alias the rule named.
+    let ta_names = test_names(["std.test.Foo"])
+    let ta_h = ta_names.bindings.get_cloned("std.test.Foo") ?? blood.zero_hash()
+    ta_names.bindings.insert("std.testing.Foo", ta_h)
+    let (ta_out, ta_notes, ta_blk) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"std.testing.Foo\", to: \"std.test.Bar\" }] }",
+        "namespace app\npub fn call() -> u64 { std.test.Foo() + std.testing.Foo() }\n", ta_names, origins,
+    )?
+    assert ta_blk.len() == 0 && ta_notes.len() == 0
+    assert ta_out == "namespace app\npub fn call() -> u64 { std.test.Bar() + std.test.Bar() }\n"
+
+    // Shorthand struct initializer fields (from `SurfaceExprField.shorthand`); pattern shorthand binds.
+    let sh_names = test_names(["app.Row", "app.Outer", "app.old", "app.Tag", "app.OLD"])
+    let sh_src = """
+        namespace app
+        pub struct Row { old: u64 = 0, fresh: u64 = 0 }
+        pub const old: u64 = 7
+        pub fn make() -> Row { Row { old } }
+        pub fn make_explicit() -> Row { Row { old: old, fresh: old } }
+        pub fn make_comment() -> Row {
+            Row {
+                old: // keep
+                    old
+            }
+        }
+        pub fn make_multi() -> Row {
+            Row {
+                fresh: 1 // trailing comment before newline-separated shorthand
+                old
+            }
+        }
+        pub struct Outer { inner: Row, old: u64 = 0, fresh: u64 = 0 }
+        pub fn make_nested() -> Outer { Outer { inner: Row { old }, old } }
+        pub fn make_shadow(fresh: u64) -> Row { let _ = fresh; Row { old } }
+        pub struct Tag { OLD: u64 = 0, NEW: u64 = 0 }
+        pub const OLD: u64 = 3
+        pub fn check_tag(t: Tag) -> u64 { match t { Tag { OLD, .. } => OLD } }
+        pub fn check_tag_explicit(t: Tag) -> u64 { match t { Tag { OLD: OLD, .. } => 1, _ => 0 } }
+    """
+    let (sh_out, sh_notes, sh_blk) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"app.old\", to: \"app.fresh\" }, .Rename { from: \"app.OLD\", to: \"app.NEW\" }] }",
+        sh_src, sh_names, origins,
+    )?
+    assert sh_blk.len() == 0 && sh_notes.len() == 0
+    assert sh_out.contains("pub fn make() -> Row { Row { old: fresh } }")
+    assert sh_out.contains("pub fn make_explicit() -> Row { Row { old: fresh, fresh: fresh } }")
+    assert sh_out.contains("old: // keep\n                fresh")
+    assert sh_out.contains("fresh: 1 // trailing comment before newline-separated shorthand\n            old: fresh")
+    assert sh_out.contains("Outer { inner: Row { old: fresh }, old: fresh }")
+    assert sh_out.contains("Row { old: app.fresh }")
+    assert sh_out.contains("Tag { OLD, .. } => OLD")
+    assert sh_out.contains("Tag { OLD: NEW, .. }")
+
+    // Builtin `dbg(x)`, parenthesized `(dbg)`, and parenthesized `(target)` capture blocks.
+    let dbg_names = test_names(["app.old"])
+    let dbg_src = "namespace app\npub fn old(x: u64) -> u64 { 99 }\npub fn read() -> u64 { dbg(5u64) }\n"
+    let (dbg_out, _, dbg_blk) = run_plan_fixture("Migration { rules: [.Rename { from: \"app.old\", to: \"app.dbg\" }] }", dbg_src, dbg_names, origins)?
+    assert dbg_out == dbg_src && dbg_blk.any { b => b.symbol == "app.old" && b.message.contains("capture") }
+
+    let pdbg_src = "namespace app\npub fn old(x: u64) -> u64 { x + 1 }\npub fn read() -> u64 { (dbg)(old(5u64)) }\n"
+    let (pdbg_out, _, pdbg_blk) = run_plan_fixture("Migration { rules: [.Rename { from: \"app.old\", to: \"app.dbg\" }] }", pdbg_src, dbg_names, origins)?
+    assert pdbg_out == pdbg_src && pdbg_blk.any { b => b.symbol == "app.old" && b.message.contains("capture") }
+
+    let pref_names = test_names(["target", "app.old"])
+    let pref_src = "namespace app\npub fn old(x: u64) -> u64 { x + 1 }\npub fn read() -> u64 { (target)(old(5u64)) }\n"
+    let (pref_out, _, pref_blk) = run_plan_fixture("Migration { rules: [.Rename { from: \"app.old\", to: \"app.target\" }] }", pref_src, pref_names, origins)?
+    assert pref_out == pref_src && pref_blk.any { b => b.symbol == "app.old" && b.message.contains("capture") }
+
+    // Parenthesized generic type `(Wrap<Old>)` enclosing an edited child fails closed with plain English,
+    // and when the child is a `.Merge`, dropping it still catches capture of outer `Wrap`.
+    let wrap_names = test_names(["Wrap", "app.Other", "app.Old", "app.Holder"])
+    let wrap_src = "namespace app\npub struct Other<T> { pub value: T }\npub struct Old {}\npub struct Holder { pub value: (Wrap<Old>) }\n"
+    let (wrap_out, _, wrap_blk) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"app.Other\", to: \"app.Wrap\" }, .Rename { from: \"app.Old\", to: \"app.Fresh\" }] }",
+        wrap_src, wrap_names, origins,
+    )?
+    assert wrap_out == wrap_src && wrap_blk.any { b => b.symbol == "app.Old" && b.message.contains("enclosing compound reference") }
+
+    let wmerge_names = test_names(["Wrap", "app.Other", "app.Old", "app.Existing", "app.Holder", "app.Plain"])
+    let wmerge_src = "namespace app\npub struct Other<T> { pub value: T }\npub struct Old {}\npub struct Existing {}\npub struct Holder { pub value: (Wrap<Old>) }\npub struct Plain { pub value: Wrap<Old> }\n"
+    let (wm_out, wm_notes, wm_blk) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"app.Other\", to: \"app.Wrap\" }, .Rename { from: \"app.Old\", to: \"app.Existing\" }] }",
+        wmerge_src, wmerge_names, origins,
+    )?
+    assert wm_out == wmerge_src
+    assert wm_notes.any { n => n.symbol == "app.Old" && n.message.contains("enclosing compound reference") }
+    let h_lo = wmerge_src.find("(Wrap<Old>)")?
+    assert wm_blk.len() == 2 && wm_blk.all { b => b.symbol == "app.Other" && b.message.contains("capture") }
+    assert wm_blk.any { b => b.at is .Some(at) && at >= h_lo && at < h_lo + 11 }
+
+    // Merge alone skips `(Wrap<Old>)` and rewrites unparenthesized `Wrap<Old>`.
+    let (wm_ok, wm_ok_notes, wm_ok_blk) = run_plan_fixture(
+        "Migration { rules: [.Rename { from: \"app.Old\", to: \"app.Existing\" }] }",
+        wmerge_src, wmerge_names, origins,
+    )?
+    assert wm_ok_blk.len() == 0 && wm_ok.contains("(Wrap<Old>)") && wm_ok.contains("Plain { pub value: Wrap<Existing> }")
+    assert wm_ok_notes.any { n => n.symbol == "app.Old" && n.message.contains("enclosing compound reference") }
+
+    // Casing change turning a field read `point.X` into an enum constructor `Point.X` is blocked.
+    let role_names = test_names(["app.Row", "app.point"])
+    let role_src = "namespace app\npub struct Row { X: u64 }\npub const point: Row = Row { X: 7u64 }\npub fn read() -> u64 { point.X }\n"
+    let (role_out, _, role_blk) = run_plan_fixture("Migration { rules: [.Rename { from: \"app.point\", to: \"app.Point\" }] }", role_src, role_names, origins)?
+    assert role_out == role_src && role_blk.any { b => b.symbol == "app.point" && b.message.contains("reference role") }
+
+    // Bare capitalized pattern `CONST` must not silently become a `PatNode.Const` binding.
+    let pat_names = test_names(["app.old"])
+    let pat_src = "namespace app\npub const old: u64 = 1\npub fn f(x: u64) -> u64 { match x { CONST => 0, _ => 1 } }\n"
+    let (pat_out, _, pat_blk) = run_plan_fixture("Migration { rules: [.Rename { from: \"app.old\", to: \"app.CONST\" }] }", pat_src, pat_names, origins)?
+    assert pat_out == pat_src && pat_blk.len() == 1
+}
+
+test "migration overlay skips unqual_key, syncs by_hash, and drains 3+ rejected sites" {
+    let origins: Map<str, Migration.Origin> = Map.new()
+    let session = Migration.Session {}
+    let unit = test_unit("src/app.blood")
+
+    // Blocked `full` without `unqual_key` must not be shadowed by a synthesized `unqual_key`.
+    let ov_pre = test_names(["std.NotFound", "ext.Old", "ext.Box", "ext.box_norm", "ext.B"])
+    let ov_ext: Set<str> = Set.new()
+    for s in ["std.NotFound", "ext.Old", "ext.box_norm", "ext.B"] { let _ = ov_ext.insert(s.clone()) }
+    let pin_plan = make_plan_fixture("Migration { rules: [.Rename { from: \"std.NotFound\", to: \"app.Tr_for_New\" }] }", ov_pre, origins, ov_ext)?
+    let pin_src = "namespace app\npub fn f(x: NotFound) -> NotFound { x }\n"
+    let pin_fp = pin_plan.scan_file(pin_src, unit, mut session) { surf => project_names(ov_pre, surf) }?
+    let pin_post = test_names(["std.NotFound"])
+    blood.Names.bind(mut pin_post, "app.Tr_for_New", blood.Hash { a: 999, b: 1, c: 0, d: 0 })
+    pin_plan.verify_file(pin_src, unit, mut pin_fp, Map.new(), mut session) { surf => project_names(pin_post, surf) }?
+    assert pin_fp.edits.len() == 0 && pin_fp.blocked.len() == 0 && pin_fp.notes.len() == 2
+
+    // Minimal `by_hash`-populated projection omitting `entry.from` stays public and synced;
+    // empty `by_hash` stays empty; stale `unqual_key` on a moving external target is removed.
+    let bh_plan = make_plan_fixture("Migration { rules: [.Rename { from: \"ext.Old\", to: \"ext.New\" }, .Rename { from: \"ext.box_norm\", to: \"ext.Box.norm\" }, .Rename { from: \"ext.B\", to: \"ext.Old\" }] }", ov_pre, origins, ov_ext)?
+    let bh_src = "namespace app\npub struct S<T = ext.Old> {}\n"
+    let bh_fp = bh_plan.scan_file(bh_src, unit, mut session) { surf => project_names(ov_pre, surf) }?
+    let bh_post = test_names([])
+    let .Some(old_h) = ov_pre.bindings.get_cloned("ext.Old") else { assert false; return }
+    let .Some(box_h) = ov_pre.bindings.get_cloned("ext.Box") else { assert false; return }
+    let .Some(b_h) = ov_pre.bindings.get_cloned("ext.B") else { assert false; return }
+    let uk = blood.resolve.unqual_key("ext", "Old")
+    blood.Names.bind(mut bh_post, uk, old_h)
+    bh_plan.verify_file(bh_src, unit, mut bh_fp, Map.new(), mut session) { surf => project_names(bh_post, surf) }?
+    assert bh_fp.blocked.len() == 0 && bh_fp.notes.len() == 0 && apply_span_edits(bh_src, move bh_fp.edits)? == "namespace app\npub struct S<T = ext.New> {}\n"
+    overlay_external_moves(bh_plan, mut bh_post)
+    assert !bh_post.bindings.contains(uk) && bh_post.by_hash.get_view(old_h) is .Some(ob) && ob.contains("ext.New") && !ob.contains(uk)
+    assert bh_post.by_hash.get_view(b_h) is .Some(bb) && bb.contains("ext.Old")
+    assert bh_post.by_hash.get_view(box_h) is .Some(xb) && xb.contains("ext.Box")
+    // `Names.remove_exact` removes only the exact key (no `testing_alias` expansion), drops empty
+    // `by_hash` buckets, leaves `prelude` untouched, and no-ops on missing keys or empty `by_hash`.
+    let lone_h = blood.Hash { a: 777, b: 1, c: 0, d: 0 }
+    let t_uk = blood.resolve.unqual_key("std.test.sub", "Old")
+    let a_uk = blood.resolve.unqual_key("std.testing.sub", "Old")
+    blood.Names.bind(mut bh_post, t_uk, lone_h)
+    bh_post.prelude.insert(t_uk.clone(), "std.test.sub.Old")
+    let pre_len = bh_post.prelude.len()
+    assert blood.Names.remove_exact(mut bh_post, t_uk) == .Some(lone_h) && bh_post.bindings.contains(a_uk) && bh_post.by_hash.contains(lone_h)
+    assert blood.Names.remove_exact(mut bh_post, a_uk) == .Some(lone_h) && !bh_post.by_hash.contains(lone_h)
+    assert blood.Names.remove_exact(mut bh_post, t_uk) is .None && bh_post.prelude.len() == pre_len
+    let empty_bh = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: Map.new() }
+    empty_bh.bindings.insert(uk.clone(), old_h)
+    overlay_external_moves(bh_plan, mut empty_bh)
+    assert empty_bh.by_hash.len() == 0 && !empty_bh.bindings.contains(uk) && empty_bh.bindings.contains("ext.New")
+
+    // 3..15 fail-fast `.Rejected` `.Short` edits in one item upgrade across passes; 3..15
+    // rejecting `.Merge` edits drop only those sites and keep clean edits in sibling items.
+    let p_names = test_names(["app.Old", "app.OldB", "app.Tr", "std.old_fn", "std.rt.secret", "ext.a"])
+    let p_ext: Set<str> = Set.new()
+    for s in ["std.old_fn", "std.rt.secret", "ext.a"] { let _ = p_ext.insert(s.clone()) }
+    let up_src = "namespace app\npub fn f<New>(x: Old) { let _ = Old.A(1); let _ = Old.A(2); let _ = Old.A(3); let _ = x }\n"
+    let (up_out, up_n, up_b) = run_plan_fixture("Migration { rules: [.Rename { from: \"app.Old\", to: \"app.New\" }] }", up_src, p_names, origins, p_ext)?
+    assert up_b.len() == 0 && up_n.len() == 0 && up_out == "namespace app\npub fn f<New>(x: app.New) { let _ = app.New.A(1); let _ = app.New.A(2); let _ = app.New.A(3); let _ = x }\n"
+    // Unshadowed siblings (including under `let app = 1` and `impl` headers) stay short, and
+    // nested generic renames touched by an enclosing type diagnostic still upgrade cleanly.
+    let sp_src = "namespace app\npub fn f() { { let app = 1; let _ = Old() }; { let New = 1; let _ = Old<u64>() } }\nimpl Tr for Old<u64> { fn m(x: Old<u64>) { let New = 1; let _ = Old<u64>.A; let _ = x; let _ = New } }\n"
+    let (sp_out, sp_n, sp_b) = run_plan_fixture("Migration { rules: [.Rename { from: \"app.Old\", to: \"app.New\" }] }", sp_src, p_names, origins, p_ext)?
+    assert sp_b.len() == 0 && sp_n.len() == 0 && sp_out.contains("let app = 1; let _ = New()") && sp_out.contains("impl Tr for New<u64>") && sp_out.contains("app.New<u64>.A")
+    let ng_src = "namespace app\npub fn f<A, B>(x: Old<u64>, y: OldB<Old<u64>>) { let _ = x; let _ = y }\n"
+    let (ng_out, ng_n, ng_b) = run_plan_fixture("Migration { rules: [.Rename { from: \"app.Old\", to: \"app.A\" }, .Rename { from: \"app.OldB\", to: \"app.B\" }] }", ng_src, p_names, origins, p_ext)?
+    assert ng_b.len() == 0 && ng_n.len() == 0 && ng_out == "namespace app\npub fn f<A, B>(x: app.A<u64>, y: app.B<app.A<u64>>) { let _ = x; let _ = y }\n"
+    let dr_src = "namespace app\npub fn bad() { let _ = std.old_fn(); let _ = std.old_fn(); let _ = std.old_fn() }\npub fn good() { let _ = ext.a() }\n"
+    let (dr_out, dr_n, dr_b) = run_plan_fixture("Migration { rules: [.Rename { from: \"std.old_fn\", to: \"std.rt.secret\" }, .Rename { from: \"ext.a\", to: \"ext.b\" }] }", dr_src, p_names, origins, p_ext)?
+    assert dr_b.len() == 0 && dr_n.len() == 3 && dr_n.all { n => n.symbol == "std.old_fn" }
+    assert dr_out.contains("pub fn good() { let _ = ext.b() }") && dr_out.contains("std.old_fn()")
+}
+
+test "migration rename observes quote and @deriver refs without rewriting them" {
+    let origins: Map<str, Migration.Origin> = Map.new()
+    let names = test_names(["app.a_fn", "app.b_fn", "app.A", "app.B", "app.drv", "app.P", "app.Keep", "foo", "app.foo",
+        "Show", "app.Show", "target", "app.old", "ext_t", "ext.old", "ext.Box", "ext.box_norm", "ext.a", "ext.b",
+        "ext.c", "y", "app.x", "r_old", "r_cur", "pkg.call", "app.m_old", "app.m_cur"])
+    let ext: Set<str> = Set.new()
+    for s in ["ext.old", "ext.Box", "ext.box_norm", "ext.a", "ext.b", "ext.c"] { let _ = ext.insert(s.clone()) }
+    let swap_fn = "Migration { rules: [.Rename { from: \"app.a_fn\", to: \"app.b_fn\" }, .Rename { from: \"app.b_fn\", to: \"app.a_fn\" }] }"
+    let swap_ty = "Migration { rules: [.Rename { from: \"app.A\", to: \"app.B\" }, .Rename { from: \"app.B\", to: \"app.A\" }] }"
+    let chain_ty = "Migration { rules: [.Rename { from: \"app.A\", to: \"app.B\" }, .Rename { from: \"app.B\", to: \"app.C\" }] }"
+    let drv_b = "namespace app\n@deriver(drv, outputs: [\"struct {T}P\", \"impl B for {T}P\"])\npub trait P {}\n"
+    let blocked_cases: Vec<(str, str, str)> = [
+        // Swap, open chain, and from-side shadow fallthrough block directly on observe-only refs.
+        (swap_fn.clone(), "namespace app\npub fn g(b: u64, args: u64) { let _ = quote { b_fn(..$$args) } }\n", "quote template"),
+        (chain_ty.clone(), "namespace app\npub fn g(b: u64) { let _ = quote { B.V } }\n", "quote template"),
+        (swap_ty, drv_b.clone(), "quote template"),
+        (chain_ty, drv_b.clone(), "quote template"),
+        ("Migration { rules: [.Rename { from: \"app.foo\", to: \"app.bar\" }] }", "namespace app\npub fn g(b: u64, args: u64) { let _ = quote { foo(..$$args) } }\n", "quote template"),
+        ("Migration { rules: [.Rename { from: \"app.Show\", to: \"app.MyShow\" }] }", "namespace app\n@deriver(drv, outputs: [\"struct {T}P\", \"impl Show for {T}P\"])\npub trait P {}\n", "quote template"),
+        ("Migration { rules: [.Rename { from: \"app.Show\", to: \"app.MyShow\" }] }", "namespace app\n@deriver(drv, outputs: [\"struct {T}P\", \"impl \\x53how for {T}P\"])\npub trait P {}\n", "quote template"),
+        // Touched items, @deriver capture (incl. escaped trait paths), and merge-plus-local-move quote capture.
+        ("Migration { rules: [.Rename { from: \"app.old\", to: \"app.target\" }] }", "namespace app\npub fn g(b: u64, args: u64) { let _ = old(); let _ = quote { target(..$$args) } }\n", "capture"),
+        ("Migration { rules: [.Rename { from: \"app.old\", to: \"app.target\" }] }", "namespace app\n@deriver(drv, outputs: [\"struct {T}P\", \"impl target for {T}P\"])\npub trait P {}\n", "capture"),
+        ("Migration { rules: [.Rename { from: \"app.old\", to: \"app.target\" }] }", "namespace app\n@deriver(drv, outputs: [\"struct {T}P\", \"impl \\u{74}arget for {T}P\"])\npub trait P {}\n", "capture"),
+        (swap_fn, "namespace app\npub fn g(b: u64, args: u64) { let _ = a_fn(); let _ = quote { a_fn(..$$args) }; let _ = quote { b_fn(..$$args) } }\n", "quote template"),
+        ("Migration { rules: [.Rename { from: \"app.drv\", to: \"app.new_drv\" }, .Rename { from: \"app.A\", to: \"app.B\" }, .Rename { from: \"app.B\", to: \"app.A\" }] }", drv_b, "quote template"),
+        ("Migration { rules: [.Rename { from: \"r_old\", to: \"r_cur\" }, .Rename { from: \"app.x\", to: \"app.r_old\" }] }", "namespace app\npub fn g(b: u64, args: u64) { let _ = r_old(); let _ = quote { r_old(..$$args) } }\n", "capture"),
+    ]
+    for (mig, src, want) in blocked_cases {
+        assert make_plan_fixture(mig, names, origins, ext)?.may_match(src)
+        let (out, _, blk) = run_plan_fixture(mig, src, names, origins, ext)?
+        assert out == src && blk.len() >= 1 && blk.any { b => b.message.contains(want) }
+    }
+    assert !make_plan_fixture("Migration { rules: [] }", names, origins)?.may_match("@deriver(d, outputs: [\"\\x53\"])")
+    assert !make_plan_fixture("Migration { rules: [.Rename { from: \"app.Show\", to: \"app.MyShow\" }] }", names, origins)?.may_match("@deriver(d, outputs: [\"impl Keep for {T}P\"])")
+
+    // Non-blocking external capture and dot-candidate notes do not suppress a local-move quote blocker.
+    let ext_cap = "Migration { rules: [.Rename { from: \"ext.old\", to: \"app.ext_t\" }, .Rename { from: \"app.x\", to: \"app.y\" }] }"
+    let (ec_out, ec_n, ec_b) = run_plan_fixture(ext_cap, "namespace app\npub fn g(b: u64, args: u64) { let _ = ext_t(); let _ = quote { y(..$$args) } }\n", names, origins, ext)?
+    assert ec_out.contains("quote { y(..$$args) }") && ec_n.len() == 1 && ec_b.len() == 1 && ec_b[0].symbol == "app.x"
+    let ext_dot = "Migration { rules: [.Rename { from: \"ext.box_norm\", to: \"ext.Box.norm\" }, .Rename { from: \"app.x\", to: \"app.y\" }] }"
+    let (_, ed_n, ed_b) = run_plan_fixture(ext_dot, "namespace app\npub fn g(b: u64, args: u64, e: ext.Box) { let _ = e.norm(); let _ = quote { y(..$$args) } }\n", names, origins, ext)?
+    assert ed_n.len() == 1 && ed_b.len() == 1 && ed_b[0].symbol == "app.x"
+
+    // External-only quote capture and external-move quote target stay non-blocking notes;
+    // renaming a deriver fn, trait, or splice arg inside a dotted quote call stays allowed.
+    let (_, me_n, me_b) = run_plan_fixture("Migration { rules: [.Rename { from: \"app.m_old\", to: \"app.m_cur\" }, .Rename { from: \"ext.old\", to: \"app.ext_t\" }] }", "namespace app\npub fn g(b: u64, args: u64) { let _ = m_old(); let _ = quote { ext_t(..$$args) } }\n", names, origins, ext)?
+    assert me_b.len() == 0 && me_n.len() == 1 && me_n[0].message.contains("capture")
+    let (se_out, se_n, se_b) = run_plan_fixture("Migration { rules: [.Rename { from: \"ext.a\", to: \"ext.new\" }, .Rename { from: \"ext.b\", to: \"ext.new\" }, .Rename { from: \"ext.c\", to: \"ext.b\" }] }", "namespace app\npub fn g(b: u64, args: u64) { let _ = ext.b(); let _ = quote { ext.b(..$$args) } }\n", names, origins, ext)?
+    assert se_b.len() == 0 && se_out.contains("let _ = ext.new(); let _ = quote { ext.b(..$$args) }") && se_n.any { n => n.message.contains("quote template") } && se_n.any { n => n.message.contains("capture") }
+    let (ok_out, ok_n, ok_b) = run_plan_fixture("Migration { rules: [.Rename { from: \"app.drv\", to: \"app.new_drv\" }, .Rename { from: \"app.P\", to: \"app.Q\" }, .Rename { from: \"app.old\", to: \"app.fresh\" }] }", "namespace app\n@deriver(drv, outputs: [\"struct {T}P\", \"impl Keep for {T}P\"])\npub trait P {}\npub fn g(mut b: u64, v: u64) { let _ = quote { pkg.call(..$$(old())) }; let _ = quote { let x: Keep<$$(old())> = $$v; x } }\n", names, origins, ext)?
+    assert ok_b.len() == 0 && ok_n.len() == 0 && ok_out.contains("@deriver(new_drv,") && ok_out.contains("pub trait Q {}") && ok_out.contains("pkg.call(..$$(fresh()))") && ok_out.contains("Keep<$$(fresh())>")
+}

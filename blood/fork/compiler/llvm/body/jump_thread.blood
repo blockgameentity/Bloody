@@ -1,0 +1,961 @@
+/// Correlated forward jump threading over pure non-owning scalar and fieldless-enum slots.
+///
+/// Short-circuit lowering of `if a || (b && !c) { X } else if c { if b { Y } }` merges the
+/// `b == false` and `b == true && c == true` paths through scratch boolean slots before testing
+/// `else if c`. LLVM's early SimplifyCFG then folds `b && !c` into a single conditional compare
+/// before JumpThreading or CVP runs, leaving `c` as a hot branch on every iteration. Threading any
+/// edge whose predecessor-edge slot facts resolve a downstream `Branch` or `Switch` (skipping only
+/// pure, dead scratch writes) exposes the direct branch structure without duplicating blocks or
+/// changing IR for functions without a redundant re-test.
+namespace compiler
+
+priv const JT_MAX_ANCESTORS: u64 = 8; priv const JT_MAX_STEPS: u64 = 24; priv const JT_MAX_BLOCK_INSTS: u64 = 16
+priv const JT_MAX_FACTS: u64 = 16; priv const JT_DEAD_DFS_BUDGET: u64 = 256; priv const JT_FN_BUDGET: u64 = 4096
+priv const JT_NONE: u32 = std.u32.MAX; priv const JT_MULTI: u32 = std.u32.MAX - 1; priv const JT_RBW: u8 = 1; priv const JT_WBR: u8 = 2
+
+@derive(Copy, Eq) priv enum JtGate { Off, Enabled }
+@derive(Copy, Eq) priv enum JtPolarity { Direct, Inverted }
+@derive(Copy, Eq) priv enum JtOrigin { Temp, Incoming }
+@derive(Copy, Eq) priv enum JtMode { FactsOnly, Skip }
+@derive(Copy, Eq) priv enum JtSlotKind { None, Bool, Int { width: u8 }, Enum { def: u32 } }
+@derive(Copy, Eq) priv enum JtRepr { Value { width: u8 }, EnumRaw { def: u32 }, EnumTagAny { def: u32 }, EnumTag { def: u32, width: u8 } }
+
+@derive(Copy)
+priv enum JtVal {
+    Unknown,
+    Const { bits: u64, repr: JtRepr, origin: JtOrigin },
+    Slot { slot: u32, ver: u64, pol: JtPolarity, repr: JtRepr },
+    EqSlot { slot: u32, ver: u64, bits: u64, pol: JtPolarity, repr: JtRepr, width: u8 },
+}
+
+@derive(Copy) priv struct JtFact { slot: u32, bits: u64, repr: JtRepr, origin: JtOrigin }
+@derive(Copy) priv struct JtTouch { blk: u32, flags: u8, prev: u32 }
+@derive(Copy) priv struct JtEdge { edge_slot: u32, new_id: u32 }
+@derive(Copy) priv enum JtTermCond { None, BoolSlot { slot: u32, pol: JtPolarity }, EqSlot { slot: u32, bits: u64, pol: JtPolarity, repr: JtRepr }, SwitchSlot { slot: u32, repr: JtRepr } }
+
+priv struct JumpThreadPlan { active: bool = false, edge_start: Vec<u32> = Vec.new(), edge_end: Vec<u32> = Vec.new(), edges: Vec<JtEdge> = Vec.new() }
+
+@derive(Copy)
+priv enum JtInst {
+    PlainLoad { dst: u32, slot: u32 },
+    PlainStore { slot: u32, src: u32 },
+    ConstBits { dst: u32, bits: u64, width: u8 },
+    CopyReg { dst: u32, src: u32 },
+    ExtractTag { dst: u32, enum_def: u32, src: u32 },
+    BoolNot { dst: u32, src: u32 },
+    CmpEq { dst: u32, lhs: u32, rhs: u32, pol: JtPolarity, width: u8 },
+    Noop,
+    Other,
+}
+
+priv struct JtRo { m: view BirModule, f: view BirFunction, ops: view Vec<BirOp>, ownership: view FnOwnership, nb: u64, ns: u64, nr: u64, block_starts: Vec<u64> }
+
+priv struct JtState {
+    preds: Vec<u32>, uniq_pred: Vec<u32>, uniq_edge: Vec<u32>, reachable: Vec<bool>, is_header: Vec<bool>, unsafe_skip: Vec<bool>
+    slot_kind: Vec<JtSlotKind>, slot_skip_write: Vec<bool>, slot_head: Vec<u32>, slot_rbw: Vec<u32>, touches: Vec<JtTouch>
+    reg_ok: Vec<bool>, reg_drop_noop: Vec<bool>, reg_epoch: Vec<u64>, reg_val: Vec<JtVal>
+    slot_ver: Vec<u64>, alias_epoch: Vec<u64>, alias_val: Vec<JtVal>
+    cur_epoch: u64, mark_epoch: Vec<u64>, mark_val: Vec<u8>, dfs_epoch: Vec<u64>, dfs_cur: u64, budget: u64
+}
+
+@inline priv fn jt_spend(mut st: JtState, cost: u64) -> bool { if st.budget < cost { st.budget = 0; false } else { st.budget -= cost; true } }
+@inline priv fn jt_mask(bits: u64, w: u8) -> u64 { if w >= 64 { bits } else { bits & ((1u64 << w.to_u64()) - 1) } }
+@inline priv fn jt_flip(p: JtPolarity) -> JtPolarity { if p is .Direct { .Inverted } else { .Direct } }
+@inline priv fn jt_join_orig(a: JtOrigin, b: JtOrigin) -> JtOrigin { if a is .Incoming || b is .Incoming { .Incoming } else { .Temp } }
+@inline priv fn jt_bool_val(b: bool, origin: JtOrigin) -> JtVal { .Const { bits: if b { 1 } else { 0 }, repr: .Value { width: 1 }, origin } }
+
+priv fn jt_push_uniq(mut xs: Vec<u32>, v: u32) { if !xs.contains(v) { xs.push(v) } }
+
+priv fn jt_inst_block(starts: Vec<u64>, inst: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = starts.len()
+    if hi == 0 || inst < starts[0] { return .None }
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if starts[mid] <= inst { lo = mid } else { hi = mid }
+    }
+    .Some(lo)
+}
+
+priv fn jt_type_width(m: BirModule, ty: u32) -> Option<u8> {
+    let ti = ty.to_u64()
+    if ti >= m.types.len() { return .None }
+    match m.types[ti] {
+        .Bool => .Some(1)
+        .Scalar { scalar } if !is_float(scalar) => .Some(bit_width(scalar).to_u8())
+        _ => .None
+    }
+}
+
+priv fn jt_enum_fieldless(m: BirModule, mut abi: AbiMemo, def: u32) -> bool {
+    let .Some(ei) = memo_enum_row(abi, def) else { return false }
+    let eu = ei.to_u64()
+    if m.enums[eu].linear || m.enums[eu].variants.len() == 0 { return false }
+    match enum_layout(m, mut abi, def) {
+        .Some(layout) => layout.encoding is EnumEncoding.Fieldless
+        .None => false
+    }
+}
+
+priv fn jt_slot_kind_of(m: BirModule, mut abi: AbiMemo, ty: u32) -> JtSlotKind {
+    let ti = ty.to_u64()
+    if ti >= m.types.len() { return .None }
+    match m.types[ti] {
+        .Bool => .Bool
+        .Scalar { scalar } if !is_float(scalar) => .Int { width: bit_width(scalar).to_u8() }
+        .Enum { def } => if jt_enum_fieldless(m, mut abi, def) { .Enum { def } } else { .None }
+        _ => .None
+    }
+}
+
+priv fn jt_drops_noop(drop_noop: Vec<bool>, regs: Vec<u32>) -> bool {
+    let nr = drop_noop.len()
+    for r in regs {
+        let ri = r.to_u64()
+        if ri >= nr || !drop_noop[ri] { return false }
+    }
+    true
+}
+
+priv fn jt_repr_of(kind: JtSlotKind) -> JtRepr {
+    match kind {
+        .Bool => .Value { width: 1 }
+        .Int { width } => .Value { width }
+        .Enum { def } => .EnumRaw { def }
+        .None => .Value { width: 0 }
+    }
+}
+
+priv fn jt_classify(m: BirModule, op: BirOp, own: Option<OwnershipOp>) -> JtInst {
+    match own {
+        .Some(o) => match o {
+            .Read { dst, access: .Root { at }, .. } | .Copy { dst, access: .Root { at } } | .Take { dst, access: .Root { at } }
+                if at.projections.len() == 0 => .PlainLoad { dst, slot: at.root }
+            .Fill { access: .Root { at }, src } | .Replace { access: .Root { at }, src }
+                if at.projections.len() == 0 => .PlainStore { slot: at.root, src: operand_reg(src) }
+            .CopyReg { dst, src } => .CopyReg { dst, src: operand_reg(src) }
+            .End { .. } => .Noop
+            _ => .Other
+        }
+        .None => match op {
+            .LoadPlace { dst, place } if place.projections.len() == 0 => .PlainLoad { dst, slot: place.root }
+            .TakeSlot { dst, slot } => .PlainLoad { dst, slot }
+            .StorePlace { place, src } if place.projections.len() == 0 => .PlainStore { slot: place.root, src }
+            .Const { dst, value } => match value {
+                .Bool { value: b } => .ConstBits { dst, bits: if b { 1 } else { 0 }, width: 1 }
+                .Scalar { scalar, bits } if !is_float(scalar) => {
+                    let w = bit_width(scalar).to_u8()
+                    .ConstBits { dst, bits: jt_mask(bits, w), width: w }
+                }
+                _ => .Other
+            }
+            .Copy { dst, src } => .CopyReg { dst, src }
+            .ExtractEnumTag { dst, enum_hash, src } => .ExtractTag { dst, enum_def: enum_hash, src }
+            .Unary { dst, op: .BoolNot, src, .. } => .BoolNot { dst, src }
+            .Binary { dst, operand_ty, op: bo, lhs, rhs } if bo is .Eq | .Ne => match jt_type_width(m, operand_ty) {
+                .Some(w) => .CmpEq { dst, lhs, rhs, pol: if bo is .Eq { .Direct } else { .Inverted }, width: w }
+                .None => .Other
+            }
+            _ => .Other
+        }
+    }
+}
+
+priv fn jt_edge_count(term: BirTerminator) -> u64 {
+    match term {
+        .Jump { .. } => 1
+        .Branch { .. } => 2
+        .Switch { cases, .. } => 1 + cases.len()
+        .Return { .. } | .Trap { .. } | .Interrupt { .. } => 0
+    }
+}
+
+priv fn jt_edge_target(term: BirTerminator, edge: u64) -> Option<u32> {
+    match term {
+        .Jump { target } if edge == 0 => .Some(target)
+        .Branch { then_bb, .. } if edge == 0 => .Some(then_bb)
+        .Branch { else_bb, .. } if edge == 1 => .Some(else_bb)
+        .Switch { default_bb, .. } if edge == 0 => .Some(default_bb)
+        .Switch { cases, .. } if edge >= 1 && edge - 1 < cases.len() => .Some(cases[edge - 1].block)
+        _ => .None
+    }
+}
+
+priv fn jt_mark_cfg(ro: JtRo, mut st: JtState) -> bool {
+    st.preds[0] = 1
+    for b in 0u64..ro.nb {
+        let ne = jt_edge_count(ro.f.blocks[b].term)
+        for ei in 0u64..ne {
+            let .Some(tid) = jt_edge_target(ro.f.blocks[b].term, ei) else { return false }
+            let .Some(ti) = tf_block_idx(ro.f, tid) else { return false }
+            if st.preds[ti] == 0 {
+                st.uniq_pred[ti] = b.to_u32()
+                st.uniq_edge[ti] = ei.to_u32()
+            } else {
+                st.uniq_pred[ti] = JT_NONE
+                st.uniq_edge[ti] = 0
+            }
+            st.preds[ti] += 1
+        }
+    }
+    let color: Vec<u8> = Vec.filled(ro.nb, 0)
+    let next_e: Vec<u64> = Vec.filled(ro.nb, 0)
+    let stack: Vec<u32> = [0]
+    color[0] = 1
+    st.reachable[0] = true
+    while stack.len() > 0 {
+        let u = stack[stack.len() - 1].to_u64()
+        let ne = jt_edge_count(ro.f.blocks[u].term)
+        let ei = next_e[u]
+        if ei == ne {
+            color[u] = 2
+            let _ = stack.pop() ?? 0
+        } else {
+            next_e[u] = ei + 1
+            let .Some(tid) = jt_edge_target(ro.f.blocks[u].term, ei) else { return false }
+            let .Some(vi) = tf_block_idx(ro.f, tid) else { return false }
+            if color[vi] == 1 {
+                st.is_header[vi] = true
+                st.unsafe_skip[vi] = true
+            } else if color[vi] == 0 {
+                color[vi] = 1
+                st.reachable[vi] = true
+                stack.push(vi.to_u32())
+            }
+        }
+    }
+    true
+}
+
+priv fn jt_fact_get(facts: Vec<JtFact>, slot: u32) -> Option<JtFact> {
+    for fc in facts { if fc.slot == slot { return .Some(fc) } }
+    .None
+}
+
+priv fn jt_fact_kill(mut facts: Vec<JtFact>, slot: u32) {
+    let i: u64 = 0
+    while i < facts.len() {
+        if facts[i].slot == slot { let _ = facts.swap_remove(i) ?? break }
+        else { i += 1 }
+    }
+}
+
+priv fn jt_fact_set(mut facts: Vec<JtFact>, fact: JtFact) {
+    for i in 0u64..facts.len() {
+        if facts[i].slot == fact.slot { facts[i] = fact; return }
+    }
+    if facts.len() < JT_MAX_FACTS { facts.push(fact) }
+}
+
+@inline
+priv fn jt_live_ver(st: JtState, ns: u64, slot: u32, ver: u64) -> bool {
+    let si = slot.to_u64()
+    si < ns && !(st.slot_kind[si] is .None) && st.slot_ver[si] == ver
+}
+
+@inline
+priv fn jt_rget(st: JtState, nr: u64, r: u32) -> JtVal {
+    let ri = r.to_u64()
+    if ri < nr && st.reg_epoch[ri] == st.cur_epoch { st.reg_val[ri] } else { .Unknown }
+}
+
+@inline
+priv fn jt_rset(mut st: JtState, nr: u64, r: u32, v: JtVal) {
+    let ri = r.to_u64()
+    if ri < nr { st.reg_epoch[ri] = st.cur_epoch; st.reg_val[ri] = v }
+}
+
+priv fn jt_resolve(st: JtState, ns: u64, v: JtVal, facts: Vec<JtFact>) -> JtVal {
+    match v {
+        .Const { .. } | .Unknown => v
+        .Slot { slot, ver, pol, repr } => {
+            if !jt_live_ver(st, ns, slot, ver) { return .Unknown }
+            let .Some(fc) = jt_fact_get(facts, slot) else { return v }
+            match (repr, fc.repr) {
+                (.Value { width: 1 }, .Value { width: 1 }) => jt_bool_val((fc.bits != 0) != (pol is .Inverted), fc.origin)
+                (.Value { width: w1 }, .Value { width: w2 }) if pol is .Direct && w1 == w2 => .Const { bits: fc.bits, repr: fc.repr, origin: fc.origin }
+                (.EnumRaw { def: d1 } | .EnumTagAny { def: d1 }, .EnumTag { def: d2, .. }) if pol is .Direct && d1 == d2 =>
+                    .Const { bits: fc.bits, repr: fc.repr, origin: fc.origin }
+                _ => v
+            }
+        }
+        .EqSlot { slot, ver, bits, pol, repr, width } => {
+            if !jt_live_ver(st, ns, slot, ver) { return .Unknown }
+            let .Some(fc) = jt_fact_get(facts, slot) else { return v }
+            let same = match (repr, fc.repr) {
+                (.Value { width: w1 }, .Value { width: w2 }) => w1 == w2 && w1 == width
+                (.EnumTag { def: d1, width: w1 }, .EnumTag { def: d2, width: w2 }) => d1 == d2 && w1 == w2 && w1 == width
+                _ => false
+            }
+            if !same { return v }
+            let eq = jt_mask(fc.bits, width) == jt_mask(bits, width)
+            jt_bool_val(if pol is .Direct { eq } else { !eq }, fc.origin)
+        }
+    }
+}
+
+priv fn jt_cmp_side(st: JtState, ns: u64, sv: JtVal, cb: u64, pol: JtPolarity, width: u8) -> JtVal {
+    match sv {
+        .Slot { slot, ver, pol: .Direct, repr } if jt_live_ver(st, ns, slot, ver) => match repr {
+            .Value { width: sw } if sw == width => .EqSlot { slot, ver, bits: jt_mask(cb, width), pol, repr, width }
+            .EnumTagAny { def } => .EqSlot { slot, ver, bits: jt_mask(cb, width), pol, repr: .EnumTag { def, width }, width }
+            _ => .Unknown
+        }
+        _ => .Unknown
+    }
+}
+
+priv fn jt_store_fact(kind: JtSlotKind, repr: JtRepr, bits: u64) -> Option<(u64, JtRepr)> {
+    match (kind, repr) {
+        (.Bool, .Value { width: 1 }) => .Some((bits & 1, .Value { width: 1 }))
+        (.Int { width: sw }, .Value { width: rw }) if sw == rw => .Some((jt_mask(bits, sw), .Value { width: sw }))
+        (.Enum { def: sd }, .EnumTag { def: rd, width }) if sd == rd => .Some((jt_mask(bits, width), .EnumTag { def: rd, width }))
+        _ => .None
+    }
+}
+
+priv fn jt_alias_ok(kind: JtSlotKind, v: JtVal) -> bool {
+    match (kind, v) {
+        (.Bool, .Slot { repr: .Value { width: 1 }, .. }) => true
+        (.Int { width: w1 }, .Slot { pol: .Direct, repr: .Value { width: w2 }, .. }) => w1 == w2
+        (.Enum { def: d1 }, .Slot { pol: .Direct, repr: .EnumRaw { def: d2 }, .. }) => d1 == d2
+        _ => false
+    }
+}
+
+@inline
+priv fn jt_term_is_cond(term: BirTerminator) -> bool {
+    match term {
+        .Branch { .. } => true
+        .Switch { discr_ty, .. } => !is_float(discr_ty)
+        _ => false
+    }
+}
+
+priv fn jt_own_inst_skip_ok(st: JtState, ns: u64, nr: u64, io: InstOwnership) -> bool {
+    if !jt_drops_noop(st.reg_drop_noop, io.dead_uses) { return false }
+    if io.unused_def is .Some(ud) {
+        let ui = ud.to_u64()
+        if ui >= nr || !st.reg_drop_noop[ui] { return false }
+    }
+    let nc = io.changes.len()
+    for ci in 0u64..nc {
+        let si = io.changes[ci].slot.to_u64()
+        if si >= ns || st.slot_kind[si] is .None { return false }
+    }
+    true
+}
+
+@inline
+priv fn jt_inst_slots_ok(
+    slot_kind: Vec<JtSlotKind>, slot_skip_write: Vec<bool>, kind: JtInst,
+) -> bool {
+    let ns = slot_kind.len()
+    match kind {
+        .Other => false
+        .PlainLoad { slot, .. } => { let si = slot.to_u64(); si < ns && !(slot_kind[si] is .None) }
+        .PlainStore { slot, .. } => { let si = slot.to_u64(); si < ns && slot_skip_write[si] }
+        _ => true
+    }
+}
+
+@inline
+priv fn jt_inst_def_ok(reg_ok: Vec<bool>, kind: JtInst) -> bool {
+    let dst = match kind {
+        .PlainLoad { dst, .. } | .ConstBits { dst, .. } | .CopyReg { dst, .. }
+        | .ExtractTag { dst, .. } | .BoolNot { dst, .. } | .CmpEq { dst, .. } => dst
+        .PlainStore { .. } | .Noop | .Other => return true
+    }
+    let di = dst.to_u64()
+    di < reg_ok.len() && reg_ok[di]
+}
+
+priv fn jt_has_live_cond(st: JtState, cond_cands: Vec<u32>) -> bool {
+    for cb in cond_cands {
+        let b = cb.to_u64()
+        if st.reachable[b] && !st.unsafe_skip[b] { return true }
+    }
+    false
+}
+
+/// True when a walk starting at `start_b` from `src_b` can reach a skippable conditional
+/// block within `JT_MAX_STEPS` without stopping at an unskippable block or header.
+priv fn jt_can_start(ro: JtRo, st: JtState, src_b: u64, start_b: u64) -> bool {
+    let cur = start_b
+    for _ in 0u64..JT_MAX_STEPS {
+        if st.unsafe_skip[cur] { return false }
+        match ro.f.blocks[cur].term {
+            .Jump { target } => {
+                let ti = target.to_u64()
+                if ti >= ro.nb || ti == src_b || ti == start_b || st.is_header[ti] { return false }
+                cur = ti
+            }
+            _ => return jt_term_is_cond(ro.f.blocks[cur].term)
+        }
+    }
+    false
+}
+
+priv fn jt_def_ok(st: JtState, nr: u64, dst: u32, mode: JtMode) -> bool {
+    if mode is .FactsOnly { return true }
+    let di = dst.to_u64()
+    di < nr && st.reg_ok[di]
+}
+
+priv fn jt_eval_block(ro: JtRo, mut st: JtState, b: u64, mode: JtMode, mut facts: Vec<JtFact>, mut writes: Vec<u32>) -> bool {
+    let ninst = ro.f.blocks[b].insts.len()
+    if mode is .Skip && ninst > JT_MAX_BLOCK_INSTS { return false }
+    if !jt_spend(mut st, 1 + ninst) { return false }
+    st.cur_epoch += 1
+    writes.clear()
+    let bstart = ro.block_starts[b]
+    for j in 0u64..ninst {
+        if mode is .Skip
+            && !jt_own_inst_skip_ok(st, ro.ns, ro.nr, ro.ownership.blocks[b].insts[j]) {
+            return false
+        }
+        match jt_classify(ro.m, ro.ops[bstart + j], ro.f.blocks[b].insts[j].ownership) {
+            .PlainLoad { dst, slot } => {
+                let si = slot.to_u64()
+                if si >= ro.ns || st.slot_kind[si] is .None {
+                    if mode is .Skip { return false }
+                    continue
+                }
+                if !jt_def_ok(st, ro.nr, dst, mode) { return false }
+                let fallback = JtVal.Slot { slot, ver: st.slot_ver[si], pol: .Direct, repr: jt_repr_of(st.slot_kind[si]) }
+                let raw = if st.alias_epoch[si] == st.cur_epoch {
+                    match st.alias_val[si] {
+                        .Slot { slot: aslot, ver: aver, .. } if jt_live_ver(st, ro.ns, aslot, aver) => st.alias_val[si]
+                        _ => fallback
+                    }
+                } else { fallback }
+                jt_rset(mut st, ro.nr, dst, jt_resolve(st, ro.ns, raw, facts))
+            }
+            .PlainStore { slot, src } => {
+                let si = slot.to_u64()
+                if si >= ro.ns || st.slot_kind[si] is .None {
+                    if mode is .Skip { return false }
+                    continue
+                }
+                if mode is .Skip && !st.slot_skip_write[si] { return false }
+                let sv = jt_resolve(st, ro.ns, jt_rget(st, ro.nr, src), facts)
+                st.slot_ver[si] += 1
+                st.alias_epoch[si] = 0
+                jt_fact_kill(mut facts, slot)
+                if mode is .Skip { jt_push_uniq(mut writes, slot) }
+                if mode is .Skip && sv is .Const { bits, repr, origin } {
+                    if jt_store_fact(st.slot_kind[si], repr, bits) is .Some((mb, mr)) {
+                        jt_fact_set(mut facts, JtFact { slot, bits: mb, repr: mr, origin })
+                    }
+                } else if jt_alias_ok(st.slot_kind[si], sv) {
+                    st.alias_epoch[si] = st.cur_epoch
+                    st.alias_val[si] = sv
+                }
+            }
+            .ConstBits { dst, bits, width } => {
+                if !jt_def_ok(st, ro.nr, dst, mode) { return false }
+                jt_rset(mut st, ro.nr, dst, .Const { bits, repr: .Value { width }, origin: .Temp })
+            }
+            .CopyReg { dst, src } => {
+                if !jt_def_ok(st, ro.nr, dst, mode) { return false }
+                let sv = jt_resolve(st, ro.ns, jt_rget(st, ro.nr, src), facts)
+                jt_rset(mut st, ro.nr, dst, sv)
+            }
+            .ExtractTag { dst, enum_def, src } => {
+                if !jt_def_ok(st, ro.nr, dst, mode) { return false }
+                let tv: JtVal = match jt_resolve(st, ro.ns, jt_rget(st, ro.nr, src), facts) {
+                    .Slot { slot, ver, pol: .Direct, repr: .EnumRaw { def } } if def == enum_def && jt_live_ver(st, ro.ns, slot, ver) =>
+                        .Slot { slot, ver, pol: .Direct, repr: .EnumTagAny { def } }
+                    .Const { bits, repr: .EnumTag { def, width }, origin } if def == enum_def =>
+                        .Const { bits, repr: .EnumTag { def, width }, origin }
+                    _ => .Unknown
+                }
+                jt_rset(mut st, ro.nr, dst, tv)
+            }
+            .BoolNot { dst, src } => {
+                if !jt_def_ok(st, ro.nr, dst, mode) { return false }
+                let nv: JtVal = match jt_resolve(st, ro.ns, jt_rget(st, ro.nr, src), facts) {
+                    .Const { bits, repr: .Value { width: 1 }, origin } => jt_bool_val(bits == 0, origin)
+                    .Slot { slot, ver, pol, repr: .Value { width: 1 } } if jt_live_ver(st, ro.ns, slot, ver) =>
+                        .Slot { slot, ver, pol: jt_flip(pol), repr: .Value { width: 1 } }
+                    .EqSlot { slot, ver, bits, pol, repr, width } if jt_live_ver(st, ro.ns, slot, ver) =>
+                        .EqSlot { slot, ver, bits, pol: jt_flip(pol), repr, width }
+                    _ => .Unknown
+                }
+                jt_rset(mut st, ro.nr, dst, nv)
+            }
+            .CmpEq { dst, lhs, rhs, pol, width } => {
+                if !jt_def_ok(st, ro.nr, dst, mode) { return false }
+                let lv = jt_resolve(st, ro.ns, jt_rget(st, ro.nr, lhs), facts)
+                let rv = jt_resolve(st, ro.ns, jt_rget(st, ro.nr, rhs), facts)
+                let cv: JtVal = match (lv, rv) {
+                    (.Const { bits: lb, repr: lr, origin: lo }, .Const { bits: rb, repr: rr, origin: ro_ }) => {
+                        let ok = match (lr, rr) {
+                            (.Value { width: w1 }, .Value { width: w2 }) => w1 == width && w2 == width
+                            (.EnumTag { width: w1, .. }, .Value { width: w2 }) => w1 == width && w2 == width
+                            (.Value { width: w1 }, .EnumTag { width: w2, .. }) => w1 == width && w2 == width
+                            (.EnumTag { def: d1, width: w1 }, .EnumTag { def: d2, width: w2 }) => d1 == d2 && w1 == width && w2 == width
+                            _ => false
+                        }
+                        if ok { jt_bool_val((jt_mask(lb, width) == jt_mask(rb, width)) == (pol is .Direct), jt_join_orig(lo, ro_)) } else { .Unknown }
+                    }
+                    (_, .Const { bits: cb, repr: .Value { width: cw }, .. }) if cw == width => jt_cmp_side(st, ro.ns, lv, cb, pol, width)
+                    (.Const { bits: cb, repr: .Value { width: cw }, .. }, _) if cw == width => jt_cmp_side(st, ro.ns, rv, cb, pol, width)
+                    _ => .Unknown
+                }
+                jt_rset(mut st, ro.nr, dst, cv)
+            }
+            .Noop => ()
+            .Other => if mode is .Skip { return false }
+        }
+    }
+    true
+}
+
+priv fn jt_capture_term_cond(ro: JtRo, st: JtState, b: u64) -> JtTermCond {
+    match ro.f.blocks[b].term {
+        .Branch { cond, .. } => match jt_rget(st, ro.nr, cond) {
+            .Slot { slot, ver, pol, repr: .Value { width: 1 } } if jt_live_ver(st, ro.ns, slot, ver) => .BoolSlot { slot, pol }
+            .EqSlot { slot, ver, bits, pol, repr, .. } if jt_live_ver(st, ro.ns, slot, ver) => .EqSlot { slot, bits, pol, repr }
+            _ => .None
+        }
+        .Switch { discr, discr_ty, .. } if !is_float(discr_ty) => {
+            let w = bit_width(discr_ty).to_u8()
+            match jt_rget(st, ro.nr, discr) {
+                .Slot { slot, ver, pol: .Direct, repr: .Value { width: sw } } if jt_live_ver(st, ro.ns, slot, ver) && sw == w =>
+                    .SwitchSlot { slot, repr: .Value { width: w } }
+                .Slot { slot, ver, pol: .Direct, repr: .EnumTagAny { def } } if jt_live_ver(st, ro.ns, slot, ver) && w > 0 =>
+                    .SwitchSlot { slot, repr: .EnumTag { def, width: w } }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn jt_apply_edge_fact(ro: JtRo, b: u64, edge: u32, tc: JtTermCond, mut facts: Vec<JtFact>) {
+    match tc {
+        .BoolSlot { slot, pol } => {
+            let val = (edge == 0) != (pol is .Inverted)
+            jt_fact_set(mut facts, JtFact { slot, bits: if val { 1 } else { 0 }, repr: .Value { width: 1 }, origin: .Incoming })
+        }
+        .EqSlot { slot, bits, pol, repr } if (edge == 0) != (pol is .Inverted) =>
+            jt_fact_set(mut facts, JtFact { slot, bits, repr, origin: .Incoming })
+        .SwitchSlot { slot, repr } if edge >= 1 => {
+            if ro.f.blocks[b].term is .Switch { discr_ty, cases, .. } {
+                let ci = edge.to_u64() - 1
+                if ci < cases.len() {
+                    let w = bit_width(discr_ty).to_u8()
+                    jt_fact_set(mut facts, JtFact { slot, bits: jt_mask(cases[ci].case, w), repr, origin: .Incoming })
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn jt_resolve_next(ro: JtRo, mut st: JtState, b: u64) -> Option<(u32, JtOrigin)> {
+    match ro.f.blocks[b].term {
+        .Jump { target } => .Some((target, .Temp))
+        .Branch { cond, then_bb, else_bb, .. } => match jt_rget(st, ro.nr, cond) {
+            .Const { bits, repr: .Value { width: 1 }, origin } => .Some((if bits != 0 { then_bb } else { else_bb }, origin))
+            _ => .None
+        }
+        .Switch { discr, discr_ty, cases, default_bb } if !is_float(discr_ty) => match jt_rget(st, ro.nr, discr) {
+            .Const { bits, repr, origin } => {
+                let w = bit_width(discr_ty).to_u8()
+                let rw: u8 = match repr { .Value { width } => width, .EnumTag { width, .. } => width, .EnumRaw { .. } | .EnumTagAny { .. } => 0 }
+                if rw != w { return .None }
+                let mb = jt_mask(bits, w)
+                for arm in cases {
+                    if !jt_spend(mut st, 1) { return .None }
+                    if jt_mask(arm.case, w) == mb { return .Some((arm.block, origin)) }
+                }
+                .Some((default_bb, origin))
+            }
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn jt_slot_dead_at(ro: JtRo, mut st: JtState, slot: u32, target_b: u64, mut stack: Vec<u32>) -> bool {
+    let si = slot.to_u64()
+    if st.slot_rbw[si] == 0 { return true }
+    if st.mark_epoch.len() == 0 {
+        st.mark_epoch = Vec.filled(ro.nb, 0)
+        st.mark_val = Vec.filled(ro.nb, 0)
+        st.dfs_epoch = Vec.filled(ro.nb, 0)
+    }
+    st.dfs_cur += 1
+    let ep = st.dfs_cur
+    let ti = st.slot_head[si]
+    while ti != JT_NONE {
+        if !jt_spend(mut st, 1) { return false }
+        let t = st.touches[ti.to_u64()]
+        st.mark_epoch[t.blk.to_u64()] = ep
+        st.mark_val[t.blk.to_u64()] = t.flags
+        ti = t.prev
+    }
+    stack.clear()
+    st.dfs_epoch[target_b] = ep
+    stack.push(target_b.to_u32())
+    let seen: u64 = 0
+    while stack.len() > 0 {
+        let ub = stack.pop() ?? break
+        let u = ub.to_u64()
+        seen += 1
+        if seen > JT_DEAD_DFS_BUDGET || !jt_spend(mut st, 1) { return false }
+        if st.mark_epoch[u] == ep {
+            if st.mark_val[u] == JT_RBW { return false }
+            if st.mark_val[u] == JT_WBR { continue }
+        }
+        let ne = jt_edge_count(ro.f.blocks[u].term)
+        if !jt_spend(mut st, ne) { return false }
+        for ei in 0u64..ne {
+            let .Some(tid) = jt_edge_target(ro.f.blocks[u].term, ei) else { return false }
+            let .Some(vi) = tf_block_idx(ro.f, tid) else { return false }
+            if st.dfs_epoch[vi] != ep {
+                st.dfs_epoch[vi] = ep
+                stack.push(vi.to_u32())
+            }
+        }
+    }
+    true
+}
+
+priv fn jt_scan_operands(ro: JtRo, mut st: JtState, cond_cands: Vec<u32>) -> bool {
+    let def_blk: Vec<u32> = Vec.filled(ro.nr, JT_NONE)
+    let use_blk: Vec<u32> = Vec.filled(ro.nr, JT_NONE)
+    let last_blk: Vec<u32> = Vec.filled(ro.ns, JT_NONE)
+    let loc = LocalOperands {
+        defs: Vec.new(), reads: Vec.new(), slots: Vec.new(),
+        writes: Vec.new(), places: Vec.new(), capture: .IdsOnly,
+    }
+    for b in 0u64..ro.nb {
+        let b32 = b.to_u32()
+        let bs = ro.block_starts[b]
+        let ninst = ro.f.blocks[b].insts.len()
+        for j in 0u64..ninst {
+            if ro.ops[bs + j] is .CCall { sig, .. } && is_setjmp_sym(sig.symbol) { return false }
+            loc.defs.clear(); loc.reads.clear(); loc.slots.clear()
+            BirIds.push_locals(ro.ops[bs + j], mut loc)
+            if ro.f.blocks[b].insts[j].ownership is .Some(own) { BirIds.push_locals(own, mut loc) }
+            for r in loc.defs {
+                let ri = r.to_u64()
+                if ri < ro.nr { def_blk[ri] = if def_blk[ri] == JT_NONE { b32 } else if def_blk[ri] == b32 { b32 } else { JT_MULTI } }
+            }
+            for r in loc.reads {
+                let ri = r.to_u64()
+                if ri < ro.nr { use_blk[ri] = if use_blk[ri] == JT_NONE { b32 } else if use_blk[ri] == b32 { b32 } else { JT_MULTI } }
+            }
+            let kind = jt_classify(ro.m, ro.ops[bs + j], ro.f.blocks[b].insts[j].ownership)
+            if !st.unsafe_skip[b] && (!jt_inst_slots_ok(st.slot_kind, st.slot_skip_write, kind)
+                || !jt_inst_def_ok(st.reg_ok, kind)) {
+                st.unsafe_skip[b] = true
+            }
+            let allowed: u32 = match kind { .PlainLoad { slot, .. } => slot, .PlainStore { slot, .. } => slot, _ => JT_NONE }
+            for s in loc.slots {
+                let si = s.to_u64()
+                if si < ro.ns && s != allowed { st.slot_kind[si] = .None; st.slot_skip_write[si] = false }
+            }
+            let flag: u8 = match kind { .PlainLoad { .. } => JT_RBW, .PlainStore { .. } => JT_WBR, _ => 0 }
+            if flag != 0 && allowed != JT_NONE {
+                let si = allowed.to_u64()
+                if si < ro.ns && !(st.slot_kind[si] is .None) && last_blk[si] != b32 {
+                    let idx = st.touches.len().to_u32()
+                    st.touches.push(JtTouch { blk: b32, flags: flag, prev: st.slot_head[si] })
+                    st.slot_head[si] = idx
+                    last_blk[si] = b32
+                    if flag == JT_RBW { st.slot_rbw[si] += 1 }
+                }
+            }
+        }
+        loc.defs.clear(); loc.reads.clear(); loc.slots.clear()
+        BirIds.push_locals(ro.f.blocks[b].term, mut loc)
+        for r in loc.reads {
+            let ri = r.to_u64()
+            if ri < ro.nr { use_blk[ri] = if use_blk[ri] == JT_NONE { b32 } else if use_blk[ri] == b32 { b32 } else { JT_MULTI } }
+        }
+        for s in loc.slots {
+            let si = s.to_u64()
+            if si < ro.ns { st.slot_kind[si] = .None; st.slot_skip_write[si] = false }
+        }
+    }
+    if !jt_has_live_cond(st, cond_cands) { return false }
+    for ri in 0u64..ro.nr {
+        if st.reg_ok[ri] {
+            st.reg_ok[ri] = def_blk[ri] < JT_MULTI && (use_blk[ri] == JT_NONE || use_blk[ri] == def_blk[ri])
+        }
+    }
+    // Re-check surviving candidates (each <= JT_MAX_BLOCK_INSTS) against finalized slots,
+    // single-block regs, and per-inst ownership drops/changes. Only a block with a tracked
+    // PlainLoad can emit JtOrigin.Incoming because jt_eval_block resets cur_epoch per block.
+    let any_cond = false
+    for b in 0u64..ro.nb {
+        if !st.reachable[b] || st.unsafe_skip[b] { continue }
+        let bs = ro.block_starts[b]
+        let ninst = ro.f.blocks[b].insts.len()
+        let has_load = false
+        for j in 0u64..ninst {
+            let kind = jt_classify(ro.m, ro.ops[bs + j], ro.f.blocks[b].insts[j].ownership)
+            if !jt_inst_slots_ok(st.slot_kind, st.slot_skip_write, kind)
+                || !jt_inst_def_ok(st.reg_ok, kind)
+                || !jt_own_inst_skip_ok(st, ro.ns, ro.nr, ro.ownership.blocks[b].insts[j]) {
+                st.unsafe_skip[b] = true
+                break
+            }
+            if kind is .PlainLoad { .. } { has_load = true }
+        }
+        if !st.unsafe_skip[b] && has_load && jt_term_is_cond(ro.f.blocks[b].term) {
+            any_cond = true
+        }
+    }
+    any_cond
+}
+
+priv fn plan_jump_thread(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Vec<BirOp>, frame: ValueFrame, lifetimes: Vec<LifetimeMark>, buf_pushes: Vec<BufPushPlan>, vec_lits: Vec<VecLitPlan>, latch: buf<str>, gate: JtGate) -> JumpThreadPlan {
+    let empty = JumpThreadPlan {}
+    if gate is .Off { return empty }
+    let nb = c.f.blocks.len()
+    let ns = c.f.slots.len()
+    let nr = c.f.reg_types.len()
+    if nb < 4 || ns == 0 || nr == 0 { return empty }
+    if c.ownership.blocks.len() != nb || c.ownership.slots.len() != ns || c.ownership.regs.len() != nr || frame.slots.len() != ns || latch.len() != nb { return empty }
+    let branches: u64 = 0
+    let has_cond = false
+    let block_starts: Vec<u64> = Vec.with_capacity(nb)
+    let total: u64 = 0
+    for b in 0u64..nb {
+        if c.f.blocks[b].id.to_u64() != b { return empty }
+        let ni = c.f.blocks[b].insts.len()
+        if c.ownership.blocks[b].insts.len() != ni { return empty }
+        if jt_term_is_cond(c.f.blocks[b].term) {
+            branches += 1
+            if b > 0 && ni <= JT_MAX_BLOCK_INSTS && latch.get(b).len() == 0 { has_cond = true }
+        }
+        block_starts.push(total)
+        total += ni
+    }
+    if branches < 2 || !has_cond || total != ops.len() { return empty }
+    let unsafe_skip: Vec<bool> = Vec.filled(nb, false)
+    let lm_cur: u64 = 0
+    for b in 0u64..nb {
+        let ni = c.f.blocks[b].insts.len()
+        let bend = block_starts[b] + ni
+        let term_ok = c.f.blocks[b].term is .Jump { .. } || jt_term_is_cond(c.f.blocks[b].term)
+        if b == 0 || ni > JT_MAX_BLOCK_INSTS || !term_ok || latch.get(b).len() > 0 {
+            unsafe_skip[b] = true
+        }
+        while lm_cur < lifetimes.len() && lifetimes[lm_cur].inst < bend {
+            unsafe_skip[b] = true; lm_cur += 1
+        }
+    }
+    for bp in buf_pushes {
+        if jt_inst_block(block_starts, bp.reserve_inst) is .Some(b) { unsafe_skip[b] = true }
+        if jt_inst_block(block_starts, bp.push_inst) is .Some(b) { unsafe_skip[b] = true }
+    }
+    for vl in vec_lits {
+        if vl.block_idx < nb { unsafe_skip[vl.block_idx] = true }
+    }
+    let slot_kind: Vec<JtSlotKind> = Vec.with_capacity(ns)
+    let slot_skip_write: Vec<bool> = Vec.with_capacity(ns)
+    let any_slot = false
+    for si in 0u64..ns {
+        let s = c.f.slots[si]
+        let ok = s.id.to_u64() == si
+            && s.kind is .Local | .Temp | .ParamValue
+            && s.ownership is .Ordinary
+            && !s.guarded
+            && (match frame.slots[si] { .Ptr { name } => name.len() > 0, _ => false })
+            && !c.ownership.slots[si].borrowed
+            && !c.ownership.slots[si].needs_zero
+        let sk: JtSlotKind = if ok { jt_slot_kind_of(m, mut abi, s.ty) } else { .None }
+        if !(sk is .None) { any_slot = true }
+        slot_kind.push(sk)
+        slot_skip_write.push(!(sk is .None) && s.kind is .Local | .Temp)
+    }
+    if !any_slot { return empty }
+    // Pre-screen candidate conditional blocks (each <= JT_MAX_BLOCK_INSTS) before scanning
+    // all registers or allocating JtState.
+    let cond_cands: Vec<u32> = Vec.new()
+    for b in 0u64..nb {
+        if unsafe_skip[b] || !jt_term_is_cond(c.f.blocks[b].term) { continue }
+        let bs = block_starts[b]
+        let ni = c.f.blocks[b].insts.len()
+        let has_load = false
+        let ok = for j in 0u64..ni {
+            let kind = jt_classify(m, ops[bs + j], c.f.blocks[b].insts[j].ownership)
+            if !jt_inst_slots_ok(slot_kind, slot_skip_write, kind) { break false }
+            if kind is .PlainLoad { .. } { has_load = true }
+        } else { true }
+        if !ok { unsafe_skip[b] = true }
+        else if has_load { cond_cands.push(b.to_u32()) }
+    }
+    if cond_cands.len() == 0 { return empty }
+    let reg_ok: Vec<bool> = Vec.with_capacity(nr)
+    let reg_drop_noop: Vec<bool> = Vec.with_capacity(nr)
+    for ri in 0u64..nr {
+        let flags = c.ownership.regs[ri]
+        if flags.borrowed || flags.needs_zero {
+            reg_ok.push(false)
+            reg_drop_noop.push(flags.borrowed)
+        } else {
+            let rty = c.f.reg_types[ri]
+            let rti = rty.to_u64()
+            let is_unit_or_scalar = rti < m.types.len() && m.types[rti] is .Unit | .Scalar { .. }
+            let home_ok = ri >= frame.homes.len() || frame.homes[ri] is .ScratchAlloca | .Dead
+            let rk_ok = if !home_ok && is_unit_or_scalar { false }
+                else { !(jt_slot_kind_of(m, mut abi, rty) is .None) }
+            reg_ok.push(home_ok && rk_ok)
+            reg_drop_noop.push(is_unit_or_scalar || rk_ok)
+        }
+    }
+    for b in 0u64..nb {
+        if !unsafe_skip[b] && !jt_drops_noop(reg_drop_noop, c.ownership.blocks[b].dead_on_entry) {
+            unsafe_skip[b] = true
+        }
+    }
+    let still_cond = for cb in cond_cands {
+        if !unsafe_skip[cb.to_u64()] { break true }
+    } else { false }
+    if !still_cond { return empty }
+    let ro = JtRo { m, f: c.f, ops, ownership: c.ownership, nb, ns, nr, block_starts }
+    let st = JtState {
+        preds: Vec.filled(nb, 0), uniq_pred: Vec.filled(nb, JT_NONE), uniq_edge: Vec.filled(nb, 0),
+        reachable: Vec.filled(nb, false), is_header: Vec.filled(nb, false), unsafe_skip,
+        slot_kind, slot_skip_write, slot_head: Vec.filled(ns, JT_NONE), slot_rbw: Vec.filled(ns, 0),
+        touches: Vec.new(), reg_ok, reg_drop_noop, reg_epoch: Vec.new(), reg_val: Vec.new(),
+        slot_ver: Vec.new(), alias_epoch: Vec.new(), alias_val: Vec.new(),
+        cur_epoch: 0, mark_epoch: Vec.new(), mark_val: Vec.new(),
+        dfs_epoch: Vec.new(), dfs_cur: 0, budget: JT_FN_BUDGET,
+    }
+    if !jt_mark_cfg(ro, mut st) || !jt_has_live_cond(st, cond_cands) { return empty }
+    if !jt_scan_operands(ro, mut st, cond_cands) { return empty }
+    st.reg_epoch = Vec.filled(nr, 0); st.reg_val = Vec.filled(nr, JtVal.Unknown)
+    st.slot_ver = Vec.filled(ns, 0); st.alias_epoch = Vec.filled(ns, 0)
+    st.alias_val = Vec.filled(ns, JtVal.Unknown)
+    let edge_start: Vec<u32> = Vec.new(); let edge_end: Vec<u32> = Vec.new()
+    let dead_entry: Vec<bool> = Vec.filled(nb, false)
+    let edges: Vec<JtEdge> = []; let anc_blk: Vec<u32> = []; let anc_edge: Vec<u32> = []
+    let base_facts: Vec<JtFact> = []; let facts: Vec<JtFact> = []; let step_w: Vec<u32> = []
+    let visited: Vec<u32> = []; let walk_w: Vec<u32> = []; let dfs_stack: Vec<u32> = []
+    for b in 0u64..nb {
+        if st.budget == 0 { break }
+        if !st.reachable[b] || dead_entry[b] || latch.get(b).len() > 0 { continue }
+        let ne = jt_edge_count(ro.f.blocks[b].term)
+        if ne == 0 { continue }
+        if ro.f.blocks[b].term is .Jump { .. } && st.uniq_pred[b] == JT_NONE { continue }
+        if !jt_spend(mut st, ne) { break }
+        let any_skippable = for ei in 0u64..ne {
+            let .Some(tid) = jt_edge_target(ro.f.blocks[b].term, ei) else { continue }
+            let .Some(sb) = tf_block_idx(ro.f, tid) else { continue }
+            if jt_can_start(ro, st, b, sb) { break true }
+        } else { false }
+        if !any_skippable { continue }
+        anc_blk.clear(); anc_edge.clear()
+        let ac = b
+        while anc_blk.len() + 1 < JT_MAX_ANCESTORS {
+            let up = st.uniq_pred[ac]
+            if up == JT_NONE || up == b.to_u32() || anc_blk.contains(up) { break }
+            anc_blk.push(up); anc_edge.push(st.uniq_edge[ac])
+            ac = up.to_u64()
+        }
+        // FactsOnly never adds facts, so leading non-conditional ancestors are no-ops.
+        while anc_blk.len() > 0 {
+            let oldest = anc_blk[anc_blk.len() - 1].to_u64()
+            if jt_term_is_cond(ro.f.blocks[oldest].term) { break }
+            let _ = anc_blk.pop() ?? 0; let _ = anc_edge.pop() ?? 0
+        }
+        if anc_blk.len() == 0 && !jt_term_is_cond(ro.f.blocks[b].term) { continue }
+        base_facts.clear()
+        let na = anc_blk.len()
+        let eval_ok = for k in 0u64..na {
+            let idx = na - 1 - k
+            let ab = anc_blk[idx].to_u64()
+            if !jt_eval_block(ro, mut st, ab, .FactsOnly, mut base_facts, mut step_w) { break false }
+            let atc = jt_capture_term_cond(ro, st, ab)
+            jt_apply_edge_fact(ro, ab, anc_edge[idx], atc, mut base_facts)
+        } else { true }
+        if !eval_ok || !jt_eval_block(ro, mut st, b, .FactsOnly, mut base_facts, mut step_w) { break }
+        let tc = jt_capture_term_cond(ro, st, b)
+        if base_facts.len() == 0 && tc is .None { continue }
+        let first_edge = edges.len().to_u32()
+        for ei in 0u64..ne {
+            if st.budget == 0 { break }
+            let .Some(tid) = jt_edge_target(ro.f.blocks[b].term, ei) else { continue }
+            let .Some(start_b) = tf_block_idx(ro.f, tid) else { continue }
+            if !jt_can_start(ro, st, b, start_b) { continue }
+            facts.clear()
+            for fc in base_facts { facts.push(fc) }
+            jt_apply_edge_fact(ro, b, ei.to_u32(), tc, mut facts)
+            if facts.len() == 0 { continue }
+            visited.clear(); walk_w.clear()
+            let cur = start_b
+            let used_inc = false
+            let steps: u64 = 0
+            while steps < JT_MAX_STEPS && st.budget > 0 {
+                let c32 = cur.to_u32()
+                if st.unsafe_skip[cur] || visited.contains(c32) { break }
+                if !jt_eval_block(ro, mut st, cur, .Skip, mut facts, mut step_w) { break }
+                let .Some((nid, orig)) = jt_resolve_next(ro, mut st, cur) else { break }
+                let .Some(nb_i) = tf_block_idx(ro.f, nid) else { break }
+                if st.is_header[nb_i] || nb_i == b || nb_i == start_b || visited.contains(nb_i.to_u32()) { break }
+                visited.push(c32)
+                for ws in step_w { jt_push_uniq(mut walk_w, ws) }
+                if orig is .Incoming { used_inc = true }
+                cur = nb_i
+                steps += 1
+            }
+            if !used_inc || cur == start_b { continue }
+            let all_dead = for ws in walk_w { if !jt_slot_dead_at(ro, mut st, ws, cur, mut dfs_stack) { break false } } else { true }
+            if all_dead {
+                let new_id = ro.f.blocks[cur].id
+                if new_id != tid {
+                    edges.push(JtEdge { edge_slot: ei.to_u32(), new_id })
+                    if st.preds[start_b] == 1 { dead_entry[start_b] = true }
+                }
+            }
+        }
+        let end_edge = edges.len().to_u32()
+        if end_edge > first_edge {
+            if edge_start.len() == 0 {
+                edge_start = Vec.filled(nb, 0); edge_end = Vec.filled(nb, 0)
+            }
+            edge_start[b] = first_edge; edge_end[b] = end_edge
+        }
+    }
+    if edges.len() == 0 { empty } else { JumpThreadPlan { active: true, edge_start, edge_end, edges } }
+}
+
+priv fn jt_take_edge(jt: JumpThreadPlan, mut cur: u64, end: u64, slot: u32, fallback: u32) -> u32 {
+    while cur < end && jt.edges[cur].edge_slot < slot { cur += 1 }
+    if cur < end && jt.edges[cur].edge_slot == slot {
+        let id = jt.edges[cur].new_id
+        cur += 1
+        id
+    } else { fallback }
+}
+
+priv fn jt_rewrite_term(jt: JumpThreadPlan, b: u64, term: BirTerminator) -> BirTerminator {
+    let cur = jt.edge_start[b].to_u64()
+    let end = jt.edge_end[b].to_u64()
+    match term {
+        .Jump { target } => .Jump { target: jt_take_edge(jt, mut cur, end, 0, target) }
+        .Branch { cond, then_bb, else_bb, weights } => {
+            let tb = jt_take_edge(jt, mut cur, end, 0, then_bb)
+            let eb = jt_take_edge(jt, mut cur, end, 1, else_bb)
+            .Branch { cond, then_bb: tb, else_bb: eb, weights }
+        }
+        .Switch { discr, discr_ty, cases, default_bb } => {
+            let db = jt_take_edge(jt, mut cur, end, 0, default_bb)
+            let out: Vec<BirSwitchCase> = Vec.with_capacity(cases.len())
+            for i in 0u64..cases.len() {
+                let arm = cases[i]
+                out.push(BirSwitchCase { case: arm.case, block: jt_take_edge(jt, mut cur, end, 1 + i.to_u32(), arm.block) })
+            }
+            .Switch { discr, discr_ty, cases: out, default_bb: db }
+        }
+        _ => term
+    }
+}

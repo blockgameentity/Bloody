@@ -1,0 +1,490 @@
+/// Computes direct instruction effects (for Pass 5) and Pass 2 call-graph kinds and provenance.
+namespace bawk2;
+
+// ─── Pass 2: Transitive Call-Graph SymKind + Provenance ──────────────────────
+
+priv fn merge_kind(cur: SymKind, incoming: SymKind, line: u32) -> SymKind fails { CompileError } {
+    if incoming is SymKind.Unknown { return cur }
+    if cur is SymKind.Unknown { return incoming }
+    if (cur is SymKind.Scalar && incoming is SymKind.Array) || (cur is SymKind.Array && incoming is SymKind.Scalar) {
+        fail CompileError { line, msg: "variable or parameter used as both scalar and array across call" }
+    }
+    cur
+}
+
+priv fn add_spec_read_effects(tag: u32, mut eff: u32, mut reads_nf_nr: bool, mut reads_rec: bool) {
+    if tag > 255u32 {
+        eff = eff | EFF_NEEDS_NF | EFF_READS_FS | EFF_MAY_TRAP
+        reads_nf_nr = true
+        reads_rec = true
+        return
+    }
+    match SpecialVar.from_u8_tag(tag.to_u8()) {
+        .Some(SpecialVar.Nf) => { eff = eff | EFF_NEEDS_NF; reads_rec = true },
+        .Some(SpecialVar.Nr) | .Some(SpecialVar.Fnr) => { reads_nf_nr = true },
+        .Some(SpecialVar.Fs) => { eff = eff | EFF_READS_FS },
+        .Some(_) => (),
+        .None => {
+            eff = eff | EFF_NEEDS_NF | EFF_READS_FS | EFF_MAY_TRAP
+            reads_nf_nr = true
+            reads_rec = true
+        },
+    }
+}
+
+priv fn add_spec_write_effects(tag: u32, mut eff: u32, mut wspec: u16) {
+    eff = eff | EFF_WRITES_SPECIAL
+    if tag > 255u32 {
+        wspec = 0xffffu16
+        eff = eff | EFF_WRITES_FIELD | EFF_REBUILDS_REC0 | EFF_MAY_CLOBBER_REC | EFF_CLOBBERS_COUNTERS | EFF_WRITES_RSTART | EFF_MAY_TRAP
+        return
+    }
+    match SpecialVar.from_u8_tag(tag.to_u8()) {
+        .Some(sv) => {
+            wspec = wspec | special_bit(sv)
+            match sv {
+                .Nf => { eff = eff | EFF_WRITES_FIELD | EFF_REBUILDS_REC0 | EFF_MAY_CLOBBER_REC | EFF_MAY_TRAP },
+                .Nr | .Fnr => { eff = eff | EFF_CLOBBERS_COUNTERS },
+                .Fs | .Rs | .Ofs | .Convfmt => { eff = eff | EFF_MAY_CLOBBER_REC },
+                _ => (),
+            }
+        },
+        .None => {
+            wspec = 0xffffu16
+            eff = eff | EFF_WRITES_FIELD | EFF_REBUILDS_REC0 | EFF_MAY_CLOBBER_REC | EFF_CLOBBERS_COUNTERS | EFF_WRITES_RSTART | EFF_MAY_TRAP
+        },
+    }
+}
+
+priv fn add_fld_write_effects(is_const: bool, slot: u32, mut eff: u32, mut max_f: u32, mut reads_rec: bool) {
+    eff = eff | EFF_WRITES_FIELD | EFF_MAY_CLOBBER_REC | EFF_REBUILDS_REC0
+    reads_rec = true
+    if !is_const {
+        eff = eff | EFF_DYNAMIC_FIELD | EFF_MAY_TRAP
+        max_f = std.u32.MAX
+    } else if slot > max_f && max_f != std.u32.MAX {
+        max_f = slot
+    }
+}
+
+priv fn compute_direct_effects(mut ctx: OptCtx, fi: u64) {
+    let eff: u32 = EFF_NONE
+    let max_f: u32 = 0u32
+    let wspec: u16 = 0u16
+    let reads_nf_nr: bool = false
+    let reads_rec: bool = false
+    let n: u64 = ctx.funcs[fi].insts.len()
+    for i in 0..n {
+        let ins: IrInst = ctx.funcs[fi].insts[i]
+        match ins.kind {
+            .DivModF | .PowF => { eff = eff | EFF_MAY_TRAP },
+            .LdSpec => add_spec_read_effects(ins.a, mut eff, mut reads_nf_nr, mut reads_rec),
+            .StSpec => add_spec_write_effects(ins.dst, mut eff, mut wspec),
+            .LdFldV | .LdFldNum => {
+                reads_rec = true
+                if (ins.flags & 1u8) != 0u8 {
+                    if ins.a == 0u32 { eff = eff | EFF_READS_REC0 }
+                    else if ins.a > max_f { max_f = ins.a }
+                } else {
+                    eff = eff | EFF_DYNAMIC_FIELD | EFF_READS_REC0 | EFF_MAY_TRAP
+                    max_f = std.u32.MAX
+                }
+            },
+            .CmpFieldNum => {
+                reads_rec = true
+                if (ins.flags & 0x10u8) != 0u8 {
+                    if ins.a == 0u32 { eff = eff | EFF_READS_REC0 }
+                    else if ins.a > max_f { max_f = ins.a }
+                } else {
+                    eff = eff | EFF_DYNAMIC_FIELD | EFF_READS_REC0 | EFF_MAY_TRAP
+                    max_f = std.u32.MAX
+                }
+            },
+            .StFld => add_fld_write_effects((ins.flags & 1u8) != 0u8, ins.dst, mut eff, mut max_f, mut reads_rec),
+            .IncFld => add_fld_write_effects((ins.flags & 0x10u8) != 0u8, ins.a, mut eff, mut max_f, mut reads_rec),
+            .StG => { eff = eff | EFF_WRITES_GLOBAL },
+            .ArrLd => { eff = eff | EFF_VIVIFIES_ARR | EFF_WRITES_GLOBAL },
+            .ArrSt | .ArrAdd | .ArrDel | .ArrDelAll => { eff = eff | EFF_WRITES_GLOBAL },
+            .SubOp => {
+                eff = eff | EFF_SUB_GSUB | EFF_MAY_TRAP
+                let sm: IrSubMeta = ctx.sub_metas[ins.a.to_u64()]
+                if sm.tgt_kind == TGT_FLD_CONST || sm.tgt_kind == TGT_FLD_IREG {
+                    add_fld_write_effects(sm.tgt_kind == TGT_FLD_CONST, sm.tgt_slot, mut eff, mut max_f, mut reads_rec)
+                    if sm.tgt_kind == TGT_FLD_CONST && sm.tgt_slot == 0u32 {
+                        eff = eff | EFF_IMPLICIT_REC_TARGET | EFF_READS_REC0
+                    }
+                } else if sm.tgt_kind == TGT_GLOBAL_V {
+                    eff = eff | EFF_WRITES_GLOBAL
+                } else if sm.tgt_kind == TGT_ARR_ELEM {
+                    eff = eff | EFF_VIVIFIES_ARR | EFF_WRITES_GLOBAL
+                } else if sm.tgt_kind == TGT_SPECIAL {
+                    eff = eff | EFF_MAY_CLOBBER_REC
+                    add_spec_read_effects(sm.tgt_slot, mut eff, mut reads_nf_nr, mut reads_rec)
+                    add_spec_write_effects(sm.tgt_slot, mut eff, mut wspec)
+                }
+            },
+            .PrintRec => {
+                eff = eff | EFF_IO | EFF_READS_REC0 | EFF_IMPLICIT_REC_TARGET
+                reads_rec = true
+                if (ins.flags & 0x0fu8) != RedirKind.None.bytecode_tag() {
+                    eff = eff | EFF_SAFE_FORBIDDEN
+                }
+            },
+            .PrintArgs | .PrintFmt => {
+                eff = eff | EFF_IO
+                if (ins.flags & 0x0fu8) != RedirKind.None.bytecode_tag() {
+                    eff = eff | EFF_SAFE_FORBIDDEN
+                }
+            },
+            .Getline => {
+                eff = eff | EFF_GETLINE | EFF_IO | EFF_MAY_CLOBBER_REC
+                let gm: IrGetlineMeta = ctx.getline_metas[ins.a.to_u64()]
+                let has_tgt: bool = false
+                match gm.mode {
+                    .Plain => { eff = eff | EFF_CLOBBERS_COUNTERS | EFF_WRITES_FIELD | EFF_IMPLICIT_REC_TARGET },
+                    .IntoVar => { eff = eff | EFF_CLOBBERS_COUNTERS; has_tgt = true },
+                    .FromFile | .FromPipe => { eff = eff | EFF_SAFE_FORBIDDEN | EFF_WRITES_FIELD | EFF_IMPLICIT_REC_TARGET },
+                    .IntoVarFile | .IntoVarPipe => { eff = eff | EFF_SAFE_FORBIDDEN; has_tgt = true },
+                }
+                if has_tgt {
+                    if gm.tgt_kind == TGT_FLD_CONST || gm.tgt_kind == TGT_FLD_IREG {
+                        add_fld_write_effects(gm.tgt_kind == TGT_FLD_CONST, gm.tgt_slot, mut eff, mut max_f, mut reads_rec)
+                    } else if gm.tgt_kind == TGT_GLOBAL_V || gm.tgt_kind == TGT_ARR_ELEM {
+                        eff = eff | EFF_WRITES_GLOBAL
+                    } else if gm.tgt_kind == TGT_SPECIAL {
+                        add_spec_write_effects(gm.tgt_slot, mut eff, mut wspec)
+                    }
+                }
+            },
+            .NextRec => { eff = eff | EFF_NEXT },
+            .NextFile => { eff = eff | EFF_NEXTFILE | EFF_MAY_CLOBBER_REC | EFF_CLOBBERS_COUNTERS },
+            .ExitProg => {
+                if ins.flags != 0u8 { eff = eff | EFF_EXIT }
+            },
+            .MatchConst | .MatchDyn => {
+                if ins.kind is IrKind.MatchDyn { eff = eff | EFF_MAY_TRAP }
+            },
+            .CallBuiltin => {
+                match BuiltinFn.from_u8_tag(ins.flags) {
+                    .Some(BuiltinFn.Match) => {
+                        eff = eff | EFF_WRITES_RSTART | EFF_WRITES_SPECIAL | EFF_MAY_TRAP
+                        wspec = wspec | special_bit(SpecialVar.Rstart) | special_bit(SpecialVar.Rlength)
+                    },
+                    .Some(BuiltinFn.Split) => {
+                        eff = eff | EFF_SPLIT_DEST | EFF_READS_FS | EFF_MAY_TRAP | EFF_WRITES_GLOBAL
+                    },
+                    .Some(BuiltinFn.System) => { eff = eff | EFF_IO | EFF_SAFE_FORBIDDEN | EFF_MAY_TRAP },
+                    .Some(BuiltinFn.Close) | .Some(BuiltinFn.Fflush) => { eff = eff | EFF_IO },
+                    .Some(BuiltinFn.Rand) | .Some(BuiltinFn.Srand) => { eff = eff | EFF_USES_RAND },
+                    .Some(BuiltinFn.Length) => {
+                        if ctx.arg_lists[ins.a.to_u64()].regs.len() == 0 {
+                            eff = eff | EFF_READS_REC0 | EFF_IMPLICIT_REC_TARGET
+                            reads_rec = true
+                        }
+                    },
+                    .Some(BuiltinFn.Sprintf) | .Some(BuiltinFn.Log) | .Some(BuiltinFn.Sqrt) => {
+                        eff = eff | EFF_MAY_TRAP
+                    },
+                    _ => (),
+                }
+            },
+            _ => (),
+        }
+    }
+    ctx.funcs[fi].effects = EffectMask { bits: eff }
+    ctx.funcs[fi].max_field = max_f
+    ctx.funcs[fi].writes_specials = wspec
+    ctx.funcs[fi].reads_nr_fnr = reads_nf_nr
+    ctx.funcs[fi].reads_rec = reads_rec
+}
+
+priv fn pass2_callgraph_and_kinds(mut ctx: OptCtx) fails { CompileError } {
+    let nf: u64 = ctx.funcs.len()
+
+    // Build call-graph reachability for user functions (detect recursion).
+    let nu: u64 = if nf > FN_USER_BASE.to_u64() { nf - FN_USER_BASE.to_u64() } else { 0 }
+    ctx.fn_is_rec = Vec.filled<bool>(nu, false)
+    if nu > 0 {
+        if nu <= 256 {
+            let reach: Vec<bool> = Vec.filled<bool>(nu * nu, false)
+            for u in 0..nu {
+                let fi: u64 = FN_USER_BASE.to_u64() + u
+                for i in 0..ctx.funcs[fi].insts.len() {
+                    let ins: IrInst = ctx.funcs[fi].insts[i]
+                    if ins.kind is IrKind.CallFn {
+                        let callee: u64 = ins.a.to_u64()
+                        reach[u * nu + callee] = true
+                    }
+                }
+            }
+            for k in 0..nu {
+                for i in 0..nu {
+                    if !reach[i * nu + k] { continue }
+                    for j in 0..nu {
+                        if reach[k * nu + j] { reach[i * nu + j] = true }
+                    }
+                }
+            }
+            for u in 0..nu {
+                ctx.fn_is_rec[u] = reach[u * nu + u]
+            }
+        } else {
+            for u in 0..nu { ctx.fn_is_rec[u] = true }
+        }
+    }
+
+    // Fixpoint: SymKind propagation. Direct and transitive effects (with fail-closed widening)
+    // are computed once in Pass 5 after inlining and DCE.
+    let kind_changed: bool = true
+    let iter: u64 = 0
+    while kind_changed && iter < 64 {
+        kind_changed = false
+        iter += 1
+        for fi in 0..nf {
+            if !ctx.funcs[fi].active { continue }
+            for i in 0..ctx.funcs[fi].insts.len() {
+                let ins: IrInst = ctx.funcs[fi].insts[i]
+                if !(ins.kind is IrKind.CallFn) { continue }
+                let callee_u: u64 = ins.a.to_u64()
+                let cfi: u64 = FN_USER_BASE.to_u64() + callee_u
+                // Propagate SymKind between actual args and formal params.
+                let mid: u64 = ins.b.to_u64()
+                let argc: u64 = ctx.call_metas[mid].args.len()
+                let np: u64 = ctx.funcs[cfi].n_params.to_u64()
+                let bound: u64 = if argc < np { argc } else { np }
+                for p in 0..bound {
+                    let arg: IrCallArg = ctx.call_metas[mid].args[p]
+                    let pk: SymKind = ctx.funcs[cfi].local_kinds[p]
+                    let ak: SymKind = if arg.arg_kind == ARG_KIND_ARGV || arg.arg_kind == ARG_KIND_ENVIRON {
+                        SymKind.Array
+                    } else if arg.arg_kind == ARG_KIND_GLOBAL {
+                        ctx.global_kinds[arg.slot.to_u64()]
+                    } else if arg.arg_kind == ARG_KIND_LOCAL {
+                        ctx.funcs[fi].local_kinds[arg.slot.to_u64()]
+                    } else {
+                        SymKind.Scalar
+                    }
+                    let merged: SymKind = merge_kind(pk, ak, ins.line)?
+                    if !(merged == pk) {
+                        ctx.funcs[cfi].local_kinds[p] = merged
+                        kind_changed = true
+                    }
+                    if arg.arg_kind == ARG_KIND_GLOBAL && !(merged == ak) {
+                        ctx.global_kinds[arg.slot.to_u64()] = merged
+                        kind_changed = true
+                    } else if arg.arg_kind == ARG_KIND_LOCAL && !(merged == ak) {
+                        ctx.funcs[fi].local_kinds[arg.slot.to_u64()] = merged
+                        kind_changed = true
+                    }
+                }
+            }
+        }
+    }
+    if kind_changed {
+        mark_unconverged_array_aliases(mut ctx)
+    } else {
+        ctx.sym_local_off = []
+        ctx.sym_may_be_arr = []
+    }
+
+    // Resolve `ArrLen` with uncertain bit `4` if symbol resolved to Scalar or Array.
+    for fi in 0..nf {
+        pass2_resolve_arr_len_func(mut ctx, fi)?
+    }
+
+    // Assign compact array slot indices for global arrays.
+    let ng: u64 = ctx.global_names.len()
+    for g in 0..ng {
+        if ctx.global_kinds[g] is SymKind.Array {
+            ctx.global_arr_slot[g] = ctx.n_global_arr
+            ctx.n_global_arr += 1u32
+        }
+    }
+}
+
+priv fn uf_find(mut parent: Vec<u64>, x: u64) -> u64 {
+    let r: u64 = x
+    while parent[r] != r {
+        let p: u64 = parent[r]
+        let gp: u64 = parent[p]
+        parent[r] = gp
+        r = gp
+    }
+    r
+}
+
+/// When `pass2_callgraph_and_kinds` stops at its 64-iteration cap while `SymKind` is still
+/// propagating, mark every symbol connected via bare call-argument edges to any `SymKind.Array`
+/// (or `ARGV`/`ENVIRON`) so `pass2b_snapshot_scalar_args` does not emit an eager `LdL`/`LdG`
+/// snapshot that prematurely commits an uncommitted local to `LocalSlot.Scalar` before a
+/// deeper callee promotes its root to an array.
+priv fn mark_unconverged_array_aliases(mut ctx: OptCtx) {
+    let nf: u64 = ctx.funcs.len()
+    let ng: u64 = ctx.global_kinds.len()
+    let local_off: Vec<u64> = Vec.with_capacity(nf)
+    let total: u64 = ng
+    for fi in 0..nf {
+        local_off.push(total)
+        total += ctx.funcs[fi].local_kinds.len()
+    }
+    let parent: Vec<u64> = Vec.with_capacity(total)
+    for i in 0..total { parent.push(i) }
+    let has_arr: Vec<bool> = Vec.filled<bool>(total, false)
+    for g in 0..ng {
+        if ctx.global_kinds[g] is SymKind.Array { has_arr[g] = true }
+    }
+    for fi in 0..nf {
+        let base: u64 = local_off[fi]
+        for l in 0..ctx.funcs[fi].local_kinds.len() {
+            if ctx.funcs[fi].local_kinds[l] is SymKind.Array { has_arr[base + l] = true }
+        }
+    }
+    for fi in 0..nf {
+        if !ctx.funcs[fi].active { continue }
+        let base: u64 = local_off[fi]
+        for i in 0..ctx.funcs[fi].insts.len() {
+            let ins: IrInst = ctx.funcs[fi].insts[i]
+            if !(ins.kind is IrKind.CallFn) { continue }
+            let cfi: u64 = FN_USER_BASE.to_u64() + ins.a.to_u64()
+            let cbase: u64 = local_off[cfi]
+            let mid: u64 = ins.b.to_u64()
+            let argc: u64 = ctx.call_metas[mid].args.len()
+            let np: u64 = ctx.funcs[cfi].n_params.to_u64()
+            let bound: u64 = if argc < np { argc } else { np }
+            for p in 0..bound {
+                let arg: IrCallArg = ctx.call_metas[mid].args[p]
+                let rf: u64 = uf_find(mut parent, cbase + p)
+                if arg.arg_kind == ARG_KIND_ARGV || arg.arg_kind == ARG_KIND_ENVIRON {
+                    has_arr[rf] = true
+                } else if arg.arg_kind == ARG_KIND_GLOBAL || arg.arg_kind == ARG_KIND_LOCAL {
+                    let an: u64 = if arg.arg_kind == ARG_KIND_GLOBAL {
+                        arg.slot.to_u64()
+                    } else {
+                        base + arg.slot.to_u64()
+                    }
+                    let ra: u64 = uf_find(mut parent, an)
+                    if ra != rf {
+                        if has_arr[ra] { has_arr[rf] = true }
+                        parent[ra] = rf
+                    }
+                }
+            }
+        }
+    }
+    let may: Vec<bool> = Vec.with_capacity(total)
+    for i in 0..total { may.push(has_arr[uf_find(mut parent, i)]) }
+    ctx.sym_local_off = move local_off
+    ctx.sym_may_be_arr = move may
+}
+
+/// Resolves uncertain `ArrLen` instructions (flag bit `4`) in `fi` once symbol kinds are fixed.
+priv fn pass2_resolve_arr_len_func(mut ctx: OptCtx, fi: u64) fails { CompileError } {
+    if !ctx.funcs[fi].active { return }
+    let out: Vec<IrInst> = []
+    for i in 0..ctx.funcs[fi].insts.len() {
+        let ins = ctx.funcs[fi].insts[i]
+        if ins.kind is .ArrLen && (ins.flags & 4) != 0 {
+            let ak = ins.flags & 3
+            if ak == ARR_KIND_GLOBAL || ak == ARR_KIND_LOCAL {
+                let sk = if ak == ARR_KIND_GLOBAL {
+                    ctx.global_kinds[ins.a.to_u64()]
+                } else {
+                    ctx.funcs[fi].local_kinds[ins.a.to_u64()]
+                }
+                if sk is .Scalar {
+                    let load_op = if ak == ARR_KIND_GLOBAL { IrKind.LdG } else { IrKind.LdL }
+                    let lv = fresh_v(mut ctx.funcs[fi], AwkType { bits: AWK_TY_ANY })
+                    out.push(mk_ir(load_op, BANK_V, lv, ins.a, 0, ins.line))
+                    let al = push_arg_list(mut ctx, [lv], ins.line)?
+                    let rv = fresh_v(mut ctx.funcs[fi], AwkType { bits: AWK_TY_INT })
+                    let tag = BuiltinFn.Length.bytecode_tag()
+                    out.push(mk_ir(.CallBuiltin, tag, rv, al, 0, ins.line))
+                    out.push(mk_ir(.V2I, 0, ins.dst, rv, 0, ins.line))
+                    continue
+                }
+                if sk is .Array {
+                    out.push(mk_ir(.ArrLen, ak, ins.dst, ins.a, 0, ins.line))
+                    continue
+                }
+            } else {
+                out.push(mk_ir(.ArrLen, ak, ins.dst, ins.a, 0, ins.line))
+                continue
+            }
+        }
+        out.push(ins)
+    }
+    ctx.funcs[fi].insts = move out
+}
+
+priv fn pass2b_snapshot_scalar_args_func(mut ctx: OptCtx, fi: u64) {
+    if !ctx.funcs[fi].active { return }
+    let drop_v: Vec<u32> = []
+    let peek_v: Vec<u32> = []
+    for i in 0..ctx.funcs[fi].insts.len() {
+        let ins: IrInst = ctx.funcs[fi].insts[i]
+        if !(ins.kind is IrKind.CallFn) { continue }
+        let cfi: u64 = FN_USER_BASE.to_u64() + ins.a.to_u64()
+        let callee_np: u64 = ctx.funcs[cfi].n_params.to_u64()
+        let mid: u64 = ins.b.to_u64()
+        let argc: u64 = ctx.call_metas[mid].args.len()
+        for k in 0..argc {
+            let ca: IrCallArg = ctx.call_metas[mid].args[k]
+            if ca.snap == OPT_U32_SENTINEL { continue }
+            if !(ca.arg_kind == ARG_KIND_GLOBAL || ca.arg_kind == ARG_KIND_LOCAL) { continue }
+            let is_global: bool = ca.arg_kind == ARG_KIND_GLOBAL
+            let kind: SymKind = if is_global {
+                ctx.global_kinds[ca.slot.to_u64()]
+            } else {
+                ctx.funcs[fi].local_kinds[ca.slot.to_u64()]
+            }
+            // Globals split statically into scalar vs array storage and cannot promote at runtime,
+            // so eager `LdG` snapshots never commit an uncommitted array root. Unconverged locals
+            // that may reach an array keep `ARG_KIND_LOCAL` and use a non-committing `OPT_LDL_PEEK`
+            // snapshot when a later argument runs and the callee actually binds the parameter.
+            let may_be_arr: bool = !is_global
+                && ctx.sym_may_be_arr.len() > 0
+                && ctx.sym_may_be_arr[ctx.sym_local_off[fi] + ca.slot.to_u64()]
+            if kind is SymKind.Scalar && !may_be_arr {
+                ctx.call_metas[mid].args[k].arg_kind = ARG_KIND_VREG
+                ctx.call_metas[mid].args[k].slot = ca.snap
+                ctx.call_metas[mid].args[k].snap = OPT_U32_SENTINEL
+            } else if kind is SymKind.Scalar && k + 1 < argc && k < callee_np {
+                peek_v.push(ca.snap)
+            } else {
+                drop_v.push(ca.snap)
+                ctx.call_metas[mid].args[k].snap = OPT_U32_SENTINEL
+            }
+        }
+    }
+    if peek_v.len() > 0 {
+        let peek_mask: Vec<bool> = Vec.filled<bool>(ctx.funcs[fi].n_v.to_u64(), false)
+        for j in 0..peek_v.len() { peek_mask[peek_v[j].to_u64()] = true }
+        for i in 0..ctx.funcs[fi].insts.len() {
+            let ins: IrInst = ctx.funcs[fi].insts[i]
+            if ins.kind is IrKind.LdL && ins.flags == BANK_V && peek_mask[ins.dst.to_u64()] {
+                ctx.funcs[fi].insts[i].flags = BANK_V | OPT_LDL_PEEK
+            }
+        }
+    }
+    if drop_v.len() > 0 {
+        let drop_mask: Vec<bool> = Vec.filled<bool>(ctx.funcs[fi].n_v.to_u64(), false)
+        for j in 0..drop_v.len() {
+            drop_mask[drop_v[j].to_u64()] = true
+        }
+        let out: Vec<IrInst> = []
+        for i in 0..ctx.funcs[fi].insts.len() {
+            let ins: IrInst = ctx.funcs[fi].insts[i]
+            let drop: bool = (ins.kind is IrKind.LdL || ins.kind is IrKind.LdG)
+                && ins.flags == BANK_V
+                && drop_mask[ins.dst.to_u64()]
+            if !drop { out.push(ins) }
+        }
+        ctx.funcs[fi].insts = move out
+    }
+}
+
+priv fn pass2b_snapshot_scalar_args(mut ctx: OptCtx) {
+    for fi in 0..ctx.funcs.len() {
+        pass2b_snapshot_scalar_args_func(mut ctx, fi)
+    }
+}

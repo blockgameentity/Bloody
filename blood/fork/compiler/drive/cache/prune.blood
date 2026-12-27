@@ -1,0 +1,1528 @@
+/// Host cache cooldown locking, pruning policy, and `blood cache prune` entry point.
+namespace blood.drive;
+
+priv fn hc_cooldown_active(stamp_ns: i64, now_ns: i64, cooldown_ns: i64) -> bool {
+    if cooldown_ns <= 0i64 || stamp_ns > now_ns { return false }
+    stamp_ns > hc_sub_ns_sat(now_ns, cooldown_ns)
+}
+
+priv fn hc_lock_leaf_ok(lock_leaf: str) -> bool {
+    lock_leaf != ""
+        && lock_leaf != "."
+        && lock_leaf != ".."
+        && !hc_has_nul(lock_leaf)
+        && !lock_leaf.contains("/")
+        && !lock_leaf.contains("\\")
+}
+
+priv fn hc_lock_cooldown_fresh(ldir_raw: i32, leaf_raw: [u8], now_ns: i64, cooldown_ns: i64) -> bool needs { std.os.Libc } {
+    if cooldown_ns <= 0i64 || ldir_raw < 0i32 { return false }
+    let ldir = std.os.DirFd.from_raw(ldir_raw)
+    defer { let _: i32 = std.os.DirFd.into_raw(move ldir) }
+    let pre = try {
+        Option<std.sys.CStat>.Some(ldir.fstatat_bytes(leaf_raw, std.os.AT_SYMLINK_NOFOLLOW)?)
+    } catch {
+        std.os.Errno { .. } => Option<std.sys.CStat>.None
+    }
+    if pre is .Some(st) {
+        let meta = std.sys.stat_meta(st)
+        return (meta.kind is std.sys.FileKind.File) && meta.len > 0u64 && hc_cooldown_active(hc_mtime_ns(st), now_ns, cooldown_ns)
+    }
+    false
+}
+
+priv fn hc_open_lock_file(ldir_raw: i32, leaf_raw: [u8]) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let ldir = std.os.DirFd.from_raw(ldir_raw)
+    defer { let _: i32 = std.os.DirFd.into_raw(move ldir) }
+    ldir.open_at_bytes(leaf_raw, std.os.O_RDWR | std.os.O_CREAT | std.os.O_NONBLOCK | std.os.o_nofollow(), 0o600u32)?
+}
+
+/// Maps read-only or permission-denied lock-open errors to `HostCacheError`, returning `None` for
+/// other errnos (such as `ELOOP`, `ENOENT`, or `EAGAIN`) that callers treat as unavailable/busy.
+priv fn hc_lock_open_errno(lock_path: str, code: i32) -> Option<HostCacheError> {
+    if !blood.drive_core.store_readonly_errno(code) { return .None }
+    let why: str = if code == std.os.EACCES {
+        "permission denied opening cache lock"
+    } else if code == std.os.EROFS {
+        "cannot open cache lock on read-only file system"
+    } else {
+        let msg = std.os.Errno.message(std.os.Errno { code })
+        "cannot open cache lock ($msg)"
+    }
+    .Some(HostCacheError { path: lock_path.clone(), code, why })
+}
+
+/// Opens `lock_leaf` under `ldir_raw` with `O_NOFOLLOW` (creating a regular lock file when
+/// absent) and verifies it is a regular file, WITHOUT acquiring `flock` yet.
+/// Fails `HostCacheError` on read-only or permission-denied opens (`EACCES`, `EROFS`, `EPERM`);
+/// returns `None` on other open errors, symlinks, or non-regular leaves.
+priv fn hc_lock_open_unlocked(
+    ldir_raw: i32,
+    lock_leaf: str,
+    lock_path: str,
+) -> Option<std.os.Fd> needs { std.os.Libc } fails { HostCacheError } {
+    if ldir_raw < 0i32 || !hc_lock_leaf_ok(lock_leaf) { return Option<std.os.Fd>.None }
+    let leaf_raw = std.bytes.of_str(lock_leaf)
+    let lock = try { hc_open_lock_file(ldir_raw, leaf_raw.view_of())? } catch {
+        std.os.Errno { code } => {
+            if hc_lock_open_errno(lock_path, code) is .Some(err) { fail err }
+            return Option<std.os.Fd>.None
+        }
+    }
+    let lst_opt = try {
+        Option<std.sys.CStat>.Some(lock.borrow().fstat()?)
+    } catch {
+        std.os.Errno { .. } => Option<std.sys.CStat>.None
+    }
+    let .Some(lst) = lst_opt else {
+        std.os.close_quiet(move lock)
+        return Option<std.os.Fd>.None
+    }
+    if !(std.sys.stat_meta(lst).kind is std.sys.FileKind.File) {
+        std.os.close_quiet(move lock)
+        return Option<std.os.Fd>.None
+    }
+    Option<std.os.Fd>.Some(move lock)
+}
+
+/// [[hc_lock_open_unlocked]] taking ownership of the raw descriptor as `i32`.
+priv fn hc_lock_open_unlocked_raw(
+    ldir_raw: i32,
+    lock_leaf: str,
+    lock_path: str,
+) -> i32 needs { std.os.Libc } fails { HostCacheError } {
+    match hc_lock_open_unlocked(ldir_raw, lock_leaf, lock_path)? {
+        Option.Some(fd) => std.os.into_raw(move fd),
+        Option.None => HC_FD_NONE
+    }
+}
+
+/// Acquires an exclusive advisory lock via `std.sys.Fs.lock` on an already-open raw descriptor,
+/// borrowing it.
+priv fn hc_lock_raw_try(
+    raw: i32,
+    non_blocking_lock: bool,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if raw < 0i32 { return false }
+    let lock = std.os.from_raw(raw)
+    defer { let _: i32 = std.os.into_raw(move lock) }
+    let mode = if non_blocking_lock { std.os.FlockMode.ExclusiveNonBlocking } else { std.os.FlockMode.Exclusive }
+    (try hc_fs_lock(lock, mode)).is_ok()
+}
+
+/// Opens `lock_leaf` under `ldir_raw` with `O_NOFOLLOW` (creating a regular lock file when
+/// absent), verifies it is a regular file, and acquires an exclusive advisory lock.
+/// Fails `HostCacheError` on read-only or permission-denied opens (`EACCES`, `EROFS`, `EPERM`);
+/// returns `None` on other open errors, symlinks, non-regular leaves, or busy locks.
+priv fn hc_lock_open_exclusive(
+    ldir_raw: i32,
+    lock_leaf: str,
+    lock_path: str,
+    non_blocking_lock: bool,
+) -> Option<std.os.Fd> needs { std.os.Libc, std.sys.Fs } fails { HostCacheError } {
+    let raw = hc_lock_open_unlocked_raw(ldir_raw, lock_leaf, lock_path)?
+    if raw < 0i32 { return Option<std.os.Fd>.None }
+    if !hc_lock_raw_try(raw, non_blocking_lock) {
+        std.os.close_quiet(std.os.from_raw(raw))
+        return Option<std.os.Fd>.None
+    }
+    Option<std.os.Fd>.Some(std.os.from_raw(raw))
+}
+
+@derive(Copy, std.Eq)
+priv enum OverlapGrammar { Hex64Pkg, ThinLto }
+
+priv fn root_matches_overlap_grammar(root: HostCacheRoot, grammar: OverlapGrammar) -> bool {
+    match grammar {
+        .Hex64Pkg => root_allows_hex64_dir(root)
+        .ThinLto => root.allow_k2_std
+    }
+}
+
+/// Seeds `overlaps` from one excluded root (an excluded 64-hex directory root such as the active
+/// package cache, `dev-provider`, or `v1/run`, or the excluded `<BLOOD_OBJ_CACHE>/thinlto` child).
+/// The caller pre-fills `overlaps` from the matching root allow flag; open matching roots still
+/// unflagged are matched lexically or via OS aliases and, when one remains unflagged, physically
+/// via the excluded root's directory identity.
+priv fn hc_seed_one_overlap(
+    roots: view Vec<HostCacheRoot>,
+    open_fds: view Vec<i32>,
+    ldir_raw: i32,
+    excl_raw: str,
+    grammar: OverlapGrammar,
+    mut ctx: HcSafeRootCtx,
+    mut overlaps: Vec<bool>,
+) -> Option<std.sys.FileId> needs { std.os.Libc, std.sys.Fs } {
+    if excl_raw == "" || hc_has_nul(excl_raw) { return Option<std.sys.FileId>.None }
+    hc_ctx_ensure_resolved_env(mut ctx)
+    if hc_normalize_pkg_override(excl_raw, ctx.env) is .Some(excl_norm) {
+        if ctx.env.flavor is std.path.PathFlavor.Posix {
+            for ri in 0u64..roots.len() {
+                if root_matches_overlap_grammar(roots[ri], grammar) && !overlaps[ri] {
+                    hc_probe_aliases_for_pair(mut ctx, roots[ri].path, excl_norm)
+                }
+            }
+        }
+        let aliases = hc_ctx_aliases(ctx)
+        for ri in 0u64..roots.len() {
+            if root_matches_overlap_grammar(roots[ri], grammar) && !overlaps[ri] {
+                if hc_path_eq_aliased(ctx.env, roots[ri].path, excl_norm, aliases) {
+                    overlaps[ri] = true
+                }
+            }
+        }
+    }
+    for ri in 0u64..roots.len() {
+        if root_matches_overlap_grammar(roots[ri], grammar) && !overlaps[ri] && hc_slot_raw_fd(open_fds[ri], ldir_raw) >= 0i32 {
+            return hc_probe_dir_id(excl_raw)
+        }
+    }
+    Option<std.sys.FileId>.None
+}
+
+priv struct HcExcludedOverlapIds {
+    pkg: Vec<std.sys.FileId> = []
+    thinlto: Option<std.sys.FileId> = Option.None
+}
+
+/// Seeds per-root 64-hex and `thinlto` overlap flags from the matching root allow flags and any
+/// excluded 64-hex roots and `<BLOOD_OBJ_CACHE>/thinlto` override (`.Auto` scope), returning each
+/// excluded root's physical identity only when an open matching root still needs a physical
+/// comparison.
+priv fn hc_seed_excluded_overlaps(
+    roots: view Vec<HostCacheRoot>,
+    open_fds: view Vec<i32>,
+    ldir_raw: i32,
+    excluded_hex64: view Vec<str>,
+    excluded_thinlto_root: Option<str>,
+    mut ctx: HcSafeRootCtx,
+    mut overlaps_pkgs: Vec<bool>,
+    mut overlaps_thinlto: Vec<bool>,
+) -> HcExcludedOverlapIds needs { std.os.Libc, std.sys.Fs } {
+    for ri in 0u64..roots.len() {
+        overlaps_pkgs[ri] = roots[ri].allow_pkgs
+        overlaps_thinlto[ri] = roots[ri].allow_thinlto
+    }
+    let pkg: Vec<std.sys.FileId> = []
+    for i in 0u64..excluded_hex64.len() {
+        if hc_seed_one_overlap(roots, open_fds, ldir_raw, excluded_hex64[i], .Hex64Pkg, mut ctx, mut overlaps_pkgs) is .Some(id) {
+            ws_push_unique_id(mut pkg, id)
+        }
+    }
+    let thinlto = match excluded_thinlto_root {
+        .Some(t) => hc_seed_one_overlap(roots, open_fds, ldir_raw, t, .ThinLto, mut ctx, mut overlaps_thinlto)
+        .None => Option<std.sys.FileId>.None
+    }
+    HcExcludedOverlapIds { pkg, thinlto }
+}
+
+/// Prune eligible `v1/tmp/stale-*` entries, then (when still over `max_bytes`) oldest-used
+/// (`max(atime, mtime)` for files, `mtime` for dirs) entries down to the 85% low-water mark.
+/// When `!dry_run`, requires `lock_target` = `Some((lock_dir, lock_leaf))`, opens `lock_dir` via
+/// `hc_open_safe_root_raw` (`O_NOFOLLOW | O_DIRECTORY` at and below its anchor), opens `lock_leaf`
+/// with `O_RDWR | O_CREAT | O_NONBLOCK | O_NOFOLLOW`, verifies it is a regular file, serializes
+/// via `flock`, and honors `cooldown_ns` using a 1-byte stamp so newly created empty lock
+/// files never suppress the first pass. Refuses to prune unlocked (`skipped_busy: true`).
+/// Missing (`ENOENT`) roots are skipped; unsafe, symlinked, or unreadable roots fail `HostCacheError`.
+priv fn hc_prune_roots_with_ctx(
+    roots: view Vec<HostCacheRoot>,
+    excluded_hex64: view Vec<str>,
+    excluded_thinlto_root: Option<str>,
+    max_bytes: u64,
+    grace_ns: i64,
+    now_ns: i64,
+    dry_run: bool,
+    lock_target: Option<(str, str)>,
+    pinned_lock_raw: i32,
+    non_blocking_lock: bool,
+    cooldown_ns: i64,
+    ws_cfg: Option<WsPruneConfig>,
+    mut ctx: HcSafeRootCtx,
+) -> HostCachePruneReport needs { std.os.Libc, std.sys.Fs } fails { HostCacheError } {
+    if roots.len() == 0u64 && ws_cfg is .None { return HostCachePruneReport {} }
+    let no_ancestor_guard: HcAncestorGuard = HcAncestorGuard.None
+    let has_lock_target: bool = false
+    let lock_dir: str = ""
+    let lock_leaf: str = ""
+    match lock_target {
+        .Some((ld, ll)) => {
+            has_lock_target = true
+            lock_dir = ld
+            lock_leaf = ll
+        }
+        .None => ()
+    }
+    let ldir_raw: i32 = pinned_lock_raw
+    let ldir_owned: bool = false
+    let lock_dir_missing: bool = false
+    defer {
+        if ldir_owned && ldir_raw >= 0i32 {
+            std.os.DirFd.close_quiet(std.os.DirFd.from_raw(ldir_raw))
+        }
+    }
+    // On the cooldown fast path, check the lock stamp before opening any remaining cache roots.
+    if !dry_run && cooldown_ns > 0i64 && has_lock_target && hc_lock_leaf_ok(lock_leaf) {
+        if ldir_raw < 0i32 {
+            let opened = hc_open_safe_root_raw(lock_dir, mut ctx)?
+            if opened >= 0i32 {
+                ldir_raw = opened
+                ldir_owned = true
+            } else {
+                lock_dir_missing = true
+            }
+        }
+        if ldir_raw >= 0i32 {
+            let fast_leaf = std.bytes.of_str(lock_leaf)
+            if hc_lock_cooldown_fresh(ldir_raw, fast_leaf.view_of(), now_ns, cooldown_ns) {
+                return HostCachePruneReport {}
+            }
+        }
+    }
+    let open_fds: Vec<i32> = Vec.filled<i32>(roots.len(), HC_FD_NONE)
+    defer hc_close_raw_dirs(mut open_fds)
+    let open_count = hc_open_roots(roots, mut ctx, lock_dir, ldir_raw, mut open_fds)?
+    let borrowed_ws_base = ws_borrowed_base_raw(ws_cfg, lock_dir, ldir_raw, ctx.env)
+    let ws = if !dry_run && borrowed_ws_base < 0 {
+        WsPruneInput {}
+    } else {
+        ws_input_open(ws_cfg, borrowed_ws_base, mut ctx)?
+    }
+    defer ws_input_close(mut ws)
+    let has_locks = !dry_run && ws_prepare_orphan_locks(mut ws)
+    if open_count == 0u64 && !ws_input_has_ws(ws) && !has_locks {
+        let empty_ids: Vec<std.sys.FileId> = []
+        return HostCachePruneReport { unmanaged_bytes: ws_measure_unmanaged(ws, empty_ids, empty_ids) }
+    }
+    if dry_run {
+        let overlaps_pkgs: Vec<bool> = Vec.filled<bool>(roots.len(), false)
+        let overlaps_thinlto: Vec<bool> = Vec.filled<bool>(roots.len(), false)
+        let excluded = hc_seed_excluded_overlaps(roots, open_fds, ldir_raw, excluded_hex64, .None, mut ctx, mut overlaps_pkgs, mut overlaps_thinlto)
+        return hc_prune_roots_unlocked(roots, open_fds, ldir_raw, overlaps_pkgs, overlaps_thinlto, excluded.pkg, .None, no_ancestor_guard, max_bytes, grace_ns, now_ns, true, .None, mut ws)?.report
+    }
+    if !has_lock_target || !hc_lock_leaf_ok(lock_leaf) {
+        return HostCachePruneReport { skipped_busy: true }
+    }
+    if ldir_raw < 0i32 {
+        if lock_dir_missing {
+            return HostCachePruneReport { skipped_busy: true }
+        }
+        let flavor = ctx.env.flavor
+        let aliases = hc_ctx_aliases(ctx)
+        let ld_eff = hc_apply_system_aliases(flavor, lock_dir, aliases)
+        for ri in 0u64..roots.len() {
+            if open_fds[ri] >= 0i32 {
+                let r_eff = hc_apply_system_aliases(flavor, roots[ri].path, aliases)
+                if hc_path_eq_for(ctx.env, r_eff, ld_eff) {
+                    ldir_raw = open_fds[ri]
+                    break
+                }
+            }
+        }
+        if ldir_raw < 0i32 {
+            let opened = hc_open_safe_root_raw(lock_dir, mut ctx)?
+            if opened < 0i32 {
+                return HostCachePruneReport { skipped_busy: true }
+            }
+            ldir_raw = opened
+            ldir_owned = true
+        }
+    }
+    let lock_path = std.path.join_in(ctx.env.flavor, lock_dir, lock_leaf)
+    let lock_opt = hc_lock_open_exclusive(ldir_raw, lock_leaf, lock_path, non_blocking_lock)?
+    let .Some(lock) = lock_opt else { return HostCachePruneReport { skipped_busy: true } }
+    defer std.os.close_quiet(move lock)
+    if cooldown_ns > 0i64 {
+        let cur = try { Option<std.sys.CStat>.Some(lock.borrow().fstat()?) } catch { std.os.Errno { .. } => Option<std.sys.CStat>.None }
+        if cur is .Some(st) {
+            let meta = std.sys.stat_meta(st)
+            if meta.len > 0u64 && hc_cooldown_active(hc_mtime_ns(st), now_ns, cooldown_ns) {
+                return HostCachePruneReport {}
+            }
+        }
+    }
+    let overlaps_pkgs: Vec<bool> = Vec.filled<bool>(roots.len(), false)
+    let overlaps_thinlto: Vec<bool> = Vec.filled<bool>(roots.len(), false)
+    let excluded = hc_seed_excluded_overlaps(roots, open_fds, ldir_raw, excluded_hex64, excluded_thinlto_root, mut ctx, mut overlaps_pkgs, mut overlaps_thinlto)
+    let busy_since = read_prune_busy_since(lock)
+    let outcome = hc_prune_roots_unlocked(roots, open_fds, ldir_raw, overlaps_pkgs, overlaps_thinlto, excluded.pkg, excluded.thinlto, no_ancestor_guard, max_bytes, grace_ns, now_ns, false, busy_since, mut ws)?
+    let next_busy = next_objs_busy_since(outcome.objs_skipped_busy, outcome.report.remaining_bytes, max_bytes, busy_since, now_ns)
+    stamp_prune_lock(lock, next_busy)
+    outcome.report
+}
+
+priv fn hc_pick_lock_dir_raw(xdg_base: Option<str>, roots: view Vec<HostCacheRoot>, mut ctx: HcSafeRootCtx) -> (str, i32) needs { std.os.Libc, std.sys.Fs } fails { HostCacheError } {
+    let xdg_checked: str = ""
+    if xdg_base is .Some(b) {
+        let raw = hc_open_safe_root_raw(b, mut ctx, .Some(b.clone()))?
+        if raw >= 0i32 { return (b.clone(), raw) }
+        xdg_checked = b.clone()
+    }
+    if hc_default_objs_base_for(ctx.env) is .Some(hb) {
+        if hc_ctx_validate_root(hb, mut ctx) is .Some(hn) {
+            if xdg_checked == "" || !hc_path_eq_for(ctx.env, hn, xdg_checked) {
+                let raw = hc_open_safe_root_raw(hn, mut ctx, .Some(hn.clone()))?
+                if raw >= 0i32 { return (hn, raw) }
+            }
+        }
+    }
+    // When both default bases are absent (e.g. only an override root exists), lock strictly
+    // inside the first existing validated root so we never prune unlocked or create a lock
+    // file outside a configured cache directory.
+    for i in 0u64..roots.len() {
+        let rpath = roots[i].path
+        let raw = hc_open_safe_root_raw(rpath, mut ctx)?
+        if raw >= 0i32 { return (rpath.clone(), raw) }
+    }
+    ("", HC_FD_NONE)
+}
+
+priv fn hc_validate_explicit_override(raw: str, env: HostCacheEnv) fails { HostCacheError } {
+    let ov = raw.trim()
+    if ov == "" || blood.drive_core.env_value_disabled(ov) { return }
+    if host_cache_validate_root_for(ov, env) is .None {
+        fail refused_root_error(ov)
+    }
+}
+
+priv fn hc_validate_explicit_pkg_override(raw: str, env: HostCacheEnv) fails { HostCacheError } {
+    if raw == "" { return }
+    if hc_normalize_pkg_override(raw, env) is .None {
+        fail refused_root_error(raw)
+    }
+}
+
+priv fn validate_explicit_cache_dir_override(raw: str, env: HostCacheEnv) fails { HostCacheError } {
+    if raw == "" { return }
+    if normalize_cache_dir_override(raw, env) is .None {
+        fail refused_root_error(raw)
+    }
+}
+
+priv fn hc_probe_aliases_for_pair(mut ctx: HcSafeRootCtx, a: str, b: str) needs { std.sys.Fs } {
+    if hc_path_eq_for(ctx.env, a, b) { return }
+    if ctx.alias_tmp == 0u8 && hc_path_eq_aliased(ctx.env, a, b, HcSystemAliases { tmp_private: true }) {
+        let _ = hc_ctx_probe_alias(mut ctx, "tmp")
+    }
+    if ctx.alias_var == 0u8 && hc_path_eq_aliased(ctx.env, a, b, HcSystemAliases { var_private: true }) {
+        let _ = hc_ctx_probe_alias(mut ctx, "var")
+    }
+    if ctx.alias_home == 0u8 && hc_path_eq_aliased(ctx.env, a, b, HcSystemAliases { home_var: true }) {
+        let _ = hc_ctx_probe_alias(mut ctx, "home")
+    }
+}
+
+priv fn hc_probe_aliases_for_opt_pair(mut ctx: HcSafeRootCtx, a_opt: Option<str>, b_opt: Option<str>) needs { std.sys.Fs } {
+    let .Some(a_raw) = a_opt else { return }
+    let .Some(b_raw) = b_opt else { return }
+    let .Some(an) = host_cache_validate_root_for(a_raw, ctx.env) else { return }
+    let .Some(bn) = host_cache_validate_root_for(b_raw, ctx.env) else { return }
+    hc_probe_aliases_for_pair(mut ctx, an, bn)
+}
+
+/// Whether `candidate` is a valid, unpadded, non-symlink directory that physically resolves to
+/// `default_dir`. Leaves `default_dir`'s leaf unguarded so a symlinked `<cache-root>/objs` still
+/// substitutes `default_dir` and fails closed with `ELOOP` via `O_NOFOLLOW`.
+priv fn override_resolves_to_default(candidate: str, default_dir: Option<str>, env: HostCacheEnv) -> bool needs { std.os.Libc } {
+    let .Some(default_raw) = default_dir else { return false }
+    let .Some(candidate_norm) = normalize_cache_dir_override(candidate, env) else { return false }
+    let candidate_stat = std.sys.zero_stat()
+    if std.os.lstat_code(candidate_norm, mut candidate_stat) != 0 { return false }
+    if !(std.sys.stat_meta(candidate_stat).kind is .Dir) { return false }
+    let .Some(candidate_resolved) = resolve_local_abs(env.flavor, candidate_norm) else { return false }
+    let .Some(default_resolved) = resolve_local_abs(env.flavor, default_raw) else { return false }
+    hc_path_eq_for(env, candidate_resolved, default_resolved)
+}
+
+priv fn has_objs_root(roots: view Vec<HostCacheRoot>) -> bool {
+    for i in 0..roots.len() {
+        if roots[i].allow_objs { return true }
+    }
+    false
+}
+
+priv fn hc_resolve_roots_with_ctx(mut ctx: HcSafeRootCtx, scope: HostCacheRootScope) -> Vec<HostCacheRoot> needs { std.os.Libc, std.sys.Fs } {
+    hc_ctx_ensure_resolved_env(mut ctx)
+    let obj_raw = hc_obj_host_cache_dir_for(ctx.env)
+    let k2_raw = hc_k2_host_cache_dir_for(ctx.env)
+    let is_posix = ctx.env.flavor is std.path.PathFlavor.Posix
+    if scope is .Auto && ctx.env.obj_cache.trim() != "" {
+        let def_obj = hc_default_objs_dir_for(ctx.env)
+        if is_posix {
+            hc_probe_aliases_for_opt_pair(mut ctx, obj_raw, def_obj)
+        }
+        // When `BLOOD_OBJ_CACHE` physically resolves to the default `objs` directory (for example
+        // across a symlinked/junctioned ancestor above `<cache-root>`), substitute `def_obj` so
+        // `.Auto` includes it while still enforcing `O_NOFOLLOW` on `<cache-root>/objs`.
+        if obj_raw is .Some(candidate)
+            && !hc_same_as_default(candidate, def_obj, ctx.env, hc_ctx_aliases(ctx))
+            && override_resolves_to_default(candidate, def_obj, ctx.env)
+        {
+            obj_raw = def_obj
+        }
+    }
+    let aliases = hc_ctx_aliases(ctx)
+    let roots = hc_collect_roots(ctx.env, obj_raw, k2_raw, scope, aliases)
+    if is_posix && roots.len() > 1u64 {
+        let n = roots.len()
+        for i in 0u64..n {
+            let pi = roots[i].path.clone()
+            let next_i = i + 1u64
+            for j in next_i..n {
+                let pj = roots[j].path.clone()
+                hc_probe_aliases_for_pair(mut ctx, pi, pj)
+            }
+        }
+        let next_aliases = hc_ctx_aliases(ctx)
+        if next_aliases != aliases {
+            return hc_collect_roots(ctx.env, obj_raw, k2_raw, scope, next_aliases)
+        }
+    }
+    roots
+}
+
+priv fn hc_validate_prune_overrides(
+    scope: HostCacheRootScope,
+    mut ctx: HcSafeRootCtx,
+) needs { std.os.Libc, std.sys.Fs } fails { HostCacheError } {
+    hc_ctx_ensure_resolved_env(mut ctx)
+    // Validate `BLOOD_CACHE_DIR` in both scopes so `.Auto` never derives `/tmp/objs` or
+    // `$HOME/objs` from a forbidden override and reports a warning on one shared path.
+    let cache_override = ctx.env.cache_dir.clone()
+    validate_explicit_cache_dir_override(cache_override, ctx.env)?
+    if scope is .Explicit {
+        let obj_ov = ctx.env.obj_cache.clone()
+        hc_validate_explicit_override(obj_ov, ctx.env)?
+        let pkg_ov = ctx.env.pkg_cache.clone()
+        hc_validate_explicit_pkg_override(pkg_ov, ctx.env)?
+    }
+}
+
+priv fn hc_prune_configured(
+    max_bytes: u64,
+    grace_ns: i64,
+    now_ns: i64,
+    dry_run: bool,
+    scope: HostCacheRootScope,
+    non_blocking_lock: bool,
+    cooldown_ns: i64,
+    mut ctx: HcSafeRootCtx,
+) -> HostCachePruneReport needs { std.os.Libc, std.sys.Fs } fails { HostCacheError } {
+    hc_validate_prune_overrides(scope, mut ctx)?
+    ctx.anchor_policy = if scope is .Explicit { .AllConfigured } else { .DefaultOnly }
+    let roots = hc_resolve_roots_with_ctx(mut ctx, scope)
+    let xdg_base = validated_cache_base(ctx.env)
+    let ws_cfg = ws_config_for(xdg_base, scope)
+    if roots.len() == 0u64 && ws_cfg is .None { return HostCachePruneReport {} }
+    let excluded_hex64 = excluded_hex64_roots(ctx.env, scope, hc_ctx_aliases(ctx))
+    if dry_run {
+        return hc_prune_roots_with_ctx(roots, excluded_hex64, .None, max_bytes, grace_ns, now_ns, true, .None, HC_FD_NONE, non_blocking_lock, 0i64, ws_cfg, mut ctx)?
+    }
+    let (lock_dir, pinned_raw) = hc_pick_lock_dir_raw(xdg_base, roots, mut ctx)?
+    if pinned_raw < 0i32 { return HostCachePruneReport {} }
+    defer std.os.DirFd.close_quiet(std.os.DirFd.from_raw(pinned_raw))
+    let lock_target = Option<(str, str)>.Some((lock_dir, blood.drive_core.PRUNE_LOCK_LEAF))
+    let aliases = hc_ctx_aliases(ctx)
+    let excluded_thinlto: Option<str> = if has_objs_root(roots) { .None } else { hc_excluded_thinlto_root(ctx.env, scope, aliases) }
+    hc_prune_roots_with_ctx(roots, excluded_hex64, excluded_thinlto, max_bytes, grace_ns, now_ns, false, lock_target, pinned_raw, non_blocking_lock, cooldown_ns, ws_cfg, mut ctx)?
+}
+
+/// Owned descriptors and root specifications for one active project store's rebuildable caches.
+priv struct HcProjectStore {
+    db_raw: i32 = HC_FD_NONE
+    specs: Vec<HostCacheRoot> = []
+    fds: Vec<i32> = []
+}
+
+priv fn hc_project_store_close(mut ps: HcProjectStore) needs { std.os.Libc } {
+    hc_close_raw_dirs(mut ps.fds)
+    if ps.db_raw >= 0i32 {
+        let raw = ps.db_raw
+        ps.db_raw = HC_FD_NONE
+        std.os.DirFd.close_quiet(std.os.DirFd.from_raw(raw))
+    }
+}
+
+/// Opens one real, `euid`-owned child directory `rel` under `parent_raw` with
+/// `O_NOFOLLOW | O_DIRECTORY`, creating nothing. Returns `HC_FD_NONE` for a missing child or
+/// one not owned by `euid`, and fails `HostCacheError` for symlinks, non-directories, or open
+/// errors (matching host cache root handling).
+priv fn hc_open_project_child(parent_raw: i32, rel: str, full_path: str) -> i32 needs { std.os.Libc } fails { HostCacheError } {
+    let parent = std.os.DirFd.from_raw(parent_raw)
+    defer { let _: i32 = std.os.DirFd.into_raw(move parent) }
+    let open_res: Result<i32, i32> = try {
+        let fd = hc_open_child_dir_nofollow(parent, rel)?
+        Result<i32, i32>.Ok(std.os.DirFd.into_raw(move fd))
+    } catch {
+        std.os.Errno { code } => Result<i32, i32>.Err(code)
+    }
+    let raw = match open_res {
+        .Ok(r) => r,
+        .Err(code) => {
+            if code == std.os.ENOENT { return HC_FD_NONE }
+            fail hc_root_errno(full_path, code)
+        }
+    }
+    let fd = std.os.DirFd.from_raw(raw)
+    if (try hc_dir_fd_stat_owned_by(fd, blood.drive_core.dir_cache_euid())).is_err() {
+        std.os.DirFd.close_quiet(move fd)
+        return HC_FD_NONE
+    }
+    std.os.DirFd.into_raw(move fd)
+}
+
+priv fn hc_open_project_store_dir(path: str) -> Result<i32, i32> needs { std.os.Libc } {
+    try {
+        let fd = hc_open_path_nofollow(path)?
+        Result<i32, i32>.Ok(std.os.DirFd.into_raw(move fd))
+    } catch {
+        std.os.Errno { code } => Result<i32, i32>.Err(code)
+    }
+}
+
+/// Rewrites an absolute POSIX `db` path only when its first non-dot segment is a verified
+/// canonical OS alias (`/tmp -> /private/tmp`, `/var -> /private/var`, `/home -> /var/home`).
+/// Leading `/` and `.` segments are skipped lexically; `..` is never folded or skipped, so
+/// `link/..` and `missing/..` remain for `hc_open_path_nofollow` to refuse. Arbitrary user
+/// symlinks stay refused with `ELOOP`.
+priv fn hc_project_db_alias_path(db: str, mut ctx: HcSafeRootCtx) -> Option<str> needs { std.sys.Fs } {
+    if !(ctx.env.flavor is std.path.PathFlavor.Posix) { return Option<str>.None }
+    if db.len() < 1u64 || db.byte(0u64) != '/' || db.starts_with("//") { return Option<str>.None }
+    let at: u64 = 0u64
+    while at < db.len() {
+        while at < db.len() && db.byte(at) == '/' { at = at + 1u64 }
+        if at >= db.len() { return Option<str>.None }
+        let end: u64 = at
+        while end < db.len() && db.byte(end) != '/' { end = end + 1u64 }
+        let seg = db[at..end]
+        if seg == "." {
+            at = end
+            continue
+        }
+        if seg == "" || seg == ".." { return Option<str>.None }
+        let .Some(target) = hc_ctx_probe_alias(mut ctx, seg) else { return Option<str>.None }
+        let rest = db[end..db.len()]
+        if rest.len() > 0u64 && rest.byte(0u64) == '/' && target.len() > 0u64 && target.byte(target.len() - 1u64) == '/' {
+            let base = target[0u64..target.len() - 1u64]
+            return Option<str>.Some("${base}${rest}")
+        }
+        return Option<str>.Some("${target}${rest}")
+    }
+    Option<str>.None
+}
+
+/// Returns the validated `<cache-root>` anchor when `db` is an unpadded, clean path strictly
+/// inside `<cache-root>` (including across a verified top-level POSIX OS alias). Padded,
+/// control-byte, dot-segment, and Windows `:` / oversized-segment paths return `.None` so they
+/// stay on the literal `hc_open_project_store_dir` branch and never redirect to a sibling store.
+priv fn project_store_cache_anchor(db: str, mut ctx: HcSafeRootCtx) -> Option<str> needs { std.sys.Fs } {
+    if (ctx.env.flavor is .Windows) && hc_win_path_chain_root(db) is .None { return .None }
+    let .Some(base) = validated_cache_base(ctx.env) else { return .None }
+    let .Some(db_norm) = normalize_cache_dir_override(db, ctx.env) else { return .None }
+    if hc_path_under_for(ctx.env, db_norm, base) {
+        return if hc_path_eq_for(ctx.env, db_norm, base) { .None } else { .Some(base) }
+    }
+    if !(ctx.env.flavor is .Posix) { return .None }
+    hc_probe_aliases_for_path(mut ctx, db_norm)
+    hc_probe_aliases_for_path(mut ctx, base)
+    let aliases = hc_ctx_aliases(ctx)
+    if path_under_aliased(ctx.env, db_norm, base, aliases) && !hc_path_eq_aliased(ctx.env, db_norm, base, aliases) {
+        .Some(base)
+    } else {
+        .None
+    }
+}
+
+/// Opens `db` (relative or absolute) when it is a real `euid`-owned
+/// Blood store with a `k2/` directory, populating `ps` with descriptors and allowed root specs
+/// for the rebuildable project-store caches that exist:
+/// - `k2-objects` (`o<64hex>.o`, `c<64hex>.o`, `o<64hex>.pgo` via `blood.emit.blob_path(..., BlobKind.Pgo, ...)`, matching `host_cache_objs_entry_ok`, plus plan/shard/scan metadata matching `host_cache_k2_objs_meta_entry_ok`)
+/// - `k2-objects/object_receipt` (`.k2r`, `.k2g`, and workspace-local `.glueset` evidence)
+/// - `k2-objects/finished` (`<64hex>` finished build-product receipts)
+/// - `k2-objects/thinlto` (`<16hex>` / `<16hex>-tlsdesc` ThinLTO partitions guarded by sibling
+///   `<16hex>[-tlsdesc].lock` files, matching `link_acquire_per_db_thinlto_lock`)
+/// - `k2-objects/dev-provider`, `k2-objects/dev-provider/objects`, `k2-objects/dev-x64/provider`,
+///   and `k2-objects/dev-{arm64,x64}/streams` (guarded by their sibling provider/stream locks)
+/// - `k2-cache/presentations-v2`, `k2-cache/build/presentations-v2` and
+///   `k2-cache/targets/<64hex>/build/presentations-v2` (content-addressed text pages)
+/// Missing stores return false silently. Symlinked or unreadable paths fail closed. A store
+/// strictly inside the configured cache root (such as `<cache-root>/v1/ws/<key>/f<N>`) is opened
+/// through `hc_open_safe_root` so symlinks and junctions above `<cache-root>` work while
+/// `<cache-root>` and every component below it remain `O_NOFOLLOW`. Other paths walk from the root
+/// with `O_NOFOLLOW` (rewriting a verified top-level POSIX OS alias once).
+priv fn hc_project_store_open_into(db: str, mut ps: HcProjectStore, mut ctx: HcSafeRootCtx) -> bool needs { std.os.Libc, std.sys.Fs } fails { HostCacheError } {
+    if db == "" || hc_has_nul(db) { return false }
+    hc_ctx_ensure_resolved_env(mut ctx)
+    let db_raw: i32 = if project_store_cache_anchor(db, mut ctx) is .Some(base) {
+        match move (try hc_open_safe_root(db, mut ctx, .Some(base))) {
+            .Ok(fd) => std.os.DirFd.into_raw(move fd)
+            .Err(e) => {
+                if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR { return false }
+                fail e
+            }
+        }
+    } else {
+        let open_res: Result<i32, i32> = match hc_open_project_store_dir(db) {
+            .Ok(raw) => .Ok(raw)
+            .Err(code) => {
+                if code == std.os.ELOOP || code == std.os.ENOTDIR {
+                    if hc_project_db_alias_path(db, mut ctx) is .Some(rewritten) {
+                        hc_open_project_store_dir(rewritten)
+                    } else {
+                        .Err(code)
+                    }
+                } else {
+                    .Err(code)
+                }
+            }
+        }
+        match open_res {
+            .Ok(raw) => raw
+            .Err(code) => {
+                if code == std.os.ENOENT || code == std.os.ENOTDIR { return false }
+                fail hc_root_errno(db, code)
+            }
+        }
+    }
+    let db_owned: bool = false
+    defer {
+        if !db_owned {
+            std.os.DirFd.close_quiet(std.os.DirFd.from_raw(db_raw))
+        }
+    }
+    let db_fd = std.os.DirFd.from_raw(db_raw)
+    defer { let _: i32 = std.os.DirFd.into_raw(move db_fd) }
+    let dbst_opt = try {
+        Option<std.sys.CStat>.Some(db_fd.borrow().fstat()?)
+    } catch {
+        std.os.Errno { .. } => Option<std.sys.CStat>.None
+    }
+    match dbst_opt {
+        .Some(st) => {
+            if !(std.sys.stat_meta(st).kind is std.sys.FileKind.Dir) || !hc_owned_by_euid(st) { return false }
+        }
+        .None => return false
+    }
+    let k2_opt = try {
+        Option<std.sys.CStat>.Some(db_fd.fstatat("k2", std.os.AT_SYMLINK_NOFOLLOW)?)
+    } catch {
+        std.os.Errno { .. } => Option<std.sys.CStat>.None
+    }
+    match k2_opt {
+        .Some(st) => {
+            if !(std.sys.stat_meta(st).kind is std.sys.FileKind.Dir) || !hc_owned_by_euid(st) { return false }
+        }
+        .None => return false
+    }
+    ps.db_raw = db_raw
+    db_owned = true
+    open_project_store_children_into(db_raw, db, .Explicit, mut ps)?
+    true
+}
+
+/// Opens the disposable file-level child cache roots beneath an already-verified store directory
+/// `db_raw` (shared by external `--db` stores and `v1/ws/<32hex>/f<N>` Tier 2 scanning). Keeps
+/// `dev-*` provider/stream roots `.Explicit`-only to match host `objs/`.
+priv fn open_project_store_children_into(
+    db_raw: i32,
+    db: str,
+    scope: HostCacheRootScope,
+    mut ps: HcProjectStore,
+) needs { std.os.Libc } fails { HostCacheError } {
+    let flavor = std.path.host_flavor()
+    let objs_path = std.path.join_in(flavor, db, "k2-objects")
+    let objs_raw = hc_open_project_child(db_raw, "k2-objects", objs_path)?
+    if objs_raw >= 0i32 {
+        ps.specs.push(HostCacheRoot { path: objs_path.clone(), allow_objs: true, allow_k2_objs_meta: true })
+        ps.fds.push(objs_raw)
+        let rec_path = std.path.join_in(flavor, objs_path, blood.emit.OBJ_RECEIPT_LEAF)
+        let rec_raw = hc_open_project_child(objs_raw, blood.emit.OBJ_RECEIPT_LEAF, rec_path)?
+        if rec_raw >= 0i32 {
+            ps.specs.push(HostCacheRoot { path: rec_path, allow_obj_receipts: true })
+            ps.fds.push(rec_raw)
+        }
+        let fin_path = std.path.join_in(flavor, objs_path, "finished")
+        let fin_raw = hc_open_project_child(objs_raw, "finished", fin_path)?
+        if fin_raw >= 0i32 {
+            ps.specs.push(HostCacheRoot { path: fin_path, allow_finished: true })
+            ps.fds.push(fin_raw)
+        }
+        let thin_path = std.path.join_in(flavor, objs_path, HC_OBJS_THINLTO_DIR)
+        let thin_raw = hc_open_project_child(objs_raw, HC_OBJS_THINLTO_DIR, thin_path)?
+        if thin_raw >= 0i32 {
+            ps.specs.push(HostCacheRoot { path: thin_path, allow_thinlto: true })
+            ps.fds.push(thin_raw)
+        }
+        if scope is .Explicit {
+            open_project_dev_roots_into(objs_raw, objs_path, mut ps)?
+        }
+    }
+    let cache_path = std.path.join_in(flavor, db, "k2-cache")
+    let cache_raw = hc_open_project_child(db_raw, "k2-cache", cache_path)?
+    if cache_raw >= 0i32 {
+        let cache_fd = std.os.DirFd.from_raw(cache_raw)
+        defer std.os.DirFd.close_quiet(move cache_fd)
+        let pres_path = std.path.join_in(flavor, cache_path, "presentations-v2")
+        let pres_raw = hc_open_project_child(cache_raw, "presentations-v2", pres_path)?
+        if pres_raw >= 0i32 {
+            ps.specs.push(HostCacheRoot { path: pres_path, allow_presentations: true })
+            ps.fds.push(pres_raw)
+        }
+        hc_project_build_presentations_into(cache_raw, cache_path, mut ps)?
+        let targets_path = std.path.join_in(flavor, cache_path, K2_TARGETS_LEAF)
+        let targets_raw = hc_open_project_child(cache_raw, K2_TARGETS_LEAF, targets_path)?
+        if targets_raw >= 0 {
+            let targets_fd = std.os.DirFd.from_raw(targets_raw)
+            defer std.os.DirFd.close_quiet(move targets_fd)
+            let entries = try { targets_fd.list_dir()? } catch {
+                std.os.Errno { code } => fail hc_root_errno(targets_path, code)
+            }
+            for e in entries {
+                if !host_cache_presentations_entry_ok(e.name) { continue }
+                let target_path = std.path.join_in(flavor, targets_path, e.name)
+                let target_raw = hc_open_project_child(targets_raw, e.name, target_path)?
+                if target_raw < 0 { continue }
+                let target_fd = std.os.DirFd.from_raw(target_raw)
+                defer std.os.DirFd.close_quiet(move target_fd)
+                hc_project_build_presentations_into(target_raw, target_path, mut ps)?
+            }
+        }
+    }
+}
+
+/// Adds `<cache_path>/build/presentations-v2` to `ps` when it exists. `cache_raw` is the open
+/// `k2-cache`, or one `k2-cache/targets/<64 hex>` laid out the same way; the caller keeps it.
+/// Like `k2-cache/presentations-v2`, no per-target reader lock guards active sibling-target lazy
+/// loads during explicit `grace_ns = 0` prune; a concurrent reader that misses an unlinked page
+/// falls back to re-capturing workspace sources (and fails closed if sources changed mid-build).
+priv fn hc_project_build_presentations_into(
+    cache_raw: i32,
+    cache_path: str,
+    mut ps: HcProjectStore,
+) needs { std.os.Libc } fails { HostCacheError } {
+    let flavor = std.path.host_flavor()
+    let build_path = std.path.join_in(flavor, cache_path, "build")
+    let build_raw = hc_open_project_child(cache_raw, "build", build_path)?
+    if build_raw < 0 { return }
+    let build_fd = std.os.DirFd.from_raw(build_raw)
+    defer std.os.DirFd.close_quiet(move build_fd)
+    let pres_path = std.path.join_in(flavor, build_path, "presentations-v2")
+    let pres_raw = hc_open_project_child(build_raw, "presentations-v2", pres_path)?
+    if pres_raw >= 0 {
+        ps.specs.push(HostCacheRoot { path: pres_path, allow_presentations: true })
+        ps.fds.push(pres_raw)
+    }
+}
+
+priv fn open_project_dev_roots_into(
+    objs_raw: i32,
+    objs_path: str,
+    mut ps: HcProjectStore,
+) needs { std.os.Libc } fails { HostCacheError } {
+    let flavor = std.path.host_flavor()
+    let prov_path = std.path.join_in(flavor, objs_path, blood.emit.DEV_PROVIDER_LEAF)
+    let prov_raw = hc_open_project_child(objs_raw, blood.emit.DEV_PROVIDER_LEAF, prov_path)?
+    if prov_raw >= 0i32 {
+        ps.specs.push(HostCacheRoot { path: prov_path.clone(), allow_dev_provider: true })
+        ps.fds.push(prov_raw)
+        let pobj_leaf = blood.dev_arm64.PROVIDER_OBJECTS_LEAF
+        let pobj_path = std.path.join_in(flavor, prov_path, pobj_leaf)
+        let pobj_raw = hc_open_project_child(prov_raw, pobj_leaf, pobj_path)?
+        if pobj_raw >= 0i32 {
+            ps.specs.push(HostCacheRoot { path: pobj_path, allow_dev_provider_objs: true })
+            ps.fds.push(pobj_raw)
+        }
+    }
+    let streams_leaf = blood.emit.DEV_STREAMS_LEAF
+    let arm_path = std.path.join_in(flavor, objs_path, blood.emit.DEV_ARM64_LEAF)
+    let arm_raw = hc_open_project_child(objs_raw, blood.emit.DEV_ARM64_LEAF, arm_path)?
+    if arm_raw >= 0i32 {
+        let arm_fd = std.os.DirFd.from_raw(arm_raw)
+        defer std.os.DirFd.close_quiet(move arm_fd)
+        let st_path = std.path.join_in(flavor, arm_path, streams_leaf)
+        let st_raw = hc_open_project_child(arm_raw, streams_leaf, st_path)?
+        if st_raw >= 0i32 {
+            ps.specs.push(HostCacheRoot { path: st_path, allow_dev_streams: true })
+            ps.fds.push(st_raw)
+        }
+    }
+    let x64_path = std.path.join_in(flavor, objs_path, blood.emit.DEV_X64_LEAF)
+    let x64_raw = hc_open_project_child(objs_raw, blood.emit.DEV_X64_LEAF, x64_path)?
+    if x64_raw >= 0i32 {
+        let x64_fd = std.os.DirFd.from_raw(x64_raw)
+        defer std.os.DirFd.close_quiet(move x64_fd)
+        let xp_leaf = blood.emit.DEV_X64_PROVIDER_LEAF
+        let xp_path = std.path.join_in(flavor, x64_path, xp_leaf)
+        let xp_raw = hc_open_project_child(x64_raw, xp_leaf, xp_path)?
+        if xp_raw >= 0i32 {
+            ps.specs.push(HostCacheRoot { path: xp_path, allow_dev_x64_provider: true })
+            ps.fds.push(xp_raw)
+        }
+        let st_path = std.path.join_in(flavor, x64_path, streams_leaf)
+        let st_raw = hc_open_project_child(x64_raw, streams_leaf, st_path)?
+        if st_raw >= 0i32 {
+            ps.specs.push(HostCacheRoot { path: st_path, allow_dev_streams: true })
+            ps.fds.push(st_raw)
+        }
+    }
+}
+
+/// Opens `".."` relative to directory descriptor `raw`, without closing `raw`.
+priv fn hc_open_parent_dir_nofollow(raw: i32) -> Result<i32, i32> needs { std.os.Libc } {
+    if raw < 0i32 { return Result<i32, i32>.Err(std.os.EBADF) }
+    let base = std.os.DirFd.from_raw(raw)
+    defer { let _: i32 = std.os.DirFd.into_raw(move base) }
+    try {
+        let fd = base.open_dir_at_nofollow("..")?
+        Result<i32, i32>.Ok(std.os.DirFd.into_raw(move fd))
+    } catch {
+        std.os.Errno { code } => Result<i32, i32>.Err(code)
+    }
+}
+
+/// Active-store ancestor protection while scanning recursive host cache roots.
+/// `Complete` holds every verified `FileId` from the validated store up to the filesystem root;
+/// `Incomplete` fails closed by skipping all recursive host entries and `.prune-trash-*` sweeps.
+priv enum HcAncestorGuard {
+    None
+    Complete { ids: Vec<std.sys.FileId> }
+    Incomplete
+}
+
+/// Collects `db`'s own directory identity plus every ancestor identity up to the filesystem root
+/// by opening `".."` relative to each current `DirFd` (never closing `db_raw`; closing every
+/// intermediate). Fails closed as `Incomplete` on any missing `FileId`, parent-open failure,
+/// repeated identity, or hop-limit exhaustion before reaching the root.
+priv fn hc_collect_db_ancestor_ids_with_limit(db_raw: i32, max_hops: u64) -> HcAncestorGuard needs { std.os.Libc } {
+    if db_raw < 0i32 { return HcAncestorGuard.Incomplete }
+    let .Some(start_id) = hc_dir_id_from_raw(db_raw) else { return HcAncestorGuard.Incomplete }
+    let ids: Vec<std.sys.FileId> = []
+    ids.push(start_id)
+    let cur_raw: i32 = db_raw
+    let owned_raw: i32 = HC_FD_NONE
+    defer {
+        if owned_raw >= 0i32 {
+            std.os.DirFd.close_quiet(std.os.DirFd.from_raw(owned_raw))
+        }
+    }
+    let prev_id = start_id
+    let hops: u64 = 0u64
+    while true {
+        let parent_opt: Option<i32> = match hc_open_parent_dir_nofollow(cur_raw) {
+            .Ok(raw) => Option<i32>.Some(raw),
+            .Err(_) => Option<i32>.None,
+        }
+        let .Some(parent_raw) = parent_opt else { return HcAncestorGuard.Incomplete }
+        let pid_opt = hc_dir_id_from_raw(parent_raw)
+        let pid = match pid_opt {
+            .Some(id) => id,
+            .None => {
+                std.os.DirFd.close_quiet(std.os.DirFd.from_raw(parent_raw))
+                return HcAncestorGuard.Incomplete
+            }
+        }
+        if hc_win_file_id_eq(pid, prev_id) {
+            std.os.DirFd.close_quiet(std.os.DirFd.from_raw(parent_raw))
+            return HcAncestorGuard.Complete { ids: move ids }
+        }
+        let dup: bool = false
+        for i in 0..ids.len() {
+            if hc_win_file_id_eq(ids[i], pid) {
+                dup = true
+                break
+            }
+        }
+        if dup {
+            std.os.DirFd.close_quiet(std.os.DirFd.from_raw(parent_raw))
+            return HcAncestorGuard.Incomplete
+        }
+        ids.push(pid)
+        if owned_raw >= 0i32 {
+            std.os.DirFd.close_quiet(std.os.DirFd.from_raw(owned_raw))
+        }
+        owned_raw = parent_raw
+        cur_raw = parent_raw
+        prev_id = pid
+        hops = hops + 1u64
+        if hops >= max_hops {
+            return HcAncestorGuard.Incomplete
+        }
+    }
+    HcAncestorGuard.Incomplete
+}
+
+priv fn hc_collect_db_ancestor_ids(db_raw: i32) -> HcAncestorGuard needs { std.os.Libc } {
+    hc_collect_db_ancestor_ids_with_limit(db_raw, 4096u64)
+}
+
+/// Outcome of checking whether an open directory aliases or sits beneath a busy project store.
+@derive(Copy, std.Eq)
+priv enum BusyProjectAlias {
+    Disjoint
+    Aliases
+    Unknown
+}
+
+/// Whether `guard` (the ancestor walk of an open directory) aliases or sits beneath the busy
+/// project store `ps`, returning `.Unknown` when `proj_dir_id` is absent, a `FileId` is missing, or
+/// the ancestor walk is incomplete.
+priv fn guard_aliases_busy_project(
+    guard: view HcAncestorGuard,
+    ps: HcProjectStore,
+    proj_dir_id: Option<std.sys.FileId>,
+) -> BusyProjectAlias needs { std.os.Libc } {
+    match (proj_dir_id, guard) {
+        (.Some(did), .Complete { ids }) => {
+            if ids.len() == 0 { return .Unknown }
+            if ws_id_list_contains(ids, did) { return .Aliases }
+            let hid = ids[0]
+            let saw_unknown = false
+            for pfd in ps.fds {
+                if pfd < 0i32 { continue }
+                match hc_dir_id_from_raw(pfd) {
+                    .None => saw_unknown = true
+                    .Some(pid) => if hc_win_file_id_eq(hid, pid) { return .Aliases }
+                }
+            }
+            if saw_unknown { .Unknown } else { .Disjoint }
+        }
+        _ => .Unknown
+    }
+}
+
+/// Whether open directory `raw` aliases or sits beneath the busy project store `ps`, returning
+/// `.Unknown` when `proj_dir_id` is absent, a `FileId` is missing, or the ancestor walk is
+/// incomplete.
+priv fn dir_aliases_busy_project(
+    raw: i32,
+    ps: HcProjectStore,
+    proj_dir_id: Option<std.sys.FileId>,
+) -> BusyProjectAlias needs { std.os.Libc } {
+    let guard = hc_collect_db_ancestor_ids(raw)
+    guard_aliases_busy_project(guard, ps, proj_dir_id)
+}
+
+/// Closes and clears any open host-root slot (`0..hn`) that physically matches or lives inside a
+/// busy project store (failing closed when a `FileId` or ancestor walk is unavailable), recording
+/// each dropped root's own `FileId` in `ws.extra_tracked_ids` and its ancestor chain in
+/// `ws.extra_protected_ids`, and setting `ws.protect_all` when its identity or ancestor chain
+/// could not be proven. Returns the number of remaining open host-root slots.
+priv fn drop_busy_project_host_aliases(
+    hn: u64,
+    pinned_raw: i32,
+    ps: HcProjectStore,
+    proj_dir_id: Option<std.sys.FileId>,
+    mut open_fds: Vec<i32>,
+    mut ws: WsPruneInput,
+) -> u64 needs { std.os.Libc } {
+    let remaining: u64 = 0
+    for hi in 0u64..hn {
+        let slot = open_fds[hi]
+        let hraw = hc_slot_raw_fd(slot, pinned_raw)
+        if hraw < 0i32 { continue }
+        let guard = hc_collect_db_ancestor_ids(hraw)
+        let alias = guard_aliases_busy_project(guard, ps, proj_dir_id)
+        if alias is .Disjoint {
+            remaining += 1
+            continue
+        }
+        if alias is .Unknown { ws.protect_all = true }
+        ws_merge_protected_root(guard, mut ws.extra_protected_ids, mut ws.extra_tracked_ids, mut ws.protect_all)
+        if !(guard is .Complete { ids } && ids.len() > 0) {
+            ws.protect_all = true
+            if hc_dir_id_from_raw(hraw) is .Some(id) {
+                ws_push_unique_id(mut ws.extra_tracked_ids, id)
+            }
+        }
+        open_fds[hi] = HC_FD_NONE
+        if slot >= 0i32 {
+            std.os.DirFd.close_quiet(std.os.DirFd.from_raw(slot))
+        }
+    }
+    remaining
+}
+
+/// Explicit prune combining host cache roots with the active project store's disposable cache
+/// roots in one LRU scan. On non-dry-run, both host and project `.prune.lock` files are opened
+/// without locking first: aliased lock identities (same directory or hard-linked leaf) are
+/// deduplicated to one non-blocking lock, and distinct locks acquire the host lock first and
+/// probe the project lock non-blocking so pruning neither AB-BA deadlocks on swapped configs nor
+/// blocks behind a live command, daemon, or LSP holding a shared store lease. Neither lock is
+/// created on dry-run; the project lock is not created when the store has no disposable roots.
+/// Read-only or permission-denied lock opens (`EACCES`, `EROFS`, `EPERM`) fail `HostCacheError`.
+/// If the host lock (or an aliased or sole project lock) is busy or unavailable, reports
+/// `skipped_busy` and deletes nothing; if only a distinct project lock is busy, skips the project
+/// store (and any host root aliasing or nested under it), prunes remaining host roots, and sets
+/// `skipped_busy_stores = 1`. Entries whose
+/// physical identity encloses `db` are excluded from scanning and orphan-trash cleanup;
+/// if the ancestor walk is incomplete, recursive host entries and trash sweeps fail closed.
+priv fn hc_prune_with_project(
+    db: str,
+    max_bytes: u64,
+    grace_ns: i64,
+    now_ns: i64,
+    dry_run: bool,
+    scope: HostCacheRootScope,
+    non_blocking_lock: bool,
+    mut ctx: HcSafeRootCtx,
+) -> HostCachePruneReport needs { std.os.Libc, std.sys.Fs } fails { HostCacheError } {
+    hc_validate_prune_overrides(scope, mut ctx)?
+    ctx.anchor_policy = if scope is .Explicit { .AllConfigured } else { .DefaultOnly }
+    let host_roots = hc_resolve_roots_with_ctx(mut ctx, scope)
+    let ps = HcProjectStore {}
+    defer hc_project_store_close(mut ps)
+    let is_store = hc_project_store_open_into(db, mut ps, mut ctx)?
+    let xdg_base = validated_cache_base(ctx.env)
+    let ws_cfg = ws_config_for(xdg_base, scope)
+    let hn = host_roots.len()
+    let pn = ps.specs.len()
+    let total = hn + pn
+    if total == 0u64 && ws_cfg is .None { return HostCachePruneReport {} }
+    let roots: Vec<HostCacheRoot> = Vec.with_capacity(total)
+    for i in 0u64..hn { roots.push(hc_copy_spec(host_roots[i])) }
+    for i in 0u64..pn { roots.push(hc_copy_spec(ps.specs[i])) }
+    let open_fds: Vec<i32> = Vec.filled<i32>(total, HC_FD_NONE)
+    defer hc_close_raw_dirs(mut open_fds)
+    let excluded_hex64 = excluded_hex64_roots(ctx.env, scope, hc_ctx_aliases(ctx))
+    if dry_run {
+        let _ = hc_open_roots(host_roots, mut ctx, "", HC_FD_NONE, mut open_fds)?
+        let ws = ws_input_open(ws_cfg, HC_FD_NONE, mut ctx)?
+        defer ws_input_close(mut ws)
+        if is_store && ws_input_has_ws(ws) && hc_dir_id_from_raw(ps.db_raw) is .Some(pid)
+            && ws_contains_store_id(ws, ps.db_raw, pid)
+            && !ws_id_in_open_ancestors(pid, open_fds, hn, HC_FD_NONE)
+        {
+            // Hand `db` under `<cache-root>/v1/ws` to `ws_prune` so totals match inside and out.
+            hc_project_store_close(mut ps)
+            is_store = false
+            pn = 0u64
+        }
+        for i in 0u64..pn {
+            let raw = ps.fds[i]
+            open_fds[hn + i] = raw
+            ps.fds[i] = HC_FD_NONE
+        }
+        let dry_guard: HcAncestorGuard = if is_store { hc_collect_db_ancestor_ids(ps.db_raw) } else { HcAncestorGuard.None }
+        let overlaps_pkgs: Vec<bool> = Vec.filled<bool>(total, false)
+        let overlaps_thinlto: Vec<bool> = Vec.filled<bool>(total, false)
+        let excluded = hc_seed_excluded_overlaps(roots, open_fds, HC_FD_NONE, excluded_hex64, .None, mut ctx, mut overlaps_pkgs, mut overlaps_thinlto)
+        return hc_prune_roots_unlocked(roots, open_fds, HC_FD_NONE, overlaps_pkgs, overlaps_thinlto, excluded.pkg, .None, dry_guard, max_bytes, grace_ns, now_ns, true, .None, mut ws)?.report
+    }
+    // Pick the host lock directory before opening host roots so a lock-dir root is opened once
+    // and scanned through HC_FD_LOCK (never reopened by pathname after scanning).
+    let lock_pair: (str, i32) = if hn > 0u64 || ws_cfg is .Some {
+        hc_pick_lock_dir_raw(xdg_base, host_roots, mut ctx)?
+    } else {
+        ("", HC_FD_NONE)
+    }
+    let (lock_dir, pinned_raw) = lock_pair
+    defer {
+        if pinned_raw >= 0i32 {
+            std.os.DirFd.close_quiet(std.os.DirFd.from_raw(pinned_raw))
+        }
+    }
+    let host_open_count = hc_open_roots(host_roots, mut ctx, lock_dir, pinned_raw, mut open_fds)?
+    let borrowed_ws_base = ws_borrowed_base_raw(ws_cfg, lock_dir, pinned_raw, ctx.env)
+    let ws = if borrowed_ws_base < 0 {
+        WsPruneInput {}
+    } else {
+        ws_input_open(ws_cfg, borrowed_ws_base, mut ctx)?
+    }
+    defer ws_input_close(mut ws)
+    let has_ws = ws_input_has_ws(ws)
+    let has_locks = ws_prepare_orphan_locks(mut ws)
+    if is_store && has_ws && hc_dir_id_from_raw(ps.db_raw) is .Some(pid)
+        && ws_contains_store_id(ws, ps.db_raw, pid)
+        && !ws_id_in_open_ancestors(pid, open_fds, hn, pinned_raw)
+    {
+        // Avoid double-counting or double-locking a store already managed under `v1/ws`.
+        hc_project_store_close(mut ps)
+        is_store = false
+        pn = 0u64
+    }
+    if host_open_count == 0u64 && pn == 0u64 && !has_ws && !has_locks {
+        let empty_ids: Vec<std.sys.FileId> = []
+        return HostCachePruneReport { unmanaged_bytes: ws_measure_unmanaged(ws, empty_ids, empty_ids) }
+    }
+    let need_host_lock = host_open_count > 0u64 || has_ws || has_locks
+    let host_lock_raw: i32 = HC_FD_NONE
+    defer {
+        if host_lock_raw >= 0i32 {
+            std.os.close_quiet(move std.os.from_raw(host_lock_raw))
+        }
+    }
+    let proj_lock_raw: i32 = HC_FD_NONE
+    defer {
+        if proj_lock_raw >= 0i32 {
+            std.os.close_quiet(move std.os.from_raw(proj_lock_raw))
+        }
+    }
+    if need_host_lock {
+        if pinned_raw < 0i32 { return HostCachePruneReport { skipped_busy: true } }
+        let host_lock_path = std.path.join_in(
+            ctx.env.flavor, lock_dir, blood.drive_core.PRUNE_LOCK_LEAF,
+        )
+        host_lock_raw = hc_lock_open_unlocked_raw(
+            pinned_raw, blood.drive_core.PRUNE_LOCK_LEAF, host_lock_path,
+        )?
+        if host_lock_raw < 0i32 { return HostCachePruneReport { skipped_busy: true } }
+    }
+    if pn > 0u64 {
+        let proj_lock_path = std.path.join_in(
+            ctx.env.flavor, db, blood.drive_core.PRUNE_LOCK_LEAF,
+        )
+        proj_lock_raw = hc_lock_open_unlocked_raw(
+            ps.db_raw, blood.drive_core.PRUNE_LOCK_LEAF, proj_lock_path,
+        )?
+        if proj_lock_raw < 0i32 { return HostCachePruneReport { skipped_busy: true } }
+    }
+    let host_lock_dir_raw = if need_host_lock { pinned_raw } else { HC_FD_NONE }
+    let host_dir_id = hc_dir_id_from_raw(host_lock_dir_raw)
+    let proj_dir_id = hc_dir_id_from_raw(ps.db_raw)
+    let dirs_alias: bool = match (host_dir_id, proj_dir_id) {
+        (.Some(a), .Some(b)) => hc_win_file_id_eq(a, b),
+        _ => false,
+    }
+    let dir_alias_unknown = host_lock_dir_raw >= 0i32 && ps.db_raw >= 0i32
+        && (host_dir_id is .None || proj_dir_id is .None)
+    let host_lock_id = hc_dir_id_from_raw(host_lock_raw)
+    let proj_lock_id = hc_dir_id_from_raw(proj_lock_raw)
+    let files_alias: bool = match (host_lock_id, proj_lock_id) {
+        (.Some(a), .Some(b)) => hc_win_file_id_eq(a, b),
+        _ => false,
+    }
+    let proj_aliased_host = proj_lock_raw >= 0i32 && (dirs_alias || files_alias)
+    if proj_aliased_host {
+        if host_lock_raw < 0i32 { return HostCachePruneReport { skipped_busy: true } }
+        std.os.close_quiet(std.os.from_raw(proj_lock_raw))
+        proj_lock_raw = HC_FD_NONE
+    }
+    // Always acquire the host lock before probing the project lock non-blocking: active commands,
+    // daemons, and LSP servers hold a shared lease on `<store>/.prune.lock`, and a non-blocking
+    // second lock also avoids AB-BA deadlock on swapped or unidentifiable host/project locks.
+    // Probe the host lock non-blocking too whenever it may alias the project store (including when
+    // `pn == 0` so `proj_lock_raw` was not opened). When only a distinct project lock is busy,
+    // skip the project store (and any host root aliasing or nested under it) and still prune host.
+    let project_busy = false
+    if host_lock_raw >= 0i32 && proj_lock_raw >= 0i32 {
+        let lock_id_unknown = host_lock_id is .None || proj_lock_id is .None
+        let host_nb = non_blocking_lock || dirs_alias || dir_alias_unknown || lock_id_unknown
+        if !hc_lock_raw_try(host_lock_raw, host_nb) {
+            return HostCachePruneReport { skipped_busy: true }
+        }
+        if !hc_lock_raw_try(proj_lock_raw, true) {
+            if lock_id_unknown { return HostCachePruneReport { skipped_busy: true } }
+            project_busy = true
+        }
+    } else if host_lock_raw >= 0i32 {
+        let host_nb = non_blocking_lock || proj_aliased_host || dirs_alias || dir_alias_unknown
+        if !hc_lock_raw_try(host_lock_raw, host_nb) {
+            return HostCachePruneReport { skipped_busy: true }
+        }
+    } else if proj_lock_raw >= 0i32 {
+        if !hc_lock_raw_try(proj_lock_raw, true) {
+            return HostCachePruneReport { skipped_busy: true }
+        }
+    } else {
+        return HostCachePruneReport { skipped_busy: true }
+    }
+    if project_busy {
+        let remaining = drop_busy_project_host_aliases(hn, pinned_raw, ps, proj_dir_id, mut open_fds, mut ws)
+        let ws_aliases = for raw in [ws.base_raw, ws.v1_raw, ws.ws_raw, ws.locks_raw] {
+            if raw >= 0 && !(dir_aliases_busy_project(raw, ps, proj_dir_id) is .Disjoint) { break true }
+        } else { false }
+        if ws_aliases {
+            ws_input_close(mut ws)
+            has_ws = false
+            has_locks = false
+        }
+        if remaining == 0u64 && !has_ws && !has_locks {
+            return HostCachePruneReport { skipped_busy: true }
+        }
+    } else {
+        for i in 0u64..pn {
+            let raw = ps.fds[i]
+            open_fds[hn + i] = raw
+            ps.fds[i] = HC_FD_NONE
+        }
+    }
+    let live_guard: HcAncestorGuard = if is_store { hc_collect_db_ancestor_ids(ps.db_raw) } else { HcAncestorGuard.None }
+    let overlaps_pkgs: Vec<bool> = Vec.filled<bool>(total, false)
+    let overlaps_thinlto: Vec<bool> = Vec.filled<bool>(total, false)
+    let aliases = hc_ctx_aliases(ctx)
+    let excluded_thinlto: Option<str> = if has_objs_root(host_roots) { .None } else { hc_excluded_thinlto_root(ctx.env, scope, aliases) }
+    let excluded = hc_seed_excluded_overlaps(roots, open_fds, pinned_raw, excluded_hex64, excluded_thinlto, mut ctx, mut overlaps_pkgs, mut overlaps_thinlto)
+    let busy_since = read_prune_busy_since_raw(host_lock_raw)
+    let outcome = hc_prune_roots_unlocked(roots, open_fds, pinned_raw, overlaps_pkgs, overlaps_thinlto, excluded.pkg, excluded.thinlto, live_guard, max_bytes, grace_ns, now_ns, false, busy_since, mut ws)?
+    let report = outcome.report
+    if project_busy { report.skipped_busy_stores = report.skipped_busy_stores + 1 }
+    let next_busy = next_objs_busy_since(outcome.objs_skipped_busy, report.remaining_bytes, max_bytes, busy_since, now_ns)
+    stamp_prune_lock_raw(host_lock_raw, next_busy)
+    report
+}
+
+/// Returns the `.Auto`-eligible default host cache roots for `env` in lookup order (primary roots
+/// first, then `.Auto` entries from `extra_cache_roots_under`).
+priv fn auto_default_roots_for(env: HostCacheEnv) -> Vec<str> {
+    let out: Vec<str> = []
+    if hc_k2_host_cache_dir_for(env) is .Some(dir) { out.push(dir) }
+    if hc_default_objs_dir_for(env) is .Some(dir) { out.push(dir) }
+    if ws_cache_dir_for(env) is .Some(dir) { out.push(dir) }
+    if hc_xdg_base_dir_for(env) is .Some(base) {
+        let extras = extra_cache_roots_under(env.flavor, base)
+        for (dir, kind) in move extras {
+            if root_kind_in_auto(kind) { out.push(move dir) }
+        }
+    }
+    out
+}
+
+priv fn dir_under_default(norm: str, base_raw: str, env: HostCacheEnv, aliases: HcSystemAliases) -> bool {
+    let .Some(base_norm) = normalize_cache_abs(env.flavor, base_raw) else { return false }
+    path_under_aliased(env, norm, base_norm, aliases)
+}
+
+priv fn hc_dir_under_any_default(norm: str, env: HostCacheEnv, aliases: HcSystemAliases) -> bool {
+    for dir in auto_default_roots_for(env) {
+        if dir_under_default(norm, dir, env, aliases) { break true }
+    } else { false }
+}
+
+priv fn invalid_cache_cap_message(raw: str) -> str {
+    "invalid BLOOD_CACHE_MAX_GB '$raw' (expected a positive integer, '0', 'off', or 'none')"
+}
+
+/// Whether automatic cache-prune warnings may be written to stderr for `args` (suppressed under
+/// `blood lsp` and `--json` / `--format=json`).
+priv fn auto_prune_warnings_allowed(args: Vec<str>) -> bool {
+    if scan_verb(args) == "lsp" { return false }
+    !(scan_format_choice(args, .Compact) is .Json)
+}
+
+/// Format one sanitized stderr warning line for an automatic prune outcome, or `.None` when the
+/// pass succeeded within `limit` (including cooldown and busy-lock skips).
+priv fn auto_prune_outcome_warning(limit: u64, outcome: Result<HostCachePruneReport, HostCacheError>) -> Option<str> {
+    match outcome {
+        .Err(e) => {
+            let msg = "warning: automatic cache prune skipped: ${e.why}: ${e.path}"
+            .Some(k2_sanitize_terminal_text(move msg, false))
+        }
+        .Ok(report) => {
+            if !report.skipped_busy && report.remaining_bytes > limit {
+                let rem_s = hc_format_bytes(report.remaining_bytes)
+                let cap_s = hc_format_bytes(limit)
+                let over = if rem_s == cap_s {
+                    "${hc_format_bytes(report.remaining_bytes - limit)} above"
+                } else {
+                    "above"
+                }
+                let busy_note = if report.skipped_busy_stores > 0 {
+                    let noun = if report.skipped_busy_stores == 1 { "store" } else { "stores" }
+                    "; ${report.skipped_busy_stores} busy $noun skipped"
+                } else { "" }
+                let msg = "warning: shared cache remains at $rem_s ($over $cap_s cap$busy_note; set BLOOD_CACHE_MAX_GB to adjust)"
+                .Some(k2_sanitize_terminal_text(move msg, false))
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn emit_auto_prune_warning(msg: str) needs { std.os.Libc } {
+    let args = provide { std.sys.SystemEnv } { std.os.args() }
+    if !auto_prune_warnings_allowed(args) { return }
+    std.os.write_stderr("$msg\n")
+}
+
+priv fn resolved_dir_under(resolved_dir: str, base_raw: str, env: HostCacheEnv) -> bool needs { std.os.Libc } {
+    let .Some(resolved_base) = resolve_local_abs(env.flavor, base_raw) else { return false }
+    if std.path.is_root_in(env.flavor, resolved_base) { return false }
+    hc_path_under_for(env, resolved_dir, resolved_base)
+}
+
+/// Fallback when `norm` does not match a default rebuildable root lexically (for example a
+/// resolved written path while the configured cache root sits behind a symlink or junction).
+priv fn resolved_dir_under_any_default(norm: str, env: HostCacheEnv) -> bool needs { std.os.Libc } {
+    let .Some(resolved_dir) = resolve_local_abs(env.flavor, norm) else { return false }
+    for dir in auto_default_roots_for(env) {
+        if resolved_dir_under(resolved_dir, dir, env) { break true }
+    } else { false }
+}
+
+/// Run automatic host-cache pruning when `dir` sits inside a default rebuildable host cache root,
+/// returning a sanitized warning line (if any) without writing to stderr. Matches containment
+/// before forbidden-root checks so aliased or resolved writes under a forbidden `BLOOD_CACHE_DIR`
+/// (or a symlinked `HOME/.blood/<subdir>`) reach `hc_prune_configured` on one shared path.
+priv fn auto_prune_if_under_with_warning(dir: str, cap: HostCacheCap, now_ns: i64, mut ctx: HcSafeRootCtx) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+    if cap is .Disabled { return .None }
+    let .Some(norm) = normalize_cache_abs(ctx.env.flavor, dir) else { return .None }
+    let in_default = hc_dir_under_any_default(norm, ctx.env, HcSystemAliases {})
+    if !in_default && (ctx.env.flavor is .Posix) {
+        hc_probe_aliases_for_path(mut ctx, norm)
+        let base_raw = hc_xdg_base_dir_for(ctx.env)
+        probe_aliases_for_raw(mut ctx, base_raw)
+        let aliases = hc_ctx_aliases(ctx)
+        if aliases.tmp_private || aliases.var_private || aliases.home_var {
+            in_default = hc_dir_under_any_default(norm, ctx.env, aliases)
+        }
+    }
+    if !in_default {
+        in_default = resolved_dir_under_any_default(norm, ctx.env)
+    }
+    if !in_default { return .None }
+    let limit = match cap {
+        .Bytes { limit } => limit
+        .Disabled => return .None
+        .Invalid { raw } => {
+            let msg = "warning: ignoring ${invalid_cache_cap_message(raw)}; automatic cache prune skipped"
+            return .Some(k2_sanitize_terminal_text(move msg, false))
+        }
+    }
+    let outcome = try hc_prune_configured(limit, HOST_CACHE_AUTO_GRACE_NS, now_ns, false, .Auto, true, HOST_CACHE_AUTO_COOLDOWN_NS, mut ctx)
+    auto_prune_outcome_warning(limit, outcome)
+}
+
+/// Trigger best-effort automatic host-cache pruning only when `dir` sits inside one of the
+/// canonical `.Auto`-eligible default host cache roots (`objs`, `k2-std`, `v1/{bin-id,tmp,ws}`,
+/// `toolchain/{k2-cc,derived}`), skipping `v1/pkgs`, `v1/run`, `toolchain/pgo`,
+/// staging directories such as `blood build --std-store`, and external `BLOOD_OBJ_CACHE`
+/// overrides. Falls back to verified top-level POSIX OS aliases and `std.os.physical_path` when
+/// the raw lexical check does not match (covering symlinked or junctioned ancestors above the cache
+/// root). Writes one sanitized warning line per call to the current process's
+/// stderr (suppressed under `--json` and `blood lsp` via `std.os.args()`) when
+/// `BLOOD_CACHE_MAX_GB` is invalid, the pass fails with `HostCacheError`, or `remaining_bytes`
+/// stays above the cap (throttled by `HOST_CACHE_AUTO_COOLDOWN_NS`); busy-lock and cooldown skips
+/// stay quiet. Because it writes directly to process stderr, opt-in `BLOOD_DAEMON=1` resident
+/// workers (whose stderr is redirected to `/dev/null`) do not yet forward these warnings in the
+/// daemon reply.
+pub fn host_cache_auto_prune_if_under(dir: str) needs { std.os.Libc, std.sys.Fs } {
+    if blood.drive_core.env_is_one("BLOOD_RT_NOCACHE") { return }
+    let cap = host_cache_cap_from(blood.drive_core.env_text("BLOOD_CACHE_MAX_GB"))
+    if cap is .Disabled { return }
+    let ctx = hc_ctx_new(hc_current_env())
+    if auto_prune_if_under_with_warning(dir, cap, std.rt.wall_ns(), mut ctx) is .Some(msg) {
+        emit_auto_prune_warning(msg)
+    }
+}
+
+priv fn hc_format_bytes(n: u64) -> str {
+    let kib: u64 = 1024u64
+    let mib: u64 = 1_048_576u64
+    if n < kib { return "$n B" }
+    if n < mib {
+        let whole = n / kib
+        let tenths = ((n % kib) * 10u64) / kib
+        return "${whole}.${tenths} KiB"
+    }
+    if n < HOST_CACHE_GIB {
+        let whole = n / mib
+        let tenths = ((n % mib) * 10u64) / mib
+        return "${whole}.${tenths} MiB"
+    }
+    let whole = n / HOST_CACHE_GIB
+    let tenths = ((n % HOST_CACHE_GIB) * 10u64) / HOST_CACHE_GIB
+    "${whole}.${tenths} GiB"
+}
+
+/// Refusal for `blood --frozen cache prune` without `--dry-run` (explicit pruning can evict
+/// offline package trees and git mirrors).
+priv const CACHE_PRUNE_FROZEN_MSG: str = "--frozen cannot be used with `cache prune` without --dry-run (drop --frozen or pass --dry-run)"
+
+priv fn hc_render_err(msg: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    if fmt is blood.diag.RenderFormat.Json {
+        return blood.diag.Rendered.json(CachePruneErrorJson { ok: false, error: msg.clone() }, 2u8)
+    }
+    blood.diag.Rendered { text: "error: $msg\n", code: 2u8 }
+}
+
+/// Execute `blood cache prune [--max-gb N] [--dry-run]` (`StorePolicy.NoStore`), accounting
+/// for host cache roots and (when `db` is non-empty and an existing real Blood store) the active
+/// project store's rebuildable caches (`k2-objects`, `k2-objects/object_receipt`,
+/// `k2-objects/finished`, `k2-objects/thinlto`, `k2-objects/dev-provider{,/objects}`,
+/// `k2-objects/dev-x64/provider`,
+/// `k2-objects/dev-{arm64,x64}/streams`, `k2-cache/presentations-v2`, and `build/presentations-v2`
+/// under `k2-cache` and each `k2-cache/targets/<64hex>`), sweeping eligible `v1/tmp/stale-*` first
+/// and trimming over-cap totals to 85% of the cap. Never creates `db`, and creates nothing under
+/// `--dry-run` (applying `v1/ws` eviction may create `v1/locks` and `v1/tmp`). Per-target
+/// `build/presentations-v2` pages follow the same unguarded `grace_ns = 0` race contract below:
+/// prune may immediately unlink pages read lazily by a concurrent sibling-target build, which then
+/// re-captures workspace sources (or fails closed if those sources changed).
+/// Explicit `blood cache prune` uses `grace_ns = 0`, matching the existing host `objs/`
+/// contract, and coordinates with other pruners and active workspace-store shared leases through
+/// `.prune.lock` (probing the project store lock non-blocking), and coordinates with active
+/// host `objs/` builds through `objs/.gate.lock` and `objs/.lease.lock` (see `objs_lease.blood`).
+/// An explicit `--max-gb 0` targets 0 bytes (pruning all eligible entries), while
+/// `BLOOD_CACHE_MAX_GB=0|off|none` disables pruning when `--max-gb` is omitted.
+pub fn exec_cache(req: CacheRequest, read_only_store: bool, fmt: blood.diag.RenderFormat, db: str = "") -> blood.diag.Rendered needs { std.os.Libc } {
+    let CacheRequest.Prune { max_gb, dry_run } = req
+    if read_only_store && !dry_run {
+        return hc_render_err("`blood cache prune` cannot modify the cache with --read-only-store (pass --dry-run to inspect)", fmt)
+    }
+    let cap_bytes: u64 = match max_gb {
+        .Some(gb) => host_cache_gb_to_bytes(gb)
+        .None => match host_cache_cap_from(blood.drive_core.env_text("BLOOD_CACHE_MAX_GB")) {
+            HostCacheCap.Bytes { limit } => limit
+            HostCacheCap.Disabled => {
+                if fmt is blood.diag.RenderFormat.Json {
+                    return blood.diag.Rendered.json(CachePruneJson {
+                        ok: true, dry_run, disabled: true, skipped_busy: false, skipped_busy_stores: 0,
+                        cap_bytes: 0u64, total_before: 0u64, freed_bytes: 0u64,
+                        remaining_bytes: 0u64, unmanaged_bytes: 0u64,
+                        removed_entries: 0u64, scanned_entries: 0u64,
+                    }, 0u8)
+                }
+                let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty {
+                    .Some(.Clean { verb: "skipped", subject: "cache prune", extra: "BLOOD_CACHE_MAX_GB disabled" })
+                } else { .None }
+                return blood.diag.Rendered { text: "ok: cache prune: skipped (BLOOD_CACHE_MAX_GB disabled)\n", code: 0, doc }
+            }
+            HostCacheCap.Invalid { raw } => {
+                return hc_render_err(invalid_cache_cap_message(raw), fmt)
+            }
+        }
+    }
+    let outcome: Result<HostCachePruneReport, HostCacheError> = provide { std.sys.SystemFs } {
+        try {
+            let env = hc_current_env()
+            let ctx = hc_ctx_new(move env)
+            let rep = hc_prune_with_project(db, cap_bytes, 0i64, std.rt.wall_ns(), dry_run, .Explicit, false, mut ctx)?
+            Result<HostCachePruneReport, HostCacheError>.Ok(rep)
+        } catch {
+            HostCacheError { path, code, why } => Result<HostCachePruneReport, HostCacheError>.Err {
+                error: HostCacheError { path, code, why },
+            }
+        }
+    }
+    let report = match outcome {
+        .Ok(r) => r
+        .Err(e) => return hc_render_err("cache prune: ${e.why}: ${e.path}", fmt)
+    }
+    if fmt is blood.diag.RenderFormat.Json {
+        return blood.diag.Rendered.json(CachePruneJson {
+            ok: true, dry_run, disabled: false, skipped_busy: report.skipped_busy, skipped_busy_stores: report.skipped_busy_stores,
+            cap_bytes, total_before: report.total_before, freed_bytes: report.freed_bytes,
+            remaining_bytes: report.remaining_bytes, unmanaged_bytes: report.unmanaged_bytes,
+            removed_entries: report.removed_entries,
+            scanned_entries: report.scanned_entries,
+        }, 0u8)
+    }
+    let mode: CachePruneMode = if dry_run { .DryRun } else { .Applied }
+    let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty { .Some(build_cache_prune_doc(report, cap_bytes, mode)) } else { .None }
+    if report.skipped_busy {
+        return blood.diag.Rendered { text: "ok: cache prune: skipped (cache lock busy or unavailable)\n", code: 0, doc }
+    }
+    let noun = if report.removed_entries == 1u64 { "entry" } else { "entries" }
+    let freed_s = hc_format_bytes(report.freed_bytes)
+    let rem_s = hc_format_bytes(report.remaining_bytes)
+    let unm_note = if report.unmanaged_bytes > 0 {
+        "; ${hc_format_bytes(report.unmanaged_bytes)} unmanaged"
+    } else { "" }
+    if dry_run {
+        return blood.diag.Rendered { text: "ok: cache prune (dry-run): would remove ${report.removed_entries} $noun, freeing $freed_s ($rem_s remaining$unm_note)\n", code: 0, doc }
+    }
+    let busy_note = if report.skipped_busy_stores > 0 {
+        let store_noun = if report.skipped_busy_stores == 1 { "store" } else { "stores" }
+        "; skipped ${report.skipped_busy_stores} busy $store_noun"
+    } else { "" }
+    blood.diag.Rendered { text: "ok: cache prune: removed ${report.removed_entries} $noun, freed $freed_s ($rem_s remaining$unm_note$busy_note)\n", code: 0, doc }
+}

@@ -1,0 +1,517 @@
+/// Whole-function loop-weighted `BirSlot` promotion into callee-saved registers
+/// (`Rbx, R12..R15` on x86-64; `X19..X28, D8..D15` on ARM64) plus an independent
+/// `check_slot_plan` soundness validator.
+///
+/// Promoted slots keep their stack homes in `NativeFrame.homes` so
+/// `check_stack_slots` stays unchanged and `prologue` homes incoming
+/// `ParamValue` arguments before copying them into the callee-saved register.
+namespace compiler
+
+/// Storage location assigned to a `BirSlot` for an entire function body.
+/// Bit indices match `native_callee_masks`: `0..4` (x64) / `0..9` (ARM64) for
+/// `Gp`, and `0..7` (ARM64) for `Fp`.
+@derive(Copy, Eq)
+enum NativeSlotLoc { Stack, Gp(u8), Fp(u8) }
+
+priv fn native_promoted_at(promoted: Vec<NativeSlotLoc>, slot: u32) -> NativeSlotLoc {
+    let idx = slot.to_u64()
+    if idx < promoted.len() { promoted[idx] } else { .Stack }
+}
+
+/// Returns the callee-saved location assigned to a whole-slot `place`, or
+/// `.Stack` when projected or unpromoted. Asserts the `check_slot_plan`
+/// invariants once here so `LoadPlace` and `StorePlace` (plain and counted)
+/// cannot diverge.
+fn NativeBody.promoted_place(b: NativeBody, place: BirPlace) -> NativeSlotLoc {
+    if place.projections.len() != 0 { return .Stack }
+    let loc = b.promoted_loc(place.root)
+    if loc is .Gp | .Fp {
+        let i = place.root.to_u64()
+        require_native_mask(i < b.f.slots.len())
+        let slot = b.f.slots[i]
+        require_native_mask(!slot.guarded && !b.sites.glue.contains(slot.ty))
+    }
+    loc
+}
+
+/// Result of `native_slot_plan`. `slots` is empty when no slot is promoted
+/// (`callee_gp == 0 && callee_fp == 0`), or has length `f.slots.len()`.
+priv struct NativeSlotPlan {
+    priv slots: Vec<NativeSlotLoc> = []
+    priv callee_gp: u16 = 0u16
+    priv callee_fp: u16 = 0u16
+}
+
+/// Reasons `check_slot_plan` rejects a proposed `NativeSlotPlan`.
+@derive(Copy, Eq)
+priv enum SlotPlanRefusal {
+    LenMismatch
+    ForbiddenMask
+    MaskMismatch
+    DuplicateLane
+    IneligibleSlot
+    InvalidBank
+    UnwindPresent
+}
+
+@derive(Copy, Eq)
+priv enum SlotBank { None, Gp, Fp }
+
+priv fn native_slot_bank(m: BirModule, ty: u32) -> SlotBank {
+    let ti = ty.to_u64()
+    if ti >= m.types.len() { return .None }
+    match m.types[ti] {
+        .Bool => .Gp
+        .Scalar { scalar } => match scalar {
+            .F16 => .None
+            .F32 | .F64 => .Fp
+            .U8 | .U16 | .U32 | .U64 | .I8 | .I16 | .I32 | .I64 => .Gp
+        }
+        _ => .None
+    }
+}
+
+priv fn slot_ban(mut eligible: Vec<bool>, s: u32) {
+    let i = s.to_u64()
+    if i < eligible.len() { eligible[i] = false }
+}
+
+priv fn slot_ban_place(mut eligible: Vec<bool>, p: BirPlace) {
+    slot_ban(mut eligible, p.root)
+}
+
+priv fn slot_ban_args(mut eligible: Vec<bool>, args: Vec<BirCallArg>) {
+    for a in args {
+        match a {
+            .ByPlace { place, .. } => slot_ban_place(mut eligible, place)
+            .ByValue => ()
+        }
+    }
+}
+
+priv fn slot_ban_buf_read(mut eligible: Vec<bool>, src: BirBufRead) {
+    match src {
+        .Place { place } => slot_ban_place(mut eligible, place)
+        .Const => ()
+    }
+}
+
+priv fn slot_ban_atom(mut eligible: Vec<bool>, target: AtomTarget) {
+    match target {
+        .Place { place } => slot_ban_place(mut eligible, place)
+        .Addr => ()
+    }
+}
+
+priv fn slot_ban_mem(mut eligible: Vec<bool>, access: BirMem) {
+    match access {
+        .Root { at } | .Through { at, .. } => slot_ban_place(mut eligible, at)
+    }
+}
+
+priv fn slot_ban_ownership(mut eligible: Vec<bool>, row: OwnershipOp) {
+    match row {
+        .Read { access, .. } | .Take { access, .. } | .Copy { access, .. }
+        | .Lend { access, .. } | .Fill { access, .. } | .Replace { access, .. }
+        | .Drop { access, .. } | .BeginEdit { access, .. } | .CommitEdit { access, .. } =>
+            slot_ban_mem(mut eligible, access)
+        .ScopeEnd { slots } => for s in slots { slot_ban(mut eligible, s) }
+        .CopyReg | .LendValue | .End | .DropValue => ()
+    }
+}
+
+/// True when `ownership` is absent or a matching whole-slot `Copy` naming the
+/// exact `dst` register and unprojected `.Root` place of its `LoadPlace`
+/// (required on every `LoadPlace` in solved BIR, `bir.blood:746`).
+priv fn native_load_copy_ok(ownership: Option<OwnershipOp>, dst: u32, place: BirPlace) -> bool {
+    match ownership {
+        .None => true
+        .Some(.Copy { dst: cdst, access: .Root { at } }) =>
+            cdst == dst && at.root == place.root && at.projections.len() == 0u64 && place.projections.len() == 0u64
+        _ => false
+    }
+}
+
+priv fn slot_whole_access_ok(f: BirFunction, has_own: bool, place: BirPlace, reg: u32) -> bool {
+    if has_own || place.projections.len() != 0 { return false }
+    let si = place.root.to_u64()
+    let ri = reg.to_u64()
+    si < f.slots.len() && ri < f.reg_types.len() && f.reg_types[ri] == f.slots[si].ty
+}
+
+/// Exhaustively visits every `BirOp` variant with no wildcard arm so newly
+/// added ops carrying a `BirPlace` or slot index fail compilation instead of
+/// silently escaping promotion eligibility. Returns `true` if `op` is
+/// `.UnwindBegin`.
+priv fn slot_scan_op(
+    f: BirFunction,
+    op: BirOp,
+    has_own: bool,
+    weight: u64,
+    track: bool,
+    mut eligible: Vec<bool>,
+    mut loads: Vec<u64>,
+    mut scores: Vec<u64>,
+) -> bool {
+    match op {
+        .UnwindBegin => return true
+        .LoadPlace { dst, place } => {
+            if slot_whole_access_ok(f, has_own, place, dst) {
+                if track {
+                    let si = place.root.to_u64()
+                    loads[si] = std.u64.saturating_add(loads[si], 1u64)
+                    scores[si] = std.u64.saturating_add(scores[si], weight)
+                }
+            } else { slot_ban_place(mut eligible, place) }
+        }
+        .StorePlace { place, src } => {
+            if slot_whole_access_ok(f, has_own, place, src) {
+                if track {
+                    let si = place.root.to_u64()
+                    scores[si] = std.u64.saturating_add(scores[si], weight)
+                }
+            } else { slot_ban_place(mut eligible, place) }
+        }
+        .TakeRec { owner, .. } => slot_ban(mut eligible, owner)
+        .DropSlot { slot } | .TakeSlot { slot, .. } => slot_ban(mut eligible, slot)
+        .ReadRecTag { place, .. } | .CheckBounds { place, .. } | .StrPush { place, .. }
+        | .StoreLe { place, .. } | .BufSet { place, .. } | .BufPush { place, .. }
+        | .BufPushWithinCap { place, .. }
+        | .BufPop { place, .. } | .BufTruncate { place, .. } | .BufDropFrom { place, .. }
+        | .BufCopyBytes { place, .. } | .BufGrowU8 { place, .. } | .BufSlice { place, .. }
+        | .BufStrView { place, .. } | .SliceLen { place, .. } | .AtomicAddr { place, .. }
+        | .LendPlace { place, .. } | .VolatileZero { place } | .RtSliceFromParts { place, .. }
+        | .RtBindBorrow { place, .. } => slot_ban_place(mut eligible, place)
+        .CryptoSha256Blocks { state, .. } | .CryptoSha512Blocks { state, .. }
+        | .CryptoSha1Blocks { state, .. } => slot_ban_place(mut eligible, state)
+        .CryptoAesCtrXor { dst, .. } => slot_ban_place(mut eligible, dst)
+        .CryptoGhashBlocks { tag, .. } => slot_ban_place(mut eligible, tag)
+        .SwapPlaces { a, b } => {
+            slot_ban_place(mut eligible, a)
+            slot_ban_place(mut eligible, b)
+        }
+        .BufLen { source, .. } | .BufGet { source, .. } => slot_ban_buf_read(mut eligible, source)
+        .Call { args, .. } | .CallFn { args, .. } | .CCall { args, .. } =>
+            slot_ban_args(mut eligible, args)
+        .MakeStackFn { captures, .. } => slot_ban_args(mut eligible, captures)
+        .AtomicLoad { target, .. } | .AtomicStore { target, .. }
+        | .AtomicRmw { target, .. } | .AtomicCmpXchg { target, .. } =>
+            slot_ban_atom(mut eligible, target)
+        .LaneOp { place, .. } => if place is .Some(p) { slot_ban_place(mut eligible, p) }
+        .Const | .LoadConstDef | .QuoteDef | .Copy | .Unary | .Binary | .Cast | .MathUnary
+        | .BlackBox | .LaneBinary | .LaneSplat | .LaneGet | .ContractBegin | .ContractEnd
+        | .UnwindEnd | .InterruptTake | .TraceFail | .MonotonicNs | .WallNs | .PerfCounter | .TestCheck
+        | .TargetLinux | .SiteHere | .HostIo | .MakeStruct | .MakeTuple | .MakeArrayRepeat
+        | .ExtractField | .MakeEnum | .ExtractEnumTag | .ExtractEnumField | .ConstructRec
+        | .StrConst | .StrLen | .StrSlice | .StrEq | .StrByte | .StrConcat | .StrFromChar
+        | .StrFromUtf8Unchecked | .LoadLe | .SliceSub | .BufNew | .BufFilled | .ArenaSave
+        | .ArenaRestore | .ArenaAllocSlice | .ArenaEmptySlice | .MakeFn | .RtLoadU8
+        | .RtLoadU64 | .RtStoreU8 | .RtStoreU64 | .RtMemcpy | .RtMemmove | .RtMemcmp
+        | .RtAlloc | .RtFree | .RtAtomicLoadU64 | .RtAtomicStoreU64 | .RtAtomicAddI64
+        | .RtStateGet | .RtStateSet | .RtTrap | .RtStrParts | .RtStrFromParts | .AtomicFence
+        | .CellLoad | .CellStore | .VolatileLoad | .VolatileStore | .Park | .BufIntoStr | .RtJobParts | .RtBufFromParts
+        | .TypeSize | .RtCellAddr | .CurrentTid | .TargetOs | .RtSlicePtr | .Crc32Ieee
+        | .RtFreeGuarded | .CarryArith | .CpuHas => ()
+    }
+    false
+}
+
+priv fn slot_add_back_edge(mut add: Vec<u64>, mut sub: Vec<u64>, bi: u64, target: u32) {
+    let t = target.to_u64()
+    if t <= bi {
+        add[t] = std.u64.saturating_add(add[t], 1u64)
+        sub[bi + 1] = std.u64.saturating_add(sub[bi + 1], 1u64)
+    }
+}
+
+/// Computes per-block loop weights in O(B + E) via separate unsigned add/sub
+/// difference arrays followed by a single saturating prefix-sum pass.
+priv fn slot_block_weights(f: BirFunction) -> Vec<u64> {
+    let nb = f.blocks.len()
+    if nb == 0 { return [] }
+    let add = Vec.filled(nb + 1, 0u64)
+    let sub = Vec.filled(nb + 1, 0u64)
+    for bi in 0..nb {
+        match f.blocks[bi].term {
+            .Jump { target } => slot_add_back_edge(mut add, mut sub, bi, target)
+            .Branch { then_bb, else_bb, .. } => {
+                slot_add_back_edge(mut add, mut sub, bi, then_bb)
+                slot_add_back_edge(mut add, mut sub, bi, else_bb)
+            }
+            .Switch { cases, default_bb, .. } => {
+                for item in cases { slot_add_back_edge(mut add, mut sub, bi, item.block) }
+                slot_add_back_edge(mut add, mut sub, bi, default_bb)
+            }
+            .Return | .Trap | .Interrupt => ()
+        }
+    }
+    let weights = Vec.filled(nb, 1u64)
+    let max_active = (std.u64.MAX - 1u64) / 7u64
+    let active = 0u64
+    for k in 0..nb {
+        active = std.u64.saturating_add(active, add[k])
+        active = std.u64.saturating_sub(active, sub[k])
+        weights[k] = if active >= max_active { std.u64.MAX } else { 1u64 + active * 7u64 }
+    }
+    weights
+}
+
+priv fn slot_seed_eligible(
+    m: BirModule,
+    f: BirFunction,
+    indirect: Vec<bool>,
+    mut eligible: Vec<bool>,
+    mut banks: Vec<SlotBank>,
+) -> bool {
+    let ns = f.slots.len()
+    if indirect.len() != ns { return false }
+    if f.counted is .Some(own) && own.slots.len() != ns { return false }
+    for s in 0..ns {
+        let slot = f.slots[s]
+        let kind_ok = slot.kind is .Local | .Temp | .ParamValue
+        let own_ok = slot.ownership is .Ordinary
+        let flags_ok = match f.counted {
+            .Some(own) => !own.slots[s].borrowed && !own.slots[s].needs_zero
+            .None => true
+        }
+        let bank = if kind_ok && own_ok && flags_ok && !slot.guarded && !indirect[s] {
+            native_slot_bank(m, slot.ty)
+        } else { SlotBank.None }
+        eligible.push(!(bank is .None))
+        banks.push(bank)
+    }
+    let seen_param = Vec.filled(ns, false)
+    for p in f.params {
+        let si = p.slot.to_u64()
+        if si >= ns { return false }
+        let slot = f.slots[si]
+        if seen_param[si] || !(slot.kind is .ParamValue) || p.convention is .Inout || p.ty != slot.ty {
+            eligible[si] = false
+        }
+        seen_param[si] = true
+    }
+    for s in 0..ns {
+        if f.slots[s].kind is .ParamValue && !seen_param[s] {
+            eligible[s] = false
+        }
+    }
+    true
+}
+
+priv fn slot_sort_desc(mut cands: Vec<(u64, u64)>) {
+    cands.sort_by(|a: (u64, u64), b: (u64, u64)| -> Ordering { b.0.cmp(a.0).then(a.1.cmp(b.1)) })
+}
+
+priv fn slot_assign_bank(
+    cands: Vec<(u64, u64)>,
+    allowed: u16,
+    fp: bool,
+    mut slots: Vec<NativeSlotLoc>,
+) -> u16 {
+    let mask = 0u16
+    let avail = allowed
+    for i in 0..cands.len() {
+        if avail == 0u16 { break }
+        let bit = avail.trailing_zeros().to_u8()
+        avail &= avail - 1u16
+        let si = cands[i].1
+        slots[si] = if fp { .Fp(bit) } else { .Gp(bit) }
+        mask |= 1u16 << bit.to_u16()
+    }
+    mask
+}
+
+/// Plans whole-function callee-saved register promotion for scalar/bool
+/// `BirSlot`s in `f`, ranked by loop-weighted load/store count (tie-broken by
+/// smaller slot index). Returns an empty `NativeSlotPlan` when promotion is
+/// disabled (`has_scalar_glue`, `.UnwindBegin`, no slots/blocks) or no slot
+/// meets the profitability floor (`loads >= 1 && score >= 3`).
+priv fn native_slot_plan(
+    m: BirModule,
+    f: BirFunction,
+    indirect: Vec<bool>,
+    has_scalar_glue: bool,
+    x86: bool,
+) -> NativeSlotPlan {
+    let ns = f.slots.len()
+    let nb = f.blocks.len()
+    if has_scalar_glue || ns == 0 || nb == 0 { return NativeSlotPlan {} }
+    let eligible: Vec<bool> = []
+    let banks: Vec<SlotBank> = []
+    if !slot_seed_eligible(m, f, indirect, mut eligible, mut banks) { return NativeSlotPlan {} }
+    let weights = slot_block_weights(f)
+    let loads = Vec.filled(ns, 0u64)
+    let scores = Vec.filled(ns, 0u64)
+    for bi in 0..nb {
+        let w = weights[bi]
+        let insts = f.blocks[bi].insts
+        for ii in 0..insts.len() {
+            let inst = insts[ii]
+            let load_copy = inst.op is .LoadPlace { dst, place }
+                && inst.ownership is .Some
+                && native_load_copy_ok(inst.ownership, dst, place)
+            let has_own = match inst.ownership {
+                .Some(row) if !load_copy => {
+                    slot_ban_ownership(mut eligible, row)
+                    true
+                }
+                _ => false
+            }
+            if slot_scan_op(f, inst.op, has_own, w, true, mut eligible, mut loads, mut scores) {
+                return NativeSlotPlan {}
+            }
+        }
+    }
+    let (gp_allowed, fp_allowed) = native_callee_masks(x86)
+    let gp_cands: Vec<(u64, u64)> = []
+    let fp_cands: Vec<(u64, u64)> = []
+    for s in 0..ns {
+        if !eligible[s] || loads[s] < 1u64 || scores[s] < 3u64 { continue }
+        match banks[s] {
+            .Gp => if gp_allowed != 0u16 { gp_cands.push((scores[s], s)) }
+            .Fp => if fp_allowed != 0u16 { fp_cands.push((scores[s], s)) }
+            .None => ()
+        }
+    }
+    if gp_cands.len() == 0 && fp_cands.len() == 0 { return NativeSlotPlan {} }
+    slot_sort_desc(mut gp_cands)
+    slot_sort_desc(mut fp_cands)
+    let slots = Vec.filled(ns, NativeSlotLoc.Stack)
+    let callee_gp = slot_assign_bank(gp_cands, gp_allowed, false, mut slots)
+    let callee_fp = slot_assign_bank(fp_cands, fp_allowed, true, mut slots)
+    NativeSlotPlan { slots, callee_gp, callee_fp }
+}
+
+/// Clears all five scratch operand vectors in place while retaining capacity.
+/// Shared across `namespace compiler` frame, validation, and slot-promotion passes.
+@inline
+priv fn slot_clear_locals(mut ids: LocalOperands) {
+    ids.defs.clear()
+    ids.reads.clear()
+    ids.slots.clear()
+    ids.writes.clear()
+    ids.places.clear()
+}
+
+/// Independently verifies that `plan` is sound for `(m, f, frame, x86)`:
+/// length matches, masks are within `native_callee_masks(x86)` and match both
+/// `frame` and the disjoint union of assigned lanes, no `.UnwindBegin` is
+/// present when any slot is promoted, and every promoted slot passes both the
+/// exhaustive `BirOp`/`OwnershipOp` scan and a `BirIds` cross-check with a
+/// matching register bank.
+priv fn check_slot_plan(
+    m: BirModule,
+    f: BirFunction,
+    indirect: Vec<bool>,
+    has_scalar_glue: bool,
+    frame: NativeFrame,
+    plan: NativeSlotPlan,
+    x86: bool,
+) -> Option<SlotPlanRefusal> {
+    let ns = f.slots.len()
+    if plan.slots.len() == 0 {
+        if plan.callee_gp != 0u16 || plan.callee_fp != 0u16 { return .Some(.LenMismatch) }
+    } else if plan.slots.len() != ns {
+        return .Some(.LenMismatch)
+    }
+    let (gp_allowed, fp_allowed) = native_callee_masks(x86)
+    let gp_bad = 0xffffu16 ^ gp_allowed
+    let fp_bad = 0xffffu16 ^ fp_allowed
+    if (plan.callee_gp & gp_bad) != 0u16 || (plan.callee_fp & fp_bad) != 0u16
+        || (frame.callee_gp & gp_bad) != 0u16 || (frame.callee_fp & fp_bad) != 0u16 {
+        return .Some(.ForbiddenMask)
+    }
+    let used_gp = 0u16
+    let used_fp = 0u16
+    for s in 0..plan.slots.len() {
+        match plan.slots[s] {
+            .Stack => ()
+            .Gp(bit) => {
+                if bit >= 16u8 { return .Some(.ForbiddenMask) }
+                let lane = 1u16 << bit.to_u16()
+                if (lane & gp_allowed) == 0u16 { return .Some(.ForbiddenMask) }
+                if (used_gp & lane) != 0u16 { return .Some(.DuplicateLane) }
+                used_gp |= lane
+            }
+            .Fp(bit) => {
+                if bit >= 16u8 { return .Some(.ForbiddenMask) }
+                let lane = 1u16 << bit.to_u16()
+                if (lane & fp_allowed) == 0u16 { return .Some(.ForbiddenMask) }
+                if (used_fp & lane) != 0u16 { return .Some(.DuplicateLane) }
+                used_fp |= lane
+            }
+        }
+    }
+    if used_gp != plan.callee_gp || used_fp != plan.callee_fp
+        || plan.callee_gp != frame.callee_gp || plan.callee_fp != frame.callee_fp {
+        return .Some(.MaskMismatch)
+    }
+    if used_gp == 0u16 && used_fp == 0u16 { return .None }
+    if f.blocks.len() == 0 { return .Some(.IneligibleSlot) }
+    for bi in 0..f.blocks.len() {
+        for inst in f.blocks[bi].insts {
+            if inst.op is .UnwindBegin { return .Some(.UnwindPresent) }
+        }
+    }
+    if has_scalar_glue { return .Some(.IneligibleSlot) }
+    let eligible: Vec<bool> = []
+    let banks: Vec<SlotBank> = []
+    if !slot_seed_eligible(m, f, indirect, mut eligible, mut banks) { return .Some(.IneligibleSlot) }
+    let no_loads: Vec<u64> = []
+    let no_scores: Vec<u64> = []
+    let ids = LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+    for bi in 0..f.blocks.len() {
+        match f.blocks[bi].term {
+            .Jump | .Branch | .Switch | .Return | .Trap | .Interrupt => ()
+        }
+        let insts = f.blocks[bi].insts
+        for ii in 0..insts.len() {
+            let inst = insts[ii]
+            let load_copy = inst.op is .LoadPlace { dst, place }
+                && inst.ownership is .Some
+                && native_load_copy_ok(inst.ownership, dst, place)
+            let has_own = match inst.ownership {
+                .Some(row) if !load_copy => {
+                    slot_ban_ownership(mut eligible, row)
+                    slot_clear_locals(mut ids)
+                    BirIds.push_locals(row, mut ids)
+                    for s in ids.slots { slot_ban(mut eligible, s) }
+                    true
+                }
+                _ => false
+            }
+            if slot_scan_op(f, inst.op, has_own, 0u64, false, mut eligible, mut no_loads, mut no_scores) {
+                return .Some(.UnwindPresent)
+            }
+            // Independent cross-check against `@derive(compiler.BirIds)`.
+            let allowed_slot: Option<u32> = match inst.op {
+                .LoadPlace { dst, place } if slot_whole_access_ok(f, has_own, place, dst) => .Some(place.root)
+                .StorePlace { place, src } if slot_whole_access_ok(f, has_own, place, src) => .Some(place.root)
+                _ => .None
+            }
+            slot_clear_locals(mut ids)
+            BirIds.push_locals(inst.op, mut ids)
+            if load_copy && inst.ownership is .Some(row) {
+                BirIds.push_locals(row, mut ids)
+            }
+            for s in ids.slots {
+                if allowed_slot is .Some(ok) && ok == s { continue }
+                slot_ban(mut eligible, s)
+            }
+        }
+    }
+    for s in 0..ns {
+        match plan.slots[s] {
+            .Stack => ()
+            .Gp(_) => {
+                if !eligible[s] { return .Some(.IneligibleSlot) }
+                if !(banks[s] is .Gp) { return .Some(.InvalidBank) }
+            }
+            .Fp(_) => {
+                if !eligible[s] { return .Some(.IneligibleSlot) }
+                if !(banks[s] is .Fp) { return .Some(.InvalidBank) }
+            }
+        }
+    }
+    .None
+}

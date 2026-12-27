@@ -1,0 +1,200 @@
+namespace flac
+
+priv fn read_bits(mut b: Bits, data: [u8], width: u64) -> u64 fails { Error } {
+    if width > 64u64 { fail .InvalidInput }
+    if width == 0u64 { return 0u64 }
+    if b.pos > std.u64.MAX - width { fail .Truncated }
+    let len: u64 = data.len()
+    let start_byte: u64 = b.pos / 8u64
+    let bit_off: u64 = b.pos % 8u64
+    if start_byte >= len { fail .Truncated }
+    let need_bits: u64 = bit_off + width
+    let need_bytes: u64 = (need_bits + 7u64) / 8u64
+    if need_bytes > len - start_byte { fail .Truncated }
+    let first_avail: u64 = 8u64 - bit_off
+    let idx: u64 = start_byte
+    if width <= first_avail {
+        let shift: u64 = first_avail - width
+        let byte_val: u64 = data[idx].to_u64()
+        let mask: u64 = (1u64 << width) - 1u64
+        let result: u64 = (byte_val >> shift) & mask
+        b.pos += width
+        return result
+    }
+    let take: u64 = first_avail
+    let first_mask: u64 = (1u64 << take) - 1u64
+    let acc: u64 = data[idx].to_u64() & first_mask
+    let rem: u64 = width - take
+    idx += 1u64
+    while rem >= 8u64 {
+        acc = (acc << 8u64) | data[idx].to_u64()
+        idx += 1u64
+        rem -= 8u64
+    }
+    if rem > 0u64 {
+        let tail_shift: u64 = 8u64 - rem
+        let tail: u64 = data[idx].to_u64() >> tail_shift
+        acc = (acc << rem) | tail
+    }
+    b.pos += width
+    acc
+}
+
+priv fn read_signed(mut b: Bits, data: [u8], width: u64) -> i64 fails { Error } {
+    if width == 0u64 || width > 63u64 { fail .InvalidInput }
+    let value: u64 = read_bits(mut b, data, width)?
+    let sign_bit: u64 = 1u64 << (width - 1u64)
+    if (value & sign_bit) != 0u64 {
+        let magnitude: u64 = (1u64 << width) - value
+        return 0i64 - magnitude.to_i64()
+    }
+    value.to_i64()
+}
+
+priv fn read_unary(mut b: Bits, data: [u8], limit: u64) -> u64 fails { Error } {
+    let len: u64 = data.len()
+    let start_pos: u64 = b.pos
+    let byte_idx: u64 = start_pos / 8u64
+    let bit_idx: u64 = start_pos % 8u64
+    let zeros: u64 = 0u64
+    while byte_idx < len {
+        let raw: u64 = (data[byte_idx].to_u64() << bit_idx) & 255u64
+        let shifted: u8 = (raw & 255u64).to_u8()
+        let lead: u64 = std.u8.leading_zeros(shifted).to_u64()
+        let avail: u64 = 8u64 - bit_idx
+        let z: u64 = if lead > avail { avail } else { lead }
+        if z < avail {
+            if z > limit - zeros { fail .Malformed }
+            let count: u64 = zeros + z
+            if start_pos > std.u64.MAX - 1u64 { fail .Truncated }
+            let cap: u64 = std.u64.MAX - 1u64 - start_pos
+            if count > cap { fail .Truncated }
+            b.pos = start_pos + count + 1u64
+            return count
+        }
+        if avail > limit - zeros { fail .Malformed }
+        zeros += avail
+        byte_idx += 1u64
+        bit_idx = 0u64
+    }
+    fail .Truncated
+}
+
+priv fn align_zero(mut b: Bits, data: [u8]) fails { Error } {
+    let off: u64 = b.pos % 8u64
+    if off == 0u64 {
+        let len: u64 = data.len()
+        if b.pos / 8u64 > len { fail .Truncated }
+        return
+    }
+    let pad: u64 = 8u64 - off
+    let pad_bits: u64 = read_bits(mut b, data, pad)?
+    if pad_bits != 0u64 { fail .Malformed }
+}
+
+/// At most seven bits remain after each write, so the next 56 always fit.
+@inline
+priv fn put_chunk(mut w: Writer, width: u64, value: u64) {
+    let word = (w.held << width) | (value & ((1u64 << width) - 1))
+    let remaining = w.used + width
+    while remaining >= 8 {
+        remaining -= 8
+        w.bytes.push((word >> remaining).to_u8())
+    }
+    w.used = remaining
+    w.held = word & ((1u64 << remaining) - 1)
+}
+
+priv fn write_bits(mut w: Writer, width: u64, value: u64) {
+    if width > 56 {
+        put_chunk(mut w, width - 32, value >> 32)
+        put_chunk(mut w, 32, value)
+    } else {
+        put_chunk(mut w, width, value)
+    }
+}
+
+priv fn write_unary(mut w: Writer, count: u64) {
+    let remaining = count
+    while remaining >= 56 {
+        put_chunk(mut w, 56, 0)
+        remaining -= 56
+    }
+    put_chunk(mut w, remaining + 1, 1)
+}
+
+priv fn pad_byte(mut w: Writer) {
+    if w.used != 0 {
+        let padding = 8 - w.used
+        put_chunk(mut w, padding, 0)
+    }
+}
+
+/// FLAC uses MSB-first polynomials, initial value zero and no final XOR.
+/// CRC-8 covers just the small frame header; CRC-16 covers the whole frame.
+priv fn crc8(data: [u8]) -> u8 {
+    let crc = 0u8
+    for byte in data {
+        crc ^= byte
+        for _ in 0..8 {
+            let tap = if crc >= 128 { 7u8 } else { 0u8 }
+            crc = (crc << 1) ^ tap
+        }
+    }
+    crc
+}
+
+/// Derive tables for eight bytes at a time. Each successive table advances
+/// the previous remainder by one zero byte using the FLAC polynomial.
+priv fn frame_crc_table() -> [u16; 2048] {
+    let table: [u16; 2048] = [0; 2048]
+    for i in 0..256 {
+        let crc = i.to_u16() << 8
+        for _ in 0..8 {
+            let tap = if crc >= 0x8000 { 0x8005u16 } else { 0u16 }
+            crc = (crc << 1) ^ tap
+        }
+        table[i] = crc
+    }
+    for i in 256..2048 {
+        let crc = table[i - 256]
+        table[i] = (crc << 8) ^ table[(crc >> 8).to_u64()]
+    }
+    table
+}
+
+priv const FRAME_CRC: [u16; 2048] = frame_crc_table()
+
+@overflow(wrap)
+priv fn crc16(data: [u8]) -> u16 {
+    let n = data.len()
+    let crc = 0u16
+    let i = 0u64
+    if n >= 8 {
+        let end = n - 8
+        while i <= end {
+            let word = std.bytes.load_u64_be(data, i)
+            let w_hi = (word >> 32).to_u32()
+            let lo = word.to_u32()
+            // Fold the six CRC-independent bytes first in a balanced u32 tree so
+            // the running remainder only enters the final XOR (and avoid 16-bit
+            // partial-register chains).
+            let tail = ((FRAME_CRC[1280 + ((w_hi >> 8) & 255).to_u64()].to_u32()
+                ^ FRAME_CRC[1024 + (w_hi & 255).to_u64()].to_u32())
+                ^ (FRAME_CRC[768 + (lo >> 24).to_u64()].to_u32()
+                ^ FRAME_CRC[512 + ((lo >> 16) & 255).to_u64()].to_u32()))
+                ^ (FRAME_CRC[256 + ((lo >> 8) & 255).to_u64()].to_u32()
+                ^ FRAME_CRC[(lo & 255).to_u64()].to_u32())
+            let top = (w_hi >> 16) ^ crc.to_u32()
+            crc = (tail ^ (FRAME_CRC[1792 + (top >> 8).to_u64()].to_u32()
+                ^ FRAME_CRC[1536 + (top & 255).to_u64()].to_u32())).to_u16()
+            i += 8
+        }
+    }
+    while i < n {
+        let at = ((crc >> 8) ^ data[i].to_u16()).to_u64()
+        crc = (crc << 8) ^ FRAME_CRC[at]
+        i += 1
+    }
+    crc
+}

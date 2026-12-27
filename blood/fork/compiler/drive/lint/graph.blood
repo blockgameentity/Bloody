@@ -1,0 +1,1285 @@
+/// Store keys, member decoding, and dependency-graph helpers for `blood lint`.
+namespace blood.drive
+
+priv const LINT_PAR_MIN: u64 = 16
+priv const LINT_BATCH_SIZE: u64 = 1024
+
+/// Returns a chunk length (at least `1`, never overflows) that splits `n` slots into at most
+/// `min(n, 4 * width)` chunks when `width > 1`, or a single chunk of length `max(1, n)` when
+/// `width <= 1`.
+priv fn lint_chunk_len(width: u64, n: u64) -> u64 {
+    if n <= 1 { return 1 }
+    if width <= 1 { return n }
+    let chunks = if width <= std.u64.MAX / 4 { width * 4 } else { n }
+    if n <= chunks { 1 } else { (n - 1) / chunks + 1 }
+}
+
+/// Populate `contracts` with `own_id`, every `slins` id, and their transitive row-edge closure.
+/// An id already in `env_closed` and its whole closure are known present, so repeat callees cost
+/// one set probe. `env_closed` grows only after the whole queue settles without a fault.
+priv fn lint_ensure_env_contracts(
+    mut cs: blood.query.QuerySession,
+    mut contracts: Map<blood_core.DefId, Option<blood.query.FrontSigRow>>,
+    mut env_closed: Set<blood_core.DefId>,
+    own_id: blood_core.DefId,
+    slins: [Option<blood.ingest.Lineage>],
+) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let queue: Vec<blood_core.DefId> = []
+    let added: Vec<blood_core.DefId> = []
+    let in_q = Set.new<blood_core.DefId>()
+    for so in slins {
+        if so is Option.Some(lin) {
+            let id = blood.query.as_id(lin)
+            if !env_closed.contains(id) && in_q.insert(id) { queue.push(id) }
+        }
+    }
+    if !env_closed.contains(own_id) && in_q.insert(own_id) { queue.push(own_id) }
+    if queue.len() == 0 { return }
+    let k = 0u64
+    while k < queue.len() {
+        let id = queue[k]
+        k += 1
+        if !contracts.contains(id) {
+            let row = cs.contract_row(id)?
+            contracts.insert(id, move row)
+        }
+        added.push(id)
+        if contracts.get_view(id) is Option.Some(opt) {
+            if opt is Option.Some(r) {
+                for e in r.edges {
+                    if e is Option.Some(lin) {
+                        let eid = blood.query.as_id(lin)
+                        if !env_closed.contains(eid) && in_q.insert(eid) { queue.push(eid) }
+                    }
+                }
+            }
+        }
+    }
+    for id in added { let _ = env_closed.insert(id) }
+}
+
+/// The pure cache-backed twin of `QuerySession.rows_env`: drives the same `RowsEnvBuilder`
+/// over cached Contract rows, asking each definition at most once in the same breadth-first
+/// order and reading only `contracts`.
+priv fn lint_build_env_from_cache(
+    contracts: Map<blood_core.DefId, Option<blood.query.FrontSigRow>>,
+    own: blood.ingest.Lineage,
+    own_hash: blood.Hash,
+    slins: [Option<blood.ingest.Lineage>],
+    shashes: [blood.Hash],
+) -> blood.Sigs {
+    let b = blood.query.RowsEnvBuilder.new(own, slins)
+    while b.next_needed() is Option.Some(id) {
+        if contracts.get_view(id) is Option.Some(opt) {
+            if opt is Option.Some(r) {
+                b.supply_row(id, r.def_hash, r.sig.clone(), r.edges.view_of())
+                continue
+            }
+        }
+        b.supply_missing(id)
+    }
+    b.finish(own, own_hash, slins, shashes)
+}
+
+/// A definition's store key, as V1 binds it: the declared name for a public item, scoped to its
+/// file for a private one. `blood.ingest.vis_label` reads the declared name back, so a
+/// `blood-lint.json` entry and every printed finding see `util.Pair`, never a synthetic key.
+priv fn lint_k2_key(vis: blood.query.Visibility, path: str, full: str) -> str {
+    match vis {
+        blood.query.Visibility.Public => full.clone()
+        blood.query.Visibility.Private => blood.ingest.vis_private_key(path, full)
+    }
+}
+
+priv fn lint_vis_from_query(vis: blood.query.Visibility) -> blood.lint.Visibility {
+    match vis {
+        blood.query.Visibility.Public => blood.lint.Visibility.Public
+        blood.query.Visibility.Private => blood.lint.Visibility.Private
+    }
+}
+
+priv fn lint_vis_to_query(vis: blood.lint.Visibility) -> blood.query.Visibility {
+    match vis {
+        blood.lint.Visibility.Public => blood.query.Visibility.Public
+        blood.lint.Visibility.Private => blood.query.Visibility.Private
+    }
+}
+
+/// A struct's or enum's slot lineages read from its form, as V1's `LintFront.def` reads a header's
+/// targets: a header has no checked body, but the rule that offers it `copy` reads its fields'
+/// rows. A pinned slot names no lineage the session can read.
+priv fn lint_k2_header_slots(targets: Vec<blood.ingest.Target>) -> Vec<Option<blood.ingest.Lineage>> {
+    [match t {
+        blood.ingest.Target.Follow { lineage } => Option.Some(lineage)
+        blood.ingest.Target.Pinned { .. } => Option<blood.ingest.Lineage>.None
+    } for t in targets]
+}
+
+/// Decode one admitted member with every facet intrinsic lint rules read.
+/// A row the check refused still lints as its body alone. Std is skipped only when mounted.
+priv fn lint_k2_decode_member(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    entries: [blood_core.DefEntry],
+    entry: blood_core.DefEntry,
+    mounted_std: bool,
+    is_test: bool,
+    entry_at: Map<blood_core.DefId, u64>,
+    mut names: Map<blood_core.DefId, str>,
+) -> Option<LintMember> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let input = match cs.member_at(entry.id)? { Option.Some(value) => value, Option.None => return Option<LintMember>.None }
+    if mounted_std && input.trust is .Std { return Option<LintMember>.None }
+    let full = blood.declared_join(entry.name.ns, entry.name.label)
+    let site = sites.names.get_view(entry.name)
+    let path = match site { Option.Some(s) => s.path.clone(), Option.None => "" }
+    // A form this compiler cannot hydrate has no body to lint; a corrupt one is a store fault.
+    let draft = try { blood.ingest.hydrate_slot_draft(move input.form, input.targets)? } catch {
+        blood.Unsupported { .. } => return Option<LintMember>.None
+        blood.drive_core.Corrupt { .. } => fail blood.query.QueryFault.Invalid
+    }
+    let row = cs.contract_row(entry.id)?
+    let sig: Option<blood.Sig> = match row { Option.Some(r) => Option.Some(r.sig.clone()), Option.None => Option<blood.Sig>.None }
+    let def_hash = match row { Option.Some(r) => r.def_hash, Option.None => blood.zero_hash() }
+    let core = lint_k2_core(mut cs, entry.id)?
+    let parts: (Option<blood.Checked>, Vec<Option<blood.ingest.Lineage>>, Vec<blood.Hash>) = match core {
+        Option.Some(c) => lint_checked_parts(move c, draft.def.clone())
+        Option.None => (Option<blood.Checked>.None, [], [])
+    }
+    let (checked, checked_slins, shashes) = parts
+    let header = match sig { Option.Some(s) => s.node is blood.SigNode.Struct | blood.SigNode.Enum, Option.None => false }
+    let slins = if checked is Option.None && header { lint_k2_header_slots(input.targets) } else { checked_slins }
+    let refs = lint_k2_refs(input.targets, slins)
+    let env = if checked is Option.Some || header { cs.rows_env(blood.query.as_lineage(entry.id), def_hash, slins, shashes)? } else { blood.Sigs.empty() }
+    if env.lineages.len() != 0 {
+        let env_names: Vec<str> = Vec.with_capacity(env.lineages.len())
+        for subject in env.lineages {
+            env_names.push(match blood.query.inst_lineage(subject) {
+                Option.Some(l) => lint_k2_name(entries, entry_at, blood.query.as_id(l), mut names),
+                Option.None => "",
+            })
+        }
+        env.names = env_names
+    }
+    let anchor = match site { Option.Some(s) => sites.anchors.get_cloned(s.lineage), Option.None => Option<blood.ingest.ItemAnchor>.None }
+    let line = match anchor { Option.Some(a) => a.start_line.to_u64(), Option.None => 0u64 }
+    let ctx = sites.context(entry.name)
+    let (source, prefix_bytes) = match ctx {
+        Option.Some(c) => (c.item_text.clone(), c.smap.prefix_bytes)
+        Option.None => ("", 0u32)
+    }
+    let presentation: Option<blood.Presentation> = match ctx {
+        Option.Some(c) => Option.Some(lint_k2_presentation(c, full, input.targets, draft.def.slots.len(), entries, entry_at, mut names))
+        Option.None => Option<blood.Presentation>.None
+    }
+    // The renderer locates a finding through the context, so it carries the same names.
+    let ctx_out: Option<blood.diag.StoreSpanContext> = match (ctx, presentation) {
+        (Option.Some(c), Option.Some(p)) => Option.Some { value: blood.diag.StoreSpanContext { pres: p.clone(), ..c } }
+        _ => Option<blood.diag.StoreSpanContext>.None
+    }
+    let exported = match draft.def.kind { blood.DefKind.Fn { func } => func.export_name is Option.Some, _ => false }
+    let derived = match draft.def.kind { blood.DefKind.Impl { derive_site, .. } => derive_site is Option.Some, _ => false }
+    let lines = lint_line_count(source, prefix_bytes)
+    Option.Some { value: LintMember {
+        id: entry.id, name: entry.name.clone(), key: lint_k2_key(input.visibility, path, full), full, path, is_test,
+        vis: lint_vis_from_query(input.visibility),
+        trust: input.trust, def: draft.def, open: draft.open, sig, def_hash, checked, env, refs, line, lines, source,
+        presentation, ctx: ctx_out, exported, derived
+    } }
+}
+
+/// Whether `lint_k2_nodes` also needs `derived` on impls (only required for symbol selection).
+@derive(Copy)
+priv enum LintNodeMode { ReachOnly, WithDerived }
+
+/// Whether the reachability pass builds a full `--dead` report, full `unwired_export` wiring,
+/// the monotone Phase-1 local probe (production reach only; unsettled candidates stay `Unknown`),
+/// or Phase-2 reverse-dependency wiring (requests widening when a deferred `impl` reaches a
+/// candidate outside production reach).
+@derive(Copy)
+priv enum LintReachMode { Wiring, Dead, LocalProbe, ScopedWiring }
+
+@derive(Copy)
+priv enum LintWatch { None, All, Any }
+
+priv enum LintWiringResult {
+    Done(LintGraph, Map<blood_core.DefId, blood.lint.Wiring>)
+    Widen
+    MissingEntry(str)
+}
+
+/// Compact per-definition record for reachability and symbol selection: holds no `Def`,
+/// `Checked`, `Sig`, `Sigs` env, source text, or span context, and decodes `TypedCore`
+/// `slot_lineages` lazily only when BFS actually expands the node (or matches an `impl` subject).
+priv struct LintNode {
+    priv entry_idx: u64
+    priv id: blood_core.DefId
+    priv full: str
+    priv path: str
+    priv tag: u8
+    priv vis: blood.lint.Visibility
+    priv trust: blood.PackageTrust
+    priv flags: u8
+    priv refs: Vec<blood_core.DefId>
+}
+
+priv const LINT_NODE_TEST: u8 = 1u8
+priv const LINT_NODE_EXPORTED: u8 = 2u8
+priv const LINT_NODE_DERIVED: u8 = 4u8
+priv const LINT_NODE_REFS_DONE: u8 = 8u8
+
+priv fn lint_k2_entry_path(sites: ImportSites, decls: [V2Decl], name: blood_core.DefName, decl_at: Map<blood_core.DefName, u64>) -> str {
+    if sites.names.get_view(name) is Option.Some(s) { return s.path.clone() }
+    if decl_at.get_cloned(name) is Option.Some(idx) { return decls[idx].path.clone() }
+    ""
+}
+
+priv fn lint_k2_nodes(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    entries: [blood_core.DefEntry],
+    decls: [V2Decl],
+    decl_at: Map<blood_core.DefName, u64>,
+    mounted_std: bool,
+    mode: LintNodeMode,
+) -> Vec<LintNode> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    lint_k2_nodes_in(mut cs, sites, entries, decls, decl_at, mounted_std, mode, Option<Set<str>>.None, Option<Set<str>>.None, true)?
+}
+
+/// Build compact reachability nodes for non-mounted entries. When `pkgs` is `Some`, keep only
+/// entries whose `name.pkg` lies in `pkgs`, skipping test files/declarations outside `wanted`
+/// unless `include_tests` is `true`. `LintNode.entry_idx` always holds the original index into
+/// `entries`.
+priv fn lint_k2_nodes_in(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    entries: [blood_core.DefEntry],
+    decls: [V2Decl],
+    decl_at: Map<blood_core.DefName, u64>,
+    mounted_std: bool,
+    mode: LintNodeMode,
+    pkgs: Option<Set<str>>,
+    wanted: Option<Set<str>>,
+    include_tests: bool,
+) -> Vec<LintNode> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let width = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+    lint_k2_nodes_in_with(mut cs, sites, entries, decls, decl_at, mounted_std, mode, pkgs, wanted, include_tests, width)?
+}
+
+/// Filtered entry metadata for one reachability-node candidate.
+priv struct LintNodeCand {
+    priv entry_idx: u64
+    priv path: str
+    priv decl_test: bool
+    priv have_meta: bool
+}
+
+/// One batched reachability-node slot: the main thread fills the form; a worker fills `out`.
+priv struct LintNodeSlot {
+    priv entry_idx: u64
+    priv id: blood_core.DefId
+    priv name: blood_core.DefName
+    priv path: str
+    priv decl_test: bool
+    priv have_meta: bool
+    priv raw_form: Option<Vec<u8>>
+    priv out: Option<Result<Option<LintNode>, blood.query.QueryFault>>
+}
+
+priv fn lint_k2_node_candidates(
+    sites: ImportSites,
+    entries: [blood_core.DefEntry],
+    decls: [V2Decl],
+    decl_at: Map<blood_core.DefName, u64>,
+    mounted_std: bool,
+    pkgs: Option<Set<str>>,
+    wanted: Option<Set<str>>,
+    include_tests: bool,
+) -> Vec<LintNodeCand> {
+    let out: Vec<LintNodeCand> = []
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if mounted_std && entry.id.hi == blood.query.LIBRARY_WRITER { continue }
+        let path = ""
+        let decl_test = false
+        let have_meta = false
+        if pkgs is Option.Some(keep) {
+            if !keep.contains(entry.name.pkg) { continue }
+            path = lint_k2_entry_path(sites, decls, entry.name, decl_at)
+            decl_test = match decl_at.get_cloned(entry.name) { Option.Some(idx) => decls[idx].is_test, Option.None => false }
+            have_meta = true
+            if !include_tests {
+                let in_wanted = if wanted is Option.Some(w) { w.contains(path) } else { false }
+                if !in_wanted && (decl_test || q_is_test_file(path)) { continue }
+            }
+        }
+        out.push(LintNodeCand {
+            entry_idx: i,
+            path,
+            decl_test,
+            have_meta,
+        })
+    }
+    out
+}
+
+priv fn lint_k2_node_build(
+    mut slot: LintNodeSlot,
+    sites: ImportSites,
+    decls: [V2Decl],
+    decl_at: Map<blood_core.DefName, u64>,
+    mounted_std: bool,
+    need_derived: bool,
+) -> Option<LintNode> fails { blood.query.QueryFault } {
+    let raw_opt = move slot.raw_form
+    slot.raw_form = Option.None
+    let Option.Some(raw) = raw_opt else { return Option<LintNode>.None }
+    let content = try { blood.query.decode_answer<blood_core.DefContent>(raw.view_of())? } catch {
+        fault => fail blood.query.QueryFault.Read(fault)
+    }
+    let input = try { blood.query.decode_form(slot.name.clone(), content)? } catch {
+        fault => fail blood.query.QueryFault.Read(fault)
+    }
+    if mounted_std && input.trust is .Std { return Option<LintNode>.None }
+    let tag_opt = blood.ingest.form_template_tag(input.form.canon)
+    let derived = false
+    if tag_opt is Option.None {
+        let ok = try { let _ = blood.ingest.hydrate_slot_def(input.form, input.targets)?; true } catch {
+            blood.Unsupported { .. } => false
+            blood.drive_core.Corrupt { .. } => fail blood.query.QueryFault.Invalid
+        }
+        if !ok { return Option<LintNode>.None }
+    } else if need_derived && tag_opt is Option.Some(blood.codec.DefTag.Impl) {
+        let def = try { blood.ingest.hydrate_slot_def(input.form, input.targets)? } catch {
+            blood.Unsupported { .. } => return Option<LintNode>.None
+            blood.drive_core.Corrupt { .. } => fail blood.query.QueryFault.Invalid
+        }
+        derived = match def.kind { blood.DefKind.Impl { derive_site, .. } => derive_site is Option.Some, _ => false }
+    }
+    let path = if slot.have_meta { slot.path.clone() } else { lint_k2_entry_path(sites, decls, slot.name, decl_at) }
+    let decl_test = if slot.have_meta { slot.decl_test } else {
+        match decl_at.get_cloned(slot.name) { Option.Some(idx) => decls[idx].is_test, Option.None => false }
+    }
+    let full = blood.declared_join(slot.name.ns, slot.name.label)
+    let is_test = decl_test || tag_opt is Option.Some(blood.codec.DefTag.Test)
+    let is_public = input.visibility is blood.query.Visibility.Public
+    let exported = if is_public && !q_is_test_file(path) && tag_opt is Option.Some(blood.codec.DefTag.Fn) {
+        blood.query.fn_export_name(input.form, input.targets)? is Option.Some
+    } else { false }
+    let refs_done = tag_opt is Option.Some(blood.codec.DefTag.Bundle)
+    let flags = (if is_test { LINT_NODE_TEST } else { 0u8 })
+        | (if exported { LINT_NODE_EXPORTED } else { 0u8 })
+        | (if derived { LINT_NODE_DERIVED } else { 0u8 })
+        | (if refs_done { LINT_NODE_REFS_DONE } else { 0u8 })
+    let vis = lint_vis_from_query(input.visibility)
+    let refs = lint_k2_refs(input.targets, [])
+    Option.Some(LintNode { entry_idx: slot.entry_idx, id: slot.id, full, path, tag: blood.ingest.form_tag_byte(tag_opt), vis, trust: input.trust, flags, refs })
+}
+
+priv fn lint_k2_node_serial(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    decls: [V2Decl],
+    decl_at: Map<blood_core.DefName, u64>,
+    entry: blood_core.DefEntry,
+    cand: LintNodeCand,
+    mounted_std: bool,
+    need_derived: bool,
+) -> Option<LintNode> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let Option.Some(raw_form) = cs.form_raw_at(entry.id)? else { return Option<LintNode>.None }
+    let slot = LintNodeSlot {
+        entry_idx: cand.entry_idx,
+        id: entry.id,
+        name: entry.name.clone(),
+        path: cand.path.clone(),
+        decl_test: cand.decl_test,
+        have_meta: cand.have_meta,
+        raw_form: Option.Some(raw_form),
+        out: Option.None,
+    }
+    lint_k2_node_build(mut slot, sites, decls, decl_at, mounted_std, need_derived)?
+}
+
+priv fn lint_k2_nodes_in_with(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    entries: [blood_core.DefEntry],
+    decls: [V2Decl],
+    decl_at: Map<blood_core.DefName, u64>,
+    mounted_std: bool,
+    mode: LintNodeMode,
+    pkgs: Option<Set<str>>,
+    wanted: Option<Set<str>>,
+    include_tests: bool,
+    width: u64,
+) -> Vec<LintNode> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let cap = if pkgs is Option.Some { 0u64 } else { entries.len() }
+    let nodes: Vec<LintNode> = Vec.with_capacity(cap)
+    let need_derived = mode is LintNodeMode.WithDerived
+    let cands = lint_k2_node_candidates(sites, entries, decls, decl_at, mounted_std, pkgs, wanted, include_tests)
+    if width <= 1 || entries.len() < LINT_PAR_MIN || cands.len() < LINT_PAR_MIN {
+        for cand in move cands {
+            let entry = entries[cand.entry_idx]
+            let built = lint_k2_node_serial(mut cs, sites, decls, decl_at, entry, cand, mounted_std, need_derived)?
+            let Option.Some(node) = built else { continue }
+            nodes.push(node)
+        }
+        return nodes
+    }
+    let lo = 0u64
+    while lo < cands.len() {
+        let hi = if cands.len() - lo < LINT_BATCH_SIZE { cands.len() } else { lo + LINT_BATCH_SIZE }
+        let slots: Vec<LintNodeSlot> = Vec.with_capacity(hi - lo)
+        let form_err: Option<blood.query.QueryFault> = Option.None
+        for ci in lo..hi {
+            let entry_idx = cands[ci].entry_idx
+            let entry = entries[entry_idx]
+            let fetched: Result<Option<Vec<u8>>, blood.query.QueryFault> = try {
+                Result<Option<Vec<u8>>, blood.query.QueryFault>.Ok(cs.form_raw_at(entry.id)?)
+            } catch {
+                fault => Result<Option<Vec<u8>>, blood.query.QueryFault>.Err(fault)
+            }
+            let raw_form_opt = match fetched {
+                Result.Ok(opt) => opt,
+                Result.Err(fault) => { form_err = Option.Some(fault); break }
+            }
+            let Option.Some(raw_form) = raw_form_opt else { continue }
+            slots.push(LintNodeSlot {
+                entry_idx,
+                id: entry.id,
+                name: entry.name.clone(),
+                path: cands[ci].path.clone(),
+                decl_test: cands[ci].decl_test,
+                have_meta: cands[ci].have_meta,
+                raw_form: Option.Some(raw_form),
+                out: Option.None,
+            })
+        }
+        if width > 1 && slots.len() >= LINT_PAR_MIN {
+            let all: [LintNodeSlot] = slots.view_of_mut()
+            let chunk = lint_chunk_len(width, all.len())
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_for_chunks_mut<LintNodeSlot>(mut all, chunk, |_c: u64, mut part: [LintNodeSlot]| -> () {
+                    for slot in mut part {
+                        let res: Result<Option<LintNode>, blood.query.QueryFault> = try {
+                            Result<Option<LintNode>, blood.query.QueryFault>.Ok(lint_k2_node_build(mut slot, sites, decls, decl_at, mounted_std, need_derived)?)
+                        } catch {
+                            fault => Result<Option<LintNode>, blood.query.QueryFault>.Err(fault)
+                        }
+                        slot.out = Option.Some(res)
+                    }
+                })
+            }
+        } else {
+            for slot in mut slots {
+                let res: Result<Option<LintNode>, blood.query.QueryFault> = try {
+                    Result<Option<LintNode>, blood.query.QueryFault>.Ok(lint_k2_node_build(mut slot, sites, decls, decl_at, mounted_std, need_derived)?)
+                } catch {
+                    fault => Result<Option<LintNode>, blood.query.QueryFault>.Err(fault)
+                }
+                slot.out = Option.Some(res)
+            }
+        }
+        for si in 0..slots.len() {
+            let out_opt = std.mem.replace<Option<Result<Option<LintNode>, blood.query.QueryFault>>>(mut slots[si].out, Option.None)
+            let Option.Some(out) = out_opt else { continue }
+            let node_opt = match out {
+                Result.Ok(value) => value,
+                Result.Err(fault) => fail fault,
+            }
+            let Option.Some(node) = node_opt else { continue }
+            nodes.push(node)
+        }
+        match form_err {
+            Option.Some(fault) => fail fault,
+            Option.None => ()
+        }
+        lo = hi
+    }
+    nodes
+}
+
+priv fn lint_empty_def() -> blood.Def {
+    blood.Def {
+        stem: blood.zero_hash(), iface_stem: blood.zero_hash(),
+        kind: blood.DefKind.Unsupported { what: "" },
+        slots: [], group: Option.None, refs: [], types: [], exprs: [], pats: [],
+    }
+}
+
+/// Build header-only `LintMember` stubs from `nodes` so symbol selection reuses `lint_k2_select`.
+priv fn lint_k2_select_stubs(nodes: [LintNode], entries: [blood_core.DefEntry]) -> Vec<LintMember> {
+    let out: Vec<LintMember> = Vec.with_capacity(nodes.len())
+    for n in nodes {
+        let entry = entries[n.entry_idx]
+        let qvis = lint_vis_to_query(n.vis)
+        let key = lint_k2_key(qvis, n.path, n.full)
+        out.push(LintMember {
+            id: n.id, name: entry.name.clone(), full: n.full.clone(), key, path: n.path.clone(),
+            is_test: (n.flags & LINT_NODE_TEST) != 0u8, vis: n.vis, trust: n.trust,
+            def: lint_empty_def(), open: [], sig: .None, def_hash: blood.zero_hash(),
+            checked: .None, env: blood.Sigs.empty(), refs: [], line: 0u64, lines: 0u64, source: "",
+            presentation: .None, ctx: .None,
+            exported: (n.flags & LINT_NODE_EXPORTED) != 0u8,
+            derived: (n.flags & LINT_NODE_DERIVED) != 0u8,
+        })
+    }
+    out
+}
+
+/// Decode `id`'s `TypedCore` once to collect its checked `slot_lineages` and drop the body.
+priv fn lint_k2_slot_refs(mut cs: blood.query.QuerySession, id: blood_core.DefId) -> Vec<blood_core.DefId> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let Option.Some(core) = lint_k2_core(mut cs, id)? else { return [] }
+    let out: Vec<blood_core.DefId> = []
+    if core.types is blood.query.FrontTypesAnswer.Checked { slot_lineages, .. } {
+        for s in slot_lineages {
+            if s is Option.Some(lin) { out.push(blood.query.as_id(lin)) }
+        }
+    }
+    out
+}
+
+priv fn lint_k2_ensure_refs(mut cs: blood.query.QuerySession, mut nodes: Vec<LintNode>, idx: u64) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    if (nodes[idx].flags & LINT_NODE_REFS_DONE) != 0u8 { return }
+    nodes[idx].flags = nodes[idx].flags | LINT_NODE_REFS_DONE
+    let extra = lint_k2_slot_refs(mut cs, nodes[idx].id)?
+    if extra.len() == 0 { return }
+    let base_len = nodes[idx].refs.len()
+    if base_len + extra.len() > 24 {
+        let seen = Set.new<blood_core.DefId>()
+        for r in nodes[idx].refs.view_of() { let _ = seen.insert(r) }
+        for r in extra { if seen.insert(r) { nodes[idx].refs.push(r) } }
+    } else {
+        for r in extra { if !nodes[idx].refs.contains(r) { nodes[idx].refs.push(r) } }
+    }
+}
+
+/// A call-graph answer: production reach, test-only reach and the wiring each definition gets.
+struct LintGraph {
+    paths: Vec<str>
+    dead: Vec<DeadItem>
+    test_only: Vec<DeadItem>
+    excluded: Vec<str>
+}
+
+priv fn lint_empty_graph() -> LintGraph {
+    LintGraph { paths: [], dead: [], test_only: [], excluded: [] }
+}
+
+/// V1's `lint_pkg_kinds` over lightweight nodes: a package is a binary when it is a local non-std
+/// package whose manifest names an entry, when that entry's file lies in it, or when it holds a
+/// public non-test `main`; with no user package, one root package stands for the checkout.
+priv fn lint_k2_pkg_kinds(nodes: [LintNode], entries: [blood_core.DefEntry], program: blood.drive_core.PkgProgram) -> Vec<blood.lint.PkgKind> {
+    let kinds: Vec<blood.lint.PkgKind> = []
+    let has_user_pkg = false
+    let manifest_entries = lint_manifest_entries(program)
+    for p in program.pkgs {
+        if !(p.trust is blood.PackageTrust.Std) { has_user_pkg = true }
+        kinds.push(blood.lint.PkgKind { root: p.root.clone(), is_binary: lint_has_local_entry(p) })
+    }
+    let any_entry = false
+    for n in nodes {
+        if n.trust is .Std || !(lint_k2_tag_of(n.tag) is .Some(.Fn)) || n.vis is .Private { continue }
+        let name = entries[n.entry_idx].name
+        if n.path != "" && manifest_entries.contains(n.full) {
+            lint_mark_binary_pkg(mut kinds, n.path)
+        }
+        if (lint_is_implicit_main_entry(name.label, n.full) || n.full == DEAD_PROGRAM_ENTRY) && !q_is_test_file(n.path) {
+            any_entry = true
+            if has_user_pkg { lint_mark_binary_pkg(mut kinds, n.path) }
+        }
+    }
+    if !has_user_pkg { kinds.push(blood.lint.PkgKind { root: "", is_binary: any_entry }) }
+    kinds
+}
+
+priv fn lint_watch_hit(watch: LintWatch, mut rem: Set<blood_core.DefId>, id: blood_core.DefId) -> bool {
+    match watch {
+        LintWatch.None => false
+        LintWatch.All => rem.remove(id) && rem.len() == 0
+        LintWatch.Any => rem.contains(id)
+    }
+}
+
+/// Expand one level-synchronous BFS batch from `seeds` into `seen`, sorting each frontier's
+/// unexpanded node indices before reading `TypedCore` so pack blocks are read in order.
+/// Returns `true` when `watch` stops early (all or any id in `rem` reached).
+priv fn lint_reach_wave(
+    mut cs: blood.query.QuerySession,
+    seeds: Vec<blood_core.DefId>,
+    by_id: Map<blood_core.DefId, u64>,
+    mut nodes: Vec<LintNode>,
+    impls: Map<blood_core.DefId, Vec<blood_core.DefId>>,
+    skip: Set<blood_core.DefId>,
+    watch: LintWatch,
+    mut rem: Set<blood_core.DefId>,
+    mut seen: Set<blood_core.DefId>,
+) -> bool needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let frontier: Vec<blood_core.DefId> = []
+    for r in seeds {
+        if skip.len() != 0 && skip.contains(r) { continue }
+        if seen.insert(r) {
+            if lint_watch_hit(watch, mut rem, r) { return true }
+            frontier.push(r)
+        }
+    }
+    while frontier.len() != 0 {
+        let pending: Vec<u64> = []
+        for id in frontier.view_of() {
+            if by_id.get_cloned(id) is Option.Some(idx) {
+                if (nodes[idx].flags & LINT_NODE_REFS_DONE) == 0u8 { pending.push(idx) }
+            }
+        }
+        if pending.len() > 1 { pending.sort() }
+        for idx in pending { lint_k2_ensure_refs(mut cs, mut nodes, idx)? }
+        let next: Vec<blood_core.DefId> = []
+        for id in frontier {
+            if impls.get_view(id) is Option.Some(owned) {
+                for n in owned.view_of() {
+                    if skip.len() != 0 && skip.contains(n) { continue }
+                    if seen.insert(n) {
+                        if lint_watch_hit(watch, mut rem, n) { return true }
+                        next.push(n)
+                    }
+                }
+            }
+            if by_id.get_cloned(id) is Option.Some(idx) {
+                let nrefs = nodes[idx].refs.len()
+                for k in 0..nrefs {
+                    let n = nodes[idx].refs[k]
+                    if skip.len() != 0 && skip.contains(n) { continue }
+                    if seen.insert(n) {
+                        if lint_watch_hit(watch, mut rem, n) { return true }
+                        next.push(n)
+                    }
+                }
+            }
+        }
+        frontier = move next
+    }
+    false
+}
+
+/// Partition `seeds` into `(local, same_pkg, rest)` tiers so `Wiring` mode expands targeted files
+/// and their package before unrelated packages or tests, stopping as soon as every candidate is
+/// settled. `Dead` mode runs all seeds together in one sorted-frontier walk.
+priv fn lint_reach_tiered(
+    mut cs: blood.query.QuerySession,
+    seeds: Set<blood_core.DefId>,
+    by_id: Map<blood_core.DefId, u64>,
+    mut nodes: Vec<LintNode>,
+    entries: [blood_core.DefEntry],
+    impls: Map<blood_core.DefId, Vec<blood_core.DefId>>,
+    preferred_paths: Option<Set<str>>,
+    preferred_pkgs: Set<str>,
+    skip: Set<blood_core.DefId>,
+    move watch: Option<Set<blood_core.DefId>>,
+) -> Set<blood_core.DefId> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let seen = Set.new<blood_core.DefId>()
+    let (has_watch, rem) = match move watch {
+        Option.Some(value) => (true, value)
+        Option.None => (false, Set.new<blood_core.DefId>())
+    }
+    if !has_watch {
+        let all: Vec<blood_core.DefId> = [id for id in seeds.items_view()]
+        let _ = lint_reach_wave(mut cs, all, by_id, mut nodes, impls, skip, LintWatch.None, mut rem, mut seen)?
+        return seen
+    }
+    let local: Vec<blood_core.DefId> = []
+    let same_pkg: Vec<blood_core.DefId> = []
+    let rest: Vec<blood_core.DefId> = []
+    for id in seeds.items_view() {
+        if by_id.get_cloned(id) is Option.Some(idx) {
+            let n = nodes[idx]
+            if preferred_paths is Option.Some(pp) && pp.contains(n.path) {
+                local.push(id)
+            } else if preferred_pkgs.contains(entries[n.entry_idx].name.pkg) {
+                same_pkg.push(id)
+            } else {
+                rest.push(id)
+            }
+        } else {
+            rest.push(id)
+        }
+    }
+    if local.len() != 0 && lint_reach_wave(mut cs, local, by_id, mut nodes, impls, skip, LintWatch.All, mut rem, mut seen)? { return seen }
+    if same_pkg.len() != 0 && lint_reach_wave(mut cs, same_pkg, by_id, mut nodes, impls, skip, LintWatch.All, mut rem, mut seen)? { return seen }
+    if rest.len() != 0 {
+        let _ = lint_reach_wave(mut cs, rest, by_id, mut nodes, impls, skip, LintWatch.All, mut rem, mut seen)?
+    }
+    seen
+}
+
+/// Whether `n` is a public, non-test `@export` function (a production root for `lint --dead`).
+/// Matches V1's `q_row_export_root`: a private or test-file `@export` is no production root.
+priv fn lint_node_is_public_export(n: LintNode) -> bool {
+    lint_k2_tag_of(n.tag) is .Some(.Fn)
+        && (n.flags & LINT_NODE_EXPORTED) != 0u8
+        && (n.flags & LINT_NODE_TEST) == 0u8
+        && n.vis is .Public
+        && !q_is_test_file(n.path)
+}
+
+/// Resolved target of one explicit `--entry` operand: `DefId`-keyed exact matches or scope exports.
+priv enum LintEntryTarget {
+    Exact(Vec<blood_core.DefId>, str),
+    Scope(Vec<(blood_core.DefId, str)>),
+}
+
+/// Whether `n` is a public library-entry `@export` function, reusing `qv2_export_name` on
+/// already-flagged export candidates so hidden `@c_fn(..., signal_safe: true)` callbacks are
+/// excluded from `--entry <scope>` expansion while staying live under `lint_node_is_public_export`.
+priv fn lint_node_is_library_export(
+    mut cs: blood.query.QuerySession,
+    n: LintNode,
+    name: blood_core.DefName,
+) -> bool needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    if !lint_node_is_public_export(n) { return false }
+    let .Some((def, _)) = lint_node_hydrated_form(mut cs, n.id, name)? else { return false }
+    qv2_export_name(def) is .Some(_)
+}
+
+/// Decode and hydrate one node's stored form, returning `.None` when absent or unsupported and
+/// propagating malformed or corrupt forms as `QueryFault`.
+priv fn lint_node_hydrated_form(
+    mut cs: blood.query.QuerySession,
+    id: blood_core.DefId,
+    name: blood_core.DefName,
+) -> Option<(blood.Def, Vec<blood.ingest.Target>)> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let .Some(content) = cs.form_at(id)? else { return .None }
+    let input = try { blood.query.decode_form(name.clone(), content)? } catch {
+        fault => fail blood.query.QueryFault.Read(fault)
+    }
+    let def = try { blood.ingest.hydrate_slot_def(input.form, input.targets)? } catch {
+        blood.Unsupported { .. } => return .None
+        blood.drive_core.Corrupt { .. } => fail blood.query.QueryFault.Invalid
+    }
+    .Some((move def, move input.targets))
+}
+
+/// Sorted public non-test library `@export` functions (`(DefId, full)`) inside a package (`pkg`) or
+/// namespace (`target`). Returns `.None` when the scope matches no package or node, and `.Some([])`
+/// when it exists without any public library `@export` function.
+priv fn lint_scope_export_roots(
+    mut cs: blood.query.QuerySession,
+    nodes: [LintNode],
+    entries_list: [blood_core.DefEntry],
+    pkg: Option<str>,
+    target: str,
+) -> Option<Vec<(blood_core.DefId, str)>> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    if target == "" { return .None }
+    let found = pkg is .Some
+    let out: Vec<(blood_core.DefId, str)> = []
+    for n in nodes {
+        let name = entries_list[n.entry_idx].name
+        let matches = match pkg {
+            .Some(pkg_name) => name.pkg == pkg_name
+            // Pass an empty leaf for test items so dotted prose titles cannot form phantom scopes.
+            .None => if (n.flags & LINT_NODE_TEST) != 0u8 {
+                qv2_declared_in_scope(name.ns, "", target)
+            } else {
+                qv2_declared_in_scope(name.ns, name.label, target)
+            }
+        }
+        if !matches { continue }
+        found = true
+        if lint_node_is_library_export(mut cs, n, name)? {
+            out.push((n.id, n.full.clone()))
+        }
+    }
+    if !found { return .None }
+    out.sort_by({ a: (blood_core.DefId, str), b: (blood_core.DefId, str) => a.1.cmp(b.1) })
+    .Some(out)
+}
+
+/// Resolve `lookup` in one pass matching `qv2_library_exports_in`: package name, then exact
+/// function, then namespace scope. `raw` is preserved for diagnostics.
+priv fn resolve_explicit_entry_in(
+    mut cs: blood.query.QuerySession,
+    nodes: [LintNode],
+    entries_list: [blood_core.DefEntry],
+    program: blood.drive_core.PkgProgram,
+    lookup: str,
+    raw: str,
+) -> Option<Result<LintEntryTarget, str>> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let pkg = qv2_target_package_by_name(program, lookup)
+    if pkg is .Some {
+        if lint_scope_export_roots(mut cs, nodes, entries_list, pkg, lookup)? is .Some(found) {
+            return .Some(if found.len() != 0 { .Ok(.Scope(found)) } else { .Err("public @export functions in '$raw'") })
+        }
+    }
+    let fn_candidates: Vec<Qv2EntryCandidate> = []
+    let saw_non_fn = false
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        if n.full != lookup { continue }
+        let tag = lint_k2_tag_of(n.tag)
+        if (n.flags & LINT_NODE_TEST) != 0u8 || tag is .Some(.Test) { continue }
+        if !(tag is .Some(.Fn)) {
+            saw_non_fn = true
+            continue
+        }
+        let name = entries_list[n.entry_idx].name
+        let store_name = lint_k2_key(lint_vis_to_query(n.vis), n.path, n.full)
+        fn_candidates.push(Qv2EntryCandidate { idx: i, name: name.clone(), store_name })
+    }
+    let hits = qv2_rank_entry_candidates(fn_candidates.view_of())
+    if hits.len() != 0 {
+        let ids: Vec<blood_core.DefId> = [nodes[i].id for i in hits]
+        return .Some(.Ok(.Exact(move ids, lookup.clone())))
+    }
+    if lint_scope_export_roots(mut cs, nodes, entries_list, .None, lookup)? is .Some(found) {
+        return .Some(if found.len() != 0 { .Ok(.Scope(found)) } else { .Err("public @export functions in '$raw'") })
+    }
+    if saw_non_fn { return .Some(.Err("function '$raw'")) }
+    .None
+}
+
+/// Resolve one explicit `--entry` operand in `qv2_library_exports` order: verbatim package name,
+/// exact function, and namespace scope, then raw-identifier-normalized package name, exact
+/// function, and namespace scope. Uses `qv2_target_package_by_name` (matching package names only,
+/// skipping member directories and `.`, since warm discovery drops `program.root`).
+priv fn lint_resolve_explicit_entry(
+    mut cs: blood.query.QuerySession,
+    nodes: [LintNode],
+    entries_list: [blood_core.DefEntry],
+    program: blood.drive_core.PkgProgram,
+    raw: str,
+) -> Result<LintEntryTarget, str> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    if resolve_explicit_entry_in(mut cs, nodes, entries_list, program, raw, raw)? is .Some(res) {
+        return res
+    }
+    let norm = normalize_raw_ident_path(raw)
+    if norm != raw {
+        if resolve_explicit_entry_in(mut cs, nodes, entries_list, program, norm, raw)? is .Some(res) {
+            return res
+        }
+    }
+    .Err(raw.clone())
+}
+
+priv fn lint_unwired_before(a: LintNode, b: LintNode) -> bool {
+    if a.full != b.full { return a.full < b.full }
+    if a.path != b.path { return a.path < b.path }
+    if a.id.hi != b.id.hi { return a.id.hi < b.id.hi }
+    a.id.lo < b.id.lo
+}
+
+priv fn lint_unwired_push(
+    id: blood_core.DefId,
+    by_id: Map<blood_core.DefId, u64>,
+    nodes: [LintNode],
+    prod: Set<blood_core.DefId>,
+    mut slot_of: Map<blood_core.DefId, u64>,
+    mut order: Vec<u64>,
+) {
+    if prod.contains(id) || slot_of.contains(id) { return }
+    let .Some(idx) = by_id.get_cloned(id) else { return }
+    let n = nodes[idx]
+    if (n.flags & LINT_NODE_TEST) != 0u8 || lint_k2_tag_of(n.tag) is .Some(.Test) || q_is_test_file(n.path) { return }
+    slot_of.insert(id, order.len())
+    order.push(idx)
+}
+
+/// Keep only source `unwired_export` candidates: drop any candidate reachable from another
+/// candidate through non-production, non-test definitions, and pick one deterministic
+/// representative (smallest name, then path, then id) per source SCC so cycles still warn once.
+priv fn lint_unwired_roots(
+    mut cs: blood.query.QuerySession,
+    mut nodes: Vec<LintNode>,
+    by_id: Map<blood_core.DefId, u64>,
+    impls: Map<blood_core.DefId, Vec<blood_core.DefId>>,
+    prod: Set<blood_core.DefId>,
+    cands: Set<blood_core.DefId>,
+) -> Map<blood_core.DefId, blood.lint.Wiring> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let wiring = Map.new<blood_core.DefId, blood.lint.Wiring>()
+    if cands.len() <= 1 {
+        for id in cands.items_view() { wiring.insert(id, .TestOnly) }
+        return wiring
+    }
+    let slot_of = Map.with_capacity<blood_core.DefId, u64>(cands.len())
+    let order = Vec.with_capacity<u64>(cands.len())
+    for id in cands.items_view() {
+        lint_unwired_push(id, by_id, nodes.view_of(), prod, mut slot_of, mut order)
+    }
+    let head = 0u64
+    while head < order.len() {
+        let end = order.len()
+        let pending = Vec.new<u64>()
+        for u in head..end {
+            let idx = order[u]
+            if (nodes[idx].flags & LINT_NODE_REFS_DONE) == 0u8 { pending.push(idx) }
+        }
+        if pending.len() > 1 { pending.sort() }
+        for idx in pending { lint_k2_ensure_refs(mut cs, mut nodes, idx)? }
+        for u in head..end {
+            let idx = order[u]
+            let id = nodes[idx].id
+            if impls.get_view(id) is .Some(owned) {
+                for r in owned.view_of() {
+                    lint_unwired_push(r, by_id, nodes.view_of(), prod, mut slot_of, mut order)
+                }
+            }
+            let nrefs = nodes[idx].refs.len()
+            for k in 0..nrefs {
+                let r = nodes[idx].refs[k]
+                lint_unwired_push(r, by_id, nodes.view_of(), prod, mut slot_of, mut order)
+            }
+        }
+        head = end
+    }
+    let edge_start = Vec.with_capacity<u64>(order.len() + 1)
+    let edge_targets = Vec.new<u64>()
+    for u in 0..order.len() {
+        edge_start.push(edge_targets.len())
+        let idx = order[u]
+        if impls.get_view(nodes[idx].id) is .Some(owned) {
+            for r in owned.view_of() {
+                if slot_of.get_cloned(r) is .Some(v) { edge_targets.push(v) }
+            }
+        }
+        for r in nodes[idx].refs.view_of() {
+            if slot_of.get_cloned(r) is .Some(v) { edge_targets.push(v) }
+        }
+    }
+    edge_start.push(edge_targets.len())
+    let sccs = compiler.csr_sccs(edge_start.view_of(), edge_targets.view_of())
+    let ncomp = sccs.at.len() - 1
+    let covered = Vec.filled(ncomp, false)
+    // `csr_sccs` emits components sinks-first; walk in reverse so every predecessor runs first.
+    let rem = ncomp
+    while rem > 0 {
+        rem -= 1
+        let best = Option<u64>.None
+        for m in sccs.at[rem]..sccs.at[rem + 1] {
+            let idx = order[sccs.members[m]]
+            if !cands.contains(nodes[idx].id) { continue }
+            let pick = match best {
+                .None => true
+                .Some(bi) => lint_unwired_before(nodes[idx], nodes[bi])
+            }
+            if pick { best = .Some(idx) }
+        }
+        if best is .Some(bi) && !covered[rem] {
+            wiring.insert(nodes[bi].id, .TestOnly)
+        }
+        if best is .Some || covered[rem] {
+            for m in sccs.at[rem]..sccs.at[rem + 1] {
+                let u = sccs.members[m]
+                for e in edge_start[u]..edge_start[u + 1] {
+                    let vc = sccs.comp[edge_targets[e]]
+                    if vc != rem { covered[vc] = true }
+                }
+            }
+        }
+    }
+    wiring
+}
+
+/// The `blood dead` reach and `unwired_export` wiring over lightweight K2 nodes: program entries,
+/// `@export` functions, non-test-file `blood bench` entry points, runtime and std hooks, and
+/// non-test-file subject-less impls seed production; tests, test-file `blood bench` entry points,
+/// and test-file subject-less impls seed test reach; an impl goes live with its subject. In
+/// `Wiring` mode, reach expands `TypedCore` lazily and stops early once every selected candidate
+/// is settled.
+priv fn lint_k2_graph_and_wiring(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    entries_list: [blood_core.DefEntry],
+    mut nodes: Vec<LintNode>,
+    program: blood.drive_core.PkgProgram,
+    explicit_entries: Vec<str>,
+    paths: Vec<str>,
+    scope_filter: Vec<str>,
+    sel_names: Option<Set<str>>,
+    target_paths: Option<Set<str>>,
+    want_wiring: bool,
+    mode: LintReachMode,
+    pkg_kinds: Option<Vec<blood.lint.PkgKind>>,
+    mounted_std: bool,
+    durable: [str],
+) -> LintWiringResult needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let roots_vec: Vec<str> = []
+    let seen_names = Set.new<str>()
+    let root_ids = Set.new<blood_core.DefId>()
+    let manifest_entries = Set.new<str>()
+    if explicit_entries.len() == 0 {
+        roots_vec.push(DEAD_PROGRAM_ENTRY.clone())
+        let _ = seen_names.insert(DEAD_PROGRAM_ENTRY.clone())
+        manifest_entries = lint_manifest_entries(program)
+        for p in program.pkgs {
+            if lint_has_local_entry(p) && seen_names.insert(p.entry.clone()) {
+                roots_vec.push(p.entry.clone())
+            }
+        }
+    } else {
+        for e in explicit_entries {
+            match lint_resolve_explicit_entry(mut cs, nodes.view_of(), entries_list, program, e)? {
+                .Ok(.Exact(ids, root)) => {
+                    for id in move ids { let _ = root_ids.insert(id) }
+                    if seen_names.insert(root.clone()) { roots_vec.push(root) }
+                }
+                .Ok(.Scope(resolved)) => {
+                    for (id, root) in move resolved {
+                        let _ = root_ids.insert(id)
+                        if seen_names.insert(root.clone()) { roots_vec.push(root) }
+                    }
+                }
+                .Err(what) => return LintWiringResult.MissingEntry(what)
+            }
+        }
+    }
+    let is_dead = mode is .Dead
+    let filters: Vec<str> = if is_dead { [cli_path_key(p) for p in paths] } else { [] }
+    let empty_selection = (target_paths is .Some(tp) && tp.len() == 0)
+        || (sel_names is .Some(sn) && sn.len() == 0)
+    if empty_selection {
+        let graph = if is_dead {
+            LintGraph { dead: [], test_only: [], excluded: q_dead_exclusions(roots_vec), paths: filters }
+        } else {
+            lint_empty_graph()
+        }
+        return .Done(graph, Map.new())
+    }
+    let by_id = Map.with_capacity<blood_core.DefId, u64>(nodes.len())
+    for i in 0..nodes.len() { by_id.insert(nodes[i].id, i) }
+    let implicit = q_implicit_roots()
+    let runtime = qv2_runtime_labels()
+    let impls = Map.new<blood_core.DefId, Vec<blood_core.DefId>>()
+    let prod_seeds = Set.new<blood_core.DefId>()
+    let test_seeds = Set.new<blood_core.DefId>()
+    let excluded = Set.new<blood_core.DefId>()
+    let is_probe = mode is LintReachMode.LocalProbe
+    let is_scoped = mode is LintReachMode.ScopedWiring
+    let deferred_impls: Vec<blood_core.DefId> = []
+    let active_paths = Set.new<str>()
+    if want_wiring {
+        let kinds = match pkg_kinds {
+            .Some(k) => k
+            .None => lint_k2_pkg_kinds(nodes.view_of(), entries_list, program)
+        }
+        let sfilters: Vec<str> = if target_paths is .Some { [] } else { [cli_path_key(p) for p in scope_filter] }
+        let seen_files = Set.new<str>()
+        let probe: Vec<blood.lint.UnwiredRow> = []
+        for n in nodes.view_of() {
+            if !seen_files.insert(n.path.clone()) { continue }
+            let in_scope = match target_paths {
+                .Some(tp) => tp.contains(n.path)
+                .None => q_path_matches(n.path, sfilters)
+            }
+            if in_scope {
+                probe.push(blood.lint.UnwiredRow { binding: n.path.clone(), file: n.path.clone(), test_only: true })
+            }
+        }
+        let wired_files = blood.lint.wiring_index(probe, kinds)
+        for p in wired_files.keys_view() { let _ = active_paths.insert(p.clone()) }
+    }
+    let candidates = Set.new<blood_core.DefId>()
+    let preferred_pkgs = Set.new<str>()
+    let impl_indices: Vec<u64> = []
+    let bench_cands: Vec<u64> = []
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        let tag = lint_k2_tag_of(n.tag)
+        let is_fn = tag is Option.Some(blood.codec.DefTag.Fn)
+        let is_test = (n.flags & LINT_NODE_TEST) != 0u8 || tag is Option.Some(blood.codec.DefTag.Test)
+        let is_impl = tag is Option.Some(blood.codec.DefTag.Impl)
+        let public = n.vis is blood.lint.Visibility.Public
+        let name = entries_list[n.entry_idx].name
+        let is_default_entry = explicit_entries.len() == 0 && public && (
+            (!(n.trust is .Std) && manifest_entries.contains(n.full))
+            || (!q_is_test_file(n.path) && (n.full == DEAD_PROGRAM_ENTRY || lint_is_implicit_main_entry(name.label, n.full)))
+        )
+        let is_entry = is_fn && (root_ids.contains(n.id) || is_default_entry)
+        let is_hook = implicit.contains(n.full) || runtime.contains(n.full)
+        let is_export = lint_node_is_public_export(n)
+        let is_excl = is_test || is_impl || is_entry || is_hook || is_export
+        if is_excl { let _ = excluded.insert(n.id) }
+        if is_entry || is_hook || is_export { let _ = prod_seeds.insert(n.id) }
+        if is_test { let _ = test_seeds.insert(n.id) }
+        if is_impl { impl_indices.push(i) }
+        if !is_excl && is_fn && bench_k2_is_candidate(n.full, lint_vis_to_query(n.vis)) {
+            bench_cands.push(i)
+        }
+        if !is_dead && want_wiring && !is_excl && is_fn && public && !n.full.starts_with("std.") && active_paths.contains(n.path) && !q_is_test_file(n.path) {
+            let selected = match target_paths {
+                Option.Some(tp) => tp.contains(n.path)
+                Option.None => match sel_names {
+                    Option.Some(sn) => sn.contains(n.full)
+                    Option.None => true
+                }
+            }
+            if selected {
+                let _ = candidates.insert(n.id)
+                let _ = preferred_pkgs.insert(entries_list[n.entry_idx].name.pkg.clone())
+            }
+        }
+    }
+    if !is_dead && candidates.len() == 0 {
+        return LintWiringResult.Done(lint_empty_graph(), Map.new())
+    }
+    // Resolve `std.perf.Bencher` and hydrate `bench_*` candidates only when reachability actually
+    // runs, reusing `blood bench`'s own discovery rules. Test-file benchmarks seed `test_seeds` so
+    // they keep their test-file helpers alive without masking unwired exports in production files.
+    if bench_cands.len() != 0 {
+        if bench_k2_bencher_in(mut cs, entries_list, mounted_std, durable)? is .Some((bencher_lin, bencher_def)) {
+            for i in bench_cands {
+                let n = nodes[i]
+                let name = entries_list[n.entry_idx].name
+                let .Some((def, targets)) = lint_node_hydrated_form(mut cs, n.id, name)? else { continue }
+                let .Ok = blood.runner.bench_check_fn_sig(def, targets.view_of(), bencher_lin, bencher_def) else { continue }
+                let _ = excluded.insert(n.id)
+                let _ = candidates.remove(n.id)
+                if q_is_test_file(n.path) {
+                    let _ = test_seeds.insert(n.id)
+                } else {
+                    let _ = prod_seeds.insert(n.id)
+                }
+            }
+            if !is_dead && candidates.len() == 0 {
+                return .Done(lint_empty_graph(), Map.new())
+            }
+        }
+    }
+    let entry_at_opt: Option<Map<blood_core.DefId, u64>> = Option.None
+    for i in impl_indices {
+        // Ensure `TypedCore` slot lineages are included so impl subject selection matches full decode.
+        lint_k2_ensure_refs(mut cs, mut nodes, i)?
+        let nid = nodes[i].id
+        let npath = nodes[i].path
+        let nlabel = entries_list[nodes[i].entry_idx].name.label
+        // An impl lives with the type it is `for`, never with the trait it implements:
+        // `impl LiveTrait for DeadType` stays dead with `DeadType`. The subject is the
+        // referenced definition whose name best matches the `_for_` slug of the impl's
+        // label, a type over a trait, exactly as `blood dead` picks it.
+        let best_score = 0u64
+        let best: Vec<blood_core.DefId> = []
+        let external_subject = false
+        if q_impl_for_slug(nlabel) is Option.Some(slug) {
+            let nrefs = nodes[i].refs.len()
+            for k in 0..nrefs {
+                let r = nodes[i].refs[k]
+                if by_id.get_cloned(r) is Option.Some(j) {
+                    if !lint_k2_tag_subject(nodes[j].tag) { continue }
+                    let base = q_slug_match_score(slug, nodes[j].full)
+                    if base == 0 { continue }
+                    let score = if lint_k2_tag_of(nodes[j].tag) is Option.Some(blood.codec.DefTag.Trait) { base } else { base + 1000000u64 }
+                    if score > best_score { best_score = score; best = [r] } else if score == best_score && !best.contains(r) { best.push(r) }
+                } else if (is_probe || is_scoped) && (!mounted_std || r.hi != blood.query.LIBRARY_WRITER) {
+                    // An omitted non-mounted workspace entry matching the impl's slug could
+                    // outscore any local candidate (or provide a dead subject instead of
+                    // promoting this impl to `prod_seeds`). Leave it unwired in `LocalProbe`
+                    // and defer it to the escape check in `ScopedWiring` so any unsettled
+                    // candidate depending on it widens.
+                    if entry_at_opt is Option.None {
+                        let m = Map.with_capacity<blood_core.DefId, u64>(entries_list.len())
+                        for ei in 0..entries_list.len() { m.insert(entries_list[ei].id, ei) }
+                        entry_at_opt = Option.Some(move m)
+                    }
+                    if entry_at_opt is Option.Some(eat) && eat.get_cloned(r) is Option.Some(ei) {
+                        let re = entries_list[ei]
+                        let rfull = blood.declared_join(re.name.ns, re.name.label)
+                        if q_slug_match_score(slug, rfull) != 0u64 {
+                            external_subject = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if external_subject {
+            if is_scoped { deferred_impls.push(nid) }
+            continue
+        }
+        for r in best {
+            impls.push_entry<blood_core.DefId, blood_core.DefId>(r, nid)
+        }
+        if best.len() == 0 {
+            if q_is_test_file(npath) {
+                let _ = test_seeds.insert(nid)
+            } else {
+                let _ = prod_seeds.insert(nid)
+            }
+        }
+    }
+    let prod_watch = if is_dead { Option<Set<blood_core.DefId>>.None } else { Option.Some(candidates.clone()) }
+    let prod = lint_reach_tiered(mut cs, prod_seeds, by_id, mut nodes, entries_list, impls, target_paths, preferred_pkgs, Set.new<blood_core.DefId>(), move prod_watch)?
+    let remaining = Set.new<blood_core.DefId>()
+    if !is_dead {
+        for id in candidates.items_view() { if !prod.contains(id) { let _ = remaining.insert(id) } }
+        if remaining.len() == 0 {
+            return LintWiringResult.Done(lint_empty_graph(), Map.new())
+        }
+        if is_probe {
+            let wiring = Map.new<blood_core.DefId, blood.lint.Wiring>()
+            for id in remaining.items_view() { wiring.insert(id, blood.lint.Wiring.Unknown) }
+            return LintWiringResult.Done(lint_empty_graph(), wiring)
+        }
+        if is_scoped && lint_k2_scoped_escape_hits(mut cs, entries_list, by_id, mut nodes, impl_indices, impls, move deferred_impls, remaining)? {
+            return LintWiringResult.Widen
+        }
+    }
+    let test_watch = if is_dead { Option<Set<blood_core.DefId>>.None } else { Option.Some(remaining.clone()) }
+    let empty_skip = Set.new<blood_core.DefId>()
+    let by_test = if is_dead {
+        lint_reach_tiered(mut cs, test_seeds, by_id, mut nodes, entries_list, impls, target_paths, preferred_pkgs, empty_skip, move test_watch)?
+    } else {
+        lint_reach_tiered(mut cs, test_seeds, by_id, mut nodes, entries_list, impls, target_paths, preferred_pkgs, prod, move test_watch)?
+    }
+    if !is_dead {
+        let test_only = Set.new<blood_core.DefId>()
+        for id in remaining.items_view() {
+            if by_test.contains(id) { let _ = test_only.insert(id) }
+        }
+        let wiring = lint_unwired_roots(mut cs, mut nodes, by_id, impls, prod, test_only)?
+        return LintWiringResult.Done(lint_empty_graph(), wiring)
+    }
+    let dead_cands = Set.new<blood_core.DefId>()
+    let sharers = Map.new<blood_core.DefId, u64>()
+    for i in 0..nodes.len() {
+        let nid = nodes[i].id
+        if excluded.contains(nid) || prod.contains(nid) { continue }
+        lint_k2_ensure_refs(mut cs, mut nodes, i)?
+        let nrefs = nodes[i].refs.len()
+        for k in 0..nrefs {
+            let r = nodes[i].refs[k]
+            sharers.insert(r, (sharers.get_cloned(r) ?? 0u64) + 1u64)
+        }
+    }
+    let dead_items: Vec<DeadItem> = []
+    let tonly: Vec<DeadItem> = []
+    for n in nodes.view_of() {
+        if excluded.contains(n.id) || prod.contains(n.id) { continue }
+        let only_tests = by_test.contains(n.id)
+        let qvis = lint_vis_to_query(n.vis)
+        let key = lint_k2_key(qvis, n.path, n.full)
+        let selected = match target_paths {
+            .Some(tp) => tp.contains(n.path)
+            .None => match sel_names {
+                .Some(sn) => sn.contains(key)
+                .None => q_path_matches(n.path, filters)
+            }
+        }
+        if want_wiring && selected && only_tests && active_paths.contains(n.path) && !q_is_test_file(n.path)
+            && lint_k2_tag_of(n.tag) is .Some(.Fn) && n.vis is .Public && !n.full.starts_with("std.") {
+            let _ = dead_cands.insert(n.id)
+        }
+        if !selected { continue }
+        if only_tests && q_is_test_file(n.path) { continue }
+        let entry = entries_list[n.entry_idx]
+        let site = sites.names.get_view(entry.name)
+        let anchor = match site { Option.Some(s) => sites.anchors.get_cloned(s.lineage), Option.None => Option<blood.ingest.ItemAnchor>.None }
+        let line = match anchor { Option.Some(a) => a.start_line.to_u64(), Option.None => 0u64 }
+        let lines = match sites.context(entry.name) {
+            Option.Some(c) => lint_line_count(c.item_text, c.smap.prefix_bytes)
+            Option.None => lint_line_count("", 0u32)
+        }
+        let item = DeadItem {
+            name: n.full.clone(), binding: key, kind: lint_k2_tag_kind(n.tag),
+            file: n.path.clone(), line, lines, sharers: sharers.get_cloned(n.id) ?? 0u64,
+        }
+        if only_tests { tonly.push(item) } else { dead_items.push(item) }
+    }
+    let wiring = lint_unwired_roots(mut cs, mut nodes, by_id, impls, prod, dead_cands)?
+    let graph = LintGraph { dead: q_sort_dead_items(dead_items), test_only: q_sort_dead_items(tonly), excluded: q_dead_exclusions(roots_vec), paths: filters }
+    LintWiringResult.Done(graph, wiring)
+}

@@ -1,0 +1,210 @@
+/// Linear sibling-sentinel path locks built on [[std.sys.Fs]] without adding service operations.
+///
+/// Each acquisition opens `<dir>/.<leaf>.lock` with [[std.sys.OpenHow.ReadWriteCreateNoFollow]],
+/// confirms via [[std.sys.Fs.stat_fd]] that it is a regular file, and locks that descriptor with
+/// [[std.sys.Fs.lock]]. Keeping the lock on a sibling sentinel that is never unlinked lets holders
+/// replace the target path atomically (for example with [[std.sys.Fs.write_atomic]]) without
+/// splitting concurrent waiters across old and new inodes.
+namespace std.sys
+
+/// Initial retry pause for [[std.sys.Fs.lock_path_within]] (1 ms).
+priv const LOCK_INITIAL_BACKOFF_NS: u64 = 1_000_000
+
+/// Upper bound on a single retry pause for [[std.sys.Fs.lock_path_within]] (64 ms).
+priv const LOCK_MAX_BACKOFF_NS: u64 = 64_000_000
+
+/// Linear cooperative file-lock guard over the sibling sentinel file `<dir>/.<leaf>.lock`.
+///
+/// Release it with [[std.sys.Fs.Lock.release]] under the same [[std.sys.Fs]] provider chain that
+/// acquired it, matching [[std.sys.Fs]] descriptors. Releasing unlocks and closes the descriptor
+/// and never unlinks the sentinel, so concurrent waiters cannot split onto two inodes across an
+/// atomic rename of the target path. Cooperating callers must reserve the sentinel name and must
+/// not unlink or replace the sentinel while any holder or waiter may exist.
+///
+/// `path` is split and joined with [[std.path.host_flavor]], matching [[std.sys.AtomicFile]] and
+/// [[std.sys.Fs.write_atomic]], without resolving symlinks or hardlinks on `path`. This guard
+/// coordinates only with callers locking the same sentinel path, not callers locking `path`
+/// directly. On POSIX hosts, callers targeting virtual layers that fold `\` to `/` (such as
+/// [[std.sys.SimFs]] and [[std.sys.MemFs]]) must pass `/`-separated paths so `\` is not parsed as
+/// part of the leaf.
+///
+/// Invalid input paths (empty, embedded NUL, trailing separator, root or bare volume prefix, a
+/// `.` or `..` leaf, a Windows leaf that is not a single component such as one holding `:`, or a
+/// non-verbatim Windows path with a non-dot component ending in `.` or space, or `:` past the
+/// prefix) fail with `IoKind.Invalid` naming the input `path` without opening anything or reading
+/// [[std.sys.Clock.now]].
+/// Propagated errors from [[std.sys.Fs.open]], [[std.sys.Fs.stat_fd]], and [[std.sys.Fs.lock]] keep
+/// any non-empty path the active [[std.sys.Fs]] layer attached, falling back to the computed
+/// sentinel path. Synthesized errors for non-regular sentinels (`IoKind.IsDir` or `IoKind.Invalid`)
+/// and timeouts (`IoKind.TimedOut`) always name the computed sentinel path.
+///
+/// The sentinel name adds 6 bytes (`.` prefix and `.lock` suffix) without truncating the leaf, so
+/// a leaf near the filesystem's name-length limit fails in [[std.sys.Fs.open]]. Because
+/// [[std.sys.OpenHow.ReadWriteCreateNoFollow]] omits `O_NONBLOCK` on POSIX, a special file at the
+/// sentinel path whose `open` waits (or a POSIX host where `O_RDWR` on a FIFO blocks, since POSIX
+/// leaves that combination unspecified) can block inside [[std.sys.Fs.open]] before
+/// [[std.sys.Fs.stat_fd]] rejects it.
+pub linear struct Fs.Lock {
+    priv fd: std.os.Fd,
+}
+
+/// Sharing mode for [[std.sys.Fs.lock_path]], [[std.sys.Fs.try_lock_path]], and
+/// [[std.sys.Fs.lock_path_within]].
+@derive(Copy, Eq, Show)
+pub enum Fs.Lock.Kind {
+    /// Multiple shared holders may coexist; excludes exclusive holders.
+    Shared,
+    /// Excludes all other shared and exclusive holders.
+    Exclusive,
+}
+
+priv fn Fs.Lock.Kind.blocking_mode(kind: Fs.Lock.Kind) -> std.os.FlockMode {
+    match kind {
+        .Shared => .Shared,
+        .Exclusive => .Exclusive,
+    }
+}
+
+priv fn Fs.Lock.Kind.nonblocking_mode(kind: Fs.Lock.Kind) -> std.os.FlockMode {
+    match kind {
+        .Shared => .SharedNonBlocking,
+        .Exclusive => .ExclusiveNonBlocking,
+    }
+}
+
+/// Computes the sibling sentinel `<dir>/.<leaf>.lock` under the host path flavor.
+priv fn Fs.Lock.sentinel_path(path: str) -> str fails { std.sys.IoError } {
+    if path.is_empty() {
+        fail std.sys.io(.Invalid, path)
+    }
+    if std.text.find_byte_in(path, 0, path.len(), 0) < path.len() {
+        fail std.sys.io(.Invalid, path)
+    }
+    let flavor = std.path.host_flavor()
+    if std.path.is_sep_in(flavor, path.byte(path.len() - 1)) {
+        fail std.sys.io(.Invalid, path)
+    }
+    let .Some(leaf) = std.path.file_name_view_in(flavor, path) else {
+        fail std.sys.io(.Invalid, path)
+    }
+    require_sibling_leaf(flavor, leaf, path, path)?
+    let parent = std.path.parent_in(flavor, path) catch {
+        NotFound => fail std.sys.io(.Invalid, path),
+    }
+    std.path.join_in(flavor, parent, ".$leaf.lock")
+}
+
+/// Opens `sentinel` without following a final symlink and confirms it is a regular file.
+priv fn Fs.Lock.open_sentinel(sentinel: str) -> std.os.Fd
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(sentinel, .ReadWriteCreateNoFollow) catch {
+        error => fail error.with_path(sentinel),
+    }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) catch {
+        error => fail error.with_path(sentinel),
+    }
+    match stat.kind {
+        .File => fd,
+        .Dir => fail std.sys.io(.IsDir, sentinel),
+        .Symlink | .Other => fail std.sys.io(.Invalid, sentinel),
+    }
+}
+
+/// Probes one non-blocking lock on `fd`, returning `false` only on `IoKind.WouldBlock`.
+priv fn Fs.Lock.probe(fd: std.os.Fd, kind: Fs.Lock.Kind, sentinel: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.lock(fd, kind.nonblocking_mode()) {
+        .Ok => true,
+        .Err(error) => {
+            if error.kind is .WouldBlock { false } else { fail error.with_path(sentinel) }
+        },
+    }
+}
+
+/// Acquires a blocking lock of `kind` on the sibling sentinel for `path`.
+///
+/// Virtual layers whose [[std.sys.Fs.lock]] does not wait (such as [[std.sys.SimFs]] and
+/// [[std.sys.MemFs]]) propagate `IoKind.WouldBlock` on contention.
+pub fn Fs.lock_path(path: str, kind: Fs.Lock.Kind = .Exclusive) -> Fs.Lock
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sentinel = Fs.Lock.sentinel_path(path)?
+    let fd = Fs.Lock.open_sentinel(sentinel)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, kind.blocking_mode()) catch {
+        error => fail error.with_path(sentinel),
+    }
+    Fs.Lock { fd: move fd }
+}
+
+/// Attempts to lock the sibling sentinel for `path` without waiting on lock contention.
+///
+/// Returns `.None` when [[std.sys.Fs.lock]] reports `IoKind.WouldBlock` and fails on other I/O
+/// errors, closing the sentinel descriptor before returning in both cases.
+pub fn Fs.try_lock_path(path: str, kind: Fs.Lock.Kind = .Exclusive) -> Option<Fs.Lock>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sentinel = Fs.Lock.sentinel_path(path)?
+    let fd = Fs.Lock.open_sentinel(sentinel)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if Fs.Lock.probe(fd, kind, sentinel)? {
+        .Some(Fs.Lock { fd: move fd })
+    } else {
+        std.sys.Fs.close_quiet(move fd)
+        .None
+    }
+}
+
+/// Attempts to lock the sibling sentinel for `path`, waiting up to `timeout` on contention.
+///
+/// Always performs at least one immediate non-blocking attempt after opening the sentinel, even if
+/// opening or `std.u64.MAX` saturation already reached the deadline. A zero or negative `timeout`
+/// never reads or sleeps on [[std.sys.Clock]] and fails with `IoKind.TimedOut` on contention. A
+/// positive `timeout` computes its deadline from [[std.sys.Clock.now]] with
+/// [[std.u64.saturating_add]] before opening the sentinel, keeps the single validated descriptor
+/// open across retries, and checks `Clock.now() >= deadline` after each contended attempt. While
+/// time remains, it sleeps with exponential backoff from 1 ms up to 64 ms clamped to
+/// `deadline - now` and probes once more on wake (expecting [[std.sys.Clock.now]] to advance across
+/// [[std.sys.Clock.sleep]]). Because the probe runs after waking so the final clamped sleep is not
+/// wasted, that probe can still succeed when the sleep wakes at or past the deadline, provided the
+/// lock is available when probed. On timeout or error, closes the descriptor without unlocking and
+/// fails, reporting `IoKind.TimedOut` with the computed sentinel path on timeout.
+pub fn Fs.lock_path_within(
+    path: str,
+    timeout: std.time.Duration,
+    kind: Fs.Lock.Kind = .Exclusive,
+) -> Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let sentinel = Fs.Lock.sentinel_path(path)?
+    let deadline: Option<u64> = if timeout.ns > 0 {
+        .Some(std.sys.Clock.now().saturating_add(timeout.ns.to_u64()))
+    } else {
+        .None
+    }
+    let fd = Fs.Lock.open_sentinel(sentinel)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    loop (backoff: u64 = LOCK_INITIAL_BACKOFF_NS) {
+        if Fs.Lock.probe(fd, kind, sentinel)? {
+            break
+        }
+        let .Some(limit) = deadline else {
+            fail std.sys.io(.TimedOut, sentinel)
+        }
+        let now = std.sys.Clock.now()
+        if now >= limit {
+            fail std.sys.io(.TimedOut, sentinel)
+        }
+        let step = std.num.min(backoff, limit - now)
+        std.sys.Clock.sleep(std.time.nanos(step))
+        continue(std.num.min(backoff * 2, LOCK_MAX_BACKOFF_NS))
+    }
+    Fs.Lock { fd: move fd }
+}
+
+/// Unlocks and closes `lock` without unlinking its sibling sentinel file.
+///
+/// Must run under the same [[std.sys.Fs]] provider chain that acquired `lock`. Secondary errors
+/// from unlocking or closing are ignored so cleanup stays infallible.
+pub fn Fs.Lock.release(move lock: Fs.Lock) needs { std.sys.Fs } {
+    let Fs.Lock { fd } = move lock
+    std.sys.Fs.lock(fd, .Unlock) ?? ()
+    std.sys.Fs.close_quiet(move fd)
+}

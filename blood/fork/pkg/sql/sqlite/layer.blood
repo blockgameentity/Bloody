@@ -1,0 +1,184 @@
+/// Public `sql.Db` and `Sqlite` layers backed by `pkg/bsqlite`.
+namespace sql.sqlite
+
+priv layer PoolDb(pool: Pool): sql.Db needs { std.sys.Fs, std.sys.Clock } {
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { pool_run(pool, tx, kind, s, params, stmt_id)? }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { pool_run_batch(pool, tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { pool_exec_script(pool, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { pool_begin(pool, mode)? }
+    fn begin_with_foreign_keys(mode: sql.ForeignKeysMode) -> (u64, sql.ForeignKeysMode) fails { sql.Error } {
+        pool_begin_with_foreign_keys(pool, mode)?
+    }
+    fn commit(tx_id: u64) fails { sql.Error } { pool_commit(pool, tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { pool_rollback(pool, tx_id)? }
+}
+
+priv fn pool_migrate(pool: Pool, migrations: [sql.Migration]) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { PoolDb(pool) } {
+        sql.migrate(migrations)?
+    }
+}
+
+// In-memory pools have no file path and never open WAL readers, so providing `std.sys.Fs.Empty`
+// internally keeps `Memory` / `MemoryWith` free of `std.sys.Fs` while failing closed on any
+// unexpected filesystem access.
+priv fn mem_pool_open(busy_ms: u64) -> Pool fails { sql.Error } {
+    provide { std.sys.Fs.Empty } { pool_open_memory(busy_ms)? }
+}
+
+priv fn mem_pool_close(move p: Pool) {
+    provide { std.sys.Fs.Empty } { pool_close(move p) }
+}
+
+/// Configuration options for `Open`.
+/// Pass fields as trailing labeled arguments (`sql.sqlite.Open(path, readers: 4, busy_ms: 2_000)`,
+/// `trusted: true`, `scratch: .Some(dir)`), omit any field for its default, or pass `.{}` for all
+/// defaults.
+@derive(Eq, Show)
+pub struct OpenOptions {
+    /// Read-only WAL reader connections (`0` uses the single writer).
+    pub readers: u64 = 0u64,
+    /// SQLite `busy_timeout`, open-contention wait, poisoned-connection replacement retry wait,
+    /// and pool checkout wait in milliseconds (defaults to `DEFAULT_BUSY_TIMEOUT_MS`). `Open`
+    /// shares one budget across opening and configuring the writer and any initial WAL readers;
+    /// poisoned writer and reader replacement each use a fresh budget. `0` and Wasm make a single
+    /// attempt without timed retries.
+    pub busy_ms: u64 = DEFAULT_BUSY_TIMEOUT_MS,
+    /// Per-connection prepared-statement cache policy (defaults to LRU capacity `DEFAULT_STMT_CACHE_CAP`).
+    /// Passing `Lru { cap: 0 }` fails with `sql.Error.Usage` — use `StmtCache.Off` instead.
+    pub stmt_cache: sql.StmtCache = .Lru { cap: DEFAULT_STMT_CACHE_CAP },
+    /// Strictly opt-in trusted writer mode (defaults to `false`). Opens the writer via
+    /// `bsqlite.Database.open_rw_trusted` (when `scratch` is `.None`) or
+    /// `bsqlite.Database.open_writer_trusted` (when `scratch` is `.Some`), skipping the full-DB
+    /// B-tree/freelist admission walk and enabling trusted-gated secondary-index fast paths.
+    /// Strictly for caller-vouched local databases; never use on untrusted or attacker-controlled
+    /// files. Preserved across poisoned-writer replacement.
+    pub trusted: bool = false,
+    /// Optional scratch directory for temporary spill files (defaults to `.None`). When `.None`,
+    /// uses `open_rw` / `open_rw_trusted` (validates `path` and creates missing parent
+    /// directories, spilling beside the DB). When `.Some(dir)`, uses `open_writer` /
+    /// `open_writer_trusted` with `dir` directly (does not create missing parent directories;
+    /// empty `""` selects the DB parent; embedded NUL fails `sql.Error.Usage`). Preserved across
+    /// poisoned-writer replacement.
+    pub scratch: Option<str> = .None,
+}
+
+/// Configuration options for `MemoryWith`.
+/// Pass fields as trailing labeled arguments (`sql.sqlite.MemoryWith(busy_ms: 100, stmt_cache: .Off)`
+/// or `sql.sqlite.MemoryWith(migrations: migs)`), omit any field for its default, or pass `.{}`.
+@derive(Eq, Show)
+pub struct MemoryOptions {
+    /// SQLite `busy_timeout` and pool checkout wait in milliseconds (defaults to `DEFAULT_BUSY_TIMEOUT_MS`).
+    pub busy_ms: u64 = DEFAULT_BUSY_TIMEOUT_MS,
+    /// Per-connection prepared-statement cache policy (defaults to LRU capacity `DEFAULT_STMT_CACHE_CAP`).
+    /// Passing `Lru { cap: 0 }` fails with `sql.Error.Usage` — use `StmtCache.Off` instead.
+    pub stmt_cache: sql.StmtCache = .Lru { cap: DEFAULT_STMT_CACHE_CAP },
+    /// Optional forward-only migrations applied via `sql.migrate` before entering the scope.
+    pub migrations: Vec<sql.Migration> = [],
+}
+
+priv fn pool_open_options(path: str, options: OpenOptions) -> Pool needs { std.sys.Fs } fails { sql.Error } {
+    let cap: u64 = options.stmt_cache.cap()?
+    pool_open_with_cache(path, options.readers, options.busy_ms, cap, options.trusted, options.scratch)?
+}
+
+priv fn mem_pool_open_options(options: MemoryOptions) -> Pool needs { std.sys.Clock } fails { sql.Error } {
+    let cap: u64 = options.stmt_cache.cap()?
+    provide { std.sys.Fs.Empty } {
+        let pool: Pool = pool_open_memory_with_cache(options.busy_ms, cap)?
+        errdefer pool_close(move pool)
+        if options.migrations.len() > 0u64 {
+            let _ = pool_migrate(pool, options.migrations.view_of())?
+        }
+        move pool
+    }
+}
+
+/// File-backed SQLite layer configured via `OpenOptions` (WAL, `synchronous = NORMAL`,
+/// `foreign_keys = ON`, supporting trailing labeled arguments such as
+/// `sql.sqlite.Open(path, readers: 4, busy_ms: 2_000)` as well as partial overrides and `.{}`).
+/// `readers == 0` uses a single writer; `readers > 0` adds read-only WAL connections (falling back
+/// to the writer outside Linux/macOS, when WAL is unavailable, or when the file is not yet
+/// materialized). Provides both `sql.Db` and `Sqlite`, and closes the pool cleanly on `provide`
+/// exit (rolling back any uncommitted transaction best-effort). Requires `std.sys.Clock` and
+/// stamps each connection's UTC wall clock from `std.sys.Clock.wall()` before each `run` statement,
+/// `run_batch` operation, writer pragma query, and `commit`, and once on entry to `exec_script`.
+///
+/// Nested transactions inside an open `sql.tx` must use `provide { sql.InTx(tx.id()) }`
+/// (savepoints), not a second `Db.begin` (which waits on the single writer and fails `Busy`).
+pub layer Open(path: str, options: OpenOptions): sql.Db, Sqlite needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let pool: Pool = pool_open_options(path, options)?
+    defer pool_close(move pool)
+
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { pool_run(pool, tx, kind, s, params, stmt_id)? }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { pool_run_batch(pool, tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { pool_exec_script(pool, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { pool_begin(pool, mode)? }
+    fn begin_with_foreign_keys(mode: sql.ForeignKeysMode) -> (u64, sql.ForeignKeysMode) fails { sql.Error } {
+        pool_begin_with_foreign_keys(pool, mode)?
+    }
+    fn commit(tx_id: u64) fails { sql.Error } { pool_commit(pool, tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { pool_rollback(pool, tx_id)? }
+    fn pragma_i64(name: str) -> i64 fails { sql.Error } { pool_pragma_i64(pool, name)? }
+    fn pragma_str(name: str) -> str fails { sql.Error } { pool_pragma_str(pool, name)? }
+    fn pragma_exec(pragma: str) fails { sql.Error } { pool_pragma_exec(pool, pragma)? }
+    fn last_insert_rowid() -> i64 fails { sql.Error } { pool_last_insert_rowid(pool)? }
+    fn changes() -> i64 fails { sql.Error } { pool_changes(pool)? }
+    fn wal_checkpoint_mode(mode: CheckpointMode) -> CheckpointStatus fails { sql.Error } { pool_wal_checkpoint(pool, mode)? }
+}
+
+/// Fresh isolated in-memory SQLite database with `foreign_keys = ON`, `busy_ms = 5000`, and default
+/// prepared-statement caching. Requires no `std.sys.Fs` capability; requires `std.sys.Clock` to
+/// stamp the UTC wall clock from `std.sys.Clock.wall()` before each `run` statement, `run_batch`
+/// operation, writer pragma query, and `commit`, and once on entry to `exec_script`. Closes on `provide` exit.
+pub layer Memory: sql.Db, Sqlite needs { std.sys.Clock } fails { sql.Error } {
+    let pool: Pool = mem_pool_open(DEFAULT_BUSY_TIMEOUT_MS)?
+    defer mem_pool_close(move pool)
+
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_run(pool, tx, kind, s, params, stmt_id)? } }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_run_batch(pool, tx, ops)? } }
+    fn exec_script(s: str) fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_exec_script(pool, s)? } }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_begin(pool, mode)? } }
+    fn begin_with_foreign_keys(mode: sql.ForeignKeysMode) -> (u64, sql.ForeignKeysMode) fails { sql.Error } {
+        provide { std.sys.Fs.Empty } { pool_begin_with_foreign_keys(pool, mode)? }
+    }
+    fn commit(tx_id: u64) fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_commit(pool, tx_id)? } }
+    fn rollback(tx_id: u64) fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_rollback(pool, tx_id)? } }
+    fn pragma_i64(name: str) -> i64 fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_pragma_i64(pool, name)? } }
+    fn pragma_str(name: str) -> str fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_pragma_str(pool, name)? } }
+    fn pragma_exec(pragma: str) fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_pragma_exec(pool, pragma)? } }
+    fn last_insert_rowid() -> i64 fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_last_insert_rowid(pool)? } }
+    fn changes() -> i64 fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_changes(pool)? } }
+    fn wal_checkpoint_mode(mode: CheckpointMode) -> CheckpointStatus fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_wal_checkpoint(pool, mode)? } }
+}
+
+/// Fresh isolated in-memory SQLite database configured via `MemoryOptions` (custom `busy_ms`,
+/// `stmt_cache`, and optional initial `migrations` applied via `sql.migrate` before entering the
+/// scope). If any migration fails, the database is closed before returning the error. Requires no
+/// `std.sys.Fs` capability; requires `std.sys.Clock` to stamp the UTC wall clock from
+/// `std.sys.Clock.wall()` before each `run` statement, `run_batch` operation, writer pragma query,
+/// and `commit`, and once on entry to `exec_script`.
+pub layer MemoryWith(options: MemoryOptions): sql.Db, Sqlite needs { std.sys.Clock } fails { sql.Error } {
+    let pool: Pool = mem_pool_open_options(options)?
+    defer mem_pool_close(move pool)
+
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_run(pool, tx, kind, s, params, stmt_id)? } }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_run_batch(pool, tx, ops)? } }
+    fn exec_script(s: str) fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_exec_script(pool, s)? } }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_begin(pool, mode)? } }
+    fn begin_with_foreign_keys(mode: sql.ForeignKeysMode) -> (u64, sql.ForeignKeysMode) fails { sql.Error } {
+        provide { std.sys.Fs.Empty } { pool_begin_with_foreign_keys(pool, mode)? }
+    }
+    fn commit(tx_id: u64) fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_commit(pool, tx_id)? } }
+    fn rollback(tx_id: u64) fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_rollback(pool, tx_id)? } }
+    fn pragma_i64(name: str) -> i64 fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_pragma_i64(pool, name)? } }
+    fn pragma_str(name: str) -> str fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_pragma_str(pool, name)? } }
+    fn pragma_exec(pragma: str) fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_pragma_exec(pool, pragma)? } }
+    fn last_insert_rowid() -> i64 fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_last_insert_rowid(pool)? } }
+    fn changes() -> i64 fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_changes(pool)? } }
+    fn wal_checkpoint_mode(mode: CheckpointMode) -> CheckpointStatus fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_wal_checkpoint(pool, mode)? } }
+}

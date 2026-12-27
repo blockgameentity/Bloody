@@ -1,0 +1,844 @@
+/// Shared process-execution types, `--prepare`/`--cleanup` hook orchestration, OS dispatch,
+/// parity comparison, and the full [[execute_suite]] lifecycle.
+namespace bbench
+
+priv const PARITY_READ_CHUNK: u64 = 65_536
+priv const DEFAULT_RANDOM_SEED: u64 = 0xb100_dbec_4200_0001u64
+priv const DEFAULT_LOCK_DIR_NAME: str = "bbench-epoch-lock"
+priv const HIGH_LOAD_WARN_THRESHOLD: f64 = 1.0
+
+@derive(Copy)
+priv enum StdoutMode {
+    DevNull,
+    Pipe,
+    Capture { order: VerifyOrder, hash: ParityHash },
+}
+
+@derive(Copy)
+enum VerifySwitch {
+    Off,
+    On,
+}
+
+@derive(Copy)
+enum RunOrigin {
+    Live,
+    Ingested,
+}
+
+@derive(Copy)
+priv struct ReapedUsage {
+    priv exit_code: i32,
+    priv peak_rss_bytes: u64,
+    priv user_ns: u64,
+    priv sys_ns: u64,
+    priv minor_faults: Option<u64>,
+    priv major_faults: Option<u64>,
+    priv voluntary_csw: Option<u64>,
+    priv involuntary_csw: Option<u64>,
+    priv page_faults: Option<u64>,
+}
+
+priv fn empty_reaped_usage() -> ReapedUsage {
+    ReapedUsage { exit_code: -1, peak_rss_bytes: 0, user_ns: 0, sys_ns: 0, minor_faults: .None, major_faults: .None, voluntary_csw: .None, involuntary_csw: .None, page_faults: .None }
+}
+
+priv struct ChildOutcome {
+    priv usage: ReapedUsage,
+    priv wall_ns: u64,
+    priv stdout_bytes: u64,
+    priv digest: [u8; 32],
+    priv hw: Option<std.perf.HwSample> = Option.None,
+    priv rss_floor_bytes: u64 = 0u64,
+}
+
+priv struct TimedRun {
+    priv sample: Sample,
+    priv rss_floor_bytes: u64,
+}
+
+@derive(Copy)
+priv struct RawParityCapture {
+    priv exit_code: i32,
+    priv stdout_bytes: u64,
+    priv digest: [u8; 32],
+}
+
+priv fn exit_to_code(e: std.sys.Exit) -> i32 {
+    match e {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => -(number.to_i32()),
+        .Unknown => -1,
+    }
+}
+
+priv fn fmt_exit_code(code: i32) -> str {
+    if code < 0 {
+        let sig: i64 = -(code.to_i64())
+        "signal $sig"
+    } else {
+        "$code"
+    }
+}
+
+priv fn sample_from_outcome(round: u64, seq: u64, outcome: ChildOutcome) -> Sample {
+    let (hw_en, hw_run): (Option<u64>, Option<u64>) = match outcome.hw {
+        .Some(h) => (h.time_enabled, h.time_running),
+        .None => (.None, .None),
+    }
+    Sample {
+        round,
+        seq,
+        wall_ns: outcome.wall_ns,
+        peak_rss_bytes: outcome.usage.peak_rss_bytes,
+        user_ns: outcome.usage.user_ns,
+        sys_ns: outcome.usage.sys_ns,
+        minor_faults: outcome.usage.minor_faults,
+        major_faults: outcome.usage.major_faults,
+        voluntary_csw: outcome.usage.voluntary_csw,
+        involuntary_csw: outcome.usage.involuntary_csw,
+        exit_code: outcome.usage.exit_code,
+        hw: outcome.hw,
+        hw_time_enabled: hw_en,
+        hw_time_running: hw_run,
+        hw_mux_status: hw_mux_status_of(hw_en, hw_run),
+        page_faults: outcome.usage.page_faults,
+    }
+}
+
+/// Probes OS, kernel release, CPU architecture, CPU brand/model, and core count without exposing
+/// private hostnames or home paths.
+priv fn detect_host_info() -> HostInfo needs { std.sys.Fs, std.os.Libc, std.sys.Env, BenchWaitSys } {
+    if std.os.target_os() == 2u8 {
+        win_detect_host_info()
+    } else {
+        unix_detect_host_info()
+    }
+}
+
+/// Runs an untimed `--prepare` or `--cleanup` hook (with `argv` built via [[hook_shell_mode]] in [[parse_cli]]) with stdin/stdout/stderr attached to `/dev/null` (`NUL` on Windows).
+priv fn run_hook_once(argv: Vec<str>, raw_cmd: str, flag_name: str, cwd: Option<str>, envp: Vec<str>, path_env: str, shell: ShellMode) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, BenchWaitSys } {
+    let eff_shell: ShellMode = hook_shell_mode(shell)
+    if std.os.target_os() == 2u8 {
+        win_run_hook_once(argv, raw_cmd, flag_name, cwd, envp, path_env, eff_shell)
+    } else {
+        unix_run_hook_once(argv, raw_cmd, flag_name, cwd, envp, eff_shell)
+    }
+}
+
+priv fn run_prepare(spec: CommandSpec, cwd: Option<str>, envp: Vec<str>, path_env: str, shell: ShellMode) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, BenchWaitSys } {
+    if spec.prepare is .Some(prep_argv) {
+        let prep_raw: str = spec.prepare_raw ?? ""
+        return run_hook_once(prep_argv, prep_raw, "--prepare", cwd, envp, path_env, shell)
+    }
+    .Ok(())
+}
+
+/// Runs `--cleanup` after any prepared attempt (including init, pipe, or spawn failure), keeping
+/// the primary error when `primary_ok` is false.
+priv fn run_cleanup(spec: CommandSpec, cwd: Option<str>, envp: Vec<str>, path_env: str, shell: ShellMode, primary_ok: bool) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, BenchWaitSys } {
+    if spec.cleanup is .Some(clean_argv) {
+        let clean_raw: str = spec.cleanup_raw ?? ""
+        match run_hook_once(clean_argv, clean_raw, "--cleanup", cwd, envp, path_env, shell) {
+            .Ok(_) => (),
+            .Err(e) => if primary_ok { return .Err(e) },
+        }
+    }
+    .Ok(())
+}
+
+priv fn resolve_lock_dir(mode: LockMode) -> Option<str> needs { std.sys.Env } {
+    match mode {
+        .Off => .None,
+        .Default => .Some(std.path.join(std.sys.temp_dir(), DEFAULT_LOCK_DIR_NAME)),
+        .Dir { path } => .Some(path.clone()),
+    }
+}
+
+priv fn format_lock_lost(dir: str, epoch: u64, top: Option<u64>) -> SuiteError {
+    let detail: str = match top {
+        .Some(t) => "reclaimed at epoch $t",
+        .None => "lock record removed",
+    }
+    SuiteError.LockFailed {
+        message: "--lock '$dir': lock lost while running (held epoch $epoch, $detail)",
+    }
+}
+
+priv fn release_opt_lock_quiet(move lock: Option<std.perf.EpochLock>) needs { std.sys.Fs, std.sys.Clock } {
+    match move lock {
+        .Some(l) => std.perf.EpochLock.release_quiet(move l),
+        .None => (),
+    }
+}
+
+priv fn acquire_suite_lock(move dir_opt: Option<str>, cfg: std.perf.EpochLockConfig) -> Result<SuiteLock, SuiteError> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(dir) = dir_opt else {
+        return .Ok(SuiteLock { lock: .None, dir: "", last_renew_ns: 0u64, renew_every_ns: 0u64 })
+    }
+    let owner: str = "bbench-${std.os.current_pid()}"
+    let renew_every_ns: u64 = if cfg.stale_after_ns >= 4u64 { cfg.stale_after_ns / 4u64 } else { 1u64 }
+    let now: u64 = std.sys.Clock.now()
+    try {
+        let l: std.perf.EpochLock = std.perf.EpochLock.try_acquire(dir.clone(), owner, cfg)?
+        .Ok(SuiteLock { lock: .Some(move l), dir, last_renew_ns: now, renew_every_ns })
+    } catch {
+        std.perf.LockBusy { holder } => .Err(SuiteError.LockFailed {
+            message: "--lock '$dir': lock is held by '${holder.owner}' (epoch ${holder.epoch})",
+        }),
+        std.sys.IoError { kind, .. } => .Err(SuiteError.LockFailed {
+            message: "--lock '$dir': $kind",
+        }),
+    }
+}
+
+priv fn suite_lock_renew_if_due(mut lease: SuiteLock) -> Result<(), SuiteError> needs { std.sys.Fs, std.sys.Clock } {
+    if lease.lock is .None { return .Ok(()) }
+    let now: u64 = std.sys.Clock.now()
+    if now >= lease.last_renew_ns && now - lease.last_renew_ns < lease.renew_every_ns {
+        return .Ok(())
+    }
+    let l: std.perf.EpochLock = match std.Option.take(mut lease.lock) {
+        .Some(v) => v,
+        .None => return .Ok(()),
+    }
+    let res: Result<(), SuiteError> = try {
+        std.perf.EpochLock.renew(mut l)?
+        lease.last_renew_ns = std.sys.Clock.now()
+        .Ok(())
+    } catch {
+        std.perf.LockLost { epoch, top } => .Err(format_lock_lost(lease.dir, epoch, top)),
+        std.sys.IoError { kind, .. } => .Err(SuiteError.LockFailed {
+            message: "--lock '${lease.dir}': renew failed: $kind",
+        }),
+    }
+    let prev: Option<std.perf.EpochLock> = std.mem.replace(mut lease.lock, .Some(move l))
+    release_opt_lock_quiet(move prev)
+    res
+}
+
+priv fn release_suite_lock(move lease: SuiteLock) -> Result<(), SuiteError> needs { std.sys.Fs, std.sys.Clock } {
+    let SuiteLock { lock, dir, .. } = move lease
+    match move lock {
+        .None => .Ok(()),
+        .Some(l) => try {
+            std.perf.EpochLock.release(move l)?
+            .Ok(())
+        } catch {
+            std.perf.LockLost { epoch, top } => .Err(format_lock_lost(dir, epoch, top)),
+            std.sys.IoError { kind, .. } => .Err(SuiteError.LockFailed {
+                message: "--lock '$dir': release failed: $kind",
+            }),
+        },
+    }
+}
+
+priv fn release_suite_lock_quiet(move lease: SuiteLock) needs { std.sys.Fs, std.sys.Clock } {
+    let SuiteLock { lock, .. } = move lease
+    release_opt_lock_quiet(move lock)
+}
+
+/// Tracks host 1-minute load average before warmup/timed runs, peak across rounds, and after.
+@derive(Copy, std.Eq, std.Show)
+priv struct LoadTracker {
+    priv before: Option<f64>,
+    priv peak: Option<f64>,
+    priv after: Option<f64>,
+}
+
+priv fn load_tracker_new(initial: Option<f64>) -> LoadTracker {
+    let clean: Option<f64> = match initial {
+        .Some(v) if v.is_finite() && v >= 0.0 => .Some(v),
+        _ => .None,
+    }
+    LoadTracker { before: clean, peak: clean, after: clean }
+}
+
+priv fn load_tracker_record(mut t: LoadTracker, sample: Option<f64>) {
+    let .Some(v) = sample else { return }
+    if !v.is_finite() || v < 0.0 {
+        return
+    }
+    match t.before {
+        .None => t.before = .Some(v),
+        .Some(bf) => if !bf.is_finite() || bf < 0.0 { t.before = .Some(v) },
+    }
+    t.after = .Some(v)
+    match t.peak {
+        .None => t.peak = .Some(v),
+        .Some(pk) => if !pk.is_finite() || pk < 0.0 || v > pk { t.peak = .Some(v) },
+    }
+}
+
+priv fn load_threshold_decimals(limit: f64) -> u8 {
+    if limit > 0.0 && limit < 0.01 { 4u8 } else { 2u8 }
+}
+
+priv fn fmt_load_threshold(limit: f64) -> str {
+    fmt_f64(limit, load_threshold_decimals(limit))
+}
+
+/// Format an observed load that failed `cur <= limit` alongside `limit` at a shared decimal width,
+/// widening from `load_threshold_decimals(limit)` until the strings differ (so monotone rounding
+/// keeps finite `cur` strictly above `limit`), falling back to shortest round-trip decimals past
+/// 18 fractional digits.
+priv fn fmt_load_exceeded(cur: f64, limit: f64) -> (str, str) {
+    let dec: u8 = load_threshold_decimals(limit)
+    let lim_norm: f64 = if limit == 0.0 { 0.0 } else { limit }
+    if !cur.is_finite() {
+        return (fmt_f64(cur, dec), fmt_f64(lim_norm, dec))
+    }
+    let cur_s: str = fmt_f64(cur, dec)
+    let lim_s: str = fmt_f64(lim_norm, dec)
+    while cur_s == lim_s && dec < 18u8 {
+        dec += 1u8
+        cur_s = fmt_f64(cur, dec)
+        lim_s = fmt_f64(lim_norm, dec)
+    }
+    if cur_s == lim_s {
+        return ("$cur", "$lim_norm")
+    }
+    (move cur_s, move lim_s)
+}
+
+priv fn check_max_load_phase(load_1m: Option<f64>, max_load: Option<f64>, phase: str) -> Result<(), SuiteError> {
+    let .Some(limit) = max_load else { return .Ok(()) }
+    if !limit.is_finite() || limit < 0.0 {
+        return .Err(SuiteError.LoadTooHigh {
+            message: "--max-load must be a non-negative finite number",
+        })
+    }
+    let suffix: str = if phase.len() > 0u64 { " ($phase)" } else { "" }
+    match load_1m {
+        .Some(cur) => {
+            if !cur.is_finite() || cur > limit {
+                let (cur_s, lim_s) = fmt_load_exceeded(cur, limit)
+                .Err(SuiteError.LoadTooHigh {
+                    message: "host 1-minute load average $cur_s exceeds --max-load $lim_s$suffix",
+                })
+            } else {
+                .Ok(())
+            }
+        },
+        .None => .Err(SuiteError.LoadTooHigh {
+            message: "unable to read host 1-minute load average on this platform (--max-load ${fmt_load_threshold(limit)})$suffix",
+        }),
+    }
+}
+
+/// Runs the complete benchmark lifecycle: path validation, optional epoch lock and load gate,
+/// binary inspection, untimed parity preflight (BLAKE3 default or SHA-256 via `--verify-hash`), interleaved warmup, scheduled timed rounds
+/// (with optional Linux hardware PMU counters), statistical synthesis, and exit-code determination
+/// (`0` all clean, `1` parity mismatch or failed regression gate, `2` input/preflight gate failure).
+priv fn execute_suite(opts: BenchOptions) -> Result<(SuiteReport, u8), SuiteError> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, BenchWaitSys } {
+    if opts.pin_cpu.is_some() && !std.os.linux() {
+        return .Err(SuiteError.Unsupported { message: "--pin is only supported on Linux" })
+    }
+    if validate_paths_up_front(opts) is .Err(message) {
+        return .Err(SuiteError.InvalidPath { message })
+    }
+
+    // Read the baseline before acquiring the lock or spawning: a bad --compare path is a
+    // command-line error and should cost no lock epoch or benchmark time.
+    let baseline_path: Option<str> = .None
+    let baseline_rows: Vec<BaselineRow> = []
+    if opts.compare.clone() is .Some(path) {
+        let doc: BaselineDoc = match load_baseline(path.clone()) {
+            .Ok(d) => d,
+            .Err(message) => return .Err(SuiteError.InvalidBaseline { message }),
+        }
+        baseline_path = .Some(path)
+        baseline_rows = doc.results
+    }
+
+    let ingested: Option<IngestBundle> = match opts.ingest_jsonl.clone() {
+        .None => .None,
+        .Some(ip) => {
+            let b: IngestBundle = match load_ingest_jsonl(ip, opts.hw_mux, opts.ingest_names.view_of()) {
+                .Ok(v) => v,
+                .Err(message) => return .Err(SuiteError.InvalidIngest { message }),
+            }
+            if opts.ingest_bins.len() > b.groups.len() {
+                return .Err(SuiteError.InvalidIngest { message: "more --bin paths (${opts.ingest_bins.len()}) than ingested commands (${b.groups.len()})" })
+            }
+            if opts.coded_bytes.len() > b.groups.len() {
+                return .Err(SuiteError.InvalidIngest { message: "more --coded-bytes values (${opts.coded_bytes.len()}) than ingested commands (${b.groups.len()})" })
+            }
+            .Some(b)
+        },
+    }
+
+    let lease: SuiteLock = match acquire_suite_lock(resolve_lock_dir(opts.lock), std.perf.EpochLockConfig {}) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    let res: Result<(SuiteReport, u8), SuiteError> = match move ingested {
+        .Some(bundle) => execute_suite_ingest_locked(opts, move bundle, move baseline_path, baseline_rows, mut lease),
+        .None => execute_suite_locked(opts, move baseline_path, baseline_rows, mut lease),
+    }
+    match res {
+        .Ok(pair) => match release_suite_lock(move lease) {
+            .Ok(()) => .Ok(pair),
+            .Err(e) => .Err(e),
+        },
+        .Err(e) => {
+            release_suite_lock_quiet(move lease)
+            .Err(e)
+        },
+    }
+}
+
+priv fn execute_suite_locked(
+    opts: BenchOptions,
+    move baseline_path: Option<str>,
+    baseline_rows: Vec<BaselineRow>,
+    mut lease: SuiteLock,
+) -> Result<(SuiteReport, u8), SuiteError> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, BenchWaitSys } {
+    let locked: bool = !(lease.lock is .None)
+    let num_cmds: u64 = opts.commands.len()
+    let runs: u64 = effective_runs(opts)
+    let do_verify: bool = verify_active(opts.verify, num_cmds)
+    let is_sorted: bool = opts.verify_order is .SortedLines
+    let is_win: bool = std.os.target_os() == 2u8
+    let stdin_path: str = opts.stdin_file ?? (if is_win { "NUL" } else { "/dev/null" })
+    let inherited: Vec<str> = if is_win {
+        if opts.env_vars.len() > 0 { provide { std.sys.ProcSys } { std.sys.inherited_env() } } else { [] }
+    } else {
+        provide { std.sys.ProcSys } { std.sys.inherited_env() }
+    }
+    let os_tag: u8 = std.os.target_os()
+    let envp: Vec<str> = if is_win && opts.env_vars.len() == 0 {
+        []
+    } else {
+        merge_env(inherited, opts.env_vars)
+    }
+    let path_env: str = if is_win {
+        std.sys.Env.var("PATH") ?? (std.sys.Env.var("Path") ?? "")
+    } else {
+        std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    }
+    let child_path_env: str = if is_win && opts.env_vars.len() == 0u64 {
+        path_env.clone()
+    } else {
+        env_path_from_for(envp.view_of(), path_env, os_tag)
+    }
+    let inspect_path: str = if opts.shell is .Direct { path_env.clone() } else { child_path_env.clone() }
+    let base_host: HostInfo = detect_host_info()
+    let load_before: Option<f64> = std.perf.host_loadavg_1m()
+    if check_max_load_phase(load_before, opts.max_load, "before run") is .Err(e) {
+        return .Err(e)
+    }
+    let stat_before: Option<ProcStatCpu> = if !is_win { read_proc_stat_cpu() } else { .None }
+    let load_tr: LoadTracker = load_tracker_new(load_before)
+    let suite_notes: Vec<str> = []
+    if !opts.hw && (opts.hw_mux is .Strict) {
+        suite_notes.push("--strict-hw-mux has no effect on live runs without --hw")
+    }
+    let chosen_seed: Option<u64> = choose_random_seed(opts)
+
+    let timed_stdout: StdoutMode = match opts.output {
+        .Null => StdoutMode.DevNull,
+        .Pipe => StdoutMode.Pipe,
+    }
+    let is_unix_direct: bool = !is_win && (opts.shell is .Direct)
+    let exec_paths: Vec<str> = Vec.with_capacity(num_cmds)
+    for i in 0..num_cmds {
+        let prog: str = opts.commands[i].argv[0].clone()
+        if is_unix_direct {
+            match resolve_unix_exec_path(prog, path_env) {
+                .Ok(p) => exec_paths.push(p),
+                .Err(e) => return .Err(SuiteError.InvalidPath {
+                    message: "failed to resolve executable '$prog' from PATH: $e",
+                }),
+            }
+        } else {
+            exec_paths.push(prog)
+        }
+    }
+
+    let unknown_shell: bool = match opts.shell {
+        .Direct => false,
+        .Shell { program } => !is_known_shell_name(basename_of(program)),
+    }
+    let binaries: Vec<Option<BinaryMeta>> = Vec.with_capacity(num_cmds)
+    let bin_targets: Vec<Option<BinaryTarget>> = Vec.with_capacity(num_cmds)
+    for i in 0..num_cmds {
+        if unknown_shell && (opts.commands[i].bin_override is .None) {
+            binaries.push(.None)
+            bin_targets.push(.None)
+            continue
+        }
+        let resolved_exec: Option<str> = if is_unix_direct { .Some(exec_paths[i].clone()) } else { .None }
+        match inspect_command_binary(opts.commands[i], resolved_exec, opts.cwd, inspect_path) {
+            .Ok(.Some(insp)) => {
+                binaries.push(.Some(insp.meta))
+                bin_targets.push(.Some(insp.target))
+            },
+            .Ok(.None) => {
+                binaries.push(.None)
+                bin_targets.push(.None)
+            },
+            .Err(message) => return .Err(SuiteError.InvalidBinary { message: message.clone() }),
+        }
+    }
+    let scan_env: Option<Vec<str>> = if opts.env_vars.len() > 0u64 { .Some(envp.clone()) } else { .None }
+    match apply_isa_scan(mut binaries, bin_targets.view_of(), opts.isa_mode, opts.isa_deps, path_env, opts.cwd, scan_env) {
+        .Ok(isa_notes) => for note in isa_notes { suite_notes.push(note.clone()) },
+        .Err(e) => return .Err(e),
+    }
+    for i in 0..num_cmds {
+        if binaries[i] is .Some(bm) && is_unverified_isa_note(bm.isa_note) {
+            bin_targets[i] = .None
+        }
+    }
+
+    let pin_guard: CpuPinGuard = match acquire_cpu_pin(opts.pin_cpu) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(e),
+    }
+    defer release_cpu_pin(move pin_guard)
+
+    let parities: Vec<ParityRecord> = Vec.with_capacity(num_cmds)
+    let disqualified: Vec<bool> = Vec.filled(num_cmds, false)
+
+    if do_verify {
+        let captures: Vec<RawParityCapture> = Vec.with_capacity(num_cmds)
+        for i in 0..num_cmds {
+            let rc: Option<IsaRecheck> = build_isa_recheck(opts.isa_mode, binaries[i], bin_targets[i], is_unix_direct, exec_paths[i], inspect_path)
+            let drifted: Option<str> = .None
+            let cap: RawParityCapture = match run_parity_capture(opts.commands[i], exec_paths[i], opts.verify_order, opts.verify_hash, stdin_path, opts.cwd, envp, path_env, opts.shell, rc, mut drifted) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(e),
+            }
+            if drifted is .Some(msg) {
+                mark_isa_unverified_before_exec(mut binaries, mut bin_targets, mut suite_notes, i, msg)
+            }
+            if i == 0 && cap.exit_code != 0 && !opts.ignore_failure {
+                return .Err(SuiteError.CommandFailed { message: "baseline command '${opts.commands[0].label}' failed with exit ${fmt_exit_code(cap.exit_code)} (pass -i/--ignore-failure if non-zero exit is expected)" })
+            }
+            if suite_lock_renew_if_due(mut lease) is .Err(e) {
+                return .Err(e)
+            }
+            captures.push(cap)
+        }
+        let base_cap: RawParityCapture = captures[0]
+        let base_hex: str = std.enc.hex_32(base_cap.digest)
+        let base_label: str = if num_cmds >= 2 { "BASELINE" } else { "PASS" }
+        parities.push(ParityRecord {
+            checked: true,
+            status: base_label,
+            matches_baseline: true,
+            exit_code: base_cap.exit_code,
+            stdout_bytes: base_cap.stdout_bytes,
+            stdout_blake3: parity_blake3_field(opts.verify_hash, base_hex),
+            sorted: is_sorted,
+            reason: "",
+            parity_hash: .Some(parity_hash_name(opts.verify_hash)),
+            digest: .Some(base_hex),
+        })
+        for i in 1..num_cmds {
+            let rec: ParityRecord = judge_candidate_parity_with(base_cap, captures[i], opts.verify_order, opts.verify_hash)
+            if !rec.matches_baseline {
+                disqualified[i] = true
+            }
+            parities.push(rec)
+        }
+    } else {
+        for _ in 0..num_cmds {
+            parities.push(ParityRecord {
+                checked: false,
+                status: "SKIPPED",
+                matches_baseline: true,
+                exit_code: 0,
+                stdout_bytes: 0,
+                stdout_blake3: "",
+                sorted: is_sorted,
+                reason: "",
+            })
+        }
+    }
+
+    // Interleaved warmup rounds so cache warmth is symmetric across all commands.
+    {
+        let no_hw: std.perf.HwCounters = std.perf.HwCounters.none()
+        defer std.perf.HwCounters.close(move no_hw)
+        for w in 0..opts.warmup {
+            for i in 0..num_cmds {
+                let c_idx: u64 = if (w & 1) == 0 { i } else { num_cmds - 1 - i }
+                let rc: Option<IsaRecheck> = build_isa_recheck(opts.isa_mode, binaries[c_idx], bin_targets[c_idx], is_unix_direct, exec_paths[c_idx], inspect_path)
+                let drifted: Option<str> = .None
+                let samp: Sample = match run_timed_once(opts.commands[c_idx], exec_paths[c_idx], 0, w, stdin_path, timed_stdout, opts.cwd, envp, path_env, opts.shell, no_hw, false, rc, mut drifted) {
+                    .Ok(r) => r.sample,
+                    .Err(e) => return .Err(e),
+                }
+                if drifted is .Some(msg) {
+                    mark_isa_unverified_before_exec(mut binaries, mut bin_targets, mut suite_notes, c_idx, msg)
+                }
+                if samp.exit_code != 0 && !opts.ignore_failure && !disqualified[c_idx] {
+                    return .Err(SuiteError.CommandFailed { message: "command '${opts.commands[c_idx].label}' failed during warmup with exit ${fmt_exit_code(samp.exit_code)} (pass -i/--ignore-failure to ignore)" })
+                }
+                if suite_lock_renew_if_due(mut lease) is .Err(e) {
+                    return .Err(e)
+                }
+            }
+        }
+    }
+
+    let min_time_ns: u64 = min_time_to_ns(opts.min_time_s)
+    let max_runs: u64 = effective_max_runs(num_cmds, runs, opts.max_runs)
+    let sched_seed: u64 = chosen_seed ?? DEFAULT_RANDOM_SEED
+    let collected: Vec<Vec<Sample>> = Vec.with_capacity(num_cmds)
+    for _ in 0..num_cmds {
+        collected.push(Vec.with_capacity(runs))
+    }
+
+    let clamped_floors: Vec<u64> = Vec.filled(num_cmds, 0u64)
+    let completed_runs: u64 = 0u64
+    let live_hw_mux_min_pct: Option<f64> = .None
+    {
+        let hw: std.perf.HwCounters = if opts.hw && !is_win {
+            std.perf.HwCounters.open_profile_core()
+        } else {
+            std.perf.HwCounters.none()
+        }
+        defer std.perf.HwCounters.close(move hw)
+        let hw_active: bool = opts.hw && std.perf.HwCounters.available(hw)
+        if opts.hw && !hw_active {
+            let hw_msg: str = if std.os.linux() {
+                "hardware PMU counters unavailable (perf_event_open refused or unsupported; check /proc/sys/kernel/perf_event_paranoid)"
+            } else {
+                "hardware PMU counters for child processes require Linux (perf_event_open)"
+            }
+            if opts.hw_mux is .Strict {
+                return .Err(SuiteError.HwMuxFailed { message: "--strict-hw-mux: $hw_msg" })
+            }
+            suite_notes.push("--hw: $hw_msg")
+        }
+
+        let last_cmd: Option<u64> = .None
+        if min_time_ns == 0u64 {
+            let schedule: Vec<ScheduleSlot> = build_schedule(num_cmds, runs, opts.order, sched_seed)
+            let slots_in_round: u64 = 0u64
+            let rounds_checked: u64 = 0u64
+            for seq in 0..schedule.len() {
+                let slot: ScheduleSlot = schedule[seq]
+                let c_idx: u64 = slot.cmd_index
+                let rc: Option<IsaRecheck> = build_isa_recheck(opts.isa_mode, binaries[c_idx], bin_targets[c_idx], is_unix_direct, exec_paths[c_idx], inspect_path)
+                let drifted: Option<str> = .None
+                let run: TimedRun = match run_timed_once(opts.commands[c_idx], exec_paths[c_idx], slot.round, seq, stdin_path, timed_stdout, opts.cwd, envp, path_env, opts.shell, hw, hw_active, rc, mut drifted) {
+                    .Ok(r) => r,
+                    .Err(e) => return .Err(e),
+                }
+                if drifted is .Some(msg) {
+                    mark_isa_unverified_before_exec(mut binaries, mut bin_targets, mut suite_notes, c_idx, msg)
+                }
+                if run.sample.exit_code != 0 && !opts.ignore_failure && !disqualified[c_idx] {
+                    return .Err(SuiteError.CommandFailed { message: "command '${opts.commands[c_idx].label}' failed on run ${slot.round + 1} with exit ${fmt_exit_code(run.sample.exit_code)} (pass -i/--ignore-failure to ignore)" })
+                }
+                if check_live_hw_sample(opts.commands[c_idx].label, slot.round, seq, hw_active, run.sample, opts.hw_mux, mut live_hw_mux_min_pct) is .Err(e) {
+                    return .Err(e)
+                }
+                if run.rss_floor_bytes > clamped_floors[c_idx] {
+                    clamped_floors[c_idx] = run.rss_floor_bytes
+                }
+                collected[c_idx].push(Sample { predecessor: last_cmd, ..run.sample })
+                last_cmd = .Some(c_idx)
+                if suite_lock_renew_if_due(mut lease) is .Err(e) {
+                    return .Err(e)
+                }
+                slots_in_round += 1u64
+                if slots_in_round == num_cmds {
+                    slots_in_round = 0u64
+                    rounds_checked += 1u64
+                    let load_mid: Option<f64> = std.perf.host_loadavg_1m()
+                    load_tracker_record(mut load_tr, load_mid)
+                    if check_max_load_phase(load_mid, opts.max_load, "after round $rounds_checked") is .Err(e) {
+                        return .Err(e)
+                    }
+                }
+            }
+            completed_runs = runs
+        } else {
+            let rng: std.rand.Rng = std.rand.seeded(sched_seed)
+            let perm: Vec<u64> = Vec.with_capacity(num_cmds)
+            for c in 0..num_cmds { perm.push(c) }
+            let seq: u64 = 0u64
+            let budget_start: u64 = std.perf.now_ns()
+            loop {
+                let now: u64 = std.perf.now_ns()
+                let elapsed_ns: u64 = if now >= budget_start { now - budget_start } else { 0u64 }
+                if !should_continue_rounds(completed_runs, runs, max_runs, elapsed_ns, min_time_ns) {
+                    break
+                }
+                fill_round_order(num_cmds, completed_runs, opts.order, mut perm, mut rng)
+                for step in 0..num_cmds {
+                    let c_idx: u64 = perm[step]
+                    let rc: Option<IsaRecheck> = build_isa_recheck(opts.isa_mode, binaries[c_idx], bin_targets[c_idx], is_unix_direct, exec_paths[c_idx], inspect_path)
+                    let drifted: Option<str> = .None
+                    let run: TimedRun = match run_timed_once(opts.commands[c_idx], exec_paths[c_idx], completed_runs, seq, stdin_path, timed_stdout, opts.cwd, envp, path_env, opts.shell, hw, hw_active, rc, mut drifted) {
+                        .Ok(r) => r,
+                        .Err(e) => return .Err(e),
+                    }
+                    if drifted is .Some(msg) {
+                        mark_isa_unverified_before_exec(mut binaries, mut bin_targets, mut suite_notes, c_idx, msg)
+                    }
+                    if run.sample.exit_code != 0 && !opts.ignore_failure && !disqualified[c_idx] {
+                        return .Err(SuiteError.CommandFailed { message: "command '${opts.commands[c_idx].label}' failed on run ${completed_runs + 1} with exit ${fmt_exit_code(run.sample.exit_code)} (pass -i/--ignore-failure to ignore)" })
+                    }
+                    if check_live_hw_sample(opts.commands[c_idx].label, completed_runs, seq, hw_active, run.sample, opts.hw_mux, mut live_hw_mux_min_pct) is .Err(e) {
+                        return .Err(e)
+                    }
+                    if run.rss_floor_bytes > clamped_floors[c_idx] {
+                        clamped_floors[c_idx] = run.rss_floor_bytes
+                    }
+                    collected[c_idx].push(Sample { predecessor: last_cmd, ..run.sample })
+                    last_cmd = .Some(c_idx)
+                    seq += 1u64
+                    if suite_lock_renew_if_due(mut lease) is .Err(e) {
+                        return .Err(e)
+                    }
+                }
+                completed_runs += 1u64
+                let load_mid: Option<f64> = std.perf.host_loadavg_1m()
+                load_tracker_record(mut load_tr, load_mid)
+                if check_max_load_phase(load_mid, opts.max_load, "after round $completed_runs") is .Err(e) {
+                    return .Err(e)
+                }
+            }
+        }
+    }
+
+    // On Linux, any command whose wait4 ru_maxrss stayed at or below bbench's own peak RSS is
+    // probed once untimed under PTRACE_O_TRACEEXIT so timed brackets pay zero ptrace overhead.
+    let rss_floors: Vec<Option<u64>> = Vec.filled(num_cmds, .None)
+    let rss_probe_counts: Vec<u64> = Vec.filled(num_cmds, 0u64)
+    let rss_methods: Vec<str> = Vec.with_capacity(num_cmds)
+    for _ in 0..num_cmds { rss_methods.push("none") }
+    let ptrace_denied: bool = false
+    let max_unprobed_floor: u64 = 0u64
+    for i in 0..num_cmds {
+        let raw_nz: u64 = count_nonzero_rss(collected[i].view_of())
+        if clamped_floors[i] == 0u64 {
+            rss_probe_counts[i] = raw_nz
+            rss_methods[i] = if raw_nz > 0u64 { if is_win { "job_object" } else { "wait4" } } else { "none" }
+            continue
+        }
+        let probe: RssProbeResult = if ptrace_denied {
+            .Denied
+        } else {
+            let rc: Option<IsaRecheck> = build_isa_recheck(opts.isa_mode, binaries[i], bin_targets[i], is_unix_direct, exec_paths[i], inspect_path)
+            let drifted: Option<str> = .None
+            let p: RssProbeResult = match run_linux_rss_probe(opts.commands[i], exec_paths[i], stdin_path, opts.cwd, envp, path_env, opts.shell, rc, mut drifted) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            if drifted is .Some(msg) {
+                mark_isa_unverified_before_exec(mut binaries, mut bin_targets, mut suite_notes, i, msg)
+            }
+            if suite_lock_renew_if_due(mut lease) is .Err(e) {
+                return .Err(e)
+            }
+            p
+        }
+        match probe {
+            .Measured { bytes } => {
+                fill_floored_rss(mut collected[i], bytes)
+                if raw_nz == 0u64 {
+                    rss_probe_counts[i] = 1u64
+                    rss_methods[i] = "ptrace_vmhwm"
+                } else {
+                    rss_probe_counts[i] = raw_nz + 1u64
+                    rss_methods[i] = "mixed"
+                }
+            },
+            .Denied | .Unavailable => {
+                if probe is .Denied { ptrace_denied = true }
+                rss_floors[i] = .Some(clamped_floors[i])
+                if raw_nz > 0u64 {
+                    rss_probe_counts[i] = raw_nz
+                    rss_methods[i] = if is_win { "job_object" } else { "wait4" }
+                } else {
+                    rss_probe_counts[i] = 0u64
+                    rss_methods[i] = "floored"
+                }
+                if clamped_floors[i] > max_unprobed_floor {
+                    max_unprobed_floor = clamped_floors[i]
+                }
+            },
+        }
+    }
+    if max_unprobed_floor > 0u64 {
+        suite_notes.push("Peak RSS: Linux wait4 ru_maxrss stayed at or below bbench's own peak RSS (${fmt_bytes_iec(max_unprobed_floor)}) and ptrace probing was unavailable; affected rows show <= <floor> (0 in JSON)")
+    }
+
+    let load_after: Option<f64> = std.perf.host_loadavg_1m()
+    let stat_after: Option<ProcStatCpu> = if !is_win { read_proc_stat_cpu() } else { .None }
+    load_tracker_record(mut load_tr, load_after)
+    if check_max_load_phase(load_after, opts.max_load, "after run") is .Err(e) {
+        return .Err(e)
+    }
+    let host: HostInfo = HostInfo {
+        load_1m: load_tr.before,
+        loadavg_before_1m: load_tr.before,
+        loadavg_peak_1m: load_tr.peak,
+        loadavg_after_1m: load_tr.after,
+        steal_pct: compute_steal_pct(stat_before, stat_after),
+        ..base_host
+    }
+    if load_tr.peak is .Some(pk) && pk > HIGH_LOAD_WARN_THRESHOLD {
+        suite_notes.push("high host load: peak 1-minute load average was ${fmt_f64(pk, 2)} (> 1.0); timings may be noisy")
+    }
+    // Internal invariant guard (reuses SuiteError.Process because SuiteError has no dedicated
+    // internal-error variant). Other per-arm vectors are filled to num_cmds or already indexed above.
+    if parities.len() != num_cmds || binaries.len() != num_cmds {
+        return .Err(.Process(
+            "internal invariant: live arm metadata length mismatch (expected ${num_cmds}: parities=${parities.len()}, binaries=${binaries.len()})",
+        ))
+    }
+    let arms: Vec<ArmCapture> = Vec.with_capacity(num_cmds)
+    for step in 0..num_cmds {
+        let i: u64 = num_cmds - 1u64 - step
+        let (.Some(parity), .Some(binary), .Some(samples), .Some(rss_method)) = (
+            parities.try_pop(),
+            binaries.try_pop(),
+            collected.try_pop(),
+            rss_methods.try_pop(),
+        ) else {
+            return .Err(.Process("internal invariant: live arm metadata truncated at index ${i}"))
+        }
+        arms.push(ArmCapture {
+            name: opts.commands[i].label.clone(),
+            raw_cmd: opts.commands[i].raw.clone(),
+            parity,
+            disqualified: disqualified[i],
+            binary,
+            samples,
+            rss_floor: rss_floors[i],
+            rss_probe_count: .Some(rss_probe_counts[i]),
+            rss_method: .Some(rss_method),
+            input_bytes: opts.input_bytes,
+            coded_bytes: if i < opts.coded_bytes.len() { .Some(opts.coded_bytes[i]) } else { .None },
+        })
+    }
+    arms.reverse()
+    let meta: SuiteReportMeta = SuiteReportMeta {
+        host,
+        warmup: opts.warmup,
+        completed_runs,
+        order_text: order_label(opts.order),
+        seed: chosen_seed,
+        shell_text: shell_label(opts.shell),
+        verify: if do_verify { VerifySwitch.On } else { VerifySwitch.Off },
+        verify_sort: opts.verify_order,
+        verify_hash: opts.verify_hash,
+        ignore_failure: opts.ignore_failure,
+        locked,
+        origin: RunOrigin.Live,
+        hw_mux_min_pct: live_hw_mux_min_pct,
+        suite_notes,
+        arms,
+        baseline_path,
+        baseline_rows: baseline_rows.clone(),
+    }
+    .Ok(build_suite_report(opts, meta))
+}

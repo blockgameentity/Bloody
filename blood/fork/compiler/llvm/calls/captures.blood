@@ -1,0 +1,559 @@
+namespace compiler;
+
+/// The cell an env slot points at for capture `arg`, which the closure takes as a parameter of type
+/// `ty` passed as `pa`. Every closure env (a stack closure's, a C callback's) is `[N x ptr]`: slot
+/// `k` points at a value of `ty`, laid out as `ty` is in memory, and [[env_capture_arg]] reads it
+/// back. A by-value register is the `ptr` a thin `view` holds, or else spilled to an entry-block
+/// cell; a place is its own address. Both follow thin views until they hold a `ty`
+/// ([[peel_thin_view_ptr]]); an SSA slice is spilled as the slice (or, for a `str`, as a borrowed
+/// `str`) it is; text crosses kinds in [[env_text_cell]].
+pub fn env_capture_cell(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, arg: BirCallArg, pa: ParamAbi, ty: u32) -> str fails { BodyGap } {
+    match arg {
+        BirCallArg.ByValue { reg, .. } => {
+            let rt = body_reg_ty(c, reg)
+            // A thin `view T` register is the `ptr` its value is, so a deeper one names the next
+            // level's cell: skip the level it names and peel the rest until the env slot points at
+            // a cell holding `ty` itself (a wide `view str` or `view [U]` value is a
+            // `{ ptr, i64 }` pair the slot must point at whole, never an 8-byte `ptr` cell).
+            if is_thin_view(m, rt) && !uses_reg_cell(m, mut memo.abi, rt) && thin_depth(m, rt) > thin_depth(m, ty) {
+                let BirTypeNode.View { elem } = m.types[rt.to_u64()] else { fail BodyGap { reason: "expected a thin view" } }
+                let (p, held): (str, u32) = peel_thin_view_ptr(mut out, mut fe, m, reg_ssa(fe, reg), elem, thin_depth(m, ty))
+                return env_text_cell(mut out, mut fe, m, p, held, ty)
+            }
+            let cell: str = if uses_reg_cell(m, mut memo.abi, rt) { ir_id("%areg_", reg.to_u64()) } else {
+                let n = fresh_tmp(mut fe)
+                let sa = type_size_align(m, mut memo.abi, rt)
+                c_push_entry_alloca(mut fe, "%ecap_$n", mem_ty(m, mut memo, rt), sa.align)
+                if sa.size != 0 { push_scalar_store(mut out, fe, llvm_ty(m, mut memo, rt), reg_ssa(fe, reg), "%ecap_$n", sa.align, "%ecapz_$n") }
+                ir_id("%ecap_", n)
+            }
+            finish_byval_capture_cell(mut out, mut fe, m, cell, rt, ty)
+        }
+        BirCallArg.ByPlace { place, convention } => {
+            match ssa_slice(fe, place) {
+                Option.Some(SlotStorage.SsaSlice { ptr, len }) => {
+                    let n = fresh_tmp(mut fe)
+                    let ecap = ir_id("%ecap_", n)
+                    if m.types[ty.to_u64()] is BirTypeNode.Str {
+                        c_push_entry_alloca(mut fe, ecap, str_handle_ty(fe.ptr_width), 8)
+                        stage_str_view_slot(mut out, mut fe, ecap, ptr, len)
+                    } else {
+                        c_push_entry_alloca(mut fe, ecap, "{ ptr, i64 }", 8)
+                        let nid = ir_id("", n)
+                        inst_ir2(mut out, fe, "  %ecs0_~0 = insertvalue { ptr, i64 } poison, ptr ~1, 0", nid, ptr)
+                        inst_ir2(mut out, fe, "  %ecs1_~0 = insertvalue { ptr, i64 } %ecs0_~0, i64 ~1, 1", nid, len)
+                        inst_ir2(mut out, fe, "  store { ptr, i64 } %ecs1_~0, ptr ~1, align 8", nid, ecap)
+                    }
+                    return ecap
+                }
+                _ => ()
+            }
+            // Capturing a `view` of a union field cannot copy into a callee-local stack alloca (the
+            // closure may return or outlive it across an indirect call) and cannot write back into
+            // shared memory (data race); live `@repr(C, union)` values are already kept free of
+            // `undef`/`poison` bytes at creation, exclusive mutation, and C-entry boundaries.
+            let mutable = convention is ParamConvention.Inout || (pa is ParamAbi.RefPtr { access, .. } && access.is_writable())
+            let (raw, rty): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, mutable)?
+            let pty = place_cell_ty(m, c.f, place, rty)
+            let want = thin_depth(m, ty)
+            let have = thin_depth(m, pty)
+            if want == have + 1 {
+                // A `T` place captured as a thin `view T`: the cell holds the `T*` the thunk passes.
+                let n = fresh_tmp(mut fe)
+                let pal = ptr_bytes(fe.ptr_width)
+                let ecap = ir_id("%ecap_", n)
+                c_push_entry_alloca(mut fe, ecap, "ptr", pal)
+                push_ir_store(mut out, fe, "ptr", raw, ecap, pal)
+                return ecap
+            }
+            let (p, held): (str, u32) = peel_thin_view_ptr(mut out, mut fe, m, move raw, pty, want)
+            env_text_cell(mut out, mut fe, m, p, held, ty)
+        }
+    }
+}
+
+priv fn finish_byval_capture_cell(mut out: str, mut fe: FnEmitter, m: BirModule, cell: str, rt: u32, ty: u32) -> str {
+    if thin_depth(m, ty) == thin_depth(m, rt) + 1 {
+        // A `T` value captured as a thin `view T`: the env slot points at a cell holding the `T*`.
+        let k = fresh_tmp(mut fe)
+        let pal = ptr_bytes(fe.ptr_width)
+        let ecpv = ir_id("%ecpv_", k)
+        c_push_entry_alloca(mut fe, ecpv, "ptr", pal)
+        push_ir_store(mut out, fe, "ptr", cell, ecpv, pal)
+        return ecpv
+    }
+    env_text_cell(mut out, mut fe, m, cell, rt, ty)
+}
+
+/// Loop lifetime policy for an owned `ByValue` capture staged by `MakeStackFn`.
+/// Synchronous stack closures drop and reuse the single entry cell across iterations; task packets
+/// (`|| -> ()`) keep iteration 0 in the entry cell and chain iterations `>= 1` onto a heap list
+/// freed at frame return so concurrent workers never read a dropped prior iteration's buffer.
+@derive(Copy)
+pub enum StackCapLifetime { Replace, RetainUntilReturn }
+
+/// LLVM type of a stack-allocated `RetainUntilReturn` unwind registration node linked onto
+/// `@__blood_stack_cap_head`: `{ next, pprev, head_slot, jp, drop_fn, voff }`. `pprev` points at
+/// the preceding `next` slot (or `@__blood_stack_cap_head`) for O(1) out-of-order unlink in
+/// `cleanup_slots`; `voff` is the direct payload byte offset when `!wide`, or `0` when the payload
+/// pointer sits at `node + pal`.
+pub const STACK_CAP_NODE_TY: str = "{ ptr, ptr, ptr, ptr, ptr, i64 }"
+
+/// Whether `RetainUntilReturn` overflow chains register on `@__blood_stack_cap_head` so
+/// `@__blood_export_unwind` reclaims them after `@__blood_scope_unwind` joins live workers.
+/// Skips programs, resident images, wasm targets, and `signal_safe` callbacks (none recover via
+/// `@__blood_export_unwind`).
+pub fn stack_cap_unwind_chain(c: FnCtx, fe: FnEmitter) -> bool {
+    cbctx_chain(c) && !fe.signal_safe
+}
+
+/// Byte layout of an overflow node allocated for iteration `>= 1` of a `RetainUntilReturn` capture.
+/// `pal` is the target pointer width in bytes (`ptr_bytes(PtrWidth.*)`). For `align <= max_direct`
+/// (`8` on `PtrWidth.B32`, `16` on `PtrWidth.B64`, matching `task_packet_plan`'s `malloc` alignment)
+/// the payload sits at `val_off` inside `{ ptr next, [pad], T }`; for wider alignments
+/// `{ ptr next, ptr val_ptr }` precedes the aligned payload inside one `malloc` block.
+pub fn stack_cap_node_layout(pal: u64, size: u64, align: u64) -> (u64, u64, bool) {
+    let al: u64 = if align > 0 { align } else { 1u64 }
+    let max_direct: u64 = if pal <= ptr_bytes(PtrWidth.B32) { 8u64 } else { 16u64 }
+    if al > max_direct {
+        let hdr = pal * 2u64
+        (hdr, hdr + (al - 1u64) + size, true)
+    } else {
+        let val_off = (pal + al - 1u64) / al * al
+        let max_al = if al > pal { al } else { pal }
+        let total = (val_off + size + max_al - 1u64) / max_al * max_al
+        (val_off, total, false)
+    }
+}
+
+/// Guards a `RetainUntilReturn` overflow-node `@malloc` on `@__blood_heap_deadline`, trapping via
+/// `BirTrapKind.HeapBudgetExceeded` before allocating when `@__blood_heap_allocs` reached the limit.
+priv fn emit_stack_cap_budget_gate(mut out: str, mut fe: FnEmitter, n: u64) {
+    let ha = tls_local(mut out, mut fe, "__blood_heap_allocs")
+    let scha = ir_id("%scha_", n)
+    push_ir_load(mut out, fe, scha, "i64", ha, 8)
+    let hd = tls_local(mut out, mut fe, "__blood_heap_deadline")
+    let schd = ir_id("%schd_", n)
+    push_ir_load(mut out, fe, schd, "i64", hd, 8)
+    let schov = ir_id("%schov_", n)
+    push_ir_icmp(mut out, fe, schov, IcmpPred.Uge, "i64", scha, schd)
+    push_ir_cond_br(mut out, fe, schov, ir_id("scbud_", n), ir_id("scalloc_", n))
+    push_ir_label_id(mut out, "scbud_", n)
+    push_body_trap(mut out, mut fe, pos_origin(fe), BirTrapKind.HeapBudgetExceeded)
+    push_ir_label_id(mut out, "scalloc_", n)
+}
+
+/// Pointer alignment, head/unwind-node slot names, value type, and payload-offset word for
+/// [[emit_stack_cap_unwind_link]].
+@derive(Copy)
+priv struct StackCapUnwindLink {
+    priv pal: u64
+    priv hd: view str
+    priv un: view str
+    priv rt: u32
+    priv voff_word: u64
+}
+
+/// Links `link.un` onto `@__blood_stack_cap_head` on the first overflow spill (`%scold_$n == null`),
+/// keyed by the active `@__blood_export_jmp`, then joins `scset_$n` (from `%sclink_$n` when already
+/// linked or `%screg_done_$n` after linking).
+priv fn emit_stack_cap_unwind_link(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, n: u64, link: StackCapUnwindLink) fails { BodyGap } {
+    let StackCapUnwindLink { pal, hd, un, rt, voff_word } = link
+    for sym in ["@__blood_stack_cap_head", "@__blood_export_jmp"] {
+        if rt_export_tls_row(c.rt_mode, c.target, sym) is .Some(row) { fe.traps.sites.push(row) }
+    }
+    let gid = glue_id(mut fe, c, m, mut memo.abi, rt)
+    let gtag = memo_glue_tag(m, memo, gid, rt)?
+    let drop_sym = "@__blood_drop_$gtag"
+    let scnew = ir_id("%scnew_", n)
+    let scset = ir_id("scset_", n)
+    push_ir_icmp(mut out, fe, scnew, IcmpPred.Eq, "ptr", ir_id("%scold_", n), "null")
+    push_ir_cond_br(mut out, fe, scnew, ir_id("screg_", n), scset)
+    push_ir_label_id(mut out, "screg_", n)
+    let schp = ir_id("%schp_", n)
+    inst_ir2(mut out, fe, "  ~0 = ~1", schp, rt_tls_addr_call(c.rt_mode, c.target, "@__blood_stack_cap_head"))
+    let scrh = ir_id("%scrh_", n)
+    push_ir_load(mut out, fe, scrh, "ptr", schp, pal)
+    push_ir_store(mut out, fe, "ptr", scrh, un, pal)
+    let scrpp = ir_id("%scrpp_", n)
+    push_ir_gep_field(mut out, fe, scrpp, STACK_CAP_NODE_TY, un, 1)
+    push_ir_store(mut out, fe, "ptr", schp, scrpp, pal)
+    let scrhs = ir_id("%scrhs_", n)
+    push_ir_gep_field(mut out, fe, scrhs, STACK_CAP_NODE_TY, un, 2)
+    push_ir_store(mut out, fe, "ptr", hd, scrhs, pal)
+    let scja = ir_id("%scja_", n)
+    inst_ir2(mut out, fe, "  ~0 = ~1", scja, rt_tls_addr_call(c.rt_mode, c.target, "@__blood_export_jmp"))
+    let scjp = ir_id("%scjp_", n)
+    push_ir_load(mut out, fe, scjp, "ptr", scja, pal)
+    let scrjp = ir_id("%scrjp_", n)
+    push_ir_gep_field(mut out, fe, scrjp, STACK_CAP_NODE_TY, un, 3)
+    push_ir_store(mut out, fe, "ptr", scjp, scrjp, pal)
+    let scrdf = ir_id("%scrdf_", n)
+    push_ir_gep_field(mut out, fe, scrdf, STACK_CAP_NODE_TY, un, 4)
+    push_ir_store(mut out, fe, "ptr", drop_sym, scrdf, pal)
+    let scrvo = ir_id("%scrvo_", n)
+    push_ir_gep_field(mut out, fe, scrvo, STACK_CAP_NODE_TY, un, 5)
+    push_ir_store(mut out, fe, "i64", ir_id("", voff_word), scrvo, 8)
+    let scrho = ir_id("%scrho_", n)
+    push_ir_icmp(mut out, fe, scrho, IcmpPred.Ne, "ptr", scrh, "null")
+    let screg_done = ir_id("screg_done_", n)
+    push_ir_cond_br(mut out, fe, scrho, ir_id("screg_fix_", n), screg_done)
+    push_ir_label_id(mut out, "screg_fix_", n)
+    let scropp = ir_id("%scropp_", n)
+    push_ir_gep_field(mut out, fe, scropp, STACK_CAP_NODE_TY, scrh, 1)
+    push_ir_store(mut out, fe, "ptr", un, scropp, pal)
+    push_ir_br(mut out, fe, screg_done)
+    push_ir_label_id(mut out, "screg_done_", n)
+    push_ir_store(mut out, fe, "ptr", un, schp, pal)
+    push_ir_br(mut out, fe, scset)
+}
+
+/// Charges a successful `RetainUntilReturn` overflow-node allocation to `@__blood_heap_allocs` and
+/// `@__blood_heap_bytes`, matching `@__blood_cell_alloc` (no charge on OOM).
+priv fn emit_stack_cap_budget_charge(mut out: str, mut fe: FnEmitter, n: u64, alloc_sz: u64) {
+    let scha1 = ir_id("%scha1_", n)
+    inst_ir2(mut out, fe, "  ~0 = add i64 ~1, 1", scha1, ir_id("%scha_", n))
+    let ha2 = tls_local(mut out, mut fe, "__blood_heap_allocs")
+    push_ir_store(mut out, fe, "i64", scha1, ha2, 8)
+    let hb = tls_local(mut out, mut fe, "__blood_heap_bytes")
+    let schb0 = ir_id("%schb0_", n)
+    push_ir_load(mut out, fe, schb0, "i64", hb, 8)
+    let schb1 = ir_id("%schb1_", n)
+    inst_ir3(mut out, fe, "  ~0 = add i64 ~1, ~2", schb1, schb0, ir_id("", alloc_sz))
+    let hb2 = tls_local(mut out, mut fe, "__blood_heap_bytes")
+    push_ir_store(mut out, fe, "i64", schb1, hb2, 8)
+}
+
+/// Where a stack-capture slot's initial zero store is emitted: paired with its `IrAlloca` under
+/// `entry_alloca:` (for on-demand fallback slots during body walks) or directly into the caller's
+/// entry stream `out` (for `call_allocas`).
+@derive(Copy)
+priv enum StackCapSlotInit { Alloca, Inline }
+
+/// `(reg, ty)` when a `MakeStackFn` capture needs an entry-block ownership cell: a non-borrowed
+/// `ByValue` register whose type owns a buffer.
+priv fn stack_cap_owned_reg(c: FnCtx, m: BirModule, mut memo: AbiMemo, arg: BirCallArg) -> Option<(u32, u32)> {
+    let BirCallArg.ByValue { reg, .. } = arg else { return Option.None }
+    let rt = body_reg_ty(c, reg)
+    if reg.to_u64() < c.ownership.regs.len() && c.ownership.regs[reg.to_u64()].borrowed { return Option.None }
+    if !owns_buf(m, rt, mut memo) { return Option.None }
+    Option.Some((reg, rt))
+}
+
+priv fn push_stack_cap_init_slot(mut out: str, mut fe: FnEmitter, name: str, ty: str, align: u64, init: AllocaInit, mode: StackCapSlotInit) {
+    match mode {
+        StackCapSlotInit.Alloca => c_push_entry_alloca_init(mut fe, name, ty, align, init)
+        StackCapSlotInit.Inline => {
+            c_push_entry_alloca(mut fe, name, ty, align)
+            match init {
+                AllocaInit.None => ()
+                AllocaInit.ZeroBool => push_ir_store(mut out, fe, "i1", "false", name, 1)
+                AllocaInit.NullPtr => push_ir_store(mut out, fe, "ptr", "null", name, align)
+            }
+        }
+    }
+}
+
+/// Which entry-block slot of a `MakeStackFn` ownership cell [[stack_cap_slot_name]] names.
+@derive(Copy)
+priv enum StackCapSlotKind { Cell, Live, Head, UnwindNode }
+
+/// Canonical entry-block SSA name for `MakeStackFn` capture `cap_idx` at `(block, index)`,
+/// shared between `call_allocas` pre-allocation and `stack_capture_cell` lookup/fallback.
+priv fn stack_cap_slot_name(kind: StackCapSlotKind, block: u32, index: u64, cap_idx: u64) -> str {
+    let tag = match kind {
+        StackCapSlotKind.Cell => ""
+        StackCapSlotKind.Live => "on_"
+        StackCapSlotKind.Head => "hd_"
+        StackCapSlotKind.UnwindNode => "reg_"
+    }
+    "%scap_${tag}${block}_${index}_$cap_idx"
+}
+
+priv fn alloc_stack_cap_slots(
+    mut out: str, mut fe: FnEmitter, m: BirModule, mut memo: EmitMemo, pal: u64,
+    move cap: OwnedStackCap, mode: StackCapSlotInit,
+) -> (str, str, Option<str>, Option<str>) {
+    let (lty, al): (str, u64) = stored_ty_align(m, mut memo, cap.ty)
+    c_push_entry_alloca(mut fe, cap.cell, lty, al)
+    push_stack_cap_init_slot(mut out, mut fe, cap.live, "i1", 1, AllocaInit.ZeroBool, mode)
+    if cap.head is Option.Some(name) { push_stack_cap_init_slot(mut out, mut fe, name, "ptr", pal, AllocaInit.NullPtr, mode) }
+    if cap.unwind_node is Option.Some(name) { c_push_entry_alloca(mut fe, name, STACK_CAP_NODE_TY, 8) }
+    let slots: (str, str, Option<str>, Option<str>) = (cap.cell.clone(), cap.live.clone(), cap.head.clone(), cap.unwind_node.clone())
+    fe.stack_caps.push(cap)
+    slots
+}
+
+/// [[env_capture_cell]] for `MakeStackFn`: stages a non-borrowed buffer-owning `ByValue` capture
+/// into an entry-block cell via `CopyMode.Move` (marking `reg` moved on single last use, or
+/// retaining when `reg` stays live) so `post_kills` never frees the buffer before the stack
+/// closure runs. Synchronous closures replace the prior value in loops; task packets retain every
+/// iteration until frame return.
+pub fn stack_capture_cell(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, arg: BirCallArg, cap_idx: u64, pa: ParamAbi, ty: u32, lifetime: StackCapLifetime) -> str fails { BodyGap } {
+    match stack_cap_owned_reg(c, m, mut memo.abi, arg) {
+        Option.None => ()
+        Option.Some((reg, rt)) => {
+            let pal = ptr_bytes(memo.abi.ptr)
+            let retain = lifetime is StackCapLifetime.RetainUntilReturn
+            let track_unwind = retain && stack_cap_unwind_chain(c, fe)
+            let (cell, live, head, unwind_node): (str, str, Option<str>, Option<str>) = match fe.at {
+                Option.Some(pos) => {
+                    let cl = stack_cap_slot_name(StackCapSlotKind.Cell, pos.block, pos.index, cap_idx)
+                    let lv = stack_cap_slot_name(StackCapSlotKind.Live, pos.block, pos.index, cap_idx)
+                    let existing: Option<(Option<str>, Option<str>)> = for sc in fe.stack_caps {
+                        if sc.cell == cl { break Option.Some((sc.head.clone(), sc.unwind_node.clone())) }
+                    } else { Option.None }
+                    match existing {
+                        Option.Some((eh, eu)) => {
+                            let nh: Option<str> = if retain && eh is Option.None {
+                                let hd = stack_cap_slot_name(StackCapSlotKind.Head, pos.block, pos.index, cap_idx)
+                                c_push_entry_alloca_init(mut fe, hd, "ptr", pal, AllocaInit.NullPtr)
+                                Option.Some { value: hd }
+                            } else { eh }
+                            let nu: Option<str> = if track_unwind && eu is Option.None {
+                                let un = stack_cap_slot_name(StackCapSlotKind.UnwindNode, pos.block, pos.index, cap_idx)
+                                c_push_entry_alloca(mut fe, un, STACK_CAP_NODE_TY, 8)
+                                Option.Some { value: un }
+                            } else { eu }
+                            if retain {
+                                for sc in mut fe.stack_caps {
+                                    if sc.cell == cl {
+                                        sc.head = nh.clone()
+                                        sc.unwind_node = nu.clone()
+                                        break
+                                    }
+                                }
+                            }
+                            (cl, lv, nh, nu)
+                        }
+                        Option.None => {
+                            let hd: Option<str> = if retain { Option.Some(stack_cap_slot_name(StackCapSlotKind.Head, pos.block, pos.index, cap_idx)) } else { Option.None }
+                            let un: Option<str> = if track_unwind { Option.Some(stack_cap_slot_name(StackCapSlotKind.UnwindNode, pos.block, pos.index, cap_idx)) } else { Option.None }
+                            alloc_stack_cap_slots(mut out, mut fe, m, mut memo, pal, OwnedStackCap { cell: cl, live: lv, head: hd, unwind_node: un, ty: rt }, StackCapSlotInit.Alloca)
+                        }
+                    }
+                }
+                Option.None => {
+                    let n = fresh_tmp(mut fe)
+                    let hd: Option<str> = if retain { Option.Some("%scap_thd_$n") } else { Option.None }
+                    let un: Option<str> = if track_unwind { Option.Some("%scap_treg_$n") } else { Option.None }
+                    alloc_stack_cap_slots(mut out, mut fe, m, mut memo, pal, OwnedStackCap { cell: "%scap_t_$n", live: "%scap_ton_$n", head: hd, unwind_node: un, ty: rt }, StackCapSlotInit.Alloca)
+                }
+            }
+            let n = fresh_tmp(mut fe)
+            let scon = ir_id("%scon_", n)
+            let scset = ir_id("scset_", n)
+            match head {
+                Option.Some(hd) => if retain {
+                    let sa = type_size_align(m, mut memo.abi, rt)
+                    let al: u64 = if sa.align > 0 { sa.align } else { 1u64 }
+                    let (val_off, alloc_sz, wide) = stack_cap_node_layout(pal, sa.size, al)
+                    let tag_uninit: bool = unwind_node is Option.Some && !moving(fe, c, m, mut memo.abi, reg)
+                    push_ir_load(mut out, fe, scon, "i1", live, 1)
+                    push_ir_cond_br(mut out, fe, scon, ir_id("scmore_", n), ir_id("scfirst_", n))
+                    push_ir_label_id(mut out, "scfirst_", n)
+                    push_ir_store(mut out, fe, "i1", "true", live, 1)
+                    push_ir_br(mut out, fe, scset)
+                    push_ir_label_id(mut out, "scmore_", n)
+                    emit_stack_cap_budget_gate(mut out, mut fe, n)
+                    // Keep `@malloc` so `cleanup_slots` (`compiler/llvm/glue/ownership.blood`)
+                    // frees with matching `@free`.
+                    let scnd = ir_id("%scnd_", n)
+                    if fe.ptr_width is PtrWidth.B32 {
+                        let msz: str = if alloc_sz > 2147483647u64 { "-1" } else { "$alloc_sz" }
+                        inst_ir2(mut out, fe, "  ~0 = call noalias ptr @malloc(i32 ~1)", scnd, msz)
+                    } else {
+                        inst_ir2(mut out, fe, "  ~0 = call noalias ptr @malloc(i64 ~1)", scnd, ir_id("", alloc_sz))
+                    }
+                    let sco = ir_id("%scoom_", n)
+                    push_ir_icmp(mut out, fe, sco, IcmpPred.Eq, "ptr", scnd, "null")
+                    push_ir_cond_br(mut out, fe, sco, ir_id("scfail_", n), ir_id("sclink_", n))
+                    push_ir_label_id(mut out, "scfail_", n)
+                    inst_push(mut out, fe, "  call void @llvm.trap()")
+                    inst_push(mut out, fe, "  unreachable")
+                    push_ir_label_id(mut out, "sclink_", n)
+                    emit_stack_cap_budget_charge(mut out, mut fe, n, alloc_sz)
+                    let scold = ir_id("%scold_", n)
+                    push_ir_load(mut out, fe, scold, "ptr", hd, pal)
+                    push_ir_store(mut out, fe, "ptr", scold, scnd, pal)
+                    let scvp = ir_id("%scvp_", n)
+                    if wide {
+                        let mask: i64 = 0 - al.to_i64()
+                        let scri = ir_id("%scri_", n)
+                        inst_ir2(mut out, fe, "  ~0 = ptrtoint ptr ~1 to i64", scri, scnd)
+                        let scb = ir_id("%scb_", n)
+                        inst_ir3(mut out, fe, "  ~0 = add i64 ~1, ~2", scb, scri, ir_id("", val_off + al - 1u64))
+                        out.push("  %sca_")
+                        out.push_u64(n)
+                        out.push(" = and i64 %scb_")
+                        out.push_u64(n)
+                        out.push(", ")
+                        out.push_i64(mask)
+                        push_inst_end(mut out, fe)
+                        inst_ir2(mut out, fe, "  ~0 = inttoptr i64 ~1 to ptr", scvp, ir_id("%sca_", n))
+                        let scvpp = ir_id("%scvpp_", n)
+                        inst_ir3(mut out, fe, "  ~0 = getelementptr inbounds i8, ptr ~1, i64 ~2", scvpp, scnd, ir_id("", pal))
+                        push_ir_store(mut out, fe, "ptr", scvp, scvpp, pal)
+                    } else {
+                        inst_ir3(mut out, fe, "  ~0 = getelementptr inbounds i8, ptr ~1, i64 ~2", scvp, scnd, ir_id("", val_off))
+                    }
+                    if tag_uninit {
+                        let scpub = ir_id("%scpub_", n)
+                        inst_ir2(mut out, fe, "  ~0 = getelementptr i8, ptr ~1, i64 1", scpub, scnd)
+                        push_ir_store(mut out, fe, "ptr", scpub, hd, pal)
+                    } else {
+                        push_ir_store(mut out, fe, "ptr", scnd, hd, pal)
+                    }
+                    match unwind_node {
+                        Option.Some(un) => {
+                            let voff_word: u64 = if wide { 0u64 } else { val_off }
+                            let link = StackCapUnwindLink { pal, hd, un, rt, voff_word }
+                            emit_stack_cap_unwind_link(mut out, mut fe, c, m, mut memo, n, link)?
+                            push_ir_label(mut out, scset)
+                            emit_ir1(mut out, fe, "  %scp_~n = phi ptr [ ~0, %scfirst_~n ], [ %scvp_~n, %sclink_~n ], [ %scvp_~n, %screg_done_~n ]\n", n, cell)
+                            if tag_uninit {
+                                emit_ir0(mut out, fe, "  %scndp_~n = phi ptr [ null, %scfirst_~n ], [ %scnd_~n, %sclink_~n ], [ %scnd_~n, %screg_done_~n ]\n", n)
+                            }
+                        }
+                        Option.None => {
+                            push_ir_br(mut out, fe, scset)
+                            push_ir_label(mut out, scset)
+                            emit_ir1(mut out, fe, "  %scp_~n = phi ptr [ ~0, %scfirst_~n ], [ %scvp_~n, %sclink_~n ]\n", n, cell)
+                        }
+                    }
+                    init_value(mut out, mut fe, c, m, mut memo, reg, "%scp_$n", CopyMode.Move)?
+                    if tag_uninit {
+                        let scndp = ir_id("%scndp_", n)
+                        let scm = ir_id("%scm_", n)
+                        let scready = ir_id("scready_", n)
+                        push_ir_icmp(mut out, fe, scm, IcmpPred.Ne, "ptr", scndp, "null")
+                        push_ir_cond_br(mut out, fe, scm, ir_id("scfin_", n), scready)
+                        push_ir_label_id(mut out, "scfin_", n)
+                        push_ir_store(mut out, fe, "ptr", scndp, hd, pal)
+                        push_ir_br(mut out, fe, scready)
+                        push_ir_label_id(mut out, "scready_", n)
+                    }
+                    return finish_byval_capture_cell(mut out, mut fe, m, "%scp_$n", rt, ty)
+                } else { () }
+                Option.None => ()
+            }
+            push_ir_load(mut out, fe, scon, "i1", live, 1)
+            push_ir_cond_br(mut out, fe, scon, ir_id("scdrop_", n), scset)
+            push_ir_label_id(mut out, "scdrop_", n)
+            glue_drop(mut out, mut fe, c, m, mut memo, rt, cell)?
+            push_ir_br(mut out, fe, scset)
+            push_ir_label(mut out, scset)
+            init_value(mut out, mut fe, c, m, mut memo, reg, cell, CopyMode.Move)?
+            push_ir_store(mut out, fe, "i1", "true", live, 1)
+            return finish_byval_capture_cell(mut out, mut fe, m, cell, rt, ty)
+        }
+    }
+    env_capture_cell(mut out, mut fe, c, m, mut memo, arg, pa, ty)?
+}
+
+/// The cell for a text capture that crosses kinds, holding what the parameter `ty` takes: a
+/// `view str` reads `{ ptr, len }` decoded from a `str` cell (whose inline bytes are no pointer),
+/// and a `str` a borrowed `str` built from a `view str` cell's 16 bytes (never read as 24).
+/// Any other capture's cell already holds a `ty`.
+pub fn env_text_cell(mut out: str, mut fe: FnEmitter, m: BirModule, cell: str, held: u32, ty: u32) -> str {
+    if m.types[held.to_u64()] is BirTypeNode.Str && is_view_str(m, ty) {
+        let s = str_ptr_len_at(mut out, mut fe, cell)
+        let n = fresh_tmp(mut fe)
+        let nid = ir_id("", n)
+        let etv = ir_id("%etv_", n)
+        c_push_entry_alloca(mut fe, etv, "{ ptr, i64 }", 8)
+        inst_ir2(mut out, fe, "  %etv0_~0 = insertvalue { ptr, i64 } poison, ptr ~1, 0", nid, s.ptr)
+        inst_ir2(mut out, fe, "  %etv1_~0 = insertvalue { ptr, i64 } %etv0_~0, i64 ~1, 1", nid, s.len)
+        inst_ir2(mut out, fe, "  store { ptr, i64 } %etv1_~0, ptr ~1, align 8", nid, etv)
+        return etv
+    }
+    if is_view_str(m, held) && m.types[ty.to_u64()] is BirTypeNode.Str {
+        let n = fresh_tmp(mut fe)
+        let ets = ir_id("%ets_", n)
+        let etsp = ir_id("%etsp_", n)
+        let etsl = ir_id("%etsl_", n)
+        push_ir_load(mut out, fe, ets, "{ ptr, i64 }", cell, 8)
+        inst_ir2(mut out, fe, "  ~0 = extractvalue { ptr, i64 } ~1, 0", etsp, ets)
+        inst_ir2(mut out, fe, "  ~0 = extractvalue { ptr, i64 } ~1, 1", etsl, ets)
+        let etc = ir_id("%etc_", n)
+        c_push_entry_alloca(mut fe, etc, str_handle_ty(fe.ptr_width), 8)
+        stage_str_view_slot(mut out, mut fe, etc, etsp, etsl)
+        return etc
+    }
+    cell.clone()
+}
+
+/// The stack scratch slot [[env_capture_arg]] needs for a capture of type `ty` passed as `pa`, and
+/// its LLVM type and align, or `None` when the capture's own cell may be the argument. A `Coerced`
+/// record whose bytes are not a word pair is read into the pair; a `move` aggregate is copied,
+/// because the cell is shared with every other run of the closure and a `move` parameter is the
+/// callee's to write, so one run must never mutate the next run's input.
+pub fn env_capture_scratch_ty(m: BirModule, mut memo: EmitMemo, pa: ParamAbi, ty: u32) -> Option<(str, u64)> {
+    match pa {
+        ParamAbi.Coerced => {
+            let sa = type_size_align(m, mut memo.abi, ty)
+            if pair_exact(sa.size, sa.align) { Option<(str, u64)>.None } else { Option<(str, u64)>.Some((WORD_PAIR_TY, 8u64)) }
+        }
+        ParamAbi.AggregateByMovePtr { align, .. } => Option<(str, u64)>.Some((mem_ty(m, mut memo, ty), align)),
+        _ => Option<(str, u64)>.None
+    }
+}
+
+/// The closure arguments a capture's env cell `cell` ([[env_capture_cell]]) gives a parameter of
+/// type `ty` passed as `pa`, named from `v`: a scalar or word pair is loaded (a `bool` as its
+/// memory byte), a record is the cell itself, a thin `view T` the `T*` the cell holds, and a
+/// slice (or `str`) is split into its pointer and length. `held` is the type the cell holds: `ty`
+/// for a `[N x ptr]` env ([[env_capture_cell]] converts), the captured register's for a heap env.
+pub fn env_capture_arg(mut out: str, m: BirModule, mut memo: AbiMemo, pa: ParamAbi, ty: u32, held: u32, cell: str, v: str, scratch: str, mut args: Vec<str>) {
+    // The cell holds `held`, which may be a thin view k levels deeper than the parameter reads: peel
+    // each level with a `load ptr` until it holds `ty` itself, so no branch below reads 16 bytes out
+    // of an 8-byte `ptr` cell.
+    let pf = plain_frame()
+    let at = held
+    let cur = cell
+    let peeled: u64 = 0
+    while thin_depth(m, at) > thin_depth(m, ty) {
+        let BirTypeNode.View { elem } = m.types[at.to_u64()] else { break }
+        let next = "${v}.p$peeled"
+        push_ir_load(mut out, pf, next, "ptr", cur, ptr_bytes(memo.ptr))
+        cur = next
+        at = elem
+        peeled = peeled + 1
+    }
+    match pa {
+        ParamAbi.Scalar { value: av } => {
+            let llvm_ty = llvm_value_ty(av)
+            let sa = type_size_align(m, mut memo, ty)
+            if sa.size == 0 {
+                args.push("$llvm_ty 0")
+            } else {
+                push_scalar_load(mut out, pf, v, llvm_ty, cur, sa.align)
+                args.push("$llvm_ty $v")
+            }
+        }
+        ParamAbi.Coerced => {
+            let sa = type_size_align(m, mut memo, ty)
+            load_word_pair(mut out, v, cur, sa.size, sa.align, scratch)
+            args.push("{ i64, i64 } $v")
+        }
+        ParamAbi.RefPtr { via, .. } => {
+            let attrs = render_call_param(pa, PtrAlias.Shared)
+            if via is RefVia.ThinView && thin_depth(m, at) >= thin_depth(m, ty) {
+                push_ir_load(mut out, pf, v, "ptr", cur, ptr_bytes(memo.ptr))
+                args.push(render_operand(attrs, v))
+            } else { args.push(render_operand(attrs, cur)) }
+        }
+        ParamAbi.AggregateByMovePtr { size, align, .. } => if scratch == "" {
+            // No scratch slot: the caller had nowhere to copy, so the capture's cell is the argument.
+            args.push(render_operand(render_call_param(pa, PtrAlias.Shared), cur))
+        } else {
+            out.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align $align $scratch, ptr nonnull align $align $cur, i64 $size, i1 false)\n")
+            args.push(render_operand(render_call_param(pa, PtrAlias.Shared), scratch))
+        }
+        ParamAbi.UnpackedSlice { .. } => {
+            if m.types[at.to_u64()] is BirTypeNode.Str { push_env_str_view(mut out, v, cur, memo.ptr) }
+            else { out.push("  $v = load { ptr, i64 }, ptr $cur, align 8\n  $v.p = extractvalue { ptr, i64 } $v, 0\n  $v.l = extractvalue { ptr, i64 } $v, 1\n") }
+            args.push("ptr $v.p"); args.push("i64 $v.l")
+        }
+    }
+}

@@ -1,0 +1,352 @@
+/// CSV/TSV transforms, counting, column resolution, filtering, slicing, JSON output, and bounded
+/// streaming state over `pkg/csv`'s `StreamReader` (`feed_sink` / `drain_sink` / `finish_sink` +
+/// `next_row` / `scan_row` for header setup).
+namespace bcsv
+
+/// Exact powers of 10 in IEEE 754 `f64` (`10^0 .. 10^15`, all representable with 0 ULP error).
+priv const POW10_F64: [f64; 16] = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0,
+    100000000.0, 1000000000.0, 10000000000.0, 100000000000.0, 1000000000000.0,
+    10000000000000.0, 100000000000000.0, 1000000000000000.0,
+]
+
+@derive(Copy)
+pub enum FilterOp {
+    Eq,
+    Ne,
+    Contains,
+    Gt,
+    Lt,
+    Ge,
+    Le,
+}
+
+pub fn parse_filter_op(op: str) -> FilterOp fails { Fault } {
+    if op == "==" { FilterOp.Eq }
+    else if op == "!=" { FilterOp.Ne }
+    else if op == "contains" { FilterOp.Contains }
+    else if op == ">" { FilterOp.Gt }
+    else if op == "<" { FilterOp.Lt }
+    else if op == ">=" { FilterOp.Ge }
+    else if op == "<=" { FilterOp.Le }
+    else { fail Fault.Usage { msg: "unknown operator '$op' (expected ==, !=, contains, >, <, >=, or <=)" } }
+}
+
+@derive(Copy)
+pub enum QuoteHint {
+    NoQuote,
+    HasQuote,
+}
+
+pub fn quote_hint_of(s: str, qch: u8) -> QuoteHint {
+    for i in 0..s.len {
+        if s.byte(i) == qch { return QuoteHint.HasQuote }
+    }
+    QuoteHint.NoQuote
+}
+
+priv fn find_header_col(name: str, data: [u8], hdr: Vec<csv.FieldSpan>, in_opts: csv.Options, mut scratch: std.bytes.Bytes) -> Option<u64> {
+    let hint: QuoteHint = quote_hint_of(name, in_opts.quote)
+    for j in 0..hdr.len() {
+        let s = hdr[j]
+        if span_eq_hint(data, s.start, s.end, s.quoting is csv.Quoting.Escaped, in_opts, mut scratch, name, hint) {
+            return .Some(j)
+        }
+    }
+    Option.None
+}
+
+/// Append decoded header or diagnostic bytes on a single line without raw tabs or line breaks,
+/// escaping `\`, `\t`, `\n`, and `\r` as `\\`, `\t`, `\n`, and `\r`.
+pub fn write_header_escaped(mut out: Out, raw: [u8]) {
+    let at: u64 = 0
+    while at < raw.len {
+        let b = raw[at]
+        if b == '\\' || b == '\t' || b == '\n' || b == '\r' {
+            out.push_byte('\\')
+            let tag: u8 = if b == '\t' { 't' }
+                else if b == '\n' { 'n' }
+                else if b == '\r' { 'r' }
+                else { '\\' }
+            out.push_byte(tag)
+            at += 1
+        } else {
+            let stop = at + 1
+            while stop < raw.len {
+                let c = raw[stop]
+                if c == '\\' || c == '\t' || c == '\n' || c == '\r' { break }
+                stop += 1
+            }
+            out.append(raw, at, stop - at)
+            at = stop
+        }
+    }
+}
+
+/// Decode one CSV header span (`""` or custom `-q` collapsed) and write it without raw control breaks.
+pub fn write_header_span(mut out: Out, data: [u8], sp: csv.FieldSpan, in_opts: csv.Options, mut scratch: std.bytes.Bytes) {
+    if sp.quoting is .Escaped {
+        csv.unescape_into(data, in_opts, sp.start, sp.end, mut scratch)
+        write_header_escaped(mut out, scratch.view_of())
+    } else {
+        write_header_escaped(mut out, sp.slice(data))
+    }
+}
+
+priv fn diag_selector(s: str) -> str {
+    let out = Out.empty()
+    write_header_escaped(mut out, s)
+    std.bytes.to_str(out.view()) ?? ""
+}
+
+priv fn trim_space_bounds(s: str) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi = s.len
+    while lo < hi && s.byte(lo) == ' ' { lo += 1 }
+    while hi > lo && s.byte(hi - 1) == ' ' { hi -= 1 }
+    (lo, hi)
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.len == 0 { return false }
+    for i in 0..s.len {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv enum SelectorKind {
+    Plain,
+    QuotedName,
+}
+
+priv fn resolve_index(tok: str, col_count: Option<u64>) -> u64 fails { Fault } {
+    let n = std.num.parse_u64(tok) ?? fail Fault.Usage { msg: "column index '$tok' is too large" }
+    if n == 0 {
+        fail Fault.Usage { msg: "column indices are 1-based (got 0)" }
+    }
+    if col_count is .Some(max_c) && n > max_c {
+        if max_c == 0 {
+            fail Fault.Usage { msg: "column index $n out of range (0 columns)" }
+        }
+        fail Fault.Usage { msg: "column index $n out of range (1..=$max_c)" }
+    }
+    n - 1
+}
+
+priv fn resolve_named_col(name: str, data: [u8], hdr: Vec<csv.FieldSpan>, allow_names: bool, in_opts: csv.Options, mut scratch: std.bytes.Bytes) -> u64 fails { Fault } {
+    if !allow_names { fail Fault.Usage { msg: "cannot reference column '${diag_selector(name)}' by name with --no-headers" } }
+    find_header_col(name, data, hdr, in_opts, mut scratch) ?? fail Fault.Usage { msg: "no column named '${diag_selector(name)}'" }
+}
+
+priv fn resolve_selector_core(spec: str, raw: str, kind: SelectorKind, col_count: Option<u64>, allow_names: bool, use_map: bool, hdr_map: std.Map<str, u64>, data: [u8], hdr: Vec<csv.FieldSpan>, in_opts: csv.Options, mut scratch: std.bytes.Bytes) -> u64 fails { Fault } {
+    let (lo, hi): (u64, u64) = if kind is .QuotedName { (0u64, raw.len) } else {
+        if raw.len == 0 { fail Fault.Usage { msg: "empty column name in selector '${diag_selector(spec)}'" } }
+        let (a, b) = trim_space_bounds(raw)
+        if allow_names && b - a != raw.len {
+            let hit = if use_map { hdr_map.get_cloned(raw) } else { find_header_col(raw, data, hdr, in_opts, mut scratch) }
+            if hit is .Some(idx) { return idx }
+        }
+        if b == a { fail Fault.Usage { msg: "empty column name in selector '${diag_selector(spec)}'" } }
+        if is_ascii_digits(raw[a..b]) { return resolve_index(raw[a..b], col_count)? }
+        (a, b)
+    }
+    if use_map {
+        if !allow_names { fail Fault.Usage { msg: "cannot reference column '${diag_selector(raw[lo..hi])}' by name with --no-headers" } }
+        return hdr_map.get_cloned(raw[lo..hi]) ?? fail Fault.Usage { msg: "no column named '${diag_selector(raw[lo..hi])}'" }
+    }
+    resolve_named_col(raw[lo..hi], data, hdr, allow_names, in_opts, mut scratch)?
+}
+
+priv fn resolve_selector(spec: str, raw: str, kind: SelectorKind, data: [u8], hdr: Vec<csv.FieldSpan>, col_count: Option<u64>, allow_names: bool, in_opts: csv.Options, mut scratch: std.bytes.Bytes) -> u64 fails { Fault } {
+    let empty: std.Map<str, u64> = std.Map.new()
+    resolve_selector_core(spec, raw, kind, col_count, allow_names, false, empty, data, hdr, in_opts, mut scratch)?
+}
+
+priv fn build_header_index(data: [u8], hdr: Vec<csv.FieldSpan>, in_opts: csv.Options, mut scratch: std.bytes.Bytes) -> std.Map<str, u64> {
+    let idx: std.Map<str, u64> = std.Map.new()
+    for j in 0..hdr.len() {
+        let s = hdr[j]
+        let bytes: [u8] = if s.quoting is csv.Quoting.Escaped {
+            csv.unescape_into(data, in_opts, s.start, s.end, mut scratch)
+            scratch.view_of()
+        } else {
+            s.slice(data)
+        }
+        // Selectors are valid UTF-8 `str`, so invalid-UTF-8 header spans can never match them.
+        if (try std.bytes.to_str(bytes)).ok() is .Some(decoded) {
+            if idx.get_view(decoded) is .None {
+                idx.insert(decoded.clone(), j)
+            }
+        }
+    }
+    idx
+}
+
+/// Resolve one decoded column selector (`1` or a single header name, with commas/quotes/newlines literal)
+/// into a 0-based column index for single-column commands (`stats`, `filter`).
+pub fn resolve_col(spec: str, data: [u8], hdr: Vec<csv.FieldSpan>, col_count: Option<u64>, allow_names: bool, in_opts: csv.Options) -> u64 fails { Fault } {
+    let scratch = std.bytes.Bytes.with_capacity(64)
+    resolve_selector(spec, spec, .Plain, data, hdr, col_count, allow_names, in_opts, mut scratch)?
+}
+
+/// Resolve `1,3`, `name,other`, or CSV-quoted `"Cost, USD",other` into 0-based column indices,
+/// checking bounds against `col_count` and reusing `pkg/csv`'s RFC 4180 record parser.
+pub fn resolve_cols(spec: str, data: [u8], hdr: Vec<csv.FieldSpan>, col_count: Option<u64>, allow_names: bool, in_opts: csv.Options) -> Vec<u64> fails { Fault } {
+    if spec.len == 0 {
+        fail Fault.Usage { msg: "empty column name in selector ''" }
+    }
+    let sel_opts = csv.Options { delimiter: ',', quote: '"', strict_quotes: true }
+    let sel_spans: Vec<csv.FieldSpan> = []
+    let step = try {
+        csv.parse_row(spec, 0, sel_opts, 1, mut sel_spans)?
+    } catch {
+        csv.Error.UnclosedQuote { .. } => {
+            let shown = diag_selector(spec)
+            fail Fault.Usage { msg: "unclosed quote in column selector '$shown'" }
+        },
+        csv.Error.BareQuote { .. } => {
+            let shown = diag_selector(spec)
+            fail Fault.Usage { msg: "unescaped quote in column selector '$shown' (wrap in '\"' and double inner '\"')" }
+        },
+        csv.Error.TrailingAfterQuote { .. } => {
+            let shown = diag_selector(spec)
+            fail Fault.Usage { msg: "text after closing quote in column selector '$shown'" }
+        },
+        csv.Error.FieldTooLarge { .. } | csv.Error.TooManyFields { .. } => {
+            let shown = diag_selector(spec)
+            fail Fault.Usage { msg: "column selector '$shown' exceeds CSV limits" }
+        },
+    }
+    if step is .None || sel_spans.len() == 0 {
+        let shown = diag_selector(spec)
+        fail Fault.Usage { msg: "unquoted line break in column selector '$shown' (wrap multiline names in '\"')" }
+    }
+    let last = sel_spans[sel_spans.len() - 1]
+    let consumed = if last.quoting is .Plain { last.end } else { last.end + 1 }
+    if consumed != spec.len {
+        let shown = diag_selector(spec)
+        fail Fault.Usage { msg: "unquoted line break in column selector '$shown' (wrap multiline names in '\"')" }
+    }
+    let cols = Vec.with_capacity<u64>(sel_spans.len())
+    let hdr_scratch = std.bytes.Bytes.with_capacity(64)
+    let sel_scratch = std.bytes.Bytes.new()
+    let use_map: bool = allow_names && sel_spans.len() > 8u64 && hdr.len() > 8u64
+    let hdr_map: std.Map<str, u64> = if use_map {
+        build_header_index(data, hdr, in_opts, mut hdr_scratch)
+    } else {
+        std.Map.new()
+    }
+    for sp in sel_spans {
+        let kind = if sp.quoting is .Plain { SelectorKind.Plain } else { SelectorKind.QuotedName }
+        let col: u64 = if sp.quoting is .Escaped {
+            csv.unescape_into(spec, sel_opts, sp.start, sp.end, mut sel_scratch)
+            let dec = std.bytes.to_str(sel_scratch.view_of()) ?? ""
+            resolve_selector_core(spec, dec, kind, col_count, allow_names, use_map, hdr_map, data, hdr, in_opts, mut hdr_scratch)?
+        } else {
+            resolve_selector_core(spec, spec[sp.start..sp.end], kind, col_count, allow_names, use_map, hdr_map, data, hdr, in_opts, mut hdr_scratch)?
+        }
+        cols.push(col)
+    }
+    cols
+}
+
+/// Whether data row `idx` is inside `--start`/`--len`.
+pub fn in_window(idx: u64, start: u64, len: Option<u64>) -> bool {
+    if idx < start { return false }
+    match len {
+        .None => true,
+        .Some(n) => idx - start < n,
+    }
+}
+
+/// Disambiguate header column names deterministically in `O(k)` time so `to-json` never silently
+/// drops duplicate header columns: first occurrence keeps `name`; later duplicates take `name_2`,
+/// `name_3`, ..., skipping any candidate already present as an original header or prior key.
+/// Returns `BadUtf8.Invalid { line, at }` on the first non-UTF-8 header column.
+pub fn disambiguate_headers(data: [u8], hdr: Vec<csv.FieldSpan>, in_opts: csv.Options) -> Vec<str> fails { BadUtf8 } {
+    let k: u64 = hdr.len()
+    let raw_names: Vec<str> = Vec.with_capacity<str>(k)
+    let used: std.Map<str, u64> = std.Map.new()
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let cur_line: u64 = 1u64
+    let prev_pos: u64 = if k > 0u64 { hdr[0].start } else { 0u64 }
+    for i in 0..k {
+        let sp: csv.FieldSpan = hdr[i]
+        if sp.start > prev_pos {
+            cur_line += count_line_breaks(data, prev_pos, sp.start)
+        }
+        let name: str = if sp.quoting is csv.Quoting.Escaped {
+            csv.unescape_into(data, in_opts, sp.start, sp.end, mut scratch)
+            let v: [u8] = scratch.view_of()
+            try {
+                std.bytes.to_str(v)?
+            } catch {
+                std.Malformed { at } => {
+                    let stop: u64 = if at <= v.len { at } else { v.len }
+                    fail BadUtf8.Invalid { line: cur_line + count_line_breaks(v, 0u64, stop), at }
+                },
+            }
+        } else {
+            try {
+                std.bytes.to_str(data[sp.start..sp.end])?
+            } catch {
+                std.Malformed { at } => {
+                    let stop: u64 = if sp.start + at <= sp.end { sp.start + at } else { sp.end }
+                    fail BadUtf8.Invalid { line: cur_line + count_line_breaks(data, sp.start, stop), at }
+                },
+            }
+        }
+        prev_pos = sp.start
+        if used.lookup_str(name) is .None {
+            used.insert_str_view(name, 1u64)
+        }
+        raw_names.push(move name)
+    }
+    let seen: std.Map<str, u64> = std.Map.new()
+    let out: Vec<str> = Vec.with_capacity<str>(k)
+    for i in 0..k {
+        let name: str = raw_names[i].clone()
+        match seen.lookup_str(name) {
+            .None => {
+                seen.insert_str_view(name, 2u64)
+                out.push(move name)
+            },
+            .Some(start_n) => {
+                let n: u64 = start_n
+                let cand: str = "${name}_${n}"
+                while !(used.lookup_str(cand) is .None) {
+                    n += 1u64
+                    cand = "${name}_${n}"
+                }
+                used.insert_str_view(cand, 1u64)
+                seen.insert_str_view(name, n + 1u64)
+                out.push(move cand)
+            },
+        }
+    }
+    out
+}
+
+/// Build sorted deduplicated target columns `uniq` and output remap `remap` so `SelectSink`
+/// captures only the `uniq.len()` selected columns in a single pass.
+priv fn build_select_plan(cols: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+    let n: u64 = cols.len()
+    let uniq: Vec<u64> = [c for c in cols]
+    uniq.sort()
+    uniq.dedup()
+    let remap: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        let c: u64 = cols[i]
+        let lo: u64 = 0u64
+        let hi: u64 = uniq.len()
+        while lo < hi {
+            let mid: u64 = (lo + hi) >> 1
+            if uniq[mid] < c { lo = mid + 1u64 } else { hi = mid }
+        }
+        remap.push(lo)
+    }
+    (move uniq, move remap)
+}

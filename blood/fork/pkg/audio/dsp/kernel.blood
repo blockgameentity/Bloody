@@ -1,0 +1,603 @@
+/// Zero-allocation `Q = 64`-frame studio DSP kernel (`Studio.render_block`).
+/// Schedules sample-accurate drum, sub-bass, tectonic Reese, 4-op FM (plucks and glass drones), 16-mode
+/// modal, riser, reverse-reverb pre-swell, and parameter-automation events across fixed 64-frame control
+/// quantums so offline bounces and live 128/4096-frame blocks are bit-identical. The console itself
+/// (`Studio`, `Studio.new`, `Studio.set_space`, `Studio.set_events`) lives in `dsp/console.blood`, the
+/// riser voice in `dsp/riser.blood` and the event vocabulary in `dsp/events.blood`.
+namespace audio
+
+/// Picks the sounding sub a new `CinemaBoom` at `root_hz` should phase-lock to: the loudest of the
+/// Reese sub, the Braam sub-horn and the warm sub within a semitone of the root. The warm sub plays
+/// through its Ladder and tape stage, so their phase at the root rides along.
+priv fn sub_phase_lock(st: Studio, root_hz: f32) -> SubPhaseLock {
+    let root = clamp_f32(root_hz, 26.0, 110.0)
+    let lock = SubPhaseLock {}
+    let best: f32 = 0.0
+    let re = st.reese
+    if (re.gate || re.amp_env > 0.001) && near_semitone(re.current_hz(), root) {
+        let lvl = re.amp_env * re.vel * clamp_f32(re.tone.sub_mix, 0.0, 1.5) * st.reese_gain
+        if lvl > best {
+            best = lvl
+            lock = SubPhaseLock { locked: true, phase: re.sub_phase, chain_cycles: 0.0 }
+        }
+    }
+    let br = st.braam
+    if br.active && near_semitone(fast_exp2(br.cur_oct), root) {
+        let lvl = br.amp_env * br.vel * 0.86
+        if lvl > best {
+            best = lvl
+            lock = SubPhaseLock { locked: true, phase: br.sub_phase, chain_cycles: 0.0 }
+        }
+    }
+    let sb = st.sub
+    if (sb.gate || sb.amp_env > 0.001) && near_semitone(sb.current_hz(), root) {
+        let lvl = sb.amp_env * sb.vel * 0.62 * st.sub_gain
+        if lvl > best {
+            let chain = st.sub_ladder.phase_at(root) + oversample_chain_phase(root)
+            lock = SubPhaseLock { locked: true, phase: sb.phase, chain_cycles: chain }
+        }
+    }
+    lock
+}
+
+priv fn near_semitone(hz: f32, root: f32) -> bool {
+    hz > 1.0 && std.f32.log2(hz / root).abs() < 0.0834
+}
+
+/// The unautomated rack value is the starting point of a lane's first glide.
+priv fn rack_value(st: Studio, p: AutoParam) -> f32 {
+    match p {
+        .ReeseCutoff => st.reese.tone.cutoff_hz
+        .ReeseResonance => st.reese.tone.resonance
+        .ReeseGrit => st.reese.tone.grit
+        .ReeseMix => st.reese.tone.reese_mix
+        .BassRelease => st.reese.release_ms
+        .PitchBend => 0.0
+        .ReverbSend | .GlassGain => 1.0
+        .DuckDepth => duck_depth_db(st.pump_db)
+    }
+}
+
+@inline
+priv fn control_value(st: Studio, p: AutoParam) -> f32 {
+    st.autos.value_or(p, rack_value(st, p))
+}
+
+priv fn update_duck_depth(mut st: Studio) {
+    let db = control_value(st, .DuckDepth)
+    st.ducker.set_pump_db(db)
+}
+
+priv fn apply_automate(mut st: Studio, param: AutoParam, from: Option<f32>, to: f32, dur_frames: u64, curve: AutoCurve, lag: u64) {
+    let (start, from_current) = match from {
+        .Some(v) => (v, false)
+        .None => (rack_value(st, param), true)
+    }
+    st.autos.start_lagged(param, start, to, dur_frames, curve, from_current, lag)
+}
+
+/// Replay automation and the note settings used by first-touch glides, without sounding
+/// skipped notes. A single advance across an event-free gap equals one per quantum.
+priv fn seek_controls(mut st: Studio, start_frame: u64) {
+    let q = start_frame - (start_frame & (QUANTUM - 1))
+    let n_ev = st.events.len()
+    st.autos.reset()
+    st.ducker.set_pump_db(st.pump_db)
+    st.reese.set_tone(ReeseTone {})
+    st.reese.set_release(REESE_DEFAULT_RELEASE_MS)
+    st.ev_cursor = 0
+    let lanes_at: u64 = 0
+    while st.ev_cursor < n_ev && st.events[st.ev_cursor].frame() < start_frame {
+        let ev = st.events[st.ev_cursor]
+        st.ev_cursor += 1
+        match ev {
+            .Reese { dur_frames, reese, release_ms, .. } => {
+                if dur_frames > 0 {
+                    st.reese.set_tone(reese)
+                    st.reese.set_release(release_ms)
+                }
+            }
+            .Automate { frame, dur_frames, param, from, to, curve } => {
+                let qs = frame - (frame & (QUANTUM - 1))
+                if qs > lanes_at {
+                    st.autos.advance(qs - lanes_at)
+                    lanes_at = qs
+                }
+                apply_automate(mut st, param, from, to, dur_frames, curve, frame - qs)
+            }
+            _ => ()
+        }
+    }
+    // An aligned render advances at q itself; a mid-quantum seek must do that work here.
+    let target = if start_frame == q && q >= QUANTUM { q - QUANTUM } else { q }
+    if target > lanes_at { st.autos.advance(target - lanes_at) }
+    if start_frame != q {
+        update_duck_depth(mut st)
+        update_control_quantum(mut st)
+    }
+}
+
+priv fn dispatch_event(mut st: Studio, ev: ScheduledEvent, clips: [Buffer], clip_onsets: [u64]) {
+    let lag = ev.frame() & (QUANTUM - 1)
+    match ev {
+        .Drum { pad_role, vel, pan, pitch_st, tight, warm, grit, room, punch, bright, seed, .. } => {
+            // Bus macros glide toward the latest hit's rack (per quantum) instead of snapping, so a
+            // foley cue never flips the kick bus's punch or tape drive mid-ring.
+            st.ctl.drum_target = [punch, tight, grit, warm]
+            st.drums.trigger(
+                pad_role, clips, clip_onsets, vel, pitch_st,
+                pan, tight, punch, bright, room, seed,
+            )
+            if pad_role == PadRole.Kick {
+                st.ducker.trigger_kick(vel)
+            }
+        }
+        .SubBass { dur_frames, freq_hz, vel, glide_ms, tight, warm, grit, punch, bright, .. } => {
+            if dur_frames == 0 { return }
+            st.ctl.sub_warm = warm
+            st.ctl.sub_grit = grit
+            st.ctl.sub_bright = bright
+            // `tight` is a control-quantum macro: fold its release coefficient once per note.
+            st.sub.set_tight(tight)
+            st.sub.trigger(freq_hz, vel, dur_frames, glide_ms, punch)
+            update_sub_controls(mut st)
+        }
+        .FmPluck { fm_algo, freq_hz, vel, pan, tight, warm, room, bright, attack_ms, decay_mul, detune_cents, glide_st, glide_ms, .. } => {
+            let idx = pick_fm_voice(st.fm_voices.view_of())
+            st.ctl.fm_rev_send = clamp_f32(0.14 + 0.55 * room, 0.0, 0.80)
+            st.ctl.fm_dly_send = clamp_f32(0.08 + 0.35 * room, 0.0, 0.55)
+            st.fm_voices[idx].trigger(fm_algo, freq_hz, vel, pan, bright, tight, warm)
+            if attack_ms > 1.2 || (decay_mul - 1.0).abs() > 0.001 || detune_cents.abs() > 0.01 {
+                st.fm_voices[idx].shape(attack_ms, decay_mul, detune_cents)
+            }
+            if glide_st.abs() > 0.0005 && glide_ms > 0.05 {
+                st.fm_voices[idx].set_glide(glide_st, glide_ms)
+            }
+        }
+        .ModalHit { modal_mat, freq_hz, vel, pan, tight, bright, room, seed, .. } => {
+            let idx = pick_modal_voice(st.modal_voices.view_of())
+            st.ctl.modal_rev_send = clamp_f32(0.10 + 0.45 * room, 0.0, 0.70)
+            st.modal_voices[idx].trigger(modal_mat, freq_hz, vel, pan, tight, bright, seed)
+        }
+        .RiserStart { dur_frames, vel, bright, seed, .. } => {
+            st.riser.trigger(dur_frames, vel, bright, seed)
+            if lag != 0 { st.riser.update_quantum() }
+        }
+        .SidechainPulse { vel, .. } => {
+            st.ducker.trigger_kick(vel)
+        }
+        .Reese { dur_frames, freq_hz, vel, glide_ms, room, reese, attack_ms, release_ms, dive_oct, .. } => {
+            if dur_frames == 0 { return }
+            st.reese.set_tone(reese)
+            st.ctl.reese_rev_send = clamp_f32(0.04 + 0.40 * room, 0.0, 0.6)
+            st.reese.trigger(freq_hz, vel, dur_frames, glide_ms, attack_ms, release_ms, dive_oct)
+            if lag != 0 { update_reese_controls(mut st) }
+        }
+        .Automate { dur_frames, param, from, to, curve, .. } => {
+            apply_automate(mut st, param, from, to, dur_frames, curve, lag)
+            // The ducker latches its target at trigger, before the next sample is mixed.
+            match param {
+                .DuckDepth => update_duck_depth(mut st)
+                .ReverbSend | .GlassGain => ()
+                .ReeseCutoff | .ReeseResonance | .ReeseGrit | .ReeseMix | .PitchBend | .BassRelease => {
+                    if lag != 0 { update_reese_controls(mut st) }
+                }
+            }
+        }
+        .ReverseSwell { slot, .. } => {
+            if slot is .Some(s) { st.swells.trigger(s) }
+        }
+        .CinemaBoom { freq_hz, vel, decay_ms, punch, grit, room, seed, .. } => {
+            // Land the boom's settled fundamental on the sounding sub's phase (no velocity-dependent
+            // cancellation against a Reese / Braam / warm sub at the same root).
+            let lock = sub_phase_lock(st, freq_hz)
+            st.cinema_drum.trigger(freq_hz, vel, decay_ms, punch, grit, room, seed, lock)
+            st.ducker.trigger_kick(clamp_f32(vel, 0.0, 1.0))
+        }
+        .Braam { dur_frames, freq_hz, vel, swell_ms, grit, dissonant_st, room, .. } => {
+            st.braam.trigger(freq_hz, vel, dur_frames, swell_ms, grit, dissonant_st, room)
+            if lag != 0 { st.braam.update_quantum() }
+        }
+        .Vocal { dur_frames, freq_hz, vel, pan, vowel, vowel_end, morph, attack_ms, release_ms, breath, bright, vib_cents, vib_hz, detune_cents, glide_st, glide_ms, room, seed, .. } => {
+            let idx = pick_vocal_voice(st.vocal_voices.view_of())
+            st.vocal_voices[idx].trigger(
+                freq_hz, dur_frames, vel, pan,
+                vowel, vowel_end, morph,
+                attack_ms, release_ms, breath, bright,
+                vib_cents, vib_hz, detune_cents,
+                glide_st, glide_ms, room, seed,
+            )
+        }
+        .StringPluck { freq_hz, vel, pan, damping, pick_pos, bright, room, seed, .. } => {
+            let idx = pick_pluck_voice(st.pluck_voices.view_of())
+            st.pluck_voices[idx].trigger(
+                freq_hz, vel, pan,
+                damping, pick_pos, bright, room, seed,
+            )
+        }
+        .Chip { dur_frames, wave, duty, freq_hz, vel, pan, arp_hz, arp_st1, arp_st2, attack_ms, decay_ms, sustain, release_ms, glide_st, glide_ms, room, seed, .. } => {
+            let idx = pick_chip_voice(st.chip_voices.view_of())
+            st.chip_voices[idx].trigger(
+                wave, duty, freq_hz, dur_frames,
+                vel, pan, arp_hz, arp_st1, arp_st2,
+                attack_ms, decay_ms, sustain, release_ms,
+                glide_st, glide_ms, room, seed,
+            )
+        }
+    }
+}
+
+priv fn update_reese_controls(mut st: Studio) {
+    // Automation lanes override Reese macros only once touched; untouched lanes keep the event's tone.
+    st.reese.tone.cutoff_hz = control_value(st, .ReeseCutoff)
+    st.reese.tone.resonance = control_value(st, .ReeseResonance)
+    st.reese.tone.grit = control_value(st, .ReeseGrit)
+    st.reese.tone.reese_mix = control_value(st, .ReeseMix)
+    st.reese.bend_st = control_value(st, .PitchBend)
+    let rel_ms = control_value(st, .BassRelease)
+    st.reese.set_release(rel_ms)
+    st.reese.update_quantum()
+}
+
+priv fn update_sub_controls(mut st: Studio) {
+    // Update sub-bass Ladder cutoff at 750 Hz (`Q = 64`) from envelope & `bright` macro.
+    let sub_fc = 165.0 + 360.0 * st.ctl.sub_bright + 480.0 * st.sub.punch_env + 140.0 * st.sub.amp_env
+    st.sub_ladder.set_params(sub_fc, 0.20 + 0.15 * st.ctl.sub_bright, 1.15 + 0.75 * st.ctl.sub_grit)
+    st.sub_ladder.flush_denorm()
+}
+
+priv fn update_control_quantum(mut st: Studio) {
+    update_reese_controls(mut st)
+    for k in 0..4 {
+        let cur = st.ctl.drum[k]
+        st.ctl.drum[k] = cur + 0.35 * (st.ctl.drum_target[k] - cur)
+    }
+    update_sub_controls(mut st)
+    st.mono_low.flush_denorm()
+    st.riser.update_quantum()
+    st.braam.update_quantum()
+}
+
+/// Number of pre-crossover bus stems captured by [[Studio.render_block_stems]].
+pub const STUDIO_STEM_COUNT: u64 = 14
+
+/// Canonical label for stem slot `idx` (`0..STUDIO_STEM_COUNT`).
+pub fn studio_stem_name(idx: u64) -> str {
+    if idx == 0 { "drums" }
+    else if idx == 1 { "sub" }
+    else if idx == 2 { "reese" }
+    else if idx == 3 { "fm" }
+    else if idx == 4 { "modal" }
+    else if idx == 5 { "vocal" }
+    else if idx == 6 { "pluck" }
+    else if idx == 7 { "chip" }
+    else if idx == 8 { "braam" }
+    else if idx == 9 { "swells" }
+    else if idx == 10 { "riser" }
+    else if idx == 11 { "delay" }
+    else if idx == 12 { "reverb" }
+    else { "bus_grit" }
+}
+
+/// Zero-allocation audio kernel: renders up to `want_frames` stereo frames (bounded by
+/// `out_lr.len / 2` and `std.u64.MAX - start_frame`) starting at `start_frame`, advancing the
+/// control clock strictly on `Q = 64`-frame boundaries so any caller block size (`64`, `128`,
+/// `4096`) yields bit-identical float32 samples.
+///
+/// Seek semantics: contiguous calls (`start_frame == next_frame`) keep all playback state;
+/// backward seeks (`start_frame < next_frame`) call [[Studio.rewind]] to clear stale voices,
+/// controls, swells, and effect tails before rebuilding automation at `start_frame`; forward seeks
+/// (`start_frame > next_frame`) skip intermediate notes and rebuild automation at `start_frame`. A
+/// forward seek keeps playing voices and effect tails, so for repeatable output call
+/// [[Studio.rewind]] and render from frame `0`.
+pub fn Studio.render_block(
+    mut st: Studio,
+    clips: [Buffer],
+    clip_onsets: [u64],
+    start_frame: u64,
+    want_frames: u64,
+    mut out_lr: [f32],
+) {
+    let no_stems: [f32; 0] = []
+    let no_gains: [f32; 0] = []
+    render_block_inner(mut st, clips, clip_onsets, start_frame, want_frames, mut out_lr, false, mut no_stems, mut no_gains)
+}
+
+/// Renders one block identically to [[Studio.render_block]] while also writing per-frame
+/// post-fader/post-sidechain stereo stems into `out_stems` (`frames * STUDIO_STEM_COUNT * 2` floats,
+/// frame-major) and per-frame `[mono_boost, glue_dry, glue_gr, glue_mix]` into `out_bus_gains`
+/// (`frames * 4` floats) with zero heap allocations.
+pub fn Studio.render_block_stems(
+    mut st: Studio,
+    clips: [Buffer],
+    clip_onsets: [u64],
+    start_frame: u64,
+    want_frames: u64,
+    mut out_lr: [f32],
+    mut out_stems: [f32],
+    mut out_bus_gains: [f32],
+) {
+    render_block_inner(mut st, clips, clip_onsets, start_frame, want_frames, mut out_lr, true, mut out_stems, mut out_bus_gains)
+}
+
+@inline
+priv fn write_stem_pair(mut out_stems: [f32], base: u64, slot: u64, l: f32, r: f32) {
+    let o = base + slot * 2
+    out_stems[o] = l
+    out_stems[o + 1] = r
+}
+
+@inline
+priv fn accum_pool_voice(
+    sample: (f32, f32),
+    gain: f32,
+    rev_send: f32,
+    dly_send: f32,
+    mut bus_l: f32,
+    mut bus_r: f32,
+    mut rev_l: f32,
+    mut rev_r: f32,
+    mut dly_l: f32,
+    mut dly_r: f32,
+) {
+    let (vl, vr) = sample
+    let sl = vl * gain
+    let sr = vr * gain
+    bus_l = bus_l + sl
+    bus_r = bus_r + sr
+    rev_l = rev_l + sl * rev_send
+    rev_r = rev_r + sr * rev_send
+    dly_l = dly_l + sl * dly_send
+    dly_r = dly_r + sr * dly_send
+}
+
+priv fn render_block_inner(
+    mut st: Studio,
+    clips: [Buffer],
+    clip_onsets: [u64],
+    start_frame: u64,
+    want_frames: u64,
+    mut out_lr: [f32],
+    capture: bool,
+    mut out_stems: [f32],
+    mut out_bus_gains: [f32],
+) {
+    let cap_frames = out_lr.len / 2
+    let frames = if want_frames < cap_frames { want_frames } else { cap_frames }
+    if capture {
+        let cap_s = out_stems.len / (STUDIO_STEM_COUNT * 2)
+        let cap_g = out_bus_gains.len / 4
+        if cap_s < frames { frames = cap_s }
+        if cap_g < frames { frames = cap_g }
+    }
+    let max_frames = std.u64.MAX - start_frame
+    if frames > max_frames { frames = max_frames }
+    let n_ev = st.events.len()
+
+    // A start other than where the last block ended is a seek: rewind on backward seeks so stale
+    // voices, swells, controls, and effect tails cannot bleed back into earlier frames, then
+    // rebuild automation and the control quantum at `start_frame`.
+    if start_frame != st.next_frame {
+        if start_frame < st.next_frame {
+            st.rewind()
+        }
+        seek_controls(mut st, start_frame)
+    }
+    while st.ev_cursor < n_ev && st.events[st.ev_cursor].frame() < start_frame {
+        st.ev_cursor += 1
+    }
+    st.next_frame = start_frame + frames
+
+    let local_i: u64 = 0
+    while local_i < frames {
+        let g_frame = start_frame + local_i
+        let q_rem = QUANTUM - (g_frame & (QUANTUM - 1))
+        // Advance old ramps once, dispatch this frame's sorted locks and notes, then
+        // derive the quantum's parameters from the new envelopes and rack settings.
+        if q_rem == QUANTUM {
+            st.autos.advance(QUANTUM)
+            update_duck_depth(mut st)
+        }
+        while st.ev_cursor < n_ev && st.events[st.ev_cursor].frame() == g_frame {
+            let ev = st.events[st.ev_cursor]
+            st.ev_cursor += 1
+            dispatch_event(mut st, ev, clips, clip_onsets)
+        }
+        if q_rem == QUANTUM { update_control_quantum(mut st) }
+
+        // Split at events as well as clock edges. A mid-quantum lock changes the send
+        // targets on its own sample without advancing the clock or the drum smoothing.
+        let rem = frames - local_i
+        let chunk = if q_rem < rem { q_rem } else { rem }
+        if st.ev_cursor < n_ev {
+            let gap = st.events[st.ev_cursor].frame() - g_frame
+            if gap < chunk { chunk = gap }
+        }
+
+        let send_tgt = clamp_f32(control_value(st, .ReverbSend), 0.0, 2.0)
+        let glass_tgt = clamp_f32(control_value(st, .GlassGain), 0.0, 2.0)
+        for k in 0..chunk {
+            let cur_f = g_frame + k
+            let inject_denorm = (cur_f & 63) == 0
+            // ~1.5 ms one-pole glide on automated send and glass gains (no zipper at quantum edges).
+            st.ctl.send_mul = st.ctl.send_mul + 0.014 * (send_tgt - st.ctl.send_mul)
+            st.ctl.glass_mul = st.ctl.glass_mul + 0.014 * (glass_tgt - st.ctl.glass_mul)
+
+            // 1. Hybrid Drum Bus -> Transient Shaper -> 2x Tape Warmth + Monumental Cinema Drum.
+            let (dr_l0, dr_r0, rev_in_l, rev_in_r, dly_in_l, dly_in_r) = st.drums.step(clips, inject_denorm)
+            let (dr_l1, dr_r1) = st.drum_shaper.step(dr_l0, dr_r0, st.ctl.drum[0], st.ctl.drum[1])
+            let (dr_l, dr_r) = st.drum_sat.step(dr_l1, dr_r1, st.ctl.drum[2], st.ctl.drum[3])
+            let (cd_l, cd_r, cd_rev_l, cd_rev_r) = st.cinema_drum.step(inject_denorm)
+            rev_in_l = rev_in_l + cd_rev_l * st.ctl.send_mul
+            rev_in_r = rev_in_r + cd_rev_r * st.ctl.send_mul
+
+            // 2. Warm Analog Sub Bass -> 4-pole ZDF Ladder -> 2x Asymmetric Tape Saturator.
+            let sub_raw = st.sub.step(st.ctl.sub_warm)
+            let sub_flt = st.sub_ladder.step(sub_raw)
+            let (sub_l0, sub_r0) = st.sub_sat.step(sub_flt, sub_flt, st.ctl.sub_grit, st.ctl.sub_warm)
+
+            // 3. 4-Operator FM Pluck / Chord Pool (2x oversampled).
+            let fm_l: f32 = 0.0
+            let fm_r: f32 = 0.0
+            for fi in 0..FM_POOL_MAX {
+                if st.fm_voices[fi].active {
+                    let (vl, vr) = st.fm_voices[fi].step()
+                    fm_l = fm_l + vl
+                    fm_r = fm_r + vr
+                }
+            }
+            fm_l = fm_l * st.fm_gain * st.ctl.glass_mul
+            fm_r = fm_r * st.fm_gain * st.ctl.glass_mul
+            rev_in_l = rev_in_l + fm_l * st.ctl.fm_rev_send * st.ctl.send_mul
+            rev_in_r = rev_in_r + fm_r * st.ctl.fm_rev_send * st.ctl.send_mul
+            dly_in_l = dly_in_l + fm_l * st.ctl.fm_dly_send
+            dly_in_r = dly_in_r + fm_r * st.ctl.fm_dly_send
+
+            // 4. Standalone 16-Mode Physical Modal Voices.
+            let md_l: f32 = 0.0
+            let md_r: f32 = 0.0
+            for mi in 0..MODAL_POOL_MAX {
+                if st.modal_voices[mi].active {
+                    let (ml, mr) = st.modal_voices[mi].step(inject_denorm)
+                    md_l = md_l + ml
+                    md_r = md_r + mr
+                }
+            }
+            rev_in_l = rev_in_l + md_l * st.ctl.modal_rev_send * st.ctl.send_mul
+            rev_in_r = rev_in_r + md_r * st.ctl.modal_rev_send * st.ctl.send_mul
+
+            // 4b. Tectonic Reese (stereo growl over a mono sub) with its own synth reverb send.
+            let (re_l0, re_r0) = st.reese.step()
+            let re_l = re_l0 * st.reese_gain
+            let re_r = re_r0 * st.reese_gain
+            rev_in_l = rev_in_l + re_l * st.ctl.reese_rev_send * st.ctl.send_mul
+            rev_in_r = rev_in_r + re_r * st.ctl.reese_rev_send * st.ctl.send_mul
+
+            // 4c. Reverse-reverb pre-swells play dry (already reverberant) and are never ducked.
+            let (sw_l, sw_r) = st.swells.step()
+
+            // 4d. 16-Voice 3-Band Formant Vocal Choir, Karplus-Strong Plucked Strings, and 8-Bit Chiptune Pools.
+            let vc_l: f32 = 0.0
+            let vc_r: f32 = 0.0
+            for vi in 0..VOCAL_POOL_MAX {
+                if st.vocal_voices[vi].active {
+                    let sample = st.vocal_voices[vi].step()
+                    accum_pool_voice(
+                        sample,
+                        st.vocal_gain,
+                        st.vocal_voices[vi].room_send * st.ctl.send_mul,
+                        st.vocal_voices[vi].dly_send,
+                        mut vc_l,
+                        mut vc_r,
+                        mut rev_in_l,
+                        mut rev_in_r,
+                        mut dly_in_l,
+                        mut dly_in_r,
+                    )
+                }
+            }
+
+            let pk_l: f32 = 0.0
+            let pk_r: f32 = 0.0
+            for pi in 0..PLUCK_POOL_MAX {
+                if st.pluck_voices[pi].active {
+                    let sample = st.pluck_voices[pi].step()
+                    accum_pool_voice(
+                        sample,
+                        st.pluck_gain,
+                        st.pluck_voices[pi].room_send * st.ctl.send_mul,
+                        st.pluck_voices[pi].dly_send,
+                        mut pk_l,
+                        mut pk_r,
+                        mut rev_in_l,
+                        mut rev_in_r,
+                        mut dly_in_l,
+                        mut dly_in_r,
+                    )
+                }
+            }
+
+            let ch_l: f32 = 0.0
+            let ch_r: f32 = 0.0
+            for ci in 0..CHIP_POOL_MAX {
+                if st.chip_voices[ci].active {
+                    let sample = st.chip_voices[ci].step()
+                    accum_pool_voice(
+                        sample,
+                        st.chip_gain,
+                        st.chip_voices[ci].room_send * st.ctl.send_mul,
+                        st.chip_voices[ci].dly_send,
+                        mut ch_l,
+                        mut ch_r,
+                        mut rev_in_l,
+                        mut rev_in_r,
+                        mut dly_in_l,
+                        mut dly_in_r,
+                    )
+                }
+            }
+
+            // 5. Bar-synced Tension Riser.
+            let (rs_l, rs_r) = st.riser.step()
+            rev_in_l = rev_in_l + rs_l * 0.28
+            rev_in_r = rev_in_r + rs_r * 0.28
+
+            // 6. Real Kick/Boom Sidechain Ducking applied to Sub Bass, Reese, FM, Choir, Chiptune, and Riser!
+            let duck_in_l = sub_l0 * st.sub_gain + re_l + fm_l + vc_l + ch_l + rs_l
+            let duck_in_r = sub_r0 * st.sub_gain + re_r + fm_r + vc_r + ch_r + rs_r
+            let (duck_l, duck_r) = st.ducker.step(duck_in_l, duck_in_r)
+
+            // 6b. Dark Cinema Brass / BRAAAM & Karplus-Strong Plucked Strings (partial sidechain preserves transients).
+            let (br_l0, br_r0, br_rev_l, br_rev_r) = st.braam.step()
+            rev_in_l = rev_in_l + br_rev_l * st.ctl.send_mul
+            rev_in_r = rev_in_r + br_rev_r * st.ctl.send_mul
+            let br_duck = 0.45 + 0.55 * st.ducker.gain
+            let br_l = br_l0 * br_duck
+            let br_r = br_r0 * br_duck
+            let pk_duck = 0.55 + 0.45 * st.ducker.gain
+            let str_l = pk_l * pk_duck
+            let str_r = pk_r * pk_duck
+
+            // 7. Spatial Returns: Ping-Pong Tape Delay (feeds subtly into FDN) + 8-line Householder FDN.
+            let (ech_l, ech_r) = st.delay.step(dly_in_l, dly_in_r)
+            let (fdn_l, fdn_r) = st.reverb.step(rev_in_l + ech_l * 0.22, rev_in_r + ech_r * 0.22, inject_denorm)
+
+            // 8. Mix Bus -> optional GritFx -> 120 Hz M/S 4-pole Mono-Bass Crossover -> SSL Glue Bus Compressor.
+            let bus_l0 = dr_l + cd_l + br_l + duck_l + md_l + str_l + sw_l + ech_l * 0.36 + fdn_l * 0.44
+            let bus_r0 = dr_r + cd_r + br_r + duck_r + md_r + str_r + sw_r + ech_r * 0.36 + fdn_r * 0.44
+            let (bus_l, bus_r) = if st.grit_enabled { st.grit_fx.step(bus_l0, bus_r0) } else { (bus_l0, bus_r0) }
+            let (x_l, x_r) = st.mono_low.step(bus_l, bus_r)
+            let (g_l, g_r) = st.glue.step(x_l, x_r)
+
+            let fi = local_i + k
+            let out_idx = fi * 2
+            out_lr[out_idx] = g_l
+            out_lr[out_idx + 1] = g_r
+            if capture {
+                let dg = st.ducker.gain
+                let sb = fi * STUDIO_STEM_COUNT * 2
+                write_stem_pair(mut out_stems, sb, 0, dr_l + cd_l, dr_r + cd_r)
+                write_stem_pair(mut out_stems, sb, 1, sub_l0 * st.sub_gain * dg, sub_r0 * st.sub_gain * dg)
+                write_stem_pair(mut out_stems, sb, 2, re_l * dg, re_r * dg)
+                write_stem_pair(mut out_stems, sb, 3, fm_l * dg, fm_r * dg)
+                write_stem_pair(mut out_stems, sb, 4, md_l, md_r)
+                write_stem_pair(mut out_stems, sb, 5, vc_l * dg, vc_r * dg)
+                write_stem_pair(mut out_stems, sb, 6, str_l, str_r)
+                write_stem_pair(mut out_stems, sb, 7, ch_l * dg, ch_r * dg)
+                write_stem_pair(mut out_stems, sb, 8, br_l, br_r)
+                write_stem_pair(mut out_stems, sb, 9, sw_l, sw_r)
+                write_stem_pair(mut out_stems, sb, 10, rs_l * dg, rs_r * dg)
+                write_stem_pair(mut out_stems, sb, 11, ech_l * 0.36, ech_r * 0.36)
+                write_stem_pair(mut out_stems, sb, 12, fdn_l * 0.44, fdn_r * 0.44)
+                write_stem_pair(mut out_stems, sb, 13, bus_l - bus_l0, bus_r - bus_r0)
+                let mr = clamp_f32(st.mono_low.p_side / (st.mono_low.p_mid + 1.0e-12), 0.0, 1.0)
+                let gb = fi * 4
+                out_bus_gains[gb] = std.f32.sqrt(1.0 + mr)
+                out_bus_gains[gb + 1] = 1.0 - st.glue.mix
+                out_bus_gains[gb + 2] = st.glue.gain_lin()
+                out_bus_gains[gb + 3] = st.glue.mix
+            }
+        }
+        local_i += chunk
+    }
+}

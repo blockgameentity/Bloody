@@ -1,0 +1,167 @@
+namespace bjq;
+
+/// jq prints the source line, then as many spaces as the byte offset of
+/// the offending token. Keep the plain message separate for embedders.
+priv fn source_error(src: str, file: str, at: u64, msg: str) -> Fault {
+    let pos = if at > src.len { src.len } else { at }
+    let start = pos
+    while start > 0 && src.byte(start - 1) != '\n' { start -= 1 }
+    let end = std.bytes.find_byte(src, pos, src.len, '\n')
+    let line = std.bytes.count_byte(src[0..start], '\n') + 1
+    let text = src[start..end].clone()
+    for _ in start..pos { text.push_byte(' ') }
+    Fault { kind: .Compile { count: 1 }, msg: msg.clone(), path: " at ${file}, line ${line}:\n${text}" }
+}
+
+priv fn compile_at(p: Parser, at: u64, msg: str) -> Fault {
+    source_error(p.src, p.file.display_safe(), at, msg)
+}
+
+priv fn add_report(mut first: Fault, next: Fault) {
+    let .Compile { count } = first.kind else { return }
+    first.kind = .Compile { count: count + 1 }
+    first.path.push("\njq: error: ")
+    first.path.push(next.msg)
+    first.path.push(next.path)
+}
+
+priv fn with_note(p: Parser, move err: Fault, at: u64, note: str) -> Fault {
+    if err.msg.starts_with("syntax error,") { add_report(mut err, compile_at(p, at, note)) }
+    move err
+}
+
+/// Defer unresolved references until the whole query parses. Syntax errors
+/// take precedence. A definition that nothing calls need not link. Only
+/// after the first unresolved reference do we record calls for this check.
+priv enum NameUse {
+    Call { caller: Option<u64>, callee: u64 },
+    Missing { owner: Option<u64>, in_arg: bool, source: u64, at: u64, msg: str },
+}
+
+priv fn enclosing_function(p: Parser) -> Option<u64> {
+    let i = p.scopes.len()
+    while i > p.first_scope {
+        i -= 1
+        if p.scopes[i] is .Call { func } { return .Some(func) }
+    }
+    .None
+}
+
+priv fn unresolved(mut p: Parser, at: u64, move msg: str) -> NodeId {
+    if p.purpose is .Execute {
+        // Store the text once, even for a long line with many missing names.
+        let source = 0u64
+        while source < p.sources.len() && !std.bytes.eq(p.sources[source].path.view_of(), p.file.view_of()) { source += 1 }
+        if source == p.sources.len() { p.sources.push(ModuleFile { path: p.file.clone(), text: p.src.clone() }) }
+        let owner = enclosing_function(p)
+        p.uses.push(.Missing { owner, in_arg: p.arg_depth != 0, source, at, msg })
+    }
+    p.add(.Identity)
+}
+
+priv fn check_names(p: Parser) fails { Fault } {
+    if p.uses.len() == 0 { return }
+    // A function's body precedes every call that can make it reachable.
+    // Walking backwards handles nested declarations and self references.
+    let live: Vec<bool> = []
+    for _ in p.funcs { live.push(false) }
+    let i = p.uses.len()
+    let main_errors = false
+    while i > 0 {
+        i -= 1
+        match p.uses[i] {
+            .Call { caller, callee } => {
+                if caller is .Some(f) && !live[f] { continue }
+                live[callee] = true
+            },
+            .Missing { owner, in_arg, .. } => if owner is .None && !in_arg { main_errors = true },
+        }
+    }
+    let report = compile("")
+    let seen = false
+    for entry in p.uses {
+        let .Missing { owner, in_arg, source, at, msg } = entry else { continue }
+        if main_errors && (owner is .Some(_) || in_arg) { continue }
+        if owner is .Some(f) && !live[f] { continue }
+        let file = p.sources[source]
+        let err = source_error(file.text, file.path.display_safe(), at, msg)
+        if seen { add_report(mut report, err) } else { report = move err; seen = true }
+        // A long line repeated for every typo must not exhaust the heap.
+        if report.path.len >= 1_048_576 { break }
+    }
+    if seen { fail report }
+}
+
+/// At EOF jq points at the start of the lexeme it just consumed. Store
+/// this position only for multi-byte lexemes and trailing whitespace.
+priv fn mark_end(mut p: Parser, start: u64) {
+    if p.at == p.src.len { p.last = .Some(start) }
+}
+
+priv fn reserved(word: str) -> bool {
+    match word {
+        "if" | "then" | "elif" | "else" | "end" | "try" | "catch" | "as" | "def"
+        | "and" | "or" | "reduce" | "foreach" | "label" | "break" | "import"
+        | "include" | "module" => true,
+        _ => false,
+    }
+}
+
+priv fn syntax_token(p: Parser) -> str {
+    let c = p.peek()
+    let n = p.peek_at(1)
+    if p.at >= p.src.len { return "end of file" }
+    if is_digit(c) || (c == '.' && is_digit(n)) { return "LITERAL" }
+    if is_word_start(c) {
+        let end = p.at + 1
+        while end < p.src.len && is_word_char(p.src.byte(end)) { end += 1 }
+        let word = p.src[p.at..end]
+        if reserved(word) { return word.clone() }
+        return "IDENT"
+    }
+    if c == '.' && is_word_start(n) { return "FIELD" }
+    if c == '"' { return "QQSTRING_START" }
+    if c == '$' && is_word_start(n) { return "BINDING" }
+    if c == '@' && is_word_char(n) { return "FORMAT" }
+    if c == ']' || c == '}' || c == ')' {
+        let open = if c == ']' { '[' } else if c == '}' { '{' } else { '(' }
+        if p.depth == 0 || std.bytes.find_byte(p.src, 0, p.at, open) == p.at { return "INVALID_CHARACTER" }
+    }
+    if c >= 128 || c == '@' || c == '~' || c == '\\' { return "INVALID_CHARACTER" }
+    if c == '?' && n == '/' && p.peek_at(2) == '/' { return "?//" }
+    if c == '/' && n == '/' && p.peek_at(2) == '=' { return "//=" }
+    if (n == '=' && (c == '=' || c == '!' || c == '<' || c == '>' || c == '|'
+        || c == '+' || c == '-' || c == '*' || c == '/' || c == '%')) || (c == '/' && n == '/') {
+        return p.src[p.at..p.at + 2].clone()
+    }
+    "'${p.src[p.at..p.at + 1]}'"
+}
+
+priv fn unexpected(p: Parser, suffix: str) -> Fault {
+    let pos = if p.at >= p.src.len && p.at > 0 { p.last ?? p.at - 1 } else { p.at }
+    syntax_error(p, pos, syntax_token(p), suffix)
+}
+
+/// If the parser needed a different closer, the lexical delimiter
+/// stack would have rejected this character before returning the token.
+priv fn missing_close(p: Parser, suffix: str) -> Fault {
+    let c = p.peek()
+    if c == ']' || c == '}' || c == ')' { return syntax_error(p, p.at, "INVALID_CHARACTER", suffix) }
+    unexpected(p, suffix)
+}
+
+priv fn syntax_error(p: Parser, pos: u64, token: str, suffix: str) -> Fault {
+    compile_at(p, pos, "syntax error, unexpected ${token}${suffix} (Unix shell quoting issues?)")
+}
+
+priv fn unexpected_term(p: Parser) -> Fault {
+    unexpected(p, if p.at == 0 { ", expecting end of file" } else { "" })
+}
+
+priv const STRING_PART: str = ", expecting QQSTRING_TEXT or QQSTRING_INTERP_START or QQSTRING_END"
+
+priv fn invalid_escape(p: Parser, run_start: u64, run_end: u64, original: Fault) -> Fault {
+    let raw = p.src[run_start..run_end]
+    let col = raw.len + 2
+    compile_at(p, run_start, "${original.msg} at line 1, column ${col} (while parsing '\"${raw}\"')")
+}

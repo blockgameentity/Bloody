@@ -1,0 +1,385 @@
+/// Flat read-only `BatchNameTable` and `BatchNameLookup` batch lookup tables
+/// split verbatim from `index.blood`.
+namespace blood.ingest;
+
+/// Flat read-only lookup tables built once per M2 batch from live `ix.entries` and `ix.privs`.
+/// Frozen `ix.frozen.{keys, privs}` slabs are already open-addressed hash tables and are probed
+/// directly on live misses without unpacking or copying the whole slab. When `ix.frozen.keys` has
+/// rows, `pub_by_name` stores exact live `ns.name` keys only (no `blood.testing_alias` rows) so
+/// exact frozen entries always win over live aliases; otherwise `pub_by_name` includes live
+/// aliases so misses and `UnboundName` hints reuse it directly.
+/// `priv_by_key` holds injective UTF-8 keys so callers can probe via `Map.lookup_bytes` using a
+/// reusable scratch buffer without allocating on misses.
+priv struct BatchNameTable {
+    priv pub_by_name: Map<str, Lineage> = Map.new<str, Lineage>()
+    priv priv_by_key: Map<str, u32> = Map.new<str, u32>()
+}
+
+/// Zero-copy `NameLookup` pairing `NameIndex` with its pre-built `BatchNameTable`.
+@derive(Copy)
+priv struct BatchNameLookup {
+    priv ix: view NameIndex
+    priv tbl: view BatchNameTable
+}
+
+@inline
+priv fn batch_str_write_join(mut out: str, ns: str, name: str) {
+    std.text.clear(mut out)
+    if ns != "" {
+        out.push(ns)
+        out.push(".")
+    }
+    out.push(name)
+}
+
+@inline
+priv fn batch_str_append_ns_short(mut out: str, ns: str, short: str) {
+    std.text.push_u64(mut out, ns.len)
+    out.push(":")
+    out.push(ns)
+    out.push(":")
+    out.push(short)
+}
+
+@inline
+priv fn batch_str_write_ns_short(mut out: str, ns: str, short: str) {
+    std.text.clear(mut out)
+    batch_str_append_ns_short(mut out, ns, short)
+}
+
+@inline
+priv fn batch_str_write_priv(mut out: str, pkg: blood.PackageId, ns: str, short: str) {
+    std.text.clear(mut out)
+    std.text.push_hex_u64(mut out, pkg.hi, 16u64)
+    std.text.push_hex_u64(mut out, pkg.lo, 16u64)
+    batch_str_append_ns_short(mut out, ns, short)
+}
+
+
+/// Owned injective `<ns.len>:<ns>:<short>` UTF-8 key for inserting into a `Set<str>`.
+priv fn batch_ns_short_key(ns: str, short: str) -> str {
+    let out: str = ""
+    batch_str_write_ns_short(mut out, ns, short)
+    out
+}
+
+@inline
+priv fn batch_key_append_ns_short(mut out: std.bytes.Bytes, ns: str, short: str) {
+    std.bytes.Bytes.push_u64(mut out, ns.len)
+    out.push_byte(':')
+    out.push_str(ns)
+    out.push_byte(':')
+    out.push_str(short)
+}
+
+/// Write injective `<ns.len>:<ns>:<short>` UTF-8 bytes into `out`, reusing its capacity.
+@inline
+priv fn batch_key_write_ns_short(mut out: std.bytes.Bytes, ns: str, short: str) {
+    out.clear()
+    batch_key_append_ns_short(mut out, ns, short)
+}
+
+/// Write injective `<32-hex pkg><ns.len>:<ns>:<short>` UTF-8 bytes into `out`.
+@inline
+priv fn batch_key_write_priv(mut out: std.bytes.Bytes, pkg: blood.PackageId, ns: str, short: str) {
+    out.clear()
+    std.bytes.Bytes.push_hex(mut out, pkg.hi, 16u64, std.enc.Case.Lower)
+    std.bytes.Bytes.push_hex(mut out, pkg.lo, 16u64, std.enc.Case.Lower)
+    batch_key_append_ns_short(mut out, ns, short)
+}
+
+
+/// True when `slot` is reachable from `hash % size` without crossing a vacant slot.
+priv fn batch_frozen_slot_reachable(slots: [u8], size: u64, hash: u64, slot: u64) -> bool {
+    let cur = hash % size
+    while cur != slot {
+        if frozen_slot_decode(slots, cur * FROZEN_SLOT_BYTES).len == 0u32 { return false }
+        cur += 1u64
+        if cur == size { cur = 0u64 }
+    }
+    true
+}
+
+/// Decoded outcome for a single slot in a `FrozenLookup` slab.
+priv enum BatchFrozenRow<K, V> {
+    Empty
+    Row { key: K, val: V }
+    Corrupt
+}
+
+/// Slot count of a `FrozenLookup` slab, or `None` when `nbytes` is unaligned or empty with trailing rows.
+priv fn batch_frozen_slot_count(nbytes: u64, row_len: u64) -> Option<u64> {
+    if (nbytes == 0u64 && row_len > 0u64) || nbytes % FROZEN_SLOT_BYTES != 0u64 { return .None }
+    .Some(nbytes / FROZEN_SLOT_BYTES)
+}
+
+/// Validate and unpack `slot` from `slots`/`rows`, failing closed on bad bounds, malformed rows,
+/// hash mismatches, or an unreachable probe chain.
+priv fn batch_decode_frozen_entry<K: std.Hash + bind.Pack, V: bind.Pack>(
+    slots: [u8],
+    rows: [u8],
+    size: u64,
+    slot: u64,
+) -> BatchFrozenRow<K, V> {
+    let entry = frozen_slot_decode(slots, slot * FROZEN_SLOT_BYTES)
+    if entry.len == 0u32 { return .Empty }
+    let lo = entry.off.to_u64()
+    let len = entry.len.to_u64()
+    if lo + len > rows.len { return .Corrupt }
+    let (key, val) = blood_core.unpacked<(K, V)>(rows[lo..lo + len]) ?? return .Corrupt
+    if std.Hash.hash(key) != entry.hash || !batch_frozen_slot_reachable(slots, size, entry.hash, slot) { return .Corrupt }
+    .Row { key: move key, val: move val }
+}
+
+
+@inline
+priv fn batch_push_testing_alias(ns: str, name: str, key_buf: str, lineage: Lineage, mut aliases: Vec<(str, Lineage)>) {
+    if ix_may_be_testing_alias(ns, name) {
+        if blood.testing_alias(key_buf) is Option.Some(alias) {
+            aliases.push((move alias, lineage))
+        }
+    }
+}
+
+priv fn batch_collect_entry_pub_names(ix: NameIndex, mut key_buf: str, mut pub_by_name: Map<str, Lineage>, mut aliases: Vec<(str, Lineage)>) {
+    for i in 0u64..ix.entries.keys.len() {
+        match ix.entries.keys.get(i) {
+            BindKey.Item { scope: VisScope.Public, ns, name } => {
+                if ing_last_dot(name) == name.len {
+                    let NameEntry { lineage, .. } = ix.entries.values.get(i)
+                    batch_str_write_join(mut key_buf, ns, name)
+                    pub_by_name.insert_str_view(key_buf, lineage)
+                    batch_push_testing_alias(ns, name, key_buf, lineage, mut aliases)
+                }
+            }
+            BindKey.Item { scope: VisScope.Private { .. }, .. } | BindKey.Impl { .. } => ()
+        }
+    }
+}
+
+priv fn batch_apply_pub_aliases(aliases: Vec<(str, Lineage)>, mut pub_by_name: Map<str, Lineage>) {
+    for pair in aliases {
+        let _ = pub_by_name.ensure_str<Lineage>(pair.0, pair.1)
+    }
+}
+
+priv fn batch_decode_frozen_keys(
+    t: FrozenLookup<BindKey, Lineage>,
+    entries_pub_count: u64,
+    mut key_buf: str,
+    mut pub_by_name: Map<str, Lineage>,
+    mut aliases: Vec<(str, Lineage)>,
+) -> bool {
+    let slots = t.slots.view_of()
+    let rows = t.rows.view_of()
+    let .Some(size) = batch_frozen_slot_count(slots.len, rows.len) else { return false }
+    let occupied = 0u64
+    for slot in 0u64..size {
+        let (held, lineage) = match batch_decode_frozen_entry<BindKey, Lineage>(slots, rows, size, slot) {
+            .Empty => continue
+            .Corrupt => return false
+            .Row { key, val } => (move key, val)
+        }
+        occupied += 1u64
+        match held {
+            BindKey.Item { scope: VisScope.Public, ns, name } => {
+                if ing_last_dot(name) == name.len {
+                    batch_str_write_join(mut key_buf, ns, name)
+                    let before = pub_by_name.len()
+                    let idx = pub_by_name.ensure_str<Lineage>(key_buf, lineage)
+                    if idx < before {
+                        if idx >= entries_pub_count { return false }
+                    } else {
+                        batch_push_testing_alias(ns, name, key_buf, lineage, mut aliases)
+                    }
+                }
+            }
+            BindKey.Item { scope: VisScope.Private { .. }, .. } | BindKey.Impl { .. } => ()
+        }
+    }
+    occupied > 0u64 || rows.len == 0u64
+}
+
+/// Build a read-only `BatchNameTable` from live `ix.entries` and `ix.privs`, leaving
+/// `ix.frozen.{keys, privs}` to be probed lazily through `NameIndex`'s open-address probe.
+/// Returns `None` if `ix.privs` exceeds `u32` indexing or either frozen slab has invalid O(1)
+/// framing (unaligned `slots`, or empty `slots` with non-empty `rows`).
+priv fn batch_name_table_build(ix: NameIndex) -> Option<BatchNameTable> {
+    let priv_n = ix.privs.keys.len()
+    if priv_n > std.u32.MAX.to_u64() { return Option<BatchNameTable>.None }
+    let fk_slots = ix.frozen.keys.slots.len()
+    let fk_rows = ix.frozen.keys.rows.len()
+    let fp_slots = ix.frozen.privs.slots.len()
+    let fp_rows = ix.frozen.privs.rows.len()
+    if batch_frozen_slot_count(fk_slots, fk_rows) is .None { return Option<BatchNameTable>.None }
+    if batch_frozen_slot_count(fp_slots, fp_rows) is .None { return Option<BatchNameTable>.None }
+    let entry_n = ix.entries.keys.len()
+    let pub_est = if entry_n > priv_n { entry_n - priv_n } else { 0u64 }
+    let pub_by_name: Map<str, Lineage> = Map.with_capacity<str, Lineage>(pub_est)
+    let priv_by_key: Map<str, u32> = Map.with_capacity<str, u32>(priv_n)
+    let key_buf: str = std.text.with_capacity(64u64)
+    let aliases: Vec<(str, Lineage)> = []
+    batch_collect_entry_pub_names(ix, mut key_buf, mut pub_by_name, mut aliases)
+    for i in 0u64..priv_n {
+        let pk = ix.privs.keys.get(i)
+        batch_str_write_priv(mut key_buf, pk.pkg, pk.ns, pk.short)
+        priv_by_key.insert_str_view(key_buf, i.to_u32())
+    }
+    if !frozen_lookup_has_rows(ix.frozen.keys) {
+        batch_apply_pub_aliases(aliases, mut pub_by_name)
+    }
+    Option<BatchNameTable>.Some(BatchNameTable {
+        pub_by_name: move pub_by_name,
+        priv_by_key: move priv_by_key,
+    })
+}
+
+/// Collects exact undotted public `ns.name` keys plus `blood.testing_alias` rows (with
+/// `ix.entries` winning over `ix.frozen.keys`, and exact names winning over aliases) without
+/// validating or building `ix.privs` or `ix.frozen.privs`. If `ix.frozen.keys` fails slot/row
+/// decoding or contains a duplicate public key, falls back to `ix.entries` alone (valid private
+/// entries in `ix.frozen.keys` are skipped without duplicate checking).
+priv fn batch_collect_public_names(ix: NameIndex) -> Map<str, Lineage> {
+    let entry_n = ix.entries.keys.len()
+    let priv_n = ix.privs.keys.len()
+    let fk_slots = ix.frozen.keys.slots.len()
+    let fk_rows = ix.frozen.keys.rows.len()
+    let fk_ok = (fk_slots > 0u64 || fk_rows > 0u64) && batch_frozen_slot_count(fk_slots, fk_rows) is .Some(_)
+    let pub_est = (if entry_n > priv_n { entry_n - priv_n } else { 0u64 }) + (if fk_ok { fk_slots / 32u64 } else { 0u64 })
+    let pub_by_name: Map<str, Lineage> = Map.with_capacity<str, Lineage>(pub_est)
+    let key_buf: str = std.text.with_capacity(64u64)
+    let aliases: Vec<(str, Lineage)> = []
+    batch_collect_entry_pub_names(ix, mut key_buf, mut pub_by_name, mut aliases)
+    if fk_ok {
+        let entries_pub_count = pub_by_name.len()
+        if !batch_decode_frozen_keys(
+            ix.frozen.keys, entries_pub_count, mut key_buf, mut pub_by_name, mut aliases,
+        ) {
+            pub_by_name = Map.with_capacity<str, Lineage>(entries_pub_count)
+            aliases = []
+            batch_collect_entry_pub_names(ix, mut key_buf, mut pub_by_name, mut aliases)
+        }
+    }
+    batch_apply_pub_aliases(aliases, mut pub_by_name)
+    pub_by_name
+}
+
+@inline
+priv fn batch_table_has_privs(tbl: BatchNameTable, ix: NameIndex) -> bool {
+    tbl.priv_by_key.len() > 0u64
+        || frozen_lookup_has_rows(ix.frozen.keys)
+        || frozen_lookup_has_rows(ix.frozen.privs)
+}
+
+/// Probe `ix.frozen.keys` for exact `(ns, short)` after a live `tbl.pub_by_name` miss, then
+/// retry `blood.testing_alias` against live-then-frozen entries so exact frozen bindings always
+/// beat live aliases.
+@inline
+priv fn batch_probe_frozen_public_parts(ix: NameIndex, ns: str, short: str) -> Option<Lineage> {
+    let h = ix_hash_public_item(ns, short)
+    if frozen_probe_public_item(ix.frozen.keys, h, ns, short) is .Some(lineage) {
+        return .Some(lineage)
+    }
+    if ix_may_be_testing_alias(ns, short) {
+        let .Some((ans, ashort)) = testing_alias_parts(ns, short) else { return .None }
+        return match find_public_slot_exact(ix, ans, ashort) {
+            .Some(.Live { lineage, .. }) | .Some(.Frozen { lineage }) => .Some(lineage)
+            .None => .None
+        }
+    }
+    .None
+}
+
+@inline
+priv fn batch_table_hit_public_exact(tbl: BatchNameTable, ix: NameIndex, key: str) -> ProbeHit {
+    if tbl.pub_by_name.lookup_str(key) is .Some(lineage) {
+        return .Hit { lineage }
+    }
+    if !frozen_lookup_has_rows(ix.frozen.keys) { return .Missing }
+    let i = ing_last_dot(key)
+    let hit = if i < key.len {
+        batch_probe_frozen_public_parts(ix, key[0u64..i], key[i + 1u64..key.len])
+    } else {
+        batch_probe_frozen_public_parts(ix, "", key)
+    }
+    match hit {
+        .Some(lineage) => .Hit { lineage }
+        .None => .Missing
+    }
+}
+
+/// Probe `full` against live `tbl.pub_by_name` then `ix.frozen.keys`, stripping a lone leading
+/// dot so `".x"` matches `ing_split_qualified(".x") == ("", "x")`.
+@inline
+priv fn batch_table_hit_public(tbl: BatchNameTable, ix: NameIndex, full: str) -> ProbeHit {
+    if full.len > 0u64 && full.byte(0u64) == '.' && ing_last_dot(full) == 0u64 {
+        batch_table_hit_public_exact(tbl, ix, full[1u64..full.len])
+    } else {
+        batch_table_hit_public_exact(tbl, ix, full)
+    }
+}
+
+/// Write non-empty `ns`, `'.'`, `tail` into `out` and probe live `tbl.pub_by_name` then
+/// `ix.frozen.keys`, leaving the joined name in `out` for follow-up `contains_str` checks.
+@inline
+priv fn batch_table_hit_public_join(
+    tbl: BatchNameTable,
+    ix: NameIndex,
+    ns: str,
+    tail: str,
+    mut out: str,
+) -> Option<Lineage> {
+    batch_str_write_join(mut out, ns, tail)
+    if tbl.pub_by_name.lookup_str(out) is .Some(lineage) { return .Some(lineage) }
+    if !frozen_lookup_has_rows(ix.frozen.keys) { return .None }
+    let d = ing_last_dot(tail)
+    if d == tail.len {
+        batch_probe_frozen_public_parts(ix, ns, tail)
+    } else {
+        let split = ns.len + 1u64 + d
+        batch_probe_frozen_public_parts(ix, out[0u64..split], out[split + 1u64..out.len])
+    }
+}
+
+/// Probe a private binding against `tbl` and `ix`, matching `NameIndex.lookup_priv_pkg` exactly
+/// (including `ix.privs` `Denied` finality, `frozen.keys` own-file gating on matching `file_pkg`,
+/// and descending same-package finality on `frozen.privs`).
+/// When `pkg_matches_file` is true, the caller already proved `pkg == pkg_id_of_path(ix.pkgs, file)`.
+priv fn batch_table_lookup_priv(
+    tbl: BatchNameTable,
+    ix: NameIndex,
+    file: str,
+    pkg: blood.PackageId,
+    pkg_matches_file: bool,
+    ns: str,
+    short: str,
+    trust: Option<blood.PackageTrust>,
+    mut scratch: std.bytes.Bytes,
+) -> ProbeHit {
+    if tbl.priv_by_key.len() > 0u64 {
+        batch_key_write_priv(mut scratch, pkg, ns, short)
+        if tbl.priv_by_key.lookup_bytes(scratch.view_of()) is Option.Some(idx) {
+            let owner = ix.privs.values.get(idx.to_u64())
+            return ix_probe_priv_hit(ix_priv_gate(owner.file, owner.lineage, owner.trust, owner.file_only, false, file, ns, short, trust)) ?? ProbeHit.Missing
+        }
+    }
+    let pkg_match = if pkg_matches_file { FilePkgMatch.Verified } else { FilePkgMatch.Check }
+    lookup_frozen_priv_pkg(ix, file, pkg, pkg_match, ns, short, trust)
+}
+
+impl NameLookup for BatchNameLookup {
+    fn hit(n: Self, key: BindKey) -> ProbeHit { lookup_key(n.ix, key) }
+    fn hit_public(n: Self, full: str) -> ProbeHit { batch_table_hit_public(n.tbl, n.ix, full) }
+    fn hit_public_parts(n: Self, ns: str, short: str) -> ProbeHit {
+        ix_lookup_public_parts(n.ix, ns, short)
+    }
+    fn fast_miss(n: Self) -> bool { let _ = n; true }
+    fn lookup_priv_pkg(n: Self, file: str, pkg: blood.PackageId, ns: str, short: str, trust: Option<blood.PackageTrust>) -> ProbeHit {
+        if n.tbl.priv_by_key.len() == 0u64 {
+            return lookup_frozen_priv_pkg(n.ix, file, pkg, .Check, ns, short, trust)
+        }
+        let scratch = std.bytes.Bytes.with_capacity(64u64)
+        batch_table_lookup_priv(n.tbl, n.ix, file, pkg, false, ns, short, trust, mut scratch)
+    }
+    fn pkg_id(n: Self, file: str) -> blood.PackageId { pkg_id_of_path(n.ix.pkgs, file) }
+}

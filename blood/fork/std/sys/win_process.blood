@@ -1,0 +1,626 @@
+/// Native Windows child process execution over `CreateProcessW`, overlapped named pipes, Win32
+/// Job Objects, and private I/O Completion Ports (IOCP).
+///
+/// Decoupled completely from `std.sys.Poll.Live` (`WSAPoll` only polls sockets and fails with
+/// `WSAENOTSOCK` on pipes). Every child stream is a unique local named pipe
+/// (`\\.\pipe\LOCAL\blood-<pid>-<128bit_random_hex>`, entropy from `BCryptGenRandom`) whose
+/// parent end uses `FILE_FLAG_OVERLAPPED` bound to a private IOCP and whose child end is a
+/// synchronous inheritable handle passed through an explicit, filtered, deduplicated
+/// `STARTUPINFOEXW` `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
+///
+/// Security: every executable path is resolved explicitly in Blood (skipping empty, `.`, and
+/// relative `PATH` entries to block CWD hijacking) and passed as `lpApplicationName` to
+/// `CreateProcessW`. Batch script extensions (`.bat`, `.cmd`, including trailing-dot/space
+/// bypass forms) are rejected with `IoKind.Invalid` (CVE-2024-24576 / BatBadBut).
+///
+/// Every child spawns `CREATE_SUSPENDED`, attaches to a Win32 Job Object (with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` for grouped/owned runs and
+/// `JobObjectAssociateCompletionPortInformation` when supported), and resumes before closing
+/// `hThread`. When no pipes are in flight, waiters block directly on `h_process`
+/// (`WaitForSingleObject`/`WaitForMultipleObjects`); when pipes are in flight, IOCP waits are
+/// bounded so a dropped job notification can never hang. All `OVERLAPPED` structs and I/O buffers
+/// live in pinned heap allocations (`std.rt.cell_alloc`) that outlive every in-flight operation —
+/// including cancellation via `CancelIoEx` followed by draining the abort completion from the IOCP
+/// (and leaking rather than freeing on unexpected IOCP failure to guarantee zero use-after-free).
+///
+/// Pure helpers (`win_quote_arg`, `win_build_command_line`, `win_sort_env`, `win_build_env_block`,
+/// `win_exit_code_to_exit`, `win_kill_exit_code`, `win_is_batch_extension`, `win_parse_path_dirs`,
+/// `win_parse_pathext`)
+/// have zero OS dependencies and run on every target for offline testing.
+namespace std;
+
+// ---------------------------------------------------------------------------
+// Win32 FFI constants (Win64 / LLP64), prefixed `WINP_` to avoid collisions
+// ---------------------------------------------------------------------------
+
+priv const WINP_INVALID_HANDLE: u64 = 18446744073709551615u64;
+priv const WINP_STD_INPUT_HANDLE: i32 = -10i32;
+priv const WINP_STD_OUTPUT_HANDLE: i32 = -11i32;
+priv const WINP_STD_ERROR_HANDLE: i32 = -12i32;
+priv const WINP_DUPLICATE_SAME_ACCESS: u32 = 2u32;
+priv const WINP_FILE_ATTRIBUTE_NORMAL: u32 = 128u32;
+
+priv const WINP_HANDLE_FLAG_INHERIT: u32 = 1u32;
+priv const WINP_STARTF_USESTDHANDLES: u32 = 256u32;
+priv const WINP_PROC_THREAD_ATTRIBUTE_HANDLE_LIST: u64 = 131074u64; // 0x0002_0002
+
+priv const WINP_CREATE_SUSPENDED: u32 = 4u32;
+priv const WINP_DETACHED_PROCESS: u32 = 8u32; // 0x0000_0008
+priv const WINP_CREATE_NEW_PROCESS_GROUP: u32 = 512u32; // 0x0000_0200
+priv const WINP_CREATE_UNICODE_ENVIRONMENT: u32 = 1024u32;
+priv const WINP_EXTENDED_STARTUPINFO_PRESENT: u32 = 524288u32; // 0x0008_0000
+priv const WINP_CREATE_NO_WINDOW: u32 = 134217728u32; // 0x0800_0000
+
+priv const WINP_PIPE_ACCESS_INBOUND: u32 = 1u32;
+priv const WINP_PIPE_ACCESS_OUTBOUND: u32 = 2u32;
+priv const WINP_FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 524288u32; // 0x0008_0000
+priv const WINP_FILE_FLAG_OVERLAPPED: u32 = 1073741824u32; // 0x4000_0000
+priv const WINP_PIPE_REJECT_REMOTE_CLIENTS: u32 = 8u32;
+priv const WINP_PIPE_BUF_BYTES: u32 = 65536u32;
+
+priv const WINP_FILE_APPEND_DATA: u32 = 4u32; // 0x0004
+priv const WINP_GENERIC_READ: u32 = 2147483648u32; // 0x8000_0000
+priv const WINP_GENERIC_WRITE: u32 = 1073741824u32; // 0x4000_0000
+priv const WINP_FILE_READ_ATTRIBUTES: u32 = 128u32; // 0x0080
+priv const WINP_FILE_WRITE_ATTRIBUTES: u32 = 256u32; // 0x0100
+priv const WINP_FILE_SHARE_READ: u32 = 1u32;
+priv const WINP_FILE_SHARE_WRITE: u32 = 2u32;
+priv const WINP_FILE_SHARE_DELETE: u32 = 4u32;
+priv const WINP_OPEN_EXISTING: u32 = 3u32;
+priv const WINP_OPEN_ALWAYS: u32 = 4u32;
+
+priv const WINP_PROCESS_TERMINATE: u32 = 1u32;
+priv const WINP_SYNCHRONIZE: u32 = 1048576u32; // 0x0010_0000
+
+priv const WINP_WAIT_OBJECT_0: u32 = 0u32;
+priv const WINP_WAIT_TIMEOUT: u32 = 258u32;
+priv const WINP_INFINITE: u32 = 4294967295u32;
+
+priv const WINP_JOB_ASSOC_COMPLETION_PORT: u32 = 7u32;
+priv const WINP_JOB_EXTENDED_LIMIT_INFO: u32 = 9u32;
+priv const WINP_JOB_LIMIT_KILL_ON_JOB_CLOSE: u32 = 8192u32; // 0x2000
+priv const WINP_JOB_MSG_EXIT_PROCESS: u32 = 7u32;
+priv const WINP_JOB_MSG_ABNORMAL_EXIT_PROCESS: u32 = 8u32;
+
+/// Win64 byte-layout constants for Win32 process/job/security/IOCP structs packed into pinned
+/// allocations (verified mechanically against `<windows.h>` in `std/os/sys_abi_tests.blood`).
+priv const WINP_SA_SIZE: u64 = 24u64;
+priv const WINP_SA_OFF_LEN: u64 = 0u64;
+priv const WINP_SA_OFF_INHERIT: u64 = 16u64;
+
+priv const WINP_SI_SIZE: u64 = 104u64;
+priv const WINP_SI_OFF_CB: u64 = 0u64;
+priv const WINP_SI_OFF_FLAGS: u64 = 60u64;
+priv const WINP_SI_OFF_STDIN: u64 = 80u64;
+priv const WINP_SI_OFF_STDOUT: u64 = 88u64;
+priv const WINP_SI_OFF_STDERR: u64 = 96u64;
+
+priv const WINP_SIEX_SIZE: u64 = 112u64;
+priv const WINP_SIEX_OFF_ATTR_LIST: u64 = 104u64;
+
+priv const WINP_JOB_EXT_SIZE: u64 = 144u64;
+priv const WINP_JOB_EXT_OFF_LIMIT_FLAGS: u64 = 16u64;
+
+priv const WINP_JOB_ASSOC_SIZE: u64 = 16u64;
+priv const WINP_JOB_ASSOC_OFF_KEY: u64 = 0u64;
+priv const WINP_JOB_ASSOC_OFF_PORT: u64 = 8u64;
+
+priv const WINP_OV_ENTRY_OFF_KEY: u64 = 0u64;
+priv const WINP_OV_ENTRY_OFF_OVERLAPPED: u64 = 8u64;
+priv const WINP_OV_ENTRY_OFF_TRANSFERRED: u64 = 24u64;
+
+priv const WINP_ERROR_ACCESS_DENIED: u32 = 5u32;
+priv const WINP_ERROR_INVALID_HANDLE: u32 = 6u32;
+priv const WINP_ERROR_HANDLE_EOF: u32 = 38u32;
+priv const WINP_ERROR_INVALID_PARAMETER: u32 = 87;
+priv const WINP_ERROR_BROKEN_PIPE: u32 = 109u32;
+priv const WINP_ERROR_BAD_EXE_FORMAT: u32 = 193u32;
+priv const WINP_ERROR_FILENAME_EXCED_RANGE: u32 = 206u32;
+priv const WINP_ERROR_PIPE_BUSY: u32 = 231u32;
+priv const WINP_ERROR_NO_DATA: u32 = 232u32;
+priv const WINP_ERROR_PIPE_NOT_CONNECTED: u32 = 233u32;
+priv const WINP_ERROR_OPERATION_ABORTED: u32 = 995u32;
+priv const WINP_ERROR_IO_INCOMPLETE: u32 = 996u32;
+priv const WINP_ERROR_IO_PENDING: u32 = 997u32;
+/// Bounded wait (ms) when reaping a child whose overlapped read could not be confirmed cancelled.
+priv const WINP_STUCK_REAP_MS: u32 = 2000u32;
+
+/// Maximum UTF-16 code units (including NUL) `CreateProcessW` accepts in `lpCommandLine`.
+priv const WINP_MAX_CMDLINE_U16: u64 = 32767u64;
+
+/// Maximum UTF-16 code units (including NUL) `CreateProcessW` accepts in `lpCurrentDirectory`
+/// (`MAX_PATH - 2` path units so Win32 can append the trailing backslash and NUL, plus one NUL).
+priv const WINP_MAX_CWD_U16: u64 = 259
+
+/// Size of `OVERLAPPED` and `OVERLAPPED_ENTRY` on Win64 (32 bytes each).
+priv const WINP_OV_BYTES: u64 = 32u64;
+priv const WINP_IOCP_BATCH: u32 = 64u32;
+priv const WINP_WRITE_CHUNK: u64 = 16384u64;
+/// Upper bound (ms) for one IOCP wait slice while pipes are in flight so a dropped job
+/// notification can never hang a finished child.
+priv const WINP_IOCP_SLICE_MS: u32 = 250u32;
+/// Shorter IOCP wait slice (ms) when a child has no Job Object completion port attached.
+priv const WINP_JOBLESS_SLICE_MS: u32 = 10u32;
+
+/// Synthetic NTSTATUS exit code used when our own timeout, abort, or `Process.kill` (`SIGKILL`)
+/// terminates a job or process: `0xC000_0009` maps cleanly to `Exit.Signal { number: 9 }`.
+priv const WINP_KILL_EXIT_CODE: u32 = 3221225481u32; // 0xC000_0009
+
+/// Base of the customer-defined error NTSTATUS range (severity `0b11`, customer bit 29 set,
+/// reserved bit 28 clear, ASCII `'BL'` tag) used by `win_kill` for non-`SIGKILL` signals
+/// `1..=255` (`WINP_SIGNAL_EXIT_BASE + sig`). Bit 29 separates it from Microsoft NTSTATUS values
+/// and `0..=255` voluntary exit codes; bit 28 being clear plus the `0x424C` (`'BL'`) tag keeps
+/// it disjoint from small negative exit codes like `-1` (`0xFFFF_FFFF`), which also set bit 29.
+priv const WINP_SIGNAL_EXIT_BASE: u32 = 0xE042_4C00
+
+/// Inclusive upper bound of the `WINP_SIGNAL_EXIT_BASE` range (`sig == 255`).
+priv const WINP_SIGNAL_EXIT_MAX: u32 = WINP_SIGNAL_EXIT_BASE + 255
+
+// ---------------------------------------------------------------------------
+// Raw memory & slice-pointer intrinsics (std-realm only)
+// ---------------------------------------------------------------------------
+
+@overflow(trap) priv fn winp_rt_load_u8(base: u64, off: u64) -> u8 = @intrinsic("rt_load_u8");
+@overflow(trap) priv fn winp_rt_store_u8(base: u64, off: u64, val: u8) = @intrinsic("rt_store_u8");
+@overflow(trap) priv fn winp_rt_load_u64(base: u64, off: u64) -> u64 = @intrinsic("rt_load_u64");
+@overflow(trap) priv fn winp_rt_store_u64(base: u64, off: u64, val: u64) = @intrinsic("rt_store_u64");
+@overflow(trap) priv fn winp_rt_memcpy(dst: u64, dst_off: u64, src: u64, src_off: u64, len: u64) = @intrinsic("rt_memcpy");
+@overflow(trap) priv fn winp_slice_u8_ptr(bytes: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
+@overflow(trap) priv fn winp_slice_u16_ptr(units: [u16]) -> u64 = @intrinsic("rt_slice_ptr");
+
+@inline
+priv fn winp_load_u32_le(base: u64, off: u64) -> u32 {
+    winp_rt_load_u8(base, off).to_u32()
+        | (winp_rt_load_u8(base, off + 1u64).to_u32() << 8u32)
+        | (winp_rt_load_u8(base, off + 2u64).to_u32() << 16u32)
+        | (winp_rt_load_u8(base, off + 3u64).to_u32() << 24u32)
+}
+
+@inline
+priv fn winp_store_u32_le(base: u64, off: u64, val: u32) {
+    winp_rt_store_u8(base, off, (val & 255u32).to_u8())
+    winp_rt_store_u8(base, off + 1u64, ((val >> 8u32) & 255u32).to_u8())
+    winp_rt_store_u8(base, off + 2u64, ((val >> 16u32) & 255u32).to_u8())
+    winp_rt_store_u8(base, off + 3u64, ((val >> 24u32) & 255u32).to_u8())
+}
+
+priv fn winp_zero_words(base: u64, words: u64) {
+    for w in 0u64..words {
+        winp_rt_store_u64(base, w * 8u64, 0u64)
+    }
+}
+
+priv fn winp_alloc_zeroed(bytes: u64) -> u64 fails { std.sys.IoError } {
+    let words: u64 = (bytes + 7u64) / 8u64
+    let total: u64 = if words == 0u64 { 8u64 } else { words * 8u64 }
+    let ptr: u64 = std.rt.cell_alloc(total)
+    if ptr == 0u64 {
+        fail std.sys.io_of(std.os.ENOMEM, "")
+    }
+    winp_zero_words(ptr, total / 8u64)
+    ptr
+}
+
+// ---------------------------------------------------------------------------
+// Win32 FFI structs & extern service (`@target(os = "windows")`)
+// ---------------------------------------------------------------------------
+
+/// Stack-allocated `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` buffer (144 bytes, 8-byte aligned on
+/// Win64, matching `WINP_JOB_EXT_SIZE`) so clearing `KILL_ON_JOB_CLOSE` during detach never
+/// allocates on the heap.
+@repr(C)
+priv struct WinJobExtLimitInfo {
+    words: [u64; 18],
+}
+
+/// Process-specific Win32 pipe, job-object, attribute-list, and IOCP calls.
+/// Shared kernel32 primitives (`GetLastError`, `CloseHandle`, `GetCurrentProcessId`,
+/// `CreateProcessW`, `WaitForSingleObject`, `CreateFileW`, `ReadFile`, `WriteFile`) live in
+/// `std.rt.WinKernelSys`. Every op is infallible — Win32 errors come from
+/// `std.rt.WinKernelSys.get_last_error()`, never MSVC `_errno()`.
+@target(os: "windows")
+priv shareable extern service WinProcSys {
+    fn exit_process(code: u32) = "ExitProcess";
+    fn get_full_path_name_w(path_ptr: Option<std.rt.WinPtr>, buf_len: u32, buf_ptr: Option<std.rt.WinPtr>, file_part: Option<std.rt.WinPtr>) -> u32 = "GetFullPathNameW";
+
+    fn init_attr_list(list_ptr: Option<std.rt.WinPtr>, count: u32, flags: u32, mut size: u64) -> i32 = "InitializeProcThreadAttributeList";
+    fn update_attr(list_ptr: Option<std.rt.WinPtr>, flags: u32, attr: u64, val_ptr: Option<std.rt.WinPtr>, cb_size: u64, prev: Option<std.rt.WinPtr>, ret_size: Option<std.rt.WinPtr>) -> i32 = "UpdateProcThreadAttribute";
+    fn delete_attr_list(list_ptr: Option<std.rt.WinPtr>) = "DeleteProcThreadAttributeList";
+
+    fn resume_thread(h_thread: u64) -> u32 = "ResumeThread";
+    fn get_exit_code_process(h_process: u64, mut exit_code: u32) -> i32 = "GetExitCodeProcess";
+    fn open_process(desired_access: u32, inherit_handle: i32, process_id: u32) -> u64 = "OpenProcess";
+    fn duplicate_handle(
+        src_proc: Option<std.rt.WinPtr>,
+        src_handle: u64,
+        dst_proc: Option<std.rt.WinPtr>,
+        mut dst_handle: u64,
+        desired_access: u32,
+        inherit_handle: i32,
+        options: u32,
+    ) -> i32 = "DuplicateHandle";
+    fn wait_for_multiple_objects(count: u32, handles_ptr: Option<std.rt.WinPtr>, wait_all: i32, timeout_ms: u32) -> u32 = "WaitForMultipleObjects";
+
+    fn create_job_object_w(attrs: Option<std.rt.WinPtr>, name: Option<std.rt.WinPtr>) -> u64 = "CreateJobObjectW";
+    fn set_information_job_object(h_job: u64, info_class: u32, info: Option<std.rt.WinPtr>, info_len: u32) -> i32 = "SetInformationJobObject";
+    fn set_information_job_object_ext(h_job: u64, info_class: u32, mut info: WinJobExtLimitInfo, info_len: u32) -> i32 = "SetInformationJobObject";
+    fn assign_process_to_job_object(h_job: u64, h_process: u64) -> i32 = "AssignProcessToJobObject";
+    fn terminate_job_object(h_job: u64, exit_code: u32) -> i32 = "TerminateJobObject";
+
+    fn create_named_pipe_w(
+        name: Option<std.rt.WinPtr>,
+        open_mode: u32,
+        pipe_mode: u32,
+        max_instances: u32,
+        out_buf_size: u32,
+        in_buf_size: u32,
+        default_timeout: u32,
+        sec_attrs: Option<std.rt.WinPtr>,
+    ) -> u64 = "CreateNamedPipeW";
+
+}
+
+// ---------------------------------------------------------------------------
+// Target-guarded wrappers (standalone `target_os()` branches so `prune_target_blocks`
+// strips all Win32 symbols cleanly on Linux, macOS, and WASM)
+// ---------------------------------------------------------------------------
+
+priv fn winp_get_last_error() -> u32 {
+    if std.os.target() is .Windows {
+        provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+    } else {
+        0u32
+    }
+}
+
+priv fn winp_close_handle(h: u64) {
+    if !(std.os.target() is .Windows) { return }
+    if h != 0u64 && h != WINP_INVALID_HANDLE {
+        let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+    }
+}
+
+
+priv fn win_exit_process(code: u32) {
+    if std.os.target() is .Windows {
+        provide { WinProcSys } { WinProcSys.exit_process(code) }
+    }
+}
+
+priv fn winp_is_inheritable(h: u64) -> bool {
+    if !(std.os.target() is .Windows) { return false }
+    if h == 0u64 || h == WINP_INVALID_HANDLE { return false }
+    let flags: u32 = 0u32
+    let ok: i32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_handle_information(h, mut flags) }
+    ok != 0 && (flags & WINP_HANDLE_FLAG_INHERIT) != 0u32
+}
+
+/// Duplicates the caller's standard handle `std_id` (`STD_INPUT/OUTPUT/ERROR_HANDLE`) into an
+/// owned, inheritable handle for a child's `Inherit` stream. Closed or absent standard handles
+/// (`NULL`, `INVALID_HANDLE_VALUE`, or `ERROR_INVALID_HANDLE`) yield `(0, false)` so
+/// `STARTUPINFOEXW.hStd*` receives `NULL` instead of `INVALID_HANDLE_VALUE` (and never aliases
+/// the `GetCurrentProcess` pseudo-handle `-1`) and they are never closed or listed.
+priv fn winp_dup_std_handle(std_id: i32, program: str) -> (u64, bool) fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    let raw: u64 = std.rt.win_opt_ptr_raw(provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_std_handle(std_id) })
+    if raw == 0u64 || raw == WINP_INVALID_HANDLE {
+        return (0, false)
+    }
+    let cur: Option<std.rt.WinPtr> = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_current_process() }
+    let dup: u64 = 0u64
+    let ok: i32 = provide { WinProcSys } {
+        WinProcSys.duplicate_handle(cur, raw, cur, mut dup, 0u32, 1i32, WINP_DUPLICATE_SAME_ACCESS)
+    }
+    if ok == 0 {
+        let err: u32 = winp_get_last_error()
+        if err == WINP_ERROR_INVALID_HANDLE {
+            return (0, false)
+        }
+        fail std.sys.win_error_to_io(err, program)
+    }
+    if dup == 0u64 || dup == WINP_INVALID_HANDLE {
+        (0, false)
+    } else {
+        (dup, true)
+    }
+}
+
+
+priv fn winp_full_path(path: str) -> str fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, path)
+    }
+    let wide: Vec<u16> = std.sys.to_win32_wide_path(path)
+    loop (cap: u64 = 512u64) {
+        let buf: Vec<u16> = Vec.filled<u16>(cap, 0u16)
+        let got: u32 = {
+            let s: [u16] = std.buf.slice_mut<u16>(mut buf.items, 0u64, cap)
+            provide { WinProcSys } {
+                WinProcSys.get_full_path_name_w(
+                    std.rt.win_opt_ptr(winp_slice_u16_ptr(wide.view_of())),
+                    cap.to_u32(),
+                    std.rt.win_opt_ptr(winp_slice_u16_ptr(s)),
+                    Option.None,
+                )
+            }
+        }
+        let _keep: u64 = wide.len()
+        if got == 0u32 {
+            fail std.sys.win_error_to_io(winp_get_last_error(), path)
+        } else if got.to_u64() < cap {
+            buf.truncate(got.to_u64())
+            break try {
+                std.sys.utf16_to_utf8(buf)?
+            } catch {
+                std.sys.Utf16Invalid { .. } => fail std.sys.io(std.sys.IoKind.Invalid, path),
+            }
+        } else {
+            let next_cap: u64 = if got.to_u64() > cap { got.to_u64() + 1u64 } else { cap * 2u64 }
+            if next_cap > 65536u64 {
+                fail std.sys.io(std.sys.IoKind.Invalid, path)
+            }
+            continue(next_cap)
+        }
+    }
+}
+
+priv fn winp_init_attr_list(list_ptr: u64, count: u32, mut size: u64) -> i32 {
+    if std.os.target() is .Windows {
+        provide { WinProcSys } { WinProcSys.init_attr_list(std.rt.win_opt_ptr(list_ptr), count, 0u32, mut size) }
+    } else {
+        0
+    }
+}
+
+priv fn winp_update_handle_list(list_ptr: u64, handles_ptr: u64, cb_size: u64) -> i32 {
+    if std.os.target() is .Windows {
+        provide { WinProcSys } {
+            WinProcSys.update_attr(std.rt.win_opt_ptr(list_ptr), 0u32, WINP_PROC_THREAD_ATTRIBUTE_HANDLE_LIST, std.rt.win_opt_ptr(handles_ptr), cb_size, Option.None, Option.None)
+        }
+    } else {
+        0
+    }
+}
+
+priv fn winp_delete_attr_list(list_ptr: u64) {
+    if !(std.os.target() is .Windows) { return }
+    if list_ptr != 0u64 {
+        provide { WinProcSys } { WinProcSys.delete_attr_list(std.rt.win_opt_ptr(list_ptr)) }
+    }
+}
+
+priv fn winp_create_process_w(
+    app_name: u64,
+    cmd_line: u64,
+    inherit_handles: i32,
+    creation_flags: u32,
+    env_block: u64,
+    cur_dir: u64,
+    startup_info: u64,
+    mut pi: std.rt.WinProcessInformation,
+) -> i32 {
+    if std.os.target() is .Windows {
+        provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.create_process_w(
+                std.rt.win_opt_ptr(app_name),
+                std.rt.win_opt_ptr(cmd_line),
+                Option.None,
+                Option.None,
+                inherit_handles,
+                creation_flags,
+                std.rt.win_opt_ptr(env_block),
+                std.rt.win_opt_ptr(cur_dir),
+                std.rt.win_opt_ptr(startup_info),
+                mut pi,
+            )
+        }
+    } else {
+        0
+    }
+}
+
+priv fn winp_resume_thread(h_thread: u64) -> u32 {
+    if std.os.target() is .Windows {
+        provide { WinProcSys } { WinProcSys.resume_thread(h_thread) }
+    } else {
+        WINP_INFINITE
+    }
+}
+
+priv fn winp_terminate_process(h_process: u64, exit_code: u32) -> i32 {
+    if !(std.os.target() is .Windows) { return 0 }
+    if h_process != 0u64 {
+        provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.terminate_process(std.rt.win_opt_ptr(h_process), exit_code) }
+    } else {
+        0
+    }
+}
+
+priv fn winp_get_exit_code_process(h_process: u64, mut exit_code: u32) -> i32 {
+    if !(std.os.target() is .Windows) { return 0 }
+    if h_process != 0u64 {
+        provide { WinProcSys } { WinProcSys.get_exit_code_process(h_process, mut exit_code) }
+    } else {
+        0
+    }
+}
+
+priv fn winp_open_process(access: u32, pid: u32) -> u64 {
+    if std.os.target() is .Windows {
+        provide { WinProcSys } { WinProcSys.open_process(access, 0, pid) }
+    } else {
+        0u64
+    }
+}
+
+priv fn winp_wait_single(h: u64, timeout_ms: u32) -> u32 {
+    if !(std.os.target() is .Windows) { return WINP_WAIT_TIMEOUT }
+    if h != 0u64 {
+        provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.wait_for_single_object(h, timeout_ms) }
+    } else {
+        WINP_WAIT_TIMEOUT
+    }
+}
+
+priv fn winp_wait_multiple(count: u32, handles_ptr: u64, timeout_ms: u32) -> u32 {
+    if !(std.os.target() is .Windows) { return WINP_WAIT_TIMEOUT }
+    if count > 0u32 {
+        provide { WinProcSys } { WinProcSys.wait_for_multiple_objects(count, std.rt.win_opt_ptr(handles_ptr), 0, timeout_ms) }
+    } else {
+        WINP_WAIT_TIMEOUT
+    }
+}
+
+priv fn winp_create_job() -> u64 {
+    if std.os.target() is .Windows {
+        provide { WinProcSys } { WinProcSys.create_job_object_w(Option.None, Option.None) }
+    } else {
+        0u64
+    }
+}
+
+priv fn winp_set_job_info(h_job: u64, info_class: u32, info_ptr: u64, info_len: u32) -> i32 {
+    if !(std.os.target() is .Windows) { return 0 }
+    if h_job != 0u64 {
+        provide { WinProcSys } { WinProcSys.set_information_job_object(h_job, info_class, std.rt.win_opt_ptr(info_ptr), info_len) }
+    } else {
+        0
+    }
+}
+
+priv fn winp_clear_job_kill_on_close(h_job: u64) -> i32 {
+    if !(std.os.target() is .Windows) { return 0 }
+    if h_job == 0u64 { return 0 }
+    let lim: WinJobExtLimitInfo = WinJobExtLimitInfo { words: [0u64; 18] }
+    provide { WinProcSys } {
+        WinProcSys.set_information_job_object_ext(h_job, WINP_JOB_EXTENDED_LIMIT_INFO, mut lim, WINP_JOB_EXT_SIZE.to_u32())
+    }
+}
+
+priv fn winp_assign_job(h_job: u64, h_process: u64) -> i32 {
+    if !(std.os.target() is .Windows) { return 0 }
+    if h_job != 0u64 && h_process != 0u64 {
+        provide { WinProcSys } { WinProcSys.assign_process_to_job_object(h_job, h_process) }
+    } else {
+        0
+    }
+}
+
+priv fn winp_terminate_job(h_job: u64, exit_code: u32) -> i32 {
+    if !(std.os.target() is .Windows) { return 0 }
+    if h_job != 0u64 {
+        provide { WinProcSys } { WinProcSys.terminate_job_object(h_job, exit_code) }
+    } else {
+        0
+    }
+}
+
+priv fn winp_create_named_pipe(name_ptr: u64, open_mode: u32) -> u64 {
+    if std.os.target() is .Windows {
+        provide { WinProcSys } {
+            WinProcSys.create_named_pipe_w(
+                std.rt.win_opt_ptr(name_ptr),
+                open_mode,
+                WINP_PIPE_REJECT_REMOTE_CLIENTS,
+                1u32,
+                WINP_PIPE_BUF_BYTES,
+                WINP_PIPE_BUF_BYTES,
+                0u32,
+                Option.None,
+            )
+        }
+    } else {
+        WINP_INVALID_HANDLE
+    }
+}
+
+priv fn winp_create_file(name_ptr: u64, access: u32, share: u32, sec_attrs: u64, disp: u32, flags: u32) -> u64 {
+    if std.os.target() is .Windows {
+        provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.create_file_w(
+                std.rt.win_opt_ptr(name_ptr),
+                access,
+                share,
+                std.rt.win_opt_ptr(sec_attrs),
+                disp,
+                flags,
+                0u64,
+            )
+        }
+    } else {
+        WINP_INVALID_HANDLE
+    }
+}
+
+priv fn winp_read_file_ov(h: u64, buf_ptr: u64, len: u32, ov_ptr: u64) -> i32 {
+    if std.os.target() is .Windows {
+        let no_count: Option<std.rt.WinU32Out> = std.rt.win_u32_out_none()
+        provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.read_file(
+                std.rt.win_opt_ptr(h),
+                std.rt.win_opt_ptr(buf_ptr),
+                len,
+                mut no_count,
+                std.rt.win_opt_ptr(ov_ptr),
+            )
+        }
+    } else {
+        0
+    }
+}
+
+priv fn winp_write_file_ov(h: u64, buf_ptr: u64, len: u32, ov_ptr: u64) -> i32 {
+    if std.os.target() is .Windows {
+        let no_count: Option<std.rt.WinU32Out> = std.rt.win_u32_out_none()
+        provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.write_file(
+                std.rt.win_opt_ptr(h),
+                std.rt.win_opt_ptr(buf_ptr),
+                len,
+                mut no_count,
+                std.rt.win_opt_ptr(ov_ptr),
+            )
+        }
+    } else {
+        0
+    }
+}
+
+priv fn winp_cancel_io_ex(h: u64, ov_ptr: u64) -> i32 {
+    if !(std.os.target() is .Windows) { return 0 }
+    if h != 0u64 {
+        provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.cancel_io_ex(h, std.rt.win_opt_ptr(ov_ptr)) }
+    } else {
+        0
+    }
+}
+
+priv fn winp_get_overlapped_result(h: u64, ov_ptr: u64, mut transferred: u32) -> i32 {
+    if !(std.os.target() is .Windows) { return 0 }
+    if h != 0u64 {
+        provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_overlapped_result(h, std.rt.win_opt_ptr(ov_ptr), mut transferred, 0) }
+    } else {
+        0
+    }
+}
+
+priv fn winp_create_iocp(file_handle: u64, existing: u64, key: u64) -> u64 {
+    if std.os.target() is .Windows {
+        provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.create_iocp(file_handle, existing, key, 1u32) }
+    } else {
+        0u64
+    }
+}
+
+priv fn winp_get_completions(port: u64, entries_ptr: u64, count: u32, mut removed: u32, timeout_ms: u32) -> i32 {
+    if !(std.os.target() is .Windows) { return 0 }
+    if port != 0u64 {
+        provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.get_queued_completions_ex(port, std.rt.win_opt_ptr(entries_ptr), count, mut removed, timeout_ms, 0)
+        }
+    } else {
+        0
+    }
+}

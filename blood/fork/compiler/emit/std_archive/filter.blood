@@ -1,0 +1,358 @@
+/// Export checks, unit-stamp digests, eligibility gates, and reverse-BFS dependency-safe plan
+/// filtering for `std_archive.blood` (`plan_std_archive_filter`, `std_archive_try_apply_with_sources`).
+namespace blood.emit;
+
+priv fn std_archive_unit_has_export(fu: DirectFnUnit) -> bool {
+    if fu.unit.body.len() == 0u64 || fu.unit.strings.len() == 0u64 { return false }
+    try {
+        blood.link.decode_unit_parts(fu.content, fu.unit, fu.unit_refs, fu.unit.body)?.export_name is Option.Some
+    } catch {
+        blood.Unsupported { .. } => true
+        std.Malformed { .. } => true
+    }
+}
+
+/// Return a `ShardDepIndex` with cosmetic `nominal_labels` stripped from `nom_dig`, `noms`, and
+/// `shared_rt`, reusing `dep`'s callee, const, and label maps untouched. `prof_nominal_by_key`
+/// picks the lex-first label per structural `LayoutHash` across the closed bundle, so the sealed
+/// `std` closure and a caller's closure routinely disagree on labels (for example
+/// `BlockingSpawnCell` vs `Malformed`). Labels affect only human-readable type-glue symbol prefixes
+/// (`t_<Label>_<32hex>`); archived members carry their own `weak_odr` `glue_XX.o` buckets for the
+/// labels they were rendered with, and `std_archive_resolve_member_deps` already tracks transitive
+/// dependencies through them. Kept caller shards still stamp against the labeled `dep`.
+priv struct StdArchiveStrippedNoms {
+    priv shared_rt: blood.Hash
+    priv nom_dig: Map<blood.link.LayoutId, blood.Hash>
+    priv nom_edges: Map<blood.link.LayoutId, Vec<blood.link.LayoutId>>
+    priv noms: NomClosure
+}
+
+priv fn std_archive_strip_nominals(
+    table: EmitFrozenTable,
+    label_by_id: Map<blood.link.UnitId, str>,
+    workers: u64,
+) -> StdArchiveStrippedNoms {
+    let (nom_dig, nom_edges) = emit_nom_index(table.nominals, Map.new<blood.link.LayoutId, str>(), workers, 0u64)
+    let rt_nom_roots = emit_rt_nom_roots(table)
+    let (shared_rt, noms) = emit_shared_rt_of(table, label_by_id, rt_nom_roots, nom_dig, nom_edges)
+    StdArchiveStrippedNoms { shared_rt, nom_dig: move nom_dig, nom_edges: move nom_edges, noms: move noms }
+}
+
+priv fn std_archive_swap_nominals(mut dep: ShardDepIndex, move next: StdArchiveStrippedNoms) -> StdArchiveStrippedNoms {
+    let prev_rt = dep.shared_rt
+    dep.shared_rt = next.shared_rt
+    StdArchiveStrippedNoms {
+        shared_rt: prev_rt,
+        nom_dig: std.mem.replace<Map<blood.link.LayoutId, blood.Hash>>(mut dep.nom_dig, move next.nom_dig),
+        nom_edges: std.mem.replace<Map<blood.link.LayoutId, Vec<blood.link.LayoutId>>>(mut dep.nom_edges, move next.nom_edges),
+        noms: std.mem.replace<NomClosure>(mut dep.noms, move next.noms),
+    }
+}
+
+priv fn std_archive_fold_source_stamp(stamp: blood.Hash, src: compiler.UnitSource) -> blood.Hash {
+    let sbuf: Vec<u8> = Vec.with_capacity_u8(128u64)
+    bind.Pack.pack(stamp, mut sbuf.items)
+    bind.Pack.pack(src, mut sbuf.items)
+    blood.digest(STD_ARCHIVE_SOURCE_STAMP_DOMAIN, sbuf.view_of())
+}
+
+/// Unit stamp matching `emit_row_stamp`, folded with `(uses_arena_cone, uses_frame_cone,
+/// elide_heap_deadline)` when an `@export` unit diverges from the archive's conservative
+/// `(true, true)` export-cone setting or any unit (including non-`@export`) sets
+/// `elide_heap_deadline = true` (normalizing both export-cone bits to `true` for non-`@export` units,
+/// since only `@export` wrappers read them and `prepare_std_archive_ir` promotes both to `true`),
+/// and folded with the unit's `UnitSource` (borrowed from `sources` when `has_sources` is true,
+/// otherwise read from `fu.source`) so archive matching rejects missing or mismatched trap-source
+/// records (mirroring `emit_fold_shard_sources`). Callers swap in
+/// `std_archive_strip_nominals(...)` so cosmetic `nominal_labels` never cause false misses.
+priv fn std_archive_unit_stamp_with_sources(
+    dep: ShardDepIndex,
+    fu: DirectFnUnit,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    has_sources: bool,
+    mut nc: NomDigestCache,
+) -> blood.Hash {
+    let stamp = emit_row_stamp(dep, fu.id, fu.unit.hash, fu.refs, mut nc)
+    let export_div = !(fu.uses_arena_cone && fu.uses_frame_cone) && std_archive_unit_has_export(fu)
+    if export_div || fu.elide_heap_deadline {
+        let buf: Vec<u8> = Vec.with_capacity_u8(41u64)
+        bind.Pack.pack(stamp, mut buf.items)
+        buf.push(if !export_div || fu.uses_arena_cone { 1u8 } else { 0u8 })
+        buf.push(if !export_div || fu.uses_frame_cone { 1u8 } else { 0u8 })
+        buf.push(if fu.elide_heap_deadline { 1u8 } else { 0u8 })
+        stamp = blood.digest(STD_ARCHIVE_STAMP_DOMAIN, buf.view_of())
+    }
+    if has_sources {
+        if sources.get_view(fu.source_base ?? fu.id) is Option.Some(src) {
+            stamp = std_archive_fold_source_stamp(stamp, src)
+        }
+    } else if fu.source is Option.Some(src) {
+        stamp = std_archive_fold_source_stamp(stamp, src)
+    }
+    stamp
+}
+
+priv fn std_archive_unit_stamp(dep: ShardDepIndex, fu: DirectFnUnit, mut nc: NomDigestCache) -> blood.Hash {
+    let empty = Map.new<blood.link.UnitId, compiler.UnitSource>()
+    std_archive_unit_stamp_with_sources(dep, fu, empty, false, mut nc)
+}
+
+priv fn std_archive_gates_ok(
+    inp: DirectEmitInput,
+    kind: blood.drive_core.LinkKind,
+    const_trap_none: bool,
+    rt_prefix: str,
+    spec: BackingObjSpec,
+) -> bool needs { std.os.Libc } {
+    if !(kind is blood.drive_core.LinkKind.Executable) { return false }
+    if !(inp.table.rt_mode is compiler.RtMode.Program) { return false }
+    if !const_trap_none { return false }
+    if inp.table.apple_objc { return false }
+    if !(inp.locate is compiler.LocateMode.Off) { return false }
+    if inp.sanitizer.is_enabled() { return false }
+    if inp.cold_oracle || emit_receipt_oracle(inp.cold_oracle) { return false }
+    if rt_prefix != "" { return false }
+    if inp.remarks { return false }
+    emit_backing_spec_eligible(spec)
+}
+
+priv struct StdArchiveShardEdit {
+    priv index: u64
+    priv replacement: Option<ShardSpec>
+}
+
+priv struct StdArchivePlanFilter {
+    /// Sorted ascending indices into `plan.shards` for shrunk (`.Some`) or dropped (`.None`) shards.
+    priv shard_edits: Vec<StdArchiveShardEdit>
+    priv skipped_nodes: Set<blood.query.CloseNode>
+}
+
+/// Collect `SymbolHash.a` hash words for every archived symbol, or return `.None` when any entry
+/// lacks a valid `fn_symbol` suffix so callers fall back to exact symbol formatting for all units.
+priv fn std_archive_hash_words(arch_by_sym: Map<str, u64>) -> Option<Set<u64>> {
+    let words = Set.with_capacity<u64>(arch_by_sym.len())
+    for raw_sym in arch_by_sym.keys_view() {
+        let .Some(word) = compiler.fn_symbol_hash_word(raw_sym) else { return .None }
+        let _ = words.insert(word)
+    }
+    .Some(move words)
+}
+
+priv fn plan_std_archive_filter(
+    plan: ShardPlan,
+    mut inp: DirectEmitInput,
+    index: StdArchiveIndex,
+    arch_by_sym: Map<str, u64>,
+    kind: blood.drive_core.LinkKind,
+    const_trap_none: bool,
+    rt_prefix: str,
+    spec: BackingObjSpec,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+) -> Option<StdArchivePlanFilter> needs { std.os.Libc } {
+    if !std_archive_gates_ok(inp, kind, const_trap_none, rt_prefix, spec) { return Option.None }
+    let nm = index.members.len()
+    if nm == 0u64 || index.units.len() == 0u64 { return Option.None }
+    let had_dep = inp.dep_index is Option.Some
+    let dep = match std.mem.replace<Option<ShardDepIndex>>(mut inp.dep_index, Option.None) {
+        Option.Some(d) => move d
+        Option.None => emit_shard_dep_index_w(inp.table, inp.workers)
+    }
+    let saved_noms: Option<StdArchiveStrippedNoms> = if inp.table.nominal_labels.len() != 0u64 {
+        let stripped = std_archive_strip_nominals(inp.table, dep.label_by_id, inp.workers)
+        Option.Some(std_archive_swap_nominals(mut dep, move stripped))
+    } else {
+        Option.None
+    }
+    defer {
+        if std.mem.replace<Option<StdArchiveStrippedNoms>>(mut saved_noms, Option.None) is Option.Some(orig) {
+            let _ = std_archive_swap_nominals(mut dep, move orig)
+        }
+        if had_dep {
+            inp.dep_index = Option.Some(move dep)
+        }
+    }
+    if dep.shared_rt != index.shared_rt { return Option.None }
+
+    let blocked = std.Worklist.with_capacity(nm)
+    let any_blocked = false
+    let matched_nodes = Map.new<blood.query.CloseNode, u32>()
+    let nc = emit_refs_cache()
+    let has_sources = sources.len() > 0u64
+    let (arch_words, has_arch_words) = match std_archive_hash_words(arch_by_sym) {
+        .Some(words) => (move words, true)
+        .None => (Set.new<u64>(), false)
+    }
+    let fn_keys = inp.fn_units.keys_view()
+    let fn_vals = inp.fn_units.values_view()
+    for i in 0..fn_keys.len() {
+        let uid = fn_vals[i].id
+        // `emit_unit_syms` only fails on `UnitId.Content`; `sanitize_fn_label` and lowercase hex
+        // always satisfy `unit_sym_ok`, so non-matching `Symbol` units can skip formatting.
+        let .Symbol { sym } = uid else { return .None }
+        if has_arch_words && !arch_words.contains(sym.a) { continue }
+        let syms = (try emit_unit_syms(uid, dep.label_by_id)).ok() ?? return .None
+        let raw = compiler.sym_ident(compiler.unit_sym_text(syms.fn_sym))
+        let .Some(ai) = arch_by_sym.get_cloned_str(raw) else { continue }
+        let au = index.units[ai]
+        if fn_vals[i].counted
+            || fn_vals[i].step_impure
+            || fn_vals[i].content != au.content
+            || std_archive_unit_stamp_with_sources(dep, fn_vals[i], sources, has_sources, mut nc) != au.unit_stamp
+        {
+            let _ = blocked.push(au.member.to_u64())
+            any_blocked = true
+        } else {
+            matched_nodes.insert(fn_keys[i], au.member)
+        }
+    }
+    if matched_nodes.len() == 0u64 { return Option.None }
+
+    // Restore labeled nominal digests before recomputing kept-shard `spec_digest` values below.
+    if std.mem.replace<Option<StdArchiveStrippedNoms>>(mut saved_noms, Option.None) is Option.Some(orig) {
+        let _ = std_archive_swap_nominals(mut dep, move orig)
+    }
+
+    if any_blocked {
+        let rev: Vec<Vec<u32>> = [Vec.new<u32>() for _: u64 in 0..nm]
+        for p: u64 in 0..nm {
+            for q in index.members[p].deps {
+                if q.to_u64() >= nm { return Option.None }
+                rev[q.to_u64()].push(p.to_u32())
+            }
+        }
+        while blocked.pop() is Option.Some(cur) {
+            for parent in rev[cur] {
+                let _ = blocked.push(parent.to_u64())
+            }
+        }
+    }
+
+    let skipped_nodes = Set.with_capacity<blood.query.CloseNode>(matched_nodes.len())
+    let matched_keys = matched_nodes.keys_view()
+    let matched_vals = matched_nodes.values_view()
+    for i in 0..matched_keys.len() {
+        if !any_blocked || !blocked.has_seen(matched_vals[i].to_u64()) {
+            let _ = skipped_nodes.insert(matched_keys[i])
+        }
+    }
+    if skipped_nodes.len() == 0u64 { return .None }
+
+    let kept_nc = emit_refs_cache()
+    let shard_edits: Vec<StdArchiveShardEdit> = []
+    for si in 0..plan.shards.len() {
+        let .FnShard { bucket } = plan.shards[si].kind else { continue }
+        let any_skip = for m in plan.shards[si].members {
+            if skipped_nodes.contains(m) { break true }
+        } else { false }
+        if !any_skip { continue }
+        let kept: Vec<CachedFnRow> = []
+        for m in plan.shards[si].members {
+            if skipped_nodes.contains(m) { continue }
+            if inp.fn_units.get_view(m) is .Some(fu) {
+                let uhash = emit_row_stamp(dep, fu.id, fu.unit.hash, fu.refs, mut kept_nc)
+                kept.push(CachedFnRow {
+                    memo: fu.content,
+                    unit_id: fu.id,
+                    fname: fu.fname.clone(),
+                    uhash,
+                    counted: fu.counted,
+                    bucket,
+                    uses_arena_cone: fu.uses_arena_cone,
+                    uses_frame_cone: fu.uses_frame_cone,
+                    elide_heap_deadline: fu.elide_heap_deadline,
+                })
+            }
+        }
+        let replacement: Option<ShardSpec> = if kept.len() > 0 {
+            let (sdig, members) = emit_fn_shard_spec_digest(dep.shared_rt, bucket, kept)
+            .Some(ShardSpec { kind: .FnShard { bucket }, spec_digest: sdig, members })
+        } else {
+            .None
+        }
+        shard_edits.push(StdArchiveShardEdit { index: si, replacement })
+    }
+    .Some(StdArchivePlanFilter { shard_edits, skipped_nodes })
+}
+
+priv fn apply_std_archive_filter(
+    mut plan: ShardPlan,
+    mut inp: DirectEmitInput,
+    move filtered: StdArchivePlanFilter,
+    keep_foreign: bool,
+) {
+    let StdArchivePlanFilter { shard_edits, skipped_nodes } = move filtered
+    if shard_edits.len() > 0 {
+        let old_shards = std.mem.take<Vec<ShardSpec>>(mut plan.shards)
+        let new_shards: Vec<ShardSpec> = Vec.with_capacity(old_shards.len())
+        let edit_at: u64 = 0
+        let si: u64 = 0
+        for sp in move old_shards {
+            if edit_at < shard_edits.len() && shard_edits[edit_at].index == si {
+                if std.mem.replace<Option<ShardSpec>>(mut shard_edits[edit_at].replacement, .None) is .Some(repl) {
+                    new_shards.push(move repl)
+                }
+                edit_at += 1
+            } else {
+                new_shards.push(move sp)
+            }
+            si += 1
+        }
+        plan.shards = move new_shards
+    }
+    if !keep_foreign {
+        for node in skipped_nodes.items() { let _ = inp.fn_units.remove(node) }
+        inp.foreign_leaf_units = []
+        return
+    }
+    let archived: Vec<DirectFnUnit> = Vec.with_capacity(skipped_nodes.len())
+    for node in skipped_nodes.items() {
+        if inp.fn_units.remove(node) is Option.Some(fu) { archived.push(fu) }
+    }
+    archived.sort_by(|a: DirectFnUnit, b: DirectFnUnit| -> Ordering { a.fname.cmp(b.fname) })
+    inp.foreign_leaf_units = archived
+}
+
+/// Walk the sealed `std` archive under `aref.sysroot` through pinned `open_dir_at_nofollow`
+/// descriptors, read and validate `index.pack`, compute the filtered emit plan without mutating
+/// `plan` or `inp`, and resolve the archive for `aref.stage_dir` before committing the filtered
+/// plan: with `BLOOD_VERIFY` inactive, a cache hit returns `<cache_dir>/std-archive/<name>`
+/// leaving `stage_dir` empty, while a miss populates that pinned private cache (unless
+/// `aref.frozen` or `inp.host_cache_access` is `.ReadOnly`) or stages a BLAKE3-verified `0600`
+/// stream copy into `stage_dir`. An empty `stage_dir` or no skipped units
+/// returns `.None` before copying; validation failure returns `.None` without committing the
+/// filtered plan.
+priv fn std_archive_try_apply_with_sources(
+    mut plan: ShardPlan,
+    mut inp: DirectEmitInput,
+    aref: StdArchiveRef,
+    purpose: blood.drive_core.EmitPurpose,
+    kind: blood.drive_core.LinkKind,
+    const_trap_none: bool,
+    cc: CcIdentity,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+) -> Option<str> needs { std.os.Libc } {
+    if aref.sysroot == "" || aref.stage_dir == "" || aref.row_key == blood_core.ContentDigest.zero() {
+        return Option.None
+    }
+    let spec = emit_backing_spec_for_std_archive(cc, purpose, inp.remarks)
+    if !std_archive_gates_ok(inp, kind, const_trap_none, aref.rt_prefix, spec) { return Option.None }
+    if !std_archive_target_ok(spec.target) { return Option.None }
+    let lt = compiler.target_from_triple(spec.target)?
+    if !std_archive_supported_target(lt) { return Option.None }
+    let key = std_archive_key(aref.row_key, inp.table.emitter, spec)
+    let sa_fd: std.os.DirFd = open_std_archive_root_at_sysroot(aref.sysroot, aref.row_key) ?? return Option.None
+    defer std.os.DirFd.close_quiet(move sa_fd)
+    let key_fd: std.os.DirFd = std_archive_open_entry_at(sa_fd, spec.target, key) ?? return Option.None
+    defer std.os.DirFd.close_quiet(move key_fd)
+    let index = std_archive_read_index_meta_at(key_fd)?
+    if index.key != key || index.row_key != aref.row_key || index.target != spec.target {
+        return Option.None
+    }
+    let nm = index.members.len()
+    let arch_by_sym = std_archive_take_sym_map(mut index.units, nm)?
+    let filtered = plan_std_archive_filter(plan, mut inp, index, arch_by_sym, kind, const_trap_none, aref.rt_prefix, spec, sources)?
+    let frozen = aref.frozen || inp.host_cache_access is .ReadOnly
+    let staged_path = std_archive_stage_verified_at(key_fd, index.archive_name, index.archive_digest, aref.stage_dir, frozen)?
+    apply_std_archive_filter(mut plan, mut inp, move filtered, purpose is blood.drive_core.EmitPurpose.Release)
+    Option.Some(staged_path)
+}

@@ -1,0 +1,425 @@
+/// Inlines small user functions at call sites.
+namespace bawk2;
+
+// ─── Pass 3: Small-Function Inlining ─────────────────────────────────────────
+
+priv fn count_non_label_ops(insts: Vec<IrInst>) -> u64 {
+    let c: u64 = 0
+    for i in 0..insts.len() {
+        if !(insts[i].kind is IrKind.Label) && !(insts[i].kind is IrKind.Nop) { c += 1 }
+    }
+    c
+}
+
+priv fn can_inline_callee(ctx: OptCtx, caller_fi: u64, callee_u: u64, caller_ops: u64) -> bool {
+    if ctx.fn_is_rec[callee_u] { return false }
+    let cfi: u64 = FN_USER_BASE.to_u64() + callee_u
+    if cfi == caller_fi { return false }
+    let cops: u64 = count_non_label_ops(ctx.funcs[cfi].insts)
+    if cops > OPT_INLINE_MAX_OPS { return false }
+    if caller_ops + cops > OPT_INLINE_CALLER_BUDGET { return false }
+    true
+}
+
+priv fn remap_arr_ref(ak: u8, slot: u32, param_is_alias: Vec<bool>, param_alias_ak: Vec<u8>, param_alias_slot: Vec<u32>, loc_map: Vec<u32>) -> (u8, u32) {
+    if ak != ARR_KIND_LOCAL { return (ak, slot) }
+    let su: u64 = slot.to_u64()
+    if su < param_is_alias.len() && param_is_alias[su] {
+        return (param_alias_ak[su], param_alias_slot[su])
+    }
+    (ARR_KIND_LOCAL, loc_map[su])
+}
+
+priv fn remap_v_opt(r: u32, v_map: Vec<u32>) -> u32 {
+    if r == OPT_U32_SENTINEL { OPT_U32_SENTINEL } else { v_map[r.to_u64()] }
+}
+
+priv fn inline_call_site(
+    mut ctx: OptCtx,
+    caller_fi: u64,
+    call_ins: IrInst,
+    mut out: Vec<IrInst>,
+) -> bool fails { CompileError } {
+    let callee_u: u64 = call_ins.a.to_u64()
+    let cfi: u64 = FN_USER_BASE.to_u64() + callee_u
+    let mid: u64 = call_ins.b.to_u64()
+    let n_params: u64 = ctx.funcs[cfi].n_params.to_u64()
+    let n_locals: u64 = ctx.funcs[cfi].local_names.len()
+    let argc: u64 = ctx.call_metas[mid].args.len()
+
+    if ctx.sym_may_be_arr.len() > 0 {
+        for p in 0..argc {
+            if ctx.call_metas[mid].args[p].snap != OPT_U32_SENTINEL { return false }
+        }
+        for p in 0..n_params {
+            if ctx.sym_may_be_arr[ctx.sym_local_off[cfi] + p] { return false }
+        }
+        for i in 0..ctx.funcs[cfi].insts.len() {
+            let cins: IrInst = ctx.funcs[cfi].insts[i]
+            if cins.kind is IrKind.CallFn {
+                let cmid: u64 = cins.b.to_u64()
+                for k in 0..ctx.call_metas[cmid].args.len() {
+                    if ctx.call_metas[cmid].args[k].snap != OPT_U32_SENTINEL { return false }
+                }
+            }
+        }
+    }
+
+    // Bail out if inlining a function with non-trivial local array/unresolved params into a non-user caller
+    // (top-level BEGIN/MAIN/END have no local_slots frame, so we map scalar params to fresh vregs instead).
+    let caller_is_user: bool = caller_fi >= FN_USER_BASE.to_u64()
+    if !caller_is_user {
+        for p in 0..n_locals {
+            if ctx.funcs[cfi].local_kinds[p] is SymKind.Array || ctx.funcs[cfi].local_kinds[p] is SymKind.Unknown {
+                if p < n_params && p < argc {
+                    let ak: u8 = ctx.call_metas[mid].args[p].arg_kind
+                    if ak == ARG_KIND_VREG || (ak == ARG_KIND_GLOBAL && !(ctx.global_kinds[ctx.call_metas[mid].args[p].slot.to_u64()] is SymKind.Array)) {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            }
+        }
+    }
+
+    // Validate and classify callee locals and instructions before mutating `ctx` or `out`.
+    let loc_is_vreg: Vec<bool> = Vec.filled<bool>(n_locals, false)
+    let param_is_alias: Vec<bool> = Vec.filled<bool>(n_params, false)
+    let param_alias_ak: Vec<u8> = Vec.filled<u8>(n_params, 0u8)
+    let param_alias_slot: Vec<u32> = Vec.filled<u32>(n_params, 0u32)
+    for p in 0..n_locals {
+        if p < n_params && p < argc {
+            let arg: IrCallArg = ctx.call_metas[mid].args[p]
+            if ctx.funcs[cfi].local_kinds[p] is SymKind.Array {
+                param_is_alias[p] = true
+                if arg.arg_kind == ARG_KIND_ARGV {
+                    param_alias_ak[p] = ARR_KIND_ARGV; param_alias_slot[p] = 0u32
+                } else if arg.arg_kind == ARG_KIND_ENVIRON {
+                    param_alias_ak[p] = ARR_KIND_ENVIRON; param_alias_slot[p] = 0u32
+                } else if arg.arg_kind == ARG_KIND_GLOBAL {
+                    param_alias_ak[p] = ARR_KIND_GLOBAL; param_alias_slot[p] = arg.slot
+                } else if arg.arg_kind == ARG_KIND_LOCAL {
+                    param_alias_ak[p] = ARR_KIND_LOCAL; param_alias_slot[p] = arg.slot
+                } else {
+                    return false
+                }
+                continue
+            }
+            if ctx.funcs[cfi].local_kinds[p] is SymKind.Scalar {
+                if arg.arg_kind != ARG_KIND_VREG && arg.arg_kind != ARG_KIND_GLOBAL && arg.arg_kind != ARG_KIND_LOCAL {
+                    return false
+                }
+                loc_is_vreg[p] = true
+                continue
+            }
+        }
+        // Missing formal or extra local: only scalars can be initialized to fresh Uninit.
+        if ctx.funcs[cfi].local_kinds[p] is SymKind.Scalar {
+            loc_is_vreg[p] = true
+        } else {
+            return false
+        }
+    }
+
+    let cinsts_len: u64 = ctx.funcs[cfi].insts.len()
+    for i in 0..cinsts_len {
+        let ins: IrInst = ctx.funcs[cfi].insts[i]
+        if ins.kind is IrKind.EnterNumLoop { return false }
+        if ins.kind is IrKind.SubOp {
+            let sm: IrSubMeta = ctx.sub_metas[ins.a.to_u64()]
+            if sm.tgt_kind == TGT_LOCAL_V && loc_is_vreg[sm.tgt_slot.to_u64()] { return false }
+        } else if ins.kind is IrKind.Getline {
+            let gm: IrGetlineMeta = ctx.getline_metas[ins.a.to_u64()]
+            if gm.tgt_kind == TGT_LOCAL_V && loc_is_vreg[gm.tgt_slot.to_u64()] { return false }
+        }
+    }
+
+    let i_map: Vec<u32> = []
+    for k in 0..ctx.funcs[cfi].n_i.to_u64() {
+        i_map.push(fresh_i(mut ctx.funcs[caller_fi], ctx.funcs[cfi].i_is_bool[k]))
+    }
+    let f_map: Vec<u32> = []
+    for k in 0..ctx.funcs[cfi].n_f.to_u64() {
+        f_map.push(fresh_f(mut ctx.funcs[caller_fi], ctx.funcs[cfi].f_non_neg_zero[k]))
+    }
+    let v_map: Vec<u32> = []
+    for k in 0..ctx.funcs[cfi].n_v.to_u64() {
+        v_map.push(fresh_v(mut ctx.funcs[caller_fi], ctx.funcs[cfi].v_ty[k]))
+    }
+    let l_map: Vec<u32> = []
+    for _ in 0..ctx.funcs[cfi].n_labels.to_u64() {
+        l_map.push(fresh_label(mut ctx.funcs[caller_fi]))
+    }
+    let done_lbl: u32 = fresh_label(mut ctx.funcs[caller_fi])
+
+    // Bind scalar params/locals to fresh vreg slots (array params already alias caller root).
+    let loc_vreg: Vec<u32> = Vec.filled<u32>(n_locals, 0u32)
+    let loc_map: Vec<u32> = Vec.filled<u32>(n_locals, 0u32)
+    for p in 0..n_locals {
+        if !loc_is_vreg[p] { continue }
+        if p < n_params && p < argc {
+            let arg: IrCallArg = ctx.call_metas[mid].args[p]
+            let vr: u32 = fresh_v(mut ctx.funcs[caller_fi], AwkType { bits: AWK_TY_ANY })
+            loc_vreg[p] = vr
+            if arg.arg_kind == ARG_KIND_VREG {
+                out.push(mk_ir(IrKind.MovV, 0u8, vr, arg.slot, 0u32, call_ins.line))
+            } else if arg.arg_kind == ARG_KIND_GLOBAL {
+                out.push(mk_ir(IrKind.LdG, BANK_V, vr, arg.slot, 0u32, call_ins.line))
+            } else {
+                out.push(mk_ir(IrKind.LdL, BANK_V, vr, arg.slot, 0u32, call_ins.line))
+            }
+        } else {
+            let vr: u32 = fresh_v(mut ctx.funcs[caller_fi], AwkType { bits: AWK_TY_UNINIT })
+            loc_vreg[p] = vr
+            out.push(mk_ir(IrKind.ConstU, 0u8, vr, 0u32, 0u32, call_ins.line))
+        }
+    }
+
+    // Clone and remap callee instructions.
+    let has_ret: bool = call_ins.dst != OPT_U32_SENTINEL
+    for i in 0..cinsts_len {
+        let ins: IrInst = ctx.funcs[cfi].insts[i]
+        match ins.kind {
+            .Nop => (),
+            .Label => out.push(mk_ir(IrKind.Label, 0u8, l_map[ins.dst.to_u64()], 0u32, 0u32, ins.line)),
+            .ConstI => out.push(mk_ir(IrKind.ConstI, 0u8, i_map[ins.dst.to_u64()], ins.a, 0u32, ins.line)),
+            .ConstF => out.push(mk_ir(IrKind.ConstF, 0u8, f_map[ins.dst.to_u64()], ins.a, 0u32, ins.line)),
+            .ConstS => out.push(mk_ir(IrKind.ConstS, 0u8, v_map[ins.dst.to_u64()], ins.a, 0u32, ins.line)),
+            .ConstU => out.push(mk_ir(IrKind.ConstU, 0u8, v_map[ins.dst.to_u64()], 0u32, 0u32, ins.line)),
+            .MovI => out.push(mk_ir(IrKind.MovI, ins.flags, i_map[ins.dst.to_u64()], i_map[ins.a.to_u64()], 0u32, ins.line)),
+            .MovF => out.push(mk_ir(IrKind.MovF, ins.flags, f_map[ins.dst.to_u64()], f_map[ins.a.to_u64()], 0u32, ins.line)),
+            .MovV => out.push(mk_ir(IrKind.MovV, ins.flags, v_map[ins.dst.to_u64()], v_map[ins.a.to_u64()], 0u32, ins.line)),
+            .I2F => out.push(mk_ir(IrKind.I2F, 0u8, f_map[ins.dst.to_u64()], i_map[ins.a.to_u64()], 0u32, ins.line)),
+            .F2I => out.push(mk_ir(IrKind.F2I, 0u8, i_map[ins.dst.to_u64()], f_map[ins.a.to_u64()], 0u32, ins.line)),
+            .V2I => out.push(mk_ir(IrKind.V2I, ins.flags, i_map[ins.dst.to_u64()], v_map[ins.a.to_u64()], 0u32, ins.line)),
+            .V2F => out.push(mk_ir(IrKind.V2F, 0u8, f_map[ins.dst.to_u64()], v_map[ins.a.to_u64()], 0u32, ins.line)),
+            .I2V => out.push(mk_ir(IrKind.I2V, 0u8, v_map[ins.dst.to_u64()], i_map[ins.a.to_u64()], 0u32, ins.line)),
+            .F2V => out.push(mk_ir(IrKind.F2V, 0u8, v_map[ins.dst.to_u64()], f_map[ins.a.to_u64()], 0u32, ins.line)),
+            .ToStr => {
+                let sa: u32 = if ins.flags == BANK_I { i_map[ins.a.to_u64()] } else if ins.flags == BANK_F { f_map[ins.a.to_u64()] } else { v_map[ins.a.to_u64()] }
+                out.push(mk_ir(IrKind.ToStr, ins.flags, v_map[ins.dst.to_u64()], sa, 0u32, ins.line))
+            },
+            .PinV => out.push(mk_ir(IrKind.PinV, ins.flags, if ins.flags == 0u8 { v_map[ins.dst.to_u64()] } else { 0u32 }, 0u32, 0u32, ins.line)),
+            .AddI | .SubI | .MulI | .CmpI => out.push(mk_ir(ins.kind, ins.flags, i_map[ins.dst.to_u64()], i_map[ins.a.to_u64()], i_map[ins.b.to_u64()], ins.line)),
+            .AddF | .SubF | .MulF | .DivModF | .PowF => out.push(mk_ir(ins.kind, ins.flags, f_map[ins.dst.to_u64()], f_map[ins.a.to_u64()], f_map[ins.b.to_u64()], ins.line)),
+            .NegF => out.push(mk_ir(IrKind.NegF, 0u8, f_map[ins.dst.to_u64()], f_map[ins.a.to_u64()], 0u32, ins.line)),
+            .CmpF => out.push(mk_ir(IrKind.CmpF, ins.flags, i_map[ins.dst.to_u64()], f_map[ins.a.to_u64()], f_map[ins.b.to_u64()], ins.line)),
+            .CmpV => out.push(mk_ir(IrKind.CmpV, ins.flags, i_map[ins.dst.to_u64()], v_map[ins.a.to_u64()], v_map[ins.b.to_u64()], ins.line)),
+            .CmpFieldNum => {
+                let fa: u32 = if (ins.flags & 0x10u8) != 0u8 { ins.a } else { i_map[ins.a.to_u64()] }
+                out.push(mk_ir(IrKind.CmpFieldNum, ins.flags, i_map[ins.dst.to_u64()], fa, f_map[ins.b.to_u64()], ins.line))
+            },
+            .ConcatAppend => out.push(mk_ir(IrKind.ConcatAppend, ins.flags, v_map[ins.dst.to_u64()], v_map[ins.a.to_u64()], 0u32, ins.line)),
+            .ConcatTake => out.push(mk_ir(IrKind.ConcatTake, ins.flags, v_map[ins.dst.to_u64()], v_map[ins.a.to_u64()], v_map[ins.b.to_u64()], ins.line)),
+            .Jmp => out.push(mk_ir(IrKind.Jmp, 0u8, 0u32, l_map[ins.a.to_u64()], 0u32, ins.line)),
+            .JmpTrue | .JmpFalse => out.push(mk_ir(ins.kind, 0u8, i_map[ins.dst.to_u64()], l_map[ins.a.to_u64()], 0u32, ins.line)),
+            .Ret => {
+                if has_ret {
+                    if ins.flags == 3u8 {
+                        out.push(mk_ir(IrKind.ConstU, 0u8, call_ins.dst, 0u32, 0u32, ins.line))
+                    } else {
+                        out.push(mk_ir(IrKind.MovV, 0u8, call_ins.dst, v_map[ins.a.to_u64()], 0u32, ins.line))
+                    }
+                }
+                if i + 1 < cinsts_len {
+                    out.push(mk_ir(IrKind.Jmp, 0u8, 0u32, done_lbl, 0u32, ins.line))
+                }
+            },
+            .LdG => out.push(mk_ir(IrKind.LdG, ins.flags, v_map[ins.dst.to_u64()], ins.a, 0u32, ins.line)),
+            .StG => out.push(mk_ir(IrKind.StG, ins.flags, ins.dst, v_map[ins.a.to_u64()], 0u32, ins.line)),
+            .LdL => {
+                let lu: u64 = ins.a.to_u64()
+                if loc_is_vreg[lu] {
+                    out.push(mk_ir(IrKind.MovV, 0u8, v_map[ins.dst.to_u64()], loc_vreg[lu], 0u32, ins.line))
+                } else {
+                    out.push(mk_ir(IrKind.LdL, ins.flags, v_map[ins.dst.to_u64()], loc_map[lu], 0u32, ins.line))
+                }
+            },
+            .StL => {
+                let lu: u64 = ins.dst.to_u64()
+                if loc_is_vreg[lu] {
+                    out.push(mk_ir(IrKind.MovV, 0u8, loc_vreg[lu], v_map[ins.a.to_u64()], 0u32, ins.line))
+                } else {
+                    out.push(mk_ir(IrKind.StL, ins.flags, loc_map[lu], v_map[ins.a.to_u64()], 0u32, ins.line))
+                }
+            },
+            .LdSpec => out.push(mk_ir(IrKind.LdSpec, ins.flags, if (ins.flags & 0x10u8) != 0u8 { i_map[ins.dst.to_u64()] } else { v_map[ins.dst.to_u64()] }, ins.a, 0u32, ins.line)),
+            .StSpec => out.push(mk_ir(IrKind.StSpec, ins.flags, ins.dst, v_map[ins.a.to_u64()], 0u32, ins.line)),
+            .LdFldV => out.push(mk_ir(IrKind.LdFldV, ins.flags, v_map[ins.dst.to_u64()], if (ins.flags & 1u8) != 0u8 { ins.a } else { i_map[ins.a.to_u64()] }, 0u32, ins.line)),
+            .LdFldNum => out.push(mk_ir(IrKind.LdFldNum, ins.flags, f_map[ins.dst.to_u64()], if (ins.flags & 1u8) != 0u8 { ins.a } else { i_map[ins.a.to_u64()] }, 0u32, ins.line)),
+            .StFld => out.push(mk_ir(IrKind.StFld, ins.flags, if (ins.flags & 1u8) != 0u8 { ins.dst } else { i_map[ins.dst.to_u64()] }, v_map[ins.a.to_u64()], 0u32, ins.line)),
+            .IncFld => out.push(mk_ir(IrKind.IncFld, ins.flags, f_map[ins.dst.to_u64()], if (ins.flags & 0x10u8) != 0u8 { ins.a } else { i_map[ins.a.to_u64()] }, 0u32, ins.line)),
+            .NextRec | .NextFile | .ForInEnd => out.push(ins),
+            .ExitProg => out.push(mk_ir(IrKind.ExitProg, ins.flags, 0u32, if ins.flags == 1u8 { i_map[ins.a.to_u64()] } else { 0u32 }, 0u32, ins.line)),
+            .ArrLd => {
+                let (ak, sl) = remap_arr_ref(ins.flags & 3u8, ins.a, param_is_alias, param_alias_ak, param_alias_slot, loc_map)
+                out.push(mk_ir(IrKind.ArrLd, ak, v_map[ins.dst.to_u64()], sl, v_map[ins.b.to_u64()], ins.line))
+            },
+            .ArrSt => {
+                let (ak, sl) = remap_arr_ref(ins.flags & 3u8, ins.dst, param_is_alias, param_alias_ak, param_alias_slot, loc_map)
+                out.push(mk_ir(IrKind.ArrSt, ak, sl, v_map[ins.a.to_u64()], v_map[ins.b.to_u64()], ins.line))
+            },
+            .ArrAdd => {
+                let (ak, sl) = remap_arr_ref(ins.flags & 3u8, ins.dst, param_is_alias, param_alias_ak, param_alias_slot, loc_map)
+                out.push(mk_ir(IrKind.ArrAdd, ak, sl, v_map[ins.a.to_u64()], f_map[ins.b.to_u64()], ins.line))
+            },
+            .ArrIn => {
+                let (ak, sl) = remap_arr_ref(ins.flags & 3u8, ins.a, param_is_alias, param_alias_ak, param_alias_slot, loc_map)
+                out.push(mk_ir(IrKind.ArrIn, ak, i_map[ins.dst.to_u64()], sl, v_map[ins.b.to_u64()], ins.line))
+            },
+            .ArrDel => {
+                let (ak, sl) = remap_arr_ref(ins.flags & 3u8, ins.dst, param_is_alias, param_alias_ak, param_alias_slot, loc_map)
+                out.push(mk_ir(IrKind.ArrDel, ak, sl, v_map[ins.a.to_u64()], 0u32, ins.line))
+            },
+            .ArrDelAll => {
+                let (ak, sl) = remap_arr_ref(ins.flags & 3u8, ins.dst, param_is_alias, param_alias_ak, param_alias_slot, loc_map)
+                out.push(mk_ir(IrKind.ArrDelAll, ak, sl, 0u32, 0u32, ins.line))
+            },
+            .ArrLen => {
+                let (ak, sl) = remap_arr_ref(ins.flags & 3u8, ins.a, param_is_alias, param_alias_ak, param_alias_slot, loc_map)
+                out.push(mk_ir(IrKind.ArrLen, (ins.flags & 0xfcu8) | ak, i_map[ins.dst.to_u64()], sl, 0u32, ins.line))
+            },
+            .ForInBeg => {
+                let (ak, sl) = remap_arr_ref(ins.flags & 3u8, ins.a, param_is_alias, param_alias_ak, param_alias_slot, loc_map)
+                out.push(mk_ir(IrKind.ForInBeg, ak, 0u32, sl, 0u32, ins.line))
+            },
+            .ForInNext => out.push(mk_ir(IrKind.ForInNext, 0u8, i_map[ins.dst.to_u64()], v_map[ins.a.to_u64()], 0u32, ins.line)),
+            .MatchConst => out.push(mk_ir(IrKind.MatchConst, ins.flags, i_map[ins.dst.to_u64()], v_map[ins.a.to_u64()], ins.b, ins.line)),
+            .MatchDyn => out.push(mk_ir(IrKind.MatchDyn, ins.flags, i_map[ins.dst.to_u64()], v_map[ins.a.to_u64()], v_map[ins.b.to_u64()], ins.line)),
+            .PrintRec => {
+                let rv: u32 = if (ins.flags & 0x0fu8) != RedirKind.None.bytecode_tag() { v_map[ins.dst.to_u64()] } else { 0u32 }
+                out.push(mk_ir(IrKind.PrintRec, ins.flags, rv, 0u32, 0u32, ins.line))
+            },
+            .PrintArgs => {
+                let old_regs: Vec<u32> = ctx.arg_lists[ins.a.to_u64()].regs
+                let nregs: Vec<u32> = []
+                for k in 0..old_regs.len() { nregs.push(v_map[old_regs[k].to_u64()]) }
+                let nal: u32 = push_arg_list(mut ctx, move nregs, ins.line)?
+                let rv: u32 = if (ins.flags & 0x0fu8) != RedirKind.None.bytecode_tag() { v_map[ins.dst.to_u64()] } else { 0u32 }
+                out.push(mk_ir(IrKind.PrintArgs, ins.flags, rv, nal, 0u32, ins.line))
+            },
+            .PrintFmt => {
+                let old_regs: Vec<u32> = ctx.arg_lists[ins.a.to_u64()].regs
+                let nregs: Vec<u32> = []
+                for k in 0..old_regs.len() { nregs.push(v_map[old_regs[k].to_u64()]) }
+                let nal: u32 = push_arg_list(mut ctx, move nregs, ins.line)?
+                let dst: u32 = if (ins.flags & 0x20u8) != 0u8 { ins.dst } else { v_map[ins.dst.to_u64()] }
+                let rv: u32 = if (ins.flags & 0x0fu8) != RedirKind.None.bytecode_tag() { v_map[ins.b.to_u64()] } else { 0u32 }
+                out.push(mk_ir(IrKind.PrintFmt, ins.flags, dst, nal, rv, ins.line))
+            },
+            .CallBuiltin => {
+                let old_regs: Vec<u32> = ctx.arg_lists[ins.a.to_u64()].regs
+                let nregs: Vec<u32> = []
+                for k in 0..old_regs.len() { nregs.push(v_map[old_regs[k].to_u64()]) }
+                let nal: u32 = push_arg_list(mut ctx, move nregs, ins.line)?
+                let (ak, sl) = if ins.flags == BuiltinFn.Split.bytecode_tag() {
+                    remap_arr_ref((ins.b & 3u32).to_u8(), ins.extra, param_is_alias, param_alias_ak, param_alias_slot, loc_map)
+                } else {
+                    (0u8, 0u32)
+                }
+                let nins: IrInst = mk_ir(IrKind.CallBuiltin, ins.flags, v_map[ins.dst.to_u64()], nal, ak.to_u32() | (ins.b & 4u32), ins.line)
+                nins.extra = sl
+                out.push(nins)
+            },
+            .CallFn => {
+                let om: u64 = ins.b.to_u64()
+                let nargs: Vec<IrCallArg> = []
+                for k in 0..ctx.call_metas[om].args.len() {
+                    let ca: IrCallArg = ctx.call_metas[om].args[k]
+                    if ca.arg_kind == ARG_KIND_VREG {
+                        nargs.push(IrCallArg { arg_kind: ARG_KIND_VREG, slot: v_map[ca.slot.to_u64()], snap: OPT_U32_SENTINEL })
+                    } else if ca.arg_kind == ARG_KIND_LOCAL {
+                        let lu: u64 = ca.slot.to_u64()
+                        if loc_is_vreg[lu] {
+                            nargs.push(IrCallArg { arg_kind: ARG_KIND_VREG, slot: loc_vreg[lu], snap: OPT_U32_SENTINEL })
+                        } else if lu < param_is_alias.len() && param_is_alias[lu] {
+                            let pak: u8 = param_alias_ak[lu]
+                            let nk: u8 = if pak == ARR_KIND_ARGV { ARG_KIND_ARGV } else if pak == ARR_KIND_ENVIRON { ARG_KIND_ENVIRON } else if pak == ARR_KIND_GLOBAL { ARG_KIND_GLOBAL } else { ARG_KIND_LOCAL }
+                            nargs.push(IrCallArg { arg_kind: nk, slot: param_alias_slot[lu], snap: OPT_U32_SENTINEL })
+                        } else {
+                            nargs.push(IrCallArg { arg_kind: ARG_KIND_LOCAL, slot: loc_map[lu], snap: OPT_U32_SENTINEL })
+                        }
+                    } else {
+                        nargs.push(ca)
+                    }
+                }
+                let nmid: u32 = push_call_meta(mut ctx, ins.a, move nargs, ins.dst != OPT_U32_SENTINEL, ins.line)?
+                out.push(mk_ir(IrKind.CallFn, 0u8, remap_v_opt(ins.dst, v_map), ins.a, nmid, ins.line))
+            },
+            .SubOp => {
+                let sm: IrSubMeta = ctx.sub_metas[ins.a.to_u64()]
+                let (nak, nsl) = if sm.tgt_kind == TGT_ARR_ELEM {
+                    remap_arr_ref(sm.arr_kind, sm.tgt_slot, param_is_alias, param_alias_ak, param_alias_slot, loc_map)
+                } else {
+                    (sm.arr_kind, if sm.tgt_kind == TGT_LOCAL_V { loc_map[sm.tgt_slot.to_u64()] } else if sm.tgt_kind == TGT_FLD_IREG { i_map[sm.tgt_slot.to_u64()] } else { sm.tgt_slot })
+                }
+                let nmid: u32 = push_sub_meta(mut ctx, IrSubMeta {
+                    pat_is_vreg: sm.pat_is_vreg,
+                    pat_slot: if sm.pat_is_vreg { v_map[sm.pat_slot.to_u64()] } else { sm.pat_slot },
+                    repl_vreg: v_map[sm.repl_vreg.to_u64()],
+                    tgt_kind: sm.tgt_kind,
+                    tgt_slot: nsl,
+                    key_vreg: if sm.tgt_kind == TGT_ARR_ELEM { v_map[sm.key_vreg.to_u64()] } else { 0u32 },
+                    arr_kind: nak,
+                }, ins.line)?
+                out.push(mk_ir(IrKind.SubOp, ins.flags, i_map[ins.dst.to_u64()], nmid, nak.to_u32(), ins.line))
+            },
+            .Getline => {
+                let gm: IrGetlineMeta = ctx.getline_metas[ins.a.to_u64()]
+                let (nak, nsl) = if gm.tgt_kind == TGT_ARR_ELEM {
+                    remap_arr_ref(gm.arr_kind, gm.tgt_slot, param_is_alias, param_alias_ak, param_alias_slot, loc_map)
+                } else {
+                    (gm.arr_kind, if gm.tgt_kind == TGT_LOCAL_V { loc_map[gm.tgt_slot.to_u64()] } else if gm.tgt_kind == TGT_FLD_IREG { i_map[gm.tgt_slot.to_u64()] } else { gm.tgt_slot })
+                }
+                let has_src: bool = gm.mode is GetlineMode.FromFile || gm.mode is GetlineMode.IntoVarFile || gm.mode is GetlineMode.FromPipe || gm.mode is GetlineMode.IntoVarPipe
+                let nmid: u32 = push_getline_meta(mut ctx, IrGetlineMeta {
+                    mode: gm.mode,
+                    tgt_kind: gm.tgt_kind,
+                    tgt_slot: nsl,
+                    key_vreg: if gm.tgt_kind == TGT_ARR_ELEM { v_map[gm.key_vreg.to_u64()] } else { 0u32 },
+                    arr_kind: nak,
+                    src_vreg: if has_src { v_map[gm.src_vreg.to_u64()] } else { 0u32 },
+                }, ins.line)?
+                out.push(mk_ir(IrKind.Getline, ins.flags, i_map[ins.dst.to_u64()], nmid, 0u32, ins.line))
+            },
+            .EnterNumLoop => return false,
+        }
+    }
+    out.push(mk_ir(IrKind.Label, 0u8, done_lbl, 0u32, 0u32, call_ins.line))
+    true
+}
+
+priv fn pass3_inline_func(mut ctx: OptCtx, fi: u64) fails { CompileError } {
+    if !ctx.funcs[fi].active { return }
+    let round: u64 = 0
+    while round < OPT_INLINE_MAX_ROUNDS {
+        round += 1
+        let ops: u64 = count_non_label_ops(ctx.funcs[fi].insts)
+        let did: bool = false
+        let out: Vec<IrInst> = []
+        let n: u64 = ctx.funcs[fi].insts.len()
+        for i in 0..n {
+            let ins: IrInst = ctx.funcs[fi].insts[i]
+            if ins.kind is IrKind.CallFn && can_inline_callee(ctx, fi, ins.a.to_u64(), ops) {
+                let save_len: u64 = out.len()
+                if inline_call_site(mut ctx, fi, ins, mut out)? {
+                    ops = count_non_label_ops(out)
+                    did = true
+                    continue
+                }
+                out.truncate(save_len)
+            }
+            out.push(ins)
+        }
+        ctx.funcs[fi].insts = move out
+        if !did { break }
+    }
+}
+
+priv fn pass3_inline(mut ctx: OptCtx) fails { CompileError } {
+    let nf: u64 = ctx.funcs.len()
+    for fi in 0..nf {
+        pass3_inline_func(mut ctx, fi)?
+    }
+}

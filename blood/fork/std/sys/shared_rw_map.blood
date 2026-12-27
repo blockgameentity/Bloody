@@ -1,0 +1,232 @@
+/// Aliasing-safe read-write view of a shared-memory file (for example a SQLite WAL `-shm` index)
+/// that other processes map and write at the same time.
+///
+/// Like [[std.SharedReadMap]], this type never hands out a plain `[u8]` slice: every access is a
+/// bounds-checked atomic load or store, so LLVM never assumes the bytes are private. Loads use
+/// `Acquire`, stores use `Release`, and [[std.SharedRwPin.fence_release]] and
+/// [[std.SharedRwPin.fence_seq_cst]] order a batch of
+/// stores against other mappings (SQLite's `walShmBarrier`). A store is atomic only at
+/// its own width: two writers of adjacent `u16` or `u32` words never clobber each other, but a
+/// multi-word update is not atomic as a whole.
+///
+/// Only a POSIX host descriptor maps: [[std.sys.mmap_shm_rw_fd]] needs `std.sys.Fs` and maps only
+/// what the active layer vouches for with `Fs.native_fd`, so `MemFs`, `SimFs` and other virtual
+/// layers keep descriptor `read_at`/`write_at`; they, Windows and WASM fail
+/// `IoKind.Other { code: ENOSYS }`. The mapping covers the file's length when mapped. A concurrent truncation below
+/// that length (outside the locking protocol the file's users agree on) raises the host `SIGBUS`
+/// on access, exactly as with SQLite and [[std.SharedReadMap]], not an `IoError`.
+///
+/// The linear map owns the pages until [[std.SharedReadWriteMap.close]] and reads words or copies
+/// byte ranges out without a pin. Every other access goes through a linear [[std.SharedRwPin]], which
+/// [[std.SharedRwHandle.try_pin]] answers only while the map is still open: a
+/// [[std.SharedRwHandle]] is a `Copy` weak reference for owners that cannot carry a linear
+/// value, and the close waits for live pins, so a stale handle never touches freed pages.
+namespace std;
+
+/// Linear owner of a `PROT_READ | PROT_WRITE`, `MAP_SHARED` file mapping.
+pub linear struct std.SharedReadWriteMap {
+    priv addr: u64,
+    priv bytes: u64,
+    priv slot: u64,
+    priv gen: u64,
+}
+
+/// `Copy` weak reference to a [[std.SharedReadWriteMap]]; see [[std.SharedRwHandle.try_pin]].
+@derive(Copy, Eq)
+pub struct std.SharedRwHandle {
+    priv slot: u64,
+    priv gen: u64,
+}
+
+/// A pinned [[std.SharedRwHandle]]: the mapping cannot be unmapped until
+/// [[std.SharedRwPin.release]].
+pub linear struct std.SharedRwPin {
+    priv entry: u64,
+    priv addr: u64,
+    priv bytes: u64,
+}
+
+/// Registers the raw shared read-write mapping `(addr, bytes)` as a linear map. When the
+/// process-wide view table cannot take it, the pages are unmapped and this fails `ENOMEM`.
+priv fn shared_rw_from_raw(addr: u64, bytes: u64) -> std.SharedReadWriteMap fails { std.os.Errno } {
+    let (slot, gen): (u64, u64) = std.rt.shared_view_register_raw(addr, bytes)?
+    std.SharedReadWriteMap { addr, bytes, slot, gen }
+}
+
+/// A map with no pages: not live, every access out of range.
+@inline
+pub fn std.SharedReadWriteMap.empty() -> std.SharedReadWriteMap {
+    std.SharedReadWriteMap { addr: 0u64, bytes: 0u64, slot: 0u64, gen: 0u64 }
+}
+
+/// Whether the map holds live shared pages (an empty map does not).
+@inline
+pub fn std.SharedReadWriteMap.is_live(m: std.SharedReadWriteMap) -> bool { m.bytes != 0u64 }
+
+/// The mapped byte length: what every access is bounds-checked against.
+@inline
+pub fn std.SharedReadWriteMap.len(m: std.SharedReadWriteMap) -> u64 { m.bytes }
+
+/// The little-endian `u32` at `offset`, or `0` outside the map, read by the owner without a
+/// pin; see [[std.SharedRwPin.load_u32_le]].
+@inline
+pub fn std.SharedReadWriteMap.load_u32_le(m: std.SharedReadWriteMap, offset: u64) -> u32 { shared_load_u32(m.addr, m.bytes, offset) }
+
+/// Copies `dst.len()` bytes at `offset` into `dst`, read by the owner without a pin, answering
+/// `dst.len()`, or `0` with `dst` untouched when the range is outside the map (an empty `dst`
+/// always answers `0`). A multi-word copy may observe a torn mixture under concurrent
+/// modification; see [[std.SharedRwPin.copy_out]].
+@inline
+pub fn std.SharedReadWriteMap.copy_out(m: std.SharedReadWriteMap, offset: u64, mut dst: [u8]) -> u64 { shared_copy_out(m.addr, m.bytes, offset, mut dst) }
+
+/// A weak `Copy` reference to this map; an empty map answers a handle that never pins.
+@inline
+pub fn std.SharedReadWriteMap.handle(m: std.SharedReadWriteMap) -> std.SharedRwHandle {
+    shared_rw_handle(m.slot, m.gen)
+}
+
+priv fn shared_rw_handle(slot: u64, gen: u64) -> std.SharedRwHandle { std.SharedRwHandle { slot, gen } }
+
+priv fn shared_rw_pin(entry: u64, addr: u64, bytes: u64) -> std.SharedRwPin { std.SharedRwPin { entry, addr, bytes } }
+
+/// Unmaps the pages and gives the map up: the last op, by move, so nothing unmaps twice. Waits
+/// for live [[std.SharedRwPin]]s first; every [[std.SharedRwHandle]] stops pinning. An empty map
+/// needs no unmap. Closing on a thread that still holds a pin of this map deadlocks.
+pub fn std.SharedReadWriteMap.close(move m: std.SharedReadWriteMap) fails { std.os.Errno } {
+    match m {
+        std.SharedReadWriteMap { addr: _, bytes, slot, gen } => if bytes != 0u64 {
+            std.rt.shared_view_close_raw(slot, gen)?
+        },
+    }
+}
+
+/// A handle that never pins.
+@inline
+pub fn std.SharedRwHandle.empty() -> std.SharedRwHandle { shared_rw_handle(0u64, 0u64) }
+
+/// Pins the map this handle names while it is still open (`Some`), or `None` once it was
+/// closed, the handle is empty, or the pin count is saturated (at once, without waiting). The
+/// pin retries its compare-exchange while other pins of the same map change the count, so it is
+/// lock-free, not wait-free. Release the pin promptly: [[std.SharedReadWriteMap.close]] waits
+/// for it, and on the same thread a close under a live pin deadlocks.
+pub fn std.SharedRwHandle.try_pin(h: std.SharedRwHandle) -> Option<std.SharedRwPin> {
+    let (entry, addr, bytes): (u64, u64, u64) = std.rt.shared_view_try_pin_raw(h.slot, h.gen)
+    if entry == 0u64 { return Option<std.SharedRwPin>.None }
+    Option<std.SharedRwPin>.Some(shared_rw_pin(entry, addr, bytes))
+}
+
+/// Whether the map this handle names is still open: a wait-free acquire load of the slot's
+/// generation and closing flag, so it stays `true` even when all 32,767 pins are held.
+pub fn std.SharedRwHandle.is_open(h: std.SharedRwHandle) -> bool {
+    std.rt.shared_view_is_open(h.slot, h.gen)
+}
+
+/// The pinned byte length: what every access is bounds-checked against.
+@inline
+pub fn std.SharedRwPin.len(p: std.SharedRwPin) -> u64 { p.bytes }
+
+/// The little-endian `u16` at `offset`, or `0` outside the map; an unaligned address assembles
+/// acquire byte loads and may tear under concurrent stores.
+@inline
+@overflow(trap)
+pub fn std.SharedRwPin.load_u16_le(p: std.SharedRwPin, offset: u64) -> u16 {
+    if !shared_fits(p.bytes, offset, 2u64) { return 0u16 }
+    let at: u64 = p.addr + offset
+    if (at & 1u64) == 0u64 { return std.rt.atomic_load_at<u16>(at, std.sync.Ordering.Acquire) }
+    let b0: u16 = std.rt.atomic_load_at<u8>(at, std.sync.Ordering.Acquire).to_u16()
+    let b1: u16 = std.rt.atomic_load_at<u8>(at + 1u64, std.sync.Ordering.Acquire).to_u16()
+    b0 | (b1 << 8u16)
+}
+
+/// The little-endian `u32` at `offset`, or `0` outside the map (see `load_u16_le`).
+@inline
+pub fn std.SharedRwPin.load_u32_le(p: std.SharedRwPin, offset: u64) -> u32 { shared_load_u32(p.addr, p.bytes, offset) }
+
+/// The little-endian `u64` at `offset`, or `0` outside the map (see `load_u16_le`).
+@inline
+pub fn std.SharedRwPin.load_u64_le(p: std.SharedRwPin, offset: u64) -> u64 { shared_load_u64(p.addr, p.bytes, offset) }
+
+// All Blood targets are little-endian, so a native atomic store writes LE bytes.
+
+/// Stores little-endian `value` at `offset` with one release atomic store, answering `false`
+/// (and storing nothing) when the range is outside the map or the address is not 2-aligned.
+@inline
+@overflow(trap)
+pub fn std.SharedRwPin.store_u16_le(p: std.SharedRwPin, offset: u64, value: u16) -> bool {
+    if !shared_fits(p.bytes, offset, 2u64) || ((p.addr + offset) & 1u64) != 0u64 { return false }
+    std.rt.atomic_store_at<u16>(p.addr + offset, value, std.sync.Ordering.Release)
+    true
+}
+
+/// `store_u16_le` for a 4-aligned `u32`.
+@inline
+@overflow(trap)
+pub fn std.SharedRwPin.store_u32_le(p: std.SharedRwPin, offset: u64, value: u32) -> bool {
+    if !shared_fits(p.bytes, offset, 4u64) || ((p.addr + offset) & 3u64) != 0u64 { return false }
+    std.rt.atomic_store_at<u32>(p.addr + offset, value, std.sync.Ordering.Release)
+    true
+}
+
+/// `store_u16_le` for an 8-aligned `u64`.
+@inline
+@overflow(trap)
+pub fn std.SharedRwPin.store_u64_le(p: std.SharedRwPin, offset: u64, value: u64) -> bool {
+    if !shared_fits(p.bytes, offset, 8u64) || ((p.addr + offset) & 7u64) != 0u64 { return false }
+    std.rt.atomic_store_at<u64>(p.addr + offset, value, std.sync.Ordering.Release)
+    true
+}
+
+/// Zeroes `n` bytes at `offset` with relaxed byte stores for the unaligned head and tail and
+/// relaxed `u64` stores between (fence before publishing), answering `false` and storing nothing
+/// when the range is outside the map.
+@overflow(trap)
+pub fn std.SharedRwPin.zero(p: std.SharedRwPin, offset: u64, n: u64) -> bool {
+    if !shared_fits(p.bytes, offset, n) { return false }
+    let at: u64 = p.addr + offset
+    let i: u64 = 0u64
+    while i < n && ((at + i) & 7u64) != 0u64 {
+        std.rt.atomic_store_at<u8>(at + i, 0u8, std.sync.Ordering.Relaxed)
+        i += 1u64
+    }
+    while i + 8u64 <= n {
+        std.rt.atomic_store_at<u64>(at + i, 0u64, std.sync.Ordering.Relaxed)
+        i += 8u64
+    }
+    while i < n {
+        std.rt.atomic_store_at<u8>(at + i, 0u8, std.sync.Ordering.Relaxed)
+        i += 1u64
+    }
+    true
+}
+
+/// Copies `dst.len` bytes at `offset` into `dst`, answering `dst.len`, or `0` with `dst`
+/// untouched when the range is outside the map. A multi-word copy may observe a torn mixture.
+pub fn std.SharedRwPin.copy_out(p: std.SharedRwPin, offset: u64, mut dst: [u8]) -> u64 { shared_copy_out(p.addr, p.bytes, offset, mut dst) }
+
+/// Orders every earlier store before every later one, as other mappings observe them.
+@inline
+pub fn std.SharedRwPin.fence_release(_p: std.SharedRwPin) { std.sync.fence(std.sync.Ordering.Release) }
+
+/// A full barrier (SQLite's `walShmBarrier`).
+@inline
+pub fn std.SharedRwPin.fence_seq_cst(_p: std.SharedRwPin) { std.sync.fence(std.sync.Ordering.SeqCst) }
+
+/// Hands the pin back, letting a waiting [[std.SharedReadWriteMap.close]] proceed.
+pub fn std.SharedRwPin.release(move p: std.SharedRwPin) {
+    match p {
+        std.SharedRwPin { entry, addr: _, bytes: _ } => std.rt.shared_view_unpin_raw(entry),
+    }
+}
+
+namespace std.rt;
+
+/// Wait-free open check for `(slot, gen)` against the `ReadView` slot table (`ROOT_RV_BASE`),
+/// matching `rv_try_pin`'s generation and closing-bit test without touching the 15-bit reader count.
+@overflow(trap)
+priv fn shared_view_is_open(slot: u64, gen: u64) -> bool {
+    if slot == 0u64 || slot >= RV_MAX_SLOTS || gen == 0u64 || (gen >> 48u64) != 0u64 { return false }
+    let tbase: u64 = rt_atomic_load_u64(root_at(ROOT_RV_BASE), 0u64)
+    if tbase == 0u64 { return false }
+    let entry: u64 = tbase + (slot << RV_SLOT_SHIFT)
+    (std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire) >> 15u64) == (gen << 1u64)
+}

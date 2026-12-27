@@ -1,0 +1,518 @@
+/// Post-call C argument writeback, freezing, handle out-parameters, and pointer/C-string results.
+/// Also emits foreign enum, bool, record, and slice tag validation IR for C-written memory.
+namespace compiler;
+
+/// Freezes every writable C struct-pointer output recorded in [[CSite.freeze_outs]] on both the
+/// success and failure paths (since C may have partially overwritten it before returning an error),
+/// skipping `None`.
+pub fn c_freeze_outs(mut out: str, mut fe: FnEmitter, s: CSite) {
+    for o in s.freeze_outs {
+        if o.none.len() == 0 {
+            push_frozen_copy(mut out, mut fe, o.ptr, o.align, o.ptr, o.align, o.size)
+            continue
+        }
+        let n = fresh_tmp(mut fe)
+        push_ir_cond_br(mut out, fe, o.none, ir_id("cfodone_", n), ir_id("cfosome_", n))
+        push_ir_label_id(mut out, "cfosome_", n)
+        push_frozen_copy(mut out, mut fe, o.ptr, o.align, o.ptr, o.align, o.size)
+        push_ir_br(mut out, fe, ir_id("cfodone_", n))
+        push_ir_label_id(mut out, "cfodone_", n)
+    }
+    push_post_freezes(mut out, mut fe, s.freeze_post)
+}
+
+/// The IR freezing a `mut [T]` of `len` elements of `elem` at `ptr` in place; empty when
+/// `elem` is zero-sized.
+pub fn c_slice_freeze_ir(mut fe: FnEmitter, m: BirModule, mut memo: AbiMemo, ptr: str, len: str, elem: u32) -> str {
+    let esa = type_size_align(m, mut memo, elem)
+    if esa.size == 0 { return "" }
+    let out: str = ""
+    push_frozen_slice(mut out, mut fe, ptr, esa.align, ptr, esa.align, len, esa.size)
+    out
+}
+
+/// Every record C could write through a `mut` pointer, checked as a returned record's tags are: a
+/// nullable one only when the caller passed `Some`.
+pub fn c_tag_outs(mut out: str, mut fe: FnEmitter, m: BirModule, mut memo: AbiMemo, s: CSite) {
+    for o in s.tag_outs {
+        if o.none.len() == 0 { c_foreign_tags(mut out, mut fe, m, mut memo, o.ptr, o.def); continue }
+        let n = fresh_tmp(mut fe)
+        let ctodone = ir_id("ctodone_", n)
+        let ctosome = ir_id("ctosome_", n)
+        push_ir_cond_br(mut out, fe, o.none, ctodone, ctosome)
+        push_ir_label(mut out, ctosome)
+        c_foreign_tags(mut out, mut fe, m, mut memo, o.ptr, o.def)
+        push_ir_br(mut out, fe, ctodone)
+        push_ir_label(mut out, ctodone)
+    }
+}
+
+/// Stores the scalar loaded into `%<pfx>fin_<id>` into `dst`, widening to `i64` or normalizing
+/// a `bool` to `0`/`1`. Callers validate fieldless enum tags via `c_check_copybacks` before
+/// calling `c_store_copyback`.
+priv fn c_store_copyback(mut out: str, fe: FnEmitter, pfx: str, id: u64, cb: CCopy, dst: str) {
+    let val = "%${pfx}fin_${id}"
+    if cb.widen.len() > 0 {
+        let wide = "%${pfx}wide_${id}"
+        inst_ir4(mut out, fe, "  ~0 = ~1 ~2 ~3 to i64", wide, cb.widen, cb.lty, val)
+        push_ir_store(mut out, fe, "i64", wide, dst, 8)
+    } else if cb.is_bool {
+        let flag = "%${pfx}bfin_${id}"
+        push_ir_icmp(mut out, fe, flag, IcmpPred.Ne, cb.lty, val, "0")
+        push_bool_store(mut out, fe, flag, dst, 1, "%${pfx}bz_${id}")
+    } else {
+        push_ir_store(mut out, fe, cb.lty, val, dst, cb.sal)
+    }
+}
+
+/// A non-nullable handle out-parameter C wrote zero to traps: `NULL` is a C bug.
+priv fn c_check_null_outs(mut out: str, mut fe: FnEmitter, s: CSite) {
+    for o in s.null_outs {
+        let id = o.id
+        let val_name = "%hnv_$id"
+        match o.scratch {
+            CScratchKind.Ptr => {
+                let hnvp = ir_id("%hnvp_", id)
+                push_ir_load(mut out, fe, hnvp, "ptr", o.stk, 4)
+                inst_ir2(mut out, fe, "  ~0 = ptrtoint ptr ~1 to i64", val_name, hnvp)
+            }
+            CScratchKind.Word => push_ir_load(mut out, fe, val_name, "i64", o.stk, 8)
+        }
+        let hnbad = ir_id("%hnbad_", id)
+        push_ir_icmp(mut out, fe, hnbad, IcmpPred.Eq, "i64", val_name, "0")
+        let hnzero = ir_id("hnzero_", id)
+        let hnok = ir_id("hnok_", id)
+        push_ir_cond_br(mut out, fe, hnbad, hnzero, hnok)
+        push_ir_label(mut out, hnzero)
+        inst_trap(mut out, mut fe, "assertion_failed")
+        push_ir_label(mut out, hnok)
+    }
+}
+
+/// Loads every non-nullable (`.None`) staged copyback word and validates a fieldless enum tag
+/// when `cb` carries one: `.None` copies load `%spfin_<n>` and return their fresh id `n` (used to
+/// name that stored word). Nullable (`.Some`) copies emit no load at all unless they carry a
+/// fieldless enum tag, which validates a local `%sochk_<id>` under their `%oisn_<id>` test; their
+/// returned `cb.id` is an index placeholder ignored by [[c_store_copybacks]], which reloads
+/// `%sofin_<id>` for the store.
+priv fn c_check_copybacks(mut out: str, mut fe: FnEmitter, m: BirModule, memo: AbiMemo, s: CSite) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.new()
+    for i in 0..s.copies.len() {
+        let cb = s.copies[i]
+        match cb.opt {
+            .None => {
+                let n = fresh_tmp(mut fe)
+                push_ir_load(mut out, fe, ir_id("%spfin_", n), cb.lty, cb.stk, cb.sal)
+                if c_copy_tag_ty(m, memo, cb) is .Some(row) {
+                    c_enum_tag_check_row(mut out, mut fe, m, row, ir_id("%spfin_", n))
+                }
+                ids.push(n)
+            }
+            .Some(_) => {
+                let id = cb.id
+                ids.push(id)
+                if c_copy_tag_ty(m, memo, cb) is .Some(row) {
+                    let is_none_i1: str = "%oisn_$id"
+                    let done = ir_id("socbchkdone_", id)
+                    let some = ir_id("socbchksome_", id)
+                    push_ir_cond_br(mut out, fe, is_none_i1, done, some)
+                    push_ir_label(mut out, some)
+                    let chk = ir_id("%sochk_", id)
+                    push_ir_load(mut out, fe, chk, cb.lty, cb.stk, cb.sal)
+                    c_enum_tag_check_row(mut out, mut fe, m, row, chk)
+                    push_ir_br(mut out, fe, done)
+                    push_ir_label(mut out, done)
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// Stores every validated non-nullable handle word into its caller place.
+priv fn c_store_null_outs(mut out: str, fe: FnEmitter, s: CSite) {
+    for o in s.null_outs {
+        push_ir_store(mut out, fe, "i64", ir_id("%hnv_", o.id), o.pptr, 8)
+    }
+}
+
+/// Stores every validated staged copyback word into its caller place, using the fresh ids for
+/// `.None` copies and reloading `%sofin_<id>` for `.Some` copies.
+priv fn c_store_copybacks(mut out: str, fe: FnEmitter, m: BirModule, mut memo: AbiMemo, s: CSite, ids: Vec<u64>) {
+    for i in 0..s.copies.len() {
+        let cb = s.copies[i]
+        let lty = cb.lty
+        let sal = cb.sal
+        let stk = cb.stk
+        let dst_ptr = cb.dest
+        match cb.opt {
+            .None => {
+                c_store_copyback(mut out, fe, "sp", ids[i], cb, dst_ptr)
+            }
+            .Some(value) => {
+                let id = cb.id
+                let opt_ety = enum_type_name(value)
+                let opt_vty1 = enum_variant_type_name(value,1)
+                let is_none_i1: str = "%oisn_$id";
+                let socbdone = ir_id("socbdone_", id)
+                let socbsome = ir_id("socbsome_", id)
+                push_ir_cond_br(mut out, fe, is_none_i1, socbdone, socbsome)
+                push_ir_label(mut out, socbsome)
+                push_ir_load(mut out, fe, ir_id("%sofin_", id), lty, stk, sal)
+                let slot = variant_field_slot(m, mut memo, value.def, 1, 0)
+                let socbpay = ir_id("%socbpay_", id)
+                push_ir_gep_field(mut out, fe, socbpay, opt_ety, dst_ptr, 1)
+                let socbval = ir_id("%socbval_", id)
+                push_ir_gep_field(mut out, fe, socbval, opt_vty1, socbpay, slot)
+                c_store_copyback(mut out, fe, "so", id, cb, socbval)
+                push_ir_br(mut out, fe, socbdone)
+                push_ir_label(mut out, socbdone)
+            }
+        }
+    }
+}
+
+/// Writes every staged C out-parameter back into its caller place, including the nullable handle
+/// word-backs emitted by [[c_word_back]]. Every non-null handle check and every fieldless-enum
+/// copyback tag check completes before any caller place is written, so a trap on a later
+/// out-parameter leaves earlier caller places untouched. Callers run post-call C memory validations
+/// ([[c_freeze_outs]], [[c_tag_outs]], [[c_validate_strpools]], and slice-tag checks) before it.
+pub fn c_writeback_outs(mut out: str, mut fe: FnEmitter, m: BirModule, mut memo: AbiMemo, s: CSite) {
+    c_check_null_outs(mut out, mut fe, s)
+    let copy_ids = c_check_copybacks(mut out, mut fe, m, memo, s)
+    c_store_null_outs(mut out, fe, s)
+    c_store_copybacks(mut out, fe, m, mut memo, s, copy_ids)
+    c_word_back(mut out, mut fe, s)
+}
+
+/// The tag a C out-parameter's handle word decides: `Option<Handle>` is `Some` of exactly the
+/// word C wrote when it is not `NULL`, and `None` when C wrote 0, so a C function answering
+/// "no value" with 0 reads as `None` instead of leaving the caller's tag as it was. `c_arg`
+/// staged that word (and the `Some` this call already held) in the call's scratch slot, so only
+/// this success path zeroes the destination `Option` (clearing inner handle tags and padding on
+/// both `Some` and `None`, e.g. for a 24-byte `LargeAggregate` `Option<H>` whose `None` left
+/// them uninitialized) and writes the caller's live handle word and tag.
+pub fn c_word_back(mut out: str, mut fe: FnEmitter, s: CSite) {
+    for o in s.outs {
+        let n = o.id
+        let ety = enum_type_name(o.opt)
+        let tag_lty = llvm_scalar(o.opt.layout.tag)
+        let tag_al = scalar_layout(o.opt.layout.tag).align
+        let z = fresh_tmp(mut fe)
+        let val_name = "%wv_$n"
+        match o.scratch {
+            CScratchKind.Ptr => {
+                push_ir_load(mut out, fe, ir_id("%wvp_", n), "ptr", o.stk, 4)
+                inst_ir1(mut out, fe, "  %wv_~0 = ptrtoint ptr %wvp_~0 to i64", ir_id("", n))
+            }
+            CScratchKind.Word => push_ir_load(mut out, fe, ir_id("%wv_", n), "i64", o.stk, 8)
+        }
+        c_zero_enum(mut out, fe, o.opt.layout, o.pptr)
+        push_ir_store(mut out, fe, "i64", val_name, o.word, 8)
+        push_ir_icmp(mut out, fe, ir_id("%wtag_", n), IcmpPred.Ne, "i64", val_name, "0")
+        inst_ir3(mut out, fe, "  %wtagz_~0 = zext i1 %wtag_~1 to ~2", ir_id("", z), ir_id("", n), tag_lty)
+        push_ir_gep_field(mut out, fe, ir_id("%wtp_", n), ety, o.pptr, 0)
+        push_ir_store(mut out, fe, tag_lty, ir_id("%wtagz_", z), ir_id("%wtp_", n), tag_al)
+    }
+}
+
+/// Zero-initializes a tagged enum's full `total.size` bytes at `total.align`, including padding.
+priv fn c_zero_enum(mut out: str, fe: FnEmitter, layout: EnumLayout, dptr: str) {
+    if layout.total.size > 0 {
+        push_ir_memset_zero(mut out, fe, dptr, layout.total.align, layout.total.size)
+    }
+}
+
+/// A C pointer result into `%areg_<dst>`: a handle (trapping on null unless it is nullable) or a
+/// nullable C string copied into an `Option<str>`, tagged or payload-wide niche.
+pub fn c_ptr_result(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, ret: CRet, callee: str) fails { BodyGap } {
+    let dptr: str = "%areg_$dst";
+    let id = fresh_tmp(mut fe)
+    let n = fresh_tmp(mut fe)
+    let dst_ty = body_reg_ty(c, dst)
+    if ret is CRet.Handle { nullable: false } {
+        let res: Option<TaggedEnum> = if is_transparent_u64_struct(m, dst_ty) { .None } else {
+            .Some(require_tagged(m, mut memo, c_enum(m, dst_ty)?, "a C pointer result")?)
+        }
+        let cptr: str = "%chres_$id"
+        emit_ir2(mut out, fe, "  ~0 = call ptr ~1\n  %chnull_~n = icmp eq ptr ~0, null\n  br i1 %chnull_~n, label %chtrap_~n, label %chok_~n\nchtrap_~:", n, cptr, callee)
+        inst_trap(mut out, mut fe, "assertion_failed")
+        emit_ir1(mut out, fe, "chok_~:  %chaddr_~n = ptrtoint ptr ~0 to i64\n", n, cptr)
+        let fld_ptr: str = match res {
+            .None => dptr.clone()
+            .Some(value) => {
+                c_zero_enum(mut out, fe, value.layout, dptr)
+                c_addr(mut out, fe, m, mut memo.abi, n, value, dptr)
+            }
+        }
+        emit_ir1(mut out, fe, "  store i64 %chaddr_~n, ptr ~0, align 8\n", n, fld_ptr)
+        return
+    }
+    let def = c_enum(m, dst_ty)?
+    if ret is CRet.NullableCStr { return c_cstr_result(mut out, mut fe, m, mut memo, def, dptr, callee, id, n)? }
+    let res = require_tagged(m,mut memo,def,"a C pointer result")?
+    let CRet.Handle { nullable: _ } = ret else { fail BodyGap { reason: "invalid C pointer result" } }
+    let l = res.layout
+    let opt_ety = enum_type_name(res)
+    let cptr: str = "%chres_$id";
+    emit_ir2(mut out, fe, "  ~0 = call ptr ~1\n", 0, cptr, callee)
+    c_zero_enum(mut out, fe, l, dptr)
+    push_ir_icmp(mut out, fe, ir_id("%ohnull_", n), IcmpPred.Eq, "ptr", cptr, "null")
+    push_ir_cond_br(mut out, fe, ir_id("%ohnull_", n), ir_id("ohdone_", n), ir_id("ohsome_", n))
+    emit_ir0(mut out, fe, "ohsome_~:", n)
+    emit_ir1(mut out, fe, "  %ohaddr_~n = ptrtoint ptr ~0 to i64\n", n, cptr)
+    emit_ir4(mut out, fe, "  %ohtag_~n = getelementptr inbounds ~0, ptr ~1, i64 0, i32 0\n  store ~2 1, ptr %ohtag_~n, align ~3\n", n, opt_ety, dptr, "${llvm_scalar(l.tag)}", "${scalar_layout(l.tag).align}")
+    let p = c_some(mut out, fe, m, mut memo.abi, n, "oh", res, dptr, false)
+    let fld_ptr = c_handle_addr_ptr(mut out, fe, m, mut memo, n, c_option_inner_ty(m, def)?, p)?
+    emit_ir1(mut out, fe, "  store i64 %ohaddr_~n, ptr ~0, align 8\n  br label %ohdone_~n\nohdone_~:", n, fld_ptr)
+}
+
+/// A nullable C string into an `Option<str>`: `None` is written first, and a non-null pointer is
+/// checked for UTF-8 and copied into the `Some` payload. A payload-wide niche option writes `None`
+/// as zero words with the capacity sentinel, and its `Some` is the copied `str`'s 24 bytes.
+pub fn c_cstr_result(mut out: str, mut fe: FnEmitter, m: BirModule, mut memo: EmitMemo, def: u32, dptr: str, callee: str, id: u64, n: u64) fails { BodyGap } {
+    let layout = body_layout(m, mut memo.abi, def)?
+    let res: Option<TaggedEnum> = if niche_in_payload(layout) { .None } else { .Some(require_tagged(m,mut memo,def,"a C pointer result")?) }
+    let cptr: str = "%ccstr_$id";
+    emit_ir2(mut out, fe, "  ~0 = call ptr ~1\n", 0, cptr, callee)
+    match res {
+        .None => push_niche_unit(mut out, fe, layout, layout.total.size, encoded_unit(layout, 0) ?? fail BodyGap { reason: "a nullable C string result needs None as variant 0" }, dptr)?
+        .Some(value) => c_zero_enum(mut out, fe, value.layout, dptr)
+    }
+    if fe.ptr_width is PtrWidth.B32 {
+        emit_ir1(mut out, fe, "  %ocnull_~n = icmp eq ptr ~0, null\n  br i1 %ocnull_~n, label %ocdone_~n, label %ocsome_~n\nocsome_~:  %oclen32_~n = call i32 @strlen(ptr nonnull ~0)\n  %oclen_~n = zext i32 %oclen32_~n to i64\n", n, cptr)
+    } else {
+        emit_ir1(mut out, fe, "  %ocnull_~n = icmp eq ptr ~0, null\n  br i1 %ocnull_~n, label %ocdone_~n, label %ocsome_~n\nocsome_~:  %oclen_~n = call i64 @strlen(ptr nonnull ~0)\n", n, cptr)
+    }
+    let addr = fresh_tmp(mut fe)
+    let v = fresh_tmp(mut fe)
+    let valid = rt_symbol_in(m, memo, "std.rt.str_utf8_valid")?
+    emit_ir1(mut out, fe, "  %rtp2i_~n = ptrtoint ptr ~0 to i64\n", addr, cptr)
+    emit_ir3(mut out, fe, "  %valid_~0 = call fastcc i1 ~1(i64 %rtp2i_~2, i64 %oclen_~n)\n  br i1 %valid_~0, label %ocvalid_~n, label %ocbad_~n\nocbad_~:", n, "${v}", valid, "${addr}")
+    inst_trap(mut out, mut fe, "utf8_boundary")
+    emit_ir0(mut out, fe, "ocvalid_~:", n)
+    let dest: str = match res {
+        .None => dptr.clone()
+        .Some(value) => {
+            let opt_ety = enum_type_name(value)
+            emit_ir2(mut out, fe, "  %octag_~n = getelementptr inbounds ~0, ptr ~1, i64 0, i32 0\n", n, opt_ety, dptr)
+            emit_ir2(mut out, fe, "  store ~0 1, ptr %octag_~n, align ~1\n", n, "${llvm_scalar(value.layout.tag)}", "${scalar_layout(value.layout.tag).align}")
+            emit_ir4(mut out, fe, "  %ocpay_~n = getelementptr inbounds ~0, ptr ~1, i64 0, i32 1\n  %ocfld_~n = getelementptr inbounds ~2, ptr %ocpay_~n, i64 0, i32 ~3\n", n, opt_ety, dptr, "${enum_variant_type_name(value,1)}", "${variant_field_slot(m, mut memo.abi, value.def, 1, 0)}")
+            "%ocfld_$n"
+        }
+    }
+    let cp = rt_address(mut out, mut fe, cptr)
+    let site = rt_site(mut out, mut fe)
+    let r = fresh_tmp(mut fe)
+    let copy = rt_symbol_in(m, memo, "std.rt.str_copy_bytes")?
+    let sty: str = str_handle_ty(fe.ptr_width);
+    emit_ir3(mut out, fe, "  %str_result_~0 = call fastcc ~1 ~2", 0, "${r}", sty, copy)
+    emit_ir2(mut out, fe, "(i64 ~0, i64 %oclen_~n, i64 ~1)\n", n, cp, site)
+    emit_ir2(mut out, fe, "  store ~0 %str_result_~n, ptr ~1, align 8\n", r, sty, dest)
+    emit_ir0(mut out, fe, "  br label %ocdone_~n\nocdone_~:", n)
+}
+
+/// The instruction setting `dst` when the foreign tag `v` (an `lty` word) names no variant of
+/// `variants`: `icmp uge` against the count, or a constant `false` when every `lty` value is a
+/// variant (a 256-variant `u8` enum's bound does not fit an `i8`: it would wrap to 0 and trap all).
+pub fn foreign_tag_bad(dst: str, lty: str, v: str, variants: u64) -> str {
+    let bits: u64 = if lty == "i8" { 8u64 } else if lty == "i16" { 16u64 } else if lty == "i32" { 32u64 } else { 64u64 }
+    if bits < 64 && variants >= (1u64 << bits) { "$dst = icmp ne $lty $v, $v" } else { "$dst = icmp uge $lty $v, $variants" }
+}
+
+/// The row of `m.enums` when `ty` names a fieldless enum (at least one variant, none carrying fields).
+pub fn c_fieldless_enum_row_in(m: BirModule, memo: AbiMemo, ty: u32) -> Option<u64> {
+    if ty.to_u64() >= m.types.len() { return .None }
+    let def: u32 = match m.types[ty.to_u64()] { BirTypeNode.Enum { def } => def, _ => return .None }
+    let .Some(at) = memo_enum_row(memo, def) else { return .None }
+    let row = at.to_u64()
+    let e = m.enums[row]
+    if e.variants.len() == 0 { return .None }
+    for v in e.variants { if v.fields.len() != 0 { return .None } }
+    .Some(row)
+}
+
+/// The fieldless enum row behind a copyback `cb`, peeled through a reference, or `None` when
+/// the copyback widens, normalizes a bool, or writes anything else. Returning the resolved row
+/// saves [[c_check_copybacks]] from looking it up again.
+priv fn c_copy_tag_ty(m: BirModule, memo: AbiMemo, cb: CCopy) -> Option<u64> {
+    if cb.widen.len() > 0 || cb.is_bool { return .None }
+    let .Some(ety) = cb.ty else { return .None }
+    let base = peel_ref_ty(m, ety)
+    c_fieldless_enum_row_in(m, memo, base)
+}
+
+/// A fieldless `@repr(uN)` enum crossing back from C, checked via `memo`'s indexed enum-row
+/// lookup: a tag outside its variants traps `assertion_failed` (matching `tramp_tag_check`).
+/// Any other type is left alone.
+pub fn c_enum_tag_check_ty_in(mut out: str, mut fe: FnEmitter, m: BirModule, memo: AbiMemo, ty: u32, value: str) {
+    let .Some(row) = c_fieldless_enum_row_in(m, memo, ty) else { return }
+    c_enum_tag_check_row(mut out, mut fe, m, row, value)
+}
+
+/// The tag check for a resolved fieldless enum row: a tag outside its variants traps.
+priv fn c_enum_tag_check_row(mut out: str, mut fe: FnEmitter, m: BirModule, row: u64, value: str) {
+    let e = m.enums[row]
+    let n = fresh_tmp(mut fe)
+    emit_ir1(mut out, fe, "  ~0\n  br i1 %cetag_~n, label %cetrap_~n, label %ceok_~n\ncetrap_~:", n, foreign_tag_bad("%cetag_$n", llvm_scalar(enum_tag_scalar(e)), value, e.variants.len()))
+    inst_trap(mut out, mut fe, "assertion_failed")
+    emit_ir0(mut out, fe, "ceok_~:", n)
+}
+
+/// The checks that memory at `ptr` holds a valid `ty`, appended to `w`: a `bool` byte past 1, or a
+/// tag past its enum's variants, branches to `w.bad`; a tagged enum's payload is checked under its
+/// own variant. Every C entry of a record (a call's result, a callback's argument, a block's) reads
+/// through this one walk before Blood `match`es on what C wrote.
+pub fn foreign_tags_ir(mut w: TagWalk, m: BirModule, mut memo: AbiMemo, ptr: str, ty: u32, depth: u64) {
+    if !has_foreign_tags(m, mut memo, ty, depth) { return }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Bool => {
+            let k = w.n
+            w.n = k + 1
+            let p = w.pfx
+            w.ir.push("  %${p}b$k = load i8, ptr $ptr, align 1\n  %${p}bx$k = icmp ugt i8 %${p}b$k, 1\n  br i1 %${p}bx$k, label %${w.bad}, label %${p}ok$k\n${p}ok$k:\n")
+        }
+        BirTypeNode.Array { elem, len } => {
+            let k = w.n
+            w.n = k + 1
+            let p = w.pfx
+            let es = type_size_align(m, mut memo, elem).size
+            w.looped = true
+            w.ir.push("  br label %${p}le$k\n${p}le$k:\n  br label %${p}lh$k\n${p}lh$k:\n  %${p}i$k = phi i64 [ 0, %${p}le$k ], [ %${p}in$k, %${p}lt$k ]\n  %${p}ld$k = icmp uge i64 %${p}i$k, $len\n  br i1 %${p}ld$k, label %${p}lx$k, label %${p}lb$k\n${p}lb$k:\n  %${p}lo$k = mul nuw i64 %${p}i$k, $es\n  %${p}lp$k = getelementptr inbounds i8, ptr $ptr, i64 %${p}lo$k\n")
+            foreign_tags_ir(mut w, m, mut memo, "%${p}lp$k", elem, depth + 1)
+            w.ir.push("  br label %${p}lt$k\n${p}lt$k:\n  %${p}in$k = add nuw i64 %${p}i$k, 1\n  br label %${p}lh$k\n${p}lx$k:\n")
+        }
+        BirTypeNode.Struct { def } | BirTypeNode.Enum { def } => foreign_def_ir(mut w, m, mut memo, ptr, def, depth)
+        _ => ()
+    }
+}
+
+/// [[foreign_tags_ir]] for the struct or enum `def` at `ptr`.
+pub fn foreign_def_ir(mut w: TagWalk, m: BirModule, mut memo: AbiMemo, ptr: str, def: u32, depth: u64) {
+    if !has_foreign_def_tags(m, mut memo, def, depth) { return }
+    let k = w.n
+    w.n = k + 1
+    let p = w.pfx
+    if memo_struct_row(memo, def) is .Some(row) {
+        if m.structs[row.to_u64()].repr is BirRepr.Union { return }
+        let pidx = ensure_struct_plan(m, mut memo, def) ?? return
+        let fields = m.structs[row.to_u64()].fields
+        for i in 0..fields.len() {
+            let off = memo.struct_plans.values_view()[pidx].plan.offsets[i]
+            foreign_tag_field(mut w, m, mut memo, ptr, off, fields[i].ty, depth, "${k}_$i")
+        }
+        return
+    }
+    let el = enum_layout(m, mut memo, def) ?? return
+    let row = memo_enum_row(memo, def) ?? return
+    let e = m.enums[row.to_u64()]
+    let check_variants: bool = match el.encoding {
+        EnumEncoding.Tagged => true
+        EnumEncoding.Fieldless => false
+        EnumEncoding.Niche { .. } => return
+        EnumEncoding.Uninhabited => {
+            w.ir.push("  br label %${w.bad}\n${p}ok$k:\n")
+            return
+        }
+    }
+    let lty = llvm_scalar(el.tag)
+    w.ir.push("  %${p}t$k = load $lty, ptr $ptr, align ${scalar_layout(el.tag).align}\n  ${foreign_tag_bad("%${p}tx$k", lty, "%${p}t$k", e.variants.len())}\n  br i1 %${p}tx$k, label %${w.bad}, label %${p}ok$k\n${p}ok$k:\n")
+    if !check_variants { return }
+    for v in 0..e.variants.len() {
+        let fs = e.variants[v].fields
+        let any = for f in fs { if has_foreign_tags(m, mut memo, f.ty, depth + 1) { break true } } else { false }
+        if !any { continue }
+        let .Some(pidx) = ensure_variant_plan(m, mut memo, def, v.to_u32()) else { continue }
+        let v_align = memo.variant_plans.values_view()[pidx].plan.total.align
+        let .Some(voff) = variant_payload_offset_in(el, v_align) else { continue }
+        w.ir.push("  %${p}tv${k}_$v = icmp eq $lty %${p}t$k, $v\n  br i1 %${p}tv${k}_$v, label %${p}v${k}_$v, label %${p}nv${k}_$v\n${p}v${k}_$v:\n")
+        for i in 0..fs.len() {
+            let off = memo.variant_plans.values_view()[pidx].plan.offsets[i]
+            foreign_tag_field(mut w, m, mut memo, ptr, voff + off, fs[i].ty, depth, "${k}_${v}_$i")
+        }
+        w.ir.push("  br label %${p}nv${k}_$v\n${p}nv${k}_$v:\n")
+    }
+}
+
+/// One field of a record at `ptr` + `off`, checked when it can hold an invalid tag.
+priv fn foreign_tag_field(mut w: TagWalk, m: BirModule, mut memo: AbiMemo, ptr: str, off: u64, ty: u32, depth: u64, id: str) {
+    if !has_foreign_tags(m, mut memo, ty, depth + 1) { return }
+    let fp: str = if off == 0 { ptr.clone() } else {
+        w.ir.push("  %${w.pfx}f$id = getelementptr inbounds i8, ptr $ptr, i64 $off\n")
+        "%${w.pfx}f$id"
+    }
+    foreign_tags_ir(mut w, m, mut memo, fp, ty, depth + 1)
+}
+
+/// [[foreign_def_ir]] in a Blood function body: the record `def` C wrote at `ptr` traps
+/// `assertion_failed` when any tag inside it is out of range.
+pub fn c_foreign_tags(mut out: str, mut fe: FnEmitter, m: BirModule, mut memo: AbiMemo, ptr: str, def: u32) {
+    if !has_foreign_def_tags(m, mut memo, def, 0) { return }
+    let n = fresh_tmp(mut fe)
+    let w = TagWalk { ir: "", pfx: "cvt${n}_", n: 0, bad: "cvt${n}_bad" }
+    foreign_def_ir(mut w, m, mut memo, ptr, def, 0)
+    if w.looped { fe.looped = true }
+    out.push(w.ir)
+    out.push("  br label %cvt${n}_good\ncvt${n}_bad:\n")
+    inst_trap(mut out, mut fe, "assertion_failed")
+    out.push("cvt${n}_good:\n")
+}
+
+/// [[foreign_def_ir]] in a trampoline, block invoke or `@export` wrapper body: a record `def` C
+/// handed at `ptr` (parameter `j`) traps `assertion_failed` at the closure's site when a tag is out of range.
+pub fn tramp_foreign_tags(mut body: str, mut t: Tramp, mut traps: TrapSiteTable, m: BirModule, mut memo: AbiMemo, ptr: str, def: u32, j: u64) {
+    if !has_foreign_def_tags(m, mut memo, def, 0) { return }
+    let w = TagWalk { ir: "", pfx: "pvt${j}_", n: 0, bad: "pvt${j}_bad" }
+    foreign_def_ir(mut w, m, mut memo, ptr, def, 0)
+    if w.looped { t.looped = true }
+    body.push(w.ir)
+    body.push("  br label %pvt${j}_good\npvt${j}_bad:\n")
+    body.push("${tramp_trap_ir(t, mut traps, "assertion_failed")}pvt${j}_good:\n")
+}
+
+/// [[foreign_tags_ir]] across `len` elements of `elem` at `ptr`, appended to `w` as one loop. The
+/// caller has proven `len` elements fit the address space, so `mul nuw` and `inbounds` hold.
+priv fn foreign_slice_ir(mut w: TagWalk, m: BirModule, mut memo: AbiMemo, ptr: str, len: str, elem: u32) {
+    let es = type_size_align(m, mut memo, elem).size
+    let p = w.pfx.clone()
+    w.looped = true
+    w.ir.push("  br label %${p}le\n${p}le:\n  br label %${p}lh\n${p}lh:\n  %${p}i = phi i64 [ 0, %${p}le ], [ %${p}in, %${p}lt ]\n  %${p}ld = icmp uge i64 %${p}i, $len\n  br i1 %${p}ld, label %${p}lx, label %${p}lb\n${p}lb:\n")
+    if es == 1 {
+        w.ir.push("  %${p}lp = getelementptr inbounds i8, ptr $ptr, i64 %${p}i\n")
+    } else {
+        w.ir.push("  %${p}lo = mul nuw i64 %${p}i, $es\n  %${p}lp = getelementptr inbounds i8, ptr $ptr, i64 %${p}lo\n")
+    }
+    foreign_tags_ir(mut w, m, mut memo, "%${p}lp", elem, 0)
+    w.ir.push("  br label %${p}lt\n${p}lt:\n  %${p}in = add nuw i64 %${p}i, 1\n  br label %${p}lh\n${p}lx:\n")
+}
+
+/// [[foreign_tags_ir]] across a C slice (`ptr`, `len` elements of `elem`) at parameter `j`:
+/// traps `assertion_failed` when any element carries a `bool` byte past 1 or an out-of-range tag.
+/// [[compiler.tramp_slice_bytes]] has already trapped a `len` whose bytes overflow.
+pub fn tramp_foreign_slice_tags(mut body: str, mut t: Tramp, mut traps: TrapSiteTable, m: BirModule, mut memo: AbiMemo, ptr: str, len: str, elem: u32, j: u64) {
+    if !has_foreign_tags(m, mut memo, elem, 0) { return }
+    let p = "pvs${j}_"
+    let bad = "${p}bad"
+    let w = TagWalk { ir: "", pfx: move p, n: 0, bad }
+    foreign_slice_ir(mut w, m, mut memo, ptr, len, elem)
+    t.looped = true
+    body.push(w.ir)
+    body.push("  br label %${w.pfx}good\n${w.pfx}bad:\n")
+    body.push("${tramp_trap_ir(t, mut traps, "assertion_failed")}${w.pfx}good:\n")
+}
+
+/// The IR checking a `mut [T]` C may have written through, after the call returns: [[foreign_slice_ir]]
+/// over `len` elements of `elem` at `ptr` (a Blood slice, so its byte count fits), trapping
+/// `assertion_failed` at the call's own site on a `bool` byte past 1 or a tag past its enum's
+/// variants. Empty when `elem` holds neither.
+pub fn c_foreign_slice_tags(mut fe: FnEmitter, m: BirModule, mut memo: AbiMemo, ptr: str, len: str, elem: u32) -> str {
+    if !has_foreign_tags(m, mut memo, elem, 0) { return "" }
+    let n = fresh_tmp(mut fe)
+    let w = TagWalk { ir: "", pfx: "cvs${n}_", n: 0, bad: "cvs${n}_bad" }
+    foreign_slice_ir(mut w, m, mut memo, ptr, len, elem)
+    fe.looped = true
+    w.ir.push("  br label %cvs${n}_good\ncvs${n}_bad:\n")
+    inst_trap(mut w.ir, mut fe, "assertion_failed")
+    w.ir.push("cvs${n}_good:\n")
+    w.ir
+}

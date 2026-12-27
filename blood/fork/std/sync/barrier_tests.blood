@@ -1,0 +1,359 @@
+/// Tests for `std.sync.Barrier`: single-party fast path, `parties == 0` trap, zero heap allocs,
+/// `Portable + Shareable`, `Shared<Barrier>`, leader uniqueness and happens-before visibility
+/// across rapid consecutive generations, oversubscribed callers, and deterministic VM fibers.
+namespace std.sync;
+
+priv fn barrier_t_assert_ps<T: std.Portable + std.Shareable>(_x: T) {}
+
+priv fn barrier_t_zero_trap_body() {
+    let zero: u64 = 0u64;
+    let _ = Barrier.new(zero);
+}
+
+priv fn barrier_t_round_worker(
+    b: Barrier,
+    id: u64,
+    n: u64,
+    rounds: u64,
+    marks: Vec<Atomic<u64>>,
+    leaders: Vec<Atomic<u32>>,
+    bad: Atomic<u32>,
+) {
+    let mv: [Atomic<u64>] = marks.view_of();
+    let lv: [Atomic<u32>] = leaders.view_of();
+    for r in 0u64..rounds {
+        mv[r * n + id].store(r + 1u64, Ordering.Relaxed);
+        let is_leader: bool = b.wait();
+        if is_leader {
+            let _ = lv[r].fetch_add(1u32, Ordering.AcqRel);
+        }
+        for j in 0u64..n {
+            if mv[r * n + j].load(Ordering.Relaxed) != r + 1u64 {
+                bad.store(1u32, Ordering.Release);
+            }
+        }
+    }
+}
+
+priv fn barrier_t_shared_wait(sh: Shared<Barrier>, total_leaders: Atomic<u32>, rounds: u64) {
+    let owned = sh.share();
+    for _ in 0u64..rounds {
+        let won: bool = owned.with(|b: Barrier| -> bool { b.wait() });
+        if won { let _ = total_leaders.fetch_add(1u32, Ordering.AcqRel); }
+    }
+    Shared.release<Barrier>(move owned);
+}
+
+test "Barrier: single party, parties(), zero heap allocs, Portable+Shareable, and Shared" {
+    let allocs_before: u64 = std.perf.heap_allocs();
+    let b = Barrier.new(1u64);
+    assert std.perf.heap_allocs() == allocs_before;
+    barrier_t_assert_ps<Barrier>(b);
+
+    assert b.parties() == 1u64;
+    for _ in 0u64..5u64 {
+        assert b.wait();
+    }
+
+    let b4 = Barrier.new(4u64);
+    assert b4.parties() == 4u64;
+
+    let sh = Shared.new<Barrier>(Barrier.new(1u64));
+    assert sh.with(|inner: Barrier| -> bool { inner.parties() == 1u64 && inner.wait() });
+    let unwrapped = Shared.try_unwrap<Barrier>(move sh);
+    assert match unwrapped { .Ok(inner) => inner.parties() == 1u64, .Err(err) => { Shared.release<Barrier>(move err); false } };
+}
+
+test "Barrier: new(0) traps via requires precondition" {
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_exit(101, barrier_t_zero_trap_body);
+    }
+}
+
+test "Barrier: unique leader and phase visibility across 40 consecutive rounds (PoolTasks)" {
+    let n: u64 = 4u64;
+    let rounds: u64 = if std.rt.fibers_active() { 15u64 } else { 40u64 };
+    let b = Barrier.new(n);
+    let marks: Vec<Atomic<u64>> = Vec.zeroed_atomic_u64(rounds * n);
+    let leaders: Vec<Atomic<u32>> = Vec.zeroed_atomic_u32(rounds);
+    let bad = Atomic.new<u32>(0u32);
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t0 = fork { barrier_t_round_worker(b, 0u64, n, rounds, marks, leaders, bad); };
+            let t1 = fork { barrier_t_round_worker(b, 1u64, n, rounds, marks, leaders, bad); };
+            let t2 = fork { barrier_t_round_worker(b, 2u64, n, rounds, marks, leaders, bad); };
+            let t3 = fork { barrier_t_round_worker(b, 3u64, n, rounds, marks, leaders, bad); };
+            let _ = std.tasks.Task.join(move t0);
+            let _ = std.tasks.Task.join(move t1);
+            let _ = std.tasks.Task.join(move t2);
+            let _ = std.tasks.Task.join(move t3);
+        }
+    }
+    assert bad.load(Ordering.Acquire) == 0u32;
+    let lv: [Atomic<u32>] = leaders.view_of();
+    for r in 0u64..rounds {
+        assert lv[r].load(Ordering.Acquire) == 1u32;
+    }
+}
+
+test "Barrier: rapid 100-round ABA/reuse stress and Shared<Barrier> under PoolTasks" {
+    if !std.rt.fibers_active() && std.rt.pool_width() < 2u64 { return }
+    let n: u64 = 3u64;
+    let rounds: u64 = if std.rt.fibers_active() { 15u64 } else { 100u64 };
+    let sh = Shared.new<Barrier>(Barrier.new(n));
+    let total_leaders = Atomic.new<u32>(0u32);
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t0 = fork { barrier_t_shared_wait(sh, total_leaders, rounds); };
+            let t1 = fork { barrier_t_shared_wait(sh, total_leaders, rounds); };
+            let t2 = fork { barrier_t_shared_wait(sh, total_leaders, rounds); };
+            let _ = std.tasks.Task.join(move t0);
+            let _ = std.tasks.Task.join(move t1);
+            let _ = std.tasks.Task.join(move t2);
+        }
+    }
+    Shared.release<Barrier>(move sh);
+    assert total_leaders.load(Ordering.Acquire) == rounds.to_u32();
+}
+
+test "Barrier: oversubscribed 2*N concurrent callers form two clean generations" {
+    let b = Barrier.new(2u64);
+    let leaders = Atomic.new<u32>(0u32);
+    let finished = Atomic.new<u32>(0u32);
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let a = fork { if b.wait() { let _ = leaders.fetch_add(1u32, Ordering.AcqRel); }; let _ = finished.fetch_add(1u32, Ordering.AcqRel); };
+            let c = fork { if b.wait() { let _ = leaders.fetch_add(1u32, Ordering.AcqRel); }; let _ = finished.fetch_add(1u32, Ordering.AcqRel); };
+            let d = fork { if b.wait() { let _ = leaders.fetch_add(1u32, Ordering.AcqRel); }; let _ = finished.fetch_add(1u32, Ordering.AcqRel); };
+            let e = fork { if b.wait() { let _ = leaders.fetch_add(1u32, Ordering.AcqRel); }; let _ = finished.fetch_add(1u32, Ordering.AcqRel); };
+            let _ = std.tasks.Task.join(move a);
+            let _ = std.tasks.Task.join(move c);
+            let _ = std.tasks.Task.join(move d);
+            let _ = std.tasks.Task.join(move e);
+        }
+    }
+    assert finished.load(Ordering.Acquire) == 4u32;
+    assert leaders.load(Ordering.Acquire) == 2u32;
+}
+
+priv fn barrier_t_vm_worker(
+    b: Barrier,
+    mine: Atomic<u64>,
+    o1: Atomic<u64>,
+    o2: Atomic<u64>,
+    leader_bits: Atomic<u64>,
+    bad: Atomic<u32>,
+) {
+    for r in 0u64..20u64 {
+        let step: u64 = r + 1u64;
+        mine.store(step, Ordering.Relaxed);
+        if b.wait() {
+            let _ = leader_bits.fetch_add(1u64 << (r * 3u64), Ordering.AcqRel);
+        }
+        if o1.load(Ordering.Relaxed) < step || o2.load(Ordering.Relaxed) < step {
+            bad.store(1u32, Ordering.Release);
+        }
+    }
+}
+
+test "Barrier: VM fibers preserve unique leader across 20 rounds and overlapping generations" (seed: u64) {
+    if !std.rt.fibers_active() { return }
+    std.tasks.fiber_seed(seed);
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let b = Barrier.new(3u64);
+        let s0 = Atomic.new<u64>(0u64);
+        let s1 = Atomic.new<u64>(0u64);
+        let s2 = Atomic.new<u64>(0u64);
+        let leader_bits = Atomic.new<u64>(0u64);
+        let bad = Atomic.new<u32>(0u32);
+        scope {
+            let t0 = fork { barrier_t_vm_worker(b, s0, s1, s2, leader_bits, bad); };
+            let t1 = fork { barrier_t_vm_worker(b, s1, s0, s2, leader_bits, bad); };
+            barrier_t_vm_worker(b, s2, s0, s1, leader_bits, bad);
+            let _ = std.tasks.Task.join(move t0);
+            let _ = std.tasks.Task.join(move t1);
+        }
+        assert bad.load(Ordering.Acquire) == 0u32;
+        let bits: u64 = leader_bits.load(Ordering.Acquire);
+        for r in 0u64..20u64 {
+            assert ((bits >> (r * 3u64)) & 7u64) == 1u64;
+        }
+
+        // 4 overlapping fibers on a 2-party barrier.
+        let b2 = Barrier.new(2u64);
+        let l2 = Atomic.new<u32>(0u32);
+        scope {
+            let a = fork { if b2.wait() { let _ = l2.fetch_add(1u32, Ordering.AcqRel); } };
+            let c = fork { if b2.wait() { let _ = l2.fetch_add(1u32, Ordering.AcqRel); } };
+            let d = fork { if b2.wait() { let _ = l2.fetch_add(1u32, Ordering.AcqRel); } };
+            if b2.wait() { let _ = l2.fetch_add(1u32, Ordering.AcqRel); }
+            let _ = std.tasks.Task.join(move a);
+            let _ = std.tasks.Task.join(move c);
+            let _ = std.tasks.Task.join(move d);
+        }
+        assert l2.load(Ordering.Acquire) == 2u32;
+    }
+}
+
+priv fn barrier_t_poison_now(b: Barrier) {
+    let pa: u64 = atomic_addr_of(b.poison);
+    let oa: u64 = atomic_addr_of(b.poison_owner);
+    let wa: u64 = atomic_addr_of(b.wake);
+    mutex_poison_at(pa, oa);
+    let _ = std.rt.atomic_fetch_add_at<u32>(wa, 1u32, Ordering.AcqRel);
+    std.rt.wake_all_u32(wa);
+}
+
+priv fn barrier_t_sleep_ms(ms: u64) {
+    if std.rt.fibers_active() {
+        std.tasks.fiber_sleep(ms * 1_000_000u64);
+        return
+    }
+    let gate = WaitFlag.new();
+    let _ = gate.wait_timeout(ms * 1_000_000u64);
+}
+
+priv fn barrier_t_wait_arrived(b: Barrier, want: u64) {
+    let gate = WaitFlag.new();
+    for _ in 0u64..500u64 {
+        if b.arrived.load(Ordering.Acquire) >= want { break }
+        let _ = gate.wait_timeout(1_000_000u64);
+    }
+}
+
+priv fn barrier_t_poisoned_peers_child(overlap: bool) {
+    // 2-party barrier: 1 follower in gen 0, plus (when `overlap` is true) 2 overlapping callers in
+    // gen 1 (follower + gen-1 leader waiting on `gen >= 1`). Simulating a gen-0 leader trap after
+    // claiming slot 1 must wake and trap parked peers across both generations.
+    let b = Barrier.new(2u64);
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let f0 = fork { let _ = b.wait(); };
+            barrier_t_wait_arrived(b, 1u64);
+            // Simulate gen-0 leader claiming slot 1 and trapping before publishing `gen = 1`.
+            let _ = b.arrived.fetch_add(1u64, Ordering.AcqRel);
+            if overlap {
+                let f1 = fork { let _ = b.wait(); };
+                let f2 = fork { let _ = b.wait(); };
+                barrier_t_wait_arrived(b, 4u64);
+                barrier_t_sleep_ms(20u64);
+                barrier_t_poison_now(b);
+                let _ = std.tasks.Task.join(move f0);
+                let _ = std.tasks.Task.join(move f1);
+                let _ = std.tasks.Task.join(move f2);
+            } else {
+                barrier_t_sleep_ms(20u64);
+                barrier_t_poison_now(b);
+                let _ = std.tasks.Task.join(move f0);
+            }
+            provide { std.sys.ProcSys } { std.sys.ProcSys._exit(0) };
+        }
+    }
+}
+
+priv fn barrier_t_poisoned_after_child() {
+    let b = Barrier.new(2u64);
+    barrier_t_poison_now(b);
+    let _ = b.wait();
+}
+
+test "Barrier: bounded park slice prevents infinite sleep across simulated 2^32 wake wrap" {
+    let b = Barrier.new(2u64);
+    // Position barrier at generation 2^32 - 1 with `wake = u32.MAX`, then advance one round so
+    // `wake` wraps cleanly to `0` while `gen == 2^32`.
+    let base_gen: u64 = 0xFFFF_FFFFu64;
+    b.gen.store(base_gen, Ordering.Release);
+    b.arrived.store(base_gen * 2u64, Ordering.Release);
+    b.wake.store(0xFFFF_FFFFu32, Ordering.Release);
+    let leaders = Atomic.new<u32>(0u32);
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t = fork { if b.wait() { let _ = leaders.fetch_add(1u32, Ordering.AcqRel); } };
+            if b.wait() { let _ = leaders.fetch_add(1u32, Ordering.AcqRel); }
+            let _ = std.tasks.Task.join(move t);
+        }
+    }
+    assert leaders.load(Ordering.Acquire) == 1u32;
+    assert b.gen.load(Ordering.Acquire) == 0x1_0000_0000u64;
+    assert b.wake.load(Ordering.Acquire) == 0u32;
+
+    // Even when a waiter's expected `wake` matches the wrapped value `0`, `barrier_park_once`
+    // returns within the bounded slice so the loop re-checks `b.gen >= target_gen`.
+    if !std.rt.fibers_active() {
+        let t0: u64 = std.rt.monotonic_ns();
+        barrier_park_once(atomic_addr_of(b.wake), 0u32, false);
+        let dt: u64 = std.rt.monotonic_ns() - t0;
+        assert dt >= 25_000_000u64 && dt < 2_000_000_000u64;
+    }
+}
+
+test "Barrier: leader unwind repair wakes parked peer and poisons subsequent waits" {
+    if std.rt.fibers_active() { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { barrier_t_poisoned_peers_child(false) });
+        std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { barrier_t_poisoned_peers_child(true) });
+        std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { barrier_t_poisoned_after_child() });
+    }
+}
+
+test "Barrier: normal rounds inside export depth leave TLS_HELD_MUTEX clean" {
+    if std.rt.fibers_active() || std.perf.steps() != 0u64 { return }
+    let saved_depth: u64 = std.rt.tls_get(TLS_EXPORT_DEPTH);
+    let saved_head: u64 = std.rt.tls_get(TLS_HELD_MUTEX);
+    defer {
+        std.rt.tls_set(TLS_HELD_MUTEX, saved_head);
+        std.rt.tls_set(TLS_EXPORT_DEPTH, saved_depth);
+    }
+    std.rt.tls_set(TLS_EXPORT_DEPTH, 1u64);
+    let b = Barrier.new(2u64);
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let f = fork {
+                for _ in 0u64..8u64 { let _ = b.wait(); }
+            };
+            for _ in 0u64..8u64 {
+                let _ = b.wait();
+                assert std.rt.tls_get(TLS_HELD_MUTEX) == saved_head;
+            }
+            let _ = std.tasks.Task.join(move f);
+        }
+    }
+}
+
+test "Barrier: VM fibers park unbounded without recurring synthetic timers" (seed: u64) {
+    if !std.rt.fibers_active() { return }
+    std.tasks.fiber_seed(seed);
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        // Waiting 1 virtual hour for the peer must spawn 0 timer fibers (not 72,000 50 ms slices).
+        let b = Barrier.new(2u64);
+        let t0: u64 = std.tasks.fiber_now();
+        let leaders = Atomic.new<u32>(0u32);
+        scope {
+            let late = fork {
+                std.tasks.fiber_sleep(3_600_000_000_000u64);
+                if b.wait() { let _ = leaders.fetch_add(1u32, Ordering.AcqRel); }
+            };
+            if b.wait() { let _ = leaders.fetch_add(1u32, Ordering.AcqRel); }
+            let _ = std.tasks.Task.join(move late);
+        }
+        assert leaders.load(Ordering.Acquire) == 1u32;
+        assert std.tasks.fiber_now() - t0 >= 3_600_000_000_000u64;
+
+        // `barrier_park_once` with `fibers == true` stays parked past 50 ms until woken.
+        let bp = Barrier.new(2u64);
+        let wa: u64 = atomic_addr_of(bp.wake);
+        let t1: u64 = std.tasks.fiber_now();
+        scope {
+            let w = fork {
+                std.tasks.fiber_sleep(500_000_000u64);
+                let _ = bp.wake.fetch_add(1u32, Ordering.SeqCst);
+                std.rt.wake_all_u32(wa);
+            };
+            barrier_park_once(wa, 0u32, true);
+            assert std.tasks.fiber_now() - t1 >= 500_000_000u64;
+            let _ = std.tasks.Task.join(move w);
+        }
+    }
+}

@@ -1,0 +1,192 @@
+namespace bsqlite
+
+priv fn pr_query_int(mut db: Database, sql: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let res = db.query_params(sql, [])?
+    assert res.rows.len() == 1 && res.rows[0].vals.len() == 1
+    let .Int(n) = res.rows[0].vals[0] else { fail Error.Corrupt }
+    n
+}
+
+priv fn pr_query_text(mut db: Database, sql: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let res = db.query_params(sql, [])?
+    assert res.rows.len() == 1 && res.rows[0].vals.len() == 1
+    let .Text(s) = res.rows[0].vals[0] else { fail Error.Corrupt }
+    s.clone()
+}
+
+test "dml subquery caches uncorrelated subsets and correlated child templates across rows" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/pr_c013", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, g INT, v INT); CREATE TABLE ref(k INT, g INT, addv INT); CREATE TABLE empty_t(id INTEGER PRIMARY KEY, v INT)")?
+        for i in 1..25i64 {
+            let g: i64 = i % 4
+            let _ = db.exec_params("INSERT INTO t VALUES(?1, ?2, ?3)", [.Int(i), .Int(g), .Int(i * 10)])?
+        }
+        let _ = db.exec("INSERT INTO ref VALUES(1, 0, 100), (2, 1, 200), (3, 2, 300), (4, 3, 400), (5, 1, 50)")?
+
+        // Empty table with uncorrelated SET subquery stays a clean no-op.
+        let _ = db.exec("UPDATE empty_t SET v = (SELECT max(addv) FROM ref)")?
+        assert pr_query_int(mut db, "SELECT count(*) FROM empty_t")? == 0
+
+        // Uncorrelated WHERE IN + uncorrelated SET scalar across many rows.
+        let _ = db.exec("UPDATE t SET v = (SELECT max(addv) FROM ref) WHERE g IN (SELECT g FROM ref WHERE addv >= 300)")?
+        assert pr_query_int(mut db, "SELECT count(*) FROM t WHERE v = 400")? == 12
+        assert pr_query_int(mut db, "SELECT sum(v) FROM t WHERE g = 0")? == (4 + 8 + 12 + 16 + 20 + 24) * 10
+
+        // Correlated filter + uncorrelated SET subquery (SET subset cached once, filter template reused).
+        let _ = db.exec("UPDATE t SET v = v + (SELECT min(addv) FROM ref) WHERE EXISTS (SELECT 1 FROM ref WHERE ref.g = t.g AND ref.addv = 50)")?
+        assert pr_query_int(mut db, "SELECT v FROM t WHERE id = 1")? == 60
+        assert pr_query_int(mut db, "SELECT v FROM t WHERE id = 5")? == 100
+        assert pr_query_int(mut db, "SELECT v FROM t WHERE id = 2")? == 400
+
+        // Correlated scalar SET subquery with outer bound parameter across all rows.
+        let _ = db.exec_params("UPDATE t SET v = (SELECT sum(addv) + ?1 FROM ref WHERE ref.g = t.g)", [.Int(7)])?
+        assert pr_query_int(mut db, "SELECT v FROM t WHERE id = 4")? == 107
+        assert pr_query_int(mut db, "SELECT v FROM t WHERE id = 1")? == 257
+        assert pr_query_int(mut db, "SELECT v FROM t WHERE id = 2")? == 307
+        assert pr_query_int(mut db, "SELECT v FROM t WHERE id = 3")? == 407
+
+        // Correlated DELETE filter across rows.
+        let _ = db.exec_params("DELETE FROM t WHERE id > (SELECT count(*) * ?1 FROM ref WHERE ref.g = t.g)", [.Int(10)])?
+        // g=1 has 2 ref rows (keep id <= 20: 1,5,9,13,17 => 5); others have 1 ref row (keep id <= 10: 2+2+3=7).
+        assert pr_query_int(mut db, "SELECT count(*) FROM t")? == 12
+    }
+}
+
+test "clustered page cache reuses leaf copy and invalidates across leaves and writes" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/pr_c017", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE wr(k INT PRIMARY KEY, grp INT, pad TEXT) WITHOUT ROWID; CREATE TABLE probe(id INTEGER PRIMARY KEY, k INT)")?
+        let pad_bytes: Vec<u8> = Vec.filled(64, 97u8)
+        for i in 1..45i64 {
+            let _ = db.exec_params("INSERT INTO wr VALUES(?1, ?2, ?3)", [.Int(i), .Int(i % 5), .Text(pad_bytes.clone())])?
+        }
+        let _ = db.exec("INSERT INTO probe VALUES(1, 3), (2, 4), (3, 3), (4, 40), (5, 41), (6, 40)")?
+
+        // Direct unit check on load_clustered_entry across multiple leaves.
+        let root: u32 = {
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            let .Some(ti) = cat.schema.table_index("wr") else { fail Error.NotFound }
+            cat.schema.tables[ti].root
+        }
+        let b: ScanBuffers = scan_buffers(db.session.pager)
+        let cpage: ClusteredPageCache = ClusteredPageCache {}
+        let ic: IndexCursor = IndexCursor.open_borrowed(db.session.pager, root, .None)
+        let visited: u64 = 0
+        let same_leaf_hits: u64 = 0
+        let leaf_switches: u64 = 0
+        let prev_pgno: u32 = 0
+        while ic.next(mut db.session.pager, b"")? is .Some(j) {
+            let (ord, found) = load_clustered_entry(mut db.session.pager, mut ic, j, .None, b"", mut b, mut cpage)?
+            assert ord is .Equal && found is .Some
+            assert cpage.pgno != 0 && b.page.len() == usable(db.session.pager)
+            if prev_pgno == cpage.pgno { same_leaf_hits += 1 }
+            else if prev_pgno != 0 { leaf_switches += 1 }
+            prev_pgno = cpage.pgno
+            visited += 1
+        }
+        assert visited == 44 && same_leaf_hits > 10 && leaf_switches >= 2
+
+        // Prepared join probing the same clustered rows before write, inside a rolled-back
+        // transaction, and after a committed write must never serve stale cached page bytes.
+        let jsql = "SELECT sum(wr.grp) FROM probe JOIN wr ON wr.k = probe.k"
+        assert pr_query_int(mut db, jsql)? == 3 + 4 + 3 + 0 + 1 + 0
+        let _ = db.exec("BEGIN; UPDATE wr SET grp = 99 WHERE k = 3")?
+        assert pr_query_int(mut db, jsql)? == 99 + 4 + 99 + 0 + 1 + 0
+        let _ = db.exec("ROLLBACK")?
+        assert pr_query_int(mut db, jsql)? == 3 + 4 + 3 + 0 + 1 + 0
+        let _ = db.exec("UPDATE wr SET grp = 77 WHERE k IN (3, 40)")?
+        assert pr_query_int(mut db, jsql)? == 77 + 4 + 77 + 77 + 1 + 77
+
+        // Full scan range + outer clustered join.
+        assert pr_query_int(mut db, "SELECT count(*) FROM wr JOIN probe ON wr.k = probe.k WHERE wr.k BETWEEN 3 AND 41")? == 6
+    }
+}
+
+test "json1 read and modify paths preserve values and restore parent node on error" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/pr_c018", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE jd(id INTEGER PRIMARY KEY, doc TEXT)")?
+        let _ = db.exec("INSERT INTO jd VALUES(1, '{\"a\":[1,2,{\"x\":\"hi\",\"y\":true,\"z\":null,\"n\":3.5}],\"b\":{\"k\":\"v\\\"q\"}}')")?
+
+        assert pr_query_text(mut db, "SELECT json(doc) FROM jd WHERE id = 1")?.view_of()
+            .eq(b"{\"a\":[1,2,{\"x\":\"hi\",\"y\":true,\"z\":null,\"n\":3.5}],\"b\":{\"k\":\"v\\\"q\"}}")
+        assert pr_query_text(mut db, "SELECT json_extract(doc, '$.a[2].x') FROM jd WHERE id = 1")?.view_of().eq(b"hi")
+        assert pr_query_text(mut db, "SELECT json_extract(doc, '$.a[#-1].x') FROM jd WHERE id = 1")?.view_of().eq(b"hi")
+        assert pr_query_text(mut db, "SELECT doc -> '$.a[2].x' FROM jd WHERE id = 1")?.view_of().eq(b"\"hi\"")
+        assert pr_query_text(mut db, "SELECT doc ->> '$.b.k' FROM jd WHERE id = 1")?.view_of().eq(b"v\"q")
+        assert pr_query_int(mut db, "SELECT json_extract(json_set(doc, '$.a[1]', 99, '$.a[#]', 7, '$.b.added', 'ok'), '$.a[3]') FROM jd WHERE id = 1")? == 7
+        assert pr_query_text(mut db, "SELECT json_set('{\"a\":1,\"b\":2}', '$.a', 10, '$.c', 30)")?.view_of().eq(b"{\"a\":10,\"b\":2,\"c\":30}")
+        assert pr_query_text(mut db, "SELECT json_insert('{\"a\":1,\"b\":2}', '$.a', 10, '$.c', 30)")?.view_of().eq(b"{\"a\":1,\"b\":2,\"c\":30}")
+        assert pr_query_text(mut db, "SELECT json_replace('{\"a\":1,\"b\":2}', '$.a', 10, '$.c', 30)")?.view_of().eq(b"{\"a\":10,\"b\":2}")
+        assert pr_query_text(mut db, "SELECT json_remove('{\"a\":[10,20,30],\"b\":2}', '$.a[1]', '$.b')")?.view_of().eq(b"{\"a\":[10,30]}")
+        assert pr_query_text(mut db, "SELECT json_patch('{\"a\":{\"x\":1,\"y\":2}}', '{\"a\":{\"y\":null,\"z\":[1,2]}}')")?.view_of().eq(b"{\"a\":{\"x\":1,\"z\":[1,2]}}")
+
+        // Error during j_modify_at (budget overflow) leaves the parent node's kind intact.
+        let doc = j_parse(b"{\"a\":1,\"b\":2}")?
+        let steps = j_parse_path(b"$.c")?
+        let vid = j_doc_new(mut doc, JKind.True)?
+        doc.budget_bytes = MAX_BUFFERED_RECORD
+        assert match (try j_modify(mut doc, doc.root, steps.view_of(), 0, 0, vid)) {
+            .Err(.ResourceLimit) => true,
+            _ => false,
+        }
+        assert match doc.nodes[doc.root].kind {
+            .Object(members) => members.len() == 2,
+            _ => false,
+        }
+    }
+}
+
+test "operand_budget deduplicates slots across bitset word boundaries in linear time" {
+    let q = empty_query()
+    operand_budget(q, [])?
+
+    let vals: Vec<OwnedVal> = []
+    for _ in 0..250u64 { vals.push(OwnedVal.Int(0)) }
+    let ten: Vec<u8> = Vec.filled(10, 120u8)
+    let slots: [u64; 8] = [0u64, 63u64, 64u64, 65u64, 127u64, 128u64, 129u64, 249u64]
+    for s in slots { vals[s] = OwnedVal.Blob(ten.clone()) }
+    vals[130] = OwnedVal.Text(std.bytes.of_str(""))
+    vals[131] = OwnedVal.Text(std.bytes.of_str("z"))
+
+    // Repeat the 8 non-empty slots 50 times each (plus zero-byte slots) -> 80 distinct bytes.
+    for _ in 0..50u64 {
+        for s in slots {
+            q.operands.push(Operand { node: ExprId { raw: 0 }, slot: ParamId { raw: s.to_u32() } })
+        }
+        q.operands.push(Operand { node: ExprId { raw: 0 }, slot: ParamId { raw: 130 } })
+        q.operands.push(Operand { node: ExprId { raw: 0 }, slot: ParamId { raw: 10 } })
+    }
+    q.lits = Vec.filled(MAX_BUFFERED_RECORD - 80u64, 0u8)
+    operand_budget(q, vals.view_of())?
+
+    // Adding one more 1-byte distinct slot above word 0 exceeds MAX_BUFFERED_RECORD.
+    q.operands.push(Operand { node: ExprId { raw: 0 }, slot: ParamId { raw: 131 } })
+    assert match (try operand_budget(q, vals.view_of())) {
+        .Err(.ResourceLimit) => true,
+        _ => false,
+    }
+
+    // Exact 65-element boundary (slot 64 is index 0 of seen_hi).
+    let q65 = empty_query()
+    let v65: Vec<OwnedVal> = []
+    for _ in 0..64u64 { v65.push(OwnedVal.Null) }
+    v65.push(OwnedVal.Blob(ten.clone()))
+    q65.operands.push(Operand { node: ExprId { raw: 0 }, slot: ParamId { raw: 64 } })
+    q65.operands.push(Operand { node: ExprId { raw: 0 }, slot: ParamId { raw: 64 } })
+    q65.lits = Vec.filled(MAX_BUFFERED_RECORD - 10u64, 0u8)
+    operand_budget(q65, v65.view_of())?
+
+    // Out-of-range slot still fails Corrupt even when repeated earlier slots are valid.
+    let qbad = empty_query()
+    qbad.operands.push(Operand { node: ExprId { raw: 0 }, slot: ParamId { raw: 0 } })
+    qbad.operands.push(Operand { node: ExprId { raw: 0 }, slot: ParamId { raw: 250 } })
+    assert match (try operand_budget(qbad, vals.view_of())) {
+        .Err(.Corrupt) => true,
+        _ => false,
+    }
+}

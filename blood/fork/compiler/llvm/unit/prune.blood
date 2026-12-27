@@ -1,0 +1,278 @@
+/// Target OS constant folding, unreachable-block pruning, and disallowed C-call checks
+/// (`needs_target_prune`, `prune_target_blocks`) for `llvm_unit.blood`.
+namespace compiler;
+
+/// Folds `f`'s OS tests for `target` (`TargetOs`/`TargetLinux`, and a branch or switch on one,
+/// directly or through `==`/`!=` against a constant), empties every block no path from the entry
+/// reaches any more, and refuses a C call that still runs on an OS its `@target` leaves out. A
+/// body stays one target-free receipt: each target cuts its own blocks here, at `Emit`.
+/// Whether `f` tests the OS or calls a `@target` symbol: what `prune_target_blocks` has to cut.
+pub fn needs_target_prune(f: BirFunction) -> bool {
+    if f.target_mask != 255u8 { return true }
+    for b in f.blocks { for inst in b.insts {
+        match inst.op {
+            BirOp.TargetOs { .. } | BirOp.TargetLinux { .. } => return true
+            BirOp.CCall { sig, .. } if sig.target_mask != 255u8 => return true
+            _ => ()
+        }
+    } }
+    false
+}
+
+/// Whether `f` contains any `TargetOs` or `TargetLinux` op.
+priv fn has_target_os_op(f: BirFunction) -> bool {
+    for b in f.blocks { for inst in b.insts {
+        if inst.op is BirOp.TargetOs { .. } | BirOp.TargetLinux { .. } { return true }
+    } }
+    false
+}
+
+/// Which blocks of `f` survive target-OS folding on `on`, without failing on disallowed foreign
+/// calls. Returns `None` when `f` is neither excluded by its own `@target` mask nor contains a
+/// `TargetOs`/`TargetLinux` op (so every block stays as-is with no copy of `f`).
+pub fn target_live_blocks(f: BirFunction, types: Vec<BirTypeNode>, on: LlvmTarget) -> Option<Vec<bool>> {
+    let tag = target_os_tag(on)
+    if ((f.target_mask.to_u64() >> tag.to_u64()) & 1) == 0 {
+        return Option.Some(Vec.filled(f.blocks.len(), false))
+    }
+    if !has_target_os_op(f) { return Option.None }
+    let copy = f.clone()
+    prune_fold_core(mut copy, types, on, false)
+}
+
+/// Shared folding core for `prune_target_blocks` and `target_live_blocks`. Rewrites `TargetOs` /
+/// `TargetLinux` to `on`'s constants, folds branches and switches to jumps to a fixed point, and
+/// returns the live block mask (or `None` when nothing needed folding).
+priv fn prune_fold_core(mut f: BirFunction, types: Vec<BirTypeNode>, on: LlvmTarget, include_ccall: bool) -> Option<Vec<bool>> {
+    let tag = target_os_tag(on)
+    if ((f.target_mask.to_u64() >> tag.to_u64()) & 1) == 0 {
+        return Option.Some(Vec.filled(f.blocks.len(), false))
+    }
+    let linux = tag == 0u8
+    let n_regs = f.reg_types.len()
+    let n_slots = f.slots.len()
+    let nb = f.blocks.len()
+    let any = false
+    for bi in 0..nb { for ii in 0..f.blocks[bi].insts.len() {
+        match f.blocks[bi].insts[ii].op {
+            BirOp.TargetOs { dst } => {
+                any = true
+                let ty_idx = if dst.to_u64() < n_regs { f.reg_types[dst.to_u64()].to_u64() } else { types.len() }
+                if ty_idx < types.len() && types[ty_idx] is BirTypeNode.Enum { def } {
+                    f.blocks[bi].insts[ii].op = BirOp.MakeEnum { dst, enum_hash: def, variant_idx: tag.to_u32(), fields: [] }
+                } else {
+                    f.blocks[bi].insts[ii].op = BirOp.Const { dst, value: BirLiteral.Scalar { scalar: BirScalar.U8, bits: tag.to_u64() } }
+                }
+            }
+            BirOp.TargetLinux { dst } => { any = true; f.blocks[bi].insts[ii].op = BirOp.Const { dst, value: BirLiteral.Bool { value: linux } } }
+            BirOp.CCall { sig, .. } if include_ccall && sig.target_mask != 255u8 => any = true
+            _ => ()
+        }
+    } }
+    if !any { return Option.None }
+    let live: Vec<bool> = prune_live_blocks(f)
+    // What each register is known to be on the target (`val` when `has`), and whether it
+    // holds a signed integer, so no ordered compare reads it unsigned. Reused across rounds.
+    let defs: Vec<u32> = Vec.filled(n_regs, 0u32)
+    let stores: Vec<u32> = Vec.filled(n_slots, 0u32)
+    let stored: Vec<u32> = Vec.filled(n_slots, std.u32.MAX)
+    let other: Vec<bool> = Vec.filled(n_slots, false)
+    let has: Vec<bool> = Vec.filled(n_regs, false)
+    let val: Vec<u64> = Vec.filled(n_regs, 0u64)
+    let signed: Vec<bool> = Vec.filled(n_regs, false)
+    let sc_defs: Vec<u32> = Vec.new()
+    let sc_reads: Vec<u32> = Vec.new()
+    let sc_slots: Vec<u32> = Vec.new()
+    let cands: Vec<(u64, u64, u64)> = []
+    for round in 0..(nb + 1) {
+        if round > 0u64 {
+            for r in 0..n_regs { defs[r] = 0u32; has[r] = false; val[r] = 0u64; signed[r] = false }
+            for s in 0..n_slots { stores[s] = 0u32; stored[s] = std.u32.MAX; other[s] = false }
+            cands.clear()
+        }
+        for bi in 0..nb { if live[bi] {
+            let ni = f.blocks[bi].insts.len()
+            for ii in 0..ni {
+                let op = f.blocks[bi].insts[ii].op
+                let (d0, d1) = op_defs(op)
+                if d0 is Option.Some(value) && value.to_u64() < n_regs {
+                    let du = value.to_u64()
+                    let c = defs[du] + 1u32
+                    defs[du] = c
+                    if c == 1u32 { cands.push((bi, ii, du)) }
+                }
+                if d1 is Option.Some(value) && value.to_u64() < n_regs { defs[value.to_u64()] = defs[value.to_u64()] + 1u32 }
+                match op {
+                    BirOp.StorePlace { place, src } if place.projections.len() == 0 && place.root.to_u64() < n_slots => { stores[place.root.to_u64()] = stores[place.root.to_u64()] + 1u32; stored[place.root.to_u64()] = src }
+                    BirOp.LoadPlace { place, .. } if place.projections.len() == 0 => ()
+                    BirOp.TakeSlot { .. } => ()
+                    BirOp.LendPlace { dst, place } if place.projections.len() == 0 && dst.to_u64() < n_regs && f.reg_types[dst.to_u64()].to_u64() < types.len() && types[f.reg_types[dst.to_u64()].to_u64()] is BirTypeNode.View => ()
+                    _ => if n_slots > 0u64 {
+                        sc_defs.clear(); sc_reads.clear(); sc_slots.clear()
+                        home_push_operands(op, mut sc_defs, mut sc_reads, mut sc_slots)
+                        for s in sc_slots { if s.to_u64() < n_slots { other[s.to_u64()] = true } }
+                    }
+                }
+            }
+        } }
+        // Compact out multi-def registers once before iterating to a fixed point.
+        let keep: u64 = 0u64
+        for ci in 0..cands.len() {
+            let entry = cands[ci]
+            if defs[entry.2] == 1u32 { cands[keep] = entry; keep += 1u64 }
+        }
+        cands.truncate(keep)
+        let grew = true
+        while grew {
+            grew = false
+            let rem: u64 = 0u64
+            for ci in 0..cands.len() {
+                let (bi, ii, d) = cands[ci]
+                let known: Option<(u64, bool)> = prune_fold(f.blocks[bi].insts[ii].op, f, has, val, signed, stores, stored, other)
+                if known is Option.Some((v, s)) { has[d] = true; val[d] = v; signed[d] = s; grew = true }
+                else { cands[rem] = (bi, ii, d); rem += 1u64 }
+            }
+            cands.truncate(rem)
+        }
+        let folded = false
+        for bi in 0..nb {
+            if !live[bi] { continue }
+            match f.blocks[bi].term {
+                BirTerminator.Branch { cond, then_bb, else_bb, .. } if cond.to_u64() < n_regs && has[cond.to_u64()] => {
+                    f.blocks[bi].term = BirTerminator.Jump { target: if val[cond.to_u64()] != 0 { then_bb } else { else_bb } }
+                    folded = true
+                }
+                BirTerminator.Switch { discr, discr_ty, cases, default_bb, .. } if discr.to_u64() < n_regs && has[discr.to_u64()] => {
+                    let v = canonical_scalar_bits(discr_ty, val[discr.to_u64()])
+                    f.blocks[bi].term = BirTerminator.Jump { target: for c in cases { if canonical_scalar_bits(discr_ty, c.case) == v { break c.block } } else { default_bb } }
+                    folded = true
+                }
+                _ => ()
+            }
+        }
+        if !folded { break }
+        live = prune_live_blocks(f)
+    }
+    Option.Some(live)
+}
+
+/// Cuts `f` to what runs on `on`: every `target_os()`/`target_linux()` becomes the target's
+/// constant, branches on what follows from them fold to jumps, and blocks no longer reached are
+/// emptied (their ownership rows too, so no drop of theirs is emitted or counted). A `@target`
+/// foreign call still reached is refused.
+///
+/// A register is known only when it has a single reached definition whose value is determined:
+/// non-float `Const`, fieldless `MakeEnum`, `ExtractEnumTag`, `Copy`, `BoolNot`, an unsigned
+/// widening, and `==`, `!=`, `&`, `|`, `^`, and unsigned `<`, `<=`, `>`, `>=` of known operands;
+/// likewise a whole `LoadPlace`, `TakeSlot`, or `View`-typed `LendPlace` of a `Local`/`Temp` slot
+/// stored whole exactly once with a known value and otherwise only read that way (any other use,
+/// including a non-`View` lend, marks the slot `other` and disqualifies it). Folding a branch can
+/// leave a second definition unreached (`&&`, `||`), so the walk repeats until no branch folds.
+pub fn prune_target_blocks(mut f: BirFunction, types: Vec<BirTypeNode>, on: LlvmTarget, triple: str) fails { BodyGap } {
+    let tag = target_os_tag(on)
+    // A direct Blood reference can still reach this unit. Keep its internal trap body,
+    // but emit no C entry on an OS excluded by @target.
+    let Option.Some(live) = prune_fold_core(mut f, types, on, true) else { return }
+    let nb = f.blocks.len()
+    for bi in 0..nb {
+        if live[bi] {
+            for inst in f.blocks[bi].insts {
+                if inst.op is BirOp.CCall { sig, .. } && ((sig.target_mask.to_u64() >> tag.to_u64()) & 1) == 0 {
+                    fail BodyGap { reason: "foreign symbol '${sig.symbol}' is @target(os = ${target_os_mask_text(sig.target_mask)}) and reachable on $triple" }
+                }
+            }
+        }
+    }
+    prune_cut_blocks(mut f, live)
+}
+
+/// Empties every block `live` leaves out into a trap, with its ownership rows.
+priv fn prune_cut_blocks(mut f: BirFunction, live: Vec<bool>) {
+    let nb = f.blocks.len()
+    for bi in 0..nb {
+        if !live[bi] {
+            f.blocks[bi].insts = []
+            // A cut `requires` trap stays: `checks_requires` reads the caller-site blame ABI off it,
+            // which every caller (built before this cut) already passes.
+            if !(f.blocks[bi].term is BirTerminator.Trap { kind: BirTrapKind.RequiresViolation, .. }) {
+                f.blocks[bi].term = BirTerminator.Trap { kind: BirTrapKind.AssertionFailed, origin: Option.None }
+            }
+        }
+    }
+    // An emptied block keeps no ownership row: a drop on entry or after an instruction it no longer
+    // has would be emitted into its trap and counted against the registers homing reads.
+    if f.counted is Option.Some {
+        let own: FnOwnership = match move f.counted { Option.Some { value } => value, Option.None => FnOwnership { regs: [], slots: [], blocks: [] } }
+        for bi in 0..own.blocks.len() {
+            if bi < nb && !live[bi] { own.blocks[bi].dead_on_entry = []; own.blocks[bi].insts = [] }
+        }
+        f.counted = Option.Some { value: own }
+    }
+}
+
+priv fn prune_known(has: Vec<bool>, r: u32) -> bool { r.to_u64() < has.len() && has[r.to_u64()] }
+
+priv fn prune_bit(c: bool) -> Option<(u64, bool)> { Option.Some((if c { 1u64 } else { 0u64 }, false)) }
+
+/// The blocks of `f` its entry reaches through the current terminators.
+priv fn prune_live_blocks(f: BirFunction) -> Vec<bool> {
+    let live: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    let work: Vec<u64> = if f.blocks.len() > 0 { [0u64] } else { [] }
+    while work.len() > 0 {
+        let b = work.pop() ?? break
+        if b >= f.blocks.len() || live[b] { continue }
+        live[b] = true
+        for s in successors(f.blocks[b].term) { work.push(s.to_u64()) }
+    }
+    live
+}
+
+/// What `op`'s one definition is known to be from its known operands: `(bits, signed)`.
+priv fn prune_fold(op: BirOp, f: BirFunction, has: Vec<bool>, val: Vec<u64>, signed: Vec<bool>, stores: Vec<u32>, stored: Vec<u32>, other: Vec<bool>) -> Option<(u64, bool)> {
+    match op {
+        BirOp.Const { value: BirLiteral.Bool { value }, .. } => Option.Some((if value { 1u64 } else { 0u64 }, false))
+        BirOp.Const { value: BirLiteral.Scalar { scalar, bits }, .. } => if is_float(scalar) { Option.None } else { Option.Some((canonical_scalar_bits(scalar, bits), is_signed_int(scalar))) }
+        BirOp.MakeEnum { variant_idx, fields, .. } if fields.len() == 0 => Option.Some((variant_idx.to_u64(), false))
+        BirOp.ExtractEnumTag { src, .. } => if prune_known(has, src) { Option.Some((val[src.to_u64()], false)) } else { Option.None }
+        BirOp.Copy { src, .. } => if prune_known(has, src) { Option.Some((val[src.to_u64()], signed[src.to_u64()])) } else { Option.None }
+        BirOp.Unary { op: BirUnaryOp.BoolNot, src, .. } => if prune_known(has, src) { Option.Some((if val[src.to_u64()] != 0 { 0u64 } else { 1u64 }, false)) } else { Option.None }
+        BirOp.Cast { kind: BirCastKind.IntExtendUnsigned, src, .. } => if prune_known(has, src) && !signed[src.to_u64()] { Option.Some((val[src.to_u64()], false)) } else { Option.None }
+        BirOp.Binary { op: bin, lhs, rhs, .. } => {
+            if !prune_known(has, lhs) || !prune_known(has, rhs) { return Option.None }
+            let (a, b) = (val[lhs.to_u64()], val[rhs.to_u64()])
+            let ordered = !signed[lhs.to_u64()] && !signed[rhs.to_u64()]
+            match bin {
+                BirBinOp.Eq => prune_bit(a == b)
+                BirBinOp.Ne => prune_bit(a != b)
+                BirBinOp.Lt => if ordered { prune_bit(a < b) } else { Option.None }
+                BirBinOp.Le => if ordered { prune_bit(a <= b) } else { Option.None }
+                BirBinOp.Gt => if ordered { prune_bit(a > b) } else { Option.None }
+                BirBinOp.Ge => if ordered { prune_bit(a >= b) } else { Option.None }
+                BirBinOp.BitAnd => Option.Some((a & b, signed[lhs.to_u64()]))
+                BirBinOp.BitOr => Option.Some((a | b, signed[lhs.to_u64()]))
+                BirBinOp.BitXor => Option.Some((a ^ b, signed[lhs.to_u64()]))
+                _ => Option.None
+            }
+        }
+        // A local or temp slot stored once, whole, and otherwise only read/taken whole holds that
+        // one value at every load/take/view-lend: definite initialization puts the one store before each.
+        BirOp.LoadPlace { place, .. } | BirOp.LendPlace { place, .. } if place.projections.len() == 0 => {
+            let s = place.root.to_u64()
+            if s >= stores.len() || stores[s] != 1u32 || other[s] || !(f.slots[s].kind is BirSlotKind.Local || f.slots[s].kind is BirSlotKind.Temp) || !prune_known(has, stored[s]) { return Option.None }
+            Option.Some((val[stored[s].to_u64()], signed[stored[s].to_u64()]))
+        }
+        BirOp.TakeSlot { slot, .. } => {
+            let s = slot.to_u64()
+            if s >= stores.len() || stores[s] != 1u32 || other[s] || !(f.slots[s].kind is BirSlotKind.Local || f.slots[s].kind is BirSlotKind.Temp) || !prune_known(has, stored[s]) { return Option.None }
+            Option.Some((val[stored[s].to_u64()], signed[stored[s].to_u64()]))
+        }
+        _ => Option.None
+    }
+}
+
+priv fn target_os_mask_text(mask: u8) -> str {
+    let names = ["\"linux\"", "\"macos\"", "\"windows\"", "\"wasm\""]
+    let out: Vec<str> = []
+    for i in 0..4 { if ((mask.to_u64() >> i) & 1) != 0 { out.push(names[i].clone()) } }
+    std.text.join(out, ", os = ")
+}

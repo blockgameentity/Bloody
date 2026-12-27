@@ -1,0 +1,823 @@
+/// Reading a file: one `open` or `DirFd.open_file_at`, a single 64 KiB `read_from_fd` on warm
+/// worker buffers (zero `memset`, zero trailing `read() -> 0` syscall for files `< 64 KiB`), or
+/// an 8 KiB head probe on cold `< 64 KiB` buffers, then either the rest of a medium file (`< HUGE`)
+/// or an owned descriptor to stream / fan out past `HUGE`.
+namespace bgrep
+
+/// The 8 KiB head boundary used on cold `< 64 KiB` caller buffers and `read_lean_step` tests.
+pub const HEAD_MAX: u64 = 8192
+/// Files at or above this size (2 MiB) stream or fan out across parallel `pread` workers.
+pub const HUGE: u64 = 2097152
+
+/// Largest walked file one worker buffers whole before switching to chunked streaming: a walk
+/// reads `workers` files at once, so buffering each up to `HUGE` multiplied one worker's read size
+/// by the worker count (`~2 MiB x 8` on a kernel tree). At `CHUNK` (256 KiB) the per-worker read
+/// buffer stays one streaming block and bigger files stream through the same `huge_search_serial`
+/// path that already handles every file over `HUGE`. Explicit CLI roots keep `HUGE`.
+pub const WALKED_WHOLE_MAX: u64 = 262144
+/// The serial streaming block (256 KiB): stays resident in per-core L2 cache across NUL/match passes with flat RSS.
+pub const CHUNK: u64 = 262144
+/// The warm single-read block (64 KiB), matching ripgrep's binary-detection buffer.
+pub const READ_BLOCK: u64 = 65536
+/// ripgrep's initial read length when checking a streamed file for a byte-order mark before
+/// filling its 64 KiB buffer. Complete lines ending here are searched before any later NUL.
+pub const BOM_PEEK: u64 = 3
+
+/// Where ripgrep's read buffer (grep-searcher `LineBuffer`) starts when the byte at `at` is read
+/// into it: the lines before that start are searched as text, and the whole buffer that receives
+/// the byte is NUL-checked before any of it is searched. The first read returns only the 3 bytes
+/// of the BOM peek; each fill then reads into the free space until the new bytes end a line,
+/// tripling a full buffer (`READ_BLOCK` at first), and a searched buffer rolls to its last line
+/// end. `peek` is false when a stripped byte-order mark already took that first read. `data`
+/// holds at least the bytes before `at`. `-A`/`-B`/`-C` keep lines across a roll, which this
+/// does not model.
+pub fn read_window_start(data: [u8], at: u64, peek: bool) -> u64 {
+    let cap: u64 = READ_BLOCK
+    let start: u64 = 0
+    let end: u64 = 0
+    let first: bool = peek
+    loop {
+        if end - start == cap { cap = cap * 3 }
+        let next: u64 = if first { BOM_PEEK } else { start + cap }
+        first = false
+        if next > at { return start }
+        let lt: u64 = last_line_end(data[0..next], end)
+        end = next
+        if lt > 0 { start = lt }
+    }
+}
+
+
+/// Whether reading scans decoded bytes for NUL (`Check`) or allows binary bytes (`Allow`, `-a`).
+@derive(Copy)
+pub enum BinaryScan { Check, Allow }
+
+/// File-reading policy: binary NUL detection paired with `-E`/`--encoding` transcoding mode.
+@derive(Copy)
+pub struct ReadPolicy {
+    pub binary: BinaryScan = .Check,
+    pub encoding: Encoding = .Auto,
+    pub known_size: Option<u64> = .None,
+    /// Applies only to non-transcoded reads (transcoded reads always check `stat_reg_cached`, so non-regular fds take `Load.Huge`).
+    pub expect_reg: bool = false,
+}
+
+/// Detected Unicode byte-order mark or active streaming byte-encoding decoder.
+@derive(Copy)
+pub enum BomKind { None, Utf8, Utf8Strict, Utf16Le, Utf16Be, Latin1, Windows1252 }
+
+/// Streaming decoder carryover across raw UTF-16 / strict UTF-8 read boundaries.
+@derive(Copy)
+pub struct Utf16State {
+    pub be: bool,
+    pub has_odd: bool,
+    pub odd: u8,
+    pub pending_hi: u16,
+    pub u8_len: u8 = 0u8,
+    pub u8_b0: u8 = 0u8,
+    pub u8_b1: u8 = 0u8,
+    pub u8_b2: u8 = 0u8,
+}
+
+pub fn Utf16State.new(be: bool) -> Utf16State {
+    Utf16State { be, has_odd: false, odd: 0u8, pending_hi: 0u16 }
+}
+
+/// Single-compare fast-path BOM sniff (`FF FE` UTF-16LE, `FE FF` UTF-16BE, `EF BB BF` UTF-8).
+@inline
+pub fn detect_bom(data: [u8]) -> BomKind {
+    if data.len < 2 || data[0] < 0xEFu8 { return .None }
+    let b0: u8 = data[0]
+    let b1: u8 = data[1]
+    if b0 == 0xFFu8 && b1 == 0xFEu8 { return .Utf16Le }
+    if b0 == 0xFEu8 && b1 == 0xFFu8 { return .Utf16Be }
+    if b0 == 0xEFu8 && b1 == 0xBBu8 && data.len >= 3 && data[2] == 0xBFu8 { return .Utf8 }
+    .None
+}
+
+@inline
+priv fn push_utf8_fffd(mut dst: std.bytes.Bytes) {
+    dst.push_byte(0xEFu8)
+    dst.push_byte(0xBFu8)
+    dst.push_byte(0xBDu8)
+}
+
+/// WHATWG Windows-1252 mapping for bytes `0x80..=0x9F` (undefined C1 slots pass through unchanged).
+pub const WIN1252_C1: [u32; 32] = [
+    0x20ACu32, 0x0081u32, 0x201Au32, 0x0192u32, 0x201Eu32, 0x2026u32, 0x2020u32, 0x2021u32,
+    0x02C6u32, 0x2030u32, 0x0160u32, 0x2039u32, 0x0152u32, 0x008Du32, 0x017Du32, 0x008Fu32,
+    0x0090u32, 0x2018u32, 0x2019u32, 0x201Cu32, 0x201Du32, 0x2022u32, 0x2013u32, 0x2014u32,
+    0x02DCu32, 0x2122u32, 0x0161u32, 0x203Au32, 0x0153u32, 0x009Du32, 0x017Eu32, 0x0178u32,
+]
+
+/// Transcodes Windows-1252 / CP1252 bytes into UTF-8 appended to `dst` (fast memcpy for ASCII).
+pub fn transcode_win1252_chunk(src: [u8], mut dst: std.bytes.Bytes) {
+    if src.len == 0 { return }
+    if std.bytes.is_ascii(src) {
+        dst.push_bytes(src)
+        return
+    }
+    dst.reserve(src.len + (src.len / 4) + 8)
+    let run_start: u64 = 0
+    for i in 0..src.len {
+        let b: u8 = src[i]
+        if b >= 0x80u8 {
+            if i > run_start { dst.push_bytes(src[run_start..i]) }
+            let cp = if b < 0xA0u8 { WIN1252_C1[(b - 0x80u8).to_u64()] } else { b.to_u32() }
+            let _ = dst.push_scalar(cp)
+            run_start = i + 1
+        }
+    }
+    if run_start < src.len { dst.push_bytes(src[run_start..src.len]) }
+}
+
+/// Transcodes a single-byte encoding (`Latin1` or `Windows1252`) chunk into UTF-8.
+/// Matches WHATWG / `encoding_rs` / `rg`, where `latin1` / `iso-8859-1` aliases `windows-1252`.
+pub fn transcode_byte_enc_chunk(_bom: BomKind, src: [u8], mut dst: std.bytes.Bytes) {
+    transcode_win1252_chunk(src, mut dst)
+}
+
+@inline
+priv fn utf8_lead_info(b: u8) -> (u8, u8, u8) {
+    if b >= 0xC2u8 && b <= 0xDFu8 { return (2u8, 0x80u8, 0xBFu8) }
+    if b == 0xE0u8 { return (3u8, 0xA0u8, 0xBFu8) }
+    if (b >= 0xE1u8 && b <= 0xECu8) || (b >= 0xEEu8 && b <= 0xEFu8) { return (3u8, 0x80u8, 0xBFu8) }
+    if b == 0xEDu8 { return (3u8, 0x80u8, 0x9Fu8) }
+    if b == 0xF0u8 { return (4u8, 0x90u8, 0xBFu8) }
+    if b >= 0xF1u8 && b <= 0xF3u8 { return (4u8, 0x80u8, 0xBFu8) }
+    if b == 0xF4u8 { return (4u8, 0x80u8, 0x8Fu8) }
+    (0u8, 0u8, 0u8)
+}
+
+priv fn save_utf8_pending(mut st: Utf16State, data: [u8], from: u64) {
+    let rem: u64 = data.len - from
+    st.u8_len = rem.to_u8()
+    st.u8_b0 = if rem >= 1 { data[from] } else { 0u8 }
+    st.u8_b1 = if rem >= 2 { data[from + 1] } else { 0u8 }
+    st.u8_b2 = if rem >= 3 { data[from + 2] } else { 0u8 }
+}
+
+priv fn transcode_utf8_strict_body(data: [u8], eof: bool, mut st: Utf16State, mut dst: std.bytes.Bytes) {
+    let n: u64 = data.len
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = data[i]
+        if b < 0x80u8 {
+            let run: u64 = i
+            i += 1
+            while i < n && data[i] < 0x80u8 { i += 1 }
+            dst.push_bytes(data[run..i])
+            continue
+        }
+        let (need, lo2, hi2) = utf8_lead_info(b)
+        if need == 0u8 {
+            push_utf8_fffd(mut dst)
+            i += 1
+            continue
+        }
+        if i + 1 >= n {
+            if !eof { save_utf8_pending(mut st, data, i); return }
+            push_utf8_fffd(mut dst)
+            break
+        }
+        let b1: u8 = data[i + 1]
+        if b1 < lo2 || b1 > hi2 {
+            push_utf8_fffd(mut dst)
+            i += 1
+            continue
+        }
+        if need == 2u8 {
+            dst.push_bytes(data[i..i + 2])
+            i += 2
+            continue
+        }
+        if i + 2 >= n {
+            if !eof { save_utf8_pending(mut st, data, i); return }
+            push_utf8_fffd(mut dst)
+            break
+        }
+        let b2: u8 = data[i + 2]
+        if b2 < 0x80u8 || b2 > 0xBFu8 {
+            push_utf8_fffd(mut dst)
+            i += 2
+            continue
+        }
+        if need == 3u8 {
+            dst.push_bytes(data[i..i + 3])
+            i += 3
+            continue
+        }
+        if i + 3 >= n {
+            if !eof { save_utf8_pending(mut st, data, i); return }
+            push_utf8_fffd(mut dst)
+            break
+        }
+        let b3: u8 = data[i + 3]
+        if b3 < 0x80u8 || b3 > 0xBFu8 {
+            push_utf8_fffd(mut dst)
+            i += 3
+            continue
+        }
+        dst.push_bytes(data[i..i + 4])
+        i += 4
+    }
+}
+
+/// Transcodes explicit `-E utf-8` bytes into valid UTF-8, replacing maximal ill-formed subparts
+/// with `U+FFFD` (`\xef\xbf\xbd`) matching WHATWG / `encoding_rs::UTF_8` / `rg -E utf-8`.
+pub fn transcode_utf8_strict_chunk(mut st: Utf16State, src: [u8], eof: bool, mut dst: std.bytes.Bytes) {
+    if st.u8_len == 0u8 {
+        if src.len == 0 { return }
+        if std.bytes.is_valid_utf8(src) {
+            dst.push_bytes(src)
+            return
+        }
+        dst.reserve(src.len + 16)
+        transcode_utf8_strict_body(src, eof, mut st, mut dst)
+        return
+    }
+    let pend: u64 = st.u8_len.to_u64()
+    if src.len == 0 {
+        if eof {
+            push_utf8_fffd(mut dst)
+            st.u8_len = 0u8
+        }
+        return
+    }
+    let joined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pend + src.len)
+    if pend >= 1 { joined.push_byte(st.u8_b0) }
+    if pend >= 2 { joined.push_byte(st.u8_b1) }
+    if pend >= 3 { joined.push_byte(st.u8_b2) }
+    st.u8_len = 0u8
+    joined.push_bytes(src)
+    dst.reserve(joined.len() + 16)
+    transcode_utf8_strict_body(joined.view_of(), eof, mut st, mut dst)
+}
+
+@inline
+priv fn push_utf16_unit(mut st: Utf16State, u: u16, mut dst: std.bytes.Bytes) {
+    if st.pending_hi != 0u16 {
+        if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            let cp: u32 = 0x10000u32 + ((st.pending_hi - 0xD800u16).to_u32() << 10u32) + (u - 0xDC00u16).to_u32()
+            st.pending_hi = 0u16
+            dst.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+            dst.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+            dst.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            dst.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+            return
+        }
+        push_utf8_fffd(mut dst)
+        st.pending_hi = 0u16
+    }
+    if u < 0x80u16 {
+        dst.push_byte(u.to_u8())
+    } else if u < 0x800u16 {
+        dst.push_byte((0xC0u16 | (u >> 6u16)).to_u8())
+        dst.push_byte((0x80u16 | (u & 0x3Fu16)).to_u8())
+    } else if u >= 0xD800u16 && u <= 0xDBFFu16 {
+        st.pending_hi = u
+    } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+        push_utf8_fffd(mut dst)
+    } else {
+        dst.push_byte((0xE0u16 | (u >> 12u16)).to_u8())
+        dst.push_byte((0x80u16 | ((u >> 6u16) & 0x3Fu16)).to_u8())
+        dst.push_byte((0x80u16 | (u & 0x3Fu16)).to_u8())
+    }
+}
+
+/// Transcodes raw UTF-16LE/BE bytes `src` into UTF-8 appended to `dst`, preserving odd bytes and
+/// unpaired high surrogates in `st` across chunk boundaries (`U+FFFD` on invalid units or odd EOF).
+pub fn transcode_utf16_chunk(mut st: Utf16State, src: [u8], eof: bool, mut dst: std.bytes.Bytes) {
+    dst.reserve((src.len / 2) + 8)
+    let i: u64 = 0
+    if st.has_odd && src.len > 0 {
+        let a: u16 = st.odd.to_u16()
+        let b: u16 = src[0].to_u16()
+        st.has_odd = false
+        push_utf16_unit(mut st, if st.be { (a << 8u16) | b } else { a | (b << 8u16) }, mut dst)
+        i = 1
+    }
+    let lim: u64 = if src.len > i { src.len - 1 } else { 0 }
+    let lo_off: u64 = if st.be { 1 } else { 0 }
+    let hi_off: u64 = if st.be { 0 } else { 1 }
+    while i < lim {
+        let lo: u8 = src[i + lo_off]
+        let hi: u8 = src[i + hi_off]
+        if st.pending_hi == 0u16 && hi == 0u8 && lo < 128u8 {
+            dst.push_byte(lo)
+        } else {
+            push_utf16_unit(mut st, lo.to_u16() | (hi.to_u16() << 8u16), mut dst)
+        }
+        i += 2
+    }
+    if i < src.len { st.has_odd = true; st.odd = src[i] }
+    if eof {
+        if st.pending_hi != 0u16 { push_utf8_fffd(mut dst); st.pending_hi = 0u16 }
+        if st.has_odd { push_utf8_fffd(mut dst); st.has_odd = false }
+    }
+}
+
+@inline
+priv fn is_utf16_bom(b: BomKind) -> bool { (b is .Utf16Le) || (b is .Utf16Be) }
+
+@inline
+priv fn is_byte_enc_bom(b: BomKind) -> bool { (b is .Latin1) || (b is .Windows1252) }
+
+@inline
+priv fn is_utf8_strict_bom(b: BomKind) -> bool { b is .Utf8Strict }
+
+/// Unified streaming decoder from raw descriptor bytes into UTF-8 (`None`/`Utf8` passthrough,
+/// `Utf8Strict` WHATWG replacement, `Utf16Le`/`Utf16Be`, and `Latin1`/`Windows1252`).
+@derive(Copy)
+pub struct Transcoder {
+    pub bom: BomKind = .None,
+    pub st: Utf16State,
+    /// Decoded bytes returned by the initial BOM probe, zero when a BOM consumed it.
+    pub peek_len: u64 = BOM_PEEK,
+}
+
+pub fn Transcoder.passthrough() -> Transcoder {
+    Transcoder { bom: .None, st: Utf16State.new(false) }
+}
+
+pub fn Transcoder.from_bom(bom: BomKind) -> Transcoder {
+    Transcoder { bom, st: Utf16State.new(bom is .Utf16Be), peek_len: if bom is .Utf8 { 0 } else { BOM_PEEK } }
+}
+
+/// Resolves BOM skip length and active `BomKind` for `enc` against the file head `data`.
+/// Whenever `enc` is not `.None`, a UTF-16 BOM (`FF FE` / `FE FF`) always overrides `-E`
+/// (matching ripgrep / `encoding_rs_io` BOM precedence), while UTF-8 BOM (`EF BB BF`) strips
+/// 3 bytes for `Auto`, `Utf8`, `Latin1`, and `Windows1252`.
+pub fn resolve_head_encoding(enc: Encoding, data: [u8]) -> (BomKind, u64) {
+    if enc is .None { return (.None, 0) }
+    let bom: BomKind = detect_bom(data)
+    if (bom is .Utf16Le) || (bom is .Utf16Be) { return (bom, 2) }
+    match enc {
+        .None => (.None, 0),
+        .Auto => if bom is .Utf8 { (.Utf8, 3) } else { (.None, 0) },
+        .Utf8 => if bom is .Utf8 { (.Utf8Strict, 3) } else { (.Utf8Strict, 0) },
+        .Utf16 => (.Utf16Le, 0),
+        .Utf16Le => (.Utf16Le, 0),
+        .Utf16Be => (.Utf16Be, 0),
+        .Latin1 => if bom is .Utf8 { (.Latin1, 3) } else { (.Latin1, 0) },
+        .Windows1252 => if bom is .Utf8 { (.Windows1252, 3) } else { (.Windows1252, 0) },
+    }
+}
+
+pub fn Transcoder.sniff(enc: Encoding, data: [u8]) -> (Transcoder, u64) {
+    let (bom, skip) = resolve_head_encoding(enc, data)
+    (Transcoder.from_bom(bom), skip)
+}
+
+@inline
+pub fn Transcoder.needs_decode(tc: Transcoder) -> bool {
+    is_utf16_bom(tc.bom) || is_byte_enc_bom(tc.bom) || is_utf8_strict_bom(tc.bom)
+}
+
+pub fn Transcoder.decode_chunk(mut tc: Transcoder, src: [u8], eof: bool, mut dst: std.bytes.Bytes) {
+    if is_utf16_bom(tc.bom) {
+        transcode_utf16_chunk(mut tc.st, src, eof, mut dst)
+    } else if is_utf8_strict_bom(tc.bom) {
+        transcode_utf8_strict_chunk(mut tc.st, src, eof, mut dst)
+    } else if is_byte_enc_bom(tc.bom) {
+        if src.len > 0 { transcode_byte_enc_chunk(tc.bom, src, mut dst) }
+    } else if src.len > 0 {
+        dst.push_bytes(src)
+    }
+}
+
+/// Decode the first raw read into an empty buffer. A multibyte character can expand the
+/// three-byte probe or straddle its end, so record the output length before decoding the rest.
+priv fn decode_head(mut tc: Transcoder, src: [u8], skip: u64, eof: bool, mut dst: std.bytes.Bytes) {
+    if skip > 0 {
+        tc.peek_len = 0
+        tc.decode_chunk(src[skip..src.len], eof, mut dst)
+        return
+    }
+    let end: u64 = std.num.min(BOM_PEEK, src.len)
+    tc.decode_chunk(src[0..end], eof && end == src.len, mut dst)
+    tc.peek_len = dst.len()
+    if end < src.len { tc.decode_chunk(src[end..src.len], eof, mut dst) }
+}
+
+/// Reads up to `step` bytes from `fd` and appends decoded UTF-8 to `dst`; returns `true` at EOF.
+pub fn Transcoder.read_decoded(
+    mut tc: Transcoder, fd: std.os.Fd, step: u64,
+    mut raw: std.bytes.Bytes, mut dst: std.bytes.Bytes,
+) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    if !tc.needs_decode() {
+        return read_append(fd, mut dst, step, step)? == 0
+    }
+    raw.clear()
+    let got: u64 = read_append(fd, mut raw, step, step)?
+    if got == 0 {
+        tc.decode_chunk(raw.view_of(), true, mut dst)
+        return true
+    }
+    tc.decode_chunk(raw.view_of(), false, mut dst)
+    false
+}
+
+/// What opening a file answered: a binary file (first NUL offset), a whole file in the buffer, an
+/// owned linear descriptor to stream (`Huge` or `HugeBom`), or the `errno` to report.
+pub linear enum Load {
+    Binary { at: u64, stream: bool = false, peek_len: u64 = BOM_PEEK },
+    Whole,
+    Huge { fd: std.os.Fd, size: u64 },
+    HugeBom { fd: std.os.Fd, size: u64, tc: Transcoder },
+    Failed { code: i32 },
+}
+
+pub fn read_policy(opts: Options) -> ReadPolicy {
+    ReadPolicy {
+        binary: if opts.text { .Allow } else { .Check },
+        encoding: opts.encoding,
+    }
+}
+
+/// Reads `path` into `into` in one 64 KiB `read()` syscall when `into` is pre-warmed (`>= 64 KiB`),
+/// or probes `HEAD_MAX` (8 KiB) first on cold `< 64 KiB` buffers.
+pub fn read_lean(path: [u8], mut into: std.bytes.Bytes, policy: ReadPolicy) -> Load needs { std.os.Libc } {
+    let step: u64 = if into.cap() >= READ_BLOCK { READ_BLOCK } else { HEAD_MAX }
+    read_lean_step(path, mut into, step, policy)
+}
+
+/// Zero-copy `DirFd`-relative `read_lean` directly out of NUL-terminated `names[off..off + len]`.
+pub fn read_lean_in_dir(dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64, mut into: std.bytes.Bytes, policy: ReadPolicy) -> Load needs { std.os.Libc } {
+    into.clear()
+    let opened: Result<std.os.Fd, i32> = try { .Ok(dir.open_file_at_in(names, off, len)?) } catch { std.os.Errno { code } => .Err(code) }
+    match move opened {
+        .Err(code) => Load.Failed { code },
+        .Ok(fd) => read_lean_fd64(move fd, mut into, policy, WALKED_WHOLE_MAX),
+    }
+}
+
+/// `read_lean` with an explicit per-call cap during the 8 KiB head loop (for short-read tests).
+pub fn read_lean_step(path: [u8], mut into: std.bytes.Bytes, head_step: u64, policy: ReadPolicy) -> Load needs { std.os.Libc } {
+    into.clear()
+    let opened: Result<std.os.Fd, i32> = try { .Ok(open_read_bytes(path)?) } catch { std.os.Errno { code } => .Err(code) }
+    match move opened {
+        .Err(code) => Load.Failed { code },
+        .Ok(fd) => read_lean_fd(move fd, mut into, head_step, HUGE, policy),
+    }
+}
+
+/// Returns `(is_regular, size)` from a single `fstat(2)` call (`S_IFREG`).
+priv fn fd_stat_reg(fd: std.os.Fd) -> (bool, u64) needs { std.os.Libc } {
+    try {
+        let st: std.sys.CStat = fd.fstat()?
+        if (std.sys.stat_mode(st) & 0xF000u16) == 0x8000u16 {
+            let sz: i64 = std.sys.stat_size(st)
+            (true, if sz > 0 { sz.to_u64() } else { 0u64 })
+        } else {
+            (false, 0u64)
+        }
+    } catch { std.os.Errno { .. } => (false, 0u64) }
+}
+
+priv fn stat_reg_cached(fd: std.os.Fd, mut cached: Option<(bool, u64)>) -> (bool, u64) needs { std.os.Libc } {
+    match cached {
+        .Some(v) => v,
+        .None => {
+            let v: (bool, u64) = fd_stat_reg(fd)
+            cached = .Some(v)
+            v
+        },
+    }
+}
+
+/// Reads and transcodes a regular file whose initial raw chunk sits in `raw` through `tc`.
+/// The caller (`read_lean_fd_body`) has already verified `fd` is regular via `stat_reg_cached`.
+priv fn finish_read_transcoded_fd(
+    move fd: std.os.Fd, mut tc: Transcoder, bom_skip: u64, known: u64,
+    mut raw: std.bytes.Bytes, mut into: std.bytes.Bytes, check_binary: bool, whole_max: u64,
+) -> Load needs { std.os.Libc } {
+    let binary_at: Option<u64> = .None
+    let binary_stream: bool = false
+    let is_huge: bool = false
+    let huge_raw_min: u64 = if is_utf16_bom(tc.bom) { whole_max * 2 } else { whole_max }
+    into.clear()
+    let failed: Option<i32> = try {
+        let first_eof: bool = known > 0 && raw.len() == known
+        let rv0: [u8] = raw.view_of()
+        let head_hi: u64 = if rv0.len <= HEAD_MAX { rv0.len } else { HEAD_MAX }
+        let head_eof: bool = first_eof && head_hi == rv0.len
+        decode_head(mut tc, rv0[0..head_hi], bom_skip, head_eof, mut into)
+        if check_binary && into.len() > 0 {
+            let nul: u64 = find_nul_range(into.view_of(), 0, into.len())
+            if nul < into.len() { binary_at = .Some(nul) }
+        }
+        if rv0.len > head_hi && (binary_at is .None) {
+            let prev0: u64 = into.len()
+            tc.decode_chunk(rv0[head_hi..rv0.len], first_eof, mut into)
+            if check_binary && into.len() > prev0 {
+                let nul: u64 = find_nul_range(into.view_of(), prev0, into.len())
+                if nul < into.len() {
+                    binary_at = .Some(nul)
+                    binary_stream = true
+                }
+            }
+        }
+        if !first_eof && (binary_at is .None) {
+            if known >= huge_raw_min {
+                is_huge = true
+            } else {
+                loop {
+                    raw.clear()
+                    let more: u64 = raw.read_from_fd(fd, READ_BLOCK)?
+                    let prev_out: u64 = into.len()
+                    if more == 0 {
+                        tc.decode_chunk(raw.view_of(), true, mut into)
+                        break
+                    }
+                    tc.decode_chunk(raw.view_of(), false, mut into)
+                    if check_binary {
+                        let nul: u64 = find_nul_range(into.view_of(), prev_out, into.len())
+                        if nul < into.len() {
+                            binary_at = .Some(nul)
+                            binary_stream = true
+                            break
+                        }
+                    }
+                    if into.len() >= whole_max { is_huge = true; break }
+                }
+            }
+        }
+        .None
+    } catch { std.os.Errno { code } => .Some(code) }
+    match failed {
+        .Some(code) => { into.clear(); std.os.close_quiet(move fd); Load.Failed { code } },
+        .None => match binary_at {
+            .Some(at) => {
+                std.os.close_quiet(move fd)
+                Load.Binary { at, stream: binary_stream, peek_len: tc.peek_len }
+            },
+            .None => if is_huge { Load.HugeBom { fd, size: 0, tc } } else { std.os.close_quiet(move fd); Load.Whole },
+        },
+    }
+}
+
+/// Whether `data` is an incomplete 1–2 byte prefix of a UTF-8 or UTF-16 BOM (`EF`, `EF BB`, `FE`, `FF`).
+@inline
+priv fn has_partial_bom(enc: Encoding, data: [u8]) -> bool {
+    if (enc is .None) || data.len >= 3 { return false }
+    if data.len == 1 {
+        let b0: u8 = data[0]
+        return b0 == 0xEFu8 || b0 == 0xFEu8 || b0 == 0xFFu8
+    }
+    data.len == 2 && data[0] == 0xEFu8 && data[1] == 0xBBu8
+}
+
+priv fn sniff_head_encoding(enc: Encoding, mut into: std.bytes.Bytes, mut raw_enc: std.bytes.Bytes) -> (Transcoder, u64) {
+    if enc is .Auto {
+        if into.len() < 2 || into.view_of()[0] < 0xEFu8 { return (Transcoder.passthrough(), 0) }
+    } else if enc is .None {
+        return (Transcoder.passthrough(), 0)
+    }
+    let (tc, skip) = Transcoder.sniff(enc, into.view_of())
+    if tc.needs_decode() {
+        let cap: u64 = if into.len() > READ_BLOCK { into.len() } else { READ_BLOCK }
+        raw_enc = std.bytes.Bytes.with_capacity(cap)
+        raw_enc.push_bytes(into.view_of())
+        into.clear()
+    } else if tc.bom is .Utf8 {
+        into.consume(3)
+    }
+    (tc, skip)
+}
+
+/// Fast 64 KiB+ reader reusing warmed `into` capacity (`cap >= READ_BLOCK`) across files.
+pub fn read_lean_fd64(move fd: std.os.Fd, mut into: std.bytes.Bytes, policy: ReadPolicy, whole_max: u64) -> Load needs { std.os.Libc } {
+    if into.cap() < READ_BLOCK { into = std.bytes.Bytes.with_capacity(READ_BLOCK) } else { into.clear() }
+    read_lean_fd(move fd, mut into, READ_BLOCK, whole_max, policy)
+}
+
+/// Continues reading an already-opened descriptor whose initial `first_got` bytes (`init_cap`
+/// buffer capacity) are already stored in `into`, avoiding a close/reopen/reread when the single-read
+/// fast path hits a full buffer or a potential BOM byte.
+pub fn read_lean_fd_from_head(move fd: std.os.Fd, mut into: std.bytes.Bytes, init_cap: u64, first_got: u64, init_eof: bool, whole_max: u64, policy: ReadPolicy) -> Load needs { std.os.Libc } {
+    read_lean_fd_body(move fd, mut into, true, init_cap, first_got, init_eof, whole_max, policy)
+}
+
+/// Unified descriptor reader: takes the single-syscall 64 KiB fast path when `head_step >= READ_BLOCK`
+/// and `into.cap() >= READ_BLOCK`, otherwise steps the first `HEAD_MAX` (8 KiB) in `head_step` increments.
+/// Always verifies short reads via `regular_file_size`, looping to true EOF on FIFOs/pipes/growing files.
+priv fn read_lean_fd(move fd: std.os.Fd, mut into: std.bytes.Bytes, head_step: u64, whole_max: u64, policy: ReadPolicy) -> Load needs { std.os.Libc } {
+    let fast64: bool = head_step >= READ_BLOCK && into.cap() >= READ_BLOCK
+    let init_cap: u64 = into.cap()
+    let init_eof: bool = false
+    let first_got: u64 = 0
+    let head_err: Option<i32> = try {
+        if fast64 {
+            first_got = into.read_from_fd(fd, READ_BLOCK)?
+            init_eof = first_got == 0
+        } else {
+            while into.len() < HEAD_MAX {
+                let rem: u64 = HEAD_MAX - into.len()
+                let ask: u64 = if head_step > 0 && head_step < rem { head_step } else { rem }
+                if read_append(fd, mut into, rem, ask)? == 0 { init_eof = true; break }
+            }
+        }
+        .None
+    } catch { std.os.Errno { code } => .Some(code) }
+    if head_err is .Some(code) {
+        into.clear()
+        std.os.close_quiet(move fd)
+        return Load.Failed { code }
+    }
+    read_lean_fd_body(move fd, mut into, fast64, init_cap, first_got, init_eof, whole_max, policy)
+}
+
+priv fn read_lean_fd_body(move fd: std.os.Fd, mut into: std.bytes.Bytes, fast64: bool, init_cap: u64, first_got: u64, init_eof: bool, whole_max: u64, policy: ReadPolicy) -> Load needs { std.os.Libc } {
+    let check_binary: bool = policy.binary is .Check
+    let enc: Encoding = policy.encoding
+    let binary_at: Option<u64> = .None
+    let huge_size: u64 = 0
+    let stream_non_reg: bool = false
+    let tc: Transcoder = Transcoder.passthrough()
+    let bom_skip: u64 = 0
+    let raw_enc: std.bytes.Bytes = std.bytes.Bytes.new()
+    let stat_cached: Option<(bool, u64)> = .None
+    let failed: Option<i32> = try {
+        let eof: bool = init_eof
+        let got: u64 = first_got
+        while !eof && has_partial_bom(enc, into.view_of()) {
+            let need: u64 = 3 - into.len()
+            let n: u64 = into.read_from_fd(fd, need)?
+            if n == 0 {
+                eof = true
+            } else {
+                got += n
+            }
+        }
+        let (tc_res, sk_res) = sniff_head_encoding(enc, mut into, mut raw_enc)
+        tc = tc_res
+        bom_skip = sk_res
+        if !tc.needs_decode() {
+            if check_binary && into.len() > 0 {
+                let nul: u64 = find_nul_range(into.view_of(), 0, into.len())
+                if nul < into.len() { binary_at = .Some(nul) }
+            }
+            if !fast64 && !eof && (binary_at is .None) {
+                while into.len() < READ_BLOCK {
+                    let prev: u64 = into.len()
+                    let rem: u64 = READ_BLOCK - prev
+                    if read_append(fd, mut into, rem, rem)? == 0 { eof = true; break }
+                    if check_binary {
+                        let nul: u64 = find_nul_range(into.view_of(), prev, into.len())
+                        if nul < into.len() { binary_at = .Some(nul); break }
+                    }
+                }
+            }
+            let probed_short: bool = false
+            if !eof && (binary_at is .None) && fast64 && policy.expect_reg && (policy.known_size is .None) && got > 0 && got < READ_BLOCK {
+                // A short read is never EOF proof, even on `DT_REG`: Linux `/proc` and `/sys`
+                // `seq_file` entries report `st_size == 0` and hand out ~4 KiB per read, and
+                // FUSE/NFS may return short. Only a 0-byte read proves EOF, and it costs the same
+                // one syscall as the `fstat(2)` it replaces; anything else falls through to the
+                // sized loop below, which keeps reading until `read == 0`.
+                let prev: u64 = into.len()
+                if into.read_from_fd(fd, READ_BLOCK)? == 0 {
+                    eof = true
+                } else {
+                    probed_short = true
+                    if check_binary {
+                        let nul: u64 = find_nul_range(into.view_of(), prev, into.len())
+                        if nul < into.len() { binary_at = .Some(nul) }
+                    }
+                }
+            }
+            if !eof && (binary_at is .None) {
+                let bom_len: u64 = if tc.bom is .Utf8 { 3 } else { 0 }
+                let known: u64 = match policy.known_size {
+                    .Some(ks) => { stat_cached = .Some((true, ks)); ks },
+                    .None => stat_reg_cached(fd, mut stat_cached).1,
+                }
+                let target_len: u64 = if known >= bom_len { known - bom_len } else { 0 }
+                let done_fast: bool = fast64 && !probed_short && known > 0 && got == known && got < init_cap
+                let done_step: bool = !fast64 && known > 0 && known == into.len() + bom_len
+                if target_len >= whole_max {
+                    huge_size = target_len
+                } else if known == 0 && !policy.expect_reg && into.len() >= READ_BLOCK && !stat_reg_cached(fd, mut stat_cached).0 {
+                    stream_non_reg = true
+                } else if !done_fast && !done_step {
+                    if target_len > into.len() { into.reserve(target_len - into.len()) }
+                    loop {
+                        let prev: u64 = into.len()
+                        let more: u64 = if fast64 && target_len > prev {
+                            into.read_from_fd(fd, READ_BLOCK)?
+                        } else {
+                            read_append(fd, mut into, READ_BLOCK, READ_BLOCK)?
+                        }
+                        if more == 0 { break }
+                        if check_binary {
+                            let nul: u64 = find_nul_range(into.view_of(), prev, into.len())
+                            if nul < into.len() { binary_at = .Some(nul); break }
+                        }
+                        if known == 0 && !policy.expect_reg && into.len() >= READ_BLOCK && !stat_reg_cached(fd, mut stat_cached).0 {
+                            stream_non_reg = true
+                            break
+                        }
+                        if known > 0 && into.len() >= target_len && ((fast64 && first_got >= init_cap) || (!fast64 && known > READ_BLOCK)) {
+                            break
+                        }
+                        if into.len() >= whole_max {
+                            let k2: u64 = if known >= into.len() + bom_len { known } else { std.os.regular_file_size(fd) }
+                            let live_target: u64 = if k2 >= bom_len { k2 - bom_len } else { 0 }
+                            huge_size = if live_target >= whole_max { live_target } else { 0 }
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        .None
+    } catch { std.os.Errno { code } => .Some(code) }
+    if (failed is .None) && tc.needs_decode() {
+        let (is_reg, known) = stat_reg_cached(fd, mut stat_cached)
+        if !is_reg {
+            into = move raw_enc
+            return Load.Huge { fd, size: 0 }
+        }
+        return finish_read_transcoded_fd(move fd, mut tc, bom_skip, known, mut raw_enc, mut into, check_binary, whole_max)
+    }
+    match failed {
+        .Some(code) => { into.clear(); std.os.close_quiet(move fd); Load.Failed { code } },
+        .None => match binary_at {
+            .Some(at) => {
+                if !stat_reg_cached(fd, mut stat_cached).0 {
+                    if tc.bom is .Utf8 {
+                        Load.HugeBom { fd, size: 0, tc }
+                    } else {
+                        Load.Huge { fd, size: 0 }
+                    }
+                } else {
+                    std.os.close_quiet(move fd)
+                    Load.Binary { at, stream: at >= READ_BLOCK, peek_len: tc.peek_len }
+                }
+            },
+            .None => if stream_non_reg || huge_size >= whole_max || into.len() >= whole_max {
+                let bom_len: u64 = if tc.bom is .Utf8 { 3 } else { 0 }
+                let raw_sz: u64 = if stream_non_reg {
+                    0
+                } else if huge_size >= whole_max {
+                    huge_size
+                } else {
+                    let rs: u64 = std.os.regular_file_size(fd)
+                    if rs >= bom_len { rs - bom_len } else { 0 }
+                }
+                if tc.bom is .Utf8 {
+                    Load.HugeBom { fd, size: raw_sz, tc }
+                } else {
+                    Load.Huge { fd, size: raw_sz }
+                }
+            } else {
+                std.os.close_quiet(move fd)
+                Load.Whole
+            },
+        },
+    }
+}
+
+/// Appends one read of at most `count` bytes from `fd` to `into`, taking the zero-memset
+/// `read_from_fd` fast path whenever `into`'s spare capacity is non-zero and does not exceed
+/// `count` (or `read_from_fd_upto` when `into` has no spare capacity, so a zero cap reads
+/// nothing and a small cap never reads past `count` after growth).
+pub fn read_append(fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64, count: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    if into.cap() == 0 && spare == count {
+        into = std.bytes.Bytes.with_capacity(count)
+    } else {
+        into.reserve(spare)
+    }
+    let start: u64 = into.len()
+    let free: u64 = into.cap() - start
+    if count == 0 { return 0 }
+    if free == 0 { return into.read_from_fd_upto(fd, count)? }
+    if free <= count { return into.read_from_fd(fd, 0)? }
+    let end: u64 = std.os.io_end(start, start + count)
+    into.resize(end, 0u8)
+    let n: u64 = try {
+        let tail: [u8] = into.slice_mut(start, end)
+        fd.read(mut tail)?
+    } catch {
+        std.os.Errno { code } => { into.truncate(start); fail std.os.Errno { code } },
+    }
+    into.truncate(start + n)
+    n
+}
+
+/// The end of the last complete record in `data`: the byte after the last `term` at or after
+/// `from`, or 0 when there is none, so a block is processed a whole record at a time.
+pub fn last_term_end(data: [u8], from: u64, term: u8) -> u64 {
+    let i: u64 = data.len
+    while i > from {
+        if data[i - 1] == term { return i }
+        i -= 1
+    }
+    0
+}
+
+/// The end of the last complete line in `data` ([[last_term_end]] at `\n`).
+pub fn last_line_end(data: [u8], from: u64) -> u64 {
+    last_term_end(data, from, NL)
+}

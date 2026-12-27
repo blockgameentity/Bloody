@@ -1,0 +1,811 @@
+namespace blood.store_v2
+
+/// Physical path accounting. A source claim and an asset claim on one path, or
+/// anything below a single file, has no representable workspace form.
+@derive(Eq, bind.Pack, Copy)
+priv struct Counts { source: i64 = 0, asset: i64 = 0, descendants: i64 = 0 }
+
+/// Every pending final-state cell of one batch. Nothing here is visible until
+/// the last check has passed: a refused batch stages bytes and writes no root.
+priv struct Build {
+    priv forms: Vec<Change>
+    priv bindings: Vec<Change>
+    priv assets: Vec<Change>
+    priv members: Vec<Change>
+    priv releases: Set<blood_core.DefName>
+    priv claims: Map<blood_core.DefName, blood_core.DefId>
+    priv paths: Map<str, Counts>
+    priv joined: Map<blood_core.ContentDigest, Vec<blood_core.DefId>>
+    priv parted: Map<blood_core.ContentDigest, Vec<blood_core.DefId>>
+    priv incoming: Map<blood_core.DefId, i64>
+    priv run: Option<PathRun>
+    priv run_amount: i64
+}
+
+/// The source path the definitions claimed one after another share, not yet counted into
+/// `Build.paths`: a file's definitions arrive together, so its ancestors are counted once
+/// per run instead of once per definition.
+priv struct PathRun { priv pkg: str, priv ns: str, priv text: str }
+
+priv enum MatErr {
+    Need(Demand)
+    Deny(blood_core.Conflict)
+}
+
+@derive(Copy)
+priv struct Span { start: u64, end: u64 }
+
+@derive(Copy, Eq)
+priv enum PatchDest {
+    Names
+    Candidates
+    References
+    AssetPaths
+    Retired
+    Members
+    Definitions
+    Bindings
+    Assets
+}
+
+priv fn dest_bit(dest: PatchDest) -> u64 {
+    match dest {
+        .Names => 1u64 << 0u64
+        .Candidates => 1u64 << 1u64
+        .References => 1u64 << 2u64
+        .AssetPaths => 1u64 << 3u64
+        .Retired => 1u64 << 4u64
+        .Members => 1u64 << 5u64
+        .Definitions => 1u64 << 6u64
+        .Bindings => 1u64 << 7u64
+        .Assets => 1u64 << 8u64
+    }
+}
+
+priv const PATCH_INDEX_MASK: u64 = dest_bit(.Names)
+    | dest_bit(.Candidates)
+    | dest_bit(.References)
+    | dest_bit(.AssetPaths)
+    | dest_bit(.Retired)
+    | dest_bit(.Members)
+
+priv const PATCH_ALL_MASK: u64 = PATCH_INDEX_MASK
+    | dest_bit(.Definitions)
+    | dest_bit(.Bindings)
+    | dest_bit(.Assets)
+
+@derive(Copy, Eq)
+priv enum PatchMode {
+    /// Apply each slot's pre-planned `PatchPlan`, falling back to `f.patch_with(..., par_min)`.
+    Prepared(u64)
+    /// Compute and patch each slot directly against `f` at `SERIAL_PAR_MIN`, without pooling
+    /// or allocating intermediate `PatchPlan` page buffers.
+    InPlace
+}
+
+priv fn dest_uses_edits(dest: PatchDest) -> bool {
+    dest is .Members | .Definitions | .Bindings | .Assets
+}
+
+priv struct PatchJob {
+    dest: PatchDest
+    root: blood_core.ContentDigest
+    edits: Vec<Change>
+    result: Result<PatchPlan, MatErr>
+}
+
+priv struct DefProbe {
+    key: Vec<u8>
+    route: u64
+    old: Result<Option<blood_core.DefEntry>, Demand>
+    retired: Result<bool, Demand>
+    name_bytes: Option<Vec<u8>>
+    content_bytes: Option<Vec<u8>>
+}
+
+/// `rows` presizes the per-definition containers for a plan of that many rows.
+priv fn build_cells(rows: u64) -> Build {
+    Build {
+        forms: Vec.with_capacity<Change>(rows),
+        bindings: Vec.with_capacity<Change>(rows),
+        assets: [], members: [], releases: [],
+        claims: Map.with_capacity<blood_core.DefName, blood_core.DefId>(rows),
+        paths: [], joined: [], parted: [],
+        incoming: Map.with_capacity<blood_core.DefId, i64>(rows),
+        run: .None, run_amount: 0
+    }
+}
+
+priv fn chunk_spans(n: u64, width: u64) -> Vec<Span> {
+    let target = width * 4u64
+    let parts = if n < target { n } else { target }
+    let out: Vec<Span> = Vec.with_capacity(parts)
+    if parts == 0u64 { return out }
+    let base = n / parts
+    let rem = n % parts
+    let start = 0u64
+    for i in 0..parts {
+        let end = start + base + if i < rem { 1u64 } else { 0u64 }
+        out.push(Span { start, end })
+        start = end
+    }
+    out
+}
+
+priv fn has_digest(items: [blood_core.ContentDigest], want: blood_core.ContentDigest) -> bool {
+    for x in items { if x == want { return true } }
+    false
+}
+
+/// Add a signed batch delta to a persisted non-negative counter, returning `None` on
+/// negative stored counts, signed overflow, or underflow below zero.
+priv fn add_nonneg_i64(prior: i64, delta: i64) -> Option<i64> {
+    if prior < 0i64 { return .None }
+    let .Ok(sum) = (try std.i64.checked_add(prior, delta)) else { return .None }
+    if sum < 0i64 { .None } else { .Some(sum) }
+}
+
+priv fn count_at(mut b: Build, path: str, change_by: Counts) {
+    let n = b.paths.get_str(path) ?? Counts {}
+    n.source += change_by.source
+    n.asset += change_by.asset
+    n.descendants += change_by.descendants
+    b.paths.insert(path.clone(), n)
+}
+
+/// Each ancestor directory carries one descendant claim, so a file can never
+/// share a path with a directory of the same name.
+priv fn claim_path(mut b: Build, path: blood_core.WorkspacePath, source: bool, amount: i64) {
+    claim_text(mut b, path.text().to_owned(), source, amount)
+}
+
+priv fn claim_text(mut b: Build, text: str, source: bool, amount: i64) {
+    for i in 0..text.len {
+        if text.byte(i) == '/' { count_at(mut b, text[0..i].clone(), Counts { descendants: amount }) }
+    }
+    if source { count_at(mut b, text, Counts { source: amount }) }
+    else { count_at(mut b, text, Counts { asset: amount }) }
+}
+
+/// Count the pending run's source claims into `Build.paths`. Each path key is still
+/// inserted where its first claim would have inserted it: no other path is counted
+/// between a run's first claim and its flush.
+priv fn flush_run(mut b: Build) {
+    let run = move b.run
+    b.run = .None
+    let .Some(r) = run else { return }
+    let amount = b.run_amount
+    b.run_amount = 0
+    claim_text(mut b, r.text, true, amount)
+}
+
+/// Only the package and the namespace choose a source path ([[source_path]]), so a
+/// definition in the run's file joins the run without rebuilding the path.
+priv fn claim_name(mut b: Build, id: blood_core.DefId, name: blood_core.DefName, amount: i64) fails { blood_core.Conflict } {
+    if name.label.len == 0 { fail blood_core.Conflict.InvalidBatch }
+    let same = if b.run is .Some(r) { r.pkg == name.pkg && r.ns == name.ns } else { false }
+    if !same {
+        let path = source_path(name)?
+        flush_run(mut b)
+        b.run = .Some(PathRun { pkg: name.pkg.clone(), ns: name.ns.clone(), text: path.text().to_owned() })
+    }
+    b.run_amount += amount
+    if amount < 0 { let _ = b.releases.insert(name.clone()) }
+    else {
+        let before = b.claims.len()
+        let _ = b.claims.ensure(name.clone(), id)
+        if b.claims.len() == before { fail clash(id, .Name) }
+    }
+}
+
+/// The semantic buckets an opaque form contributes. An untagged form
+/// contributes none, which is why an ordinary form is never refused here.
+priv fn buckets_of(form: [u8]) -> Vec<blood_core.ContentDigest> fails { blood_core.Conflict } {
+    let (_, ids) = form_buckets(form)?
+    ids
+}
+
+/// [[edge_cells]] runs once per definition and [[form_buckets]] lists a bucket once, so an
+/// id joins (or parts) a bucket at most once per batch. `push_entry` appends in place in one
+/// probe (an existing bucket keeps its first-insertion position), never cloned per member.
+priv fn bucket_join(mut b: Build, bucket: blood_core.ContentDigest, id: blood_core.DefId) {
+    b.joined.push_entry(bucket, id)
+}
+
+priv fn bucket_part(mut b: Build, bucket: blood_core.ContentDigest, id: blood_core.DefId) {
+    b.parted.push_entry(bucket, id)
+}
+
+priv fn add_incoming(mut b: Build, slots: [blood_core.DefId], delta: i64) {
+    for target in slots {
+        let i = b.incoming.ensure(target, 0i64)
+        b.incoming.with_value_mut<blood_core.DefId, i64>(i, |mut v: i64| -> () { v = v + delta })
+    }
+}
+
+priv fn apply_buckets(mut b: Build, id: blood_core.DefId, was: [blood_core.ContentDigest], now: [blood_core.ContentDigest]) {
+    if was.len == 0u64 {
+        for bucket in now { bucket_join(mut b, bucket, id) }
+        return
+    }
+    for bucket in was { if !has_digest(now, bucket) { bucket_part(mut b, bucket, id) } }
+    for bucket in now { if !has_digest(was, bucket) { bucket_join(mut b, bucket, id) } }
+}
+
+/// One content change moves both the ordered slot references and the semantic
+/// bucket membership. A rename alone changes neither, so it decodes no body.
+/// Freshly sealed blobs reuse validated slots and buckets from `sealed`; any
+/// absent digest falls back to decoding `f.body(z)` and fails closed.
+priv fn edge_cells(f: Forest, mut b: Build, sealed: Map<blood_core.ContentDigest, SealedEdges>, id: blood_core.DefId, old: Option<blood_core.DefEntry>, next: Option<blood_core.DefEntry>) fails { Demand, blood_core.Conflict } {
+    // Fetch both bodies before validating either bucket tail so a missing
+    // unsealed replacement keeps `Demand` precedence over a malformed `old` tail.
+    let old_body: Option<blood_core.DefContent> = if old is .Some(a) { .Some(f.body(a)?) } else { .None }
+    let next_cached: Option<view SealedEdges> = if next is .Some(z) { sealed.get_view(z.content.blob) } else { .None }
+    let next_body: Option<blood_core.DefContent> = if next is .Some(z) && next_cached is .None { .Some(f.body(z)?) } else { .None }
+    let was: Vec<blood_core.ContentDigest> = []
+    if old_body is .Some(body) {
+        add_incoming(mut b, body.slots.view_of(), -1)
+        was = buckets_of(body.form.view_of())?
+    }
+    if next_cached is .Some(cached) {
+        add_incoming(mut b, cached.slots.view_of(), 1)
+        match cached.buckets {
+            .Ok(now) => apply_buckets(mut b, id, was.view_of(), now.view_of())
+            .Err(e) => fail e.clone()
+        }
+    } else if next_body is .Some(body) {
+        add_incoming(mut b, body.slots.view_of(), 1)
+        let now = buckets_of(body.form.view_of())?
+        apply_buckets(mut b, id, was.view_of(), now.view_of())
+    } else {
+        for bucket in was { bucket_part(mut b, bucket, id) }
+    }
+}
+
+priv fn probe_def(f: Forest, s: blood_core.Snapshot, ix: Indexes, id: blood_core.DefId, next: Option<blood_core.DefEntry>) -> DefProbe {
+    let key = blood_core.packed(id)
+    let r = route(key.view_of())
+    let old = try f.definition_at(s, id, key.view_of(), r)
+    let retired: Result<bool, Demand> = .Ok(false)
+    let name_bytes: Option<Vec<u8>> = .None
+    let content_bytes: Option<Vec<u8>> = .None
+    if old is .Ok(prev) {
+        if prev is .None && next is .Some(row) {
+            retired = match (try f.lookup_at(ix.retired, key.view_of(), r)) {
+                .Ok(hit) => .Ok(hit is .Some(_))
+                .Err(e) => .Err(e)
+            }
+            if retired is .Ok(false) {
+                name_bytes = .Some(blood_core.packed(row.name))
+                content_bytes = .Some(blood_core.packed(row.content))
+            }
+        } else if prev is .Some(a) && next is .Some(z) {
+            if a.name != z.name { name_bytes = .Some(blood_core.packed(z.name)) }
+            if a.content != z.content { content_bytes = .Some(blood_core.packed(z.content)) }
+        }
+    }
+    DefProbe { key: move key, route: r, old, retired, name_bytes, content_bytes }
+}
+
+priv fn apply_def_cell(f: Forest, mut b: Build, p: Plan, sealed: Map<blood_core.ContentDigest, SealedEdges>, id: blood_core.DefId, next: Option<blood_core.DefEntry>, move probe: DefProbe) fails { Demand, blood_core.Conflict } {
+    let DefProbe { key, route: r, old: old_res, retired, name_bytes, content_bytes } = move probe
+    let old = match move old_res { .Ok(v) => v, .Err(e) => fail e }
+    if next is .Some(_) && p.retired.contains(id) { fail clash(id, .DeleteEdit) }
+    if next == old { return }
+    let rename = true
+    let update = true
+    if old is .Some(a) && next is .Some(z) {
+        rename = a.name != z.name
+        update = a.content != z.content
+    }
+    if update { edge_cells(f, mut b, sealed, id, old, next)? }
+    if old is .Some(row) && rename { claim_name(mut b, id, row.name, -1)? }
+    if old is .None {
+        let hit = match retired { .Ok(v) => v, .Err(e) => fail e }
+        if hit { fail clash(id, .DeleteEdit) }
+    }
+    if next is .Some(row) {
+        if rename && update {
+            claim_name(mut b, id, row.name, 1)?
+            b.bindings.push(change_at(key.clone(), move name_bytes, r))
+            b.forms.push(change_at(move key, move content_bytes, r))
+        } else if rename {
+            claim_name(mut b, id, row.name, 1)?
+            b.bindings.push(change_at(move key, move name_bytes, r))
+        } else if update {
+            b.forms.push(change_at(move key, move content_bytes, r))
+        }
+    } else {
+        b.forms.push(change_at(key.clone(), .None, r))
+        b.bindings.push(change_at(move key, .None, r))
+        let _ = b.incoming.ensure(id, 0i64)
+    }
+}
+
+priv fn definition_cells(f: Forest, mut b: Build, s: blood_core.Snapshot, ix: Indexes, p: Plan, move sealed: Map<blood_core.ContentDigest, SealedEdges>, par_min: u64, width: u64) fails { Demand, blood_core.Conflict } {
+    let keys = p.definitions.keys_view()
+    let vals = p.definitions.values_view()
+    if width <= 1u64 || keys.len < par_min {
+        for i in 0..keys.len {
+            let probe = probe_def(f, s, ix, keys[i], vals[i])
+            apply_def_cell(f, mut b, p, sealed, keys[i], vals[i], move probe)?
+        }
+    } else {
+        let spans = chunk_spans(keys.len, width)
+        let chunks = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_map_dynamic(spans.view_of(), 1u64, |span: Span| -> Vec<DefProbe> {
+                let out: Vec<DefProbe> = Vec.with_capacity(span.end - span.start)
+                for i in span.start..span.end {
+                    let probe = probe_def(f, s, ix, keys[i], vals[i])
+                    let stop = probe.old is .Err(_)
+                    out.push(move probe)
+                    if stop { break }
+                }
+                out
+            })
+        }
+        let idx = 0u64
+        for chunk in move chunks {
+            for probe in move chunk {
+                apply_def_cell(f, mut b, p, sealed, keys[idx], vals[idx], move probe)?
+                idx += 1u64
+            }
+        }
+    }
+    flush_run(mut b)
+}
+
+priv fn asset_cells(mut f: Forest, mut b: Build, s: blood_core.Snapshot, p: Plan) fails { Demand, blood_core.Conflict } {
+    for path in p.assets.keys_view() {
+        let old = f.asset(s, path)?
+        let next = p.assets.get(path) ?? fail damaged()
+        if next == old { continue }
+        let key = blood_core.packed(blood_core.path_id(path))
+        if next is .Some(row) {
+            // Validate the combined value too: an independent policy change and
+            // a byte change can each be valid alone and still be invalid together.
+            if row.spec.kind is .Text && !std.bytes.is_valid_utf8(f.bytes(row.blob)?) { fail asset_clash(path, .Contents) }
+            if !(row.spec.mode is .Symlink) && blood.host.ends_with_blood_source_ext(path.text()) { fail blood_core.Conflict.Unrepresentable(path.clone()) }
+            if old is .None {
+                claim_path(mut b, path, false, 1)
+                b.members.push(change(key.clone(), .Some(blood_core.packed(path))))
+            }
+            let _ = f.stage(blood_core.packed(row.spec))
+            b.assets.push(change(key.clone(), .Some(blood_core.packed(row))))
+        } else {
+            claim_path(mut b, path, false, -1)
+            b.assets.push(change(key.clone(), .None))
+            b.members.push(change(key.clone(), .None))
+        }
+    }
+}
+
+priv fn flatten_changes(move chunks: Vec<Result<Vec<Change>, MatErr>>) -> Result<Vec<Change>, MatErr> {
+    let total = 0u64
+    for chunk in chunks {
+        match chunk {
+            .Ok(part) => total += part.len()
+            .Err(.Need(e)) => return .Err(.Need(e))
+            .Err(.Deny(e)) => return .Err(.Deny(e.clone()))
+        }
+    }
+    let out: Vec<Change> = Vec.with_capacity(total)
+    for chunk in move chunks {
+        match move chunk {
+            .Ok(part) => for ch in move part { out.push(move ch) }
+            .Err(_) => ()
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn names_claim_span(f: Forest, root: blood_core.ContentDigest, b: Build, keys: [blood_core.DefName], vals: [blood_core.DefId], span: Span) -> Result<Vec<Change>, MatErr> {
+    let out: Vec<Change> = Vec.with_capacity(span.end - span.start)
+    let has_releases = b.releases.len() != 0u64
+    for i in span.start..span.end {
+        let name = keys[i]
+        let key = blood_core.packed(name_id(name))
+        let r = route(key.view_of())
+        let id = vals[i]
+        if !has_releases || !b.releases.contains(name) {
+            let hit = match (try f.lookup_at(root, key.view_of(), r)) { .Ok(v) => v, .Err(e) => return .Err(.Need(e)) }
+            if hit is .Some(_) { return .Err(.Deny(clash(id, .Name))) }
+        }
+        out.push(change_at(move key, .Some(blood_core.packed(id)), r))
+    }
+    .Ok(move out)
+}
+
+priv fn names_writes(f: Forest, root: blood_core.ContentDigest, b: Build, par_min: u64, width: u64) -> Result<Vec<Change>, MatErr> needs { std.tasks.Tasks } {
+    let rels = b.releases.items_view()
+    let keys = b.claims.keys_view()
+    let vals = b.claims.values_view()
+    if rels.len == 0u64 && (width <= 1u64 || keys.len < par_min) {
+        return names_claim_span(f, root, b, keys, vals, Span { start: 0u64, end: keys.len })
+    }
+    let chunks: Vec<Result<Vec<Change>, MatErr>> = []
+    if rels.len != 0u64 {
+        if width > 1u64 && rels.len >= par_min {
+            let rel_spans = chunk_spans(rels.len, width)
+            let rel_got = std.tasks.par_map_dynamic(rel_spans.view_of(), 1u64, |span: Span| -> Result<Vec<Change>, MatErr> {
+                let out: Vec<Change> = Vec.with_capacity(span.end - span.start)
+                for i in span.start..span.end {
+                    if !b.claims.contains(rels[i]) { out.push(change(blood_core.packed(name_id(rels[i])), .None)) }
+                }
+                .Ok(move out)
+            })
+            for part in move rel_got { chunks.push(move part) }
+        } else {
+            let out: Vec<Change> = Vec.with_capacity(rels.len)
+            for i in 0..rels.len {
+                if !b.claims.contains(rels[i]) { out.push(change(blood_core.packed(name_id(rels[i])), .None)) }
+            }
+            chunks.push(.Ok(move out))
+        }
+    }
+    if width > 1u64 && keys.len >= par_min {
+        let spans = chunk_spans(keys.len, width)
+        let got = std.tasks.par_map_dynamic(spans.view_of(), 1u64, |span: Span| -> Result<Vec<Change>, MatErr> {
+            names_claim_span(f, root, b, keys, vals, span)
+        })
+        for part in move got { chunks.push(move part) }
+    } else if keys.len != 0u64 {
+        chunks.push(names_claim_span(f, root, b, keys, vals, Span { start: 0u64, end: keys.len }))
+    }
+    flatten_changes(move chunks)
+}
+
+/// A bucket's members are packed in canonical (hi, lo) order, so two importers
+/// of one declaration converge. An empty bucket is absent, a recorded negative.
+priv fn candidate_change(f: Forest, root: blood_core.ContentDigest, b: Build, bucket: blood_core.ContentDigest) -> Change fails { Demand } {
+    let key = blood_core.packed(bucket)
+    let r = route(key.view_of())
+    let prior = f.find_at<Vec<blood_core.DefId>>(root, key.view_of(), r)? ?? []
+    let empty_ids: Vec<blood_core.DefId> = []
+    let drops = if b.parted.get_view(bucket) is .Some(v) { v.view_of() } else { empty_ids.view_of() }
+    let adds = if b.joined.get_view(bucket) is .Some(v) { v.view_of() } else { empty_ids.view_of() }
+    let members: Vec<blood_core.DefId> = Vec.with_capacity(prior.len() + adds.len)
+    if prior.len() == 0u64 {
+        for id in adds { members.push(id) }
+    } else {
+        let have: Set<blood_core.DefId> = []
+        if drops.len == 0u64 {
+            for id in prior {
+                members.push(id)
+                let _ = have.insert(id)
+            }
+        } else {
+            let dropped: Set<blood_core.DefId> = Set.with_capacity<blood_core.DefId>(drops.len)
+            for id in drops { let _ = dropped.insert(id) }
+            for id in prior {
+                if !dropped.contains(id) {
+                    members.push(id)
+                    let _ = have.insert(id)
+                }
+            }
+        }
+        for id in adds { if have.insert(id) { members.push(id) } }
+    }
+    members.sort_unstable_by(|x: blood_core.DefId, y: blood_core.DefId| -> Ordering {
+        if x.hi != y.hi { x.hi.cmp(y.hi) } else { x.lo.cmp(y.lo) }
+    })
+    if prior.len() == 0u64 { members.dedup() }
+    let value: Option<Vec<u8>> = if members.len() == 0u64 { .None } else { .Some(blood_core.packed(members)) }
+    change_at(move key, move value, r)
+}
+
+priv fn candidates_span(f: Forest, root: blood_core.ContentDigest, b: Build, buckets: [blood_core.ContentDigest], span: Span) -> Result<Vec<Change>, MatErr> {
+    let out: Vec<Change> = Vec.with_capacity(span.end - span.start)
+    for i in span.start..span.end {
+        let ch = match (try candidate_change(f, root, b, buckets[i])) { .Ok(v) => v, .Err(e) => return .Err(.Need(e)) }
+        out.push(move ch)
+    }
+    .Ok(move out)
+}
+
+priv fn candidates_writes(f: Forest, root: blood_core.ContentDigest, b: Build, par_min: u64, width: u64) -> Result<Vec<Change>, MatErr> needs { std.tasks.Tasks } {
+    let joined = b.joined.keys_view()
+    let parted = b.parted.keys_view()
+    let buckets: Vec<blood_core.ContentDigest> = Vec.with_capacity(joined.len + parted.len)
+    for bucket in joined { buckets.push(bucket) }
+    for bucket in parted { if !b.joined.contains(bucket) { buckets.push(bucket) } }
+    let view = buckets.view_of()
+    if width <= 1u64 || view.len < par_min {
+        return candidates_span(f, root, b, view, Span { start: 0u64, end: view.len })
+    }
+    let spans = chunk_spans(view.len, width)
+    let got = std.tasks.par_map_dynamic(spans.view_of(), 1u64, |span: Span| -> Result<Vec<Change>, MatErr> {
+        candidates_span(f, root, b, view, span)
+    })
+    flatten_changes(move got)
+}
+
+/// A positive count needs a live target in the final state: a Follow whose
+/// ordered slot names a deleted or never created definition is refused.
+priv fn references_span(f: Forest, s: blood_core.Snapshot, root: blood_core.ContentDigest, p: Plan, keys: [blood_core.DefId], vals: [i64], span: Span) -> Result<Vec<Change>, MatErr> {
+    let out: Vec<Change> = Vec.with_capacity(span.end - span.start)
+    for i in span.start..span.end {
+        let id = keys[i]
+        let key = blood_core.packed(id)
+        let r = route(key.view_of())
+        let prior = match (try f.find_at<i64>(root, key.view_of(), r)) { .Ok(v) => v ?? 0i64, .Err(e) => return .Err(.Need(e)) }
+        let .Some(n) = add_nonneg_i64(prior, vals[i]) else { return .Err(.Need(damaged())) }
+        if n > 0 {
+            let live = match p.definitions.get_view(id) {
+                .Some(row) => row is .Some(_)
+                .None => match (try f.lookup_at(s.image.definitions, key.view_of(), r)) {
+                    .Ok(hit) => hit is .Some(_)
+                    .Err(e) => return .Err(.Need(e))
+                }
+            }
+            if !live { return .Err(.Deny(clash(id, .MissingTarget))) }
+        }
+        if n != prior { out.push(change_at(move key, if n == 0 { .None } else { .Some(blood_core.packed(n)) }, r)) }
+    }
+    .Ok(move out)
+}
+
+priv fn references_writes(f: Forest, s: blood_core.Snapshot, root: blood_core.ContentDigest, b: Build, p: Plan, par_min: u64, width: u64) -> Result<Vec<Change>, MatErr> needs { std.tasks.Tasks } {
+    let keys = b.incoming.keys_view()
+    let vals = b.incoming.values_view()
+    if width <= 1u64 || keys.len < par_min {
+        return references_span(f, s, root, p, keys, vals, Span { start: 0u64, end: keys.len })
+    }
+    let spans = chunk_spans(keys.len, width)
+    let got = std.tasks.par_map_dynamic(spans.view_of(), 1u64, |span: Span| -> Result<Vec<Change>, MatErr> {
+        references_span(f, s, root, p, keys, vals, span)
+    })
+    flatten_changes(move got)
+}
+
+priv fn paths_span(f: Forest, root: blood_core.ContentDigest, keys: [str], vals: [Counts], span: Span) -> Result<Vec<Change>, MatErr> {
+    let out: Vec<Change> = Vec.with_capacity(span.end - span.start)
+    for i in span.start..span.end {
+        let delta = vals[i]
+        if delta.source == 0 && delta.asset == 0 && delta.descendants == 0 { continue }
+        let text = keys[i]
+        let key = blood_core.packed(text)
+        let r = route(key.view_of())
+        let prior = match (try f.find_at<Counts>(root, key.view_of(), r)) { .Ok(v) => v ?? Counts {}, .Err(e) => return .Err(.Need(e)) }
+        let .Some(source) = add_nonneg_i64(prior.source, delta.source) else { return .Err(.Need(damaged())) }
+        let .Some(asset) = add_nonneg_i64(prior.asset, delta.asset) else { return .Err(.Need(damaged())) }
+        let .Some(descendants) = add_nonneg_i64(prior.descendants, delta.descendants) else { return .Err(.Need(damaged())) }
+        if (source > 0 && asset > 0) || ((source > 0 || asset > 0) && descendants > 0) {
+            let .Some(path) = blood_core.WorkspacePath.parse(text) else { return .Err(.Need(damaged())) }
+            return .Err(.Deny(blood_core.Conflict.Unrepresentable(path)))
+        }
+        let n = Counts { source, asset, descendants }
+        let value: Option<Vec<u8>> = if source == 0 && asset == 0 && descendants == 0 { .None } else { .Some(blood_core.packed(n)) }
+        out.push(change_at(move key, move value, r))
+    }
+    .Ok(move out)
+}
+
+priv fn paths_writes(f: Forest, root: blood_core.ContentDigest, b: Build, par_min: u64, width: u64) -> Result<Vec<Change>, MatErr> needs { std.tasks.Tasks } {
+    let keys = b.paths.keys_view()
+    let vals = b.paths.values_view()
+    if width <= 1u64 || keys.len < par_min {
+        return paths_span(f, root, keys, vals, Span { start: 0u64, end: keys.len })
+    }
+    let spans = chunk_spans(keys.len, width)
+    let got = std.tasks.par_map_dynamic(spans.view_of(), 1u64, |span: Span| -> Result<Vec<Change>, MatErr> {
+        paths_span(f, root, keys, vals, span)
+    })
+    flatten_changes(move got)
+}
+
+priv fn ledger_writes(f: Forest, s: blood_core.Snapshot, p: Plan) -> Result<Vec<Change>, MatErr> {
+    let ledger: Vec<Change> = []
+    for id in p.retired.items_view() {
+        let key = blood_core.packed(id)
+        let r = route(key.view_of())
+        if !p.definitions.contains(id) {
+            let hit = match (try f.lookup_at(s.image.definitions, key.view_of(), r)) { .Ok(v) => v, .Err(e) => return .Err(.Need(e)) }
+            if hit is .Some(_) { return .Err(.Deny(clash(id, .DeleteEdit))) }
+        }
+        ledger.push(change_at(move key, .Some(Vec.filled(1, 1u8)), r))
+    }
+    .Ok(move ledger)
+}
+
+priv fn plan_slot_patch(f: Forest, root: blood_core.ContentDigest, mut edits: Vec<Change>, par_min: u64) -> Result<PatchPlan, MatErr> needs { std.tasks.Tasks } {
+    try {
+        .Ok(prepare_patch(f, root, mut edits, par_min)?)
+    } catch {
+        Demand { address, damaged } => .Err(.Need(Demand { address, damaged }))
+        err => .Err(.Deny(err))
+    }
+}
+
+priv fn make_slot(dest: PatchDest, root: blood_core.ContentDigest, move edits: Vec<Change>) -> PatchJob {
+    PatchJob { dest, root, edits, result: .Ok(.Empty { root }) }
+}
+
+priv fn run_tree_slot(f: Forest, s: blood_core.Snapshot, b: Build, p: Plan, mut slot: PatchJob, par_min: u64, width: u64) needs { std.tasks.Tasks } {
+    let built: Result<Vec<Change>, MatErr> = match slot.dest {
+        .Names => names_writes(f, slot.root, b, par_min, width)
+        .Candidates => candidates_writes(f, slot.root, b, par_min, width)
+        .References => references_writes(f, s, slot.root, b, p, par_min, width)
+        .AssetPaths => paths_writes(f, slot.root, b, par_min, width)
+        .Retired => ledger_writes(f, s, p)
+        .Members | .Definitions | .Bindings | .Assets => {
+            slot.result = plan_slot_patch(f, slot.root, mut slot.edits, par_min)
+            if slot.result is .Ok(.Ready { .. }) { slot.edits = [] }
+            return
+        }
+    }
+    match move built {
+        .Ok(writes) => {
+            slot.edits = move writes
+            slot.result = plan_slot_patch(f, slot.root, mut slot.edits, par_min)
+            if slot.result is .Ok(.Ready { .. }) { slot.edits = [] }
+        }
+        .Err(err) => slot.result = .Err(err)
+    }
+}
+
+priv fn apply_slot_serial(mut f: Forest, s: blood_core.Snapshot, b: Build, p: Plan, dest: PatchDest, root: blood_core.ContentDigest, move edits: Vec<Change>) -> blood_core.ContentDigest fails { Demand, blood_core.Conflict } {
+    if dest_uses_edits(dest) { f.patch_with(root, move edits, SERIAL_PAR_MIN)? }
+    else { patch_serial(mut f, root, serial_writes(f, s, b, p, dest, root))? }
+}
+
+priv fn apply_slot(mut f: Forest, s: blood_core.Snapshot, b: Build, p: Plan, move slot: PatchJob, par_min: u64, staged_any: bool) -> blood_core.ContentDigest fails { Demand, blood_core.Conflict } {
+    let PatchJob { dest, root, edits, result } = move slot
+    match move result {
+        .Ok(patch) => match move patch {
+            .Empty { root: r } => r
+            .Ready { root: r, pages } => {
+                f.stage_patch(move pages)
+                r
+            }
+            .Fallback => f.patch_with(root, move edits, par_min)?
+        }
+        .Err(err) => match move err {
+            .Deny(e) => fail e
+            .Need(e) => {
+                // Recompute against the forest after earlier slots staged for `.InPlace` parity;
+                // a failed batch is undone by `store.pages.rewind(mark)` in `store.blood`.
+                if !staged_any { fail e }
+                apply_slot_serial(mut f, s, b, p, dest, root, move edits)?
+            }
+        }
+    }
+}
+
+priv fn patch_serial(mut f: Forest, root: blood_core.ContentDigest, move writes: Result<Vec<Change>, MatErr>) -> blood_core.ContentDigest fails { Demand, blood_core.Conflict } {
+    match move writes {
+        .Ok(edits) => f.patch_with(root, move edits, SERIAL_PAR_MIN)?
+        .Err(err) => match move err { .Need(e) => fail e, .Deny(e) => fail e }
+    }
+}
+
+priv fn serial_writes(f: Forest, s: blood_core.Snapshot, b: Build, p: Plan, dest: PatchDest, root: blood_core.ContentDigest) -> Result<Vec<Change>, MatErr> {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        match dest {
+            .Names => names_writes(f, root, b, SERIAL_PAR_MIN, 1u64)
+            .Candidates => candidates_writes(f, root, b, SERIAL_PAR_MIN, 1u64)
+            .References => references_writes(f, s, root, b, p, SERIAL_PAR_MIN, 1u64)
+            .AssetPaths => paths_writes(f, root, b, SERIAL_PAR_MIN, 1u64)
+            .Retired => ledger_writes(f, s, p)
+            .Members | .Definitions | .Bindings | .Assets => .Ok([])
+        }
+    }
+}
+
+priv fn apply_patch_jobs(
+    mut f: Forest, s: blood_core.Snapshot, move ix: Indexes, b: Build, p: Plan,
+    move jobs: Vec<PatchJob>, parents: blood_core.Parents, mode: PatchMode,
+) -> blood_core.Snapshot fails { Demand, blood_core.Conflict } {
+    let seen = 0u64
+    for slot in jobs {
+        let bit = dest_bit(slot.dest)
+        if (seen & bit) != 0u64 { fail blood_core.Conflict.InvalidBatch }
+        seen = seen | bit
+    }
+    if seen != PATCH_ALL_MASK { fail blood_core.Conflict.InvalidBatch }
+    let start_mark = f.mark()
+    let applied = 0u64
+    let indexes_staged = false
+    let out_ix = move ix
+    let indexes = blood_core.ContentDigest.zero()
+    let definitions = s.image.definitions
+    let bindings_root = s.image.bindings
+    let assets_root = s.image.assets
+    for slot in move jobs {
+        let dest = slot.dest
+        let next = match mode {
+            .InPlace => {
+                let PatchJob { dest: _, root, edits, result: _ } = move slot
+                apply_slot_serial(mut f, s, b, p, dest, root, move edits)?
+            }
+            .Prepared(par_min) => {
+                let staged_any = f.mark() != start_mark
+                apply_slot(mut f, s, b, p, move slot, par_min, staged_any)?
+            }
+        }
+        match dest {
+            .Names => out_ix.names = next
+            .Candidates => out_ix.candidates = next
+            .References => out_ix.references = next
+            .AssetPaths => out_ix.asset_paths = next
+            .Retired => out_ix.retired = next
+            .Members => out_ix.members = next
+            .Definitions => definitions = next
+            .Bindings => bindings_root = next
+            .Assets => assets_root = next
+        }
+        applied = applied | dest_bit(dest)
+        if !indexes_staged && (applied & PATCH_INDEX_MASK) == PATCH_INDEX_MASK {
+            indexes = if out_ix == empty_indexes() { blood_core.ContentDigest.zero() } else { f.stage(blood_core.packed(out_ix)) }
+            indexes_staged = true
+        }
+    }
+    blood_core.Snapshot { image: blood_core.WorkspaceImage { definitions, bindings: bindings_root, assets: assets_root }, indexes, parents }
+}
+
+/// Every mutation, including a structural join, arrives here exactly once.
+/// The roots stay local until the last final-state check has succeeded, so a
+/// refused batch is atomic: it leaves the previous snapshot untouched.
+priv fn materialize(
+    mut f: Forest, s: blood_core.Snapshot, p: Plan, parents: blood_core.Parents,
+) -> blood_core.Snapshot fails { Demand, blood_core.Conflict } {
+    let empty: Map<blood_core.ContentDigest, SealedEdges> = []
+    materialize_at(mut f, s, p, parents, move empty, COLD_PAR_MIN)?
+}
+
+/// [[materialize]] reusing validated slot references and semantic buckets from
+/// `sealed` for freshly staged `DefContent` digests in `f`. Every digest absent
+/// from `sealed` falls back to decoding `f.body` and fails closed.
+priv fn materialize_with(
+    mut f: Forest, s: blood_core.Snapshot, p: Plan, parents: blood_core.Parents,
+    move sealed: Map<blood_core.ContentDigest, SealedEdges>,
+) -> blood_core.Snapshot fails { Demand, blood_core.Conflict } {
+    materialize_at(mut f, s, p, parents, move sealed, COLD_PAR_MIN)?
+}
+
+/// [[materialize_with]] with the parallel threshold explicit, so tests can pin
+/// the serial and pooled paths of one batch to identical roots and staged order.
+priv fn materialize_at(
+    mut f: Forest, s: blood_core.Snapshot, p: Plan, parents: blood_core.Parents,
+    move sealed: Map<blood_core.ContentDigest, SealedEdges>, par_min: u64,
+) -> blood_core.Snapshot fails { Demand, blood_core.Conflict } {
+    // A large batch probes the base trees once per row: route through the cached directory
+    // pages instead of re-decoding a top and a mid page for every lookup.
+    if p.definitions.len() + p.assets.len() >= COLD_PAR_MIN { f.prepare_snapshot(s) }
+    let ix = f.indexes(s)?
+    let b = build_cells(p.definitions.len())
+    let width = if p.definitions.len() + p.assets.len() >= par_min {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+    } else { 1u64 }
+    definition_cells(f, mut b, s, ix, p, move sealed, par_min, width)?
+    asset_cells(mut f, mut b, s, p)?
+    let members = move b.members
+    b.members = []
+    let forms = move b.forms
+    b.forms = []
+    let bindings = move b.bindings
+    b.bindings = []
+    let assets = move b.assets
+    b.assets = []
+    let jobs: Vec<PatchJob> = [
+        make_slot(.Names, ix.names, []),
+        make_slot(.Candidates, ix.candidates, []),
+        make_slot(.References, ix.references, []),
+        make_slot(.AssetPaths, ix.asset_paths, []),
+        make_slot(.Retired, ix.retired, []),
+        make_slot(.Members, ix.members, move members),
+        make_slot(.Definitions, s.image.definitions, move forms),
+        make_slot(.Bindings, s.image.bindings, move bindings),
+        make_slot(.Assets, s.image.assets, move assets),
+    ]
+    if width <= 1u64 {
+        return apply_patch_jobs(mut f, s, move ix, b, p, move jobs, parents, .InPlace)?
+    }
+    let slice: [PatchJob] = std.buf.slice_mut<PatchJob>(mut jobs.items, 0u64, jobs.len())
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_for_chunks_mut<PatchJob>(mut slice, 1u64, |_k: u64, mut ch: [PatchJob]| {
+            run_tree_slot(f, s, b, p, mut ch[0], par_min, width)
+        })
+    }
+    apply_patch_jobs(mut f, s, move ix, b, p, move jobs, parents, .Prepared(par_min))?
+}

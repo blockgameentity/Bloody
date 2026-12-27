@@ -1,0 +1,471 @@
+/// Audit and invariant tests for the pure-Blood POSIX terminal exit runtime (`std/rt/term_exit/`).
+///
+/// Always checks:
+/// - `pkg/terminal/package.blood` is readable (fails closed if missing), omits `c_sources` and all
+///   migrated `exit.c` symbols, and retains `"blood_term_wake"`. Zero `.c`/`.h` files remain in
+///   `pkg/terminal/`.
+/// - All five `std/rt/term_exit/*.blood` implementation modules exist and are free of
+///   `std.Unsafe`, `.copy()`, `current_tid(`, and `host_cpu(`.
+/// - `signal.blood` declares `@c_fn("blood_term_on_signal", signal_safe: true)` and
+///   `@c_fn("blood_term_on_sigcont", signal_safe: true)`, and `std/rt/term_exit/win_exit.blood` declares
+///   the single cross-target `blood_restore_abnormal_exit` and `blood_restore_abnormal_exit_async`
+///   without `@target(os: "windows")`.
+/// - POSIX query helpers return clean baseline values on non-owned descriptors / cold state (this
+///   test checks return values only; cold `te_get_state() == 0` non-mapping is asserted in
+///   `std/rt/term_exit/state_tests.blood`).
+/// - Negative unit tests verifying the audit rejects missing manifests, nonexistent/empty IR dirs,
+///   wrong calling conventions, direct `@mmap(`, and cross-shard transitive unsafe callees.
+///
+/// Opt-in when `BLOOD_TERM_EXIT_IR_DIR` is set (skipped when unset; fails closed if set to an
+/// empty string, nonexistent directory, or directory with zero `.ll` files):
+/// - Scans all `.ll` files in `BLOOD_TERM_EXIT_IR_DIR` for zero legacy `exit.c` C symbols, verifies
+///   all four hooks are defined `hidden` with C calling convention (`ccc` or omitted default `void`,
+///   optionally `dso_local`), and walks the **transitive** cross-shard call graph from the three
+///   async roots (`blood_term_on_signal`, `blood_term_on_sigcont`,
+///   `blood_restore_abnormal_exit_async`) checking for zero `@llvm.threadlocal.address` (outside
+///   `__errno_location`/`__error`), allocators, locks/futex primitives, `mmap`/`munmap`,
+///   `setjmp`/`sigsetjmp`, or `sched_yield` (and zero `@__blood_trap_*`, `@__blood_rt_trap`, or
+///   `@llvm.trap(` when `BLOOD_TERM_EXIT_IR_OPT=1`).
+namespace terminal
+
+priv fn eia_read_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn eia_has_forbidden_legacy(ir: str) -> bool {
+    ir.contains("@blood_on_abnormal_exit(")
+        || ir.contains("@blood_exit_step(")
+        || ir.contains("@blood_finish_exit(")
+        || ir.contains("@blood_clear_abnormal_exit(")
+        || ir.contains("@blood_enter_raw(")
+        || ir.contains("@blood_abort_enter(")
+        || ir.contains("@blood_term_write_bounded(")
+        || ir.contains("@blood_term_step_for(")
+        || ir.contains("@blood_term_set_prop_for(")
+        || ir.contains("@blood_term_finish_for(")
+        || ir.contains("@blood_term_resume_err(")
+        || ir.contains("@blood_term_resume_err_for(")
+        || ir.contains("@blood_term_resume_err_for_wait(")
+        || ir.contains("@blood_term_owns_out_fd(")
+        || ir.contains("@blood_term_take_resumed(")
+        || ir.contains("@blood_term_wait_watch_tty(")
+        || ir.contains("@blood_term_write_owned_once(")
+        || ir.contains("@blood_term_read_owned_once(")
+        || ir.contains("@blood_term_replay_resume(")
+}
+
+priv fn eia_is_hidden_hook_def(line: str, sym: str) -> bool {
+    line.starts_with("define hidden ccc void @$sym(")
+        || line.starts_with("define hidden void @$sym(")
+        || line.starts_with("define hidden dso_local ccc void @$sym(")
+        || line.starts_with("define hidden dso_local void @$sym(")
+}
+
+priv fn eia_line_has_forbidden_call(line: str, check_traps: bool) -> bool {
+    if line.contains("@llvm.threadlocal.address")
+        && !line.contains("@__errno_location")
+        && !line.contains("@__error") {
+        return true
+    }
+    if line.contains("@malloc(")
+        || line.contains("@calloc(")
+        || line.contains("@realloc(")
+        || line.contains("@free(")
+        || line.contains("@rt_alloc(")
+        || line.contains("@rt_free(")
+        || line.contains("@rt_alloc_host(")
+        || line.contains("@rt_free_host(") {
+        return true
+    }
+    if line.contains("@setjmp(")
+        || line.contains("@_setjmp(")
+        || line.contains("@sigsetjmp(")
+        || line.contains("@__sigsetjmp(") {
+        return true
+    }
+    if line.contains("@pthread_mutex_")
+        || line.contains("@os_sync_wait_on_address")
+        || line.contains("@os_sync_wake_by_address_")
+        || line.contains("@__ulock_")
+        || line.contains("@syscall(")
+        || line.contains("@mmap(")
+        || line.contains("@munmap(")
+        || line.contains("@sched_yield(") {
+        return true
+    }
+    if check_traps
+        && (line.contains("@__blood_trap_")
+            || line.contains("@__blood_rt_trap")
+            || line.contains("@llvm.trap(")) {
+        return true
+    }
+    false
+}
+
+priv fn eia_copy_ascii(s: str, from: u64, to: u64) -> str {
+    let out: str = std.text.with_capacity(if to > from { to - from } else { 0u64 })
+    let i: u64 = from
+    while i < to && i < s.len() {
+        let b: u8 = std.text.byte(s, i)
+        if b < 128u8 {
+            std.text.push_byte(mut out, b)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn eia_is_sym_stop(b: u8) -> bool {
+    b == 40u8 || b == 41u8 || b == 44u8 || b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+/// Reads an LLVM `@name(` or `@"name"(` identifier starting at `at` (which points at `@`).
+/// Returns `Some((name, next_pos))` iff the identifier is immediately followed by `(`.
+priv fn eia_read_called_sym(line: str, at: u64) -> Option<(str, u64)> {
+    let n: u64 = line.len()
+    if at + 1 >= n { return .None }
+    if std.text.byte(line, at + 1u64) == 34u8 {
+        let j: u64 = at + 2u64
+        while j < n && std.text.byte(line, j) != 34u8 { j = j + 1u64 }
+        if j + 1 >= n || std.text.byte(line, j + 1) != '(' { return .None }
+        .Some((eia_copy_ascii(line, at + 2, j), j + 2))
+    } else {
+        let j: u64 = at + 1u64
+        while j < n && !eia_is_sym_stop(std.text.byte(line, j)) { j = j + 1u64 }
+        if j == at + 1 || j >= n || std.text.byte(line, j) != '(' { return .None }
+        .Some((eia_copy_ascii(line, at + 1, j), j + 1))
+    }
+}
+
+priv fn eia_extract_define_name(line: str) -> Option<str> {
+    let n: u64 = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        if std.text.byte(line, i) == 64u8 {
+            match eia_read_called_sym(line, i) {
+                .Some((name, _)) => { return .Some(name) },
+                .None => {},
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn eia_call_start(line: str) -> Option<u64> {
+    match std.text.find_sub_in(line, 0u64, line.len(), "call ") {
+        .Some(pos) => .Some(pos + 5),
+        .None => match std.text.find_sub_in(line, 0, line.len(), "invoke ") {
+            .Some(pos) => .Some(pos + 7),
+            .None => .None,
+        },
+    }
+}
+
+priv fn eia_collect_callees(line: str, check_traps: bool, mut out: Vec<str>) {
+    let .Some(start) = eia_call_start(line) else { return }
+    let i: u64 = start
+    let n: u64 = line.len()
+    while i < n {
+        if std.text.byte(line, i) == 64u8 {
+            match eia_read_called_sym(line, i) {
+                .Some((callee, next_i)) => {
+                    if check_traps || !callee.starts_with("__blood_trap_") {
+                        out.push(move callee)
+                    }
+                    i = next_i
+                    continue
+                },
+                .None => {},
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv struct EiaGraph {
+    priv ids: std.Map<str, u64>,
+    priv bad: Vec<bool>,
+    priv callees: Vec<Vec<str>>,
+    priv saw_sig: bool,
+    priv saw_cont: bool,
+    priv saw_sync: bool,
+    priv saw_async: bool,
+}
+
+priv fn eia_graph_new() -> EiaGraph {
+    EiaGraph {
+        ids: std.Map.new<str, u64>(),
+        bad: Vec.new<bool>(),
+        callees: Vec.new<Vec<str>>(),
+        saw_sig: false,
+        saw_cont: false,
+        saw_sync: false,
+        saw_async: false,
+    }
+}
+
+priv fn eia_ingest_ir(mut g: EiaGraph, ir: str, check_traps: bool) -> bool {
+    if eia_has_forbidden_legacy(ir) { return false }
+    let cur_idx: Option<u64> = .None
+    for line in std.text.lines(ir) {
+        if cur_idx is .None {
+            if !line.starts_with("define ") { continue }
+            if line.starts_with("define weak ") || line.starts_with("define weak_odr ") { continue }
+            let .Some(name) = eia_extract_define_name(line) else { continue }
+            if name == "blood_term_on_signal" {
+                if !eia_is_hidden_hook_def(line, name) { return false }
+                g.saw_sig = true
+            } else if name == "blood_term_on_sigcont" {
+                if !eia_is_hidden_hook_def(line, name) { return false }
+                g.saw_cont = true
+            } else if name == "blood_restore_abnormal_exit" {
+                if !eia_is_hidden_hook_def(line, name) { return false }
+                g.saw_sync = true
+            } else if name == "blood_restore_abnormal_exit_async" {
+                if !eia_is_hidden_hook_def(line, name) { return false }
+                g.saw_async = true
+            }
+            let idx: u64 = g.bad.len()
+            g.ids.insert(move name, idx)
+            g.bad.push(false)
+            g.callees.push(Vec.new<str>())
+            cur_idx = .Some(idx)
+        } else if line.starts_with("}") {
+            cur_idx = .None
+        } else {
+            let .Some(idx) = cur_idx else { continue }
+            if eia_line_has_forbidden_call(line, check_traps) {
+                g.bad[idx] = true
+            }
+            eia_collect_callees(line, check_traps, mut g.callees[idx])
+        }
+    }
+    true
+}
+
+priv fn eia_graph_verify(g: EiaGraph, check_traps: bool) -> bool {
+    if !(g.saw_sig && g.saw_cont && g.saw_sync && g.saw_async) { return false }
+    let roots: [str; 3] = [
+        "blood_term_on_signal",
+        "blood_term_on_sigcont",
+        "blood_restore_abnormal_exit_async",
+    ]
+    let visited: std.Set<str> = std.Set.new<str>()
+    let stack: Vec<str> = Vec.new<str>()
+    for r: u64 in 0u64..3u64 {
+        stack.push(roots[r].clone())
+    }
+    while stack.len() > 0u64 {
+        let fn_name: str = try { stack.pop()? } catch { std.NotFound { .. } => { break () } }
+        if visited.contains(fn_name.clone()) { continue }
+        let _ = visited.insert(fn_name.clone())
+        if !check_traps && fn_name.starts_with("__blood_trap_") { continue }
+        let .Some(idx) = g.ids.get_cloned_str(fn_name) else { continue }
+        if g.bad[idx] { return false }
+        let n_cal: u64 = g.callees[idx].len()
+        let c: u64 = 0u64
+        while c < n_cal {
+            let cal: str = g.callees[idx][c].clone()
+            if !visited.contains(cal.clone()) {
+                stack.push(move cal)
+            }
+            c = c + 1u64
+        }
+    }
+    true
+}
+
+priv fn eia_check_ir_texts(texts: [str], check_traps: bool) -> bool {
+    if texts.len() == 0u64 { return false }
+    let g: EiaGraph = eia_graph_new()
+    let i: u64 = 0u64
+    while i < texts.len() {
+        if !eia_ingest_ir(mut g, texts[i], check_traps) { return false }
+        i = i + 1u64
+    }
+    eia_graph_verify(g, check_traps)
+}
+
+priv fn eia_check_repo_sources_at(pkg_path: str) -> bool needs { std.sys.Fs } {
+    let .Some(pkg_txt) = eia_read_file(pkg_path) else { return false }
+    if pkg_txt.contains("exit.c") || pkg_txt.contains("c_sources") { return false }
+    if !pkg_txt.contains("\"blood_term_wake\"") { return false }
+    if pkg_txt.contains("blood_enter_raw") || pkg_txt.contains("blood_abort_enter") { return false }
+
+    let dir_entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list("pkg/terminal")?
+    } catch {
+        std.sys.IoError { .. } => { return false },
+    }
+    for ent in dir_entries {
+        if ent.name.ends_with(".c") || ent.name.ends_with(".h") { return false }
+    }
+
+    let all_files: [str; 5] = [
+        "std/rt/term_exit/abi.blood",
+        "std/rt/term_exit/state.blood",
+        "std/rt/term_exit/io.blood",
+        "std/rt/term_exit/signal.blood",
+        "std/rt/term_exit/api.blood",
+    ]
+    for i: u64 in 0u64..5u64 {
+        let .Some(src) = eia_read_file(all_files[i]) else { return false }
+        if src.contains("std.Unsafe")
+            || src.contains(".copy()")
+            || src.contains("current_tid(")
+            || src.contains("host_cpu(") {
+            return false
+        }
+    }
+
+    let .Some(sig_src) = eia_read_file("std/rt/term_exit/signal.blood") else { return false }
+    if !sig_src.contains("@c_fn(\"blood_term_on_signal\", signal_safe: true)") { return false }
+    if !sig_src.contains("@c_fn(\"blood_term_on_sigcont\", signal_safe: true)") { return false }
+
+    let .Some(twx_src) = eia_read_file("std/rt/term_exit/win_exit.blood") else { return false }
+    if !twx_src.contains("@c_fn(\"blood_restore_abnormal_exit\", signal_safe: true)") { return false }
+    if !twx_src.contains("@c_fn(\"blood_restore_abnormal_exit_async\", signal_safe: true)") { return false }
+    if twx_src.contains("@target(os: \"windows\")\n@c_fn(\"blood_restore_abnormal_exit") { return false }
+    if twx_src.contains("@target(os = \"windows\")\n@c_fn(\"blood_restore_abnormal_exit") { return false }
+    true
+}
+
+priv fn eia_check_ir_dir(dir: str, check_traps: bool) -> bool needs { std.sys.Fs } {
+    if dir.len() == 0u64 { return false }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => { return false },
+    }
+    let g: EiaGraph = eia_graph_new()
+    let saw_ll: u64 = 0u64
+    for ent in entries {
+        let name: str = ent.name
+        if !name.ends_with(".ll") { continue }
+        saw_ll = saw_ll + 1u64
+        let .Some(ir) = eia_read_file("$dir/$name") else { return false }
+        if !eia_ingest_ir(mut g, ir, check_traps) { return false }
+    }
+    saw_ll > 0u64 && eia_graph_verify(g, check_traps)
+}
+
+test "exit_ir_audit: pkg/terminal has zero C files and std/rt/term_exit keeps signal-safe hygiene" {
+    let ok: bool = provide { std.sys.SystemFs, std.mem.Arena } {
+        eia_check_repo_sources_at("pkg/terminal/package.blood")
+    }
+    assert ok
+}
+
+priv fn eia_check_one(a: str, check_traps: bool) -> bool {
+    let g: EiaGraph = eia_graph_new()
+    if !eia_ingest_ir(mut g, a, check_traps) { return false }
+    eia_graph_verify(g, check_traps)
+}
+
+priv fn eia_check_pair(a: str, b: str, check_traps: bool) -> bool {
+    let g: EiaGraph = eia_graph_new()
+    if !eia_ingest_ir(mut g, a, check_traps) { return false }
+    if !eia_ingest_ir(mut g, b, check_traps) { return false }
+    eia_graph_verify(g, check_traps)
+}
+
+test "exit_ir_audit: negative fixtures catch missing inputs, wrong CC, direct mmap, and transitive unsafe callees" {
+    let fs_neg_ok: bool = provide { std.sys.SystemFs, std.mem.Arena } {
+        !eia_check_repo_sources_at("pkg/terminal/__does_not_exist__.blood")
+            && !eia_check_ir_dir("", true)
+            && !eia_check_ir_dir("pkg/terminal/__no_such_ir_dir__", true)
+            && !eia_check_ir_dir("pkg/terminal", true)
+    }
+    assert fs_neg_ok
+
+    let valid_s0: str = "define hidden ccc void @blood_term_on_signal(i32 %s, i64 %i, i64 %u) {\n  call fastcc void @\"std.rt.te_helper\"()\n  ret void\n}\ndefine hidden void @blood_term_on_sigcont(i32 %s) {\n  ret void\n}\ndefine hidden ccc void @blood_restore_abnormal_exit() {\n  call ptr @malloc(i64 16)\n  ret void\n}\ndefine hidden void @blood_restore_abnormal_exit_async() {\n  ret void\n}\n"
+    let valid_s1: str = "define internal fastcc void @\"std.rt.te_helper\"() {\n  ret void\n}\n"
+    assert eia_check_pair(valid_s0, valid_s1, true)
+
+    // Direct @mmap inside root
+    let direct_mmap: str = "define hidden ccc void @blood_term_on_signal() {\n  %p = call ptr @mmap(ptr null, i64 4096)\n  ret void\n}\ndefine hidden void @blood_term_on_sigcont() {\n  ret void\n}\ndefine hidden void @blood_restore_abnormal_exit() {\n  ret void\n}\ndefine hidden void @blood_restore_abnormal_exit_async() {\n  ret void\n}\n"
+    assert !eia_check_one(direct_mmap, true)
+
+    // Cross-shard transitive @malloc / @mmap / @os_sync_* / @syscall / @sched_yield / @sigsetjmp
+    assert !eia_check_pair(valid_s0, "define internal fastcc void @\"std.rt.te_helper\"() {\n  %p = call ptr @malloc(i64 8)\n  ret void\n}\n", true)
+    assert !eia_check_pair(valid_s0, "define internal fastcc void @\"std.rt.te_helper\"() {\n  %p = call ptr @mmap(ptr null, i64 4096)\n  ret void\n}\n", true)
+    let hdr = "define internal fastcc void @\"std.rt.te_helper\"() {\n"
+    let wait_call = "  %r = call i32 @os_sync_wait_on_address(ptr null, i64 0, i64 4, i32 0)\n"
+    let wait_to_call = "  %r = call i32 @os_sync_wait_on_address_with_timeout(ptr null)\n"
+    let wake_call = "  %r = call i32 @os_sync_wake_by_address_any(ptr null, i64 4, i32 0)\n"
+    let ulock_call = "  %r = call i32 @__ulock_wait(i32 1, ptr null, i64 0, i32 0)\n"
+    assert !eia_check_pair(valid_s0, "${hdr}${wait_call}  ret void\n}\n", true)
+    assert !eia_check_pair(valid_s0, "${hdr}${wait_to_call}  ret void\n}\n", true)
+    assert !eia_check_pair(valid_s0, "${hdr}${wake_call}  ret void\n}\n", true)
+    assert !eia_check_pair(valid_s0, "${hdr}${ulock_call}  ret void\n}\n", true)
+    assert !eia_check_pair(valid_s0, "define internal fastcc void @\"std.rt.te_helper\"() {\n  %r = call i64 @syscall(i64 202)\n  ret void\n}\n", true)
+    assert !eia_check_pair(valid_s0, "define internal fastcc void @\"std.rt.te_helper\"() {\n  %r = call i32 @sched_yield()\n  ret void\n}\n", true)
+    assert !eia_check_pair(valid_s0, "define internal fastcc void @\"std.rt.te_helper\"() {\n  %r = call i32 @sigsetjmp(ptr null, i32 0)\n  ret void\n}\n", true)
+    assert !eia_check_pair(valid_s0, "define internal fastcc void @\"std.rt.te_helper\"() {\n  %p = call ptr @llvm.threadlocal.address.p0(ptr @foo)\n  ret void\n}\n", true)
+
+    // Transitive traps caught when check_traps == true, skipped when false (raw pre-opt)
+    let trap_s1: str = "define internal fastcc void @\"std.rt.te_helper\"() {\n  call void @__blood_trap_bounds(i64 0, i64 0)\n  ret void\n}\n"
+    let llvm_trap_s1: str = "define internal fastcc void @\"std.rt.te_helper\"() {\n  call void @llvm.trap()\n  ret void\n}\n"
+    assert !eia_check_pair(valid_s0, trap_s1, true)
+    assert !eia_check_pair(valid_s0, llvm_trap_s1, true)
+    assert eia_check_pair(valid_s0, trap_s1, false)
+
+    // Wrong calling conventions or missing `hidden` or missing root
+    let bad_fastcc: str = "define hidden fastcc void @blood_term_on_signal() {\n  ret void\n}\ndefine hidden void @blood_term_on_sigcont() {\n  ret void\n}\ndefine hidden void @blood_restore_abnormal_exit() {\n  ret void\n}\ndefine hidden void @blood_restore_abnormal_exit_async() {\n  ret void\n}\n"
+    let bad_tailcc: str = "define hidden void @blood_term_on_signal() {\n  ret void\n}\ndefine hidden tailcc void @blood_term_on_sigcont() {\n  ret void\n}\ndefine hidden void @blood_restore_abnormal_exit() {\n  ret void\n}\ndefine hidden void @blood_restore_abnormal_exit_async() {\n  ret void\n}\n"
+    let bad_coldcc: str = "define hidden void @blood_term_on_signal() {\n  ret void\n}\ndefine hidden void @blood_term_on_sigcont() {\n  ret void\n}\ndefine hidden void @blood_restore_abnormal_exit() {\n  ret void\n}\ndefine hidden coldcc void @blood_restore_abnormal_exit_async() {\n  ret void\n}\n"
+    let bad_vis: str = "define void @blood_term_on_signal() {\n  ret void\n}\ndefine hidden void @blood_term_on_sigcont() {\n  ret void\n}\ndefine hidden void @blood_restore_abnormal_exit() {\n  ret void\n}\ndefine hidden void @blood_restore_abnormal_exit_async() {\n  ret void\n}\n"
+    let missing_root: str = "define hidden void @blood_term_on_signal() {\n  ret void\n}\ndefine hidden void @blood_term_on_sigcont() {\n  ret void\n}\n"
+    assert !eia_check_one(bad_fastcc, true)
+    assert !eia_check_one(bad_tailcc, true)
+    assert !eia_check_one(bad_coldcc, true)
+    assert !eia_check_one(bad_vis, true)
+    let weak_stub: str = "define weak void @blood_restore_abnormal_exit() {\n  ret void\n}\ndefine weak void @blood_restore_abnormal_exit_async() {\n  ret void\n}\n"
+    let weak_only: str = "define hidden void @blood_term_on_signal() {\n  ret void\n}\ndefine hidden void @blood_term_on_sigcont() {\n  ret void\n}\ndefine weak void @blood_restore_abnormal_exit() {\n  ret void\n}\ndefine weak void @blood_restore_abnormal_exit_async() {\n  ret void\n}\n"
+    assert eia_check_pair(valid_s0, weak_stub, true)
+    assert eia_check_pair(weak_stub, valid_s0, true)
+    assert !eia_check_one(weak_only, true)
+    assert !eia_check_one(missing_root, true)
+    assert !eia_check_ir_texts([], true)
+}
+
+test "exit_ir_audit: POSIX query helpers return clean baseline values" {
+    let ok = if std.os.target() is .Windows | .Wasm {
+        true
+    } else {
+        provide { std.os.Libc } {
+            std.os.term_exit_resume_err() == 0i32
+                && std.os.term_exit_take_resumed() == 0i32
+                && std.os.term_exit_owns_out_fd(9999i32) == 0i32
+                && std.os.term_exit_finish_for(9999i32, 0i32) == 0i32
+                && std.os.term_exit_resume_err_for(9999i32) == 0i32
+                && std.os.term_exit_resume_err_for_wait(9999i32, -1i32) == 0i32
+                && std.os.term_exit_wait_watch_tty(9999i32, -1i32, -1i32, -1i32) == 1i32
+                && std.os.term_exit_replay_resume() == std.os.EINVAL
+        }
+    }
+    assert ok
+}
+
+test "exit_ir_audit: opt-in emitted LLVM IR directory satisfies transitive async-signal contract" {
+    let ok = if std.os.target() is .Windows | .Wasm {
+        true
+    } else {
+        provide { std.sys.SystemEnv, std.sys.SystemFs, std.mem.Arena } {
+            match std.sys.Env.var("BLOOD_TERM_EXIT_IR_DIR") {
+                .Some(dir) => {
+                    let check_traps = std.sys.Env.var("BLOOD_TERM_EXIT_IR_OPT") == .Some("1")
+                    eia_check_ir_dir(dir, check_traps)
+                },
+                .None => true,
+            }
+        }
+    }
+    assert ok
+}

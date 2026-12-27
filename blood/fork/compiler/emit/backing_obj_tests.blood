@@ -1,0 +1,647 @@
+/// Unit tests for portable prebuilt backing-object keys (`EMIT_BACKING_OBJ_DOMAIN`),
+/// eligibility/bypass gates, `emit_backing_obj` safety, `compile_objects_backed` isolation,
+/// and `emit_closed_shards` persistence under `b<hex>.o` without weakening `CcIdentity` caches.
+namespace blood.emit;
+
+priv fn bo_emitter(seed: u64, tool_flags: str) -> compiler.UnitEmitterId fails { EmitFault } {
+    try { compiler.unit_emitter_id(blood.Hash.def(blood.Hash { a: seed, b: seed + 1u64, c: seed + 2u64, d: seed + 3u64 }), tool_flags)? } catch {
+        compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: "emitter", reason }
+    }
+}
+
+priv fn bo_base_flags() -> Vec<str> {
+    [
+        "-O1",
+        "-march=x86-64-v3",
+        "-ffp-contract=off",
+        "-Wno-override-module",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-faddrsig",
+        "-fPIC",
+        "--target=x86_64-unknown-linux-gnu",
+    ]
+}
+
+priv fn bo_with_flag(base: Vec<str>, extra: str) -> Vec<str> {
+    let out = base.clone()
+    out.push(extra.clone())
+    out
+}
+
+priv fn bo_with_flags(base: Vec<str>, extras: Vec<str>) -> Vec<str> {
+    let out = base.clone()
+    for e in extras { out.push(e.clone()) }
+    out
+}
+
+priv fn bo_replace_flag(base: Vec<str>, old: str, repl: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in base {
+        if f == old {
+            if repl != "" { out.push(repl.clone()) }
+        } else {
+            out.push(f.clone())
+        }
+    }
+    out
+}
+
+priv fn bo_key(cc: CcIdentity, purpose: blood.drive_core.EmitPurpose, emitter: compiler.UnitEmitterId, remarks: bool, hex: str) -> blood.Hash {
+    blood.Hash.of_def(emit_backing_key(cc, purpose, emitter, remarks, hex))
+}
+
+priv fn bo_nlink(path: str) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    std.sys.stat_nlink(std.os.lstat(path)?)
+}
+
+priv fn bo_expect_cc_spawn(plan: EmitPlan, cfg: EmitConfig, objs_dir: str, backing_dir: str) -> bool needs { std.os.Libc } fails { EmitFault } {
+    try {
+        let _ = compile_objects_backed(plan, cfg, objs_dir, false, Option<str>.Some { value: backing_dir.clone() })?
+        false
+    } catch {
+        EmitFault.CcSpawn { .. } => true
+        other => fail other
+    }
+}
+
+priv fn bo_expect_closed_cc_spawn(plan: ShardPlan, mut inp: DirectEmitInput, receipts: ObjectReceipts) -> bool needs { std.os.Libc } fails { EmitFault } {
+    try {
+        let _ = emit_closed_shards(plan, mut inp, receipts)?
+        false
+    } catch {
+        EmitFault.CcSpawn { .. } => true
+        other => fail other
+    }
+}
+
+test "backing key ignores CcIdentity.version, cc_path, and CcBackend while local emit_obj_key separates them" {
+    let em = bo_emitter(11u64, "")?
+    let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let flags = bo_base_flags()
+    let cc_a = CcIdentity { version: "clang version 18.1.3\nblake3:aaaa", target: "x86_64-unknown-linux-gnu", flags: flags.clone(), backend: CcBackend.Clang }
+    let cc_b = CcIdentity { version: "clang version 23.0.0\nblake3:bbbb", target: "x86_64-pc-linux-gnu", flags: flags.clone(), backend: CcBackend.Clang }
+    let cc_c = CcIdentity { version: "libLLVM blake3:cccc r16", target: "x86_64-unknown-linux-gnu", flags: flags.clone(), backend: CcBackend.LibLlvm }
+    let cfg_a = EmitConfig { purpose: .Release, emitter: em.clone(), cc: cc_a.clone(), cc_path: "/usr/bin/clang-18" }
+    let cfg_b = EmitConfig { purpose: .Release, emitter: em.clone(), cc: cc_b.clone(), cc_path: "/opt/llvm-23/bin/clang" }
+    let cfg_c = EmitConfig { purpose: .Release, emitter: em.clone(), cc: cc_c.clone(), cc_path: "/custom/wrapper" }
+
+    let ka = bo_key(cfg_a.cc, cfg_a.purpose, cfg_a.emitter, cfg_a.remarks, hex)
+    let kb = bo_key(cfg_b.cc, cfg_b.purpose, cfg_b.emitter, cfg_b.remarks, hex)
+    let kc = bo_key(cfg_c.cc, cfg_c.purpose, cfg_c.emitter, cfg_c.remarks, hex)
+    assert ka.eq(kb) && kb.eq(kc)
+
+    let la = blood.Hash.of_def(emit_obj_key(cc_a, hex))
+    let lb = blood.Hash.of_def(emit_obj_key(cc_b, hex))
+    let lc = blood.Hash.of_def(emit_obj_key(cc_c, hex))
+    assert !la.eq(lb) && !lb.eq(lc) && !la.eq(lc)
+
+    let bname = backing_obj_name(cc_a, .Release, em, false, hex)
+    let lname = emit_shard_obj_name(cc_a, hex)
+    assert bname.len() == 67u64 && bname.starts_with("b") && bname.ends_with(".o")
+    assert emit_obj_name_ok(bname) && bname != lname && lname.starts_with("o")
+
+    // Darwin kernel suffix normalization matches across host OS versions.
+    let mac_flags: Vec<str> = ["-O0", "-mcpu=apple-m1", "-gline-tables-only"]
+    let mac24 = CcIdentity { version: "Apple clang 16", target: "arm64-apple-darwin24.0.0", flags: mac_flags.clone() }
+    let mac27 = CcIdentity { version: "Apple clang 17", target: "arm64-apple-darwin27.0.0", flags: mac_flags }
+    assert bo_key(mac24, .Dev, em, false, hex).eq(bo_key(mac27, .Dev, em, false, hex))
+}
+
+test "backing key changes whenever any ABI, ISA, codegen, emitter, or IR input changes" {
+    let em1 = bo_emitter(100u64, "")?
+    let em2 = bo_emitter(200u64, "")?
+    let em_flag = bo_emitter(100u64, "tag=v2")?
+    let hex1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let hex2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let base_flags = bo_base_flags()
+    let base_cc = CcIdentity { version: "v1", target: "x86_64-unknown-linux-gnu", flags: base_flags.clone() }
+    let base_k = bo_key(base_cc, .Release, em1, false, hex1)
+
+    // Target triple and Apple deployment target.
+    let musl = CcIdentity { target: "x86_64-unknown-linux-musl", flags: bo_replace_flag(base_flags, "--target=x86_64-unknown-linux-gnu", "--target=x86_64-unknown-linux-musl"), ..base_cc.clone() }
+    let arm = CcIdentity { target: "aarch64-unknown-linux-gnu", flags: bo_replace_flag(bo_replace_flag(base_flags, "--target=x86_64-unknown-linux-gnu", "--target=aarch64-unknown-linux-gnu"), "-march=x86-64-v3", "-mcpu=generic"), ..base_cc.clone() }
+    let mac15 = CcIdentity { target: "arm64-apple-darwin", flags: bo_replace_flag(base_flags, "--target=x86_64-unknown-linux-gnu", "--target=arm64-apple-macosx15.0"), ..base_cc.clone() }
+    let mac14_flags = bo_replace_flag(
+        base_flags, "--target=x86_64-unknown-linux-gnu", "--target=arm64-apple-macosx14.4",
+    )
+    let mac14 = CcIdentity { target: "arm64-apple-darwin", flags: mac14_flags, ..base_cc.clone() }
+    assert !base_k.eq(bo_key(musl, .Release, em1, false, hex1))
+    assert !base_k.eq(bo_key(arm, .Release, em1, false, hex1))
+    assert !bo_key(mac15, .Release, em1, false, hex1).eq(bo_key(mac14, .Release, em1, false, hex1))
+
+    // Resolved CPU, literal native, and probed native feature lists.
+    let v4 = CcIdentity { flags: bo_replace_flag(base_flags, "-march=x86-64-v3", "-march=x86-64-v4"), ..base_cc.clone() }
+    let v2 = CcIdentity { flags: bo_replace_flag(base_flags, "-march=x86-64-v3", "-march=x86-64-v2"), ..base_cc.clone() }
+    let generic = CcIdentity { flags: bo_replace_flag(base_flags, "-march=x86-64-v3", ""), ..base_cc.clone() }
+    let raw_native = CcIdentity { flags: bo_replace_flag(base_flags, "-march=x86-64-v3", "-march=native"), ..base_cc.clone() }
+    let nat_a = CcIdentity { flags: bo_with_flags(bo_replace_flag(base_flags, "-march=x86-64-v3", "-march=znver4"), ["-Xclang", "-target-feature", "-Xclang", "+avx512f"]), ..base_cc.clone() }
+    let nat_b = CcIdentity { flags: bo_with_flags(bo_replace_flag(base_flags, "-march=x86-64-v3", "-march=znver4"), ["-Xclang", "-target-feature", "-Xclang", "-avx512f"]), ..base_cc.clone() }
+    assert !base_k.eq(bo_key(v4, .Release, em1, false, hex1))
+    assert !base_k.eq(bo_key(v2, .Release, em1, false, hex1))
+    assert !base_k.eq(bo_key(generic, .Release, em1, false, hex1))
+    assert !bo_key(generic, .Release, em1, false, hex1).eq(bo_key(raw_native, .Release, em1, false, hex1))
+    assert !bo_key(nat_a, .Release, em1, false, hex1).eq(bo_key(nat_b, .Release, em1, false, hex1))
+    assert !base_k.eq(bo_key(nat_a, .Release, em1, false, hex1))
+
+    // Purpose: Release stays distinct from the shared Dev/Test -O0 tag (obj_receipt_purpose_tag).
+    let k_dev = bo_key(base_cc, .Dev, em1, false, hex1)
+    let k_test = bo_key(base_cc, .Test, em1, false, hex1)
+    assert !base_k.eq(k_dev) && !base_k.eq(k_test) && k_dev.eq(k_test)
+
+    // Optimization level.
+    let o0 = CcIdentity { flags: bo_replace_flag(base_flags, "-O1", "-O0"), ..base_cc.clone() }
+    let o2 = CcIdentity { flags: bo_replace_flag(base_flags, "-O1", "-O2"), ..base_cc.clone() }
+    let o3 = CcIdentity { flags: bo_replace_flag(base_flags, "-O1", "-O3"), ..base_cc.clone() }
+    assert !base_k.eq(bo_key(o0, .Release, em1, false, hex1))
+    assert !base_k.eq(bo_key(o2, .Release, em1, false, hex1))
+    assert !base_k.eq(bo_key(o3, .Release, em1, false, hex1))
+    assert !bo_key(o2, .Release, em1, false, hex1).eq(bo_key(o3, .Release, em1, false, hex1))
+
+    // Reloc model.
+    let nopic = CcIdentity { flags: bo_replace_flag(base_flags, "-fPIC", "-fno-pic"), ..base_cc.clone() }
+    let pie = CcIdentity { flags: bo_replace_flag(base_flags, "-fPIC", "-fPIE"), ..base_cc.clone() }
+    let def_reloc = CcIdentity { flags: bo_replace_flag(base_flags, "-fPIC", ""), ..base_cc.clone() }
+    assert !base_k.eq(bo_key(nopic, .Release, em1, false, hex1))
+    assert !base_k.eq(bo_key(pie, .Release, em1, false, hex1))
+    assert !base_k.eq(bo_key(def_reloc, .Release, em1, false, hex1))
+    assert !bo_key(nopic, .Release, em1, false, hex1).eq(bo_key(pie, .Release, em1, false, hex1))
+
+    // Code model.
+    let cm_small = CcIdentity { flags: bo_with_flag(base_flags, "-mcmodel=small"), ..base_cc.clone() }
+    let cm_med = CcIdentity { flags: bo_with_flag(base_flags, "-mcmodel=medium"), ..base_cc.clone() }
+    assert !base_k.eq(bo_key(cm_small, .Release, em1, false, hex1))
+    assert !bo_key(cm_small, .Release, em1, false, hex1).eq(bo_key(cm_med, .Release, em1, false, hex1))
+
+    // TLS model and dialect.
+    let tls_ie = CcIdentity { flags: bo_with_flag(base_flags, "-ftls-model=initial-exec"), ..base_cc.clone() }
+    let tls_le = CcIdentity { flags: bo_with_flag(base_flags, "-ftls-model=local-exec"), ..base_cc.clone() }
+    let tls_gnu2 = CcIdentity { flags: bo_with_flag(base_flags, "-mtls-dialect=gnu2"), ..base_cc.clone() }
+    assert !base_k.eq(bo_key(tls_ie, .Release, em1, false, hex1))
+    assert !bo_key(tls_ie, .Release, em1, false, hex1).eq(bo_key(tls_le, .Release, em1, false, hex1))
+    assert !base_k.eq(bo_key(tls_gnu2, .Release, em1, false, hex1))
+
+    // Debug info.
+    let dbg_line = CcIdentity { flags: bo_with_flag(base_flags, "-gline-tables-only"), ..base_cc.clone() }
+    let dbg_full = CcIdentity { flags: bo_with_flag(base_flags, "-g2"), ..base_cc.clone() }
+    let dbg_d4 = CcIdentity { flags: bo_with_flag(base_flags, "-gdwarf-4"), ..base_cc.clone() }
+    assert !base_k.eq(bo_key(dbg_line, .Release, em1, false, hex1))
+    assert !bo_key(dbg_line, .Release, em1, false, hex1).eq(bo_key(dbg_full, .Release, em1, false, hex1))
+    assert !bo_key(dbg_full, .Release, em1, false, hex1).eq(bo_key(dbg_d4, .Release, em1, false, hex1))
+
+    // Overflow mode.
+    let wrapv = CcIdentity { flags: bo_with_flag(base_flags, "-fwrapv"), ..base_cc.clone() }
+    let trapv = CcIdentity { flags: bo_with_flag(base_flags, "-ftrapv"), ..base_cc.clone() }
+    assert !base_k.eq(bo_key(wrapv, .Release, em1, false, hex1))
+    assert !bo_key(wrapv, .Release, em1, false, hex1).eq(bo_key(trapv, .Release, em1, false, hex1))
+
+    // Sanitizer, LTO, PGO, remarks, emitter, content digest, and remaining driver flags.
+    let asan = CcIdentity { flags: bo_with_flag(base_flags, "-fsanitize=address"), ..base_cc.clone() }
+    let tsan = CcIdentity { flags: bo_with_flag(base_flags, "-fsanitize=thread"), ..base_cc.clone() }
+    let lto_thin = CcIdentity { flags: bo_with_flag(base_flags, "-flto=thin"), ..base_cc.clone() }
+    let lto_full = CcIdentity { flags: bo_with_flag(base_flags, "-flto=full"), ..base_cc.clone() }
+    let pgo_gen = CcIdentity { flags: bo_with_flag(base_flags, "-fprofile-generate"), ..base_cc.clone() }
+    let fp_fast = CcIdentity { flags: bo_replace_flag(base_flags, "-ffp-contract=off", "-ffp-contract=fast"), ..base_cc.clone() }
+    assert !base_k.eq(bo_key(asan, .Release, em1, false, hex1))
+    assert !bo_key(asan, .Release, em1, false, hex1).eq(bo_key(tsan, .Release, em1, false, hex1))
+    assert !base_k.eq(bo_key(lto_thin, .Release, em1, false, hex1))
+    assert !bo_key(lto_thin, .Release, em1, false, hex1).eq(bo_key(lto_full, .Release, em1, false, hex1))
+    assert !base_k.eq(bo_key(pgo_gen, .Release, em1, false, hex1))
+    assert !base_k.eq(bo_key(base_cc, .Release, em1, true, hex1))
+    assert !base_k.eq(bo_key(base_cc, .Release, em2, false, hex1))
+    assert !base_k.eq(bo_key(base_cc, .Release, em_flag, false, hex1))
+    assert !base_k.eq(bo_key(base_cc, .Release, em1, false, hex2))
+    assert !base_k.eq(bo_key(fp_fast, .Release, em1, false, hex1))
+}
+
+test "backing key preserves flag order and omitted-vs-explicit CPU flags while ignoring output paths" {
+    let em = bo_emitter(303u64, "")?
+    let hex = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    let base_flags = bo_base_flags()
+    let base_cc = CcIdentity { version: "clang 18", target: "x86_64-unknown-linux-gnu", flags: base_flags.clone() }
+
+    // Optimization flag order: `-O2 -Os` vs `-Os -O2` (and duplicate/overridden flags) must differ.
+    let no_opt = bo_replace_flag(base_flags, "-O1", "")
+    let o2_os = CcIdentity { flags: bo_with_flags(no_opt, ["-O2", "-Os"]), ..base_cc.clone() }
+    let os_o2 = CcIdentity { flags: bo_with_flags(no_opt, ["-Os", "-O2"]), ..base_cc.clone() }
+    let o2_o3 = CcIdentity { flags: bo_with_flags(no_opt, ["-O2", "-O3"]), ..base_cc.clone() }
+    let only_o3 = CcIdentity { flags: bo_with_flag(no_opt, "-O3"), ..base_cc.clone() }
+    assert !bo_key(o2_os, .Release, em, false, hex).eq(bo_key(os_o2, .Release, em, false, hex))
+    assert !bo_key(o2_o3, .Release, em, false, hex).eq(bo_key(only_o3, .Release, em, false, hex))
+
+    // Reordered/duplicate machine and reloc flags must differ.
+    let v2_v3 = CcIdentity { flags: bo_with_flags(bo_replace_flag(base_flags, "-march=x86-64-v3", ""), ["-march=x86-64-v2", "-march=x86-64-v3"]), ..base_cc.clone() }
+    let pic_nopic = CcIdentity { flags: bo_with_flag(base_flags, "-fno-pic"), ..base_cc.clone() }
+    let only_nopic = CcIdentity { flags: bo_replace_flag(base_flags, "-fPIC", "-fno-pic"), ..base_cc.clone() }
+    assert !bo_key(v2_v3, .Release, em, false, hex).eq(bo_key(base_cc, .Release, em, false, hex))
+    assert !bo_key(pic_nopic, .Release, em, false, hex).eq(bo_key(only_nopic, .Release, em, false, hex))
+
+    // Omitted `-march` vs explicit `-march=x86-64` (and omitted vs explicit `-mcpu=apple-m1`) must differ.
+    let no_march_flags = bo_replace_flag(base_flags, "-march=x86-64-v3", "")
+    let omit_march = CcIdentity { flags: no_march_flags.clone(), ..base_cc.clone() }
+    let explicit_x86_64 = CcIdentity { flags: bo_with_flag(no_march_flags, "-march=x86-64"), ..base_cc.clone() }
+    assert !bo_key(omit_march, .Release, em, false, hex).eq(bo_key(explicit_x86_64, .Release, em, false, hex))
+
+    let mac_x64_omit = CcIdentity { version: "Apple clang 16", target: "x86_64-apple-darwin", flags: ["-O2", "--target=x86_64-apple-macosx15.0"] }
+    let mac_x64_expl = CcIdentity { flags: ["-O2", "-march=x86-64", "--target=x86_64-apple-macosx15.0"], ..mac_x64_omit.clone() }
+    assert !bo_key(mac_x64_omit, .Release, em, false, hex).eq(bo_key(mac_x64_expl, .Release, em, false, hex))
+
+    let mac_arm_omit = CcIdentity { version: "Apple clang 16", target: "arm64-apple-darwin", flags: ["-O0", "-gline-tables-only"] }
+    let mac_arm_expl = CcIdentity { flags: ["-O0", "-mcpu=apple-m1", "-gline-tables-only"], ..mac_arm_omit.clone() }
+    assert !bo_key(mac_arm_omit, .Dev, em, false, hex).eq(bo_key(mac_arm_expl, .Dev, em, false, hex))
+
+    // Concrete non-native `-mtune` stays eligible and is distinguished from omitted `-mtune`.
+    let tuned = CcIdentity { flags: bo_with_flag(base_flags, "-mtune=x86-64-v3"), ..base_cc.clone() }
+    assert emit_cc_backing_eligible(tuned, false)
+    assert !bo_key(tuned, .Release, em, false, hex).eq(bo_key(base_cc, .Release, em, false, hex))
+
+    // Different output paths (`-o`, `-o<path>`, `--output`, `--output=`), `CcIdentity.version`,
+    // `cc_path`, and `CcBackend` produce the exact same portable backing key.
+    let cfg_a = EmitConfig {
+        purpose: .Release,
+        emitter: em.clone(),
+        cc: CcIdentity { version: "clang version 18.1.3\nblake3:1111", target: "x86_64-unknown-linux-gnu", flags: bo_with_flags(base_flags, ["-o", "/tmp/a/x.o"]), backend: CcBackend.Clang },
+        cc_path: "/usr/bin/clang-18",
+    }
+    let cfg_b = EmitConfig {
+        purpose: .Release,
+        emitter: em.clone(),
+        cc: CcIdentity { version: "clang version 23.0.0\nblake3:2222", target: "x86_64-pc-linux-gnu", flags: bo_with_flags(base_flags, ["-o", "/tmp/b/x.o"]), backend: CcBackend.Clang },
+        cc_path: "/opt/llvm-23/bin/clang",
+    }
+    let cfg_c = EmitConfig {
+        purpose: .Release,
+        emitter: em.clone(),
+        cc: CcIdentity { version: "libLLVM blake3:3333 r16", target: "x86_64-unknown-linux-gnu", flags: bo_with_flag(base_flags, "-o/tmp/c/x.o"), backend: CcBackend.LibLlvm },
+        cc_path: "/custom/clang",
+    }
+    let cfg_d = CcIdentity { flags: bo_with_flags(base_flags, ["--output", "/tmp/d/x.o"]), ..base_cc.clone() }
+    let cfg_e = CcIdentity { flags: bo_with_flag(base_flags, "--output=/tmp/e/x.o"), ..base_cc.clone() }
+    let ka = bo_key(cfg_a.cc, cfg_a.purpose, cfg_a.emitter, cfg_a.remarks, hex)
+    let kb = bo_key(cfg_b.cc, cfg_b.purpose, cfg_b.emitter, cfg_b.remarks, hex)
+    let kc = bo_key(cfg_c.cc, cfg_c.purpose, cfg_c.emitter, cfg_c.remarks, hex)
+    let kd = bo_key(cfg_d, .Release, em, false, hex)
+    let ke = bo_key(cfg_e, .Release, em, false, hex)
+    let k0 = bo_key(base_cc, .Release, em, false, hex)
+    assert emit_cc_backing_eligible(cfg_a.cc, false) && emit_cc_backing_eligible(cfg_b.cc, false)
+    assert ka.eq(kb) && kb.eq(kc) && kc.eq(kd) && kd.eq(ke) && ke.eq(k0)
+
+    // `-object-file-name=` is distinct from `-o<path>` and must not be stripped.
+    let ofn_a = CcIdentity { flags: bo_with_flag(base_flags, "-object-file-name=a.o"), ..base_cc.clone() }
+    let ofn_b = CcIdentity { flags: bo_with_flag(base_flags, "-object-file-name=b.o"), ..base_cc.clone() }
+    assert !bo_key(ofn_a, .Release, em, false, hex).eq(bo_key(ofn_b, .Release, em, false, hex))
+
+    // Darwin kernel suffix inside `--target=` also normalizes across host OS versions.
+    let t24 = CcIdentity { version: "Apple clang 16", target: "arm64-apple-darwin24.0.0", flags: ["-O0", "--target=arm64-apple-darwin24.0.0"] }
+    let t27 = CcIdentity { version: "Apple clang 17", target: "arm64-apple-darwin27.0.0", flags: ["-O0", "--target=arm64-apple-darwin27.0.0"] }
+    assert bo_key(t24, .Dev, em, false, hex).eq(bo_key(t27, .Dev, em, false, hex))
+}
+
+test "emit_backing_obj rejects symlinks and unsafe filenames, and compile_objects_backed bypasses ineligible builds" {
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "emit-backing-safe")?
+        defer { std.os.remove_all(dir) ?? () }
+        let backing = "$dir/backing"
+        let outside = "$dir/outside"
+        std.os.mkdir_all(backing)?
+        std.os.mkdir_all(outside)?
+        let payload = std.bytes.of_str("\x7fELFbacking")
+        std.os.replace_file("$outside/escape.o", payload.view_of(), std.os.Durability.RenameOnly)?
+        std.os.replace_file("$backing/good.o", payload.view_of(), std.os.Durability.RenameOnly)?
+        std.os.mkdir_all("$backing/dir.o")?
+        std.os.mkdir_all("$backing/sub")?
+        std.os.replace_file("$backing/sub/file.o", payload.view_of(), std.os.Durability.RenameOnly)?
+
+        let b_opt = Option<str>.Some { value: backing.clone() }
+        assert emit_backing_obj("", "good.o", b_opt, false) == Option.Some { value: std.path.join_in(std.path.host_flavor(), backing, "good.o") }
+        assert emit_backing_obj("", "good.o", b_opt, true) is Option.None
+        assert emit_backing_obj("", "good.o", Option<str>.Some { value: "   " }, false) is Option.None
+        assert emit_backing_obj("$outside/escape.o", "good.o", b_opt, false) is Option.None
+        assert emit_backing_obj("", "dir.o", b_opt, false) is Option.None
+
+        for bad in ["", ".", "..", "../outside/escape.o", "sub/file.o", "a\\b.o", "C:good.o", "bad\0name.o"] {
+            assert emit_backing_obj("", bad, b_opt, false) is Option.None
+        }
+        if std.os.target_os() < 2u8 {
+            cc_test_symlink(backing, "link.o", "$backing/good.o")?
+            assert emit_backing_obj("", "link.o", b_opt, false) is Option.None
+        }
+
+        // Cross-version hit in compile_objects_backed when only CcIdentity.version differs.
+        let target = "x86_64-unknown-linux-gnu"
+        let (plan, bytes_hex) = emit_cc_test_plan(target)
+        let em = bo_emitter(42u64, "")?
+        let base_flags: Vec<str> = ["-O0", "-gline-tables-only", "-march=x86-64-v3", "-fPIC", "--target=$target"]
+        let cc_a = CcIdentity { version: "clang 18\nblake3:1111", target: target.clone(), flags: base_flags.clone() }
+        let cc_b = CcIdentity { version: "clang 23\nblake3:2222", target: target.clone(), flags: base_flags.clone() }
+        let bpath = emit_backing_obj_path(backing, cc_a, .Dev, em, false, bytes_hex)
+        std.os.replace_file(bpath, payload.view_of(), std.os.Durability.RenameOnly)?
+
+        // A directory holding only `o<local>.o` must NOT satisfy portable backing lookup.
+        let local_only = "$dir/local-only"
+        std.os.mkdir_all(local_only)?
+        std.os.replace_file(emit_obj_path(local_only, cc_b, bytes_hex), payload.view_of(), std.os.Durability.RenameOnly)?
+        let host_cache = "$dir/host-cache"
+        std.os.mkdir_all(host_cache)?
+        let cfg_b = EmitConfig { purpose: .Dev, emitter: em.clone(), cc: cc_b.clone(), cc_path: "/nonexistent-clang", host_cache: Option<str>.Some { value: host_cache.clone() } }
+        assert bo_expect_cc_spawn(plan, cfg_b, "$dir/objs-miss", local_only)?
+
+        let hit = compile_objects_backed(plan, cfg_b, "$dir/objs-hit", false, b_opt)?
+        assert hit.compiled == 0u64 && hit.reused == 1u64 && hit.backing_hits == 1u64 && hit.host_hits == 0u64 && hit.host_misses == 0u64
+        assert !std.os.exists(emit_obj_path("$dir/objs-hit", cc_b, bytes_hex))?
+        assert !std.os.exists(emit_obj_path(host_cache, cc_b, bytes_hex))?
+        assert hit.backing_paths.lookup(emit_shard_obj_name(cc_b, bytes_hex)) == Option.Some { value: bpath.clone() }
+        if std.os.target_os() < 2u8 { assert bo_nlink(bpath)? == 1u64 }
+
+        // A symlinked backing entry is ignored by compile_objects_backed too.
+        if std.os.target_os() < 2u8 {
+            let sym_dir = "$dir/sym-backing"
+            std.os.mkdir_all(sym_dir)?
+            cc_test_symlink(sym_dir, backing_obj_name(cc_b, .Dev, em, false, bytes_hex), "$backing/good.o")?
+            assert bo_expect_cc_spawn(plan, cfg_b, "$dir/objs-sym", sym_dir)?
+        }
+
+        // Eligibility checks and compile_objects_backed bypass for sanitizer, LTO, PGO, remarks, profile, raw native, blank target.
+        let bad_ccs: Vec<(CcIdentity, bool)> = [
+            (CcIdentity { flags: bo_with_flag(base_flags, "-fsanitize=address"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-fsanitize=thread"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-fsanitize=undefined"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-fsanitize=memory"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-flto=thin"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-flto=full"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-flto=auto"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-fprofile-generate"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-fprofile-use=/tmp/p.profdata"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-fprofile-use"), ..cc_b.clone() }, false),
+            (cc_b.clone(), true),
+            (emit_cc_profile_identity(cc_b), false),
+            (CcIdentity { flags: bo_replace_flag(base_flags, "-march=x86-64-v3", "-march=native"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_replace_flag(base_flags, "-march=x86-64-v3", "-mcpu=NATIVE"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flags(base_flags, ["-Xclang", "-target-cpu", "-Xclang", "native"]), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_replace_flag(base_flags, "-march=x86-64-v3", "-mtune=native"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-mtune=NATIVE"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "--tune=native"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "--mtune=native"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-tune-cpu=native"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-target-cpu=native"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-march=native+avx512f"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-mcpu=native+nosimd"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flags(base_flags, ["-mtune", "native"]), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flags(base_flags, ["-march", "native"]), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flags(base_flags, ["-mcpu", "native"]), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flags(base_flags, ["-target-cpu", "native"]), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flags(base_flags, ["-mtune", "-fsanitize=address"]), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flags(base_flags, ["-Xclang", "-fsanitize=address"]), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-Xclang=-fsanitize=address"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flags(base_flags, ["-Xclang", "-flto=thin"]), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-Xclang=-flto=thin"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flags(base_flags, ["-Xclang", "-target-feature", "-Xclang", "+avx512f"]), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-Xclang"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flags(base_flags, ["-Xcc", "-fsanitize=address"]), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-Xcc=-flto=thin"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flags(base_flags, ["-mllvm", "-stats"]), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-mllvm=-x86-asm-syntax=intel"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-cc1"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-cc1as"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "@/tmp/flags.rsp"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flags(base_flags, ["-o", "@/tmp/flags.rsp"]), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flags(base_flags, ["-target", "@/tmp/flags.rsp"]), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "--config=/tmp/clang.cfg"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-o"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flags(base_flags, ["-o", "-ffp-contract=off"]), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-target"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flags(base_flags, ["--", "/tmp/in.ll"]), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "/tmp/in.ll"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-fsanitize-coverage=trace-pc-guard"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-fembed-bitcode"), ..cc_b.clone() }, false),
+            (CcIdentity { flags: bo_with_flag(base_flags, "-fthinlto-index=/tmp/x.thinlto.bc"), ..cc_b.clone() }, false),
+            (CcIdentity { target: "", flags: ["-O0"], ..cc_b.clone() }, false),
+        ]
+        assert emit_cc_backing_eligible(cc_b, false)
+        for idx: u64 in 0..bad_ccs.len() {
+            let (bcc, rem) = bad_ccs[idx]
+            assert !emit_cc_backing_eligible(bcc, rem)
+            let bp = emit_backing_obj_path(backing, bcc, .Dev, em, rem, bytes_hex)
+            std.os.replace_file(bp, payload.view_of(), std.os.Durability.RenameOnly)?
+            let bcfg = EmitConfig { purpose: .Dev, emitter: em.clone(), cc: bcc.clone(), cc_path: "/nonexistent-clang", remarks: rem }
+            assert bo_expect_cc_spawn(plan, bcfg, "$dir/objs-bad-$idx", backing)?
+        }
+    }
+}
+
+test "emit_closed_shards stores backing hits under b<hex>.o only, invalidates without backing, and bypasses cold_oracle/sanitizer/LTO" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "emit-backing-closed")?
+        defer { std.os.remove_all(dir) ?? () }
+        let target = blood.drive_core.host_target_triple()
+        let cc_path = blood.drive_core.cc_program()
+        let flags = cc_target_flags_for_kind_with_version(.Dev, target, "", .Off, .Off, .Executable, "")
+        let cc_a = CcIdentity { version: "clang version 18\nblake3:1111", target: target.clone(), flags: flags.clone(), backend: CcBackend.Clang }
+        let cc_b = CcIdentity { version: "clang version 23\nblake3:2222", target: target.clone(), flags: flags.clone(), backend: CcBackend.Clang }
+        let em = bo_emitter(77u64, "")?
+        let entry_ir = "target triple = \"$target\"\ndefine i32 @bo_closed_entry() {\nentry:\n  ret i32 7\n}\n"
+        let entry_unit = san_raw_unit("entry", entry_ir)
+        let rt_stub = EmittedUnit { name: "rt", ir: "", key: blood.Hash.def(ed_hash(701)), bytes_hex: "", shared: [] }
+        let base_table = efc_sample_table(target, false)?
+        let table = EmitFrozenTable { emitter: em.clone(), ..base_table }
+        let plan = ShardPlan {
+            roots: blood.query.RootSpec.Main { entry: blood.ingest.Lineage { hi: 7u64, lo: 7u64 } },
+            target: target.clone(),
+            nodes: [],
+            shards: [ShardSpec { kind: ShardKind.EntryShard, spec_digest: ed_hash(702), members: [] }],
+        }
+
+        // Compile once with `cc_a` and plant its bytes in `backing` under the portable `b<hex>.o` key.
+        let seed_objs = "$dir/seed-objs"
+        let seed_plan = EmitPlan { target: target.clone(), units: [entry_unit.clone()], hits: 0u64, renders: 1u64 }
+        let seed_cfg = EmitConfig { purpose: .Dev, emitter: em.clone(), cc: cc_a.clone(), cc_path }
+        let _ = compile_objects(seed_plan, seed_cfg, seed_objs)?
+        let raw = std.bytes.Bytes.new()
+        std.os.read_file(emit_obj_path(seed_objs, cc_a, entry_unit.bytes_hex), mut raw)?
+        let backing = "$dir/backing"
+        std.os.mkdir_all(backing)?
+        let bname = backing_obj_name(cc_a, .Dev, em, false, entry_unit.bytes_hex)
+        let bpath = std.path.join_in(std.path.host_flavor(), backing, bname)
+        std.os.replace_file(bpath, raw.view_of(), std.os.Durability.RenameOnly)?
+
+        let objs = "$dir/objs"
+        let host_cache = "$dir/host-cache"
+        std.os.mkdir_all(host_cache)?
+        let receipts = ObjectReceipts.at(objs)
+        let base_inp = DirectEmitInput {
+            purpose: .Dev,
+            cc_path: "/nonexistent-clang",
+            cc: cc_b.clone(),
+            objs_dir: objs.clone(),
+            table,
+            fn_units: Map.new(),
+            const_units: Map.new(),
+            rt_unit: rt_stub,
+            entry_unit: entry_unit.clone(),
+            workers: 1u64,
+            host_cache: Option<str>.Some { value: host_cache.clone() },
+            backing_objs: Option<str>.Some { value: backing.clone() },
+        }
+
+        // 1. Cold build with different `CcIdentity.version` hits `backing` with 0 compiles and publishes `objs/b<hex>.o`.
+        let i1 = base_inp.clone()
+        let r1 = emit_closed_shards(plan, mut i1, receipts)?
+        assert r1.compiled == 0u64 && r1.breakdown.obj_backing_hits == 1u64
+        assert r1.objects.len() == 1u64 && r1.objects[0] == "$objs/$bname"
+        assert std.os.exists("$objs/$bname")?
+        assert !std.os.exists(emit_obj_path(objs, cc_b, entry_unit.bytes_hex))?
+        assert !std.os.exists(emit_obj_path(host_cache, cc_b, entry_unit.bytes_hex))?
+        assert std.os.exists(bpath)? && bo_nlink(bpath)? == 1u64
+
+        // 2. Warm rebuild with `backing` still present hits the receipt (0 misses, 0 compiles).
+        let i2 = base_inp.clone()
+        let r2 = emit_closed_shards(plan, mut i2, receipts)?
+        assert r2.hits == 1u64 && r2.misses == 0u64 && r2.compiled == 0u64
+
+        // 3. Removing `backing_objs` invalidates the `b<hex>.o` receipt and requires compiling.
+        let i3 = DirectEmitInput { backing_objs: Option<str>.None, ..base_inp.clone() }
+        assert bo_expect_closed_cc_spawn(plan, mut i3, receipts)?
+
+        // 4. `cold_oracle` bypasses both receipt and backing.
+        let i4 = DirectEmitInput { cold_oracle: true, ..base_inp.clone() }
+        assert bo_expect_closed_cc_spawn(plan, mut i4, receipts)?
+
+        // 5. Sanitizer bypasses backing (even if staged under sanitized emitter/cc key).
+        let san_em = compiler.unit_emitter_id_sanitizer(em, .Address)
+        let san_cc = emit_cc_sanitizer_identity(cc_b, .Address)
+        std.os.replace_file(emit_backing_obj_path(backing, san_cc, .Dev, san_em, false, entry_unit.bytes_hex), raw.view_of(), std.os.Durability.RenameOnly)?
+        std.os.replace_file(emit_backing_obj_path(backing, cc_b, .Dev, san_em, false, entry_unit.bytes_hex), raw.view_of(), std.os.Durability.RenameOnly)?
+        let i5 = DirectEmitInput { sanitizer: .Address, ..base_inp.clone() }
+        assert bo_expect_closed_cc_spawn(plan, mut i5, receipts)?
+
+        // 6. LTO bypasses backing (even if staged under LTO key).
+        let lto_cc = CcIdentity { flags: bo_with_flag(flags, "-flto=thin"), ..cc_b.clone() }
+        std.os.replace_file(emit_backing_obj_path(backing, lto_cc, .Dev, em, false, entry_unit.bytes_hex), raw.view_of(), std.os.Durability.RenameOnly)?
+        let i6 = DirectEmitInput { cc: lto_cc, ..base_inp }
+        assert bo_expect_closed_cc_spawn(plan, mut i6, receipts)?
+    }
+}
+
+test "compile_objects fails closed when a directory obstructs the .opt.yaml rename and never publishes its object" {
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "emit-cc-opt-rename-dir")?
+        defer { std.os.remove_all(dir) ?? () }
+        let objs = "$dir/objs"
+        let cc_path = blood.drive_core.cc_program()
+        let cc = probe_cc(cc_path.clone(), blood.drive_core.EmitPurpose.Test)?
+        let (plan, bytes_hex) = emit_cc_test_plan(cc.target.clone())
+        let prof = emit_cc_profile_identity(cc.clone())
+        let cfg = EmitConfig { remarks: true, ..emit_cc_test_cfg(cc_path.clone(), prof.clone())? }
+        let obj = emit_obj_path(objs.clone(), prof.clone(), bytes_hex)
+        let yaml = "$obj.opt.yaml"
+        std.os.mkdir_all(yaml.clone())?
+        let obstructed: bool = try {
+            let _ = compile_objects_keeping(plan, cfg, objs.clone(), false)?
+            false
+        } catch {
+            EmitFault.Io { .. } => true
+            other => fail other
+        }
+        assert obstructed
+        assert !std.os.exists(obj)?
+        assert std.sys.stat_meta(std.os.lstat(yaml)?).kind is std.sys.FileKind.Dir
+        // Only the obstructing directory remains: the scratch `.o.tmp` and staging dir are gone.
+        let dfd = std.os.DirFd.open_dir_nofollow(objs)?
+        defer std.os.DirFd.close_quiet(move dfd)
+        let listed: Vec<std.sys.DirEntry> = Vec.new()
+        dfd.list_dir_into(mut listed)?
+        assert listed.len() == 1u64
+    }
+}
+
+test "compile_objects does not reuse a cached obj when its .opt.yaml is a directory or symlink" {
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "emit-cc-opt-yaml-dir")?
+        defer { std.os.remove_all(dir) ?? () }
+        let objs = "$dir/objs"
+        std.os.mkdir_all(objs.clone())?
+        let cc_path = blood.drive_core.cc_program()
+        let cc = probe_cc(cc_path.clone(), blood.drive_core.EmitPurpose.Test)?
+        let (plan, bytes_hex) = emit_cc_test_plan(cc.target.clone())
+        let prof = emit_cc_profile_identity(cc.clone())
+        let cfg = EmitConfig { remarks: true, ..emit_cc_test_cfg(cc_path.clone(), prof.clone())? }
+        let obj = emit_obj_path(objs.clone(), prof.clone(), bytes_hex)
+        let yaml = "$obj.opt.yaml"
+        let cached = std.bytes.of_str("cached-obj")
+        std.os.replace_file(obj.clone(), cached.view_of(), std.os.Durability.RenameOnly)?
+        std.os.mkdir_all(yaml.clone())?
+        let got: i32 = try {
+            let _ = compile_objects_keeping(plan, cfg, objs.clone(), false)?
+            -1i32
+        } catch {
+            EmitFault.Io { op, code, path } => { assert op is .Rename; assert path.ends_with("/0.opt.yaml -> $yaml"); code }
+            other => fail other
+        }
+        assert got != -1i32 && got != std.os.ENOENT
+        assert std.sys.stat_meta(std.os.lstat(yaml)?).kind is std.sys.FileKind.Dir
+    }
+    if !(std.os.target() is std.os.Os.Linux | std.os.Os.MacOs) { return }
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "emit-cc-opt-yaml-symlink")?
+        defer { std.os.remove_all(dir) ?? () }
+        let objs = "$dir/objs"
+        std.os.mkdir_all(objs.clone())?
+        let cc_path = blood.drive_core.cc_program()
+        let cc = probe_cc(cc_path.clone(), blood.drive_core.EmitPurpose.Test)?
+        let (plan, bytes_hex) = emit_cc_test_plan(cc.target.clone())
+        let prof = emit_cc_profile_identity(cc.clone())
+        let cfg = EmitConfig { remarks: true, ..emit_cc_test_cfg(cc_path.clone(), prof.clone())? }
+        let obj = emit_obj_path(objs.clone(), prof.clone(), bytes_hex)
+        let yaml = "$obj.opt.yaml"
+        let cached = std.bytes.of_str("cached-obj")
+        std.os.replace_file(obj.clone(), cached.view_of(), std.os.Durability.RenameOnly)?
+        let record = "$dir/record.opt.yaml"
+        let record_bytes = std.bytes.of_str("existing-record")
+        std.os.replace_file(record.clone(), record_bytes.view_of(), std.os.Durability.RenameOnly)?
+        let yaml_name = std.path.file_name(yaml.clone())?
+        let objs_fd = std.os.DirFd.open_dir_nofollow(objs.clone())?
+        defer std.os.DirFd.close_quiet(move objs_fd)
+        std.os.symlinkat(record.clone(), objs_fd, yaml_name)?
+        let res = compile_objects_keeping(plan, cfg, objs.clone(), false)?
+        assert res.reused == 0u64 && res.local_hits == 0u64
+        assert std.sys.stat_meta(std.os.lstat(yaml)?).kind is std.sys.FileKind.File
+        assert std.sys.stat_meta(std.os.lstat(obj)?).kind is std.sys.FileKind.File
+    }
+}
+
+test "compile_objects fails closed with ENOENT when clang stages no .opt.yaml despite a stale record" {
+    if std.os.windows() { return }
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "emit-cc-opt-rename-missing")?
+        defer { std.os.remove_all(dir) ?? () }
+        let objs = "$dir/objs"
+        std.os.mkdir_all(objs.clone())?
+        let mock_cc = "$dir/mock-clang"
+        let mock_body = "#!/bin/sh\nset -eu\nprev=\"\"\nfor a in \"$$@\"; do\n  if [ \"$$prev\" = \"-o\" ]; then printf 'fake-obj' > \"$$a\"; fi\n  prev=\"$$a\"\ndone\n"
+        let mock_raw = std.bytes.of_str(mock_body)
+        std.os.replace_file(mock_cc.clone(), mock_raw.view_of(), std.os.Durability.RenameOnly)?
+        let fd = std.os.open(mock_cc.clone(), std.os.O_RDONLY, 0u32)?
+        defer { std.os.close_quiet(move fd) }
+        std.os.fchmod(fd.raw, 493u32)?
+        let target = blood.drive_core.host_target_triple()
+        let cc = CcIdentity { version: "clang version 18\nblake3:1234", target: target.clone(), flags: ["-O0"], backend: CcBackend.Clang }
+        let (plan, bytes_hex) = emit_cc_test_plan(target)
+        let prof = emit_cc_profile_identity(cc)
+        let cfg = EmitConfig { remarks: true, ..emit_cc_test_cfg(mock_cc.clone(), prof.clone())? }
+        let obj = emit_obj_path(objs.clone(), prof.clone(), bytes_hex)
+        let yaml = "$obj.opt.yaml"
+        let stale = std.bytes.of_str("stale-record")
+        std.os.replace_file(yaml.clone(), stale.view_of(), std.os.Durability.RenameOnly)?
+        let got: i32 = try {
+            let _ = compile_objects_keeping(plan, cfg, objs.clone(), false)?
+            -1i32
+        } catch {
+            EmitFault.Io { op, code, path } => { assert op is .Rename; assert path.ends_with("/0.opt.yaml -> $yaml"); code }
+            other => fail other
+        }
+        assert got == std.os.ENOENT
+        assert !std.os.exists(obj)?
+        assert std.os.exists(yaml)?
+    }
+}

@@ -1,0 +1,333 @@
+/// Direct tagged-pointer LLVM IR emission for the 8 `std.Box<T>` primitives in `std/mem/box.blood`.
+///
+/// On 64-bit targets `std.Box<T>` is an 8-byte tagged pointer (`%S_<box> = type { i64 }`, crossing
+/// `fastcc` by move/return as `i64 noundef`):
+/// - Live box: `raw = ptr` (`bit 0 == 0`, `raw >= 16`)
+/// - Emptied by `take()`: `raw = ptr | 1` (`bit 0 == 1`, `raw >= 17`, retaining block `raw & -2`
+///   for zero-allocation `set()` reuse)
+/// - Niche `[0..16)` reserved for `Option<Box<T>>` (`None == 0`)
+/// On 32-bit targets (WASM32) `std.Box<T>` is `{ i32 }` (`i32 noundef`) with the same bit-0 tag.
+namespace compiler;
+
+@derive(Copy, Eq)
+priv enum BoxReadKind { Get, Take }
+
+/// Stores incoming parameter `param_idx` (`pabi`) into heap cell `dst_ptr` (`esa`).
+priv fn push_box_store_param(
+    mut out: str, mut fe: FnEmitter,
+    pabi: ParamAbi, param_idx: u64, dst_ptr: str, esa: TypeLayout, pal: u64,
+) {
+    if esa.size == 0u64 { return }
+    let eal: u64 = if esa.align == 0u64 { 1u64 } else { esa.align }
+    let an = "%arg_${param_idx}"
+    match pabi {
+        ParamAbi.Scalar { value: av } => {
+            let lty = llvm_value_ty(av)
+            if lty == "i1" {
+                let n = fresh_tmp(mut fe)
+                inst_ir2(mut out, fe, "  %bx_zb_~0 = zext i1 ~1 to i8", ir_id("", n), an)
+                inst_ir2(mut out, fe, "  store i8 %bx_zb_~0, ptr ~1, align 1", ir_id("", n), dst_ptr)
+            } else {
+                out.push("  store "); out.push(lty); out.push(" "); out.push(an)
+                out.push(", ptr "); out.push(dst_ptr); out.push(", align "); out.push_u64(eal)
+                push_inst_end(mut out, fe)
+            }
+        }
+        ParamAbi.Coerced => {
+            if esa.size >= 16u64 && eal >= 8u64 {
+                out.push("  store { i64, i64 } "); out.push(an)
+                out.push(", ptr "); out.push(dst_ptr); out.push(", align "); out.push_u64(eal)
+                push_inst_end(mut out, fe)
+            } else {
+                let n = fresh_tmp(mut fe)
+                let pbuf = "%bx_pbuf_${n}"
+                c_push_entry_alloca(mut fe, pbuf, "{ i64, i64 }", 8u64)
+                out.push("  store { i64, i64 } "); out.push(an); out.push(", ptr "); out.push(pbuf); out.push(", align 8")
+                push_inst_end(mut out, fe)
+                push_memcpy(mut out, fe, dst_ptr, eal, pbuf, 8u64, esa.size)
+            }
+        }
+        ParamAbi.AggregateByMovePtr { .. } => {
+            push_memcpy(mut out, fe, dst_ptr, eal, an, eal, esa.size)
+        }
+        ParamAbi.RefPtr { via, .. } => match via {
+            RefVia.Place => push_memcpy(mut out, fe, dst_ptr, eal, an, eal, esa.size)
+            RefVia.ThinView => {
+                out.push("  store ptr "); out.push(an); out.push(", ptr "); out.push(dst_ptr)
+                out.push(", align "); out.push_u64(pal); push_inst_end(mut out, fe)
+            }
+        }
+        ParamAbi.UnpackedSlice { .. } => {
+            let n = fresh_tmp(mut fe)
+            out.push("  %bx_us0_"); out.push_u64(n); out.push(" = insertvalue { ptr, i64 } poison, ptr %arg_"); out.push_u64(param_idx); out.push("_ptr, 0"); push_inst_end(mut out, fe)
+            out.push("  %bx_us1_"); out.push_u64(n); out.push(" = insertvalue { ptr, i64 } %bx_us0_"); out.push_u64(n); out.push(", i64 %arg_"); out.push_u64(param_idx); out.push("_len, 1"); push_inst_end(mut out, fe)
+            out.push("  store { ptr, i64 } %bx_us1_"); out.push_u64(n); out.push(", ptr "); out.push(dst_ptr); out.push(", align "); out.push_u64(eal); push_inst_end(mut out, fe)
+        }
+    }
+}
+
+/// Marks `*%arg_0` emptied (`%raw | 1`).
+priv fn push_box_mark_taken(mut out: str, mut fe: FnEmitter, ity: str, pal: u64, raw_reg: str) {
+    let n = fresh_tmp(mut fe)
+    out.push("  %bx_emp_"); out.push_u64(n); out.push(" = or "); out.push(ity); out.push(" "); out.push(raw_reg); out.push(", 1"); push_inst_end(mut out, fe)
+    out.push("  store "); out.push(ity); out.push(" %bx_emp_"); out.push_u64(n); out.push(", ptr %arg_0, align "); out.push_u64(pal); push_inst_end(mut out, fe)
+}
+
+/// Loads/clones (`Get`) or moves (`Take`) `elem_ty` out of `src_ptr` and emits `ret` matching `rabi`.
+priv fn push_box_read_return(
+    mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo,
+    elem_ty: u32, esa: TypeLayout, rabi: RetAbi,
+    src_ptr: str, ity: str, pal: u64, raw_reg: str, kind: BoxReadKind,
+) fails { BodyGap } {
+    let eal: u64 = if esa.align == 0u64 { 1u64 } else { esa.align }
+    let owned = owns_buf(m, elem_ty, mut memo.abi)
+    match rabi {
+        RetAbi.Sret { size, align, .. } => {
+            if size > 0u64 { push_memcpy(mut out, fe, "%__sret", align, src_ptr, eal, size) }
+            if kind is BoxReadKind.Take {
+                push_box_mark_taken(mut out, mut fe, ity, pal, raw_reg)
+            } else if owned {
+                glue_retain(mut out, mut fe, c, m, mut memo, elem_ty, "%__sret")?
+            }
+            inst_push(mut out, fe, "  ret void")
+        }
+        RetAbi.Coerced => {
+            let n = fresh_tmp(mut fe)
+            let rbuf = "%bx_retc_${n}"
+            c_push_entry_alloca(mut fe, rbuf, "{ i64, i64 }", 8u64)
+            out.push("  store { i64, i64 } zeroinitializer, ptr "); out.push(rbuf); out.push(", align 8"); push_inst_end(mut out, fe)
+            if esa.size > 0u64 { push_memcpy(mut out, fe, rbuf, 8u64, src_ptr, eal, esa.size) }
+            if kind is BoxReadKind.Take {
+                push_box_mark_taken(mut out, mut fe, ity, pal, raw_reg)
+            } else if owned {
+                glue_retain(mut out, mut fe, c, m, mut memo, elem_ty, rbuf)?
+            }
+            out.push("  %bx_rv_"); out.push_u64(n); out.push(" = load { i64, i64 }, ptr "); out.push(rbuf); out.push(", align 8"); push_inst_end(mut out, fe)
+            out.push("  ret { i64, i64 } %bx_rv_"); out.push_u64(n); push_inst_end(mut out, fe)
+        }
+        RetAbi.Scalar { value: av } => {
+            if m.types[elem_ty.to_u64()] is BirTypeNode.Unit {
+                if kind is BoxReadKind.Take { push_box_mark_taken(mut out, mut fe, ity, pal, raw_reg) }
+                inst_push(mut out, fe, "  ret i8 0")
+                return
+            }
+            let lty = llvm_value_ty(av)
+            if esa.size == 0u64 {
+                if kind is BoxReadKind.Take { push_box_mark_taken(mut out, mut fe, ity, pal, raw_reg) }
+                out.push("  ret "); out.push(lty); out.push(" zeroinitializer"); push_inst_end(mut out, fe)
+                return
+            }
+            let n = fresh_tmp(mut fe)
+            if lty == "i1" {
+                out.push("  %bx_b8_"); out.push_u64(n); out.push(" = load i8, ptr "); out.push(src_ptr); out.push(", align 1"); push_inst_end(mut out, fe)
+                out.push("  %bx_b1_"); out.push_u64(n); out.push(" = trunc i8 %bx_b8_"); out.push_u64(n); out.push(" to i1"); push_inst_end(mut out, fe)
+                if kind is BoxReadKind.Take { push_box_mark_taken(mut out, mut fe, ity, pal, raw_reg) }
+                out.push("  ret i1 %bx_b1_"); out.push_u64(n); push_inst_end(mut out, fe)
+                return
+            }
+            if kind is BoxReadKind.Get && owned {
+                let rbuf = "%bx_rets_${n}"
+                c_push_entry_alloca(mut fe, rbuf, "[${esa.size} x i8]", eal)
+                out.push("  %bx_cp_"); out.push_u64(n); out.push(" = load "); out.push(lty); out.push(", ptr "); out.push(src_ptr); out.push(", align "); out.push_u64(eal); push_inst_end(mut out, fe)
+                out.push("  store "); out.push(lty); out.push(" %bx_cp_"); out.push_u64(n); out.push(", ptr "); out.push(rbuf); out.push(", align "); out.push_u64(eal); push_inst_end(mut out, fe)
+                glue_retain(mut out, mut fe, c, m, mut memo, elem_ty, rbuf)?
+                out.push("  %bx_rv_"); out.push_u64(n); out.push(" = load "); out.push(lty); out.push(", ptr "); out.push(rbuf); out.push(", align "); out.push_u64(eal); push_inst_end(mut out, fe)
+                out.push("  ret "); out.push(lty); out.push(" %bx_rv_"); out.push_u64(n); push_inst_end(mut out, fe)
+                return
+            }
+            out.push("  %bx_rv_"); out.push_u64(n); out.push(" = load "); out.push(lty); out.push(", ptr "); out.push(src_ptr); out.push(", align "); out.push_u64(eal); push_inst_end(mut out, fe)
+            if kind is BoxReadKind.Take { push_box_mark_taken(mut out, mut fe, ity, pal, raw_reg) }
+            out.push("  ret "); out.push(lty); out.push(" %bx_rv_"); out.push_u64(n); push_inst_end(mut out, fe)
+        }
+    }
+}
+
+/// Emits custom `alwaysinline` tagged-pointer LLVM IR for a `StdBoxPrimitive`.
+pub fn emit_std_box_primitive(mut e: Emit, mut run: FnEmit, m: BirModule, prim: StdBoxPrimitive) -> IrFnDef fails { BodyGap } {
+    let c = run.ctx
+    let f = c.f
+    let fn_sym: str = memo_fn_symbol(m, e.memo, f.def)?
+    let sp = function_subprogram(mut e, run, m)?
+    let dbg: str = if e.md.debug { " !dbg !$sp" } else { "" }
+    let attrs: str = if f.cold { "" } else if f.inline_never || f.target_features != 0u16 { "noinline " } else { "alwaysinline " }
+    let mem: str = fn_effect_attrs(m, mut e.memo, f, c.abi, c.ownership, e.bounds, run.steps, run.linkage)
+    let decl_attrs: str = if run.steps is StepCount.Off { run.decl_attrs.clone() } else { "" }
+    let head = IrFnDef { cold: f.cold, decl_attrs, ..ir_fn_head(c.abi, llvm_sret_ty(m, mut e.memo, c.abi.ret), fn_sym, run.linkage, "${attrs}${mem}", dbg) }
+    let dbg0: u64 = if e.md.debug { debug_location(mut e.md, sp, 0) } else { 0 }
+    let strip_blame = e.md.mode is LocateMode.Strip
+    let traps = trap_table()
+    traps.strip_blame = strip_blame
+    traps.compact_wasm = wasm_compact_traps_on(c.target, e.md.mode)
+    let blame_sym: str = if strip_blame { intern_anon_fn(mut traps, c.target) } else { memo_blame_symbol(m, e.memo, f.def)? }
+    let chk_prefix: str = memo_chk_prefix(m, e.memo, f.def)?
+    let fe = FnEmitter {
+        steps: run.steps, monotonic_contracts: c.monotonic_contracts,
+        traps: move traps, glue: take_glue(mut e),
+        states: Vec.new(), moved: Vec.new(),
+        frame: ValueFrame { slots: Vec.new(), regs: Vec.new(), next: 0 },
+        at: Option<InstPosition>.None, key: run.key, bounds: e.bounds,
+        debug: if e.md.debug { DebugInfo.Dwarfd { location: dbg0 } } else { DebugInfo.Off },
+        blame_sym, chk_prefix, strip_blame,
+        ptr_width: e.memo.abi.ptr, target: c.target, rt_mode: c.rt_mode, simd_isa: c.simd_isa,
+        target_attrs: c.target_attrs.clone(), source: run.source.clone(),
+        signal_safe: f.signal_safe,
+    }
+    e.out = ""
+    step_entry(mut e.out, mut fe, run.steps, run.ops)
+    slice_len_assumes(mut e.out, mut fe, c.abi, e.memo.abi.ptr)
+
+    let pw = e.memo.abi.ptr
+    let is_b32 = pw is PtrWidth.B32
+    let ity: str = if is_b32 { "i32" } else { "i64" }
+    let pal = ptr_bytes(pw)
+
+    match prim {
+        StdBoxPrimitive.New { box_ty: _, elem_ty } => {
+            let esa = layout_or_gap(m, mut e.memo.abi, elem_ty, "std.Box.new element")?
+            let sz = esa.size
+            let eal: u64 = if esa.align == 0u64 { 1u64 } else { esa.align }
+            let site = emitter_alloc_site(mut fe)
+            e.out.push("  %bx_site = ptrtoint ptr "); e.out.push(site); e.out.push(" to i64"); push_inst_end(mut e.out, fe)
+            let asym = rt_symbol_in(m, e.memo, "std.rt.box_alloc_cell")?
+            e.out.push("  %bx_raw64 = call fastcc i64 "); e.out.push(asym); e.out.push("(i64 0, i64 "); e.out.push_u64(sz); e.out.push(", i64 "); e.out.push_u64(eal); e.out.push(", i64 %bx_site)"); push_inst_end(mut e.out, fe)
+            inst_push(mut e.out, fe, "  %bx_cell = inttoptr i64 %bx_raw64 to ptr")
+            push_box_store_param(mut e.out, mut fe, c.abi.params[0], 0u64, "%bx_cell", esa, pal)
+            match c.abi.ret {
+                RetAbi.Sret { .. } => {
+                    if is_b32 {
+                        inst_push(mut e.out, fe, "  %bx_raw32 = trunc i64 %bx_raw64 to i32")
+                        inst_push(mut e.out, fe, "  store i32 %bx_raw32, ptr %__sret, align 4")
+                    } else {
+                        inst_push(mut e.out, fe, "  store i64 %bx_raw64, ptr %__sret, align 8")
+                    }
+                    inst_push(mut e.out, fe, "  ret void")
+                }
+                _ => if is_b32 {
+                    inst_push(mut e.out, fe, "  %bx_raw32 = trunc i64 %bx_raw64 to i32")
+                    inst_push(mut e.out, fe, "  ret i32 %bx_raw32")
+                } else {
+                    inst_push(mut e.out, fe, "  ret i64 %bx_raw64")
+                }
+            }
+        }
+        StdBoxPrimitive.IsEmpty { .. } => {
+            e.out.push("  %bx_raw = load "); e.out.push(ity); e.out.push(", ptr %arg_0, align "); e.out.push_u64(pal); push_inst_end(mut e.out, fe)
+            e.out.push("  %bx_tk = and "); e.out.push(ity); e.out.push(" %bx_raw, 1"); push_inst_end(mut e.out, fe)
+            e.out.push("  %bx_emp = icmp ne "); e.out.push(ity); e.out.push(" %bx_tk, 0"); push_inst_end(mut e.out, fe)
+            inst_push(mut e.out, fe, "  ret i1 %bx_emp")
+        }
+        StdBoxPrimitive.ViewOf { .. } | StdBoxPrimitive.ViewOfMut { .. } => {
+            e.out.push("  %bx_raw = load "); e.out.push(ity); e.out.push(", ptr %arg_0, align "); e.out.push_u64(pal); push_inst_end(mut e.out, fe)
+            e.out.push("  %bx_tk = and "); e.out.push(ity); e.out.push(" %bx_raw, 1"); push_inst_end(mut e.out, fe)
+            e.out.push("  %bx_cln = and "); e.out.push(ity); e.out.push(" %bx_raw, -2"); push_inst_end(mut e.out, fe)
+            if is_b32 {
+                inst_push(mut e.out, fe, "  %bx_tk64 = zext i32 %bx_tk to i64")
+            } else {
+                inst_push(mut e.out, fe, "  %bx_tk64 = add i64 %bx_tk, 0")
+            }
+            inst_push(mut e.out, fe, "  %bx_len = xor i64 %bx_tk64, 1")
+            e.out.push("  %bx_ptr = inttoptr "); e.out.push(ity); e.out.push(" %bx_cln to ptr"); push_inst_end(mut e.out, fe)
+            inst_push(mut e.out, fe, "  %bx_s0 = insertvalue { ptr, i64 } poison, ptr %bx_ptr, 0")
+            inst_push(mut e.out, fe, "  %bx_s1 = insertvalue { ptr, i64 } %bx_s0, i64 %bx_len, 1")
+            inst_push(mut e.out, fe, "  ret { ptr, i64 } %bx_s1")
+        }
+        StdBoxPrimitive.View { elem_ty, .. } => {
+            e.out.push("  %bx_raw = load "); e.out.push(ity); e.out.push(", ptr %arg_0, align "); e.out.push_u64(pal); push_inst_end(mut e.out, fe)
+            e.out.push("  %bx_tk = and "); e.out.push(ity); e.out.push(" %bx_raw, 1"); push_inst_end(mut e.out, fe)
+            e.out.push("  %bx_emp = icmp ne "); e.out.push(ity); e.out.push(" %bx_tk, 0"); push_inst_end(mut e.out, fe)
+            e.out.push("  br i1 %bx_emp, label %bx_trap, label %bx_ok"); e.out.push(cold_branch_prof(ColdEdge.Then)); push_inst_end(mut e.out, fe)
+            e.out.push("bx_trap:\n")
+            push_body_trap(mut e.out, mut fe, Option.None, BirTrapKind.BoundsCheck)
+            e.out.push("bx_ok:\n")
+            e.out.push("  %bx_cell = inttoptr "); e.out.push(ity); e.out.push(" %bx_raw to ptr"); push_inst_end(mut e.out, fe)
+            if !view_is_pair(m, elem_ty) {
+                inst_push(mut e.out, fe, "  ret ptr %bx_cell")
+            } else if m.types[elem_ty.to_u64()] is BirTypeNode.Slice { .. } {
+                e.out.push("  %bx_sv = load { ptr, i64 }, ptr %bx_cell, align "); e.out.push_u64(pal); push_inst_end(mut e.out, fe)
+                inst_push(mut e.out, fe, "  ret { ptr, i64 } %bx_sv")
+            } else {
+                let sty = str_handle_ty(pw)
+                let li = str_len_idx(pw)
+                let ci = str_cap_idx(pw)
+                e.out.push("  %bx_sv = load "); e.out.push(sty); e.out.push(", ptr %bx_cell, align 8"); push_inst_end(mut e.out, fe)
+                e.out.push("  %bx_w0 = extractvalue "); e.out.push(sty); e.out.push(" %bx_sv, 0"); push_inst_end(mut e.out, fe)
+                e.out.push("  %bx_w1 = extractvalue "); e.out.push(sty); e.out.push(" %bx_sv, "); e.out.push_u64(li); push_inst_end(mut e.out, fe)
+                e.out.push("  %bx_cap = extractvalue "); e.out.push(sty); e.out.push(" %bx_sv, "); e.out.push_u64(ci); push_inst_end(mut e.out, fe)
+                e.out.push("  %bx_sso = icmp slt i64 %bx_cap, "); e.out.push(sso_ceil_word()); push_inst_end(mut e.out, fe)
+                e.out.push("  %bx_sh = lshr i64 %bx_cap, "); e.out.push_u64(SSO_TAG_SHIFT); push_inst_end(mut e.out, fe)
+                e.out.push("  %bx_sl = and i64 %bx_sh, "); e.out.push_u64(SSO_LEN_MASK); push_inst_end(mut e.out, fe)
+                inst_push(mut e.out, fe, "  %bx_vp = select i1 %bx_sso, ptr %bx_cell, ptr %bx_w0")
+                inst_push(mut e.out, fe, "  %bx_vn = select i1 %bx_sso, i64 %bx_sl, i64 %bx_w1")
+                inst_push(mut e.out, fe, "  %bx_r0 = insertvalue { ptr, i64 } poison, ptr %bx_vp, 0")
+                inst_push(mut e.out, fe, "  %bx_r1 = insertvalue { ptr, i64 } %bx_r0, i64 %bx_vn, 1")
+                inst_push(mut e.out, fe, "  ret { ptr, i64 } %bx_r1")
+            }
+        }
+        StdBoxPrimitive.Get { elem_ty, .. } => {
+            let esa = layout_or_gap(m, mut e.memo.abi, elem_ty, "std.Box.get element")?
+            e.out.push("  %bx_raw = load "); e.out.push(ity); e.out.push(", ptr %arg_0, align "); e.out.push_u64(pal); push_inst_end(mut e.out, fe)
+            e.out.push("  %bx_tk = and "); e.out.push(ity); e.out.push(" %bx_raw, 1"); push_inst_end(mut e.out, fe)
+            e.out.push("  %bx_emp = icmp ne "); e.out.push(ity); e.out.push(" %bx_tk, 0"); push_inst_end(mut e.out, fe)
+            e.out.push("  br i1 %bx_emp, label %bx_trap, label %bx_ok"); e.out.push(cold_branch_prof(ColdEdge.Then)); push_inst_end(mut e.out, fe)
+            e.out.push("bx_trap:\n")
+            push_body_trap(mut e.out, mut fe, Option.None, BirTrapKind.BoundsCheck)
+            e.out.push("bx_ok:\n")
+            e.out.push("  %bx_cell = inttoptr "); e.out.push(ity); e.out.push(" %bx_raw to ptr"); push_inst_end(mut e.out, fe)
+            push_box_read_return(mut e.out, mut fe, c, m, mut e.memo, elem_ty, esa, c.abi.ret, "%bx_cell", ity, pal, "%bx_raw", BoxReadKind.Get)?
+        }
+        StdBoxPrimitive.Take { elem_ty, .. } => {
+            let esa = layout_or_gap(m, mut e.memo.abi, elem_ty, "std.Box.take element")?
+            e.out.push("  %bx_raw = load "); e.out.push(ity); e.out.push(", ptr %arg_0, align "); e.out.push_u64(pal); push_inst_end(mut e.out, fe)
+            e.out.push("  %bx_tk = and "); e.out.push(ity); e.out.push(" %bx_raw, 1"); push_inst_end(mut e.out, fe)
+            e.out.push("  %bx_emp = icmp ne "); e.out.push(ity); e.out.push(" %bx_tk, 0"); push_inst_end(mut e.out, fe)
+            e.out.push("  br i1 %bx_emp, label %bx_trap, label %bx_ok"); e.out.push(cold_branch_prof(ColdEdge.Then)); push_inst_end(mut e.out, fe)
+            e.out.push("bx_trap:\n")
+            push_body_trap(mut e.out, mut fe, Option.None, BirTrapKind.BoundsCheck)
+            e.out.push("bx_ok:\n")
+            e.out.push("  %bx_cell = inttoptr "); e.out.push(ity); e.out.push(" %bx_raw to ptr"); push_inst_end(mut e.out, fe)
+            push_box_read_return(mut e.out, mut fe, c, m, mut e.memo, elem_ty, esa, c.abi.ret, "%bx_cell", ity, pal, "%bx_raw", BoxReadKind.Take)?
+        }
+        StdBoxPrimitive.Set { elem_ty, .. } => {
+            let esa = layout_or_gap(m, mut e.memo.abi, elem_ty, "std.Box.set element")?
+            let eal: u64 = if esa.align == 0u64 { 1u64 } else { esa.align }
+            e.out.push("  %bx_raw = load "); e.out.push(ity); e.out.push(", ptr %arg_0, align "); e.out.push_u64(pal); push_inst_end(mut e.out, fe)
+            e.out.push("  %bx_cln = and "); e.out.push(ity); e.out.push(" %bx_raw, -2"); push_inst_end(mut e.out, fe)
+            e.out.push("  %bx_cell = inttoptr "); e.out.push(ity); e.out.push(" %bx_cln to ptr"); push_inst_end(mut e.out, fe)
+            if !owns_buf(m, elem_ty, mut e.memo.abi) {
+                push_box_store_param(mut e.out, mut fe, c.abi.params[1], 1u64, "%bx_cell", esa, pal)
+                e.out.push("  store "); e.out.push(ity); e.out.push(" %bx_cln, ptr %arg_0, align "); e.out.push_u64(pal); push_inst_end(mut e.out, fe)
+                inst_push(mut e.out, fe, "  ret i8 0")
+            } else {
+                e.out.push("  %bx_tk = and "); e.out.push(ity); e.out.push(" %bx_raw, 1"); push_inst_end(mut e.out, fe)
+                e.out.push("  %bx_live = icmp eq "); e.out.push(ity); e.out.push(" %bx_tk, 0"); push_inst_end(mut e.out, fe)
+                inst_push(mut e.out, fe, "  br i1 %bx_live, label %bx_repl, label %bx_empty")
+                e.out.push("bx_repl:\n")
+                let old_slot = "%bx_old"
+                let alloc_sz: u64 = if esa.size == 0u64 { 1u64 } else { esa.size }
+                c_push_entry_alloca(mut fe, old_slot, "[${alloc_sz} x i8]", eal)
+                if esa.size > 0u64 { push_memcpy(mut e.out, fe, old_slot, eal, "%bx_cell", eal, esa.size) }
+                push_box_store_param(mut e.out, mut fe, c.abi.params[1], 1u64, "%bx_cell", esa, pal)
+                e.out.push("  store "); e.out.push(ity); e.out.push(" %bx_cln, ptr %arg_0, align "); e.out.push_u64(pal); push_inst_end(mut e.out, fe)
+                glue_drop(mut e.out, mut fe, c, m, mut e.memo, elem_ty, old_slot)?
+                inst_push(mut e.out, fe, "  ret i8 0")
+                e.out.push("bx_empty:\n")
+                push_box_store_param(mut e.out, mut fe, c.abi.params[1], 1u64, "%bx_cell", esa, pal)
+                e.out.push("  store "); e.out.push(ity); e.out.push(" %bx_cln, ptr %arg_0, align "); e.out.push_u64(pal); push_inst_end(mut e.out, fe)
+                inst_push(mut e.out, fe, "  ret i8 0")
+            }
+        }
+    }
+
+    if run.ctx.target is LlvmTarget.Wasm32Unknown && (run.ctx.rt_mode is RtMode.Library || run.ctx.rt_mode is RtMode.HostExport) && !run.ctx.f.signal_safe {
+        record_wasm_host_export_demands(mut e.traps, head.sym, m, mut e.memo, run.ctx.f, run.ops, fe.traps.trap_interns > 0u64)
+    }
+    merge_traps(mut e.traps, move fe.traps); fe.traps = trap_table()
+    track_tls(mut e.memo, fe.tls_refs)
+    e.glue = move fe.glue; fe.glue = Vec.new()
+    cache_unit_glue_tags(m, mut e.memo, e.glue)
+    e.out.push("}\n")
+    head.allocas = take_entry_allocas(mut fe)
+    head.body = e.out
+    e.out = ""
+    head
+}

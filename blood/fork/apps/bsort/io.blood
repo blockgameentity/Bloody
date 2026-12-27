@@ -1,0 +1,342 @@
+/// Buffered stdout and file sinks, input identity and whole-file reads.
+namespace bsort
+
+/// Enough to amortize writes without dominating the memory budget of small runs.
+priv const io_OUT_CAP: u64 = 262_144
+
+/// Where a sink's bytes go. Opening `-o` is delayed until all required inputs are
+/// available; `Open` owns its linear descriptor, so there is no closed state and no
+/// raw `i32` standing in for a live file.
+priv enum Destination {
+    Stdout,
+    Pending { path: std.path.OsPath },
+    Open { fd: std.os.Fd },
+}
+
+/// A sink owns at most one descriptor (`Destination.Open`), and only
+/// [[io_sink_finish]] or [[io_sink_close_quiet]] can spend it: neither a write nor a
+/// flush can leave a closed-looking sink that still holds an unclosed file.
+priv struct OutSink {
+    priv buf: std.bytes.Bytes,
+    priv dest: Destination,
+}
+
+priv fn io_new_sink(move dest: Destination) -> OutSink {
+    OutSink { buf: std.bytes.Bytes.new(), dest }
+}
+
+@inline
+priv fn io_sink_ensure_buf(mut sink: OutSink) {
+    if sink.buf.cap() == 0 {
+        sink.buf.reserve(io_OUT_CAP)
+    }
+}
+
+priv fn io_sink_stdout() -> OutSink {
+    io_new_sink(.Stdout)
+}
+
+priv fn io_stream_sink(path: Option<std.path.OsPath>) -> OutSink {
+    match path {
+        .Some(p) => io_new_sink(.Pending { path: p.clone() }),
+        .None => io_sink_stdout(),
+    }
+}
+
+priv fn io_open_output(path: std.path.OsPath) -> std.os.Fd needs { std.sys.Fs } fails { SortFault } {
+    let shown: str = path.display_safe()
+    try {
+        std.sys.Fs.open_os(path, .Truncate)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail SortFault.Io { msg: "bsort: open failed: $shown: $kind" },
+    }
+}
+
+priv fn io_sink_file_os(path: std.path.OsPath) -> OutSink needs { std.sys.Fs } fails { SortFault } {
+    let opened = io_open_output(path)?
+    io_sink_fd(move opened)
+}
+
+priv fn io_sink_temp(path: std.path.OsPath) -> OutSink needs { std.sys.Fs } fails { SortFault } {
+    let shown: str = path.display_safe()
+    let fd = try {
+        std.sys.Fs.open_mode_os(path, .CreateNew, 384u32)?
+    } catch {
+        std.sys.IoError { .. } => fail SortFault.Io { msg: "bsort: cannot create temporary file $shown" },
+    }
+    io_sink_fd(move fd)
+}
+
+priv fn io_sink_fd(move opened: std.os.Fd) -> OutSink {
+    io_new_sink(.Open { fd: opened })
+}
+
+/// The OS entry point handles a downstream reader leaving after all
+/// deferred cleanup has run. Other write errors are always fatal.
+priv fn io_emit_stdout(data: [u8]) needs { std.sys.Stdio } fails { SortFault } {
+    let ok = try { std.sys.Stdio.write_out_or_broken_pipe(data)? } catch {
+        std.sys.IoError { kind, .. } => fail SortFault.Io { msg: "bsort: cannot write to standard output ($kind)" },
+    }
+    if !ok { fail SortFault.BrokenPipe }
+}
+
+/// Writes `data` through a descriptor the sink keeps open.
+priv fn io_emit_file(fd: std.os.Fd, data: [u8]) needs { std.sys.Fs } fails { SortFault } {
+    let result = try std.sys.Fs.write_all(fd, data)
+    if result is .Err(e) {
+        let kind = e.kind
+        if kind is .BrokenPipe { fail SortFault.BrokenPipe }
+        fail SortFault.Io { msg: "bsort: cannot write output ($kind)" }
+    }
+}
+
+priv fn io_emit(sink: OutSink, data: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { SortFault } {
+    match sink.dest {
+        .Stdout => io_emit_stdout(data)?,
+        .Open { fd } => io_emit_file(fd, data)?,
+        .Pending { .. } => fail SortFault.Io { msg: "bsort: output is not open" },
+    }
+}
+
+/// Best-effort kernel `preallocate` on a regular native output file descriptor (`>= 1 MiB`)
+/// to cut `ext4` delayed-allocation extent churn during sequential output emission and `close`.
+priv fn io_sink_preallocate(mut sink: OutSink, total: u64) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { SortFault } {
+    if total < 1_048_576u64 || sink.dest is .Stdout { return }
+    io_sink_flush(mut sink)?
+    let .Open { fd } = sink.dest else { return }
+    if !(std.sys.Fs.native_fd(fd) is .Some(_)) { return }
+    let _ = try { std.os.preallocate(fd, total)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// The first flush also opens a deferred output, even for an empty sort.
+priv fn io_sink_flush(mut sink: OutSink) needs { std.sys.Fs, std.sys.Stdio } fails { SortFault } {
+    if sink.dest is .Pending(path) {
+        let fd = io_open_output(path)?
+        let prev: Destination = move sink.dest
+        match move prev {
+            .Stdout | .Pending { .. } => (),
+            .Open { fd: old } => std.sys.close_quiet(move old),
+        }
+        sink.dest = .Open { fd }
+    }
+    if sink.buf.len() == 0 { return }
+    io_emit(sink, sink.buf.view_of())?
+    sink.buf.truncate(0)
+}
+
+/// Writes a pre-gathered tile buffer straight to the destination without lazily allocating `sink.buf`.
+priv fn io_sink_write_direct(mut sink: OutSink, data: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { SortFault } {
+    if data.len() == 0 { return }
+    io_sink_flush(mut sink)?
+    io_emit(sink, data)?
+}
+
+priv fn io_sink_write(mut sink: OutSink, data: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { SortFault } {
+    if data.len >= io_OUT_CAP {
+        io_sink_flush(mut sink)?
+        io_emit(sink, data)?
+        return
+    }
+    io_sink_ensure_buf(mut sink)
+    if sink.buf.len() + data.len > io_OUT_CAP { io_sink_flush(mut sink)? }
+    sink.buf.push_bytes(data)
+}
+
+/// The common case copies one contiguous record, including its delimiter.
+/// A record that outgrows the buffer goes straight to the descriptor.
+@inline
+@overflow(wrap)
+priv fn io_sink_write_line(mut sink: OutSink, data: [u8], off: u64, len: u64, delim: u8) needs { std.sys.Fs, std.sys.Stdio } fails { SortFault } {
+    let end = off + len
+    if len >= io_OUT_CAP {
+        io_sink_flush(mut sink)?
+        if end < data.len() {
+            io_emit(sink, data[off..end + 1])?
+        } else {
+            io_emit(sink, data[off..end])?
+            sink.buf.push_byte(delim)
+        }
+        return
+    }
+    io_sink_ensure_buf(mut sink)
+    if sink.buf.len() + len + 1 > io_OUT_CAP {
+        io_sink_flush(mut sink)?
+    }
+    if end < data.len {
+        sink.buf.push_bytes(data[off..end + 1])
+    } else {
+        sink.buf.push_bytes(data[off..end])
+        sink.buf.push_byte(delim)
+    }
+}
+
+/// Deferred cleanup spends the descriptor without flushing and never opens a
+/// pending path. The sink is consumed, so a descriptor cannot be closed twice.
+priv fn io_sink_close_quiet(move sink: OutSink) needs { std.sys.Fs } {
+    let dest: Destination = move sink.dest
+    match dest {
+        .Open { fd } => std.sys.close_quiet(move fd),
+        .Stdout | .Pending { .. } => (),
+    }
+}
+
+/// Surface delayed write and close errors. Both results are captured, so the descriptor
+/// is spent on every path before either fault is reported: the caller never has a sink
+/// left to clean up.
+priv fn io_sink_finish(move sink: OutSink) needs { std.sys.Fs, std.sys.Stdio } fails { SortFault } {
+    let flushed = try io_sink_flush(mut sink)
+    let dest: Destination = move sink.dest
+    let close_fault: Option<SortFault> = match dest {
+        .Open { fd } => try { std.sys.Fs.close(move fd)?; .None } catch {
+            std.sys.IoError { kind, .. } => .Some(SortFault.Io { msg: "bsort: cannot close output file ($kind)" }),
+        },
+        .Stdout | .Pending { .. } => .None,
+    }
+    if flushed is .Err(fault) { fail fault }
+    if close_fault is .Some(fault) { fail fault }
+}
+
+/// Outcome of probing a path with `Fs.stat_follow_os` for alias detection. Only confirmed
+/// absence (`.NotFound` or `.NotDir`) yields `.Absent`; other errors yield `.Unknown` so
+/// output/input overlap checks fail closed instead of treating an unreadable path as missing.
+priv enum StatProbe {
+    Present(std.sys.Stat),
+    Absent,
+    Unknown,
+}
+
+/// Metadata of the file `path` refers to (following symlinks via `Fs.stat_follow_os`), honoring
+/// the active `std.sys.Fs` provider (`SystemFs`, `MemFs`, `SimFs`, or decorator layers).
+priv fn io_stat_follow_os(path: std.path.OsPath) -> StatProbe needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(path) {
+        .Ok(st) => .Present(st),
+        .Err(e) => if e.kind is .NotFound | .NotDir { .Absent } else { .Unknown },
+    }
+}
+
+/// Whether two `Stat` records may name one file, using the full `std.sys.Stat.file_id()` (including
+/// `inode_hi` on ReFS). When either identity is unavailable (for example volumes lacking
+/// `FileIdInfo`), two existing regular files are conservatively treated as overlapping so `-m -o`
+/// stages through a temp file and `mmap` is skipped.
+priv fn io_stats_may_alias(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    match (a.file_id(), b.file_id()) {
+        (.Some(id_a), .Some(id_b)) => id_a == id_b
+        _ => a.kind is .File && b.kind is .File
+    }
+}
+
+/// Whether resolving both paths under the working directory answers the same absolute path.
+priv fn io_same_resolved(path_a: str, path_b: str) -> bool needs { std.sys.Fs } {
+    match ((try std.sys.Fs.resolve(path_a)).ok(), (try std.sys.Fs.resolve(path_b)).ok()) {
+        (.Some(a), .Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Whether `path_a` and `path_b` may name one file: by `Stat.file_id()` (following symlinks via
+/// `Fs`, conservative for regular files without a `FileId`) when both exist, else by
+/// parent-directory `FileId` + exact raw leaf bytes, else by UTF-8 `Fs.resolve`.
+priv fn io_is_same_file_os(path_a: std.path.OsPath, path_b: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    if std.bytes.eq(path_a.view_of(), path_b.view_of()) { return true }
+    if path_a.len() == 0 || path_b.len() == 0 { return false }
+    same_file_with_stat_os(path_a, io_stat_follow_os(path_a), path_b)
+}
+
+priv fn same_file_with_stat_os(path_a: std.path.OsPath, st_a_probe: StatProbe, path_b: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    if std.bytes.eq(path_a.view_of(), path_b.view_of()) { return true }
+    if path_a.len() == 0 || path_b.len() == 0 { return false }
+    match st_a_probe {
+        .Absent => (),
+        .Present(st_a) => match io_stat_follow_os(path_b) {
+            .Present(st_b) => {
+                if st_a.file_id() is .Some(id_a) && st_b.file_id() is .Some(id_b) { return id_a == id_b }
+                if io_stats_may_alias(st_a, st_b) { return true }
+            }
+            .Unknown => if st_a.kind is .File { return true },
+            .Absent => (),
+        },
+        .Unknown => match io_stat_follow_os(path_b) {
+            .Present(st_b) => if st_b.kind is .File { return true },
+            .Unknown => return true,
+            .Absent => (),
+        },
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if path_a.file_name_in(flavor) is .Some(la) && path_b.file_name_in(flavor) is .Some(lb) && std.bytes.eq(la, lb) {
+        let dir_a: [u8] = match path_a.parent_in(flavor) { .Some(d) if d.len > 0 => d, _ => b"." }
+        let dir_b: [u8] = match path_b.parent_in(flavor) { .Some(d) if d.len > 0 => d, _ => b"." }
+        if io_stat_follow_os(std.path.OsPath.from_bytes(dir_a)) is .Present(da) && io_stat_follow_os(std.path.OsPath.from_bytes(dir_b)) is .Present(db)
+            && da.file_id() is .Some(id_a) && db.file_id() is .Some(id_b) && id_a == id_b {
+            return true
+        }
+    }
+    if (try path_a.to_str()).ok() is .Some(sa) && (try path_b.to_str()).ok() is .Some(sb) {
+        return io_same_resolved(sa, sb)
+    }
+    false
+}
+
+/// Whether standard input may refer to the same file as `out_st`. Because `std.sys.stdin_stat()`
+/// collapses every `Fs.stat_fd(0)` error into `.None`, `.None` is treated like `StatProbe.Unknown`
+/// so non-absence errors fail closed (matching `same_file_with_stat_os`).
+priv fn io_stdin_matches(out_st: StatProbe) -> bool needs { std.sys.Fs } {
+    if out_st is .Absent { return false }
+    match (std.sys.stdin_stat(), out_st) {
+        (.Some(stdin_st), .Present(st)) => io_stats_may_alias(stdin_st, st),
+        (.Some(stdin_st), .Unknown) => stdin_st.kind is .File,
+        (.None, .Present(st)) => st.kind is .File,
+        (.None, .Unknown) => true,
+        (_, .Absent) => false,
+    }
+}
+
+/// Whether writing `out_path` may overwrite one of `files`.
+priv fn io_output_overlaps_inputs_os(out_path: std.path.OsPath, files: Vec<std.path.OsPath>) -> bool needs { std.sys.Fs } {
+    if out_path.len() == 0 { return false }
+    let out_st: StatProbe = io_stat_follow_os(out_path)
+    if files.len() == 0 { return io_stdin_matches(out_st) }
+    for name in files {
+        let hit: bool = if name.is_dash() { io_stdin_matches(out_st) } else { same_file_with_stat_os(out_path, out_st, name) }
+        if hit { return true }
+    }
+    false
+}
+
+/// The total bytes of `files` when every one is a regular file, else `0`.
+priv fn io_total_input_size(files: Vec<std.path.OsPath>) -> u64 needs { std.sys.Fs } {
+    if files.len() == 0 { return 0 }
+    let total: u64 = 0
+    for i in 0..files.len() {
+        let name: std.path.OsPath = files[i]
+        if name.is_dash() { return 0 }
+        let found: Option<std.sys.Stat> = (try std.sys.Fs.stat_os(name)).ok()
+        match found {
+            .Some(st) => {
+                if !(st.kind is std.sys.FileKind.File) { return 0 }
+                if st.len > std.u64.MAX - total { return 0 }
+                total += st.len
+            },
+            .None => return 0,
+        }
+    }
+    total
+}
+
+/// Only small, sized regular inputs take this path. Terminate each one
+/// separately, so an unterminated tail never consumes the next file.
+priv fn io_read_files(files: Vec<std.path.OsPath>, delim: u8, total: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { SortFault } {
+    let buf = std.bytes.Bytes.with_capacity(total + files.len())
+    for name in files {
+        let before = buf.len()
+        let shown: str = name.display_safe()
+        try {
+            std.sys.Fs.read_into_os(name, mut buf)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail SortFault.Io { msg: "bsort: cannot read: $shown: $kind" },
+        }
+        if buf.len() > before && buf.byte(buf.len() - 1) != delim {
+            buf.push_byte(delim)
+        }
+    }
+    buf
+}

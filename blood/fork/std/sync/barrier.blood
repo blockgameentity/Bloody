@@ -1,0 +1,158 @@
+/// Reusable N-party generation-based rendezvous barrier (`Portable + Shareable`, 0 heap allocs).
+///
+/// Each round gathers `parties` callers into a generation via a monotonic 64-bit arrival counter;
+/// the final caller of each generation advances the 64-bit generation counter, wakes all waiting
+/// peers, and receives `true` (all other callers in that generation receive `false`).
+///
+/// Wake-counter ABA and trap-unwind invariants:
+/// - All waiters across every overlapping generation park on the single inline `wake` word (`u32`,
+///   never overwritten with a plain store — only incremented via `fetch_add`). Because
+///   `@__blood_mutex_unwind` wakes at most two fixed futex words and does not walk a dynamic list,
+///   a single inline wake word guarantees a recovered `@export` trap wakes every parked waiter
+///   across all overlapping generations immediately (before `@__blood_scope_unwind` joins siblings)
+///   with zero heap allocations and zero stack-node lifetime hazards.
+/// - Because 64-bit generations project onto a 32-bit futex word, natively (`!fibers_active()`)
+///   each individual park call is bounded to [[BARRIER_WRAP_SLICE_NS]] (50 ms via `park_point`).
+///   Normal generation completions and trap-unwind poisons still wake immediately via
+///   `wake_all_u32`; the bounded slice guarantees a waiter suspended between reading `gen` and
+///   entering `park_u32` across an exact `2^32`-generation wrap cannot sleep forever. Under VM
+///   fibers (`fibers_active()`), waits call `park_point` with `.None` without arming recurring
+///   synthetic timers: in cooperative VM execution `2^32` generations cannot elapse between
+///   reading `wake` and calling `park_point` within finite step budgets (and `@export` trap unwind
+///   is inactive under VM fibers), so unbounded parking preserves VM deadlock detection and O(1)
+///   memory, matching `channel.blood` and `wait_flag.blood`.
+/// - Under an `@export` boundary, `barrier_wait_multi` links a [[MutexUnwindNode]] before
+///   incrementing `arrived`. Followers unlink it immediately (their slot is already counted and
+///   their peers can still finish the round); the generation leader keeps it linked until `gen`
+///   is stored, `wake` is incremented, and `wake_all_u32` completes. Any trap during leadership
+///   poisons `poison` and bumps/wakes `wake`, so peers trap with [[mutex_trap_unrecoverable]].
+///
+/// Blocking waits park via [[std.rt.park_point]] so `PoolTasks` hands off its runnable token
+/// instead of starving the worker pool, and cooperatively park on BIR VM fibers. Under native
+/// `Tasks.Deterministic`, `fork` runs inline on the calling thread; fixed cooperating sets should
+/// use `PoolTasks` natively (which keeps forks off-thread and releases its runnable token on
+/// `park_point`, subject to the dynamic overflow carrier cap bounded by `POOL_MAX_SLOTS` and the shared OS-thread budget and inline fallback) or `Tasks.Deterministic`
+/// on the BIR VM.
+namespace std.sync;
+
+/// Maximum duration of a single native park call on the 32-bit `wake` word so a thread suspended
+/// across an exact `2^32`-generation wrap re-checks the 64-bit `gen` counter instead of sleeping
+/// forever.
+priv const BARRIER_WRAP_SLICE_NS: u64 = 50_000_000u64;
+
+/// Reusable generation-based barrier for `parties` cooperating tasks.
+pub struct Barrier {
+    priv num_parties: u64,
+    priv arrived: Atomic<u64>,
+    priv gen: Atomic<u64>,
+    priv wake: Atomic<u32>,
+    priv poison: Atomic<u32>,
+    priv poison_owner: Atomic<u64>,
+}
+
+@inline
+priv fn barrier_check_unpoisoned(b: Barrier) {
+    mutex_trap_unrecoverable(mutex_is_poisoned_state(b.poison.load(Ordering.Acquire)));
+}
+
+/// Creates a `Barrier` synchronizing `parties` callers per generation. Traps when `parties == 0`.
+pub fn Barrier.new(parties: u64) -> Barrier requires parties > 0u64 {
+    Barrier {
+        num_parties: parties,
+        arrived: Atomic.new<u64>(0u64),
+        gen: Atomic.new<u64>(0u64),
+        wake: Atomic.new<u32>(0u32),
+        poison: Atomic.new<u32>(MUTEX_UNLOCKED),
+        poison_owner: Atomic.new<u64>(0u64),
+    }
+}
+
+/// Returns the number of callers required to complete each generation.
+@inline
+pub fn Barrier.parties(b: Barrier) -> u64 {
+    b.num_parties
+}
+
+/// Parks once on `wake_addr` while `*wake_addr == expected`. Under VM fibers (`fibers == true`),
+/// parks directly with `.None` (0 synthetic timers) to preserve VM deadlock detection and O(1)
+/// memory; natively, bounds each park to [[BARRIER_WRAP_SLICE_NS]] (50 ms) so a thread suspended
+/// across an exact `2^32`-generation wrap re-checks `gen` and `poison`.
+priv fn barrier_park_once(wake_addr: u64, expected: u32, fibers: bool) {
+    if fibers {
+        std.rt.park_point(wake_addr, expected, .None);
+        return
+    }
+    std.rt.park_point(wake_addr, expected, .Some(BARRIER_WRAP_SLICE_NS));
+}
+
+priv fn barrier_wait_until(b: Barrier, target_gen: u64) {
+    barrier_check_unpoisoned(b);
+    if b.gen.load(Ordering.Acquire) >= target_gen { return }
+    let wake_addr: u64 = atomic_addr_of(b.wake);
+    let fibers: bool = std.rt.fibers_active();
+    loop {
+        let w: u32 = b.wake.load(Ordering.Acquire);
+        fence(Ordering.SeqCst);
+        barrier_check_unpoisoned(b);
+        if b.gen.load(Ordering.Acquire) >= target_gen { return }
+        barrier_park_once(wake_addr, w, fibers);
+    }
+}
+
+priv fn barrier_wait_multi(b: Barrier) -> bool {
+    barrier_check_unpoisoned(b);
+    let wake_addr: u64 = atomic_addr_of(b.wake);
+    let node = mutex_unwind_blank();
+    let depth: u64 = mutex_unwind_depth();
+    // Link before `arrived.fetch_add` so a leader trapping right after claiming the final slot
+    // (before determining `pos + 1 == num_parties`, waiting on `my_gen`, storing `next_gen`, or
+    // waking `wake`) poisons the barrier and wakes every peer instead of deadlocking them.
+    let tok: u64 = if depth != 0u64 {
+        sync_unwind_link_waking(
+            mutex_unwind_node_addr(node),
+            atomic_addr_of(b.poison),
+            atomic_addr_of(b.poison_owner),
+            wake_addr,
+            depth,
+        )
+    } else {
+        MUTEX_UNWIND_SKIP
+    };
+    let prev: u64 = b.arrived.fetch_add(1u64, Ordering.AcqRel);
+    let my_gen: u64 = prev / b.num_parties;
+    let pos: u64 = prev % b.num_parties;
+    let next_gen: u64 = my_gen + 1u64;
+    if pos + 1u64 == b.num_parties {
+        defer std.rt.mutex_unwind_leave(tok);
+        // When more than `num_parties` callers overlap, wait for the previous generation's leader
+        // to publish `my_gen` before publishing `next_gen` so happens-before stays transitive.
+        if b.gen.load(Ordering.Acquire) < my_gen {
+            barrier_wait_until(b, my_gen);
+        } else {
+            barrier_check_unpoisoned(b);
+        }
+        b.gen.store(next_gen, Ordering.Release);
+        fence(Ordering.SeqCst);
+        let _ = b.wake.fetch_add(1u32, Ordering.AcqRel);
+        std.rt.wake_all_u32(wake_addr);
+        return true
+    }
+    // Followers have already recorded their arrival; unlink before waiting so a trap inside this
+    // follower's wait does not poison healthy peers that can still finish `my_gen`.
+    std.rt.mutex_unwind_leave(tok);
+    barrier_wait_until(b, next_gen);
+    false
+}
+
+/// Blocks until all `parties` callers in the current generation have called `wait`.
+///
+/// Returns `true` for the single leader caller that completed the generation, and `false` for all
+/// other callers in that generation. For a 1-party barrier, returns `true` immediately. Traps if
+/// the barrier was poisoned by a leader trap across an `@export` boundary. Does not wake on
+/// scope cancellation and has no timeout variant; waits until all parties arrive or the barrier
+/// is poisoned.
+@inline
+pub fn Barrier.wait(b: Barrier) -> bool {
+    if b.num_parties == 1u64 { return true }
+    barrier_wait_multi(b)
+}

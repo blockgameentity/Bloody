@@ -1,0 +1,382 @@
+/// Objective Agent Audio QA (`QaReport`, `analyze_qa`, `analyze_qa_loop`):
+/// Measures ITU-R BS.1770-4 integrated & momentary LUFS, 4x oversampled true peak (`dBTP`), LRA,
+/// crest factor (`dB`), 8192-point (5.9 Hz bins) Hann-windowed Welch FFT spectral band balance (`sub`, `low`,
+/// `mid`, `high` + `< 120 Hz` stereo side energy), Pearson stereo correlation, DC offset, digital click/step
+/// discontinuities, and cyclic loop-wrap `seam_delta` — emitting JSON (`to_json`) and ASCII tables (`to_table`).
+namespace audio
+
+/// 8192 points = 5.86 Hz bins: a 2048-point FFT (23.4 Hz bins) smears a 147 Hz pluck's Hann main lobe
+/// into the `< 120 Hz` side band and cannot tell D1 (36.7 Hz) from C#1 (34.6 Hz).
+priv const QA_FFT_N: u64 = 8192
+priv const QA_FFT_HALF: u64 = 4096
+/// Start at 0.05 RMS: a step above 0.70 can be a click even on the first transition.
+priv const QA_INITIAL_SLOPE_SQ: f64 = 0.0025
+
+@derive(Eq, Show, Copy, std.Json)
+pub struct QaReport {
+    sample_rate: u32
+    frames: u64
+    duration_ms: u64
+    integrated_lufs: f32
+    max_momentary_lufs: f32
+    true_peak_dbtp: f32
+    lra_lu: f32
+    rms_dbfs: f32
+    peak_dbfs: f32
+    crest_factor_db: f32
+    sub_db: f32
+    low_db: f32
+    mid_db: f32
+    high_db: f32
+    sub_side_db: f32
+    stereo_correlation: f32
+    dc_offset: f32
+    click_count: u64
+    max_step: f32
+    seam_delta: f32
+    seam_ok: bool
+    clipped_samples: u64
+    passed: bool
+}
+
+/// Compare the largest channel step with the preceding first-difference RMS. Include the
+/// candidate in the moving average only after testing it, so it cannot mask itself.
+priv fn qa_click(step: f64, mut slope_sq: f64) -> bool {
+    let slope = step
+    let click = step > 0.42 && slope * slope > 14.0 * 14.0 * slope_sq
+    slope_sq = slope_sq * 0.985 + slope * slope * 0.015
+    click
+}
+
+/// Silence has a defined floor; corrupt input has no measurements (null in JSON).
+priv fn qa_unmeasurable(sr: u32, frames: u64) -> QaReport {
+    let level: f32 = if frames == 0 { -120.0 } else { std.f32.from_bits(0x7FC0_0000) }
+    let value: f32 = if frames == 0 { 0.0 } else { level }
+    QaReport {
+        sample_rate: sr, frames, duration_ms: (frames * 1000) / sr.to_u64()
+        integrated_lufs: level, max_momentary_lufs: level, true_peak_dbtp: level, lra_lu: value
+        rms_dbfs: level, peak_dbfs: level, crest_factor_db: value
+        sub_db: level, low_db: level, mid_db: level, high_db: level, sub_side_db: level
+        stereo_correlation: value, dc_offset: value, click_count: 0, max_step: value
+        seam_delta: value, seam_ok: false, clipped_samples: 0
+        passed: false
+    }
+}
+
+/// Evaluates signal-level QA, optionally checking the wrap step against a seam limit.
+/// With `.None`, a valid one-shot satisfies the seam check without measuring a wrap click.
+/// Non-finite samples fail QA before entering the loudness meter or the FFT.
+pub fn analyze_qa_loop(
+    buf: Buffer,
+    target_lufs: f32,
+    lufs_tol: f32,
+    max_dbtp: f32,
+    max_seam_delta: Option<f32>,
+) -> QaReport {
+    let sr = if buf.sample_rate == 0u32 { SR } else { buf.sample_rate }
+    let frames = buf.frames()
+    if frames == 0 { return qa_unmeasurable(sr, frames) }
+
+    // 1. Global RMS, sample peak, crest factor, DC offset, Pearson correlation, and click detection.
+    let sum_l: f64 = 0.0
+    let sum_r: f64 = 0.0
+    let sum_sq: f64 = 0.0
+    let peak_s: f64 = 0.0
+    for fi in 0..frames {
+        let l = buf.samples[fi * 2].to_f64()
+        let r = buf.samples[fi * 2 + 1].to_f64()
+        if !std.f64.is_finite(l) || !std.f64.is_finite(r) { return qa_unmeasurable(sr, frames) }
+        sum_l = sum_l + l
+        sum_r = sum_r + r
+        sum_sq = sum_sq + 0.5 * (l * l + r * r)
+        if l.abs() > peak_s { peak_s = l.abs() }
+        if r.abs() > peak_s { peak_s = r.abs() }
+    }
+    let lufs = measure_lufs(buf.samples.view_of(), sr)
+    let inv_n = 1.0 / frames.to_f64()
+    let mean_l = sum_l * inv_n
+    let mean_r = sum_r * inv_n
+    let dc_off = (if mean_l.abs() > mean_r.abs() { mean_l.abs() } else { mean_r.abs() }).to_f32()
+    let rms = std.f64.sqrt(sum_sq * inv_n)
+    let rms_db = lin_to_db(rms)
+    let pk_db = lin_to_db(peak_s)
+    let crest_db = if rms_db <= -119.0 { 0.0 } else { pk_db - rms_db }
+
+    let cov_lr: f64 = 0.0
+    let var_l: f64 = 0.0
+    let var_r: f64 = 0.0
+    let clicks: u64 = 0
+    let max_step: f32 = 0.0
+    let slope_sq = QA_INITIAL_SLOPE_SQ
+
+    for fi in 0..frames {
+        let l = buf.samples[fi * 2].to_f64()
+        let r = buf.samples[fi * 2 + 1].to_f64()
+        let dl = l - mean_l
+        let dr = r - mean_r
+        cov_lr = cov_lr + dl * dr
+        var_l = var_l + dl * dl
+        var_r = var_r + dr * dr
+
+        if fi > 0 {
+            let pl = buf.samples[(fi - 1) * 2]
+            let pr = buf.samples[(fi - 1) * 2 + 1]
+            let sl = (buf.samples[fi * 2].to_f64() - pl.to_f64()).abs()
+            let sr_d = (buf.samples[fi * 2 + 1].to_f64() - pr.to_f64()).abs()
+            let step = if sl > sr_d { sl } else { sr_d }
+            let step_f32 = step.to_f32()
+            if step_f32 > max_step { max_step = step_f32 }
+            if qa_click(step, mut slope_sq) { clicks += 1 }
+        }
+    }
+
+    let seam = buf.seam_delta()
+    let seam_ok = if max_seam_delta is .Some(limit) {
+        if seam > max_step { max_step = seam }
+        let seam_f64 = if frames >= 2 {
+            let last = (frames - 1) * 2
+            let dl = (buf.samples[0].to_f64() - buf.samples[last].to_f64()).abs()
+            let dr = (buf.samples[1].to_f64() - buf.samples[last + 1].to_f64()).abs()
+            if dl > dr { dl } else { dr }
+        } else {
+            0.0
+        }
+        if qa_click(seam_f64, mut slope_sq) { clicks += 1 }
+        frames >= 2 && seam <= limit
+    } else {
+        true
+    }
+
+    let denom = std.f64.sqrt(var_l * var_r)
+    let corr = if denom > 1.0e-12 { clamp_f64(cov_lr / denom, -1.0, 1.0).to_f32() } else { 0.0 }
+
+    // 2. Welch 8192-point Hann-windowed FFT spectral balance (50% hop = 4096 frames).
+    // A short clip fills one window. Center the Hann on its available samples
+    // (even a single frame), leaving the rest of the FFT input zero-padded.
+    let width = if frames < QA_FFT_N { frames } else { QA_FFT_N }
+    let offset: f32 = if width < QA_FFT_N { 0.5 } else { 0.0 }
+    let win: Vec<f32> = Vec.filled(width, 0.0)
+    let win_power: f64 = 0.0
+    for i in 0..width {
+        let u = (i.to_f32() + offset) / width.to_f32()
+        let w = 0.5 - 0.5 * fast_sin01(wrap01(u + 0.25))
+        win[i] = w
+        win_power += w.to_f64() * w.to_f64()
+    }
+
+    let plan = fft_plan_new(QA_FFT_N)
+    let re_m: Vec<f32> = Vec.filled(QA_FFT_N, 0.0)
+    let im_m: Vec<f32> = Vec.filled(QA_FFT_N, 0.0)
+    let re_s: Vec<f32> = Vec.filled(QA_FFT_N, 0.0)
+    let im_s: Vec<f32> = Vec.filled(QA_FFT_N, 0.0)
+
+    let e_sub: f64 = 0.0
+    let e_low: f64 = 0.0
+    let e_mid: f64 = 0.0
+    let e_high: f64 = 0.0
+    let e_sub_side: f64 = 0.0
+    let n_win: u64 = 0
+
+    let hop: u64 = QA_FFT_HALF
+    let w_start: u64 = 0
+    let bin_hz = sr.to_f64() / QA_FFT_N.to_f64()
+    // Parseval: normalize by FFT length times actual window energy, excluding padding.
+    let psd_scale = 2.0 / (QA_FFT_N.to_f64() * win_power)
+
+    while w_start + width <= frames {
+        for i in 0..width {
+            let fi = (w_start + i) * 2
+            let l = buf.samples[fi]
+            let r = buf.samples[fi + 1]
+            let w = win[i]
+            re_m[i] = (0.5 * (l.to_f64() + r.to_f64()) * w.to_f64()).to_f32()
+            im_m[i] = 0.0
+            re_s[i] = (0.5 * (l.to_f64() - r.to_f64()) * w.to_f64()).to_f32()
+            im_s[i] = 0.0
+        }
+        for i in width..QA_FFT_N { re_m[i] = 0.0; im_m[i] = 0.0; re_s[i] = 0.0; im_s[i] = 0.0 }
+        fft_plan_forward(plan, mut re_m, mut im_m)
+        fft_plan_forward(plan, mut re_s, mut im_s)
+
+        for b in 1..QA_FFT_HALF {
+            let hz = b.to_f64() * bin_hz
+            let pm = (re_m[b].to_f64() * re_m[b].to_f64() + im_m[b].to_f64() * im_m[b].to_f64()) * psd_scale
+            let ps = (re_s[b].to_f64() * re_s[b].to_f64() + im_s[b].to_f64() * im_s[b].to_f64()) * psd_scale
+            let ptot = pm + ps
+            if hz >= 20.0 && hz < 80.0 {
+                e_sub = e_sub + ptot
+            } else if hz >= 80.0 && hz < 250.0 {
+                e_low = e_low + ptot
+            } else if hz >= 250.0 && hz < 4000.0 {
+                e_mid = e_mid + ptot
+            } else if hz >= 4000.0 && hz <= 20000.0 {
+                e_high = e_high + ptot
+            }
+            if hz >= 20.0 && hz < 120.0 {
+                e_sub_side = e_sub_side + ps
+            }
+        }
+        n_win += 1
+        w_start += hop
+    }
+
+    let inv_w = 1.0 / n_win.to_f64()
+    let sub_db = lin_to_db(std.f64.sqrt(e_sub * inv_w))
+    let low_db = lin_to_db(std.f64.sqrt(e_low * inv_w))
+    let mid_db = lin_to_db(std.f64.sqrt(e_mid * inv_w))
+    let high_db = lin_to_db(std.f64.sqrt(e_high * inv_w))
+    let sub_side_db = lin_to_db(std.f64.sqrt(e_sub_side * inv_w))
+
+    let lufs_ok = (lufs.integrated_lufs - target_lufs).abs() <= lufs_tol
+    let tp_ok = lufs.true_peak_dbtp <= max_dbtp
+    let corr_ok = corr >= 0.15
+    let dc_ok = dc_off < 0.005
+    let click_ok = clicks == 0 && lufs.clipped_samples == 0
+    let passed = lufs_ok && tp_ok && corr_ok && dc_ok && click_ok && seam_ok
+
+    QaReport {
+        sample_rate: sr
+        frames
+        duration_ms: (frames * 1000) / sr.to_u64()
+        integrated_lufs: lufs.integrated_lufs
+        max_momentary_lufs: lufs.max_momentary_lufs
+        true_peak_dbtp: lufs.true_peak_dbtp
+        lra_lu: lufs.lra_lu
+        rms_dbfs: rms_db
+        peak_dbfs: pk_db
+        crest_factor_db: crest_db
+        sub_db
+        low_db
+        mid_db
+        high_db
+        sub_side_db
+        stereo_correlation: corr
+        dc_offset: dc_off
+        click_count: clicks
+        max_step
+        seam_delta: seam
+        seam_ok
+        clipped_samples: lufs.clipped_samples
+        passed
+    }
+}
+
+/// Evaluates all signal-level QA metrics on one-shot `buf` against studio targets (`target_lufs ± lufs_tol`, `<= max_dbtp`).
+pub fn analyze_qa(buf: Buffer, target_lufs: f32, lufs_tol: f32, max_dbtp: f32) -> QaReport {
+    analyze_qa_loop(buf, target_lufs, lufs_tol, max_dbtp, .None)
+}
+
+/// Counts clicks at the wrap and up to four steps on either side. The last 4800 frames
+/// (or the entire buffer if shorter) establish the local slope. Returns `1` for fewer than two frames
+/// or a non-finite sample in the window.
+pub fn Buffer.stitched_wrap_clicks(buf: Buffer) -> u64 {
+    let n = buf.frames()
+    if n < 2 { return 1 }
+    let win = if n > 4800 { 4800 } else { n }
+    let slope_sq = QA_INITIAL_SLOPE_SQ
+    let clicks: u64 = 0
+    let prev_l: f32 = 0.0
+    let prev_r: f32 = 0.0
+    let total = win + (if win < 5 { win } else { 5 })
+    for k in 0..total {
+        let fi = if k < win { n - win + k } else { k - win }
+        let l = buf.samples[fi * 2]
+        let r = buf.samples[fi * 2 + 1]
+        if !std.f32.is_finite(l) || !std.f32.is_finite(r) { return 1 }
+        if k > 0 {
+            let sl = (l.to_f64() - prev_l.to_f64()).abs()
+            let sr_d = (r.to_f64() - prev_r.to_f64()).abs()
+            let step = if sl > sr_d { sl } else { sr_d }
+            let click = qa_click(step, mut slope_sq)
+            if click && k + 4 >= win { clicks += 1 }
+        }
+        prev_l = l
+        prev_r = r
+    }
+    clicks
+}
+
+priv fn fmt2(x: f32) -> str { fmt_fixed(x, 2u32) }
+priv fn fmt4(x: f32) -> str { fmt_fixed(x, 4u32) }
+priv fn fmt5(x: f32) -> str { fmt_fixed(x, 5u32) }
+
+priv fn json_num(x: f32, decimals: u32) -> str {
+    if std.f32.is_finite(x) { fmt_fixed(x, decimals) } else { "null" }
+}
+
+/// Wire projection preserving `QaReport.to_json`'s nested `spectral_bands_db` object and fixed precision.
+@derive(std.Json)
+priv struct SpectralBandsJson {
+    @std.Json(raw: true) sub_20_80hz: str
+    @std.Json(raw: true) low_80_250hz: str
+    @std.Json(raw: true) mid_250_4000hz: str
+    @std.Json(raw: true) high_4000_20000hz: str
+    @std.Json(raw: true) sub_side_below_120hz: str
+}
+
+@derive(std.Json)
+priv struct QaReportJson {
+    priv passed: bool
+    priv sample_rate: u32
+    priv frames: u64
+    priv duration_ms: u64
+    @std.Json(raw: true) integrated_lufs: str
+    @std.Json(raw: true) max_momentary_lufs: str
+    @std.Json(raw: true) true_peak_dbtp: str
+    @std.Json(raw: true) lra_lu: str
+    @std.Json(raw: true) rms_dbfs: str
+    @std.Json(raw: true) peak_dbfs: str
+    @std.Json(raw: true) crest_factor_db: str
+    priv spectral_bands_db: SpectralBandsJson
+    @std.Json(raw: true) stereo_correlation: str
+    @std.Json(raw: true) dc_offset: str
+    priv click_count: u64
+    @std.Json(raw: true) max_step: str
+    @std.Json(raw: true) seam_delta: str
+    priv seam_ok: bool
+    priv clipped_samples: u64
+}
+
+/// Formats `rep` as pretty JSON with fixed-decimal numbers, using `null` for non-finite measurements.
+pub fn QaReport.to_json(rep: QaReport) -> str {
+    let wire = QaReportJson {
+        passed: rep.passed
+        sample_rate: rep.sample_rate
+        frames: rep.frames
+        duration_ms: rep.duration_ms
+        integrated_lufs: json_num(rep.integrated_lufs, 2)
+        max_momentary_lufs: json_num(rep.max_momentary_lufs, 2)
+        true_peak_dbtp: json_num(rep.true_peak_dbtp, 2)
+        lra_lu: json_num(rep.lra_lu, 2)
+        rms_dbfs: json_num(rep.rms_dbfs, 2)
+        peak_dbfs: json_num(rep.peak_dbfs, 2)
+        crest_factor_db: json_num(rep.crest_factor_db, 2)
+        spectral_bands_db: SpectralBandsJson {
+            sub_20_80hz: json_num(rep.sub_db, 2)
+            low_80_250hz: json_num(rep.low_db, 2)
+            mid_250_4000hz: json_num(rep.mid_db, 2)
+            high_4000_20000hz: json_num(rep.high_db, 2)
+            sub_side_below_120hz: json_num(rep.sub_side_db, 2)
+        }
+        stereo_correlation: json_num(rep.stereo_correlation, 4)
+        dc_offset: json_num(rep.dc_offset, 4)
+        click_count: rep.click_count
+        max_step: json_num(rep.max_step, 4)
+        seam_delta: json_num(rep.seam_delta, 5)
+        seam_ok: rep.seam_ok
+        clipped_samples: rep.clipped_samples
+    }
+    std.json.encode_pretty(wire)
+}
+
+/// Formats `rep` as a crisp human-readable studio QA summary table.
+pub fn QaReport.to_table(rep: QaReport) -> str {
+    let verdict = if rep.passed { "CLEAN (PASS)" } else { "FAILED" }
+    let s = "blood-sounds QA Report — $verdict\n"
+    s.push("  Duration / Frames : ${rep.duration_ms} ms (${rep.frames} frames @ ${rep.sample_rate} Hz)\n")
+    s.push("  Integrated LUFS   : ${fmt2(rep.integrated_lufs)} LUFS  (Max Momentary: ${fmt2(rep.max_momentary_lufs)} LUFS, LRA: ${fmt2(rep.lra_lu)} LU)\n")
+    s.push("  True Peak / Crest : ${fmt2(rep.true_peak_dbtp)} dBTP  (Crest: ${fmt2(rep.crest_factor_db)} dB, Clipped: ${rep.clipped_samples})\n")
+    s.push("  Spectral Balance  : Sub ${fmt2(rep.sub_db)} | Low ${fmt2(rep.low_db)} | Mid ${fmt2(rep.mid_db)} | High ${fmt2(rep.high_db)} dBFS\n")
+    s.push("  Stereo & Hygiene  : Corr ${fmt4(rep.stereo_correlation)} | <120Hz Side ${fmt2(rep.sub_side_db)} dB | DC ${fmt4(rep.dc_offset)} | Clicks ${rep.click_count} | Seam |d| ${fmt5(rep.seam_delta)}")
+    s
+}

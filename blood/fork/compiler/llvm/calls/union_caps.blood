@@ -1,0 +1,742 @@
+namespace compiler;
+
+priv fn has_cap_ref(refs: Vec<UnionCapRef>, id: u32) -> bool {
+    for r in refs { if r.id == id { return true } }
+    false
+}
+
+priv fn has_direct_cap_ref(refs: Vec<UnionCapRef>, id: u32) -> bool {
+    for r in refs { if r.id == id && r.direct { return true } }
+    false
+}
+
+priv fn has_slice_cap(caps: Vec<UnionFnCap>, refs: Vec<UnionCapRef>, id: u32) -> bool {
+    for r in refs { if r.id == id && caps[r.cap].is_slice { return true } }
+    false
+}
+
+priv fn push_cap_ref(mut list: Vec<UnionCapRef>, id: u32, cap: u64, direct: bool) -> bool {
+    for item in mut list {
+        if item.id == id && item.cap == cap {
+            if item.direct && !direct {
+                item.direct = false
+                return true
+            }
+            return false
+        }
+    }
+    list.push(UnionCapRef { id, cap, direct })
+    true
+}
+
+@derive(Copy)
+priv struct CapEdge { priv dst: u64, priv keep: bool }
+
+@derive(Eq, std.Hash, Copy)
+priv struct CapKey { priv node: u64, priv cap: u64 }
+
+/// Sparse directed adjacency over unified node ids (`0..nr` = registers, `nr..nr+ns` = slots).
+priv struct CapGraph {
+    priv nr: u64
+    priv total: u64
+    priv slot_of: Map<u64, u64> = Map.new()
+    priv edges: Vec<Vec<CapEdge>> = []
+}
+
+priv fn cap_graph_add(mut g: CapGraph, src: u64, dst: u64, keep: bool) {
+    if src >= g.total || dst >= g.total || (src == dst && keep) { return }
+    let edge = CapEdge { dst, keep }
+    match g.slot_of.get_cloned(src) {
+        Option.Some(si) => g.edges[si].push(edge)
+        Option.None => { g.slot_of.insert(src, g.edges.len()); g.edges.push([edge]) }
+    }
+}
+
+priv fn cap_graph_add_r2r(mut g: CapGraph, src: u32, dst: u32, keep: bool) {
+    if src.to_u64() < g.nr && dst.to_u64() < g.nr { cap_graph_add(mut g, src.to_u64(), dst.to_u64(), keep) }
+}
+
+priv fn cap_graph_add_r2s(mut g: CapGraph, src: u32, slot: u32, keep: bool) {
+    if src.to_u64() < g.nr { cap_graph_add(mut g, src.to_u64(), g.nr + slot.to_u64(), keep) }
+}
+
+priv fn cap_graph_add_s2r(mut g: CapGraph, slot: u32, dst: u32, keep: bool) {
+    if dst.to_u64() < g.nr { cap_graph_add(mut g, g.nr + slot.to_u64(), dst.to_u64(), keep) }
+}
+
+priv fn cap_graph_add_s2s(mut g: CapGraph, a: u32, b: u32, keep: bool) {
+    cap_graph_add(mut g, g.nr + a.to_u64(), g.nr + b.to_u64(), keep)
+    cap_graph_add(mut g, g.nr + b.to_u64(), g.nr + a.to_u64(), keep)
+}
+
+priv fn cap_set_state(mut states: Map<CapKey, u8>, mut touched: Vec<CapKey>, mut work: Vec<CapKey>, node: u64, cap: u64, st: u8) {
+    let key = CapKey { node, cap }
+    let cur = states.get_cloned(key) ?? 0u8
+    if cur < st {
+        if cur == 0u8 { touched.push(key) }
+        states.insert(key, st)
+        work.push(key)
+    }
+}
+
+priv fn push_post_freeze_cap(mut post_freezes: Vec<PostFreeze>, cap_row: u64, env: str) {
+    let found: u64 = post_freezes.len()
+    let widen = false
+    for i in 0..post_freezes.len() {
+        if post_freezes[i] is PostFreeze.FnCap { cap_row: prev, env: prev_env } && prev == cap_row {
+            found = i
+            // Wrapped (`env == ""`) subsumes a direct check, and two distinct envs for one capture
+            // widen to `env == ""` so the freeze cannot miss the active closure.
+            widen = prev_env.len() > 0 && (env.len() == 0 || prev_env != env)
+            break
+        }
+    }
+    if found < post_freezes.len() {
+        if widen { post_freezes[found] = PostFreeze.FnCap { cap_row, env: "" } }
+        return
+    }
+    post_freezes.push(PostFreeze.FnCap { cap_row, env: env.clone() })
+}
+
+priv fn queue_cap_refs(caps: Vec<UnionFnCap>, refs: Vec<UnionCapRef>, id: u32, env: str, mut post_freezes: Vec<PostFreeze>, skip_buf_slice: bool) {
+    for r in refs {
+        if r.id != id { continue }
+        if skip_buf_slice && caps[r.cap].is_buf_slice { continue }
+        if r.direct { push_post_freeze_cap(mut post_freezes, r.cap, env) } else { push_post_freeze_cap(mut post_freezes, r.cap, "") }
+    }
+}
+
+priv fn place_is_whole_or_deref(place: BirPlace) -> bool {
+    place.projections.len() == 0 || (place.projections.len() == 1 && place.projections[0] is BirProj.Deref)
+}
+
+priv fn place_has_index_proj(place: BirPlace) -> bool {
+    for p in place.projections { if p is BirProj.Index { break true } } else { false }
+}
+
+priv fn ty_is_fn_like(m: BirModule, ty: u32) -> bool {
+    let cur = ty
+    let depth: u32 = 0
+    while depth < 16 && cur.to_u64() < m.types.len() {
+        match m.types[cur.to_u64()] {
+            BirTypeNode.View { elem } | BirTypeNode.Mut { elem } => { cur = elem; depth = depth + 1 }
+            BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. } => return true
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn ty_may_carry_union_ref(m: BirModule, memo: AbiMemo, ty: u32, depth: u32) -> bool {
+    if depth > 16 || ty.to_u64() >= m.types.len() { return true }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Simd { .. } | BirTypeNode.Str => false,
+        BirTypeNode.Slice { .. } | BirTypeNode.View { .. } | BirTypeNode.Mut { .. } | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. } | BirTypeNode.Buf { .. } | BirTypeNode.RuntimeCell { .. } => true,
+        BirTypeNode.Array { elem, len } => len != 0 && ty_may_carry_union_ref(m, memo, elem, depth + 1),
+        BirTypeNode.Tuple { items } => {
+            for it in items { if ty_may_carry_union_ref(m, memo, it, depth + 1) { return true } }
+            false
+        }
+        BirTypeNode.Struct { def } => match memo_struct_row(memo, def) {
+            Option.Some(row) => {
+                for f in m.structs[row.to_u64()].fields {
+                    if ty_may_carry_union_ref(m, memo, f.ty, depth + 1) { return true }
+                }
+                false
+            }
+            Option.None => true,
+        },
+        BirTypeNode.Enum { def } => match memo_enum_row(memo, def) {
+            Option.Some(row) => {
+                for v in m.enums[row.to_u64()].variants {
+                    for f in v.fields {
+                        if ty_may_carry_union_ref(m, memo, f.ty, depth + 1) { return true }
+                    }
+                }
+                false
+            }
+            Option.None => true,
+        },
+    }
+}
+
+priv fn slot_has_slice_cap(fe: FnEmitter, root: u32) -> bool {
+    fe.union_fn_slot_caps.len() > 0 && has_slice_cap(fe.union_fn_caps, fe.union_fn_slot_caps, root)
+}
+
+priv fn reg_has_slice_cap(fe: FnEmitter, reg: u32) -> bool {
+    fe.union_fn_reg_caps.len() > 0 && has_slice_cap(fe.union_fn_caps, fe.union_fn_reg_caps, reg)
+}
+
+/// Whether `place` names (or wraps) a tracked writable padded slice backed by a `@repr(C, union)` itself.
+pub fn place_is_union_slice(fe: FnEmitter, place: BirPlace) -> bool {
+    (fe.union_slice_slots.len() > 0 && has_index(fe.union_slice_slots, place.root) && place_is_whole_or_deref(place)) || (slot_has_slice_cap(fe, place.root) && !place_has_index_proj(place))
+}
+
+/// Whether `place` indexes into a tracked writable padded slice backed by a `@repr(C, union)`.
+pub fn place_targets_union_slice(fe: FnEmitter, place: BirPlace) -> bool {
+    ((fe.union_slice_slots.len() > 0 && has_index(fe.union_slice_slots, place.root)) || slot_has_slice_cap(fe, place.root)) && place_has_index_proj(place)
+}
+
+/// Whether `reg` holds (or wraps) a tracked writable padded slice backed by a `@repr(C, union)`.
+pub fn reg_is_union_slice(fe: FnEmitter, reg: u32) -> bool {
+    (fe.union_slice_regs.len() > 0 && has_index(fe.union_slice_regs, reg)) || reg_has_slice_cap(fe, reg)
+}
+
+priv fn place_has_any_fn_caps(fe: FnEmitter, place: BirPlace) -> bool {
+    fe.union_fn_slot_caps.len() > 0 && has_cap_ref(fe.union_fn_slot_caps, place.root)
+}
+
+priv fn load_closure_env(mut out: str, mut fe: FnEmitter, cell: str) -> str {
+    let n = fresh_tmp(mut fe)
+    let pal = ptr_bytes(fe.ptr_width)
+    let idx_ty = ptr_idx_ty(fe.ptr_width)
+    let ufzep = ir_id("%ufzep_", n)
+    inst_ir3(mut out, fe, "  ~0 = getelementptr inbounds { ptr, ptr }, ptr ~1, ~2 0, i32 1", ufzep, cell, idx_ty)
+    let ufzev = ir_id("%ufzev_", n)
+    push_ir_load(mut out, fe, ufzev, "ptr", ufzep, pal)
+    ufzev
+}
+
+priv fn load_slice_pair(mut out: str, mut fe: FnEmitter, cell: str) -> (str, str) {
+    let k = fresh_tmp(mut fe)
+    let pal = ptr_bytes(fe.ptr_width)
+    let idx_ty = ptr_idx_ty(fe.ptr_width)
+    let ufzsp = ir_id("%ufzsp_", k)
+    let ufzslp = ir_id("%ufzslp_", k)
+    let ufzsl = ir_id("%ufzsl_", k)
+    push_ir_load(mut out, fe, ufzsp, "ptr", cell, pal)
+    inst_ir3(mut out, fe, "  ~0 = getelementptr inbounds { ptr, i64 }, ptr ~1, ~2 0, i32 1", ufzslp, cell, idx_ty)
+    push_ir_load(mut out, fe, ufzsl, "i64", ufzslp, 8)
+    (ufzsp, ufzsl)
+}
+
+priv fn invalidate_union_caps_matching(mut out: str, fe: FnEmitter, place: BirPlace, skip_dst: Option<u32>, skip_buf_slice: bool) {
+    if fe.union_fn_caps.len() == 0 { return }
+    let pal = ptr_bytes(fe.ptr_width)
+    for cap in fe.union_fn_caps {
+        if skip_dst is Option.Some(value) && cap.dst == value && cap.is_buf_slice == skip_buf_slice { continue }
+        if blood.place.bir_places_alias(place, cap.root) {
+            push_ir_store(mut out, fe, "ptr", "null", cap.ptr_slot, pal)
+        }
+    }
+}
+
+/// Clears `ptr_slot` to `null` for every tracked [[UnionFnCap]] whose backing root place aliases
+/// `place`, preventing a later wrapped closure/carrier freeze from dereferencing freed/reallocated
+/// storage or racing with a concurrent shared `view` once the mutable borrow ends.
+pub fn invalidate_union_caps(mut out: str, fe: FnEmitter, place: BirPlace) {
+    invalidate_union_caps_matching(mut out, fe, place, Option<u32>.None, false)
+}
+
+/// [[invalidate_union_caps]] skipping the `BufSlice` row for `dst` currently being initialized.
+pub fn invalidate_union_caps_except_buf(mut out: str, fe: FnEmitter, place: BirPlace, dst: u32) {
+    invalidate_union_caps_matching(mut out, fe, place, Option<u32>.Some(dst), true)
+}
+
+/// [[invalidate_union_caps]] for a whole slot.
+pub fn invalidate_union_caps_slot(mut out: str, fe: FnEmitter, slot: u32) {
+    if fe.union_fn_caps.len() == 0 { return }
+    let pal = ptr_bytes(fe.ptr_width)
+    for cap in fe.union_fn_caps {
+        if cap.root.root == slot {
+            push_ir_store(mut out, fe, "ptr", "null", cap.ptr_slot, pal)
+        }
+    }
+}
+
+/// [[invalidate_union_caps]] for every `ByPlace` call or capture argument.
+pub fn invalidate_union_caps_args(mut out: str, fe: FnEmitter, args: Vec<BirCallArg>) {
+    if fe.union_fn_caps.len() == 0 { return }
+    for a in args {
+        if a is BirCallArg.ByPlace { place, .. } { invalidate_union_caps(mut out, fe, place) }
+    }
+}
+
+/// [[invalidate_union_caps_args]] skipping the `MakeStackFn` rows for `dst` being initialized.
+pub fn invalidate_union_caps_args_except_fn(mut out: str, fe: FnEmitter, args: Vec<BirCallArg>, dst: u32) {
+    if fe.union_fn_caps.len() == 0 { return }
+    for a in args {
+        if a is BirCallArg.ByPlace { place, .. } {
+            invalidate_union_caps_matching(mut out, fe, place, Option<u32>.Some(dst), false)
+        }
+    }
+}
+
+/// Stores the base pointer and element length of a tracked writable padded `BufSlice` into its
+/// entry-block slots so wrapped or projected carriers of the slice freeze it after a call returns.
+pub fn record_buf_slice_union_cap(mut out: str, fe: FnEmitter, dst: u32, ptr: str, len: str) {
+    if fe.union_fn_caps.len() == 0 { return }
+    let pal = ptr_bytes(fe.ptr_width)
+    for i in 0..fe.union_fn_caps.len() {
+        if fe.union_fn_caps[i].is_buf_slice && fe.union_fn_caps[i].dst == dst {
+            push_ir_store(mut out, fe, "ptr", ptr, fe.union_fn_caps[i].ptr_slot, pal)
+            push_ir_store(mut out, fe, "i64", len, fe.union_fn_caps[i].len_slot, 8)
+            return
+        }
+    }
+}
+
+/// Stores the captured pointer (and pre-call slice length when capturing a union-backed slice)
+/// into the entry-block slot reserved for `MakeStackFn` register `dst` capture `cap_idx`.
+pub fn record_stack_fn_union_cap(mut out: str, mut fe: FnEmitter, dst: u32, cap_idx: u64, cell: str, direct_slice: Option<(str, str)>) {
+    if fe.union_fn_caps.len() == 0 { return }
+    for i in 0..fe.union_fn_caps.len() {
+        if fe.union_fn_caps[i].is_buf_slice || fe.union_fn_caps[i].dst != dst || fe.union_fn_caps[i].cap_idx != cap_idx { continue }
+        let pal = ptr_bytes(fe.ptr_width)
+        let is_slice = fe.union_fn_caps[i].is_slice
+        if !is_slice {
+            push_ir_store(mut out, fe, "ptr", cell, fe.union_fn_caps[i].ptr_slot, pal)
+        } else {
+            let (sp, sl): (str, str) = match direct_slice {
+                .Some(pair) => pair.clone()
+                Option.None => load_slice_pair(mut out, mut fe, cell)
+            }
+            push_ir_store(mut out, fe, "ptr", sp, fe.union_fn_caps[i].ptr_slot, pal)
+            push_ir_store(mut out, fe, "i64", sl, fe.union_fn_caps[i].len_slot, 8)
+        }
+        return
+    }
+}
+
+/// Records the environment pointer of a `MakeStackFn` that captured a mutable padded union place
+/// or slice so post-call freezes run only when the called or passed closure is that instance.
+pub fn record_stack_fn_union_env(mut out: str, fe: FnEmitter, dst: u32, env: str) {
+    if fe.union_fn_caps.len() == 0 { return }
+    for i in 0..fe.union_fn_caps.len() {
+        if !fe.union_fn_caps[i].is_buf_slice && fe.union_fn_caps[i].dst == dst {
+            let pal = ptr_bytes(fe.ptr_width)
+            push_ir_store(mut out, fe, "ptr", env, fe.union_fn_caps[i].env_slot, pal)
+            return
+        }
+    }
+}
+
+priv fn has_union_provenance_seed(ops: Vec<BirOp>) -> bool {
+    for op in ops {
+        match op {
+            BirOp.BufSlice { place, writable: true, .. } => if place_has_union_field(place) { return true }
+            BirOp.MakeStackFn { captures, .. } => for a in captures {
+                if a is BirCallArg.ByPlace { place, .. } {
+                    if place_has_union_field(place) { return true }
+                }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn add_union_slice_edges(c: FnCtx, op: BirOp, ownership: Option<OwnershipOp>, m: BirModule, mut memo: AbiMemo, nr: u64, mut sg: CapGraph, mut work: std.Worklist) {
+    match op {
+        BirOp.BufSlice { dst, elem_ty, place, writable: true, .. } => {
+            if !interior_mut(m, mut memo, elem_ty) && ty_may_have_padding(m, mut memo, elem_ty, 0) {
+                if place_has_union_field(place) {
+                    if dst.to_u64() < nr { let _ = work.push(dst.to_u64()) }
+                } else {
+                    cap_graph_add_s2r(mut sg, place.root, dst, false)
+                }
+            }
+        }
+        BirOp.SliceSub { dst, elem_ty, src, .. } => {
+            if ty_may_have_padding(m, mut memo, elem_ty, 0) {
+                cap_graph_add_r2r(mut sg, src, dst, false)
+            }
+        }
+        BirOp.Copy { dst, src } | BirOp.RtBindBorrow { dst, src, .. } => cap_graph_add_r2r(mut sg, src, dst, false)
+        BirOp.StorePlace { place, src } => if place.projections.len() == 0 { cap_graph_add_r2s(mut sg, src, place.root, false) }
+        BirOp.LoadPlace { dst, place } => if place_is_whole_or_deref(place) { cap_graph_add_s2r(mut sg, place.root, dst, false) }
+        BirOp.TakeSlot { dst, slot } => cap_graph_add_s2r(mut sg, slot, dst, false)
+        BirOp.SwapPlaces { a, b } => {
+            if place_is_whole_or_deref(a) && place_is_whole_or_deref(b) {
+                let has_a = c_slice_elem(m, place_type(c.f, a)) is Option.Some
+                let has_b = c_slice_elem(m, place_type(c.f, b)) is Option.Some
+                if has_a && has_b { cap_graph_add_s2s(mut sg, a.root, b.root, false) }
+            }
+        }
+        _ => ()
+    }
+    if ownership is Option.Some(own) {
+        match own {
+            OwnershipOp.CopyReg { dst, src } => cap_graph_add_r2r(mut sg, operand_reg(src), dst, false)
+            OwnershipOp.Fill { access, src } | OwnershipOp.Replace { access, src } | OwnershipOp.CommitEdit { access, src, .. } => {
+                let pl = access_place(access)
+                if pl.projections.len() == 0 { cap_graph_add_r2s(mut sg, operand_reg(src), pl.root, false) }
+            }
+            OwnershipOp.Read { dst, access, .. } | OwnershipOp.Copy { dst, access } | OwnershipOp.Take { dst, access } => {
+                let pl = access_place(access)
+                if place_is_whole_or_deref(pl) { cap_graph_add_s2r(mut sg, pl.root, dst, false) }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn scan_union_slice_graph(mut fe: FnEmitter, c: FnCtx, ops: Vec<BirOp>, m: BirModule, mut memo: AbiMemo, nr: u64, ns: u64, total: u64) {
+    let sg = CapGraph { nr, total }
+    let work = std.Worklist.with_capacity(total)
+    for r in fe.union_slice_regs {
+        if r.to_u64() < nr { let _ = work.push(r.to_u64()) }
+    }
+    for s in fe.union_slice_slots {
+        if s.to_u64() < ns { let _ = work.push(nr + s.to_u64()) }
+    }
+    let at: u64 = 0
+    for bi in 0..c.f.blocks.len() {
+        let insts = c.f.blocks[bi].insts
+        for j in 0..insts.len() {
+            add_union_slice_edges(c, ops[at], insts[j].ownership, m, mut memo, nr, mut sg, mut work)
+            at = at + 1
+        }
+    }
+    let out_regs: Vec<u32> = []
+    let out_slots: Vec<u32> = []
+    while work.pop() is Option.Some(cur) {
+        if cur < nr { out_regs.push(cur.to_u32()) } else { out_slots.push((cur - nr).to_u32()) }
+        if sg.slot_of.get_cloned(cur) is Option.Some(si) {
+            for e in sg.edges[si] {
+                if e.dst < total { let _ = work.push(e.dst) }
+            }
+        }
+    }
+    fe.union_slice_regs = out_regs
+    fe.union_slice_slots = out_slots
+}
+
+priv fn collect_union_fn_caps(mut fe: FnEmitter, c: FnCtx, ops: Vec<BirOp>, m: BirModule, mut memo: AbiMemo) fails { BodyGap } {
+    let pal = ptr_bytes(fe.ptr_width)
+    let at: u64 = 0
+    for bi in 0..c.f.blocks.len() {
+        let bid = c.f.blocks[bi].id
+        let ni = c.f.blocks[bi].insts.len()
+        for j in 0..ni {
+            match ops[at] {
+                BirOp.BufSlice { dst, elem_ty, place, writable: true, .. } => {
+                    if place_has_union_field(place) && has_index(fe.union_slice_regs, dst) && !interior_mut(m, mut memo, elem_ty) {
+                        let esa = type_size_align(m, mut memo, elem_ty)
+                        if esa.size > 0 {
+                            let ptr_slot = "%ufzbp_${bid}_${j}"
+                            let len_slot = "%ufzbl_${bid}_${j}"
+                            c_push_entry_alloca_init(mut fe, ptr_slot, "ptr", pal, AllocaInit.NullPtr)
+                            c_push_entry_alloca(mut fe, len_slot, "i64", 8)
+                            let row = fe.union_fn_caps.len()
+                            fe.union_fn_caps.push(UnionFnCap { dst, cap_idx: 0, env_slot: "", ptr_slot, len_slot, align: esa.align, size: esa.size, is_slice: true, is_buf_slice: true, root: place.clone() })
+                            let _ = push_cap_ref(mut fe.union_fn_reg_caps, dst, row, false)
+                        }
+                    }
+                }
+                BirOp.MakeStackFn { dst, code, captures } if captures.len() > 0 => {
+                    let ti = fn_row_or_gap(memo.functions, code)?
+                    let cf = m.functions[ti].function
+                    if cf.params.len() >= captures.len() {
+                        let cabi = callee_abi(m, mut memo, code, cf)
+                        let np = cf.params.len() - captures.len()
+                        let env_slot: str = ""
+                        for i in 0..captures.len() {
+                            let BirCallArg.ByPlace { place, convention } = captures[i] else { continue }
+                            let pty = cf.params[np + i].ty
+                            let pa = cabi.params[np + i]
+                            let cap_mut = arg_is_exclusive_mut(pa, convention, false)
+                            if !cap_mut || !place_has_union_field(place) || pa is ParamAbi.UnpackedSlice || c_slice_elem(m, place_type(c.f, place)) is Option.Some { continue }
+                            let inner = peel_ref_ty(m, pty)
+                            if interior_mut(m, mut memo, inner) || !ty_may_have_padding(m, mut memo, inner, 0) { continue }
+                            let sa = type_size_align(m, mut memo, inner)
+                            if sa.size == 0 { continue }
+                            if env_slot.len() == 0 {
+                                env_slot = "%ufze_${bid}_${j}"
+                                c_push_entry_alloca_init(mut fe, env_slot, "ptr", pal, AllocaInit.NullPtr)
+                            }
+                            let ptr_slot = "%ufzp_${bid}_${j}_$i"
+                            c_push_entry_alloca_init(mut fe, ptr_slot, "ptr", pal, AllocaInit.NullPtr)
+                            let row = fe.union_fn_caps.len()
+                            fe.union_fn_caps.push(UnionFnCap { dst, cap_idx: i, env_slot: env_slot.clone(), ptr_slot, align: sa.align, size: sa.size, root: place.clone() })
+                            let _ = push_cap_ref(mut fe.union_fn_reg_caps, dst, row, true)
+                        }
+                    }
+                }
+                _ => ()
+            }
+            at = at + 1
+        }
+    }
+}
+
+priv fn add_union_fn_cap_edges(c: FnCtx, op: BirOp, ownership: Option<OwnershipOp>, m: BirModule, memo: AbiMemo, mut fg: CapGraph) {
+    match op {
+        BirOp.MakeStackFn { dst, captures, .. } => {
+            for a in captures {
+                match a {
+                    BirCallArg.ByValue { reg, .. } => cap_graph_add_r2r(mut fg, reg, dst, false)
+                    BirCallArg.ByPlace { place, .. } => cap_graph_add_s2r(mut fg, place.root, dst, false)
+                }
+            }
+        }
+        BirOp.MakeFn { dst, captures: srcs, .. } | BirOp.MakeStruct { dst, fields: srcs, .. }
+        | BirOp.MakeTuple { dst, elems: srcs, .. } | BirOp.MakeEnum { dst, fields: srcs, .. }
+        | BirOp.ConstructRec { dst, fields: srcs, .. } => {
+            for sr in srcs { cap_graph_add_r2r(mut fg, sr, dst, false) }
+        }
+        BirOp.Copy { dst, src } | BirOp.BlackBox { dst, src, .. } => cap_graph_add_r2r(mut fg, src, dst, true)
+        BirOp.RtBindBorrow { dst, place, src } => {
+            cap_graph_add_r2r(mut fg, src, dst, true)
+            if ty_may_carry_union_ref(m, memo, body_reg_ty(c, dst), 0) { cap_graph_add_s2r(mut fg, place.root, dst, false) }
+        }
+        BirOp.MakeArrayRepeat { dst, elem: src, .. } | BirOp.BufFilled { dst, elem: src, .. }
+        | BirOp.ArenaAllocSlice { dst, init: src, .. } | BirOp.ExtractField { dst, base: src, .. }
+        | BirOp.ExtractEnumField { dst, src, .. } | BirOp.SliceSub { dst, src, .. }
+        | BirOp.RtJobParts { dst, src } => cap_graph_add_r2r(mut fg, src, dst, false)
+        BirOp.LoadPlace { dst, place } => {
+            if ty_may_carry_union_ref(m, memo, body_reg_ty(c, dst), 0) {
+                cap_graph_add_s2r(mut fg, place.root, dst, place_is_whole_or_deref(place))
+            }
+        }
+        BirOp.BufSlice { dst, place, .. } => cap_graph_add_s2r(mut fg, place.root, dst, false)
+        BirOp.LendPlace { dst, place } | BirOp.BufPop { dst, place, .. }
+        | BirOp.RtSliceFromParts { dst, place, .. }
+        | BirOp.BufGet { dst, source: BirBufRead.Place { place }, .. } => {
+            if ty_may_carry_union_ref(m, memo, body_reg_ty(c, dst), 0) { cap_graph_add_s2r(mut fg, place.root, dst, false) }
+        }
+        BirOp.TakeSlot { dst, slot } => cap_graph_add_s2r(mut fg, slot, dst, true)
+        BirOp.TakeRec { dst, owner, .. } => cap_graph_add_s2r(mut fg, owner, dst, false)
+        BirOp.StorePlace { place, src } => cap_graph_add_r2s(mut fg, src, place.root, place.projections.len() == 0)
+        BirOp.BufPush { place, elem } | BirOp.BufSet { place, elem, .. } => cap_graph_add_r2s(mut fg, elem, place.root, false)
+        BirOp.BufPushWithinCap { dst, place, elem, .. } => {
+            cap_graph_add_r2r(mut fg, elem, dst, false)
+            cap_graph_add_r2s(mut fg, elem, place.root, false)
+        }
+        BirOp.SwapPlaces { a, b } => {
+            if ty_may_carry_union_ref(m, memo, place_type(c.f, a), 0) {
+                cap_graph_add_s2s(mut fg, a.root, b.root, a.projections.len() == 0 && b.projections.len() == 0)
+            }
+        }
+        _ => ()
+    }
+    if ownership is Option.Some(own) {
+        match own {
+            OwnershipOp.CopyReg { dst, src } => cap_graph_add_r2r(mut fg, operand_reg(src), dst, true)
+            OwnershipOp.Fill { access, src } | OwnershipOp.Replace { access, src } | OwnershipOp.CommitEdit { access, src, .. } => {
+                let pl = access_place(access)
+                cap_graph_add_r2s(mut fg, operand_reg(src), pl.root, pl.projections.len() == 0)
+            }
+            OwnershipOp.Read { dst, access, .. } | OwnershipOp.Copy { dst, access } | OwnershipOp.Take { dst, access } => {
+                let pl = access_place(access)
+                if ty_may_carry_union_ref(m, memo, body_reg_ty(c, dst), 0) {
+                    cap_graph_add_s2r(mut fg, pl.root, dst, place_is_whole_or_deref(pl))
+                }
+            }
+            OwnershipOp.BeginEdit { dst, access, .. } => {
+                if ty_may_carry_union_ref(m, memo, body_reg_ty(c, dst), 0) {
+                    cap_graph_add_s2r(mut fg, access_place(access).root, dst, false)
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn close_union_fn_caps(mut fe: FnEmitter, c: FnCtx, ops: Vec<BirOp>, m: BirModule, memo: AbiMemo, nr: u64, total: u64) {
+    let fg = CapGraph { nr, total }
+    let at: u64 = 0
+    for bi in 0..c.f.blocks.len() {
+        let insts = c.f.blocks[bi].insts
+        for j in 0..insts.len() {
+            add_union_fn_cap_edges(c, ops[at], insts[j].ownership, m, memo, mut fg)
+            at = at + 1
+        }
+    }
+    let states: Map<CapKey, u8> = Map.new()
+    let touched: Vec<CapKey> = []
+    let fwork: Vec<CapKey> = []
+    for r in fe.union_fn_reg_caps {
+        if r.id.to_u64() < nr { cap_set_state(mut states, mut touched, mut fwork, r.id.to_u64(), r.cap, if r.direct { 1u8 } else { 2u8 }) }
+    }
+    let fwi: u64 = 0
+    while fwi < fwork.len() {
+        let cur = fwork[fwi]; fwi += 1
+        let st = states.get_cloned(cur) ?? 0u8
+        if fg.slot_of.get_cloned(cur.node) is Option.Some(si) {
+            for e in fg.edges[si] {
+                let next_st = if st == 1u8 && e.keep { 1u8 } else { 2u8 }
+                cap_set_state(mut states, mut touched, mut fwork, e.dst, cur.cap, next_st)
+            }
+        }
+    }
+    let fn_regs: Vec<UnionCapRef> = []
+    let fn_slots: Vec<UnionCapRef> = []
+    for k in touched {
+        let direct = (states.get_cloned(k) ?? 2u8) == 1u8
+        if k.node < nr { fn_regs.push(UnionCapRef { id: k.node.to_u32(), cap: k.cap, direct }) }
+        else { fn_slots.push(UnionCapRef { id: (k.node - nr).to_u32(), cap: k.cap, direct }) }
+    }
+    fe.union_fn_reg_caps = fn_regs
+    fe.union_fn_slot_caps = fn_slots
+}
+
+/// Flow-insensitive local provenance for writable padded `BufSlice` values and `MakeStackFn`
+/// mutable captures originating from a `@repr(C, union)` field. Called once per function on a
+/// fresh [[FnEmitter]] with empty `union_fn_slot_caps`; returns immediately without allocating
+/// when the function contains neither seed.
+priv fn scan_union_provenance(mut fe: FnEmitter, c: FnCtx, ops: Vec<BirOp>, m: BirModule, mut memo: AbiMemo) fails { BodyGap } {
+    if !has_union_provenance_seed(ops) { return }
+    let nr = c.f.reg_types.len()
+    let ns = c.f.slots.len()
+    let total = nr + ns
+    scan_union_slice_graph(mut fe, c, ops, m, mut memo, nr, ns, total)
+    collect_union_fn_caps(mut fe, c, ops, m, mut memo)?
+    if fe.union_fn_caps.len() == 0 { return }
+    close_union_fn_caps(mut fe, c, ops, m, memo, nr, total)
+}
+
+/// A mutable `@repr(C, union)` span, slice, or `MakeStackFn` capture whose bytes must be frozen
+/// in place once the callee returns because the pointee type may carry unwritten padding bytes.
+pub enum PostFreeze {
+    Span { ptr: str, align: u64, size: u64 }
+    Slice { ptr: str, len: str, align: u64, elem_size: u64 }
+    FnCap { cap_row: u64, env: str }
+}
+
+/// The element type of `[T]` or `mut [T]`, returning `None` for out-of-range type indices,
+/// `view [T]`, and everything else. Read-only slices also lower to `[T]`, so callers must still
+/// verify exclusive mutability (`Inout` / `ExclusiveMut` / `BirTypeNode.Mut`, never `Move` or
+/// `Read`) before freezing.
+priv fn writable_slice_elem(m: BirModule, ty: u32) -> Option<u32> {
+    let tu = ty.to_u64()
+    if tu >= m.types.len() { return .None }
+    match m.types[tu] {
+        .Slice { elem } => .Some(elem)
+        .Mut { elem } => {
+            let eu = elem.to_u64()
+            if eu >= m.types.len() { return .None }
+            match m.types[eu] { .Slice { elem: inner } => .Some(inner), _ => .None }
+        }
+        _ => .None
+    }
+}
+
+/// Whether a call or capture argument grants exclusive mutable access rather than a shared,
+/// `@interior_mut`, or by-value `Move` handle (which may carry a read-only `[T]` slice).
+priv fn arg_is_exclusive_mut(pa: ParamAbi, convention: ParamConvention, mut_ty: bool) -> bool {
+    !param_shared_inside(pa) && (pa is ParamAbi.RefPtr { access: RefAccess.ExclusiveMut, .. } || (convention is ParamConvention.Inout && !(pa is ParamAbi.RefPtr) && !(pa is ParamAbi.UnpackedSlice)) || mut_ty)
+}
+
+priv fn queue_slice_freeze(m: BirModule, mut memo: AbiMemo, ptr: str, len: str, elem: u32, mut post_freezes: Vec<PostFreeze>) -> bool {
+    if interior_mut(m, mut memo, elem) || !ty_may_have_padding(m, mut memo, elem, 0) { return false }
+    let esa = type_size_align(m, mut memo, elem)
+    if esa.size > 0 {
+        post_freezes.push(PostFreeze.Slice { ptr: ptr.clone(), len: len.clone(), align: esa.align, elem_size: esa.size })
+        return true
+    }
+    false
+}
+
+/// Queues post-call union freezes for one capture argument of a C callback (`c_capture`) or
+/// stack-allocated Objective-C `BlockView` (`emit_objc_block_literal`), reusing `cell` (or the
+/// already-extracted `direct_slice` pair) computed before the call. Direct mutable union captures
+/// are queued even when `scan_union_provenance` saw no `BufSlice`/`MakeStackFn` seed.
+pub fn queue_capture_arg_union_freezes(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: AbiMemo, arg: BirCallArg, pa: ParamAbi, pty: u32, cell: str, direct_slice: Option<(str, str)>, mut post_freezes: Vec<PostFreeze>) {
+    let mut_ty = pty.to_u64() < m.types.len() && m.types[pty.to_u64()] is BirTypeNode.Mut
+    match arg {
+        BirCallArg.ByPlace { place, convention } => {
+            let cap_mut = arg_is_exclusive_mut(pa, convention, mut_ty)
+            let is_u_slice = place_is_union_slice(fe, place)
+            let targets_u_slice = place_targets_union_slice(fe, place)
+            let queued_slice = false
+            if cap_mut {
+                if (is_u_slice || targets_u_slice) && writable_slice_elem(m, place_type(c.f, place)) is Option.Some(elem) && !interior_mut(m, mut memo, elem) {
+                    let (sp, sl): (str, str) = match direct_slice {
+                        .Some(pair) => pair.clone()
+                        Option.None => load_slice_pair(mut out, mut fe, cell)
+                    }
+                    queued_slice = queue_slice_freeze(m, mut memo, sp, sl, elem, mut post_freezes)
+                } else if place_has_union_field(place) || targets_u_slice {
+                    let inner = peel_ref_ty(m, pty)
+                    if cell.len() > 0 && !interior_mut(m, mut memo, inner) && ty_may_have_padding(m, mut memo, inner, 0) {
+                        let sa = type_size_align(m, mut memo, inner)
+                        if sa.size > 0 {
+                            post_freezes.push(PostFreeze.Span { ptr: cell.clone(), align: sa.align, size: sa.size })
+                        }
+                    }
+                }
+            }
+            if place_has_any_fn_caps(fe, place) {
+                queue_cap_refs(fe.union_fn_caps, fe.union_fn_slot_caps, place.root, "", mut post_freezes, queued_slice)
+            }
+        }
+        BirCallArg.ByValue { reg, convention } => {
+            let is_u_slice = reg_is_union_slice(fe, reg)
+            let cap_mut = arg_is_exclusive_mut(pa, convention, mut_ty)
+            let queued_slice = false
+            if cap_mut && is_u_slice {
+                let rt = body_reg_ty(c, reg)
+                if writable_slice_elem(m, rt) is Option.Some(elem) && !interior_mut(m, mut memo, elem) {
+                    let (sp, sl): (str, str) = match direct_slice {
+                        .Some(pair) => pair.clone()
+                        Option.None => if cell.len() > 0 { load_slice_pair(mut out, mut fe, cell) } else {
+                            let sv = reg_ssa(fe, reg)
+                            let k = fresh_tmp(mut fe)
+                            let pfsp = ir_id("%pfsp_", k)
+                            let pfsl = ir_id("%pfsl_", k)
+                            inst_ir2(mut out, fe, "  ~0 = extractvalue { ptr, i64 } ~1, 0", pfsp, sv)
+                            inst_ir2(mut out, fe, "  ~0 = extractvalue { ptr, i64 } ~1, 1", pfsl, sv)
+                            (pfsp, pfsl)
+                        }
+                    }
+                    queued_slice = queue_slice_freeze(m, mut memo, sp, sl, elem, mut post_freezes)
+                }
+            }
+            if fe.union_fn_reg_caps.len() > 0 && has_cap_ref(fe.union_fn_reg_caps, reg) {
+                queue_cap_refs(fe.union_fn_caps, fe.union_fn_reg_caps, reg, "", mut post_freezes, queued_slice)
+            }
+        }
+    }
+}
+
+pub fn push_post_freezes(mut out: str, mut fe: FnEmitter, post_freezes: Vec<PostFreeze>) {
+    for pf in post_freezes {
+        match pf {
+            PostFreeze.Span { ptr, align, size } => push_frozen_copy(mut out, mut fe, ptr, align, ptr, align, size)
+            PostFreeze.Slice { ptr, len, align, elem_size } => push_frozen_slice(mut out, mut fe, ptr, align, ptr, align, len, elem_size)
+            PostFreeze.FnCap { cap_row, env } => {
+                let n = fresh_tmp(mut fe)
+                let env_slot = fe.union_fn_caps[cap_row].env_slot
+                let ptr_slot = fe.union_fn_caps[cap_row].ptr_slot
+                let len_slot = fe.union_fn_caps[cap_row].len_slot
+                let align = fe.union_fn_caps[cap_row].align
+                let size = fe.union_fn_caps[cap_row].size
+                let is_slice = fe.union_fn_caps[cap_row].is_slice
+                let pal = ptr_bytes(fe.ptr_width)
+                let ufzp = ir_id("%ufzp_", n)
+                let ufzgo = ir_id("%ufzgo_", n)
+                if env.len() == 0 || env_slot.len() == 0 {
+                    push_ir_load(mut out, fe, ufzp, "ptr", ptr_slot, pal)
+                    push_ir_icmp(mut out, fe, ufzgo, IcmpPred.Ne, "ptr", ufzp, "null")
+                } else {
+                    let ufznn = ir_id("%ufznn_", n)
+                    let ufzse = ir_id("%ufzse_", n)
+                    let ufzeq = ir_id("%ufzeq_", n)
+                    let ufzm = ir_id("%ufzm_", n)
+                    let ufzpnn = ir_id("%ufzpnn_", n)
+                    push_ir_icmp(mut out, fe, ufznn, IcmpPred.Ne, "ptr", env, "null")
+                    push_ir_load(mut out, fe, ufzse, "ptr", env_slot, pal)
+                    push_ir_icmp(mut out, fe, ufzeq, IcmpPred.Eq, "ptr", env, ufzse)
+                    inst_ir3(mut out, fe, "  ~0 = and i1 ~1, ~2", ufzm, ufznn, ufzeq)
+                    push_ir_load(mut out, fe, ufzp, "ptr", ptr_slot, pal)
+                    push_ir_icmp(mut out, fe, ufzpnn, IcmpPred.Ne, "ptr", ufzp, "null")
+                    inst_ir3(mut out, fe, "  ~0 = and i1 ~1, ~2", ufzgo, ufzm, ufzpnn)
+                }
+                let ufzdone = ir_id("ufzdone_", n)
+                push_ir_cond_br(mut out, fe, ufzgo, ir_id("ufzdo_", n), ufzdone)
+                out.push("ufzdo_$n:\n")
+                if is_slice {
+                    let ufzl = ir_id("%ufzl_", n)
+                    push_ir_load(mut out, fe, ufzl, "i64", len_slot, 8)
+                    push_frozen_slice(mut out, mut fe, ufzp, align, ufzp, align, ufzl, size)
+                } else {
+                    push_frozen_copy(mut out, mut fe, ufzp, align, ufzp, align, size)
+                }
+                push_ir_br(mut out, fe, ufzdone)
+                out.push("ufzdone_$n:\n")
+            }
+        }
+    }
+}

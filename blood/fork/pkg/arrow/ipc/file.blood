@@ -1,0 +1,302 @@
+/// Apache Arrow IPC Random-Access File Format (Feather v2) writer (`FileWriter`) and reader (`FileReader`).
+///
+/// Format:
+///   `ARROW1\0\0` (8B) -> Schema -> Dictionaries -> RecordBatches -> EOS -> Footer -> footer_len (i32) -> `ARROW1` (6B)
+namespace arrow
+
+priv const ARROW_FILE_MAGIC: [u8; 6] = ['A', 'R', 'R', 'O', 'W', '1']
+
+/// Metadata block locator stored in an Arrow IPC `Footer`.
+@derive(Copy, Eq, Show)
+pub struct FileBlock {
+    pub offset: u64
+    pub meta_len: u64
+    pub body_len: u64
+}
+
+/// Arrow IPC File (Feather v2) writer.
+pub struct FileWriter {
+    priv schema: Schema
+    priv options: IpcWriteOptions
+    priv out: std.bytes.Bytes
+    priv scratch: IpcCompressScratch
+    priv dict_blocks: std.bytes.Bytes
+    priv record_blocks: std.bytes.Bytes
+    priv emitted_dicts: Vec<EmittedDict>
+}
+
+pub fn FileWriter.new(move schema: Schema) -> FileWriter fails { Error } {
+    FileWriter.with_options(move schema, IpcWriteOptions {})?
+}
+
+pub fn FileWriter.with_options(move schema: Schema, options: IpcWriteOptions) -> FileWriter fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_bytes(ARROW_FILE_MAGIC)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    let _ = write_schema_message(mut out, schema, options)?
+    FileWriter {
+        schema: move schema,
+        options,
+        out: move out,
+        scratch: IpcCompressScratch.new(),
+        dict_blocks: std.bytes.Bytes.new(),
+        record_blocks: std.bytes.Bytes.new(),
+        emitted_dicts: [],
+    }
+}
+
+pub fn FileWriter.write_batch(mut w: FileWriter, batch: RecordBatch) fails { Error } {
+    if batch.schema() != w.schema { fail Error.TypeMismatch }
+    write_batch_dictionaries_with(
+        mut w.out,
+        batch,
+        w.options,
+        DictionaryPolicy.ForbidReplacement,
+        mut w.scratch,
+        mut w.dict_blocks,
+        mut w.emitted_dicts,
+    )?
+    let start_off: u64 = w.out.len()
+    let (meta_len, body_len): (u64, u64) = write_record_batch_message(mut w.out, batch, w.options, mut w.scratch)?
+    w.record_blocks.push_u64_le(start_off)
+    w.record_blocks.push_u32_le(meta_len.to_u32())
+    w.record_blocks.push_u32_le(0u32)
+    w.record_blocks.push_u64_le(body_len)
+}
+
+/// Finalize the Arrow IPC File by writing EOS, Footer FlatBuffer, footer_len, and trailing `ARROW1`.
+pub fn FileWriter.finish(move w: FileWriter) -> std.bytes.Bytes fails { Error } {
+    w.out.push_u32_le(IPC_CONTINUATION)
+    w.out.push_u32_le(0u32)
+
+    let fb: FbBuilder = FbBuilder.with_capacity(512u64)
+    let has_comp: bool = !(w.options.compression is .None)
+    let schema_off: u32 = encode_schema_fb(mut fb, w.schema, has_comp)?
+    let d_vec: u32 = fb.create_struct_vector(w.dict_blocks.view_of(), w.dict_blocks.len() / 24u64, 8u64)
+    let r_vec: u32 = fb.create_struct_vector(w.record_blocks.view_of(), w.record_blocks.len() / 24u64, 8u64)
+
+    fb.start_table(4u64)
+    fb.add_i16(0u64, FB_METADATA_V5)
+    fb.add_uoffset(1u64, schema_off)
+    fb.add_uoffset(2u64, d_vec)
+    fb.add_uoffset(3u64, r_vec)
+    let root: u32 = fb.end_table()
+    let footer_bytes: [u8] = fb.finish(root)
+    if footer_bytes.len() > 2_147_483_647u64 { fail Error.SizeLimit }
+
+    w.out.push_bytes(footer_bytes)
+    w.out.push_u32_le(footer_bytes.len().to_u32())
+    w.out.push_bytes(ARROW_FILE_MAGIC)
+    w.out
+}
+
+pub fn write_file(schema: Schema, batches: [RecordBatch]) -> std.bytes.Bytes fails { Error } {
+    write_file_with(schema, batches, IpcWriteOptions {})?
+}
+
+pub fn write_file_with(schema: Schema, batches: [RecordBatch], options: IpcWriteOptions) -> std.bytes.Bytes fails { Error } {
+    let w: FileWriter = FileWriter.with_options(schema.clone(), options)?
+    for i in 0u64..batches.len() {
+        w.write_batch(batches[i])?
+    }
+    w.finish()?
+}
+
+/// Random-access Arrow IPC File (Feather v2) reader.
+pub struct FileReader {
+    priv schema: Schema
+    priv record_blocks: Vec<FileBlock>
+    priv dicts: Vec<DictEntry>
+    priv footer_start: u64
+    priv options: IpcReadOptions
+    priv scratch: IpcDecompressScratch
+}
+
+priv fn check_magic_at(src: [u8], pos: u64) -> bool {
+    if pos > src.len() || src.len() - pos < 6u64 { return false }
+    src[pos] == 'A'
+        && src[pos + 1u64] == 'R'
+        && src[pos + 2u64] == 'R'
+        && src[pos + 3u64] == 'O'
+        && src[pos + 4u64] == 'W'
+        && src[pos + 5u64] == '1'
+}
+
+priv fn parse_block_vec_into(
+    t: FbTable,
+    voff: u64,
+    file_len: u64,
+    mut spans: Vec<(u64, u64)>
+) -> Vec<FileBlock> fails { Error } {
+    let .Some((raw, count)) = t.get_struct_vec(voff, 24u64)? else { return [] }
+    let out: Vec<FileBlock> = Vec.with_capacity(count)
+    spans.reserve(count)
+    for i in 0u64..count {
+        let base: u64 = i * 24u64
+        let off_i: i64 = std.bytes.load_i64_le(raw, base)
+        let meta_i: i32 = std.bytes.load_i32_le(raw, base + 8u64)
+        let body_i: i64 = std.bytes.load_i64_le(raw, base + 16u64)
+        if off_i < 0i64 || meta_i <= 0i32 || body_i < 0i64 { fail .InvalidHeader }
+        let off: u64 = off_i.to_u64()
+        if off < 8u64 { fail .InvalidHeader }
+        let meta_len: u64 = meta_i.to_u64()
+        let body_len: u64 = body_i.to_u64()
+        let end_meta: u64 = checked_add_u64(off, meta_len)?
+        let end_all: u64 = checked_add_u64(end_meta, body_len)?
+        if end_all > file_len { fail .UnexpectedEof }
+        spans.push((off, end_all))
+        out.push(FileBlock { offset: off, meta_len, body_len })
+    }
+    out
+}
+
+/// Open an Arrow IPC File by validating leading/trailing magic, reading the Footer,
+/// rejecting overlapping or zero-metadata blocks, and loading any dictionary blocks.
+pub fn FileReader.new(src: [u8]) -> FileReader fails { Error } {
+    FileReader.with_options(src, IpcReadOptions {})?
+}
+
+pub fn FileReader.with_options(src: [u8], options: IpcReadOptions) -> FileReader fails { Error } {
+    if src.len() < 18u64 { fail Error.UnexpectedEof }
+    if !check_magic_at(src, 0u64) || !check_magic_at(src, src.len() - 6u64) {
+        fail Error.InvalidMagic
+    }
+    let footer_len_pos: u64 = src.len() - 10u64
+    let footer_len_i: i32 = std.bytes.load_i32_le(src, footer_len_pos)
+    if footer_len_i <= 0i32 { fail Error.InvalidHeader }
+    let footer_len: u64 = footer_len_i.to_u64()
+    if footer_len > options.max_message_bytes { fail Error.SizeLimit }
+    if footer_len > footer_len_pos - 8u64 { fail Error.UnexpectedEof }
+
+    let footer_start: u64 = footer_len_pos - footer_len
+    let footer_tbl: FbTable = FbTable.root(src[footer_start..footer_len_pos])?
+    let ver: i16 = footer_tbl.get_i16(4u64, 0i16)?
+    if ver < 0i16 || ver > 4i16 { fail Error.UnsupportedType }
+    let .Some(st) = footer_tbl.get_table(6u64)? else { fail Error.InvalidSchema }
+    let schema: Schema = decode_schema_fb_bounded(st, options.max_message_bytes, options.max_message_bytes)?
+
+    let spans: Vec<(u64, u64)> = []
+    let dict_blocks: Vec<FileBlock> = parse_block_vec_into(footer_tbl, 8u64, footer_start, mut spans)?
+    let record_blocks: Vec<FileBlock> = parse_block_vec_into(footer_tbl, 10u64, footer_start, mut spans)?
+    validate_non_overlapping_spans(.InvalidHeader, mut spans)?
+
+    let data_region: [u8] = src[0u64..footer_start]
+    let reader = FileReader {
+        schema: move schema,
+        record_blocks: move record_blocks,
+        dicts: [],
+        footer_start,
+        options,
+        scratch: IpcDecompressScratch.new(),
+    }
+    let dict_bytes = DictCacheBytes { metadata: 0, data: 0 }
+    let delta_work: u64 = 0u64
+    for i in 0u64..dict_blocks.len() {
+        let blk: FileBlock = dict_blocks[i]
+        let .Some(msg) = parse_encapsulated_message(data_region, blk.offset, options)? else {
+            fail Error.InvalidBatch
+        }
+        if msg.header_type != FB_MSG_DICT_BATCH { fail Error.InvalidHeader }
+        if msg.body_start - blk.offset != blk.meta_len || msg.body_len != blk.body_len {
+            fail Error.InvalidHeader
+        }
+        let root: FbTable = FbTable.root(data_region[msg.fb_start..msg.fb_start + msg.fb_len])?
+        let .Some(db) = root.get_table(8u64)? else { fail Error.InvalidBatch }
+        let body: [u8] = data_region[msg.body_start..msg.body_start + msg.body_len]
+        dict_bytes = apply_dictionary_batch_ipc_with(
+            reader.schema,
+            db,
+            body,
+            options,
+            mut reader.scratch,
+            mut reader.dicts,
+            .ForbidReplacement,
+            mut delta_work,
+            .Some(dict_bytes),
+        )?
+    }
+
+    move reader
+}
+
+@inline
+pub fn FileReader.schema(r: FileReader) -> view Schema from { r } { r.schema }
+
+@inline
+pub fn FileReader.num_batches(r: FileReader) -> u64 { r.record_blocks.len() }
+
+priv fn FileReader.read_batch_with_budget(
+    mut r: FileReader,
+    src: [u8],
+    idx: u64,
+    mut budget: RecordBudget
+) -> RecordBatch fails { Error } {
+    if idx >= r.record_blocks.len() { fail .OutOfBounds }
+    if src.len() < r.footer_start { fail .UnexpectedEof }
+    let data_region: [u8] = src[0u64..r.footer_start]
+    let blk: FileBlock = r.record_blocks[idx]
+    let .Some(msg) = parse_encapsulated_message(data_region, blk.offset, r.options)? else {
+        fail .InvalidBatch
+    }
+    if msg.header_type != FB_MSG_RECORD_BATCH { fail .InvalidHeader }
+    if msg.body_start - blk.offset != blk.meta_len || msg.body_len != blk.body_len {
+        fail .InvalidHeader
+    }
+    let root: FbTable = FbTable.root(data_region[msg.fb_start..msg.fb_start + msg.fb_len])?
+    let .Some(rb) = root.get_table(8u64)? else { fail .InvalidBatch }
+    let body: [u8] = data_region[msg.body_start..msg.body_start + msg.body_len]
+    decode_record_batch_ipc_with_budget(
+        r.schema,
+        rb,
+        body,
+        mut r.scratch,
+        r.dicts.view_of(),
+        mut budget,
+        .AlreadyValidated,
+    )?
+}
+
+/// Random-access owned decode of RecordBatch `idx`, enforcing per-batch data and metadata limits.
+pub fn FileReader.read_batch(mut r: FileReader, src: [u8], idx: u64) -> RecordBatch fails { Error } {
+    let budget = record_budget(r.options)
+    r.read_batch_with_budget(src, idx, mut budget)?
+}
+
+/// Random-access zero-copy `BatchLayout` decode of uncompressed flat RecordBatch `idx`.
+pub fn FileReader.read_batch_layout(r: FileReader, src: [u8], idx: u64) -> BatchLayout fails { Error } {
+    if idx >= r.record_blocks.len() { fail Error.OutOfBounds }
+    if src.len() < r.footer_start { fail Error.UnexpectedEof }
+    let data_region: [u8] = src[0u64..r.footer_start]
+    let blk: FileBlock = r.record_blocks[idx]
+    let .Some(msg) = parse_encapsulated_message(data_region, blk.offset, r.options)? else {
+        fail Error.InvalidBatch
+    }
+    if msg.header_type != FB_MSG_RECORD_BATCH { fail Error.InvalidHeader }
+    if msg.body_start - blk.offset != blk.meta_len || msg.body_len != blk.body_len {
+        fail Error.InvalidHeader
+    }
+    let root: FbTable = FbTable.root(data_region[msg.fb_start..msg.fb_start + msg.fb_len])?
+    let .Some(rb) = root.get_table(8u64)? else { fail Error.InvalidBatch }
+    decode_batch_layout_ipc(r.schema, rb, src, msg.body_start, msg.body_len)?
+}
+
+/// Convenience helper: read all batches from an Arrow IPC File.
+pub fn read_file(src: [u8]) -> (Schema, Vec<RecordBatch>) fails { Error } {
+    read_file_with(src, IpcReadOptions {})?
+}
+
+/// Convenience helper with explicit `IpcReadOptions`. The complete returned schema and
+/// batches share the logical metadata limit; all records share the materialized limit.
+/// Wire headers and dictionary operations retain their independent limits.
+pub fn read_file_with(src: [u8], options: IpcReadOptions) -> (Schema, Vec<RecordBatch>) fails { Error } {
+    let reader: FileReader = FileReader.with_options(src, options)?
+    let budget = record_budget(options)
+    charge_collection_metadata(mut budget, reader.schema())?
+    // Each record header is admitted by the decoder before its slot is materialized.
+    let batches: Vec<RecordBatch> = []
+    for i in 0..reader.num_batches() {
+        batches.push(reader.read_batch_with_budget(src, i, mut budget)?)
+    }
+    (move reader.schema, move batches)
+}

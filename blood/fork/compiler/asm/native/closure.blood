@@ -1,0 +1,320 @@
+/// Closure and recursive cells, stack-capture environments, and runtime test
+/// assertion lowering for the shared native backend.
+namespace compiler
+
+priv const CLOSURE_CELL_HEADER: u64 = 8u64
+
+/// Closure cells still carry an 8-byte refcount header (`CLOSURE_CELL_HEADER`) plus a disposer
+/// pointer, while recursive cells are headerless and uniquely owned. Always retain at the final
+/// address; after a call the only reliable link is the one in the result handle.
+fn NativeCode.alloc_cell(mut c: NativeCode, b: NativeBody, size: u64, align: u64) fails { NativeGap } {
+    if !b.dev { fail NativeGap.Op(.CellRuntime) }
+    if size > 0x7fff_ffff { fail NativeGap.Place(.CellDisplacement) }
+    c.imm(.A0, size)
+    c.imm(.A1, align)
+    c.site(b.sites, .A2)
+    c.call_sym(if c.x86() { "__blood_cell_alloc" } else { "blood_dev_cell_alloc" })
+}
+fn NativeCode.fill_cell(mut c: NativeCode, b: NativeBody, dst: u32, ptr: i32, start: u64, plan: LayoutPlan, fields: Vec<u32>) fails { NativeGap } {
+    for i in 0..fields.len() {
+        let r = fields[i]
+        let off = checked_add(start, plan.offsets[i]) ?? fail NativeGap.Call(.ClosureSize)
+        let off_i = checked_i32(off) ?? fail NativeGap.Call(.ClosureSize)
+        c.reg_addr(b, .Ptr, dst)
+        c.ld(.A0, .Ptr, ptr)
+        c.addr(.A0, .A0, off_i)
+        c.copy_to(b, .A0, 0, r)?
+        if !c.transfers(b, r) { c.glue(b, b.ty(r), "retain") }
+    }
+}
+priv fn checked_i32(n: u64) -> Option<i32> {
+    if n > 0x7fff_ffffu64 { .None } else { .Some(n.to_i32()) }
+}
+fn NativeCode.address(mut c: NativeCode, d: G, move name: str) {
+    if c.x86() { x64_mov_got(mut c.x, d.x(), move name) }
+    else { bl_sym(mut c.a, "$ARM64_CONST_GETTER$name"); c.mov(d, .A0) }
+}
+priv fn NativeCode.init_fn(mut c: NativeCode, b: NativeBody, dst: u32, code: u32) fails { NativeGap } {
+    let thunk = b.sites.thunks.get(code) ?? fail NativeGap.Call(.MissingClosureThunk)
+    match thunk {
+        .Adapter(name) => c.address(.Acc, move name)
+        .Tail(name) => {
+            if c.x86() { fail NativeGap.Call(.MissingClosureAdapter) }
+            let done = c.label()
+            require_arm64_fit(adr_offset(mut c.a, .X9, 8))
+            c.jump(done)
+            jump_sym(mut c.a, move name)
+            c.bind(done)
+        }
+    }
+    c.st(.Fp, b.reg(dst), .Acc)
+    c.zero(.Fp, b.reg(dst) + 8, 8)
+}
+fn NativeCode.make_fn(mut c: NativeCode, b: NativeBody, dst: u32, code: u32, caps: Vec<u32>) fails { NativeGap } {
+    c.init_fn(b, dst, code)?
+    if caps.len() == 0 { return }
+    let dispose = b.sites.disposers.get(code) ?? fail NativeGap.Call(.MissingClosureDisposer)
+    let tys = [b.ty(r) for r in caps]
+    let plan = plan_layout(b.m, mut c.memo, tys, [], 0) ?? fail NativeGap.Call(.ClosureLayout)
+    let align = if plan.total.align < 8 { 8u64 } else { plan.total.align }
+    let head = align_up(CLOSURE_CELL_HEADER + 8, align) ?? fail NativeGap.Call(.ClosureSize)
+    let end = checked_add(head, plan.total.size) ?? fail NativeGap.Call(.ClosureSize)
+    let total = align_up(end, align) ?? fail NativeGap.Call(.ClosureSize)
+    c.alloc_cell(b, total, align)?
+    let ret = c.result()
+    c.st(.Fp, b.reg(dst) + 8, ret)
+    c.address(.Ptr, move dispose)
+    c.ld(.Acc, .Fp, b.reg(dst) + 8)
+    c.imm(.Tmp, 1)
+    c.st(.Acc, 0, .Tmp)
+    c.st(.Acc, CLOSURE_CELL_HEADER.to_i32(), .Ptr)
+    c.fill_cell(b, dst, 8, head, plan, caps)?
+}
+
+/// Stack closures carry addresses. A task, however, can be copied out by
+/// the work queue. Its payload is packed by value, except for inout and
+/// nontrivial shared references. The word before env is its padded length.
+@derive(Copy)
+struct NativeCapture { ty: u32, off: i32, ptr: bool, convert: i32 = 0, snap: Option<u64> = .None }
+struct NativeEnv { at: i32 = 0, align: u64 = 8, size: u64 = 0, packet: bool, fields: Vec<NativeCapture> = [] }
+@derive(Copy)
+struct NativeSnapshot { head: i32, first: i32, bytes: u64, align: u64, ty: u32, chain: bool, scratch: i32 = 0 }
+priv fn native_capture(m: BirModule, mut memo: AbiMemo, p: BirParam, pa: ParamAbi, packet: bool) -> (u64, u64, bool) fails { NativeGap } {
+    if !packet || p.convention is .Inout { return (8, 8, true) }
+    let l = type_layout(m, mut memo, p.ty) ?? fail NativeGap.Layout(p.ty)
+    match pa {
+        .Scalar => (l.size, l.align, false)
+        .Coerced | .UnpackedSlice => (16, 8, false)
+        .RefPtr { via: .ThinView, .. } => (8, 8, false)
+        .RefPtr { access: .Read, .. } => {
+            if m.types[p.ty.to_u64()] is .Str { return (24, 8, false) }
+            if l.size == 0 || owns_buf(m, p.ty, mut memo) || interior_mut(m, mut memo, p.ty) { return (8, 8, true) }
+            (l.size, if l.align > 16 { 16 } else { l.align }, false)
+        }
+        _ => (8, 8, true)
+    }
+}
+fn NativeFrame.environment(mut h: NativeFrame, m: BirModule, mut memo: AbiMemo, f: BirFunction, code: u32, dst: u32, caps: Vec<BirCallArg>, packet: bool) fails { NativeGap } {
+    if h.env.contains(dst) { fail NativeGap.Call(.StackClosureExtent) }
+    let row = fn_row(memo.functions, code) ?? fail NativeGap.Call(.StackClosureCode)
+    let callee = m.functions[row].function
+    if callee.params.len() < caps.len() { fail NativeGap.Call(.StackClosureCaptureCount) }
+    let abi = for_function(m, mut memo, callee)
+    let env = NativeEnv { packet }
+    for i in 0..caps.len() {
+        let j = callee.params.len() - caps.len() + i
+        let p = callee.params[j]
+        if p.convention is .Move && owns_buf(m, p.ty, mut memo) { fail NativeGap.Call(.MovingStackClosureCapture) }
+        let (size, align, ptr) = native_capture(m, mut memo, p, abi.params[j], packet)?
+        let off = align_up(env.size, align) ?? fail NativeGap.Call(.StackClosureExtent)
+        let off_i = checked_i32(off) ?? fail NativeGap.Call(.StackClosureExtent)
+        let cap = NativeCapture { ty: p.ty, off: off_i, ptr }
+        env.size = checked_add(off, size) ?? fail NativeGap.Call(.StackClosureExtent)
+        if align > env.align { env.align = align }
+        let ty = native_arg_cell_ty(m, f, caps[i])
+        if native_str_conversion(m, ty, p.ty) { cap.convert = h.alloc(24, 8)? }
+        else if thin_depth(m, p.ty) > thin_depth(m, ty) { cap.convert = h.alloc(8, 8)? }
+        if caps[i] is .ByValue { reg, .. } && f.counted is .Some(own) && !own.regs[reg.to_u64()].borrowed && owns_buf(m, ty, mut memo) {
+            let cell = h.homes.cells[reg.to_u64()]
+            let bytes = checked_add(16, cell.extent()) ?? fail NativeGap.Call(.StackClosureExtent)
+            let head = h.alloc(8, 8)?
+            let first = h.alloc(bytes, 16)?
+            let scratch = if packet { h.alloc(8, 8)? } else { 0 }
+            cap.snap = .Some(h.snapshots.len())
+            h.snapshots.push(NativeSnapshot { head, first, bytes, align: cell.align, ty, chain: packet, scratch })
+        }
+        env.fields.push(cap)
+    }
+    env.size = align_up(env.size, env.align) ?? fail NativeGap.Call(.StackClosureExtent)
+    let prefix = if packet { env.align } else { 0u64 }
+    let total = checked_add(env.size, prefix) ?? fail NativeGap.Call(.StackClosureExtent)
+    if checked_i32(total) is .None { fail NativeGap.Call(.StackClosureExtent) }
+    let prefix_i = checked_i32(prefix) ?? fail NativeGap.Call(.StackClosureExtent)
+    let base = h.alloc(total, env.align)?
+    let at = base.to_i64() + prefix_i.to_i64()
+    if at > 0x7fff_ffffi64 { fail NativeGap.Call(.StackClosureExtent) }
+    env.at = at.to_i32()
+    h.env.insert(dst, env)
+}
+
+/// Adds `delta` to the thread-local heap counter whose address getter is `blood_dev_$name_address`.
+priv fn NativeCode.bump_heap_counter(mut c: NativeCode, name: str, delta: u64) {
+    let ret = c.result()
+    c.call_sym("blood_dev_${name}_address")
+    c.mov(.Ptr, ret)
+    c.ld(.Acc, .Ptr, 0)
+    c.imm(.Tmp, delta)
+    c.add(.Acc, .Tmp)
+    c.st(.Ptr, 0, .Acc)
+}
+
+/// First execution uses the frame cell. Subsequent synchronous writes
+/// replace it; subsequent forks link a fresh node, since a worker can
+/// still be reading every earlier capture until the join at frame exit.
+priv fn NativeCode.snapshot(mut c: NativeCode, b: NativeBody, s: NativeSnapshot, r: u32) fails { NativeGap } {
+    let init = c.label()
+    c.ld(.Acc, .Fp, s.head)
+    c.zero_flags(.Acc)
+    c.branch(.Eq, init)
+    if s.chain {
+        if !b.dev { fail NativeGap.Place(.MissingBudgetOrArenaRuntime) }
+        let ret = c.result()
+        // Gate the overflow packet allocation on the thread's heap deadline before malloc,
+        // matching LLVM's emit_stack_cap_budget_gate (captures.blood).
+        c.call_sym("blood_dev_heap_allocs_address")
+        c.ld(.Tmp, ret, 0)
+        c.st(.Fp, s.scratch, .Tmp)
+        c.call_sym("blood_dev_heap_deadline_address")
+        c.ld(.Tmp, ret, 0)
+        c.ld(.Acc, .Fp, s.scratch)
+        c.cmp(.Acc, .Tmp)
+        c.guard(b, .Hs, .Kind(.HeapBudgetExceeded))
+        c.imm(.A0, s.bytes)
+        c.call_c(b, "malloc")
+        c.zero_flags(ret)
+        c.branch(.Eq, c.trap)
+        c.st(.Fp, s.scratch, ret)
+        c.bump_heap_counter("heap_allocs", 1)
+        c.bump_heap_counter("heap_bytes", s.bytes)
+        c.ld(.Acc, .Fp, s.scratch)
+        c.ld(.Tmp, .Fp, s.head)
+        c.st(.Acc, 0, .Tmp)
+        c.st(.Fp, s.head, .Acc)
+    } else {
+        c.home(.A0, .Acc, 16, s.align)
+        c.glue(b, s.ty, "drop")
+    }
+    let ready = c.label()
+    c.jump(ready)
+    c.bind(init)
+    c.addr(.Acc, .Fp, s.first)
+    c.st(.Fp, s.head, .Acc)
+    c.bind(ready)
+    c.ld(.Acc, .Fp, s.head)
+    c.home(.A0, .Acc, 16, s.align)
+    c.copy_to(b, .A0, 0, r)?
+    if !c.transfers(b, r) { c.glue(b, s.ty, "retain") }
+    c.ld(.Acc, .Fp, s.head)
+    c.home(.Ptr, .Acc, 16, s.align)
+}
+fn NativeCode.end_captures(mut c: NativeCode, b: NativeBody) {
+    for s in b.frame.snapshots {
+        let done = c.label()
+        let again = c.label()
+        c.ld(.Acc, .Fp, s.head)
+        c.zero_flags(.Acc)
+        c.branch(.Eq, done)
+        c.bind(again)
+        c.home(.A0, .Acc, 16, s.align)
+        c.glue(b, s.ty, "drop")
+        if s.chain {
+            c.ld(.A0, .Fp, s.head)
+            c.addr(.Tmp, .Fp, s.first)
+            c.cmp(.A0, .Tmp)
+            c.branch(.Eq, done)
+            c.ld(.Tmp, .A0, 0)
+            c.st(.Fp, s.head, .Tmp)
+            c.call_c(b, "free")
+            c.ld(.Acc, .Fp, s.head)
+            c.jump(again)
+        }
+        c.bind(done)
+    }
+}
+fn NativeCode.stack_fn(mut c: NativeCode, b: NativeBody, dst: u32, code: u32, caps: Vec<BirCallArg>) fails { NativeGap } {
+    c.init_fn(b, dst, code)?
+    if caps.len() == 0 { return }
+    let env = b.frame.env.get_view(dst) ?? fail NativeGap.Call(.StackClosureExtent)
+    c.home(.Acc, .Fp, env.at, env.align)
+    c.st(.Fp, b.reg(dst) + 8, .Acc)
+    if env.packet {
+        c.imm(.Tmp, env.size)
+        c.st(.Acc, -8, .Tmp)
+        c.zero(.Acc, 0, env.size)
+    }
+    for i in 0..caps.len() {
+        let field = env.fields[i]
+        let ty = native_arg_cell_ty(b.m, b.f, caps[i])
+        if field.snap is .Some(k) && caps[i] is .ByValue { reg, .. } { c.snapshot(b, b.frame.snapshots[k], reg)? }
+        else { c.arg_addr(b, caps[i])? }
+        if field.convert != 0 {
+            if native_str_conversion(b.m, ty, field.ty) {
+                c.parts(b.m.types[ty.to_u64()] is .Str)
+                if native_str_pair(b.m, field.ty) { c.pair(.Fp, field.convert) } else { c.borrowed(.Fp, field.convert) }
+            } else { c.st(.Fp, field.convert, .Ptr) }
+            c.addr(.Ptr, .Fp, field.convert)
+        } else { let _ = c.peel(b.m, ty, thin_depth(b.m, field.ty))? }
+        c.ld(.A0, .Fp, b.reg(dst) + 8)
+        if field.ptr { c.st(.A0, field.off, .Ptr) }
+        else { let size = c.size(b, field.ty)?; c.copy_bytes(.A0, field.off, .Ptr, 0, size) }
+    }
+}
+
+/// Comparisons acquire extra uses only when the ownership scan proved
+/// both operands live. Spill text pairs before assigning argument registers:
+/// either operand may itself contain the bytes.
+priv fn NativeCode.check_value(mut c: NativeCode, b: NativeBody, r: u32, kind: u64, at: i32) fails { NativeGap } {
+    if kind == CHECK_TEXT { c.seq_reg(b, r)?; c.pair(.Sp, at) }
+    else if kind != CHECK_OTHER { c.get(b, .Acc, r)?; c.st(.Sp, at, .Acc) }
+}
+/// Flag packed into `@__blood_dev_check`'s `%kind` word (keeping its 8-arg register ABI intact)
+/// when `%site` holds a `"file:line"` C-string pointer instead of a numeric expression id.
+pub const CHECK_LOCATED_BIT: u64 = 256
+/// Flag packed into `@__blood_dev_check`'s `%kind` word when the check belongs to `std.rt.test_skip`
+/// itself, so `@__blood_dev_check` writes the out-of-band skip sentinel before exiting
+/// [[TEST_SKIP_EXIT_CODE]] (falling back to the assertion print and exit `1` if the hook returns `0`).
+priv const CHECK_SKIP_BIT: u64 = 512
+pub const CHECK_KIND_MASK: u64 = 255
+
+fn NativeCode.check_call(mut c: NativeCode, b: NativeBody, site: u32, ok: u32) fails { NativeGap } {
+    if !b.dev { fail NativeGap.Op(.TestCheckRuntime) }
+    let state = b.sites.checks.lookup_at(b.f.blocks[c.bi].id, c.ii) ?? fail NativeGap.Inst(.TestCheckScan)
+    let is_skip = b.sites.check_mode is .Skip && c.site_idx == 0
+    if is_skip {
+        let .Full { arm } = state else { fail NativeGap.Inst(.TestCheckScan) }
+        if native_check_kind(b.m, arm.ty) != CHECK_TEXT { fail NativeGap.Inst(.TestCheckScan) }
+    }
+    let pass = c.label()
+    c.get(b, .Acc, ok)?
+    c.zero_flags(.Acc)
+    c.branch(.Ne, pass)
+    let loc = native_site_loc(b.sites, c.site_idx, c.origin)
+    let kind = CHECK_PROP
+    c.reserve(48)
+    c.zero(.Sp, 0, 48)
+    if state is .Full { arm } {
+        kind = native_check_kind(b.m, arm.ty)
+        c.check_value(b, arm.l, kind, 16)?
+        c.check_value(b, arm.r, kind, 32)?
+        c.cstring(.Acc, " ${check_comparison(arm.op)} ")
+        c.st(.Sp, 8, .Acc)
+        c.ld(.Acc, .Sp, 40)
+        c.st(.Sp, 0, .Acc)
+        if loc != "" {
+            c.cstring(.A2, loc)
+            kind = kind | CHECK_LOCATED_BIT
+        } else {
+            c.imm(.A2, arm.site)
+        }
+        if is_skip { kind = kind | CHECK_SKIP_BIT }
+    } else if state is .Miss {
+        kind = CHECK_MISS
+        if loc != "" {
+            c.cstring(.A2, loc)
+            kind = kind | CHECK_LOCATED_BIT
+        } else {
+            c.get(b, .A2, site)?
+        }
+    } else {
+        c.get(b, .A2, site)?
+    }
+    c.imm(.A0, kind)
+    c.cstring(.A1, native_site_owner(b.sites, c.site_idx))
+    c.ld(.A3, .Sp, 16)
+    c.ld(.A4, .Sp, 24)
+    c.ld(.A5, .Sp, 32)
+    if !c.x86() { ldr_x(mut c.a, .X6, .Sp, 0); ldr_x(mut c.a, .X7, .Sp, 8) }
+    c.call_sym("__blood_dev_check")
+    if c.x86() { ud2(mut c.x) } else { brk(mut c.a, 1) }
+    c.bind(pass)
+}

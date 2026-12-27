@@ -1,0 +1,490 @@
+/// W3C Trace Context (`tracestate`, with `traceparent` delegated to `std.log.SpanContext`) and
+/// W3C Baggage (`baggage`) propagation parsers and formatters.
+/// `http.ClientHeaders` adapters live in `otel.http`.
+namespace otel;
+
+/// Canonical lowercase W3C header names.
+pub const HEADER_TRACEPARENT: str = "traceparent";
+pub const HEADER_TRACESTATE: str = "tracestate";
+pub const HEADER_BAGGAGE: str = "baggage";
+
+/// W3C Baggage limits (180 list members, 8192 bytes total).
+pub const BAGGAGE_MAX_ENTRIES: u64 = 180u64;
+pub const BAGGAGE_MAX_BYTES: u64 = 8192u64;
+
+/// Trims RFC 7230 optional whitespace (`SP` `0x20` and `HTAB` `0x09`) from `bytes[start..end]`.
+@inline(always)
+priv fn trim_ows(bytes: [u8], start: u64, end: u64) -> (u64, u64) requires start <= end && end <= bytes.len() {
+    let s: u64 = start
+    let e: u64 = end
+    while s < e && (bytes[s] == 32u8 || bytes[s] == 9u8) {
+        s += 1u64
+    }
+    while e > s && (bytes[e - 1u64] == 32u8 || bytes[e - 1u64] == 9u8) {
+        e -= 1u64
+    }
+    (s, e)
+}
+
+/// Parses raw W3C `tracestate` header bytes strictly without requiring an intermediate `str`.
+/// Pre-counts members for exact capacity and validates ASCII bytes before string creation.
+/// Rejects malformed members, duplicate keys, or headers exceeding 32 members.
+pub fn parse_tracestate_bytes(b: [u8]) -> TraceState fails { Error } {
+    let n: u64 = b.len()
+    // Pass 1: count and validate syntax + duplicates on raw slices before allocating.
+    let key_starts: [u64; 32] = [0u64; 32]
+    let key_ends: [u64; 32] = [0u64; 32]
+    let val_starts: [u64; 32] = [0u64; 32]
+    let val_ends: [u64; 32] = [0u64; 32]
+    let count: u64 = 0u64
+    let scan: u64 = 0u64
+    while scan < n {
+        let comma: u64 = b.find_byte(scan, n, 44u8)
+        let (ms, me): (u64, u64) = trim_ows(b, scan, comma)
+        scan = if comma < n { comma + 1u64 } else { n }
+        if ms == me {
+            continue
+        }
+        if count >= TRACESTATE_MAX_ENTRIES {
+            fail Error.InvalidTraceState { detail: "tracestate exceeds 32 members" }
+        }
+        let eq: u64 = b.find_byte(ms, me, 61u8)
+        if eq >= me {
+            fail Error.InvalidTraceState { detail: "tracestate member missing '='" }
+        }
+        let key_bytes: [u8] = b[ms..eq]
+        let val_bytes: [u8] = b[(eq + 1u64)..me]
+        if !is_valid_tracestate_key_bytes(key_bytes) {
+            fail Error.InvalidTraceState { detail: "invalid tracestate key" }
+        }
+        if !is_valid_tracestate_value_bytes(val_bytes) {
+            fail Error.InvalidTraceState { detail: "invalid tracestate value" }
+        }
+        for i in 0..count {
+            if b[key_starts[i]..key_ends[i]] == key_bytes {
+                fail Error.InvalidTraceState { detail: "duplicate tracestate key" }
+            }
+        }
+        key_starts[count] = ms
+        key_ends[count] = eq
+        val_starts[count] = eq + 1u64
+        val_ends[count] = me
+        count += 1u64
+    }
+    if count == 0u64 {
+        return TraceState.empty()
+    }
+    let entries: Vec<TraceStateEntry> = Vec.with_capacity<TraceStateEntry>(count)
+    for i in 0..count {
+        let key: str = std.bytes.to_str_ascii(b[key_starts[i]..key_ends[i]]) ?? fail Error.InvalidTraceState { detail: "invalid tracestate key" }
+        let value: str = std.bytes.to_str_ascii(b[val_starts[i]..val_ends[i]]) ?? fail Error.InvalidTraceState { detail: "invalid tracestate value" }
+        entries.push(TraceStateEntry { key: move key, value: move value })
+    }
+    TraceState { entries }
+}
+
+/// Parses a W3C `tracestate` header value strictly. Rejects malformed members, duplicate keys,
+/// or headers exceeding 32 members.
+@inline
+pub fn parse_tracestate(header: str) -> TraceState fails { Error } {
+    parse_tracestate_bytes(header)?
+}
+
+/// Extracts a remote `TraceContext` from raw `traceparent` and optional `tracestate` strings,
+/// delegating `traceparent` parsing to `std.log.SpanContext.parse_traceparent` (version `00`
+/// preserves all 8 flag bits including `TRACE_FLAG_RANDOM`; future versions `01..=fe` mask flags
+/// to `TRACE_FLAG_SAMPLED` per W3C Trace Context Level 1).
+/// Returns `.None` if `traceparent` is missing or invalid; an invalid `tracestate` is ignored
+/// per W3C Trace Context §3.3.1 so the trace context still propagates.
+pub fn extract_trace_context_from_str(traceparent: str, tracestate: str) -> Option<TraceContext> {
+    let span: std.log.SpanContext = std.log.SpanContext.parse_traceparent(traceparent)?
+    let trace_state: TraceState = if tracestate.is_empty() {
+        TraceState.empty()
+    } else {
+        parse_tracestate(tracestate) ?? TraceState.empty()
+    }
+    .Some(TraceContext { span, trace_state })
+}
+
+/// Optional property attached to a W3C Baggage list-member (`key` or `key=value`).
+@derive(std.Eq, std.Show)
+pub struct BaggageProperty {
+    pub key: str,
+    pub value: Option<str> = .None,
+}
+
+/// One W3C Baggage list-member (`key=value[;prop...]`).
+@derive(std.Eq, std.Show)
+pub struct BaggageEntry {
+    pub key: str,
+    pub value: str,
+    pub properties: Vec<BaggageProperty> = [],
+}
+
+/// W3C Baggage collection propagated across service boundaries (bounded to 180 entries / 8 KiB).
+@derive(std.Eq, std.Show)
+pub struct Baggage {
+    priv entries: Vec<BaggageEntry> = [],
+}
+
+/// An empty `Baggage` collection.
+@inline(always)
+pub fn Baggage.empty() -> Baggage {
+    Baggage { entries: [] }
+}
+
+/// Number of entries in `b`.
+@inline(always)
+pub fn Baggage.len(b: Baggage) -> u64 {
+    b.entries.len()
+}
+
+/// Whether `b` contains zero entries.
+@inline(always)
+pub fn Baggage.is_empty(b: Baggage) -> bool {
+    b.entries.len() == 0u64
+}
+
+/// Borrowed slice of entries in insertion order.
+@inline(always)
+pub fn Baggage.entries(b: Baggage) -> [BaggageEntry] {
+    b.entries.view_of()
+}
+
+/// Looks up the value for `key`, or `None` when absent.
+pub fn Baggage.get(b: Baggage, key: str) -> Option<str> {
+    for i in 0..b.entries.len() {
+        if b.entries[i].key == key {
+            return .Some(b.entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+@inline(always)
+priv fn is_tchar(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8)
+        || (c >= 65u8 && c <= 90u8)
+        || (c >= 97u8 && c <= 122u8)
+        || c == 33u8 || c == 35u8 || c == 36u8 || c == 37u8 || c == 38u8 || c == 39u8
+        || c == 42u8 || c == 43u8 || c == 45u8 || c == 46u8 || c == 94u8 || c == 95u8
+        || c == 96u8 || c == 124u8 || c == 126u8
+}
+
+priv fn is_valid_baggage_key_bytes(b: [u8]) -> bool {
+    if b.len() == 0u64 { return false }
+    for i in 0..b.len() {
+        if !is_tchar(b[i]) { return false }
+    }
+    true
+}
+
+/// Whether `key` is a valid HTTP token per RFC 9110 / W3C Baggage.
+pub fn is_valid_baggage_key(key: str) -> bool {
+    is_valid_baggage_key_bytes(key)
+}
+
+/// Whether `c` is a raw W3C `baggage-octet` (includes `'%'` for wire `%XX` escapes; `push_baggage_value_encoded` escapes literal `'%'` separately).
+@inline(always)
+priv fn is_baggage_octet(c: u8) -> bool {
+    c == 0x21u8
+        || (c >= 0x23u8 && c <= 0x2bu8)
+        || (c >= 0x2du8 && c <= 0x3au8)
+        || (c >= 0x3cu8 && c <= 0x5bu8)
+        || (c >= 0x5du8 && c <= 0x7eu8)
+}
+
+priv fn is_valid_baggage_value_bytes(b: [u8]) -> bool {
+    for i in 0..b.len() {
+        if !is_baggage_octet(b[i]) { return false }
+    }
+    true
+}
+
+priv fn is_valid_baggage_properties(properties: [BaggageProperty]) -> bool {
+    for i in 0..properties.len() {
+        if !is_valid_baggage_key_bytes(properties[i].key) { return false }
+        if properties[i].value is .Some(pv) {
+            if !is_valid_baggage_value_bytes(pv) { return false }
+        }
+    }
+    true
+}
+
+/// Appends `value` with W3C Baggage percent-encoding for bytes outside `baggage-octet`, plus `'%'` (`%25`) so literal percent signs and `%XX` sequences round-trip through percent-decoding.
+priv fn push_baggage_value_encoded(mut out: std.bytes.Bytes, value: str) {
+    let b: [u8] = value
+    let n: u64 = b.len()
+    let run_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if is_baggage_octet(c) && c != 37u8 {
+            i += 1u64
+        } else {
+            if i > run_start {
+                out.push_bytes(b[run_start..i])
+            }
+            out.push_byte(37u8)
+            out.push_byte(std.enc.hex_digit_upper((c >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((c & 15u8).to_u64()))
+            i += 1u64
+            run_start = i
+        }
+    }
+    if n > run_start {
+        out.push_bytes(b[run_start..n])
+    }
+}
+
+/// Inserts or updates `(key, value)` in `b` (enforcing valid token key and 180-entry cap).
+pub fn Baggage.insert(mut b: Baggage, key: str, value: str) fails { Error } {
+    b.insert_with_properties(key, value, [])?
+}
+
+/// Inserts or updates `(key, value, properties)` in `b`. Fails with `Error.InvalidBaggage` if `key` or any property key is not a valid HTTP token (`1*tchar`), or if any property value contains bytes outside W3C `baggage-octet` (unlike the entry `value`, which `push_header` percent-encodes).
+pub fn Baggage.insert_with_properties(
+    mut b: Baggage,
+    key: str,
+    value: str,
+    move properties: Vec<BaggageProperty>,
+) fails { Error } {
+    if !is_valid_baggage_key(key) {
+        fail Error.InvalidBaggage { detail: "invalid baggage key" }
+    }
+    if !is_valid_baggage_properties(properties.view_of()) {
+        fail Error.InvalidBaggage { detail: "invalid baggage property" }
+    }
+    for i in 0..b.entries.len() {
+        if b.entries[i].key == key {
+            b.entries.set(i, BaggageEntry {
+                key: key.clone(),
+                value: value.clone(),
+                properties: move properties,
+            }) ?? ()
+            return
+        }
+    }
+    if b.entries.len() >= BAGGAGE_MAX_ENTRIES {
+        fail Error.InvalidBaggage { detail: "baggage exceeds 180 entries" }
+    }
+    b.entries.push(BaggageEntry {
+        key: key.clone(),
+        value: value.clone(),
+        properties: move properties,
+    })
+}
+
+/// Removes `key` from `b` when present.
+pub fn Baggage.delete(mut b: Baggage, key: str) {
+    let found: Option<u64> = .None
+    for i in 0..b.entries.len() {
+        if b.entries[i].key == key {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(idx) {
+        let next: Vec<BaggageEntry> = Vec.with_capacity<BaggageEntry>(b.entries.len() - 1u64)
+        for i in 0..b.entries.len() {
+            if i != idx {
+                next.push(b.entries[i].clone())
+            }
+        }
+        b.entries = move next
+    }
+}
+
+/// Parses a single W3C `baggage` header string into `Baggage`, ignoring malformed members per
+/// W3C Baggage section 3.2, replacing invalid percent-decoded UTF-8 sequences with `U+FFFD` per
+/// section 3.3.1.3, and enforcing the 180-entry / 8192-byte bounds without truncating mid-member.
+pub fn parse_baggage(header: str) -> Baggage {
+    let parser: Baggage.Parser = Baggage.Parser.new()
+    parser.feed(header)
+    parser.finish()
+}
+
+/// Stateful parser for one or more raw W3C `baggage` header values.
+/// Tracks cumulative raw wire bytes (including implicit `,` separators between headers,
+/// even when an earlier header is empty, plus OWS and empty, malformed, or
+/// entry-cap-rejected segments) against `BAGGAGE_MAX_BYTES` without truncating mid-member.
+pub struct Baggage.Parser {
+    priv bag: Baggage,
+    priv used_bytes: u64,
+    priv saw_header: bool,
+}
+
+/// Creates an empty multi-header `Baggage.Parser`.
+pub fn Baggage.Parser.new() -> Baggage.Parser {
+    Baggage.Parser { bag: Baggage.empty(), used_bytes: 0u64, saw_header: false }
+}
+
+/// Consumes `p` and returns the accumulated `Baggage`.
+pub fn Baggage.Parser.finish(move p: Baggage.Parser) -> Baggage {
+    let Baggage.Parser { bag, .. } = move p
+    bag
+}
+
+/// Feeds one complete raw `baggage` header field value (not an arbitrary mid-token byte chunk)
+/// and merges valid whole members into `p`, counting the implicit `,` separator after any
+/// previously fed header. An empty `header` still records a header boundary and its separator.
+pub fn Baggage.Parser.feed(mut p: Baggage.Parser, header: [u8]) {
+    if p.used_bytes > BAGGAGE_MAX_BYTES { return }
+    let raw: [u8] = header
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    let has_sep: bool = p.saw_header
+    p.saw_header = true
+    while pos <= n {
+        if p.used_bytes > BAGGAGE_MAX_BYTES { return }
+        let remaining: u64 = BAGGAGE_MAX_BYTES.saturating_sub(p.used_bytes)
+        let limit: u64 = pos.saturating_add(remaining).saturating_add(1u64)
+        let scan_end: u64 = if limit < n { limit } else { n }
+        let comma: u64 = if pos < n { raw.find_byte(pos, scan_end, 44u8) } else { n }
+        let has_comma: bool = pos < n && comma < scan_end
+        let seg_end: u64 = if has_comma { comma } else { n }
+        let sep: u64 = if has_sep { 1u64 } else { 0u64 }
+        let raw_cost: u64 = sep.saturating_add(seg_end - pos)
+        if p.used_bytes.saturating_add(raw_cost) > BAGGAGE_MAX_BYTES {
+            p.used_bytes = p.used_bytes.saturating_add(raw_cost)
+            return
+        }
+        p.used_bytes += raw_cost
+        let (ms, me): (u64, u64) = trim_ows(raw, pos, seg_end)
+        pos = if has_comma { comma + 1u64 } else { n.saturating_add(1u64) }
+        has_sep = true
+        if ms == me { continue }
+        let semi: u64 = raw.find_byte(ms, me, 59u8)
+        let kv_end: u64 = semi
+        let eq: u64 = raw.find_byte(ms, kv_end, 61u8)
+        if eq >= kv_end { continue }
+        let (ks, ke): (u64, u64) = trim_ows(raw, ms, eq)
+        let (vs, ve): (u64, u64) = trim_ows(raw, eq + 1u64, kv_end)
+        if !is_valid_baggage_key_bytes(raw[ks..ke]) { continue }
+        let key: str = try {
+            std.text.from_utf8_slice(raw[ks..ke])?
+        } catch {
+            std.Malformed { .. } => continue,
+        }
+        if p.bag.entries.len() >= BAGGAGE_MAX_ENTRIES {
+            let existing: bool = for i in 0..p.bag.entries.len() {
+                if p.bag.entries[i].key == key {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !existing { continue }
+        }
+        let raw_val: [u8] = raw[vs..ve]
+        if !is_valid_baggage_value_bytes(raw_val) { continue }
+        let dec = try {
+            std.enc.percent_decode_bytes(raw_val)?
+        } catch {
+            std.Malformed => continue,
+        }
+        let decoded_val = std.text.from_utf8_lossy(dec.view_of())
+        if semi < me && semi + 1u64 >= me { continue }
+        let props: Vec<BaggageProperty> = []
+        let ppos: u64 = if semi < me { semi + 1u64 } else { me }
+        let member_ok: bool = true
+        while ppos < me {
+            let next_semi: u64 = raw.find_byte(ppos, me, 59u8)
+            let (ps, pe): (u64, u64) = trim_ows(raw, ppos, next_semi)
+            if next_semi < me && next_semi + 1u64 >= me {
+                member_ok = false
+                break
+            }
+            ppos = if next_semi < me { next_semi + 1u64 } else { me }
+            if ps == pe {
+                member_ok = false
+                break
+            }
+            let peq: u64 = raw.find_byte(ps, pe, 61u8)
+            if peq >= pe {
+                if !is_valid_baggage_key_bytes(raw[ps..pe]) {
+                    member_ok = false
+                    break
+                }
+                let pk: str = try {
+                    std.text.from_utf8_slice(raw[ps..pe])?
+                } catch {
+                    std.Malformed { .. } => {
+                        member_ok = false
+                        break
+                    },
+                }
+                props.push(BaggageProperty { key: move pk, value: .None })
+            } else {
+                let (pks, pke): (u64, u64) = trim_ows(raw, ps, peq)
+                let (pvs, pve): (u64, u64) = trim_ows(raw, peq + 1u64, pe)
+                if !is_valid_baggage_key_bytes(raw[pks..pke]) || !is_valid_baggage_value_bytes(raw[pvs..pve]) {
+                    member_ok = false
+                    break
+                }
+                let pk: str = try {
+                    std.text.from_utf8_slice(raw[pks..pke])?
+                } catch {
+                    std.Malformed { .. } => {
+                        member_ok = false
+                        break
+                    },
+                }
+                let pv: str = try {
+                    std.text.from_utf8_slice(raw[pvs..pve])?
+                } catch {
+                    std.Malformed { .. } => {
+                        member_ok = false
+                        break
+                    },
+                }
+                props.push(BaggageProperty { key: move pk, value: .Some(move pv) })
+            }
+        }
+        if !member_ok { continue }
+        if (try { p.bag.insert_with_properties(key, decoded_val, move props)? }) is .Err(_) {
+            continue
+        }
+    }
+}
+
+/// Appends the W3C `baggage` header value into `out` (skipping any entry with an invalid key or property syntax and stopping before exceeding 8192 bytes).
+pub fn Baggage.push_header(b: Baggage, mut out: std.bytes.Bytes) {
+    let start_len: u64 = out.len()
+    let written: u64 = 0u64
+    for i in 0..b.entries.len() {
+        if !is_valid_baggage_key_bytes(b.entries[i].key)
+            || !is_valid_baggage_properties(b.entries[i].properties.view_of())
+        {
+            continue
+        }
+        let checkpoint: u64 = out.len()
+        if written > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str(b.entries[i].key)
+        out.push_byte(61u8)
+        push_baggage_value_encoded(mut out, b.entries[i].value)
+        for j in 0..b.entries[i].properties.len() {
+            out.push_byte(59u8)
+            out.push_str(b.entries[i].properties[j].key)
+            if b.entries[i].properties[j].value is .Some(pv) {
+                out.push_byte(61u8)
+                out.push_str(pv)
+            }
+        }
+        if out.len() - start_len > BAGGAGE_MAX_BYTES {
+            out.truncate(checkpoint)
+            break
+        }
+        written += 1u64
+    }
+}
+
+/// Formats `b` as a W3C `baggage` header value (empty string when empty).
+pub fn Baggage.to_header(b: Baggage) -> str {
+    if b.entries.len() == 0u64 { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.entries.len() * 24u64)
+    b.push_header(mut out)
+    out.into_str() ?? ""
+}

@@ -1,0 +1,2023 @@
+/// The hermetic release gate: every ABI and hygiene check of `tools/check-release-tarball.sh`
+/// expressed in pure Blood over `pkg/tar` and `pkg/binfmt`. Nothing here spawns `tar`, `unzip`,
+/// `readelf`, `objdump`, `otool`, `llvm-readobj`, `strings` or `file`: a Mach-O dependency list and
+/// an ad-hoc signature verify on a Linux or Windows host, an ELF `.gnu.version_r` ceiling and an
+/// x86-64 VEX/BMI scan on a macOS host, and a PE32+ import table with no `llvm-readobj` anywhere.
+namespace bdev;
+
+/// The most a release archive may expand to (512 MiB). Compiler archives bundling `std-store/`
+/// expand to ~245 MiB as of v0.0.23; this leaves headroom while still bounding decompression bombs.
+pub const RELEASE_MAX_EXPANDED: u64 = 536_870_912u64
+
+/// The most entries a release archive may hold.
+pub const RELEASE_MAX_ENTRIES: u64 = 65_536u64
+
+/// The highest GLIBC symbol version a portable asset may name unless `--max-glibc` lowers or
+/// raises it.
+pub const RELEASE_GLIBC_CEILING: str = "2.34"
+
+pub const RELEASE_AARCH64_SYSROOT: str = "/usr/aarch64-linux-gnu"
+
+/// Validates `--aarch64-sysroot`, rejecting empty values, leading `-` (which `qemu-aarch64 -L`
+/// would read as an option), newlines, carriage returns, and embedded NUL bytes, matching
+/// `tools/check-release-tarball.sh`.
+pub fn parse_aarch64_sysroot(text: str) -> Result<str, str> {
+    if text.len() == 0u64 || text.byte(0u64) == 45u8 {
+        return .Err("--aarch64-sysroot must be a non-empty path without leading '-' or newlines: ${text}")
+    }
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == 10u8 || b == 13u8 || b == 0u8 {
+            return .Err("--aarch64-sysroot must be a non-empty path without leading '-' or newlines: ${text}")
+        }
+        i += 1u64
+    }
+    .Ok(text.clone())
+}
+
+/// The Linuxbrew root a released asset may embed on purpose; every other `/home/<user>` path
+/// fails closed. The one allowed prefix, assembled like the private needles so this file never carries a
+/// literal match for its own rule.
+pub const RELEASE_BREW_ROOT: str = "/home/linuxbrew/.linuxbrew/"
+
+/// `SHT_RELR`: a packed relative relocation section.
+pub const RELEASE_SHT_RELR: u32 = 19u32
+priv const RELEASE_SHT_NOBITS: u32 = 8u32
+priv const RELEASE_SHF_EXECINSTR: u64 = 4u64
+
+/// `CPU_TYPE_ARM64`.
+pub const RELEASE_CPU_ARM64: u32 = 0x0100_000Cu32
+
+/// `CPU_TYPE_X86_64`.
+pub const RELEASE_CPU_X86_64: u32 = 0x0100_0007u32
+
+/// `MH_EXECUTE`.
+pub const RELEASE_MH_EXECUTE: u32 = 2u32
+
+/// `IMAGE_FILE_MACHINE_AMD64`.
+pub const RELEASE_PE_AMD64: u16 = 0x8664u16
+
+/// `IMAGE_FILE_MACHINE_ARM64`.
+pub const RELEASE_PE_ARM64: u16 = 0xAA64u16
+
+/// What kind of check a line belongs to; the tag is what a CI log greps for (`[relr]`, `[glibc]`).
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub enum CheckTag {
+    File
+    Container
+    Manifest
+    Owner
+    Target
+    Arch
+    Interp
+    Relr
+    Glibc
+    Isa
+    Deps
+    Macho
+    Pe
+    Dll
+    Leak
+    Store
+    Cpu
+}
+
+/// The tag as the release gate spells it.
+pub fn CheckTag.label(tag: CheckTag) -> str {
+    match tag {
+        CheckTag.File => "file",
+        CheckTag.Container => "container",
+        CheckTag.Manifest => "manifest",
+        CheckTag.Owner => "owner",
+        CheckTag.Target => "target",
+        CheckTag.Arch => "arch",
+        CheckTag.Interp => "interp",
+        CheckTag.Relr => "relr",
+        CheckTag.Glibc => "glibc",
+        CheckTag.Isa => "isa",
+        CheckTag.Deps => "deps",
+        CheckTag.Macho => "macho",
+        CheckTag.Pe => "pe",
+        CheckTag.Dll => "dll",
+        CheckTag.Leak => "leak",
+        CheckTag.Store => "store",
+        CheckTag.Cpu => "cpu",
+    }
+}
+
+/// Whether one check passed, failed, or was refused for a stated reason.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub enum CheckState { Pass, Fail, Skip }
+
+/// One checked line of one asset.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CheckLine {
+    tag: CheckTag
+    state: CheckState
+    detail: str
+}
+
+/// Everything the gate learned about one asset.
+@derive(std.Eq, std.Show, std.Json)
+pub struct AssetReport {
+    path: str
+    name: str
+    target: str
+    container: str
+    lines: Vec<CheckLine>
+    failed: u64
+    skipped: u64
+    passed: bool
+}
+
+/// Whether the asset may ship.
+pub fn AssetReport.ship(report: AssetReport) -> bool { report.failed == 0u64 }
+
+/// Records one line and folds its verdict into the counts.
+priv fn record(mut report: AssetReport, tag: CheckTag, state: CheckState, detail: str) {
+    match state {
+        CheckState.Pass => (),
+        CheckState.Fail => report.failed += 1u64,
+        CheckState.Skip => report.skipped += 1u64,
+    }
+    report.lines.push(CheckLine { tag: tag, state: state, detail: detail.clone() })
+}
+
+/// The archive container a file name names.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub enum ContainerKind {
+    TarGz
+    Tar
+    TarZst
+    Zip
+    Binary
+    Unsupported
+}
+
+/// What the gate answers for a receipt or a terminal summary.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ReleaseCheckReceipt {
+    strict: bool
+    assets: u64
+    failed: u64
+    skipped: u64
+    reports: Vec<AssetReport>
+    gate: bool
+}
+
+/// A release target the gate knows how to check.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub enum ReleaseTarget {
+    MacosArm64
+    MacosX64
+    LinuxX86_64
+    LinuxX86_64Baseline
+    LinuxArm64
+    WindowsX86_64
+    WindowsArm64
+}
+
+/// The target's stable spelling, which is also what a file name carries.
+pub fn ReleaseTarget.label(target: ReleaseTarget) -> str {
+    match target {
+        ReleaseTarget.MacosArm64 => "macos-arm64",
+        ReleaseTarget.MacosX64 => "macos-x64",
+        ReleaseTarget.LinuxX86_64 => "linux-x86_64",
+        ReleaseTarget.LinuxX86_64Baseline => "linux-x86_64-baseline",
+        ReleaseTarget.LinuxArm64 => "linux-arm64",
+        ReleaseTarget.WindowsX86_64 => "windows-x86_64",
+        ReleaseTarget.WindowsArm64 => "windows-arm64",
+    }
+}
+
+/// One member of a release archive, with the metadata the manifest and owner checks read. A tar
+/// member carries its stored mode, owner and group; a zip member carries a Unix mode only when a
+/// Unix host wrote it, which is why `unix_mode` is separate from `mode`.
+pub struct ArchiveEntry {
+    path: str
+    kind: EntryKind
+    mode: u64
+    unix_mode: bool
+    uid: u64
+    gid: u64
+    uname: str
+    gname: str
+    data: Vec<u8>
+}
+
+/// What a member is.
+@derive(std.Eq, std.Show, Copy)
+pub enum EntryKind { Regular, Directory, Symlink, Hardlink }
+
+/// The first `needle` at or after `from`, or `None`.
+priv fn find_from(text: str, needle: str, from: u64) -> Option<u64> {
+    let at: u64 = try {
+        std.text.find_from(text, needle, from)?
+    } catch {
+        NotFound => return .None,
+    }
+    .Some(at)
+}
+
+/// Whether `c` is a lowercase ASCII letter.
+priv fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+/// Whether `c` is an ASCII digit.
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Whether `c` may be part of a DNS label.
+priv fn is_label_byte(c: u8) -> bool {
+    is_lower(c) || is_digit(c) || c == '-' || c == '.' || (c >= 'A' && c <= 'Z')
+}
+
+/// Whether `c` may be part of a repository name.
+priv fn is_repo_byte(c: u8) -> bool { is_label_byte(c) || c == '_' }
+
+/// Whether `repo` (already ASCII-lowercased) is one of the public org repositories allowlisted by
+/// `tools/check-release-tarball.sh` (`blood`, `homebrew-tap`, `tap`, `opencode`, `opentui`, with optional `.git`).
+priv fn is_public_repo(repo: str) -> bool {
+    repo == "blood" || repo == "homebrew-tap" || repo == "tap"
+        || repo == "opencode" || repo == "opentui"
+        || repo == "blood.git" || repo == "homebrew-tap.git" || repo == "tap.git"
+        || repo == "opencode.git" || repo == "opentui.git"
+}
+
+/// The first non-public source repository under the project's GitHub org named in `text`.
+/// Matching is ASCII case-insensitive, and only the public repositories allowlisted in
+/// `tools/check-release-tarball.sh` (`blood`, `homebrew-tap`, `tap`, `opencode`, `opentui`, optional `.git`) pass; every
+/// other `<org>/<repo>` fails closed.
+priv fn repo_hit(text: str) -> Option<str> {
+    let org: str = std.text.concat("anoma", "lyco/")
+    let lower = std.text.ascii_lower_str(text)
+    let at: u64 = 0u64
+    while at < lower.len {
+        match find_from(lower, org, at) {
+            .None => break,
+            .Some(hit) => {
+                let name_at: u64 = hit + org.len
+                if name_at < lower.len && is_repo_byte(lower.byte(name_at)) {
+                    let end: u64 = name_at
+                    while end < lower.len && is_repo_byte(lower.byte(end)) { end += 1u64 }
+                    if !is_public_repo(lower[name_at..end]) {
+                        return .Some(text[hit..end].clone())
+                    }
+                    at = end
+                } else {
+                    at = hit + 1u64
+                }
+            },
+        }
+    }
+    .None
+}
+
+/// Whether `c` continues a nested path-segment identifier (`[A-Za-z0-9_-]`, excluding `.` so `./`
+/// and `../` traversals fail closed), mirroring `leak_re` in `tools/check-release-tarball.sh`.
+priv fn is_path_ident_byte(c: u8) -> bool {
+    is_lower(c) || is_digit(c) || c == '_' || c == '-' || (c >= 'A' && c <= 'Z')
+}
+
+/// Whether `c` may appear inside a `file://` authority (`[^/[:space:]"'<>]` under `LC_ALL=C`).
+priv fn is_uri_auth_byte(c: u8) -> bool {
+    c != '/' && c != ' ' && c != '\t' && c != '\n' && c != '\r'
+        && c != 11u8 && c != 12u8 && c != '"' && c != '\'' && c != '<' && c != '>'
+}
+
+/// Byte-level suffix check ending at `pos` without slicing `text` (safe near multi-byte UTF-8).
+priv fn ends_with_ascii_at(text: str, pos: u64, needle: str) -> bool {
+    let n: u64 = needle.len()
+    if pos < n { return false }
+    let base: u64 = pos - n
+    for i in 0u64..n {
+        if text.byte(base + i) != needle.byte(i) { return false }
+    }
+    true
+}
+
+priv fn at_path_boundary(text: str, pos: u64) -> bool {
+    pos == 0u64 || !is_path_ident_byte(text.byte(pos - 1u64))
+}
+
+/// Mirrors `((^|[^A-Za-z0-9_-])(-[A-Za-z0-9_-]*|file://[^/[:space:]"'<>]*)?|-)` ending at `pos` on
+/// ASCII-lowercased `text` (catching bare `-`, attached flags, and shell defaults like
+/// `${HOME:-/home/...}` and `${HOME-/home/...}` while allowing interior hyphens such as
+/// `pkg/foo-1.0_bar/home/mod.blood`).
+priv fn has_home_lead(text: str, pos: u64) -> bool {
+    if at_path_boundary(text, pos) || text.byte(pos - 1u64) == '-' { return true }
+    let start: u64 = pos
+    while start > 0u64 && is_path_ident_byte(text.byte(start - 1u64)) { start -= 1u64 }
+    if start < pos && text.byte(start) == '-' { return true }
+    let ustart: u64 = pos
+    while ustart > 0u64 && is_uri_auth_byte(text.byte(ustart - 1u64)) { ustart -= 1u64 }
+    ends_with_ascii_at(text, ustart, "file://") && at_path_boundary(text, ustart - 7u64)
+}
+
+/// Mirrors `has_home_lead` plus canonical prefixed OS home roots (`/var`, `/usr`, `/export` for
+/// `/home/`, and `/system/volumes/data`, `/mnt/<drive>`, `/cygdrive/<drive>`, or `/<drive>` for
+/// `/users/`).
+priv fn is_host_home_hit(text: str, hit: u64, is_users: bool) -> bool {
+    if has_home_lead(text, hit) { return true }
+    if !is_users {
+        return (ends_with_ascii_at(text, hit, "/var") && has_home_lead(text, hit - 4u64))
+            || (ends_with_ascii_at(text, hit, "/usr") && has_home_lead(text, hit - 4u64))
+            || (ends_with_ascii_at(text, hit, "/export") && has_home_lead(text, hit - 7u64))
+    }
+    if ends_with_ascii_at(text, hit, "/system/volumes/data") && has_home_lead(text, hit - 20u64) {
+        return true
+    }
+    if hit >= 2u64 && text.byte(hit - 2u64) == '/' && is_lower(text.byte(hit - 1u64)) {
+        let drv: u64 = hit - 2u64
+        if has_home_lead(text, drv) { return true }
+        if ends_with_ascii_at(text, drv, "/mnt") && has_home_lead(text, drv - 4u64) { return true }
+        if ends_with_ascii_at(text, drv, "/cygdrive") && has_home_lead(text, drv - 9u64) { return true }
+    }
+    false
+}
+
+/// Require a host-home boundary (mirroring `leak_re` in `tools/check-release-tarball.sh`) so
+/// nested relative repo paths such as `compiler/llvm/home/dest.blood` pass while absolute paths,
+/// env assignments, `file://` URIs, attached compiler/linker flags, `./`/`../` traversals, drive
+/// paths, canonical prefixed OS home roots, and quoted paths fail closed; also require a username
+/// initial (`[a-z0-9_]`) so a bare prefix or placeholder is harmless.
+priv fn path_hit(text: str, prefix: str, is_users: bool) -> Option<str> {
+    let at: u64 = 0u64
+    while find_from(text, prefix, at) is .Some(hit) {
+        let next: u64 = hit + prefix.len()
+        if is_host_home_hit(text, hit, is_users) && next < text.len() && (std.text.is_ascii_alnum(text.byte(next)) || text.byte(next) == '_') {
+            return .Some(text[hit..next + 1u64].clone())
+        }
+        at = hit + 1u64
+    }
+    .None
+}
+
+/// The first tailnet name in `text`: a host label under the tailnet's two-letter DNS suffix.
+priv fn tailnet_hit(text: str) -> Option<str> {
+    let suffix: str = std.text.concat(".ts.", "net")
+    let at: u64 = 0
+    while find_from(text, suffix, at) is .Some(hit) {
+        if hit > 0 && is_label_byte(text.byte(hit - 1)) && text.byte(hit - 1) != '.' {
+            let start = hit
+            while start > 0 && is_label_byte(text.byte(start - 1)) { start -= 1 }
+            return .Some(text[start..hit + suffix.len()].clone())
+        }
+        at = hit + 1
+    }
+    .None
+}
+
+/// The first private reference in `text`: a private repository, a developer home or a tailnet
+/// name. Answers the offending fragment so a failing check names it.
+pub fn release_private_hit(text: str) -> Option<str> {
+    // Exempt only the exact Linuxbrew root before folding ASCII case. A space keeps
+    // the surrounding fragments from joining into a new match.
+    let folded = std.text.ascii_lower_str(std.text.replace(text, RELEASE_BREW_ROOT, " "))
+    if repo_hit(folded) is .Some(hit) { return .Some(hit) }
+    if path_hit(folded, "/users/", true) is .Some(hit) { return .Some(hit) }
+    if path_hit(folded, "/home/", false) is .Some(hit) { return .Some(hit) }
+    tailnet_hit(folded)
+}
+
+/// The first private reference inside a binary's printable ASCII and UTF-16 strings.
+pub fn release_binary_leak(bytes: [u8]) -> Option<str> {
+    let found: Vec<binfmt.FoundString> = binfmt.find_strings(bytes, 4u64)
+    let i: u64 = 0u64
+    while i < found.len() {
+        let s: binfmt.FoundString = found[i]
+        match release_private_hit(s.text) {
+            .Some(hit) => return .Some(hit),
+            .None => (),
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// The first unreleased-tooling reference in a public doc: a URL into a non-public org repository,
+/// or `bbench` (matched ASCII case-insensitively) in a tool that is not `bbench`. The compiler
+/// itself is public, so `blood build|load|check|test` are allowed in released tool docs, matching
+/// `tools/check-release-tarball.sh`.
+pub fn release_tooling_hit(text: str, name: str) -> Option<str> {
+    match repo_hit(text) {
+        .Some(hit) => return .Some(hit),
+        .None => (),
+    }
+    let bench: str = std.text.concat("bbe", "nch")
+    if name == bench { return .None }
+    let lower: str = std.text.ascii_lower_str(text)
+    let at: u64 = 0u64
+    while at < lower.len {
+        match find_from(lower, bench, at) {
+            .None => break,
+            .Some(hit) => {
+                let after: u64 = hit + bench.len
+                if after >= lower.len || !is_lower(lower.byte(after)) {
+                    return .Some(text[hit..after].clone())
+                }
+                at = hit + 1u64
+            },
+        }
+    }
+    .None
+}
+
+/// The final path component under `flavor` via canonical `std.path.file_name_in`.
+priv fn leaf_name_in(flavor: std.path.PathFlavor, path: str) -> str {
+    std.path.file_name_in(flavor, path) ?? ""
+}
+
+/// The final path component of an archive member (always POSIX `/`-separated).
+priv fn archive_leaf_name(path: str) -> str {
+    leaf_name_in(std.path.PathFlavor.Posix, path)
+}
+
+/// The final path component of a host filesystem path under the current OS flavor.
+priv fn host_leaf_name(path: str) -> str {
+    leaf_name_in(std.path.host_flavor(), path)
+}
+
+/// `path` with every leading `./` removed, which is the shape an installer extracts.
+priv fn clean_member_path(path: str) -> str {
+    let out: str = path.clone()
+    while out.starts_with("./") {
+        let rest: str = out[2..out.len].clone()
+        out = rest
+    }
+    out
+}
+
+/// Whether `path` would extract outside or unsafely into the archive root: an absolute or drive
+/// prefix, a Windows backslash, a control or non-ASCII byte (`< 0x20` or `>= 0x7f`), a `..`
+/// component, or a leading-dash component (`-`). Leading `./` is stripped first, so `./C:/evil`
+/// and `./-flag` are refused like `C:/evil` and `-flag`, and the check is run on the raw name and
+/// the cleaned one by the caller.
+pub fn escapes_root(path: str) -> bool {
+    let prefix: str = clean_member_path(path)
+    let i: u64 = 0u64
+    while i < path.len() {
+        let c: u8 = path.byte(i)
+        if c < 0x20u8 || c >= 0x7fu8 || c == '\\' { return true }
+        i += 1u64
+    }
+    if prefix.len() > 0u64 && prefix.byte(0u64) == '/' { return true }
+    if prefix.len() >= 2u64 && prefix.byte(1u64) == ':' { return true }
+    let parts: Vec<str> = prefix.split("/")
+    for part in parts {
+        if part == ".." || part.starts_with("-") { return true }
+    }
+    false
+}
+
+/// Whether `path` is macOS metadata AppleDouble junk or a Finder metadata directory.
+pub fn release_junk(path: str) -> Option<str> {
+    let parts: Vec<str> = path.split("/")
+    for part in parts {
+        if part == "__MACOSX" { return .Some("__MACOSX") }
+        if part == ".DS_Store" { return .Some(".DS_Store") }
+        if part.starts_with("._") { return .Some("AppleDouble") }
+    }
+    .None
+}
+
+/// Whether the last component of `path` is a Unicode notice the license requires.
+priv fn is_notice(path: str) -> bool {
+    let leaf: str = archive_leaf_name(path)
+    leaf.starts_with("NOTICE")
+        || leaf.starts_with("LICENSE-UNICODE")
+        || leaf.starts_with("UNICODE-LICENSE")
+}
+
+/// Whether `path` is a text doc the leak and unreleased-tooling sweeps read: README/CHANGELOG,
+/// `*.md` and `*.txt` at any depth, plus shipped `share/` text assets (`.sig`, `.json`,
+/// `.blood` and the two skill `.version` pins).
+priv fn is_text_doc(path: str) -> bool {
+    let leaf: str = archive_leaf_name(path)
+    if leaf.ends_with(".md")
+        || leaf.ends_with(".txt")
+        || leaf.starts_with("README")
+        || leaf.starts_with("CHANGELOG")
+    {
+        return true
+    }
+    if !path.starts_with("share/") { return false }
+    if path.ends_with(".sig") || path.ends_with(".json") || path.ends_with(".blood") { return true }
+    path == "share/skill/.version" || path == "share/blood/skill/.version"
+}
+
+/// The container a file name names.
+pub fn container_of(file_name: str) -> ContainerKind {
+    let lower: str = std.text.lower(file_name)
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        return ContainerKind.TarGz
+    }
+    if lower.ends_with(".tar.zst") { return ContainerKind.TarZst }
+    if lower.ends_with(".tar") { return ContainerKind.Tar }
+    if lower.ends_with(".zip") { return ContainerKind.Zip }
+    if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+        return ContainerKind.Unsupported
+    }
+    ContainerKind.Binary
+}
+
+/// The container's stable spelling for a receipt.
+pub fn container_label(kind: ContainerKind) -> str {
+    match kind {
+        ContainerKind.TarGz => "tar.gz",
+        ContainerKind.Tar => "tar",
+        ContainerKind.TarZst => "tar.zst",
+        ContainerKind.Zip => "zip",
+        ContainerKind.Binary => "binary",
+        ContainerKind.Unsupported => "unsupported",
+    }
+}
+
+/// A file name with its archive or Windows `.exe` suffix removed.
+priv fn stem_of(file_name: str) -> str {
+    let lower: str = std.text.lower(file_name)
+    let suffixes: [str; 7] = [".tar.gz", ".tgz", ".tar.zst", ".tar.xz", ".tar", ".zip", ".exe"]
+    for suffix in suffixes {
+        if file_name.len > suffix.len && lower.ends_with(suffix) {
+            return file_name[0..file_name.len - suffix.len].clone()
+        }
+    }
+    file_name.clone()
+}
+
+/// The target a normalized name names, with every alias the build scripts use.
+pub fn release_target_of(name: str) -> Option<ReleaseTarget> {
+    match name {
+        "macos-arm64" | "darwin-arm64" | "arm64-macos" | "macos-aarch64" | "aarch64-macos" => .Some(ReleaseTarget.MacosArm64),
+        "macos-x64" | "macos-x86_64" | "darwin-x64" | "darwin-x86_64" | "x86_64-macos" | "x64-macos" => .Some(ReleaseTarget.MacosX64),
+        "linux-x86_64" | "linux-x64" | "linux-amd64" | "linux-x86-64" | "x86_64-linux" | "x64-linux" => .Some(ReleaseTarget.LinuxX86_64),
+        "linux-x86_64-baseline" | "linux-x64-baseline" | "linux-amd64-baseline" | "linux-x86-64-baseline" | "x86_64-baseline" => .Some(ReleaseTarget.LinuxX86_64Baseline),
+        "linux-arm64" | "linux-aarch64" | "aarch64-linux" | "arm64-linux" => .Some(ReleaseTarget.LinuxArm64),
+        "windows-x86_64" | "windows-x64" | "windows-amd64" | "windows-x86-64" | "win-x86_64" | "win-x64" | "win64" => .Some(ReleaseTarget.WindowsX86_64),
+        "windows-arm64" | "windows-aarch64" | "win-arm64" => .Some(ReleaseTarget.WindowsArm64),
+        _ => .None,
+    }
+}
+
+/// The target a binary's own magic names, which is the hermetic replacement for `file -b`.
+pub fn target_from_binary(bytes: [u8]) -> Option<ReleaseTarget> {
+    match binfmt.parse_elf64(bytes) {
+        .Some(file) => {
+            if file.ehdr.e_machine == binfmt.EM_X86_64 { return .Some(ReleaseTarget.LinuxX86_64) }
+            if file.ehdr.e_machine == binfmt.EM_AARCH64 { return .Some(ReleaseTarget.LinuxArm64) }
+            .None
+        },
+        .None => match binfmt.parse_macho64(bytes) {
+            .Some(file) => {
+                if file.header.cputype == RELEASE_CPU_ARM64 { return .Some(ReleaseTarget.MacosArm64) }
+                if file.header.cputype == RELEASE_CPU_X86_64 { return .Some(ReleaseTarget.MacosX64) }
+                .None
+            },
+            .None => match binfmt.parse_pe(bytes) {
+                .Some(file) => {
+                    if file.header.machine == RELEASE_PE_AMD64 { return .Some(ReleaseTarget.WindowsX86_64) }
+                    if file.header.machine == RELEASE_PE_ARM64 { return .Some(ReleaseTarget.WindowsArm64) }
+                    .None
+                },
+                .None => .None,
+            },
+        },
+    }
+}
+
+/// `total + add`, refusing once the running expansion of every member passes the release cap, so
+/// two members that each sit under it cannot together allocate the archive's way past it.
+pub fn release_add_expanded(total: u64, add: u64) -> Result<u64, str> {
+    release_add_expanded_max(total, add, RELEASE_MAX_EXPANDED)
+}
+
+/// [[release_add_expanded]] against a caller's cap: tests use a small one so they can reach the
+/// exhausted-budget state without building a 512 MiB archive.
+priv fn release_add_expanded_max(total: u64, add: u64, max_expanded: u64) -> Result<u64, str> {
+    if total > max_expanded || add > max_expanded - total {
+        return .Err("the archive expands past ${max_expanded} bytes")
+    }
+    .Ok(total + add)
+}
+
+/// Every member of a tar/tar.gz/tar.zst/zip release archive. `pkg/tar` walks USTAR, PAX and GNU
+/// entries; the zip walk reads the central directory and inflates each deflated member with the
+/// RFC 1951 decoder `std.compress.deflate` already ships. Both cap the archive's cumulative expansion
+/// and its entry count, so a crafted archive is a stated refusal, never an allocation the host did
+/// not agree to.
+pub fn release_archive_entries(container: ContainerKind, raw: [u8]) -> Result<Vec<ArchiveEntry>, str> {
+    match container {
+        ContainerKind.TarGz => {
+            let expanded: Vec<u8> = try {
+                std.compress.gzip.decompress(raw, RELEASE_MAX_EXPANDED)?
+            } catch {
+                e => return .Err("the gzip stream is malformed (${e})"),
+            }
+            release_tar_entries(expanded.view_of())
+        },
+        ContainerKind.TarZst => {
+            let expanded: Vec<u8> = try {
+                std.compress.zstd.decompress(raw, RELEASE_MAX_EXPANDED)?
+            } catch {
+                e => return .Err("the zstd stream is malformed (${e})"),
+            }
+            release_tar_entries(expanded.view_of())
+        },
+        ContainerKind.Tar => release_tar_entries(raw),
+        ContainerKind.Zip => release_zip_entries_bounded(raw, RELEASE_MAX_EXPANDED),
+        _ => .Err("this container has no pure-Blood decoder"),
+    }
+}
+
+/// Walks every tar entry, keeping its stored path, kind, mode, owner and bytes.
+priv fn release_tar_entries(raw: [u8]) -> Result<Vec<ArchiveEntry>, str> {
+    let reader: tar.Reader = tar.Reader.with_options(tar.Options.raw())
+    reader.push(raw)
+    reader.finish()
+    let entries: Vec<ArchiveEntry> = []
+    let total_expanded: u64 = 0u64
+    let open: bool = false
+    let current: u64 = 0u64
+    loop {
+        let step: tar.Step = try {
+            reader.next()?
+        } catch {
+            e => return .Err("the tar stream is malformed (${e})"),
+        }
+        match step {
+            .Entry { header } => {
+                if entries.len() >= RELEASE_MAX_ENTRIES {
+                    return .Err("the archive holds more than ${RELEASE_MAX_ENTRIES} entries")
+                }
+                let kind: EntryKind = match header.kind {
+                    tar.Kind.Regular => EntryKind.Regular,
+                    tar.Kind.Directory => EntryKind.Directory,
+                    tar.Kind.Symlink => return .Err("the archive holds a symlink (${header.path}); a release archive ships only regular files and directories"),
+                    tar.Kind.Hardlink => return .Err("the archive holds a hardlink (${header.path}); a release archive ships only regular files and directories"),
+                }
+                entries.push(ArchiveEntry {
+                    path: header.path.clone(),
+                    kind: kind,
+                    mode: header.mode.to_u64(),
+                    unix_mode: true,
+                    uid: header.uid,
+                    gid: header.gid,
+                    uname: header.uname.clone(),
+                    gname: header.gname.clone(),
+                    data: [],
+                })
+                current = entries.len() - 1u64
+                open = true
+            },
+            .Data { at, len } => {
+                if open {
+                    let chunk: [u8] = reader.buffer()[at..at + len]
+                    match release_add_expanded(total_expanded, len) {
+                        .Ok(next) => total_expanded = next,
+                        .Err(why) => return .Err(why),
+                    }
+                    entries[current].data.push_bytes(chunk)
+                }
+            },
+            .EntryEnd => open = false,
+            .End => break,
+            .NeedMore => return .Err("the tar stream ended inside an entry"),
+        }
+    }
+    .Ok(entries)
+}
+
+/// Reads a zip's central directory, inflating each member and checking its CRC-32. The
+/// whole archive may expand to at most `max_expanded` bytes; production passes
+/// [[RELEASE_MAX_EXPANDED]], and a test passes a small cap to reach "the budget is already spent".
+pub fn release_zip_entries_bounded(raw: [u8], max_expanded: u64) -> Result<Vec<ArchiveEntry>, str> {
+    let Option.Some(eocd) = release_zip_eocd(raw) else {
+        return .Err("no zip end-of-central-directory record (truncated, or not a zip)")
+    }
+    if eocd >= 20u64 && release_zip_u32(raw, eocd - 20u64) == 0x0706_4b50u64 {
+        return .Err("ZIP64 end-of-central-directory locator is not supported in release archives")
+    }
+    let disk: u64 = release_zip_u16(raw, eocd + 4u64)
+    let cd_disk: u64 = release_zip_u16(raw, eocd + 6u64)
+    let cnt_disk: u64 = release_zip_u16(raw, eocd + 8u64)
+    let count: u64 = release_zip_u16(raw, eocd + 10u64)
+    let cd_size: u64 = release_zip_u32(raw, eocd + 12u64)
+    let cd: u64 = release_zip_u32(raw, eocd + 16u64)
+    if disk == 0xFFFFu64 || cd_disk == 0xFFFFu64 || cnt_disk == 0xFFFFu64 || count == 0xFFFFu64 ||
+        cd_size == 0xFFFF_FFFFu64 || cd == 0xFFFF_FFFFu64 {
+        return .Err("ZIP64 central directories are not supported in release archives")
+    }
+    if disk != 0u64 || cd_disk != 0u64 || cnt_disk != count || cd > eocd || cd_size != eocd - cd {
+        return .Err("the zip end-of-central-directory header has invalid disk or central-directory bounds")
+    }
+    if count == 0u64 { return .Err("the zip holds no entries") }
+    if count > RELEASE_MAX_ENTRIES { return .Err("the archive holds more than ${RELEASE_MAX_ENTRIES} entries") }
+    let entries: Vec<ArchiveEntry> = []
+    let total_expanded: u64 = 0u64
+    let at: u64 = cd
+    let cd_end: u64 = eocd
+    let i: u64 = 0u64
+    while i < count {
+        if at > cd_end || cd_end - at < 46u64 {
+            return .Err("the zip central directory is truncated")
+        }
+        if release_zip_u32(raw, at) != 0x0201_4b50u64 {
+            return .Err("a zip central-directory record has the wrong signature")
+        }
+        let made_by: u64 = release_zip_u16(raw, at + 4u64)
+        let cd_flags: u64 = release_zip_u16(raw, at + 8u64)
+        let method: u64 = release_zip_u16(raw, at + 10u64)
+        let crc: u64 = release_zip_u32(raw, at + 16u64)
+        let csize: u64 = release_zip_u32(raw, at + 20u64)
+        let usize_: u64 = release_zip_u32(raw, at + 24u64)
+        let name_len: u64 = release_zip_u16(raw, at + 28u64)
+        let extra_len: u64 = release_zip_u16(raw, at + 30u64)
+        let comment_len: u64 = release_zip_u16(raw, at + 32u64)
+        let disk_start: u64 = release_zip_u16(raw, at + 34u64)
+        let externals: u64 = release_zip_u32(raw, at + 38u64)
+        let local: u64 = release_zip_u32(raw, at + 42u64)
+        if csize == 0xFFFF_FFFFu64 || usize_ == 0xFFFF_FFFFu64 || local == 0xFFFF_FFFFu64 ||
+            disk_start == 0xFFFFu64 {
+            return .Err("ZIP64 zip entries are not supported in release archives")
+        }
+        // Subtraction bounds each length field, so `extra_len` and `comment_len` can never wrap the
+        // record pointer past the central directory the way an unchecked sum would.
+        let name_at: u64 = at + 46u64
+        if name_len > cd_end - name_at { return .Err("a zip member name runs past the central directory") }
+        let after_name: u64 = name_at + name_len
+        if extra_len > cd_end - after_name { return .Err("a zip member's extra field runs past the central directory") }
+        let after_extra: u64 = after_name + extra_len
+        if comment_len > cd_end - after_extra { return .Err("a zip member's comment runs past the central directory") }
+        let next_at: u64 = after_extra + comment_len
+        let path: str = std.text.from_utf8_lossy(raw[name_at..after_name])
+        if extra_len > 0u64 {
+            release_check_zip_extra(raw, after_name, extra_len, "a zip member (${path})")?
+        }
+        if (cd_flags & 0x0001u64) != 0u64 {
+            return .Err("a zip member (${path}) is encrypted (general-purpose bit 0); a release archive ships plain members")
+        }
+        if disk_start != 0u64 {
+            return .Err("a zip member (${path}) starts on disk ${disk_start}; multi-disk archives are not supported")
+        }
+        let host_os: u64 = made_by >> 8u64
+        if host_os == 1u64 {
+            return .Err("a zip member (${path}) uses unsupported host OS 1 (Amiga); translated permission bits cannot be verified")
+        }
+        let unix: bool = zip_has_unix_mode(host_os)
+        // The high 16 bits of a Unix member's external attributes hold the full `st_mode`, file
+        // type included; permission bits are the low nine of that, so the type is read first.
+        let eattr_hi: u64 = externals >> 16u64
+        let ifmt: u64 = eattr_hi >> 12u64
+        let mode: u64 = if unix { eattr_hi & 511u64 } else { 0u64 }
+        if ifmt != 0u64 && ifmt != 4u64 && ifmt != 8u64 {
+            if ifmt == 10u64 {
+                return .Err("a zip member is a symlink (${path}); a release archive ships only regular files and directories")
+            }
+            return .Err("a zip member is not a regular file or directory (${path}); a release archive ships only regular files and directories")
+        }
+        if ifmt == 0u64 && unix {
+            return .Err("a zip member has no file-type mode (${path}, host OS ${host_os}); a release archive ships only regular files and directories")
+        }
+        let slash_dir: bool = path.ends_with("/")
+        if ifmt == 4u64 && !slash_dir {
+            return .Err("a zip directory member (${path}) is missing a trailing slash")
+        }
+        if ifmt == 8u64 && slash_dir {
+            return .Err("a zip regular-file member (${path}) ends with a trailing slash")
+        }
+        if !unix {
+            let dos_dir: bool = (externals & 0x10u64) != 0u64
+            if dos_dir != slash_dir {
+                return .Err("a zip member (${path}) has a DOS directory attribute that disagrees with its trailing slash")
+            }
+        }
+        let kind: EntryKind = if slash_dir {
+            EntryKind.Directory
+        } else {
+            EntryKind.Regular
+        }
+        let start: u64 = release_zip_local_header(raw, local, cd, at, name_len, cd_flags, method, crc, csize, usize_)?
+        if csize > max_expanded || usize_ > max_expanded {
+            return .Err("a zip member claims to expand past ${max_expanded} bytes")
+        }
+        let budget: u64 = release_zip_inflate_cap_max(total_expanded, max_expanded)
+        if usize_ > budget {
+            return .Err("the archive expands past ${max_expanded} bytes")
+        }
+        if kind is EntryKind.Directory && usize_ != 0u64 {
+            return .Err("a zip directory member (${path}) carries ${usize_} uncompressed byte(s); directories must be empty")
+        }
+        if start > cd || csize > cd - start {
+            return .Err("a zip member's data runs past the central directory")
+        }
+        let packed: [u8] = raw[start..start + csize]
+        let data: Vec<u8> = if method == 0u64 {
+            if csize != usize_ {
+                return .Err("a zip member (${path}) declares ${usize_} uncompressed bytes but expands to ${csize}")
+            }
+            let stored: Vec<u8> = Vec.with_capacity(csize)
+            stored.push_bytes(packed)
+            stored
+        } else if method == 8u64 {
+            let inflate_cap: u64 = if kind is EntryKind.Directory { 0u64 } else { usize_ }
+            try {
+                std.compress.deflate.inflate_raw(packed, inflate_cap)?
+            } catch {
+                e => match e {
+                    .OutputTooLarge => return .Err("a zip member (${path}) deflate stream is malformed (${e}); declares ${usize_} uncompressed bytes"),
+                    _ => return .Err("a zip member's deflate stream is malformed (${e})"),
+                },
+            }
+        } else {
+            return .Err("a zip member uses compression method ${method}, not store (0) or deflate (8)")
+        }
+        let got: u64 = data.len()
+        if got != usize_ {
+            return .Err("a zip member (${path}) declares ${usize_} uncompressed bytes but expands to ${got}")
+        }
+        match release_add_expanded_max(total_expanded, got, max_expanded) {
+            .Ok(next_total) => total_expanded = next_total,
+            .Err(why) => return .Err(why),
+        }
+        if std.hash.crc32(data.view_of()).to_u64() != crc {
+            return .Err("a zip member (${path}) fails its CRC-32 check")
+        }
+        // Directories were already verified to have usize_ == 0 and got == usize_.
+        entries.push(ArchiveEntry {
+            path: path,
+            kind: kind,
+            mode: mode,
+            unix_mode: unix,
+            uid: 0u64,
+            gid: 0u64,
+            uname: "",
+            gname: "",
+            data: data,
+        })
+        at = next_at
+        i += 1u64
+    }
+    if at != cd_end { return .Err("the zip central directory has trailing bytes before EOCD") }
+    .Ok(entries)
+}
+
+/// The end-of-central-directory record, scanning back over at most a 64 KiB comment.
+priv fn release_zip_eocd(raw: [u8]) -> Option<u64> {
+    if raw.len < 22u64 { return .None }
+    let lowest: u64 = if raw.len > 65_557u64 { raw.len - 65_557u64 } else { 0u64 }
+    let at: u64 = raw.len - 22u64
+    loop {
+        if release_zip_u32(raw, at) == 0x0605_4b50u64 && release_zip_u16(raw, at + 20u64) == raw.len - (at + 22u64) {
+            return .Some(at)
+        }
+        if at == lowest { break }
+        at -= 1u64
+    }
+    .None
+}
+
+/// A little-endian `u16` in a zip header, or `0` past the buffer.
+priv fn release_zip_u16(raw: [u8], at: u64) -> u64 {
+    (binfmt.u16_le(raw, at) ?? 0u16).to_u64()
+}
+
+/// A little-endian `u32` in a zip header, or `0` past the buffer.
+priv fn release_zip_u32(raw: [u8], at: u64) -> u64 {
+    (binfmt.u32_le(raw, at) ?? 0u32).to_u64()
+}
+
+/// How much more a zip member may expand: the whole cap minus everything already expanded, so a
+/// member that declares no size (or lies small) can never inflate past the archive's budget.
+pub fn release_zip_inflate_cap(total_expanded: u64) -> u64 {
+    release_zip_inflate_cap_max(total_expanded, RELEASE_MAX_EXPANDED)
+}
+
+/// [[release_zip_inflate_cap]] against a caller's cap (see [[release_zip_entries_bounded]]).
+priv fn release_zip_inflate_cap_max(total_expanded: u64, max_expanded: u64) -> u64 {
+    if total_expanded >= max_expanded { 0u64 } else { max_expanded - total_expanded }
+}
+
+/// Host OS values whose upper 16 bits of `external_attr` Info-ZIP `unzip` treats directly as Unix
+/// `st_mode` (VMS, Unix, Atari ST, QDOS, Acorn, BeOS, Tandem, THEOS/OS/400, AtheOS).
+priv fn zip_has_unix_mode(host_os: u64) -> bool {
+    host_os == 2u64 || host_os == 3u64 || host_os == 5u64 || host_os == 12u64 || host_os == 13u64 || host_os == 16u64 || host_os == 17u64 || host_os == 18u64 || host_os == 30u64
+}
+
+/// Validates a ZIP extra-field TLV region (`raw[start..start + len]`), rejecting truncated
+/// headers or payloads and the `0x7075` Info-ZIP Unicode Path extra field.
+priv fn release_check_zip_extra(raw: [u8], start: u64, len: u64, where_label: str) -> Result<(), str> {
+    if start > raw.len() || len > raw.len() - start {
+        return .Err("${where_label} uses a malformed extra field")
+    }
+    let end: u64 = start + len
+    let pos: u64 = start
+    while pos < end {
+        if end - pos < 4u64 {
+            return .Err("${where_label} uses a malformed extra field")
+        }
+        let tag: u64 = release_zip_u16(raw, pos)
+        let size: u64 = release_zip_u16(raw, pos + 2u64)
+        if size > end - (pos + 4u64) {
+            return .Err("${where_label} uses a malformed extra field")
+        }
+        if tag == 0x7075u64 {
+            return .Err("${where_label} uses a disallowed extra field (0x7075 Unicode Path extra field)")
+        }
+        pos += 4u64 + size
+    }
+    .Ok(())
+}
+
+/// Validates one central-directory entry against its local file header and answers where its data
+/// starts. The two headers must agree on the exact name bytes, the compression method and
+/// general-purpose bit 3, and — unless both headers defer them with a data descriptor — on CRC-32
+/// and both sizes.
+/// The caller has already refused an encrypted member; this refuses one whose local header says
+/// encrypted even though its central directory does not.
+priv fn release_zip_local_header(raw: [u8], local: u64, cd_start: u64, cd_at: u64, name_len: u64, cd_flags: u64, method: u64, crc: u64, csize: u64, usize_: u64) -> Result<u64, str> {
+    if local > cd_start || cd_start - local < 30u64 {
+        return .Err("a zip member's local header is past the central directory")
+    }
+    if release_zip_u32(raw, local) != 0x0403_4b50u64 {
+        return .Err("a zip member's local header has the wrong signature")
+    }
+    let flags: u64 = release_zip_u16(raw, local + 6u64)
+    if (flags & 0x0001u64) != 0u64 {
+        return .Err("a zip member is encrypted (general-purpose bit 0); a release archive ships plain members")
+    }
+    let local_dd: bool = (flags & 0x0008u64) != 0u64
+    let cd_dd: bool = (cd_flags & 0x0008u64) != 0u64
+    if local_dd != cd_dd {
+        return .Err("a zip member's local header and central directory disagree on general-purpose bit 3 (data descriptor)")
+    }
+    if release_zip_u16(raw, local + 8u64) != method {
+        return .Err("a zip member's local header and central directory disagree on the compression method")
+    }
+    if !local_dd {
+        if release_zip_u32(raw, local + 14u64) != crc {
+            return .Err("a zip member's local header and central directory disagree on the CRC-32")
+        }
+        if release_zip_u32(raw, local + 18u64) != csize {
+            return .Err("a zip member's local header and central directory disagree on the compressed size")
+        }
+        if release_zip_u32(raw, local + 22u64) != usize_ {
+            return .Err("a zip member's local header and central directory disagree on the uncompressed size")
+        }
+    }
+    let local_name: u64 = release_zip_u16(raw, local + 26u64)
+    if local_name != name_len {
+        return .Err("a zip member's local header and central directory disagree on the name length")
+    }
+    let local_name_at: u64 = local + 30u64
+    if local_name > cd_start - local_name_at {
+        return .Err("a zip member's local name runs past the central directory")
+    }
+    if !release_same_bytes(raw, cd_at + 46u64, local_name_at, name_len) {
+        return .Err("a zip member's local header and central directory disagree on its name")
+    }
+    let data_at: u64 = local_name_at + local_name
+    let local_extra: u64 = release_zip_u16(raw, local + 28u64)
+    if local_extra > cd_start - data_at {
+        return .Err("a zip member's local extra field runs past the central directory")
+    }
+    if local_extra > 0u64 {
+        release_check_zip_extra(raw, data_at, local_extra, "a zip member's local header")?
+    }
+    .Ok(data_at + local_extra)
+}
+
+/// Whether `len` bytes of `raw` starting at `a` equal those starting at `b`.
+priv fn release_same_bytes(raw: [u8], a: u64, b: u64, len: u64) -> bool {
+    if a > raw.len || len > raw.len - a { return false }
+    if b > raw.len || len > raw.len - b { return false }
+    let i: u64 = 0u64
+    while i < len {
+        if raw[a + i] != raw[b + i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// The path a member extracts to: all empty and `.` segments (leading, interior and trailing) are
+/// dropped, so `<name>`, `./<name>`, `bin/./<name>`, `bin//<name>` and `<name>/.` cannot collide at
+/// extraction time under distinct keys. Callers still run `escapes_root` on the raw path first so
+/// leading `/` and `.//` remain rejected.
+pub fn release_member_key(path: str) -> str {
+    let parts: Vec<str> = path.split("/")
+    let out: str = ""
+    for part in parts {
+        if part == "" || part == "." { continue }
+        if out.len > 0u64 { out.push("/") }
+        out.push(part)
+    }
+    out
+}
+
+/// A mode's low nine permission bits as three octal digits.
+priv fn release_mode_octal(mode: u64) -> str {
+    let bits: u64 = mode & 511u64
+    let owner: u64 = (bits >> 6u64) & 7u64
+    let group: u64 = (bits >> 3u64) & 7u64
+    let other: u64 = bits & 7u64
+    "${owner}${group}${other}"
+}
+
+/// Every member of a POSIX archive must be owned by 0/0, root/root or root/wheel.
+priv fn check_owner(mut report: AssetReport, entries: [ArchiveEntry], container: ContainerKind) {
+    if container is ContainerKind.Zip {
+        record(mut report, CheckTag.Owner, CheckState.Pass, "a zip stores no owner; nothing to enforce")
+        return
+    }
+    let bad: u64 = 0u64
+    let first: str = ""
+    let i: u64 = 0u64
+    while i < entries.len {
+        let entry: ArchiveEntry = entries[i]
+        let owner_ok: bool = entry.uid == 0u64 && (entry.uname.len == 0u64 || entry.uname == "root")
+        let group_ok: bool = entry.gid == 0u64 && (entry.gname.len == 0u64 || entry.gname == "root" || entry.gname == "wheel")
+        if !owner_ok || !group_ok {
+            bad += 1u64
+            if first == "" {
+                let u_label: str = if entry.uname.len > 0u64 { "${entry.uid}(${entry.uname})" } else { "${entry.uid}" }
+                let g_label: str = if entry.gname.len > 0u64 { "${entry.gid}(${entry.gname})" } else { "${entry.gid}" }
+                first = "${u_label}/${g_label} ${entry.path}"
+            }
+        }
+        i += 1u64
+    }
+    if bad == 0u64 {
+        record(mut report, CheckTag.Owner, CheckState.Pass, "${entries.len}/${entries.len} entries are 0/0")
+    } else {
+        record(mut report, CheckTag.Owner, CheckState.Fail, "${bad}/${entries.len} entries are not 0/0 (first: ${first})")
+    }
+}
+
+/// Whether a target could be chosen from `--target` or the file name before inspecting a binary.
+@derive(Copy)
+priv enum TargetPick { Known(ReleaseTarget), Unknown, Invalid }
+
+priv fn is_windows_target(target: ReleaseTarget) -> bool {
+    target is ReleaseTarget.WindowsX86_64 || target is ReleaseTarget.WindowsArm64
+}
+
+/// Checks that an archive's container format matches its target OS: `.zip` is Windows-only and
+/// tarballs are non-Windows-only. Returns `true` when the container matches and binary format
+/// inspection should proceed.
+priv fn check_container_target(mut report: AssetReport, container: ContainerKind, target: ReleaseTarget) -> bool {
+    if container is ContainerKind.Binary { return true }
+    let zip: bool = container is ContainerKind.Zip
+    let win: bool = is_windows_target(target)
+    if zip && !win {
+        record(mut report, CheckTag.Container, CheckState.Fail, "a zip archive must carry a Windows target, not ${target.label()}")
+        return false
+    } else if !zip && win {
+        record(mut report, CheckTag.Container, CheckState.Fail, "a ${container_label(container)} archive cannot carry a Windows target (${target.label()}); ship a .zip")
+        return false
+    }
+    true
+}
+
+/// Resolves the target from `--target` or the file name without inspecting binary bytes.
+priv fn resolve_declared_target(mut report: AssetReport, name: str, stem: str, want_target: Option<str>) -> TargetPick {
+    match want_target {
+        .Some(raw) => {
+            if raw.len > 0u64 {
+                let lower: str = std.text.lower(raw)
+                match release_target_of(lower) {
+                    .Some(target) => {
+                        record(mut report, CheckTag.Target, CheckState.Pass, "${target.label()}")
+                        return TargetPick.Known(target)
+                    },
+                    .None => {
+                        record(mut report, CheckTag.Target, CheckState.Fail, "${raw} is not a target this gate knows")
+                        return TargetPick.Invalid
+                    },
+                }
+            }
+        },
+        .None => (),
+    }
+    match target_from_stem(stem, name) {
+        .Some(target) => {
+            record(mut report, CheckTag.Target, CheckState.Pass, "${target.label()} (from the file name)")
+            TargetPick.Known(target)
+        },
+        .None => TargetPick.Unknown,
+    }
+}
+
+/// Infers a target from a binary's header when neither `--target` nor the file name named one.
+priv fn infer_binary_target(mut report: AssetReport, name: str, binary: [u8]) -> Option<ReleaseTarget> {
+    match target_from_binary(binary) {
+        .Some(target) => {
+            record(mut report, CheckTag.Target, CheckState.Pass, "${target.label()} (from the binary header)")
+            .Some(target)
+        },
+        .None => {
+            record(mut report, CheckTag.Target, CheckState.Fail, "cannot name the target of ${name}; pass --target macos-arm64, macos-x64, linux-x86_64, linux-x86_64-baseline, linux-arm64, windows-x86_64 or windows-arm64")
+            .None
+        },
+    }
+}
+
+/// The target the gate checks, from `--target`, the file name, then the binary's own magic.
+priv fn resolve_target(mut report: AssetReport, name: str, stem: str, want_target: Option<str>, binary: [u8]) -> Option<ReleaseTarget> {
+    match resolve_declared_target(mut report, name, stem, want_target) {
+        TargetPick.Known(target) => .Some(target),
+        TargetPick.Invalid => .None,
+        TargetPick.Unknown => infer_binary_target(mut report, name, binary),
+    }
+}
+
+/// Whether an ELF64 image being gated is a shipped executable or a bundled shared library
+/// (such as `std-store/**/*.so`, which has no `PT_INTERP` and omits the executable-only
+/// `x86-64-v3` `.note.gnu.property` note when linked by `ld.lld -shared`).
+@derive(Copy)
+priv enum ElfRole { Executable, SharedLib }
+
+/// Every ELF64 fact the Linux assets must satisfy: architecture, `PT_INTERP`, no `DT_RELR`,
+/// GLIBC <= `ceiling`, the declared x86-64 ISA level, a baseline code scan and the `DT_NEEDED`
+/// allowlist.
+priv fn check_elf(mut report: AssetReport, target: ReleaseTarget, role: ElfRole, bytes: [u8], ceiling: str) {
+    let Option.Some(file) = binfmt.parse_elf64(bytes) else {
+        record(mut report, CheckTag.Arch, CheckState.Fail, "not an ELF64 little-endian image")
+        return
+    }
+    let want_machine: u16 = if target is ReleaseTarget.LinuxArm64 { binfmt.EM_AARCH64 } else { binfmt.EM_X86_64 }
+    if file.ehdr.e_machine == want_machine {
+        record(mut report, CheckTag.Arch, CheckState.Pass, "ELF64 ${if want_machine == binfmt.EM_AARCH64 { "aarch64" } else { "x86-64" }}")
+    } else {
+        record(mut report, CheckTag.Arch, CheckState.Fail, "ELF64 machine ${file.ehdr.e_machine}, not ${if want_machine == binfmt.EM_AARCH64 { "aarch64 (183)" } else { "x86-64 (62)" }}")
+    }
+
+    let loader: str = if target is ReleaseTarget.LinuxArm64 { "/ld-linux-aarch64.so.1" } else { "/ld-linux-x86-64.so.2" }
+    let has_interp: bool = binfmt.find_phdr(file, binfmt.PT_INTERP) is .Some(_)
+    match binfmt.interp(bytes, file) {
+        .None => {
+            if has_interp {
+                record(mut report, CheckTag.Interp, CheckState.Fail, "the PT_INTERP segment cannot be read; fail closed")
+            } else {
+                let msg: str = if role is .SharedLib { "shared library (no PT_INTERP)" } else { "statically linked" }
+                record(mut report, CheckTag.Interp, CheckState.Pass, msg)
+            }
+        },
+        .Some(path) => {
+            if path.ends_with(loader) {
+                record(mut report, CheckTag.Interp, CheckState.Pass, "${path}")
+            } else {
+                record(mut report, CheckTag.Interp, CheckState.Fail, "a ${target.label()} asset asks for ${path}, not ${loader}")
+            }
+        },
+    }
+
+    let dynamic: Option<binfmt.DynamicInfo> = binfmt.dynamic_info(bytes, file)
+    let has_relr: bool = false
+    let dyn_unreadable: bool = false
+    let needed: Vec<str> = []
+    match dynamic {
+        .Some(info) => {
+            has_relr = info.has_relr
+            needed = info.needed
+        },
+        .None => {
+            if binfmt.find_phdr(file, binfmt.PT_DYNAMIC) is .Some(_) {
+                dyn_unreadable = true
+                record(mut report, CheckTag.Relr, CheckState.Fail, "the PT_DYNAMIC table cannot be read")
+            }
+        },
+    }
+    let i: u64 = 0u64
+    while i < file.shdrs.len() {
+        let sh: binfmt.Shdr = file.shdrs[i]
+        if sh.sh_type == RELEASE_SHT_RELR { has_relr = true }
+        i += 1u64
+    }
+    check_relr_glibc(mut report, bytes, file, has_relr, dyn_unreadable, elf_links_libc(has_interp, needed.view_of()), ceiling)
+
+    let note_opt: Option<binfmt.X86IsaNote> = binfmt.x86_isa_needed(bytes, file)
+    match target {
+        ReleaseTarget.LinuxX86_64 => match note_opt {
+            .None => record(mut report, CheckTag.Isa, CheckState.Fail, "the .note.gnu.property section cannot be read; fail closed"),
+            .Some(note) => {
+                if binfmt.declares_x86_64_v3(note) {
+                    record(mut report, CheckTag.Isa, CheckState.Pass, "declares x86-64-v3")
+                } else if role is .Executable {
+                    record(mut report, CheckTag.Isa, CheckState.Fail, "the .note.gnu.property does not declare x86-64-v3 (link with -z x86-64-v3 so the note matches the code)")
+                }
+            },
+        },
+        ReleaseTarget.LinuxX86_64Baseline => {
+            check_elf_baseline_isa(mut report, bytes, file)
+            match note_opt {
+                .None => record(mut report, CheckTag.Isa, CheckState.Fail, "the .note.gnu.property section cannot be read; fail closed"),
+                .Some(note) => {
+                    if binfmt.declares_above_baseline(note) {
+                        record(mut report, CheckTag.Isa, CheckState.Fail, "declares x86-64-v2/v3/v4: that note promises CPUs a -baseline asset must not need")
+                    }
+                },
+            }
+        },
+        _ => (),
+    }
+
+    if dyn_unreadable {
+        record(mut report, CheckTag.Deps, CheckState.Fail, "DT_NEEDED cannot be checked because PT_DYNAMIC is unreadable; fail closed")
+    } else if files_needed_allowed(needed.view_of()) {
+        record(mut report, CheckTag.Deps, CheckState.Pass, "${needed.len()} DT_NEEDED entr(y/ies) are the C runtime, libm/libdl/libpthread/librt or libgcc_s")
+    } else {
+        let first_offender: str = first_disallowed_needed(needed.view_of())
+        record(mut report, CheckTag.Deps, CheckState.Fail, "DT_NEEDED names ${first_offender}, which is not a system library a portable asset may need")
+    }
+}
+
+/// Whether a flagged x86-64 instruction is allowed in a baseline release binary: `tzcnt`
+/// (`F3 0F BC`, `rep bsf`, emitted by LLVM under `-march=x86-64` / `BLOOD_CPU=generic` for
+/// non-zero operands) and the legacy-encoded extensions emitted inside Blood's CPUID-guarded
+/// helpers (`+aes`, `+pclmul`, and `+sha,+ssse3,+sse4.1`, where `+ssse3` implies SSE3).
+priv fn baseline_isa_allowed(kind: binfmt.IsaKind) -> bool {
+    match kind {
+        .Tzcnt | .Sse3 | .Ssse3 | .Sse41 | .Aes | .Pclmul | .Sha => true
+        .Vex | .Evex | .Bmi1 | .Bmi2 | .Fma | .Lzcnt | .Popcnt | .Movbe
+            | .Crc32 | .Sse42 | .Adx | .LegacyExt => false
+    }
+}
+
+@derive(Copy)
+priv struct BaselineIsaAcc {
+    has_text: bool = false
+    exec_bytes: u64 = 0u64
+    instructions: u64 = 0u64
+    undecodable: u64 = 0u64
+    bad_count: u64 = 0u64
+    first_bad: Option<binfmt.IsaHit> = .None
+}
+
+priv fn baseline_isa_add(
+    mut acc: BaselineIsaAcc,
+    mut report: AssetReport,
+    sec: [u8],
+    file_len: u64,
+    is_text: bool,
+    overlap_label: str,
+) -> bool {
+    if sec.len() == 0u64 { return true }
+    if sec.len() > file_len - acc.exec_bytes {
+        record(mut report, CheckTag.Isa, CheckState.Fail, "total executable section size exceeds file size (overlapping ${overlap_label} headers); fail closed")
+        return false
+    }
+    if is_text { acc.has_text = true }
+    acc.exec_bytes += sec.len()
+    let scan: binfmt.IsaScan = binfmt.scan_x86_64(sec)
+    acc.instructions += scan.instructions
+    acc.undecodable += scan.undecodable
+    for hit in scan.hits.view_of() {
+        if !baseline_isa_allowed(hit.kind) {
+            if acc.first_bad is .None { acc.first_bad = .Some(hit) }
+            acc.bad_count += 1u64
+        }
+    }
+    true
+}
+
+priv fn baseline_isa_finish(acc: BaselineIsaAcc, mut report: AssetReport, subject: str, hint: str) {
+    if acc.first_bad is .Some(first) {
+        record(mut report, CheckTag.Isa, CheckState.Fail, "${acc.bad_count} AVX/VEX/BMI instruction(s) in ${subject} (first: ${first.kind} at ${fmt_hex_u64(first.at)}; ${hint})")
+    } else if acc.undecodable > 0u64 {
+        record(mut report, .Isa, .Fail, "${acc.undecodable} undecodable byte(s) in ${subject}'s executable section(s) (${acc.instructions} decoded); fail closed")
+    } else if !acc.has_text || acc.exec_bytes == 0u64 {
+        record(mut report, CheckTag.Isa, CheckState.Fail, "the .text section is empty or missing, so the baseline code scan has no instructions to judge; fail closed")
+    } else {
+        record(mut report, CheckTag.Isa, CheckState.Pass, "zero AVX/VEX/BMI instructions (${acc.instructions} decoded)")
+    }
+}
+
+/// Scans every non-`SHT_NOBITS` `SHF_EXECINSTR` section of a baseline ELF64 x86-64 image, failing
+/// closed on unreadable executable sections, cumulative executable size exceeding the file length,
+/// missing/empty `.text`, or undecodable bytes.
+priv fn check_elf_baseline_isa(mut report: AssetReport, bytes: [u8], file: binfmt.Elf64File) {
+    let text_idx: Option<u64> = binfmt.find_section(bytes, file, ".text")
+    let acc = BaselineIsaAcc {}
+    let i: u64 = 0u64
+    while i < file.shdrs.len() {
+        let sh: binfmt.Shdr = file.shdrs[i]
+        if (sh.sh_flags & RELEASE_SHF_EXECINSTR) != 0u64 && sh.sh_type != RELEASE_SHT_NOBITS {
+            let .Some(sec) = binfmt.section_bytes(bytes, file, i) else {
+                record(mut report, CheckTag.Isa, CheckState.Fail, "executable section #${i} cannot be read; fail closed")
+                return
+            }
+            if !baseline_isa_add(mut acc, mut report, sec, bytes.len(), text_idx == .Some(i), "SHF_EXECINSTR") {
+                return
+            }
+        }
+        i += 1u64
+    }
+    baseline_isa_finish(acc, mut report, "a -baseline asset", "build with -march=x86-64 or ship the linux-x86_64 asset")
+}
+
+/// Scans every executable section of a Windows x86-64 compiler PE32+ image (clamped to
+/// `min(virtual_size, size_of_raw_data)` when `virtual_size != 0` so file-alignment padding is
+/// excluded while still checking that `size_of_raw_data` fits inside `bytes`), failing closed on
+/// unreadable or raw-empty executable sections, cumulative executable size exceeding the file
+/// length, missing/empty `.text`, or undecodable bytes.
+priv fn check_pe_baseline_isa(mut report: AssetReport, member: str, bytes: [u8], file: binfmt.PeFile) {
+    let acc = BaselineIsaAcc {}
+    let i: u64 = 0u64
+    while i < file.sections.len() {
+        let sec: binfmt.PeSection = file.sections[i]
+        if sec.executable() {
+            let raw_off: u64 = sec.pointer_to_raw_data.to_u64()
+            let raw_sz: u64 = sec.size_of_raw_data.to_u64()
+            let virt_sz: u64 = sec.virtual_size.to_u64()
+            if raw_sz == 0u64 {
+                if virt_sz > 0u64 {
+                    record(mut report, CheckTag.Isa, CheckState.Fail, "executable PE section #${i} has no raw data; fail closed")
+                    return
+                }
+            } else {
+                let .Some(raw) = binfmt.span(bytes, raw_off, raw_sz) else {
+                    record(mut report, CheckTag.Isa, CheckState.Fail, "executable PE section #${i} cannot be read; fail closed")
+                    return
+                }
+                let span_len: u64 = if virt_sz != 0u64 && virt_sz < raw_sz { virt_sz } else { raw_sz }
+                if !baseline_isa_add(mut acc, mut report, raw[0..span_len], bytes.len(), sec.name() == ".text", "executable PE section") {
+                    return
+                }
+            }
+        }
+        i += 1u64
+    }
+    baseline_isa_finish(acc, mut report, "a Windows compiler asset (${member})", "build with BLOOD_CPU=x86-64 (no -mavx, no -mbmi2)")
+}
+
+/// Whether every `DT_NEEDED` name is a shared object a portable Linux asset may need. An empty
+/// list (a static or C-runtime-free image) is allowed; one foreign name among allowed ones is not.
+pub fn files_needed_allowed(names: [str]) -> bool {
+    for name in names {
+        if name == "libgcc_s.so.1" { continue }
+        let ok: bool = false
+        for entry in GLIBC_NEEDED_DSOS {
+            if name == entry { ok = true }
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// The first `DT_NEEDED` name outside the portable allowlist.
+priv fn first_disallowed_needed(names: [str]) -> str {
+    let i: u64 = 0u64
+    while i < names.len {
+        if !files_needed_allowed(names[i..i + 1u64]) { return names[i].clone() }
+        i += 1u64
+    }
+    ""
+}
+
+/// Every Mach-O fact the macOS assets must satisfy: `MH_MAGIC_64`/`FAT_MAGIC`, the target CPU,
+/// `MH_EXECUTE`, only `/usr/lib/libSystem.B.dylib`, and a valid ad-hoc `CS_CodeDirectory`. All of it
+/// runs on Linux and Windows too, which `otool -L` cannot.
+priv fn check_macho(mut report: AssetReport, target: ReleaseTarget, bytes: [u8]) {
+    let cpu: u32 = if target is ReleaseTarget.MacosArm64 { RELEASE_CPU_ARM64 } else { RELEASE_CPU_X86_64 }
+    let slices: Vec<binfmt.FatSlice> = binfmt.fat_slices(bytes)
+    let off: u64 = 0u64
+    let size: u64 = bytes.len
+    if slices.len() > 0u64 {
+        match binfmt.pick_slice(bytes, cpu) {
+            .Some(picked) => {
+                off = picked.0
+                size = picked.1
+                record(mut report, CheckTag.Macho, CheckState.Pass, "universal binary carries a ${target.label()} slice")
+            },
+            .None => {
+                record(mut report, CheckTag.Macho, CheckState.Fail, "the universal binary has no ${target.label()} slice")
+                return
+            },
+        }
+    }
+    if off > bytes.len || size > bytes.len - off {
+        record(mut report, CheckTag.Macho, CheckState.Fail, "the slice runs past the file")
+        return
+    }
+    let slice: [u8] = bytes[off..off + size]
+    let Option.Some(file) = binfmt.parse_macho64_at(bytes, off, size) else {
+        record(mut report, CheckTag.Arch, CheckState.Fail, "not a Mach-O 64 image (or its load commands are truncated)")
+        return
+    }
+    if file.header.cputype == cpu {
+        record(mut report, CheckTag.Arch, CheckState.Pass, "Mach-O 64 ${if cpu == RELEASE_CPU_ARM64 { "arm64" } else { "x86_64" }}")
+    } else {
+        record(mut report, CheckTag.Arch, CheckState.Fail, "Mach-O 64 cputype ${fmt_hex_u64(file.header.cputype.to_u64())}, not ${target.label()}")
+    }
+    if file.header.filetype == RELEASE_MH_EXECUTE {
+        record(mut report, CheckTag.Macho, CheckState.Pass, "MH_EXECUTE")
+    } else {
+        record(mut report, CheckTag.Macho, CheckState.Fail, "filetype ${file.header.filetype}, not MH_EXECUTE (2)")
+    }
+    let outside: Vec<str> = binfmt_non_system_dylibs(file)
+    if outside.len() == 0u64 {
+        record(mut report, CheckTag.Macho, CheckState.Pass, "links only /usr/lib/libSystem.B.dylib")
+    } else {
+        let first: str = outside[0]
+        record(mut report, CheckTag.Macho, CheckState.Fail, "links a library outside /usr/lib/libSystem.B.dylib: ${first}")
+    }
+    let verified: Result<bool, str> = try {
+        let _ = binfmt.verify_adhoc(slice)?
+        .Ok(true)
+    } catch {
+        binfmt.VerifyError.BadBlob => verify_apple_adhoc(slice, file),
+        binfmt.VerifyError.BadDirectory => verify_apple_adhoc(slice, file),
+        binfmt.VerifyError.BadHashType => verify_apple_adhoc(slice, file),
+        binfmt.VerifyError.UnsupportedVersion { .. } => verify_apple_adhoc(slice, file),
+        e => .Err("${e}"),
+    }
+    match verified {
+        .Ok(_) => record(mut report, CheckTag.Macho, CheckState.Pass, "the ad-hoc CodeDirectory verifies page by page"),
+        .Err(why) => record(mut report, CheckTag.Macho, CheckState.Fail, "the ad-hoc signature does not verify: ${why}"),
+    }
+}
+
+/// The linked libraries that are not `/usr/lib/libSystem.B.dylib`.
+priv fn binfmt_non_system_dylibs(file: binfmt.Mach64File) -> Vec<str> {
+    let outside: Vec<str> = []
+    let linked: Vec<str> = binfmt.linked_dylibs(file)
+    let i: u64 = 0u64
+    while i < linked.len() {
+        let name: str = linked[i].clone()
+        if name != "/usr/lib/libSystem.B.dylib" { outside.push(name) }
+        i += 1u64
+    }
+    outside
+}
+
+/// Rejects unsorted, header-overlapping, overflowing, or mutually overlapping PE32+ sections so
+/// every RVA maps to at most one section span before ISA and import inspection.
+priv fn check_pe_sections_ordered(file: view binfmt.PeFile) -> Result<bool, str> {
+    let fixed_opt: u64 = if file.header.pe32_plus { 112u64 } else { 96u64 }
+    let opt_off: u64 = if file.header.dirs_offset >= fixed_opt { file.header.dirs_offset - fixed_opt } else { 0u64 }
+    let table_end: u64 = opt_off + file.header.size_of_optional_header.to_u64() + file.sections.len() * 40u64
+    let size_hdrs: u64 = file.header.size_of_headers.to_u64()
+    let header_end: u64 = if size_hdrs > table_end { size_hdrs } else { table_end }
+    let has_prev: bool = false
+    let prev_va: u64 = 0u64
+    let prev_end: u64 = 0u64
+    for sec in file.sections.view_of() {
+        let va: u64 = sec.virtual_address.to_u64()
+        let vlen: u64 = if sec.virtual_size != 0u32 { sec.virtual_size.to_u64() } else { sec.size_of_raw_data.to_u64() }
+        if vlen > 0xFFFF_FFFFu64 - va {
+            return .Err("PE section virtual range overflows 32-bit RVA; fail closed")
+        }
+        let end: u64 = va + vlen
+        if vlen > 0u64 && va < header_end {
+            return .Err("PE section overlaps image headers; fail closed")
+        }
+        if has_prev {
+            if va < prev_va {
+                return .Err("PE sections are unsorted by virtual address; fail closed")
+            }
+            if vlen > 0u64 && va < prev_end {
+                return .Err("PE sections overlap in virtual address space; fail closed")
+            }
+        }
+        prev_va = va
+        if end > prev_end { prev_end = end }
+        has_prev = true
+    }
+    .Ok(true)
+}
+
+/// Every PE32+ fact the Windows assets must satisfy: `PE32+`, the target machine, and an import
+/// table with no MinGW/MSYS/POSIX DLL. Read from bytes, so no `llvm-readobj` is needed anywhere.
+priv fn check_pe(mut report: AssetReport, target: ReleaseTarget, name: str, member: str, bytes: [u8]) {
+    let want: u16 = if target is ReleaseTarget.WindowsArm64 { RELEASE_PE_ARM64 } else { RELEASE_PE_AMD64 }
+    let pe_hdr_ok: bool = false
+    match binfmt.validate_pe32_plus(bytes) {
+        binfmt.PeValidation.Invalid { reason } => {
+            record(mut report, CheckTag.Pe, CheckState.Fail, "${reason}")
+            return
+        },
+        binfmt.PeValidation.Valid { machine } => {
+            if machine == want {
+                pe_hdr_ok = true
+                record(mut report, CheckTag.Pe, CheckState.Pass, "MZ, PE\\0\\0, PE32+, machine ${fmt_hex_u64(machine.to_u64())}")
+            } else {
+                let msg: str = "COFF machine ${fmt_hex_u64(machine.to_u64())}, not ${fmt_hex_u64(want.to_u64())}; a 32-bit or other-arch build cannot ship here"
+                record(mut report, CheckTag.Arch, CheckState.Fail, msg)
+                record(mut report, CheckTag.Pe, CheckState.Fail, msg)
+            }
+        },
+    }
+    let want_isa: bool = pe_hdr_ok && (target is ReleaseTarget.WindowsX86_64) && name == "blood"
+    let Option.Some(file) = binfmt.parse_pe(bytes) else {
+        if want_isa {
+            record(mut report, CheckTag.Isa, CheckState.Fail, "PE header could not be parsed for baseline ISA scan; fail closed")
+        }
+        record(mut report, CheckTag.Dll, CheckState.Fail, "PE header could not be parsed for import inspection; fail closed")
+        return
+    }
+    if check_pe_sections_ordered(file) is .Err(why) {
+        if want_isa {
+            record(mut report, CheckTag.Isa, CheckState.Fail, why)
+        }
+        record(mut report, CheckTag.Dll, CheckState.Fail, why)
+        return
+    }
+    if want_isa {
+        check_pe_baseline_isa(mut report, member, bytes, file)
+    }
+    let Option.Some(dlls) = binfmt.try_imported_dlls(bytes, file) else {
+        record(
+            mut report,
+            CheckTag.Dll,
+            CheckState.Fail,
+            "PE import or delay-load directory is invalid or exceeds budget; fail closed",
+        )
+        return
+    }
+    let forbidden: u64 = 0u64
+    let unlisted: u64 = 0u64
+    let first_forbidden: str = ""
+    let first_unlisted: str = ""
+    let i: u64 = 0u64
+    while i < dlls.len() {
+        let dll: str = dlls[i].clone()
+        match binfmt.classify_dll(dll) {
+            binfmt.DllKind.System => (),
+            binfmt.DllKind.Forbidden => {
+                forbidden += 1u64
+                if first_forbidden == "" { first_forbidden = dll }
+            },
+            binfmt.DllKind.Unlisted => {
+                unlisted += 1u64
+                if first_unlisted == "" { first_unlisted = dll }
+            },
+        }
+        i += 1u64
+    }
+    if forbidden > 0u64 {
+        record(mut report, CheckTag.Dll, CheckState.Fail, "imports a non-Windows runtime DLL: ${first_forbidden} (link with -nostdlib so the .exe needs only the Windows SDK or the MSVC runtime)")
+    } else if unlisted > 0u64 {
+        record(mut report, CheckTag.Dll, CheckState.Fail, "imports ${first_unlisted}, which is not in the documented Windows system allowlist")
+    } else {
+        record(mut report, CheckTag.Dll, CheckState.Pass, "zero MinGW/MSYS/POSIX DLL imports (${dlls.len()} system DLL(s))")
+    }
+}
+
+/// No private reference in the strings of the executable `member`.
+priv fn check_binary_leak(mut report: AssetReport, member: str, binary: [u8]) {
+    match release_binary_leak(binary) {
+        .Some(hit) => record(mut report, CheckTag.Leak, CheckState.Fail, "a private reference in ${member}'s strings: ${hit}"),
+        .None => record(mut report, CheckTag.Leak, CheckState.Pass, "no private reference in ${member}'s strings"),
+    }
+}
+
+/// The exact `X.Y.Z` version in a compiler archive stem (`blood-X.Y.Z-...`), if the stem has one.
+priv fn release_stem_version(stem: str) -> Option<str> {
+    if !stem.starts_with("blood-") { return .None }
+    let rest: view str = stem[6u64..stem.len]
+    let raw: [u8] = rest
+    let end: u64 = match std.bytes.find_byte_opt(raw, '-') {
+        .Some(i) => i,
+        .None => raw.len,
+    }
+    let version: view str = rest[0u64..end]
+    if release_version_valid(version) { .Some(version.to_owned()) } else { .None }
+}
+
+/// The `X.Y.Z` of a trimmed `ver=X.Y.Z` line, when the line is exactly that pin.
+priv fn release_ver_pin(line: str) -> Option<str> {
+    let trimmed: str = std.text.trim(line)
+    if !trimmed.starts_with("ver=") { return .None }
+    let version: str = trimmed[4..trimmed.len].clone()
+    if release_version_valid(version) { .Some(version) } else { .None }
+}
+
+/// Compiler archives (`blood-X.Y.Z-...`) must pin the same version in every `ver=X.Y.Z` line
+/// of README.md/SKILL.md and in the shipped `.version` files; archives with no pins emit nothing.
+priv fn check_version_stamp(mut report: AssetReport, name: str, stem: str, entries: [ArchiveEntry]) {
+    if name != "blood" { return }
+    let expected: str = match release_stem_version(stem) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let checked: u64 = 0u64
+    let bad: u64 = 0u64
+    let failed: bool = false
+    let seen_pins: std.Set<str> = std.Set.new<str>()
+    let i: u64 = 0u64
+    while i < entries.len {
+        let entry: ArchiveEntry = entries[i]
+        i += 1u64
+        if entry.kind is EntryKind.Regular {
+            let key: str = release_member_key(entry.path)
+            let is_pin_doc: bool = key == "README.md"
+                || key == "share/skill/SKILL.md"
+                || key == "share/blood/skill/SKILL.md"
+            let is_ver_file: bool = key == "share/skill/.version"
+                || key == "share/blood/skill/.version"
+            if is_pin_doc || is_ver_file {
+                if !seen_pins.insert_str_view(key) {
+                    failed = true
+                    record(mut report, CheckTag.Manifest, CheckState.Fail, "duplicate version-pin member ${key}")
+                    continue
+                }
+                if std.bytes.find_byte_opt(entry.data.view_of(), 0u8).is_some() {
+                    failed = true
+                    record(mut report, CheckTag.Manifest, CheckState.Fail, "${entry.path} contains a NUL byte")
+                    continue
+                }
+            }
+            if is_pin_doc {
+                let text: str = std.text.from_utf8_lossy(entry.data.view_of())
+                let lines: Vec<str> = std.text.lines(text)
+                for line in lines {
+                    match release_ver_pin(line) {
+                        .Some(got) => {
+                            checked += 1u64
+                            if got != expected {
+                                bad += 1u64
+                                record(mut report, CheckTag.Manifest, CheckState.Fail, "${key} pins ${got}, expected ${expected}")
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            } else if is_ver_file {
+                let raw: str = std.text.from_utf8_lossy(entry.data.view_of())
+                let got: str = std.text.trim(raw)
+                checked += 1u64
+                if got != expected {
+                    bad += 1u64
+                    record(mut report, CheckTag.Manifest, CheckState.Fail, "${key} pins ${got}, expected ${expected}")
+                }
+            }
+        }
+    }
+    if checked > 0u64 && bad == 0u64 && !failed {
+        record(mut report, CheckTag.Manifest, CheckState.Pass, "version pins match ${expected}")
+    }
+}
+
+/// No private reference in the archive's text docs, and no unreleased tooling named by a public
+/// doc. `bdev` and `blood` legitimately document the compiler.
+priv fn check_doc_leaks(mut report: AssetReport, name: str, entries: [ArchiveEntry]) {
+    let scanned: u64 = 0u64
+    let private_bad: u64 = 0u64
+    let private_first: str = ""
+    let tooling_bad: u64 = 0u64
+    let tooling_first: str = ""
+    let i: u64 = 0u64
+    while i < entries.len {
+        let entry: ArchiveEntry = entries[i]
+        if entry.kind is EntryKind.Regular {
+            let key: str = release_member_key(entry.path)
+            let is_doc: bool = is_text_doc(key)
+            if is_doc || archive_leaf_name(key) == "LICENSE" || is_notice(key) {
+                scanned += 1u64
+                let text: str = std.text.from_utf8_lossy(entry.data.view_of())
+                match release_private_hit(text) {
+                    .Some(hit) => {
+                        private_bad += 1u64
+                        if private_first == "" { private_first = "${entry.path}: ${hit}" }
+                    },
+                    .None => (),
+                }
+                if is_doc {
+                    match release_tooling_hit(text, name) {
+                        .Some(hit) => {
+                            tooling_bad += 1u64
+                            if tooling_first == "" { tooling_first = "${entry.path}: ${hit}" }
+                        },
+                        .None => (),
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if private_bad > 0u64 {
+        record(mut report, CheckTag.Leak, CheckState.Fail, "${private_bad} doc(s) name a private reference (first: ${private_first})")
+    } else {
+        record(mut report, CheckTag.Leak, CheckState.Pass, "no private reference in ${scanned} text doc(s)")
+    }
+    if tooling_bad > 0u64 {
+        record(mut report, CheckTag.Leak, CheckState.Fail, "${tooling_bad} doc(s) name unreleased tooling (first: ${tooling_first})")
+    } else {
+        record(mut report, CheckTag.Leak, CheckState.Pass, "docs name no unreleased tooling")
+    }
+}
+
+/// Checks one release asset entirely from its bytes: an archive, or a bare built binary.
+/// `ceiling` is the highest GLIBC version an ELF may need, already checked by
+/// [[parse_glibc_ceiling]].
+pub fn check_release_asset(path: str, bytes: [u8], want_name: Option<str>, want_target: Option<str>, strict: bool, ceiling: str) -> AssetReport {
+    let file_name: str = host_leaf_name(path)
+    let container: ContainerKind = container_of(file_name)
+    let stem: str = stem_of(file_name)
+    let name: str = match want_name {
+        .Some(chosen) => if chosen.len > 0u64 { chosen.clone() } else { name_from_stem(stem) },
+        .None => name_from_stem(stem),
+    }
+    let report: AssetReport = AssetReport {
+        path: path.clone(),
+        name: name.clone(),
+        target: "",
+        container: container_label(container),
+        lines: [],
+        failed: 0u64,
+        skipped: 0u64,
+        passed: false,
+    }
+    match container {
+        ContainerKind.Unsupported => {
+            record(mut report, CheckTag.Container, CheckState.Fail, "no pure-Blood decoder for this container; ship a .tar.gz, .tgz, .tar, .tar.zst or .zip asset")
+        },
+        ContainerKind.Binary => {
+            record(mut report, CheckTag.Container, CheckState.Pass, "a bare built binary")
+            check_binary_leak(mut report, name, bytes)
+            check_doc_leaks(mut report, name, [])
+            check_binary(mut report, name, stem, bytes, want_target, ceiling)
+        },
+        _ => match release_archive_entries(container, bytes) {
+            .Err(why) => record(mut report, CheckTag.Container, CheckState.Fail, "${why}"),
+            .Ok(entries) => {
+                record(mut report, CheckTag.Container, CheckState.Pass, "${entries.len()} entr(y/ies) in a ${container_label(container)} archive")
+                check_owner(mut report, entries.view_of(), container)
+                if name == "blood" && !(container is ContainerKind.Zip) {
+                    check_store(mut report, entries.view_of())
+                }
+                let picked: Vec<u64> = check_manifest(mut report, entries.view_of(), name, container)
+                check_version_stamp(mut report, name, stem, entries.view_of())
+                check_doc_leaks(mut report, name, entries.view_of())
+                // Pin one target across every executable in the archive (from CLI, filename, or
+                // the first inspected executable) so mixed-target archives cannot pass by letting
+                // each member infer its own target.
+                let pinned: TargetPick = resolve_declared_target(mut report, name, stem, want_target)
+                let container_ok: bool = true
+                if pinned is TargetPick.Known(target) {
+                    report.target = target.label()
+                    container_ok = check_container_target(mut report, container, target)
+                }
+                for index in picked.view_of() {
+                    let member_key: str = release_member_key(entries[index].path)
+                    let binary: [u8] = entries[index].data.view_of()
+                    check_binary_leak(mut report, member_key, binary)
+                    if !container_ok { continue }
+                    match pinned {
+                        TargetPick.Known(target) => check_binary_for_target(mut report, target, name, member_key, binary, ceiling),
+                        TargetPick.Invalid => (),
+                        TargetPick.Unknown => match infer_binary_target(mut report, name, binary) {
+                            .Some(target) => {
+                                pinned = TargetPick.Known(target)
+                                report.target = target.label()
+                                container_ok = check_container_target(mut report, container, target)
+                                if container_ok {
+                                    check_binary_for_target(mut report, target, name, member_key, binary, ceiling)
+                                }
+                            },
+                            .None => { pinned = TargetPick.Invalid },
+                        },
+                    }
+                }
+                if name == "blood" && !(container is ContainerKind.Zip) && container_ok && picked.len() > 0u64 {
+                    if pinned is TargetPick.Known(target) {
+                        check_store_shared_libs(mut report, entries.view_of(), target, ceiling)
+                    }
+                }
+            },
+        },
+    }
+    if strict && report.skipped > 0u64 {
+        record(mut report, CheckTag.Container, CheckState.Fail, "strict: ${report.skipped} check(s) were skipped")
+    }
+    report.passed = report.ship()
+    report
+}
+
+/// Whether `key`'s basename names a shared object (`*.so` or versioned `*.so.[0-9]*`), matching
+/// `tools/check-release-tarball.sh`'s `find` filter in lockstep.
+priv fn is_shared_lib_key(key: str) -> bool {
+    let .Some(base) = std.path.file_name_view_in(.Posix, key) else { return false }
+    if base.ends_with(".so") { return true }
+    let bb: [u8] = base
+    let pos: u64 = 0u64
+    while pos + 4u64 < bb.len {
+        if bb[pos] == '.' && bb[pos + 1u64] == 's' && bb[pos + 2u64] == 'o' && bb[pos + 3u64] == '.'
+            && std.text.is_ascii_digit(bb[pos + 4u64]) {
+            return true
+        }
+        pos += 1u64
+    }
+    false
+}
+
+/// Gates every bundled `std-store/**/*.so` and `std-store/**/*.so.[0-9]*` regular file in a Linux
+/// compiler tarball against the same leak, architecture, `DT_RELR`, numeric `--max-glibc`,
+/// `DT_NEEDED`, and (for `-baseline`) ISA rules as the shipped executables, without requiring the
+/// executable-only `x86-64-v3` note.
+priv fn check_store_shared_libs(mut report: AssetReport, entries: [ArchiveEntry], target: ReleaseTarget, ceiling: str) {
+    match target {
+        ReleaseTarget.LinuxX86_64 | ReleaseTarget.LinuxX86_64Baseline | ReleaseTarget.LinuxArm64 => (),
+        ReleaseTarget.MacosArm64 | ReleaseTarget.MacosX64 | ReleaseTarget.WindowsX86_64 | ReleaseTarget.WindowsArm64 => return,
+    }
+    for entry in entries {
+        if !(entry.kind is EntryKind.Regular) { continue }
+        let key: str = release_member_key(entry.path)
+        if key.starts_with("std-store/") && is_shared_lib_key(key) {
+            let data: [u8] = entry.data.view_of()
+            check_binary_leak(mut report, key, data)
+            check_elf(mut report, target, ElfRole.SharedLib, data, ceiling)
+        }
+    }
+}
+
+/// Runs the format checks for one binary against an already-resolved target.
+priv fn check_binary_for_target(mut report: AssetReport, target: ReleaseTarget, name: str, member: str, bytes: [u8], ceiling: str) {
+    match target {
+        ReleaseTarget.LinuxX86_64 | ReleaseTarget.LinuxX86_64Baseline | ReleaseTarget.LinuxArm64 => check_elf(mut report, target, ElfRole.Executable, bytes, ceiling),
+        ReleaseTarget.MacosArm64 | ReleaseTarget.MacosX64 => check_macho(mut report, target, bytes),
+        ReleaseTarget.WindowsX86_64 | ReleaseTarget.WindowsArm64 => check_pe(mut report, target, name, member, bytes),
+    }
+}
+
+/// Resolves the target and runs the format checks for one bare binary.
+priv fn check_binary(mut report: AssetReport, name: str, stem: str, bytes: [u8], want_target: Option<str>, ceiling: str) {
+    let resolved: Option<ReleaseTarget> = resolve_target(mut report, name, stem, want_target, bytes)
+    let Option.Some(target) = resolved else { return }
+    report.target = target.label()
+    check_binary_for_target(mut report, target, name, name, bytes, ceiling)
+}
+
+/// Every asset a command line names: a file is itself, a directory contributes its release
+/// archives in sorted order. A directory that cannot be listed adds its failure to `unlisted`
+/// instead of contributing nothing.
+priv fn expand_release_paths(paths: [str], mut unlisted: Vec<AssetReport>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for path in paths {
+        let kind: Option<std.sys.FileKind> = try {
+            .Some(std.sys.Fs.stat(path)?.kind)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let is_dir: bool = match kind {
+            .Some(found) => found is std.sys.FileKind.Dir,
+            .None => false,
+        }
+        if is_dir {
+            let listing: Result<Vec<std.sys.DirEntry>, str> = try {
+                .Ok(std.sys.Fs.list(path)?)
+            } catch {
+                std.sys.IoError { kind, .. } => .Err("cannot list ${path}: ${kind}"),
+            }
+            match listing {
+                .Ok(listed) => {
+                    let names: Vec<str> = []
+                    for entry in listed {
+                        match container_of(entry.name) {
+                            ContainerKind.Binary => (),
+                            _ => {
+                                names.push(std.path.join_in(std.path.host_flavor(), path, entry.name))
+                            },
+                        }
+                    }
+                    names.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+                    out.append_move(move names)
+                },
+                .Err(why) => unlisted.push(unreadable_asset(path, why)),
+            }
+        } else {
+            out.push(path.clone())
+        }
+    }
+    out
+}
+
+/// The report an unreadable path earns: one `[file]` failure and nothing else.
+priv fn unreadable_asset(path: str, why: str) -> AssetReport {
+    let file_name: str = host_leaf_name(path)
+    let report: AssetReport = AssetReport {
+        path: path.clone(),
+        name: name_from_stem(stem_of(file_name)),
+        target: "",
+        container: container_label(container_of(file_name)),
+        lines: [],
+        failed: 0u64,
+        skipped: 0u64,
+        passed: false,
+    }
+    record(mut report, CheckTag.File, CheckState.Fail, why)
+    report
+}
+
+/// The aligned verdict cell of one printed line.
+priv fn release_state_cell(state: CheckState) -> str {
+    match state {
+        CheckState.Pass => "ok   ",
+        CheckState.Fail => "FAIL ",
+        CheckState.Skip => "skip ",
+    }
+}
+
+/// The human gate log, in the shape `tools/check-release-tarball.sh` printed it.
+priv fn release_human(receipt: ReleaseCheckReceipt) -> str {
+    let out: str = ""
+    for report in receipt.reports {
+        let target: str = if report.target.len > 0u64 { report.target.clone() } else { "target?" }
+        out.push("\n${report.path}  (${report.name}, ${target}, ${report.container})\n")
+        let base: str = host_leaf_name(report.path)
+        for line in report.lines {
+            out.push("${release_state_cell(line.state)} ${base} [${line.tag.label()}] ${line.detail}\n")
+        }
+    }
+    out.push("\n")
+    if receipt.failed > 0u64 {
+        out.push("blood-dev release-check: FAILED: ${receipt.failed} failing check(s), ${receipt.skipped} skipped; do not upload\n")
+    } else {
+        out.push("blood-dev release-check: ok: ${receipt.assets} asset(s), ${receipt.skipped} check(s) skipped\n")
+    }
+    out
+}
+
+/// Writes one already-rendered block to standard output; a closed pipe is quiet, any other
+/// failure is reported on stderr and returns exit 2.
+priv fn release_emit(text: str) -> Option<u8> needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("blood-dev release-check: cannot write the receipt: ${kind}")
+            .Some(2u8)
+        },
+    }
+}
+
+/// Executes `bdev release-check <path>... [--strict] [--target T] [--name N] [--max-glibc V] [--aarch64-sysroot DIR] [--json]`.
+/// An invalid `--max-glibc` or `--aarch64-sysroot` exits 2 before any asset is read. After
+/// the pure checks, a `-baseline` or `arm64` Linux binary also boots under qemu (`check_cpu`).
+pub fn run_release_check(
+    paths: Vec<str>,
+    strict: bool,
+    target: Option<str>,
+    name: Option<str>,
+    max_glibc: Option<str>,
+    aarch64_sysroot: Option<str>,
+    fmt: OutputFormat,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let ceiling: str = match parse_glibc_ceiling(max_glibc ?? RELEASE_GLIBC_CEILING) {
+        .Ok(valid) => valid,
+        .Err(why) => {
+            std.sys.Stdio.eprintln("blood-dev release-check: ${why}")
+            return 2u8
+        },
+    }
+    let sysroot: str = match parse_aarch64_sysroot(aarch64_sysroot ?? RELEASE_AARCH64_SYSROOT) {
+        .Ok(valid) => valid,
+        .Err(why) => {
+            std.sys.Stdio.eprintln("blood-dev release-check: ${why}")
+            return 2u8
+        },
+    }
+    let unlisted: Vec<AssetReport> = []
+    let assets: Vec<str> = expand_release_paths(paths.view_of(), mut unlisted)
+    if assets.len() == 0u64 && unlisted.len() == 0u64 {
+        std.sys.Stdio.eprintln("blood-dev release-check: name at least one archive, a directory of archives, or a built binary")
+        return 2u8
+    }
+    let reports: Vec<AssetReport> = []
+    reports.append_move(move unlisted)
+    for asset in assets {
+        let read: Result<Vec<u8>, str> = try {
+            .Ok(std.sys.Fs.read(asset)?)
+        } catch {
+            std.sys.IoError { kind, path } => .Err("cannot read ${path}: ${kind}"),
+        }
+        match read {
+            .Ok(bytes) => {
+                let report: AssetReport = check_release_asset(asset, bytes.view_of(), name, target, strict, ceiling)
+                check_cpu(mut report, bytes.view_of(), strict, sysroot)
+                reports.push(report)
+            },
+            .Err(why) => reports.push(unreadable_asset(asset, why)),
+        }
+    }
+    let failed: u64 = 0u64
+    let skipped: u64 = 0u64
+    for report in reports.view_of() {
+        failed += report.failed
+        skipped += report.skipped
+    }
+    let gate: bool = failed == 0u64 && !(strict && skipped > 0u64)
+    let receipt: ReleaseCheckReceipt = ReleaseCheckReceipt {
+        strict: strict,
+        assets: reports.len(),
+        failed: failed,
+        skipped: skipped,
+        reports: reports,
+        gate: gate,
+    }
+    let code: u8 = if gate { 0u8 } else { 1u8 }
+    let emit_err: Option<u8> = match fmt {
+        OutputFormat.Json => release_emit("${std.json.encode_pretty(receipt)}\n"),
+        OutputFormat.Human => release_emit(release_human(receipt)),
+    }
+    emit_err ?? code
+}

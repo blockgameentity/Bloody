@@ -1,0 +1,255 @@
+/// System V AMD64 adapter for the shared native lowering pass.
+namespace compiler
+
+/// The six integer argument registers of `CAbi.SysV64`, in order.
+priv fn x64_arg_gpr(i: u64) -> Reg64 {
+    match i {
+        0 => Reg64.Rdi, 1 => Reg64.Rsi, 2 => Reg64.Rdx, 3 => Reg64.Rcx, 4 => Reg64.R8, _ => Reg64.R9,
+    }
+}
+
+/// The eight SSE argument registers of `CAbi.SysV64`, in order.
+priv fn x64_arg_xmm(i: u64) -> Xmm {
+    match i {
+        0 => Xmm.Xmm0, 1 => Xmm.Xmm1, 2 => Xmm.Xmm2, 3 => Xmm.Xmm3,
+        4 => Xmm.Xmm4, 5 => Xmm.Xmm5, 6 => Xmm.Xmm6, _ => Xmm.Xmm7,
+    }
+}
+
+fn G.x(g: G) -> Reg64 {
+    match g {
+        .Acc => .Rax, .Tmp => .R10, .Ptr => .R11, .Fp => .Rbp, .Sp => .Rsp
+        .A0 => .Rdi, .A1 => .Rsi, .A2 => .Rdx, .A3 => .Rcx, .A4 => .R8, .A5 => .R9
+    }
+}
+
+fn When.x(cond: When) -> Cond {
+    match cond {
+        .Eq => .E, .Ne => .Ne, .Lt => .L, .Le => .Le, .Gt => .G, .Ge => .Ge
+        .Lo | .Carry => .B, .Ls => .Be, .Hi => .A, .Hs => .Ae, .Overflow => .O
+    }
+}
+
+/// Loads `size` bytes (1, 2, 4 or 8) at `[base+disp]` into `dst`, zero-extending; the caller
+/// canonicalizes. Any other width is a contract violation, never an eight-byte load.
+priv fn x64_load_sized(mut a: X64Asm, dst: Reg64, base: Reg64, disp: i32, size: u64) requires size == 1 || size == 2 || size == 4 || size == 8 {
+    let m: Mem = mem_operand(base, disp)
+    match size {
+        8 => mov_r_mem(mut a, dst, m),
+        4 => begin_mem(mut a, Pfx.None, false, false, 0x8B, dst.code(), m),
+        2 => begin_mem(mut a, Pfx.None, false, true, 0xB7, dst.code(), m),
+        1 => begin_mem(mut a, Pfx.None, false, true, 0xB6, dst.code(), m),
+        _ => (), // unreachable: the contract above rejects every other width
+    }
+}
+
+/// Restores the canonical 64-bit form of `s` in `r`: `u8`/`u16`/`u32` zero-extended, `i8`/`i16`/
+/// `i32` sign-extended. A canonical narrow value makes every later 64-bit compare correct.
+priv fn x64_canon(mut a: X64Asm, r: Reg64, s: BirScalar) {
+    match s {
+        BirScalar.U8 => x64_and32_imm(mut a, r, 0x0000_00FF),
+        BirScalar.U16 => x64_and32_imm(mut a, r, 0x0000_FFFF),
+        BirScalar.U32 | BirScalar.F32 => x64_and32_imm(mut a, r, 0xFFFF_FFFF),
+        BirScalar.I8 => movsx8(mut a, r, r),
+        BirScalar.I16 => movsx16(mut a, r, r),
+        BirScalar.I32 => movsxd(mut a, r, r),
+        _ => (),
+    }
+}
+
+/// Whether `b` is a byte a linker symbol may hold, kept readable rather than hexed.
+priv fn x64_sym_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 46 || b == 36
+}
+
+/// The linker symbol of `name`: readable bytes kept, everything else an underscore, with the
+/// `blood$$` prefix that marks a compiler-emitted function.
+priv fn x64_sanitize(name: str) -> str {
+    if name.len == 0 { return x64_empty_symbol() }
+    let out: buf<u8> = std.buf.new()
+    // The dollar sigil starts an interpolation, so the prefix is pushed as bytes.
+    out.push_str("blood")
+    out.push(36u8)
+    out.push(36u8)
+    for i in 0..name.len {
+        let b: u8 = name.byte(i)
+        out.push(if x64_sym_byte(b) { b } else { 95 })
+    }
+    std.bytes.to_str(out.slice_u8(0, out.len())) ?? x64_empty_symbol()
+}
+
+/// The symbol of a definition with no name: `blood` and two dollars, as bytes.
+priv fn x64_empty_symbol() -> str {
+    let out: buf<u8> = std.buf.new()
+    out.push_str("blood")
+    out.push(36u8)
+    out.push(36u8)
+    out.push_str("fn")
+    std.bytes.to_str(out.slice_u8(0, out.len())) ?? "bloodfn"
+}
+
+/// Use the supplied linker symbol or derive the internal fastcc name.
+priv fn x64_symbol(m: BirModule, move supplied: Option<str>, def: u32) -> str {
+    if supplied is .Some(s) { return s }
+    let label = name_of(m, def) ?? "fn_${def}"
+    if label.starts_with("sym:") {
+        let at = (try std.text.rfind(label, ":")).ok() ?? 0
+        if at <= 4 { return x64_sanitize("fn_${def}") }
+        return x64_sanitize(label[(at + 1)..label.len()].clone())
+    }
+    x64_sanitize(label)
+}
+
+pub const X64_C_IMPORT: str = "C:"
+
+pub fn lower_dev_x64(move m: BirModule, def: u32, move syms: Vec<AsmSymbol>, move program: NativeProgram, on: LlvmTarget) -> ObjImage fails { NativeGap } {
+    x64_lower(move m, [def], move syms, .Some(program), on)?
+}
+
+priv fn x64_lower(move m: BirModule, defs: Vec<u32>, move syms: Vec<AsmSymbol>, move program: Option<NativeProgram>, on: LlvmTarget) -> ObjImage fails { NativeGap } {
+    if !(on is .X86_64Linux) { fail NativeGap.Target(.LinuxX64Only) }
+    native_image(m, defs, syms, on, program)?
+}
+
+priv fn x64_count_bits(mut a: X64Asm, bits: i32, op: BirUnaryOp) {
+    if op is .PopCount {
+        let loop_at = x64_label(mut a)
+        let done = x64_label(mut a)
+        xor_rr(mut a, .Rcx, .Rcx)
+        test_rr(mut a, .Rax, .Rax)
+        jcc(mut a, .E, done)
+        let _ = x64_bind(mut a, loop_at)
+        lea(mut a, .R10, mem_operand(.Rax, -1))
+        add_ri(mut a, .Rcx, 1)
+        and_rr(mut a, .Rax, .R10)
+        jcc(mut a, .Ne, loop_at)
+        let _ = x64_bind(mut a, done)
+        mov_rr(mut a, .Rax, .Rcx)
+    } else if op is .LeadingZeros {
+        // bsr is undefined for zero. Select -1 in that case: w-1-(-1)=w.
+        mov_ri(mut a, .R10, -1)
+        begin_rr(mut a, .None, true, true, 0xbd, 1, 0)
+        cmovcc(mut a, .E, .Rcx, .R10)
+        mov_ri(mut a, .Rax, bits - 1)
+        sub_rr(mut a, .Rax, .Rcx)
+    } else {
+        mov_ri(mut a, .R10, bits)
+        begin_rr(mut a, .None, true, true, 0xbc, 0, 0)
+        cmovcc(mut a, .E, .Rax, .R10)
+    }
+}
+
+/// An ordered `f64` comparison of `xmm0` against `xmm1` into `rax` as `0` or `1`: every form but
+/// `Ne` is false when the pair is unordered, which `PF` carries.
+priv fn x64_float_cmp(mut a: X64Asm, op: BirBinOp, single: bool) {
+    if single { begin_rr(mut a, .None, false, true, 0x2e, 0, 1) } else { ucomisd(mut a, .Xmm0, .Xmm1) }
+    let (c, c2) = match op {
+        BirBinOp.Eq => (Cond.E, Cond.Np),
+        BirBinOp.Ne => (Cond.Ne, Cond.P),
+        BirBinOp.Lt => (Cond.B, Cond.Np),
+        BirBinOp.Le => (Cond.Be, Cond.Np),
+        BirBinOp.Gt => (Cond.A, Cond.Np),
+        _ => (Cond.Ae, Cond.Np),
+    }
+    setcc(mut a, c, .Rax)
+    movzx8(mut a, .Rax, .Rax)
+    setcc(mut a, c2, .Rcx)
+    movzx8(mut a, .Rcx, .Rcx)
+    if op is BirBinOp.Ne { or_rr(mut a, .Rax, .Rcx) } else { and_rr(mut a, .Rax, .Rcx) }
+}
+
+/// Convert unsigned values with bit 63 set by shifting right with a sticky
+/// low bit, rounding once at the target precision, then doubling exactly.
+priv fn x64_from_int(mut a: X64Asm, dst: BirScalar, unsigned64: bool) {
+    let single = dst is .F32
+    let direct = x64_label(mut a)
+    let done = x64_label(mut a)
+    if unsigned64 {
+        test_rr(mut a, .Rax, .Rax)
+        jcc(mut a, .Ns, direct)
+        mov_rr(mut a, .Rcx, .Rax)
+        and_ri(mut a, .Rcx, 1)
+        shift_imm(mut a, .Shr, .Rax, 1)
+        or_rr(mut a, .Rax, .Rcx)
+        let prefix: Pfx = if single { .Rep } else { .Repne }
+        begin_rr(mut a, prefix, true, true, 0x2a, 0, 0)
+        begin_rr(mut a, prefix, false, true, 0x58, 0, 0)
+        jmp(mut a, done)
+    }
+    let _ = x64_bind(mut a, direct)
+    if single { begin_rr(mut a, .Rep, true, true, 0x2a, 0, 0) }
+    else { cvtsi2sd(mut a, .Xmm0, .Rax) }
+    let _ = x64_bind(mut a, done)
+}
+
+/// LLVM's fpto[su]i.sat maps NaN to zero. Test the exact powers of two
+/// bounding the permitted range, including 2^64. Widening f32 is exact.
+priv fn x64_to_int(mut a: X64Asm, bits: u64, signed: bool) {
+    let done = x64_label(mut a)
+    let limit = if signed { bits - 1 } else { bits }
+    xor_rr(mut a, .Rax, .Rax)
+    ucomisd(mut a, .Xmm0, .Xmm0)
+    jcc(mut a, .P, done)
+    if signed {
+        x64_double_limit(mut a, limit, true)
+        mov_ri64(mut a, .Rax, 0u64.wrapping_sub(1u64 << limit.to_u32()))
+    } else { x64_movq_xmm(mut a, .Xmm1, .Rax) }
+    ucomisd(mut a, .Xmm0, .Xmm1)
+    jcc(mut a, .Be, done)
+    x64_double_limit(mut a, limit, false)
+    mov_ri64(mut a, .Rax, if limit == 64 { std.u64.MAX } else { (1u64 << limit.to_u32()) - 1 })
+    ucomisd(mut a, .Xmm0, .Xmm1)
+    jcc(mut a, .Ae, done)
+    if limit == 64 {
+        let low = x64_label(mut a)
+        x64_double_limit(mut a, 63, false)
+        ucomisd(mut a, .Xmm0, .Xmm1)
+        jcc(mut a, .B, low)
+        subsd(mut a, .Xmm0, .Xmm1)
+        cvttsd2si(mut a, .Rax, .Xmm0)
+        mov_ri64(mut a, .R10, 0x8000_0000_0000_0000)
+        or_rr(mut a, .Rax, .R10)
+        jmp(mut a, done)
+        let _ = x64_bind(mut a, low)
+    }
+    cvttsd2si(mut a, .Rax, .Xmm0)
+    let _ = x64_bind(mut a, done)
+}
+
+priv fn x64_double_limit(mut a: X64Asm, power: u64, negative: bool) {
+    let exp = (1023 + power) << 52
+    let bits = if negative { exp | 0x8000_0000_0000_0000 } else { exp }
+    mov_ri64(mut a, .R10, bits)
+    x64_movq_xmm(mut a, .Xmm1, .R10)
+}
+
+priv fn x64_rotate(mut a: X64Asm, bits: u64, right: bool) {
+    let ext: u8 = if right { 1 } else { 0 }
+    let p: Pfx = if bits == 16 { .Opsize } else { .None }
+    let op: u8 = if bits == 8 { 0xd2 } else { 0xd3 }
+    begin_rr(mut a, p, bits == 64, false, op, ext, 0)
+}
+
+/// RDX enters with the operand. Return the old value (not the sum) in
+/// RAX. The CAS failure path reloads AL/AX/EAX/RAX from memory itself.
+priv fn x64_rmw(mut a: X64Asm, op: AtomRmwOp, n: u64) {
+    match op {
+        .Xchg | .Add | .Sub => {
+            if op is .Sub { neg(mut a, .Rdx) }
+            x64_locked(mut a, if op is .Xchg { .Exchange } else { .Add }, n)
+            mov_rr(mut a, .Rax, .Rdx)
+        }
+        .And | .Or | .Xor => {
+            let retry = x64_label(mut a)
+            mov_rr(mut a, .Rcx, .Rdx)
+            x64_load_sized(mut a, .Rax, .R11, 0, n)
+            let _ = x64_bind(mut a, retry)
+            mov_rr(mut a, .Rdx, .Rax)
+            if op is .And { and_rr(mut a, .Rdx, .Rcx) }
+            else if op is .Or { or_rr(mut a, .Rdx, .Rcx) }
+            else { xor_rr(mut a, .Rdx, .Rcx) }
+            x64_locked(mut a, .Compare, n)
+            jcc(mut a, .Ne, retry)
+        }
+    }
+}

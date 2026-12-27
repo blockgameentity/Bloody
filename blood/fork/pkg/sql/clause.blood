@@ -1,0 +1,364 @@
+/// Composable empty-eliding SQL clause combinators, comparison and null predicates, empty-safe
+/// `in_list`/`not_in_list`, typed `Dir`/`Nulls` ordering helpers, and the explicit
+/// `unsafe_raw` escape hatch (`namespace sql`).
+///
+/// Built on top of `pkg/sql/query.blood`'s dialect-neutral `Query` and `QueryBuilder` API plus its
+/// package-private builder hooks (`builder_mark_guard_start`, `builder_mark_guard_end`,
+/// `builder_mark_dynamic`, `dynamic_frag`) and private sizing/error fields (`Query.holes`,
+/// `Query.sql`, `QueryBuilder.err`, `QueryBuilder.sql`). Construction is infallible: deferred errors on any input `Query`, `Column`, or
+/// `ToVal` value are never silently elided, first-error semantics are preserved, and rendering via
+/// `Query.build` emits `?` for `Dialect.Sqlite` or `$1`, `$2`, ... for `Dialect.Postgres`.
+namespace sql;
+
+@inline
+priv fn propagate_err(q: Query) -> Query {
+    let b: QueryBuilder = begin(0u64, 0u64)
+    b.push_query(q)
+    b.finish()
+}
+
+@inline
+priv fn prefixed_clause(prefix: str, body: Query) -> Query {
+    if body.is_empty() { return frag("") }
+    if !body.is_ok() { return propagate_err(body) }
+    let b: QueryBuilder = begin(body.holes.len(), sat_add_u64(prefix.len(), body.sql.len()))
+    b.lit(prefix)
+    b.push_query(body)
+    b.finish()
+}
+
+/// Join non-empty parts with `sep` (and `(`...`)` around each when `wrap`) after `prefix`.
+/// Marks each delimiter boundary (every part when `wrap`, every non-final part when `!wrap`;
+/// `count == 1` and the final unwrapped part are not wrapped or followed by a delimiter and are
+/// left untouched) with private `QueryHole.GuardStart`/`GuardEnd` markers, so `Query.build` and
+/// `qb_push_query` check each boundary under the target `Dialect` after rendering placeholders
+/// and quoted identifiers. Lexical state is carried incrementally from the start of the rendered
+/// SQL, so outer quotes/comments and split tokens are preserved and an inner guard only terminates
+/// line comments opened at or inside its own scope: an unterminated trailing line comment gains a
+/// `"\n"` before `)` or `sep`; an unclosed literal or block comment fails with
+/// `Error.Syntax { at }` (0-based byte offset in the rendered SQL). `qb_push_query` scans and
+/// reports `Error.Syntax { at }` relative to the rendered fragment, and both line comments and
+/// unclosed literals/identifiers/dollar-quotes/block comments are gated by the guard depth that
+/// opened them.
+priv fn join_parts_prefixed(prefix: str, parts: [Query], sep: str, wrap: bool) -> Query {
+    let n: u64 = parts.len()
+    let count: u64 = 0u64
+    let first: u64 = 0u64
+    let total_holes: u64 = 0u64
+    let total_bytes: u64 = prefix.len()
+    for i in 0u64..n {
+        if parts[i].is_empty() { continue }
+        if !parts[i].is_ok() { return propagate_err(parts[i]) }
+        if count == 0u64 { first = i }
+        count += 1u64
+        total_holes = sat_add_u64(total_holes, parts[i].holes.len())
+        total_bytes = sat_add_u64(total_bytes, parts[i].sql.len())
+    }
+    if count == 0u64 { return frag("") }
+    if count == 1u64 {
+        let single: QueryBuilder = begin(total_holes, total_bytes)
+        if prefix.len() > 0u64 { single.lit(prefix) }
+        single.push_query(parts[first])
+        return single.finish()
+    }
+    let guard_pairs: u64 = if wrap { count } else { count - 1u64 }
+    total_holes = sat_add_u64(total_holes, if guard_pairs > U64_MAX / 2u64 { U64_MAX } else { guard_pairs * 2u64 })
+    let sl: u64 = sep.len()
+    if sl > 0u64 {
+        total_bytes = sat_add_u64(total_bytes, if count - 1u64 > U64_MAX / sl { U64_MAX } else { (count - 1u64) * sl })
+    }
+    if wrap {
+        total_bytes = sat_add_u64(total_bytes, if count > U64_MAX / 2u64 { U64_MAX } else { count * 2u64 })
+    }
+    let b: QueryBuilder = begin(total_holes, total_bytes)
+    if prefix.len() > 0u64 { b.lit(prefix) }
+    let written: u64 = 0u64
+    for i in first..n {
+        if parts[i].is_empty() { continue }
+        if written > 0u64 { b.lit(sep) }
+        let guard: bool = wrap || written + 1u64 < count
+        if wrap { b.lit("(") }
+        if guard { builder_mark_guard_start(mut b) }
+        b.push_query(parts[i])
+        if guard { builder_mark_guard_end(mut b) }
+        if wrap { b.lit(")") }
+        written += 1u64
+    }
+    b.finish()
+}
+
+@inline
+priv fn bin_op<C: Column, T: ToVal>(col: C, op: str, x: T) -> Query {
+    let b: QueryBuilder = begin(2u64, 0u64)
+    b.col(col)
+    if b.err is Option.None && b.sql.len() == 0u64 { b.sql = op.clone() } else { b.lit(op) }
+    b.push_to_val(x)
+    b.finish()
+}
+
+@inline
+priv fn suffix_op<C: Column>(col: C, suffix: str) -> Query {
+    let b: QueryBuilder = begin(1u64, 0u64)
+    b.col(col)
+    if b.err is Option.None && b.sql.len() == 0u64 { b.sql = suffix.clone() } else { b.lit(suffix) }
+    b.finish()
+}
+
+priv fn membership_op<C: Column, T: ToVal>(
+    col: C,
+    xs: [T],
+    op: str,
+    empty_sql: str,
+) -> Query {
+    let n: u64 = xs.len()
+    if n == 0u64 {
+        let cb: QueryBuilder = begin(0u64, 0u64)
+        cb.col(col)
+        let cq: Query = cb.finish()
+        if !cq.is_ok() { return cq }
+        return dynamic_frag(empty_sql)
+    }
+    let op_len: u64 = op.len()
+    let extra: u64 = if n <= (std.u64.MAX - op_len) / 2u64 {
+        op_len + n * 2u64
+    } else {
+        op_len
+    }
+    let b: QueryBuilder = begin(if n == U64_MAX { U64_MAX } else { n + 1u64 }, extra)
+    b.col(col)
+    b.lit(op)
+    b.lit("(")
+    for i in 0u64..n {
+        if i > 0u64 { b.lit(", ") }
+        b.push_to_val(xs[i])
+    }
+    b.lit(")")
+    builder_mark_dynamic(mut b)
+    b.finish()
+}
+
+/// Join non-empty `Query` fragments with `sep`, skipping entries where `Query.is_empty` is true.
+/// Returns an empty `Query` when `parts` is empty or every entry is empty.
+/// Propagates the first deferred error encountered (`Query.is_empty` is false on errored queries).
+/// At `build` time, each boundary before `sep` is checked under the
+/// rendering `Dialect`, appending `"\n"` after an unterminated line comment and failing with
+/// `Error.Syntax` on an unclosed literal or block comment.
+pub fn join_queries(parts: [Query], sep: str) -> Query {
+    join_parts_prefixed("", parts, sep, false)
+}
+
+/// Join non-empty predicate fragments with `" AND "`.
+/// Returns an empty `Query` when none are non-empty, returns a single non-empty entry without
+/// extra parentheses, and wraps each entry in `(...)` when two or more remain so inner `OR`
+/// predicates cannot be altered by operator precedence. Propagates the first deferred error.
+/// When two or more remain, each part's `)`/joiner boundary is dialect-checked at `build` time
+/// (newline-terminating trailing line comments and rejecting unclosed literals or block comments).
+pub fn and_all(parts: [Query]) -> Query {
+    join_parts_prefixed("", parts, " AND ", true)
+}
+
+/// Join non-empty predicate fragments with `" OR "`.
+/// Returns an empty `Query` when none are non-empty, returns a single non-empty entry without
+/// extra parentheses, and wraps each entry in `(...)` when two or more remain.
+/// Propagates the first deferred error.
+/// When two or more remain, each part's `)`/joiner boundary is dialect-checked at `build` time
+/// (newline-terminating trailing line comments and rejecting unclosed literals or block comments).
+pub fn or_all(parts: [Query]) -> Query {
+    join_parts_prefixed("", parts, " OR ", true)
+}
+
+/// Prefix `pred` with `"WHERE "`, or return an empty `Query` when `pred.is_empty()` is true.
+/// Propagates any deferred error on `pred`.
+@inline
+pub fn where_clause(pred: Query) -> Query {
+    prefixed_clause("WHERE ", pred)
+}
+
+/// Combine non-empty predicates with `and_all` and prefix with `"WHERE "`.
+/// Returns an empty `Query` when no predicates remain (never emits a bare `WHERE` or `1 = 1`).
+/// When two or more remain, each part's `)`/joiner boundary is dialect-checked at `build` time
+/// (newline-terminating trailing line comments and rejecting unclosed literals or block comments).
+@inline
+pub fn where_all(parts: [Query]) -> Query {
+    join_parts_prefixed("WHERE ", parts, " AND ", true)
+}
+
+/// Combine non-empty predicates with `or_all` and prefix with `"WHERE "`.
+/// Returns an empty `Query` when no predicates remain.
+/// When two or more remain, each part's `)`/joiner boundary is dialect-checked at `build` time
+/// (newline-terminating trailing line comments and rejecting unclosed literals or block comments).
+@inline
+pub fn where_any(parts: [Query]) -> Query {
+    join_parts_prefixed("WHERE ", parts, " OR ", true)
+}
+
+/// Join non-empty assignment fragments with `", "` and prefix with `"SET "` for dynamic `UPDATE`
+/// statements. Returns an empty `Query` when no assignments remain.
+/// When two or more remain, each boundary before `", "` is dialect-checked at `build` time
+/// (newline-terminating trailing line comments and rejecting unclosed literals or block comments).
+@inline
+pub fn set_all(parts: [Query]) -> Query {
+    join_parts_prefixed("SET ", parts, ", ", false)
+}
+
+/// Explicit opt-in for an optional clause: returns an empty `Query` when `val` is `Option.None`,
+/// or `f(value)` when `val` is `Option.Some`. Keeping omission explicit prevents a missing
+/// required filter (such as `tenant_id`) from being silently dropped.
+@inline
+pub fn opt<T>(val: Option<T>, f: |T| -> Query from { f }) -> Query {
+    match val {
+        Option.None => frag(""),
+        Option.Some { value } => f(value),
+    }
+}
+
+/// Build an equality predicate `col = ?` (or `$k` on Postgres) binding `x` via `ToVal`.
+/// Passing `Option.None` binds SQL `NULL`; use `is_null` for SQL `IS NULL` comparisons.
+@inline
+pub fn eq<C: Column, T: ToVal>(col: C, x: T) -> Query {
+    bin_op(col, " = ", x)
+}
+
+/// Build an inequality predicate `col <> ?` binding `x` via `ToVal`.
+/// Passing `Option.None` binds SQL `NULL`; use `is_not_null` for SQL `IS NOT NULL` comparisons.
+@inline
+pub fn ne<C: Column, T: ToVal>(col: C, x: T) -> Query {
+    bin_op(col, " <> ", x)
+}
+
+/// Build a less-than predicate `col < ?` binding `x` via `ToVal`.
+@inline
+pub fn lt<C: Column, T: ToVal>(col: C, x: T) -> Query {
+    bin_op(col, " < ", x)
+}
+
+/// Build a less-than-or-equal predicate `col <= ?` binding `x` via `ToVal`.
+@inline
+pub fn le<C: Column, T: ToVal>(col: C, x: T) -> Query {
+    bin_op(col, " <= ", x)
+}
+
+/// Build a greater-than predicate `col > ?` binding `x` via `ToVal`.
+@inline
+pub fn gt<C: Column, T: ToVal>(col: C, x: T) -> Query {
+    bin_op(col, " > ", x)
+}
+
+/// Build a greater-than-or-equal predicate `col >= ?` binding `x` via `ToVal`.
+@inline
+pub fn ge<C: Column, T: ToVal>(col: C, x: T) -> Query {
+    bin_op(col, " >= ", x)
+}
+
+/// Build a pattern predicate `col LIKE ?` binding `pat` as a text parameter.
+@inline
+pub fn like<C: Column>(col: C, pat: str) -> Query {
+    bin_op(col, " LIKE ", pat)
+}
+
+/// Build a `col IS NULL` predicate.
+@inline
+pub fn is_null<C: Column>(col: C) -> Query {
+    suffix_op(col, " IS NULL")
+}
+
+/// Build a `col IS NOT NULL` predicate.
+@inline
+pub fn is_not_null<C: Column>(col: C) -> Query {
+    suffix_op(col, " IS NOT NULL")
+}
+
+/// Build a column assignment `col = ?` for use inside `set_all`, binding `x` via `ToVal`.
+@inline
+pub fn assign<C: Column, T: ToVal>(col: C, x: T) -> Query {
+    bin_op(col, " = ", x)
+}
+
+/// Build a membership predicate `col IN (?, ...)` (or `$k` on Postgres) owning the `IN` operator.
+///
+/// Validates `col` first so a deferred error on `col` is always propagated even when `xs` is
+/// empty. When `col` is valid and `xs` is empty, emits `1 = 0` (always false) instead of invalid
+/// SQL `IN ()`. Follows standard SQL three-valued logic if any element encodes to `NULL`.
+/// Takes `[T]` explicitly so `Vec<u8>` passed to `eq` remains a single BLOB parameter. Treated as
+/// dynamic-shape so variable-length lists skip automatic prepared-statement caching unless
+/// `with_prepare(PrepareMode.Always)` is set.
+pub fn in_list<C: Column, T: ToVal>(col: C, xs: [T]) -> Query {
+    membership_op(col, xs, " IN ", "1 = 0")
+}
+
+/// Build a negated membership predicate `col NOT IN (?, ...)` (or `$k` on Postgres).
+///
+/// Validates `col` first so a deferred error on `col` is always propagated even when `xs` is
+/// empty. When `col` is valid and `xs` is empty, emits `1 = 1` (always true) instead of invalid
+/// `NOT IN ()` or `NOT IN (NULL)`. Follows standard SQL three-valued logic if any element encodes
+/// to `NULL`. Treated as dynamic-shape so variable-length lists skip automatic prepared-statement
+/// caching unless `with_prepare(PrepareMode.Always)` is set.
+pub fn not_in_list<C: Column, T: ToVal>(col: C, xs: [T]) -> Query {
+    membership_op(col, xs, " NOT IN ", "1 = 1")
+}
+
+/// Sort direction for `order` clauses.
+@derive(Copy, Eq, Show)
+pub enum Dir {
+    Asc,
+    Desc,
+}
+
+/// Placement of SQL `NULL` values for `order` clauses.
+/// Emitted explicitly so SQLite and PostgreSQL produce identical sort orders for `NULL` cells.
+@derive(Copy, Eq, Show)
+pub enum Nulls {
+    First,
+    Last,
+}
+
+/// Build an ordering item such as `col ASC NULLS FIRST` or `col DESC NULLS LAST`.
+/// Note: explicit `NULLS FIRST`/`NULLS LAST` targets SQLite 3.30+, PostgreSQL, and DuckDB and is
+/// not supported by MySQL.
+@inline
+pub fn order<C: Column>(col: C, dir: Dir, nulls: Nulls) -> Query {
+    let suffix: str = match dir {
+        Dir.Asc => match nulls {
+            Nulls.First => " ASC NULLS FIRST",
+            Nulls.Last => " ASC NULLS LAST",
+        },
+        Dir.Desc => match nulls {
+            Nulls.First => " DESC NULLS FIRST",
+            Nulls.Last => " DESC NULLS LAST",
+        },
+    }
+    suffix_op(col, suffix)
+}
+
+/// Build an ascending ordering item defaulting to explicit `NULLS LAST` for cross-dialect
+/// determinism (`order(col, Dir.Asc, Nulls.Last)`).
+@inline
+pub fn asc<C: Column>(col: C) -> Query {
+    order(col, Dir.Asc, Nulls.Last)
+}
+
+/// Build a descending ordering item defaulting to explicit `NULLS LAST` for cross-dialect
+/// determinism (`order(col, Dir.Desc, Nulls.Last)`).
+@inline
+pub fn desc<C: Column>(col: C) -> Query {
+    order(col, Dir.Desc, Nulls.Last)
+}
+
+/// Join non-empty ordering items with `", "` and prefix with `"ORDER BY "`.
+/// Returns an empty `Query` when no ordering items remain.
+/// When two or more remain, each boundary before `", "` is dialect-checked at `build` time
+/// (newline-terminating trailing line comments and rejecting unclosed literals or block comments).
+@inline
+pub fn order_by(parts: [Query]) -> Query {
+    join_parts_prefixed("ORDER BY ", parts, ", ", false)
+}
+
+/// Splice a verbatim SQL fragment `s` without parameter binding, escaping, or validation.
+///
+/// Only pass static literals or strings from a closed allowlist; never pass untrusted user input.
+/// Prefer `ident`, typed predicates, and `order` wherever possible. Treated as dynamic-shape so
+/// execution skips automatic prepared-statement caching unless `with_prepare(PrepareMode.Always)` is set.
+@inline
+pub fn unsafe_raw(s: str) -> Query {
+    dynamic_frag(s)
+}

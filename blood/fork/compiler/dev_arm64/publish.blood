@@ -1,0 +1,289 @@
+/// Publication is an atomic rename of a fresh inode. Even cold emits never
+/// truncate a path the kernel may have cached as signed executable text.
+///
+/// Cold emits (`emit_image` / `publish_objects`) and incremental patches
+/// (`patch_objects` / `clone_and_swap`) share one writer lock contract: an
+/// exclusive advisory flock opened with `.ReadWriteCreateNoFollow` inside a
+/// per-UID `0700` directory under `/tmp` on POSIX (`blood.dev.private_worker_dir`)
+/// or the SID-suffixed per-user `TEMP`/`TMP`/`TMPDIR` directory (`blood-dev-arm64-$sid`) on
+/// Windows created with an owner-only DACL via `blood.dev.ensure_private_dir`, and never
+/// unlinked so concurrent waiters cannot lock disjoint inodes. macOS uses one
+/// conservative per-UID shared lock (`image.patch.lock`) to cover APFS/HFS+
+/// case-folding, NFC/NFD normalization, and default-ignorable code points;
+/// Linux and Windows use per-path BLAKE3 locks over the resolved parent plus
+/// raw leaf (case-folded on Windows — see `image_lock_file_name`). No sibling
+/// `"$path.patch.lock"` is created beside the output, and on POSIX other local
+/// users cannot pre-create or hold the lock entry. Never nested; when a caller
+/// also holds `dev_lock`, always acquire `dev_lock` before the image lock. This
+/// serializes cooperative `dev_arm64` writers only; an uncooperative writer
+/// outside the lock can still replace `path` (APFS has no atomic inode-CAS
+/// rename), though `clone_and_swap` narrows that window with a final identity
+/// check right before rename.
+///
+/// Cached streams live in a disposable dev cache, while `.Dev` builds (and
+/// uncached emits when no stream is held) write directly to the caller's `-o`
+/// path; storing the lock in the per-user private directory ensures no sibling
+/// `.patch.lock` is created beside the output. Publication still omits `fsync`
+/// and directory sync on purpose: concurrent readers observe either the old or
+/// the new signed inode, and a crash triggers a cold rebuild.
+namespace blood.dev_arm64;
+
+priv fn sibling(path: str) -> str needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    "$path.$pid.$nonce.tmp"
+}
+
+/// Normalize `canonical` (resolved parent joined with raw leaf) before hashing
+/// on per-path lock targets. Linux (`fold_case = false`) preserves exact bytes;
+/// Windows (`fold_case = true`) applies simple 1:1 Unicode lowercase
+/// (`std.text.lower`) across the whole path (including drive letters), matching
+/// NTFS's 1:1 case-folding, normalization-sensitive semantics.
+fn image_lock_canonical_key(canonical: str, fold_case: bool) -> str {
+    if fold_case { std.text.lower(canonical) } else { canonical.clone() }
+}
+
+/// Choose the lock filename for `canonical` on `target_os` (`0` Linux,
+/// `1` macOS, `2` Windows).
+///
+/// On macOS, APFS/HFS+ applies full Unicode case-folding including non-ASCII to
+/// ASCII expansions (`ß` <-> `ss`, `K` <-> `k`, `ſ` <-> `s`), NFC/NFD
+/// normalization (`café` <-> `cafe` + U+0301), and ignores
+/// `Default_Ignorable_Code_Point`s (e.g. U+200B/U+FEFF). Rather than adding a
+/// CoreFoundation link dependency or duplicating APFS's Unicode tables, macOS
+/// uses a single conservative per-UID shared lock (`image.patch.lock`); it is
+/// held only briefly around `save_executable` + `stat` and `clone_and_swap`
+/// (never nested; always ordered after `dev_lock`).
+///
+/// Linux uses a per-path exact BLAKE3 lock (case-sensitive POSIX); Windows uses
+/// a per-path `std.text.lower` BLAKE3 lock (NTFS).
+fn image_lock_file_name(canonical: str, target_os: u8) -> str {
+    if target_os == 1u8 { return "image.patch.lock" }
+    let key_path = image_lock_canonical_key(canonical, target_os == 2u8)
+    let name = std.enc.hex_32(std.hash.blake3_derive_key("blood.dev.arm64.image-lock.v1", key_path))
+    "$name.patch.lock"
+}
+
+/// Resolve the raw trimmed Windows temp base from `TEMP`, `TMP`, and `TMPDIR` (in that order)
+/// via `std.os.temp_dir_base_in`; fails closed when none is set (the POSIX `"/tmp"` sentinel).
+/// Returns the base unvalidated: `image_lock_path` validates it via
+/// `blood.dev.ensure_windows_private_dir` before any SID lookup or verbatim conversion.
+priv fn windows_lock_base_in(temp: str, tmp: str, tmpdir: str) -> str fails { blood.dev.BackendFault } {
+    let flavor = std.path.PathFlavor.Windows
+    let first = std.os.temp_dir_base_in(flavor, "/tmp", temp.trim(), tmp.trim())
+    let base = if first != "/tmp" { first } else { std.os.temp_dir_base_in(flavor, "/tmp", tmpdir.trim(), "") }
+    if base == "/tmp" { fail io_fault("Windows temp directory not set") }
+    base
+}
+
+/// Read `name_lower` (ASCII lowercase) from `std.rt.env_at` case-insensitively.
+/// Uses `std.rt.env_at` (`shareable extern service std.rt.RtSys`) rather than
+/// `std.os.env` (`WinEnvRawSys` / `EnvRawSys`, both non-`shareable`) so
+/// `publish_objects` and `patch_objects` remain callable inside `fork` workers.
+priv fn lookup_rt_env_ci(name_lower: str) -> str {
+    let found = ""
+    loop (idx: u64 = 0u64) {
+        match std.rt.env_at(idx) {
+            .None => break
+            .Some(entry) => {
+                let n = entry.len()
+                let eq = std.text.find_byte_in(entry, 0u64, n, 61u8)
+                if eq == name_lower.len() && eq < n {
+                    let same = true
+                    for k in 0u64..eq {
+                        if std.text.ascii_lower(entry.byte(k)) != name_lower.byte(k) {
+                            same = false
+                            break
+                        }
+                    }
+                    if same { found = entry[(eq + 1u64)..n].clone() }
+                }
+                continue(idx + 1u64)
+            }
+        }
+    }
+    found
+}
+
+/// Resolve the lock file path for `path` (never a sibling `"$path.patch.lock"`).
+/// Validates `path` first (rejecting NUL bytes, empty/leafless paths, and
+/// unresolvable parents such as `ELOOP`/`NotDir`/`NotFound`, including missing
+/// or non-directory components before `..`). On Linux/macOS it lives in the
+/// per-UID `0700` directory under `/tmp` (`blood.dev.private_worker_dir`); on
+/// Windows it lives under the SID-suffixed `TEMP`/`TMP`/`TMPDIR` lock directory
+/// (`blood.dev.ensure_windows_private_dir` over `windows_lock_base_in`, which validates
+/// the base as fully-qualified with no `.`/`..` segments before the OS check, SID lookup,
+/// and verbatim conversion; it creates the directory via `blood.dev.ensure_private_dir`,
+/// which uses single-level `CreateDirectoryW` and so requires the parent `TEMP`/`TMP`/`TMPDIR`
+/// directory to already exist, unlike `Fs.make_dir_all`, matching `blood.dev.private_worker_dir`
+/// except that Windows reads `TEMP`/`TMP`/`TMPDIR` via `lookup_rt_env_ci` here while
+/// `blood.dev.private_worker_dir` reads
+/// `TEMP`/`LOCALAPPDATA` from the startup snapshot); other targets (e.g. WASM) fail
+/// closed. Only the parent directory is resolved via
+/// `std.sys.Fs.resolve` (mapping an empty parent to `"."` and keeping missing
+/// trailing components after the resolved prefix), while `leaf` stays raw with
+/// trailing slashes stripped so renaming over a symlink still locks the link
+/// entry rather than its target. macOS uses the single conservative shared
+/// `image.patch.lock` file; Linux and Windows hash the canonical key via
+/// `image_lock_file_name`.
+fn image_lock_path(path: str) -> str needs { std.os.Libc, std.sys.Fs } fails { blood.dev.BackendFault } {
+    if path.contains("\0") { fail io_fault("invalid lock path") }
+    let flavor = std.path.host_flavor()
+    let leaf = std.path.file_name_in(flavor, path) ?? fail io_fault("lock path $path")
+    let raw_parent = std.path.parent_in(flavor, path) ?? fail io_fault("lock path $path")
+    let parent = if raw_parent == "" { "." } else { raw_parent }
+    let resolved = std.sys.Fs.resolve(parent) ?? fail io_fault("resolve lock parent $parent")
+    let canonical = std.path.join_in(flavor, resolved, leaf)
+    let dir = if std.os.target_os() == 2u8 {
+        let base = windows_lock_base_in(
+            lookup_rt_env_ci("temp"),
+            lookup_rt_env_ci("tmp"),
+            lookup_rt_env_ci("tmpdir"),
+        )?
+        let win_dir = try {
+            blood.dev.ensure_windows_private_dir(base, "blood-dev-arm64")?
+        } catch {
+            blood.dev.Fallback { reason } => fail io_fault(reason)
+        }
+        win_dir
+    } else {
+        try { blood.dev.private_worker_dir("blood-dev-arm64")? } catch {
+            blood.dev.Fallback { reason } => fail io_fault(reason)
+        }
+    }
+    let file_name = image_lock_file_name(canonical, std.os.target_os())
+    std.path.join_in(flavor, dir, file_name)
+}
+
+/// Open `lock_path` without following symlinks, take an exclusive advisory
+/// flock, and wait up to `IMAGE_LOCK_WAIT_MS` (20 s) before failing with a
+/// timeout error. Factored out of `acquire_image_lock` so tests can exercise
+/// symlink rejection and timeout handling inside a private scratch directory
+/// without touching the shared macOS `image.patch.lock`.
+priv fn acquire_image_lock_at(
+    lock_path: str,
+) -> blood.host.Lock from {} needs { std.sys.Fs } fails { blood.dev.BackendFault } {
+    acquire_image_lock_bounded(lock_path, IMAGE_LOCK_WAIT_MS)?
+}
+
+priv const IMAGE_LOCK_WAIT_MS: u64 = 20_000u64
+
+/// Bounded exclusive advisory lock backing `acquire_image_lock_at` (and thus
+/// `acquire_image_lock`) via `blood.host.StageDir`: waits at most `timeout_ms`
+/// so a stuck peer cannot hang every cold emit or incremental patch forever.
+priv fn acquire_image_lock_bounded(
+    lock_path: str,
+    timeout_ms: u64,
+) -> blood.host.Lock from {} needs { std.sys.Fs } fails { blood.dev.BackendFault } {
+    let flavor = std.path.host_flavor()
+    let parent = std.path.parent_in(flavor, lock_path) ?? fail io_fault("open $lock_path")
+    let leaf = std.path.file_name_in(flavor, lock_path) ?? fail io_fault("open $lock_path")
+    let dir_path = if parent == "" { "." } else { parent }
+    // On Windows, `image_lock_path` enforces ACLs via `ensure_windows_private_dir` and `StageDir`
+    // uses the `Virtual` backing, where `.Private` fails closed with `.Unsupported`.
+    let ownership: blood.host.StageDir.Ownership =
+        if std.os.target() is .Windows { .Any } else { .Private }
+    let open_opts = blood.host.StageDir.OpenOptions { ownership }
+    let dir = try { blood.host.StageDir.open(dir_path, open_opts)? } catch {
+        blood.host.FsError { .. } => fail io_fault("open $lock_path"),
+    }
+    defer blood.host.StageDir.close(move dir)
+    let opts = blood.host.Lock.Options { ownership, mode: 0o600 }
+    let timeout = Option.Some(std.time.nanos(timeout_ms.saturating_mul(1_000_000u64)))
+    try { dir.lock(leaf, opts, timeout)? } catch {
+        blood.host.FsError { kind, .. } => match kind {
+            .TimedOut => fail io_fault("lock $lock_path timed out"),
+            .Io(_) => fail io_fault("lock $lock_path"),
+            _ => fail io_fault("open $lock_path"),
+        },
+    }
+}
+
+/// Acquire the exclusive advisory writer lock for `path` inside the per-UID
+/// `0700` private directory on POSIX (or per-user temp directory on Windows;
+/// see `image_lock_path`) to serialize cooperative cold emits and incremental
+/// patches. Never nested; ordered after `dev_lock` when both are held.
+priv fn acquire_image_lock(
+    path: str,
+) -> blood.host.Lock from {} needs { std.os.Libc, std.sys.Fs } fails { blood.dev.BackendFault } {
+    let lock_path = image_lock_path(path)?
+    let lock = acquire_image_lock_at(lock_path)?
+    move lock
+}
+
+priv fn publish(temp: str, path: str) needs { std.sys.Fs } fails { blood.dev.BackendFault } {
+    std.sys.Fs.rename(temp, path) ?? {
+        std.sys.Fs.remove(temp) ?? ()
+        fail io_fault("rename $temp to $path")
+    }
+}
+
+priv fn save_executable(path: str, bytes: [u8]) needs { std.sys.Fs, std.os.Libc } fails { blood.dev.BackendFault } {
+    let temp = sibling(path)
+    let fd = std.sys.Fs.open(temp, .CreateNew) ?? fail io_fault("create $temp")
+    let wrote = try { std.sys.Fs.write_all(fd, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    let chmod_ok = try { std.os.fchmod(fd.borrow().raw_fd(), 493u32)?; true } catch { std.os.Errno { .. } => false }
+    let closed = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote || !chmod_ok || !closed {
+        std.sys.Fs.remove(temp) ?? ()
+        fail io_fault("write or chmod $temp")
+    }
+    publish(temp, path)?
+}
+
+/// `lstat` `path` and require a regular file of exactly `expected_len` bytes, never
+/// following a final symbolic link. Fails closed with an `Io` fault naming `what`.
+priv fn lstat_regular_sized(path: str, expected_len: u64, what: str) -> std.sys.Stat needs { std.sys.Fs } fails { blood.dev.BackendFault } {
+    let st = std.sys.Fs.lstat(path) ?? fail io_fault("stat $what")
+    if !(st.kind is std.sys.FileKind.File) { fail io_fault("unexpected $what file kind") }
+    if st.len != expected_len { fail io_fault("$what size changed") }
+    st
+}
+
+/// Pin a private snapshot before dropping the patch stream lock. The next
+/// driver may immediately advance the shared path, even during this run.
+pub fn snapshot(img: Image, path: str) -> Image needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    provide { std.sys.SystemFs } {
+        let (fd, _) = open_verified_image(img, "open test image")?
+        let copied = false
+        let fallback = std.bytes.Bytes.new()
+        let read_res: Result<(), blood.dev.BackendFault> = try {
+            copied = std.os.clone_file_fd_to_path(fd, path) ?? false
+            if !copied {
+                // A user-provided TMPDIR can be on a different volume; read from the same verified fd.
+                loop {
+                    let n = std.sys.Fs.read_some(fd, mut fallback) ?? fail io_fault("read test image")
+                    if fallback.len() > img.mach.size { fail io_fault("test image size changed") }
+                    if n == 0u64 { break }
+                }
+                if fallback.len() != img.mach.size { fail io_fault("test image size changed") }
+            }
+            // Re-check identity on the same fd to catch in-place modification or truncation during copy.
+            let fst2 = std.sys.Fs.stat_fd(fd) ?? fail io_fault("stat ${img.path}")
+            check_stat_identity(fst2, img)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        let closed = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+        match read_res {
+            .Err(e) => {
+                if copied { let _ = try std.sys.Fs.remove(path) }
+                fail e
+            }
+            .Ok(_) => ()
+        }
+        if !closed {
+            if copied { let _ = try std.sys.Fs.remove(path) }
+            fail io_fault("close test image")
+        }
+        if !copied {
+            save_executable(path, fallback.view_of())?
+        }
+        let st = match (try lstat_regular_sized(path, img.mach.size, "snapshot")) {
+            .Ok(st) => st,
+            .Err(e) => {
+                if copied { let _ = try std.sys.Fs.remove(path) }
+                fail e
+            },
+        }
+        Image { path: path.clone(), inode: st.inode, modified: st.modified.ns, ..img.clone() }
+    }
+}

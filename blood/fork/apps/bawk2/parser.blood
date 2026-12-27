@@ -1,0 +1,1293 @@
+/// Layer 4 dependencies (`std`, `defs`, `utf`, `syntax`, `regex_ere`).
+/// Strictly iterative POSIX.1-2024 Issue 8 AWK parser with explicit Pratt expression stack
+/// (`Vec<PrattFrame>`, cap `MAX_PARSE_DEPTH`) and explicit statement-control stack
+/// (`Vec<StmtFrame>`, cap `MAX_PARSE_DEPTH`). Zero native recursion, zero `try_call_chain`.
+namespace bawk2;
+
+// Precedence tags stored in `ProgramAst.expr_prec` (cleared by `Group`).
+priv const PREC_ASSIGN: u8 = 1u8;
+priv const PREC_TERNARY: u8 = 2u8;
+priv const PREC_OR: u8 = 3u8;
+priv const PREC_AND: u8 = 4u8;
+priv const PREC_IN: u8 = 5u8;
+priv const PREC_MATCH: u8 = 6u8;
+priv const PREC_REL: u8 = 7u8;
+priv const PREC_PIPE_GET: u8 = 8u8;
+priv const PREC_CAT: u8 = 9u8;
+priv const PREC_ADD: u8 = 10u8;
+priv const PREC_MUL: u8 = 11u8;
+priv const PREC_UNARY: u8 = 12u8;
+priv const PREC_POW: u8 = 13u8;
+priv const PREC_INCR: u8 = 14u8;
+priv const PREC_FIELD: u8 = 15u8;
+priv const PREC_ATOM: u8 = 16u8;
+
+// Pratt binding powers (see the grammar rules in `INTERFACE.md`).
+priv const BP_ASSIGN_L: u8 = 2u8;
+priv const BP_ASSIGN_R: u8 = 1u8;
+priv const BP_TERN_L: u8 = 4u8;
+priv const BP_TERN_R: u8 = 3u8;
+priv const BP_OR_L: u8 = 6u8;
+priv const BP_OR_R: u8 = 7u8;
+priv const BP_AND_L: u8 = 8u8;
+priv const BP_AND_R: u8 = 9u8;
+priv const BP_IN_L: u8 = 10u8;
+priv const BP_MATCH_L: u8 = 12u8;
+priv const BP_MATCH_R: u8 = 13u8;
+priv const BP_REL_L: u8 = 14u8;
+priv const BP_REL_R: u8 = 15u8;
+priv const BP_PIPE_GET_L: u8 = 16u8;
+priv const BP_CAT_L: u8 = 18u8;
+priv const BP_CAT_R: u8 = 19u8;
+priv const BP_ADD_L: u8 = 20u8;
+priv const BP_ADD_R: u8 = 21u8;
+priv const BP_MUL_L: u8 = 22u8;
+priv const BP_MUL_R: u8 = 23u8;
+priv const BP_UNARY_R: u8 = 24u8;
+priv const BP_POW_L: u8 = 26u8;
+priv const BP_POW_R: u8 = 25u8;
+priv const BP_POST_INC_L: u8 = 29u8;
+// Above `BP_POST_INC_L`: the operand is a bare lvalue, so `++b ++c` is `(++b) (++c)`.
+priv const BP_PRE_INC_R: u8 = 30
+priv const BP_FIELD_R: u8 = 30u8;
+
+@derive(Copy, std.Eq)
+priv enum BlockCtx { Begin, Rule, End, Func }
+
+@derive(Copy, std.Eq)
+priv enum StmtPlace { Normal, ForHeader }
+
+priv enum CallKind {
+    Builtin { func: BuiltinFn },
+    User { name: str },
+}
+
+priv enum PrattFrame {
+    Unary { op: UnOp, line: u32, outer_bp: u8, outer_ctx: ExprCtx },
+    PreIncr { kind: IncrKind, line: u32, outer_bp: u8, outer_ctx: ExprCtx },
+    Field { line: u32, outer_bp: u8, outer_ctx: ExprCtx },
+    Binary { op: BinOp, prec: u8, lhs: ExprId, line: u32, rhs_assign: bool, outer_bp: u8, outer_ctx: ExprCtx },
+    Rel { op: RelOp, lhs: ExprId, line: u32, rhs_assign: bool, outer_bp: u8, outer_ctx: ExprCtx },
+    Assign { op: AssignOp, target: ExprId, line: u32, outer_bp: u8, outer_ctx: ExprCtx },
+    TernaryThen { cond: ExprId, line: u32, outer_bp: u8, outer_ctx: ExprCtx },
+    TernaryElse { cond: ExprId, then_e: ExprId, line: u32, rhs_assign: bool, outer_bp: u8, outer_ctx: ExprCtx },
+    Paren { line: u32, items: Vec<ExprId>, outer_bp: u8, outer_ctx: ExprCtx },
+    Index { arr_name: str, line: u32, keys: Vec<ExprId>, outer_bp: u8, outer_ctx: ExprCtx },
+    Call { kind: CallKind, line: u32, args: Vec<ExprId>, outer_bp: u8, outer_ctx: ExprCtx },
+    GetlineField { line: u32, pipe_src: Option<ExprId>, outer_bp: u8, outer_ctx: ExprCtx },
+    GetlineIndex { arr_name: str, line: u32, pipe_src: Option<ExprId>, keys: Vec<ExprId>, outer_bp: u8, outer_ctx: ExprCtx },
+    GetlineSrc { target: Option<ExprId>, line: u32, outer_bp: u8, outer_ctx: ExprCtx },
+}
+
+priv enum StmtFrame {
+    Block { line: u32, stmts: Vec<StmtId> },
+    IfThen { line: u32, cond: ExprId },
+    IfElse { line: u32, cond: ExprId, then_s: StmtId },
+    WhileBody { line: u32, cond: ExprId },
+    DoBody { line: u32 },
+    ForBody { line: u32, init: Option<StmtId>, cond: Option<ExprId>, post: Option<StmtId> },
+    ForInBody { line: u32, var_name: str, arr_name: str },
+}
+
+priv struct Parser {
+    lx: Lexer,
+    cur: Token,
+    ast: ProgramAst,
+    safe_mode: bool,
+    ctx: BlockCtx,
+    loop_depth: u64,
+}
+
+// ============================================================================
+// Public Entry Points
+// ============================================================================
+
+/// Parses raw AWK source bytes with explicit `-safe` sandbox enforcement at parse time.
+/// Rejects `system(...)`, `print`/`printf` `>`/`>>`/`|`, `cmd | getline`, and `getline < file`
+/// with `ParseError { safe: true }` on every AST path.
+pub fn parse_program_safe(
+    move src: std.bytes.Bytes,
+    posix_mode: bool,
+    enc: Encoding,
+    safe_mode: bool,
+) -> ProgramAst fails { ParseError } {
+    let lx: Lexer = Lexer.new(move src, posix_mode, enc)
+    let first: Token = lx.next_token()?
+    let p: Parser = Parser {
+        lx: move lx,
+        cur: move first,
+        ast: ProgramAst.new(posix_mode, enc),
+        safe_mode,
+        ctx: BlockCtx.Rule,
+        loop_depth: 0u64,
+    }
+    p.parse_top_level()?
+    p.ast
+}
+
+// ============================================================================
+// Stack & Token Helpers
+// ============================================================================
+
+priv fn push_pratt(mut frames: Vec<PrattFrame>, move frame: PrattFrame, line: u32) fails { ParseError } {
+    if frames.len() >= MAX_PARSE_DEPTH {
+        fail ParseError { line, msg: "expression nesting exceeds limit" }
+    }
+    frames.push(move frame)
+}
+
+priv fn pop_pratt(mut frames: Vec<PrattFrame>) -> Option<PrattFrame> {
+    try { .Some(frames.pop()?) } catch { NotFound { .. } => .None }
+}
+
+priv fn push_stmt_frame(mut frames: Vec<StmtFrame>, move frame: StmtFrame, line: u32) fails { ParseError } {
+    if frames.len() >= MAX_PARSE_DEPTH {
+        fail ParseError { line, msg: "statement nesting exceeds limit" }
+    }
+    frames.push(move frame)
+}
+
+priv fn pop_stmt_frame(mut frames: Vec<StmtFrame>) -> Option<StmtFrame> {
+    try { .Some(frames.pop()?) } catch { NotFound { .. } => .None }
+}
+
+@inline
+priv fn is_special_or_builtin_arr(name: str) -> bool {
+    classify_special_var(name) is .Some(_) || name == "ARGV" || name == "ENVIRON"
+}
+
+@inline
+priv fn is_plain_ident(tok: Token) -> bool {
+    tok.kind is TokKind.Ident && classify_builtin_name(tok.text) is .None
+}
+
+@inline
+priv fn is_lvalue_expr(ast: ProgramAst, id: ExprId) -> bool {
+    match ast.exprs[id.raw.to_u64()] {
+        .Var { .. } | .Field { .. } | .Index { .. } => true,
+        _ => false,
+    }
+}
+
+@inline
+priv fn is_raw_regex(ast: ProgramAst, id: ExprId) -> bool {
+    ast.exprs[id.raw.to_u64()] is .RegexLit { .. }
+}
+
+@inline
+priv fn has_rel_root(ast: ProgramAst, id: ExprId) -> bool {
+    ast.exprs[id.raw.to_u64()] is .Rel { .. }
+}
+
+@inline
+priv fn can_start_concat(k: TokKind) -> bool {
+    match k {
+        .Number | .String | .Ident | .FuncCallIdent | .Dollar | .LParen | .Bang
+        | .PlusPlus | .MinusMinus | .KwGetline => true,
+        _ => false,
+    }
+}
+
+@inline
+priv fn assign_op_of(k: TokKind) -> Option<AssignOp> {
+    match k {
+        .Assign => .Some(AssignOp.Set),
+        .PlusEq => .Some(AssignOp.Add),
+        .MinusEq => .Some(AssignOp.Sub),
+        .StarEq => .Some(AssignOp.Mul),
+        .SlashEq => .Some(AssignOp.Div),
+        .PercentEq => .Some(AssignOp.Mod),
+        .CaretEq => .Some(AssignOp.Pow),
+        _ => .None,
+    }
+}
+
+@inline
+priv fn rel_op_of(k: TokKind, ctx: ExprCtx, posix_mode: bool) -> Option<RelOp> {
+    let in_print: bool = ctx is ExprCtx.PrintArg
+    if in_print && posix_mode { return .None }
+    match k {
+        .EqEq => .Some(RelOp.Eq),
+        .BangEq => .Some(RelOp.Ne),
+        .Lt => .Some(RelOp.Lt),
+        .Le => .Some(RelOp.Le),
+        .Ge => .Some(RelOp.Ge),
+        .Gt => if in_print { .None } else { .Some(RelOp.Gt) },
+        _ => .None,
+    }
+}
+
+@inline
+priv fn mul_op_of(k: TokKind) -> Option<BinOp> {
+    match k {
+        .Star => .Some(BinOp.Mul),
+        .Slash => .Some(BinOp.Div),
+        .Percent => .Some(BinOp.Mod),
+        _ => .None,
+    }
+}
+
+@inline
+priv fn add_op_of(k: TokKind) -> Option<BinOp> {
+    match k {
+        .Plus => .Some(BinOp.Add),
+        .Minus => .Some(BinOp.Sub),
+        _ => .None,
+    }
+}
+
+@inline
+priv fn frame_allows_rhs_assign(frames: Vec<PrattFrame>) -> bool {
+    if frames.len() == 0u64 { return false }
+    match frames[frames.len() - 1u64] {
+        .Binary { rhs_assign, .. } => rhs_assign,
+        .Rel { rhs_assign, .. } => rhs_assign,
+        .TernaryElse { rhs_assign, .. } => rhs_assign,
+        _ => false,
+    }
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token fails { ParseError } {
+    let next: Token = p.lx.next_token()?
+    std.mem.replace(mut p.cur, move next)
+}
+
+priv fn Parser.peek_kind(mut p: Parser) -> TokKind fails { ParseError } {
+    let saved_pos: u64 = p.lx.pos
+    let saved_line: u32 = p.lx.line
+    let nxt: Token = p.lx.next_token()?
+    p.lx.pos = saved_pos
+    p.lx.line = saved_line
+    nxt.kind
+}
+
+priv fn Parser.skip_newlines(mut p: Parser) fails { ParseError } {
+    while p.cur.kind is TokKind.Newline { let _ = p.advance()? }
+}
+
+priv fn Parser.skip_seps(mut p: Parser) fails { ParseError } {
+    while p.cur.kind is TokKind.Newline || p.cur.kind is TokKind.Semi { let _ = p.advance()? }
+}
+
+priv fn Parser.expect(mut p: Parser, want: TokKind, what: str) -> Token fails { ParseError } {
+    if p.cur.kind == want { return p.advance()? }
+    fail ParseError { line: p.cur.line, msg: "syntax error: expected $what" }
+}
+
+priv fn Parser.expect_array_ident(mut p: Parser, msg: str) -> str fails { ParseError } {
+    if !is_plain_ident(p.cur) { fail ParseError { line: p.cur.line, msg: msg.clone() } }
+    let tok: Token = p.advance()?
+    tok.text
+}
+
+@inline
+priv fn Parser.is_stmt_end(p: Parser) -> bool {
+    p.cur.kind is TokKind.Newline || p.cur.kind is TokKind.Semi
+        || p.cur.kind is TokKind.RBrace || p.cur.kind is TokKind.Eof
+}
+
+@inline
+priv fn Parser.is_print_arg_end(p: Parser, in_for_header: bool) -> bool {
+    p.is_stmt_end() || (in_for_header && p.cur.kind is TokKind.RParen)
+        || p.cur.kind is TokKind.Gt || p.cur.kind is TokKind.GtGt || p.cur.kind is TokKind.Pipe
+}
+
+priv fn Parser.consume_stmt_term(mut p: Parser) fails { ParseError } {
+    if p.cur.kind is TokKind.Newline || p.cur.kind is TokKind.Semi {
+        let _ = p.advance()?
+        p.skip_newlines()?
+        return
+    }
+    if p.cur.kind is TokKind.RBrace || p.cur.kind is TokKind.Eof { return }
+    if p.cur.kind is TokKind.RParen { fail ParseError { line: p.cur.line, msg: "syntax error: extra ')'" } }
+    fail ParseError { line: p.cur.line, msg: "syntax error: expected statement terminator" }
+}
+
+priv fn Parser.promote_regex(mut p: Parser, id: ExprId) -> ExprId {
+    if !is_raw_regex(p.ast, id) { return id }
+    let line: u32 = p.ast.expr_lines[id.raw.to_u64()]
+    let zero: ExprId = p.ast.push_expr(ExprNode.NumLit { val: 0.0 }, line, PREC_ATOM)
+    let rec: ExprId = p.ast.push_expr(ExprNode.Field { expr: zero }, line, PREC_FIELD)
+    p.ast.push_expr(ExprNode.Binary { op: BinOp.Match, lhs: rec, rhs: id }, line, PREC_MATCH)
+}
+
+/// Scans `/ere/` at `p.cur.start` (handles both `Slash` and `SlashEq`) and validates with
+/// the active `p.ast.enc` and `p.ast.posix_mode`.
+priv fn Parser.parse_slash_regex(mut p: Parser) -> ExprId fails { ParseError } {
+    let slash_start: u64 = p.cur.start
+    let line: u32 = p.cur.line
+    let pat: std.bytes.Bytes = p.lx.scan_regex_from(slash_start, line)?
+    try {
+        let _ = compile_ere(pat.view_of(), p.ast.enc, p.ast.posix_mode, false)?
+    } catch {
+        RegexError.Invalid { msg } => fail ParseError { line, msg },
+        RegexError.TooDeep => fail ParseError { line, msg: "regular expression nesting too deep" },
+        RegexError.BudgetExceeded => fail ParseError { line, msg: "regular expression exceeds budget" },
+    }
+    p.cur = p.lx.next_token()?
+    p.ast.push_expr(ExprNode.RegexLit { pat: move pat }, line, PREC_ATOM)
+}
+
+// ============================================================================
+// Unified Builtin & Call Validation (Single Gate, Zero Bypasses)
+// ============================================================================
+
+priv fn Parser.normalize_call_arg(mut p: Parser, kind: CallKind, idx: u64, id: ExprId) -> ExprId fails { ParseError } {
+    match kind {
+        .Builtin { func } => {
+            if func is BuiltinFn.Index && idx == 1u64 && is_raw_regex(p.ast, id) {
+                fail ParseError { line: p.ast.expr_lines[id.raw.to_u64()], msg: "index() doesn't permit regular expressions" }
+            }
+            let keep: bool = (idx == 0u64 && (func is BuiltinFn.Sub || func is BuiltinFn.Gsub))
+                || (idx == 1u64 && func is BuiltinFn.Match)
+                || (idx == 2u64 && func is BuiltinFn.Split)
+            if keep { id } else { p.promote_regex(id) }
+        },
+        .User { .. } => p.promote_regex(id),
+    }
+}
+
+priv fn Parser.build_builtin_call(mut p: Parser, func: BuiltinFn, move args: Vec<ExprId>, line: u32) -> ExprId fails { ParseError } {
+    if func is BuiltinFn.System && p.safe_mode {
+        fail ParseError { line, msg: "system is unsafe", safe: true }
+    }
+    let n: u64 = args.len()
+    match func {
+        .Rand => if n != 0u64 { fail ParseError { line, msg: "function rand takes no arguments" } },
+        .Length => if n > 1u64 { fail ParseError { line, msg: "function length has too many arguments" } },
+        .Srand | .Fflush => if n > 1u64 { fail ParseError { line, msg: "builtin function takes at most 1 argument" } },
+        .Cos | .Sin | .Exp | .Log | .Sqrt | .Int | .Tolower | .Toupper | .System | .Close => {
+            if n != 1u64 { fail ParseError { line, msg: "builtin function expects 1 argument" } }
+        },
+        .Atan2 | .Index | .Match => {
+            if n != 2u64 { fail ParseError { line, msg: "builtin function expects 2 arguments" } }
+        },
+        .Substr => if n < 2u64 || n > 3u64 { fail ParseError { line, msg: "substr expects 2 or 3 arguments" } },
+        .Split => {
+            if n < 2u64 || n > 3u64 { fail ParseError { line, msg: "split expects 2 or 3 arguments" } }
+            if !(p.ast.exprs[args[1].raw.to_u64()] is .Var { .. }) {
+                fail ParseError { line, msg: "syntax error: second argument of split must be an array name" }
+            }
+        },
+        .Sub | .Gsub => {
+            if n < 2u64 || n > 3u64 { fail ParseError { line, msg: "sub/gsub expects 2 or 3 arguments" } }
+            if n == 3u64 && !is_lvalue_expr(p.ast, args[2]) {
+                fail ParseError { line, msg: "syntax error: third argument of sub/gsub must be an lvalue" }
+            }
+        },
+        .Sprintf => if n < 1u64 { fail ParseError { line, msg: "sprintf requires at least 1 argument" } },
+    }
+    p.ast.push_expr(ExprNode.Builtin { func, args: move args }, line, PREC_ATOM)
+}
+
+priv fn Parser.finish_call(mut p: Parser, move kind: CallKind, move args: Vec<ExprId>, line: u32) -> ExprId fails { ParseError } {
+    match move kind {
+        .Builtin { func } => p.build_builtin_call(func, move args, line)?,
+        .User { name } => p.ast.push_expr(ExprNode.Call { name, args: move args }, line, PREC_ATOM),
+    }
+}
+
+// ============================================================================
+// Top-Level Rules & Function Definitions
+// ============================================================================
+
+priv fn Parser.parse_rule_action(mut p: Parser, err_msg: str) -> Option<StmtId> fails { ParseError } {
+    if p.cur.kind is TokKind.LBrace { return .Some(p.parse_stmt_root(true)?) }
+    if p.cur.kind is TokKind.Newline || p.cur.kind is TokKind.Semi || p.cur.kind is TokKind.Eof { return .None }
+    fail ParseError { line: p.cur.line, msg: err_msg.clone() }
+}
+
+priv fn Parser.parse_top_level(mut p: Parser) fails { ParseError } {
+    p.skip_seps()?
+    while !(p.cur.kind is TokKind.Eof) {
+        let line: u32 = p.cur.line
+        if p.cur.kind is TokKind.KwBegin {
+            let _ = p.advance()?
+            p.skip_newlines()?
+            if !(p.cur.kind is TokKind.LBrace) { fail ParseError { line: p.cur.line, msg: "expected '{' after BEGIN" } }
+            p.ctx = BlockCtx.Begin
+            let body: StmtId = p.parse_stmt_root(true)?
+            p.ctx = BlockCtx.Rule
+            p.ast.begins.push(body)
+        } else if p.cur.kind is TokKind.KwEnd {
+            let _ = p.advance()?
+            p.skip_newlines()?
+            if !(p.cur.kind is TokKind.LBrace) { fail ParseError { line: p.cur.line, msg: "expected '{' after END" } }
+            p.ctx = BlockCtx.End
+            let body: StmtId = p.parse_stmt_root(true)?
+            p.ctx = BlockCtx.Rule
+            p.ast.ends.push(body)
+        } else if p.cur.kind is TokKind.KwFunction {
+            p.parse_func_def()?
+        } else if p.cur.kind is TokKind.LBrace {
+            p.ctx = BlockCtx.Rule
+            let body: StmtId = p.parse_stmt_root(true)?
+            p.ast.rules.push(RuleAst { pat: RulePattern.Always, action: .Some(body), line })
+        } else {
+            p.ctx = BlockCtx.Rule
+            let pat1: ExprId = p.parse_expr(0u8, ExprCtx.Full)?
+            if p.cur.kind is TokKind.Comma {
+                let _ = p.advance()?
+                p.skip_newlines()?
+                let pat2: ExprId = p.parse_expr(0u8, ExprCtx.Full)?
+                let action: Option<StmtId> = p.parse_rule_action("syntax error in range rule")?
+                p.ast.rules.push(RuleAst { pat: RulePattern.Range { start: pat1, end: pat2 }, action, line })
+            } else {
+                let action: Option<StmtId> = p.parse_rule_action("syntax error after pattern")?
+                p.ast.rules.push(RuleAst { pat: RulePattern.Single { pat: pat1 }, action, line })
+            }
+        }
+        p.skip_seps()?
+    }
+}
+
+priv fn Parser.parse_func_def(mut p: Parser) fails { ParseError } {
+    let kw_tok: Token = p.advance()?
+    let kw_line: u32 = kw_tok.line
+    let fname: str = if p.cur.kind is TokKind.Ident || p.cur.kind is TokKind.FuncCallIdent {
+        let t: Token = p.advance()?
+        t.text
+    } else {
+        fail ParseError { line: kw_line, msg: "syntax error: expected function name" }
+    }
+    if classify_builtin_name(fname) is .Some(_) {
+        fail ParseError { line: kw_line, msg: "syntax error: can't redefine builtin '$fname'" }
+    }
+    if is_special_or_builtin_arr(fname) {
+        fail ParseError { line: kw_line, msg: "syntax error: function name '$fname' collides with special variable" }
+    }
+    for fi in 0..p.ast.funcs.len() {
+        if p.ast.funcs[fi].name == fname {
+            fail ParseError { line: kw_line, msg: "can't define function '$fname' more than once" }
+        }
+    }
+    let _ = p.expect(TokKind.LParen, "'('")?
+    p.skip_newlines()?
+    let params: Vec<ParamMeta> = []
+    if !(p.cur.kind is TokKind.RParen) {
+        loop {
+            if !(p.cur.kind is TokKind.Ident) {
+                fail ParseError { line: p.cur.line, msg: "syntax error in parameter list of '$fname'" }
+            }
+            let ptok: Token = p.advance()?
+            let pline: u32 = ptok.line
+            let pname: str = ptok.text
+            if pname == fname {
+                fail ParseError { line: pline, msg: "'$fname' is both function name and parameter name" }
+            }
+            if is_special_or_builtin_arr(pname) {
+                fail ParseError { line: pline, msg: "function '$fname': cannot use special variable '$pname' as parameter" }
+            }
+            if classify_builtin_name(pname) is .Some(_) {
+                fail ParseError { line: pline, msg: "function '$fname': cannot use builtin '$pname' as parameter" }
+            }
+            for pi in 0..params.len() {
+                if params[pi].name == pname {
+                    fail ParseError { line: pline, msg: "function '$fname': duplicate argument '$pname'" }
+                }
+            }
+            if params.len() >= MAX_PARSE_DEPTH {
+                fail ParseError { line: pline, msg: "function '$fname': parameter count exceeds limit" }
+            }
+            params.push(ParamMeta { name: pname, kind: SymKind.Unknown, is_unused: false })
+            p.skip_newlines()?
+            if p.cur.kind is TokKind.Comma {
+                let _ = p.advance()?
+                p.skip_newlines()?
+            } else {
+                break
+            }
+        }
+    }
+    let _ = p.expect(TokKind.RParen, "')'")?
+    p.skip_newlines()?
+    if !(p.cur.kind is TokKind.LBrace) {
+        fail ParseError { line: p.cur.line, msg: "expected '{' for function body of '$fname'" }
+    }
+    let prev_ctx: BlockCtx = p.ctx
+    p.ctx = BlockCtx.Func
+    let body: StmtId = p.parse_stmt_root(true)?
+    p.ctx = prev_ctx
+    p.ast.funcs.push(FnAst { name: fname, params: move params, body, line: kw_line })
+}
+
+// ============================================================================
+// Iterative Statement Parser (`Vec<StmtFrame>`)
+// ============================================================================
+
+priv fn Parser.parse_paren_cond(mut p: Parser) -> ExprId fails { ParseError } {
+    let _ = p.expect(TokKind.LParen, "'('")?
+    p.skip_newlines()?
+    let cond: ExprId = p.parse_expr(0u8, ExprCtx.Full)?
+    p.skip_newlines()?
+    let _ = p.expect(TokKind.RParen, "')'")?
+    cond
+}
+
+priv fn Parser.require_record_ctx(p: Parser, line: u32) fails { ParseError } {
+    match p.ctx {
+        .Begin => fail ParseError { line, msg: "illegal next or nextfile from BEGIN" },
+        .End => fail ParseError { line, msg: "illegal next or nextfile from END" },
+        .Rule | .Func => (),
+    }
+}
+
+priv fn Parser.parse_stmt_root(mut p: Parser, require_brace: bool) -> StmtId fails { ParseError } {
+    let frames: Vec<StmtFrame> = []
+    let want_stmt: bool = true
+    let cur_stmt: StmtId = StmtId { raw: 0u32 }
+
+    loop {
+        if want_stmt {
+            p.skip_newlines()?
+            let line: u32 = p.cur.line
+            if require_brace && frames.len() == 0u64 && !(p.cur.kind is TokKind.LBrace) {
+                fail ParseError { line, msg: "syntax error: expected '{'" }
+            }
+            match p.cur.kind {
+                .LBrace => {
+                    let _ = p.advance()?
+                    p.skip_newlines()?
+                    if p.cur.kind is TokKind.RBrace {
+                        let _ = p.advance()?
+                        cur_stmt = p.ast.push_stmt(StmtNode.Block { stmts: [] }, line)
+                        want_stmt = false
+                    } else {
+                        push_stmt_frame(mut frames, StmtFrame.Block { line, stmts: [] }, line)?
+                        want_stmt = true
+                    }
+                },
+                .Semi => {
+                    let _ = p.advance()?
+                    cur_stmt = p.ast.push_stmt(StmtNode.Empty, line)
+                    want_stmt = false
+                },
+                .KwIf => {
+                    let _ = p.advance()?
+                    let cond: ExprId = p.parse_paren_cond()?
+                    push_stmt_frame(mut frames, StmtFrame.IfThen { line, cond }, line)?
+                    want_stmt = true
+                },
+                .KwWhile => {
+                    let _ = p.advance()?
+                    let cond: ExprId = p.parse_paren_cond()?
+                    p.loop_depth += 1u64
+                    push_stmt_frame(mut frames, StmtFrame.WhileBody { line, cond }, line)?
+                    want_stmt = true
+                },
+                .KwDo => {
+                    let _ = p.advance()?
+                    p.loop_depth += 1u64
+                    push_stmt_frame(mut frames, StmtFrame.DoBody { line }, line)?
+                    want_stmt = true
+                },
+                .KwFor => {
+                    let frame: StmtFrame = p.parse_for_header(line)?
+                    p.loop_depth += 1u64
+                    push_stmt_frame(mut frames, move frame, line)?
+                    want_stmt = true
+                },
+                .KwBreak => {
+                    let _ = p.advance()?
+                    if p.loop_depth == 0 { fail ParseError { line, msg: "break illegal outside of loops" } }
+                    p.consume_stmt_term()?
+                    cur_stmt = p.ast.push_stmt(StmtNode.Break, line)
+                    want_stmt = false
+                },
+                .KwContinue => {
+                    let _ = p.advance()?
+                    if p.loop_depth == 0 { fail ParseError { line, msg: "continue illegal outside of loops" } }
+                    p.consume_stmt_term()?
+                    cur_stmt = p.ast.push_stmt(StmtNode.Continue, line)
+                    want_stmt = false
+                },
+                .KwNext => {
+                    let _ = p.advance()?
+                    p.require_record_ctx(line)?
+                    p.consume_stmt_term()?
+                    cur_stmt = p.ast.push_stmt(StmtNode.Next, line)
+                    want_stmt = false
+                },
+                .KwNextfile => {
+                    let _ = p.advance()?
+                    p.require_record_ctx(line)?
+                    p.consume_stmt_term()?
+                    cur_stmt = p.ast.push_stmt(StmtNode.Nextfile, line)
+                    want_stmt = false
+                },
+                .KwExit => {
+                    let _ = p.advance()?
+                    let code: Option<ExprId> = if p.is_stmt_end() { .None } else { .Some(p.parse_expr(0u8, ExprCtx.Full)?) }
+                    p.consume_stmt_term()?
+                    cur_stmt = p.ast.push_stmt(StmtNode.Exit { code }, line)
+                    want_stmt = false
+                },
+                .KwReturn => {
+                    let _ = p.advance()?
+                    if !(p.ctx is BlockCtx.Func) { fail ParseError { line, msg: "return not in function" } }
+                    let val: Option<ExprId> = if p.is_stmt_end() { .None } else { .Some(p.parse_expr(0u8, ExprCtx.Full)?) }
+                    p.consume_stmt_term()?
+                    cur_stmt = p.ast.push_stmt(StmtNode.Return { val }, line)
+                    want_stmt = false
+                },
+                .KwFunction => fail ParseError { line, msg: "illegal nested function" },
+                .KwBegin | .KwEnd => fail ParseError { line, msg: "syntax error: illegal BEGIN/END inside block" },
+                .RBrace => fail ParseError { line, msg: "syntax error: unexpected '}'" },
+                .Eof => fail ParseError { line, msg: "syntax error: unexpected end of input" },
+                _ => {
+                    cur_stmt = p.parse_simple_stmt(StmtPlace.Normal)?
+                    p.consume_stmt_term()?
+                    want_stmt = false
+                },
+            }
+            continue
+        }
+
+        let .Some(frame) = pop_stmt_frame(mut frames) else { return cur_stmt }
+        match move frame {
+            .Block { line, stmts } => {
+                stmts.push(cur_stmt)
+                p.skip_newlines()?
+                if p.cur.kind is TokKind.RBrace {
+                    let _ = p.advance()?
+                    cur_stmt = p.ast.push_stmt(StmtNode.Block { stmts: move stmts }, line)
+                } else if p.cur.kind is TokKind.Eof {
+                    fail ParseError { line, msg: "syntax error: unterminated '{'" }
+                } else {
+                    frames.push(StmtFrame.Block { line, stmts: move stmts })
+                    want_stmt = true
+                }
+            },
+            .IfThen { line, cond } => {
+                p.skip_seps()?
+                if p.cur.kind is TokKind.KwElse {
+                    let _ = p.advance()?
+                    frames.push(StmtFrame.IfElse { line, cond, then_s: cur_stmt })
+                    want_stmt = true
+                } else {
+                    cur_stmt = p.ast.push_stmt(StmtNode.If { cond, then_s: cur_stmt, else_s: .None }, line)
+                }
+            },
+            .IfElse { line, cond, then_s } => {
+                cur_stmt = p.ast.push_stmt(StmtNode.If { cond, then_s, else_s: .Some(cur_stmt) }, line)
+            },
+            .WhileBody { line, cond } => {
+                p.loop_depth -= 1u64
+                cur_stmt = p.ast.push_stmt(StmtNode.While { cond, body: cur_stmt }, line)
+            },
+            .DoBody { line } => {
+                p.loop_depth -= 1u64
+                p.skip_seps()?
+                let _ = p.expect(TokKind.KwWhile, "'while'")?
+                let cond: ExprId = p.parse_paren_cond()?
+                p.consume_stmt_term()?
+                cur_stmt = p.ast.push_stmt(StmtNode.DoWhile { body: cur_stmt, cond }, line)
+            },
+            .ForBody { line, init, cond, post } => {
+                p.loop_depth -= 1u64
+                cur_stmt = p.ast.push_stmt(StmtNode.For { init, cond, post, body: cur_stmt }, line)
+            },
+            .ForInBody { line, var_name, arr_name } => {
+                p.loop_depth -= 1u64
+                cur_stmt = p.ast.push_stmt(StmtNode.ForIn { var_name, arr_name, body: cur_stmt }, line)
+            },
+        }
+    }
+}
+
+priv fn Parser.parse_for_header(mut p: Parser, line: u32) -> StmtFrame fails { ParseError } {
+    let _ = p.advance()? // `for`
+    let _ = p.expect(TokKind.LParen, "'('")?
+    p.skip_newlines()?
+    if is_plain_ident(p.cur) {
+        let saved_pos: u64 = p.lx.pos
+        let saved_line: u32 = p.lx.line
+        let n1: Token = p.lx.next_token()?
+        if n1.kind is TokKind.KwIn {
+            let n2: Token = p.lx.next_token()?
+            let n3: Token = p.lx.next_token()?
+            while n3.kind is TokKind.Newline { n3 = p.lx.next_token()? }
+            if is_plain_ident(n2) && n3.kind is TokKind.RParen {
+                let var_name: str = p.cur.text.clone()
+                let arr_name: str = n2.text
+                p.cur = p.lx.next_token()?
+                return StmtFrame.ForInBody { line, var_name, arr_name }
+            }
+        }
+        p.lx.pos = saved_pos
+        p.lx.line = saved_line
+    }
+    let init: Option<StmtId> = if p.cur.kind is TokKind.Semi { .None } else { .Some(p.parse_simple_stmt(StmtPlace.ForHeader)?) }
+    let _ = p.expect(TokKind.Semi, "';'")?
+    p.skip_newlines()?
+    let cond: Option<ExprId> = if p.cur.kind is TokKind.Semi { .None } else { .Some(p.parse_expr(0u8, ExprCtx.Full)?) }
+    let _ = p.expect(TokKind.Semi, "';'")?
+    p.skip_newlines()?
+    let post: Option<StmtId> = if p.cur.kind is TokKind.RParen { .None } else { .Some(p.parse_simple_stmt(StmtPlace.ForHeader)?) }
+    p.skip_newlines()?
+    let _ = p.expect(TokKind.RParen, "')'")?
+    StmtFrame.ForBody { line, init, cond, post }
+}
+
+priv fn Parser.parse_simple_stmt(mut p: Parser, place: StmtPlace) -> StmtId fails { ParseError } {
+    let line: u32 = p.cur.line
+    if p.cur.kind is TokKind.KwDelete {
+        let _ = p.advance()?
+        let arr_name: str = p.expect_array_ident("syntax error: expected array name after delete")?
+        if p.cur.kind is TokKind.LBracket {
+            let bline: u32 = p.cur.line
+            let _ = p.advance()?
+            p.skip_newlines()?
+            if p.cur.kind is TokKind.RBracket { fail ParseError { line: bline, msg: "syntax error: empty subscript in delete" } }
+            let keys: Vec<ExprId> = []
+            loop {
+                keys.push(p.parse_expr(0u8, ExprCtx.Full)?)
+                p.skip_newlines()?
+                if p.cur.kind is TokKind.Comma { let _ = p.advance()?; p.skip_newlines()? } else { break }
+            }
+            let _ = p.expect(TokKind.RBracket, "']'")?
+            return p.ast.push_stmt(StmtNode.DeleteElem { arr_name, keys: move keys }, line)
+        }
+        return p.ast.push_stmt(StmtNode.DeleteAll { arr_name }, line)
+    }
+    if p.cur.kind is TokKind.KwPrint || p.cur.kind is TokKind.KwPrintf {
+        let is_printf: bool = p.cur.kind is TokKind.KwPrintf
+        let _ = p.advance()?
+        return p.parse_print_stmt(is_printf, line, place)?
+    }
+    // Standalone expressions (including string literals) are valid `StmtNode.Expr`.
+    let expr: ExprId = p.parse_expr(0u8, ExprCtx.Full)?
+    p.ast.push_stmt(StmtNode.Expr { expr }, line)
+}
+
+priv fn Parser.parse_print_tail(mut p: Parser, mut args: Vec<ExprId>, mut has_rel: bool) fails { ParseError } {
+    while p.cur.kind is TokKind.Comma {
+        let _ = p.advance()?
+        p.skip_newlines()?
+        let arg: ExprId = p.parse_expr(0u8, ExprCtx.PrintArg)?
+        if has_rel_root(p.ast, arg) { has_rel = true }
+        args.push(arg)
+    }
+}
+
+/// Parses `print` / `printf` argument lists and optional output redirection (`>`, `>>`, `|`).
+priv fn Parser.parse_print_stmt(mut p: Parser, is_printf: bool, line: u32, place: StmtPlace) -> StmtId fails { ParseError } {
+    let in_for_header: bool = place is StmtPlace.ForHeader
+    let args: Vec<ExprId> = []
+    let unparen_rel: bool = false
+
+    if p.is_print_arg_end(in_for_header) {
+        if is_printf { fail ParseError { line, msg: "syntax error: printf requires a format string" } }
+    } else if p.cur.kind is TokKind.LParen {
+        let lp_line: u32 = p.cur.line
+        let _ = p.advance()?
+        p.skip_newlines()?
+        if p.cur.kind is TokKind.RParen { fail ParseError { line: lp_line, msg: "syntax error: empty argument list" } }
+        let first_inner: ExprId = p.parse_expr(0u8, ExprCtx.Full)?
+        p.skip_newlines()?
+        if p.cur.kind is TokKind.Comma {
+            let items: Vec<ExprId> = [first_inner]
+            while p.cur.kind is TokKind.Comma {
+                let _ = p.advance()?
+                p.skip_newlines()?
+                items.push(p.parse_expr(0u8, ExprCtx.Full)?)
+                p.skip_newlines()?
+            }
+            let _ = p.expect(TokKind.RParen, "')'")?
+            if p.cur.kind is TokKind.KwIn {
+                let _ = p.advance()?
+                let arr_name: str = p.expect_array_ident("syntax error: expected array name after 'in'")?
+                let seed: ExprId = p.ast.push_expr(ExprNode.InArray { keys: move items, arr_name }, lp_line, PREC_IN)
+                let full_first: ExprId = p.parse_expr_from(seed, 0u8, ExprCtx.PrintArg)?
+                if has_rel_root(p.ast, full_first) { unparen_rel = true }
+                args.push(full_first)
+                p.parse_print_tail(mut args, mut unparen_rel)?
+            } else {
+                args = move items
+            }
+        } else {
+            let _ = p.expect(TokKind.RParen, "')'")?
+            let grouped: ExprId = p.ast.push_expr(ExprNode.Group { expr: first_inner }, lp_line, PREC_ATOM)
+            if p.is_print_arg_end(in_for_header) {
+                args.push(grouped)
+            } else if p.cur.kind is TokKind.Comma {
+                args.push(grouped)
+                p.parse_print_tail(mut args, mut unparen_rel)?
+            } else {
+                let full_first: ExprId = p.parse_expr_from(grouped, 0u8, ExprCtx.PrintArg)?
+                if has_rel_root(p.ast, full_first) { unparen_rel = true }
+                args.push(full_first)
+                p.parse_print_tail(mut args, mut unparen_rel)?
+            }
+        }
+    } else {
+        let first_arg: ExprId = p.parse_expr(0u8, ExprCtx.PrintArg)?
+        if has_rel_root(p.ast, first_arg) { unparen_rel = true }
+        args.push(first_arg)
+        p.parse_print_tail(mut args, mut unparen_rel)?
+    }
+
+    if unparen_rel && (p.cur.kind is TokKind.Gt || p.cur.kind is TokKind.GtGt) {
+        fail ParseError { line: p.cur.line, msg: "comparison before print redirection requires parentheses" }
+    }
+
+    let redir: RedirKind = RedirKind.None
+    let target: Option<ExprId> = .None
+    if p.cur.kind is TokKind.Gt {
+        if p.safe_mode { fail ParseError { line: p.cur.line, msg: "print > is unsafe", safe: true } }
+        let _ = p.advance()?
+        redir = RedirKind.Trunc
+        target = .Some(p.parse_expr(0u8, ExprCtx.Full)?)
+    } else if p.cur.kind is TokKind.GtGt {
+        if p.safe_mode { fail ParseError { line: p.cur.line, msg: "print >> is unsafe", safe: true } }
+        let _ = p.advance()?
+        redir = RedirKind.Append
+        target = .Some(p.parse_expr(0u8, ExprCtx.Full)?)
+    } else if p.cur.kind is TokKind.Pipe {
+        if p.safe_mode { fail ParseError { line: p.cur.line, msg: "print | is unsafe", safe: true } }
+        let _ = p.advance()?
+        redir = RedirKind.Pipe
+        target = .Some(p.parse_expr(0u8, ExprCtx.Full)?)
+    }
+    p.ast.push_stmt(StmtNode.Print { is_printf, args: move args, redir, target }, line)
+}
+
+// ============================================================================
+// Iterative Pratt Expression Parser (`Vec<PrattFrame>`)
+// ============================================================================
+
+priv fn Parser.parse_expr(mut p: Parser, min_bp: u8, ctx: ExprCtx) -> ExprId fails { ParseError } {
+    p.parse_expr_engine(.None, min_bp, ctx)?
+}
+
+priv fn Parser.parse_expr_from(mut p: Parser, seed: ExprId, min_bp: u8, ctx: ExprCtx) -> ExprId fails { ParseError } {
+    p.parse_expr_engine(.Some(seed), min_bp, ctx)?
+}
+
+priv fn Parser.finish_getline_target(
+    mut p: Parser, mut frames: Vec<PrattFrame>, line: u32,
+    target: Option<ExprId>, pipe_src: Option<ExprId>,
+    min_bp: u8, ctx: ExprCtx, mut out_expr: ExprId,
+) -> Option<(u8, ExprCtx)> fails { ParseError } {
+    if pipe_src is .Some(cmd) {
+        out_expr = p.ast.push_expr(ExprNode.Getline { target, source: .Some(cmd), is_pipe: true }, line, PREC_PIPE_GET)
+        return .None
+    }
+    if p.cur.kind is TokKind.Lt {
+        if p.safe_mode { fail ParseError { line: p.cur.line, msg: "getline < file is unsafe", safe: true } }
+        let _ = p.advance()?
+        push_pratt(mut frames, PrattFrame.GetlineSrc { target, line, outer_bp: min_bp, outer_ctx: ctx }, line)?
+        return .Some((BP_CAT_L, ctx))
+    }
+    out_expr = p.ast.push_expr(ExprNode.Getline { target, source: .None, is_pipe: false }, line, PREC_ATOM);
+    .None
+}
+
+priv fn Parser.begin_getline_tail(
+    mut p: Parser, mut frames: Vec<PrattFrame>, line: u32,
+    pipe_src: Option<ExprId>, min_bp: u8, ctx: ExprCtx, mut out_expr: ExprId,
+) -> Option<(u8, ExprCtx)> fails { ParseError } {
+    if p.cur.kind is TokKind.Dollar {
+        let _ = p.advance()?
+        push_pratt(mut frames, PrattFrame.GetlineField { line, pipe_src, outer_bp: min_bp, outer_ctx: ctx }, line)?
+        return .Some((BP_FIELD_R, ctx))
+    }
+    if is_plain_ident(p.cur) {
+        let vtok: Token = p.advance()?
+        let vline: u32 = vtok.line
+        let vname: str = vtok.text
+        if p.cur.kind is TokKind.LBracket {
+            let bline: u32 = p.cur.line
+            let _ = p.advance()?
+            p.skip_newlines()?
+            if p.cur.kind is TokKind.RBracket { fail ParseError { line: bline, msg: "syntax error: empty subscript in getline" } }
+            push_pratt(
+                mut frames,
+                PrattFrame.GetlineIndex { arr_name: vname, line, pipe_src, keys: [], outer_bp: min_bp, outer_ctx: ctx },
+                line,
+            )?
+            return .Some((0u8, ExprCtx.Full))
+        }
+        let target: ExprId = p.ast.push_expr(ExprNode.Var { name: vname }, vline, PREC_ATOM)
+        return p.finish_getline_target(mut frames, line, .Some(target), pipe_src, min_bp, ctx, mut out_expr)?
+    }
+    p.finish_getline_target(mut frames, line, .None, pipe_src, min_bp, ctx, mut out_expr)?
+}
+
+priv fn Parser.begin_call(
+    mut p: Parser, mut frames: Vec<PrattFrame>, move kind: CallKind,
+    line: u32, min_bp: u8, ctx: ExprCtx, mut out_expr: ExprId,
+) -> bool fails { ParseError } {
+    let _ = p.advance()? // consume `(`
+    p.skip_newlines()?
+    if p.cur.kind is TokKind.RParen {
+        let _ = p.advance()?
+        out_expr = p.finish_call(move kind, [], line)?
+        return false
+    }
+    push_pratt(mut frames, PrattFrame.Call { kind: move kind, line, args: [], outer_bp: min_bp, outer_ctx: ctx }, line)?
+    true
+}
+
+priv fn Parser.push_bin(
+    mut p: Parser, mut frames: Vec<PrattFrame>, op: BinOp, prec: u8,
+    cur_expr: ExprId, line: u32, rhs_assign: bool, outer_bp: u8, outer_ctx: ExprCtx,
+) fails { ParseError } {
+    let lhs: ExprId = p.promote_regex(cur_expr)
+    push_pratt(mut frames, PrattFrame.Binary { op, prec, lhs, line, rhs_assign, outer_bp, outer_ctx }, line)?
+}
+
+priv fn Parser.parse_expr_engine(mut p: Parser, seed: Option<ExprId>, init_bp: u8, init_ctx: ExprCtx) -> ExprId fails { ParseError } {
+    let frames: Vec<PrattFrame> = []
+    let min_bp: u8 = init_bp
+    let ctx: ExprCtx = init_ctx
+    let cur_expr: ExprId = match seed { .Some(id) => id, .None => ExprId { raw: 0u32 } }
+    let want_prefix: bool = seed is .None
+
+    loop {
+        if want_prefix {
+            let line: u32 = p.cur.line
+            match p.cur.kind {
+                .Number => {
+                    let tok: Token = p.advance()?
+                    cur_expr = p.ast.push_expr(ExprNode.NumLit { val: tok.num }, line, PREC_ATOM)
+                    want_prefix = false
+                },
+                .String => {
+                    let tok: Token = p.advance()?
+                    cur_expr = p.ast.push_expr(ExprNode.StrLit { bytes: move tok.raw }, line, PREC_ATOM)
+                    want_prefix = false
+                },
+                .Slash | .SlashEq => {
+                    cur_expr = p.parse_slash_regex()?
+                    want_prefix = false
+                },
+                .FuncCallIdent => {
+                    let tok: Token = p.advance()?
+                    let name: str = tok.text
+                    let kind: CallKind = match classify_builtin_name(name) {
+                        .Some(bfn) => CallKind.Builtin { func: bfn },
+                        .None => CallKind.User { name },
+                    }
+                    if p.begin_call(mut frames, move kind, line, min_bp, ctx, mut cur_expr)? {
+                        min_bp = 0u8; ctx = ExprCtx.Full; want_prefix = true
+                    } else {
+                        want_prefix = false
+                    }
+                },
+                .Ident => {
+                    let tok: Token = p.advance()?
+                    let name: str = tok.text
+                    match classify_builtin_name(name) {
+                        .Some(bfn) => {
+                            if p.cur.kind is TokKind.LParen {
+                                if p.begin_call(mut frames, CallKind.Builtin { func: bfn }, line, min_bp, ctx, mut cur_expr)? {
+                                    min_bp = 0u8; ctx = ExprCtx.Full; want_prefix = true
+                                } else {
+                                    want_prefix = false
+                                }
+                            } else if bfn is BuiltinFn.Length {
+                                cur_expr = p.build_builtin_call(BuiltinFn.Length, [], line)?
+                                want_prefix = false
+                            } else {
+                                fail ParseError { line, msg: "syntax error: builtin '$name' requires '('" }
+                            }
+                        },
+                        .None => {
+                            if p.cur.kind is TokKind.LBracket {
+                                let bline: u32 = p.cur.line
+                                let _ = p.advance()?
+                                p.skip_newlines()?
+                                if p.cur.kind is TokKind.RBracket { fail ParseError { line: bline, msg: "syntax error: empty subscript" } }
+                                push_pratt(mut frames, PrattFrame.Index { arr_name: name, line, keys: [], outer_bp: min_bp, outer_ctx: ctx }, line)?
+                                min_bp = 0u8; ctx = ExprCtx.Full; want_prefix = true
+                            } else {
+                                cur_expr = p.ast.push_expr(ExprNode.Var { name }, line, PREC_ATOM)
+                                want_prefix = false
+                            }
+                        },
+                    }
+                },
+                .LParen => {
+                    let _ = p.advance()?
+                    p.skip_newlines()?
+                    if p.cur.kind is TokKind.RParen { fail ParseError { line, msg: "syntax error: empty parentheses '()'" } }
+                    push_pratt(mut frames, PrattFrame.Paren { line, items: [], outer_bp: min_bp, outer_ctx: ctx }, line)?
+                    min_bp = 0u8; ctx = ExprCtx.Full; want_prefix = true
+                },
+                .Dollar => {
+                    let _ = p.advance()?
+                    push_pratt(mut frames, PrattFrame.Field { line, outer_bp: min_bp, outer_ctx: ctx }, line)?
+                    min_bp = BP_FIELD_R; want_prefix = true
+                },
+                .Bang => {
+                    let _ = p.advance()?
+                    push_pratt(mut frames, PrattFrame.Unary { op: UnOp.Not, line, outer_bp: min_bp, outer_ctx: ctx }, line)?
+                    min_bp = BP_UNARY_R; want_prefix = true
+                },
+                .Plus => {
+                    let _ = p.advance()?
+                    push_pratt(mut frames, PrattFrame.Unary { op: UnOp.Plus, line, outer_bp: min_bp, outer_ctx: ctx }, line)?
+                    min_bp = BP_UNARY_R; want_prefix = true
+                },
+                .Minus => {
+                    let _ = p.advance()?
+                    push_pratt(mut frames, PrattFrame.Unary { op: UnOp.Neg, line, outer_bp: min_bp, outer_ctx: ctx }, line)?
+                    min_bp = BP_UNARY_R; want_prefix = true
+                },
+                .PlusPlus => {
+                    let _ = p.advance()?
+                    push_pratt(mut frames, PrattFrame.PreIncr { kind: IncrKind.PreInc, line, outer_bp: min_bp, outer_ctx: ctx }, line)?
+                    min_bp = BP_PRE_INC_R; want_prefix = true
+                },
+                .MinusMinus => {
+                    let _ = p.advance()?
+                    push_pratt(mut frames, PrattFrame.PreIncr { kind: IncrKind.PreDec, line, outer_bp: min_bp, outer_ctx: ctx }, line)?
+                    min_bp = BP_PRE_INC_R; want_prefix = true
+                },
+                .KwGetline => {
+                    if p.ast.posix_mode && ctx is ExprCtx.PrintArg {
+                        fail ParseError { line, msg: "syntax error: getline requires parentheses in print under --posix" }
+                    }
+                    let _ = p.advance()?
+                    match p.begin_getline_tail(mut frames, line, .None, min_bp, ctx, mut cur_expr)? {
+                        .Some((nbp, nctx)) => { min_bp = nbp; ctx = nctx; want_prefix = true },
+                        .None => { want_prefix = false },
+                    }
+                },
+                .Eof => fail ParseError { line, msg: "syntax error: unexpected end of input in expression" },
+                _ => fail ParseError { line, msg: "syntax error: expected expression" },
+            }
+            continue
+        }
+
+        // Infix / postfix dispatch (`want_prefix == false`).
+        let tk: TokKind = p.cur.kind
+        let tl: u32 = p.cur.line
+
+        if (tk is TokKind.PlusPlus || tk is TokKind.MinusMinus) && BP_POST_INC_L >= min_bp && is_lvalue_expr(p.ast, cur_expr) {
+            let ik: IncrKind = if tk is TokKind.PlusPlus { IncrKind.PostInc } else { IncrKind.PostDec }
+            let _ = p.advance()?
+            cur_expr = p.ast.push_expr(ExprNode.Incr { kind: ik, target: cur_expr }, tl, PREC_INCR)
+            continue
+        }
+        if tk is TokKind.Caret && BP_POW_L >= min_bp {
+            let _ = p.advance()?
+            p.push_bin(mut frames, BinOp.Pow, PREC_POW, cur_expr, tl, false, min_bp, ctx)?
+            min_bp = BP_POW_R; want_prefix = true; continue
+        }
+        if BP_MUL_L >= min_bp {
+            if mul_op_of(tk) is .Some(op) {
+                let _ = p.advance()?
+                p.push_bin(mut frames, op, PREC_MUL, cur_expr, tl, false, min_bp, ctx)?
+                min_bp = BP_MUL_R; want_prefix = true; continue
+            }
+        }
+        if BP_ADD_L >= min_bp {
+            if add_op_of(tk) is .Some(op) {
+                let _ = p.advance()?
+                p.push_bin(mut frames, op, PREC_ADD, cur_expr, tl, false, min_bp, ctx)?
+                min_bp = BP_ADD_R; want_prefix = true; continue
+            }
+        }
+        if BP_CAT_L >= min_bp && can_start_concat(tk) {
+            p.push_bin(mut frames, BinOp.Concat, PREC_CAT, cur_expr, tl, false, min_bp, ctx)?
+            min_bp = BP_CAT_R; want_prefix = true; continue
+        }
+        if ctx is ExprCtx.Full && tk is TokKind.Pipe && BP_PIPE_GET_L >= min_bp {
+            if p.peek_kind()? is TokKind.KwGetline {
+                if p.safe_mode { fail ParseError { line: tl, msg: "cmd | getline is unsafe", safe: true } }
+                let cmd: ExprId = p.promote_regex(cur_expr)
+                let _ = p.advance()? // `|`
+                let _ = p.advance()? // `getline`
+                if p.begin_getline_tail(mut frames, tl, .Some(cmd), min_bp, ctx, mut cur_expr)? is .Some((nbp, nctx)) {
+                    min_bp = nbp; ctx = nctx; want_prefix = true
+                }
+                continue
+            }
+        }
+        if BP_REL_L >= min_bp {
+            if rel_op_of(tk, ctx, p.ast.posix_mode) is .Some(rop) {
+                let lhs: ExprId = p.promote_regex(cur_expr)
+                if p.ast.expr_prec[lhs.raw.to_u64()] == PREC_REL {
+                    fail ParseError { line: tl, msg: "syntax error: relational operators cannot be chained" }
+                }
+                let _ = p.advance()?
+                push_pratt(mut frames, PrattFrame.Rel { op: rop, lhs, line: tl, rhs_assign: true, outer_bp: min_bp, outer_ctx: ctx }, tl)?
+                min_bp = BP_REL_R; want_prefix = true; continue
+            }
+        }
+        if (tk is TokKind.Tilde || tk is TokKind.NotTilde) && BP_MATCH_L >= min_bp {
+            let op: BinOp = if tk is TokKind.Tilde { BinOp.Match } else { BinOp.NotMatch }
+            let _ = p.advance()?
+            p.push_bin(mut frames, op, PREC_MATCH, cur_expr, tl, true, min_bp, ctx)?
+            min_bp = BP_MATCH_R; want_prefix = true; continue
+        }
+        if tk is TokKind.KwIn && BP_IN_L >= min_bp {
+            let _ = p.advance()?
+            let arr_name: str = p.expect_array_ident("syntax error: expected array name after 'in'")?
+            let lhs: ExprId = p.promote_regex(cur_expr)
+            cur_expr = p.ast.push_expr(ExprNode.InArray { keys: [lhs], arr_name }, tl, PREC_IN)
+            continue
+        }
+        if tk is TokKind.AndAnd && BP_AND_L >= min_bp {
+            let _ = p.advance()?
+            p.skip_newlines()?
+            p.push_bin(mut frames, BinOp.And, PREC_AND, cur_expr, tl, true, min_bp, ctx)?
+            min_bp = BP_AND_R; want_prefix = true; continue
+        }
+        if tk is TokKind.OrOr && BP_OR_L >= min_bp {
+            let _ = p.advance()?
+            p.skip_newlines()?
+            p.push_bin(mut frames, BinOp.Or, PREC_OR, cur_expr, tl, true, min_bp, ctx)?
+            min_bp = BP_OR_R; want_prefix = true; continue
+        }
+        if tk is TokKind.Quest && BP_TERN_L >= min_bp {
+            let _ = p.advance()?
+            if !p.ast.posix_mode { p.skip_newlines()? }
+            let cond: ExprId = p.promote_regex(cur_expr)
+            push_pratt(mut frames, PrattFrame.TernaryThen { cond, line: tl, outer_bp: min_bp, outer_ctx: ctx }, tl)?
+            min_bp = 0u8; want_prefix = true; continue
+        }
+        if BP_ASSIGN_L >= min_bp {
+            if assign_op_of(tk) is .Some(aop) {
+                if !is_lvalue_expr(p.ast, cur_expr) { fail ParseError { line: tl, msg: "syntax error: invalid assignment target" } }
+                let _ = p.advance()?
+                push_pratt(mut frames, PrattFrame.Assign { op: aop, target: cur_expr, line: tl, outer_bp: min_bp, outer_ctx: ctx }, tl)?
+                min_bp = BP_ASSIGN_R; want_prefix = true; continue
+            }
+        }
+        // Locked rule 3: RHS assignment (`a == b = 1`, `a ~ b = 1`, `a || b = 1`, `a && b = 1`, `a ? b : c = 2`).
+        if frame_allows_rhs_assign(frames) {
+            if assign_op_of(tk) is .Some(aop) {
+                if is_lvalue_expr(p.ast, cur_expr) {
+                    let _ = p.advance()?
+                    push_pratt(mut frames, PrattFrame.Assign { op: aop, target: cur_expr, line: tl, outer_bp: min_bp, outer_ctx: ctx }, tl)?
+                    min_bp = BP_ASSIGN_R; want_prefix = true; continue
+                }
+            }
+        }
+
+        // Reduce completed sub-expression into the enclosing Pratt frame.
+        let .Some(frame) = pop_pratt(mut frames) else { return p.promote_regex(cur_expr) }
+        match move frame {
+            .Unary { op, line, outer_bp, outer_ctx } => {
+                let operand: ExprId = p.promote_regex(cur_expr)
+                cur_expr = p.ast.push_expr(ExprNode.Unary { op, expr: operand }, line, PREC_UNARY)
+                min_bp = outer_bp; ctx = outer_ctx
+            },
+            .PreIncr { kind, line, outer_bp, outer_ctx } => {
+                if !is_lvalue_expr(p.ast, cur_expr) { fail ParseError { line, msg: "syntax error: invalid increment/decrement operand" } }
+                cur_expr = p.ast.push_expr(ExprNode.Incr { kind, target: cur_expr }, line, PREC_INCR)
+                min_bp = outer_bp; ctx = outer_ctx
+            },
+            .Field { line, outer_bp, outer_ctx } => {
+                let inner: ExprId = p.promote_regex(cur_expr)
+                cur_expr = p.ast.push_expr(ExprNode.Field { expr: inner }, line, PREC_FIELD)
+                min_bp = outer_bp; ctx = outer_ctx
+            },
+            .Binary { op, prec, lhs, line, rhs_assign: _, outer_bp, outer_ctx } => {
+                let rhs: ExprId = if op is BinOp.Match || op is BinOp.NotMatch { cur_expr } else { p.promote_regex(cur_expr) }
+                cur_expr = p.ast.push_expr(ExprNode.Binary { op, lhs, rhs }, line, prec)
+                min_bp = outer_bp; ctx = outer_ctx
+            },
+            .Rel { op, lhs, line, rhs_assign: _, outer_bp, outer_ctx } => {
+                let rhs: ExprId = p.promote_regex(cur_expr)
+                cur_expr = p.ast.push_expr(ExprNode.Rel { op, lhs, rhs }, line, PREC_REL)
+                min_bp = outer_bp; ctx = outer_ctx
+            },
+            .Assign { op, target, line, outer_bp, outer_ctx } => {
+                let rhs: ExprId = p.promote_regex(cur_expr)
+                cur_expr = p.ast.push_expr(ExprNode.Assign { op, target, rhs }, line, PREC_ASSIGN)
+                min_bp = outer_bp; ctx = outer_ctx
+            },
+            .TernaryThen { cond, line, outer_bp, outer_ctx } => {
+                let _ = p.expect(TokKind.Colon, "':'")?
+                if !p.ast.posix_mode { p.skip_newlines()? }
+                let then_e: ExprId = p.promote_regex(cur_expr)
+                frames.push(PrattFrame.TernaryElse { cond, then_e, line, rhs_assign: true, outer_bp, outer_ctx })
+                min_bp = BP_TERN_R; ctx = outer_ctx; want_prefix = true
+            },
+            .TernaryElse { cond, then_e, line, rhs_assign: _, outer_bp, outer_ctx } => {
+                let else_e: ExprId = p.promote_regex(cur_expr)
+                cur_expr = p.ast.push_expr(ExprNode.Ternary { cond, then_e, else_e }, line, PREC_TERNARY)
+                min_bp = outer_bp; ctx = outer_ctx
+            },
+            .Paren { line, items, outer_bp, outer_ctx } => {
+                items.push(p.promote_regex(cur_expr))
+                p.skip_newlines()?
+                if p.cur.kind is TokKind.Comma {
+                    let _ = p.advance()?; p.skip_newlines()?
+                    frames.push(PrattFrame.Paren { line, items: move items, outer_bp, outer_ctx })
+                    min_bp = 0u8; ctx = ExprCtx.Full; want_prefix = true
+                } else {
+                    let _ = p.expect(TokKind.RParen, "')'")?
+                    min_bp = outer_bp; ctx = outer_ctx
+                    if items.len() == 1u64 {
+                        cur_expr = p.ast.push_expr(ExprNode.Group { expr: items[0] }, line, PREC_ATOM)
+                    } else {
+                        let _ = p.expect(TokKind.KwIn, "'in'")?
+                        let arr_name: str = p.expect_array_ident("syntax error: expected array name after 'in'")?
+                        cur_expr = p.ast.push_expr(ExprNode.InArray { keys: move items, arr_name }, line, PREC_IN)
+                    }
+                }
+            },
+            .Index { arr_name, line, keys, outer_bp, outer_ctx } => {
+                keys.push(p.promote_regex(cur_expr))
+                p.skip_newlines()?
+                if p.cur.kind is TokKind.Comma {
+                    let _ = p.advance()?; p.skip_newlines()?
+                    frames.push(PrattFrame.Index { arr_name, line, keys: move keys, outer_bp, outer_ctx })
+                    min_bp = 0u8; ctx = ExprCtx.Full; want_prefix = true
+                } else {
+                    let _ = p.expect(TokKind.RBracket, "']'")?
+                    min_bp = outer_bp; ctx = outer_ctx
+                    cur_expr = p.ast.push_expr(ExprNode.Index { arr_name, keys: move keys }, line, PREC_ATOM)
+                }
+            },
+            .Call { kind, line, args, outer_bp, outer_ctx } => {
+                let norm: ExprId = p.normalize_call_arg(kind, args.len(), cur_expr)?
+                args.push(norm)
+                p.skip_newlines()?
+                if p.cur.kind is TokKind.Comma {
+                    let _ = p.advance()?; p.skip_newlines()?
+                    frames.push(PrattFrame.Call { kind: move kind, line, args: move args, outer_bp, outer_ctx })
+                    min_bp = 0u8; ctx = ExprCtx.Full; want_prefix = true
+                } else {
+                    let _ = p.expect(TokKind.RParen, "')'")?
+                    min_bp = outer_bp; ctx = outer_ctx
+                    cur_expr = p.finish_call(move kind, move args, line)?
+                }
+            },
+            .GetlineField { line, pipe_src, outer_bp, outer_ctx } => {
+                let inner: ExprId = p.promote_regex(cur_expr)
+                let target: ExprId = p.ast.push_expr(ExprNode.Field { expr: inner }, line, PREC_FIELD)
+                min_bp = outer_bp; ctx = outer_ctx
+                if p.finish_getline_target(mut frames, line, .Some(target), pipe_src, min_bp, ctx, mut cur_expr)? is .Some((nbp, nctx)) {
+                    min_bp = nbp; ctx = nctx; want_prefix = true
+                }
+            },
+            .GetlineIndex { arr_name, line, pipe_src, keys, outer_bp, outer_ctx } => {
+                keys.push(p.promote_regex(cur_expr))
+                p.skip_newlines()?
+                if p.cur.kind is TokKind.Comma {
+                    let _ = p.advance()?; p.skip_newlines()?
+                    frames.push(PrattFrame.GetlineIndex { arr_name, line, pipe_src, keys: move keys, outer_bp, outer_ctx })
+                    min_bp = 0u8; ctx = ExprCtx.Full; want_prefix = true
+                } else {
+                    let _ = p.expect(TokKind.RBracket, "']'")?
+                    let target: ExprId = p.ast.push_expr(ExprNode.Index { arr_name, keys: move keys }, line, PREC_ATOM)
+                    min_bp = outer_bp; ctx = outer_ctx
+                    if p.finish_getline_target(mut frames, line, .Some(target), pipe_src, min_bp, ctx, mut cur_expr)? is .Some((nbp, nctx)) {
+                        min_bp = nbp; ctx = nctx; want_prefix = true
+                    }
+                }
+            },
+            .GetlineSrc { target, line, outer_bp, outer_ctx } => {
+                let src_e: ExprId = p.promote_regex(cur_expr)
+                cur_expr = p.ast.push_expr(ExprNode.Getline { target, source: .Some(src_e), is_pipe: false }, line, PREC_ATOM)
+                min_bp = outer_bp; ctx = outer_ctx
+            },
+        }
+    }
+}

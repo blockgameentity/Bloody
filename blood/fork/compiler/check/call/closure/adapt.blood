@@ -1,0 +1,638 @@
+namespace blood.check;
+
+priv fn closure_example_params(arity: u64) -> str {
+    if arity == 0u64 { "" }
+    else if arity == 1u64 { "x" }
+    else if arity == 2u64 { "a, b" }
+    else if arity == 3u64 { "a, b, c" }
+    else {
+        let ps: Vec<str> = ["x${i + 1}" for i in 0..arity]
+        std.text.join(ps, ", ")
+    }
+}
+
+priv fn named_fn_closure_msg(env: Env, is_tasks: bool, f: Target, arity: u64, has_needs: bool, has_fails: bool, has_requires: bool) -> str {
+    let raw = provide_row_name(env, f.path)
+    let fname = if raw != "" {
+        let parts = raw.split(".")
+        if parts.len() > 0 { parts[parts.len() - 1].clone() } else { raw }
+    } else { "my_fn" }
+    let ps = closure_example_params(arity)
+    let lit = if arity == 0u64 { "{ => $fname() }" } else { "{ $ps => $fname($ps) }" }
+    let why = if has_needs {
+        let par_note = if is_tasks {
+            " (note: `par_map` / parallel task closures cannot capture non-`Shareable` ambient services such as `std.sys.Fs`)"
+        } else { "" }
+        "declares `needs { ... }`$par_note"
+    } else if has_fails {
+        "declares `fails { ... }` (handle its failure inside the closure)"
+    } else if has_requires {
+        "declares a `requires` contract"
+    } else {
+        "is an `@intrinsic`"
+    }
+    "cannot pass named `fn` `$fname` directly as a closure argument because `$fname` $why; pass a closure literal instead, such as `$lit`"
+}
+
+/// The type arguments a named `fn` value writes (`id<u64>`), empty for a bare name.
+priv fn call_named_fn_written(env: Env, e: std.meta.Expr) -> Vec<std.meta.Ty> {
+    if e.id >= env.d.exprs.len() { return [] }
+    match env.d.exprs[e.id] { std.meta.ExprNode.Def { type_args, .. } => type_args.clone(), _ => [] }
+}
+
+/// Whether `id` is `Never` (directly or through outer `view` layers).
+priv fn call_named_fn_is_never(types: blood.Types, id: blood.TyId) -> bool {
+    ty_is_never(types, infer_strip_view(types, id, Rel.Read))
+}
+
+/// Match callback formal slot `formal_ty` (of `t`/`inf`) against named function slot `own_ty`
+/// (of `f`/`finf`) under `Rel.Write`, keeping `formal_ty` as the expected side in diagnostics.
+/// Parameter slots (`is_param = true`) are contravariant (`formal_ty` flows into `own_ty`): a
+/// closed `Never` parameter never skips checking via `infer_bind_rel` (so `fn(Never)` rejects
+/// `fn(i64)` and open `?T`), and a closed `Never` formal only matches `Never` (rejecting
+/// non-`Never` and open `?T` via `infer_unify_go` under `Rel.Write` rather than binding
+/// `T = Never`, which `seal.blood` forbids, or emitting a wrapper whose parameter type differs
+/// from `formal_ty`). Result slots (`is_param = false`) are covariant (`own_ty` flows into
+/// `formal_ty`), so a `Never` result fits any expected return without binding an open formal to
+/// `Never`, while a closed `Never` formal rejects non-`Never` and open `?T`.
+priv fn call_named_fn_match(env: Env, mut s: State, t: Target, mut inf: Infer, formal_ty: blood.TyId, f: Target, mut finf: Infer, own_ty: blood.TyId, is_param: bool, origin: ExpectOrigin) fails { blood.Rejected, blood.Unsupported } {
+    let at = ExpectOrigin.site(origin)
+    let f_hint = infer_hint(env, mut s, f.sig, f.path, finf, own_ty, at)?
+    let t_hint = infer_hint(env, mut s, t.sig, t.path, inf, formal_ty, at)?
+    match (t_hint, f_hint) {
+        (Option.Some(ht), Option.Some(hf)) if is_param && (call_named_fn_is_never(s.b.g.types, hf) || call_named_fn_is_never(s.b.g.types, ht)) => {
+            expect_same(env, s.b.g.types, ht, hf, Rel.Write, at)?
+        }
+        (Option.None, Option.Some(hf)) if is_param && call_named_fn_is_never(s.b.g.types, hf) => {
+            let t_cty = infer_param_cty(env, mut s, mut inf, t.sig, t.path, formal_ty, origin)?
+            fail reject_mismatch(s.b.g.types, at, elab_head(mut s, t_cty), hf)
+        }
+        (_, Option.Some(hf)) => {
+            infer_bind_rel(env, mut s, mut inf, t.sig, t.path, formal_ty, hf, InferBindPolicy { rel: Rel.Write, origin })?
+            infer_sync_vars(mut s, mut finf)?
+        }
+        (Option.Some(ht), Option.None) => {
+            // Unify with `ht` on the left (expected) instead of `infer_bind_rel(own_ty, ht)` so
+            // mismatches report `expected <formal>, found <own>` and closed `Never` rejects cleanly.
+            let f_cty = infer_param_cty(env, mut s, mut finf, f.sig, f.path, own_ty, origin)?
+            elab_unify_cty(env, mut s, ht, f_cty, Rel.Write, origin, blood.Code.TypeMismatch)?
+            infer_sync_vars(mut s, mut inf)?
+            infer_sync_vars(mut s, mut finf)?
+        }
+        (Option.None, Option.None) => {
+            let t_cty = infer_param_cty(env, mut s, mut inf, t.sig, t.path, formal_ty, origin)?
+            let f_cty = infer_param_cty(env, mut s, mut finf, f.sig, f.path, own_ty, origin)?
+            elab_unify_cty(env, mut s, t_cty, f_cty, Rel.Write, origin, blood.Code.TypeMismatch)?
+            infer_sync_vars(mut s, mut inf)?
+            infer_sync_vars(mut s, mut finf)?
+        }
+    }
+}
+
+/// Instantiate a bare generic named `fn` callback (`xs.map(id)`) by unifying its signature against
+/// `t`'s callback formal (`params` -> `ret`). Materializes eagerly once closed; otherwise defers
+/// the wrapper's call via `elab_defer_call` so later args, return hints, and `elab_solve_call_bounds`
+/// can settle `finf` (or reject cleanly before `elab_finalize` exits).
+priv fn call_named_fn_infer(env: Env, mut s: State, r: Request, t: Target, mut inf: Infer, formal: blood.TyId, params: Vec<blood.SigParam>, ret: blood.TyId, f: Target, own: Vec<blood.SigParam>, own_ret: blood.TyId, adapter: blood.cfg.CallbackAdapter, rebased_row: Vec<blood.SlotPath>, concrete: Vec<blood.SlotPath>, reach: NamedFnReach) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let e = r.expr
+    let at = site(e)
+    infer_sync_vars(mut s, mut inf)?
+    let finf = infer_start(env, mut s, f.sig, [], MatchSelf.Closed, at)?
+    for i in 0..own.len() {
+        let binder = own[i].binder
+        if binder != params[i].binder {
+            fail reject(at, blood.Code.ConventionMismatch, [blood.DiagArg.Num { n: i }, blood.DiagArg.Conv { b: params[i].binder }, blood.DiagArg.Conv { b: binder }])
+        }
+        let origin = ExpectOrigin.CallbackParam { site: at, index: i.to_u32() }
+        call_named_fn_match(env, mut s, t, mut inf, below(formal, params[i].ty, at)?, f, mut finf, own[i].ty, true, origin)?
+    }
+    let ret_origin = ExpectOrigin.CallbackResult { site: at }
+    call_named_fn_match(env, mut s, t, mut inf, below(formal, ret, at)?, f, mut finf, own_ret, false, ret_origin)?
+    if finf.open() {
+        infer_try_solve(env, mut s, f.sig, f.path, mut finf, own_ret, Option<blood.TyId>.None, at)?
+        infer_sync_vars(mut s, mut inf)?
+    }
+    let deferred = finf.open()
+    let sub = if deferred {
+        args_subst(infer_args_cty(env, mut s, mut finf, ExpectOrigin.Slot { site: at })?)
+    } else {
+        infer_closed(finf, at)?
+    }
+    let first = s.b.g.locals.rows.len()
+    let locals: Vec<u32> = Vec.with_capacity(own.len())
+    let signature: Vec<blood.SigParam> = Vec.with_capacity(own.len())
+    for i in 0..own.len() {
+        let binder = own[i].binder
+        let raw_ty = import_inst(env, mut s, f.sig.types, f.path, own[i].ty, sub, at)?
+        let id = (elab_try_zonk(mut s, raw_ty)?) ?? raw_ty
+        let local = new_local(mut s, id, binder)
+        if ty_open(mut s, id) { s.elab.open_locals.push(local) }
+        locals.push(local)
+        signature.push(blood.SigParam { binder, ty: id })
+    }
+    let raw_result = import_inst(env, mut s, f.sig.types, f.path, own_ret, sub, at)?
+    let result = (elab_try_zonk(mut s, raw_result)?) ?? raw_result
+    let has_concrete = concrete.len() != 0
+    let outer_errdefer = s.in_errdefer
+    let unit_ty = if has_concrete { ty(mut s, blood.TyNode.Unit, at)? } else { blood.TY_ZERO }
+    let pre_slots: Option<PendingGap> = if has_concrete && !s.b.is_dead() { Option.Some(s.b.pending_gap(unit_ty)?) } else { Option.None }
+    let callable = ty(mut s, blood.TyNode.Closure { params: signature.clone(), ret: result, forwards_fails: has_concrete }, at)?
+    let role = if has_concrete {
+        if outer_errdefer { blood.cfg.CallbackAdapter.SuppressPublish } else { blood.cfg.CallbackAdapter.Forwarding }
+    } else { adapter }
+    let body_id = named_fn_open(mut s, reach, result, first, locals, callable, role)?
+    let pre_pub: Option<PendingGap> = if has_concrete && !s.b.is_dead() { Option.Some(s.b.pending_gap(unit_ty)?) } else { Option.None }
+    let slots: Vec<CallbackFailSlot> = if has_concrete { callback_push_closed_slots(env, mut s, concrete, move pre_pub, e)? } else { [] }
+    let args: Vec<CArg> = Vec.with_capacity(locals.len())
+    for i in 0..locals.len() {
+        let use_n = v_local_use(mut s, locals[i], [], signature[i].ty, e)
+        if ty_open(mut s, signature[i].ty) {
+            if s.vals[use_n.to_u64()].shape is VShape.Use { place, .. } { s.elab.open_vals.push(place) }
+            s.elab.open_vals.push(use_n)
+        }
+        args.push(v_carg(s, use_n, signature[i].binder))
+    }
+    let body = try {
+        if deferred {
+            named_fn_require(env, s, reach, f)?
+            // `elab_finish_call` wires evidence `needs` via `call_needs` and enforces `s.elab.blocked` for non-evidence `needs` once `finf` settles.
+            elab_defer_call(env, mut s, reach.req, f, finf, args, own_ret, rebased_row, Option<str>.None)?
+        } else {
+            named_fn_wire_call(env, mut s, reach, f, move args, rebased_row, sub, own_ret)?
+        }
+    } catch {
+        err => {
+            if has_concrete && s.b.handlers.len() != 0 { let _ = s.b.pop_handler()? }
+            fail err
+        }
+    }
+    if has_concrete { let _ = s.b.pop_handler()? }
+    let val = v_end_body(env, mut s, body_id, body, result, e)?
+    if move pre_slots is Option.Some(ps) { callback_init_parent_slots(env, mut s, move ps, slots, e)? }
+    if slots.len() != 0 { s.cb_fail_slots.push(CallbackFailEntry { val, slots, has_opaque: false }) }
+    if ty_open(mut s, callable) { s.elab.open_vals.push(val) }
+    val
+}
+
+pub fn call_named_fn_arg(env: Env, mut s: State, r: Request, t: Target, mut inf: Infer, formal: blood.TyId, def: std.meta.Def, param: u64) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let e = r.expr
+    let at = site(e)
+    let (params, ret, plain): (Vec<blood.SigParam>, blood.TyId, bool) = call_callback_formal(t, formal, at)?
+    let f = target(env, def, at)?
+    dot_check_derived_static(env, mut s, f.path, at)?
+    let in_plain_fn = r.in_plain_fn || (s.cur.to_u64() < s.bodies.len() && s.bodies[s.cur.to_u64()].no_ambient)
+    // A named fn is lifted, never spliced, so it holds no root authority when passed to a
+    // non-inline callback or worker, matching a closure literal (`Scoped` / `Parallel`).
+    let isolated = !plain && call_closure_is_fiber_spawn(env, t)
+    let snapshot = !isolated && call_closure_is_fork_job(env, t, e.id)
+    let is_tasks = call_closure_is_tasks_callee(env, t)
+    let is_inline = !plain && !(call_concrete_inline_mode(env, mut s, r, t, inf, param, at)? is InlineMode.None)
+    let parallel = !plain && !isolated && !is_inline && !snapshot && call_closure_is_parallel_callee(env, t)
+    let want_fwd = call_formal_wants_adapter(t, formal, plain)
+    let allow_fwd_fails = want_fwd && !parallel && !snapshot && !isolated
+    let no_authority = plain || in_plain_fn || body_no_authority(s) || isolated || parallel || (!is_inline && !snapshot)
+    let (own, own_ret, row, needs) = named_fn_validate(env, f, at, no_authority, allow_fwd_fails, !plain, is_tasks)?
+    let written = call_named_fn_written(env, e)
+    let generics = f.sig.generics.len()
+    if written.len() != 0 && written.len() != generics {
+        fail reject(at, blood.Code.TypeArgument, [blood.DiagArg.Num { n: generics }, blood.DiagArg.Num { n: written.len() }])
+    }
+    if own.len() != params.len() { fail reject(at, blood.Code.ArgumentArityMismatch, [blood.DiagArg.Num { n: params.len() }, blood.DiagArg.Num { n: own.len() }]) }
+    let rebased_row: Vec<blood.SlotPath> = if row.len() == 0 { [] } else {
+        let out: Vec<blood.SlotPath> = Vec.with_capacity(row.len())
+        for fp in row {
+            let rp = rebase(env, f.path, fp, at)?
+            if !rp.forwarded && !failure_type(env, mut s, rp, at)? {
+                fail reject(at, blood.Code.InvalidErrorType, [blood.DiagArg.Def { slot: rp }])
+            }
+            out.push(rp)
+        }
+        out
+    }
+    let concrete: Vec<blood.SlotPath> = if rebased_row.len() == 0 { [] } else {
+        let (cs, _) = callback_collect_concrete(env, rebased_row, at)?
+        cs
+    }
+    // Named-fn adapters that publish failures or carry service evidence stay lifted whenever the
+    // enclosing `@inline` call declines expansion (e.g. `@cold`, contract, recursive group, or a
+    // non-direct formal), so keep the lifted root-callee guard here.
+    if is_inline && (concrete.len() != 0 || needs.len() != 0) { main_callee_guard(env, true, f.path, at)? }
+    // `Scoped` even at an `@inline` formal: a literal there is spliced into the caller's region, but
+    // this adapter is lifted, and a lifted body never takes the caller's `std.mem.Arena`.
+    let ambient = if plain { BodyAmbient.PlainFn } else if isolated { BodyAmbient.Isolated } else if parallel { BodyAmbient.Parallel } else if snapshot { BodyAmbient.Inherit } else { BodyAmbient.Scoped }
+    let adapter = if want_fwd { blood.cfg.CallbackAdapter.Infallible } else { blood.cfg.CallbackAdapter.None }
+    let objc_block = call_closure_objc_block_kind(t, param)
+    if generics != 0 && written.len() == 0 {
+        let infer_reach = named_fn_reach(r, needs, ambient, in_plain_fn, concrete.len() != 0)
+        infer_reach.objc_block = objc_block
+        return call_named_fn_infer(env, mut s, r, t, mut inf, formal, params, ret, f, own, own_ret, adapter, rebased_row, concrete, infer_reach)?
+    }
+    let reach = named_fn_reach(r, needs, ambient, in_plain_fn, rebased_row.len() != 0)
+    reach.objc_block = objc_block
+    // `id<u64>` written on the argument instantiates the callee here, so the lifted body calls
+    // that one instance and the closure it becomes is monomorphic.
+    let sub = if generics == 0 { args_subst([]) } else {
+        let finf = infer_start(env, mut s, f.sig, written, MatchSelf.Closed, at)?
+        infer_finish(env, mut s, f.sig, f.path, finf, own_ret, Option<blood.TyId>.None, at)?
+    }
+    let first = s.b.g.locals.rows.len()
+    let locals: Vec<u32> = []
+    let signature: Vec<blood.SigParam> = []
+    for i in 0..own.len() {
+        let binder = own[i].binder
+        if binder != params[i].binder {
+            fail reject(at, blood.Code.ConventionMismatch, [blood.DiagArg.Num { n: i }, blood.DiagArg.Conv { b: params[i].binder }, blood.DiagArg.Conv { b: binder }])
+        }
+        let id = import_inst(env, mut s, f.sig.types, f.path, own[i].ty, sub, at)?
+        infer_bind_rel(env, mut s, mut inf, t.sig, t.path, below(formal, params[i].ty, at)?, id,
+            InferBindPolicy { rel: Rel.Write, origin: ExpectOrigin.CallbackParam { site: at, index: i.to_u32() } })?
+        let local = new_local(mut s, id, binder)
+        locals.push(local)
+        signature.push(blood.SigParam { binder, ty: id })
+    }
+    let result = import_inst(env, mut s, f.sig.types, f.path, own_ret, sub, at)?
+    infer_bind_rel(env, mut s, mut inf, t.sig, t.path, below(formal, ret, at)?, result,
+        InferBindPolicy { rel: Rel.Write, origin: ExpectOrigin.CallbackResult { site: at } })?
+    let has_concrete = concrete.len() != 0
+    if !has_concrete && rebased_row.len() == 0 {
+        let callable = ty(mut s, blood.TyNode.Closure { params: signature.clone(), ret: result, forwards_fails: false }, at)?
+        return call_named_fn_wrap(
+            env, mut s, f, first, locals, signature, own_ret, result, callable, adapter, sub, reach,
+        )?
+    }
+    let outer_errdefer = s.in_errdefer
+    let unit_ty = ty(mut s, blood.TyNode.Unit, at)?
+    let pre_slots: Option<PendingGap> = if !s.b.is_dead() { Option.Some(s.b.pending_gap(unit_ty)?) } else { Option.None }
+    let callable = ty(mut s, blood.TyNode.Closure { params: signature.clone(), ret: result, forwards_fails: true }, at)?
+    // A closure whose body calls the function with its own parameters (and parent `Option<Ei>`
+    // error slots when forwarding a named fallible `fn`).
+    let role = if outer_errdefer { blood.cfg.CallbackAdapter.SuppressPublish } else { blood.cfg.CallbackAdapter.Forwarding }
+    let id = named_fn_open(mut s, reach, result, first, locals, callable, role)?
+    let pre_pub: Option<PendingGap> = if !s.b.is_dead() { Option.Some(s.b.pending_gap(unit_ty)?) } else { Option.None }
+    let slots = callback_push_closed_slots(env, mut s, concrete, move pre_pub, e)?
+    let args: Vec<CArg> = []
+    for i in 0..locals.len() { args.push(v_carg(s, v_local_use(mut s, locals[i], [], signature[i].ty, e), signature[i].binder)) }
+    let body = try {
+        named_fn_wire_call(env, mut s, reach, f, move args, rebased_row, sub, own_ret)?
+    } catch {
+        err => {
+            if s.b.handlers.len() != 0 { let _ = s.b.pop_handler()? }
+            fail err
+        }
+    }
+    let _ = s.b.pop_handler()?
+    let val = v_end_body(env, mut s, id, body, result, e)?
+    if move pre_slots is Option.Some(ps) { callback_init_parent_slots(env, mut s, move ps, slots, e)? }
+    if slots.len() != 0 { s.cb_fail_slots.push(CallbackFailEntry { val, slots, has_opaque: false }) }
+    val
+}
+
+priv fn named_fn_validate(env: Env, f: Target, at: blood.Site, no_authority: bool, allow_fwd_fails: bool, allow_needs: bool, is_tasks: bool) -> (Vec<blood.SigParam>, blood.TyId, Vec<blood.SlotPath>, Vec<blood.SlotPath>) fails { blood.Rejected, blood.Unsupported } {
+    main_callee_guard(env, no_authority, f.path, at)?
+    if vouched_site_helper(env, f.path) is .Producer | .Sink(_) {
+        fail reject(at, .SecondClassClosure, [.Word { text: "diagnostic site helpers cannot be used as function values; use `dbg(value)` or `std.test.expect(got, content)`" }])
+    }
+    if call_is_cstr_static(env, f.path) {
+        fail reject(at, blood.Code.SecondClassClosure, [blood.DiagArg.Word { text: "cannot pass `std.ffi.cstr_static` as a callback; write a `c\"...\"` literal or call `CStr.from_str`" }])
+    }
+    if call_closure_is_fiber_spawn(env, f) {
+        fail reject(at, blood.Code.SecondClassClosure, [blood.DiagArg.Word { text: "cannot pass `std.tasks.fiber_spawn` as a callback or function value: call it directly so its body cannot capture enclosing ambient services or callbacks" }])
+    }
+    if call_closure_is_thread_spawn(env, f) {
+        fail reject(at, .SecondClassClosure, [.Word { text: "cannot pass `std.sys.Thread.spawn` as a callback or function value: call it directly so its entry callback is checked for a dedicated thread" }])
+    }
+    if is_scope_token_target(env, f.path) {
+        fail reject(at, blood.Code.SecondClassClosure, [blood.DiagArg.Word { text: "cannot pass `std.tasks.scope_token` as a callback or function value: call it directly inside a `scope { ... }` block so its lexical frame can be resolved" }])
+    }
+    if f.sig.node is blood.SigNode.Struct { fields, .. } {
+        fail bare_struct_value_error(env, f.path, fields.len() != 0, "", at)?
+    }
+    let blood.SigNode.Fn { params: own, ret: own_ret, needs, fails: row, forwards_fails: fn_fwd, has_requires, intrinsic, .. } = f.sig.node else { fail gap(at, blood.Feature.Closure) }
+    let allow_fails = allow_fwd_fails && !fn_fwd
+    let bad_needs = needs.len() != 0 && !allow_needs
+    let bad_fails = row.len() != 0 && !allow_fails
+    if bad_needs || bad_fails || has_requires || intrinsic is Option.Some {
+        let msg = named_fn_closure_msg(env, is_tasks, f, own.len(), bad_needs, bad_fails, has_requires)
+        fail reject(at, blood.Code.SecondClassClosure, [blood.DiagArg.Word { text: msg }])
+    }
+    (own.clone(), own_ret, row.clone(), needs.clone())
+}
+
+/// How a named `fn` adapter's body reaches the services its `fn` `needs`: the ambient the body
+/// opens under, and the request those `needs` are checked and wired with inside it.
+priv struct NamedFnReach {
+    needs: Vec<blood.SlotPath>
+    ambient: BodyAmbient
+    req: Request
+    snapshot: bool = false
+    priv objc_block: Option<compiler.ObjcBlockKind> = .None
+}
+
+/// A `needs`-free adapter reaches no service, so it opens as a plain `fn` (or `Scoped` when it
+/// `publishes` failures into its caller's slots). One with `needs` opens under `ambient` and keeps
+/// what the literal `{ a, b => f(a, b) }` would there (`call_closure_arg`): the caller's provider
+/// stack uncompacted, since a provider's index names its state, and never the caller's arena region.
+priv fn named_fn_reach(r: Request, needs: Vec<blood.SlotPath>, ambient: BodyAmbient, in_plain_fn: bool, publishes: bool) -> NamedFnReach {
+    let ctx = Context { mode: if publishes { FailureMode.Propagate } else { FailureMode.Plain }, elab: Mode.Synth }
+    if needs.len() == 0 || in_plain_fn || ambient is (BodyAmbient.PlainFn | BodyAmbient.Isolated) {
+        let open_as = if needs.len() != 0 { ambient } else if publishes { BodyAmbient.Scoped } else { BodyAmbient.PlainFn }
+        let req = Request { expr: r.expr, scope: [], ctx, provided: [], in_region: false, in_plain_fn: true, cap_clamp: r.cap_clamp }
+        return NamedFnReach { needs: needs.clone(), ambient: open_as, req }
+    }
+    // A worker inherits cancellation, never a lexical right to fork on the caller's frame.
+    let parallel = ambient is BodyAmbient.Parallel
+    let scope = [b.clone() for b in r.scope if !parallel || b.name != "@conc:scope"]
+    let req = Request { expr: r.expr, scope, ctx, provided: r.provided.clone(), in_region: false, in_plain_fn: false, cap_clamp: r.cap_clamp, lazy_unconfirmed: r.lazy_unconfirmed.clone() }
+    NamedFnReach { needs: needs.clone(), ambient, req, snapshot: ambient is BodyAmbient.Inherit }
+}
+
+/// Open a named `fn` adapter's lifted body under `reach`.
+priv fn named_fn_open(mut s: State, reach: NamedFnReach, result: blood.TyId, first: u64, locals: Vec<u32>, callable: blood.TyId, adapter: blood.cfg.CallbackAdapter) -> u32 fails { blood.Unsupported } {
+    let id = v_open_body(mut s, result, first, locals, callable, BodyKind.Lifted, reach.ambient, reach.req.expr)?
+    s.bodies[id.to_u64()].adapter = adapter
+    s.bodies[id.to_u64()].snapshot_bits = reach.snapshot
+    s.bodies[id.to_u64()].objc_block = reach.objc_block
+    id
+}
+
+/// Refuse a service `f` needs that its open adapter body cannot reach, as `fn_call_start` does.
+priv fn named_fn_require(env: Env, s: State, reach: NamedFnReach, f: Target) fails { blood.Rejected, blood.Unsupported } {
+    call_require(env, s, reach.req, f, reach.needs)?
+}
+
+/// Call monomorphic `f` from its open adapter body through `call_materialize`, sharing
+/// type-argument checks, bound evidence, and service wiring with direct calls and
+/// `call_named_fn_infer`.
+priv fn named_fn_wire_call(
+    env: Env,
+    mut s: State,
+    reach: NamedFnReach,
+    f: Target,
+    move args: Vec<CArg>,
+    raised: Vec<blood.SlotPath>,
+    sub: Subst,
+    own_ret: blood.TyId,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(reach.req.expr)
+    named_fn_require(env, s, reach, f)?
+    let w = if reach.needs.len() != 0 {
+        call_needs(env, mut s, reach.req, f, reach.needs)?
+    } else {
+        NeedsWiring {}
+    }
+    call_materialize(env, mut s, reach.req.expr, f, sub, args, own_ret, raised, .None, wiring_of(reach.req, .All), at, move w)?
+}
+
+priv fn call_named_fn_wrap(
+    env: Env,
+    mut s: State,
+    f: Target,
+    first: u64,
+    locals: Vec<u32>,
+    signature: Vec<blood.SigParam>,
+    own_ret: blood.TyId,
+    result: blood.TyId,
+    callable: blood.TyId,
+    adapter: blood.cfg.CallbackAdapter,
+    sub: Subst,
+    reach: NamedFnReach,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let e = reach.req.expr
+    let id = named_fn_open(mut s, reach, result, first, locals, callable, adapter)?
+    let args: Vec<CArg> = Vec.with_capacity(locals.len())
+    for i in 0..locals.len() { args.push(v_carg(s, v_local_use(mut s, locals[i], [], signature[i].ty, e), signature[i].binder)) }
+    let body = named_fn_wire_call(env, mut s, reach, f, move args, [], sub, own_ret)?
+    v_end_body(env, mut s, id, body, result, e)?
+}
+
+/// Materialize a monomorphic named `fn` item in a stored position expecting closed `TyNode.Fn`.
+pub fn call_named_fn_stored(env: Env, mut s: State, r: Request, f: Target, fn_ty: blood.TyId) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let e = r.expr
+    let at = site(e)
+    if in_const_or_refined(env) {
+        fail reject(at, blood.Code.InvalidConstExpression, [])
+    }
+    let blood.TyNode.Fn { params, ret } = pat_node(s.b.g.types, fn_ty, at)? else { fail gap(at, blood.Feature.Closure) }
+    let (own, own_ret, _, needs) = named_fn_validate(env, f, at, true, false, false, false)?
+    if own.len() != params.len() { fail reject(at, blood.Code.ArgumentArityMismatch, [blood.DiagArg.Num { n: params.len() }, blood.DiagArg.Num { n: own.len() }]) }
+    let first = s.b.g.locals.rows.len()
+    let locals: Vec<u32> = Vec.with_capacity(own.len())
+    let signature: Vec<blood.SigParam> = Vec.with_capacity(own.len())
+    for i in 0..own.len() {
+        let binder = own[i].binder
+        if binder != params[i].binder {
+            fail reject(at, blood.Code.ConventionMismatch, [blood.DiagArg.Num { n: i }, blood.DiagArg.Conv { b: params[i].binder }, blood.DiagArg.Conv { b: binder }])
+        }
+        let id = import_ty(env, mut s, f.sig.types, f.path, own[i].ty, at)?
+        elab_unify_cty(env, mut s, params[i].ty, id, Rel.Exact, ExpectOrigin.CallbackParam { site: at, index: i.to_u32() }, blood.Code.TypeMismatch)?
+        locals.push(new_local(mut s, id, binder))
+        signature.push(blood.SigParam { binder, ty: id })
+    }
+    let result = import_ty(env, mut s, f.sig.types, f.path, own_ret, at)?
+    elab_unify_cty(env, mut s, ret, result, Rel.Exact, ExpectOrigin.CallbackResult { site: at }, blood.Code.TypeMismatch)?
+    let callable = ty(mut s, blood.TyNode.Fn { params: signature.clone(), ret: result }, at)?
+    let reach = named_fn_reach(r, needs, BodyAmbient.PlainFn, true, false)
+    call_named_fn_wrap(
+        env, mut s, f, first, locals, signature, own_ret, result, callable, .None, args_subst([]), reach,
+    )?
+}
+
+/// Whether a variant's fields can be passed by position: a single field (Rule P′, e.g.
+/// `Option.Some { value: T }`) or all fields named `"0"`, `"1"`, … (Rule P).
+priv fn variant_is_positional(decl: Vec<blood.SigField>) -> bool {
+    decl.len() == 1 || (for k in 0..decl.len() { if decl[k].name != "$k" { break false } } else { true })
+}
+
+/// Desugar a bare enum variant (`.Rename`, `Msg.Rename`, `Option.Some`, `Option<u64>.Some`) passed
+/// directly to a callback or `fn` parameter into the lifted zero-capture closure
+/// `|[move] p0, ...| -> Enum { Enum.Variant([move] p0, ...) }`.
+priv fn call_variant_arg(env: Env, mut s: State, r: Request, t: Target, mut inf: Infer, formal: blood.TyId, e: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(e)
+    let std.meta.ExprNode.EnumInit { ty: ty_def, type_args, variant, .. } = env.d.exprs[e.id] else { fail missing(at, blood.Construct.Malformed) }
+    let (params, ret, plain): (Vec<blood.SigParam>, blood.TyId, bool) = call_callback_formal(t, formal, at)?
+    let formal_ret = below(formal, ret, at)?
+    let (ret_hint, ret_open) = variant_ret_expect(env, mut s, t, mut inf, formal_ret, at)?
+    let ret_mode: Mode = match ret_open {
+        Option.Some(c) => Mode.Check { expected: c, origin: ExpectOrigin.CallbackResult { site: at } }
+        Option.None => Mode.Synth
+    }
+    let elem_req = child_mode(r, e, ret_mode)
+    let owner = agg_owner(env, mut s, elem_req, ty_def, ret_hint, at)?
+    if type_args.len() == 0 && owner.sig.generics.len() != 0 {
+        if ret_hint is Option.Some(hint) && !agg_hint_names(env, s, owner, hint, at)? {
+            fail agg_bad_hint(env, s, elem_req, hint, at)?
+        }
+    }
+    let blood.SigNode.Enum { variants, ownership, .. } = owner.sig.node else {
+        if owner.sig.node is blood.SigNode.Struct {
+            fail agg_name_error(at, blood.Code.TypeMismatch, ".${variant} is not a variant: this type is a struct, and its value is 'Name { field: .. }'")
+        }
+        fail agg_name_error(at, blood.Code.TypeMismatch, ".${variant} is not a variant of this type: write an enum's variant, as Enum.${variant}")
+    }
+    let vi: u64 = for k in 0..variants.len() { if variants[k].name == variant { break k } } else {
+        fail agg_variant_miss(env, owner.path, variant, variants, at)?
+    }
+    let decl = variants[vi].fields
+    if decl.len() == 0 {
+        let msg = if params.len() == 0 {
+            "`$variant` has no fields and is a value, not a function: write `{ => .$variant }` if you need a closure"
+        } else {
+            "`$variant` has no fields and is a value, not a ${params.len()}-argument function"
+        }
+        fail reject(at, blood.Code.TypeMismatch, [blood.DiagArg.Word { text: msg }])
+    }
+    if !variant_is_positional(decl) {
+        let ps = closure_example_params(decl.len())
+        fail reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: "`$variant` names its fields: pass a closure instead, such as `{ $ps => $variant { field: .. } }`" }])
+    }
+    if decl.len() != params.len() {
+        fail reject(at, blood.Code.ArgumentArityMismatch, [blood.DiagArg.Num { n: params.len() }, blood.DiagArg.Num { n: decl.len() }])
+    }
+    let sealed = agg_build_sealed(env, owner.path, at)?
+    if sealed && (variants[vi].private || ownership.is_linear()) {
+        fail agg_name_error(at, blood.Code.SealedFieldWrite, variant)
+    }
+    for k in 0..decl.len() {
+        if decl[k].private && sealed { fail agg_name_error(at, blood.Code.SealedFieldWrite, decl[k].name) }
+        if params[k].binder is blood.Binder.Mut {
+            fail reject(at, blood.Code.ConventionMismatch, [blood.DiagArg.Word { text: "a variant's field takes a value, not `mut`" }])
+        }
+    }
+    let vinf = fill_nominal_start(env, mut s, owner, type_args, ret_hint, at)?
+    if type_args.len() == 0 && ret_hint is Option.None && ret_open is Option.Some(exp_cty) {
+        fill_nominal_from_open(env, mut s, owner, mut vinf, exp_cty, at)?
+    }
+    for i in 0..decl.len() {
+        if !vinf.open() { break }
+        let param_ty = below(formal, params[i].ty, at)?
+        if infer_hint(env, mut s, t.sig, t.path, inf, param_ty, at)? is Option.Some(param_hint) {
+            infer_bind_rel(env, mut s, mut vinf, owner.sig, owner.path, decl[i].ty, param_hint,
+                InferBindPolicy { rel: Rel.Write, origin: ExpectOrigin.CallbackParam { site: at, index: i.to_u32() } })?
+        }
+    }
+    let sub = fill_nominal_close(env, mut s, owner, vinf, at)?
+    let sub_args = subst_args(sub)
+    let expr_id = e.id.to_u32()
+    if open_implicit(env.open, expr_id) {
+        seal_patch(mut s, SealPatch.ImplicitInit { expr: expr_id, owner: owner.path.clone(), type_args: sub_args.clone() })
+    } else if open_args(env.open, expr_id) {
+        seal_patch(mut s, SealPatch.TypeArgs { expr: expr_id, type_args: sub_args.clone() })
+    }
+    let result = ty(mut s, blood.TyNode.Named { slot: owner.path.clone(), args: sub_args }, at)?
+    let field_tys: Vec<blood.TyId> = Vec.with_capacity(decl.len())
+    let first = s.b.g.locals.rows.len()
+    let locals: Vec<u32> = Vec.with_capacity(decl.len())
+    let signature: Vec<blood.SigParam> = Vec.with_capacity(decl.len())
+    for i in 0..decl.len() {
+        let field_ty = import_inst(env, mut s, owner.sig.types, owner.path, decl[i].ty, sub, at)?
+        agg_concrete(env, s.b.g.types, field_ty, at)?
+        infer_bind_rel(env, mut s, mut inf, t.sig, t.path, below(formal, params[i].ty, at)?, field_ty,
+            InferBindPolicy { rel: Rel.Write, origin: ExpectOrigin.CallbackParam { site: at, index: i.to_u32() } })?
+        let binder = params[i].binder
+        // `@inline` splices lifted closures before ownership checking and drops the parameter's
+        // read-only cap (`RootCap.ReadOnly`), so reject non-`Copy` read-borrow parameters here
+        // instead of relying on `blood.own`'s `MovedReadParam`.
+        if binder is .View && call_type_blocker(env, mut s, field_ty, .Bits, at)? is .Some(blocker) {
+            let ps = closure_example_params(decl.len())
+            fail reject(at, blood.Code.ConventionMismatch, [blood.DiagArg.Word { text: "`$variant` moves field ${i + 1}, so a read-borrow callback parameter requires `std.Copy` (${copy_blocker_text(blocker)}): mark the callback parameter `move`, or pass `{ $ps => .$variant(...) }`" }])
+        }
+        let local = new_local(mut s, field_ty, binder)
+        field_tys.push(field_ty)
+        locals.push(local)
+        signature.push(blood.SigParam { binder, ty: field_ty })
+    }
+    infer_bind_rel(env, mut s, mut inf, t.sig, t.path, formal_ret, result,
+        InferBindPolicy { rel: Rel.Write, origin: ExpectOrigin.CallbackResult { site: at } })?
+    let callable = ty(mut s, blood.TyNode.Closure { params: signature, ret: result, forwards_fails: false }, at)?
+    let id = v_open_body(mut s, result, first, locals, callable, BodyKind.Lifted, BodyAmbient.PlainFn, e)?
+    if call_formal_wants_adapter(t, formal, plain) { s.bodies[id.to_u64()].adapter = blood.cfg.CallbackAdapter.Infallible }
+    let vals: Vec<u32> = Vec.with_capacity(locals.len())
+    for i in 0..locals.len() {
+        let place = v_new(mut s, VShape.Place { local: locals[i], path: [] }, field_tys[i], e)
+        vals.push(v_new(mut s, VShape.Use { place, access: params[i].binder, copy: false }, field_tys[i], e))
+    }
+    let body = v_make_vals(env, mut s, blood.cfg.Shape.Enum { variant: vi.to_u32() }, vals, [], result, e)?
+    v_end_body(env, mut s, id, body, result, e)?
+}
+
+/// Non-minting classification of a callback formal's return type for implicit-variant probing.
+priv enum CallbackRetEnum {
+    Enum { path: blood.SlotPath }
+    Open
+    Other
+}
+
+/// Classify an already-imported `s.b.g.types` type (from `inf.binds`) without rebasing or minting
+/// inference variables. Caller-rigid `TyNode.Param` and `SigNode.Refined` map to `Other`.
+priv fn callback_ret_body_ty(env: Env, mut s: State, id: blood.TyId, at: blood.Site) -> CallbackRetEnum fails { blood.Unsupported } {
+    let head = elab_head(mut s, id)
+    let idx = blood.Ordinal.index(head)
+    if idx >= s.b.g.types.nodes.len() { return .Other }
+    match s.b.g.types.nodes[idx] {
+        blood.TyNode.Infer => .Open
+        blood.TyNode.Named { slot, .. } => {
+            if nominal_sig_view(env, slot, at)?.node is blood.SigNode.Enum {
+                .Enum { path: slot.clone() }
+            } else {
+                .Other
+            }
+        }
+        _ => .Other
+    }
+}
+
+/// Resolve `call_callback_formal(t, formal, at)`'s return type through `t.sig` (rebased via
+/// `t.path`) and `inf.binds` without calling `infer_param_cty` or minting inference variables.
+priv fn callback_ret_enum(env: Env, mut s: State, t: Target, inf: Infer, formal: blood.TyId, at: blood.Site) -> CallbackRetEnum fails { blood.Unsupported } {
+    let .Some((_, ret, _)) = (try call_callback_formal(t, formal, at)).ok() else { return .Other }
+    let ridx = blood.Ordinal.index(ret)
+    if ridx >= t.sig.types.nodes.len() { return .Other }
+    match t.sig.types.nodes[ridx] {
+        blood.TyNode.Named { slot, args } => {
+            if inf.self_mode is MatchSelf.Open && is_self_slot(slot) && args.len() == 0 {
+                return match inf.self_ty {
+                    .Some(st) => callback_ret_body_ty(env, mut s, st, at)?
+                    .None => .Open
+                }
+            }
+            let path = rebase(env, t.path, slot, at)?
+            if nominal_sig_view(env, path, at)?.node is blood.SigNode.Enum {
+                .Enum { path }
+            } else {
+                .Other
+            }
+        }
+        blood.TyNode.Param { index } => {
+            let pi = index.to_u64()
+            if pi >= inf.binds.len() { return .Other }
+            match inf.binds[pi] {
+                Bind.Open => .Open
+                Bind.Fixed { ty } => callback_ret_body_ty(env, mut s, ty, at)?
+                Bind.Var { var } => callback_ret_body_ty(env, mut s, InferTable.ty_of(s.elab.inf, var), at)?
+            }
+        }
+        _ => .Other
+    }
+}
+
+/// Closed and open-`Named` return expectation for `call_variant_arg` from a callback's return type.
+priv fn variant_ret_expect(env: Env, mut s: State, t: Target, mut inf: Infer, formal_ret: blood.TyId, at: blood.Site) -> (Option<blood.TyId>, Option<blood.TyId>) fails { blood.Unsupported } {
+    if infer_hint(env, mut s, t.sig, t.path, inf, formal_ret, at)? is Option.Some(h) {
+        return (Option.Some(refine_unwrap(env, mut s, h, at)?), Option.None)
+    }
+    match pat_node(t.sig.types, formal_ret, at)? {
+        blood.TyNode.Named => (Option.None, Option.Some(infer_param_cty(env, mut s, mut inf, t.sig, t.path, formal_ret, ExpectOrigin.CallbackResult { site: at })?))
+        blood.TyNode.Param { index } if index.to_u64() < inf.binds.len() => match inf.binds[index.to_u64()] {
+            Bind.Var { var } => {
+                let cty = InferTable.ty_of(s.elab.inf, var)
+                match elab_try_zonk(mut s, cty)? {
+                    Option.Some(closed) => (Option.Some(refine_unwrap(env, mut s, closed, at)?), Option.None)
+                    Option.None => (Option.None, Option.Some(cty))
+                }
+            }
+            _ => (Option.None, Option.None)
+        }
+        _ => (Option.None, Option.None)
+    }
+}
+

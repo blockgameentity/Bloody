@@ -1,0 +1,652 @@
+/// End-to-end VM, native LLVM, and exported-unwind runtime proofs for `with_timeout(d) { ... }`.
+/// Kept as an embedded source fixture compiled by this checkout's driver against this checkout's
+/// `std/` so the pinned seed does not have to parse `with_timeout` directly during bootstrap.
+namespace blood.drive;
+
+priv fn wt_scratch() -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let tmp: str = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? ""
+    let parent: str = if tmp != "" { tmp } else { "/tmp" }
+    std.os.temp_dir(parent, "with-timeout-e2e")?
+}
+
+priv fn wt_write(path: str, text: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let bytes = std.bytes.of_str(text)
+    std.os.replace_file(path, bytes.view_of(), std.os.Durability.RenameOnly)?
+}
+
+priv const WITH_TIMEOUT_APP_SRC: str = """
+namespace wt_e2e;
+
+struct Boom { msg: str }
+struct Req { ms: u64 }
+
+fn Req.with_timeout(move r: Req, ms: u64) -> Req {
+    let _ = r.ms
+    Req { ms }
+}
+
+fn contextual_ident(with_timeout: u64) -> u64 {
+    with_timeout + 5u64
+}
+
+fn mk_long(prefix: str, n: u64) -> str {
+    let s = prefix.clone()
+    for _ in 0u64..n { s.push("-heap-payload") }
+    s
+}
+
+fn fail_boom(label: str) -> str fails { Boom } {
+    fail Boom { msg: mk_long(label, 4u64) }
+}
+
+// Split across two functions to stay under the 63-capture bitset limit (#581).
+fn run_vm_cases_part1() -> u8 needs { std.tasks.Tasks } {
+    // 1. Fast ok (scalar and heap str) returns immediately; virtual clock does NOT advance to `d`.
+    let t0 = std.tasks.fiber_now()
+    let v_ok: u64 = try {
+        with_timeout(std.time.seconds(10)) { 42u64 }
+    } catch {
+        std.tasks.Timeout {} => 0u64
+    }
+    let t1 = std.tasks.fiber_now()
+    if v_ok != 42u64 || t1 - t0 >= 1_000_000_000u64 { return 10u8 }
+
+    let s_ok: str = try {
+        with_timeout(std.time.seconds(10)) { mk_long("fast", 4u64) }
+    } catch {
+        std.tasks.Timeout {} => "timeout"
+    }
+    if s_ok != mk_long("fast", 4u64) { return 11u8 }
+
+    // 2. Fast `fail E` returns `E` immediately without advancing virtual clock to `d`.
+    let t2 = std.tasks.fiber_now()
+    let e_tag: str = try {
+        let _ = with_timeout(std.time.seconds(10)) { fail_boom("fast-err")? }
+        "ok"
+    } catch {
+        Boom { msg } => if msg == mk_long("fast-err", 4u64) { "boom" } else { "bad-boom" }
+        std.tasks.Timeout {} => "timeout"
+    }
+    let t3 = std.tasks.fiber_now()
+    if e_tag != "boom" || t3 - t2 >= 1_000_000_000u64 { return 12u8 }
+
+    // 3. Slow work times out with `Timeout` and cancels body's `scope_token()` directly and child tasks via `all`.
+    let saw_cancel = std.sync.Atomic.new(0u64)
+    let child_cancel = std.sync.Atomic.new(0u64)
+    let t4 = std.tasks.fiber_now()
+    let slow_tag: u64 = try {
+        with_timeout(std.time.millis(25)) {
+            let tok = std.tasks.scope_token()
+            // `scope_cancelled()` is always false under the BIR VM (std/tasks.blood);
+            // native `run_threaded_cases` checks `scope_cancelled() == true`.
+            if tok.wait_timeout(5_000_000_000u64) && tok.is_cancelled() && !std.tasks.scope_cancelled() {
+                saw_cancel.store(1u64, std.sync.Ordering.Release)
+            }
+            mk_long("late-heap", 4u64)
+        }
+        0u64
+    } catch {
+        std.tasks.Timeout {} => 1u64
+    }
+    let child_tag: u64 = try {
+        with_timeout(std.time.millis(25)) {
+            let _ = all {
+                scope {
+                    std.tasks.scope_token().wait()
+                    child_cancel.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                },
+                scope {
+                    std.tasks.scope_token().wait()
+                    child_cancel.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                },
+            }
+            0u64
+        }
+    } catch {
+        std.tasks.Timeout {} => 1u64
+    }
+    let t5 = std.tasks.fiber_now()
+    if slow_tag != 1u64 || child_tag != 1u64 { return 13u8 }
+    if std.sync.Atomic.into_inner(move saw_cancel) != 1u64 { return 14u8 }
+    if std.sync.Atomic.into_inner(move child_cancel) != 2u64 { return 15u8 }
+    if t5 - t4 < 50_000_000u64 || t5 - t4 >= 1_000_000_000u64 { return 16u8 }
+
+    // 4. `d == 0` and `d < 0` fail `Timeout` deterministically WITHOUT running body.
+    let ran = std.sync.Atomic.new(0u64)
+    for bad_ns in [0i64, -1i64, -1_000_000_000i64] {
+        let got = try {
+            let _ = with_timeout(std.time.Duration { ns: bad_ns }) {
+                ran.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                99u64
+            }
+            false
+        } catch {
+            std.tasks.Timeout {} => true
+        }
+        if !got { return 17u8 }
+    }
+    if std.sync.Atomic.into_inner(move ran) != 0u64 { return 18u8 }
+
+    // 5. Parent scope cancellation while `with_timeout` waits does NOT misreport `Timeout`.
+    let parent_res: u64 = scope {
+        let ptok = std.tasks.scope_token()
+        let canceller = fork {
+            std.tasks.fiber_sleep(10_000_000u64)
+            ptok.cancel()
+        }
+        let code: u64 = try {
+            with_timeout(std.time.seconds(10)) {
+                std.tasks.sleep(std.time.seconds(20))?
+                1u64
+            }
+        } catch {
+            std.tasks.Cancelled {} => 2u64
+            std.tasks.Timeout {} => 3u64
+        }
+        std.tasks.Task.join_ok(move canceller)
+        code
+    }
+    if parent_res != 2u64 { return 19u8 }
+    0u8
+}
+
+fn run_vm_cases_part2() -> u8 needs { std.tasks.Tasks } {
+    // 6. Already-cancelled parent scope with `d > 0` does NOT misreport `Timeout`.
+    let pre_cancel_res: u64 = scope {
+        std.tasks.scope_token().cancel()
+        try {
+            with_timeout(std.time.seconds(10)) {
+                std.tasks.sleep(std.time.seconds(1))?
+                1u64
+            }
+        } catch {
+            std.tasks.Cancelled {} => 2u64
+            std.tasks.Timeout {} => 3u64
+        }
+    }
+    if pre_cancel_res != 2u64 { return 20u8 }
+
+    // 7. Nested with_timeout (inner expires first vs outer expires first).
+    let inner_exp: u64 = try {
+        with_timeout(std.time.seconds(5)) {
+            try {
+                with_timeout(std.time.millis(10)) {
+                    std.tasks.sleep(std.time.seconds(5))?
+                    1u64
+                }
+            } catch {
+                std.tasks.Timeout {} => 7u64
+                std.tasks.Cancelled {} => 8u64
+            }
+        }
+    } catch {
+        std.tasks.Timeout {} => 9u64
+    }
+    if inner_exp != 7u64 { return 21u8 }
+
+    let inner_saw = std.sync.Atomic.new(0u64)
+    let outer_exp: u64 = try {
+        with_timeout(std.time.millis(10)) {
+            try {
+                with_timeout(std.time.seconds(5)) {
+                    std.tasks.sleep(std.time.seconds(10))?
+                    1u64
+                }
+            } catch {
+                std.tasks.Timeout {} => { inner_saw.store(7u64, std.sync.Ordering.Release); 7u64 }
+                std.tasks.Cancelled {} => { inner_saw.store(8u64, std.sync.Ordering.Release); 8u64 }
+            }
+        }
+    } catch {
+        std.tasks.Timeout {} => 9u64
+    }
+    if outer_exp != 9u64 || std.sync.Atomic.into_inner(move inner_saw) != 8u64 { return 22u8 }
+
+    // 8. Diverging body with expected type + contextual identifier & method.
+    let div_tag: str = try {
+        let _: str = with_timeout(std.time.millis(10)) {
+            std.tasks.scope_token().wait()
+            fail Boom { msg: mk_long("div", 3u64) }
+        }
+        "ok"
+    } catch {
+        std.tasks.Timeout {} => "timeout"
+        Boom { .. } => "boom"
+    }
+    if div_tag != "timeout" { return 23u8 }
+    if contextual_ident(4u64) != 9u64 { return 24u8 }
+    let req = Req { ms: 1u64 }.with_timeout(77u64)
+    if req.ms != 77u64 { return 25u8 }
+
+    // 9. Unbounded `scope_token().wait()` directly in `body` wakes on timeout and raises `Timeout`.
+    let t6 = std.tasks.fiber_now()
+    let wait_woke = std.sync.Atomic.new(0u64)
+    let wait_timed: bool = try {
+        with_timeout(std.time.millis(10)) {
+            std.tasks.scope_token().wait()
+            wait_woke.store(1u64, std.sync.Ordering.Release)
+        }
+        false
+    } catch {
+        std.tasks.Timeout {} => true
+    }
+    let t7 = std.tasks.fiber_now()
+    if !wait_timed || std.sync.Atomic.into_inner(move wait_woke) != 1u64 { return 26u8 }
+    if t7 - t6 < 10_000_000u64 || t7 - t6 >= 1_000_000_000u64 { return 27u8 }
+    0u8
+}
+
+fn run_vm_cases() -> u8 needs { std.tasks.Tasks } {
+    let rc = run_vm_cases_part1()
+    if rc != 0u8 { rc } else { run_vm_cases_part2() }
+}
+
+fn run_threaded_cases() -> u8 needs { std.tasks.Tasks } {
+    // 1. Fast ok (heap str) cancels timer immediately.
+    let s_ok: str = try {
+        with_timeout(std.time.seconds(10)) { mk_long("thr-ok", 4u64) }
+    } catch {
+        std.tasks.Timeout {} => "timeout"
+    }
+    if s_ok != mk_long("thr-ok", 4u64) { return 30u8 }
+
+    // 2. Fast fail (heap str) cancels timer immediately.
+    let e_ok: bool = try {
+        let _ = with_timeout(std.time.seconds(10)) { fail_boom("thr-err")? }
+        false
+    } catch {
+        Boom { msg } => msg == mk_long("thr-err", 4u64)
+        std.tasks.Timeout {} => false
+    }
+    if !e_ok { return 31u8 }
+
+    // 3. Slow work times out and cancels body's `scope_token()` and `scope_cancelled()`.
+    let saw_tok = std.sync.Atomic.new(0u64)
+    let saw_sc = std.sync.Atomic.new(0u64)
+    let timed: bool = try {
+        let _ = with_timeout(std.time.millis(30)) {
+            let tok = std.tasks.scope_token()
+            if tok.wait_timeout(5_000_000_000u64) {
+                saw_tok.store(1u64, std.sync.Ordering.Release)
+            }
+            if std.tasks.scope_cancelled() {
+                saw_sc.store(1u64, std.sync.Ordering.Release)
+            }
+            mk_long("thr-late", 4u64)
+        }
+        false
+    } catch {
+        std.tasks.Timeout {} => true
+    }
+    if !timed { return 32u8 }
+    if std.sync.Atomic.into_inner(move saw_tok) != 1u64 { return 33u8 }
+    if std.sync.Atomic.into_inner(move saw_sc) != 1u64 { return 34u8 }
+
+    // 4. `d <= 0` fails deterministically without running body.
+    let ran = std.sync.Atomic.new(0u64)
+    let zero_ok = try {
+        let _ = with_timeout(std.time.Duration { ns: 0i64 }) {
+            ran.store(1u64, std.sync.Ordering.Release)
+            1u64
+        }
+        false
+    } catch {
+        std.tasks.Timeout {} => true
+    }
+    if !zero_ok || std.sync.Atomic.into_inner(move ran) != 0u64 { return 35u8 }
+
+    // 5. Parent scope cancellation does NOT misreport `Timeout`.
+    let started = std.sync.WaitFlag.new()
+    defer started.close()
+    let parent_code: u64 = scope {
+        let ptok = std.tasks.scope_token()
+        let canceller = fork {
+            let _ = started.wait_timeout(5_000_000_000u64)
+            ptok.cancel()
+        }
+        let code: u64 = try {
+            with_timeout(std.time.seconds(10)) {
+                started.notify_all()
+                std.tasks.sleep(std.time.seconds(20))?
+                1u64
+            }
+        } catch {
+            std.tasks.Cancelled {} => 2u64
+            std.tasks.Timeout {} => 3u64
+        }
+        std.tasks.Task.join_ok(move canceller)
+        code
+    }
+    if parent_code != 2u64 { return 36u8 }
+
+    // 6. Diverging body with expected type (fast fail) compiles and runs cleanly on native LLVM.
+    let div_ok: bool = try {
+        let _: str = with_timeout(std.time.seconds(5)) { fail Boom { msg: mk_long("thr-div", 3u64) } }
+        false
+    } catch {
+        Boom { msg } => msg == mk_long("thr-div", 3u64)
+        std.tasks.Timeout {} => false
+    }
+    if !div_ok { return 37u8 }
+
+    // 7. Unbounded `scope_token().wait()` directly in `body` wakes solely on timeout cancellation.
+    let wait_woke = std.sync.Atomic.new(0u64)
+    let wait_timed: bool = try {
+        with_timeout(std.time.millis(30)) {
+            std.tasks.scope_token().wait()
+            wait_woke.store(1u64, std.sync.Ordering.Release)
+        }
+        false
+    } catch {
+        std.tasks.Timeout {} => true
+    }
+    if !wait_timed || std.sync.Atomic.into_inner(move wait_woke) != 1u64 { return 38u8 }
+    0u8
+}
+
+test "with_timeout runtime on Tasks.Deterministic VM" {
+    let rc = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { run_vm_cases() }
+    assert rc == 0u8
+}
+
+fn main() -> u8 {
+    // Native `Tasks.Deterministic` runs `Tasks.fork` inline with no OS threads (matching
+    // `race_ok_e2e_tests.blood`), so only fast completion and `d <= 0` apply here; concurrent
+    // deadline cancellation under `Tasks.Deterministic` is tested on the BIR VM above.
+    let ok_det: bool = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let a = try { with_timeout(std.time.seconds(5)) { 7u64 } } catch { std.tasks.Timeout {} => 0u64 }
+        let b = try { let _ = with_timeout(std.time.Duration { ns: -1i64 }) { 1u64 }; false } catch { std.tasks.Timeout {} => true }
+        a == 7u64 && b
+    }
+    if !ok_det { return 1u8 }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } { run_threaded_cases() }
+}
+"""
+
+test "drive e2e: with_timeout runs on VM and native LLVM under RT scrub" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = wt_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
+        wt_write("$dir/workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })?
+        wt_write("$dir/package.blood", "Package {\n    name: \"wt_e2e\"\n    src: \"src\"\n}\n")?
+        wt_write("$dir/src/app.blood", WITH_TIMEOUT_APP_SRC)?
+        let db = "$dir/db"
+        tgt_test_with_std(db, dir, "src/app.blood", .Vm, 1, mut std_lib, std_id)?
+        let llvm_bin = "$dir/app-llvm"
+        let build_rep = tgt_run_with_std(tgt_inv(db, Command.Build { entry: "wt_e2e.main", out: llvm_bin.clone() }), dir, mut std_lib, std_id)?
+        if build_rep.code != 0u8 { std.os.eprint("build rep: ${build_rep.text}")? }
+        assert build_rep.code == 0u8
+        let run_cmd = std.sys.command("/usr/bin/env")
+        for arg in ["BLOOD_RT_SCRUB=1", "BLOOD_RT_NOCACHE=1", llvm_bin.clone()] { std.sys.arg(mut run_cmd, arg) }
+        std.sys.timeout(mut run_cmd, 30_000_000_000u64)
+        let run_out = std.sys.Process.run_status(run_cmd)?
+        let rc = blood.drive_core.exit_code(run_out.status)
+        if rc != 0 {
+            std.os.eprint("native rc=$rc stdout: ${run_out.stdout}\nnative stderr: ${run_out.stderr}") ?? ()
+        }
+        assert rc == 0
+    }
+}
+
+priv const WITH_TIMEOUT_UNWIND_PROBE: str = """
+namespace std.tasks;
+
+priv struct WtErr { msg: str }
+priv fn wt_unwind_check(ok: bool) requires ok {}
+
+priv fn wt_unwind_big() -> str {
+    let s = ""
+    let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    for _i: u64 in 0u64..800u64 { s.push(chunk) }
+    s
+}
+
+/// Traps on the root `scope_exit` (`frame.parent_cancel_addr == 0`, the outer `with_timeout`
+/// frame, after arm 0's inner scope has exited and populated `arm0_l` / `err0_l`), verifying the
+/// unwind cleanup thunk drops them once.
+priv layer WtTrapOuterBlkTasks: Tasks {
+    fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame { det_scope_enter(parent, max_concurrency, 0x9e3779b97f4a7c15u64) }
+    fn scope_exit(frame: ScopeFrame) {
+        let is_outer = frame.parent_cancel_addr == 0u64
+        if std.rt.fibers_active() { det_scope_exit(frame) } else { blocking_scope_exit(frame) }
+        if is_outer { wt_unwind_check(false) }
+    }
+    fn scope_context(next: Option<CancelToken>) -> CancelToken { std.rt.exchange_scope(next) }
+    fn token(frame: ScopeFrame) -> CancelToken { ScopeFrame.token(frame) }
+    fn fork(frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> {
+        det_task_done(scope_task_cancel_key(frame), if std.rt.fibers_active() { det_fork_id(frame, job) } else { blocking_fork_id(frame, job) })
+    }
+    fn join(task_id: u64, cell: TaskCell) {
+        if std.rt.fibers_active() { fiber_join(task_id) } else { std.rt.task_native_join(task_id, cell.addr) }
+    }
+    fn join_raw(move task: Task<(), NoError>) { if std.rt.fibers_active() { det_join_raw(move task) } else { native_join_raw(move task, .Blocking) } }
+    fn cancel(token: CancelToken) { if std.rt.fibers_active() { det_cancel(token) } else { native_cancel(token) } }
+    fn is_cancelled(token: CancelToken) -> bool { det_is_cancelled(token) }
+    fn yield_now(frame: ScopeFrame) -> u64 { det_yield(frame) }
+    fn width() -> u64 { 4u64 }
+    fn carrier_limit() -> u64 { 64u64 }
+}
+
+@export("wt_ok_str")
+fn wt_ok_str() -> u64 {
+    provide { Tasks = PoolTasks } {
+        try {
+            let s: str = with_timeout(std.time.seconds(5)) { wt_unwind_big() }
+            s.len()
+        } catch { Timeout {} => 1u64 }
+    }
+}
+
+@export("wt_err_str")
+fn wt_err_str() -> u64 {
+    provide { Tasks = PoolTasks } {
+        try {
+            let s: str = with_timeout(std.time.seconds(5)) { fail WtErr { msg: wt_unwind_big() } }
+            s.len()
+        } catch {
+            WtErr { msg } => msg.len()
+            Timeout {} => 1u64
+        }
+    }
+}
+
+@export("wt_timeout_drop")
+fn wt_timeout_drop() -> u64 {
+    provide { Tasks = PoolTasks } {
+        try {
+            let s: str = with_timeout(std.time.millis(15)) {
+                let tok = scope_token()
+                let _ = tok.wait_timeout(5_000_000_000u64)
+                wt_unwind_big()
+            }
+            s.len()
+        } catch { Timeout {} => 77u64 }
+    }
+}
+
+@export("wt_nonpos")
+fn wt_nonpos() -> u64 {
+    provide { Tasks = PoolTasks } {
+        try {
+            let s: str = with_timeout(std.time.Duration { ns: 0i64 }) { wt_unwind_big() }
+            s.len()
+        } catch { Timeout {} => 55u64 }
+    }
+}
+
+@export("wt_trap_outer_ok")
+fn wt_trap_outer_ok() -> u64 {
+    provide { Tasks = WtTrapOuterBlkTasks } {
+        try {
+            let s: str = with_timeout(std.time.seconds(5)) { wt_unwind_big() }
+            s.len()
+        } catch { Timeout {} => 1u64 }
+    }
+}
+
+@export("wt_trap_outer_err")
+fn wt_trap_outer_err() -> u64 {
+    provide { Tasks = WtTrapOuterBlkTasks } {
+        try {
+            let s: str = with_timeout(std.time.seconds(5)) { fail WtErr { msg: wt_unwind_big() } }
+            s.len()
+        } catch {
+            WtErr { msg } => msg.len()
+            Timeout {} => 1u64
+        }
+    }
+}
+"""
+
+priv const WITH_TIMEOUT_UNWIND_HOST: str = """
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <unistd.h>
+extern void *__libc_malloc(size_t);
+extern void *__libc_calloc(size_t, size_t);
+extern void *__libc_realloc(void *, size_t);
+extern void __libc_free(void *);
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_track = 0;
+static const char *g_case = "";
+static void *g_live[1024];
+static void *g_freed[1024];
+static unsigned long g_allocs = 0, g_frees = 0, g_double_free = 0;
+static int in_band(size_t n) { return n >= 90000 && n <= 262144; }
+static void note_alloc(void *p, size_t n) {
+  if (!p || !in_band(n)) return;
+  pthread_mutex_lock(&g_mu);
+  if (g_track) {
+    for (int i = 0; i < 1024; i++) if (g_freed[i] == p) g_freed[i] = 0;
+    for (int i = 0; i < 1024; i++) if (!g_live[i]) { g_live[i] = p; break; }
+    g_allocs++;
+  }
+  pthread_mutex_unlock(&g_mu);
+}
+static int take_live(void *p) {
+  int found = 0;
+  if (!p) return 0;
+  pthread_mutex_lock(&g_mu);
+  if (g_track) {
+    for (int i = 0; i < 1024; i++) {
+      if (g_live[i] == p) {
+        g_live[i] = 0;
+        for (int j = 0; j < 1024; j++) if (!g_freed[j]) { g_freed[j] = p; break; }
+        g_frees++;
+        found = 1;
+        break;
+      }
+    }
+    if (!found) {
+      for (int i = 0; i < 1024; i++) {
+        if (g_freed[i] == p) {
+          g_double_free++;
+          fprintf(stderr, "DOUBLE_FREE %s: ptr=%p\\n", g_case, p);
+          fflush(stderr);
+          _exit(99);
+        }
+      }
+    }
+  }
+  pthread_mutex_unlock(&g_mu);
+  return found;
+}
+static void restore_live(void *p) {
+  pthread_mutex_lock(&g_mu);
+  if (g_track) {
+    for (int i = 0; i < 1024; i++) if (g_freed[i] == p) { g_freed[i] = 0; break; }
+    for (int i = 0; i < 1024; i++) if (!g_live[i]) { g_live[i] = p; break; }
+    if (g_frees > 0) g_frees--;
+  }
+  pthread_mutex_unlock(&g_mu);
+}
+void *malloc(size_t n) { void *p = __libc_malloc(n); note_alloc(p, n); return p; }
+void *calloc(size_t a, size_t b) { void *p = __libc_calloc(a, b); note_alloc(p, a * b); return p; }
+void *realloc(void *p, size_t n) {
+  int had = take_live(p);
+  void *q = __libc_realloc(p, n);
+  if (!q && n != 0) { if (had) restore_live(p); return 0; }
+  note_alloc(q, n);
+  return q;
+}
+void free(void *p) { (void)take_live(p); __libc_free(p); }
+static void reset_track(const char *name) {
+  pthread_mutex_lock(&g_mu);
+  g_case = name; g_track = 1;
+  for (int i = 0; i < 1024; i++) { g_live[i] = 0; g_freed[i] = 0; }
+  g_allocs = 0; g_frees = 0; g_double_free = 0;
+  pthread_mutex_unlock(&g_mu);
+}
+static int check_case(const char *name, unsigned long want_min, unsigned long want_max) {
+  pthread_mutex_lock(&g_mu);
+  unsigned long a = g_allocs, f = g_frees, df = g_double_free;
+  g_track = 0;
+  pthread_mutex_unlock(&g_mu);
+  if (df != 0 || a < want_min || a > want_max || a != f) {
+    fprintf(stderr, "LEAK %s: allocs=%lu frees=%lu double_free=%lu want=[%lu,%lu]\\n", name, a, f, df, want_min, want_max);
+    return 0;
+  }
+  return 1;
+}
+typedef uint64_t (*u_fn)(void);
+int main(int argc, char **argv) {
+  alarm(25);
+  if (argc < 2) return 1;
+  void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+  if (!h) { fprintf(stderr, "dlopen: %s\\n", dlerror()); return 2; }
+  u_fn f_ok = (u_fn)dlsym(h, "wt_ok_str");
+  u_fn f_err = (u_fn)dlsym(h, "wt_err_str");
+  u_fn f_to = (u_fn)dlsym(h, "wt_timeout_drop");
+  u_fn f_np = (u_fn)dlsym(h, "wt_nonpos");
+  u_fn f_tok = (u_fn)dlsym(h, "wt_trap_outer_ok");
+  u_fn f_terr = (u_fn)dlsym(h, "wt_trap_outer_err");
+  if (!f_ok || !f_err || !f_to || !f_np || !f_tok || !f_terr) return 3;
+  reset_track("ok"); if (f_ok() != 102400) return 10; if (!check_case("ok", 1, 8)) return 11;
+  reset_track("err"); if (f_err() != 102400) return 12; if (!check_case("err", 1, 8)) return 13;
+  reset_track("timeout"); if (f_to() != 77) return 14; if (!check_case("timeout", 1, 8)) return 15;
+  reset_track("nonpos"); if (f_np() != 55) return 16; if (!check_case("nonpos", 0, 0)) return 17;
+  reset_track("trap_ok"); if (f_tok() != 0) return 18; if (!check_case("trap_ok", 1, 8)) return 19;
+  reset_track("trap_err"); if (f_terr() != 0) return 20; if (!check_case("trap_err", 1, 8)) return 21;
+  reset_track("ok_after"); if (f_ok() != 102400) return 22; if (!check_case("ok_after", 1, 8)) return 23;
+  return 0;
+}
+"""
+
+test "cdylib: with_timeout exported unwind drops heap slots without leak or double-free" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !std.os.linux() { return }
+        let dir = wt_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        drive_copy_std(dir)?
+        wt_write("$dir/std/tasks_with_timeout_unwind_probe.blood", WITH_TIMEOUT_UNWIND_PROBE)?
+        wt_write("$dir/workspace.blood", "Workspace { members: [\".\", \"std\"] }\n")?
+        wt_write("$dir/package.blood", "Package {\n    name: \"wt_unwind\"\n    src: \"src\"\n}\n")?
+        wt_write("$dir/src/lib.blood", "namespace wt_unwind;\nfn unused() -> u64 { 0u64 }\n")?
+        let lib_path = "$dir/libwt_unwind.so"
+        let inv = parse_args(["build", "--dev", "--cdylib", "std.tasks", "-o", lib_path.clone()], "$dir/db", blood.diag.RenderFormat.Compact)?
+        let rep = tgt_run(inv, dir)?
+        if rep.code != 0u8 { std.os.eprint("cdylib rep: ${rep.text}")? }
+        assert rep.code == 0u8
+        wt_write("$dir/host.c", WITH_TIMEOUT_UNWIND_HOST)?
+        let cc = std.sys.command(blood.drive_core.cc_program())
+        for arg in ["-std=c11", "-O2", "-pthread", "-rdynamic", "$dir/host.c", "-o", "$dir/host", "-ldl"] { std.sys.arg(mut cc, arg) }
+        let cc_out = std.sys.Process.run_status(cc)?
+        if blood.drive_core.exit_code(cc_out.status) != 0 { std.os.eprint("cc stderr: ${cc_out.stderr}") ?? () }
+        assert blood.drive_core.exit_code(cc_out.status) == 0
+        let run = std.sys.command("/usr/bin/env")
+        for arg in ["BLOOD_RT_NOCACHE=1", "BLOOD_RT_SCRUB=1", "$dir/host", lib_path] { std.sys.arg(mut run, arg) }
+        std.sys.timeout(mut run, 25_000_000_000u64)
+        let out = std.sys.Process.run_status(run)?
+        if blood.drive_core.exit_code(out.status) != 0 {
+            std.os.eprint("wt unwind host rc=${blood.drive_core.exit_code(out.status)} stderr=${out.stderr}") ?? ()
+        }
+        assert blood.drive_core.exit_code(out.status) == 0
+    }
+}

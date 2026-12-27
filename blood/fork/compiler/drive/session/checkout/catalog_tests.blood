@@ -1,0 +1,147 @@
+/// Unit tests for `compiler/drive/session/checkout/catalog.blood`: streamed `catalog_index_save`
+/// parity and bounded allocation, `pack_local_catalog` sizing, and owned-frame index building.
+namespace blood.drive;
+
+priv fn cat_test_decls(n: u64) -> Vec<V2Decl> {
+    let decls: Vec<V2Decl> = Vec.with_capacity<V2Decl>(n)
+    for i in 0u64..n {
+        decls.push(ck_test_decl(
+            i,
+            "blood.drive.stream_mod_${i % 19u64}",
+            "long_symbol_name_for_stream_test_${i}",
+            "compiler/drive/stream_dir_${i % 37u64}/file_${i}.blood",
+            i % 3u64 != 0u64,
+            i % 9u64 == 0u64,
+        ))
+    }
+    decls
+}
+
+test "catalog_index_save streams owned indexes byte-identically without a full-frame copy" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = checkout_test_scratch("b2-cat-idx-stream")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        // Empty, single-row, and multi-chunk (crossing 8 KiB chunk and slab boundaries).
+        for count in [0u64, 1u64, 450u64] {
+            let decls = cat_test_decls(count)
+            let (key, _frame, offs_opt) = pack_local_catalog(CheckoutCatalog { runtime: [], declarations: decls.clone() })
+            let .Some(offs) = move offs_opt else { assert false; return }
+            let .Some(frozen) = catalog_index_build_from_decls(decls) else { assert false; return }
+            let .Some(want) = catalog_index_frame(key, frozen, offs.view_of()) else { assert false; return }
+
+            let b0 = std.perf.heap_bytes()
+            let w = catalog_index_save(dir, .Staged, key, frozen, offs.view_of())
+            let b1 = std.perf.heap_bytes()
+            assert w.miss is .None
+            assert w.written == want.len()
+            let got = std.sys.Fs.read(catalog_index_file_in(dir, .Staged).path)?
+            assert got == want
+            assert catalog_index_frame_ok(got.view_of(), key)
+            // No leftover sibling temp files from AtomicFile.
+            assert std.sys.Fs.list(dir)?.len() == 1u64
+
+            if count == 450u64 {
+                assert want.len() > 8u64 * CATALOG_INDEX_CHUNK_LEN
+                // Streamed save allocates only header, offsets, 8 KiB carry, and digest table.
+                assert b1 - b0 < want.len() / 2u64
+
+                // Externally backed index falls back to catalog_index_frame with identical bytes.
+                let packed = blood.codec.pack(frozen)
+                let .Some(parsed) = blood.ingest.frozen_checkout_index_parse(packed.view_of(), 0u64, packed.len() + 64u64) else { assert false; return }
+                let backing = std.MmapTableBacking.Mem { bytes: std.bytes.Bytes.from_vec(move packed) }
+                let .Some(backed) = blood.ingest.frozen_checkout_index_from_backing(move parsed, move backing) else { assert false; return }
+                let bw = catalog_index_save(dir, .Accepted, key, backed, offs.view_of())
+                assert bw.miss is .None && bw.written == want.len()
+                assert std.sys.Fs.read(catalog_index_file_in(dir, .Accepted).path)? == want
+
+                // Empty offsets and missing parent directory fail closed with miss.
+                let empty_offs: Vec<u32> = []
+                assert catalog_index_save(dir, .Staged, key, frozen, empty_offs.view_of()).miss is .Some
+                assert catalog_index_save("$dir/no-such-parent", .Staged, key, frozen, offs.view_of()).miss is .Some
+
+                // Rename failure (target path is an existing directory) fails closed and removes the temp file.
+                let bad_dir = checkout_test_scratch("b2-cat-idx-isdir")?
+                defer { std.os.remove_all(bad_dir) ?? () }
+                let blocker = catalog_index_file_in(bad_dir, .Staged).path
+                std.sys.Fs.create_dir(blocker)?
+                assert catalog_index_save(bad_dir, .Staged, key, frozen, offs.view_of()).miss is .Some
+                assert std.sys.Fs.list(bad_dir)?.len() == 1u64
+            }
+        }
+    }
+}
+
+test "pack_local_catalog reserves 256 B/decl and catalog_index_save_fresh skips frame when decls are kept" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = checkout_test_scratch("b2-cat-pack-est")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        let n = 200u64
+        let decls: Vec<V2Decl> = Vec.with_capacity<V2Decl>(n)
+        for i in 0u64..n {
+            decls.push(ck_test_decl(
+                i,
+                "blood.drive.m${i % 19u64}",
+                "sym_name_${i}",
+                "compiler/drive/d${i % 37u64}/f${i}.blood",
+                i % 3u64 != 0u64,
+                false,
+            ))
+        }
+        let est = catalog_pack_estimate(n, 0u64)
+        let init_cap = CATALOG_HEADER_LEN + est + catalog_decls_table_len(est)
+        let (key, frame, offs_opt) = pack_local_catalog(CheckoutCatalog { runtime: [], declarations: decls.clone() })
+        let .Some(offs) = move offs_opt else { assert false; return }
+        assert CATALOG_DECL_EST_BYTES == 256u64
+        // Packed rows exceed the old 96 B/decl hint yet fit inside the initial 256 B/decl allocation.
+        assert frame.len() > n * 160u64
+        assert frame.len() <= init_cap
+        assert frame.cap() == catalog_frame_begin(init_cap).cap()
+
+        // When (decls, offsets) are kept, frame is dropped without being read (even if empty).
+        let w_decls = catalog_index_save_fresh(dir, .Staged, key, [], .Some(decls.clone()), .Some(offs.clone()))
+        assert w_decls.miss is .None
+        let from_decls = std.sys.Fs.read(catalog_index_file_in(dir, .Staged).path)?
+
+        // Fallback scans the owned frame body and produces identical bytes; corrupt frame fails closed.
+        let w_bytes = catalog_index_save_fresh(dir, .Accepted, key, frame.clone(), .None, .None)
+        assert w_bytes.miss is .None
+        assert std.sys.Fs.read(catalog_index_file_in(dir, .Accepted).path)? == from_decls
+        assert catalog_index_save_fresh(dir, .Accepted, key, [], .None, .None).miss is .Some
+
+        // save_catalog works with owned frame + kept (decls, offsets) in a clean directory.
+        let dir2 = checkout_test_scratch("b2-cat-save-owned")?
+        defer { std.os.remove_all(dir2) ?? () }
+        let sw = save_catalog(dir2, .None, CatalogImage { key, fresh: .Some(move frame), decls: .Some(move decls), offsets: .Some(move offs) })
+        assert sw.miss is .None
+        assert std.sys.Fs.read(catalog_index_file_in(dir2, .Accepted).path)? == from_decls
+    }
+}
+
+/// Test-only digest of a packed `CheckoutCatalog` body (`runtime_bytes || decls_bytes`),
+/// shared with `read_tests.blood` and `query_v2_tests.blood`.
+priv fn catalog_body_digest(body: [u8]) -> Option<blood_core.ContentDigest> {
+    let split = checkout_runtime_end(body) ?? return .None
+    let (decls_digest, _) = catalog_decls_hash(body[split..body.len()], false)
+    let hdr = CatalogFrameHeader {
+        runtime_len: split,
+        decls_len: body.len() - split,
+        runtime_digest: blood_core.digest(CATALOG_RUNTIME_DOMAIN, body[0u64..split]),
+        decls_digest,
+    }
+    let encoded = catalog_header_encode(hdr, CATALOG_HEADER_LEN)
+    .Some(blood_core.digest(CATALOG_DOMAIN, encoded.view_of()))
+}
+
+/// Test-only helper that verifies `body`'s catalog digest against `key` and delegates indexing
+/// to `catalog_index_save_fresh` so production keeps a single scan-and-save path.
+priv fn catalog_index_save_from_bytes(dir: str, slot: CatalogSlot, key: blood_core.ContentDigest, body: [u8]) -> CheckoutWrite needs { std.sys.Fs } {
+    let .Some((got, frame)) = catalog_frame_from_body(body) else {
+        return CheckoutWrite { miss: .Some("catalog digest mismatch") }
+    }
+    if got != key {
+        return CheckoutWrite { miss: .Some("catalog digest mismatch") }
+    }
+    catalog_index_save_fresh(dir, slot, key, move frame, .None, .None)
+}

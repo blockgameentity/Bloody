@@ -1,0 +1,439 @@
+namespace bsqlite_dst;
+
+// Simulated disk layer over std.sim.SimFs with relative fault offsets, live
+// byte/fault counters, and a drop-sync toggle used by --selftest-drop-sync.
+
+pub const STATS_PATH: str = "/__dst_stats"
+pub const DROP_SYNC_ON_PATH: str = "/__dst_drop_sync_on"
+pub const DUMP_LIVE_PATH: str = "/__dst_dump_live"
+
+pub struct DstDiskState {
+    sim: std.sim.SimFs,
+    drop_sync: bool,
+    eio_hits: u64,
+    enospc_hits: u64,
+    eintr_hits: u64,
+    sync_ops: u64,
+    sync_dropped: u64,
+    sync_eio_hits: u64,
+}
+
+@derive(std.Eq, Copy)
+pub struct DiskStats {
+    pub live_bytes: u64,
+    pub eio_hits: u64,
+    pub enospc_hits: u64,
+    pub eintr_hits: u64,
+    pub sync_ops: u64,
+    pub sync_dropped: u64,
+    pub sync_eio_hits: u64,
+}
+
+pub struct DiskDump {
+    pub name: str,
+    pub files: Vec<(str, Vec<u8>)>,
+}
+
+pub fn append_dumps(mut dst: Vec<DiskDump>, src: Vec<DiskDump>) {
+    for d in src {
+        dst.push(DiskDump { name: d.name.clone(), files: d.files.clone() })
+    }
+}
+
+priv fn dst_disk_state(drop_sync: bool) -> DstDiskState {
+    DstDiskState {
+        sim: std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 }),
+        drop_sync,
+        eio_hits: 0u64,
+        enospc_hits: 0u64,
+        eintr_hits: 0u64,
+        sync_ops: 0u64,
+        sync_dropped: 0u64,
+        sync_eio_hits: 0u64,
+    }
+}
+
+priv fn sim_live_bytes(fs: std.sim.SimFs) -> u64 {
+    let used: u64 = 0u64
+    for v in fs.live.files.values() {
+        used = used + v.len()
+    }
+    let live_ids: Vec<u64> = fs.ino.values()
+    for id in fs.files_by_id.keys() {
+        if !live_ids.contains(id) {
+            if fs.files_by_id.get_view(id) is .Some(v) {
+                used = used + v.len()
+            }
+        }
+    }
+    used
+}
+
+priv fn encode_stats(s: DstDiskState) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(sim_live_bytes(s.sim))
+    out.push_u64_le(s.eio_hits)
+    out.push_u64_le(s.enospc_hits)
+    out.push_u64_le(s.eintr_hits)
+    out.push_u64_le(s.sync_ops)
+    out.push_u64_le(s.sync_dropped)
+    out.push_u64_le(s.sync_eio_hits)
+    out
+}
+
+pub fn disk_stats() -> DiskStats needs { std.sim.Disk } {
+    let empty = DiskStats {
+        live_bytes: 0u64, eio_hits: 0u64, enospc_hits: 0u64,
+        eintr_hits: 0u64, sync_ops: 0u64, sync_dropped: 0u64,
+        sync_eio_hits: 0u64,
+    }
+    let got = try std.sim.Disk.run(std.sim.SimOp.Read { path: STATS_PATH })
+    let .Ok(std.sim.SimOut.Bytes { bytes }) = got else { return empty }
+    if bytes.len() < 56u64 { return empty }
+    let v: [u8] = bytes.view_of()
+    DiskStats {
+        live_bytes: std.bytes.load_u64_le(v, 0u64),
+        eio_hits: std.bytes.load_u64_le(v, 8u64),
+        enospc_hits: std.bytes.load_u64_le(v, 16u64),
+        eintr_hits: std.bytes.load_u64_le(v, 24u64),
+        sync_ops: std.bytes.load_u64_le(v, 32u64),
+        sync_dropped: std.bytes.load_u64_le(v, 40u64),
+        sync_eio_hits: std.bytes.load_u64_le(v, 48u64),
+    }
+}
+
+priv fn dst_disk_apply_faults(mut s: DstDiskState, f: std.sim.SimFsFaults) {
+    let eio_at = if f.eio_at == 0u64 { 0u64 } else { s.sim.ops + f.eio_at }
+    let read_eio_at = if f.read_eio_at == 0u64 { 0u64 } else { s.sim.read_ops + f.read_eio_at }
+    let meta_eio_at = if f.meta_eio_at == 0u64 { 0u64 } else { s.sim.meta_ops + f.meta_eio_at }
+    let short_write_at = if f.short_write_at == 0u64 { 0u64 } else { s.sim.write_ops + f.short_write_at }
+    if f.eintr_mask != s.sim.faults.eintr_mask || f.eintr_mask != 0u64 {
+        s.sim.eintr_ops = 0u64
+    }
+    s.sim.faults = std.sim.SimFsFaults {
+        eio_at,
+        space: f.space,
+        eintr_mask: f.eintr_mask,
+        read_eio_at,
+        meta_eio_at,
+        short_write_at,
+        drop_dirty_on_sync_eio: f.drop_dirty_on_sync_eio,
+        ordered_volatile: f.ordered_volatile,
+        subsector_tear: f.subsector_tear,
+    }
+}
+
+priv fn snapshot_live_files(fs: std.sim.SimFs) -> Vec<(str, Vec<u8>)> {
+    let files: Vec<(str, Vec<u8>)> = []
+    if fs.live.files.get_cloned("/db") is .Some(v) { files.push(("/db", v)) }
+    if fs.live.files.get_cloned("/db-wal") is .Some(v) { files.push(("/db-wal", v)) }
+    if fs.live.files.get_cloned("/db-journal") is .Some(v) { files.push(("/db-journal", v)) }
+    if fs.live.files.get_cloned("/db-shm") is .Some(v) { files.push(("/db-shm", v)) }
+    files
+}
+
+priv fn dst_disk_run(mut s: DstDiskState, op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+    let is_file_sync = false
+    match op {
+        std.sim.SimOp.Read { path } => {
+            if path == STATS_PATH {
+                return std.sim.SimOut.Bytes { bytes: encode_stats(s) }
+            }
+            if path == DROP_SYNC_ON_PATH {
+                s.drop_sync = true
+                return std.sim.SimOut.Done
+            }
+            if path == DUMP_LIVE_PATH {
+                return std.sim.SimOut.Files { files: snapshot_live_files(s.sim) }
+            }
+        }
+        std.sim.SimOp.Sync { fd } | std.sim.SimOp.SyncAs { fd, .. } => {
+            s.sync_ops = s.sync_ops + 1u64
+            if s.drop_sync {
+                s.sync_dropped = s.sync_dropped + 1u64
+                return std.sim.SimOut.Done
+            }
+            // Match std/sim/fs.blood simfs_sync: drop_dirty_on_sync_eio reverts only non-dir fds.
+            if fd >= 3i32 {
+                let slot = (fd - 3i32).to_u64()
+                if slot < s.sim.fds.len() {
+                    if s.sim.fds[slot] is Option.Some(d) && !d.dir {
+                        is_file_sync = true
+                    }
+                }
+            }
+        }
+        std.sim.SimOp.Reset => {
+            s = dst_disk_state(false)
+            return std.sim.SimOut.Done
+        }
+        _ => ()
+    }
+    try {
+        std.sim.sim_fs_run(mut s.sim, op)?
+    } catch {
+        e => {
+            match e.kind {
+                std.sys.IoKind.Other { code } => {
+                    if code == std.os.EIO {
+                        s.eio_hits = s.eio_hits + 1u64
+                        if is_file_sync { s.sync_eio_hits = s.sync_eio_hits + 1u64 }
+                    } else if code == std.os.ENOSPC {
+                        s.enospc_hits = s.enospc_hits + 1u64
+                        if is_file_sync { s.sync_eio_hits = s.sync_eio_hits + 1u64 }
+                    } else if code == std.os.EINTR {
+                        s.eintr_hits = s.eintr_hits + 1u64
+                    }
+                }
+                _ => ()
+            }
+            fail e
+        }
+    }
+}
+
+pub layer DstDisk(): std.sim.Disk {
+    let st: std.sync.Shared<std.sync.Mutex<DstDiskState>> =
+        std.sync.Shared.new_mutex<DstDiskState>(dst_disk_state(false))
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: Result<std.sim.SimOut, std.sys.IoError> =
+            .Err(std.sys.io(std.sys.IoKind.Invalid, ""))
+        std.sync.Shared.with_mutex<DstDiskState, ()>(st, |mut m: DstDiskState| {
+            got = try dst_disk_run(mut m, op)
+        })
+        match got { .Ok(v) => v, .Err(e) => fail e }
+    }
+    fn crash(seed: u64) {
+        std.sync.Shared.with_mutex<DstDiskState, ()>(st, |mut m: DstDiskState| {
+            std.sim.sim_fs_crash(mut m.sim, seed)
+        })
+    }
+    fn crash_from(mut t: std.Tape) {
+        std.sync.Shared.with_mutex<DstDiskState, ()>(st, |mut m: DstDiskState| {
+            std.sim.sim_fs_crash_from(mut m.sim, mut t)
+        })
+    }
+    fn faults(f: std.sim.SimFsFaults) {
+        std.sync.Shared.with_mutex<DstDiskState, ()>(st, |mut m: DstDiskState| {
+            dst_disk_apply_faults(mut m, f)
+        })
+    }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        let f = std.sim.sim_fs_faults_from(mut t, max_eio_op, max_space)
+        std.sync.Shared.with_mutex<DstDiskState, ()>(st, |mut m: DstDiskState| {
+            dst_disk_apply_faults(mut m, f)
+        })
+    }
+}
+
+/// Drops all subsequent Sync/SyncAs calls on DstDisk until Reset.
+pub fn disk_enable_drop_sync() needs { std.sim.Disk } {
+    let _ = try std.sim.Disk.run(std.sim.SimOp.Read { path: DROP_SYNC_ON_PATH })
+}
+
+/// Closes a Database belonging to a crashed process under std.sys.Fs.Empty so its close
+/// path cannot touch or unlink files on the surviving simulated disk.
+pub fn close_crashed(move db: bsqlite.Database) {
+    provide { std.sys.Fs.Empty } {
+        bsqlite.Database.close(move db)
+    }
+}
+
+pub fn clear_cut() needs { std.sim.Disk } {
+    let _ = try std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })
+}
+
+pub fn arm_cut(at: u64, before: bool) needs { std.sim.Disk } {
+    let _ = try std.sim.Disk.run(std.sim.SimOp.Cut { at, before })
+}
+
+pub fn cut_was_hit() -> bool needs { std.sim.Disk } {
+    match (try std.sim.Disk.run(std.sim.SimOp.CutState)) {
+        .Ok(std.sim.SimOut.Cut { hit, .. }) => hit
+        _ => false
+    }
+}
+
+pub fn dump_disk() -> Vec<(str, Vec<u8>)> needs { std.sim.Disk } {
+    match (try std.sim.Disk.run(std.sim.SimOp.Dump)) {
+        .Ok(std.sim.SimOut.Files { files }) => files
+        _ => []
+    }
+}
+
+/// Dumps the live (page-cache) tier for non-crash failure artifacts, including
+/// /db-shm without duplicating entries or lagging behind unsynced writes.
+pub fn dump_live() -> Vec<(str, Vec<u8>)> needs { std.sim.Disk } {
+    match (try std.sim.Disk.run(std.sim.SimOp.Read { path: DUMP_LIVE_PATH })) {
+        .Ok(std.sim.SimOut.Files { files }) => files
+        _ => dump_disk()
+    }
+}
+
+pub fn mix_digest(h: u64, v: u64) -> u64 {
+    std.hash.mix64(h ^ v.wrapping_add(0x9e3779b97f4a7c15u64))
+}
+
+pub fn bytes_to_str_or(b: [u8], fallback: str) -> str {
+    match (try std.bytes.to_str(b)) {
+        .Ok(v) => v.clone()
+        .Err(_) => fallback.clone()
+    }
+}
+
+pub fn hex_u64(v: u64) -> str {
+    let buf: Vec<u8> = []
+    let i: u64 = 16u64
+    while i > 0u64 {
+        i = i - 1u64
+        buf.push(std.enc.hex_digit_lower(v >> (i * 4u64)))
+    }
+    bytes_to_str_or(buf.view_of(), "0000000000000000")
+}
+
+pub fn println_out(s: str) needs { std.sys.Stdio } {
+    let line = s.clone()
+    line.push("\n")
+    let b: [u8] = line
+    let _ = try std.sys.Stdio.write_out(b)
+}
+
+pub fn parse_u64(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c < '0' || c > '9' { return .None }
+        let d = (c - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+pub fn bytes_eq_str(b: Vec<u8>, s: str) -> bool {
+    let w: [u8] = s
+    b.view_of().eq(w)
+}
+
+priv fn finish_stmt(move st: bsqlite.Statement, mut db: bsqlite.Database) -> Option<bsqlite.Error> needs { std.sys.Fs } {
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => .None
+        .Failed(e) => .Some(e)
+        .WrongOwner(orphan) => {
+            bsqlite.internal.release_statement(move orphan)
+            .Some(bsqlite.Error.Usage)
+        }
+    }
+}
+
+priv fn pragma_first_cell(mut db: bsqlite.Database, sql: str) -> Result<bsqlite.OwnedVal, bsqlite.Error> needs { std.sys.Fs } {
+    let st = match (try db.prepare(sql)) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let read: Result<bsqlite.OwnedVal, bsqlite.Error> = try {
+        if st.step(mut db)? != .Row { fail bsqlite.Error.Corrupt }
+        let v = st.column(0u32)?.to_owned()
+        if st.step(mut db)? != .Done { fail bsqlite.Error.Corrupt }
+        v
+    }
+    let fin = finish_stmt(move st, mut db)
+    match read {
+        .Err(e) => .Err(e)
+        .Ok(v) => match fin {
+            .Some(fe) => .Err(fe)
+            .None => .Ok(v)
+        }
+    }
+}
+
+pub fn check_integrity(mut db: bsqlite.Database) -> Result<(), str> needs { std.sys.Fs } {
+    match pragma_first_cell(mut db, "PRAGMA integrity_check") {
+        .Err(e) => .Err("PRAGMA integrity_check failed: ${bsqlite.error_text(e)}")
+        .Ok(val) => match val {
+            .Text(b) => {
+                if bytes_eq_str(b, "ok") { .Ok(()) }
+                else {
+                    let msg = bytes_to_str_or(b.view_of(), "<non-utf8>")
+                    .Err("PRAGMA integrity_check: ${msg}")
+                }
+            }
+            _ => .Err("PRAGMA integrity_check returned non-text")
+        }
+    }
+}
+
+pub fn query_pragma_text(mut db: bsqlite.Database, sql: str) -> Option<str> needs { std.sys.Fs } {
+    match pragma_first_cell(mut db, sql) {
+        .Ok(.Text(b)) => match (try std.bytes.to_str(b.view_of())) { .Ok(v) => .Some(v.clone()), .Err(_) => .None }
+        _ => .None
+    }
+}
+
+pub fn query_pragma_i64(mut db: bsqlite.Database, sql: str) -> Option<i64> needs { std.sys.Fs } {
+    match pragma_first_cell(mut db, sql) {
+        .Ok(.Int(n)) => .Some(n)
+        _ => .None
+    }
+}
+
+pub fn query_checkpoint(mut db: bsqlite.Database, sql: str) -> Result<(i64, i64, i64), bsqlite.Error> needs { std.sys.Fs } {
+    let st = match (try db.prepare(sql)) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let read: Result<(i64, i64, i64), bsqlite.Error> = try {
+        if st.step(mut db)? != .Row { fail bsqlite.Error.Corrupt }
+        let c0 = st.column(0u32)?.to_owned()
+        let c1 = st.column(1u32)?.to_owned()
+        let c2 = st.column(2u32)?.to_owned()
+        let b0 = match c0 { .Int(n) => n, _ => fail bsqlite.Error.Corrupt }
+        let b1 = match c1 { .Int(n) => n, _ => fail bsqlite.Error.Corrupt }
+        let b2 = match c2 { .Int(n) => n, _ => fail bsqlite.Error.Corrupt }
+        if st.step(mut db)? != .Done { fail bsqlite.Error.Corrupt }
+        (b0, b1, b2)
+    }
+    let fin = finish_stmt(move st, mut db)
+    match read {
+        .Err(e) => .Err(e)
+        .Ok(triple) => match fin {
+            .Some(fe) => .Err(fe)
+            .None => .Ok(triple)
+        }
+    }
+}
+
+pub fn write_dumps(dump_dir: str, dumps: Vec<DiskDump>) -> Result<u64, str> needs { std.sys.Fs } {
+    if dump_dir.len == 0u64 || dumps.len() == 0u64 { return .Ok(0u64) }
+    try { std.sys.Fs.make_dir_all(dump_dir)? } catch {
+        e => return .Err("mkdir ${dump_dir}: ${e.path}")
+    }
+    let written: u64 = 0u64
+    for d in dumps {
+        let sub = "${dump_dir}/${d.name}"
+        try { std.sys.Fs.make_dir_all(sub)? } catch {
+            e => return .Err("mkdir ${sub}: ${e.path}")
+        }
+        for stale in ["db", "db-wal", "db-journal", "db-shm"] {
+            let sp = "${sub}/${stale}"
+            let _ = try std.sys.Fs.remove(sp)
+        }
+        let has_db = false
+        for pair in d.files {
+            let p = pair.0
+            let bytes = pair.1
+            if p == "/db" || p == "/db-wal" || p == "/db-journal" || p == "/db-shm" {
+                let leaf = if p == "/db" { "db" } else if p == "/db-wal" { "db-wal" } else if p == "/db-journal" { "db-journal" } else { "db-shm" }
+                if leaf == "db" { has_db = true }
+                let out_path = "${sub}/${leaf}"
+                try { std.sys.Fs.write(out_path, bytes)? } catch {
+                    e => return .Err("write ${out_path}: ${e.path}")
+                }
+            }
+        }
+        if has_db { written = written + 1u64 }
+    }
+    .Ok(written)
+}

@@ -1,0 +1,800 @@
+/// Single-owner hard-link deduplication: each (dev, ino) credits exactly ONE node (its
+/// deterministic first path), so every directory's children sum to its own total. `--count-links`
+/// bypasses the table entirely and the canonical owner is re-picked by path at finalize time.
+namespace bdu
+
+pub const LINK_END: u32 = 0u32
+
+@derive(Copy)
+pub struct HlBucket { ino: u64, dev_idx: u32, used: bool, rec: u32 }
+@derive(Copy)
+pub struct HlLink { node: NodeId, next: u32 }
+@derive(Copy)
+pub struct DirAccum { dsize: u64, asize: u64, items: u64 }
+@derive(Copy)
+pub struct HardlinkRec {
+    ino: u64, dev_idx: u32, nlink: u32, seen: u32, first_node: NodeId,
+    extra_head: u32, dsize: u64, asize: u64,
+    /// Where this inode's bytes are currently charged in the directory tree: the LCA of all its
+    /// names once finalized, or the credited name's parent before that. `charged` distinguishes
+    /// an unset value from a real charge at the root.
+    charged_dir: NodeId = ROOT_ID, charged: bool = false,
+    /// Recorded modification time (seconds since epoch) from the scan or ncdu import. `has_mtime`
+    /// stays separate from `mtime` so absent timestamps (e.g. ncdu without `-e`) differ from 0
+    /// while keeping `HardlinkRec` within 64 bytes (unlike `Option<i64>`).
+    pub has_mtime: bool = false, pub mtime: i64 = 0,
+}
+pub struct HardlinkTable { buckets: Vec<HlBucket>, recs: Vec<HardlinkRec>, links: Vec<HlLink> }
+pub fn HardlinkTable.new() -> HardlinkTable { HardlinkTable { buckets: [], recs: [], links: [] } }
+
+/// Whether a non-directory entry participates in hardlink deduplication (`!count_links`, non-zero
+/// inode, and either multiple links or `-L` symlink dereferencing).
+@inline
+priv fn should_dedupe_hardlink(count_links: bool, deref: bool, nlink: u32, ino: u64) -> bool {
+    !count_links && ino != 0u64 && (nlink > 1u32 || deref)
+}
+
+@overflow(wrap)
+pub fn mix_dev_ino(dev: u64, ino: u64) -> u64 {
+    std.rand.splitmix_mix(ino ^ (dev * std.rand.SPLITMIX_GAMMA))
+}
+
+priv fn HardlinkTable.grow(mut ht: HardlinkTable) {
+    let new_cap: u64 = if ht.buckets.len() == 0u64 { 64u64 } else { ht.buckets.len() * 2u64 }
+    let nb: Vec<HlBucket> = Vec.filled<HlBucket>(new_cap, HlBucket { ino: 0u64, dev_idx: 0u32, used: false, rec: 0u32 })
+    let mask: u64 = new_cap - 1u64
+    for i in 0..ht.buckets.len() {
+        let b: HlBucket = ht.buckets[i]
+        if !b.used { continue }
+        let slot: u64 = mix_dev_ino(b.dev_idx.to_u64(), b.ino) & mask
+        while nb[slot].used { slot = (slot + 1u64) & mask }
+        nb[slot] = b
+    }
+    ht.buckets = nb
+}
+
+pub fn HardlinkTable.get_or_insert(mut ht: HardlinkTable, dev_idx: u32, ino: u64, nlink: u32, dsize: u64, asize: u64) -> HardlinkId {
+    if ht.buckets.len() == 0u64 || (ht.recs.len() + 1u64) * 10u64 >= ht.buckets.len() * 7u64 { ht.grow() }
+    let mask: u64 = ht.buckets.len() - 1u64
+    let slot: u64 = mix_dev_ino(dev_idx.to_u64(), ino) & mask
+    loop {
+        let b: HlBucket = ht.buckets[slot]
+        if !b.used {
+            let id: u32 = ht.recs.len().to_u32()
+            ht.recs.push(HardlinkRec { ino, dev_idx, nlink, seen: 0u32, first_node: ROOT_ID, extra_head: LINK_END, dsize, asize })
+            ht.buckets[slot] = HlBucket { ino, dev_idx, used: true, rec: id }
+            return HardlinkId { raw: id }
+        }
+        if b.ino == ino && b.dev_idx == dev_idx { return HardlinkId { raw: b.rec } }
+        slot = (slot + 1u64) & mask
+    }
+}
+
+/// Credits the inode to `node` only when this is its first occurrence in the walk; every later
+/// link is remembered (for delete hand-off) but contributes 0 bytes to any folder.
+pub fn credit_hardlink_batched(mut t: Tree, rec_id: HardlinkId, node: NodeId, parent_dir: NodeId) -> bool {
+    let _ = parent_dir
+    let ri: u64 = rec_id.raw.to_u64(); let seen: u32 = t.hl.recs[ri].seen
+    if seen == 0u32 { t.hl.recs[ri].seen = 1u32; t.hl.recs[ri].first_node = node; return true }
+    let first_idx: u64 = t.hl.recs[ri].first_node.raw.to_u64()
+    t.nodes[first_idx].flags = t.nodes[first_idx].flags.with(FLAG_HARDLINK); t.nodes[first_idx].aux = rec_id.raw
+    t.nodes[node.raw.to_u64()].flags = t.nodes[node.raw.to_u64()].flags.with(FLAG_HARDLINK); t.nodes[node.raw.to_u64()].aux = rec_id.raw
+    t.hl.recs[ri].seen = seen + 1u32
+    let prev_head: u32 = t.hl.recs[ri].extra_head
+    t.hl.links.push(HlLink { node, next: prev_head }); t.hl.recs[ri].extra_head = t.hl.links.len().to_u32()
+    false
+}
+
+priv fn add_ancestor_sizes(mut t: Tree, start_dir: NodeId, dsize: u64, asize: u64) {
+    let cur: NodeId = start_dir
+    loop {
+        let ni: u64 = cur.raw.to_u64()
+        t.nodes[ni].dsize = add_sat(t.nodes[ni].dsize, dsize); t.nodes[ni].asize = add_sat(t.nodes[ni].asize, asize)
+        if cur == ROOT_ID { break }
+        cur = t.nodes[ni].parent
+    }
+}
+
+priv fn sub_ancestor_sizes(mut t: Tree, start_dir: NodeId, dsize: u64, asize: u64) {
+    let cur: NodeId = start_dir
+    loop {
+        let ni: u64 = cur.raw.to_u64()
+        t.nodes[ni].dsize = sub_sat(t.nodes[ni].dsize, dsize); t.nodes[ni].asize = sub_sat(t.nodes[ni].asize, asize)
+        if cur == ROOT_ID { break }
+        cur = t.nodes[ni].parent
+    }
+}
+
+/// One depth-first walk frame: the directory still being visited and the next child to enter.
+@derive(Copy)
+priv struct RankFrame { priv id: NodeId, priv next: u64 }
+
+/// Every node's position in a deterministic pre-order traversal: the root first, then each
+/// directory's entries in readdir order, descending into a directory before its next sibling.
+/// That is exactly GNU `du`'s counting order, so the canonical hardlink name is the one a serial
+/// walk would reach first, never whichever worker happened to insert the inode first.
+priv fn Tree.traversal_ranks(t: Tree) -> Vec<u64> {
+    let ranks: Vec<u64> = Vec.filled<u64>(t.nodes.len(), 0u64)
+    ranks[0] = 0u64
+    let next: u64 = 1u64
+    let stack: Vec<RankFrame> = [RankFrame { id: ROOT_ID, next: 0u64 }]
+    while stack.len() > 0u64 {
+        let fi: u64 = stack.len() - 1u64
+        let cur: NodeId = stack[fi].id
+        let step: u64 = stack[fi].next
+        if t.is_dir(cur) {
+            let dm: DirMeta = t.dirs[t.nodes[cur.raw.to_u64()].aux.to_u64()]
+            if step < dm.child_len.to_u64() {
+                stack[fi] = RankFrame { id: cur, next: step + 1u64 }
+                let cid: NodeId = t.children[dm.child_start.to_u64() + step]
+                ranks[cid.raw.to_u64()] = next
+                next += 1u64
+                if t.is_dir(cid) { stack.push(RankFrame { id: cid, next: 0u64 }) }
+                continue
+            }
+        }
+        let _ = try { stack.pop()? } catch { NotFound {} => break }
+    }
+    ranks
+}
+
+/// The lowest common ancestor of two directory nodes, by walking each name's parent chain.
+priv fn Tree.lca_dir(t: Tree, a: NodeId, b: NodeId) -> NodeId {
+    if a == b { return a }
+    let da: u64 = 0u64
+    let ca: NodeId = a
+    while ca != ROOT_ID { ca = t.nodes[ca.raw.to_u64()].parent; da += 1u64 }
+    let db: u64 = 0u64
+    let cb: NodeId = b
+    while cb != ROOT_ID { cb = t.nodes[cb.raw.to_u64()].parent; db += 1u64 }
+    ca = a
+    cb = b
+    while da > db { ca = t.nodes[ca.raw.to_u64()].parent; da -= 1u64 }
+    while db > da { cb = t.nodes[cb.raw.to_u64()].parent; db -= 1u64 }
+    while ca != cb {
+        ca = t.nodes[ca.raw.to_u64()].parent
+        cb = t.nodes[cb.raw.to_u64()].parent
+    }
+    ca
+}
+
+/// The lowest common ancestor of every live name of hardlink record `r`, or `None` when none is
+/// live. Charging the shared bytes here (the directory that contains all the names) is what
+/// `ncdu` shows and never credits one arbitrarily chosen sibling subtree.
+pub fn Tree.hardlink_name_lca(t: Tree, r: u64) -> Option<NodeId> {
+    let rec: HardlinkRec = t.hl.recs[r]
+    let found: bool = false
+    let lca: NodeId = ROOT_ID
+    if rec.first_node != ROOT_ID && !t.is_deleted(rec.first_node) {
+        lca = t.nodes[rec.first_node.raw.to_u64()].parent
+        found = true
+    }
+    let cur: u32 = rec.extra_head
+    while cur != LINK_END {
+        let l: HlLink = t.hl.links[(cur - 1u32).to_u64()]
+        cur = l.next
+        if t.is_deleted(l.node) { continue }
+        if !found {
+            lca = t.nodes[l.node.raw.to_u64()].parent
+            found = true
+        } else {
+            lca = t.lca_dir(lca, t.nodes[l.node.raw.to_u64()].parent)
+        }
+    }
+    if found { .Some(lca) } else { .None }
+}
+/// Picks each inode's canonical owner by traversal order (the first name a serial walk meets,
+/// independent of which parallel worker saw it first), moves the credit when the walk's credited
+/// node is a later name, and zeroes every non-owner occurrence's own bytes.
+pub fn Tree.finalize_hardlinks(mut t: Tree) {
+    if t.hl.recs.len() == 0u64 || t.hl.links.len() == 0u64 { return }
+    let ranks: Vec<u64> = t.traversal_ranks()
+    for r in 0..t.hl.recs.len() {
+        let rec: HardlinkRec = t.hl.recs[r]
+        if rec.seen == 0u32 { continue }
+        // One occurrence already owns its bytes: only competing links need a tie-break.
+        if rec.seen == 1u32 { continue }
+        let owner: NodeId = rec.first_node
+        if t.is_deleted(owner) { continue }
+        let best: NodeId = owner
+        let best_rank: u64 = ranks[owner.raw.to_u64()]
+        let cur_link: u32 = rec.extra_head
+        while cur_link != LINK_END {
+            let l: HlLink = t.hl.links[(cur_link - 1u32).to_u64()]
+            cur_link = l.next
+            if t.is_deleted(l.node) { continue }
+            if ranks[l.node.raw.to_u64()] < best_rank {
+                best = l.node
+                best_rank = ranks[l.node.raw.to_u64()]
+            }
+        }
+        // Shared bytes belong to the LCA of every name (ncdu's attribution), never to the
+        // subtree of whichever sibling the walk happened to reach first. A directory whose link
+        // is inside a child but whose names also live in sibling children keeps only its own
+        // block, so `d/f` plus `d/a*/link` and `d/s*/link` both leave every child at its own
+        // 4096-byte block and charge the inode once at `d`.
+        let old_charge: NodeId = if rec.charged { rec.charged_dir } else { t.nodes[rec.first_node.raw.to_u64()].parent }
+        if t.hardlink_name_lca(r) is .Some(lca) {
+            if old_charge != lca {
+                sub_ancestor_sizes(mut t, old_charge, rec.dsize, rec.asize)
+                add_ancestor_sizes(mut t, lca, rec.dsize, rec.asize)
+            }
+            t.hl.recs[r].charged = true
+            t.hl.recs[r].charged_dir = lca
+        }
+        if best != owner {
+            // The displaced credited name must stay in the link chain: interactive delete of the
+            // new owner hands the credit to the next live name, and that name may be this very
+            // node (it was the scan-order credited one before the tie-break).
+            let prev_head: u32 = t.hl.recs[r].extra_head
+            t.hl.links.push(HlLink { node: owner, next: prev_head })
+            t.hl.recs[r].extra_head = t.hl.links.len().to_u32()
+            t.hl.recs[r].first_node = best
+        }
+        t.nodes[best.raw.to_u64()].dsize = rec.dsize; t.nodes[best.raw.to_u64()].asize = rec.asize
+        let first_idx: u64 = rec.first_node.raw.to_u64()
+        if first_idx != best.raw.to_u64() { t.nodes[first_idx].dsize = 0u64; t.nodes[first_idx].asize = 0u64 }
+        let cl2: u32 = t.hl.recs[r].extra_head
+        while cl2 != LINK_END {
+            let l: HlLink = t.hl.links[(cl2 - 1u32).to_u64()]
+            cl2 = l.next
+            if l.node != best { t.nodes[l.node.raw.to_u64()].dsize = 0u64; t.nodes[l.node.raw.to_u64()].asize = 0u64 }
+        }
+    }
+}
+
+priv fn sub_sat(a: u64, b: u64) -> u64 { if a >= b { a - b } else { 0u64 } }
+
+/// Subtracts `dsize`/`asize` from every ancestor of `start_dir` (inclusive). Used by delete to
+/// undo exactly the bytes a leaf had contributed.
+priv fn sub_ancestors(mut t: Tree, start_dir: NodeId, dsize: u64, asize: u64) {
+    let cur: NodeId = start_dir
+    loop {
+        let ci: u64 = cur.raw.to_u64(); let di: u64 = t.nodes[ci].aux.to_u64()
+        t.nodes[ci].dsize = sub_sat(t.nodes[ci].dsize, dsize); t.nodes[ci].asize = sub_sat(t.nodes[ci].asize, asize)
+        t.dirs[di].items = sub_sat(t.dirs[di].items, 1u64)
+        if cur == ROOT_ID { break }
+        cur = t.nodes[ci].parent
+    }
+}
+
+priv fn tombstone_leaf(mut t: Tree, leaf: NodeId) {
+    let li: u64 = leaf.raw.to_u64()
+    if t.nodes[li].flags.has(FLAG_DELETED) { return }
+    let n: Node = t.nodes[li]; t.nodes[li].flags = n.flags.with(FLAG_DELETED)
+    if !(n.flags.exclude() is ExcludeKind.None) {
+        t.excluded_count = sub_sat(t.excluded_count, 1u64)
+        return
+    }
+    match n.flags.kind() {
+        EntryKind.File => { t.file_count = sub_sat(t.file_count, 1u64) },
+        EntryKind.Symlink => { t.symlink_count = sub_sat(t.symlink_count, 1u64) },
+        EntryKind.Dir | EntryKind.Other => (),
+    }
+    if n.flags.has(FLAG_HARDLINK) {
+        let ri: u64 = n.aux.to_u64()
+        let rec: HardlinkRec = t.hl.recs[ri]
+        let old_charge: NodeId = if rec.charged { rec.charged_dir } else { t.nodes[rec.first_node.raw.to_u64()].parent }
+        // Every name is one item in every ancestor; the leaf itself is now dead.
+        sub_ancestor_items(mut t, n.parent, 1u64)
+        t.nodes[li].dsize = 0u64; t.nodes[li].asize = 0u64
+        t.nodes[li].flags = n.flags.with(FLAG_DELETED)
+        // The inode still lives through its other names: its bytes move to the LCA of those that
+        // remain, never to a sibling of the deleted name. With no name left the charge is gone.
+        match t.hardlink_name_lca(ri) {
+            .Some(new_lca) => {
+                if old_charge != new_lca {
+                    sub_ancestor_sizes(mut t, old_charge, rec.dsize, rec.asize)
+                    add_ancestor_sizes(mut t, new_lca, rec.dsize, rec.asize)
+                }
+                t.hl.recs[ri].charged = true
+                t.hl.recs[ri].charged_dir = new_lca
+                if rec.first_node == leaf {
+                    let cur_link: u32 = rec.extra_head
+                    while cur_link != LINK_END {
+                        let l: HlLink = t.hl.links[(cur_link - 1u32).to_u64()]
+                        cur_link = l.next
+                        if t.is_deleted(l.node) { continue }
+                        t.nodes[l.node.raw.to_u64()].dsize = rec.dsize; t.nodes[l.node.raw.to_u64()].asize = rec.asize
+                        t.hl.recs[ri].first_node = l.node
+                        break
+                    }
+                }
+            },
+            .None => {
+                sub_ancestor_sizes(mut t, old_charge, rec.dsize, rec.asize)
+                t.hl.recs[ri].charged = false
+                t.hl.recs[ri].first_node = ROOT_ID
+            },
+        }
+    } else { sub_ancestors(mut t, n.parent, n.dsize, n.asize) }
+}
+
+pub fn Tree.tombstone_delete(mut t: Tree, target: NodeId) {
+    if target == ROOT_ID || t.is_deleted(target) { return }
+    if !t.is_dir(target) { tombstone_leaf(mut t, target); return }
+    let stack: Vec<NodeId> = [target]; let dirs_post: Vec<NodeId> = []
+    while stack.len() > 0u64 {
+        let cur: NodeId = try { stack.pop()? } catch { NotFound {} => break }
+        if t.is_deleted(cur) { continue }
+        if t.is_dir(cur) {
+            dirs_post.push(cur)
+            let dm: DirMeta = t.dirs[t.nodes[cur.raw.to_u64()].aux.to_u64()]; let cs: u64 = dm.child_start.to_u64()
+            for i in cs..(cs + dm.child_len.to_u64()) { stack.push(t.children[i]) }
+        } else { tombstone_leaf(mut t, cur) }
+    }
+    let k: u64 = dirs_post.len()
+    while k > 0u64 {
+        k -= 1u64; let di_node: u64 = dirs_post[k].raw.to_u64(); let n: Node = t.nodes[di_node]
+        t.nodes[di_node].flags = n.flags.with(FLAG_DELETED)
+        if n.flags.exclude() is ExcludeKind.None {
+            let dm: DirMeta = t.dirs[n.aux.to_u64()]
+            t.dir_count = sub_sat(t.dir_count, 1u64)
+            sub_ancestors(mut t, n.parent, dm.own_dsize, dm.own_asize)
+        } else {
+            t.excluded_count = sub_sat(t.excluded_count, 1u64)
+        }
+    }
+}
+
+priv fn ingest_packed_entries(
+    mut t: Tree, own: RawDirMeta, entries: [PackedEntry], extras: [EntryExtra], name_bytes: [u8],
+    parent_node: NodeId, mut ticket_nodes: Vec<NodeId>,
+) -> DirAccum {
+    let p_idx: u64 = parent_node.raw.to_u64(); let p_dir: u64 = t.nodes[p_idx].aux.to_u64()
+    if own.read_err {
+        t.nodes[p_idx].flags = t.nodes[p_idx].flags.with(FLAG_READ_ERR); t.error_count += 1u64
+        if own.errno_code != 0 { t.diag_errors.push(ScanErrDiag { path: t.path_of(parent_node), code: own.errno_code }) }
+    }
+    if own.flags_extra != 0u16 { t.nodes[p_idx].flags = t.nodes[p_idx].flags.with(own.flags_extra) }
+    let batch_d: u64 = 0u64; let batch_a: u64 = 0u64; let batch_items: u64 = 0u64
+    if own.has_own && parent_node != ROOT_ID {
+        t.dirs[p_dir].own_dsize = own.own_dsize; t.dirs[p_dir].own_asize = own.own_asize
+        t.dirs[p_dir].mtime = own.mtime; t.dirs[p_dir].dev_idx = t.intern_dev(own.dev)
+        if own.ino != 0u64 { t.dirs[p_dir].ino = own.ino }
+        batch_d = add_sat(batch_d, own.own_dsize); batch_a = add_sat(batch_a, own.own_asize)
+    }
+    let child_start: u32 = t.children.len().to_u32(); let n: u64 = entries.len
+    let base_off: u32 = t.names.bytes.len().to_u32()
+    if name_bytes.len > 0u64 { t.names.bytes.push_bytes(name_bytes) }
+    for i in 0..n {
+        let p: PackedEntry = entries[i]
+        let id: NodeId = NodeId { raw: t.nodes.len().to_u32() }
+        let name_off: NameOff = NameOff { raw: base_off + p.name_off }
+        let clean_bits: u16 = p.flags & 0xDFFFu16
+        let has_extra: bool = (p.flags & PACK_HAS_EXTRA) != 0u16
+        let fl: ItemFlags = ItemFlags { bits: clean_bits }
+        let kind: EntryKind = fl.kind()
+        let is_excl: bool = !(fl.exclude() is ExcludeKind.None)
+        let read_err: bool = fl.has(FLAG_READ_ERR)
+        let od: u64 = if is_excl { 0u64 } else { p.dsize }; let oa: u64 = if is_excl { 0u64 } else { p.asize }
+        if read_err { t.error_count += 1u64 }
+        if is_excl { t.excluded_count += 1u64 }
+        if !has_extra {
+            t.nodes.push(Node { dsize: od, asize: oa, parent: parent_node, aux: p.aux, name_off, name_len: p.name_len, flags: fl })
+            if !is_excl {
+                match kind { EntryKind.File => { t.file_count += 1u64 }, EntryKind.Symlink => { t.symlink_count += 1u64 }, EntryKind.Dir | EntryKind.Other => () }
+                batch_items += 1u64; batch_d = add_sat(batch_d, od); batch_a = add_sat(batch_a, oa)
+            }
+        } else {
+            let x: EntryExtra = extras[p.aux.to_u64()]
+            if kind is EntryKind.Dir {
+                let dir_idx: u32 = t.dirs.len().to_u32(); let dev_idx: u32 = t.intern_dev(x.dev)
+                t.nodes.push(Node { dsize: od, asize: oa, parent: parent_node, aux: dir_idx, name_off, name_len: p.name_len, flags: fl })
+                t.dirs.push(DirMeta { node: id, child_start: 0u32, child_len: 0u32, hl_stamp: 0u32, items: 0u64, mtime: x.mtime, own_dsize: od, own_asize: oa, dev_idx, scan_state: if is_excl || read_err { SCAN_DONE } else { SCAN_PENDING }, ino: x.ino })
+                if !is_excl && !read_err && x.child_ticket.to_u64() < ticket_nodes.len() { ticket_nodes[x.child_ticket.to_u64()] = id }
+                if !is_excl { t.dir_count += 1u64; batch_d = add_sat(batch_d, od); batch_a = add_sat(batch_a, oa); batch_items += 1u64 }
+            } else {
+                let track_hl: bool = !is_excl && should_dedupe_hardlink(t.count_links, t.deref, x.nlink, x.ino)
+                let nfl: ItemFlags = if track_hl { fl.with(FLAG_HARDLINK) } else { fl }
+                t.nodes.push(Node { dsize: od, asize: oa, parent: parent_node, aux: clamp_mtime_u32(x.mtime), name_off, name_len: p.name_len, flags: nfl })
+                if !is_excl {
+                    match kind { EntryKind.File => { t.file_count += 1u64 }, EntryKind.Symlink => { t.symlink_count += 1u64 }, EntryKind.Dir | EntryKind.Other => () }
+                    batch_items += 1u64
+                    if t.track_inodes && x.ino != 0u64 { t.inodes.push(TrackedInode { dev: x.dev, ino: x.ino, node: id }) }
+                    if track_hl {
+                        let rec_id: HardlinkId = t.hl.get_or_insert(t.intern_dev(x.dev), x.ino, x.nlink, od, oa)
+                        t.nodes[id.raw.to_u64()].aux = rec_id.raw
+                        if credit_hardlink_batched(mut t, rec_id, id, parent_node) {
+                            t.hl.recs[rec_id.raw.to_u64()].has_mtime = true
+                            t.hl.recs[rec_id.raw.to_u64()].mtime = x.mtime
+                            batch_d = add_sat(batch_d, od)
+                            batch_a = add_sat(batch_a, oa)
+                        }
+                    } else { batch_d = add_sat(batch_d, od); batch_a = add_sat(batch_a, oa) }
+                }
+            }
+            if read_err && x.errno_code != 0 { t.diag_errors.push(ScanErrDiag { path: t.path_of(id), code: x.errno_code }) }
+        }
+        t.children.push(id)
+    }
+    t.dirs[p_dir].child_start = child_start; t.dirs[p_dir].child_len = n.to_u32(); t.dirs[p_dir].scan_state = SCAN_DONE
+    DirAccum { dsize: batch_d, asize: batch_a, items: batch_items }
+}
+
+pub fn Tree.apply_packed_span(
+    mut t: Tree, own: RawDirMeta, entries: [PackedEntry], extras: [EntryExtra], name_bytes: [u8],
+    parent_node: NodeId, mut ticket_nodes: Vec<NodeId>, mut accum: Vec<DirAccum>,
+) {
+    let p_dir: u64 = t.nodes[parent_node.raw.to_u64()].aux.to_u64()
+    let acc: DirAccum = ingest_packed_entries(mut t, own, entries, extras, name_bytes, parent_node, mut ticket_nodes)
+    if t.dirs.len() > accum.len() {
+        accum.reserve(t.dirs.len() - accum.len())
+        while accum.len() < t.dirs.len() { accum.push(DirAccum { dsize: 0u64, asize: 0u64, items: 0u64 }) }
+    }
+    accum[p_dir].dsize = add_sat(accum[p_dir].dsize, acc.dsize); accum[p_dir].asize = add_sat(accum[p_dir].asize, acc.asize); accum[p_dir].items = add_sat(accum[p_dir].items, acc.items)
+}
+
+priv fn apply_span_deferred(
+    mut t: Tree, own: RawDirMeta, entries: [RawEntry], name_bytes: [u8],
+    parent_node: NodeId, names_valid_utf8: bool, mut ticket_nodes: Vec<NodeId>, mut accum: Vec<DirAccum>,
+) {
+    let _ = names_valid_utf8
+    let packed: Vec<PackedEntry> = Vec.with_capacity(entries.len)
+    let extras: Vec<EntryExtra> = Vec.with_capacity(entries.len)
+    for i in 0..entries.len {
+        let e: RawEntry = entries[i]
+        let fl: u16 = pack_flags(e.kind, e.exclude, e.flags_extra | (if e.read_err { FLAG_READ_ERR } else { 0u16 })).bits | PACK_HAS_EXTRA
+        packed.push(PackedEntry { dsize: e.dsize, asize: e.asize, aux: i.to_u32(), name_off: e.name_off, name_len: e.name_len, flags: fl })
+        extras.push(EntryExtra { dev: e.dev, ino: e.ino, mtime: e.mtime, nlink: e.nlink, child_ticket: e.child_ticket, errno_code: e.errno_code })
+    }
+    t.nodes.reserve(entries.len); t.children.reserve(entries.len); t.names.bytes.reserve(name_bytes.len)
+    t.apply_packed_span(own, packed.view_of(), extras.view_of(), name_bytes, parent_node, mut ticket_nodes, mut accum)
+}
+
+pub fn Tree.rollup_bottom_up(mut t: Tree, mut accum: Vec<DirAccum>) {
+    let d: u64 = accum.len()
+    while d > 0u64 {
+        d -= 1u64; let acc: DirAccum = accum[d]
+        if acc.dsize == 0u64 && acc.asize == 0u64 && acc.items == 0u64 { continue }
+        let node: NodeId = t.dirs[d].node; let ni: u64 = node.raw.to_u64()
+        t.nodes[ni].dsize = add_sat(t.nodes[ni].dsize, acc.dsize); t.nodes[ni].asize = add_sat(t.nodes[ni].asize, acc.asize); t.dirs[d].items = add_sat(t.dirs[d].items, acc.items)
+        if node != ROOT_ID {
+            let p_dir: u64 = t.nodes[t.nodes[ni].parent.raw.to_u64()].aux.to_u64()
+            accum[p_dir].dsize = add_sat(accum[p_dir].dsize, acc.dsize); accum[p_dir].asize = add_sat(accum[p_dir].asize, acc.asize); accum[p_dir].items = add_sat(accum[p_dir].items, acc.items)
+        }
+    }
+}
+
+/// One credited inode across several scanned roots, ordered by (dev, ino).
+@derive(Copy, std.Eq, std.Hash)
+pub struct HlKey { dev: u64, ino: u64 }
+
+/// One non-directory entry's identity in scan order, recorded only for a multi-operand scan so a
+/// later operand can be deduplicated against every inode an earlier one already counted.
+@derive(Copy)
+pub struct TrackedInode { dev: u64, ino: u64, node: NodeId }
+priv fn cmp_hl_key(a: HlKey, b: HlKey) -> std.Ordering { a.dev.cmp(b.dev).then(a.ino.cmp(b.ino)) }
+
+/// True when `key` is already in the sorted `seen` list, without inserting it.
+pub fn seen_hl_has(seen: [HlKey], key: HlKey) -> bool {
+    let lo: u64 = 0u64; let hi: u64 = seen.len
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let c: std.Ordering = cmp_hl_key(seen[mid], key)
+        if c is std.Ordering.Less { lo = mid + 1u64 } else if c is std.Ordering.Greater { hi = mid } else { return true }
+    }
+    false
+}
+
+priv fn seen_hl_is_sorted(seen: [HlKey]) -> bool {
+    for i in 1..seen.len {
+        if cmp_hl_key(seen[i - 1u64], seen[i]) is std.Ordering.Greater { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct PendingHl { priv key: HlKey, priv rec_idx: u64 }
+
+priv fn cmp_pending_hl(a: PendingHl, b: PendingHl) -> std.Ordering {
+    cmp_hl_key(a.key, b.key).then(a.rec_idx.cmp(b.rec_idx))
+}
+
+/// Appends `key` to the sorted `out` list unless it matches the last entry.
+priv fn push_unique_hl(mut out: Vec<HlKey>, key: HlKey) {
+    let n: u64 = out.len()
+    if n == 0u64 || !(cmp_hl_key(out[n - 1u64], key) is std.Ordering.Equal) {
+        out.push(key)
+    }
+}
+
+/// Merges the sorted `keys` into the sorted `seen` set, dropping duplicates of either side.
+priv fn seen_inodes_merge(mut seen: Vec<HlKey>, keys: [HlKey]) {
+    if keys.len == 0u64 { return }
+    let sn: u64 = seen.len()
+    if sn == 0u64 || (cmp_hl_key(seen[sn - 1u64], keys[0]) is std.Ordering.Less) {
+        for j in 0..keys.len { push_unique_hl(mut seen, keys[j]) }
+        return
+    }
+    let out: Vec<HlKey> = Vec.with_capacity(sn + keys.len)
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < seen.len() && j < keys.len {
+        let c: std.Ordering = cmp_hl_key(seen[i], keys[j])
+        if c is std.Ordering.Less { push_unique_hl(mut out, seen[i]); i += 1u64 }
+        else if c is std.Ordering.Greater { push_unique_hl(mut out, keys[j]); j += 1u64 }
+        else { push_unique_hl(mut out, seen[i]); i += 1u64; j += 1u64 }
+    }
+    while i < seen.len() { push_unique_hl(mut out, seen[i]); i += 1u64 }
+    while j < keys.len { push_unique_hl(mut out, keys[j]); j += 1u64 }
+    seen = move out
+}
+
+/// True when `key` is already in the sorted `seen` list (and inserts it when it is not).
+pub fn seen_hl_take(mut seen: Vec<HlKey>, key: HlKey) -> bool {
+    let lo: u64 = 0u64; let hi: u64 = seen.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let c: std.Ordering = cmp_hl_key(seen[mid], key)
+        if c is std.Ordering.Less { lo = mid + 1u64 } else if c is std.Ordering.Greater { hi = mid } else { return true }
+    }
+    seen.push(key)
+    let k: u64 = seen.len() - 1u64
+    while k > lo { seen[k] = seen[k - 1u64]; k -= 1u64 }
+    seen[lo] = key
+    false
+}
+
+priv fn hide_duplicate_leaf(mut t: Tree, id: NodeId) {
+    let ni: u64 = id.raw.to_u64()
+    // Hiding the name takes it out of every ancestor's item count and the tree's file/symlink
+    // total, exactly like a real delete, so a wider operand's counts match its bytes.
+    sub_ancestor_items(mut t, t.nodes[ni].parent, 1u64)
+    match t.nodes[ni].flags.kind() {
+        EntryKind.File => { t.file_count = sub_sat(t.file_count, 1u64) },
+        EntryKind.Symlink => { t.symlink_count = sub_sat(t.symlink_count, 1u64) },
+        EntryKind.Dir | EntryKind.Other => (),
+    }
+    t.nodes[ni].dsize = 0u64; t.nodes[ni].asize = 0u64
+    // The duplicate name is hidden (not a real delete): its inode already has a credited path.
+    t.nodes[ni].flags = t.nodes[ni].flags.with(FLAG_DELETED)
+}
+
+/// Removes one inode's credit and every live name from this tree (the same file was already
+/// counted under an earlier root), leaving totals equal to what the earlier root paid for.
+pub fn Tree.revoke_external_duplicate(mut t: Tree, ri: u64) {
+    let rec: HardlinkRec = t.hl.recs[ri]
+    let owner: NodeId = rec.first_node
+    if owner != ROOT_ID && !t.is_deleted(owner) {
+        let oi: u64 = owner.raw.to_u64()
+        // The bytes are charged at the inode's LCA (or the credited name's parent before finalize),
+        // so remove them there once; extra links never added bytes to ancestor totals.
+        let charge: NodeId = if rec.charged { rec.charged_dir } else { t.nodes[oi].parent }
+        sub_ancestor_sizes(mut t, charge, rec.dsize, rec.asize)
+        t.hl.recs[ri].charged = false
+        hide_duplicate_leaf(mut t, owner)
+    }
+    // Hide every remaining live extra link (skipping nodes already marked deleted, including a
+    // `first_node` promoted by `finalize_hardlinks` that still sits in `extra_head`). Cap steps at
+    // `links.len()` so a cyclic chain cannot loop forever.
+    let max_steps: u64 = t.hl.links.len()
+    let steps: u64 = 0u64
+    let cur: u32 = rec.extra_head
+    while cur != LINK_END && steps < max_steps {
+        let idx: u64 = (cur - 1u32).to_u64()
+        if idx >= max_steps { break }
+        let l: HlLink = t.hl.links[idx]
+        cur = l.next
+        steps += 1u64
+        if l.node == ROOT_ID || t.is_deleted(l.node) { continue }
+        hide_duplicate_leaf(mut t, l.node)
+    }
+}
+
+/// Deduplicates hardlinks ACROSS roots in operand order: an inode counted by an earlier root
+/// contributes nothing here. Call after `finalize_hardlinks` for every newly scanned tree.
+pub fn Tree.dedupe_against_roots(mut t: Tree, mut seen: Vec<HlKey>) {
+    let n: u64 = t.hl.recs.len()
+    if n == 0u64 { return }
+    let pending: Vec<PendingHl> = []
+    for r in 0..n {
+        let rec: HardlinkRec = t.hl.recs[r]
+        if rec.seen == 0u32 { continue }
+        let key: HlKey = HlKey { dev: t.devs[rec.dev_idx.to_u64()], ino: rec.ino }
+        if seen_hl_has(seen.view_of(), key) {
+            t.revoke_external_duplicate(r)
+        } else {
+            pending.push(PendingHl { key, rec_idx: r })
+        }
+    }
+    let pn: u64 = pending.len()
+    if pn == 0u64 { return }
+    if pn == 1u64 {
+        let _ = seen_hl_take(mut seen, pending[0].key)
+        return
+    }
+    pending.sort_by(cmp_pending_hl)
+    let keys: Vec<HlKey> = Vec.with_capacity(pn)
+    let prev: HlKey = pending[0].key
+    keys.push(prev)
+    for i in 1..pn {
+        let cur: PendingHl = pending[i]
+        if cmp_hl_key(prev, cur.key) is std.Ordering.Equal {
+            t.revoke_external_duplicate(cur.rec_idx)
+        } else {
+            prev = cur.key
+            keys.push(cur.key)
+        }
+    }
+    seen_inodes_merge(mut seen, keys.view_of())
+}
+
+/// Hides one tracked non-directory entry whose inode an earlier operand already paid for:
+/// subtracts its bytes and item from every ancestor, drops it from the file/symlink counts, and
+/// marks the name deleted so a flat listing does not print it twice.
+priv fn Tree.revoke_tracked_inode(mut t: Tree, node: NodeId) {
+    let n: Node = t.nodes[node.raw.to_u64()]
+    let parent: NodeId = n.parent
+    let charge: NodeId = parent
+    if n.flags.has(FLAG_HARDLINK) {
+        let rec: HardlinkRec = t.hl.recs[n.aux.to_u64()]
+        if rec.charged { charge = rec.charged_dir }
+    }
+    sub_ancestor_sizes(mut t, charge, n.dsize, n.asize)
+    sub_ancestor_items(mut t, parent, 1u64)
+    match n.flags.kind() {
+        EntryKind.File => { t.file_count = sub_sat(t.file_count, 1u64) },
+        EntryKind.Symlink => { t.symlink_count = sub_sat(t.symlink_count, 1u64) },
+        EntryKind.Dir | EntryKind.Other => (),
+    }
+    t.nodes[node.raw.to_u64()].dsize = 0u64; t.nodes[node.raw.to_u64()].asize = 0u64
+    t.nodes[node.raw.to_u64()].flags = n.flags.with(FLAG_DELETED)
+}
+
+/// Deduplicates EVERY non-directory inode across roots in operand order, not only `nlink > 1`
+/// hardlinks: `bdu -sc d d/f` counts `d/f` once because the file operand's inode was already
+/// credited inside `d`. Call after [[Tree.dedupe_against_roots]]; both sets are distinct, so a
+/// tree's own hardlink records are not mistaken for duplicates of themselves.
+pub fn Tree.dedupe_tracked_inodes(mut t: Tree, mut seen: Vec<HlKey>) {
+    if t.inodes.len() == 0u64 { return }
+    for i in 0..t.inodes.len() {
+        let e: TrackedInode = t.inodes[i]
+        if t.is_deleted(e.node) { continue }
+        let n: Node = t.nodes[e.node.raw.to_u64()]
+        // A trailing hardlink name owns no bytes of its own; only the credited name is revoked.
+        if n.flags.has(FLAG_HARDLINK) {
+            let rec: HardlinkRec = t.hl.recs[n.aux.to_u64()]
+            if rec.first_node != e.node { continue }
+        }
+        if seen_hl_has(seen.view_of(), HlKey { dev: e.dev, ino: e.ino }) {
+            t.revoke_tracked_inode(e.node)
+        }
+    }
+    let keys: Vec<HlKey> = Vec.with_capacity(t.inodes.len())
+    for i in 0..t.inodes.len() { keys.push(HlKey { dev: t.inodes[i].dev, ino: t.inodes[i].ino }) }
+    keys.sort_by(cmp_hl_key)
+    seen_inodes_merge(mut seen, keys.view_of())
+}
+
+priv fn seen_dirs_has(seen: [HlKey], key: HlKey) -> bool {
+    for i in 0..seen.len { if seen[i].dev == key.dev && seen[i].ino == key.ino { return true } }
+    false
+}
+
+priv fn live_subtree_nodes(t: Tree, top: NodeId) -> u64 {
+    let total: u64 = 0u64; let stack: Vec<NodeId> = [top]
+    while stack.len() > 0u64 {
+        let cur: NodeId = try { stack.pop()? } catch { NotFound {} => break }
+        if t.is_deleted(cur) { continue }
+        if t.nodes[cur.raw.to_u64()].flags.exclude() is ExcludeKind.None { total += 1u64 }
+        if t.is_dir(cur) {
+            let dm: DirMeta = t.dirs[t.nodes[cur.raw.to_u64()].aux.to_u64()]
+            let cs: u64 = dm.child_start.to_u64()
+            for i in cs..(cs + dm.child_len.to_u64()) { stack.push(t.children[i]) }
+        }
+    }
+    total
+}
+
+priv fn sub_ancestor_items(mut t: Tree, start_dir: NodeId, count: u64) {
+    let cur: NodeId = start_dir
+    loop {
+        let ci: u64 = cur.raw.to_u64(); let di: u64 = t.nodes[ci].aux.to_u64()
+        t.dirs[di].items = sub_sat(t.dirs[di].items, count)
+        if cur == ROOT_ID { break }
+        cur = t.nodes[ci].parent
+    }
+}
+
+/// Hides a whole subtree (flags only) and takes its names out of the file/dir totals, so a flat
+/// listing cannot re-emit files already paid for by an earlier operand.
+priv fn tombstone_subtree(mut t: Tree, top: NodeId) {
+    let stack: Vec<NodeId> = [top]
+    while stack.len() > 0u64 {
+        let cur: NodeId = try { stack.pop()? } catch { NotFound {} => break }
+        if t.is_deleted(cur) { continue }
+        let n: Node = t.nodes[cur.raw.to_u64()]
+        t.nodes[cur.raw.to_u64()].flags = n.flags.with(FLAG_DELETED)
+        if n.flags.exclude() is ExcludeKind.None {
+            match n.flags.kind() {
+                EntryKind.File => { t.file_count = sub_sat(t.file_count, 1u64) },
+                EntryKind.Symlink => { t.symlink_count = sub_sat(t.symlink_count, 1u64) },
+                EntryKind.Dir => { t.dir_count = sub_sat(t.dir_count, 1u64) },
+                EntryKind.Other => (),
+            }
+        } else {
+            t.excluded_count = sub_sat(t.excluded_count, 1u64)
+        }
+        if n.flags.kind() is EntryKind.Dir {
+            let dm: DirMeta = t.dirs[n.aux.to_u64()]
+            let cs: u64 = dm.child_start.to_u64()
+            for i in cs..(cs + dm.child_len.to_u64()) { stack.push(t.children[i]) }
+        }
+    }
+}
+
+/// Shared implementation for [[Tree.revoke_seen_dirs]] when `seen` is already sorted by `(dev, ino)`
+/// (or scanned linearly when `sorted` is false for tiny unsorted caller slices).
+priv fn Tree.revoke_seen_dirs_in(mut t: Tree, seen: [HlKey], sorted: bool) {
+    for i in 1..t.dirs.len() {
+        let dm: DirMeta = t.dirs[i]
+        if dm.ino == 0u64 { continue }
+        let ni: u64 = dm.node.raw.to_u64()
+        if t.is_deleted(dm.node) { continue }
+        let key: HlKey = HlKey { dev: t.devs[dm.dev_idx.to_u64()], ino: dm.ino }
+        let hit: bool = if sorted { seen_hl_has(seen, key) } else { seen_dirs_has(seen, key) }
+        if !hit { continue }
+        let parent: NodeId = t.nodes[ni].parent
+        // Only the top-most seen directory subtracts its whole subtree; descendants are inside
+        // that same subtree and must not be removed a second time.
+        let parent_seen: bool = parent != ROOT_ID && {
+            let pd: DirMeta = t.dirs[t.nodes[parent.raw.to_u64()].aux.to_u64()]
+            pd.ino != 0u64 && {
+                let pkey: HlKey = HlKey { dev: t.devs[pd.dev_idx.to_u64()], ino: pd.ino }
+                if sorted { seen_hl_has(seen, pkey) } else { seen_dirs_has(seen, pkey) }
+            }
+        }
+        if !parent_seen {
+            let live: u64 = live_subtree_nodes(t, dm.node)
+            sub_ancestor_sizes(mut t, parent, t.nodes[ni].dsize, t.nodes[ni].asize)
+            sub_ancestor_items(mut t, parent, live)
+            // Hide every name inside the already-paid subtree, not just the directory node, so
+            // flat / --paths-only walks of the wider operand do not emit those files again.
+            tombstone_subtree(mut t, dm.node)
+        } else {
+            t.nodes[ni].dsize = 0u64; t.nodes[ni].asize = 0u64
+            t.nodes[ni].flags = t.nodes[ni].flags.with(FLAG_DELETED)
+        }
+    }
+}
+
+/// Undoes the duplicate directory inodes of a subtree an earlier operand already walked: with
+/// files deduplicated by inode, only the per-directory blocks remain, and each is subtracted from
+/// exactly its own ancestor chain. `-l` intentionally skips this (it counts every name again).
+pub fn Tree.revoke_seen_dirs(mut t: Tree, seen: view Vec<HlKey>) {
+    if t.count_links || seen.len() == 0u64 || t.dirs.len() <= 1u64 { return }
+    let sv: [HlKey] = seen.view_of()
+    if sv.len <= 16u64 {
+        t.revoke_seen_dirs_in(sv, false)
+    } else if seen_hl_is_sorted(sv) {
+        t.revoke_seen_dirs_in(sv, true)
+    } else {
+        let sorted: Vec<HlKey> = Vec.with_capacity(sv.len)
+        for i in 0..sv.len { sorted.push(sv[i]) }
+        sorted.sort_by(cmp_hl_key)
+        t.revoke_seen_dirs_in(sorted.view_of(), true)
+    }
+}
+
+/// Every directory identity this tree walked, for skipping an operand already inside an earlier one.
+pub fn Tree.append_dir_identities(t: Tree, mut out: Vec<HlKey>) {
+    for i in 0..t.dirs.len() {
+        let dm: DirMeta = t.dirs[i]
+        if dm.ino == 0u64 { continue }
+        out.push(HlKey { dev: t.devs[dm.dev_idx.to_u64()], ino: dm.ino })
+    }
+}
+
+/// Merges every directory identity this tree walked into the sorted `seen` set.
+fn Tree.merge_dir_identities(t: Tree, mut seen: Vec<HlKey>) {
+    let keys: Vec<HlKey> = Vec.with_capacity(t.dirs.len())
+    t.append_dir_identities(mut keys)
+    if keys.len() == 0u64 { return }
+    if keys.len() == 1u64 {
+        let _ = seen_hl_take(mut seen, keys[0])
+        return
+    }
+    keys.sort_by(cmp_hl_key)
+    seen_inodes_merge(mut seen, keys.view_of())
+}

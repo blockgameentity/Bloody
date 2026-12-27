@@ -1,0 +1,292 @@
+/// The entry index of `k` as `Option<u64>`, and the in-place entry mutators: a caller holding an
+/// index from `ensure`/`index_of_opt` changes one entry without copying it or hashing a key again.
+namespace std;
+
+@inline
+pub fn std.Map.index_of_opt<K: std.Eq + std.Hash, V>(m: Map<K, V>, k: K) -> Option<u64> {
+    let i: u64 = seek<K, V>(m, k)
+    if i == NO_ENTRY { Option<u64>.None } else { Option<u64>.Some(i) }
+}
+
+/// The entry index of `key` in a `Map<str, V>` by borrowed `view str`, as `Option<u64>`.
+@inline
+pub fn std.Map.index_of_str_opt<V>(m: Map<str, V>, key: str) -> Option<u64> {
+    let i: u64 = seek_str<V>(m, key)
+    if i == NO_ENTRY { Option<u64>.None } else { Option<u64>.Some(i) }
+}
+
+/// The entry index matching the borrowed slice `k`, or `None`, without copying the key.
+@inline
+pub fn std.Map.index_of_slice_opt<T: std.Eq + std.Hash, V>(m: Map<Vec<T>, V>, k: [T]) -> Option<u64> {
+    (try m.index_of_slice(k)).ok()
+}
+
+/// Outcome of an inline 16-lane home-group check for [[std.Map.ensure]] and [[std.Map.ensure_default]].
+@derive(Copy)
+priv enum MapHome {
+    Hit { index: u64 },
+    Empty { slot: u64 },
+    Slow,
+}
+
+/// Writes `(k, v)` into a proven-free `0x80` lane `slot` (`(wi << 3) | lane8`) of `m.ctrl`,
+/// decrementing `growth_left` and returning the new dense entry index.
+@inline(always)
+@overflow(wrap)
+priv fn map_commit_home<K, V>(mut m: Map<K, V>, slot: u64, mixed: u64, move k: K, move v: V) -> u64 {
+    let n: u64 = m.keys.len()
+    m.growth_left = m.growth_left - 1
+    let wi: u64 = slot >> 3
+    let sh: u64 = (slot & 7) << 3
+    m.ctrl.set(wi, m.ctrl.get(wi) ^ ((0x80u64 | swar_h2(mixed)) << sh))
+    m.idx.set(slot, n.to_u32())
+    m.hash_lo.push(mixed.to_u32()); m.keys.push(move k); m.values.push(move v)
+    n
+}
+
+/// Single-group inline 16-lane check for [[std.Map.ensure]] and [[std.Map.ensure_default]]: returns
+/// `Hit` on a first-lane `h2` + `hash_lo` + `Eq` match (even when `growth_left <= 0`), `Empty` when
+/// no lane in the 16-slot home group matches `k`, `TOMB_BIT` is clear (`growth_left > 0`), and a
+/// free `0x80` lane exists anywhere in the 16-slot home group, or `Slow` otherwise.
+@inline
+@overflow(wrap)
+priv fn map_ensure_home<K: std.Eq + std.Hash, V>(m: Map<K, V>, k: K, mixed: u64) -> MapHome {
+    let nw: u64 = m.ctrl.len()
+    if nw >= 2 {
+        let g2: u64 = mixed & (nw - 2)
+        let v0: simd<u8, 16> = ctrl_load16(m.ctrl, g2)
+        let ms: u32 = ctrl_match16(v0, swar_h2(mixed).to_u8())
+        if ms != 0u32 {
+            let s: u64 = (g2 << 3) + ms.trailing_zeros().to_u64()
+            if s >= m.idx.len() { return MapHome.Slow }
+            let e0: u64 = m.idx.get(s).to_u64()
+            if e0 >= m.keys.len() || e0 >= m.hash_lo.len() { return MapHome.Slow }
+            if m.hash_lo.get(e0) == mixed.to_u32() && std.Eq.eq(m.keys.get(e0), k) { return MapHome.Hit { index: e0 } }
+            if (ms & (ms - 1u32)) != 0u32 { return MapHome.Slow }
+        }
+        if m.growth_left.to_i64() > 0 {
+            let free: u32 = ctrl_empty16(v0)
+            if free != 0u32 {
+                return MapHome.Empty { slot: (g2 << 3) + free.trailing_zeros().to_u64() }
+            }
+        }
+    }
+    MapHome.Slow
+}
+
+/// Ensures `k` is present (inserting `init` when absent) in a single probe and returns its entry
+/// index `i`, so callers can change that entry in place with zero COW clone and zero rehash.
+@inline
+@overflow(wrap)
+pub fn std.Map.ensure<K: std.Eq + std.Hash, V>(mut m: Map<K, V>, move k: K, move init: V) -> u64 {
+    let mixed: u64 = swar_mix(std.Hash.hash(k))
+    match map_ensure_home<K, V>(m, k, mixed) {
+        MapHome.Hit { index } => index,
+        MapHome.Empty { slot } => map_commit_home<K, V>(mut m, slot, mixed, move k, move init),
+        MapHome.Slow => Map.ensure_slow<K, V>(mut m, move k, move init, mixed),
+    }
+}
+
+priv fn std.Map.ensure_slow<K: std.Eq + std.Hash, V>(mut m: Map<K, V>, move k: K, move init: V, mixed: u64) -> u64 {
+    let nw: u64 = m.ctrl.len()
+    if nw < 2 {
+        map_init_first<K, V>(mut m, move k, move init, mixed)
+        return 0
+    }
+    match map_probe_hashed<K, V>(m, k, mixed) {
+        MapSlot.Occupied { index, .. } => index.to_u64(),
+        MapSlot.Vacant { slot, tag, group, rehash } => map_place_vacant<K, V>(mut m, slot, tag, group, rehash, move k, move init),
+    }
+}
+
+/// Ensures `key` is present in a `Map<str, V>` by borrowed `view str` in a single probe: zero
+/// string clone and zero heap allocations on hit; allocates an owned `str` key only on a miss.
+@inline(always)
+@overflow(wrap)
+pub fn std.Map.ensure_str<V>(mut m: Map<str, V>, key: view str, move val: V) -> u64 {
+    match probe_str_home(m.ctrl, m.idx, m.keys, key) {
+        SeekStrHome.Hit { index } => index,
+        SeekStrHome.EmptyGroup { slot, mixed } => ensure_str_miss_v<V>(mut m, key, move val, slot, mixed),
+        SeekStrHome.Slow { mixed } => ensure_str_slow_v<V>(mut m, key, move val, mixed),
+        SeekStrHome.Cold => ensure_str_cold_v<V>(mut m, key, move val),
+    }
+}
+
+/// Ensures `k` is present (inserting `V.default()` on a miss) in a single probe and returns its
+/// entry index `i` for zero-COW in-place mutation of that entry (e.g. `m.push_at(i, x)`).
+@inline
+@overflow(wrap)
+pub fn std.Map.ensure_default<K: std.Eq + std.Hash, V: std.Default>(mut m: Map<K, V>, move k: K) -> u64 {
+    let mixed: u64 = swar_mix(std.Hash.hash(k))
+    match map_ensure_home<K, V>(m, k, mixed) {
+        MapHome.Hit { index } => index,
+        MapHome.Empty { slot } => {
+            let v: V = std.Default.default()
+            map_commit_home<K, V>(mut m, slot, mixed, move k, move v)
+        },
+        MapHome.Slow => Map.ensure_default_slow<K, V>(mut m, move k, mixed),
+    }
+}
+
+priv fn std.Map.ensure_default_slow<K: std.Eq + std.Hash, V: std.Default>(mut m: Map<K, V>, move k: K, mixed: u64) -> u64 {
+    let nw: u64 = m.ctrl.len()
+    if nw < 2 {
+        let v: V = std.Default.default()
+        map_init_first<K, V>(mut m, move k, move v, mixed)
+        return 0
+    }
+    match map_probe_hashed<K, V>(m, k, mixed) {
+        MapSlot.Occupied { index, .. } => index.to_u64(),
+        MapSlot.Vacant { slot, tag, group, rehash } => {
+            let v: V = std.Default.default()
+            map_place_vacant<K, V>(mut m, slot, tag, group, rehash, move k, move v)
+        },
+    }
+}
+
+/// Appends `item` to the `Vec<T>` stored at `k` in place with zero COW clone, creating an
+/// empty `Vec<T>` first when `k` is absent.
+pub fn std.Map.push_entry<K: std.Eq + std.Hash, T>(mut m: Map<K, Vec<T>>, move k: K, move item: T) {
+    let i: u64 = m.ensure_default<K, Vec<T>>(move k)
+    m.values[i].push(move item)
+}
+
+/// Appends `item` to the `Vec<T>` at entry index `i`: the append when the caller already probed.
+/// Traps `bounds_check` past the end.
+@inline
+pub fn std.Map.push_at<K, T>(mut m: Map<K, Vec<T>>, i: u64, move item: T) {
+    m.values[i].push(move item)
+}
+
+/// Removes and returns the last item of the `Vec<T>` at entry index `i`, or `NotFound` when it is
+/// empty; the whole `Vec` stays where it is. Traps `bounds_check` past the end.
+pub fn std.Map.pop_at<K, T>(mut m: Map<K, Vec<T>>, i: u64) -> T fails { NotFound } {
+    m.values[i].pop()?
+}
+
+/// Runs `f` on the value at entry index `i` lent as `mut`, in place and without copying the entry:
+/// a nested container or a scalar is changed where the table holds it. Traps `bounds_check` past
+/// the end.
+pub fn std.Map.with_value_mut<K, V>(mut m: Map<K, V>, i: u64, f: |mut V| -> ()) {
+    f(mut m.values[i])
+}
+
+/// Sets the value at `k`, replacing an existing entry where it stands and appending a new one last,
+/// and returns its entry index: one probe where `index_of_opt` then `insert` probes twice.
+/// Places proven misses across all 16 lanes of the home SIMD group without reloading `m.ctrl` for
+/// the emptiness check, and defers `h2` + `hash_lo` hits and multi-match collisions to
+/// [[std.Map.put_slow]] so inline `put` and [[std.Map.insert]] stay free of `Eq`/`values.set` spills.
+@inline
+@overflow(wrap)
+pub fn std.Map.put<K: std.Eq + std.Hash, V>(mut m: Map<K, V>, move k: K, move v: V) -> u64 {
+    let mixed: u64 = swar_mix(std.Hash.hash(k))
+    let nw: u64 = m.ctrl.len()
+    if nw >= 2 && m.growth_left.to_i64() > 0 {
+        let g2: u64 = mixed & (nw - 2)
+        let v0: simd<u8, 16> = ctrl_load16(m.ctrl, g2)
+        let ms: u32 = ctrl_match16(v0, swar_h2(mixed).to_u8())
+        if ms != 0u32 {
+            if (ms & (ms - 1u32)) != 0u32 {
+                return Map.put_slow<K, V>(mut m, move k, move v, mixed)
+            }
+            let e0: u64 = m.idx.get((g2 << 3) | (ms.trailing_zeros() & 15u32).to_u64()).to_u64()
+            if m.hash_lo.get(e0) == mixed.to_u32() {
+                return Map.put_slow<K, V>(mut m, move k, move v, mixed)
+            }
+        }
+        let free: u32 = ctrl_empty16(v0)
+        if free != 0u32 {
+            return map_commit_home<K, V>(mut m, (g2 << 3) | (free.trailing_zeros() & 15u32).to_u64(), mixed, move k, move v)
+        }
+    }
+    Map.put_slow<K, V>(mut m, move k, move v, mixed)
+}
+
+/// Out-of-line continuation for [[std.Map.put]] and [[std.Map.insert]]: handles empty tables,
+/// `h2` matches (overwrites and tag collisions), full home groups, and growth reindexes.
+priv fn std.Map.put_slow<K: std.Eq + std.Hash, V>(mut m: Map<K, V>, move k: K, move v: V, mixed: u64) -> u64 {
+    let nw: u64 = m.ctrl.len()
+    if nw < 2 {
+        map_init_first<K, V>(mut m, move k, move v, mixed)
+        return 0
+    }
+    match map_probe_hashed<K, V>(m, k, mixed) {
+        MapSlot.Occupied { index, .. } => { let e: u64 = index.to_u64(); m.values.set(e, move v); e },
+        MapSlot.Vacant { slot, tag, group, rehash } => map_place_vacant<K, V>(mut m, slot, tag, group, rehash, move k, move v),
+    }
+}
+
+/// Moves `v` into `values[i]` and returns the previous value without copying it: `reindex` keeps
+/// `m.values` reserved to `max_load + 1` at 75% max load (and `reserve` adds +1), so the
+/// scratch push at the tail never allocates.
+@inline
+priv fn swap_out_val<V>(mut values: buf<V>, i: u64, move v: V) -> V {
+    let last: u64 = values.len()
+    values.push(move v);
+    { let s: [V] = std.buf.slice_mut<V>(mut values, 0, last + 1); s.swap(i, last) }
+    values.pop()
+}
+
+/// Replaces the value at `k` in place in a single probe (inserting when absent) and returns the
+/// uniquely owned previous value, preserving insertion order with zero rehash or value copy on hit.
+/// On a proven miss (no matching lane in the 16-slot home group, no tombstones, and a free lane in
+/// that group), commits inline via [[map_commit_home]] without calling [[std.Map.replace_slow]].
+@inline
+@overflow(wrap)
+pub fn std.Map.replace<K: std.Eq + std.Hash, V>(mut m: Map<K, V>, move k: K, move v: V) -> Option<V> {
+    let mixed: u64 = swar_mix(std.Hash.hash(k))
+    let nw: u64 = m.ctrl.len()
+    if nw >= 2 {
+        let g2: u64 = mixed & (nw - 2)
+        let v0: simd<u8, 16> = ctrl_load16(m.ctrl, g2)
+        let ms: u32 = ctrl_match16(v0, swar_h2(mixed).to_u8())
+        let multi: bool = if ms != 0u32 {
+            let s: u64 = (g2 << 3) + ms.trailing_zeros().to_u64()
+            if s < m.idx.len() {
+                let e0: u64 = m.idx.get(s).to_u64()
+                if e0 < m.keys.len() && e0 < m.values.len() && std.Eq.eq(m.keys.get(e0), k) {
+                    return Option<V>.Some(swap_out_val<V>(mut m.values, e0, move v))
+                }
+            }
+            (ms & (ms - 1u32)) != 0u32
+        } else {
+            false
+        }
+        if !multi && m.growth_left.to_i64() > 0 {
+            let free: u32 = ctrl_empty16(v0)
+            if free != 0u32 {
+                let _ = map_commit_home<K, V>(mut m, (g2 << 3) + free.trailing_zeros().to_u64(), mixed, move k, move v)
+                return Option<V>.None
+            }
+        }
+    }
+    Map.replace_slow<K, V>(mut m, move k, move v, mixed)
+}
+
+priv fn std.Map.replace_slow<K: std.Eq + std.Hash, V>(mut m: Map<K, V>, move k: K, move v: V, mixed: u64) -> Option<V> {
+    let nw: u64 = m.ctrl.len()
+    if nw < 2 {
+        map_init_first<K, V>(mut m, move k, move v, mixed)
+        return Option<V>.None
+    }
+    match map_probe_hashed<K, V>(m, k, mixed) {
+        MapSlot.Occupied { index, .. } => Option<V>.Some(swap_out_val<V>(mut m.values, index.to_u64(), move v)),
+        MapSlot.Vacant { slot, tag, group, rehash } => { let _ = map_place_vacant<K, V>(mut m, slot, tag, group, rehash, move k, move v); Option<V>.None },
+    }
+}
+
+/// Removes and returns the value at `k` without cloning it, or `fallback` when `k` is absent.
+/// [[std.Map.remove]] moves the last entry into the hole, which can change iteration order.
+/// Reinserting `k` appends it. To update in place, use [[std.Map.with_value_mut]] by index
+/// or [[std.Map.update_or_insert]] or [[std.Map.replace]] by key. To remove while preserving
+/// order, use [[std.Map.shift_remove]].
+pub fn std.Map.take_or<K: std.Eq + std.Hash, V>(mut m: Map<K, V>, k: K, move fallback: V) -> V {
+    m.remove(k) ?? fallback
+}
+
+/// Like [[std.Map.take_or]], but returns `V.default()` when `k` is absent.
+/// [[std.Map.remove]] moves the last entry into the hole; reinserting `k` appends it.
+/// Use [[std.Map.shift_remove]] to preserve order on removal.
+pub fn std.Map.take_or_default<K: std.Eq + std.Hash, V: std.Default>(mut m: Map<K, V>, k: K) -> V {
+    m.remove(k) ?? std.Default.default()
+}

@@ -1,0 +1,360 @@
+/// Dynamic Huffman table construction, fast lookup packing, and slow-path symbol decoding.
+namespace std.compress.gzip
+
+/// A canonical Huffman code: length counts for the bit-by-bit cold path, the symbol order those
+/// lengths imply, and a lookup table sized to the code's own longest length.
+///
+/// The table covers every code of `root_bits` bits or fewer with one lookup and reaches longer
+/// codes through one subtable read. `root_bits` is `min(longest code, ROOT_BITS)`, so the tiny
+/// code-length and distance alphabets (a few dozen symbols) build a 32- or 64-entry table instead
+/// of a 1024-entry one; a sync-flushed stream rebuilds these tables for every block, and that is
+/// where the difference shows. Buffers are reused through [[huffman_fill]], so a block costs no
+/// allocation at all.
+/// A root entry is (symbol << 8) | length; a long-code root entry is
+/// (subtable_offset << 8) | 0x80 | extra_bits, and its subtable entry is (symbol << 8) | length.
+pub struct Huffman {
+    pub counts: [u16; 16]
+    pub symbols: buf<u16>
+    pub codes: buf<u32>
+    pub table: buf<u32>
+    pub root_bits: u64
+}
+
+priv fn huffman_empty() -> Huffman {
+    Huffman {
+        counts: [0u16; 16],
+        symbols: std.buf.new<u16>(),
+        codes: std.buf.new<u32>(),
+        table: std.buf.new<u32>(),
+        root_bits: 0,
+    }
+}
+
+/// Ensures `b` holds unique capacity of at least `new_cap` bytes, copying only `used` bytes and
+/// exposing `new_cap` as `b.len()` so the caller can write into a single mutable slice and then
+/// `truncate` back to the exact live length.
+priv fn gzip_grow_u8(mut b: buf<u8>, used: u64, new_cap: u64) = @intrinsic("buf_grow_u8")
+
+/// Writable slack appended past the fast loop's output stop (`4` literals + `511`-masked match +
+/// `64`-byte unrolled `u8x32` wild copy = `579 <= 640`).
+priv const FAST_SLACK: u64 = 640u64
+
+/// Packed `u32` Huffman entry tags.
+/// - Lit/len: bit 31 = literal (`0x8000_0000 | (sym << 16) | len`);
+///   bit 30+29 = subtable (`0x6000_0000 | (off << 8) | extra`);
+///   bit 30+28 = invalid/unassigned (`0x5000_0000`);
+///   bit 30 only = EOB (`0x4000_0000 | len`);
+///   top two bits 00 = length (`(base << 16) | ((len + extra) << 8) | (extra << 4) | len`).
+/// - Distance: bit 31 = 0 for `(base << 16) | ((len + extra) << 8) | (extra << 4) | len`;
+///   bit 31 = 1 for subtable (`0x8000_0000 | (off << 8) | extra`, `extra >= 1`) or invalid (`0x8000_0000`).
+priv const LIT_TAG_LITERAL: u32 = 0x8000_0000u32
+priv const LIT_TAG_SUB: u32 = 0x6000_0000u32
+priv const LIT_TAG_INVALID: u32 = 0x5000_0000u32
+priv const LIT_TAG_EOB: u32 = 0x4000_0000u32
+priv const DIST_TAG_INVALID: u32 = 0x8000_0000u32
+
+/// Validates a DEFLATE code-length vector and fills `h` in place, keeping its buffers.
+@overflow(wrap)
+priv fn huffman_fill(mut h: Huffman, lengths: [u8], alphabet: std.compress.deflate.Alphabet) fails { Error } {
+    let (counts, used, max_len) = try {
+        std.compress.deflate.kraft_counts(lengths, alphabet)?
+    } catch {
+        e => fail body_error(e),
+    }
+    h.counts = counts
+
+    let offsets: [u16; 16] = [0u16; 16]
+    for i in 1u64..15u64 { offsets[i + 1u64] = offsets[i] + counts[i] }
+    let used_u: u64 = used.to_u64()
+    if h.symbols.len() < used_u {
+        h.symbols.reserve(used_u - h.symbols.len())
+        while h.symbols.len() < used_u { h.symbols.push(0u16) }
+    } else if h.symbols.len() > used_u {
+        h.symbols.truncate(used_u)
+    }
+    if used_u > 0u64 {
+        let syms: [u16] = h.symbols.slice_mut(0u64, used_u)
+        for symbol in 0u64..lengths.len {
+            let len: u64 = lengths[symbol].to_u64()
+            if len != 0u64 {
+                syms[offsets[len].to_u64()] = symbol.to_u16()
+                offsets[len] += 1u16
+            }
+        }
+    }
+    let incomplete: bool = used_u == 0u64 || (max_len == 1u64 && counts[1] == 1u16)
+    let syms_v: [u16] = h.symbols.slice(0u64, used_u)
+    build_lookup(mut h, syms_v, used_u, max_len, alphabet is .Distances, incomplete)
+}
+
+@inline
+@overflow(wrap)
+priv fn pack_entry(sym: u32, len: u32, is_dist: bool) -> u32 {
+    if is_dist {
+        if sym > 29u32 { DIST_TAG_INVALID }
+        else {
+            let si: u64 = sym.to_u64()
+            let ex: u32 = std.compress.deflate.DIST_EXTRA[si].to_u32()
+            (std.compress.deflate.DIST_BASE[si].to_u32() << 16u32) | ((len + ex) << 8u32) | (ex << 4u32) | len
+        }
+    } else if sym < 256u32 {
+        LIT_TAG_LITERAL | (sym << 16u32) | len
+    } else if sym == 256u32 {
+        LIT_TAG_EOB | len
+    } else if sym <= 285u32 {
+        let li: u64 = (sym - 257u32).to_u64()
+        let ex: u32 = std.compress.deflate.LENGTH_EXTRA[li].to_u32()
+        (std.compress.deflate.LENGTH_BASE[li].to_u32() << 16u32) | ((len + ex) << 8u32) | (ex << 4u32) | len
+    } else {
+        LIT_TAG_INVALID
+    }
+}
+
+/// Fills `h.table` with packed `u32` entries in place without reallocating once sized, walking
+/// `syms` in canonical length order and skipping auxiliary stack arrays when `max_len <= bits`.
+@overflow(wrap)
+priv fn build_lookup(mut h: Huffman, syms: [u16], used: u64, max_len: u64, is_dist: bool, incomplete: bool) {
+    let bits: u64 = if max_len == 0u64 { 1u64 } else if max_len < ROOT_BITS { max_len } else { ROOT_BITS }
+    h.root_bits = bits
+    let root_size: u64 = 1u64 << bits
+    let invalid: u32 = if is_dist { DIST_TAG_INVALID } else { LIT_TAG_INVALID }
+
+    if max_len <= bits {
+        if h.table.len() < root_size {
+            h.table.reserve(root_size - h.table.len())
+            while h.table.len() < root_size { h.table.push(invalid) }
+        }
+        let tbl: [u32] = h.table.slice_mut(0u64, root_size)
+        if incomplete { for i in 0u64..root_size { tbl[i] = invalid } }
+        let code: u32 = 0u32
+        let si: u64 = 0u64
+        if used <= 288u64 && used <= syms.len() {
+            for len in 1u64..16u64 {
+                code <<= 1u32
+                let c: u64 = h.counts[len].to_u64()
+                if c == 0u64 { continue }
+                let step: u64 = 1u64 << len
+                for _k in 0u64..c {
+                    if si >= used { break }
+                    let sym: u32 = syms[si].to_u32(); si += 1u64
+                    let entry: u32 = pack_entry(sym, len.to_u32(), is_dist)
+                    let idx: u64 = std.compress.deflate.reverse_bits(code, len).to_u64()
+                    code += 1u32
+                    while idx < root_size { tbl[idx] = entry; idx += step }
+                }
+            }
+        }
+        return
+    }
+
+    let root_mask: u64 = root_size - 1u64
+    let codes: [u32; 288] = [0u32; 288]
+    let root_max: [u8; 1024] = [0u8; 1024]
+    let n_codes: u64 = 0u64
+    let code: u32 = 0u32
+    let si: u64 = 0u64
+    if used <= 288u64 && used <= syms.len() {
+        for len in 1u64..16u64 {
+            code <<= 1u32
+            let c: u64 = h.counts[len].to_u64()
+            if c == 0u64 { continue }
+            for _k in 0u64..c {
+                if si >= used { break }
+                let sym: u32 = syms[si].to_u32(); si += 1u64
+                let rev: u32 = std.compress.deflate.reverse_bits(code, len)
+                code += 1u32
+                codes[n_codes] = rev | (len.to_u32() << 16u32) | (sym << 20u32)
+                n_codes += 1u64
+                if len > bits {
+                    let r: u64 = rev.to_u64() & root_mask
+                    if len.to_u8() > root_max[r] { root_max[r] = len.to_u8() }
+                }
+            }
+        }
+    }
+    let total_size: u64 = root_size
+    for i in 0u64..root_size {
+        let longest: u64 = root_max[i].to_u64()
+        if longest != 0u64 { total_size += 1u64 << ((longest - bits) & 15u64) }
+    }
+    if h.table.len() < total_size {
+        h.table.reserve(total_size - h.table.len())
+        while h.table.len() < total_size { h.table.push(invalid) }
+    }
+    let tbl: [u32] = h.table.slice_mut(0u64, total_size)
+    if incomplete { for i in 0u64..total_size { tbl[i] = invalid } }
+    let cursor: u32 = root_size.to_u32()
+    let sub_tag: u32 = if is_dist { DIST_TAG_INVALID } else { LIT_TAG_SUB }
+    for i in 0u64..root_size {
+        let longest: u64 = root_max[i].to_u64()
+        if longest != 0u64 {
+            let extra: u64 = longest - bits
+            tbl[i] = sub_tag | (cursor << 8u32) | extra.to_u32()
+            cursor += 1u32 << (extra.to_u32() & 15u32)
+        }
+    }
+    for ci in 0u64..n_codes {
+        let p: u32 = codes[ci]
+        let len_u32: u32 = (p >> 16u32) & 15u32
+        let len: u64 = len_u32.to_u64()
+        let rev: u64 = (p & 0xffffu32).to_u64()
+        let entry: u32 = pack_entry((p >> 20u32) & 0x1ffu32, len_u32, is_dist)
+        if len <= bits {
+            let step: u64 = 1u64 << len
+            let idx: u64 = rev
+            while idx < root_size { tbl[idx] = entry; idx += step }
+        } else {
+            let span: u32 = tbl[rev & root_mask]
+            let off: u64 = ((span >> 8u32) & 0xffffu32).to_u64()
+            let sub_end: u64 = off + (1u64 << (span & 15u32).to_u64())
+            let step: u64 = 1u64 << (len - bits)
+            let idx: u64 = off + (rev >> bits)
+            while idx < sub_end { tbl[idx] = entry; idx += step }
+        }
+    }
+}
+
+/// The canonical walk: one bit at a time in code-length order. Only the final symbols of a stream
+/// reach it, where the fast loop stopped before the chunk tail or `max_out` boundary.
+priv fn hdecode_slow(input: [u8], mut bits: Bits, h: Huffman) -> Option<u16> fails { Error } {
+    let code: u32 = 0
+    let first: u32 = 0
+    let index: u64 = 0
+    for len in 1..16 {
+        if index >= h.symbols.len() { fail Error.Corrupt }
+        let bit: u64 = match take_bits(input, mut bits, 1) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        code |= bit.to_u32()
+        let count = h.counts[len].to_u32()
+        if code >= first && code - first < count {
+            return .Some(h.symbols.get(index + (code - first).to_u64()))
+        }
+        index += count.to_u64()
+        first = (first + count) << 1
+        code <<= 1
+    }
+    fail Error.Corrupt
+}
+
+/// Canonical one-bit walk for the 1..=7-bit code-length alphabet, used when fewer than `cl_max`
+/// bits remain in the current chunk.
+priv fn cl_decode_slow(input: [u8], mut bits: Bits, counts: [u16; 16], syms: [u8; 19], used: u64) -> Option<u16> fails { Error } {
+    let code: u32 = 0
+    let first: u32 = 0
+    let index: u64 = 0
+    for len in 1..8 {
+        if index >= used { fail Error.Corrupt }
+        let bit: u64 = match take_bits(input, mut bits, 1) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        code |= bit.to_u32()
+        let count = counts[len].to_u32()
+        if code >= first && code - first < count {
+            return .Some(syms[index + (code - first).to_u64()].to_u16())
+        }
+        index += count.to_u64()
+        first = (first + count) << 1
+        code <<= 1
+    }
+    fail Error.Corrupt
+}
+
+/// Reads the dynamic-block code lengths (RFC 1951 section 3.2.7) using a 128-entry stack precode
+/// table (`<= 7` bits) and fills `lit` and `dist` in place with zero allocation. `.None` means the
+/// chunk ran out mid-header without modifying `lit` or `dist`; the caller keeps its saved `Bits`
+/// and retries on more input or fails `Error.Truncated` at EOF.
+priv fn dynamic_tables(input: [u8], mut bits: Bits, mut lit: Huffman, mut dist: Huffman) -> Option<()> fails { Error } {
+    let hlit: u64 = match take_bits(input, mut bits, 5) { .Some(v) => v + 257, .None => return .None }
+    let hdist: u64 = match take_bits(input, mut bits, 5) { .Some(v) => v + 1, .None => return .None }
+    if hlit > 286 || hdist > 30 { fail Error.Corrupt }
+    let hclen: u64 = match take_bits(input, mut bits, 4) { .Some(v) => v + 4, .None => return .None }
+    let code_lengths: [u8; 19] = [0u8; 19]
+    for i in 0u64..hclen {
+        let v: u64 = match take_bits(input, mut bits, 3) { .Some(x) => x, .None => return .None }
+        code_lengths[std.compress.deflate.CL_ORDER[i].to_u64()] = v.to_u8()
+    }
+    let (cl_counts, cl_used, cl_max) = try {
+        std.compress.deflate.kraft_counts(code_lengths, .CodeLengths)?
+    } catch {
+        e => fail body_error(e),
+    }
+    if cl_max == 0u64 || cl_max > 7u64 { fail Error.Corrupt }
+    let cl_tbl: [u16; 128] = [0u16; 128]
+    let cl_syms: [u8; 19] = [0u8; 19]
+    let cl_off: [u16; 16] = [0u16; 16]
+    let cl_next: [u32; 8] = [0u32; 8]
+    let ccode: u32 = 0u32
+    for len in 1u64..8u64 {
+        cl_off[len + 1u64] = cl_off[len] + cl_counts[len]
+        ccode = (ccode + cl_counts[len - 1u64].to_u32()) << 1u32
+        cl_next[len] = ccode
+    }
+    let cl_size: u64 = 1u64 << cl_max
+    let cl_mask: u64 = cl_size - 1u64
+    for sym in 0u64..19u64 {
+        let len: u64 = code_lengths[sym].to_u64()
+        if len != 0u64 {
+            cl_syms[cl_off[len].to_u64()] = sym.to_u8()
+            cl_off[len] += 1u16
+            let fwd: u32 = cl_next[len]
+            cl_next[len] = fwd + 1u32
+            let rev: u64 = std.compress.deflate.reverse_bits(fwd, len).to_u64()
+            let entry: u16 = ((sym << 4u64) | len).to_u16()
+            let step: u64 = 1u64 << len
+            let idx: u64 = rev
+            while idx < cl_size {
+                cl_tbl[idx] = entry
+                idx += step
+            }
+        }
+    }
+    let total: u64 = hlit + hdist
+    let lengths: [u8; 316] = [0u8; 316]
+    let count: u64 = 0u64
+    while count < total {
+        refill(input, mut bits, 14u64)
+        let symbol: u64 = if bits.count >= cl_max {
+            let e: u64 = cl_tbl[bits.buffer & cl_mask].to_u64()
+            let nb: u64 = e & 15u64
+            if nb == 0u64 { fail Error.Corrupt }
+            bits.buffer >>= nb
+            bits.count -= nb
+            e >> 4u64
+        } else {
+            match cl_decode_slow(input, mut bits, cl_counts, cl_syms, cl_used.to_u64())? {
+                .Some(s) => s.to_u64(),
+                .None => return .None,
+            }
+        }
+        if symbol <= 15u64 {
+            lengths[count] = symbol.to_u8()
+            count += 1u64
+            continue
+        }
+        let remaining: u64 = total - count
+        if symbol == 16u64 {
+            if count == 0u64 { fail Error.Corrupt }
+            let repeat: u64 = match take_bits(input, mut bits, 2) { .Some(v) => v + 3, .None => return .None }
+            if repeat > remaining { fail Error.Corrupt }
+            let previous: u8 = lengths[count - 1u64]
+            for _k in 0u64..repeat { lengths[count] = previous; count += 1u64 }
+        } else if symbol == 17u64 {
+            let repeat: u64 = match take_bits(input, mut bits, 3) { .Some(v) => v + 3, .None => return .None }
+            if repeat > remaining { fail Error.Corrupt }
+            count += repeat
+        } else if symbol == 18u64 {
+            let repeat: u64 = match take_bits(input, mut bits, 7) { .Some(v) => v + 11, .None => return .None }
+            if repeat > remaining { fail Error.Corrupt }
+            count += repeat
+        } else {
+            fail Error.Corrupt
+        }
+    }
+    if lengths[256] == 0u8 { fail Error.Corrupt }
+    huffman_fill(mut lit, lengths[0u64..hlit], .Literals)?
+    huffman_fill(mut dist, lengths[hlit..total], .Distances)?
+    .Some(())
+}

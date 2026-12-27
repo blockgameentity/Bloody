@@ -1,0 +1,762 @@
+/// Target catalog parsing, specification validation, and target selection for `blood_binsec`.
+namespace blood_binsec;
+
+/// Official binsec/binsec:0.11.2 (Ubuntu 24.04.4 LTS, commit dfe4739, native Bitwuzla C binding).
+pub const DEFAULT_BINSEC_IMAGE: str = "binsec/binsec@sha256:09b9e4387d108777ded752dbb6ba3887dff2126656563c03db8c464e55bcd819"
+
+@derive(Copy, Eq)
+pub enum Expected {
+    Secure,
+    Insecure,
+}
+
+pub fn expected_str(e: Expected) -> str {
+    match e {
+        .Secure => "secure",
+        .Insecure => "insecure",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LeakKind {
+    None,
+    ControlFlow,
+    MemoryAccess,
+    SecretErasure,
+}
+
+pub fn leak_kind_str(k: LeakKind) -> str {
+    match k {
+        .None => "none",
+        .ControlFlow => "control-flow",
+        .MemoryAccess => "memory-access",
+        .SecretErasure => "secret-erasure",
+    }
+}
+
+pub struct Target {
+    pub name: str,
+    pub symbol: str,
+    pub expected: Expected,
+    pub expect_leak: LeakKind,
+    pub expect_erasure: bool,
+    pub secrets: Vec<str>,
+    pub max_depth: u64,
+    pub timeout_s: u64,
+    pub description: str,
+}
+
+priv struct SecretCount {
+    priv name: str,
+    priv count: u64,
+}
+
+@derive(Copy, Eq)
+priv struct MemRange {
+    priv start: u64,
+    priv end_excl: u64,
+}
+
+priv fn parse_mem_range(lhs: str) -> Option<MemRange> {
+    if !lhs.starts_with("@[") || !lhs.ends_with("]") { return .None }
+    let inner = lhs[2..lhs.len() - 1].clone()
+    let parts = inner.split(",")
+    if parts.len() == 1 {
+        let addr = parse_c_uint(parts[0]) ?? return .None
+        if addr == U64_MAX { return .None }
+        return .Some(MemRange { start: addr, end_excl: addr + 1 })
+    }
+    if parts.len() == 2 {
+        let addr = parse_c_uint(parts[0]) ?? return .None
+        let len = parse_c_uint(parts[1]) ?? return .None
+        if len == 0 || U64_MAX - addr < len { return .None }
+        return .Some(MemRange { start: addr, end_excl: addr + len })
+    }
+    .None
+}
+
+priv fn ranges_overlap(a: MemRange, b: MemRange) -> bool {
+    a.start < b.end_excl && b.start < a.end_excl
+}
+
+pub fn binsec_dir(root: str) -> str {
+    std.path.join(std.path.join(root, "tools"), "binsec")
+}
+
+pub fn targets_path(root: str) -> str {
+    std.path.join(binsec_dir(root), "targets.tsv")
+}
+
+pub fn scripts_dir(root: str) -> str {
+    std.path.join(binsec_dir(root), "scripts")
+}
+
+pub fn harness_dir(root: str) -> str {
+    std.path.join(binsec_dir(root), "harness")
+}
+
+pub fn parse_targets_tsv(content: str) -> Vec<Target> fails { DriverError } {
+    let out: Vec<Target> = []
+    let seen: Vec<str> = []
+    let lines = std.text.lines(content)
+    for idx in 0u64..lines.len() {
+        let line_no = idx + 1
+        let line = lines[idx].clone()
+        if line.len() == 0 || line.byte(0) == '#' { continue }
+        let cols = line.split("\t")
+        if cols.len() != 9 {
+            fail .Runtime { message: "targets.tsv:$line_no: expected 9 tab-separated columns, got ${cols.len()}" }
+        }
+        let tgt = cols[0].clone()
+        let sym = cols[1].clone()
+        let exp_s = cols[2].clone()
+        let leak_s = cols[3].clone()
+        let eras_s = cols[4].clone()
+        let secrets_s = cols[5].clone()
+        let depth_s = cols[6].clone()
+        let tmo_s = cols[7].clone()
+        let desc = cols[8].clone()
+
+        if !is_ident(tgt) {
+            fail .Runtime { message: "targets.tsv:$line_no: invalid target name: $tgt" }
+        }
+        if !sym.starts_with("ct_") || sym.len() <= 3 || !is_ident(sym) {
+            fail .Runtime { message: "targets.tsv:$line_no: symbol must match ct_[a-z0-9_]+: $sym" }
+        }
+        if contains_str(seen, tgt) {
+            fail .Runtime { message: "targets.tsv:$line_no: duplicate target: $tgt" }
+        }
+        seen.push(tgt.clone())
+
+        let expected: Expected = match exp_s {
+            "secure" => .Secure,
+            "insecure" => .Insecure,
+            _ => fail .Runtime { message: "targets.tsv:$line_no: expected must be secure|insecure, got $exp_s" },
+        }
+        let expect_leak: LeakKind = match leak_s {
+            "none" => .None,
+            "control-flow" => .ControlFlow,
+            "memory-access" => .MemoryAccess,
+            "secret-erasure" => .SecretErasure,
+            _ => fail .Runtime { message: "targets.tsv:$line_no: invalid expect_leak: $leak_s" },
+        }
+        if expected == .Secure && expect_leak != .None {
+            fail .Runtime { message: "targets.tsv:$line_no: secure target must have expect_leak=none" }
+        }
+        if expected == .Insecure && expect_leak == .None {
+            fail .Runtime { message: "targets.tsv:$line_no: insecure target must declare a leak kind" }
+        }
+        let expect_erasure = match eras_s {
+            "0" => false,
+            "1" => true,
+            _ => fail .Runtime { message: "targets.tsv:$line_no: expect_erasure must be 0 or 1, got $eras_s" },
+        }
+        if secrets_s.len() == 0 {
+            fail .Runtime { message: "targets.tsv:$line_no: missing required secrets column" }
+        }
+        let secrets = secrets_s.split(";")
+        for s in secrets {
+            if s.len() == 0 || strip_all_ascii_ws(s) != s {
+                fail .Runtime { message: "targets.tsv:$line_no: empty or whitespace-containing secret spec entry" }
+            }
+        }
+        let max_depth = parse_canon_u64(depth_s) ?? fail .Runtime { message: "targets.tsv:$line_no: invalid max_depth: $depth_s" }
+        if max_depth == 0 {
+            fail .Runtime { message: "targets.tsv:$line_no: invalid max_depth: $depth_s" }
+        }
+        let timeout_s = parse_canon_u64(tmo_s) ?? fail .Runtime { message: "targets.tsv:$line_no: invalid timeout_s: $tmo_s" }
+        if timeout_s == 0 {
+            fail .Runtime { message: "targets.tsv:$line_no: invalid timeout_s: $tmo_s" }
+        }
+        if desc.len() == 0 {
+            fail .Runtime { message: "targets.tsv:$line_no: missing description" }
+        }
+
+        check_named_selftest(line_no, tgt, sym, expected, expect_leak, expect_erasure)?
+        out.push(Target {
+            name: tgt,
+            symbol: sym,
+            expected,
+            expect_leak,
+            expect_erasure,
+            secrets,
+            max_depth,
+            timeout_s,
+            description: desc,
+        })
+    }
+    if out.len() == 0 {
+        fail .Runtime { message: "targets.tsv has no targets" }
+    }
+    for req in ["selftest_branch_leak", "selftest_mem_leak", "selftest_bit_leak", "selftest_erasure_leak"] {
+        if !contains_str(seen, req) {
+            fail .Runtime { message: "targets.tsv missing required negative control: $req" }
+        }
+    }
+    out
+}
+
+priv fn check_named_selftest(
+    line_no: u64,
+    tgt: str,
+    sym: str,
+    exp: Expected,
+    leak: LeakKind,
+    eras: bool,
+) fails { DriverError } {
+    if tgt == "selftest_branch_leak" {
+        if sym != "ct_selftest_branch_leak" || exp != .Insecure || leak != .ControlFlow || eras {
+            fail .Runtime { message: "targets.tsv:$line_no: selftest_branch_leak contract violated" }
+        }
+    } else if tgt == "selftest_mem_leak" {
+        if sym != "ct_selftest_mem_leak" || exp != .Insecure || leak != .MemoryAccess || eras {
+            fail .Runtime { message: "targets.tsv:$line_no: selftest_mem_leak contract violated" }
+        }
+    } else if tgt == "selftest_bit_leak" {
+        if sym != "ct_selftest_bit_leak" || exp != .Insecure || leak != .ControlFlow || eras {
+            fail .Runtime { message: "targets.tsv:$line_no: selftest_bit_leak contract violated" }
+        }
+    } else if tgt == "selftest_erasure_leak" {
+        if sym != "ct_selftest_erasure_leak" || exp != .Insecure || leak != .SecretErasure || !eras {
+            fail .Runtime { message: "targets.tsv:$line_no: selftest_erasure_leak contract violated" }
+        }
+    }
+}
+
+pub fn load_targets(root: str) -> Vec<Target> needs { std.sys.Fs } fails { DriverError } {
+    let path = targets_path(root)
+    if !is_regular_file(path) {
+        fail .Runtime { message: "missing $path" }
+    }
+    parse_targets_tsv(read_text_strict(path)?)?
+}
+
+priv fn validate_common_ini(path: str, content: str) fails { DriverError } {
+    let seen_sp = 0u64
+    let seen_fs = 0u64
+    let seen_tcb = 0u64
+    for raw in std.text.lines(content) {
+        let line = trim_ascii(strip_comment(raw, "#"))
+        if line.len() == 0 { continue }
+        if line == "with concrete stack pointer" {
+            seen_sp += 1
+        } else if line == "fs_base := 0x20000000" {
+            seen_fs += 1
+        } else if line == "@[0x20000000, 8] := 0x20000000" {
+            seen_tcb += 1
+        } else {
+            fail .Runtime { message: "$path: unexpected directive: $line" }
+        }
+    }
+    if seen_sp != 1 || seen_fs != 1 || seen_tcb != 1 {
+        fail .Runtime { message: "$path: missing or duplicate required base directives" }
+    }
+}
+
+priv fn has_dot_copy_call(s: str) -> bool {
+    let n = s.len()
+    let from = 0u64
+    while from + 5 <= n {
+        let pos = std.text.find_from(s, ".copy", from) ?? return false
+        let j = pos + 5
+        while j < n && is_ascii_ws(s.byte(j)) { j += 1 }
+        if j < n && s.byte(j) == '(' { return true }
+        from = pos + 1
+    }
+    false
+}
+
+priv fn collect_harness_blood_files(dir: str, mut files: Vec<str>) needs { std.sys.Fs } fails { DriverError } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail .Runtime { message: "list $p: $kind" },
+    }
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => collect_harness_blood_files(full, mut files)?,
+            .File => {
+                if !e.name.ends_with(".blood") {
+                    fail .Runtime { message: "non-Blood file in harness/: $full" }
+                }
+                files.push(full)
+            },
+            _ => fail .Runtime { message: "unsupported non-regular entry in harness/: $full" },
+        }
+    }
+}
+
+priv fn contains_call(body: str, sym: str) -> bool {
+    let needle = "$sym("
+    let n = body.len()
+    let wn = needle.len()
+    let from = 0u64
+    while from + wn <= n {
+        let pos = std.text.find_from(body, needle, from) ?? return false
+        if pos == 0 || !is_word_byte(body.byte(pos - 1)) { return true }
+        from = pos + 1
+    }
+    false
+}
+
+priv fn strip_trailing_bitwidth(lhs: str) -> str {
+    if lhs.len() < 4 || lhs.byte(lhs.len() - 1) != '>' { return lhs.clone() }
+    let i = lhs.len() - 1
+    while i > 0 && lhs.byte(i - 1) != '<' {
+        if !is_digit(lhs.byte(i - 1)) { return lhs.clone() }
+        i -= 1
+    }
+    if i == 0 || i == lhs.len() - 1 || lhs.byte(i - 1) != '<' { return lhs.clone() }
+    lhs[0..i - 1].clone()
+}
+
+priv fn is_secret_rhs(rhs: str) -> bool {
+    let parts = split_ws(rhs)
+    if parts.len() == 1 && parts[0] == "secret" { return true }
+    if parts.len() == 3 && parts[0] == "secret" && parts[1] == "as" && parts[2].len() > 0 {
+        for i in 0u64..parts[2].len() {
+            if !is_word_byte(parts[2].byte(i)) { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn is_reserved_stub_assign(line: str) -> bool {
+    let from = 0u64
+    let n = line.len()
+    while from < n {
+        let colon = std.text.find_from(line, ":", from) ?? return false
+        let j = colon + 1
+        while j < n && is_ascii_hspace(line.byte(j)) { j += 1 }
+        if j < n && line.byte(j) == '=' {
+            let rhs = split_ws(line[j + 1..n].clone())
+            if rhs.len() >= 3 && (rhs[0] == "secret" || rhs[0] == "nondet") &&
+               rhs[1] == "as" && rhs[2].starts_with("stub_") {
+                return true
+            }
+        }
+        from = colon + 1
+    }
+    false
+}
+
+priv fn bump_count(mut counts: Vec<SecretCount>, name: str) -> u64 {
+    for c in mut counts {
+        if c.name == name {
+            c.count += 1
+            return c.count
+        }
+    }
+    counts.push(SecretCount { name: name.clone(), count: 1 })
+    1
+}
+
+priv fn get_count(counts: Vec<SecretCount>, name: str) -> u64 {
+    for c in counts {
+        if c.name == name { return c.count }
+    }
+    0
+}
+
+priv struct BlockWrite {
+    priv lhs: str,
+    priv lhs_base: str,
+    priv line: str,
+}
+
+priv fn check_not_secret_write(
+    path: str,
+    bw: BlockWrite,
+    secret_bases: Vec<str>,
+    secret_ranges: Vec<MemRange>,
+) fails { DriverError } {
+    if contains_str(secret_bases, bw.lhs_base) {
+        fail .Runtime { message: "$path: overwrites previously tagged secret: ${bw.line}" }
+    }
+    if bw.lhs.starts_with("@[") && secret_ranges.len() > 0 {
+        let r = parse_mem_range(bw.lhs) ?? fail .Runtime { message: "$path: non-constant memory write may overwrite secret: ${bw.line}" }
+        for prev in secret_ranges {
+            if ranges_overlap(prev, r) {
+                fail .Runtime { message: "$path: memory write overlaps tagged secret: ${bw.line}" }
+            }
+        }
+    }
+}
+
+pub fn validate_target_ini(path: str, t: Target, content: str) fails { DriverError } {
+    let want: Vec<SecretCount> = []
+    for s in t.secrets {
+        let _ = bump_count(mut want, s)
+    }
+    let got: Vec<SecretCount> = []
+    let secret_bases: Vec<str> = []
+    let secret_ranges: Vec<MemRange> = []
+    let block_writes: Vec<BlockWrite> = []
+    let got_total = 0u64
+    let starts = 0u64
+    let explores = 0u64
+    let ret_halts = 0u64
+    let ret_hook_count = 0u64
+    let in_ret_hook = false
+    let ret_hook_saw_halt = 0u64
+    let in_other_block = 0u64
+    let erasure_checks = 0u64
+
+    let want_start = "starting from <${t.symbol}>"
+    let want_halt = "halt at <${t.symbol}> return"
+    let want_hook = "hook <${t.symbol}> return with"
+    let want_erasure_over = "check secret erasure over <${t.symbol}>"
+
+    for raw in std.text.lines(content) {
+        let line = trim_ascii(strip_comment(raw, "#"))
+        if line.len() == 0 { continue }
+        if in_ret_hook && in_other_block == 0 && ret_hook_saw_halt > 0 && line != "end" {
+            fail .Runtime { message: "$path: unexpected directive after halt in return hook: $line" }
+        }
+        let words = split_ws(line)
+
+        if words.len() >= 3 && words[0] == "starting" && words[1] == "from" {
+            if line != want_start { fail .Runtime { message: "$path: unexpected starting from: $line" } }
+            starts += 1
+            continue
+        }
+        if line == "explore all" {
+            explores += 1
+            continue
+        }
+        if starts_with_kw(line, "cut") {
+            fail .Runtime { message: "$path: forbidden cut directive: $line" }
+        }
+        if words.len() >= 3 && words[0] == "halt" && words[1] == "at" {
+            if line != want_halt { fail .Runtime { message: "$path: unexpected halt target: $line" } }
+            ret_halts += 1
+            continue
+        }
+        if starts_with_kw_ws(line, "hook") {
+            if line.contains(":=") || contains_word(line, "halt") || contains_word(line, "cut") {
+                fail .Runtime { message: "$path: inline statement forbidden on hook header: $line" }
+            }
+            if line == want_hook {
+                if in_ret_hook { fail .Runtime { message: "$path: nested return hook" } }
+                in_ret_hook = true
+                ret_hook_count += 1
+            } else {
+                in_other_block += 1
+            }
+            continue
+        }
+        if starts_with_kw_ws(line, "replace") || starts_with_kw_ws(line, "if") ||
+           starts_with_kw_ws(line, "for") || starts_with_kw_ws(line, "while") {
+            if line.contains(":=") || contains_word(line, "halt") || contains_word(line, "cut") {
+                fail .Runtime { message: "$path: inline statement forbidden on block header: $line" }
+            }
+            in_other_block += 1
+            continue
+        }
+        if line == "end" {
+            if in_other_block > 0 {
+                in_other_block -= 1
+            } else if in_ret_hook {
+                if ret_hook_saw_halt == 0 { fail .Runtime { message: "$path: return hook missing halt" } }
+                in_ret_hook = false
+            } else {
+                fail .Runtime { message: "$path: unmatched end" }
+            }
+            continue
+        }
+        if line == "halt" {
+            if in_ret_hook && in_other_block == 0 {
+                ret_hook_saw_halt += 1
+            } else {
+                fail .Runtime { message: "$path: forbidden stray halt outside return hook" }
+            }
+            continue
+        }
+        if line == "check secret erasure" {
+            if in_ret_hook && in_other_block == 0 {
+                erasure_checks += 1
+            } else {
+                fail .Runtime { message: "$path: forbidden stray check secret erasure outside return hook" }
+            }
+            continue
+        }
+        if words.len() >= 5 && words[0] == "check" && words[1] == "secret" &&
+           words[2] == "erasure" && words[3] == "over" {
+            if line != want_erasure_over {
+                fail .Runtime { message: "$path: unexpected erasure target: $line" }
+            }
+            erasure_checks += 1
+            ret_halts += 1
+            continue
+        }
+        if is_reserved_stub_assign(line) {
+            fail .Runtime { message: "$path: reserved stub_ variable name: $line" }
+        }
+        let assign_pos = try std.text.find(line, ":=")
+        if assign_pos is .Ok(pos) {
+            let lhs = strip_all_ascii_ws(line[0..pos].clone())
+            let lhs_base = strip_trailing_bitwidth(lhs)
+            let rhs = trim_ascii(line[pos + 2..line.len()].clone())
+            if is_secret_rhs(rhs) {
+                if in_ret_hook || in_other_block > 0 {
+                    fail .Runtime { message: "$path: secret assignment must appear at top-level initialization scope: $line" }
+                }
+                let c = bump_count(mut got, lhs)
+                if c > 1 { fail .Runtime { message: "$path: duplicate secret assignment for $lhs" } }
+                if lhs.starts_with("@[") {
+                    let r = parse_mem_range(lhs) ?? fail .Runtime { message: "$path: invalid concrete secret memory range: $lhs" }
+                    for prev in secret_ranges {
+                        if ranges_overlap(prev, r) {
+                            fail .Runtime { message: "$path: overlapping secret memory assignment: $line" }
+                        }
+                    }
+                    secret_ranges.push(r)
+                }
+                got_total += 1
+                push_unique_str(mut secret_bases, move lhs_base)
+            } else {
+                let bw = BlockWrite { lhs: move lhs, lhs_base: move lhs_base, line: line.clone() }
+                if in_ret_hook || in_other_block > 0 {
+                    block_writes.push(move bw)
+                } else {
+                    check_not_secret_write(path, bw, secret_bases, secret_ranges)?
+                }
+            }
+        }
+    }
+
+    // Hooks and control-flow blocks execute during exploration (after top-level initialization),
+    // so validate every recorded block write against the complete secret set regardless of order.
+    for bw in block_writes {
+        check_not_secret_write(path, bw, secret_bases, secret_ranges)?
+    }
+
+    if starts != 1 { fail .Runtime { message: "$path: expected 1 '$want_start', got $starts" } }
+    if explores != 1 { fail .Runtime { message: "$path: expected 1 'explore all', got $explores" } }
+    if in_ret_hook || in_other_block > 0 { fail .Runtime { message: "$path: unclosed block" } }
+    if ret_halts + ret_hook_count != 1 {
+        fail .Runtime { message: "$path: expected exactly 1 return halt/hook for <${t.symbol}>" }
+    }
+    if t.expect_erasure && erasure_checks != 1 {
+        fail .Runtime { message: "$path: expect_erasure=1 requires 1 check secret erasure" }
+    }
+    if !t.expect_erasure && erasure_checks != 0 {
+        fail .Runtime { message: "$path: expect_erasure=0 forbids check secret erasure" }
+    }
+    if got_total != t.secrets.len() {
+        fail .Runtime { message: "$path: secret assignment count mismatch: got $got_total, want ${t.secrets.len()}" }
+    }
+    for w in want {
+        if get_count(got, w.name) != w.count {
+            fail .Runtime { message: "$path: missing/mismatched secret tag for ${w.name}" }
+        }
+    }
+}
+
+priv fn check_workflow_image(root: str, rel: str) needs { std.sys.Fs } fails { DriverError } {
+    let wf = std.path.join(root, rel)
+    if !is_regular_file(wf) {
+        fail .Runtime { message: "missing workflow file $wf" }
+    }
+    validate_workflow_image_text(wf, read_text_strict(wf)?)?
+}
+
+/// Validated target catalog paired 1:1 with the exact script text verified by `load_validated_spec`
+/// so `analyze_harness` executes the validated contents without re-reading `.ini` files from disk.
+pub struct ValidatedSpec {
+    pub targets: Vec<Target>,
+    pub common_ini: str,
+    pub target_inis: Vec<str>,
+}
+
+pub fn load_validated_spec(root: str) -> ValidatedSpec needs { std.sys.Fs } fails { DriverError } {
+    let sdir = scripts_dir(root)
+    let hdir = harness_dir(root)
+    let common_path = std.path.join(sdir, "common.ini")
+    let pkg_path = std.path.join(hdir, "package.blood")
+    let main_path = std.path.join(hdir, "main.blood")
+
+    if !is_regular_file(common_path) { fail .Runtime { message: "missing $common_path" } }
+    if !is_regular_file(pkg_path) { fail .Runtime { message: "missing $pkg_path" } }
+    if !is_regular_file(main_path) { fail .Runtime { message: "missing $main_path" } }
+
+    let common_ini = read_text_strict(common_path)?
+    validate_common_ini(common_path, common_ini)?
+
+    let blood_files: Vec<str> = []
+    collect_harness_blood_files(hdir, mut blood_files)?
+    if blood_files.len() == 0 {
+        fail .Runtime { message: "no .blood files found under $hdir" }
+    }
+    let unsafe_word = "unsafe"
+    let exports: Vec<str> = []
+    let main_src_opt: Option<str> = .None
+    for bf in blood_files {
+        let src = read_text_strict(bf)?
+        if contains_word(src, unsafe_word) || has_dot_copy_call(src) {
+            fail .Runtime { message: "$bf contains forbidden token (unsafe or .copy())" }
+        }
+        let _ = scan_blood_code(src, true, mut exports)
+        if bf == main_path { main_src_opt = .Some(move src) }
+    }
+
+    let main_src = main_src_opt ?? fail .Runtime { message: "harness/main.blood missing from $hdir scan" }
+    let main_body = extract_main_body(main_src) ?? fail .Runtime { message: "harness/main.blood missing balanced 'pub fn main()'" }
+
+    let targets = load_targets(root)?
+    let names: Vec<str> = []
+    let target_inis: Vec<str> = []
+    for t in targets {
+        let ini_path = std.path.join(sdir, "${t.name}.ini")
+        if !is_regular_file(ini_path) {
+            fail .Runtime { message: "missing script $ini_path for target ${t.name}" }
+        }
+        let ini_src = read_text_strict(ini_path)?
+        validate_target_ini(ini_path, t, ini_src)?
+        let export_attr = "@export(\"${t.symbol}\")"
+        let has_export = contains_str(exports, t.symbol)
+        if !has_export {
+            fail .Runtime { message: "no harness/*.blood file contains $export_attr" }
+        }
+        if !contains_call(main_body, t.symbol) {
+            fail .Runtime { message: "harness/main.blood: ${t.symbol} must be called inside main()" }
+        }
+        names.push(t.name.clone())
+        target_inis.push(move ini_src)
+    }
+
+    let entries = try {
+        std.sys.Fs.list(sdir)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail .Runtime { message: "list $p: $kind" },
+    }
+    for e in entries {
+        let full = std.path.join(sdir, e.name)
+        if !(e.kind is .File) || !e.name.ends_with(".ini") {
+            fail .Runtime { message: "unexpected entry in scripts/: $full" }
+        }
+        let base = e.name[0..e.name.len() - 4].clone()
+        if base == "common" { continue }
+        if !contains_str(names, base) {
+            fail .Runtime { message: "orphan script not listed in targets.tsv: $full" }
+        }
+    }
+
+    check_workflow_image(root, ".github/workflows/crypto-binsec.yml")?
+    check_workflow_image(root, ".github/workflows/compiler-release.yml")?
+    ValidatedSpec { targets, common_ini, target_inis }
+}
+
+pub fn check_spec(root: str) -> Vec<Target> needs { std.sys.Fs } fails { DriverError } {
+    load_validated_spec(root)?.targets
+}
+
+/// Resolves target selectors against `targets`.
+/// Empty selectors default to `all`. Every selection unconditionally includes all `insecure`
+/// negative controls so a run never passes without validating the detector. Returned indices are
+/// unique and in catalog order.
+pub fn resolve_selected_indices(targets: Vec<Target>, selectors: Vec<str>) -> Vec<u64> fails { DriverError } {
+    let want_all = selectors.len() == 0
+    let explicit: Vec<str> = []
+
+    for sel in selectors {
+        if !is_ident(sel) {
+            fail .Usage { message: "invalid target selector: '$sel'" }
+        }
+        if sel == "all" {
+            want_all = true
+        } else if sel == "selftest" {
+            ()
+        } else {
+            let found = false
+            for t in targets {
+                if t.name == sel {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                fail .Usage { message: "unknown target '$sel' (run `list` to see valid targets)" }
+            }
+            push_unique_str(mut explicit, sel.clone())
+        }
+    }
+
+    let indices: Vec<u64> = []
+    for i in 0u64..targets.len() {
+        let include = want_all ||
+            targets[i].expected == .Insecure ||
+            contains_str(explicit, targets[i].name)
+        if include {
+            indices.push(i)
+        }
+    }
+    if indices.len() == 0 {
+        fail .Usage { message: "no targets selected" }
+    }
+    indices
+}
+
+/// One-based deterministic target shard (`1 <= index <= total`).
+@derive(Copy, Eq)
+pub struct ShardSpec {
+    pub index: u64,
+    pub total: u64,
+}
+
+/// Whether `name` is one of the 4 mandatory negative controls that validate every detector class
+/// (control-flow branch, memory-access, 1-bit scalar, and secret-erasure).
+pub fn is_required_selftest(name: str) -> bool {
+    name == "selftest_branch_leak"
+        || name == "selftest_mem_leak"
+        || name == "selftest_bit_leak"
+        || name == "selftest_erasure_leak"
+}
+
+/// Parses a canonical `INDEX/TOTAL` shard specification (`1 <= INDEX <= TOTAL`, no leading zeros,
+/// whitespace, or extra slashes).
+pub fn parse_shard_spec(raw: str) -> Option<ShardSpec> {
+    let slash_opt = try std.text.find(raw, "/")
+    let .Ok(slash) = slash_opt else { return .None }
+    let left = raw[0..slash].clone()
+    let right = raw[slash + 1..raw.len()].clone()
+    if (try std.text.find(right, "/")) is .Ok {
+        return .None
+    }
+    let index = parse_canon_u64(left) ?? return .None
+    let total = parse_canon_u64(right) ?? return .None
+    if total == 0 || index == 0 || index > total {
+        return .None
+    }
+    .Some(ShardSpec { index, total })
+}
+
+/// Selects one deterministic round-robin shard of `targets` in catalog order.
+/// Every shard unconditionally includes all 4 required `selftest_*` negative controls so every
+/// shard validates all 4 detector classes before trusting a pass; all remaining targets (including
+/// per-primitive `*_unwiped` controls) are partitioned disjointly across `1..=shard.total` by
+/// `non_selftest_pos % shard.total == shard.index - 1`.
+pub fn resolve_sharded_indices(targets: Vec<Target>, shard: ShardSpec) -> Vec<u64> fails { DriverError } {
+    if shard.total == 0 || shard.index == 0 || shard.index > shard.total {
+        fail .Usage { message: "invalid shard ${shard.index}/${shard.total} (expected 1 <= INDEX <= TOTAL)" }
+    }
+    let indices: Vec<u64> = []
+    let non_st: u64 = 0u64
+    let want_rem = shard.index - 1u64
+    for i in 0u64..targets.len() {
+        if is_required_selftest(targets[i].name) {
+            indices.push(i)
+        } else {
+            if non_st % shard.total == want_rem {
+                indices.push(i)
+            }
+            non_st += 1u64
+        }
+    }
+    if indices.len() == 0 {
+        fail .Usage { message: "no targets selected" }
+    }
+    indices
+}

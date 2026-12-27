@@ -1,0 +1,782 @@
+/// Cargo-dialect SemVer version requirements (`Op`, `Comparator`, `VersionReq`).
+///
+/// Dialect summary (matching Cargo / Rust `semver` 1.0):
+/// - A `VersionReq` is either a standalone wildcard (`*`, `x`, `X`) or 1..=32 comma-separated
+///   `Comparator`s intersected with logical AND (no `||` OR or hyphen ranges).
+/// - Operators: `=`, `>`, `>=`, `<`, `<=`, `~`, `^` (default when omitted), and wildcard (`1.*`,
+///   `1.2.*`, `1.*.*`, using `*`, `x`, or `X`).
+/// - Only ASCII space (`' '`) is accepted as whitespace around operators, commas, and ends.
+/// - Build metadata (`+...`) on a full `major.minor.patch` comparator is syntactically validated
+///   and ignored during matching.
+/// - Pre-release opt-in: a pre-release `Version` matches a `VersionReq` only if all comparators
+///   match AND at least one comparator has the same `major.minor.patch` with a non-empty `pre`.
+namespace semver
+
+/// Maximum number of comma-separated comparators accepted by `VersionReq.parse`.
+pub const MAX_COMPARATORS: u64 = 32u64
+
+priv const FLAG_HAS_MINOR: u8 = 1u8
+priv const FLAG_HAS_PATCH: u8 = 2u8
+priv const FLAG_HAS_PRE: u8 = 4u8
+
+/// Version requirement comparison operator.
+@derive(Copy, Eq, Hash)
+pub enum Op {
+    Exact
+    Greater
+    GreaterEq
+    Less
+    LessEq
+    Tilde
+    Caret
+    Wildcard
+}
+
+/// One comparator inside a `VersionReq`, such as `>=1.2.3`, `^1.2`, `~0.4.0`, or `1.2.*`.
+pub struct Comparator {
+    pub op: Op = .Caret
+    pub major: u64
+    pub minor: Option<u64> = .None
+    pub patch: Option<u64> = .None
+    pub pre: Prerelease = Prerelease.EMPTY
+}
+
+/// Compact 56-byte internal comparator (packs optional minor/patch presence into `flags`).
+priv struct CompactComp {
+    op: Op
+    flags: u8
+    major: u64
+    minor: u64
+    patch: u64
+    pre: Prerelease
+}
+
+/// Inline small-buffer storage for `VersionReq`: 0 (`*`), 1 (`^1.2.3`), or 2 (`>=1.2, <2.0`)
+/// comparators require zero heap allocations; 3+ spill into a `Vec<CompactComp>`.
+priv enum ReqStorage {
+    Any
+    One(CompactComp)
+    Two(CompactComp, CompactComp)
+    Many(Vec<CompactComp>)
+}
+
+/// A parsed SemVer version requirement (logical AND of 0..=32 comparators).
+pub struct VersionReq {
+    priv storage: ReqStorage
+    priv has_pre: bool
+}
+
+/// The wildcard requirement `*` matching any non-prerelease version.
+pub const VersionReq.STAR: VersionReq = VersionReq { storage: .Any, has_pre: false }
+
+/// Scalar metadata of a comparator, shared by [[CompactComp]] and [[Comparator]] so matching,
+/// formatting, and hashing stay single-sourced with zero clones or heap allocations.
+@derive(Copy)
+priv struct CompHead {
+    op: Op
+    flags: u8
+    major: u64
+    minor: u64
+    patch: u64
+}
+
+@inline
+priv fn comp_head_compact(c: CompactComp) -> CompHead {
+    CompHead { op: c.op, flags: c.flags, major: c.major, minor: c.minor, patch: c.patch }
+}
+
+@inline
+priv fn comp_head_public(c: Comparator) -> CompHead {
+    let flags: u8 = 0u8
+    let minor: u64 = match c.minor {
+        .Some(m) => { flags = flags | FLAG_HAS_MINOR; m },
+        .None => 0u64,
+    }
+    let patch: u64 = match c.patch {
+        .Some(p) => { flags = flags | FLAG_HAS_PATCH; p },
+        .None => 0u64,
+    }
+    if !c.pre.is_empty() { flags = flags | FLAG_HAS_PRE }
+    CompHead { op: c.op, flags, major: c.major, minor, patch }
+}
+
+@inline
+priv fn compact_from_public(move c: Comparator) -> CompactComp {
+    let k: CompHead = comp_head_public(c)
+    CompactComp { op: k.op, flags: k.flags, major: k.major, minor: k.minor, patch: k.patch, pre: c.pre }
+}
+
+@inline
+priv fn compact_to_public(c: CompactComp) -> Comparator {
+    let minor: Option<u64> = if (c.flags & FLAG_HAS_MINOR) != 0u8 { .Some(c.minor) } else { .None }
+    let patch: Option<u64> = if (c.flags & FLAG_HAS_PATCH) != 0u8 { .Some(c.patch) } else { .None }
+    Comparator { op: c.op, major: c.major, minor, patch, pre: c.pre.clone() }
+}
+
+@inline
+priv fn is_wildcard_byte(b: u8) -> bool {
+    b == '*' || b == 'x' || b == 'X'
+}
+
+@inline
+@overflow(wrap)
+priv fn skip_spaces(bytes: [u8], start: u64) -> u64 {
+    let n: u64 = bytes.len()
+    let i: u64 = start
+    while i < n && bytes[i] == ' ' {
+        i += 1u64
+    }
+    i
+}
+
+/// Parses one compact comparator from `bytes[start..]`, returning `(comp, last_pos, next_offset)`.
+@overflow(wrap)
+priv fn parse_compact_at(bytes: [u8], source: Option<view str>, start: u64) -> (CompactComp, Position, u64) fails { Error } {
+    let n: u64 = bytes.len()
+    let i: u64 = start
+    let op: Op = .Caret
+    let default_op: bool = true
+
+    if i < n {
+        let b0: u8 = bytes[i]
+        if b0 == '=' {
+            op = .Exact
+            default_op = false
+            i += 1u64
+        } else if b0 == '>' {
+            default_op = false
+            if i + 1u64 < n && bytes[i + 1u64] == '=' {
+                op = .GreaterEq
+                i += 2u64
+            } else {
+                op = .Greater
+                i += 1u64
+            }
+        } else if b0 == '<' {
+            default_op = false
+            if i + 1u64 < n && bytes[i + 1u64] == '=' {
+                op = .LessEq
+                i += 2u64
+            } else {
+                op = .Less
+                i += 1u64
+            }
+        } else if b0 == '~' {
+            op = .Tilde
+            default_op = false
+            i += 1u64
+        } else if b0 == '^' {
+            op = .Caret
+            default_op = false
+            i += 1u64
+        }
+    }
+
+    i = skip_spaces(bytes, i)
+    let pos: Position = .Major
+    let (major, i1): (u64, u64) = parse_u64_ident(bytes, i, .Major)?
+    i = i1
+    let flags: u8 = 0u8
+    let minor: u64 = 0u64
+    let patch: u64 = 0u64
+    let has_wildcard: bool = false
+
+    if i < n && bytes[i] == '.' {
+        pos = .Minor
+        i += 1u64
+        if i < n && is_wildcard_byte(bytes[i]) {
+            has_wildcard = true
+            if default_op { op = .Wildcard }
+            i += 1u64
+        } else {
+            let (m, i2): (u64, u64) = parse_u64_ident(bytes, i, .Minor)?
+            minor = m
+            flags = flags | FLAG_HAS_MINOR
+            i = i2
+        }
+    }
+
+    if i < n && bytes[i] == '.' {
+        pos = .Patch
+        i += 1u64
+        if i < n && is_wildcard_byte(bytes[i]) {
+            if default_op { op = .Wildcard }
+            i += 1u64
+        } else if has_wildcard {
+            fail Error { kind: .UnexpectedAfterWildcard, position: .Patch, at: i }
+        } else {
+            let (p, i3): (u64, u64) = parse_u64_ident(bytes, i, .Patch)?
+            patch = p
+            flags = flags | FLAG_HAS_PATCH
+            i = i3
+        }
+    }
+
+    let pre_start: u64 = 0u64
+    let pre_end: u64 = 0u64
+    if (flags & FLAG_HAS_PATCH) != 0u8 && i < n && bytes[i] == '-' {
+        pos = .Pre
+        pre_start = i + 1u64
+        pre_end = scan_ident(bytes, pre_start, .Pre, true)?
+        if pre_end == pre_start {
+            fail Error { kind: .EmptySegment, position: .Pre, at: pre_start }
+        }
+        flags = flags | FLAG_HAS_PRE
+        i = pre_end
+    }
+
+    if (flags & FLAG_HAS_PATCH) != 0u8 && i < n && bytes[i] == '+' {
+        pos = .Build
+        let build_start: u64 = i + 1u64
+        let build_end: u64 = scan_ident(bytes, build_start, .Build, false)?
+        if build_end == build_start {
+            fail Error { kind: .EmptySegment, position: .Build, at: build_start }
+        }
+        i = build_end
+    }
+
+    i = skip_spaces(bytes, i)
+
+    let pre: Prerelease = if pre_end > pre_start {
+        Prerelease { raw: .Some(semver_slice_ident(bytes, source, pre_start, pre_end, .Pre)?) }
+    } else {
+        Prerelease { raw: .None }
+    }
+
+    let cmp: CompactComp = CompactComp { op, flags, major, minor, patch, pre }
+    (cmp, pos, i)
+}
+
+/// Parses a single `Comparator` from `input`.
+pub fn Comparator.parse(input: str) -> Comparator fails { Error } {
+    let bytes: [u8] = input
+    let start: u64 = skip_spaces(bytes, 0u64)
+    let (cmp, pos, end): (CompactComp, Position, u64) = parse_compact_at(bytes, .Some(input), start)?
+    if end != bytes.len() {
+        fail Error { kind: .UnexpectedChar, position: pos, at: end }
+    }
+    compact_to_public(cmp)
+}
+
+/// Parses a single `Comparator` from raw ASCII bytes.
+pub fn Comparator.parse_bytes(bytes: [u8]) -> Comparator fails { Error } {
+    let start: u64 = skip_spaces(bytes, 0u64)
+    let (cmp, pos, end): (CompactComp, Position, u64) = parse_compact_at(bytes, .None, start)?
+    if end != bytes.len() {
+        fail Error { kind: .UnexpectedChar, position: pos, at: end }
+    }
+    compact_to_public(cmp)
+}
+
+/// Out-of-line loop for 3..=32 comparators so the common 0/1/2-comparator path avoids
+/// reserving stack frame space for `Vec<CompactComp>`.
+@overflow(wrap)
+priv fn parse_req_many(
+    bytes: [u8],
+    source: Option<view str>,
+    move c0: CompactComp,
+    move c1: CompactComp,
+    init_has_pre: bool,
+    start: u64,
+) -> VersionReq fails { Error } {
+    let n: u64 = bytes.len()
+    let has_pre: bool = init_has_pre
+    let list: Vec<CompactComp> = Vec.with_capacity(4u64)
+    list.push(move c0)
+    list.push(move c1)
+    let cur: u64 = start
+    let count: u64 = 2u64
+
+    while true {
+        if cur < n && is_wildcard_byte(bytes[cur]) {
+            let r: u64 = skip_spaces(bytes, cur + 1u64)
+            if r == n || bytes[r] == ',' {
+                fail Error { kind: .WildcardNotAlone, position: .Req, at: cur }
+            }
+        }
+        let (ck, posk, endk): (CompactComp, Position, u64) = parse_compact_at(bytes, source, cur)?
+        if (ck.flags & FLAG_HAS_PRE) != 0u8 { has_pre = true }
+        list.push(move ck)
+        count += 1u64
+        if endk == n { break }
+        if bytes[endk] != ',' {
+            fail Error { kind: .ExpectedComma, position: posk, at: endk }
+        }
+        if count == MAX_COMPARATORS {
+            fail Error { kind: .ExcessiveComparators, position: .Req, at: endk }
+        }
+        cur = skip_spaces(bytes, endk + 1u64)
+    }
+
+    VersionReq { storage: .Many(list), has_pre }
+}
+
+@inline
+@overflow(wrap)
+priv fn parse_req_impl(bytes: [u8], source: Option<view str>) -> VersionReq fails { Error } {
+    let n: u64 = bytes.len()
+    let i: u64 = skip_spaces(bytes, 0u64)
+    if i < n && is_wildcard_byte(bytes[i]) {
+        let rest: u64 = skip_spaces(bytes, i + 1u64)
+        if rest == n {
+            return VersionReq { storage: .Any, has_pre: false }
+        } else if bytes[rest] == ',' {
+            fail Error { kind: .WildcardNotAlone, position: .Req, at: i }
+        } else {
+            fail Error { kind: .UnexpectedAfterWildcard, position: .Req, at: rest }
+        }
+    }
+
+    let (c0, pos0, i0): (CompactComp, Position, u64) = parse_compact_at(bytes, source, i)?
+    let has_pre: bool = (c0.flags & FLAG_HAS_PRE) != 0u8
+    if i0 == n {
+        return VersionReq { storage: .One(c0), has_pre }
+    }
+    if bytes[i0] != ',' {
+        fail Error { kind: .ExpectedComma, position: pos0, at: i0 }
+    }
+    let i_next: u64 = skip_spaces(bytes, i0 + 1u64)
+    if i_next < n && is_wildcard_byte(bytes[i_next]) {
+        let r: u64 = skip_spaces(bytes, i_next + 1u64)
+        if r == n || bytes[r] == ',' {
+            fail Error { kind: .WildcardNotAlone, position: .Req, at: i_next }
+        }
+    }
+
+    let (c1, pos1, i1): (CompactComp, Position, u64) = parse_compact_at(bytes, source, i_next)?
+    if (c1.flags & FLAG_HAS_PRE) != 0u8 { has_pre = true }
+    if i1 == n {
+        return VersionReq { storage: .Two(c0, c1), has_pre }
+    }
+    if bytes[i1] != ',' {
+        fail Error { kind: .ExpectedComma, position: pos1, at: i1 }
+    }
+
+    parse_req_many(bytes, source, move c0, move c1, has_pre, skip_spaces(bytes, i1 + 1u64))?
+}
+
+/// Parses a Cargo-dialect `VersionReq` from `input`.
+pub fn VersionReq.parse(input: str) -> VersionReq fails { Error } {
+    let bytes: [u8] = input
+    parse_req_impl(bytes, .Some(input))?
+}
+
+/// Parses a Cargo-dialect `VersionReq` from raw ASCII bytes.
+pub fn VersionReq.parse_bytes(bytes: [u8]) -> VersionReq fails { Error } {
+    parse_req_impl(bytes, .None)?
+}
+
+/// Builds a `VersionReq` from a list of comparators (empty list produces `VersionReq.STAR`).
+pub fn VersionReq.from_comparators(move comparators: Vec<Comparator>) -> VersionReq {
+    let n: u64 = comparators.len()
+    if n == 0u64 { return VersionReq { storage: .Any, has_pre: false } }
+    let has_pre: bool = false
+    for i in 0u64..n {
+        if comparators[i].minor is .Some(_) && comparators[i].patch is .Some(_) && !comparators[i].pre.is_empty() {
+            has_pre = true
+        }
+    }
+    if n == 1u64 {
+        let .Ok(c0) = try comparators.pop() else { return VersionReq { storage: .Any, has_pre: false } }
+        return VersionReq { storage: .One(compact_from_public(move c0)), has_pre }
+    }
+    if n == 2u64 {
+        let .Ok(c1) = try comparators.pop() else { return VersionReq { storage: .Any, has_pre: false } }
+        let .Ok(c0) = try comparators.pop() else { return VersionReq { storage: .Any, has_pre: false } }
+        return VersionReq {
+            storage: .Two(compact_from_public(move c0), compact_from_public(move c1)),
+            has_pre,
+        }
+    }
+    let out: Vec<CompactComp> = Vec.with_capacity(n)
+    for c in move comparators {
+        out.push(compact_from_public(move c))
+    }
+    VersionReq { storage: .Many(out), has_pre }
+}
+
+/// Whether `req` is the empty/wildcard requirement `*`.
+@inline
+pub fn VersionReq.is_any(req: VersionReq) -> bool {
+    req.storage is .Any
+}
+
+/// Number of comparators in `req` (`0` for `*`).
+@inline
+pub fn VersionReq.len(req: VersionReq) -> u64 {
+    match req.storage {
+        ReqStorage.Any => 0u64,
+        ReqStorage.One(_) => 1u64,
+        ReqStorage.Two(_, _) => 2u64,
+        ReqStorage.Many(xs) => xs.len(),
+    }
+}
+
+/// Returns a clone of the `index`-th comparator, or `.None` if out of bounds.
+pub fn VersionReq.comparator_cloned(req: VersionReq, index: u64) -> Option<Comparator> {
+    match req.storage {
+        ReqStorage.Any => .None,
+        ReqStorage.One(c0) => if index == 0u64 { .Some(compact_to_public(c0)) } else { .None },
+        ReqStorage.Two(c0, c1) => {
+            if index == 0u64 { .Some(compact_to_public(c0)) }
+            else if index == 1u64 { .Some(compact_to_public(c1)) }
+            else { .None }
+        },
+        ReqStorage.Many(xs) => if index < xs.len() { .Some(compact_to_public(xs[index])) } else { .None },
+    }
+}
+
+/// Returns all comparators as an owned `Vec<Comparator>`.
+pub fn VersionReq.comparators(req: VersionReq) -> Vec<Comparator> {
+    match req.storage {
+        ReqStorage.Any => [],
+        ReqStorage.One(c0) => [compact_to_public(c0)],
+        ReqStorage.Two(c0, c1) => [compact_to_public(c0), compact_to_public(c1)],
+        ReqStorage.Many(xs) => {
+            let out: Vec<Comparator> = Vec.with_capacity(xs.len())
+            for i in 0u64..xs.len() {
+                out.push(compact_to_public(xs[i]))
+            }
+            out
+        },
+    }
+}
+
+// --- Matching engine (Cargo / Rust `semver` 1.0 semantics) ---
+
+@inline
+priv fn matches_exact(k: CompHead, c_pre: Prerelease, ver: Version) -> bool {
+    if ver.major != k.major { return false }
+    if (k.flags & FLAG_HAS_MINOR) != 0u8 && ver.minor != k.minor { return false }
+    if (k.flags & FLAG_HAS_PATCH) != 0u8 && ver.patch != k.patch { return false }
+    ver.pre == c_pre
+}
+
+@inline
+priv fn matches_greater(k: CompHead, c_pre: Prerelease, ver: Version) -> bool {
+    if ver.major != k.major { return ver.major > k.major }
+    if (k.flags & FLAG_HAS_MINOR) == 0u8 { return false }
+    if ver.minor != k.minor { return ver.minor > k.minor }
+    if (k.flags & FLAG_HAS_PATCH) == 0u8 { return false }
+    if ver.patch != k.patch { return ver.patch > k.patch }
+    std.Ord.cmp(ver.pre, c_pre) == .Greater
+}
+
+@inline
+priv fn matches_less(k: CompHead, c_pre: Prerelease, ver: Version) -> bool {
+    if ver.major != k.major { return ver.major < k.major }
+    if (k.flags & FLAG_HAS_MINOR) == 0u8 { return false }
+    if ver.minor != k.minor { return ver.minor < k.minor }
+    if (k.flags & FLAG_HAS_PATCH) == 0u8 { return false }
+    if ver.patch != k.patch { return ver.patch < k.patch }
+    std.Ord.cmp(ver.pre, c_pre) == .Less
+}
+
+@inline
+priv fn matches_tilde(k: CompHead, c_pre: Prerelease, ver: Version) -> bool {
+    if ver.major != k.major { return false }
+    if (k.flags & FLAG_HAS_MINOR) != 0u8 && ver.minor != k.minor { return false }
+    if (k.flags & FLAG_HAS_PATCH) != 0u8 && ver.patch != k.patch { return ver.patch > k.patch }
+    std.Ord.cmp(ver.pre, c_pre) != .Less
+}
+
+@inline
+priv fn matches_caret(k: CompHead, c_pre: Prerelease, ver: Version) -> bool {
+    if ver.major != k.major { return false }
+    if (k.flags & FLAG_HAS_MINOR) == 0u8 { return true }
+    if (k.flags & FLAG_HAS_PATCH) == 0u8 {
+        if k.major > 0u64 { return ver.minor >= k.minor }
+        return ver.minor == k.minor
+    }
+    if k.major > 0u64 {
+        if ver.minor != k.minor { return ver.minor > k.minor }
+        if ver.patch != k.patch { return ver.patch > k.patch }
+    } else if k.minor > 0u64 {
+        if ver.minor != k.minor { return false }
+        if ver.patch != k.patch { return ver.patch > k.patch }
+    } else if ver.minor != k.minor || ver.patch != k.patch {
+        return false
+    }
+    std.Ord.cmp(ver.pre, c_pre) != .Less
+}
+
+@inline
+priv fn matches_greater_eq(k: CompHead, c_pre: Prerelease, ver: Version) -> bool {
+    if ver.major != k.major { return ver.major > k.major }
+    if (k.flags & FLAG_HAS_MINOR) == 0u8 {
+        return ((k.flags & FLAG_HAS_PATCH) == 0u8 || ver.patch == k.patch) && ver.pre == c_pre
+    }
+    if ver.minor != k.minor { return ver.minor > k.minor }
+    if (k.flags & FLAG_HAS_PATCH) == 0u8 { return ver.pre == c_pre }
+    if ver.patch != k.patch { return ver.patch > k.patch }
+    std.Ord.cmp(ver.pre, c_pre) != .Less
+}
+
+@inline
+priv fn matches_less_eq(k: CompHead, c_pre: Prerelease, ver: Version) -> bool {
+    if ver.major != k.major { return ver.major < k.major }
+    if (k.flags & FLAG_HAS_MINOR) == 0u8 {
+        return ((k.flags & FLAG_HAS_PATCH) == 0u8 || ver.patch == k.patch) && ver.pre == c_pre
+    }
+    if ver.minor != k.minor { return ver.minor < k.minor }
+    if (k.flags & FLAG_HAS_PATCH) == 0u8 { return ver.pre == c_pre }
+    if ver.patch != k.patch { return ver.patch < k.patch }
+    std.Ord.cmp(ver.pre, c_pre) != .Greater
+}
+
+@inline
+priv fn matches_raw(k: CompHead, c_pre: Prerelease, ver: Version) -> bool {
+    match k.op {
+        Op.Exact => matches_exact(k, c_pre, ver),
+        Op.Wildcard => matches_exact(k, c_pre, ver),
+        Op.Greater => matches_greater(k, c_pre, ver),
+        Op.GreaterEq => matches_greater_eq(k, c_pre, ver),
+        Op.Less => matches_less(k, c_pre, ver),
+        Op.LessEq => matches_less_eq(k, c_pre, ver),
+        Op.Tilde => matches_tilde(k, c_pre, ver),
+        Op.Caret => matches_caret(k, c_pre, ver),
+    }
+}
+
+@inline
+priv fn pre_is_compatible(k: CompHead, ver: Version) -> bool {
+    (k.flags & (FLAG_HAS_MINOR | FLAG_HAS_PATCH | FLAG_HAS_PRE)) == (FLAG_HAS_MINOR | FLAG_HAS_PATCH | FLAG_HAS_PRE)
+        && k.major == ver.major
+        && k.minor == ver.minor
+        && k.patch == ver.patch
+}
+
+/// Evaluates whether `ver` satisfies this single `Comparator`, enforcing the Cargo pre-release
+/// opt-in rule with zero clones and zero heap allocations.
+pub fn Comparator.matches(cmp: Comparator, ver: Version) -> bool {
+    let k: CompHead = comp_head_public(cmp)
+    if !ver.pre.is_empty() && !pre_is_compatible(k, ver) {
+        return false
+    }
+    matches_raw(k, cmp.pre, ver)
+}
+
+/// Evaluates whether `ver` satisfies `req` under Cargo-dialect SemVer semantics.
+@inline
+pub fn VersionReq.matches(req: VersionReq, ver: Version) -> bool {
+    let is_pre: bool = !ver.pre.is_empty()
+    if is_pre && !req.has_pre { return false }
+
+    match req.storage {
+        ReqStorage.Any => !is_pre,
+        ReqStorage.One(c0) => {
+            let k: CompHead = comp_head_compact(c0)
+            if is_pre && !pre_is_compatible(k, ver) { return false }
+            matches_raw(k, c0.pre, ver)
+        },
+        ReqStorage.Two(c0, c1) => {
+            let k0: CompHead = comp_head_compact(c0)
+            let k1: CompHead = comp_head_compact(c1)
+            if !matches_raw(k0, c0.pre, ver) || !matches_raw(k1, c1.pre, ver) { return false }
+            if !is_pre { return true }
+            pre_is_compatible(k0, ver) || pre_is_compatible(k1, ver)
+        },
+        ReqStorage.Many(xs) => {
+            for i in 0u64..xs.len() {
+                let k: CompHead = comp_head_compact(xs[i])
+                if !matches_raw(k, xs[i].pre, ver) { return false }
+            }
+            if !is_pre { return true }
+            for i in 0u64..xs.len() {
+                let k: CompHead = comp_head_compact(xs[i])
+                if pre_is_compatible(k, ver) { return true }
+            }
+            false
+        },
+    }
+}
+
+// --- Formatting & traits ---
+
+priv fn push_comp_parts(k: CompHead, pre: Prerelease, mut s: str) {
+    std.Show.show(k.op, mut s)
+    std.text.push_u64(mut s, k.major)
+    if (k.flags & FLAG_HAS_MINOR) != 0u8 {
+        s.push_byte('.')
+        std.text.push_u64(mut s, k.minor)
+        if (k.flags & FLAG_HAS_PATCH) != 0u8 {
+            s.push_byte('.')
+            std.text.push_u64(mut s, k.patch)
+            if pre.raw is .Some(t) {
+                s.push_byte('-')
+                s.push(t)
+            }
+        } else if k.op == .Wildcard {
+            s.push(".*")
+        }
+    } else if k.op == .Wildcard {
+        s.push(".*")
+    }
+}
+
+priv fn push_compact_to(cmp: CompactComp, mut s: str) {
+    push_comp_parts(comp_head_compact(cmp), cmp.pre, mut s)
+}
+
+/// Appends the canonical textual form of `cmp` onto `s`.
+pub fn Comparator.push_to(cmp: Comparator, mut s: str) {
+    push_comp_parts(comp_head_public(cmp), cmp.pre, mut s)
+}
+
+/// Formats `cmp` into an owned `str`.
+pub fn Comparator.to_str(cmp: Comparator) -> str {
+    let s: str = ""
+    cmp.push_to(mut s)
+    s
+}
+
+/// Appends the canonical textual form of `req` onto `s` (`"*"` when empty).
+pub fn VersionReq.push_to(req: VersionReq, mut s: str) {
+    match req.storage {
+        ReqStorage.Any => s.push("*"),
+        ReqStorage.One(c0) => push_compact_to(c0, mut s),
+        ReqStorage.Two(c0, c1) => {
+            push_compact_to(c0, mut s)
+            s.push(", ")
+            push_compact_to(c1, mut s)
+        },
+        ReqStorage.Many(xs) => {
+            for i in 0u64..xs.len() {
+                if i > 0u64 { s.push(", ") }
+                push_compact_to(xs[i], mut s)
+            }
+        },
+    }
+}
+
+/// Formats `req` into an owned `str`.
+pub fn VersionReq.to_str(req: VersionReq) -> str {
+    let s: str = ""
+    req.push_to(mut s)
+    s
+}
+
+@inline
+priv fn compact_eq(a: CompactComp, b: CompactComp) -> bool {
+    a.op == b.op
+        && a.flags == b.flags
+        && a.major == b.major
+        && ((a.flags & FLAG_HAS_MINOR) == 0u8 || a.minor == b.minor)
+        && ((a.flags & FLAG_HAS_PATCH) == 0u8 || a.patch == b.patch)
+        && a.pre == b.pre
+}
+
+@inline
+priv fn hash_comp_parts(k: CompHead, pre: Prerelease) -> u64 {
+    let h: u64 = (std.hash.FNV_BASIS ^ std.Hash.hash(k.op)).wrapping_mul(std.hash.FNV_PRIME)
+    h = (h ^ k.major).wrapping_mul(std.hash.FNV_PRIME)
+    let mh: u64 = if (k.flags & FLAG_HAS_MINOR) != 0u8 { k.minor ^ 0x9e37_79b9_7f4a_7c15u64 } else { 0u64 }
+    h = (h ^ mh).wrapping_mul(std.hash.FNV_PRIME)
+    let ph: u64 = if (k.flags & FLAG_HAS_PATCH) != 0u8 { k.patch ^ 0xbf58_476d_1ce4_e5b9u64 } else { 0u64 }
+    h = (h ^ ph).wrapping_mul(std.hash.FNV_PRIME)
+    (h ^ std.Hash.hash(pre)).wrapping_mul(std.hash.FNV_PRIME)
+}
+
+@inline
+priv fn compact_hash(c: CompactComp) -> u64 {
+    hash_comp_parts(comp_head_compact(c), c.pre)
+}
+
+impl std.Show for Op {
+    fn show(op: Self, mut s: str) {
+        match op {
+            Op.Exact => s.push("="),
+            Op.Greater => s.push(">"),
+            Op.GreaterEq => s.push(">="),
+            Op.Less => s.push("<"),
+            Op.LessEq => s.push("<="),
+            Op.Tilde => s.push("~"),
+            Op.Caret => s.push("^"),
+            Op.Wildcard => {},
+        }
+    }
+}
+
+impl std.Eq for Comparator {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        a.op == b.op
+            && a.major == b.major
+            && a.minor == b.minor
+            && a.patch == b.patch
+            && a.pre == b.pre
+    }
+}
+
+impl std.Hash for Comparator {
+    @inline
+    fn hash(c: Self) -> u64 {
+        hash_comp_parts(comp_head_public(c), c.pre)
+    }
+}
+
+impl std.Show for Comparator {
+    @inline
+    fn show(c: Self, mut s: str) {
+        c.push_to(mut s)
+    }
+}
+
+impl std.Eq for VersionReq {
+    fn eq(a: Self, b: Self) -> bool {
+        let n: u64 = a.len()
+        if n != b.len() { return false }
+        match a.storage {
+            ReqStorage.Any => b.storage is .Any,
+            ReqStorage.One(a0) => match b.storage {
+                ReqStorage.One(b0) => compact_eq(a0, b0),
+                _ => false,
+            },
+            ReqStorage.Two(a0, a1) => match b.storage {
+                ReqStorage.Two(b0, b1) => compact_eq(a0, b0) && compact_eq(a1, b1),
+                _ => false,
+            },
+            ReqStorage.Many(ax) => match b.storage {
+                ReqStorage.Many(bx) => {
+                    for i in 0u64..n {
+                        if !compact_eq(ax[i], bx[i]) { return false }
+                    }
+                    true
+                },
+                _ => false,
+            },
+        }
+    }
+}
+
+impl std.Hash for VersionReq {
+    fn hash(r: Self) -> u64 {
+        let h: u64 = std.hash.FNV_BASIS
+        match r.storage {
+            ReqStorage.Any => h,
+            ReqStorage.One(c0) => (h ^ compact_hash(c0)).wrapping_mul(std.hash.FNV_PRIME),
+            ReqStorage.Two(c0, c1) => {
+                let h1: u64 = (h ^ compact_hash(c0)).wrapping_mul(std.hash.FNV_PRIME)
+                (h1 ^ compact_hash(c1)).wrapping_mul(std.hash.FNV_PRIME)
+            },
+            ReqStorage.Many(xs) => {
+                for i in 0u64..xs.len() {
+                    h = (h ^ compact_hash(xs[i])).wrapping_mul(std.hash.FNV_PRIME)
+                }
+                h
+            },
+        }
+    }
+}
+
+impl std.Default for VersionReq {
+    @inline
+    fn default() -> Self { VersionReq { storage: .Any, has_pre: false } }
+}
+
+impl std.Show for VersionReq {
+    @inline
+    fn show(r: Self, mut s: str) {
+        r.push_to(mut s)
+    }
+}

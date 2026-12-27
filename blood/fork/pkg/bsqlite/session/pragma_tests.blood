@@ -1,0 +1,739 @@
+namespace bsqlite
+
+priv fn pt_read_threads(mut db: Database, sql: str) -> (str, i64) needs { std.sys.Fs } fails { Error } {
+    let st = db.prepare(sql)?
+    let res = try {
+        if st.column_count() != 1 { fail Error.Corrupt }
+        let label = (std.text.from_utf8_slice(st.column_name(0)?) ?? "").clone()
+        if st.step(mut db)? != .Row { fail Error.Corrupt }
+        let v = st.column(0)?.to_owned()
+        if st.step(mut db)? != .Done { fail Error.Corrupt }
+        match v {
+            .Int(n) => (label, n),
+            _ => fail Error.Corrupt,
+        }
+    }
+    checked_finish(move st, mut db)?
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+test "PRAGMA threads returns zero without reading or writing pages" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/pragma_threads.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1);")?
+
+        let valid: [str; 17] = [
+            "PRAGMA threads",
+            "PRAGMA threads;",
+            "PRAGMA threads=0",
+            "PRAGMA threads=4",
+            "PRAGMA threads=-1",
+            "PRAGMA threads=+2",
+            "PRAGMA threads(2)",
+            "PRAGMA threads(-1)",
+            "PRAGMA threads(abc)",
+            "PRAGMA main.threads",
+            "PRAGMA main.threads=2",
+            "PRAGMA threads=abc",
+            "PRAGMA threads='4'",
+            "PRAGMA threads=1.5",
+            "PRAGMA threads=ON",
+            "PRAGMA threads=OFF",
+            "PRAGMA threads=99999999999999999999",
+        ]
+        for sql in valid {
+            let pair = pt_read_threads(mut db, sql)?
+            assert pair.0 == "threads"
+            assert pair.1 == 0
+        }
+
+        let bad_sql: [str; 7] = [
+            "PRAGMA threads=NULL",
+            "PRAGMA threads=+abc",
+            "PRAGMA threads=1_0",
+            "PRAGMA threads=1 2",
+            "PRAGMA threads=",
+            "PRAGMA threads=()",
+            "PRAGMA threads(1,2)",
+        ]
+        for sql in bad_sql {
+            assert (try db.exec(sql)) is .Err(.Sql { .. })
+        }
+
+        assert (try db.exec("PRAGMA nope.threads")) is .Err(.Unsupported)
+        assert (try db.exec("PRAGMA temp.threads")) is .Err(.Unsupported)
+
+        // Pre-prepared PRAGMA steps cleanly while a SELECT cursor is active.
+        let pt = db.prepare("PRAGMA threads=0")?
+        let active = try {
+            let sel = db.prepare("SELECT id FROM t")?
+            let inner = try {
+                if sel.step(mut db)? != .Row { fail Error.Corrupt }
+                if pt.step(mut db)? != .Row { fail Error.Corrupt }
+                let v = pt.column(0)?.to_owned()
+                if pt.step(mut db)? != .Done { fail Error.Corrupt }
+                match v {
+                    .Int(n) => n,
+                    _ => fail Error.Corrupt,
+                }
+            }
+            checked_finish(move sel, mut db)?
+            match inner {
+                .Ok(n) => n,
+                .Err(e) => fail e,
+            }
+        }
+        checked_finish(move pt, mut db)?
+        match active {
+            .Ok(n) => assert n == 0,
+            .Err(e) => fail e,
+        }
+    }
+}
+
+test "PRAGMA threads works on a read-only connection and leaves pager epochs unchanged" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("pragma-threads")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        assert ss_t_run(dir, "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1)")? == ""
+
+        let ro = Database.open("$dir/db")?
+        defer Database.close(move ro)
+        let pair = pt_read_threads(mut ro, "PRAGMA threads=0")?
+        assert pair.0 == "threads" && pair.1 == 0
+
+        let s = write_session("$dir/db", dir)?
+        defer close_session(move s)
+        let out = Output.memory()
+        defer out.release()
+        let before_req = s.pager.requests
+        let before_mut = s.pager.mutation
+        let before_epoch = s.pager.schema_epoch
+        let _ = execute_one(mut s, "PRAGMA threads=4", true, mut out)?
+        assert std.text.from_utf8_slice(out.buf.view_of())? == "threads\n0\n"
+        assert s.pager.requests == before_req
+        assert s.pager.mutation == before_mut
+        assert s.pager.schema_epoch == before_epoch
+    }
+}
+
+test "PRAGMA integrity_check validates primary trees and distinguishes table vs index corruption" {
+    provide { std.sys.MemFs } {
+        // 1. Empty virtual database reports ok and leaves no active claims.
+        {
+            let empty = Database.open_writer("/ic-empty.db", "/")?
+            defer Database.close(move empty)
+            let out = Output.memory()
+            defer out.release()
+            let _ = execute_one(mut empty.session, "PRAGMA integrity_check", false, mut out)?
+            assert std.text.from_utf8_slice(out.buf.view_of())? == "ok\n"
+            assert empty.session.pager.work.bits.chunks.len() == 0 && empty.session.pager.work.bits.blocks.len() == 0
+        }
+
+        // 2. Build a 512-byte-page DB with indexless rowid, indexless WITHOUT ROWID, overflow, and indexed tables.
+        let path = "/ic-base.db"
+        let r_plain = 0i64
+        let r_wr = 0i64
+        let r_ov = 0i64
+        let r_both = 0i64
+        let r_ix = 0i64
+        {
+            let db = Database.open_writer(path, "/")?
+            defer Database.close(move db)
+            let _ = db.exec(
+                "PRAGMA page_size=512;
+                 CREATE TABLE plain_r(id INTEGER PRIMARY KEY, v TEXT);
+                 INSERT INTO plain_r VALUES(1, 'alpha'), (2, 'beta');
+                 CREATE TABLE plain_w(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;
+                 INSERT INTO plain_w VALUES('a', 1), ('b', 2);
+                 CREATE TABLE ov_t(id INTEGER PRIMARY KEY, b TEXT);
+                 INSERT INTO ov_t VALUES(1, hex(zeroblob(400)));
+                 CREATE TABLE both_t(id INTEGER PRIMARY KEY, k INT);
+                 CREATE INDEX both_ix ON both_t(k);
+                 INSERT INTO both_t VALUES(1, 42);"
+            )?
+            let out = Output.memory()
+            defer out.release()
+            let _ = execute_one(mut db.session, "PRAGMA integrity_check", false, mut out)?
+            assert std.text.from_utf8_slice(out.buf.view_of())? == "ok\n"
+            assert db.session.pager.work.bits.chunks.len() == 0 && db.session.pager.work.bits.blocks.len() == 0
+            for pair in [("plain_r", 0u64), ("plain_w", 1u64), ("ov_t", 2u64), ("both_t", 3u64), ("both_ix", 4u64)] {
+                let st = db.prepare("SELECT rootpage FROM sqlite_schema WHERE name='${pair.0}'")?
+                let got = try {
+                    assert st.step(mut db)? == .Row
+                    let .Int(rp) = st.column(0)?.to_owned() else { fail Error.Corrupt }
+                    rp
+                }
+                checked_finish(move st, mut db)?
+                let .Ok(rp) = got else { fail Error.Corrupt }
+                if pair.1 == 0u64 { r_plain = rp }
+                else if pair.1 == 1u64 { r_wr = rp }
+                else if pair.1 == 2u64 { r_ov = rp }
+                else if pair.1 == 3u64 { r_both = rp }
+                else { r_ix = rp }
+            }
+        }
+        assert r_plain >= 2 && r_wr >= 2 && r_ov >= 2 && r_both >= 2 && r_ix >= 2
+
+        let base = try { std.sys.Fs.read(path)? } catch { _ => fail Error.Io }
+
+        // 3. Clean read-only open reports ok.
+        let cases: Vec<(str, Vec<u8>, str)> = []
+        cases.push(("/ic-ok.db", base.clone(), "ok\n"))
+
+        // 4. Corrupt indexless rowid table (page type byte -> 0xff, and reserved fragment byte -> 5).
+        let c_r_type = base.clone()
+        c_r_type[(r_plain - 1).to_u64() * 512] = 0xff
+        cases.push(("/ic-r-type.db", move c_r_type, "corruption in table plain_r\n"))
+
+        let c_r_frag = base.clone()
+        c_r_frag[(r_plain - 1).to_u64() * 512 + 7] = 5
+        cases.push(("/ic-r-frag.db", move c_r_frag, "corruption in table plain_r\n"))
+
+        // 5. Corrupt indexless rowid cell payload serial type (99 = 43-byte TEXT, exceeds payload).
+        let c_r_rec = base.clone()
+        let rb = (r_plain - 1).to_u64() * 512
+        let rcell = (c_r_rec[rb + 8].to_u64() << 8) | c_r_rec[rb + 9].to_u64()
+        // TableLeaf cell: [payload_len varint (1B), rowid varint (1B), hdr_len (1B), serial0 (1B), serial1 (1B)]
+        c_r_rec[rb + rcell + 4] = 99
+        cases.push(("/ic-r-rec.db", move c_r_rec, "corruption in table plain_r\n"))
+
+        // 6. Corrupt indexless WITHOUT ROWID table (fragment byte -> 5).
+        let c_w = base.clone()
+        c_w[(r_wr - 1).to_u64() * 512 + 7] = 5
+        cases.push(("/ic-w.db", move c_w, "corruption in table plain_w\n"))
+
+        // 7. Corrupt overflow chain terminal link on indexless rowid table (0 -> 1).
+        let c_ov = base.clone()
+        let ob = (r_ov - 1).to_u64() * 512
+        let ov_pg = (c_ov[ob + 508].to_u64() << 24) | (c_ov[ob + 509].to_u64() << 16) |
+            (c_ov[ob + 510].to_u64() << 8) | c_ov[ob + 511].to_u64()
+        assert ov_pg >= 2 && ov_pg * 512 <= c_ov.len()
+        // Corrupt final overflow page's next pointer (walk 1..2 links to reach terminal 0).
+        let cur_ov = ov_pg
+        for _ in 0..8 {
+            let nxt = (c_ov[(cur_ov - 1) * 512].to_u64() << 24) | (c_ov[(cur_ov - 1) * 512 + 1].to_u64() << 16) |
+                (c_ov[(cur_ov - 1) * 512 + 2].to_u64() << 8) | c_ov[(cur_ov - 1) * 512 + 3].to_u64()
+            if nxt == 0 {
+                c_ov[(cur_ov - 1) * 512 + 3] = 2
+                break
+            }
+            cur_ov = nxt
+        }
+        cases.push(("/ic-ov.db", move c_ov, "corruption in table ov_t\n"))
+
+        // 8. Corrupt primary of an indexed table reports the table, NOT the index.
+        let c_bp = base.clone()
+        c_bp[(r_both - 1).to_u64() * 512 + 7] = 5
+        cases.push(("/ic-bp.db", move c_bp, "corruption in table both_t\n"))
+
+        // 9. Corrupt secondary index structurally (clean primary) reports the index.
+        let c_is = base.clone()
+        c_is[(r_ix - 1).to_u64() * 512 + 7] = 5
+        cases.push(("/ic-is.db", move c_is, "corruption in index both_ix\n"))
+
+        // 10. Stale secondary index value (structurally valid index, clean primary) reports entry mismatch.
+        let c_im = base.clone()
+        let ib = (r_ix - 1).to_u64() * 512
+        let icell = (c_im[ib + 8].to_u64() << 8) | c_im[ib + 9].to_u64()
+        let flipped = false
+        for j in (ib + icell)..(ib + 512) {
+            if c_im[j] == 42 {
+                c_im[j] = 43
+                flipped = true
+                break
+            }
+        }
+        assert flipped
+        cases.push(("/ic-im.db", move c_im, "wrong # of entries in index both_ix\n"))
+
+        // 11. Corrupt sqlite_schema (page 1 fragment byte at offset 107).
+        let c_sc = base.clone()
+        c_sc[107] = 5
+        cases.push(("/ic-sc.db", move c_sc, "corruption in table sqlite_schema\n"))
+
+        for entry in move cases {
+            try { std.sys.Fs.write(entry.0, entry.1)? } catch { _ => fail Error.Io }
+            let ro = Database.open(entry.0)?
+            defer Database.close(move ro)
+            let out = Output.memory()
+            defer out.release()
+            let _ = execute_one(mut ro.session, "PRAGMA integrity_check", false, mut out)?
+            let got = std.text.from_utf8_slice(out.buf.view_of())?
+            assert got == entry.2
+            assert ro.session.pager.work.bits.chunks.len() == 0 && ro.session.pager.work.bits.blocks.len() == 0
+        }
+
+        // 12. Populated expression index (keys.len == 0) returns Unsupported instead of false corruption,
+        // and still unwinds claims accumulated for sqlite_schema and the primary table.
+        {
+            let ep = "/ic-expr.db"
+            {
+                let db = Database.open_writer(ep, "/")?
+                defer Database.close(move db)
+                let _ = db.exec(
+                    "PRAGMA page_size=512;
+                     CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT);
+                     CREATE INDEX ix ON t(a       );
+                     INSERT INTO t VALUES(1, 'hello');"
+                )?
+            }
+            let img: Vec<u8> = try { std.sys.Fs.read(ep)? } catch { _ => fail Error.Io }
+            let pat = b"(a       )"
+            let rep = b"(lower(a))"
+            let hits = 0u64
+            let i = 0u64
+            while i + pat.len <= 512 {
+                if img[i..i + pat.len].eq(pat) {
+                    for k in 0..rep.len { img[i + k] = rep[k] }
+                    hits += 1
+                }
+                i += 1
+            }
+            assert hits == 1
+            let ro = Database.open_memory(img.view_of(), .Reader)?
+            defer Database.close(move ro)
+            fresh_catalog(mut ro.session)?
+            assert ro.session.catalog is .Some(cat) && cat.schema.indexes.len() == 1 &&
+                cat.schema.indexes[0].layout.keys.len() == 0 && cat.schema.indexes[0].layout.arity == 1
+            let out = Output.memory()
+            defer out.release()
+            assert (try execute_one(mut ro.session, "PRAGMA integrity_check", false, mut out)) is .Err(.Unsupported)
+            assert ro.session.pager.work.bits.chunks.len() == 0 && ro.session.pager.work.bits.blocks.len() == 0
+            assert !(ro.session.pager.phase is .Poisoned)
+        }
+
+        // 13. Populated WITHOUT ROWID table with !cluster.ordered (unknown reverse collation storing 'b' before 'a')
+        // returns Unsupported instead of false corruption, and unwinds claims cleanly.
+        {
+            let wp = "/ic-wr-unord.db"
+            {
+                let db = Database.open_writer(wp, "/")?
+                defer Database.close(move db)
+                let _ = db.exec(
+                    "PRAGMA page_size=512;
+                     CREATE TABLE w(k TEXT COLLATE NOCASE PRIMARY KEY DESC, v INT) WITHOUT ROWID;
+                     INSERT INTO w VALUES('a', 1), ('b', 2);"
+                )?
+            }
+            let img: Vec<u8> = try { std.sys.Fs.read(wp)? } catch { _ => fail Error.Io }
+            let pat = b"NOCASE PRIMARY KEY DESC"
+            let rep = b"REVXXX PRIMARY KEY ASC "
+            let hits = 0u64
+            let i = 0u64
+            while i + pat.len <= 512 {
+                if img[i..i + pat.len].eq(pat) {
+                    for k in 0..rep.len { img[i + k] = rep[k] }
+                    hits += 1
+                }
+                i += 1
+            }
+            assert hits == 1
+            let ro = Database.open_memory(img.view_of(), .Reader)?
+            defer Database.close(move ro)
+            fresh_catalog(mut ro.session)?
+            assert ro.session.catalog is .Some(cat) && cat.schema.tables.len() == 1 &&
+                cat.schema.tables[0].cluster is .Some(cl) && !cl.ordered
+            let out = Output.memory()
+            defer out.release()
+            assert (try execute_one(mut ro.session, "PRAGMA integrity_check", false, mut out)) is .Err(.Unsupported)
+            assert ro.session.pager.work.bits.chunks.len() == 0 && ro.session.pager.work.bits.blocks.len() == 0
+            assert !(ro.session.pager.phase is .Poisoned)
+        }
+    }
+}
+
+test "load_schema marks autoindexes unique and view_type_override handles star and aliases" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/pragma-h2b", "")?
+        defer Database.close(move db)
+        let _ = db.exec(
+            "CREATE TABLE t_ai(id INT PRIMARY KEY, u TEXT UNIQUE, k INT);
+             CREATE INDEX idx_k ON t_ai(k);
+             CREATE UNIQUE INDEX idx_uk ON t_ai(u, k);
+             CREATE TABLE tv(a INT, b TEXT, c INT GENERATED ALWAYS AS (a + 1) VIRTUAL, d INT GENERATED ALWAYS AS (a + 2) STORED, e REAL);
+             CREATE VIEW v1 AS SELECT * FROM tv;
+             CREATE VIEW v2 AS SELECT x.b, x.e FROM tv x;
+             CREATE VIEW v3 AS SELECT x.* FROM tv x;
+             CREATE VIEW v4 AS SELECT 1 AS k, x.* FROM tv x;"
+        )?
+        let sch = load_schema(mut db.session.pager)?
+        let auto_cnt = 0u64
+        let saw_k = false
+        let saw_uk = false
+        for ix in sch.indexes {
+            if ix.sql.len == 0 {
+                assert ix.unique
+                auto_cnt += 1
+            } else if ix.name == "idx_k" {
+                assert !ix.unique
+                saw_k = true
+            } else if ix.name == "idx_uk" {
+                assert ix.unique
+                saw_uk = true
+            }
+        }
+        assert auto_cnt >= 2 && saw_k && saw_uk
+
+        let out1 = Output.memory()
+        defer out1.release()
+        let _ = execute_one(mut db.session, "PRAGMA table_info(v1)", false, mut out1)?
+        assert std.text.from_utf8_slice(out1.buf.view_of())? == "0\ta\tINT\t0\t\t0\n1\tb\tTEXT\t0\t\t0\n2\tc\tINT\t0\t\t0\n3\td\tINT\t0\t\t0\n4\te\tREAL\t0\t\t0\n"
+        let out2 = Output.memory()
+        defer out2.release()
+        let _ = execute_one(mut db.session, "PRAGMA table_info(v2)", false, mut out2)?
+        assert std.text.from_utf8_slice(out2.buf.view_of())? == "0\tb\tTEXT\t0\t\t0\n1\te\tREAL\t0\t\t0\n"
+        let out3 = Output.memory()
+        defer out3.release()
+        let _ = execute_one(mut db.session, "PRAGMA table_info(v3)", false, mut out3)?
+        assert std.text.from_utf8_slice(out3.buf.view_of())? == "0\ta\tINT\t0\t\t0\n1\tb\tTEXT\t0\t\t0\n2\tc\tINT\t0\t\t0\n3\td\tINT\t0\t\t0\n4\te\tREAL\t0\t\t0\n"
+        let out4 = Output.memory()
+        defer out4.release()
+        let _ = execute_one(mut db.session, "PRAGMA table_info(v4)", false, mut out4)?
+        assert std.text.from_utf8_slice(out4.buf.view_of())? == "0\tk\t\t0\t\t0\n1\ta\tINT\t0\t\t0\n2\tb\tTEXT\t0\t\t0\n3\tc\tINT\t0\t\t0\n4\td\tINT\t0\t\t0\n5\te\tREAL\t0\t\t0\n"
+
+        // Alias shadows the original table name in view_type_override.
+        fresh_catalog(mut db.session)?
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let shadowed = CommonTable { name: "vs", columns: [], sql: "SELECT tv.a FROM tv x" }
+        let ov_s = view_type_overrides(cat, shadowed, 1)
+        assert ov_s.len() == 1 && ov_s[0] == ""
+        let aliased = CommonTable { name: "va", columns: [], sql: "SELECT x.a FROM tv x" }
+        let ov_a = view_type_overrides(cat, aliased, 1)
+        assert ov_a.len() == 1 && ov_a[0] == "INT"
+        let shadowed_star = CommonTable { name: "vss", columns: [], sql: "SELECT tv.* FROM tv x" }
+        let ov_ss = view_type_overrides(cat, shadowed_star, 1)
+        assert ov_ss.len() == 0
+    }
+}
+
+priv fn pt_integrity(mut db: Database) -> str needs { std.sys.Fs } fails { Error } {
+    let out = Output.memory()
+    defer out.release()
+    let _ = execute_one(mut db.session, "PRAGMA integrity_check", false, mut out)?
+    (std.text.from_utf8_slice(out.buf.view_of()) ?? "").clone()
+}
+
+priv fn pt_find_unique(haystack: [u8], needle: [u8]) -> Option<u64> {
+    let found: Option<u64> = .None
+    let j: u64 = 0
+    while j + needle.len() <= haystack.len() {
+        if haystack[j..j + needle.len()].eq(needle) {
+            if found is .Some(_) { return .None }
+            found = .Some(j)
+        }
+        j += 1
+    }
+    found
+}
+
+test "PRAGMA integrity_check verifies 2049+ row out-of-order indexes on read-only connections" {
+    provide { std.sys.MemFs } {
+        // 1. 2048, 2049, and 3000 rows: shuffled non-unique, reversed unique, NULLs, partial.
+        for n in [2048i64, 2049, 3000] {
+            let path = "/ic-large-$n.db"
+            {
+                let db = Database.open_writer(path, "/")?
+                defer Database.close(move db)
+                let _ = db.exec(
+                    "CREATE TABLE fruit(
+                         id INTEGER PRIMARY KEY, price INT, u INT, tag TEXT, active INT
+                     );
+                     CREATE INDEX by_price ON fruit(price);
+                     CREATE UNIQUE INDEX by_u ON fruit(u);
+                     CREATE INDEX by_tag_desc ON fruit(tag COLLATE NOCASE DESC, price ASC);
+                     CREATE INDEX by_active ON fruit(price) WHERE active = 1;"
+                )?
+                let _ = db.exec("BEGIN;")?
+                let st = db.prepare("INSERT INTO fruit VALUES(?1, ?2, ?3, ?4, ?5)")?
+                let ins = try {
+                    for i in 1..=n {
+                        let price = (i * 7919) % 10007
+                        st.reset(mut db)?
+                        st.bind(1, .Int(i))?
+                        if i % 17 == 0 { st.bind(2, .Null)? } else { st.bind(2, .Int(price))? }
+                        if i % 19 == 0 { st.bind(3, .Null)? } else { st.bind(3, .Int(n + 1 - i))? }
+                        st.bind(4, ss_text(if i % 2 == 0 { "k${n - i}" } else { "K${n - i}" }))?
+                        st.bind(5, .Int(if i % 3 == 0 { 0 } else { 1 }))?
+                        assert st.step(mut db)? == .Done
+                    }
+                }
+                checked_finish(move st, mut db)?
+                if ins is .Err(e) { fail e }
+                let _ = db.exec("COMMIT;")?
+                assert pt_integrity(mut db)? == "ok\n"
+                assert db.session.pager.work.bits.chunks.len() == 0
+                assert db.session.pager.work.bits.blocks.len() == 0
+            }
+            // Read-only Database.open verifies without spilling.
+            {
+                let ro = Database.open(path)?
+                defer Database.close(move ro)
+                assert ro.session.pager.work.policy is .ReadOnly
+                assert pt_integrity(mut ro)? == "ok\n"
+                assert ro.session.pager.work.bits.chunks.len() == 0
+                assert ro.session.pager.work.bits.blocks.len() == 0
+            }
+            // Fresh writer verifies with zero sort-spool I/O.
+            {
+                let w = Database.open_writer(path, "/")?
+                defer Database.close(move w)
+                assert pt_integrity(mut w)? == "ok\n"
+                assert w.session.pager.work.spool_top == 0
+                assert w.session.pager.work.spool_file is .None
+                assert w.session.pager.work.bits.chunks.len() == 0
+                assert w.session.pager.work.bits.blocks.len() == 0
+            }
+            // Read-only execute_script path (as used by the CLI) succeeds.
+            if n == 2049 {
+                let out_path = "/ic-script-2049.out"
+                let fd = try { std.sys.Fs.open(out_path, .Truncate)? } catch {
+                    _ => fail Error.Io
+                }
+                let raw = std.os.into_raw(move fd)
+                let res = try execute_script(path, "PRAGMA integrity_check", false, raw)
+                std.sys.close_quiet(std.os.from_raw(raw))
+                let _ = res?
+                let out_bytes = try { std.sys.Fs.read(out_path)? } catch { _ => fail Error.Io }
+                assert std.text.from_utf8_slice(out_bytes.view_of())? == "ok\n"
+            }
+        }
+
+        // 2. Large keys exceeding 64 KiB total bytes (< 2048 rows) on a read-only in-memory reader.
+        {
+            let path = "/ic-wide-keys.db"
+            {
+                let db = Database.open_writer(path, "/")?
+                defer Database.close(move db)
+                let _ = db.exec(
+                    "CREATE TABLE wide(id INTEGER PRIMARY KEY, body TEXT);
+                     CREATE INDEX by_body ON wide(body);"
+                )?
+                let _ = db.exec("BEGIN;")?
+                let pad = std.text.repeat("x", 3000)
+                let st = db.prepare("INSERT INTO wide VALUES(?1, ?2)")?
+                let ins = try {
+                    for i in 1i64..=30 {
+                        st.reset(mut db)?
+                        st.bind(1, .Int(i))?
+                        st.bind(2, ss_text("${31 - i}-$pad"))?
+                        assert st.step(mut db)? == .Done
+                    }
+                }
+                checked_finish(move st, mut db)?
+                if ins is .Err(e) { fail e }
+                let _ = db.exec("COMMIT;")?
+            }
+            let raw = try { std.sys.Fs.read(path)? } catch { _ => fail Error.Io }
+            let ro = Database.open_memory(raw.view_of(), .Reader)?
+            defer Database.close(move ro)
+            assert pt_integrity(mut ro)? == "ok\n"
+        }
+
+        // 3. WITHOUT ROWID table (512-byte pages, colliding NOCASE index on BINARY PK).
+        {
+            let path = "/ic-wr-2049.db"
+            {
+                let db = Database.open_writer(path, "/")?
+                defer Database.close(move db)
+                let _ = db.exec(
+                    "PRAGMA page_size=512;
+                     CREATE TABLE wr(k TEXT COLLATE BINARY PRIMARY KEY, v INT) WITHOUT ROWID;
+                     CREATE INDEX wr_v ON wr(v);
+                     CREATE INDEX wr_k_nc ON wr(k COLLATE NOCASE);"
+                )?
+                let _ = db.exec("BEGIN;")?
+                let st = db.prepare("INSERT INTO wr VALUES(?1, ?2)")?
+                let ins = try {
+                    for i in 1i64..=2049 {
+                        st.reset(mut db)?
+                        let key = if i % 2 == 0 { "a${i / 2}" } else { "A${i / 2}" }
+                        st.bind(1, ss_text(key))?
+                        st.bind(2, .Int((i * 7919) % 10007))?
+                        assert st.step(mut db)? == .Done
+                    }
+                }
+                checked_finish(move st, mut db)?
+                if ins is .Err(e) { fail e }
+                let _ = db.exec("COMMIT;")?
+            }
+            let ro = Database.open(path)?
+            defer Database.close(move ro)
+            assert pt_integrity(mut ro)? == "ok\n"
+        }
+
+        // 4. Corrupt-index detection on a 2049-row out-of-order index: extra, missing, mismatch.
+        {
+            let path = "/ic-corrupt-2049.db"
+            {
+                let db = Database.open_writer(path, "/")?
+                defer Database.close(move db)
+                let _ = db.exec(
+                    "CREATE TABLE c(id INTEGER PRIMARY KEY, price INT, tag TEXT, active INT);
+                     CREATE INDEX c_price ON c(price);
+                     CREATE INDEX c_active ON c(price) WHERE active = 1;"
+                )?
+                let _ = db.exec("BEGIN;")?
+                let st = db.prepare("INSERT INTO c VALUES(?1, ?2, ?3, ?4)")?
+                let ins = try {
+                    for i in 1i64..=2049 {
+                        st.reset(mut db)?
+                        st.bind(1, .Int(i))?
+                        st.bind(2, .Int((i * 7919) % 10007))?
+                        if i == 1000 {
+                            st.bind(3, ss_text("MARKER_A"))?
+                            st.bind(4, .Int(1))?
+                        } else if i == 1001 {
+                            st.bind(3, ss_text("MARKER_B"))?
+                            st.bind(4, .Int(0))?
+                        } else {
+                            st.bind(3, ss_text("ok"))?
+                            st.bind(4, .Int(1))?
+                        }
+                        assert st.step(mut db)? == .Done
+                    }
+                }
+                checked_finish(move st, mut db)?
+                if ins is .Err(e) { fail e }
+                let _ = db.exec("COMMIT;")?
+            }
+            let base = try { std.sys.Fs.read(path)? } catch { _ => fail Error.Io }
+            let .Some(pos_a) = pt_find_unique(base.view_of(), b"MARKER_A") else {
+                fail Error.Corrupt
+            }
+            let .Some(pos_b) = pt_find_unique(base.view_of(), b"MARKER_B") else {
+                fail Error.Corrupt
+            }
+
+            // 4a. Extra index entry: flip row 1000's active from 1 (serial 9) to 0 (serial 8).
+            // Table now expects 2047 entries in c_active, while c_active still holds 2048.
+            let extra = base.clone()
+            let flipped_a = false
+            for k in 1u64..=12 {
+                if extra[pos_a - k] == 9 && extra[pos_a - k - 1] == 29 {
+                    extra[pos_a - k] = 8
+                    flipped_a = true
+                    break
+                }
+            }
+            assert flipped_a
+            try { std.sys.Fs.write("/ic-extra-2049.db", extra)? } catch { _ => fail Error.Io }
+            {
+                let ro = Database.open("/ic-extra-2049.db")?
+                defer Database.close(move ro)
+                assert pt_integrity(mut ro)? == "wrong # of entries in index c_active\n"
+            }
+
+            // 4b. Missing index entry: flip row 1001's active from 0 (serial 8) to 1 (serial 9).
+            // Table now expects 2049 entries in c_active, while c_active only holds 2048.
+            let missing = base.clone()
+            let flipped_b = false
+            for k in 1u64..=12 {
+                if missing[pos_b - k] == 8 && missing[pos_b - k - 1] == 29 {
+                    missing[pos_b - k] = 9
+                    flipped_b = true
+                    break
+                }
+            }
+            assert flipped_b
+            try { std.sys.Fs.write("/ic-missing-2049.db", missing)? } catch { _ => fail Error.Io }
+            {
+                let ro = Database.open("/ic-missing-2049.db")?
+                defer Database.close(move ro)
+                assert pt_integrity(mut ro)? == "wrong # of entries in index c_active\n"
+            }
+
+            // 4c. Mismatched index value (same count 2049): bump row 1000's 2-byte price.
+            // Row 1000 has price = (1000 * 7919) % 10007 = 3463 = 0x0d87 (serial 2).
+            let mismatch = base.clone()
+            assert mismatch[pos_a - 2] == 0x0d && mismatch[pos_a - 1] == 0x87
+            mismatch[pos_a - 1] = 0x88
+            try { std.sys.Fs.write("/ic-mismatch-2049.db", mismatch)? } catch { _ => fail Error.Io }
+            {
+                let ro = Database.open("/ic-mismatch-2049.db")?
+                defer Database.close(move ro)
+                let want =
+                    "wrong # of entries in index c_price\nwrong # of entries in index c_active\n"
+                assert pt_integrity(mut ro)? == want
+            }
+        }
+
+        // 5. WITHOUT ROWID repeated PK column under distinct collations (NOCASE + BINARY).
+        {
+            let ok_path = "/ic-wr-dup-pk-ok.db"
+            {
+                let db = Database.open_writer(ok_path, "/")?
+                defer Database.close(move db)
+                let _ = db.exec(
+                    "CREATE TABLE dup(
+                         a TEXT, b INT,
+                         PRIMARY KEY(a COLLATE NOCASE, a COLLATE BINARY)
+                     ) WITHOUT ROWID;
+                     CREATE INDEX dup_b ON dup(b);
+                     INSERT INTO dup VALUES('ABCD', 1), ('abcd', 1), ('WXYZ', 1);"
+                )?
+            }
+            {
+                let ro = Database.open(ok_path)?
+                defer Database.close(move ro)
+                assert pt_integrity(mut ro)? == "ok\n"
+            }
+
+            let path = "/ic-wr-dup-pk.db"
+            {
+                let db = Database.open_writer(path, "/")?
+                defer Database.close(move db)
+                let _ = db.exec(
+                    "CREATE TABLE dup(
+                         a TEXT, b INT,
+                         PRIMARY KEY(a COLLATE NOCASE, a COLLATE BINARY)
+                     ) WITHOUT ROWID;
+                     CREATE INDEX dup_b ON dup(b);
+                     INSERT INTO dup VALUES('ABCD', 1), ('WXYZ', 1);"
+                )?
+            }
+            let base = try { std.sys.Fs.read(path)? } catch { _ => fail Error.Io }
+            // Serial types: 4-byte header (4), 4-byte TEXT (21 = 0x15), int 1 (9).
+            let pri_rec: [u8; 12] = [4, 21, 21, 9, 'A', 'B', 'C', 'D', 'A', 'B', 'C', 'D']
+            let sec_rec: [u8; 12] = [4, 9, 21, 21, 'A', 'B', 'C', 'D', 'A', 'B', 'C', 'D']
+            let .Some(pri) = pt_find_unique(base.view_of(), pri_rec) else {
+                fail Error.Corrupt
+            }
+            let .Some(sec) = pt_find_unique(base.view_of(), sec_rec) else {
+                fail Error.Corrupt
+            }
+
+            // Corrupt row 1's second copy of `a` to 'WXYZ' so `ss_row_values` decodes both rows
+            // as ['WXYZ', 1] while the primary tree stays ordered ('ABCD' < 'WXYZ').
+            let bad_pri = base.clone()
+            let wxyz: [u8; 4] = ['W', 'X', 'Y', 'Z']
+            for i in 0..4 { bad_pri[pri + 8 + i] = wxyz[i] }
+            try { std.sys.Fs.write("/ic-wr-dup-pk-pri.db", bad_pri)? } catch { _ => fail Error.Io }
+            {
+                let ro = Database.open("/ic-wr-dup-pk-pri.db")?
+                defer Database.close(move ro)
+                assert pt_integrity(mut ro)? == "wrong # of entries in index dup_b\n"
+            }
+
+            // Also swap the missing index entry for a stray ordered entry ('STRY', 'STRY') so
+            // index count stays 2 and probing 'WXYZ' twice would falsely report ok without the
+            // repeated-PK injectivity check.
+            let bad_both = move bad_pri
+            let stry: [u8; 8] = ['S', 'T', 'R', 'Y', 'S', 'T', 'R', 'Y']
+            for i in 0..8 { bad_both[sec + 4 + i] = stry[i] }
+            try { std.sys.Fs.write("/ic-wr-dup-pk-both.db", bad_both)? } catch {
+                _ => fail Error.Io
+            }
+            {
+                let ro = Database.open("/ic-wr-dup-pk-both.db")?
+                defer Database.close(move ro)
+                assert pt_integrity(mut ro)? == "wrong # of entries in index dup_b\n"
+            }
+        }
+    }
+}

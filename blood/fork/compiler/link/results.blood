@@ -1,0 +1,357 @@
+namespace blood.link;
+
+/// Canonical domain for `UnitRef.CallbackResult` layout lookup keys (`LayoutId`).
+/// Hashes the compact, post-order closed payload type graph with nominal refs replaced by
+/// resolved `LayoutId`s, so two independently compiled units agree regardless of local
+/// `Unit.types` / `Unit.refs` ordering while structurally identical nominal errors stay distinct.
+pub const CALLBACK_RESULT_DOMAIN: str = "b2.callback-result.v1"
+
+@derive(bind.Pack)
+priv struct CallbackResultKey {
+    roots: Vec<u32>
+    types: Vec<compiler.BirTypeNode>
+    defs: Vec<LayoutId>
+}
+
+pub fn result_hash(owner: blood.Hash) -> blood.Hash {
+    let bytes = std.buf.new<u8>()
+    bind.Pack.pack(owner, mut bytes)
+    blood.digest("b2.result.v1", bytes.view_of())
+}
+
+pub fn result_ref(u: blood.Unit, own: blood.Hash, env: blood.Sigs, owner: u32) -> blood.Hash fails { blood.Unsupported } {
+    if owner.to_u64() >= u.refs.len() { fail link_stop(LinkStop.BadResult) }
+    let h = match close_unit_ref(u, owner, Option.Some(own), env)? {
+        ClosedRef.SelfUnit => own
+        ClosedRef.Code { id, .. } => id
+        ClosedRef.Layout { .. } | ClosedRef.Const { .. } | ClosedRef.Evidence
+        | ClosedRef.Result { .. } | ClosedRef.CallbackResult { .. } | ClosedRef.Other => fail link_stop(LinkStop.BadResult)
+    }
+    result_hash(h)
+}
+
+/// Variant descriptors shared by callback-result and synthetic result enums:
+/// tag 0 `Ok { value }`, tags `1..n` `Err_i { error }`.
+pub fn callback_result_variants(fields: Vec<u32>) -> Vec<compiler.BirVariantDef> {
+    if fields.len() == 0 { return [] }
+    compiler.result_enum_variants(fields[0], fields.view_of()[1..fields.len()])
+}
+
+/// Build an ordinary `BirEnumDef` for a `CallbackResult` with at least two variants (`Ok` + >= 1 error).
+priv fn callback_result_enum_def(def: u32, fields: Vec<u32>) -> compiler.BirEnumDef fails { blood.Unsupported } {
+    if fields.len() < 2 { fail link_stop(LinkStop.BadResult) }
+    compiler.BirEnumDef { def, variants: callback_result_variants(fields), group: [] }
+}
+
+priv fn packed_same<T: bind.Pack>(a: T, b: T) -> bool {
+    let ba = std.buf.new<u8>()
+    bind.Pack.pack(a, mut ba)
+    let bb = std.buf.new<u8>()
+    bind.Pack.pack(b, mut bb)
+    if ba.len() != bb.len() { return false }
+    for i in 0..ba.len() { if ba[i] != bb[i] { return false } }
+    true
+}
+
+priv fn nominal_layout_same(a: NominalLayout, b: NominalLayout) -> bool {
+    packed_same(a, b)
+}
+
+priv fn cb_walk_ty(
+    types: Vec<compiler.BirTypeNode>,
+    defs: Vec<Option<blood.Hash>>,
+    enum_only: Vec<bool>,
+    ty: u32,
+    mut cx: TypeCx,
+    mut memo: Vec<Option<u32>>,
+    mut active: Vec<bool>,
+    depth: u32,
+) -> u32 fails { blood.Unsupported } {
+    let idx = ty.to_u64()
+    if depth >= MAX_TYPE_DEPTH || idx >= types.len() { fail link_stop(LinkStop.BadResult) }
+    if memo[idx] is Option.Some(cached) { return cached }
+    if active[idx] { fail link_stop(LinkStop.BadResult) }
+    active[idx] = true
+    let raw = types[idx]
+    let out: u32 = match raw {
+        compiler.BirTypeNode.Struct { def } | compiler.BirTypeNode.Enum { def } => {
+            let di = def.to_u64()
+            if di >= defs.len() { fail link_stop(LinkStop.BadResult) }
+            if raw is compiler.BirTypeNode.Struct && di < enum_only.len() && enum_only[di] {
+                fail link_stop(LinkStop.BadResult)
+            }
+            let Option.Some(h) = defs[di] else { fail link_stop(LinkStop.BadResult) }
+            let ld = cx_intern_layout(mut cx, layout_id_content(h))
+            cx_intern_compact(mut cx, if raw is compiler.BirTypeNode.Struct { compiler.BirTypeNode.Struct { def: ld } } else { compiler.BirTypeNode.Enum { def: ld } })
+        }
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar
+        | compiler.BirTypeNode.Simd | compiler.BirTypeNode.Str => cx_intern_compact(mut cx, raw.clone())
+        compiler.BirTypeNode.Buf { elem } | compiler.BirTypeNode.Slice { elem } | compiler.BirTypeNode.View { elem }
+        | compiler.BirTypeNode.Mut { elem } | compiler.BirTypeNode.Array { elem }
+        | compiler.BirTypeNode.RuntimeCell { elem } => {
+            let k = cb_walk_ty(types, defs, enum_only, elem, mut cx, mut memo, mut active, depth + 1)?
+            cx_intern_compact(mut cx, bir_type_with_one_kid(raw, k))
+        }
+        compiler.BirTypeNode.Tuple { .. } | compiler.BirTypeNode.Fn { .. } | compiler.BirTypeNode.Closure { .. } => {
+            let kids = bir_type_kids(raw)
+            let mapped: Vec<u32> = Vec.with_capacity(kids.len())
+            for k in kids {
+                mapped.push(cb_walk_ty(types, defs, enum_only, k, mut cx, mut memo, mut active, depth + 1)?)
+            }
+            cx_intern_compact(mut cx, bir_type_with_kids(raw, move mapped))
+        }
+    }
+    active[idx] = false
+    memo[idx] = Option.Some(out)
+    out
+}
+
+priv fn callback_result_canonical_inner(
+    types: Vec<compiler.BirTypeNode>,
+    defs: Vec<Option<blood.Hash>>,
+    enum_only: Vec<bool>,
+    fields: Vec<u32>,
+) -> NominalLayout fails { blood.Unsupported } {
+    if fields.len() < 2 { fail link_stop(LinkStop.BadResult) }
+    let cx = cx_layouts()
+    let memo = Vec.filled(types.len(), Option<u32>.None)
+    let active = Vec.filled(types.len(), false)
+    let roots: Vec<u32> = Vec.with_capacity(fields.len())
+    for fty in fields {
+        roots.push(cb_walk_ty(types, defs, enum_only, fty, mut cx, mut memo, mut active, 0u32)?)
+    }
+    let key = CallbackResultKey { roots: roots.clone(), types: cx.types.clone(), defs: cx.layout_defs.clone() }
+    let bytes = std.buf.new<u8>()
+    bind.Pack.pack(key, mut bytes)
+    let id = layout_id_content(blood.digest(CALLBACK_RESULT_DOMAIN, bytes.view_of()))
+    NominalLayout.Enum { id, variants: callback_result_variants(roots), group: [], types: cx.types, defs: cx.layout_defs }
+}
+
+/// Canonicalize `fields` (indices into `types`) under resolved nominal hashes `defs` and return
+/// the content-addressed `NominalLayout.Enum` for `UnitRef.CallbackResult`.
+priv fn callback_result_canonical(types: Vec<compiler.BirTypeNode>, defs: Vec<Option<blood.Hash>>, fields: Vec<u32>) -> NominalLayout fails { blood.Unsupported } {
+    callback_result_canonical_inner(types, defs, [], fields)?
+}
+
+priv fn unit_has_callback_result(u: blood.Unit) -> bool {
+    for r in u.refs { if r is blood.UnitRef.CallbackResult { return true } }
+    false
+}
+
+priv fn unit_enum_only_flags(u: blood.Unit) -> Vec<bool> {
+    [r is blood.UnitRef.ResultOf || r is blood.UnitRef.CallbackResult for r in u.refs]
+}
+
+priv fn cb_collect_dep_refs(
+    u: blood.Unit,
+    ty: u32,
+    mut seen: Vec<bool>,
+    mut active: Vec<bool>,
+    mut deps: Vec<u32>,
+    depth: u32,
+) fails { blood.Unsupported } {
+    let idx = ty.to_u64()
+    if depth >= MAX_TYPE_DEPTH || idx >= u.types.len() { fail link_stop(LinkStop.BadResult) }
+    if seen[idx] { return }
+    if active[idx] { fail link_stop(LinkStop.BadResult) }
+    active[idx] = true
+    match u.types[idx] {
+        compiler.BirTypeNode.Struct { def } => {
+            let di = def.to_u64()
+            if di >= u.refs.len() { fail link_stop(LinkStop.BadResult) }
+            if u.refs[di] is blood.UnitRef.CallbackResult || u.refs[di] is blood.UnitRef.ResultOf {
+                fail link_stop(LinkStop.BadResult)
+            }
+        }
+        compiler.BirTypeNode.Enum { def } => {
+            let di = def.to_u64()
+            if di >= u.refs.len() { fail link_stop(LinkStop.BadResult) }
+            if u.refs[di] is blood.UnitRef.CallbackResult { deps.push(def) }
+        }
+        other => {
+            for k in bir_type_kids(other) {
+                cb_collect_dep_refs(u, k, mut seen, mut active, mut deps, depth + 1)?
+            }
+        }
+    }
+    active[idx] = false
+    seen[idx] = true
+}
+
+priv fn cb_resolve_dfs(
+    u: blood.Unit,
+    enum_only: Vec<bool>,
+    ref_id: u32,
+    mut work_refs: Vec<Option<blood.Hash>>,
+    mut state: Vec<u8>,
+    mut height: Vec<u32>,
+    mut out: Vec<Option<NominalLayout>>,
+    depth: u32,
+) -> u32 fails { blood.Unsupported } {
+    if depth >= MAX_TYPE_DEPTH { fail link_stop(LinkStop.BadResult) }
+    let ri = ref_id.to_u64()
+    if ri >= u.refs.len() { fail link_stop(LinkStop.BadResult) }
+    if state[ri] == 2u8 { return height[ri] }
+    if state[ri] == 1u8 { fail link_stop(LinkStop.BadResult) }
+    let blood.UnitRef.CallbackResult { fields } = u.refs[ri] else { return 0u32 }
+    if fields.len() < 2 { fail link_stop(LinkStop.BadResult) }
+    state[ri] = 1u8
+    let seen = Vec.filled(u.types.len(), false)
+    let active = Vec.filled(u.types.len(), false)
+    let deps: Vec<u32> = []
+    for fty in fields { cb_collect_dep_refs(u, fty, mut seen, mut active, mut deps, 0u32)? }
+    let max_h: u32 = 0u32
+    for dep in deps {
+        let dh = cb_resolve_dfs(u, enum_only, dep, mut work_refs, mut state, mut height, mut out, depth + 1u32)?
+        if dh + 1u32 > max_h { max_h = dh + 1u32 }
+    }
+    if max_h >= MAX_TYPE_DEPTH { fail link_stop(LinkStop.BadResult) }
+    let nom = callback_result_canonical_inner(u.types, work_refs, enum_only, fields)?
+    let h = layout_id_hash(nominal_layout_id(nom))
+    work_refs[ri] = Option.Some(h)
+    height[ri] = max_h
+    out[ri] = Option.Some(nom)
+    state[ri] = 2u8
+    max_h
+}
+
+/// Resolve every `UnitRef.CallbackResult` entry of `u` into `refs` using only layout-kind refs
+/// (`is_layout[j] == true`). Rejects cycles, non-layout nominal refs, and `Struct` references to
+/// synthetic result enums.
+priv fn resolve_unit_callback_results(u: blood.Unit, mut refs: Vec<Option<blood.Hash>>, is_layout: Vec<bool>) fails { blood.Unsupported } {
+    if !unit_has_callback_result(u) { return }
+    let n = u.refs.len()
+    if refs.len() != n || is_layout.len() != n { fail link_stop(LinkStop.BadResult) }
+    let enum_only = unit_enum_only_flags(u)
+    let work: Vec<Option<blood.Hash>> = Vec.with_capacity(n)
+    for i in 0..n {
+        if !(u.refs[i] is blood.UnitRef.CallbackResult) && is_layout[i] { work.push(refs[i]) }
+        else { work.push(Option.None) }
+    }
+    let state = Vec.filled(n, 0u8)
+    let height = Vec.filled(n, 0u32)
+    let out = Vec.filled(n, Option<NominalLayout>.None)
+    for i in 0..n {
+        if u.refs[i] is blood.UnitRef.CallbackResult {
+            let _ = cb_resolve_dfs(u, enum_only, i.to_u32(), mut work, mut state, mut height, mut out, 0u32)?
+            refs[i] = work[i]
+        }
+    }
+}
+
+/// Recompute `UnitRef.CallbackResult` hashes after twin-split symbol rewriting changed `ResultOf`.
+/// Fast no-op when `u` contains no `CallbackResult`.
+priv fn recompute_unit_callback_results(u: blood.Unit, mut refs: Vec<Option<blood.Hash>>) fails { blood.Unsupported } {
+    if !unit_has_callback_result(u) { return }
+    let is_layout: Vec<bool> = [r is blood.UnitRef.Slot || r is blood.UnitRef.Member || r is blood.UnitRef.ResultOf for r in u.refs]
+    resolve_unit_callback_results(u, mut refs, is_layout)?
+}
+
+/// Validate and extract the deduplicated canonical `NominalLayout.Enum`s for every
+/// `UnitRef.CallbackResult` in `u`, checking that `refs` carries each matching canonical hash.
+/// Returns `[]` immediately when `u` has no `CallbackResult`.
+pub fn unit_callback_results(u: blood.Unit, refs: Vec<Option<blood.Hash>>) -> Vec<NominalLayout> fails { blood.Unsupported } {
+    if !unit_has_callback_result(u) { return [] }
+    let n = u.refs.len()
+    if refs.len() != n { fail link_stop(LinkStop.BadResult) }
+    let enum_only = unit_enum_only_flags(u)
+    for t in u.types {
+        if t is compiler.BirTypeNode.Struct { def } && def.to_u64() < n && u.refs[def.to_u64()] is blood.UnitRef.CallbackResult {
+            fail link_stop(LinkStop.BadResult)
+        }
+    }
+    let work: Vec<Option<blood.Hash>> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ok = u.refs[i] is blood.UnitRef.Slot || u.refs[i] is blood.UnitRef.Member || u.refs[i] is blood.UnitRef.ResultOf
+        work.push(if ok { refs[i] } else { Option.None })
+    }
+    let state = Vec.filled(n, 0u8)
+    let height = Vec.filled(n, 0u32)
+    let resolved = Vec.filled(n, Option<NominalLayout>.None)
+    let out: Vec<NominalLayout> = []
+    let seen = Map.new<LayoutId, u64>()
+    for i in 0..n {
+        if !(u.refs[i] is blood.UnitRef.CallbackResult) { continue }
+        let _ = cb_resolve_dfs(u, enum_only, i.to_u32(), mut work, mut state, mut height, mut resolved, 0u32)?
+        let Option.Some(nom) = resolved[i].clone() else { fail link_stop(LinkStop.BadResult) }
+        let lid = nominal_layout_id(nom)
+        let want = layout_id_hash(lid)
+        if !(refs[i] is Option.Some(got) && got.eq(want)) { fail link_stop(LinkStop.BadResult) }
+        match seen.get_cloned(lid) {
+            Option.Some(prev) => if !nominal_layout_same(out[prev], nom) { fail link_stop(LinkStop.BadResult) }
+            Option.None => { seen.insert(lid, out.len()); out.push(nom) }
+        }
+    }
+    out
+}
+
+pub fn relocate_result(f: Option<compiler.BirEnumDef>, r: Reloc) -> Option<compiler.BirEnumDef> fails { blood.Unsupported } {
+    let .Some(value) = f else { return .None }
+    let variants = [compiler.BirVariantDef {
+        fields: [compiler.BirField { name: fld.name.clone(), ty: fast_map_id(r.types, fld.ty)?, align: fld.align, private: fld.private } for fld in v.fields],
+        name: v.name.clone(), field_ranges: v.field_ranges.clone(), ..v
+    } for v in value.variants]
+    if value.group.len() != 0 { fail link_stop(LinkStop.BadResult) }
+    Option.Some(compiler.BirEnumDef { def: reloc_ref(r, value.def)?, variants, group: [], repr: value.repr, align: value.align, linear: value.linear, copy: value.copy })
+}
+
+pub fn complete_results(units: Vec<LinkUnit>, mut m: compiler.BirModule, mut hashes: HashTable) fails { blood.Unsupported } {
+    let functions = Vec.filled(hashes.hashes.len(), Option<u64>.None)
+    for i in 0..m.functions.len() {
+        let owner = m.functions[i].def.to_u64()
+        if owner >= functions.len() || functions[owner] is Option.Some { fail link_stop(LinkStop.BadResult) }
+        functions[owner] = Option<u64>.Some(i)
+    }
+    let declared = Set.new<u32>()
+    for e in m.enums { declared.insert(e.def); () }
+    for lu in units {
+        let owner = find_hash(hashes.index, lu.id, LinkStop.BadResult)?
+        if owner >= functions.len() { fail link_stop(LinkStop.BadResult) }
+        let row = functions[owner] ?? fail link_stop(LinkStop.MissingResultFn)
+        let f = m.functions[row].function
+        let .Some(decl) = f.fails else { continue }
+        let expected = intern_hash(mut hashes, result_hash(lu.id))
+        if decl.def != expected || decl.variants.len() < 2 || decl.group.len() != 0 { fail link_stop(LinkStop.BadResult) }
+        for v in decl.variants { if v.fields.len() != 1 || v.fields[0].ty.to_u64() >= m.types.len() { fail link_stop(LinkStop.BadResult) } }
+        if f.return_type.to_u64() >= m.types.len() || !(m.types[f.return_type.to_u64()] is compiler.BirTypeNode.Enum { def } && def == decl.def) { fail link_stop(LinkStop.BadResult) }
+        if !declared.insert(expected) { fail link_stop(LinkStop.BadResult) }
+        m.enums.push(decl.clone())
+    }
+}
+
+/// Reconstruct and deduplicate canonical `UnitRef.CallbackResult` enums into `m.enums` after
+/// unit relocation. Rejects conflicting definitions or references targeting functions.
+pub fn complete_callback_results(units: Vec<LinkUnit>, mut m: compiler.BirModule, mut hashes: HashTable) fails { blood.Unsupported } {
+    let any = false
+    for lu in units { if unit_has_callback_result(lu.unit) { any = true; break } }
+    if !any { return }
+    let fn_defs = Set.new<u32>()
+    for fe in m.functions { let _ = fn_defs.insert(fe.def) }
+    let struct_defs = Set.new<u32>()
+    for s in m.structs { let _ = struct_defs.insert(s.def) }
+    let existing_enums = Set.new<u32>()
+    for e in m.enums { let _ = existing_enums.insert(e.def) }
+    let cb_seen = Map.new<u32, NominalLayout>()
+    for lu in units {
+        let noms = unit_callback_results(lu.unit, lu.refs)?
+        for nom in noms {
+            let h = layout_id_hash(nominal_layout_id(nom))
+            let def = hashes.index.lookup(h) ?? fail link_stop(LinkStop.BadResult)
+            if fn_defs.contains(def) || struct_defs.contains(def) || existing_enums.contains(def) {
+                fail link_stop(LinkStop.BadResult)
+            }
+            if cb_seen.get_view(def) is Option.Some(prev) {
+                if !nominal_layout_same(prev, nom) { fail link_stop(LinkStop.BadResult) }
+                continue
+            }
+            let dm: Vec<Option<u32>> = []
+            for d in nominal_layout_defs(nom) {
+                let did = hashes.index.lookup(layout_id_hash(d)) ?? fail link_stop(LinkStop.BadResult)
+                if fn_defs.contains(did) { fail link_stop(LinkStop.BadResult) }
+                dm.push(Option.Some(did))
+            }
+            nominal_push_into_module(nom, def, dm, mut m, mut hashes.type_index)?
+            cb_seen.insert(def, nom.clone())
+        }
+    }
+}

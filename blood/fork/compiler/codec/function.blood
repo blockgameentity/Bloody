@@ -1,0 +1,247 @@
+namespace blood.codec;
+
+pub const TAIL_MODE: u8 = 3;
+pub const TAIL_ANNOTATED: u8 = 4;
+/// `@inline` or `@inline(always)` marks the function inline; with `TAIL_COLD` it is forced
+/// `@inline(always)` (resolve refuses `@cold` beside either inline mark, so the pair is free).
+pub const TAIL_INLINE: u8 = 8;
+/// `@cold`, or beside `TAIL_INLINE` the forced `@inline(always)` mark. Both change only the
+/// function's own code, so the interface projection leaves this bit out.
+pub const TAIL_COLD: u8 = 16;
+pub const TAIL_EXPORT: u8 = 32;
+pub const TAIL_INTRINSIC: u8 = 64;
+/// `@target(os = ..)` or `signal_safe: true` on an `@export`/`@c_fn`: one option byte follows
+/// the export name, the OS mask in its low bits (`0` is every OS) and [[EXPORT_SIGNAL_SAFE]] on
+/// top. Only the body and its C entry change, so the interface projection leaves it out, as it
+/// does `@cold`.
+pub const TAIL_TARGET: u8 = 128;
+/// The option byte's bit for `@c_fn("sym", signal_safe: true)`.
+pub const EXPORT_SIGNAL_SAFE: u8 = 128;
+/// The option byte's bit for `@c_fn("sym", trusted_abi: true)`.
+pub const EXPORT_TRUSTED_ABI: u8 = 64;
+/// Optional trailer byte for top-level `@interpolator` functions (distinct from `LANG_TRAILER` = 76).
+pub const INTERPOLATOR_TRAILER: u8 = 73u8;
+/// When `(tail & TAIL_MODE) == TAIL_MODE` (`3`, unused by `OverflowMode`), one extension byte
+/// immediately follows `tail`: low 2 bits hold the real `OverflowMode` (`0..=2`), bit 2 holds
+/// `@inline(never)`, and bit 3 flags a trailing 2-byte LE `target_features` mask. Both are
+/// omitted from the interface projection (only own `stem` changes).
+pub const EXT_INLINE_NEVER: u8 = 4u8;
+pub const EXT_TARGET_FEATURES: u8 = 8u8;
+pub const EXT_KNOWN_MASK: u8 = TAIL_MODE | EXT_INLINE_NEVER | EXT_TARGET_FEATURES;
+
+priv fn read_fn_tail_ext(bs: [u8], mut r: Reader, tail: u8, tail_at: u64) -> (std.meta.OverflowMode, u8, bool, u16) fails { Malformed } {
+    let raw_mode = tail & TAIL_MODE
+    if raw_mode != TAIL_MODE { return (overflow_from_wire(raw_mode.to_u64(), tail_at)?, raw_mode, false, 0u16) }
+    let ext_at = r.at
+    let ext = read_le(bs, mut r, 1)?.to_u8()
+    if (ext & EXT_KNOWN_MASK) != ext { fail Malformed { at: ext_at } }
+    let mode_byte = ext & TAIL_MODE
+    let mode = overflow_from_wire(mode_byte.to_u64(), ext_at)?
+    let inline_never = (ext & EXT_INLINE_NEVER) != 0u8
+    let has_tf = (ext & EXT_TARGET_FEATURES) != 0u8
+    if !inline_never && !has_tf { fail Malformed { at: ext_at } }
+    let target_features: u16 = if has_tf {
+        let tf_at = r.at
+        let v = read_le(bs, mut r, 2)?.to_u16()
+        if v == 0u16 || (v & compiler.TARGET_FEATURE_ALL_MASK) != v { fail Malformed { at: tf_at } }
+        v
+    } else { 0u16 }
+    if inline_never && ((tail & TAIL_INLINE) != 0 || (tail & TAIL_COLD) != 0 || (tail & TAIL_INTRINSIC) != 0) { fail Malformed { at: tail_at } }
+    if target_features != 0u16 && ((tail & TAIL_INLINE) != 0 || (tail & TAIL_INTRINSIC) != 0 || (tail & TAIL_EXPORT) != 0) { fail Malformed { at: tail_at } }
+    (mode, mode_byte, inline_never, target_features)
+}
+
+/// True when `name` is a valid `@intrinsic("...")` identifier: non-empty ASCII `[A-Za-z0-9_]+`.
+/// Rejects NUL, control bytes, quotes, `\`, and `$`, so encoded intrinsic trailers always end in
+/// a non-zero byte (see [[fn_may_have_trailer]]) and remain safe to print verbatim.
+pub fn intrinsic_name_ok(name: str) -> bool {
+    if name.len() == 0 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_') { return false }
+    }
+    true
+}
+
+@derive(Copy)
+pub enum FnSite { Item, Member { start: u64 } }
+
+pub fn read_fn_at(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>, site: FnSite) -> blood.DefFn fails { Unsupported, Malformed } {
+    let ty_base = r.type_params
+    let type_params: Vec<blood.TypeParam> = match site {
+        FnSite.Member { .. } => if read_le_at(bs, r.at, 4)? == 0 { r.at = r.at + 4; [] } else { read_type_params(bs, mut r, mut d, ty_base)? }
+        FnSite.Item => read_type_params(bs, mut r, mut d, 0)?
+    }
+    let budget = read_budget(bs, mut r, true)?
+    let todo = read_task_id(bs, mut r)?
+    let params = read_params_with(bs, mut r, mut d, site is FnSite.Item)?
+    let n = params.len()
+    let ret = read_type(bs, mut r, mut d)?
+    let from_clause = read_from_clause(bs, mut r, n)?
+    let errors = read_ref_set(bs, mut r, mut d)?
+    let services = read_ref_set(bs, mut r, mut d)?
+    let base = r.locals
+    r.params = if base == 0 { n } else { 0 }
+    r.locals = base + n
+    r.in_iface = false
+    let n_pre = compound_count(bs, mut r)?
+    let pre: Vec<std.meta.Expr> = if n_pre == 0 { [] } else { Vec.with_capacity<std.meta.Expr>(wire_cap(n_pre)) }
+    for _i: u64 in 0..n_pre { pre.push(read_expr(bs, mut r, mut d)?) }
+    let n_post = compound_count(bs, mut r)?
+    let post: Vec<std.meta.Expr> = if n_post == 0 { [] } else { Vec.with_capacity<std.meta.Expr>(wire_cap(n_post)) }
+    for _i: u64 in 0..n_post { r.locals = base + n + 1; post.push(read_expr(bs, mut r, mut d)?) }
+    r.locals = base + n
+    let end = r.at
+    let body = read_expr(bs, mut r, mut d)?
+    let tail_at = r.at
+    let tail = read_le(bs, mut r, 1)?.to_u8()
+    let (mode, mode_byte, inline_never, target_features) = read_fn_tail_ext(bs, mut r, tail, tail_at)?
+    if (tail & TAIL_TARGET) != 0 && (tail & TAIL_EXPORT) == 0 { fail Malformed { at: tail_at } }
+    let inline_marked = (tail & TAIL_INLINE) != 0
+    let inline_always = inline_marked && (tail & TAIL_COLD) != 0
+    let cold = !inline_marked && (tail & TAIL_COLD) != 0
+    // Resolve refuses `@cold` on an `@intrinsic`, so no definition it wrote carries the pair.
+    if cold && (tail & TAIL_INTRINSIC) != 0 { fail Malformed { at: tail_at } }
+    if (tail & TAIL_ANNOTATED) != 0 {
+        let any = false
+        for i: u64 in 0..n {
+            let attrs = read_attrs(bs, mut r, mut d)?
+            any = any || attrs.len() != 0
+            params[i] = blood.Param { binder: params[i].binder, attrs, default: params[i].default }
+        }
+        if !any { fail Malformed { at: r.at } }
+    }
+    let allow_defaults = site is FnSite.Item && (tail & TAIL_INTRINSIC) == 0
+    if !params_defaults_ok(d, params, allow_defaults, false) { fail Malformed { at: tail_at } }
+    let export_name: Option<str> = if (tail & TAIL_EXPORT) != 0 {
+        let exp_at = r.at
+        let ename = item_text(bs, mut r)?
+        if !blood.export_name_ok(ename) { fail Malformed { at: exp_at } }
+        Option<str>.Some { value: ename }
+    } else { Option<str>.None }
+    let (target_mask, signal_safe, trusted_abi): (u8, bool, bool) = if (tail & TAIL_TARGET) != 0 {
+        let opt_at = r.at
+        let opt = read_le(bs, mut r, 1)?.to_u8()
+        let safe = (opt & EXPORT_SIGNAL_SAFE) != 0
+        let trusted = (opt & EXPORT_TRUSTED_ABI) != 0
+        let mask = opt & (EXPORT_TRUSTED_ABI - 1u8)
+        if (mask == 0u8 && !safe && !trusted) || mask > blood.TARGET_OS_MASK { fail Malformed { at: opt_at } }
+        (if mask == 0u8 { 255u8 } else { mask }, safe, trusted)
+    } else { (255u8, false, false) }
+    let intrinsic: Option<str> = if (tail & TAIL_INTRINSIC) != 0 {
+        let int_at = r.at
+        let iname = item_text(bs, mut r)?
+        if !intrinsic_name_ok(iname) { fail Malformed { at: int_at } }
+        Option<str>.Some { value: iname }
+    } else { Option<str>.None }
+    let interpolator = site is FnSite.Item && r.at < bs.len && bs[r.at] == INTERPOLATOR_TRAILER
+    if interpolator {
+        if (tail & TAIL_INTRINSIC) != 0 { fail Malformed { at: r.at } }
+        r.at = r.at + 1
+    }
+    let iface_start = match site { FnSite.Member { start } => start, FnSite.Item => 0 }
+    if end > iface_start { iface.reserve((end - iface_start) + 6) }
+    project_span(bs, r.projected, r.uses, iface_start, end, mut iface)?
+    iface.push(mode_byte | (tail & (TAIL_INLINE | TAIL_EXPORT)))
+    put_intrinsic_suffix(intrinsic, mut iface)
+    if export_name is Option.Some { value } { put_str(mut iface, value) }
+    if interpolator { iface.push(INTERPOLATOR_TRAILER) }
+    r.locals = base; r.in_iface = true
+    if site is FnSite.Member { r.type_params = ty_base }
+    blood.DefFn { type_params, budget, todo, params, ret, from_clause, errors, services, pre, post, body, overflow: mode, always_inline: inline_always, inline_hint: inline_marked && !inline_always, cold, inline_never, export_name, intrinsic, target_mask, signal_safe, trusted_abi, interpolator, target_features }
+}
+
+@inline
+pub fn put_intrinsic_suffix(intrinsic: Option<str>, mut iface: Vec<u8>) { put_str(mut iface, intrinsic ?? "") }
+
+pub fn put_fn_at(d: blood.Def, f: blood.DefFn, mut out: Vec<u8>, base: u64) fails { Unsupported, Malformed } {
+    let type_param_count = if !(d.kind is blood.DefKind.Fn) { def_type_params(d) + f.type_params.len() } else { def_type_params(d) }
+    out.push(0)
+    put_type_params_with(d, type_param_count, f.type_params, mut out)?
+    put_budget(mut out, f.budget, true)?
+    put_task_id(mut out, f.todo)?
+    let allow_defaults = d.kind is blood.DefKind.Fn && f.intrinsic is Option.None && base == 0
+    let annotated = put_params_plain(d, type_param_count, f.params, allow_defaults, mut out)?
+    put_type_with(d, type_param_count, f.ret, mut out)?
+    put_from_clause(f.from_clause, f.params.len(), mut out)?
+    put_ref_set(d, f.errors, mut out)?
+    put_ref_set(d, f.services, mut out)?
+    let n = f.params.len()
+    let p: u64 = if base == 0 { n } else { 0 }
+    nominal_put_count(mut out, f.pre.len())?
+    for e in f.pre { stack_put_expr(d, e, mut out, p, base + n, ExprFrame { depth: 0 }, type_param_count)? }
+    nominal_put_count(mut out, f.post.len())?
+    for e in f.post { stack_put_expr(d, e, mut out, p, base + n + 1, ExprFrame { depth: 0 }, type_param_count)? }
+    stack_put_expr(d, f.body, mut out, p, base + n, ExprFrame { depth: 0 }, type_param_count)?
+    let export_flag: u8 = if f.export_name is Option.Some { value } {
+        if !blood.export_name_ok(value) { fail Malformed { at: out.len() } }
+        TAIL_EXPORT
+    } else { 0 }
+    let intrinsic_flag: u8 = if f.intrinsic is Option.Some { value } {
+        if !intrinsic_name_ok(value) { fail Malformed { at: out.len() } }
+        TAIL_INTRINSIC
+    } else { 0 }
+    if (f.always_inline && f.inline_hint) || (f.cold && (f.always_inline || f.inline_hint || f.intrinsic is Option.Some)) { fail Malformed { at: out.len() } }
+    if f.inline_never && (f.always_inline || f.inline_hint || f.cold || f.intrinsic is Option.Some) { fail Malformed { at: out.len() } }
+    if f.target_features != 0u16 {
+        if (f.target_features & compiler.TARGET_FEATURE_ALL_MASK) != f.target_features { fail Malformed { at: out.len() } }
+        if f.always_inline || f.inline_hint || f.intrinsic is Option.Some || f.export_name is Option.Some { fail Malformed { at: out.len() } }
+    }
+    let target_flag: u8 = if f.target_mask != 255u8 || f.signal_safe || f.trusted_abi {
+        if f.export_name is Option.None || f.target_mask == 0u8 || (f.target_mask != 255u8 && f.target_mask > blood.TARGET_OS_MASK) { fail Malformed { at: out.len() } }
+        TAIL_TARGET
+    } else { 0 }
+    let mode: u8 = WireOrdinal_for_overflow_tag(f.overflow).to_u8()
+    let inline_flag: u8 = if f.always_inline || f.inline_hint { TAIL_INLINE } else { 0 }
+    let cold_flag: u8 = if f.cold || f.always_inline { TAIL_COLD } else { 0 }
+    let has_ext = f.inline_never || f.target_features != 0u16
+    let tail_mode: u8 = if has_ext { TAIL_MODE } else { mode }
+    out.push(tail_mode | inline_flag | cold_flag | (if annotated { TAIL_ANNOTATED } else { 0 }) | export_flag | intrinsic_flag | target_flag)
+    if has_ext {
+        out.push(mode | (if f.inline_never { EXT_INLINE_NEVER } else { 0u8 }) | (if f.target_features != 0u16 { EXT_TARGET_FEATURES } else { 0u8 }))
+        if f.target_features != 0u16 {
+            out.push((f.target_features & 0xFFu16).to_u8())
+            out.push((f.target_features >> 8u16).to_u8())
+        }
+    }
+    if annotated { for pm in f.params { put_attrs(d, pm.attrs, mut out)? } }
+    if f.export_name is Option.Some { value } { put_item_text(value, mut out)? }
+    if target_flag != 0 { out.push((if f.target_mask == 255u8 { 0u8 } else { f.target_mask }) | (if f.signal_safe { EXPORT_SIGNAL_SAFE } else { 0u8 }) | (if f.trusted_abi { EXPORT_TRUSTED_ABI } else { 0u8 })) }
+    if f.intrinsic is Option.Some { value } { put_item_text(value, mut out)? }
+    if f.interpolator {
+        if !(d.kind is blood.DefKind.Fn) || f.intrinsic is Option.Some { fail Malformed { at: out.len() } }
+        out.push(INTERPOLATOR_TRAILER)
+    }
+}
+
+/// Conservative over-approximation of whether a valid `DefTag.Fn` canonical byte slice
+/// (`encode_into` / `SlotForm.canon`) carries a post-`annotated` trailer: `export_name`,
+/// `target_flag`, `intrinsic`, `interpolator`, or `LANG_TRAILER`. All five end in a non-zero
+/// byte (via `export_name_ok`, non-zero target option byte, [[intrinsic_name_ok]],
+/// `INTERPOLATOR_TRAILER`, and `lang_item_known`), whereas a plain function ends in `tail == 0`.
+/// May also return `true` for other non-zero tail bytes (`@inline`, `@cold`, non-default
+/// overflow). Guarantees no false negatives only for those five trailers; must not be used to
+/// detect `target_features` or `annotated`, which can end in `0x00`. Returns `false` on an
+/// empty slice, so callers that must fail closed should reject `canon.len() == 0` first.
+pub fn fn_may_have_trailer(canon: [u8]) -> bool {
+    canon.len() != 0 && canon[canon.len() - 1] != 0
+}
+
+priv fn task_id_ok(id: str) -> bool {
+    id.len >= 2 && id.len <= 11 && id.byte(0) == 'b' && for i: u64 in 1..id.len { if !std.text.is_ascii_digit(id.byte(i)) { break false } } else { true }
+}
+
+pub fn read_task_id(bs: [u8], mut r: Reader) -> Option<str> fails { Malformed } {
+    if !nominal_flag(bs, mut r)? { return Option.None }
+    let at = r.at
+    let id = item_text(bs, mut r)?
+    if !task_id_ok(id) { fail Malformed { at } }
+    Option.Some { value: id }
+}
+
+pub fn put_task_id(mut out: Vec<u8>, todo: Option<str>) fails { Malformed } {
+    if todo is Option.Some { value } {
+        if !task_id_ok(value) { fail Malformed { at: out.len() } }
+        out.push(1); put_item_text(value, mut out)?
+    } else { out.push(0) }
+}

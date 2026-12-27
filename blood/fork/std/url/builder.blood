@@ -1,0 +1,802 @@
+/// Context-aware `Builder`, zone state machine, and `ToPart` implementations.
+namespace std;
+
+@derive(Copy, Eq)
+priv enum UrlZone {
+    Start,
+    AfterSlash,
+    Scheme,
+    AfterColon,
+    AfterColonSlash,
+    Authority,
+    Port,
+    Path,
+    QueryKey,
+    QueryValue,
+    Fragment,
+}
+
+@derive(Copy)
+priv struct UrlScanState {
+    zone: UrlZone,
+    host_start: u64,
+    auth_pct_checked: u64,
+    host_has_val: bool,
+    auth_has_pct: bool,
+    seen_at: bool,
+    in_bracket: bool,
+    bracket_closed: bool,
+    port_acc: u64,
+    port_has_digit: bool,
+    port_has_val: bool,
+    seg_start: u64,
+    seg_has_val: bool,
+    hole_ready: bool,
+}
+
+priv const URL_SSO_MAX: u64 = 23u64
+priv const URL_HOLE_HINT: u64 = 16u64
+priv const URL_HINT_CAP: u64 = 4_096u64
+priv const URL_MAX_STATIC_HINT: u64 = 65_536u64
+priv const URL_PORT_MAX: u64 = 65_535u64
+priv const URL_BLOCKED_SCHEMES: [str; 3] = ["javascript", "vbscript", "data"]
+
+/// Incremental, context-aware URL builder backing the Tier 1 tagged-string protocol
+/// (`std.url.begin` / `lit` / `val` / `finish`).
+///
+/// Tracks the active RFC 3986 zone across static `lit` chunks so interpolated `val` holes are
+/// validated or encoded for their exact position (host/IPv6 validation in the authority, decimal
+/// `0..=65535` validation in the port, `encode_component` in paths and fragments, `encode_form` in
+/// query keys and values, and rejection before the authority/path begins). Static userinfo with a
+/// password (`user:password@host`) is rejected because `:` in the authority enters `Port`. The
+/// first [[std.Malformed]] error is latched on the builder so subsequent `lit` and `val` calls
+/// become no-ops, and `finish` consumes the builder to return the finished `str` or that error.
+pub struct std.url.Builder {
+    priv inline: str,
+    priv heap: buf<u8>,
+    priv heap_len: u64,
+    priv is_heap: bool,
+    priv st: UrlScanState,
+    priv err: Option<std.Malformed>,
+}
+
+/// Formats `Self` into an active [[std.url.Builder]] using its current zone rules.
+///
+/// Implemented for `str`, `bool`, `u8`–`u64`, `i8`–`i64`, and [[std.url.Url]]. `Option<T>` is
+/// intentionally omitted because a hole cannot rewrite surrounding delimiters such as `&k=`.
+/// [[std.url.Builder.val]] prepares the active hole once before invoking `write_url_part`,
+/// while direct calls through `write_url_part` or `push_*_part` prepare the hole when standalone.
+pub trait std.url.ToPart {
+    fn write_url_part(v: Self, mut b: std.url.Builder)
+}
+
+/// Computes the initial heap capacity for `std.url.begin`, returning `0` while `static_bytes` fits
+/// inline (<= 23 bytes) and clamping hints with checked arithmetic so huge values never wrap or trap.
+@inline(always)
+priv fn url_begin_capacity(holes: u64, static_bytes: u64) -> u64 {
+    if static_bytes <= URL_SSO_MAX { return 0u64 }
+    let base: u64 = if static_bytes > URL_MAX_STATIC_HINT { URL_MAX_STATIC_HINT } else { static_bytes }
+    let raw_hint: u64 = std.u64.checked_mul(holes, URL_HOLE_HINT) ?? URL_HINT_CAP
+    let hint: u64 = if raw_hint > URL_HINT_CAP { URL_HINT_CAP } else { raw_hint }
+    std.u64.checked_add(base, hint) ?? base
+}
+
+priv fn url_checked_add(a: u64, b: u64, at: u64) -> u64 fails { std.Malformed } {
+    try { std.u64.checked_add(a, b)? } catch { std.Overflow {} => fail std.Malformed { at } }
+}
+
+priv fn url_checked_expand(len: u64, extra: u64, at: u64) -> u64 fails { std.Malformed } {
+    let doubled: u64 = url_checked_add(extra, extra, at)?
+    url_checked_add(len, doubled, at)?
+}
+
+@inline(always)
+priv fn std.url.Builder.buf_len(b: std.url.Builder) -> u64 {
+    if b.is_heap { b.heap_len } else { b.inline.len() }
+}
+
+@cold
+priv fn std.url.Builder.heap_grow(mut b: std.url.Builder, want: u64) {
+    let cap: u64 = b.heap.len()
+    let c: u64 = if cap == 0u64 { 16u64 } else { cap }
+    while c < want {
+        if c > 9223372036854775807u64 { c = want; break }
+        c = c * 2u64
+    }
+    grow_u8(mut b.heap, b.heap_len, c)
+}
+
+@inline(always)
+priv fn std.url.Builder.heap_ensure(mut b: std.url.Builder, total: u64) {
+    if total > b.heap.len() { b.heap_grow(total) }
+}
+
+/// Promotes an inline SSO buffer to a single `buf<u8>` allocation sized for `total` bytes.
+/// Avoids `std.text.with_capacity`/`reserve` so `Builder` stays deterministic and `TestTier.Pure`.
+@cold
+priv fn std.url.Builder.spill_to_heap(mut b: std.url.Builder, total: u64) {
+    let data: buf<u8> = std.buf.new<u8>()
+    grow_u8(mut data, 0u64, total)
+    let ilen: u64 = b.inline.len()
+    if ilen > 0u64 { data.copy_from_str(0u64, b.inline, 0u64, ilen); b.inline = "" }
+    b.heap = move data; b.heap_len = ilen; b.is_heap = true
+}
+
+@inline(always)
+priv fn std.url.Builder.push_raw(mut b: std.url.Builder, s: str, total: u64) {
+    let n: u64 = s.len()
+    if n == 0u64 { return }
+    if b.is_heap {
+        b.heap_ensure(total); b.heap.copy_from_str(b.heap_len, s, 0u64, n); b.heap_len = total
+    } else if total <= URL_SSO_MAX {
+        b.inline.push(s)
+    } else {
+        b.spill_to_heap(total); b.heap.copy_from_str(b.heap_len, s, 0u64, n); b.heap_len = total
+    }
+}
+
+@inline(always)
+priv fn std.url.Builder.push_raw_bytes(mut b: std.url.Builder, xs: [u8], total: u64) {
+    let n: u64 = xs.len
+    if n == 0u64 { return }
+    if b.is_heap {
+        b.heap_ensure(total); b.heap.copy_from_slice(b.heap_len, xs, 0u64, n); b.heap_len = total
+    } else if total <= URL_SSO_MAX {
+        b.inline.push(raw_str_view(xs))
+    } else {
+        b.spill_to_heap(total); b.heap.copy_from_slice(b.heap_len, xs, 0u64, n); b.heap_len = total
+    }
+}
+
+/// Appends `x` encoded for `set` directly into `b`'s backing buffer with zero staging allocation.
+@overflow(wrap)
+priv fn std.url.Builder.push_encoded(
+    mut b: std.url.Builder,
+    x: str,
+    set: std.enc.PercentSet,
+) fails { std.Malformed } {
+    let xb: [u8] = x
+    let n = xb.len()
+    if n == 0 { return }
+    let at = b.buf_len()
+    let first = percent_find_stop(xb, set)
+    if first == n {
+        let total = url_checked_add(at, n, at)?
+        b.push_raw(x, total)
+        return
+    }
+    let extra = percent_count_escaped_from(xb, first, set)
+    let enc_len = url_checked_expand(n, extra, at)?
+    let total = url_checked_add(at, enc_len, at)?
+    if !b.is_heap && total <= URL_SSO_MAX {
+        let tmp = [0u8; 28]
+        let w = percent_encode_at(xb, first, set, mut tmp, 0)
+        b.inline.push(raw_str_view(tmp[0..w]))
+        return
+    }
+    if !b.is_heap {
+        b.spill_to_heap(url_checked_add(total, 4, at) ?? total)
+    } else if total > b.heap.len() {
+        b.heap_grow(url_checked_add(total, 4, at) ?? total)
+    }
+    let cap = b.heap.len()
+    let w = {
+        let dst = b.heap.slice_u8_mut(0, cap)
+        percent_encode_at(xb, first, set, mut dst, at)
+    }
+    b.heap_len = w
+}
+
+priv fn url_is_blocked_scheme(bs: [u8], end: u64) -> bool {
+    if end != 4u64 && end != 8u64 && end != 10u64 { return false }
+    for k in 0u64..URL_BLOCKED_SCHEMES.len() {
+        let target: [u8] = URL_BLOCKED_SCHEMES[k]
+        if target.len() == end {
+            let matched: bool = for i in 0u64..end {
+                if std.text.ascii_lower(bs[i]) != target[i] {
+                    break false
+                }
+            } else { true }
+            if matched { return true }
+        }
+    }
+    false
+}
+
+priv fn url_dot_atom_len(bs: [u8], pos: u64, end: u64) -> u64 {
+    if pos >= end { return 0u64 }
+    if bs[pos] == '.' { return 1u64 }
+    if end - pos >= 3u64 && bs[pos] == '%' && bs[pos + 1u64] == '2' && std.text.ascii_lower(bs[pos + 2u64]) == 'e' {
+        return 3u64
+    }
+    0u64
+}
+
+priv fn url_check_seg(bs: [u8], seg_start: u64, seg_end: u64, seg_has_val: bool) fails { std.Malformed } {
+    if !seg_has_val { return }
+    let len: u64 = seg_end - seg_start
+    if len == 0u64 || len > 6u64 { return }
+    let first: u64 = url_dot_atom_len(bs, seg_start, seg_end)
+    if first == 0u64 { return }
+    let mid: u64 = seg_start + first
+    if mid == seg_end { fail std.Malformed { at: seg_start } }
+    let second: u64 = url_dot_atom_len(bs, mid, seg_end)
+    if second > 0u64 && mid + second == seg_end {
+        fail std.Malformed { at: seg_start }
+    }
+}
+
+/// Validates percent-escapes in an RFC 3986 userinfo (`is_host == false`) or unbracketed reg-name
+/// host (`is_host == true`) slice `bs[start..end]`, matching `parse_authority_inner`.
+/// Returns the byte offset of a trailing decoded `0xC2` (possible start of a split C1 escape),
+/// or `end` when the slice does not end in a decoded `0xC2`.
+@overflow(wrap)
+priv fn url_check_authority_pct(bs: [u8], start: u64, end: u64, is_host: bool) -> u64 fails { std.Malformed } {
+    let i: u64 = start
+    let c2_at: u64 = end
+    while i < end {
+        let b: u8 = bs[i]
+        let next_i: u64 = i + 1u64
+        let decoded: u8 = b
+        if b == '%' {
+            let (dec, _) = scan_pct_byte(bs, i, end)?
+            if is_host && is_forbidden_host_decoded(dec) { fail std.Malformed { at: i } }
+            next_i = i + 3u64
+            decoded = dec
+        }
+        if is_host {
+            if c2_at < end && decoded >= 0x80u8 && decoded <= 0x9fu8 {
+                fail std.Malformed { at: c2_at }
+            }
+            c2_at = if decoded == 0xc2u8 { i } else { end }
+        }
+        i = next_i
+    }
+    c2_at
+}
+
+@cold
+priv fn url_fail_authority_at(bs: [u8], st: UrlScanState, pos: u64, end: u64) fails { std.Malformed } {
+    if st.zone == .Authority && st.auth_has_pct && !st.in_bracket && !st.bracket_closed {
+        let is_host: bool = st.seen_at || st.host_has_val
+        if !is_host {
+            is_host = true
+            for k in pos..end {
+                let c: u8 = bs[k]
+                if c == '@' { is_host = false; break }
+                if c == '/' || c == '?' || c == '#' { break }
+            }
+        }
+        let _ = url_check_authority_pct(bs, st.auth_pct_checked, pos, is_host)?
+    }
+    fail std.Malformed { at: pos }
+}
+
+@inline(always)
+priv fn url_enter_authority(mut st: UrlScanState, host_start: u64) {
+    st.zone = .Authority
+    st.host_start = host_start
+    st.auth_pct_checked = host_start
+    st.host_has_val = false
+    st.auth_has_pct = false
+    st.seen_at = false
+    st.in_bracket = false
+    st.bracket_closed = false
+}
+
+@inline(always)
+priv fn url_enter_port(mut st: UrlScanState) {
+    st.zone = .Port
+    st.port_acc = 0u64
+    st.port_has_digit = false
+    st.port_has_val = false
+}
+
+@inline(always)
+priv fn url_enter_delim(mut st: UrlScanState, c: u8, pos: u64) {
+    if c == '/' { url_enter_path(mut st, pos + 1u64) }
+    else if c == '?' { st.zone = .QueryKey }
+    else { st.zone = .Fragment }
+}
+
+@inline(always)
+priv fn url_check_auth_pct_if(bs: [u8], st: UrlScanState, pos: u64) fails { std.Malformed } {
+    if st.auth_has_pct && !st.bracket_closed {
+        let _ = url_check_authority_pct(bs, st.auth_pct_checked, pos, true)?
+    }
+}
+
+/// SIMD scan for the first byte in `bs[from..end]` outside `URL_LUT_LIT_SAFE` or equal to `s1`/`s2`.
+@inline(always)
+@overflow(wrap)
+priv fn url_scan_lit_fast(bs: [u8], from: u64, end: u64, s1: u8, s2: u8) -> u64 requires from <= end && end <= bs.len {
+    let i: u64 = from
+    if end - i >= 32u64 {
+        let c33: simd<u8, 32> = std.simd.u8x32.splat(33u8)
+        while end - i >= 32u64 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(bs, i)
+            let m: u32 = (((v - c33) >= 94u8) | (v == '\\') | (v == s1) | (v == s2)).bitmask()
+            if m != 0u32 { return i + m.trailing_zeros().to_u64() }
+            i += 32u64
+        }
+        if i < end {
+            let j: u64 = end - 32u64; let v: simd<u8, 32> = std.simd.u8x32.load(bs, j)
+            let m: u32 = (((v - c33) >= 94u8) | (v == '\\') | (v == s1) | (v == s2)).bitmask() >> (i - j).to_u32()
+            if m != 0u32 { return i + m.trailing_zeros().to_u64() }
+        }
+        return end
+    }
+    if end - i >= 16u64 {
+        let c33: simd<u8, 16> = std.simd.u8x16.splat(33u8)
+        let v: simd<u8, 16> = std.simd.u8x16.load(bs, i)
+        let m: u32 = (((v - c33) >= 94u8) | (v == '\\') | (v == s1) | (v == s2)).bitmask()
+        if m != 0u32 { return i + m.trailing_zeros().to_u64() }
+        i += 16u64
+        if i < end {
+            let j: u64 = end - 16u64; let v2: simd<u8, 16> = std.simd.u8x16.load(bs, j)
+            let m2: u32 = (((v2 - c33) >= 94u8) | (v2 == '\\') | (v2 == s1) | (v2 == s2)).bitmask() >> (i - j).to_u32()
+            if m2 != 0u32 { return i + m2.trailing_zeros().to_u64() }
+        }
+        return end
+    }
+    while i < end {
+        let nc: u8 = bs[i]
+        if (URL_LUT[nc.to_u64()] & URL_LUT_LIT_SAFE) == 0u8 || nc == s1 || nc == s2 { return i }
+        i += 1u64
+    }
+    end
+}
+@inline(always)
+priv fn url_enter_path(mut st: UrlScanState, seg_start: u64) {
+    st.zone = .Path
+    st.seg_start = seg_start
+    st.seg_has_val = false
+}
+
+@overflow(wrap)
+priv fn scan_url_lit_bytes(bs: [u8], base: u64, end: u64, mut st: UrlScanState) fails { std.Malformed } {
+    let pos: u64 = base
+    if st.zone is .Start && end - pos >= 8u64 {
+        let w0: u64 = std.bytes.load_u64_le(bs, pos)
+        if w0 == 0x2f2f_3a73_7074_7468u64 {
+            pos += 8u64; url_enter_authority(mut st, pos)
+        } else if (w0 & 0x00ff_ffff_ffff_ffffu64) == 0x002f_2f3a_7074_7468u64 {
+            pos += 7u64; url_enter_authority(mut st, pos)
+        }
+    }
+    while pos < end {
+        let c: u8 = bs[pos]
+        if c <= ' ' || c == 127u8 || c == '\\' {
+            url_fail_authority_at(bs, st, pos, end)?
+        }
+        if c == 0xc2u8 && pos + 1u64 < end {
+            let c2: u8 = bs[pos + 1u64]
+            if c2 >= 0x80u8 && c2 <= 0x9fu8 {
+                url_fail_authority_at(bs, st, pos, end)?
+            }
+        }
+        match st.zone {
+            .Start => {
+                if c == '/' { st.zone = .AfterSlash }
+                else if c == '?' || c == '#' { url_enter_delim(mut st, c, pos) }
+                else if c == '.' { url_enter_path(mut st, pos) }
+                else if std.text.is_ascii_alpha(c) { st.zone = .Scheme }
+                else { fail std.Malformed { at: pos } }
+            },
+            .AfterSlash | .AfterColonSlash => {
+                if c == '/' { url_enter_authority(mut st, pos + 1u64) }
+                else if c == '?' || c == '#' { url_enter_delim(mut st, c, pos) }
+                else { url_enter_path(mut st, pos) }
+            },
+            .Scheme => {
+                if c == ':' {
+                    if url_is_blocked_scheme(bs, pos) { fail std.Malformed { at: 0u64 } }
+                    st.zone = .AfterColon
+                } else if c == '/' || c == '?' || c == '#' {
+                    url_enter_delim(mut st, c, pos)
+                } else if !(std.text.is_ascii_alnum(c) || c == '+' || c == '-' || c == '.') {
+                    fail std.Malformed { at: pos }
+                }
+            },
+            .AfterColon => {
+                if c == '/' { st.zone = .AfterColonSlash }
+                else if c == '?' || c == '#' { url_enter_delim(mut st, c, pos) }
+                else { url_enter_path(mut st, pos) }
+            },
+            .Authority => {
+                if st.in_bracket {
+                    if c == ']' {
+                        let _ = scan_bracket_host(bs, st.host_start, pos + 1u64)?
+                        st.in_bracket = false
+                        st.bracket_closed = true
+                    } else if c == '/' || c == '?' || c == '#' || c == '[' {
+                        fail std.Malformed { at: st.host_start }
+                    }
+                } else if c == '/' || c == '?' || c == '#' {
+                    if (st.host_has_val || st.seen_at) && pos == st.host_start { fail std.Malformed { at: st.host_start } }
+                    url_check_auth_pct_if(bs, st, pos)?
+                    url_enter_delim(mut st, c, pos)
+                } else if c == ':' {
+                    if pos == st.host_start { fail std.Malformed { at: st.host_start } }
+                    url_check_auth_pct_if(bs, st, pos)?
+                    url_enter_port(mut st)
+                } else if c == '@' {
+                    if st.seen_at || st.host_has_val || st.bracket_closed { url_fail_authority_at(bs, st, pos, end)? }
+                    if st.auth_has_pct {
+                        let _ = url_check_authority_pct(bs, st.host_start, pos, false)?
+                    }
+                    st.seen_at = true
+                    st.host_start = pos + 1u64
+                    st.auth_pct_checked = pos + 1u64
+                    st.auth_has_pct = false
+                } else if st.bracket_closed {
+                    fail std.Malformed { at: pos }
+                } else if c == '[' {
+                    if pos != st.host_start { url_fail_authority_at(bs, st, pos, end)? }
+                    st.in_bracket = true
+                } else if c == ']' {
+                    url_fail_authority_at(bs, st, pos, end)?
+                } else if c == '%' {
+                    st.auth_has_pct = true
+                } else if !is_ipvfuture_byte(c) && c < 128u8 {
+                    url_fail_authority_at(bs, st, pos, end)?
+                } else {
+                    if pos + 1u64 < end { pos = url_scan_host_asc(bs, pos + 1u64, end, false) - 1u64 }
+                }
+            },
+            .Port => {
+                if c == '/' || c == '?' || c == '#' {
+                    if st.port_has_val && !st.port_has_digit { fail std.Malformed { at: pos } }
+                    url_enter_delim(mut st, c, pos)
+                } else if std.text.is_ascii_digit(c) {
+                    st.port_acc = st.port_acc * 10u64 + (c - '0').to_u64()
+                    if st.port_acc > URL_PORT_MAX { fail std.Malformed { at: pos } }
+                    st.port_has_digit = true
+                } else {
+                    fail std.Malformed { at: pos }
+                }
+            },
+            .Path => {
+                if c == '/' || c == '?' || c == '#' {
+                    url_check_seg(bs, st.seg_start, pos, st.seg_has_val)?
+                    // Prevent an empty interpolated segment right after a leading `/` (`/$seg/x`)
+                    // from collapsing into a protocol-relative `//x` authority prefix.
+                    if c == '/' && st.seg_has_val && st.seg_start == 1u64 && pos == 1u64 {
+                        fail std.Malformed { at: 1u64 }
+                    }
+                    url_enter_delim(mut st, c, pos)
+                } else if !st.seg_has_val {
+                    let next: u64 = url_scan_lit_fast(bs, pos + 1u64, end, '?', '#')
+                    if next > pos + 1u64 && (next == end || bs[next] >= 128u8) {
+                        let k: u64 = next; while k > pos + 1u64 && bs[k - 1u64] != '/' { k -= 1u64 }
+                        if k > pos + 1u64 { st.seg_start = k }
+                    }
+                    pos = next - 1u64
+                } else {
+                    while pos + 1u64 < end {
+                        let nc: u8 = bs[pos + 1u64]
+                        if (URL_LUT[nc.to_u64()] & URL_LUT_LIT_SAFE) == 0u8 || nc == '/' || nc == '?' || nc == '#' { break }
+                        pos += 1u64
+                    }
+                }
+            },
+            .QueryKey => {
+                if c == '=' { st.zone = .QueryValue } else if c == '#' { st.zone = .Fragment } else if pos + 1u64 < end { pos = url_scan_lit_fast(bs, pos + 1u64, end, '=', '#') - 1u64 }
+            },
+            .QueryValue => {
+                if c == '&' { st.zone = .QueryKey } else if c == '#' { st.zone = .Fragment } else if pos + 1u64 < end { pos = url_scan_lit_fast(bs, pos + 1u64, end, '&', '#') - 1u64 }
+            },
+            .Fragment => {
+                if pos + 1u64 < end { pos = url_scan_lit_fast(bs, pos + 1u64, end, '\\', '\\') - 1u64 }
+            },
+        }
+        pos += 1u64
+    }
+}
+
+@inline
+priv fn std.url.Builder.scan_lit(mut b: std.url.Builder, s: str) fails { std.Malformed } {
+    let base: u64 = b.buf_len()
+    let end: u64 = url_checked_add(base, s.len(), base)?
+    let st: UrlScanState = b.st
+    b.push_raw(s, end)
+    if b.is_heap {
+        let bs: [u8] = b.heap.slice_u8(0u64, b.heap_len)
+        scan_url_lit_bytes(bs, base, end, mut st)?
+    } else {
+        let bs: [u8] = b.inline
+        scan_url_lit_bytes(bs, base, end, mut st)?
+    }
+    b.st = st
+}
+
+@overflow(wrap)
+priv fn std.url.Builder.write_authority(mut b: std.url.Builder, s: str) fails { std.Malformed } {
+    let sb: [u8] = s
+    let n: u64 = sb.len()
+    if n == 0u64 { return }
+    let at: u64 = b.buf_len()
+    let total: u64 = url_checked_add(at, n, at)?
+    if sb[0u64] == '[' {
+        if at != b.st.host_start || n < 3u64 || sb[n - 1u64] != ']' { fail std.Malformed { at } }
+        try {
+            let (end, _) = scan_bracket_host(sb, 0u64, n)?
+            if end != n { fail std.Malformed { at: end } }
+        } catch {
+            std.Malformed { at: inner } => fail std.Malformed { at: url_checked_add(at, inner, at)? },
+        }
+        b.push_raw(s, total); b.st.bracket_closed = true
+        return
+    }
+    let i: u64 = 0u64
+    if n >= 16u64 {
+        while n - i >= 16u64 {
+            let v: simd<u8, 16> = std.simd.u8x16.load(sb, i)
+            if (!((((v | 32u8) - 'a') < 26u8) | ((v - '0') < 10u8) | (v == '-') | (v == '.'))).bitmask() != 0u32 { break }
+            i += 16u64
+        }
+    }
+    while i < n {
+        let c: u8 = sb[i]
+        if (URL_LUT[c.to_u64()] & URL_LUT_SCHEME) == 0u8 || c == '+' { fail std.Malformed { at: url_checked_add(at, i, at)? } }
+        i += 1u64
+    }
+    b.push_raw(s, total)
+    b.st.auth_has_pct = false
+    b.st.auth_pct_checked = total
+}
+
+@cold
+priv fn std.url.Builder.check_authority_pct(b: std.url.Builder) -> u64 fails { std.Malformed } {
+    let len: u64 = b.buf_len()
+    if !b.st.auth_has_pct || b.st.bracket_closed { return len }
+    if b.is_heap {
+        url_check_authority_pct(b.heap.slice_u8(0u64, b.heap_len), b.st.auth_pct_checked, len, true)?
+    } else {
+        url_check_authority_pct(b.inline, b.st.auth_pct_checked, len, true)?
+    }
+}
+
+@overflow(wrap)
+priv fn std.url.Builder.write_port_bytes(mut b: std.url.Builder, sb: [u8]) fails { std.Malformed } {
+    let n: u64 = sb.len()
+    if n == 0u64 { return }
+    let at: u64 = b.buf_len()
+    let total: u64 = url_checked_add(at, n, at)?
+    let acc: u64 = b.st.port_acc
+    for i in 0u64..n {
+        let d: u8 = sb[i] - '0'
+        if d > 9u8 { fail std.Malformed { at: url_checked_add(at, i, at)? } }
+        acc = acc * 10u64 + d.to_u64()
+        if acc > URL_PORT_MAX { fail std.Malformed { at: url_checked_add(at, i, at)? } }
+    }
+    b.st.port_acc = acc; b.st.port_has_digit = true
+    b.push_raw_bytes(sb, total)
+}
+
+@inline(always)
+priv fn std.url.Builder.prepare_hole(mut b: std.url.Builder) fails { std.Malformed } {
+    match b.st.zone {
+        .Start | .Scheme | .AfterColon | .AfterColonSlash => fail std.Malformed { at: b.buf_len() },
+        .AfterSlash => { b.st.zone = .Path; b.st.seg_start = b.buf_len(); b.st.seg_has_val = true },
+        .Authority => {
+            if b.st.in_bracket || b.st.bracket_closed { fail std.Malformed { at: b.buf_len() } }
+            if b.st.auth_has_pct { let next: u64 = b.check_authority_pct()?; b.st.auth_pct_checked = next; b.st.auth_has_pct = next < b.buf_len() }
+            b.st.host_has_val = true
+        },
+        .Port => { b.st.port_has_val = true },
+        .Path => { b.st.seg_has_val = true },
+        .QueryKey | .QueryValue | .Fragment => {},
+    }
+}
+
+@inline(always)
+priv fn std.url.Builder.ensure_hole(mut b: std.url.Builder) fails { std.Malformed } {
+    if b.st.hole_ready { b.st.hole_ready = false } else { b.prepare_hole()? }
+}
+
+@inline(always)
+priv fn std.url.Builder.write_str_ready(mut b: std.url.Builder, s: str) fails { std.Malformed } {
+    match b.st.zone {
+        .Authority => b.write_authority(s)?,
+        .Port => b.write_port_bytes(s)?,
+        .Path | .Fragment => b.push_encoded(s, .Component)?,
+        .QueryKey | .QueryValue => b.push_encoded(s, .Form)?,
+        .Start | .Scheme | .AfterColon | .AfterColonSlash | .AfterSlash => {},
+    }
+}
+
+@inline(always)
+priv fn std.url.Builder.write_digits_ready(mut b: std.url.Builder, xs: [u8]) fails { std.Malformed } {
+    match b.st.zone {
+        .Port => b.write_port_bytes(xs)?,
+        .Authority | .Path | .Fragment | .QueryKey | .QueryValue => {
+            let at: u64 = b.buf_len()
+            let total: u64 = url_checked_add(at, xs.len, at)?
+            b.push_raw_bytes(xs, total)
+            if b.st.zone == .Authority && xs.len > 0u64 { b.st.auth_has_pct = false; b.st.auth_pct_checked = total }
+        },
+        .Start | .Scheme | .AfterColon | .AfterColonSlash | .AfterSlash => {},
+    }
+}
+
+priv fn std.url.Builder.check_eof(b: std.url.Builder) fails { std.Malformed } {
+    let len: u64 = b.buf_len()
+    match b.st.zone {
+        .Start => fail std.Malformed { at: 0u64 },
+        .Authority => {
+            if b.st.in_bracket || ((b.st.host_has_val || b.st.seen_at) && len == b.st.host_start) {
+                fail std.Malformed { at: b.st.host_start }
+            }
+            if b.st.auth_has_pct && !b.st.bracket_closed { let _ = b.check_authority_pct()? }
+        },
+        .Port => { if b.st.port_has_val && !b.st.port_has_digit { fail std.Malformed { at: len } } },
+        .Path => {
+            if b.is_heap {
+                url_check_seg(b.heap.slice_u8(0u64, b.heap_len), b.st.seg_start, len, b.st.seg_has_val)?
+            } else {
+                url_check_seg(b.inline, b.st.seg_start, len, b.st.seg_has_val)?
+            }
+        },
+        .AfterSlash | .Scheme | .AfterColon | .AfterColonSlash | .QueryKey | .QueryValue | .Fragment => {},
+    }
+}
+
+/// Start building a URL with `holes` interpolated values and `static_bytes` bytes of literal text.
+///
+/// Starts inline (`""`) when `static_bytes <= 23` so short URLs stay stack-resident with zero heap
+/// allocations. Larger hints reserve a single `buf<u8>` buffer using clamped, checked
+/// arithmetic, preserving `TestTier.Pure` and growing in place when dynamic values exceed the hint.
+/// Marked `@interpolator` so callers can write tagged strings directly (for example
+/// `std.url"https://example.com/users/$id"?` or a multiline `std.url"""..."""`).
+@interpolator
+pub fn std.url.begin(holes: u64, static_bytes: u64) -> std.url.Builder {
+    let cap: u64 = url_begin_capacity(holes, static_bytes)
+    let is_heap: bool = cap > 0u64
+    let heap: buf<u8> = std.buf.new<u8>()
+    if is_heap { grow_u8(mut heap, 0u64, cap) }
+    std.url.Builder {
+        inline: "",
+        heap,
+        heap_len: 0u64,
+        is_heap,
+        st: UrlScanState {
+            zone: .Start,
+            host_start: 0u64,
+            auth_pct_checked: 0u64,
+            host_has_val: false,
+            auth_has_pct: false,
+            seen_at: false,
+            in_bracket: false,
+            bracket_closed: false,
+            port_acc: 0u64,
+            port_has_digit: false,
+            port_has_val: false,
+            seg_start: 0u64,
+            seg_has_val: false,
+            hole_ready: false,
+        },
+        err: .None,
+    }
+}
+
+/// Append a literal URL chunk `s`, advancing and validating the active URL zone.
+/// Empty chunks are accepted as a no-op; once an error is latched, subsequent calls are ignored.
+@inline
+pub fn std.url.Builder.lit(mut b: std.url.Builder, s: str) {
+    if b.err is .Some(_) || s.len() == 0u64 { return }
+    b.st.hole_ready = false
+    try {
+        b.scan_lit(s)?
+    } catch {
+        std.Malformed { at } => { b.err = .Some(std.Malformed { at }) },
+    }
+}
+
+/// Append one interpolated value `v` by read convention via its [[std.url.ToPart]] impl.
+/// Validates and records the hole before dispatching so zero-chunk impls preserve zone and
+/// empty-value guards. Ignored once an error is latched on `b`.
+@inline
+pub fn std.url.Builder.val<T: std.url.ToPart>(mut b: std.url.Builder, v: T) {
+    if b.err is .Some(_) { return }
+    try {
+        if !b.st.hole_ready { b.prepare_hole()? }
+        b.st.hole_ready = true
+        std.url.ToPart.write_url_part(v, mut b)
+        b.st.hole_ready = false
+    } catch {
+        std.Malformed { at } => { b.err = .Some(std.Malformed { at }) },
+    }
+}
+
+/// Append an interpolated string slice `s` under `b`'s current zone encoding/validation rules.
+@inline
+pub fn std.url.Builder.push_str_part(mut b: std.url.Builder, s: str) {
+    if b.err is .Some(_) { return }
+    try { b.ensure_hole()?; b.write_str_ready(s)? } catch { std.Malformed { at } => { b.err = .Some(std.Malformed { at }) } }
+}
+
+/// Format unsigned decimal `n` into spare heap capacity (or a stack buffer) and append it under `b`'s current zone rules.
+@inline
+pub fn std.url.Builder.push_u64_part(mut b: std.url.Builder, n: u64) {
+    if b.err is .Some(_) { return }
+    try {
+        b.ensure_hole()?
+        if b.is_heap && b.st.zone != .Port && b.st.zone != .Authority && b.heap.len() - b.heap_len >= 24u64 {
+            let dst: [u8] = b.heap.slice_u8_mut(b.heap_len, b.heap.len())
+            b.heap_len += std.text.write_decimal(mut dst, 0u64, n)
+        } else {
+            let tmp: [u8; 24] = [0u8; 24]
+            let end: u64 = std.text.write_decimal(mut tmp, 0u64, n)
+            b.write_digits_ready(tmp[0u64..end])?
+        }
+    } catch { std.Malformed { at } => { b.err = .Some(std.Malformed { at }) } }
+}
+
+/// Format signed decimal `n` into a stack buffer and append it under `b`'s current zone rules.
+@inline
+pub fn std.url.Builder.push_i64_part(mut b: std.url.Builder, n: i64) {
+    if b.err is .Some(_) { return }
+    try {
+        b.ensure_hole()?
+        let tmp: [u8; 24] = [0u8; 24]
+        let end: u64 = std.text.write_i64(mut tmp, 0u64, n)
+        b.write_digits_ready(tmp[0u64..end])?
+    } catch { std.Malformed { at } => { b.err = .Some(std.Malformed { at }) } }
+}
+
+/// Consume `b` and return the completed URL string without cloning, failing with the first
+/// [[std.Malformed]] encountered (or if the URL is empty or ends in an incomplete segment/host/port).
+pub fn std.url.Builder.finish(move b: std.url.Builder) -> str fails { std.Malformed } {
+    if b.err is .Some(err) { fail err }
+    if b.buf_len() == 0u64 { fail std.Malformed { at: 0u64 } }
+    b.check_eof()?
+    let std.url.Builder { inline, heap, heap_len, is_heap, .. } = move b
+    if is_heap { text_into_str(move heap, heap_len) } else { inline }
+}
+
+impl std.url.ToPart for str {
+    @inline fn write_url_part(v: str, mut b: std.url.Builder) { b.push_str_part(v) }
+}
+
+impl std.url.ToPart for bool {
+    @inline fn write_url_part(v: bool, mut b: std.url.Builder) {
+        b.push_str_part(if v { "true" } else { "false" })
+    }
+}
+
+impl std.url.ToPart for u8 {
+    @inline fn write_url_part(v: u8, mut b: std.url.Builder) { b.push_u64_part(v.to_u64()) }
+}
+
+impl std.url.ToPart for u16 {
+    @inline fn write_url_part(v: u16, mut b: std.url.Builder) { b.push_u64_part(v.to_u64()) }
+}
+
+impl std.url.ToPart for u32 {
+    @inline fn write_url_part(v: u32, mut b: std.url.Builder) { b.push_u64_part(v.to_u64()) }
+}
+
+impl std.url.ToPart for u64 {
+    @inline fn write_url_part(v: u64, mut b: std.url.Builder) { b.push_u64_part(v) }
+}
+
+impl std.url.ToPart for i8 {
+    @inline fn write_url_part(v: i8, mut b: std.url.Builder) { b.push_i64_part(v.to_i64()) }
+}
+
+impl std.url.ToPart for i16 {
+    @inline fn write_url_part(v: i16, mut b: std.url.Builder) { b.push_i64_part(v.to_i64()) }
+}
+
+impl std.url.ToPart for i32 {
+    @inline fn write_url_part(v: i32, mut b: std.url.Builder) { b.push_i64_part(v.to_i64()) }
+}
+
+impl std.url.ToPart for i64 {
+    @inline fn write_url_part(v: i64, mut b: std.url.Builder) { b.push_i64_part(v) }
+}
+
+impl std.url.ToPart for std.url.Url {
+    @inline fn write_url_part(v: std.url.Url, mut b: std.url.Builder) { b.push_str_part(v.text) }
+}

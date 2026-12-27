@@ -1,0 +1,441 @@
+/// Bounded prefix-inflate result types and prefix block decoders.
+namespace std.compress.deflate
+
+/// Decodes into `buf` starting at `base` without a reusable scratch workspace.
+priv fn inflate_body_into(
+    input: [u8], options: Options, max_window: u64, size: Size, check_adler: bool,
+    mut buf: buf<u8>, base: u64,
+) -> (u64, u64, u32) fails { Error } {
+    let fix_ready = false
+    let fix_window = 0u64
+    let fix_totals: buf<u8> = std.buf.new<u8>()
+    let fix_steps: buf<Step> = std.buf.new<Step>()
+    inflate_body_with(input, options, max_window, size, check_adler, mut buf, base, { blk, mut bits, mut dst, mut out =>
+        try {
+            let res: Option<u64> = match blk {
+                .Fixed12 => {
+                    decode_fixed_12(input, mut bits, max_window, mut fix_totals, mut fix_steps, mut fix_ready, mut fix_window, mut dst, mut out)?
+                    .None
+                },
+                .Dynamic { tiny, is_final, blocks_done, most } => {
+                    if tiny {
+                        decode_dynamic_compact_stack(input, mut bits, max_window, mut dst, mut out)?
+                        .None
+                    } else if most <= 10u64 {
+                        .Some(inflate_dynamic_small(input, mut bits, options, max_window, is_final, blocks_done, mut dst, mut out)?)
+                    } else if most == 11u64 {
+                        .Some(inflate_dynamic_mid(input, mut bits, options, max_window, is_final, blocks_done, mut dst, mut out)?)
+                    } else {
+                        .Some(inflate_dynamic_large(input, mut bits, options, max_window, is_final, blocks_done, most, mut dst, mut out)?)
+                    }
+                },
+            }
+            .Ok(res)
+        } catch {
+            e => .Err(e),
+        }
+    })?
+}
+/// Byte counts returned by [[inflate_consumed_into]], [[inflate_consumed_with_scratch_into]],
+/// [[inflate_zlib_consumed_into]], and [[inflate_zlib_consumed_with_scratch_into]].
+@derive(Eq, Show, Copy)
+pub struct InflatedInto { pub written: u64, pub consumed: u64 }
+
+/// Outcome of [[inflate_prefix_with_scratch_into]], [[inflate_prefix_into]],
+/// [[inflate_zlib_prefix_with_scratch_into]], and [[inflate_zlib_prefix_into]].
+///
+/// - `Complete`: the stream finished cleanly within `options.max_out` bytes (and, for zlib, the
+///   4-byte Adler-32 trailer was present and matched). `consumed` is the offset just past the end
+///   of the final DEFLATE block (raw) or the 4-byte Adler-32 trailer (zlib).
+/// - `PrefixReached`: `options.max_out` decoded bytes were appended (`written == options.max_out`)
+///   and the stream had not finished (more uncompressed output remains, or for `options.max_out > 0`
+///   the input ended before the final end-of-block symbol was reached). For zlib streams, the
+///   Adler-32 trailer is not verified when returning `PrefixReached` because the full stream was
+///   not decoded.
+/// - `NeedInput`: the input ended before `options.max_out` decoded bytes were produced and before
+///   the stream finished (including a truncated zlib header, a missing or partial 4-byte Adler-32
+///   trailer after final end-of-block, or truncated input before the first symbol/EOB when
+///   `options.max_out == 0`).
+///
+/// On `PrefixReached` and `NeedInput`, `written` is the number of bytes appended after `out`'s
+/// prior contents and `consumed` is the byte-aligned offset (rounded up past any partially read
+/// byte, `<= input.len()`) where decoding stopped. Because prefix inflation
+/// is stateless and does not retain mid-symbol bit state, callers retrying with more input should
+/// re-pass the slice starting from offset `0`.
+@derive(Eq, Show, Copy)
+pub enum InflatePrefix {
+    Complete { written: u64, consumed: u64 },
+    PrefixReached { written: u64, consumed: u64 },
+    NeedInput { written: u64, consumed: u64 },
+}
+
+@derive(Copy)
+priv enum BlockStep { Done, PrefixReached, NeedInput }
+
+@inline
+priv fn truncated_step(used: u64, limit: u64) -> BlockStep {
+    if used == limit && limit > 0 { .PrefixReached } else { .NeedInput }
+}
+
+@inline
+priv fn prefix_written(status: InflatePrefix) -> u64 {
+    match status {
+        .Complete { written, .. } | .PrefixReached { written, .. } | .NeedInput { written, .. } => written,
+    }
+}
+
+priv fn stored_block_prefix(
+    input: [u8], mut bits: Bits, mut buf: buf<u8>, mut out: Output,
+) -> BlockStep fails { Error } {
+    let at = byte_position(bits)
+    if input.len() - at < 4 { return truncated_step(out.used, out.limit) }
+    let header = std.bytes.load_u32_le(input, at).to_u64()
+    let len = header & 0xffff
+    if len ^ 0xffff != header >> 16 { fail Error.Malformed }
+    let rem_out = out.limit - out.used
+    let start = at + 4
+    let avail = input.len() - start
+    let need = std.num.min<u64>(len, rem_out)
+    let take = std.num.min<u64>(need, avail)
+    if take > 0 {
+        if take > buf.len() - (out.base + out.used) {
+            grow_output(mut buf, out.base, out.used, take, out.limit)?
+        }
+        buf.copy_from_slice(out.base + out.used, input, start, take)
+        out.used += take
+        if out.check_adler && out.used - out.adler_pos >= ADLER_SLICE { flush_adler(buf, mut out) }
+    }
+    bits = Bits { at: start + take, buffer: 0, count: 0 }
+    if avail < need {
+        .NeedInput
+    } else if len > rem_out {
+        .PrefixReached
+    } else {
+        .Done
+    }
+}
+
+/// Decodes one compressed block up to `out.limit`, clamping a match that crosses `out.limit` and
+/// distinguishing block completion, reached prefix, and truncated input without touching the
+/// whole-stream decode loops.
+@overflow(wrap)
+priv fn decode_prefix_block(
+    input: [u8], mut bits: Bits,
+    lit_tbl: [u16], lit_mask: u64, lit_bits: u64,
+    dist_tbl: [u16], dist_mask: u64, dist_bits: u64,
+    lit_lens: [u8], dist_lens: [u8],
+    mut lit_meta: CompactMeta, mut lit_sorted: [u16],
+    mut dist_meta: CompactMeta, mut dist_sorted: [u16],
+    max_window: u64, mut buf: buf<u8>, mut out: Output,
+) -> BlockStep fails { Error } {
+    if out.base > buf.len() || out.used > out.limit || out.used > buf.len() - out.base
+        || lit_bits > 9 || dist_bits > 6 || lit_tbl.len() <= lit_mask || dist_tbl.len() <= dist_mask
+    {
+        fail Error.Malformed
+    }
+    let in_len = input.len()
+    let has_in = in_len >= 8
+    let in_safe = if has_in { in_len - 8 } else { 0 }
+    let pos = out.used
+    let reader = bits
+    while true {
+        let span = std.num.min<u64>(buf.len() - out.base, out.limit)
+        if has_in && reader.at <= in_safe && pos < span {
+            let dst = buf.slice_u8_mut(out.base, out.base + span)
+            let at = reader.at
+            let buffer = reader.buffer
+            let count = reader.count
+            while at <= in_safe && pos < span {
+                if count < 15 {
+                    buffer |= std.bytes.load_u64_le(input, at) << (count & 63)
+                    at += (63 ^ (count & 63)) >> 3
+                    count |= 56
+                }
+                let e = lit_tbl[buffer & lit_mask].to_u64()
+                if e < 0x1000 {
+                    let w = e & 15
+                    dst[pos] = (e >> 4).to_u8()
+                    pos += 1
+                    buffer >>= w
+                    count -= w
+                    continue
+                }
+                if e == 0xffff { break }
+                let sym = e >> 4
+                let w = e & 15
+                if sym == 256 {
+                    bits = Bits { at, buffer: buffer >> w, count: count - w }
+                    out.used = pos
+                    return .Done
+                }
+                if sym > 285 { fail Error.Malformed }
+                let save_at = at; let save_buf = buffer; let save_cnt = count
+                buffer >>= w; count -= w
+                if count < 24 {
+                    if at > in_safe {
+                        at = save_at; buffer = save_buf; count = save_cnt
+                        break
+                    }
+                    buffer |= std.bytes.load_u64_le(input, at) << (count & 63)
+                    at += (63 ^ (count & 63)) >> 3
+                    count |= 56
+                }
+                let li = sym - 257
+                let lex = LENGTH_EXTRA[li].to_u64() & 15
+                let length = LENGTH_BASE[li].to_u64() + (buffer & ((1u64 << lex) - 1))
+                buffer >>= lex; count -= lex
+                let de = dist_tbl[buffer & dist_mask].to_u64()
+                if de == 0xffff {
+                    at = save_at; buffer = save_buf; count = save_cnt
+                    break
+                }
+                let dsym = de >> 4
+                let dw = de & 15
+                if dsym > 29 { fail Error.Malformed }
+                buffer >>= dw; count -= dw
+                let dex = DIST_EXTRA[dsym].to_u64() & 15
+                let dist = DIST_BASE[dsym].to_u64() + (buffer & ((1u64 << dex) - 1))
+                if dist == 0 || dist > pos || dist > max_window { fail Error.Malformed }
+                if length > span - pos {
+                    at = save_at; buffer = save_buf; count = save_cnt
+                    break
+                }
+                buffer >>= dex; count -= dex
+                if dist >= 8 && length <= 8 && span - pos >= 8 {
+                    std.bytes.store_u64_le_slice(mut dst, pos, std.bytes.load_u64_le(dst, pos - dist))
+                } else {
+                    copy_match(mut dst, pos, dist, length)
+                }
+                pos += length
+            }
+            reader = Bits { at, buffer, count }
+        }
+        let start = reader
+        if reader.count < 15 { refill(input, mut reader) }
+        let e = lit_tbl[reader.buffer & lit_mask].to_u64()
+        let sym: u64 = 0
+        let w: u64 = 0
+        if e != 0xffff {
+            sym = e >> 4
+            w = e & 15
+        } else {
+            if !lit_meta.tail_ready { compact_fill_tail(lit_lens, lit_bits, mut lit_meta, mut lit_sorted) }
+            let r = compact_find(lit_meta, lit_sorted, reader.buffer)
+            if r == 0 {
+                if compact_is_lone(lit_meta) && reader.count == 0 {
+                    bits = start; out.used = pos
+                    return truncated_step(pos, out.limit)
+                }
+                fail Error.Malformed
+            }
+            w = r & 0xff
+            sym = r >> 8
+        }
+        if w > reader.count {
+            bits = start; out.used = pos
+            return truncated_step(pos, out.limit)
+        }
+        if sym < 256 {
+            if pos == out.limit {
+                bits = start; out.used = pos
+                return .PrefixReached
+            }
+            if pos == span { grow_output(mut buf, out.base, pos, 1, out.limit)? }
+            let dst = buf.slice_u8_mut(out.base, out.base + pos + 1)
+            dst[pos] = sym.to_u8()
+            pos += 1
+            reader.buffer >>= w
+            reader.count -= w
+        } else if sym == 256 {
+            bits = Bits { at: reader.at, buffer: reader.buffer >> w, count: reader.count - w }
+            out.used = pos
+            return .Done
+        } else if sym > 285 {
+            fail Error.Malformed
+        } else {
+            reader.buffer >>= w
+            reader.count -= w
+            let li = sym - 257
+            let lex = LENGTH_EXTRA[li].to_u64()
+            if reader.count < lex {
+                refill(input, mut reader)
+                if reader.count < lex {
+                    bits = start; out.used = pos
+                    return truncated_step(pos, out.limit)
+                }
+            }
+            let length = LENGTH_BASE[li].to_u64() + (reader.buffer & ((1u64 << lex) - 1))
+            reader.buffer >>= lex
+            reader.count -= lex
+            if reader.count < 15 { refill(input, mut reader) }
+            let de = dist_tbl[reader.buffer & dist_mask].to_u64()
+            let dsym: u64 = 0
+            let dw: u64 = 0
+            if de != 0xffff {
+                dsym = de >> 4
+                dw = de & 15
+            } else {
+                if !dist_meta.tail_ready { compact_fill_tail(dist_lens, dist_bits, mut dist_meta, mut dist_sorted) }
+                let dr = compact_find(dist_meta, dist_sorted, reader.buffer)
+                if dr == 0 {
+                    if compact_is_lone(dist_meta) && reader.count == 0 {
+                        bits = start; out.used = pos
+                        return truncated_step(pos, out.limit)
+                    }
+                    fail Error.Malformed
+                }
+                dw = dr & 0xff
+                dsym = dr >> 8
+            }
+            if dw > reader.count {
+                bits = start; out.used = pos
+                return truncated_step(pos, out.limit)
+            }
+            if dsym > 29 { fail Error.Malformed }
+            reader.buffer >>= dw
+            reader.count -= dw
+            let dex = DIST_EXTRA[dsym].to_u64()
+            if reader.count < dex {
+                refill(input, mut reader)
+                if reader.count < dex {
+                    bits = start; out.used = pos
+                    return truncated_step(pos, out.limit)
+                }
+            }
+            let dist = DIST_BASE[dsym].to_u64() + (reader.buffer & ((1u64 << dex) - 1))
+            if dist == 0 || dist > pos || dist > max_window { fail Error.Malformed }
+            let rem_out = out.limit - pos
+            if length > rem_out {
+                if rem_out > 0 {
+                    if rem_out > span - pos { grow_output(mut buf, out.base, pos, rem_out, out.limit)? }
+                    let dst = buf.slice_u8_mut(out.base, out.base + pos + rem_out)
+                    copy_match(mut dst, pos, dist, rem_out)
+                    pos += rem_out
+                }
+                bits = start; out.used = pos
+                return .PrefixReached
+            }
+            reader.buffer >>= dex
+            reader.count -= dex
+            if length > span - pos { grow_output(mut buf, out.base, pos, length, out.limit)? }
+            let cur_span = std.num.min<u64>(buf.len() - out.base, out.limit)
+            let dst = buf.slice_u8_mut(out.base, out.base + cur_span)
+            copy_match(mut dst, pos, dist, length)
+            pos += length
+        }
+        if out.check_adler && pos - out.adler_pos >= ADLER_SLICE {
+            out.used = pos
+            flush_adler(buf, mut out)
+        }
+    }
+    .Done
+}
+
+priv fn decode_prefix_fixed(
+    input: [u8], mut bits: Bits, max_window: u64, mut buf: buf<u8>, mut out: Output,
+) -> BlockStep fails { Error } {
+    let lit_meta = compact_meta_empty()
+    let dist_meta = compact_meta_empty()
+    let lit_sorted = [0u16; 1]
+    let dist_sorted = [0u16; 1]
+    let empty_lens = [0u8; 1]
+    let step = decode_prefix_block(
+        input, mut bits,
+        FIXED_LIT_9, 511, 9,
+        FIXED_DIST_5, 31, 5,
+        empty_lens, empty_lens,
+        mut lit_meta, mut lit_sorted,
+        mut dist_meta, mut dist_sorted,
+        max_window, mut buf, mut out,
+    )?
+    if step is .Done && out.check_adler && out.used - out.adler_pos >= ADLER_SLICE { flush_adler(buf, mut out) }
+    step
+}
+
+priv fn decode_prefix_dynamic(
+    input: [u8], mut bits: Bits, block_start: Bits, max_window: u64,
+    mut lit_sorted: [u16], mut dist_sorted: [u16], mut lengths: [u8],
+    mut buf: buf<u8>, mut out: Output,
+) -> BlockStep fails { Error } {
+    let (hlit, total) = try {
+        read_dynamic_lengths(input, mut bits, mut lengths)?
+    } catch {
+        Error.Truncated => {
+            bits = block_start
+            return truncated_step(out.used, out.limit)
+        },
+        e => fail e,
+    }
+    if hlit > total || total > 316 || lengths.len() < 328 { fail Error.Malformed }
+    let lit_tbl = [COMPACT_NONE; 256]
+    let dist_tbl = [COMPACT_NONE; 64]
+    let lit_meta = compact_meta_empty()
+    let dist_meta = compact_meta_empty()
+    let lit_bits = compact_build_table(lengths[0..hlit], COMPACT_LIT_BITS, false, mut lit_meta, mut lit_tbl)
+    if lit_bits == 0 { fail Error.Malformed }
+    let dist_bits = compact_build_table(lengths[hlit..total], COMPACT_DIST_BITS, true, mut dist_meta, mut dist_tbl)
+    if dist_bits == 0 { fail Error.Malformed }
+    let step = decode_prefix_block(
+        input, mut bits,
+        lit_tbl, (1u64 << lit_bits) - 1, lit_bits,
+        dist_tbl, (1u64 << dist_bits) - 1, dist_bits,
+        lengths[0..hlit], lengths[hlit..total],
+        mut lit_meta, mut lit_sorted,
+        mut dist_meta, mut dist_sorted,
+        max_window, mut buf, mut out,
+    )?
+    if step is .Done && out.check_adler && out.used - out.adler_pos >= ADLER_SLICE { flush_adler(buf, mut out) }
+    step
+}
+
+priv fn inflate_prefix_body_into(
+    input: [u8], options: Options, max_window: u64, check_adler: bool,
+    mut lit_sorted: [u16], mut dist_sorted: [u16], mut lengths: [u8],
+    mut buf: buf<u8>, base: u64,
+) -> (InflatePrefix, u32) fails { Error } {
+    let initial = bounded_initial(input.len(), options)
+    if initial > 0 {
+        if initial > std.u64.MAX - base { fail Error.OutputTooLarge }
+        deflate_grow_u8(mut buf, base, base + initial)
+    }
+    let out = Output { base, used: 0, limit: options.max_out, adler: 1u32, adler_pos: 0, check_adler }
+    let bits = Bits { at: 0, buffer: 0, count: 0 }
+    for _ in 0..options.max_blocks {
+        let block_start = bits
+        let header: u64 = try {
+            read_bits(input, mut bits, 3)?
+        } catch {
+            Error.Truncated => {
+                let consumed = byte_position(block_start)
+                let status: InflatePrefix = match truncated_step(out.used, out.limit) {
+                    .PrefixReached => .PrefixReached { written: out.used, consumed },
+                    .NeedInput | .Done => .NeedInput { written: out.used, consumed },
+                }
+                return (status, out.adler)
+            },
+            e => fail e,
+        }
+        let is_final = header & 1 != 0
+        let kind = header >> 1
+        let step: BlockStep = if kind == 0 {
+            stored_block_prefix(input, mut bits, mut buf, mut out)?
+        } else if kind == 1 {
+            decode_prefix_fixed(input, mut bits, max_window, mut buf, mut out)?
+        } else if kind == 2 {
+            decode_prefix_dynamic(input, mut bits, block_start, max_window, mut lit_sorted, mut dist_sorted, mut lengths, mut buf, mut out)?
+        } else {
+            fail Error.Malformed
+        }
+        match step {
+            .Done => {
+                if is_final {
+                    flush_adler(buf, mut out)
+                    return (.Complete { written: out.used, consumed: byte_position(bits) }, out.adler)
+                }
+            },
+            .PrefixReached => return (.PrefixReached { written: out.used, consumed: byte_position(bits) }, out.adler),
+            .NeedInput => return (.NeedInput { written: out.used, consumed: byte_position(bits) }, out.adler),
+        }
+    }
+    fail Error.BlockLimit
+}

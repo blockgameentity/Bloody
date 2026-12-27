@@ -1,0 +1,2416 @@
+/// K2 lint, bench and profile at their shared prepared boundary: real findings, a real caller
+/// graph, fix validation and the rule that a read-only verb never moves the durable K2 head. Lint
+/// is a check verdict first: its bare check syncs a changed checkout as `blood check` does, and an
+/// unchanged lint leaves the head exactly where it found it.
+namespace blood.drive;
+
+priv fn k2f_chmod(path: str, mode: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd: std.os.Fd = std.os.open(path, std.os.O_RDONLY, 0u32)?
+    let err: Option<i32> = try {
+        std.os.fchmod(fd.borrow().raw_fd(), mode)?
+        Option.None
+    } catch { std.os.Errno { code } => Option.Some(code) }
+    std.os.close_quiet(move fd)
+    if err is Option.Some(code) { fail std.os.Errno { code } }
+}
+
+priv fn k2f_perm(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.mode & 511u16
+}
+
+fn b2b_put(root: str, path: str, text: str) needs { std.sys.Fs } {
+    let full = "$root/$path"
+    let p = std.path.parent(full) ?? ""
+    if p != "" { std.sys.Fs.make_dir_all(p) ?? () }
+    std.sys.Fs.write(full, std.bytes.of_str(text)) ?? ()
+}
+
+fn b2b_read(root: str, path: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("$root/$path") ?? []
+    let text = try { std.bytes.to_str(raw.view_of())? } catch { std.Malformed { .. } => return "" }
+    text.clone()
+}
+
+/// The K2 store's HEAD as its raw bytes: `absent` when there is no file, `unreadable` when one
+/// exists but cannot be read, otherwise every byte. HEAD is binary, never text.
+fn b2b_head(db: str) -> str needs { std.sys.Fs } {
+    let path = "${k2_store_dir(db)}/HEAD"
+    if !(std.sys.Fs.exists(path) ?? false) { return "absent" }
+    let raw = std.sys.Fs.read(path) ?? return "unreadable"
+    let out = "bytes:"
+    out.push_u64(raw.len())
+    out.push(":")
+    for b in raw { out.push_u64(b.to_u64()); out.push(",") }
+    out
+}
+
+/// `blood check` on K2: publishes the accepted head a `--frozen` read answers from.
+fn b2b_check(root: str, db: str, id: blood.emit.BinaryIdentity) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    blood.dev_x64.enable_test_host_override()
+    let prof = blood.drive_core.RunProfile.with_sink(.Off)
+    let lib = QueryStd {}
+    try { qv2_run(b2b_inv(db, Command.Check { names: [] }), root.clone(), mut lib, id, mut prof)? } catch {
+        blood.drive_core.IoFailed { path, code } => b2b_fault(blood.drive_core.IoFailed { path, code })
+        blood.drive_core.BackingRefused { dir, .. } => blood.diag.Rendered { text: "error: $dir: backing refused\n", code: 2u8 }
+    }
+}
+
+priv fn b2b_build(
+    root: str,
+    inv: CliInvocation,
+    id: blood.emit.BinaryIdentity,
+) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    blood.dev_x64.enable_test_host_override()
+    let prof = blood.drive_core.RunProfile.with_sink(.Off)
+    let lib = QueryStd {}
+    try { qv2_run(inv, root, mut lib, id, mut prof)? } catch {
+        blood.drive_core.IoFailed { path, code } =>
+            b2b_fault(blood.drive_core.IoFailed { path, code })
+        blood.drive_core.BackingRefused { dir, .. } =>
+            blood.diag.Rendered { text: "error: $dir: backing refused\n", code: 2u8 }
+    }
+}
+
+/// A workspace whose local `std` carries just enough of `std.perf` and the runtime for a
+/// benchmark driver or a profiled program to build.
+fn b2b_std_workspace(root: str) needs { std.sys.Fs } {
+    b2b_put(root, "workspace.blood", "Workspace { members: [\"std\", \".\"] }\n")
+    b2b_put(root, "package.blood", "Package { name: \"app\" }\n")
+    b2b_put(root, "std/package.blood", "Package { name: \"std\", trust: .Std }\n")
+    let src: str = "namespace std;\n"
+    src.push("@derive(Copy) enum std.Option<T> { None, Some { value: T } }\n")
+    src.push("@derive(Copy) enum std.Result<T, E> { Ok { value: T }, Err { error: E } }\n")
+    src.push("struct std.sys.IoError { code: i32 }\n")
+    src.push("extern service RtPut { fn putchar(ch: i32) -> i32 = \"putchar\"; }\n")
+    src.push("fn std.text.byte(s: str, i: u64) -> u8 = @intrinsic(\"str_byte\")\n")
+    src.push("fn std.u8.to_i32(x: u8) -> i32 = @intrinsic(\"cast\")\n")
+    src.push("fn std.u64.black_box(x: u64) -> u64 = @intrinsic(\"black_box\")\n")
+    src.push("fn std.text.push(mut s: str, more: str) { let _ = more.len }\n")
+    src.push("@derive(Copy) struct std.Vec<T> { n: u64 }\n")
+    src.push("fn std.Vec.view_of<T>(v: std.Vec<T>) -> u64 { v.n }\n")
+    src.push("fn std.bytes.of_str(s: str) -> std.Vec<u8> { std.Vec<u8> { n: s.len } }\n")
+    src.push("service std.sys.Stdio { fn write_out(raw: u64) fails { std.sys.IoError } }\n")
+    src.push("layer std.sys.SystemStdio: std.sys.Stdio {\n")
+    src.push("    fn write_out(raw: u64) fails { std.sys.IoError } {\n")
+    src.push("        let msg = \"__BLOOD_BENCH_JSON__{\\\"name\\\":\\\"app.bench_tiny\\\",\\\"stats\\\":{\\\"samples\\\":2,\\\"iters_per_sample\\\":10,\\\"total_iters\\\":20,\\\"total_ns\\\":200,\\\"min_ns_per_iter\\\":10.0,\\\"median_ns_per_iter\\\":10.0,\\\"mean_ns_per_iter\\\":10.0,\\\"p95_ns_per_iter\\\":12.0,\\\"max_ns_per_iter\\\":12.0,\\\"allocs_per_iter\\\":0.0},\\\"bytes_per_iter\\\":null,\\\"mb_per_sec\\\":null,\\\"hw\\\":null,\\\"rss_bytes\\\":null,\\\"peak_rss_bytes\\\":4096}\\n\"\n")
+    src.push("        let _ = raw\n")
+    src.push("        provide { RtPut } { for i: u64 in 0u64..msg.len { let _ = RtPut.putchar(std.u8.to_i32(std.text.byte(msg, i))) } }\n")
+    src.push("    }\n")
+    src.push("}\n")
+    src.push("service std.sys.Env { fn arg(i: u64) -> std.Option<str> }\n")
+    src.push("layer std.sys.SystemEnv: std.sys.Env { fn arg(i: u64) -> std.Option<str> { let _ = i; std.Option<str>.Some { value: \"0\" } } }\n")
+    src.push("fn std.num.parse_u64(s: str) -> u64 fails { std.sys.IoError } { let _ = s.len; 0u64 }\n")
+    src.push("@derive(Copy) struct std.perf.BenchConfig { target_batch_ns: u64, warmup_batches: u64, samples: u64, max_batch_iters: u64, fixed_batch_iters: std.Option<u64>, bytes_per_iter: std.Option<u64> }\n")
+    src.push("@derive(Copy) struct std.perf.BenchReport { ran: u64, checksum: u64 }\n")
+    src.push("fn std.perf.BenchReport.to_json(r: std.perf.BenchReport) -> str { if r.ran == 77u64 && r.checksum == 42u64 { \"ok\" } else { let z: u64 = 0; let _ = 1u64 / z; \"\" } }\n")
+    src.push("@derive(Copy) struct std.perf.Bencher { rem: u64 }\n")
+    src.push("fn std.perf.Bencher.with_config(name: str, cfg: std.perf.BenchConfig) -> std.perf.Bencher { let _ = name.len; let _ = cfg; std.perf.Bencher { rem: 1u64 } }\n")
+    src.push("fn std.perf.Bencher.finish(b: std.perf.Bencher) -> std.perf.BenchReport { std.perf.BenchReport { ran: b.rem, checksum: 0u64 } }\n")
+    src.push("struct std.perf.HwCounters { dummy: u8 }\n")
+    src.push("fn std.perf.HwCounters.none() -> std.perf.HwCounters { std.perf.HwCounters { dummy: 0u8 } }\n")
+    src.push("fn std.perf.HwCounters.close(move hw: std.perf.HwCounters) { let _ = hw }\n")
+    b2b_put(root, "std/stub.blood", src)
+    b2b_put(root, "std/rt.blood", "namespace std.rt;\nfn buf_flush() {}\nfn str_clone_val(data: u64, len: u64, cap: u64) -> (u64, u64, u64) { (0u64, 0u64, 0u64) }\nfn str_free_val(data: u64, cap: u64) {}\n")
+}
+
+fn b2b_inv(db: str, cmd: Command) -> CliInvocation {
+    CliInvocation { db: db.clone(), branch: "main", format: blood.diag.RenderFormat.Compact, cmd: cmd.clone() }
+}
+
+fn b2b_fault(fault: blood.drive_core.IoFailed) -> blood.diag.Rendered { blood.diag.Rendered { text: "error: ${fault.path}: errno ${fault.code}\n", code: 2u8 } }
+
+fn b2b_lint(root: str, inv: CliInvocation, id: blood.emit.BinaryIdentity) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    blood.dev_x64.enable_test_host_override()
+    let prof = blood.drive_core.RunProfile.with_sink(.Off)
+    let lib = QueryStd {}
+    try { exec_lint_v2(inv, root.clone(), mut lib, id, mut prof)? } catch {
+        blood.drive_core.IoFailed { path, code } => b2b_fault(blood.drive_core.IoFailed { path, code })
+        blood.drive_core.BackingRefused { dir, .. } => blood.diag.Rendered { text: "error: $dir: backing refused\n", code: 2u8 }
+        blood.drive_core.Corrupt { what, at } => blood.diag.Rendered { text: "error: corrupt $what at $at\n", code: 2u8 }
+    }
+}
+
+fn b2b_bench(root: str, inv: CliInvocation, id: blood.emit.BinaryIdentity) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    blood.dev_x64.enable_test_host_override()
+    let prof = blood.drive_core.RunProfile.with_sink(.Off)
+    let lib = QueryStd {}
+    try { exec_bench_v2(inv, root.clone(), mut lib, id, mut prof)? } catch {
+        blood.drive_core.IoFailed { path, code } => b2b_fault(blood.drive_core.IoFailed { path, code })
+        blood.drive_core.BackingRefused { dir, .. } => blood.diag.Rendered { text: "error: $dir: backing refused\n", code: 2u8 }
+        blood.drive_core.Corrupt { what, at } => blood.diag.Rendered { text: "error: corrupt $what at $at\n", code: 2u8 }
+    }
+}
+
+fn b2b_profile(root: str, inv: CliInvocation, id: blood.emit.BinaryIdentity) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    blood.dev_x64.enable_test_host_override()
+    let prof = blood.drive_core.RunProfile.with_sink(.Off)
+    let lib = QueryStd {}
+    try { exec_profile_v2(inv, root.clone(), mut lib, id, mut prof)? } catch {
+        std.os.Errno { code } => blood.diag.Rendered { text: "error: I/O errno $code\n", code: 2u8 }
+        blood.drive_core.IoFailed { path, code } => b2b_fault(blood.drive_core.IoFailed { path, code })
+        blood.drive_core.BackingRefused { dir, .. } => blood.diag.Rendered { text: "error: $dir: backing refused\n", code: 2u8 }
+        blood.drive_core.Corrupt { what, at } => blood.diag.Rendered { text: "error: corrupt $what at $at\n", code: 2u8 }
+    }
+}
+
+test "K2 lint reports an intrinsic finding from checked K2 facts and an unchanged lint never moves the store head" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-lint-silent")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "lib.blood", "namespace app;\nenum Boom { Oops }\nfn load() -> u64 fails { Boom } { fail Boom.Oops }\nfn caller() -> u64 { try { load()? } catch { _ => 7 } }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 2, c: 3, d: 9 }, "")?
+        let inv = b2b_inv("$dir/db", Command.Lint { targets: [], fix: Option<Apply>.None })
+        let first = b2b_lint(root, inv.clone(), id.clone())
+        assert first.code == 1u8
+        assert first.text.contains("silent_catch")
+        let head = b2b_head(inv.db)
+        assert head.starts_with("bytes:")
+        let second = b2b_lint(root, inv.clone(), id)
+        assert second.code == 1u8 && second.text.contains("silent_catch")
+        assert b2b_head(inv.db) == head
+    }
+}
+
+test "K2 lint --dead reports the orphan and stops as soon as an entry reaches it" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-lint-dead")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "main.blood", "namespace app;\nfn main() -> u64 { live() }\nfn live() -> u64 { 1 }\nfn orphan() -> u64 { 2 }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 2, c: 3, d: 10 }, "")?
+        let inv = b2b_inv("$dir/db", Command.Lint { targets: [], fix: Option<Apply>.None, dead: true })
+        let dead = b2b_lint(root, inv.clone(), id.clone())
+        assert dead.text.contains("app.orphan")
+        assert !dead.text.contains("app.live")
+        assert dead.code == 1u8
+        // `--json` answers one document with the dead report nested under `dead`.
+        let json = b2b_lint(root, CliInvocation { format: blood.diag.RenderFormat.Json, ..inv.clone() }, id.clone())
+        assert json.code == 1u8 && json.text.contains("\"dead\"") && json.text.contains("app.orphan")
+        assert (try std.json.decode<std.json.Value>(json.text.trim())).ok() is Option.Some
+        b2b_put(root, "main.blood", "namespace app;\nfn main() -> u64 { live() + orphan() }\nfn live() -> u64 { 1 }\nfn orphan() -> u64 { 2 }\n")
+        let live = b2b_lint(root, inv.clone(), id)
+        assert !live.text.contains("app.orphan") && !live.text.contains("app.live")
+    }
+}
+
+test "K2 lint --fix previews, applies and leaves a frozen tree byte-identical" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-lint-fix")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let src = "namespace app;\n\npub fn pick(x: u64) -> u64 { x.clone() }\n"
+        let want = "namespace app;\n\npub fn pick(x: u64) -> u64 { x }\n"
+        let span_src = "namespace app;\n\npub fn keep_span(s: u64) -> u64 { s.clone() }\n"
+        let span_want = "namespace app;\n\npub fn keep_span(s: u64) -> u64 { s }\n"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "lib.blood", src)
+        b2b_put(root, "span.blood", span_src)
+        if std.os.target_os() < 2u8 {
+            k2f_chmod("$root/lib.blood", 384u32)?
+            k2f_chmod("$root/span.blood", 488u32)?
+            assert k2f_perm("$root/lib.blood")? == 384u16 && k2f_perm("$root/span.blood")? == 488u16
+        }
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 11 }, "")?
+        let dry = b2b_inv("$dir/db", Command.Lint { targets: [], fix: Option.Some(Apply.DryRun) })
+        let preview = b2b_lint(root, dry.clone(), id.clone())
+        assert preview.text.contains("dry run")
+        assert b2b_read(root, "lib.blood") == src && b2b_read(root, "span.blood") == span_src
+        if std.os.target_os() < 2u8 { assert k2f_perm("$root/lib.blood")? == 384u16 && k2f_perm("$root/span.blood")? == 488u16 }
+        assert b2b_check(root, dry.db, id.clone()).code == 0u8
+        // `--frozen` turns even a committing fix into a preview: nothing is written.
+        let apply = b2b_inv("$dir/db", Command.Lint { targets: [], fix: Option.Some(Apply.Commit) })
+        let frozen = apply.clone()
+        frozen.frozen = true
+        let held = b2b_lint(root, frozen, id.clone())
+        assert b2b_read(root, "lib.blood") == src && b2b_read(root, "span.blood") == span_src
+        if std.os.target_os() < 2u8 { assert k2f_perm("$root/lib.blood")? == 384u16 && k2f_perm("$root/span.blood")? == 488u16 }
+        assert held.text.contains("dry run") && !held.text.contains("committed")
+        let wrote = b2b_lint(root, apply.clone(), id)
+        assert wrote.text.contains("committed")
+        assert b2b_read(root, "lib.blood") == want && b2b_read(root, "span.blood") == span_want
+        if std.os.target_os() < 2u8 { assert k2f_perm("$root/lib.blood")? == 384u16 && k2f_perm("$root/span.blood")? == 488u16 }
+        let head = b2b_head(apply.db)
+        assert head.starts_with("bytes:")
+        let id2 = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 11 }, "")?
+        // The fix changed the checkout, so the next lint's check syncs it; a lint after that
+        // finds nothing new and leaves the head where that sync put it.
+        let again = b2b_lint(root, apply.clone(), id2.clone())
+        assert again.code == 0u8
+        let synced = b2b_head("$dir/db")
+        assert synced.starts_with("bytes:")
+        let still = b2b_lint(root, apply, id2)
+        assert still.code == 0u8 && still.text == again.text
+        assert b2b_head("$dir/db") == synced
+        if std.os.target_os() < 2u8 { assert k2f_perm("$root/lib.blood")? == 384u16 && k2f_perm("$root/span.blood")? == 488u16 }
+    }
+}
+
+test "K2 bench refuses a checkout without std.perf.Bencher and never moves the store head" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-bench-missing")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "bench.blood", "namespace app;\nfn bench_one() -> u64 { 1 }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 7, b: 8, c: 9, d: 12 }, "")?
+        let inv = b2b_inv("$dir/db", Command.Bench { req: BenchRequest {} })
+        assert b2b_check(root, inv.db, id.clone()).code == 0u8
+        let head = b2b_head(inv.db)
+        assert head.starts_with("bytes:")
+        let out = b2b_bench(root, inv.clone(), id)
+        assert out.code == 1u8 && out.text.contains("std.perf.Bencher")
+        assert b2b_head(inv.db) == head
+    }
+}
+
+test "K2 profile --prove reads non-empty proof sites from the checked BIR" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-profile-prove")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "lib.blood", "namespace app;\npub fn add(a: u64, b: u64) -> u64 { a + b }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 1, c: 1, d: 13 }, "")?
+        let req = ProfileRequest { entry: "app.add", mode: ProfileMode.Prove {} }
+        let inv = b2b_inv("$dir/db", Command.Profile { req })
+        let out = b2b_profile(root, inv, id)
+        assert out.code == 0u8
+        assert out.text.contains("checked") || out.text.contains("proved")
+        assert !out.text.contains("no proof sites")
+    }
+}
+
+test "a member's test can still wire a native dependency when a consumer benchmarks it" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-bench-dep")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        b2b_std_workspace(root)
+        std.sys.Fs.remove("$root/package.blood")?
+        b2b_put(root, "workspace.blood", r#"Workspace { members: ["std", "native", "wrap", "app"] }"#)
+        b2b_put(root, "native/package.blood", r#"Package { name: "native", ffi: Ffi { symbols: ["abs"] } }"#)
+        b2b_put(root, "native/lib.blood", """
+            namespace native
+            pub extern service C { fn abs(x: i32) -> i32 = "abs" }
+            pub service Value { fn one() -> i32 }
+            pub layer Live: Value needs { C } { fn one() -> i32 { C.abs(-1i32) } }
+            """)
+        b2b_put(root, "wrap/package.blood", r#"Package { name: "wrap", deps: [Dep { name: "native", allow_ffi: true }] }"#)
+        b2b_put(root, "wrap/lib.blood", "namespace wrap\npub fn answer() -> u64 { 42 }\n")
+        b2b_put(root, "wrap/lib_spec.blood", """
+            namespace wrap
+            test "calls_native" {
+                provide { native.C, native.Live } { let _ = native.Value.one(); () }
+            }
+            """)
+        b2b_put(root, "app/package.blood", r#"Package { name: "app" }"#)
+        b2b_put(root, "app/bench.blood", "namespace app\npub fn bench_tiny(mut b: std.perf.Bencher) -> u64 { b.rem = 77u64; 42u64 }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 7, b: 8, c: 9, d: 14 }, "")?
+        let db = "$dir/db"
+        assert b2b_check(root, db, id).code == 0
+        b2b_put(root, "app/package.blood", r#"Package { name: "app", deps: [Dep { name: "wrap", allow_ffi: true }] }"#)
+        b2b_put(root, "app/bench.blood", "namespace app\npub fn bench_tiny(mut b: std.perf.Bencher) -> u64 { b.rem = 77u64; wrap.answer() }\n")
+        assert b2b_check(root, db, id).code == 0
+        let inv = b2b_inv(db, .Bench { req: BenchRequest { targets: ["app"] } })
+        let out = b2b_bench(root, inv, id)
+        assert out.code == 0 && out.text.contains("app.bench_tiny")
+
+        // The native package remains approved via app, but wrap loses its own direct grant.
+        b2b_put(root, "app/package.blood", r#"Package { name: "app", deps: [Dep { name: "wrap", allow_ffi: true }, Dep { name: "native", allow_ffi: true }] }"#)
+        b2b_put(root, "wrap/package.blood", r#"Package { name: "wrap", deps: [Dep { name: "native" }] }"#)
+        let denied = b2b_check(root, db, id)
+        assert denied.code == 1 && denied.text.contains("calls_native") && denied.text.contains(".Ffi")
+    }
+}
+
+test "K2 bench discovers, builds and runs a real benchmark in a private capture" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-bench-run")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_std_workspace(root)
+        // A private `bench_*` with the right signature is not a benchmark: discovery skips it.
+        let app_src = "namespace app;\nfn bench_tiny(mut b: std.perf.Bencher) -> u64 { b.rem = 77u64; 42u64 }\npriv fn bench_hidden(mut b: std.perf.Bencher) -> u64 { b.rem = 77u64; 42u64 }\n"
+        b2b_put(root, "src/app.blood", app_src)
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 7, b: 8, c: 9, d: 14 }, "")?
+        let req = BenchRequest { opts: blood.runner.BenchOptions { samples: 2u64, warmup_ms: Option.Some(0u64), min_ms: Option.Some(1u64) } }
+        let inv = b2b_inv("$dir/db", Command.Bench { req })
+        let _ = b2b_check(root, inv.db, id.clone())
+        let head = b2b_head(inv.db)
+        assert head.starts_with("bytes:")
+        let out = b2b_bench(root, inv.clone(), id)
+        assert out.text.contains("app.bench_tiny")
+        assert !out.text.contains("bench_hidden")
+        assert out.code == 0u8
+        assert b2b_head(inv.db) == head
+        assert b2b_read(root, "src/app.blood") == app_src
+        let leaked = try { std.sys.Fs.exists("$root/__blood_bench_driver")? } catch { std.sys.IoError { .. } => true }
+        assert !leaked
+    }
+}
+
+test "K2 bench with mounted std skips std roots, attaches std proofs, and never moves HEAD" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let saved = bp_save_env([
+            "BLOOD_VERIFY", "BLOOD_STD_SNAPSHOT", "BLOOD_QUERY_V2_COLD",
+            "BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA",
+        ])
+        defer { bp_restore_env(saved) }
+        bp_unsetenv("BLOOD_VERIFY")
+        bp_unsetenv("BLOOD_STD_SNAPSHOT")
+        bp_unsetenv("BLOOD_QUERY_V2_COLD")
+        bp_unsetenv("BLOOD_CACHE_DIR")
+        let raw_dir = std.os.temp_dir(sse_tmp(), "b2b-bench-std")?
+        let dir = std.sys.Fs.resolve(raw_dir)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let cache_home = "$dir/xdg-cache"
+        blood.drive_core.host_setenv("XDG_CACHE_HOME", cache_home)
+        blood.drive_core.host_setenv("LOCALAPPDATA", cache_home)
+
+        let std_src = "namespace std\n"
+        std_src.push("@derive(Copy) pub struct std.perf.Bencher { rem: u64 }\n")
+        std_src.push("pub fn used(x: u64) -> u64 { x + 1 }\n")
+        std_src.push("pub fn unused_a() -> u64 { 1 }\n")
+        std_src.push("pub fn unused_b() -> u64 { 2 }\n")
+        std_src.push("pub fn unused_c() -> u64 { 3 }\n")
+        assert qv2_std_source(dir, std_src)? == 0
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 7, b: 8, c: 9, d: 31 }, "")?
+        let lib = qv2_std_open(mut disk, dir, id.image)?
+
+        let root = "$dir/app"
+        let pkg_src = "Package { name: \"app\", version: \"0.1.0\" }\n"
+        let app_src = "namespace app\n"
+        app_src.push("pub fn bench_sum(mut b: std.perf.Bencher) -> u64 {\n")
+        app_src.push("    b.rem = std.used(1)\n")
+        app_src.push("    b.rem\n")
+        app_src.push("}\n")
+        app_src.push("pub fn main() -> u64 { 0 }\n")
+        b2b_put(root, "package.blood", pkg_src)
+        b2b_put(root, "app.blood", app_src)
+        let db = "$dir/db"
+        let inv = b2b_inv(db, .Bench { req: BenchRequest {} })
+        let prof = blood.drive_core.RunProfile.with_sink(.Off)
+
+        // 1. Cold gen-0 discovery uses overlay, skips mounted std roots, and attaches std proofs.
+        let disc = match qv2_b2b_prepare(
+            inv, root, mut lib, id, inv.cmd, [], .None, [], mut prof,
+        )? {
+            .Ok(value) => value
+            .Err(err) => { assert err.text == ""; assert false; return }
+        }
+        assert disc.cs.is_clean()
+        assert disc.sites.library.catalog is .Some(_)
+        assert disc.request.scope is .Default(skip) && skip == ["std"]
+        assert disc.request.proofs is .Some(_)
+        assert disc.cs.result.stats.std_prefix > 0
+        assert disc.cs.result.stats.roots == 2
+        assert disc.cs.result.stats.checks == 2
+        let held = disc.observed.clone()
+        disc.cs.close()
+        let init_head = b2b_head(db)
+        assert init_head.starts_with("bytes:")
+        assert blood.store_v2.recover_tip(k2_store_dir(db))?.owner().generation.value == 0
+        assert !(std.sys.Fs.exists("${k2_cache_dir(db)}/HEAD") ?? true)
+
+        // 2. Driver build on the same lib handle attaches std proofs and checks only the driver.
+        let drv_pkg = blood.PkgMeta {
+            id: blood.PackageId.of_root(blood.runner.BENCH_DRIVER_ROOT),
+            trust: .User,
+            allow_ffi: false,
+            is_root: true,
+            root: blood.runner.BENCH_DRIVER_ROOT.clone(),
+            entry: blood.runner.BENCH_DRIVER_ENTRY.clone(),
+        }
+        let drv_src = "namespace blood_bench_driver\n"
+        drv_src.push("pub fn main() -> u64 {\n")
+        drv_src.push("    let b = std.perf.Bencher { rem: 0 }\n")
+        drv_src.push("    app.bench_sum(mut b)\n")
+        drv_src.push("}\n")
+        let inj = Qv2Injection {
+            path: blood.runner.BENCH_DRIVER_PATH.clone(),
+            batch: "bench",
+            text: drv_src,
+            pkg: drv_pkg,
+            held,
+        }
+        let built = match qv2_b2b_prepare(
+            inv, root, mut lib, id, inv.cmd,
+            [blood.runner.BENCH_DRIVER_ENTRY.clone()], .Some(inj.clone()), [], mut prof,
+        )? {
+            .Ok(value) => value
+            .Err(err) => { assert err.text == ""; assert false; return }
+        }
+        assert built.cs.is_clean()
+        assert built.sites.library.catalog is .Some(_)
+        assert built.request.scope is .Roots(_)
+        assert built.request.proofs is .Some(_)
+        assert built.cs.result.stats.std_prefix > 0
+        assert built.cs.result.stats.roots == 1
+        assert built.cs.result.stats.checks >= 1
+        assert built.cs.result.stats.checks <= 2
+        built.cs.close()
+        assert b2b_head(db) == init_head
+        assert !(std.sys.Fs.exists("${k2_cache_dir(db)}/HEAD") ?? true)
+
+        // 2b. Cold gen-0 `.Check` (lint fallback) also uses overlay and restores std `decls`.
+        let chk_inv = b2b_inv(db, .Check { names: [] })
+        let chk_lib = qv2_std_open(mut disk, dir, id.image)?
+        let chk = match qv2_b2b_prepare(
+            chk_inv, root, mut chk_lib, id, chk_inv.cmd, [], .None, [], mut prof,
+        )? {
+            .Ok(value) => value
+            .Err(err) => { assert err.text == ""; assert false; return }
+        }
+        assert chk.cs.is_clean() && chk.sites.library.catalog is .Some(_)
+        assert (for d in chk.decls { if d.name.ns == "std" && d.name.label == "used" { break true } } else { false })
+        chk.cs.close()
+        assert b2b_head(db) == init_head
+
+        // 3. After `load --stage-only` (gen-1 staged-only head), std proofs attach via staged_edit
+        //    for both discovery and the injected driver build without moving HEAD.
+        let stage_inv = b2b_inv(db, .Load { dir: root.clone(), mode: .StageOnly })
+        let stage_lib = qv2_std_open(mut disk, dir, id.image)?
+        assert qv2_run(stage_inv, root, mut stage_lib, id, mut prof)?.code == 0
+        let staged_head = b2b_head(db)
+        assert staged_head.starts_with("bytes:")
+        assert staged_head != init_head
+        let staged_disc = match qv2_b2b_prepare(
+            inv, root, mut lib, id, inv.cmd, [], .None, [], mut prof,
+        )? {
+            .Ok(value) => value
+            .Err(err) => { assert err.text == ""; assert false; return }
+        }
+        assert staged_disc.cs.is_clean()
+        assert staged_disc.sites.library.catalog is .None
+        assert staged_disc.request.scope is .Default(staged_skip) && staged_skip == ["std"]
+        assert staged_disc.request.proofs is .Some(_)
+        assert staged_disc.cs.result.stats.std_prefix > 0
+        staged_disc.cs.close()
+        assert b2b_head(db) == staged_head
+        assert !(std.sys.Fs.exists("${k2_cache_dir(db)}/HEAD") ?? true)
+        let staged_built = match qv2_b2b_prepare(
+            inv, root, mut lib, id, inv.cmd,
+            [blood.runner.BENCH_DRIVER_ENTRY.clone()], .Some(inj), [], mut prof,
+        )? {
+            .Ok(value) => value
+            .Err(err) => { assert err.text == ""; assert false; return }
+        }
+        assert staged_built.cs.is_clean()
+        assert staged_built.sites.library.catalog is .None
+        assert staged_built.request.scope is .Roots(_)
+        assert staged_built.request.proofs is .Some(_)
+        assert staged_built.cs.result.stats.std_prefix > 0
+        assert staged_built.cs.result.stats.roots == 1
+        assert staged_built.cs.result.stats.checks >= 1
+        assert staged_built.cs.result.stats.checks <= 2
+        staged_built.cs.close()
+        assert b2b_head(db) == staged_head
+        assert !(std.sys.Fs.exists("${k2_cache_dir(db)}/HEAD") ?? true)
+
+        // 4. `--frozen` against the mounted-std staged store with a fresh cache writes no
+        //    proof or genesis and leaves `HEAD` and `k2-cache/HEAD` untouched.
+        let frozen_cache = "$dir/xdg-cache-frozen"
+        blood.drive_core.host_setenv("XDG_CACHE_HOME", frozen_cache)
+        blood.drive_core.host_setenv("LOCALAPPDATA", frozen_cache)
+        let frozen_inv = CliInvocation { read_only_store: true, ..inv }
+        let frozen_lib = qv2_std_open(mut disk, dir, id.image)?
+        let frozen_disc = match qv2_b2b_prepare(
+            frozen_inv, root, mut frozen_lib, id, frozen_inv.cmd, [], .None, [], mut prof,
+        )? {
+            .Ok(value) => value
+            .Err(err) => { assert err.text == ""; assert false; return }
+        }
+        assert frozen_lib.frozen
+        assert frozen_disc.cs.is_clean()
+        assert frozen_disc.sites.library.catalog is .None
+        assert frozen_disc.request.proofs is .None
+        match frozen_disc.request.scope {
+            .Default(frozen_skip) => assert frozen_skip == ["std"]
+            _ => assert false
+        }
+        frozen_disc.cs.close()
+        assert !(std.sys.Fs.exists(frozen_cache) ?? true)
+        let sysroot_bundle = std_bundle("$dir/sysroot", frozen_lib.key)
+        assert !(std.sys.Fs.exists("$sysroot_bundle/proofs") ?? true)
+        assert b2b_head(db) == staged_head
+        assert !(std.sys.Fs.exists("${k2_cache_dir(db)}/HEAD") ?? true)
+
+        // 5. Cold no-benchmark package still finds mounted std.perf.Bencher (not missing_std_perf).
+        let empty_root = "$dir/empty"
+        b2b_put(empty_root, "package.blood", "Package { name: \"empty\", version: \"0.1.0\" }\n")
+        b2b_put(empty_root, "empty.blood", "namespace empty\npub fn main() -> u64 { 0 }\n")
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "1")
+        let empty_db = "$dir/empty-db"
+        let empty_inv = b2b_inv(empty_db, .Bench { req: BenchRequest {} })
+        let empty_lib = qv2_std_open(mut disk, dir, id.image)?
+        let out = exec_bench_v2(empty_inv, empty_root, mut empty_lib, id, mut prof)?
+        assert out.code == 1 && out.text.contains("no benchmark functions")
+        let empty_tip = blood.store_v2.recover_tip(k2_store_dir(empty_db))?
+        assert empty_tip.owner().generation.value == 0
+    }
+}
+
+test "K2 bench reports otherwise-eligible benchmarks excluded for service needs and respects filters" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-bench-needs")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_std_workspace(root)
+        b2b_put(root, "src/plain.blood", "namespace app;\npub fn bench_tiny(mut b: std.perf.Bencher) -> u64 { b.rem = 77u64; 42u64 }\n")
+        let mixed_src = std.text.join([
+            "namespace app;",
+            "pub service SvcA { fn tick() }",
+            "pub struct Boom {}",
+            "pub fn bench_of_a_file(mut b: std.perf.Bencher) -> u64 needs { std.sys.Env } { let _ = b.rem; 0u64 }",
+            "pub fn bench_alpha_svc(mut b: std.perf.Bencher) -> u64 needs { SvcA, std.sys.Env } { let _ = b.rem; 0u64 }",
+            // None of the definitions below are otherwise-eligible benchmarks: discovery must skip them.
+            "priv fn bench_priv_svc(mut b: std.perf.Bencher) -> u64 needs { std.sys.Env } { let _ = b.rem; 0u64 }",
+            "pub fn bench_helper() -> u64 needs { std.sys.Env } { 0u64 }",
+            "pub fn bench_view_svc(b: std.perf.Bencher) -> u64 needs { std.sys.Env } { b.rem }",
+            "pub fn bench_ret_svc(mut b: std.perf.Bencher) -> i64 needs { std.sys.Env } { let _ = b.rem; 0i64 }",
+            "pub fn bench_fails_svc(mut b: std.perf.Bencher) -> u64 needs { std.sys.Env } fails { Boom } { let _ = b.rem; 0u64 }",
+            "pub fn bench_req_svc(mut b: std.perf.Bencher) -> u64 needs { std.sys.Env } requires b.rem == 0u64 { 0u64 }",
+            "pub fn helper_svc(mut b: std.perf.Bencher) -> u64 needs { std.sys.Env } { let _ = b.rem; 0u64 }",
+            "",
+        ], "\n")
+        b2b_put(root, "src/mixed.blood", mixed_src)
+        b2b_put(root, "src/svc_only.blood", "namespace app;\npub fn bench_solo_svc(mut b: std.perf.Bencher) -> u64 needs { SvcA } { let _ = b.rem; 0u64 }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 7, b: 8, c: 9, d: 15 }, "")?
+        let db = "$dir/db"
+        let chk = b2b_check(root, db, id)
+        if chk.code != 0 { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(chk.text) } }
+        assert chk.code == 0
+        let head = b2b_head(db)
+        assert head.starts_with("bytes:")
+
+        // Mixed checkout + --save: fails closed with exit 1, lists only otherwise-eligible service benchmarks sorted, and writes no baseline.
+        let save_file = "$dir/should-not-exist.jsonl"
+        let mixed_req = BenchRequest { targets: ["src/plain.blood", "src/mixed.blood"], save: .Some(save_file.clone()) }
+        let mixed_out = b2b_bench(root, b2b_inv(db, .Bench { req: mixed_req.clone() }), id)
+        assert mixed_out.code == 1
+        assert mixed_out.text.starts_with("bench: excluded 2 benchmarks that declare `needs`:")
+        assert mixed_out.text.contains("app.bench_alpha_svc (src/mixed.blood): needs { app.SvcA, std.sys.Env }")
+        assert mixed_out.text.contains("app.bench_of_a_file (src/mixed.blood): needs { std.sys.Env }")
+        assert mixed_out.text.contains("why:") && mixed_out.text.contains("does not wire or implicitly grant services")
+        assert mixed_out.text.contains("fix:") && mixed_out.text.contains("MemFs") && mixed_out.text.contains("`main` or a `test`")
+        assert mixed_out.text.contains("note: 1 other matching benchmark was not run (`app.bench_tiny`)")
+        for skipped in ["bench_priv_svc", "bench_helper", "bench_view_svc", "bench_ret_svc", "bench_fails_svc", "bench_req_svc", "helper_svc", "bench_solo_svc"] {
+            assert !mixed_out.text.contains(skipped)
+        }
+        assert !(std.sys.Fs.exists(save_file) ?? true)
+
+        // TTY format produces the same diagnostic, and JSON carries structured excluded entries (deduplicated & sorted).
+        let tty_out = b2b_bench(root, CliInvocation { format: .Tty, ..b2b_inv(db, .Bench { req: mixed_req }) }, id)
+        assert tty_out.code == 1 && tty_out.text == mixed_out.text
+
+        let dup_req = BenchRequest { targets: ["src/mixed.blood", "src/mixed.blood"] }
+        let json_out = b2b_bench(root, CliInvocation { format: .Json, ..b2b_inv(db, .Bench { req: dup_req }) }, id)
+        assert json_out.code == 1
+        let err_doc = std.json.decode<blood.diag.ErrorJson>(json_out.text.trim())?
+        assert !err_doc.ok && err_doc.error == "unsupported_service_needs"
+        assert !err_doc.message.contains("note:")
+        let probe = std.json.decode<BenchExcludedJson>(json_out.text.trim())?
+        assert !probe.ok && probe.error == "unsupported_service_needs" && probe.excluded.len() == 2
+        assert probe.excluded[0].name == "app.bench_alpha_svc" && probe.excluded[0].path == "src/mixed.blood"
+        assert probe.excluded[0].services == ["app.SvcA", "std.sys.Env"]
+        assert probe.excluded[1].name == "app.bench_of_a_file" && probe.excluded[1].path == "src/mixed.blood"
+        assert probe.excluded[1].services == ["std.sys.Env"]
+        assert probe.excluded[1].reason.contains("std.sys.Env")
+
+        let solo_out = b2b_bench(root, b2b_inv(db, .Bench { req: BenchRequest { targets: ["src/svc_only.blood"] } }), id)
+        assert solo_out.code == 1 && solo_out.text.contains("excluded 1 benchmark that declares `needs`:")
+        assert solo_out.text.contains("app.bench_solo_svc") && !solo_out.text.contains("note:")
+
+        let k_one = b2b_bench(root, CliInvocation { format: .Json, ..b2b_inv(db, .Bench { req: BenchRequest { filter: "of_a_file" } }) }, id)
+        assert k_one.code == 1
+        let k_one_probe = std.json.decode<BenchExcludedJson>(k_one.text.trim())?
+        assert k_one_probe.excluded.len() == 1 && k_one_probe.excluded[0].name == "app.bench_of_a_file"
+        assert !k_one_probe.message.contains("note:")
+
+        let k_none = b2b_bench(root, CliInvocation { format: .Json, ..b2b_inv(db, .Bench { req: BenchRequest { filter: "no_such_bench" } }) }, id)
+        assert k_none.code == 1
+        let k_none_err = std.json.decode<blood.diag.ErrorJson>(k_none.text.trim())?
+        assert k_none_err.error == "no_benchmarks" && !k_none_err.message.contains("bench_of_a_file")
+
+        // Explicit named target: service-only and non-`bench_` service functions use the same diagnostic; `needs` + `requires` stays `invalid_signature`.
+        let named_helper = b2b_bench(root, CliInvocation { format: .Json, ..b2b_inv(db, .Bench { req: BenchRequest { targets: ["app.helper_svc"] } }) }, id)
+        assert named_helper.code == 1
+        let nh_probe = std.json.decode<BenchExcludedJson>(named_helper.text.trim())?
+        assert nh_probe.error == "unsupported_service_needs" && nh_probe.excluded.len() == 1 && nh_probe.excluded[0].name == "app.helper_svc"
+
+        let named_filtered = b2b_bench(root, CliInvocation { format: .Json, ..b2b_inv(db, .Bench { req: BenchRequest { targets: ["app.bench_of_a_file"], filter: "tiny" } }) }, id)
+        assert named_filtered.code == 1
+        assert (std.json.decode<blood.diag.ErrorJson>(named_filtered.text.trim())?).error == "no_benchmarks"
+
+        let named_req = b2b_bench(root, CliInvocation { format: .Json, ..b2b_inv(db, .Bench { req: BenchRequest { targets: ["app.bench_req_svc"] } }) }, id)
+        assert named_req.code == 1
+        let nr_err = std.json.decode<blood.diag.ErrorJson>(named_req.text.trim())?
+        assert nr_err.error == "invalid_signature" && nr_err.message.contains("requires")
+
+        let dir_out = b2b_bench(root, CliInvocation { format: .Json, ..b2b_inv(db, .Bench { req: BenchRequest { targets: ["src/"] } }) }, id)
+        assert dir_out.code == 1
+        let dir_probe = std.json.decode<BenchExcludedJson>(dir_out.text.trim())?
+        assert dir_probe.excluded.len() == 3 && dir_probe.message.contains("note: 1 other matching benchmark was not run (`app.bench_tiny`)")
+
+        // Filtering to the plain benchmark (or targeting the plain file) succeeds cleanly with untouched JSON envelope.
+        let fast_opts = blood.runner.BenchOptions { samples: 2, warmup_ms: .Some(0), min_ms: .Some(1) }
+        let k_plain = b2b_bench(root, CliInvocation { format: .Json, ..b2b_inv(db, .Bench { req: BenchRequest { filter: "tiny", opts: fast_opts } }) }, id)
+        assert k_plain.code == 0
+        let plain_doc = std.json.decode<std.json.Value>(k_plain.text.trim())?
+        assert plain_doc.get_view("excluded") is .None
+        let .Some(ok_val) = plain_doc.get_view("ok") else { assert false; return }
+        assert ok_val.as_bool() == .Some(true)
+        let .Some(benches) = plain_doc.get_view("benchmarks") else { assert false; return }
+        let .Some(first_bench) = benches.at_view(0) else { assert false; return }
+        let .Some(name_val) = first_bench.get_view("name") else { assert false; return }
+        assert benches.len() == 1 && name_val.as_str() == .Some("app.bench_tiny")
+
+        let file_plain = b2b_bench(root, b2b_inv(db, .Bench { req: BenchRequest { targets: ["src/plain.blood"], opts: fast_opts } }), id)
+        assert file_plain.code == 0 && file_plain.text.contains("app.bench_tiny") && !file_plain.text.contains("bench_of_a_file")
+        assert b2b_head(db) == head
+    }
+}
+
+priv fn retarget_service(targets: Vec<blood.ingest.Target>, want: blood.ingest.Lineage, repl: blood.ingest.Target) -> (Vec<blood.ingest.Target>, bool) {
+    let out: Vec<blood.ingest.Target> = []
+    let swapped = false
+    for t in targets {
+        if t is .Follow { lineage } && lineage == want {
+            out.push(repl)
+            swapped = true
+        } else {
+            out.push(t)
+        }
+    }
+    (out, swapped)
+}
+
+priv fn retarget_pair(targets: Vec<blood.ingest.Target>, a: blood.ingest.Lineage, ra: blood.ingest.Target, b: blood.ingest.Lineage, rb: blood.ingest.Target) -> Vec<blood.ingest.Target> {
+    let (mid, sa) = retarget_service(targets, a, ra)
+    let (out, sb) = retarget_service(mid, b, rb)
+    assert sa && sb
+    out
+}
+
+test "K2 bench resolves pinned and unresolved service needs via short_hash and memoizes bindings" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-bench-pinned")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_std_workspace(root)
+        let src = std.text.join([
+            "namespace app;",
+            "pub service SvcA { fn tick() }",
+            "pub service SvcB { fn tock() }",
+            "pub fn bench_plain(mut b: std.perf.Bencher) -> u64 { b.rem = 77u64; 42u64 }",
+            "pub fn bench_follow(mut b: std.perf.Bencher) -> u64 needs { SvcA } { let _ = b.rem; 0u64 }",
+            "priv fn bench_priv_svc(mut b: std.perf.Bencher) -> u64 needs { SvcA } { let _ = b.rem; 0u64 }",
+            "pub fn bench_pinned_only(mut b: std.perf.Bencher) -> u64 needs { SvcA } { let _ = b.rem; 0u64 }",
+            "pub fn bench_pinned_mixed(mut b: std.perf.Bencher) -> u64 needs { SvcA, std.sys.Env } { let _ = b.rem; 0u64 }",
+            "pub fn bench_pinned_lineage(mut b: std.perf.Bencher) -> u64 needs { SvcA } { let _ = b.rem; 0u64 }",
+            "pub fn bench_follow_miss(mut b: std.perf.Bencher) -> u64 needs { SvcA } { let _ = b.rem; 0u64 }",
+            "pub fn bench_dedup(mut b: std.perf.Bencher) -> u64 needs { SvcB, SvcA } { let _ = b.rem; 0u64 }",
+            "",
+        ], "\n")
+        b2b_put(root, "src/app.blood", src)
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 7, b: 8, c: 9, d: 16 }, "")?
+        let db = "$dir/db"
+        assert b2b_check(root, db, id).code == 0
+        let inv = b2b_inv(db, .Bench { req: BenchRequest {} })
+        let prof = blood.drive_core.RunProfile.with_sink(.Off)
+        let lib = QueryStd {}
+        let read = match qv2_b2b_prepare(inv, root, mut lib, id, inv.cmd, [], .None, [], mut prof)? {
+            .Ok(value) => value
+            .Err(_) => { assert false; return }
+        }
+        defer read.cs.close()
+        assert read.cs.is_clean() && read.entries.len() > 2
+        let rows = bench_k2_rows(mut read, [], "")?
+        let (bencher_lin, bencher_def) = match bench_k2_bencher(mut read)? {
+            .Some(value) => value
+            .None => { assert false; return }
+        }
+        let svc_a_opt: Option<blood_core.DefId> = .None
+        let svc_b_opt: Option<blood_core.DefId> = .None
+        for entry in read.entries.view_of() {
+            let full = query_def_display_name(entry.name)
+            if full == "app.SvcA" { svc_a_opt = .Some(entry.id) }
+            if full == "app.SvcB" { svc_b_opt = .Some(entry.id) }
+        }
+        let svc_a_id = match svc_a_opt { .Some(v) => v, .None => { assert false; return } }
+        let svc_b_id = match svc_b_opt { .Some(v) => v, .None => { assert false; return } }
+        let svc_a_lin = blood.query.as_lineage(svc_a_id)
+        let svc_b_lin = blood.query.as_lineage(svc_b_id)
+
+        let raw_pin = blood.Hash { a: 0x0123_4567_89ab_cdef, b: 0xfedc_ba98_7654_3210, c: 0x1111_2222_3333_4444, d: 0x5555_6666_7777_8888 }
+        let raw_short = blood.drive_core.short_hash(raw_pin)
+        let raw_pin_collide = blood.Hash { a: raw_pin.a, b: raw_pin.b ^ 1, c: raw_pin.c, d: raw_pin.d }
+        assert blood.drive_core.short_hash(raw_pin_collide) == raw_short
+        let lin_pin = blood.slot_lineage_handle(svc_a_id.hi, svc_a_id.lo)
+        let lin_short = blood.drive_core.short_hash(lin_pin)
+        let miss_lin = blood.ingest.Lineage { hi: 0xdead_beef_cafe_0001, lo: 0x0002_0003_0004_0005 }
+        let miss_short = blood.drive_core.short_hash(blood.slot_lineage_handle(miss_lin.hi, miss_lin.lo))
+        let miss_lin_collide = blood.ingest.Lineage { hi: miss_lin.hi, lo: miss_lin.lo ^ 1 }
+        assert blood.drive_core.short_hash(blood.slot_lineage_handle(miss_lin_collide.hi, miss_lin_collide.lo)) == miss_short
+
+        let patched_count = 0u64
+        let pin_def_opt: Option<blood.Def> = .None
+        let pin_targets: Vec<blood.ingest.Target> = []
+        let dedup_def_opt: Option<blood.Def> = .None
+        let dedup_orig_targets: Vec<blood.ingest.Target> = []
+        for i in 0..rows.len() {
+            if rows[i].name == "app.bench_pinned_only" || rows[i].name == "app.bench_pinned_mixed" {
+                let (next, swapped) = retarget_service(rows[i].input.targets, svc_a_lin, .Pinned { def: raw_pin })
+                assert swapped
+                rows[i].input.targets = next
+                if rows[i].name == "app.bench_pinned_only" {
+                    let def = blood.ingest.hydrate_slot_def(rows[i].input.form, rows[i].input.targets)?
+                    pin_def_opt = .Some(move def)
+                    pin_targets = rows[i].input.targets.clone()
+                }
+                patched_count += 1
+            } else if rows[i].name == "app.bench_pinned_lineage" {
+                let (next, swapped) = retarget_service(rows[i].input.targets, svc_a_lin, .Pinned { def: lin_pin })
+                assert swapped
+                rows[i].input.targets = next
+                patched_count += 1
+            } else if rows[i].name == "app.bench_follow_miss" {
+                let (next, swapped) = retarget_service(rows[i].input.targets, svc_a_lin, .Follow { lineage: miss_lin })
+                assert swapped
+                rows[i].input.targets = next
+                patched_count += 1
+            } else if rows[i].name == "app.bench_dedup" {
+                // Hydrate before aliasing two slots to the same handle, because `hydrate_slot_def`
+                // enforces distinct slot handles within a single `SlotForm`.
+                let def = blood.ingest.hydrate_slot_def(rows[i].input.form, rows[i].input.targets)?
+                dedup_def_opt = .Some(move def)
+                dedup_orig_targets = rows[i].input.targets.clone()
+            }
+        }
+        assert patched_count == 4
+
+        let res_plain = bench_k2_discover_rows(
+            mut read.cs, rows, [], BenchK2Ask { targets: [], filter: "plain", fmt: .Json },
+            bencher_lin, bencher_def,
+        )
+        assert res_plain is .Ok(picked) && picked.len() == 1 && picked[0].name == "app.bench_plain"
+
+        let none_ask = BenchK2Ask { targets: [], filter: "nope", fmt: .Json }
+        let none_out = match bench_k2_discover_rows(
+            mut read.cs, rows, [], none_ask, bencher_lin, bencher_def,
+        ) {
+            .Err(r) => r
+            .Ok(_) => { assert false; return }
+        }
+        assert none_out.code == 1 && (std.json.decode<blood.diag.ErrorJson>(none_out.text.trim())?).error == "no_benchmarks"
+
+        let nf_ask = BenchK2Ask { targets: ["app.bench_follow"], filter: "plain", fmt: .Json }
+        let nf_targets = bench_k2_classify_targets(read.observed, root, nf_ask.targets.view_of())
+        let nf_out = match bench_k2_discover_rows(
+            mut read.cs, rows, nf_targets.view_of(), nf_ask, bencher_lin, bencher_def,
+        ) {
+            .Err(r) => r
+            .Ok(_) => { assert false; return }
+        }
+        assert nf_out.code == 1 && (std.json.decode<blood.diag.ErrorJson>(nf_out.text.trim())?).error == "no_benchmarks"
+
+        let abort_ask = BenchK2Ask {
+            targets: ["app.bench_follow", "app.bench_priv_svc"], filter: "", fmt: .Json,
+        }
+        let abort_targets = bench_k2_classify_targets(
+            read.observed, root, abort_ask.targets.view_of(),
+        )
+        let abort_out = match bench_k2_discover_rows(
+            mut read.cs, rows, abort_targets.view_of(), abort_ask, bencher_lin, bencher_def,
+        ) {
+            .Err(r) => r
+            .Ok(_) => { assert false; return }
+        }
+        assert abort_out.code == 1 && (std.json.decode<blood.diag.ErrorJson>(abort_out.text.trim())?).error == "private_benchmark"
+
+        let pin_ask = BenchK2Ask { targets: [], filter: "pinned_only", fmt: .Json }
+        let pin_out = match bench_k2_discover_rows(
+            mut read.cs, rows, [], pin_ask, bencher_lin, bencher_def,
+        ) {
+            .Err(r) => r
+            .Ok(_) => { assert false; return }
+        }
+        assert pin_out.code == 1
+        let pin_probe = std.json.decode<BenchExcludedJson>(pin_out.text.trim())?
+        assert !pin_probe.ok && pin_probe.error == "unsupported_service_needs" && pin_probe.excluded.len() == 1
+        assert pin_probe.excluded[0].name == "app.bench_pinned_only" && pin_probe.excluded[0].services == [raw_short.clone()]
+        assert pin_probe.message.contains("needs { $raw_short }") && !pin_probe.message.contains("note:")
+
+        let mix_ask = BenchK2Ask {
+            targets: ["app.bench_plain", "app.bench_pinned_mixed"], filter: "", fmt: .Json,
+        }
+        let mix_targets = bench_k2_classify_targets(read.observed, root, mix_ask.targets.view_of())
+        let mix_out = match bench_k2_discover_rows(
+            mut read.cs, rows, mix_targets.view_of(), mix_ask, bencher_lin, bencher_def,
+        ) {
+            .Err(r) => r
+            .Ok(_) => { assert false; return }
+        }
+        assert mix_out.code == 1
+        let mix_probe = std.json.decode<BenchExcludedJson>(mix_out.text.trim())?
+        assert mix_probe.excluded.len() == 1 && mix_probe.excluded[0].name == "app.bench_pinned_mixed"
+        assert mix_probe.excluded[0].services == [raw_short.clone(), "std.sys.Env"]
+        assert mix_probe.message.contains("needs { $raw_short, std.sys.Env }")
+        assert mix_probe.message.contains("note: 1 other matching benchmark was not run (`app.bench_plain`)")
+
+        let lin_ask = BenchK2Ask { targets: [], filter: "pinned_lineage", fmt: .Json }
+        let lin_out = match bench_k2_discover_rows(
+            mut read.cs, rows, [], lin_ask, bencher_lin, bencher_def,
+        ) {
+            .Err(r) => r
+            .Ok(_) => { assert false; return }
+        }
+        assert lin_out.code == 1
+        let lin_probe = std.json.decode<BenchExcludedJson>(lin_out.text.trim())?
+        assert lin_probe.excluded.len() == 1 && lin_probe.excluded[0].name == "app.bench_pinned_lineage"
+        assert lin_probe.excluded[0].services == [lin_short.clone()] && lin_probe.message.contains("needs { $lin_short }")
+
+        let miss_ask = BenchK2Ask { targets: [], filter: "follow_miss", fmt: .Json }
+        let miss_out = match bench_k2_discover_rows(
+            mut read.cs, rows, [], miss_ask, bencher_lin, bencher_def,
+        ) {
+            .Err(r) => r
+            .Ok(_) => { assert false; return }
+        }
+        assert miss_out.code == 1
+        let miss_probe = std.json.decode<BenchExcludedJson>(miss_out.text.trim())?
+        assert miss_probe.excluded.len() == 1 && miss_probe.excluded[0].name == "app.bench_follow_miss"
+        assert miss_probe.excluded[0].services == [miss_short.clone()] && miss_probe.message.contains("needs { $miss_short }")
+
+        let cache = QueryDiagNameCache {}
+        let pin_def = match move pin_def_opt { .Some(d) => d, .None => { assert false; return } }
+        assert bench_k2_service_names(mut read.cs, mut cache, pin_def, pin_targets.view_of()) == [raw_short.clone()]
+        assert cache.bindings.len() == 0
+
+        let dedup_def = match move dedup_def_opt { .Some(d) => d, .None => { assert false; return } }
+        let dup_pin_targets = retarget_pair(dedup_orig_targets, svc_b_lin, .Pinned { def: raw_pin }, svc_a_lin, .Pinned { def: raw_pin })
+        assert bench_k2_service_names(mut read.cs, mut cache, dedup_def, dup_pin_targets.view_of()) == [raw_short.clone()]
+        assert cache.bindings.len() == 0
+
+        let collide_pin_targets = retarget_pair(dedup_orig_targets, svc_b_lin, .Pinned { def: raw_pin }, svc_a_lin, .Pinned { def: raw_pin_collide })
+        assert bench_k2_service_names(mut read.cs, mut cache, dedup_def, collide_pin_targets.view_of()) == [raw_short.clone(), raw_short]
+        assert cache.bindings.len() == 0
+
+        let dup_follow_targets = retarget_pair(dedup_orig_targets, svc_b_lin, .Follow { lineage: svc_a_lin }, svc_a_lin, .Follow { lineage: svc_a_lin })
+        assert bench_k2_service_names(mut read.cs, mut cache, dedup_def, dup_follow_targets.view_of()) == ["app.SvcA"]
+        assert cache.bindings.len() == 1 && cache.bindings.get_view(svc_a_id) is .Some(_)
+
+        let collide_follow_targets = retarget_pair(dedup_orig_targets, svc_b_lin, .Follow { lineage: miss_lin }, svc_a_lin, .Follow { lineage: miss_lin_collide })
+        assert bench_k2_service_names(mut read.cs, mut cache, dedup_def, collide_follow_targets.view_of()) == [miss_short.clone(), miss_short.clone()]
+        assert cache.bindings.len() == 3
+
+        let dup_miss_targets = retarget_pair(dedup_orig_targets, svc_b_lin, .Follow { lineage: miss_lin }, svc_a_lin, .Follow { lineage: miss_lin })
+        assert bench_k2_service_names(mut read.cs, mut cache, dedup_def, dup_miss_targets.view_of()) == [miss_short]
+        assert cache.bindings.len() == 3
+    }
+}
+
+test "K2 --frozen on a cold store refuses before creating a database, head or cache" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-frozen-cold")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "lib.blood", "namespace app;\npub fn one() -> u64 { 1 }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 2, b: 4, c: 6, d: 20 }, "")?
+        let lint = CliInvocation { read_only_store: true, ..b2b_inv("$dir/db", Command.Lint { targets: [], fix: Option<Apply>.None }) }
+        let out = b2b_lint(root, lint, id.clone())
+        assert out.code == 1u8 && out.text.contains("--read-only-store")
+        assert !(std.sys.Fs.exists("$dir/db") ?? true)
+        let prof = CliInvocation { read_only_store: true, ..b2b_inv("$dir/db", Command.Profile { req: ProfileRequest { entry: "app.one", mode: ProfileMode.Static } }) }
+        let pout = b2b_profile(root, prof, id.clone())
+        assert pout.code == 1u8 && pout.text.contains("--read-only-store")
+        let json = CliInvocation { read_only_store: true, format: blood.diag.RenderFormat.Json, ..b2b_inv("$dir/db", Command.Bench { req: BenchRequest {} }) }
+        let bout = b2b_bench(root, json, id)
+        assert bout.code == 1u8 && (try std.json.decode<std.json.Value>(bout.text.trim())).ok() is Option.Some
+        assert !(std.sys.Fs.exists("$dir/db") ?? true)
+    }
+}
+
+test "K2 --frozen refuses a checkout that differs from the accepted head and leaves the head alone" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-frozen-dirty")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "lib.blood", "namespace app;\npub fn one() -> u64 { 1 }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 2, b: 4, c: 6, d: 21 }, "")?
+        assert b2b_check(root, "$dir/db", id.clone()).code == 0u8
+        let head = b2b_head("$dir/db")
+        assert head.starts_with("bytes:")
+        b2b_put(root, "lib.blood", "namespace app;\npub fn one() -> u64 { 2 }\n")
+        let inv = CliInvocation { read_only_store: true, ..b2b_inv("$dir/db", Command.Lint { targets: [], fix: Option<Apply>.None }) }
+        let out = b2b_lint(root, inv, id)
+        assert out.code == 1u8 && out.text.contains("differs from the accepted head")
+        assert b2b_head("$dir/db") == head
+    }
+}
+
+test "K2 lint on a file names each finding by its real file and line and reads call names from the presentation" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-lint-scoped")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "other.blood", "namespace app;\nfn elsewhere() -> u64 { try { load()? } catch { _ => 9 } }\n")
+        // `noisy` reports through `log_fault`, which only the presentation's slot names tell
+        // apart from any other call; `quiet` swallows the failure.
+        b2b_put(root, "lib.blood", "namespace app;\nenum Boom { Oops }\nfn load() -> u64 fails { Boom } { fail Boom.Oops }\nfn log_fault() {}\nfn noisy() -> u64 { try { load()? } catch { _ => { log_fault(); 7 } } }\nfn quiet() -> u64 { try { load()? } catch { _ => 7 } }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 3, b: 5, c: 7, d: 22 }, "")?
+        let out = b2b_lint(root, b2b_inv("$dir/db", Command.Lint { targets: ["lib.blood"], fix: Option<Apply>.None }), id.clone())
+        assert out.code == 1u8
+        let silent: Vec<str> = []
+        for line in out.text.split("\n") { if line.contains("silent_catch") { silent.push(line.clone()) } }
+        assert silent.len() == 1
+        assert silent[0].contains("lib.blood:6:")
+        assert !out.text.contains("other.blood")
+        // A leaf name resolves like V1; a directory needs no trailing slash.
+        let leaf = b2b_lint(root, b2b_inv("$dir/db", Command.Lint { targets: ["quiet"], fix: Option<Apply>.None }), id.clone())
+        assert leaf.code == 1u8 && leaf.text.contains("lib.blood:6:")
+        let missing = b2b_lint(root, b2b_inv("$dir/db", Command.Lint { targets: ["nope_nothing"], fix: Option<Apply>.None }), id)
+        assert missing.code != 0u8 && missing.text.contains("nope_nothing")
+    }
+}
+
+test "K2 lint --dead keeps an impl for a dead type dead even when its trait is live" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-lint-dead-impl")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "main.blood", "namespace app;\ntrait Tag { fn tag(x: Self) -> u64 }\nstruct LiveBox { v: u64 }\nimpl Tag for LiveBox { fn tag(x: Self) -> u64 { x.v } }\nstruct DeadBox { v: u64 }\nimpl Tag for DeadBox { fn tag(x: Self) -> u64 { dead_impl_helper(x.v) } }\nfn dead_impl_helper(v: u64) -> u64 { v + 2 }\nfn main() -> u64 { Tag.tag(LiveBox { v: 1 }) }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 3, b: 5, c: 7, d: 23 }, "")?
+        let out = b2b_lint(root, b2b_inv("$dir/db", Command.Lint { targets: [], fix: Option<Apply>.None, dead: true }), id)
+        // `app.LiveBox` may still earn an `unmarked_copy` advice; only the dead report matters.
+        let parts = out.text.split("\ndead (")
+        assert parts.len() == 2
+        let dead = parts[1].clone()
+        assert dead.contains("app.DeadBox") && dead.contains("app.dead_impl_helper")
+        assert !dead.contains("app.LiveBox")
+    }
+}
+
+test "K2 bench run failures are one escaped JSON document" {
+    let stderr = "panic: \"boom\"\nat line 2\\tail"
+    let out = bench_k2_run_failed("app.bench_x", "exited with status 3", stderr, blood.diag.RenderFormat.Json)
+    assert out.code == 1u8
+    let v = (try std.json.decode<std.json.Value>(out.text.trim())).ok()
+    assert v is Option.Some
+    assert out.text.contains("\\\"boom\\\"") && out.text.contains("\\n")
+}
+
+test "K2 profile --static names real functions and files from the checked BIR" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-profile-static")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_std_workspace(root)
+        b2b_put(root, "src/app.blood", "namespace app;\npub fn sum_to(n: u64) -> u64 { let s: u64 = 0; for i: u64 in 0u64..n { s = s + i }; s }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 3, b: 5, c: 7, d: 24 }, "")?
+        let req = ProfileRequest { entry: "app.sum_to", mode: ProfileMode.Static }
+        let inv = CliInvocation { format: blood.diag.RenderFormat.Json, ..b2b_inv("$dir/db", Command.Profile { req }) }
+        let out = b2b_profile(root, inv, id)
+        assert out.code == 0u8
+        assert out.text.contains("app.sum_to") && out.text.contains("src/app.blood")
+        assert !out.text.contains("__blood_fn_")
+        assert (try std.json.decode<std.json.Value>(out.text.trim())).ok() is Option.Some
+    }
+}
+
+test "K2 lint --fix on a missing nested file never edits a same-named file elsewhere" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-lint-fix-missing")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let src = "namespace app;\n\npub fn pick(x: u64) -> u64 { x.clone() }\n"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "lib.blood", src)
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 30 }, "")?
+        let inv = b2b_inv("$dir/db", Command.Lint { targets: ["missing/lib.blood"], fix: Option.Some(Apply.Commit) })
+        let out = b2b_lint(root, inv, id)
+        assert out.code != 0u8 && out.text.contains("missing/lib.blood")
+        assert b2b_read(root, "lib.blood") == src
+    }
+}
+
+test "K2 lint --json refuses an invalid blood-lint.json with one JSON document" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-lint-config")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "lib.blood", "namespace app;\npub fn one() -> u64 { 1 }\n")
+        b2b_put(root, "blood-lint.json", "{\"allow\": [\"no_such_rule\"]}\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 31 }, "")?
+        let inv = CliInvocation { format: blood.diag.RenderFormat.Json, ..b2b_inv("$dir/db", Command.Lint { targets: [], fix: Option<Apply>.None }) }
+        let out = b2b_lint(root, inv, id)
+        assert out.code == 2u8 && out.text.contains("invalid_config") && out.text.contains("no_such_rule")
+        assert (try std.json.decode<std.json.Value>(out.text.trim())).ok() is Option.Some
+
+        // Malformed JSON and wrong field types report 1-based line:column in invalid_config.
+        b2b_put(root, "blood-lint.json", "{\n  \"allow\": [\"silent_catch\"],\n  \"lexicon\": \"yes\"\n}\n")
+        let bad_type = b2b_lint(root, inv, id)
+        assert bad_type.code == 2u8 && bad_type.text.contains("invalid_config")
+        assert bad_type.text.contains("field `lexicon`") && bad_type.text.contains("at 3:14")
+        assert (try std.json.decode<std.json.Value>(bad_type.text.trim())).ok() is Option.Some
+
+        b2b_put(root, "blood-lint.json", "{\n  \"allow\": [\n}\n")
+        let bad_syn = b2b_lint(root, inv, id)
+        assert bad_syn.code == 2u8 && bad_syn.text.contains("invalid_config") && bad_syn.text.contains("at 3:1")
+        assert (try std.json.decode<std.json.Value>(bad_syn.text.trim())).ok() is Option.Some
+
+        // Valid config: schema_version 1, errors 0, no duplicate diagnostics, and header spans on Site.Whole rules.
+        b2b_put(root, "blood-lint.json", "{}\n")
+        b2b_put(root, "lib.blood", """
+namespace app
+pub service Svc { fn ping() }
+pub struct Err {}
+@derive(Copy)
+pub struct Big { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64 }
+pub fn extra_fx() -> u64 needs { Svc } fails { Err } { 1 }
+pub fn orphan() -> u64 { 2 }
+pub fn main() -> u64 { 0 }
+test "cond" {
+    let flag = false
+    if flag { fail Err {} }
+}
+test "uses orphan" {
+    let _ = orphan()
+}
+""")
+        let rep = b2b_lint(root, inv, id)
+        assert rep.code == 1u8 && rep.text.starts_with("{\"schema_version\":1,")
+        let doc = std.json.decode<std.json.Value>(rep.text.trim())?
+        assert doc.get_view("diagnostics") is .None
+        assert doc.get_view("errors") is .Some(ev) && ev.as_u64() == .Some(0u64)
+        let .Some(.List { items }) = doc.get_view("findings") else {
+            fail blood.drive_core.Corrupt { what: "expected findings array", at: 0 }
+        }
+        let seen = 0u8
+        for i in 0..items.len() {
+            let item = items.get(i)
+            let .Some(rv) = item.get_view("rule") else { continue }
+            let .Some(rule) = rv.as_str_view() else { continue }
+            let bit = if rule == "large_copy_struct" { 1u8 }
+                else if rule == "unused_needs" { 2u8 }
+                else if rule == "unused_fails" { 4u8 }
+                else if rule == "unwired_export" { 8u8 }
+                else if rule == "conditional_assert" { 16u8 }
+                else { 0u8 }
+            if bit != 0u8 {
+                let .Some(sp) = item.get_view("span") else {
+                    fail blood.drive_core.Corrupt { what: "missing span for $rule", at: 0 }
+                }
+                assert sp.get_view("file") is .Some(fv) && fv.as_str_view() is .Some(file_s) && file_s == "lib.blood"
+                assert sp.get_view("line") is .Some(lv) && lv.as_u64() is .Some(ln) && ln > 0u64
+                assert sp.get_view("col") is .Some(cv) && cv.as_u64() is .Some(cn) && cn > 0u64
+                seen = seen | bit
+            }
+        }
+        assert seen == 31u8
+    }
+}
+
+test "K2 frozen injected capture must hold exactly the discovered tree beside the injected file" {
+    let a = blood.query.as_digest(blood.ingest.source_digest("a"))
+    let b = blood.query.as_digest(blood.ingest.source_digest("b"))
+    let held = Map.new<str, blood_core.ContentDigest>()
+    held.insert("lib.blood", a)
+    let same = Map.new<str, blood_core.ContentDigest>()
+    same.insert("lib.blood", a)
+    same.insert("driver.blood", b)
+    assert qv2_b2b_same_tree(held, same, "driver.blood")
+    let edited = Map.new<str, blood_core.ContentDigest>()
+    edited.insert("lib.blood", b)
+    edited.insert("driver.blood", b)
+    assert !qv2_b2b_same_tree(held, edited, "driver.blood")
+    let added = same.clone()
+    added.insert("new.blood", a)
+    assert !qv2_b2b_same_tree(held, added, "driver.blood")
+}
+
+test "K2 lint --dead seeds production only from a public @export outside test files" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-lint-dead-export")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "main.blood", "namespace app;\nfn main() -> u64 { 1 }\n@export(\"z_api\") pub fn z_api() -> i32 { zhelp() }\nfn zhelp() -> i32 { 1 }\n@export(\"p_api\") priv fn p_api() -> i32 { phelp() }\nfn phelp() -> i32 { 2 }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 32 }, "")?
+        let out = b2b_lint(root, b2b_inv("$dir/db", Command.Lint { targets: [], fix: Option<Apply>.None, dead: true }), id)
+        let parts = out.text.split("\ndead (")
+        assert parts.len() == 2
+        let dead = parts[1].clone()
+        assert dead.contains("app.phelp") && !dead.contains("app.zhelp")
+    }
+}
+
+test "K2 profile --prove proves exactly the requested definition, or every definition of a file" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-profile-prove-scope")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "lib.blood", "namespace app;\npub fn add(a: u64, b: u64) -> u64 { a + b }\npub fn twice(a: u64) -> u64 { add(a, a) * 2 }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 33 }, "")?
+        let one = b2b_profile(root, b2b_inv("$dir/db", Command.Profile { req: ProfileRequest { entry: "app.twice", mode: ProfileMode.Prove {} } }), id.clone())
+        assert one.code == 0u8
+        assert one.text.contains("def app.twice") && !one.text.contains("def app.add")
+        let file = b2b_profile(root, b2b_inv("$dir/db", Command.Profile { req: ProfileRequest { entry: "lib.blood", mode: ProfileMode.Prove {} } }), id.clone())
+        assert file.code == 0u8
+        assert file.text.contains("def app.twice") && file.text.contains("def app.add")
+        let missing = b2b_profile(root, b2b_inv("$dir/db", Command.Profile { req: ProfileRequest { entry: "nope.blood", mode: ProfileMode.Prove {} } }), id)
+        assert missing.code == 1u8 && missing.text.contains("no definition named")
+    }
+}
+
+test "K2 lint --fix counts expression rewrites as unported without leaking private keys and leaves advice out of what fails" {
+    let report = blood.lint.LintReport.empty()
+    let priv_key = blood.ingest.vis_private_key("src/a.blood", "app.secret")
+    report.push(blood.lint.LintFinding { rule: blood.lint.RuleId.RedundantSelfCopy, severity: blood.lint.Severity.Warning, def_name: priv_key, site: blood.Site.Expr { id: 0u32 }, message: "copy" })
+    report.push(blood.lint.LintFinding { rule: blood.lint.RuleId.BoolParamFlag, severity: blood.lint.Severity.Advice, def_name: "app.g", site: blood.Site.Expr { id: 1u32 }, message: "flag" })
+    let unported: Vec<str> = []
+    for f in report.findings {
+        let has_fix = blood.lint.LintFinding.fix(f) is .Some
+        if has_fix && f.site is blood.Site.Expr { unported.push(blood.ingest.vis_label(f.def_name)) }
+    }
+    assert unported.len() == 1 && unported[0] == "app.secret"
+    let plan = LintFixPlan { edits: [] }
+    // The advice never fails the fix; the unported warning does, and is named by declared label.
+    assert lint_k2_fix_left(report, plan) == 1u64
+    let json = lint_render_fix(report, Map.new(), LintFixOutcome { plan: plan.clone(), remaining: 1, unported: unported.clone() }, .None, .Json)
+    assert json.code == 1u8 && json.text.contains("\"unported\": 1") && json.text.contains("\"ok\": false") && !json.text.contains("~priv")
+    assert (try std.json.decode<std.json.Value>(json.text.trim())).ok() is Option.Some
+    let text = lint_render_fix(report, Map.new(), LintFixOutcome { plan: plan.clone(), remaining: 1, unported: unported.clone() }, .None, .Compact)
+    assert text.text.contains("not applied yet") && text.text.contains("app.secret") && !text.text.contains("~priv")
+    let advice = blood.lint.LintReport.empty()
+    advice.push(blood.lint.LintFinding { rule: blood.lint.RuleId.BoolParamFlag, severity: blood.lint.Severity.Advice, def_name: "app.g", site: blood.Site.Expr { id: 1u32 }, message: "flag" })
+    assert lint_k2_fix_left(advice, plan) == 0u64
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-lint-fix-priv-unported")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "lib.blood", "namespace app;\npriv fn secret(s: str) -> (str, str) { (s.copy(), s) }\npub fn use_secret(s: str) -> (str, str) { secret(s) }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 39 }, "")?
+        let out = b2b_lint(root, b2b_inv("$dir/db", Command.Lint { targets: [], fix: Option.Some(Apply.DryRun) }), id)
+        assert out.code == 1u8 && out.text.contains("app.secret") && !out.text.contains("~priv")
+    }
+}
+
+test "bench_k2_opts enables hardware counters for --save and --compare" {
+    let save_opts = bench_k2_opts(BenchRequest { save: .Some("base") })
+    assert save_opts.hw
+    let save_cfg = blood.runner.bench_config_from_opts(save_opts)
+    assert blood.runner.bench_driver_source(["app.bench_one"], save_cfg, save_opts.hw) is .Ok(src) && src.contains("HwCounters.open()")
+    assert bench_k2_opts(BenchRequest { compare: .Some("base") }).hw
+    assert !bench_k2_opts(BenchRequest { sums: .Some("sums.tsv") }).hw
+    assert !bench_k2_opts(BenchRequest {}).hw
+}
+
+test "K2 bench --compare switches the hardware counters on and validates its baseline before any evaluation" {
+    assert bench_k2_opts(BenchRequest { compare: Option.Some("base") }).hw
+    assert !bench_k2_opts(BenchRequest {}).hw
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-bench-compare")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "bench.blood", "namespace app;\nfn bench_one() -> u64 { 1 }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 34 }, "")?
+        let req = BenchRequest { compare: Option.Some("$dir/no-such-baseline.json") }
+        let inv = CliInvocation { format: blood.diag.RenderFormat.Json, ..b2b_inv("$dir/db", Command.Bench { req }) }
+        let out = b2b_bench(root, inv, id)
+        assert out.code == 1u8 && out.text.contains("baseline_missing")
+        assert (try std.json.decode<std.json.Value>(out.text.trim())).ok() is Option.Some
+        assert !(std.sys.Fs.exists("$dir/db") ?? true)
+    }
+}
+
+test "K2 bench and profile resolve bare --save and --compare tags against root when root != cwd" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-root-tags")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_std_workspace(root)
+        b2b_put(root, "src/app.blood", "namespace app;\npub fn sum_to(n: u64) -> u64 { n }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 35 }, "")?
+        let flavor = std.path.host_flavor()
+        let style = blood.drive_core.host_path_style()
+        let want_bench = blood.drive_core.join_root_rel_for(root, ".blood/bench/base.jsonl", style)
+        let want_prof = blood.drive_core.join_root_rel_for(root, ".blood/profile/base.jsonl", style)
+
+        let b_miss = b2b_bench(root, b2b_inv("$dir/db-miss", .Bench { req: BenchRequest { compare: .Some("base") } }), id)
+        assert b_miss.code == 1u8 && b_miss.text.contains(want_bench) && b_miss.text.contains("file not found")
+        assert !(std.sys.Fs.exists("$dir/db-miss") ?? true)
+
+        let unnorm_bench = cli_join_rel_in(flavor, root, "./.blood/bench/base.jsonl")
+        let b_same = b2b_bench(root, CliInvocation { format: .Json, ..b2b_inv("$dir/db-same", .Bench { req: BenchRequest { save: .Some("base"), compare: .Some(unnorm_bench), filter: "no_such_bench" } }) }, id)
+        assert b_same.code == 1u8 && b_same.text.contains("\"no_benchmarks\"")
+
+        let p_miss = b2b_profile(root, b2b_inv("$dir/db-prof", .Profile { req: ProfileRequest { entry: "app.sum_to", release_only: true, compare: .Some("base") } }), id)
+        assert p_miss.code == 1u8 && p_miss.text.contains("file not found") && p_miss.text.contains(want_prof)
+
+        if !(std.os.target() is .Windows | .Wasm) {
+            std.sys.Fs.make_dir_all("$dir/other/sub")?
+            std.os.symlink("$dir/other/sub", "$root/link")?
+            let b_link = b2b_bench(root, CliInvocation { format: .Json, ..b2b_inv("$dir/db-link", .Bench { req: BenchRequest { save: .Some("base"), compare: .Some("$root/link/../.blood/bench/base.jsonl"), filter: "no_such_bench" } }) }, id)
+            assert b_link.code == 1u8 && b_link.text.contains("baseline_missing")
+            assert !(std.sys.Fs.exists("$dir/db-link") ?? true)
+        }
+    }
+}
+
+/// One field of a `--json` object, or `Null` when it has none.
+fn b2b_json_get(v: std.json.Value, key: str) -> std.json.Value {
+    if v is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] == key { return values[i].clone() } }
+    }
+    std.json.Value.Null
+}
+
+/// `target.<field>` of a `--json` profile report, or "" when it is missing.
+fn b2b_profile_target(text: str, field: str) -> str {
+    let v = std.json.decode<std.json.Value>(text.trim()) ?? .Null
+    match b2b_json_get(b2b_json_get(v, "target"), field) {
+        std.json.Value.Str { value } => value.clone()
+        _ => ""
+    }
+}
+
+/// A `--json --static` profile of `entry`.
+fn b2b_static_json(db: str, entry: str) -> CliInvocation {
+    CliInvocation { format: blood.diag.RenderFormat.Json, ..b2b_inv(db, Command.Profile { req: ProfileRequest { entry: entry.clone(), mode: ProfileMode.Static } }) }
+}
+
+/// The compact lint lines that report `rule` on the definition shown as `label`.
+fn b2b_rule_lines(text: str, rule: str, label: str) -> u64 {
+    let n = 0u64
+    for line in text.split("\n") { if line.contains("[$rule]") && line.contains("($label)") { n += 1 } }
+    n
+}
+
+test "K2 lint decodes Contract.Fields for nominal structs/enums across multi-hop, refined, non-Copy and cyclic graphs" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-lint-copy-hops")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        let src = "namespace app;\n"
+        // Positive chain: Copy `Pt` -> Copy `Outer` -> unmarked `GoodWrap` / `GoodEnum`, plus transitive refined hop.
+        src.push("@derive(Copy) pub struct Pt { x: i32, y: i32 }\n")
+        src.push("@derive(Copy) pub struct Outer { p: Pt }\n")
+        src.push("pub struct GoodWrap { o: Outer }\n")
+        src.push("pub enum GoodEnum { Empty, At { o: Outer } }\n")
+        src.push("pub type PosOuter = Outer where self.p.x >= 0\n")
+        src.push("pub struct GoodRefinedWrap { o: PosOuter }\n")
+        // Negative controls: owning `str`, unmarked affine `UnmarkedOuter`, 2-hop non-Copy nominals, and cycles.
+        src.push("pub struct HoldStr { s: str }\n")
+        src.push("pub struct UnmarkedOuter { p: Pt }\n")
+        src.push("pub struct BadWrap { o: UnmarkedOuter }\n")
+        src.push("pub enum BadEnum { Empty, At { o: UnmarkedOuter } }\n")
+        src.push("pub type BadOuter = UnmarkedOuter where self.p.x >= 0\n")
+        src.push("pub struct BadRefinedWrap { o: BadOuter }\n")
+        src.push("@derive(Copy) pub struct Boxed<T> { v: T }\n")
+        src.push("pub struct BadBoxWrap { b: Boxed<HoldStr> }\n")
+        src.push("pub enum List { Nil, Cons { head: u64, tail: List } }\n")
+        src.push("pub enum Tree { Leaf { v: u64 }, Branch { node: BranchNode } }\n")
+        src.push("pub struct BranchNode { left: Tree, right: Tree }\n")
+        b2b_put(root, "lib.blood", src)
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 6, b: 1, c: 2, d: 40 }, "")?
+        let out = b2b_lint(root, b2b_inv("$dir/db", Command.Lint { targets: [], fix: Option<Apply>.None }), id)
+        assert out.code == 0u8
+        assert b2b_rule_lines(out.text, "unmarked_copy", "app.Pt") == 0u64
+        assert b2b_rule_lines(out.text, "unmarked_copy", "app.Outer") == 0u64
+        assert b2b_rule_lines(out.text, "unmarked_copy", "app.GoodWrap") == 1u64
+        assert b2b_rule_lines(out.text, "unmarked_copy", "app.GoodEnum") == 1u64
+        assert b2b_rule_lines(out.text, "unmarked_copy", "app.GoodRefinedWrap") == 1u64
+        assert b2b_rule_lines(out.text, "unmarked_copy", "app.UnmarkedOuter") == 1u64
+        assert b2b_rule_lines(out.text, "unmarked_copy", "app.HoldStr") == 0u64
+        assert b2b_rule_lines(out.text, "unmarked_copy", "app.BadWrap") == 0u64
+        assert b2b_rule_lines(out.text, "unmarked_copy", "app.BadEnum") == 0u64
+        assert b2b_rule_lines(out.text, "unmarked_copy", "app.BadRefinedWrap") == 0u64
+        assert b2b_rule_lines(out.text, "unmarked_copy", "app.BadBoxWrap") == 0u64
+        assert b2b_rule_lines(out.text, "unmarked_copy", "app.List") == 0u64
+        assert b2b_rule_lines(out.text, "unmarked_copy", "app.Tree") == 0u64
+        assert b2b_rule_lines(out.text, "unmarked_copy", "app.BranchNode") == 0u64
+    }
+}
+
+test "K2 lint keys two packages' private items by file, strips ./ on file:name, prefers public over priv, and never leaks ~priv" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-lint-priv-affine")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        b2b_put(root, "workspace.blood", "Workspace { members: [\"pkg_a\", \"pkg_b\"] }\n")
+        b2b_put(root, "pkg_a/package.blood", "Package { name: \"pkg_a\", version: \"0.1.0\" }\n")
+        b2b_put(root, "pkg_b/package.blood", "Package { name: \"pkg_b\", version: \"0.1.0\" }\n")
+        b2b_put(root, "pkg_a/util.blood", "namespace util;\npriv struct Pair { a: u64, b: u64 }\npriv fn pick(x: u64) -> u64 { x.clone() }\npub fn chosen(x: u64) -> u64 { x.clone() }\n")
+        b2b_put(root, "pkg_b/util.blood", "namespace util;\npriv struct Pair { a: u64, b: u64 }\npriv fn pick(x: u64) -> u64 { x.clone() }\npriv fn chosen(x: u64) -> u64 { x.clone() }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 6, b: 1, c: 2, d: 41 }, "")?
+        let inv = b2b_inv("$dir/db", Command.Lint { targets: [], fix: Option<Apply>.None })
+        // Without the config each package's `Pair` is offered copy under its own file and name.
+        let open = b2b_lint(root, inv.clone(), id.clone())
+        assert b2b_rule_lines(open.text, "unmarked_copy", "util.Pair") == 2u64
+        assert !open.text.contains("pkg_a:") && !open.text.contains("pkg_b:") && !open.text.contains("~priv")
+        // Ambiguous private query formats usable `file:name` selectors in both text and JSON, never `~priv:`.
+        let ambig_json = b2b_lint(root, CliInvocation { format: blood.diag.RenderFormat.Json, ..b2b_inv("$dir/db-ambig", Command.Lint { targets: ["util.Pair"], fix: Option<Apply>.None }) }, id.clone())
+        assert ambig_json.code == 1u8 && !ambig_json.text.contains("~priv")
+        assert ambig_json.text.contains("\"pkg_a/util.blood:util.Pair\"") && ambig_json.text.contains("\"pkg_b/util.blood:util.Pair\"")
+        assert (try std.json.decode<std.json.Value>(ambig_json.text.trim())).ok() is Option.Some
+        // Round-trip the exact selector printed in the ambiguity diagnostic, including from a
+        // subdirectory whose discovered workspace root is `..` (where `lint_rel_key` prepends cwd).
+        let one_pair = b2b_lint(root, b2b_inv("$dir/db-pair", .Lint { targets: ["pkg_a/util.blood:util.Pair"], fix: .None }), id.clone())
+        assert one_pair.code == 0u8 && b2b_rule_lines(one_pair.text, "unmarked_copy", "util.Pair") == 1u64
+        let one_exact = b2b_lint(root, b2b_inv("$dir/db-exact", .Lint { targets: ["pkg_a/util.blood:util.pick"], fix: .Some(.DryRun) }), id.clone())
+        assert one_exact.code == 0u8 && b2b_rule_lines(one_exact.text, "redundant_self_copy", "util.pick") == 1u64 && one_exact.text.contains("pkg_a/util.blood") && !one_exact.text.contains("pkg_b/util.blood")
+        let empty_def = blood.Def { stem: blood.zero_hash(), iface_stem: blood.zero_hash(), kind: blood.DefKind.Struct { origin: [0u8; 16], ownership: blood.DeclOwnership.Affine, type_params: [], fields: [] }, slots: [], group: Option.None, refs: [], types: [], exprs: [], pats: [] }
+        let subdir_members: Vec<LintMember> = [
+            LintMember { id: blood_core.DefId { hi: 1, lo: 1 }, name: blood_core.DefName { pkg: "pkg_a", ns: "util", label: "Pair" }, key: lint_k2_key(blood.query.Visibility.Private, "pkg_a/util.blood", "util.Pair"), full: "util.Pair", path: "pkg_a/util.blood", is_test: false, vis: blood.lint.Visibility.Private, trust: blood.PackageTrust.User, def: empty_def.clone(), open: [], sig: .None, def_hash: blood.zero_hash(), checked: .None, env: blood.Sigs.empty(), refs: [], line: 1, lines: 1, source: "", presentation: .None, ctx: .None, exported: false, derived: false },
+            LintMember { id: blood_core.DefId { hi: 1, lo: 2 }, name: blood_core.DefName { pkg: "pkg_b", ns: "util", label: "Pair" }, key: lint_k2_key(blood.query.Visibility.Private, "pkg_b/util.blood", "util.Pair"), full: "util.Pair", path: "pkg_b/util.blood", is_test: false, vis: blood.lint.Visibility.Private, trust: blood.PackageTrust.User, def: empty_def, open: [], sig: .None, def_hash: blood.zero_hash(), checked: .None, env: blood.Sigs.empty(), refs: [], line: 1, lines: 1, source: "", presentation: .None, ctx: .None, exported: false, derived: false },
+        ]
+        let subdir_rows = lint_k2_symbol_rows(subdir_members.view_of(), "..", "pkg_a/util.blood:util.Pair")
+        let subdir_sym = lint_k2_finish_symbol(subdir_members.view_of(), "pkg_a/util.blood:util.Pair", subdir_rows, .Compact)
+        assert subdir_sym is Result.Ok(value) && value == lint_k2_key(blood.query.Visibility.Private, "pkg_a/util.blood", "util.Pair")
+        // File-scoped selectors work with or without a leading `./` (DryRun on a fixable expression
+        // rewrite prints the selected edit path; `unmarked_copy` is `Site.Whole` and non-fixable).
+        let one = b2b_lint(root, b2b_inv("$dir/db-one", .Lint { targets: ["./pkg_a/util.blood:util.pick"], fix: .Some(.DryRun) }), id.clone())
+        assert one.code == 0u8 && b2b_rule_lines(one.text, "redundant_self_copy", "util.pick") == 1u64 && one.text.contains("pkg_a/util.blood") && !one.text.contains("pkg_b/util.blood")
+        // A unique `Public` match wins over another package's `priv` helper by full or leaf name.
+        let pub_win = b2b_lint(root, b2b_inv("$dir/db-pub", .Lint { targets: ["util.chosen"], fix: .Some(.DryRun) }), id.clone())
+        assert pub_win.code == 0u8 && b2b_rule_lines(pub_win.text, "redundant_self_copy", "util.chosen") == 1u64 && pub_win.text.contains("pkg_a/util.blood") && !pub_win.text.contains("pkg_b/util.blood")
+        let leaf_win = b2b_lint(root, b2b_inv("$dir/db-leaf", .Lint { targets: ["chosen"], fix: .Some(.DryRun) }), id.clone())
+        assert leaf_win.code == 0u8 && b2b_rule_lines(leaf_win.text, "redundant_self_copy", "util.chosen") == 1u64 && leaf_win.text.contains("pkg_a/util.blood") && !leaf_win.text.contains("pkg_b/util.blood")
+        let json = b2b_lint(root, CliInvocation { format: blood.diag.RenderFormat.Json, ..inv.clone() }, id.clone())
+        assert json.text.contains("\"util.Pair\"") && !json.text.contains("pkg_a:") && !json.text.contains("~priv")
+        b2b_put(root, "blood-lint.json", "{\"affine\": [\"util.Pair\"]}\n")
+        let kept = b2b_lint(root, inv, id)
+        assert b2b_rule_lines(kept.text, "unmarked_copy", "util.Pair") == 0u64
+        assert !kept.text.contains("pkg_a:") && !kept.text.contains("pkg_b:")
+    }
+}
+
+test "K2 lint --fix keeps an all-CRLF file CRLF" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-lint-fix-crlf")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let src = "namespace app;\r\n\r\npub fn pick(x: u64) -> u64 {\r\n    x.clone()\r\n}\r\n"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "lib.blood", src)
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 6, b: 1, c: 2, d: 42 }, "")?
+        let wrote = b2b_lint(root, b2b_inv("$dir/db", Command.Lint { targets: [], fix: Option.Some(Apply.Commit) }), id)
+        assert wrote.text.contains("committed")
+        let after = b2b_read(root, "lib.blood")
+        assert after.contains("pub fn pick(x: u64) -> u64 {\r\n    x\r\n}")
+        // Every line still ends in CRLF: no bare LF was inserted.
+        for i in 0..after.len() { if after.byte(i) == '\n' { assert i > 0 && after.byte(i - 1) == '\r' } }
+    }
+}
+
+test "K2 lint --fix never adds @derive(Copy) to FFI handles or move-only structs" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-lint-fix-no-copy")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let src = "namespace std.ffi;\n@derive(Copy)\n@repr(transparent)\npub struct MutPtr<T> { priv addr: u64 }\nnamespace repro;\npub struct Handle { priv p: std.ffi.MutPtr<u8> }\npub fn Handle.open(p: std.ffi.MutPtr<u8>) -> Handle { Handle { p } }\npub fn Handle.close(move h: Handle) { let _ = h.p }\npub struct Ticket { priv id: u64 }\npub fn Ticket.new(id: u64) -> Ticket { Ticket { id } }\npub fn Ticket.spend(move t: Ticket) -> u64 { t.id }\npub fn use_once(p: std.ffi.MutPtr<u8>) -> u64 {\n    let h = Handle.open(p)\n    Handle.close(move h)\n    let t = Ticket.new(1u64)\n    Ticket.spend(move t)\n}\n"
+        b2b_put(root, "package.blood", "Package { name: \"repro\", version: \"0.1.0\" }\n")
+        b2b_put(root, "lib.blood", src)
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 6, b: 1, c: 2, d: 45 }, "")?
+        assert b2b_check(root, "$dir/db", id.clone()).code == 0u8
+        let out = b2b_lint(root, b2b_inv("$dir/db", .Lint { targets: [], fix: .Some(.Commit) }), id.clone())
+        assert out.code == 0u8 && !out.text.contains("committed")
+        // Raw FFI pointer handle is skipped; plain-bits `Ticket` stays advice-only with opt-out guidance.
+        assert b2b_rule_lines(out.text, "unmarked_copy", "repro.Handle") == 0u64
+        assert b2b_rule_lines(out.text, "unmarked_copy", "repro.Ticket") == 1u64
+        assert out.text.contains("linear struct") && out.text.contains("affine") && out.text.contains("blood-lint.json")
+        assert b2b_read(root, "lib.blood") == src
+        // Double-close and double-spend remain rejected after `lint --fix`.
+        b2b_put(root, "lib.blood", "${src}pub fn double_close(p: std.ffi.MutPtr<u8>) { let h = Handle.open(p); Handle.close(move h); Handle.close(move h) }\n")
+        let dc = b2b_check(root, "$dir/db", id.clone())
+        assert dc.code != 0u8 && dc.text.contains("use_after_move")
+        b2b_put(root, "lib.blood", "${src}pub fn double_spend() -> u64 { let t = Ticket.new(1u64); let a = Ticket.spend(move t); a + Ticket.spend(move t) }\n")
+        let ds = b2b_check(root, "$dir/db", id)
+        assert ds.code != 0u8 && ds.text.contains("use_after_move")
+    }
+}
+
+test "K2 profile refuses an entry that names nothing or one name in two packages without doubling paths, and prefers public over priv" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-profile-resolve")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        b2b_put(root, "workspace.blood", "Workspace { members: [\"pkg_a\", \"pkg_b\"] }\n")
+        b2b_put(root, "pkg_a/package.blood", "Package { name: \"pkg_a\", version: \"0.1.0\" }\n")
+        b2b_put(root, "pkg_b/package.blood", "Package { name: \"pkg_b\", version: \"0.1.0\" }\n")
+        b2b_put(root, "pkg_a/work.blood", "namespace app;\npriv fn work() -> u64 { 1 }\npub fn chosen() -> u64 { 10 }\n")
+        let prove_src = "namespace app;\npriv fn work() -> u64 { let x = 2u64; x + 2 }\n"
+        prove_src.push("priv fn chosen() -> u64 { let x = 20u64; x + 20 }\n")
+        b2b_put(root, "pkg_b/work.blood", prove_src)
+        b2b_put(
+            root,
+            "pkg_b/private_entry.blood",
+            "namespace app;\npriv fn private_entry() -> u64 { 0 }\n",
+        )
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 6, b: 1, c: 2, d: 43 }, "")?
+        let missing = b2b_profile(root, CliInvocation { format: blood.diag.RenderFormat.Json, ..b2b_inv("$dir/db", Command.Profile { req: ProfileRequest { entry: "app.nope", mode: ProfileMode.Static } }) }, id.clone())
+        assert missing.code == 1u8 && missing.text.contains("\"not_found\"") && missing.text.contains("app.nope")
+        assert (try std.json.decode<std.json.Value>(missing.text.trim())).ok() is Option.Some
+        let both = b2b_profile(root, CliInvocation { format: blood.diag.RenderFormat.Json, ..b2b_inv("$dir/db", Command.Profile { req: ProfileRequest { entry: "app.work", mode: ProfileMode.Static } }) }, id.clone())
+        assert both.code == 1u8 && both.text.contains("\"ambiguous_target\"")
+        assert both.text.contains("pkg_a/work.blood, pkg_b/work.blood")
+        assert !both.text.contains("pkg_a/pkg_a/") && !both.text.contains("pkg_b/pkg_b/")
+        assert (try std.json.decode<std.json.Value>(both.text.trim())).ok() is Option.Some
+        // A unique `pub` entry wins over another package's `priv` helper of the same dotted name.
+        let prove_pub = b2b_profile(root, b2b_inv("$dir/db-pub", Command.Profile { req: ProfileRequest { entry: "app.chosen", mode: ProfileMode.Prove {} } }), id.clone())
+        assert prove_pub.code == 0u8 && !prove_pub.text.contains("ambiguous_target")
+        let static_pub = b2b_profile(root, b2b_inv("$dir/db-pub", Command.Profile { req: ProfileRequest { entry: "app.chosen", mode: ProfileMode.Static } }), id.clone())
+        assert static_pub.code == 0u8 && static_pub.text.contains("app.chosen") && !static_pub.text.contains("ambiguous_target")
+        let decl_pub = V2Decl { store_name: "app.chosen", name: blood_core.DefName { pkg: "pkg_a", ns: "app", label: "chosen" }, lexical: "app", path: "pkg_a/work.blood", is_test: false, key: blood.ingest.bind_key_of_store_name("app.chosen"), lineage: blood.ingest.zero_lineage() }
+        let decl_priv = V2Decl { store_name: blood.ingest.vis_private_key("pkg_b/work.blood", "app.chosen"), name: blood_core.DefName { pkg: "pkg_b", ns: "app", label: "chosen" }, lexical: "app", path: "pkg_b/work.blood", is_test: false, key: blood.ingest.bind_key_of_store_name(blood.ingest.vis_private_key("pkg_b/work.blood", "app.chosen")), lineage: blood.ingest.zero_lineage() }
+        let decls_both: Vec<V2Decl> = [decl_priv, decl_pub]
+        let hit = qv2_b2b_entry(decls_both.view_of(), "app.chosen")
+        assert hit is Result.Ok(1u64)
+        let prove_private = b2b_profile(
+            root,
+            b2b_inv(
+                "$dir/db-private",
+                Command.Profile {
+                    req: ProfileRequest {
+                        entry: "pkg_b/work.blood",
+                        mode: .Prove {},
+                    },
+                },
+            ),
+            id,
+        )
+        assert prove_private.code == 0u8
+        assert prove_private.text.contains("def app.work")
+        assert prove_private.text.contains("def app.chosen")
+        assert !prove_private.text.contains("pkg_a/work.blood")
+        let prove_entry = b2b_profile(
+            root,
+            b2b_inv(
+                "$dir/db-private",
+                Command.Profile {
+                    req: ProfileRequest {
+                        entry: "pkg_b/private_entry.blood",
+                        mode: .Prove {},
+                    },
+                },
+            ),
+            id,
+        )
+        assert prove_entry.code == 0u8
+        let build_private = b2b_build(
+            root,
+            b2b_inv(
+                "$dir/db-private",
+                Command.Build {
+                    entry: "pkg_b/private_entry.blood",
+                    out: "$dir/private.ll",
+                    emit_ir: true,
+                },
+            ),
+            id,
+        )
+        assert build_private.code == 1u8
+        assert build_private.text.contains("a binary entry must be `pub`")
+        let text = b2b_profile(root, b2b_inv("$dir/db", Command.Profile { req: ProfileRequest { entry: "app.nope", mode: ProfileMode.Static } }), id)
+        assert text.code == 1u8 && text.text.starts_with("profile: no definition named")
+    }
+}
+
+test "K2 lint_k2_file never falls back from a subdirectory miss onto an unrelated root file" {
+    let observed = Map.new<str, blood_core.ContentDigest>()
+    observed.insert("lib.blood", blood.query.as_digest(blood.ingest.source_digest("namespace app;\n")))
+    // From `cwd = /repo/src`, `qv2_target` produces `rel = "src/lib.blood"`: missing there must stay missing.
+    assert lint_k2_file(observed, "src/lib.blood", "lib.blood") is Option.None
+    assert lint_k2_file(observed, "src/lib.blood", "./lib.blood") is Option.None
+    // From the checkout root, `rel == "lib.blood"` still resolves `./lib.blood` and `lib.blood`.
+    assert lint_k2_file(observed, "lib.blood", "lib.blood") == Option.Some("lib.blood")
+    assert lint_k2_file(observed, "lib.blood", "./lib.blood") == Option.Some("lib.blood")
+}
+
+test "K2 profile refuses malformed UTF-8 in --sums with sums_malformed instead of treating it as empty" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-profile-bad-sums")?
+        defer { std.os.remove_all(dir) ?? () }
+        let bad_sums = "$dir/bad.sums"
+        std.sys.Fs.write(bad_sums.clone(), [0xFFu8, 0xFEu8, 0x0Au8]) ?? ()
+        let loaded = prof_k2_load_sums(bad_sums.clone(), blood.diag.RenderFormat.Json)
+        match loaded {
+            Result.Ok { .. } => assert false
+            Result.Err(error) => {
+                assert error.code == 1u8 && error.text.contains("\"sums_malformed\"")
+                assert (try std.json.decode<std.json.Value>(error.text.trim())).ok() is Option.Some
+            }
+        }
+        let root = "$dir/app"
+        b2b_std_workspace(root)
+        b2b_put(root, "src/app.blood", "namespace app;\npub fn sum_to(n: u64) -> u64 { n }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 6, b: 1, c: 2, d: 46 }, "")?
+        let req = ProfileRequest { entry: "app.sum_to", release_only: true, sums: Option.Some(bad_sums) }
+        let inv = CliInvocation { format: blood.diag.RenderFormat.Json, ..b2b_inv("$dir/db", Command.Profile { req }) }
+        let out = b2b_profile(root, inv, id)
+        assert out.code == 1u8 && out.text.contains("\"sums_malformed\"")
+        assert (try std.json.decode<std.json.Value>(out.text.trim())).ok() is Option.Some
+    }
+}
+
+priv extern service B2bPosixLink {
+    @target(os = "linux", os = "macos") fn symlink(target: str, linkpath: str) -> i32 fails { std.os.Errno } = "symlink";
+    @target(os = "linux", os = "macos") fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
+}
+
+priv fn commit_expect_abort(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    changes: [FileEditPlan],
+) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, ReplaceFaultGate } {
+    let outcome = provide { ReplaceFaultHook } {
+        commit_file_edits_hooked(mut disk, root, changes, ".blood-lint")
+    }
+    match outcome {
+        .Aborted { abort, unrestored } => lint_fix_render_abort(abort, unrestored, .Json)
+        .Applied { .. } => {
+            assert false
+            blood.diag.Rendered { text: "", code: 0 }
+        }
+    }
+}
+
+test "K2 lint --fix refuses symlinks and FIFOs before reading and preserves abort kinds across clean or blocked rollback" {
+    provide { std.os.Libc, std.sys.SystemFs, ReplaceFaultStore } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-lint-fix-rollback")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let base_a = "namespace app;\nstruct A { x: u64 }\n"
+        let fixed_a = "namespace app;\n@derive(Copy)\nstruct A { x: u64 }\n"
+        let base_b = "namespace app;\nstruct B { x: u64 }\n"
+        let fixed_b = "namespace app;\n@derive(Copy)\nstruct B { x: u64 }\n"
+        b2b_put(root, "a.blood", base_a)
+        b2b_put(root, "b.blood", base_b)
+        if std.os.target_os() < 2 {
+            k2f_chmod("$root/a.blood", 384)?
+            assert k2f_perm("$root/a.blood")? == 384
+        }
+        assert checkout_no_symlink_under(root, "a.blood")
+        assert !checkout_no_symlink_under(root, "missing.blood")
+        assert !checkout_no_symlink_under(dir, "app")
+        let disk = blood.drive_core.system_disk()
+        let pair: Vec<FileEditPlan> = [
+            FileEditPlan { path: "a.blood", base: base_a.clone(), next: fixed_a.clone() },
+            FileEditPlan { path: "b.blood", base: base_b.clone(), next: fixed_b.clone() },
+        ]
+
+        // Clean rollback via `commit_file_edits_hooked` preserves `"not_a_file"` and `"stale"`
+        // (not `"write_failed"`) and restores `a.blood` bytes and mode.
+        ReplaceFaultGate.arm("", .Pass, .Pass, .None)
+        ReplaceFaultGate.arm_before("$root/a.blood", [.Remove { path: "$root/b.blood" }])
+        let r_naf = commit_expect_abort(mut disk, root, pair.view_of())
+        assert r_naf.code == 1 && r_naf.text.contains("\"not_a_file\"") && b2b_read(root, "a.blood") == base_a
+        if std.os.target_os() < 2 { assert k2f_perm("$root/a.blood")? == 384 }
+
+        b2b_put(root, "a.blood", base_a)
+        b2b_put(root, "b.blood", base_b)
+        if std.os.target_os() < 2 { k2f_chmod("$root/a.blood", 488)? }
+        ReplaceFaultGate.arm("", .Pass, .Pass, .None)
+        let r_stale = commit_expect_abort(mut disk, root, [
+            FileEditPlan { path: "a.blood", base: base_a.clone(), next: fixed_a.clone() },
+            FileEditPlan { path: "b.blood", base: "namespace app;\nstruct Old {}\n", next: fixed_b.clone() },
+        ])
+        assert r_stale.code == 1 && r_stale.text.contains("\"stale\"") && b2b_read(root, "a.blood") == base_a
+        if std.os.target_os() < 2 { assert k2f_perm("$root/a.blood")? == 488 }
+
+        b2b_put(root, "a.blood", base_a)
+        if std.os.target_os() < 2 { k2f_chmod("$root/a.blood", 384)? }
+        ReplaceFaultGate.arm("$root/b.blood", .FailBefore, .Pass, .None)
+        let r_wf = commit_expect_abort(mut disk, root, pair.view_of())
+        assert r_wf.code == 1 && r_wf.text.contains("\"write_failed\"") && b2b_read(root, "a.blood") == base_a
+        if std.os.target_os() < 2 { assert k2f_perm("$root/a.blood")? == 384 }
+
+        if std.os.target_os() < 2 {
+            // Multi-file commit: `a.blood` (0600) and `b.blood` (0750) are rewritten first
+            // (`DefName` order: `pick_a` < `pick_b` < `pick_c`), then `c.blood` (0444) is refused and rollback
+            // restores both earlier files' original bytes and exact modes.
+            let root2 = "$dir/app-fail"
+            let src_a = "namespace app;\n\npub fn pick_a(v: u64) -> u64 { v.clone() }\n"
+            let src_b = "namespace app;\n\npub fn pick_b(v: u64) -> u64 { v.clone() }\n"
+            let src_c = "namespace app;\n\npub fn pick_c(v: u64) -> u64 { v.clone() }\n"
+            b2b_put(root2, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+            b2b_put(root2, "a.blood", src_a)
+            b2b_put(root2, "b.blood", src_b)
+            b2b_put(root2, "c.blood", src_c)
+            k2f_chmod("$root2/a.blood", 384)?
+            k2f_chmod("$root2/b.blood", 488)?
+            k2f_chmod("$root2/c.blood", 292)?
+            let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 47 }, "")?
+            let apply_fail = CliInvocation {
+                format: .Json,
+                ..b2b_inv("$dir/db-fail", .Lint { targets: [], fix: .Some(.Commit) })
+            }
+            let failed = provide { std.sys.SystemProcess } { b2b_lint(root2, apply_fail, id) }
+            assert failed.code == 1
+                && failed.text.contains("\"write_failed\"")
+                && failed.text.contains("cannot write c.blood; nothing was changed")
+            assert b2b_read(root2, "a.blood") == src_a && k2f_perm("$root2/a.blood")? == 384
+            assert b2b_read(root2, "b.blood") == src_b && k2f_perm("$root2/b.blood")? == 488
+            assert b2b_read(root2, "c.blood") == src_c && k2f_perm("$root2/c.blood")? == 292
+
+            // Symlink and FIFO swapped into already-written paths (even pointing to `fixed_a`!)
+            // before rollback are refused, leaving `victim.blood` untouched and both unrestored.
+            let victim = "$dir/victim.blood"
+            std.sys.Fs.write(victim, std.bytes.of_str(fixed_a)) ?? ()
+            b2b_put(root, "a.blood", base_a)
+            b2b_put(root, "pipe.blood", base_a)
+            b2b_put(root, "b.blood", base_b)
+            ReplaceFaultGate.arm("$root/b.blood", .FailBefore, .Pass, .None)
+            ReplaceFaultGate.arm_before("$root/b.blood", [
+                .SwapSymlink { path: "$root/a.blood", target: victim.clone() },
+                .SwapFifo { path: "$root/pipe.blood" },
+            ])
+            let r_lost = commit_expect_abort(mut disk, root, [
+                FileEditPlan { path: "a.blood", base: base_a.clone(), next: fixed_a.clone() },
+                FileEditPlan { path: "pipe.blood", base: base_a.clone(), next: fixed_a.clone() },
+                FileEditPlan { path: "b.blood", base: base_b.clone(), next: fixed_b.clone() },
+            ])
+            assert !checkout_no_symlink_under(root, "a.blood")
+            assert !checkout_no_symlink_under(root, "pipe.blood")
+            assert r_lost.code == 1
+                && r_lost.text.contains("\"write_failed\"")
+                && r_lost.text.contains("a.blood")
+                && r_lost.text.contains("pipe.blood")
+            let st = std.sys.Fs.lstat("$root/a.blood")?
+            assert st.kind is .Symlink
+            let victim_raw = std.sys.Fs.read(victim) ?? []
+            assert ((try std.bytes.to_str(victim_raw.view_of())).ok() ?? "") == fixed_a
+        }
+    }
+}
+
+priv fn lint_fix_seed_abc(root: str, src_a: str, src_b: str, src_c: str) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
+    b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+    b2b_put(root, "a.blood", src_a)
+    b2b_put(root, "b.blood", src_b)
+    b2b_put(root, "c.blood", src_c)
+    if std.os.target_os() < 2 {
+        k2f_chmod("$root/a.blood", 384)?
+        k2f_chmod("$root/b.blood", 488)?
+        k2f_chmod("$root/c.blood", 416)?
+    }
+}
+
+priv fn lint_fix_exec_hooked(
+    root: str,
+    db: str,
+    id: blood.emit.BinaryIdentity,
+) -> (blood.diag.Rendered, u64) needs { std.os.Libc, std.sys.Fs, std.sys.Process, ReplaceFaultGate } {
+    blood.dev_x64.enable_test_host_override()
+    let prof = blood.drive_core.RunProfile.with_sink(.Off)
+    let lib = QueryStd {}
+    let inv = CliInvocation {
+        format: .Json,
+        ..b2b_inv(db, .Lint { targets: [], fix: .Some(.Commit) })
+    }
+    let out = provide { NoLintExecHook, ReplaceFaultHook } {
+        try { exec_lint_v2_hooked(inv, root, mut lib, id, mut prof)? } catch {
+            blood.drive_core.IoFailed { path, code } => {
+                b2b_fault(blood.drive_core.IoFailed { path, code })
+            }
+            blood.drive_core.BackingRefused { dir, .. } => {
+                blood.diag.Rendered { text: "error: $dir: backing refused\n", code: 2 }
+            }
+            blood.drive_core.Corrupt { what, at } => {
+                blood.diag.Rendered { text: "error: corrupt $what at $at\n", code: 2 }
+            }
+        }
+    }
+    (out, ReplaceFaultGate.calls())
+}
+
+priv fn lint_fix_fault_run(
+    root: str,
+    db: str,
+    id: blood.emit.BinaryIdentity,
+    target: str,
+    first: ReplaceFaultMode,
+    rest: ReplaceFaultMode,
+    overwrite: Option<str>,
+) -> (blood.diag.Rendered, u64) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    provide { ReplaceFaultStore } {
+        ReplaceFaultGate.arm(target, first, rest, overwrite)
+        lint_fix_exec_hooked(root, db, id)
+    }
+}
+
+test "K2 lint --fix accounts for post-rename publish failure and writes past 16 MiB" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-lint-fix-post-rename")?
+        defer { std.os.remove_all(dir) ?? () }
+        let src_a = "namespace app;\n\npub fn pick_a(v: u64) -> u64 { v.clone() }\n"
+        let want_a = "namespace app;\n\npub fn pick_a(v: u64) -> u64 { v }\n"
+        let src_b = "namespace app;\n\npub fn pick_b(v: u64) -> u64 { v.clone() }\n"
+        let src_c = "namespace app;\n\npub fn pick_c(v: u64) -> u64 { v.clone() }\n"
+        let want_c = "namespace app;\n\npub fn pick_c(v: u64) -> u64 { v }\n"
+        let ext_c = "namespace app;\n\n// concurrent\npub fn pick_c(v: u64) -> u64 { v.clone() }\n"
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 48 }, "")?
+
+        // 1. Transient post-rename failure on `c.blood`: `c.blood` was published before publish
+        //    completion failed, then rollback restores `a.blood`, `b.blood`, and `c.blood`.
+        let r1 = "$dir/app-transient"
+        lint_fix_seed_abc(r1, src_a, src_b, src_c)?
+        let (out1, calls1) = lint_fix_fault_run(
+            r1, "$dir/db-transient", id, "$r1/c.blood", .FailAfter, .Pass, .None,
+        )
+        assert out1.code == 1u8 && calls1 == 2u64
+        assert out1.text.contains("\"write_failed\"") && out1.text.contains("cannot write c.blood; nothing was changed")
+        assert b2b_read(r1, "a.blood") == src_a && b2b_read(r1, "b.blood") == src_b && b2b_read(r1, "c.blood") == src_c
+        if std.os.target_os() < 2u8 {
+            assert k2f_perm("$r1/a.blood")? == 384u16 && k2f_perm("$r1/b.blood")? == 488u16 && k2f_perm("$r1/c.blood")? == 416u16
+        }
+
+        // 2. Persistent failure on `c.blood`: `a.blood` and `b.blood` roll back, while `c.blood`
+        //    keeps `want_c` and is reported unrestored (never "nothing was changed").
+        let r2 = "$dir/app-persist"
+        lint_fix_seed_abc(r2, src_a, src_b, src_c)?
+        let (out2, calls2) = lint_fix_fault_run(
+            r2, "$dir/db-persist", id, "$r2/c.blood", .FailAfter, .FailBefore, .None,
+        )
+        assert out2.code == 1u8 && calls2 == 2u64
+        assert out2.text.contains("\"write_failed\"") && !out2.text.contains("nothing was changed")
+        assert out2.text.contains("cannot write c.blood, and could not restore c.blood; those files may hold the fixed text")
+        assert !out2.text.contains("a.blood") && !out2.text.contains("b.blood")
+        assert b2b_read(r2, "a.blood") == src_a && b2b_read(r2, "b.blood") == src_b && b2b_read(r2, "c.blood") == want_c
+        if std.os.target_os() < 2u8 {
+            assert k2f_perm("$r2/a.blood")? == 384u16 && k2f_perm("$r2/b.blood")? == 488u16 && k2f_perm("$r2/c.blood")? == 416u16
+        }
+
+        // 3. External edit on the failing path leaves `ext_c` untouched, rolls back `a.blood` and
+        //    `b.blood`, and names `c.blood` unrestored without attempting a second write.
+        let r3 = "$dir/app-ext"
+        lint_fix_seed_abc(r3, src_a, src_b, src_c)?
+        let (out3, calls3) = lint_fix_fault_run(
+            r3, "$dir/db-ext", id, "$r3/c.blood", .FailAfter, .Pass, .Some(ext_c.clone()),
+        )
+        assert out3.code == 1u8 && calls3 == 1u64
+        assert out3.text.contains("\"write_failed\"") && !out3.text.contains("nothing was changed")
+        assert out3.text.contains("cannot write c.blood, and could not restore c.blood; those files may hold the fixed text")
+        assert b2b_read(r3, "a.blood") == src_a && b2b_read(r3, "b.blood") == src_b && b2b_read(r3, "c.blood") == ext_c
+
+        // 4. Single-file post-rename failure (empty `committed` prior to the failing file) still
+        //    rolls back on transient failure and reports unrestored on persistent failure.
+        let r4 = "$dir/app-single-persist"
+        b2b_put(r4, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(r4, "lib.blood", src_a)
+        if std.os.target_os() < 2u8 { k2f_chmod("$r4/lib.blood", 488u32)? }
+        let (out4, calls4) = lint_fix_fault_run(
+            r4, "$dir/db-single-persist", id, "$r4/lib.blood", .FailAfter, .FailBefore, .None,
+        )
+        assert out4.code == 1u8 && calls4 == 2u64
+        assert out4.text.contains("\"write_failed\"") && !out4.text.contains("nothing was changed")
+        assert out4.text.contains("cannot write lib.blood, and could not restore lib.blood; those files may hold the fixed text")
+        assert b2b_read(r4, "lib.blood") == want_a
+        if std.os.target_os() < 2u8 { assert k2f_perm("$r4/lib.blood")? == 488u16 }
+
+        let r5 = "$dir/app-single-transient"
+        b2b_put(r5, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(r5, "lib.blood", src_a)
+        if std.os.target_os() < 2u8 { k2f_chmod("$r5/lib.blood", 488u32)? }
+        let (out5, calls5) = lint_fix_fault_run(
+            r5, "$dir/db-single-transient", id, "$r5/lib.blood", .FailAfter, .Pass, .None,
+        )
+        assert out5.code == 1u8 && calls5 == 2u64
+        assert out5.text.contains("\"write_failed\"") && out5.text.contains("cannot write lib.blood; nothing was changed")
+        assert b2b_read(r5, "lib.blood") == src_a
+        if std.os.target_os() < 2u8 { assert k2f_perm("$r5/lib.blood")? == 488u16 }
+
+        // 5. `commit_file_edits_hooked`, `read_checkout_snapshot`, and `k2_replace_regular_file`
+        //    all handle files past 16 MiB and preserve POSIX mode bits.
+        let exact_16m = "a"
+        for _ in 0..24 { exact_16m = "${exact_16m}${exact_16m}" }
+        let over_16m = "${exact_16m}a"
+        let want_len = exact_16m.len() + 1
+        let disk = blood.drive_core.system_disk()
+        b2b_put(dir, "big.blood", "keep\n")
+        if std.os.target_os() < 2 { k2f_chmod("$dir/big.blood", 488)? }
+        let .Ready { snap: big_snap0 } = read_checkout_snapshot(mut disk, dir, "big.blood") else {
+            assert false
+            return
+        }
+        let big_out = provide { NoFileReplaceHook } {
+            commit_file_edits_hooked(mut disk, dir, [
+                FileEditPlan {
+                    path: "big.blood",
+                    base: big_snap0.text,
+                    next: over_16m.clone(),
+                    identity: big_snap0.identity,
+                },
+            ], ".blood-lint")
+        }
+        assert big_out is .Applied { committed } && committed.len() == 1
+        assert read_checkout_snapshot(mut disk, dir, "big.blood") is .Ready { snap: big_snap1 }
+            && big_snap1.text.len() == want_len
+        if std.os.target_os() < 2 { assert k2f_perm("$dir/big.blood")? == 488 }
+        b2b_put(dir, "big-fallback.blood", "keep\n")
+        if std.os.target_os() < 2 { k2f_chmod("$dir/big-fallback.blood", 488)? }
+        assert k2_replace_regular_file("$dir/big-fallback.blood", over_16m)
+        assert std.sys.Fs.stat("$dir/big-fallback.blood")?.len == want_len
+        if std.os.target_os() < 2 { assert k2f_perm("$dir/big-fallback.blood")? == 488 }
+    }
+}
+
+test "lint --fix rollback reports post-rename publish failure as unrestored" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, ReplaceFaultStore } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-lint-fix-rollback-post-rename")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let base_a = "namespace app;\nstruct A { x: u64 }\n"
+        let fixed_a = "namespace app;\n@derive(Copy)\nstruct A { x: u64 }\n"
+        let ext_a = "namespace app;\n// concurrent\nstruct A { x: u64 }\n"
+        let base_b = "namespace app;\nstruct B { x: u64 }\n"
+        let fixed_b = "namespace app;\n@derive(Copy)\nstruct B { x: u64 }\n"
+        let pair: Vec<FileEditPlan> = [
+            FileEditPlan { path: "a.blood", base: base_a.clone(), next: fixed_a.clone() },
+            FileEditPlan { path: "b.blood", base: base_b.clone(), next: fixed_b },
+        ]
+        let disk = blood.drive_core.system_disk()
+
+        // 1. Rollback fails after renaming `base_a` into place: reports `a.blood` as unrestored
+        //    because durability is unconfirmed, even though reads match `base_a`.
+        b2b_put(root, "a.blood", base_a)
+        b2b_put(root, "b.blood", base_b)
+        if std.os.target_os() < 2 { k2f_chmod("$root/a.blood", 384)? }
+        ReplaceFaultGate.arm("$root/a.blood", .Pass, .FailAfter, .None)
+        ReplaceFaultGate.arm_before("$root/a.blood", [.Remove { path: "$root/b.blood" }])
+        let r_after = commit_expect_abort(mut disk, root, pair.view_of())
+        assert ReplaceFaultGate.calls() == 2
+        assert r_after.code == 1
+        assert r_after.text.contains("\"write_failed\"")
+        assert r_after.text.contains("b.blood is not a regular file, and could not restore a.blood")
+        assert !r_after.text.contains("nothing was changed")
+        assert b2b_read(root, "a.blood") == base_a
+        if std.os.target_os() < 2 { assert k2f_perm("$root/a.blood")? == 384 }
+
+        // 2. Rollback fails before writing (still `fixed_a`) or after an external overwrite
+        //    (`ext_a`): reports `a.blood` unrestored and leaves the disk bytes alone.
+        b2b_put(root, "a.blood", base_a)
+        b2b_put(root, "b.blood", base_b)
+        ReplaceFaultGate.arm("$root/a.blood", .Pass, .FailBefore, .None)
+        ReplaceFaultGate.arm_before("$root/a.blood", [.Remove { path: "$root/b.blood" }])
+        let r_before = commit_expect_abort(mut disk, root, pair.view_of())
+        assert ReplaceFaultGate.calls() == 2
+        assert r_before.code == 1 && r_before.text.contains("\"write_failed\"")
+        assert r_before.text.contains("could not restore a.blood") && b2b_read(root, "a.blood") == fixed_a
+
+        b2b_put(root, "a.blood", base_a)
+        b2b_put(root, "b.blood", base_b)
+        ReplaceFaultGate.arm("$root/a.blood", .Pass, .FailAfter, .Some(ext_a.clone()))
+        ReplaceFaultGate.arm_before("$root/a.blood", [.Remove { path: "$root/b.blood" }])
+        let r_ext = commit_expect_abort(mut disk, root, pair.view_of())
+        assert ReplaceFaultGate.calls() == 2
+        assert r_ext.code == 1 && r_ext.text.contains("\"write_failed\"")
+        assert r_ext.text.contains("could not restore a.blood") && b2b_read(root, "a.blood") == ext_a
+
+        // 3. End-to-end: post-rename failure on both commit and rollback of `lib.blood` reports
+        //    `lib.blood` as unrestored even though it reads back as `src_lib`.
+        let r_e2e = "$dir/app-e2e"
+        let src_lib = "namespace app;\n\npub fn pick_a(v: u64) -> u64 { v.clone() }\n"
+        b2b_put(r_e2e, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(r_e2e, "lib.blood", src_lib)
+        if std.os.target_os() < 2 { k2f_chmod("$r_e2e/lib.blood", 488)? }
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 49 }, "")?
+        let (out_e2e, calls_e2e) = lint_fix_fault_run(
+            r_e2e, "$dir/db-e2e", id, "$r_e2e/lib.blood", .FailAfter, .FailAfter, .None,
+        )
+        assert out_e2e.code == 1 && calls_e2e == 2
+        assert out_e2e.text.contains("\"write_failed\"")
+        assert !out_e2e.text.contains("nothing was changed")
+        assert out_e2e.text.contains("cannot write lib.blood, and could not restore lib.blood; those files may hold the fixed text")
+        assert b2b_read(r_e2e, "lib.blood") == src_lib
+        if std.os.target_os() < 2 { assert k2f_perm("$r_e2e/lib.blood")? == 488 }
+
+        // 4. End-to-end: an atomic same-byte inode swap between planning and commit is caught via
+        //    the `std.sys.FileId` captured in the planning snapshot and rolls back earlier files.
+        if std.os.target_os() < 2 {
+            let r_swap = "$dir/app-inode-swap"
+            let src_sb = "namespace app;\n\npub fn pick_b(v: u64) -> u64 { v.clone() }\n"
+            b2b_put(r_swap, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+            b2b_put(r_swap, "a.blood", src_lib)
+            b2b_put(r_swap, "b.blood", src_sb)
+            let b_inode_before = file_inode("$r_swap/b.blood")?
+            ReplaceFaultGate.arm("", .Pass, .Pass, .None)
+            ReplaceFaultGate.arm_before("$r_swap/a.blood", [
+                .SwapFile { path: "$r_swap/b.blood", text: src_sb.clone() },
+            ])
+            let (out_swap, _) = lint_fix_exec_hooked(r_swap, "$dir/db-inode-swap", id)
+            assert out_swap.code == 1 && out_swap.text.contains("\"stale\"")
+            assert out_swap.text.contains("b.blood changed under the fix; nothing was changed")
+            assert b2b_read(r_swap, "a.blood") == src_lib
+            assert b2b_read(r_swap, "b.blood") == src_sb
+            assert file_inode("$r_swap/b.blood")? != b_inode_before
+        }
+    }
+}
+
+test "K2 profile --static names each definition by its content hash and the head it evaluated" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-profile-def-hash")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_std_workspace(root)
+        let fns = "pub fn other(n: u64) -> u64 { n + 7u64 }\n"
+        b2b_put(root, "src/app.blood", "namespace app;\npub fn sum_to(n: u64) -> u64 { let s: u64 = 0; for i: u64 in 0u64..n { s = s + i }; s }\n$fns")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 6, b: 1, c: 2, d: 44 }, "")?
+        let sum = b2b_profile(root, b2b_static_json("$dir/db", "app.sum_to"), id.clone())
+        assert sum.code == 0u8
+        let other = b2b_profile(root, b2b_static_json("$dir/db", "app.other"), id.clone())
+        assert other.code == 0u8
+        let sum_hash = b2b_profile_target(sum.text, "def_hash")
+        let other_hash = b2b_profile_target(other.text, "def_hash")
+        assert sum_hash.len() == 8 && other_hash.len() == 8 && sum_hash != other_hash
+        let head = b2b_profile_target(sum.text, "head")
+        assert head.len() == 8
+        // Editing the body changes its hash and the head; the untouched definition keeps its own.
+        b2b_put(root, "src/app.blood", "namespace app;\npub fn sum_to(n: u64) -> u64 { let s: u64 = 1; for i: u64 in 0u64..n { s = s + i }; s }\n$fns")
+        let edited = b2b_profile(root, b2b_static_json("$dir/db", "app.sum_to"), id.clone())
+        assert edited.code == 0u8
+        assert b2b_profile_target(edited.text, "def_hash") != sum_hash
+        assert b2b_profile_target(edited.text, "head") != head
+        let again = b2b_profile(root, b2b_static_json("$dir/db", "app.other"), id)
+        assert b2b_profile_target(again.text, "def_hash") == other_hash
+    }
+}
+
+test "K2 --frozen bench and profile reject staged checkout drift and corrupt markers before injection" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-frozen-staged")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let pkg_src = "Package { name: \"app\", version: \"0.1.0\" }\n"
+        let lib_src = "namespace app;\npub fn one() -> u64 { 1u64 }\n"
+        b2b_put(root, "package.blood", pkg_src)
+        b2b_put(root, "lib.blood", lib_src)
+        let db = "$dir/db"
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 6, b: 1, c: 2, d: 45 }, "")?
+        let lib = QueryStd {}
+        let prof = blood.drive_core.RunProfile.with_sink(.Off)
+        let staged = qv2_run(b2b_inv(db.clone(), Command.Load { dir: root.clone(), mode: .StageOnly }), root.clone(), mut lib, id.clone(), mut prof)?
+        assert staged.code == 0u8
+        assert !(std.sys.Fs.exists("${k2_cache_dir(db.clone())}/HEAD") ?? true)
+        let marker = staged_checkout_path(db.clone())
+        let marker_bytes = std.sys.Fs.read(marker.clone())?
+
+        let f_bench = CliInvocation { read_only_store: true, ..b2b_inv(db.clone(), Command.Bench { req: BenchRequest {} }) }
+        let f_prove = CliInvocation { read_only_store: true, ..b2b_inv(db.clone(), Command.Profile { req: ProfileRequest { entry: "app.one", mode: ProfileMode.Prove {} } }) }
+        let f_static = CliInvocation { read_only_store: true, ..b2b_inv(db.clone(), Command.Profile { req: ProfileRequest { entry: "app.one", mode: ProfileMode.Static } }) }
+
+        // Unchanged staged checkout is admitted (not refused for checkout drift).
+        let ok_prove = b2b_profile(root.clone(), f_prove.clone(), id.clone())
+        assert ok_prove.code == 0u8
+        let ok_bench = b2b_bench(root.clone(), f_bench.clone(), id.clone())
+        assert !ok_bench.text.contains("checkout differs")
+
+        // Comment-only drift is rejected across bench and both profile entry points.
+        b2b_put(root.clone(), "lib.blood", "$lib_src// staged comment drift\n")
+        assert b2b_bench(root.clone(), f_bench.clone(), id.clone()).text.contains("checkout differs")
+        assert b2b_profile(root.clone(), f_prove.clone(), id.clone()).text.contains("checkout differs")
+        assert b2b_profile(root.clone(), f_static.clone(), id.clone()).text.contains("checkout differs")
+        b2b_put(root.clone(), "lib.blood", lib_src.clone())
+
+        // Package capability drift is rejected even when `inject` carries the unchanged source digests.
+        let held = Map.new<str, blood_core.ContentDigest>()
+        held.insert("lib.blood", blood.query.as_digest(blood.ingest.source_digest(lib_src.clone())))
+        let inj_pkg = blood.PkgMeta { id: blood.PackageId.of_root("__bench_drv"), trust: .User, allow_ffi: false, root: "__bench_drv", entry: "" }
+        let inj = Qv2Injection { path: "__bench_drv.blood", batch: "bench", text: "namespace __bench_drv;\npub fn main() -> u64 { 0u64 }\n", pkg: inj_pkg, held }
+        b2b_put(root.clone(), "package.blood", "Package { name: \"app\", version: \"0.1.0\", caps: [.Fs] }\n")
+        assert b2b_bench(root.clone(), f_bench.clone(), id.clone()).text.contains("checkout differs")
+        assert b2b_profile(root.clone(), f_prove.clone(), id.clone()).text.contains("checkout differs")
+        assert b2b_profile(root.clone(), f_static.clone(), id.clone()).text.contains("checkout differs")
+        let inj_res = qv2_b2b_prepare(f_bench.clone(), root.clone(), mut lib, id.clone(), f_bench.cmd.clone(), [], Option.Some(inj), [], mut prof)?
+        assert inj_res is Result.Err(error) && error.code == 1u8 && error.text.contains("checkout differs")
+        b2b_put(root.clone(), "package.blood", pkg_src)
+
+        // Corrupt `k2-staged-checkout` fails closed across bench and profile.
+        std.sys.Fs.write(marker.clone(), [0u8])?
+        assert b2b_bench(root.clone(), f_bench, id.clone()).text.contains("checkout differs")
+        assert b2b_profile(root.clone(), f_prove, id.clone()).text.contains("checkout differs")
+        assert b2b_profile(root, f_static, id).text.contains("checkout differs")
+        std.sys.Fs.write(marker, marker_bytes)?
+    }
+}
+
+test "K2 warm lint --fix --dry-run validating an edit folds inspection stats and clears seal_hit" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-lint-fix-prof")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let src = "namespace app;\n\npub fn pick(x: u64) -> u64 { x.clone() }\n"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "lib.blood", src)
+        let db = "$dir/db"
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 19 }, "")?
+        assert b2b_check(root, db.clone(), id.clone()).code == 0u8
+
+        // Warm plain lint populates the lint cache; a second call hits both seals with 0 rebuilds.
+        let plain = b2b_inv(db.clone(), Command.Lint { targets: [], fix: Option<Apply>.None })
+        let _ = b2b_lint(root, plain.clone(), id.clone())
+        let hit_prof = qv2_test_profile()
+        let hit_lib = QueryStd {}
+        let _ = exec_lint_v2(plain, root.clone(), mut hit_lib, id.clone(), mut hit_prof)?
+        assert hit_prof.query is Option.Some(hq) && hq.rebuilds == 0u64 && hq.is_seal_hit()
+
+        // Warm lint --fix --dry-run hits the pre-check seal, then replays lint and validates the
+        // candidate edit via QuerySession.inspect (forcing a full rebuild), so seal_hit must be false.
+        let dry = b2b_inv(db, Command.Lint { targets: [], fix: Option.Some(Apply.DryRun) })
+        let prof = qv2_test_profile()
+        let lib = QueryStd {}
+        let preview = exec_lint_v2(dry, root, mut lib, id, mut prof)?
+        assert preview.text.contains("dry run")
+        assert prof.query is Option.Some(q) && q.rebuilds >= 1u64 && !q.is_seal_hit()
+            && q.seal_hits >= 1u64 && q.seal_misses >= 2u64
+        // Wall intervals stay strictly non-overlapping across pre-check, lint replay, and edit validation.
+        for i in 1..prof.intervals.len() {
+            assert prof.intervals[i].start_ns >= prof.intervals[i - 1].end_ns
+        }
+    }
+}
+
+test "qv2_b2b_prepare_at reads cross-target profile frozen without writing under k2-cache/targets" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-cross-target-ro")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        b2b_std_workspace(root)
+        b2b_put(root, "src/app.blood", "namespace app;\npub fn sum_to(n: u64) -> u64 { let s: u64 = 0; for i: u64 in 0u64..n { s = s + i }; s }\npub fn main() -> u8 { let _ = sum_to(3); 0 }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 3, b: 5, c: 7, d: 25 }, "")?
+        let lib_ck = QueryStd {}
+        let prof_ck = blood.drive_core.RunProfile.with_sink(.Off)
+        let ck = qv2_run(b2b_inv(db, .Check { names: [] }), root, mut lib_ck, id, mut prof_ck)?
+        assert ck.code == 0
+        let wasm = "wasm32-unknown-unknown"
+        let lib_b = QueryStd {}
+        let prof_b = blood.drive_core.RunProfile.with_sink(.Off)
+        let built = qv2_run(b2b_inv(db, .Build { entry: "app.main", out: "$dir/wasm-ir", target: wasm.clone(), emit_ir: true }), root, mut lib_b, id, mut prof_b)?
+        assert built.code == 0
+        let target_root = qv2_target_cache_root(k2_cache_dir(db), wasm)
+        assert std.sys.Fs.exists("$target_root/selected-build")?
+        assert !(std.sys.Fs.exists("$target_root/HEAD") ?? true)
+        let head_before = b2b_head(db)
+        let seal_before = std.sys.Fs.read("${k2_cache_dir(db)}/HEAD")?
+        let req = ProfileRequest { entry: "app.sum_to", mode: .Static, target: wasm.clone() }
+        let inv = CliInvocation { read_only_store: true, ..b2b_inv(db, .Profile { req }) }
+        let lib_ro = QueryStd {}
+        let prof_ro = blood.drive_core.RunProfile.with_sink(.Off)
+        let read = match qv2_b2b_prepare_at(inv, root, mut lib_ro, id, inv.cmd, .Entry { name: "app.sum_to", verb: "profile" }, .None, [], mut prof_ro)? {
+            .Ok(value) => value
+            .Err(_) => { assert false; return }
+        }
+        defer read.cs.close()
+        assert read.cs.is_clean() && read.target == wasm && read.roots.len() == 1
+        assert b2b_head(db) == head_before && std.sys.Fs.read("${k2_cache_dir(db)}/HEAD")? == seal_before
+        assert !(std.sys.Fs.exists("$target_root/HEAD") ?? true)
+    }
+}
+
+test "qv2_b2b_roots forwards takes_tests for local test_deps" {
+    provide { std.os.Libc, std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let d = blood.drive_core.mem_files()
+            blood.drive_core.disk_replace(mut d, "ws/workspace.blood", std.bytes.of_str("Workspace { members: [\"app\", \"th\"] }\n"))?
+            blood.drive_core.disk_replace(mut d, "ws/app/package.blood", std.bytes.of_str("Package { name: \"app\", test_deps: [Dep { name: \"th\", allow_ffi: true }] }\n"))?
+            blood.drive_core.disk_replace(mut d, "ws/app/main.blood", std.bytes.of_str("namespace app;\nfn main() { () }\n"))?
+            blood.drive_core.disk_replace(mut d, "ws/th/package.blood", std.bytes.of_str("Package { name: \"th\", ffi: .Some { value: Ffi { symbols: [], common: Link { libs: [\"th_lib\"] } } } }\n"))?
+            blood.drive_core.disk_replace(mut d, "ws/th/lib.blood", std.bytes.of_str("namespace th;\nfn ok() { () }\n"))?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "main", mut cuts)?
+            let owner = blood.store_v2.recover_tip("/store")?
+            let name = blood_core.DefName { pkg: "app", ns: "app", label: "main" }
+            let op = blood_core.EditOp.CreateDef {
+                birth: blood_core.Birth.Fresh(blood_core.DraftId { index: 0u32 })
+                name: name.clone()
+                body: blood_core.DefDraft { form: [], slots: [] }
+            }
+            assert owner.prepare(owner.current(), [op])? is .Ok(_)
+            owner.publish(mut cuts)?
+            let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 8, b: 1, c: 2, d: 3 }, "")?
+            let req = qv2_request("/store", Command.Check { names: [] }, id)
+            req.parameters.insert(blood.query.close_target_key(), blood_core.packed(blood.query.CloseTarget { triple: "linux-x64" }))
+            let decls: Vec<V2Decl> = [V2Decl { store_name: "app.main", name, lexical: "app", path: "app/main.blood", is_test: false, key: blood.ingest.bind_key_of_store_name("app.main"), lineage: blood.ingest.zero_lineage() }]
+            let fmt = blood.diag.RenderFormat.Compact
+            assert qv2_b2b_roots(mut d, "ws", mut owner, mut req, Qv2Roots.Named(["app.main"]), decls.view_of(), "", fmt, false) is .Ok(r_f) && r_f.len() == 1 && r_f[0].native.inputs.libs.len() == 0
+            assert qv2_b2b_roots(mut d, "ws", mut owner, mut req, Qv2Roots.Named(["app.main"]), decls.view_of(), "", fmt, true) is .Ok(r_t) && r_t.len() == 1 && r_t[0].native.inputs.libs == ["th_lib"]
+            // Missing ffi declaration surfaces the package manifest and source file, never "malformed manifest <src>".
+            blood.drive_core.disk_replace(mut d, "ws/app/main.blood", std.bytes.of_str("namespace app;\n@export(\"add\")\npub fn add(a: u32, b: u32) -> u32 { a + b }\nfn main() -> u64 { 0 }\n"))?
+            let err_text: str = match qv2_b2b_roots(mut d, "ws", mut owner, mut req, Qv2Roots.Named(["app.main"]), decls.view_of(), "", fmt, false) {
+                .Err(r) => r.text
+                .Ok(_) => ""
+            }
+            assert err_text.contains("app/package.blood:") && err_text.contains("app/main.blood") && err_text.contains("ffi: Ffi { symbols: [\"add\"] }") && !err_text.contains("malformed manifest")
+        }
+    }
+}
+
+test "qv2_b2b_roots preserves BFS ffi_packages for uniform scope and refuses to union across disagreeing multi-package Named roots" {
+    provide { std.os.Libc, std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let d = blood.drive_core.mem_files()
+            blood.drive_core.disk_replace(mut d, "ws/workspace.blood", std.bytes.of_str("Workspace { members: [\"z_root\", \"a_dep\", \"other\"] }\n"))?
+            blood.drive_core.disk_replace(mut d, "ws/z_root/package.blood", std.bytes.of_str("Package {\n    name: \"z_root\"\n    deps: [Dep { name: \"a_dep\", allow_ffi: true }]\n    ffi: Ffi { symbols: [\"z_cb\"], common: Link { libs: [\"z_native\"] } }\n}\n"))?
+            blood.drive_core.disk_replace(mut d, "ws/z_root/main.blood", std.bytes.of_str("namespace z_root\n@c_fn(\"z_cb\") priv fn z_cb() -> u32 { 1 }\npub fn main() { () }\npub fn aux() { () }\n"))?
+            blood.drive_core.disk_replace(mut d, "ws/a_dep/package.blood", std.bytes.of_str("Package {\n    name: \"a_dep\"\n    ffi: Ffi { symbols: [\"a_cb\"] }\n}\n"))?
+            blood.drive_core.disk_replace(mut d, "ws/a_dep/dep.blood", std.bytes.of_str("namespace a_dep\n@c_fn(\"a_cb\") priv fn a_cb() -> u32 { 2 }\n"))?
+            blood.drive_core.disk_replace(mut d, "ws/other/package.blood", std.bytes.of_str("Package { name: \"other\" }\n"))?
+            blood.drive_core.disk_replace(mut d, "ws/other/main.blood", std.bytes.of_str("namespace other\npub fn main() { () }\n"))?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "main", mut cuts)?
+            let owner = blood.store_v2.recover_tip("/store")?
+            let n_z_main = blood_core.DefName { pkg: "z_root", ns: "z_root", label: "main" }
+            let n_z_aux = blood_core.DefName { pkg: "z_root", ns: "z_root", label: "aux" }
+            let n_o_main = blood_core.DefName { pkg: "other", ns: "other", label: "main" }
+            let ops: Vec<blood_core.EditOp> = [
+                .CreateDef { birth: .Fresh(blood_core.DraftId { index: 0 }), name: n_z_main.clone(), body: blood_core.DefDraft { form: [], slots: [] } },
+                .CreateDef { birth: .Fresh(blood_core.DraftId { index: 1 }), name: n_z_aux.clone(), body: blood_core.DefDraft { form: [], slots: [] } },
+                .CreateDef { birth: .Fresh(blood_core.DraftId { index: 2 }), name: n_o_main.clone(), body: blood_core.DefDraft { form: [], slots: [] } },
+            ]
+            assert owner.prepare(owner.current(), ops)? is .Ok(_)
+            owner.publish(mut cuts)?
+            let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 8, b: 1, c: 2, d: 4 }, "")?
+            let decls: Vec<V2Decl> = [
+                V2Decl { store_name: "z_root.main", name: n_z_main, lexical: "z_root", path: "z_root/main.blood", is_test: false, key: blood.ingest.bind_key_of_store_name("z_root.main"), lineage: blood.ingest.zero_lineage() },
+                V2Decl { store_name: "z_root.aux", name: n_z_aux, lexical: "z_root", path: "z_root/main.blood", is_test: false, key: blood.ingest.bind_key_of_store_name("z_root.aux"), lineage: blood.ingest.zero_lineage() },
+                V2Decl { store_name: "other.main", name: n_o_main, lexical: "other", path: "other/main.blood", is_test: false, key: blood.ingest.bind_key_of_store_name("other.main"), lineage: blood.ingest.zero_lineage() },
+            ]
+            let fmt: blood.diag.RenderFormat = .Compact
+
+            // 1. Uniform same-package Named roots keep BFS ffi_packages order (`["z_root", "a_dep"]`, never sorted).
+            let req_same = qv2_request("/store", .Check { names: [] }, id)
+            req_same.parameters.insert(blood.query.close_target_key(), blood_core.packed(blood.query.CloseTarget { triple: "linux-x64" }))
+            assert qv2_b2b_roots(mut d, "ws", mut owner, mut req_same, .Named(["z_root.main", "z_root.aux"]), decls.view_of(), "", fmt, false) is .Ok(_)
+            let raw_same = req_same.parameters.get_cloned(blood.query.close_target_key()) ?? fail NotFound {}
+            let tgt_same = blood_core.unpacked<blood.query.CloseTarget>(raw_same.view_of())?
+            assert tgt_same.ffi_packages == ["z_root", "a_dep"]
+            assert tgt_same.native_callbacks == ["a_cb", "z_cb"]
+
+            // 2. Disagreeing multi-package Named roots (`z_root.main` + `other.main`) do NOT union FFI grants/callbacks.
+            let req_mix = qv2_request("/store", .Check { names: [] }, id)
+            req_mix.parameters.insert(blood.query.close_target_key(), blood_core.packed(blood.query.CloseTarget { triple: "linux-x64" }))
+            assert qv2_b2b_roots(mut d, "ws", mut owner, mut req_mix, .Named(["z_root.main", "other.main"]), decls.view_of(), "", fmt, false) is .Ok(_)
+            let raw_mix = req_mix.parameters.get_cloned(blood.query.close_target_key()) ?? fail NotFound {}
+            let tgt_mix = blood_core.unpacked<blood.query.CloseTarget>(raw_mix.view_of())?
+            assert tgt_mix.ffi_packages.len() == 0 && tgt_mix.native_callbacks.len() == 0
+        }
+    }
+}
+
+test "qv2_b2b_prepare_at reuses warm sources.stat and catalog for bench, profile, and overrides" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "prepare-ro-warm")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let db = "$dir/db"
+        let a_src = "namespace app;\npub fn helper() -> u64 { 1u64 }\npub fn bench_one() -> u64 { helper() }\n"
+        let b_src = "namespace app;\npub fn other() -> u64 { 2u64 }\npub fn bench_two() -> u64 { other() }\n"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "src/a.blood", a_src)
+        b2b_put(root, "src/b.blood", b_src)
+
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 5, b: 9, c: 13, d: 29 }, "")?
+        let lib = QueryStd {}
+        let stat_path = "${k2_cache_dir(db)}/sources.stat"
+        let read_idx = blood.drive_core.ProfileStage.CaptureReadHash.wire_ordinal()
+        let stat_idx = blood.drive_core.ProfileStage.CaptureStat.wire_ordinal()
+        let full_idx = blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()
+
+        let bare = b2b_inv(db, .Check { names: [] })
+        let p0 = qv2_test_profile()
+        assert qv2_run(bare, root, mut lib, id, mut p0)?.code == 0u8
+        assert sv_settle_probe(mut disk, root, "src/a.blood", blood.ingest.source_digest(a_src))
+        assert sv_settle_probe(mut disk, root, "src/b.blood", blood.ingest.source_digest(b_src))
+        // Seed `sources.stat` once both files are past the settle cutoff.
+        let p_seed = qv2_test_profile()
+        assert qv2_run(bare, root, mut lib, id, mut p_seed)?.code == 0u8
+        let stat_before = std.sys.Fs.read(stat_path)?
+        let head_before = b2b_head(db)
+
+        // 1. Warm `bench` discovery hits `sources.stat` and `checkout_edit` with zero reads.
+        let bench_inv = b2b_inv(db, .Bench { req: BenchRequest {} })
+        let p_bench = qv2_test_profile()
+        let .Ok(rb) = qv2_b2b_prepare(bench_inv, root, mut lib, id, bench_inv.cmd, [], .None, [], mut p_bench)? else {
+            assert false
+            return
+        }
+        assert rb.cs.is_clean() && rb.sites.reuse is .Some(_) && !rb.sites.registry_is_subset
+        assert p_bench.stats[stat_idx].calls == 2u64
+        assert p_bench.stats[read_idx].calls == 0u64
+        assert p_bench.stats[full_idx].calls == 0u64
+        // `bench_k2_rows` skips non-matching defs before `member_at`, keeping explicit targets.
+        let all_conv = bench_k2_rows(mut rb, [], "")?
+        assert all_conv.len() == 2u64
+        let one_conv = bench_k2_rows(mut rb, [], "two")?
+        assert one_conv.len() == 1u64 && one_conv[0].name == "app.bench_two"
+        let exp_targets = bench_k2_classify_targets(rb.observed, root, ["app.helper"])
+        let exp_rows = bench_k2_rows(mut rb, exp_targets.view_of(), "nope")?
+        assert exp_rows.len() == 1u64 && exp_rows[0].name == "app.helper"
+        let dir_targets = bench_k2_classify_targets(rb.observed, root, ["src"])
+        let dir_rows = bench_k2_rows(mut rb, dir_targets.view_of(), "one")?
+        assert dir_rows.len() == 1u64 && dir_rows[0].name == "app.bench_one"
+        rb.cs.close()
+
+        // 2. Warm `--frozen profile` reuses the catalog and leaves `sources.stat` and HEAD intact.
+        let prof_inv = CliInvocation {
+            read_only_store: true,
+            ..b2b_inv(db, .Profile { req: ProfileRequest { entry: "app.helper", mode: .Static } })
+        }
+        let p_prof = qv2_test_profile()
+        let .Ok(rp) = qv2_b2b_prepare_at(prof_inv, root, mut lib, id, prof_inv.cmd, .Entry { name: "app.helper", verb: "profile" }, .None, [], mut p_prof)? else {
+            assert false
+            return
+        }
+        assert rp.cs.is_clean() && rp.sites.reuse is .Some(_) && rp.roots.len() == 1u64
+        assert p_prof.stats[read_idx].calls == 0u64 && p_prof.stats[full_idx].calls == 0u64
+        rp.cs.close()
+
+        // 3. In-memory override (as in `lint --fix`) binds the override bytes, not the omitted disk
+        //    file, without re-reading unchanged `src/b.blood` or falling back to full staging.
+        let ov_ok: Vec<Qv2Override> = [Qv2Override {
+            path: "src/a.blood",
+            text: "namespace app;\npub fn helper() -> u64 { 42u64 }\npub fn bench_one() -> u64 { helper() }\n",
+        }]
+        let p_ov = qv2_test_profile()
+        let .Ok(ro) = qv2_b2b_prepare(bare, root, mut lib, id, bare.cmd, [], .None, ov_ok, mut p_ov)? else {
+            assert false
+            return
+        }
+        assert ro.cs.is_clean() && ro.sites.reuse is .Some(_) && !ro.sites.registry_is_subset
+        assert ro.records > 0u64 && ro.decls.len() == 4u64
+        assert p_ov.stats[read_idx].calls == 0u64 && p_ov.stats[full_idx].calls == 0u64
+        ro.cs.close()
+
+        // A type-invalid override must be observed (proving disk bytes were not silently bound).
+        let ov_bad: Vec<Qv2Override> = [Qv2Override {
+            path: "src/a.blood",
+            text: "namespace app;\npub fn helper() -> u64 { true }\npub fn bench_one() -> u64 { helper() }\n",
+        }]
+        let p_bad = qv2_test_profile()
+        let .Ok(rbad) = qv2_b2b_prepare(bare, root, mut lib, id, bare.cmd, [], .None, ov_bad, mut p_bad)? else {
+            assert false
+            return
+        }
+        assert !rbad.cs.is_clean()
+        rbad.cs.close()
+
+        // A syntax-invalid override fast-rejects without re-capturing or full staging.
+        let ov_syn: Vec<Qv2Override> = [Qv2Override {
+            path: "src/a.blood",
+            text: "namespace app;\npub fn helper( {\n",
+        }]
+        let p_syn = qv2_test_profile()
+        assert qv2_b2b_prepare(bare, root, mut lib, id, bare.cmd, [], .None, ov_syn, mut p_syn)? is .Err(_)
+        assert p_syn.stats[read_idx].calls == 0u64 && p_syn.stats[full_idx].calls == 0u64
+
+        // 4. `BLOOD_QUERY_V2_COLD=1` (even `--frozen`) skips `sources.stat` and `checkout_edit`.
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "1")
+        let p_cold = qv2_test_profile()
+        let .Ok(rc) = qv2_b2b_prepare(CliInvocation { read_only_store: true, ..bench_inv.clone() }, root, mut lib, id, bench_inv.cmd, [], .None, [], mut p_cold)? else {
+            assert false
+            return
+        }
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "")
+        assert rc.cs.is_clean() && rc.sites.reuse is .None
+        assert p_cold.stats[read_idx].calls == 2u64 && p_cold.stats[full_idx].calls == 1u64
+        rc.cs.close()
+
+        assert b2b_head(db) == head_before
+        assert std.sys.Fs.read(stat_path)? == stat_before
+
+        // 5. Missing `sources.stat` stays absent after an unfrozen read-only prepare (`Ephemeral`).
+        std.sys.Fs.remove(stat_path)?
+        let p_nostat = qv2_test_profile()
+        let .Ok(rn) = qv2_b2b_prepare(bench_inv, root, mut lib, id, bench_inv.cmd, [], .None, [], mut p_nostat)? else {
+            assert false
+            return
+        }
+        assert rn.cs.is_clean() && rn.sites.reuse is .Some(_)
+        rn.cs.close()
+        assert !(std.sys.Fs.exists(stat_path) ?? true)
+
+        // 6. When `sources.stat` omits files but `checkout.pack` is gone, recapture and re-apply
+        //    in-memory overrides before falling back to full staging.
+        std.sys.Fs.write(stat_path, stat_before)?
+        std.sys.Fs.remove(checkout_file_in(k2_cache_dir(db), .Accepted).path)?
+        let ov_fb: Vec<Qv2Override> = [Qv2Override {
+            path: "src/a.blood",
+            text: "namespace app;\npub fn helper() -> u64 { true }\npub fn bench_one() -> u64 { helper() }\n",
+        }]
+        let p_fb = qv2_test_profile()
+        let .Ok(rfb) = qv2_b2b_prepare(bare, root, mut lib, id, bare.cmd, [], .None, ov_fb, mut p_fb)? else {
+            assert false
+            return
+        }
+        assert !rfb.cs.is_clean() && rfb.sites.reuse is .None
+        assert p_fb.stats[read_idx].calls == 2u64 && p_fb.stats[full_idx].calls == 1u64
+        rfb.cs.close()
+    }
+}
+
+test "qv2_b2b_prepare_at reloads root manifest for warm-discovery cdylib profile" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "prepare-ro-cdylib")?
+        defer { std.os.remove_all(dir) ?? () }
+        let pkg = "$dir/pkg"
+        let db = "$dir/db"
+        b2b_put(pkg, "package.blood", "Package { name: \"app\", version: \"0.1.0\", src: \"src\", ffi: .Some { value: Ffi { symbols: [\"foo\", \"bar\"] } } }\n")
+        b2b_put(pkg, "src/lib.blood", "@export(\"foo\") pub fn foo() -> u64 { 1u64 }\n@export(\"bar\") pub fn bar() -> u64 { 2u64 }\n")
+        assert staged_wait_settled([pkg.clone(), "$pkg/src", "$pkg/package.blood", "$pkg/src/lib.blood"])
+
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 5, b: 9, c: 13, d: 37 }, "")?
+        let lib = QueryStd {}
+        let p_load = qv2_test_profile()
+        assert qv2_run(b2b_inv(db, .Load { dir: pkg.clone(), mode: .StageOnly }), pkg, mut lib, id, mut p_load)?.code == 0u8
+        let loaded = stat_v3_load(mut disk, "${k2_cache_dir(db)}/sources.stat", stat_v3_root_key(disk, pkg))
+        assert loaded.discovery.len() > 0u64
+
+        // Both `.` and an unqualified export must keep both sibling `@export` functions.
+        for tgt in [".", "foo"] {
+            let cinv = CliInvocation {
+                read_only_store: true,
+                ..b2b_inv(db, .Profile { req: ProfileRequest { entry: tgt.clone(), cdylib: true, mode: .Static } })
+            }
+            let pc = qv2_test_profile()
+            let .Ok(rcd) = qv2_b2b_prepare_at(cinv, pkg, mut lib, id, cinv.cmd, .Cdylib { target: tgt.clone() }, .None, [], mut pc)? else {
+                assert false
+                return
+            }
+            assert rcd.cs.is_clean() && rcd.program.root is .Some(_) && rcd.roots.len() == 1u64
+            let .Some(raw_ct) = rcd.request.parameters.get_cloned(blood.query.close_target_key()) else {
+                assert false
+                return
+            }
+            let ct = blood_core.unpacked<blood.query.CloseTarget>(raw_ct)?
+            assert ct.exports.len() == 2u64
+            rcd.cs.close()
+        }
+    }
+}

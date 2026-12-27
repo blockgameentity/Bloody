@@ -1,0 +1,818 @@
+namespace shader
+
+// The CPU reference: a tree-walking interpreter over `Prog`'s arenas, f32 arithmetic lane by
+// lane in WGSL's evaluation order. It is the golden path (no GPU needed) and the oracle a GPU
+// host is compared against. Pure (`needs {}`), deterministic for a given (source, params, frame).
+
+/// How a statement hands control back to its block.
+@derive(Copy, Eq)
+priv enum Flow { Next, Break, Continue, Return }
+
+/// How `S_LOOP` bounds iterations: a per-loop fault for module constant evaluation, or one
+/// shared break budget per pixel matching the GPU fragment guard.
+@derive(Copy, Eq)
+priv enum LoopLimit { PerLoopFault, SharedBreak }
+
+/// Interpreter state: the locals stack, the current frame base, the frame and params uniforms,
+/// the last return value, and the first fault (runaway loop, instruction budget, bad builtin arity, ...).
+priv struct Vm {
+    priv stack: Vec<V>
+    priv base: u64
+    priv ret: V
+    priv frame: Vec<V>
+    priv params: Vec<V>
+    priv fault: str
+    priv fault_line: u64
+    priv steps: u64
+    priv loop_iters: u64
+    priv loop_limit: LoopLimit
+    priv depth: u64 = 0
+    priv check_finite: bool = false
+}
+
+priv const MAX_LOOP: u64 = 256
+priv const MAX_STEPS: u64 = 65536
+
+// One budget per invocation, shared by nested loops, expressions and calls.
+// Zero-argument recursion and left-deep expression trees consume depth too.
+@inline
+priv fn Vm.enter(mut vm: Vm, line: u32) -> bool {
+    if vm.fault.len() > 0 { return false }
+    if vm.depth >= 96 {
+        vm.fault_at("evaluation nesting limit exceeded", line)
+        return false
+    }
+    if vm.steps >= MAX_STEPS {
+        vm.fault_at("shader instruction budget exceeded", line)
+        return false
+    }
+    vm.steps += 1
+    vm.depth += 1
+    true
+}
+
+priv fn vm_new(move frame: Vec<V>, move params: Vec<V>, loop_limit: LoopLimit) -> Vm {
+    Vm { stack: Vec.with_capacity<V>(256), base: 0, ret: vzero(), frame, params, fault: "", fault_line: 0, steps: 0, loop_iters: 0, loop_limit }
+}
+
+priv fn Vm.fault_at(mut vm: Vm, msg: str, line: u32) {
+    if vm.fault.len() == 0 {
+        vm.fault = msg.clone()
+        vm.fault_line = line.to_u64()
+    }
+}
+
+/// True when `v` carries no NaN or infinite float lanes.
+priv fn val_is_finite(v: V) -> bool {
+    if v.k == K_AF { return std.f64.is_finite(v.af) }
+    if v.k == K_F {
+        for li in 0..v.n.to_u64() {
+            if !std.f32.is_finite(v.f(li.to_u8())) { return false }
+        }
+    }
+    true
+}
+
+priv fn Vm.check_v(mut vm: Vm, v: V, line: u32) {
+    if !vm.check_finite || vm.fault.len() > 0 { return }
+    if !val_is_finite(v) { vm.fault_at("non-finite float in constant expression", line) }
+}
+
+// ---------------------------------------------------------------- arithmetic
+
+/// Both operand kinds in one kind: abstract kinds take the concrete side's kind, mixed abstract
+/// int/float stays abstract float, and a concrete float wins over an abstract one.
+priv fn unify_kind(a: u8, b: u8) -> u8 {
+    if a == b { return a }
+    if a == K_A { return b }
+    if b == K_A { return a }
+    if a == K_AF || b == K_AF { return if a == K_F || b == K_F { K_F } else { K_AF } }
+    a
+}
+
+/// Unified kind of two values.
+priv fn unify_k(a: V, b: V) -> u8 {
+    unify_kind(a.k, b.k)
+}
+
+/// Integer kind join for builtins: concrete kind wins over K_A, u32 over i32.
+priv fn join_k(a: u8, b: u8) -> u8 {
+    if a == b { return a }
+    if a == K_A { return b }
+    if b == K_A { return a }
+    if a == K_U || b == K_U { return K_U }
+    K_I
+}
+
+priv fn f32_neg(x: f32) -> f32 { std.f32.from_bits(std.f32.to_bits(x) ^ 0x80000000) }
+priv fn f64_neg(x: f64) -> f64 { std.f64.from_bits(std.f64.to_bits(x) ^ (1u64 << 63u64)) }
+
+priv fn abs_i_bin(op: u32, x: i64, y: i64) -> i64 {
+    if op == B_ADD { return std.i64.wrapping_add(x, y) }
+    if op == B_SUB { return std.i64.wrapping_sub(x, y) }
+    if op == B_MUL { return std.i64.wrapping_mul(x, y) }
+    if op == B_AND { return x & y }
+    if op == B_OR { return x | y }
+    if op == B_XOR { return x ^ y }
+    if op == B_DIV {
+        if y == 0 { return x }
+        if x == std.i64.MIN && y == -1i64 { return x }
+        return x / y
+    }
+    if op == B_MOD {
+        if y == 0 { return 0 }
+        if x == std.i64.MIN && y == -1i64 { return 0 }
+        return x % y
+    }
+    0
+}
+
+priv fn abs_i_cmp(op: u32, x: i64, y: i64) -> bool {
+    if op == B_EQ { return x == y }
+    if op == B_NE { return x != y }
+    if op == B_LT { return x < y }
+    if op == B_LE { return x <= y }
+    if op == B_GT { return x > y }
+    x >= y
+}
+
+priv fn abs_f_bin(op: u32, x: f64, y: f64) -> f64 {
+    if op == B_ADD { return x + y }
+    if op == B_SUB { return x - y }
+    if op == B_MUL { return x * y }
+    if op == B_DIV { return x / y }
+    x - y * std.f64.trunc(x / y)
+}
+
+priv fn abs_f_cmp(op: u32, x: f64, y: f64) -> bool {
+    if op == B_LT { return x < y }
+    if op == B_LE { return x <= y }
+    if op == B_GT { return x > y }
+    if op == B_GE { return x >= y }
+    if op == B_EQ { return x == y }
+    x != y
+}
+
+priv fn sgn_i(x: u32) -> i64 { x.to_i32().to_i64() }
+
+priv fn int_bin(op: u32, k: u8, x: u32, y: u32) -> u32 {
+    if op == B_ADD { return x.wrapping_add(y) }
+    if op == B_SUB { return x.wrapping_sub(y) }
+    if op == B_MUL { return x.wrapping_mul(y) }
+    if op == B_AND { return x & y }
+    if op == B_OR { return x | y }
+    if op == B_XOR { return x ^ y }
+    if op == B_SHL { return x << (y & 31) }
+    if op == B_SHR {
+        if k == K_U { return x >> (y & 31) }
+        return (sgn_i(x) >> (y & 31).to_i64()).to_u32()
+    }
+    if op == B_DIV {
+        if y == 0 { return x }
+        if k == K_U { return x / y }
+        if x == 0x80000000 && y == 0xffffffff { return x }
+        return (sgn_i(x) / sgn_i(y)).to_i32().to_u32()
+    }
+    if op == B_MOD {
+        if y == 0 { return 0 }
+        if k == K_U { return x % y }
+        if x == 0x80000000 && y == 0xffffffff { return 0 }
+        return (sgn_i(x) % sgn_i(y)).to_i32().to_u32()
+    }
+    0
+}
+
+priv fn int_cmp(op: u32, k: u8, x: u32, y: u32) -> bool {
+    if op == B_EQ { return x == y }
+    if op == B_NE { return x != y }
+    if k == K_U || k == K_B {
+        if op == B_LT { return x < y }
+        if op == B_LE { return x <= y }
+        if op == B_GT { return x > y }
+        return x >= y
+    }
+    let a: i64 = sgn_i(x)
+    let b: i64 = sgn_i(y)
+    if op == B_LT { return a < b }
+    if op == B_LE { return a <= b }
+    if op == B_GT { return a > b }
+    a >= b
+}
+
+priv fn flt_bin(op: u32, x: f32, y: f32) -> f32 {
+    if op == B_ADD { return x + y }
+    if op == B_SUB { return x - y }
+    if op == B_MUL { return x * y }
+    if op == B_DIV { return x / y }
+    x - y * std.f32.trunc(x / y)
+}
+
+priv fn flt_cmp(op: u32, x: f32, y: f32) -> bool {
+    if op == B_LT { return x < y }
+    if op == B_LE { return x <= y }
+    if op == B_GT { return x > y }
+    if op == B_GE { return x >= y }
+    if op == B_EQ { return x == y }
+    x != y
+}
+
+priv fn binop(a: V, b: V, op: u32) -> V {
+    let n: u8 = if a.n > b.n { a.n } else { b.n }
+    if op == B_SHL || op == B_SHR {
+        let r: V = b.to_kind(K_U)
+        if a.k == K_A {
+            let sh: u64 = (r.u(0) & 63).to_u64()
+            let res: i64 = if op == B_SHL { (a.ai.to_u64() << sh).to_i64() } else { a.ai >> sh.to_i64() }
+            return vabs_i(res)
+        }
+        let out: V = vint(a.k, n, 0, 0, 0, 0)
+        for li in 0..n.to_u64() {
+            let i: u8 = li.to_u8()
+            out.set_u(i, int_bin(op, a.k, a.u(i), r.u(i)))
+        }
+        return out
+    }
+    let k: u8 = unify_k(a, b)
+    let cmp: bool = op >= B_LT && op <= B_NE
+    if k == K_A {
+        if cmp { return vb1(abs_i_cmp(op, a.ai, b.ai)) }
+        return vabs_i(abs_i_bin(op, a.ai, b.ai))
+    }
+    if k == K_AF {
+        let fa: f64 = a.as_f64(0)
+        let fb: f64 = b.as_f64(0)
+        if cmp { return vb1(abs_f_cmp(op, fa, fb)) }
+        return vabs_f(abs_f_bin(op, fa, fb))
+    }
+    let x: V = a.to_kind(k)
+    let y: V = b.to_kind(k)
+    if cmp {
+        let out: V = vint(K_B, n, 0, 0, 0, 0)
+        for li in 0..n.to_u64() {
+            let i: u8 = li.to_u8()
+            let r: bool = if k == K_F { flt_cmp(op, x.f(i), y.f(i)) } else { int_cmp(op, k, x.u(i), y.u(i)) }
+            out.set_u(i, if r { 1 } else { 0 })
+        }
+        return out
+    }
+    if k == K_F {
+        let out: V = vf(n, 0.0, 0.0, 0.0, 0.0)
+        for li in 0..n.to_u64() {
+            let i: u8 = li.to_u8()
+            out.set_f(i, flt_bin(op, x.f(i), y.f(i)))
+        }
+        return out
+    }
+    let out: V = vint(k, n, 0, 0, 0, 0)
+    for li in 0..n.to_u64() {
+        let i: u8 = li.to_u8()
+        out.set_u(i, int_bin(op, k, x.u(i), y.u(i)))
+    }
+    out
+}
+
+priv fn swz(src: V, packed: u32, n: u32) -> V {
+    let out: V = vint(src.k, n.to_u8(), 0, 0, 0, 0)
+    if src.k == K_F {
+        for li in 0..n.to_u64() { out.set_f(li.to_u8(), src.f(((packed >> (li.to_u32() * 2)) & 3).to_u8())) }
+    } else {
+        for li in 0..n.to_u64() { out.set_u(li.to_u8(), src.u(((packed >> (li.to_u32() * 2)) & 3).to_u8())) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- builtins
+
+priv fn f1(code: u32, x: f32) -> f32 {
+    if code == 0 { return std.f32.abs(x) }
+    if code == 1 { return if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 } }
+    if code == 2 { return std.f32.floor(x) }
+    if code == 3 { return std.f32.ceil(x) }
+    if code == 4 { return std.f32.round_ties_even(x) }
+    if code == 5 { return std.f32.trunc(x) }
+    if code == 6 { return x - std.f32.floor(x) }
+    if code == 7 { return std.f32.sqrt(x) }
+    if code == 8 { return 1.0 / std.f32.sqrt(x) }
+    if code == 9 { return std.f32.exp(x) }
+    if code == 10 { return std.f32.pow(2.0, x) }
+    if code == 11 { return std.f32.ln(x) }
+    if code == 12 { return std.f32.log2(x) }
+    if code == 14 { return std.f32.sin(x) }
+    if code == 15 { return std.f32.cos(x) }
+    if code == 16 { return std.f32.tan(x) }
+    if code == 17 { return std.f32.asin(x) }
+    if code == 18 { return std.f32.acos(x) }
+    if code == 19 { return std.f32.atan(x) }
+    if code == 21 { return (std.f32.exp(x) - std.f32.exp(-x)) * 0.5 }
+    if code == 22 { return (std.f32.exp(x) + std.f32.exp(-x)) * 0.5 }
+    if code == 23 {
+        if x > 10.0 { return 1.0 }
+        if x < -10.0 { return -1.0 }
+        let e: f32 = std.f32.exp(2.0 * x)
+        return (e - 1.0) / (e + 1.0)
+    }
+    if code == 27 { return if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+    if code == 38 { return x * 57.295779513082320876798 }
+    if code == 39 { return x * 0.017453292519943295769 }
+    x
+}
+
+priv fn dot_v(a: V, b: V) -> f32 {
+    let s: f32 = a.f(0) * b.f(0)
+    for li in 1..a.n.to_u64() {
+        let i: u8 = li.to_u8()
+        s = s + a.f(i) * b.f(i)
+    }
+    s
+}
+
+/// Argument count for builtin `code` (`BUILTIN_NAMES` index).
+priv fn builtin_arity(code: u32) -> u32 {
+    match code { 13 | 20 | 24 | 25 | 29 | 32 | 33 | 34 | 36 => 2, 26 | 28 | 30 | 37 | 42 | 46 => 3, _ => 1 }
+}
+
+/// Builtin `code` on its evaluated arguments (`n` of them).
+priv fn builtin(mut vm: Vm, code: u32, n: u32, x0: V, y0: V, z0: V, line: u32) -> V {
+    let want: u32 = builtin_arity(code)
+    if n != want {
+        vm.fault_at("${BUILTIN_NAMES[code.to_u64()]} takes $want argument(s), got $n", line)
+        return vzero()
+    }
+    // integer forms
+    if code == 1 && x0.k == K_U {
+        vm.fault_at("sign is not defined for u32", line)
+        return vzero()
+    }
+    let int_form: bool = if code == 0 || code == 1 { x0.is_int() } else if code == 24 || code == 25 { x0.is_int() && y0.is_int() } else if code == 26 { x0.is_int() && y0.is_int() && z0.is_int() } else { false }
+    if int_form {
+        let k: u8 = if code == 0 || code == 1 { x0.k } else if code == 26 { join_k(join_k(x0.k, y0.k), z0.k) } else { join_k(x0.k, y0.k) }
+        if k == K_A {
+            let a: i64 = x0.ai
+            let y: i64 = if code == 24 || code == 25 || code == 26 { y0.ai } else { 0i64 }
+            let z: i64 = if code == 26 { z0.ai } else { 0i64 }
+            let r: i64 = a
+            if code == 0 { if a < 0 { r = std.i64.wrapping_sub(0i64, a) } }
+            else if code == 1 { r = if a < 0 { -1i64 } else if a > 0 { 1i64 } else { 0i64 } }
+            else if code == 24 { if y < a { r = y } }
+            else if code == 25 { if y > a { r = y } }
+            else {
+                if a < y { r = y }
+                if r > z { r = z }
+            }
+            return vabs_i(r)
+        }
+        let x: V = x0.to_kind(k)
+        let y: V = if n > 1 { y0.to_kind(k) } else { y0 }
+        let z: V = if n > 2 { z0.to_kind(k) } else { z0 }
+        let m: u8 = if n > 1 && y.n > x.n { y.n } else { x.n }
+        let out: V = vint(k, if code == 0 { x.n } else { m }, 0, 0, 0, 0)
+        for li in 0..out.n.to_u64() {
+            let i: u8 = li.to_u8()
+            let a: u32 = x.u(i)
+            let r: u32 = a
+            if code == 0 {
+                if k == K_I && sgn_i(a) < 0 { r = 0u32.wrapping_sub(a) }
+            } else if code == 1 {
+                r = if sgn_i(a) < 0 { 0xffffffff } else if a == 0 { 0 } else { 1 }
+            } else if code == 24 {
+                if int_cmp(B_LT, k, y.u(i), a) { r = y.u(i) }
+            } else if code == 25 {
+                if int_cmp(B_GT, k, y.u(i), a) { r = y.u(i) }
+            } else {
+                if int_cmp(B_LT, k, a, y.u(i)) { r = y.u(i) }
+                if int_cmp(B_GT, k, r, z.u(i)) { r = z.u(i) }
+            }
+            out.set_u(i, r)
+        }
+        return out
+    }
+    if code == 43 || code == 44 || code == 45 {
+        let src: V = if x0.k == K_A { x0.to_kind(K_I) } else { x0 }
+        let out: V = vint(src.k, src.n, 0, 0, 0, 0)
+        for li in 0..src.n.to_u64() {
+            let i: u8 = li.to_u8()
+            let a: u32 = src.u(i)
+            let r: u32 = if code == 43 {
+                std.u32.popcount(a)
+            } else if code == 44 {
+                let v: u32 = ((a & 0x55555555u32) << 1u32) | ((a >> 1u32) & 0x55555555u32)
+                v = ((v & 0x33333333u32) << 2u32) | ((v >> 2u32) & 0x33333333u32)
+                v = ((v & 0x0f0f0f0fu32) << 4u32) | ((v >> 4u32) & 0x0f0f0f0fu32)
+                std.u32.swap_bytes(v)
+            } else {
+                // A negative signed value counts from its highest 0 bit (-1 has none).
+                let bits: u32 = if src.k == K_I && sgn_i(a) < 0 { a ^ 0xffffffffu32 } else { a }
+                if bits == 0u32 { 0xffffffffu32 } else { 31u32 - std.u32.leading_zeros(bits) }
+            }
+            out.set_u(i, r)
+        }
+        return out
+    }
+    if code == 40 || code == 41 {
+        let anyv: bool = false
+        let allv: bool = true
+        for li in 0..x0.n.to_u64() {
+            if x0.u(li.to_u8()) != 0 { anyv = true } else { allv = false }
+        }
+        return vb1(if code == 40 { anyv } else { allv })
+    }
+    if code == 42 {
+        // select(f, t, cond)
+        let m: u8 = if x0.n > y0.n { x0.n } else { y0.n }
+        let ku: u8 = unify_k(x0, y0)
+        let k: u8 = if ku == K_AF { K_F } else if ku == K_A { K_I } else { ku }
+        let f: V = x0.to_kind(k).widen(m)
+        let t: V = y0.to_kind(k).widen(m)
+        let out: V = f
+        if k == K_F {
+            for li in 0..m.to_u64() { let i: u8 = li.to_u8(); if z0.u(i) != 0 { out.set_f(i, t.f(i)) } }
+        } else {
+            for li in 0..m.to_u64() { let i: u8 = li.to_u8(); if z0.u(i) != 0 { out.set_u(i, t.u(i)) } }
+        }
+        return out
+    }
+    if code == 33 && x0.is_int() && y0.is_int() {
+        let k: u8 = join_k(x0.k, y0.k)
+        if k == K_I || k == K_U {
+            let xi: V = x0.to_kind(k); let yi: V = y0.to_kind(k)
+            let s: u32 = 0
+            for li in 0..xi.n.to_u64() { let i: u8 = li.to_u8(); s = s.wrapping_add(xi.u(i).wrapping_mul(yi.u(i))) }
+            return vint(k, 1, s, 0, 0, 0)
+        }
+    }
+    let x: V = x0.to_kind(K_F)
+    let y: V = if n > 1 { y0.to_kind(K_F) } else { y0 }
+    let z: V = if n > 2 { z0.to_kind(K_F) } else { z0 }
+    if code == 31 {
+        if x.n == 1 { return vf1(x.f0.abs()) }
+        return vf1(std.f32.sqrt(dot_v(x, x)))
+    }
+    if code == 32 {
+        if x.n == 1 && y.n == 1 { return vf1((x.f0 - y.f0).abs()) }
+        let d: V = binop(x, y, B_SUB)
+        return vf1(std.f32.sqrt(dot_v(d, d)))
+    }
+    if code == 33 { return vf1(dot_v(x, y)) }
+    if code == 34 {
+        return vf(3, x.f1 * y.f2 - x.f2 * y.f1, x.f2 * y.f0 - x.f0 * y.f2, x.f0 * y.f1 - x.f1 * y.f0, 0.0)
+    }
+    if code == 35 {
+        let l: f32 = std.f32.sqrt(dot_v(x, x))
+        return binop(x, vf1(l), B_DIV)
+    }
+    if code == 36 {
+        let d: f32 = 2.0 * dot_v(y, x)
+        return binop(x, binop(vf1(d), y, B_MUL), B_SUB)
+    }
+    if code == 46 {
+        // faceForward(n, i, nref)
+        if dot_v(z, y) < 0.0 { return x }
+        let out: V = x
+        for li in 0..x.n.to_u64() { let i: u8 = li.to_u8(); out.set_f(i, f32_neg(x.f(i))) }
+        return out
+    }
+    let m: u8 = x.n
+    if n > 1 && y.n > m { m = y.n }
+    if n > 2 && z.n > m { m = z.n }
+    let out: V = vf(m, 0.0, 0.0, 0.0, 0.0)
+    let mu: u64 = m.to_u64()
+    if code == 24 {
+        for li in 0..mu { let i: u8 = li.to_u8(); out.set_f(i, std.f32.min(x.f(i), y.f(i))) }
+    } else if code == 25 {
+        for li in 0..mu { let i: u8 = li.to_u8(); out.set_f(i, std.f32.max(x.f(i), y.f(i))) }
+    } else if code == 26 {
+        for li in 0..mu { let i: u8 = li.to_u8(); out.set_f(i, std.f32.min(std.f32.max(x.f(i), y.f(i)), z.f(i))) }
+    } else if code == 28 {
+        for li in 0..mu { let i: u8 = li.to_u8(); let t: f32 = z.f(i); out.set_f(i, x.f(i) * (1.0 - t) + y.f(i) * t) }
+    } else if code == 29 {
+        for li in 0..mu { let i: u8 = li.to_u8(); out.set_f(i, if y.f(i) >= x.f(i) { 1.0 } else { 0.0 }) }
+    } else if code == 30 {
+        for li in 0..mu {
+            let i: u8 = li.to_u8()
+            let a: f32 = x.f(i)
+            let t: f32 = (z.f(i) - a) / (y.f(i) - a)
+            t = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+            out.set_f(i, t * t * (3.0 - 2.0 * t))
+        }
+    } else if code == 37 {
+        for li in 0..mu { let i: u8 = li.to_u8(); out.set_f(i, std.f32.fma(x.f(i), y.f(i), z.f(i))) }
+    } else if code == 13 {
+        for li in 0..mu { let i: u8 = li.to_u8(); out.set_f(i, std.f32.pow(x.f(i), y.f(i))) }
+    } else if code == 20 {
+        for li in 0..mu { let i: u8 = li.to_u8(); out.set_f(i, std.f32.atan2(x.f(i), y.f(i))) }
+    } else {
+        for li in 0..mu { let i: u8 = li.to_u8(); out.set_f(i, f1(code, x.f(i))) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- evaluation
+
+priv fn ctor(ty: u8, vals: [V]) -> V {
+    let k: u8 = ty_k(ty)
+    let n: u8 = ty_n(ty)
+    let out: V = vint(k, n, 0, 0, 0, 0)
+    if vals.len() == 0 { return out }
+    if vals.len() == 1 && vals[0].n == 1 { return vals[0].to_kind(k).widen(n) }
+    let at: u8 = 0
+    if k == K_F {
+        for vi in 0..vals.len() {
+            let c: V = vals[vi].to_kind(K_F)
+            for li in 0..c.n.to_u64() { if at < 4 { out.set_f(at, c.f(li.to_u8())); at += 1 } }
+        }
+    } else {
+        for vi in 0..vals.len() {
+            let c: V = vals[vi].to_kind(k)
+            for li in 0..c.n.to_u64() { if at < 4 { out.set_u(at, c.u(li.to_u8())); at += 1 } }
+        }
+    }
+    out
+}
+
+priv fn bitcast(ty: u8, v: V) -> V {
+    let k: u8 = ty_k(ty)
+    let out: V = vint(k, v.n, 0, 0, 0, 0)
+    for li in 0..v.n.to_u64() {
+        let i: u8 = li.to_u8()
+        let bits: u32 = if v.k == K_F { std.f32.to_bits(v.f(i)) } else if v.k == K_AF { std.f32.to_bits(v.af.to_f32()) } else if v.k == K_A { v.ai.to_i32().to_u32() } else { v.u(i) }
+        if k == K_F { out.set_f(i, std.f32.from_bits(bits)) } else { out.set_u(i, bits) }
+    }
+    out
+}
+
+priv fn truthy(v: V) -> bool {
+    if v.k == K_F { v.f0 != 0.0 } else if v.k == K_AF { v.af != 0.0 } else if v.k == K_A { v.ai != 0 } else { v.u0 != 0 }
+}
+
+priv fn materialize(v: V) -> V {
+    if v.k == K_A { return v.to_kind(K_I) }
+    if v.k == K_AF { return v.to_kind(K_F) }
+    v
+}
+
+/// `v` as declared type `ty`: 0 materializes an abstract value to its concrete kind
+/// (i32/f32), TY_ABSTRACT (an untyped `const`) keeps it abstract.
+priv fn coerce(v: V, ty: u8) -> V {
+    if ty == TY_ABSTRACT { return v }
+    if ty == 0 { return materialize(v) }
+    let k: u8 = ty_k(ty)
+    if v.k == K_A || v.k == K_AF || (v.k != k && v.n == ty_n(ty)) { return v.to_kind(k) }
+    v
+}
+
+priv fn eval(p: Prog, mut vm: Vm, id: u32) -> V {
+    let idx: u64 = id.to_u64()
+    if !vm.enter(p.exprs[idx].line) { return vzero() }
+    let op: u8 = p.exprs[idx].op
+    let v: V = if op == E_LIT {
+        p.exprs[idx].lit
+    } else if op == E_LOCAL {
+        let slot: u64 = vm.base + p.exprs[idx].a.to_u64()
+        if slot >= vm.stack.len() { vm.fault_at("local out of scope", p.exprs[idx].line); vzero() } else { vm.stack[slot] }
+    } else if op == E_BIN {
+        let b: u32 = p.exprs[idx].b; let c: u32 = p.exprs[idx].c
+        binop(eval(p, mut vm, p.exprs[idx].a), eval(p, mut vm, b), c)
+    } else if op == E_SWZ {
+        let b: u32 = p.exprs[idx].b; let n: u32 = p.exprs[idx].n
+        swz(eval(p, mut vm, p.exprs[idx].a), b, n)
+    } else if op == E_PARAM || op == E_FRAME || op == E_CONST {
+        let i: u64 = p.exprs[idx].a.to_u64()
+        if op == E_PARAM && i < vm.params.len() { vm.params[i] }
+        else if op == E_FRAME && i < vm.frame.len() { vm.frame[i] }
+        else if op == E_CONST && i < p.const_vals.len() { p.const_vals[i] }
+        else { vm.fault_at("value unavailable in a constant expression", p.exprs[idx].line); vzero() }
+    } else if op == E_BUILTIN {
+        let at: u64 = p.exprs[idx].a.to_u64(); let n: u32 = p.exprs[idx].n
+        let code: u32 = p.exprs[idx].b; let line: u32 = p.exprs[idx].line
+        let x: V = if n > 0 { eval(p, mut vm, p.args[at]) } else { vzero() }
+        let y: V = if n > 1 { eval(p, mut vm, p.args[at + 1]) } else { vzero() }
+        let z: V = if n > 2 { eval(p, mut vm, p.args[at + 2]) } else { vzero() }
+        builtin(mut vm, code, n, x, y, z, line)
+    } else if op == E_CALL {
+        call(p, mut vm, p.exprs[idx])
+    } else if op == E_CTOR {
+        let at: u64 = p.exprs[idx].a.to_u64(); let n: u64 = p.exprs[idx].n.to_u64(); let ty: u8 = p.exprs[idx].ty
+        if n <= 4 {
+            let vals: [V; 4] = [vzero(); 4]
+            for j in 0..n { vals[j] = eval(p, mut vm, p.args[at + j]) }
+            ctor(ty, vals[0..n])
+        } else {
+            let vals: Vec<V> = Vec.with_capacity<V>(n)
+            for j in 0..n { vals.push(eval(p, mut vm, p.args[at + j])) }
+            ctor(ty, vals.view_of())
+        }
+    } else if op == E_NEG {
+        let a: V = eval(p, mut vm, p.exprs[idx].a)
+        if a.k == K_F {
+            let out: V = a
+            for li in 0..a.n.to_u64() { let i: u8 = li.to_u8(); out.set_f(i, f32_neg(a.f(i))) }
+            out
+        } else if a.k == K_AF { vabs_f(f64_neg(a.af)) }
+        else if a.k == K_A { vabs_i(std.i64.wrapping_sub(0i64, a.ai)) }
+        else { binop(vint(a.k, 1, 0, 0, 0, 0), a, B_SUB) }
+    } else if op == E_NOT {
+        let a: V = eval(p, mut vm, p.exprs[idx].a)
+        let out: V = a
+        for li in 0..a.n.to_u64() { out.set_u(li.to_u8(), 1 - (a.u(li.to_u8()) & 1)) }
+        out
+    } else if op == E_BNOT {
+        let a: V = eval(p, mut vm, p.exprs[idx].a)
+        if a.k == K_A { vabs_i(a.ai ^ -1i64) } else {
+            let out: V = a
+            for li in 0..a.n.to_u64() { out.set_u(li.to_u8(), a.u(li.to_u8()) ^ 0xffffffff) }
+            out
+        }
+    } else if op == E_AND {
+        let rhs: u32 = p.exprs[idx].b
+        if !truthy(eval(p, mut vm, p.exprs[idx].a)) { vb1(false) } else { vb1(truthy(eval(p, mut vm, rhs))) }
+    } else if op == E_OR {
+        let rhs: u32 = p.exprs[idx].b
+        if truthy(eval(p, mut vm, p.exprs[idx].a)) { vb1(true) } else { vb1(truthy(eval(p, mut vm, rhs))) }
+    } else if op == E_BITCAST {
+        let ty: u8 = p.exprs[idx].ty
+        bitcast(ty, eval(p, mut vm, p.exprs[idx].a))
+    } else {
+        vm.fault_at("bad expression", p.exprs[idx].line); vzero()
+    }
+    vm.check_v(v, p.exprs[idx].line)
+    vm.depth -= 1
+    v
+}
+
+priv fn call(p: Prog, mut vm: Vm, e: Ex) -> V {
+    let f: view Func = p.funcs[e.b.to_u64()]
+    if e.n != f.arity {
+        vm.fault_at("${f.name} takes ${f.arity} argument(s), got ${e.n}", e.line)
+        return vzero()
+    }
+    if f.body == NONE {
+        vm.fault_at("cannot call an entry point", e.line)
+        return vzero()
+    }
+    if vm.stack.len() + f.slots.to_u64() > 4096 {
+        vm.fault_at("call stack too deep (recursion is not in the subset)", e.line)
+        return vzero()
+    }
+    let new_base: u64 = vm.stack.len()
+    for j in 0..e.n.to_u64() {
+        let v: V = eval(p, mut vm, p.args[e.a.to_u64() + j])
+        vm.stack.push(coerce(v, f.ptys[j]))
+    }
+    for _ in f.arity.to_u64()..f.slots.to_u64() { vm.stack.push(vzero()) }
+    let saved: u64 = vm.base
+    let saved_ret: V = vm.ret
+    vm.base = new_base
+    vm.ret = if f.ret != 0 { vint(ty_k(f.ret), ty_n(f.ret), 0, 0, 0, 0) } else { vzero() }
+    let _ = exec(p, mut vm, f.body)
+    let r: V = coerce(vm.ret, f.ret)
+    vm.ret = saved_ret
+    vm.base = saved
+    vm.stack.truncate(new_base)
+    r
+}
+
+priv fn write_lanes(cur: V, v: V, mask: u32, lanes: u32) -> V {
+    let out: V = cur
+    let c: V = v.to_kind(cur.k)
+    if cur.k == K_F {
+        for li in 0..lanes.to_u64() { out.set_f(((mask >> (li.to_u32() * 2)) & 3).to_u8(), c.f(li.to_u8())) }
+    } else {
+        for li in 0..lanes.to_u64() { out.set_u(((mask >> (li.to_u32() * 2)) & 3).to_u8(), c.u(li.to_u8())) }
+    }
+    out
+}
+
+priv fn exec(p: Prog, mut vm: Vm, id: u32) -> Flow {
+    let idx: u64 = id.to_u64()
+    if !vm.enter(p.stmts[idx].line) { return Flow.Return }
+    let op: u8 = p.stmts[idx].op
+    let flow: Flow = if (op == S_ASSIGN || op == S_STORE) && vm.base + p.stmts[idx].a.to_u64() >= vm.stack.len() {
+        vm.fault_at("local out of scope", p.stmts[idx].line); Flow.Return
+    } else if op == S_BLOCK {
+        let at: u64 = p.stmts[idx].a.to_u64(); let n: u64 = p.stmts[idx].n.to_u64()
+        let out: Flow = Flow.Next
+        for j in 0..n {
+            let fl: Flow = exec(p, mut vm, p.list[at + j])
+            if fl != Flow.Next { out = fl; break }
+        }
+        out
+    } else if op == S_ASSIGN {
+        let slot: u64 = vm.base + p.stmts[idx].a.to_u64()
+        let n: u32 = p.stmts[idx].n; let c: u32 = p.stmts[idx].c; let ty: u8 = p.stmts[idx].ty
+        let v: V = eval(p, mut vm, p.stmts[idx].b)
+        let cur: V = vm.stack[slot]
+        let nv: V = if n == 0 {
+            if ty != 255 { v = binop(cur, v, ty.to_u32()) }
+            if cur.k != K_A && v.k != cur.k { v.to_kind(cur.k) } else { v }
+        } else {
+            if ty != 255 { v = binop(swz(cur, c, n), v, ty.to_u32()) }
+            write_lanes(cur, v, c, n)
+        }
+        vm.check_v(nv, p.stmts[idx].line)
+        vm.stack[slot] = nv
+        Flow.Next
+    } else if op == S_STORE {
+        let slot: u64 = vm.base + p.stmts[idx].a.to_u64(); let ty: u8 = p.stmts[idx].ty
+        let nv: V = coerce(eval(p, mut vm, p.stmts[idx].b), ty)
+        vm.check_v(nv, p.stmts[idx].line)
+        vm.stack[slot] = nv
+        Flow.Next
+    } else if op == S_IF {
+        let tb: u32 = p.stmts[idx].b; let eb: u32 = p.stmts[idx].c
+        if truthy(eval(p, mut vm, p.stmts[idx].a)) { exec(p, mut vm, tb) } else if eb != NONE { exec(p, mut vm, eb) } else { Flow.Next }
+    } else if op == S_LOOP {
+        let cond: u32 = p.stmts[idx].a; let body: u32 = p.stmts[idx].b; let cont: u32 = p.stmts[idx].c
+        let iters: u64 = 0; let out: Flow = Flow.Next
+        loop {
+            if cond != NONE && !truthy(eval(p, mut vm, cond)) { break }
+            match vm.loop_limit {
+                .SharedBreak => {
+                    if vm.loop_iters >= GPU_LOOP_BUDGET { break }
+                    vm.loop_iters += 1
+                },
+                .PerLoopFault => {
+                    iters += 1
+                    if iters > MAX_LOOP { vm.fault_at("loop ran past $MAX_LOOP iterations", p.stmts[idx].line); break }
+                },
+            }
+            let fl: Flow = exec(p, mut vm, body)
+            if fl == Flow.Return { out = fl; break }
+            if fl == Flow.Break { break }
+            if cont != NONE { let _ = exec(p, mut vm, cont) }
+            if vm.fault.len() > 0 { break }
+        }
+        out
+    } else if op == S_RETURN {
+        let a: u32 = p.stmts[idx].a
+        if a != NONE { vm.ret = eval(p, mut vm, a) }
+        Flow.Return
+    } else if op == S_BREAK { Flow.Break }
+    else if op == S_CONTINUE { Flow.Continue }
+    else if op == S_EXPR { let _ = eval(p, mut vm, p.stmts[idx].a); Flow.Next }
+    else { Flow.Next }
+    vm.depth -= 1
+    flow
+}
+
+/// Evaluates the module constants in order (each may use the ones before it).
+pub fn eval_consts(mut p: Prog) fails { Error } {
+    let vm: Vm = vm_new([], [], LoopLimit.PerLoopFault)
+    p.const_vals.clear()
+    for i in 0..p.consts.len() {
+        let v: V = eval(p, mut vm, p.consts[i].expr)
+        let stored: V = if p.consts[i].ty == 0 { v } else { coerce(v, p.consts[i].ty) }
+        p.const_vals.push(stored)
+        if vm.fault.len() > 0 { fail serr("const ${p.consts[i].name}: ${vm.fault}", vm.fault_line) }
+    }
+}
+
+/// `shade(uv, px)` for one pixel centre.
+priv fn shade_px(p: Prog, mut vm: Vm, uv: V, px: V) -> V {
+    vm.steps = 0
+    vm.loop_iters = 0
+    let f: view Func = p.funcs[p.entry.to_u64()]
+    vm.stack.clear()
+    vm.stack.push(uv)
+    vm.stack.push(px)
+    for _ in 2..f.slots.to_u64() { vm.stack.push(vzero()) }
+    vm.base = 0
+    vm.ret = vzero()
+    let _ = exec(p, mut vm, f.body)
+    vm.ret
+}
+
+pub fn q8(x: f32) -> u8 {
+    let c: f32 = if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+    std.f32.floor(c * 255.0 + 0.5).to_u8()
+}
+
+/// Largest CPU render width or height (pixels), so `w * h * 4` stays bounded.
+pub const MAX_CPU_SIDE: u64 = 16384
+
+/// Renders a w x h straight-alpha RGBA8 image on the CPU. `frame` is the 6 frame uniforms in
+/// FRAME_FIELDS order (resolution must equal w, h), `params` one value per Params field.
+pub fn render_prog(p: Prog, frame: Vec<V>, params: Vec<V>, w: u64, h: u64, mut out: Vec<u8>) fails { Error } {
+    if p.entry == NONE || p.entry.to_u64() >= p.funcs.len() { fail serr("shader has no CPU entry point", 0) }
+    if frame.len() != FRAME_FIELDS.len() { fail serr("frame takes ${FRAME_FIELDS.len()} value(s), got ${frame.len()}", 0) }
+    if params.len() != p.fields.len() { fail serr("shader takes ${p.fields.len()} param value(s), got ${params.len()}", 0) }
+    if w > MAX_CPU_SIDE || h > MAX_CPU_SIDE { fail serr("CPU render of ${w}x$h exceeds ${MAX_CPU_SIDE}x$MAX_CPU_SIDE", 0) }
+    let res: V = frame[0]
+    if res.f0 != w.to_f32() || res.f1 != h.to_f32() { fail serr("frame resolution must equal ${w}x$h", 0) }
+    let vm: Vm = vm_new(frame.clone(), params.clone(), LoopLimit.SharedBreak)
+    out.clear()
+    out.reserve(w * h * 4)
+    let fw: f32 = w.to_f32()
+    let fh: f32 = h.to_f32()
+    for y in 0..h {
+        for x in 0..w {
+            let pxx: f32 = x.to_f32() + 0.5
+            let pxy: f32 = y.to_f32() + 0.5
+            let c: V = shade_px(p, mut vm, vf(2, pxx / fw, pxy / fh, 0.0, 0.0), vf(2, pxx, pxy, 0.0, 0.0))
+            if vm.fault.len() > 0 { fail serr("pixel ($x, $y): ${vm.fault}", vm.fault_line) }
+            out.push(q8(c.f0))
+            out.push(q8(c.f1))
+            out.push(q8(c.f2))
+            out.push(q8(c.f3))
+        }
+    }
+}

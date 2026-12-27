@@ -1,0 +1,426 @@
+namespace blood.store_v2
+
+/// Append-only packed objects and checksummed, predecessor-linked frames. HEAD is the only
+/// commit point. Bytes beyond its two extents are staging, even if they happen to encode a
+/// complete, checksummed transaction.
+pub const WAL_FORMAT: u64 = 0x4b325704
+
+pub const BLOCK_WIDTH: u64 = 128
+
+pub const MAX_OBJECT: u64 = 134_217_728
+
+pub const MAX_FRAME: u64 = 16_777_216
+
+/// One record's length prefix and tag digest around its payload.
+pub const ENVELOPE_OVERHEAD: u64 = 40
+
+@derive(Eq, Copy, Show)
+pub enum DiskFault { Corrupt, Superseded, Interrupted, Limit, Unavailable }
+
+@derive(Eq, bind.Pack, Copy)
+pub struct Locator { address: blood_core.ContentDigest, at: u64, len: u64 }
+
+@derive(Eq, bind.Pack, Copy)
+pub struct Block { first: u64, last: u64, index: Locator }
+
+@derive(Eq, bind.Pack)
+pub struct Frame {
+    format: u64
+    serial: u64
+    previous: blood_core.ContentDigest
+    expected: Option<blood_core.PublishFence>
+    fence: blood_core.PublishFence
+    writer: u64
+    issued: u64
+    start: u64
+    end: u64
+    directory: Vec<Block>
+    added: Vec<blood_core.Snapshot>
+}
+
+@derive(Eq, bind.Pack, Copy)
+pub struct Anchor {
+    format: u64
+    serial: u64
+    fence: blood_core.PublishFence
+    journal: u64
+    extent: u64
+    checksum: blood_core.ContentDigest
+}
+
+@derive(Copy)
+pub struct Reads { pages: u64 = 0, bytes: u64 = 0, index: u64 = 0, objects: u64 = 0, delta_nodes: u64 = 0 }
+
+/// In-memory directories only for publications after the base.
+pub struct Segment { start: u64, directory: Vec<Block> }
+
+pub struct Session {
+    priv dir: str
+    priv store: Store
+    priv anchor: Anchor
+    priv history_len: u64
+    priv base: Option<Base>
+    priv directory: Directory
+    priv frames: Vec<Segment>
+    priv durable_count: u64
+    priv prefix: u64 = 0
+    priv seal: Option<blood_core.ContentDigest> = .None
+    priv share: Option<str> = .None
+    /// Caller-supplied immutable toolchain directory holding `backing.pack` and `genesis.k2`
+    /// for a `$dir/backing.seal` store; never read from the workspace.
+    priv std_backing_dir: Option<str> = .None
+    priv sparse: bool = false
+    priv latest: bool = true
+    priv blocks: Map<blood_core.ContentDigest, Vec<Locator>>
+    priv backing_index: Option<BackingIndex> = .None
+    priv std_backing_index: Option<StdIndex> = .None
+    priv backing_index_disabled: bool = false
+    /// `(serial, tip_id)` authorized to attach an ephemeral `std.front` side table via `swap_table`
+    /// after `backing_genesis_delta` or `verify_backing_genesis_table` verified `$dir/backing`
+    /// and `genesis.k2` against its root snapshot.
+    priv verified_backing_at: Option<(u64, blood_core.SnapshotId)> = .None
+    priv reads: Reads
+    /// Advisory verb tag stamped into the `$dir/owner.info` sidecar after a successful commit
+    /// (atomically replaced via exclusive temp + rename under the exclusive `$dir/owner` lock;
+    /// `$dir/owner` stays lock-only), sanitized to `[a-z0-9-]` and at most 32 bytes by
+    /// `publish.blood`.
+    priv owner_label: str = ""
+}
+
+/// Advisory identity of the last process that committed `HEAD` in a `store_v2` directory,
+/// read from the `$dir/owner.info` sidecar without blocking (atomically replaced via exclusive
+/// temp + rename under the exclusive `$dir/owner` lock; `$dir/owner` stays lock-only).
+@derive(std.Eq, std.Show)
+pub struct OwnerInfo {
+    pub pid: u32
+    pub label: str
+}
+
+priv fn session_revision_count(s: Session) -> u64 { s.durable_count + (s.store.history().len - s.history_len) }
+
+pub fn Session.current(s: Session) -> blood_core.Snapshot { s.store.head() }
+
+pub fn Session.owner(s: Session) -> blood_core.PublishFence { s.anchor.fence }
+
+/// Sets the advisory verb tag stamped into the `$dir/owner.info` sidecar after this session
+/// commits (atomically replaced via exclusive temp + rename under the exclusive `$dir/owner`
+/// lock; `$dir/owner` stays lock-only).
+pub fn Session.set_owner_label(mut s: Session, label: str) { s.owner_label = label.clone() }
+
+/// Directory path this session was opened against.
+pub fn Session.dir(s: Session) -> str { s.dir.clone() }
+
+/// Whether opening a store pinned by a digest-only `backing.seal` verifies frames on demand
+/// or eagerly runs a full locked `Session.audit` (for `BLOOD_VERIFY=1|full`).
+@derive(Copy, Eq, std.Show)
+pub enum BackingVerify {
+    OnDemand
+    Audit
+}
+
+/// Readiness of a store's backing pin against a caller-supplied [[StdBacking]].
+@derive(Copy, Eq, std.Show)
+pub enum BackingStatus {
+    Ready
+    Unavailable
+}
+
+/// Caller-supplied immutable toolchain backing configuration for opening a store.
+/// Never resolved from the workspace directory; empty directory strings normalize to `.None`.
+@derive(Eq)
+pub struct StdBacking {
+    priv dir: Option<str> = .None
+    priv verify: BackingVerify = .OnDemand
+}
+
+/// Open configuration with no toolchain backing directory and on-demand verification.
+pub fn StdBacking.empty() -> StdBacking { StdBacking {} }
+
+/// Construct a [[StdBacking]], normalizing an empty directory string to `.None`.
+/// Preserves `verify` even when `dir` is `.None` (e.g. `BLOOD_VERIFY=1` with `BLOOD_STD_STORE=0`).
+pub fn StdBacking.new(dir: Option<str>, verify: BackingVerify = .OnDemand) -> StdBacking {
+    StdBacking { dir: normalize_std_backing_dir(dir), verify }
+}
+
+/// Normalized toolchain directory holding `backing.pack` and `genesis.k2`, if supplied.
+pub fn StdBacking.dir(b: StdBacking) -> Option<str> { b.dir.clone() }
+
+/// Verification mode requested when opening a `backing.seal` store.
+pub fn StdBacking.verify(b: StdBacking) -> BackingVerify { b.verify }
+
+/// Caller-supplied immutable toolchain directory used to resolve a `$dir/backing.seal` pin.
+/// Returns `.None` when opened without one (or with an empty string).
+pub fn Session.std_backing_dir(s: Session) -> Option<str> { s.std_backing_dir.clone() }
+
+priv fn normalize_std_backing_dir(dir: Option<str>) -> Option<str> {
+    match dir {
+        .Some(d) => if d == "" { .None } else { .Some(d.clone()) }
+        .None => .None
+    }
+}
+
+/// Whether the full on-disk anchor (including checkpoint `format`, `serial`, `journal`, `extent`,
+/// and `checksum`, not only the logical `fence` checked by `Session.current_on_disk`) still
+/// matches this session's pinned incarnation. Rejects sessions across external `Session.compact`.
+pub fn Session.anchor_current_on_disk(s: Session) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    disk_anchor(s.dir)? == s.anchor
+}
+
+/// Everything this session read from disk since it was recovered.
+pub fn Session.reads(s: Session) -> Reads { s.reads }
+
+pub fn Session.view(s: Session) -> view Store from { s } { s.store }
+
+/// Drops resident store pages, indices, and block locators while keeping `dir`, `anchor`,
+/// and cumulative `reads` so `current_on_disk` and `owner` remain valid. A large object table
+/// frees its bytes across the pool first (`release_pages`).
+///
+/// Marks the session sparse and not-at-latest with `durable_count = 0` and
+/// `history_len = s.store.versions.len()` (1, for the replacement empty store's `genesis()`),
+/// and picks a distinct dummy branch scope when `s.anchor` uses `(0, "")`. Because every
+/// valid on-disk store has `count >= 1`, `session_revision_count` evaluates to `0` without
+/// underflow, `s.view().fence() != s.owner()` holds unconditionally, and subsequent history,
+/// audit, mutation, or checkpoint calls fail closed without trapping.
+pub fn Session.release_heap(mut s: Session) {
+    release_pages(mut s.store)
+    let empty = Store.new(0, "")
+    s.store = if empty.scope == s.anchor.fence.scope { Store.new(1, "") } else { move empty }
+    s.history_len = s.store.versions.len()
+    s.base = .None
+    s.directory = Directory { pages: [] }
+    s.frames = []
+    s.durable_count = 0
+    s.prefix = 0
+    s.seal = .None
+    s.share = .None
+    s.sparse = true
+    s.latest = false
+    s.blocks = []
+    s.backing_index = .None
+    s.std_backing_index = .None
+    s.verified_backing_at = .None
+    s.backing_index_disabled = false
+}
+
+/// One record: the payload length, the payload, then the tag's digest of the payload.
+pub fn envelope(tag: str, raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(raw.len + ENVELOPE_OVERHEAD)
+    out.push_u64_le(raw.len)
+    out.push_bytes(raw)
+    blood_core.digest(tag, raw).append_le(mut out)
+    out.into_vec()
+}
+
+/// Delimit one record inside a contiguous read. The decoder still checks its envelope,
+/// predecessor link and publication fence independently.
+pub fn record_length(window: [u8]) -> u64 fails { DiskFault } {
+    if window.len < ENVELOPE_OVERHEAD { fail DiskFault.Corrupt }
+    let n = std.bytes.load_u64_le(window, 0)
+    if n > MAX_FRAME || n > window.len - ENVELOPE_OVERHEAD { fail DiskFault.Corrupt }
+    n + ENVELOPE_OVERHEAD
+}
+
+pub fn payload(tag: str, bytes: [u8]) -> [u8] from { bytes } fails { DiskFault } {
+    if bytes.len < ENVELOPE_OVERHEAD || bytes.len - ENVELOPE_OVERHEAD > MAX_FRAME { fail DiskFault.Corrupt }
+    let end = bytes.len - 32
+    if std.bytes.load_u64_le(bytes, 0) != bytes.len - ENVELOPE_OVERHEAD { fail DiskFault.Corrupt }
+    if blood_core.ContentDigest.load_le(bytes, end) != .Some(blood_core.digest(tag, bytes[8..end])) { fail DiskFault.Corrupt }
+    bytes[8..end]
+}
+
+pub fn open_envelope<T: bind.Pack>(tag: str, bytes: [u8]) -> T fails { DiskFault } {
+    blood_core.unpacked<T>(payload(tag, bytes)?) ?? fail DiskFault.Corrupt
+}
+
+pub const FRAME_DOMAIN: str = "k2.wal.frame.v4"
+priv const HEAD_DOMAIN: str = "k2.wal.head.v4"
+priv const BACKING_SEAL_DOMAIN: str = "blood.store_v2.backing-seal.v1"
+priv const BACKING_SEAL_MAX_BYTES: u64 = 256
+
+/// Digest-only workspace pin referencing an immutable toolchain `backing.pack`.
+/// Stores zero filesystem paths; callers supply the toolchain directory at open time.
+@derive(Eq, bind.Pack)
+priv struct BackingSeal {
+    priv seal: blood_core.ContentDigest
+    priv pack_digest: blood_core.ContentDigest
+    priv len: u64
+    priv count: u64
+    priv writer: u64
+}
+
+priv fn backing_seal_valid(rec: BackingSeal) -> bool {
+    let .Some(end) = pack_frame_end(rec.len) else { return false }
+    !rec.seal.is_zero()
+        && !rec.pack_digest.is_zero()
+        && rec.count != 0u64
+        && pack_count_fits(end, rec.count)
+}
+
+priv fn backing_seal_bytes(rec: BackingSeal) -> Vec<u8> fails { DiskFault } {
+    if !backing_seal_valid(rec) { fail DiskFault.Corrupt }
+    envelope(BACKING_SEAL_DOMAIN, blood_core.packed(rec))
+}
+
+priv fn decode_backing_seal(raw: [u8]) -> BackingSeal fails { DiskFault } {
+    let rec = open_envelope<BackingSeal>(BACKING_SEAL_DOMAIN, raw)?
+    if !backing_seal_valid(rec) { fail DiskFault.Corrupt }
+    rec
+}
+
+pub fn wal_frame(frame: Frame) -> Vec<u8> { envelope(FRAME_DOMAIN, blood_core.packed(frame)) }
+
+pub fn wal_address(raw: [u8]) -> blood_core.ContentDigest { blood_core.digest("k2.wal.link.v4", raw) }
+
+pub fn head_bytes(a: Anchor) -> Vec<u8> { envelope(HEAD_DOMAIN, blood_core.packed(a)) }
+
+priv fn read_head(raw: [u8]) -> Anchor fails { DiskFault } {
+    let a = open_envelope<Anchor>(HEAD_DOMAIN, raw)?
+    if !valid_format(a.format) || a.serial == 0 || a.journal < 40 { fail DiskFault.Corrupt }
+    a
+}
+
+/// Whether `p` names distinct revisions present in `store.versions`.
+priv fn reachable(store: Store, p: blood_core.Parents) -> bool {
+    match p {
+        .Genesis => false
+        .One(parent) => store.versions.contains(parent)
+        .Merge { left, right } => left != right && store.versions.contains(left) && store.versions.contains(right)
+    }
+}
+
+/// Locators are contiguous, ascending and inside the frame's own extent.
+priv fn directory_valid(frame: Frame) -> bool {
+    if frame.start > frame.end { return false }
+    let cursor = frame.start
+    let last = 0u64
+    for b in frame.directory {
+        let x = b.index
+        if b.first < last || b.first > b.last || x.at < cursor || x.at > frame.end { return false }
+        if x.len == 0 || x.len > 16384 || x.len > frame.end - x.at { return false }
+        cursor = x.at + x.len
+        last = b.last
+    }
+    cursor == frame.end
+}
+
+/// Validate a frame header against `prior` and `store` to reject even a correctly checksummed
+/// malicious splice, including format, directory layout, ABA, generation, branch owner and
+/// allocator high water. For genesis frames (`prior` is `.None`), requires `frame.end == 0`,
+/// an empty `frame.directory`, and an empty `frame.added`; for non-genesis frames it does not
+/// inspect `frame.added`, so callers (`replay` and `tip_replay`) must validate introduced
+/// revisions and their parents.
+priv fn validate_frame(frame: Frame, prior: Option<Anchor>, store: Store) fails { DiskFault } {
+    if frame.format != WAL_FORMAT { fail DiskFault.Corrupt }
+    if !directory_valid(frame) { fail DiskFault.Corrupt }
+    if prior is .Some(a) {
+        if a.serial == std.u64.MAX || frame.serial != a.serial + 1 || frame.fence.scope != a.fence.scope { fail DiskFault.Corrupt }
+        if frame.expected != Option.Some(a.fence) || frame.previous != a.checksum { fail DiskFault.Corrupt }
+        if frame.writer != store.writer || frame.issued < store.issued || frame.start != a.extent { fail DiskFault.Corrupt }
+        if frame.fence.generation.value <= a.fence.generation.value { fail DiskFault.Corrupt }
+    } else {
+        if frame.serial != 1 || frame.expected is .Some(_) || !frame.previous.is_zero() { fail DiskFault.Corrupt }
+        if frame.start != 0 || frame.end != 0 || frame.directory.len() != 0 { fail DiskFault.Corrupt }
+        if frame.issued != 0 || frame.fence.head != genesis().id() || frame.added.len() != 0 { fail DiskFault.Corrupt }
+        if frame.fence.generation.value != 0 { fail DiskFault.Corrupt }
+    }
+}
+
+priv fn digest_order(a: blood_core.ContentDigest, b: blood_core.ContentDigest) -> Ordering {
+    if a.a != b.a { return a.a.cmp(b.a) }
+    if a.b != b.b { return a.b.cmp(b.b) }
+    if a.c != b.c { return a.c.cmp(b.c) }
+    a.d.cmp(b.d)
+}
+
+/// The WAL contains only the sparse directory (one locator per 128 objects). Compute that
+/// directory and packed byte length for `f.staged()` starting at `start` without allocating
+/// a contiguous whole-pack buffer.
+priv fn count_objects(f: Forest, start: u64) -> (Vec<Block>, u64) fails { DiskFault } {
+    if start > std.sys.MAX_FILE_LEN { fail DiskFault.Limit }
+    let cursor = start
+    let directory = match pack_sorted_into<()>(f, ordered_addresses(f.staged()), |raw: [u8]| -> Result<u64, ()> {
+        if raw.len > std.sys.MAX_FILE_LEN - cursor { return .Err(()) }
+        let at = cursor
+        cursor += raw.len
+        .Ok(at)
+    })? {
+        .Ok(dir) => dir
+        .Err(()) => fail DiskFault.Limit
+    }
+    (directory, cursor - start)
+}
+
+priv fn ordered_addresses(keys: [blood_core.ContentDigest]) -> Vec<blood_core.ContentDigest> {
+    let addresses = Vec.with_capacity<blood_core.ContentDigest>(scratch_capacity(keys.len))
+    for key in keys { addresses.push(key) }
+    addresses.sort_unstable_by(|a: blood_core.ContentDigest, b: blood_core.ContentDigest| -> Ordering { digest_order(a, b) })
+    addresses
+}
+
+/// Packs `addresses` into `BLOCK_WIDTH`-object blocks using `emit`, which appends one slice and
+/// returns the starting byte offset where it landed. Each block writes its objects followed by
+/// its packed locator index page.
+@inline
+priv fn pack_sorted_into<E>(f: Forest, addresses: Vec<blood_core.ContentDigest>, emit: |[u8]| -> Result<u64, E> from {}) -> Result<Vec<Block>, E> from {} fails { DiskFault } {
+    let directory: Vec<Block> = []
+    let i = 0u64
+    let first = 0u64
+    let rows = Vec.with_capacity<Locator>(BLOCK_WIDTH)
+    while i < addresses.len() || rows.len() > 0 {
+        let flush_index = i == addresses.len() || rows.len() == BLOCK_WIDTH
+        let raw_index: Vec<u8> = if flush_index { blood_core.packed(rows) } else { [] }
+        let address = if flush_index { blood_core.blob_id(raw_index) } else { addresses[i] }
+        let slice: [u8] = if flush_index {
+            raw_index.view_of()
+        } else {
+            let bytes = f.bytes(address) ?? fail DiskFault.Corrupt
+            if bytes.len > MAX_OBJECT { fail DiskFault.Limit }
+            bytes
+        }
+        let at = match emit(slice) {
+            .Ok(pos) => pos
+            .Err(err) => return .Err(err)
+        }
+        let loc = Locator { address, at, len: slice.len }
+        if flush_index {
+            directory.push(Block { first, last: addresses[i - 1].a, index: loc })
+            rows.clear()
+        } else {
+            if rows.len() == 0 { first = address.a }
+            rows.push(loc)
+            i += 1
+        }
+    }
+    .Ok(directory)
+}
+
+/// One publication's frame: its new fence, the anchor it extends and the exact added suffix.
+priv fn make_frame(
+    store: Store, prior: Option<Anchor>, history_len: u64, move directory: Vec<Block>, size: u64,
+) -> Frame fails { DiskFault } {
+    let fence = store.fence()
+    let serial = 1u64
+    let previous = blood_core.ContentDigest.zero()
+    let expected: Option<blood_core.PublishFence> = .None
+    let start = 0u64
+    if prior is .Some(a) {
+        if a.serial == std.u64.MAX { fail DiskFault.Limit }
+        serial = a.serial + 1
+        previous = a.checksum
+        expected = .Some(a.fence)
+        start = a.extent
+    }
+    let history = store.history()
+    if history_len > history.len { fail DiskFault.Corrupt }
+    let added = history[history_len..history.len].to_vec()
+    Frame { format: WAL_FORMAT, serial, previous, expected, fence, writer: store.writer, issued: store.issued, start, end: start + size, directory, added }
+}
+
+/// Lend the resident image to a joined read-only wave. The host restores
+/// it before admission, evaluation or publication resumes.
+pub fn Session.swap_view(mut s: Session, move next: Store) -> Store {
+    let old = move s.store
+    s.store = move next
+    store_prepare_routing_for_wave(mut old)
+    old
+}

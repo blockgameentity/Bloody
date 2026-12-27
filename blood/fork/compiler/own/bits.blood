@@ -1,0 +1,168 @@
+/// Dense bitset primitives for `compiler/own`: bit words, CSR packing, ascending `parent_words`
+/// expansion, and backward liveness. General 2D matrices and epoch stamps are `std.BitMatrix` and `compiler.StampBuf`.
+namespace blood.own;
+
+@inline
+priv fn own_bit(words: Vec<u64>, off: u64, bit: u64) -> bool { (words[off + (bit >> 6)] & (1u64 << (bit & 63))) != 0 }
+/// The set bits of `words` below `n`, ascending, found a word at a time.
+priv fn own_bits(words: Vec<u64>, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for wi in 0..words.len() {
+        if (wi << 6) >= n { break }
+        let word = words[wi]
+        while word != 0 {
+            let li = (wi << 6) + word.trailing_zeros()
+            if li >= n { break }
+            out.push(li)
+            word = word & (word - 1)
+        }
+    }
+    out
+}
+@inline
+priv fn own_set(mut words: Vec<u64>, off: u64, bit: u64) { words[off + (bit >> 6)] = words[off + (bit >> 6)] | (1u64 << (bit & 63)) }
+@inline
+priv fn own_clear(mut words: Vec<u64>, off: u64, bit: u64) { words[off + (bit >> 6)] = words[off + (bit >> 6)] & ~(1u64 << (bit & 63)) }
+/// Packs `(key, value)` pairs into a flat CSR (`off`, `ids`), reusing `counts` as write cursors.
+/// Single-body block, op, occurrence, and CSR counts stay `< std.u32.MAX`, matching `RpoCfg.rpo_index`.
+priv fn live_shell_pack_csr(n_slots: u64, mut counts: Vec<u32>, pairs: Vec<(u32, u32)>) -> (Vec<u32>, Vec<u32>) {
+    let off: Vec<u32> = Vec.with_capacity(n_slots + 1)
+    let sum: u32 = 0u32
+    for s in 0..n_slots {
+        off.push(sum)
+        let c = counts[s]
+        counts[s] = sum
+        sum = sum + c
+    }
+    off.push(sum)
+    let ids: Vec<u32> = Vec.filled(pairs.len(), 0u32)
+    for (slot, oi) in pairs {
+        let si = slot.to_u64()
+        let pos = counts[si].to_u64()
+        ids[pos] = oi
+        counts[si] = counts[si] + 1u32
+    }
+    (off, ids)
+}
+@derive(Copy)
+priv enum ParentExpandMode { Quiet, Record }
+/// Ascending pass over `bits`, one word at a time: a parent bit set above the loan being expanded
+/// is expanded in turn, one below it is not. `Record` logs each loan id before ORing its `parent_words` row.
+@inline
+priv fn expand_parent_bits_into(loans: LoanTable, mode: ParentExpandMode, mut parent_reads: Vec<blood.cfg.LoanId>, mut bits: Vec<u64>) {
+    let w = bits.len()
+    let n = loans.metas.len()
+    if w == 0 || n == 0 { return }
+    for wi in 0..w {
+        if (wi << 6) >= n { break }
+        let pos: u64 = 0
+        while pos < 64 {
+            let rem = bits[wi] >> pos
+            if rem == 0 { break }
+            let b = pos + rem.trailing_zeros()
+            let li = (wi << 6) + b
+            if li >= n { break }
+            if mode is ParentExpandMode.Record { parent_reads.push(blood.Ordinal.of(li)) }
+            let base = li * w
+            for k in 0..w { bits[k] = bits[k] | loans.parent_words[base + k] }
+            pos = b + 1
+        }
+    }
+}
+@inline
+priv fn live_expand_w1(loans: LoanTable, seed: u64) -> u64 {
+    let acc = seed
+    let n = loans.metas.len()
+    if acc != 0 && n > 0 {
+        let pos: u64 = 0
+        while pos < 64 {
+            let rem = acc >> pos
+            if rem == 0 { break }
+            let b = pos + rem.trailing_zeros()
+            if b >= n { break }
+            acc = acc | loans.parent_words[b]
+            pos = b + 1
+        }
+    }
+    acc
+}
+/// Expands `bits` through `loans.parent_words` without recording parent reads.
+priv fn live_expand(loans: LoanTable, mut bits: Vec<u64>) {
+    let w = bits.len()
+    let n = loans.metas.len()
+    if w == 0 || n == 0 { return }
+    if w == 1 {
+        bits[0] = live_expand_w1(loans, bits[0])
+        return
+    }
+    let dummy: Vec<blood.cfg.LoanId> = []
+    expand_parent_bits_into(loans, ParentExpandMode.Quiet, mut dummy, mut bits)
+}
+/// Transfers one backward liveness word: `(after & ~kill) | gen`.
+@inline
+priv fn backward_word_in(after: u64, kill: u64, gen: u64) -> u64 { (after & ~kill) | gen }
+/// Updates `exit[b]` and `entry[b] = (exit[b] & ~kill[b]) | gen[b]` for one backward slice of
+/// stride `w`, returning `true` when any entry word changed.
+@inline
+priv fn live_backward_step(r: RpoCfg, b: u64, w: u64, kill: Vec<u64>, gen: Vec<u64>, mut entry: Vec<u64>, mut exit: Vec<u64>) -> bool {
+    let bo = b * w
+    let changed = false
+    for k in 0..w {
+        let out_w = 0u64
+        for s in r.succs[b] { out_w = out_w | entry[blood.Ordinal.index(s) * w + k] }
+        exit[bo + k] = out_w
+        let in_w = backward_word_in(out_w, kill[bo + k], gen[bo + k])
+        if in_w != entry[bo + k] { entry[bo + k] = in_w; changed = true }
+    }
+    changed
+}
+/// Solves backward bitset liveness `exit[b] = union_{s in succ(b)} entry[s]`,
+/// `entry[b] = (exit[b] & ~kill[b]) | gen[b]` over reachable blocks.
+priv fn mode_solve_backward(r: RpoCfg, nb: u64, nw: u64, bkill: Vec<u64>, bgen: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+    let entry: Vec<u64> = Vec.filled(nb * nw, 0u64)
+    let exit: Vec<u64> = Vec.filled(nb * nw, 0u64)
+    if nw == 0 || r.order.len() == 0 { return (entry, exit) }
+    let queue = r.order.clone()
+    let queued = r.reached.clone()
+    while queue.len() > 0 {
+        let b = blood.Ordinal.index(queue.pop() ?? break)
+        queued[b] = false
+        let changed = live_backward_step(r, b, nw, bkill, bgen, mut entry, mut exit)
+        if changed {
+            for p in r.preds[b] {
+                let pi = blood.Ordinal.index(p)
+                if r.reached[pi] && !queued[pi] { queue.push(p); queued[pi] = true }
+            }
+        }
+    }
+    (entry, exit)
+}
+/// Solves block liveness over a CSR successor graph in reverse numeric block order, skipping
+/// successor edges at or past `nb`.
+priv fn s2_solve_liveness(nb: u64, succ_off: Vec<u32>, succ_ids: Vec<u32>, b_use: Vec<u64>, b_kill: Vec<u64>, words: u64) -> (Vec<u64>, Vec<u64>) {
+    let total = nb * words
+    let live_in = Vec.filled(total, 0u64)
+    let live_out = Vec.filled(total, 0u64)
+    if words == 0 { return (live_in, live_out) }
+    loop {
+        let ch = false
+        for rev in 0..nb {
+            let bi = nb - rev - 1
+            let base = bi * words
+            let s0 = succ_off[bi].to_u64()
+            let s1 = succ_off[bi + 1].to_u64()
+            for w in 0..words {
+                let after: u64 = 0
+                for si in s0..s1 {
+                    let ti = succ_ids[si].to_u64()
+                    if ti < nb { after = after | live_in[ti * words + w] }
+                }
+                live_out[base + w] = after
+                let next_in = backward_word_in(after, b_kill[base + w], b_use[base + w])
+                if live_in[base + w] != next_in { live_in[base + w] = next_in; ch = true }
+            }
+        }
+        if !ch { break }
+    }
+    (live_in, live_out)
+}

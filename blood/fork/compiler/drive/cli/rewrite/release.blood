@@ -1,0 +1,733 @@
+/// Bundled release-migration loading (`share/migrations/to-*.blood`), SemVer range selection and
+/// bridge stopping, sequential rule composition, and root-manifest `toolchain:` pin planning for
+/// `blood rewrite --to VERSION [--from VERSION]`.
+namespace blood.drive
+
+/// Maximum number of bundled `to-*.blood` files allowed in one `(from, to]` upgrade range.
+priv const MAX_BUNDLED_MIGRATIONS: u64 = 256
+
+priv const ALL_MIGRATION_ORIGINS: [blood.rewrite.Migration.Origin; 4] = [
+    .Std, .Blood, .Workspace, .Git,
+]
+
+/// One bundled `migrations/` probe candidate as a base directory plus no-follow child directory
+/// steps for `blood.host.StageDir`, alongside its formatted display path.
+priv struct MigrationsDirCandidate {
+    priv base: str
+    priv steps: Vec<str>
+    priv display: str
+}
+
+/// One discovered `to-<version>.blood` entry with its version parsed once via `lock_semver`.
+priv struct BundledMigrationRow {
+    priv leaf: str
+    priv version_text: str
+    priv version: blood.drive_core.LockSemver
+}
+
+/// Preflighted `toolchain:` update for the workspace's root manifest.
+priv struct ManifestPinPlan {
+    priv abs_root: str
+    priv rel: str
+    priv base: str
+    priv next: str
+    priv from: str
+    priv target: str
+}
+
+@derive(Copy, Eq)
+priv enum ReleaseStop { Bridge, Replace }
+
+/// Metadata echoed in `blood rewrite --to` summaries (text and `--json`).
+priv struct ReleaseSummaryMeta {
+    priv from: str
+    priv to: str
+    priv requested_to: Option<str>
+    priv stop_reason: Option<ReleaseStop> = .None
+    priv migrations: Vec<str>
+}
+
+/// Prepared execution plan for one `blood rewrite --to` invocation.
+priv struct ReleaseRewritePlan {
+    priv meta: ReleaseSummaryMeta
+    priv label: str
+    priv migration: blood.rewrite.Migration
+    priv passes: Vec<blood.rewrite.Pass>
+    priv pin_plan: Option<ManifestPinPlan>
+    priv pin_skipped_for_in: Option<str>
+    priv allow_absent_std_dest: bool
+}
+
+priv enum DirProbe {
+    Found(blood.host.StageDir)
+    Absent
+    Failed(str)
+}
+
+@derive(Eq, Ord)
+priv struct ComposedRenameKey {
+    priv from: str
+    priv origin: blood.rewrite.Migration.Origin
+}
+
+@derive(Eq, Ord)
+priv struct ComposedNoteText {
+    priv symbol: str
+    priv message: str
+}
+
+@derive(Eq, Ord)
+priv struct ComposedNoteKey {
+    priv symbol: str
+    priv message: str
+    priv origin: blood.rewrite.Migration.Origin
+}
+
+@derive(Eq)
+priv struct ComposedRename {
+    priv from: str
+    priv to: str
+    priv version: str
+    priv step: u64
+}
+
+/// Origin-keyed result of sequentially composing ascending release migrations, shared by
+/// `compose_release_migrations` (`blood rewrite --to`) and `UnboundName` migration hints.
+priv struct ComposedRules {
+    priv renames: std.BTreeMap<ComposedRenameKey, ComposedRename> = std.BTreeMap.new()
+    priv notes: std.BTreeMap<ComposedNoteKey, (str, u64)> = std.BTreeMap.new()
+    /// Step index of the latest round-trip cancellation (`A -> B -> A`) per `(from, origin)`.
+    priv reverted_at: std.BTreeMap<ComposedRenameKey, u64> = std.BTreeMap.new()
+}
+
+/// Ordered bundled `migrations/` probe candidates for `exe_path`: POSIX archive layout
+/// (`<dir>/share/migrations`) followed by Windows/FHS layout (`<dir>/../share/blood/migrations`).
+priv fn bundled_migrations_candidates(exe_path: str) -> Vec<MigrationsDirCandidate> {
+    let dir = cli_dir_of(exe_path)
+    let pref = std_store_prefixes(exe_path)
+    let sep = if pref.bin_prefix.ends_with("\\") { "\\" } else { "/" }
+    let parent = if dir == "." { ".." } else { cli_dir_of(dir) }
+    [
+        MigrationsDirCandidate {
+            base: dir,
+            steps: ["share", "migrations"],
+            display: "${pref.bin_prefix}share${sep}migrations",
+        },
+        MigrationsDirCandidate {
+            base: parent,
+            steps: ["share", "blood", "migrations"],
+            display: "${pref.share_prefix}migrations",
+        },
+    ]
+}
+
+priv fn fs_error_reason(kind: blood.host.FsError.Kind) -> str {
+    match kind {
+        .Symlink => "symbolic links are not accepted"
+        .NotDirectory => "path is not a directory"
+        .NotRegular => "path is not a regular file"
+        .InsecurePermissions => "untrusted owner or group/other-writable permissions; verify owner or remove write permission with chmod go-w"
+        .TooLarge => "file exceeds size limit"
+        .IdentityChanged => "file changed while being read"
+        .NotFound => "not found"
+        _ => "cannot access path"
+    }
+}
+
+priv fn probe_open_failed(display: str, err: blood.host.FsError) -> DirProbe {
+    let at = if err.path != "" && err.path != display { " (at `${err.path}`)" } else { "" }
+    .Failed("cannot open bundled migrations directory `$display`$at: ${fs_error_reason(err.kind)}")
+}
+
+priv fn probe_migrations_candidate(
+    cand: MigrationsDirCandidate,
+    ownership: blood.host.StageDir.Ownership,
+) -> DirProbe needs { std.sys.Fs } {
+    let opts = blood.host.StageDir.OpenOptions { ownership }
+    let cur = match move (try blood.host.StageDir.open(cand.base, opts)) {
+        .Ok(d) => d
+        .Err(err) => {
+            if err.kind is .NotFound { return .Absent }
+            return probe_open_failed(cand.display, err)
+        }
+    }
+    for step in cand.steps {
+        let next = match move (try cur.open_child(step, opts)) {
+            .Ok(d) => d
+            .Err(err) => {
+                blood.host.StageDir.close(move cur)
+                if err.kind is .NotFound { return .Absent }
+                return probe_open_failed(cand.display, err)
+            }
+        }
+        blood.host.StageDir.close(move cur)
+        cur = move next
+    }
+    .Found(move cur)
+}
+
+/// Open the installed `migrations/` directory (or test `override_dir`) without following symlinks.
+/// Executable-relative probes apply `StageDir.Ownership.for_executable(exe)` to each candidate
+/// base, every walked child directory, and subsequent `read_bounded` calls; explicit test
+/// `override_dir` keeps `.Any` so repo checkouts under permissive umasks remain readable. Only
+/// genuine absence falls through to the next candidate; symlinks, ownership/mode rejections, and
+/// I/O errors fail closed.
+priv fn open_bundled_migrations_dir(
+    override_dir: Option<str>,
+    exe_path: Option<str>,
+) -> Result<(blood.host.StageDir, str), (str, str)> needs { std.sys.Fs } {
+    if override_dir is .Some(dir) {
+        return match move (try blood.host.StageDir.open(dir, blood.host.StageDir.OpenOptions {})) {
+            .Ok(d) => .Ok((move d, dir.clone()))
+            .Err(err) => .Err((
+                "read_failed",
+                "cannot open migrations directory `$dir`: ${fs_error_reason(err.kind)}",
+            ))
+        }
+    }
+    let .Some(exe) = exe_path else {
+        return .Err(("read_failed", "cannot locate running compiler binary to find bundled migrations"))
+    }
+    let ownership = blood.host.StageDir.Ownership.for_executable(exe)
+    let cands = bundled_migrations_candidates(exe)
+    let looked: Vec<str> = Vec.with_capacity(cands.len())
+    for cand in cands {
+        looked.push(cand.display.clone())
+        match move probe_migrations_candidate(cand, ownership) {
+            .Found(d) => return .Ok((move d, cand.display.clone()))
+            .Absent => ()
+            .Failed(msg) => return .Err(("read_failed", msg))
+        }
+    }
+    let joined = std.text.join(looked, "`, `")
+    .Err((
+        "read_failed",
+        "no bundled migrations directory found (looked at `$joined`); reinstall Blood from a release archive",
+    ))
+}
+
+priv fn cmp_semver_row(a: BundledMigrationRow, b: BundledMigrationRow) -> Ordering {
+    if blood.drive_core.lock_later(b.version, a.version) { return .Less }
+    if blood.drive_core.lock_later(a.version, b.version) { return .Greater }
+    std.Ord.cmp(a.version_text, b.version_text)
+}
+
+/// List `to-<version>.blood` entries in `dir`, parsed once via `lock_semver` and sorted in
+/// ascending SemVer 2.0 order. Non-`to-*.blood` entries (such as `UPGRADE.md` and `api-diff.txt`)
+/// are ignored; malformed `to-*.blood` filenames fail closed.
+priv fn list_bundled_migrations(
+    dir: blood.host.StageDir,
+    dir_label: str,
+) -> Result<Vec<BundledMigrationRow>, (str, str)> needs { std.sys.Fs } {
+    let entries = match (try dir.list()) {
+        .Ok(list) => list
+        .Err(err) => return .Err((
+            "read_failed",
+            "cannot list bundled migrations directory `$dir_label`: ${fs_error_reason(err.kind)}",
+        ))
+    }
+    let rows: Vec<BundledMigrationRow> = []
+    for entry in entries {
+        let name = entry.name
+        if !name.starts_with("to-") || !name.ends_with(".blood") { continue }
+        let ver_text = name[3..name.len() - 6].clone()
+        let .Ok(version) = (try blood.drive_core.lock_semver(ver_text)) else {
+            return .Err((
+                "invalid_migration",
+                "invalid bundled migration filename `$name` in `$dir_label`: expected `to-<semver>.blood`",
+            ))
+        }
+        rows.push(BundledMigrationRow { leaf: name.clone(), version_text: ver_text, version })
+    }
+    rows.sort_by { a, b => cmp_semver_row(a, b) }
+    .Ok(rows)
+}
+
+/// Append `.Pass` rules from `migration` that apply when upgrading from `from`, deduplicating
+/// passes in first-seen order. Fails closed if a rule sets `from_before` while `from` is `.None`.
+priv fn append_selected_passes(
+    migration: blood.rewrite.Migration,
+    from: Option<blood.drive_core.LockSemver>,
+    label: str,
+    mut out: Vec<blood.rewrite.Pass>,
+) -> Result<(), str> {
+    for rule in migration.rules {
+        let .Pass { pass, from_before } = rule else { continue }
+        if from_before is .Some(fb) {
+            let .Some(from_ver) = from else {
+                return .Err("$label: `.Pass { name: \"${pass.name()}\" }` sets `from_before`; pass `--from VERSION`")
+            }
+            let .Ok(bound) = (try blood.drive_core.lock_semver(fb)) else {
+                return .Err("$label: invalid `from_before` version `$fb`: expected SemVer (no leading 'v')")
+            }
+            if !blood.drive_core.lock_later(bound, from_ver) { continue }
+        }
+        if !out.contains(pass) { out.push(pass) }
+    }
+    .Ok(())
+}
+
+priv fn expand_origins(origin: Option<blood.rewrite.Migration.Origin>) -> Vec<blood.rewrite.Migration.Origin> {
+    match origin {
+        .Some(o) => [o]
+        .None => [o for o in ALL_MIGRATION_ORIGINS]
+    }
+}
+
+/// Collect one migration step's simultaneous `.Rename` map keyed by `(canon_symbol_key, origin)`,
+/// failing closed on conflicting `std.test`/`std.testing` alias targets within the same origin.
+priv fn collect_step_renames(
+    step: blood.rewrite.Migration,
+    step_label: str,
+) -> Result<std.BTreeMap<ComposedRenameKey, (str, str)>, str> {
+    let step_map: std.BTreeMap<ComposedRenameKey, (str, str)> = std.BTreeMap.new()
+    for rule in step.rules {
+        match rule {
+            .Rename { from, to, origin } => {
+                let cf = canon_symbol_key(from)
+                let ct = canon_symbol_key(to)
+                for o in expand_origins(origin) {
+                    let key = ComposedRenameKey { from: cf.clone(), origin: o }
+                    if step_map.get_cloned(key) is .Some((_, prev_to)) {
+                        if canon_symbol_key(prev_to) != ct {
+                            return .Err("$step_label: conflicting .Rename rules for `$from`")
+                        }
+                        continue
+                    }
+                    step_map.insert(key, (from.clone(), to.clone()))
+                }
+            }
+            .Replace | .Note | .Pass => ()
+        }
+    }
+    .Ok(step_map)
+}
+
+/// Sequentially fold ascending release migrations `steps` (each simultaneous internally) per
+/// `Migration.Origin`. Chains (`A -> B`, `B -> C`) and non-start cycles (`A -> B -> C -> B`) fold
+/// to their final target, canonical round-trips (`A -> B -> A`, including `std.test`/`std.testing`
+/// aliases) cancel and record `reverted_at`, and `.Note`s pull back through matching-origin
+/// renames with their originating `(version, step)`.
+priv fn compose_migration_rules(steps: [blood.rewrite.Migration]) -> Result<ComposedRules, str> {
+    let acc: std.BTreeMap<ComposedRenameKey, ComposedRename> = std.BTreeMap.new()
+    let notes: std.BTreeMap<ComposedNoteKey, (str, u64)> = std.BTreeMap.new()
+    let reverted_at: std.BTreeMap<ComposedRenameKey, u64> = std.BTreeMap.new()
+    for si in 0..steps.len() {
+        let step = steps[si]
+        let (step_ver, step_label) = match step.to {
+            .Some(v) => (v.clone(), "to-$v.blood")
+            .None => ("", "migration")
+        }
+        let step_map = match collect_step_renames(step, step_label) {
+            .Ok(m) => m
+            .Err(msg) => return .Err(msg)
+        }
+        let acc_entries = acc.entries_cloned()
+        for rule in step.rules {
+            let .Note { symbol, message, origin } = rule else { continue }
+            let sk = canon_symbol_key(symbol)
+            for (ak, cr) in acc_entries {
+                if canon_symbol_key(cr.to) == sk && (origin is .None || origin == .Some(ak.origin)) {
+                    notes.insert(
+                        ComposedNoteKey { symbol: cr.from.clone(), message: message.clone(), origin: ak.origin },
+                        (step_ver.clone(), si),
+                    )
+                }
+            }
+            for o in expand_origins(origin) {
+                if !acc.contains(ComposedRenameKey { from: sk.clone(), origin: o }) {
+                    notes.insert(
+                        ComposedNoteKey { symbol: symbol.clone(), message: message.clone(), origin: o },
+                        (step_ver.clone(), si),
+                    )
+                }
+            }
+        }
+        let next: std.BTreeMap<ComposedRenameKey, ComposedRename> = std.BTreeMap.new()
+        for (ak, cr) in move acc_entries {
+            let cur_key = ComposedRenameKey { from: canon_symbol_key(cr.to), origin: ak.origin }
+            let updated = match step_map.get_cloned(cur_key) {
+                .Some((_, t)) => ComposedRename { from: cr.from, to: t, version: step_ver.clone(), step: si }
+                .None => cr
+            }
+            if canon_symbol_key(updated.to) != ak.from {
+                next.insert(ak, updated)
+            } else {
+                reverted_at.insert(ak, si)
+            }
+        }
+        let step_entries = step_map.entries_cloned()
+        for (sk, (orig_from, to)) in move step_entries {
+            if !acc.contains(sk) && canon_symbol_key(to) != sk.from {
+                next.insert(sk, ComposedRename { from: orig_from, to, version: step_ver.clone(), step: si })
+            }
+        }
+        acc = move next
+    }
+    .Ok(ComposedRules { renames: acc, notes, reverted_at })
+}
+
+/// Sequentially compose ascending release migrations `steps` (each simultaneous internally) into
+/// one `Migration` plus `from_before`-gated passes via `compose_migration_rules` (which drops
+/// canonical `std.test`/`std.testing` alias-only renames as identities). `.Replace` rules are
+/// isolated to a single step (`steps.len() == 1`); composing `.Replace` with any other step fails
+/// closed because `.Replace` cannot algebraically compose across release boundaries.
+priv fn compose_release_migrations(
+    steps: [blood.rewrite.Migration],
+    from_ver: blood.drive_core.LockSemver,
+    to_text: str,
+) -> Result<(blood.rewrite.Migration, Vec<blood.rewrite.Pass>), str> {
+    let composed = match compose_migration_rules(steps) {
+        .Ok(c) => c
+        .Err(msg) => return .Err(msg)
+    }
+    let passes: Vec<blood.rewrite.Pass> = []
+    let from_opt: Option<blood.drive_core.LockSemver> = .Some(from_ver.clone())
+    for si in 0..steps.len() {
+        let step = steps[si]
+        let step_label = match step.to { .Some(v) => "to-$v.blood", .None => "migration" }
+        if steps.len() > 1 && needs_replace(step) {
+            return .Err("$step_label: `.Replace` rules cannot be composed with other migration steps; stop at the adjacent release first")
+        }
+        if append_selected_passes(step, from_opt, step_label, mut passes) is .Err(msg) {
+            return .Err(msg)
+        }
+    }
+    let acc = move composed.renames
+    let notes = move composed.notes
+
+    let rules: Vec<blood.rewrite.Migration.Rule> = []
+    let from_keys: std.BTreeSet<str> = std.BTreeSet.new()
+    let acc_keys = acc.keys_cloned()
+    for k in move acc_keys { let _ = from_keys.insert(k.from) }
+    for cf in from_keys.to_vec_cloned() {
+        let first = acc.get_cloned(ComposedRenameKey { from: cf.clone(), origin: ALL_MIGRATION_ORIGINS[0] })
+        let all_same = match first {
+            .Some(f) => for o in ALL_MIGRATION_ORIGINS {
+                match acc.get_cloned(ComposedRenameKey { from: cf.clone(), origin: o }) {
+                    .Some(r) => if r.from != f.from || r.to != f.to { break false }
+                    .None => break false
+                }
+            } else { true }
+            .None => false
+        }
+        if all_same {
+            match move first {
+                .Some(r) => rules.push(.Rename { from: r.from, to: r.to, origin: .None })
+                .None => ()
+            }
+        } else {
+            for o in ALL_MIGRATION_ORIGINS {
+                match acc.get_cloned(ComposedRenameKey { from: cf.clone(), origin: o }) {
+                    .Some(r) => rules.push(.Rename { from: r.from, to: r.to, origin: .Some(o) })
+                    .None => ()
+                }
+            }
+        }
+    }
+    let note_texts: std.BTreeSet<ComposedNoteText> = std.BTreeSet.new()
+    let note_vec = notes.keys_cloned()
+    for nk in move note_vec {
+        let _ = note_texts.insert(ComposedNoteText { symbol: nk.symbol, message: nk.message })
+    }
+    let nt_vec = note_texts.to_vec_cloned()
+    for nt in move nt_vec {
+        let all_present = for o in ALL_MIGRATION_ORIGINS {
+            let key = ComposedNoteKey { symbol: nt.symbol.clone(), message: nt.message.clone(), origin: o }
+            if !notes.contains(key) { break false }
+        } else { true }
+        if all_present {
+            rules.push(.Note { symbol: nt.symbol, message: nt.message, origin: .None })
+        } else {
+            for o in ALL_MIGRATION_ORIGINS {
+                let key = ComposedNoteKey { symbol: nt.symbol.clone(), message: nt.message.clone(), origin: o }
+                if notes.contains(key) {
+                    rules.push(.Note { symbol: nt.symbol.clone(), message: nt.message.clone(), origin: .Some(o) })
+                }
+            }
+        }
+    }
+    if steps.len() > 0 {
+        for rule in steps[steps.len() - 1].rules {
+            if rule is .Replace { rules.push(rule.clone()) }
+        }
+    }
+    .Ok((blood.rewrite.Migration { schema_version: 1, to: .Some(to_text.clone()), rules }, passes))
+}
+
+priv fn load_release_range(
+    from_sv: blood.drive_core.LockSemver,
+    req_to: str,
+    req_to_sv: blood.drive_core.LockSemver,
+    opts: RewriteOptions,
+    exe_path: Option<str>,
+) -> Result<(Vec<blood.rewrite.Migration>, Vec<str>, str, blood.drive_core.LockSemver, Option<str>), (str, str)> needs { std.sys.Fs } {
+    match move open_bundled_migrations_dir(opts.migrations_dir_override, exe_path) {
+        .Ok((dir, dir_label)) => load_release_range_in(move dir, dir_label, from_sv, req_to, req_to_sv, opts)
+        .Err(err) => .Err(err)
+    }
+}
+
+priv fn load_release_range_in(
+    move dir: blood.host.StageDir,
+    dir_label: str,
+    from_sv: blood.drive_core.LockSemver,
+    req_to: str,
+    req_to_sv: blood.drive_core.LockSemver,
+    opts: RewriteOptions,
+) -> Result<(Vec<blood.rewrite.Migration>, Vec<str>, str, blood.drive_core.LockSemver, Option<str>), (str, str)> needs { std.sys.Fs } {
+    defer blood.host.StageDir.close(move dir)
+    let all_rows = match list_bundled_migrations(dir, dir_label) {
+        .Ok(rows) => rows
+        .Err(err) => return .Err(err)
+    }
+    let selected: Vec<BundledMigrationRow> = []
+    for row in move all_rows {
+        if blood.drive_core.lock_later(row.version, from_sv)
+            && !blood.drive_core.lock_later(row.version, req_to_sv)
+        {
+            selected.push(move row)
+        }
+    }
+    if selected.len() > MAX_BUNDLED_MIGRATIONS {
+        return .Err((
+            "invalid_migration",
+            "upgrade range spans ${selected.len()} migration files (limit $MAX_BUNDLED_MIGRATIONS); upgrade to an intermediate version first",
+        ))
+    }
+    let steps: Vec<blood.rewrite.Migration> = Vec.with_capacity(selected.len())
+    let leaves: Vec<str> = Vec.with_capacity(selected.len())
+    let eff_to = req_to.clone()
+    let eff_to_sv = req_to_sv.clone()
+    let prev_to = ""
+    let prev_to_sv = from_sv.clone()
+    let requested_to: Option<str> = .None
+    let total = selected.len()
+    let seen: u64 = 0
+    for row in move selected {
+        seen += 1
+        let display = "$dir_label/${row.leaf}"
+        let bytes = match (try dir.read_bounded(row.leaf, opts.max_file_bytes)) {
+            .Ok(b) => b
+            .Err(err) => {
+                let kind = if err.kind is .TooLarge { "file_too_large" } else { "read_failed" }
+                return .Err((kind, "cannot read migration `$display`: ${fs_error_reason(err.kind)}"))
+            }
+        }
+        let mig = match parse_migration_bytes(display, bytes.view_of()) {
+            .Ok(m) => m
+            .Err(err) => return .Err(migration_read_error_parts(err))
+        }
+        let BundledMigrationRow { leaf, version_text, version } = row
+        match mig.to {
+            .Some(declared) => if declared != version_text {
+                return .Err((
+                    "invalid_migration",
+                    "$display: field `to` (`$declared`) does not match filename version `$version_text`",
+                ))
+            }
+            .None => return .Err((
+                "invalid_migration",
+                "$display: bundled migration is missing required field `to` (expected `$version_text`)",
+            ))
+        }
+        if steps.len() > 0 && needs_replace(mig) {
+            eff_to = prev_to
+            eff_to_sv = prev_to_sv
+            requested_to = .Some(req_to.clone())
+            break
+        }
+        let stop_here = (mig.bridge && blood.drive_core.lock_later(req_to_sv, version))
+            || (needs_replace(mig) && seen < total)
+        leaves.push(leaf)
+        steps.push(move mig)
+        if stop_here {
+            eff_to = version_text
+            eff_to_sv = version
+            requested_to = .Some(req_to.clone())
+            break
+        }
+        prev_to = version_text
+        prev_to_sv = version
+    }
+    .Ok((steps, leaves, eff_to, eff_to_sv, requested_to))
+}
+
+/// Resolve `from`, load and compose bundled `to-*.blood` files in `(from, req_to]` (stopping at
+/// the first `bridge: true` release below `req_to`, and isolating any `.Replace` step), and
+/// preflight any `toolchain:` pin update.
+priv fn prepare_release_rewrite(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    req_to: str,
+    from_arg: Option<str>,
+    has_in_filter: bool,
+    opts: RewriteOptions,
+) -> Result<ReleaseRewritePlan, (str, str, u8)> needs { std.os.Libc } {
+    if !blood.drive_core.pkg_toolchain_version_ok(req_to) {
+        return .Err(("usage", "invalid --to version `$req_to`: expected X.Y.Z (no leading 'v')", 2))
+    }
+    let .Ok(req_to_sv) = (try blood.drive_core.lock_semver(req_to)) else {
+        return .Err(("usage", "invalid --to version `$req_to`: expected X.Y.Z (no leading 'v')", 2))
+    }
+    let .Ok(cur_sv) = (try blood.drive_core.lock_semver(opts.current_version)) else {
+        return .Err(("invalid_migration", "invalid compiler version `${opts.current_version}`", 1))
+    }
+    if blood.drive_core.lock_later(req_to_sv, cur_sv) {
+        return .Err((
+            "usage",
+            "target version $req_to is newer than this compiler (${opts.current_version}); run `blood update` (or `blood toolchain install $req_to` with BLOOD_TOOLCHAIN=$req_to)",
+            2,
+        ))
+    }
+    let abs_root = match (provide { std.sys.SystemFs } { try std.sys.Fs.resolve(root) }) {
+        .Ok(p) => p
+        .Err => return .Err(("read_failed", "cannot resolve workspace root `$root`", 2))
+    }
+    let manifest_path = match (try blood.drive_core.pkg_root_manifest_path(mut disk, abs_root)) {
+        .Ok(.Some(p)) => p
+        .Ok(.None) => return .Err(("no_workspace", "no workspace.blood or package.blood found in `$root`", 2))
+        .Err(fault) => return .Err(("read_failed", qv2_workspace_fault_text(fault), 2))
+    }
+    let manifest_rel = std.path.file_name_in(std.path.host_flavor(), manifest_path) ?? manifest_path.clone()
+    let manifest_text = match (try blood.drive_core.pkg_file_text(mut disk, manifest_path)) {
+        .Ok(s) => s
+        .Err(fault) => {
+            let kind = if fault is .Malformed { "manifest_failed" } else { "read_failed" }
+            return .Err((kind, qv2_workspace_fault_text(fault), 2))
+        }
+    }
+    let manifest_pin = try { blood.drive_core.pkg_toolchain_extract_pin(manifest_text)? } catch {
+        blood.Rejected { .. } => return .Err(("manifest_failed", "`$manifest_rel` is not a valid Workspace or Package manifest", 2))
+        err => return .Err(("manifest_failed", "$manifest_rel: ${blood.drive_core.pkg_error_plain(err)}", 2))
+    }
+    let from_text = match from_arg {
+        .Some(v) => v.clone()
+        .None => match manifest_pin {
+            .Some(pin) => pin.clone()
+            .None => return .Err(("usage", "no `toolchain` pin in `$manifest_rel`; pass `--from VERSION`", 2))
+        }
+    }
+    let .Ok(from_sv) = (try blood.drive_core.lock_semver(from_text)) else {
+        if from_arg is .Some {
+            return .Err(("usage", "invalid --from version `$from_text`: expected SemVer (no leading 'v')", 2))
+        }
+        return .Err(("manifest_failed", "$manifest_rel: invalid `toolchain` pin `$from_text`", 2))
+    }
+    if blood.drive_core.lock_later(from_sv, req_to_sv) {
+        return .Err(("usage", "cannot rewrite backwards from $from_text to $req_to", 2))
+    }
+    let (steps, leaves, eff_to, eff_to_sv, requested_to) = if blood.drive_core.lock_later(req_to_sv, from_sv) {
+        let exe_path: Option<str> = if opts.migrations_dir_override is .Some { .None } else { blood.drive_core.self_image_path() }
+        match (provide { std.sys.SystemFs } { load_release_range(from_sv, req_to, req_to_sv, opts, exe_path) }) {
+            .Ok(res) => res
+            .Err((kind, msg)) => return .Err((kind, msg, 2))
+        }
+    } else {
+        let empty_steps: Vec<blood.rewrite.Migration> = []
+        let empty_leaves: Vec<str> = []
+        let no_req: Option<str> = .None
+        (empty_steps, empty_leaves, req_to.clone(), req_to_sv.clone(), no_req)
+    }
+    let stop_reason: Option<ReleaseStop> = match requested_to {
+        .Some(_) if steps.len() > 0 => if steps[steps.len() - 1].bridge { .Some(.Bridge) } else { .Some(.Replace) }
+        _ => .None
+    }
+    let (migration, passes) = match compose_release_migrations(steps.view_of(), from_sv, eff_to) {
+        .Ok(pair) => pair
+        .Err(msg) => return .Err(("invalid_migration", msg, 2))
+    }
+    let pin_plan: Option<ManifestPinPlan> = .None
+    let pin_skipped_for_in: Option<str> = .None
+    if manifest_pin is .Some(pin) {
+        let .Ok(pin_sv) = (try blood.drive_core.lock_semver(pin)) else {
+            return .Err(("manifest_failed", "$manifest_rel: invalid `toolchain` pin `$pin`", 2))
+        }
+        if blood.drive_core.lock_later(eff_to_sv, pin_sv) {
+            if has_in_filter {
+                pin_skipped_for_in = .Some(pin.clone())
+            } else {
+                if !blood.drive_core.pkg_toolchain_version_ok(eff_to) {
+                    let kind_label = if stop_reason is .Some(.Replace) { "prerelease `.Replace` stop" } else { "prerelease bridge" }
+                    return .Err((
+                        "invalid_migration",
+                        "cannot update `toolchain` pin in `$manifest_rel` to $kind_label version `$eff_to`",
+                        2,
+                    ))
+                }
+                try { blood.drive_core.toolchain_check_pin(eff_to)? } catch {
+                    blood.drive_core.ToolchainPinError { message } => return .Err((
+                        "manifest_failed",
+                        "cannot update `toolchain` pin in `$manifest_rel`: $message",
+                        2,
+                    ))
+                }
+                // `toolchain_use` climbs with `.Unbounded`; refuse if an outer workspace owns `root`
+                // across a `.git` boundary so we never mutate a manifest outside `root`.
+                let outer_ok = match blood.drive_core.pkg_root_above(mut disk, abs_root) {
+                    .Some(found) => (provide { std.sys.SystemFs } { try std.sys.Fs.resolve(found) }).ok() == .Some(abs_root.clone())
+                    .None => false
+                }
+                if !outer_ok {
+                    return .Err((
+                        "manifest_failed",
+                        "`$manifest_rel` is owned by an enclosing workspace; run `blood rewrite --to` from the workspace root",
+                        2,
+                    ))
+                }
+                let outcome = try { blood.drive_core.manifest_set_toolchain(manifest_text, eff_to)? } catch {
+                    blood.Rejected { .. } => return .Err(("manifest_failed", "`$manifest_rel` is not a valid Workspace or Package manifest", 2))
+                    err => return .Err(("manifest_failed", "$manifest_rel: ${blood.drive_core.pkg_error_plain(err)}", 2))
+                }
+                if outcome.changed {
+                    pin_plan = .Some(ManifestPinPlan {
+                        abs_root, rel: manifest_rel, base: manifest_text, next: outcome.text, from: pin.clone(), target: eff_to.clone(),
+                    })
+                }
+            }
+        }
+    }
+    let allow_absent_std_dest = blood.drive_core.lock_later(cur_sv, eff_to_sv)
+    let label = "$from_text -> $eff_to"
+    .Ok(ReleaseRewritePlan {
+        meta: ReleaseSummaryMeta { from: from_text, to: eff_to, requested_to, stop_reason, migrations: leaves },
+        label,
+        migration,
+        passes,
+        pin_plan,
+        pin_skipped_for_in,
+        allow_absent_std_dest,
+    })
+}
+
+/// Preview or commit a preflighted `toolchain:` pin update through `toolchain_use` (which acquires
+/// the workspace `pkg-mutation` lock and replaces the manifest atomically).
+priv fn apply_or_preview_pin(
+    plan: ManifestPinPlan,
+    apply: Apply,
+    fmt: blood.diag.RenderFormat,
+    mut sweep: RewriteSweep,
+) -> Result<(), blood.diag.Rendered> needs { std.os.Libc } {
+    if apply is .DryRun {
+        let patch = format_rewrite_diff(plan.rel, plan.base, plan.next)
+        record_rewrite_change(plan.rel, 1, .Some(patch), false, fmt, mut sweep)
+        return .Ok(())
+    }
+    match blood.drive_core.toolchain_use(plan.abs_root, plan.target) {
+        .Ok((_, changed)) => {
+            if changed {
+                sweep.committed.push(plan.rel.clone())
+                record_rewrite_change(plan.rel, 1, .None, true, fmt, mut sweep)
+            }
+            .Ok(())
+        }
+        .Err(msg) => {
+            let detail = if sweep.committed.len() > 0 {
+                "$msg; source edits were already written (restore with git or set toolchain to ${plan.target} before re-running)"
+            } else {
+                msg
+            }
+            .Err(rewrite_error("manifest_failed", detail, fmt, 1, sweep.committed))
+        }
+    }
+}

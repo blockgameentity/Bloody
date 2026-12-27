@@ -1,0 +1,140 @@
+/// Linux RSS regression tests for memory-hard KDF working buffers (`argon2id` and `scrypt`).
+///
+/// Kept in a separate file from `argon2_tests.blood` and `scrypt_tests.blood` because spawning a
+/// child process and reading `/proc/self/status` is `TestTier.HostEffectful`, leaving the existing
+/// KDF test files runnable under `--engine vm`. Argon2id and scrypt run in separate child
+/// processes so each stays well inside `std.r#test.child_report`'s 5-second `SIGALRM` under load.
+namespace std.crypto
+
+/// Allow 4 MiB of incidental child RSS growth (vs 19 MiB Argon2id and 16 MiB scrypt matrices).
+priv const MAX_RSS_DELTA_KIB: u64 = 4096
+
+/// Parses a KiB-valued line such as `RssAnon:` or `VmRSS:` from `/proc/self/status`.
+priv fn status_kib(status: str, key: str) -> Option<u64> {
+    for line in std.text.split(status, "\n") {
+        if line.starts_with(key) {
+            let rest = std.text.trim(line[key.len()..])
+            let end = std.text.find_byte_from(rest, 0, { b => b == ' ' || b == '\t' })
+                ?? rest.len()
+            if end == 0 { return .None }
+            let v = std.text.parse_u64(rest[..end]) ?? return .None
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// Reads `(RssAnon, VmRSS)` in KiB from `/proc/self/status`.
+priv fn read_rss_kib() -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let status = std.sys.Fs.read_text("/proc/self/status") ?? return .None
+    let .Some(anon) = status_kib(status, "RssAnon:") else { return .None }
+    let .Some(rss) = status_kib(status, "VmRSS:") else { return .None }
+    .Some((anon, rss))
+}
+
+/// Whether this host and runtime configuration uses anonymous `mmap`/`munmap` for KDF scratch.
+priv fn should_check_rss() -> bool {
+    if !(std.os.target() is .Linux)
+        || std.mem.size_of<std.ffi.Ptr<u8>>() != 8
+        || std.perf.steps() != 0
+    {
+        return false
+    }
+    // Under BLOOD_RT_GUARD=1 or ASan, scratch buffers intentionally use the page-guarded vault or
+    // ASan's allocator; default, BLOOD_RT_SCRUB=1, and BLOOD_RT_NOCACHE=1 use mmap/munmap.
+    (std.rt.rt_sanitize_flags() & std.rt.CACHE_GUARD_ON) == 0 && !std.rt.rt_asan_enabled()
+}
+
+/// Triggers lazy `tune_glibc_mmap` (`>= 128 KiB`) and returns baseline `(RssAnon, VmRSS)` in KiB.
+priv fn warmup_rss_baseline() -> Option<(u64, u64)> needs { std.sys.Fs, std.sys.Stdio } {
+    let warmup: Vec<u8> = Vec.filled(200_000, 1)
+    if warmup.len() != 200_000 { return .None }
+    let base = read_rss_kib()
+    if base is .None {
+        std.sys.Stdio.eprintln("failed to read /proc/self/status baseline")
+    }
+    base
+}
+
+/// Returns `true` when current `RssAnon` stays within `MAX_RSS_DELTA_KIB` of `base_anon`.
+priv fn check_rss_delta(
+    label: str,
+    round: u64,
+    base_anon: u64,
+    base_rss: u64,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some((anon, rss)) = read_rss_kib() else { return false }
+    if anon > base_anon + MAX_RSS_DELTA_KIB {
+        std.sys.Stdio.eprintln(
+            "${label} r${round}: anon ${base_anon}->${anon} rss ${base_rss}->${rss}",
+        )
+        return false
+    }
+    true
+}
+
+test "argon2id releases large working buffers back to Linux OS across repeated calls" {
+    if !should_check_rss() { return }
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let (status, report) = std.r#test.child_report({ =>
+            provide { std.sys.SystemFs, std.sys.SystemStdio } {
+                let .Some((base_anon, base_rss)) = warmup_rss_baseline() else {
+                    assert false
+                    return
+                }
+                // Two consecutive 19 MiB Argon2id calls catch both tune_glibc_mmap (call 1) and
+                // glibc's dynamic M_MMAP_THRESHOLD bump under BLOOD_RT_NOCACHE=1 (call 2).
+                for round in 0..2 {
+                    match try argon2id(b"password123", b"0123456789abcdef", 19_456, 1, 1, 32) {
+                        .Ok(tag) => assert tag.len() == 32
+                        .Err => assert false
+                    }
+                    assert check_rss_delta("argon2", round, base_anon, base_rss)
+                }
+                // Small 64 KiB Argon2id stays below the 128 KiB mmap threshold and still succeeds.
+                match try argon2id(b"password123", b"0123456789abcdef", 64, 1, 1, 32) {
+                    .Ok(tag) => assert tag.len() == 32
+                    .Err => assert false
+                }
+            }
+        })?
+        if status != 0 {
+            provide { std.sys.SystemStdio } {
+                std.sys.Stdio.eprintln("argon2 child status ${status}: ${report}")
+            }
+            assert false
+        }
+    }
+}
+
+test "scrypt releases large working buffers back to Linux OS across repeated calls" {
+    if !should_check_rss() { return }
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let (status, report) = std.r#test.child_report({ =>
+            provide { std.sys.SystemFs, std.sys.SystemStdio } {
+                let .Some((base_anon, base_rss)) = warmup_rss_baseline() else {
+                    assert false
+                    return
+                }
+                // Two consecutive 16 MiB scrypt calls (N = 2^14, r = 8, p = 1).
+                let .Ok(params) = try ScryptParams.new(14, 8, 1) else {
+                    assert false
+                    return
+                }
+                for round in 0..2 {
+                    match try scrypt(b"pleaseletmein", b"SodiumChloride", params, 32) {
+                        .Ok(dk) => assert dk.len() == 32
+                        .Err => assert false
+                    }
+                    assert check_rss_delta("scrypt", round, base_anon, base_rss)
+                }
+            }
+        })?
+        if status != 0 {
+            provide { std.sys.SystemStdio } {
+                std.sys.Stdio.eprintln("scrypt child status ${status}: ${report}")
+            }
+            assert false
+        }
+    }
+}

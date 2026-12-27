@@ -1,0 +1,210 @@
+namespace bsqlite
+
+// Frozen public consumer tests, kept verbatim with the same-file helpers they
+// (or another public file) use.
+
+test "sparse batches: appended and updated keys participate in later deletes, including across commits" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script(edit_seed(800))?
+        let first = "BEGIN; INSERT INTO t VALUES(1002,44,'temp'),(1001,45,'keep'); UPDATE t SET k=44 WHERE id=2; UPDATE t SET k=111 WHERE id=80; DELETE FROM t WHERE k=44 RETURNING id; DELETE FROM t WHERE k=80 RETURNING id; SELECT count(*),sum(id) FROM t WHERE k BETWEEN 44 AND 45; COMMIT"
+        let next = "BEGIN; DELETE FROM t WHERE k=45 RETURNING id; DELETE FROM t WHERE k=111 RETURNING id; SELECT count(*) FROM t; COMMIT"
+        let tail = "BEGIN; DELETE FROM t WHERE k=45 RETURNING id; UPDATE t SET v='done' WHERE id=9; COMMIT"
+        assert write_test_script("$first; $next; $tail")? == "2\n44\n1002\n2\t1046\n45\n1001\n80\n111\n795\n"
+        assert write_test_script("SELECT count(*) FROM t INDEXED BY desc_k; SELECT v FROM t WHERE id=9")? == "795\ndone\n"
+    }
+}
+
+test "sparse batches: pending reads share a page image only until a new edit or a restored mark" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script(edit_seed(900))?
+        let sql = "BEGIN; INSERT INTO t(k,v) VALUES(4,'one'),(5,'two') RETURNING id; DELETE FROM t WHERE k=6; SELECT id FROM t INDEXED BY asc_k WHERE k=4; SELECT count(*) FROM t; UPDATE t SET k=5 WHERE id=901; SELECT id FROM t INDEXED BY asc_k WHERE k=4; SAVEPOINT x; DELETE FROM t WHERE k=5; ROLLBACK TO x; COMMIT"
+        assert write_test_script(sql)? == "901\n902\n4\n901\n901\n4\n"
+        assert write_test_script("SELECT id FROM t INDEXED BY desc_k WHERE k=5; SELECT count(*) FROM t INDEXED BY asc_k")? == "5\n901\n902\n901\n"
+    }
+}
+
+test "sparse batches: mid-statement promotion admits middle keys once and catches a collision" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script(edit_seed(300))?
+        let sql = "BEGIN; INSERT INTO t VALUES(310,9,'a'),(-2,10,'b'),(301,11,'c') RETURNING id; INSERT INTO t(k,v) VALUES(19,'d') RETURNING id; COMMIT"
+        assert write_test_script(sql)? == "310\n-2\n301\n311\n"
+        let earlier = std.sys.Fs.read("/db-wal")?
+        assert (try write_test_script("BEGIN; INSERT INTO t VALUES(312,2,'tmp'),(2,30,'bad key') RETURNING id; COMMIT")).ok() is .None
+        assert std.sys.Fs.read("/out")?.len() == 0
+        let after = std.sys.Fs.read("/db-wal")?
+        assert earlier.view_of().eq(after.view_of())
+        assert write_test_script("SELECT count(*) FROM t; SELECT v FROM t WHERE id=-2")? == "304\nb\n"
+    }
+}
+
+test "sparse batches: a tombstone on an inserted key survives promotion and reinsertion" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script(edit_seed(50))?
+        let sql = "BEGIN; INSERT INTO t VALUES(60,66,'temp'); DELETE FROM t WHERE k=66; DELETE FROM t WHERE id=2; UPDATE t SET v='absent' WHERE id=2; INSERT INTO t VALUES(2,3,'back'); INSERT INTO t SELECT 70,70,v FROM t WHERE id=2; COMMIT"
+        assert write_test_script(sql)? == ""
+        assert write_test_script("SELECT count(*) FROM t INDEXED BY asc_k; SELECT id,v FROM t INDEXED BY desc_k WHERE k=3; SELECT v FROM t WHERE id=70")? == "51\n2\tback\n3\tseed\nback\n"
+    }
+}
+
+test "sparse batches: a large append or a noninteger key takes the full evaluator" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script(edit_seed(1200))?
+        let sql = "BEGIN; INSERT INTO t VALUES(1300,'abc','text'); DELETE FROM t WHERE k=5; UPDATE t SET v='bulk' WHERE id>30; COMMIT"
+        assert write_test_script(sql)? == ""
+        assert write_test_script("SELECT count(*),sum(id) FROM t WHERE k='abc'; SELECT count(*) FROM t WHERE v='bulk'")? == "1\t1300\n1171\n"
+        let many = "BEGIN; INSERT INTO t VALUES(1301,11,'more')"
+        for i in 1302..3401u64 { many.push(",($i,11,'more')") }
+        many.push("; DELETE FROM t WHERE k=11; COMMIT")
+        let _ = write_test_script(many)?
+        assert write_test_script("SELECT count(*) FROM t; SELECT count(*) FROM t INDEXED BY asc_k WHERE k=11")? == "1199\n0\n"
+    }
+}
+
+test "sparse batches: a missing secondary entry cannot silently hide a matching primary row" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script(edit_seed(10))?
+        let original = std.sys.Fs.read("/db")?
+        let incomplete: Vec<WriteRow> = []
+        for i in 1..11u64 {
+            if i != 6 { incomplete.push(WriteRow { id: i.to_i64(), vals: [OwnedVal.Int(i.to_i64())] }) }
+        }
+        pack_tree(mut original, 512, 3, .Index, incomplete, [], [0, -2])?
+        std.sys.Fs.write("/db", original)?
+        let rejected = try {
+            let _ = write_test_script("DELETE FROM t WHERE k=6 RETURNING id")?
+            false
+        } catch { e => e is .Corrupt }
+        assert rejected
+        let after = std.sys.Fs.read("/db")?
+        assert after.view_of().eq(original.view_of())
+        assert std.sys.Fs.read("/out")?.len() == 0
+        assert std.sys.Fs.read("/db-wal")?.len() == 0
+    }
+}
+
+test "sparse batches: an indexed default missing from short records is still visible" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY,k INTEGER DEFAULT 7); CREATE INDEX ix ON t(k); INSERT INTO t(id) VALUES(1),(2),(3); PRAGMA wal_checkpoint(TRUNCATE)")?
+        let image = std.sys.Fs.read("/db")?
+        let older: Vec<WriteRow> = []
+        for i in 1..4u64 { older.push(WriteRow { id: i.to_i64(), vals: [OwnedVal.Null] }) }
+        pack_tree(mut image, 512, 2, .Table, older, [], [])?
+        std.sys.Fs.write("/db", image)?
+        let edits = "BEGIN; INSERT INTO t(id) VALUES(4); DELETE FROM t WHERE k=7 RETURNING id; COMMIT"
+        assert write_test_script(edits)? == "1\n2\n3\n4\n"
+        assert write_test_script("SELECT count(*) FROM t INDEXED BY ix")? == "0\n"
+    }
+}
+
+test "sparse batches: a broad integer match promotes before deleting pending and committed rows" {
+    provide { std.sys.MemFs } {
+        let seed = "PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE h(id INTEGER PRIMARY KEY, k INTEGER); CREATE INDEX hk ON h(k); INSERT INTO h VALUES(1,8)"
+        for i in 2..500u64 { seed.push(",($i,8)") }
+        seed.push(",(500,9); PRAGMA wal_checkpoint(TRUNCATE)")
+        let _ = write_test_script(seed)?
+        let edits = "BEGIN; INSERT INTO h VALUES(501,8),(502,9); UPDATE h SET k=9 WHERE id=1; DELETE FROM h WHERE k=8; COMMIT"
+        let _ = write_test_script(edits)?
+        assert write_test_script("SELECT id FROM h INDEXED BY hk WHERE k=9")? == "1\n500\n502\n"
+        assert write_test_script("SELECT count(*) FROM h NOT INDEXED")? == "3\n"
+    }
+}
+
+test "lookahead does not decide an indexed predicate or move a late failure before a commit" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, s TEXT); CREATE INDEX ix ON t(k); INSERT INTO t VALUES(1,-2,'alpha'),(2,65534,'bravo'),(3,-2,'gamma'),(4,2,'delta'),(5,3,'theta'),(6,3,'omega'),(7,4,'sigma'),(8,NULL,'ivory'); PRAGMA wal_checkpoint(TRUNCATE)")?
+        let ops = "BEGIN; UPDATE t SET k=-2 WHERE id=4; DELETE FROM t WHERE k=-2 RETURNING id; SELECT k FROM t WHERE id=2; DELETE FROM t WHERE k=(3+0) RETURNING id; COMMIT; DELETE FROM t WHERE k=oops!"
+        assert (try write_test_script(ops)).ok() is .None
+        assert std.sys.Fs.read("/out")?.len() == 0
+        assert write_test_script("SELECT id,k FROM t INDEXED BY ix ORDER BY id")? == "2\t65534\n7\t4\n8\t\n"
+    }
+}
+
+test "record layout reuse checks the exact serial bytes, size and every row's key" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, x TEXT, v TEXT); CREATE INDEX ix ON t(k); INSERT INTO t VALUES(1,42,'abcd','efgh'),(2,43,'ijkl','mnop'),(3,44,'qrst','uvwx'),(4,45,'xyz','12345'); PRAGMA wal_checkpoint(TRUNCATE)")?
+        assert write_test_script("BEGIN; DELETE FROM t WHERE k=43 RETURNING id; SELECT id FROM t INDEXED BY ix WHERE k=42; ROLLBACK")? == "2\n1\n"
+        let db = std.sys.Fs.read("/db")?
+        let ps = parse_header(db.view_of())?.page_size
+        let page = db.view_of()[ps..(ps * 2)]
+        let h = page_layout(page, 0)?
+        let third = table_leaf_cell(page, h.cell(page, 2)?, ps)?
+        let last = table_leaf_cell(page, h.cell(page, 3)?, ps)?
+        let at = ps + third.payload_off
+        let finish = ps + last.payload_off
+        // Same payload length, but the last serial tag is reserved.
+        let old = db[at + 4]
+        db[at + 4] = 10
+        std.sys.Fs.write("/db", db)?
+        assert (try write_test_script("DELETE FROM t WHERE k=42")).ok() is .None
+        db[at + 4] = old
+        db[finish + 4] = db[finish + 4] + 2
+        std.sys.Fs.write("/db", db)?
+        assert (try write_test_script("DELETE FROM t WHERE k=42")).ok() is .None
+        assert std.sys.Fs.read("/db-wal")?.len() == 0
+    }
+}
+
+test "lean tombstones: RETURNING order, repeated deletes, tombstoned updates and promotion stay exact" {
+    provide { std.sys.MemFs } {
+        let seed = "PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, s TEXT); CREATE INDEX asc_k ON t(k); CREATE INDEX desc_k ON t(k DESC); INSERT INTO t VALUES(1,1,'s1')"
+        for i in 2..41u64 {
+            let k = i % 10
+            seed.push(",($i,$k,'s$i')")
+        }
+        seed.push("; PRAGMA wal_checkpoint(TRUNCATE)")
+        let _ = write_test_script(seed)?
+        // Initial k=5 rows are ids 5, 15, 25, 35. Populate >= 20 overlay rows so cached WriteProbe binary search runs.
+        let tx = "BEGIN; INSERT INTO t VALUES(901,5,'hi1'),(902,5,'hi2')"
+        for extra in 903..925u64 { tx.push(",($extra,8,'pad$extra')") }
+        tx.push("; UPDATE t SET k=5,s='up2' WHERE id=2; UPDATE t SET k=99 WHERE id=5; DELETE FROM t WHERE k=5 RETURNING id,s||'!'")
+        // Repeated deletes on k=5 and id=15 and an UPDATE on tombstoned id=15 must all affect 0 rows.
+        tx.push("; DELETE FROM t WHERE k=5 RETURNING id; DELETE FROM t WHERE id=15 RETURNING id; UPDATE t SET s='ghost' WHERE id=15 RETURNING id")
+        // Savepoint + rollback to mark + re-inserting tombstoned id=15 forces promotion and preserves tombstones.
+        tx.push("; SAVEPOINT sp; DELETE FROM t WHERE id=25; DELETE FROM t WHERE k=99; ROLLBACK TO sp; INSERT INTO t VALUES(15,5,'reborn'); COMMIT")
+        assert write_test_script(tx)? == "2\tup2!\n15\ts15!\n25\ts25!\n35\ts35!\n901\thi1!\n902\thi2!\n"
+        assert write_test_script("SELECT id,s FROM t INDEXED BY asc_k WHERE k=5; SELECT id FROM t INDEXED BY desc_k WHERE k=99; SELECT count(*) FROM t NOT INDEXED")? == "15\treborn\n5\n59\n"
+    }
+}
+
+test "lean tombstones: short-record defaults and nullable secondary indexes repack cleanly" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER DEFAULT 7, s TEXT DEFAULT 'old'); CREATE INDEX ix ON t(k); INSERT INTO t(id) VALUES(1),(2),(3); PRAGMA wal_checkpoint(TRUNCATE)")?
+        let image = std.sys.Fs.read("/db")?
+        let older: Vec<WriteRow> = []
+        for i in 1..4u64 { older.push(WriteRow { id: i.to_i64(), vals: [OwnedVal.Null] }) }
+        pack_tree(mut image, 512, 2, .Table, older, [], [])?
+        std.sys.Fs.write("/db", image)?
+        assert write_test_script("BEGIN; DELETE FROM t WHERE id=2 RETURNING id,k,s; SELECT id FROM t INDEXED BY ix WHERE k=7; COMMIT")? == "2\t7\told\n1\n3\n"
+        assert write_test_script("SELECT id,k,s FROM t NOT INDEXED ORDER BY id")? == "1\t7\told\n3\t7\told\n"
+
+        let _ = write_test_script("PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE u(id INTEGER PRIMARY KEY, k INTEGER, m INTEGER); CREATE INDEX uk ON u(k); CREATE INDEX um ON u(m); INSERT INTO u VALUES(1,5,NULL),(2,5,9),(3,6,NULL); PRAGMA wal_checkpoint(TRUNCATE)")?
+        assert write_test_script("BEGIN; DELETE FROM u WHERE k=5 RETURNING id; SELECT count(*) FROM u INDEXED BY um; COMMIT")? == "1\n2\n1\n"
+        assert write_test_script("SELECT id FROM u INDEXED BY uk; SELECT id FROM u NOT INDEXED")? == "3\n3\n"
+    }
+}
+
+test "bound mutations: assignments run again for each typed comparison and changed suffix" {
+    provide { std.sys.MemFs } {
+        let setup = "PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY,n INT CHECK(n<100)); INSERT INTO t VALUES(-9223372036854775808,0),(-2,0),(1,0),(2,0),(3,0),(9223372036854775807,0); PRAGMA wal_checkpoint(TRUNCATE)"
+        let _ = write_test_script(setup)?
+        let inc = "UPDATE t SET n=n+1 WHERE id="
+        let script = "BEGIN; ${inc}1; ${inc}-2; ${inc}-9223372036854775808; ${inc}9223372036854775807; ${inc}0x2; ${inc}/* key */1; ${inc}2.0; ${inc}1+2; ${inc}3; ${inc}1 OR id=2; ${inc}2 RETURNING n; ${inc}-2; ${inc}3; UPDATE t SET n=n+9 WHERE id=1; COMMIT"
+        assert write_test_script(script)? == "4\n"
+        assert write_test_script("SELECT n FROM t ORDER BY id")? == "1\n2\n12\n4\n3\n1\n"
+        let _ = write_test_script("BEGIN; DELETE FROM t WHERE n=1; DELETE FROM t WHERE n=3; DELETE FROM t WHERE n=-1; COMMIT")?
+        assert write_test_script("SELECT id FROM t ORDER BY id")? == "-2\n1\n2\n"
+    }
+}
+
+test "bound mutations: schema undo, a later syntax error and constraint failure keep their boundaries" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY,n INT CHECK(n<10)); INSERT INTO t VALUES(1,0),(2,7); PRAGMA wal_checkpoint(TRUNCATE)")?
+        let upd = "UPDATE t SET n=n+1 WHERE id="
+        let cycle = "BEGIN; ${upd}1; SAVEPOINT x; DROP TABLE t; CREATE TABLE t(n INTEGER,id INTEGER PRIMARY KEY); INSERT INTO t VALUES(3,1),(4,2); ${upd}1; ${upd}2; SELECT n FROM t ORDER BY id; ROLLBACK TO x; ${upd}2; ${upd}1; COMMIT"
+        assert write_test_script(cycle)? == "4\n5\n"
+        assert (try write_test_script("${upd}1; ${upd}1 trailing")).ok() is .None
+        assert (try write_test_script("BEGIN; ${upd}1; ${upd}2; ${upd}2; COMMIT")).ok() is .None
+        assert std.sys.Fs.read("/out")?.len() == 0
+        assert write_test_script("SELECT n FROM t ORDER BY id")? == "3\n8\n"
+    }
+}

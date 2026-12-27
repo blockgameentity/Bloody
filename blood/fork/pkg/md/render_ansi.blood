@@ -1,0 +1,1156 @@
+namespace md
+
+/// Minimum wrap column count when nesting blockquotes or lists from a wider terminal so deep
+/// nesting (`> > > ...`) never explodes one line into thousands of tiny prefixed lines.
+priv const MIN_NEST_WIDTH: u64 = 20u64
+
+@inline
+priv fn ans_nest_width(width: u64, step: u64) -> u64 {
+    if width <= MIN_NEST_WIDTH { width }
+    else if step >= width - MIN_NEST_WIDTH { MIN_NEST_WIDTH }
+    else { width - step }
+}
+
+/// Active nesting depth of each inline ANSI SGR attribute, seeded from the enclosing block
+/// (headings, table headers) so inner spans never clear an outer attribute or emit redundant
+/// toggles. Leaving dim emits SGR 22 (which resets both dim and bold), so bold is restored
+/// whenever an enclosing bold span remains active.
+@derive(Copy)
+priv struct AnsStyle {
+    priv bold: u64 = 0
+    priv italic: u64 = 0
+    priv underline: u64 = 0
+    priv strike: u64 = 0
+}
+
+@inline(always) @overflow(wrap)
+priv fn ans_enter(mut o: Out, mut depth: u64, seq: [u8]) {
+    if depth == 0 { out_bytes(mut o, seq) }
+    depth += 1
+}
+
+@inline(always) @overflow(wrap)
+priv fn ans_leave(mut o: Out, mut depth: u64, seq: [u8]) {
+    if depth == 0 { return }
+    depth -= 1
+    if depth == 0 { out_bytes(mut o, seq) }
+}
+
+@inline(always)
+priv fn ans_leave_dim(mut o: Out, attrs: AnsStyle) {
+    if attrs.bold > 0 { out_bytes(mut o, b"\x1b[22m\x1b[1m") }
+    else { out_bytes(mut o, b"\x1b[22m") }
+}
+
+/// Opens one emphasis tag's SGR attribute only when transitioning from inactive to active.
+@inline(always)
+priv fn ans_open(mut o: Out, tag: Tag, mut attrs: AnsStyle) {
+    match tag {
+        .Em => ans_enter(mut o, mut attrs.italic, b"\x1b[3m"),
+        .Strong => ans_enter(mut o, mut attrs.bold, b"\x1b[1m"),
+        .Del => ans_enter(mut o, mut attrs.strike, b"\x1b[9m"),
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn ans_stage_open(mut o: Out, mut buf: [u8], mut bp: u64, tag: Tag, mut a: AnsStyle) {
+    match tag {
+        .Em => { if a.italic == 0u64 { stage_put(mut o, mut buf, mut bp, b"\x1b[3m") }; a.italic += 1u64 }
+        .Strong => { if a.bold == 0u64 { stage_put(mut o, mut buf, mut bp, b"\x1b[1m") }; a.bold += 1u64 }
+        .Del => { if a.strike == 0u64 { stage_put(mut o, mut buf, mut bp, b"\x1b[9m") }; a.strike += 1u64 }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn ans_stage_close(mut o: Out, mut buf: [u8], mut bp: u64, tag: Tag, mut a: AnsStyle) {
+    match tag {
+        .Em => if a.italic > 0u64 { a.italic -= 1u64; if a.italic == 0u64 { stage_put(mut o, mut buf, mut bp, b"\x1b[23m") } },
+        .Strong => if a.bold > 0u64 { a.bold -= 1u64; if a.bold == 0u64 { stage_put(mut o, mut buf, mut bp, b"\x1b[22m") } },
+        .Del => if a.strike > 0u64 { a.strike -= 1u64; if a.strike == 0u64 { stage_put(mut o, mut buf, mut bp, b"\x1b[29m") } },
+    }
+}
+
+/// Closes one emphasis tag's SGR attribute only when no outer span still holds it.
+@inline(always)
+priv fn ans_close(mut o: Out, tag: Tag, mut attrs: AnsStyle) {
+    match tag {
+        .Em => ans_leave(mut o, mut attrs.italic, b"\x1b[23m"),
+        .Strong => ans_leave(mut o, mut attrs.bold, b"\x1b[22m"),
+        .Del => ans_leave(mut o, mut attrs.strike, b"\x1b[29m"),
+    }
+}
+
+/// First byte outside an ordinary ASCII run. The wrapper stops at spaces;
+/// width and control filtering can pass them through with printable text.
+@inline @overflow(wrap)
+priv fn ans_ascii_end(s: [u8], from: u64, low: u8) -> u64 {
+    let at: u64 = from
+    while s.len - at >= 32u64 { let v = std.simd.u8x32.load(s, at); let m: u64 = ((v < low) | (v >= 127u8)).bitmask().to_u64(); if m != 0u64 { return at + m.trailing_zeros() }; at += 32u64 }
+    if s.len - at >= 16u64 { let v = std.simd.u8x16.load(s, at); let m: u64 = ((v < low) | (v >= 127u8)).bitmask().to_u64(); if m != 0u64 { return at + m.trailing_zeros() }; at += 16u64 }
+    while at < s.len && s[at] >= low && s[at] < 127u8 { at += 1u64 }
+    at
+}
+
+@inline(always) @overflow(wrap)
+priv fn ans_esc_end(bs: [u8], at: u64) -> u64 {
+    if at + 2u64 < bs.len && bs[at] == 27u8 && bs[at + 1u64] == '[' {
+        let j: u64 = at + 2u64; let lim: u64 = std.num.min<u64>(bs.len, at + 7u64)
+        while j < lim { let c: u8 = bs[j]; if c == 'm' { return j + 1u64 }; if (c - 48u8) > 11u8 { break }; j += 1u64 }
+    }
+    ansi.sequence_end(bs, at)
+}
+
+@inline @overflow(wrap)
+priv fn ans_ctrl_at(bs: [u8], from: u64, allow_nl: bool) -> u64 {
+    let n: u64 = bs.len; let i: u64 = from
+    while n - i >= 32u64 {
+        let v = std.simd.u8x32.load(bs, i); let c0 = (v < 32u8) & (v != 9u8)
+        let m: u64 = ((if allow_nl { c0 & (v != 10u8) } else { c0 }) | (v == 127u8) | (v == 0xc2u8) | (v == 0xd8u8) | (v == 0xe2u8)).bitmask().to_u64()
+        if m != 0u64 { return i + m.trailing_zeros() }; i += 32u64
+    }
+    if n - i >= 16u64 {
+        let v = std.simd.u8x16.load(bs, i); let c0 = (v < 32u8) & (v != 9u8)
+        let m: u64 = ((if allow_nl { c0 & (v != 10u8) } else { c0 }) | (v == 127u8) | (v == 0xc2u8) | (v == 0xd8u8) | (v == 0xe2u8)).bitmask().to_u64(); if m != 0u64 { return i + m.trailing_zeros() }; i += 16u64
+    }
+    while i < n { let b: u8 = bs[i]; if (b < 32u8 && b != 9u8 && !(allow_nl && b == 10u8)) || b == 127u8 || b == 0xc2u8 || b == 0xd8u8 || b == 0xe2u8 { return i }; i += 1u64 }
+    n
+}
+
+@inline(always) @overflow(wrap)
+priv fn ans_plain_scalar_width(cp: u32) -> u64 {
+    if (cp >= 0x00afu32 && cp <= 0x02ffu32) || (cp >= 0x00a0u32 && cp <= 0x00acu32 && cp != 0x00a9u32)
+        || (cp >= 0x0400u32 && cp <= 0x0482u32) || (cp >= 0x048au32 && cp <= 0x052fu32)
+        || (cp >= 0x2010u32 && cp <= 0x2027u32) || (cp >= 0x2030u32 && cp <= 0x203bu32) || cp == 0x20acu32 { 1u64 }
+    else if (cp >= 0x4e00u32 && cp <= 0x9fffu32) || (cp >= 0x3041u32 && cp <= 0x3096u32)
+        || (cp >= 0x30a1u32 && cp <= 0x30fau32) || (cp >= 0x3000u32 && cp <= 0x3029u32)
+        || cp == 0x30fcu32 || (cp >= 0xff01u32 && cp <= 0xff60u32) { 2u64 }
+    else { 0u64 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn ans_plain_scalar_at(bs: [u8], at: u64) -> (u64, u64) {
+    let b0: u8 = bs[at]
+    if b0 >= 0xc2u8 && b0 < 0xe0u8 && at + 1u64 < bs.len && (bs[at + 1u64] & 0xc0u8) == 0x80u8 { return (at + 2u64, ans_plain_scalar_width(((b0 & 31u8).to_u32() << 6u32) | (bs[at + 1u64] & 63u8).to_u32())) }
+    if b0 >= 0xe0u8 && b0 < 0xf0u8 && at + 2u64 < bs.len && (bs[at + 1u64] & 0xc0u8) == 0x80u8 && (bs[at + 2u64] & 0xc0u8) == 0x80u8 { let cp: u32 = ((b0 & 15u8).to_u32() << 12u32) | ((bs[at + 1u64] & 63u8).to_u32() << 6u32) | (bs[at + 2u64] & 63u8).to_u32(); if cp >= 0x0800u32 { return (at + 3u64, ans_plain_scalar_width(cp)) } }
+    (at, 0u64)
+}
+
+@inline(always)
+priv fn ans_nonjoining_at(bs: [u8], at: u64) -> bool { if at >= bs.len || bs[at] < 128u8 { return true }; let (_, w) = ans_plain_scalar_at(bs, at); w != 0u64 }
+
+/// True when every byte in `s` is printable ASCII without inline specials (or GFM autolink
+/// triggers when `gfm`), or (when `allow_nl`) a `\n` not preceded by ASCII whitespace.
+@inline(always)
+priv fn ans_is_plain_ascii(s: [u8], gfm: bool, allow_nl: bool) -> bool { ans_is_plain_ascii_ex(s, gfm, allow_nl, allow_nl) }
+
+@overflow(wrap)
+priv fn ans_is_plain_ascii_ex(s: [u8], gfm: bool, allow_nl: bool, check_nl_ws: bool) -> bool {
+    let n: u64 = s.len
+    let i: u64 = 0u64
+    if n >= 32u64 {
+        let lo = std.simd.u8x32.from_array(if gfm { PLAIN_GFM_LOW32 } else { INLINE_LOW32 })
+        let hi = std.simd.u8x32.from_array(if gfm { PLAIN_GFM_HIGH32 } else { INLINE_HIGH32 })
+        if !gfm && !check_nl_ws && allow_nl {
+            while i + 64u64 <= n {
+                let v0 = std.simd.u8x32.load(s, i); let v1 = std.simd.u8x32.load(s, i + 32u64)
+                if ((((v0 < 32u8) | (v0 >= 127u8) | (plain_nibble_vec32(v0, lo, hi) != 0u8)) & (v0 != 10u8)) | (((v1 < 32u8) | (v1 >= 127u8) | (plain_nibble_vec32(v1, lo, hi) != 0u8)) & (v1 != 10u8))).any() { return false }
+                i += 64u64
+            }
+        }
+        while i + 32u64 <= n {
+            let v = std.simd.u8x32.load(s, i)
+            let is_nl = v == 10u8
+            let raw_bad = (v < 32u8) | (v >= 127u8) | (plain_nibble_vec32(v, lo, hi) != 0u8)
+            if (if allow_nl { raw_bad & !is_nl } else { raw_bad }).any() { return false }
+            if check_nl_ws {
+                let nlm: u64 = is_nl.bitmask().to_u64()
+                while nlm != 0u64 {
+                    let pos: u64 = i + nlm.trailing_zeros(); nlm = nlm & (nlm - 1u64)
+                    if pos > 0u64 && ascii_whitespace(s[pos - 1u64]) { return false }
+                }
+            }
+            if gfm {
+                let wm: u64 = (v == 119u8).bitmask().to_u64()
+                if (wm & (wm >> 1u64)) != 0u64 || ((wm >> 31u64) != 0u64 && i + 32u64 < n && s[i + 32u64] == 'w') { return false }
+            }
+            i += 32u64
+        }
+    }
+    while i < n {
+        let b: u8 = s[i]
+        if b < 32u8 { if !allow_nl || b != 10u8 || (check_nl_ws && i > 0u64 && ascii_whitespace(s[i - 1u64])) { return false } }
+        else if b >= 127u8 || INLINE_LUT[b.to_u64()] != 0u8 { return false }
+        else if gfm && (b == ':' || b == '@' || (b == 'w' && i + 1u64 < n && s[i + 1u64] == 'w')) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Advance by an ASCII run or a single grapheme. Keep the last ASCII
+/// character with a following non-ASCII scalar: it could be its combining
+/// mark or a variation selector. Neither run can contain a wrap point.
+@inline
+priv fn ans_advance(s: str, at: u64, low: u8) -> std.text.Cluster requires at < s.len {
+    let bs: [u8] = s
+    if bs[at] >= low && bs[at] < 127u8 {
+        let end = ans_ascii_end(bs, at, low)
+        if end < bs.len && !ans_nonjoining_at(bs, end) { end -= 1u64 }
+        if end > at { return std.text.Cluster { end, width: end - at } }
+    } else if bs[at] >= 128u8 {
+        let (nx, w) = ans_plain_scalar_at(bs, at)
+        if w != 0u64 && ans_nonjoining_at(bs, nx) { return std.text.Cluster { end: nx, width: w } }
+    }
+    s.cluster_at(at)
+}
+
+/// Flushes `bs[seg..i]` before a stripped control or end of slice, replacing a trailing incomplete
+/// UTF-8 lead prefix (`0xC2`, `0xD8`, `0xE2`, or `0xE2 0x80`/`0xE2 0x81`) with U+FFFD so adjacent
+/// bytes cannot join into a control sequence.
+priv fn ans_flush_clean_seg(mut o: Out, bs: [u8], seg: u64, i: u64) {
+    let b1: u8 = bs[i - 1u64]
+    if b1 == 0xC2u8 || b1 == 0xD8u8 || b1 == 0xE2u8 {
+        if i - seg > 1u64 { out_bytes(mut o, bs[seg..i - 1u64]) }
+        out_bytes(mut o, b"\xef\xbf\xbd")
+    } else if i - seg >= 2u64 && bs[i - 2u64] == 0xE2u8 && (b1 == 0x80u8 || b1 == 0x81u8) {
+        if i - seg > 2u64 { out_bytes(mut o, bs[seg..i - 2u64]) }
+        out_bytes(mut o, b"\xef\xbf\xbd")
+    } else {
+        out_bytes(mut o, bs[seg..i])
+    }
+}
+
+/// Appends `bs` with terminal control sequences stripped: C0 (below space, except tab), DEL, UTF-8
+/// 8-bit C1 U+0080..U+009F (`0xC2 0x80..0x9F`, including C1 CSI and OSC), Unicode line and
+/// paragraph separators (`U+2028..U+2029`, matching `pkg/terminal`), and Unicode bidi
+/// override/isolate/mark controls (`U+061C`, `U+200E..U+200F`, `U+202A..U+202E`,
+/// `U+2066..U+2069`). A document cannot move the cursor, inject escape sequences or line breaks,
+/// or spoof text order.
+priv fn ans_push_clean(mut o: Out, bs: [u8]) {
+    let n: u64 = bs.len
+    let seg: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let hit: u64 = ans_ctrl_at(bs, i, false)
+        if hit >= n { break }
+        i = hit
+        let b: u8 = bs[i]
+        if b == 27u8 || b == 0xC2u8 {
+            let end = ans_esc_end(bs, i)
+            if end > i {
+                if i > seg { ans_flush_clean_seg(mut o, bs, seg, i) }
+                i = end
+                seg = i
+                continue
+            }
+        }
+        if b == 0xD8u8 && i + 1u64 < n && bs[i + 1u64] == 0x9Cu8 {
+            if i > seg { ans_flush_clean_seg(mut o, bs, seg, i) }
+            i = i + 2u64
+            seg = i
+            continue
+        }
+        if b == 0xE2u8 && i + 2u64 < n {
+            let b1: u8 = bs[i + 1u64]
+            let b2: u8 = bs[i + 2u64]
+            let is_line_sep: bool = b1 == 0x80u8 && (b2 == 0xA8u8 || b2 == 0xA9u8)
+            let is_bidi: bool = (b1 == 0x80u8 && (b2 == 0x8Eu8 || b2 == 0x8Fu8 || (b2 >= 0xAAu8 && b2 <= 0xAEu8)))
+                || (b1 == 0x81u8 && b2 >= 0xA6u8 && b2 <= 0xA9u8)
+            if is_line_sep || is_bidi {
+                if i > seg { ans_flush_clean_seg(mut o, bs, seg, i) }
+                i = i + 3u64
+                seg = i
+                continue
+            }
+        }
+        if (b < ' ' && b != '\t') || b == 127u8 {
+            if i > seg { ans_flush_clean_seg(mut o, bs, seg, i) }
+            seg = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if seg < n { ans_flush_clean_seg(mut o, bs, seg, n) }
+}
+
+priv fn ans_clean_str(bs: [u8]) -> str {
+    let o: Out = Out.new(bs.len)
+    ans_push_clean(mut o, bs)
+    o.finish()
+}
+
+/// One grapheme cluster and its terminal cell width (UAX #29 + UAX #11 + UTS #51), with a fast
+/// path for standalone printable ASCII.
+priv fn ans_next_cluster(s: str, i: u64) -> std.text.Cluster requires i < s.len {
+    let b: u8 = s.byte(i)
+    if b >= 32 && b < 127 && (i + 1 >= s.len || s.byte(i + 1) < 128) {
+        std.text.Cluster { end: i + 1, width: 1 }
+    } else {
+        s.cluster_at(i)
+    }
+}
+
+/// Visible terminal columns in `s`: escapes count 0; CJK/emoji/ZWJ/combining marks use Unicode
+/// grapheme display widths from `std.text`.
+priv fn ans_width(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        if b == 27u8 || b == 0xC2u8 {
+            let end = ansi.sequence_end(s, i)
+            if end > i { i = end; continue }
+        }
+        let c = ans_advance(s, i, 32)
+        n = n + c.width
+        i = c.end
+    }
+    n
+}
+
+priv fn ans_width_bytes(bs: [u8]) -> u64 {
+    let len: u64 = bs.len
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    while i < len {
+        let b: u8 = bs[i]
+        if b >= 32u8 && b < 127u8 {
+            let end = ans_ascii_end(bs, i, 32u8)
+            if end < len && !ans_nonjoining_at(bs, end) { return w + ans_width(std.text.from_utf8_lossy(bs[i..len])) }
+            w += end - i; i = end
+        } else if b == 27u8 {
+            let end = ans_esc_end(bs, i)
+            if end > i { i = end } else { return ans_width(std.text.from_utf8_lossy(bs)) }
+        } else if b >= 128u8 {
+            let (nx, cw) = ans_plain_scalar_at(bs, i)
+            if cw != 0u64 && ans_nonjoining_at(bs, nx) { w += cw; i = nx }
+            else { return w + ans_width(std.text.from_utf8_lossy(bs[i..len])) }
+        } else {
+            return ans_width(std.text.from_utf8_lossy(bs))
+        }
+    }
+    w
+}
+
+@overflow(wrap)
+priv fn ans_fit_bytes(bs: [u8], width: u64) -> (u64, u64) {
+    let i: u64 = 0u64; let n: u64 = 0u64
+    while i < bs.len {
+        let b: u8 = bs[i]
+        if b == 27u8 { let se = ans_esc_end(bs, i); if se > i { i = se; continue }; return (INL_NONE, 0u64) }
+        if b >= 32u8 && b < 127u8 {
+            let ae = ans_ascii_end(bs, i, 32u8); if ae < bs.len && !ans_nonjoining_at(bs, ae) { ae -= 1u64; if ae == i { return (INL_NONE, 0u64) } }
+            let take = std.num.min<u64>(ae - i, width - n); i += take; n += take; if n == width && i < ae { break }; continue
+        }
+        if b >= 128u8 { let (nx, cw) = ans_plain_scalar_at(bs, i); if cw != 0u64 && ans_nonjoining_at(bs, nx) { if n + cw > width { break }; n += cw; i = nx; continue } }
+        return (INL_NONE, 0u64)
+    }
+    (i, n)
+}
+
+/// Byte end and visible column width of the longest grapheme-aligned prefix of `s` within
+/// `width` columns.
+priv fn ans_fit_prefix(s: str, width: u64) -> (u64, u64) {
+    let (fi, fn_) = ans_fit_bytes(s, width); if fi != INL_NONE { return (fi, fn_) }
+    let n: u64 = 0u64; let i: u64 = 0u64
+    while i < s.len {
+        let end = ansi.sequence_end(s, i)
+        if end > i { i = end; continue }
+        let c: std.text.Cluster = ans_next_cluster(s, i)
+        if n + c.width > width { break }
+        n += c.width; i = c.end
+    }
+    (i, n)
+}
+
+/// `s` cut to at most `width` visible columns on a grapheme cluster boundary, with a reset when
+/// truncated so an open style never leaks across cells.
+priv fn ans_fit(s: str, width: u64) -> str {
+    if ans_width(s) <= width { return s.clone() }
+    let (i, _) = ans_fit_prefix(s, width)
+    let out: Out = Out.new(i + 4)
+    out.raw(s[0..i])
+    out.raw("\x1b[0m")
+    out.finish()
+}
+
+@inline(always) @overflow(wrap)
+priv fn ans_wrap_vec(bs: [u8], bad: u64, sp: u64, step: u64, mut i: u64, mut col: u64, mut space_at: u64, mut space_col: u64, mut have_space: bool) -> u64 {
+    if bad == 0u64 {
+        if sp != 0u64 { let last = 63u64 - sp.leading_zeros(); space_at = i + last; space_col = col + last; have_space = true }
+        col += step; i += step; return 1u64
+    }
+    let tz: u64 = bad.trailing_zeros(); let spm: u64 = sp & ((1u64 << tz) - 1u64)
+    if spm != 0u64 { let last = 63u64 - spm.leading_zeros(); space_at = i + last; space_col = col + last; have_space = true }
+    col += tz; i += tz; let b: u8 = bs[i]
+    if b == 10u8 { col = 0u64; have_space = false; i += 1u64; return 1u64 }
+    if b == 27u8 { let end = ans_esc_end(bs, i); if end > i { i = end; return 1u64 } }
+    0u64
+}
+
+/// Word-wraps pure ASCII + ESC-CSI `bs` into `out` with 32-byte SIMD fast-advance; when `has_pfx`
+/// is true, writes `lead`/`cont` prefixes and trailing newlines directly into `out` (bailing on
+/// embedded `\n` or empty wrapped segments so the caller falls back cleanly without mutating `ctx`).
+/// All indices stay within `0..=bs.len`; `space_col < col` whenever `have_space && space_col > 0`.
+@inline(always) @overflow(wrap)
+priv fn ans_wrap_ascii_core(mut out: Out, bs: [u8], width: u64, lead: [u8], cont: [u8], at_first_in: bool, has_pfx: bool) -> bool {
+    let n: u64 = bs.len; let mark: u64 = out_len(out)
+    let seg: u64 = 0u64; let col: u64 = 0u64; let space_at: u64 = 0u64; let space_col: u64 = 0u64
+    let have_space: bool = false; let i: u64 = 0u64; let at_first: bool = at_first_in
+    out_reserve(mut out, if has_pfx { n + lead.len + cont.len * 4u64 + 8u64 } else { n })
+    while i < n {
+        if col + 32u64 <= width && n - i >= 32u64 {
+            let v = std.simd.u8x32.load(bs, i)
+            let bad: u64 = ((v < 32u8) | (v >= 127u8)).bitmask().to_u64()
+            if !(has_pfx && bad != 0u64 && bs[i + bad.trailing_zeros()] == 10u8)
+                && ans_wrap_vec(bs, bad, (v == 32u8).bitmask().to_u64(), 32u64, mut i, mut col, mut space_at, mut space_col, mut have_space) != 0u64 { continue }
+            out_truncate(mut out, mark); return false
+        }
+        if col + 16u64 <= width && n - i >= 16u64 {
+            let v = std.simd.u8x16.load(bs, i)
+            let bad: u64 = ((v < 32u8) | (v >= 127u8)).bitmask().to_u64()
+            if !(has_pfx && bad != 0u64 && bs[i + bad.trailing_zeros()] == 10u8)
+                && ans_wrap_vec(bs, bad, (v == 32u8).bitmask().to_u64(), 16u64, mut i, mut col, mut space_at, mut space_col, mut have_space) != 0u64 { continue }
+            out_truncate(mut out, mark); return false
+        }
+        let b: u8 = bs[i]
+        if b >= 33u8 && b < 127u8 {
+            let j: u64 = ans_ascii_end(bs, i, 33u8)
+            if j < n && bs[j] >= 128u8 { out_truncate(mut out, mark); return false }
+            let cw: u64 = j - i
+            if col + cw > width && have_space && space_col > 0u64 {
+                if has_pfx {
+                    if space_at == seg { out_truncate(mut out, mark); return false }
+                    if at_first { if lead.len > 0u64 { out_bytes(mut out, lead) }; at_first = false }
+                    else if cont.len > 0u64 { out_bytes(mut out, cont) }
+                }
+                out_bytes(mut out, bs[seg..space_at]); out_byte(mut out, 10u8)
+                seg = space_at + 1u64; col = col - space_col - 1u64; have_space = false
+            }
+            col += cw; i = j
+        } else if b == 32u8 { space_at = i; space_col = col; have_space = true; col += 1u64; i += 1u64 }
+        else if b == 10u8 && !has_pfx { col = 0u64; have_space = false; i += 1u64 }
+        else if b == 27u8 { let end = ans_esc_end(bs, i); if end > i { i = end } else { out_truncate(mut out, mark); return false } }
+        else { out_truncate(mut out, mark); return false }
+    }
+    if has_pfx {
+        if seg >= n { out_truncate(mut out, mark); return false }
+        if at_first { if lead.len > 0u64 { out_bytes(mut out, lead) } }
+        else if cont.len > 0u64 { out_bytes(mut out, cont) }
+        out_bytes(mut out, bs[seg..n]); out_byte(mut out, 10u8)
+    } else if seg < n { out_bytes(mut out, bs[seg..n]) }
+    true
+}
+
+priv fn ans_wrap_ascii_into(mut out: Out, bs: [u8], width: u64) -> bool {
+    ans_wrap_ascii_core(mut out, bs, width, b"", b"", false, false)
+}
+
+priv fn ans_wrap_ascii_pfx(mut out: Out, bs: [u8], width: u64, mut ctx: AnsCtx) -> bool {
+    if !ans_wrap_ascii_core(mut out, bs, width, ctx.lead.view_of(), ctx.cont.view_of(), ctx.at_first, true) { return false }
+    if ctx.at_first { ctx.lead.clear(); ctx.lead_qdim = false; ctx.at_first = false }
+    true
+}
+
+@cold
+priv fn ans_wrap_slow_tail(mut out: Out, s: str, width: u64, mut seg: u64, mut col: u64, mut space_at: u64, mut space_col: u64, mut have_space: bool, mut i: u64) {
+    let bs: [u8] = s
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        if b == 27u8 || b == 0xC2u8 { let end = ansi.sequence_end(s, i); if end > i { i = end; continue } }
+        if b == 32u8 { space_at = i; space_col = col; have_space = true; col += 1u64; i += 1u64; continue }
+        if b == 10u8 { col = 0u64; have_space = false; i += 1u64; continue }
+        let c = ans_advance(s, i, 33u8)
+        if c.width > 0u64 && col + c.width > width && have_space && space_col > 0u64 { out_bytes(mut out, bs[seg..space_at]); out_byte(mut out, 10u8); seg = space_at + 1u64; col = col - space_col - 1u64; have_space = false }
+        col += c.width; i = c.end
+    }
+    if seg < bs.len { out_bytes(mut out, bs[seg..bs.len]) }
+}
+
+@overflow(wrap)
+priv fn ans_wrap_bytes_into(mut out: Out, bs: [u8], width: u64) {
+    let n: u64 = bs.len; out_reserve(mut out, n)
+    let seg: u64 = 0u64; let col: u64 = 0u64; let space_at: u64 = 0u64; let space_col: u64 = 0u64
+    let have_space: bool = false; let i: u64 = 0u64
+    let pk_at: u64 = INL_NONE; let pk_end: u64 = 0u64; let pk_w: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        let nx: u64 = 0u64; let cw: u64 = 0u64
+        if b >= 128u8 {
+            if b == 0xc2u8 && i + 1u64 < n && bs[i + 1u64] >= 0x80u8 && bs[i + 1u64] < 0xa0u8 { break }
+            if pk_at == i { nx = pk_end; cw = pk_w } else { let (e, w) = ans_plain_scalar_at(bs, i); nx = e; cw = w }
+            if cw == 0u64 { break }
+            if nx < n && bs[nx] >= 128u8 { let (e2, w2) = ans_plain_scalar_at(bs, nx); if w2 == 0u64 { break }; pk_at = nx; pk_end = e2; pk_w = w2 }
+        } else if b >= 33u8 && b < 127u8 {
+            nx = ans_ascii_end(bs, i, 33u8)
+            if nx < n && bs[nx] >= 128u8 { let (e2, w2) = ans_plain_scalar_at(bs, nx); if w2 == 0u64 { nx -= 1u64; if nx == i { break } } else { pk_at = nx; pk_end = e2; pk_w = w2 } }
+            cw = nx - i
+        } else if b == 32u8 { space_at = i; space_col = col; have_space = true; col += 1u64; i += 1u64; continue }
+        else if b == 10u8 { col = 0u64; have_space = false; i += 1u64; continue }
+        else if b == 27u8 { let end = ans_esc_end(bs, i); if end > i { let j: u64 = i + 1u64; while j < end && bs[j] < 128u8 { j += 1u64 }; if j == end { i = end; continue } }; break }
+        else { break }
+        if col + cw > width && have_space && space_col > 0u64 { out_bytes(mut out, bs[seg..space_at]); out_byte(mut out, 10u8); seg = space_at + 1u64; col = col - space_col - 1u64; have_space = false }
+        col += cw; i = nx
+    }
+    if i < n { ans_wrap_slow_tail(mut out, std.text.from_utf8_lossy(bs), width, mut seg, mut col, mut space_at, mut space_col, mut have_space, mut i); return }
+    if seg < n { out_bytes(mut out, bs[seg..n]) }
+}
+
+/// A word-wrapped copy of `s` (already styled): breaks at the last space before exceeding `width`
+/// visible terminal columns, keeping escapes and grapheme clusters intact.
+priv fn ans_wrap(s: str, width: u64) -> str {
+    if width == 0 { return s.clone() }
+    let out: Out = Out.new(s.len)
+    if !ans_wrap_ascii_into(mut out, s, width) { ans_wrap_bytes_into(mut out, s, width) }
+    out.finish()
+}
+
+@inline(always)
+priv fn ans_emit_rendered(mut o: Out, bs: [u8], width: u64, open_sgr: str, close_sgr: str, mut ctx: AnsCtx, mut wrap_buf: Out) {
+    if !ans_has_prefix(ctx) {
+        if open_sgr.len > 0u64 { o.raw(open_sgr) }
+        if width == 0u64 || bs.len <= width { out_bytes(mut o, bs) }
+        else if !ans_wrap_ascii_into(mut o, bs, width) { ans_wrap_bytes_into(mut o, bs, width) }
+        if close_sgr.len > 0u64 { o.raw(close_sgr) }
+        out_byte(mut o, 10u8)
+        ctx.at_first = false
+    } else if width == 0u64 || bs.len <= width {
+        ans_emit_block_text(mut o, bs, open_sgr, close_sgr, mut ctx)
+    } else if open_sgr.len == 0u64 && close_sgr.len == 0u64 && ctx.quote_bars == 0u64 && ans_wrap_ascii_pfx(mut o, bs, width, mut ctx) {
+    } else {
+        wrap_buf.clear()
+        if !ans_wrap_ascii_into(mut wrap_buf, bs, width) { ans_wrap_bytes_into(mut wrap_buf, bs, width) }
+        ans_emit_block_text(mut o, wrap_buf.view_of(), open_sgr, close_sgr, mut ctx)
+    }
+}
+
+priv fn ans_emit_inline(mut o: Out, sb: [u8], width: u64, open_sgr: str, close_sgr: str, outer: AnsStyle, mut ctx: AnsCtx, mut sc: Inlines) {
+    if ans_is_plain_ascii(sb, sc.inl.flavor is .Gfm, true) {
+        ans_emit_rendered(mut o, sb, width, open_sgr, close_sgr, mut ctx, mut sc.cell_unesc)
+        return
+    }
+    sc.cell_buf.clear()
+    ans_inline_b(mut sc.cell_buf, sb, mut sc.inl, outer)
+    ans_emit_rendered(mut o, sc.cell_buf.view_of(), width, open_sgr, close_sgr, mut ctx, mut sc.cell_unesc)
+}
+
+priv fn ans_inline_b(mut o: Out, sb: [u8], mut sc: InlScratch, outer: AnsStyle) {
+    if sb.len == 0 { return }
+    if !inl_parse_into(sb, mut sc) { ans_push_clean(mut o, sb); return }
+    let attrs: AnsStyle = outer
+    let image: Option<u64> = .None
+    let anchor: Option<u64> = .None
+    let delims = sc.delims.view_of()
+    let tags = sc.tags.view_of()
+    let cfront: u64 = 0u64; let buf: [u8; 256] = [0u8; 256]; let bp: u64 = 0u64
+    for t in sc.toks {
+        if image is .Some(id) {
+            stage_flush(mut o, buf, mut bp)
+            if t is .Close { slot } && slot == id {
+                out_byte(mut o, ']')
+                ans_leave_dim(mut o, attrs)
+                image = .None
+            } else { emit_alt_token(mut o, sb, sc, t, .Ansi) }
+            continue
+        }
+        match t {
+            .TextSrc { st, en } => {
+                if st >= cfront { cfront = ans_ctrl_at(sb, st, false) }
+                if en <= cfront { stage_put(mut o, mut buf, mut bp, sb[st..en]) }
+                else { stage_flush(mut o, buf, mut bp); ans_push_clean(mut o, sb[st..en]) }
+            }
+            .TextPool { st, en } => { stage_flush(mut o, buf, mut bp); ans_push_clean(mut o, out_view_range(sc.pool, st, en)) }
+            .Code { st, en } => {
+                if st >= cfront { cfront = ans_ctrl_at(sb, st, false) }
+                if en <= cfront {
+                    let (a, b) = code_span_bounds(sb[st..en])
+                    let blen: u64 = b - a
+                    if blen <= 128u64 {
+                        if bp + blen + 10u64 > 256u64 { stage_flush(mut o, buf, mut bp) }
+                        stage_copy32(mut buf, bp, b"\x1b[36m"); stage_copy(mut buf, bp + 5u64, sb[st + a..st + b]); stage_copy32(mut buf, bp + 5u64 + blen, b"\x1b[39m"); bp += 10u64 + blen
+                    } else { stage_flush(mut o, buf, mut bp); out_bytes(mut o, b"\x1b[36m"); out_bytes(mut o, sb[st + a..st + b]); out_bytes(mut o, b"\x1b[39m") }
+                } else { stage_flush(mut o, buf, mut bp); o.raw("\x1b[36m"); emit_code_span(mut o, sb[st..en], .Ansi); o.raw("\x1b[39m") }
+            }
+            .Html { st, en } => { stage_flush(mut o, buf, mut bp); ans_push_clean(mut o, sb[st..en]) }
+            .AutoUri { st, en } | .AutoUriPool { st, en } | .AutoEmail { st, en }
+            | .AutoEmailPool { st, en } | .AutoAddr { st, en } | .AutoAddrPool { st, en }
+            | .AutoWww { st, en } => {
+                let url = if t is .AutoUriPool | .AutoEmailPool | .AutoAddrPool {
+                    out_view_range(sc.pool, st, en)
+                } else {
+                    sb[st..en]
+                }
+                stage_flush(mut o, buf, mut bp)
+                ans_enter(mut o, mut attrs.underline, b"\x1b[4m")
+                ans_push_clean(mut o, url)
+                ans_leave(mut o, mut attrs.underline, b"\x1b[24m")
+            }
+            .Open { slot } => {
+                let link = sc.links[slot]
+                if link.kind is .Image {
+                    stage_flush(mut o, buf, mut bp)
+                    image = .Some(slot)
+                    o.raw("\x1b[2m[image: ")
+                } else if link.target.safe {
+                    if attrs.underline == 0u64 { stage_put(mut o, mut buf, mut bp, b"\x1b[4m") }
+                    attrs.underline += 1u64
+                    anchor = .Some(out_len(o) + bp)
+                }
+            }
+            .Close { slot } => {
+                if anchor is .Some(start) {
+                    let tgt = sc.links[slot].target
+                    let raw_url = link_dest(sb, sc, tgt)
+                    let is_clean = tgt.url_safe || (ans_ctrl_at(raw_url, 0u64, false) == raw_url.len && std.bytes.is_valid_utf8(raw_url))
+                    let clean_owned: str = if is_clean { "" } else { ans_clean_str(raw_url) }
+                    let url: [u8] = if is_clean { raw_url } else { clean_owned }
+                    let olen = out_len(o)
+                    let show: bool = url.len > 0u64 && url[0u64] != '#' && if start >= olen {
+                        !std.bytes.eq(buf[start - olen..bp], url)
+                    } else {
+                        stage_flush(mut o, buf, mut bp)
+                        !std.bytes.eq(out_view_range(o, start, out_len(o)), url)
+                    }
+                    let close_ul: bool = attrs.underline == 1u64
+                    if attrs.underline > 0u64 { attrs.underline -= 1u64 }
+                    if show && url.len <= 192u64 {
+                        let dim_len: u64 = if attrs.bold > 0u64 { 9u64 } else { 5u64 }
+                        let need: u64 = (if close_ul { 5u64 } else { 0u64 }) + 5u64 + url.len + dim_len
+                        if bp + need > 256u64 { stage_flush(mut o, buf, mut bp) }
+                        if close_ul { stage_copy32(mut buf, bp, b"\x1b[24m"); bp += 5u64 }
+                        stage_copy32(mut buf, bp, b" \x1b[2m"); bp += 5u64
+                        stage_copy(mut buf, bp, url); bp += url.len
+                        if attrs.bold > 0u64 { stage_copy32(mut buf, bp, b"\x1b[22m\x1b[1m") } else { stage_copy32(mut buf, bp, b"\x1b[22m") }
+                        bp += dim_len
+                    } else {
+                        if close_ul { stage_put(mut o, mut buf, mut bp, b"\x1b[24m") }
+                        if show { stage_flush(mut o, buf, mut bp); out_bytes(mut o, b" \x1b[2m"); out_bytes(mut o, url); ans_leave_dim(mut o, attrs) }
+                    }
+                    anchor = .None
+                }
+            }
+            .Break { .. } => {
+                if bp < 256u64 { buf[bp] = 10u8; bp += 1u64 } else { stage_flush(mut o, buf, mut bp); out_byte(mut o, '\n') }
+            }
+            .Delim { slot } => {
+                let d = delims[slot]
+                if d.literal == 0u64 && d.closes_head >= TAG_INLINE_EM && d.opens_head >= TAG_INLINE_EM {
+                    if d.closes_head != INL_NONE { ans_stage_close(mut o, mut buf, mut bp, inline_to_tag(d.closes_head), mut attrs) }
+                    if d.opens_head != INL_NONE { ans_stage_open(mut o, mut buf, mut bp, inline_to_tag(d.opens_head), mut attrs) }
+                } else { stage_flush(mut o, buf, mut bp); emit_delim_tags(mut o, delims, slot, tags, mut attrs) }
+            }
+        }
+    }
+    stage_flush(mut o, buf, mut bp)
+}
+
+/// Streaming line-prefix state threaded through nested blockquotes and lists so output is written
+/// directly into the final `Out` in one pass (no per-depth scratch buffer copies) and consecutive
+/// quote bars share one `\x1b[2m...\x1b[22m` dim span. `lead` is valid only while `at_first` is
+/// `true` and is cleared on first consumption.
+priv struct AnsCtx {
+    priv lead: std.bytes.Bytes
+    priv cont: std.bytes.Bytes
+    priv at_first: bool
+    priv in_list: bool
+    priv lead_qdim: bool
+    priv cont_qdim: bool
+    priv quote_bars: u64 = 0u64
+}
+
+priv fn ans_ctx_new() -> AnsCtx {
+    AnsCtx {
+        lead: std.bytes.Bytes.new(),
+        cont: std.bytes.Bytes.new(),
+        at_first: true,
+        in_list: false,
+        lead_qdim: false,
+        cont_qdim: false,
+    }
+}
+
+@inline
+priv fn ans_has_prefix(ctx: AnsCtx) -> bool {
+    (ctx.at_first && ctx.lead.len() > 0u64) || ctx.cont.len() > 0u64
+}
+
+@inline
+priv fn ans_write_line_pfx(mut o: Out, mut ctx: AnsCtx) {
+    if ctx.at_first {
+        if ctx.lead.len() > 0u64 {
+            out_bytes(mut o, ctx.lead.view_of())
+            ctx.lead.clear()
+        }
+        ctx.lead_qdim = false
+        ctx.at_first = false
+    } else if ctx.cont.len() > 0u64 {
+        out_bytes(mut o, ctx.cont.view_of())
+    }
+}
+
+@inline
+priv fn ans_push_qbar(mut buf: std.bytes.Bytes, mut qdim: bool) {
+    if qdim && buf.len() >= 5u64 {
+        buf.truncate(buf.len() - 5u64)
+        buf.push_str("│ \x1b[22m")
+    } else {
+        buf.push_str("\x1b[2m│ \x1b[22m")
+        qdim = true
+    }
+}
+
+@inline
+priv fn ans_pop_qbar(mut buf: std.bytes.Bytes, prev_len: u64, prev_qdim: bool) {
+    if prev_qdim && prev_len >= 5u64 {
+        buf.truncate(prev_len - 5u64)
+        buf.push_str("\x1b[22m")
+    } else {
+        buf.truncate(prev_len)
+    }
+}
+
+@derive(Copy)
+priv struct AnsIntensity {
+    priv bold: bool = false
+    priv dim: bool = false
+}
+
+priv fn ans_apply_sgr_intensity(mut st: AnsIntensity, code: u64) {
+    match code {
+        0 => st = AnsIntensity {},
+        1 => st.bold = true,
+        2 => st.dim = true,
+        22 => st = AnsIntensity {},
+        _ => (),
+    }
+}
+
+/// Advances `st` across SGR intensity codes (`0`, `1`, `2`, `22`) in `seg`; untrusted input
+/// escapes were already stripped before rendering.
+@overflow(wrap)
+priv fn ans_scan_intensity(seg: [u8], mut st: AnsIntensity) {
+    let n: u64 = seg.len()
+    let i: u64 = 0u64
+    while i < n {
+        let esc: u64 = std.bytes.find_byte(seg, i, n, 27u8)
+        if esc >= n { return }
+        if esc + 1u64 < n && seg[esc + 1u64] == '[' {
+            let j: u64 = esc + 2u64
+            let code: u64 = 0u64
+            while j < n {
+                let c: u8 = seg[j]
+                if c >= '0' && c <= '9' {
+                    code = code * 10u64 + (c - '0').to_u64()
+                } else if c == ';' {
+                    ans_apply_sgr_intensity(mut st, code)
+                    code = 0u64
+                } else {
+                    if c == 'm' { ans_apply_sgr_intensity(mut st, code) }
+                    j += 1u64
+                    break
+                }
+                j += 1u64
+            }
+            i = j
+        } else {
+            i = esc + 1u64
+        }
+    }
+}
+
+@inline(always)
+priv fn ans_restore_intensity(mut o: Out, st: AnsIntensity) {
+    if st.bold { out_bytes(mut o, b"\x1b[1m") }
+    if st.dim { out_bytes(mut o, b"\x1b[2m") }
+}
+
+/// Emits lines in `s` (without trailing newline unless ended by an inline break) using `ctx`'s
+/// active first/continuation prefixes, restoring active bold/dim intensity after any continuation
+/// prefix that emits SGR 22 (tracked by `ctx.quote_bars`), and terminated by a single newline.
+@overflow(wrap)
+priv fn ans_emit_block_text(mut o: Out, bs: [u8], open_sgr: str, close_sgr: str, mut ctx: AnsCtx) {
+    if !ans_has_prefix(ctx) {
+        if open_sgr.len > 0u64 { o.raw(open_sgr) }
+        out_bytes(mut o, bs)
+        if close_sgr.len > 0u64 { o.raw(close_sgr) }
+        out_byte(mut o, 10u8)
+        ctx.at_first = false
+        return
+    }
+    let open_bs: [u8] = open_sgr
+    let n: u64 = bs.len()
+    let cont_resets: bool = ctx.quote_bars > 0u64
+    let intensity: AnsIntensity = AnsIntensity {}
+    let at: u64 = 0u64
+    let first_ln: bool = true
+    loop {
+        let nl: u64 = std.bytes.find_byte(bs, at, n, 10u8)
+        let is_last: bool = nl >= n
+        let line_len: u64 = (nl - at)
+            + (if first_ln { open_bs.len() } else { 0u64 })
+            + (if is_last { close_sgr.len() } else { 0u64 })
+        if line_len > 0u64 {
+            ans_write_line_pfx(mut o, mut ctx)
+            if first_ln && open_bs.len() > 0u64 {
+                out_bytes(mut o, open_bs)
+                if cont_resets && !is_last { ans_scan_intensity(open_bs, mut intensity) }
+            } else if cont_resets && !first_ln && nl > at {
+                ans_restore_intensity(mut o, intensity)
+            }
+            if nl > at {
+                out_bytes(mut o, bs[at..nl])
+                if cont_resets && !is_last { ans_scan_intensity(bs[at..nl], mut intensity) }
+            }
+            if is_last && close_sgr.len() > 0u64 { o.raw(close_sgr) }
+            out_byte(mut o, 10u8)
+        } else if !is_last {
+            if ctx.at_first && ctx.in_list { ans_write_line_pfx(mut o, mut ctx) }
+            out_byte(mut o, 10u8)
+        } else if !ctx.in_list {
+            out_byte(mut o, 10u8)
+        }
+        first_ln = false
+        if is_last { break }
+        at = nl + 1u64
+    }
+}
+
+priv fn ans_capped_sum(colw: [u64], cap: u64) -> u64 {
+    let sum: u64 = 0
+    for w in colw { sum = sum + std.num.min<u64>(w, cap) }
+    sum
+}
+
+/// Water-fills column widths down to `limit` (floor 3) in O(cols log max_width).
+priv fn ans_shrink_cols(mut colw: Vec<u64>, limit: u64) {
+    let hi: u64 = 0
+    for i in 0..colw.len() { if colw[i] > hi { hi = colw[i] } }
+    if hi <= 3 { return }
+    if ans_capped_sum(colw.view_of(), 3) >= limit {
+        for item in mut colw { if item > 3 { item = 3 } }
+        return
+    }
+    let lo: u64 = 3
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo + 1) / 2
+        if ans_capped_sum(colw.view_of(), mid) <= limit { lo = mid } else { hi = mid - 1 }
+    }
+    let rem: u64 = limit - ans_capped_sum(colw.view_of(), lo)
+    for item in mut colw {
+        if item > lo {
+            if rem > 0 { item = lo + 1; rem = rem - 1 } else { item = lo }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct AnsCell { priv st: u64, priv en: u64, priv vis: u64, priv pooled: bool }
+
+@inline @overflow(wrap)
+priv fn ans_record_cell(sb: [u8], sp: Span, mut pool: Out, mut sc: Inlines, outer: AnsStyle, gfm: bool) -> AnsCell {
+    if sp.start == sp.end { return AnsCell { st: 0u64, en: 0u64, vis: 0u64, pooled: false } }
+    let raw: [u8] = sb[sp.start..sp.end]
+    if ans_is_plain_ascii(raw, gfm, false) {
+        return AnsCell { st: sp.start, en: sp.end, vis: sp.end - sp.start, pooled: false }
+    }
+    let pst: u64 = out_len(pool)
+    if std.bytes.find_byte(sb, sp.start, sp.end, 92u8) >= sp.end {
+        ans_inline_b(mut pool, raw, mut sc.inl, outer)
+    } else {
+        sc.cell_buf.clear()
+        unescape_pipes_into(mut sc.cell_buf, sb, sp.start, sp.end)
+        ans_inline_b(mut pool, sc.cell_buf.view_of(), mut sc.inl, outer)
+    }
+    let pen: u64 = out_len(pool)
+    let k: u64 = pst
+    while k < pen {
+        let hit: u64 = std.bytes.find_byte2(pool.view_of(), k, pen, 10u8, 9u8)
+        if hit >= pen { break }
+        out_set_byte(mut pool, hit, 32u8)
+        k = hit + 1u64
+    }
+    let vis: u64 = ans_width_bytes(out_view_range(pool, pst, pen))
+    AnsCell { st: pst, en: pen, vis, pooled: true }
+}
+
+@inline @overflow(wrap)
+priv fn ans_pad_cell(mut o: Out, c: AnsCell, sb: [u8], pool: [u8], w: u64, align: Align) {
+    let bs: [u8] = if c.pooled { pool[c.st..c.en] } else { sb[c.st..c.en] }
+    if c.vis <= w {
+        let pad: u64 = w - c.vis
+        let left: u64 = match align { .Right => pad, .Center => pad / 2u64, .Left | .None => 0u64 }
+        if left > 0u64 { out_repeat(mut o, 32u8, left) }
+        if bs.len > 0u64 { out_bytes(mut o, bs) }
+        if pad > left { out_repeat(mut o, 32u8, pad - left) }
+    } else if !c.pooled {
+        if w > 0u64 { out_bytes(mut o, bs[0..w]) }
+        out_bytes(mut o, b"\x1b[0m")
+    } else {
+        let (end, used) = ans_fit_bytes(bs, w); if end == INL_NONE { ans_pad(mut o, std.text.from_utf8_lossy(bs), c.vis, w, align); return }
+        let pad: u64 = w - used; let left: u64 = match align { .Right => pad, .Center => pad / 2u64, .Left | .None => 0u64 }
+        if left > 0u64 { out_repeat(mut o, 32u8, left) }; if end > 0u64 { out_bytes(mut o, bs[0..end]) }
+        out_bytes(mut o, b"\x1b[0m"); if pad > left { out_repeat(mut o, 32u8, pad - left) }
+    }
+}
+
+@overflow(wrap)
+priv fn ans_render_table(mut o: Out, sb: [u8], body_at: u64, heads: [TableColumn], width: u64, mut sc: Inlines, mut ctx: AnsCtx) {
+    let cols = heads.len
+    let gfm: bool = sc.inl.flavor is .Gfm
+    let pool: Out = Out.new(0u64)
+    let headc: Vec<AnsCell> = Vec.with_capacity(cols)
+    let colw: Vec<u64> = Vec.with_capacity(cols)
+    for i in 0..cols {
+        let cell: AnsCell = ans_record_cell(sb, heads[i].cell, mut pool, mut sc, AnsStyle { bold: 1 }, gfm)
+        colw.push(cell.vis)
+        headc.push(cell)
+    }
+    let next: u64 = body_at
+    let cells: Vec<AnsCell> = Vec.new()
+    let presents: Vec<u64> = Vec.new()
+    let widths: Vec<u64> = Vec.new()
+    let padded: u64 = 0u64
+    let escape: u64 = std.bytes.find_byte(sb, body_at, sb.len, 92u8)
+    while next < sb.len {
+        let l3: Line = line_at_b(sb, next)
+        split_row_spans_ex(sb, l3.at, l3.end, escape < l3.end, mut sc.rspans)
+        let keep: u64 = std.num.min<u64>(sc.rspans.len(), cols)
+        for c in 0..keep {
+            let cell: AnsCell = ans_record_cell(sb, sc.rspans[c], mut pool, mut sc, AnsStyle {}, gfm)
+            if cell.vis > colw[c] { colw[c] = cell.vis }
+            cells.push(cell)
+        }
+        presents.push(keep)
+        widths.push(row_width(cols, keep, l3.next, mut padded))
+        next = l3.next
+    }
+    let gap: u64 = (cols - 1u64) * 3u64
+    let total: u64 = gap
+    for i in 0..cols { total = total + colw[i] }
+    if total > width { ans_shrink_cols(mut colw, if width > gap { width - gap } else { 0u64 }) }
+    let pview: [u8] = pool.view_of()
+    ans_write_line_pfx(mut o, mut ctx)
+    for i in 0..cols {
+        if i > 0u64 { out_bytes(mut o, b" \xe2\x94\x82 ") }
+        out_bytes(mut o, b"\x1b[1m"); ans_pad_cell(mut o, headc[i], sb, pview, colw[i], heads[i].align); out_bytes(mut o, b"\x1b[22m")
+    }
+    out_byte(mut o, 10u8)
+    ans_write_line_pfx(mut o, mut ctx)
+    for k in 0..cols {
+        if k > 0u64 { out_bytes(mut o, b"\xe2\x94\x80\xe2\x94\xbc\xe2\x94\x80") }
+        ans_dashes(mut o, colw[k])
+    }
+    out_byte(mut o, 10u8)
+    let cell_idx: u64 = 0u64
+    let empty_cell: AnsCell = AnsCell { st: 0u64, en: 0u64, vis: 0u64, pooled: false }
+    for r in 0..presents.len() {
+        let present: u64 = presents[r]
+        let emit_cols: u64 = widths[r]
+        let row_base: u64 = cell_idx; cell_idx += present
+        ans_write_line_pfx(mut o, mut ctx)
+        for c in 0..emit_cols {
+            if c > 0u64 { out_bytes(mut o, b" \xe2\x94\x82 ") }
+            ans_pad_cell(mut o, if c < present { cells[row_base + c] } else { empty_cell }, sb, pview, colw[c], heads[c].align)
+        }
+        out_byte(mut o, 10u8)
+    }
+}
+
+priv const DASH_CHUNK: u64 = 60u64
+priv const DASHES_60: str = "────────────────────────────────────────────────────────────"
+
+priv fn ans_dashes(mut o: Out, count: u64) {
+    let rem = count
+    let bytes: [u8] = DASHES_60
+    while rem >= DASH_CHUNK {
+        out_bytes(mut o, bytes)
+        rem -= DASH_CHUNK
+    }
+    if rem > 0 { out_bytes(mut o, bytes[0..(rem * 3)]) }
+}
+
+priv fn ans_pad(mut o: Out, cell: str, vis: u64, w: u64, align: Align) {
+    let (end, used, reset) = if vis <= w {
+        (cell.len, vis, false)
+    } else {
+        let (i, n) = ans_fit_prefix(cell, w)
+        (i, n, true)
+    }
+    let pad: u64 = w - used
+    let left: u64 = match align {
+        Align.Right => pad,
+        Align.Center => pad / 2,
+        Align.Left | Align.None => 0,
+    }
+    if left > 0 { out_repeat(mut o, 32u8, left) }
+    let bs: [u8] = cell
+    if end > 0 { out_bytes(mut o, bs[0..end]) }
+    if reset { o.raw("\x1b[0m") }
+    if pad > left { out_repeat(mut o, 32u8, pad - left) }
+}
+
+/// A terminal prefix is presentation, not syntax. Cap it so that a long
+/// sequence of lazy continuation lines cannot expand by the nesting depth.
+priv const PREFIX_LIMIT: u64 = 32
+
+@derive(Copy)
+priv struct Prefix {
+    priv width: u64
+    priv first: bool
+    priv in_list: bool
+    priv lead: u64
+    priv cont: u64
+    priv lead_dim: bool
+    priv cont_dim: bool
+}
+
+@overflow(wrap)
+priv fn ans_code(mut o: Out, text: [u8], mut ctx: AnsCtx) {
+    let prefix = ans_has_prefix(ctx)
+    if !prefix && ans_ctrl_at(text, 0u64, true) == text.len {
+        let n: u64 = text.len; let buf: [u8; 512] = [0u8; 512]; let bp: u64 = 4u64
+        stage_copy32(mut buf, 0u64, b"\x1b[2m")
+        let at: u64 = 0u64; let lb: u64 = 0u64; let lm: u64 = 0u64; let la: u64 = 0u64
+        while at < n {
+            while lm == 0u64 && n - la >= 32u64 { lb = la; lm = (std.simd.u8x32.load(text, la) == 10u8).bitmask().to_u64(); la += 32u64 }
+            let nl: u64 = if lm != 0u64 { let h = lb + lm.trailing_zeros(); lm = lm & (lm - 1u64); h }
+                else { let h = la; while h < n && text[h] != 10u8 { h += 1u64 }; la = if h < n { h + 1u64 } else { n }; h }
+            let llen: u64 = nl - at
+            if llen <= 128u64 {
+                if bp + llen + 3u64 > 512u64 { stage_flush(mut o, buf, mut bp) }
+                buf[bp] = 32u8; buf[bp + 1u64] = 32u8; bp += 2u64
+                stage_copy(mut buf, bp, text[at..nl]); bp += llen
+                buf[bp] = 10u8; bp += 1u64
+            } else { stage_flush(mut o, buf, mut bp); out_bytes(mut o, b"  "); out_line(mut o, text[at..nl]) }
+            at = if nl < n { nl + 1u64 } else { n }
+        }
+        stage_put(mut o, mut buf, mut bp, b"\x1b[22m"); stage_flush(mut o, buf, mut bp)
+        ctx.at_first = false; return
+    }
+    if !prefix { o.raw("\x1b[2m") }
+    let at: u64 = 0
+    while at < text.len {
+        let line = line_at_b(text, at)
+        if prefix { ans_write_line_pfx(mut o, mut ctx); o.raw("\x1b[2m") }
+        o.raw("  ")
+        ans_push_clean(mut o, text[at..line.end])
+        if prefix { o.raw("\x1b[22m") }
+        out_byte(mut o, '\n')
+        at = line.next
+    }
+    if !prefix { o.raw("\x1b[22m"); ctx.at_first = false }
+}
+
+/// Appends one list-item marker to `ctx.lead`, matches its visible column width in spaces on
+/// `ctx.cont`, and returns that marker width in columns.
+priv fn ans_item(mut ctx: AnsCtx, number: Option<u64>, task: TaskState) -> u64 {
+    if !ctx.at_first {
+        ctx.lead.clear()
+        ctx.lead.push_bytes(ctx.cont.view_of())
+    }
+    let marker_width: u64 = if number is .Some(n) {
+        ctx.lead.push_str("\x1b[2m")
+        let digits_start = ctx.lead.len()
+        ctx.lead.push_u64(n)
+        let digits = ctx.lead.len() - digits_start
+        ctx.lead.push_str(".\x1b[22m ")
+        digits + 2
+    } else {
+        ctx.lead.push_str("\x1b[2m• \x1b[22m")
+        2
+    }
+    match task {
+        .Checked => { ctx.lead.push_str("[x] "); marker_width += 4 }
+        .Unchecked => { ctx.lead.push_str("[ ] "); marker_width += 4 }
+        .None => (),
+    }
+    ctx.cont.resize(ctx.cont.len() + marker_width, ' ')
+    ctx.lead_qdim = false
+    ctx.cont_qdim = false
+    ctx.at_first = true
+    ctx.in_list = true
+    marker_width
+}
+
+priv fn ans_leaf(mut o: Out, event: Block, s: [u8], heads: [TableColumn], width: u64, mut ctx: AnsCtx, mut sc: Inlines) {
+    match event {
+        .Heading { level, text } => {
+            let (style, outer) = if level <= 2 {
+                ("\x1b[1m\x1b[4m", AnsStyle { bold: 1, underline: 1 })
+            } else {
+                ("\x1b[1m", AnsStyle { bold: 1 })
+            }
+            ans_emit_inline(mut o, s[text.start..text.end], width, style, "\x1b[0m", outer, mut ctx, mut sc)
+        }
+        .Para { text, .. } => ans_emit_inline(mut o, s[text.start..text.end], width, "", "", AnsStyle {}, mut ctx, mut sc),
+        .Rule => {
+            ans_write_line_pfx(mut o, mut ctx)
+            o.raw("\x1b[2m")
+            ans_dashes(mut o, std.num.min<u64>(width, DASH_CHUNK))
+            o.raw("\x1b[22m\n")
+        }
+        .Code { text, .. } | .Raw { text } => ans_code(mut o, s[text.start..text.end], mut ctx),
+        .Table { text, layout } => {
+            ans_render_table(mut o, s[text.start..text.end], layout.body, heads[layout.start..layout.end], width, mut sc, mut ctx)
+        }
+        .Quote { .. } | .EndQuote { .. } | .EndList { .. } | .Item { .. } | .EndItem => (),
+    }
+}
+
+/// Restore prefix lengths on container exit instead of rendering nested
+/// blocks into temporary strings. A single bit carries inter-block spacing
+/// across the batches a streaming caller writes.
+priv fn ans_blocks(mut o: Out, events: [Block], s: [u8], heads: [TableColumn], columns: u64, mut first: bool, mut sc: Inlines) {
+    let ctx = ans_ctx_new()
+    let stack: Vec<Prefix> = []
+    let width = columns
+    for event in events {
+        let times = match event { .Quote { count } | .EndQuote { count } | .EndList { count, .. } => count, _ => 1 }
+        for _ in 0..times {
+            if (event is .EndQuote { .. } | .EndItem | .EndList { .. }) {
+                let saved = stack[stack.len() - 1]
+                stack.truncate(stack.len() - 1)
+                if stack.len() < PREFIX_LIMIT {
+                    if !(event is .EndQuote { .. }) {
+                        if ctx.at_first { ans_write_line_pfx(mut o, mut ctx); out_byte(mut o, '\n') }
+                        ctx.cont.truncate(saved.cont)
+                    } else {
+                        if ctx.at_first {
+                            ans_pop_qbar(mut ctx.lead, saved.lead, saved.lead_dim)
+                            ctx.lead_qdim = saved.lead_dim
+                        }
+                        ans_pop_qbar(mut ctx.cont, saved.cont, saved.cont_dim)
+                        ctx.quote_bars -= 1u64
+                    }
+                    ctx.cont_qdim = saved.cont_dim
+                }
+                ctx.in_list = saved.in_list
+                first = saved.first
+                width = saved.width
+                continue
+            }
+            if !(event is .Item { position: .Next, .. }) {
+                if !first && !ctx.in_list { out_byte(mut o, '\n') }
+                first = false
+            }
+            if (event is .Quote { .. } | .Item { .. }) {
+                stack.push(Prefix {
+                    width, first, in_list: ctx.in_list, lead: ctx.lead.len(), cont: ctx.cont.len(),
+                    lead_dim: ctx.lead_qdim, cont_dim: ctx.cont_qdim,
+                })
+                first = true
+                if stack.len() > PREFIX_LIMIT { continue }
+                if event is .Item { kind, task, .. } {
+                    let number: Option<u64> = match kind { .Bullet => .None, .Ordered { start } => .Some(start) }
+                    let step = ans_item(mut ctx, number, task)
+                    width = ans_nest_width(width, step)
+                } else {
+                    if ctx.at_first { ans_push_qbar(mut ctx.lead, mut ctx.lead_qdim) }
+                    ans_push_qbar(mut ctx.cont, mut ctx.cont_qdim)
+                    ctx.quote_bars += 1u64
+                    width = ans_nest_width(width, 4)
+                }
+            } else {
+                ans_leaf(mut o, event, s, heads, width, mut ctx, mut sc)
+            }
+        }
+    }
+}

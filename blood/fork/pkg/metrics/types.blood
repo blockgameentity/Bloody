@@ -1,0 +1,720 @@
+/// Shared types, validation, bucket generators, atomic float helpers, and Prometheus text
+/// formatting primitives for `pkg/metrics`.
+namespace metrics
+
+/// Official Prometheus text exposition format 0.0.4 content type header value.
+pub const CONTENT_TYPE_PROMETHEUS: str = "text/plain; version=0.0.4; charset=utf-8"
+
+/// Official OpenMetrics text exposition format 1.0.0 content type header value.
+pub const CONTENT_TYPE_OPENMETRICS: str = "application/openmetrics-text; version=1.0.0; charset=utf-8"
+
+/// Bitmask (32 - 1) over the cache-line-padded stripes used by standalone/hot counters.
+priv const STRIPE_MASK: u64 = 31u64
+
+/// Number of cache-line-separated shards used by standalone/hot histograms.
+priv const HIST_STRIPES: u64 = 32u64
+priv const HIST_STRIPE_MASK: u64 = 31u64
+
+/// Number of cache-line-padded per-thread reader caches per labeled `*Vec` family.
+priv const VEC_READER_STRIPES: u64 = 64u64
+priv const VEC_READER_MASK: u64 = 63u64
+
+/// Maximum number of series in a labeled `CounterVec` / `FloatCounterVec` that receive striped
+/// storage before switching to compact single-atomic storage to keep high-cardinality memory low.
+priv const VEC_HOT_STRIPED_LIMIT: u64 = 16u64
+
+/// Maximum number of series in a labeled `HistogramVec` that receive striped storage before
+/// switching to compact single-shard storage.
+priv const HIST_HOT_STRIPED_LIMIT: u64 = 8u64
+
+/// Errors returned by metric construction, validation, registration, and updates.
+@derive(std.Eq, Copy)
+pub enum Error {
+    /// Metric name is empty or does not match `[a-zA-Z_:][a-zA-Z0-9_:]*`.
+    InvalidMetricName,
+    /// Label name is empty or does not match `[a-zA-Z_][a-zA-Z0-9_]*`.
+    InvalidLabelName,
+    /// Label name uses a Prometheus-reserved name (`__*` or `le` on histograms).
+    ReservedLabelName,
+    /// Same label name appears more than once on a metric or collides with constant labels.
+    DuplicateLabelName,
+    /// Provided label value count does not match the metric family's declared label names.
+    LabelCountMismatch,
+    /// Metric name (or reserved histogram suffix `_bucket`/`_sum`/`_count`, or counter OpenMetrics `_total` counterpart) is already registered.
+    DuplicateMetric,
+    /// No metric with the requested name is registered.
+    MetricNotFound,
+    /// Histogram bucket bounds are non-finite, non-increasing, or generator arguments are invalid.
+    InvalidBuckets,
+    /// Negative delta passed to a monotonic `FloatCounter`.
+    NegativeCounterDelta,
+    /// NaN delta passed to a monotonic `FloatCounter`.
+    InvalidCounterDelta,
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e {
+            Error.InvalidMetricName => s.push("invalid metric name"),
+            Error.InvalidLabelName => s.push("invalid label name"),
+            Error.ReservedLabelName => s.push("reserved label name"),
+            Error.DuplicateLabelName => s.push("duplicate label name"),
+            Error.LabelCountMismatch => s.push("label count mismatch"),
+            Error.DuplicateMetric => s.push("duplicate metric"),
+            Error.MetricNotFound => s.push("metric not found"),
+            Error.InvalidBuckets => s.push("invalid histogram buckets"),
+            Error.NegativeCounterDelta => s.push("counter delta must be non-negative"),
+            Error.InvalidCounterDelta => s.push("counter delta must not be NaN"),
+        }
+    }
+}
+
+/// Prometheus metric family type.
+@derive(std.Eq, Copy)
+pub enum MetricKind {
+    Counter,
+    Gauge,
+    Histogram,
+}
+
+impl std.Show for MetricKind {
+    fn show(k: Self, mut s: str) {
+        match k {
+            MetricKind.Counter => s.push("counter"),
+            MetricKind.Gauge => s.push("gauge"),
+            MetricKind.Histogram => s.push("histogram"),
+        }
+    }
+}
+
+/// A name/value label pair attached to a metric series or registry.
+@derive(std.Eq, std.Ord, std.Hash)
+pub struct Label {
+    pub name: str,
+    pub value: str,
+}
+
+/// Point-in-time snapshot of a `Histogram`'s cumulative buckets, observation count, and sum.
+///
+/// Invariant: `cumulative_counts.len() == bounds.len()`, `cumulative_counts` is monotonically
+/// non-decreasing, and `cumulative_counts[last] <= count` (with `le="+Inf"` equal to `count`).
+@derive(std.Eq)
+pub struct HistogramSnapshot {
+    pub bounds: Vec<f64>,
+    pub cumulative_counts: Vec<u64>,
+    pub count: u64,
+    pub sum: f64,
+}
+
+/// A single counter or gauge sample produced by [[Registry.gather]].
+@derive(std.Eq)
+pub struct Sample {
+    pub labels: Vec<Label>,
+    pub value: f64,
+}
+
+/// A single histogram series sample produced by [[Registry.gather]].
+@derive(std.Eq)
+pub struct HistogramSample {
+    pub labels: Vec<Label>,
+    pub snapshot: HistogramSnapshot,
+}
+
+/// Structured snapshot of a metric family produced by [[Registry.gather]].
+@derive(std.Eq)
+pub struct MetricFamily {
+    pub name: str,
+    pub help: str,
+    pub kind: MetricKind,
+    pub samples: Vec<Sample>,
+    pub histograms: Vec<HistogramSample>,
+}
+
+/// Returns `true` iff `b` is an ASCII letter, `'_'`, or `':'` (valid metric name start).
+@inline(always)
+priv fn is_metric_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == ':'
+}
+
+/// Returns `true` iff `b` is an ASCII alphanumeric, `'_'`, or `':'` (valid metric name body).
+@inline(always)
+priv fn is_metric_cont(b: u8) -> bool {
+    is_metric_start(b) || (b >= '0' && b <= '9')
+}
+
+/// Returns `true` iff `b` is an ASCII letter or `'_'` (valid label name start).
+@inline(always)
+priv fn is_label_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+/// Returns `true` iff `b` is an ASCII alphanumeric or `'_'` (valid label name body).
+@inline(always)
+priv fn is_label_cont(b: u8) -> bool {
+    is_label_start(b) || (b >= '0' && b <= '9')
+}
+
+/// Returns `true` iff `name` is a valid Prometheus metric name (`[a-zA-Z_:][a-zA-Z0-9_:]*`).
+pub fn is_valid_metric_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 {
+        return false
+    }
+    if !is_metric_start(name.byte(0u64)) {
+        return false
+    }
+    for i in 1u64..n {
+        if !is_metric_cont(name.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` iff `name` is a valid non-reserved Prometheus label name
+/// (`[a-zA-Z_][a-zA-Z0-9_]*` and not starting with `"__"`).
+pub fn is_valid_label_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 {
+        return false
+    }
+    if n >= 2u64 && name.byte(0u64) == '_' && name.byte(1u64) == '_' {
+        return false
+    }
+    if !is_label_start(name.byte(0u64)) {
+        return false
+    }
+    for i in 1u64..n {
+        if !is_label_cont(name.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a Prometheus metric name (`[a-zA-Z_:][a-zA-Z0-9_:]*`).
+pub fn validate_metric_name(name: str) fails { Error } {
+    if !is_valid_metric_name(name) {
+        fail Error.InvalidMetricName
+    }
+}
+
+/// Validates a Prometheus label name, rejecting syntax errors and the reserved `__` prefix.
+pub fn validate_label_name(name: str) fails { Error } {
+    let n: u64 = name.len()
+    if n == 0u64 || !is_label_start(name.byte(0u64)) {
+        fail Error.InvalidLabelName
+    }
+    for i in 1u64..n {
+        if !is_label_cont(name.byte(i)) {
+            fail Error.InvalidLabelName
+        }
+    }
+    if n >= 2u64 && name.byte(0u64) == '_' && name.byte(1u64) == '_' {
+        fail Error.ReservedLabelName
+    }
+}
+
+/// Validates a list of dynamic label names, rejecting invalid names, `__*` reserved names,
+/// duplicates, and `"le"` when `allow_le` is `false` (histograms).
+pub fn validate_label_names(names: [str], allow_le: bool) fails { Error } {
+    for i in 0u64..names.len {
+        let name: str = names[i]
+        validate_label_name(name)?
+        if !allow_le && name == "le" {
+            fail Error.ReservedLabelName
+        }
+        for j in 0u64..i {
+            if names[j] == name {
+                fail Error.DuplicateLabelName
+            }
+        }
+    }
+}
+
+/// Validates constant labels and returns a cloned list sorted by label name.
+priv fn validate_and_sort_const_labels(labels: [Label], allow_le: bool) -> Vec<Label> fails { Error } {
+    let out: Vec<Label> = Vec.with_capacity(labels.len)
+    for i in 0u64..labels.len {
+        let lbl: Label = labels[i]
+        validate_label_name(lbl.name)?
+        if !allow_le && lbl.name == "le" {
+            fail Error.ReservedLabelName
+        }
+        out.push(Label { name: lbl.name.clone(), value: lbl.value.clone() })
+    }
+    out.sort_by_key(|l: Label| -> str { l.name.clone() })
+    for i in 1u64..out.len() {
+        if out[i - 1u64].name == out[i].name {
+            fail Error.DuplicateLabelName
+        }
+    }
+    out
+}
+
+/// Default Prometheus histogram bucket boundaries (seconds):
+/// `[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]`.
+pub fn default_buckets() -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(11u64)
+    out.push(0.005)
+    out.push(0.01)
+    out.push(0.025)
+    out.push(0.05)
+    out.push(0.1)
+    out.push(0.25)
+    out.push(0.5)
+    out.push(1.0)
+    out.push(2.5)
+    out.push(5.0)
+    out.push(10.0)
+    out
+}
+
+/// Validates finite, strictly increasing histogram bucket upper bounds.
+priv fn validate_buckets(buckets: [f64]) fails { Error } {
+    for i in 0u64..buckets.len {
+        let b: f64 = buckets[i]
+        if !b.is_finite() {
+            fail Error.InvalidBuckets
+        }
+        if i > 0u64 && !(b > buckets[i - 1u64]) {
+            fail Error.InvalidBuckets
+        }
+    }
+}
+
+/// Maximum number of bucket bounds a generator will produce in one call.
+priv const MAX_GENERATED_BUCKETS: u64 = 65_536u64
+
+/// Creates `count` linearly spaced bucket bounds starting at `start` with step `width`.
+/// Rejects `count == 0`, `count > 65_536`, non-finite inputs, non-positive `width`, and
+/// overflowing or non-strictly-increasing steps with `Error.InvalidBuckets` without allocating.
+pub fn linear_buckets(start: f64, width: f64, count: u64) -> Vec<f64> fails { Error } {
+    if count == 0u64
+        || count > MAX_GENERATED_BUCKETS
+        || !start.is_finite()
+        || !width.is_finite()
+        || !(width > 0.0)
+    {
+        fail Error.InvalidBuckets
+    }
+    let prev: f64 = start
+    for i in 1u64..count {
+        let cur: f64 = start + width * i.to_f64()
+        if !cur.is_finite() || !(cur > prev) {
+            fail Error.InvalidBuckets
+        }
+        prev = cur
+    }
+    let out: Vec<f64> = Vec.with_capacity(count)
+    out.push(start)
+    for i in 1u64..count {
+        out.push(start + width * i.to_f64())
+    }
+    out
+}
+
+/// Creates `count` exponentially spaced bucket bounds starting at `start` (`> 0`) multiplied by
+/// `factor` (`> 1`) at each step. Rejects `count == 0`, `count > 65_536`, non-finite inputs,
+/// non-positive `start`, `factor <= 1`, and overflowing or non-strictly-increasing steps with
+/// `Error.InvalidBuckets` without allocating.
+pub fn exponential_buckets(start: f64, factor: f64, count: u64) -> Vec<f64> fails { Error } {
+    if count == 0u64
+        || count > MAX_GENERATED_BUCKETS
+        || !start.is_finite()
+        || !factor.is_finite()
+        || !(start > 0.0)
+        || !(factor > 1.0)
+    {
+        fail Error.InvalidBuckets
+    }
+    let prev: f64 = start
+    for _ in 1u64..count {
+        let cur: f64 = prev * factor
+        if !cur.is_finite() || !(cur > prev) {
+            fail Error.InvalidBuckets
+        }
+        prev = cur
+    }
+    let out: Vec<f64> = Vec.with_capacity(count)
+    let cur: f64 = start
+    out.push(cur)
+    for _ in 1u64..count {
+        cur = cur * factor
+        out.push(cur)
+    }
+    out
+}
+
+/// Creates `count` exponentially spaced bucket bounds spanning `[min, max]` (`min > 0`).
+/// When `count == 1`, returns `[min]` (requiring `max >= min`); when `count > 1`, requires
+/// `max > min` and ensures `out[0] == min` and `out[count - 1] == max`.
+/// Rejects `count == 0`, `count > 65_536`, non-finite inputs, non-positive `min`, and
+/// overflowing or indistinguishable adjacent steps with `Error.InvalidBuckets` without allocating.
+pub fn exponential_buckets_range(min: f64, max: f64, count: u64) -> Vec<f64> fails { Error } {
+    if count == 0u64 || count > MAX_GENERATED_BUCKETS || !min.is_finite() || !max.is_finite() || !(min > 0.0) {
+        fail Error.InvalidBuckets
+    }
+    if count == 1u64 {
+        if max < min {
+            fail Error.InvalidBuckets
+        }
+        let one: Vec<f64> = Vec.with_capacity(1u64)
+        one.push(min)
+        return one
+    }
+    if !(max > min) {
+        fail Error.InvalidBuckets
+    }
+    if count == 2u64 {
+        let out: Vec<f64> = Vec.with_capacity(2u64)
+        out.push(min)
+        out.push(max)
+        return out
+    }
+    if max.to_bits() - min.to_bits() < count - 1u64 {
+        fail Error.InvalidBuckets
+    }
+    // Use log1p/expm1 when `max <= 2 * min` (exact and overflow-free by Sterbenz's lemma) so
+    // close endpoints do not collapse when their logs round together. Keep plain log-space for
+    // wider ranges (e.g. 1e-200..1e200) so `max / min` never overflows.
+    let close: bool = max - min <= min
+    let ln_min: f64 = if close { 0.0 } else { min.ln() }
+    let ln_ratio: f64 = if close { ((max - min) / min).log1p() } else { max.ln() - ln_min }
+    if !ln_ratio.is_finite() || !(ln_ratio > 0.0) {
+        fail Error.InvalidBuckets
+    }
+    let steps: f64 = (count - 1u64).to_f64()
+    let prev: f64 = min
+    for i in 1u64..(count - 1u64) {
+        let t: f64 = i.to_f64() / steps
+        let v: f64 = if close {
+            std.f64.fma(min, (ln_ratio * t).expm1(), min)
+        } else {
+            (ln_min + ln_ratio * t).exp()
+        }
+        if !v.is_finite() || !(v > prev) {
+            fail Error.InvalidBuckets
+        }
+        prev = v
+    }
+    if !(max > prev) {
+        fail Error.InvalidBuckets
+    }
+    let out: Vec<f64> = Vec.with_capacity(count)
+    out.push(min)
+    for i in 1u64..(count - 1u64) {
+        let t: f64 = i.to_f64() / steps
+        let v: f64 = if close {
+            std.f64.fma(min, (ln_ratio * t).expm1(), min)
+        } else {
+            (ln_min + ln_ratio * t).exp()
+        }
+        out.push(v)
+    }
+    out.push(max)
+    out
+}
+
+/// Maps the current thread ID into `0..=mask` without multiplies.
+/// Pointer-based TLS thread IDs (`>= 65536`, e.g. 640–704B `RtTls` structs or 4KiB+ `pthread_t`
+/// blocks) fold `(tid >> 9) + (tid >> 12) + (tid >> 16)`, giving monotonic zero-collision
+/// dispersion across consecutive worker threads; small integer TIDs (Windows/VM) fold
+/// `tid + (tid >> 2)`.
+@inline(always)
+@overflow(wrap)
+priv fn dense_stripe(mask: u64) -> u64 {
+    let tid: u64 = std.perf.thread_id()
+    let mixed: u64 = if tid >= 65536u64 {
+        (tid >> 9u64) + (tid >> 12u64) + (tid >> 16u64)
+    } else {
+        tid + (tid >> 2u64)
+    }
+    mixed & mask
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn stripe_index() -> u64 {
+    dense_stripe(STRIPE_MASK)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hist_stripe_index() -> u64 {
+    dense_stripe(HIST_STRIPE_MASK)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn reader_stripe_index() -> u64 {
+    dense_stripe(VEC_READER_MASK)
+}
+
+/// Atomically adds `delta` to an `f64` stored as IEEE-754 bits inside `cell` (`Relaxed`).
+@inline
+priv fn atomic_f64_add(cell: std.sync.Atomic<u64>, delta: f64) {
+    let cur: u64 = std.sync.Atomic.load<u64>(cell, std.sync.Ordering.Relaxed)
+    loop (old_bits: u64 = cur) {
+        let next_bits: u64 = (std.f64.from_bits(old_bits) + delta).to_bits()
+        let (actual, ok): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
+            cell,
+            old_bits,
+            next_bits,
+            std.sync.Ordering.Relaxed,
+            std.sync.Ordering.Relaxed,
+        )
+        if ok {
+            break
+        }
+        continue(actual)
+    }
+}
+
+/// Atomically adds `delta` to an `f64` stored in `cell` with `Release` ordering on success so
+/// prior bucket increments happen-before a concurrent `Acquire` load of `sum` (guaranteeing
+/// snapshots never observe `count == 0 && sum != 0`).
+@inline
+priv fn atomic_f64_add_release(cell: std.sync.Atomic<u64>, delta: f64) {
+    let cur: u64 = std.sync.Atomic.load<u64>(cell, std.sync.Ordering.Relaxed)
+    loop (old_bits: u64 = cur) {
+        let next_bits: u64 = (std.f64.from_bits(old_bits) + delta).to_bits()
+        let (actual, ok): (u64, bool) = std.sync.Atomic.compare_exchange<u64>(
+            cell,
+            old_bits,
+            next_bits,
+            std.sync.Ordering.Release,
+            std.sync.Ordering.Relaxed,
+        )
+        if ok {
+            break
+        }
+        continue(actual)
+    }
+}
+
+/// Inline equality fast path for short label strings (`<= 8` bytes avoids out-of-line `memcmp`).
+@inline(always)
+priv fn str_eq_fast(a: str, b: str) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    if n <= 8u64 {
+        for i in 0u64..n {
+            if a.byte(i) != b.byte(i) {
+                return false
+            }
+        }
+        return true
+    }
+    a == b
+}
+
+/// Inline hash for short label strings (`<= 8` bytes avoids out-of-line `std.hash_bytes` call).
+@inline(always)
+@overflow(wrap)
+priv fn hash_str_fast(s: str) -> u64 {
+    let n: u64 = s.len()
+    if n <= 8u64 {
+        let acc: u64 = 0xcbf29ce484222325u64 ^ n
+        for i in 0u64..n {
+            acc = (acc ^ s.byte(i).to_u64()).wrapping_mul(0x100000001b3u64)
+        }
+        return acc
+    }
+    std.Hash.hash(s)
+}
+
+/// Hashes a label value slice deterministically with full 64-bit avalanche (both low bucket bits
+/// and high 32-bit tag bits), including per-element lengths to prevent boundary collisions across
+/// arbitrary UTF-8 (including NUL bytes).
+@inline(always)
+@overflow(wrap)
+priv fn hash_label_slice(vals: [str]) -> u64 {
+    let n: u64 = vals.len
+    let h: u64 = 0xcbf29ce484222325u64
+    if n == 2u64 {
+        let s0: str = vals[0]
+        h = (h ^ hash_str_fast(s0) ^ s0.len().wrapping_mul(0x9e3779b97f4a7c15u64)).wrapping_mul(0x100000001b3u64)
+        let s1: str = vals[1]
+        h = (h ^ hash_str_fast(s1) ^ s1.len().wrapping_mul(0x9e3779b97f4a7c15u64)).wrapping_mul(0x100000001b3u64)
+    } else if n == 1u64 {
+        let s0: str = vals[0]
+        h = (h ^ hash_str_fast(s0) ^ s0.len().wrapping_mul(0x9e3779b97f4a7c15u64)).wrapping_mul(0x100000001b3u64)
+    } else {
+        for i in 0u64..n {
+            let s: str = vals[i]
+            let sh: u64 = hash_str_fast(s)
+            h = (h ^ sh ^ s.len().wrapping_mul(0x9e3779b97f4a7c15u64)).wrapping_mul(0x100000001b3u64)
+        }
+    }
+    h = h.wrapping_mul(0xd134_2543_de82_ef95u64)
+    h ^ (h >> 33u64)
+}
+
+@inline(always)
+priv fn label_slice_eq(a: [str], b: [str]) -> bool {
+    let n: u64 = a.len
+    if n != b.len {
+        return false
+    }
+    if n == 2u64 {
+        return str_eq_fast(a[0], b[0]) && str_eq_fast(a[1], b[1])
+    }
+    if n == 1u64 {
+        return str_eq_fast(a[0], b[0])
+    }
+    for i in 0u64..n {
+        if !str_eq_fast(a[i], b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn clone_str_slice(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len)
+    for i in 0u64..xs.len {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+/// Appends `text` escaped for a metric string (`\` -> `\\`, `\n` -> `\n`, and `"` -> `\"` when `escape_quotes` is set).
+priv fn push_escaped(mut out: std.text.Builder, text: str, escape_quotes: bool) {
+    let n: u64 = text.len()
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        let b: u8 = text.byte(i)
+        if b == '\\' || b == '\n' || (escape_quotes && b == '"') {
+            if i > start {
+                out.push_str_range(text, start, i - start)
+            }
+            if b == '\\' {
+                out.push_str("\\\\")
+            } else if b == '"' {
+                out.push_str("\\\"")
+            } else {
+                out.push_str("\\n")
+            }
+            start = i + 1u64
+        }
+    }
+    if start < n {
+        out.push_str_range(text, start, n - start)
+    }
+}
+
+/// Appends `help` escaped for a Prometheus `# HELP` line (`\` -> `\\`, `\n` -> `\n`).
+priv fn push_escaped_help(mut out: std.text.Builder, help: str) {
+    push_escaped(mut out, help, false)
+}
+
+/// Appends `help` escaped for an OpenMetrics 1.0.0 `# HELP` line (`\` -> `\\`, `"` -> `\"`, `\n` -> `\n`).
+priv fn push_escaped_openmetrics_help(mut out: std.text.Builder, help: str) {
+    push_escaped(mut out, help, true)
+}
+
+/// Appends `val` escaped for a Prometheus label value (`\` -> `\\`, `"` -> `\"`, `\n` -> `\n`).
+priv fn push_escaped_label_value(mut out: std.text.Builder, val: str) {
+    push_escaped(mut out, val, true)
+}
+
+/// Appends one `name="value"` label pair, prefixed with `,` when `index > 0`.
+priv fn push_label_pair(mut out: std.text.Builder, index: u64, name: str, value: str) {
+    if index > 0u64 {
+        out.push_byte(',')
+    }
+    out.push_str(name)
+    out.push_str("=\"")
+    push_escaped_label_value(mut out, value)
+    out.push_byte('"')
+}
+
+/// Returns the rendered labels, using inline SSO storage (zero retained heap allocation) when they fit in 23 bytes.
+priv fn finish_rendered_labels(move out: std.text.Builder) -> str {
+    if out.len() <= 23u64 {
+        out.to_str()
+    } else {
+        out.finish()
+    }
+}
+
+/// Formats `Label` pairs into `k1="v1",k2="v2"` (without surrounding braces).
+/// Uses inline SSO storage (zero retained heap allocation) when the rendered string fits in 23 bytes.
+priv fn render_const_labels(labels: [Label]) -> str {
+    if labels.len == 0u64 {
+        return ""
+    }
+    let est: u64 = 0u64
+    for i in 0u64..labels.len {
+        est += labels[i].name.len() + labels[i].value.len() + 4u64
+    }
+    let out: std.text.Builder = std.text.Builder.with_capacity(est)
+    for i in 0u64..labels.len {
+        push_label_pair(mut out, i, labels[i].name, labels[i].value)
+    }
+    finish_rendered_labels(move out)
+}
+
+/// Formats parallel `names` and `values` into `k1="v1",k2="v2"` (without surrounding braces).
+/// Uses inline SSO storage (zero retained heap allocation) when the rendered string fits in 23 bytes.
+priv fn render_label_values(names: [str], values: [str]) -> str {
+    if names.len == 0u64 {
+        return ""
+    }
+    let est: u64 = 0u64
+    for i in 0u64..names.len {
+        est += names[i].len() + values[i].len() + 4u64
+    }
+    let out: std.text.Builder = std.text.Builder.with_capacity(est)
+    for i in 0u64..names.len {
+        push_label_pair(mut out, i, names[i], values[i])
+    }
+    finish_rendered_labels(move out)
+}
+
+/// Appends `x` in Prometheus text exposition 0.0.4 float format (`+Inf`, `-Inf`, `NaN`, or
+/// shortest round-trip decimal without redundant trailing `.0`).
+@inline
+priv fn push_prom_f64(mut out: std.text.Builder, x: f64) {
+    if x.is_nan() {
+        out.push_str("NaN")
+        return
+    }
+    if x.is_infinite() {
+        if x < 0.0 {
+            out.push_str("-Inf")
+        } else {
+            out.push_str("+Inf")
+        }
+        return
+    }
+    let bits: u64 = x.to_bits()
+    if bits == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    if bits == 0x8000_0000_0000_0000u64 {
+        out.push_str("-0")
+        return
+    }
+    if x >= -9007199254740992.0 && x <= 9007199254740992.0 {
+        let iv: i64 = x.to_i64()
+        if iv.to_f64() == x {
+            out.push_i64(iv)
+            return
+        }
+    }
+    let tmp: str = ""
+    tmp.push_f64_shortest_compact(x)
+    out.push_str(tmp)
+}
+
+/// Formats a single `f64` bound into its Prometheus string representation.
+priv fn fmt_prom_f64(x: f64) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(24u64)
+    push_prom_f64(mut b, x)
+    b.finish()
+}

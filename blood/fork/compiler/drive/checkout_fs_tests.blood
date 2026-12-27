@@ -1,0 +1,684 @@
+namespace blood.drive;
+
+priv enum CheckoutReplaceOutcome {
+    Published {
+        sync_errno: Option<i32>
+        close_errno: Option<i32>
+        id: std.sys.FileId
+    }
+    Stale
+    Failed { why: str }
+    RenameUncertain { why: str, id: std.sys.FileId }
+}
+
+priv fn checkout_replace_at_hooked(
+    w: CheckedCheckoutWriter,
+    parent: std.os.DirFd,
+    base: str,
+    orig: CheckedCheckoutFile,
+    replacement: str,
+) -> CheckoutReplaceOutcome needs { std.os.Libc, std.sys.Fs, CheckoutStageHook } {
+    match move checkout_replace_at_pinned(w, parent, base, orig, replacement) {
+        .Published { sync_errno, id, pin } => {
+            let close_errno = checkout_close_pin(move pin)
+            .Published { sync_errno, close_errno, id }
+        }
+        .RenameUncertain { why, id, pin } => {
+            std.os.close_quiet(move pin)
+            .RenameUncertain { why, id }
+        }
+        .Stale => .Stale
+        .Failed { why } => .Failed { why }
+    }
+}
+
+priv fn checkout_replace_at(
+    w: CheckedCheckoutWriter,
+    parent: std.os.DirFd,
+    base: str,
+    orig: CheckedCheckoutFile,
+    replacement: str,
+) -> CheckoutReplaceOutcome needs { std.os.Libc, std.sys.Fs } {
+    provide { NoCheckoutStageHook } {
+        checkout_replace_at_hooked(w, parent, base, orig, replacement)
+    }
+}
+
+priv fn checkout_fs_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn checkout_fs_chmod(path: str, mode: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, std.os.O_RDONLY, 0u32)?
+    defer { std.os.close_quiet(move fd) }
+    std.os.fchmod(fd.borrow().raw_fd(), mode)?
+}
+
+priv fn checkout_fs_put_mode(path: str, text: str, mode: u32) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    checkout_fs_put(path, text)?
+    checkout_fs_chmod(path, mode)?
+}
+
+priv fn checkout_fs_read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path)?
+    std.bytes.to_str(bytes.view_of())?
+}
+
+priv fn checkout_fs_temp_count(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0u64
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.contains(".blood-test.") { n = n + 1u64 }
+    }
+    n
+}
+
+priv fn checkout_fs_expect_err(move r: Result<CheckedCheckoutFile, CheckoutOpenError>, want: str) fails { std.sys.IoError } {
+    match move r {
+        Result.Err(err) => {
+            let why = checkout_open_error_message(move err)
+            if why != want { fail std.sys.io(std.sys.IoKind.Invalid, "expected: ${want}, got: ${why}") }
+        }
+        Result.Ok(_) => { fail std.sys.io(std.sys.IoKind.Invalid, "expected: ${want}, got Ok") }
+    }
+}
+
+priv fn checkout_fs_expect_parent_err(move r: Result<std.os.DirFd, CheckoutOpenError>, want: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    match move r {
+        Result.Err(err) => {
+            let why = checkout_open_error_message(move err)
+            if why != want { fail std.sys.io(std.sys.IoKind.Invalid, "expected: ${want}, got: ${why}") }
+        }
+        Result.Ok(fd) => { std.os.DirFd.close_quiet(move fd); fail std.sys.io(std.sys.IoKind.Invalid, "expected: ${want}, got Ok") }
+    }
+}
+
+priv fn checkout_fs_expect_parent_err_either(move r: Result<std.os.DirFd, CheckoutOpenError>, a: str, b: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    match move r {
+        Result.Err(err) => {
+            let why = checkout_open_error_message(move err)
+            if why != a && why != b { fail std.sys.io(std.sys.IoKind.Invalid, "expected: ${a} or ${b}, got: ${why}") }
+        }
+        Result.Ok(fd) => { std.os.DirFd.close_quiet(move fd); fail std.sys.io(std.sys.IoKind.Invalid, "expected: ${a} or ${b}, got Ok") }
+    }
+}
+
+test "checkout_fs ws_read_regular returns exact bytes and classifies missing, symlink and directory" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "b2-checkout-fs-ws-read")?
+        defer { std.os.remove_all(dir) ?? () }
+        checkout_fs_put("$dir/empty.txt", "")?
+        checkout_fs_put("$dir/real.txt", "hello\n")?
+        std.os.symlink("$dir/real.txt", "$dir/link.txt")?
+        std.sys.Fs.make_dir_all("$dir/subdir")?
+        match ws_read_regular("$dir/empty.txt") {
+            WsRead.Bytes { bytes } => assert bytes.len() == 0u64
+            _ => assert false
+        }
+        match ws_read_regular("$dir/real.txt") {
+            WsRead.Bytes { bytes } => assert std.bytes.to_str(bytes.view_of())? == "hello\n"
+            _ => assert false
+        }
+        assert ws_read_regular("$dir/missing.txt") is WsRead.Missing
+        assert ws_read_regular("$dir/link.txt") is WsRead.Symlink
+        assert ws_read_regular("$dir/subdir") is WsRead.Special
+    }
+}
+
+test "checkout_fs CheckedCheckoutWriter preserves permission bits and leaves no temp files" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "b2-checkout-fs-mode")?
+        defer { std.os.remove_all(dir) ?? () }
+        let cases: Vec<str> = ["a.txt", "b.txt"]
+        let modes: Vec<u32> = [384u32, 488u32]
+        checkout_fs_put_mode("$dir/a.txt", "old-a", 384u32)?
+        checkout_fs_put_mode("$dir/b.txt", "old-b", 488u32)?
+        let parts = "a.txt".split("/")
+        let parent = match checkout_open_parent(dir, parts.view_of()) {
+            Result.Ok(fd) => move fd
+            Result.Err(_) => { assert false; return }
+        }
+        defer { std.os.DirFd.close_quiet(move parent) }
+        for i in 0u64..2u64 {
+            let base = cases[i]
+            let orig = match checkout_read_at(parent, base, Option<u64>.None, .Writable) {
+                Result.Ok(f) => f
+                Result.Err(_) => { assert false; continue }
+            }
+            let new_text = if i == 0u64 { "new-a" } else { "new-b" }
+            let writer = CheckedCheckoutWriter { temp_prefix: ".blood-test" }
+            match checkout_replace_at(writer, parent, base, orig, new_text) {
+                CheckoutReplaceOutcome.Published { .. } => ()
+                CheckoutReplaceOutcome.Stale => assert false
+                .Failed { .. } | .RenameUncertain { .. } => assert false
+            }
+            let full = "$dir/${cases[i]}"
+            assert checkout_fs_read_text(full)? == new_text
+            let st = std.sys.Fs.stat(full)?
+            assert (st.mode & 511u16).to_u32() == modes[i]
+        }
+        assert checkout_fs_temp_count(dir)? == 0u64
+    }
+}
+
+test "checkout_fs CheckedCheckoutWriter refuses unsafe, read-only and oversized shapes" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "b2-checkout-fs-refuse")?
+        defer { std.os.remove_all(dir) ?? () }
+        checkout_fs_put("$dir/real.txt", "real")?
+        checkout_fs_put("$dir/big.txt", "12345")?
+        std.os.symlink("$dir/real.txt", "$dir/link.txt")?
+        std.sys.Fs.make_dir_all("$dir/adir")?
+        std.sys.Fs.make_dir_all("$dir/real_dir")?
+        checkout_fs_put("$dir/real_dir/inside.txt", "inside")?
+        std.os.symlink("$dir/real_dir", "$dir/link_dir")?
+        checkout_fs_put_mode("$dir/ro.txt", "ro", 292u32)?
+        defer { checkout_fs_chmod("$dir/ro.txt", 420u32) ?? () }
+        let parts = "ro.txt".split("/")
+        let parent = match checkout_open_parent(dir, parts.view_of()) {
+            Result.Ok(fd) => move fd
+            Result.Err(_) => { assert false; return }
+        }
+        defer { std.os.DirFd.close_quiet(move parent) }
+        checkout_fs_expect_err(checkout_read_at(parent, "ro.txt", Option<u64>.None, .Writable), "refused to write (not a writable regular file)")?
+        checkout_fs_expect_err(checkout_read_at(parent, "link.txt", Option<u64>.None, .Writable), "refused to write (is a symbolic link)")?
+        checkout_fs_expect_err(checkout_read_at(parent, "adir", Option<u64>.None, .Writable), "refused to write (is not a regular file)")?
+        checkout_fs_expect_err(checkout_read_at(parent, "missing.txt", Option<u64>.None, .Writable), "file not found")?
+        checkout_fs_expect_err(checkout_read_at(parent, "big.txt", Option<u64>.Some(4u64), .Writable), "is larger than 4 bytes")?
+        checkout_fs_expect_err(checkout_read_at(parent, "", Option<u64>.None, .Writable), "refused to write (invalid file name)")?
+        checkout_fs_expect_err(checkout_read_at(parent, ".", Option<u64>.None, .Writable), "refused to write (invalid file name)")?
+        checkout_fs_expect_err(checkout_read_at(parent, "..", Option<u64>.None, .Writable), "refused to write (invalid file name)")?
+        checkout_fs_expect_err(checkout_read_at(parent, "a/b", Option<u64>.None, .Writable), "refused to write (invalid file name)")?
+        checkout_fs_expect_err(checkout_read_at(parent, "a\\b", Option<u64>.None, .Writable), "refused to write (invalid file name)")?
+        let nul_base = "a\0b"
+        checkout_fs_expect_err(checkout_read_at(parent, nul_base, Option<u64>.None, .Writable), "refused to write (invalid file name)")?
+        checkout_fs_put("$dir/empty.txt", "")?
+        checkout_fs_put("$dir/one.txt", "x")?
+        match checkout_read_at(parent, "empty.txt", Option<u64>.Some(0u64), .Writable) {
+            Result.Ok(f) => assert f.text == ""
+            Result.Err(_) => assert false
+        }
+        checkout_fs_expect_err(checkout_read_at(parent, "one.txt", Option<u64>.Some(0u64), .Writable), "is larger than 0 bytes")?
+        let empty_parts: Vec<str> = []
+        checkout_fs_expect_parent_err(checkout_open_parent(dir, empty_parts.view_of()), "empty path")?
+        let bad_up: Vec<str> = ["..", "outside.txt"]
+        checkout_fs_expect_parent_err(checkout_open_parent(dir, bad_up.view_of()), "refused to write (invalid path segment)")?
+        let bad_abs: Vec<str> = ["/etc", "passwd"]
+        checkout_fs_expect_parent_err(checkout_open_parent(dir, bad_abs.view_of()), "refused to write (invalid path segment)")?
+        let bad_link: Vec<str> = ["link/sub", "file.txt"]
+        checkout_fs_expect_parent_err(checkout_open_parent(dir, bad_link.view_of()), "refused to write (invalid path segment)")?
+        let bad_empty_seg: Vec<str> = ["", "a"]
+        checkout_fs_expect_parent_err(checkout_open_parent(dir, bad_empty_seg.view_of()), "refused to write (invalid path segment)")?
+        let bad_empty_only: Vec<str> = [""]
+        checkout_fs_expect_parent_err(checkout_open_parent(dir, bad_empty_only.view_of()), "refused to write (invalid path segment)")?
+        let bad_dotdot: Vec<str> = [".."]
+        checkout_fs_expect_parent_err(checkout_open_parent(dir, bad_dotdot.view_of()), "refused to write (invalid path segment)")?
+        let bad_nul_seg: Vec<str> = ["a\0b", "c"]
+        checkout_fs_expect_parent_err(checkout_open_parent(dir, bad_nul_seg.view_of()), "refused to write (invalid path segment)")?
+        let link_parts = "link_dir/inside.txt".split("/")
+        // POSIX allows openat(..., O_DIRECTORY | O_NOFOLLOW) on a symlink directory to return either
+        // ELOOP (Darwin/BSD) or ENOTDIR (Linux, per std/os/fd.blood:1171).
+        checkout_fs_expect_parent_err_either(checkout_open_parent(dir, link_parts.view_of()), "refused to write (has a symbolic link ancestor)", "refused to write (has a non-directory ancestor)")?
+        let non_dir_parts = "real.txt/inside.txt".split("/")
+        checkout_fs_expect_parent_err(checkout_open_parent(dir, non_dir_parts.view_of()), "refused to write (has a non-directory ancestor)")?
+        let orig_refuse = match checkout_read_at(parent, "real.txt", Option<u64>.None, .Writable) {
+            Result.Ok(f) => f
+            Result.Err(_) => { assert false; return }
+        }
+        let bad_base_writer = CheckedCheckoutWriter { temp_prefix: ".blood-test" }
+        match checkout_replace_at(bad_base_writer, parent, nul_base, orig_refuse, "written") {
+            CheckoutReplaceOutcome.Failed { why } => assert why == "refused to write (invalid file name)"
+            CheckoutReplaceOutcome.Published { .. } => assert false
+            .Stale | .RenameUncertain { .. } => assert false
+        }
+        let bad_prefixes: Vec<str> = ["", ".", "..", "../p", "/tmp/p", "a/b", "a\\b", "a\0b"]
+        for i in 0u64..bad_prefixes.len() {
+            let bad_writer = CheckedCheckoutWriter { temp_prefix: bad_prefixes[i].clone() }
+            match checkout_replace_at(bad_writer, parent, "real.txt", orig_refuse, "written") {
+                CheckoutReplaceOutcome.Failed { why } => assert why == "refused to write (invalid temp prefix)"
+                CheckoutReplaceOutcome.Published { .. } => assert false
+                .Stale | .RenameUncertain { .. } => assert false
+            }
+        }
+        assert checkout_fs_read_text("$dir/real.txt")? == "real"
+        assert checkout_fs_read_text("$dir/real_dir/inside.txt")? == "inside"
+    }
+}
+
+test "checkout_fs CheckedCheckoutWriter max_bytes handles empty and exact-chunk boundaries" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "b2-checkout-fs-boundary")?
+        defer { std.os.remove_all(dir) ?? () }
+        checkout_fs_put("$dir/empty.txt", "")?
+        checkout_fs_put("$dir/c8192.txt", std.text.repeat("a", 8192u64))?
+        checkout_fs_put("$dir/c8193.txt", std.text.repeat("b", 8193u64))?
+        let parts = "empty.txt".split("/")
+        let parent = match checkout_open_parent(dir, parts.view_of()) {
+            Result.Ok(fd) => move fd
+            Result.Err(_) => { assert false; return }
+        }
+        defer { std.os.DirFd.close_quiet(move parent) }
+        match checkout_read_at(parent, "empty.txt", Option<u64>.Some(0u64), .Writable) {
+            Result.Ok(f) => assert f.text == ""
+            Result.Err(_) => assert false
+        }
+        match checkout_read_at(parent, "c8192.txt", Option<u64>.Some(8192u64), .Writable) {
+            Result.Ok(f) => assert f.text.len == 8192u64
+            Result.Err(_) => assert false
+        }
+        match checkout_read_at(parent, "c8192.txt", Option<u64>.Some(8193u64), .Writable) {
+            Result.Ok(f) => assert f.text.len == 8192u64
+            Result.Err(_) => assert false
+        }
+        checkout_fs_expect_err(checkout_read_at(parent, "c8192.txt", Option<u64>.Some(8191u64), .Writable), "is larger than 8191 bytes")?
+        match checkout_read_at(parent, "c8193.txt", Option<u64>.Some(8193u64), .Writable) {
+            Result.Ok(f) => assert f.text.len == 8193u64
+            Result.Err(_) => assert false
+        }
+        checkout_fs_expect_err(checkout_read_at(parent, "c8193.txt", Option<u64>.Some(8192u64), .Writable), "is larger than 8192 bytes")?
+        match checkout_read_at(parent, "c8193.txt", Option<u64>.None, .Writable) {
+            Result.Ok(f) => assert f.text.len == 8193u64
+            Result.Err(_) => assert false
+        }
+    }
+}
+
+test "checkout_fs CheckedCheckoutWriter reports stale and refuses swapped symlink targets" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "b2-checkout-fs-stale")?
+        defer { std.os.remove_all(dir) ?? () }
+        let parts = "file.txt".split("/")
+        let parent = match checkout_open_parent(dir, parts.view_of()) {
+            Result.Ok(fd) => move fd
+            Result.Err(_) => { assert false; return }
+        }
+        defer { std.os.DirFd.close_quiet(move parent) }
+
+        // Replaced by a new inode of the same length between read and replace.
+        checkout_fs_put("$dir/file.txt", "before")?
+        let pin_fd = std.os.open("$dir/file.txt", std.os.O_RDONLY, 0u32)?
+        defer { std.os.close_quiet(move pin_fd) }
+        let pin_st = std.sys.stat_meta(pin_fd.borrow().fstat()?)
+        let orig_new_inode = match checkout_read_at(parent, "file.txt", Option<u64>.None, .Writable) {
+            Result.Ok(f) => f
+            Result.Err(_) => { assert false; return }
+        }
+        checkout_fs_put("$dir/file.txt", "after!")?
+        let replaced_st = std.sys.stat_meta(parent.fstatat("file.txt", std.os.AT_SYMLINK_NOFOLLOW)?)
+        assert replaced_st.inode != pin_st.inode || replaced_st.inode_hi != pin_st.inode_hi
+        let writer = CheckedCheckoutWriter { temp_prefix: ".blood-test" }
+        match checkout_replace_at(writer, parent, "file.txt", orig_new_inode, "written") {
+            CheckoutReplaceOutcome.Stale => ()
+            CheckoutReplaceOutcome.Published { .. } => assert false
+            .Failed { .. } | .RenameUncertain { .. } => assert false
+        }
+        assert checkout_fs_read_text("$dir/file.txt")? == "after!"
+        assert checkout_fs_temp_count(dir)? == 0u64
+
+        // Modified in place with a different size between read and replace.
+        checkout_fs_put("$dir/inplace.txt", "short")?
+        let orig_inplace = match checkout_read_at(parent, "inplace.txt", Option<u64>.None, .Writable) {
+            Result.Ok(f) => f
+            Result.Err(_) => { assert false; return }
+        }
+        {
+            let wfd = std.os.open("$dir/inplace.txt", std.os.O_WRONLY | std.os.O_TRUNC, 0u32)?
+            defer { std.os.close_quiet(move wfd) }
+            std.os.write_all(wfd, std.bytes.of_str("much longer content").view_of())?
+        }
+        let writer = CheckedCheckoutWriter { temp_prefix: ".blood-test" }
+        match checkout_replace_at(writer, parent, "inplace.txt", orig_inplace, "written") {
+            CheckoutReplaceOutcome.Stale => ()
+            CheckoutReplaceOutcome.Published { .. } => assert false
+            .Failed { .. } | .RenameUncertain { .. } => assert false
+        }
+        assert checkout_fs_read_text("$dir/inplace.txt")? == "much longer content"
+        assert checkout_fs_temp_count(dir)? == 0u64
+
+        // Swapped for a symlink between read and replace: refused, symlink and target untouched.
+        checkout_fs_put("$dir/swapped.txt", "original")?
+        checkout_fs_put("$dir/target.txt", "target-data")?
+        let orig_swapped = match checkout_read_at(parent, "swapped.txt", Option<u64>.None, .Writable) {
+            Result.Ok(f) => f
+            Result.Err(_) => { assert false; return }
+        }
+        std.os.unlink("$dir/swapped.txt")?
+        std.os.symlink("$dir/target.txt", "$dir/swapped.txt")?
+        let writer = CheckedCheckoutWriter { temp_prefix: ".blood-test" }
+        match checkout_replace_at(writer, parent, "swapped.txt", orig_swapped, "written") {
+            CheckoutReplaceOutcome.Failed { why } => assert why == "refused to write (is not a regular file)"
+            CheckoutReplaceOutcome.Published { .. } => assert false
+            .Stale | .RenameUncertain { .. } => assert false
+        }
+        let link_st = std.sys.Fs.lstat("$dir/swapped.txt")?
+        assert link_st.kind is std.sys.FileKind.Symlink
+        assert checkout_fs_read_text("$dir/target.txt")? == "target-data"
+        assert checkout_fs_temp_count(dir)? == 0u64
+    }
+}
+
+test "checkout_fs bounded CLI reads agree on missing, present and oversized memory files" {
+    provide { std.os.Libc } {
+        let m = blood.drive_core.mem_files()
+        blood.drive_core.disk_replace(mut m, "present", std.bytes.of_str("hello"))?
+        blood.drive_core.disk_replace(mut m, "small", std.bytes.of_str("tiny"))?
+        let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16_777_217u64)
+        big.resize(16_777_217u64, 97u8)
+        let big_vec: Vec<u8> = std.bytes.Bytes.into_vec(move big)
+        blood.drive_core.disk_replace(mut m, "oversized", big_vec)?
+        let limit = blood.drive_core.PKG_MANIFEST_MAX_BYTES
+        assert cli_read_text_opt(mut m, "present") == .Some("hello")
+        assert cli_read_text_opt(mut m, "missing") is .None
+        assert cli_read_text_opt(mut m, "oversized") is .None
+        match cli_read_text_bounded(mut m, "present", limit) {
+            CliTextRead.Text { value } => assert value == "hello"
+            _ => assert false
+        }
+        assert cli_read_text_bounded(mut m, "missing", limit) is CliTextRead.Missing
+        assert cli_read_text_bounded(mut m, "oversized", limit) is CliTextRead.Refused
+        match cli_read_text_bounded(mut m, "small", 4u64) {
+            CliTextRead.Text { value } => assert value == "tiny"
+            _ => assert false
+        }
+        assert cli_read_text_bounded(mut m, "small", 3u64) is CliTextRead.Refused
+    }
+}
+
+priv struct StageHookState {
+    priv dir: str = ""
+    priv swap_tmp_text: Option<str> = .None
+    priv seen_tmp: str = ""
+    priv rename_skip: u64 = 0
+    priv rename_hook: CheckoutRenameHook = .Run
+    priv rename_swap_path: str = ""
+    priv rename_swap_text: Option<str> = .None
+    priv close_skip: u64 = 0
+    priv close_errno: Option<i32> = .None
+    priv close_calls: u64 = 0
+}
+
+priv struct StageTmpSwap {
+    priv full: str
+    priv text: str
+}
+
+priv struct StageRenameDecision {
+    priv hook: CheckoutRenameHook
+    priv swap_path: str
+    priv swap_text: Option<str>
+}
+
+priv shareable service StageHookGate {
+    fn reset()
+    fn arm_tmp_swap(dir: str, text: str)
+    fn arm_rename(skip: u64, hook: CheckoutRenameHook, swap_path: str, swap_text: Option<str>)
+    fn arm_close(skip: u64, code: i32)
+    fn take_tmp_swap(tmp_name: str) -> Option<StageTmpSwap>
+    fn take_rename() -> StageRenameDecision
+    fn take_close_errno() -> Option<i32>
+    fn close_calls() -> u64
+    fn seen_tmp() -> str
+}
+
+priv layer StageHookStore(): StageHookGate {
+    let state: std.sync.Shared<std.sync.Mutex<StageHookState>> =
+        std.sync.Shared.new_mutex(StageHookState {})
+
+    fn reset() {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.dir = ""
+            s.swap_tmp_text = .None
+            s.seen_tmp = ""
+            s.rename_skip = 0
+            s.rename_hook = .Run
+            s.rename_swap_path = ""
+            s.rename_swap_text = .None
+            s.close_skip = 0
+            s.close_errno = .None
+            s.close_calls = 0
+        })
+    }
+
+    fn arm_tmp_swap(dir: str, text: str) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.dir = dir.clone()
+            s.swap_tmp_text = .Some(text.clone())
+            s.seen_tmp = ""
+        })
+    }
+
+    fn arm_rename(skip: u64, hook: CheckoutRenameHook, swap_path: str, swap_text: Option<str>) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.rename_skip = skip
+            s.rename_hook = hook
+            s.rename_swap_path = swap_path.clone()
+            s.rename_swap_text = swap_text.clone()
+        })
+    }
+
+    fn take_tmp_swap(tmp_name: str) -> Option<StageTmpSwap> {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.seen_tmp = tmp_name.clone()
+            let text = s.swap_tmp_text.clone()
+            s.swap_tmp_text = .None
+            match text {
+                .Some(body) => .Some(StageTmpSwap { full: "${s.dir}/${tmp_name}", text: body })
+                .None => .None
+            }
+        })
+    }
+
+    fn take_rename() -> StageRenameDecision {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            if s.rename_hook is .Run {
+                return StageRenameDecision { hook: .Run, swap_path: "", swap_text: .None }
+            }
+            if s.rename_skip > 0 {
+                s.rename_skip -= 1
+                return StageRenameDecision { hook: .Run, swap_path: "", swap_text: .None }
+            }
+            let dec = StageRenameDecision {
+                hook: s.rename_hook,
+                swap_path: s.rename_swap_path.clone(),
+                swap_text: s.rename_swap_text.clone(),
+            }
+            s.rename_hook = .Run
+            s.rename_swap_path = ""
+            s.rename_swap_text = .None
+            dec
+        })
+    }
+
+    fn arm_close(skip: u64, code: i32) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.close_skip = skip
+            s.close_errno = .Some(code)
+        })
+    }
+
+    fn take_close_errno() -> Option<i32> {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.close_calls += 1
+            if s.close_errno is .None { return .None }
+            if s.close_skip > 0 {
+                s.close_skip -= 1
+                return .None
+            }
+            let out = s.close_errno
+            s.close_errno = .None
+            out
+        })
+    }
+
+    fn close_calls() -> u64 {
+        std.sync.Shared.with_mutex(state, { mut s => s.close_calls })
+    }
+
+    fn seen_tmp() -> str {
+        std.sync.Shared.with_mutex(state, { mut s => s.seen_tmp.clone() })
+    }
+}
+
+priv layer TestCheckoutStageHook: CheckoutStageHook needs { StageHookGate, std.sys.Fs } {
+    fn before_verify(tmp_name: str) {
+        if StageHookGate.take_tmp_swap(tmp_name) is .Some(swap) {
+            let alt = "${swap.full}.sub"
+            let _ = try std.sys.Fs.write(alt, std.bytes.of_str(swap.text))
+            let _ = try std.sys.Fs.rename(alt, swap.full)
+        }
+    }
+
+    fn on_rename() -> CheckoutRenameHook {
+        let dec = StageHookGate.take_rename()
+        if dec.swap_text is .Some(body) && dec.swap_path != "" {
+            let alt = "${dec.swap_path}.race"
+            let _ = try std.sys.Fs.write(alt, std.bytes.of_str(body))
+            let _ = try std.sys.Fs.rename(alt, dec.swap_path)
+        }
+        dec.hook
+    }
+
+    fn on_close_errno() -> Option<i32> {
+        StageHookGate.take_close_errno()
+    }
+}
+
+test "checkout_replace_at_hooked leaves substituted temp file untouched and flags ambiguous renameat errors" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, StageHookStore } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-checkout-stage")?
+        defer { std.os.remove_all(dir) ?? () }
+        let parent = std.os.DirFd.open_dir(dir)?
+        defer { std.os.DirFd.close_quiet(move parent) }
+        let writer = CheckedCheckoutWriter { temp_prefix: ".blood-test" }
+
+        // 1. Substituting the staged temp path before `fstatat` fails closed and leaves the
+        //    substituted entry untouched (never unlinking another writer's file).
+        checkout_fs_put("$dir/target.txt", "orig")?
+        let .Ok(orig) = checkout_read_at(parent, "target.txt", .None, .Writable) else {
+            assert false
+            return
+        }
+        StageHookGate.reset()
+        StageHookGate.arm_tmp_swap(dir, "substituted")
+        let sub_res = provide { TestCheckoutStageHook } {
+            checkout_replace_at_hooked(writer, parent, "target.txt", orig, "replacement")
+        }
+        assert sub_res is .Failed { why } && why == "temp file changed before replace"
+        assert checkout_fs_read_text("$dir/target.txt")? == "orig"
+        let seen = StageHookGate.seen_tmp()
+        assert seen != "" && checkout_fs_read_text("$dir/$seen")? == "substituted"
+        std.os.unlink("$dir/$seen")?
+
+        // 2. `EIO` without rename returns `RenameUncertain` and cleans up the matching temp file.
+        let .Ok(orig2) = checkout_read_at(parent, "target.txt", .None, .Writable) else {
+            assert false
+            return
+        }
+        StageHookGate.reset()
+        StageHookGate.arm_rename(0, .FailWithoutRename { code: std.os.EIO }, "", .None)
+        let eio_no = provide { TestCheckoutStageHook } {
+            checkout_replace_at_hooked(writer, parent, "target.txt", orig2, "eio-no")
+        }
+        assert eio_no is .RenameUncertain { .. }
+        assert checkout_fs_read_text("$dir/target.txt")? == "orig"
+        assert checkout_fs_temp_count(dir)? == 0
+
+        // 3. `EIO` after rename returns `RenameUncertain` with the installed file's identity.
+        let .Ok(orig3) = checkout_read_at(parent, "target.txt", .None, .Writable) else {
+            assert false
+            return
+        }
+        StageHookGate.reset()
+        StageHookGate.arm_rename(0, .FailAfterRename { code: std.os.EIO }, "", .None)
+        let eio_yes = provide { TestCheckoutStageHook } {
+            checkout_replace_at_hooked(writer, parent, "target.txt", orig3, "eio-yes")
+        }
+        let .RenameUncertain { id: published_id, .. } = eio_yes else {
+            assert false
+            return
+        }
+        let st_after = std.sys.stat_meta(parent.fstatat("target.txt", std.os.AT_SYMLINK_NOFOLLOW)?)
+        assert st_after.file_id() == .Some(published_id)
+        assert checkout_fs_read_text("$dir/target.txt")? == "eio-yes"
+        assert checkout_fs_temp_count(dir)? == 0
+
+        // 4. `EACCES` (POSIX-guaranteed unchanged target) returns `Failed`, not `RenameUncertain`.
+        let .Ok(orig4) = checkout_read_at(parent, "target.txt", .None, .Writable) else {
+            assert false
+            return
+        }
+        StageHookGate.reset()
+        StageHookGate.arm_rename(0, .FailWithoutRename { code: std.os.EACCES }, "", .None)
+        let eacces = provide { TestCheckoutStageHook } {
+            checkout_replace_at_hooked(writer, parent, "target.txt", orig4, "eacces")
+        }
+        assert eacces is .Failed { .. }
+        assert checkout_fs_read_text("$dir/target.txt")? == "eio-yes"
+        assert checkout_fs_temp_count(dir)? == 0
+
+        // 5. Delayed `close` errno on success is preserved on `Published.close_errno`.
+        let .Ok(orig5) = checkout_read_at(parent, "target.txt", .None, .Writable) else {
+            assert false
+            return
+        }
+        StageHookGate.reset()
+        StageHookGate.arm_close(0, std.os.EIO)
+        let close_fail = provide { TestCheckoutStageHook } {
+            checkout_replace_at_hooked(writer, parent, "target.txt", orig5, "closed-eio")
+        }
+        assert close_fail is .Published { sync_errno: .None, close_errno: .Some(cc), .. }
+            && cc == std.os.EIO
+        assert checkout_fs_read_text("$dir/target.txt")? == "closed-eio"
+
+        // 6. Unavailable `std.sys.FileId` (all-zero file number) fails closed and never unlinks.
+        let zero_st = std.sys.Stat {
+            kind: .File,
+            len: 4,
+            modified: std.time.Timestamp { ns: 0 },
+            inode: 0,
+            inode_hi: 0,
+            dev: 7,
+        }
+        assert zero_st.file_id() is .None
+        assert checkout_staged_file_id(zero_st) is .Err(_)
+        assert !checkout_unlink_if_same(parent, "target.txt", .None)
+        assert checkout_fs_read_text("$dir/target.txt")? == "closed-eio"
+        let valid_st = std.sys.Stat { inode: 42, ..zero_st }
+        let .Some(valid_id) = valid_st.file_id() else {
+            assert false
+            return
+        }
+        let valid_file = checkout_file_from_id("orig", valid_st, valid_id)
+        assert checkout_file_matches_stat(valid_file, valid_st)
+        assert !checkout_file_matches_stat(valid_file, zero_st)
+    }
+}
+
+test "checkout_rename_keeps_target excludes EIO, ENOMEM, ENOENT, and unexported errnos" {
+    for safe in [
+        std.os.EACCES,
+        std.os.EPERM,
+        std.os.ENOTDIR,
+        std.os.EISDIR,
+        std.os.ELOOP,
+        std.os.EXDEV,
+        std.os.ENAMETOOLONG,
+        std.os.EROFS,
+        std.os.EBUSY,
+        std.os.EEXIST,
+        std.os.ENOTEMPTY,
+        std.os.EINVAL,
+        std.os.ENOSPC,
+    ] {
+        assert checkout_rename_keeps_target(safe)
+    }
+    // 70 = macOS ESTALE / Linux ECOMM; 116 = Linux ESTALE; 999 = unknown errno.
+    for unsafe_code in [std.os.EIO, std.os.ENOMEM, std.os.ENOENT, 70, 116, 999] {
+        assert !checkout_rename_keeps_target(unsafe_code)
+    }
+}

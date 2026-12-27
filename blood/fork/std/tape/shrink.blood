@@ -1,0 +1,809 @@
+/// Closure-free, pull-based ShortLex shrinker for a failing `std.Tape`.
+///
+/// `ShrinkCursor` walks a failing tape down strictly in ShortLex order (shorter length first, then
+/// lexicographically smaller draws) through one phased pass schedule: marked spans, ddmin chunks,
+/// zero, halve, sibling swap, and a bounded 1-by-1 scan (skipping slots above 64). Because the scan
+/// is bounded, finishing with `exhausted == false` does not certify global ShortLex minimality on
+/// non-monotone predicates; `exhausted` reports replay-budget depletion only.
+namespace std.tape
+
+/// What one shrink has spent: candidates replayed, candidates that still failed and were adopted,
+/// and whether the replay budget ran out before the heuristic passes finished (`exhausted` tracks
+/// budget depletion only, not global minimality).
+@derive(Copy, std.Eq, std.Show)
+pub struct ShrinkCursor.Stats {
+    pub steps: u64,
+    pub accepted: u64,
+    pub exhausted: bool,
+}
+
+/// Coarse lifecycle stage of a `ShrinkCursor`, reported by `ShrinkCursor.stage`.
+@derive(Copy, std.Eq, std.Show)
+pub enum ShrinkCursor.Stage {
+    /// Opening replay of the original failing tape to capture its marked spans.
+    Seed,
+    /// Any active reducing pass (header trim, spans, ddmin chunks, zero, halve, swap, or scan).
+    Reduce,
+    /// Closing replay of a framed cursor's best witness to refresh its step frames.
+    Reframe,
+    /// Finished at a fixpoint, cancelled, or stopped because the replay budget ran out.
+    Done,
+}
+
+/// Which candidate passes a shrink runs, and what one chunk of the ddmin pass stands for. Both
+/// plans walk the same schedule (marked spans, ddmin chunks, zero, halve, sibling swap, boundary
+/// scan) and differ only in their unit: `Tapes` marks collection elements and chunks a range of
+/// draws, then cycles until a whole pass accepts nothing; `Frames` marks a trial's steps and
+/// chunks a run of them, stepping the step count at slot 0 down by the steps it removed.
+@derive(Copy)
+priv enum ShrinkCursor.Plan { Frames, Tapes }
+
+/// Where a pull-based shrink is: one seed replay, the optional `TrimHeader` pass (for `Frames`
+/// seeds whose slot-0 planned count exceeds the frozen `max_planned` ceiling), the six reducing
+/// passes, or the framed runner's closing reframe. A pass that accepts a candidate restarts or
+/// continues according to its own rule. `TrimHeader` (then chunk ddmin) opens a `Frames` shrink,
+/// and chunk ddmin follows the span pass in a `Tapes` one: a tape's spans are elements, so spans
+/// shrink it first and chunks catch the draws between them, while a step frame costs one span
+/// deletion each, so a framed runner chunks its steps before it tries them one at a time.
+@derive(Copy)
+priv enum ShrinkCursor.Phase { Seed, TrimHeader, Spans, Ddmin, Zero, Halve, Swap, Scan, Reframe, Done }
+
+/// Candidate metadata held between `ShrinkCursor.next_candidate` and `record_tape`/`record_reject`
+/// so handed-out tapes start with empty `spans` while unexecuted candidates keep remapped spans,
+/// along with per-offer drift-repair counters used by `ShrinkCursor.repair_drift`.
+priv struct ShrinkCursor.Offer {
+    priv draws_len: u64,
+    priv spans: Vec<std.tape.Span>,
+    priv fixes: u64,
+    priv extended: bool,
+}
+
+/// One closure-free, pull-based shrink of a failing `std.Tape`: `next_candidate` hands out a
+/// strictly simpler tape, the caller replays it, and calls `record_tape` when it still fails or
+/// `record_reject` otherwise.
+///
+/// The cursor owns the phased pass schedule, the ShortLex monotonicity check, the replay budget and
+/// the smallest witness found, so every driver in Blood shrinks through this one state machine.
+pub struct ShrinkCursor {
+    priv best: std.Tape,
+    priv plan: ShrinkCursor.Plan,
+    priv phase: ShrinkCursor.Phase,
+    priv left: u64,
+    priv steps: u64,
+    priv accepted: u64,
+    priv stopped: bool,
+    priv pending: Option<ShrinkCursor.Offer>,
+    priv moved: bool,
+    priv framed: bool,
+    priv i: u64,
+    priv chunk: u64,
+    priv slot: u64,
+    priv shape: u64,
+    priv lo: u64,
+    priv hi: u64,
+    priv mid: u64,
+    priv v: u64,
+    priv max_planned: Option<u64>,
+    priv max_steps_cap: u64,
+    priv trim_step: u8,
+}
+
+/// A shrink of `failing_tape` that may spend `max_steps` replays, driven by the full `std.Tape`
+/// pass schedule. `failing_tape.spans` names the collection elements a deletion pass may remove;
+/// every accepted replay refreshes them from its own marked spans.
+pub fn ShrinkCursor.new(move failing_tape: std.Tape, max_steps: u64) -> ShrinkCursor {
+    ShrinkCursor.plan_of(.Tapes, move failing_tape, max_steps)
+}
+
+/// A framed shrink of `failing_tape` that may spend `max_steps` replays, with spans standing for
+/// a trial's steps (capped by `max_frame_steps` at slot 0) and a closing reframe that refreshes
+/// the frames of the accepted witness when replay budget remains (skipping it once the reducing
+/// passes finish leaves `exhausted` false when an accepted replay already supplied frames).
+pub fn ShrinkCursor.for_frames(move failing_tape: std.Tape, max_steps: u64, max_frame_steps: u64) -> ShrinkCursor {
+    let c = ShrinkCursor.plan_of(.Frames, move failing_tape, max_steps)
+    c.max_steps_cap = max_frame_steps
+    c
+}
+
+/// Sets the frozen slot-0 planned step ceiling on a framed cursor (no-op on flat cursors).
+/// Passing `.None` disables the ceiling; `.Some(0)` enforces a ceiling of `0`.
+pub fn ShrinkCursor.set_max_planned(mut c: ShrinkCursor, limit: Option<u64>) {
+    if c.plan is .Frames {
+        c.max_planned = limit
+    }
+}
+
+/// The cursor's current coarse lifecycle stage (`Seed`, `Reduce`, `Reframe`, or `Done`).
+pub fn ShrinkCursor.stage(c: ShrinkCursor) -> ShrinkCursor.Stage {
+    match c.phase {
+        .Seed => .Seed,
+        .Reframe => .Reframe,
+        .Done => .Done,
+        .TrimHeader | .Spans | .Ddmin | .Zero | .Halve | .Swap | .Scan => .Reduce,
+    }
+}
+
+/// The smallest failing tape the cursor has accepted so far. It lends the cursor's own tape, so a
+/// caller that wants to keep it clones its draws.
+pub fn ShrinkCursor.best(c: ShrinkCursor) -> view std.Tape {
+    c.best
+}
+
+/// What the shrink has spent so far. `exhausted` is true only when the replay budget ran out.
+pub fn ShrinkCursor.stats(c: ShrinkCursor) -> ShrinkCursor.Stats {
+    ShrinkCursor.Stats { steps: c.steps, accepted: c.accepted, exhausted: c.stopped }
+}
+
+/// The next candidate, or `None` at the fixpoint or when the replay budget is spent. Every
+/// candidate is a strict replay tape starting with empty `spans` and bounded by
+/// `max(1, best().draws.len())`, so callers may replay the handed tape directly (including calling
+/// `mark()`) without clearing `spans` first. Drivers that rebuild a fresh tape from `t.used_draws()`
+/// should set `at = draws.len()` so an executed replay that marks zero spans is not treated as
+/// unexecuted. Report the result with `record_tape`, `record_reject`, or `cancel_pending`.
+///
+/// The opening `Seed` replay is the one candidate that is not strictly smaller (along with a framed
+/// cursor's closing `Reframe` replay): it hands the failing tape back once so the driver's replay
+/// reports the run's marked spans, and it is kept only as a span capture (never counted as an
+/// accepted shrink). Every reducing candidate is strictly ShortLex-smaller than `best`.
+pub fn ShrinkCursor.next_candidate(mut c: ShrinkCursor) -> Option<std.Tape> {
+    loop {
+        match c.phase {
+            .Done => break .None,
+            .Seed => break ShrinkCursor.offer(mut c, c.best.draws.clone(), c.best.spans.clone()),
+            .TrimHeader => {
+                // When a framed seed's slot-0 planned step count exceeds the frozen `max_planned`
+                // guard, try snapping slot 0 to `spans.len()` first and then to `max_planned`
+                // before deleting spans or halving. Seeds already at `draws[0] <= max_planned`
+                // skip this pass so replay counts and secondary-bug harvesting stay unchanged.
+                let n = c.best.spans.len()
+                if c.best.draws.len() > 0 && ShrinkCursor.slot0_over_planned(c, c.best.draws[0]) {
+                    if c.max_planned is .Some(limit) {
+                        let cur0 = c.best.draws[0]
+                        if c.trim_step == 0 && n < limit && n < cur0 {
+                            c.trim_step = 1
+                            let cand = std.tape.replace_slot(c.best.draws, 0, n)
+                            break ShrinkCursor.offer(mut c, cand, c.best.spans.clone())
+                        }
+                        if c.trim_step < 2 && limit < cur0 {
+                            c.trim_step = 2
+                            let cand = std.tape.replace_slot(c.best.draws, 0, limit)
+                            break ShrinkCursor.offer(mut c, cand, c.best.spans.clone())
+                        }
+                    }
+                }
+                c.phase = .Ddmin
+                c.chunk = n / 2
+                c.i = 0
+                continue
+            },
+            .Spans => {
+                if c.i >= c.best.spans.len() {
+                    c.i = 0
+                    if c.plan is .Tapes {
+                        c.phase = .Ddmin
+                        c.chunk = c.best.draws.len() / 2
+                    } else {
+                        c.phase = .Zero
+                        c.slot = 1
+                    }
+                    continue
+                }
+                let sp = c.best.spans[c.i]
+                let dup = for prev in 0..c.i {
+                    if span_same(c.best.spans[prev], sp) { break true }
+                } else { false }
+                if dup || !ShrinkCursor.span_ok(c, sp) {
+                    c.i += 1
+                    continue
+                }
+                // `span_ok` guarantees `sp.start != 0` for `ShrinkCursor.Plan.Frames`, so slot 0 of the
+                // deleted candidate is known without allocating `delete_span`.
+                if c.plan is .Frames && c.best.draws.len() > 0 {
+                    let cur0 = c.best.draws[0]
+                    let next0 = if sp.len_slot == 0 && cur0 > 0 { cur0 - 1 } else { cur0 }
+                    if ShrinkCursor.slot0_over_planned(c, next0) {
+                        c.i += 1
+                        continue
+                    }
+                }
+                let cand = std.tape.delete_span(c.best.draws, sp)
+                let spans = span_delete(c.best.spans, sp, c.best.draws.len())
+                break ShrinkCursor.offer(mut c, cand, spans)
+            },
+            .Ddmin => {
+                if c.plan is .Frames {
+                    // A framed runner's chunk is a run of steps: the draws between the first step's
+                    // start and the last one's end go, and the count at slot 0 steps down by
+                    // exactly the steps removed, so the tape still replays the runs it kept. Step
+                    // 0's draw holds the count and never sits in the range.
+                    let n = c.best.spans.len()
+                    if c.chunk == 0 || n <= 1 {
+                        c.phase = .Spans
+                        c.i = 0
+                        continue
+                    }
+                    if c.chunk >= n || c.i + c.chunk > n {
+                        c.chunk /= 2
+                        c.i = 0
+                        continue
+                    }
+                    let first = c.best.spans[c.i]
+                    let last = c.best.spans[c.i + c.chunk - 1]
+                    if first.start < 1 || last.end <= first.start || last.end > c.best.draws.len() {
+                        c.i += c.chunk
+                        continue
+                    }
+                    if c.best.draws.len() > 0 && ShrinkCursor.slot0_over_planned(c, c.best.draws[0].saturating_sub(n)) {
+                        c.phase = .Spans
+                        c.i = 0
+                        continue
+                    }
+                    let cand = cut_frames(c.best.draws, first.start, last.end, c.chunk)
+                    if cand.len() > 0 && ShrinkCursor.slot0_over_planned(c, cand[0]) {
+                        c.i += c.chunk
+                        continue
+                    }
+                    let sp = std.tape.Span { len_slot: 0, start: first.start, end: last.end }
+                    break ShrinkCursor.offer(mut c, cand, span_delete(c.best.spans, sp, c.best.draws.len()))
+                }
+                if c.chunk == 0 || c.best.draws.len() <= 1 {
+                    c.phase = .Zero
+                    c.slot = 0
+                    continue
+                }
+                if c.i >= c.best.draws.len() {
+                    c.chunk /= 2
+                    c.i = 0
+                    continue
+                }
+                let hi = std.num.min(c.i + c.chunk, c.best.draws.len())
+                if c.i == 0 && hi == c.best.draws.len() {
+                    c.chunk /= 2
+                    c.i = 0
+                    continue
+                }
+                // A ddmin chunk has no length draw to step down, so `len_slot` names none.
+                let sp = std.tape.Span { len_slot: c.best.draws.len(), start: c.i, end: hi }
+                let cand = std.tape.delete_span(c.best.draws, sp)
+                let spans = span_delete(c.best.spans, sp, c.best.draws.len())
+                break ShrinkCursor.offer(mut c, cand, spans)
+            },
+            .Zero => {
+                if c.slot >= c.best.draws.len() {
+                    c.phase = .Halve
+                    c.slot = 0
+                    ShrinkCursor.start_halve(mut c)
+                    continue
+                }
+                if c.slot >= 1 && ShrinkCursor.slot0_over_planned(c, c.best.draws[0]) {
+                    c.slot = c.best.draws.len()
+                    continue
+                }
+                if c.best.draws[c.slot] == 0 {
+                    c.slot += 1
+                    continue
+                }
+                let cand = std.tape.replace_slot(c.best.draws, c.slot, 0)
+                break ShrinkCursor.offer(mut c, cand, c.best.spans.clone())
+            },
+            .Halve => {
+                if c.slot >= c.best.draws.len() {
+                    c.phase = .Swap
+                    c.i = 0
+                    continue
+                }
+                if c.slot >= 1 && ShrinkCursor.slot0_over_planned(c, c.best.draws[0]) {
+                    c.slot = c.best.draws.len()
+                    continue
+                }
+                if c.shape != c.best.draws.len() || c.lo >= c.hi {
+                    c.slot += 1
+                    ShrinkCursor.start_halve(mut c)
+                    continue
+                }
+                c.mid = c.lo + (c.hi - c.lo) / 2
+                let cand = std.tape.replace_slot(c.best.draws, c.slot, c.mid)
+                break ShrinkCursor.offer(mut c, cand, c.best.spans.clone())
+            },
+            .Swap => {
+                if c.i + 1 >= c.best.spans.len() || (c.best.draws.len() > 0 && ShrinkCursor.slot0_over_planned(c, c.best.draws[0])) {
+                    c.phase = .Scan
+                    c.slot = if c.plan is .Tapes { 0 } else { 1 }
+                    c.v = 1
+                    continue
+                }
+                let s0 = c.best.spans[c.i]
+                let s1 = c.best.spans[c.i + 1]
+                let adjacent = s0.len_slot == s1.len_slot && s0.start < s0.end && s0.end == s1.start && s1.start < s1.end && s1.end <= c.best.draws.len()
+                if !adjacent {
+                    if c.plan is .Tapes {
+                        c.i += 1
+                        continue
+                    }
+                    c.phase = .Scan
+                    c.slot = 1
+                    c.v = 1
+                    continue
+                }
+                let cand = swap_draw_range(c.best.draws, s0.start, s0.end, s1.end)
+                if !std.tape.shortlex_lt(cand, c.best.draws) {
+                    c.i += 1
+                    continue
+                }
+                let spans = span_swap(c.best.spans, c.i)
+                break ShrinkCursor.offer(mut c, cand, spans)
+            },
+            .Scan => {
+                if c.slot >= c.best.draws.len() {
+                    if c.plan is .Tapes {
+                        if c.moved {
+                            c.moved = false
+                            c.phase = .Spans
+                            c.i = 0
+                        } else {
+                            c.phase = .Done
+                            ShrinkCursor.trim_tail(mut c)
+                        }
+                    } else {
+                        c.phase = .Reframe
+                    }
+                    continue
+                }
+                if c.slot >= 1 && ShrinkCursor.slot0_over_planned(c, c.best.draws[0]) {
+                    c.slot = c.best.draws.len()
+                    continue
+                }
+                if c.v >= c.best.draws[c.slot] || c.best.draws[c.slot] > SCAN_LIMIT {
+                    c.slot += 1
+                    c.v = 1
+                    continue
+                }
+                let cand = std.tape.replace_slot(c.best.draws, c.slot, c.v)
+                break ShrinkCursor.offer(mut c, cand, c.best.spans.clone())
+            },
+            .Reframe => {
+                if c.framed && c.left == 0 {
+                    c.phase = .Done
+                    ShrinkCursor.trim_tail(mut c)
+                    break .None
+                }
+                break ShrinkCursor.offer(mut c, c.best.draws.clone(), c.best.spans.clone())
+            },
+        }
+    }
+}
+
+/// Adopts the tape a driver actually replayed when it still failed, refreshing the cursor's marked
+/// spans from that run. Rejects tapes with `rejected`, `draw_limit_triggered`, or drift
+/// (`bad is .Some`), and returns `false` when no offer is pending.
+///
+/// Unexecuted candidates (`t.at == 0`, empty `spans`, and `t.draws.len()` matching the offered
+/// candidate) keep their draws verbatim and inherit the cursor's remapped spans for that offer.
+/// On flat cursors, an executed replay that stopped early (`t.at > 0 && t.at < t.draws.len()`)
+/// trims its unread suffix (and spans reaching past it) before ShortLex comparison. On framed
+/// cursors, non-seed executed replays trim unread trailing draws past the larger of `t.at` and the
+/// largest framed span end before ShortLex comparison; the opening seed keeps its tail until
+/// `trim_tail` so later steps can still surface secondary failures. Returns whether `t` was kept.
+pub fn ShrinkCursor.record_tape(mut c: ShrinkCursor, move t: std.Tape) -> bool {
+    ShrinkCursor.adopt(mut c, move t)
+}
+
+/// Rejects the candidate just handed out and advances the pass cursor past it.
+pub fn ShrinkCursor.record_reject(mut c: ShrinkCursor) {
+    if std.mem.replace(mut c.pending, .None) is .None { return }
+    ShrinkCursor.reject(mut c)
+}
+
+/// Refunds an offered candidate that the driver declined to start because an external budget was
+/// already spent, without calling `record_reject` or counting the unexecuted offer in
+/// `stats().steps`, then finishes the cursor and trims any framed unread tail.
+pub fn ShrinkCursor.cancel_pending(mut c: ShrinkCursor) {
+    if std.mem.replace(mut c.pending, .None) is .None { return }
+    if c.steps > 0 { c.steps -= 1 }
+    c.left += 1
+    c.phase = .Done
+    ShrinkCursor.trim_tail(mut c)
+}
+
+/// Trims the unread tail of a framed cursor's best witness: every draw up to `at` (and the largest
+/// framed span end when framed) is kept, including zero-frame failures, while an unexecuted seed
+/// (`at == 0` with no framed spans) and flat cursors are left untouched.
+pub fn ShrinkCursor.trim_tail(mut c: ShrinkCursor) {
+    if !(c.plan is .Frames) { return }
+    let keep = frames_keep_end(c.best.at, c.best.spans)
+    if keep >= 1 && keep < c.best.draws.len() {
+        c.best.draws.truncate(keep)
+    }
+}
+
+/// Repairs strict-replay drift for the currently pending offer, spending one replay from the
+/// cursor's budget on success. Clamps an out-of-width draw in `candidate` to `0` (up to
+/// `candidate.len()` fixes per offer) or, once per offer, replaces `candidate` with a strictly
+/// ShortLex-smaller EOF zero-extended `observed` draw sequence for strict re-verification. Returns
+/// `false` without spending budget when no offer is pending, the repair is ineligible, or the
+/// budget is exhausted.
+pub fn ShrinkCursor.repair_drift(
+    mut c: ShrinkCursor,
+    drift: std.tape.Drift,
+    mut candidate: Vec<u64>,
+    observed: [u64],
+) -> bool {
+    let .Some(offer) = std.mem.replace(mut c.pending, .None) else {
+        return false
+    }
+    let width_fix = drift.width > 0 && drift.at < candidate.len() && candidate[drift.at] != 0 && offer.fixes < candidate.len()
+    if width_fix {
+        let ok = ShrinkCursor.spend(mut c)
+        if ok {
+            candidate[drift.at] = 0
+            offer.fixes += 1
+        }
+        c.pending = .Some(move offer)
+        return ok
+    }
+    let eof_fix = drift.width == 0 && !offer.extended && observed.len() > candidate.len() && shortlex_lt_slice(observed, c.best.draws.view_of())
+    if eof_fix && ShrinkCursor.spend(mut c) {
+        // Rare EOF-extension path: copy observed zero-extended draws so `candidate` can be replayed strictly.
+        candidate = observed.to_vec()
+        offer.extended = true
+        c.pending = .Some(move offer)
+        return true
+    }
+    c.pending = .Some(move offer)
+    false
+}
+
+priv fn ShrinkCursor.slot0_over_planned(c: ShrinkCursor, slot0: u64) -> bool {
+    c.plan is .Frames && c.max_planned is .Some(limit) && slot0 > limit && slot0 <= c.max_steps_cap
+}
+
+priv fn ShrinkCursor.plan_of(plan: ShrinkCursor.Plan, move failing_tape: std.Tape, max_steps: u64) -> ShrinkCursor {
+    ShrinkCursor {
+        best: failing_tape,
+        plan,
+        phase: .Seed,
+        left: max_steps,
+        steps: 0,
+        accepted: 0,
+        stopped: false,
+        pending: .None,
+        moved: false,
+        framed: false,
+        i: 0,
+        chunk: 0,
+        slot: 0,
+        shape: 0,
+        lo: 0,
+        hi: 0,
+        mid: 0,
+        v: 1,
+        max_planned: .None,
+        max_steps_cap: std.u64.MAX,
+        trim_step: 0,
+    }
+}
+
+/// Keeps the tape a driver actually replayed. Both the opening `Seed` and the closing `Reframe`
+/// accept an equal `draws` sequence as a refresh without counting it as an accepted shrink.
+priv fn ShrinkCursor.adopt(mut c: ShrinkCursor, move t: std.Tape) -> bool {
+    let .Some(offer) = std.mem.replace(mut c.pending, .None) else {
+        return false
+    }
+    if t.rejected || t.draw_limit_triggered || !(t.bad is .None) {
+        ShrinkCursor.reject(mut c)
+        return false
+    }
+    if t.at == 0 && t.spans.is_empty() && t.draws.len() == offer.draws_len {
+        t.spans = move offer.spans
+    } else if c.plan is .Frames {
+        // Trim unread trailing draws on non-seed framed candidates before ShortLex comparison and
+        // adoption (including zero-frame init failures); the seed retains its tail so the opening
+        // span pass can still expose secondary bugs on later steps before `trim_tail`.
+        if !(c.phase is .Seed) {
+            let keep = frames_keep_end(t.at, t.spans)
+            if keep >= 1 && keep < t.draws.len() {
+                t.draws.truncate(keep)
+            }
+        }
+    } else if t.at > 0 && t.at < t.draws.len() {
+        t.draws.truncate(t.at)
+        let kept_spans: Vec<std.tape.Span> = []
+        for sp in t.spans {
+            if sp.end <= t.at { kept_spans.push(sp) }
+        }
+        t.spans = move kept_spans
+    }
+    let refresh = (c.phase is .Seed) || (c.phase is .Reframe)
+    if !std.tape.shortlex_lt(t.draws, c.best.draws) && !(refresh && std.Eq.eq(t.draws, c.best.draws)) {
+        ShrinkCursor.reject(mut c)
+        return false
+    }
+    c.best = t
+    c.framed = true
+    if !refresh {
+        c.accepted += 1
+        c.moved = true
+    }
+    ShrinkCursor.kept(mut c)
+    true
+}
+
+/// Spends one replay from the budget; `false` (and `exhausted`) when it is gone.
+priv fn ShrinkCursor.spend(mut c: ShrinkCursor) -> bool {
+    if c.left == 0 {
+        c.stopped = true
+        false
+    } else {
+        c.left -= 1
+        c.steps += 1
+        true
+    }
+}
+
+/// Hands out one candidate and spends its replay, or stops the cursor as exhausted when the budget
+/// is gone. The check lives here, not before the `Done` transition: a shrink whose passes finish
+/// on exactly its last replay reached its fixpoint and must report `exhausted = false`.
+priv fn ShrinkCursor.offer(mut c: ShrinkCursor, move draws: Vec<u64>, move spans: Vec<std.tape.Span>) -> Option<std.Tape> {
+    if !ShrinkCursor.spend(mut c) {
+        c.phase = .Done
+        ShrinkCursor.trim_tail(mut c)
+        return .None
+    }
+    let draws_len = draws.len()
+    let limit = c.best.draws.len()
+    let t = std.Tape.replaying_strict(draws)
+    t.set_draw_limit(if limit > 0 { limit } else { 1 })
+    c.pending = .Some(ShrinkCursor.Offer { draws_len, spans, fixes: 0, extended: false })
+    return .Some(t)
+}
+
+/// Moves the pass cursor past a refused candidate, following that pass's own rule.
+priv fn ShrinkCursor.reject(mut c: ShrinkCursor) {
+    match c.phase {
+        .Seed => {
+            c.phase = .Spans
+            c.i = 0
+        },
+        .TrimHeader => {
+            if c.trim_step >= 2 {
+                c.phase = .Ddmin
+                c.chunk = c.best.spans.len() / 2
+                c.i = 0
+            }
+        },
+        .Spans => { c.i += 1 },
+        .Ddmin => { c.i += c.chunk },
+        .Zero => { c.slot += 1 },
+        .Halve => { c.lo = c.mid + 1 },
+        .Swap => { c.i += 1 },
+        .Scan => { c.v += 1 },
+        .Reframe => {
+            c.phase = .Done
+            ShrinkCursor.trim_tail(mut c)
+        },
+        .Done => (),
+    }
+}
+
+/// Moves the pass cursor past an accepted candidate: a span deletion restarts its pass, a ddmin
+/// chunk continues over the shrunken tape, and the remaining passes advance one slot or value.
+priv fn ShrinkCursor.kept(mut c: ShrinkCursor) {
+    match c.phase {
+        .Seed => {
+            if c.plan is .Tapes {
+                c.phase = .Spans
+                c.i = 0
+            } else {
+                // Trim oversized slot-0 planned step counts before chunk/span deletion so non-seed
+                // replays stay within `max_planned` without mutating the driver's planned count.
+                c.phase = .TrimHeader
+            }
+        },
+        .TrimHeader => {
+            c.phase = .Ddmin
+            c.chunk = c.best.spans.len() / 2
+            c.i = 0
+        },
+        .Spans => { c.i = 0 },
+        .Ddmin => (),
+        .Zero => { c.slot += 1 },
+        .Halve => {
+            let cur = if c.slot < c.best.draws.len() { c.best.draws[c.slot] } else { 0 }
+            c.shape = c.best.draws.len()
+            c.hi = std.num.min(c.mid, cur)
+        },
+        .Swap => { c.i += 1 },
+        .Scan => {
+            c.slot += 1
+            c.v = 1
+        },
+        .Reframe => {
+            c.phase = .Done
+            ShrinkCursor.trim_tail(mut c)
+        },
+        .Done => (),
+    }
+}
+
+/// Prepares the halving binary search for the current slot.
+priv fn ShrinkCursor.start_halve(mut c: ShrinkCursor) {
+    c.shape = c.best.draws.len()
+    c.lo = 0
+    let cur = if c.slot < c.best.draws.len() { c.best.draws[c.slot] } else { 0 }
+    c.hi = if c.plan is .Frames && c.slot == 0 && c.max_planned is .Some(limit) {
+        std.num.min(cur, limit.saturating_add(1))
+    } else {
+        cur
+    }
+}
+
+/// Whether a marked span is one the current plan may delete, including a bounded empty span
+/// (even at EOF) whose owning length draw is positive so deleting it decrements that slot.
+/// Rejects spans enclosing their own `len_slot` (`sp.start <= sp.len_slot < sp.end`), which
+/// `std.tape.delete_span` treats as a no-op, while keeping out-of-range sentinel slots (`>= n`).
+priv fn ShrinkCursor.span_ok(c: ShrinkCursor, sp: std.tape.Span) -> bool {
+    if sp.len_slot >= sp.start && sp.len_slot < sp.end { return false }
+    let n = c.best.draws.len()
+    let empty_ok = sp.start == sp.end && sp.end <= n && sp.len_slot < n && c.best.draws[sp.len_slot] > 0
+    if c.plan is .Frames {
+        sp.start != 0 && ((sp.start < sp.end && sp.end <= n) || empty_ok)
+    } else {
+        (sp.start < sp.end && sp.end <= n) || empty_ok
+    }
+}
+
+/// Number of leading draws a framed run read or framed, covering zero-frame initial-state failures
+/// via `at` while preserving the largest framed span end when a framed runner reported unsorted
+/// spans.
+priv fn frames_keep_end(at: u64, spans: Vec<std.tape.Span>) -> u64 {
+    let keep = at
+    for sp in spans {
+        if sp.start >= 1 && sp.end >= sp.start && sp.end > keep {
+            keep = sp.end
+        }
+    }
+    keep
+}
+
+/// `xs` with the blocks `a..b` and `b..c` exchanged: one shrink candidate.
+priv fn swap_draw_range(xs: Vec<u64>, a: u64, b: u64, c: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(xs.len())
+    for i in 0..a { out.push(xs[i]) }
+    for i in b..c { out.push(xs[i]) }
+    for i in a..b { out.push(xs[i]) }
+    for i in c..xs.len() { out.push(xs[i]) }
+    out
+}
+
+/// `draws` without the frames whose draws span `start..end`, the step count at slot 0 stepped down
+/// by the `frames` removed: a framed runner's chunk candidate. Draw 0 is the count and a frame
+/// starts at 1, so the range never holds it.
+priv fn cut_frames(draws: Vec<u64>, start: u64, end: u64, frames: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(draws.len())
+    for i in 0..draws.len() {
+        if i == 0 {
+            let v = draws[0]
+            let left = if v > frames { v - frames } else { 0 }
+            out.push(left)
+        } else if i < start || i >= end {
+            out.push(draws[i])
+        }
+    }
+    out
+}
+
+priv fn span_same(a: std.tape.Span, b: std.tape.Span) -> bool {
+    a.len_slot == b.len_slot && a.start == b.start && a.end == b.end
+}
+
+/// Decodes a `std.tape.Span.len_slot` against `n` draws into an optional live slot index.
+/// `std.tape.Span.len_slot` is ABI-fixed as `u64` in `std/tape.blood`, so slot retirement converts
+/// only at `decode_len_slot` / `encode_len_slot`.
+priv fn decode_len_slot(raw: u64, n: u64) -> Option<u64> {
+    if raw < n { .Some(raw) } else { .None }
+}
+
+/// Encodes an optional owning length slot back into `std.tape.Span.len_slot` (`std.u64.MAX` marks
+/// a retired slot, preserving `ShrinkCursor.best(c).spans`'s existing `std.tape.Span` contract).
+priv fn encode_len_slot(slot: Option<u64>) -> u64 {
+    slot ?? std.u64.MAX
+}
+
+/// One occurrence of `sp` deleted from a tape's marked spans, later spans shifted down by the
+/// removed draws and every length slot the deletion moved (or retired) remapped with them.
+/// Originally empty spans survive unless they were the dropped occurrence, fell strictly inside
+/// `sp`, or had their owning length slot retired.
+priv fn span_delete(spans: Vec<std.tape.Span>, sp: std.tape.Span, n: u64) -> Vec<std.tape.Span> {
+    let out = Vec.with_capacity<std.tape.Span>(spans.len())
+    let dropped = false
+    for i in 0..spans.len() {
+        let s = spans[i]
+        if !dropped && span_same(s, sp) {
+            dropped = true
+            continue
+        }
+        let start = span_pos(s.start, sp)
+        let end = span_pos(s.end, sp)
+        let new_slot = span_slot(decode_len_slot(s.len_slot, n), sp)
+        if s.start == s.end {
+            if new_slot is .Some(slot) && !(sp.start < s.start && s.start < sp.end) {
+                out.push(std.tape.Span { len_slot: slot, start, end })
+            }
+        } else if end > start {
+            out.push(std.tape.Span { len_slot: encode_len_slot(new_slot), start, end })
+        }
+    }
+    out
+}
+
+/// A length draw's slot after `sp` is deleted: `.None` stays `.None`, before `sp` it stays put,
+/// after it it shifts down with the draws, and inside it retires to `.None` since no surviving draw
+/// names that count.
+priv fn span_slot(slot: Option<u64>, sp: std.tape.Span) -> Option<u64> {
+    let .Some(s) = slot else { return .None }
+    if s < sp.start {
+        .Some(s)
+    } else if s >= sp.end {
+        .Some(s - (sp.end - sp.start))
+    } else {
+        .None
+    }
+}
+
+/// A position after `sp` is deleted: inside the span it collapses to the span's start, after it
+/// it shifts down by the span's length, and before it it stays put.
+priv fn span_pos(p: u64, sp: std.tape.Span) -> u64 {
+    if p <= sp.start { p } else if p >= sp.end { p - (sp.end - sp.start) } else { sp.start }
+}
+
+/// The marked spans of the siblings `i` and `i + 1` exchanged, their own draws moving with them.
+priv fn span_swap(spans: Vec<std.tape.Span>, i: u64) -> Vec<std.tape.Span> {
+    let s0 = spans[i]
+    let s1 = spans[i + 1]
+    let a = s0.start
+    let b = s0.end
+    let c = s1.end
+    let l1 = c - b
+    let out = Vec.with_capacity<std.tape.Span>(spans.len())
+    for j in 0..spans.len() {
+        if j == i {
+            // The element at the second span moves first, to where the first one began; it keeps
+            // its own length draw.
+            out.push(std.tape.Span { len_slot: swap_pos(s1.len_slot, a, b, c), start: a, end: a + l1 })
+        } else if j == i + 1 {
+            // The first element follows the second: the two blocks were adjacent, so the second
+            // span's end is the end of both. `b` would invert the span whenever `l1 > l0`.
+            out.push(std.tape.Span { len_slot: swap_pos(s0.len_slot, a, b, c), start: a + l1, end: c })
+        } else {
+            let moved = swap_span(spans[j], a, b, c)
+            if moved is .Some(m) { out.push(m) }
+        }
+    }
+    out
+}
+
+/// A marked span `s` under the sibling swap `a..b` / `b..c`: a span wholly inside one block moves
+/// with it, one before, after, or enclosing both blocks stays put, and one that straddles a block
+/// boundary is dropped (its half-moved extent would name the wrong draws). A length slot is remapped
+/// by position, never by containment.
+priv fn swap_span(s: std.tape.Span, a: u64, b: u64, c: u64) -> Option<std.tape.Span> {
+    let slot = swap_pos(s.len_slot, a, b, c)
+    if s.end <= a || s.start >= c || (s.start <= a && c <= s.end) {
+        .Some(std.tape.Span { len_slot: slot, start: s.start, end: s.end })
+    } else if a <= s.start && s.end <= b {
+        .Some(std.tape.Span { len_slot: slot, start: s.start + (c - b), end: s.end + (c - b) })
+    } else if b <= s.start && s.end <= c {
+        .Some(std.tape.Span { len_slot: slot, start: s.start - (b - a), end: s.end - (b - a) })
+    } else {
+        .None
+    }
+}
+
+/// A position under the sibling swap `a..b` and `b..c`: block 0's draws move after block 1's. One
+/// half-open map covers boundaries and 0-based slot indices alike, so a slot exactly at `a` moves
+/// with block 0 and one exactly at `b` moves with block 1.
+priv fn swap_pos(p: u64, a: u64, b: u64, c: u64) -> u64 {
+    if p < a { p } else if p < b { p + (c - b) } else if p < c { p - (b - a) } else { p }
+}
+
+priv const SCAN_LIMIT: u64 = 64

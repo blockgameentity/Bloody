@@ -1,0 +1,745 @@
+/// Git object model and unified object database (`Store`): loose zlib objects + packfiles,
+/// plus pure, fail-closed parsers for blobs, trees, commits, signatures, and annotated tags.
+namespace git.object
+
+/// Maximum compressed loose object size read from disk (64 MiB).
+priv const MAX_LOOSE_COMPRESSED: u64 = 67_108_864u64
+
+/// Maximum number of tag-peeling hops before failing `BadRevSpec`.
+priv const MAX_PEEL_DEPTH: u64 = 16u64
+
+/// A raw decoded Git object (`kind` + uncompressed payload bytes).
+pub struct Object {
+    pub kind: git.ObjectKind
+    pub data: Vec<u8>
+}
+
+/// An object's type and uncompressed byte length.
+@derive(Eq, Show, Copy)
+pub struct Header {
+    pub kind: git.ObjectKind
+    pub size: u64
+}
+
+/// One entry inside a Git tree object.
+@derive(Eq, Show)
+pub struct TreeEntry {
+    pub mode: u32
+    pub name: str
+    pub oid: git.Oid
+}
+
+pub fn TreeEntry.is_dir(e: TreeEntry) -> bool { (e.mode & 0xF000u32) == 0x4000u32 }
+pub fn TreeEntry.is_file(e: TreeEntry) -> bool { (e.mode & 0xF000u32) == 0x8000u32 }
+pub fn TreeEntry.is_executable(e: TreeEntry) -> bool { e.mode == 0x81EDu32 }
+pub fn TreeEntry.is_symlink(e: TreeEntry) -> bool { (e.mode & 0xF000u32) == 0xA000u32 }
+pub fn TreeEntry.is_gitlink(e: TreeEntry) -> bool { (e.mode & 0xF000u32) == 0xE000u32 }
+
+/// A parsed Git tree object.
+pub struct Tree {
+    pub entries: Vec<TreeEntry>
+}
+
+/// Looks up an immediate child by exact `name`.
+pub fn Tree.find(t: Tree, name: str) -> Option<TreeEntry> {
+    for e in t.entries {
+        if e.name == name {
+            return .Some(TreeEntry { mode: e.mode, name: e.name.clone(), oid: e.oid })
+        }
+    }
+    .None
+}
+
+/// Author, committer, or tagger identity + Unix timestamp + timezone offset in minutes.
+@derive(Eq, Show)
+pub struct Signature {
+    pub name: str
+    pub email: str
+    pub timestamp: i64
+    pub tz_offset_min: i32
+}
+
+/// A parsed Git commit object.
+pub struct Commit {
+    pub tree: git.Oid
+    pub parents: Vec<git.Oid>
+    pub author: Signature
+    pub committer: Signature
+    pub message: str
+    pub summary: str
+}
+
+/// A parsed annotated Git tag object.
+pub struct Tag {
+    pub target: git.Oid
+    pub target_kind: git.ObjectKind
+    pub name: str
+    pub tagger: Option<Signature>
+    pub message: str
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure object parsers
+// ---------------------------------------------------------------------------------------------
+
+/// Parses `"<type> <decimal-size>\0"` at the start of an inflated loose object buffer, returning
+/// `(Header, payload_start)`.
+pub fn parse_header_bytes(buf: [u8]) -> (Header, u64) fails { git.Error } {
+    let sp: u64 = std.bytes.find_byte(buf, 0u64, buf.len, ' ')
+    if sp == 0u64 || sp >= buf.len { fail git.Error.BadObject { at: 0u64 } }
+    let .Some(kind) = git.ObjectKind.from_name(buf[0u64..sp]) else {
+        fail git.Error.BadObject { at: 0u64 }
+    }
+    let nul: u64 = std.bytes.find_byte(buf, sp + 1u64, buf.len, 0u8)
+    if nul >= buf.len || nul == sp + 1u64 { fail git.Error.BadObject { at: sp } }
+    let size: u64 = parse_u64_decimal(buf[sp + 1u64..nul], sp + 1u64)?
+    (Header { kind: kind, size: size }, nul + 1u64)
+}
+
+/// Parses a non-empty ASCII decimal u64 without overflow.
+priv fn parse_u64_decimal(raw: [u8], err_at: u64) -> u64 fails { git.Error } {
+    if raw.len == 0u64 || raw.len > 20u64 { fail git.Error.BadObject { at: err_at } }
+    if raw.len > 1u64 && raw[0u64] == '0' { fail git.Error.BadObject { at: err_at } }
+    let val: u64 = 0u64
+    for i in 0u64..raw.len {
+        let c: u8 = raw[i]
+        if c < '0' || c > '9' { fail git.Error.BadObject { at: err_at + i } }
+        let d: u64 = (c - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10u64 { fail git.Error.BadObject { at: err_at + i } }
+        val = val * 10u64 + d
+    }
+    val
+}
+
+/// Decompresses and parses a loose Git object buffer, enforcing `max_bytes` on the payload.
+pub fn parse_loose(raw_zlib: [u8], max_bytes: u64) -> Object fails { git.Error } {
+    let scratch: std.compress.deflate.InflateScratch = std.compress.deflate.InflateScratch.new()
+    parse_loose_with_scratch(raw_zlib, max_bytes, mut scratch)?
+}
+
+/// Decompresses and parses a loose Git object buffer using a reusable inflate scratch.
+pub fn parse_loose_with_scratch(
+    raw_zlib: [u8], max_bytes: u64, mut scratch: std.compress.deflate.InflateScratch,
+) -> Object fails { git.Error } {
+    let cap_out: u64 = if max_bytes > std.u64.MAX - 64u64 { std.u64.MAX } else { max_bytes + 64u64 }
+    let inflated: Vec<u8> = []
+    let opts: std.compress.deflate.Options = std.compress.deflate.Options { max_out: cap_out }
+    let _ = try {
+        std.compress.deflate.inflate_zlib_with_scratch_into(raw_zlib, opts, mut scratch, mut inflated)?
+    } catch {
+        std.compress.deflate.Error.OutputTooLarge => fail git.Error.ObjectTooLarge { size: max_bytes },
+        _ => fail git.Error.DecompressFailed,
+    }
+    let iv: [u8] = inflated.view_of()
+    let (hdr, body_off): (Header, u64) = parse_header_bytes(iv)?
+    if hdr.size > max_bytes { fail git.Error.ObjectTooLarge { size: hdr.size } }
+    if iv.len - body_off != hdr.size { fail git.Error.BadObject { at: body_off } }
+    let payload: Vec<u8> = Vec.with_capacity_u8(hdr.size)
+    if hdr.size > 0u64 { payload.push_bytes(iv[body_off..iv.len]) }
+    Object { kind: hdr.kind, data: payload }
+}
+
+/// Decompresses only the leading 64 bytes of a loose object to read its `(kind, size)` header.
+pub fn parse_loose_header(raw_zlib: [u8]) -> Header fails { git.Error } {
+    let prefix: Vec<u8> = Vec.with_capacity_u8(64u64)
+    let opts: std.compress.deflate.Options = std.compress.deflate.Options { max_out: 64u64 }
+    let _ = try {
+        std.compress.deflate.inflate_zlib_prefix_into(raw_zlib, opts, mut prefix)?
+    } catch {
+        _ => fail git.Error.DecompressFailed,
+    }
+    let (hdr, _): (Header, u64) = parse_header_bytes(prefix.view_of())?
+    hdr
+}
+
+/// Parses raw Git tree payload bytes (`"<octal-mode> <name>\0<raw-oid>"*`).
+pub fn parse_tree(fmt: git.ObjectFormat, data: [u8]) -> Tree fails { git.Error } {
+    let concrete: git.ObjectFormat = if fmt is git.ObjectFormat.Sha256 { git.ObjectFormat.Sha256 } else { git.ObjectFormat.Sha1 }
+    let hash_len: u64 = concrete.hash_len()
+    let entries: Vec<TreeEntry> = []
+    let pos: u64 = 0u64
+    let n: u64 = data.len
+    while pos < n {
+        let sp: u64 = std.bytes.find_byte(data, pos, n, ' ')
+        if sp == pos || sp >= n || sp - pos > 7u64 { fail git.Error.BadObject { at: pos } }
+        let mode: u32 = 0u32
+        for i in pos..sp {
+            let c: u8 = data[i]
+            if c < '0' || c > '7' { fail git.Error.BadObject { at: i } }
+            mode = (mode << 3u32) | (c - '0').to_u32()
+        }
+        let name_start: u64 = sp + 1u64
+        let nul: u64 = std.bytes.find_byte(data, name_start, n, 0u8)
+        if nul == name_start || nul >= n { fail git.Error.BadObject { at: name_start } }
+        let name_raw: [u8] = data[name_start..nul]
+        if !tree_entry_name_safe(name_raw) { fail git.Error.BadObject { at: name_start } }
+        let oid_start: u64 = nul + 1u64
+        if hash_len > n - oid_start { fail git.Error.BadObject { at: oid_start } }
+        let oid: git.Oid = git.Oid.from_bytes(concrete, data[oid_start..oid_start + hash_len])?
+        let name: str = std.text.from_utf8_lossy(name_raw)
+        entries.push(TreeEntry { mode: mode, name: name, oid: oid })
+        pos = oid_start + hash_len
+    }
+    Tree { entries: entries }
+}
+
+/// Rejects unsafe tree entry names: empty, containing `/`, `.`, `..`, or `.git`.
+priv fn tree_entry_name_safe(raw: [u8]) -> bool {
+    if raw.len == 0u64 { return false }
+    if std.bytes.find_byte(raw, 0u64, raw.len, '/') < raw.len { return false }
+    if raw.len == 1u64 && raw[0u64] == '.' { return false }
+    if raw.len == 2u64 && raw[0u64] == '.' && raw[1u64] == '.' { return false }
+    if raw.len == 4u64 && raw[0u64] == '.' && raw[1u64] == 'g' && raw[2u64] == 'i' && raw[3u64] == 't' { return false }
+    true
+}
+
+/// Parses a Git `"Name <email> <unix_ts> <+HHMM|-HHMM>"` signature line.
+pub fn parse_signature(raw: [u8]) -> Signature fails { git.Error } {
+    let gt: u64 = match std.bytes.rfind_byte(raw, '>') {
+        .Some(idx) => idx,
+        .None => fail git.Error.BadObject { at: 0u64 },
+    }
+    let lt: u64 = match std.bytes.rfind_byte(raw[0u64..gt], '<') {
+        .Some(idx) => idx,
+        .None => fail git.Error.BadObject { at: 0u64 },
+    }
+    let name_end: u64 = lt
+    while name_end > 0u64 && raw[name_end - 1u64] == ' ' { name_end -= 1u64 }
+    let name: str = std.text.from_utf8_lossy(raw[0u64..name_end])
+    let email: str = std.text.from_utf8_lossy(raw[lt + 1u64..gt])
+    // Timestamp and timezone after "> "
+    let p: u64 = gt + 1u64
+    while p < raw.len && raw[p] == ' ' { p += 1u64 }
+    if p >= raw.len { fail git.Error.BadObject { at: gt } }
+    let neg_ts: bool = false
+    if raw[p] == '-' { neg_ts = true; p += 1u64 }
+    let ts_start: u64 = p
+    let ts_val: i64 = 0i64
+    while p < raw.len && raw[p] >= '0' && raw[p] <= '9' {
+        let d: i64 = (raw[p] - '0').to_i64()
+        if ts_val > (std.i64.MAX - d) / 10i64 { fail git.Error.BadObject { at: p } }
+        ts_val = ts_val * 10i64 + d
+        p += 1u64
+    }
+    if p == ts_start { fail git.Error.BadObject { at: ts_start } }
+    let timestamp: i64 = if neg_ts { -ts_val } else { ts_val }
+    while p < raw.len && raw[p] == ' ' { p += 1u64 }
+    let tz_min: i32 = 0i32
+    if p + 5u64 <= raw.len {
+        let sign: i32 = if raw[p] == '-' { -1i32 } else if raw[p] == '+' { 1i32 } else { fail git.Error.BadObject { at: p } }
+        let hh: i32 = parse_2digits(raw, p + 1u64)?
+        let mm: i32 = parse_2digits(raw, p + 3u64)?
+        tz_min = sign * (hh * 60i32 + mm)
+    } else if p < raw.len {
+        fail git.Error.BadObject { at: p }
+    }
+    Signature { name: name, email: email, timestamp: timestamp, tz_offset_min: tz_min }
+}
+
+priv fn parse_2digits(raw: [u8], at: u64) -> i32 fails { git.Error } {
+    let a: u8 = raw[at]
+    let b: u8 = raw[at + 1u64]
+    if a < '0' || a > '9' || b < '0' || b > '9' { fail git.Error.BadObject { at: at } }
+    ((a - '0').to_i32() * 10i32) + (b - '0').to_i32()
+}
+
+/// Extracts the first non-empty line of a commit message as its summary.
+priv fn first_line(msg: str) -> str {
+    let n: u64 = msg.len()
+    let start: u64 = 0u64
+    while start < n {
+        let nl: u64 = std.bytes.find_byte(msg, start, n, '\n')
+        let end: u64 = nl
+        if end > start && msg.byte(end - 1u64) == '\r' { end -= 1u64 }
+        if end > start { return msg[start..end].clone() }
+        start = if nl < n { nl + 1u64 } else { n }
+    }
+    ""
+}
+
+/// Parses raw Git commit payload bytes.
+pub fn parse_commit(fmt: git.ObjectFormat, data: [u8]) -> Commit fails { git.Error } {
+    let concrete: git.ObjectFormat = if fmt is git.ObjectFormat.Sha256 { git.ObjectFormat.Sha256 } else { git.ObjectFormat.Sha1 }
+    let hex_len: u64 = concrete.hex_len()
+    let has_tree: bool = false
+    let tree: git.Oid = git.Oid.zero(concrete)
+    let parents: Vec<git.Oid> = []
+    let has_author: bool = false
+    let author: Signature = Signature { name: "", email: "", timestamp: 0i64, tz_offset_min: 0i32 }
+    let has_committer: bool = false
+    let committer: Signature = Signature { name: "", email: "", timestamp: 0i64, tz_offset_min: 0i32 }
+
+    let pos: u64 = 0u64
+    let n: u64 = data.len
+    while pos < n {
+        let nl: u64 = std.bytes.find_byte(data, pos, n, '\n')
+        if nl == pos {
+            pos += 1u64
+            break
+        }
+        let line: [u8] = data[pos..nl]
+        let next_pos: u64 = if nl < n { nl + 1u64 } else { n }
+        if line[0u64] == ' ' {
+            // Continuation of multi-line header (e.g. gpgsig / mergetag)
+            pos = next_pos
+            continue
+        }
+        let sp: u64 = std.bytes.find_byte(line, 0u64, line.len, ' ')
+        if sp >= line.len { fail git.Error.BadObject { at: pos } }
+        let key: [u8] = line[0u64..sp]
+        let val: [u8] = line[sp + 1u64..line.len]
+        if std.bytes.eq(key, b"tree") {
+            if val.len != hex_len { fail git.Error.BadObject { at: pos } }
+            tree = git.Oid.from_hex(val)?
+            has_tree = true
+        } else if std.bytes.eq(key, b"parent") {
+            if val.len != hex_len { fail git.Error.BadObject { at: pos } }
+            parents.push(git.Oid.from_hex(val)?)
+        } else if std.bytes.eq(key, b"author") {
+            author = parse_signature(val)?
+            has_author = true
+        } else if std.bytes.eq(key, b"committer") {
+            committer = parse_signature(val)?
+            has_committer = true
+        }
+        pos = next_pos
+    }
+    if !has_tree || !has_author || !has_committer {
+        fail git.Error.BadObject { at: 0u64 }
+    }
+    let message: str = if pos <= n { std.text.from_utf8_lossy(data[pos..n]) } else { "" }
+    let summary: str = first_line(message)
+    Commit {
+        tree: tree,
+        parents: parents,
+        author: author,
+        committer: committer,
+        message: message,
+        summary: summary,
+    }
+}
+
+/// Parses raw Git annotated tag payload bytes.
+pub fn parse_tag(fmt: git.ObjectFormat, data: [u8]) -> Tag fails { git.Error } {
+    let concrete: git.ObjectFormat = if fmt is git.ObjectFormat.Sha256 { git.ObjectFormat.Sha256 } else { git.ObjectFormat.Sha1 }
+    let hex_len: u64 = concrete.hex_len()
+    let has_target: bool = false
+    let target: git.Oid = git.Oid.zero(concrete)
+    let has_kind: bool = false
+    let target_kind: git.ObjectKind = git.ObjectKind.Commit
+    let has_name: bool = false
+    let name: str = ""
+    let tagger: Option<Signature> = .None
+
+    let pos: u64 = 0u64
+    let n: u64 = data.len
+    while pos < n {
+        let nl: u64 = std.bytes.find_byte(data, pos, n, '\n')
+        if nl == pos {
+            pos += 1u64
+            break
+        }
+        let line: [u8] = data[pos..nl]
+        let next_pos: u64 = if nl < n { nl + 1u64 } else { n }
+        if line[0u64] == ' ' { pos = next_pos; continue }
+        let sp: u64 = std.bytes.find_byte(line, 0u64, line.len, ' ')
+        if sp >= line.len { fail git.Error.BadObject { at: pos } }
+        let key: [u8] = line[0u64..sp]
+        let val: [u8] = line[sp + 1u64..line.len]
+        if std.bytes.eq(key, b"object") {
+            if val.len != hex_len { fail git.Error.BadObject { at: pos } }
+            target = git.Oid.from_hex(val)?
+            has_target = true
+        } else if std.bytes.eq(key, b"type") {
+            let .Some(k) = git.ObjectKind.from_name(val) else { fail git.Error.BadObject { at: pos } }
+            target_kind = k
+            has_kind = true
+        } else if std.bytes.eq(key, b"tag") {
+            name = std.text.from_utf8_lossy(val)
+            has_name = true
+        } else if std.bytes.eq(key, b"tagger") {
+            tagger = .Some(parse_signature(val)?)
+        }
+        pos = next_pos
+    }
+    if !has_target || !has_kind || !has_name { fail git.Error.BadObject { at: 0u64 } }
+    let message: str = if pos <= n { std.text.from_utf8_lossy(data[pos..n]) } else { "" }
+    Tag { target: target, target_kind: target_kind, name: name, tagger: tagger, message: message }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Unified Store (packs + loose objects + optional alternates)
+// ---------------------------------------------------------------------------------------------
+
+/// Unified read-only object database covering loose objects under `objects/xx/yyyy...` and all
+/// `.idx`/`.pack` pairs under `objects/pack/`, plus 1-level `objects/info/alternates`.
+pub struct Store {
+    pub format: git.ObjectFormat
+    pub objects_dir: str
+    pub max_object_bytes: u64 = git.pack.DEFAULT_MAX_OBJECT_BYTES
+    priv packs: git.pack.Set
+    priv extra_obj_dirs: Vec<str>
+    priv shallow: std.Set<git.Oid>
+    priv scratch: std.compress.deflate.InflateScratch
+}
+
+/// A filesystem may lack physical directory identities. In that case resolved paths still
+/// collapse symlinks, and this cap bounds repeated scans through otherwise indistinguishable aliases.
+priv const MAX_UNIDENTIFIED_DIRS: u64 = 256
+
+priv struct Directories {
+    priv paths: std.BTreeSet<str> = std.BTreeSet.new()
+    priv ids: std.BTreeSet<std.sys.FileId> = std.BTreeSet.new()
+    priv unidentified: u64 = 0
+}
+
+priv fn Directories.admit(mut dirs: Directories, path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !dirs.paths.insert(path.clone()) { return .None }
+    let missing: bool = false
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?)
+    } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => { missing = true; .None },
+        std.sys.IoError { .. } => .None,
+    }
+    if st is .Some(meta) {
+        if !(meta.kind is .Dir) { missing = true }
+        else if meta.file_id() is .Some(id) {
+            if !dirs.ids.insert(id) { return .None }
+            return .Some(git.resolve_object_path(path))
+        }
+    }
+    let resolved = git.resolve_object_path(path)
+    if resolved != path && !dirs.paths.insert(resolved.clone()) { return .None }
+    if !missing {
+        if dirs.unidentified >= MAX_UNIDENTIFIED_DIRS { fail std.sys.io(.Invalid, path) }
+        dirs.unidentified += 1
+    }
+    .Some(resolved)
+}
+
+/// Opens the object database for `repo` (auto-detecting SHA-1 vs SHA-256 from repo config).
+/// A filesystem without directory IDs uses resolved paths and allows up to 256 unidentified
+/// object directories and 256 unidentified pack directories; exceeding either fails `IoKind.Invalid`.
+pub fn Store.open(repo: git.Repo) -> Store needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let fmt: git.ObjectFormat = repo.object_format()?
+    let obj_dir: str = repo.objects_dir()
+    let packs_dir: str = repo.packs_dir()
+    let packs: git.pack.Set = git.pack.Set.open_dir(fmt, packs_dir)?
+    let extra: Vec<str> = read_alternates(obj_dir)?
+    let pack_dirs = Directories {}
+    let _ = pack_dirs.admit(packs_dir)?
+    for alt_dir in extra {
+        let alt_packs_dir: str = std.path.join_in(std.path.host_flavor(), alt_dir, "pack")
+        if pack_dirs.admit(alt_packs_dir)? is .Some(dir) { packs.append_dir(dir)? }
+    }
+    let shallow: std.Set<git.Oid> = read_shallow(repo.common_dir, fmt)?
+    Store {
+        format: fmt,
+        objects_dir: obj_dir,
+        packs: packs,
+        extra_obj_dirs: extra,
+        shallow: shallow,
+        scratch: std.compress.deflate.InflateScratch.new(),
+    }
+}
+
+/// Opens an object database directly at `objects_dir` with explicit `fmt`.
+pub fn Store.open_dir(objects_dir: str, fmt: git.ObjectFormat) -> Store needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let packs_dir: str = std.path.join_in(std.path.host_flavor(), objects_dir, "pack")
+    let packs: git.pack.Set = git.pack.Set.open_dir(fmt, packs_dir)?
+    Store {
+        format: if fmt is git.ObjectFormat.Sha256 { git.ObjectFormat.Sha256 } else { git.ObjectFormat.Sha1 },
+        objects_dir: objects_dir.clone(),
+        packs: packs,
+        extra_obj_dirs: [],
+        shallow: std.Set.new(),
+        scratch: std.compress.deflate.InflateScratch.new(),
+    }
+}
+
+/// Whether `oid` is listed in `<common_dir>/shallow` (a grafted root whose parents are absent).
+pub fn Store.is_shallow(store: Store, oid: git.Oid) -> bool {
+    store.shallow.contains(oid)
+}
+
+/// Reads `<common_dir>/shallow` (bounded to 4 MiB) into a set of shallow-boundary commit OIDs.
+priv fn read_shallow(common_dir: str, fmt: git.ObjectFormat) -> std.Set<git.Oid> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: std.Set<git.Oid> = std.Set.new()
+    let p: str = std.path.join_in(std.path.host_flavor(), common_dir, "shallow")
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(p, 4_194_304u64)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return out,
+        std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => return out,
+        std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => return out,
+        _ => ?,
+    }
+    let hex_len: u64 = fmt.hex_len()
+    let v: [u8] = raw.view_of()
+    let i: u64 = 0u64
+    while i < v.len {
+        let nl: u64 = std.bytes.find_byte(v, i, v.len, '\n')
+        let end: u64 = nl
+        if end > i && v[end - 1u64] == '\r' { end -= 1u64 }
+        if end - i == hex_len {
+            if git.Oid.try_from_hex(v[i..end]) is .Some(id) {
+                let _ = out.insert(id)
+            }
+        }
+        i = if nl < v.len { nl + 1u64 } else { v.len }
+    }
+    out
+}
+
+/// Reads optional `objects/info/alternates` (bounded to 64 KiB), admitting each object directory
+/// once and excluding the primary. Resolve through symlinks before interpreting a following `..`.
+priv fn read_alternates(objects_dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let alt_path: str = std.path.join_in(flavor, std.path.join_in(flavor, objects_dir, "info"), "alternates")
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(alt_path, 65_536u64)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return out,
+        std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => return out,
+        std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => return out,
+        _ => ?,
+    }
+    let seen = Directories {}
+    let _ = seen.admit(objects_dir)?
+    let v: [u8] = raw.view_of()
+    let i: u64 = 0u64
+    while i < v.len {
+        let nl: u64 = std.bytes.find_byte(v, i, v.len, '\n')
+        let end: u64 = nl
+        if end > i && v[end - 1u64] == '\r' { end -= 1u64 }
+        if end > i && v[i] != '#' {
+            let line_opt: Option<str> = try { .Some(std.bytes.to_str(v[i..end])?) } catch { std.Malformed { .. } => .None }
+            if line_opt is .Some(line) {
+                let target: str = std.path.join_in(flavor, objects_dir, line)
+                if seen.admit(target)? is .Some(resolved) { out.push(resolved) }
+            }
+        }
+        i = if nl < v.len { nl + 1u64 } else { v.len }
+    }
+    out
+}
+
+/// Path to loose object `oid` under `obj_dir`.
+priv fn loose_path(obj_dir: str, oid: git.Oid) -> str {
+    let hex: str = oid.to_hex()
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    std.path.join_in(flavor, std.path.join_in(flavor, obj_dir, hex[0u64..2u64].clone()), hex[2u64..hex.len()].clone())
+}
+
+/// Tries to read a loose object from `obj_dir`, returning `None` on `NotFound`.
+priv fn try_read_loose_file(obj_dir: str, oid: git.Oid) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let path: str = loose_path(obj_dir, oid)
+    try {
+        .Some(std.sys.Fs.read_regular_bounded(path, MAX_LOOSE_COMPRESSED)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => .None,
+        std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => fail git.Error.ObjectTooLarge { size: MAX_LOOSE_COMPRESSED },
+        _ => ?,
+    }
+}
+
+/// Reads an object by `oid` (checks loaded packs first, then loose object storage).
+pub fn Store.read(mut store: Store, oid: git.Oid) -> Object needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if oid.format() != store.format { fail git.Error.InvalidOid }
+    if store.packs.locate(oid) is .Some(_) {
+        let raw: git.pack.RawObject = store.packs.read(oid)?
+        return Object { kind: raw.kind, data: raw.data }
+    }
+    if try_read_loose_file(store.objects_dir, oid)? is .Some(zbytes) {
+        return parse_loose_with_scratch(zbytes.view_of(), store.max_object_bytes, mut store.scratch)?
+    }
+    for alt in store.extra_obj_dirs {
+        if try_read_loose_file(alt, oid)? is .Some(zbytes) {
+            return parse_loose_with_scratch(zbytes.view_of(), store.max_object_bytes, mut store.scratch)?
+        }
+    }
+    fail git.Error.ObjectNotFound
+}
+
+/// Reads an object's `(kind, size)` header.
+pub fn Store.read_header(mut store: Store, oid: git.Oid) -> Header needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if oid.format() != store.format { fail git.Error.InvalidOid }
+    if store.packs.locate(oid) is .Some(_) {
+        let (kind, size): (git.ObjectKind, u64) = store.packs.read_header(oid)?
+        return Header { kind: kind, size: size }
+    }
+    if try_read_loose_file(store.objects_dir, oid)? is .Some(zbytes) {
+        return parse_loose_header(zbytes.view_of())?
+    }
+    for alt in store.extra_obj_dirs {
+        if try_read_loose_file(alt, oid)? is .Some(zbytes) {
+            return parse_loose_header(zbytes.view_of())?
+        }
+    }
+    fail git.Error.ObjectNotFound
+}
+
+/// Checks whether `oid` exists in packs or loose storage without decompressing it.
+pub fn Store.exists(store: Store, oid: git.Oid) -> bool needs { std.sys.Fs } {
+    if oid.format() != store.format { return false }
+    if store.packs.locate(oid) is .Some(_) { return true }
+    let p: str = loose_path(store.objects_dir, oid)
+    let ok: bool = try { std.sys.Fs.stat(p)?.kind is std.sys.FileKind.File } catch { std.sys.IoError { .. } => false }
+    if ok { return true }
+    for alt in store.extra_obj_dirs {
+        let ap: str = loose_path(alt, oid)
+        if (try { std.sys.Fs.stat(ap)?.kind is std.sys.FileKind.File } catch { std.sys.IoError { .. } => false }) { return true }
+    }
+    false
+}
+
+/// Reads a blob payload by `oid`, failing `BadObject` if the object is not a blob.
+pub fn Store.read_blob(mut store: Store, oid: git.Oid) -> Vec<u8> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let obj: Object = store.read(oid)?
+    if !(obj.kind is git.ObjectKind.Blob) { fail git.Error.BadObject { at: 0u64 } }
+    obj.data
+}
+
+/// Reads and parses a tree by `oid`.
+pub fn Store.read_tree(mut store: Store, oid: git.Oid) -> Tree needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let obj: Object = store.read(oid)?
+    if !(obj.kind is git.ObjectKind.Tree) { fail git.Error.BadObject { at: 0u64 } }
+    parse_tree(store.format, obj.data.view_of())?
+}
+
+/// Reads and parses a commit by `oid`.
+pub fn Store.read_commit(mut store: Store, oid: git.Oid) -> Commit needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let obj: Object = store.read(oid)?
+    if !(obj.kind is git.ObjectKind.Commit) { fail git.Error.BadObject { at: 0u64 } }
+    parse_commit(store.format, obj.data.view_of())?
+}
+
+/// Reads and parses an annotated tag by `oid`.
+pub fn Store.read_tag(mut store: Store, oid: git.Oid) -> Tag needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let obj: Object = store.read(oid)?
+    if !(obj.kind is git.ObjectKind.Tag) { fail git.Error.BadObject { at: 0u64 } }
+    parse_tag(store.format, obj.data.view_of())?
+}
+
+/// Peels annotated tags until reaching a non-tag object (returning its OID and kind).
+pub fn Store.peel_non_tag(mut store: Store, oid: git.Oid) -> (git.Oid, git.ObjectKind) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let cur: git.Oid = oid
+    for _ in 0u64..MAX_PEEL_DEPTH {
+        let obj: Object = store.read(cur)?
+        if obj.kind is git.ObjectKind.Tag {
+            let tag: Tag = parse_tag(store.format, obj.data.view_of())?
+            cur = tag.target
+        } else {
+            return (cur, obj.kind)
+        }
+    }
+    fail git.Error.BadRevSpec
+}
+
+/// Peels annotated tags to a commit, returning `(commit_oid, Commit)`.
+pub fn Store.peel_to_commit(mut store: Store, oid: git.Oid) -> (git.Oid, Commit) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let cur: git.Oid = oid
+    for _ in 0u64..MAX_PEEL_DEPTH {
+        let obj: Object = store.read(cur)?
+        if obj.kind is git.ObjectKind.Tag {
+            let tag: Tag = parse_tag(store.format, obj.data.view_of())?
+            cur = tag.target
+        } else if obj.kind is git.ObjectKind.Commit {
+            return (cur, parse_commit(store.format, obj.data.view_of())?)
+        } else {
+            fail git.Error.BadRevSpec
+        }
+    }
+    fail git.Error.BadRevSpec
+}
+
+/// Peels annotated tags / commits to a tree OID.
+pub fn Store.peel_to_tree(mut store: Store, oid: git.Oid) -> git.Oid needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let cur: git.Oid = oid
+    for _ in 0u64..MAX_PEEL_DEPTH {
+        let obj: Object = store.read(cur)?
+        match obj.kind {
+            git.ObjectKind.Tree => return cur,
+            git.ObjectKind.Commit => return parse_commit(store.format, obj.data.view_of())?.tree,
+            git.ObjectKind.Tag => cur = parse_tag(store.format, obj.data.view_of())?.target,
+            git.ObjectKind.Blob => fail git.Error.BadRevSpec,
+        }
+    }
+    fail git.Error.BadRevSpec
+}
+
+/// Resolves a `/`-separated relative path inside `tree_oid`, returning its `TreeEntry`.
+pub fn Store.read_tree_path(mut store: Store, tree_oid: git.Oid, rel_path: str) -> TreeEntry needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if rel_path.len() == 0u64 { fail git.Error.PathNotFound }
+    let cur_tree: git.Oid = tree_oid
+    let start: u64 = 0u64
+    let n: u64 = rel_path.len()
+    while start < n {
+        let slash: u64 = std.bytes.find_byte(rel_path, start, n, '/')
+        let seg: str = rel_path[start..slash].clone()
+        if seg.len() == 0u64 { fail git.Error.PathNotFound }
+        let tree: Tree = store.read_tree(cur_tree)?
+        let .Some(ent) = tree.find(seg) else { fail git.Error.PathNotFound }
+        if slash >= n { return ent }
+        if !ent.is_dir() { fail git.Error.PathNotFound }
+        cur_tree = ent.oid
+        start = slash + 1u64
+    }
+    fail git.Error.PathNotFound
+}
+
+/// Resolves an abbreviated or full hex object prefix (minimum 4 hex characters) across loaded packs
+/// and loose object fanout directories. Fails `AmbiguousPrefix` if more than one distinct OID matches.
+pub fn Store.resolve_prefix(store: Store, hex_prefix: str) -> git.Oid needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let plen: u64 = hex_prefix.len()
+    let max_hex: u64 = store.format.hex_len()
+    if plen < 4u64 || plen > max_hex { fail git.Error.InvalidOid }
+    for i in 0u64..plen {
+        if std.enc.hex_nibble(hex_prefix.byte(i)) is .None { fail git.Error.InvalidOid }
+    }
+    if plen == max_hex {
+        let id: git.Oid = git.Oid.from_hex(hex_prefix)?
+        if store.exists(id) { return id }
+        fail git.Error.ObjectNotFound
+    }
+    let matches: Vec<git.Oid> = []
+    store.packs.find_prefix(hex_prefix, 4u64, mut matches)
+    // Also scan loose fanout directory objects/<xx>/
+    let lower_bytes: Vec<u8> = Vec.with_capacity_u8(plen)
+    for i in 0u64..plen { lower_bytes.push(std.text.ascii_lower(hex_prefix.byte(i))) }
+    let lower_pre: str = std.text.from_utf8_lossy(lower_bytes.view_of())
+    let dir_name: str = lower_pre[0u64..2u64].clone()
+    let tail_pre: str = lower_pre[2u64..plen].clone()
+    let want_tail_len: u64 = max_hex - 2u64
+    scan_loose_prefix_dir(store.objects_dir, dir_name, tail_pre, want_tail_len, mut matches)?
+    for alt in store.extra_obj_dirs {
+        if matches.len() > 1u64 { break }
+        scan_loose_prefix_dir(alt, dir_name, tail_pre, want_tail_len, mut matches)?
+    }
+    if matches.len() == 0u64 { fail git.Error.ObjectNotFound }
+    if matches.len() > 1u64 { fail git.Error.AmbiguousPrefix }
+    matches[0u64]
+}
+priv fn scan_loose_prefix_dir(
+    dir: str, dir_name: str, tail_pre: str, want_tail_len: u64, mut matches: Vec<git.Oid>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fanout_dir: str = std.path.join_in(std.path.host_flavor(), dir, dir_name)
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(fanout_dir)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return,
+        std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => return,
+        _ => ?,
+    }
+    for de in entries {
+        if de.name.len() != want_tail_len { continue }
+        if !std.text.starts_with(de.name, tail_pre) { continue }
+        let full_hex: str = "${dir_name}${de.name}"
+        let id_opt: Option<git.Oid> = git.Oid.try_from_hex(full_hex)
+        if id_opt is .Some(id) {
+            let dup: bool = for m in matches { if m == id { break true } } else { false }
+            if !dup { matches.push(id) }
+        }
+    }
+}

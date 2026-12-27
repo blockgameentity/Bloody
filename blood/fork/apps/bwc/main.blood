@@ -1,0 +1,530 @@
+/// `bwc`: `wc -l -w -c -m -L` in Blood, over 256 KiB streaming reads. A byte-only regular file
+/// answers from `stat_fd` without reading (so `bwc -c < huge` and `LC_ALL=C bwc -m < huge` are
+/// O(1)), pure ASCII, single-byte and UTF-8 chunks take single-pass 64-byte SIMD loops,
+/// `LC_ALL`/`LC_CTYPE`/`LANG` decide between byte and UTF-8 counting, operands are pre-statted
+/// and streamed row-by-row (exiting immediately on `EPIPE`), and raw non-UTF-8 path bytes are
+/// preserved end-to-end without lossy replacement. `-` reads stdin while `-- -` reads the literal
+/// file named `-`.
+namespace bwc
+
+/// The release triple: the one place this build's `X.Y.Z` is stated. `--version` derives from it.
+pub const VERSION_TRIPLE: str = "0.1.0"
+
+/// `--version`'s line and the name `cli.parse_versioned` is told, derived so the number above is
+/// the only copy.
+pub const VERSION: str = "bwc ${VERSION_TRIPLE}"
+
+pub const HELP: str = "usage: bwc [OPTION]... [FILE]...\nPrint newline, word, character, byte and maximum line length counts.\n  -l, --lines            count newlines\n  -w, --words            count whitespace-separated words\n  -c, --bytes            count bytes\n  -m, --chars            count UTF-8 characters\n  -L, --max-line-length  longest display line\n  -h, --help             show this help\n  -V, --version          show the version\nWith no FILE, or when FILE is `-` before `--`, read standard input.\nPass `-- -` to read a literal file named `-`. The default is -l -w -c.\nExits 0 on success, 1 on an invalid flag or an I/O error.\n"
+
+@derive(Copy)
+pub enum Fault {
+    Help,
+    Version,
+    Completion { shell: cli.Shell },
+    Usage,
+}
+
+@derive(Copy)
+priv enum WriteRes {
+    Ok,
+    BrokenPipe,
+    Err,
+}
+
+/// One resolved input operand and the lossless OS path printed beside its counts.
+pub struct Input {
+    path: std.path.OsPath,
+    stdin: bool,
+}
+
+pub struct Options {
+    want: Wants,
+    inputs: Vec<Input>,
+}
+
+@derive(cli.Command, Copy)
+priv struct Cli {
+    @cli.Command(short: "l") priv lines: bool,
+    @cli.Command(short: "w") priv words: bool,
+    @cli.Command(short: "c") priv bytes: bool,
+    @cli.Command(short: "m") priv chars: bool,
+    @cli.Command(short: "L") priv max_line_length: bool,
+}
+
+priv fn bwc_spec() -> cli.Spec {
+    cli.with_version(cli.describe<Cli>("bwc"), VERSION)
+}
+
+pub fn parse_raw_words(raw_words: Vec<std.bytes.Bytes>) -> Options fails { Fault } {
+    let spec: cli.Spec = bwc_spec()
+    let flag_words: Vec<str> = Vec.with_capacity<str>(raw_words.len())
+    let inputs: Vec<Input> = Vec.new()
+    let after_dash: bool = false
+    let skip: u64 = 0u64
+    for rw in raw_words {
+        let v: [u8] = rw.view_of()
+        if after_dash {
+            inputs.push(Input { path: std.path.OsPath.from_bytes(v), stdin: false })
+        } else if skip > 0u64 {
+            skip -= 1u64
+            let s: str = try { std.bytes.to_str(v)? } catch { std.Malformed { .. } => fail Fault.Usage }
+            flag_words.push(s)
+        } else if std.bytes.eq(v, b"--") {
+            after_dash = true
+            flag_words.push("--")
+        } else if std.bytes.eq(v, b"-") {
+            inputs.push(Input { path: std.path.OsPath.from_str("-"), stdin: true })
+        } else if v.len > 1u64 && v[0u64] == '-' {
+            let s: str = try { std.bytes.to_str(v)? } catch { std.Malformed { .. } => fail Fault.Usage }
+            skip = cli.next_value_words_bytes(spec, v)
+            flag_words.push(s)
+        } else {
+            inputs.push(Input { path: std.path.OsPath.from_bytes(v), stdin: false })
+        }
+    }
+    let m: cli.Matches = try { cli.matches(move spec, flag_words)? } catch {
+        cli.Usage { kind, .. } => fail match kind {
+            .Version => Fault.Version,
+            .Help => Fault.Help,
+            .Completion { shell } => Fault.Completion { shell },
+            .Error => Fault.Usage,
+        },
+    }
+    let c: Cli = try { cli.Command.decode<Cli>(m, cli.ROOT_CMD)? } catch { cli.Usage { .. } => fail Fault.Usage }
+    let any: bool = c.lines || c.words || c.bytes || c.chars || c.max_line_length
+    let want: Wants = if any {
+        Wants { lines: c.lines, words: c.words, bytes: c.bytes, chars: c.chars, max_line: c.max_line_length }
+    } else {
+        Wants.standard()
+    }
+    Options { want, inputs }
+}
+
+/// How many columns the options print.
+pub fn column_count(w: Wants) -> u64 {
+    let n: u64 = 0
+    if w.lines { n = n + 1 }
+    if w.words { n = n + 1 }
+    if w.chars { n = n + 1 }
+    if w.bytes { n = n + 1 }
+    if w.max_line { n = n + 1 }
+    n
+}
+
+/// Appends `n` right-aligned in `width` ASCII spaces onto `out`.
+priv fn push_padded(mut out: std.bytes.Bytes, n: u64, width: u64) {
+    let d: u64 = std.text.decimal_len(n)
+    if width > d {
+        for _i in 0..width - d { out.push_byte(' ') }
+    }
+    out.push_u64(n)
+}
+
+/// GNU `wc`'s print width, which it settles from the inputs' sizes before reading any of them:
+/// the digits of the regular inputs' total size, raised to seven when any input is not a regular
+/// file (a pipe or a device). An input that could not be statted adds nothing, even first. A lone
+/// input printing a single column is never statted at all, so its width is one.
+pub fn number_width(sizeds: Vec<Sized>) -> u64 {
+    let minimum: u64 = 1u64
+    let total: u64 = 0u64
+    for s in sizeds {
+        if s.statted {
+            if s.regular { total = sat_add(total, s.len) } else { minimum = 7u64 }
+        }
+    }
+    let d: u64 = std.text.decimal_len(total)
+    if d < minimum { minimum } else { d }
+}
+
+/// Appends `name` as GNU `wc` renders it: raw bytes unless `name` contains a newline, in
+/// which case shell-escaped single-quoted segments (`'a'$'\n''b'`) keep one file on one row.
+priv fn push_wc_name(mut out: std.bytes.Bytes, name: [u8]) {
+    if std.bytes.find_byte(name, 0u64, name.len, '\n') >= name.len {
+        out.push_bytes(name)
+        return
+    }
+    out.push_byte('\'')
+    let in_q: bool = true
+    let i: u64 = 0u64
+    while i < name.len {
+        let b: u8 = name[i]
+        if b == '\n' {
+            if in_q { out.push_byte('\''); in_q = false }
+            out.push_str("$'")
+            while i < name.len && name[i] == '\n' {
+                out.push_str("\\n")
+                i += 1u64
+            }
+            out.push_byte('\'')
+        } else if b == '\'' {
+            if in_q { out.push_byte('\'') }
+            out.push_str("\\''")
+            in_q = true
+            i += 1u64
+        } else {
+            if !in_q { out.push_byte('\''); in_q = true }
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    if in_q { out.push_byte('\'') }
+}
+
+/// Appends one `wc` line (columns in GNU's order, optional escaped `name`, and `'\n'`) onto `out`.
+priv fn push_row(mut out: std.bytes.Bytes, w: Wants, c: Counts, width: u64, name: [u8]) {
+    let start: u64 = out.len()
+    if w.lines { push_padded(mut out, c.lines, width) }
+    if w.words { if out.len() > start { out.push_byte(' ') }; push_padded(mut out, c.words, width) }
+    if w.chars { if out.len() > start { out.push_byte(' ') }; push_padded(mut out, c.chars, width) }
+    if w.bytes { if out.len() > start { out.push_byte(' ') }; push_padded(mut out, c.bytes, width) }
+    if w.max_line { if out.len() > start { out.push_byte(' ') }; push_padded(mut out, c.max_line, width) }
+    if name.len > 0u64 {
+        if out.len() > start { out.push_byte(' ') }
+        push_wc_name(mut out, name)
+    }
+    out.push_byte('\n')
+}
+
+/// Formats one `wc` line with raw non-UTF-8 `name` bytes into a `Bytes` buffer.
+priv fn render_bytes(w: Wants, c: Counts, width: u64, name: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len + 64u64)
+    push_row(mut out, w, c, width, name)
+    out
+}
+
+/// One `wc` line as UTF-8 `str`: the requested columns in GNU's order, then the name.
+pub fn render(w: Wants, c: Counts, width: u64, name: str) -> str {
+    let out: std.bytes.Bytes = render_bytes(w, c, width, name)
+    try { (out).to_str()? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()) }
+}
+
+priv fn write_stdout_bytes(data: [u8]) -> WriteRes needs { std.sys.Stdio } {
+    try {
+        if std.sys.Stdio.write_out_or_broken_pipe(data)? { WriteRes.Ok } else { WriteRes.BrokenPipe }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bwc: <stdout>: $kind")
+            WriteRes.Err
+        },
+    }
+}
+
+priv fn write_stdout(text: str) -> WriteRes needs { std.sys.Stdio } {
+    write_stdout_bytes(text)
+}
+
+priv fn write_info(text: str) -> u8 needs { std.sys.Stdio } {
+    if write_stdout(text) is WriteRes.Err { 1u8 } else { 0u8 }
+}
+
+/// Writes `bwc: <path>: <kind>\n` to stderr preserving raw non-UTF-8 `path` bytes; a failed write is dropped.
+priv fn write_stderr_path_err(path: [u8], kind: std.sys.IoKind) needs { std.sys.Stdio } {
+    let line: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len + 32u64)
+    line.push_str("bwc: ")
+    line.push_bytes(path)
+    line.push_str(": $kind\n")
+    let _ = (try std.sys.Stdio.write_err_bytes(line.view_of())).ok()
+}
+
+priv const OUT_BUF_BYTES: u64 = 65_536u64
+priv const BATCH_MIN_FILES: u64 = 16u64
+priv const BATCH_MIN_BYTES: u64 = 524_288u64
+priv const BATCH_MAX_FILES: u64 = 256u64
+priv const BATCH_MAX_BYTES: u64 = 33_554_432u64
+priv const PAR_STAT_MIN_FILES: u64 = 64u64
+
+@derive(Copy)
+priv enum FlushMode {
+    Buffered,
+    Now,
+}
+
+priv fn flush_out(mut out: std.bytes.Bytes) -> WriteRes needs { std.sys.Stdio } {
+    if out.len() == 0u64 { return WriteRes.Ok }
+    let res: WriteRes = write_stdout_bytes(out.view_of())
+    out.clear()
+    res
+}
+
+/// Whether raw OS `path` names a canonical POSIX descriptor alias kept as a batch barrier.
+/// Non-Linux targets are gated out by `supports_file_batch` because Darwin `/dev/fd/N` shares
+/// open file descriptions across alternate spellings (such as `/dev/./fd/0`) and symlinks.
+priv fn is_fd_alias(path: [u8]) -> bool {
+    std.bytes.eq(path, b"/dev/stdin")
+        || std.bytes.eq(path, b"/dev/stdout")
+        || std.bytes.eq(path, b"/dev/stderr")
+        || std.bytes.starts_with(path, b"/dev/fd/")
+        || std.bytes.starts_with(path, b"/proc/self/fd/")
+        || std.bytes.starts_with(path, b"/proc/thread-self/fd/")
+}
+
+priv fn stdin_sized(stdin_mode: StdinMode) -> Sized needs { std.sys.Fs, std.os.Libc } {
+    if stdin_mode is .NativeFd {
+        probe_stdin()
+    } else {
+        Sized { statted: true, regular: false, len: 0u64, rest: 0u64 }
+    }
+}
+
+/// Extends a bounded run of consecutive non-stdin regular files smaller than `STRIPE_MIN`.
+/// Stdin, fd aliases, missing paths, directories, FIFOs/devices, and large files act as barriers
+/// so we never race shared descriptors, block on a FIFO open, or nest striping inside a batch.
+priv fn plan_file_batch(inputs: [Input], sizeds: [Sized], start: u64) -> (u64, u64) {
+    let j: u64 = start
+    let bytes: u64 = 0u64
+    while j < inputs.len() && j - start < BATCH_MAX_FILES {
+        if inputs[j].stdin || is_fd_alias(inputs[j].path.view_of()) { break }
+        let s: Sized = sizeds[j]
+        if !s.statted || !s.regular || s.len >= STRIPE_MIN { break }
+        if j > start && sat_add(bytes, s.len) > BATCH_MAX_BYTES { break }
+        bytes = sat_add(bytes, s.len)
+        j += 1u64
+    }
+    (j, bytes)
+}
+
+/// Emits one operand's error (if any) and row in input order, returning `(write_res, pushed_row)`.
+priv fn emit_outcome(
+    mut out_buf: std.bytes.Bytes, mut total: Counts, mut bad: bool,
+    inp: Input, move outcome: Result<Counts, std.sys.IoKind>, err_path: str,
+    want: Wants, enc: Encoding, width: u64, flush_mode: FlushMode,
+) -> (WriteRes, bool) needs { std.sys.Stdio } {
+    let pushed: bool = match move outcome {
+        .Ok(counts) => {
+            add(mut total, counts)
+            push_row(mut out_buf, want, counts, width, inp.path.view_of())
+            true
+        },
+        .Err(kind) => {
+            let fr: WriteRes = flush_out(mut out_buf)
+            if !(fr is .Ok) { return (fr, false) }
+            if inp.stdin {
+                let label: str = if err_path.len() > 0u64 {
+                    err_path
+                } else {
+                    inp.path.to_str_lossy()
+                }
+                std.sys.Stdio.eprintln("bwc: $label: $kind")
+            } else {
+                write_stderr_path_err(inp.path.view_of(), kind)
+            }
+            bad = true
+            // GNU prints a zero row when stdin or an opened directory fails at read time; a
+            // missing, unreadable, or unopened path (including mode-000 dirs) prints none.
+            if inp.stdin || (kind is std.sys.IoKind.IsDir) {
+                push_row(mut out_buf, want, Counts.new(enc), width, inp.path.view_of())
+                true
+            } else {
+                false
+            }
+        },
+    }
+    if pushed && ((flush_mode is .Now) || out_buf.len() >= OUT_BUF_BYTES) {
+        return (flush_out(mut out_buf), true)
+    }
+    (WriteRes.Ok, pushed)
+}
+
+priv fn count_all_with(
+    o: Options, stdin_mode: StdinMode,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.tasks.Tasks } {
+    let enc: Encoding = encoding()
+    let n_inputs: u64 = o.inputs.len()
+    let operands: u64 = if n_inputs == 0u64 { 1u64 } else { n_inputs }
+    // GNU skips the pre-read stat for a lone input printing a single column; a byte-only count
+    // still needs a regular file's size to answer without reading.
+    let want_stats: bool = !(operands == 1u64 && column_count(o.want) == 1u64)
+    let stat_files: bool = want_stats || stat_sized(o.want, enc)
+    let bad: bool = false
+    if n_inputs == 0u64 {
+        let stdin_size: Sized = if stat_files { stdin_sized(stdin_mode) } else { Sized.missing() }
+        let sizeds: Vec<Sized> = Vec.with_capacity<Sized>(1u64)
+        sizeds.push(stdin_size)
+        let width: u64 = if want_stats { number_width(sizeds) } else { 1u64 }
+        let counts: Counts = try {
+            match try_native_stdin(o.want, enc, stdin_size, stat_files, stdin_mode) {
+                .Some(done) => done,
+                .None => count_source(Source.Stdin, o.want, enc, stdin_size)?,
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("bwc: <stdin>: $kind")
+                bad = true
+                // Standard input is already open, so read errors (e.g. `< dir`, `<&-`) print a
+                // zero-count row before exiting 1, matching GNU `wc`.
+                Counts.new(enc)
+            },
+        }
+        return match write_stdout(render(o.want, counts, width, "")) {
+            WriteRes.Ok | WriteRes.BrokenPipe => if bad { 1u8 } else { 0u8 },
+            WriteRes.Err => 1u8,
+        }
+    }
+    // Pre-stat every operand upfront (like GNU `wc`) so column width is fixed once and rows stream
+    // immediately without buffering all `Row`s or hanging on later inputs after `EPIPE`.
+    let is_stat_sized: bool = stat_sized(o.want, enc)
+    let multi_cpu: bool = !(std.os.target() is .Windows) && n_inputs > 2u64
+        && std.os.cpu_count() > 1u64
+    let sizeds: Vec<Sized> = if stat_files && !is_stat_sized && multi_cpu
+        && n_inputs >= PAR_STAT_MIN_FILES
+    {
+        std.tasks.par_map(o.inputs.view_of()) { inp: Input =>
+            if inp.stdin { stdin_sized(stdin_mode) } else { probe_path(inp.path.view_of()) }
+        }
+    } else {
+        let out: Vec<Sized> = Vec.with_capacity<Sized>(n_inputs)
+        for inp in o.inputs {
+            let sized: Sized = if !stat_files {
+                Sized.missing()
+            } else if inp.stdin {
+                stdin_sized(stdin_mode)
+            } else {
+                probe_path(inp.path.view_of())
+            }
+            out.push(sized)
+        }
+        out
+    }
+    let width: u64 = if want_stats { number_width(sizeds) } else { 1u64 }
+    let total: Counts = Counts.new(enc)
+    let out_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if n_inputs > 1u64 { OUT_BUF_BYTES } else { 128u64 })
+    let read_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let can_par_files: bool = stat_files && !is_stat_sized && multi_cpu
+        && supports_file_batch(std.os.target())
+    let pool_w: u64 = 0u64
+    let slots: Vec<FileWorkerSlot> = []
+    let flushed_first: bool = false
+    let i: u64 = 0u64
+    while i < n_inputs {
+        if flushed_first && can_par_files {
+            let (end_i, batch_bytes): (u64, u64) = plan_file_batch(
+                o.inputs.view_of(), sizeds.view_of(), i,
+            )
+            let batch_len: u64 = end_i - i
+            let worth_par: bool = batch_len >= 2u64
+                && (batch_len >= BATCH_MIN_FILES || batch_bytes >= BATCH_MIN_BYTES)
+            if worth_par {
+                if pool_w == 0u64 {
+                    pool_w = std.num.min(std.tasks.Tasks.width(), MAX_STRIPES)
+                    if pool_w <= 1u64 { can_par_files = false }
+                }
+                if pool_w > 1u64 {
+                    let results = count_file_batch(
+                        o.inputs.view_of()[i..end_i], o.want, enc, pool_w, mut slots,
+                    )
+                    let k: u64 = 0u64
+                    for entry in move results {
+                        let idx: u64 = i + k
+                        let outcome: Result<Counts, std.sys.IoKind> = match move entry {
+                            .Some(r) => r,
+                            .None => {
+                                // Flush prior rows before a blocking retry (e.g. swapped FIFO).
+                                match flush_out(mut out_buf) {
+                                    .Ok => (),
+                                    .BrokenPipe => return if bad { 1u8 } else { 0u8 },
+                                    .Err => return 1u8,
+                                }
+                                try {
+                                    .Ok(count_file_bytes(
+                                        o.inputs[idx].path.view_of(), o.want, enc,
+                                        Sized.missing(), false, mut read_buf,
+                                    )?)
+                                } catch {
+                                    std.sys.IoError { kind, .. } => .Err(kind),
+                                }
+                            },
+                        }
+                        let (wr, _pushed): (WriteRes, bool) = emit_outcome(
+                            mut out_buf, mut total, mut bad, o.inputs[idx], move outcome,
+                            "", o.want, enc, width, .Buffered,
+                        )
+                        match wr {
+                            .Ok => (),
+                            .BrokenPipe => return if bad { 1u8 } else { 0u8 },
+                            .Err => return 1u8,
+                        }
+                        k += 1u64
+                    }
+                    // Flush each bounded batch so a closed stdout pipe halts before the next batch.
+                    match flush_out(mut out_buf) {
+                        .Ok => (),
+                        .BrokenPipe => return if bad { 1u8 } else { 0u8 },
+                        .Err => return 1u8,
+                    }
+                    i = end_i
+                    continue
+                }
+            }
+        }
+        let inp: Input = o.inputs[i]
+        let sized: Sized = sizeds[i]
+        if inp.stdin {
+            match flush_out(mut out_buf) {
+                .Ok => (),
+                .BrokenPipe => return if bad { 1u8 } else { 0u8 },
+                .Err => return 1u8,
+            }
+        }
+        let err_path: str = ""
+        let outcome: Result<Counts, std.sys.IoKind> = try {
+            let counts: Counts = if inp.stdin {
+                match try_native_stdin(o.want, enc, sized, stat_files, stdin_mode) {
+                    .Some(done) => done,
+                    .None => count_source_buf(
+                        Source.Stdin, o.want, enc, sized, stat_files, mut read_buf,
+                    )?,
+                }
+            } else {
+                count_file_bytes(inp.path.view_of(), o.want, enc, sized, stat_files, mut read_buf)?
+            }
+            .Ok(counts)
+        } catch {
+            std.sys.IoError { kind, path } => {
+                err_path = path
+                .Err(kind)
+            },
+        }
+        let large: bool = sized.regular && sized.len >= STRIPE_MIN
+        let fm: FlushMode = if !flushed_first || large { .Now } else { .Buffered }
+        let (wr, pushed): (WriteRes, bool) = emit_outcome(
+            mut out_buf, mut total, mut bad, inp, move outcome,
+            err_path, o.want, enc, width, fm,
+        )
+        match wr {
+            .Ok => (),
+            .BrokenPipe => return if bad { 1u8 } else { 0u8 },
+            .Err => return 1u8,
+        }
+        if pushed { flushed_first = true }
+        i += 1u64
+    }
+    if n_inputs > 1u64 {
+        push_row(mut out_buf, o.want, total, width, "total")
+    }
+    match flush_out(mut out_buf) {
+        WriteRes.Ok | WriteRes.BrokenPipe => if bad { 1u8 } else { 0u8 },
+        WriteRes.Err => 1u8,
+    }
+}
+
+priv fn exec_raw_words_with(
+    raw_words: Vec<std.bytes.Bytes>, stdin_mode: StdinMode,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.tasks.Tasks } {
+    try {
+        let o: Options = parse_raw_words(raw_words)?
+        count_all_with(o, stdin_mode)
+    } catch {
+        Fault.Help => write_info(HELP),
+        Fault.Version => write_info("$VERSION\n"),
+        Fault.Completion { shell } => write_info(cli.complete(bwc_spec(), shell)),
+        Fault.Usage => { std.sys.Stdio.eprintln("bwc: bad command line; try `bwc --help`"); 1u8 },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        let raw_args: Vec<std.bytes.Bytes> = provide { std.os.Argv } { std.os.args_bytes() }
+        exec_raw_words_with(raw_args, .NativeFd)
+    }
+}

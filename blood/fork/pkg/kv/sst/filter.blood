@@ -1,0 +1,126 @@
+/// 64-byte (`8 x u64` = 512-bit) cache-line split-block Bloom filter.
+/// Each probe touches a single 64-byte block with 8 odd-prime multiplicative salts and 0 allocs.
+namespace kv
+
+priv const BLOOM_BLOCK_BYTES: u64 = 64u64
+priv const BLOOM_SEED2: u64 = 0x517c_c1b7_2722_0a95u64
+
+priv const BLOOM_SALTS: [u64; 8] = [
+    0x9e37_79b9_7f4a_7c15u64,
+    0xbf58_476d_1ce4_e5b9u64,
+    0x94d0_49bb_1331_11ebu64,
+    0xd6e8_feb8_6659_fd93u64,
+    0xa24b_aed4_963e_e407u64,
+    0x9fb2_1c65_1e98_df25u64,
+    0xc2b2_ae3d_27d4_eb4fu64,
+    0x1656_67b1_9e37_79f9u64,
+]
+
+priv struct BloomBuilder {
+    priv hashes: Vec<u64>,
+    priv bits_per_key: u32,
+}
+
+priv fn bloom_builder_with_capacity(bits_per_key: u32, est_keys: u64) -> BloomBuilder {
+    let cap: u64 = if bits_per_key == 0u32 { 0u64 } else { est_keys }
+    BloomBuilder { hashes: Vec.with_capacity<u64>(cap), bits_per_key }
+}
+
+/// Records `user_key`'s 64-bit hash (call once per distinct `user_key`).
+@inline
+priv fn bloom_builder_add(mut fb: BloomBuilder, user_key: [u8]) {
+    if fb.bits_per_key == 0u32 { return }
+    fb.hashes.push(key_hash(user_key))
+}
+
+/// Computes the exact number of 64-byte blocks for `key_count` distinct keys at `bits_per_key`.
+priv fn bloom_block_count(key_count: u64, bits_per_key: u32) -> u32 {
+    if key_count == 0u64 || bits_per_key == 0u32 { return 0u32 }
+    let prod = key_count.mul_wide(bits_per_key.to_u64())
+    if prod.hi > 0u64 { return 0xffff_ffffu32 }
+    let blocks: u64 = (prod.lo >> 9u64) + (if (prod.lo & 511u64) != 0u64 { 1u64 } else { 0u64 })
+    if blocks == 0u64 { 1u32 }
+    else if blocks > 0xffff_ffffu64 { 0xffff_ffffu32 }
+    else { blocks.to_u32() }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bloom_select_block(h: u64, num_blocks: u64) -> u64 {
+    h.mul_wide(num_blocks).hi
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bloom_lane_mask(h2: u64, lane: u64) -> u64 {
+    1u64 << ((h2 * BLOOM_SALTS[lane]) >> 58u64)
+}
+
+/// Appends the 64-byte-block Bloom filter directly into `dst` and returns `filter_blocks`.
+@overflow(wrap)
+priv fn bloom_builder_finish_into(fb: BloomBuilder, mut dst: std.bytes.Bytes) -> u32 {
+    let n_blocks: u32 = bloom_block_count(fb.hashes.len(), fb.bits_per_key)
+    if n_blocks == 0u32 { return 0u32 }
+    let nb: u64 = n_blocks.to_u64()
+    let total_words: u64 = nb * 8u64
+    let words: buf<u64> = std.buf.filled<u64>(total_words, 0u64)
+    for i in 0u64..fb.hashes.len() {
+        let h: u64 = fb.hashes[i]
+        let base: u64 = bloom_select_block(h, nb) * 8u64
+        let h2: u64 = std.hash.mix64(h ^ BLOOM_SEED2)
+        for lane in 0u64..8u64 {
+            let idx: u64 = base + lane
+            words[idx] = words[idx] | bloom_lane_mask(h2, lane)
+        }
+    }
+    let byte_len: u64 = nb * BLOOM_BLOCK_BYTES
+    dst.reserve(byte_len)
+    for w in 0u64..total_words {
+        dst.push_u64_le(words[w])
+    }
+    n_blocks
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bloom_probe_block(block: [u8], h2: u64) -> bool {
+    if block.len < BLOOM_BLOCK_BYTES { return false }
+    let b0: u64 = std.bytes.load_u64_le(block, 0u64) >> ((h2 * BLOOM_SALTS[0u64]) >> 58u64)
+    let b1: u64 = std.bytes.load_u64_le(block, 8u64) >> ((h2 * BLOOM_SALTS[1u64]) >> 58u64)
+    let b2: u64 = std.bytes.load_u64_le(block, 16u64) >> ((h2 * BLOOM_SALTS[2u64]) >> 58u64)
+    let b3: u64 = std.bytes.load_u64_le(block, 24u64) >> ((h2 * BLOOM_SALTS[3u64]) >> 58u64)
+    let b4: u64 = std.bytes.load_u64_le(block, 32u64) >> ((h2 * BLOOM_SALTS[4u64]) >> 58u64)
+    let b5: u64 = std.bytes.load_u64_le(block, 40u64) >> ((h2 * BLOOM_SALTS[5u64]) >> 58u64)
+    let b6: u64 = std.bytes.load_u64_le(block, 48u64) >> ((h2 * BLOOM_SALTS[6u64]) >> 58u64)
+    let b7: u64 = std.bytes.load_u64_le(block, 56u64) >> ((h2 * BLOOM_SALTS[7u64]) >> 58u64)
+    ((b0 & b1 & b2 & b3 & b4 & b5 & b6 & b7) & 1u64) != 0u64
+}
+
+/// Zero-allocation split-block Bloom query over an already-borrowed backing slice.
+@inline(always)
+@overflow(wrap)
+priv fn bloom_may_contain_slice_hashed(s: [u8], filter_off: u64, num_blocks: u32, h: u64) -> bool fails { Error } {
+    if num_blocks == 0u32 { return true }
+    let rel: u64 = bloom_select_block(h, num_blocks.to_u64()) * BLOOM_BLOCK_BYTES
+    if !fits_to(s.len, filter_off, rel + BLOOM_BLOCK_BYTES) { fail Error.Corrupt }
+    let block_off: u64 = filter_off + rel
+    bloom_probe_block(s[block_off..block_off + BLOOM_BLOCK_BYTES], std.hash.mix64(h ^ BLOOM_SEED2))
+}
+
+/// Zero-allocation split-block Bloom query using precomputed `key_hash(key)`.
+@inline
+@overflow(wrap)
+priv fn bloom_may_contain_hashed(b: TableBacking, filter_off: u64, num_blocks: u32, h: u64, mut scratch: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+    if num_blocks == 0u32 { return true }
+    match b.kind {
+        TableBackingKind.Mapped => bloom_may_contain_slice_hashed(b.map.view_of(), filter_off, num_blocks, h)?
+        TableBackingKind.Mem => bloom_may_contain_slice_hashed(b.bytes.view_of(), filter_off, num_blocks, h)?
+        TableBackingKind.Pread => {
+            let rel: u64 = bloom_select_block(h, num_blocks.to_u64()) * BLOOM_BLOCK_BYTES
+            if !fits_to(backing_len(b), filter_off, rel + BLOOM_BLOCK_BYTES) { fail Error.Corrupt }
+            let block_off: u64 = filter_off + rel
+            backing_read_exact(b, block_off, BLOOM_BLOCK_BYTES, mut scratch)?
+            bloom_probe_block(scratch.view_of(), std.hash.mix64(h ^ BLOOM_SEED2))
+        }
+    }
+}

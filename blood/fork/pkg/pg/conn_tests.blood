@@ -1,0 +1,3911 @@
+/// Deterministic in-memory connection tests over `std.sim.SimNet`, `std.sys.Random.Fixed`,
+/// and `std.sys.Dns.Memory`.
+namespace pg
+
+priv fn sim_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let client_fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let server_fd: std.os.Fd = try { std.sys.Net.accept(listener)? } catch {
+        err => {
+            std.sys.Net.close_quiet(move client_fd)
+            fail err
+        }
+    }
+    (client_fd, server_fd)
+}
+
+priv fn srv_msg(tag: u8, body: [u8], mut out: Vec<u8>) {
+    out.push_byte(tag)
+    out.push_u32_be((body.len() + 4u64).to_u32())
+    out.push_bytes(body)
+}
+
+priv fn srv_auth_ok(mut out: Vec<u8>) {
+    srv_msg('R', [0u8, 0u8, 0u8, 0u8], mut out)
+}
+
+priv fn srv_ready(status: u8, mut out: Vec<u8>) {
+    srv_msg('Z', [status], mut out)
+}
+
+priv fn srv_param(k: str, v: str, mut out: Vec<u8>) {
+    let b: Vec<u8> = []
+    b.push_str(k)
+    b.push_byte(0u8)
+    b.push_str(v)
+    b.push_byte(0u8)
+    srv_msg('S', b.view_of(), mut out)
+}
+
+priv fn srv_key(pid: u32, key: u32, mut out: Vec<u8>) {
+    let b: Vec<u8> = []
+    b.push_u32_be(pid)
+    b.push_u32_be(key)
+    srv_msg('K', b.view_of(), mut out)
+}
+
+priv fn srv_row_desc_one(name: str, oid: u32, mut out: Vec<u8>) {
+    let b: Vec<u8> = []
+    b.push_u16_be(1u16)
+    b.push_str(name)
+    b.push_byte(0u8)
+    b.push_u32_be(0u32)
+    b.push_u16_be(1u16)
+    b.push_u32_be(oid)
+    b.push_u16_be(4u16)
+    b.push_u32_be(0xffff_ffffu32)
+    b.push_u16_be(0u16)
+    srv_msg('T', b.view_of(), mut out)
+}
+
+priv fn srv_data_row_text(val: Option<str>, mut out: Vec<u8>) {
+    let b: Vec<u8> = []
+    b.push_u16_be(1u16)
+    match val {
+        .None => b.push_u32_be(0xffff_ffffu32),
+        .Some(s) => {
+            b.push_u32_be(s.len().to_u32())
+            b.push_str(s)
+        }
+    }
+    srv_msg('D', b.view_of(), mut out)
+}
+
+priv fn srv_cmd_complete(tag: str, mut out: Vec<u8>) {
+    let b: Vec<u8> = []
+    b.push_str(tag)
+    b.push_byte(0u8)
+    srv_msg('C', b.view_of(), mut out)
+}
+
+priv fn srv_err_or_notice(tag: u8, code: str, msg: str, mut out: Vec<u8>) {
+    let b: Vec<u8> = []
+    b.push_byte('V')
+    b.push_str(if tag == 'E' { "ERROR" } else { "NOTICE" })
+    b.push_byte(0u8)
+    b.push_byte('C')
+    b.push_str(code)
+    b.push_byte(0u8)
+    b.push_byte('M')
+    b.push_str(msg)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    srv_msg(tag, b.view_of(), mut out)
+}
+
+priv fn srv_send(sfd: std.os.Fd, data: [u8]) needs { std.sys.Net } {
+    let res: Result<(), std.sys.IoError> = try { std.sys.Net.send(sfd, data)?; .Ok(()) } catch { err => .Err(err) }
+    assert res is .Ok(())
+}
+
+priv fn srv_read_all(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    while std.sys.Net.readable(fd)? > 0u64 {
+        let n: u64 = std.sys.Net.recv_upto(fd, mut buf, 4096u64)?
+        if n == 0u64 { break }
+    }
+    buf.into_vec()
+}
+
+priv struct ClientFrame {
+    tag: u8,
+    body: Vec<u8>,
+}
+
+priv fn parse_client_frames(raw: [u8]) -> Vec<ClientFrame> fails { Error } {
+    let out: Vec<ClientFrame> = []
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        let tag: u8 = raw[pos]
+        pos += 1u64
+        let len: u32 = read_u32_be(raw, mut pos, "client frame len")?
+        let blen: u64 = validate_frame_len(len)?
+        assert pos + blen <= raw.len()
+        out.push(ClientFrame { tag, body: std.slice.to_vec(raw[pos..(pos + blen)]) })
+        pos += blen
+    }
+    out
+}
+
+priv fn base_cfg(max_cached: u64) -> Config {
+    Config {
+        host: "127.0.0.1",
+        user: "alice",
+        password: "secret",
+        database: "app",
+        sslmode: .Disable,
+        max_cached_stmts: max_cached,
+    }
+}
+
+priv fn open_ready_conn(max_cached: u64) -> (Conn, std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError, Error } {
+    open_ready_conn_cfg(base_cfg(max_cached))?
+}
+
+test "connect AuthOk, cleartext, and close Terminate with zero leaked sockets" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(16u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            assert conn.tx_status() == .Idle
+            assert !conn.is_closed()
+            assert conn.backend_pid() == 777u32
+            assert conn.server_param("server_version") == .Some("17.0")
+            assert conn.server_param("missing") == .None
+            conn.close()
+            let term: Vec<u8> = srv_read_all(sfd)?
+            assert term == ['X', 0u8, 0u8, 0u8, 4u8]
+        }
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let reply: Vec<u8> = []
+            srv_msg('R', [0u8, 0u8, 0u8, 3u8], mut reply)
+            srv_auth_ok(mut reply)
+            srv_ready('I', mut reply)
+            srv_send(sfd, reply.view_of())
+            let conn: Conn = connect_with_stream(base_cfg(0u64), move TcpTransport.new(move cfd))?
+            defer conn.close()
+            let sent: Vec<u8> = srv_read_all(sfd)?
+            let spos: u64 = 0u64
+            let startup_len: u32 = read_u32_be(sent.view_of(), mut spos, "startup")?
+            let frames: Vec<ClientFrame> = parse_client_frames(sent.view_of()[startup_len.to_u64()..])?
+            assert frames.len() == 1u64
+            assert frames[0u64].tag == 'p'
+            let ppos: u64 = 0u64
+            assert read_cstr(frames[0u64].body.view_of(), mut ppos, "pw")? == "secret"
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "Prefer plain TCP refuses cleartext auth without sending a password" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let reply: Vec<u8> = ['N']
+            srv_msg('R', [0u8, 0u8, 0u8, 3u8], mut reply)
+            srv_send(sfd, reply.view_of())
+            let cfg: Config = base_cfg(0u64)
+            cfg.sslmode = .Prefer
+            let res: Result<(), Error> = try {
+                let conn: Conn = connect_with_stream(cfg, move TcpTransport.new(move cfd))?
+                conn.close()
+                .Ok(())
+            } catch { e => .Err(e) }
+            assert match res {
+                .Err(.Auth(msg)) => msg == "refusing cleartext password without TLS",
+                _ => false,
+            }
+
+            let sent: Vec<u8> = srv_read_all(sfd)?
+            assert sent.len() > 8u64
+            let pos: u64 = 8u64
+            let startup_len: u32 = read_u32_be(sent.view_of(), mut pos, "startup")?
+            assert 8u64 + startup_len.to_u64() == sent.len()
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+priv fn make_scram_server_msgs(password: str, c_nonce: str, s_ext: str, salt: [u8], iters: u32) -> (str, str) fails { Error } {
+    let full_nonce: str = "${c_nonce}${s_ext}"
+    let salt_b64: str = std.enc.base64_str(salt, .Standard)
+    let s_first: str = "r=${full_nonce},s=${salt_b64},i=${iters}"
+    let c_first_bare: str = "n=,r=${c_nonce}"
+    let c_final_wo: str = "c=biws,r=${full_nonce}"
+    let auth_msg: str = "${c_first_bare},${s_first},${c_final_wo}"
+    let salted: [u8; 32] = pbkdf2_hmac_sha256(password, salt, iters)?
+    let server_key: [u8; 32] = std.crypto.hmac_sha256(salted, "Server Key")
+    let server_sig: [u8; 32] = std.crypto.hmac_sha256(server_key, auth_msg)
+    let s_final: str = "v=${std.enc.base64_str(server_sig, .Standard)}"
+    (s_first, s_final)
+}
+
+test "connect SCRAM-SHA-256 success, bad server signature, MD5 reject, and SslMode.Require" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let fixed_raw: Vec<u8> = std.rand.stream_bytes(0u64, 18u64)
+        let c_nonce: str = std.enc.base64_str(fixed_raw.view_of(), .Standard)
+        let salt: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+        let (s_first, s_final): (str, str) = make_scram_server_msgs("secret", c_nonce, "srv99", salt, 4u32)?
+
+        // Full SCRAM-SHA-256 handshake.
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let reply: Vec<u8> = []
+            let mechs: Vec<u8> = [0u8, 0u8, 0u8, 10u8]
+            mechs.push_str("SCRAM-SHA-256\0\0")
+            srv_msg('R', mechs.view_of(), mut reply)
+            let cont: Vec<u8> = [0u8, 0u8, 0u8, 11u8]
+            cont.push_str(s_first)
+            srv_msg('R', cont.view_of(), mut reply)
+            let fin: Vec<u8> = [0u8, 0u8, 0u8, 12u8]
+            fin.push_str(s_final)
+            srv_msg('R', fin.view_of(), mut reply)
+            srv_auth_ok(mut reply)
+            srv_ready('I', mut reply)
+            srv_send(sfd, reply.view_of())
+
+            let conn: Conn = connect_with_stream(base_cfg(4u64), move TcpTransport.new(move cfd))?
+            defer conn.close()
+            let sent: Vec<u8> = srv_read_all(sfd)?
+            let spos: u64 = 0u64
+            let slen: u32 = read_u32_be(sent.view_of(), mut spos, "startup")?
+            let frames: Vec<ClientFrame> = parse_client_frames(sent.view_of()[slen.to_u64()..])?
+            assert frames.len() == 2u64
+            assert frames[0u64].tag == 'p' && frames[1u64].tag == 'p'
+            let f0p: u64 = 0u64
+            assert read_cstr(frames[0u64].body.view_of(), mut f0p, "mech")? == "SCRAM-SHA-256"
+            let init_len: u32 = read_u32_be(frames[0u64].body.view_of(), mut f0p, "init_len")?
+            let init_str: str = std.bytes.to_str(frames[0u64].body.view_of()[f0p..(f0p + init_len.to_u64())])?
+            assert init_str == "n,,n=,r=${c_nonce}"
+        }
+
+        // Bad SCRAM server signature must fail and close client socket.
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let reply: Vec<u8> = []
+            let mechs: Vec<u8> = [0u8, 0u8, 0u8, 10u8]
+            mechs.push_str("SCRAM-SHA-256\0\0")
+            srv_msg('R', mechs.view_of(), mut reply)
+            let cont: Vec<u8> = [0u8, 0u8, 0u8, 11u8]
+            cont.push_str(s_first)
+            srv_msg('R', cont.view_of(), mut reply)
+            let fin: Vec<u8> = [0u8, 0u8, 0u8, 12u8]
+            fin.push_str("v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+            srv_msg('R', fin.view_of(), mut reply)
+            srv_send(sfd, reply.view_of())
+
+            let res: Result<(), Error> = try {
+                let c: Conn = connect_with_stream(base_cfg(0u64), move TcpTransport.new(move cfd))?
+                c.close()
+                .Ok(())
+            } catch { e => .Err(e) }
+            assert res is .Err(.Auth(_))
+        }
+
+        // AuthOk before SCRAM server-final verification must fail.
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let reply: Vec<u8> = []
+            let mechs: Vec<u8> = [0u8, 0u8, 0u8, 10u8]
+            mechs.push_str("SCRAM-SHA-256\0\0")
+            srv_msg('R', mechs.view_of(), mut reply)
+            let cont: Vec<u8> = [0u8, 0u8, 0u8, 11u8]
+            cont.push_str(s_first)
+            srv_msg('R', cont.view_of(), mut reply)
+            srv_auth_ok(mut reply)
+            srv_send(sfd, reply.view_of())
+            let res: Result<(), Error> = try {
+                let c: Conn = connect_with_stream(base_cfg(0u64), move TcpTransport.new(move cfd))?
+                c.close()
+                .Ok(())
+            } catch { e => .Err(e) }
+            assert res is .Err(.Auth(_))
+        }
+
+        // MD5 rejected.
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let reply: Vec<u8> = []
+            srv_msg('R', [0u8, 0u8, 0u8, 5u8, 1u8, 2u8, 3u8, 4u8], mut reply)
+            srv_send(sfd, reply.view_of())
+            let res: Result<(), Error> = try {
+                let c: Conn = connect_with_stream(base_cfg(0u64), move TcpTransport.new(move cfd))?
+                c.close()
+                .Ok(())
+            } catch { e => .Err(e) }
+            assert res is .Err(.Auth(_))
+        }
+
+        // SslMode.Require returns Tls error cleanly when server declines SSLRequest ('N').
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            srv_send(sfd, ['N'])
+            let cfg: Config = base_cfg(0u64)
+            cfg.sslmode = .Require
+            let res: Result<(), Error> = try {
+                let c: Conn = connect_with_stream(cfg, move TcpTransport.new(move cfd))?
+                c.close()
+                .Ok(())
+            } catch { e => .Err(e) }
+            assert res is .Err(.Tls(_))
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "simple_query, notices, notifications, and error recovery to ReadyForQuery" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(8u64)?
+        defer std.sys.Net.close_quiet(move sfd)
+        defer conn.close()
+
+        let r1: Vec<u8> = []
+        srv_err_or_notice('N', "00000", "heads up", mut r1)
+        let notif: Vec<u8> = [0u8, 0u8, 0u8, 9u8]
+        notif.push_str("ch\0payload\0")
+        srv_msg('A', notif.view_of(), mut r1)
+        srv_row_desc_one("x", INT4, mut r1)
+        srv_data_row_text(.Some("42"), mut r1)
+        srv_data_row_text(.None, mut r1)
+        srv_cmd_complete("SELECT 2", mut r1)
+        let empty: [u8; 0] = []
+        srv_msg('I', empty, mut r1)
+        srv_ready('I', mut r1)
+        std.sys.Net.send(sfd, r1.view_of())?
+
+        let results: Vec<QueryResult> = conn.simple_query("SELECT 42; ;")?
+        assert results.len() == 2u64
+        assert results[0u64].rows_affected == 2i64
+        assert results[0u64].rows.len() == 2u64
+        assert results[0u64].rows[0u64][0u64] == .Some(['4', '2'])
+        assert results[0u64].rows[1u64][0u64] == .None
+        assert results[1u64].command_tag == ""
+
+        let notices: Vec<ServerError> = conn.drain_notices()
+        assert notices.len() == 1u64 && notices[0u64].message == "heads up"
+        assert conn.drain_notices().len() == 0u64
+        let notifs: Vec<Notification> = conn.drain_notifications()
+        assert notifs == [Notification { pid: 9u32, channel: "ch", payload: "payload" }]
+        assert conn.drain_notifications().len() == 0u64
+
+        // ErrorResponse inside a tx drains to ReadyForQuery(.Failed), then recovers.
+        let r2: Vec<u8> = []
+        srv_err_or_notice('E', "23505", "dup", mut r2)
+        srv_ready('E', mut r2)
+        std.sys.Net.send(sfd, r2.view_of())?
+        let err_res: Result<Vec<QueryResult>, Error> = try { .Ok(conn.simple_query("INSERT ...")?) } catch { e => .Err(e) }
+        match err_res {
+            .Err(.Server(se)) => assert se.is_unique(),
+            _ => assert false,
+        }
+        assert conn.tx_status() == .Failed && !conn.is_closed()
+
+        let r3: Vec<u8> = []
+        srv_cmd_complete("ROLLBACK", mut r3)
+        srv_ready('I', mut r3)
+        std.sys.Net.send(sfd, r3.view_of())?
+        let rb: Vec<QueryResult> = conn.simple_query("ROLLBACK")?
+        assert rb[0u64].command_tag == "ROLLBACK" && conn.tx_status() == .Idle
+    }
+}
+
+test "extended exec/query, stmt_id cache hit, collision, PrepareMode.None, and LRU eviction" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(2u64)?
+        defer std.sys.Net.close_quiet(move sfd)
+        defer conn.close()
+        let empty: [u8; 0] = []
+
+        // First call with stmt_id = 10 -> Parse("s1") + Bind + Describe + Execute + Sync.
+        let p1: Vec<Param> = [Param.ext(INT4, false, .Some(['7'])), Param.null()]
+        let rep1: Vec<u8> = []
+        srv_msg('1', empty, mut rep1)
+        srv_msg('2', empty, mut rep1)
+        srv_row_desc_one("id", INT4, mut rep1)
+        srv_data_row_text(.Some("7"), mut rep1)
+        srv_cmd_complete("SELECT 1", mut rep1)
+        srv_ready('I', mut rep1)
+        std.sys.Net.send(sfd, rep1.view_of())?
+        let res1: QueryResult = conn.query("SELECT $1, $2", p1.view_of(), 10u64, .Auto)?
+        assert res1.fields.len() == 1u64 && res1.fields[0u64].name == "id"
+        assert conn.cached_stmt_count() == 1u64
+        let f1: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+        assert f1.len() == 5u64 && f1[0u64].tag == 'P' && f1[1u64].tag == 'B' && f1[2u64].tag == 'D' && f1[3u64].tag == 'E' && f1[4u64].tag == 'S'
+
+        // Second call with identical (stmt_id=10, sql, oids) -> Bind + Execute + Sync (NO Parse, NO Describe!).
+        let rep2: Vec<u8> = []
+        srv_msg('2', empty, mut rep2)
+        srv_data_row_text(.Some("7"), mut rep2)
+        srv_cmd_complete("SELECT 1", mut rep2)
+        srv_ready('I', mut rep2)
+        std.sys.Net.send(sfd, rep2.view_of())?
+        let res2: QueryResult = conn.query("SELECT $1, $2", p1.view_of(), 10u64, .Auto)?
+        assert res2.fields.len() == 1u64 && res2.fields[0u64].name == "id"
+        let f2: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+        assert f2.len() == 3u64 && f2[0u64].tag == 'B' && f2[1u64].tag == 'E' && f2[2u64].tag == 'S'
+
+        // COLLISION 1: same stmt_id = 10 and param OIDs, DIFFERENT SQL -> unnamed Parse("", ...), s1 untouched.
+        let rep_col: Vec<u8> = []
+        srv_msg('1', empty, mut rep_col)
+        srv_msg('2', empty, mut rep_col)
+        srv_row_desc_one("other", TEXT, mut rep_col)
+        srv_data_row_text(.Some("hi"), mut rep_col)
+        srv_cmd_complete("SELECT 1", mut rep_col)
+        srv_ready('I', mut rep_col)
+        std.sys.Net.send(sfd, rep_col.view_of())?
+        let res_col: QueryResult = conn.query("SELECT 'different'", p1.view_of(), 10u64, .Auto)?
+        assert res_col.fields[0u64].name == "other"
+        assert conn.cached_stmt_count() == 1u64
+        let f_col: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+        assert f_col[0u64].tag == 'P'
+        let cp: u64 = 0u64
+        assert read_cstr(f_col[0u64].body.view_of(), mut cp, "stmt")? == ""
+        assert read_cstr(f_col[0u64].body.view_of(), mut cp, "sql")? == "SELECT 'different'"
+
+        // COLLISION 2: same cache_key and SQL, DIFFERENT param OIDs -> .Collision (oids_equal guard).
+        let s1_key = stmt_cache_key(10u64, [INT4, UNSPECIFIED])
+        assert lookup_cached(conn, s1_key, "SELECT $1, $2", [TEXT, UNSPECIFIED], true) is .Collision
+        assert lookup_cached(conn, s1_key, "SELECT $1, $2", [INT4], true) is .Collision
+
+        // Original stmt_id = 10 still hits cached s1 (no Parse).
+        std.sys.Net.send(sfd, rep2.view_of())?
+        let _ = conn.query("SELECT $1, $2", p1.view_of(), 10u64, .Auto)?
+        let f_still: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+        assert f_still.len() == 3u64 && f_still[0u64].tag == 'B'
+
+        // PrepareMode.None never sends named Parse or grows cache.
+        std.sys.Net.send(sfd, rep_col.view_of())?
+        let _ = conn.query("SELECT 99", [], 99u64, .None)?
+        let f_none: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+        let np: u64 = 0u64
+        assert f_none[0u64].tag == 'P' && read_cstr(f_none[0u64].body.view_of(), mut np, "stmt")? == ""
+        assert conn.cached_stmt_count() == 1u64
+
+        // Insert stmt_id = 20 (s2) via exec, then query same stmt_id (skips Parse, sends Describe).
+        let rep_exec: Vec<u8> = []
+        srv_msg('1', empty, mut rep_exec)
+        srv_msg('2', empty, mut rep_exec)
+        srv_cmd_complete("UPDATE 3", mut rep_exec)
+        srv_ready('I', mut rep_exec)
+        std.sys.Net.send(sfd, rep_exec.view_of())?
+        let n_upd: i64 = conn.exec("UPDATE t SET a = $1", [Param.text("v")], 20u64, .Auto)?
+        assert n_upd == 3i64 && conn.cached_stmt_count() == 2u64
+        let _ = srv_read_all(sfd)?
+
+        let rep_q2: Vec<u8> = []
+        srv_msg('2', empty, mut rep_q2)
+        srv_msg('n', empty, mut rep_q2)
+        srv_cmd_complete("UPDATE 1", mut rep_q2)
+        srv_ready('I', mut rep_q2)
+        std.sys.Net.send(sfd, rep_q2.view_of())?
+        let q2: QueryResult = conn.query("UPDATE t SET a = $1", [Param.text("v")], 20u64, .Auto)?
+        assert q2.rows_affected == 1i64 && q2.fields.len() == 0u64
+        let f_q2: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+        assert f_q2.len() == 4u64 && f_q2[0u64].tag == 'B' && f_q2[1u64].tag == 'D' && f_q2[2u64].tag == 'E' && f_q2[3u64].tag == 'S'
+
+        // Touch stmt_id = 10 so s2 (stmt_id = 20) is LRU, then insert stmt_id = 30 -> Close('S', "s2").
+        std.sys.Net.send(sfd, rep2.view_of())?
+        let _ = conn.query("SELECT $1, $2", p1.view_of(), 10u64, .Auto)?
+        let _ = srv_read_all(sfd)?
+
+        let rep_ev: Vec<u8> = []
+        srv_msg('3', empty, mut rep_ev)
+        srv_msg('1', empty, mut rep_ev)
+        srv_msg('2', empty, mut rep_ev)
+        srv_cmd_complete("DELETE 1", mut rep_ev)
+        srv_ready('I', mut rep_ev)
+        std.sys.Net.send(sfd, rep_ev.view_of())?
+        let n_del: i64 = conn.exec("DELETE FROM t", [], 30u64, .Auto)?
+        assert n_del == 1i64 && conn.cached_stmt_count() == 2u64
+        let f_ev: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+        assert f_ev[0u64].tag == 'C'
+        assert f_ev[0u64].body[0u64] == 'S'
+        let ep: u64 = 1u64
+        assert read_cstr(f_ev[0u64].body.view_of(), mut ep, "evict")? == "s2"
+    }
+}
+
+test "failed Parse does not cache; Io and Protocol errors mark connection closed" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        // Failed Parse keeps cache empty and connection usable.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+
+            let rep: Vec<u8> = []
+            srv_err_or_notice('E', "42601", "syntax error", mut rep)
+            srv_ready('E', mut rep)
+            std.sys.Net.send(sfd, rep.view_of())?
+            let r: Result<QueryResult, Error> = try { .Ok(conn.query("SELCT", [], 55u64, .Auto)?) } catch { e => .Err(e) }
+            assert r is .Err(.Server(_))
+            assert conn.cached_stmt_count() == 0u64
+            assert conn.tx_status() == .Failed && !conn.is_closed()
+
+            // Next query succeeds after rollback.
+            let rb: Vec<u8> = []
+            srv_cmd_complete("ROLLBACK", mut rb)
+            srv_ready('I', mut rb)
+            std.sys.Net.send(sfd, rb.view_of())?
+            let _ = conn.simple_query("ROLLBACK")?
+            assert conn.tx_status() == .Idle
+        }
+
+        // Protocol framing error (len < 4) marks closed and blocks reuse.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let bad: [u8; 5] = ['Z', 0u8, 0u8, 0u8, 2u8]
+            std.sys.Net.send(sfd, bad)?
+            let r: Result<Vec<QueryResult>, Error> = try { .Ok(conn.simple_query("SELECT 1")?) } catch { e => .Err(e) }
+            assert r is .Err(.Protocol(_))
+            assert conn.is_closed()
+            let after: Result<Vec<QueryResult>, Error> = try { .Ok(conn.simple_query("SELECT 1")?) } catch { e => .Err(e) }
+            assert after is .Err(.Closed)
+        }
+
+        // Unexpected EOF (Io error) marks closed and blocks reuse.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer conn.close()
+            {
+                defer std.sys.Net.close_quiet(move sfd)
+                std.sys.Net.shutdown_write(sfd)?
+            }
+            let r: Result<Vec<QueryResult>, Error> = try { .Ok(conn.simple_query("SELECT 1")?) } catch { e => .Err(e) }
+            assert r is .Err(.Io(_))
+            assert conn.is_closed()
+            let after: Result<i64, Error> = try { .Ok(conn.exec("SELECT 1", [], 0u64, .None)?) } catch { e => .Err(e) }
+            assert after is .Err(.Closed)
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "dial_tcp handles IPv4, Dns.Memory, and rejects IPv6" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        std.sys.DnsTable.set("pg.local", ["127.0.0.1"])
+
+        {
+            let t: TcpTransport = dial_tcp("pg.local", port, 5_000u64)?
+            defer t.close()
+            let sfd: std.os.Fd = std.sys.Net.accept(listener)?
+            std.sys.Net.close_quiet(move sfd)
+        }
+
+        let v6: Result<(), Error> = try {
+            let t6: TcpTransport = dial_tcp("::1", port, 0u64)?
+            t6.close()
+            .Ok(())
+        } catch { e => .Err(e) }
+        match v6 {
+            .Err(.Unsupported(msg)) => assert std.text.contains(msg, "dial_tcp") && !std.text.contains(msg, "std.sys.Net"),
+            _ => assert false,
+        }
+
+        assert parse_ipv4("127.0.0.1") == .Some(0x7f00_0001u32)
+        assert parse_ipv4("01.0.0.1") == .None
+        assert parse_ipv4("256.0.0.1") == .None
+        assert parse_ipv4("1.2.3") == .None
+    }
+}
+
+priv fn open_ready_conn_cfg(cfg: Config) -> (Conn, std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError, Error } {
+    let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+    let reply: Vec<u8> = []
+    srv_auth_ok(mut reply)
+    srv_param("server_version", "17.0", mut reply)
+    srv_key(777u32, 999u32, mut reply)
+    srv_ready('I', mut reply)
+    srv_send(sfd, reply.view_of())
+    let conn: Conn = try { connect_with_stream(cfg, move TcpTransport.new(move cfd))? } catch {
+        err => {
+            std.sys.Net.close_quiet(move sfd)
+            fail err
+        }
+    }
+    let drained: Option<std.sys.IoError> = try {
+        let _ = srv_read_all(sfd)?
+        .None
+    } catch { err => .Some(err) }
+    if drained is .Some(err) {
+        conn.close()
+        std.sys.Net.close_quiet(move sfd)
+        fail err
+    }
+    (conn, sfd)
+}
+
+priv fn srv_fatal(code: str, msg: str, mut out: Vec<u8>) {
+    let b: Vec<u8> = []
+    b.push_byte('V')
+    b.push_str("FATAL")
+    b.push_byte(0u8)
+    b.push_byte('C')
+    b.push_str(code)
+    b.push_byte(0u8)
+    b.push_byte('M')
+    b.push_str(msg)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    srv_msg('E', b.view_of(), mut out)
+}
+
+priv fn srv_ext_exec_ok(closes: u64, with_parse: bool, tag: str, mut out: Vec<u8>) {
+    let empty: [u8; 0] = []
+    for _i in 0u64..closes {
+        srv_msg('3', empty, mut out)
+    }
+    if with_parse {
+        srv_msg('1', empty, mut out)
+    }
+    srv_msg('2', empty, mut out)
+    srv_cmd_complete(tag, mut out)
+    srv_ready('I', mut out)
+}
+
+priv fn assert_close_stmt(f: ClientFrame, want: str) fails { Error } {
+    assert f.tag == 'C'
+    assert f.body.len() >= 2u64 && f.body[0u64] == 'S'
+    let p: u64 = 1u64
+    assert read_cstr(f.body.view_of(), mut p, "close stmt")? == want
+}
+
+priv fn assert_parse_stmt(f: ClientFrame, want: str) fails { Error } {
+    assert f.tag == 'P'
+    let p: u64 = 0u64
+    assert read_cstr(f.body.view_of(), mut p, "parse stmt")? == want
+}
+
+test "statement cache invalidates on 0A000 and 26000 and defers Close past failed tx" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+
+            // Prime stmt_id = 10 as s1.
+            let r1: Vec<u8> = []
+            srv_ext_exec_ok(0u64, true, "UPDATE 1", mut r1)
+            std.sys.Net.send(sfd, r1.view_of())?
+            assert conn.exec("UPDATE t SET x = 1", [], 10u64, .Auto)? == 1i64
+            assert conn.cached_stmt_count() == 1u64
+            let f1: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert_parse_stmt(f1[0u64], "s1")?
+
+            // Hit returns 0A000 (cached plan must not change result type) in Idle tx -> evicts s1, queues Close.
+            let r_0a: Vec<u8> = []
+            srv_err_or_notice('E', "0A000", "cached plan must not change result type", mut r_0a)
+            srv_ready('I', mut r_0a)
+            std.sys.Net.send(sfd, r_0a.view_of())?
+            let e1: Result<i64, Error> = try { .Ok(conn.exec("UPDATE t SET x = 1", [], 10u64, .Auto)?) } catch { e => .Err(e) }
+            match e1 {
+                .Err(.Server(se)) => assert se.code == "0A000",
+                _ => assert false,
+            }
+            assert conn.cached_stmt_count() == 0u64
+            let _ = srv_read_all(sfd)?
+
+            // Next call emits Close('S', "s1") + Parse("s2") and succeeds.
+            let r2: Vec<u8> = []
+            srv_ext_exec_ok(1u64, true, "UPDATE 2", mut r2)
+            std.sys.Net.send(sfd, r2.view_of())?
+            assert conn.exec("UPDATE t SET x = 1", [], 10u64, .Auto)? == 2i64
+            assert conn.cached_stmt_count() == 1u64
+            let f2: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert_close_stmt(f2[0u64], "s1")?
+            assert_parse_stmt(f2[1u64], "s2")?
+
+            // Hit returns 0A000 inside a failed tx ('E') -> removes s2, holds Close until ROLLBACK.
+            let r_fail: Vec<u8> = []
+            srv_err_or_notice('E', "0A000", "cached plan changed", mut r_fail)
+            srv_ready('E', mut r_fail)
+            std.sys.Net.send(sfd, r_fail.view_of())?
+            let e_tx: Result<i64, Error> = try { .Ok(conn.exec("UPDATE t SET x = 1", [], 10u64, .Auto)?) } catch { e => .Err(e) }
+            assert e_tx is .Err(.Server(_))
+            assert conn.tx_status() == .Failed && conn.cached_stmt_count() == 0u64
+            let _ = srv_read_all(sfd)?
+
+            // Extended call while still in .Failed must not flush Close('S', "s2").
+            let r_aborted: Vec<u8> = []
+            srv_err_or_notice('E', "25P02", "current transaction is aborted", mut r_aborted)
+            srv_ready('E', mut r_aborted)
+            std.sys.Net.send(sfd, r_aborted.view_of())?
+            let e_ab: Result<i64, Error> = try { .Ok(conn.exec("SELECT 1", [], 0u64, .None)?) } catch { e => .Err(e) }
+            assert e_ab is .Err(.Server(_))
+            let f_ab: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert f_ab[0u64].tag != 'C'
+
+            // ROLLBACK restores Idle; next extended call flushes Close('S', "s2") + Parse("s3").
+            let r_rb: Vec<u8> = []
+            srv_cmd_complete("ROLLBACK", mut r_rb)
+            srv_ready('I', mut r_rb)
+            std.sys.Net.send(sfd, r_rb.view_of())?
+            let _ = conn.simple_query("ROLLBACK")?
+            let _ = srv_read_all(sfd)?
+
+            let r3: Vec<u8> = []
+            srv_ext_exec_ok(1u64, true, "UPDATE 3", mut r3)
+            std.sys.Net.send(sfd, r3.view_of())?
+            assert conn.exec("UPDATE t SET x = 1", [], 10u64, .Auto)? == 3i64
+            let f3: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert_close_stmt(f3[0u64], "s2")?
+            assert_parse_stmt(f3[1u64], "s3")?
+
+            // Hit returns 26000 (invalid_sql_statement_name) -> removes s3, next call re-parses as s4.
+            let r_26: Vec<u8> = []
+            srv_err_or_notice('E', "26000", "prepared statement s3 does not exist", mut r_26)
+            srv_ready('I', mut r_26)
+            std.sys.Net.send(sfd, r_26.view_of())?
+            let e2: Result<i64, Error> = try { .Ok(conn.exec("UPDATE t SET x = 1", [], 10u64, .Auto)?) } catch { e => .Err(e) }
+            match e2 {
+                .Err(.Server(se)) => assert se.code == "26000",
+                _ => assert false,
+            }
+            assert conn.cached_stmt_count() == 0u64
+            let _ = srv_read_all(sfd)?
+
+            let r4: Vec<u8> = []
+            srv_ext_exec_ok(1u64, true, "UPDATE 4", mut r4)
+            std.sys.Net.send(sfd, r4.view_of())?
+            assert conn.exec("UPDATE t SET x = 1", [], 10u64, .Auto)? == 4i64
+            assert conn.cached_stmt_count() == 1u64
+            let f4: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert_close_stmt(f4[0u64], "s3")?
+            assert_parse_stmt(f4[1u64], "s4")?
+            }
+            assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "statement cache clears on DISCARD/DEALLOCATE tags and clear_stmt_cache" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+
+            // Prime s1, then DISCARD ALL via simple_query -> cache empty, no Close emitted next.
+            let r1: Vec<u8> = []
+            srv_ext_exec_ok(0u64, true, "UPDATE 1", mut r1)
+            std.sys.Net.send(sfd, r1.view_of())?
+            let _ = conn.exec("UPDATE t SET x = 1", [], 10u64, .Auto)?
+            assert conn.cached_stmt_count() == 1u64
+            let _ = srv_read_all(sfd)?
+
+            let rd: Vec<u8> = []
+            srv_cmd_complete("DISCARD ALL", mut rd)
+            srv_ready('I', mut rd)
+            std.sys.Net.send(sfd, rd.view_of())?
+            let _ = conn.simple_query("DISCARD ALL")?
+            assert conn.cached_stmt_count() == 0u64
+            let _ = srv_read_all(sfd)?
+
+            let r2: Vec<u8> = []
+            srv_ext_exec_ok(0u64, true, "UPDATE 1", mut r2)
+            std.sys.Net.send(sfd, r2.view_of())?
+            let _ = conn.exec("UPDATE t SET x = 1", [], 10u64, .Auto)?
+            let f2: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert_parse_stmt(f2[0u64], "s2")?
+
+            // DEALLOCATE ALL via simple_query -> cache empty, no Close emitted next.
+            let rda: Vec<u8> = []
+            srv_cmd_complete("DEALLOCATE ALL", mut rda)
+            srv_ready('I', mut rda)
+            std.sys.Net.send(sfd, rda.view_of())?
+            let _ = conn.simple_query("DEALLOCATE ALL")?
+            assert conn.cached_stmt_count() == 0u64
+            let _ = srv_read_all(sfd)?
+
+            let r3: Vec<u8> = []
+            srv_ext_exec_ok(0u64, true, "UPDATE 1", mut r3)
+            std.sys.Net.send(sfd, r3.view_of())?
+            let _ = conn.exec("UPDATE t SET x = 1", [], 10u64, .Auto)?
+            let f3: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert_parse_stmt(f3[0u64], "s3")?
+
+            // DISCARD PLANS via simple_query -> clears cache AND queues Close('S', "s3").
+            let rdp: Vec<u8> = []
+            srv_cmd_complete("DISCARD PLANS", mut rdp)
+            srv_ready('I', mut rdp)
+            std.sys.Net.send(sfd, rdp.view_of())?
+            let _ = conn.simple_query("DISCARD PLANS")?
+            assert conn.cached_stmt_count() == 0u64
+            let _ = srv_read_all(sfd)?
+
+            let r4: Vec<u8> = []
+            srv_ext_exec_ok(1u64, true, "UPDATE 1", mut r4)
+            std.sys.Net.send(sfd, r4.view_of())?
+            let _ = conn.exec("UPDATE t SET x = 1", [], 10u64, .Auto)?
+            let f4: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert_close_stmt(f4[0u64], "s3")?
+            assert_parse_stmt(f4[1u64], "s4")?
+
+            // Single DEALLOCATE tag clears cache AND queues Close('S', "s4").
+            let rds: Vec<u8> = []
+            srv_cmd_complete("DEALLOCATE", mut rds)
+            srv_ready('I', mut rds)
+            std.sys.Net.send(sfd, rds.view_of())?
+            let _ = conn.simple_query("DEALLOCATE other")?
+            assert conn.cached_stmt_count() == 0u64
+            let _ = srv_read_all(sfd)?
+
+            let r4b: Vec<u8> = []
+            srv_ext_exec_ok(1u64, true, "UPDATE 1", mut r4b)
+            std.sys.Net.send(sfd, r4b.view_of())?
+            let _ = conn.exec("UPDATE t SET x = 1", [], 10u64, .Auto)?
+            let f4b: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert_close_stmt(f4b[0u64], "s4")?
+            assert_parse_stmt(f4b[1u64], "s5")?
+
+            // Explicit clear_stmt_cache() clears cache AND queues Close('S', "s5").
+            conn.clear_stmt_cache()
+            assert conn.cached_stmt_count() == 0u64
+            let r5: Vec<u8> = []
+            srv_ext_exec_ok(1u64, true, "UPDATE 1", mut r5)
+            std.sys.Net.send(sfd, r5.view_of())?
+            let _ = conn.exec("UPDATE t SET x = 1", [], 10u64, .Auto)?
+            let f5: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert_close_stmt(f5[0u64], "s5")?
+            assert_parse_stmt(f5[1u64], "s6")?
+
+            // Extended DISCARD ALL clears cache without re-inserting or trapping.
+            let rx: Vec<u8> = []
+            srv_ext_exec_ok(0u64, true, "DISCARD ALL", mut rx)
+            std.sys.Net.send(sfd, rx.view_of())?
+            let _ = conn.exec("DISCARD ALL", [], 99u64, .Auto)?
+            assert conn.cached_stmt_count() == 0u64
+            let _ = srv_read_all(sfd)?
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "failed non-invalidation hit does not bump LRU; FATAL before EOF preserved; Config.prepare.None honored" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        // Non-invalidation error (23505) keeps s1 cached without bumping last_used.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(2u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+
+            let r1: Vec<u8> = []
+            srv_ext_exec_ok(0u64, true, "INSERT 0 1", mut r1)
+            std.sys.Net.send(sfd, r1.view_of())?
+            let _ = conn.exec("INSERT INTO t VALUES (1)", [], 10u64, .Auto)?
+            let _ = srv_read_all(sfd)?
+
+            std.sys.Net.send(sfd, r1.view_of())?
+            let _ = conn.exec("INSERT INTO t VALUES (2)", [], 20u64, .Auto)?
+            assert conn.cached_stmt_count() == 2u64
+            let _ = srv_read_all(sfd)?
+
+            // Hit s1 (stmt_id = 10) and fail with 23505 -> s1 stays cached and stays LRU.
+            let r_dup: Vec<u8> = []
+            srv_err_or_notice('E', "23505", "duplicate key", mut r_dup)
+            srv_ready('I', mut r_dup)
+            std.sys.Net.send(sfd, r_dup.view_of())?
+            let ed: Result<i64, Error> = try { .Ok(conn.exec("INSERT INTO t VALUES (1)", [], 10u64, .Auto)?) } catch { e => .Err(e) }
+            match ed {
+                .Err(.Server(se)) => assert se.is_unique(),
+                _ => assert false,
+            }
+            assert conn.cached_stmt_count() == 2u64
+            let _ = srv_read_all(sfd)?
+
+            // Insert stmt_id = 30 -> must evict s1 (not s2).
+            let r_ev: Vec<u8> = []
+            srv_ext_exec_ok(1u64, true, "INSERT 0 1", mut r_ev)
+            std.sys.Net.send(sfd, r_ev.view_of())?
+            let _ = conn.exec("INSERT INTO t VALUES (3)", [], 30u64, .Auto)?
+            let f_ev: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert_close_stmt(f_ev[0u64], "s1")?
+        }
+
+        // FATAL ErrorResponse (57P01) followed by EOF in simple_query preserves Server error and marks closed.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let rf: Vec<u8> = []
+            srv_fatal("57P01", "terminating connection due to administrator command", mut rf)
+            std.sys.Net.send(sfd, rf.view_of())?
+            std.sys.Net.shutdown_write(sfd)?
+            let r: Result<Vec<QueryResult>, Error> = try { .Ok(conn.simple_query("SELECT 1")?) } catch { e => .Err(e) }
+            match r {
+                .Err(.Server(se)) => assert se.code == "57P01" && se.severity == "FATAL",
+                _ => assert false,
+            }
+            assert conn.is_closed()
+        }
+
+        // FATAL ErrorResponse (57P01) followed by EOF in run_extended preserves Server error and marks closed.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let rf: Vec<u8> = []
+            srv_fatal("57P01", "terminating connection due to administrator command", mut rf)
+            std.sys.Net.send(sfd, rf.view_of())?
+            std.sys.Net.shutdown_write(sfd)?
+            let r: Result<i64, Error> = try { .Ok(conn.exec("SELECT 1", [], 10u64, .Auto)?) } catch { e => .Err(e) }
+            match r {
+                .Err(.Server(se)) => assert se.code == "57P01" && se.severity == "FATAL",
+                _ => assert false,
+            }
+            assert conn.is_closed()
+        }
+
+        // Config { prepare: .None } suppresses named Parse even when caller passes .Auto.
+        {
+            let cfg: Config = base_cfg(8u64)
+            cfg.prepare = .None
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn_cfg(cfg)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+
+            let r1: Vec<u8> = []
+            srv_ext_exec_ok(0u64, true, "UPDATE 1", mut r1)
+            std.sys.Net.send(sfd, r1.view_of())?
+            let _ = conn.exec("UPDATE t SET x = 1", [], 42u64, .Auto)?
+            assert conn.cached_stmt_count() == 0u64
+            let f1: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert_parse_stmt(f1[0u64], "")?
+        }
+
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum TxAppErr {
+    Abort(u32),
+}
+
+priv fn run_tx_failing(mut conn: Conn) -> u32 needs { std.sys.Net, std.sys.Poll } fails { Error, TxAppErr } {
+    conn.tx<u32>(|mut c: Conn| -> u32 {
+        let _ = c.simple_query("INSERT INTO t VALUES (1)")?
+        fail TxAppErr.Abort(55u32)
+    })?
+}
+
+priv fn run_sp_failing(mut conn: Conn, name: str) -> u32 needs { std.sys.Net, std.sys.Poll } fails { Error, TxAppErr } {
+    conn.savepoint<u32>(name, |mut _c: Conn| -> u32 {
+        fail TxAppErr.Abort(88u32)
+    })?
+}
+
+test "tls SSLRequest negotiation for Disable, Prefer, Require, and VerifyFull" {
+    // ROOT DER from pkg/tls/io test fixtures (used only to populate a non-empty TrustStore).
+    let root_hex: str = "3082013f3081f2a003020102021462cd07d49c852b7668efda18059855616aa4603d300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74302a300506032b657003210058c62fda4dfd055e3c2e597f4d5c9c6358c2eb6662cd0d73780363301e285f9aa3423040301d0603551d0e04160414076157fd2fba4741d3bb0cc313d07d5c6c430b4b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b65700341009bdf2f5288f5744bd3286f127905bed991649367463a4c28f7fb678aedd9bcfc786a69fbcffe4c786514a66b0145b191b19e6642e3830e57f5be43ab44421a0c"
+    let root_der: Vec<u8> = std.enc.hex_decode_vec(root_hex)?
+    let ssl_req: [u8; 8] = [0u8, 0u8, 0u8, 8u8, 0x04u8, 0xd2u8, 0x16u8, 0x2fu8]
+
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        // Disable never sends SSLRequest.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            assert !conn.is_tls()
+        }
+
+        // Prefer with 'N' falls back to plain TCP after sending exact 8-byte SSLRequest.
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let reply: Vec<u8> = ['N']
+            srv_auth_ok(mut reply)
+            srv_ready('I', mut reply)
+            srv_send(sfd, reply.view_of())
+            let cfg: Config = base_cfg(0u64)
+            cfg.sslmode = .Prefer
+            let conn: Conn = connect_with_stream(cfg, move TcpTransport.new(move cfd))?
+            defer conn.close()
+            assert !conn.is_tls()
+            let sent: Vec<u8> = srv_read_all(sfd)?
+            assert sent.len() > 8u64
+            for i in 0u64..8u64 {
+                assert sent[i] == ssl_req[i]
+            }
+        }
+
+        // Prefer with 'S' followed by invalid TLS record fails (no downgrade) and emits ClientHello.
+        {
+            let roots: tls.TrustStore = tls.TrustStore.new()
+            roots.insert_der(root_der.view_of())?
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            srv_send(sfd, ['S', 0x48u8, 0x54u8, 0x54u8, 0x50u8, 0x2fu8])
+            let cfg: Config = base_cfg(0u64)
+            cfg.host = "example.test"
+            cfg.sslmode = .Prefer
+            let res: Result<(), Error> = try {
+                let c: Conn = connect_with_stream_roots(cfg, move TcpTransport.new(move cfd), move roots)?
+                c.close()
+                .Ok(())
+            } catch { e => .Err(e) }
+            assert res is .Err(.Tls(_))
+            let sent: Vec<u8> = srv_read_all(sfd)?
+            assert sent.len() > 16u64
+            for i in 0u64..8u64 {
+                assert sent[i] == ssl_req[i]
+            }
+            // TLS handshake record header (0x16 0x03 0x01) immediately follows SSLRequest.
+            assert sent[8u64] == 0x16u8 && sent[9u64] == 0x03u8 && sent[10u64] == 0x01u8
+        }
+
+        // Require with 'N' fails with Tls; bogus byte fails with Protocol.
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            srv_send(sfd, ['N'])
+            let cfg: Config = base_cfg(0u64)
+            cfg.sslmode = .Require
+            let res: Result<(), Error> = try {
+                let c: Conn = connect_with_stream(cfg, move TcpTransport.new(move cfd))?
+                c.close()
+                .Ok(())
+            } catch { e => .Err(e) }
+            assert res is .Err(.Tls(_))
+        }
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            srv_send(sfd, ['?'])
+            let cfg: Config = base_cfg(0u64)
+            cfg.sslmode = .Prefer
+            let res: Result<(), Error> = try {
+                let c: Conn = connect_with_stream(cfg, move TcpTransport.new(move cfd))?
+                c.close()
+                .Ok(())
+            } catch { e => .Err(e) }
+            assert res is .Err(.Protocol(_))
+        }
+
+        // Reject invalid TLS references and VerifyFull IPs before sending the SSLRequest.
+        for (host, mode) in [
+            ("127.0.0.1", SslMode.VerifyFull), ("0x7f000001", SslMode.VerifyFull),
+            ("127.0.0.0x1", SslMode.Require), ("127.0x.0x.0x1", SslMode.VerifyFull),
+        ] {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            srv_send(sfd, ['N'])
+            let cfg: Config = base_cfg(0u64)
+            cfg.host = host.clone()
+            cfg.sslmode = mode
+            let res: Result<(), Error> = try {
+                let c: Conn = connect_with_stream(cfg, move TcpTransport.new(move cfd))?
+                c.close()
+                .Ok(())
+            } catch { e => .Err(e) }
+            assert res is .Err(.Tls(_))
+            assert srv_read_all(sfd)?.len() == 0u64
+        }
+        // VerifyFull also rejects an empty trust store.
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            srv_send(sfd, ['S'])
+            let cfg: Config = base_cfg(0u64)
+            cfg.host = "example.test"
+            cfg.sslmode = .VerifyFull
+            let res: Result<(), Error> = try {
+                let c: Conn = connect_with_stream(cfg, move TcpTransport.new(move cfd))?
+                c.close()
+                .Ok(())
+            } catch { e => .Err(e) }
+            assert res is .Err(.Tls(_))
+        }
+
+        // TLS handshake timeout on stalled server after 'S'.
+        {
+            let roots: tls.TrustStore = tls.TrustStore.new()
+            roots.insert_der(root_der.view_of())?
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            srv_send(sfd, ['S'])
+            let cfg: Config = base_cfg(0u64)
+            cfg.host = "example.test"
+            cfg.sslmode = .VerifyFull
+            cfg.connect_timeout_ms = 50u64
+            let res: Result<(), Error> = try {
+                let c: Conn = connect_with_stream_roots(cfg, move TcpTransport.new(move cfd), move roots)?
+                c.close()
+                .Ok(())
+            } catch { e => .Err(e) }
+            assert res is .Err(.Tls(_))
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+
+    // System trust roots load failure surfaces as Error.Tls.
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Test } {
+        std.sys.TlsRoots.Test.set_error(std.sys.IoKind.NotFound, "ca.pem")
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            srv_send(sfd, ['S'])
+            let cfg: Config = base_cfg(0u64)
+            cfg.host = "example.test"
+            cfg.sslmode = .Require
+            let res: Result<(), Error> = try {
+                let c: Conn = connect_with_stream(cfg, move TcpTransport.new(move cfd))?
+                c.close()
+                .Ok(())
+            } catch { e => .Err(e) }
+            assert res is .Err(.Tls(_))
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "listen notify quoting, poll_notification nonblocking, and bounded async queues" {
+    assert quote_ident("events")? == "\"events\""
+    assert quote_ident("my\"chan")? == "\"my\"\"chan\""
+    assert (try quote_ident("")) is .Err(.Config(_))
+    assert (try quote_ident("a\0b")) is .Err(.Config(_))
+    assert (try quote_ident("a\nb")) is .Err(.Config(_))
+    assert quote_literal("it's ok")? == "'it''s ok'"
+    assert quote_literal("a\\b'c")? == "E'a\\\\b''c'"
+    assert (try quote_literal("x\0y")) is .Err(.Config(_))
+
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        {
+            let cfg: Config = base_cfg(0u64)
+            cfg.max_queued_notifications = 3u64
+            cfg.max_queued_notices = 2u64
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn_cfg(cfg)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+
+            // listen / notify / unlisten / unlisten_all SQL frames.
+            let ok4: Vec<u8> = []
+            for _i in 0u64..4u64 {
+                srv_cmd_complete("LISTEN", mut ok4)
+                srv_ready('I', mut ok4)
+            }
+            srv_send(sfd, ok4.view_of())
+            conn.listen("my\"ev")?
+            conn.notify("my\"ev", "hi'\\")?
+            conn.unlisten("my\"ev")?
+            conn.unlisten_all()?
+            let fs: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert fs.len() == 4u64
+            let p0: u64 = 0u64
+            assert read_cstr(fs[0u64].body.view_of(), mut p0, "q0")? == "LISTEN \"my\"\"ev\""
+            let p1: u64 = 0u64
+            assert read_cstr(fs[1u64].body.view_of(), mut p1, "q1")? == "NOTIFY \"my\"\"ev\", E'hi''\\\\'"
+            let p2: u64 = 0u64
+            assert read_cstr(fs[2u64].body.view_of(), mut p2, "q2")? == "UNLISTEN \"my\"\"ev\""
+            let p3: u64 = 0u64
+            assert read_cstr(fs[3u64].body.view_of(), mut p3, "q3")? == "UNLISTEN *"
+
+            // Bounded eviction drops oldest and tracks counters.
+            let burst: Vec<u8> = []
+            for i in 1u64..=5u64 {
+                srv_notif(i.to_u32(), "c", "p${i}", mut burst)
+                srv_err_or_notice('N', "01000", "n${i}", mut burst)
+            }
+            srv_cmd_complete("SELECT 0", mut burst)
+            srv_ready('I', mut burst)
+            srv_send(sfd, burst.view_of())
+            let _ = conn.simple_query("SELECT")?
+            let _ = srv_read_all(sfd)?
+
+            assert conn.dropped_notifications() == 2u64
+            assert conn.dropped_notices() == 3u64
+            let ns: Vec<Notification> = conn.drain_notifications()
+            assert ns.len() == 3u64
+            assert ns[0u64].payload == "p3" && ns[1u64].payload == "p4" && ns[2u64].payload == "p5"
+            let nts: Vec<ServerError> = conn.drain_notices()
+            assert nts.len() == 2u64
+            assert nts[0u64].message == "n4" && nts[1u64].message == "n5"
+
+            // poll_notification returns None on empty socket and on partial frame, then delivers once complete.
+            assert conn.poll_notification()? == .None
+            let frame: Vec<u8> = []
+            srv_err_or_notice('N', "01000", "interleaved", mut frame)
+            srv_notif(12u32, "ch", "hello", mut frame)
+            let split: u64 = frame.len() - 4u64
+            srv_send(sfd, frame.view_of()[0u64..split])
+            assert conn.poll_notification()? == .None
+            srv_send(sfd, frame.view_of()[split..])
+            let got: Option<Notification> = conn.poll_notification()?
+            assert got == .Some(Notification { pid: 12u32, channel: "ch", payload: "hello" })
+            assert conn.drain_notices().len() == 1u64
+            assert conn.poll_notification()? == .None
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "scoped tx, tx_with options, rollback preserving error, and savepoints" {
+    assert format_begin_sql(TxOptions {}) == "BEGIN ISOLATION LEVEL READ COMMITTED"
+    assert format_begin_sql(TxOptions { isolation: .Serializable, read_only: true, deferrable: true })
+        == "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE"
+    assert format_begin_sql(TxOptions { isolation: .RepeatableRead })
+        == "BEGIN ISOLATION LEVEL REPEATABLE READ"
+    assert format_begin_sql(TxOptions { isolation: .ReadUncommitted, read_only: true })
+        == "BEGIN ISOLATION LEVEL READ UNCOMMITTED READ ONLY"
+
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+
+            // Successful tx_with commits.
+            let r1: Vec<u8> = []
+            srv_cmd_complete("BEGIN", mut r1)
+            srv_ready('T', mut r1)
+            srv_cmd_complete("SELECT 1", mut r1)
+            srv_ready('T', mut r1)
+            srv_cmd_complete("COMMIT", mut r1)
+            srv_ready('I', mut r1)
+            srv_send(sfd, r1.view_of())
+
+            let val: u32 = conn.tx_with<u32>(TxOptions { isolation: .Serializable, read_only: true }, |mut c: Conn| -> u32 {
+                assert c.tx_status() == .InTx
+                let _ = c.simple_query("SELECT 1")?
+                42u32
+            })?
+            assert val == 42u32 && conn.tx_status() == .Idle
+            let f1: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert f1.len() == 3u64
+            let q0: u64 = 0u64
+            assert read_cstr(f1[0u64].body.view_of(), mut q0, "b")? == "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY"
+            let q2: u64 = 0u64
+            assert read_cstr(f1[2u64].body.view_of(), mut q2, "c")? == "COMMIT"
+
+            // Failing tx issues ROLLBACK and preserves original TxAppErr.
+            let r2: Vec<u8> = []
+            srv_cmd_complete("BEGIN", mut r2)
+            srv_ready('T', mut r2)
+            srv_cmd_complete("INSERT 0 1", mut r2)
+            srv_ready('T', mut r2)
+            srv_cmd_complete("ROLLBACK", mut r2)
+            srv_ready('I', mut r2)
+            srv_send(sfd, r2.view_of())
+
+            let code: u32 = try {
+                let _ = run_tx_failing(mut conn)?
+                0u32
+            } catch {
+                TxAppErr.Abort(n) => n,
+                Error.Closed => 99u32,
+                e => fail e,
+            }
+            assert code == 55u32 && conn.tx_status() == .Idle
+            let f2: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert f2.len() == 3u64
+            let rb: u64 = 0u64
+            assert read_cstr(f2[2u64].body.view_of(), mut rb, "rb")? == "ROLLBACK"
+
+            // Savepoint release on success and rollback+release on failure.
+            let r3: Vec<u8> = []
+            srv_cmd_complete("SAVEPOINT", mut r3)
+            srv_ready('T', mut r3)
+            srv_cmd_complete("RELEASE", mut r3)
+            srv_ready('T', mut r3)
+            srv_send(sfd, r3.view_of())
+            let sp_v: u32 = conn.savepoint<u32>("sp1", |mut _c: Conn| -> u32 { 7u32 })?
+            assert sp_v == 7u32
+            let f3: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            let s0: u64 = 0u64
+            assert read_cstr(f3[0u64].body.view_of(), mut s0, "sp")? == "SAVEPOINT \"sp1\""
+            let s1: u64 = 0u64
+            assert read_cstr(f3[1u64].body.view_of(), mut s1, "rel")? == "RELEASE SAVEPOINT \"sp1\""
+
+            let r4: Vec<u8> = []
+            srv_cmd_complete("SAVEPOINT", mut r4)
+            srv_ready('T', mut r4)
+            srv_cmd_complete("ROLLBACK", mut r4)
+            srv_ready('T', mut r4)
+            srv_cmd_complete("RELEASE", mut r4)
+            srv_ready('T', mut r4)
+            srv_send(sfd, r4.view_of())
+            let sp_code: u32 = try {
+                let _ = run_sp_failing(mut conn, "sp\"2")?
+                0u32
+            } catch {
+                TxAppErr.Abort(n) => n,
+                Error.Closed => 99u32,
+                e => fail e,
+            }
+            assert sp_code == 88u32
+            let f4: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert f4.len() == 3u64
+            let sr0: u64 = 0u64
+            assert read_cstr(f4[1u64].body.view_of(), mut sr0, "rts")? == "ROLLBACK TO SAVEPOINT \"sp\"\"2\""
+            let sr1: u64 = 0u64
+            assert read_cstr(f4[2u64].body.view_of(), mut sr1, "rls")? == "RELEASE SAVEPOINT \"sp\"\"2\""
+
+            // Invalid savepoint identifier rejected without sending frames.
+            let bad_sp: Result<u32, Error> = try {
+                .Ok(conn.savepoint<u32>("", |mut _c: Conn| -> u32 { 1u32 })?)
+            } catch { e => .Err(e) }
+            assert bad_sp is .Err(.Config(_))
+            assert srv_read_all(sfd)?.len() == 0u64
+
+            let r_end: Vec<u8> = []
+            srv_cmd_complete("ROLLBACK", mut r_end)
+            srv_ready('I', mut r_end)
+            srv_send(sfd, r_end.view_of())
+            let _ = conn.simple_query("ROLLBACK")?
+            let _ = srv_read_all(sfd)?
+
+            // Failed COMMIT returning Idle does not send a spurious ROLLBACK.
+            let r5: Vec<u8> = []
+            srv_cmd_complete("BEGIN", mut r5)
+            srv_ready('T', mut r5)
+            srv_err_or_notice('E', "23505", "deferred violation", mut r5)
+            srv_ready('I', mut r5)
+            srv_send(sfd, r5.view_of())
+            let fc: Result<u32, Error> = try {
+                .Ok(conn.tx<u32>(|mut _c: Conn| -> u32 { 1u32 })?)
+            } catch { e => .Err(e) }
+            assert fc is .Err(.Server(_)) && conn.tx_status() == .Idle
+            let f5: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert f5.len() == 2u64
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "tx rejects nested entry, false-success COMMIT, and marks closed on rollback failure" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        // Nested tx rejected on InTx and Failed without sending BEGIN.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let r_begin: Vec<u8> = []
+            srv_cmd_complete("BEGIN", mut r_begin)
+            srv_ready('T', mut r_begin)
+            srv_send(sfd, r_begin.view_of())
+            let _ = conn.simple_query("BEGIN")?
+            let _ = srv_read_all(sfd)?
+            assert conn.tx_status() == .InTx
+
+            let nested: Result<u32, Error> = try {
+                .Ok(conn.tx<u32>(|mut _c: Conn| -> u32 { 1u32 })?)
+            } catch { e => .Err(e) }
+            assert nested is .Err(.Protocol(_)) && srv_read_all(sfd)?.len() == 0u64
+
+            let nested_w: Result<u32, Error> = try {
+                .Ok(conn.tx_with<u32>(TxOptions {}, |mut _c: Conn| -> u32 { 1u32 })?)
+            } catch { e => .Err(e) }
+            assert nested_w is .Err(.Protocol(_)) && srv_read_all(sfd)?.len() == 0u64
+
+            let r_err: Vec<u8> = []
+            srv_err_or_notice('E', "42601", "boom", mut r_err)
+            srv_ready('E', mut r_err)
+            srv_send(sfd, r_err.view_of())
+            let _ = try conn.simple_query("BAD")
+            let _ = srv_read_all(sfd)?
+            assert conn.tx_status() == .Failed
+            let nested_f: Result<u32, Error> = try {
+                .Ok(conn.tx<u32>(|mut _c: Conn| -> u32 { 1u32 })?)
+            } catch { e => .Err(e) }
+            assert nested_f is .Err(.Protocol(_)) && srv_read_all(sfd)?.len() == 0u64
+        }
+
+        // Swallowed SQL error leaving Failed inside body rolls back and fails instead of committing.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let rep: Vec<u8> = []
+            srv_cmd_complete("BEGIN", mut rep)
+            srv_ready('T', mut rep)
+            srv_err_or_notice('E', "23505", "dup", mut rep)
+            srv_ready('E', mut rep)
+            srv_cmd_complete("ROLLBACK", mut rep)
+            srv_ready('I', mut rep)
+            srv_send(sfd, rep.view_of())
+
+            let res: Result<u32, Error> = try {
+                .Ok(conn.tx<u32>(|mut c: Conn| -> u32 {
+                    let _ = try c.simple_query("INSERT INTO t VALUES (1)")
+                    99u32
+                })?)
+            } catch { e => .Err(e) }
+            assert res is .Err(.Protocol(_)) && !conn.is_closed() && conn.tx_status() == .Idle
+            let fs: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert fs.len() == 3u64
+            let p2: u64 = 0u64
+            assert read_cstr(fs[2u64].body.view_of(), mut p2, "rb")? == "ROLLBACK"
+        }
+
+        // COMMIT returning CommandComplete("ROLLBACK") + Idle fails (no false-success commit, no extra ROLLBACK).
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let rep: Vec<u8> = []
+            srv_cmd_complete("BEGIN", mut rep)
+            srv_ready('T', mut rep)
+            srv_cmd_complete("ROLLBACK", mut rep)
+            srv_ready('I', mut rep)
+            srv_send(sfd, rep.view_of())
+
+            let res: Result<u32, Error> = try {
+                .Ok(conn.tx<u32>(|mut _c: Conn| -> u32 { 7u32 })?)
+            } catch { e => .Err(e) }
+            assert res is .Err(.Protocol(_)) && !conn.is_closed() && conn.tx_status() == .Idle
+            assert parse_client_frames(srv_read_all(sfd)?.view_of())?.len() == 2u64
+        }
+
+        // Failed ROLLBACK in defer closes conn while preserving original TxAppErr.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let rep: Vec<u8> = []
+            srv_cmd_complete("BEGIN", mut rep)
+            srv_ready('T', mut rep)
+            srv_cmd_complete("INSERT 0 1", mut rep)
+            srv_ready('T', mut rep)
+            srv_err_or_notice('E', "40000", "rollback failed", mut rep)
+            srv_ready('E', mut rep)
+            srv_send(sfd, rep.view_of())
+
+            let code: u32 = try {
+                let _ = run_tx_failing(mut conn)?
+                0u32
+            } catch {
+                TxAppErr.Abort(n) => n,
+                Error.Closed => 99u32,
+                e => fail e,
+            }
+            assert code == 55u32 && conn.is_closed()
+        }
+
+        // ROLLBACK leaving non-Idle state closes conn while preserving original TxAppErr.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let rep: Vec<u8> = []
+            srv_cmd_complete("BEGIN", mut rep)
+            srv_ready('T', mut rep)
+            srv_cmd_complete("INSERT 0 1", mut rep)
+            srv_ready('T', mut rep)
+            srv_cmd_complete("ROLLBACK", mut rep)
+            srv_ready('T', mut rep)
+            srv_send(sfd, rep.view_of())
+
+            let code: u32 = try {
+                let _ = run_tx_failing(mut conn)?
+                0u32
+            } catch {
+                TxAppErr.Abort(n) => n,
+                Error.Closed => 99u32,
+                e => fail e,
+            }
+            assert code == 55u32 && conn.is_closed()
+        }
+
+        // Failed ROLLBACK TO SAVEPOINT closes conn (skipping RELEASE) and preserves TxAppErr.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let rep: Vec<u8> = []
+            srv_cmd_complete("SAVEPOINT", mut rep)
+            srv_ready('T', mut rep)
+            srv_err_or_notice('E', "3B001", "no such savepoint", mut rep)
+            srv_ready('E', mut rep)
+            srv_send(sfd, rep.view_of())
+
+            let code: u32 = try {
+                let _ = run_sp_failing(mut conn, "s1")?
+                0u32
+            } catch {
+                TxAppErr.Abort(n) => n,
+                Error.Closed => 99u32,
+                e => fail e,
+            }
+            assert code == 88u32 && conn.is_closed()
+            assert parse_client_frames(srv_read_all(sfd)?.view_of())?.len() == 2u64
+        }
+
+        // Failed RELEASE SAVEPOINT after ROLLBACK TO SAVEPOINT closes conn and preserves TxAppErr.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let rep: Vec<u8> = []
+            srv_cmd_complete("SAVEPOINT", mut rep)
+            srv_ready('T', mut rep)
+            srv_cmd_complete("ROLLBACK", mut rep)
+            srv_ready('T', mut rep)
+            srv_err_or_notice('E', "3B001", "release failed", mut rep)
+            srv_ready('E', mut rep)
+            srv_send(sfd, rep.view_of())
+
+            let code: u32 = try {
+                let _ = run_sp_failing(mut conn, "s1")?
+                0u32
+            } catch {
+                TxAppErr.Abort(n) => n,
+                Error.Closed => 99u32,
+                e => fail e,
+            }
+            assert code == 88u32 && conn.is_closed()
+            assert parse_client_frames(srv_read_all(sfd)?.view_of())?.len() == 3u64
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "poll_notification detects plain TCP EOF and max_queued zero caps drop all queued" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        // Plain TCP EOF via shutdown_write fails with Io and closes conn.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer conn.close()
+            defer std.sys.Net.close_quiet(move sfd)
+            assert conn.poll_notification()? == .None
+            std.sys.Net.shutdown_write(sfd)?
+            let eof_res: Result<Option<Notification>, Error> = try conn.poll_notification()
+            assert eof_res is .Err(.Io(_)) && conn.is_closed()
+        }
+
+        // max_queued_notifications == 0 and max_queued_notices == 0 drop queued items while
+        // poll_notification still returns a directly received notification.
+        {
+            let cfg: Config = base_cfg(0u64)
+            cfg.max_queued_notifications = 0u64
+            cfg.max_queued_notices = 0u64
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn_cfg(cfg)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+
+            let burst: Vec<u8> = []
+            srv_notif(1u32, "c", "a", mut burst)
+            srv_notif(2u32, "c", "b", mut burst)
+            srv_err_or_notice('N', "01000", "n1", mut burst)
+            srv_cmd_complete("SELECT 0", mut burst)
+            srv_ready('I', mut burst)
+            srv_send(sfd, burst.view_of())
+            let _ = conn.simple_query("SELECT")?
+            assert conn.dropped_notifications() == 2u64
+            assert conn.dropped_notices() == 1u64
+            assert conn.drain_notifications().len() == 0u64
+            assert conn.drain_notices().len() == 0u64
+
+            let direct: Vec<u8> = []
+            srv_notif(3u32, "c", "live", mut direct)
+            srv_send(sfd, direct.view_of())
+            assert conn.poll_notification()? == .Some(Notification { pid: 3u32, channel: "c", payload: "live" })
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "ssl_request enforces connect_timeout_ms on silent peer with zero leaked sockets" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let modes: [SslMode; 2] = [.Prefer, .Require]
+        for i in 0u64..modes.len() {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let before_ns: u64 = std.sim.Env.now_ns()
+            let cfg: Config = base_cfg(0u64)
+            cfg.sslmode = modes[i]
+            cfg.connect_timeout_ms = 50u64
+            let res: Result<(), Error> = try {
+                let c: Conn = connect_with_stream(cfg, move TcpTransport.new(move cfd))?
+                c.close()
+                .Ok(())
+            } catch { e => .Err(e) }
+            match res {
+                .Err(.Tls(msg)) => assert std.text.contains(msg, "timed out"),
+                _ => assert false,
+            }
+            assert std.sim.Env.now_ns() >= before_ns + 50_000_000u64
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+priv layer ScriptedEintrPoll(
+    calls: std.sync.Shared<std.sync.Mutex<u64>>,
+    eintr_count: u64,
+): std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.open()? }
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.register(mut p, fd, token, interest)? }
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.modify(mut p, fd, token, interest)? }
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.deregister(mut p, fd)? }
+    }
+    fn wait(mut _p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        out.clear()
+        let idx: u64 = 0u64
+        std.sync.Shared.with_mutex<u64, ()>(calls, |mut n: u64| {
+            idx = n
+            n += 1u64
+        })
+        if idx < eintr_count {
+            return 0u64
+        }
+        out.push(std.sys.PollEvent {
+            token: std.sys.Token { raw: 1u64 },
+            readable: false,
+            writable: true,
+            hangup: false,
+            error: false,
+        })
+        1u64
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.close(mut p)? }
+    }
+}
+
+priv fn record_writable_only(
+    saw_writable_only: std.sync.Shared<std.sync.Mutex<bool>>,
+    interest: std.sys.Interest,
+) {
+    if interest.contains(.Writable) && !interest.contains(.Readable) {
+        std.sync.Shared.with_mutex<bool, ()>(saw_writable_only, { mut b => b = true })
+    }
+}
+
+priv layer HangupOnlyPoll(
+    calls: std.sync.Shared<std.sync.Mutex<u64>>,
+    saw_writable_only: std.sync.Shared<std.sync.Mutex<bool>>,
+    flags: ReadyFlags,
+): std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.open()? }
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        record_writable_only(saw_writable_only, interest)
+        provide { std.sys.Poll.Test } { std.sys.Poll.register(mut p, fd, token, interest)? }
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        record_writable_only(saw_writable_only, interest)
+        provide { std.sys.Poll.Test } { std.sys.Poll.modify(mut p, fd, token, interest)? }
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.deregister(mut p, fd)? }
+    }
+    fn wait(mut _p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        out.clear()
+        let n = std.sync.Shared.with_mutex<u64, u64>(calls, { mut c =>
+            c += 1
+            c
+        })
+        if n > 4 { fail std.sys.io_of(std.os.EINVAL, "HangupOnlyPoll spin limit") }
+        out.push(std.sys.PollEvent {
+            token: std.sys.Token { raw: 1u64 },
+            readable: flags.readable,
+            writable: flags.writable,
+            hangup: flags.hangup,
+            error: flags.error,
+        })
+        1u64
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.close(mut p)? }
+    }
+}
+
+test "tx requires InTx before COMMIT and savepoint rejects Failed on RELEASE" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        // tx body calling ROLLBACK directly leaves Idle; tx fails Protocol without sending COMMIT.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let rep: Vec<u8> = []
+            srv_cmd_complete("BEGIN", mut rep)
+            srv_ready('T', mut rep)
+            srv_cmd_complete("ROLLBACK", mut rep)
+            srv_ready('I', mut rep)
+            srv_send(sfd, rep.view_of())
+
+            let res: Result<u32, Error> = try {
+                .Ok(conn.tx<u32>(|mut c: Conn| -> u32 {
+                    let _ = c.simple_query("ROLLBACK")?
+                    12u32
+                })?)
+            } catch { e => .Err(e) }
+            assert res is .Err(.Protocol(_)) && !conn.is_closed() && conn.tx_status() == .Idle
+            let fs: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert fs.len() == 2u64
+        }
+
+        // tx_with body calling COMMIT directly leaves Idle; fails Protocol without sending a second COMMIT.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let rep: Vec<u8> = []
+            srv_cmd_complete("BEGIN", mut rep)
+            srv_ready('T', mut rep)
+            srv_cmd_complete("COMMIT", mut rep)
+            srv_ready('I', mut rep)
+            srv_send(sfd, rep.view_of())
+
+            let res: Result<u32, Error> = try {
+                .Ok(conn.tx_with<u32>(TxOptions {}, |mut c: Conn| -> u32 {
+                    let _ = c.simple_query("COMMIT")?
+                    34u32
+                })?)
+            } catch { e => .Err(e) }
+            assert res is .Err(.Protocol(_)) && !conn.is_closed() && conn.tx_status() == .Idle
+            let fs: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert fs.len() == 2u64
+        }
+
+        // savepoint where normal RELEASE SAVEPOINT leaves Failed closes conn and fails Protocol.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let rep: Vec<u8> = []
+            srv_cmd_complete("SAVEPOINT", mut rep)
+            srv_ready('T', mut rep)
+            srv_cmd_complete("RELEASE", mut rep)
+            srv_ready('E', mut rep)
+            srv_send(sfd, rep.view_of())
+
+            let res: Result<u32, Error> = try {
+                .Ok(conn.savepoint<u32>("sp_bad", |mut _c: Conn| -> u32 { 5u32 })?)
+            } catch { e => .Err(e) }
+            assert res is .Err(.Protocol(_)) && conn.is_closed()
+            // No spurious ROLLBACK TO SAVEPOINT sent after RELEASE already closed conn.
+            let fs: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert fs.len() == 2u64
+        }
+
+        // savepoint cleanup where RELEASE SAVEPOINT leaves Failed closes conn and preserves TxAppErr.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let rep: Vec<u8> = []
+            srv_cmd_complete("SAVEPOINT", mut rep)
+            srv_ready('T', mut rep)
+            srv_cmd_complete("ROLLBACK", mut rep)
+            srv_ready('T', mut rep)
+            srv_cmd_complete("RELEASE", mut rep)
+            srv_ready('E', mut rep)
+            srv_send(sfd, rep.view_of())
+
+            let code: u32 = try {
+                let _ = run_sp_failing(mut conn, "sp_clean")?
+                0u32
+            } catch {
+                TxAppErr.Abort(n) => n,
+                Error.Closed => 99u32,
+                e => fail e,
+            }
+            assert code == 88u32 && conn.is_closed()
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "poll_wait retries on Ok(0) EINTR for untimed and timed waits" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move cfd)
+            defer std.sys.Net.close_quiet(move sfd)
+
+            let calls1: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+            defer std.sync.Shared.release_mutex<u64>(move calls1)
+            provide { ScriptedEintrPoll(calls1, 2u64) } {
+                let poll: std.sys.Poller = open_poller_for(cfd.borrow(), std.sys.Interest.of(.Writable))?
+                defer close_poller_quiet(mut poll)
+                let events: Vec<std.sys.PollEvent> = []
+                let flags: ReadyFlags = poll_wait_flags(cfd.borrow(), mut poll, mut events, std.sys.Interest.of(.Writable))?
+                assert flags.writable && !flags.readable && !flags.hangup && !flags.error
+            }
+            let n1: u64 = 0u64
+            std.sync.Shared.with_mutex<u64, ()>(calls1, |mut v: u64| { n1 = v })
+            assert n1 == 3u64
+
+            // Timed wait with deadline still in the future retries Ok(0) EINTR and succeeds.
+            let calls2: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+            defer std.sync.Shared.release_mutex<u64>(move calls2)
+            let dl: u64 = compute_deadline_ns(100u64)
+            provide { ScriptedEintrPoll(calls2, 2u64) } {
+                let poll: std.sys.Poller = open_poller_for(cfd.borrow(), std.sys.Interest.of(.Writable))?
+                defer close_poller_quiet(mut poll)
+                let events: Vec<std.sys.PollEvent> = []
+                let ready: bool = poll_wait_deadline(cfd.borrow(), mut poll, mut events, std.sys.Interest.of(.Writable), dl)?
+                assert ready
+            }
+            let n2: u64 = 0u64
+            std.sync.Shared.with_mutex<u64, ()>(calls2, |mut v: u64| { n2 = v })
+            assert n2 == 3u64
+
+            // Untimed poll_wait_deadline (std.u64.MAX) retries Ok(0) EINTR instead of returning false.
+            let calls3: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+            defer std.sync.Shared.release_mutex<u64>(move calls3)
+            provide { ScriptedEintrPoll(calls3, 2u64) } {
+                let poll: std.sys.Poller = open_poller_for(cfd.borrow(), std.sys.Interest.of(.Writable))?
+                defer close_poller_quiet(mut poll)
+                let events: Vec<std.sys.PollEvent> = []
+                let ready: bool = poll_wait_deadline(cfd.borrow(), mut poll, mut events, std.sys.Interest.of(.Writable), std.u64.MAX)?
+                assert ready
+            }
+            let n3: u64 = 0u64
+            std.sync.Shared.with_mutex<u64, ()>(calls3, |mut v: u64| { n3 = v })
+            assert n3 == 3u64
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "remaining_timeout_ms rounds up and dial_tcp shares one connect_timeout_ms across DNS addrs" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        assert remaining_timeout_ms(std.u64.MAX) == .Unlimited
+        let now: u64 = std.sim.Env.now_ns()
+        assert remaining_timeout_ms(now) == .Expired
+        assert remaining_timeout_ms(now + 1u64) == .Millis(1u64)
+        assert remaining_timeout_ms(now + 1_000_000u64) == .Millis(1u64)
+        assert remaining_timeout_ms(now + 1_000_001u64) == .Millis(2u64)
+
+        let dl: u64 = compute_deadline_ns(20u64)
+        std.sim.ClockCtrl.advance(20_000_000u64)
+        assert remaining_timeout_ms(dl) == .Expired
+
+        // Two resolved IPv4 listeners sharing a single 50ms budget: after the first times out
+        // consuming 50ms, the second is skipped immediately (total elapsed == 50ms, not 100ms).
+        {
+            let ip1: u32 = 0x0a00_0001u32
+            let ip2: u32 = 0x0a00_0002u32
+            let port: u16 = 5439u16
+            let l1: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip1), port), std.sys.ListenOptions { backlog: 4 })?
+            defer std.sys.Net.close_quiet(move l1)
+            let l2: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip2), port), std.sys.ListenOptions { backlog: 4 })?
+            defer std.sys.Net.close_quiet(move l2)
+            std.sys.DnsTable.set("multi.pg.local", ["10.0.0.1", "10.0.0.2"])
+
+            let before: u64 = std.sim.Env.now_ns()
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { connect_timeout_one_in: 1u64 })
+            let res: Result<(), Error> = try {
+                let t: TcpTransport = dial_tcp("multi.pg.local", port, 50u64)?
+                t.close()
+                .Ok(())
+            } catch { e => .Err(e) }
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            match res {
+                .Err(.Io(msg)) => assert std.text.contains(msg, "timed out"),
+                _ => assert false,
+            }
+            assert std.sim.Env.now_ns() - before == 50_000_000u64
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pg_quote_ident_sso_budget(s: str) -> str fails { Error } { quote_ident(s)? }
+
+@budget(max_heap_allocs: 0)
+priv fn pg_quote_literal_sso_budget(s: str) -> str fails { Error } { quote_literal(s)? }
+
+priv fn expect_ident_config_err(s: str) -> str {
+    let r = try quote_ident(s)
+    match r {
+        .Err(Error.Config(m)) => m,
+        .Err(_) => "",
+        .Ok(_) => "",
+    }
+}
+
+test "quote_ident and quote_literal <= 21-byte SSO, SIMD ctrl precedence, and bulk quote doubling" {
+    let s21: str = "abcdefghijklmnopqrstu"
+    let s22: str = "abcdefghijklmnopqrstuv"
+    assert pg_quote_ident_sso_budget(s21)? == "\"abcdefghijklmnopqrstu\""
+    assert quote_ident(s22)? == "\"abcdefghijklmnopqrstuv\""
+    // Backslash is NOT escaped in PostgreSQL identifiers.
+    assert pg_quote_ident_sso_budget("a\\b")? == "\"a\\b\""
+    assert pg_quote_ident_sso_budget("café")? == "\"café\""
+    assert quote_ident("my\"\"col\"x")? == "\"my\"\"\"\"col\"\"x\""
+    assert quote_ident("0123456789012345678901234567890\"tail")? == "\"0123456789012345678901234567890\"\"tail\""
+    // Exact error precedence (first bad byte wins) in both scalar and >= 32-byte SIMD paths.
+    assert expect_ident_config_err("\0\x01").contains("NUL")
+    assert expect_ident_config_err("\x01\0").contains("control")
+    assert expect_ident_config_err("0123456789012345678901234567890\x7f\0").contains("control")
+    assert expect_ident_config_err("0123456789012345678901234567890\0\x7f").contains("NUL")
+    assert expect_ident_config_err("012345678901234567890123456789012\x1f").contains("control")
+    // quote_literal SSO and backslash/quote cases.
+    assert pg_quote_literal_sso_budget("")? == "''"
+    assert pg_quote_literal_sso_budget(s21)? == "'abcdefghijklmnopqrstu'"
+    assert quote_literal(s22)? == "'abcdefghijklmnopqrstuv'"
+    assert quote_literal("it's")? == "'it''s'"
+    assert quote_literal("a\\b'c")? == "E'a\\\\b''c'"
+    assert quote_ident("a\"")? == "\"a\"\"\""
+    assert quote_literal("'")? == "''''"
+    // 21-byte input with embedded quote takes the heap doubling path cleanly.
+    assert quote_ident("abcdefghij\"klmnopqrst")? == "\"abcdefghij\"\"klmnopqrst\""
+    // Quote in overlapping 32-byte SIMD tail (index 35 of 40) and quote before later control byte.
+    assert quote_ident("01234567890123456789012345678901234\"6789")? == "\"01234567890123456789012345678901234\"\"6789\""
+    assert expect_ident_config_err("012345\"78901234567890123456789012345678\x07").contains("control")
+}
+
+test "startup handshake enforces connect_timeout_ms on silent peer and mid-auth stall" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        // 1. Plain TCP silent peer (no SSLRequest) closes its lazily opened poller and socket.
+        {
+            let poll_state = std.sync.Shared.new_mutex<CountingPollState>(CountingPollState {})
+            defer std.sync.Shared.release_mutex<CountingPollState>(move poll_state)
+            provide { CountingFaultPoll(poll_state) } {
+                let (cfd, sfd) = sim_pair()?
+                defer std.sys.Net.close_quiet(move sfd)
+                let before_ns = std.sim.Env.now_ns()
+                let cfg = base_cfg(0)
+                cfg.sslmode = .Disable
+                cfg.connect_timeout_ms = 50
+                let res: Result<(), Error> = try {
+                    let c = connect_with_stream(cfg, TcpTransport.new(move cfd))?
+                    c.close()
+                    .Ok(())
+                } catch { e => .Err(e) }
+                match res {
+                    .Err(.Io(msg)) => assert std.text.contains(msg, "startup timed out"),
+                    _ => assert false,
+                }
+                assert std.sim.Env.now_ns() >= before_ns + 50_000_000
+            }
+            let snap = counting_poll_snapshot(poll_state)
+            assert snap.opens == 1
+            assert snap.closes == 1
+            assert std.sim.NetCtrl.open_socket_count() == 0
+        }
+        // 2. Peer replies AuthenticationOk then stalls before ReadyForQuery.
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let partial: Vec<u8> = []
+            srv_auth_ok(mut partial)
+            srv_send(sfd, partial.view_of())
+            let before_ns: u64 = std.sim.Env.now_ns()
+            let cfg: Config = base_cfg(0u64)
+            cfg.sslmode = .Disable
+            cfg.connect_timeout_ms = 40u64
+            let res: Result<(), Error> = try {
+                let c: Conn = connect_with_stream(cfg, move TcpTransport.new(move cfd))?
+                c.close()
+                .Ok(())
+            } catch { e => .Err(e) }
+            match res {
+                .Err(.Io(msg)) => assert std.text.contains(msg, "timed out"),
+                _ => assert false,
+            }
+            assert std.sim.Env.now_ns() >= before_ns + 40_000_000u64
+        }
+        // 3. Peer completes startup within connect_timeout_ms.
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let ok: Vec<u8> = []
+            srv_auth_ok(mut ok)
+            srv_ready('I', mut ok)
+            srv_send(sfd, ok.view_of())
+            let cfg: Config = base_cfg(0u64)
+            cfg.sslmode = .Disable
+            cfg.connect_timeout_ms = 50u64
+            let c: Conn = connect_with_stream(cfg, move TcpTransport.new(move cfd))?
+            c.close()
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "extended cache miss skips caching invalidated 0A000/26000 statements and clears has_fields on error" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+        defer std.sys.Net.close_quiet(move sfd)
+        defer conn.close()
+        let empty: [u8; 0] = []
+
+        // 1. Miss returning ParseComplete + RowDescription + 0A000 queues Close("s1") without caching.
+        let r_0a: Vec<u8> = []
+        srv_msg('1', empty, mut r_0a)
+        srv_row_desc_one("x", INT4, mut r_0a)
+        srv_err_or_notice('E', "0A000", "cached plan must not change result type", mut r_0a)
+        srv_ready('I', mut r_0a)
+        std.sys.Net.send(sfd, r_0a.view_of())?
+        let e1: Result<QueryResult, Error> = try { .Ok(conn.query("SELECT 1", [], 42u64, .Auto)?) } catch { e => .Err(e) }
+        match e1 {
+            .Err(.Server(se)) => assert se.code == "0A000",
+            _ => assert false,
+        }
+        assert conn.cached_stmt_count() == 0u64
+        let _ = srv_read_all(sfd)?
+
+        // 2. Miss returning 26000 after ParseComplete also stays uncached and flushes Close("s1") + Parse("s2").
+        let r_26: Vec<u8> = []
+        srv_msg('3', empty, mut r_26)
+        srv_msg('1', empty, mut r_26)
+        srv_err_or_notice('E', "26000", "prepared statement does not exist", mut r_26)
+        srv_ready('I', mut r_26)
+        std.sys.Net.send(sfd, r_26.view_of())?
+        let e2: Result<i64, Error> = try { .Ok(conn.exec("SELECT 2", [], 43u64, .Auto)?) } catch { e => .Err(e) }
+        match e2 {
+            .Err(.Server(se)) => assert se.code == "26000",
+            _ => assert false,
+        }
+        assert conn.cached_stmt_count() == 0u64
+        let f2: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+        assert_close_stmt(f2[0u64], "s1")?
+        assert_parse_stmt(f2[1u64], "s2")?
+
+        // 3. Miss returning non-invalidating 22P02 after ParseComplete + RowDescription caches s3 with has_fields=false.
+        let r_22: Vec<u8> = []
+        srv_msg('3', empty, mut r_22)
+        srv_msg('1', empty, mut r_22)
+        srv_row_desc_one("x", INT4, mut r_22)
+        srv_err_or_notice('E', "22P02", "invalid input syntax", mut r_22)
+        srv_ready('I', mut r_22)
+        std.sys.Net.send(sfd, r_22.view_of())?
+        let e3: Result<QueryResult, Error> = try { .Ok(conn.query("SELECT $1::int", [], 44u64, .Auto)?) } catch { e => .Err(e) }
+        match e3 {
+            .Err(.Server(se)) => assert se.code == "22P02",
+            _ => assert false,
+        }
+        assert conn.cached_stmt_count() == 1u64
+        let f3: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+        assert_close_stmt(f3[0u64], "s2")?
+        assert_parse_stmt(f3[1u64], "s3")?
+
+        // Follow-up query on stmt_id=44 hits s3 and must still send Describe ('D') because has_fields was cleared.
+        let r_ok: Vec<u8> = []
+        srv_msg('2', empty, mut r_ok)
+        srv_row_desc_one("x", INT4, mut r_ok)
+        srv_data_row_text(.Some("7"), mut r_ok)
+        srv_cmd_complete("SELECT 1", mut r_ok)
+        srv_ready('I', mut r_ok)
+        std.sys.Net.send(sfd, r_ok.view_of())?
+        let res: QueryResult = conn.query("SELECT $1::int", [], 44u64, .Auto)?
+        assert res.fields.len() == 1u64 && res.rows.len() == 1u64
+        let f4: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+        let saw_d: bool = false
+        for i in 0u64..f4.len() {
+            if f4[i].tag == 'D' { saw_d = true }
+        }
+        assert saw_d
+    }
+}
+
+test "extended eviction waits for CloseComplete and preserves LRU on failed Close" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let empty: [u8; 0] = []
+
+        // 1. Full cache (max = 1): eviction Close returns ErrorResponse (no CloseComplete) in both
+        //    Conn.exec and Conn.query -> LRU entry remains cached and still hits without Parse/Describe.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(1u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+
+            let r_prime: Vec<u8> = []
+            srv_msg('1', empty, mut r_prime)
+            srv_msg('2', empty, mut r_prime)
+            srv_row_desc_one("v", INT4, mut r_prime)
+            srv_data_row_text(.Some("1"), mut r_prime)
+            srv_cmd_complete("SELECT 1", mut r_prime)
+            srv_ready('I', mut r_prime)
+            std.sys.Net.send(sfd, r_prime.view_of())?
+            let q0: QueryResult = conn.query("SELECT 1", [], 10u64, .Auto)?
+            assert q0.fields.len() == 1u64 && conn.cached_stmt_count() == 1u64
+            let _ = srv_read_all(sfd)?
+
+            // Conn.exec eviction aborted (no CloseComplete).
+            let r_err: Vec<u8> = []
+            srv_err_or_notice('E', "25P02", "current transaction is aborted", mut r_err)
+            srv_ready('E', mut r_err)
+            std.sys.Net.send(sfd, r_err.view_of())?
+            let e1: Result<i64, Error> = try { .Ok(conn.exec("SELECT 2", [], 20u64, .Auto)?) } catch { e => .Err(e) }
+            match e1 {
+                .Err(.Server(se)) => assert se.code == "25P02",
+                _ => assert false,
+            }
+            assert conn.cached_stmt_count() == 1u64 && conn.tx_status() == .Failed
+            let f_e1: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert_close_stmt(f_e1[0u64], "s1")?
+            assert_parse_stmt(f_e1[1u64], "s2")?
+
+            // ROLLBACK, then verify Conn.query on stmt_id = 10 still hits s1 (no Parse, no Describe).
+            let r_rb: Vec<u8> = []
+            srv_cmd_complete("ROLLBACK", mut r_rb)
+            srv_ready('I', mut r_rb)
+            std.sys.Net.send(sfd, r_rb.view_of())?
+            let _ = conn.simple_query("ROLLBACK")?
+            let _ = srv_read_all(sfd)?
+
+            let r_hit: Vec<u8> = []
+            srv_msg('2', empty, mut r_hit)
+            srv_data_row_text(.Some("1"), mut r_hit)
+            srv_cmd_complete("SELECT 1", mut r_hit)
+            srv_ready('I', mut r_hit)
+            std.sys.Net.send(sfd, r_hit.view_of())?
+            let q1: QueryResult = conn.query("SELECT 1", [], 10u64, .Auto)?
+            assert q1.fields.len() == 1u64 && conn.cached_stmt_count() == 1u64
+            let f_hit: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert f_hit.len() == 3u64 && f_hit[0u64].tag == 'B' && f_hit[1u64].tag == 'E' && f_hit[2u64].tag == 'S'
+
+            // Conn.query eviction aborted (no CloseComplete) also keeps s1 cached.
+            let r_qerr: Vec<u8> = []
+            srv_err_or_notice('E', "53000", "close rejected", mut r_qerr)
+            srv_ready('I', mut r_qerr)
+            std.sys.Net.send(sfd, r_qerr.view_of())?
+            let e2: Result<QueryResult, Error> = try { .Ok(conn.query("SELECT 3", [], 30u64, .Auto)?) } catch { e => .Err(e) }
+            match e2 {
+                .Err(.Server(se)) => assert se.code == "53000",
+                _ => assert false,
+            }
+            assert conn.cached_stmt_count() == 1u64
+            let _ = srv_read_all(sfd)?
+
+            std.sys.Net.send(sfd, r_hit.view_of())?
+            let _ = conn.query("SELECT 1", [], 10u64, .Auto)?
+            let f_hit2: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert f_hit2.len() == 3u64 && f_hit2[0u64].tag == 'B'
+        }
+
+        // 2. Queued pending_closes entry receives CloseComplete, then eviction Close fails with
+        //    ErrorResponse -> pending_closes's CloseComplete must NOT evict the live LRU entry.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(1u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+
+            // Prime s1, clear cache to queue Close("s1"), then enter .Failed so s1 stays pending.
+            let r1: Vec<u8> = []
+            srv_ext_exec_ok(0u64, true, "SELECT 1", mut r1)
+            std.sys.Net.send(sfd, r1.view_of())?
+            let _ = conn.exec("SELECT 1", [], 10u64, .Auto)?
+            let _ = srv_read_all(sfd)?
+            conn.clear_stmt_cache()
+            assert conn.cached_stmt_count() == 0u64
+
+            let r_fail: Vec<u8> = []
+            srv_err_or_notice('E', "42601", "syntax error", mut r_fail)
+            srv_ready('E', mut r_fail)
+            std.sys.Net.send(sfd, r_fail.view_of())?
+            let e_bad: Result<Vec<QueryResult>, Error> = try { .Ok(conn.simple_query("BAD")?) } catch { e => .Err(e) }
+            assert e_bad is .Err(.Server(_))
+            let _ = srv_read_all(sfd)?
+            assert conn.tx_status() == .Failed
+
+            // Populate s2 while .Failed (pending Close("s1") is deferred); server restores 'I'.
+            std.sys.Net.send(sfd, r1.view_of())?
+            let _ = conn.exec("SELECT 2", [], 20u64, .Auto)?
+            assert conn.cached_stmt_count() == 1u64 && conn.tx_status() == .Idle
+            let f_pop: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert_parse_stmt(f_pop[0u64], "s2")?
+
+            // Evict s2 for s3: sends Close("s1") + Close("s2") + Parse("s3").
+            // Server confirms only Close("s1") and rejects Close("s2").
+            let r_partial: Vec<u8> = []
+            srv_msg('3', empty, mut r_partial)
+            srv_err_or_notice('E', "25P02", "eviction aborted", mut r_partial)
+            srv_ready('I', mut r_partial)
+            std.sys.Net.send(sfd, r_partial.view_of())?
+            let ep: Result<i64, Error> = try { .Ok(conn.exec("SELECT 3", [], 30u64, .Auto)?) } catch { e => .Err(e) }
+            match ep {
+                .Err(.Server(se)) => assert se.code == "25P02",
+                _ => assert false,
+            }
+            assert conn.cached_stmt_count() == 1u64
+            let f_part: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert_close_stmt(f_part[0u64], "s1")?
+            assert_close_stmt(f_part[1u64], "s2")?
+            assert_parse_stmt(f_part[2u64], "s3")?
+
+            // s2 must still hit without Parse and without resending Close("s1").
+            let r_hit: Vec<u8> = []
+            srv_ext_exec_ok(0u64, false, "SELECT 1", mut r_hit)
+            std.sys.Net.send(sfd, r_hit.view_of())?
+            let _ = conn.exec("SELECT 2", [], 20u64, .Auto)?
+            let f_after: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert f_after[0u64].tag == 'B'
+        }
+
+        // 2b. Pending Close error in run_extended restores unacknowledged suffix (preserving FIFO)
+        //     without resending the already-acknowledged Close.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+
+            for k in 0u64..3u64 {
+                let r_fill: Vec<u8> = []
+                srv_ext_exec_ok(0u64, true, "SELECT 1", mut r_fill)
+                std.sys.Net.send(sfd, r_fill.view_of())?
+                let _ = conn.exec("SELECT 1", [], 100u64 + k, .Auto)?
+                let _ = srv_read_all(sfd)?
+            }
+            conn.clear_stmt_cache()
+
+            let r_err: Vec<u8> = []
+            srv_msg('3', empty, mut r_err)
+            srv_err_or_notice('E', "25P02", "close aborted", mut r_err)
+            srv_ready('E', mut r_err)
+            std.sys.Net.send(sfd, r_err.view_of())?
+            let e_res: Result<i64, Error> = try { .Ok(conn.exec("SELECT 9", [], 0u64, .Auto)?) } catch { e => .Err(e) }
+            assert e_res is .Err(.Server(_)) && conn.tx_status() == .Failed
+            let f_sent: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert f_sent.len() >= 3u64 && f_sent[0u64].tag == 'C' && f_sent[1u64].tag == 'C' && f_sent[2u64].tag == 'C'
+            let want1: Vec<u8> = f_sent[1u64].body.clone()
+            let want2: Vec<u8> = f_sent[2u64].body.clone()
+
+            let r_rb: Vec<u8> = []
+            srv_msg('C', b"ROLLBACK\0", mut r_rb)
+            srv_ready('I', mut r_rb)
+            std.sys.Net.send(sfd, r_rb.view_of())?
+            let _ = conn.simple_query("ROLLBACK")?
+            let _ = srv_read_all(sfd)?
+
+            let r_ok: Vec<u8> = []
+            srv_ext_exec_ok(2u64, true, "SELECT 1", mut r_ok)
+            std.sys.Net.send(sfd, r_ok.view_of())?
+            let _ = conn.exec("SELECT 10", [], 0u64, .Auto)?
+            let f_retry: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert f_retry.len() >= 3u64 && f_retry[0u64].tag == 'C' && f_retry[1u64].tag == 'C' && f_retry[2u64].tag == 'P'
+            assert std.bytes.eq(f_retry[0u64].body.view_of(), want1.view_of())
+            assert std.bytes.eq(f_retry[1u64].body.view_of(), want2.view_of())
+        }
+        // 3. Eviction Close succeeds (CloseComplete) and Parse fails -> evicted entry is removed.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(1u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+
+            let r1: Vec<u8> = []
+            srv_ext_exec_ok(0u64, true, "SELECT 1", mut r1)
+            std.sys.Net.send(sfd, r1.view_of())?
+            let _ = conn.exec("SELECT 1", [], 10u64, .Auto)?
+            assert conn.cached_stmt_count() == 1u64
+            let _ = srv_read_all(sfd)?
+
+            let r_pf: Vec<u8> = []
+            srv_msg('3', empty, mut r_pf)
+            srv_err_or_notice('E', "42601", "syntax error", mut r_pf)
+            srv_ready('E', mut r_pf)
+            std.sys.Net.send(sfd, r_pf.view_of())?
+            let ef: Result<i64, Error> = try { .Ok(conn.exec("SELCT", [], 20u64, .Auto)?) } catch { e => .Err(e) }
+            match ef {
+                .Err(.Server(se)) => assert se.code == "42601",
+                _ => assert false,
+            }
+            assert conn.cached_stmt_count() == 0u64
+            let _ = srv_read_all(sfd)?
+        }
+
+        // 4. ParseComplete without eviction CloseComplete cannot exceed max_cached_stmts and
+        //    queues Close for the newly parsed statement via cache_insert_or_close.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(1u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+
+            let r_ok: Vec<u8> = []
+            srv_ext_exec_ok(0u64, true, "SELECT 1", mut r_ok)
+            std.sys.Net.send(sfd, r_ok.view_of())?
+            let _ = conn.exec("SELECT 1", [], 10u64, .Auto)?
+            let _ = srv_read_all(sfd)?
+
+            // Omit CloseComplete for s1 while returning ParseComplete for s2.
+            std.sys.Net.send(sfd, r_ok.view_of())?
+            let _ = conn.exec("SELECT 2", [], 20u64, .Auto)?
+            assert conn.cached_stmt_count() == 1u64
+            let _ = srv_read_all(sfd)?
+
+            // Next call flushes queued Close("s2") and still hits s1.
+            let r_next: Vec<u8> = []
+            srv_ext_exec_ok(1u64, false, "SELECT 1", mut r_next)
+            std.sys.Net.send(sfd, r_next.view_of())?
+            let _ = conn.exec("SELECT 1", [], 10u64, .Auto)?
+            let f_next: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert_close_stmt(f_next[0u64], "s2")?
+            assert f_next[1u64].tag == 'B'
+        }
+
+        // 5. Stray CloseComplete arriving after ErrorResponse before ReadyForQuery must NOT evict.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(1u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+
+            let r_prime: Vec<u8> = []
+            srv_ext_exec_ok(0u64, true, "SELECT 1", mut r_prime)
+            std.sys.Net.send(sfd, r_prime.view_of())?
+            let _ = conn.exec("SELECT 1", [], 10u64, .Auto)?
+            assert conn.cached_stmt_count() == 1u64
+            let _ = srv_read_all(sfd)?
+
+            let r_stray: Vec<u8> = []
+            srv_err_or_notice('E', "25P02", "current transaction is aborted", mut r_stray)
+            srv_msg('3', empty, mut r_stray)
+            srv_ready('E', mut r_stray)
+            std.sys.Net.send(sfd, r_stray.view_of())?
+            let es: Result<i64, Error> = try { .Ok(conn.exec("SELECT 2", [], 20u64, .Auto)?) } catch { e => .Err(e) }
+            match es {
+                .Err(.Server(se)) => assert se.code == "25P02",
+                _ => assert false,
+            }
+            assert conn.cached_stmt_count() == 1u64
+            let _ = srv_read_all(sfd)?
+
+            let r_hit: Vec<u8> = []
+            srv_ext_exec_ok(0u64, false, "SELECT 1", mut r_hit)
+            std.sys.Net.send(sfd, r_hit.view_of())?
+            let _ = conn.exec("SELECT 1", [], 10u64, .Auto)?
+            let f_hit: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert f_hit[0u64].tag == 'B'
+        }
+
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+priv const TLS_TEST_LEAF: str = "308201443081f7a00302010202146445f627b57a94948f3c64131e6e214494fef625300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a30173115301306035504030c0c6578616d706c652e74657374302a300506032b65700321009da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100d0ca78eaf02afe051646863b2688b30a07a7f6f2eca414957ada67647d2260bea69e1ebbe157661ca9ee736e763d033e3cb9b9db3e589c14c8e47c54714b530a"
+priv const TLS_TEST_ROOT: str = "3082013f3081f2a003020102021462cd07d49c852b7668efda18059855616aa4603d300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74302a300506032b657003210058c62fda4dfd055e3c2e597f4d5c9c6358c2eb6662cd0d73780363301e285f9aa3423040301d0603551d0e04160414076157fd2fba4741d3bb0cc313d07d5c6c430b4b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b65700341009bdf2f5288f5744bd3286f127905bed991649367463a4c28f7fb678aedd9bcfc786a69fbcffe4c786514a66b0145b191b19e6642e3830e57f5be43ab44421a0c"
+priv const TLS_TEST_KEY: str = "fe342124635834258ddf04d2975d9b352672b8546cfa440f384eedfa1ea9c19a"
+
+priv fn tls_test_hex(s: str) -> Vec<u8> { std.text.from_hex(s) ?? [] }
+
+priv fn tls_test_now() -> std.time.Timestamp {
+    std.time.Timestamp { ns: 1_800_000_000i64 * 1_000_000_000i64 }
+}
+
+priv fn tls_test_server() -> tls.TlsServer fails { tls.ServerConfigError } {
+    let raw_key: Vec<u8> = tls_test_hex(TLS_TEST_KEY)
+    let key: tls.ServerKey = tls.ServerKey.ed25519(tls.array32(raw_key.view_of()))
+    std.crypto.Wipe.wipe_in_place(mut raw_key)
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [tls_test_hex(TLS_TEST_LEAF)], key, names: ["example.test"] }],
+        fallback: .Some(0u64),
+        alpn: [],
+    })?
+}
+
+priv fn tls_test_client_cfg() -> tls.ClientConfig fails { tls.CertRejected } {
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    let root: Vec<u8> = tls_test_hex(TLS_TEST_ROOT)
+    roots.insert_der(root.view_of())?
+    tls.ClientConfig { server_name: tls.ServerName.Dns { name: "example.test" }, roots }
+}
+
+priv fn tls_test_step_waiting(move hs: tls.io.Handshake) -> tls.io.Handshake needs { std.sys.Net } fails { Error } {
+    let d: tls.io.Drive = try { hs.advance()? } catch { err => fail map_tls_err(err) }
+    match move d {
+        tls.io.Drive.Waiting { hs: next } => next,
+        tls.io.Drive.Open { stream } => {
+            stream.close()
+            fail Error.Tls("expected handshake waiting")
+        }
+    }
+}
+
+priv fn tls_test_step_open(move hs: tls.io.Handshake) -> tls.io.Stream needs { std.sys.Net } fails { Error } {
+    let d: tls.io.Drive = try { hs.advance()? } catch { err => fail map_tls_err(err) }
+    match move d {
+        tls.io.Drive.Open { stream } => stream,
+        tls.io.Drive.Waiting { hs: next } => {
+            next.close()
+            fail Error.Tls("expected handshake open")
+        }
+    }
+}
+
+priv fn tls_test_pair() -> (TlsTransport, tls.io.Stream) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let (cfd, sfd): (std.os.Fd, std.os.Fd) = try { sim_pair()? } catch { err => fail Error.Io(std.text.show(err)) }
+    let nb_ok: Result<(), Error> = try {
+        std.sys.Net.set_nonblocking(cfd, true)?
+        std.sys.Net.set_nonblocking(sfd, true)?
+        .Ok(())
+    } catch { err => .Err(Error.Io(std.text.show(err))) }
+    if nb_ok is .Err(err) {
+        std.sys.Net.close_quiet(move cfd)
+        std.sys.Net.close_quiet(move sfd)
+        fail err
+    }
+    let id_res: Result<tls.TlsServer, Error> = try { .Ok(tls_test_server()?) } catch { err => { let msg = std.text.show(err); .Err(Error.Tls("bad server cfg: ${msg}")) } }
+    let identity: tls.TlsServer = match move id_res {
+        .Ok(sv) => sv,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move cfd)
+            std.sys.Net.close_quiet(move sfd)
+            fail err
+        }
+    }
+    let cfg_res: Result<tls.ClientConfig, Error> = try { .Ok(tls_test_client_cfg()?) } catch { err => { let msg = std.text.show(err); .Err(Error.Tls("bad client cfg: ${msg}")) } }
+    let cfg: tls.ClientConfig = match move cfg_res {
+        .Ok(cc) => cc,
+        .Err(err) => {
+            identity.close()
+            std.sys.Net.close_quiet(move cfd)
+            std.sys.Net.close_quiet(move sfd)
+            fail err
+        }
+    }
+    let client_hs: tls.io.Handshake = tls.io.Handshake.client_manual(move cfg, move cfd, [7u8; 32], tls_test_now())
+    let server_hs: tls.io.Handshake = tls.io.Handshake.server_manual(identity, move sfd, [9u8; 32])
+    identity.close()
+    let c_wait: tls.io.Handshake = try { tls_test_step_waiting(move client_hs)? } catch {
+        err => {
+            server_hs.close()
+            fail err
+        }
+    }
+    let s_wait: tls.io.Handshake = try { tls_test_step_waiting(move server_hs)? } catch {
+        err => {
+            c_wait.close()
+            fail err
+        }
+    }
+    let c_stream: tls.io.Stream = try { tls_test_step_open(move c_wait)? } catch {
+        err => {
+            s_wait.close()
+            fail err
+        }
+    }
+    let s_stream: tls.io.Stream = try { tls_test_step_open(move s_wait)? } catch {
+        err => {
+            c_stream.close()
+            fail err
+        }
+    }
+    let poll: std.sys.Poller = try { open_poller_for(c_stream.borrow_fd(), std.sys.Interest.of(.Readable).with(.Writable))? } catch {
+        err => {
+            c_stream.close()
+            s_stream.close()
+            fail err
+        }
+    }
+    (TlsTransport { stream: c_stream, poll, events: [] }, s_stream)
+}
+
+priv fn tls_srv_send_all(move s: tls.io.Stream, data: [u8]) -> tls.io.Stream needs { std.sys.Net, std.test.Asserts } {
+    loop (cur: tls.io.Stream = move s, at: u64 = 0u64) {
+        if at >= data.len() {
+            let fl: tls.io.Flush = cur.flush()
+            assert fl is tls.io.Flush.Done
+            break cur
+        }
+        let chunk: u64 = std.num.min<u64>(TLS_WRITE_CHUNK, data.len() - at)
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.write(data[at..(at + chunk)])
+        match flow {
+            tls.io.Flow.Moved { n } => {
+                assert n > 0u64
+                continue(next, at + n)
+            }
+            _ => {
+                assert false
+                break next
+            }
+        }
+    }
+}
+
+priv fn tls_srv_read_exact(move s: tls.io.Stream, want: u64) -> (tls.io.Stream, Vec<u8>) needs { std.sys.Net, std.test.Asserts } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+    let out_s: tls.io.Stream = loop (cur: tls.io.Stream = move s, steps: u64 = 64u64) {
+        if buf.len() >= want { break cur }
+        assert steps > 0u64
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut buf)
+        match flow {
+            tls.io.Flow.Moved { n } => {
+                assert n > 0u64
+                continue(next, steps - 1u64)
+            }
+            _ => {
+                assert false
+                break next
+            }
+        }
+    }
+    (out_s, buf.into_vec())
+}
+
+test "TlsTransport post-handshake I/O, deadlines, interleaved flush cap, and close" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        std.sim.ClockCtrl.advance(1_000_000u64)
+        {
+            let (client, server): (TlsTransport, tls.io.Stream) = tls_test_pair()?
+            let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+
+            // 1. Non-blocking read returns WouldBlock when no peer data is buffered.
+            let empty_try: Result<TryRead, Error> = try { .Ok(tls_try_read_some(mut client, mut rx)?) } catch { e => .Err(e) }
+            assert empty_try == .Ok(.WouldBlock) && rx.len() == 0u64
+
+            // 2. Unbounded tls_write_all_deadline -> server decrypts exact payload; server reply -> tls_read_some.
+            let req: [u8] = "hello-tls-pg"
+            let w_res: Result<(), Error> = try { tls_write_all_deadline(mut client, req, std.u64.MAX, "write timed out")?; .Ok(()) } catch { e => .Err(e) }
+            assert w_res is .Ok(())
+            let (server, got_req): (tls.io.Stream, Vec<u8>) = tls_srv_read_exact(move server, req.len())
+            assert got_req.view_of() == req
+
+            let rep: [u8] = "world-tls-pg"
+            let server: tls.io.Stream = tls_srv_send_all(move server, rep)
+            let r_res: Result<u64, Error> = try { .Ok(tls_read_some(mut client, mut rx)?) } catch { e => .Err(e) }
+            assert r_res == .Ok(rep.len()) && rx.view_of() == rep
+
+            // 3. tls_write_all_deadline and tls_read_some_deadline: succeed before deadline, fail Io when expired or blocked past deadline.
+            rx.clear()
+            let now_ns: u64 = std.sys.Clock.now()
+            let future_ns: u64 = now_ns + 50_000_000u64
+            let ping: [u8] = "ping-dl"
+            let wd_ok: Result<(), Error> = try { tls_write_all_deadline(mut client, ping, future_ns, "write timed out")?; .Ok(()) } catch { e => .Err(e) }
+            assert wd_ok is .Ok(())
+            let (server, got_ping): (tls.io.Stream, Vec<u8>) = tls_srv_read_exact(move server, ping.len())
+            assert got_ping.view_of() == ping
+
+            let pong: [u8] = "pong-dl"
+            let server: tls.io.Stream = tls_srv_send_all(move server, pong)
+            let rd_ok: Result<u64, Error> = try { .Ok(tls_read_some_deadline(mut client, mut rx, future_ns, "read timed out")?) } catch { e => .Err(e) }
+            assert rd_ok == .Ok(pong.len()) && rx.view_of() == pong
+
+            let wd_exp: Result<(), Error> = try { tls_write_all_deadline(mut client, "late", now_ns, "write timed out")?; .Ok(()) } catch { e => .Err(e) }
+            match wd_exp {
+                .Err(.Io(msg)) => assert std.text.contains(msg, "write timed out"),
+                _ => assert false,
+            }
+            rx.clear()
+            let rd_exp: Result<u64, Error> = try { .Ok(tls_read_some_deadline(mut client, mut rx, now_ns, "read timed out")?) } catch { e => .Err(e) }
+            match rd_exp {
+                .Err(.Io(msg)) => assert std.text.contains(msg, "read timed out"),
+                _ => assert false,
+            }
+            let blocked_dl: u64 = std.sys.Clock.now() + 20_000_000u64
+            let rd_blk: Result<u64, Error> = try { .Ok(tls_read_some_deadline(mut client, mut rx, blocked_dl, "read blocked timeout")?) } catch { e => .Err(e) }
+            match rd_blk {
+                .Err(.Io(msg)) => assert std.text.contains(msg, "read blocked timeout"),
+                _ => assert false,
+            }
+            assert std.sys.Clock.now() >= blocked_dl
+
+            // 4. tls_flush_interleaved drains buffered peer plaintext across >1 TLS write chunk,
+            //    and fails closed when peer data exceeds max_rx_bytes.
+            let big: Vec<u8> = []
+            for i in 0u64..(TLS_WRITE_CHUNK + 64u64) {
+                big.push_byte(((i % 26u64) + 97u64).to_u8())
+            }
+            let inbox: AsyncInbox = new_async_inbox_with_key(8u64, 8u64, DEFAULT_MAX_SERVER_PARAMS, DEFAULT_MAX_SERVER_PARAM_BYTES, std.crypto.SipKey.from_bytes([0u8; 16]))
+            let peer_msg: [u8] = "interleaved-peer-reply"
+            let server: tls.io.Stream = tls_srv_send_all(move server, peer_msg)
+            rx.clear()
+            let fl_ok: Result<(), Error> = try { tls_flush_interleaved(mut client, big.view_of(), mut rx, 4096u64, false, mut inbox)?; .Ok(()) } catch { e => .Err(e) }
+            assert fl_ok is .Ok(())
+            assert rx.view_of() == peer_msg
+            let (server, got_big): (tls.io.Stream, Vec<u8>) = tls_srv_read_exact(move server, big.len())
+            assert got_big.view_of() == big.view_of()
+
+            let over: [u8] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            let server: tls.io.Stream = tls_srv_send_all(move server, over)
+            rx.clear()
+            let fl_cap: Result<(), Error> = try { tls_flush_interleaved(mut client, big.view_of(), mut rx, 16u64, false, mut inbox)?; .Ok(()) } catch { e => .Err(e) }
+            match fl_cap {
+                .Err(.Protocol(msg)) => assert std.text.contains(msg, "receive buffer limit exceeded"),
+                _ => assert false,
+            }
+
+            // 5. Abortive close after cap failure, plus graceful close_notify / peer EOF on a fresh pair.
+            tls_close(move client, true)
+            server.close()
+        }
+        {
+            let (client2, server2): (TlsTransport, tls.io.Stream) = tls_test_pair()?
+            let _ = server2.shutdown_write().close()
+            let rx2: std.bytes.Bytes = std.bytes.Bytes.new()
+            assert (try tls_try_read_some(mut client2, mut rx2)) is .Ok(.Eof)
+            assert (try tls_read_some(mut client2, mut rx2)) is .Ok(0u64)
+            tls_close(move client2, false)
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "statement cache intrusive LRU matches exact recency order across touch, replace, remove, clear, and pipeline planning" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+        defer std.sys.Net.close_quiet(move sfd)
+        defer conn.close()
+        let empty_fields: [FieldDesc] = []
+        assert find_lru_key(conn) is .None
+
+        // Insert 1, 2, 3, 4 -> order [1, 2, 3, 4].
+        for k: u64 in 1u64..=4u64 {
+            let e = cache_make_entry("s${k}", "SELECT ${k}", [], empty_fields, false)
+            cache_insert_or_close(mut conn, k, move e)
+        }
+        assert find_lru_key(conn) == .Some(1u64)
+
+        // Overflow insert (key 5) must NOT mutate LRU or cache, queues pending_close.
+        let e5 = cache_make_entry("s5", "SELECT 5", [], empty_fields, false)
+        cache_insert_or_close(mut conn, 5u64, move e5)
+        assert conn.cached_stmt_count() == 4u64 && find_lru_key(conn) == .Some(1u64)
+        conn.pending_closes.clear()
+
+        // Touch head (1), touch tail (1, no-op), touch middle (3) -> [2, 4, 1, 3].
+        cache_apply_hit_success(mut conn, 1u64, "s1", "SELECT 1", [], false, empty_fields)
+        cache_apply_hit_success(mut conn, 1u64, "s1", "SELECT 1", [], true, empty_fields)
+        cache_apply_hit_success(mut conn, 3u64, "s3", "SELECT 3", [], false, empty_fields)
+        assert find_lru_key(conn) == .Some(2u64)
+
+        // Replace existing key 2 via cache_insert_or_close -> moves to tail -> [4, 1, 3, 2].
+        let e2b = cache_make_entry("s2b", "SELECT 2", [], empty_fields, false)
+        cache_insert_or_close(mut conn, 2u64, move e2b)
+        assert conn.cached_stmt_count() == 4u64 && find_lru_key(conn) == .Some(4u64)
+
+        // Pipeline planning with interleaved pin of 1 and 2 misses evicts 4 then 3 (skipping pinned 1).
+        let ops: Vec<PipelineOp> = []
+        ops.push(PipelineOp { sql: "SELECT 10", params: [], stmt_id: 10u64, prepare: .Auto, want_rows: false })
+        ops.push(PipelineOp { sql: "SELECT 1", params: [], stmt_id: 1u64, prepare: .Auto, want_rows: false })
+        ops.push(PipelineOp { sql: "SELECT 11", params: [], stmt_id: 11u64, prepare: .Auto, want_rows: false })
+        ops.push(PipelineOp { sql: "SELECT 12", params: [], stmt_id: 12u64, prepare: .Auto, want_rows: false })
+        ops.push(PipelineOp { sql: "SELECT 13", params: [], stmt_id: 13u64, prepare: .Auto, want_rows: false })
+        let (plans, _) = plan_pipeline_ops(conn, ops.view_of())
+        assert plans[0u64].evict_key == .Some(4u64)
+        assert plans[1u64].is_hit
+        assert plans[2u64].evict_key == .Some(3u64)
+        assert plans[3u64].evict_key == .Some(2u64)
+        assert plans[4u64].evict_key is .None && !plans[4u64].pending_insert
+
+        // Remove middle (1), head (4), tail (2) -> only 3 remains; re-insert reuses free list.
+        assert cache_remove_if_name(mut conn, 1u64, "s1")
+        assert cache_remove_if_name(mut conn, 4u64, "s4")
+        assert cache_remove_if_name(mut conn, 2u64, "s2b")
+        assert conn.cached_stmt_count() == 1u64 && find_lru_key(conn) == .Some(3u64)
+        let e6 = cache_make_entry("s6", "SELECT 6", [], empty_fields, false)
+        cache_insert_or_close(mut conn, 6u64, move e6)
+        assert conn.lru_nodes.len() == 4u64 && find_lru_key(conn) == .Some(3u64)
+
+        // Clear resets list cleanly.
+        conn.clear_stmt_cache()
+        assert find_lru_key(conn) is .None && conn.lru_nodes.len() == 0u64 && conn.lru_free.len() == 0u64
+        let e7 = cache_make_entry("s7", "SELECT 7", [], empty_fields, false)
+        cache_insert_or_close(mut conn, 7u64, move e7)
+        assert find_lru_key(conn) == .Some(7u64)
+    }
+}
+
+test "AsyncInbox enforces cumulative notice and notification byte caps" {
+    let inbox: AsyncInbox = new_async_inbox_with_key(8u64, 8u64, 4u64, 1024u64, std.crypto.SipKey.from_bytes([0u8; 16]))
+    let half: u64 = MAX_QUEUED_INBOX_BYTES / 2u64 + 1u64
+
+    inbox_push_notification(mut inbox, Notification { pid: 1u32, channel: "", payload: std.text.repeat("a", half) })
+    assert inbox.queued_notification_bytes == half
+    inbox_push_notification(mut inbox, Notification { pid: 2u32, channel: "", payload: std.text.repeat("b", half) })
+    assert inbox.notifications.len() == 1u64
+    assert inbox.queued_notification_bytes == half
+    assert inbox.dropped_notifications == 1u64
+    inbox_push_notification(mut inbox, Notification { pid: 3u32, channel: "", payload: std.text.repeat("x", MAX_QUEUED_INBOX_BYTES + 1u64) })
+    assert inbox.notifications.len() == 1u64
+    assert inbox.queued_notification_bytes == half
+    assert inbox.dropped_notifications == 2u64
+    let .Some(notification) = inbox_pop_notification(mut inbox) else { assert false; return }
+    assert notification.pid == 2u32
+    assert inbox.queued_notification_bytes == 0u64
+
+    inbox_push_notice(mut inbox, ServerError { message: std.text.repeat("c", half) })
+    inbox_push_notice(mut inbox, ServerError { message: std.text.repeat("d", half) })
+    assert inbox.notices.len() == 1u64
+    assert inbox.queued_notice_bytes == half
+    assert inbox.dropped_notices == 1u64
+    inbox_push_notice(mut inbox, ServerError { detail: std.text.repeat("y", MAX_QUEUED_INBOX_BYTES + 1u64) })
+    assert inbox.notices.len() == 1u64
+    assert inbox.queued_notice_bytes == half
+    assert inbox.dropped_notices == 2u64
+    let .Some(notice) = inbox_pop_notice(mut inbox) else { assert false; return }
+    assert notice.message.len() == half
+    assert inbox.queued_notice_bytes == 0u64
+}
+
+test "AsyncInbox bounds and keys ParameterStatus entries" {
+    // 200 distinct entries cap at DEFAULT_MAX_SERVER_PARAMS (128), dropping 72.
+    let inbox: AsyncInbox = new_async_inbox_with_key(8u64, 8u64, DEFAULT_MAX_SERVER_PARAMS, DEFAULT_MAX_SERVER_PARAM_BYTES, std.crypto.SipKey.from_bytes([0u8; 16]))
+    for i: u64 in 0u64..200u64 {
+        let name: str = "param_${i}"
+        let value: str = "value_${i}"
+        inbox_push_param(mut inbox, move name, move value)
+    }
+    assert inbox.params.len() == DEFAULT_MAX_SERVER_PARAMS
+    assert inbox.dropped_params == 72u64
+    assert inbox.param_bytes <= DEFAULT_MAX_SERVER_PARAM_BYTES
+    assert inbox.params.get_cloned_str("param_0") == .Some("value_0")
+    assert inbox.params.get_cloned_str("param_127") == .Some("value_127")
+    assert inbox.params.get_cloned_str("param_128") == .None
+
+    // Updating an existing key in place when full succeeds when it fits and adjusts param_bytes up and down.
+    let before_bytes: u64 = inbox.param_bytes
+    inbox_push_param(mut inbox, "param_0", "value_0_longer")
+    assert inbox.params.len() == DEFAULT_MAX_SERVER_PARAMS
+    assert inbox.dropped_params == 72u64
+    assert inbox.param_bytes == before_bytes + 7u64
+    assert inbox.params.get_cloned_str("param_0") == .Some("value_0_longer")
+
+    inbox_push_param(mut inbox, "param_0", "v0")
+    assert inbox.params.len() == DEFAULT_MAX_SERVER_PARAMS
+    assert inbox.dropped_params == 72u64
+    assert inbox.param_bytes == before_bytes - 5u64
+    assert inbox.params.get_cloned_str("param_0") == .Some("v0")
+
+    // Updating an existing key with an oversized value fails closed and preserves the old value.
+    let saved_bytes: u64 = inbox.param_bytes
+    let too_big_update: str = std.text.repeat("z", DEFAULT_MAX_SERVER_PARAM_BYTES)
+    inbox_push_param(mut inbox, "param_0", move too_big_update)
+    assert inbox.params.get_cloned_str("param_0") == .Some("v0")
+    assert inbox.param_bytes == saved_bytes
+    assert inbox.dropped_params == 73u64
+
+    // Updating an existing key with a value that fits alone but exceeds remaining aggregate bytes fails closed.
+    let remaining: u64 = DEFAULT_MAX_SERVER_PARAM_BYTES - saved_bytes
+    let over_agg: str = std.text.repeat("q", remaining + 3u64)
+    inbox_push_param(mut inbox, "param_0", move over_agg)
+    assert inbox.params.get_cloned_str("param_0") == .Some("v0")
+    assert inbox.param_bytes == saved_bytes
+    assert inbox.dropped_params == 74u64
+
+    // Inserting a single >64 KiB value into a fresh inbox fails closed.
+    let fresh: AsyncInbox = new_async_inbox_with_key(4u64, 4u64, DEFAULT_MAX_SERVER_PARAMS, DEFAULT_MAX_SERVER_PARAM_BYTES, std.crypto.SipKey.from_bytes([0u8; 16]))
+    let huge: str = std.text.repeat("x", DEFAULT_MAX_SERVER_PARAM_BYTES + 1u64)
+    inbox_push_param(mut fresh, "k", move huge)
+    assert fresh.params.len() == 0u64
+    assert fresh.param_bytes == 0u64
+    assert fresh.dropped_params == 1u64
+
+    // Zero-cap dummy inbox drops immediately (including an empty key/value).
+    let dummy: AsyncInbox = new_dummy_async_inbox()
+    inbox_push_param(mut dummy, "server_version", "17.0")
+    assert dummy.params.len() == 0u64
+    assert dummy.param_bytes == 0u64
+    assert dummy.dropped_params == 1u64
+    inbox_push_param(mut dummy, "", "")
+    assert dummy.params.len() == 0u64
+    assert dummy.param_bytes == 0u64
+    assert dummy.dropped_params == 2u64
+
+    // Two distinct SipKeys behave identically via new_async_inbox_with_key (past SecureMap small mode).
+    let key_a: std.crypto.SipKey = std.crypto.SipKey.from_bytes([
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+    ])
+    let key_b: std.crypto.SipKey = std.crypto.SipKey.from_bytes([
+        0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8,
+        0x90u8, 0xa0u8, 0xb0u8, 0xc0u8, 0xd0u8, 0xe0u8, 0xf0u8, 0xffu8,
+    ])
+    let in_a: AsyncInbox = new_async_inbox_with_key(4u64, 4u64, 16u64, 1024u64, key_a)
+    let in_b: AsyncInbox = new_async_inbox_with_key(4u64, 4u64, 16u64, 1024u64, key_b)
+    for i: u64 in 0u64..20u64 {
+        inbox_push_param(mut in_a, "k_${i}", "v_${i}")
+        inbox_push_param(mut in_b, "k_${i}", "v_${i}")
+    }
+    assert in_a.params.len() == 16u64 && in_b.params.len() == 16u64
+    assert in_a.dropped_params == 4u64 && in_b.dropped_params == 4u64
+    assert in_a.param_bytes == in_b.param_bytes
+    for i: u64 in 0u64..20u64 {
+        let k: str = "k_${i}"
+        assert in_a.params.get_cloned_str(k) == in_b.params.get_cloned_str(k)
+    }
+
+    // End-to-end startup over SimNet: 150 ParameterStatus frames (server_version first + oversized frame).
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let reply: Vec<u8> = []
+            srv_auth_ok(mut reply)
+            srv_param("server_version", "17.0", mut reply)
+            let oversized: str = std.text.repeat("b", DEFAULT_MAX_SERVER_PARAM_BYTES)
+            srv_param("oversized", oversized, mut reply)
+            for i: u64 in 0u64..148u64 {
+                srv_param("p_${i}", "v_${i}", mut reply)
+            }
+            srv_ready('I', mut reply)
+            srv_send(sfd, reply.view_of())
+
+            let conn: Conn = connect_with_stream(base_cfg(0u64), move TcpTransport.new(move cfd))?
+            defer conn.close()
+            assert conn.server_param("server_version") == .Some("17.0")
+            assert conn.server_param("oversized") == .None
+            assert conn.server_param("p_126") == .Some("v_126")
+            assert conn.server_param("p_127") == .None
+            assert conn.dropped_params() == 22u64
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+@derive(Copy)
+priv struct TlsWriteFaultState {
+    client_raw: i32 = -1,
+    fail_sends: u64 = 0u64,
+    eagain_every: u64 = 0u64,
+    max_send_bytes: u64 = 0u64,
+    fail_eio: bool = false,
+    hold_recvs: u64 = 0u64,
+    send_attempts: u64 = 0u64,
+    send_faults: u64 = 0u64,
+    short_sends: u64 = 0u64,
+    recv_attempts: u64 = 0u64,
+    recv_holds: u64 = 0u64,
+}
+
+@derive(Copy, Eq)
+priv enum TlsSendAction { Allow(u64), Again, FailIo }
+
+priv fn tls_write_fault_action(state: std.sync.Shared<std.sync.Mutex<TlsWriteFaultState>>, raw: i32, len: u64) -> TlsSendAction {
+    std.sync.Shared.with_mutex<TlsWriteFaultState, TlsSendAction>(state, |mut st: TlsWriteFaultState| -> TlsSendAction {
+        if raw != st.client_raw {
+            .Allow(0u64)
+        } else {
+            st.send_attempts += 1u64
+            if st.fail_eio {
+                st.send_faults += 1u64
+                .FailIo
+            } else if st.send_attempts <= st.fail_sends || (st.eagain_every > 0u64 && st.send_attempts % st.eagain_every == 1u64) {
+                st.send_faults += 1u64
+                .Again
+            } else if st.max_send_bytes > 0u64 && len > st.max_send_bytes {
+                st.short_sends += 1u64
+                .Allow(st.max_send_bytes)
+            } else {
+                .Allow(0u64)
+            }
+        }
+    })
+}
+
+priv fn tls_recv_hold_block(state: std.sync.Shared<std.sync.Mutex<TlsWriteFaultState>>, raw: i32) -> bool {
+    std.sync.Shared.with_mutex<TlsWriteFaultState, bool>(state, |mut st: TlsWriteFaultState| -> bool {
+        if raw != st.client_raw {
+            false
+        } else {
+            st.recv_attempts += 1u64
+            if st.recv_attempts <= st.hold_recvs {
+                st.recv_holds += 1u64
+                true
+            } else {
+                false
+            }
+        }
+    })
+}
+
+priv layer TlsWriteFaultNetCtrl(state: std.sync.Shared<std.sync.Mutex<TlsWriteFaultState>>): std.sim.NetCtrl needs { std.sim.NetCtrl } {
+    fn send_chunk(fd: i32, bytes: Vec<u8>, now_ns: u64, dec: std.sim.NetDecision) -> u64 fails { std.sys.IoError } {
+        match tls_write_fault_action(state, fd, bytes.len()) {
+            .Again => fail std.sys.io_of(std.os.EAGAIN, "injected TLS write backpressure"),
+            .FailIo => fail std.sys.io_of(std.os.EIO, "injected TLS write failure"),
+            .Allow(cap) => {
+                if cap > 0u64 {
+                    let next_dec: std.sim.NetDecision = dec
+                    next_dec.short_limit = cap
+                    std.sim.NetCtrl.send_chunk(fd, bytes, now_ns, next_dec)?
+                } else {
+                    std.sim.NetCtrl.send_chunk(fd, bytes, now_ns, dec)?
+                }
+            }
+        }
+    }
+    fn recv_chunk(fd: i32, max_len: u64, now_ns: u64, dec: std.sim.NetDecision) -> Vec<u8> fails { std.sys.IoError } {
+        if tls_recv_hold_block(state, fd) {
+            fail std.sys.io_of(std.os.EAGAIN, "injected TLS read backpressure")
+        }
+        std.sim.NetCtrl.recv_chunk(fd, max_len, now_ns, dec)?
+    }
+    ..
+}
+
+priv layer TlsForbidWaitPoll(waits: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.open()? }
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.register(mut p, fd, token, interest)? }
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.modify(mut p, fd, token, interest)? }
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.deregister(mut p, fd)? }
+    }
+    fn wait(mut _p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        out.clear()
+        std.sync.Shared.with_mutex<u64, ()>(waits, |mut n: u64| { n += 1u64 })
+        fail std.sys.io_of(std.os.EIO, "tls_flush_interleaved polled after drain cleared transmitter")
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.close(mut p)? }
+    }
+}
+
+test "tls_flush_interleaved re-checks wants_write after drain instead of polling at rx cap" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore } {
+        std.sim.ClockCtrl.advance(1_000_000u64)
+        {
+            let net_state: std.sync.Shared<std.sync.Mutex<TlsWriteFaultState>> = std.sync.Shared.new_mutex<TlsWriteFaultState>(TlsWriteFaultState {})
+            defer std.sync.Shared.release_mutex<TlsWriteFaultState>(move net_state)
+            let poll_waits: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+            defer std.sync.Shared.release_mutex<u64>(move poll_waits)
+            provide { TlsWriteFaultNetCtrl(net_state) } {
+                provide { std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+                    provide { TlsForbidWaitPoll(poll_waits) } {
+                        let (client, server): (TlsTransport, tls.io.Stream) = tls_test_pair()?
+                        let client_raw: i32 = client.stream.borrow_fd().raw_fd()
+                        std.sync.Shared.with_mutex<TlsWriteFaultState, ()>(net_state, |mut st: TlsWriteFaultState| {
+                            st.client_raw = client_raw
+                            st.fail_sends = 3u64
+                            st.hold_recvs = 1u64
+                        })
+                        let peer_msg: [u8] = "0123456789abcdef"
+                        let server: tls.io.Stream = tls_srv_send_all(move server, peer_msg)
+                        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+                        let inbox: AsyncInbox = new_async_inbox_with_key(8u64, 8u64, DEFAULT_MAX_SERVER_PARAMS, DEFAULT_MAX_SERVER_PARAM_BYTES, std.crypto.SipKey.from_bytes([0u8; 16]))
+                        let payload: [u8] = "ping-tls"
+                        let flush_res: Result<(), Error> = try { tls_flush_interleaved(mut client, payload, mut rx, 16u64, false, mut inbox)?; .Ok(()) } catch { e => .Err(e) }
+                        assert flush_res is .Ok(())
+                        let state: TlsWriteFaultState = std.sync.Shared.with_mutex<TlsWriteFaultState, TlsWriteFaultState>(net_state, |mut st: TlsWriteFaultState| -> TlsWriteFaultState { st })
+                        assert state.send_faults >= 1u64 && state.send_attempts >= 4u64 && state.recv_holds >= 1u64
+                        let waits: u64 = std.sync.Shared.with_mutex<u64, u64>(poll_waits, |mut w: u64| -> u64 { w })
+                        assert waits == 0u64
+                        assert rx.view_of() == peer_msg
+                        let (server, got): (tls.io.Stream, Vec<u8>) = tls_srv_read_exact(move server, payload.len())
+                        assert got.view_of() == payload
+                        tls_close(move client, false)
+                        server.close()
+                    }
+                }
+            }
+        }
+        {
+            let net_state: std.sync.Shared<std.sync.Mutex<TlsWriteFaultState>> = std.sync.Shared.new_mutex<TlsWriteFaultState>(TlsWriteFaultState {})
+            defer std.sync.Shared.release_mutex<TlsWriteFaultState>(move net_state)
+            let poll_waits: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+            defer std.sync.Shared.release_mutex<u64>(move poll_waits)
+            provide { TlsWriteFaultNetCtrl(net_state) } {
+                provide { std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+                    provide { TlsForbidWaitPoll(poll_waits) } {
+                        let (client, server): (TlsTransport, tls.io.Stream) = tls_test_pair()?
+                        let client_raw: i32 = client.stream.borrow_fd().raw_fd()
+                        std.sync.Shared.with_mutex<TlsWriteFaultState, ()>(net_state, |mut st: TlsWriteFaultState| {
+                            st.client_raw = client_raw
+                            st.fail_sends = 3u64
+                            st.hold_recvs = 1u64
+                        })
+                        let peer_msg: [u8] = "0123456789abcdef"
+                        let server: tls.io.Stream = tls_srv_send_all(move server, peer_msg)
+                        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+                        let inbox: AsyncInbox = new_async_inbox_with_key(8u64, 8u64, DEFAULT_MAX_SERVER_PARAMS, DEFAULT_MAX_SERVER_PARAM_BYTES, std.crypto.SipKey.from_bytes([0u8; 16]))
+                        let payload: Vec<u8> = []
+                        for i in 0u64..(TLS_WRITE_CHUNK + 8u64) {
+                            payload.push_byte(((i * 31u64 + 7u64) % 251u64).to_u8())
+                        }
+                        let flush_res: Result<(), Error> = try { tls_flush_interleaved(mut client, payload.view_of(), mut rx, 16u64, false, mut inbox)?; .Ok(()) } catch { e => .Err(e) }
+                        assert flush_res is .Ok(())
+                        let state: TlsWriteFaultState = std.sync.Shared.with_mutex<TlsWriteFaultState, TlsWriteFaultState>(net_state, |mut st: TlsWriteFaultState| -> TlsWriteFaultState { st })
+                        assert state.send_faults == 3u64 && state.send_attempts >= 5u64 && state.recv_holds == 1u64
+                        let waits: u64 = std.sync.Shared.with_mutex<u64, u64>(poll_waits, |mut w: u64| -> u64 { w })
+                        assert waits == 0u64
+                        assert rx.view_of() == peer_msg
+                        let (server, got): (tls.io.Stream, Vec<u8>) = tls_srv_read_exact(move server, payload.len())
+                        assert got.view_of() == payload.view_of()
+                        tls_close(move client, false)
+                        server.close()
+                    }
+                }
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+@derive(Copy)
+priv struct CountingPollState {
+    opens: u64 = 0u64,
+    priv modifies: u64 = 0,
+    priv waits: u64 = 0,
+    closes: u64 = 0u64,
+    fail_open: bool = false,
+    fail_register: bool = false,
+    priv fail_modify: bool = false,
+}
+
+priv fn counting_poll_configure(
+    state: std.sync.Shared<std.sync.Mutex<CountingPollState>>,
+    fail_open: bool,
+    fail_register: bool,
+) {
+    std.sync.Shared.with_mutex<CountingPollState, ()>(state, |mut st: CountingPollState| {
+        st.opens = 0u64
+        st.modifies = 0
+        st.waits = 0
+        st.closes = 0u64
+        st.fail_open = fail_open
+        st.fail_register = fail_register
+        st.fail_modify = false
+    })
+}
+
+priv fn counting_poll_snapshot(state: std.sync.Shared<std.sync.Mutex<CountingPollState>>) -> CountingPollState {
+    std.sync.Shared.with_mutex<CountingPollState, CountingPollState>(state, |mut st: CountingPollState| -> CountingPollState { st })
+}
+
+priv layer CountingFaultPoll(
+    state: std.sync.Shared<std.sync.Mutex<CountingPollState>>,
+): std.sys.Poll needs { std.sys.Poll } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        let fail_open: bool = std.sync.Shared.with_mutex<CountingPollState, bool>(state, |mut st: CountingPollState| -> bool { st.fail_open })
+        if fail_open { fail std.sys.io_of(std.os.EIO, "injected poll open failure") }
+        let p = std.sys.Poll.open()?
+        std.sync.Shared.with_mutex<CountingPollState, ()>(state, |mut st: CountingPollState| { st.opens += 1u64 })
+        p
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        let fail_register: bool = std.sync.Shared.with_mutex<CountingPollState, bool>(state, |mut st: CountingPollState| -> bool { st.fail_register })
+        if fail_register { fail std.sys.io_of(std.os.EIO, "injected poll register failure") }
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        let fail_modify = std.sync.Shared.with_mutex<CountingPollState, bool>(state, { mut st =>
+            st.modifies += 1
+            st.fail_modify
+        })
+        if fail_modify { fail std.sys.io_of(std.os.EIO, "injected poll modify failure") }
+        std.sys.Poll.modify(mut p, fd, token, interest)?
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        std.sys.Poll.deregister(mut p, fd)?
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<CountingPollState, ()>(state, { mut st => st.waits += 1 })
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<CountingPollState, ()>(state, |mut st: CountingPollState| { st.closes += 1u64 })
+        std.sys.Poll.close(mut p)?
+    }
+}
+
+priv layer FailingRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
+priv layer ShortRandom16: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let out: Vec<u8> = Vec.with_capacity<u8>(16u64)
+        for i: u64 in 0u64..16u64 { out.push_byte((0x10u64 + i).to_u8()) }
+        out
+    }
+}
+
+priv layer PatternRandom: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let out: Vec<u8> = Vec.with_capacity<u8>(n)
+        for i: u64 in 0u64..n { out.push_byte((0xA1u64 + i).to_u8()) }
+        out
+    }
+}
+
+priv fn prepare_tls_expect_fail(move fd: std.os.Fd, deadline_ns: u64) -> Option<Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let seed: [u8; 32] = [0x5Au8; 32]
+    let res: Option<Error> = try {
+        let (out_fd, poll): (std.os.Fd, std.sys.Poller) = prepare_tls_resources(move fd, deadline_ns, mut seed)?
+        std.sys.Net.close_quiet(move out_fd)
+        close_poller_quiet(mut poll)
+        std.mem.volatile_zero(mut seed)
+        .None
+    } catch { e => .Some(e) }
+    if res is .Some(_) {
+        for i: u64 in 0u64..32u64 {
+            assert seed[i] == 0u8
+        }
+    }
+    res
+}
+
+test "prepare_tls_resources fills pattern seed in place and wipes seed on each failure" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore } {
+        let poll_state: std.sync.Shared<std.sync.Mutex<CountingPollState>> = std.sync.Shared.new_mutex<CountingPollState>(CountingPollState {})
+        defer std.sync.Shared.release_mutex<CountingPollState>(move poll_state)
+
+        // Success: caller-owned seed receives all 32 pattern bytes in place.
+        provide { std.sim.NetEnv, PatternRandom } {
+            provide { CountingFaultPoll(poll_state) } {
+                counting_poll_configure(poll_state, false, false)
+                {
+                    let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+                    defer std.sys.Net.close_quiet(move sfd)
+                    let seed: [u8; 32] = [0u8; 32]
+                    defer std.mem.volatile_zero(mut seed)
+                    let (out_fd, poll): (std.os.Fd, std.sys.Poller) = prepare_tls_resources(move cfd, std.u64.MAX, mut seed)?
+                    defer std.sys.Net.close_quiet(move out_fd)
+                    defer close_poller_quiet(mut poll)
+                    for i: u64 in 0u64..32u64 {
+                        assert seed[i] == (0xA1u64 + i).to_u8()
+                    }
+                    let opened: CountingPollState = counting_poll_snapshot(poll_state)
+                    assert opened.opens == 1u64 && opened.closes == 0u64
+                }
+                let closed: CountingPollState = counting_poll_snapshot(poll_state)
+                assert closed.opens == 1u64 && closed.closes == 1u64
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+
+        // Expired deadline.
+        provide { std.sim.NetEnv, PatternRandom } {
+            provide { CountingFaultPoll(poll_state) } {
+                counting_poll_configure(poll_state, false, false)
+                {
+                    let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+                    defer std.sys.Net.close_quiet(move sfd)
+                    let err: Option<Error> = prepare_tls_expect_fail(move cfd, 0u64)
+                    match err {
+                        .Some(.Tls(msg)) => assert std.text.contains(msg, "timed out"),
+                        _ => assert false,
+                    }
+                    let snap: CountingPollState = counting_poll_snapshot(poll_state)
+                    assert snap.opens == 0u64 && snap.closes == 0u64
+                }
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+
+        // Failing random source.
+        provide { std.sim.NetEnv, FailingRandom } {
+            provide { CountingFaultPoll(poll_state) } {
+                counting_poll_configure(poll_state, false, false)
+                {
+                    let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+                    defer std.sys.Net.close_quiet(move sfd)
+                    let err: Option<Error> = prepare_tls_expect_fail(move cfd, std.u64.MAX)
+                    assert err is .Some(.Tls(_))
+                    let snap: CountingPollState = counting_poll_snapshot(poll_state)
+                    assert snap.opens == 0u64 && snap.closes == 0u64
+                }
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+
+        // Short random source (16 bytes instead of 32).
+        provide { std.sim.NetEnv, ShortRandom16 } {
+            provide { CountingFaultPoll(poll_state) } {
+                counting_poll_configure(poll_state, false, false)
+                {
+                    let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+                    defer std.sys.Net.close_quiet(move sfd)
+                    let err: Option<Error> = prepare_tls_expect_fail(move cfd, std.u64.MAX)
+                    assert err is .Some(.Tls(_))
+                    let snap: CountingPollState = counting_poll_snapshot(poll_state)
+                    assert snap.opens == 0u64 && snap.closes == 0u64
+                }
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+
+        // Failing Poll.open: no poller acquired or closed.
+        provide { std.sim.NetEnv, PatternRandom } {
+            provide { CountingFaultPoll(poll_state) } {
+                counting_poll_configure(poll_state, true, false)
+                {
+                    let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+                    defer std.sys.Net.close_quiet(move sfd)
+                    let err: Option<Error> = prepare_tls_expect_fail(move cfd, std.u64.MAX)
+                    match err {
+                        .Some(.Io(msg)) => assert std.text.contains(msg, "injected poll open failure"),
+                        _ => assert false,
+                    }
+                    let snap: CountingPollState = counting_poll_snapshot(poll_state)
+                    assert snap.opens == 0u64 && snap.closes == 0u64
+                }
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+
+        // Failing Poll.register: open_poller_for closes the opened poller.
+        provide { std.sim.NetEnv, PatternRandom } {
+            provide { CountingFaultPoll(poll_state) } {
+                counting_poll_configure(poll_state, false, true)
+                {
+                    let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+                    defer std.sys.Net.close_quiet(move sfd)
+                    let err: Option<Error> = prepare_tls_expect_fail(move cfd, std.u64.MAX)
+                    match err {
+                        .Some(.Io(msg)) => assert std.text.contains(msg, "injected poll register failure"),
+                        _ => assert false,
+                    }
+                    let snap: CountingPollState = counting_poll_snapshot(poll_state)
+                    assert snap.opens == 1u64 && snap.closes == 1u64
+                }
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+@derive(Copy)
+priv struct FaultNonblockState {
+    fail_enter: bool = false,
+    fail_restore: bool = false,
+    set_calls: u64 = 0u64,
+}
+
+priv fn fault_nonblock_configure(
+    state: std.sync.Shared<std.sync.Mutex<FaultNonblockState>>,
+    fail_enter: bool,
+    fail_restore: bool,
+) {
+    std.sync.Shared.with_mutex<FaultNonblockState, ()>(state, |mut st: FaultNonblockState| {
+        st.fail_enter = fail_enter
+        st.fail_restore = fail_restore
+        st.set_calls = 0u64
+    })
+}
+
+priv layer FaultNonblockNetCtrl(state: std.sync.Shared<std.sync.Mutex<FaultNonblockState>>): std.sim.NetCtrl needs { std.sim.NetCtrl } {
+    fn set_nonblocking(fd: i32, on: bool) fails { std.sys.IoError } {
+        let mode: u64 = std.sync.Shared.with_mutex<FaultNonblockState, u64>(state, |mut st: FaultNonblockState| -> u64 {
+            st.set_calls += 1u64
+            if on {
+                if st.fail_enter { 1u64 } else { 0u64 }
+            } else {
+                if st.fail_restore { 2u64 } else { 0u64 }
+            }
+        })
+        if mode == 1u64 { fail std.sys.io_of(std.os.EIO, "injected nonblocking enter failure") }
+        if mode == 2u64 { fail std.sys.io_of(std.os.EIO, "injected nonblocking restore failure") }
+        std.sim.NetCtrl.set_nonblocking(fd, on)?
+    }
+    ..
+}
+
+test "nonblocking restore failure preserves primary error and failing enter closes the descriptor" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore } {
+        let nb_state: std.sync.Shared<std.sync.Mutex<FaultNonblockState>> = std.sync.Shared.new_mutex<FaultNonblockState>(FaultNonblockState {})
+        defer std.sync.Shared.release_mutex<FaultNonblockState>(move nb_state)
+        let poll_state: std.sync.Shared<std.sync.Mutex<CountingPollState>> = std.sync.Shared.new_mutex<CountingPollState>(CountingPollState {})
+        defer std.sync.Shared.release_mutex<CountingPollState>(move poll_state)
+        provide { FaultNonblockNetCtrl(nb_state) } {
+            provide { std.sim.NetEnv, PatternRandom } {
+                provide { CountingFaultPoll(poll_state) } {
+                    {
+                        fault_nonblock_configure(nb_state, false, true)
+                        let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+                        defer std.sys.Net.close_quiet(move cfd)
+                        defer std.sys.Net.close_quiet(move sfd)
+                        let ok_res: Result<i64, Error> = .Ok(42i64)
+                        let ok_out: Result<i64, Error> = try { .Ok(leave_nonblocking(cfd, move ok_res)?) } catch { e => .Err(e) }
+                        match ok_out {
+                            .Err(.Io(msg)) => assert std.text.contains(msg, "injected nonblocking restore failure"),
+                            _ => assert false,
+                        }
+                        let primary_res: Result<i64, Error> = .Err(Error.Tls("primary"))
+                        let primary_out: Result<i64, Error> = try { .Ok(leave_nonblocking(cfd, move primary_res)?) } catch { e => .Err(e) }
+                        match primary_out {
+                            .Err(.Tls(msg)) => assert msg == "primary",
+                            _ => assert false,
+                        }
+                        let restore_calls: u64 = std.sync.Shared.with_mutex<FaultNonblockState, u64>(nb_state, |mut st: FaultNonblockState| -> u64 { st.set_calls })
+                        assert restore_calls == 2u64
+                    }
+                    assert std.sim.NetCtrl.open_socket_count() == 0u64
+
+                    {
+                        fault_nonblock_configure(nb_state, true, false)
+                        counting_poll_configure(poll_state, false, false)
+                        let (cfd2, sfd2): (std.os.Fd, std.os.Fd) = sim_pair()?
+                        defer std.sys.Net.close_quiet(move sfd2)
+                        let err: Option<Error> = prepare_tls_expect_fail(move cfd2, std.u64.MAX)
+                        match err {
+                            .Some(.Io(msg)) => assert std.text.contains(msg, "injected nonblocking enter failure"),
+                            _ => assert false,
+                        }
+                        let snap: CountingPollState = counting_poll_snapshot(poll_state)
+                        assert snap.opens == 0u64 && snap.closes == 0u64
+                        let enter_calls: u64 = std.sync.Shared.with_mutex<FaultNonblockState, u64>(nb_state, |mut st: FaultNonblockState| -> u64 { st.set_calls })
+                        assert enter_calls == 1u64
+                    }
+                    assert std.sim.NetCtrl.open_socket_count() == 0u64
+                }
+            }
+        }
+    }
+}
+
+test "tls_write_progress handles short writes, EAGAIN, flush completion, and flush error" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore } {
+        std.sim.ClockCtrl.advance(1_000_000u64)
+        {
+            let net_state: std.sync.Shared<std.sync.Mutex<TlsWriteFaultState>> = std.sync.Shared.new_mutex<TlsWriteFaultState>(TlsWriteFaultState {})
+            defer std.sync.Shared.release_mutex<TlsWriteFaultState>(move net_state)
+            provide { TlsWriteFaultNetCtrl(net_state) } {
+                provide { std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+                    let (client, server): (TlsTransport, tls.io.Stream) = tls_test_pair()?
+                    let client_raw: i32 = client.stream.borrow_fd().raw_fd()
+                    // Two chunks (> TLS_WRITE_CHUNK) with capped writes and alternating EAGAIN
+                    // deterministically exercise Flow.Moved, Flow.Blocked, Flush.Pending, and Flush.Done.
+                    let payload: Vec<u8> = []
+                    for i: u64 in 0u64..(TLS_WRITE_CHUNK + 5_000u64) {
+                        payload.push_byte(((i * 17u64 + 3u64) % 251u64).to_u8())
+                    }
+                    std.sync.Shared.with_mutex<TlsWriteFaultState, ()>(net_state, |mut st: TlsWriteFaultState| {
+                        st.client_raw = client_raw
+                        st.eagain_every = 2u64
+                        st.max_send_bytes = 2_048u64
+                    })
+                    let at: u64 = 0u64
+                    let blocked_write: u64 = 0u64
+                    let blocked_flush: u64 = 0u64
+                    let flush_done: u64 = 0u64
+                    let steps: u64 = 0u64
+                    let step_err: bool = false
+                    while (at < payload.len() || client.stream.wants_write()) && steps < 256u64 {
+                        steps += 1u64
+                        let step_res: Result<Option<u64>, Error> = try { .Ok(tls_write_progress(mut client, payload.view_of(), at)?) } catch { e => .Err(e) }
+                        match step_res {
+                            .Ok(.Some(0u64)) => { flush_done += 1u64; break }
+                            .Ok(.Some(n)) => { at += n }
+                            .Ok(.None) => {
+                                if at == payload.len() { blocked_flush += 1u64 } else { blocked_write += 1u64 }
+                            }
+                            .Err(_) => { step_err = true; break }
+                        }
+                    }
+                    let snap: TlsWriteFaultState = std.sync.Shared.with_mutex<TlsWriteFaultState, TlsWriteFaultState>(net_state, |mut st: TlsWriteFaultState| -> TlsWriteFaultState {
+                        let copy_st: TlsWriteFaultState = st
+                        st.eagain_every = 0u64
+                        st.max_send_bytes = 0u64
+                        copy_st
+                    })
+                    let (server, matched): (tls.io.Stream, bool) = if !step_err && at == payload.len() {
+                        let (srv2, got): (tls.io.Stream, Vec<u8>) = tls_srv_read_exact(move server, payload.len())
+                        (srv2, got.view_of() == payload.view_of())
+                    } else {
+                        (server, false)
+                    }
+                    // Queue one record behind EAGAIN, then fail the flush with EIO (Flush.Failed).
+                    let tail: [u8] = "flush-err"
+                    std.sync.Shared.with_mutex<TlsWriteFaultState, ()>(net_state, |mut st: TlsWriteFaultState| {
+                        st.send_attempts = 0u64
+                        st.fail_sends = 1u64
+                    })
+                    let queued: Result<Option<u64>, Error> = try { .Ok(tls_write_progress(mut client, tail, 0u64)?) } catch { e => .Err(e) }
+                    let wants_after_queue: bool = client.stream.wants_write()
+                    std.sync.Shared.with_mutex<TlsWriteFaultState, ()>(net_state, |mut st: TlsWriteFaultState| {
+                        st.fail_eio = true
+                    })
+                    let flush_fail: Result<Option<u64>, Error> = try { .Ok(tls_write_progress(mut client, tail, tail.len())?) } catch { e => .Err(e) }
+                    std.sync.Shared.with_mutex<TlsWriteFaultState, ()>(net_state, |mut st: TlsWriteFaultState| {
+                        st.client_raw = -1
+                    })
+                    tls_close(move client, true)
+                    server.close()
+                    assert !step_err && at == payload.len() && flush_done == 1u64 && matched
+                    assert blocked_write >= 1u64 && blocked_flush >= 1u64 && snap.short_sends >= 4u64 && snap.send_faults >= 2u64
+                    assert queued == .Ok(.Some(tail.len())) && wants_after_queue && flush_fail is .Err(.Io(_))
+                }
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "statement cache keys entries by stmt_id and parameter OIDs" {
+    let k0 = stmt_cache_key(10u64, [])
+    let k1 = stmt_cache_key(10u64, [UNSPECIFIED])
+    let k2 = stmt_cache_key(10u64, [UNSPECIFIED, UNSPECIFIED])
+    assert k0 == 10u64 && k0 != k1 && k0 != k2 && k1 != k2
+    assert stmt_cache_key(10u64, [INT4, UNSPECIFIED]) != stmt_cache_key(10u64, [UNSPECIFIED, INT4])
+
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let (conn, sfd) = open_ready_conn(8u64)?
+        defer std.sys.Net.close_quiet(move sfd)
+        defer conn.close()
+        let empty: [u8; 0] = []
+        let i4 = Param.ext(INT4, false, .Some(['7']))
+        let ta = Param.ext(TEXT_ARRAY, false, .Some(['{', 'a', '}']))
+        let r_hit: Vec<u8> = []
+        srv_ext_exec_ok(0u64, false, "SELECT 0", mut r_hit)
+        let r_parse: Vec<u8> = []
+        srv_ext_exec_ok(0u64, true, "SELECT 1", mut r_parse)
+        // Reverse order on unconstrained SELECT $1: NULL (TEXT) and INT4 keep separate type_oids.
+        for (param, oid, want_stmt) in [(Param.null(), TEXT, "s1"), (i4.clone(), INT4, "s2")] {
+            let rep: Vec<u8> = []
+            srv_msg('1', empty, mut rep)
+            srv_msg('2', empty, mut rep)
+            srv_row_desc_one("v", oid, mut rep)
+            srv_cmd_complete("SELECT 0", mut rep)
+            srv_ready('I', mut rep)
+            srv_send(sfd, rep.view_of())
+            let q = conn.query("SELECT $1", [param.clone()], 1u64, .Auto)?
+            assert q.fields[0u64].type_oid == oid
+            assert_parse_stmt(parse_client_frames(srv_read_all(sfd)?.view_of())?[0u64], want_stmt)?
+        }
+        // Repeat NULL, INT4, and Param.text (shares UNSPECIFIED slot s1): 0 re-parses, no type_oid flip.
+        for (param, want_oid) in [(Param.null(), TEXT), (i4.clone(), INT4), (Param.text("a"), TEXT)] {
+            srv_send(sfd, r_hit.view_of())
+            let q = conn.query("SELECT $1", [param.clone()], 1u64, .Auto)?
+            assert q.fields[0u64].type_oid == want_oid
+            assert parse_client_frames(srv_read_all(sfd)?.view_of())?[0u64].tag == 'B'
+        }
+        assert conn.cached_stmt_count() == 2u64
+        // Forward order: TEXT_ARRAY then NULL -> 2 Parses total, then 0 re-parses.
+        for (param, want_stmt) in [(ta.clone(), "s3"), (Param.null(), "s4")] {
+            srv_send(sfd, r_parse.view_of())
+            let _ = conn.exec("SELECT $1", [param.clone()], 2u64, .Auto)?
+            assert_parse_stmt(parse_client_frames(srv_read_all(sfd)?.view_of())?[0u64], want_stmt)?
+        }
+        for param in [ta.clone(), Param.null()] {
+            srv_send(sfd, r_hit.view_of())
+            let _ = conn.exec("SELECT $1", [param.clone()], 2u64, .Auto)?
+            assert parse_client_frames(srv_read_all(sfd)?.view_of())?[0u64].tag == 'B'
+        }
+        assert conn.cached_stmt_count() == 4u64
+        // Pipeline: both <= 8 ops (linear) and > 8 ops (use_map) cache each OID shape once.
+        for (pad, st_a, st_b) in [(0u64, "s5", "s6"), (6u64, "s7", "s8")] {
+            let sid = 10u64 + pad
+            let rp: Vec<u8> = []
+            let tags: [u8; 10] = ['1', '2', 'C', '1', '2', 'C', '2', 'C', '2', 'C']
+            for tag in tags {
+                if tag == 'C' { srv_cmd_complete("SELECT 1", mut rp) } else { srv_msg(tag, empty, mut rp) }
+            }
+            for _k in 0u64..pad {
+                srv_msg('1', empty, mut rp)
+                srv_msg('2', empty, mut rp)
+                srv_cmd_complete("SELECT 0", mut rp)
+            }
+            srv_ready('I', mut rp)
+            srv_send(sfd, rp.view_of())
+            let p = Pipeline.new()
+            for _r in 0u64..2u64 {
+                p.add_exec_stmt("SELECT $1", [ta.clone()], sid, .Auto)
+                p.add_exec_stmt("SELECT $1", [Param.null()], sid, .Auto)
+            }
+            for _k in 0u64..pad { p.add_exec("SELECT 0", []) }
+            assert conn.run_pipeline(move p)?.len() == 4u64 + pad
+            let fp = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert_parse_stmt(fp[0u64], st_a)?
+            assert_parse_stmt(fp[3u64], st_b)?
+            assert fp[6u64].tag == 'B' && fp[8u64].tag == 'B'
+        }
+        assert conn.cached_stmt_count() == 8u64
+    }
+}
+
+priv fn run_plain_query_batch(
+    count: u64,
+    delay_ns: u64,
+    poll_state: std.sync.Shared<std.sync.Mutex<CountingPollState>>,
+) -> CountingPollState needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sim.NetCtrl,
+} fails { Error, std.sys.IoError } {
+    let (conn, sfd) = open_ready_conn(0)?
+    defer std.sys.Net.close_quiet(move sfd)
+    defer conn.close()
+    let reply: Vec<u8> = []
+    srv_cmd_complete("SELECT 1", mut reply)
+    srv_msg('Z', ['I'], mut reply)
+    for _ in 0..count {
+        if delay_ns > 0 {
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: delay_ns })
+        }
+        srv_send(sfd, reply.view_of())
+        if delay_ns > 0 { std.sim.NetCtrl.set_faults(std.sim.NetFaults.none()) }
+        let out = conn.simple_query("SELECT 1")?
+        assert out.len() == 1
+        let _ = srv_read_all(sfd)?
+    }
+    if delay_ns == 0 { assert conn.check_idle() }
+    counting_poll_snapshot(poll_state)
+}
+
+test "plain connection skips poller on ready queries and reuses one on delayed reads" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore } {
+        let nb_state = std.sync.Shared.new_mutex<FaultNonblockState>(FaultNonblockState {})
+        defer std.sync.Shared.release_mutex<FaultNonblockState>(move nb_state)
+        let poll_state = std.sync.Shared.new_mutex<CountingPollState>(CountingPollState {})
+        defer std.sync.Shared.release_mutex<CountingPollState>(move poll_state)
+        provide { FaultNonblockNetCtrl(nb_state) } {
+            provide { std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+                provide { CountingFaultPoll(poll_state) } {
+                    let _ = run_plain_query_batch(10, 0, poll_state)?
+                    let ready = counting_poll_snapshot(poll_state)
+                    assert ready.opens == 0
+                    assert ready.modifies == 0
+                    assert ready.waits == 0
+                    assert ready.closes == 0
+                    let ready_nb = std.sync.Shared.with_mutex<FaultNonblockState, u64>(
+                        nb_state,
+                        { mut st => st.set_calls },
+                    )
+                    assert ready_nb == 1
+                    assert std.sim.NetCtrl.open_socket_count() == 0
+
+                    fault_nonblock_configure(nb_state, false, false)
+                    counting_poll_configure(poll_state, false, false)
+                    let mid = run_plain_query_batch(5, 1_000_000, poll_state)?
+                    assert mid.opens == 1
+                    assert mid.modifies == 0
+                    assert mid.waits >= 5
+                    assert mid.closes == 0
+                    let end = counting_poll_snapshot(poll_state)
+                    assert end.opens == 1
+                    assert end.closes == 1
+                    let delayed_nb = std.sync.Shared.with_mutex<FaultNonblockState, u64>(
+                        nb_state,
+                        { mut st => st.set_calls },
+                    )
+                    assert delayed_nb == 1
+                }
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "plain poller updates interest only on change and retains poller after modify failure" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore } {
+        let poll_state = std.sync.Shared.new_mutex<CountingPollState>(CountingPollState {})
+        defer std.sync.Shared.release_mutex<CountingPollState>(move poll_state)
+        provide { std.sim.NetEnv } {
+            provide { CountingFaultPoll(poll_state) } {
+                let (cfd, sfd) = sim_pair()?
+                defer std.sys.Net.close_quiet(move sfd)
+                defer std.sys.Net.close_quiet(move cfd)
+                let slot: Option<TcpPoll> = .None
+                defer close_opt_tcp_poll(mut slot)
+                let w = std.sys.Interest.of(.Writable)
+                let rw = std.sys.Interest.of(.Readable).with(.Writable)
+                let r = std.sys.Interest.of(.Readable)
+
+                // First wait opens with Writable; repeating Writable skips modify.
+                let f1 = opt_poll_wait_flags(cfd.borrow(), mut slot, w)?
+                assert f1.writable
+                let f2 = opt_poll_wait_flags(cfd.borrow(), mut slot, w)?
+                assert f2.writable
+                let s1 = counting_poll_snapshot(poll_state)
+                assert s1.opens == 1
+                assert s1.modifies == 0
+
+                // Switching to Readable|Writable calls modify once; repeating skips it.
+                let _ = opt_poll_wait_flags(cfd.borrow(), mut slot, rw)?
+                let _ = opt_poll_wait_flags(cfd.borrow(), mut slot, rw)?
+                let s2 = counting_poll_snapshot(poll_state)
+                assert s2.modifies == 1
+
+                // A failed modify keeps the poller in slot and clears cached interest.
+                std.sync.Shared.with_mutex<CountingPollState, ()>(
+                    poll_state,
+                    { mut st => st.fail_modify = true },
+                )
+                let failed: Result<ReadyFlags, Error> = try {
+                    .Ok(opt_poll_wait_flags(cfd.borrow(), mut slot, r)?)
+                } catch { err => .Err(err) }
+                assert failed is .Err(.Io)
+                assert slot is .Some
+
+                // Even requesting the previous rw interest must retry modify after failure.
+                std.sync.Shared.with_mutex<CountingPollState, ()>(
+                    poll_state,
+                    { mut st => st.fail_modify = false },
+                )
+                let _ = opt_poll_wait_flags(cfd.borrow(), mut slot, rw)?
+                let s3 = counting_poll_snapshot(poll_state)
+                assert s3.opens == 1
+                assert s3.modifies == 3
+                assert s3.closes == 0
+            }
+        }
+        let end = counting_poll_snapshot(poll_state)
+        assert end.opens == 1
+        assert end.closes == 1
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "plain_write_all_deadline fails on non-writable hangup or error and retries when writable" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore } {
+        let net_state = std.sync.Shared.new_mutex<TlsWriteFaultState>(TlsWriteFaultState {})
+        defer std.sync.Shared.release_mutex<TlsWriteFaultState>(move net_state)
+        let hup = ReadyFlags { readable: false, writable: false, hangup: true, error: false }
+        let err = ReadyFlags { readable: false, writable: false, hangup: false, error: true }
+        let whup = ReadyFlags { readable: false, writable: true, hangup: true, error: false }
+        let cases: [(ReadyFlags, u64, u64, i32); 3] = [
+            (hup, 10, 1, std.os.EPIPE),
+            (err, 10, 1, std.os.EIO),
+            (whup, 1, 2, std.os.ECONNRESET),
+        ]
+        let term: [u8; 5] = ['X', 0, 0, 0, 4]
+        provide { TlsWriteFaultNetCtrl(net_state) } {
+            provide { std.sim.NetEnv } {
+                for i in 0..cases.len() {
+                    let (flags, fail_sends, want_sends, code) = cases[i]
+                    let (cfd, sfd) = sim_pair()?
+                    defer std.sys.Net.close_quiet(move sfd)
+                    let raw = cfd.borrow().raw_fd()
+                    std.sync.Shared.with_mutex<TlsWriteFaultState, ()>(net_state, { mut st =>
+                        st = TlsWriteFaultState { client_raw: raw, fail_sends }
+                    })
+                    if flags.writable {
+                        std.sim.NetCtrl.set_faults(std.sim.NetFaults { reset_one_in: 1 })
+                    }
+                    let calls = std.sync.Shared.new_mutex<u64>(0)
+                    defer std.sync.Shared.release_mutex<u64>(move calls)
+                    let saw_w_only = std.sync.Shared.new_mutex<bool>(false)
+                    defer std.sync.Shared.release_mutex<bool>(move saw_w_only)
+                    let res: Result<(), Error> = provide {
+                        HangupOnlyPoll(calls, saw_w_only, flags)
+                    } {
+                        let plain = plain_new(TcpTransport.new(move cfd))
+                        defer plain_close(move plain)
+                        plain_ensure_nonblocking(mut plain)?
+                        try {
+                            plain_write_all_deadline(mut plain, term, std.u64.MAX, "write timed out")?
+                            .Ok(())
+                        } catch { e => .Err(e) }
+                    }
+                    std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+                    let ctx = if flags.writable { "" } else { "poll" }
+                    let want_msg = std.text.show(std.sys.io_of(code, ctx))
+                    match res {
+                        .Err(.Io(msg)) => assert msg == want_msg,
+                        _ => assert false,
+                    }
+                    assert std.sync.Shared.with_mutex<u64, u64>(calls, { mut n => n }) == 1
+                    assert std.sync.Shared.with_mutex<bool, bool>(saw_w_only, { mut b => b })
+                    let sends = std.sync.Shared.with_mutex<TlsWriteFaultState, u64>(
+                        net_state,
+                        { mut st => st.send_attempts },
+                    )
+                    assert sends == want_sends
+                }
+                // Healthy close skips polling when Terminate hits WouldBlock and releases handles.
+                let ps = std.sync.Shared.new_mutex<CountingPollState>(CountingPollState {})
+                defer std.sync.Shared.release_mutex<CountingPollState>(move ps)
+                provide { std.sys.Random.Fixed, std.sys.TlsRoots.Empty, CountingFaultPoll(ps) } {
+                    let (cfd, sfd) = sim_pair()?
+                    defer std.sys.Net.close_quiet(move sfd)
+                    let raw = cfd.borrow().raw_fd()
+                    let rep: Vec<u8> = []
+                    srv_auth_ok(mut rep)
+                    srv_ready('I', mut rep)
+                    std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 1_000_000 })
+                    srv_send(sfd, rep.view_of())
+                    std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+                    let cfg = base_cfg(0)
+                    cfg.connect_timeout_ms = 1_000
+                    let conn = connect_with_stream(cfg, TcpTransport.new(move cfd))?
+                    assert !conn.is_closed()
+                    let mid = counting_poll_snapshot(ps)
+                    assert mid.opens == 1
+                    std.sync.Shared.with_mutex<TlsWriteFaultState, ()>(net_state, { mut st =>
+                        st = TlsWriteFaultState { client_raw: raw, fail_sends: 10 }
+                    })
+                    conn.close()
+                    let end = counting_poll_snapshot(ps)
+                    assert end.modifies == mid.modifies
+                    assert end.waits == mid.waits
+                    assert end.closes == 1
+                }
+                assert std.sync.Shared.with_mutex<TlsWriteFaultState, u64>(
+                    net_state, { mut st => st.send_attempts },
+                ) == 1
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+priv fn run_plain_cancel_probe(
+    ready: std.sync.WaitFlag,
+    outcome: std.sync.Atomic<i32>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    defer ready.notify_all()
+    let want_msg = std.text.show(std.sys.io_of(std.os.ECANCELED, "poll"))
+    let code: i32 = try {
+        let (cfd, sfd) = sim_pair()?
+        defer std.sys.Net.close_quiet(move sfd)
+        let reply: Vec<u8> = []
+        srv_auth_ok(mut reply)
+        srv_ready('I', mut reply)
+        srv_send(sfd, reply.view_of())
+
+        let cfg = base_cfg(0)
+        cfg.connect_timeout_ms = 10_000
+        let conn_res: Result<Conn, Error> = try {
+            .Ok(connect_with_stream(cfg, TcpTransport.new(move cfd))?)
+        } catch { err => .Err(err) }
+        match move conn_res {
+            .Err(_) => 4,
+            .Ok(conn) => {
+                defer conn.close()
+                // Signal only after socket setup and startup finish so slow runners never cancel
+                // before `simple_query` runs on the already non-blocking socket.
+                ready.notify_all()
+                let res: Result<Vec<QueryResult>, Error> = try {
+                    .Ok(conn.simple_query("SELECT 1")?)
+                } catch { err => .Err(err) }
+                if res is .Err(.Io(msg)) && msg == want_msg && conn.is_closed() { 1 } else { 2 }
+            }
+        }
+    } catch {
+        std.sys.IoError => 3,
+    }
+    outcome.store(code, .Release)
+}
+
+@timeout(ms: 10000)
+test "plain query wait aborts with ECANCELED when task scope is cancelled" {
+    if std.perf.steps() != 0 { return }
+    if std.os.target() is .Wasm { return }
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Fixed,
+        std.sys.TlsRoots.Empty,
+        std.tasks.PoolTasks,
+    } {
+        let ready = std.sync.WaitFlag.new()
+        defer ready.close()
+        let outcome = std.sync.Atomic.new<i32>(0)
+        scope {
+            let tok = std.tasks.scope_token()
+            let probe = fork { run_plain_cancel_probe(ready, outcome) }
+            assert ready.wait_timeout(4_000_000_000)
+            let settle = std.sync.WaitFlag.new()
+            let _ = settle.wait_timeout(50_000_000)
+            settle.close()
+            tok.cancel()
+            assert probe.join() is .Ok
+        }
+        assert std.sync.Atomic.into_inner<i32>(move outcome) == 1
+    }
+}
+
+test "check_idle early returns on non-idle or closed and enforces strict zero rx cap" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        // Non-Idle (.InTx and .Failed) return false without closing or draining; closed returns false.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+
+            let beg: Vec<u8> = []
+            srv_cmd_complete("BEGIN", mut beg)
+            srv_ready('T', mut beg)
+            srv_send(sfd, beg.view_of())
+            let _ = conn.simple_query("BEGIN")?
+            assert conn.tx_status() is .InTx
+            let pending: Vec<u8> = []
+            srv_err_or_notice('N', "01000", "in-tx", mut pending)
+            srv_send(sfd, pending.view_of())
+            assert !conn.check_idle()
+            assert !conn.is_closed()
+            assert conn.drain_notices().len() == 0u64
+
+            let bad: Vec<u8> = []
+            srv_err_or_notice('E', "42601", "bad", mut bad)
+            srv_ready('E', mut bad)
+            srv_send(sfd, bad.view_of())
+            assert (try conn.simple_query("BAD")) is .Err(.Server(_))
+            assert conn.tx_status() is .Failed
+            let _ = conn.drain_notices()
+            assert !conn.check_idle()
+            assert !conn.is_closed()
+
+            let rb: Vec<u8> = []
+            srv_cmd_complete("ROLLBACK", mut rb)
+            srv_ready('I', mut rb)
+            srv_send(sfd, rb.view_of())
+            let _ = conn.simple_query("ROLLBACK")?
+            assert conn.tx_status() is .Idle
+            assert conn.check_idle()
+            assert !conn.is_closed()
+
+            std.sys.Net.shutdown_write(sfd)?
+            assert !conn.check_idle()
+            assert conn.is_closed()
+            // Already-closed early return.
+            assert !conn.check_idle()
+            assert conn.is_closed()
+        }
+
+        // max_pipeline_rx_bytes == 0: quiet socket stays open; waiting notice is discarded and closes conn.
+        {
+            let cfg: Config = base_cfg(0u64)
+            cfg.max_pipeline_rx_bytes = 0u64
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn_cfg(cfg)?
+            defer std.sys.Net.close_quiet(move sfd)
+            // Consumed prefix in rx is compacted before the 1-byte probe.
+            conn.rx.push_byte('X')
+            conn.rx_pos = conn.rx.len()
+            assert conn.check_idle()
+            assert !conn.is_closed()
+            assert conn.rx.len() == 0u64
+            assert conn.rx_pos == 0u64
+
+            let notice: Vec<u8> = []
+            srv_err_or_notice('N', "01000", "hi", mut notice)
+            srv_send(sfd, notice.view_of())
+            assert !conn.check_idle()
+            assert conn.is_closed()
+            assert conn.rx.len() == 0u64
+            assert conn.rx_pos == 0u64
+            assert conn.drain_notices().len() == 0u64
+            // Already-closed connection does not consume further bytes and skips Terminate on close.
+            assert !conn.check_idle()
+            conn.close()
+            assert srv_read_all(sfd)?.len() == 0u64
+        }
+
+        // max_pipeline_rx_bytes == 0: peer EOF closes conn and retains 0 buffered bytes.
+        {
+            let cfg: Config = base_cfg(0u64)
+            cfg.max_pipeline_rx_bytes = 0u64
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn_cfg(cfg)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            std.sys.Net.shutdown_write(sfd)?
+            assert !conn.check_idle()
+            assert conn.is_closed()
+            assert conn.rx.len() == 0u64
+            assert conn.rx_pos == 0u64
+        }
+
+        // max_pipeline_rx_bytes == 0: pre-existing unread byte fails closed and clears rx.
+        {
+            let cfg: Config = base_cfg(0u64)
+            cfg.max_pipeline_rx_bytes = 0u64
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn_cfg(cfg)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            conn.rx.push_byte('N')
+            assert !conn.check_idle()
+            assert conn.is_closed()
+            assert conn.rx.len() == 0u64
+            assert conn.rx_pos == 0u64
+        }
+
+        // Positive control: non-zero cap drains the same notice and stays open.
+        {
+            let cfg: Config = base_cfg(0u64)
+            cfg.max_pipeline_rx_bytes = 256u64
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn_cfg(cfg)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let notice: Vec<u8> = []
+            srv_err_or_notice('N', "01000", "hi", mut notice)
+            srv_send(sfd, notice.view_of())
+            assert conn.check_idle()
+            assert !conn.is_closed()
+            assert conn.drain_notices().len() == 1u64
+        }
+    }
+}

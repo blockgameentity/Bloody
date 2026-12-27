@@ -1,0 +1,309 @@
+/// Canonical key classes and duplicate-key detection for `parse_cold.blood`.
+namespace yaml
+
+// ---------------------------------------------------------------------------
+// Canonical key classes
+//
+// Every key is written out in a canonical encoding: its resolved tag, then its canonical content
+// (scalars) or the classes of its children (containers, with mapping entries sorted). Equal
+// encodings share one class, so two keys are equal exactly when their classes are. An alias takes
+// the class of its target. Each container and alias target is encoded once per parse, so nested
+// aliases cost no more than the nodes they name.
+// ---------------------------------------------------------------------------
+
+// First byte of an encoding that is not a scalar (scalars start with a `core_tag_code`).
+priv const ENC_SEQ: u8 = 16u8
+priv const ENC_MAP: u8 = 17u8
+priv const ENC_UNRESOLVED: u8 = 18u8
+priv const ENC_BACK_REF: u8 = 19u8
+
+/// One distinct key value: its encoding in [[KeyClasses]].`pool`, and the last duplicate check
+/// that met it.
+@derive(Copy)
+priv struct KeyClass {
+    priv start: u64,
+    priv end: u64,
+    priv hash: u64,
+    priv seen_in: u32,
+}
+
+/// Interned canonical key encodings, filled only under `allow_duplicate_keys: false`. Class ids
+/// are 1-based so `0` can mean "empty" in `tab` and "not known yet" in `node_class`.
+priv struct KeyClasses {
+    priv pool: std.bytes.Bytes,
+    priv classes: buf<KeyClass>,
+    priv tab: buf<u32>,
+    priv node_class: buf<u32>,
+    priv todo: buf<u32>,
+    priv pairs: buf<u64>,
+    priv checks: u32,
+}
+
+priv fn empty_key_classes() -> KeyClasses {
+    KeyClasses {
+        pool: std.bytes.Bytes.new(),
+        classes: std.buf.new<KeyClass>(),
+        tab: std.buf.new<u32>(),
+        node_class: std.buf.new<u32>(),
+        todo: std.buf.new<u32>(),
+        pairs: std.buf.new<u64>(),
+        checks: 0u32,
+    }
+}
+
+priv fn clear_key_classes(mut kc: KeyClasses) {
+    kc.pool.clear()
+    kc.classes.clear()
+    kc.tab.clear()
+    kc.node_class.clear()
+    kc.todo.clear()
+    kc.pairs.clear()
+    kc.checks = 0u32
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_seed_base(p: Parser, src_len: u64) -> u64 {
+    std.rand.splitmix_mix(std.hash.FNV_BASIS ^ p.opts.hash_seed ^ src_len)
+}
+
+@overflow(wrap)
+priv fn hash_bytes_seeded(seed: u64, bs: [u8]) -> u64 {
+    let h: u64 = seed
+    h = std.hash.fnv1a_from(h, bs)
+    std.rand.splitmix_mix(h ^ bs.len)
+}
+
+priv fn node_tag_bytes(
+    arena: std.bytes.Bytes, props: buf<NodeProps>, src: [u8], idx: u32,
+) -> [u8] from { arena, src } {
+    let .Some(pr) = find_props(props, idx) else { return empty_bytes() }
+    tag_slice(arena, src, pr.tag_start, pr.tag_len) ?? empty_bytes()
+}
+
+/// Returns the non-default resolved tag bytes for a container, or empty when untagged or tagged
+/// with the Core Schema default (`!!map` for `Map`, `!!seq` for `Seq`) or the non-specific `!`.
+priv fn node_container_tag_bytes(
+    arena: std.bytes.Bytes, props: buf<NodeProps>, src: [u8], idx: u32, kind: u32,
+) -> [u8] from { arena, src } {
+    let tb: [u8] = node_tag_bytes(arena, props, src, idx)
+    if bytes_eq_lit(tb, "!") || tag_is_yaml_core(tb, if kind == KIND_MAP { "map" } else { "seq" }) {
+        return empty_bytes()
+    }
+    tb
+}
+
+/// `true` when the alias at `alias_idx` names a container it sits inside. Such a container is
+/// either still open (its `aux` end is `0`) or ends after the alias.
+@inline
+priv fn is_back_ref(nodes: buf<RawNode>, alias_idx: u32, target: u32) -> bool {
+    let t: RawNode = nodes.get(target.to_u64())
+    is_container_kind(t.hdr & KIND_MASK) && (t.aux == 0u32 || t.aux > alias_idx)
+}
+
+priv fn rebuild_class_tab(mut kc: KeyClasses, cap: u64) {
+    kc.tab.clear()
+    kc.tab.reserve(cap)
+    for _ in 0..cap { kc.tab.push(0u32) }
+    let mask: u64 = cap - 1u64
+    for i in 0..kc.classes.len() {
+        let slot: u64 = kc.classes.get(i).hash & mask
+        while kc.tab.get(slot) != 0u32 { slot = (slot + 1u64) & mask }
+        kc.tab.set(slot, i.to_u32() + 1u32)
+    }
+}
+
+/// Returns the class of the encoding at `pool[start..]`, dropping those bytes if it is known.
+priv fn intern_encoding(mut kc: KeyClasses, seed: u64, start: u64) -> u32 {
+    if (kc.classes.len() + 1u64) * 4u64 > kc.tab.len() * 3u64 {
+        let cap: u64 = if kc.tab.len() == 0u64 { 16u64 } else { kc.tab.len() * 2u64 }
+        rebuild_class_tab(mut kc, cap)
+    }
+    let end: u64 = kc.pool.len()
+    let h: u64 = hash_bytes_seeded(seed, kc.pool.view_of()[start..end])
+    let mask: u64 = kc.tab.len() - 1u64
+    let slot: u64 = h & mask
+    while true {
+        let id: u32 = kc.tab.get(slot)
+        if id == 0u32 { break }
+        let c: KeyClass = kc.classes.get((id - 1u32).to_u64())
+        if c.hash == h
+            && std.bytes.eq(kc.pool.view_of()[c.start..c.end], kc.pool.view_of()[start..end])
+        {
+            kc.pool.truncate(start)
+            return id
+        }
+        slot = (slot + 1u64) & mask
+    }
+    kc.classes.push(KeyClass { start: start, end: end, hash: h, seen_in: 0u32 })
+    let id: u32 = kc.classes.len().to_u32()
+    kc.tab.set(slot, id)
+    id
+}
+
+priv fn push_tag(mut out: std.bytes.Bytes, tag: [u8]) {
+    out.push_u32_le(tag.len.to_u32())
+    out.push_bytes(tag)
+}
+
+priv fn scalar_class(src: [u8], mut p: Parser, idx: u32, nd: RawNode) -> u32 {
+    let s: u64 = nd.start.to_u64()
+    let e: u64 = s + nd.len.to_u64()
+    let bs: [u8] = if (nd.hdr & FLAG_IN_ARENA) != 0u32 { p.arena.view_of()[s..e] } else { src[s..e] }
+    let start: u64 = p.keys.pool.len()
+    if (nd.hdr & FLAG_HAS_TAG) != 0u32 {
+        let tb: [u8] = node_tag_bytes(p.arena, p.props, src, idx)
+        let code: u8 = core_tag_code(tb)
+        push_canonical_scalar(mut p.keys.pool, code, bs)
+        if code == 7u8 { push_tag(mut p.keys.pool, tb) }
+    } else {
+        let plain: bool = ((nd.hdr >> STYLE_SHIFT) & STYLE_MASK) == STYLE_PLAIN
+        push_canonical_scalar(mut p.keys.pool, if plain { plain_core_tag_code(bs) } else { 2u8 }, bs)
+    }
+    intern_encoding(mut p.keys, hash_seed_base(p, src.len), start)
+}
+
+/// Class of a container whose children all have a known class.
+priv fn container_class(src: [u8], mut p: Parser, idx: u32, nd: RawNode) -> u32 {
+    let kind: u32 = nd.hdr & KIND_MASK
+    let start: u64 = p.keys.pool.len()
+    p.keys.pool.push_byte(if kind == KIND_MAP { ENC_MAP } else { ENC_SEQ })
+    push_tag(mut p.keys.pool, if (nd.hdr & FLAG_HAS_TAG) != 0u32 {
+        node_container_tag_bytes(p.arena, p.props, src, idx, kind)
+    } else {
+        empty_bytes()
+    })
+    let end: u64 = nd.aux.to_u64()
+    let cur: u64 = idx.to_u64() + 1u64
+    if kind == KIND_MAP {
+        // Mapping entries are unordered, so sort them by class.
+        p.keys.pairs.clear()
+        while cur < end {
+            let val: u64 = node_end(p.nodes, cur)
+            let kc: u64 = p.keys.node_class.get(cur).to_u64()
+            p.keys.pairs.push((kc << 32u64) | p.keys.node_class.get(val).to_u64())
+            cur = node_end(p.nodes, val)
+        }
+        let n: u64 = p.keys.pairs.len()
+        std.slice.sort_u64(mut p.keys.pairs.slice_mut(0u64, n))
+        for i in 0..n { p.keys.pool.push_u64_le(p.keys.pairs.get(i)) }
+    } else {
+        while cur < end {
+            p.keys.pool.push_u32_le(p.keys.node_class.get(cur))
+            cur = node_end(p.nodes, cur)
+        }
+    }
+    intern_encoding(mut p.keys, hash_seed_base(p, src.len), start)
+}
+
+/// Class of an alias that stands for no finished node: `code` tells an unresolved alias (compared
+/// by name) from one naming a container it sits inside (compared by which container that is).
+priv fn alias_leaf_class(src: [u8], mut p: Parser, nd: RawNode, code: u8) -> u32 {
+    let start: u64 = p.keys.pool.len()
+    p.keys.pool.push_byte(code)
+    if code == ENC_BACK_REF {
+        p.keys.pool.push_u32_le(nd.aux)
+    } else {
+        let s: u64 = nd.start.to_u64()
+        p.keys.pool.push_bytes(src[s..s + nd.len.to_u64()])
+    }
+    intern_encoding(mut p.keys, hash_seed_base(p, src.len), start)
+}
+
+/// Queues `idx` unless its class is known. Returns `true` when queued.
+@inline
+priv fn queue_unknown(mut kc: KeyClasses, idx: u64) -> bool {
+    if kc.node_class.get(idx) != 0u32 { return false }
+    kc.todo.push(idx.to_u32())
+    true
+}
+
+/// Returns the canonical class of the closed node `root`.
+///
+/// Children finish before their container and a target finishes before its alias, except for an
+/// alias inside its own target, which [[is_back_ref]] cuts. So the walk always ends, and it uses
+/// an explicit stack because a chain of aliases can be as long as the document.
+@cold
+priv fn key_class(src: [u8], mut p: Parser, root: u32) -> u32 {
+    let rn: RawNode = p.nodes.get(root.to_u64())
+    if (rn.hdr & KIND_MASK) == KIND_SCALAR {
+        let i: u64 = root.to_u64()
+        while p.keys.node_class.len() <= i { p.keys.node_class.push(0u32) }
+        let cached: u32 = p.keys.node_class.get(i)
+        if cached != 0u32 { return cached }
+        let class: u32 = scalar_class(src, mut p, root, rn)
+        p.keys.node_class.set(i, class)
+        return class
+    }
+    while p.keys.node_class.len() < p.nodes.len() { p.keys.node_class.push(0u32) }
+    p.keys.todo.clear()
+    p.keys.todo.push(root)
+    while p.keys.todo.len() > 0u64 {
+        let top: u64 = p.keys.todo.len() - 1u64
+        let idx: u32 = p.keys.todo.get(top)
+        let i: u64 = idx.to_u64()
+        if p.keys.node_class.get(i) != 0u32 {
+            p.keys.todo.truncate(top)
+            continue
+        }
+        let nd: RawNode = p.nodes.get(i)
+        let kind: u32 = nd.hdr & KIND_MASK
+        let class: u32 = 0u32
+        if kind == KIND_SCALAR {
+            class = scalar_class(src, mut p, idx, nd)
+        } else if kind == KIND_ALIAS {
+            if nd.aux == ALIAS_UNRESOLVED {
+                class = alias_leaf_class(src, mut p, nd, ENC_UNRESOLVED)
+            } else if is_back_ref(p.nodes, idx, nd.aux) {
+                class = alias_leaf_class(src, mut p, nd, ENC_BACK_REF)
+            } else {
+                if queue_unknown(mut p.keys, nd.aux.to_u64()) { continue }
+                class = p.keys.node_class.get(nd.aux.to_u64())
+            }
+        } else {
+            let waiting: bool = false
+            let cur: u64 = i + 1u64
+            while cur < nd.aux.to_u64() {
+                if queue_unknown(mut p.keys, cur) { waiting = true }
+                cur = node_end(p.nodes, cur)
+            }
+            if waiting { continue }
+            class = container_class(src, mut p, idx, nd)
+        }
+        p.keys.node_class.set(i, class)
+        p.keys.todo.truncate(top)
+    }
+    p.keys.node_class.get(root.to_u64())
+}
+
+/// Forgets the classes of nodes from `at` on, whose indices are about to move.
+@inline
+priv fn forget_classes_from(mut p: Parser, at: u32) {
+    p.keys.node_class.truncate(at.to_u64())
+}
+
+// ---------------------------------------------------------------------------
+// Duplicate key detection
+// ---------------------------------------------------------------------------
+
+/// Fails when two keys of the closed mapping `map_idx` have the same resolved tag and canonical
+/// value (YAML 1.2.2 section 3.2.1.3).
+@cold
+priv fn check_duplicate_keys(src: [u8], mut p: Parser, map_idx: u32) fails { Error } {
+    p.keys.checks += 1u32
+    let check: u32 = p.keys.checks
+    let cur: u64 = map_idx.to_u64() + 1u64
+    let end: u64 = p.nodes.get(map_idx.to_u64()).aux.to_u64()
+    while cur < end {
+        let ci: u64 = (key_class(src, mut p, cur.to_u32()) - 1u32).to_u64()
+        let c: KeyClass = p.keys.classes.get(ci)
+        if c.seen_in == check {
+            let kn: RawNode = p.nodes.get(cur)
+            let err_off: u64 = if (kn.hdr & FLAG_IN_ARENA) != 0u32 { kn.aux.to_u64() } else { kn.start.to_u64() }
+            fail make_err(src, .DuplicateKey, err_off, "duplicate mapping key")
+        }
+        c.seen_in = check
+        p.keys.classes.set(ci, c)
+        cur = node_end(p.nodes, node_end(p.nodes, cur))
+    }
+}

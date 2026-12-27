@@ -1,0 +1,871 @@
+name: nightly
+
+# Nightly (and on-demand) deep safety net for anomalyco/blood.
+#
+# Runs in its own concurrency group so rapid pushes to dev never cancel or delay scheduled runs.
+# Builds the Stage-1 compiler once from the seed pinned in .github/release/seed.json and reuses it
+# across five parallel jobs:
+#   - full-tests:  sharded blood test matrix across compiler/, std/, pkg/, and apps/
+#   - llvm-verify: BLOOD_VERIFY=1 in-process libLLVM Release, -Os, -Oz, and Dev (-O0) builds
+#   - diff-fuzz:   seeded cross-backend differential fuzzing (20 min default; 4 min smoke on PRs)
+#   - bconform:    process behavior matrix against freshly built apps/* CLI binaries
+#   - rss-stress:  large-package peak RSS (max over process tree, via GNU time ru_maxrss) for pkg/{bsqlite,ui,http}
+#                  and full-workspace blood lint on a 32 vCPU / 128 GB runner
+
+on:
+  schedule:
+    # Daily at 10:41 UTC, offset from the other daily scheduled workflows.
+    - cron: '41 10 * * *'
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: 'Which nightly suite to run'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - full-tests
+          - llvm-verify
+          - diff-fuzz
+          - bconform
+          - rss-stress
+      fuzz_minutes:
+        description: 'Total diff-fuzz wall-clock budget in minutes (1..120)'
+        required: false
+        default: '20'
+        type: string
+      fuzz_seed:
+        description: 'Optional unsigned decimal starting seed for diff-fuzz (default: UTC YYYYMMDD000000)'
+        required: false
+        default: ''
+        type: string
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '.github/workflows/nightly.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  stage1-build:
+    name: stage1-build (nightly blood binary, Linux)
+    if: >-
+      github.repository == 'anomalyco/blood' && (
+        github.event_name == 'schedule' ||
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository)
+      )
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/apps/
+      - name: Download Linux seed compiler (pinned in seed.json)
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/release/seed.sh linux-x86_64
+      - name: Seed builds optimized Stage-1 compiler
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          sh tools/stage-bootstrap-ws.sh "$RUNNER_TEMP/bootstrap-ws"
+          rm -rf -- "$RUNNER_TEMP/stage1-db"
+          (cd "$RUNNER_TEMP/bootstrap-ws" && SOURCE_DATE_EPOCH=0 blood build --db "$RUNNER_TEMP/stage1-db" blood.drive.main -o "$RUNNER_TEMP/blood")
+          "$RUNNER_TEMP/blood" --version
+      - name: Upload Stage-1 compiler artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nightly-blood-stage1
+          path: ${{ runner.temp }}/blood
+          if-no-files-found: error
+          retention-days: 1
+
+  full-tests:
+    name: full-tests (${{ matrix.group }} ${{ matrix.shard }}/${{ matrix.total }})
+    needs: stage1-build
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'full-tests'
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { group: compiler, shard: 0, total: 4 }
+          - { group: compiler, shard: 1, total: 4 }
+          - { group: compiler, shard: 2, total: 4 }
+          - { group: compiler, shard: 3, total: 4 }
+          - { group: std, shard: 0, total: 1 }
+          - { group: pkg, shard: 0, total: 2 }
+          - { group: pkg, shard: 1, total: 2 }
+          - { group: apps, shard: 0, total: 1 }
+    env:
+      BLOOD_STD_STORE: '0'
+      BLOOD_TEST_TIMEOUT_MS: '120000'
+    steps:
+      # Full checkout so tests such as compiler/syntax/parse_repo_tests.blood and apps/bdev/kaizen/parity_tests.blood
+      # see the complete repository tree.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Download Stage-1 compiler
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nightly-blood-stage1
+          path: ${{ runner.temp }}/stage1
+      - name: Put Stage-1 compiler on PATH
+        run: |
+          set -euo pipefail
+          chmod 0755 "$RUNNER_TEMP/stage1/blood"
+          echo "$RUNNER_TEMP/stage1" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/stage1/blood" --version
+      - name: Install clang-23, lld-23, and libclang-rt-23-dev
+        uses: ./.github/actions/install-clang-23
+        with:
+          packages: 'clang-23 lld-23 libclang-rt-23-dev'
+          use-cache: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+      - name: Install optional native package libraries (pkg shards)
+        if: matrix.group == 'pkg'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -yqq --no-install-recommends libsecp256k1-dev libopenblas-dev
+      - name: Run test shard
+        timeout-minutes: 50
+        env:
+          GROUP: ${{ matrix.group }}
+          SHARD: ${{ matrix.shard }}
+          TOTAL: ${{ matrix.total }}
+        run: |
+          set -euo pipefail
+          # Keep the runner's default UTF-8 locale for blood test; individual grep/sort/awk calls
+          # below set LC_ALL=C inline.
+          # Some tests (for example pkg/ui/gpu_abi_tests.blood) invoke bare `clang`.
+          if ! command -v clang >/dev/null 2>&1; then
+            mkdir -p "$RUNNER_TEMP/shim-bin"
+            ln -sf "$(command -v clang-23)" "$RUNNER_TEMP/shim-bin/clang"
+            export PATH="$RUNNER_TEMP/shim-bin:$PATH"
+          fi
+
+          out_dir="$RUNNER_TEMP/full-tests-out"
+          mkdir -p "$out_dir"
+          shard_list="$out_dir/files.txt"
+          log_file="$out_dir/test.log"
+
+          # Pass directory targets (and any top-level test-bearing .blood file) so blood itself
+          # owns test-file classification, inline test declarations, dot-segment skipping, and
+          # package.blood `unloaded` exclusions (compiler/drive/test_plan_k2.blood).
+          if [ "$TOTAL" -eq 1 ]; then
+            printf '%s/\n' "$GROUP" > "$shard_list"
+            echo "$GROUP: running directory target ${GROUP}/ (shard 0/1)"
+          else
+            # Derive directory target membership strictly from tracked non-manifest .blood files
+            # (every immediate child directory under $GROUP is included regardless of test syntax,
+            # plus top-level test files such as compiler/bind_spec.blood so non-test root files like
+            # compiler/def.blood are not expanded as caller roots). Use the test/prop-bearing file
+            # count as an approximate load-balancing weight (minimum 1), and also union in any
+            # top-level file carrying an inline test/prop declaration.
+            members="$out_dir/targets.txt"
+            weights="$out_dir/weights.txt"
+            grep_rc=0
+            LC_ALL=C git -c core.quotepath=false grep -lE '^[[:space:]]*(test|prop)[[:space:]]+"' -- "$GROUP" > "$out_dir/grep.txt" || grep_rc=$?
+            if [ "$grep_rc" -ne 0 ] && [ "$grep_rc" -ne 1 ]; then
+              echo "::error::git grep failed for $GROUP (exit $grep_rc)" >&2
+              exit "$grep_rc"
+            fi
+            LC_ALL=C awk -F/ '
+              /\.blood$/ && !/(^|\/)\./ && !/(^|\/)package\.blood$/ {
+                if (NF == 2) print $0; else print $1 "/" $2 "/"
+              }
+            ' "$out_dir/grep.txt" | LC_ALL=C sort | LC_ALL=C uniq -c > "$weights"
+            {
+              git -c core.quotepath=false ls-files -- "$GROUP" \
+                | LC_ALL=C grep -E '\.blood$' \
+                | LC_ALL=C grep -vE '(^|/)\.|(^|/)package\.blood$' \
+                | LC_ALL=C awk -F/ '
+                    NF > 2 { print $1 "/" $2 "/"; next }
+                    $2 ~ /(_tests|_test|_spec)\.blood$/ || $2 == "tests.blood" { print $0 }
+                  '
+              LC_ALL=C awk '{ print $2 }' "$weights"
+            } | LC_ALL=C sort -u > "$members"
+            LC_ALL=C awk '
+              FILENAME == ARGV[1] { w[$2] = $1; next }
+              { print (($1 in w) ? w[$1] : 1), $1 }
+            ' "$weights" "$members" \
+              | LC_ALL=C sort -k1,1nr -k2,2 \
+              | LC_ALL=C awk -v shard="$SHARD" -v total="$TOTAL" '
+                  {
+                    w = $1; t = $2
+                    best = 0
+                    for (s = 1; s < total; s++) if (load[s] < load[best]) best = s
+                    load[best] += w
+                    if (best == shard) { print t; picked++; picked_w += w }
+                    all_w += w
+                  }
+                  END {
+                    printf "%s: selected %d target(s) (weight %d/%d, shard %d/%d)\n",
+                      ENVIRON["GROUP"], picked + 0, picked_w + 0, all_w + 0, shard, total > "/dev/stderr"
+                  }
+                ' > "$shard_list"
+          fi
+          mapfile -t targets < "$shard_list"
+          [ "${#targets[@]}" -gt 0 ] || { echo "::error::no test targets selected for $GROUP shard $SHARD/$TOTAL" >&2; exit 2; }
+          rc=0
+          # Directory targets with test suites skip non-test defs and helpers even under
+          # --all-reaching, while still keeping inline test declarations and avoiding the
+          # 500-test wide-selection cap.
+          blood --db "$RUNNER_TEMP/test-db" test --all-reaching --slowest 10 "${targets[@]}" >"$log_file" 2>&1 || rc=$?
+          tail -n 120 "$log_file" || true
+
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### full-tests: \`${GROUP}\` shard ${SHARD}/${TOTAL}"
+              echo ""
+              echo "- Targets: ${#targets[@]}"
+              echo "- Exit code: ${rc}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+      - name: Upload shard log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nightly-full-tests-${{ matrix.group }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/full-tests-out
+          if-no-files-found: warn
+          retention-days: 14
+
+  llvm-verify:
+    name: llvm-verify (BLOOD_VERIFY=1 libLLVM Release + Dev, Linux)
+    needs: stage1-build
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'llvm-verify'
+    runs-on: blacksmith-32vcpu-ubuntu-2404
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Download Stage-1 compiler
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nightly-blood-stage1
+          path: ${{ runner.temp }}/stage1
+      - name: Install clang-23, lld-23, and libllvm23
+        uses: ./.github/actions/install-clang-23
+        with:
+          packages: 'clang-23 lld-23 libllvm23'
+          use-cache: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+      - name: Verify Release and Dev LLVM IR with BLOOD_VERIFY=1
+        timeout-minutes: 35
+        env:
+          BLOOD_VERIFY: '1'
+          BLOOD_OBJ_CACHE: '0'
+          BLOOD_STD_STORE: '0'
+          BLOOD_LIBLLVM_TRACE: '1'
+        run: |
+          set -euo pipefail
+          unset BLOOD_QUERY_V2 BLOOD_CC BLOOD_DEV_BACKEND || true
+          [ "${BLOOD_VERIFY:-}" = "1" ] || { echo "::error::BLOOD_VERIFY must be 1" >&2; exit 1; }
+
+          stage1="$RUNNER_TEMP/stage1/blood"
+          chmod 0755 "$stage1"
+          "$stage1" --version
+
+          work="$RUNNER_TEMP/llvm-verify"
+          rm -rf -- "$work"
+          mkdir -p "$work"
+          sh tools/stage-bootstrap-ws.sh "$work/boot-ws"
+
+          check_trace() {
+            local log_path=$1 label=$2 min_opt=$3 req_tier=$4 min_tier=$5
+            local pat='^libllvm trace:[[:space:]]*([0-9]+)[[:space:]]+tiles,[[:space:]]*([0-9]+)[[:space:]]+ms wall;.*-O0[[:space:]]+([0-9]+),[[:space:]]*-O1[[:space:]]+([0-9]+),[[:space:]]*-O2[[:space:]]+([0-9]+),[[:space:]]*-O3[[:space:]]+([0-9]+),[[:space:]]*-Ocold[[:space:]]+([0-9]+)(,[[:space:]]*-Os[[:space:]]+([0-9]+),[[:space:]]*-Oz[[:space:]]+([0-9]+))?[[:space:]]*$'
+            local found=0 best_k1=-1 best_k2=-1 best_k3=-1 best_k4=-1
+            local best_ms=0 best_tiles=0 best_opt=0 best_line=""
+            local best_o0=0 best_o1=0 best_o2=0 best_o3=0 best_ocold=0 best_os=0 best_oz=0
+            local raw tiles wall_ms o0 o1 o2 o3 ocold os_ oz opt_total k1 k2 k3 k4
+            while IFS= read -r raw || [ -n "$raw" ]; do
+              raw="${raw%$'\r'}"
+              if [[ "$raw" =~ $pat ]]; then
+                tiles=$((10#${BASH_REMATCH[1]}))
+                wall_ms=$((10#${BASH_REMATCH[2]}))
+                o0=$((10#${BASH_REMATCH[3]}))
+                o1=$((10#${BASH_REMATCH[4]}))
+                o2=$((10#${BASH_REMATCH[5]}))
+                o3=$((10#${BASH_REMATCH[6]}))
+                ocold=$((10#${BASH_REMATCH[7]}))
+                os_=$((10#${BASH_REMATCH[9]:-0}))
+                oz=$((10#${BASH_REMATCH[10]:-0}))
+                opt_total=$((o1 + o2 + o3 + ocold + os_ + oz))
+                if [ "$tiles" -ne $((o0 + opt_total)) ]; then
+                  echo "::error::$label: libllvm trace tile count mismatch ($tiles != $((o0 + opt_total))) in: $raw" >&2
+                  return 1
+                fi
+                if [ "$min_opt" -eq 0 ] && [ "$req_tier" = "O0" ]; then
+                  if [ "$opt_total" -gt 0 ]; then
+                    echo "::error::$label: expected 0 optimized libLLVM tiles for -O0 verification, got $opt_total (line: $raw)" >&2
+                    return 1
+                  fi
+                  k1=$o0; k2=$tiles; k3=0; k4=$wall_ms
+                else
+                  k1=$opt_total; k2=$tiles; k3=$wall_ms; k4=0
+                fi
+                if [ "$found" -eq 0 ] || \
+                   [ "$k1" -gt "$best_k1" ] || \
+                   { [ "$k1" -eq "$best_k1" ] && [ "$k2" -gt "$best_k2" ]; } || \
+                   { [ "$k1" -eq "$best_k1" ] && [ "$k2" -eq "$best_k2" ] && [ "$k3" -gt "$best_k3" ]; } || \
+                   { [ "$k1" -eq "$best_k1" ] && [ "$k2" -eq "$best_k2" ] && [ "$k3" -eq "$best_k3" ] && [ "$k4" -gt "$best_k4" ]; }; then
+                  found=1; best_k1=$k1; best_k2=$k2; best_k3=$k3; best_k4=$k4
+                  best_ms=$wall_ms; best_tiles=$tiles; best_opt=$opt_total; best_line=$raw
+                  best_o0=$o0; best_o1=$o1; best_o2=$o2; best_o3=$o3; best_ocold=$ocold; best_os=$os_; best_oz=$oz
+                fi
+              fi
+            done < "$log_path"
+
+            if [ "$found" -eq 0 ]; then
+              echo "::error::$label: no libllvm trace line found (possible silent fallback to clang)" >&2
+              return 1
+            fi
+            if [ "$best_opt" -lt "$min_opt" ]; then
+              echo "::error::$label: expected >= $min_opt optimized libLLVM tiles, got $best_opt (line: $best_line)" >&2
+              return 1
+            fi
+            local tier_val=0
+            case "$req_tier" in
+              O0) tier_val=$best_o0 ;;
+              O1) tier_val=$best_o1 ;;
+              O2) tier_val=$best_o2 ;;
+              O3) tier_val=$best_o3 ;;
+              Ocold) tier_val=$best_ocold ;;
+              Os) tier_val=$best_os ;;
+              Oz) tier_val=$best_oz ;;
+              *) echo "::error::$label: unknown required tier $req_tier" >&2; return 1 ;;
+            esac
+            if [ "$tier_val" -lt "$min_tier" ]; then
+              echo "::error::$label: expected >= $min_tier -$req_tier libLLVM tiles, got $tier_val (line: $best_line)" >&2
+              return 1
+            fi
+            local breakdown="" pair name val
+            for pair in "O0:$best_o0" "O1:$best_o1" "O2:$best_o2" "O3:$best_o3" "Ocold:$best_ocold" "Os:$best_os" "Oz:$best_oz"; do
+              name="${pair%%:*}"; val="${pair#*:}"
+              if [ "$val" -gt 0 ]; then
+                breakdown="${breakdown:+$breakdown, }-${name}=${val}"
+              fi
+            done
+            printf '%s\t%s\t%s\t%s\t%s\n' "$best_ms" "$best_tiles" "$best_opt" "$breakdown" "$best_line"
+          }
+
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### LLVM IR verification (\`BLOOD_VERIFY=1\`, in-process libLLVM Release + Dev)"
+              echo ""
+              echo "| Target | Opt | Wall (s) | libLLVM wall (ms) | Tiles | Opt tiles | Tier breakdown |"
+              echo "|---|---|---:|---:|---:|---:|---|"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          run_verified_build() {
+            local label=$1 cwd=$2 entry=$3 opt_desc=$4 min_opt=$5 req_tier=$6 min_tier=$7
+            shift 7
+            local db="$work/db-$label"
+            local out="$work/bin-$label"
+            local log="$work/$label.log"
+            rm -rf -- "$db" "$out" "$log"
+            echo "::group::Build $label ($entry, $opt_desc)"
+            local t0 t1 elapsed rc=0 has_dev=0
+            local -a build_env
+            for arg in "$@"; do
+              if [ "$arg" = "--dev" ]; then has_dev=1; fi
+            done
+            if [ "$has_dev" = 1 ]; then
+              build_env=(env BLOOD_DEV_BACKEND=llvm)
+            else
+              build_env=(env -u BLOOD_DEV_BACKEND)
+            fi
+            t0=$(date +%s)
+            (cd "$cwd" && "${build_env[@]}" "$stage1" --db "$db" build "$entry" "$@" -o "$out") >"$log" 2>&1 || rc=$?
+            t1=$(date +%s)
+            elapsed=$((t1 - t0))
+            if [ "$rc" -ne 0 ] || [ ! -x "$out" ]; then
+              echo "::error::$label ($entry, $opt_desc) failed (exit=$rc) in ${elapsed}s" >&2
+              tail -n 120 "$log" >&2 || true
+              echo "::endgroup::"
+              exit 1
+            fi
+            local parsed ll_ms tiles opt_tiles breakdown trace_line
+            if ! parsed=$(check_trace "$log" "$label" "$min_opt" "$req_tier" "$min_tier"); then
+              tail -n 60 "$log" >&2 || true
+              echo "::endgroup::"
+              exit 1
+            fi
+            IFS=$'\t' read -r ll_ms tiles opt_tiles breakdown trace_line <<< "$parsed"
+            echo "$trace_line"
+            echo "ok: $label verified in ${elapsed}s (${tiles} libLLVM tiles, ${opt_tiles} optimized: ${breakdown})"
+            echo "::endgroup::"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              printf "| \`%s\` | \`%s\` | %s | %s | %s | %s | \`%s\` |\n" \
+                "$entry" "$opt_desc" "$elapsed" "$ll_ms" "$tiles" "$opt_tiles" "$breakdown" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            rm -rf -- "$db" "$out"
+          }
+
+          run_verified_build "stage2-release" "$work/boot-ws" "blood.drive.main" "default (Release)" 100 "O3" 50
+          run_verified_build "bgrep-os" "$GITHUB_WORKSPACE" "bgrep.main" "--opt s" 10 "Os" 10 --opt s
+          run_verified_build "bgrep-oz" "$GITHUB_WORKSPACE" "bgrep.main" "--opt z" 10 "Oz" 10 --opt z
+          run_verified_build "stage2-dev" "$work/boot-ws" "blood.drive.main" "--dev (-O0)" 0 "O0" 10 --dev
+
+  diff-fuzz:
+    name: diff-fuzz (seeded cross-backend, Linux)
+    needs: stage1-build
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'diff-fuzz'
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 150 || 45 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/apps/
+      - name: Download Stage-1 compiler
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nightly-blood-stage1
+          path: ${{ runner.temp }}/stage1
+      - name: Put Stage-1 compiler on PATH
+        run: |
+          set -euo pipefail
+          chmod 0755 "$RUNNER_TEMP/stage1/blood"
+          echo "$RUNNER_TEMP/stage1" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/stage1/blood" --version
+      - name: Install clang-23 and lld-23
+        uses: ./.github/actions/install-clang-23
+        with:
+          packages: 'clang-23 lld-23'
+          use-cache: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+      - name: Seal std-store and build diff-fuzz
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          mkdir -p apps
+          # diff-fuzz and its generated scratch packages live outside the root workspace,
+          # so give the standalone Stage-1 binary a matching sealed std-store.
+          BLOOD_STD_STORE=0 blood build --std-store "$RUNNER_TEMP/std-store"
+          test -s "$RUNNER_TEMP/std-store/sysroot.k2"
+          export BLOOD_STD_STORE="$RUNNER_TEMP/std-store"
+          (
+            cd tools/diff-fuzz
+            blood --db "$RUNNER_TEMP/df-db" test
+            blood --db "$RUNNER_TEMP/df-db" build --dev diff_fuzz.main -o "$RUNNER_TEMP/diff-fuzz"
+          )
+          "$RUNNER_TEMP/diff-fuzz" --self-test
+      - name: Run seeded differential fuzzing
+        timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 130 || 30 }}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_MINUTES: ${{ inputs.fuzz_minutes }}
+          INPUT_SEED: ${{ inputs.fuzz_seed }}
+          BLOOD_STD_STORE: ${{ runner.temp }}/std-store
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            minutes=4
+          else
+            minutes="${INPUT_MINUTES:-20}"
+          fi
+          if ! [[ "$minutes" =~ ^[0-9]{1,3}$ ]]; then
+            echo "::error::fuzz_minutes must be an integer between 1 and 120 (got: $minutes)" >&2
+            exit 2
+          fi
+          minutes=$((10#$minutes))
+          if [ "$minutes" -lt 1 ] || [ "$minutes" -gt 120 ]; then
+            echo "::error::fuzz_minutes must be an integer between 1 and 120 (got: $minutes)" >&2
+            exit 2
+          fi
+
+          if [ -n "${INPUT_SEED:-}" ]; then
+            if ! [[ "$INPUT_SEED" =~ ^[0-9]{1,18}$ ]]; then
+              echo "::error::fuzz_seed must be an unsigned decimal integer of at most 18 digits (got: $INPUT_SEED)" >&2
+              exit 2
+            fi
+            base_seed=$((10#$INPUT_SEED))
+          else
+            # 1,000,000 disjoint seeds per UTC day (0..499999 core, 500000..999999 fork).
+            base_seed="$(date -u +%Y%m%d)000000"
+          fi
+
+          out_dir="$RUNNER_TEMP/diff-fuzz-out"
+          rm -rf -- "$out_dir"
+          mkdir -p "$out_dir/core" "$out_dir/fork"
+          summary="$out_dir/summary.jsonl"
+          : > "$summary"
+
+          total_sec=$((minutes * 60))
+          if [ "$minutes" -lt 5 ]; then
+            core_sec=$((total_sec / 2))
+          else
+            core_sec=$((total_sec * 7 / 10))
+          fi
+          fork_sec=$((total_sec - core_sec))
+          blood_bin="$(command -v blood)"
+          fuzzer="$RUNNER_TEMP/diff-fuzz"
+          failures=0
+          core_cases=0
+          fork_cases=0
+
+          run_phase() {
+            local phase=$1 budget=$2 seed=$3 chunk=$4 batch=$5 subdir=$6
+            shift 6
+            local start deadline now rem rc
+            start=$(date +%s)
+            deadline=$((start + budget))
+            echo "::group::diff-fuzz phase=$phase budget=${budget}s start_seed=$seed"
+            while :; do
+              now=$(date +%s)
+              rem=$((deadline - now))
+              if [ "$rem" -le 15 ]; then
+                break
+              fi
+              local err_file="$out_dir/$phase-$seed.err"
+              rc=0
+              timeout --signal=TERM --kill-after=30 "$rem" \
+                "$fuzzer" --compiler "$blood_bin" --seed "$seed" --count "$chunk" --batch "$batch" \
+                --out "$out_dir/$subdir" --json "$@" >>"$summary" 2>"$err_file" || rc=$?
+              if [ "$rc" -eq 124 ] || { [ "$rc" -eq 137 ] && [ "$(date +%s)" -ge $((deadline - 1)) ]; }; then
+                echo "phase=$phase reached wall-clock budget at seed=$seed (rc=$rc)"
+                break
+              fi
+              if [ "$rc" -eq 2 ]; then
+                echo "::error::diff-fuzz $phase harness error at seed=$seed (exit 2)" >&2
+                cat "$err_file" >&2 || true
+                echo "::endgroup::"
+                exit 2
+              fi
+              if [ "$rc" -ne 0 ]; then
+                echo "::error::diff-fuzz $phase failed in seed=$seed..$((seed + chunk)) (rc=$rc)"
+                tail -n 40 "$err_file" || true
+                failures=$((failures + 1))
+              elif [ ! -s "$err_file" ]; then
+                rm -f -- "$err_file"
+              fi
+              if [ "$phase" = "core" ]; then
+                core_cases=$((core_cases + chunk))
+              else
+                fork_cases=$((fork_cases + chunk))
+              fi
+              seed=$((seed + chunk))
+            done
+            echo "phase=$phase finished (next_seed=$seed)"
+            echo "::endgroup::"
+          }
+
+          if [ "$minutes" -lt 5 ]; then
+            core_chunk=4; core_batch=4; fork_chunk=2; fork_batch=2
+          else
+            core_chunk=20; core_batch=10; fork_chunk=10; fork_batch=5
+          fi
+
+          # Core phase: VM + LLVM dev/rel + direct x64, with intentional traps and warm-vs-cold edit checks.
+          run_phase "core" "$core_sec" "$base_seed" "$core_chunk" "$core_batch" "core" \
+            --modes vm,llvm-dev,llvm-rel,x64 --trap-pct 15 --edit-mode
+
+          # Fork phase: scope/fork cleanup under PoolTasks across native backends (vm cannot run PoolTasks).
+          fork_seed=$((base_seed + 500000))
+          run_phase "fork" "$fork_sec" "$fork_seed" "$fork_chunk" "$fork_batch" "fork" \
+            --modes llvm-dev,llvm-rel,x64,guarded --fork-pct 100
+
+          # Match both repro-seed-*.blood and repro-edit-seed-*.blood saved under --out.
+          repro_count=$(find "$out_dir/core" "$out_dir/fork" -name 'repro-*.blood' -type f | wc -l | tr -d ' ')
+          echo "diff-fuzz complete: base_seed=$base_seed core_cases=$core_cases fork_cases=$fork_cases failing_chunks=$failures repros=$repro_count"
+
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### diff-fuzz"
+              echo ""
+              echo "- Budget: ${minutes} min (core ${core_sec}s, fork ${fork_sec}s)"
+              echo "- Base seed: \`${base_seed}\` (fork seed: \`${fork_seed}\`)"
+              echo "- Completed cases: core=${core_cases}, fork=${fork_cases}"
+              echo "- Failing chunks: ${failures}"
+              echo "- Saved reproducers: ${repro_count}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [ "$core_cases" -eq 0 ] || [ "$fork_cases" -eq 0 ]; then
+            echo "::error::diff-fuzz completed zero cases in a phase (core=$core_cases, fork=$fork_cases)" >&2
+            exit 1
+          fi
+          if [ "$failures" -gt 0 ] || [ "$repro_count" -gt 0 ]; then
+            echo "::error::diff-fuzz recorded failures=$failures repros=$repro_count" >&2
+            exit 1
+          fi
+      - name: Upload diff-fuzz reproducers and summary
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nightly-diff-fuzz-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/diff-fuzz-out
+          if-no-files-found: warn
+          retention-days: 30
+
+  bconform:
+    name: bconform (freshly built apps/*, Linux)
+    needs: stage1-build
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'bconform'
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 45
+    env:
+      BLOOD_STD_STORE: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Download Stage-1 compiler
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nightly-blood-stage1
+          path: ${{ runner.temp }}/stage1
+      - name: Put Stage-1 compiler on PATH
+        run: |
+          set -euo pipefail
+          chmod 0755 "$RUNNER_TEMP/stage1/blood"
+          echo "$RUNNER_TEMP/stage1" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/stage1/blood" --version
+      - name: Install clang-23 and lld-23
+        uses: ./.github/actions/install-clang-23
+        with:
+          packages: 'clang-23 lld-23'
+          use-cache: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+      - name: Install reference counterparts
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -yqq --no-install-recommends gawk mawk ripgrep fd-find jq zstd
+      - name: Build bconform harness and CLI apps
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/bconform-ws"
+          mkdir -p "$work/tools" tools/bconform/.build "$RUNNER_TEMP/bconform-bin"
+          cp -R std "$work/std"
+          cp -R tools/bconform "$work/tools/bconform"
+          printf 'Workspace { members: ["std", "tools/bconform"] }\n' > "$work/workspace.blood"
+          (cd "$work" && blood load . && blood build --dev bconform.main -o "$GITHUB_WORKSPACE/tools/bconform/.build/bconform")
+
+          # Build every CLI tool covered by tools/bconform/manifests/*.json against one shared store.
+          for spec in \
+            "bawk2.main:bawk" \
+            "bgrep.main:bgrep" \
+            "bfd.main:bfd" \
+            "bjq.main:bjq" \
+            "bdu.main:bdu" \
+            "bwc.main:bwc"; do
+            entry="${spec%%:*}"
+            bin="${spec#*:}"
+            echo "::group::Build $bin ($entry)"
+            blood --db "$RUNNER_TEMP/apps-db" build "$entry" -o "$RUNNER_TEMP/bconform-bin/$bin"
+            test -x "$RUNNER_TEMP/bconform-bin/$bin"
+            echo "::endgroup::"
+          done
+
+          ln -sf "$(command -v fdfind)" "$RUNNER_TEMP/bconform-bin/fd"
+          echo "$RUNNER_TEMP/bconform-bin" >> "$GITHUB_PATH"
+      - name: Run process behavior matrix
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/bconform-report.json"
+          code=0
+          tools/bconform/check --all --json "$report" || code=$?
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### bconform (freshly built apps/*)"
+              echo ""
+              echo "- Exit code: ${code}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$code" -eq 1 ]; then
+            echo "::error::Process behavior DIFFs found; see the nightly-bconform-report artifact."
+          fi
+          exit "$code"
+      - name: Upload JSON report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nightly-bconform-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bconform-report.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  rss-stress:
+    name: rss-stress (large-pkg peak RSS + full lint, Linux)
+    needs: stage1-build
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'rss-stress'
+    runs-on: blacksmith-32vcpu-ubuntu-2404
+    timeout-minutes: 60
+    env:
+      BLOOD_STD_STORE: '0'
+      BLOOD_TEST_TIMEOUT_MS: '120000'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Download Stage-1 compiler
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nightly-blood-stage1
+          path: ${{ runner.temp }}/stage1
+      - name: Put Stage-1 compiler on PATH
+        run: |
+          set -euo pipefail
+          chmod 0755 "$RUNNER_TEMP/stage1/blood"
+          echo "$RUNNER_TEMP/stage1" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/stage1/blood" --version
+          nproc
+          free -h
+      - name: Install clang-23, lld-23, libclang-rt-23-dev, and GNU time
+        uses: ./.github/actions/install-clang-23
+        with:
+          packages: 'clang-23 lld-23 libclang-rt-23-dev time jq'
+          use-cache: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+      - name: Measure peak RSS on large packages and full lint
+        timeout-minutes: 50
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            mkdir -p "$RUNNER_TEMP/shim-bin"
+            ln -sf "$(command -v clang-23)" "$RUNNER_TEMP/shim-bin/clang"
+            export PATH="$RUNNER_TEMP/shim-bin:$PATH"
+          fi
+
+          work="$RUNNER_TEMP/rss-work"
+          out_dir="$RUNNER_TEMP/rss-out"
+          rm -rf -- "$work" "$out_dir"
+          mkdir -p "$work" "$out_dir"
+          jsonl="$out_dir/rss-stress.jsonl"
+          : > "$jsonl"
+
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### Large-package peak RSS (max over process tree, GNU \`time\` \`ru_maxrss\`)"
+              echo ""
+              echo "| Workload | Status | Wall (s) | Peak RSS (MiB) | Peak RSS (KiB) |"
+              echo "|---|---|---:|---:|---:|"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          # Validate a `blood --json lint` stdout report (matching tools/lint-ratchet.sh) so a
+          # failed check verdict that also exits 1 is never misclassified as lint warnings.
+          validate_lint_report() {
+            local file=$1 rc=$2
+            [ -s "$file" ] || return 1
+            jq -es --argjson rc "$rc" '
+              length == 1 and
+              (.[0] | type == "object" and
+                (.findings | type == "array") and
+                all(.findings[]; type == "object" and
+                  (.rule | type == "string") and
+                  (.severity | type == "string") and
+                  ((.severity | ascii_downcase) == "warning" or (.severity | ascii_downcase) == "advice")) and
+                (([.findings[] | select((.severity | ascii_downcase) == "warning")] | length) as $w |
+                  (((has("count") | not) or (.count == (.findings | length))) and
+                   ((has("warnings") | not) or (.warnings == $w)) and
+                   (if $rc == 0 then $w == 0 else ($rc == 1 and $w >= 1) end))))
+            ' "$file" >/dev/null 2>&1
+          }
+
+          failed=0
+          run_measured() {
+            local label=$1 mode=$2
+            shift 2
+            local log="$out_dir/$label.log"
+            local json_out="$out_dir/$label.json"
+            local meta="$work/$label.time"
+            local rc=0 ok=false st kib="" wall="" mib="" last_line=""
+            rm -f -- "$meta" "$json_out"
+            echo "::group::Measure $label"
+            # On Linux, GNU time %M reports wait3/wait4 ru_maxrss in KiB (max single-process RSS
+            # across the waited process tree, including spawned compiler/test children).
+            if [ "$mode" = "lint-json" ]; then
+              # --self-profile-json writes to stderr (compiler/drive/cli.blood), keeping stdout pure JSON.
+              /usr/bin/time -f '%M\t%e' -o "$meta" -- "$@" >"$json_out" 2>"$log" || rc=$?
+            else
+              /usr/bin/time -f '%M\t%e' -o "$meta" -- "$@" >"$log" 2>&1 || rc=$?
+            fi
+            if [ -s "$meta" ]; then
+              last_line=$(tail -n 1 "$meta")
+              IFS=$'\t' read -r kib wall <<< "$last_line"
+            fi
+            if ! [[ "$kib" =~ ^[0-9]+$ ]] || ! [[ "$wall" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+              echo "::error::$label: failed to parse /usr/bin/time output: $last_line"
+              kib=0; wall=0; mib=0.0; rc=2
+            else
+              mib=$(LC_ALL=C awk -v k="$kib" 'BEGIN { printf "%.1f", k / 1024.0 }')
+            fi
+            if [ "$mode" = "lint-json" ]; then
+              if { [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; } && validate_lint_report "$json_out" "$rc"; then
+                ok=true
+                if [ "$rc" -eq 0 ]; then st="ok"; else st="warnings"; fi
+              else
+                ok=false; st="fail ($rc)"
+              fi
+            elif [ "$rc" -eq 0 ]; then
+              ok=true; st="ok"
+            else
+              ok=false; st="fail ($rc)"
+            fi
+            printf '{"label":"%s","exit_code":%d,"ok":%s,"wall_s":%s,"maxrss_kib":%s,"maxrss_mib":%s}\n' \
+              "$label" "$rc" "$ok" "$wall" "$kib" "$mib" >> "$jsonl"
+            echo "$label: status=$st wall=${wall}s maxrss=${mib} MiB (${kib} KiB)"
+            if [ "$ok" != "true" ]; then
+              echo "::error::$label failed ($st)"
+              tail -n 80 "$log" || true
+              if [ "$mode" = "lint-json" ] && [ -s "$json_out" ]; then
+                head -c 2000 "$json_out" || true
+                echo ""
+              fi
+              failed=1
+            else
+              tail -n 20 "$log" || true
+            fi
+            echo "::endgroup::"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              printf "| \`%s\` | %s | %s | %s | %s |\n" "$label" "$st" "$wall" "$mib" "$kib" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          }
+
+          # Run each package subtree on the default engine; pkg/ui/ intentionally includes nested
+          # pkg/ui/* packages (such as ui.terminal) to match check-ui and stress the full subtree.
+          for pkg in bsqlite ui http; do
+            db="$work/db-$pkg"
+            run_measured "check-$pkg" strict blood --db "$db" --self-profile-json check "pkg/$pkg/"
+            run_measured "test-$pkg" strict blood --db "$db" --self-profile-json test --all-reaching "pkg/$pkg/"
+            rm -rf -- "$db"
+          done
+
+          # Accept exit 1 only when stdout is a valid lint report with >= 1 warning (not a failed check verdict).
+          run_measured "lint-full" lint-json blood --db "$work/db-lint" --json --self-profile-json lint std/ compiler/ pkg/ apps/
+          rm -rf -- "$work/db-lint"
+
+          exit "$failed"
+      - name: Upload RSS stress report and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nightly-rss-stress-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rss-out
+          if-no-files-found: warn
+          retention-days: 30

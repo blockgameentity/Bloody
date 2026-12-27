@@ -1,0 +1,583 @@
+namespace blood.store_v2;
+
+/// An asset no WAL segment can carry is refused at the batch, before a byte is
+/// staged, so the cursor never moves onto a revision every publish would refuse.
+test "an asset over the object limit is refused before it is staged" {
+    let store = Store.new(7, "main")
+    let path = blood_core.WorkspacePath.parse("big.bin") ?? fail damaged()
+    let spec = blood_core.AssetSpec { path, kind: .Binary, mode: .Regular, stability: .Sealed }
+    let huge: Vec<blood_core.EditOp> = [.PutAsset { spec: spec.clone(), bytes: Vec.filled(MAX_OBJECT + 1, 0u8) }]
+    let root = store.head()
+    assert blood_core.BloodStore.commit_batch(mut store, root, move huge) is .Err(.InvalidBatch)
+    assert store.head() == genesis() && store.pages.mark() == 0
+    let small: Vec<blood_core.EditOp> = [.PutAsset { spec, bytes: [0u8, 255u8, 17u8] }]
+    assert blood_core.BloodStore.commit_batch(mut store, root, move small) is .Ok(_)
+}
+
+/// Every radix page is read back under the bounded decoder's cap. A page over
+/// it is refused before staging; one under it reads back through a lookup.
+test "a radix page its readers would refuse is never staged" {
+    let f = Forest.new()
+    let key = blood_core.packed(1u64)
+    let big: Vec<Change> = [change(key.clone(), .Some(Vec.filled(MAX_FRAME, 0u8)))]
+    assert try { let _ = f.patch(blood_core.ContentDigest.zero(), move big)?; false } catch { blood_core.Conflict.InvalidBatch => true, _ => ? }
+    assert f.mark() == 0
+    let small: Vec<Change> = [change(key.clone(), .Some(Vec.filled(1024, 7u8)))]
+    let root = f.patch(blood_core.ContentDigest.zero(), move small)?
+    let .Some(value) = f.lookup(root, key)? else { fail damaged() }
+    assert value.len() == 1024
+}
+
+/// Whatever step an interrupted publish stops at, the anchor's temp never
+/// outlives it and the store recovers to one of the two revisions.
+test "an interrupted anchor swap leaves no temp and a recoverable store" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            for stop in 1..12 {
+                let dir = "/k2-$stop"
+                let boot = Cuts {}
+                initialize(dir, 7, "main", mut boot)?
+                let s = recover_tip(dir)?
+                let .Ok(first) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+                let cut = Cuts { stop }
+                let _: Option<()> = try s.publish(mut cut)
+                for entry in std.sys.Fs.list(dir)? { assert !entry.name.starts_with(".HEAD") && entry.name != "HEAD.next" }
+                let back = recover_tip(dir)?
+                assert back.current() == first || back.current() == genesis()
+            }
+        }
+    }
+}
+
+/// A trailing separator names the same store: its lock and temp tree stay
+/// siblings, never entries inside the store directory.
+test "a trailing separator still initializes the store beside its sibling lock" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            initialize_atomic("/k2/", 7, "main", mut cuts)?
+            assert std.sys.Fs.exists("/k2/HEAD")? && std.sys.Fs.exists("/k2.init.lock")?
+            assert !(std.sys.Fs.exists("/k2/.init.lock")?)
+            assert recover_tip("/k2")?.owner().scope == branch_scope(7, "main")
+            for entry in std.sys.Fs.list("/")? {
+                if entry.name.starts_with("k2.init.") { assert entry.name == "k2.init.lock" }
+            }
+        }
+    }
+}
+
+/// Siblings are named from the path's own components under each flavor's
+/// separators, so a Windows path ending in `\` keeps its lock beside the store.
+test "a store's lock and temp tree stay siblings under either path flavor" {
+    let windows = std.path.PathFlavor.Windows
+    let (parent, leaf) = store_place(windows, "C:\\k2\\")?
+    assert parent == "C:\\" && leaf == "k2"
+    assert std.path.join_in(windows, parent, "$leaf.init.lock") == "C:\\k2.init.lock"
+    let (up, name) = store_place(std.path.PathFlavor.Posix, "/srv/k2/")?
+    assert up == "/srv" && name == "k2"
+    assert std.path.join_in(std.path.PathFlavor.Posix, up, "$name.init.lock") == "/srv/k2.init.lock"
+    assert try { let _ = store_place(std.path.PathFlavor.Posix, "/")?; false } catch { std.sys.IoError { .. } => true }
+}
+
+/// A previously published store that lost only `HEAD` must be refused as corrupt rather than
+/// silently set aside and reset to genesis.
+test "initialize_atomic refuses a published store missing only HEAD" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let dir = "/pub-no-head"
+            let boot = Cuts {}
+            initialize(dir, 7, "main", mut boot)?
+            let s = recover_tip(dir)?
+            let .Ok(_) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+            let pub_cuts = Cuts {}
+            s.publish(mut pub_cuts)?
+            let orig_obj = std.sys.Fs.read("$dir/objects")?
+            let orig_wal = std.sys.Fs.read("$dir/journal")?
+            std.sys.Fs.remove("$dir/HEAD")?
+
+            let again = Cuts {}
+            let got = try { initialize_atomic(dir, 7, "main", mut again)?; false } catch { DiskFault.Corrupt => true, _ => ? }
+            assert got
+            assert !(std.sys.Fs.exists("$dir/HEAD")?)
+            assert std.sys.Fs.read("$dir/objects")? == orig_obj
+            assert std.sys.Fs.read("$dir/journal")? == orig_wal
+            for entry in std.sys.Fs.list("/")? {
+                assert !entry.name.ends_with(".interrupted")
+            }
+
+            // Also reject a headless directory whose journal contains an empty post-genesis commit (0-byte objects).
+            let dir2 = "/pub-empty-no-head"
+            let b2 = Cuts {}
+            initialize(dir2, 7, "main", mut b2)?
+            let gwal = std.sys.Fs.read("$dir2/journal")?
+            let two = gwal.clone()
+            for byte in gwal { two.push(byte) }
+            std.sys.Fs.write("$dir2/journal", two)?
+            std.sys.Fs.remove("$dir2/HEAD")?
+            let a2 = Cuts {}
+            assert try { initialize_atomic(dir2, 7, "main", mut a2)?; false } catch { DiskFault.Corrupt => true, _ => ? }
+
+            // An all-zero delayed-allocation journal (with no objects) still recovers as bootstrap-only.
+            let dir3 = "/pub-zero-journal"
+            std.sys.Fs.create_dir(dir3)?
+            std.sys.Fs.write("$dir3/journal", Vec.filled(128, 0u8))?
+            let a3 = Cuts {}
+            initialize_atomic(dir3, 7, "main", mut a3)?
+            assert std.sys.Fs.exists("$dir3/HEAD")?
+        }
+    }
+}
+
+priv fn u64_le_vec(v: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    b.push_u64_le(v)
+    b.into_vec()
+}
+
+priv fn put_u64_le(mut buf: Vec<u8>, v: u64) {
+    let le = u64_le_vec(v)
+    for i in 0u64..8u64 { buf[i] = le[i] }
+}
+
+priv fn assert_init_rejects_journal(dir: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+    std.sys.Fs.create_dir(dir)?
+    let raw = std.slice.to_vec(bytes)
+    std.sys.Fs.write("$dir/journal", raw)?
+    let cuts = Cuts {}
+    let refused = try {
+        initialize_atomic(dir, 7, "main", mut cuts)?
+        false
+    } catch {
+        DiskFault.Corrupt => true
+        _ => ?
+    }
+    assert refused
+    assert !(std.sys.Fs.exists("$dir/HEAD")?)
+    assert std.sys.Fs.read("$dir/journal")? == raw
+    let leaf = std.path.file_name(dir) ?? ""
+    for entry in std.sys.Fs.list("/")? {
+        assert !(entry.name.starts_with("$leaf.init.") && entry.name.ends_with(".interrupted"))
+    }
+}
+
+priv fn assert_init_accepts_journal(dir: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+    std.sys.Fs.create_dir(dir)?
+    std.sys.Fs.write("$dir/journal", std.slice.to_vec(bytes))?
+    let cuts = Cuts {}
+    initialize_atomic(dir, 7, "main", mut cuts)?
+    assert std.sys.Fs.exists("$dir/HEAD")?
+}
+
+/// Skip `count` canonical `bind.Pack` LEB128 `u64` varints starting at `at`.
+priv fn skip_varints(bytes: [u8], mut at: u64, count: u64) {
+    for _ in 0u64..count {
+        while bytes[at] >= 128u8 { at += 1u64 }
+        at += 1u64
+    }
+}
+
+/// Return `(min_len, max_len)` of a canonical genesis `Frame` payload derived from a real genesis WAL.
+priv fn genesis_len_bounds(gwal: [u8]) -> (u64, u64) {
+    let head_at = 19u64
+    skip_varints(gwal, mut head_at, 4u64)
+    let gen_at = head_at
+    skip_varints(gwal, mut gen_at, 4u64)
+    let exact_at = gen_at + 1u64
+    let writer_at = exact_at
+    skip_varints(gwal, mut writer_at, 4u64)
+    let min_n = 11u64 + 4u64 + (gen_at - head_at) + 1u64 + (writer_at - exact_at) + 1u64 + 5u64
+    (min_n, min_n + 45u64)
+}
+
+/// `initialize_atomic` recovers every genuine truncated prefix of a genesis WAL frame,
+/// zero-padded genesis frames up to the bootstrap cap, and all-zero delayed-allocation files.
+test "initialize_atomic accepts valid truncated genesis and zero-filled journals" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            // Empty and all-zero delayed-allocation journals up to 4096 bytes.
+            for zlen in [0u64, 1u64, 2u64, 7u64, 8u64, 39u64, 40u64, 4096u64] {
+                assert_init_accepts_journal("/z-$zlen", Vec.filled(zlen, 0u8).view_of())?
+            }
+            // Every byte prefix of a real genesis frame (writer = 7, 1-byte varint).
+            let src = "/src-main"
+            let boot = Cuts {}
+            initialize(src, 7, "main", mut boot)?
+            let gwal = std.sys.Fs.read("$src/journal")?
+            let gn = std.bytes.load_u64_le(gwal.view_of(), 0)
+            let gview = gwal.view_of()
+            for k in 0u64..gwal.len() + 1u64 {
+                assert_init_accepts_journal("/pfx-$k", gview[0u64..k])?
+            }
+
+            // Complete genesis frame padded with zeros up to 4096 bytes.
+            let padded = gwal.clone()
+            while padded.len() < 4096u64 { padded.push(0u8) }
+            assert_init_accepts_journal("/pad-4096", padded.view_of())?
+
+            // Truncated genesis frames from different writer/branch values (including 10-byte u64.MAX writer).
+            let src_min = "/src-min"
+            initialize(src_min, 0u64, "", mut boot)?
+            let w_min = std.sys.Fs.read("$src_min/journal")?
+            let n_min = std.bytes.load_u64_le(w_min.view_of(), 0)
+            for k in [1u64, 2u64, 7u64, 8u64, 13u64, 19u64, 8u64 + n_min - 1u64, 8u64 + n_min, w_min.len() - 1u64, w_min.len()] {
+                assert_init_accepts_journal("/min-$k", w_min.view_of()[0u64..k])?
+            }
+
+            let src_max = "/src-max"
+            initialize(src_max, std.u64.MAX, "wide-writer", mut boot)?
+            let w_max = std.sys.Fs.read("$src_max/journal")?
+            let n_max = std.bytes.load_u64_le(w_max.view_of(), 0)
+            for k in [1u64, 2u64, 7u64, 8u64, 13u64, 19u64, 8u64 + n_max - 10u64, 8u64 + n_max - 1u64, 8u64 + n_max, w_max.len() - 1u64, w_max.len()] {
+                assert_init_accepts_journal("/max-$k", w_max.view_of()[0u64..k])?
+            }
+            let (min_n, max_n) = genesis_len_bounds(gview)
+            assert_init_accepts_journal("/p1-min", [min_n.to_u8()])?
+            assert_init_accepts_journal("/p1-max", [max_n.to_u8()])?
+            assert gn >= 80u64 && n_max > n_min && min_n > 2u64 && max_n < 255u64
+        }
+    }
+}
+
+/// `initialize_atomic` refuses incomplete journals whose bytes cannot prefix a valid genesis
+/// `Frame` envelope (including sub-40-byte garbage, bad length prefixes, malformed varints,
+/// non-genesis fields, and digest prefix mismatches) without moving or altering the directory.
+test "initialize_atomic rejects invalid or ambiguous incomplete journals" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let src = "/src-ref"
+            let boot = Cuts {}
+            initialize(src, 7, "main", mut boot)?
+            let gwal = std.sys.Fs.read("$src/journal")?
+            let gn = std.bytes.load_u64_le(gwal.view_of(), 0)
+            let payload_end = 8u64 + gn
+
+            // Locate field offsets inside `gwal`: 8 (len) + 5 (format) + 1 (serial) + 4 (prev) + 1 (expected) = 19 (scope).
+            let head_at = 19u64
+            skip_varints(gwal.view_of(), mut head_at, 4u64)
+            let gen_at = head_at
+            skip_varints(gwal.view_of(), mut gen_at, 4u64)
+            let exact_at = gen_at + 1u64
+            let writer_at = exact_at
+            skip_varints(gwal.view_of(), mut writer_at, 4u64)
+            let tail_at = writer_at + 1u64 // writer = 7 is 1 byte; 5 zero bytes follow.
+
+            // Also grab a real post-genesis frame (frame 2) to test truncated post-genesis bytes at offset 0.
+            let s = recover_tip(src)?
+            let .Ok(_) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+            s.publish(mut boot)?
+            let both = std.sys.Fs.read("$src/journal")?
+            let frame2 = std.slice.to_vec(both.view_of()[gwal.len()..both.len()])
+
+            // 1. Over-cap journals (all-zero and zero-padded genesis).
+            assert_init_rejects_journal("/r-z4097", Vec.filled(4097u64, 0u8).view_of())?
+            let pad_over = gwal.clone()
+            while pad_over.len() < 4097u64 { pad_over.push(0u8) }
+            assert_init_rejects_journal("/r-p4097", pad_over.view_of())?
+
+            // 2. Invalid 1..7-byte partial length prefixes (outside genesis payload bounds;
+            // only `[0u8]` bypasses the range check).
+            let (min_n, max_n) = genesis_len_bounds(gwal.view_of())
+            assert_init_rejects_journal("/r-p1-1", [1u8])?
+            assert_init_rejects_journal("/r-p1-2", [2u8])?
+            assert_init_rejects_journal("/r-p1-lo", [(min_n - 1u64).to_u8()])?
+            assert_init_rejects_journal("/r-p1-hi", [(max_n + 1u64).to_u8()])?
+            assert_init_rejects_journal("/r-p1-ff", [0xffu8])?
+            assert_init_rejects_journal("/r-p2-lo", [1u8, 0u8])?
+            assert_init_rejects_journal("/r-p2-hi", [0u8, 1u8])?
+            assert_init_rejects_journal("/r-p2-cap", [0xd9u8, 0x0fu8])?
+            assert_init_rejects_journal("/r-p3-hi", [0u8, 0u8, 1u8])?
+            assert_init_rejects_journal("/r-p4-ff", [0xffu8, 0xffu8, 0xffu8, 0xffu8])?
+            assert_init_rejects_journal("/r-p7-hi", [gwal[0], 0u8, 0u8, 0u8, 0u8, 0u8, 1u8])?
+            assert_init_rejects_journal("/r-ascii7", std.bytes.of_str("garbage").view_of())?
+
+            // 3. Full 8-byte (and < ENVELOPE_OVERHEAD) invalid length prefixes & arbitrary garbage.
+            let zero_len = u64_le_vec(0u64)
+            zero_len.push(1u8)
+            assert_init_rejects_journal("/r-len0", zero_len.view_of())?
+            assert_init_rejects_journal("/r-len1", u64_le_vec(1u64).view_of())?
+            assert_init_rejects_journal("/r-len50", u64_le_vec(50u64).view_of())?
+            assert_init_rejects_journal("/r-len256", u64_le_vec(256u64).view_of())?
+            assert_init_rejects_journal("/r-len4056", u64_le_vec(4056u64).view_of())?
+            assert_init_rejects_journal("/r-lenmax", u64_le_vec(MAX_FRAME).view_of())?
+            assert_init_rejects_journal("/r-lenu64", Vec.filled(8u64, 0xffu8).view_of())?
+            assert_init_rejects_journal("/r-ff39", Vec.filled(39u64, 0xffu8).view_of())?
+            assert_init_rejects_journal("/r-ascii26", std.bytes.of_str("not a valid journal record").view_of())?
+
+            // 4. Valid length prefix, invalid/non-genesis header or fixed payload bytes (both < 40 and >= 40 B).
+            let bad_fmt = gwal.clone()
+            bad_fmt[8] = bad_fmt[8] ^ 0x01u8
+            assert_init_rejects_journal("/r-fmt12", bad_fmt.view_of()[0u64..12u64])?
+            assert_init_rejects_journal("/r-fmt50", bad_fmt.view_of()[0u64..50u64])?
+
+            let bad_serial = gwal.clone()
+            bad_serial[13] = 2u8
+            assert_init_rejects_journal("/r-ser14", bad_serial.view_of()[0u64..14u64])?
+            assert_init_rejects_journal("/r-ser50", bad_serial.view_of()[0u64..50u64])?
+
+            let bad_prev = gwal.clone()
+            bad_prev[14] = 1u8
+            assert_init_rejects_journal("/r-prev15", bad_prev.view_of()[0u64..15u64])?
+
+            let bad_exp = gwal.clone()
+            bad_exp[18] = 1u8
+            assert_init_rejects_journal("/r-exp19", bad_exp.view_of()[0u64..19u64])?
+
+            let bad_head = gwal.clone()
+            bad_head[head_at] = bad_head[head_at] ^ 0x01u8
+            assert_init_rejects_journal("/r-head", bad_head.view_of()[0u64..head_at + 1u64])?
+
+            let bad_gen = gwal.clone()
+            bad_gen[gen_at] = 1u8
+            assert_init_rejects_journal("/r-gen", bad_gen.view_of()[0u64..gen_at + 1u64])?
+
+            let bad_exact = gwal.clone()
+            bad_exact[exact_at] = bad_exact[exact_at] ^ 0x01u8
+            assert_init_rejects_journal("/r-exact", bad_exact.view_of()[0u64..exact_at + 1u64])?
+
+            for off in 0u64..5u64 {
+                let bad_tail = gwal.clone()
+                bad_tail[tail_at + off] = 1u8
+                assert_init_rejects_journal("/r-tail-$off", bad_tail.view_of()[0u64..tail_at + off + 1u64])?
+            }
+
+            // 5. Non-canonical varints and declared-length mismatch inside `scope` and `writer`.
+            let overlong = gwal.clone()
+            overlong[19] = 0x80u8
+            overlong[20] = 0x00u8
+            assert_init_rejects_journal("/r-v-over", overlong.view_of()[0u64..21u64])?
+
+            let wide_bad = gwal.clone()
+            for i in 0u64..9u64 { wide_bad[19u64 + i] = 0x80u8 }
+            wide_bad[28] = 0x02u8
+            assert_init_rejects_journal("/r-v-10", wide_bad.view_of()[0u64..29u64])?
+
+            // Writer = 7 is 1 byte; bumping declared `n` by 1 requires a 2-byte writer.
+            let bad_n_hi = gwal.clone()
+            put_u64_le(mut bad_n_hi, gn + 1u64)
+            assert_init_rejects_journal("/r-nhi-w", bad_n_hi.view_of()[0u64..writer_at + 1u64])?
+            // Unterminated 2-byte writer continuation running into the 5-byte trailing zero slot.
+            let w_over = bad_n_hi.clone()
+            w_over[writer_at] = 0x80u8
+            w_over[writer_at + 1u64] = 0x80u8
+            assert_init_rejects_journal("/r-w-over", w_over.view_of()[0u64..writer_at + 2u64])?
+
+            // Declared `n` equal to exact minimum genesis payload cannot accommodate a 2-byte scope varint.
+            let tight = gwal.clone()
+            put_u64_le(mut tight, min_n)
+            tight[19] = 0x81u8
+            assert_init_rejects_journal("/r-tight", tight.view_of()[0u64..20u64])?
+
+            // 6. Complete payload, truncated inside the 32-byte digest with corrupted payload or digest.
+            let flip_scope = gwal.clone()
+            flip_scope[19] = flip_scope[19] ^ 0x01u8
+            assert_init_rejects_journal("/r-dig-s1", flip_scope.view_of()[0u64..payload_end + 1u64])?
+            assert_init_rejects_journal("/r-dig-s31", flip_scope.view_of()[0u64..gwal.len() - 1u64])?
+
+            let flip_tag = gwal.clone()
+            flip_tag[payload_end] = flip_tag[payload_end] ^ 0x80u8
+            assert_init_rejects_journal("/r-dig-t1", flip_tag.view_of()[0u64..payload_end + 1u64])?
+            assert_init_rejects_journal("/r-dig-t31", flip_tag.view_of()[0u64..gwal.len() - 1u64])?
+
+            // 7. Re-enveloped non-genesis frame with `serial == 1, end == 0, generation == 0` but non-zero `previous`.
+            let fence = Store.new(7, "main").fence()
+            let bogus = wal_frame(Frame {
+                format: WAL_FORMAT,
+                serial: 1u64,
+                previous: blood_core.digest("bogus", b"x"),
+                expected: .None,
+                fence,
+                writer: 7u64,
+                issued: 0u64,
+                start: 0u64,
+                end: 0u64,
+                directory: [],
+                added: [],
+            })
+            assert_init_rejects_journal("/r-bogus-full", bogus.view_of())?
+            assert_init_rejects_journal("/r-bogus-tr", bogus.view_of()[0u64..bogus.len() - 1u64])?
+
+            // 8. Complete genesis frame with trailing non-zero byte.
+            let trail = gwal.clone()
+            trail.push(0u8)
+            trail.push(1u8)
+            assert_init_rejects_journal("/r-trail", trail.view_of())?
+
+            // 9. Real post-genesis frame at offset 0, truncated at various offsets.
+            for k in [2u64, 8u64, 14u64, 40u64, frame2.len() - 1u64, frame2.len()] {
+                assert_init_rejects_journal("/r-f2-$k", frame2.view_of()[0u64..k])?
+            }
+        }
+    }
+}
+
+/// An initialization interrupted before the new store takes its name leaves no
+/// temp tree and puts a set-aside bootstrap directory back; a retry completes.
+test "an interrupted first open leaks no temp tree and keeps the bootstrap directory" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let seed = "/src-boot"
+            let seed_cut = Cuts {}
+            initialize(seed, 7, "main", mut seed_cut)?
+            let seed_byte = std.sys.Fs.read("$seed/journal")?[0]
+            assert seed_byte != 0u8
+            for stop in 1..18 {
+                let dir = "/s$stop"
+                std.sys.Fs.create_dir(dir)?
+                std.sys.Fs.write("$dir/journal", [seed_byte])?
+                let cut = Cuts { stop }
+                let _: Option<()> = try initialize_atomic(dir, 7, "main", mut cut)
+                let landed = std.sys.Fs.exists("$dir/HEAD")?
+                if !landed {
+                    let journal = std.sys.Fs.read("$dir/journal")?
+                    assert journal.len() == 1 && journal[0] == seed_byte
+                }
+                for entry in std.sys.Fs.list("/")? {
+                    if entry.name.starts_with("s$stop.init.") {
+                        assert entry.name == "s$stop.init.lock" || (landed && entry.name.ends_with(".interrupted"))
+                    }
+                }
+                let retry = Cuts {}
+                initialize_atomic(dir, 7, "main", mut retry)?
+                assert recover_tip(dir)?.owner().scope == branch_scope(7, "main")
+            }
+        }
+    }
+}
+
+/// Correctly addressed bytes that decode as no page pass every digest check.
+/// The audit must still decode the index trees, and every revision behind the
+/// head, not only the head's image.
+test "an audit decodes every index tree and every revision" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            initialize("/k2", 7, "main", mut cuts)?
+            let s = recover_tip("/k2")?
+            let .Ok(first) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+            let junk = s.store.pages.stage(std.bytes.of_str("not a page"))
+            let ix = s.store.pages.indexes(first)?
+            ix.names = junk
+            let indexes = s.store.pages.stage(blood_core.packed(ix))
+            let bad = blood_core.Snapshot { image: first.image, indexes, parents: .One(first.id()) }
+            s.store.versions.insert(bad.id(), bad)
+            s.store.select(bad)?
+            s.publish(mut cuts)?
+            let head = recover_tip("/k2")?
+            assert head.current() == bad
+            assert try { head.audit()?; false } catch { DiskFault.Corrupt => true, _ => ? }
+            s.checkout(first)?
+            s.publish(mut cuts)?
+            let behind = recover_tip("/k2")?
+            assert behind.current() == first
+            assert try { behind.audit()?; false } catch { DiskFault.Corrupt => true, _ => ? }
+        }
+    }
+}
+
+/// A writer prunes an emptied subtree to a zero root and drops its link. An
+/// empty directory page, an empty leaf, or a zero child link is therefore no
+/// tree any writer makes: the audit refuses each one as damage.
+test "an audit refuses an unpruned empty radix page or a zero link" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            for bad in 0..3 {
+                let dir = "/k2-$bad"
+                let cuts = Cuts {}
+                initialize(dir, 7, "main", mut cuts)?
+                let s = recover_tip(dir)?
+                let .Ok(first) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+                let none: Vec<Link> = []
+                let rows: Vec<Cell> = []
+                let root = if bad == 0 {
+                    s.store.pages.stage(blood_core.packed(none))
+                } else if bad == 1 {
+                    let zero: Vec<Link> = [Link { slot: 0, address: blood_core.ContentDigest.zero() }]
+                    s.store.pages.stage(blood_core.packed(zero))
+                } else {
+                    let leaf = s.store.pages.stage(blood_core.packed(rows))
+                    let lower: Vec<Link> = [Link { slot: 0, address: leaf }]
+                    let mid = s.store.pages.stage(blood_core.packed(lower))
+                    let upper: Vec<Link> = [Link { slot: 0, address: mid }]
+                    s.store.pages.stage(blood_core.packed(upper))
+                }
+                let ix = s.store.pages.indexes(first)?
+                ix.references = root
+                let indexes = s.store.pages.stage(blood_core.packed(ix))
+                let damaged_tip = blood_core.Snapshot { image: first.image, indexes, parents: .One(first.id()) }
+                s.store.versions.insert(damaged_tip.id(), damaged_tip)
+                s.store.select(damaged_tip)?
+                s.publish(mut cuts)?
+                let head = recover_tip(dir)?
+                assert head.current() == damaged_tip
+                assert try { head.audit()?; false } catch { DiskFault.Corrupt => true, _ => ? }
+            }
+        }
+    }
+}
+
+test "scrub_map refuses Definitions without paired bindings instead of indexing empty meta" {
+    let f = Forest.new()
+    let seen = Set.new<ScrubKey>()
+    let refused = try {
+        scrub_map(f, blood_core.ContentDigest.zero(), .None, .Definitions, 0, 0, mut seen)?
+        false
+    } catch {
+        Demand { damaged: true, .. } => true
+        _ => ?
+    }
+    assert refused
+}
+
+test "backing_bytes rejects count past staged length as Corrupt" {
+    let f = Forest.new()
+    let seal = blood_core.digest("k2.test.seal", b"bounds")
+    assert backing_bytes(f, 0, seal)?.len() == 72
+    assert try { let _ = backing_bytes(f, 1, seal)?; false } catch { DiskFault.Corrupt => true, _ => ? }
+    let _ = f.stage([1u8, 2u8, 3u8])
+    assert backing_bytes(f, 1, seal)?.len() == 83
+    assert try { let _ = backing_bytes(f, 2, seal)?; false } catch { DiskFault.Corrupt => true, _ => ? }
+    assert try { let _ = backing_bytes(f, std.u64.MAX, seal)?; false } catch { DiskFault.Corrupt => true, _ => ? }
+}
+
+test "restore_archive rejects zero-count base archive as Corrupt" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let store = Store.new(7, "main")
+            let zero = blood_core.ContentDigest.zero()
+            let base = Base {
+                format: BASE_FORMAT,
+                serial: 1,
+                fence: store.fence(),
+                writer: 7,
+                issued: 0,
+                count: 0,
+                tip: genesis(),
+                last: genesis(),
+                objects: IndexTree {},
+                history: IndexTree {},
+                tickets: Locator { address: zero, at: 0, len: 0 },
+            }
+            let fd = std.sys.Fs.open("/empty.objects", .ReadWriteCreateNoFollow)?
+            defer std.sys.close_quiet(move fd)
+            let ledger = std.bytes.Bytes.new()
+            let reads = Reads {}
+            assert try {
+                restore_archive(fd, base, mut store, mut ledger, mut reads)?
+                false
+            } catch {
+                DiskFault.Corrupt => true
+                _ => ?
+            }
+            let non_zero = move base
+            non_zero.count = 1
+            assert try {
+                restore_archive(fd, non_zero, mut store, mut ledger, mut reads)?
+                false
+            } catch {
+                DiskFault.Corrupt => true
+                _ => ?
+            }
+            assert store.versions.len() == 1 && ledger.len() == 0
+        }
+    }
+}

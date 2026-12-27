@@ -1,0 +1,576 @@
+/// Unit and filesystem layout tests for musl C header and linker sysroot discovery.
+namespace blood.drive_core
+
+priv fn musl_test_write_bytes(path: str, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    ensure_parent_dir(path)?
+    std.os.replace_file(path, bytes, .RenameOnly)?
+}
+
+priv fn musl_test_write_text(path: str, text: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let bytes = std.bytes.of_str(text)
+    musl_test_write_bytes(path, bytes.view_of())?
+}
+
+/// Minimal valid 64-byte little-endian ELF64 header with the requested `e_type` and `e_machine`.
+priv fn musl_test_elf64_bytes(e_type: u16, e_machine: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte(0x7f); out.push_byte('E'); out.push_byte('L'); out.push_byte('F')
+    out.push_byte(binfmt.ELF_CLASS64)
+    out.push_byte(binfmt.ELF_DATA_2LSB)
+    out.push_byte(binfmt.ELF_VERSION_CURRENT)
+    out.push_byte(0)
+    out.push_u64_le(0)
+    out.push_u16_le(e_type)
+    out.push_u16_le(e_machine)
+    out.push_u32_le(1)
+    for _ in 0..5 { out.push_u64_le(0) }
+    out
+}
+
+priv fn musl_test_push_ar_member(mut out: std.bytes.Bytes, payload: [u8]) {
+    // 60-byte GNU `ar` header: name(16) mtime(12) uid(6) gid(6) mode(8) size(10) magic(2).
+    out.push_str("obj.o/          ")
+    out.push_str("0           ")
+    out.push_str("0     ")
+    out.push_str("0     ")
+    out.push_str("100644  ")
+    let sz = "${payload.len()}"
+    out.push_str(sz)
+    for _ in sz.len()..10 { out.push_byte(' ') }
+    out.push_byte(96)
+    out.push_byte(10)
+    out.push_bytes(payload)
+    if (payload.len() & 1) == 1 { out.push_byte(10) }
+}
+
+/// Standard `ar` archive (`!<arch>\n`) containing a single `obj.o` member of `payload` bytes.
+priv fn musl_test_ar_bytes(payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(8 + 60 + payload.len() + 1)
+    out.push_str("!<arch>\n")
+    musl_test_push_ar_member(mut out, payload)
+    out
+}
+
+priv fn musl_test_seed_headers(inc_dir: str) needs { std.os.Libc } fails { std.os.Errno } {
+    musl_test_write_text("$inc_dir/features.h", "#ifndef _FEATURES_H\n#define _FEATURES_H\n#endif\n")?
+    musl_test_write_text("$inc_dir/stdlib.h", "#include <features.h>\n#include <bits/alltypes.h>\nlong strtol(const char *, char **, int);\n")?
+    musl_test_write_text("$inc_dir/bits/alltypes.h", "typedef unsigned long size_t;\n")?
+}
+
+priv fn musl_test_seed_glibc_headers(inc_dir: str) needs { std.os.Libc } fails { std.os.Errno } {
+    musl_test_write_text("$inc_dir/features.h", "#define __GLIBC__ 2\n#define __GLIBC_MINOR__ 41\n")?
+    musl_test_write_text("$inc_dir/stdlib.h", "#include <features.h>\nlong __isoc23_strtol(const char *, char **, int);\n")?
+    musl_test_write_text("$inc_dir/bits/types.h", "typedef unsigned long __size_t;\n")?
+    musl_test_write_text("$inc_dir/gnu/stubs.h", "/* glibc stubs */\n")?
+}
+
+priv fn musl_test_seed_loader(path: str, e_machine: u16) needs { std.os.Libc } fails { std.os.Errno } {
+    let elf = musl_test_elf64_bytes(binfmt.ET_DYN, e_machine)
+    musl_test_write_bytes(path, elf.view_of())?
+}
+
+priv fn musl_test_seed_libs(lib_dir: str, e_machine: u16) needs { std.os.Libc } fails { std.os.Errno } {
+    let rel = musl_test_elf64_bytes(binfmt.ET_REL, e_machine)
+    for f in ["crt1.o", "crti.o", "crtn.o"] {
+        musl_test_write_bytes("$lib_dir/$f", rel.view_of())?
+    }
+    let libc_ar = musl_test_ar_bytes(rel.view_of())
+    musl_test_write_bytes("$lib_dir/libc.a", libc_ar.view_of())?
+    // Real musl ships `libm.a` as an empty 8-byte `!<arch>\n` stub archive.
+    musl_test_write_text("$lib_dir/libm.a", "!<arch>\n")?
+}
+
+priv fn musl_test_compile_flags(t: Target, q: MuslSysrootQuery) -> Option<Vec<str>> needs { std.os.Libc } {
+    let .Some(layout) = musl_resolve_layout_with(t, q) else { return .None }
+    musl_c_compile_flags_for_layout(layout)
+}
+
+priv fn musl_test_canon_dir(path: str) -> str needs { std.os.Libc, std.test.Asserts } {
+    let .Some(r) = musl_resolve_dir(path) else {
+        assert false
+        return path.clone()
+    }
+    r
+}
+
+priv fn musl_test_link_expected(root: str, lib_rel: str, scope: MuslSysrootScope) -> Vec<str> {
+    let style = host_path_style()
+    let lib_dir = join_root_rel_for(root, lib_rel, style)
+    let b_dir = musl_dir_with_trailing_sep(lib_dir, style)
+    let out: Vec<str> = ["-static", "-B$b_dir", "-L$lib_dir"]
+    if scope is .Explicit {
+        out.push("--sysroot=$root")
+        out.push("--gcc-toolchain=/usr")
+    }
+    out
+}
+
+priv fn musl_test_relative_from_cwd(abs_target: str) -> Option<str> needs { std.os.Libc } {
+    if !(host_path_style() is .Posix) || !abs_target.starts_with("/") { return .None }
+    let .Some(cwd) = (try { provide { std.sys.FsSys } { std.sys.cwd()? } }).ok() else { return .None }
+    let depth: u64 = 0
+    for seg in cwd.split("/") {
+        if seg != "" { depth += 1 }
+    }
+    let rel = ""
+    for _ in 0..depth { rel = "${rel}../" }
+    .Some("$rel${abs_target[1..abs_target.len()]}")
+}
+
+test "musl_trim_sysroot_for preserves POSIX literal backslashes and Windows drive/UNC/verbatim roots" {
+    assert musl_trim_sysroot_for("", .Posix) == ""
+    assert musl_trim_sysroot_for("   ", .Posix) == ""
+    assert musl_trim_sysroot_for("/", .Posix) == "/"
+    assert musl_trim_sysroot_for("///", .Posix) == "/"
+    assert musl_trim_sysroot_for("  /opt/musl-sysroot/  ", .Posix) == "/opt/musl-sysroot"
+    assert musl_trim_sysroot_for("/opt/musl///", .Posix) == "/opt/musl"
+    assert musl_trim_sysroot_for("/opt/lit\\slash/", .Posix) == "/opt/lit\\slash"
+
+    assert musl_trim_sysroot_for("C:\\", .Windows) == "C:\\"
+    assert musl_trim_sysroot_for("C:/", .Windows) == "C:/"
+    assert musl_trim_sysroot_for("  C:\\musl\\sysroot\\\\  ", .Windows) == "C:\\musl\\sysroot"
+    assert musl_trim_sysroot_for("C:/musl/sysroot///", .Windows) == "C:/musl/sysroot"
+    assert musl_trim_sysroot_for("\\\\srv\\share\\", .Windows) == "\\\\srv\\share\\"
+    assert musl_trim_sysroot_for("\\\\?\\C:\\", .Windows) == "\\\\?\\C:\\"
+
+    assert musl_dir_with_trailing_sep("/opt/musl/lib", .Posix) == "/opt/musl/lib/"
+    assert musl_dir_with_trailing_sep("/opt/musl/lib/", .Posix) == "/opt/musl/lib/"
+    assert musl_dir_with_trailing_sep("C:\\musl\\lib", .Windows) == "C:\\musl\\lib/"
+    assert musl_dir_with_trailing_sep("\\\\?\\C:\\musl\\lib", .Windows) == "\\\\?\\C:\\musl\\lib\\"
+    assert musl_dir_with_trailing_sep("\\\\?\\C:\\musl\\lib\\", .Windows) == "\\\\?\\C:\\musl\\lib\\"
+}
+
+test "musl layout resolver correlates headers and libs, verifies flat arch, and rejects mixed-libc or bad kinds" {
+    provide { std.os.Libc } {
+        let style = host_path_style()
+        let raw_dir = scratch_work_dir("musl-layout-unit")?
+        defer { std.os.remove_all(raw_dir) ?? () }
+        let dir = musl_test_canon_dir(raw_dir)
+
+        // 1. Glibc-only host fails closed (never falls back to /usr/include).
+        let glibc_host_raw = "$dir/glibc-host"
+        musl_test_seed_glibc_headers("$glibc_host_raw/usr/include")?
+        let glibc_host = musl_test_canon_dir(glibc_host_raw)
+        assert musl_test_compile_flags(LINUX_X64_MUSL, MuslSysrootQuery { host_root: glibc_host.clone() }) is .None
+        assert musl_test_compile_flags(LINUX_ARM64_MUSL, MuslSysrootQuery { host_root: glibc_host.clone() }) is .None
+        assert try {
+            let _ = musl_link_args_with(LINUX_X64_MUSL, .Executable, MuslSysrootQuery { host_root: glibc_host })?
+            false
+        } catch { LinkFault.Cc { .. } => true, _ => ? }
+
+        // 2. Host glibc + musl runtime loader only (e.g. Arch/Debian `musl` without `musl-dev`):
+        //    must NEVER select glibc `/usr/lib` even when `/lib/ld-musl-x86_64.so.1` exists.
+        let arch_glibc_raw = "$dir/arch-glibc-host"
+        musl_test_seed_glibc_headers("$arch_glibc_raw/usr/include")?
+        musl_test_seed_loader("$arch_glibc_raw/lib/ld-musl-x86_64.so.1", binfmt.EM_X86_64)?
+        musl_test_seed_libs("$arch_glibc_raw/usr/lib", binfmt.EM_X86_64)?
+        assert musl_resolve_layout_with(LINUX_X64_MUSL, MuslSysrootQuery { host_root: arch_glibc_raw }) is .None
+
+        // 2b. Mixed glibc/musl overlay header trees (both unqualified `gnu/stubs.h`/`bits/types.h`
+        //     and Debian-style multiarch top-level `gnu-versions.h`) MUST be rejected.
+        let overlay_raw = "$dir/glibc-musl-overlay"
+        musl_test_seed_headers("$overlay_raw/usr/include/x86_64-linux-musl")?
+        musl_test_seed_glibc_headers("$overlay_raw/usr/include/x86_64-linux-musl")?
+        assert musl_resolve_layout_with(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: overlay_raw }) is .None
+
+        let deb_overlay_raw = "$dir/debian-glibc-overlay"
+        musl_test_seed_headers("$deb_overlay_raw/usr/include")?
+        musl_test_write_text("$deb_overlay_raw/usr/include/gnu-versions.h", "#define _GNU_GETOPT_INTERFACE_VERSION 2\n")?
+        musl_test_seed_loader("$deb_overlay_raw/usr/lib/ld-musl-x86_64.so.1", binfmt.EM_X86_64)?
+        assert musl_resolve_layout_with(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: deb_overlay_raw }) is .None
+
+        // 3. Debian / Ubuntu `musl-dev` host layout alongside glibc `/usr/include`.
+        let deb_raw = "$dir/debian-host"
+        musl_test_seed_glibc_headers("$deb_raw/usr/include")?
+        musl_test_seed_headers("$deb_raw/usr/include/x86_64-linux-musl")?
+        musl_test_seed_libs("$deb_raw/usr/lib/x86_64-linux-musl", binfmt.EM_X86_64)?
+        musl_test_seed_headers("$deb_raw/usr/include/aarch64-linux-musl")?
+        musl_test_seed_libs("$deb_raw/usr/lib/aarch64-linux-musl", binfmt.EM_AARCH64)?
+        let deb_host = musl_test_canon_dir(deb_raw)
+        assert (musl_test_compile_flags(LINUX_X64_MUSL, MuslSysrootQuery { host_root: deb_host.clone() }) ?? [])
+            == ["-nostdlibinc", "-isystem", join_root_rel_for(deb_host, "usr/include/x86_64-linux-musl", style)]
+        assert (musl_test_compile_flags(LINUX_ARM64_MUSL, MuslSysrootQuery { host_root: deb_host.clone() }) ?? [])
+            == ["-nostdlibinc", "-isystem", join_root_rel_for(deb_host, "usr/include/aarch64-linux-musl", style)]
+        assert musl_link_args_with(LINUX_X64_MUSL, .Executable, MuslSysrootQuery { host_root: deb_host.clone() })?
+            == musl_test_link_expected(deb_host, "usr/lib/x86_64-linux-musl", .Host)
+        assert musl_link_args_with(LINUX_ARM64_MUSL, .Executable, MuslSysrootQuery { host_root: deb_host.clone() })?
+            == musl_test_link_expected(deb_host, "usr/lib/aarch64-linux-musl", .Host)
+
+        // 4. Native Alpine / Void-musl host layout (usrmerged `/usr/lib/ld-musl-*` with real ELF64
+        //    headers, rejecting wrong target arch).
+        let alpine_raw = "$dir/alpine-host"
+        musl_test_seed_loader("$alpine_raw/usr/lib/ld-musl-x86_64.so.1", binfmt.EM_X86_64)?
+        musl_test_seed_headers("$alpine_raw/usr/include")?
+        musl_test_seed_libs("$alpine_raw/usr/lib", binfmt.EM_X86_64)?
+        let alpine_host = musl_test_canon_dir(alpine_raw)
+        assert (musl_test_compile_flags(LINUX_X64_MUSL, MuslSysrootQuery { host_root: alpine_host.clone() }) ?? [])
+            == ["-nostdlibinc", "-isystem", join_root_rel_for(alpine_host, "usr/include", style)]
+        assert musl_link_args_with(LINUX_X64_MUSL, .Executable, MuslSysrootQuery { host_root: alpine_host.clone() })?
+            == musl_test_link_expected(alpine_host, "usr/lib", .Host)
+        assert musl_resolve_layout_with(LINUX_ARM64_MUSL, MuslSysrootQuery { host_root: alpine_host }) is .None
+
+        // 4a. Complete flat `/usr` native layout takes precedence over a stray partial (headers-only)
+        //     multiarch `usr/include/<arch>-linux-musl` directory so pure-Blood links stay working.
+        let stray_multi_raw = "$dir/alpine-with-stray-multi"
+        musl_test_seed_headers("$stray_multi_raw/usr/include/x86_64-linux-musl")?
+        musl_test_seed_loader("$stray_multi_raw/usr/lib/ld-musl-x86_64.so.1", binfmt.EM_X86_64)?
+        musl_test_seed_headers("$stray_multi_raw/usr/include")?
+        musl_test_seed_libs("$stray_multi_raw/usr/lib", binfmt.EM_X86_64)?
+        let stray_multi = musl_test_canon_dir(stray_multi_raw)
+        assert (musl_test_compile_flags(LINUX_X64_MUSL, MuslSysrootQuery { host_root: stray_multi.clone() }) ?? [])
+            == ["-nostdlibinc", "-isystem", join_root_rel_for(stray_multi, "usr/include", style)]
+        assert musl_link_args_with(LINUX_X64_MUSL, .Executable, MuslSysrootQuery { host_root: stray_multi.clone() })?
+            == musl_test_link_expected(stray_multi, "usr/lib", .Host)
+
+        // 4b. Mixed-arch flat `/usr` conflict: x86-64 `usr/include` + `usr/lib` plus AArch64 `lib`
+        //     (or an AArch64 loader) MUST NOT pair x86-64 `usr/include` with AArch64 libs!
+        let mixed_flat_raw = "$dir/mixed-flat-usr"
+        musl_test_seed_headers("$mixed_flat_raw/usr/include")?
+        musl_test_seed_libs("$mixed_flat_raw/usr/lib", binfmt.EM_X86_64)?
+        musl_test_seed_libs("$mixed_flat_raw/lib", binfmt.EM_AARCH64)?
+        assert musl_resolve_layout_with(LINUX_ARM64_MUSL, MuslSysrootQuery { sysroot: mixed_flat_raw.clone() }) is .None
+        assert musl_resolve_layout_with(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: mixed_flat_raw }) is .None
+
+        let dual_loader_raw = "$dir/dual-loader-flat"
+        musl_test_seed_headers("$dual_loader_raw/usr/include")?
+        musl_test_seed_loader("$dual_loader_raw/usr/lib/ld-musl-x86_64.so.1", binfmt.EM_X86_64)?
+        musl_test_seed_loader("$dual_loader_raw/lib/ld-musl-aarch64.so.1", binfmt.EM_AARCH64)?
+        assert musl_resolve_layout_with(LINUX_ARM64_MUSL, MuslSysrootQuery { sysroot: dual_loader_raw.clone() }) is .None
+        assert musl_resolve_layout_with(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: dual_loader_raw }) is .None
+
+        // 5. Unpacked multiarch `musl-dev` in `BLOOD_MUSL_SYSROOT` (UAPI dir vs competing features.h
+        //    vs wrong-kind `linux` regular file, and scoped `trusted_confinement_dirs`).
+        let unpacked_raw = "$dir/unpacked-x64"
+        musl_test_seed_headers("$unpacked_raw/usr/include/x86_64-linux-musl")?
+        musl_test_seed_libs("$unpacked_raw/usr/lib/x86_64-linux-musl", binfmt.EM_X86_64)?
+        let unpacked_x64 = musl_test_canon_dir(unpacked_raw)
+        let unpacked_inc = join_root_rel_for(unpacked_x64, "usr/include/x86_64-linux-musl", style)
+        assert (musl_test_compile_flags(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: " $unpacked_x64/ " }) ?? [])
+            == ["-nostdlibinc", "-isystem", unpacked_inc.clone()]
+        assert musl_resolve_layout_with(LINUX_ARM64_MUSL, MuslSysrootQuery { sysroot: unpacked_x64.clone() }) is .None
+
+        // Wrong kind: `usr/include/linux` as a regular file must NOT be appended as a UAPI dir.
+        musl_test_write_text("$unpacked_x64/usr/include/linux", "not a dir")?
+        assert (musl_test_compile_flags(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: unpacked_x64.clone() }) ?? [])
+            == ["-nostdlibinc", "-isystem", unpacked_inc.clone()]
+        std.os.remove_all("$unpacked_x64/usr/include/linux")?
+
+        musl_test_write_text("$unpacked_x64/usr/include/linux/limits.h", "#define PATH_MAX 4096\n")?
+        let uapi_root = join_root_rel_for(unpacked_x64, "usr/include", style)
+        assert (musl_test_compile_flags(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: unpacked_x64.clone() }) ?? [])
+            == ["-nostdlibinc", "-isystem", unpacked_inc.clone(), "-isystem", uapi_root.clone()]
+        // Confinement trusts `usr/include/x86_64-linux-musl` + `usr/include/linux`, NEVER whole `usr/include`.
+        let .Some(uapi_layout) = musl_resolve_layout_with(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: unpacked_x64.clone() }) else {
+            assert false; return
+        }
+        let conf_dirs = uapi_layout.trusted_confinement_dirs()
+        assert conf_dirs == [unpacked_inc.clone(), join_root_rel_for(uapi_root, "linux", style)]
+
+        // Competing glibc `features.h` in `$sysroot/usr/include` suppresses UAPI append.
+        musl_test_seed_glibc_headers("$unpacked_x64/usr/include")?
+        assert (musl_test_compile_flags(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: unpacked_x64.clone() }) ?? [])
+            == ["-nostdlibinc", "-isystem", unpacked_inc.clone()]
+
+        // 6. Prefix-multiarch (`$root/include/<arch>-linux-musl` + `$root/lib/<arch>-linux-musl`):
+        //    both C headers and linker args resolve to the correlated prefix-multiarch layout.
+        let pfx_multi_raw = "$dir/prefix-multi"
+        musl_test_seed_headers("$pfx_multi_raw/include/aarch64-linux-musl")?
+        musl_test_seed_libs("$pfx_multi_raw/lib/aarch64-linux-musl", binfmt.EM_AARCH64)?
+        let pfx_multi = musl_test_canon_dir(pfx_multi_raw)
+        assert (musl_test_compile_flags(LINUX_ARM64_MUSL, MuslSysrootQuery { sysroot: pfx_multi.clone() }) ?? [])
+            == ["-nostdlibinc", "-isystem", join_root_rel_for(pfx_multi, "include/aarch64-linux-musl", style)]
+        assert musl_link_args_with(LINUX_ARM64_MUSL, .Executable, MuslSysrootQuery { sysroot: pfx_multi.clone() })?
+            == musl_test_link_expected(pfx_multi, "lib/aarch64-linux-musl", .Explicit)
+        assert musl_resolve_layout_with(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: pfx_multi }) is .None
+
+        // 7. Flat prefix without target-arch evidence MUST be rejected for BOTH arches.
+        let unverified_pfx = "$dir/prefix-unverified"
+        musl_test_seed_headers("$unverified_pfx/include")?
+        assert musl_test_compile_flags(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: unverified_pfx.clone() }) is .None
+        assert musl_test_compile_flags(LINUX_ARM64_MUSL, MuslSysrootQuery { sysroot: unverified_pfx }) is .None
+
+        // 8. Arch-verified flat prefix (`$root/include` + x86_64 `$root/lib`): accepted for x86_64,
+        //    rejected for aarch64 (wrong arch!), and NEVER falls through to `$root/usr/lib`.
+        let verified_raw = "$dir/prefix-x64"
+        musl_test_seed_headers("$verified_raw/include")?
+        musl_test_seed_libs("$verified_raw/lib", binfmt.EM_X86_64)?
+        // Seed unrelated glibc-like archives in `$root/usr/lib` to prove `$root/lib` is bound.
+        musl_test_seed_libs("$verified_raw/usr/lib", binfmt.EM_X86_64)?
+        let verified_pfx = musl_test_canon_dir(verified_raw)
+        assert (musl_test_compile_flags(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: verified_pfx.clone() }) ?? [])
+            == ["-nostdlibinc", "-isystem", join_root_rel_for(verified_pfx, "include", style)]
+        assert musl_link_args_with(LINUX_X64_MUSL, .Executable, MuslSysrootQuery { sysroot: verified_pfx.clone() })?
+            == musl_test_link_expected(verified_pfx, "lib", .Explicit)
+        assert musl_test_compile_flags(LINUX_ARM64_MUSL, MuslSysrootQuery { sysroot: verified_pfx.clone() }) is .None
+        assert try {
+            let _ = musl_link_args_with(LINUX_ARM64_MUSL, .Executable, MuslSysrootQuery { sysroot: verified_pfx.clone() })?
+            false
+        } catch { LinkFault.Cc { .. } => true, _ => ? }
+
+        // 9. Mixed-libc / incomplete prefix: `$root/include` musl headers + `$root/usr/lib`
+        //    archives with incomplete or missing `$root/lib` MUST fail closed on link.
+        let incomplete_raw = "$dir/prefix-incomplete"
+        musl_test_seed_headers("$incomplete_raw/include")?
+        musl_test_seed_libs("$incomplete_raw/usr/lib", binfmt.EM_X86_64)?
+        let incomplete_pfx = musl_test_canon_dir(incomplete_raw)
+        assert musl_resolve_layout_with(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: incomplete_pfx.clone() }) is .None
+        // Even with a loader in `$root/lib` (headers valid for compile), link MUST reject the
+        // incomplete `$root/lib` rather than falling through to `$root/usr/lib`!
+        musl_test_seed_loader("$incomplete_pfx/lib/ld-musl-x86_64.so.1", binfmt.EM_X86_64)?
+        assert (musl_test_compile_flags(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: incomplete_pfx.clone() }) ?? [])
+            == ["-nostdlibinc", "-isystem", join_root_rel_for(incomplete_pfx, "include", style)]
+        assert try {
+            let _ = musl_link_args_with(LINUX_X64_MUSL, .Executable, MuslSysrootQuery { sysroot: incomplete_pfx })?
+            false
+        } catch { LinkFault.Cc { .. } => true, _ => ? }
+
+        // 10. Wrong-kind and dangling symlinks fail closed; valid symlinks are followed; trailing
+        //     spaces in canonical filesystem names are preserved (never stripped post-resolve).
+        let wrong_kind = "$dir/wrong-kind"
+        std.os.mkdir_all("$wrong_kind/usr/include/x86_64-linux-musl/stdlib.h")?
+        std.os.mkdir_all("$wrong_kind/usr/include/x86_64-linux-musl/bits/alltypes.h")?
+        assert musl_resolve_layout_with(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: wrong_kind }) is .None
+
+        let file_root = "$dir/not-a-dir"
+        musl_test_write_text(file_root, "regular file")?
+        assert musl_resolve_dir(file_root) is .None
+        assert musl_resolve_dir("$dir/does-not-exist") is .None
+        assert musl_resolve_layout_with(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: "$dir/does-not-exist" }) is .None
+
+        if style is .Posix {
+            let dangling_sr = "$dir/dangling-sr"
+            std.os.mkdir_all("$dangling_sr/usr/include/x86_64-linux-musl/bits")?
+            provide { std.sys.SystemFs } {
+                std.sys.Fs.symlink("$dangling_sr/no-such-stdlib.h", "$dangling_sr/usr/include/x86_64-linux-musl/stdlib.h")?
+                std.sys.Fs.symlink("$dangling_sr/no-such-alltypes.h", "$dangling_sr/usr/include/x86_64-linux-musl/bits/alltypes.h")?
+                std.sys.Fs.symlink("$dangling_sr/no-such-root", "$dir/dangling-root")?
+            }
+            assert musl_resolve_layout_with(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: dangling_sr }) is .None
+            assert musl_resolve_layout_with(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: "$dir/dangling-root" }) is .None
+
+            // Valid symlinked loader (`usr/lib/ld-musl-x86_64.so.1 -> libc.so`) is followed.
+            let sym_alpine_raw = "$dir/sym-alpine"
+            musl_test_seed_headers("$sym_alpine_raw/usr/include")?
+            musl_test_seed_loader("$sym_alpine_raw/usr/lib/libc.so", binfmt.EM_X86_64)?
+            provide { std.sys.SystemFs } {
+                std.sys.Fs.symlink("libc.so", "$sym_alpine_raw/usr/lib/ld-musl-x86_64.so.1")?
+            }
+            let sym_alpine = musl_test_canon_dir(sym_alpine_raw)
+            assert (musl_test_compile_flags(LINUX_X64_MUSL, MuslSysrootQuery { host_root: sym_alpine.clone() }) ?? [])
+                == ["-nostdlibinc", "-isystem", join_root_rel_for(sym_alpine, "usr/include", style)]
+            assert musl_resolve_layout_with(LINUX_ARM64_MUSL, MuslSysrootQuery { host_root: sym_alpine }) is .None
+
+            // Symlink and direct trailing-slash spelling (`sdk /`) targeting a directory with a
+            // trailing space (`sdk `) must both preserve `sdk `, never collapsing to sibling `sdk`.
+            let spaced_real = "$dir/sdk "
+            let sibling_plain = "$dir/sdk"
+            musl_test_seed_headers("$spaced_real/usr/include/x86_64-linux-musl")?
+            musl_test_seed_headers("$sibling_plain/usr/include/x86_64-linux-musl")?
+            let sym_to_spaced = "$dir/link-to-spaced"
+            provide { std.sys.SystemFs } { std.sys.Fs.symlink(spaced_real, sym_to_spaced)? }
+            assert musl_resolve_dir(sym_to_spaced) == .Some(spaced_real.clone())
+            assert (musl_test_compile_flags(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: "$spaced_real/" }) ?? [])
+                == ["-nostdlibinc", "-isystem", join_root_rel_for(spaced_real, "usr/include/x86_64-linux-musl", style)]
+
+            // UAPI symlink escape (`usr/include/linux -> .` or `usr/include/asm -> secret`) MUST
+            // NOT expand `trusted_confinement_dirs()` to whole `usr/include` or external dirs.
+            let uapi_esc_raw = "$dir/uapi-symlink-escape"
+            let secret_dir = "$dir/secret-outside"
+            std.os.mkdir_all(secret_dir)?
+            musl_test_seed_headers("$uapi_esc_raw/usr/include/x86_64-linux-musl")?
+            provide { std.sys.SystemFs } {
+                std.sys.Fs.symlink(".", "$uapi_esc_raw/usr/include/linux")?
+                std.sys.Fs.symlink(secret_dir, "$uapi_esc_raw/usr/include/asm")?
+            }
+            let uapi_esc = musl_test_canon_dir(uapi_esc_raw)
+            let .Some(esc_layout) = musl_resolve_layout_with(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: uapi_esc.clone() }) else {
+                assert false; return
+            }
+            assert esc_layout.trusted_confinement_dirs()
+                == [join_root_rel_for(uapi_esc, "usr/include/x86_64-linux-musl", style)]
+
+            // Conflicting canonical multiarch symlinks (`x86_64-linux-musl -> aarch64-linux-musl`
+            // and `-> x86_64-linux-gnu`) MUST be rejected before compilation and confinement.
+            let cross_sym_sr = "$dir/cross-arch-symlink"
+            musl_test_seed_headers("$cross_sym_sr/usr/include/aarch64-linux-musl")?
+            provide { std.sys.SystemFs } {
+                std.sys.Fs.symlink("aarch64-linux-musl", "$cross_sym_sr/usr/include/x86_64-linux-musl")?
+            }
+            assert musl_resolve_layout_with(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: cross_sym_sr.clone() }) is .None
+            assert musl_resolve_layout_with(LINUX_ARM64_MUSL, MuslSysrootQuery { sysroot: cross_sym_sr }) is .Some(_)
+
+            let gnu_sym_sr = "$dir/gnu-dir-symlink"
+            musl_test_seed_headers("$gnu_sym_sr/usr/include/x86_64-linux-gnu")?
+            provide { std.sys.SystemFs } {
+                std.sys.Fs.symlink("x86_64-linux-gnu", "$gnu_sym_sr/usr/include/x86_64-linux-musl")?
+            }
+            assert musl_resolve_layout_with(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: gnu_sym_sr }) is .None
+
+            // Escaping symlinks to wrong-arch or ABI-incompatible sysroots ending in standard
+            // suffixes (`usr/include`, `sysroot/usr/include`, `sys-root/usr/lib`, and
+            // `x86_64-linux-muslx32`) MUST all be rejected.
+            let bad_inc_targets = [
+                "$dir/ext-arm/aarch64-linux-musl/usr/include",
+                "$dir/ext-arm/aarch64-linux-musl-cross/sysroot/usr/include",
+                "$dir/ext-x32/usr/include/x86_64-linux-muslx32",
+            ]
+            for idx in 0..bad_inc_targets.len() {
+                let bad_target = bad_inc_targets[idx]
+                musl_test_seed_headers(bad_target)?
+                let sr_bad = "$dir/sym-bad-inc-$idx"
+                std.os.mkdir_all("$sr_bad/usr/include")?
+                provide { std.sys.SystemFs } {
+                    std.sys.Fs.symlink(bad_target, "$sr_bad/usr/include/x86_64-linux-musl")?
+                }
+                assert musl_resolve_layout_with(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: sr_bad }) is .None
+            }
+
+            let bad_lib_target = "$dir/ext-arm/aarch64-linux-musl-cross/sys-root/usr/lib"
+            musl_test_seed_libs(bad_lib_target, binfmt.EM_X86_64)?
+            let sr_bad_lib = "$dir/sym-bad-sysroot-lib"
+            std.os.mkdir_all("$sr_bad_lib/usr/lib")?
+            provide { std.sys.SystemFs } {
+                std.sys.Fs.symlink(bad_lib_target, "$sr_bad_lib/usr/lib/x86_64-linux-musl")?
+            }
+            assert musl_resolve_layout_with(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: sr_bad_lib }) is .None
+
+            // Valid same-arch musl toolchain symlinks (`x86_64-linux-musl-cross/include`,
+            // `x86_64-linux-musl-cross/sysroot/usr/include`, `x86_64-unknown-linux-musl/include`,
+            // `x86_64-alpine-linux-musl/include`, Nix-style
+            // `<hash>-musl-x86_64-unknown-linux-musl-1.2.5/include`, and targets under an unrelated
+            // outer ancestor `/build/x86_64-linux-gnu/musl-out/headers`) MUST be accepted.
+            let cross_direct = "$dir/x86_64-linux-musl-cross"
+            musl_test_seed_headers("$cross_direct/include")?
+            musl_test_seed_libs("$cross_direct/lib", binfmt.EM_X86_64)?
+            let sym_cross_sr = "$dir/sym-musl-cc"
+            std.os.mkdir_all("$sym_cross_sr/usr/include")?
+            std.os.mkdir_all("$sym_cross_sr/usr/lib")?
+            provide { std.sys.SystemFs } {
+                std.sys.Fs.symlink("$cross_direct/include", "$sym_cross_sr/usr/include/x86_64-linux-musl")?
+                std.sys.Fs.symlink("$cross_direct/lib", "$sym_cross_sr/usr/lib/x86_64-linux-musl")?
+            }
+            assert musl_resolve_layout_with(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: sym_cross_sr }) is .Some(_)
+
+            let valid_targets = [
+                "$dir/x86_64-linux-musl-cross/sysroot/usr/include",
+                "$dir/x86_64-unknown-linux-musl/include",
+                "$dir/x86_64-alpine-linux-musl/include",
+                "$dir/nix/store/0123abcd-musl-x86_64-unknown-linux-musl-1.2.5/include",
+                "$dir/build/x86_64-linux-gnu/musl-out/headers",
+            ]
+            for idx in 0..valid_targets.len() {
+                let valid_target = valid_targets[idx]
+                musl_test_seed_headers(valid_target)?
+                let sr_ok = "$dir/sym-valid-$idx"
+                std.os.mkdir_all("$sr_ok/usr/include")?
+                provide { std.sys.SystemFs } {
+                    std.sys.Fs.symlink(valid_target, "$sr_ok/usr/include/x86_64-linux-musl")?
+                }
+                assert musl_resolve_layout_with(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: sr_ok }) is .Some(_)
+            }
+
+            // Relative `BLOOD_MUSL_SYSROOT` resolves to canonical absolute paths.
+            if musl_test_relative_from_cwd(unpacked_x64) is .Some(rel_sr) {
+                assert (musl_test_compile_flags(LINUX_X64_MUSL, MuslSysrootQuery { sysroot: rel_sr.clone() }) ?? [])
+                    == ["-nostdlibinc", "-isystem", unpacked_inc]
+                assert musl_link_args_with(LINUX_X64_MUSL, .Executable, MuslSysrootQuery { sysroot: rel_sr })?
+                    == musl_test_link_expected(unpacked_x64, "usr/lib/x86_64-linux-musl", .Explicit)
+            }
+        }
+
+        // 11. Non-musl targets never resolve musl layout or header flags.
+        for non_musl in [LINUX_X64, LINUX_ARM64, ANDROID_ARM64, MACOS_ARM64, WINDOWS_X64, WASM32_UNKNOWN] {
+            assert musl_resolve_layout_with(non_musl, MuslSysrootQuery { sysroot: verified_pfx.clone() }) is .None
+        }
+
+        // 12. Missing-headers diagnostic describes both `stdlib.h` and `bits/alltypes.h`.
+        let msg = musl_missing_headers_message(LINUX_X64_MUSL)
+        assert msg.contains("stdlib.h") && msg.contains("bits/alltypes.h")
+    }
+}
+
+test "musl_link_args reads BLOOD_MUSL_SYSROOT and rejects non-executable, wrong-arch, script, or malformed archives" {
+    provide { std.os.Libc } {
+        let raw_dir = scratch_work_dir("musl-link-env")?
+        defer { std.os.remove_all(raw_dir) ?? () }
+        let dir = musl_test_canon_dir(raw_dir)
+        let prev = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_MUSL_SYSROOT") }
+        defer {
+            match prev {
+                .Some(v) => host_setenv("BLOOD_MUSL_SYSROOT", v)
+                .None => host_unsetenv("BLOOD_MUSL_SYSROOT")
+            }
+        }
+
+        let multi_raw = "$dir/multi"
+        musl_test_seed_libs("$multi_raw/usr/lib/x86_64-linux-musl", binfmt.EM_X86_64)?
+        let multi_sr = musl_test_canon_dir(multi_raw)
+        host_setenv("BLOOD_MUSL_SYSROOT", " $multi_sr/ ")
+        assert musl_link_args(LINUX_X64_MUSL, .Executable)? == musl_test_link_expected(multi_sr, "usr/lib/x86_64-linux-musl", .Explicit)
+        assert try { let _ = musl_link_args(LINUX_ARM64_MUSL, .Executable)?; false } catch { LinkFault.Cc { .. } => true, _ => ? }
+        assert try { let _ = musl_link_args(LINUX_X64_MUSL, .CDylib)?; false } catch { LinkFault.Cc { .. } => true, _ => ? }
+
+        // Wrong-architecture ELF inside `usr/lib/x86_64-linux-musl` is rejected too.
+        let bad_arch = "$dir/bad-arch"
+        musl_test_seed_libs("$bad_arch/usr/lib/x86_64-linux-musl", binfmt.EM_AARCH64)?
+        host_setenv("BLOOD_MUSL_SYSROOT", bad_arch)
+        assert try { let _ = musl_link_args(LINUX_X64_MUSL, .Executable)?; false } catch { LinkFault.Cc { .. } => true, _ => ? }
+
+        // Glibc ASCII linker-script `libc.so` in a lib dir is rejected (musl `libc.so` is an ELF64 DSO).
+        let glibc_script_sr = "$dir/glibc-script"
+        musl_test_seed_libs("$glibc_script_sr/usr/lib/x86_64-linux-musl", binfmt.EM_X86_64)?
+        musl_test_write_text("$glibc_script_sr/usr/lib/x86_64-linux-musl/libc.so", "/* GNU ld script */\nGROUP ( /lib/libc.so.6 )\n")?
+        host_setenv("BLOOD_MUSL_SYSROOT", glibc_script_sr)
+        assert try { let _ = musl_link_args(LINUX_X64_MUSL, .Executable)?; false } catch { LinkFault.Cc { .. } => true, _ => ? }
+
+        // Archive with >64 valid x86_64 members followed by a wrong-arch member at index 65 is rejected.
+        let x64_rel = musl_test_elf64_bytes(binfmt.ET_REL, binfmt.EM_X86_64)
+        let arm_rel = musl_test_elf64_bytes(binfmt.ET_REL, binfmt.EM_AARCH64)
+        let deep_bad = "$dir/deep-bad-ar"
+        musl_test_seed_libs("$deep_bad/usr/lib/x86_64-linux-musl", binfmt.EM_X86_64)?
+        let deep_ar = std.bytes.Bytes.with_capacity(8 + 66 * 128)
+        deep_ar.push_str("!<arch>\n")
+        for _ in 0..65 { musl_test_push_ar_member(mut deep_ar, x64_rel.view_of()) }
+        musl_test_push_ar_member(mut deep_ar, arm_rel.view_of())
+        musl_test_write_bytes("$deep_bad/usr/lib/x86_64-linux-musl/libc.a", deep_ar.view_of())?
+        host_setenv("BLOOD_MUSL_SYSROOT", deep_bad)
+        assert try { let _ = musl_link_args(LINUX_X64_MUSL, .Executable)?; false } catch { LinkFault.Cc { .. } => true, _ => ? }
+
+        // Mixed valid-ELF + non-ELF/truncated member in `libc.a` or `libm.a` is rejected.
+        let mixed_libc = "$dir/mixed-libc-ar"
+        musl_test_seed_libs("$mixed_libc/usr/lib/x86_64-linux-musl", binfmt.EM_X86_64)?
+        let mixed_ar = std.bytes.Bytes.with_capacity(8 + 256)
+        mixed_ar.push_str("!<arch>\n")
+        musl_test_push_ar_member(mut mixed_ar, x64_rel.view_of())
+        musl_test_push_ar_member(mut mixed_ar, std.bytes.of_str("truncated").view_of())
+        musl_test_write_bytes("$mixed_libc/usr/lib/x86_64-linux-musl/libc.a", mixed_ar.view_of())?
+        host_setenv("BLOOD_MUSL_SYSROOT", mixed_libc)
+        assert try { let _ = musl_link_args(LINUX_X64_MUSL, .Executable)?; false } catch { LinkFault.Cc { .. } => true, _ => ? }
+
+        let mixed_libm = "$dir/mixed-libm-ar"
+        musl_test_seed_libs("$mixed_libm/usr/lib/x86_64-linux-musl", binfmt.EM_X86_64)?
+        musl_test_write_bytes("$mixed_libm/usr/lib/x86_64-linux-musl/libm.a", mixed_ar.view_of())?
+        host_setenv("BLOOD_MUSL_SYSROOT", mixed_libm)
+        assert try { let _ = musl_link_args(LINUX_X64_MUSL, .Executable)?; false } catch { LinkFault.Cc { .. } => true, _ => ? }
+
+        // Zero-length non-table object members in `libc.a` (after valid ELF) or `libm.a` (only
+        // zero-length object member, not a genuinely empty 8-byte archive) are rejected.
+        let empty_payload = std.bytes.Bytes.new()
+        let zero_libc = "$dir/zero-member-libc"
+        musl_test_seed_libs("$zero_libc/usr/lib/x86_64-linux-musl", binfmt.EM_X86_64)?
+        let zero_mixed_ar = std.bytes.Bytes.with_capacity(8 + 256)
+        zero_mixed_ar.push_str("!<arch>\n")
+        musl_test_push_ar_member(mut zero_mixed_ar, x64_rel.view_of())
+        musl_test_push_ar_member(mut zero_mixed_ar, empty_payload.view_of())
+        musl_test_write_bytes("$zero_libc/usr/lib/x86_64-linux-musl/libc.a", zero_mixed_ar.view_of())?
+        host_setenv("BLOOD_MUSL_SYSROOT", zero_libc)
+        assert try { let _ = musl_link_args(LINUX_X64_MUSL, .Executable)?; false } catch { LinkFault.Cc { .. } => true, _ => ? }
+
+        let zero_libm = "$dir/zero-member-libm"
+        musl_test_seed_libs("$zero_libm/usr/lib/x86_64-linux-musl", binfmt.EM_X86_64)?
+        let zero_only_ar = musl_test_ar_bytes(empty_payload.view_of())
+        musl_test_write_bytes("$zero_libm/usr/lib/x86_64-linux-musl/libm.a", zero_only_ar.view_of())?
+        host_setenv("BLOOD_MUSL_SYSROOT", zero_libm)
+        assert try { let _ = musl_link_args(LINUX_X64_MUSL, .Executable)?; false } catch { LinkFault.Cc { .. } => true, _ => ? }
+    }
+}

@@ -1,0 +1,423 @@
+/// Conformance and zero-allocation tests for IdGenerator, TraceState, W3C Trace Context,
+/// and W3C Baggage propagation.
+namespace otel;
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_extract_trace_context(raw: str) -> Option<std.log.SpanContext> {
+    let ctx = extract_trace_context_from_str(raw, "")?
+    .Some(ctx.span)
+}
+
+test "id generator produces deterministic non-zero ids and supports os random" {
+    let g1: IdGenerator = IdGenerator.seeded(42u64)
+    let g2: IdGenerator = IdGenerator.seeded(42u64)
+    let t1: std.log.TraceId = g1.next_trace_id()
+    let t2: std.log.TraceId = g2.next_trace_id()
+    assert t1 == t2
+    let s1: std.log.SpanId = g1.next_span_id()
+    let s2: std.log.SpanId = g2.next_span_id()
+    assert s1 == s2
+
+    // Seed whose first SplitMix64 state wraps to 0 (splitmix_mix(0) == 0) skips the zero draw.
+    let zero_seed: u64 = 0u64.wrapping_sub(std.rand.SPLITMIX_GAMMA)
+    let gz: IdGenerator = IdGenerator.seeded(zero_seed)
+    assert gz.next_span_id().as_u64() == std.rand.splitmix_mix(std.rand.SPLITMIX_GAMMA)
+
+    let (fixed_t1, fixed_s1) = provide { std.sys.Random.Fixed } {
+        let fa: IdGenerator = IdGenerator.from_random()?
+        (fa.next_trace_id(), fa.next_span_id())
+    }
+    let (fixed_t2, fixed_s2) = provide { std.sys.Random.Fixed } {
+        let fb: IdGenerator = IdGenerator.from_random()?
+        (fb.next_trace_id(), fb.next_span_id())
+    }
+    assert fixed_t1 == fixed_t2 && fixed_s1 == fixed_s2
+    assert fixed_t1 != t1 && fixed_s1 != s1
+
+    let (live_t1, live_s1, live_t2, live_s2) = provide { std.sys.Random.Live } {
+        let la: IdGenerator = IdGenerator.from_random()?
+        let lb: IdGenerator = IdGenerator.from_random()?
+        (la.next_trace_id(), la.next_span_id(), lb.next_trace_id(), lb.next_span_id())
+    }
+    assert live_t1 != live_t2 && live_s1 != live_s2
+    assert live_t1 != fixed_t1
+    assert live_t2 != fixed_t1
+}
+
+priv layer FixedLenRandom(len: u64): std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        Vec.filled(len, 0x5au8)
+    }
+}
+
+test "id generator rejects unexpected-length random reads with EIO" {
+    for bad_len in [0u64, 7u64, 9u64] {
+        let err: Option<i32> = provide { FixedLenRandom(bad_len) } {
+            try { let _ = IdGenerator.from_random()?; .None } catch { std.os.Errno { code } => .Some(code) }
+        }
+        assert err == .Some(std.os.EIO)
+    }
+    let got: IdGenerator = provide { FixedLenRandom(8) } { IdGenerator.from_random()? }
+    assert got == IdGenerator.seeded(0x5a5a_5a5a_5a5a_5a5a)
+}
+
+test "extract_trace_context_from_str delegates traceparent and masks future-version flags" {
+    let raw: str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03"
+    let ctx: TraceContext = extract_trace_context_from_str(raw, "congo=1").get()?
+    assert ctx.span.is_remote
+    assert ctx.span.is_sampled()
+    assert ctx.span.flags == (TRACE_FLAG_SAMPLED | TRACE_FLAG_RANDOM)
+    assert ctx.span.to_traceparent() == raw
+    assert ctx.trace_state.get("congo") == .Some("1")
+    assert zero_alloc_extract_trace_context(raw) == .Some(ctx.span)
+
+    // OWS trimming around header value
+    let padded: TraceContext = extract_trace_context_from_str(
+        " \t00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00  ",
+        "",
+    ).get()?
+    assert !padded.span.is_sampled()
+    assert padded.span.trace_id == ctx.span.trace_id
+
+    // Future version 01 with trailing -extra is accepted and masks flags to L1 sampled bit.
+    let future: TraceContext = extract_trace_context_from_str(
+        "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03-extra-data",
+        "",
+    ).get()?
+    assert future.span.trace_id == ctx.span.trace_id
+    assert future.span.span_id == ctx.span.span_id
+    assert future.span.flags == TRACE_FLAG_SAMPLED
+    assert future.span.is_remote
+
+    for bad in [
+        "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01extra",
+        "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+        "00-4BF92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    ] {
+        assert extract_trace_context_from_str(bad, "congo=1") is .None
+    }
+}
+
+test "w3c tracestate validates keys values updates ordering and 32-entry cap" {
+    let ts: TraceState = parse_tracestate("congo=t61rcWkgMzE, rojo=00f067aa0ba902b7, 1tenant@vendor=ok")?
+    assert ts.len() == 3u64
+    assert ts.get("congo") == .Some("t61rcWkgMzE")
+    assert ts.get("rojo") == .Some("00f067aa0ba902b7")
+    assert ts.get("1tenant@vendor") == .Some("ok")
+
+    // Updating an existing key moves it to the front
+    ts.insert("rojo", "updated")?
+    assert ts.to_header() == "rojo=updated,congo=t61rcWkgMzE,1tenant@vendor=ok"
+
+    // Deleting preserves relative order
+    ts.delete("congo")
+    assert ts.to_header() == "rojo=updated,1tenant@vendor=ok"
+    assert TraceState.empty().wire_len() == 0u64
+    assert ts.wire_len() == ts.to_header().len()
+    let single_ts: TraceState = parse_tracestate("rojo=1")?
+    assert single_ts.wire_len() == 6u64
+
+    // Duplicate keys rejected on strict parse
+    let dup: Result<TraceState, Error> = try { parse_tracestate("a=1,b=2,a=3")? }
+    assert dup is .Err(_)
+
+    // Invalid keys and values rejected
+    assert !is_valid_tracestate_key("Upper")
+    assert !is_valid_tracestate_key("0startsdigit")
+    assert is_valid_tracestate_key("0tenant@vendor")
+    assert !is_valid_tracestate_value("trailing ")
+    assert !is_valid_tracestate_value("has=eq")
+    assert !is_valid_tracestate_value("has,comma")
+
+    // 32-entry cap drops oldest entry on insert
+    let full: TraceState = TraceState.empty()
+    for i in 0..32u64 {
+        full.insert("k$i", "v$i")?
+    }
+    assert full.len() == 32u64
+    full.insert("newest", "val")?
+    assert full.len() == 32u64
+    assert full.get("newest") == .Some("val")
+    assert full.get("k0") == .None
+
+    // Malformed tracestate does not block traceparent extraction
+    let ext: Option<TraceContext> = extract_trace_context_from_str(
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "BADKEY=1",
+    )
+    assert ext is .Some(c) && c.trace_state.is_empty()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_invalid_tracestate_rejects(raw: [u8]) -> bool {
+    let r: Result<TraceState, Error> = try { parse_tracestate_bytes(raw)? }
+    r is .Err(_)
+}
+
+test "parse_tracestate_bytes rejects invalid syntax with zero heap allocations" {
+    assert zero_alloc_invalid_tracestate_rejects("BADKEY=val")
+    assert zero_alloc_invalid_tracestate_rejects("ok=has=eq")
+    assert zero_alloc_invalid_tracestate_rejects("a=1,b=2,a=3")
+    assert zero_alloc_invalid_tracestate_rejects("missing_equals")
+    let raw33: str = "k0=1,k1=1,k2=1,k3=1,k4=1,k5=1,k6=1,k7=1,k8=1,k9=1,k10=1,k11=1,k12=1,k13=1,k14=1,k15=1,k16=1,k17=1,k18=1,k19=1,k20=1,k21=1,k22=1,k23=1,k24=1,k25=1,k26=1,k27=1,k28=1,k29=1,k30=1,k31=1,k32=1"
+    assert zero_alloc_invalid_tracestate_rejects(raw33)
+}
+
+test "baggage enforces 8192 byte cap on whole members without fabricating truncated entries" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(9000u64)
+    for i in 0..100u64 {
+        if i > 0u64 { b.push_byte(44u8) }
+        // Each member is ~100 bytes so 82+ members exceed 8192 bytes cleanly mid-stream
+        b.push_str("key$i=")
+        for _ in 0..90u64 { b.push_byte(97u8) }
+    }
+    let header: str = b.into_str() ?? ""
+    let bag: Baggage = parse_baggage(header)
+    assert bag.len() >= 80u64 && bag.len() < 90u64
+    // Every retained entry must have the full 90-byte value (never truncated mid-value)
+    let entries: [BaggageEntry] = bag.entries()
+    for i in 0..entries.len() {
+        assert entries[i].value.len() == 90u64
+    }
+
+    // Multiple baggage header values merged via Baggage.Parser
+    let parser: Baggage.Parser = Baggage.Parser.new()
+    parser.feed("a=1,b=two%20words")
+    parser.feed("b=override,c=3")
+    let merged: Baggage = parser.finish()
+    assert merged.len() == 3u64
+    assert merged.get("a") == .Some("1")
+    assert merged.get("b") == .Some("override")
+    assert merged.get("c") == .Some("3")
+}
+
+priv fn repeat_byte_str(byte: u8, count: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count)
+    for _ in 0..count {
+        out.push_byte(byte)
+    }
+    out.into_str() ?? ""
+}
+
+test "baggage raw byte cap includes separators ows and malformed segments" {
+    // Exact boundary: a valid member ending at raw byte 8192 is accepted
+    let pad: str = repeat_byte_str(32u8, 8188u64)
+    let exact: str = "${pad},k=v"
+    assert exact.len() == 8192u64
+    let ok: Baggage = parse_baggage(exact)
+    assert ok.len() == 1u64
+    assert ok.get("k") == .Some("v")
+
+    // One byte past the boundary: the member ending at raw byte 8193 is ignored
+    let over_pad: str = repeat_byte_str(32u8, 8189u64)
+    let over: str = "${over_pad},k=v"
+    assert over.len() == 8193u64
+    let over_bag: Baggage = parse_baggage(over)
+    assert over_bag.len() == 0u64
+
+    // Leading commas consume raw bytes even though each segment is empty
+    let commas: str = repeat_byte_str(44u8, 8192u64)
+    let comma_header: str = "${commas},k=v"
+    let comma_bag: Baggage = parse_baggage(comma_header)
+    assert comma_bag.len() == 0u64
+
+    // Malformed entries consume raw bytes and stop a later valid member past 8192
+    let mal: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8400u64)
+    for _ in 0..2050u64 {
+        mal.push_str("bad,")
+    }
+    mal.push_str("k=v")
+    let mal_header: str = mal.into_str() ?? ""
+    let mal_bag: Baggage = parse_baggage(mal_header)
+    assert mal_bag.len() == 0u64
+}
+
+test "baggage entry cap ignores new key with properties while allowing existing key update" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4000u64)
+    for i in 0..180u64 {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("k$i=v")
+    }
+    let base: str = out.into_str() ?? ""
+
+    // 181st distinct key with properties is ignored (stays 180)
+    let with_extra: str = "${base},extra=val;ttl=60"
+    let bag: Baggage = parse_baggage(with_extra)
+    assert bag.len() == 180u64
+    assert bag.get("extra") == .None
+
+    // Updating an existing key is still allowed at the cap
+    let with_update: str = "${base},k0=updated"
+    let updated: Baggage = parse_baggage(with_update)
+    assert updated.len() == 180u64
+    assert updated.get("k0") == .Some("updated")
+
+    // Direct insert_with_properties also updates an existing key at the cap
+    let full: Baggage = parse_baggage(base)
+    full.insert_with_properties("k1", "new", [BaggageProperty { key: "p", value: .Some("1") }])?
+    assert full.len() == 180u64
+    assert full.get("k1") == .Some("new")
+    assert full.entries()[1u64].properties.len() == 1u64
+}
+
+test "baggage escapes percent signs so literal percent and escapes round-trip" {
+    let bag: Baggage = Baggage.empty()
+    bag.insert("bare", "%")?
+    bag.insert("pct", "50%")?
+    bag.insert("esc", "a%2Fb")?
+    bag.insert("dbl", "100%25")?
+    bag.insert("sp", "%20")?
+    bag.insert("mix", "a b%c")?
+    let wire: str = bag.to_header()
+    assert wire == "bare=%25,pct=50%25,esc=a%252Fb,dbl=100%2525,sp=%2520,mix=a%20b%25c"
+
+    let parsed: Baggage = parse_baggage(wire)
+    assert parsed.len() == 6u64
+    assert parsed.get("bare") == .Some("%")
+    assert parsed.get("pct") == .Some("50%")
+    assert parsed.get("esc") == .Some("a%2Fb")
+    assert parsed.get("dbl") == .Some("100%25")
+    assert parsed.get("sp") == .Some("%20")
+    assert parsed.get("mix") == .Some("a b%c")
+
+    let got_parser: Baggage.Parser = Baggage.Parser.new()
+    got_parser.feed(bag.to_header())
+    let got: Baggage = got_parser.finish()
+    assert got.len() == 6u64
+    assert got.get("bare") == .Some("%")
+    assert got.get("pct") == .Some("50%")
+    assert got.get("esc") == .Some("a%2Fb")
+    assert got.get("dbl") == .Some("100%25")
+    assert got.get("sp") == .Some("%20")
+    assert got.get("mix") == .Some("a b%c")
+
+    // Percent expansion (1 -> 3 bytes) is accounted for in the 8192-byte whole-member cap.
+    let fit_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2730u64)
+    for _ in 0u64..2730u64 { fit_buf.push_byte(37u8) }
+    let fit_val: str = fit_buf.into_str() ?? ""
+    let fit_bag: Baggage = Baggage.empty()
+    fit_bag.insert("k", fit_val)?
+    let fit_wire: str = fit_bag.to_header()
+    assert fit_wire.len() == 8192u64
+    assert parse_baggage(fit_wire).get("k") == .Some(fit_val)
+
+    let over_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2731u64)
+    for _ in 0u64..2731u64 { over_buf.push_byte(37u8) }
+    let over_val: str = over_buf.into_str() ?? ""
+    let over_bag: Baggage = Baggage.empty()
+    over_bag.insert("k", over_val)?
+    assert over_bag.to_header() == ""
+}
+
+test "baggage validates property keys and values on insert parse and push_header" {
+    let bag: Baggage = Baggage.empty()
+    bag.insert("keep", "orig")?
+
+    // Invalid property keys (empty, delimiters, whitespace, CRLF, non-ASCII) fail without mutating existing entries.
+    let bad_keys: Vec<str> = ["", "a=1", "a,b=2", "a;b", "a b", "a\r\nX: 1", "a\"b", "a\\b", "a\u{00e9}"]
+    for i in 0..bad_keys.len() {
+        let res: Result<(), Error> = try {
+            bag.insert_with_properties("keep", "clobbered", [BaggageProperty { key: bad_keys[i].clone(), value: .None }])?
+        }
+        assert res is .Err(Error.InvalidBaggage { .. })
+    }
+
+    // Invalid property values (comma, semicolon, space, quote, backslash, CR, LF) fail without mutating existing entries.
+    let bad_vals: Vec<str> = ["x,injected=1", "x;forged", "x y", "x\"y", "x\\y", "x\ry", "x\ny"]
+    for i in 0..bad_vals.len() {
+        let res: Result<(), Error> = try {
+            bag.insert_with_properties("keep", "clobbered", [BaggageProperty { key: "p", value: .Some(bad_vals[i].clone()) }])?
+        }
+        assert res is .Err(Error.InvalidBaggage { .. })
+    }
+    assert bag.len() == 1u64
+    assert bag.get("keep") == .Some("orig")
+
+    // Valid properties (including empty value, '=' inside baggage-octet value, and valueless flag) succeed and round-trip.
+    bag.insert_with_properties("ok", "v", [
+        BaggageProperty { key: "p", value: .Some("a=b") },
+        BaggageProperty { key: "empty", value: .Some("") },
+        BaggageProperty { key: "flag", value: .None },
+    ])?
+    let wire: str = bag.to_header()
+    assert wire == "keep=orig,ok=v;p=a=b;empty=;flag"
+    let rt: Baggage = parse_baggage(wire)
+    assert rt.len() == 2u64
+    let ok_props: [BaggageProperty] = rt.entries()[1u64].properties.view_of()
+    assert ok_props.len() == 3u64
+    assert ok_props[0u64] == BaggageProperty { key: "p", value: .Some("a=b") }
+    assert ok_props[1u64] == BaggageProperty { key: "empty", value: .Some("") }
+    assert ok_props[2u64] == BaggageProperty { key: "flag", value: .None }
+
+    // Parsing skips malformed members (raw space/quote/backslash in value, invalid/empty property keys, trailing/double semicolons) without overwriting earlier valid entries.
+    let parsed: Baggage = parse_baggage(
+        "k=good,k=bad val,k=bad\"q,k=bad\\s,k=1;bad key=2,k=1;bad key,k=1;=v,k=1;p=a b,k=1;p=\"q\",k=1;,k=1;   ,k=1;;p=1,k=1;p=1;,after=yes;p=a=b;empty=;flag",
+    )
+    assert parsed.len() == 2u64
+    assert parsed.get("k") == .Some("good")
+    assert parsed.get("after") == .Some("yes")
+    assert parsed.entries()[1u64].properties.len() == 3u64
+    assert parsed.entries()[1u64].properties[0u64] == BaggageProperty { key: "p", value: .Some("a=b") }
+    assert parsed.entries()[1u64].properties[1u64] == BaggageProperty { key: "empty", value: .Some("") }
+    assert parsed.entries()[1u64].properties[2u64] == BaggageProperty { key: "flag", value: .None }
+
+    // Defensive push_header guard: directly constructed in-package entries with invalid syntax are omitted without stray commas.
+    let raw_bag: Baggage = Baggage {
+        entries: [
+            BaggageEntry { key: "bad,k", value: "1", properties: [] },
+            BaggageEntry { key: "badp", value: "1", properties: [BaggageProperty { key: "p=x", value: .None }] },
+            BaggageEntry { key: "badv", value: "1", properties: [BaggageProperty { key: "p", value: .Some("a;b") }] },
+            BaggageEntry { key: "clean", value: "2", properties: [BaggageProperty { key: "ttl", value: .Some("5") }] },
+        ],
+    }
+    assert raw_bag.to_header() == "clean=2;ttl=5"
+}
+
+test "baggage replaces invalid percent-encoded UTF-8 with U+FFFD without dropping entries" {
+    let cafe_utf8 = "caf\u{00E9}"
+    let cafe_lossy = "caf\u{FFFD}"
+
+    let ok = parse_baggage("place=caf%C3%A9,region=eu")
+    assert ok.len() == 2
+    assert ok.get("place") == .Some(cafe_utf8)
+    assert ok.get("region") == .Some("eu")
+    assert ok.to_header() == "place=caf%C3%A9,region=eu"
+
+    // Lone Latin-1 byte %E9 becomes one U+FFFD and re-encodes as %EF%BF%BD.
+    let latin1 = parse_baggage("place=caf%E9,region=eu")
+    assert latin1.len() == 2
+    assert latin1.get("place") == .Some(cafe_lossy.clone())
+    assert latin1.get("region") == .Some("eu")
+    assert latin1.to_header() == "place=caf%EF%BF%BD,region=eu"
+
+    // Truncated sequences collapse to one U+FFFD; overlong and surrogate decode per byte.
+    let cases = parse_baggage("trunc=%E2%82x,split=%E2%28%A1,over=%C0%AF,sur=%ED%A0%80")
+    assert cases.len() == 4
+    assert cases.get("trunc") == .Some("\u{FFFD}x")
+    assert cases.get("split") == .Some("\u{FFFD}(\u{FFFD}")
+    assert cases.get("over") == .Some("\u{FFFD}\u{FFFD}")
+    assert cases.get("sur") == .Some("\u{FFFD}\u{FFFD}\u{FFFD}")
+
+    // Properties on the same member stay intact alongside lossy-decoded values.
+    let with_prop = parse_baggage("k=a%FFb;ttl=60;flag")
+    assert with_prop.len() == 1
+    assert with_prop.get("k") == .Some("a\u{FFFD}b")
+    assert with_prop.to_header() == "k=a%EF%BF%BDb;ttl=60;flag"
+
+    // Syntactically malformed percent-escapes are still skipped.
+    let bad_esc = parse_baggage("k=good,k=bad%ZZ,k=short%E,k=trail%,after=1")
+    assert bad_esc.len() == 2
+    assert bad_esc.get("k") == .Some("good")
+    assert bad_esc.get("after") == .Some("1")
+
+    // Baggage.Parser shares the same lossy decoding path across raw header bytes.
+    let lossy_parser = Baggage.Parser.new()
+    lossy_parser.feed("place=caf%E9,region=eu")
+    let extracted = lossy_parser.finish()
+    assert extracted.len() == 2
+    assert extracted.get("place") == .Some(cafe_lossy)
+    assert extracted.to_header() == "place=caf%EF%BF%BD,region=eu"
+}

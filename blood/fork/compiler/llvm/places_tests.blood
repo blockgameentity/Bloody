@@ -1,0 +1,544 @@
+/// Tests for folding `MakeTuple [i32|u32; 4|8|16]` of same-block saturating `f32` casts into
+/// x86-64 `cvttps2dq` plus range and NaN mask repair.
+namespace compiler
+
+@derive(Copy)
+priv enum SatIntDst { I32, U32 }
+
+priv fn SatIntDst.spec(d: SatIntDst) -> (BirScalar, BirCastKind, str) {
+    match d {
+        .I32 => (.I32, .FloatToIntSatSigned, "i32")
+        .U32 => (.U32, .FloatToIntSatUnsigned, "u32")
+    }
+}
+
+/// Builds a `BirWire` matching `std.simd.f32xN.to_{i,u}32`: borrows `v: simd<f32, n>`, copies it
+/// into a local `[f32; n]` slot (`to_array`), loads and casts each indexed element, packs them
+/// with `MakeTuple` into `[T; n]`, and copies back to `simd<T, n>` (`from_array`).
+priv fn f32_to_int_vec_probe_wire(
+    dst: SatIntDst, target: str, n: u32, sid: u64, features: u16,
+) -> BirWire {
+    let (sc, cast_kind, _) = dst.spec()
+    let m = empty_module()
+    m.types = [
+        ty_scalar(.F32),
+        ty_scalar(sc),
+        .Simd { lane: .F32, width: n },
+        .Array { elem: 0, len: n },
+        .Array { elem: 1, len: n },
+        .Simd { lane: sc, width: n },
+        ty_scalar(.U64),
+    ]
+    m.refs = [tcallee(sid)]
+    let p_in = BirPlace { root: 0, projections: [] }
+    let p_xs = BirPlace { root: 1, projections: [] }
+    let params: Vec<BirParam> = [BirParam { name: "v", slot: 0, ty: 2, convention: .Read }]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "v", ty: 2, kind: .ParamBorrow },
+        BirSlot { id: 1, name: "xs", ty: 3, kind: .Local },
+    ]
+    let reg_types: Vec<u32> = [2, 3]
+    let insts: Vec<BirInst> = [
+        BirInst {
+            op: .LoadPlace { dst: 0, place: p_in.clone() },
+            origin: .None,
+            ownership: .Some(.Read { dst: 0, access: .Root { at: p_in }, loan: 0 }),
+            body_start: 0, body_len: 0,
+        },
+        BirInst {
+            op: .Copy { dst: 1, src: 0 },
+            origin: .None,
+            ownership: .Some(.CopyReg { dst: 1, src: .Inspect { reg: 0 } }),
+            body_start: 0, body_len: 0,
+        },
+        BirInst {
+            op: .StorePlace { place: p_xs.clone(), src: 1 },
+            origin: .None,
+            ownership: .Some(.Fill { access: .Root { at: p_xs }, src: .Consume { reg: 1 } }),
+            body_start: 0, body_len: 0,
+        },
+    ]
+    let next_r: u32 = 2
+    let cast_regs: Vec<u32> = Vec.with_capacity(n.to_u64())
+    for k in 0..n {
+        let idx_r = next_r
+        next_r += 1
+        reg_types.push(6)
+        let lane_r = next_r
+        next_r += 1
+        reg_types.push(0)
+        let out_r = next_r
+        next_r += 1
+        reg_types.push(1)
+        insts.push(ir_probe_const(idx_r, .Scalar { scalar: .U64, bits: k.to_u64() }))
+        let elem_place = BirPlace {
+            root: 1,
+            projections: [.Index { index: idx_r, elem_ty: 0, bounds: .Proved }],
+        }
+        insts.push(ir_probe_copy_load(lane_r, elem_place))
+        insts.push(ir_probe_inst(.Cast {
+            dst: out_r, src_ty: 0, dst_ty: 1, kind: cast_kind, src: lane_r,
+        }))
+        cast_regs.push(out_r)
+    }
+    let arr_r = next_r
+    next_r += 1
+    reg_types.push(4)
+    let res_r = next_r
+    reg_types.push(5)
+    insts.push(ir_probe_inst(.MakeTuple { dst: arr_r, ty: 4, elems: cast_regs }))
+    insts.push(BirInst {
+        op: .Copy { dst: res_r, src: arr_r },
+        origin: .None,
+        ownership: .Some(.CopyReg { dst: res_r, src: .Inspect { reg: arr_r } }),
+        body_start: 0, body_len: 0,
+    })
+    let f = ir_probe_fn(0, params, slots, 5, reg_types, insts, res_r)
+    f.target_features = features
+    if f.counted is .Some(own) {
+        let updated = own.clone()
+        let br = RcFlags { borrowed: true, needs_zero: false }
+        updated.slots[0] = br
+        updated.regs[0] = br
+        updated.blocks[0].entry = [.Init, .Uninit]
+        f.counted = .Some(updated)
+    }
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    BirWire {
+        target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 0,
+        unchecked_bounds: false, module: m, library: .None,
+    }
+}
+
+/// Builds a valid-SSA `BirWire` whose `Cast` is in `bb_0` and `MakeTuple` is in `bb_1`, so the
+/// same-block fold must fall back to scalar element stores.
+priv fn f32_to_int_cross_block_wire(dst: SatIntDst, sid: u64) -> BirWire {
+    let (sc, cast_kind, _) = dst.spec()
+    let m = empty_module()
+    m.types = [ty_scalar(.F32), ty_scalar(sc), .Array { elem: 1, len: 4 }]
+    m.refs = [tcallee(sid)]
+    let params: Vec<BirParam> = [BirParam { name: "a", slot: 0, ty: 0, convention: .Read }]
+    let slots: Vec<BirSlot> = [BirSlot { id: 0, name: "a", ty: 0, kind: .ParamValue }]
+    let b0: Vec<BirInst> = [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_inst(.Cast { dst: 1, src_ty: 0, dst_ty: 1, kind: cast_kind, src: 0 }),
+    ]
+    let b1: Vec<BirInst> = [
+        ir_probe_inst(.MakeTuple { dst: 2, ty: 2, elems: [1, 1, 1, 1] }),
+    ]
+    let f = ir_probe_fn(0, params, slots, 2, [0, 1, 2], [], 2)
+    f.blocks = [
+        BirBlock {
+            id: 0, label: "entry", insts: b0, term: .Jump { target: 1 }, loop_origin: .None,
+        },
+        BirBlock {
+            id: 1, label: "pack", insts: b1,
+            term: .Return { value: 2, origin: .None }, loop_origin: .None,
+        },
+    ]
+    wm_count_fn(mut f)
+    set_all_block_entries(mut f, [.Init])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    BirWire {
+        target: "x86_64-unknown-linux-gnu", entry_abi: .Program, arena_capacity_bytes: 0,
+        unchecked_bounds: false, module: m, library: .None,
+    }
+}
+
+/// Sets every block's `BlockOwnership.entry` slice on `f` so `counted_bounds_ok` holds.
+priv fn set_all_block_entries(mut f: BirFunction, entry: Vec<SlotState>) {
+    if f.counted is .Some(own) {
+        let updated = own.clone()
+        for bi in 0..updated.blocks.len() {
+            updated.blocks[bi].entry = entry.clone()
+        }
+        f.counted = .Some(updated)
+    }
+}
+
+/// Builds a `BirWire` mixing `f32` and `f64` saturating casts into `[i32|u32; 4]`.
+priv fn f32_f64_to_int_mixed_wire(dst: SatIntDst, sid: u64) -> BirWire {
+    let (sc, cast_kind, _) = dst.spec()
+    let m = empty_module()
+    m.types = [ty_scalar(.F32), ty_scalar(.F64), ty_scalar(sc), .Array { elem: 2, len: 4 }]
+    m.refs = [tcallee(sid)]
+    let params: Vec<BirParam> = [
+        BirParam { name: "a", slot: 0, ty: 0, convention: .Read },
+        BirParam { name: "b", slot: 1, ty: 1, convention: .Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "a", ty: 0, kind: .ParamValue },
+        BirSlot { id: 1, name: "b", ty: 1, kind: .ParamValue },
+    ]
+    let insts: Vec<BirInst> = [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(.Cast { dst: 2, src_ty: 0, dst_ty: 2, kind: cast_kind, src: 0 }),
+        ir_probe_inst(.Cast { dst: 3, src_ty: 1, dst_ty: 2, kind: cast_kind, src: 1 }),
+        ir_probe_inst(.MakeTuple { dst: 4, ty: 3, elems: [2, 2, 2, 3] }),
+    ]
+    let f = ir_probe_fn(0, params, slots, 3, [0, 1, 2, 2, 3], insts, 4)
+    set_all_block_entries(mut f, [.Init, .Init])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    BirWire {
+        target: "x86_64-unknown-linux-gnu", entry_abi: .Program, arena_capacity_bytes: 0,
+        unchecked_bounds: false, module: m, library: .None,
+    }
+}
+
+/// Checks that `ir` stores the folded `<width x i32>` result with element alignment 4.
+priv fn ir_has_vec_i32_store_align4(ir: str, width: u32) -> bool {
+    let prefix = "  store <${width} x i32> %vcf_"
+    for line in ir.split("\n") {
+        if line.starts_with(prefix) && line.ends_with(", align 4") { return true }
+    }
+    false
+}
+
+/// Emits one `f32_to_int_vec_probe_wire` unit with the requested ISA and CPU attributes.
+priv fn emit_f32_to_int_ir(
+    dst: SatIntDst, target: str, n: u32, sid: u64,
+    isa: SimdIsa, attrs: TargetCpuAttrs, features: u16,
+) -> str fails { Malformed, BodyGap } {
+    let u = ir_probe_unit(f32_to_int_vec_probe_wire(dst, target, n, sid, features), [])?
+    u.simd_isa = isa
+    u.target_attrs = attrs.clone()
+    emit_fn_unit(u)?
+}
+
+/// Builds a `[u32; 4]` `BirWire` whose lanes are `f32 -> u32` `Bitcast`s (must not fold to `cvtt`).
+priv fn f32_to_u32_bitcast_wire(sid: u64) -> BirWire {
+    let w = f32_to_int_vec_probe_wire(.U32, "x86_64-unknown-linux-gnu", 4, sid, 0)
+    let n = w.module.functions[0].function.blocks[0].insts.len()
+    for i in 0..n {
+        if w.module.functions[0].function.blocks[0].insts[i].op
+            is .Cast { dst, src_ty, dst_ty, src, .. }
+        {
+            w.module.functions[0].function.blocks[0].insts[i].op = .Cast {
+                dst, src_ty, dst_ty, kind: .Bitcast, src,
+            }
+        }
+    }
+    w
+}
+
+/// Wraps an emitted `simd<f32, n> -> simd<i32, n>` unit in a C-callable `void c_<tag>(dst, src)`
+/// shim and stubs its external blame symbol so `clang` can link it standalone.
+priv fn wrap_f32_to_i32_oracle_ir(ir: str, tag: str, n: u32, sid: u64) -> str {
+    let out = std.text.replace(ir, " = external hidden constant i8", " = internal constant i8 0")
+    let sym = fn_symbol(tsym(sid))
+    let chunks = n / 4
+    let sret_ty = "[$chunks x <4 x i32>]"
+    out.push("\ndefine void @c_$tag(ptr %dst, ptr %src) nounwind {\n")
+    out.push("  call fastcc void $sym(ptr sret($sret_ty) align 16 %dst, ptr align 16 %src)\n")
+    out.push("  ret void\n}\n")
+    out
+}
+
+/// C oracle checking distinct lane order and IEEE-754 edge cases across 4-, 8-, and 16-lane casts.
+priv fn f32_to_int_oracle_c_driver() -> str {
+    let s = "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+    s.push("typedef void (*cast_fn)(uint32_t *, const float *);\n")
+    for pfx in ["i32", "u32"] {
+        for tag in ["sse2_4", "sse2_8", "sse2_16", "avx2_8", "avx2_16"] {
+            s.push("extern void c_${pfx}_${tag}(uint32_t *, const float *);\n")
+        }
+    }
+    s.push("static uint32_t ref_i32(uint32_t bits) {\n")
+    s.push("  float f; memcpy(&f, &bits, 4);\n")
+    s.push("  if (f != f) return 0;\n")
+    s.push("  if (f >= 2147483648.0f) return (uint32_t)INT32_MAX;\n")
+    s.push("  if (f < -2147483648.0f) return (uint32_t)INT32_MIN;\n")
+    s.push("  return (uint32_t)(int32_t)f;\n}\n")
+    s.push("static uint32_t ref_u32(uint32_t bits) {\n")
+    s.push("  float f; memcpy(&f, &bits, 4);\n")
+    s.push("  if (!(f > 0.0f)) return 0u;\n")
+    s.push("  if (f >= 4294967296.0f) return UINT32_MAX;\n")
+    s.push("  return (uint32_t)f;\n}\n")
+    s.push("static const uint32_t k_edges[64] = {\n")
+    s.push("  0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u,\n")
+    s.push("  0x007fffffu, 0x807fffffu, 0x00800000u, 0x80800000u,\n")
+    s.push("  0x3f7fffffu, 0xbf7fffffu, 0x3f800000u, 0xbf800000u,\n")
+    s.push("  0x4effffffu, 0x4f000000u, 0x4f000001u, 0xceffffffu,\n")
+    s.push("  0xcf000000u, 0xcf000001u, 0x7f7fffffu, 0xff7fffffu,\n")
+    s.push("  0x7f800000u, 0xff800000u, 0x7fc00000u, 0xffc00000u,\n")
+    s.push("  0x7f800001u, 0xff800001u, 0x7fffffffu, 0xffffffffu,\n")
+    s.push("  0x414b3333u, 0xc14b3333u, 0x4b7fffffu, 0xcb7fffffu,\n")
+    s.push("  0x3ff33333u, 0xc039999au, 0x40466666u, 0xc09ccccdu,\n")
+    s.push("  0x40b00000u, 0xc0d00000u, 0x40f00000u, 0xc1080000u,\n")
+    s.push("  0x41180000u, 0xc1280000u, 0x41380000u, 0xc1480000u,\n")
+    s.push("  0x41580000u, 0xc1680000u, 0x41780000u, 0xc1873333u,\n")
+    // u32 [2^31, 2^32] boundary, 2^23 exact-int boundary, and +/-0.5 truncation inputs.
+    s.push("  0x4efffffeu, 0x4f000002u, 0x4f400000u, 0x4f7ffffeu,\n")
+    s.push("  0x4f7fffffu, 0x4f800000u, 0x4f800001u, 0x50000000u,\n")
+    s.push("  0xcf7fffffu, 0xcf800000u, 0x4b000000u, 0x4b000001u,\n")
+    s.push("  0x4f2aaaaau, 0x4f555555u, 0x3f000000u, 0xbf000000u,\n")
+    s.push("};\n")
+    s.push("static int check(const char *nm, cast_fn fn, int w, int uns) {\n")
+    s.push("  _Alignas(32) float in[16]; _Alignas(32) uint32_t out[16];\n")
+    s.push("  for (int off = 0; off < 64; off += w) {\n")
+    s.push("    memcpy(in, &k_edges[off], (size_t)w * 4);\n")
+    s.push("    memset(out, 0x5a, sizeof(out));\n")
+    s.push("    fn(out, in);\n")
+    s.push("    for (int i = 0; i < w; i++) {\n")
+    s.push("      uint32_t want = uns ? ref_u32(k_edges[off + i]) : ref_i32(k_edges[off + i]);\n")
+    s.push("      if (out[i] != want) {\n")
+    s.push("        fprintf(stderr, \"%s[%d] bits=0x%08x got=0x%08x want=0x%08x\\n\",\n")
+    s.push("                nm, off + i, k_edges[off + i], out[i], want);\n")
+    s.push("        return 1;\n")
+    s.push("      }\n    }\n  }\n  return 0;\n}\n")
+    s.push("int main(void) {\n")
+    s.push("  if (check(\"i32_sse2_4\", c_i32_sse2_4, 4, 0)) return 1;\n")
+    s.push("  if (check(\"i32_sse2_8\", c_i32_sse2_8, 8, 0)) return 2;\n")
+    s.push("  if (check(\"i32_sse2_16\", c_i32_sse2_16, 16, 0)) return 3;\n")
+    s.push("  if (check(\"u32_sse2_4\", c_u32_sse2_4, 4, 1)) return 4;\n")
+    s.push("  if (check(\"u32_sse2_8\", c_u32_sse2_8, 8, 1)) return 5;\n")
+    s.push("  if (check(\"u32_sse2_16\", c_u32_sse2_16, 16, 1)) return 6;\n")
+    s.push("  __builtin_cpu_init();\n")
+    s.push("  if (__builtin_cpu_supports(\"x86-64-v3\")) {\n")
+    s.push("    if (check(\"i32_avx2_8\", c_i32_avx2_8, 8, 0)) return 7;\n")
+    s.push("    if (check(\"i32_avx2_16\", c_i32_avx2_16, 16, 0)) return 8;\n")
+    s.push("    if (check(\"u32_avx2_8\", c_u32_avx2_8, 8, 1)) return 9;\n")
+    s.push("    if (check(\"u32_avx2_16\", c_u32_avx2_16, 16, 1)) return 10;\n")
+    s.push("  }\n  printf(\"F32_TO_INT_OK\\n\");\n  return 0;\n}\n")
+    s
+}
+
+priv fn check_f32_to_int_guards(
+    dst: SatIntDst, mut sid: u64,
+) needs { std.test.Asserts } fails { Malformed, BodyGap } {
+    let lx = "x86_64-unknown-linux-gnu"
+    let v3 = TargetCpuAttrs { cpu: "x86-64-v3" }
+    let base = TargetCpuAttrs { cpu: "x86-64" }
+    let sse2_call = "call <4 x i32> @llvm.x86.sse2.cvttps2dq("
+    let avx_call = "call <8 x i32> @llvm.x86.avx.cvtt.ps2dq.256("
+
+    // x86-64-v3: 4 -> 1x sse2, 8 -> 1x avx, 16 -> 2x avx.
+    let v3_cases: Vec<(u32, u64, u64)> = [(4, 1, 0), (8, 0, 1), (16, 0, 2)]
+    for (w, want_sse2, want_avx) in v3_cases {
+        let ir = emit_f32_to_int_ir(dst, lx, w, sid, .X86Avx2, v3, 0)?
+        assert simd_count_substr(ir, sse2_call) == want_sse2
+        assert simd_count_substr(ir, avx_call) == want_avx
+        assert ir.contains("fcmp oge <$w x float>")
+        assert ir.contains("0x41E0000000000000")
+        match dst {
+            .I32 => assert ir.contains("fcmp ord <$w x float>")
+            .U32 => {
+                assert ir.contains("fcmp ogt <$w x float>")
+                assert ir.contains("0x41F0000000000000")
+                assert ir.contains("fsub <$w x float>")
+            }
+        }
+        assert ir_has_vec_i32_store_align4(ir, w)
+        assert !ir.contains("getelementptr inbounds [$w x i32]")
+        sid += 1
+    }
+
+    // Baseline x86-64 (SSE2): 4 -> 1x, 8 -> 2x, 16 -> 4x sse2.cvttps2dq.
+    let sse_cases: Vec<(u32, u64)> = [(4, 1), (8, 2), (16, 4)]
+    for (w, want_sse2) in sse_cases {
+        let ir = emit_f32_to_int_ir(dst, lx, w, sid, .Generic, base, 0)?
+        assert simd_count_substr(ir, sse2_call) == want_sse2
+        assert !ir.contains(avx_call)
+        assert ir_has_vec_i32_store_align4(ir, w)
+        sid += 1
+    }
+
+    // +avx enables 256-bit cvtt; -avx on x86-64-v3 drops back to 2x SSE2.
+    let ir_avx = emit_f32_to_int_ir(
+        dst, lx, 8, sid, .X86Ssse3, TargetCpuAttrs { cpu: "x86-64", features: "+avx" }, 0,
+    )?
+    sid += 1
+    assert simd_count_substr(ir_avx, avx_call) == 1
+
+    let ir_noavx = emit_f32_to_int_ir(
+        dst, lx, 8, sid, .X86Avx2, TargetCpuAttrs { cpu: "x86-64-v3", features: "-avx" }, 0,
+    )?
+    sid += 1
+    assert simd_count_substr(ir_noavx, sse2_call) == 2
+    assert !ir_noavx.contains(avx_call)
+
+    // Empty attrs follow SimdIsa (and fail closed on Generic).
+    let empty = TargetCpuAttrs {}
+    let ir_isa_avx = emit_f32_to_int_ir(dst, lx, 8, sid, .X86Avx2, empty, 0)?
+    sid += 1
+    assert simd_count_substr(ir_isa_avx, avx_call) == 1
+    let ir_isa_ssse3 = emit_f32_to_int_ir(dst, lx, 8, sid, .X86Ssse3, empty, 0)?
+    sid += 1
+    assert simd_count_substr(ir_isa_ssse3, sse2_call) == 2
+    let ir_isa_gen = emit_f32_to_int_ir(dst, lx, 8, sid, .Generic, empty, 0)?
+    sid += 1
+    assert !ir_isa_gen.contains("llvm.x86.")
+    assert ir_isa_gen.contains("getelementptr inbounds [8 x i32]")
+
+    // Effective @target_feature(x86: "avx512_v4") enables 256-bit cvtt; disallowed mask stays SSE2.
+    let ir_tf = emit_f32_to_int_ir(dst, lx, 8, sid, .X86Avx2, base, TARGET_FEATURE_AVX512_V4)?
+    sid += 1
+    assert simd_count_substr(ir_tf, avx_call) == 1
+    let ir_tf_off = emit_f32_to_int_ir(dst, lx, 8, sid, .Generic, base, TARGET_FEATURE_AVX512_V4)?
+    sid += 1
+    assert simd_count_substr(ir_tf_off, sse2_call) == 2
+    assert !ir_tf_off.contains(avx_call)
+
+    // Disabled SSE2, soft-float, general-regs-only, and malformed attrs fail closed.
+    let disabled: Vec<TargetCpuAttrs> = [
+        TargetCpuAttrs { cpu: "x86-64-v3", features: "-sse2" },
+        TargetCpuAttrs { cpu: "x86-64-v3", features: "-sse" },
+        TargetCpuAttrs { cpu: "x86-64-v3", features: "+soft-float" },
+        TargetCpuAttrs { cpu: "x86-64-v3", features: "+general-regs-only" },
+        TargetCpuAttrs { cpu: "x86-64-v3", features: "+avx, +soft-float" },
+        TargetCpuAttrs { cpu: "x86-64+nosse2", features: "" },
+    ]
+    for attrs in disabled {
+        let ir = emit_f32_to_int_ir(dst, lx, 8, sid, .X86Avx2, attrs, 0)?
+        assert !ir.contains("llvm.x86.")
+        assert ir.contains("getelementptr inbounds [8 x i32]")
+        sid += 1
+    }
+
+    // Non-x86-64 targets stay on their existing lowering.
+    let other: Vec<(str, SimdIsa)> = [
+        ("aarch64-apple-darwin", .Neon),
+        ("wasm32-unknown-unknown", .WasmSimd128),
+    ]
+    for (triple, isa) in other {
+        let ir = emit_f32_to_int_ir(dst, triple, 8, sid, isa, empty, 0)?
+        assert !ir.contains("llvm.x86.")
+        sid += 1
+    }
+
+    // Cross-block and mixed f32/f64 casts fall back to scalar stores (and satisfy counted bounds).
+    let w_chk = f32_to_int_vec_probe_wire(dst, lx, 8, sid, 0)
+    let f_chk = w_chk.module.functions[0].function
+    assert f_chk.counted is .Some(c_chk) && counted_bounds_ok(c_chk, f_chk)
+
+    let w_xb = f32_to_int_cross_block_wire(dst, sid)
+    let f_xb = w_xb.module.functions[0].function
+    assert f_xb.counted is .Some(c_xb) && counted_bounds_ok(c_xb, f_xb)
+    let u_xb = ir_probe_unit(w_xb, [])?
+    sid += 1
+    u_xb.simd_isa = .X86Avx2
+    u_xb.target_attrs = v3.clone()
+    let ir_xb = emit_fn_unit(u_xb)?
+    assert !ir_xb.contains("llvm.x86.")
+    assert ir_xb.contains("getelementptr inbounds [4 x i32]")
+
+    let w_mix = f32_f64_to_int_mixed_wire(dst, sid)
+    let f_mix = w_mix.module.functions[0].function
+    assert f_mix.counted is .Some(c_mix) && counted_bounds_ok(c_mix, f_mix)
+    let u_mix = ir_probe_unit(w_mix, [])?
+    sid += 1
+    u_mix.simd_isa = .X86Avx2
+    u_mix.target_attrs = v3.clone()
+    let ir_mix = emit_fn_unit(u_mix)?
+    assert !ir_mix.contains("llvm.x86.")
+    assert ir_mix.contains("getelementptr inbounds [4 x i32]")
+}
+
+test "MakeTuple [i32|u32; 4|8|16] from f32 saturating casts emits x86 cvttps2dq and guards" {
+    let lx = "x86_64-unknown-linux-gnu"
+    let v3 = TargetCpuAttrs { cpu: "x86-64-v3" }
+    let sid: u64 = 0x9200
+    check_f32_to_int_guards(.I32, mut sid)?
+    check_f32_to_int_guards(.U32, mut sid)?
+
+    // Bitcast f32 -> u32 must not be treated as a saturating float-to-int cast.
+    let u_bc = ir_probe_unit(f32_to_u32_bitcast_wire(sid), [])?
+    sid += 1
+    u_bc.simd_isa = .X86Avx2
+    u_bc.target_attrs = v3.clone()
+    let ir_bc = emit_fn_unit(u_bc)?
+    assert !ir_bc.contains("llvm.x86.")
+
+    // Shard emission deduplicates the intrinsic declaration across i32 and u32 units.
+    let u0 = ir_probe_unit(f32_to_int_vec_probe_wire(.I32, lx, 8, sid, 0), [])?
+    sid += 1
+    let u1 = ir_probe_unit(f32_to_int_vec_probe_wire(.I32, lx, 16, sid, 0), [])?
+    sid += 1
+    let u2 = ir_probe_unit(f32_to_int_vec_probe_wire(.U32, lx, 8, sid, 0), [])?
+    u0.simd_isa = .X86Avx2; u0.target_attrs = v3.clone()
+    u1.simd_isa = .X86Avx2; u1.target_attrs = v3.clone()
+    u2.simd_isa = .X86Avx2; u2.target_attrs = v3.clone()
+    let shard = emit_fn_shard([u0, u1, u2], ShardConfig { target: lx })?
+    assert simd_count_substr(shard, "declare <8 x i32> @llvm.x86.avx.cvtt.ps2dq.256(") == 1
+}
+
+test "folded x86-64 f32 -> i32/u32 vector cast emits cvttps2dq and matches IEEE-754 oracle" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let lx = "x86_64-unknown-linux-gnu"
+        let cases: Vec<(str, u32, SimdIsa, TargetCpuAttrs, Vec<str>)> = [
+            ("sse2_4", 4, .Generic, TargetCpuAttrs { cpu: "x86-64" }, ["-O3", "-march=x86-64"]),
+            ("sse2_8", 8, .Generic, TargetCpuAttrs { cpu: "x86-64" }, ["-O3", "-march=x86-64"]),
+            ("sse2_16", 16, .Generic, TargetCpuAttrs { cpu: "x86-64" }, ["-O3", "-march=x86-64"]),
+            (
+                "avx_8", 8, .X86Ssse3, TargetCpuAttrs { cpu: "x86-64", features: "+avx" },
+                ["-O3", "-march=x86-64", "-mavx"],
+            ),
+            (
+                "avx2_4", 4, .X86Avx2, TargetCpuAttrs { cpu: "x86-64-v3" },
+                ["-O3", "-march=x86-64-v3"],
+            ),
+            (
+                "avx2_8", 8, .X86Avx2, TargetCpuAttrs { cpu: "x86-64-v3" },
+                ["-O3", "-march=x86-64-v3"],
+            ),
+            (
+                "avx2_16", 16, .X86Avx2, TargetCpuAttrs { cpu: "x86-64-v3" },
+                ["-O3", "-march=x86-64-v3"],
+            ),
+            (
+                "znver4_8", 8, .X86Avx512Bw, TargetCpuAttrs { cpu: "znver4" },
+                ["-O3", "-march=znver4"],
+            ),
+        ]
+        let sid: u64 = 0x9280
+        for dst in [SatIntDst.I32, SatIntDst.U32] {
+            let (_, _, pfx) = dst.spec()
+            for (tag, w, isa, attrs, flags) in cases {
+                let ir = emit_f32_to_int_ir(dst, lx, w, sid, isa, attrs, 0)?
+                let asm = simd_compile_asm(cc, "f32_to_${pfx}_$tag", lx, flags, ir)?
+                assert asm.contains("cvttps2dq")
+                assert !asm.contains("cvttss2si") && !asm.contains("cvttss2usi")
+                sid += 1
+            }
+        }
+
+        if std.os.linux() && (std.os.host_cpu() is std.os.CpuArch.X86_64) {
+            let dir = std.os.temp_dir("/tmp", "blood-f32-i32-run")?
+            defer { let _ = (try std.os.remove_all(dir)).ok() }
+            let base = TargetCpuAttrs { cpu: "x86-64" }
+            let v3 = TargetCpuAttrs { cpu: "x86-64-v3" }
+            let oracle_units: Vec<(str, u32, SimdIsa, TargetCpuAttrs)> = [
+                ("sse2_4", 4, .Generic, base.clone()),
+                ("sse2_8", 8, .Generic, base.clone()),
+                ("sse2_16", 16, .Generic, base.clone()),
+                ("avx2_8", 8, .X86Avx2, v3.clone()),
+                ("avx2_16", 16, .X86Avx2, v3.clone()),
+            ]
+            let cargs: Vec<str> = ["-O3", "-march=x86-64", "-Wno-override-module"]
+            for dst in [SatIntDst.I32, SatIntDst.U32] {
+                let (_, _, pfx) = dst.spec()
+                for (tag, w, isa, attrs) in oracle_units {
+                    let full = "${pfx}_${tag}"
+                    let ir = emit_f32_to_int_ir(dst, lx, w, sid, isa, attrs, 0)?
+                    let wrapped = wrap_f32_to_i32_oracle_ir(ir, full, w, sid)
+                    let path = "$dir/$full.ll"
+                    shard_test_write(path, wrapped)?
+                    cargs.push(path)
+                    sid += 1
+                }
+            }
+            let main_c = "$dir/main.c"
+            let bin = "$dir/oracle"
+            shard_test_write(main_c, f32_to_int_oracle_c_driver())?
+            cargs.push(main_c)
+            cargs.push("-o")
+            cargs.push(bin.clone())
+            let _ = simd_run_checked(cc, cargs, "f32_to_int oracle build")?
+            let out = simd_run_checked(bin, [], "f32_to_int oracle run")?
+            assert out.contains("F32_TO_INT_OK")
+        }
+    }
+}

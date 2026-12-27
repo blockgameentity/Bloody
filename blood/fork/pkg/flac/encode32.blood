@@ -1,0 +1,465 @@
+/// Out-of-line signed `i64` PCM encoder for 32-bit and non-byte-multiple
+/// `4..=31`-bit PCM (1..=8 channels, RFC 9639), keeping 33-bit decorrelated
+/// stereo side channels and order-4/LPC residuals exact without widening the
+/// `i32` paths or perturbing 8/16/24-bit SIMD/hot-path codegen in
+/// `encode.blood`, `lpc.blood`, and `predict.blood`.
+namespace flac
+
+@inline(always)
+@overflow(wrap)
+priv fn load_sample_le_i64(pcm: [u8], at: u64, width: u64) -> i64 {
+    if width == 1 {
+        pcm[at].to_i8().to_i64()
+    } else if width == 2 {
+        std.bytes.load_u16_le(pcm, at).to_i16().to_i64()
+    } else if width == 3 {
+        let lo = std.bytes.load_u16_le(pcm, at).to_u32()
+        let hi = pcm[at + 2].to_u32() << 16
+        (((lo | hi) << 8).to_i32() >> 8).to_i64()
+    } else {
+        std.bytes.load_u32_le(pcm, at).to_i32().to_i64()
+    }
+}
+
+/// Verify every sign-extended little-endian whole-byte sample in `pcm` lies in
+/// `[-2^(bps-1), 2^(bps-1) - 1]`. Caller guarantees non-byte-multiple `bps` in
+/// `4..=31` and `pcm.len()` aligned to `ceil(bps / 8)`.
+@inline(never)
+@overflow(wrap)
+priv fn validate_narrow_pcm(pcm: [u8], bps: u64) fails { Error } {
+    assert bps >= 4 && bps <= 31 && (bps & 7) != 0
+    let width = (bps + 7) / 8
+    assert pcm.len() % width == 0
+    let bias = 1i64 << (bps - 1).to_i64()
+    let at = 0u64
+    let n = pcm.len()
+    while at < n {
+        let x = load_sample_le_i64(pcm, at, width)
+        if ((x + bias).to_u64() >> bps) != 0 { fail .InvalidInput }
+        at += width
+    }
+}
+
+/// Unpack one channel of interleaved sign-extended little-endian PCM (`width`
+/// in `1..=4` bytes per sample) into `i64`.
+priv fn unpack_channel_32(pcm: [u8], ch: u64, channels: u64, width: u64, mut samples: [i64]) {
+    let stride = channels * width
+    let base = ch * width
+    for i in 0..samples.len() {
+        samples[i] = load_sample_le_i64(pcm, i * stride + base, width)
+    }
+}
+
+@inline
+priv fn amplitude_i64(sum: u64, mask: u64, n: u64) -> u64 {
+    if mask == 0 { 0 } else { ((sum / n) >> mask.trailing_zeros()) + 1 }
+}
+
+/// Higher-order stereo fixed-prediction error sums for close mid/side calls.
+/// Caller ensures 5 <= left.len() <= BLOCK_SAMPLES and order in {2, 4}.
+priv fn stereo_errors_32(left: [i64], right: [i64], order: u64) -> StereoErrors {
+    let n = left.len()
+    let stride = if n > 128 { (n + 127) / 128 } else { 1u64 }
+    let errors = StereoErrors {}
+    let i = order
+    while i < n {
+        let dl = left[i] - fixed_prediction(left, i, order)
+        let dr = right[i] - fixed_prediction(right, i, order)
+        errors.left += dl.unsigned_abs()
+        errors.right += dr.unsigned_abs()
+        errors.side += (dl - dr).unsigned_abs()
+        let pm = if order == 2 {
+            2 * ((left[i - 1] + right[i - 1]) >> 1) - ((left[i - 2] + right[i - 2]) >> 1)
+        } else {
+            let a = (left[i - 1] + right[i - 1]) >> 1
+            let b = (left[i - 2] + right[i - 2]) >> 1
+            let c = (left[i - 3] + right[i - 3]) >> 1
+            let d = (left[i - 4] + right[i - 4]) >> 1
+            4 * (a + c) - 6 * b - d
+        }
+        errors.mid += (((left[i] + right[i]) >> 1) - pm).unsigned_abs()
+        errors.count += 1
+        i += stride
+    }
+    errors
+}
+
+/// Unpack a stereo block (`width` in `1..=4` bytes per sample, sign-extended
+/// LE) into `left`/`right` and select independent (1), left/side (8),
+/// side/right (9), or mid/side (10). Comparisons use `f64` as overflow-free
+/// estimates (not exact integers) because a 32-bit channel amplitude (<= 2^32)
+/// times a 33-bit side amplitude (<= 2^33), including scaled checks such as
+/// `mf * sf * 4.0`, can exceed `u64::MAX`.
+priv fn stereo_32(pcm: [u8], width: u64, mut left: [i64], mut right: [i64]) -> u8 {
+    let n = left.len()
+    let stride = width * 2
+    assert n >= 1 && n <= BLOCK_SAMPLES && right.len() == n && pcm.len() >= n * stride
+    for i in 0..n {
+        let at = i * stride
+        left[i] = load_sample_le_i64(pcm, at, width)
+        right[i] = load_sample_le_i64(pcm, at + width, width)
+    }
+    let a0 = left[0]
+    let b0 = right[0]
+    let m0 = (a0 + b0) >> 1
+    let s0 = a0 - b0
+    let sum_l = a0.unsigned_abs()
+    let sum_r = b0.unsigned_abs()
+    let sum_m = m0.unsigned_abs()
+    let sum_s = s0.unsigned_abs()
+    let bits_l = a0.to_u64()
+    let bits_r = b0.to_u64()
+    let bits_m = m0.to_u64()
+    let bits_s = s0.to_u64()
+    let prev_m = m0
+    let prev_s = s0
+    for i in 1..n {
+        let a = left[i]
+        let b = right[i]
+        let m = (a + b) >> 1
+        let s = a - b
+        bits_l |= a.to_u64()
+        bits_r |= b.to_u64()
+        bits_m |= m.to_u64()
+        bits_s |= s.to_u64()
+        sum_l += (a - left[i - 1]).unsigned_abs()
+        sum_r += (b - right[i - 1]).unsigned_abs()
+        sum_m += (m - prev_m).unsigned_abs()
+        sum_s += (s - prev_s).unsigned_abs()
+        prev_m = m
+        prev_s = s
+    }
+    let l = amplitude_i64(sum_l, bits_l, n)
+    let r = amplitude_i64(sum_r, bits_r, n)
+    let m = amplitude_i64(sum_m, bits_m, n)
+    let s = amplitude_i64(sum_s, bits_s, n)
+    let best = std.num.min<u64>(l, r)
+    let lf = l.to_f64()
+    let rf = r.to_f64()
+    let mf = m.to_f64()
+    let sf = s.to_f64()
+    let bf = best.to_f64()
+    if mf > bf && (mf * 4.0 > bf * 5.0 || n < LPC_MIN_SAMPLES) {
+        if lf * rf <= bf * sf { return 1 }
+        if l <= r {
+            for i in 0..n { right[i] = left[i] - right[i] }
+            return 8
+        }
+        for i in 0..n { left[i] = left[i] - right[i] }
+        return 9
+    }
+    if lf * rf <= mf * sf {
+        if n < LPC_MIN_SAMPLES || best == 0 || mf * sf * 4.0 > lf * rf * 5.0 { return 1 }
+        for order in [2u64, 4] {
+            let errors = stereo_errors_32(left, right, order)
+            let a = amplitude_i64(errors.left, bits_l, errors.count).to_f64()
+            let b = amplitude_i64(errors.right, bits_r, errors.count).to_f64()
+            if order == 2 && (a * 5.0 >= lf * 4.0 || b * 5.0 >= rf * 4.0) { return 1 }
+            let mid = amplitude_i64(errors.mid, bits_m, errors.count).to_f64()
+            let side = amplitude_i64(errors.side, bits_s, errors.count).to_f64()
+            if mid * side * 5.0 >= a * b * 4.0 { return 1 }
+        }
+    }
+    for i in 0..n {
+        let a = left[i]
+        let b = right[i]
+        left[i] = (a + b) >> 1
+        right[i] = a - b
+    }
+    10
+}
+
+/// Parabolic-windowed autocorrelation over `i64` samples (up to 33-bit side).
+/// Even |s| <= 2^32 with window weight <= 2048^2 stays below 2^120 << f64::MAX.
+priv fn autocorrelation_i64(samples: [i64]) -> [f64; 13] {
+    let window: [f64; 268] = [0.0; 268]
+    let sums: [simd<f64, 4>; 13] = [std.simd.f64x4.splat(0.0); 13]
+    let n_total = samples.len()
+    assert n_total >= 1 && n_total <= BLOCK_SAMPLES
+    let last = n_total - 1
+    let start = 0u64
+    while start < n_total {
+        let n = std.num.min<u64>(256, n_total - start)
+        for j in 0..n {
+            let i = start + j
+            window[12 + j] = samples[i].to_f64() * (i * (last - i)).to_f64()
+        }
+        let padded = ((n + 3) / 4) * 4
+        for j in n..padded { window[12 + j] = 0.0 }
+        let i = 12u64
+        while i < padded + 12 {
+            let v = std.simd.f64x4.load_slice(window, i)
+            for j in 0..13u64 {
+                sums[j] = std.simd.f64x4.fma(v, std.simd.f64x4.load_slice(window, i - j), sums[j])
+            }
+            i += 4
+        }
+        for j in 0..12u64 { window[j] = window[256 + j] }
+        start += n
+    }
+    let corr: [f64; 13] = [0.0; 13]
+    for j in 0..13u64 { corr[j] = std.simd.f64x4.reduce_add(sums[j]) }
+    corr
+}
+
+/// Levinson-Durbin LPC fit (orders 8 and 12) over `i64` samples, reusing `fit_from_corr`.
+priv fn fit_i64(samples: [i64]) -> Filters {
+    if samples.len() < LPC_MIN_SAMPLES { return Filters {} }
+    fit_from_corr(autocorrelation_i64(samples))
+}
+
+/// Compute folded fixed-prediction residuals and partition sums for `order < n`.
+/// Returns false if any residual hits or exceeds 2^31 in magnitude (RFC 9639 §9.2.7).
+priv fn eval_fixed_i64(
+    order: u64, samples: [i64], wasted: u64, parts: u64, mut folded: [u32], mut sums: [u64],
+) -> bool {
+    let n = samples.len()
+    let size = n / parts
+    let w = wasted.to_i64()
+    for part in 0..parts {
+        let start = if part == 0 { order } else { part * size }
+        let end = (part + 1) * size
+        let acc = 0u64
+        for i in start..end {
+            let diff = samples[i] - fixed_prediction(samples, i, order)
+            let res = if wasted == 0 { diff } else { diff >> w }
+            let f = fold_residual(res)
+            if f > 4_294_967_294u64 { return false }
+            folded[i] = f.to_u32()
+            acc += f
+        }
+        sums[part] = acc
+    }
+    true
+}
+
+/// Compute folded LPC residuals and partition sums for `order <= 12`.
+/// Caller ensures `|samples[i]| < 2^32` (32-bit PCM in `[-2^31, 2^31 - 1]`, or 33-bit stereo side `a - b` in `[-(2^32 - 1), 2^32 - 1]`),
+/// `|coeffs[j]| <= 2^14`, `wasted <= 32`, and `filter.shift <= 15`, so every
+/// sum is below 2^50 and `shift <= 47`.
+/// Returns false if any residual hits or exceeds 2^31 in magnitude (RFC 9639 §9.2.7).
+priv fn eval_lpc_i64(
+    filter: Filter, samples: [i64], wasted: u64, parts: u64, mut folded: [u32], mut sums: [u64],
+) -> bool {
+    let n = samples.len()
+    let order = filter.order
+    let size = n / parts
+    let w = wasted.to_i64()
+    let shift = filter.shift.to_i64() + w
+    let c = [
+        filter.coeffs[0].to_i64(), filter.coeffs[1].to_i64(),
+        filter.coeffs[2].to_i64(), filter.coeffs[3].to_i64(),
+        filter.coeffs[4].to_i64(), filter.coeffs[5].to_i64(),
+        filter.coeffs[6].to_i64(), filter.coeffs[7].to_i64(),
+        filter.coeffs[8].to_i64(), filter.coeffs[9].to_i64(),
+        filter.coeffs[10].to_i64(), filter.coeffs[11].to_i64(),
+    ]
+    for part in 0..parts {
+        let start = if part == 0 { order } else { part * size }
+        let end = (part + 1) * size
+        let acc = 0u64
+        for i in start..end {
+            let sum = 0i64
+            for j in 0..order { sum += c[order - 1 - j] * samples[i - order + j] }
+            let raw = samples[i]
+            let val = if wasted == 0 { raw } else { raw >> w }
+            let res = val - (sum >> shift)
+            let f = fold_residual(res)
+            if f > 4_294_967_294u64 { return false }
+            folded[i] = f.to_u32()
+            acc += f
+        }
+        sums[part] = acc
+    }
+    true
+}
+
+priv fn score_candidate_32(
+    pred: Prediction, n: u64, width: u64, trial: [u32], mut sums: [u64], mut best: Plan, mut best_exact: u64,
+) -> bool {
+    let cand = Plan { bits: best_exact + n }
+    consider(mut cand, pred, n, width, mut sums)
+    if cand.prediction is .Verbatim { return false }
+    let eb = exact_bits(cand, trial)
+    if eb < best_exact {
+        best = cand
+        best_exact = eb
+        return true
+    }
+    false
+}
+
+/// Encode one `depth`-bit subframe (`4..=33`), choosing constant, verbatim, fixed (0..=4),
+/// or LPC (orders 8 and 12) while rejecting any residual outside `(-2^31, 2^31)`.
+priv fn write_subframe_32(
+    mut w: Writer, samples: [i64], depth: u64, mut errors: [u32], mut alt: [u32], mut out: [u8],
+) {
+    let n = samples.len()
+    let first = samples[0]
+    let all_bits = first.to_u64()
+    let constant = true
+    for i in 1..n {
+        let s = samples[i]
+        all_bits |= s.to_u64()
+        if s != first { constant = false }
+        if !constant && (all_bits & 1) != 0 { break }
+    }
+    if constant {
+        write_bits(mut w, 8, 0)
+        write_bits(mut w, depth, first.to_u64())
+        return
+    }
+    let wasted = all_bits.trailing_zeros()
+    let width = depth - wasted
+    let parts = partition_count(n)
+    let sums: [u64; 32] = [0; 32]
+    let best = Plan { bits: n * width }
+    let best_exact = n * width
+    let use_alt = false
+
+    let filters = fit_i64(samples)
+    if filters.short is .Some(filter) {
+        if eval_lpc_i64(filter, samples, wasted, parts, mut errors, mut sums[..parts]) {
+            let _ = score_candidate_32(.Linear(filter), n, width, errors, mut sums[..parts], mut best, mut best_exact)
+        }
+    }
+    for order in 0..5u64 {
+        if order >= n { break }
+        let pred = Prediction.Fixed(order)
+        if use_alt {
+            if eval_fixed_i64(order, samples, wasted, parts, mut errors, mut sums[..parts])
+                && score_candidate_32(pred, n, width, errors, mut sums[..parts], mut best, mut best_exact) {
+                use_alt = false
+            }
+        } else {
+            if eval_fixed_i64(order, samples, wasted, parts, mut alt, mut sums[..parts])
+                && score_candidate_32(pred, n, width, alt, mut sums[..parts], mut best, mut best_exact) {
+                use_alt = true
+            }
+        }
+    }
+    if filters.long is .Some(filter) {
+        let pred = Prediction.Linear(filter)
+        if use_alt {
+            if eval_lpc_i64(filter, samples, wasted, parts, mut errors, mut sums[..parts])
+                && score_candidate_32(pred, n, width, errors, mut sums[..parts], mut best, mut best_exact) {
+                use_alt = false
+            }
+        } else {
+            if eval_lpc_i64(filter, samples, wasted, parts, mut alt, mut sums[..parts])
+                && score_candidate_32(pred, n, width, alt, mut sums[..parts], mut best, mut best_exact) {
+                use_alt = true
+            }
+        }
+    }
+
+    let codes = if use_alt { alt[..n] } else { errors[..n] }
+    let (kind, order) = match best.prediction {
+        .Verbatim => (1u64, n),
+        .Fixed(p) => (8 + p, p),
+        .Linear(f) => (31 + f.order, f.order),
+    }
+    write_bits(mut w, 8, (kind << 1) | (if wasted == 0 { 0u64 } else { 1u64 }))
+    if wasted != 0 { write_unary(mut w, wasted - 1) }
+    let w_shift = wasted.to_i64()
+    for i in 0..order {
+        let s = if wasted == 0 { samples[i] } else { samples[i] >> w_shift }
+        write_bits(mut w, width, s.to_u64())
+    }
+    if best.prediction is .Verbatim { return }
+    if best.prediction is .Linear(filter) {
+        write_bits(mut w, 4, LPC_PRECISION - 1)
+        write_bits(mut w, 5, filter.shift.to_u64())
+        for c in filter.coeffs[0..filter.order] { write_bits(mut w, LPC_PRECISION, c.to_i64().to_u64()) }
+    }
+    write_bits(mut w, 2, best.parameter_bits - 4)
+    write_bits(mut w, 4, best.partition_order)
+    let count = n >> best.partition_order
+    assert out.len() == RICE_STAGE_LEN
+    for part in 0..(1u64 << best.partition_order) {
+        let k = best.rice[part].to_u64()
+        write_bits(mut w, best.parameter_bits, k)
+        let start = if part == 0 { order } else { part * count }
+        assert k <= 30 && w.used < 8
+        write_partition_into(mut w, codes[start..(part + 1) * count], k, mut out)
+    }
+}
+
+/// Encode a single validated 32-bit or non-byte-multiple `4..=31`-bit FLAC frame
+/// (header, subframes, padding, CRC-16) into `w` and return its encoded byte length.
+@inline(never)
+priv fn encode_block_32(
+    mut w: Writer,
+    format: Format,
+    pcm: [u8],
+    block: u64,
+    index: u64,
+    mut left: Vec<i64>,
+    mut right: Vec<i64>,
+    mut errors: Vec<u32>,
+    mut alt: Vec<u32>,
+    mut out: Vec<u8>,
+) -> u64 {
+    let channels = format.channels.to_u64()
+    let depth = format.bits_per_sample.to_u64()
+    let width = (depth + 7) / 8
+    let first = w.bytes.len()
+    if channels == 2 {
+        let assignment = stereo_32(pcm, width, mut left.slice_mut(0, block), mut right.slice_mut(0, block))
+        write_header(mut w, format, block, assignment, index)
+        let first_depth = if assignment == 9 { depth + 1 } else { depth }
+        let second_depth = if assignment == 8 || assignment == 10 { depth + 1 } else { depth }
+        write_subframe_32(
+            mut w, left.view_of()[..block], first_depth,
+            mut errors.slice_mut(0, block), mut alt.slice_mut(0, block), mut out.slice_mut(0, out.len()),
+        )
+        write_subframe_32(
+            mut w, right.view_of()[..block], second_depth,
+            mut errors.slice_mut(0, block), mut alt.slice_mut(0, block), mut out.slice_mut(0, out.len()),
+        )
+    } else {
+        write_header(mut w, format, block, format.channels - 1, index)
+        for ch in 0..channels {
+            unpack_channel_32(pcm, ch, channels, width, mut left.slice_mut(0, block))
+            write_subframe_32(
+                mut w, left.view_of()[..block], depth,
+                mut errors.slice_mut(0, block), mut alt.slice_mut(0, block), mut out.slice_mut(0, out.len()),
+            )
+        }
+    }
+    pad_byte(mut w)
+    let checksum = crc16(w.bytes.view_of()[first..w.bytes.len()])
+    write_bits(mut w, 16, checksum.to_u64())
+    w.bytes.len() - first
+}
+
+/// Encode a validated complete 32-bit or non-byte-multiple `4..=31`-bit PCM
+/// stream into a native `fLaC` container.
+@inline(never)
+priv fn encode_stream_32(format: Format, pcm_le: [u8], stride: u64, total: u64) -> Vec<u8> {
+    let blocks = stream_block_count(total)
+    let w = begin_stream_writer(format, pcm_le, total, blocks)
+
+    let cap = std.num.min<u64>(total, BLOCK_SAMPLES)
+    let stereo_cap = if format.channels == 2 { cap } else { 0u64 }
+    let left = Vec.filled(cap, 0i64)
+    let right = Vec.filled(stereo_cap, 0i64)
+    let errors = Vec.filled(cap, 0u32)
+    let alt = Vec.filled(cap, 0u32)
+    let out = Vec.filled(RICE_STAGE_LEN, 0u8)
+    let min_frame = 0xff_ffffu64
+    let max_frame = 0u64
+    for index in 0..blocks {
+        let start = index * BLOCK_SAMPLES
+        let block = std.num.min<u64>(BLOCK_SAMPLES, total - start)
+        let pcm = pcm_le[start * stride..(start + block) * stride]
+        let size = encode_block_32(
+            mut w, format, pcm, block, index,
+            mut left, mut right, mut errors, mut alt, mut out,
+        )
+        min_frame = std.num.min<u64>(min_frame, size)
+        max_frame = std.num.max<u64>(max_frame, size)
+    }
+    finish_stream_writer(mut w, min_frame, max_frame)
+    w.bytes
+}

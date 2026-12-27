@@ -1,0 +1,770 @@
+/// Schema `Builder`, instruction emission, `ChoiceTrie`, tag dispatch, and `any` JSON.
+namespace grammar;
+
+priv fn new_builder(vocab_h: u64, dialect: u32, flags: u32) -> Builder {
+    let any_whitespace: bool = (flags & FLAG_ANY_WHITESPACE) != 0u32;
+    let strict_mode: bool = if (flags & FLAG_HAS_STRICT_OVERRIDE) != 0u32 {
+        (flags & FLAG_STRICT_MODE) != 0u32
+    } else if (flags & FLAG_STRICT_MODE) != 0u32 {
+        true
+    } else {
+        dialect == DIALECT_XGRAMMAR
+    };
+    let any_order: bool = (flags & FLAG_ANY_ORDER) != 0u32;
+
+    let insts: Vec<Inst> = [];
+    insts.push(Inst.Eof); // PC_EOF == 0
+    insts.push(Inst.End); // PC_END == 1
+    Builder {
+        vocab_h,
+        dialect,
+        any_whitespace,
+        strict_mode,
+        any_order,
+        has_forks: false,
+        err_code: 0i32,
+        parse_depth: 0u32,
+        ref_expansions: 0u32,
+        insts,
+        lits: [],
+        ct_nodes: [],
+        ct_edges: [],
+        ct_node_props: [],
+        pats: [],
+        tds: [],
+        dfas: [],
+        dyn_objs: [],
+        dyn_extras: [],
+        dep_reqs: [],
+        ord_stops: [],
+        ord_has_later_req: [],
+        any_val_pc: -1i32,
+        any_val_no_ws_pc: -1i32,
+        ref_paths: [],
+        ref_pcs: [],
+    }
+}
+
+@inline
+priv fn mark_err(mut b: Builder, code: i32) {
+    if b.err_code == 0i32 {
+        b.err_code = code;
+    };
+}
+
+priv fn emit_inst(mut b: Builder, inst: Inst) -> u32 {
+    if b.insts.len() >= MAX_INSTS {
+        mark_err(mut b, ERR_LIMIT);
+        return PC_EOF
+    };
+    let pc: u32 = b.insts.len().to_u32();
+    b.insts.push(inst);
+    pc
+}
+
+priv fn emit_ws(mut b: Builder, next: u32) -> u32 {
+    if !b.any_whitespace { return next };
+    emit_inst(mut b, Inst.Ws { next })
+}
+
+priv fn emit_ws_or_space(mut b: Builder, next: u32) -> u32 {
+    if b.any_whitespace { emit_ws(mut b, next) } else { emit_lit_bytes(mut b, b" ", next) }
+}
+
+priv fn emit_colon_ws(mut b: Builder, next: u32) -> u32 {
+    if b.any_whitespace {
+        let ws_val: u32 = emit_ws(mut b, next);
+        let col: u32 = emit_lit_bytes(mut b, b":", ws_val);
+        emit_ws(mut b, col)
+    } else {
+        emit_lit_bytes(mut b, b": ", next)
+    }
+}
+
+priv fn emit_comma_ws(mut b: Builder, next: u32) -> u32 {
+    let after_comma: u32 = emit_ws_or_space(mut b, next);
+    let comma_pc: u32 = emit_lit_bytes(mut b, b",", after_comma);
+    emit_ws(mut b, comma_pc)
+}
+
+priv fn emit_array_after(mut b: Builder, elem_with_ws: u32, min_items: u32, max_items: u32, close_next: u32) -> u32 {
+    let after_body: u32 = emit_inst(mut b, Inst.End);
+    let after_ws: u32 = emit_ws(mut b, after_body);
+    b.insts[after_body.to_u64()] = Inst.ArrayAfter {
+        elem_pc: elem_with_ws, min_items, max_items, after_pc: after_ws, close_next,
+    };
+    after_ws
+}
+
+priv fn emit_bounded_array(mut b: Builder, elem_pc: u32, min_items: u32, max_items: u32, close_next: u32) -> u32 {
+    let elem_with_ws: u32 = emit_ws_or_space(mut b, elem_pc);
+    let after_ws: u32 = emit_array_after(mut b, elem_with_ws, min_items, max_items, close_next);
+    let first_elem_pc: u32 = emit_ws(mut b, elem_pc);
+    let arr_open: u32 = emit_inst(mut b, Inst.ArrayOpen {
+        elem_pc: first_elem_pc, min_items, max_items, after_pc: after_ws, close_next,
+    });
+    let after_lbrack: u32 = emit_ws(mut b, arr_open);
+    emit_lit_bytes(mut b, b"[", after_lbrack)
+}
+
+priv fn emit_lit_bytes(mut b: Builder, bytes: [u8], next: u32) -> u32 {
+    if bytes.len == 0u64 { return next };
+    if b.lits.len() + bytes.len > 16777216u64 {
+        mark_err(mut b, ERR_LIMIT);
+        return PC_EOF
+    };
+    let off: u32 = b.lits.len().to_u32();
+    for i in 0..bytes.len { b.lits.push(bytes[i]); };
+    emit_inst(mut b, Inst.Lit { off, len: bytes.len.to_u32(), next })
+}
+
+priv fn byte_dfa_equal(a: ByteDfa, c: ByteDfa) -> bool {
+    if a.num_states != c.num_states || a.start_state != c.start_state
+        || a.uses_utf8_transducer != c.uses_utf8_transducer
+        || a.has_char_bounds != c.has_char_bounds
+        || a.min_chars != c.min_chars || a.max_chars != c.max_chars {
+        return false
+    };
+    if a.trans.len() != c.trans.len() || a.accept.len() != c.accept.len() { return false };
+    for i in 0..a.trans.len() {
+        if a.trans[i] != c.trans[i] { return false };
+    };
+    for i in 0..a.accept.len() {
+        if a.accept[i] != c.accept[i] { return false };
+    };
+    true
+}
+
+priv const MAX_DFAS: u64 = 16384u64;
+priv const MAX_PATS: u64 = 65536u64;
+
+priv fn push_dfa(mut b: Builder, move dfa: ByteDfa) -> Option<u16> {
+    if b.dfas.len() >= MAX_DFAS {
+        mark_err(mut b, ERR_LIMIT);
+        return .None
+    };
+    let dfa_id: u16 = b.dfas.len().to_u16();
+    b.dfas.push(dfa);
+    .Some(dfa_id)
+}
+
+/// Emit a "Dfa" instruction, interning the table: an identical "ByteDfa" already in "b.dfas"
+/// is reused by id instead of being pushed a second time (dedupes enum/pattern/format tables
+/// that repeat across properties, "$$ref" targets, and "oneOf" branches).
+priv fn emit_dfa_inst(mut b: Builder, move dfa: ByteDfa, quoted: bool, forbid_num_cont: bool, next: u32) -> u32 {
+    if b.dfas.len() >= MAX_DFAS {
+        mark_err(mut b, ERR_LIMIT);
+        return PC_EOF
+    };
+    for i in 0..b.dfas.len() {
+        if byte_dfa_equal(b.dfas[i], dfa) {
+            let reused: u16 = i.to_u16();
+            return emit_inst(mut b, Inst.Dfa { dfa_id: reused, quoted, forbid_num_cont, next })
+        };
+    };
+    let dfa_id: u16 = b.dfas.len().to_u16();
+    b.dfas.push(dfa);
+    emit_inst(mut b, Inst.Dfa { dfa_id, quoted, forbid_num_cont, next })
+}
+
+priv fn emit_fork_chain(mut b: Builder, pcs: [u32]) -> Option<u32> {
+    if b.err_code != 0i32 { return .None };
+    if pcs.len == 0u64 { return .None };
+    if pcs.len == 1u64 { return .Some(pcs[0]) };
+    b.has_forks = true;
+    let acc: u32 = pcs[pcs.len - 1u64];
+    let i: u64 = pcs.len - 1u64;
+    while i > 0u64 {
+        i -= 1u64;
+        acc = emit_inst(mut b, Inst.Fork { first: pcs[i], second: acc });
+    };
+    if b.err_code != 0i32 { return .None };
+    .Some(acc)
+}
+
+priv fn push_json_escaped_quoted(mut dst: Vec<u8>, s: str) {
+    dst.push('"');
+    push_json_wire_unescaped_inner(mut dst, s);
+    dst.push('"');
+}
+
+/// Safe `u32` cursor reader capped at `MAX_BOUND_VAL` (`0x7fff_fffe`) — never overflows or truncates!
+priv fn cursor_as_u32_checked(cur: std.json.Cursor) -> Option<u32> {
+    let raw_opt: Option<[u8]> = try { .Some(cur.raw()?) } catch { std.json.Bad { .. } => .None };
+    let .Some(raw) = raw_opt else { return .None };
+    // JSON integer bounds can also be written like `10.0` in some JSON Schema tests
+    let .Some(dec) = parse_raw_decimal(raw) else { return .None };
+    if dec.neg || dec.frac.len() > 0u64 || dec.int_val > MAX_BOUND_VAL {
+        return .None
+    };
+    .Some(dec.int_val.to_u32())
+}
+
+/// Build a `ChoiceTrie` inside `b.ct_nodes` / `b.ct_edges` (and `b.ct_node_props` when `record_prop_lists` is true).
+priv fn build_choice_trie_ex(
+    mut b: Builder,
+    arena: [u8],
+    branches: [BranchSpec],
+    record_prop_lists: bool,
+) -> u32 {
+    let t_head: Vec<i32> = [-1i32];
+    let t_prop: Vec<i16> = [-1i16];
+    let t_target: Vec<i32> = [-1i32];
+    let t_ret: Vec<i32> = [-1i32];
+    let t_avail: Vec<u64> = [0u64];
+    let e_byte: Vec<u8> = [];
+    let e_child: Vec<u32> = [];
+    let e_next: Vec<i32> = [];
+
+    let visit_node: Vec<u32> = [];
+    let visit_prop: Vec<u16> = [];
+
+    for bi in 0..branches.len {
+        let br: BranchSpec = branches[bi];
+        let leaf_mask: u64 = if br.prop_idx >= 0i16 {
+            if br.prop_idx < 63i16 { 1u64 << br.prop_idx.to_u64() } else { 0x4000_0000_0000_0000u64 }
+        } else {
+            0xffff_ffff_ffff_ffffu64
+        };
+        t_avail[0] = t_avail[0] | leaf_mask;
+        if record_prop_lists && br.prop_idx >= 0i16 {
+            visit_node.push(0u32);
+            visit_prop.push(br.prop_idx.to_u16());
+        };
+        let u: u64 = 0u64;
+        let s: u64 = br.off.to_u64();
+        let e: u64 = s + br.len.to_u64();
+        for p in s..e {
+            let ch: u8 = arena[p];
+            let ei: i32 = t_head[u];
+            let found: i32 = -1i32;
+            while ei >= 0i32 {
+                let eu: u64 = ei.to_u64();
+                if e_byte[eu] == ch {
+                    found = e_child[eu].to_i32();
+                    break
+                };
+                ei = e_next[eu];
+            };
+            if found >= 0i32 {
+                u = found.to_u64();
+                t_avail[u] = t_avail[u] | leaf_mask;
+            } else {
+                let nn: u64 = t_head.len();
+                if b.ct_nodes.len() + nn >= MAX_CT_NODES {
+                    mark_err(mut b, ERR_LIMIT);
+                    return 0u32
+                };
+                t_head.push(-1i32);
+                t_prop.push(-1i16);
+                t_target.push(-1i32);
+                t_ret.push(-1i32);
+                t_avail.push(leaf_mask);
+                let ne: i32 = e_byte.len().to_i32();
+                e_byte.push(ch);
+                e_child.push(nn.to_u32());
+                e_next.push(t_head[u]);
+                t_head[u] = ne;
+                u = nn;
+            };
+            if record_prop_lists && br.prop_idx >= 0i16 {
+                visit_node.push(u.to_u32());
+                visit_prop.push(br.prop_idx.to_u16());
+            };
+        };
+        t_prop[u] = br.prop_idx;
+        t_target[u] = br.target_pc;
+        t_ret[u] = br.push_ret_pc;
+    };
+
+    let n_local: u64 = t_head.len();
+    let p_off_local: Vec<u32> = [];
+    let p_len_local: Vec<u16> = [];
+
+    if record_prop_lists {
+        let cnts: Vec<u16> = Vec.with_capacity<u16>(n_local);
+        for _ in 0..n_local { cnts.push(0u16); };
+        for vi in 0..visit_node.len() {
+            let nu: u64 = visit_node[vi].to_u64();
+            cnts[nu] += 1u16;
+        };
+        let base_plist: u32 = b.ct_node_props.len().to_u32();
+        let acc_p: u32 = 0u32;
+        let wr_pos: Vec<u32> = Vec.with_capacity<u32>(n_local);
+        for u in 0..n_local {
+            p_off_local.push(base_plist + acc_p);
+            wr_pos.push(base_plist + acc_p);
+            p_len_local.push(cnts[u]);
+            acc_p += cnts[u].to_u32();
+        };
+        for _ in 0..acc_p.to_u64() { b.ct_node_props.push(0u16); };
+        // `branches` are inserted in ascending `prop_idx` order `0, 1, ..., np-1`,
+        // so each node's `ct_node_props` slice is automatically sorted ascending!
+        for vi in 0..visit_node.len() {
+            let nu: u64 = visit_node[vi].to_u64();
+            let pos: u64 = wr_pos[nu].to_u64();
+            b.ct_node_props[pos] = visit_prop[vi];
+            wr_pos[nu] += 1u32;
+        };
+    };
+
+    let base_node: u32 = b.ct_nodes.len().to_u32();
+    for u in 0..n_local {
+        let edge_off: u32 = b.ct_edges.len().to_u32();
+        let elen: u16 = 0u16;
+        let ei: i32 = t_head[u];
+        while ei >= 0i32 {
+            let eu: u64 = ei.to_u64();
+            b.ct_edges.push(CTrieEdge { byte: e_byte[eu], child: base_node + e_child[eu] });
+            elen += 1u16;
+            ei = e_next[eu];
+        };
+        if elen > 0u16 && t_target[u] >= 0i32 {
+            b.has_forks = true;
+        };
+        let poff: u32 = if record_prop_lists { p_off_local[u] } else { 0u32 };
+        let plen: u16 = if record_prop_lists { p_len_local[u] } else { 0u16 };
+        b.ct_nodes.push(CTrieNode {
+            edge_off,
+            edge_len: elen,
+            prop_idx: t_prop[u],
+            target_pc: t_target[u],
+            push_ret_pc: t_ret[u],
+            avail_mask: t_avail[u],
+            prop_list_off: poff,
+            prop_list_len: plen,
+        });
+    };
+    base_node
+}
+
+@inline
+priv fn build_choice_trie(mut b: Builder, arena: [u8], branches: [BranchSpec]) -> u32 {
+    build_choice_trie_ex(mut b, arena, branches, false)
+}
+
+/// Hardened Aho-Corasick multi-pattern DFA for `TagDispatch`:
+///   - `u32` transitions (`TD_DEAD_U32`, `TD_TRIG_BIT_U32`) — zero `0x8000` `u16` collision!
+///   - `MAX_TD_STATES = 65,536` budget guard
+///   - `O(S + \sum L_j)` failure-link DAG walk for active suffixes — zero `O(S * P * L^2)` DoS!
+priv fn build_tag_dispatch(
+    mut b: Builder,
+    pat_arena: [u8],
+    specs: [BranchSpec],
+    can_eof_flag: bool,
+    next_pc: u32,
+) -> u32 {
+    let node_trans: Vec<i32> = [];
+    for _ in 0..256u64 { node_trans.push(-1i32); };
+    let node_out: Vec<i32> = [-1i32];
+    let node_depth: Vec<u16> = [0u16];
+    let trig_target_pc: Vec<u32> = [];
+    let trig_push_ret_pc: Vec<i32> = [];
+
+    let all_lt: bool = true;
+    let pat_bytes: Vec<u8> = [];
+    let pat_offs: Vec<u32> = [];
+    let pat_lens: Vec<u16> = [];
+
+    // Record `(trie_node, pat_idx)` pairs for non-leaf prefixes (`1 <= d < pat_len`) so active suffixes take `O(S + \sum L_j)`!
+    let visit_tnode: Vec<u32> = [];
+    let visit_pidx: Vec<u32> = [];
+
+    for i in 0..specs.len {
+        let sp: BranchSpec = specs[i];
+        if sp.len > 0u32 {
+            if sp.len > 16384u32 || pat_bytes.len() + sp.len.to_u64() > 65536u64 {
+                mark_err(mut b, ERR_LIMIT);
+                return PC_EOF
+            };
+            let s: u64 = sp.off.to_u64();
+            let e: u64 = s + sp.len.to_u64();
+            if pat_arena[s] != '<' { all_lt = false; };
+
+            let pidx: u32 = pat_offs.len().to_u32();
+            let poff: u32 = pat_bytes.len().to_u32();
+            for p in s..e { pat_bytes.push(pat_arena[p]); };
+            pat_offs.push(poff);
+            pat_lens.push(sp.len.to_u16());
+
+            let u: u64 = 0u64;
+            for p in s..e {
+                let ch: u64 = pat_arena[p].to_u64();
+                let nxt: i32 = node_trans[u * 256u64 + ch];
+                if nxt >= 0i32 {
+                    u = nxt.to_u64();
+                } else {
+                    let nn: u64 = node_out.len();
+                    if nn >= MAX_TD_STATES {
+                        mark_err(mut b, ERR_LIMIT);
+                        return PC_EOF
+                    };
+                    for _ in 0..256u64 { node_trans.push(-1i32); };
+                    node_out.push(-1i32);
+                    node_depth.push(((p - s) + 1u64).to_u16());
+                    node_trans[u * 256u64 + ch] = nn.to_i32();
+                    u = nn;
+                };
+                if p + 1u64 < e {
+                    visit_tnode.push(u.to_u32());
+                    visit_pidx.push(pidx);
+                };
+            };
+            if sp.target_pc < 0i32 {
+                node_out[u] = -2i32;
+            } else if node_out[u] == -1i32 {
+                let tidx: i32 = trig_target_pc.len().to_i32();
+                trig_target_pc.push(sp.target_pc.to_u32());
+                trig_push_ret_pc.push(sp.push_ret_pc);
+                node_out[u] = tidx;
+            };
+        };
+    };
+
+    let n_states: u64 = node_out.len();
+
+    // Group `visit_pidx` by `trie_node` in `O(S + \sum L_j)`
+    let tn_cnt: Vec<u16> = Vec.with_capacity<u16>(n_states);
+    for _ in 0..n_states { tn_cnt.push(0u16); };
+    for vi in 0..visit_tnode.len() {
+        let tu: u64 = visit_tnode[vi].to_u64();
+        tn_cnt[tu] += 1u16;
+    };
+    let tn_off: Vec<u32> = Vec.with_capacity<u32>(n_states);
+    let tn_wr: Vec<u32> = Vec.with_capacity<u32>(n_states);
+    let tn_sum: u32 = 0u32;
+    for u in 0..n_states {
+        tn_off.push(tn_sum);
+        tn_wr.push(tn_sum);
+        tn_sum += tn_cnt[u].to_u32();
+    };
+    let tn_pats: Vec<u32> = Vec.with_capacity<u32>(tn_sum.to_u64());
+    for _ in 0..tn_sum.to_u64() { tn_pats.push(0u32); };
+    for vi in 0..visit_tnode.len() {
+        let tu: u64 = visit_tnode[vi].to_u64();
+        let pos: u64 = tn_wr[tu].to_u64();
+        tn_pats[pos] = visit_pidx[vi];
+        tn_wr[tu] += 1u32;
+    };
+
+    let fail_link: Vec<u32> = Vec.with_capacity<u32>(n_states);
+    for _ in 0..n_states { fail_link.push(0u32); };
+    let queue: Vec<u32> = Vec.with_capacity<u32>(n_states);
+
+    for c in 0..256u64 {
+        let nxt: i32 = node_trans[c];
+        if nxt >= 0i32 {
+            fail_link[nxt.to_u64()] = 0u32;
+            queue.push(nxt.to_u32());
+        } else {
+            node_trans[c] = 0i32;
+        };
+    };
+
+    let qh: u64 = 0u64;
+    while qh < queue.len() {
+        let u: u64 = queue[qh].to_u64();
+        qh += 1u64;
+        let f: u64 = fail_link[u].to_u64();
+        if node_out[u] == -1i32 && node_out[f] != -1i32 {
+            node_out[u] = node_out[f];
+        };
+        for c in 0..256u64 {
+            let nxt: i32 = node_trans[u * 256u64 + c];
+            if nxt >= 0i32 {
+                let nu: u64 = nxt.to_u64();
+                fail_link[nu] = node_trans[f * 256u64 + c].to_u32();
+                queue.push(nu.to_u32());
+            } else {
+                node_trans[u * 256u64 + c] = node_trans[f * 256u64 + c];
+            };
+        };
+    };
+
+    let trans: Vec<u32> = Vec.with_capacity<u32>(n_states * 256u64);
+    for u in 0..n_states {
+        for c in 0..256u64 {
+            let dst: u64 = node_trans[u * 256u64 + c].to_u64();
+            let out_k: i32 = node_out[dst];
+            if out_k == -2i32 {
+                trans.push(TD_DEAD_U32);
+            } else if out_k >= 0i32 {
+                trans.push(TD_TRIG_BIT_U32 | out_k.to_u32());
+            } else {
+                trans.push(dst.to_u32());
+            };
+        };
+    };
+
+    // Walk failure-link chain `v = u, fail_link[u], ...` to collect exact active suffixes in `O(S + #suffixes)`!
+    let state_suf_off: Vec<u32> = Vec.with_capacity<u32>(n_states);
+    let state_suf_len: Vec<u16> = Vec.with_capacity<u16>(n_states);
+    let active_suffixes: Vec<TdActiveSuffix> = [];
+    state_suf_off.push(0u32);
+    state_suf_len.push(0u16);
+
+    for u in 1..n_states {
+        let soff: u32 = active_suffixes.len().to_u32();
+        let scnt: u16 = 0u16;
+        let v_cur: u64 = u;
+        while v_cur > 0u64 {
+            let k_dep: u32 = node_depth[v_cur].to_u32();
+            let p_start: u64 = tn_off[v_cur].to_u64();
+            let p_end: u64 = p_start + tn_cnt[v_cur].to_u64();
+            for pi_i in p_start..p_end {
+                let pj: u64 = tn_pats[pi_i].to_u64();
+                active_suffixes.push(TdActiveSuffix {
+                    rem_off: pat_offs[pj] + k_dep,
+                    rem_len: pat_lens[pj] - k_dep.to_u16(),
+                });
+                scnt += 1u16;
+            };
+            v_cur = fail_link[v_cur].to_u64();
+        };
+        state_suf_off.push(soff);
+        state_suf_len.push(scnt);
+    };
+
+    let td_id: u16 = b.tds.len().to_u16();
+    b.tds.push(TagDispatchTable {
+        num_states: n_states.to_u32(),
+        trans,
+        trig_target_pc,
+        trig_push_ret_pc,
+        can_eof: can_eof_flag,
+        all_lt,
+        pat_bytes,
+        state_suf_off,
+        state_suf_len,
+        active_suffixes,
+    });
+    emit_inst(mut b, Inst.TagDispatch { td_id, next: next_pc })
+}
+
+@derive(Copy)
+priv struct ParsedPatternSeg {
+    priv bitmap: [u64; 4],
+    priv min_len: u32,
+    priv max_len: u32,
+}
+
+/// Fast-path detector for simple anchored `^[ascii-class]{min,max}$` (no `.`, no `[^...]`, no multi-byte UTF-8).
+/// Overflow-safe quantifier parsing (`u64` capped at `MAX_BOUND_VAL`, zero `@overflow(trap)`).
+priv fn parse_fast_anchored_pattern(pat: [u8], dialect: u32) -> Option<Vec<ParsedPatternSeg>> {
+    if pat.len < 2u64 || pat[0] != '^' || pat[pat.len - 1u64] != '$' { return .None };
+    let i: u64 = 1u64;
+    let end: u64 = pat.len - 1u64;
+    let segs: Vec<ParsedPatternSeg> = [];
+    while i < end {
+        let bm: [u64; 4] = [0u64; 4];
+        let c: u8 = pat[i];
+        if c >= 0x80u8 || c == '(' || c == ')' || c == '|' || c == '^' || c == '$' || c == '.' {
+            return .None
+        };
+        if c == '[' {
+            i += 1u64;
+            if i >= end || pat[i] == '^' { return .None };
+            let closed: bool = false;
+            while i < end {
+                if pat[i] == ']' { closed = true; i += 1u64; break };
+                let ch_lo: u8 = pat[i];
+                if ch_lo >= 0x80u8 || ch_lo == '"' { return .None };
+                if ch_lo == '[' && i + 1u64 < end {
+                    let ch_next: u8 = pat[i + 1u64];
+                    if ch_next == ':' || ch_next == '.' || ch_next == '=' { return .None };
+                };
+                if ch_lo == '\\' {
+                    i += 1u64;
+                    if i >= end { return .None };
+                    let esc: u8 = pat[i];
+                    if esc == 'd' { bm_set_range_json_ascii(mut bm, '0', '9'); i += 1u64; }
+                    else if esc == 'w' {
+                        bm_set_range_json_ascii(mut bm, 'a', 'z');
+                        bm_set_range_json_ascii(mut bm, 'A', 'Z');
+                        bm_set_range_json_ascii(mut bm, '0', '9');
+                        bm_set_json_ascii(mut bm, '_');
+                        i += 1u64;
+                    } else if esc == '-' || esc == '_' || esc == '.' || esc == ':' || esc == '/' || esc == '+' {
+                        if dialect != DIALECT_XGRAMMAR && esc == '/' && dialect != DIALECT_RFC8259 { return .None };
+                        bm_set_json_ascii(mut bm, esc);
+                        i += 1u64;
+                    } else {
+                        return .None
+                    };
+                    if i + 1u64 < end && pat[i] == '-' && pat[i + 1u64] != ']' { return .None };
+                } else {
+                    i += 1u64;
+                    if i + 1u64 < end && pat[i] == '-' && pat[i + 1u64] != ']' {
+                        i += 1u64;
+                        let ch_hi: u8 = pat[i];
+                        if ch_hi >= 0x80u8 || ch_hi == '\\' || ch_hi < ch_lo { return .None };
+                        i += 1u64;
+                        if ch_lo <= '"' && '"' <= ch_hi { return .None };
+                        if ch_lo <= '\\' && '\\' <= ch_hi { return .None };
+                        bm_set_range_json_ascii(mut bm, ch_lo, ch_hi);
+                    } else {
+                        bm_set_json_ascii(mut bm, ch_lo);
+                    };
+                };
+            };
+            if !closed { return .None };
+        } else if c == '\\' {
+            i += 1u64;
+            if i >= end { return .None };
+            let esc: u8 = pat[i];
+            i += 1u64;
+            if esc == 'd' { bm_set_range_json_ascii(mut bm, '0', '9'); }
+            else if esc == 'w' {
+                bm_set_range_json_ascii(mut bm, 'a', 'z');
+                bm_set_range_json_ascii(mut bm, 'A', 'Z');
+                bm_set_range_json_ascii(mut bm, '0', '9');
+                bm_set_json_ascii(mut bm, '_');
+            } else if esc == '.' || esc == '-' || esc == ':' {
+                bm_set_json_ascii(mut bm, esc);
+            } else {
+                return .None
+            };
+        } else {
+            if c == '"' { return .None };
+            i += 1u64;
+            bm_set_json_ascii(mut bm, c);
+        };
+
+        let qmin: u32 = 1u32;
+        let qmax: u32 = 1u32;
+        if i < end {
+            let q: u8 = pat[i];
+            if q == '?' { qmin = 0u32; qmax = 1u32; i += 1u64; }
+            else if q == '*' { qmin = 0u32; qmax = NO_BOUND; i += 1u64; }
+            else if q == '+' { qmin = 1u32; qmax = NO_BOUND; i += 1u64; }
+            else if q == '{' {
+                i += 1u64;
+                let n1_u64: u64 = 0u64;
+                let has1: bool = false;
+                while i < end && pat[i] >= '0' && pat[i] <= '9' {
+                    n1_u64 = n1_u64 * 10u64 + (pat[i] - '0').to_u64();
+                    if n1_u64 > MAX_BOUND_VAL { return .None };
+                    has1 = true;
+                    i += 1u64;
+                };
+                if !has1 || i >= end { return .None };
+                let n1: u32 = n1_u64.to_u32();
+                if pat[i] == '}' {
+                    qmin = n1; qmax = n1; i += 1u64;
+                } else if pat[i] == ',' {
+                    i += 1u64;
+                    if i < end && pat[i] == '}' {
+                        qmin = n1; qmax = NO_BOUND; i += 1u64;
+                    } else {
+                        let n2_u64: u64 = 0u64;
+                        let has2: bool = false;
+                        while i < end && pat[i] >= '0' && pat[i] <= '9' {
+                            n2_u64 = n2_u64 * 10u64 + (pat[i] - '0').to_u64();
+                            if n2_u64 > MAX_BOUND_VAL { return .None };
+                            has2 = true;
+                            i += 1u64;
+                        };
+                        let n2: u32 = n2_u64.to_u32();
+                        if !has2 || i >= end || pat[i] != '}' || n2 < n1 { return .None };
+                        qmin = n1; qmax = n2; i += 1u64;
+                    };
+                } else {
+                    return .None
+                };
+            };
+            if i < end && pat[i] == '?' { return .None };
+        };
+        segs.push(ParsedPatternSeg { bitmap: bm, min_len: qmin, max_len: qmax });
+    };
+    if segs.len() == 0u64 { return .None };
+    .Some(segs)
+}
+
+/// Ensure built-in recursive `AnyJson` instructions exist (used ONLY for genuine `{}` / `true` schemas!).
+priv fn ensure_any_json(mut b: Builder) -> u32 {
+    if b.any_val_pc >= 0i32 { return b.any_val_pc.to_u32() };
+
+    let obj_first_pc: u32 = b.insts.len().to_u32();
+    b.insts.push(Inst.End); // +0: untyped object after '{'
+    b.insts.push(Inst.Str { bounded: false, min_len: 0u32, max_len: NO_BOUND, next: PC_END }); // +1
+    b.insts.push(Inst.Num { next: PC_END }); // +2
+
+    let off_true: u32 = b.lits.len().to_u32();
+    for ch in b"true" { b.lits.push(ch); };
+    b.insts.push(Inst.Lit { off: off_true, len: 4u32, next: PC_END }); // +3
+
+    let off_false: u32 = b.lits.len().to_u32();
+    for ch in b"false" { b.lits.push(ch); };
+    b.insts.push(Inst.Lit { off: off_false, len: 5u32, next: PC_END }); // +4
+
+    let off_null: u32 = b.lits.len().to_u32();
+    for ch in b"null" { b.lits.push(ch); };
+    b.insts.push(Inst.Lit { off: off_null, len: 4u32, next: PC_END }); // +5
+
+    let any_no_ws_pc: u32 = b.insts.len().to_u32();
+    b.insts.push(Inst.End);
+    b.any_val_no_ws_pc = any_no_ws_pc.to_i32();
+    let any_entry: u32 = emit_ws(mut b, any_no_ws_pc);
+    b.any_val_pc = any_entry.to_i32();
+
+    let arr_after_body_pc: u32 = b.insts.len().to_u32();
+    b.insts.push(Inst.End);
+    let arr_after_ws: u32 = emit_ws(mut b, arr_after_body_pc);
+    let next_elem_entry: u32 = if b.any_whitespace { any_entry } else { emit_lit_bytes(mut b, b" ", any_no_ws_pc) };
+    b.insts[arr_after_body_pc.to_u64()] = Inst.ArrayAfter {
+        elem_pc: next_elem_entry,
+        min_items: 0u32,
+        max_items: NO_BOUND,
+        after_pc: arr_after_ws,
+        close_next: PC_END,
+    };
+    let arr_open_body: u32 = emit_inst(mut b, Inst.ArrayOpen {
+        elem_pc: any_entry,
+        min_items: 0u32,
+        max_items: NO_BOUND,
+        after_pc: arr_after_ws,
+        close_next: PC_END,
+    });
+    let arr_first_pc: u32 = emit_ws(mut b, arr_open_body);
+    b.insts[any_no_ws_pc.to_u64()] = Inst.AnyVal { obj_first_pc, arr_first_pc };
+
+    let obj_after_body: u32 = b.insts.len().to_u32();
+    b.insts.push(Inst.End);
+    let obj_after_ws: u32 = emit_ws(mut b, obj_after_body);
+    let call_val: u32 = emit_inst(mut b, Inst.Call { callee: any_entry, ret: obj_after_ws });
+    let after_key: u32 = if b.any_whitespace {
+        let colon_pc: u32 = emit_lit_bytes(mut b, b":", call_val);
+        emit_ws(mut b, colon_pc)
+    } else {
+        emit_lit_bytes(mut b, b": ", call_val)
+    };
+    let key_str_pc: u32 = emit_inst(mut b, Inst.Str { bounded: false, min_len: 0u32, max_len: NO_BOUND, next: after_key });
+    let after_comma_key: u32 = emit_ws_or_space(mut b, key_str_pc);
+
+    b.insts[obj_after_body.to_u64()] = Inst.ObjAfter {
+        trie_root: after_comma_key.to_i32(),
+        allow_close: true,
+        close_next: PC_END,
+    };
+
+    let key_body_open: u32 = emit_inst(mut b, Inst.Str {
+        bounded: false,
+        min_len: STR_ALREADY_OPEN_SENTINEL,
+        max_len: NO_BOUND,
+        next: after_key,
+    });
+    let q_arena: [u8; 1] = b"\"";
+    let q_specs: [BranchSpec; 1] = [BranchSpec {
+        off: 0u32, len: 1u32, prop_idx: -1i16, target_pc: key_body_open.to_i32(), push_ret_pc: -1i32,
+    }];
+    let q_root: u32 = build_choice_trie(mut b, q_arena, q_specs);
+    let obj_open_inner: u32 = emit_inst(mut b, Inst.ObjOpen {
+        trie_root: q_root.to_i32(),
+        allow_close: true,
+        close_next: PC_END,
+    });
+    let obj_open_ws: u32 = emit_ws(mut b, obj_open_inner);
+    b.insts[obj_first_pc.to_u64()] = Inst.Jump { target: obj_open_ws };
+
+    any_entry
+}

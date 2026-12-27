@@ -1,0 +1,373 @@
+namespace bsqlite
+
+test "spill playback preserves repeat boundaries and a direct large write" {
+    provide { std.sys.MemFs } {
+        let out = Output { buf: std.bytes.Bytes.new(), scratch: "/" }
+        defer out.release()
+        let a: Vec<u8> = Vec.filled(48_000, 'a')
+        let b: Vec<u8> = Vec.filled(36_000, 'b')
+        let direct: Vec<u8> = Vec.filled(70_000, 'd')
+        let expected = std.bytes.Bytes.new()
+        for i in 0..3u64 {
+            for j in 0..3u64 {
+                put_bytes(mut out, a.view_of())?
+                expected.push_bytes(a.view_of())
+            }
+            put_bytes(mut out, direct.view_of())?
+            expected.push_bytes(direct.view_of())
+            for j in 0..2u64 {
+                put_bytes(mut out, b.view_of())?
+                expected.push_bytes(b.view_of())
+            }
+        }
+        put_byte(mut out, 0)?
+        expected.push_byte(0)
+        let sink = std.sys.Fs.open("/out", .Truncate)?
+        let raw = std.os.into_raw(move sink)
+        defer close_file(.Some(raw))
+        assert std.sys.Fs.read("/out")?.len() == 0
+        out.publish(raw)?
+        let written = std.sys.Fs.read("/out")?
+        assert written.view_of().eq(expected.view_of())
+    }
+}
+
+test "staged changes stay in order beyond the repeated-block budget" {
+    provide { std.sys.MemFs } {
+        let out = Output { buf: std.bytes.Bytes.new(), scratch: "/" }
+        defer out.release()
+        let expected = std.bytes.Bytes.new()
+        // Vary both the encoded length and the boundary bytes. A second
+        // occurrence past the coalescing limit is a literal spill.
+        for i in 1..145u64 {
+            let part = Vec.filled(i, i.to_u8())
+            for _ in 0..3u64 {
+                put_bytes(mut out, part.view_of())?
+                expected.push_bytes(part.view_of())
+                out.ensure_room(FLUSH_AT)?
+            }
+        }
+        let fd = std.os.into_raw(std.sys.Fs.open("/out", .Truncate)?)
+        defer close_file(.Some(fd))
+        out.publish(fd)?
+        let delivered = std.sys.Fs.read("/out")?
+        assert delivered.view_of().eq(expected.view_of())
+    }
+}
+
+test "signed and real projections stay within the spill block and replay byte for byte" {
+    provide { std.sys.MemFs } {
+        let out = Output { buf: std.bytes.Bytes.new(), scratch: "/" }
+        defer out.release()
+        let pad: Vec<u8> = Vec.filled(FLUSH_AT - 2, 'z')
+        let expected = std.bytes.Bytes.new()
+        for i in 0..2u64 {
+            put_bytes(mut out, pad.view_of())?
+            expected.push_bytes(pad.view_of())
+            if i == 0 {
+                push_owned(OwnedVal.Int(std.i64.MIN), mut out)?
+                expected.push_str("-9223372036854775808")
+            } else {
+                push_owned(OwnedVal.Real(-1234.5), mut out)?
+                expected.push_str("-1234.5")
+            }
+            assert out.block_size() <= FLUSH_AT
+            put_byte(mut out, '\n')?
+            expected.push_byte('\n')
+            assert out.last_size <= FLUSH_AT
+            assert out.buf.len() <= SPILL_BATCH
+        }
+        let fd = std.os.into_raw(std.sys.Fs.open("/out", .Truncate)?)
+        defer close_file(.Some(fd))
+        out.publish(fd)?
+        let written = std.sys.Fs.read("/out")?
+        assert written.view_of().eq(expected.view_of())
+    }
+}
+
+test "a completed spill fails before a later expression or statement" {
+    let bytes = Vec.filled(40_000, 'x')
+    let part = std.text.from_utf8_slice(bytes.view_of())?
+    for tail in [",abs(-9223372036854775808)", "; SELECT bad FROM missing"] {
+        let sql = "SELECT '$part', '$part'$tail"
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs } {
+                let fd = std.os.into_raw(std.sys.Fs.open("/out", .Truncate)?)
+                defer close_file(.Some(fd))
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1, space: 0 })
+                assert try {
+                    let _ = execute_script_in("/db", sql, false, fd, "/")?
+                    false
+                } catch { e => e is .Io }
+                assert std.sys.Fs.read("/out")?.len() == 0
+            }
+        }
+    }
+}
+
+test "repeat playback survives batch rollover, a statement flush and a short final run" {
+    provide { std.sys.MemFs } {
+        let out = Output { buf: std.bytes.Bytes.new(), scratch: "/" }
+        defer out.release()
+        let part: Vec<u8> = Vec.filled(FLUSH_AT - 16, 'x')
+        let expected = std.bytes.Bytes.new()
+        let count: u64 = SPILL_BATCH / FLUSH_AT
+        for i in 0u64..(count + 3) {
+            // Distinct blocks are identical right up to the last byte.
+            part[FLUSH_AT - 17] = i.to_u8()
+            let copies = if i + 1 == count { count + 3 } else { 1 }
+            for j in 0..copies {
+                put_bytes(mut out, part.view_of())?
+                expected.push_bytes(part.view_of())
+                if j == 1 { out.flush_ready()? }
+                assert out.block_size() <= FLUSH_AT
+                assert out.buf.len() <= SPILL_BATCH
+            }
+        }
+        assert out.repeats.len() == 1
+        assert out.repeats[0].extra == count + 2
+        let fd = std.os.into_raw(std.sys.Fs.open("/out", .Truncate)?)
+        defer close_file(.Some(fd))
+        out.publish(fd)?
+        let written = std.sys.Fs.read("/out")?
+        assert written.view_of().eq(expected.view_of())
+    }
+}
+
+test "stdio playback matches descriptor playback across repeats, a direct write and the tail" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let out = Output.staged("/")
+        defer out.release()
+        let part: Vec<u8> = Vec.filled(FLUSH_AT - 16, 'x')
+        let direct: Vec<u8> = Vec.filled(70_000, 'd')
+        let expected = std.bytes.Bytes.new()
+        let count: u64 = SPILL_BATCH / FLUSH_AT
+        for i in 0u64..(count + 3) {
+            part[FLUSH_AT - 17] = i.to_u8()
+            let copies = if i + 1 == count { count + 3 } else { 1 }
+            for _ in 0..copies {
+                put_bytes(mut out, part.view_of())?
+                expected.push_bytes(part.view_of())
+            }
+        }
+        put_bytes(mut out, direct.view_of())?
+        expected.push_bytes(direct.view_of())
+        put_bytes(mut out, b"tail\n")?
+        expected.push_str("tail\n")
+        assert out.repeats.len() == 1
+        out.publish_stdio()?
+        let got_out = std.sys.Stdio.Capture.stdout_bytes()
+        assert got_out.view_of().eq(expected.view_of())
+        assert std.sys.Fs.list("/")?.len() == 0
+    }
+}
+
+test "execute_script_stdio writes small answers from memory and spills only past FLUSH_AT" {
+    let bytes = Vec.filled(40_000, 'x')
+    let part = std.text.from_utf8_slice(bytes.view_of())?
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        std.sys.Fs.write("/s.db", test_bytes(FIXTURE_BASIC))?
+        // The scratch directory does not exist: a small answer must not need it.
+        let _ = execute_script_stdio("/s.db", "SELECT 'a' AS x", true, "/scratch")?
+        let _ = execute_script_stdio("/s.db", "SELECT 'b'; SELECT 'c'", false, "/scratch")?
+        let small_out = std.sys.Stdio.Capture.stdout_bytes()
+        assert (std.text.from_utf8_slice(small_out.view_of()) ?? "") == "x\na\nb\nc\n"
+        assert !std.sys.Fs.exists("/scratch")?
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Past FLUSH_AT without a scratch directory the spill fails, and nothing escapes.
+        assert try {
+            let _ = execute_script_stdio("/s.db", "SELECT '$part', '$part'", false, "/scratch")?
+            false
+        } catch { e => e is .Io }
+        assert std.sys.Stdio.Capture.stdout_bytes().len() == 0
+
+        std.sys.Fs.make_dir_all("/scratch")?
+        let _ = execute_script_stdio("/s.db", "SELECT '$part', '$part'", false, "/scratch")?
+        let want = std.bytes.Bytes.new()
+        want.push_str("$part\t$part\n")
+        let big_out = std.sys.Stdio.Capture.stdout_bytes()
+        assert big_out.view_of().eq(want.view_of())
+        assert std.sys.Fs.list("/scratch")?.len() == 0
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.BrokenPipe, std.sys.Clock.Fixed } {
+        std.sys.Fs.write("/s.db", test_bytes(FIXTURE_BASIC))?
+        assert try {
+            let _ = execute_script_stdio("/s.db", "SELECT 'a'", false, "")?
+            false
+        } catch { e => e is .BrokenPipe }
+    }
+}
+
+/// `n` copies of `x`, to size an answer against FLUSH_AT.
+priv fn filled_text(n: u64) -> str fails { std.Malformed } {
+    let bytes: Vec<u8> = Vec.filled(n, 'x')
+    std.text.from_utf8_slice(bytes.view_of())?
+}
+
+test "a number ending within FLUSH_AT stays in memory, and an answer past it needs scratch" {
+    // 65,510 + tab + `1` + newline = 65,513 bytes; 65,532 + tab + `12` + newline = 65,536.
+    let near = filled_text(65_510)?
+    let full = filled_text(65_532)?
+    // 65,533 + tab + `12` + newline = 65,537 (the newline crosses); 65,534 + tab + `12` +
+    // newline = 65,538 (the number itself crosses and is re-appended past the seal).
+    let past = filled_text(65_533)?
+    let over = filled_text(65_534)?
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        std.sys.Fs.write("/s.db", test_bytes(FIXTURE_BASIC))?
+        let _ = execute_script_stdio("/s.db", "SELECT '$near', 1", false, "/scratch")?
+        let _ = execute_script_stdio("/s.db", "SELECT '$full', 12", false, "/scratch")?
+        let want = std.bytes.Bytes.new()
+        want.push_str("$near\t1\n$full\t12\n")
+        let small_out = std.sys.Stdio.Capture.stdout_bytes()
+        assert small_out.view_of().eq(want.view_of())
+        assert !std.sys.Fs.exists("/scratch")?
+        std.sys.Stdio.Capture.clear_stdout()
+
+        for wide in [past.clone(), over.clone()] {
+            assert try {
+                let _ = execute_script_stdio("/s.db", "SELECT '$wide', 12", false, "/scratch")?
+                false
+            } catch { e => e is .Io }
+            let none = std.sys.Stdio.Capture.stdout_bytes()
+            assert none.len() == 0
+        }
+
+        std.sys.Fs.make_dir_all("/scratch")?
+        let _ = execute_script_stdio("/s.db", "SELECT '$past', 12", false, "/scratch")?
+        let _ = execute_script_stdio("/s.db", "SELECT '$over', 12", false, "/scratch")?
+        let want_big = std.bytes.Bytes.new()
+        want_big.push_str("$past\t12\n$over\t12\n")
+        let big_out = std.sys.Stdio.Capture.stdout_bytes()
+        assert big_out.view_of().eq(want_big.view_of())
+        assert std.sys.Fs.list("/scratch")?.len() == 0
+    }
+}
+
+test "a short private spill is rejected before the consumer sees its header" {
+    provide { std.sys.MemFs } {
+        let out = Output { buf: std.bytes.Bytes.new(), scratch: "/" }
+        defer out.release()
+        let part = Vec.filled(40_000, 'm')
+        put_bytes(mut out, b"header\n")?
+        for _ in 0..3u64 { put_bytes(mut out, part.view_of())? }
+        out.flush_ready()?
+        let .Some(file) = out.spill else { fail Error.Io }
+        let writer = std.os.from_raw(file.writer)
+        let shortened = try { std.sys.Fs.truncate(writer, 11)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = std.os.into_raw(move writer)
+        assert shortened
+        let fd = std.os.into_raw(std.sys.Fs.open("/out", .Truncate)?)
+        defer close_file(.Some(fd))
+        assert try { out.publish(fd)?; false } catch { e => e is .Io }
+        assert std.sys.Fs.read("/out")?.len() == 0
+    }
+}
+
+test "a spill failure during sparse DELETE RETURNING aborts before COMMIT with no later mutation or output" {
+    let pad_bytes: Vec<u8> = Vec.filled(196, 'r')
+    let pad = std.text.from_utf8_slice(pad_bytes.view_of())?
+    let seed = "PRAGMA page_size=4096; PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER NOT NULL, s TEXT NOT NULL); CREATE INDEX ik ON t(k); INSERT INTO t VALUES(1,1,'row-1-$pad')"
+    let want_spill = std.bytes.Bytes.new()
+    for i in 1..41u64 {
+        if i > 1 { seed.push(",($i,1,'row-$i-$pad')") }
+        let s = "row-$i-$pad"
+        want_spill.push_str("$i\t$s$s$s$s$s$s$s$s$s\n")
+    }
+    for i in 41..46u64 { seed.push(",($i,2,'keep-$i-$pad')") }
+    seed.push("; PRAGMA wal_checkpoint(TRUNCATE)")
+    // No statement follows COMMIT: only staged_outcome on DELETE RETURNING prevents COMMIT from landing.
+    let del_spill = "BEGIN; DELETE FROM t WHERE k=1 RETURNING id, s||s||s||s||s||s||s||s||s; COMMIT"
+    let del_inline = "BEGIN; DELETE FROM t WHERE k=1 RETURNING id; COMMIT"
+
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/scratch")?
+            let seed_fd = std.os.into_raw(std.sys.Fs.open("/seed_out", .Truncate)?)
+            defer close_file(.Some(seed_fd))
+            let _ = execute_script_with("/db", seed, false, seed_fd, "/scratch", .Keep)?
+            std.sys.Fs.remove("/seed_out")?
+            let db_before = std.sys.Fs.read("/db")?
+            assert std.sys.Fs.read("/db-wal")?.len() == 0
+            let index_bytes = if shared_wal_supported() { GUARD_SHM_REGION } else { 0 }
+            let budget = db_before.len() + index_bytes + 40_960
+
+            // Leave 40 KiB free with or without a shared index. This fits COMMIT's
+            // WAL frames (~20.6 KiB), but not the first ~65 KiB RETURNING spill.
+            let fail_fd = std.os.into_raw(std.sys.Fs.open("/out", .Truncate)?)
+            defer close_file(.Some(fail_fd))
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: budget })
+            let failed = try {
+                let _ = execute_script_with("/db", del_spill, false, fail_fd, "/scratch", .Keep)?
+                false
+            } catch { e => e is .Full }
+            assert failed
+            assert std.sys.Fs.read("/out")?.len() == 0
+            let db_after_fail = std.sys.Fs.read("/db")?
+            assert db_after_fail.view_of().eq(db_before.view_of())
+            assert std.sys.Fs.read("/db-wal")?.len() == 0
+            assert std.sys.Fs.list("/scratch")?.len() == 0
+
+            // Under the exact same space budget, the non-spilling sparse DELETE + COMMIT succeeds,
+            // proving the WAL commit itself fit and was held back solely by the earlier spill error.
+            let inline_fd = std.os.into_raw(std.sys.Fs.open("/out", .Truncate)?)
+            defer close_file(.Some(inline_fd))
+            let _ = execute_script_in("/db", del_inline, false, inline_fd, "/scratch")?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+
+            let check_fd = std.os.into_raw(std.sys.Fs.open("/chk", .Truncate)?)
+            defer close_file(.Some(check_fd))
+            let _ = execute_script_in("/db", "SELECT count(*) FROM t NOT INDEXED; SELECT count(*) FROM t INDEXED BY ik", false, check_fd, "/scratch")?
+            let chk_mid = std.sys.Fs.read("/chk")?
+            assert (std.text.from_utf8_slice(chk_mid.view_of()) ?? "") == "5\n5\n"
+
+            // Restore the checkpointed snapshot and verify the spilling DELETE RETURNING commits and replays byte-for-byte.
+            std.sys.Fs.write("/db", db_before)?
+            std.sys.Fs.write("/db-wal", [])?
+            let ok_fd = std.os.into_raw(std.sys.Fs.open("/out", .Truncate)?)
+            defer close_file(.Some(ok_fd))
+            let _ = execute_script_in("/db", del_spill, false, ok_fd, "/scratch")?
+            let published = std.sys.Fs.read("/out")?
+            assert published.len() > FLUSH_AT && published.view_of().eq(want_spill.view_of())
+            assert std.sys.Fs.list("/scratch")?.len() == 0
+
+            let after_fd = std.os.into_raw(std.sys.Fs.open("/chk", .Truncate)?)
+            defer close_file(.Some(after_fd))
+            let _ = execute_script_in("/db", "SELECT count(*) FROM t NOT INDEXED; SELECT count(*) FROM t INDEXED BY ik", false, after_fd, "/scratch")?
+            let chk_after = std.sys.Fs.read("/chk")?
+            assert (std.text.from_utf8_slice(chk_after.view_of()) ?? "") == "5\n5\n"
+        }
+    }
+}
+
+test "a 65536-byte SELECT followed by an empty-output INSERT never opens scratch" {
+    let exact_bytes = Vec.filled(65_533, 'x')
+    let exact = std.text.from_utf8_slice(exact_bytes.view_of())?
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        std.sys.Fs.write("/s.db", test_bytes(FIXTURE_BASIC))?
+        let script = "SELECT '$exact', 1; INSERT INTO empty VALUES (1, 2);"
+        let _ = execute_script_stdio("/s.db", script, false, "/scratch")?
+        let got = std.sys.Stdio.Capture.stdout_bytes()
+        assert got.len() == 65_536
+        assert !std.sys.Fs.exists("/scratch")?
+    }
+}
+
+test "Spill.open leaves no orphan scratch file when verify_locked_path fails" {
+    provide { std.sys.MemFs, DaFaultCtrlMem } {
+        DaFaultCtrl.arm(DA_FAIL_STAT)
+        let failed = false
+        provide { DaFaultFs } {
+            failed = match (try Spill.open("/")) {
+                .Ok(s) => {
+                    std.sys.close_quiet(std.os.from_raw(s.reader))
+                    std.sys.close_quiet(std.os.from_raw(s.writer))
+                    false
+                }
+                .Err(e) => e is .Io,
+            }
+        }
+        assert failed && !DaFaultCtrl.take(DA_FAIL_STAT, "")
+        assert std.sys.Fs.list("/")?.len() == 0
+    }
+}

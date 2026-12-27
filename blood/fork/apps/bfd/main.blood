@@ -1,0 +1,1416 @@
+/// `bfd`: a fast file finder with `fd`'s ergonomics, in Blood only. Plain patterns stay a
+/// substring search (one SWAR pass, no regex compile), `-g` is the same linear glob matcher the
+/// ignore rules use, only a real regex reaches `pkg/regex`, and multi-directory trees fan out
+/// across work-stealing parallel workers (`pkg/walk/par_walk.blood`).
+namespace bfd
+
+/// The release triple on its own: `--version` prints `bfd ` before it. The version and usage
+/// text derive from it, so the number is stated once.
+priv const VERSION_TRIPLE: str = "0.1.5"
+
+priv const VERSION: str = "bfd ${VERSION_TRIPLE}"
+
+priv const USAGE: str = "bfd ${VERSION_TRIPLE} — a file finder in Blood\n\nusage: bfd [OPTIONS] [PATTERN] [PATH...]\n\n  -e, --extension EXT     only files with this extension (repeatable)\n  -t, --type TYPE         f|file, d|directory|dir, l|symlink, x|executable, e|empty,\n                          s|socket, p|pipe, b|block-device, c|char-device (repeatable)\n  -d, --max-depth N       do not descend deeper than N\n      --min-depth N       only entries at least N deep\n      --exact-depth N     only entries exactly N deep\n  -H, --hidden            include hidden entries (--no-hidden overrides it)\n  -I, --no-ignore         do not read .fdignore, .gitignore, .ignore or .git/info/exclude\n      --no-ignore-vcs     keep .ignore and .fdignore, skip .gitignore/.git/info/exclude\n      --ignore-vcs        undo --no-ignore-vcs\n      --no-ignore-parent  skip .gitignore/.ignore/.fdignore above each search root\n      --ignore-parent     undo --no-ignore-parent\n      --no-require-git    apply git ignore files outside a repository too\n      --require-git       undo --no-require-git (the default)\n      --ignore-file FILE  also read FILE as a .gitignore-format rule file (repeatable, lowest tier)\n      --ignore-contain NAME   skip a directory holding an entry named NAME (e.g. CACHEDIR.TAG)\n  -u, --unrestricted      -H -I\n  -L, --follow            follow symbolic links\n      --no-follow         do not follow symbolic links (default)\n  -E, --exclude GLOB      skip entries matching GLOB (repeatable; a malformed glob is refused)\n  -C, --base-directory DIR   run the search from DIR (records print relative to it)\n      --search-path DIR   an alternative root set to a positional PATH (repeatable)\n      --tracked           list Git's tracked files under each PATH (reads .git/index, no tree walk)\n      --and PATTERN       also require PATTERN (repeatable; a regex unless -g/-F/--exact)\n  -S, --size SPEC         only files of this size: [+|-]N[b|k|m|g|t|ki|mi|gi|ti] (repeatable)\n      --changed-within WHEN   only entries modified in the last WHEN (10min, 2h, 3d, 1w, 1mo, 1y, 2 hours) or after a date (2020-01-01, 2020-01-01T12:00:00Z)\n      --change-newer-than WHEN, --newer WHEN, --changed-after WHEN   aliases of --changed-within\n      --changed-before WHEN   only entries modified before that same kind of WHEN\n      --change-older-than WHEN, --older WHEN   aliases of --changed-before\n  -o, --owner USER:GROUP  only entries owned by USER and/or GROUP (a numeric id, a name from\n                          /etc/passwd or /etc/group, or on macOS a Directory Services account;\n                          a leading ! excludes; POSIX only, refused on Windows)\n  -x, --exec CMD...       run CMD once per result instead of printing it\n  -X, --exec-batch CMD... run CMD once with every result (placeholders: {}, {/}, {//}, {.}, {/.})\n      --batch-size N      the most results one -X child takes (0 = bfd's own cap)\n  -j, --threads N         worker threads for parallel search (0 = auto: up to 32, or 8 on\n                          macOS; 1 = serial)\n  -1                      stop after the first result\n  -l, --list-details      list results like 'ls -l -h' (one row per entry, as fd's batch ls)\n      --max-results N     stop after N results\n      --prune             do not descend into directories that match\n      --one-file-system   do not cross filesystem boundaries\n  -F, --fixed-strings     PATTERN is a plain substring (alias: --literal)\n  -g, --glob              PATTERN is a shell glob\n      --exact             PATTERN must equal the whole name (or path with -p), literally\n      --regex             PATTERN is a regular expression (the default; undoes -g)\n  -p, --full-path         match the full absolute path, as fd does\n  -i, --ignore-case       fold ASCII case (default: smart case)\n  -s, --case-sensitive    never fold case\n  -0, --print0            end each path with NUL\n  -a, --absolute-path     print absolute paths (--relative-path overrides it)\n      --relative-path     undo -a/--absolute-path\n      --path-separator SEP    print SEP between path components instead of the native separator\n      --format TEMPLATE   print TEMPLATE per result: {}, {/}, {//}, {.}, {/.}; {{ and }} are literal\n      --strip-cwd-prefix[=auto|always|never]  drop a leading ./ (default: auto; keeps ./ for -0, -x/-X, or explicit PATH)\n  -c, --color WHEN        never, always or auto\n      --hyperlink[=auto|always|never]  wrap each path in an OSC 8 file:// link (bare = auto)\n  -q, --quiet             no output; stop at the first match\n      --has-results       alias for --quiet: exit 1 when nothing matched\n      --show-errors       report entries the walk could not read (fd is quiet by default)\n  -h, --help              this text\n  -V, --version           the version\n\n.fdignore rules outrank .ignore, .gitignore and the global gitignore, as in fd.\n--tracked reads the file set from Git's index: exactly the paths 'git ls-files' names under each\nPATH, so untracked and ignored files never appear and a deleted path still does. It reads\n<git_dir>/index and lists nothing else, stat'ing a worktree file only for -t e, -t x, -S and\n--changed-*. Dot-entries stay hidden unless -H is passed, -t d matches only submodule entries, and -I/-u/-L/\n--prune/--one-file-system have nothing to act on. Outside a repository it exits 1.\nExits 0 after a search that ran (1 only for -q/--has-results with no match, when no\nroot could be searched, or when --tracked found no repository), 2 on a bad command line.\n"
+
+priv enum Fault {
+    Usage,
+    Help,
+    Version,
+    /// A leaf-only pattern holds `/`, so it can never match; `fd` refuses it too.
+    NeedsFullPath,
+    /// A refusal already worded for the reader: the flag and the value it refused, never a bare
+    /// "bad command line".
+    Message { text: str },
+}
+
+/// Whether a relative result keeps the `./` `fd` prints (see `keeps_cwd_prefix`).
+@derive(Copy)
+priv enum StripCwd {
+    Auto,
+    Always,
+    Never,
+}
+
+/// How a pattern is compared.
+@derive(Copy)
+priv enum Kind {
+    Literal,
+    /// `--exact`: a literal pattern that must match the whole name or path, not a substring.
+    Exact,
+    Glob,
+    Regex,
+}
+
+/// `--hyperlink[=auto|always|never]`: when a printed record is wrapped in an OSC 8 `file://`
+/// link. `auto` (the bare flag) follows the resolved colour decision, as fd's does.
+@derive(std.Eq, std.Show, cli.Value, Copy)
+priv enum HyperlinkWhen {
+    Auto,
+    Always,
+    Never,
+}
+
+/// What `-t` asks a result to be, in `fd`'s own vocabulary: a file, a directory, a symlink, an
+/// executable file, an empty entry, or one of the special files only `st_mode` names.
+@derive(Copy)
+priv enum Want {
+    File,
+    Dir,
+    Link,
+    Exec,
+    Empty,
+    Socket,
+    Pipe,
+    Block,
+    Char,
+}
+
+/// Whether a pattern folds ASCII case (smart case, `-i`) or keeps it exact (`-s`).
+@derive(Copy)
+priv enum Case {
+    Exact,
+    Folded,
+}
+
+/// What a pattern is compared against: the leaf name, or the whole relative path (`-p`).
+@derive(Copy)
+priv enum Reach {
+    Leaf,
+    Path,
+}
+
+@derive(Copy)
+priv enum ExpectVal {
+    None,
+    Ext,
+    Exclude,
+    /// `-S`/`--size`'s value, which may begin with `+` or `-` (`-S -1k`): the scanner reads it
+    /// itself so the sign never reads as another flag.
+    Size,
+    /// `--format`'s template, which fd also accepts with a leading `-` (`--format -{/}`).
+    Format,
+    Other,
+}
+
+priv struct Options {
+    pattern: str = "",
+    raw_pattern: Option<std.bytes.Bytes> = .None,
+    kind: Kind = .Literal,
+    case: Case = .Exact,
+    reach: Reach = .Leaf,
+    roots: Vec<str> = [],
+    raw_roots: Vec<std.bytes.Bytes> = [],
+    exts: Vec<str> = [],
+    raw_exts: Vec<std.bytes.Bytes> = [],
+    wants: Vec<Want> = [],
+    excludes: Vec<walk.Glob> = [],
+    hidden: bool = false,
+    no_ignore: bool = false,
+    follow: bool = false,
+    threads: u64 = 0,
+    max_depth: Option<u64> = .None,
+    min_depth: u64 = 1,
+    min_depth_explicit: bool = false,
+    max_results: u64 = 0,
+    print0: bool = false,
+    absolute: bool = false,
+    strip: StripCwd = .Auto,
+    /// Whether a PATH was written on the command line (the root then implicit `.`).
+    roots_given: bool = false,
+    quiet: bool = false,
+    color: std.sys.ColorMode = .Auto,
+    /// `--tracked`: the file set is Git's index under each root, not a walk of it.
+    tracked: bool = false,
+    /// `--prune`: never descend into a directory the pattern and filters accepted.
+    prune: bool = false,
+    /// `--one-file-system`: never descend across a mount boundary (`st_dev` differs).
+    one_file_system: bool = false,
+    /// Windows `PATHEXT`, read once for `-t x` (empty means the default table).
+    pathext: str = "",
+    /// `-S` constraints; a file must satisfy every one of them, as `fd` ANDs repeated `-S`.
+    sizes: Vec<SizeRange> = [],
+    /// `--changed-*` cutoffs in nanoseconds since the epoch, resolved against the clock before the
+    /// walk (a spec `fd` would refuse is refused then, with exit `1` as `fd` does it).
+    changed_within: Option<i64> = .None,
+    changed_before: Option<i64> = .None,
+    changed_within_spec: Option<str> = .None,
+    changed_before_spec: Option<str> = .None,
+    /// `-x`/`-X`: run these commands over the results instead of printing them. `fd` keeps
+    /// every run, so a repeated flag stacks another command instead of replacing the first.
+    exec: Vec<Exec> = [],
+    /// `--and`: every pattern here must match too, with `and_kind` deciding how each is read
+    /// (a regex unless `-g`/`-F` said otherwise, as `fd` reads them).
+    ands: Vec<str> = [],
+    and_kind: Kind = .Regex,
+    /// `-C`/`--base-directory` as the command line wrote it, and `base` once it is resolved to
+    /// the absolute directory every root is joined under and every record prints relative to.
+    base_dir: Option<str> = .None,
+    base: Option<str> = .None,
+    /// Whether `.gitignore`, `.git/info/exclude` and the global git ignore apply
+    /// (`--no-ignore-vcs` turns them off while `.ignore` and `.fdignore` keep working).
+    ignore_vcs: bool = true,
+    /// `--show-errors`: report an entry the walk could not read. `fd` is quiet about those by
+    /// default, so bfd is too, and a failed root is always reported because no search ran.
+    show_errors: bool = false,
+    /// `-l`/`--list-details`: `fd`'s alias for a batch `ls -l -h`, resolved in [[assemble]] so a
+    /// command written beside it is refused instead of silently replacing it.
+    list_details: bool = false,
+    /// `--path-separator`: rewrite every printed path separator, while matching still reads the
+    /// native one. Empty means the native separator.
+    path_separator: Option<str> = .None,
+    /// `--format`: the printed record is this template, expanded per result (see `format.blood`).
+    format: Option<str> = .None,
+    /// `--search-path`: the alternative root set, applied once the positional PATH list is known.
+    search_paths: Vec<str> = [],
+    /// `--ignore-file`: extra `.gitignore`-format files, read once before the walk and applied at
+    /// the root's lowest precedence tier.
+    ignore_files: Vec<str> = [],
+    custom_ignores: Vec<std.bytes.Bytes> = [],
+    /// `--ignore-contain`: a directory holding any entry with one of these names is skipped
+    /// entirely (neither printed nor entered), `CACHEDIR.TAG` being the motivating case.
+    ignore_contain: Vec<str> = [],
+    /// Whether ignore files in a directory *above* the search root apply (`--no-ignore-parent`
+    /// turns them off while repository detection still runs).
+    ignore_parent: bool = true,
+    /// Whether VCS ignore files only apply inside a Git repository (`--no-require-git` relaxes it).
+    require_git: bool = true,
+    /// Resolved hyperlink mode (`auto` follows colour) and the directory a printed relative path
+    /// is made absolute against when the OSC 8 link is built.
+    hyperlink_when: HyperlinkWhen = .Never,
+    hyperlink: bool = false,
+    link_base: str = "",
+    /// `--batch-size`: the most results one `-X` child takes (0 keeps bfd's own cap).
+    batch_size: u64 = 0,
+    /// Whether `--batch-size` was written at all, so one without `-X` is refused like fd's.
+    batch_size_given: bool = false,
+    /// `-o`/`--owner` as written, and the parsed filter once names are resolved.
+    owner_spec: Option<str> = .None,
+    owner: Option<OwnerFilter> = .None,
+}
+
+/// Resolves `std.sys.ColorMode.Auto` to `Always` or `Never` for stdout (`fd = 1`).
+priv fn resolve_color_mode(c: std.sys.ColorMode) -> std.sys.ColorMode needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    if c.is_enabled(1) { .Always } else { .Never }
+}
+
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(short: "e") extension: Vec<str>,
+    @cli.Command(short: "t", long: "type") want_type: Vec<str>,
+    @cli.Command(short: "d", last_wins: true, value_name: "depth") max_depth: Option<u64>,
+    @cli.Command(last_wins: true, default: "1", value_name: "depth") min_depth: u64,
+    @cli.Command(short: "H") hidden: cli.Toggle,
+    @cli.Command(short: "I") no_ignore: cli.Toggle,
+    @cli.Command(short: "u") unrestricted: cli.Toggle,
+    @cli.Command(short: "L") follow: cli.Toggle,
+    no_follow: cli.Toggle,
+    @cli.Command(short: "E") exclude: Vec<str>,
+    tracked: cli.Toggle,
+    @cli.Command(short: "j", last_wins: true, default: "0", value_name: "num") threads: u64,
+    @cli.Command(short: "1") one_result: cli.Toggle,
+    @cli.Command(last_wins: true, default: "0", value_name: "count") max_results: u64,
+    @cli.Command(last_wins: true, value_name: "depth") exact_depth: Option<u64>,
+    prune: cli.Toggle,
+    one_file_system: cli.Toggle,
+    @cli.Command(last_wins: true, alias: "change-newer-than newer changed-after") changed_within: Option<str>,
+    @cli.Command(last_wins: true, alias: "change-older-than older") changed_before: Option<str>,
+    @cli.Command(short: "F", alias: "literal") fixed_strings: cli.Toggle,
+    @cli.Command(short: "g") glob: cli.Toggle,
+    exact: cli.Toggle,
+    regex: cli.Toggle,
+    @cli.Command(short: "p") full_path: cli.Toggle,
+    @cli.Command(short: "i") ignore_case: cli.Toggle,
+    @cli.Command(short: "s") case_sensitive: cli.Toggle,
+    @cli.Command(short: "0") print0: cli.Toggle,
+    @cli.Command(short: "a") absolute_path: cli.Toggle,
+    @cli.Command(short: "c", last_wins: true, default: "auto") color: std.sys.ColorMode,
+    @cli.Command(short: "q") quiet: cli.Toggle,
+    has_results: cli.Toggle,
+    @cli.Command(short: "C", last_wins: true) base_directory: Option<str>,
+    and: Vec<str>,
+    no_ignore_vcs: cli.Toggle,
+    ignore_vcs: cli.Toggle,
+    no_ignore_parent: cli.Toggle,
+    ignore_parent: cli.Toggle,
+    no_require_git: cli.Toggle,
+    require_git: cli.Toggle,
+    no_hidden: cli.Toggle,
+    relative_path: cli.Toggle,
+    show_errors: cli.Toggle,
+    @cli.Command(short: "l") list_details: cli.Toggle,
+    search_path: Vec<str>,
+    @cli.Command(last_wins: true) path_separator: Option<str>,
+    @cli.Command(last_wins: true) format: Option<str>,
+    ignore_file: Vec<str>,
+    ignore_contain: Vec<str>,
+    @cli.Command(last_wins: true, value_name: "size") batch_size: Option<u64>,
+    @cli.Command(last_wins: true, default: "never", alias: "hyper") hyperlink: HyperlinkWhen,
+    @cli.Command(short: "o", last_wins: true) owner: Option<str>,
+    @cli.Command(positional: true) pattern: Option<str>,
+    @cli.Command(positional: true) roots: Vec<str>,
+}
+
+/// `-e`'s value without leading dots, matching `fd` (`-e .rs`, `-e ..rs` and `-e rs` all mean `rs`).
+priv fn ext_of(text: str) -> str {
+    let i: u64 = 0
+    while i < text.len && text.byte(i) == '.' { i += 1 }
+    text[i..text.len].clone()
+}
+
+priv fn ext_of_bytes(raw: [u8]) -> std.bytes.Bytes {
+    let i: u64 = 0
+    while i < raw.len && raw[i] == '.' { i += 1 }
+    bytes_from_slice(raw[i..raw.len])
+}
+
+/// `-t`'s value as the type it names, accepting every spelling `fd 10.5.2` accepts: the one-letter
+/// form and the full name. Anything else is a bad command line.
+priv fn want_of(text: str) -> Want fails { Fault } {
+    if text == "f" || text == "file" { .File }
+    else if text == "d" || text == "directory" || text == "dir" { .Dir }
+    else if text == "l" || text == "symlink" { .Link }
+    else if text == "x" || text == "executable" { .Exec }
+    else if text == "e" || text == "empty" { .Empty }
+    else if text == "s" || text == "socket" { .Socket }
+    else if text == "p" || text == "pipe" { .Pipe }
+    else if text == "b" || text == "block-device" { .Block }
+    else if text == "c" || text == "char-device" { .Char }
+    else { fail Fault.Message { text: "invalid value '$text' for '--type'" } }
+}
+
+priv fn try_decode_utf8(v: [u8]) -> Option<str> {
+    (try std.bytes.to_str(v)).ok()
+}
+
+priv fn bytes_starts_with(b: [u8], pfx: [u8]) -> bool {
+    b.len >= pfx.len && std.bytes.eq(b[0..pfx.len], pfx)
+}
+
+/// Builds `Cli`'s specification once so the raw-argv scanner and the matcher share one truth.
+priv fn cli_spec() -> cli.Spec {
+    cli.with_version(cli.describe<Cli>("bfd"), VERSION)
+}
+
+/// Whether the ASCII short option `-ch` in `spec` consumes a value.
+priv fn short_takes_value(spec: cli.Spec, ch: u8) -> bool {
+    let tok: [u8; 2] = ['-', ch]
+    cli.next_value_words_bytes(spec, tok) > 0u64
+}
+
+/// Classifies the short option bundle `v` (`-x...`): returns `ExpectVal` if it expects the next
+/// argv word as a value, or `ext_slice_start > 0` when `-e<raw>` carries an inline extension.
+priv fn short_bundle_expect(spec: cli.Spec, v: [u8]) -> (ExpectVal, u64) {
+    let j: u64 = 1
+    while j < v.len {
+        let ch: u8 = v[j]
+        if ch == 'e' {
+            return if j + 1 == v.len { (.Ext, 0) } else { (.None, j + 1) }
+        }
+        if ch == 'E' {
+            return if j + 1 == v.len { (.Exclude, 0) } else { (.None, 0) }
+        }
+        if ch >= 128u8 {
+            return (.None, 0)
+        }
+        if short_takes_value(spec, ch) {
+            return if j + 1 == v.len { (.Other, 0) } else { (.None, 0) }
+        }
+        j += 1
+    }
+    (.None, 0)
+}
+
+/// What a pattern looks like to the flag parser: its text (empty when the pattern holds bytes
+/// UTF-8 cannot carry), the raw bytes themselves, and the case and engine facts read off them.
+priv struct SearchPat {
+    text: str,
+    raw: Option<std.bytes.Bytes>,
+    upper: bool,
+    engine: bool,
+}
+
+/// How raw argv disappointed the line scan: a command line `fd` refuses (`Usage`), or a value `fd`
+/// needs as text (an exclude, a `-t`/`-d` value) whose bytes are not UTF-8 (`Malformed`).
+@derive(Copy)
+priv enum LineFault {
+    None,
+    Usage,
+    Malformed,
+}
+
+/// One command line split by [[scan_argv]]: the words the generic flag parser reads, and the
+/// pattern and roots kept as both text and raw OS bytes.
+priv struct RawLine {
+    flags: Vec<str>,
+    pat: SearchPat,
+    raw_exts: Vec<std.bytes.Bytes>,
+    sizes: Vec<SizeRange>,
+    exec: Vec<Exec>,
+    roots: Vec<str>,
+    raw_roots: Vec<std.bytes.Bytes>,
+    roots_given: bool,
+    /// `--strip-cwd-prefix[=<when>]`: present means the flag was written, whatever it said, so
+    /// `=auto` beside an explicit PATH is refused exactly like the bare form.
+    strip: Option<StripCwd>,
+    fault: LineFault,
+}
+
+/// Whether the long option `v` (`--name`, no `=value`) takes the next argv word as its value.
+priv fn long_takes_value(spec: cli.Spec, v: [u8]) -> bool {
+    cli.next_value_words_bytes(spec, v) > 0u64
+}
+
+/// Whether `expect` is waiting for a value that must be a plain word: a size value may begin
+/// with `+` or `-`, so `-S` reads its own and never mistakes one for a flag.
+priv fn needs_value(expect: ExpectVal) -> bool {
+    match expect {
+        .None => false,
+        .Size => false,
+        .Format => false,
+        _ => true,
+    }
+}
+
+/// Whether `v` is a flag word rather than a value: a lone `-` is a value, `--` and `-x` are not.
+priv fn looks_like_flag(v: [u8]) -> bool {
+    v.len > 1 && v[0] == '-'
+}
+
+/// The line `fd` prints for a value that never arrived, naming the flag that wanted it.
+priv fn missing_value_text(expect: ExpectVal, flags: [str]) -> str {
+    match expect {
+        .Ext => "a value is required for '--extension <ext>' but none was supplied",
+        .Exclude => "a value is required for '--exclude <glob>' but none was supplied",
+        .Size => "a value is required for '--size <size>' but none was supplied",
+        .Format => "a value is required for '--format <fmt>' but none was supplied",
+        .None => "a value is required but none was supplied",
+        .Other => {
+            if flags.len > 0 {
+                let last: str = flags[flags.len - 1]
+                if last.len > 1 && last.byte(0) == '-' {
+                    return "a value is required for '$last' but none was supplied"
+                }
+            }
+            "a value is required but none was supplied"
+        },
+    }
+}
+
+/// The `WHEN` `--strip-cwd-prefix=<when>` names, or `None` when the bytes are not one of
+/// `auto`, `always` and `never` (`fd` refuses every other spelling, including `true`/`false`).
+priv fn strip_when(v: [u8]) -> Option<StripCwd> {
+    if std.bytes.eq(v, b"auto") { .Some(StripCwd.Auto) }
+    else if std.bytes.eq(v, b"always") { .Some(StripCwd.Always) }
+    else if std.bytes.eq(v, b"never") { .Some(StripCwd.Never) }
+    else { .None }
+}
+
+/// Reads the flag words into `Options`, with `pat` deciding the pattern itself and the smart-case
+/// and engine defaults its bytes imply.
+priv fn parse_flags(move spec: cli.Spec, words: Vec<str>, move pat: SearchPat) -> Options fails { Fault } {
+    let pat_text: str = pat.text
+    let pat_raw: Option<std.bytes.Bytes> = pat.raw
+    let pat_upper: bool = pat.upper
+    let pat_engine: bool = pat.engine
+    // `fd` spells its stop-after-one switch `-1` and nothing else, but a derived field always
+    // answers to a kebab-case `--long`, so bfd refuses the long spelling `fd` never had.
+    for k in 0..words.len() {
+        let w: str = words[k]
+        if w == "--one-result" || w.starts_with("--one-result=") { fail Fault.Usage }
+    }
+    let m: cli.Matches = try { cli.matches(move spec, words)? } catch {
+        // The parser already words what it refused (`invalid value '10x' for '--size <size>'`,
+        // `unrecognized flag '--bogus'`), so bfd carries that line instead of a bare "bad command
+        // line" that names nothing.
+        cli.Usage { kind, message, .. } => fail match kind {
+            .Version => Fault.Version,
+            .Help => Fault.Help,
+            .Completion => Fault.Help,
+            .Error => Fault.Message { text: message },
+        },
+    }
+    // Decoding refuses a value a field cannot hold (`-d abc`), and its line names the field, so it
+    // travels like the parser's own refusal instead of collapsing to a bare "bad command line".
+    let c: Cli = try { cli.Command.decode<Cli>(m, cli.ROOT_CMD)? } catch {
+        cli.Usage { kind, message, .. } => fail match kind {
+            .Version => Fault.Version,
+            .Help => Fault.Help,
+            .Completion => Fault.Help,
+            .Error => Fault.Message { text: message },
+        },
+    }
+    // Facts about mutually exclusive spellings, read before the destructure moves the values out.
+    let exact_given: bool = c.exact.on
+    let glob_given: bool = c.glob.on
+    let fixed_given: bool = c.fixed_strings.on
+    let format_given: bool = c.format is .Some(_)
+    let o: Options = Options {}
+    let kind_last: Option<Kind> = .None
+    let case_last: Option<Case> = .None
+    let want_results: bool = false
+    let depth_given: bool = false
+    // Which spelling set the result cap last: `0` none, `1` `--max-results`, `2` `-1`.
+    let cap_last: u8 = 0
+    for h in m.hits {
+        let f = m.spec.field(h.arg)
+        let on: bool = match h.text { .Some(value) => value != "false", .None => true }
+        if f == "hidden" { o.hidden = on }
+        else if f == "no_hidden" { if on { o.hidden = false } }
+        else if f == "absolute_path" { o.absolute = on }
+        else if f == "relative_path" { if on { o.absolute = false } }
+        else if f == "no_ignore" { o.no_ignore = on }
+        else if f == "unrestricted" { o.hidden = on; o.no_ignore = on }
+        else if f == "no_ignore_vcs" { o.ignore_vcs = !on }
+        else if f == "ignore_vcs" { o.ignore_vcs = on }
+        else if f == "no_ignore_parent" { o.ignore_parent = !on }
+        else if f == "ignore_parent" { o.ignore_parent = on }
+        else if f == "no_require_git" { o.require_git = !on }
+        else if f == "require_git" { o.require_git = on }
+        else if f == "follow" { o.follow = on }
+        else if f == "no_follow" { o.follow = !on }
+        else if f == "min_depth" { o.min_depth_explicit = true; depth_given = true }
+        else if f == "max_depth" { depth_given = true }
+        else if f == "fixed_strings" {
+            if on { kind_last = .Some(.Literal) } else if kind_last is .Some(.Literal) { kind_last = .None }
+        } else if f == "glob" {
+            if on { kind_last = .Some(.Glob) } else if kind_last is .Some(.Glob) { kind_last = .None }
+        } else if f == "exact" {
+            if on { kind_last = .Some(.Exact) } else if kind_last is .Some(.Exact) { kind_last = .None }
+        } else if f == "regex" {
+            if on { kind_last = .Some(.Regex) } else if kind_last is .Some(.Regex) { kind_last = .None }
+        } else if f == "ignore_case" {
+            if on { case_last = .Some(.Folded) } else if case_last is .Some(.Folded) { case_last = .None }
+        } else if f == "case_sensitive" {
+            if on { case_last = .Some(.Exact) } else if case_last is .Some(.Exact) { case_last = .None }
+        } else if f == "has_results" {
+            want_results = on
+        } else if f == "max_results" {
+            cap_last = 1
+        } else if f == "one_result" {
+            if on { cap_last = 2 }
+        }
+    }
+    let Cli { extension, want_type, max_depth, min_depth, exact_depth, exclude, tracked, threads, max_results, prune, one_file_system, changed_within, changed_before, full_path, print0, color, quiet, fixed_strings, glob, ignore_case, case_sensitive, base_directory, and, show_errors, list_details, search_path, path_separator, format, ignore_file, ignore_contain, batch_size, hyperlink, owner, .. } = c
+    for e in extension { o.exts.push(ext_of(e)) }
+    for t in want_type { o.wants.push(want_of(t)?) }
+    for g in exclude {
+        // `fd` refuses a malformed exclude glob (`-E '['`) instead of reading it as a literal,
+        // which would silently ignore nothing.
+        match glob_syntax_error(g.clone()) {
+            .Some(why) => fail Fault.Message { text: "error parsing glob '$g': $why" },
+            .None => o.excludes.push(walk.Glob.parse(g)),
+        }
+    }
+    o.threads = threads
+    o.max_depth = max_depth
+    o.min_depth = min_depth
+    // `-1` is `--max-results 1`, and the two are read in argv order so the later spelling wins
+    // exactly as it does in `fd` (`-1 --max-results 5` keeps 5; `--max-results 5 -1` keeps 1).
+    o.max_results = if cap_last == 2 { 1 } else { max_results }
+    o.tracked = tracked.on
+    o.prune = prune.on
+    o.one_file_system = one_file_system.on
+    // The specs stay text here: resolving a duration or a date needs the clock and the local
+    // zone, which only the walk's own cap set has (and tests pin the parsers directly).
+    o.changed_within_spec = changed_within
+    o.changed_before_spec = changed_before
+    // `--exact-depth` sets both bounds at once, so either bound written beside it is ambiguous
+    // rather than a silent override (`fd` refuses the combination too). `fd` also refuses
+    // `--prune` beside `--exact-depth` (while permitting independent `--min-depth`/`--max-depth`
+    // bounds, even when equal).
+    match exact_depth {
+        .Some(n) => {
+            if o.prune {
+                fail Fault.Message { text: "the argument '--prune' cannot be used with '--exact-depth'" }
+            }
+            if depth_given { fail Fault.Usage }
+            o.min_depth = n
+            o.max_depth = .Some(n)
+            o.min_depth_explicit = true
+        },
+        .None => (),
+    }
+    o.reach = if full_path.on { .Path } else { .Leaf }
+    o.base_dir = base_directory
+    o.show_errors = show_errors.on
+    o.list_details = list_details.on
+    o.ands = and
+    // fd refuses `--exact` beside a glob or a fixed-string pattern: one says "the whole name",
+    // the others say "a substring", so no reading of both is honest.
+    if exact_given && (glob_given || fixed_given) {
+        fail Fault.Message { text: "the argument '--exact' cannot be used with '--glob' or '--fixed-strings'" }
+    }
+    if format_given && o.list_details {
+        fail Fault.Message { text: "the argument '--format' cannot be used with '--list-details'" }
+    }
+    o.path_separator = path_separator
+    match o.path_separator {
+        .Some(sep) => {
+            if std.os.windows() && sep.len > 1u64 {
+                fail Fault.Message { text: "a path separator must be exactly one byte, but '$sep' is ${sep.len} bytes" }
+            }
+        },
+        .None => (),
+    }
+    o.format = format
+    o.ignore_files = ignore_file
+    o.ignore_contain = ignore_contain
+    o.batch_size = match batch_size { .Some(n) => n, .None => 0u64 }
+    o.batch_size_given = batch_size is .Some(_)
+    o.hyperlink_when = hyperlink
+    o.owner_spec = owner
+    o.search_paths = search_path
+    // fd reads each `--and` pattern as a regex unless `--glob` or `--fixed-strings` was asked for,
+    // whatever the first pattern's own auto-detection decided.
+    o.and_kind = match kind_last {
+        .Some(.Glob) => Kind.Glob,
+        .Some(.Regex) => Kind.Regex,
+        .Some(.Exact) => Kind.Exact,
+        .Some(.Literal) => Kind.Literal,
+        _ => if glob.on { .Glob } else if fixed_strings.on { .Literal } else { .Regex },
+    }
+    o.print0 = print0.on
+    o.quiet = quiet.on || want_results
+    // `fd` refuses `--quiet`/`--has-results` beside `--max-results`, while preserving `-q -1`
+    // (including when a later `-1` overrides an earlier `--max-results`).
+    if o.quiet && cap_last == 1 {
+        fail Fault.Message { text: "the argument '--quiet' cannot be used with '--max-results'" }
+    }
+    o.color = color
+    o.pattern = pat_text
+    o.raw_pattern = pat_raw
+    o.kind = match kind_last {
+        .Some(k) => k,
+        .None => if glob.on { .Glob }
+            else if fixed_strings.on { .Literal }
+            else if pat_engine { .Regex }
+            else { .Literal },
+    }
+    o.case = match case_last {
+        .Some(cs) => cs,
+        .None => if case_sensitive.on { .Exact }
+            else if ignore_case.on { .Folded }
+            else if !pat_upper { .Folded }
+            else { .Exact },
+    }
+    o
+}
+
+/// Reads UTF-8 text argv (a test's `Vec<str>`): every word is already lossless, so it takes the
+/// same raw scan and the same options, with a scan fault read as a usage error.
+priv fn parse(words: Vec<str>) -> Options fails { Fault } {
+    let raw: Vec<std.bytes.Bytes> = Vec.with_capacity(words.len())
+    for w in words { raw.push(bytes_from_slice(w)) }
+    let spec: cli.Spec = cli_spec()
+    let line: RawLine = scan_argv(spec, raw)?
+    match line.fault {
+        LineFault.Usage => fail Fault.Usage,
+        LineFault.Malformed => fail Fault.Usage,
+        LineFault.None => assemble(move spec, move line)?,
+    }
+}
+
+/// Parses raw OS `argv` bytes without lossy `U+FFFD` replacement so non-UTF-8 root paths, literal
+/// patterns and `-e` extensions never alias distinct `U+FFFD` paths on disk.
+priv fn parse_raw(raw_words: Vec<std.bytes.Bytes>) -> Options fails { Fault, Malformed } {
+    let spec: cli.Spec = cli_spec()
+    let line: RawLine = scan_argv(spec, raw_words)?
+    match line.fault {
+        LineFault.Usage => fail Fault.Usage,
+        LineFault.Malformed => fail Malformed { at: 0 },
+        LineFault.None => {
+            let raw_pattern: bool = line.pat.raw is .Some(_)
+            let o: Options = assemble(move spec, move line)?
+            // A pattern made of raw bytes is only searchable literally; a regex- or glob-shaped
+            // pattern would need a text decode bfd never performs.
+            if raw_pattern && !(o.kind is .Literal) && !(o.kind is .Exact) { fail Malformed { at: 0 } }
+            o
+        },
+    }
+}
+
+/// Finishes a scanned line into `Options`, defaulting the root to `.` and refusing
+/// `--strip-cwd-prefix` beside an explicit path, whose own prefix is what would have to go.
+priv fn assemble(move spec: cli.Spec, move line: RawLine) -> Options fails { Fault } {
+    let RawLine { flags, pat, raw_exts, sizes, exec, roots, raw_roots, roots_given, strip, fault: _ } = line
+    let o: Options = parse_flags(move spec, flags, move pat)?
+    o.raw_exts = raw_exts
+    o.sizes = sizes
+    // `fd` refuses `--prune` beside `--size`/`-S`.
+    if o.prune && o.sizes.len() > 0 {
+        fail Fault.Message { text: "the argument '--prune' cannot be used with '--size'" }
+    }
+    o.exec = exec
+    // `fd`'s `-l` is the batch `ls -l -h -d`: the listing format it documents, spelled as the one
+    // command it is. `-d` is the difference between a listing and an expansion: without it `ls`
+    // opens every matched directory, so the directory's own row disappears, each child prints
+    // twice, `total N` headers leak, and one unreadable directory fails the whole run.
+    // A command written beside it is refused, as `fd` refuses `--list-details` with `--exec`,
+    // instead of one silently replacing the other.
+    if o.list_details {
+        if o.exec.len() > 0 {
+            fail Fault.Message { text: "the argument '--list-details' cannot be used with '--exec'" }
+        }
+        match Exec.parse(["ls", "-l", "-h", "-d"], true) {
+            .Some(ls_spec) => o.exec = [ls_spec],
+            .None => fail Fault.Usage,
+        }
+    }
+    // `fd` refuses a result cap or quiet mode beside a command: neither has anything to print, and
+    // a capped search would run only some of the matches.
+    if o.exec.len() > 0 && (o.quiet || o.max_results > 0) {
+        fail Fault.Message { text: "the argument '--exec' cannot be used with '--quiet' or '--max-results'" }
+    }
+    // `--batch-size` only names how `-X` splits its children, so fd refuses it without one.
+    if o.batch_size_given {
+        let has_batch: bool = false
+        for i in 0..o.exec.len() { if o.exec[i].batch { has_batch = true } }
+        if !has_batch {
+            fail Fault.Message { text: "the argument '--batch-size' requires '--exec-batch'" }
+        }
+    }
+    // One truth: when a PATH does not decode, its own bytes are the root set and the text list
+    // stays empty ([[Options.roots]] is the all-text form), so no root is ever held twice.
+    o.roots_given = roots_given
+    if raw_roots.len() > 0 {
+        o.raw_roots = raw_roots
+    } else {
+        o.roots = roots
+    }
+    match strip {
+        .Some(s) => o.strip = s,
+        .None => (),
+    }
+    let search_paths_given: bool = o.search_paths.len() > 0
+    // fd's `--search-path` is the alternative to a positional PATH, never a companion of one.
+    if search_paths_given && roots_given {
+        fail Fault.Message { text: "the argument '--search-path' cannot be used with '[PATH]...'" }
+    }
+    if search_paths_given {
+        // A `--search-path` root is as explicit as a PATH word, so `--search-path .` keeps the
+        // './' an implicit root would drop.
+        o.roots_given = true
+        o.roots = o.search_paths
+        o.search_paths = []
+    }
+    if o.roots.len() == 0 && o.raw_roots.len() == 0 { o.roots.push(".") }
+    // The prefix in question is the current directory's own, so `fd` refuses every form of the
+    // flag beside a PATH (or `--search-path`) whose prefix would be the one to drop.
+    if o.roots_given && strip is .Some(_) {
+        fail Fault.Message { text: "the argument '--strip-cwd-prefix' cannot be used with explicit paths" }
+    }
+    o
+}
+
+/// One finished `-x`/`-X` run: the words after the flag, up to its `;` or the end of argv.
+/// `.None` is a run with no word at all, which `fd` refuses with exit 2.
+priv fn finish_exec(words: Vec<std.bytes.Bytes>, kind: u8) -> Option<Exec> {
+    Exec.parse_raw(words, kind == 2)
+}
+
+/// Splits raw OS argv into flags and operands without decoding a byte it must keep: a token is a
+/// flag because its bytes say so, a non-UTF-8 pattern or root stays raw, and `-e`'s value is an
+/// extension whatever its bytes. No placeholder ever stands in for a real byte.
+priv fn scan_argv(spec: cli.Spec, raw_words: Vec<std.bytes.Bytes>) -> RawLine fails { Fault } {
+    let flags: Vec<str> = Vec.with_capacity(raw_words.len())
+    let raw_exts: Vec<std.bytes.Bytes> = []
+    let pat_text: str = ""
+    let raw_pat: Option<std.bytes.Bytes> = .None
+    let roots: Vec<str> = []
+    let all_roots_raw: Vec<std.bytes.Bytes> = []
+    let any_raw_root: bool = false
+    let roots_given: bool = false
+    let strip: Option<StripCwd> = .None
+    let sizes: Vec<SizeRange> = []
+    let exec_words: Vec<std.bytes.Bytes> = []
+    let execs: Vec<Exec> = []
+    // Which exec spelling was read: `0` none, `1` `-x`, `2` `-X`. `fd` refuses both at once.
+    let exec_kind: u8 = 0
+    let exec_mode: bool = false
+    let after_dd: bool = false
+    let expect: ExpectVal = .None
+    let pos_count: u64 = 0
+    let fault: LineFault = .None
+    for rw in raw_words {
+        if !(fault is .None) { break }
+        let v: [u8] = rw.view_of()
+        // A flag word where a value belongs is a missing value, not the value: `fd` refuses
+        // `-e -x` and `--type --size`, and so does bfd. `-S` reads its own value (a size may
+        // begin with `+` or `-`), and `-x`/`-X` own every word until their `;`.
+        if needs_value(expect) && looks_like_flag(v) {
+            fail Fault.Message { text: missing_value_text(expect, flags.view_of()) }
+        }
+        match expect {
+            ExpectVal.Ext => {
+                expect = .None
+                match try_decode_utf8(v) {
+                    .Some(s) => flags.push(s),
+                    .None => {
+                        raw_exts.push(ext_of_bytes(v))
+                        // Drop `-e` / `--extension`, keeping any earlier flags in a bundle (`-HIe` -> `-HI`).
+                        if flags.len() > 0 {
+                            let prev: str = flags[flags.len() - 1]
+                            if prev.len > 2 && prev.byte(0) == '-' && prev.byte(1) != '-' {
+                                flags[flags.len() - 1] = prev[0..prev.len - 1].clone()
+                            } else {
+                                flags.truncate(flags.len() - 1)
+                            }
+                        }
+                    },
+                }
+                continue
+            },
+            ExpectVal.Exclude => {
+                expect = .None
+                match try_decode_utf8(v) {
+                    .Some(s) => flags.push(s),
+                    .None => fault = .Malformed,
+                }
+                continue
+            },
+            ExpectVal.Size => {
+                expect = .None
+                match try_decode_utf8(v) {
+                    .Some(s) => match parse_size(s) {
+                        .Some(r) => sizes.push(r),
+                        .None => fail Fault.Message { text: "invalid value '$s' for '--size'" },
+                    },
+                    .None => fault = .Usage,
+                }
+                continue
+            },
+            ExpectVal.Other => {
+                expect = .None
+                match try_decode_utf8(v) {
+                    .Some(s) => flags.push(s),
+                    .None => fault = .Usage,
+                }
+                continue
+            },
+            ExpectVal.Format => {
+                expect = .None
+                match try_decode_utf8(v) {
+                    .Some(s) => flags.push(s),
+                    .None => fault = .Usage,
+                }
+                continue
+            },
+            ExpectVal.None => (),
+        }
+        // `-x`/`-X` own every word after them (flags, patterns, roots) until a lone `;` ends
+        // the command, exactly as `fd` reads it; the words stay raw OS bytes for the child.
+        if exec_mode {
+            if std.bytes.eq(v, b";") {
+                exec_mode = false
+                match finish_exec(exec_words, exec_kind) {
+                    .Some(e) => execs.push(e),
+                    .None => fault = .Usage,
+                }
+                exec_words = Vec.with_capacity(4)
+            } else {
+                exec_words.push(rw.clone())
+            }
+            continue
+        }
+        if !after_dd && std.bytes.eq(v, b"--") {
+            after_dd = true
+            continue
+        }
+        if !after_dd && v.len > 1 && v[0] == '-' {
+            if v[1] == '-' {
+                if std.bytes.eq(v, b"--extension") { expect = .Ext; flags.push("--extension"); continue }
+                if std.bytes.eq(v, b"--exclude") { expect = .Exclude; flags.push("--exclude"); continue }
+                // `--strip-cwd-prefix[=<when>]` takes its value only inline, as `fd` does: the bare
+                // flag means `always`, and a following word stays the pattern.
+                if std.bytes.eq(v, b"--strip-cwd-prefix") { strip = .Some(StripCwd.Always); continue }
+                if bytes_starts_with(v, b"--strip-cwd-prefix=") {
+                    match strip_when(v[19..v.len]) {
+                        .Some(s) => strip = .Some(s),
+                        .None => fault = .Usage,
+                    }
+                    continue
+                }
+                if std.bytes.eq(v, b"--size") {
+                    expect = .Size
+                    continue
+                }
+                if bytes_starts_with(v, b"--size=") {
+                    match try_decode_utf8(v[7..v.len]) {
+                        .Some(s) => match parse_size(s) {
+                            .Some(r) => sizes.push(r),
+                            .None => fail Fault.Message { text: "invalid value '$s' for '--size'" },
+                        },
+                        .None => fault = .Usage,
+                    }
+                    continue
+                }
+                if std.bytes.eq(v, b"--exec") || std.bytes.eq(v, b"--exec-batch") {
+                    let want: u8 = if std.bytes.eq(v, b"--exec") { 1u8 } else { 2u8 }
+                    if exec_kind != 0 && exec_kind != want {
+                        fault = .Usage
+                        break
+                    }
+                    exec_kind = want
+                    exec_mode = true
+                    continue
+                }
+                // `--hyperlink`/`--hyper` take their value only inline (fd requires the `=`):
+                // the bare flag means `auto`, and a following word stays the pattern.
+                if std.bytes.eq(v, b"--hyperlink") || std.bytes.eq(v, b"--hyper") {
+                    flags.push("--hyperlink=auto")
+                    continue
+                }
+                if std.bytes.eq(v, b"--format") {
+                    expect = .Format
+                    flags.push("--format")
+                    continue
+                }
+                if bytes_starts_with(v, b"--exec=") || bytes_starts_with(v, b"--exec-batch=") {
+                    let batch: bool = bytes_starts_with(v, b"--exec-batch=")
+                    let want: u8 = if batch { 2u8 } else { 1u8 }
+                    if exec_kind != 0 && exec_kind != want {
+                        fault = .Usage
+                        break
+                    }
+                    exec_kind = want
+                    exec_mode = true
+                    let head: u64 = if batch { 13u64 } else { 7u64 }
+                    exec_words.push(bytes_from_slice(v[head..v.len]))
+                    continue
+                }
+                if long_takes_value(spec, v) {
+                    expect = .Other
+                    flags.push(std.text.from_utf8_lossy(v))
+                    continue
+                }
+                if bytes_starts_with(v, b"--extension=") {
+                    match try_decode_utf8(v) {
+                        .Some(s) => flags.push(s),
+                        .None => raw_exts.push(ext_of_bytes(v[12..v.len])),
+                    }
+                    continue
+                }
+                if bytes_starts_with(v, b"--exclude=") {
+                    match try_decode_utf8(v) {
+                        .Some(s) => flags.push(s),
+                        .None => fault = .Malformed,
+                    }
+                    continue
+                }
+                match try_decode_utf8(v) {
+                    .Some(s) => flags.push(s),
+                    .None => fault = .Usage,
+                }
+                continue
+            }
+            if std.bytes.eq(v, b"-S") {
+                expect = .Size
+                continue
+            }
+            if v.len > 2 && v[1] == 'S' {
+                match try_decode_utf8(v[2..v.len]) {
+                    .Some(s) => match parse_size(s) {
+                        .Some(r) => sizes.push(r),
+                        .None => fault = .Usage,
+                    },
+                    .None => fault = .Usage,
+                }
+                continue
+            }
+            if std.bytes.eq(v, b"-x") || std.bytes.eq(v, b"-X") {
+                let want: u8 = if std.bytes.eq(v, b"-x") { 1u8 } else { 2u8 }
+                if exec_kind != 0 && exec_kind != want {
+                    fault = .Usage
+                    break
+                }
+                exec_kind = want
+                exec_mode = true
+                continue
+            }
+            let (nx, ext_inline): (ExpectVal, u64) = short_bundle_expect(spec, v)
+            if ext_inline > 0 {
+                match try_decode_utf8(v) {
+                    .Some(s) => flags.push(s),
+                    .None => {
+                        if ext_inline > 2 {
+                            match try_decode_utf8(v[0..ext_inline - 1]) {
+                                .Some(hs) => flags.push(hs),
+                                .None => fault = .Usage,
+                            }
+                        }
+                        raw_exts.push(ext_of_bytes(v[ext_inline..v.len]))
+                    },
+                }
+                continue
+            }
+            match try_decode_utf8(v) {
+                .Some(s) => { expect = nx; flags.push(s) },
+                .None => {
+                    // A byte >= 0x80 can never sit in a flag name, so this token only fails: `-E`
+                    // wants text (an exclude) while every other flag only asks for a good word.
+                    let saw_excl: bool = false
+                    for bj in 1..v.len {
+                        let ch: u8 = v[bj]
+                        if ch == 'E' { saw_excl = true; break }
+                        if ch >= 128u8 || short_takes_value(spec, ch) { break }
+                    }
+                    fault = if saw_excl { LineFault.Malformed } else { LineFault.Usage }
+                },
+            }
+            continue
+        }
+        if pos_count == 0 {
+            pos_count = 1
+            match try_decode_utf8(v) {
+                .Some(s) => pat_text = s,
+                .None => raw_pat = .Some(rw.clone()),
+            }
+        } else {
+            pos_count += 1
+            roots_given = true
+            all_roots_raw.push(rw.clone())
+            match try_decode_utf8(v) {
+                .Some(s) => roots.push(s),
+                .None => { any_raw_root = true; roots.push(std.text.from_utf8_lossy(v)) },
+            }
+        }
+    }
+    // A flag left waiting for its value at the end of argv is refused with exit 2, never run as
+    // an unfiltered search (a dangling `-S` or `-e` used to be dropped silently).
+    if !(expect is ExpectVal.None) && fault is .None {
+        fail Fault.Message { text: missing_value_text(expect, flags.view_of()) }
+    }
+    let raw_roots: Vec<std.bytes.Bytes> = []
+    if any_raw_root { raw_roots = all_roots_raw }
+    // A run left open at the end of argv is the command `fd` reads too, but a run with no word
+    // at all (`bfd -x echo a \; -x`) is refused with exit 2.
+    if exec_mode && fault is .None {
+        match finish_exec(exec_words, exec_kind) {
+            .Some(e) => execs.push(e),
+            .None => fault = .Usage,
+        }
+    }
+    let pat: SearchPat = match raw_pat {
+        .Some(rp) => {
+            let up: bool = has_upper(rp.view_of())
+            let eng: bool = needs_regex(rp.view_of())
+            SearchPat { text: "", raw: .Some(rp), upper: up, engine: eng }
+        },
+        .None => {
+            let up: bool = has_upper(pat_text.clone())
+            let eng: bool = needs_regex(pat_text.clone())
+            SearchPat { text: pat_text, raw: .None, upper: up, engine: eng }
+        },
+    }
+    RawLine { flags, pat, raw_exts, sizes, exec: execs, roots, raw_roots, roots_given, strip, fault }
+}
+
+priv fn write_info(text: str) -> u8 needs { std.sys.Stdio } {
+    try { let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?; 0 } catch {
+        std.sys.IoError { kind, path } => {
+            let e: std.sys.IoError = std.sys.IoError { kind, path }.with_path("<stdout>")
+            std.sys.Stdio.eprintln("bfd: ${e.path}: ${std.sys.IoKind.message(e.kind)}")
+            2
+        },
+    }
+}
+
+/// Reads one `--ignore-file` whole: its bytes go to the ignore parser unchanged (a rule file is
+/// not required to be UTF-8), and a file that cannot be read is reported and skipped.
+priv fn read_custom_ignore(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Stdio } {
+    match walk.read_ignore_file_fs(path.clone()) {
+        walk.IgnoreRead.Ok { data } => .Some(data),
+        walk.IgnoreRead.Skipped => .None,
+        walk.IgnoreRead.Io { kind } => {
+            std.sys.Stdio.eprintln("bfd: $path: ${std.sys.IoKind.message(kind)}")
+            .None
+        },
+    }
+}
+
+priv fn compile_pattern(opts: Options) -> Pattern fails { regex.Refused } {
+    match opts.raw_pattern {
+        .Some(rp) => if opts.kind is .Exact {
+            Pattern.compile_raw_exact(rp.view_of(), opts.case, opts.reach)
+        } else {
+            Pattern.compile_raw_literal(rp.view_of(), opts.case, opts.reach)
+        },
+        .None => Pattern.compile(opts.pattern, opts.kind, opts.case, opts.reach)?,
+    }
+}
+
+/// What checking one PATH root found: a directory the walk can search, an entry that exists but
+/// is not a directory (a file PATH, which `fd 10.5.2` refuses), or a failed stat/open with the
+/// error the caller reports.
+priv enum RootCheck {
+    Ready,
+    NotDir,
+    Failed { e: std.sys.IoError },
+}
+
+priv enum RootOpen {
+    Opened { fd: i32 },
+    NotDir,
+    Failed { e: std.sys.IoError },
+}
+
+/// Verifies and opens one POSIX root directory in a single `openat(O_RDONLY | O_DIRECTORY)` so
+/// the walker reuses the descriptor instead of stat'ing, opening, closing, stat'ing and reopening.
+priv fn verify_open_posix_root(rv: [u8]) -> RootOpen needs { std.os.Libc } {
+    try {
+        let d: std.os.DirFd = open_walk_dir_bytes(rv, "", true)?
+        .Opened { fd: std.os.DirFd.into_raw(move d) }
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOTDIR || code == std.os.EACCES || code == std.os.EPERM {
+                match (try walk.raw_root_stat(rv)) {
+                    .Ok(st) => {
+                        if !(st.kind is std.sys.FileKind.Dir) { return .NotDir }
+                    },
+                    .Err(e) => return .Failed { e },
+                }
+            }
+            .Failed { e: std.sys.io_of(code, std.text.from_utf8_lossy(rv)) }
+        },
+    }
+}
+
+/// Checks one raw-byte root before the walk: it must be a directory, following a symlink the way
+/// `stat(2)` does (so a link to a directory is a root and a link to a file is not), and unless
+/// `-d 0` stops at the root it must open. `fd` treats a file PATH as an error, so a regular file,
+/// a device or a broken link is never searched as a single entry.
+priv fn verify_raw_root(rv: [u8], cwd: str, max_depth: Option<u64>) -> RootCheck needs { std.os.Libc } {
+    let st: std.sys.Stat = try { stat_walk_root_bytes(rv, cwd)? } catch {
+        std.sys.IoError { kind, path } => return .Failed { e: std.sys.IoError { kind, path } },
+    }
+    if !(st.kind is std.sys.FileKind.Dir) { return .NotDir }
+    if max_depth == .Some(0) { return .Ready }
+    let d: std.os.DirFd = try { open_walk_dir_bytes(rv, cwd, true)? } catch {
+        std.os.Errno { code } => return .Failed { e: std.sys.io_of(code, std.text.from_utf8_lossy(rv)) },
+    }
+    std.os.DirFd.close_quiet(move d)
+    .Ready
+}
+
+priv fn verify_str_root(root: str, cwd: str, max_depth: Option<u64>) -> RootCheck needs { std.sys.Fs, std.os.Libc } {
+    let st: std.sys.Stat = if std.os.windows() && cwd.len > 0u64 {
+        try { stat_walk_root_bytes(root, cwd)? } catch {
+            std.sys.IoError { kind, path } => return .Failed { e: std.sys.IoError { kind, path } },
+        }
+    } else {
+        try { walk.root_stat(root)? } catch {
+            std.sys.IoError { kind, path } => return .Failed { e: std.sys.IoError { kind, path } },
+        }
+    }
+    if !(st.kind is std.sys.FileKind.Dir) { return .NotDir }
+    if max_depth == .Some(0) { return .Ready }
+    let d: std.os.DirFd = try { open_walk_dir_bytes(root, cwd, true)? } catch {
+        std.os.Errno { code } => return .Failed { e: std.sys.io_of(code, root) },
+    }
+    std.os.DirFd.close_quiet(move d)
+    .Ready
+}
+
+priv fn run_raw_words(raw_words: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Process, walk.DarwinBulkSys, std.sys.Clock } fails { Fault, std.sys.IoError, Malformed, regex.Refused } {
+    let opts: Options = parse_raw(raw_words)?
+    // `--ignore-file`: each file is read once here, before anything is searched, so every root
+    // shares one copy of its rules. fd warns about a file it cannot read and keeps going.
+    if opts.ignore_files.len() > 0 {
+        let loaded: Vec<std.bytes.Bytes> = []
+        for f in opts.ignore_files {
+            match read_custom_ignore(f.clone()) {
+                .Some(data) => loaded.push(data),
+                .None => (),
+            }
+        }
+        opts.custom_ignores = loaded
+    }
+    // `-o`/`--owner`: a name is resolved once, before the walk; Windows has no uid/gid to match.
+    match opts.owner_spec {
+        .Some(spec) => {
+            if std.os.windows() {
+                fail Fault.Message { text: "the argument '--owner' is not supported on Windows" }
+            }
+            opts.owner = owner_of(spec.clone())?
+        },
+        .None => (),
+    }
+    // `-C`/`--base-directory` makes that directory the search's own: every root is resolved under
+    // it, a record is printed relative to it, and a child runs in it. Nothing here changes this
+    // process's working directory, so the caller keeps the one it had.
+    match opts.base_dir {
+        .Some(dir) => {
+            let resolved: str = std.sys.Fs.resolve(dir.clone())?
+            let base_raw: std.bytes.Bytes = bytes_from_slice(resolved)
+            match verify_raw_root(base_raw.view_of(), "", .None) {
+                .Ready => {
+                    opts.base = .Some(resolved.clone())
+                    // The base's own directory prints bare names unless the walk keeps a `./`
+                    // prefix, and an explicit `.` always keeps the one it wrote (`fd -C d '' .`
+                    // prints `./one.txt`).
+                    let keep: bool = keeps_cwd_prefix(opts)
+                    // The root set has one form before the join and one after it: the bytes of
+                    // each PATH (its own, or the text one's) resolved under the base. No text
+                    // twin is kept, so `-C` can never search a lossy stand-in for a real root.
+                    let joined: Vec<std.bytes.Bytes> = []
+                    if opts.raw_roots.len() > 0 {
+                        for r in opts.raw_roots {
+                            joined.push(under_base(resolved, r.view_of(), keep))
+                        }
+                    } else {
+                        for r in opts.roots {
+                            let rv: std.bytes.Bytes = bytes_from_slice(r)
+                            joined.push(under_base(resolved, rv.view_of(), keep))
+                        }
+                    }
+                    // Filled in place: the two root lists are owning slots, and `-C` replaces
+                    // what the command line wrote rather than storing over it.
+                    opts.raw_roots.truncate(0)
+                    for r in joined { opts.raw_roots.push(r.clone()) }
+                    opts.roots.truncate(0)
+                },
+                .NotDir => {
+                    std.sys.Stdio.eprintln("bfd: --base-directory '$dir': not a directory")
+                    return 1
+                },
+                .Failed { e } => {
+                    let why: str = std.sys.IoKind.message(e.kind)
+                    std.sys.Stdio.eprintln("bfd: --base-directory '$dir': $why")
+                    return 1
+                },
+            }
+        },
+        .None => (),
+    }
+    if opts.changed_within_spec is .Some(_) || opts.changed_before_spec is .Some(_) {
+        // The clock and the local zone are the caller's to hand over (`main` wires the system
+        // ones): holding `std.os.Libc` is no licence to conjure them here.
+        let now_ns: i64 = std.time.wall_ns()
+        match resolve_changed(mut opts, now_ns) {
+            .Some(spec) => {
+                std.sys.Stdio.eprintln("bfd: '$spec' is not a valid date or duration")
+                return 1
+            },
+            .None => (),
+        }
+    }
+    if opts.reach is .Leaf && pattern_has_separator(opts) { fail Fault.NeedsFullPath }
+    let only_when_found: bool = opts.quiet
+    let pat_is_empty: bool = opts.pattern.len == 0u64 && (opts.raw_pattern is .None) && opts.ands.len() == 0u64
+    let need_color_resolve: bool = opts.exec.len() == 0u64
+        && !opts.quiet
+        && ((opts.hyperlink_when is HyperlinkWhen.Auto) || ((opts.format is .None) && !pat_is_empty))
+    if need_color_resolve {
+        opts.color = resolve_color_mode(opts.color)
+    } else {
+        opts.color = std.sys.ColorMode.Never
+    }
+    // `--hyperlink=auto` follows the colour decision, as fd's `auto` does; a link needs the
+    // absolute directory a relative record is resolved against.
+    opts.hyperlink = match opts.hyperlink_when {
+        HyperlinkWhen.Always => true,
+        HyperlinkWhen.Never => false,
+        HyperlinkWhen.Auto => opts.color is std.sys.ColorMode.Always,
+    }
+    if opts.hyperlink {
+        opts.link_base = match opts.base {
+            .Some(b) => b.clone(),
+            .None => std.sys.Fs.resolve(".")?,
+        }
+    }
+    // Windows has no POSIX execute bits, so `-t x` reads the same `PATHEXT` table `cmd` does.
+    if std.os.windows() {
+        opts.pathext = match std.sys.Env.var("PATHEXT") {
+            .Some(v) => v,
+            .None => "",
+        }
+    }
+    // A malformed `-g` glob is refused before anything is searched, as fd refuses it: the matcher
+    // would otherwise read `[` as a literal and print silent nonsense with exit 0.
+    if opts.kind is Kind.Glob {
+        match opts.raw_pattern {
+            .None => match glob_syntax_error(opts.pattern) {
+                .Some(why) => {
+                    std.sys.Stdio.eprintln("bfd: error parsing glob '${opts.pattern}': $why")
+                    return 1
+                },
+                .None => (),
+            },
+            .Some(_) => (),
+        }
+    }
+    if opts.and_kind is Kind.Glob {
+        for i in 0..opts.ands.len() {
+            match glob_syntax_error(opts.ands[i]) {
+                .Some(why) => {
+                    std.sys.Stdio.eprintln("bfd: error parsing glob '${opts.ands[i]}': $why")
+                    return 1
+                },
+                .None => (),
+            }
+        }
+    }
+    let pat: Pattern = compile_pattern(opts)?
+    // Every `--and` pattern reads the same subject as the first, so one result must satisfy all of
+    // them (fd's AND, never an alternation).
+    for extra in opts.ands { pat.and_text(extra.clone(), opts.and_kind, opts.case)? }
+    // `--tracked` replaces the walk with Git's index: it verifies its own roots, so the root
+    // checks below (which open directories) never run for it.
+    if opts.tracked { return run_tracked(move opts, pat)? }
+    let win_cwd: str = if std.os.windows() { std.sys.Fs.resolve(".")? } else { "" }
+    let n_roots_in: u64 = if opts.raw_roots.len() > 0 { opts.raw_roots.len() } else { opts.roots.len() }
+    // Pre-open only a single root so multi-root invocations never hold extra descriptors under tight RLIMIT_NOFILE.
+    let pre_open: bool = !std.os.windows() && !(opts.max_depth == .Some(0)) && n_roots_in == 1u64
+    let pre_fds: Vec<i32> = []
+    defer close_raw_fds(mut pre_fds)
+    if opts.raw_roots.len() > 0 {
+        let good_raw: Vec<std.bytes.Bytes> = []
+        for rr in opts.raw_roots {
+            let rv: [u8] = rr.view_of()
+            let lbl: str = std.text.from_utf8_lossy(rv)
+            if pre_open {
+                match verify_open_posix_root(rv) {
+                    .Opened { fd } => { good_raw.push(rr.clone()); pre_fds.push(fd) },
+                    .NotDir => std.sys.Stdio.eprintln("bfd: $lbl: is not a directory"),
+                    .Failed { e } => std.sys.Stdio.eprintln("bfd: $lbl: ${std.sys.IoKind.message(e.kind)}"),
+                }
+            } else {
+                match verify_raw_root(rv, win_cwd, opts.max_depth) {
+                    .Ready => good_raw.push(rr.clone()),
+                    .NotDir => std.sys.Stdio.eprintln("bfd: $lbl: is not a directory"),
+                    .Failed { e } => std.sys.Stdio.eprintln("bfd: $lbl: ${std.sys.IoKind.message(e.kind)}"),
+                }
+            }
+        }
+        // `fd` exits 1 only when there was no root to search at all; one bad root beside a good
+        // one warns on stderr and the search that ran still exits 0.
+        if good_raw.len() == 0 { return 1 }
+        opts.raw_roots = good_raw
+    } else {
+        let good_roots: Vec<str> = []
+        for root in opts.roots {
+            if pre_open {
+                match verify_open_posix_root(root) {
+                    .Opened { fd } => { good_roots.push(root.clone()); pre_fds.push(fd) },
+                    .NotDir => std.sys.Stdio.eprintln("bfd: $root: is not a directory"),
+                    .Failed { e } => std.sys.Stdio.eprintln("bfd: $root: ${std.sys.IoKind.message(e.kind)}"),
+                }
+            } else {
+                match verify_str_root(root, win_cwd, opts.max_depth) {
+                    .Ready => good_roots.push(root.clone()),
+                    .NotDir => std.sys.Stdio.eprintln("bfd: $root: is not a directory"),
+                    .Failed { e } => std.sys.Stdio.eprintln("bfd: $root: ${std.sys.IoKind.message(e.kind)}"),
+                }
+            }
+        }
+        if good_roots.len() == 0 { return 1 }
+        opts.roots = good_roots
+    }
+    // `-x`/`-X` replace printing: the walk captures its results (NUL-separated, no trailing
+    // directory slash) and every run sees that same set, so stacked commands agree on their input
+    // and the first failing child still makes the exit `1`. Stacked `-x` commands run per result
+    // (all of one result's commands, then the next result's), as `fd` runs them.
+    if opts.exec.len() > 0 {
+        let plan: walk.FdPlan = resolve_par_plan(opts.threads)
+        let res: ParRunOutcome = if plan.workers > 1 || opts.follow {
+            par_search_run_fds(opts, pat, plan, OutMode.Capture, mut pre_fds)?
+        } else {
+            serial_search_run_fds(opts, pat, OutMode.Capture, mut pre_fds)?
+        }
+        if opts.show_errors { report_par_diags(res.diags) }
+        return Exec.run_many(
+            opts.exec.view_of(), res.captured.view_of(), opts.threads, opts.base,
+            opts.batch_size, opts.path_separator,
+        )
+    }
+    let plan: walk.FdPlan = resolve_par_plan(opts.threads)
+    // `-j 1` takes the serial depth-first engine: `openat` off the directory already open, the
+    // kernel's dirent chunks straight to the sink, no threads and no shared writer. `-L` stays on
+    // the parallel engine, whose sorted single-worker pass is what its traversal order promises.
+    let res: ParRunOutcome = if opts.follow || plan.workers > 1 {
+        par_search_run_fds(opts, pat, plan, OutMode.Stdout, mut pre_fds)?
+    } else {
+        serial_search_run_fds(opts, pat, OutMode.Stdout, mut pre_fds)?
+    }
+    if res.epipe { return 0 }
+    if opts.show_errors { report_par_diags(res.diags) }
+    if res.found || !only_when_found { 0 } else { 1 }
+}
+
+/// Whether PATTERN holds a path separator, which a leaf-only match can never reach (so `fd` and
+/// `bfd` both refuse it instead of printing nothing). On Windows, literal and glob patterns also
+/// treat `\\` as a path separator (while regex patterns keep `\\` for escapes like `\\.`).
+priv fn pattern_has_separator_for(opts: Options, os: std.os.Os) -> bool {
+    let check_backslash: bool = (os is .Windows) && ((opts.kind is Kind.Literal) || (opts.kind is Kind.Glob))
+    match opts.raw_pattern {
+        .Some(rp) => has_sep_byte(rp.view_of(), check_backslash),
+        .None => has_sep_byte(opts.pattern, check_backslash),
+    }
+}
+
+priv fn pattern_has_separator(opts: Options) -> bool {
+    pattern_has_separator_for(opts, std.os.target())
+}
+
+priv fn has_sep_byte(b: [u8], check_backslash: bool) -> bool {
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        if c == '/' || (check_backslash && c == '\\') { return true }
+    }
+    false
+}
+
+priv fn exec_raw_words(raw_words: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Process, walk.DarwinBulkSys, std.sys.Clock } {
+    try {
+        run_raw_words(raw_words)?
+    } catch {
+        Fault.Help => write_info(USAGE),
+        Fault.Version => write_info("$VERSION\n"),
+        Fault.Message { text } => { std.sys.Stdio.eprintln("bfd: $text"); 2 },
+        Fault.Usage => { std.sys.Stdio.eprintln("bfd: bad command line; try `bfd -h`"); 2 },
+        Fault.NeedsFullPath => {
+            std.sys.Stdio.eprintln("bfd: the pattern holds a path separator, so it can only match a whole path; add -p/--full-path")
+            1
+        },
+        regex.Refused { from, to, why } => { std.sys.Stdio.eprintln("bfd: regex: $why (bytes $from..$to)"); 2 },
+        std.sys.IoError { kind, path } => {
+            let why: str = std.sys.IoKind.message(kind)
+            std.sys.Stdio.eprintln("bfd: $path: $why")
+            2
+        },
+        Malformed { .. } => { std.sys.Stdio.eprintln("bfd: a path, pattern, or ignore file is not UTF-8"); 2 },
+    }
+}
+
+/// Runs `exec_raw_words` under a scoped `SIGPIPE` guard so `bfd` still turns closed-pipe writes
+/// into `EPIPE`, while `std.sys.WatchedSpawn` resets an owned `SIG_IGN` to `SIG_DFL` in spawned
+/// children (`-x`/`-X`, `--owner`) and preserves an inherited `SIG_IGN`.
+priv fn exec_raw_words_scoped(raw_words: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Process, walk.DarwinBulkSys, std.sys.Clock } {
+    let sigpipe: Option<std.sys.SigpipeGuard> = try {
+        .Some(std.sys.ignore_sigpipe_scoped()?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    let code: u8 = exec_raw_words(raw_words)
+    match move sigpipe {
+        .Some(g) => g.restore(),
+        .None => (),
+    }
+    code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks, walk.DarwinBulkSys, std.sys.Clock.Live } {
+        let raw_args: Vec<std.bytes.Bytes> = provide { std.os.Argv } { std.os.args_bytes() }
+        exec_raw_words_scoped(raw_args)
+    }
+}
+
+/// `root` resolved under the absolute base directory `base`. A root that is already absolute keeps
+/// its own bytes, and `.` is the base itself: as `base/.` when the walk keeps a `./` prefix, so an
+/// explicit `.` still prints the `./` it wrote.
+priv fn under_base(base: str, root: [u8], keep_cwd_pfx: bool) -> std.bytes.Bytes {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if std.bytes.eq(root, b".") && !keep_cwd_pfx { return bytes_from_slice(base) }
+    resolve_abs_bytes_in(flavor, base, root)
+}

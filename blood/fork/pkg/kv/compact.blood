@@ -1,0 +1,517 @@
+/// Leveled compaction (`L0 -> L1 -> L2..L4` with trivial move & `Zstd` at `L3+`) and full compaction.
+namespace kv
+
+priv struct CompactPick {
+    priv src_level: u64,
+    priv dst_level: u64,
+    priv src_ids: Vec<u32>,
+    priv dst_ids: Vec<u32>,
+    priv min_key: Vec<u8>,
+    priv max_key: Vec<u8>,
+}
+
+priv fn level_bytes(st: ManifestState, lvl: u64) -> u64 {
+    let sum: u64 = 0u64
+    for i in 0u64..st.levels[lvl].len() { sum = sat_add_u64(sum, st.levels[lvl][i].file_size) }
+    sum
+}
+
+priv fn level_budget(opts: Config, lvl: u64) -> u64 {
+    let max_u64: u64 = 0xffff_ffff_ffff_ffffu64
+    let cap: u64 = opts.l1_max_bytes
+    for _i in 1u64..lvl {
+        cap = if cap > max_u64 / opts.level_ratio { max_u64 } else { cap * opts.level_ratio }
+    }
+    cap
+}
+
+priv fn id_in_slice(ids: [u32], target: u32) -> bool {
+    for i in 0u64..ids.len { if ids[i] == target { return true } }
+    false
+}
+
+priv fn id_in_sorted(ids: [u32], target: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = ids.len
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        if ids[mid] < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo < ids.len && ids[lo] == target
+}
+
+/// Copies the union of file bounds into warm scratch buffers so repeated min/max updates reuse
+/// capacity instead of allocating a fresh key each time.
+priv fn owned_bytes(move b: std.bytes.Bytes) -> Vec<u8> {
+    Vec<u8> { items: std.bytes.Bytes.into_buf(move b) }
+}
+
+priv fn bounds_of_all_files(row: [SstFileMeta]) -> (Vec<u8>, Vec<u8>) {
+    let lo: std.bytes.Bytes = std.bytes.Bytes.new()
+    let hi: std.bytes.Bytes = std.bytes.Bytes.new()
+    if row.len == 0u64 { return (owned_bytes(move lo), owned_bytes(move hi)) }
+    assign_bytes(mut lo, row[0u64].min_key.view_of())
+    assign_bytes(mut hi, row[0u64].max_key.view_of())
+    for i in 1u64..row.len {
+        if std.bytes.cmp(row[i].min_key.view_of(), lo.view_of()) is std.Ordering.Less {
+            assign_bytes(mut lo, row[i].min_key.view_of())
+        }
+        if std.bytes.cmp(row[i].max_key.view_of(), hi.view_of()) is std.Ordering.Greater {
+            assign_bytes(mut hi, row[i].max_key.view_of())
+        }
+    }
+    (owned_bytes(move lo), owned_bytes(move hi))
+}
+
+priv fn bounds_of_files(row: [SstFileMeta], ids: [u32]) -> (Vec<u8>, Vec<u8>) {
+    let lo: std.bytes.Bytes = std.bytes.Bytes.new()
+    let hi: std.bytes.Bytes = std.bytes.Bytes.new()
+    let use_sorted: bool = ids.len > 8u64
+    let sorted: Vec<u32> = if use_sorted { Vec.with_capacity<u32>(ids.len) } else { Vec.new<u32>() }
+    if use_sorted {
+        for i in 0u64..ids.len { sorted.push(ids[i]) }
+        sorted.sort()
+    }
+    let ss: [u32] = sorted.view_of()
+    let first: bool = true
+    for i in 0u64..row.len {
+        let matched: bool = if use_sorted { id_in_sorted(ss, row[i].id) } else { id_in_slice(ids, row[i].id) }
+        if !matched { continue }
+        if first {
+            assign_bytes(mut lo, row[i].min_key.view_of())
+            assign_bytes(mut hi, row[i].max_key.view_of())
+            first = false
+        } else {
+            if std.bytes.cmp(row[i].min_key.view_of(), lo.view_of()) is std.Ordering.Less {
+                assign_bytes(mut lo, row[i].min_key.view_of())
+            }
+            if std.bytes.cmp(row[i].max_key.view_of(), hi.view_of()) is std.Ordering.Greater {
+                assign_bytes(mut hi, row[i].max_key.view_of())
+            }
+        }
+    }
+    (owned_bytes(move lo), owned_bytes(move hi))
+}
+
+priv fn overlapping_ids(row: [SstFileMeta], lo: [u8], hi: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new<u32>()
+    for i in 0u64..row.len {
+        if ranges_overlap(row[i].min_key.view_of(), row[i].max_key.view_of(), lo, hi) {
+            out.push(row[i].id)
+        }
+    }
+    out
+}
+
+priv fn is_bottom_for_range(st: ManifestState, dst_level: u64, lo: [u8], hi: [u8]) -> bool {
+    for l in (dst_level + 1u64)..NUM_LEVELS {
+        for i in 0u64..st.levels[l].len() {
+            if ranges_overlap(st.levels[l][i].min_key.view_of(), st.levels[l][i].max_key.view_of(), lo, hi) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn sort_level_by_min_key(mut row: Vec<SstFileMeta>) {
+    row.sort_by(|a: SstFileMeta, b: SstFileMeta| -> std.Ordering {
+        std.bytes.cmp(a.min_key.view_of(), b.min_key.view_of())
+    })
+}
+
+priv fn pick_level_compaction(st: ManifestState, opts: Config) -> Option<CompactPick> {
+    if st.levels[0u64].len() >= opts.l0_trigger.to_u64() {
+        let src_ids: Vec<u32> = Vec.with_capacity<u32>(st.levels[0u64].len())
+        for i in 0u64..st.levels[0u64].len() { src_ids.push(st.levels[0u64][i].id) }
+        let (lo, hi) = bounds_of_all_files(st.levels[0u64].view_of())
+        let dst_ids: Vec<u32> = overlapping_ids(st.levels[1u64].view_of(), lo.view_of(), hi.view_of())
+        return Option<CompactPick>.Some { value: CompactPick { src_level: 0u64, dst_level: 1u64, src_ids, dst_ids, min_key: lo, max_key: hi } }
+    }
+    for l in 1u64..(NUM_LEVELS - 1u64) {
+        if st.levels[l].len() > 0u64 && level_bytes(st, l) > level_budget(opts, l) {
+            let best_i: u64 = 0u64
+            for i in 1u64..st.levels[l].len() {
+                if st.levels[l][i].file_size > st.levels[l][best_i].file_size { best_i = i }
+            }
+            let src_ids: Vec<u32> = Vec.with_capacity<u32>(1u64)
+            src_ids.push(st.levels[l][best_i].id)
+            let lo: Vec<u8> = owned_vec(st.levels[l][best_i].min_key.view_of())
+            let hi: Vec<u8> = owned_vec(st.levels[l][best_i].max_key.view_of())
+            let dst_ids: Vec<u32> = overlapping_ids(st.levels[l + 1u64].view_of(), lo.view_of(), hi.view_of())
+            return Option<CompactPick>.Some { value: CompactPick { src_level: l, dst_level: l + 1u64, src_ids, dst_ids, min_key: lo, max_key: hi } }
+        }
+    }
+    Option<CompactPick>.None
+}
+
+/// Installs a finished table as `dir/id`: an in-memory table is written durably here, while a
+/// streamed table already sits sealed at its `.tmp` and is renamed over the final path.
+priv fn persist_built_sst(dir: str, id: u32, level: u8, move built: BuiltSst) -> (SstFileMeta, OpenTable) needs { std.sys.Fs } fails { Error } {
+    let path: str = sst_file_path(dir, id)
+    let BuiltSst { output, meta, entries, min_seq, max_seq, min_key, max_key, seal } = built
+    let (file_size, meta_bytes) = match output {
+        .Bytes { bytes } => {
+            fs_write_durable(path, bytes.view_of())?
+            (bytes.len(), std.bytes.Bytes.new())
+        }
+        .File { file } => {
+            let SstWrittenFile { tmp_path, target_path, meta_bytes: mb } = move file
+            if target_path != path {
+                fs_remove_quiet(tmp_path)
+                fail .InvalidOption
+            }
+            try { std.sys.Fs.rename(tmp_path, target_path)? } catch { _ => { fs_remove_quiet(tmp_path); fail .Io } }
+            // No manifest names the table yet: a failure past the rename removes it again.
+            if (try fs_sync_dir(dir)) is .Err(error) { fs_remove_quiet(path); fail error }
+            (meta.file_len, mb)
+        }
+    }
+    let tb: TableBacking = match (try open_pread_backing(path)) {
+        .Ok(value) => value
+        .Err(error) => { fs_remove_quiet(path); fail error }
+    }
+    if backing_len(tb) != meta.file_len {
+        let _ = (try backing_close(move tb)).ok()
+        fs_remove_quiet(path)
+        fail .Corrupt
+    }
+    let fm: SstFileMeta = SstFileMeta {
+        id, level, file_size, entries, min_seq, max_seq,
+        min_key: move min_key, max_key: move max_key, seal,
+    }
+    (fm, OpenTable { id, backing: move tb, meta, bit_off: 0, meta_bytes })
+}
+
+/// Maps a newly installed output table when `mode` is `.Mapped` (keeping `Pread` on `Error.Io`)
+/// so its retained `meta_bytes` tail and descriptor drop right away. Always pushes the table into
+/// `dst` before failing so the caller's abort path closes it without leaking.
+priv fn push_installed_table(
+    mut dst: Vec<OpenTable>, move ot: OpenTable, mode: BackingMode, verify: VerifyMode,
+) needs { std.sys.Fs } fails { Error } {
+    if mode is .Mapped {
+        let (next_t, err) = map_one_table(move ot, verify, .KeepPread)
+        dst.push_linear(move next_t)
+        if err is .Some(e) { fail e }
+        return
+    }
+    dst.push_linear(move ot)
+}
+
+priv fn append_open_tables(mut dst: Vec<OpenTable>, move src: Vec<OpenTable>) {
+    dst.reserve(src.len_linear())
+    for t in move src { dst.push_linear(move t) }
+}
+
+priv fn append_open_blobs(mut dst: Vec<OpenBlob>, move src: Vec<OpenBlob>) {
+    dst.reserve(src.len_linear())
+    for b in move src { dst.push_linear(move b) }
+}
+
+priv fn close_and_drop_tables(dir: str, mut tables: Vec<OpenTable>, drop_ids: [u32]) needs { std.sys.Fs } {
+    let drop_set: std.Set<u32> = build_id_set(drop_ids)
+    let prev: Vec<OpenTable> = std.mem.replace(mut tables, Vec.new_linear<OpenTable>())
+    for t in move prev {
+        if id_in_set_or_slice(drop_set, drop_ids, t.id) { close_and_remove_table(dir, move t) }
+        else { tables.push_linear(move t) }
+    }
+}
+
+priv const SST_HEAP_MAX_LINEAR: u64 = 4u64
+
+@inline(always)
+priv fn sst_cursor_less(cursors: [SstCursor], a: u64, b: u64) -> bool {
+    let abe: u64 = cursors[a].it.prefix_be()
+    let bbe: u64 = cursors[b].it.prefix_be()
+    if abe != bbe { return abe < bbe }
+    let ord: std.Ordering = std.bytes.cmp(cursors[a].it.key_view(), cursors[b].it.key_view())
+    if !(ord is std.Ordering.Equal) { return ord is std.Ordering.Less }
+    let aseq: u64 = cursors[a].it.seq()
+    let bseq: u64 = cursors[b].it.seq()
+    if aseq != bseq { return aseq > bseq }
+    a < b
+}
+
+priv fn sst_heap_sift_down(mut heap: Vec<u64>, cursors: [SstCursor], start: u64) {
+    let n: u64 = heap.len()
+    let idx: u64 = start
+    loop {
+        let left: u64 = (idx << 1u64) + 1u64
+        if left >= n { break }
+        let right: u64 = left + 1u64
+        let smallest: u64 = if right < n && sst_cursor_less(cursors, heap[right], heap[left]) { right } else { left }
+        if !sst_cursor_less(cursors, heap[smallest], heap[idx]) { break }
+        let tmp: u64 = heap[idx]
+        heap[idx] = heap[smallest]
+        heap[smallest] = tmp
+        idx = smallest
+    }
+}
+
+/// Builds a min-heap of valid cursor indices ordered by [[sst_cursor_less]].
+priv fn sst_heap_build(cursors: [SstCursor]) -> Vec<u64> {
+    let heap: Vec<u64> = Vec.with_capacity<u64>(cursors.len)
+    for ci: u64 in 0u64..cursors.len {
+        if cursors[ci].it.valid() { heap.push(ci) }
+    }
+    let hi: u64 = heap.len() >> 1u64
+    while hi > 0u64 {
+        hi -= 1u64
+        sst_heap_sift_down(mut heap, cursors, hi)
+    }
+    heap
+}
+
+/// Restores the min-heap invariant after advancing `cursors[heap[0]]`, dropping it if exhausted.
+@inline
+priv fn sst_heap_refresh_root(mut heap: Vec<u64>, cursors: [SstCursor]) {
+    let n: u64 = heap.len()
+    if n == 0u64 { return }
+    if cursors[heap[0u64]].it.valid() {
+        if n > 1u64 { sst_heap_sift_down(mut heap, cursors, 0u64) }
+    } else {
+        let last: u64 = n - 1u64
+        if last > 0u64 { heap[0u64] = heap[last] }
+        heap.truncate(last)
+        if last > 1u64 { sst_heap_sift_down(mut heap, cursors, 0u64) }
+    }
+}
+
+priv fn merge_tables_vec(
+    dir: str, opts: Config, mut st: ManifestState, tables_vec: Vec<OpenTable>,
+    in_ids_vec: Vec<u32>, dst_level: u8, oldest_snap: u64, is_bottom: bool, mode: BackingMode,
+) -> (Vec<SstFileMeta>, Vec<OpenTable>) needs { std.sys.Fs } fails { Error } {
+    merge_tables_into(dir, opts, mut st, tables_vec.view_linear(), in_ids_vec.view_of(), dst_level, oldest_snap, is_bottom, mode)?
+}
+
+priv fn merge_tables_into(
+    dir: str, opts: Config, mut st: ManifestState, tables: [OpenTable],
+    in_ids: [u32], dst_level: u8, oldest_snap: u64, is_bottom: bool, mode: BackingMode,
+) -> (Vec<SstFileMeta>, Vec<OpenTable>) needs { std.sys.Fs } fails { Error } {
+    let cursors: Vec<SstCursor> = Vec.with_capacity<SstCursor>(in_ids.len)
+    let total_in_bytes: u64 = 0u64
+    let total_in_entries: u64 = 0u64
+    let slot_idx: std.Map<u32, u64> = if in_ids.len >= KV_INDEX_LAZY_HITS { build_table_slot_index(tables) } else { std.Map.new<u32, u64>() }
+    for i in 0u64..in_ids.len {
+        let slot: u64 = lookup_table_slot(tables, slot_idx, in_ids[i])?
+        total_in_bytes = sat_add_u64(total_in_bytes, tables[slot].meta.file_len)
+        total_in_entries = sat_add_u64(total_in_entries, tables[slot].meta.entries)
+        let it: TableIter = TableIter.new_raw()
+        table_iter_seek_first_parts(mut it, tables[slot].backing, tables[slot].meta)?
+        if it.valid() { cursors.push(SstCursor { table_slot: slot, it }) }
+    }
+    let s_opts: SstOptions = sst_opts_for_level(opts, dst_level)
+    let est_out: u64 = if total_in_bytes > opts.target_file_bytes { opts.target_file_bytes } else { sat_add_u64(total_in_bytes, 1024u64) }
+    let filter: MvccFilter = mvcc_filter_new(oldest_snap, is_bottom)
+    let fid: u32 = st.alloc_id()?
+    let out_metas: Vec<SstFileMeta> = Vec.new<SstFileMeta>()
+    let out_tables: Vec<OpenTable> = Vec.new_linear<OpenTable>()
+    // The output streams to `dir/fid.tmp` through a bounded buffer, so a merge never holds a
+    // whole table in memory. A size boundary seals the current file and opens the next one
+    // without re-reading the entry, which keeps `MvccFilter`'s per-key state evaluated once.
+    let out: SstSink = SstSink.new()
+    let merged: Option<Error> = try {
+        SstSink.open(mut out, dir, fid, s_opts, est_out, total_in_entries, SST_STREAM_BOUND)?
+        let use_heap: bool = cursors.len() > SST_HEAP_MAX_LINEAR
+        let heap: Vec<u64> = if use_heap { sst_heap_build(cursors.view_of()) } else { Vec.new<u64>() }
+        loop {
+            let best: u64 = if use_heap {
+                if heap.len() == 0u64 { cursors.len() } else { heap[0u64] }
+            } else {
+                pick_min_sst_cursor(cursors.view_of())
+            }
+            if best >= cursors.len() { break }
+            let seq: u64 = cursors[best].it.seq()
+            let kind: ValueKind = cursors[best].it.kind()
+            let (keep, same_prev) = mvcc_filter_keep_info(mut filter, cursors[best].it.key_view(), seq, kind)
+            if keep {
+                if !same_prev && out.entries() > 0u64 && out.estimated_file_bytes() >= opts.target_file_bytes {
+                    match out.install_if_entries(dir, fid, dst_level)? {
+                        .Some((fm, ot)) => {
+                            out_metas.push(move fm)
+                            push_installed_table(
+                                mut out_tables, move ot, mode, opts.verify_on_open,
+                            )?
+                        }
+                        .None => ()
+                    }
+                    fid = st.alloc_id()?
+                    SstSink.open(mut out, dir, fid, s_opts, est_out, total_in_entries, SST_STREAM_BOUND)?
+                }
+                out.add(cursors[best].it.key_view(), seq, kind, cursors[best].it.val_view())?
+            }
+            let slot: u64 = cursors[best].table_slot
+            table_iter_next_parts(mut cursors[best].it, tables[slot].backing, tables[slot].meta)?
+            if use_heap { sst_heap_refresh_root(mut heap, cursors.view_of()) }
+        }
+        match out.install_if_entries(dir, fid, dst_level)? {
+            .Some((fm, ot)) => {
+                out_metas.push(move fm)
+                push_installed_table(mut out_tables, move ot, mode, opts.verify_on_open)?
+            }
+            .None => ()
+        }
+        Option<Error>.None
+    } catch { e => Option<Error>.Some { value: e } }
+    match merged {
+        .Some(err) => {
+            out.close()
+            close_all_tables(move out_tables)
+            for i in 0u64..out_metas.len() { fs_remove_quiet(sst_file_path(dir, out_metas[i].id)) }
+            fail err
+        }
+        .None => { out.close(); (out_metas, out_tables) }
+    }
+}
+
+/// Sorted, disjoint flushes with no obsolete versions need no rewrite at L1. The candidate
+/// must contain the entire L0 and have no L1 overlap. Reauthenticate the stored bytes against
+/// the seal from the original build before changing any level in the manifest.
+priv fn can_promote_flushes(row: [SstFileMeta], tables: [OpenTable]) -> bool needs { std.sys.Fs } fails { Error } {
+    let slot_idx: std.Map<u32, u64> = std.Map.new<u32, u64>()
+    let hits: u64 = 0u64
+    for i in 0u64..row.len {
+        if i > 0u64 && !(std.bytes.cmp(row[i - 1u64].max_key.view_of(), row[i].min_key.view_of()) is std.Ordering.Less) {
+            return false
+        }
+        let slot = lookup_table_slot_lazy(tables, mut slot_idx, mut hits, row[i].id)?
+        if !(tables[slot].shape is FlushShape.IncreasingPuts) { return false }
+    }
+    for i in 0u64..row.len {
+        let slot = lookup_table_slot(tables, slot_idx, row[i].id)?
+        let meta = sst_validate_backing(tables[slot].backing, VerifyMode.Full)?
+        if !std.crypto.ct_eq(meta.seal, row[i].seal) { fail Error.Corrupt }
+    }
+    true
+}
+
+priv fn commit_manifest_next(dir: str, mut st: ManifestState, move next_st: ManifestState, mut current_dirty: bool) needs { std.sys.Fs } fails { Error } {
+    let ns: ManifestState = next_st
+    match (try manifest_commit_tracked(dir, mut ns, mut current_dirty)) {
+        Result.Ok { .. } => { st = ns }
+        .Err(error) => {
+            if current_dirty && ns.next_file_id > st.next_file_id { st.next_file_id = ns.next_file_id }
+            fail error
+        }
+    }
+}
+
+priv fn run_compact_step_tracked(
+    dir: str, opts: Config, mut st: ManifestState, mut tables: Vec<OpenTable>, oldest_snap: u64,
+    mode: BackingMode, mut current_dirty: bool,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let .Some(pick) = pick_level_compaction(st, opts) else { return false }
+    let next_st: ManifestState = dup_manifest(st)
+    let crosses_zstd: bool = pick.src_level < 3u64 && pick.dst_level >= 3u64
+    let promote = pick.src_level == 0u64 && pick.dst_ids.len() == 0u64
+        && pick.src_ids.len() == st.levels[0u64].len()
+        && can_promote_flushes(st.levels[0u64].view_of(), tables.view_linear())?
+    if promote || (pick.src_level >= 1u64 && pick.dst_ids.len() == 0u64 && pick.src_ids.len() == 1u64 && !crosses_zstd) {
+        let kept_src: Vec<SstFileMeta> = Vec.new<SstFileMeta>()
+        for i in 0u64..next_st.levels[pick.src_level].len() {
+            let m: SstFileMeta = dup_sst_meta(next_st.levels[pick.src_level][i])
+            if promote || m.id == pick.src_ids[0u64] { m.level = pick.dst_level.to_u8(); next_st.levels[pick.dst_level].push(move m) }
+            else { kept_src.push(move m) }
+        }
+        next_st.levels[pick.src_level] = kept_src
+        sort_level_by_min_key(mut next_st.levels[pick.dst_level])
+        commit_manifest_next(dir, mut st, move next_st, mut current_dirty)?
+        return true
+    }
+    let in_ids: Vec<u32> = Vec.with_capacity<u32>(pick.src_ids.len() + pick.dst_ids.len())
+    for i in 0u64..pick.src_ids.len() { in_ids.push(pick.src_ids[i]) }
+    for i in 0u64..pick.dst_ids.len() { in_ids.push(pick.dst_ids[i]) }
+    // Union key bounds across BOTH src_ids and dst_ids so tombstones from dst_ids are never
+    // dropped when a dst_level table extends over keys present in lower levels.
+    let merge_lo: Vec<u8> = owned_vec(pick.min_key.view_of())
+    let merge_hi: Vec<u8> = owned_vec(pick.max_key.view_of())
+    if pick.dst_ids.len() > 0u64 {
+        let (dlo, dhi) = bounds_of_files(next_st.levels[pick.dst_level].view_of(), pick.dst_ids.view_of())
+        if std.bytes.cmp(dlo.view_of(), merge_lo.view_of()) is std.Ordering.Less { merge_lo = dlo }
+        if std.bytes.cmp(dhi.view_of(), merge_hi.view_of()) is std.Ordering.Greater { merge_hi = dhi }
+    }
+    let is_bottom: bool = is_bottom_for_range(next_st, pick.dst_level, merge_lo.view_of(), merge_hi.view_of())
+    let (new_metas, new_tables) = merge_tables_vec(dir, opts, mut next_st, tables, in_ids, pick.dst_level.to_u8(), oldest_snap, is_bottom, mode)?
+    let new_ids: Vec<u32> = Vec.with_capacity<u32>(new_metas.len())
+    for i in 0u64..new_metas.len() { new_ids.push(new_metas[i].id) }
+    let src_set: std.Set<u32> = build_id_set(pick.src_ids.view_of())
+    let kept_src: Vec<SstFileMeta> = Vec.new<SstFileMeta>()
+    for i in 0u64..next_st.levels[pick.src_level].len() {
+        let mid: u32 = next_st.levels[pick.src_level][i].id
+        if !id_in_set_or_slice(src_set, pick.src_ids.view_of(), mid) {
+            kept_src.push(dup_sst_meta(next_st.levels[pick.src_level][i]))
+        }
+    }
+    next_st.levels[pick.src_level] = kept_src
+    let dst_set: std.Set<u32> = build_id_set(pick.dst_ids.view_of())
+    let kept_dst: Vec<SstFileMeta> = Vec.new<SstFileMeta>()
+    for i in 0u64..next_st.levels[pick.dst_level].len() {
+        let mid: u32 = next_st.levels[pick.dst_level][i].id
+        if !id_in_set_or_slice(dst_set, pick.dst_ids.view_of(), mid) {
+            kept_dst.push(dup_sst_meta(next_st.levels[pick.dst_level][i]))
+        }
+    }
+    while new_metas.len() > 0u64 { if (try new_metas.pop()).ok() is .Some(nm) { kept_dst.push(move nm) } }
+    sort_level_by_min_key(mut kept_dst)
+    next_st.levels[pick.dst_level] = kept_dst
+    let c_err: Option<Error> = try { manifest_commit_tracked(dir, mut next_st, mut current_dirty)?; Option<Error>.None } catch { e => Option<Error>.Some { value: e } }
+    if c_err is .Some(err) {
+        close_all_tables(move new_tables)
+        if current_dirty {
+            if next_st.next_file_id > st.next_file_id { st.next_file_id = next_st.next_file_id }
+        } else {
+            for i in 0u64..new_ids.len() { fs_remove_quiet(sst_file_path(dir, new_ids[i])) }
+        }
+        fail err
+    }
+    append_open_tables(mut tables, move new_tables)
+    close_and_drop_tables(dir, mut tables, in_ids.view_of())
+    st = next_st
+    true
+}
+
+/// Compacts every SSTable across `L0..L4` into `target_level` (`Zstd` at `L3+`).
+priv fn run_compact_all_tracked(
+    dir: str, opts: Config, mut st: ManifestState, mut tables: Vec<OpenTable>,
+    target_level: u8, oldest_snap: u64, mode: BackingMode, mut current_dirty: bool,
+) needs { std.sys.Fs } fails { Error } {
+    if target_level.to_u64() >= NUM_LEVELS { fail Error.InvalidOption }
+    if st.total_sst_count() == 0u64 { return }
+    if st.total_sst_count() == 1u64 && st.levels[0u64].len() == 1u64
+        && target_level >= 1u8 && target_level < 3u8
+        && st.levels[0u64][0u64].file_size <= opts.target_file_bytes
+        && can_promote_flushes(st.levels[0u64].view_of(), tables.view_linear())?
+    {
+        let next_st: ManifestState = dup_manifest(st)
+        let promoted: SstFileMeta = dup_sst_meta(next_st.levels[0u64][0u64])
+        promoted.level = target_level
+        next_st.levels[0u64] = Vec.new<SstFileMeta>()
+        next_st.levels[target_level.to_u64()].push(move promoted)
+        commit_manifest_next(dir, mut st, move next_st, mut current_dirty)?
+        return
+    }
+    let in_ids: Vec<u32> = Vec.with_capacity<u32>(st.total_sst_count())
+    for l in 0u64..NUM_LEVELS {
+        for i in 0u64..st.levels[l].len() { in_ids.push(st.levels[l][i].id) }
+    }
+    let next_st: ManifestState = dup_manifest(st)
+    let (new_metas, new_tables) = merge_tables_vec(dir, opts, mut next_st, tables, in_ids, target_level, oldest_snap, true, mode)?
+    let new_ids: Vec<u32> = Vec.with_capacity<u32>(new_metas.len())
+    for i in 0u64..new_metas.len() { new_ids.push(new_metas[i].id) }
+    for l in 0u64..NUM_LEVELS { next_st.levels[l] = Vec.new<SstFileMeta>() }
+    next_st.levels[target_level.to_u64()] = new_metas
+    sort_level_by_min_key(mut next_st.levels[target_level.to_u64()])
+    let c_err: Option<Error> = try { manifest_commit_tracked(dir, mut next_st, mut current_dirty)?; Option<Error>.None } catch { e => Option<Error>.Some { value: e } }
+    if c_err is .Some(err) {
+        close_all_tables(move new_tables)
+        if current_dirty {
+            if next_st.next_file_id > st.next_file_id { st.next_file_id = next_st.next_file_id }
+        } else {
+            for i in 0u64..new_ids.len() { fs_remove_quiet(sst_file_path(dir, new_ids[i])) }
+        }
+        fail err
+    }
+    append_open_tables(mut tables, move new_tables)
+    close_and_drop_tables(dir, mut tables, in_ids.view_of())
+    st = next_st
+}

@@ -1,0 +1,1239 @@
+/// Persistent BIR values. A buffer version is a prefix, not a copy of a vector.
+/// All `Heap` fields are `priv`; every VM mutator reserves via `heap_reserve` before allocating
+/// host `Vec`s or mutating cells so unbilled allocations and half-mutated traps are impossible.
+namespace blood.eval
+
+@derive(Copy)
+pub struct BufBank { raw: u32 }
+/// Owned buffer prefix, guest arena allocation, or writable slice base bank.
+@derive(Copy)
+pub enum BankKind { Fixed { len: u64 }, Arena, Writable }
+/// Cost charged atomically before mutating `Heap`: `host_bytes` against `bytes_max`, `native_allocs` against `@budget` / `alloc_cap`.
+@derive(Copy)
+pub struct Spend { host_bytes: u64, native_allocs: u64 }
+/// Whether an in-bounds buffer write charges a native CoW allocation when `heap_cap` is `None`.
+@derive(Copy)
+pub enum WriteMode { Native, NoAlloc }
+/// Whether unsharing a buffer charges `max_buffer_copies` (stack arrays borrow zero-copy natively).
+@derive(Copy)
+pub enum BankCharge { Charge, Free }
+
+@derive(Copy)
+priv enum FieldCell { Record, Enum }
+priv const DIFF_CELL_BYTES: u64 = 32
+/// Host metadata for an empty buffer bank: one `HeapEntry` cell (`DIFF_CELL_BYTES`), two
+/// 24-byte `Vec` headers (`banks`, `olders`), and one 16-byte `Option<u64>` (`caps`).
+priv const EMPTY_BUF_BYTES: u64 = 96
+
+/// Host bytes billed when constructing a buffer or byte bank: empty banks still append
+/// `EMPTY_BUF_BYTES` of persistent VM metadata, matching [[heap_reserve_empty_buf]] and
+/// [[heap_reserve_empty_bytes]].
+priv fn buf_host_bytes(len: u64, payload_bytes: u64) -> u64 {
+    if len == 0 { EMPTY_BUF_BYTES } else { payload_bytes }
+}
+
+priv enum HeapEntry {
+    Plain { cell: Cell }
+    /// Version of a byte buffer held in `Heap.bytes` (newest, or an older append-only prefix tracked
+    /// in `byte_olders` when non-empty); `byte_caps` holds logical native capacity (exposed only for `byte_newest[bank]`), `len` is live.
+    Bytes { bank: u32, len: u64 }
+    Prefix { bank: BufBank, kind: BankKind }
+    View { base: CellId, start: u64, len: u64 }
+    /// Older version (`len` items): `next` with `index` restored to `old` (`index == next.len` was truncated; `index == std.u64.MAX` is a length-only prefix link).
+    Diff { next: CellId, index: u64, old: Val, len: u64 }
+}
+
+/// Previous value of an in-place mutation, recorded so [[heap_rollback]] can restore entries
+/// that predate its mark (sharing copy-out state, retired capacities, redirected links).
+priv enum HeapUndo {
+    Cell { k: u64, old: HeapEntry }
+    DiffNext { k: u64, old: CellId }
+    Cap { b: u64, old: Option<u64> }
+    /// Rewrites a fresh anchor `to` (allocated after every prior entry in bank `b`) back to `from`.
+    Olders { table: OlderTable, b: u64, from: CellId, to: CellId }
+    ByteNewest { b: u64, old: CellId }
+}
+
+/// Conservative summary of locked non-empty snapshots reaching one item bank.
+/// While `!bank_locked_unknown && frozen == frozen_banks_at`:
+/// - `Unlocked`: no locked non-empty snapshot reaches this bank.
+/// - `Tracked { top, top_len, other_len }`: every locked non-empty snapshot reaching this bank
+///   terminates at a `Fixed` `Prefix` cell `c` on this bank where either `c == top` (length
+///   `<= top_len`) or `c != top` (length `<= other_len`).
+/// - `Any`: a locked snapshot may terminate at an `Arena` or `Writable` `Prefix`, or the summary
+///   was widened conservatively (such as on rollback or detach); callers fall back to the exact scan.
+/// `top_len` and `other_len` are conservative upper bounds (after a shrink below a stale bound,
+/// `other_len` may exceed `top_len`), and any private heap-mutation restore helper rewriting a
+/// `.Diff` back to `.Prefix` must be followed by `heap_rollback` (as every production caller
+/// does) before consulting `bank_locked_hint`.
+@derive(Copy)
+priv enum BankLockHint {
+    Unlocked,
+    Tracked { top: CellId, top_len: u64, other_len: u64 },
+    Any,
+}
+
+priv fn BankLockHint.note(hint: BankLockHint, cell: CellId, kind: BankKind) -> BankLockHint {
+    match kind {
+        .Arena | .Writable => .Any,
+        .Fixed(len) => match hint {
+            .Unlocked => .Tracked { top: cell, top_len: len, other_len: 0 },
+            .Tracked { top, top_len, other_len } => if cell.raw == top.raw {
+                .Tracked { top, top_len: if len > top_len { len } else { top_len }, other_len }
+            } else if len > top_len {
+                .Tracked { top: cell, top_len: len, other_len: if top_len > other_len { top_len } else { other_len } }
+            } else {
+                .Tracked { top, top_len, other_len: if len > other_len { len } else { other_len } }
+            },
+            .Any => .Any,
+        },
+    }
+}
+
+priv fn BankLockHint.clears_other_at(hint: BankLockHint, skip: Option<u64>, at: u64) -> bool {
+    match hint {
+        .Unlocked => true,
+        .Tracked { top, top_len, other_len } => {
+            let bound = if skip is .Some(sk) && sk == top.raw.to_u64() { other_len } else if top_len > other_len { top_len } else { other_len }
+            bound <= at
+        }
+        .Any => false,
+    }
+}
+
+/// `olders` and `byte_olders` hold, per bank, older fixed prefixes still reading it (strictly increasing length, shortest first).
+pub struct Heap {
+    priv cells: Vec<HeapEntry>, priv banks: Vec<Vec<Val>>, priv olders: Vec<Vec<CellId>>,
+    priv caps: Vec<Option<u64>>, priv bytes: Vec<Vec<u8>> = [], priv byte_newest: Vec<CellId> = [],
+    priv byte_olders: Vec<Vec<CellId>> = [],
+    /// Logical native capacity per `Heap.bytes` bank, separate from host backing length (`buf_u8_clone_caps`
+    /// caps host backing at `min(std.rt.buf_cap(len), buf_u8_native_cap(len))`).
+    priv byte_caps: Vec<u64> = [],
+    /// Cached copy spend since last pool sync, min remaining across `copy_chain`, and lifetime total.
+    priv copies: u64 = 0, priv copies_max: u64 = NO_LIMIT, priv copy_synced: u64 = 0, priv total_copies: u64 = 0,
+    priv copy_pools: Vec<u64> = [], priv copy_chain: Vec<u32> = [], priv copy_free: Vec<u32> = [],
+    priv frozen: u64 = 0, priv meta_seen: Vec<bool> = [],
+    /// Cells that must never be written in place again: sealed en masse by `heap_seal_from` (const
+    /// memoization or static shrink), individually by `heap_seal_cell` (retired `cap == Some(0)`
+    /// `Prefix` cells on in-place push, set, and truncate, sealed old-bank anchors in
+    /// `heap_share_slice`, and flattened locked views in `heap_put_view`, cleared or restored on
+    /// rollback in `interp_seq.blood`, `interp.blood`, and `interp_host.blood`).
+    priv sealed: Vec<bool> = [],
+    /// Conservative per-bank summary of locked non-empty snapshots reaching `banks[b]` while
+    /// `!bank_locked_unknown` and `frozen == frozen_banks_at`. `Unlocked` (or past `len()`) proves
+    /// no locked snapshot reaches `b`, `Tracked` bounds the terminal `Fixed` prefix cell and length,
+    /// and `Any` falls back to an exact scan. Scoped strictly to the locked-snapshot check itself
+    /// (`heap_bank_has_locked_scope`): `.LockedOnly` on a non-`Unlocked` bank, a `Tracked` bound
+    /// `> at`, and `Any` all fall back to the exact scan, so external `h.sealed` clears, rollback
+    /// widening, and detach retargeting stay exact; the enclosing write or shrink may still walk
+    /// older prefixes or unwind removed elements.
+    priv bank_locked_hint: Vec<BankLockHint> = [],
+    /// Set once a locked snapshot walk hit a missing cell or bank, so the negative fast path in
+    /// `heap_bank_hint_at` (covering `heap_bank_has_locked`, `heap_bank_has_locked_other`, and
+    /// `heap_arena_restore`) still runs the exact scan if that target later resolves.
+    priv bank_locked_unknown: bool = false,
+    /// Cell watermark already folded into `bank_locked_hint` by `heap_freeze`.
+    priv frozen_banks_at: u64 = 0,
+    /// Cells whose address `AtomicAddr` handed out (`heap_expose_cell`): the only cells a
+    /// `hi == 0` atomic address may name.
+    priv exposed: Vec<bool> = [],
+    /// Monotonic `rt_alloc` handle counter (`0..std.u32.MAX`, tokens encode `(handle + 1) << 32`).
+    /// Rewound by [[heap_rollback]]: handles below it that are absent from `rt_live` were freed.
+    priv rt_next_handle: u32 = 0,
+    /// Live `rt_alloc` handle to header cell index in `cells` (removed in `heap_rt_wipe`), so plain
+    /// two-field records cannot pass as `rt_alloc` headers; GC pins these headers and their slots in place.
+    priv rt_live: std.BTreeMap<u32, u32> = std.BTreeMap.new(),
+    /// Set once any `Val.Str` with `cap > 0` enters `h`, so `cap == 0` runs skip recursive walks in O(1).
+    priv has_reserved_str: bool = false,
+    /// Set once any `Cell.Enum` enters `h`, so clone paths walk boxed recursive-enum cells even with no reserved strings.
+    priv has_enum_cell: bool = false,
+    /// Per-bank conservative flag set once any `.Arena` or `.Writable` `Prefix` references `banks[b]`.
+    /// Empty until the first aliased prefix is created, stays conservatively `true` across rollback
+    /// for surviving banks, and slides with `banks` during GC compaction.
+    priv aliased_banks: Vec<bool> = [],
+    /// Monotonic counter bumped on every `heap_rollback` and GC compaction (saturating at `u64.MAX`,
+    /// where callers stop trusting cached `(CellId, BufBank)` identities).
+    priv layout_epoch: u64 = 0,
+    /// Per-byte-bank provenance flag set only for valid-UTF-8, append-only string banks created by
+    /// `heap_put_str_bank` (never exposed as `Val.Cell`). Truncated on rollback and slid by GC.
+    priv str_banks: Vec<bool> = [],
+    /// Interned non-inline `StrConst` literal cells keyed by `std.Hash.hash(s)` (weak across GC).
+    priv str_lits: Map<u64, Vec<CellId>> = Map.new(),
+    /// Insertion order of `str_lits` keys so [[heap_rollback]] unwinds only newly interned literals.
+    priv str_lit_log: Vec<u64> = [],
+    /// In-place mutation undo entries; [[heap_rollback]] unwinds everything past its mark.
+    priv undo: Vec<HeapUndo> = [],
+    /// Program-mode mark-compact GC and per-entry billing state (inactive outside program runs).
+    priv gc: HeapGc = HeapGc {},
+}
+
+@inline pub fn heap_cell_bytes(n: u64) -> u64 { seq_cap_add(16, seq_cap_mul(8, n)) }
+
+/// Host bytes cloned for a non-inline string of `len` bytes (`0` native allocs).
+@inline priv fn str_host_bytes(len: u64) -> u64 {
+    if len > compiler.SSO_MAX_LEN { len } else { 0 }
+}
+/// Host bytes cloned per copy of `v` when `v` holds a non-inline `Val.Str` (`0` native allocs).
+@inline priv fn val_host_str_bytes(v: Val) -> u64 {
+    if v is .Str { s, .. } { str_host_bytes(s.len()) } else { 0 }
+}
+
+/// Sum of [[val_host_str_bytes]] across `vs` (saturating via `seq_cap_add`, `0` native allocs).
+@inline priv fn vals_host_str_bytes(vs: Vec<Val>) -> u64 {
+    let total: u64 = 0
+    for v in vs { total = seq_cap_add(total, val_host_str_bytes(v)) }
+    total
+}
+
+@inline
+priv fn heap_used_bytes(clk: EvalClock, active_lent: u64) -> u64 {
+    seq_cap_add(clk.bytes, seq_cap_add(clk.lent_bytes, active_lent))
+}
+@inline
+priv fn heap_bytes_fit(clk: EvalClock, active_lent: u64, need: u64) -> bool {
+    let used = heap_used_bytes(clk, active_lent)
+    used <= clk.bytes_max && need <= clk.bytes_max - used
+}
+@inline
+priv fn heap_byte_cap_msg(bytes_max: u64) -> str { "VM byte cap spent ($bytes_max)" }
+@inline
+priv fn heap_is_byte_cap_gap(what: str, bytes_max: u64) -> bool { what == heap_byte_cap_msg(bytes_max) }
+@inline
+priv fn heap_check_bytes(clk: EvalClock, active_lent: u64, need: u64) fails { Gap } {
+    if !heap_bytes_fit(clk, active_lent, need) { fail Gap { what: heap_byte_cap_msg(clk.bytes_max) } }
+}
+@inline
+priv fn heap_check_reserve(clk: EvalClock, f: EvalFrame, spend: Spend) fails { Trap, Gap } {
+    heap_check_bytes(clk, f.lent_bytes, spend.host_bytes)?
+    if spend.native_allocs > 0 {
+        for i in 0..clk.alloc_chain.len() {
+            if clk.alloc_pools[clk.alloc_chain[i].to_u64()] < spend.native_allocs { fail eval_trap(f, .HeapBudgetExceeded) }
+        }
+        if clk.allocs > clk.alloc_cap || spend.native_allocs > clk.alloc_cap - clk.allocs { fail Gap { what: "VM allocation cap spent (${clk.alloc_cap})" } }
+    }
+}
+
+/// Checks the combined host byte cap (`spend.host_bytes + extra_host`) and any native allocation
+/// limits before mutating `clk`, adding only `spend.host_bytes` (not `extra_host`) to
+/// `clk.heap_bytes` when `spend.native_allocs > 0`, and returns the exact `total_host` charged.
+@inline
+priv fn heap_charge_with_host(mut clk: EvalClock, f: EvalFrame, spend: Spend, extra_host: u64) -> u64 fails { Trap, Gap } {
+    let total_host = seq_cap_add(spend.host_bytes, extra_host)
+    heap_check_reserve(clk, f, Spend { host_bytes: total_host, native_allocs: spend.native_allocs })?
+    if spend.native_allocs > 0 {
+        for i in 0..clk.alloc_chain.len() {
+            let p = clk.alloc_chain[i].to_u64()
+            clk.alloc_pools[p] -= spend.native_allocs
+        }
+        clk.allocs += spend.native_allocs
+        clk.heap_bytes = seq_cap_add(clk.heap_bytes, spend.host_bytes)
+    }
+    clk.bytes += total_host
+    total_host
+}
+
+@inline
+priv fn heap_reserve_with_host(mut clk: EvalClock, f: EvalFrame, spend: Spend, extra_host: u64) fails { Trap, Gap } {
+    let _ = heap_charge_with_host(mut clk, f, spend, extra_host)?
+}
+
+/// Checks all caps before mutating `clk` so a `Gap` or `HeapBudgetExceeded` trap leaves `clk` untouched.
+@inline
+pub fn heap_reserve(mut clk: EvalClock, f: EvalFrame, spend: Spend) fails { Trap, Gap } {
+    let _ = heap_charge_with_host(mut clk, f, spend, 0)?
+}
+
+/// Reserves `host_bytes` against `clk.bytes` with `0` native allocations (for paths without `EvalFrame`).
+@inline
+priv fn heap_reserve_host_bytes(mut clk: EvalClock, host_bytes: u64) fails { Gap } {
+    heap_check_bytes(clk, 0, host_bytes)?
+    clk.bytes += host_bytes
+}
+
+@inline
+priv fn heap_try_reserve_with_host(mut clk: EvalClock, active_lent: u64, spend: Spend, extra_host: u64) -> bool {
+    let total_host = seq_cap_add(spend.host_bytes, extra_host)
+    if !heap_bytes_fit(clk, active_lent, total_host) { return false }
+    if spend.native_allocs > 0 {
+        if clk.alloc_chain.len() > 0 || clk.allocs > clk.alloc_cap || spend.native_allocs > clk.alloc_cap - clk.allocs { return false }
+        clk.allocs += spend.native_allocs
+        clk.heap_bytes = seq_cap_add(clk.heap_bytes, spend.host_bytes)
+    }
+    clk.bytes += total_host
+    true
+}
+
+@inline
+priv fn heap_try_reserve(mut clk: EvalClock, spend: Spend) -> bool {
+    heap_try_reserve_with_host(mut clk, 0, spend, 0)
+}
+
+pub fn heap_new() -> Heap { Heap { cells: [], banks: [], olders: [], caps: [] } }
+pub fn heap_copies_bound(mut h: Heap, budget: Budget) {
+    h.copies = 0
+    h.copy_synced = 0
+    h.total_copies = 0
+    h.copy_pools = []
+    h.copy_chain = []
+    h.copy_free = []
+    if budget.max_copies < NO_LIMIT {
+        h.copy_pools.push(budget.max_copies)
+        h.copy_chain.push(0)
+        h.copies_max = budget.max_copies
+    } else {
+        h.copies_max = NO_LIMIT
+    }
+}
+@inline pub fn heap_copies_total(h: Heap) -> u64 { h.total_copies }
+@inline priv fn heap_copies_left(h: Heap) -> u64 {
+    if h.copies_max == NO_LIMIT { NO_LIMIT } else { std.u64.saturating_sub(h.copies_max, h.copies) }
+}
+priv fn heap_copies_mark(h: Heap) -> (u64, u64, Vec<u32>) {
+    (h.copy_chain.len(), h.copy_pools.len(), if h.copy_free.len() > 0 { h.copy_free.clone() } else { [] })
+}
+@inline priv fn heap_copies_active_holds(h: Heap, p: u32) -> bool { h.copy_chain.contains(p) }
+@inline pub fn heap_cell_count(h: Heap) -> u64 { h.cells.len() }
+pub fn heap_freeze(mut h: Heap) -> u64 {
+    let prev = if h.frozen < h.frozen_banks_at { h.frozen } else { h.frozen_banks_at }
+    let n = h.cells.len()
+    h.frozen = n
+    heap_note_locked_range(mut h, prev, n)
+    h.frozen_banks_at = n
+    n
+}
+/// Seals every cell from `mark` up: the cells a const initializer built, once its value is
+/// memoized. A later write through a view of that value copies instead of landing in the aliased
+/// bank, so every read of the const sees the value it returned. Unlike `heap_freeze` it leaves the
+/// running program's own older cells (its writable slices, atomics, arenas) writable in place.
+pub fn heap_seal_from(mut h: Heap, mark: u64) {
+    let n = h.cells.len()
+    compiler.grow_to(mut h.sealed, n, false)
+    for k in mark..n { h.sealed[k] = true }
+    heap_note_locked_range(mut h, mark, n)
+}
+priv fn heap_seal_cell(mut h: Heap, k: u64) {
+    compiler.grow_to(mut h.sealed, k + 1, false)
+    h.sealed[k] = true
+    heap_note_locked_range(mut h, k, k + 1)
+}
+priv fn heap_mark_bank_locked(mut h: Heap, bank: BufBank, cell: CellId, kind: BankKind) {
+    let bk = bank.raw.to_u64()
+    if bk < h.banks.len() {
+        compiler.grow_to(mut h.bank_locked_hint, bk + 1, .Unlocked)
+        let hint = h.bank_locked_hint[bk]
+        h.bank_locked_hint[bk] = hint.note(cell, kind)
+    } else {
+        h.bank_locked_unknown = true
+    }
+}
+
+priv fn heap_widen_bank_lock_hint(mut h: Heap, bank: BufBank) {
+    let bk = bank.raw.to_u64()
+    if bk < h.bank_locked_hint.len() && h.bank_locked_hint[bk] is .Tracked { h.bank_locked_hint[bk] = .Any }
+}
+
+/// Moves a tracked `Fixed` tip from `old_tip` to freshly pushed `new_tip` of length `new_len <= old_len`.
+priv fn heap_advance_bank_lock_tip(mut h: Heap, bank: BufBank, old_tip: CellId, new_tip: CellId, new_len: u64) {
+    let bk = bank.raw.to_u64()
+    if bk < h.bank_locked_hint.len() && h.bank_locked_hint[bk] is .Tracked { top, other_len, .. } && top.raw == old_tip.raw {
+        h.bank_locked_hint[bk] = .Tracked { top: new_tip, top_len: new_len, other_len }
+    }
+}
+/// Next cell along a snapshot chain (`View.base` or `Diff.next`), shared by hint propagation,
+/// exact bank-snapshot scanning, and slice-detach analysis.
+@inline
+priv fn heap_snapshot_step(h: Heap, k: u64) -> Option<CellId> {
+    match h.cells[k] {
+        .View { base, .. } => .Some(base)
+        .Diff { next, .. } => .Some(next)
+        _ => .None
+    }
+}
+@derive(Copy)
+priv enum SnapshotWalk {
+    Bank { bank: BufBank, cell: u64 },
+    Missing,
+    Cycle,
+    Unresolved,
+}
+/// Walks `View.base` and `Diff.next` links from `start` until a terminal `Prefix`, returning its
+/// item bank and terminal cell, `.Missing` on an out-of-range cell or item bank, `.Cycle` on an
+/// already-visited cell (a true cycle on a fresh set, or a shared tail already resolved by an
+/// earlier root when sharing `visited`), or `.Unresolved` on any terminal without a `Prefix` item
+/// bank (such as `Bytes` or `Plain`). Shared by hint propagation, exact snapshot scanning, and
+/// bank-tip resolution so every caller follows the exact same walk.
+priv fn heap_snapshot_bank(h: Heap, start: CellId, mut visited: Set<u32>) -> SnapshotWalk {
+    let ncells = h.cells.len()
+    loop (at: CellId = start) {
+        let ck = at.raw.to_u64()
+        if ck >= ncells { break .Missing }
+        if !visited.insert(at.raw) { break .Cycle }
+        if h.cells[ck] is .Prefix { bank, .. } {
+            if bank.raw.to_u64() >= h.banks.len() { break .Missing }
+            break .Bank { bank, cell: ck }
+        }
+        match heap_snapshot_step(h, ck) {
+            .Some(next) => continue(next),
+            .None => break .Unresolved,
+        }
+    }
+}
+/// Notes the bank reached from locked cell `k` through its `Prefix`, `View`, or `Diff` entry.
+priv fn heap_note_locked_cell(mut h: Heap, k: u64, mut visited: Set<u32>) {
+    match h.cells[k] {
+        .Prefix { bank, kind } => {
+            let nonempty = match kind { .Fixed(len) => len > 0, .Arena | .Writable => true }
+            if nonempty { heap_mark_bank_locked(mut h, bank, CellId { raw: k.to_u32() }, kind) }
+        }
+        .View { len, .. } | .Diff { len, .. } if len > 0 => {
+            if heap_snapshot_step(h, k) is .Some(next) {
+                let nk = next.raw.to_u64()
+                if nk < h.cells.len() && h.cells[nk] is .Prefix { bank, kind } {
+                    heap_mark_bank_locked(mut h, bank, next, kind)
+                    return
+                }
+            }
+            match heap_snapshot_bank(h, CellId { raw: k.to_u32() }, mut visited) {
+                .Bank { bank, cell } => if h.cells[cell] is .Prefix { kind, .. } { heap_mark_bank_locked(mut h, bank, CellId { raw: cell.to_u32() }, kind) },
+                .Missing => { h.bank_locked_unknown = true }
+                .Cycle | .Unresolved => ()
+            }
+        }
+        _ => ()
+    }
+}
+/// Notes every `banks[b]` a locked cell in `from..to` can reach through `Prefix`, `View`, and
+/// `Diff` chains, sharing one visited set across the range so the walk is amortized O(n).
+priv fn heap_note_locked_range(mut h: Heap, from: u64, to: u64) {
+    let n = h.cells.len()
+    let end = if to < n { to } else { n }
+    if from >= end { return }
+    let visited = Set.new()
+    for k in from..end {
+        heap_note_locked_cell(mut h, k, mut visited)
+    }
+}
+/// Exclusive scan bound covering every cell that can be locked: the larger of the `sealed`
+/// watermark and the `frozen` floor, clamped to the current cell count.
+priv fn heap_locked_scan_end(h: Heap) -> u64 {
+    let n = h.cells.len()
+    let s = if h.sealed.len() < n { h.sealed.len() } else { n }
+    let f = if h.frozen < n { h.frozen } else { n }
+    if s > f { s } else { f }
+}
+/// Re-walks locked cells after an appended cell may have resolved a forward snapshot reference
+/// or after `heap_rollback` rewinds or truncates cells or banks, clearing the unknown flag when
+/// every locked chain now reaches a bank (or is unresolved).
+priv fn heap_refresh_locked_hint(mut h: Heap) {
+    h.bank_locked_unknown = false
+    heap_gc_fold_pruned_locks(mut h)
+    let end = heap_locked_scan_end(h)
+    if end == 0 { return }
+    let visited = Set.new()
+    for k in 0..end {
+        if heap_locked(h, k) { heap_note_locked_cell(mut h, k, mut visited) }
+    }
+}
+/// Number of `Heap.banks` entries (used to bracket const-bank string cap normalization).
+priv fn heap_bank_count(h: Heap) -> u64 { h.banks.len() }
+/// Normalizes a const-boundary `Val.Str` to native baked-const form (`cap == 0`), matching
+/// `compiler/llvm/ir/consts.blood`: every other value passes through unchanged.
+priv fn val_strip_str_cap(move v: Val) -> Val {
+    match v {
+        .Str { s, meta, cap } => if cap != 0 { .Str { s, meta, cap: 0 } } else { .Str { s, meta, cap } }
+        .StrRef { id, meta, start, len, cap } => if cap != 0 { .StrRef { id, meta, start, len, cap: 0 } } else { .StrRef { id, meta, start, len, cap } }
+        other => other
+    }
+}
+/// Zeroes `cap` on every `Val.Str` / `Val.StrRef` element with `cap != 0`, in place. Leaves `vs`
+/// untouched and allocates nothing when every string already has `cap == 0`.
+priv fn vals_strip_str_caps(mut vs: Vec<Val>) {
+    for i in 0..vs.len() {
+        if val_str_cap(vs[i]) != 0 {
+            let v = std.mem.replace(mut vs[i], .Unit)
+            vs[i] = val_strip_str_cap(move v)
+        }
+    }
+}
+/// Zeroes `cap` on every `Val.Str` inside cells and banks created since `(cell_mark, bank_mark)`:
+/// the const initializer's own values, so an unbaked const memoized at the const boundary carries
+/// the same `cap == 0` form as a native baked const. No-op when no reserved `str` entered `h`.
+priv fn heap_strip_str_caps_from(mut h: Heap, cell_mark: u64, bank_mark: u64) {
+    if !h.has_reserved_str { return }
+    for k in cell_mark..h.cells.len() {
+        let entry = std.mem.replace(mut h.cells[k], .Plain(.Record([])))
+        h.cells[k] = match move entry {
+            .Plain(cell) => match move cell {
+                .Record(fields) => {
+                    vals_strip_str_caps(mut fields)
+                    .Plain(.Record(fields))
+                }
+                .Enum { variant, fields } => {
+                    vals_strip_str_caps(mut fields)
+                    .Plain(.Enum { variant, fields })
+                }
+                .Closure { func, captures } => {
+                    vals_strip_str_caps(mut captures)
+                    .Plain(.Closure { func, captures })
+                }
+                .Buf(items) => {
+                    vals_strip_str_caps(mut items)
+                    .Plain(.Buf(items))
+                }
+                other => .Plain(other)
+            }
+            .Diff { next, index, old, len } => .Diff { next, index, old: val_strip_str_cap(move old), len }
+            other => other
+        }
+    }
+    for bi in bank_mark..h.banks.len() {
+        let items = std.mem.replace(mut h.banks[bi], [])
+        vals_strip_str_caps(mut items)
+        h.banks[bi] = items
+    }
+}
+/// Records that `AtomicAddr` handed out `id`'s address (`id + 1`, `hi == 0`). Cell `u32::MAX`
+/// has no such address: `u32::MAX + 1` is `rt_alloc` block 0's first slot.
+pub fn heap_expose_cell(mut h: Heap, id: CellId) fails { Gap } {
+    if id.raw == std.u32.MAX { fail Gap { what: "atomic address of cell ${id.raw} overflows the cell address space" } }
+    let k = heap_check_id(h, id)?.raw.to_u64()
+    compiler.grow_to(mut h.exposed, k + 1, false)
+    h.exposed[k] = true
+}
+/// The cell a `hi == 0` atomic address `raw` names: only one `heap_expose_cell` exposed that still
+/// holds a record, so a forged or offset word never reaches a buffer, closure or enum entry.
+pub fn heap_exposed_cell(h: Heap, raw: u64) -> CellId fails { Gap } {
+    if raw == 0 || raw > std.u32.MAX.to_u64() { fail Gap { what: "invalid atomic cell address $raw" } }
+    let k = raw - 1
+    if k >= h.cells.len() || k >= h.exposed.len() || !h.exposed[k] { fail Gap { what: "invalid atomic cell address $raw" } }
+    let record = h.cells[k] is .Plain(.Record)
+    if !record { fail Gap { what: "invalid atomic cell address $raw" } }
+    CellId { raw: k.to_u32() }
+}
+/// Whether a write to `v` lands in place in an aliased (`Writable` / `Arena`) bank.
+priv fn heap_writes_alias(h: Heap, v: Val) -> bool {
+    if v is .Cell(id) && id.raw.to_u64() < h.cells.len() && h.cells[id.raw.to_u64()] is .View { base, .. } { heap_view_mut_bank(h, id, base) is .Some } else { false }
+}
+priv fn heap_copies_flush(mut h: Heap) {
+    let spent = std.u64.saturating_sub(h.copies, h.copy_synced)
+    if spent == 0 { return }
+    for i in 0..h.copy_chain.len() {
+        let p = h.copy_chain[i].to_u64()
+        h.copy_pools[p] = std.u64.saturating_sub(h.copy_pools[p], spent)
+    }
+    h.copy_synced = h.copies
+}
+priv fn heap_copies_refresh(mut h: Heap) {
+    h.copies = 0
+    h.copy_synced = 0
+    if h.copy_chain.len() == 0 {
+        h.copies_max = NO_LIMIT
+        return
+    }
+    let m = NO_LIMIT
+    for i in 0..h.copy_chain.len() {
+        let rem = h.copy_pools[h.copy_chain[i].to_u64()]
+        if rem < m { m = rem }
+    }
+    h.copies_max = m
+}
+priv fn heap_copies_enter(mut h: Heap, callee_cap: u64) -> u64 {
+    let keep = h.copy_chain.len()
+    if callee_cap >= NO_LIMIT { return keep }
+    heap_copies_flush(mut h)
+    let p = pool_take(mut h.copy_pools, mut h.copy_free, callee_cap)
+    h.copy_chain.push(p)
+    heap_copies_refresh(mut h)
+    keep
+}
+priv fn heap_copies_pop_many(mut h: Heap, keep: u64) -> Vec<u32> {
+    if h.copy_chain.len() <= keep { return [] }
+    heap_copies_flush(mut h)
+    let out: Vec<u32> = [h.copy_chain[i] for i in keep..h.copy_chain.len()]
+    h.copy_chain.truncate(keep)
+    heap_copies_refresh(mut h)
+    out
+}
+priv fn heap_copies_release_slot(mut h: Heap, p: u32) {
+    if p.to_u64() < h.copy_pools.len() && !h.copy_free.contains(p) { h.copy_free.push(p) }
+}
+priv fn heap_copies_truncate(mut h: Heap, new_len: u64) {
+    if new_len < h.copy_pools.len() {
+        h.copy_pools.truncate(new_len)
+        if h.copy_free.len() > 0 { h.copy_free.retain { x => x.to_u64() < new_len } }
+    }
+}
+priv fn heap_copies_exit_all(mut h: Heap, keep_chain: u64, keep_pools: u64, move keep_free: Vec<u32>) {
+    heap_copies_flush(mut h)
+    if h.copy_chain.len() > keep_chain { h.copy_chain.truncate(keep_chain) }
+    if h.copy_pools.len() > keep_pools { h.copy_pools.truncate(keep_pools) }
+    let cur_len = h.copy_pools.len()
+    if keep_free.len() > 0 { keep_free.retain { x => x.to_u64() < cur_len } }
+    h.copy_free = keep_free
+    heap_copies_refresh(mut h)
+}
+priv fn heap_copies_chain_snapshot(mut h: Heap) -> Vec<u32> {
+    heap_copies_flush(mut h)
+    h.copy_chain.clone()
+}
+priv fn heap_copies_chain_restore(mut h: Heap, move chain: Vec<u32>) {
+    h.copy_chain = chain
+    heap_copies_refresh(mut h)
+}
+priv fn heap_copies_pool_count(h: Heap) -> u64 { h.copy_pools.len() }
+
+priv fn bank_check_copy(h: Heap, count: u64) fails { Gap } {
+    if count > 0 {
+        let left = heap_copies_left(h)
+        if count > left { fail Gap { what: "VM buffer copy cap spent (${left} remaining)" } }
+    }
+}
+priv fn bank_copied(mut h: Heap) { bank_copied_n(mut h, 1) }
+priv fn bank_copied_n(mut h: Heap, count: u64) {
+    if count > 0 {
+        h.copies = seq_cap_add(h.copies, count)
+        h.total_copies = seq_cap_add(h.total_copies, count)
+    }
+}
+priv fn bank_aliased(kind: BankKind) -> bool { kind is .Arena | .Writable }
+@inline
+priv fn heap_bank_is_aliased(h: Heap, bank: BufBank) -> bool {
+    let bk = bank.raw.to_u64()
+    bk < h.aliased_banks.len() && h.aliased_banks[bk]
+}
+priv fn bank_view_len(h: Heap, bank: BufBank, kind: BankKind) -> u64 {
+    match kind { .Fixed(len) => len, .Arena | .Writable => h.banks[bank.raw.to_u64()].len() }
+}
+/// Checked logical length of a `Prefix` bank, rejecting out-of-range bank IDs or logical lengths
+/// exceeding the backing bank (returns `(bank_index, len)`).
+priv fn heap_prefix_checked_len(h: Heap, bank: BufBank, kind: BankKind) -> (u64, u64) fails { Gap } {
+    let bk = bank.raw.to_u64()
+    if bk >= h.banks.len() { fail Gap { what: "missing buffer bank" } }
+    let n = bank_view_len(h, bank, kind)
+    if n > h.banks[bk].len() { fail Gap { what: "buffer view outside its bank" } }
+    (bk, n)
+}
+/// Checked logical length of a `Bytes` bank, rejecting out-of-range bank IDs or lengths exceeding
+/// the backing bank (returns `(bank_index, len)`).
+priv fn heap_bytes_checked_len(h: Heap, bank: u32, len: u64) -> (u64, u64) fails { Gap } {
+    let bk = bank.to_u64()
+    if bk >= h.bytes.len() { fail Gap { what: "missing byte bank" } }
+    if len > h.bytes[bk].len() { fail Gap { what: "buffer view outside its bank" } }
+    (bk, len)
+}
+priv fn heap_check_tip_bank(h: Heap, id: CellId) fails { Gap } {
+    match h.cells[id.raw.to_u64()] {
+        .Prefix { bank, kind } => { let _ = heap_prefix_checked_len(h, bank, kind)? }
+        .Bytes { bank, len } => { let _ = heap_bytes_checked_len(h, bank, len)? }
+        _ => ()
+    }
+}
+@inline
+priv fn heap_bank_tables_ok(h: Heap, bk: u64) -> bool {
+    bk < h.banks.len() && heap_bank_tables_aligned(h)
+}
+@inline
+priv fn heap_byte_tables_ok(h: Heap, bk: u64) -> bool {
+    bk < h.bytes.len() && heap_byte_tables_aligned(h)
+}
+@inline
+priv fn heap_bank_tables_aligned(h: Heap) -> bool {
+    let n = h.banks.len()
+    h.caps.len() == n && h.olders.len() == n
+}
+@inline
+priv fn heap_byte_tables_aligned(h: Heap) -> bool {
+    let n = h.bytes.len()
+    h.byte_newest.len() == n && h.byte_caps.len() == n && h.byte_olders.len() == n
+}
+/// Whether cell `k` is sealed: sealed en masse via `heap_seal_from` (const memoization or static
+/// shrink) or individually via `heap_seal_cell` (retired `cap == Some(0)` `Prefix` cells on
+/// in-place push, set, and truncate, sealed old-bank anchors in `heap_share_slice`, and
+/// flattened locked views in `heap_put_view`), excluding `heap_freeze`.
+@inline priv fn heap_is_sealed(h: Heap, k: u64) -> bool { k < h.sealed.len() && h.sealed[k] }
+/// Whether cell `k` is locked: below the batch's `frozen` floor, or sealed (`heap_seal_from` or
+/// `heap_seal_cell`). Such a cell's bank is never written in place.
+priv fn heap_locked(h: Heap, k: u64) -> bool { k < h.frozen || heap_is_sealed(h, k) }
+/// Whether `id` is an owned `buf<T>` whose native `cap == 0` (a sealed const/static-shrunk
+/// handle or explicit 0-capacity handle), so native `__blood_retain` returns immediately with
+/// `0` allocs and `0` copies without visiting elements. Does not match `heap_freeze` alone,
+/// preserving frozen pre-run test fixtures (`interp_rt_cells_tests.blood`).
+priv fn heap_is_static_buf(h: Heap, id: CellId) -> bool fails { Gap } {
+    heap_is_sealed(h, id.raw.to_u64()) || heap_cap(h, .Cell(id))? is .Some(0)
+}
+/// Whether validated cell `id` resolves (without materializing/cloning its bank or replaying a
+/// `Diff` chain) to a `Cell.Buf` (`Prefix` or `Plain { cell: Cell.Buf }`) with a static handle
+/// (`heap_is_static_buf`). `HeapEntry.View` and `HeapEntry.Bytes` return `false`.
+priv fn heap_is_static_buf_cell(h: Heap, id: CellId) -> bool fails { Gap } {
+    let cid = heap_check_id(h, id)?
+    if !heap_is_static_buf(h, cid)? { return false }
+    match h.cells[cid.raw.to_u64()] {
+        .Prefix | .Plain(.Buf) => true
+        .Diff => {
+            let (newest, _) = heap_newest_checked(h, cid)?
+            h.cells[newest.raw.to_u64()] is .Prefix | .Plain(.Buf)
+        }
+        .View | .Bytes | .Plain => false
+    }
+}
+priv fn heap_is_static_buf_cell_cached(h: Heap, id: CellId, mut diff_cache: Map<u32, bool>) -> bool fails { Gap } {
+    let cid = heap_check_id(h, id)?
+    if h.cells[cid.raw.to_u64()] is .Diff {
+        if diff_cache.get_cloned(cid.raw) is .Some(cached) { return cached }
+        let ans = heap_is_static_buf_cell(h, cid)?
+        diff_cache.insert(cid.raw, ans)
+        return ans
+    }
+    heap_is_static_buf_cell(h, cid)?
+}
+/// The bank a live writable `View` may write in place: neither the view nor its base is locked,
+/// the base is an aliasable `Arena`/`Writable` prefix, and no locked snapshot still reaches the
+/// bank. Non-mutating so callers can use it in planning and write-mode detection.
+priv fn heap_view_mut_bank(h: Heap, id: CellId, base: CellId) -> Option<BufBank> {
+    if heap_locked(h, id.raw.to_u64()) || heap_locked(h, base.raw.to_u64()) { return .None }
+    let .Some(bank) = heap_mut_bank(h, base) else { return .None }
+    if heap_bank_has_locked(h, bank) { return .None }
+    .Some(bank)
+}
+@inline
+priv fn heap_note_val(mut h: Heap, v: Val) {
+    if !h.has_reserved_str && val_str_cap(v) > 0 { h.has_reserved_str = true }
+}
+
+priv fn heap_note_vals(mut h: Heap, vs: Vec<Val>) {
+    if h.has_reserved_str { return }
+    for v in vs {
+        if val_str_cap(v) > 0 {
+            h.has_reserved_str = true
+            return
+        }
+    }
+}
+
+@inline
+priv fn heap_val_may_clone_str(h: Heap, v: Val) -> bool {
+    match v {
+        .Str { cap, .. } | .StrRef { cap, .. } => cap > 0
+        .Cell => h.has_reserved_str
+        _ => false
+    }
+}
+
+/// Structural heap mark: rollback restores every tracked length, counter, and `frozen_banks_at`.
+@derive(std.Eq)
+priv struct HeapMark {
+    priv cells: u64,
+    priv banks: u64,
+    priv olders: u64,
+    priv caps: u64,
+    priv bytes: u64,
+    priv byte_caps: u64,
+    priv byte_newest: u64,
+    priv byte_olders: u64,
+    priv rt_next_handle: u32,
+    priv str_lits: u64,
+    priv undo: u64,
+    priv bill_log: u64,
+    priv copies: u64,
+    priv total_copies: u64,
+    priv has_reserved_str: bool,
+    priv has_enum_cell: bool,
+    priv frozen_banks_at: u64,
+}
+
+priv fn heap_mark(h: Heap) -> HeapMark {
+    HeapMark { cells: h.cells.len(), banks: h.banks.len(), olders: h.olders.len(), caps: h.caps.len(), bytes: h.bytes.len(), byte_caps: h.byte_caps.len(), byte_newest: h.byte_newest.len(), byte_olders: h.byte_olders.len(), rt_next_handle: h.rt_next_handle, str_lits: h.str_lit_log.len(), undo: h.undo.len(), bill_log: h.gc.bill_log.len(), copies: h.copies, total_copies: h.total_copies, has_reserved_str: h.has_reserved_str, has_enum_cell: h.has_enum_cell, frozen_banks_at: h.frozen_banks_at }
+}
+
+/// Reports whether `undo` or `gc.bill_log` holds pending entries for `heap_rollback`.
+/// Excludes `str_lit_log`, which GC preserves across collections via `gc.entry_str_lits`.
+@inline
+priv fn heap_has_pending_undo(h: Heap) -> bool {
+    h.undo.len() > 0 || h.gc.bill_log.len() > 0
+}
+
+/// Replaces every `from` with `to` in place and returns whether any entry changed.
+priv fn heap_replace_older(mut xs: Vec<CellId>, from: CellId, to: CellId) -> bool {
+    let changed = false
+    for j in 0..xs.len() {
+        if xs[j].raw == from.raw {
+            xs[j] = to
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn heap_rollback(mut h: Heap, mk: HeapMark) {
+    let rewound = false
+    while h.undo.len() > mk.undo {
+        let popped = h.undo.pop() ?? break
+        match move popped {
+            .Cell { k, old } => {
+                rewound = true
+                h.cells[k] = old
+            }
+            .DiffNext { k, old: prev } => {
+                rewound = true
+                let entry = std.mem.replace(mut h.cells[k], .Plain(.Record([])))
+                match move entry {
+                    .Diff { index, old: ov, len, .. } => { h.cells[k] = .Diff { next: prev, index, old: ov, len } }
+                    other => { h.cells[k] = other }
+                }
+            }
+            .Cap { b, old } => { h.caps[b] = old }
+            .Olders { table, b, from, to } => match table {
+                .Items => { let _ = heap_replace_older(mut h.olders[b], to, from) }
+                .Bytes => { let _ = heap_replace_older(mut h.byte_olders[b], to, from) }
+            }
+            .ByteNewest { b, old } => { h.byte_newest[b] = old }
+        }
+    }
+    let cells_shrunk = h.cells.len() > mk.cells
+    let banks_shrunk = h.banks.len() > mk.banks
+    h.cells.truncate(mk.cells)
+    h.banks.truncate(mk.banks)
+    h.olders.truncate(mk.olders)
+    h.caps.truncate(mk.caps)
+    h.bytes.truncate(mk.bytes)
+    h.byte_newest.truncate(mk.byte_newest)
+    h.byte_olders.truncate(mk.byte_olders)
+    h.byte_caps.truncate(mk.byte_caps)
+    heap_rollback_str_lits(mut h, mk.str_lits)
+    heap_bill_rollback(mut h, mk)
+    while h.rt_next_handle > mk.rt_next_handle {
+        h.rt_next_handle -= 1
+        let _ = h.rt_live.remove(h.rt_next_handle)
+    }
+    if h.sealed.len() > mk.cells { h.sealed.truncate(mk.cells) }
+    if h.exposed.len() > mk.cells { h.exposed.truncate(mk.cells) }
+    if h.bank_locked_hint.len() > mk.banks { h.bank_locked_hint.truncate(mk.banks) }
+    if h.aliased_banks.len() > mk.banks { h.aliased_banks.truncate(mk.banks) }
+    if h.str_banks.len() > mk.bytes { h.str_banks.truncate(mk.bytes) }
+    if cells_shrunk {
+        for b in 0..h.bank_locked_hint.len() {
+            if h.bank_locked_hint[b] is .Tracked { top, .. } && top.raw.to_u64() >= mk.cells {
+                h.bank_locked_hint[b] = .Any
+            }
+        }
+    }
+    if h.frozen > mk.cells { h.frozen = mk.cells }
+    h.frozen_banks_at = mk.frozen_banks_at
+    if rewound || cells_shrunk || banks_shrunk {
+        // Undoing a cell or diff link can retarget a surviving locked cell back onto an older
+        // bank, and truncating a target can leave a surviving locked snapshot dangling. Re-walk
+        // surviving locked cells so hints and `bank_locked_unknown` match the post-rollback heap;
+        // when nothing rewound or shrank, keep `bank_locked_unknown` intact so newly sealed
+        // pre-mark forward references stay tracked.
+        heap_refresh_locked_hint(mut h)
+    }
+    h.copies = mk.copies
+    h.total_copies = mk.total_copies
+    h.has_reserved_str = mk.has_reserved_str
+    h.has_enum_cell = mk.has_enum_cell
+    h.layout_epoch = seq_cap_add(h.layout_epoch, 1)
+}
+
+/// Sole `h.cells.push` site in `compiler/eval/`; keeps `h.gc.cell_billed` aligned while active.
+priv fn heap_entry(mut h: Heap, move e: HeapEntry, billed: u64 = 0) -> Val {
+    if !h.has_enum_cell && e is .Plain(.Enum) { h.has_enum_cell = true }
+    if e is .Prefix { bank, kind } && bank_aliased(kind) {
+        let bk = bank.raw.to_u64()
+        if bk < h.banks.len() {
+            compiler.grow_to(mut h.aliased_banks, bk + 1, false)
+            h.aliased_banks[bk] = true
+        }
+    }
+    let id = CellId { raw: h.cells.len().to_u32() }
+    let resolves = h.bank_locked_unknown && (e is .Prefix | .View | .Diff)
+    h.cells.push(e)
+    if heap_bill_active(h) { h.gc.cell_billed.push(billed) }
+    if resolves { heap_refresh_locked_hint(mut h) }
+    .Cell(id)
+}
+/// Sole `h.banks.push` site in `compiler/eval/`; keeps `bank_billed` and `pruned_banks` aligned.
+priv fn heap_push_bank_raw(mut h: Heap, move items: Vec<Val>, cap: Option<u64>, billed: u64) -> BufBank {
+    let bank = BufBank { raw: h.banks.len().to_u32() }
+    h.banks.push(items)
+    h.olders.push([])
+    h.caps.push(cap)
+    if heap_bill_active(h) { heap_gc_push_bank(mut h, billed) }
+    bank
+}
+priv fn heap_push_bank(mut h: Heap, move items: Vec<Val>, billed: u64) -> (Val, BufBank) {
+    let n = items.len()
+    let bank = heap_push_bank_raw(mut h, move items, .None, billed)
+    (heap_entry(mut h, .Prefix { bank, kind: .Fixed(n) }, 0), bank)
+}
+/// Sole `h.bytes.push` site in `compiler/eval/`; keeps `byte_billed` and `pruned_byte_locked` aligned.
+priv fn heap_put_bytes_cap(mut h: Heap, move bytes: Vec<u8>, live: u64, cap: u64, billed: u64 = 0) -> Val {
+    let bank = h.bytes.len().to_u32()
+    h.bytes.push(bytes)
+    h.byte_newest.push(CellId { raw: h.cells.len().to_u32() })
+    h.byte_olders.push([])
+    h.byte_caps.push(cap)
+    if heap_bill_active(h) { heap_gc_push_byte(mut h, billed) }
+    heap_entry(mut h, .Bytes { bank, len: live }, 0)
+}
+priv fn heap_put_bytes(mut h: Heap, move bytes: Vec<u8>, live: u64, billed: u64 = 0) -> Val {
+    let cap = bytes.len()
+    heap_put_bytes_cap(mut h, move bytes, live, cap, billed)
+}
+/// Advances `bank` after an append-only write (`next_len > prev_len`), keeping `prev` as an older
+/// `HeapEntry.Bytes` prefix (tracked in `byte_olders` when non-empty) so reads stay O(1) while
+/// `byte_newest[bank]` moves to the new cell (retiring `heap_cap` on `prev`).
+@inline
+priv fn heap_byte_advance(mut h: Heap, bank: u32, prev: CellId, prev_len: u64, next_len: u64, cell_billed: u64) -> Val {
+    let bk = bank.to_u64()
+    if prev_len > 0 { h.byte_olders[bk].push(prev) }
+    h.byte_newest[bk] = CellId { raw: h.cells.len().to_u32() }
+    heap_entry(mut h, .Bytes { bank, len: next_len }, cell_billed)
+}
+/// Replaces an unlocked newest empty byte bank (`len == 0`, backing `[]`, `cap == 0`) in place
+/// when allocating its first backing block, avoiding a dead empty `Heap.bytes` entry while keeping
+/// snapshot `id` readable as a zero-length `HeapEntry.Bytes` prefix. Callers keep the byte side
+/// tables aligned.
+priv fn heap_replace_empty_bytes(mut h: Heap, id: CellId, move bytes: Vec<u8>, live: u64, cap: u64, billed: u64) -> Val {
+    let k = id.raw.to_u64()
+    if !heap_locked(h, k) && h.cells[k] is .Bytes { bank, len } && len == 0 {
+        let bk = bank.to_u64()
+        if h.byte_newest[bk].raw == id.raw && h.bytes[bk].len() == 0 && h.byte_caps[bk] == 0 {
+            h.bytes[bk] = move bytes
+            h.byte_caps[bk] = cap
+            heap_bill_add(mut h, .Byte, bk, billed, .Logged)
+            return heap_byte_advance(mut h, bank, id, 0, live, 0)
+        }
+    }
+    heap_put_bytes_cap(mut h, move bytes, live, cap, billed)
+}
+/// Retires an owned cell's logical capacity when an in-capacity re-back replaces its backing
+/// bank without charging a native allocation, so the superseded snapshot reports `heap_cap == None`.
+priv fn heap_retire_cap(mut h: Heap, id: CellId) {
+    let next = CellId { raw: std.u32.MAX }
+    match h.cells[id.raw.to_u64()] {
+        .Bytes { bank, .. } => {
+            let bk = bank.to_u64()
+            if bk < h.byte_newest.len() {
+                let old = h.byte_newest[bk]
+                if old.raw != next.raw {
+                    h.undo.push(.ByteNewest { b: bk, old })
+                    h.byte_newest[bk] = next
+                }
+            }
+        }
+        .Prefix { bank, .. } => {
+            let bk = bank.raw.to_u64()
+            if bk < h.caps.len() {
+                let old = h.caps[bk]
+                if old is .Some {
+                    h.undo.push(.Cap { b: bk, old })
+                    h.caps[bk] = .None
+                }
+            }
+        }
+        _ => ()
+    }
+}
+/// Plain-mode native `u8` capacity (`std.rt.buf_class_span(want, 1)`): `24/56/64/96/128/192/256/384/512/768/1024/1536/2048/3072/4096`
+/// for cached classes, and exact `want` above `BUF_CACHE_CLASS_MAX - BUF_GUARD_BYTES` (4096).
+priv fn buf_u8_native_cap(want: u64) -> u64 {
+    if want <= std.rt.BUF_CACHE_CLASS_MAX - std.rt.BUF_GUARD_BYTES { str_usable_cap(want) } else { want }
+}
+/// Host backing length and logical native capacity for a cloned or CoW-copied non-empty `buf<u8>`
+/// (`len >= 1`), matching `std.rt.buf_copy_val_aligned` (`buf_class_span(len, 1)` without
+/// pre-rounding through `std.rt.buf_cap`). Caps the host backing at `cap` while preserving
+/// `std.rt.buf_cap(len)` for small lengths where the native class span exceeds it (e.g. `len = 5`
+/// keeps `backing = 8`, `cap = 24`; `len = 65` gives `(96, 96)`; `len = 4097` gives `(4097, 4097)`).
+priv fn buf_u8_clone_caps(len: u64) -> (u64, u64) {
+    let cap = buf_u8_native_cap(len)
+    let backing = std.rt.buf_cap(len)
+    (if backing < cap { backing } else { cap }, cap)
+}
+/// Logical capacity after `BufGrowU8` (`compiler/llvm/buf/resize.blood`): preserves `old_cap` when
+/// `target <= old_cap`; otherwise doubles non-zero `old_cap` (without wrapping) and rounds via `buf_u8_native_cap`.
+priv fn buf_u8_grow_cap(old_cap: u64, target: u64) -> u64 {
+    if target <= old_cap { return old_cap }
+    let req = if old_cap == 0 || old_cap > std.u64.MAX / 2 || target > old_cap * 2 { target } else { old_cap * 2 }
+    buf_u8_native_cap(req)
+}
+
+@derive(Copy)
+priv enum BufElemKind { Value, Byte }
+
+/// Logical capacity after `BufPush` grows past its current capacity: `std.rt.buf_cap(min_len)`,
+/// rounded to the plain-mode native `u8` class span via `buf_u8_native_cap` for byte buffers.
+priv fn buf_push_cap(min_len: u64, elem: BufElemKind) -> u64 {
+    let cap = std.rt.buf_cap(min_len)
+    if elem is .Byte { buf_u8_native_cap(cap) } else { cap }
+}
+priv fn heap_own_billed(mut h: Heap, move c: Cell, billed: u64) -> Val {
+    match c {
+        .Buf(items) => {
+            heap_note_vals(mut h, items)
+            let (v, _) = heap_push_bank(mut h, move items, billed)
+            v
+        }
+        .Bytes(bytes) => {
+            let n = bytes.len()
+            heap_put_bytes(mut h, move bytes, n, billed)
+        }
+        .Record(fields) => {
+            heap_note_vals(mut h, fields)
+            heap_entry(mut h, .Plain(.Record(fields)), billed)
+        }
+        .Enum { variant, fields } => {
+            heap_note_vals(mut h, fields)
+            heap_entry(mut h, .Plain(.Enum { variant, fields }), billed)
+        }
+        .Closure { func, captures } => {
+            heap_note_vals(mut h, captures)
+            heap_entry(mut h, .Plain(.Closure { func, captures }), billed)
+        }
+        .StackClosure { func, owner_depth, frame, captures } => heap_entry(mut h, .Plain(.StackClosure { func, owner_depth, frame, captures }), billed)
+    }
+}
+@inline
+priv fn heap_own_raw(mut h: Heap, move c: Cell) -> Val { heap_own_billed(mut h, move c, 0) }
+
+/// Unbilled pre-run materializer for tests.
+/// Copies `c` once because it is borrowed; use `heap_put_move` when transferring ownership.
+pub fn heap_put(mut h: Heap, c: Cell) -> Val { heap_own_raw(mut h, move c.clone()) }
+/// Unbilled materializer for an owned cell: moves `c` onto `h` with no copy.
+pub fn heap_put_move(mut h: Heap, move c: Cell) -> Val { heap_own_raw(mut h, move c) }
+
+@inline
+priv fn heap_buf_spend(len: u64) -> Spend {
+    Spend { host_bytes: buf_host_bytes(len, seq_cap_mul(8, len)), native_allocs: if len > 0 { 1 } else { 0 } }
+}
+
+/// Reserves `c`'s cost and inserts it onto `h`. Plain cells bill host bytes only; empty buffers
+/// and byte banks bill `EMPTY_BUF_BYTES` with `0` native allocations (matching the billing of
+/// [[heap_reserve_empty_buf]] and [[heap_reserve_empty_bytes]]), while non-empty buffers, byte
+/// banks, and escaping closures also bill `1` native allocation. Direct non-inline `Val.Str`
+/// elements also bill `clk.bytes` (without incrementing `clk.allocs` or `clk.heap_bytes`).
+pub fn heap_own(mut h: Heap, move c: Cell, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    let spend: Spend = match c {
+        .Record(fields) | .Enum { fields, .. } => Spend { host_bytes: heap_cell_bytes(fields.len()), native_allocs: 0 }
+        .StackClosure { captures, .. } => Spend { host_bytes: heap_cell_bytes(captures.len()), native_allocs: 0 }
+        .Closure { captures, .. } => Spend { host_bytes: heap_cell_bytes(captures.len()), native_allocs: if captures.len() > 0 { 1 } else { 0 } }
+        .Buf(items) => heap_buf_spend(items.len())
+        .Bytes(bytes) => Spend { host_bytes: buf_host_bytes(bytes.len(), bytes.len()), native_allocs: if bytes.len() > 0 { 1 } else { 0 } }
+    }
+    let extra_str: u64 = match c {
+        .Record(fields) | .Enum { fields, .. } => vals_host_str_bytes(fields)
+        .Closure { captures, .. } => vals_host_str_bytes(captures)
+        .Buf(items) => vals_host_str_bytes(items)
+        .StackClosure | .Bytes => 0
+    }
+    heap_check_str_tables(h, extra_str)?
+    let total_host = heap_charge_with_host(mut clk, f, spend, extra_str)?
+    if extra_str == 0 { return heap_own_billed(mut h, move c, total_host) }
+    let (promoted_cell, promoted) = heap_promote_cell_strs(mut h, move c)
+    heap_own_billed(mut h, move promoted_cell, std.u64.saturating_sub(total_host, promoted))
+}
+
+pub fn heap_alloc_record_fill(mut h: Heap, len: u64, item: Val, limit_what: str, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    if len > SEQ_MAX_ITEMS { fail Gap { what: limit_what.clone() } }
+    let (fill, billed) = heap_charge_promote_str(mut h, item, len, Spend { host_bytes: heap_cell_bytes(len), native_allocs: 0 }, mut clk, f)?
+    if len > 0 { heap_note_val(mut h, fill) }
+    heap_entry(mut h, .Plain(.Record(Vec.filled(len, fill))), billed)
+}
+
+priv fn heap_alloc_array_repeat_with_cell(m: compiler.BirModule, mut h: Heap, len: u64, item: Val, elem_ty: u32, check_cell: bool, limit_what: str, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    if len == 0 || (!heap_val_may_clone_str(h, item) && !check_cell) {
+        return heap_alloc_record_fill(mut h, len, item, limit_what, mut clk, f)?
+    }
+    if len > SEQ_MAX_ITEMS { fail Gap { what: limit_what.clone() } }
+    let mode = BC_CLONE_STR | (if check_cell { BC_CLONE_CELL } else { 0 })
+    heap_clone_array_repeat(m, mut h, len, item, elem_ty, mode, limit_what, mut clk, f)?
+}
+
+@inline
+pub fn heap_try_alloc_agg(mut h: Heap, regs: Vec<u32>, variant: Option<u32>, f: EvalFrame, mut clk: EvalClock) -> Option<Val> {
+    let n = regs.len()
+    let extra_str: u64 = 0
+    for r in regs {
+        let i = r.to_u64()
+        if f.kinds[i] is .Boxed { extra_str = seq_cap_add(extra_str, val_host_str_bytes(f.boxed[i])) }
+    }
+    if extra_str > 0 && !heap_byte_tables_aligned(h) { return .None }
+    let cell_hb = heap_cell_bytes(n)
+    if !heap_try_reserve_with_host(mut clk, f.lent_bytes, Spend { host_bytes: cell_hb, native_allocs: 0 }, extra_str) { return .None }
+    let vs: Vec<Val> = Vec.with_capacity(n)
+    for r in regs {
+        let v = eval_val_at(f, r.to_u64())
+        heap_note_val(mut h, v)
+        vs.push(v)
+    }
+    let promoted = if extra_str > 0 { heap_promote_strs(mut h, mut vs) } else { 0 }
+    let cell: Cell = match variant { .Some(v) => .Enum { variant: v, fields: vs }, .None => .Record(vs) }
+    let billed = std.u64.saturating_sub(seq_cap_add(cell_hb, extra_str), promoted)
+    .Some(heap_entry(mut h, .Plain(cell), billed))
+}
+
+priv fn heap_alloc_empty_buf_billed(mut h: Heap, billed: u64) -> Val {
+    let bank = heap_push_bank_raw(mut h, [], .Some(0), billed)
+    heap_entry(mut h, .Prefix { bank, kind: .Fixed(0) }, 0)
+}
+
+/// Unbilled empty buffer allocator for pre-run setup and tests.
+pub fn heap_alloc_empty_buf(mut h: Heap) -> Val { heap_alloc_empty_buf_billed(mut h, 0) }
+
+/// Reserves `EMPTY_BUF_BYTES` (0 native allocs) before pushing a fresh empty buffer bank.
+priv fn heap_reserve_empty_buf(mut h: Heap, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    heap_reserve(mut clk, f, Spend { host_bytes: EMPTY_BUF_BYTES, native_allocs: 0 })?
+    heap_alloc_empty_buf_billed(mut h, EMPTY_BUF_BYTES)
+}
+
+/// Reserves `EMPTY_BUF_BYTES` (0 native allocs) before pushing a fresh empty byte bank (`cap = 0`).
+priv fn heap_reserve_empty_bytes(mut h: Heap, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    heap_reserve(mut clk, f, Spend { host_bytes: EMPTY_BUF_BYTES, native_allocs: 0 })?
+    heap_put_bytes_cap(mut h, [], 0, 0, EMPTY_BUF_BYTES)
+}
+
+pub fn heap_alloc_str_bytes(mut h: Heap, s: str, start: u64, end: u64, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    if start > end || end > s.len() { fail Gap { what: "string slice outside string" } }
+    let n = end - start
+    let host_bytes = buf_host_bytes(n, n)
+    heap_reserve(mut clk, f, Spend { host_bytes, native_allocs: 0 })?
+    let sb: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(n)
+    out.push_bytes(sb[start..end])
+    heap_put_bytes(mut h, move out, n, host_bytes)
+}
+
+@derive(Copy)
+priv enum SnapshotScope { AnyOther, LockedOnly, LockedOtherAt { at: u64 } }
+
+priv fn heap_snapshot_prefix_hits(h: Heap, bk: u64, cell: u64, kind: BankKind, skip: Option<u64>, scope: SnapshotScope) -> bool {
+    if scope is .LockedOtherAt && skip is .Some(sk) && cell == sk { return false }
+    let min_idx = match scope { .LockedOtherAt(at) => at, .AnyOther | .LockedOnly => 0 }
+    let len = match kind {
+        .Fixed(len) => len,
+        .Arena | .Writable => if bk < h.banks.len() { h.banks[bk].len() } else { 0 },
+    }
+    len > min_idx
+}
+
+/// Whether item bank `bank` is still referenced by any other non-empty fixed `Prefix`, locked
+/// `View`, or `Diff` snapshot besides `skip` (including an earlier retained snapshot), so
+/// mutating it in place would corrupt one. Live writable aliases (`Arena` / `Writable`) are
+/// skipped when unlocked, `LockedOnly` considers only locked snapshots, `LockedOtherAt { at }`
+/// considers only locked snapshots whose terminal `Prefix` is distinct from `skip` and covers
+/// index `at`, and chain reachability is memoized so each cell resolves in one bounded pass.
+priv fn heap_bank_has_snapshot(h: Heap, skip: Option<u64>, bank: BufBank, scope: SnapshotScope) -> bool {
+    let b = bank.raw
+    let bk = b.to_u64()
+    if heap_gc_pruned_bank_hits(h, bk, skip, scope) { return true }
+    let locked_only = !(scope is .AnyOther)
+    let limit = if locked_only { heap_locked_scan_end(h) } else { h.cells.len() }
+    if limit == 0 { return false }
+    for j in 0..limit {
+        let locked = heap_locked(h, j)
+        if skip is .Some(sk) && j == sk { continue }
+        if locked_only && !locked { continue }
+        if h.cells[j] is .Prefix { bank: b2, kind } && b2.raw == b {
+            if bank_aliased(kind) && !locked { continue }
+            if heap_snapshot_prefix_hits(h, bk, j, kind, skip, scope) { return true }
+        }
+    }
+    let visited = Set.new()
+    for j in 0..limit {
+        let locked = heap_locked(h, j)
+        if skip is .Some(sk) && j == sk { continue }
+        if locked_only && !locked { continue }
+        if heap_snapshot_chain_hit(h, j, skip, scope, mut visited) is .Some(b3) && b3.raw == b { return true }
+    }
+    false
+}
+
+/// Whether item bank `bank` is still referenced by any other non-empty fixed `Prefix`, locked
+/// `View`, or `Diff` snapshot besides `k` (including an earlier retained snapshot), so mutating
+/// it in place would corrupt one.
+priv fn heap_bank_shared_other(h: Heap, k: u64, bank: BufBank) -> bool {
+    heap_bank_has_snapshot(h, .Some(k), bank, .AnyOther)
+}
+
+@inline
+priv fn heap_is_snapshot_chain_root(h: Heap, j: u64) -> bool {
+    match h.cells[j] {
+        .Diff { len, .. } => len > 0,
+        .View { len, .. } => len > 0 && heap_locked(h, j),
+        .Plain | .Prefix | .Bytes => false,
+    }
+}
+
+/// Resolves a qualifying `Diff` or locked `View` snapshot root at `j` to its terminal item bank
+/// when it counts as a hit under `scope` and `skip`, sharing `visited` across roots.
+priv fn heap_snapshot_chain_hit(h: Heap, j: u64, skip: Option<u64>, scope: SnapshotScope, mut visited: Set<u32>) -> Option<BufBank> {
+    if !heap_is_snapshot_chain_root(h, j) { return .None }
+    let .Bank { bank, cell } = heap_snapshot_bank(h, CellId { raw: j.to_u32() }, mut visited) else { return .None }
+    match scope {
+        .AnyOther | .LockedOnly => .Some(bank),
+        .LockedOtherAt => if h.cells[cell] is .Prefix { kind, .. } && heap_snapshot_prefix_hits(h, bank.raw.to_u64(), cell, kind, skip, scope) { .Some(bank) } else { .None },
+    }
+}
+
+/// Collects every item bank reachable from a locked non-empty snapshot in one pass over the
+/// locked scan range, sharing one visited set across snapshot chains. Returns a boolean bitmap
+/// indexed by item bank.
+priv fn heap_collect_locked_banks(h: Heap) -> Vec<bool> {
+    let out = Vec.filled(h.banks.len(), false)
+    let pruned_end = if h.gc.pruned_banks.len() < out.len() { h.gc.pruned_banks.len() } else { out.len() }
+    for bk in 0..pruned_end {
+        if heap_gc_pruned_bank_hits(h, bk, .None, .LockedOnly) { out[bk] = true }
+    }
+    let limit = heap_locked_scan_end(h)
+    if limit == 0 { return out }
+    let visited = Set.new()
+    for j in 0..limit {
+        if !heap_locked(h, j) { continue }
+        match h.cells[j] {
+            .Prefix { bank, kind } => {
+                let bk = bank.raw.to_u64()
+                if bk < out.len() && heap_snapshot_prefix_hits(h, bk, j, kind, .None, .LockedOnly) { out[bk] = true }
+            }
+            _ => if heap_snapshot_chain_hit(h, j, .None, .LockedOnly, mut visited) is .Some(bank) {
+                let bk = bank.raw.to_u64()
+                if bk < out.len() { out[bk] = true }
+            },
+        }
+    }
+    out
+}
+
+@inline
+priv fn heap_bank_hint_at(h: Heap, bank: BufBank) -> BankLockHint {
+    if h.bank_locked_unknown || h.frozen != h.frozen_banks_at { return .Any }
+    let bk = bank.raw.to_u64()
+    if bk >= h.bank_locked_hint.len() { .Unlocked } else { h.bank_locked_hint[bk] }
+}
+
+/// Shared hint guard for locked snapshot scopes: returns in O(1) only when the hint proves the
+/// scope clear (`.Unlocked` with the frozen floor folded in and no unknown target, or `.Tracked`
+/// whose conservative bound is `<= at` for `.LockedOtherAt(at)`); every other case falls back to
+/// `heap_bank_has_snapshot`.
+priv fn heap_bank_has_locked_scope(h: Heap, skip: Option<u64>, bank: BufBank, scope: SnapshotScope) -> bool {
+    let hint = heap_bank_hint_at(h, bank)
+    match scope {
+        .LockedOtherAt(at) => if hint.clears_other_at(skip, at) { return false },
+        .LockedOnly => if hint is .Unlocked { return false },
+        .AnyOther => (),
+    }
+    heap_bank_has_snapshot(h, skip, bank, scope)
+}
+
+/// Whether any locked non-empty cell still reaches `bank`. Uses the conservative hint when the
+/// frozen floor is already folded in and no locked walk hit a missing target, and otherwise falls
+/// back to an exact scan so externally cleared `h.sealed` flags or a late-appended target cannot
+/// stay stale.
+priv fn heap_bank_has_locked(h: Heap, bank: BufBank) -> bool {
+    heap_bank_has_locked_scope(h, .None, bank, .LockedOnly)
+}
+
+/// Whether any locked non-empty snapshot reaches `bank` through a terminal `Prefix` other than
+/// `owner` that covers slot `at` (so overwriting `bank[at]` through `owner` and rewriting `owner`
+/// to a `Diff` would corrupt it).
+priv fn heap_bank_has_locked_other(h: Heap, owner: u64, bank: BufBank, at: u64) -> bool {
+    heap_bank_has_locked_scope(h, .Some(owner), bank, .LockedOtherAt(at))
+}

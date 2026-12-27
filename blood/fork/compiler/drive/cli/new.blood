@@ -1,0 +1,1116 @@
+/// `blood new [PATH] [--name PKG] [--lib | --workspace]`: scaffold a new standalone Blood package, library, or workspace with NTFS-safe path
+/// validation, strictly UTF-8 LF files, per-file exclusive file creation, and OS-aware next
+/// steps. Runs under `StorePolicy.NoStore` before any project store or `--db` gate.
+namespace blood.drive;
+
+/// Structured refusal for `blood new`, rendered identically for human and `--json` output.
+pub enum NewError {
+    BadPath { path: str, why: str }
+    ReservedName { segment: str, stem: str }
+    BadPackageName { raw: str, why: str }
+    AlreadyExists { path: str }
+    NotADir { path: str }
+    Io { path: str, kind: std.sys.IoKind }
+}
+
+/// Completed scaffold summary returned by `scaffold_package_in`.
+pub struct NewPlan {
+    dir: str
+    name: str
+    files: Vec<str>
+}
+
+@derive(std.Json)
+priv struct NewOkJson {
+    priv ok: bool
+    priv name: str
+    priv dir: str
+    priv files: Vec<str>
+}
+
+priv fn new_is_invalid_win_char(b: u8) -> bool {
+    b < ' ' || b == '<' || b == '>' || b == ':' || b == '"' || b == '|' || b == '?' || b == '*'
+}
+
+priv fn new_check_segment(seg: str, full_path: str) fails { NewError } {
+    if seg == "" || seg == "." || seg == ".." { return }
+    let bs: [u8] = seg
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if new_is_invalid_win_char(b) {
+            fail NewError.BadPath { path: full_path.clone(), why: "segment '$seg' contains an invalid path character" }
+        }
+    }
+    let last = bs[bs.len() - 1u64]
+    if last == ' ' || last == '.' {
+        fail NewError.BadPath { path: full_path.clone(), why: "segment '$seg' cannot end with a space or dot on Windows" }
+    }
+    if blood.drive_core.win_reserved_device(seg) is .Some(stem) {
+        fail NewError.ReservedName { segment: seg.clone(), stem }
+    }
+}
+
+/// Validates every component of `path` after any leading Windows volume/UNC/verbatim prefix for
+/// NTFS safety (no device namespace, no NUL/control or `< > : " | ? *` chars, no trailing
+/// space/dot, and no Windows reserved device names like `CON`, `NUL`, `COM1`, `LPT9`).
+pub fn new_validate_path(path: str) fails { NewError } {
+    if path.trim_view() == "" {
+        fail NewError.BadPath { path: path.clone(), why: "target path cannot be empty" }
+    }
+    let bs: [u8] = path
+    for i in 0..bs.len() {
+        if bs[i] == 0u8 {
+            fail NewError.BadPath { path: path.clone(), why: "path contains a NUL byte" }
+        }
+    }
+    let wp = std.path.parse_win_prefix(path)
+    if wp.kind is std.path.WinPrefixKind.Device || wp.kind is std.path.WinPrefixKind.Verbatim {
+        fail NewError.BadPath { path: path.clone(), why: "Windows device namespace paths are not allowed" }
+    }
+    let start: u64 = wp.root_end
+    let i: u64 = wp.root_end
+    while i <= bs.len() {
+        if i == bs.len() || bs[i] == '/' || bs[i] == '\\' {
+            if i > start {
+                let seg = path[start..i].clone()
+                new_check_segment(seg, path)?
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Converts `-` to `_` and lowercases ASCII letters in a directory leaf when deriving a default
+/// Blood package identifier.
+pub fn new_derive_pkg_name(leaf: str) -> str {
+    let bs: [u8] = leaf
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let b = bs[i]
+        out.push_byte(if b == '-' { '_' } else { std.text.ascii_lower(b) })
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => leaf.clone() }
+}
+
+/// Validates `raw` as a Blood package identifier (1..=128 ASCII bytes of dot-separated
+/// `[A-Za-z_][A-Za-z0-9_]*` segments, with no leading/trailing/empty `.`, no `_` segment, no Blood
+/// keyword or contextual keyword segment, no reserved root `std`/`blood` first segment, and no
+/// Windows reserved device name segment). Binary packages additionally require
+/// `blood.check.provide_entry_name("$raw.main")` (enforced in `new_resolve_pkg_name`).
+pub fn new_validate_pkg_name(raw: str) -> str fails { NewError } {
+    let bad_chars = "must contain only ASCII letters, digits, '_', and '.'"
+    match blood.drive_core.pkg_name_fault(raw) {
+        .Some(.Malformed { why }) => fail NewError.BadPackageName { raw: raw.clone(), why }
+        .Some(.InvalidChar) => fail NewError.BadPackageName { raw: raw.clone(), why: bad_chars }
+        .Some(.Device { segment, stem }) => fail NewError.ReservedName { segment, stem }
+        .None => {}
+    }
+    if raw.contains("-") {
+        fail NewError.BadPackageName { raw: raw.clone(), why: bad_chars }
+    }
+    let seg_idx: u64 = 0u64
+    for seg in raw.split(".") {
+        if seg_idx == 0u64 && (seg == "std" || seg == "blood") {
+            fail NewError.BadPackageName {
+                raw: raw.clone(),
+                why: "is a reserved Blood root namespace",
+            }
+        }
+        if !(blood.token_word_kind(seg, 0u64, seg.len()) is blood.Tok.Word) {
+            fail NewError.BadPackageName { raw: raw.clone(), why: "is a Blood reserved keyword" }
+        }
+        seg_idx += 1u64
+    }
+    raw.clone()
+}
+
+/// Generated `package.blood` content (strictly UTF-8, LF). Model B: no `caps`/`test_caps` ceremony —
+/// the package derives its authority from the `needs {}` graph its code writes.
+pub fn new_package_blood(pkg: str) -> str {
+    "Package {\n    name: \"$pkg\"\n    version: \"0.1.0\"\n    entry: \"$pkg.main\"\n}\n"
+}
+
+/// Generated `package.blood` content for a library (`--lib`, strictly UTF-8, LF): omits `entry`
+/// and writes no `caps`/`test_caps` ceremony (Model B).
+pub fn new_lib_package_blood(pkg: str) -> str {
+    "Package {\n    name: \"$pkg\"\n    version: \"0.1.0\"\n}\n"
+}
+
+/// Generated `workspace.blood` content (strictly UTF-8, LF).
+pub fn new_workspace_blood() -> str {
+    "Workspace {\n    members: []\n}\n"
+}
+
+/// Generated `lib.blood` content for a library (`--lib`, strictly UTF-8, LF): canonical
+/// semicolon-free `namespace` header (shared with `new_main_blood`), pure `pub fn` greeting
+/// (no `Stdio`, no `main`), and one passing `test` block.
+pub fn new_lib_blood(pkg: str) -> str {
+    "namespace $pkg\n\npub fn greet() -> str {\n    \"hello from $pkg\\n\"\n}\n\ntest \"greets\" {\n    assert greet() == \"hello from $pkg\\n\"\n}\n"
+}
+
+/// Generated `main.blood` content (strictly UTF-8, LF): canonical semicolon-free `namespace`
+/// header (shared with `new_lib_blood`), minimal idiomatic package with an
+/// auto-wired `Stdio` greeting (`main` declares `needs`/`fails` directly, no `provide` or `run`)
+/// and one passing `test` block. Every public item says `pub`, and the package declares no
+/// `caps`/`test_caps` ceremony.
+pub fn new_main_blood(pkg: str) -> str {
+    "namespace $pkg\n\npub fn greet() -> str {\n    \"hello from $pkg\\n\"\n}\n\npub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n    std.sys.Stdio.write_out(greet())?\n}\n\ntest \"greets\" {\n    assert greet() == \"hello from $pkg\\n\"\n}\n"
+}
+
+/// Generated `.gitignore` content (strictly UTF-8, LF).
+pub fn new_gitignore() -> str {
+    ".blood/\n*.exe\n*.dll\n*.pdb\n*.lib\n*.exp\n*.o\n*.obj\n"
+}
+
+/// Generated `.gitignore` content for a binary package (strictly UTF-8, LF): appends the
+/// anchored default executable name (`/<stem>`) that `blood build` writes beside `main.blood`
+/// when `-o` is omitted, matching `cli_build_default_out_stem("$pkg.main")`.
+pub fn new_bin_gitignore(pkg: str) -> str {
+    let base = new_gitignore()
+    if (try new_validate_pkg_name(pkg)).ok() is .None { return base }
+    let .Some(stem) = cli_build_default_out_stem("$pkg.main") else { return base }
+    "$base/$stem\n"
+}
+
+/// Generated `.gitattributes` content (strictly UTF-8, LF).
+pub fn new_gitattributes() -> str {
+    "* text=auto eol=lf\n"
+}
+
+/// Generated `AGENTS.md` content (strictly UTF-8, LF): 3-line workflow pointer for coding agents.
+pub fn new_agents_md() -> str {
+    "This is a Blood package (`package.blood` + `.blood` files).\nRun `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.\nRun `blood check` and `blood test` after edits (both auto-sync disk).\n"
+}
+
+/// Generated `AGENTS.md` content for a workspace (strictly UTF-8, LF): 3-line workflow pointer.
+pub fn new_workspace_agents_md() -> str {
+    "This is a Blood workspace (`workspace.blood` lists member packages).\nRun `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.\nRun `blood check` and `blood test` after edits (both auto-sync disk).\n"
+}
+
+/// Strict bare-word byte allowlist for shell-safe unquoted paths:
+/// - POSIX: `[A-Za-z0-9._/-]` (explicitly excluding `\`)
+/// - Windows: `[A-Za-z0-9._/\:-]`
+priv fn new_is_safe_bare_byte(flavor: std.path.PathFlavor, b: u8) -> bool {
+    if std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '/' || b == '-' {
+        return true
+    }
+    match flavor {
+        std.path.PathFlavor.Posix => false
+        std.path.PathFlavor.Windows => b == '\\' || b == ':'
+    }
+}
+
+priv fn new_needs_shell_quote_in(flavor: std.path.PathFlavor, path: str) -> bool {
+    let bs: [u8] = path
+    if bs.len() == 0u64 || bs[0u64] == '-' { return true }
+    for i in 0..bs.len() {
+        if !new_is_safe_bare_byte(flavor, bs[i]) { return true }
+    }
+    false
+}
+
+priv fn new_shell_quote_in(flavor: std.path.PathFlavor, path: str) -> str {
+    if !new_needs_shell_quote_in(flavor, path) { return path.clone() }
+    let bs: [u8] = path
+    let out = std.bytes.Bytes.with_capacity(bs.len() + 4u64)
+    out.push_byte('\'')
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == '\'' {
+            match flavor {
+                std.path.PathFlavor.Posix => out.push_str("'\\''")
+                std.path.PathFlavor.Windows => out.push_str("''")
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    try { out.to_str()? } catch { std.Malformed { .. } => "'$path'" }
+}
+
+priv fn new_cd_line(path: str, flavor: std.path.PathFlavor) -> Option<str> {
+    if path == "." {
+        .None
+    } else if (flavor is .Windows) && (path.contains("[") || path.contains("]") || path.starts_with("-")) {
+        .Some("Set-Location -LiteralPath ${new_shell_quote_in(flavor, path)}")
+    } else if (flavor is .Posix) && path.starts_with("-") {
+        .Some("cd -- ${new_shell_quote_in(flavor, path)}")
+    } else {
+        .Some("cd ${new_shell_quote_in(flavor, path)}")
+    }
+}
+
+priv fn new_step_rows(path: str, kind: NewKind, flavor: std.path.PathFlavor) -> Vec<blood.diag.NewStepRow> {
+    let steps: Vec<blood.diag.NewStepRow> = []
+    if new_cd_line(path, flavor) is .Some(cd_line) {
+        steps.push(blood.diag.NewStepRow { text: cd_line })
+    }
+    match kind {
+        .Bin => {
+            steps.push(blood.diag.NewStepRow { text: "blood check" })
+            steps.push(blood.diag.NewStepRow { text: "blood test" })
+            steps.push(blood.diag.NewStepRow { text: "blood run", note: "says hello" })
+        }
+        .Lib => {
+            steps.push(blood.diag.NewStepRow { text: "blood check" })
+            steps.push(blood.diag.NewStepRow { text: "blood test" })
+        }
+        .Workspace => {
+            steps.push(blood.diag.NewStepRow { text: "blood new app" })
+            steps.push(blood.diag.NewStepRow { text: "# add \"app\" to members in workspace.blood", kind: .Comment })
+            steps.push(blood.diag.NewStepRow { text: "blood check" })
+            steps.push(blood.diag.NewStepRow { text: "blood test" })
+        }
+    }
+    steps
+}
+
+priv fn new_format_next_steps(header: str, path: str, kind: NewKind, flavor: std.path.PathFlavor) -> str {
+    let out = "$header\n\nNext steps:\n"
+    for step in new_step_rows(path, kind, flavor) {
+        out.push("  ${step.text}\n")
+    }
+    out
+}
+
+/// OS-aware next-steps instructions rendered after `blood new` succeeds.
+pub fn new_next_steps(path: str, pkg: str, flavor: std.path.PathFlavor, exe_suffix: str) -> str {
+    let _ = exe_suffix
+    new_format_next_steps("created Blood package '$pkg' in $path", path, .Bin, flavor)
+}
+
+/// OS-aware next-steps instructions rendered after `blood new --lib` succeeds.
+pub fn new_lib_next_steps(path: str, pkg: str, flavor: std.path.PathFlavor) -> str {
+    new_format_next_steps("created Blood library '$pkg' in $path", path, .Lib, flavor)
+}
+
+/// OS-aware next-steps instructions rendered after `blood new --workspace` succeeds.
+pub fn new_workspace_next_steps(path: str, flavor: std.path.PathFlavor) -> str {
+    new_format_next_steps("created Blood workspace in $path", path, .Workspace, flavor)
+}
+
+/// Writes `content` to a brand-new file at `path` using `OpenHow.CreateNew` (refusing existing
+/// files and symlinks), closing the file descriptor on every exit path. The best-effort rollback
+/// `stat`/remove below runs post-`close`, after releasing the fd pin. On a write or close
+/// failure, removes the partially created file best-effort only while its captured
+/// [std.sys.FileId] still matches `stat(path)`; non-racy replacement files or symlinks survive,
+/// assuming concurrent renamers serialize because checking metadata and removing a name are
+/// separate operations and FileIds may be reused once unlinked or closed. Returns the created
+/// file's tracked identity for later rollback.
+priv fn new_write_exclusive(path: str, content: str) -> NewTrackedEntry needs { std.sys.Fs } fails { NewError } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+    } catch {
+        std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.Exists {
+            fail NewError.AlreadyExists { path: path.clone() }
+        } else {
+            fail NewError.Io { path: path.clone(), kind }
+        }
+    }
+    let created_id: Option<std.sys.FileId> = try {
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        if st.kind is std.sys.FileKind.File { st.file_id() } else { Option<std.sys.FileId>.None }
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.FileId>.None
+    }
+    let write_res: Result<(), std.sys.IoKind> = try {
+        std.sys.Fs.write_all(fd, content)?
+        Result<(), std.sys.IoKind>.Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => Result<(), std.sys.IoKind>.Err(kind)
+    }
+    let close_res: Result<(), std.sys.IoKind> = try {
+        std.sys.Fs.close(move fd)?
+        Result<(), std.sys.IoKind>.Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => Result<(), std.sys.IoKind>.Err(kind)
+    }
+    let failed_kind: Option<std.sys.IoKind> = match write_res {
+        .Ok(_) => match close_res {
+            .Ok(_) => Option<std.sys.IoKind>.None
+            .Err(error) => Option<std.sys.IoKind>.Some(error)
+        }
+        .Err(error) => Option<std.sys.IoKind>.Some(error)
+    }
+    match failed_kind {
+        .Some(kind) => {
+            let created: Vec<NewTrackedEntry> = [NewTrackedEntry { path: path.clone(), id: created_id }]
+            new_rollback_fs_entries(move created, false)
+            fail NewError.Io { path: path.clone(), kind }
+        }
+        .None => ()
+    }
+    NewTrackedEntry { path: path.clone(), id: created_id }
+}
+
+priv fn new_resolve_pkg_name(flavor: std.path.PathFlavor, path: str, explicit_name: Option<str>, kind: NewKind) -> str needs { std.sys.Fs } fails { NewError } {
+    let pkg = match explicit_name {
+        .Some(nm) => new_validate_pkg_name(nm)?
+        .None => {
+            let direct: Option<str> = try {
+                Option<str>.Some(std.path.file_name_in(flavor, path)?)
+            } catch {
+                NotFound {} => Option<str>.None
+            }
+            let leaf: str = match direct {
+                .Some(value) => value
+                .None => {
+                    let resolved: Option<str> = try {
+                        Option<str>.Some(std.sys.Fs.resolve(path)?)
+                    } catch {
+                        std.sys.IoError { .. } => Option<str>.None
+                    }
+                    match resolved {
+                        .Some(full) => try {
+                            std.path.file_name_in(flavor, full)?
+                        } catch {
+                            NotFound {} => fail NewError.BadPath { path: path.clone(), why: "cannot derive package name from path; pass a directory name or --name PKG" }
+                        }
+                        .None => fail NewError.BadPath { path: path.clone(), why: "cannot derive package name from path; pass a directory name or --name PKG" }
+                    }
+                }
+            }
+            new_validate_pkg_name(new_derive_pkg_name(leaf))?
+        }
+    }
+    if kind is .Bin && !blood.check.provide_entry_name("$pkg.main") {
+        fail .BadPackageName {
+            raw: pkg,
+            why: "binary entry requires the final segment to start with a lowercase ASCII letter ('a'-'z')",
+        }
+    }
+    pkg
+}
+
+priv fn new_check_absent(path: str) needs { std.sys.Fs } fails { NewError } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail NewError.Io { path: path.clone(), kind }
+    }
+    if exists { fail NewError.AlreadyExists { path: path.clone() } }
+}
+
+/// Checks `path`'s filesystem kind without following symlinks and, when it already exists as a
+/// directory, verifies no conflicting manifest or scaffold file stands inside it. Returns `true`
+/// when `path` already exists as a clean directory, and `false` when it is absent.
+priv fn new_check_target(flavor: std.path.PathFlavor, path: str, kind: NewKind) -> bool needs { std.sys.Fs } fails { NewError } {
+    let existing_kind: Option<std.sys.FileKind> = try {
+        Option<std.sys.FileKind>.Some(std.sys.Fs.stat(path)?.kind)
+    } catch {
+        std.sys.IoError { kind: io_kind, .. } => if io_kind == std.sys.IoKind.NotFound {
+            let dangling: bool = try {
+                std.sys.Fs.exists(path)?
+            } catch {
+                std.sys.IoError { kind: ek, .. } => fail NewError.Io { path: path.clone(), kind: ek }
+            }
+            if dangling { fail NewError.NotADir { path: path.clone() } }
+            Option<std.sys.FileKind>.None
+        } else {
+            fail NewError.Io { path: path.clone(), kind: io_kind }
+        }
+    }
+    match existing_kind {
+        .Some(k) => {
+            if k != std.sys.FileKind.Dir {
+                fail NewError.NotADir { path: path.clone() }
+            }
+            for leaf in new_conflict_leaves(kind) {
+                new_check_absent(std.path.join_in(flavor, path, leaf))?
+            }
+            new_check_absent(std.path.join_in(flavor, path, ".gitignore"))?
+            new_check_absent(std.path.join_in(flavor, path, ".gitattributes"))?
+            new_check_absent(std.path.join_in(flavor, path, "AGENTS.md"))?
+            true
+        }
+        .None => false
+    }
+}
+
+/// Whether popping `prefix` via `..` matches OS resolution (either a real directory, or absent so
+/// `make_dir_all` would create it as one). Symlinks, non-directories, and I/O errors return false.
+priv fn new_segment_safe_to_pop(prefix: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(prefix)?.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.NotFound {
+            try {
+                !(std.sys.Fs.exists(prefix)?)
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        } else {
+            false
+        }
+    }
+}
+
+/// Collapses `..` segments in `path` for a read-only pre-check before `make_dir_all`, only when
+/// every popped segment is absent or a real directory (never across a symlink). Returns `None`
+/// when `path` has no collapsible `..` or when symlink resolution cannot be decided lexically.
+priv fn new_collapse_for_precheck(flavor: std.path.PathFlavor, path: str) -> Option<str> needs { std.sys.Fs } {
+    if !path.contains("..") { return Option<str>.None }
+    let bs: [u8] = path
+    let (root_end, root, has_root): (u64, str, bool) = match flavor {
+        std.path.PathFlavor.Posix => if bs.len() > 0u64 && bs[0u64] == '/' {
+            (1u64, "/", true)
+        } else {
+            (0u64, "", false)
+        }
+        std.path.PathFlavor.Windows => {
+            let wp = std.path.parse_win_prefix(path)
+            (wp.root_end, path[0u64..wp.root_end].clone(), wp.has_root)
+        }
+    }
+    let stack: Vec<str> = []
+    let collapsed: bool = false
+    let ended_on_dotdot: bool = false
+    let start: u64 = root_end
+    let i: u64 = root_end
+    while i <= bs.len() {
+        if i == bs.len() || std.path.is_sep_in(flavor, bs[i]) {
+            if i > start {
+                let seg = path[start..i].clone()
+                if seg == ".." {
+                    if stack.len() == 0u64 {
+                        if !has_root { return Option<str>.None }
+                    } else {
+                        let top = stack.pop() ?? return Option<str>.None
+                        if !new_segment_safe_to_pop(top) { return Option<str>.None }
+                    }
+                    collapsed = true
+                    ended_on_dotdot = true
+                } else if seg != "." {
+                    let next = if stack.len() == 0u64 {
+                        std.path.join_in(flavor, root, seg)
+                    } else {
+                        std.path.join_in(flavor, stack[stack.len() - 1u64], seg)
+                    }
+                    stack.push(next)
+                    ended_on_dotdot = false
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if !collapsed { return Option<str>.None }
+    let out: str = if stack.len() == 0u64 {
+        if has_root { root } else { std.path.join_in(flavor, root, ".") }
+    } else {
+        stack.pop() ?? return Option<str>.None
+    }
+    if ended_on_dotdot && !new_segment_safe_to_pop(out) { return Option<str>.None }
+    Option<str>.Some(out)
+}
+
+/// Default POSIX file creation mode (`0o644`).
+priv const NEW_FILE_MODE: u32 = 420u32
+
+/// One exclusively created scaffold entry (file or directory) paired with the no-follow stat's
+/// [std.sys.FileId] captured at creation, so rollback can best-effort confirm it still matches the
+/// entry this call made.
+priv struct NewTrackedEntry {
+    priv path: str
+    priv id: Option<std.sys.FileId>
+}
+
+/// One exclusively created scaffold entry identified by a no-follow stat's [std.sys.FileId].
+priv struct NewPinnedId {
+    priv leaf: str
+    priv file_id: Option<std.sys.FileId>
+}
+
+/// One exclusively created scaffold file kept open by descriptor and inode identity until commit
+/// or rollback.
+priv struct NewPinnedFile {
+    priv leaf: str
+    priv file_id: Option<std.sys.FileId>
+    priv fd: std.os.Fd
+}
+
+priv fn new_errno_io_kind(code: i32) -> std.sys.IoKind {
+    std.sys.io_of(code, "").kind
+}
+
+priv fn new_errno_error(full: str, code: i32) -> NewError {
+    if code == std.os.EEXIST {
+        NewError.AlreadyExists { path: full.clone() }
+    } else {
+        NewError.Io { path: full.clone(), kind: new_errno_io_kind(code) }
+    }
+}
+
+priv fn new_rollback_ids(dir_fd: std.os.DirFd, move ids: Vec<NewPinnedId>) -> Vec<str> needs { std.os.Libc } {
+    let removed: Vec<str> = []
+    ids.reverse()
+    for entry in move ids {
+        let NewPinnedId { leaf, file_id } = move entry
+        if checkout_unlink_if_same(dir_fd, leaf, file_id) {
+            removed.push(move leaf)
+        }
+    }
+    removed
+}
+
+priv fn new_rollback_pinned(dir_fd: std.os.DirFd, move pinned: Vec<NewPinnedFile>) -> (Vec<str>, u64) needs { std.os.Libc } {
+    let removed: Vec<str> = []
+    let closed: u64 = 0u64
+    pinned.reverse()
+    for entry in move pinned {
+        let NewPinnedFile { leaf, file_id, fd } = move entry
+        if checkout_unlink_if_same(dir_fd, leaf, file_id) {
+            removed.push(move leaf)
+        }
+        std.os.close_quiet(move fd)
+        closed += 1u64
+    }
+    (removed, closed)
+}
+
+priv fn new_close_pinned(dir_fd: std.os.DirFd, move pinned: Vec<NewPinnedFile>) -> Option<(str, i32)> needs { std.os.Libc } {
+    let closed: Vec<NewPinnedId> = []
+    let first_close_err: Option<(str, i32)> = Option.None
+    pinned.reverse()
+    for entry in move pinned {
+        let NewPinnedFile { leaf, file_id, fd } = move entry
+        if first_close_err is Option.Some(_) {
+            let _ = checkout_unlink_if_same(dir_fd, leaf, file_id)
+            std.os.close_quiet(move fd)
+        } else {
+            let close_err: Option<i32> = try {
+                std.os.close(move fd)?
+                Option<i32>.None
+            } catch {
+                std.os.Errno { code } => Option<i32>.Some(code)
+            }
+            closed.push(NewPinnedId { leaf: leaf.clone(), file_id })
+            if close_err is Option.Some(code) {
+                first_close_err = Option.Some((leaf, code))
+            }
+        }
+    }
+    // POSIX `close(2)` releases the fd even on error, so fsync above catches delayed writeback
+    // while every descriptor is still pinned; entries in `closed` are no longer pinned against
+    // inode reuse when rolled back here.
+    if first_close_err is Option.Some(_) {
+        let _ = new_rollback_ids(dir_fd, move closed)
+    }
+    first_close_err
+}
+
+priv fn new_write_entries_pinned(dir_fd: std.os.DirFd, flavor: std.path.PathFlavor, path: str, entries: Vec<(str, str)>) -> Vec<str> needs { std.os.Libc } fails { NewError } {
+    let pinned: Vec<NewPinnedFile> = []
+    let files: Vec<str> = []
+    for (leaf, content) in entries {
+        let full = std.path.join_in(flavor, path, leaf)
+        let leaf_bytes = std.bytes.of_str(leaf)
+        let fd: std.os.Fd = try {
+            dir_fd.open_at_bytes(leaf_bytes.view_of(), std.os.O_CREAT | std.os.O_EXCL | std.os.O_WRONLY | std.os.o_nofollow() | std.os.O_CLOEXEC, NEW_FILE_MODE)?
+        } catch {
+            std.os.Errno { code } => {
+                let _ = new_rollback_pinned(dir_fd, move pinned)
+                fail new_errno_error(full, code)
+            }
+        }
+        let st: std.sys.Stat = try {
+            std.sys.stat_meta(fd.borrow().fstat()?)
+        } catch {
+            std.os.Errno { code } => {
+                std.os.close_quiet(move fd)
+                let _ = new_rollback_pinned(dir_fd, move pinned)
+                // The newly created empty leaf is intentionally left un-unlinked because its
+                // FileId is unknown: fail safe against unlinking a concurrently swapped file.
+                fail new_errno_error(full, code)
+            }
+        }
+        let content_bytes = std.bytes.of_str(content)
+        let write_err: Option<i32> = try {
+            std.os.write_all(fd, content_bytes.view_of())?
+            Option<i32>.None
+        } catch {
+            std.os.Errno { code } => Option<i32>.Some(code)
+        }
+        pinned.push(NewPinnedFile { leaf: leaf.clone(), file_id: st.file_id(), fd: move fd })
+        if write_err is Option.Some(code) {
+            let _ = new_rollback_pinned(dir_fd, move pinned)
+            fail new_errno_error(full, code)
+        }
+        files.push(full)
+    }
+
+    // Flush each new file while every descriptor in `pinned` remains open and pinned, so a
+    // delayed writeback error still rolls back every entry by inode identity.
+    for i in 0u64..pinned.len() {
+        let sync_err: Option<i32> = try {
+            std.os.sync(pinned[i].fd)?
+            Option<i32>.None
+        } catch {
+            std.os.Errno { code } => Option<i32>.Some(code)
+        }
+        if sync_err is Option.Some(code) {
+            let fail_path = std.path.join_in(flavor, path, pinned[i].leaf)
+            let _ = new_rollback_pinned(dir_fd, move pinned)
+            fail new_errno_error(fail_path, code)
+        }
+    }
+
+    let first_close_err = new_close_pinned(dir_fd, move pinned)
+    if first_close_err is Option.Some((leaf, code)) {
+        fail new_errno_error(std.path.join_in(flavor, path, leaf), code)
+    }
+    files
+}
+
+/// Opens `path` pinned by descriptor without following symlinks, trimming only POSIX separators
+/// and trailing `/.` segments (preserving literal trailing `\` bytes). Uses
+/// `DirFd.open_dir_nofollow` (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW`), so write+search-only
+/// directories without read permission fail with `NewError.Io { kind: Denied }`.
+priv fn new_open_dir_pinned(path: str) -> std.os.DirFd needs { std.os.Libc } fails { NewError } {
+    let trimmed = std_store_trim_slashes_in(std.path.PathFlavor.Posix, path)
+    let dir_fd = try {
+        std.os.DirFd.open_dir_nofollow(trimmed)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ELOOP || code == std.os.ENOTDIR {
+                fail NewError.NotADir { path: path.clone() }
+            }
+            fail NewError.Io { path: path.clone(), kind: new_errno_io_kind(code) }
+        }
+    }
+    dir_fd
+}
+
+/// Removes scaffold entries created by [[new_write_exclusive]] or [[new_make_dir_all_tracked]]
+/// in reverse (LIFO) order, ignoring errors so rollback never masks the original failure. Each
+/// entry is removed best-effort only while `stat(path)` still reports the expected kind (`Dir`
+/// when `want_dir`, otherwise `File`) and the exact [std.sys.FileId] captured at creation;
+/// non-racy replacements, symlinks, and entries with unknown identity survive, assuming
+/// concurrent renamers serialize because checking metadata and removing a name are separate
+/// operations and FileIds may be reused once unlinked or closed. `Fs.stat` is `lstat`, so a
+/// symlink swapped over a file or directory is rejected by kind too.
+priv fn new_rollback_fs_entries(move entries: Vec<NewTrackedEntry>, want_dir: bool) needs { std.sys.Fs } {
+    entries.reverse()
+    for entry in move entries {
+        let .Some(want_id) = entry.id else { continue }
+        let st_opt: Option<std.sys.Stat> = try {
+            Option<std.sys.Stat>.Some(std.sys.Fs.stat(entry.path)?)
+        } catch {
+            std.sys.IoError { .. } => Option<std.sys.Stat>.None
+        }
+        let .Some(st) = st_opt else { continue }
+        let kind_ok: bool = if want_dir {
+            st.kind is std.sys.FileKind.Dir
+        } else {
+            st.kind is std.sys.FileKind.File
+        }
+        if kind_ok && st.file_id() == Option.Some(want_id) {
+            let _ = try {
+                std.sys.Fs.remove(entry.path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+    }
+}
+
+/// Removes directories created by [[new_make_dir_all_tracked]] in reverse (LIFO) order using
+/// `lstat` and POSIX `rmdir`, ignoring errors so rollback never masks the original failure. Each
+/// directory is removed best-effort only while its no-follow metadata still reports
+/// `FileKind.Dir` with the exact [std.sys.FileId] captured at creation; `rmdir` itself also
+/// refuses a regular file or symlink in the narrow race after `lstat`. Non-racy swaps survive;
+/// concurrent renamers must serialize because checking metadata and removing a name are separate
+/// operations and FileIds may be reused once unlinked. On a POSIX scaffold, call this only after
+/// rolling back files inside the pinned directory and closing its descriptor.
+priv fn new_rollback_dirs_posix(move entries: Vec<NewTrackedEntry>) needs { std.os.Libc } {
+    entries.reverse()
+    for entry in move entries {
+        let .Some(want_id) = entry.id else { continue }
+        let st_opt: Option<std.sys.Stat> = try {
+            Option<std.sys.Stat>.Some(std.sys.stat_meta(std.os.lstat(entry.path)?))
+        } catch {
+            std.os.Errno { .. } => Option<std.sys.Stat>.None
+        }
+        let .Some(st) = st_opt else { continue }
+        if (st.kind is std.sys.FileKind.Dir) && (st.file_id() == Option.Some(want_id)) {
+            let _ = try {
+                std.os.rmdir(entry.path)?
+                true
+            } catch {
+                std.os.Errno { .. } => false
+            }
+        }
+    }
+}
+
+/// Creates `path` and every missing ancestor like `make_dir_all` (one `create_dir_mode` per
+/// missing step, accepting an existing directory or symlink), appending the path and captured
+/// no-follow [std.sys.FileId] of each directory this call creates to `created_dirs` from
+/// shallowest to deepest as soon as creation succeeds, so the caller can roll them back LIFO with
+/// a flavor-appropriate helper. Each directory's `FileId` is read via a separate post-`create_dir_mode`
+/// `Fs.stat`, so a concurrent swap between `mkdir` and `stat` can capture the replacement's id,
+/// and a `stat` error stores `None`. A stopping existing ancestor that is neither a directory nor a
+/// symlink, or an intermediate `create_dir_mode` step finding a non-directory, fails `Exists`
+/// like `make_dir_all`; any other creation failure also just fails with the `IoError`. Neither
+/// failure rolls back entries already appended to `created_dirs`; that is the caller's job. On
+/// Windows a drive-relative root such as `Z:` stops the climb instead of trying to create it.
+priv fn new_make_dir_all_tracked(flavor: std.path.PathFlavor, path: str, mut created_dirs: Vec<NewTrackedEntry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cur: str = std_store_trim_slashes_in(flavor, path)
+    let pending: Vec<str> = []
+    let stop_existing: Option<str> = Option.None
+    loop {
+        let drive_only: bool = (flavor is std.path.PathFlavor.Windows) && (std.path.parse_win_prefix(cur).root_end == cur.len())
+        if cur == "" || cur == "." || std.path.is_root_in(flavor, cur) || drive_only {
+            break
+        }
+        let present: bool = std.sys.Fs.exists(cur)?
+        if present {
+            stop_existing = Option.Some(move cur)
+            break
+        }
+        pending.push(cur.clone())
+        let parent_opt: Option<str> = try {
+            Option<str>.Some(std.path.parent_in(flavor, cur)?)
+        } catch {
+            std.NotFound { .. } => Option<str>.None
+        }
+        let .Some(parent) = parent_opt else { break }
+        if parent == cur {
+            break
+        }
+        cur = parent
+    }
+    if (pending.len() > 0u64) && (stop_existing is Option.Some { value: stop }) {
+        let stop_kind: Option<std.sys.FileKind> = try {
+            Option<std.sys.FileKind>.Some(std.sys.Fs.stat(stop)?.kind)
+        } catch {
+            std.sys.IoError { kind: io_kind, .. } => if io_kind == std.sys.IoKind.NotFound {
+                Option<std.sys.FileKind>.None
+            } else {
+                fail std.sys.IoError { kind: io_kind, path: stop.clone() }
+            }
+        }
+        match stop_kind {
+            .Some(kind) => {
+                if !(kind is std.sys.FileKind.Dir) && !(kind is std.sys.FileKind.Symlink) {
+                    fail std.sys.IoError { kind: std.sys.IoKind.Exists, path: stop.clone() }
+                }
+            }
+            .None => ()
+        }
+    }
+    pending.reverse()
+    let pending_len: u64 = pending.len()
+    for idx in 0u64..pending_len {
+        let dir: str = pending[idx].clone()
+        let made: bool = try {
+            std.sys.Fs.create_dir_mode(dir, 511u32)?
+            true
+        } catch {
+            err => {
+                if err.kind == std.sys.IoKind.Exists {
+                    if idx + 1u64 < pending_len {
+                        let kind_opt: Option<std.sys.FileKind> = try {
+                            Option<std.sys.FileKind>.Some(std.sys.Fs.stat(dir)?.kind)
+                        } catch {
+                            std.sys.IoError { .. } => Option<std.sys.FileKind>.None
+                        }
+                        match kind_opt {
+                            .Some(kind) => {
+                                if !(kind is std.sys.FileKind.Dir) && !(kind is std.sys.FileKind.Symlink) {
+                                    fail std.sys.IoError { kind: std.sys.IoKind.Exists, path: move dir }
+                                }
+                            }
+                            .None => {
+                                fail std.sys.IoError { kind: std.sys.IoKind.Exists, path: move dir }
+                            }
+                        }
+                    }
+                    // Already standing (an existing dir/symlink, a .. collapse, or a racer);
+                    // leave it in place and let the post-check refuse a non-directory target.
+                    false
+                } else {
+                    fail err
+                }
+            }
+        }
+        if made {
+            let entry_id: Option<std.sys.FileId> = try {
+                let st: std.sys.Stat = std.sys.Fs.stat(dir)?
+                if st.kind is std.sys.FileKind.Dir { st.file_id() } else { Option<std.sys.FileId>.None }
+            } catch {
+                std.sys.IoError { .. } => Option<std.sys.FileId>.None
+            }
+            created_dirs.push(NewTrackedEntry { path: move dir, id: entry_id })
+        }
+    }
+}
+
+priv fn new_prepare_target(flavor: std.path.PathFlavor, path: str, explicit_name: Option<str>, kind: NewKind, mut created_dirs: Vec<NewTrackedEntry>) -> (str, Vec<(str, str)>) needs { std.sys.Fs } fails { NewError } {
+    new_validate_path(path)?
+    let pkg: str = match kind {
+        NewKind.Workspace => match explicit_name {
+            .Some(nm) => fail NewError.BadPackageName { raw: nm.clone(), why: "cannot be used with --workspace" }
+            .None => ""
+        }
+        .Bin | .Lib => new_resolve_pkg_name(flavor, path, explicit_name, kind)?
+    }
+
+    // Check existing path state before mutating anything on disk, then re-verify after
+    // creating the target chain so paths like `missing/../existing` (which initially stat
+    // `NotFound`) cannot reach a non-directory, symlink, or conflicting file before scaffold
+    // writes begin. Every directory this call creates is appended to the caller's `created_dirs`
+    // as soon as its `create_dir_mode` succeeds; failures propagate without rolling back so the
+    // caller owns flavor-appropriate rollback (POSIX `rmdir` vs `Fs`).
+    if !(new_check_target(flavor, path, kind)?) {
+        if new_collapse_for_precheck(flavor, path) is .Some(resolved) {
+            let _ = new_check_target(flavor, resolved, kind)?
+        }
+        let _ = try {
+            new_make_dir_all_tracked(flavor, path, mut created_dirs)?
+        } catch {
+            std.sys.IoError { kind: io_kind, .. } => {
+                if io_kind == std.sys.IoKind.Exists {
+                    let _ = new_check_target(flavor, path, kind)?
+                }
+                fail NewError.Io { path: path.clone(), kind: io_kind }
+            }
+        }
+        if !(new_check_target(flavor, path, kind)?) {
+            fail NewError.Io { path: path.clone(), kind: std.sys.IoKind.NotFound }
+        }
+    }
+
+    let entries: Vec<(str, str)> = match kind {
+        NewKind.Workspace => [
+            ("workspace.blood", new_workspace_blood()),
+            (".gitignore", new_gitignore()),
+            (".gitattributes", new_gitattributes()),
+            ("AGENTS.md", new_workspace_agents_md()),
+        ]
+        NewKind.Bin => [
+            ("package.blood", new_package_blood(pkg)),
+            ("main.blood", new_main_blood(pkg)),
+            (".gitignore", new_bin_gitignore(pkg)),
+            (".gitattributes", new_gitattributes()),
+            ("AGENTS.md", new_agents_md()),
+        ]
+        NewKind.Lib => [
+            ("package.blood", new_lib_package_blood(pkg)),
+            ("lib.blood", new_lib_blood(pkg)),
+            (".gitignore", new_gitignore()),
+            (".gitattributes", new_gitattributes()),
+            ("AGENTS.md", new_agents_md()),
+        ]
+    }
+    (pkg, entries)
+}
+
+/// Scaffolds a new Blood package, library, or workspace (selected by `kind`) at `path` under path
+/// flavor `flavor`, refusing to overwrite any existing scaffold file, conflicting manifest, or
+/// symlink, and rejecting reserved/unsafe Windows paths.
+pub fn scaffold_package_in(flavor: std.path.PathFlavor, path: str, explicit_name: Option<str>, kind: NewKind) -> NewPlan needs { std.sys.Fs } fails { NewError } {
+    let created_dirs: Vec<NewTrackedEntry> = []
+    let prepared_target: (str, Vec<(str, str)>) = try {
+        new_prepare_target(flavor, path, explicit_name, kind, mut created_dirs)?
+    } catch {
+        e => {
+            new_rollback_fs_entries(move created_dirs, true)
+            fail e
+        }
+    }
+    let (pkg, entries) = prepared_target
+    let files: Vec<str> = []
+    let tracked_files: Vec<NewTrackedEntry> = []
+    for (leaf, content) in entries {
+        let full = std.path.join_in(flavor, path, leaf)
+        let written: NewTrackedEntry = try {
+            new_write_exclusive(full, content)?
+        } catch {
+            err => {
+                new_rollback_fs_entries(move tracked_files, false)
+                new_rollback_fs_entries(move created_dirs, true)
+                fail err
+            }
+        }
+        files.push(full)
+        tracked_files.push(written)
+    }
+    NewPlan {
+        dir: path.clone(),
+        name: pkg,
+        files,
+    }
+}
+
+/// Manifest and entry leaf names (under both accepted extensions) that must be absent before
+/// scaffolding `kind`, shared by [new_check_target] and [new_check_conflict_at].
+priv fn new_conflict_leaves(kind: NewKind) -> Vec<str> {
+    let out: Vec<str> = []
+    for ext in blood.host.BLOOD_SOURCE_EXTS {
+        out.push("package${ext}")
+        out.push("workspace${ext}")
+        match kind {
+            NewKind.Bin => out.push("main${ext}")
+            NewKind.Lib => out.push("lib${ext}")
+            NewKind.Workspace => ()
+        }
+    }
+    out
+}
+
+/// Re-checks conflicting manifest and entry leaves (including U+1FA78 aliases) not already in
+/// `entries` inside the pinned directory; `entries` are created exclusively with `O_EXCL` by
+/// [new_write_entries_pinned].
+priv fn new_check_conflict_at(dir_fd: std.os.DirFd, flavor: std.path.PathFlavor, path: str, kind: NewKind, entries: Vec<(str, str)>) -> () needs { std.os.Libc } fails { NewError } {
+    for leaf in new_conflict_leaves(kind) {
+        if (for (name, _) in entries { if name == leaf { break true } } else { false }) { continue }
+        let full = std.path.join_in(flavor, path, leaf)
+        let present: bool = try {
+            let _ = dir_fd.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?
+            true
+        } catch {
+            std.os.Errno { code } => if code == std.os.ENOENT {
+                false
+            } else {
+                fail new_errno_error(full, code)
+            }
+        }
+        if present {
+            fail NewError.AlreadyExists { path: full }
+        }
+    }
+}
+
+priv fn scaffold_package_posix(flavor: std.path.PathFlavor, path: str, explicit_name: Option<str>, kind: NewKind) -> NewPlan needs { std.os.Libc, std.sys.Fs } fails { NewError } {
+    let created_dirs: Vec<NewTrackedEntry> = []
+    let prepared_target: (str, Vec<(str, str)>) = try {
+        new_prepare_target(flavor, path, explicit_name, kind, mut created_dirs)?
+    } catch {
+        e => {
+            new_rollback_dirs_posix(move created_dirs)
+            fail e
+        }
+    }
+    let (pkg, entries) = prepared_target
+    let dir_fd: std.os.DirFd = try {
+        new_open_dir_pinned(path)?
+    } catch {
+        e => {
+            new_rollback_dirs_posix(move created_dirs)
+            fail e
+        }
+    }
+    let prepared: Result<Vec<str>, NewError> = try {
+        new_check_conflict_at(dir_fd, flavor, path, kind, entries)?
+        Result<Vec<str>, NewError>.Ok(new_write_entries_pinned(dir_fd, flavor, path, entries)?)
+    } catch {
+        e => Result<Vec<str>, NewError>.Err(e)
+    }
+    std.os.DirFd.close_quiet(move dir_fd)
+    match move prepared {
+        .Ok(files) => NewPlan {
+            dir: path.clone(),
+            name: pkg,
+            files,
+        },
+        .Err(e) => {
+            new_rollback_dirs_posix(move created_dirs)
+            fail e
+        },
+    }
+}
+
+priv fn new_error_exit(err: NewError) -> blood.diag.ExitCode {
+    match err {
+        NewError.Io { .. } => blood.diag.ExitCode.Failed
+        NewError.BadPath { .. } | NewError.ReservedName { .. } | NewError.BadPackageName { .. } | NewError.AlreadyExists { .. } | NewError.NotADir { .. } => blood.diag.ExitCode.Usage
+    }
+}
+
+priv fn new_error_exit_code(err: NewError) -> u8 {
+    blood.diag.ExitCode.code(new_error_exit(err))
+}
+
+@derive(Copy)
+priv enum ReservedOrigin {
+    Path
+    ExplicitName
+    DerivedName
+}
+
+priv fn new_reserved_origin(path: str, explicit_name: Option<str>) -> ReservedOrigin {
+    if (try new_validate_path(path)) is .Err(.ReservedName) {
+        .Path
+    } else if explicit_name is .Some {
+        .ExplicitName
+    } else {
+        .DerivedName
+    }
+}
+
+priv fn new_error_parts(err: NewError, target_path: str, explicit_name: Option<str>) -> (str, str) {
+    match err {
+        NewError.BadPath { path, why } => ("bad_path", "invalid target path '$path': $why")
+        NewError.ReservedName { segment, stem } => match new_reserved_origin(target_path, explicit_name) {
+            .Path => ("reserved_name", "path segment '$segment' uses Windows reserved device name '$stem'; pick another path")
+            .ExplicitName => ("reserved_name", "package name segment '$segment' uses Windows reserved device name '$stem'; pick another package name")
+            .DerivedName => ("reserved_name", "package name '$segment' uses Windows reserved device name '$stem'; pick another directory or pass --name PKG")
+        }
+        NewError.BadPackageName { raw, why } => ("bad_package_name", "invalid Blood package name '$raw': $why (pass --name PKG to choose a valid identifier)")
+        NewError.AlreadyExists { path } => ("already_exists", "refusing to overwrite existing file '$path'; choose an empty directory or remove it first")
+        NewError.NotADir { path } => ("not_a_dir", "target '$path' already exists and is not a directory")
+        NewError.Io { path, kind } => ("io_error", "filesystem error for '$path': $kind")
+    }
+}
+
+/// Execute `blood new [PATH] [--name PKG] [--lib | --workspace]` (`StorePolicy.NoStore`).
+pub fn exec_new(path: str, name: Option<str>, kind: NewKind, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
+    let flavor = std.path.host_flavor()
+    let res: Result<NewPlan, NewError> = provide { std.sys.SystemFs } {
+        try {
+            let plan: NewPlan = if !(std.os.target() is .Windows | .Wasm) {
+                scaffold_package_posix(flavor, path, name, kind)?
+            } else {
+                scaffold_package_in(flavor, path, name, kind)?
+            }
+            Result<NewPlan, NewError>.Ok(plan)
+        } catch {
+            e => Result<NewPlan, NewError>.Err(e)
+        }
+    }
+    match res {
+        .Ok(plan) => match fmt {
+            .Tty | .Compact => {
+                let text = match kind {
+                    .Bin => new_next_steps(plan.dir, plan.name, flavor, std.os.EXE_SUFFIX)
+                    .Lib => new_lib_next_steps(plan.dir, plan.name, flavor)
+                    .Workspace => new_workspace_next_steps(plan.dir, flavor)
+                }
+                let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty { .Some(build_new_doc(plan, kind, flavor)) } else { .None }
+                blood.diag.Rendered { text, code: blood.diag.ExitCode.code(.Ok), doc }
+            }
+            blood.diag.RenderFormat.Json => blood.diag.Rendered.json(NewOkJson {
+                ok: true,
+                name: plan.name,
+                dir: plan.dir,
+                files: plan.files,
+            }, blood.diag.ExitCode.code(blood.diag.ExitCode.Ok))
+        }
+        .Err(error) => {
+            let exit = new_error_exit(error)
+            let (code_name, message) = new_error_parts(error, path, name)
+            match fmt {
+                blood.diag.RenderFormat.Tty | blood.diag.RenderFormat.Compact => blood.diag.Rendered.with_code("error: $message\n", exit)
+                blood.diag.RenderFormat.Json => blood.diag.Rendered.json(blood.diag.ErrorJson {
+                    ok: false,
+                    error: code_name,
+                    message,
+                }, blood.diag.ExitCode.code(exit))
+            }
+        }
+    }
+}

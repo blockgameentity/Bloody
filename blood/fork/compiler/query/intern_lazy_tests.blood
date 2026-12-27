@@ -1,0 +1,2346 @@
+namespace blood.query;
+
+fn qi_open_interner(dir: str, len: u32, digest: blood_core.ContentDigest) -> OrdinalInterner needs { std.sys.Fs } fails { CacheFault } {
+    if len == 0 && digest == blood_core.ContentDigest.zero() { return OrdinalInterner {} }
+    open_ordinals(dir, .None, len, digest, .None, .None)?
+}
+
+@derive(Copy, Eq)
+priv struct IlFsCounts {
+    intern_ro_opens: u64 = 0u64
+    memo_ro_opens: u64 = 0u64
+    tail_ro_opens: u64 = 0u64
+    writes: u64 = 0u64
+    deny_writes: bool = false
+    deny_mmap: bool = false
+}
+
+priv enum IlFaultKind {
+    None
+    TruncateOnMmap
+    ReplaceOnMmap { src: str }
+    TruncateOnRead { nth: u64 }
+    FlipOnRead { nth: u64, at: u64 }
+}
+
+priv enum IlFaultAction {
+    None
+    Truncate { path: str }
+    Replace { src: str, dst: str }
+    Flip { path: str, at: u64 }
+}
+
+priv struct IlFaultState {
+    target: str = ""
+    open_fds: Vec<i32> = []
+    kind: IlFaultKind = .None
+    read_count: u64 = 0u64
+    fired: bool = false
+    reads: Vec<(u64, u64)> = []
+}
+
+priv fn il_has_fd(fds: Vec<i32>, raw_fd: i32) -> bool {
+    for i in 0..fds.len() {
+        if fds[i] == raw_fd { return true }
+    }
+    false
+}
+
+priv fn il_run_fault(action: IlFaultAction) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match action {
+        .None => ()
+        .Truncate { path } => {
+            let st = std.sys.Fs.stat(path)?
+            let wfd = std.sys.Fs.open(path, .WriteOnly)?
+            defer std.sys.close_quiet(move wfd)
+            std.sys.Fs.truncate(wfd, st.len - 1u64)?
+        }
+        .Replace { src, dst } => {
+            std.sys.Fs.rename(src, dst)?
+        }
+        .Flip { path, at } => {
+            let st = std.sys.Fs.stat(path)?
+            let wfd = std.sys.Fs.open(path, .ReadWrite)?
+            let one = std.bytes.Bytes.new()
+            let err: Option<std.sys.IoError> = try {
+                if std.sys.Fs.read_at(wfd, at, 1u64, mut one)? == 1u64 {
+                    let _ = std.sys.Fs.write_at(wfd, at, [one.view_of()[0] ^ 0x5au8])?
+                }
+                .None
+            } catch {
+                e => .Some(e)
+            }
+            std.sys.close_quiet(move wfd)
+            if err is .Some(e) { fail e }
+            std.sys.Fs.set_times(path, .Omit, .At { value: st.modified })?
+        }
+    }
+}
+
+priv shareable service IlFsGate {
+    fn reset(deny_writes: bool);
+    fn set_deny_mmap(deny: bool);
+    fn arm_fault(target: str, kind: IlFaultKind);
+    fn fault_fired() -> bool;
+    fn take_reads() -> Vec<(u64, u64)>;
+    fn note_fd_open(path: str, raw_fd: i32);
+    fn note_fd_close(raw_fd: i32);
+    fn on_mmap(raw_fd: i32) -> IlFaultAction;
+    fn on_read_at(raw_fd: i32, at: u64, len: u64) -> IlFaultAction;
+    fn note_open(path: str, read_only: bool) fails { std.sys.IoError };
+    fn note_write(path: str) fails { std.sys.IoError };
+    fn snapshot() -> IlFsCounts;
+}
+
+priv layer IlFsStore(): IlFsGate {
+    let state: std.sync.Shared<std.sync.Mutex<IlFsCounts>> =
+        std.sync.Shared.new_mutex<IlFsCounts>(IlFsCounts {})
+    let fault: std.sync.Shared<std.sync.Mutex<IlFaultState>> =
+        std.sync.Shared.new_mutex<IlFaultState>(IlFaultState {})
+
+    fn reset(deny_writes: bool) {
+        std.sync.Shared.with_mutex<IlFsCounts, ()>(state, |mut s: IlFsCounts| {
+            s = IlFsCounts { deny_writes }
+        })
+        std.sync.Shared.with_mutex<IlFaultState, ()>(fault, |mut f: IlFaultState| {
+            f = IlFaultState {}
+        })
+    }
+
+    fn arm_fault(target: str, kind: IlFaultKind) {
+        std.sync.Shared.with_mutex<IlFaultState, ()>(fault, |mut f: IlFaultState| {
+            f = IlFaultState { target: target.clone(), kind: kind.clone() }
+        })
+    }
+
+    fn fault_fired() -> bool {
+        std.sync.Shared.with_mutex<IlFaultState, bool>(fault, |mut f: IlFaultState| -> bool { f.fired })
+    }
+
+    fn take_reads() -> Vec<(u64, u64)> {
+        std.sync.Shared.with_mutex<IlFaultState, Vec<(u64, u64)>>(fault, |mut f: IlFaultState| -> Vec<(u64, u64)> {
+            let out = f.reads.clone()
+            f.reads.clear()
+            out
+        })
+    }
+
+    fn note_fd_open(path: str, raw_fd: i32) {
+        std.sync.Shared.with_mutex<IlFaultState, ()>(fault, |mut f: IlFaultState| {
+            if f.target.len != 0 && path == f.target { f.open_fds.push(raw_fd) }
+        })
+    }
+
+    fn note_fd_close(raw_fd: i32) {
+        std.sync.Shared.with_mutex<IlFaultState, ()>(fault, |mut f: IlFaultState| {
+            let kept: Vec<i32> = []
+            for i in 0..f.open_fds.len() {
+                if f.open_fds[i] != raw_fd { kept.push(f.open_fds[i]) }
+            }
+            f.open_fds = move kept
+        })
+    }
+
+    fn on_mmap(raw_fd: i32) -> IlFaultAction {
+        std.sync.Shared.with_mutex<IlFaultState, IlFaultAction>(fault, |mut f: IlFaultState| -> IlFaultAction {
+            if f.fired || !il_has_fd(f.open_fds, raw_fd) { return .None }
+            match f.kind {
+                .TruncateOnMmap => {
+                    f.fired = true
+                    .Truncate { path: f.target.clone() }
+                }
+                .ReplaceOnMmap { src } => {
+                    f.fired = true
+                    .Replace { src: src.clone(), dst: f.target.clone() }
+                }
+                _ => .None
+            }
+        })
+    }
+
+    fn on_read_at(raw_fd: i32, at: u64, len: u64) -> IlFaultAction {
+        std.sync.Shared.with_mutex<IlFaultState, IlFaultAction>(fault, |mut f: IlFaultState| -> IlFaultAction {
+            if !il_has_fd(f.open_fds, raw_fd) { return .None }
+            f.reads.push((at, len))
+            f.read_count += 1u64
+            if f.fired { return .None }
+            match f.kind {
+                .TruncateOnRead { nth } => {
+                    if f.read_count == nth {
+                        f.fired = true
+                        return .Truncate { path: f.target.clone() }
+                    }
+                    .None
+                }
+                .FlipOnRead { nth, at: flip_at } => {
+                    if f.read_count == nth {
+                        f.fired = true
+                        return .Flip { path: f.target.clone(), at: flip_at }
+                    }
+                    .None
+                }
+                _ => .None
+            }
+        })
+    }
+
+    fn set_deny_mmap(deny: bool) {
+        std.sync.Shared.with_mutex<IlFsCounts, ()>(state, |mut s: IlFsCounts| {
+            s.deny_mmap = deny
+        })
+    }
+
+    fn note_open(path: str, read_only: bool) fails { std.sys.IoError } {
+        let denied = false
+        std.sync.Shared.with_mutex<IlFsCounts, ()>(state, |mut s: IlFsCounts| {
+            if !read_only {
+                s.writes += 1u64
+                if s.deny_writes { denied = true }
+                return
+            }
+            if path.ends_with("/intern.pack") { s.intern_ro_opens += 1u64 }
+            else if path.ends_with("/memo.pack") { s.memo_ro_opens += 1u64 }
+            else if path.ends_with("/memo.a") || path.ends_with("/memo.b") { s.tail_ro_opens += 1u64 }
+        })
+        if denied { fail std.sys.io(std.sys.IoKind.Denied, path) }
+    }
+
+    fn note_write(path: str) fails { std.sys.IoError } {
+        let denied = false
+        std.sync.Shared.with_mutex<IlFsCounts, ()>(state, |mut s: IlFsCounts| {
+            s.writes += 1u64
+            if s.deny_writes { denied = true }
+        })
+        if denied { fail std.sys.io(std.sys.IoKind.Denied, path) }
+    }
+
+    fn snapshot() -> IlFsCounts {
+        std.sync.Shared.with_mutex<IlFsCounts, IlFsCounts>(state, |mut s: IlFsCounts| -> IlFsCounts { s })
+    }
+}
+
+priv fn il_is_read_only_open(how: std.sys.OpenHow) -> bool {
+    how is std.sys.OpenHow.Read | std.sys.OpenHow.ReadNonBlock | std.sys.OpenHow.ReadNonBlockNoFollow
+}
+
+priv layer IlCountFs: std.sys.Fs needs { std.sys.Fs, IlFsGate } {
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        IlFsGate.note_open(path.clone(), true)?
+        std.sys.Fs.read(path)?
+    }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        IlFsGate.note_open(path.clone(), true)?
+        std.sys.Fs.read_into(path, mut into)?
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        IlFsGate.note_open(path.clone(), true)?
+        std.sys.Fs.read_text(path)?
+    }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        IlFsGate.note_write(path.clone())?
+        std.sys.Fs.write(path, bytes)?
+    }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
+    fn remove(path: str) fails { std.sys.IoError } {
+        IlFsGate.note_write(path.clone())?
+        std.sys.Fs.remove(path)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        IlFsGate.note_write(to.clone())?
+        std.sys.Fs.rename(from, to)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        IlFsGate.note_write(path.clone())?
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        IlFsGate.note_write(path.clone())?
+        std.sys.Fs.make_dir_all(path)?
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        IlFsGate.note_write(path.clone())?
+        std.sys.Fs.remove_tree(path)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        IlFsGate.note_open(path.clone(), il_is_read_only_open(how))?
+        let fd = std.sys.Fs.open(path.clone(), how)?
+        IlFsGate.note_fd_open(path, fd.borrow().raw_fd())
+        move fd
+    }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        IlFsGate.note_write("")?
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        IlFsGate.note_write("")?
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        il_run_fault(IlFsGate.on_read_at(fd.borrow().raw_fd(), at, len))?
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        IlFsGate.note_write("")?
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        IlFsGate.note_write("")?
+        std.sys.Fs.truncate(fd, len)?
+    }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        IlFsGate.note_write(to.clone())?
+        std.sys.Fs.copy_file_with(from, to, opts)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        IlFsGate.note_fd_close(fd.borrow().raw_fd())
+        std.sys.Fs.close(move fd)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        IlFsGate.note_open(path.display_safe(), il_is_read_only_open(how))?
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        IlFsGate.note_open(path.display_safe(), true)?
+        std.sys.Fs.read_into_os(path, mut into)?
+    }
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } {
+        IlFsGate.note_write(path.display_safe())?
+        std.sys.Fs.write_os(path, bytes)?
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        IlFsGate.note_write(path.display_safe())?
+        std.sys.Fs.remove_os(path)?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        IlFsGate.note_write(to.display_safe())?
+        std.sys.Fs.rename_os(from, to)?
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        IlFsGate.note_write(to.display_safe())?
+        std.sys.Fs.link_os(from, to)?
+    }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } {
+        IlFsGate.note_write(path.display_safe())?
+        std.sys.Fs.create_dir_mode_os(path, mode)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        IlFsGate.note_write(dir.display_safe())?
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
+        IlFsGate.note_open(path.display_safe(), true)?
+        std.sys.Fs.mmap_ro_os(path)?
+    }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } {
+        il_run_fault(IlFsGate.on_mmap(fd.borrow().raw_fd()))?
+        if IlFsGate.snapshot().deny_mmap { fail std.sys.io_of(std.os.ENOSYS, "") }
+        std.sys.Fs.mmap_ro_fd(fd)?
+    }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+}
+
+priv fn il_tmp_root() -> str needs { std.os.Libc } {
+    let t1 = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? ""
+    if t1.len != 0 { return t1 }
+    let t2 = provide { std.sys.SystemEnv } { std.sys.Env.var("TEMP") } ?? ""
+    if t2.len != 0 { return t2 }
+    "/tmp"
+}
+
+priv fn il_flip_preserving_mtime(dir: str, name: str, at: u64) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno, CacheFault } {
+    let path = std.path.join(dir, name)
+    let st = std.sys.Fs.lstat(path)?
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    let one = std.bytes.Bytes.new()
+    let read_res = try std.sys.Fs.read_at(fd, at, 1u64, mut one)
+    if (read_res.ok() ?? 0u64) != 1u64 {
+        std.sys.close_quiet(move fd)
+        fail CacheFault.Damaged
+    }
+    let write_res = try std.sys.Fs.write_at(fd, at, [one.view_of()[0] ^ 0x5au8])
+    std.sys.close_quiet(move fd)
+    if (write_res.ok() ?? 0u64) != 1u64 { fail CacheFault.Storage }
+    if std.os.target_os() >= 2u8 { return }
+    let sec = st.modified.ns / 1_000_000_000i64
+    let nsec = st.modified.ns - sec * 1_000_000_000i64
+    let dfd = std.os.DirFd.open_dir(dir)?
+    defer std.os.DirFd.close_quiet(move dfd)
+    let t = std.os.Timespec { sec, nsec }
+    std.os.utimensat(dfd, name, std.os.FileTimes { access: t, modified: t }, 0)?
+}
+
+priv fn il_dir_digest(dir: str) -> blood_core.ContentDigest needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    entries.sort_by_key(|e: std.sys.DirEntry| -> str { e.name.clone() })
+    let acc = std.bytes.Bytes.new()
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        acc.push_str(e.name)
+        acc.push_bytes([0u8])
+        match e.kind {
+            .Dir => {
+                acc.push_bytes([1u8])
+                il_dir_digest(full)?.append_le(mut acc)
+            }
+            .File => {
+                acc.push_bytes([2u8])
+                let bytes = std.sys.Fs.read(full)?
+                blood_core.digest("il.file", bytes.view_of()).append_le(mut acc)
+            }
+            _ => acc.push_bytes([3u8])
+        }
+    }
+    blood_core.digest("il.dir", acc.view_of())
+}
+
+priv fn il_spec(n: u64) -> blood_core.ContentDigest {
+    blood_core.ContentDigest { a: n, b: 0x1234_5678u64, c: 0x9abc_def0u64, d: n ^ 0x5555u64 }
+}
+
+priv fn il_write_crafted_intern(path: str, raw_dir: [u8], payload: [u8]) -> (u64, blood_core.ContentDigest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(INTERN_HEADER + 8u64 + raw_dir.len + payload.len)
+    out.push_str("B2INTPK1")
+    out.push_u32_le(INTERN_FORMAT)
+    out.push_u32_le(0u32)
+    out.push_u64_le(raw_dir.len)
+    out.push_bytes(raw_dir)
+    out.push_bytes(payload)
+    std.sys.Fs.write_atomic(path, out.view_of())?
+    let chunk = blood_core.digest("b2.query.intern.directory.v5", raw_dir)
+    let chain = blood_core.digest("b2.query.intern.chain.v5", blood_core.packed((blood_core.ContentDigest.zero(), chunk)))
+    (out.len(), chain)
+}
+
+priv fn il_std_request(key: blood_core.ContentDigest, cache_dir: str) -> QueryRequest {
+    let q = cutoff_request()
+    q.cache_dir = cache_dir.clone()
+    q.durable = ["std"]
+    q.upstream = .Some(key)
+    q.copy_answers = false
+    q.scope = .Default(["std"])
+    q.parameters.insert(pkg_meta_key("std"), [1u8])
+    q.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "x86_64-unknown-linux-gnu" }))
+    q
+}
+
+test "intern lazy: streaming directory decode matches eager lookup, instances, and missing across frames" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let dir = "/ix"
+            std.sys.Fs.make_dir_all(dir)?
+            let owner_a = blood_core.DefId { hi: 11u64, lo: 1u64 }
+            let owner_b = blood_core.DefId { hi: 11u64, lo: 2u64 }
+            let owner_c = blood_core.DefId { hi: 11u64, lo: 3u64 }
+            let owner_miss = blood_core.DefId { hi: 11u64, lo: 999u64 }
+            let ix = OrdinalInterner {}
+            let expected: Vec<InternSubject> = []
+            let want_a: Vec<u32> = []
+            let want_b: Vec<u32> = []
+            let want_c: Vec<u32> = []
+
+            // Frame 1: run of same owner, interleaved owners, absent/present observations, and >1 page.
+            for i in 0..4u64 {
+                let s = InternSubject.Specialized { subject: .Member(owner_a), spec: il_spec(i) }
+                let ord = ix.intern(s)?
+                expected.push(s)
+                want_a.push(ord)
+            }
+            for i in 0..4u64 {
+                let owner = if i % 2 == 0 { owner_b } else { owner_a }
+                let s = InternSubject.Specialized { subject: .Member(owner), spec: il_spec(100u64 + i) }
+                let ord = ix.intern(s)?
+                expected.push(s)
+                if i % 2 == 0 { want_b.push(ord) } else { want_a.push(ord) }
+            }
+            let m1 = InternSubject.Observation { node: .Output { task: 10u32, facet: .Signature, seen: .Absent }, foreign: false }
+            let m2 = InternSubject.Observation { node: .Output { task: 10u32, facet: .Effects, seen: .Absent }, foreign: false }
+            let m3 = InternSubject.Observation { node: .Output { task: 20u32, facet: .DevInput, seen: .Absent }, foreign: true }
+            let m4 = InternSubject.Observation { node: .Output { task: 10u32, facet: .Abi, seen: .Absent }, foreign: false }
+            let p_obs = InternSubject.Observation { node: .Output { task: 10u32, facet: .Body, seen: .Present(il_spec(77u64)) }, foreign: false }
+            for s in [m1, m2, m3, m4, p_obs] {
+                let _ = ix.intern(s)?
+                expected.push(s)
+            }
+            for lo in 1..150u64 {
+                let s = InternSubject.Member(blood_core.DefId { hi: 12u64, lo })
+                let _ = ix.intern(s)?
+                expected.push(s)
+            }
+            flush_ordinals(mut ix, dir)?
+            let pack = "$dir/intern.pack"
+            let st1 = std.sys.Fs.lstat(pack)?
+            let f1_len = ix.flushed_len
+            let f1_digest = ix.digest
+
+            verify_intern_base(pack, st1.len, f1_len, f1_digest)?
+            let via_open = qi_open_interner(dir, f1_len, f1_digest)?
+            let via_base = open_intern_base(pack, st1.len, f1_len, f1_digest)?
+            assert via_open.prefix == f1_len && via_base.prefix == f1_len
+            assert via_open.flushed_len == f1_len && via_base.flushed_len == f1_len
+            assert via_open.size == st1.len && via_base.size == st1.len
+            assert via_open.base_size == st1.len && via_base.base_size == st1.len
+            assert via_open.digest == f1_digest && via_base.digest == f1_digest
+            assert via_open.base_digest == f1_digest && via_base.base_digest == f1_digest
+            assert via_open.frames.len() == 1u64 && via_base.frames.len() == 1u64
+            assert via_open.instances.get_cloned(owner_a) == .Some(want_a.clone())
+            assert via_base.instances.get_cloned(owner_a) == .Some(want_a.clone())
+            assert via_open.instances.get_cloned(owner_b) == .Some(want_b.clone())
+            assert via_base.instances.get_cloned(owner_b) == .Some(want_b.clone())
+            assert via_base.instances.get_cloned(owner_miss) is .None
+            assert via_base.missing.get_cloned(10u32) == .Some([blood_core.Facet.Signature, .Effects, .Abi])
+            assert via_base.missing.get_cloned(20u32) == .Some([blood_core.Facet.DevInput])
+            assert via_base.missing.get_cloned(99u32) is .None
+            for i in 0..expected.len() {
+                let ord = (i + 1u64).to_u32()
+                assert via_open.resolve(ord)? == .Some(expected[i])
+                assert via_base.resolve(ord)? == .Some(expected[i])
+                assert via_base.find(expected[i])? == ord
+            }
+            assert via_base.find(.Member(owner_miss))? == 0u32
+            assert via_base.resolve(0u32)? is .None
+            via_open.close()
+            via_base.close()
+
+            // Frame 2: append specializations for existing and new owners plus more missing facets.
+            let sa = InternSubject.Specialized { subject: .Member(owner_a), spec: il_spec(200u64) }
+            want_a.push(ix.intern(sa)?)
+            expected.push(sa)
+            let sc = InternSubject.Specialized { subject: .Member(owner_c), spec: il_spec(201u64) }
+            want_c.push(ix.intern(sc)?)
+            expected.push(sc)
+            let m5 = InternSubject.Observation { node: .Output { task: 10u32, facet: .Fields, seen: .Absent }, foreign: false }
+            let m6 = InternSubject.Observation { node: .Output { task: 30u32, facet: .LinkInputs, seen: .Absent }, foreign: false }
+            let _ = ix.intern(m5)?
+            let _ = ix.intern(m6)?
+            expected.push(m5)
+            expected.push(m6)
+            flush_ordinals(mut ix, dir)?
+            let st2 = std.sys.Fs.lstat(pack)?
+            assert (try verify_intern_base(pack, st2.len, ix.flushed_len, ix.digest)) is .Err(.Damaged)
+            assert (try verify_intern_base(pack, st1.len, f1_len, f1_digest)) is .Err(.Damaged)
+
+            let both = qi_open_interner(dir, ix.flushed_len, ix.digest)?
+            assert both.frames.len() == 2u64
+            assert both.instances.get_cloned(owner_a) == .Some(want_a)
+            assert both.instances.get_cloned(owner_b) == .Some(want_b)
+            assert both.instances.get_cloned(owner_c) == .Some(want_c)
+            assert both.missing.get_cloned(10u32) == .Some([blood_core.Facet.Signature, .Effects, .Abi, .Fields])
+            assert both.missing.get_cloned(20u32) == .Some([blood_core.Facet.DevInput])
+            assert both.missing.get_cloned(30u32) == .Some([blood_core.Facet.LinkInputs])
+            for i in 0..expected.len() {
+                let ord = (i + 1u64).to_u32()
+                assert both.resolve(ord)? == .Some(expected[i])
+                assert both.find(expected[i])? == ord
+            }
+            assert both.find(.Member(owner_miss))? == 0u32
+            both.close()
+        }
+    }
+}
+
+test "intern lazy: corrupted, truncated, mismatched, and trailing-byte frames fail closed" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let dir = "/ix-bad"
+            std.sys.Fs.make_dir_all(dir)?
+            let pack = "$dir/intern.pack"
+            let ix = OrdinalInterner {}
+            let owner = blood_core.DefId { hi: 3u64, lo: 1u64 }
+            for i in 0..200u64 {
+                let _ = ix.intern(.Specialized { subject: .Member(owner), spec: il_spec(i) })?
+            }
+            let _ = ix.intern(.Observation { node: .Output { task: 7u32, facet: .Signature, seen: .Absent }, foreign: false })?
+            flush_ordinals(mut ix, dir)?
+            let orig = std.sys.Fs.read(pack)?
+            let len = ix.flushed_len
+            let digest = ix.digest
+
+            // Missing file and mismatched scalar bounds.
+            assert (try verify_intern_base("/ix-bad/nope.pack", orig.len(), len, digest)) is .Err(.Missing)
+            assert (try verify_intern_base(pack, orig.len(), 0u32, digest)) is .Err(.Damaged)
+            assert (try verify_intern_base(pack, orig.len(), MAX_ORDINAL + 1u32, digest)) is .Err(.Damaged)
+            assert (try verify_intern_base(pack, orig.len(), len - 1u32, digest)) is .Err(.Damaged)
+            assert (try verify_intern_base(pack, orig.len() - 1u64, len, digest)) is .Err(.Damaged)
+            assert (try verify_intern_base(pack, orig.len() + 1u64, len, digest)) is .Err(.Damaged)
+            assert (try verify_intern_base(pack, INTERN_HEADER - 1u64, len, digest)) is .Err(.Damaged)
+            let wrong_digest = blood_core.ContentDigest { a: digest.a ^ 1u64, ..digest }
+            assert (try verify_intern_base(pack, orig.len(), len, wrong_digest)) is .Err(.Damaged)
+            assert (try open_intern_base(pack, orig.len(), len, wrong_digest)) is .Err(.Damaged)
+
+            // Truncated header, frame length prefix, and directory payload.
+            for cut in [4u64, INTERN_HEADER, INTERN_HEADER + 4u64, INTERN_HEADER + 12u64] {
+                std.sys.Fs.write_atomic(pack, orig.view_of()[0..cut])?
+                assert (try verify_intern_base(pack, cut, len, digest)) is .Err(.Damaged)
+                assert (try qi_open_interner(dir, len, digest)) is .Err(.Damaged)
+            }
+
+            // Bad magic and wrong format version.
+            let bad_magic = orig.clone()
+            bad_magic[0] = 0x41u8
+            std.sys.Fs.write_atomic(pack, bad_magic.view_of())?
+            assert (try verify_intern_base(pack, bad_magic.len(), len, digest)) is .Err(.Damaged)
+            let bad_fmt = orig.clone()
+            std.bytes.store_u32_le(mut bad_fmt.items, 8u64, INTERN_FORMAT - 1u32)
+            std.sys.Fs.write_atomic(pack, bad_fmt.view_of())?
+            assert (try verify_intern_base(pack, bad_fmt.len(), len, digest)) is .Err(.Damaged)
+
+            // Trailing byte after the sole frame (even when `size` matches the longer file).
+            let longer = orig.clone()
+            longer.push(0u8)
+            std.sys.Fs.write_atomic(pack, longer.view_of())?
+            assert (try verify_intern_base(pack, longer.len(), len, digest)) is .Err(.Damaged)
+            assert (try open_intern_base(pack, longer.len(), len, digest)) is .Err(.Damaged)
+
+            // Flipped directory byte.
+            let flipped = orig.clone()
+            let dir_n = std.bytes.load_u64_le(orig.view_of(), INTERN_HEADER)
+            flipped[INTERN_HEADER + 8u64 + dir_n / 2u64] = flipped[INTERN_HEADER + 8u64 + dir_n / 2u64] ^ 0x01u8
+            std.sys.Fs.write_atomic(pack, flipped.view_of())?
+            assert (try verify_intern_base(pack, flipped.len(), len, digest)) is .Err(.Damaged)
+            let open_res = try qi_open_interner(dir, len, digest)
+            assert open_res is .Err(.Damaged) || open_res is .Err(.Stale)
+
+            // Crafted directory with a trailing byte AND valid chain digest still fails `Damaged`.
+            let orig_dir = orig.view_of()[INTERN_HEADER + 8u64..INTERN_HEADER + 8u64 + dir_n]
+            let orig_pay = orig.view_of()[INTERN_HEADER + 8u64 + dir_n..orig.len()]
+            let dir_extra = orig_dir.to_vec()
+            dir_extra.push(0x99u8)
+            let (extra_size, extra_digest) = il_write_crafted_intern(pack, dir_extra.view_of(), orig_pay)?
+            assert (try verify_intern_base(pack, extra_size, len, extra_digest)) is .Err(.Damaged)
+            assert (try open_intern_base(pack, extra_size, len, extra_digest)) is .Err(.Damaged)
+            assert (try qi_open_interner(dir, len, extra_digest)) is .Err(.Damaged)
+
+            // Crafted directory with mismatched page count AND valid chain digest fails `Damaged`.
+            let bad_pages: Vec<u8> = []
+            bind.Pack.pack(1u32, mut bad_pages.items)
+            bind.Pack.pack(0u64, mut bad_pages.items)
+            bind.Pack.pack(0u64, mut bad_pages.items)
+            bind.Pack.pack(0u64, mut bad_pages.items)
+            let (bp_size, bp_digest) = il_write_crafted_intern(pack, bad_pages.view_of(), [])?
+            assert (try verify_intern_base(pack, bp_size, 1u32, bp_digest)) is .Err(.Damaged)
+            assert (try qi_open_interner(dir, 1u32, bp_digest)) is .Err(.Damaged)
+
+            // Corrupted final payload page: open stays lazy, corrupted page fails, earlier page succeeds.
+            let bad_page = orig.clone()
+            let last = bad_page.len() - 1u64
+            bad_page[last] = bad_page[last] ^ 1u8
+            std.sys.Fs.write_atomic(pack, bad_page.view_of())?
+            verify_intern_base(pack, bad_page.len(), len, digest)?
+            let lazy = qi_open_interner(dir, len, digest)?
+            assert lazy.resolve(1u32)? == .Some(.Specialized { subject: .Member(owner), spec: il_spec(0u64) })
+            assert (try lazy.resolve(len)) is .Err(.Damaged)
+            lazy.close()
+        }
+    }
+}
+
+test "intern lazy: verify_pack_span streams large mapped spans without skipping content hashes" {
+    provide { std.os.Libc, std.sys.SystemFs, IlFsStore } {
+        let root = std.os.temp_dir(il_tmp_root(), "b2_il_span")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+
+        let file = std.path.join(root, "memo.pack")
+        let off = 4096u64
+        let big_len = 200_123u64
+        let small_len = 1024u64
+        let total = off + big_len + small_len
+        let data = Vec.with_capacity<u8>(total)
+        for i in 0..total { data.push(((i * 31u64 + 7u64) & 0xffu64).to_u8()) }
+        std.sys.Fs.write_atomic(file, data.view_of())?
+
+        let big_digest = block_digest(data.view_of()[off..off + big_len])
+        let small_digest = block_digest(data.view_of()[off + big_len..total])
+        let big_span = Span { at: 10_000u64 + off, len: big_len.to_u32(), plain: 0u32, digest: big_digest }
+        let small_span = Span { at: 10_000u64 + off + big_len, len: small_len.to_u32(), plain: 0u32, digest: small_digest }
+        let expect = PackExpect { min_len: total, exact: true }
+
+        IlFsGate.reset(true)
+        provide { IlCountFs } {
+            verify_pack_span(file, expect, 10_000u64, big_span)?
+            verify_pack_span(file, expect, 10_000u64, small_span)?
+        }
+        let c = IlFsGate.snapshot()
+        assert c.writes == 0u64 && c.memo_ro_opens == 2u64
+
+        // Flip 1 byte in first chunk, middle chunk, and last byte preserving mtime.
+        for pos in [off, off + 65_536u64 + 17u64, off + big_len - 1u64] {
+            il_flip_preserving_mtime(root, "memo.pack", pos)?
+            assert (try verify_pack_span(file, expect, 10_000u64, big_span)) is .Err(.Damaged)
+            il_flip_preserving_mtime(root, "memo.pack", pos)?
+            verify_pack_span(file, expect, 10_000u64, big_span)?
+        }
+        // Out-of-bounds span fails closed.
+        let oob = Span { at: 10_000u64 + total - 10u64, len: 20u32, plain: 0u32, digest: big_digest }
+        assert (try verify_pack_span(file, expect, 10_000u64, oob)) is .Err(.Damaged)
+
+        // `verify_intern_base` and `open_intern_base` also re-hash on every call with matching stat.
+        let ix_dir = std.path.join(root, "ix")
+        std.sys.Fs.make_dir_all(ix_dir)?
+        let ix = OrdinalInterner {}
+        for i in 1..64u64 { let _ = ix.intern(.Member(blood_core.DefId { hi: 5u64, lo: i }))? }
+        flush_ordinals(mut ix, ix_dir)?
+        let ix_len = ix.flushed_len
+        let ix_digest = ix.digest
+        let ix_path = std.path.join(ix_dir, "intern.pack")
+        let ix_size = std.sys.Fs.lstat(ix_path)?.len
+        ix.close()
+
+        IlFsGate.reset(true)
+        provide { IlCountFs } {
+            verify_intern_base(ix_path, ix_size, ix_len, ix_digest)?
+            let opened = open_intern_base(ix_path, ix_size, ix_len, ix_digest)?
+            assert pack_map_is_mapped(opened.base_map)
+            opened.close()
+        }
+        let ic = IlFsGate.snapshot()
+        assert ic.writes == 0u64 && ic.intern_ro_opens == 2u64
+
+        il_flip_preserving_mtime(ix_dir, "intern.pack", INTERN_HEADER + 8u64)?
+        assert (try verify_intern_base(ix_path, ix_size, ix_len, ix_digest)) is .Err(.Damaged)
+        assert (try open_intern_base(ix_path, ix_size, ix_len, ix_digest)) is .Err(.Damaged)
+        il_flip_preserving_mtime(ix_dir, "intern.pack", INTERN_HEADER + 8u64)?
+        verify_intern_base(ix_path, ix_size, ix_len, ix_digest)?
+    }
+}
+
+test "intern lazy: seed_std opens intern.pack once, preserves parity, fails closed, and stays read-only" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Process.Test, IlFsStore } {
+        let root = std.os.temp_dir(il_tmp_root(), "b2_il_seed")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+
+        let key = blood_core.digest("il.std.key", b"v1")
+        let seed_store = std.path.join(root, "seed")
+        let std_cache = std.path.join(root, "std-cache")
+        let app_store = std.path.join(root, "app")
+        let app_cache = std.path.join(root, "app-cache")
+        std.sys.Fs.make_dir_all(std_cache)?
+        std.sys.Fs.make_dir_all(app_cache)?
+
+        let cuts = blood.store_v2.Cuts {}
+        blood.store_v2.initialize(seed_store, 11u64, "std", mut cuts)?
+        let s = blood.store_v2.recover_tip(seed_store)?
+        let shared: Set<blood_core.DraftId> = Set.new()
+        let _ = shared.insert(blood_core.DraftId { index: 0u32 })
+        let lib_edit = blood_core.EditOp.CreateDef {
+            birth: .Fresh(blood_core.DraftId { index: 0u32 })
+            name: blood_core.DefName { pkg: "std", ns: "std", label: "id" }
+            body: blood_core.DefDraft { form: [1u8, 2u8], slots: [] }
+        }
+        let .Ok(tree) = s.prepare_layers([lib_edit], shared, LIBRARY_WRITER)? else { fail CacheFault.Invariant }
+        s.save_genesis(std_cache, key, LIBRARY_WRITER, tree.id().root)?
+
+        blood.store_v2.initialize(app_store, K2_WRITER, "main", mut cuts)?
+        let owner = blood.store_v2.recover_tip(app_store)?
+        let g = blood.store_v2.StdGenesis.open(std_cache, key, LIBRARY_WRITER)?
+        let .Ok(_) = owner.prepare_genesis(move g, [])? else { fail CacheFault.Invariant }
+
+        let req = il_std_request(key, app_cache.clone())
+        let .Some(source) = StdSource.for_request(req, std_cache) else { fail CacheFault.Invariant }
+        std.sys.Fs.make_dir_all(source.dir)?
+
+        // Build a valid single-frame std base cache in `source.dir`.
+        let cert_q = il_std_request(key, source.dir.clone())
+        let pin = log_pin()?
+        let c = engine_fresh(pin, cert_q.clone())
+        let wave = Wave { domains: cert_q.domains, parameters: Map.new() }
+        let high = blood_core.DefId { hi: LIBRARY_WRITER, lo: 1u64 }
+        let prod = member_product(high, .Link)
+        let probe = blood_core.Probe { product: prod, domain: cert_q.domains.link }
+        assert c.ordinals.intern(.Member(high))? == 1u32
+        assert c.ordinals.intern(.Durable(high))? == 2u32
+        c.library = c.ordinals.intern(.Observation { node: .Library(key), foreign: false })?
+        assert c.library == 3u32
+        let spec_ord = c.ordinals.intern(.Specialized { subject: .Member(high), spec: il_spec(9u64) })?
+        let miss_ord = c.ordinals.intern(.Observation { node: .Output { task: 16u32, facet: .Effects, seen: .Absent }, foreign: false })?
+        assert spec_ord == 4u32 && miss_ord == 5u32
+        let out = log_output(42u64)
+        let facet = stage_blob(mut c, prod, out.clone(), blood_core.projection(out), .None)?
+        wave.computed.insert(prod, [out])
+        let row = ensure_row(mut c, 1u32)?
+        c.rows[row].memos.push(Memo { probe, reads: [3u32], peers: [], outputs: [facet] })
+        pg_mark(mut c, 1u32)
+        let hints = std_hints(c.ordinals)
+        engine_install(mut c, cert_q, pin.fence, mut wave)
+        assert c.stats.install_failures == 0u64
+        let seal = read_seal(source.dir)?
+        c.close()
+
+        let ix_size = std.sys.Fs.lstat("${source.dir}/intern.pack")?.len
+        let front = summary_table(Wave { domains: req.domains, parameters: Map.new() }, 1u64)
+        std.sys.Fs.write_atomic("${source.dir}/std.front", front.view_of())?
+        let prefix = StdPrefix {
+            members: 1u32, intern_len: seal.intern_len, intern_digest: seal.intern_digest,
+            intern_size: ix_size, memo_size: seal.image.length, memo_root: seal.image.root
+        }
+        let proof = StdProof {
+            key: blood_core.digest("dummy", []), tree: tree.id(), prefix, library: 3u32,
+            root: seal.image.root, hints, programs: [],
+            summaries: blood_core.digest(SUMMARY_DOMAIN, front.view_of()), summary_size: front.len()
+        }
+        let .Some(skey) = std_key(req) else { fail CacheFault.Invariant }
+        let good_proof = StdProof { key: skey, ..proof }
+        let good_env = blood.store_v2.envelope(STD_PROOF_DOMAIN, blood_core.packed(good_proof))
+        std.sys.Fs.write_atomic("${source.dir}/std.proof", good_env.view_of())?
+        req.proofs = .Some(source.clone())
+
+        // `ready()` succeeds read-only.
+        IlFsGate.reset(true)
+        let is_ready = provide { IlCountFs } { source.ready() }
+        assert is_ready
+        let rc = IlFsGate.snapshot()
+        assert rc.writes == 0u64 && rc.intern_ro_opens == 1u64 && rc.memo_ro_opens == 1u64
+
+        // `seed_std()` opens `intern.pack` and `memo.pack` exactly once each, zero writes, exact parity.
+        let before_digest = il_dir_digest(source.dir)?
+        let cache = engine_fresh(CacheStamp.of(owner), req.clone())
+        defer cache.close()
+        IlFsGate.reset(true)
+        let seeded = provide { IlCountFs } { seed_std(mut cache, mut owner, req.clone()) }
+        assert seeded is .Some(_)
+        let sc = IlFsGate.snapshot()
+        assert sc.writes == 0u64 && sc.intern_ro_opens == 1u64 && sc.memo_ro_opens == 1u64
+        assert il_dir_digest(source.dir)? == before_digest
+
+        let oracle = qi_open_interner(source.dir, prefix.intern_len, prefix.intern_digest)?
+        defer oracle.close()
+        assert cache.ordinals.prefix == oracle.prefix && cache.ordinals.flushed_len == oracle.flushed_len
+        assert cache.ordinals.size == oracle.size && cache.ordinals.base_size == oracle.base_size
+        assert cache.ordinals.digest == oracle.digest && cache.ordinals.base_digest == oracle.base_digest
+        assert cache.ordinals.instances.get_cloned(high) == oracle.instances.get_cloned(high)
+        assert cache.ordinals.missing.get_cloned(16u32) == oracle.missing.get_cloned(16u32)
+        for ord in 1..6u32 {
+            assert cache.ordinals.resolve(ord)? == oracle.resolve(ord)?
+        }
+        cache.close()
+        oracle.close()
+
+        // Cold mode (`BLOOD_QUERY_V2_COLD=1`) skips all pack I/O.
+        let cold_cache = engine_fresh(CacheStamp.of(owner), req.clone())
+        cold_cache.mode = .Cold
+        IlFsGate.reset(true)
+        assert (provide { IlCountFs } { seed_std(mut cold_cache, mut owner, req.clone()) }) is .None
+        assert IlFsGate.snapshot() == IlFsCounts { deny_writes: true }
+
+        // Wrong `hints` length or wrong `tree` fails before opening `intern.pack` or `memo.pack`.
+        let bad_hints_proof = StdProof { hints: [0u8], ..blood.store_v2.open_envelope<StdProof>(STD_PROOF_DOMAIN, good_env.view_of()) ?? fail CacheFault.Damaged }
+        let bad_hints_env = blood.store_v2.envelope(STD_PROOF_DOMAIN, blood_core.packed(bad_hints_proof))
+        std.sys.Fs.write_atomic("${source.dir}/std.proof", bad_hints_env.view_of())?
+        let bh_cache = engine_fresh(CacheStamp.of(owner), req.clone())
+        IlFsGate.reset(true)
+        assert (provide { IlCountFs } { seed_std(mut bh_cache, mut owner, req.clone()) }) is .None
+        let bhc = IlFsGate.snapshot()
+        assert bhc.intern_ro_opens == 0u64 && bhc.memo_ro_opens == 0u64 && bhc.writes == 0u64
+
+        let parsed_good = blood.store_v2.open_envelope<StdProof>(STD_PROOF_DOMAIN, good_env.view_of()) ?? fail CacheFault.Damaged
+        let bad_tree_id = blood_core.SnapshotId { root: blood_core.ContentDigest { a: parsed_good.tree.root.a ^ 1u64, ..parsed_good.tree.root } }
+        let bad_tree_proof = StdProof { tree: bad_tree_id, ..parsed_good }
+        let bad_tree_env = blood.store_v2.envelope(STD_PROOF_DOMAIN, blood_core.packed(bad_tree_proof))
+        std.sys.Fs.write_atomic("${source.dir}/std.proof", bad_tree_env.view_of())?
+        let bt_cache = engine_fresh(CacheStamp.of(owner), req.clone())
+        IlFsGate.reset(true)
+        assert (provide { IlCountFs } { seed_std(mut bt_cache, mut owner, req.clone()) }) is .None
+        let btc = IlFsGate.snapshot()
+        assert btc.intern_ro_opens == 0u64 && btc.memo_ro_opens == 0u64 && btc.writes == 0u64
+        std.sys.Fs.write_atomic("${source.dir}/std.proof", good_env.view_of())?
+
+        // In-place 1-byte flip preserving mtime on `intern.pack` and `memo.pack` both fail closed.
+        il_flip_preserving_mtime(source.dir, "intern.pack", INTERN_HEADER + 8u64)?
+        assert !source.ready()
+        assert (try prefix.check(source.dir)) is .Err(.Damaged)
+        let bi_cache = engine_fresh(CacheStamp.of(owner), req.clone())
+        assert seed_std(mut bi_cache, mut owner, req.clone()) is .None && bi_cache.seed is .None
+        il_flip_preserving_mtime(source.dir, "intern.pack", INTERN_HEADER + 8u64)?
+
+        il_flip_preserving_mtime(source.dir, "memo.pack", prefix.memo_root.at)?
+        assert !source.ready()
+        assert (try prefix.check(source.dir)) is .Err(.Damaged)
+        let bm_cache = engine_fresh(CacheStamp.of(owner), req.clone())
+        assert seed_std(mut bm_cache, mut owner, req.clone()) is .None && bm_cache.seed is .None
+        il_flip_preserving_mtime(source.dir, "memo.pack", prefix.memo_root.at)?
+        assert source.ready()
+    }
+}
+
+test "intern lazy: install_log avoids duplicate memo re-hash under lock when freshly loaded and enforces --frozen read-only" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Process.Test, IlFsStore } {
+        let root = std.os.temp_dir(il_tmp_root(), "b2_il_install")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+
+        let dir = std.path.join(root, "cache")
+        std.sys.Fs.make_dir_all(dir)?
+        let req = QueryRequest { cache_dir: dir.clone(), copy_answers: false, checkout: .Some(blood_core.input_digest(b"c0")), ..cutoff_request() }
+        let pin = log_pin()?
+
+        // 1. Write base (`memo.pack`) + 1 appended tail (`memo.a`).
+        let w = engine_fresh(pin, req.clone())
+        let wave = Wave { domains: req.domains, parameters: Map.new() }
+        let p0 = member_product(blood_core.DefId { hi: 81u64, lo: 1u64 }, .Check)
+        // Use incompressible bytes so `memo.pack` stays much larger than `memo.a` and
+        // `install_kind` chooses `.Append` on `Main` instead of rotating to `.Spare`.
+        let noise = Vec.with_capacity<u8>(16_384u64)
+        let st = 0x9e37_79b9u32
+        for _ in 0..16_384u64 {
+            st = st ^ (st << 13u32)
+            st = st ^ (st >> 17u32)
+            st = st ^ (st << 5u32)
+            noise.push((st & 0xffu32).to_u8())
+        }
+        let big = blood_core.Output { facet: .DevInput, answer: .Ready(move noise) }
+        let t0 = w.ordinals.task(p0)?
+        let f0 = stage_blob(mut w, p0, big.clone(), blood_core.projection(big), .None)?
+        replace_memo(mut w, t0, .Some(Memo { probe: blood_core.Probe { product: p0, domain: req.domains.check }, reads: [], peers: [], outputs: [f0] }))?
+        wave.computed.insert(p0, [big])
+        engine_install(mut w, req.clone(), pin.fence, mut wave)
+        assert w.stats.install_failures == 0u64
+
+        let p1 = member_product(blood_core.DefId { hi: 81u64, lo: 2u64 }, .Check)
+        let small = log_output(7u64)
+        let t1 = w.ordinals.task(p1)?
+        let f1 = stage_blob(mut w, p1, small.clone(), blood_core.projection(small), .None)?
+        replace_memo(mut w, t1, .Some(Memo { probe: blood_core.Probe { product: p1, domain: req.domains.check }, reads: [], peers: [], outputs: [f1] }))?
+        wave.computed.insert(p1, [small])
+        let req1 = QueryRequest { checkout: .Some(blood_core.input_digest(b"c1")), ..req.clone() }
+        engine_install(mut w, req1.clone(), pin.fence, mut wave)
+        assert w.stats.install_failures == 0u64
+        let seal = read_seal(dir)?
+        assert seal.image.tail is .Some(.Main)
+        w.close()
+
+        // 2. Freshly opened cache (`runs` empty, maps closed): `install_log` opens `memo.pack` and
+        //    `memo.a` read-only once each (no duplicate `verify_pack_span` / `verify_tail_chain`).
+        let c1 = open_cache(pin, req1.clone())?
+        defer c1.close()
+        assert c1.graph.runs.len() == 0u64 && !pack_map_is_open(c1.maps.base) && !pack_map_is_open(c1.maps.tail)
+        let req2 = QueryRequest { checkout: .Some(blood_core.input_digest(b"c2")), ..req.clone() }
+        let empty_wave = Wave { domains: req.domains, parameters: Map.new() }
+        let moved: Vec<Relocation> = []
+        IlFsGate.reset(false)
+        provide { IlCountFs } { install_log(mut c1, req2.clone(), pin.fence, mut empty_wave, mut moved)? }
+        let ic = IlFsGate.snapshot()
+        assert ic.memo_ro_opens == 1u64 && ic.tail_ro_opens == 1u64
+        let seal2 = read_seal(dir)?
+        assert seal2.image.slot is .Main && seal2.image.tail is .Some(.Main)
+        let slot_dir = seal2.image.slot.dir(dir)
+        c1.close()
+
+        // 3. Corrupt `memo.pack` `base_root` preserving mtime: fails `Damaged` both when `runs` is
+        //    empty (fresh load under lock) and when `runs` was already loaded before `install_log`.
+        let c_fresh = open_cache(pin, req2.clone())?
+        defer c_fresh.close()
+        let c_loaded = open_cache(pin, req2.clone())?
+        defer c_loaded.close()
+        load_directory(mut c_loaded)?
+        assert c_loaded.graph.runs.len() != 0u64
+
+        il_flip_preserving_mtime(slot_dir, "memo.pack", seal2.image.base_root.at)?
+        let req3 = QueryRequest { checkout: .Some(blood_core.input_digest(b"c3")), ..req.clone() }
+        let w3 = Wave { domains: req.domains, parameters: Map.new() }
+        let m3: Vec<Relocation> = []
+        assert (try install_log(mut c_fresh, req3.clone(), pin.fence, mut w3, mut m3)) is .Err(.Damaged)
+        assert (try install_log(mut c_loaded, req3.clone(), pin.fence, mut w3, mut m3)) is .Err(.Damaged)
+        il_flip_preserving_mtime(slot_dir, "memo.pack", seal2.image.base_root.at)?
+        c_fresh.close()
+        c_loaded.close()
+
+        // 3b. Corrupt `memo.a` tail root preserving mtime: also fails `Damaged` fresh and pre-loaded.
+        let ct_fresh = open_cache(pin, req2.clone())?
+        defer ct_fresh.close()
+        let ct_loaded = open_cache(pin, req2.clone())?
+        defer ct_loaded.close()
+        load_directory(mut ct_loaded)?
+        let tail_off = seal2.image.root.at - seal2.image.base
+        il_flip_preserving_mtime(slot_dir, "memo.a", tail_off)?
+        let mt: Vec<Relocation> = []
+        assert (try install_log(mut ct_fresh, req3.clone(), pin.fence, mut w3, mut mt)) is .Err(.Damaged)
+        assert (try install_log(mut ct_loaded, req3.clone(), pin.fence, mut w3, mut mt)) is .Err(.Damaged)
+        il_flip_preserving_mtime(slot_dir, "memo.a", tail_off)?
+        ct_fresh.close()
+        ct_loaded.close()
+
+        // 4. Stray `base.ref` is still rejected when `load_directory` ran freshly under the lock.
+        let c_stray = open_cache(pin, req2.clone())?
+        defer c_stray.close()
+        let stray = std.path.join(slot_dir, "base.ref")
+        std.sys.Fs.write_atomic(stray, b"stray")?
+        let m4: Vec<Relocation> = []
+        assert (try install_log(mut c_stray, req3.clone(), pin.fence, mut w3, mut m4)) is .Err(.Damaged)
+        std.sys.Fs.remove(stray)?
+        c_stray.close()
+
+        // 5. Read-only (`--frozen`) cache inspection, `check_image`, and `repeat_check` perform zero writes.
+        let before = il_dir_digest(dir)?
+        IlFsGate.reset(true)
+        provide { IlCountFs } {
+            check_image(dir, seal2.image)?
+            assert repeat_check(pin, req2.clone())
+            let ro = open_cache(pin, req2.clone())?
+            defer ro.close()
+            let got = read_memo(mut ro, blood_core.Probe { product: p1, domain: req.domains.check })?
+            assert got is .Some(_)
+            ro.close()
+        }
+        assert IlFsGate.snapshot().writes == 0u64
+        assert il_dir_digest(dir)? == before
+    }
+}
+
+test "intern pages: pool-built pages match one serial slice byte for byte, from any first page" {
+    let subjects: Vec<InternSubject> = []
+    // 40 full pages of 128 rows plus a partial one, so the batch forks and the last page is short.
+    for lo in 1..40u64 * 128u64 + 6u64 { subjects.push(InternSubject.Member(blood_core.DefId { hi: 13u64, lo })) }
+    let width = page_count(subjects.len().to_u32())
+    let offs: Vec<u64> = [k for k in 0..width + 1]
+    let flat: Vec<(u32, u32)> = [(k.to_u32(), (k + 1).to_u32()) for k in 0..width]
+    let src = InternPageSrc { offs: offs.view_of(), flat: flat.view_of(), subjects: subjects.view_of(), width }
+    assert 2 * width >= COMPRESS_PARALLEL_MIN
+    // Workers reused across batches store the same pages as fresh ones: `reused` first holds the
+    // whole pooled batch, then one serial slice of every page on its first worker.
+    let reused: Vec<InternWorker> = []
+    let pooled_k = intern_page_batch(src, 0, 2 * width, mut reused)
+    let pooled_meta: Vec<InternPageMeta> = []
+    let pooled: Vec<Vec<u8>> = []
+    intern_held_pages(reused, pooled_k, mut pooled_meta, mut pooled)
+    intern_page_slice_into(src, 0, WorkSlice { lo: 0, hi: 2 * width }, mut reused[0])
+    let one_meta: Vec<InternPageMeta> = []
+    let one: Vec<Vec<u8>> = []
+    intern_held_pages(reused, 1, mut one_meta, mut one)
+    assert pooled_k >= 1 && pooled.len() == one.len() && one.len() == 2 * width
+    // Each page is stored as its frame where that shrinks it, else raw, with the digest taken on
+    // the worker; both kinds occur (one-pair buckets stay raw, full subject pages compress).
+    let scratch = std.compress.zstd.CompressScratch.new()
+    let raw: Vec<u8> = []
+    let framed: u64 = 0
+    for i in 0..one.len() {
+        assert intern_same_page(pooled_meta[i], pooled[i], one_meta[i], one[i])
+        raw_intern_page_into(src, i, mut raw)
+        let frame = compress_bytes(raw.view_of(), mut scratch)
+        assert one_meta[i].plain == raw.len() && one_meta[i].packed == (frame.len() != 0)
+        assert one_meta[i].len == one[i].len() && one_meta[i].digest == blood_core.digest(INTERN_PAGE_TAG, one[i].view_of())
+        if one_meta[i].packed { assert one[i] == frame; framed += 1 } else { assert one[i] == raw }
+    }
+    assert framed != 0 && framed != one.len()
+    for lo in [9u64, 2 * width - 3] {
+        let k = intern_page_batch(src, lo, 2 * width, mut reused)
+        let tail_meta: Vec<InternPageMeta> = []
+        let tail: Vec<Vec<u8>> = []
+        intern_held_pages(reused, k, mut tail_meta, mut tail)
+        assert tail.len() == 2 * width - lo
+        for i in 0..tail.len() { assert intern_same_page(tail_meta[i], tail[i], one_meta[lo + i], one[lo + i]) }
+    }
+}
+
+/// Each page `intern_page_batch` left in the first `active` of `workers`, in page order: its meta
+/// into `metas` and its stored bytes into `stored`.
+priv fn intern_held_pages(workers: Vec<InternWorker>, active: u64, mut metas: Vec<InternPageMeta>, mut stored: Vec<Vec<u8>>) {
+    for s in 0..active {
+        for m in workers[s].meta {
+            let bytes: Vec<u8> = []
+            bytes.push_bytes(workers[s].slab.view_of()[m.off..m.off + m.len])
+            stored.push(move bytes)
+            metas.push(m)
+        }
+    }
+}
+
+priv fn intern_same_page(a: InternPageMeta, a_bytes: Vec<u8>, b: InternPageMeta, b_bytes: Vec<u8>) -> bool {
+    a_bytes == b_bytes && a.len == b.len && a.plain == b.plain && a.packed == b.packed && a.digest == b.digest
+}
+
+/// `dir`'s entry names, sorted.
+priv fn ix_stage_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? { names.push(e.name.clone()) }
+    names.sort()
+    names
+}
+
+test "intern pages: fresh and appended frames stage beside a foreign temporary and reopen to every subject" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let dir = "/ixstage"
+            std.sys.Fs.make_dir_all(dir)?
+            let path = pack_path(dir, "intern", .None)
+            // Another writer's `${path}.tmp`: a fresh stage takes its own exclusive sibling, so this
+            // file is never truncated, renamed or removed.
+            std.sys.Fs.write("${path}.tmp", b"foreign")?
+            let ix = OrdinalInterner {}
+            // A forked first frame (fresh: staged and renamed), then a small serial one appended in place.
+            let n = 40u64 * 128u64 + 6u64
+            for lo in 1..n + 1 { let _ = ix.intern(InternSubject.Member(blood_core.DefId { hi: 15u64, lo }))? }
+            assert 2 * page_count(n.to_u32()) >= COMPRESS_PARALLEL_MIN
+            flush_ordinals(mut ix, dir)?
+            let names = ix_stage_names(dir)?
+            assert names.len() == 2 && names[0] == "intern.pack" && names[1] == "intern.pack.tmp"
+            assert std.sys.Fs.read("${path}.tmp")? == b"foreign"
+            let first = std.sys.Fs.stat(path)?.len
+            let m = n + 300u64
+            for lo in n + 1..m + 1 { let _ = ix.intern(InternSubject.Member(blood_core.DefId { hi: 15u64, lo }))? }
+            flush_ordinals(mut ix, dir)?
+            assert ix_stage_names(dir)?.len() == 2
+            assert std.sys.Fs.read("${path}.tmp")? == b"foreign"
+            assert std.sys.Fs.stat(path)?.len > first
+            assert ix.flushed_len == m.to_u32()
+            let back = qi_open_interner(dir, ix.flushed_len, ix.digest)?
+            assert back.prefix == m.to_u32()
+            for lo in 1..m + 1 {
+                let s = InternSubject.Member(blood_core.DefId { hi: 15u64, lo })
+                assert back.resolve(lo.to_u32())? == .Some(s)
+                assert back.find(s)? == lo.to_u32()
+            }
+            back.close()
+            ix.close()
+        }
+    }
+}
+
+test "intern pages: a fresh stage whose second write fails leaves the published pack and a foreign temporary intact" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let n = 40u64 * 128u64 + 6u64
+            // The same subjects flushed once uncapped give the exact `lead` the capped stage writes first.
+            let model_dir = "/ixmodel"
+            std.sys.Fs.make_dir_all(model_dir)?
+            let model = OrdinalInterner {}
+            for lo in 1..n + 1 { let _ = model.intern(InternSubject.Member(blood_core.DefId { hi: 16u64, lo }))? }
+            flush_ordinals(mut model, model_dir)?
+            model.close()
+            let frame = std.sys.Fs.read(pack_path(model_dir, "intern", .None))?
+            let lead = INTERN_HEADER + 8u64 + std.bytes.load_u64_le(frame.view_of(), INTERN_HEADER)
+            assert lead < frame.len()
+
+            let dir = "/ixfail"
+            std.sys.Fs.make_dir_all(dir)?
+            let path = pack_path(dir, "intern", .None)
+            // A pack a stale generation published, and another writer's `${path}.tmp`.
+            std.sys.Fs.write(path, b"published")?
+            std.sys.Fs.write("${path}.tmp", b"foreign")?
+            let ix = OrdinalInterner {}
+            for lo in 1..n + 1 { let _ = ix.intern(InternSubject.Member(blood_core.DefId { hi: 16u64, lo }))? }
+            // Room for every file on disk plus `lead`, so `data` is the write that runs out of space.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: frame.len() + 9u64 + 7u64 + lead })
+            assert (try flush_ordinals(mut ix, dir)) is .Err(.Storage)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+            assert std.sys.Fs.read(path)? == b"published"
+            assert std.sys.Fs.read("${path}.tmp")? == b"foreign"
+            // The aborted stage removed its own temporary and nothing else.
+            let names = ix_stage_names(dir)?
+            assert names.len() == 2 && names[0] == "intern.pack" && names[1] == "intern.pack.tmp"
+            ix.close()
+        }
+    }
+}
+
+test "intern pages: a frame of more than FLUSH_BLOCKS pages reopens to every subject" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let dir = "/ixbig"
+            std.sys.Fs.make_dir_all(dir)?
+            let ix = OrdinalInterner {}
+            // 128 rows per page: two batches, both forked.
+            let n = (FLUSH_BLOCKS / 2 + 4) * 128u64
+            for lo in 1..n + 1 { let _ = ix.intern(InternSubject.Member(blood_core.DefId { hi: 14u64, lo }))? }
+            assert 2 * page_count(n.to_u32()) > FLUSH_BLOCKS
+            flush_ordinals(mut ix, dir)?
+            assert ix.flushed_len == n.to_u32()
+            let back = qi_open_interner(dir, ix.flushed_len, ix.digest)?
+            assert back.prefix == n.to_u32() && back.frames.len() == 1u64
+            for lo in 1..n + 1 {
+                let s = InternSubject.Member(blood_core.DefId { hi: 14u64, lo })
+                assert back.resolve(lo.to_u32())? == .Some(s)
+                assert back.find(s)? == lo.to_u32()
+            }
+            back.close()
+            ix.close()
+        }
+    }
+}
+
+test "u09: OrdinalInterner.close clears decoded caches while preserving suffix, metadata, and lazy remap" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir(il_tmp_root(), "b2_u09_ixclose")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let ix = OrdinalInterner {}
+        for lo in 1..65u64 { let _ = ix.intern(.Member(blood_core.DefId { hi: 71u64, lo }))? }
+        flush_ordinals(mut ix, root)?
+        let len = ix.flushed_len
+        let dig = ix.digest
+        ix.close()
+
+        let reopened = qi_open_interner(root, len, dig)?
+        defer reopened.close()
+        let first = InternSubject.Member(blood_core.DefId { hi: 71u64, lo: 1u64 })
+        assert reopened.resolve(1u32)? == .Some(first)
+        assert reopened.find(InternSubject.Member(blood_core.DefId { hi: 71u64, lo: 2u64 }))? == 2u32
+        let extra = InternSubject.Member(blood_core.DefId { hi: 71u64, lo: 99u64 })
+        let extra_ord = reopened.intern(extra)?
+        assert extra_ord == len + 1u32
+        assert reopened.hints.len() > 0u64 && reopened.values.len() > 0u64 && reopened.to_ord.len() > 0u64
+        assert reopened.member_ords.len() > 0u64 && reopened.from_ord.len() == 1u64
+
+        let saved_path = reopened.path.clone()
+        let saved_base_path = reopened.base_path.clone()
+        let saved_size = reopened.size
+        let saved_frames = reopened.frames.len()
+        reopened.close()
+
+        assert !pack_map_is_open(reopened.base_map) && !pack_map_is_open(reopened.tail_map)
+        assert reopened.hints.len() == 0u64 && reopened.values.len() == 0u64 && reopened.to_ord.len() == 0u64
+        assert reopened.member_ords.len() == 0u64 && reopened.member_writer == 0u64
+        assert reopened.from_ord.len() == 1u64 && reopened.hashes.len() == 1u64
+        assert reopened.prefix == len && reopened.digest == dig && reopened.flushed_len == len
+        assert reopened.path == saved_path && reopened.base_path == saved_base_path
+        assert reopened.size == saved_size && reopened.frames.len() == saved_frames
+
+        // Sealed entries remap lazily; unflushed suffix resolves via preserved `slots`/`from_ord`.
+        assert reopened.resolve(1u32)? == .Some(first)
+        assert reopened.find(first)? == 1u32
+        assert reopened.find(extra)? == extra_ord
+        assert reopened.resolve(extra_ord)? == .Some(extra)
+    }
+}
+
+test "u09: Writer.enqueue reuses one open frozen_map across multiple spliced blocks and closes on error" {
+    provide { std.os.Libc, std.sys.SystemFs, IlFsStore } {
+        let root = std.os.temp_dir(il_tmp_root(), "b2_u09_splice_map")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let dir = std.path.join(root, "cache")
+        std.sys.Fs.make_dir_all(dir)?
+        let id0 = blood_core.DefId { hi: 72u64, lo: 1u64 }
+        let req = QueryRequest { cache_dir: dir.clone(), ..image_request(id0, .Link) }
+        let pin = log_pin()?
+        let ids: Vec<blood_core.DefId> = [
+            blood_core.DefId { hi: 72u64, lo: 1u64 },
+            blood_core.DefId { hi: 72u64, lo: 40u64 },
+            blood_core.DefId { hi: 72u64, lo: 80u64 }
+        ]
+        let base_cache = engine_fresh(pin, req.clone())
+        defer base_cache.close()
+        let base_wave = Wave { domains: req.domains, parameters: Map.new() }
+        for lo in 1..85u64 {
+            let _ = base_cache.ordinals.task(member_product(blood_core.DefId { hi: 72u64, lo }, .Link))?
+        }
+        for i in 0..ids.len() {
+            let prod = member_product(ids[i], .Link)
+            let probe = blood_core.Probe { product: prod, domain: req.domains.link }
+            let bytes = std.rand.stream_bytes(500u64 + i, WIDE_BLOCK)
+            let out = blood_core.Output { facet: .LinkInputs, answer: .Ready(bytes.clone()) }
+            let task = base_cache.ordinals.task(prod)?
+            let facet = stage_blob(mut base_cache, prod, out.clone(), blood_core.projection(out.clone()), .None)?
+            base_wave.computed.insert(prod, [out])
+            replace_memo(mut base_cache, task, .Some(Memo { probe, operands: [bytes], reads: [], peers: [], outputs: [facet] }))?
+        }
+        engine_install(mut base_cache, req.clone(), pin.fence, mut base_wave)
+        assert base_cache.stats.install_failures == 0u64
+        base_cache.close()
+
+        // Edit all 3 wide links (3 bodies + 3 leaf pages = 6 spliced blocks).
+        let edit_cache = open_cache(pin, req.clone())?
+        defer edit_cache.close()
+        let edit_wave = Wave { domains: req.domains, parameters: Map.new() }
+        let want: Vec<Vec<u8>> = []
+        for i in 0..ids.len() {
+            let prod = member_product(ids[i], .Link)
+            let probe = blood_core.Probe { product: prod, domain: req.domains.link }
+            let bytes = std.rand.stream_bytes(500u64 + i, WIDE_BLOCK)
+            bytes.insert_copy(301u64, (i + 1u64).to_u8())?
+            bytes.insert_copy(9001u64, (i + 7u64).to_u8())?
+            want.push(bytes.clone())
+            let out = blood_core.Output { facet: .LinkInputs, answer: .Ready(bytes.clone()) }
+            let task = edit_cache.ordinals.task(prod)?
+            let facet = stage_blob(mut edit_cache, prod, out.clone(), blood_core.projection(out.clone()), .None)?
+            edit_wave.computed.insert(prod, [out])
+            replace_memo(mut edit_cache, task, .Some(Memo { probe, operands: [bytes], reads: [], peers: [], outputs: [facet] }))?
+        }
+        // Close the maps populated by `replace_memo` so `install_log` counts only its own
+        // `memo.pack` opens: 1 for `check_image_with` + 1 reused by `w.frozen_map` across all 6 splices.
+        edit_cache.close()
+        let moved: Vec<Relocation> = []
+        IlFsGate.reset(false)
+        provide { IlCountFs } { install_log(mut edit_cache, req.clone(), pin.fence, mut edit_wave, mut moved)? }
+        let ic = IlFsGate.snapshot()
+        assert edit_cache.stats.work.staged_splices == 6u64
+        assert ic.memo_ro_opens == 2u64
+        edit_cache.close()
+
+        let reader = open_cache(pin, req.clone())?
+        defer reader.close()
+        for i in 0..ids.len() {
+            let prod = member_product(ids[i], .Link)
+            let probe = blood_core.Probe { product: prod, domain: req.domains.link }
+            let kept = read_memo(mut reader, probe)? ?? fail NotFound {}
+            assert kept.operands == [want[i].clone()]
+            let expected = blood_core.Output { facet: .LinkInputs, answer: .Ready(want[i].clone()) }
+            assert read_blob(mut reader, output_key(prod, .LinkInputs), kept.outputs[0].blob)? == expected
+        }
+
+        // `write_run` closes `w.frozen_map` on error via `defer`.
+        let img = reader.image ?? fail NotFound {}
+        let anchor = reader.graph.runs[0].blocks[0].span
+        let err_w = Writer {
+            selection: true, kind: .Append, slot: img.slot, dir: dir.clone(),
+            frozen: .Some(img), frozen_dir: dir.clone(), origin: 100u64, end: 0u64
+        }
+        let _ = err_w.read_frozen(anchor)?
+        assert pack_map_is_mapped(err_w.frozen_map)
+        let err_fd = std.sys.Fs.open(std.path.join(root, "err.tmp"), .Truncate)?
+        defer std.sys.close_quiet(move err_fd)
+        err_w.queue.push(PendingBlock { raw: [1u8, 2u8, 3u8, 4u8] })
+        let err_cache = engine_fresh(pin, req)
+        let err_moved: Vec<Relocation> = []
+        assert (try write_run(err_fd, mut err_w, mut err_cache, mut err_moved)) is .Err(.Exhausted)
+        assert !pack_map_is_open(err_w.frozen_map)
+    }
+}
+
+/// A key that ties every other one in its first 16 packed bytes and runs past them.
+priv fn il_canon_long(i: u64) -> InternSubject {
+    let owner = blood_core.DefId { hi: 0xffff_ffff_ffff_fff0u64, lo: 0xffff_ffff_ffff_fff1u64 }
+    InternSubject.Specialized { subject: .Member(owner), spec: blood_core.ContentDigest { a: 0xfedc_ba98_7654_3210u64, b: 0x0123u64, c: (i * 2654435761u64) % 4099u64, d: i } }
+}
+
+/// 5500 subjects interned out of order: 2200 that name no task, 1100 library observations, and
+/// 2200 output and input observations, each output naming a task of this wave.
+priv fn il_canon_interner() -> OrdinalInterner needs { std.sys.Fs } fails { CacheFault } {
+    let ix = OrdinalInterner {}
+    for i in 0..1100u64 {
+        let j = (i * 389u64) % 1100u64
+        let task = ix.intern(.Member(blood_core.DefId { hi: 3u64, lo: j }))?
+        let _ = ix.intern(il_canon_long(j))?
+        let _ = ix.intern(.Observation { node: .Library(il_spec(j)), foreign: j % 2u64 == 0u64 })?
+        let seen = if j % 3u64 == 0u64 { blood_core.Presence.Present(il_spec(j)) } else { blood_core.Presence.Absent }
+        let facet = if j % 2u64 == 0u64 { blood_core.Facet.Signature } else { blood_core.Facet.Body }
+        let word = ((task.to_u64() << 4) | 3u64).to_u32()
+        let _ = ix.intern(.Observation { node: .Output { task: word, facet, seen }, foreign: false })?
+        let input = blood_core.InputKey { subject: .Member(blood_core.DefId { hi: 5u64, lo: j }), kind: .Form }
+        let _ = ix.intern(.Observation { node: .Input(input), foreign: j % 5u64 == 0u64 })?
+    }
+    ix
+}
+
+/// The sample sort across a wide pool (`intern_sort_run`) renumbers exactly as one thread does:
+/// keys tied in their first 16 bytes, keys past 16 bytes, and outputs renamed after their tasks.
+test "canonicalize renumbers every run the same at one and eight workers" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let one = il_canon_interner()?
+            let wide = il_canon_interner()?
+            assert one.from_ord == wide.from_ord
+            let before = one.from_ord.clone()
+            let (base1, remap1) = one.canonicalize(1u64)
+            let (base8, remap8) = wide.canonicalize(8u64)
+            assert base1 == base8 && remap1.len() == 5500u64 && remap1 == remap8
+            assert one.from_ord == wide.from_ord && one.hashes == wide.hashes && one.slots == wide.slots
+            assert one.slots.len() == 0u64
+            // Each original subject sits at its remapped ordinal, with output task words renamed.
+            for i in 0..before.len() {
+                let want = remap_subject(before[i], base1, remap1.view_of())
+                assert one.from_ord[remap1[i].to_u64() - 1u64] == want
+            }
+            // Runs in class order, each in the packed order of its bytes.
+            for j in 1..one.from_ord.len() {
+                let a = one.from_ord[j - 1]
+                let b = one.from_ord[j]
+                let ca = intern_class(a)
+                let cb = intern_class(b)
+                assert ca < cb || (ca == cb && std.bytes.cmp(blood_core.packed(a).view_of(), blood_core.packed(b).view_of()) is .Less)
+            }
+            for j in 0..one.from_ord.len() {
+                let s = one.from_ord[j]
+                let got1 = one.intern(s)?
+                let got8 = wide.intern(s)?
+                assert got1 == (j + 1u64).to_u32() && got8 == got1
+            }
+            il_assert_slot_invariant(one)
+            il_assert_slot_invariant(wide)
+        }
+    }
+}
+
+/// A seeded prefix (`seed_base > prefix`) crossing a parallel chunk boundary stays untouched while
+/// the suffix remaps and gathers identically at one and eight workers.
+test "canonicalize preserves seeded prefix across parallel chunk boundaries" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let one = il_canon_interner()?
+            let wide = il_canon_interner()?
+            // 1503 straddles chunk 2 at 8 workers (1376..2064) and lands directly on the Output
+            // observation of iteration 300 (which names kept task 1501 <= 1503).
+            let keep: u64 = 1503u64
+            one.seed_base = keep.to_u32()
+            wide.seed_base = keep.to_u32()
+            let before = one.from_ord.clone()
+            let (base1, remap1) = one.canonicalize(1u64)
+            let (base8, remap8) = wide.canonicalize(8u64)
+            assert base1 == keep.to_u32() && base8 == keep.to_u32()
+            assert remap1.len() == 3997u64 && remap1 == remap8
+            assert one.from_ord == wide.from_ord && one.hashes == wide.hashes && one.slots.len() == 0u64 && wide.slots.len() == 0u64
+            for i in 0..keep { assert one.from_ord[i] == before[i] }
+            for j in 0..one.from_ord.len() {
+                let s = one.from_ord[j]
+                assert one.find(s)? == (j + 1u64).to_u32() && wide.find(s)? == (j + 1u64).to_u32()
+            }
+            il_assert_slot_invariant(one)
+            il_assert_slot_invariant(wide)
+        }
+    }
+}
+
+priv fn il_assert_slot_invariant(ix: OrdinalInterner) {
+    assert ix.slots.len() >= 16u64
+    assert (ix.slots.len() & (ix.slots.len() - 1u64)) == 0u64
+    assert ix.hashes.len() == ix.from_ord.len()
+    assert ix.from_ord.len() <= (ix.slots.len() / 4u64) * 3u64
+}
+
+priv fn il_coalesced_subject(tag: u64, i: u64) -> InternSubject {
+    InternSubject.Bucket(il_spec(tag * 10_000u64 + i + 1u64))
+}
+
+priv fn il_build_interner(tag: u64, n: u64) -> (OrdinalInterner, Vec<InternSubject>) needs { std.sys.Fs } fails { CacheFault } {
+    let ix = OrdinalInterner {}
+    let subjects: Vec<InternSubject> = Vec.with_capacity(n)
+    for i in 0..n {
+        let s = il_coalesced_subject(tag, i)
+        assert ix.intern(s)? == (i + 1u64).to_u32()
+        subjects.push(s)
+    }
+    (ix, subjects)
+}
+
+test "coalesced empty slots: lookup, find, and intern stay consistent across sizes" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let sizes: Vec<u64> = [0u64, 1u64, 12u64, 15u64, 16u64, 17u64, 40u64]
+            for si in 0..sizes.len() {
+                let n = sizes[si]
+                let tag = 700u64 + si
+                let (src, subjects) = il_build_interner(tag, n)?
+                let fresh = il_coalesced_subject(tag, n + 100u64)
+                let absent = il_coalesced_subject(tag, n + 200u64)
+
+                // Path A: find/lookup first on a coalesced interner whose `slots` starts empty.
+                let ca = src.coalesced(.None)?
+                assert ca.from_ord.len() == n && ca.slots.len() == 0u64
+                for i in 0..n {
+                    let want = (i + 1u64).to_u32()
+                    let s = subjects[i]
+                    assert ca.find(s)? == want
+                    assert ca.lookup(s, std.Hash.hash(s))? == want
+                }
+                if n > 0u64 { il_assert_slot_invariant(ca) }
+                for i in 0..n {
+                    assert ca.intern(subjects[i])? == (i + 1u64).to_u32()
+                }
+                assert ca.from_ord.len() == n
+                assert ca.find(absent)? == 0u32
+                assert ca.intern(fresh)? == (n + 1u64).to_u32()
+                assert ca.from_ord.len() == n + 1u64
+                il_assert_slot_invariant(ca)
+                for i in 0..n { assert ca.find(subjects[i])? == (i + 1u64).to_u32() }
+                assert ca.find(fresh)? == (n + 1u64).to_u32()
+
+                // Path B: intern existing subjects first (before any find/lookup).
+                let cb = src.coalesced(.None)?
+                assert cb.slots.len() == 0u64
+                for i in 0..n {
+                    assert cb.intern(subjects[i])? == (i + 1u64).to_u32()
+                }
+                assert cb.from_ord.len() == n
+                assert cb.intern(fresh)? == (n + 1u64).to_u32()
+                assert cb.from_ord.len() == n + 1u64
+                il_assert_slot_invariant(cb)
+                for i in 0..n { assert cb.lookup(subjects[i], std.Hash.hash(subjects[i]))? == (i + 1u64).to_u32() }
+                assert cb.find(fresh)? == (n + 1u64).to_u32()
+
+                // Path C: intern a brand-new subject first on a coalesced interner.
+                let cc = src.coalesced(.None)?
+                assert cc.slots.len() == 0u64
+                assert cc.intern(fresh)? == (n + 1u64).to_u32()
+                assert cc.from_ord.len() == n + 1u64
+                il_assert_slot_invariant(cc)
+                for i in 0..n { assert cc.intern(subjects[i])? == (i + 1u64).to_u32() }
+                assert cc.from_ord.len() == n + 1u64
+            }
+
+            // Flushed base frame + suffix: both full rebase (.None) and tail fold (.Some(.Main)).
+            std.sys.Fs.make_dir_all("/coal")?
+            let (flushed, base_subjects) = il_build_interner(720u64, 18u64)?
+            flush_ordinals(mut flushed, "/coal")?
+            defer flushed.close()
+            let tail_subjects: Vec<InternSubject> = []
+            for i in 0..17u64 {
+                let s = il_coalesced_subject(721u64, i)
+                assert flushed.intern(s)? == (19u64 + i).to_u32()
+                tail_subjects.push(s)
+            }
+            let full = flushed.coalesced(.None)?
+            assert full.prefix == 0u32 && full.from_ord.len() == 35u64 && full.slots.len() == 0u64
+            for i in 0..18u64 { assert full.find(base_subjects[i])? == (i + 1u64).to_u32() }
+            for i in 0..17u64 { assert full.intern(tail_subjects[i])? == (19u64 + i).to_u32() }
+            assert full.from_ord.len() == 35u64
+            il_assert_slot_invariant(full)
+
+            let tailed = flushed.coalesced(.Some(.Main))?
+            assert tailed.prefix == 18u32 && tailed.from_ord.len() == 17u64 && tailed.slots.len() == 0u64
+            for i in 0..17u64 { assert tailed.find(tail_subjects[i])? == (19u64 + i).to_u32() }
+            let extra = il_coalesced_subject(721u64, 99u64)
+            assert tailed.intern(extra)? == 36u32
+            il_assert_slot_invariant(tailed)
+
+            // Literal `OrdinalInterner { from_ord }` arrives with both `hashes` and `slots` empty.
+            let rows: Vec<InternSubject> = [il_coalesced_subject(730u64, i) for i in 0..20u64]
+            let lit = OrdinalInterner { from_ord: rows.clone() }
+            for i in 0..20u64 { assert lit.find(rows[i])? == (i + 1u64).to_u32() }
+            assert lit.intern(rows[0])? == 1u32
+            let lit_new = il_coalesced_subject(730u64, 200u64)
+            assert lit.intern(lit_new)? == 21u32
+            il_assert_slot_invariant(lit)
+
+            // `trim_observations` drops stale `slots` when trailing observations are removed or shifted.
+            let trimmed = OrdinalInterner {}
+            let anchor = il_coalesced_subject(740u64, 0u64)
+            let dead_obs = InternSubject.Observation { node: .Input(blood_core.InputKey { subject: .Member(blood_core.DefId { hi: 74u64, lo: 1u64 }), kind: .Form }), foreign: false }
+            let live_obs = InternSubject.Observation { node: .Input(blood_core.InputKey { subject: .Member(blood_core.DefId { hi: 74u64, lo: 2u64 }), kind: .Form }), foreign: false }
+            assert trimmed.intern(anchor)? == 1u32
+            assert trimmed.intern(dead_obs)? == 2u32
+            assert trimmed.intern(live_obs)? == 3u32
+            let live = Set.new<u32>()
+            let _ = live.insert(3u32)
+            let moved = Map.new<u32, u32>()
+            trimmed.trim_observations(live, mut moved)
+            assert trimmed.from_ord.len() == 2u64 && trimmed.slots.len() == 0u64
+            assert moved.get_cloned(3u32) == .Some(2u32)
+            assert trimmed.find(anchor)? == 1u32
+            assert trimmed.find(dead_obs)? == 0u32
+            assert trimmed.find(live_obs)? == 2u32
+            assert trimmed.intern(dead_obs)? == 3u32
+            il_assert_slot_invariant(trimmed)
+
+            // `reserve` on an empty interner keeps `slots` non-empty while `from_ord` is empty;
+            // the first `intern` must still probe into the right bucket.
+            let reserved = OrdinalInterner {}
+            reserved.reserve(16u64)
+            assert reserved.from_ord.len() == 0u64 && reserved.slots.len() == 32u64
+            let r0 = il_coalesced_subject(750u64, 0u64)
+            assert reserved.intern(r0)? == 1u32
+            assert reserved.find(r0)? == 1u32
+            assert reserved.intern(r0)? == 1u32
+            assert reserved.from_ord.len() == 1u64
+        }
+    }
+}
+
+test "coalesced empty slots: append_subject with 16+ entries grows slots without spinning" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let sizes: Vec<u64> = [0u64, 1u64, 12u64, 15u64, 16u64, 17u64, 40u64]
+            for si in 0..sizes.len() {
+                let n = sizes[si]
+                let tag = 760u64 + si
+                let (src, subjects) = il_build_interner(tag, n)?
+                let fresh = il_coalesced_subject(tag, n + 100u64)
+                let absent = il_coalesced_subject(tag, n + 200u64)
+
+                let c = src.coalesced(.None)?
+                assert c.slots.len() == 0u64
+                c.append_subject(fresh, std.Hash.hash(fresh))
+                assert c.from_ord.len() == n + 1u64
+                il_assert_slot_invariant(c)
+                for i in 0..n {
+                    let s = subjects[i]
+                    assert c.find(s)? == (i + 1u64).to_u32()
+                    assert c.lookup(s, std.Hash.hash(s))? == (i + 1u64).to_u32()
+                }
+                assert c.find(fresh)? == (n + 1u64).to_u32()
+                assert c.find(absent)? == 0u32
+            }
+
+            // `rehash_slots` with an undersized width still picks a safe power-of-two capacity.
+            let (under_src, under_subjects) = il_build_interner(770u64, 16u64)?
+            let under = under_src.coalesced(.None)?
+            under.rehash_slots(16u64)
+            il_assert_slot_invariant(under)
+            for i in 0..16u64 { assert under.find(under_subjects[i])? == (i + 1u64).to_u32() }
+
+            // `reserve` on a coalesced interner with empty `slots` rebuilds cleanly.
+            let res = under_src.coalesced(.None)?
+            res.reserve(10u64)
+            assert res.slots.len() == 64u64
+            il_assert_slot_invariant(res)
+            for i in 0..16u64 { assert res.find(under_subjects[i])? == (i + 1u64).to_u32() }
+
+            // Literal `from_ord` with empty `hashes` and `slots` via `append_subject` directly.
+            let rows: Vec<InternSubject> = [il_coalesced_subject(780u64, i) for i in 0..20u64]
+            let lit = OrdinalInterner { from_ord: rows.clone() }
+            let extra = il_coalesced_subject(780u64, 99u64)
+            lit.append_subject(extra, std.Hash.hash(extra))
+            assert lit.from_ord.len() == 21u64
+            il_assert_slot_invariant(lit)
+            for i in 0..20u64 { assert lit.find(rows[i])? == (i + 1u64).to_u32() }
+            assert lit.find(extra)? == 21u32
+        }
+    }
+}
+
+priv fn il_count_nonzero(slots: [u64]) -> u64 {
+    let n = 0u64
+    for i in 0..slots.len() {
+        if slots[i] != 0u64 { n += 1u64 }
+    }
+    n
+}
+
+priv fn il_obs_input(tag: u64, lo: u64, foreign: bool) -> InternSubject {
+    InternSubject.Observation {
+        node: .Input(blood_core.InputKey { subject: .Member(blood_core.DefId { hi: tag, lo }), kind: .Form }),
+        foreign
+    }
+}
+
+test "obs_unindexed: fresh observations skip slots and flush across read and write paths" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let ix = OrdinalInterner {}
+            ix.obs_unindexed = true
+            intern_reserve_with_slots(mut ix, 64u64, 0u64)
+            assert ix.slots.len() == 0u64 && ix.indexed_count == 0u64
+
+            let obs: Vec<InternSubject> = Vec.with_capacity(20u64)
+            for i in 0..20u64 {
+                let s = il_obs_input(810u64, i + 1u64, i % 2u64 == 0u64)
+                assert intern_push_fresh_observation(mut ix, s) == (i + 1u64).to_u32()
+                obs.push(s)
+            }
+            assert ix.slots.len() == 0u64 && ix.indexed_count == 0u64 && ix.hashes.len() == 20u64
+            for i in 0..20u64 {
+                assert ix.hashes[i] == 0u64 && ix.resolve((i + 1u64).to_u32())? == .Some(obs[i])
+            }
+
+            // Non-observation inserts size `slots` and `indexed_count` solely by indexed entries.
+            for i in 0..12u64 {
+                assert ix.intern(il_coalesced_subject(810u64, i))? == (21u64 + i).to_u32()
+            }
+            assert ix.obs_unindexed && ix.slots.len() == 16u64 && ix.indexed_count == 12u64 && il_count_nonzero(ix.slots.view_of()) == 12u64
+            for i in 0..12u64 {
+                assert ix.find(il_coalesced_subject(810u64, i))? == (21u64 + i).to_u32()
+            }
+            assert ix.obs_unindexed && ix.hashes[0] == 0u64
+
+            assert ix.intern(il_coalesced_subject(810u64, 12u64))? == 33u32
+            assert ix.obs_unindexed && ix.slots.len() == 32u64 && ix.indexed_count == 13u64 && il_count_nonzero(ix.slots.view_of()) == 13u64
+
+            let extra = il_coalesced_subject(810u64, 13u64)
+            ix.append_subject(extra, std.Hash.hash(extra))
+            assert ix.obs_unindexed && ix.indexed_count == 14u64 && il_count_nonzero(ix.slots.view_of()) == 14u64
+
+            intern_reserve_with_slots(mut ix, 100u64, 4u64)
+            assert ix.slots.len() == 32u64 && ix.indexed_count == 14u64
+
+            // `find` on an observation flushes deferred hashes and rebuilds `slots` with all entries.
+            assert ix.find(obs[7])? == 8u32
+            assert !ix.obs_unindexed && ix.from_ord.len() == 34u64 && ix.indexed_count == 34u64 && il_count_nonzero(ix.slots.view_of()) == 34u64
+            il_assert_slot_invariant(ix)
+            for i in 0..34u64 { assert ix.hashes[i] == std.Hash.hash(ix.from_ord[i]) }
+            assert ix.find(il_obs_input(810u64, 999u64, false))? == 0u32
+
+            let anchor = il_coalesced_subject(811u64, 0u64)
+            let o0 = il_obs_input(811u64, 1u64, false)
+            let o1 = il_obs_input(811u64, 2u64, true)
+
+            // `lookup` on an observation flushes and finds it.
+            let ix2 = OrdinalInterner {}
+            ix2.obs_unindexed = true
+            assert ix2.intern(anchor)? == 1u32
+            assert intern_push_fresh_observation(mut ix2, o0) == 2u32
+            assert intern_push_fresh_observation(mut ix2, o1) == 3u32
+            assert ix2.lookup(o1, std.Hash.hash(o1))? == 3u32 && !ix2.obs_unindexed && ix2.indexed_count == 3u64
+            il_assert_slot_invariant(ix2)
+
+            // `intern` on an observation flushes and deduplicates.
+            let ix3 = OrdinalInterner {}
+            ix3.obs_unindexed = true
+            assert intern_push_fresh_observation(mut ix3, o0) == 1u32
+            assert ix3.intern(o0)? == 1u32 && !ix3.obs_unindexed && ix3.from_ord.len() == 1u64 && ix3.indexed_count == 1u64
+
+            // `coalesced` and `trim_observations` flush before copying or truncating.
+            let ix4 = OrdinalInterner {}
+            ix4.obs_unindexed = true
+            assert ix4.intern(anchor)? == 1u32
+            assert intern_push_fresh_observation(mut ix4, o0) == 2u32
+            assert intern_push_fresh_observation(mut ix4, o1) == 3u32
+            let coal = ix4.coalesced(.None)?
+            assert !ix4.obs_unindexed && coal.from_ord.len() == 3u64 && coal.indexed_count == 0u64
+            for i in 0..3u64 { assert coal.hashes[i] == std.Hash.hash(coal.from_ord[i]) }
+            assert coal.find(o1)? == 3u32 && coal.indexed_count == 3u64
+
+            let ix5 = OrdinalInterner {}
+            ix5.obs_unindexed = true
+            assert ix5.intern(anchor)? == 1u32
+            assert intern_push_fresh_observation(mut ix5, o0) == 2u32
+            assert intern_push_fresh_observation(mut ix5, o1) == 3u32
+            let live = Set.new<u32>()
+            let _ = live.insert(3u32)
+            let moved = Map.new<u32, u32>()
+            ix5.trim_observations(live, mut moved)
+            assert !ix5.obs_unindexed && ix5.from_ord.len() == 2u64 && ix5.slots.len() == 0u64 && ix5.indexed_count == 0u64
+            assert moved.get_cloned(3u32) == .Some(2u32) && ix5.find(o1)? == 2u32 && ix5.find(o0)? == 0u32 && ix5.indexed_count == 2u64
+
+            // `canonicalize` matches indexed baseline and resets `obs_unindexed` and `indexed_count`,
+            // including on the early return when `skip >= from_ord.len()`.
+            let ix6 = OrdinalInterner {}
+            ix6.obs_unindexed = true
+            let ref6 = OrdinalInterner {}
+            for i in 0..4u64 {
+                let s = il_coalesced_subject(812u64, 3u64 - i)
+                assert ix6.intern(s)? == ref6.intern(s)?
+            }
+            for i in 0..6u64 {
+                let s = il_obs_input(812u64, 10u64 - i, i % 2u64 == 0u64)
+                assert intern_push_fresh_observation(mut ix6, s) == ref6.intern(s)?
+            }
+            let (b6, r6) = ix6.canonicalize(1u64)
+            let (br6, rr6) = ref6.canonicalize(1u64)
+            assert b6 == br6 && r6 == rr6 && ix6.from_ord == ref6.from_ord && ix6.hashes == ref6.hashes
+            assert !ix6.obs_unindexed && ix6.slots.len() == 0u64 && ix6.indexed_count == 0u64
+            for i in 0..ix6.from_ord.len() { assert ix6.find(ix6.from_ord[i])? == (i + 1u64).to_u32() }
+            assert ix6.indexed_count == ix6.from_ord.len()
+
+            let ix7 = OrdinalInterner {}
+            ix7.obs_unindexed = true
+            assert intern_push_fresh_observation(mut ix7, o0) == 1u32
+            assert intern_push_fresh_observation(mut ix7, o1) == 2u32
+            ix7.seed_base = 2u32
+            let (b7, r7) = ix7.canonicalize(1u64)
+            assert b7 == 2u32 && r7.len() == 0u64 && !ix7.obs_unindexed && ix7.slots.len() == 0u64 && ix7.indexed_count == 0u64
+            assert ix7.hashes[0] == std.Hash.hash(o0) && ix7.hashes[1] == std.Hash.hash(o1)
+
+            // Direct `staged` (by view) hashes unindexed observations identically; `flush` clears the flag.
+            std.sys.Fs.make_dir_all("/obs-staged")?
+            std.sys.Fs.make_dir_all("/obs-flushed")?
+            std.sys.Fs.make_dir_all("/obs-ref")?
+            let ix8 = OrdinalInterner {}
+            ix8.obs_unindexed = true
+            let ref8 = OrdinalInterner {}
+            for i in 0..2u64 {
+                let s = il_coalesced_subject(813u64, i)
+                assert ix8.intern(s)? == ref8.intern(s)?
+            }
+            for i in 0..4u64 {
+                let s = il_obs_input(813u64, i + 1u64, i % 2u64 == 1u64)
+                assert intern_push_fresh_observation(mut ix8, s) == ref8.intern(s)?
+            }
+            let st8 = ix8.staged("/obs-staged", .None, .None, .None)?
+            defer st8.close()
+            let st8_ref = ref8.staged("/obs-ref", .None, .None, .None)?
+            defer st8_ref.close()
+            assert ix8.obs_unindexed && !st8.obs_unindexed && st8.indexed_count == 0u64 && st8.digest == st8_ref.digest
+            for i in 0..ix8.from_ord.len() { assert st8.find(ix8.from_ord[i])? == (i + 1u64).to_u32() }
+            flush_ordinals(mut ix8, "/obs-flushed")?
+            defer ix8.close()
+            assert !ix8.obs_unindexed && ix8.indexed_count == 0u64 && ix8.digest == st8.digest
+
+            // Literal `from_ord` with empty `hashes`, `MAX_ORDINAL` cap, and `rehash_slots` with a
+            // pre-existing indexed observation all preserve invariants.
+            let lit = OrdinalInterner { from_ord: [anchor] }
+            lit.obs_unindexed = true
+            assert intern_push_fresh_observation(mut lit, o0) == 2u32 && lit.hashes.len() == 2u64
+            assert lit.hashes[0] == std.Hash.hash(anchor) && lit.hashes[1] == 0u64
+
+            let full = OrdinalInterner { prefix: MAX_ORDINAL }
+            full.obs_unindexed = true
+            assert intern_push_fresh_observation(mut full, o0) == 0u32 && full.from_ord.len() == 0u64
+
+            let ix9 = OrdinalInterner {}
+            assert ix9.intern(anchor)? == 1u32 && ix9.intern(o0)? == 2u32 && ix9.indexed_count == 2u64
+            ix9.obs_unindexed = true
+            assert intern_push_fresh_observation(mut ix9, o1) == 3u32
+            ix9.rehash_slots(32u64)
+            assert ix9.obs_unindexed && ix9.indexed_count == 1u64 && il_count_nonzero(ix9.slots.view_of()) == 1u64
+            assert ix9.find(anchor)? == 1u32 && ix9.obs_unindexed
+            assert ix9.find(o0)? == 2u32 && ix9.find(o1)? == 3u32 && !ix9.obs_unindexed && ix9.indexed_count == 3u64
+        }
+    }
+}
+
+priv fn il_assert_packs_parity(
+    seal: QueryIndex, root: str, expect_ok: bool, std_proof_dir: Option<str> = .None,
+) needs { std.sys.Fs } {
+    let opened = try seal.open_packs(root, std_proof_dir)
+    let verified = try seal.verify_packs(root, std_proof_dir)
+    match (opened, verified) {
+        (.Ok((_, ix)), .Ok(())) => {
+            ix.close()
+            assert expect_ok
+        }
+        (.Err(eo), .Err(ev)) => {
+            assert !expect_ok && eo == ev
+        }
+        (.Ok((_, ix)), .Err(_)) => {
+            ix.close()
+            assert false
+        }
+        (.Err(_), .Ok(())) => {
+            assert false
+        }
+    }
+}
+
+priv fn il_assert_packs_reject_and_repeat_false(seal: QueryIndex, pin: CacheStamp, req: QueryRequest) needs { std.sys.Fs } {
+    il_assert_packs_parity(seal, req.cache_dir, false, request_std_proof_dir(req))
+    assert !repeat_check(pin, req.clone())
+}
+
+priv fn il_check_file_flip_and_resize(
+    seal: QueryIndex, pin: CacheStamp, req: QueryRequest,
+    dir: str, name: str, flip_at: u64, check_trailing: bool
+) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno, CacheFault } {
+    let path = std.path.join(dir, name)
+    let orig = std.sys.Fs.read(path)?
+    il_flip_preserving_mtime(dir, name, flip_at)?
+    il_assert_packs_reject_and_repeat_false(seal, pin, req.clone())
+    il_flip_preserving_mtime(dir, name, flip_at)?
+
+    std.sys.Fs.write_atomic(path, orig.view_of()[0..orig.len() - 1u64])?
+    il_assert_packs_reject_and_repeat_false(seal, pin, req.clone())
+
+    if check_trailing {
+        let longer = orig.clone()
+        longer.push(0x5au8)
+        std.sys.Fs.write_atomic(path, longer.view_of())?
+        il_assert_packs_reject_and_repeat_false(seal, pin, req.clone())
+    }
+
+    std.sys.Fs.remove(path)?
+    il_assert_packs_reject_and_repeat_false(seal, pin, req.clone())
+
+    std.sys.Fs.write_atomic(path, orig.view_of())?
+    il_assert_packs_parity(seal, req.cache_dir, true, request_std_proof_dir(req))
+}
+
+test "intern lazy: verify_packs and repeat_check avoid duplicate base opens and match open_packs on valid and corrupt packs" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Process.Test, IlFsStore } {
+        let root = std.os.temp_dir(il_tmp_root(), "b2_il_vp")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+
+        let pin = log_pin()?
+
+        // 1. Standalone base + tail (`memo.pack`, `intern.pack`, `memo.a`, `intern.a`).
+        let dir = std.path.join(root, "standalone")
+        std.sys.Fs.make_dir_all(dir)?
+        let req = QueryRequest { cache_dir: dir.clone(), checkout: .Some(blood_core.input_digest(b"vp-s")), ..cutoff_request() }
+        let w = engine_fresh(pin, req.clone())
+        defer w.close()
+        let wave = Wave { domains: req.domains, parameters: Map.new() }
+        let p0 = member_product(blood_core.DefId { hi: 91u64, lo: 1u64 }, .Check)
+        let big = blood_core.Output { facet: .DevInput, answer: .Ready(std.rand.stream_bytes(101u64, 32_768u64)) }
+        let t0 = w.ordinals.task(p0)?
+        let f0 = stage_blob(mut w, p0, big.clone(), blood_core.projection(big), .None)?
+        replace_memo(mut w, t0, .Some(Memo { probe: blood_core.Probe { product: p0, domain: req.domains.check }, reads: [], peers: [], outputs: [f0] }))?
+        wave.computed.insert(p0, [big])
+        engine_install(mut w, req.clone(), pin.fence, mut wave)
+        assert w.stats.install_failures == 0u64
+
+        let p1 = member_product(blood_core.DefId { hi: 91u64, lo: 2u64 }, .Check)
+        let small = log_output(12u64)
+        let t1 = w.ordinals.task(p1)?
+        let f1 = stage_blob(mut w, p1, small.clone(), blood_core.projection(small), .None)?
+        replace_memo(mut w, t1, .Some(Memo { probe: blood_core.Probe { product: p1, domain: req.domains.check }, reads: [], peers: [], outputs: [f1] }))?
+        wave.computed.insert(p1, [small])
+        engine_install(mut w, req.clone(), pin.fence, mut wave)
+        assert w.stats.install_failures == 0u64
+        w.close()
+
+        let seal = read_seal(dir)?
+        assert seal.image.tail is .Some(.Main)
+        il_assert_packs_parity(seal, dir, true)
+        IlFsGate.reset(true)
+        assert (provide { IlCountFs } { repeat_check(pin, req.clone()) })
+        let sc = IlFsGate.snapshot()
+        assert sc.writes == 0u64 && sc.intern_ro_opens == 1u64 && sc.memo_ro_opens == 1u64 && sc.tail_ro_opens == 1u64
+
+        // `ENOSYS` `read_at` fallback in `verify_pack_span` and `read_frames` also succeeds read-only.
+        IlFsGate.reset(true)
+        IlFsGate.set_deny_mmap(true)
+        assert (provide { IlCountFs } { repeat_check(pin, req.clone()) })
+        assert IlFsGate.snapshot().writes == 0u64
+
+        // Standalone corruption: header, format, directory, truncation, trailing byte, missing.
+        il_flip_preserving_mtime(dir, "intern.pack", 0u64)?
+        il_assert_packs_reject_and_repeat_false(seal, pin, req.clone())
+        il_flip_preserving_mtime(dir, "intern.pack", 0u64)?
+        il_flip_preserving_mtime(dir, "intern.pack", 8u64)?
+        il_assert_packs_reject_and_repeat_false(seal, pin, req.clone())
+        il_flip_preserving_mtime(dir, "intern.pack", 8u64)?
+        il_check_file_flip_and_resize(seal, pin, req.clone(), dir, "intern.pack", INTERN_HEADER + 8u64, true)?
+        il_check_file_flip_and_resize(seal, pin, req.clone(), dir, "intern.a", INTERN_HEADER + 8u64, false)?
+        il_check_file_flip_and_resize(seal, pin, req.clone(), dir, "memo.pack", seal.image.base_root.at, true)?
+        il_check_file_flip_and_resize(seal, pin, req.clone(), dir, "memo.a", seal.image.root.at - seal.image.base, false)?
+
+        // Short header truncation (< INTERN_HEADER) on `intern.pack` and `intern.a`.
+        let ix_orig = std.sys.Fs.read(std.path.join(dir, "intern.pack"))?
+        std.sys.Fs.write_atomic(std.path.join(dir, "intern.pack"), ix_orig.view_of()[0..8u64])?
+        il_assert_packs_reject_and_repeat_false(seal, pin, req.clone())
+        std.sys.Fs.write_atomic(std.path.join(dir, "intern.pack"), ix_orig.view_of())?
+
+        // Page payload bytes are verified lazily on `resolve`, matching `open_packs` on both paths.
+        il_flip_preserving_mtime(dir, "intern.pack", ix_orig.len() - 1u64)?
+        il_assert_packs_parity(seal, dir, true)
+        il_flip_preserving_mtime(dir, "intern.pack", ix_orig.len() - 1u64)?
+
+        // Mismatched `base_root`, `intern_len`, and `intern_digest` match `open_packs` fault.
+        let bad_base = seal
+        bad_base.image.base_root.digest.a = bad_base.image.base_root.digest.a ^ 1u64
+        il_assert_packs_parity(bad_base, dir, false)
+        il_assert_packs_parity(QueryIndex { intern_len: 0u32, ..seal }, dir, false)
+        il_assert_packs_parity(QueryIndex { intern_digest: blood_core.ContentDigest { a: seal.intern_digest.a ^ 1u64, ..seal.intern_digest }, ..seal }, dir, false)
+        let bad_dig_seal = QueryIndex { intern_digest: blood_core.ContentDigest { a: seal.intern_digest.a ^ 1u64, ..seal.intern_digest }, ..seal }
+        let head_orig = std.sys.Fs.read(seal_path(dir, .BranchGreen))?
+        std.sys.Fs.write_atomic(seal_path(dir, .BranchGreen), seal_bytes(bad_dig_seal, .BranchGreen, .None).view_of())?
+        assert !repeat_check(pin, req.clone())
+        std.sys.Fs.write_atomic(seal_path(dir, .BranchGreen), head_orig.view_of())?
+
+        // 2. Shared `std` prefix (`std_proof_dir/{intern,memo}.pack` + tail `intern.a`, `memo.a`).
+        let key = blood_core.digest("vp.std.key", b"v1")
+        let cert_dir = std.path.join(root, "cert")
+        let proj_dir = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(cert_dir)?
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let sq = il_std_request(key, cert_dir.clone())
+        sq.checkout = .Some(blood_core.input_digest(b"vp-std"))
+        let cc = engine_fresh(pin, sq.clone())
+        defer cc.close()
+        let swave = Wave { domains: sq.domains, parameters: Map.new() }
+        let high = blood_core.DefId { hi: LIBRARY_WRITER, lo: 1u64 }
+        let sprod = member_product(high, .Link)
+        assert cc.ordinals.intern(.Member(high))? == 1u32
+        assert cc.ordinals.intern(.Durable(high))? == 2u32
+        cc.library = cc.ordinals.intern(.Observation { node: .Library(key), foreign: false })?
+        let sout = log_output(55u64)
+        let sfacet = stage_blob(mut cc, sprod, sout.clone(), blood_core.projection(sout), .None)?
+        swave.computed.insert(sprod, [sout])
+        let srow = ensure_row(mut cc, 1u32)?
+        cc.rows[srow].memos.push(Memo { probe: blood_core.Probe { product: sprod, domain: sq.domains.link }, reads: [3u32], peers: [], outputs: [sfacet] })
+        pg_mark(mut cc, 1u32)
+        engine_install(mut cc, sq.clone(), pin.fence, mut swave)
+        assert cc.stats.install_failures == 0u64
+        let cseal = read_seal(cert_dir)?
+        cc.close()
+        let prefix = StdPrefix {
+            members: 1u32, intern_len: cseal.intern_len, intern_digest: cseal.intern_digest,
+            intern_size: std.sys.Fs.lstat(std.path.join(cert_dir, "intern.pack"))?.len,
+            memo_size: cseal.image.length, memo_root: cseal.image.root
+        }
+        let pq = QueryRequest {
+            cache_dir: proj_dir.clone(), std_proof_dir: .Some(cert_dir.clone()), ..sq.clone()
+        }
+        let local = engine_fresh(pin, pq.clone())
+        defer local.close()
+        local.seed = .Some(prefix)
+        local.pack_dir = cert_dir.clone()
+        local.std_proof_dir = .Some(cert_dir.clone())
+        local.image = .Some(cseal.image)
+        local.ordinals = qi_open_interner(cert_dir, cseal.intern_len, prefix.intern_digest)?
+        local.library = 3u32
+        let lid = blood_core.DefId { hi: 7u64, lo: 1u64 }
+        let lprod = member_product(lid, .Link)
+        let lword = local.ordinals.task(lprod)?
+        let lrow = ensure_row(mut local, task_ordinal(lword))?
+        local.rows[lrow].memos.push(Memo { probe: blood_core.Probe { product: lprod, domain: pq.domains.link }, reads: [3u32], peers: [], outputs: [] })
+        pg_mark(mut local, task_ordinal(lword))
+        let pwave = Wave { domains: pq.domains, parameters: Map.new() }
+        engine_install(mut local, pq.clone(), pin.fence, mut pwave)
+        assert local.stats.install_failures == 0u64
+        local.close()
+
+        let pseal = read_seal(proj_dir)?
+        assert pseal.image.prefix is .Some(_) && pseal.intern_len > prefix.intern_len
+        assert !std.sys.Fs.exists(std.path.join(proj_dir, "std"))?
+        let cert_proof: Option<str> = .Some(cert_dir.clone())
+        il_assert_packs_parity(pseal, proj_dir, true, cert_proof)
+        il_assert_packs_parity(pseal, proj_dir, false, .None)
+        IlFsGate.reset(true)
+        assert (provide { IlCountFs } { repeat_check(pin, pq.clone()) })
+        let pc = IlFsGate.snapshot()
+        // Shared `intern.pack` and `memo.pack` are each opened once (no duplicate base pass).
+        assert pc.writes == 0u64 && pc.intern_ro_opens == 1u64 && pc.memo_ro_opens == 1u64 && pc.tail_ro_opens == 1u64
+
+        il_check_file_flip_and_resize(
+            pseal, pin, pq, cert_dir, "intern.pack", INTERN_HEADER + 8u64, true,
+        )?
+        il_check_file_flip_and_resize(
+            pseal, pin, pq, cert_dir, "memo.pack", prefix.memo_root.at, true,
+        )?
+        il_check_file_flip_and_resize(pseal, pin, pq.clone(), proj_dir, "intern.a", INTERN_HEADER + 8u64, false)?
+        il_check_file_flip_and_resize(pseal, pin, pq.clone(), proj_dir, "memo.a", pseal.image.root.at - pseal.image.base, false)?
+        il_assert_packs_parity(
+            QueryIndex { intern_len: prefix.intern_len - 1u32, ..pseal },
+            proj_dir, false, cert_proof,
+        )
+
+        // 3. Layered borrowed base (`base.ref` -> foreign `base` + local `memo.a`, `intern.a`).
+        let base_dir = std.path.join(root, "fbase")
+        let borrow_dir = std.path.join(root, "fborrow")
+        std.sys.Fs.make_dir_all(base_dir)?
+        std.sys.Fs.make_dir_all(borrow_dir)?
+        let breq_a = QueryRequest { cache_dir: base_dir.clone(), checkout: .Some(blood_core.input_digest(b"vp-b")), ..cutoff_request() }
+        let ba = engine_fresh(pin, breq_a.clone())
+        defer ba.close()
+        let bwave_a = Wave { domains: breq_a.domains, parameters: Map.new() }
+        let bp0 = member_product(blood_core.DefId { hi: 93u64, lo: 1u64 }, .Check)
+        let bout0 = blood_core.Output { facet: .DevInput, answer: .Ready(std.rand.stream_bytes(201u64, 65_536u64)) }
+        let bt0 = ba.ordinals.task(bp0)?
+        let bf0 = stage_blob(mut ba, bp0, bout0.clone(), blood_core.projection(bout0), .None)?
+        replace_memo(mut ba, bt0, .Some(Memo { probe: blood_core.Probe { product: bp0, domain: breq_a.domains.check }, reads: [], peers: [], outputs: [bf0] }))?
+        bwave_a.computed.insert(bp0, [bout0])
+        engine_install(mut ba, breq_a.clone(), pin.fence, mut bwave_a)
+        assert ba.stats.install_failures == 0u64
+        ba.close()
+        let bseal_a = read_seal(base_dir)?
+
+        let breq_b = QueryRequest { cache_dir: borrow_dir.clone(), ..breq_a.clone() }
+        let bb = engine_attach(pin, breq_a.clone(), .Some((bseal_a, .None)))?
+        defer bb.close()
+        bb.opened = .None
+        bb.foreign = true
+        let bwave_b = Wave { domains: breq_b.domains, parameters: Map.new() }
+        let bp1 = member_product(blood_core.DefId { hi: 93u64, lo: 2u64 }, .Check)
+        let bout1 = log_output(99u64)
+        let bt1 = bb.ordinals.task(bp1)?
+        let bf1 = stage_blob(mut bb, bp1, bout1.clone(), blood_core.projection(bout1), .None)?
+        replace_memo(mut bb, bt1, .Some(Memo { probe: blood_core.Probe { product: bp1, domain: breq_b.domains.check }, reads: [], peers: [], outputs: [bf1] }))?
+        bwave_b.computed.insert(bp1, [bout1])
+        engine_install(mut bb, breq_b.clone(), pin.fence, mut bwave_b)
+        assert bb.stats.install_failures == 0u64
+        bb.close()
+
+        let bseal_b = read_seal(borrow_dir)?
+        assert bseal_b.image.borrowed is .Some(_)
+        il_assert_packs_parity(bseal_b, borrow_dir, true)
+        IlFsGate.reset(true)
+        assert (provide { IlCountFs } { repeat_check(pin, breq_b.clone()) })
+        let bc = IlFsGate.snapshot()
+        // Borrowed base `intern.pack` and `memo.pack` are each opened once (no duplicate base pass).
+        assert bc.writes == 0u64 && bc.intern_ro_opens == 1u64 && bc.memo_ro_opens == 1u64 && bc.tail_ro_opens == 1u64
+
+        il_check_file_flip_and_resize(bseal_b, pin, breq_b.clone(), borrow_dir, "base.ref", 0u64, true)?
+        il_check_file_flip_and_resize(bseal_b, pin, breq_b.clone(), base_dir, "intern.pack", INTERN_HEADER + 8u64, true)?
+        il_check_file_flip_and_resize(bseal_b, pin, breq_b.clone(), base_dir, "memo.pack", bseal_b.image.base_root.at, true)?
+        il_check_file_flip_and_resize(bseal_b, pin, breq_b.clone(), borrow_dir, "intern.a", INTERN_HEADER + 8u64, false)?
+        il_check_file_flip_and_resize(bseal_b, pin, breq_b.clone(), borrow_dir, "memo.a", bseal_b.image.root.at - bseal_b.image.base, false)?
+
+        // 4. `pack_map_read_into` reuse across shrink/grow/error and `ENOSYS` `verify_pack_span`.
+        let data_path = std.path.join(root, "reuse.pack")
+        let payload = std.rand.stream_bytes(303u64, 150_000u64)
+        std.sys.Fs.write_atomic(data_path, payload.view_of())?
+        let rm = pack_map_open(data_path, PackExpect { min_len: payload.len(), exact: true })?
+        defer pack_map_close(mut rm)
+        let scratch = std.bytes.Bytes.new()
+        pack_map_read_into(rm, 100u64, 4096u64, mut scratch)?
+        assert std.bytes.eq(scratch.view_of(), payload.view_of()[100u64..4196u64])
+        pack_map_read_into(rm, 500u64, 512u64, mut scratch)?
+        assert std.bytes.eq(scratch.view_of(), payload.view_of()[500u64..1012u64])
+        pack_map_read_into(rm, 70_000u64, 8192u64, mut scratch)?
+        assert std.bytes.eq(scratch.view_of(), payload.view_of()[70_000u64..78_192u64])
+        assert (try pack_map_read_into(rm, payload.len() - 4u64, 8u64, mut scratch)) is .Err(.Damaged)
+        assert scratch.len() == 0u64
+
+        let span = Span { at: 1024u64, len: 140_000u32, plain: 0u32, digest: block_digest(payload.view_of()[1024u64..141_024u64]) }
+        IlFsGate.reset(true)
+        IlFsGate.set_deny_mmap(true)
+        provide { IlCountFs } { verify_pack_span(data_path, PackExpect { min_len: payload.len(), exact: true }, 0u64, span)? }
+        let bad_span = Span { digest: blood_core.ContentDigest { a: span.digest.a ^ 1u64, ..span.digest }, ..span }
+        assert (provide { IlCountFs } { try verify_pack_span(data_path, PackExpect { min_len: payload.len(), exact: true }, 0u64, bad_span) }) is .Err(.Damaged)
+    }
+}
+
+test "intern lazy: ENOSYS ReadAt fallback rechecks path/fd identity and length across truncation and rename" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Process.Test, IlFsStore } {
+        let root = std.os.temp_dir(il_tmp_root(), "b2_il_ra_id")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+
+        let pin = log_pin()?
+        let dir = std.path.join(root, "cache")
+        std.sys.Fs.make_dir_all(dir)?
+        let req = QueryRequest { cache_dir: dir.clone(), checkout: .Some(blood_core.input_digest(b"ra-id")), ..cutoff_request() }
+        let w = engine_fresh(pin, req.clone())
+        defer w.close()
+        let wave = Wave { domains: req.domains, parameters: Map.new() }
+        let p0 = member_product(blood_core.DefId { hi: 95u64, lo: 1u64 }, .Check)
+        let big = blood_core.Output { facet: .DevInput, answer: .Ready(std.rand.stream_bytes(401u64, 32_768u64)) }
+        let t0 = w.ordinals.task(p0)?
+        let f0 = stage_blob(mut w, p0, big.clone(), blood_core.projection(big), .None)?
+        replace_memo(mut w, t0, .Some(Memo { probe: blood_core.Probe { product: p0, domain: req.domains.check }, reads: [], peers: [], outputs: [f0] }))?
+        wave.computed.insert(p0, [big])
+        engine_install(mut w, req.clone(), pin.fence, mut wave)
+        assert w.stats.install_failures == 0u64
+
+        let p1 = member_product(blood_core.DefId { hi: 95u64, lo: 2u64 }, .Check)
+        let small = log_output(17u64)
+        let t1 = w.ordinals.task(p1)?
+        let f1 = stage_blob(mut w, p1, small.clone(), blood_core.projection(small), .None)?
+        replace_memo(mut w, t1, .Some(Memo { probe: blood_core.Probe { product: p1, domain: req.domains.check }, reads: [], peers: [], outputs: [f1] }))?
+        wave.computed.insert(p1, [small])
+        engine_install(mut w, req.clone(), pin.fence, mut wave)
+        assert w.stats.install_failures == 0u64
+        let base_len = w.ordinals.frames[0].count
+        let base_digest = w.ordinals.base_digest
+        w.close()
+
+        let seal = read_seal(dir)?
+        assert seal.image.tail is .Some(.Main)
+        let slot_dir = seal.image.slot.dir(dir)
+        let base_path = std.path.join(slot_dir, "intern.pack")
+        let tail_path = std.path.join(slot_dir, "intern.a")
+        let base_orig = std.sys.Fs.read(base_path)?
+        let tail_orig = std.sys.Fs.read(tail_path)?
+        let base_dir_n = std.bytes.load_u64_le(base_orig.view_of(), INTERN_HEADER)
+        let tail_dir_n = std.bytes.load_u64_le(tail_orig.view_of(), INTERN_HEADER)
+        // Confirm both files have trailing payload bytes strictly past their directory.
+        assert base_orig.len() > INTERN_HEADER + 8u64 + base_dir_n
+        assert tail_orig.len() > INTERN_HEADER + 8u64 + tail_dir_n
+
+        // 1. Truncating the final payload byte of `intern.pack` while `mmap_ro_fd` returns `ENOSYS`
+        //    must be rejected by `repeat_check`, `open_ordinals`, and `verify_intern_base`.
+        IlFsGate.reset(true)
+        IlFsGate.set_deny_mmap(true)
+        IlFsGate.arm_fault(base_path.clone(), .TruncateOnMmap)
+        assert !(provide { IlCountFs } { repeat_check(pin, req.clone()) })
+        assert IlFsGate.fault_fired()
+        std.sys.Fs.write_atomic(base_path, base_orig.view_of())?
+
+        IlFsGate.reset(true)
+        IlFsGate.set_deny_mmap(true)
+        IlFsGate.arm_fault(base_path.clone(), .TruncateOnMmap)
+        let open_res = provide { IlCountFs } {
+            try open_ordinals(
+                slot_dir, seal.image.tail, seal.intern_len, seal.intern_digest, .None, .None,
+            )
+        }
+        match move open_res {
+            .Err(CacheFault.Damaged) => ()
+            .Ok(ix) => { ix.close(); assert false }
+            _ => assert false
+        }
+        assert IlFsGate.fault_fired()
+        std.sys.Fs.write_atomic(base_path, base_orig.view_of())?
+
+        IlFsGate.reset(true)
+        IlFsGate.set_deny_mmap(true)
+        IlFsGate.arm_fault(base_path.clone(), .TruncateOnMmap)
+        assert (provide { IlCountFs } { try verify_intern_base(base_path, base_orig.len(), base_len, base_digest) }) is .Err(.Damaged)
+        assert IlFsGate.fault_fired()
+        std.sys.Fs.write_atomic(base_path, base_orig.view_of())?
+
+        // 2. Truncating the final payload byte between the header read and the directory-length read.
+        IlFsGate.reset(true)
+        IlFsGate.set_deny_mmap(true)
+        IlFsGate.arm_fault(base_path.clone(), .TruncateOnRead { nth: 1u64 })
+        assert !(provide { IlCountFs } { repeat_check(pin, req.clone()) })
+        assert IlFsGate.fault_fired()
+        std.sys.Fs.write_atomic(base_path, base_orig.view_of())?
+
+        // 3. Truncating the final payload byte of tail `intern.a` (`exact: false`) on `ENOSYS`.
+        IlFsGate.reset(true)
+        IlFsGate.set_deny_mmap(true)
+        IlFsGate.arm_fault(tail_path.clone(), .TruncateOnMmap)
+        assert !(provide { IlCountFs } { repeat_check(pin, req.clone()) })
+        assert IlFsGate.fault_fired()
+        std.sys.Fs.write_atomic(tail_path, tail_orig.view_of())?
+
+        // 4. Replacing `intern.pack` with a same-length copy (new inode) on `ENOSYS`.
+        let swap_path = std.path.join(root, "intern.swap")
+        std.sys.Fs.write_atomic(swap_path, base_orig.view_of())?
+        IlFsGate.reset(true)
+        IlFsGate.set_deny_mmap(true)
+        IlFsGate.arm_fault(base_path.clone(), .ReplaceOnMmap { src: swap_path.clone() })
+        assert !(provide { IlCountFs } { repeat_check(pin, req.clone()) })
+        assert IlFsGate.fault_fired()
+        std.sys.Fs.write_atomic(base_path, base_orig.view_of())?
+
+        // 5. `verify_pack_span` on an interior span rejects truncation of the trailing byte past the span.
+        let span_path = std.path.join(root, "span.pack")
+        let payload = std.rand.stream_bytes(402u64, 16_384u64)
+        let span = Span { at: 64u64, len: 4096u32, plain: 0u32, digest: block_digest(payload.view_of()[64u64..4160u64]) }
+        for exact in [true, false] {
+            std.sys.Fs.write_atomic(span_path, payload.view_of())?
+            IlFsGate.reset(true)
+            IlFsGate.set_deny_mmap(true)
+            IlFsGate.arm_fault(span_path, .TruncateOnMmap)
+            assert (provide { IlCountFs } { try verify_pack_span(span_path, PackExpect { min_len: payload.len(), exact }, 0u64, span) }) is .Err(.Damaged)
+            assert IlFsGate.fault_fired()
+        }
+    }
+}
+
+test "intern lazy: frame directory is snapshotted once before hash and decode across frames and populate modes" {
+    provide { std.os.Libc, std.sys.SystemFs, IlFsStore } {
+        let root = std.os.temp_dir(il_tmp_root(), "b2_il_dir_snap")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+
+        let owner_a = blood_core.DefId { hi: 97u64, lo: 1u64 }
+        let owner_b = blood_core.DefId { hi: 97u64, lo: 2u64 }
+        let ix = OrdinalInterner {}
+        defer ix.close()
+        let want_a: Vec<u32> = []
+        let want_b: Vec<u32> = []
+
+        // Frame 1: larger directory (many specializations + missing facets) so `scratch` must shrink on frame 2.
+        for i in 0..24u64 {
+            want_a.push(ix.intern(.Specialized { subject: .Member(owner_a), spec: il_spec(i) })?)
+        }
+        let _ = ix.intern(.Observation { node: .Output { task: 10u32, facet: .Signature, seen: .Absent }, foreign: false })?
+        flush_ordinals(mut ix, root)?
+        let f1_len = ix.flushed_len
+        let f1_digest = ix.digest
+
+        // Frame 2: smaller directory (single member).
+        let _ = ix.intern(.Member(blood_core.DefId { hi: 98u64, lo: 1u64 }))?
+        flush_ordinals(mut ix, root)?
+
+        // Frame 3: larger again, exercising `scratch` reuse across shrink and grow without stale tail bytes.
+        for i in 0..32u64 {
+            want_b.push(ix.intern(.Specialized { subject: .Member(owner_b), spec: il_spec(100u64 + i) })?)
+        }
+        let _ = ix.intern(.Observation { node: .Output { task: 20u32, facet: .Effects, seen: .Absent }, foreign: false })?
+        flush_ordinals(mut ix, root)?
+        let total_len = ix.flushed_len
+        let total_digest = ix.digest
+        ix.close()
+
+        let pack = std.path.join(root, "intern.pack")
+        let orig = std.sys.Fs.read(pack)?
+        let d1_n = std.bytes.load_u64_le(orig.view_of(), INTERN_HEADER)
+        assert d1_n > 64u64
+
+        // Under live `MAP_PRIVATE` mmap, both `populate=true` and `populate=false` snapshot each
+        // directory into `scratch` before hashing and decoding, matching across all 3 frames.
+        let opened = open_ordinals(root, .None, total_len, total_digest, .None, .None)?
+        assert pack_map_is_mapped(opened.base_map)
+        assert opened.frames.len() == 3u64 && opened.prefix == total_len && opened.digest == total_digest
+        assert opened.base_digest == f1_digest && opened.frames[0].count == f1_len
+        assert opened.instances.get_cloned(owner_a) == .Some(want_a)
+        assert opened.instances.get_cloned(owner_b) == .Some(want_b)
+        assert opened.missing.get_cloned(10u32) == .Some([blood_core.Facet.Signature])
+        assert opened.missing.get_cloned(20u32) == .Some([blood_core.Facet.Effects])
+        opened.close()
+
+        let zspan = Span { at: 0u64, len: 0u32, plain: 0u32, digest: blood_core.ContentDigest.zero() }
+        let img = Image { slot: .Main, tail: .None, base: 0u64, length: 0u64, root: zspan, base_root: zspan }
+        verify_ordinals(root, img, total_len, total_digest)?
+        assert (try verify_ordinals(root, img, total_len, blood_core.ContentDigest { a: total_digest.a ^ 1u64, ..total_digest })) is .Err(.Stale)
+
+        // Under `ENOSYS` `ReadAt`, `read_frames` fetches header, frame length, and frame directory
+        // strictly once per frame (no second directory read between hash and decode, and zero
+        // reads of trailing payload pages).
+        IlFsGate.reset(true)
+        IlFsGate.set_deny_mmap(true)
+        IlFsGate.arm_fault(pack.clone(), .None)
+        provide { IlCountFs } { verify_ordinals(root, img, total_len, total_digest)? }
+        let reads = IlFsGate.take_reads()
+        assert reads.len() == 7u64 // 1 header + 3 * (length + dir)
+        assert reads[0] == (0u64, INTERN_HEADER)
+        assert reads[1] == (INTERN_HEADER, 8u64)
+        assert reads[2] == (INTERN_HEADER + 8u64, d1_n)
+        assert reads[3].0 > reads[2].0 + reads[2].1 && reads[3].1 == 8u64
+        assert reads[4].0 == reads[3].0 + 8u64
+        assert reads[5].0 > reads[4].0 + reads[4].1 && reads[5].1 == 8u64
+        assert reads[6].0 == reads[5].0 + 8u64
+        assert orig.len() > reads[6].0 + reads[6].1
+        // Frame 2 directory is strictly smaller than frame 1, confirming shrink reuse.
+        assert reads[4].1 < d1_n && reads[6].1 > reads[4].1
+
+        // Mutating a directory byte between the header read and the directory read (preserving
+        // length and mtime) is hashed and decoded from one consistent snapshot and rejected.
+        IlFsGate.reset(true)
+        IlFsGate.set_deny_mmap(true)
+        IlFsGate.arm_fault(pack.clone(), .FlipOnRead { nth: 1u64, at: INTERN_HEADER + 8u64 })
+        let flip_res = provide { IlCountFs } { try verify_ordinals(root, img, total_len, total_digest) }
+        assert flip_res is .Err(.Damaged) || flip_res is .Err(.Stale)
+        assert IlFsGate.fault_fired()
+        let flip_open = provide { IlCountFs } {
+            try open_ordinals(root, .None, total_len, total_digest, .None, .None)
+        }
+        match flip_open {
+            .Err(_) => ()
+            .Ok(bad) => { bad.close(); assert false }
+        }
+        std.sys.Fs.write_atomic(pack, orig.view_of())?
+        verify_ordinals(root, img, total_len, total_digest)?
+    }
+}
+
+/// Forwarding `std.sys.Fs` wrapper that hard-links `target` to `alias` right after
+/// opening `target` for write, exercising `verify_single_link_pack_fd`.
+priv layer Fs.LinkInternOnOpen(target: str, alias: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        open_and_link_on_write(path, how, target, alias)?
+    }
+    ..
+}
+
+priv fn assert_hardlinked_intern_append_isolated(root: str)
+needs { std.sys.Fs } fails { CacheFault, std.sys.IoError } {
+    let dir = "$root/cache"
+    let snap = "$root/snap"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.make_dir_all(snap)?
+    let ix = OrdinalInterner {}
+    defer ix.close()
+    let _ = ix.intern(.Member(blood_core.DefId { hi: 91, lo: 1 }))?
+    flush_ordinals(mut ix, dir)?
+    let pack = pack_path(dir, "intern", .None)
+    let before = std.sys.Fs.read(pack)?
+    let snap_pack = "$snap/intern.pack"
+    std.sys.Fs.link_os(
+        std.path.OsPath.from_str(pack), std.path.OsPath.from_str(snap_pack),
+    )?
+    assert std.sys.Fs.lstat(pack)?.nlink == 2
+
+    // Appending a second frame detaches `intern.pack` and leaves `snap_pack` unchanged.
+    let _ = ix.intern(.Member(blood_core.DefId { hi: 91, lo: 2 }))?
+    flush_ordinals(mut ix, dir)?
+    assert std.sys.Fs.lstat(pack)?.nlink == 1
+    assert std.sys.Fs.lstat(snap_pack)?.nlink == 1
+    assert std.sys.Fs.read(snap_pack)? == before
+    let after = std.sys.Fs.read(pack)?
+    assert after.len() > before.len()
+    let reopened = open_ordinals(dir, .None, ix.flushed_len, ix.digest, .None, .None)?
+    reopened.close()
+
+    // A hard link appearing after the pre-open detach check fails `.Stale` without writing.
+    let _ = ix.intern(.Member(blood_core.DefId { hi: 91, lo: 3 }))?
+    ix.close()
+    let race_alias = "$snap/intern.race"
+    let race_res = provide { Fs.LinkInternOnOpen(pack.clone(), race_alias.clone()) } {
+        try ix.staged(dir, .None, .None, .None)
+    }
+    assert race_res is .Err(.Stale)
+    assert std.sys.Fs.read(pack)? == after
+    assert std.sys.Fs.read(race_alias)? == after
+}
+
+test "OrdinalInterner.staged detaches a hard-linked pack and rejects post-open linking" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        assert_hardlinked_intern_append_isolated("/hl-intern")?
+    }
+    if !(std.os.target() is .Wasm | .Windows) {
+        provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+            let dir = std.os.temp_dir(std.sys.temp_dir(), "k2-hl-intern")?
+            defer { std.os.remove_all(dir) ?? () }
+            assert_hardlinked_intern_append_isolated(dir)?
+        }
+    }
+}

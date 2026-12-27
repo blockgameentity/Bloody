@@ -1,0 +1,1383 @@
+/// Headless UI benchmark driver (`bench.ui.main`).
+///
+/// Measures the four-workload anti-pessimization matrix (`short`, `typical`, `long`,
+/// `adversarial`), memoized sparse toggle (`typical_memo`), warm-frame zero-allocation checks
+/// (`noop_warm_frame`, `steady_hover`), and pruned input-probe workloads (`--suite probe`, also
+/// run under `--suite all`: `wheel_probe_long`, `on_input_move_long`, `drag_probe_long`,
+/// `typing_probe_long`). Each workload warms up before running direct
+/// alternating (AB/BA) loops timed with `std.sys.Clock.now()` with no `switch`/`match` dispatcher
+/// inside the timed region. Every timed frame folds its observable counts and transition/pick
+/// tag into `sink` (via `std.u64.black_box`), emitted in both JSON and tabular output.
+///
+/// Usage:
+///   blood build bench.ui.main -o /tmp/ui-bench
+///   /tmp/ui-bench [--iters N] [--warmup N] [--suite short|typical|long|adversarial|warm|probe|all]
+///                 [--check-sizes] [--format json|table] [--table]
+namespace bench.ui
+
+/// Default and upper-bound warmup and timed alternating round counts (capped to prevent overflow/OOM).
+pub const DEFAULT_WARMUP: u64 = 3
+pub const DEFAULT_ITERS: u64 = 15
+pub const MAX_WARMUP: u64 = 100_000
+pub const MAX_ITERS: u64 = 1_000_000
+
+/// Distinct sidebar navigation button coordinates inside `TypicalApp` (`n0` and `n1`).
+pub const HOVER_X: f32 = 48.0
+pub const HOVER_Y_A: f32 = 136.0
+pub const HOVER_Y_B: f32 = 168.0
+
+/// One benchmark row emitted by `bench.ui.main`.
+@derive(std.Json, Eq)
+pub struct BenchRow {
+    workload: str
+    iters: u64
+    batch: u64
+    nodes: u64
+    quads: u64
+    runs: u64
+    median_ns: u64
+    p95_ns: u64
+    min_ns: u64
+    insts_per_iter: u64
+    warm_allocs: u64
+    warm_bytes: u64
+    digest: str
+    sink: str
+    ok: bool
+}
+
+/// Top-level JSON report produced by `bench.ui.main` (`schema: 1`).
+@derive(std.Json, Eq)
+pub struct BenchReport {
+    schema: u64
+    suite: str
+    sizes_ok: bool
+    all_ok: bool
+    peak_rss_mib: u64
+    projection_hits: u64
+    projection_quads: u64
+    projection_runs: u64
+    projection_allocs: u64
+    lint_findings: u64
+    sizes: Vec<SizePin>
+    rows: Vec<BenchRow>
+}
+
+@derive(Copy, Eq)
+priv enum SuiteSel {
+    All
+    Short
+    Typical
+    Long
+    Adversarial
+    Warm
+    Probe
+}
+
+@derive(Copy, Eq)
+priv enum OutFmt {
+    Json
+    Table
+}
+
+priv fn suite_name(sel: SuiteSel) -> str {
+    match sel {
+        SuiteSel.All => "all"
+        SuiteSel.Short => "short"
+        SuiteSel.Typical => "typical"
+        SuiteSel.Long => "long"
+        SuiteSel.Adversarial => "adversarial"
+        SuiteSel.Warm => "warm"
+        SuiteSel.Probe => "probe"
+    }
+}
+
+priv fn parse_suite(s: str) -> Option<SuiteSel> {
+    if s == "all" { .Some(SuiteSel.All) }
+    else if s == "short" { .Some(SuiteSel.Short) }
+    else if s == "typical" { .Some(SuiteSel.Typical) }
+    else if s == "long" { .Some(SuiteSel.Long) }
+    else if s == "adversarial" { .Some(SuiteSel.Adversarial) }
+    else if s == "warm" { .Some(SuiteSel.Warm) }
+    else if s == "probe" { .Some(SuiteSel.Probe) }
+    else { .None }
+}
+
+/// Parses a strictly positive base-10 integer in `1..=max_val`, returning `None` on overflow or error.
+pub fn parse_bounded_u64(s: str, max_val: u64) -> Option<u64> {
+    let v: u64 = try { std.text.parse_u64(s)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if v == 0 || v > max_val { .None } else { .Some(v) }
+}
+
+priv fn elapsed_ns(t0: u64, t1: u64) -> u64 {
+    if t1 >= t0 { t1 - t0 } else { 0u64 }
+}
+
+/// Returns `(median, p95, min)` using 0-based floor indices (`n / 2` and `(n * 95) / 100`).
+priv fn summarize_times(mut samples: Vec<u64>) -> (u64, u64, u64) {
+    let n = samples.len()
+    if n == 0 { return (0, 0, 0) }
+    samples.sort()
+    let min_ns = samples[0]
+    let med_ns = samples[n / 2]
+    let p95_ix = (n * 95) / 100
+    let p95_ns = samples[if p95_ix < n { p95_ix } else { n - 1 }]
+    (med_ns, p95_ns, min_ns)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_short_once(mut w: ui.Scene<UiMsg>, mut app: ShortApp, mut sh: ui.Window, flip: bool, acc: u64) -> (bool, u64) {
+    app.flip = flip
+    w.invalidate()
+    let kind = w.step_with(app, mut sh, ui.OutlineText {}, short_app_draw)
+    let rebuilt = kind is ui.engine.FrameKind.Rebuild { cause: _ }
+    let tag: u64 = (if app.flip { 2u64 } else { 0u64 }) | (if rebuilt { 1u64 } else { 0u64 })
+    (rebuilt, sink_step(acc, w.slab.v.decl.len(), sh.core.fb.quads.len(), sh.core.fb.runs.len(), tag))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_short_batch(mut w: ui.Scene<UiMsg>, mut app: ShortApp, mut sh: ui.Window, flip: bool, batch: u64, acc: u64) -> (bool, u64) {
+    let ok = true
+    let cur = acc
+    for k in 0..batch {
+        let (step_ok, next) = step_short_once(mut w, mut app, mut sh, if k % 2 == 0 { flip } else { !flip }, cur)
+        if !step_ok { ok = false }
+        cur = next
+    }
+    (ok, cur)
+}
+
+/// Times the 4-node `short` scene directly in alternating state order (A/B then B/A).
+pub fn measure_short(warmup: u64, iters: u64) -> BenchRow needs { std.sys.Clock } {
+    let batch: u64 = 16
+    let app = ShortApp {}
+    let w = ui.Scene.open<UiMsg>(32, 240.0, 80.0)
+    w.prefer(ui.MotionPref.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, short_app_draw)
+    for _ in 0..warmup {
+        app.flip = !app.flip
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, short_app_draw)
+    }
+    if app.flip {
+        app.flip = false
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, short_app_draw)
+    }
+    let samples = Vec.with_capacity<u64>(iters * 2)
+    let sink: u64 = SINK_SEED
+    let trans_ok = true
+    let final_nodes: u64 = 0
+    let final_quads: u64 = 0
+    let final_runs: u64 = 0
+    let final_digest: u64 = 0
+    let a0 = std.perf.heap_allocs()
+    let b0 = std.perf.heap_bytes()
+    let ic = std.perf.InstCounter.open()
+    let i0 = ic.read()
+    for r in 0..iters {
+        if r % 2 == 0 {
+            let t0 = std.sys.Clock.now()
+            let (ok_a, s_a) = step_short_batch(mut w, mut app, mut sh, false, batch, sink)
+            let t1 = std.sys.Clock.now()
+            samples.push(elapsed_ns(t0, t1) / batch)
+            if !ok_a { trans_ok = false }
+            sink = s_a
+            if r == 0 {
+                final_nodes = w.slab.v.decl.len()
+                final_quads = sh.core.fb.quads.len()
+                final_runs = sh.core.fb.runs.len()
+                final_digest = frame_digest(w, final_quads, final_runs, sh.core.fb.clips.len())
+            }
+            let t2 = std.sys.Clock.now()
+            let (ok_b, s_b) = step_short_batch(mut w, mut app, mut sh, true, batch, sink)
+            let t3 = std.sys.Clock.now()
+            samples.push(elapsed_ns(t2, t3) / batch)
+            if !ok_b { trans_ok = false }
+            sink = s_b
+        } else {
+            let t0 = std.sys.Clock.now()
+            let (ok_b, s_b) = step_short_batch(mut w, mut app, mut sh, true, batch, sink)
+            let t1 = std.sys.Clock.now()
+            samples.push(elapsed_ns(t0, t1) / batch)
+            if !ok_b { trans_ok = false }
+            sink = s_b
+            let t2 = std.sys.Clock.now()
+            let (ok_a, s_a) = step_short_batch(mut w, mut app, mut sh, false, batch, sink)
+            let t3 = std.sys.Clock.now()
+            samples.push(elapsed_ns(t2, t3) / batch)
+            if !ok_a { trans_ok = false }
+            sink = s_a
+        }
+    }
+    let i1 = ic.read()
+    std.perf.InstCounter.close(move ic)
+    let warm_allocs = elapsed_ns(a0, std.perf.heap_allocs())
+    let warm_bytes = elapsed_ns(b0, std.perf.heap_bytes())
+    let out_sink = std.u64.black_box(sink)
+    let (med_ns, p95_ns, min_ns) = summarize_times(mut samples)
+    let total_calls = iters * 2 * batch
+    let insts = if total_calls > 0 { elapsed_ns(i0, i1) / total_calls } else { 0 }
+    BenchRow {
+        workload: "short",
+        iters: iters * 2,
+        batch,
+        nodes: final_nodes,
+        quads: final_quads,
+        runs: final_runs,
+        median_ns: med_ns,
+        p95_ns,
+        min_ns,
+        insts_per_iter: insts,
+        warm_allocs,
+        warm_bytes,
+        digest: "${final_digest}",
+        sink: "${out_sink}",
+        ok: trans_ok && final_nodes == SHORT_NODES && final_quads > 0 && final_runs > 0 && warm_allocs == 0 && out_sink != 0,
+    }
+}
+
+/// Activates `hit_id` on `TypicalApp`, steps the scene, and verifies both that `app.checked`
+/// flipped and that the step produced a `Rebuild` frame, folding the outcome into `acc`.
+@budget(max_heap_allocs: 0)
+pub fn step_typical_checked(
+    mut w: ui.Scene<UiMsg>,
+    mut app: TypicalApp,
+    mut sh: ui.Window,
+    hit_id: ui.Id,
+    acc: u64,
+) -> (bool, u64) {
+    let prev = app.checked
+    w.input_with(mut app, ui.Input.Activate { id: hit_id }, typical_app_draw, typical_app_on)
+    let kind = w.step_outline_with(app, mut sh, ui.OutlineText {}, typical_app_draw)
+    let flipped = app.checked != prev
+    let rebuilt = kind is ui.engine.FrameKind.Rebuild { cause: _ }
+    let tag: u64 = (if app.checked { 2u64 } else { 0u64 }) | (if rebuilt { 1u64 } else { 0u64 })
+    let next = sink_step(acc, w.slab.v.decl.len(), sh.core.fb.quads.len(), sh.core.fb.runs.len(), tag)
+    (flipped && rebuilt, next)
+}
+
+/// Times the 121-node `typical` and memoized `typical_memo` scenes in direct alternating AB/BA
+/// order, verifying every toggle flips state and rebuilds, returning both rows and the one-shot
+/// `lint_layout_frame` finding count.
+pub fn measure_typical_pair(warmup: u64, iters: u64) -> (BenchRow, BenchRow, u64) needs { std.sys.Clock } {
+    let app_full = typical_app(false)
+    let app_memo = typical_app(true)
+    let w_full = ui.Scene.open<UiMsg>(TYPICAL_NODES + 64, 1024.0, 640.0)
+    let w_memo = ui.Scene.open<UiMsg>(TYPICAL_NODES + 64, 1024.0, 640.0)
+    w_full.prefer(ui.MotionPref.Instant)
+    w_memo.prefer(ui.MotionPref.Instant)
+    let sh_full = ui.Window.headless(ui.tokens.Theme.Dark)
+    let sh_memo = ui.Window.headless(ui.tokens.Theme.Dark)
+    let hit_id = ui.key("root").child("body").child("content").index(TYPICAL_TOGGLE_ROW).child("toggle").child("hit")
+
+    let _ = w_full.step_outline_with(app_full, mut sh_full, ui.OutlineText {}, typical_app_draw)
+    let _ = w_memo.step_outline_with(app_memo, mut sh_memo, ui.OutlineText {}, typical_app_draw)
+    for _ in 0..warmup {
+        w_full.input_with(mut app_full, ui.Input.Activate { id: hit_id }, typical_app_draw, typical_app_on)
+        let _ = w_full.step_outline_with(app_full, mut sh_full, ui.OutlineText {}, typical_app_draw)
+        w_memo.input_with(mut app_memo, ui.Input.Activate { id: hit_id }, typical_app_draw, typical_app_on)
+        let _ = w_memo.step_outline_with(app_memo, mut sh_memo, ui.OutlineText {}, typical_app_draw)
+    }
+    if app_full.checked {
+        w_full.input_with(mut app_full, ui.Input.Activate { id: hit_id }, typical_app_draw, typical_app_on)
+        let _ = w_full.step_outline_with(app_full, mut sh_full, ui.OutlineText {}, typical_app_draw)
+    }
+    if app_memo.checked {
+        w_memo.input_with(mut app_memo, ui.Input.Activate { id: hit_id }, typical_app_draw, typical_app_on)
+        let _ = w_memo.step_outline_with(app_memo, mut sh_memo, ui.OutlineText {}, typical_app_draw)
+    }
+
+    let s_full = Vec.with_capacity<u64>(iters * 2)
+    let s_memo = Vec.with_capacity<u64>(iters * 2)
+    let sink_full: u64 = SINK_SEED
+    let sink_memo: u64 = SINK_SEED
+    let full_ok = !app_full.checked
+    let memo_ok = !app_memo.checked
+    let a0 = std.perf.heap_allocs()
+    let b0 = std.perf.heap_bytes()
+    for r in 0..iters {
+        if r % 2 == 0 {
+            let t0 = std.sys.Clock.now()
+            let (ok_f1, sf1) = step_typical_checked(mut w_full, mut app_full, mut sh_full, hit_id, sink_full)
+            let t1 = std.sys.Clock.now()
+            s_full.push(elapsed_ns(t0, t1))
+            if !ok_f1 { full_ok = false }
+            sink_full = sf1
+            let t2 = std.sys.Clock.now()
+            let (ok_m1, sm1) = step_typical_checked(mut w_memo, mut app_memo, mut sh_memo, hit_id, sink_memo)
+            let t3 = std.sys.Clock.now()
+            s_memo.push(elapsed_ns(t2, t3))
+            if !ok_m1 { memo_ok = false }
+            sink_memo = sm1
+            let t4 = std.sys.Clock.now()
+            let (ok_m2, sm2) = step_typical_checked(mut w_memo, mut app_memo, mut sh_memo, hit_id, sink_memo)
+            let t5 = std.sys.Clock.now()
+            s_memo.push(elapsed_ns(t4, t5))
+            if !ok_m2 { memo_ok = false }
+            sink_memo = sm2
+            let t6 = std.sys.Clock.now()
+            let (ok_f2, sf2) = step_typical_checked(mut w_full, mut app_full, mut sh_full, hit_id, sink_full)
+            let t7 = std.sys.Clock.now()
+            s_full.push(elapsed_ns(t6, t7))
+            if !ok_f2 { full_ok = false }
+            sink_full = sf2
+        } else {
+            let t0 = std.sys.Clock.now()
+            let (ok_m1, sm1) = step_typical_checked(mut w_memo, mut app_memo, mut sh_memo, hit_id, sink_memo)
+            let t1 = std.sys.Clock.now()
+            s_memo.push(elapsed_ns(t0, t1))
+            if !ok_m1 { memo_ok = false }
+            sink_memo = sm1
+            let t2 = std.sys.Clock.now()
+            let (ok_f1, sf1) = step_typical_checked(mut w_full, mut app_full, mut sh_full, hit_id, sink_full)
+            let t3 = std.sys.Clock.now()
+            s_full.push(elapsed_ns(t2, t3))
+            if !ok_f1 { full_ok = false }
+            sink_full = sf1
+            let t4 = std.sys.Clock.now()
+            let (ok_f2, sf2) = step_typical_checked(mut w_full, mut app_full, mut sh_full, hit_id, sink_full)
+            let t5 = std.sys.Clock.now()
+            s_full.push(elapsed_ns(t4, t5))
+            if !ok_f2 { full_ok = false }
+            sink_full = sf2
+            let t6 = std.sys.Clock.now()
+            let (ok_m2, sm2) = step_typical_checked(mut w_memo, mut app_memo, mut sh_memo, hit_id, sink_memo)
+            let t7 = std.sys.Clock.now()
+            s_memo.push(elapsed_ns(t6, t7))
+            if !ok_m2 { memo_ok = false }
+            sink_memo = sm2
+        }
+    }
+    let warm_allocs = elapsed_ns(a0, std.perf.heap_allocs())
+    let warm_bytes = elapsed_ns(b0, std.perf.heap_bytes())
+    let out_sf = std.u64.black_box(sink_full)
+    let out_sm = std.u64.black_box(sink_memo)
+
+    let nf = w_full.slab.v.decl.len()
+    let qf = sh_full.core.fb.quads.len()
+    let rf = sh_full.core.fb.runs.len()
+    let df = frame_digest(w_full, qf, rf, sh_full.core.fb.clips.len())
+
+    let nm = w_memo.slab.v.decl.len()
+    let qm = sh_memo.core.fb.quads.len()
+    let rm = sh_memo.core.fb.runs.len()
+    let dm = frame_digest(w_memo, qm, rm, sh_memo.core.fb.clips.len())
+
+    let parity = (nf == nm) && (qf == qm) && (rf == rm) && (df == dm)
+        && (out_sf == out_sm) && (out_sf != 0) && (app_full.checked == app_memo.checked)
+    let findings = typical_lint_findings(w_full, sh_full)
+    let (mf, p95f, minf) = summarize_times(mut s_full)
+    let (mm, p95m, minm) = summarize_times(mut s_memo)
+
+    let row_full = BenchRow {
+        workload: "typical",
+        iters: iters * 2,
+        batch: 1,
+        nodes: nf,
+        quads: qf,
+        runs: rf,
+        median_ns: mf,
+        p95_ns: p95f,
+        min_ns: minf,
+        insts_per_iter: 0,
+        warm_allocs,
+        warm_bytes,
+        digest: "${df}",
+        sink: "${out_sf}",
+        ok: full_ok && nf == TYPICAL_NODES && qf > 0 && rf > 0 && warm_allocs == 0 && parity,
+    }
+    let row_memo = BenchRow {
+        workload: "typical_memo",
+        iters: iters * 2,
+        batch: 1,
+        nodes: nm,
+        quads: qm,
+        runs: rm,
+        median_ns: mm,
+        p95_ns: p95m,
+        min_ns: minm,
+        insts_per_iter: 0,
+        warm_allocs,
+        warm_bytes,
+        digest: "${dm}",
+        sink: "${out_sm}",
+        ok: memo_ok && nm == TYPICAL_NODES && qm > 0 && rm > 0 && warm_allocs == 0 && parity,
+    }
+    (row_full, row_memo, findings)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_long_rebuild(mut w: ui.Scene<UiMsg>, mut app: LongApp, mut sh: ui.Window, sel: u64, scroll_y: f32, acc: u64) -> (bool, u64) {
+    app.selected = sel
+    w.input_with(mut app, ui.Input.Pan { x: 200.0, y: 200.0, dy: scroll_y }, long_app_draw, long_app_on)
+    w.invalidate()
+    let kind = w.step_with(app, mut sh, ui.OutlineText {}, long_app_draw)
+    let rebuilt = kind is ui.engine.FrameKind.Rebuild { cause: _ }
+    let tag: u64 = (sel << 1) | (if rebuilt { 1u64 } else { 0u64 })
+    (rebuilt, sink_step(acc, w.slab.v.decl.len(), sh.core.fb.quads.len(), sh.core.fb.runs.len(), tag))
+}
+
+/// Times the 2,505-node `long` scrollable list in direct alternating selection/scroll order.
+pub fn measure_long(warmup: u64, iters: u64) -> BenchRow needs { std.sys.Clock } {
+    let app = long_app()
+    let w = ui.Scene.open<UiMsg>(LONG_NODES + 128, 1024.0, 720.0)
+    w.prefer(ui.MotionPref.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, long_app_draw)
+    for k in 0..warmup {
+        app.selected = k * 37 % LONG_ROWS
+        w.input_with(mut app, ui.Input.Pan { x: 200.0, y: 200.0, dy: if k % 2 == 0 { 600.0 } else { -600.0 } }, long_app_draw, long_app_on)
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, long_app_draw)
+    }
+    if warmup % 2 == 1 {
+        app.selected = 0
+        w.input_with(mut app, ui.Input.Pan { x: 200.0, y: 200.0, dy: -600.0 }, long_app_draw, long_app_on)
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, long_app_draw)
+    }
+    let samples = Vec.with_capacity<u64>(iters * 2)
+    let sink: u64 = SINK_SEED
+    let trans_ok = true
+    let final_nodes: u64 = 0
+    let final_quads: u64 = 0
+    let final_runs: u64 = 0
+    let final_digest: u64 = 0
+    let a0 = std.perf.heap_allocs()
+    let b0 = std.perf.heap_bytes()
+    for r in 0..iters {
+        if r % 2 == 0 {
+            let t0 = std.sys.Clock.now()
+            let (ok_a, s_a) = step_long_rebuild(mut w, mut app, mut sh, 12u64, 480.0, sink)
+            let t1 = std.sys.Clock.now()
+            samples.push(elapsed_ns(t0, t1))
+            if !ok_a { trans_ok = false }
+            sink = s_a
+            if r == 0 {
+                final_nodes = w.slab.v.decl.len()
+                final_quads = sh.core.fb.quads.len()
+                final_runs = sh.core.fb.runs.len()
+                final_digest = frame_digest(w, final_quads, final_runs, sh.core.fb.clips.len())
+            }
+            let t2 = std.sys.Clock.now()
+            let (ok_b, s_b) = step_long_rebuild(mut w, mut app, mut sh, 240u64, -480.0, sink)
+            let t3 = std.sys.Clock.now()
+            samples.push(elapsed_ns(t2, t3))
+            if !ok_b { trans_ok = false }
+            sink = s_b
+        } else {
+            let t0 = std.sys.Clock.now()
+            let (ok_b, s_b) = step_long_rebuild(mut w, mut app, mut sh, 240u64, 480.0, sink)
+            let t1 = std.sys.Clock.now()
+            samples.push(elapsed_ns(t0, t1))
+            if !ok_b { trans_ok = false }
+            sink = s_b
+            let t2 = std.sys.Clock.now()
+            let (ok_a, s_a) = step_long_rebuild(mut w, mut app, mut sh, 12u64, -480.0, sink)
+            let t3 = std.sys.Clock.now()
+            samples.push(elapsed_ns(t2, t3))
+            if !ok_a { trans_ok = false }
+            sink = s_a
+        }
+    }
+    let warm_allocs = elapsed_ns(a0, std.perf.heap_allocs())
+    let warm_bytes = elapsed_ns(b0, std.perf.heap_bytes())
+    let out_sink = std.u64.black_box(sink)
+    let (med_ns, p95_ns, min_ns) = summarize_times(mut samples)
+    BenchRow {
+        workload: "long",
+        iters: iters * 2,
+        batch: 1,
+        nodes: final_nodes,
+        quads: final_quads,
+        runs: final_runs,
+        median_ns: med_ns,
+        p95_ns,
+        min_ns,
+        insts_per_iter: 0,
+        warm_allocs,
+        warm_bytes,
+        digest: "${final_digest}",
+        sink: "${out_sink}",
+        ok: trans_ok && final_nodes == LONG_NODES && final_quads > 0 && final_runs > 0 && warm_allocs == 0 && out_sink != 0,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_adversarial_dirty_clean(
+    mut w: ui.Scene<UiMsg>,
+    mut app: AdversarialApp,
+    mut sh: ui.Window,
+    narrow: bool,
+    vw: f32,
+    vh: f32,
+    tick_ns: u64,
+    acc: u64,
+) -> (bool, u64) {
+    app.narrow = narrow
+    w.input_with(mut app, ui.Input.Resize { width: vw, height: vh }, adversarial_app_draw, adversarial_app_on)
+    w.invalidate()
+    let k0 = w.step_with(app, mut sh, ui.OutlineText {}, adversarial_app_draw)
+    let rebuilt = k0 is ui.engine.FrameKind.Rebuild { cause: _ }
+    let s1 = sink_step(acc, w.slab.v.decl.len(), sh.core.fb.quads.len(), sh.core.fb.runs.len(), if narrow { 3u64 } else { 1u64 })
+    w.input_with(mut app, ui.Input.Tick { now_ns: tick_ns }, adversarial_app_draw, adversarial_app_on)
+    let k1 = w.step_with(app, mut sh, ui.OutlineText {}, adversarial_app_draw)
+    let idle = k1 is ui.engine.FrameKind.Idle
+    let s2 = sink_step(s1, w.slab.v.decl.len(), sh.core.fb.quads.len(), sh.core.fb.runs.len(), if idle { 0u64 } else { 4u64 })
+    (rebuilt && idle, s2)
+}
+
+/// Times the `adversarial` scene (deep nested flex, alternating dirty/clean frames,
+/// viewport resizes, worst-case word wrap, and rounded clipping).
+pub fn measure_adversarial(warmup: u64, iters: u64) -> BenchRow needs { std.sys.Clock } {
+    let app = adversarial_app()
+    let w = ui.Scene.open<UiMsg>(ADVERSARIAL_NODES + 128, 360.0, 360.0)
+    w.prefer(ui.MotionPref.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, adversarial_app_draw)
+    for k in 0..warmup {
+        let narrow = k % 2 == 0
+        app.narrow = narrow
+        w.input_with(mut app, ui.Input.Resize { width: if narrow { 240.0 } else { 360.0 }, height: if narrow { 320.0 } else { 360.0 } }, adversarial_app_draw, adversarial_app_on)
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, adversarial_app_draw)
+        w.input_with(mut app, ui.Input.Tick { now_ns: (k + 1) * 16_666_667 }, adversarial_app_draw, adversarial_app_on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, adversarial_app_draw)
+    }
+    if warmup % 2 == 1 {
+        app.narrow = false
+        w.input_with(mut app, ui.Input.Resize { width: 360.0, height: 360.0 }, adversarial_app_draw, adversarial_app_on)
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, adversarial_app_draw)
+        w.input_with(mut app, ui.Input.Tick { now_ns: (warmup + 1) * 16_666_667 }, adversarial_app_draw, adversarial_app_on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, adversarial_app_draw)
+    }
+    let samples = Vec.with_capacity<u64>(iters * 2)
+    let sink: u64 = SINK_SEED
+    let trans_ok = true
+    let final_nodes: u64 = 0
+    let final_quads: u64 = 0
+    let final_runs: u64 = 0
+    let final_digest: u64 = 0
+    let a0 = std.perf.heap_allocs()
+    let b0 = std.perf.heap_bytes()
+    let base_ns = (warmup + 2) * 16_666_667
+    for r in 0..iters {
+        let ta = base_ns + r * 33_333_334
+        let tb = ta + 16_666_667
+        if r % 2 == 0 {
+            let t0 = std.sys.Clock.now()
+            let (ok_a, s_a) = step_adversarial_dirty_clean(mut w, mut app, mut sh, false, 360.0, 360.0, ta, sink)
+            let t1 = std.sys.Clock.now()
+            samples.push(elapsed_ns(t0, t1))
+            if !ok_a { trans_ok = false }
+            sink = s_a
+            if r == 0 {
+                final_nodes = w.slab.v.decl.len()
+                final_quads = sh.core.fb.quads.len()
+                final_runs = sh.core.fb.runs.len()
+                final_digest = frame_digest(w, final_quads, final_runs, sh.core.fb.clips.len())
+            }
+            let t2 = std.sys.Clock.now()
+            let (ok_b, s_b) = step_adversarial_dirty_clean(mut w, mut app, mut sh, true, 240.0, 320.0, tb, sink)
+            let t3 = std.sys.Clock.now()
+            samples.push(elapsed_ns(t2, t3))
+            if !ok_b { trans_ok = false }
+            sink = s_b
+        } else {
+            let t0 = std.sys.Clock.now()
+            let (ok_b, s_b) = step_adversarial_dirty_clean(mut w, mut app, mut sh, true, 240.0, 320.0, ta, sink)
+            let t1 = std.sys.Clock.now()
+            samples.push(elapsed_ns(t0, t1))
+            if !ok_b { trans_ok = false }
+            sink = s_b
+            let t2 = std.sys.Clock.now()
+            let (ok_a, s_a) = step_adversarial_dirty_clean(mut w, mut app, mut sh, false, 360.0, 360.0, tb, sink)
+            let t3 = std.sys.Clock.now()
+            samples.push(elapsed_ns(t2, t3))
+            if !ok_a { trans_ok = false }
+            sink = s_a
+        }
+    }
+    let warm_allocs = elapsed_ns(a0, std.perf.heap_allocs())
+    let warm_bytes = elapsed_ns(b0, std.perf.heap_bytes())
+    let out_sink = std.u64.black_box(sink)
+    let (med_ns, p95_ns, min_ns) = summarize_times(mut samples)
+    BenchRow {
+        workload: "adversarial",
+        iters: iters * 2,
+        batch: 1,
+        nodes: final_nodes,
+        quads: final_quads,
+        runs: final_runs,
+        median_ns: med_ns,
+        p95_ns,
+        min_ns,
+        insts_per_iter: 0,
+        warm_allocs,
+        warm_bytes,
+        digest: "${final_digest}",
+        sink: "${out_sink}",
+        ok: trans_ok && final_nodes == ADVERSARIAL_NODES && final_quads > 0 && final_runs > 0 && warm_allocs == 0 && out_sink != 0,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_noop_batch(mut w: ui.Scene<UiMsg>, mut app: TypicalApp, mut sh: ui.Window, base_ns: u64, batch: u64, acc: u64) -> (bool, u64) {
+    let all_idle = true
+    let cur = acc
+    for k in 0..batch {
+        w.input_with(mut app, ui.Input.Tick { now_ns: base_ns + k * 1_000_000 }, typical_app_draw, typical_app_on)
+        let idle = w.step_with(app, mut sh, ui.OutlineText {}, typical_app_draw) is ui.engine.FrameKind.Idle
+        if !idle { all_idle = false }
+        cur = sink_step(cur, w.slab.v.decl.len(), sh.core.fb.quads.len(), sh.core.fb.runs.len(), if idle { 0u64 } else { 1u64 })
+    }
+    (all_idle, cur)
+}
+
+/// Moves the pointer to `(x, y)`, picks the control under the pointer, steps the scene, and
+/// returns `(hit_and_no_rebuild, hit_owner_key, next_sink)`.
+@budget(max_heap_allocs: 0)
+pub fn step_hover_at(
+    mut w: ui.Scene<UiMsg>,
+    mut app: TypicalApp,
+    mut sh: ui.Window,
+    x: f32,
+    y: f32,
+    acc: u64,
+) -> (bool, u64, u64) {
+    w.input_with(mut app, ui.Input.Move { x, y }, typical_app_draw, typical_app_on)
+    let hit_key: u64 = if w.pick(.Control, x, y) is .Some(p) { p.target.owner.key } else { 0u64 }
+    let kind = w.step_with(app, mut sh, ui.OutlineText {}, typical_app_draw)
+    let no_rebuild = !(kind is ui.engine.FrameKind.Rebuild { cause: _ })
+    let kind_bit: u64 = if kind is ui.engine.FrameKind.Paint { 1u64 } else { 0u64 }
+    let next = sink_step(acc, w.slab.v.decl.len(), sh.core.fb.quads.len(), sh.core.fb.runs.len(), hit_key ^ kind_bit)
+    (no_rebuild && hit_key != 0u64, hit_key, next)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_hover_batch(mut w: ui.Scene<UiMsg>, mut app: TypicalApp, mut sh: ui.Window, batch: u64, acc: u64) -> (bool, u64) {
+    let all_ok = true
+    let cur = acc
+    let key_a: u64 = 0
+    let key_b: u64 = 0
+    for k in 0..batch {
+        let is_a = k % 2 == 0
+        let y: f32 = if is_a { HOVER_Y_A } else { HOVER_Y_B }
+        let (ok, key, next) = step_hover_at(mut w, mut app, mut sh, HOVER_X, y, cur)
+        if !ok { all_ok = false }
+        if is_a { key_a = key } else { key_b = key }
+        cur = next
+    }
+    let distinct = batch < 2 || (key_a != 0u64 && key_b != 0u64 && key_a != key_b)
+    (all_ok && distinct, cur)
+}
+
+/// Times `noop_warm_frame` and `steady_hover` in alternating order, proving zero warm heap
+/// allocations under `@budget(max_heap_allocs: 0)` and `std.perf.heap_allocs()`.
+pub fn measure_warm_pair(warmup: u64, iters: u64) -> (BenchRow, BenchRow) needs { std.sys.Clock } {
+    let noop_batch: u64 = 64
+    let hover_batch: u64 = 16
+    let app_idle = typical_app(false)
+    let app_hover = typical_app(false)
+    let w_idle = ui.Scene.open<UiMsg>(TYPICAL_NODES + 64, 1024.0, 640.0)
+    let w_hover = ui.Scene.open<UiMsg>(TYPICAL_NODES + 64, 1024.0, 640.0)
+    w_idle.prefer(ui.MotionPref.Instant)
+    // `steady_hover` runs in the default `.Full` motion mode.
+    let sh_idle = ui.Window.headless(ui.tokens.Theme.Dark)
+    let sh_hover = ui.Window.headless(ui.tokens.Theme.Dark)
+
+    let _ = w_idle.step_with(app_idle, mut sh_idle, ui.OutlineText {}, typical_app_draw)
+    let _ = w_hover.step_with(app_hover, mut sh_hover, ui.OutlineText {}, typical_app_draw)
+    for k in 0..warmup {
+        w_idle.input_with(mut app_idle, ui.Input.Tick { now_ns: (k + 1) * 16_666_667 }, typical_app_draw, typical_app_on)
+        let _ = w_idle.step_with(app_idle, mut sh_idle, ui.OutlineText {}, typical_app_draw)
+        let y: f32 = if k % 2 == 0 { HOVER_Y_A } else { HOVER_Y_B }
+        w_hover.input_with(mut app_hover, ui.Input.Move { x: HOVER_X, y }, typical_app_draw, typical_app_on)
+        let _ = w_hover.step_with(app_hover, mut sh_hover, ui.OutlineText {}, typical_app_draw)
+    }
+    if warmup % 2 == 1 {
+        w_hover.input_with(mut app_hover, ui.Input.Move { x: HOVER_X, y: HOVER_Y_B }, typical_app_draw, typical_app_on)
+        let _ = w_hover.step_with(app_hover, mut sh_hover, ui.OutlineText {}, typical_app_draw)
+    }
+
+    let s_idle = Vec.with_capacity<u64>(iters * 2)
+    let s_hover = Vec.with_capacity<u64>(iters * 2)
+    let sink_idle: u64 = SINK_SEED
+    let sink_hover: u64 = SINK_SEED
+    let idle_ok = true
+    let hover_ok = true
+    let a0 = std.perf.heap_allocs()
+    let b0 = std.perf.heap_bytes()
+    let base_ns = (warmup + 2) * 16_666_667
+    let hover_hits0 = w_hover.hover_fast_hits
+    for r in 0..iters {
+        let ta = base_ns + r * 200_000_000
+        let tb = ta + 100_000_000
+        if r % 2 == 0 {
+            let t0 = std.sys.Clock.now()
+            let (ok_i1, si1) = step_noop_batch(mut w_idle, mut app_idle, mut sh_idle, ta, noop_batch, sink_idle)
+            let t1 = std.sys.Clock.now()
+            s_idle.push(elapsed_ns(t0, t1) / noop_batch)
+            if !ok_i1 { idle_ok = false }
+            sink_idle = si1
+            let t2 = std.sys.Clock.now()
+            let (ok_h1, sh1) = step_hover_batch(mut w_hover, mut app_hover, mut sh_hover, hover_batch, sink_hover)
+            let t3 = std.sys.Clock.now()
+            s_hover.push(elapsed_ns(t2, t3) / hover_batch)
+            if !ok_h1 { hover_ok = false }
+            sink_hover = sh1
+            let t4 = std.sys.Clock.now()
+            let (ok_h2, sh2) = step_hover_batch(mut w_hover, mut app_hover, mut sh_hover, hover_batch, sink_hover)
+            let t5 = std.sys.Clock.now()
+            s_hover.push(elapsed_ns(t4, t5) / hover_batch)
+            if !ok_h2 { hover_ok = false }
+            sink_hover = sh2
+            let t6 = std.sys.Clock.now()
+            let (ok_i2, si2) = step_noop_batch(mut w_idle, mut app_idle, mut sh_idle, tb, noop_batch, sink_idle)
+            let t7 = std.sys.Clock.now()
+            s_idle.push(elapsed_ns(t6, t7) / noop_batch)
+            if !ok_i2 { idle_ok = false }
+            sink_idle = si2
+        } else {
+            let t0 = std.sys.Clock.now()
+            let (ok_h1, sh1) = step_hover_batch(mut w_hover, mut app_hover, mut sh_hover, hover_batch, sink_hover)
+            let t1 = std.sys.Clock.now()
+            s_hover.push(elapsed_ns(t0, t1) / hover_batch)
+            if !ok_h1 { hover_ok = false }
+            sink_hover = sh1
+            let t2 = std.sys.Clock.now()
+            let (ok_i1, si1) = step_noop_batch(mut w_idle, mut app_idle, mut sh_idle, ta, noop_batch, sink_idle)
+            let t3 = std.sys.Clock.now()
+            s_idle.push(elapsed_ns(t2, t3) / noop_batch)
+            if !ok_i1 { idle_ok = false }
+            sink_idle = si1
+            let t4 = std.sys.Clock.now()
+            let (ok_i2, si2) = step_noop_batch(mut w_idle, mut app_idle, mut sh_idle, tb, noop_batch, sink_idle)
+            let t5 = std.sys.Clock.now()
+            s_idle.push(elapsed_ns(t4, t5) / noop_batch)
+            if !ok_i2 { idle_ok = false }
+            sink_idle = si2
+            let t6 = std.sys.Clock.now()
+            let (ok_h2, sh2) = step_hover_batch(mut w_hover, mut app_hover, mut sh_hover, hover_batch, sink_hover)
+            let t7 = std.sys.Clock.now()
+            s_hover.push(elapsed_ns(t6, t7) / hover_batch)
+            if !ok_h2 { hover_ok = false }
+            sink_hover = sh2
+        }
+    }
+    let warm_allocs = elapsed_ns(a0, std.perf.heap_allocs())
+    let warm_bytes = elapsed_ns(b0, std.perf.heap_bytes())
+    let out_si = std.u64.black_box(sink_idle)
+    let out_sh = std.u64.black_box(sink_hover)
+
+    let (mi, p95i, mini) = summarize_times(mut s_idle)
+    let (mh, p95h, minh) = summarize_times(mut s_hover)
+    let qi = sh_idle.core.fb.quads.len()
+    let ri = sh_idle.core.fb.runs.len()
+    let qh = sh_hover.core.fb.quads.len()
+    let rh = sh_hover.core.fb.runs.len()
+
+    let row_idle = BenchRow {
+        workload: "noop_warm_frame",
+        iters: iters * 2,
+        batch: noop_batch,
+        nodes: w_idle.slab.v.decl.len(),
+        quads: qi,
+        runs: ri,
+        median_ns: mi,
+        p95_ns: p95i,
+        min_ns: mini,
+        insts_per_iter: 0,
+        warm_allocs,
+        warm_bytes,
+        digest: "${frame_digest(w_idle, qi, ri, sh_idle.core.fb.clips.len())}",
+        sink: "${out_si}",
+        ok: idle_ok && warm_allocs == 0 && warm_bytes == 0 && out_si != 0,
+    }
+    let row_hover = BenchRow {
+        workload: "steady_hover",
+        iters: iters * 2,
+        batch: hover_batch,
+        nodes: w_hover.slab.v.decl.len(),
+        quads: qh,
+        runs: rh,
+        median_ns: mh,
+        p95_ns: p95h,
+        min_ns: minh,
+        insts_per_iter: 0,
+        warm_allocs,
+        warm_bytes,
+        digest: "${frame_digest(w_hover, qh, rh, sh_hover.core.fb.clips.len())}",
+        sink: "${out_sh}",
+        ok: hover_ok
+            && warm_allocs == 0
+            && warm_bytes == 0
+            && out_sh != 0
+            && w_hover.motion.pref is ui.MotionPref.Full
+            && (iters == 0u64 || w_hover.hover_fast_hits > hover_hits0),
+    }
+    (row_idle, row_hover)
+}
+
+/// Message type for the `probe_long` workload.
+pub enum ProbeMsg {
+    Noop
+    FocusSearch
+    Edit(ui.FieldChange)
+}
+
+/// Probe workload (`probe_long`): wraps the 2,505-node `long` list under a search field, a drag
+/// grip, and an `on_input` container so wheel, move, drag, and field-edit probes can be timed.
+pub struct ProbeLongApp {
+    long: LongApp
+    search: ui.TextField
+    edits: u64 = 0u64
+}
+
+/// Builds a `ProbeLongApp` with an empty search field.
+pub fn probe_long_app() -> ProbeLongApp {
+    ProbeLongApp { long: long_app(), search: ui.TextField {} }
+}
+
+/// Draws the `probe_long` scene: shell -> bar (search field + drag grip) + body (long list), with
+/// `on_input` attached to the body container.
+pub fn probe_long_draw(s: ProbeLongApp, mut v: ui.View<ProbeMsg>) {
+    v.col("shell", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.row("bar", ui.Box { h: .Fixed(32.0), gap: 8.0 }, |mut v| {
+            v.text_field("search", "Search", s.search, ui.FieldSpec { w: .Fixed(180.0), h: .Fixed(24.0) }, |move ch| ProbeMsg.Edit(move ch))
+            v.col("grip", ui.Box { w: .Fixed(40.0), h: .Fixed(24.0) }, |mut v| {
+                v.on_drag(|_ev: ui.DragEvent| -> Option<ProbeMsg> { .None })
+            })
+        })
+        v.col("body", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            v.scope("long", |move _m: UiMsg| -> ProbeMsg { ProbeMsg.Noop }, |mut lv| {
+                long_app_draw(s.long, mut lv)
+            })
+        })
+        v.on_input(|move e| match e.kind {
+            .Wheel { .. } => .Take
+            .Move => .Pass
+            _ => .Pass
+        })
+    })
+}
+
+/// Applies a `ProbeMsg` transition to `ProbeLongApp` and returns pending commands.
+pub fn probe_long_on(mut s: ProbeLongApp, move msg: ProbeMsg, move cmds: ui.Cmds<ProbeMsg>) -> ui.Cmds<ProbeMsg> {
+    match msg {
+        .Noop => ()
+        .FocusSearch => { cmds.focus(ui.key("shell").child("bar").child("search")) }
+        .Edit(change) => {
+            let _ = s.search.apply_change(change)
+            s.edits += 1u64
+        }
+    }
+    cmds
+}
+
+/// Draws the `probe_long` scene once, focuses its search field, and returns `full_nodes`.
+pub fn probe_long_ready(mut w: ui.Scene<ProbeMsg>, mut app: ProbeLongApp, mut sh: ui.Window) -> u64 {
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, probe_long_draw)
+    let full = w.slab.v.decl.len()
+    ui.dispatch_with(mut w, mut app, ProbeMsg.FocusSearch, probe_long_draw, probe_long_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, probe_long_draw)
+    full
+}
+
+fn probe_wheel_batch(mut w: ui.Scene<ProbeMsg>, mut app: ProbeLongApp, batch: u64, acc: u64) -> (bool, u64) {
+    let ok = true
+    let cur = acc
+    for _ in 0..batch {
+        w.last_probe_nodes = 0u64
+        w.input_with(mut app, ui.Input.Wheel { x: 200.0, y: 200.0, dy: 24.0 }, probe_long_draw, probe_long_on)
+        if w.last_probe_nodes == 0u64 || w.last_probe_nodes > 8u64 { ok = false }
+        if w.pending is ui.engine.FrameKind.Rebuild { cause: _ } { ok = false }
+        if !(w.pending is ui.engine.FrameKind.Idle) || w.scroll_moved { ok = false }
+        cur = sink_step(cur, w.slab.v.decl.len(), w.last_probe_nodes, 0u64, 1u64)
+    }
+    (ok, cur)
+}
+
+fn probe_move_batch(mut w: ui.Scene<ProbeMsg>, mut app: ProbeLongApp, body_id: ui.Id, batch: u64, acc: u64) -> (bool, u64) {
+    let ok = true
+    let cur = acc
+    for k in 0..batch {
+        let x: f32 = if k % 2 == 0 { 120.0 } else { 124.0 }
+        w.last_probe_nodes = 0u64
+        w.input_with(mut app, ui.Input.Move { x, y: 200.0 }, probe_long_draw, probe_long_on)
+        if w.last_probe_nodes == 0u64 || w.last_probe_nodes > 8u64 { ok = false }
+        if w.pending is ui.engine.FrameKind.Rebuild { cause: _ } { ok = false }
+        if !(w.eph.input_hover is .Some(t) && t.owner.key == body_id.bits) { ok = false }
+        cur = sink_step(cur, w.slab.v.decl.len(), w.last_probe_nodes, 0u64, 2u64)
+    }
+    (ok, cur)
+}
+
+fn probe_drag_batch(mut w: ui.Scene<ProbeMsg>, mut app: ProbeLongApp, grip_id: ui.Id, batch: u64, gx: f32, gy: f32, acc: u64) -> (bool, u64) {
+    let ok = true
+    let cur = acc
+    if !w.is_dragging() { ok = false }
+    for k in 0..batch {
+        let x: f32 = if k % 2 == 0 { gx + 8.0 } else { gx + 16.0 }
+        w.last_probe_nodes = 0u64
+        w.input_with(mut app, ui.Input.Move { x, y: gy }, probe_long_draw, probe_long_on)
+        if w.last_probe_nodes == 0u64 || w.last_probe_nodes > 8u64 { ok = false }
+        if w.pending is ui.engine.FrameKind.Rebuild { cause: _ } { ok = false }
+        if !(w.is_dragging() && w.eph.press == grip_id) { ok = false }
+        cur = sink_step(cur, w.slab.v.decl.len(), w.last_probe_nodes, 0u64, 3u64)
+    }
+    (ok, cur)
+}
+
+fn probe_typing_batch(mut w: ui.Scene<ProbeMsg>, mut app: ProbeLongApp, batch: u64, acc: u64) -> (bool, u64) {
+    let ok = true
+    let cur = acc
+    for k in 0..batch {
+        let is_char = k % 2 == 0
+        if is_char {
+            w.last_probe_nodes = 0u64
+            w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Char { ch: 'a' }, mods: ui.Mods {} }, probe_long_draw, probe_long_on)
+        } else {
+            w.last_probe_nodes = 0u64
+            w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Backspace, mods: ui.Mods {} }, probe_long_draw, probe_long_on)
+        }
+        if w.last_probe_nodes == 0u64 || w.last_probe_nodes > 8u64 { ok = false }
+        if is_char {
+            if app.search.value != "a" { ok = false }
+        } else {
+            if app.search.value != "" { ok = false }
+        }
+        cur = sink_step(cur, w.slab.v.decl.len(), w.last_probe_nodes, app.edits, 4u64)
+    }
+    (ok, cur)
+}
+
+/// Times the `probe_long` workload: pruned wheel, pointer move, drag, and field-edit probes
+/// over the 2,505-node `long` tree wrapped in the probe shell.
+pub fn measure_probe_suite(warmup: u64, iters: u64) -> Vec<BenchRow> needs { std.sys.Clock } {
+    let rows = Vec.with_capacity<BenchRow>(4)
+    let cap = LONG_NODES + 64u64
+
+    // wheel_probe_long
+    let wheel_app = probe_long_app()
+    let wheel = ui.Scene.open<ProbeMsg>(cap, 1024.0, 720.0)
+    wheel.prefer(ui.MotionPref.Instant)
+    let wheel_sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = probe_long_ready(mut wheel, mut wheel_app, mut wheel_sh)
+    wheel.last_probe_nodes = 0u64
+    wheel.input_with(mut wheel_app, ui.Input.Wheel { x: 200.0, y: 200.0, dy: 24.0 }, probe_long_draw, probe_long_on)
+    let wheel_nodes = wheel.last_probe_nodes
+    for _ in 0..warmup {
+        wheel.input_with(mut wheel_app, ui.Input.Wheel { x: 200.0, y: 200.0, dy: 24.0 }, probe_long_draw, probe_long_on)
+    }
+    let wheel_samples = Vec.with_capacity<u64>(iters)
+    let wheel_sink: u64 = SINK_SEED
+    let wheel_ok = true
+    let wheel_a0 = std.perf.heap_allocs()
+    let wheel_b0 = std.perf.heap_bytes()
+    for _ in 0..iters {
+        let t0 = std.sys.Clock.now()
+        let (ok_r, sink_r) = probe_wheel_batch(mut wheel, mut wheel_app, 16u64, wheel_sink)
+        let t1 = std.sys.Clock.now()
+        wheel_samples.push(elapsed_ns(t0, t1) / 16u64)
+        if !ok_r { wheel_ok = false }
+        wheel_sink = sink_r
+    }
+    let wheel_allocs = elapsed_ns(wheel_a0, std.perf.heap_allocs())
+    let wheel_bytes = elapsed_ns(wheel_b0, std.perf.heap_bytes())
+    let wheel_out = std.u64.black_box(wheel_sink)
+    let (wheel_med, wheel_p95, wheel_min) = summarize_times(mut wheel_samples)
+    let wheel_quads = wheel_sh.core.fb.quads.len()
+    let wheel_runs = wheel_sh.core.fb.runs.len()
+    rows.push(BenchRow {
+        workload: "wheel_probe_long",
+        iters: iters,
+        batch: 16u64,
+        nodes: wheel_nodes,
+        quads: wheel_quads,
+        runs: wheel_runs,
+        median_ns: wheel_med,
+        p95_ns: wheel_p95,
+        min_ns: wheel_min,
+        insts_per_iter: 0u64,
+        warm_allocs: wheel_allocs,
+        warm_bytes: wheel_bytes,
+        digest: "${frame_digest(wheel, wheel_quads, wheel_runs, wheel_sh.core.fb.clips.len())}",
+        sink: "${wheel_out}",
+        ok: wheel_ok && wheel_nodes > 0u64 && wheel_nodes <= 8u64 && wheel_allocs == 0u64 && wheel_bytes == 0u64,
+    })
+
+    // on_input_move_long
+    let move_app = probe_long_app()
+    let mv = ui.Scene.open<ProbeMsg>(cap, 1024.0, 720.0)
+    mv.prefer(ui.MotionPref.Instant)
+    let move_sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = probe_long_ready(mut mv, mut move_app, mut move_sh)
+    let body_id = ui.key("shell").child("body")
+    mv.last_probe_nodes = 0u64
+    mv.input_with(mut move_app, ui.Input.Move { x: 120.0, y: 200.0 }, probe_long_draw, probe_long_on)
+    let move_nodes = mv.last_probe_nodes
+    let move_body_ok = mv.eph.input_hover is .Some(t) && t.owner.key == body_id.bits
+    for _ in 0..warmup {
+        mv.input_with(mut move_app, ui.Input.Move { x: 120.0, y: 200.0 }, probe_long_draw, probe_long_on)
+    }
+    let move_samples = Vec.with_capacity<u64>(iters)
+    let move_sink: u64 = SINK_SEED
+    let move_ok = true
+    let move_a0 = std.perf.heap_allocs()
+    let move_b0 = std.perf.heap_bytes()
+    for _ in 0..iters {
+        let t0 = std.sys.Clock.now()
+        let (ok_r, sink_r) = probe_move_batch(mut mv, mut move_app, body_id, 16u64, move_sink)
+        let t1 = std.sys.Clock.now()
+        move_samples.push(elapsed_ns(t0, t1) / 16u64)
+        if !ok_r { move_ok = false }
+        move_sink = sink_r
+    }
+    let move_allocs = elapsed_ns(move_a0, std.perf.heap_allocs())
+    let move_bytes = elapsed_ns(move_b0, std.perf.heap_bytes())
+    let move_out = std.u64.black_box(move_sink)
+    let (move_med, move_p95, move_min) = summarize_times(mut move_samples)
+    let move_quads = move_sh.core.fb.quads.len()
+    let move_runs = move_sh.core.fb.runs.len()
+    rows.push(BenchRow {
+        workload: "on_input_move_long",
+        iters: iters,
+        batch: 16u64,
+        nodes: move_nodes,
+        quads: move_quads,
+        runs: move_runs,
+        median_ns: move_med,
+        p95_ns: move_p95,
+        min_ns: move_min,
+        insts_per_iter: 0u64,
+        warm_allocs: move_allocs,
+        warm_bytes: move_bytes,
+        digest: "${frame_digest(mv, move_quads, move_runs, move_sh.core.fb.clips.len())}",
+        sink: "${move_out}",
+        ok: move_ok && move_body_ok && move_nodes > 0u64 && move_nodes <= 8u64 && move_allocs == 0u64 && move_bytes == 0u64,
+    })
+
+    // drag_probe_long
+    let drag_app = probe_long_app()
+    let drag = ui.Scene.open<ProbeMsg>(cap, 1024.0, 720.0)
+    drag.prefer(ui.MotionPref.Instant)
+    let drag_sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = probe_long_ready(mut drag, mut drag_app, mut drag_sh)
+    let grip_id = ui.key("shell").child("bar").child("grip")
+    let gr = drag.rect_of(grip_id) ?? ui.Rect.zero()
+    let gx = gr.x + gr.w * 0.5
+    let gy = gr.y + gr.h * 0.5
+    drag.last_probe_nodes = 0u64
+    drag.input_with(mut drag_app, ui.Input.Down { x: gx, y: gy }, probe_long_draw, probe_long_on)
+    drag.last_probe_nodes = 0u64
+    drag.input_with(mut drag_app, ui.Input.Move { x: gx + 8.0, y: gy }, probe_long_draw, probe_long_on)
+    let drag_nodes = drag.last_probe_nodes
+    for _ in 0..warmup {
+        let _ = probe_drag_batch(mut drag, mut drag_app, grip_id, 16u64, gx, gy, SINK_SEED)
+    }
+    let drag_samples = Vec.with_capacity<u64>(iters)
+    let drag_sink: u64 = SINK_SEED
+    let drag_ok = true
+    let drag_a0 = std.perf.heap_allocs()
+    let drag_b0 = std.perf.heap_bytes()
+    for _ in 0..iters {
+        let t0 = std.sys.Clock.now()
+        let (ok_r, sink_r) = probe_drag_batch(mut drag, mut drag_app, grip_id, 16u64, gx, gy, drag_sink)
+        let t1 = std.sys.Clock.now()
+        drag_samples.push(elapsed_ns(t0, t1) / 16u64)
+        if !ok_r { drag_ok = false }
+        drag_sink = sink_r
+    }
+    let drag_allocs = elapsed_ns(drag_a0, std.perf.heap_allocs())
+    let drag_bytes = elapsed_ns(drag_b0, std.perf.heap_bytes())
+    let drag_out = std.u64.black_box(drag_sink)
+    let (drag_med, drag_p95, drag_min) = summarize_times(mut drag_samples)
+    let drag_quads = drag_sh.core.fb.quads.len()
+    let drag_runs = drag_sh.core.fb.runs.len()
+    rows.push(BenchRow {
+        workload: "drag_probe_long",
+        iters: iters,
+        batch: 16u64,
+        nodes: drag_nodes,
+        quads: drag_quads,
+        runs: drag_runs,
+        median_ns: drag_med,
+        p95_ns: drag_p95,
+        min_ns: drag_min,
+        insts_per_iter: 0u64,
+        warm_allocs: drag_allocs,
+        warm_bytes: drag_bytes,
+        digest: "${frame_digest(drag, drag_quads, drag_runs, drag_sh.core.fb.clips.len())}",
+        sink: "${drag_out}",
+        ok: drag_ok && drag.is_dragging() && drag.eph.press == grip_id && drag_nodes > 0u64 && drag_nodes <= 8u64 && drag_allocs == 0u64 && drag_bytes == 0u64,
+    })
+
+    // typing_probe_long
+    let type_app = probe_long_app()
+    let typ = ui.Scene.open<ProbeMsg>(cap, 1024.0, 720.0)
+    typ.prefer(ui.MotionPref.Instant)
+    let typ_sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = probe_long_ready(mut typ, mut type_app, mut typ_sh)
+    typ.last_probe_nodes = 0u64
+    typ.input_with(mut type_app, ui.Input.Key { key: ui.KeyIn.Char { ch: 'a' }, mods: ui.Mods {} }, probe_long_draw, probe_long_on)
+    let typing_nodes = typ.last_probe_nodes
+    typ.last_probe_nodes = 0u64
+    typ.input_with(mut type_app, ui.Input.Key { key: ui.KeyIn.Backspace, mods: ui.Mods {} }, probe_long_draw, probe_long_on)
+    for _ in 0..warmup {
+        let _ = probe_typing_batch(mut typ, mut type_app, 4u64, SINK_SEED)
+    }
+    type_app.edits = 0u64
+    let typing_samples = Vec.with_capacity<u64>(iters)
+    let typing_sink: u64 = SINK_SEED
+    let typing_ok = true
+    let typing_a0 = std.perf.heap_allocs()
+    let typing_b0 = std.perf.heap_bytes()
+    for _ in 0..iters {
+        let t0 = std.sys.Clock.now()
+        let (ok_r, sink_r) = probe_typing_batch(mut typ, mut type_app, 4u64, typing_sink)
+        let t1 = std.sys.Clock.now()
+        typing_samples.push(elapsed_ns(t0, t1) / 4u64)
+        if !ok_r { typing_ok = false }
+        typing_sink = sink_r
+    }
+    let typing_allocs = elapsed_ns(typing_a0, std.perf.heap_allocs())
+    let typing_bytes = elapsed_ns(typing_b0, std.perf.heap_bytes())
+    let typing_out = std.u64.black_box(typing_sink)
+    let (typing_med, typing_p95, typing_min) = summarize_times(mut typing_samples)
+    let typing_quads = typ_sh.core.fb.quads.len()
+    let typing_runs = typ_sh.core.fb.runs.len()
+    rows.push(BenchRow {
+        workload: "typing_probe_long",
+        iters: iters,
+        batch: 4u64,
+        nodes: typing_nodes,
+        quads: typing_quads,
+        runs: typing_runs,
+        median_ns: typing_med,
+        p95_ns: typing_p95,
+        min_ns: typing_min,
+        insts_per_iter: 0u64,
+        warm_allocs: typing_allocs,
+        warm_bytes: typing_bytes,
+        digest: "${frame_digest(typ, typing_quads, typing_runs, typ_sh.core.fb.clips.len())}",
+        sink: "${typing_out}",
+        ok: typing_ok && typing_nodes > 0u64 && typing_nodes <= 8u64,
+    })
+
+    rows
+}
+
+priv fn push_pad_right(mut out: str, s: str, width: u64) {
+    out.push(s)
+    if s.len() < width {
+        for _ in 0..(width - s.len()) { out.push(" ") }
+    }
+}
+
+priv fn push_pad_left(mut out: str, s: str, width: u64) {
+    if s.len() < width {
+        for _ in 0..(width - s.len()) { out.push(" ") }
+    }
+    out.push(s)
+}
+
+priv fn push_pad_left_u64(mut out: str, v: u64, width: u64) {
+    push_pad_left(mut out, "${v}", width)
+}
+
+priv fn format_table(rep: BenchReport) -> str {
+    let out = "type           size  align  status\n"
+    for p in rep.sizes {
+        push_pad_right(mut out, p.name, 14)
+        push_pad_left_u64(mut out, p.actual_bytes, 5)
+        push_pad_left_u64(mut out, p.actual_align, 7)
+        out.push(if p.ok { "  ok\n" } else { "  MISMATCH\n" })
+    }
+    if rep.rows.len() > 0 {
+        out.push("\nworkload            nodes  quads   runs  median_ns    p95_ns    min_ns  allocs                  sink  status\n")
+        for r in rep.rows {
+            push_pad_right(mut out, r.workload, 18)
+            push_pad_left_u64(mut out, r.nodes, 7)
+            push_pad_left_u64(mut out, r.quads, 7)
+            push_pad_left_u64(mut out, r.runs, 7)
+            push_pad_left_u64(mut out, r.median_ns, 11)
+            push_pad_left_u64(mut out, r.p95_ns, 10)
+            push_pad_left_u64(mut out, r.min_ns, 10)
+            push_pad_left_u64(mut out, r.warm_allocs, 8)
+            push_pad_left(mut out, r.sink, 22)
+            out.push(if r.ok { "  ok\n" } else { "  FAIL\n" })
+        }
+        out.push("\nprojection: hits=${rep.projection_hits} quads=${rep.projection_quads} runs=${rep.projection_runs} allocs=${rep.projection_allocs} lint_findings=${rep.lint_findings} peak_rss_mib=${rep.peak_rss_mib}\n")
+    }
+    out
+}
+
+priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("ui-bench: failed writing stdout")
+            1u8
+        }
+    }
+}
+
+priv fn usage_text() -> str {
+    "usage: ui-bench [--iters N] [--warmup N] [--suite short|typical|long|adversarial|warm|probe|all] [--check-sizes] [--format json|table] [--table]\n"
+}
+
+/// CLI entrypoint for `bench/ui`. Exits 0 on pass, 2 on invalid arguments, 3 on failed pin/gate.
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+    } {
+        let iters: u64 = DEFAULT_ITERS
+        let warmup: u64 = DEFAULT_WARMUP
+        let sel: SuiteSel = SuiteSel.All
+        let fmt: OutFmt = OutFmt.Json
+        let check_sizes: bool = false
+        let i: u64 = 0
+        while std.sys.Env.arg(i) is .Some(arg) {
+            if arg == "-h" || arg == "--help" {
+                return write_stdout(usage_text())
+            } else if arg == "--check-sizes" {
+                check_sizes = true
+            } else if arg == "--table" {
+                fmt = OutFmt.Table
+            } else if arg == "--iters" {
+                i += 1
+                let .Some(raw) = std.sys.Env.arg(i) else {
+                    std.sys.Stdio.eprintln("ui-bench: --iters requires a positive integer")
+                    return 2u8
+                }
+                let .Some(v) = parse_bounded_u64(raw, MAX_ITERS) else {
+                    std.sys.Stdio.eprintln("ui-bench: --iters must be in 1..=${MAX_ITERS}")
+                    return 2u8
+                }
+                iters = v
+            } else if arg == "--warmup" {
+                i += 1
+                let .Some(raw) = std.sys.Env.arg(i) else {
+                    std.sys.Stdio.eprintln("ui-bench: --warmup requires a positive integer")
+                    return 2u8
+                }
+                let .Some(v) = parse_bounded_u64(raw, MAX_WARMUP) else {
+                    std.sys.Stdio.eprintln("ui-bench: --warmup must be in 1..=${MAX_WARMUP}")
+                    return 2u8
+                }
+                warmup = v
+            } else if arg == "--suite" {
+                i += 1
+                let .Some(raw) = std.sys.Env.arg(i) else {
+                    std.sys.Stdio.eprintln("ui-bench: --suite requires a value")
+                    return 2u8
+                }
+                let .Some(s) = parse_suite(raw) else {
+                    std.sys.Stdio.eprintln("ui-bench: unknown suite (expected short|typical|long|adversarial|warm|probe|all)")
+                    return 2u8
+                }
+                sel = s
+            } else if arg == "--format" {
+                i += 1
+                let .Some(raw) = std.sys.Env.arg(i) else {
+                    std.sys.Stdio.eprintln("ui-bench: --format requires json or table")
+                    return 2u8
+                }
+                if raw == "json" { fmt = OutFmt.Json }
+                else if raw == "table" { fmt = OutFmt.Table }
+                else {
+                    std.sys.Stdio.eprintln("ui-bench: unknown format (expected json or table)")
+                    return 2u8
+                }
+            } else {
+                std.sys.Stdio.eprintln("ui-bench: unknown argument: ${arg}")
+                return 2u8
+            }
+            i += 1
+        }
+
+        let sizes = check_size_pins()
+        let sizes_ok = all_sizes_ok(sizes)
+        let rows: Vec<BenchRow> = []
+        let proj_allocs: u64 = 0
+        let proj_hits: u64 = 0
+        let proj_quads: u64 = 0
+        let proj_runs: u64 = 0
+        let lint_findings: u64 = 0
+        let proj_ok = true
+
+        if !check_sizes && sizes_ok {
+            if sel == SuiteSel.All || sel == SuiteSel.Short {
+                rows.push(measure_short(warmup, iters))
+            }
+            if sel == SuiteSel.All || sel == SuiteSel.Typical {
+                let (rf, rm, findings) = measure_typical_pair(warmup, iters)
+                lint_findings = findings
+                rows.push(move rf)
+                rows.push(move rm)
+            }
+            if sel == SuiteSel.All || sel == SuiteSel.Long {
+                rows.push(measure_long(warmup, iters))
+            }
+            if sel == SuiteSel.All || sel == SuiteSel.Adversarial {
+                rows.push(measure_adversarial(warmup, iters))
+            }
+            if sel == SuiteSel.All || sel == SuiteSel.Warm {
+                let (ri, rh) = measure_warm_pair(warmup, iters)
+                rows.push(move ri)
+                rows.push(move rh)
+            }
+            if sel == SuiteSel.All || sel == SuiteSel.Probe {
+                let probe_rows = measure_probe_suite(warmup, iters)
+                for r in move probe_rows {
+                    rows.push(move r)
+                }
+            }
+            if sel == SuiteSel.All {
+                let (pa, presented, ph, pq, pr) = run_projection_tape()
+                proj_allocs = pa
+                proj_hits = ph
+                proj_quads = pq
+                proj_runs = pr
+                proj_ok = pa == 0 && presented > 0 && ph > 0 && pq > 0 && pr > 0
+            }
+        }
+
+        let all_ok = sizes_ok && proj_ok
+        for r in rows {
+            if !r.ok { all_ok = false }
+        }
+        let rss_mib: u64 = (std.perf.peak_rss_bytes() ?? 0u64) / 1_048_576u64
+        let rep = BenchReport {
+            schema: 1,
+            suite: suite_name(sel),
+            sizes_ok,
+            all_ok,
+            peak_rss_mib: rss_mib,
+            projection_hits: proj_hits,
+            projection_quads: proj_quads,
+            projection_runs: proj_runs,
+            projection_allocs: proj_allocs,
+            lint_findings,
+            sizes: move sizes,
+            rows: move rows,
+        }
+        let payload = match fmt {
+            OutFmt.Json => "${std.json.encode(rep)}\n"
+            OutFmt.Table => format_table(rep)
+        }
+        let wrc = write_stdout(payload)
+        if wrc != 0u8 { wrc } else if all_ok { 0u8 } else { 3u8 }
+    }
+}

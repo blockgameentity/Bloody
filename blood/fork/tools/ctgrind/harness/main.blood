@@ -1,0 +1,820 @@
+/// Dynamic Valgrind `ctgrind` constant-time verification harness for `std.crypto` and `pkg/tls`.
+///
+/// Marks secret inputs undefined via `VALGRIND_MAKE_MEM_UNDEFINED`, runs release-compiled
+/// `std.crypto` primitives (including multi-block and streaming inputs), unpoisons only public
+/// outputs before asserting or printing, and verifies exact known-answer vectors so checks cannot
+/// silently turn into no-ops. Refuses to run outside Valgrind (exit 3).
+namespace ctgrind_harness;
+
+@target(os: "linux")
+extern service CtgrindSys {
+    fn poison(mut buf: [u8]) = "blood_ctgrind_poison";
+    fn unpoison(mut buf: [u8]) = "blood_ctgrind_unpoison";
+    fn unpoison_bool(v: bool) -> bool = "blood_ctgrind_unpoison_bool";
+    fn unpoison_u64(v: u64) -> u64 = "blood_ctgrind_unpoison_u64";
+    fn running() -> u32 = "blood_ctgrind_running";
+}
+
+// 64-byte non-affine table (AES S-box prefix) so LLVM -O3 cannot fold indexed loads into
+// arithmetic or a single 16-byte register shuffle.
+priv const LEAK_TBL: [u8; 64] = [
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5,
+    0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0,
+    0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc,
+    0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a,
+    0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+]
+
+priv fn say(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(msg) ?? ()
+}
+
+/// Copies ciphertext from `wire` into `scratch[0..wire.len()]`, unpoisons those bytes for
+/// functional open verification under Valgrind, and returns the byte count.
+priv fn unpoison_wire(wire: std.bytes.Bytes, mut scratch: Vec<u8>) -> u64 needs { CtgrindSys } {
+    let wl = wire.len()
+    let wsl = Vec.slice_mut<u8>(mut scratch, 0, wl)
+    let _ = std.slice.copy_bytes(mut wsl, wire.view_of())
+    CtgrindSys.unpoison(mut wsl)
+    wl
+}
+
+priv fn from_hex(s: str) -> Vec<u8> {
+    let v: Vec<u8> = std.text.from_hex(s) ?? []
+    assert v.len() * 2 == s.len()
+    v
+}
+
+priv fn fill_hex(mut dst: [u8], s: str) {
+    let v = from_hex(s)
+    assert v.len() == dst.len()
+    let _ = std.slice.copy_bytes(mut dst, v.view_of())
+}
+
+priv fn hex32(s: str) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    fill_hex(mut out, s)
+    out
+}
+
+/// Negative control: branches directly on a poisoned byte.
+/// Exits 0 on its own so Valgrind Memcheck converts the error into `--error-exitcode=42`.
+@cold
+pub fn selftest_branch_leak() -> u8 needs { CtgrindSys, std.sys.Stdio } {
+    let secret: [u8; 1] = [0x42]
+    CtgrindSys.poison(mut secret)
+    let s: u8 = secret[0].black_box()
+    if s == 0x42 {
+        say("selftest-branch: taken\n")
+    } else {
+        say("selftest-branch: not-taken\n")
+    }
+    0
+}
+
+/// Negative control: indexes a lookup table with a poisoned byte, then unpoisons the loaded byte
+/// before asserting so the Valgrind failure proves address taint rather than a branch on `out[0]`.
+@cold
+pub fn selftest_mem_leak() -> u8 needs { CtgrindSys, std.sys.Stdio } {
+    let secret: [u8; 1] = [0x07]
+    CtgrindSys.poison(mut secret)
+    let idx: u64 = (secret[0].black_box() & 63).to_u64()
+    let out: [u8; 1] = [LEAK_TBL[idx]]
+    CtgrindSys.unpoison(mut out)
+    assert out[0] == 0xc5
+    say("selftest-mem: ok\n")
+    0
+}
+
+priv fn check_ct() needs { CtgrindSys, std.sys.Stdio } {
+    let a: [u8; 32] = [0; 32]
+    let b: [u8; 32] = [0; 32]
+    let diff0: [u8; 32] = [0; 32]
+    let diff31: [u8; 32] = [0; 32]
+    let short: [u8; 16] = [0; 16]
+    let empty: [u8; 0] = []
+    for i in 0u64..32 {
+        let v = (i * 7 + 3).to_u8()
+        a[i] = v
+        b[i] = v
+        diff0[i] = v
+        diff31[i] = v
+    }
+    for i in 0u64..16 { short[i] = a[i] }
+    diff0[0] = diff0[0] ^ 1
+    diff31[31] = diff31[31] ^ 0x80
+
+    CtgrindSys.poison(mut b)
+    CtgrindSys.poison(mut diff0)
+    CtgrindSys.poison(mut diff31)
+    CtgrindSys.poison(mut short)
+
+    // Public `a` vs poisoned `b` (equal, early diff, late diff, different public lengths).
+    assert CtgrindSys.unpoison_bool(std.crypto.ct_eq(a, b))
+    assert !CtgrindSys.unpoison_bool(std.crypto.ct_eq(a, diff0))
+    assert !CtgrindSys.unpoison_bool(std.crypto.ct_eq(a, diff31))
+    assert !CtgrindSys.unpoison_bool(std.crypto.ct_eq(a, short))
+    assert !CtgrindSys.unpoison_bool(std.crypto.ct_eq(short, b))
+    assert !CtgrindSys.unpoison_bool(std.crypto.ct_eq(a, empty))
+    assert !CtgrindSys.unpoison_bool(std.crypto.ct_eq(empty, b))
+
+    // Both operands poisoned.
+    CtgrindSys.poison(mut a)
+    assert CtgrindSys.unpoison_bool(std.crypto.ct_eq(a, b))
+    assert !CtgrindSys.unpoison_bool(std.crypto.ct_eq(a, diff0))
+    assert !CtgrindSys.unpoison_bool(std.crypto.ct_eq(a, diff31))
+    assert !CtgrindSys.unpoison_bool(std.crypto.ct_eq(a, short))
+    assert !CtgrindSys.unpoison_bool(std.crypto.ct_eq(a, empty))
+
+    // Scalar selection, masks, zero test, carry/borrow, and wide addition with poisoned operands.
+    let bits: [u8; 2] = [0, 1]
+    let pair: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut pair, 0, 0x1122_3344_5566_7788)
+    std.bytes.store_u64_le_slice(mut pair, 8, 0xffff_ffff_ffff_fff0)
+    let zero_w: [u8; 8] = [0; 8]
+    CtgrindSys.poison(mut bits)
+    CtgrindSys.poison(mut pair)
+    CtgrindSys.poison(mut zero_w)
+    let x = std.bytes.load_u64_le(pair, 0)
+    let y = std.bytes.load_u64_le(pair, 8)
+    let z = std.bytes.load_u64_le(zero_w, 0)
+
+    assert CtgrindSys.unpoison_u64(std.crypto.ct_select_u8(bits[0], 0xaa, 0x55).to_u64()) == 0x55
+    assert CtgrindSys.unpoison_u64(std.crypto.ct_select_u8(bits[1], 0xaa, 0x55).to_u64()) == 0xaa
+    assert CtgrindSys.unpoison_u64(std.crypto.ct_select_u32(bits[0].to_u32(), 0x1234, 0x5678).to_u64()) == 0x5678
+    assert CtgrindSys.unpoison_u64(std.crypto.ct_select_u32(bits[1].to_u32(), 0x1234, 0x5678).to_u64()) == 0x1234
+    assert CtgrindSys.unpoison_u64(std.crypto.ct_select_u64(bits[0].to_u64(), x, y)) == 0xffff_ffff_ffff_fff0
+    assert CtgrindSys.unpoison_u64(std.crypto.ct_select_u64(bits[1].to_u64(), x, y)) == 0x1122_3344_5566_7788
+    assert CtgrindSys.unpoison_u64(std.crypto.ct_pick_u64(std.crypto.ct_mask_u64(bits[0].to_u64()), x, y)) == 0xffff_ffff_ffff_fff0
+    assert CtgrindSys.unpoison_u64(std.crypto.ct_pick_u64(std.crypto.ct_mask_u64(bits[1].to_u64()), x, y)) == 0x1122_3344_5566_7788
+    assert CtgrindSys.unpoison_u64(std.crypto.ct_is_zero_u64(z)) == 1
+    assert CtgrindSys.unpoison_u64(std.crypto.ct_is_zero_u64(x)) == 0
+    assert CtgrindSys.unpoison_u64(std.crypto.ct_carry_u64(x, y, x.wrapping_add(y))) == 1
+    assert CtgrindSys.unpoison_u64(std.crypto.ct_borrow_u64(x, y, x.wrapping_sub(y))) == 1
+    let wide = std.crypto.ct_add_wide(std.u64.Wide { lo: x, hi: 2 }, std.u64.Wide { lo: y, hi: 3 })
+    assert CtgrindSys.unpoison_u64(wide.lo) == 0x1122_3344_5566_7778
+    assert CtgrindSys.unpoison_u64(wide.hi) == 6
+
+    // Conditional copy with poisoned bit, dst, and src.
+    let dst0: [u8; 32] = [0xcd; 32]
+    let dst1: [u8; 32] = [0xcd; 32]
+    let src: [u8; 32] = [0x34; 32]
+    CtgrindSys.poison(mut dst0)
+    CtgrindSys.poison(mut dst1)
+    CtgrindSys.poison(mut src)
+    std.crypto.ct_copy_if(bits[0], mut dst0, src)
+    std.crypto.ct_copy_if(bits[1], mut dst1, src)
+    CtgrindSys.unpoison(mut dst0)
+    CtgrindSys.unpoison(mut dst1)
+    for i in 0u64..32 {
+        assert dst0[i] == 0xcd
+        assert dst1[i] == 0x34
+    }
+    say("ok ct\n")
+}
+
+priv fn check_ed25519() needs { CtgrindSys, std.sys.Stdio } {
+    // RFC 8032 §7.1 vector 1 (empty message).
+    let seed1 = hex32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let empty: [u8; 0] = []
+    CtgrindSys.poison(mut seed1)
+    let pk1 = std.crypto.ed25519_public_slice(seed1)
+    let sig1 = std.crypto.ed25519_sign_slice(seed1, empty)
+    CtgrindSys.unpoison(mut pk1)
+    CtgrindSys.unpoison(mut sig1)
+    assert std.enc.hex_str(pk1) == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    assert std.enc.hex_str(sig1) == "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    assert std.crypto.ed25519_verify_bytes(pk1, empty, sig1) is std.crypto.SignatureCheck.Valid
+    let bad_sig = sig1
+    bad_sig[0] = bad_sig[0] ^ 1
+    assert std.crypto.ed25519_verify_bytes(pk1, empty, bad_sig) is std.crypto.SignatureCheck.Invalid
+
+    // RFC 8032 §7.1 vector 2 (1-byte message).
+    let seed2 = hex32("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+    let msg2: [u8; 1] = [0x72]
+    CtgrindSys.poison(mut seed2)
+    let pk2 = std.crypto.ed25519_public_slice(seed2)
+    let sig2 = std.crypto.ed25519_sign_slice(seed2, msg2)
+    CtgrindSys.unpoison(mut pk2)
+    CtgrindSys.unpoison(mut sig2)
+    assert std.enc.hex_str(pk2) == "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+    assert std.enc.hex_str(sig2) == "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+    assert std.crypto.ed25519_verify_bytes(pk2, msg2, sig2) is std.crypto.SignatureCheck.Valid
+
+    // Multi-block poisoned message (200 bytes > SHA-512 128-byte block) with poisoned seed.
+    let seed3 = hex32("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")
+    let msg3: [u8; 200] = [0; 200]
+    for i in 0u64..200 { msg3[i] = i.to_u8() }
+    CtgrindSys.poison(mut seed3)
+    CtgrindSys.poison(mut msg3)
+    let pk3 = std.crypto.ed25519_public_slice(seed3)
+    let sig3 = std.crypto.ed25519_sign_slice(seed3, msg3)
+    CtgrindSys.unpoison(mut pk3)
+    CtgrindSys.unpoison(mut msg3)
+    CtgrindSys.unpoison(mut sig3)
+    assert std.enc.hex_str(pk3) == "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"
+    assert std.enc.hex_str(sig3) == "e5b9b8a0de60e42b4c1729d85c194e737ecf3330e4c26b5454b8fcd4db48e6488ffc7c024e3c19333a0263e59f963ed39a63c93e91b9ae20d60137b1f006ea04"
+    assert std.crypto.ed25519_verify_bytes(pk3, msg3, sig3) is std.crypto.SignatureCheck.Valid
+    say("ok ed25519\n")
+}
+
+priv fn check_hmac() needs { CtgrindSys, std.sys.Stdio } {
+    // RFC 4231 test case 1 (20-byte poisoned key) + verify (valid, 1-bit flipped, truncated).
+    let k1: [u8; 20] = [0x0b; 20]
+    let m1: [u8] = b"Hi There"
+    CtgrindSys.poison(mut k1)
+
+    let t256: [u8; 32] = [0; 32]
+    std.crypto.hmac_sha256_into(k1, m1, mut t256)
+    CtgrindSys.unpoison(mut t256)
+    assert std.enc.hex_str(t256) == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    assert CtgrindSys.unpoison_bool(std.crypto.hmac_sha256_verify(k1, m1, t256))
+    let bad256 = t256
+    bad256[31] = bad256[31] ^ 1
+    assert !CtgrindSys.unpoison_bool(std.crypto.hmac_sha256_verify(k1, m1, bad256))
+    assert !CtgrindSys.unpoison_bool(std.crypto.hmac_sha256_verify(k1, m1, t256[0..16]))
+
+    let t384: [u8; 48] = [0; 48]
+    std.crypto.hmac_sha384_into(k1, m1, mut t384)
+    CtgrindSys.unpoison(mut t384)
+    assert std.enc.hex_str(t384) == "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6"
+    assert CtgrindSys.unpoison_bool(std.crypto.hmac_sha384_verify(k1, m1, t384))
+    let bad384 = t384
+    bad384[0] = bad384[0] ^ 1
+    assert !CtgrindSys.unpoison_bool(std.crypto.hmac_sha384_verify(k1, m1, bad384))
+
+    let t512: [u8; 64] = [0; 64]
+    std.crypto.hmac_sha512_into(k1, m1, mut t512)
+    CtgrindSys.unpoison(mut t512)
+    assert std.enc.hex_str(t512) == "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854"
+    assert CtgrindSys.unpoison_bool(std.crypto.hmac_sha512_verify(k1, m1, t512))
+    let bad512 = t512
+    bad512[63] = bad512[63] ^ 1
+    assert !CtgrindSys.unpoison_bool(std.crypto.hmac_sha512_verify(k1, m1, bad512))
+
+    // RFC 4231 test case 6 (131-byte key > 128-byte SHA-512 block, exercises key pre-hashing)
+    // and streaming HmacSha256 update + finish_into_wipe.
+    let k6: [u8; 131] = [0xaa; 131]
+    let m6: [u8] = b"Test Using Larger Than Block-Size Key - Hash Key First"
+    CtgrindSys.poison(mut k6)
+
+    let s256: [u8; 32] = [0; 32]
+    let st = std.crypto.HmacSha256.new(k6)
+    st.update(m6[0..19])
+    st.update(m6[19..m6.len()])
+    st.finish_into_wipe(mut s256)
+    CtgrindSys.unpoison(mut s256)
+    assert std.enc.hex_str(s256) == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+
+    let s512: [u8; 64] = [0; 64]
+    std.crypto.hmac_sha512_into(k6, m6, mut s512)
+    CtgrindSys.unpoison(mut s512)
+    assert std.enc.hex_str(s512) == "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598"
+    say("ok hmac\n")
+}
+
+priv fn check_hkdf() needs { CtgrindSys, std.sys.Stdio } fails { std.crypto.HkdfError } {
+    // RFC 5869 A.1 inputs (poisoned IKM; PRK stays poisoned across expand).
+    let ikm: [u8; 22] = [0x0b; 22]
+    let salt: [u8; 13] = [0; 13]
+    let info: [u8; 10] = [0; 10]
+    fill_hex(mut salt, "000102030405060708090a0b0c")
+    fill_hex(mut info, "f0f1f2f3f4f5f6f7f8f9")
+    CtgrindSys.poison(mut ikm)
+
+    let prk256: [u8; 32] = [0; 32]
+    let okm256: [u8; 42] = [0; 42]
+    std.crypto.hkdf_sha256_extract_into(salt, ikm, mut prk256)
+    std.crypto.hkdf_sha256_expand_into(prk256, info, mut okm256)?
+    CtgrindSys.unpoison(mut prk256)
+    CtgrindSys.unpoison(mut okm256)
+    assert std.enc.hex_str(prk256) == "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+    assert std.enc.hex_str(okm256) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+
+    let prk384: [u8; 48] = [0; 48]
+    let okm384: [u8; 42] = [0; 42]
+    std.crypto.hkdf_sha384_extract_into(salt, ikm, mut prk384)
+    std.crypto.hkdf_sha384_expand_into(prk384, info, mut okm384)?
+    CtgrindSys.unpoison(mut okm384)
+    assert std.enc.hex_str(okm384) == "9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f748b6457763e4f0204fc5"
+
+    let prk512: [u8; 64] = [0; 64]
+    let okm512: [u8; 42] = [0; 42]
+    std.crypto.hkdf_sha512_extract_into(salt, ikm, mut prk512)
+    std.crypto.hkdf_sha512_expand_into(prk512, info, mut okm512)?
+    CtgrindSys.unpoison(mut okm512)
+    assert std.enc.hex_str(okm512) == "832390086cda71fb47625bb5ceb168e4c8e26a1a16ed34d9fc7fe92c1481579338da362cb8d9f925d7cb"
+
+    std.mem.volatile_zero(mut prk384)
+    std.mem.volatile_zero(mut prk512)
+    say("ok hkdf\n")
+}
+
+priv fn check_sha2() needs { CtgrindSys, std.sys.Stdio } {
+    // 200-byte ramp (0..200): exceeds both SHA-256 (64B) and SHA-384/512 (128B) block sizes,
+    // exercising one-shot and streaming multi-chunk updates across block boundaries.
+    let ramp200: [u8; 200] = [0; 200]
+    for i in 0u64..200 { ramp200[i] = i.to_u8() }
+    CtgrindSys.poison(mut ramp200)
+
+    let want256 = "1901da1c9f699b48f6b2636e65cbf73abf99d0441ef67f5c540a42f7051dec6f"
+    let want384 = "7ea4bb2534c67036f49de7beb5fe8a2478df04ff3fef40a9cd4923999a590e9912df1297217ce1a021aa2fb1013498b8"
+    let want512 = "986058e9895e2c2ab8f9e8cbdf801db12a44842a56a91d5a4e87b1fc98b293722c4664142e42c3c551ff898646268cd92b84ed230b8c94bed7798d4f27cd7465"
+
+    let d256: [u8; 32] = [0; 32]
+    std.crypto.sha256_into(ramp200, mut d256)
+    CtgrindSys.unpoison(mut d256)
+    assert std.enc.hex_str(d256) == want256
+
+    let s256: [u8; 32] = [0; 32]
+    let h256 = std.crypto.Sha256.new()
+    h256.update(ramp200[0..55])
+    h256.update(ramp200[55..137])
+    h256.update(ramp200[137..200])
+    h256.finish_into_wipe(mut s256)
+    CtgrindSys.unpoison(mut s256)
+    assert std.enc.hex_str(s256) == want256
+
+    let d384: [u8; 48] = [0; 48]
+    std.crypto.sha384_into(ramp200, mut d384)
+    CtgrindSys.unpoison(mut d384)
+    assert std.enc.hex_str(d384) == want384
+
+    let s384: [u8; 48] = [0; 48]
+    let h384 = std.crypto.Sha384.new()
+    h384.update(ramp200[0..55])
+    h384.update(ramp200[55..137])
+    h384.update(ramp200[137..200])
+    h384.finish_into_wipe(mut s384)
+    CtgrindSys.unpoison(mut s384)
+    assert std.enc.hex_str(s384) == want384
+
+    let d512: [u8; 64] = [0; 64]
+    std.crypto.sha512_into(ramp200, mut d512)
+    CtgrindSys.unpoison(mut d512)
+    assert std.enc.hex_str(d512) == want512
+
+    let s512: [u8; 64] = [0; 64]
+    let h512 = std.crypto.Sha512.new()
+    h512.update(ramp200[0..55])
+    h512.update(ramp200[55..137])
+    h512.update(ramp200[137..200])
+    h512.finish_into_wipe(mut s512)
+    CtgrindSys.unpoison(mut s512)
+    assert std.enc.hex_str(s512) == want512
+
+    // Exact block-multiple 256-byte ramp (padding spills into a trailing block).
+    let ramp256: [u8; 256] = [0; 256]
+    for i in 0u64..256 { ramp256[i] = i.to_u8() }
+    CtgrindSys.poison(mut ramp256)
+
+    let e256: [u8; 32] = [0; 32]
+    std.crypto.sha256_into(ramp256, mut e256)
+    CtgrindSys.unpoison(mut e256)
+    assert std.enc.hex_str(e256) == "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880"
+
+    let e384: [u8; 48] = [0; 48]
+    std.crypto.sha384_into(ramp256, mut e384)
+    CtgrindSys.unpoison(mut e384)
+    assert std.enc.hex_str(e384) == "ffdaebff65ed05cf400f0221c4ccfb4b2104fb6a51f87e40be6c4309386bfdec2892e9179b34632331a59592737db5c5"
+
+    let e512: [u8; 64] = [0; 64]
+    std.crypto.sha512_into(ramp256, mut e512)
+    CtgrindSys.unpoison(mut e512)
+    assert std.enc.hex_str(e512) == "1e7b80bc8edc552c8feeb2780e111477e5bc70465fac1a77b29b35980c3f0ce4a036a6c9462036824bd56801e62af7e9feba5c22ed8a5af877bf7de117dcac6d"
+    say("ok sha2\n")
+}
+
+priv fn check_siphash() needs { CtgrindSys, std.sys.Stdio } {
+    let key: [u8; 16] = [0; 16]
+    let msg: [u8; 15] = [0; 15]
+    for i in 0u64..16 { key[i] = i.to_u8() }
+    for i in 0u64..15 { msg[i] = i.to_u8() }
+    CtgrindSys.poison(mut key)
+
+    let k0 = std.bytes.load_u64_le(key, 0)
+    let k1 = std.bytes.load_u64_le(key, 8)
+    let sk = std.crypto.SipKey.from_bytes(key)
+
+    // Official SipHash-1-3 and SipHash-2-4 vectors for lengths 0, 7, 8, 15.
+    assert CtgrindSys.unpoison_u64(std.crypto.siphash13(k0, k1, msg[0..0])) == 0xabac_0158_050f_c4dc
+    assert CtgrindSys.unpoison_u64(sk.hash13(msg[0..7])) == 0xd392_7d98_9bb1_1140
+    assert CtgrindSys.unpoison_u64(sk.hash13_le(0x0706_0504_0302_0100, 8)) == 0x3690_9511_8d29_9a8e
+    assert CtgrindSys.unpoison_u64(std.crypto.siphash13(k0, k1, msg)) == 0xd320_d86d_2a51_9956
+
+    assert CtgrindSys.unpoison_u64(std.crypto.siphash24(k0, k1, msg[0..0])) == 0x726f_db47_dd0e_0e31
+    assert CtgrindSys.unpoison_u64(sk.hash24(msg[0..7])) == 0xab02_00f5_8b01_d137
+    assert CtgrindSys.unpoison_u64(sk.hash24(msg[0..8])) == 0x93f5_f579_9a93_2462
+    assert CtgrindSys.unpoison_u64(std.crypto.siphash24(k0, k1, msg)) == 0xa129_ca61_49be_45e5
+    std.crypto.Wipe.wipe_in_place(mut sk)
+    say("ok siphash\n")
+}
+
+priv fn check_secret_and_wipe() needs { CtgrindSys, std.sys.Stdio } {
+    // Runtime zeroization check (not a static dead-store-elimination proof): read back without
+    // unpoisoning so Valgrind confirms `volatile_zero` overwrote the bytes and restored
+    // definedness before the assertion branches on them.
+    let buf: [u8; 32] = [0xab; 32]
+    CtgrindSys.poison(mut buf)
+    std.mem.volatile_zero(mut buf)
+    for i in 0u64..32 { assert buf[i] == 0 }
+
+    let raw_seed = hex32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    CtgrindSys.poison(mut raw_seed)
+    let empty: [u8; 0] = []
+    let sec = std.crypto.Secret.from_mut<[u8; 32]>(mut raw_seed)
+    // Verify `Secret.from_mut` wiped the caller-owned source buffer during transfer (defer
+    // `assert` until after `Secret.wipe` so linear `sec` is consumed on every exit path).
+    let raw_or: u8 = 0
+    for b in raw_seed { raw_or = raw_or | b }
+    let pk = std.crypto.Secret.ed25519_public(sec)
+    let sig = std.crypto.Secret.ed25519_sign_bytes(sec, empty)
+    std.crypto.Secret.zeroize(mut sec)
+    // Verify `Secret.zeroize` wiped the wrapped payload before consuming it.
+    let wiped_ok = {
+        let wiped = std.crypto.Secret.expose_bytes(sec)
+        let acc: u8 = 0
+        for b in wiped { acc = acc | b }
+        wiped.len() == 32 && acc == 0
+    }
+    std.crypto.Secret.wipe(move sec)
+    assert raw_or == 0
+    assert wiped_ok
+    CtgrindSys.unpoison(mut pk)
+    CtgrindSys.unpoison(mut sig)
+    assert std.enc.hex_str(pk) == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    assert std.enc.hex_str(sig) == "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+
+    let raw_sip: [u8; 16] = [0; 16]
+    let msg: [u8; 15] = [0; 15]
+    for i in 0u64..16 { raw_sip[i] = i.to_u8() }
+    for i in 0u64..15 { msg[i] = i.to_u8() }
+    CtgrindSys.poison(mut raw_sip)
+    let sip = std.crypto.SipKey.from_bytes(raw_sip)
+    let sec_sip = std.crypto.Secret.from_mut<std.crypto.SipKey>(mut sip)
+    let h13 = CtgrindSys.unpoison_u64(std.crypto.Secret.sip_hash13(sec_sip, msg))
+    let h24 = CtgrindSys.unpoison_u64(std.crypto.Secret.sip_hash24(sec_sip, msg))
+    std.crypto.Secret.wipe(move sec_sip)
+    assert h13 == 0xd320_d86d_2a51_9956
+    assert h24 == 0xa129_ca61_49be_45e5
+    // Verify `Secret.init_with` and `Secret.with_bytes` via a tainted RFC 8032 computation.
+    let init_src = hex32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    CtgrindSys.poison(mut init_src)
+    let sec_init = std.crypto.Secret.init_with<[u8; 32]>([0; 32], |mut dst: [u8; 32]| {
+        let _ = std.slice.copy_bytes(mut dst, init_src)
+    })
+    let init_pk = std.crypto.Secret.with_bytes<[u8; 32], [u8; 32]>(sec_init, |bs: [u8]| -> [u8; 32] {
+        std.crypto.ed25519_public_slice(bs)
+    })
+    std.crypto.Secret.wipe(move sec_init)
+    CtgrindSys.unpoison(mut init_pk)
+    assert std.enc.hex_str(init_pk) == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+
+    // `std.Redacted` poisoned `eq_bytes`, `<REDACTED>` display, and functional-only `eq_str`
+    // (safe Blood `str` constructors validate UTF-8; poisoned CT comparison runs in `eq_bytes` / `ct_eq`).
+    let tok_pub: [u8; 16] = [0x41; 16]
+    let tok_diff = tok_pub
+    tok_diff[15] = 0x42
+    let tok_sec = tok_pub
+    CtgrindSys.poison(mut tok_sec)
+    let red = std.Redacted.new<[u8; 16]>(move tok_sec)
+    assert std.text.show(red) == "<REDACTED>"
+    assert CtgrindSys.unpoison_bool(red.eq_bytes(tok_pub))
+    assert !CtgrindSys.unpoison_bool(red.eq_bytes(tok_diff))
+    let red_str = std.Redacted.new<str>("ctgrind-token-0123456789abcdef")
+    assert red_str.eq_str("ctgrind-token-0123456789abcdef")
+    assert !red_str.eq_str("ctgrind-token-0123456789abcdee")
+    say("ok secret\n")
+}
+
+priv fn check_x25519() needs { CtgrindSys, std.sys.Stdio } {
+    // RFC 7748 §5.2 vectors (scalar `k` poisoned).
+    let k1 = hex32("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+    let u1 = hex32("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+    CtgrindSys.poison(mut k1)
+    let out1 = std.crypto.x25519(k1, u1)
+    CtgrindSys.unpoison(mut out1)
+    assert std.enc.hex_str(out1) == "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"
+
+    // High bit set on u-coordinate + x25519_public.
+    let k2 = hex32("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d")
+    let u2 = hex32("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493")
+    CtgrindSys.poison(mut k2)
+    let out2 = std.crypto.x25519(k2, u2)
+    CtgrindSys.unpoison(mut out2)
+    assert std.enc.hex_str(out2) == "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957"
+
+    let alice_sk = hex32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    CtgrindSys.poison(mut alice_sk)
+    let alice_pk = std.crypto.x25519_public(alice_sk)
+    CtgrindSys.unpoison(mut alice_pk)
+    assert std.enc.hex_str(alice_pk) == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+    // `x25519_shared` branches once on low-order check; verify with unpoisoned scalar copy.
+    let k1_pub = hex32("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+    let zero_u: [u8; 32] = [0; 32]
+    assert (try std.crypto.x25519_shared(k1_pub, u1)) is .Ok(_)
+    assert (try std.crypto.x25519_shared(k1_pub, zero_u)) is .Err(std.crypto.X25519Error.LowOrderPoint)
+    say("ok x25519\n")
+}
+
+/// Poisoned `poly1305_mac` over `msg`, unpoisoning only the 16-byte tag before the KAT compare.
+priv fn check_poly1305_tag(key: [u8; 32], msg: [u8], want: str) needs { CtgrindSys } {
+    let tag: [u8; 16] = [0; 16]
+    std.crypto.poly1305_mac(key, msg, mut tag)
+    CtgrindSys.unpoison(mut tag)
+    assert std.enc.hex_str(tag) == want
+}
+
+priv fn check_aead() needs { CtgrindSys, std.sys.Stdio } fails { std.crypto.AeadError } {
+    // NIST SP 800-38D test case 4 (AES-128-GCM) with poisoned key and plaintext.
+    let k128: [u8; 16] = [0; 16]
+    let nonce: [u8; 12] = [0; 12]
+    let aad: [u8; 20] = [0; 20]
+    let pt: [u8; 60] = [0; 60]
+    fill_hex(mut k128, "feffe9928665731c6d6a8f9467308308")
+    fill_hex(mut nonce, "cafebabefacedbaddecaf888")
+    fill_hex(mut aad, "feedfacedeadbeeffeedfacedeadbeefabaddad2")
+    fill_hex(mut pt, "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+    let k128_pub = k128
+    CtgrindSys.poison(mut k128)
+    CtgrindSys.poison(mut pt)
+
+    let out128 = std.bytes.Bytes.with_capacity(76)
+    std.crypto.aes_gcm_seal(k128, nonce, aad, pt, mut out128)?
+    assert out128.len() == 76
+    let ct128: [u8; 76] = [0; 76]
+    let _ = std.slice.copy_bytes(mut ct128, out128.view_of())
+    out128.zeroize()
+    CtgrindSys.unpoison(mut ct128)
+    assert std.enc.hex_str(ct128) == "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47"
+
+    // 272-byte (17-block) AES-128-GCM seal exercises a full 16-block bitsliced chunk plus tail;
+    // round-trip decrypts using the unpoisoned key copy so `BadTag` does not need a declassify hook.
+    let pt272: [u8; 272] = [0; 272]
+    for i in 0u64..272 { pt272[i] = (i * 13 + 5).to_u8() }
+    let pt272_pub = pt272
+    CtgrindSys.poison(mut pt272)
+    let out272 = std.bytes.Bytes.with_capacity(288)
+    std.crypto.aes_gcm_seal(k128, nonce, aad, pt272, mut out272)?
+    assert out272.len() == 288
+    let ct272: [u8; 288] = [0; 288]
+    let _ = std.slice.copy_bytes(mut ct272, out272.view_of())
+    out272.zeroize()
+    CtgrindSys.unpoison(mut ct272)
+    assert std.enc.hex_str(ct272) == "9ea033cbe0b521a18351afe68a8b49ceb0ef67803020700a26c7197ad2e3a0c4985ba7eb18e8694f5f5a434aa46c4448df4b695069b189105ad16cac4c8ea0e898fa38a8b77422511513389d2bce706903fadbcd8a9f444f5e5dcfb872cd2fb915eca3b3bc0973b21d5660b09eb9ead9747f3b698990806099a09d725744fc207b44621d51fd77ffce8331bf674e1e8895d4b3faabd32b8a2f192f30cac7ad33575f795af4cf97318cdd3935f5ccfd5774be74dd8cff74792e86c9060b61fc986161db126397ba8e82fe83f5ce30d53abb30119fb3a550e7b6e8f21cb1a7ee62d5ef017d10b069663a5b9ac7444d31bb84d27585fe1175805b3ba7eedbfb4f9424731ea5c9dff6cd29f38b18b92d9e205757c68b6796ef56f0bb819a539fcb5b"
+    let dec272 = std.bytes.Bytes.with_capacity(272)
+    std.crypto.aes_gcm_open(k128_pub, nonce, aad, ct272, mut dec272)?
+    assert dec272.view_of() == pt272_pub
+    let bad272 = ct272
+    bad272[287] = bad272[287] ^ 1
+    let dec_bad = std.bytes.Bytes.with_capacity(272)
+    let bad_res = try std.crypto.aes_gcm_open(k128_pub, nonce, aad, bad272, mut dec_bad)
+    assert bad_res is .Err(std.crypto.AeadError.BadTag)
+
+    // NIST SP 800-38D test case 16 (AES-256-GCM) via AesGcmKey + wipe.
+    let k256 = hex32("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+    CtgrindSys.poison(mut k256)
+    let out256 = std.bytes.Bytes.with_capacity(76)
+    let ak = std.crypto.AesGcmKey.new(k256)?
+    defer ak.wipe()
+    ak.seal(nonce, aad, pt, mut out256)?
+    assert out256.len() == 76
+    let ct256: [u8; 76] = [0; 76]
+    let _ = std.slice.copy_bytes(mut ct256, out256.view_of())
+    out256.zeroize()
+    CtgrindSys.unpoison(mut ct256)
+    assert std.enc.hex_str(ct256) == "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b"
+
+    // RFC 8439 §2.8.2 (AEAD_CHACHA20_POLY1305) with poisoned key and 114-byte plaintext.
+    let cc_key = hex32("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+    let cc_nonce: [u8; 12] = [0; 12]
+    let cc_aad: [u8; 12] = [0; 12]
+    let cc_pt: [u8; 114] = [0; 114]
+    fill_hex(mut cc_nonce, "070000004041424344454647")
+    fill_hex(mut cc_aad, "50515253c0c1c2c3c4c5c6c7")
+    fill_hex(mut cc_pt, "4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e")
+    let cc_key_pub = cc_key
+    let cc_pt_pub = cc_pt
+    CtgrindSys.poison(mut cc_key)
+    CtgrindSys.poison(mut cc_pt)
+
+    let cc_out = std.bytes.Bytes.with_capacity(130)
+    try {
+        std.crypto.chacha20_poly1305_seal(cc_key, cc_nonce, cc_aad, cc_pt, mut cc_out)?
+    } catch {
+        std.crypto.AeadSealError.InputTooLong => fail std.crypto.AeadError.InputTooLong
+    }
+    assert cc_out.len() == 130
+    let cc_ct: [u8; 130] = [0; 130]
+    let _ = std.slice.copy_bytes(mut cc_ct, cc_out.view_of())
+    cc_out.zeroize()
+    CtgrindSys.unpoison(mut cc_ct)
+    assert std.enc.hex_str(cc_ct) == "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691"
+    let cc_dec = std.bytes.Bytes.with_capacity(114)
+    try {
+        std.crypto.chacha20_poly1305_open(cc_key_pub, cc_nonce, cc_aad, cc_ct, mut cc_dec)?
+    } catch {
+        std.crypto.AeadOpenError.BadTag => fail std.crypto.AeadError.BadTag
+        std.crypto.AeadOpenError.InputTooLong => fail std.crypto.AeadError.InputTooLong
+    }
+    assert cc_dec.view_of() == cc_pt_pub
+    let cc_bad = cc_ct
+    cc_bad[129] = cc_bad[129] ^ 1
+    let cc_dec_bad = std.bytes.Bytes.with_capacity(114)
+    assert (try std.crypto.chacha20_poly1305_open(cc_key_pub, cc_nonce, cc_aad, cc_bad, mut cc_dec_bad)) is .Err(std.crypto.AeadOpenError.BadTag)
+
+    // RFC 8439 §2.3.2 chacha20_block, §2.4.2 chacha20_xor, §2.5.2 poly1305_mac (poisoned inputs).
+    let blk_k = hex32("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let blk_n: [u8; 12] = [0; 12]
+    fill_hex(mut blk_n, "000000090000004a00000000")
+    CtgrindSys.poison(mut blk_k)
+    CtgrindSys.poison(mut blk_n)
+    let blk_out: [u8; 64] = [0; 64]
+    std.crypto.chacha20_block(blk_k, 1, blk_n, mut blk_out)
+    CtgrindSys.unpoison(mut blk_out)
+    assert std.enc.hex_str(blk_out) == "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e"
+
+    let xor_n: [u8; 12] = [0; 12]
+    fill_hex(mut xor_n, "000000000000004a00000000")
+    CtgrindSys.poison(mut xor_n)
+    let xor_out = std.bytes.Bytes.with_capacity(114)
+    std.crypto.chacha20_xor(blk_k, 1, xor_n, cc_pt, mut xor_out)?
+    let xor_ct: [u8; 114] = [0; 114]
+    let _ = std.slice.copy_bytes(mut xor_ct, xor_out.view_of())
+    xor_out.zeroize()
+    CtgrindSys.unpoison(mut xor_ct)
+    assert std.enc.hex_str(xor_ct) == "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d"
+
+    // 600-byte `chacha20_xor` (poisoned key, nonce, and plaintext): one 8-block `cc_batch_words`
+    // SIMD batch (>= 512 B), one scalar 64-byte block, and a 24-byte tail. The public ciphertext
+    // is checked through its SHA-256 digest (KAT from an independent RFC 8439 reference).
+    let big_pt: [u8; 600] = [0; 600]
+    for i in 0u64..600 { big_pt[i] = (i * 11 + 3).to_u8() }
+    CtgrindSys.poison(mut big_pt)
+    let big_out = std.bytes.Bytes.with_capacity(600)
+    std.crypto.chacha20_xor(blk_k, 1, xor_n, big_pt, mut big_out)?
+    assert big_out.len() == 600
+    let big_ct: [u8; 600] = [0; 600]
+    let _ = std.slice.copy_bytes(mut big_ct, big_out.view_of())
+    big_out.zeroize()
+    CtgrindSys.unpoison(mut big_ct)
+    let big_ct_d: [u8; 32] = [0; 32]
+    std.crypto.sha256_into(big_ct, mut big_ct_d)
+    assert std.enc.hex_str(big_ct_d) == "b5f556eefaf7da515d01756a916ad2d4398f4aa1d40a4de9c06b40da4b3f41d8"
+
+    // 600-byte `chacha20_poly1305_seal` (poisoned key and plaintext): SIMD-batched cipher plus the
+    // 4-way Poly1305 accumulator over zero-padded AEAD input (616-byte output, SHA-256 KAT).
+    let big_seal = std.bytes.Bytes.with_capacity(616)
+    try {
+        std.crypto.chacha20_poly1305_seal(cc_key, cc_nonce, cc_aad, big_pt, mut big_seal)?
+    } catch {
+        std.crypto.AeadSealError.InputTooLong => fail std.crypto.AeadError.InputTooLong
+    }
+    assert big_seal.len() == 616
+    let big_sealed: [u8; 616] = [0; 616]
+    let _ = std.slice.copy_bytes(mut big_sealed, big_seal.view_of())
+    big_seal.zeroize()
+    CtgrindSys.unpoison(mut big_sealed)
+    let big_seal_d: [u8; 32] = [0; 32]
+    std.crypto.sha256_into(big_sealed, mut big_seal_d)
+    assert std.enc.hex_str(big_seal_d) == "88a42ffbe4c19ba6d5ef7671386be45d45233c737032c3c283b118e4bece539e"
+    assert std.enc.hex_str(big_sealed[600..616]) == "9b2b677e37a05d889cd586c56208bd6d"
+
+    // 1,420-byte `chacha20_poly1305_seal_into` (448 B block-0 + 512 B stitched + 460 B SIMD tail).
+    let mtu_pt: [u8; 1420] = [0; 1420]
+    for i in 0u64..1420 { mtu_pt[i] = (i * 11 + 3).to_u8() }
+    let mtu_pt_pub = mtu_pt
+    CtgrindSys.poison(mut mtu_pt)
+    let mtu_sealed: [u8; 1436] = [0; 1436]
+    assert (try std.crypto.chacha20_poly1305_seal_into(cc_key, cc_nonce, cc_aad, mtu_pt, mut mtu_sealed)) is .Ok(_)
+    CtgrindSys.unpoison(mut mtu_sealed)
+    let mtu_d: [u8; 32] = [0; 32]
+    std.crypto.sha256_into(mtu_sealed, mut mtu_d)
+    assert std.enc.hex_str(mtu_d) == "312e5aa651afdc1098bd5fc5140b267f61e2e1e1959068e3230d3933bae3b13c"
+    let mtu_dec = std.bytes.Bytes.with_capacity(1420)
+    assert (try std.crypto.chacha20_poly1305_open(cc_key_pub, cc_nonce, cc_aad, mtu_sealed, mut mtu_dec)) is .Ok(_)
+    assert mtu_dec.view_of() == mtu_pt_pub
+    let mtu_bad = mtu_sealed
+    mtu_bad[1435] = mtu_bad[1435] ^ 1
+    let mtu_dec_bad = std.bytes.Bytes.with_capacity(1420)
+    assert (try std.crypto.chacha20_poly1305_open(cc_key_pub, cc_nonce, cc_aad, mtu_bad, mut mtu_dec_bad)) is .Err(std.crypto.AeadOpenError.BadTag)
+
+    let p_k = hex32("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")
+    let p_m: [u8; 34] = [0; 34]
+    fill_hex(mut p_m, "43727970746f6772617068696320466f72756d2052657365617263682047726f7570")
+    CtgrindSys.poison(mut p_k)
+    CtgrindSys.poison(mut p_m)
+    let p_tag: [u8; 16] = [0; 16]
+    std.crypto.poly1305_mac(p_k, p_m, mut p_tag)
+    CtgrindSys.unpoison(mut p_tag)
+    assert std.enc.hex_str(p_tag) == "a8061dc1305136c6c22b8baf0c0127a9"
+
+    // Poisoned 4-way Poly1305 (`cc_poly_feed` takes the 4-way path at >= 128 B): 128, 192, and
+    // 256 bytes are whole 64-byte 4-way chunks; 257 bytes adds a 1-byte padded scalar tail.
+    let p_long: [u8; 257] = [0; 257]
+    for i in 0u64..257 { p_long[i] = (i * 29 + 7).to_u8() }
+    CtgrindSys.poison(mut p_long)
+    check_poly1305_tag(p_k, p_long[0..128], "4bfbdbbaf4023d1280bb8e2588782682")
+    check_poly1305_tag(p_k, p_long[0..192], "7c542b62fd53dcb11c92679e0715591a")
+    check_poly1305_tag(p_k, p_long[0..256], "b8410acf7596089786de2e9a8c4fb67f")
+    check_poly1305_tag(p_k, p_long, "71e196763d863ad27eddea070ba37318")
+    say("ok aead\n")
+}
+
+priv fn run_all() -> u8 needs { CtgrindSys, std.sys.Stdio } {
+    assert CtgrindSys.running() == 1
+    check_ct()
+    check_ed25519()
+    check_hmac()
+    if (try check_hkdf()) is .Err(err) {
+        std.sys.Stdio.eprintln("ctgrind: hkdf failed: $err")
+        return 1
+    }
+    check_sha1()
+    check_hmac_stream_and_wipes()
+    check_sha2()
+    check_blake2()
+    check_blake3()
+    check_sha3()
+    check_siphash()
+    check_secret_and_wipe()
+    check_x25519()
+    if (try check_aead()) is .Err(err) {
+        std.sys.Stdio.eprintln("ctgrind: aead failed: $err")
+        return 1
+    }
+    if (try check_aes_gcm_hoisted()) is .Err(err) {
+        std.sys.Stdio.eprintln("ctgrind: aes_gcm_hoisted failed: $err")
+        return 1
+    }
+    check_tls_aead()
+    check_tls_hkdf_sha2()
+    check_tls_record()
+    check_tls_ec_basic()
+    check_tls_key_schedule()
+    if (try check_crypto_edges()) is .Err(err) {
+        std.sys.Stdio.eprintln("ctgrind: crypto_edges failed: $err")
+        return 1
+    }
+    check_blake2_and_hash_forks()
+    check_chacha_poly_and_tls_edges()
+    check_sha3_shake_and_xof()
+    check_hkdf_and_tls_record_edges()
+    check_aes_gcm_and_chacha_bulk()
+    check_sha3_forks_secret_and_tls_edges()
+    check_hash_hmac_bulk_and_key_edges()
+    check_tls_max_record_and_long_label()
+    check_blake_xof_and_fork_edges()
+    check_tls_hkdf_thresholds_and_ct_ops()
+    check_tls_sha_hmac_hkdf_boundaries()
+    check_aead_hoisted_and_rekey_boundaries()
+    say("ctgrind: PASS (33 suites)\n")
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        // `std.os.args()` excludes `argv[0]`.
+        let args = std.os.args()
+        let mode = if args.len() == 0 {
+            "all"
+        } else if args.len() == 1 {
+            args[0].clone()
+        } else {
+            std.sys.Stdio.eprintln("usage: ctgrind_harness [--all|--self-test-leak|--self-test-mem-leak|--known-tls-ec-mul|--known-tls-ecdsa-sign|--known-tls-rsa-pss|--known-tls-record-open]")
+            return 2
+        }
+        if mode == "-h" || mode == "--help" {
+            say("usage: ctgrind_harness [--all|--self-test-leak|--self-test-mem-leak|--known-tls-ec-mul|--known-tls-ecdsa-sign|--known-tls-rsa-pss|--known-tls-record-open]\n")
+            return 0
+        }
+        provide { CtgrindSys } {
+            let running = CtgrindSys.running()
+            if running != 1 {
+                std.sys.Stdio.eprintln("ctgrind: error: must run under Valgrind (RUNNING_ON_VALGRIND=${running})")
+                return 3
+            }
+            if mode == "all" || mode == "--all" {
+                run_all()
+            } else if mode == "--self-test-leak" {
+                selftest_branch_leak()
+            } else if mode == "--self-test-mem-leak" {
+                selftest_mem_leak()
+            } else if mode == "--known-tls-ec-mul" {
+                audit_tls_ec_mul()
+            } else if mode == "--known-tls-ecdsa-sign" {
+                audit_tls_ecdsa_sign()
+            } else if mode == "--known-tls-rsa-pss" {
+                audit_tls_rsa_pss()
+            } else if mode == "--known-tls-record-open" {
+                audit_tls_record_open()
+            } else {
+                std.sys.Stdio.eprintln("ctgrind: unknown argument: ${mode}")
+                2
+            }
+        }
+    }
+}

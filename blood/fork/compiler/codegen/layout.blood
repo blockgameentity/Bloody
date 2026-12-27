@@ -1,0 +1,2368 @@
+/// Target layout: exact sizes, alignments, field offsets, pointer widths and enum niche
+/// encodings for BIR types, shared by every backend rather than owned by the LLVM emitter.
+///
+/// This is the one place a byte offset comes from: `FnAbi` classification
+/// ([[compiler.abi_memo]]), the LLVM typedefs, the projections and the runtime all read it.
+/// A type is an index into `module.types`, a struct or enum `def` an index into
+/// `module.refs`, and every answer is memoized, so one pass lays out a whole module.
+namespace compiler;
+
+@derive(std.Eq, Copy)
+pub struct TypeLayout {
+    size: u64
+    align: u64
+}
+
+/// A target's pointer width in bytes. Every layout row that holds a pointer follows it: a slice,
+/// `str`, `buf`, a function pointer, a `view`/`mut` scalar and a recursive cell.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
+pub enum PtrWidth { B64, B32 }
+
+pub fn ptr_bytes(w: PtrWidth) -> u64 {
+    match w { PtrWidth.B64 => 8, PtrWidth.B32 => 4 }
+}
+
+@derive(std.Eq, Copy)
+pub struct NicheEncoding {
+    dataful_variant: u32
+    scalar: BirScalar
+    first: u64
+    /// Every variant but the dataful one, each holding one niche value from `first` in order. Such a
+    /// variant carries no fields, or under a shared niche one field at byte 0 ([[compiler.shared_niche_layout]]).
+    unit_count: u32
+    /// The byte the niche word starts at inside the payload: 0 when the payload is the scalar
+    /// itself, 8 for a slice or pair-view length (`SLICE_NICHE_FIRST`), or 16 for a `str` or
+    /// `buf<T>` capacity ([[compiler.CAP_LIMIT]]).
+    offset: u64 = 0
+    /// True when the niche is the null value of a thin `view T` / `mut T` borrow (forwarded from
+    /// [[compiler.Niche]]), read via [[compiler.is_ptr_niche]].
+    priv is_ptr: bool = false
+}
+
+@derive(std.Eq, Copy)
+pub enum EnumEncoding {
+    Tagged
+    Niche { niche: NicheEncoding }
+    /// Only a discriminant. A variant with fields still needs Tagged even if they occupy no bytes.
+    Fieldless
+    /// No variants (`enum Never {}`): no value exists, so it is zero bytes at its `@align` (at
+    /// least 1), spelled `{}`, and a field of it makes its variant uninhabited too.
+    Uninhabited
+}
+
+@derive(std.Eq, Copy)
+pub struct EnumLayout {
+    tag: BirScalar
+    tag_size: u64
+    payload_offset: u64
+    payload_size: u64
+    payload_align: u64
+    total: TypeLayout
+    encoding: EnumEncoding
+    /// True for a `BirRepr.Default` tagged enum whose total size shrank by placing each
+    /// variant's payload at `align_up(tag_size, variant_align)` instead of a single offset.
+    packed_variants: bool = false
+}
+
+/// A run of values a type never holds, `first` upward, wrapping at the scalar's width.
+@derive(Copy)
+pub struct Niche {
+    scalar: BirScalar
+    first: u64
+    /// How many values the run holds, saturating at `u64.MAX`: nothing asks for the size of a run
+    /// that large, only whether one is there and whether it covers an enum's unit variants.
+    count: u64
+    /// The byte the scalar starts at inside the type: 0 for a scalar, 8 for a slice or pair-view
+    /// length word, or 16 for a capacity word.
+    offset: u64 = 0
+    /// True when this run is the single null niche of a thin `view T` / `mut T` borrow.
+    priv is_ptr: bool = false
+}
+
+/// Every owned `str` and `buf<T>` keeps its capacity word, at offset 16, below `1 << 48`
+/// (256 TiB): the values from here up are the niche `Option<str>.None` is stored in, while an
+/// empty `{ null, 0, 0 }` stays a `Some`.
+pub const CAP_LIMIT: u64 = 281474976710656
+pub const STR_NICHE_FIRST: u64 = 0xC000_0000_0000_0000
+
+/// Every 64-bit slice and pair view (`[T]`, `view [T]`, `mut [T]`, `view str`, `mut str`) keeps
+/// its length word, at offset 8, at most `i64::MAX` (`SLICE_NICHE_FIRST - 1`, matching
+/// [[compiler.slice_len_max]]): values from `1 << 63` up form its length-word niche, keeping every
+/// empty `{ ptr, 0 }` slice a `Some` and letting `llvm.assume(len <= i64::MAX)` rule out `None`.
+priv const SLICE_NICHE_FIRST: u64 = 0x8000_0000_0000_0000
+
+/// Alignment of static buffer item arrays (64 bytes, matching `posix_memalign(64, ...)`).
+pub const BUF_DATA_ALIGN: u64 = 64;
+
+/// Trailing guard bytes from `std/rt_mem.blood` (`std.rt.BUF_GUARD_BYTES`).
+pub const RT_BUF_GUARD_BYTES: u64 = std.rt.BUF_GUARD_BYTES
+
+/// Byte offset of `len: u64` inside `std.bytes.Bytes` (`std/bytes.blood`) and its single-field
+/// wrapper `std.ffi.StringPool` (`std/ffi/sink.blood`): preceded by `data: buf<u8>`, whose
+/// 24-byte header is `{ ptr, i64, i64 }` (8 + 8 + 8 on 64-bit; 4 + 4 pad + 8 + 8 on 32-bit;
+/// see `BirTypeNode.Buf` below).
+pub const BYTES_LEN_OFFSET: u64 = 24u64
+
+/// Inline-string (SSO) tag layout in the 24-byte `str` cell (`{ ptr, i64, i64 }`), derived from
+/// `std.rt.SSO_CEIL` (`(0x80 | 32) << 56`, `std/rt_str.blood`): byte `SSO_MAX_LEN` holds
+/// `SSO_TAG_BASE | len` with `len` in the low 5 bits (`0..=SSO_MAX_LEN`).
+pub const SSO_TAG_SHIFT: u64 = 56u64
+pub const SSO_MAX_LEN: u64 = 23u64
+pub const SSO_LEN_MASK: u64 = 31u64
+pub const SSO_TAG_KIND_MASK: u64 = 0xE0u64
+pub const SSO_TAG_BASE: u64 = (std.rt.SSO_CEIL >> SSO_TAG_SHIFT) - (SSO_LEN_MASK + 1u64)
+
+/// One layout answer's phase: `Fresh` never asked, `Visiting` while the walk that asks is inside
+/// it (so a type or def that reaches itself is refused instead of recursing), and `Ready` holding
+/// the answer. The phase carries the answer, so no cell says "done" beside a placeholder, and no
+/// sentinel in a size or alignment stands in for a phase.
+@derive(Copy)
+pub enum Memo<T> { Fresh, Visiting, Ready { value: T } }
+
+/// One memoised yes/no answer per type and query. `Unseen` is not a "no": a type never asked
+/// and a type that answered no cannot be confused, so no separate `done` buffer can drift.
+@derive(Copy)
+pub enum MemoCell { Unseen, No, Yes }
+
+pub fn memo_answer(cell: MemoCell) -> Option<bool> {
+    match cell { MemoCell.Unseen => Option<bool>.None, MemoCell.No => Option<bool>.Some(false), MemoCell.Yes => Option<bool>.Some(true) }
+}
+
+@inline pub fn memo_cell(yes: bool) -> MemoCell { if yes { MemoCell.Yes } else { MemoCell.No } }
+pub fn memo_record(mut cells: buf<MemoCell>, slot: u64, yes: bool) { cells.set(slot, memo_cell(yes)) }
+@inline pub fn memo_get(b: LazyBuf<MemoCell>, slot: u64) -> Option<bool> { memo_answer(LazyBuf.get_or(b, slot, MemoCell.Unseen)) }
+
+/// One layout pass's answers: a layout by `TypeId` and an enum layout by def index, each in the
+/// phase its walk left it in ([[compiler.Memo]]). Callers must create one `AbiMemo` per
+/// `BirModule` via [[compiler.abi_memo_at]] and keep `structs`, `enums`, and existing `types`
+/// slots unchanged (`struct_rows`, `enum_rows`, and the per-type caches are indexed once; only
+/// appending new primitive `types` entries, as `lower_control_registers` does, stays safe because
+/// lookups bounds-check the lazy/pre-sized buffers).
+pub struct AbiMemo {
+    /// The pointer width this memo's sizes and alignments are counted at; `abi_memo` is 64-bit.
+    ptr: PtrWidth = PtrWidth.B64
+    functions: FnIndex
+    types: buf<Memo<TypeLayout>>
+    /// Per-enum-def layout cache indexed by def, sized to `enum_slots` on the first `enum_layout`.
+    enums: buf<Memo<EnumLayout>> = std.buf.new()
+    /// One past the highest enum def (capped at `BirModule.refs.len()`): the defs `enums` covers.
+    enum_slots: u64 = 0
+    inline_str: LazyBuf<MemoCell> = LazyBuf.new()
+    owns_buf: buf<MemoCell>
+    /// Each struct and enum def's row in `BirModule.structs` and `.enums`, so a layout walk finds
+    /// a record by its hash in one lookup instead of a scan of every record.
+    struct_rows: Map<u32, u32>
+    enum_rows: Map<u32, u32>
+    /// Inline def tables when `structs`/`enums` hold `<= 16` rows (avoids Map alloc + hashing).
+    struct_small: Vec<u32> = []
+    enum_small: Vec<u32> = []
+    /// Reusable non-reentrant scratch array shared by `value_reaches` (BFS parent) and
+    /// `interior_mut` (active DFS seen set); all entries are `u32.MAX` between calls.
+    val_parent: LazyBuf<u32> = LazyBuf.new()
+    has_mut: LazyBuf<MemoCell> = LazyBuf.new()
+    dense: LazyBuf<MemoCell> = LazyBuf.new()
+    /// Each called function's `FnAbi` by def, as `callee_abi` first worked it out.
+    fn_abis: Map<u32, FnAbi> = Map.new<u32, FnAbi>()
+    /// Cached struct layout plans keyed by struct `def` (populated only on `Some`).
+    struct_plans: Map<u32, CachedPlan> = Map.new<u32, CachedPlan>()
+    /// Cached tuple layout plans keyed by `BirModule.types` id (populated only on `Some`).
+    tuple_plans: Map<u32, CachedPlan> = Map.new<u32, CachedPlan>()
+    /// Cached enum variant layout plans keyed by `(def << 32) | variant` (populated only on `Some`).
+    variant_plans: Map<u64, CachedPlan> = Map.new<u64, CachedPlan>()
+    /// Per-type cache for `reads_by_value_in`, lazily sized to `module.types.len()`.
+    reads_by_value: LazyBuf<MemoCell> = LazyBuf.new()
+    /// Per-type cache for `type_carries_pointer`, lazily sized to `module.types.len()`.
+    carries_ptr: LazyBuf<MemoCell> = LazyBuf.new()
+    /// Per-function-row cache for `body_captures_walk` (`0` unseen, `1..=16` clean with DAG height,
+    /// `255` unconditionally captures), lazily sized to `module.functions.len()`.
+    body_captures: LazyBuf<u8> = LazyBuf.new()
+    /// Defs of cross-unit signature stubs (`UnitCallee.body_nocapture`) whose own bodies were
+    /// proved not to capture any pointer they receive.
+    callee_nocapture: Set<u32> = Set.new<u32>()
+    /// Cached result of whether any struct in `BirModule.structs` uses a layout-checked `@repr`.
+    priv checked_struct_repr: MemoCell = MemoCell.Unseen
+    /// Cached result of whether any struct in `BirModule.structs` is `@repr(C, nopad)`.
+    priv nopad_struct_repr: MemoCell = .Unseen
+    /// Per-type cache for `inline_interior_mut_in_with` (`Include`), lazily sized to `module.types.len()`.
+    priv inline_mut: LazyBuf<MemoCell> = LazyBuf.new()
+    /// Per-type cache for `inline_interior_mut_in_with` (`Exclude`), lazily sized to `module.types.len()`.
+    priv inline_mut_no_cell: LazyBuf<MemoCell> = LazyBuf.new()
+    /// Per-type cache for `type_uninhabited_in` at `depth == 0`, lazily sized to `module.types.len()`.
+    priv uninhabited: LazyBuf<MemoCell> = LazyBuf.new()
+    /// Reusable scratch graph for `type_uninhabited_in` BFS (cleared before each walk).
+    priv uninhab_scratch: UninhabGraph = uninhab_graph_empty()
+    /// Cached `wrapper_niche` results keyed by struct `def` (populated only when no `Memo.Visiting` hit occurred).
+    priv wrapper_niches: Map<u32, Option<Niche>> = Map.new<u32, Option<Niche>>()
+    /// Cached `enum_niche` results keyed by enum `def` (populated only when no `Memo.Visiting` hit occurred).
+    priv enum_niches: Map<u32, Option<Niche>> = Map.new<u32, Option<Niche>>()
+    /// Monotonic counter incremented when `type_layout` or `enum_layout` hits `Memo.Visiting`.
+    priv visiting_hits: u64 = 0u64
+}
+
+/// One cached `LayoutPlan` with its union and explicit-pad flags, so `field_slot` answers in O(1)
+/// without cloning `LayoutPlan` vectors or rescanning `BirModule.structs`.
+pub struct CachedPlan {
+    plan: LayoutPlan
+    is_union: bool = false
+    has_pads: bool = false
+    reordered: bool = false
+    /// When `has_pads || reordered`, `slots[src]` is the LLVM struct member index of source field
+    /// `src` in O(1).
+    slots: Vec<u64> = Vec.new()
+}
+
+pub fn abi_memo(module: BirModule) -> AbiMemo {
+    abi_memo_at(module, PtrWidth.B64)
+}
+
+pub fn abi_memo_for(module: BirModule, target: LlvmTarget) -> AbiMemo {
+    abi_memo_at(module, target_ptr_width(target))
+}
+
+priv const SMALL_DEF_ROWS: u64 = 16
+
+pub fn abi_memo_at(module: BirModule, ptr: PtrWidth) -> AbiMemo {
+    let ns = module.structs.len()
+    let struct_small: Vec<u32> = []
+    let struct_rows = if ns > SMALL_DEF_ROWS { Map.with_capacity<u32, u32>(ns) } else { Map.new<u32, u32>() }
+    if ns > 0 && ns <= SMALL_DEF_ROWS {
+        struct_small = Vec.with_capacity(ns)
+        for i in 0..ns { struct_small.push(module.structs[i].def) }
+    } else if ns > SMALL_DEF_ROWS {
+        for i in 0..ns { let d = module.structs[i].def; if struct_rows.lookup(d) is .None { struct_rows.insert(d, i.to_u32()) } }
+    }
+    let ne = module.enums.len()
+    let enum_small: Vec<u32> = []
+    let enum_rows = if ne > SMALL_DEF_ROWS { Map.with_capacity<u32, u32>(ne) } else { Map.new<u32, u32>() }
+    let top: u64 = 0
+    if ne > 0 && ne <= SMALL_DEF_ROWS {
+        enum_small = Vec.with_capacity(ne)
+        for i in 0..ne { let d = module.enums[i].def; enum_small.push(d); top = std.num.max(top, d.to_u64() + 1) }
+    } else if ne > SMALL_DEF_ROWS {
+        for i in 0..ne {
+            let d = module.enums[i].def
+            if enum_rows.lookup(d) is .None { enum_rows.insert(d, i.to_u32()) }
+            top = std.num.max(top, d.to_u64() + 1)
+        }
+    }
+    AbiMemo { ptr, functions: fn_index(module), struct_rows, enum_rows, struct_small, enum_small, types: std.buf.new(), enum_slots: std.num.min(top, module.refs.len()), owns_buf: std.buf.filled(module.types.len(), MemoCell.Unseen) }
+}
+
+/// Maximum stack frame size permitted for a single function (16 MiB), shared by the LLVM
+/// emitter and the native x64/arm64 frame planner.
+pub const MAX_STACK_FRAME_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Maximum addressable object byte size for `ptr` (`i32::MAX` on 32-bit, `i64::MAX` on 64-bit).
+pub fn max_type_bytes(ptr: PtrWidth) -> u64 {
+    match ptr {
+        PtrWidth.B32 => 0x7FFF_FFFFu64
+        PtrWidth.B64 => 0x7FFF_FFFF_FFFF_FFFFu64
+    }
+}
+
+/// Whether `{ size, align }` fits within `ptr`'s signed address-offset bound without wrapping
+/// when rounded up to `align` (`align` is a power of two `>= 1`, `align <= limit`,
+/// `size <= limit - (align - 1)`).
+pub fn layout_fits_ptr(size: u64, align: u64, ptr: PtrWidth) -> bool {
+    if align == 0u64 || (align & (align - 1u64)) != 0u64 { return false }
+    let limit = max_type_bytes(ptr)
+    align <= limit && size <= limit - (align - 1u64)
+}
+
+/// `{ size, align }` as an answer, so every refusal reads `Option.None`.
+pub fn layout(size: u64, align: u64) -> Option<TypeLayout> {
+    Option<TypeLayout>.Some(TypeLayout { size, align })
+}
+
+/// A `simd<T, 2|4|8|16>` aligns as Clang's `ext_vector_type` and Metal's `half4`/`float4`
+/// do, to its size capped at 16 bytes (the cap holds on arm64 and x86-64 alike); any other width
+/// is its lane's alignment, as `[T; N]` is.
+pub fn simd_align(lane: BirScalar, width: u32) -> u64 {
+    let l = scalar_layout(lane)
+    if width == 2 || width == 4 || width == 8 || width == 16 { let s = l.size * width.to_u64(); if s < 16 { s } else { 16 } } else { l.align }
+}
+
+/// `()` occupies zero bytes at alignment 1, and so does an aggregate of nothing (unless raised by `@align(N)`).
+pub fn unit_layout() -> Option<TypeLayout> {
+    layout(0, 1)
+}
+
+/// A scalar's byte size and alignment: its width in bytes, so a `u64` is 8 and a `u8` is 1.
+pub fn scalar_layout(s: BirScalar) -> TypeLayout {
+    let bytes: u64 = bit_width(s) / 8
+    TypeLayout { size: bytes, align: bytes }
+}
+
+pub fn mask_scalar(raw: u64, s: BirScalar) -> u64 {
+    let bits: u64 = bit_width(s)
+    if bits >= 64 {
+        raw
+    } else {
+        raw & (1u64 << bits) - 1
+    }
+}
+
+/// Every value of `s` as one range, or `Option.None` for a float.
+pub fn full_range(s: BirScalar) -> Option<WrappingRange> {
+    if is_int(s) {
+        Option<WrappingRange>.Some(WrappingRange { start: 0, end: mask_scalar(std.r#u64.MAX, s) })
+    } else {
+        Option<WrappingRange>.None
+    }
+}
+
+/// The values of `s` a valid range leaves out: the niche a layout can pack into a payload, starting
+/// just past `range.end` and wrapping. A zero count is no niche.
+pub fn complement(range: WrappingRange, s: BirScalar) -> Niche {
+    let max: u64 = mask_scalar(std.r#u64.MAX, s)
+    let count: u64 = if range.start <= range.end {
+        max - range.end + range.start
+    } else {
+        range.start - range.end - 1
+    }
+    Niche { scalar: s, first: mask_scalar(range.end.wrapping_add(1), s), count }
+}
+
+pub fn niche_value(n: Niche, j: u64) -> u64 {
+    mask_scalar(n.first.wrapping_add(j), n.scalar)
+}
+
+/// `n` with its first `taken` values gone, or `Option.None` when it has fewer.
+pub fn niche_skip(n: Niche, taken: u32) -> Option<Niche> {
+    let want: u64 = taken.to_u64()
+    // Strictly greater: a run with nothing left is no niche at all, never one whose "first" names a
+    // value the payload still holds.
+    if n.count > want {
+        Option<Niche>.Some(Niche {
+            scalar: n.scalar, first: niche_value(n, want), count: n.count - want,
+            offset: n.offset, is_ptr: n.is_ptr,
+        })
+    } else {
+        Option<Niche>.None
+    }
+}
+
+pub fn in_group(group: Vec<u32>, def: u32) -> bool {
+    for i in 0..group.len() {
+        if group[i] == def {
+            break true
+        }
+    } else {
+        false
+    }
+}
+
+/// Whether `ty` is the enum itself or another type of its recursive group: a field of such a type
+/// is a recursive child, and its variant a heap cell.
+pub fn recurses_into(e: BirEnumDef, m: BirModule, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Enum { def } => def == e.def || in_group(e.group, def)
+        BirTypeNode.Struct { def } => in_group(e.group, def)
+        _ => false
+    }
+}
+
+/// Whether variant `variant` of `e` holds a recursive child, so it is one pointer wide.
+pub fn is_cell(e: BirEnumDef, m: BirModule, variant: u32) -> bool {
+    for f in e.variants[variant.to_u64()].fields { if recurses_into(e, m, f.ty) { break true } } else { false }
+}
+
+pub fn has_cells(e: BirEnumDef, m: BirModule) -> bool {
+    for i in 0..e.variants.len() {
+        if is_cell(e, m, i.to_u32()) {
+            break true
+        }
+    } else {
+        false
+    }
+}
+
+/// The tag an enum's variants are numbered in: its `@repr` integer, else the narrowest that fits.
+pub fn enum_tag_scalar(e: BirEnumDef) -> BirScalar {
+    if e.repr is BirRepr.Tag { tag } { tag } else { tag_scalar(e.variants.len()) }
+}
+
+/// The scalar of a BIR register holding an extracted enum tag. An explicit signed `@repr` controls
+/// storage and C ABI, but `ExtractEnumTag` destinations are unsigned bit patterns of the same width.
+pub fn enum_tag_reg_scalar(e: BirEnumDef) -> BirScalar {
+    match enum_tag_scalar(e) {
+        BirScalar.I8 => BirScalar.U8
+        BirScalar.I16 => BirScalar.U16
+        BirScalar.I32 => BirScalar.U32
+        BirScalar.I64 => BirScalar.U64
+        scalar => scalar
+    }
+}
+
+/// Whether the written `@repr` integer, if there is one, can number every variant: a `@repr(u8)`
+/// numbers 256 and no more, so 257 variants in one have no tag at all rather than one whose 256 wraps
+/// onto variant 0. An enum with no written tag always fits: [[tag_scalar]] picks the width.
+pub fn enum_tag_fits(e: BirEnumDef) -> bool {
+    match e.repr {
+        BirRepr.Tag { tag } => e.variants.len() <= tag_capacity(tag)
+        _ => true
+    }
+}
+
+/// How many variants `tag` can number: every non-negative value its bits hold, so 128 in an `i8` and
+/// 256 in a `u8`; zero for a tag that is not an integer, which no enum can be numbered in.
+pub fn tag_capacity(tag: BirScalar) -> u64 {
+    match tag {
+        BirScalar.U8 => 256u64
+        BirScalar.U16 => 65536u64
+        BirScalar.U32 => 4294967296u64
+        BirScalar.U64 => 0xFFFF_FFFF_FFFF_FFFFu64
+        BirScalar.I8 => 128u64
+        BirScalar.I16 => 32768u64
+        BirScalar.I32 => 2147483648u64
+        BirScalar.I64 => 0x8000_0000_0000_0000u64
+        _ => 0u64
+    }
+}
+
+/// The narrowest unsigned tag that numbers every variant: `u8` up to 256, `u16` up to 65,536,
+/// `u32` beyond.
+pub fn tag_scalar(variant_count: u64) -> BirScalar {
+    if variant_count <= 256 {
+        BirScalar.U8
+    } else if variant_count <= 65536 {
+        BirScalar.U16
+    } else {
+        BirScalar.U32
+    }
+}
+
+/// `offset` rounded up to a multiple of `align`, or `Option.None` when that overflows.
+pub fn align_up(offset: u64, align: u64) -> Option<u64> {
+    if align <= 1 {
+        Option<u64>.Some(offset)
+    } else {
+        let rem: u64 = offset % align
+        if rem == 0 {
+            Option<u64>.Some(offset)
+        } else {
+            checked_add(offset, align - rem)
+        }
+    }
+}
+
+pub fn checked_add(a: u64, b: u64) -> Option<u64> {
+    try {
+        Option<u64>.Some(a.checked_add(b)?)
+    } catch {
+        std.Overflow {} => Option<u64>.None
+    }
+}
+
+pub fn checked_mul(a: u64, b: u64) -> Option<u64> {
+    try {
+        Option<u64>.Some(a.checked_mul(b)?)
+    } catch {
+        std.Overflow {} => Option<u64>.None
+    }
+}
+
+/// The index in `module.structs` of hash index `def`, or `Option.None`.
+pub fn struct_at(m: BirModule, def: u32) -> Option<u32> {
+    for i in 0..m.structs.len() {
+        if m.structs[i].def == def {
+            break Option<u32>.Some(i.to_u32())
+        }
+    } else {
+        Option<u32>.None
+    }
+}
+
+/// The index in `module.enums` of hash index `def`, or `Option.None`.
+pub fn enum_at(m: BirModule, def: u32) -> Option<u32> {
+    for i in 0..m.enums.len() {
+        if m.enums[i].def == def {
+            break Option<u32>.Some(i.to_u32())
+        }
+    } else {
+        Option<u32>.None
+    }
+}
+
+/// The row `def` holds in `BirModule.structs` or `.enums`, read from the memo's index in one
+/// lookup: a layout walk crosses the same records repeatedly, so it never scans them again.
+@inline pub fn memo_struct_row(memo: AbiMemo, def: u32) -> Option<u32> {
+    let n = memo.struct_small.len()
+    if n > 0 {
+        for i in 0..n { if memo.struct_small.items.get(i) == def { return Option<u32>.Some(i.to_u32()) } }
+        return Option<u32>.None
+    }
+    memo.struct_rows.lookup(def)
+}
+
+@inline pub fn memo_enum_row(memo: AbiMemo, def: u32) -> Option<u32> {
+    let n = memo.enum_small.len()
+    if n > 0 {
+        for i in 0..n { if memo.enum_small.items.get(i) == def { return Option<u32>.Some(i.to_u32()) } }
+        return Option<u32>.None
+    }
+    memo.enum_rows.lookup(def)
+}
+
+/// Every def's row, keeping the first row a def appears at as `struct_at` reads the records.
+pub fn def_rows(defs: Vec<u32>) -> Map<u32, u32> {
+    let rows = Map.new<u32, u32>()
+    for i in 0..defs.len() { if rows.lookup(defs[i]) is .None { rows.insert(defs[i], i.to_u32()) } }
+    rows
+}
+
+pub fn first_field(v: BirVariantDef) -> Option<BirField> {
+    if v.fields.len() == 0 {
+        Option<BirField>.None
+    } else {
+        Option<BirField>.Some(v.fields[0].clone())
+    }
+}
+
+pub fn range_at(ranges: Vec<Option<WrappingRange>>, i: u64) -> Option<WrappingRange> {
+    if i < ranges.len() {
+        match ranges[i] {
+            .None => Option<WrappingRange>.None
+            .Some(value) => Option<WrappingRange>.Some(value)
+        }
+    } else {
+        Option<WrappingRange>.None
+    }
+}
+
+pub fn type_layout(m: BirModule, mut memo: AbiMemo, id: u32) -> Option<TypeLayout> {
+    let slot: u64 = id.to_u64()
+    if slot >= m.types.len() { return Option<TypeLayout>.None }
+    if memo.types.len() == 0 { memo.types = std.buf.filled(m.types.len(), Memo.Fresh) }
+    if slot >= memo.types.len() { return Option<TypeLayout>.None }
+    match memo.types.get(slot) {
+        Memo.Ready { value: layout } => Option<TypeLayout>.Some(layout)
+        Memo.Visiting => {
+            memo.visiting_hits = memo.visiting_hits + 1u64
+            Option<TypeLayout>.None
+        }
+        Memo.Fresh => {
+            memo.types.set(slot, Memo.Visiting)
+            match type_layout_now(m, mut memo, id) {
+                .Some(value) => {
+                    if !layout_fits_ptr(value.size, value.align, memo.ptr) {
+                        memo.types.set(slot, Memo.Fresh)
+                        return Option<TypeLayout>.None
+                    }
+                    memo.types.set(slot, Memo.Ready { value })
+                    Option<TypeLayout>.Some(value)
+                }
+                .None => {
+                    memo.types.set(slot, Memo.Fresh)
+                    Option<TypeLayout>.None
+                }
+            }
+        }
+    }
+}
+
+pub fn type_layout_now(m: BirModule, mut memo: AbiMemo, id: u32) -> Option<TypeLayout> {
+    let p: u64 = ptr_bytes(memo.ptr)
+    match m.types[id.to_u64()] {
+        BirTypeNode.Unit => unit_layout()
+        BirTypeNode.Bool => layout(1, 1)
+        BirTypeNode.Scalar { scalar } => Option<TypeLayout>.Some(scalar_layout(scalar))
+        BirTypeNode.Slice { elem: _ } => layout(16, 8)
+        BirTypeNode.Str => layout(24, 8)
+        BirTypeNode.Buf { elem: _ } => layout(24, 8)
+        BirTypeNode.Fn { params: _, ret: _ } | BirTypeNode.Closure { params: _, ret: _ } => layout(2 * p, p)
+        BirTypeNode.View { elem } | BirTypeNode.Mut { elem } => if view_is_pair(m, elem) { layout(16, 8) } else { layout(p, p) }
+        BirTypeNode.RuntimeCell { .. } => layout(p, p)
+        BirTypeNode.Array { elem, len } => match type_layout(m, mut memo, elem) {
+            .None => Option<TypeLayout>.None
+            .Some(value) => match checked_mul(value.size, len.to_u64()) {
+                .None => Option<TypeLayout>.None
+                .Some(size) => if !layout_fits_ptr(size, value.align, memo.ptr) { Option<TypeLayout>.None } else { layout(size, value.align) }
+            }
+        }
+        BirTypeNode.Simd { lane, width } => match checked_mul(scalar_layout(lane).size, width.to_u64()) {
+            .None => Option<TypeLayout>.None
+            .Some(size) => {
+                let al = simd_align(lane, width)
+                if !layout_fits_ptr(size, al, memo.ptr) { Option<TypeLayout>.None } else { layout(size, al) }
+            }
+        }
+        BirTypeNode.Tuple { .. } => match ensure_tuple_plan(m, mut memo, id) {
+            .None => Option<TypeLayout>.None
+            .Some(idx) => Option<TypeLayout>.Some(memo.tuple_plans.values_view()[idx].plan.total)
+        }
+        BirTypeNode.Struct { def } => match ensure_struct_plan(m, mut memo, def) {
+            .None => Option<TypeLayout>.None
+            .Some(idx) => Option<TypeLayout>.Some(memo.struct_plans.values_view()[idx].plan.total)
+        }
+        BirTypeNode.Enum { def } => match enum_layout(m, mut memo, def) {
+            .None => Option<TypeLayout>.None
+            .Some(value) => Option<TypeLayout>.Some(value.total)
+        }
+    }
+}
+
+pub fn aggregate_fields(m: BirModule, mut memo: AbiMemo, fields: Vec<BirField>) -> Option<TypeLayout> {
+    match plan_layout(m, mut memo, [f.ty for f in fields], [f.align for f in fields], 0) { .Some(value) => .Some(value.total), .None => .None }
+}
+
+/// Whether every byte of `ty` belongs to a field at every depth, so a register copy of its words
+/// reads no padding: integers, floats, `bool` (stored as a full `i8` 0/1 byte), `str`, `buf`,
+/// slices, views and `fn` values, unpadded `EnumEncoding.Fieldless` enums (stored as their full
+/// integer tag scalar), and records, tuples and arrays of them laid out with no hole. `()`,
+/// `simd`, and other enums never are; the sole other enum exception is an 8-byte, 8-byte-aligned
+/// [[compiler.niche_uses_payload_cell]] enum with a dense payload (e.g. `Option<Box<T>>` on
+/// 64-bit). Answered once per type ([[compiler.AbiMemo]]).
+pub fn dense_layout(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
+    let slot = ty.to_u64()
+    if slot < m.types.len() { LazyBuf.ensure(mut memo.dense, m.types.len(), MemoCell.Unseen) }
+    if slot >= LazyBuf.len(memo.dense) { return dense_layout_now(m, mut memo, ty) }
+    match memo_answer(LazyBuf.get(memo.dense, slot)) {
+        .Some(value) => value
+        .None => {
+            // No provisional "no" first: the layout walk already answers `Option.None` for a type
+            // that holds itself (`Memo.Visiting`), which is what ends the cycle, so a false recorded
+            // up front would only publish an answer this walk never proved.
+            let yes = dense_layout_now(m, mut memo, ty)
+            if yes { LazyBuf.set(mut memo.dense, slot, MemoCell.Yes) }
+            yes
+        }
+    }
+}
+
+pub fn dense_layout_now(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Scalar { .. } | BirTypeNode.Str | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. } | BirTypeNode.RuntimeCell { .. } => true
+        BirTypeNode.Buf { .. } | BirTypeNode.Slice { .. } => memo.ptr == PtrWidth.B64
+        BirTypeNode.View { elem } | BirTypeNode.Mut { elem } => !view_is_pair(m, elem) || memo.ptr == PtrWidth.B64
+        // A type that holds itself has no layout, and its layout walk is what ends the cycle: the
+        // memoised "visiting" phase answers Option.None instead of recursing through the element.
+        BirTypeNode.Array { elem, len } => len > 0 && type_layout(m, mut memo, ty) is Option.Some && dense_layout(m, mut memo, elem)
+        BirTypeNode.Tuple { items } => {
+            if items.len() == 0 { return false }
+            let idx = ensure_tuple_plan(m, mut memo, ty) ?? return false
+            if memo.tuple_plans.values_view()[idx].plan.holes != 0 { return false }
+            for t in items { if !dense_layout(m, mut memo, t) { break false } } else { true }
+        }
+        BirTypeNode.Struct { def } => {
+            let at = memo_struct_row(memo, def) ?? return false
+            let s = m.structs[at.to_u64()]
+            // Which member a C union last held is C's to know: its other bytes may be undefined.
+            if s.repr is BirRepr.Union { return false }
+            if is_std_box_struct(s.fields, s.field_ranges, m.types) { return true }
+            let n = s.fields.len()
+            if n == 0 { return false }
+            let idx = ensure_struct_plan(m, mut memo, def) ?? return false
+            if memo.struct_plans.values_view()[idx].plan.holes != 0 { return false }
+            for i in 0..n { if !dense_layout(m, mut memo, s.fields[i].ty) { break false } } else { true }
+        }
+        BirTypeNode.Enum { def } => match enum_layout(m, mut memo, def) {
+            .Some(layout) => {
+                if layout.encoding is EnumEncoding.Fieldless {
+                    let tl = scalar_layout(layout.tag)
+                    return layout.tag_size > 0u64 && layout.tag_size == tl.size
+                        && layout.total.size == tl.size && layout.total.align == tl.align
+                }
+                niche_uses_payload_cell(m, mut memo, def, layout)
+                    && layout.total.size == 8u64 && layout.total.align == 8u64
+                    && match niche_payload_ty(m, memo, def, layout) {
+                        .Some(pay) => dense_layout(m, mut memo, pay)
+                        .None => false
+                    }
+            }
+            .None => false
+        }
+        BirTypeNode.Bool => true
+        BirTypeNode.Unit | BirTypeNode.Simd { .. } => false
+    }
+}
+
+/// Where each field of an aggregate sits: the one layout answer the LLVM typedefs, field
+/// addresses, baked constants, C records and `@repr(C, nopad)` read, so nothing else adds offsets.
+pub struct LayoutPlan {
+    pub total: TypeLayout
+    pub offsets: Vec<u64>
+    /// Explicit `[n x i8]` bytes before memory position `pos`: nonzero only where an `@align(N)`
+    /// field sits past where LLVM's own layout would put it.
+    pub pads: Vec<u64>
+    /// Implicit padding bytes, between fields and at the tail, and the memory position the first
+    /// precedes (the field count for the tail; equals the source field index when un-reordered).
+    pub holes: u64
+    pub first_hole: u64
+    pub hole_before: u64
+    /// Whether the typedef ends in a zero-length `<A x i8>` aligner: `@align` raised the whole
+    /// above every field's own alignment, which LLVM's layout of the members would not know.
+    pub aligner: bool
+    /// Memory-position `pos` -> source field index `src`; empty when the order is the identity
+    /// `[0, 1, ..., n-1]`. `offsets` stays indexed by source field index while `pads` is indexed by
+    /// memory position `pos`.
+    pub order: Vec<u64> = Vec.new()
+    /// Implicit trailing padding bytes after the last field (included in `holes`).
+    pub tail_holes: u64 = 0
+}
+
+/// The alignment LLVM gives `ty` as a member: its own, except where the emitter's spelling of the
+/// type is smaller. An uninhabited enum is spelled `{}` (size 0, alignment 1) whatever its written
+/// `@align` says, and an array is `[N x <elem>]` and so follows its element's carrier. A record's
+/// own `%S_`/`%EV_` typedef and a tuple's inline `{ ... }` both spell the aligner that raises
+/// them, so each answers its Blood alignment. Only an explicit pad can reconcile the two, so this
+/// is what [[compiler.plan_layout]] places a field against. `depth` bounds a type that reaches
+/// itself through an array or tuple.
+priv fn llvm_carrier_align(m: BirModule, mut memo: AbiMemo, ty: u32, f_align: u64, depth: u64) -> u64 {
+    if depth > 64 || ty.to_u64() >= m.types.len() { return f_align }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Enum { .. } => match type_layout(m, mut memo, ty) {
+            .Some(tl) => if tl.size == 0 { 1 } else { f_align }
+            .None => f_align
+        }
+        BirTypeNode.Array { elem, .. } => {
+            let el_align: u64 = match type_layout(m, mut memo, elem) { .Some(tl) => tl.align, .None => 1 }
+            llvm_carrier_align(m, mut memo, elem, el_align, depth + 1)
+        }
+        _ => f_align
+    }
+}
+
+/// Fields `tys` in declaration order, each at its type's alignment raised to its `@align`
+/// (`aligns`, 0 for none), the whole raised to `min_align` and padded to its alignment. No
+/// fields is `{ 0, 1 }` (or `{ 0, min_align }`), as `()` is.
+pub fn plan_layout(m: BirModule, mut memo: AbiMemo, tys: Vec<u32>, aligns: Vec<u32>, min_align: u64) -> Option<LayoutPlan> {
+    plan_layout_ordered(m, mut memo, tys, aligns, Vec.new(), min_align, BirRepr.Transparent)
+}
+
+/// Stable field order for a reordered `BirRepr.Default` struct: effective alignment descending,
+/// then size descending, then niche offering descending, then source index ascending.
+priv fn field_before(a: u64, b: u64, wants: Vec<u64>, layouts: Vec<TypeLayout>, niches: Vec<bool>) -> bool {
+    if wants[a] != wants[b] { return wants[a] > wants[b] }
+    if layouts[a].size != layouts[b].size { return layouts[a].size > layouts[b].size }
+    if niches[a] != niches[b] { return niches[a] }
+    a < b
+}
+
+/// Sort `order` by [[compiler.field_before]]: insertion sort for `n <= 16` (no scratch), otherwise
+/// iterative bottom-up merge sort using a scratch vector of length `n`.
+priv fn sort_field_order(mut order: Vec<u64>, wants: Vec<u64>, layouts: Vec<TypeLayout>, niches: Vec<bool>) {
+    let n = order.len()
+    if n <= 16u64 {
+        for i in 1..n {
+            let key = order[i]
+            let j = i
+            while j > 0u64 && field_before(key, order[j - 1u64], wants, layouts, niches) {
+                order[j] = order[j - 1u64]
+                j = j - 1u64
+            }
+            order[j] = key
+        }
+        return
+    }
+    let scratch: Vec<u64> = Vec.filled(n, 0u64)
+    let width: u64 = 1u64
+    while width < n {
+        let left: u64 = 0
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            if mid == n { break }
+            let right = if mid + width < n { mid + width } else { n }
+            let i: u64 = left
+            let j: u64 = mid
+            let k: u64 = left
+            while k < right {
+                if i < mid && (j >= right || !field_before(order[j], order[i], wants, layouts, niches)) {
+                    scratch[k] = order[i]
+                    i = i + 1u64
+                } else {
+                    scratch[k] = order[j]
+                    j = j + 1u64
+                }
+                k = k + 1u64
+            }
+            for p in left..right { order[p] = scratch[p] }
+            left = right
+        }
+        width = width * 2u64
+    }
+}
+
+/// Running offset, pad and hole accumulator shared by both layout walks below.
+priv struct LayoutAcc {
+    pads: Vec<u64>
+    end: u64 = 0u64
+    align: u64 = 1u64
+    natural: u64 = 1u64
+    holes: u64 = 0u64
+    first_hole: u64 = 0u64
+    hole_before: u64 = 0u64
+}
+
+@inline priv fn layout_acc_place(mut acc: LayoutAcc, size: u64, llvm_align: u64, want: u64, pos: u64) -> Option<u64> {
+    if llvm_align > acc.natural { acc.natural = llvm_align }
+    if want > acc.align { acc.align = want }
+    let at = align_up(acc.end, want) ?? return .None
+    acc.pads.push(if want > llvm_align && at > acc.end { at - acc.end } else { 0 })
+    if at > acc.end { if acc.holes == 0 { acc.first_hole = acc.end; acc.hole_before = pos }; acc.holes = acc.holes + (at - acc.end) }
+    acc.end = checked_add(at, size) ?? return .None
+    .Some(at)
+}
+
+@inline priv fn layout_acc_finish(move acc: LayoutAcc, move offsets: Vec<u64>, min_align: u64, n: u64, move order: Vec<u64>, ptr: PtrWidth) -> Option<LayoutPlan> {
+    let align = if min_align > acc.align { min_align } else { acc.align }
+    let size = align_up(acc.end, align) ?? return .None
+    if !layout_fits_ptr(size, align, ptr) { return .None }
+    let tail_holes: u64 = if size > acc.end { size - acc.end } else { 0 }
+    let holes = acc.holes + tail_holes
+    let first_hole = if tail_holes > 0 && acc.holes == 0 { acc.end } else { acc.first_hole }
+    let hole_before = if tail_holes > 0 && acc.holes == 0 { n } else { acc.hole_before }
+    let aligner = align > acc.natural
+    let pads = acc.pads
+    .Some(LayoutPlan { total: TypeLayout { size, align }, offsets, pads, holes, first_hole, hole_before, aligner, order, tail_holes })
+}
+
+/// A C record (struct, union, or `@repr(C, uN)` enum payload) stores a
+/// transparent handle (Ptr, MutPtr, CFn) as a pointer. Blood values still carry
+/// a u64, including in ordinary structs and default enums. Count the pointer
+/// slots through fixed arrays; a nested record has its own plan.
+pub fn compact_c_words(m: BirModule, memo: AbiMemo, repr: BirRepr, ty: u32) -> Option<u64> {
+    if memo.ptr is .B64 || !(repr is .C | .Union | .Tag) { return .None }
+    let elem = ty
+    let count: u64 = 1
+    for _ in 0..m.types.len() {
+        if elem.to_u64() >= m.types.len() { return .None }
+        match m.types[elem.to_u64()] {
+            BirTypeNode.Array { elem: inner, len } => {
+                count = checked_mul(count, len.to_u64()) ?? return .None
+                elem = inner
+            }
+            BirTypeNode.Struct { def } => {
+                if is_compact_transparent_handle_in(m, memo, def) { return .Some(count) }
+                return .None
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// Return both the field layout and the natural alignment of its LLVM carrier.
+/// A zero-sized enum, for example, is spelled {} even when explicitly aligned.
+priv fn member_layout(m: BirModule, mut memo: AbiMemo, repr: BirRepr, ty: u32) -> Option<(TypeLayout, u64)> {
+    let native = type_layout(m, mut memo, ty) ?? return .None
+    if compact_c_words(m, memo, repr, ty) is .Some(count) {
+        return .Some((TypeLayout { size: count * 4, align: 4 }, 4u64))
+    }
+    .Some((native, llvm_carrier_align(m, mut memo, ty, native.align, 0)))
+}
+
+/// Only default structs reorder fields. Other aggregates use declaration order.
+priv fn plan_layout_ordered(m: BirModule, mut memo: AbiMemo, tys: Vec<u32>, aligns: Vec<u32>, field_ranges: Vec<Option<WrappingRange>>, min_align: u64, repr: BirRepr) -> Option<LayoutPlan> {
+    let n = tys.len()
+    if repr is BirRepr.Default && n >= 2u64 {
+        let layouts: Vec<TypeLayout> = Vec.with_capacity(n)
+        let wants: Vec<u64> = Vec.with_capacity(n)
+        let llvm_aligns: Vec<u64> = Vec.with_capacity(n)
+        let ok = for i in 0..n {
+            let f = type_layout(m, mut memo, tys[i]) ?? break false
+            let llvm_align: u64 = llvm_carrier_align(m, mut memo, tys[i], f.align, 0)
+            let want: u64 = if i < aligns.len() && aligns[i].to_u64() > f.align { aligns[i].to_u64() } else { f.align }
+            layouts.push(f)
+            wants.push(want)
+            llvm_aligns.push(llvm_align)
+        } else { true }
+        if !ok { return .None }
+        let niches: Vec<bool> = Vec.with_capacity(n)
+        for i in 0..n {
+            niches.push(type_niche(m, mut memo, tys[i], range_at(field_ranges, i)) is Option.Some)
+        }
+        let order: Vec<u64> = Vec.with_capacity(n)
+        for i in 0..n { order.push(i) }
+        sort_field_order(mut order, wants, layouts, niches)
+        let identity = for i in 0..n { if order[i] != i { break false } } else { true }
+        let offsets: Vec<u64> = Vec.filled(n, 0u64)
+        let acc = LayoutAcc { pads: Vec.with_capacity(n) }
+        let placed = for pos in 0..n {
+            let src = order[pos]
+            let f = layouts[src]
+            let llvm_align = llvm_aligns[src]
+            let want = wants[src]
+            let at = layout_acc_place(mut acc, f.size, llvm_align, want, pos) ?? break false
+            offsets[src] = at
+        } else { true }
+        if !placed { return .None }
+        return layout_acc_finish(move acc, move offsets, min_align, n, if identity { Vec.new() } else { move order }, memo.ptr)
+    }
+    let offsets: Vec<u64> = Vec.with_capacity(tys.len())
+    let acc = LayoutAcc { pads: Vec.with_capacity(n) }
+    let ok = for i in 0..tys.len() {
+        let (f, llvm_align) = member_layout(m, mut memo, repr, tys[i]) ?? break false
+        let want: u64 = if i < aligns.len() && aligns[i].to_u64() > f.align { aligns[i].to_u64() } else { f.align }
+        let at = layout_acc_place(mut acc, f.size, llvm_align, want, i) ?? break false
+        offsets.push(at)
+    } else { true }
+    if !ok { return .None }
+    layout_acc_finish(move acc, move offsets, min_align, tys.len(), Vec.new(), memo.ptr)
+}
+
+priv fn has_any_pad(pads: Vec<u64>) -> bool {
+    for p in pads { if p > 0 { return true } }
+    false
+}
+
+@inline priv fn cached_plan(move plan: LayoutPlan, is_union: bool) -> CachedPlan {
+    let has_pads = has_any_pad(plan.pads)
+    let reordered = plan.order.len() > 0
+    let slots: Vec<u64> = if !is_union && (has_pads || reordered) {
+        let n = plan.offsets.len()
+        let slots: Vec<u64> = Vec.filled(n, 0u64)
+        let cur: u64 = 0u64
+        for pos in 0..n {
+            if plan.pads[pos] > 0u64 { cur = cur + 1u64 }
+            let src = if reordered { plan.order[pos] } else { pos }
+            if src < n { slots[src] = cur }
+            cur = cur + 1u64
+        }
+        slots
+    } else { Vec.new() }
+    CachedPlan { plan, is_union, has_pads, reordered, slots }
+}
+
+priv fn ensure_struct_plan(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<u64> {
+    if memo.struct_plans.index_of_opt(def) is .Some(idx) { return .Some(idx) }
+    let at = memo_struct_row(memo, def) ?? return .None
+    let s = m.structs[at.to_u64()]
+    let is_union = s.repr is BirRepr.Union
+    let plan = if is_std_box_struct(s.fields, s.field_ranges, m.types) {
+        let p: u64 = ptr_bytes(memo.ptr)
+        Option.Some(LayoutPlan { total: TypeLayout { size: p, align: p }, offsets: [0u64], pads: [0u64], holes: 0u64, first_hole: 0u64, hole_before: 1u64, aligner: false })
+    } else if is_union {
+        let min_align = s.align.to_u64()
+        for f in s.fields {
+            if f.align.to_u64() > min_align { min_align = f.align.to_u64() }
+        }
+        union_plan(m, mut memo, [f.ty for f in s.fields], min_align)
+    } else {
+        plan_layout_ordered(m, mut memo, [f.ty for f in s.fields], [f.align for f in s.fields], s.field_ranges, s.align.to_u64(), s.repr)
+    } ?? return .None
+    .Some(memo.struct_plans.put(def, cached_plan(move plan, is_union)))
+}
+
+priv fn ensure_tuple_plan(m: BirModule, mut memo: AbiMemo, ty: u32) -> Option<u64> {
+    if memo.tuple_plans.index_of_opt(ty) is .Some(idx) { return .Some(idx) }
+    if ty.to_u64() >= m.types.len() { return .None }
+    let BirTypeNode.Tuple { items } = m.types[ty.to_u64()] else { return .None }
+    let no_aligns: Vec<u32> = []
+    let plan = plan_layout(m, mut memo, items, no_aligns, 0) ?? return .None
+    .Some(memo.tuple_plans.put(ty, cached_plan(move plan, false)))
+}
+
+priv fn variant_plan_key(def: u32, variant: u32) -> u64 {
+    (def.to_u64() << 32u64) | variant.to_u64()
+}
+
+/// Layout representation for one enum variant's fields: inline `@repr(C, uN)`
+/// variants compact C pointer handles on 32-bit targets, while default and
+/// recursive cell variants stay in declaration order with Blood field widths.
+priv fn variant_layout_repr(m: BirModule, e: BirEnumDef, variant: u32) -> BirRepr {
+    if e.repr is .Tag && !is_cell(e, m, variant) { e.repr } else { .Transparent }
+}
+
+priv fn ensure_variant_plan(m: BirModule, mut memo: AbiMemo, def: u32, variant: u32) -> Option<u64> {
+    let key = variant_plan_key(def, variant)
+    if memo.variant_plans.index_of_opt(key) is .Some(idx) { return .Some(idx) }
+    let at = memo_enum_row(memo, def) ?? return .None
+    let e = m.enums[at.to_u64()]
+    if variant.to_u64() >= e.variants.len() { return .None }
+    let fs = e.variants[variant.to_u64()].fields
+    let repr = variant_layout_repr(m, e, variant)
+    let plan = plan_layout_ordered(
+        m, mut memo, [f.ty for f in fs], [f.align for f in fs], Vec.new(), 0, repr,
+    ) ?? return .None
+    .Some(memo.variant_plans.put(key, cached_plan(move plan, false)))
+}
+
+pub fn struct_plan(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<LayoutPlan> {
+    let idx = ensure_struct_plan(m, mut memo, def) ?? return .None
+    .Some(memo.struct_plans.values_view()[idx].plan.clone())
+}
+
+pub fn tuple_plan(m: BirModule, mut memo: AbiMemo, ty: u32) -> Option<LayoutPlan> {
+    let idx = ensure_tuple_plan(m, mut memo, ty) ?? return .None
+    .Some(memo.tuple_plans.values_view()[idx].plan.clone())
+}
+
+/// A C `union` (`@repr(C, union)`): every field at offset 0, the whole as aligned as its most
+/// aligned field (raised to `min_align`, its `@align`) and as large as its largest, rounded up to
+/// that alignment, as C11 6.7.2.1 and every C ABI lay one out. `holes` counts the tail bytes no
+/// field reaches.
+pub fn union_plan(m: BirModule, mut memo: AbiMemo, tys: Vec<u32>, min_align: u64) -> Option<LayoutPlan> {
+    let widest: u64 = 0
+    let align: u64 = 1
+    let natural: u64 = 1
+    for t in tys {
+        let (f, llvm_align) = member_layout(m, mut memo, BirRepr.Union, t) ?? return .None
+        if llvm_align > natural { natural = llvm_align }
+        if f.align > align { align = f.align }
+        if f.size > widest { widest = f.size }
+    }
+    if min_align > align { align = min_align }
+    let size = align_up(widest, align) ?? return .None
+    if !layout_fits_ptr(size, align, memo.ptr) { return .None }
+    let holes: u64 = if size > widest { size - widest } else { 0 }
+    .Some(LayoutPlan { total: TypeLayout { size, align }, offsets: Vec.filled(tys.len(), 0), pads: Vec.filled(tys.len(), 0), holes, first_hole: widest, hole_before: tys.len(), aligner: align > natural, order: Vec.new(), tail_holes: holes })
+}
+
+/// Whether struct `def` is a C `union`, whose fields all sit at byte 0 of one LLVM member.
+pub fn struct_is_union(m: BirModule, def: u32) -> bool {
+    match struct_at(m, def) { .Some(at) => m.structs[at.to_u64()].repr is BirRepr.Union, .None => false }
+}
+
+priv const UNION_PLAIN_MAX_DEPTH: u32 = 32u32
+
+/// Whether a value of `ty` owns nothing and lends nothing, so a C `union` may overlay it: numbers,
+/// `bool`, vectors, and arrays, records and non-linear enums of them (a `Ptr<T>` or an opaque
+/// handle is one `u64`). A buffer, `str`, view, function, cell or linear value owns or lends
+/// memory a sibling field's bytes would forge. Which bit patterns are valid is the read gate's
+/// question (`std.Unsafe`), not this one.
+pub fn union_member_plain(m: BirModule, memo: AbiMemo, ty: u32, depth: u32) -> bool {
+    if depth > UNION_PLAIN_MAX_DEPTH || ty.to_u64() >= m.types.len() { return false }
+    let plain_heights = Map.new<u32, u32>()
+    let active: Vec<u32> = Vec.new()
+    union_member_plain_memo(m, memo, ty, depth, mut plain_heights, mut active) is Option.Some
+}
+
+/// Returns `Option.Some(height)` when `ty` is plain, acyclic, and fits within
+/// `UNION_PLAIN_MAX_DEPTH` from `depth` (`depth + height <= 32`), caching verified subtree heights
+/// in `plain_heights` by type index, or `Option.None` without caching when `ty` is not plain,
+/// cyclic, or truncated by the depth limit. Exact subtree height makes cache hits exact at any
+/// revisit depth while keeping diamond DAGs linear in the reachable graph.
+priv fn union_member_plain_memo(
+    m: BirModule,
+    memo: AbiMemo,
+    ty: u32,
+    depth: u32,
+    mut plain_heights: Map<u32, u32>,
+    mut active: Vec<u32>,
+) -> Option<u32> {
+    if depth > UNION_PLAIN_MAX_DEPTH || ty.to_u64() >= m.types.len() { return Option<u32>.None }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Scalar { .. } | BirTypeNode.Bool | BirTypeNode.Simd { .. } | BirTypeNode.Unit => return Option<u32>.Some(0u32)
+        BirTypeNode.Array { .. } | BirTypeNode.Struct { .. } | BirTypeNode.Enum { .. } => ()
+        _ => return Option<u32>.None
+    }
+    if plain_heights.lookup(ty) is Option.Some(height) {
+        return if height <= UNION_PLAIN_MAX_DEPTH - depth { Option<u32>.Some(height) } else { Option<u32>.None }
+    }
+    if has_index(active, ty) { return Option<u32>.None }
+    active.push(ty)
+    let res: Option<u32> = match m.types[ty.to_u64()] {
+        BirTypeNode.Array { elem, .. } => match union_member_plain_memo(m, memo, elem, depth + 1u32, mut plain_heights, mut active) {
+            Option.Some(elem_h) => Option<u32>.Some(elem_h + 1u32)
+            Option.None => Option<u32>.None
+        }
+        BirTypeNode.Struct { def } => match memo_struct_row(memo, def) {
+            Option.Some(at) => {
+                let s: BirStructDef = m.structs[at.to_u64()]
+                if s.linear {
+                    Option<u32>.None
+                } else {
+                    union_fields_plain(m, memo, s.fields, depth + 1u32, mut plain_heights, mut active)
+                }
+            }
+            Option.None => Option<u32>.None
+        }
+        BirTypeNode.Enum { def } => match memo_enum_row(memo, def) {
+            Option.Some(at) => {
+                let e: BirEnumDef = m.enums[at.to_u64()]
+                if e.linear || e.group.len() != 0u64 {
+                    Option<u32>.None
+                } else {
+                    let height: u32 = 0u32
+                    for v in e.variants {
+                        match union_fields_plain(m, memo, v.fields, depth + 1u32, mut plain_heights, mut active) {
+                            Option.Some(vh) => if vh > height { height = vh }
+                            Option.None => break Option<u32>.None
+                        }
+                    } else {
+                        Option<u32>.Some(height)
+                    }
+                }
+            }
+            Option.None => Option<u32>.None
+        }
+        _ => Option<u32>.None
+    }
+    let _ = active.pop() ?? 0u32
+    if res is Option.Some(height) { plain_heights.insert(ty, height) }
+    res
+}
+
+/// The byte offset of field `i` of a struct or tuple, or `Option.None` when `ty` is neither, its
+/// record is missing, or the index runs past the fields. Every backend projects a field through
+/// this one answer.
+priv fn field_offset(m: BirModule, mut memo: AbiMemo, base_ty: u32, i: u64) -> Option<u64> {
+    if base_ty.to_u64() >= m.types.len() { return .None }
+    match m.types[base_ty.to_u64()] {
+        BirTypeNode.Struct { def } => {
+            let idx = ensure_struct_plan(m, mut memo, def) ?? return .None
+            let offs = memo.struct_plans.values_view()[idx].plan.offsets
+            if i < offs.len() { .Some(offs[i]) } else { .None }
+        }
+        BirTypeNode.Tuple { .. } => {
+            let idx = ensure_tuple_plan(m, mut memo, base_ty) ?? return .None
+            let offs = memo.tuple_plans.values_view()[idx].plan.offsets
+            if i < offs.len() { .Some(offs[i]) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+/// Evaluates `query` for `ty` under `memo`'s pointer width. `FieldOffset` only accepts
+/// `BirTypeNode.Struct`, returning `.None` for tuples, non-structs, missing records, or
+/// out-of-range field indices.
+pub fn layout_query(m: BirModule, mut memo: AbiMemo, ty: u32, query: LayoutQuery) -> Option<u64> {
+    match query {
+        .Size => .Some((type_layout(m, mut memo, ty) ?? return .None).size)
+        .Align => .Some((type_layout(m, mut memo, ty) ?? return .None).align)
+        .FieldOffset { field } => {
+            if ty.to_u64() >= m.types.len() || !(m.types[ty.to_u64()] is .Struct) { return .None }
+            field_offset(m, mut memo, ty, field.to_u64())
+        }
+    }
+}
+
+/// The byte offset of variant field `field_idx` inside an enum value: the payload offset of a
+/// tagged enum (byte 0 for a niche one) plus the variant's own field plan. `Option.None` when the
+/// type is not an enum, a record is missing, or the index names no field.
+priv fn variant_field_offset(m: BirModule, mut memo: AbiMemo, enum_ty: u32, variant_idx: u32, field_idx: u64) -> Option<u64> {
+    if enum_ty.to_u64() >= m.types.len() { return .None }
+    let def: u32 = match m.types[enum_ty.to_u64()] {
+        BirTypeNode.Enum { def } => def,
+        _ => return .None,
+    }
+    let at: u32 = memo_enum_row(memo, def) ?? return .None
+    let ed: BirEnumDef = m.enums[at.to_u64()]
+    if variant_idx.to_u64() >= ed.variants.len() { return .None }
+    let v: BirVariantDef = ed.variants[variant_idx.to_u64()]
+    let layout: EnumLayout = enum_layout(m, mut memo, def) ?? return .None
+    let base: u64 = match layout.encoding {
+        EnumEncoding.Tagged => enum_variant_payload_offset(m, mut memo, def, variant_idx) ?? return .None,
+        EnumEncoding.Niche { .. } => 0,
+        EnumEncoding.Fieldless | EnumEncoding.Uninhabited => return .None,
+    }
+    if field_idx >= v.fields.len() { return .None }
+    let idx = ensure_variant_plan(m, mut memo, def, variant_idx) ?? return .None
+    checked_add(base, memo.variant_plans.values_view()[idx].plan.offsets[field_idx])
+}
+
+/// The LLVM member index of source field `i` of aggregate `ty`, accounting for field reordering and explicit pads.
+/// The memoised plan is read for every struct, not only one with a field that writes `@align`: an
+/// uninhabited enum's own `@align(N)` is carried by an explicit pad as well, and its variant is a
+/// member like any other.
+pub fn field_slot(m: BirModule, mut memo: AbiMemo, ty: u32, i: u64) -> u64 {
+    if ty.to_u64() >= m.types.len() { return i }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Struct { def } => {
+            let idx = ensure_struct_plan(m, mut memo, def) ?? return i
+            let entry = memo.struct_plans.values_view()[idx]
+            // A C union's typedef is one member every field overlays at byte 0.
+            if entry.is_union { return 0 }
+            if !entry.has_pads && !entry.reordered { return i }
+            if i < entry.slots.len() { entry.slots[i] } else { i }
+        }
+        BirTypeNode.Tuple { .. } => {
+            let idx = ensure_tuple_plan(m, mut memo, ty) ?? return i
+            let entry = memo.tuple_plans.values_view()[idx]
+            if !entry.has_pads && !entry.reordered { return i }
+            if i < entry.slots.len() { entry.slots[i] } else { i }
+        }
+        _ => i,
+    }
+}
+
+priv fn union_fields_plain(
+    m: BirModule,
+    memo: AbiMemo,
+    fields: Vec<BirField>,
+    depth: u32,
+    mut plain_heights: Map<u32, u32>,
+    mut active: Vec<u32>,
+) -> Option<u32> {
+    let height: u32 = 0u32
+    for f in fields {
+        let child_h = union_member_plain_memo(m, memo, f.ty, depth, mut plain_heights, mut active) ?? return Option<u32>.None
+        let next_h = child_h + 1u32
+        if next_h > height { height = next_h }
+    }
+    Option<u32>.Some(height)
+}
+
+/// Whether a reported `NopadHole` spans the entire struct or only a leading concrete field prefix.
+@derive(std.Eq, Copy)
+pub enum NopadScope { Exact, LeadingPrefix }
+
+/// The first implicit padding hole found in a `@repr(C, nopad)` struct layout.
+@derive(std.Eq)
+pub struct NopadHole {
+    pub holes: u64
+    pub first_hole: u64
+    pub hole_before: u64
+    pub before_field: Option<str>
+}
+
+/// First implicit padding hole of `@repr(C, nopad)` struct `def` under `memo.ptr`, or `.None`.
+/// Under `.LeadingPrefix`, excludes trailing padding after the last field so a truncated generic
+/// prefix counts only unconditional padding before its last field.
+pub fn nopad_hole(m: BirModule, mut memo: AbiMemo, def: u32, scope: NopadScope) -> Option<NopadHole> {
+    let at = memo_struct_row(memo, def) ?? return .None
+    let s: BirStructDef = m.structs[at.to_u64()]
+    if !(s.repr is .C { nopad: true }) { return .None }
+    let plan = struct_plan(m, mut memo, def) ?? return .None
+    let holes: u64 = match scope {
+        .Exact => plan.holes
+        .LeadingPrefix => if plan.holes > plan.tail_holes { plan.holes - plan.tail_holes } else { 0 }
+    }
+    if holes == 0 { return .None }
+    let before_field: Option<str> = if plan.hole_before < s.fields.len() {
+        .Some(s.fields[plan.hole_before].name.clone())
+    } else {
+        .None
+    }
+    .Some(NopadHole { holes, first_hole: plan.first_hole, hole_before: plan.hole_before, before_field })
+}
+
+/// Formats a `@repr(C, nopad)` padding diagnostic; `subject` is `.None` for unnamed BIR structs.
+pub fn nopad_hole_message(hole: NopadHole, subject: Option<str>, scope: NopadScope) -> str {
+    let place = match hole.before_field {
+        .Some(name) => "before field `$name`"
+        .None => "at the tail"
+    }
+    let head = match subject {
+        .Some(name) => " $name"
+        .None => ""
+    }
+    let qual = match scope {
+        .Exact => ""
+        .LeadingPrefix => "at least "
+    }
+    "@repr(C, nopad) struct${head} has ${qual}${hole.holes} padding bytes, the first at offset ${hole.first_hole} ${place}: write them as explicit fields"
+}
+
+/// Whether `layout_fault` can reject a struct with `repr`.
+priv fn repr_has_layout_check(repr: BirRepr) -> bool {
+    match repr {
+        .Union | .Transparent | .TargetInt => true
+        .C { nopad } => nopad
+        .Default | .Tag => false
+    }
+}
+
+/// Which struct `@repr` kinds `check_reachable_struct_layouts` validates.
+@derive(std.Eq, Copy)
+pub enum LayoutCheckMode { AllChecked, NopadOnly }
+
+priv fn repr_matches_layout_check(repr: BirRepr, mode: LayoutCheckMode) -> bool {
+    match mode {
+        .AllChecked => repr_has_layout_check(repr)
+        .NopadOnly => repr is .C { nopad: true }
+    }
+}
+
+/// Whether any struct in `m.structs` requires layout validation under `mode`.
+priv fn module_has_checked_repr(m: BirModule, mode: LayoutCheckMode) -> bool {
+    for s in m.structs {
+        if repr_matches_layout_check(s.repr, mode) { return true }
+    }
+    false
+}
+
+/// Inserts `id` into `seen` (backed by lazy [[SpillU32Set]]) and returns `true` when it was absent.
+@inline priv fn insert_seen_u32(mut seen: Vec<u32>, mut spill: SpillU32Set, id: u32) -> bool {
+    if spill_u32_has(seen, mut spill, id) { return false }
+    spill_u32_push(mut seen, mut spill, id)
+    true
+}
+
+/// The structs and enums a set of types reaches, deduplicated with sparse [[SpillU32Set]] overlays
+/// so small walks skip full-module dense visited buffers. `by_value` stops at every handle (a
+/// buffer, slice, view, cell or function value is a pointer or a literal pair): what one type's
+/// own spelling needs.
+priv struct FastTypeSet {
+    priv seen_tys: Vec<u32> = []
+    priv seen_tys_spill: SpillU32Set = SpillU32Set {}
+    priv seen_s: Vec<u32> = []
+    priv seen_s_spill: SpillU32Set = SpillU32Set {}
+    priv seen_e: Vec<u32> = []
+    priv seen_e_spill: SpillU32Set = SpillU32Set {}
+    priv structs: Vec<(u32, u32)> = []
+    priv enums: Vec<u32> = []
+    priv by_value: bool = false
+}
+
+priv fn fast_visit_type(m: BirModule, memo: AbiMemo, mut ts: FastTypeSet, ty: u32) {
+    let ti = ty.to_u64()
+    if ti >= m.types.len() { return }
+    match m.types[ti] {
+        .Struct { def } => if insert_seen_u32(mut ts.seen_tys, mut ts.seen_tys_spill, ty) { fast_visit_struct(m, memo, mut ts, def) }
+        .Enum { def } => if insert_seen_u32(mut ts.seen_tys, mut ts.seen_tys_spill, ty) { fast_visit_enum(m, memo, mut ts, def) }
+        .Array { elem, .. } => if insert_seen_u32(mut ts.seen_tys, mut ts.seen_tys_spill, ty) { self(m, memo, mut ts, elem) }
+        .Tuple { items } => if insert_seen_u32(mut ts.seen_tys, mut ts.seen_tys_spill, ty) { for it in items { self(m, memo, mut ts, it) } }
+        .Buf { elem } | .Slice { elem } | .View { elem } | .Mut { elem } | .RuntimeCell { elem, .. } =>
+            if !ts.by_value && insert_seen_u32(mut ts.seen_tys, mut ts.seen_tys_spill, ty) { self(m, memo, mut ts, elem) }
+        .Fn { params, ret } | .Closure { params, ret } =>
+            if !ts.by_value && insert_seen_u32(mut ts.seen_tys, mut ts.seen_tys_spill, ty) { for p in params { self(m, memo, mut ts, p.ty) }; self(m, memo, mut ts, ret) }
+        .Unit | .Bool | .Scalar | .Str | .Simd => ()
+    }
+}
+
+priv fn fast_visit_struct(m: BirModule, memo: AbiMemo, mut ts: FastTypeSet, def: u32) {
+    let .Some(at) = memo_struct_row(memo, def) else { return }
+    if !insert_seen_u32(mut ts.seen_s, mut ts.seen_s_spill, at) { return }
+    ts.structs.push((def, at))
+    for f in m.structs[at.to_u64()].fields { fast_visit_type(m, memo, mut ts, f.ty) }
+}
+
+priv fn fast_visit_enum(m: BirModule, memo: AbiMemo, mut ts: FastTypeSet, def: u32) {
+    let .Some(at) = memo_enum_row(memo, def) else { return }
+    if !insert_seen_u32(mut ts.seen_e, mut ts.seen_e_spill, at) { return }
+    ts.enums.push(def)
+    for v in m.enums[at.to_u64()].variants { for f in v.fields { fast_visit_type(m, memo, mut ts, f.ty) } }
+}
+
+/// The structs and enums `tys` hold by value ([[FastTypeSet]]).
+priv fn collect_value_types(m: BirModule, memo: AbiMemo, tys: Vec<u32>) -> FastTypeSet {
+    let ts = FastTypeSet { by_value: true }
+    for ty in tys { fast_visit_type(m, memo, mut ts, ty) }
+    ts
+}
+
+priv fn collect_fast_types(m: BirModule, memo: AbiMemo, root_tys: Vec<u32>, extra_structs: Vec<u32>, extra_enums: Vec<u32>) -> FastTypeSet {
+    let ts = FastTypeSet {}
+    for ty in root_tys { fast_visit_type(m, memo, mut ts, ty) }
+    for def in extra_structs { fast_visit_struct(m, memo, mut ts, def) }
+    for def in extra_enums { fast_visit_enum(m, memo, mut ts, def) }
+    ts
+}
+
+priv fn memo_has_checked_repr(m: BirModule, mut abi: AbiMemo, mode: LayoutCheckMode) -> bool {
+    match mode {
+        .AllChecked => match abi.checked_struct_repr {
+            .No => false
+            .Yes => true
+            .Unseen => {
+                let found = module_has_checked_repr(m, .AllChecked)
+                abi.checked_struct_repr = memo_cell(found)
+                if !found { abi.nopad_struct_repr = .No }
+                found
+            }
+        }
+        .NopadOnly => match abi.nopad_struct_repr {
+            .No => false
+            .Yes => true
+            .Unseen => {
+                if abi.checked_struct_repr is .No {
+                    abi.nopad_struct_repr = .No
+                    return false
+                }
+                let any_checked = abi.checked_struct_repr is .Yes
+                let has_nopad = for s in m.structs {
+                    if s.repr is .C { nopad: true } {
+                        any_checked = true
+                        break true
+                    }
+                    if !any_checked && repr_has_layout_check(s.repr) { any_checked = true }
+                } else { false }
+                abi.checked_struct_repr = memo_cell(any_checked)
+                abi.nopad_struct_repr = memo_cell(has_nopad)
+                has_nopad
+            }
+        }
+    }
+}
+
+/// Validates written layouts (`layout_fault`) for every struct matching `mode` reachable from
+/// `root_tys` and `extra_enums` in DFS order, independent of demand-driven typedef emission
+/// (including `@repr(C, union)` fields, head-only enum variants, handle pointees, and dead
+/// registers). Caches whether `m.structs` contains any matching `@repr` on `abi`.
+pub fn check_reachable_struct_layouts(m: BirModule, mut abi: AbiMemo, root_tys: Vec<u32>, extra_enums: Vec<u32>, mode: LayoutCheckMode) fails { BodyGap } {
+    if m.structs.len() == 0 || (root_tys.len() == 0 && extra_enums.len() == 0) { return }
+    if !memo_has_checked_repr(m, mut abi, mode) { return }
+    let ts = collect_fast_types(m, abi, root_tys, [], extra_enums)
+    for pair in ts.structs {
+        let (def, at): (u32, u32) = pair
+        if repr_matches_layout_check(m.structs[at.to_u64()].repr, mode) {
+            if layout_fault(m, mut abi, def) is .Some(value) { fail BodyGap { reason: value } }
+        }
+    }
+}
+
+/// Appends `f`'s return, parameter, slot, and register BIR type indices to `tys`.
+pub fn push_fn_types(f: BirFunction, mut tys: Vec<u32>) {
+    tys.push(f.return_type)
+    for p in f.params { tys.push(p.ty) }
+    for s in f.slots { tys.push(s.ty) }
+    for r in f.reg_types { tys.push(r) }
+}
+
+/// Appends every variant field BIR type index of `f.fails`, when present, to `tys`.
+priv fn push_fn_fail_types(f: BirFunction, mut tys: Vec<u32>) {
+    if f.fails is .Some(fen) {
+        for v in fen.variants {
+            for fld in v.fields { tys.push(fld.ty) }
+        }
+    }
+}
+
+/// Appends every BIR type index directly referenced by `f`'s signature, slots, registers, failure
+/// variants, and instruction/place operands (excluding unreferenced `m.types` rows such as phantom
+/// generic arguments).
+priv fn collect_fn_root_types_into(f: BirFunction, mut scratch: Vec<OpOperand>, mut out: Vec<u32>) {
+    push_fn_types(f, mut out)
+    push_fn_fail_types(f, mut out)
+    for blk in f.blocks {
+        for inst in blk.insts {
+            bir_op_operands(inst.op, mut scratch)
+            for op in scratch {
+                if op is .Type { id } { out.push(id) }
+            }
+        }
+    }
+}
+
+/// Validates `layout_fault` across every struct matching `mode` reachable from `m.functions` or
+/// `m.consts` under `ptr`. Returns without allocating when no struct in `m` matches `mode`.
+pub fn check_module_layouts(m: BirModule, ptr: PtrWidth, mode: LayoutCheckMode) fails { BodyGap } {
+    if !module_has_checked_repr(m, mode) { return }
+    let roots: Vec<u32> = []
+    let scratch: Vec<OpOperand> = []
+    for entry in m.functions { collect_fn_root_types_into(entry.function, mut scratch, mut roots) }
+    for c in m.consts { roots.push(c.ty) }
+    let memo = abi_memo_at(m, ptr)
+    memo.checked_struct_repr = .Yes
+    if mode is .NopadOnly { memo.nopad_struct_repr = .Yes }
+    check_reachable_struct_layouts(m, mut memo, roots, [], mode)?
+}
+
+/// Why struct `def`'s written layout cannot hold, or `Option.None`: a `@repr(C, nopad)` struct
+/// with a padding byte, a `@repr(transparent)` one whose other fields take room, or a
+/// `@repr(C, union)` one with a field that owns or lends memory.
+pub fn layout_fault(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<str> {
+    let at = memo_struct_row(memo, def) ?? return .None
+    let s: BirStructDef = m.structs[at.to_u64()]
+    if s.repr is BirRepr.Union {
+        let bad_field: Option<u64> = if s.fields.len() == 1u64 {
+            if !union_member_plain(m, memo, s.fields[0u64].ty, 0u32) { Option<u64>.Some(0u64) } else { Option<u64>.None }
+        } else if s.fields.len() > 1u64 {
+            let plain_heights = Map.new<u32, u32>()
+            let active: Vec<u32> = Vec.new()
+            for i in 0u64..s.fields.len() {
+                if union_member_plain_memo(m, memo, s.fields[i].ty, 0u32, mut plain_heights, mut active) is Option.None {
+                    break Option<u64>.Some(i)
+                }
+            } else {
+                Option<u64>.None
+            }
+        } else {
+            Option<u64>.None
+        }
+        if bad_field is Option.Some(i) {
+            return .Some("@repr(C, union) field `${s.fields[i].name}` owns or lends memory: a union's fields share bytes, so each must be plain data (numbers, bool, Ptr<T>, handles, and arrays and records of them)")
+        }
+    }
+    if s.repr is .C { nopad: true } {
+        return match nopad_hole(m, mut memo, def, .Exact) {
+            .Some(hole) => .Some(nopad_hole_message(hole, .None, .Exact))
+            .None => .None
+        }
+    }
+    let plan = struct_plan(m, mut memo, def) ?? return .None
+    if s.repr is BirRepr.Transparent || s.repr is BirRepr.TargetInt {
+        let inner = TypeLayout { size: 0, align: 1 }
+        let sized: bool = false
+        let aligned_zsts: u64 = 0
+        for f in s.fields {
+            let sa = type_size_align(m, mut memo, f.ty)
+            if sa.size > 0 {
+                if !sized { inner = sa; sized = true }
+            } else if sa.align > 1 {
+                aligned_zsts = aligned_zsts + 1
+                if !sized && aligned_zsts == 1 { inner = sa }
+            }
+        }
+        if !sized && aligned_zsts > 1 { inner = TypeLayout { size: 0, align: 1 } }
+        if inner.size != plan.total.size || inner.align != plan.total.align { return .Some("@repr(transparent) struct is ${plan.total.size} bytes but its field is ${inner.size}: its other fields must take no bytes") }
+    }
+    .None
+}
+
+priv struct UninhabGraph {
+    ids: Map<u32, u64>
+    /// Remaining children that must be proved uninhabited: 1 for OR nodes (product struct, tuple,
+    /// non-empty array, variant, empty union), `variants.len()` for enums and `fields.len()` for
+    /// non-empty `BirRepr.Union` AND nodes, 0 once proved.
+    rem: Vec<u64>
+    /// 1-based head index into `edge_to`/`edge_next` for reverse dependency edges (0 = empty).
+    adj_head: Vec<u64>
+    edge_to: Vec<u64>
+    edge_next: Vec<u64>
+    bfs_node: Vec<u64>
+    bfs_ty: Vec<u32>
+    bfs_depth: Vec<u32>
+    ready: Vec<u64>
+}
+
+priv fn type_is_composite(m: BirModule, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Enum { .. } | BirTypeNode.Struct { .. } | BirTypeNode.Tuple { .. } | BirTypeNode.Array { .. } => true
+        _ => false
+    }
+}
+
+priv fn enum_has_unit_variant(e: BirEnumDef) -> bool {
+    for v in e.variants { if v.fields.len() == 0 { break true } } else { false }
+}
+
+priv fn uninhab_graph_empty() -> UninhabGraph {
+    UninhabGraph { ids: Map.new<u32, u64>(), rem: [], adj_head: [], edge_to: [], edge_next: [], bfs_node: [], bfs_ty: [], bfs_depth: [], ready: [] }
+}
+
+priv fn uninhab_graph_clear(mut g: UninhabGraph) {
+    g.ids.clear()
+    g.rem.clear()
+    g.adj_head.clear()
+    g.edge_to.clear()
+    g.edge_next.clear()
+    g.bfs_node.clear()
+    g.bfs_ty.clear()
+    g.bfs_depth.clear()
+    g.ready.clear()
+}
+
+priv fn uninhab_add_node(mut g: UninhabGraph, initial_rem: u64) -> u64 {
+    let id = g.rem.len()
+    g.rem.push(initial_rem)
+    g.adj_head.push(0)
+    id
+}
+
+priv fn uninhab_add_edge(mut g: UninhabGraph, child: u64, parent: u64) {
+    let next = g.adj_head[child]
+    g.edge_to.push(parent)
+    g.edge_next.push(next)
+    g.adj_head[child] = g.edge_to.len()
+}
+
+priv fn uninhab_intern(mut g: UninhabGraph, ty: u32, d: u32) -> u64 {
+    if g.ids.lookup(ty) is .Some(value) { return value }
+    let id = uninhab_add_node(mut g, 1)
+    g.ids.insert(ty, id)
+    g.bfs_node.push(id)
+    g.bfs_ty.push(ty)
+    g.bfs_depth.push(d)
+    id
+}
+
+@inline priv fn uninhab_link_child(m: BirModule, mut g: UninhabGraph, child: u32, d: u32, parent: u64) {
+    if type_is_composite(m, child) { let cid = uninhab_intern(mut g, child, d + 1); uninhab_add_edge(mut g, cid, parent) }
+}
+priv fn uninhab_fields_any_composite(m: BirModule, fields: Vec<BirField>) -> bool {
+    for fd in fields { if type_is_composite(m, fd.ty) { break true } } else { false }
+}
+
+/// Fast paths for [[compiler.type_uninhabited_in]]: `Some(answer)` when no BFS is needed.
+priv fn uninhab_quick(m: BirModule, memo: AbiMemo, ty: u32, depth: u32) -> Option<bool> {
+    if depth > 32 || !type_is_composite(m, ty) { return Option<bool>.Some(false) }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Enum { def } => {
+            let at = memo_enum_row(memo, def) ?? return Option<bool>.Some(false)
+            let en = m.enums[at.to_u64()]
+            if en.variants.len() == 0 { return Option<bool>.Some(true) }
+            if depth == 32 || (for v in en.variants { if !uninhab_fields_any_composite(m, v.fields) { break true } } else { false }) { return Option<bool>.Some(false) }
+        }
+        BirTypeNode.Array { elem, len } => if len == 0 || depth == 32 || !type_is_composite(m, elem) { return Option<bool>.Some(false) }
+        BirTypeNode.Tuple { items } => if depth == 32 || !(for it in items { if type_is_composite(m, it) { break true } } else { false }) { return Option<bool>.Some(false) }
+        BirTypeNode.Struct { def } => {
+            let at = memo_struct_row(memo, def) ?? return Option<bool>.Some(false)
+            let st = m.structs[at.to_u64()]
+            if depth == 32 || st.fields.len() == 0 || !uninhab_fields_any_composite(m, st.fields) { return Option<bool>.Some(false) }
+            if st.repr is BirRepr.Union && (for fd in st.fields { if !type_is_composite(m, fd.ty) { break true } } else { false }) { return Option<bool>.Some(false) }
+        }
+        _ => if depth == 32 { return Option<bool>.Some(false) }
+    }
+    Option<bool>.None
+}
+
+priv fn uninhab_bfs(m: BirModule, memo: AbiMemo, ty: u32, depth: u32, mut g: UninhabGraph) -> bool {
+    let _ = uninhab_intern(mut g, ty, depth)
+    let bhead: u64 = 0
+    while bhead < g.bfs_node.len() {
+        let u = g.bfs_node[bhead]; let cur = g.bfs_ty[bhead]; let d = g.bfs_depth[bhead]
+        bhead = bhead + 1
+        match m.types[cur.to_u64()] {
+            BirTypeNode.Enum { def } => if memo_enum_row(memo, def) is .Some(at) {
+                let en = m.enums[at.to_u64()]
+                if en.variants.len() == 0 { g.rem[u] = 0; g.ready.push(u) }
+                else if d < 32 && !enum_has_unit_variant(en) {
+                    g.rem[u] = en.variants.len()
+                    for v in en.variants {
+                        let vid = uninhab_add_node(mut g, 1)
+                        uninhab_add_edge(mut g, vid, u)
+                        for f in v.fields { uninhab_link_child(m, mut g, f.ty, d, vid) }
+                    }
+                }
+            }
+            BirTypeNode.Struct { def } => if d < 32 && memo_struct_row(memo, def) is .Some(at) {
+                let s = m.structs[at.to_u64()]
+                if s.repr is BirRepr.Union && s.fields.len() > 0 { g.rem[u] = s.fields.len() }
+                for f in s.fields { uninhab_link_child(m, mut g, f.ty, d, u) }
+            }
+            BirTypeNode.Tuple { items } => if d < 32 { for t in items { uninhab_link_child(m, mut g, t, d, u) } }
+            BirTypeNode.Array { elem, len } => if len > 0 && d < 32 { uninhab_link_child(m, mut g, elem, d, u) }
+            _ => ()
+        }
+    }
+    let rhead: u64 = 0
+    while rhead < g.ready.len() {
+        let done = g.ready[rhead]
+        rhead = rhead + 1
+        let e = g.adj_head[done]
+        while e != 0 {
+            let p = g.edge_to[e - 1]
+            e = g.edge_next[e - 1]
+            if g.rem[p] > 0 {
+                g.rem[p] = g.rem[p] - 1
+                if g.rem[p] == 0 {
+                    if p == 0 { return true }
+                    g.ready.push(p)
+                }
+            }
+        }
+    }
+    g.rem[0] == 0
+}
+
+/// Whether no value of `ty` exists within `depth <= 32`: an enum with no variants or whose every
+/// variant is uninhabited, a non-empty `BirRepr.Union` whose every field is uninhabited (empty
+/// unions return `false`, matching `struct {}` and `union_plan`), or a product record, tuple or
+/// non-empty array that holds one. Uses a
+/// depth-bounded BFS over the reachable composite subgraph followed by a bottom-up worklist so
+/// work is O(V + E), cycles without a 0-variant base return `false`, and the result is independent
+/// of variant or field order.
+priv fn type_uninhabited_in(m: BirModule, mut memo: AbiMemo, ty: u32, depth: u32) -> bool {
+    if uninhab_quick(m, memo, ty, depth) is Option.Some(yes) { return yes }
+    if depth == 0u32 {
+        if memo_get(memo.uninhabited, ty.to_u64()) is Option.Some(yes) { return yes }
+    }
+    let g = std.mem.replace(mut memo.uninhab_scratch, uninhab_graph_empty())
+    uninhab_graph_clear(mut g)
+    let yes = uninhab_bfs(m, memo, ty, depth, mut g)
+    memo.uninhab_scratch = move g
+    if depth == 0u32 && ty.to_u64() < m.types.len() {
+        LazyBuf.set_lazy(mut memo.uninhabited, m.types.len(), ty.to_u64(), MemoCell.Unseen, memo_cell(yes))
+    }
+    yes
+}
+
+priv fn variant_uninhabited_in(m: BirModule, mut memo: AbiMemo, v: BirVariantDef) -> bool {
+    for f in v.fields { if type_uninhabited_in(m, mut memo, f.ty, 0) { break true } } else { false }
+}
+
+/// The one inhabited variant with fields, or `Option.None` when there is more than one. A variant
+/// holding an uninhabited field is never built, so it counts as a unit variant here.
+priv fn dataful_variant_in(m: BirModule, mut memo: AbiMemo, e: BirEnumDef) -> Option<u32> {
+    loop (i: u64 = 0, found: u32 = 0, any: bool = false) {
+        if i == e.variants.len() {
+            if any {
+                Option<u32>.Some(found)
+            } else {
+                Option<u32>.None
+            }
+        } else {
+            let v = e.variants[i]
+            if v.fields.len() == 0 || variant_uninhabited_in(m, mut memo, v) {
+                continue(i + 1, found, any)
+            } else if any {
+                Option<u32>.None
+            } else {
+                continue(i + 1, i.to_u32(), true)
+            }
+        }
+    }
+}
+
+/// An enum's layout: a niche when the dataful payload can hold the unit variants in values it
+/// never holds, otherwise a tag plus a shared payload. `Option.None` for an enum with no variants,
+/// an unknown definition, or a layout that overflows.
+pub fn enum_layout(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<EnumLayout> {
+    let slot: u64 = def.to_u64()
+    if slot >= memo.enum_slots { return Option<EnumLayout>.None }
+    if memo.enums.len() == 0 { memo.enums = std.buf.filled<Memo<EnumLayout>>(memo.enum_slots, Memo.Fresh) }
+    match memo.enums.get(slot) {
+        Memo.Ready { value: layout } => Option<EnumLayout>.Some(layout)
+        Memo.Visiting => {
+            memo.visiting_hits = memo.visiting_hits + 1u64
+            Option<EnumLayout>.None
+        }
+        Memo.Fresh => {
+            memo.enums.set(slot, Memo.Visiting)
+            match enum_layout_now(m, mut memo, def) {
+                .None => {
+                    memo.enums.set(slot, Memo.Fresh)
+                    Option<EnumLayout>.None
+                }
+                .Some(found) => {
+                    if !layout_fits_ptr(found.total.size, found.total.align, memo.ptr) {
+                        memo.enums.set(slot, Memo.Fresh)
+                        return Option<EnumLayout>.None
+                    }
+                    memo.enums.set(slot, Memo.Ready { value: found })
+                    Option<EnumLayout>.Some(found)
+                }
+            }
+        }
+    }
+}
+
+/// A fresh def's walk: the tag-plus-payload layout every enum has, then a niche only where the def
+/// writes no `@repr`/`@align` of its own and that niche is no bigger. The record is read once, so the
+/// walk scans it for the written-representation check no second time.
+pub fn enum_layout_now(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<EnumLayout> {
+    let at = memo_enum_row(memo, def) ?? return Option<EnumLayout>.None
+    let e: BirEnumDef = m.enums[at.to_u64()]
+    if e.variants.len() == 0 {
+        let al: u64 = if e.align.to_u64() > 1 { e.align.to_u64() } else { 1 }
+        if !layout_fits_ptr(0u64, al, memo.ptr) { return Option<EnumLayout>.None }
+        return Option<EnumLayout>.Some(EnumLayout { tag: BirScalar.U8, tag_size: 0, payload_offset: 0, payload_size: 0, payload_align: 1, total: TypeLayout { size: 0, align: al }, encoding: EnumEncoding.Uninhabited })
+    }
+    let tag = tagged_layout(m, mut memo, def) ?? return Option<EnumLayout>.None
+    if !(e.repr is BirRepr.Default) || e.align != 0 { return Option<EnumLayout>.Some(tag) }
+    match niche_layout(m, mut memo, def) {
+        .None => Option<EnumLayout>.Some(tag)
+        .Some(niche) => if niche.total.size <= tag.total.size { Option<EnumLayout>.Some(niche) } else { Option<EnumLayout>.Some(tag) }
+    }
+}
+
+/// The niche encoding of an enum, when there is one: exactly one dataful variant, holding a single
+/// scalar whose niche covers the whole payload, and enough spare values for every unit variant;
+/// or, for several dataful variants, the word niche one of them shares ([[compiler.shared_niche_layout]]).
+/// Whether `layout` is a null-pointer niche over a 2-variant recursive enum whose sole dataful
+/// variant is a headerless, uniquely owned heap cell (`is_cell`).
+pub fn is_cell_niche(m: BirModule, memo: AbiMemo, def: u32, layout: EnumLayout) -> bool {
+    let EnumEncoding.Niche { niche } = layout.encoding else { return false }
+    let Option.Some(at) = memo_enum_row(memo, def) else { return false }
+    let e = m.enums[at.to_u64()]
+    niche.dataful_variant.to_u64() < e.variants.len() && is_cell(e, m, niche.dataful_variant)
+}
+
+/// Unsigned integer scalar matching `ptr`'s width, for pointer-sized niche encodings.
+priv fn ptr_scalar(ptr: PtrWidth) -> BirScalar {
+    match ptr { PtrWidth.B64 => BirScalar.U64, PtrWidth.B32 => BirScalar.U32 }
+}
+
+/// Whether `layout` is a non-owning null-pointer niche over a thin `view T` or `mut T` (directly
+/// or forwarded through plain one-field record / single-variant enum wrappers). Disjoint from
+/// [[compiler.is_cell_niche]] and owning [[compiler.niche_uses_payload_cell]] enums (such as
+/// `Option<Box<T>>`): it owns no storage and stays a bare `ptr` SSA value
+/// (`EnumAbiKind.NullablePtr`) to preserve pointer provenance.
+pub fn is_ptr_niche(layout: EnumLayout) -> bool {
+    layout.encoding is EnumEncoding.Niche { niche } && niche.is_ptr
+}
+
+pub fn niche_layout(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<EnumLayout> {
+    match memo_enum_row(memo, def) {
+        .None => Option<EnumLayout>.None
+        .Some(at) => {
+            let e: BirEnumDef = m.enums[at.to_u64()]
+            if !(e.repr is BirRepr.Default) || e.align != 0 || e.variants.len() == 0 {
+                Option<EnumLayout>.None
+            } else if has_cells(e, m) {
+                if e.variants.len() != 2 { return Option<EnumLayout>.None }
+                let dataful = dataful_variant_in(m, mut memo, e) ?? return Option<EnumLayout>.None
+                let other: u64 = if dataful == 0 { 1 } else { 0 }
+                if !is_cell(e, m, dataful) || e.variants[other].fields.len() != 0 { return Option<EnumLayout>.None }
+                let ptr_s: BirScalar = ptr_scalar(memo.ptr)
+                let whole: TypeLayout = scalar_layout(ptr_s)
+                Option<EnumLayout>.Some(EnumLayout {
+                    tag: ptr_s, tag_size: whole.size, payload_offset: 0, payload_size: whole.size, payload_align: whole.align,
+                    total: whole,
+                    encoding: EnumEncoding.Niche { niche: NicheEncoding { dataful_variant: dataful, scalar: ptr_s, first: 0, unit_count: 1, offset: 0 } },
+                })
+            } else {
+                match dataful_variant_in(m, mut memo, e) {
+                    .None => shared_niche_layout(m, mut memo, e, def)
+                    .Some(dataful) => {
+                        // Require every non-dataful variant to be fieldless: `push_enum_field`
+                        // (`EnumAbiKind.Scalar` / `NicheWords`) and `BirProj.Variant` assume no
+                        // field is extracted from a non-dataful niche variant, even on an
+                        // unreachable path carrying an uninhabited field.
+                        let all_others_unit: bool = for i in 0..e.variants.len() {
+                            if i.to_u32() != dataful && e.variants[i].fields.len() != 0 { break false }
+                        } else { true }
+                        if !all_others_unit {
+                            Option<EnumLayout>.None
+                        } else {
+                            let v: BirVariantDef = e.variants[dataful.to_u64()]
+                            if v.fields.len() != 1 {
+                                Option<EnumLayout>.None
+                            } else {
+                                niche_enum(m, mut memo, e, def, dataful, v.fields[0], v)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A niche several dataful variants share, as `fails -> str`'s `Ok { value: str } | Err_1 { error: E }`
+/// does: the first variant whose one field offers a word niche at offset `o > 0` (a slice or
+/// pair-view length at 8, or a `str`/`buf<T>` capacity at 16) is stored as it is, and every other
+/// variant has at most one field
+/// that fits the `o` bytes before the niche word. Such a variant writes its slot past the niche's
+/// first value into the niche word and its field at byte 0, every other byte zero, so the enum is
+/// exactly as big as the primary payload and every variant's field sits at offset 0.
+pub fn shared_niche_layout(m: BirModule, mut memo: AbiMemo, e: BirEnumDef, def: u32) -> Option<EnumLayout> {
+    if !(e.repr is BirRepr.Default) || e.align != 0 { return Option<EnumLayout>.None }
+    let n = e.variants.len()
+    // Monotonic summary over `e.variants[0..scan_pos]`: never inspects a variant twice or past a blocker.
+    let scan_pos: u64 = 0u64
+    let bad_count: u64 = 0u64
+    let bad_idx: u64 = 0u64
+    let max1_sz: u64 = 0u64
+    let max1_idx: u64 = std.u64.MAX
+    let max2_sz: u64 = 0u64
+    for d in 0..n {
+        if bad_count == 1u64 && bad_idx != d { continue }
+        let v = e.variants[d]
+        if v.fields.len() == 1 && v.fields[0].align == 0 {
+            // Check niche first so composite variants without an offset > 0 niche skip UninhabGraph BFS.
+            if type_niche(m, mut memo, v.fields[0].ty, range_at(v.field_ranges, 0)) is .Some(niche) && niche.offset > 0 {
+                if variant_uninhabited_in(m, mut memo, v) { continue }
+                let fits = loop {
+                    if bad_count == 1u64 && bad_idx != d { break false }
+                    let other_max = if d == max1_idx { max2_sz } else { max1_sz }
+                    if other_max > niche.offset { break false }
+                    if scan_pos == n { break true }
+                    let i = scan_pos
+                    scan_pos = scan_pos + 1u64
+                    let fs = e.variants[i].fields
+                    if fs.len() == 0u64 { continue }
+                    let ok_sz: Option<u64> = if fs.len() == 1u64 && fs[0].align == 0 {
+                        match type_layout(m, mut memo, fs[0].ty) {
+                            .Some(f) if f.align <= 8 => .Some(f.size)
+                            _ => .None
+                        }
+                    } else { .None }
+                    let .Some(sz) = ok_sz else {
+                        bad_count = bad_count + 1u64
+                        if bad_count == 1u64 { bad_idx = i; continue }
+                        return Option<EnumLayout>.None
+                    }
+                    if sz >= max1_sz { max2_sz = max1_sz; max1_sz = sz; max1_idx = i }
+                    else if sz > max2_sz { max2_sz = sz }
+                }
+                if fits {
+                    return niche_enum(m, mut memo, e, def, d.to_u32(), v.fields[0], v)
+                }
+            }
+        }
+    }
+    Option<EnumLayout>.None
+}
+
+/// A scalar niche (offset 0) makes the enum that scalar; a word niche inside a wider payload (a
+/// plain enum over a `str`, `buf<T>`, slice, pair view, or one-field record of one) makes the enum
+/// exactly as big as
+/// its payload, with the unit variants written into the niche word and the payload's other bytes
+/// zero.
+pub fn niche_enum(m: BirModule, mut memo: AbiMemo, e: BirEnumDef, def: u32, dataful: u32, field: BirField, v: BirVariantDef) -> Option<EnumLayout> {
+    let refined: Option<WrappingRange> = range_at(v.field_ranges, 0)
+    let niche = type_niche(m, mut memo, field.ty, refined) ?? return Option<EnumLayout>.None
+    let payload = aggregate_fields(m, mut memo, [field.clone()]) ?? return Option<EnumLayout>.None
+    let whole: TypeLayout = scalar_layout(niche.scalar)
+    let unit_count: u64 = e.variants.len() - 1
+    if niche.count < unit_count { return Option<EnumLayout>.None }
+    let encoding = EnumEncoding.Niche { niche: NicheEncoding {
+        dataful_variant: dataful, scalar: niche.scalar, first: niche.first,
+        unit_count: unit_count.to_u32(), offset: niche.offset, is_ptr: niche.is_ptr,
+    } }
+    if niche.offset == 0 && payload.size == whole.size && payload.align == whole.align {
+        Option<EnumLayout>.Some(EnumLayout { tag: niche.scalar, tag_size: whole.size, payload_offset: 0, payload_size: whole.size, payload_align: whole.align, total: whole, encoding })
+    } else if niche.offset > 0 && e.repr is BirRepr.Default && field.align == 0 && niche.offset + whole.size <= payload.size {
+        Option<EnumLayout>.Some(EnumLayout { tag: niche.scalar, tag_size: whole.size, payload_offset: 0, payload_size: payload.size, payload_align: payload.align, total: payload, encoding })
+    } else { Option<EnumLayout>.None }
+}
+
+/// Where a niche enum's niche word sits in its payload: 0 for a scalar niche and every other
+/// encoding, 8 for a slice or pair-view length niche, 16 for a capacity niche.
+pub fn niche_offset(layout: EnumLayout) -> u64 {
+    match layout.encoding { EnumEncoding.Niche { niche } => niche.offset, _ => 0 }
+}
+
+/// Whether `layout` is a niche enum laid out as its whole payload (a word niche inside it), not
+/// as the bare scalar a scalar niche is.
+pub fn niche_in_payload(layout: EnumLayout) -> bool {
+    layout.encoding is EnumEncoding.Niche && layout.total.size > layout.tag_size
+}
+
+/// Whether `n` runs from `first` up to its scalar's top without wrapping, as a `str` or `buf<T>`
+/// capacity niche does: then every word `>= first` is outside the payload's values, and
+/// `raw < first` alone tells a payload from a unit. A run starting at 0 (`NonZero`, a null
+/// pointer), one in an interior gap, or one wrapping past the top does not.
+pub fn niche_tops(n: Niche) -> bool {
+    n.count > 0 && n.first != 0 && mask_scalar(n.first.wrapping_add(n.count), n.scalar) == 0
+}
+
+/// Whether niche enum `e`'s run reaches its scalar's top ([[compiler.niche_tops]]): the same
+/// `type_niche` question [[compiler.niche_enum]] asked of the dataful variant's one field.
+/// `false` is always safe: a reader then tests exactly the `unit_count` values from `first`.
+pub fn niche_run_tops(m: BirModule, mut memo: AbiMemo, e: BirEnumDef, layout: EnumLayout) -> bool {
+    let EnumEncoding.Niche { niche } = layout.encoding else { return false }
+    let d = niche.dataful_variant.to_u64()
+    if d >= e.variants.len() || e.variants[d].fields.len() == 0 || is_cell(e, m, niche.dataful_variant) { return false }
+    let v = e.variants[d]
+    match type_niche(m, mut memo, v.fields[0].ty, range_at(v.field_ranges, 0)) {
+        .Some(n) => n.first == niche.first && n.offset == niche.offset && niche_tops(n)
+        .None => false
+    }
+}
+
+/// A niche enum's stored value for unit variant `vidx`: the value it occupies in the payload's
+/// niche, or `Option.None` for the dataful variant and every tagged enum. Stated here with the
+/// rest of the layout, so the constant table, the LLVM emitter and the direct backends all write
+/// the same word for the same variant.
+pub fn encoded_unit(layout: EnumLayout, vidx: u32) -> Option<u64> {
+    match layout.encoding {
+        EnumEncoding.Tagged | EnumEncoding.Fieldless | EnumEncoding.Uninhabited => Option<u64>.None
+        EnumEncoding.Niche { niche } => if vidx == niche.dataful_variant {
+            Option<u64>.None
+        } else {
+            let j: u64 = if vidx > niche.dataful_variant {
+                vidx.to_u64() - 1
+            } else {
+                vidx.to_u64()
+            }
+            Option<u64>.Some(mask_scalar(niche.first.wrapping_add(j), niche.scalar))
+        }
+    }
+}
+
+/// Byte offset of a variant payload with alignment `v_align` inside a `Tagged` enum.
+pub fn variant_payload_offset_in(el: EnumLayout, v_align: u64) -> Option<u64> {
+    if el.packed_variants { align_up(el.tag_size, v_align) } else { .Some(el.payload_offset) }
+}
+
+/// Byte offset of variant `vi`'s payload inside enum `def` (`0` for niche/fieldless/uninhabited).
+pub fn enum_variant_payload_offset(m: BirModule, mut memo: AbiMemo, def: u32, vi: u32) -> Option<u64> {
+    let layout = enum_layout(m, mut memo, def) ?? return .None
+    if !(layout.encoding is EnumEncoding.Tagged) { return .Some(0) }
+    if !layout.packed_variants { return .Some(layout.payload_offset) }
+    let at = memo_enum_row(memo, def) ?? return .None
+    let e = m.enums[at.to_u64()]
+    if vi.to_u64() >= e.variants.len() { return .None }
+    let v_align: u64 = if is_cell(e, m, vi) { ptr_bytes(memo.ptr) }
+        else if e.variants[vi.to_u64()].fields.len() == 0 { 1 }
+        else {
+            let idx = ensure_variant_plan(m, mut memo, def, vi) ?? return .None
+            memo.variant_plans.values_view()[idx].plan.total.align
+        }
+    align_up(layout.tag_size, v_align)
+}
+
+/// The tag-plus-payload layout.
+pub fn tagged_layout(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<EnumLayout> {
+    match memo_enum_row(memo, def) {
+        .None => Option<EnumLayout>.None
+        .Some(at) => {
+            let e = m.enums[at.to_u64()]
+            let count: u64 = e.variants.len()
+            if count == 0 || !enum_tag_fits(e) {
+                Option<EnumLayout>.None
+            } else {
+                let tag: BirScalar = enum_tag_scalar(e)
+                let tag_layout: TypeLayout = scalar_layout(tag)
+                let payload_align: u64 = 1
+                let payload_size: u64 = 0
+                let packed_end: u64 = tag_layout.size
+                let encoding = EnumEncoding.Fieldless
+                let ok: bool = true
+                for i in 0..count {
+                    let v = e.variants[i]
+                    if v.fields.len() != 0 { encoding = EnumEncoding.Tagged }
+                    let part: Option<TypeLayout> = if is_cell(e, m, i.to_u32()) {
+                        layout(ptr_bytes(memo.ptr), ptr_bytes(memo.ptr))
+                    } else if v.fields.len() == 0 {
+                        layout(0, 1)
+                    } else {
+                        match ensure_variant_plan(m, mut memo, def, i.to_u32()) {
+                            .Some(idx) => Option<TypeLayout>.Some(memo.variant_plans.values_view()[idx].plan.total)
+                            .None => Option<TypeLayout>.None
+                        }
+                    }
+                    match part {
+                        .None => {
+                            ok = false
+                            break
+                        }
+                        .Some(value) => {
+                            if value.align > payload_align {
+                                payload_align = value.align
+                            }
+                            if value.size > payload_size {
+                                payload_size = value.size
+                            }
+                            if value.size > 0 {
+                                match align_up(tag_layout.size, value.align) {
+                                    .None => {
+                                        ok = false
+                                        break
+                                    }
+                                    .Some(voff) => match checked_add(voff, value.size) {
+                                        .None => {
+                                            ok = false
+                                            break
+                                        }
+                                        .Some(vend) => if vend > packed_end { packed_end = vend }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let total_align: u64 = if tag_layout.align > payload_align {
+                    tag_layout.align
+                } else {
+                    payload_align
+                }
+                if e.align.to_u64() > total_align { total_align = e.align.to_u64(); encoding = EnumEncoding.Tagged }
+                let shared = finish_tagged(tag, tag_layout, total_align, payload_align, payload_size, ok, encoding)
+                if e.repr is BirRepr.Default && encoding is EnumEncoding.Tagged && shared is Option.Some(sl) {
+                    if align_up(packed_end, total_align) is Option.Some(packed_size) && packed_size < sl.total.size {
+                        let el = EnumLayout {
+                            tag, tag_size: tag_layout.size, payload_offset: tag_layout.size,
+                            payload_size: packed_end - tag_layout.size, payload_align,
+                            total: TypeLayout { size: packed_size, align: total_align }, encoding,
+                            packed_variants: true,
+                        }
+                        if !layout_fits_ptr(el.total.size, el.total.align, memo.ptr) { return Option<EnumLayout>.None }
+                        return Option<EnumLayout>.Some(el)
+                    }
+                }
+                match shared {
+                    Option.Some(el) => if !layout_fits_ptr(el.total.size, el.total.align, memo.ptr) { Option<EnumLayout>.None } else { Option<EnumLayout>.Some(el) }
+                    Option.None => Option<EnumLayout>.None
+                }
+            }
+        }
+    }
+}
+
+pub fn finish_tagged(tag: BirScalar, tag_layout: TypeLayout, total_align: u64, payload_align: u64, payload_size: u64, ok: bool, encoding: EnumEncoding) -> Option<EnumLayout> {
+    if !ok {
+        Option<EnumLayout>.None
+    } else {
+        match align_up(tag_layout.size, payload_align) {
+            .None => Option<EnumLayout>.None
+            .Some(payload_offset) => {
+                let end: Option<u64> = if payload_size == 0 {
+                    align_up(tag_layout.size, total_align)
+                } else {
+                    match checked_add(payload_offset, payload_size) {
+                        .None => Option<u64>.None
+                        .Some(at) => align_up(at, total_align)
+                    }
+                }
+                match end {
+                    .None => Option<EnumLayout>.None
+                    .Some(size) => Option<EnumLayout>.Some(EnumLayout { tag, tag_size: tag_layout.size, payload_offset, payload_size, payload_align, total: TypeLayout { size, align: total_align }, encoding })
+                }
+            }
+        }
+    }
+}
+
+/// The largest run of values `ty` never holds, and where its scalar sits. Scalars, `bool` and
+/// enums offer one, `str` and `buf<T>` their capacity word ([[compiler.CAP_LIMIT]]), slices and
+/// pair views their length word (`SLICE_NICHE_FIRST`), thin `view`/`mut` borrows null (`0`), and a
+/// plain one-field record whatever its field offers ([[compiler.wrapper_niche]]); floats do not.
+pub fn type_niche(m: BirModule, mut memo: AbiMemo, ty: u32, refined: Option<WrappingRange>) -> Option<Niche> {
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Bool => Option<Niche>.Some(complement(WrappingRange { start: 0, end: 1 }, BirScalar.U8))
+        BirTypeNode.Scalar { scalar } => if is_int(scalar) {
+            let valid: Option<WrappingRange> = match refined {
+                .None => full_range(scalar)
+                .Some(range) => Option<WrappingRange>.Some(range)
+            }
+            match valid {
+                .None => Option<Niche>.None
+                .Some(range) => {
+                    let n: Niche = complement(range, scalar)
+                    if n.count > 0 {
+                        Option<Niche>.Some(n)
+                    } else {
+                        Option<Niche>.None
+                    }
+                }
+            }
+        } else {
+            Option<Niche>.None
+        }
+        BirTypeNode.Enum { def } => enum_niche(m, mut memo, def)
+        BirTypeNode.Str => cap_niche(memo, STR_NICHE_FIRST)
+        BirTypeNode.Buf { .. } => cap_niche(memo, CAP_LIMIT)
+        BirTypeNode.Slice { .. } => b64_word_niche(memo, SLICE_NICHE_FIRST, 8)
+        BirTypeNode.View { elem } | BirTypeNode.Mut { elem }
+            if elem.to_u64() < m.types.len() =>
+            if view_is_pair(m, elem) {
+                b64_word_niche(memo, SLICE_NICHE_FIRST, 8)
+            } else {
+                // Every live thin borrow is non-null, including ZST pointees (see buf.blood).
+                Option<Niche>.Some(Niche {
+                    scalar: ptr_scalar(memo.ptr), first: 0, count: 1, offset: 0, is_ptr: true,
+                })
+            }
+        BirTypeNode.Struct { def } => wrapper_niche(m, mut memo, def)
+        _ => Option<Niche>.None
+    }
+}
+
+/// The third-word niche of a `str` ([[compiler.STR_NICHE_FIRST]]) or `buf<T>` ([[compiler.CAP_LIMIT]])
+/// handle. Both handles stay 24 bytes with an 8-byte `i64` capacity at offset 16 on 32-bit targets
+/// too, but `cap_niche` is currently gated to `PtrWidth.B64`.
+pub fn cap_niche(memo: AbiMemo, first: u64) -> Option<Niche> {
+    b64_word_niche(memo, first, 16)
+}
+
+/// Top-of-range `u64` niche at byte `offset` inside a 64-bit handle or `{ ptr, i64 }` pair.
+priv fn b64_word_niche(memo: AbiMemo, first: u64, offset: u64) -> Option<Niche> {
+    if memo.ptr != PtrWidth.B64 { return Option<Niche>.None }
+    Option<Niche>.Some(Niche {
+        scalar: BirScalar.U64, first, count: std.r#u64.MAX - first + 1, offset,
+    })
+}
+
+/// Entry-count threshold above which [[SpillU32Set]] spills from linear `has_index` to `Set<u32>`.
+priv const SPILL_U32_MIN: u64 = 16u64
+
+/// Lazy `Set<u32>` overlay for monotonic `Vec<u32>` visited lists: avoids allocating the set for
+/// walks of `<= 16` entries via linear `has_index`, then spills once to a `Set<u32>` for `O(1)` checks.
+priv struct SpillU32Set {
+    priv ready: bool = false
+    priv set: Set<u32> = Set.new<u32>()
+}
+
+priv fn spill_u32_ensure(seen: Vec<u32>, mut spill: SpillU32Set) {
+    let n = seen.len()
+    let s: Set<u32> = Set.with_capacity(n + 1u64)
+    for i in 0..n { let _ = s.insert(seen[i]) }
+    spill.set = s
+    spill.ready = true
+}
+
+priv fn spill_u32_has(seen: Vec<u32>, mut spill: SpillU32Set, id: u32) -> bool {
+    if !spill.ready {
+        if seen.len() <= SPILL_U32_MIN { return has_index(seen, id) }
+        spill_u32_ensure(seen, mut spill)
+    }
+    spill.set.contains(id)
+}
+
+priv fn spill_u32_push(mut seen: Vec<u32>, mut spill: SpillU32Set, id: u32) {
+    if spill.ready { let _ = spill.set.insert(id) }
+    seen.push(id)
+}
+
+/// A plain record of exactly one field offers whatever niche that field offers, at the same
+/// offset: `Vec<T>` is `{ items: buf<T> }`, so `Option<Vec<T>>` is as big as the `Vec`, and
+/// `struct Id { raw: NonMaxU32 }` reads its field's refined range, so `Option<Id>` is 4 bytes with
+/// `None` at `u32.MAX`. A `@repr`, `@align`, or `@interior_mut` record keeps its bytes as written.
+pub fn wrapper_niche(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<Niche> {
+    if memo.wrapper_niches.get_cloned(def) is Option.Some(cached) { return cached }
+    let hits0 = memo.visiting_hits
+    let seen: Vec<u32> = Vec.new()
+    let spill = SpillU32Set {}
+    let res = wrapper_niche_walk(m, mut memo, def, mut seen, mut spill)
+    if memo.visiting_hits == hits0 {
+        memo.wrapper_niches.insert(def, res)
+    }
+    res
+}
+
+priv fn wrapper_niche_walk(m: BirModule, mut memo: AbiMemo, def: u32, mut seen: Vec<u32>, mut spill: SpillU32Set) -> Option<Niche> {
+    let at = memo_struct_row(memo, def) ?? return Option<Niche>.None
+    let s = m.structs[at.to_u64()]
+    if s.interior_mut || !(s.repr is BirRepr.Default) || s.align != 0 || s.fields.len() != 1 || s.fields[0].align != 0 { return Option<Niche>.None }
+    if is_std_box_struct(s.fields, s.field_ranges, m.types) {
+        if memo.ptr != PtrWidth.B64 { return Option<Niche>.None }
+        return Option<Niche>.Some(Niche { scalar: BirScalar.U64, first: 0u64, count: 16u64, offset: 0u64 })
+    }
+    // A nested record keeps walking under the same `seen` guard (only touched when recursing, so
+    // rejected structs and leaf wrappers never allocate `seen`); every other field asks `type_niche`
+    // with the record's own range for it, as a variant's field does.
+    match m.types[s.fields[0].ty.to_u64()] {
+        BirTypeNode.Struct { def: inner } => {
+            if spill_u32_has(seen, mut spill, def) { return Option<Niche>.None }
+            spill_u32_push(mut seen, mut spill, def)
+            if memo.wrapper_niches.get_cloned(inner) is Option.Some(cached) { return cached }
+            wrapper_niche_walk(m, mut memo, inner, mut seen, mut spill)
+        }
+        _ => type_niche(m, mut memo, s.fields[0].ty, range_at(s.field_ranges, 0))
+    }
+}
+
+pub fn enum_niche(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<Niche> {
+    if memo.enum_niches.get_cloned(def) is Option.Some(cached) { return cached }
+    let hits0 = memo.visiting_hits
+    let res = match enum_layout(m, mut memo, def) {
+        .None => Option<Niche>.None
+        .Some(layout) => match layout.encoding {
+            EnumEncoding.Tagged | EnumEncoding.Uninhabited => Option<Niche>.None
+            EnumEncoding.Fieldless => {
+                match memo_enum_row(memo, def) {
+                    .None => Option<Niche>.None
+                    .Some(at) => {
+                        let last: u64 = m.enums[at.to_u64()].variants.len() - 1
+                        let n: Niche = complement(WrappingRange { start: 0, end: last }, layout.tag)
+                        if n.count > 0 {
+                            Option<Niche>.Some(n)
+                        } else {
+                            Option<Niche>.None
+                        }
+                    }
+                }
+            }
+            EnumEncoding.Niche { niche } => nested_niche(m, mut memo, def, niche)
+        }
+    }
+    if memo.visiting_hits == hits0 {
+        memo.enum_niches.insert(def, res)
+    }
+    res
+}
+
+pub fn nested_niche(m: BirModule, mut memo: AbiMemo, def: u32, niche: NicheEncoding) -> Option<Niche> {
+    match memo_enum_row(memo, def) {
+        .None => Option<Niche>.None
+        .Some(at) => {
+            let e = m.enums[at.to_u64()]
+            if is_cell(e, m, niche.dataful_variant) { return Option<Niche>.None }
+            let v = e.variants[niche.dataful_variant.to_u64()]
+            match first_field(v) {
+                .None => Option<Niche>.None
+                .Some(field) => {
+                    let inner: Option<WrappingRange> = range_at(v.field_ranges, 0)
+                    match type_niche(m, mut memo, field.ty, inner) {
+                        .None => Option<Niche>.None
+                        .Some(nested) => niche_skip(nested, niche.unit_count)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The one shape rule for views and muts (memory plan step 10a, b3734): a view of a str or a
+/// slice is its target's first two words, the `{ ptr, i64 }` pair of pointer and length, and a
+/// view of any other sized target is one pointer to the target, so the view's value is itself
+/// the pointer. Every ABI, layout and address rule for the two types reads this one answer.
+pub fn view_is_pair(m: BirModule, elem: u32) -> bool {
+    match m.types[elem.to_u64()] {
+        BirTypeNode.Str => true
+        BirTypeNode.Slice { elem: _ } => true
+        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { scalar: _ } | BirTypeNode.Struct { def: _ } |
+        BirTypeNode.Enum { def: _ } | BirTypeNode.Tuple { items: _ } | BirTypeNode.Array { elem: _, len: _ } |
+        BirTypeNode.Buf { elem: _ } | BirTypeNode.Fn { params: _, ret: _ } | BirTypeNode.Closure { params: _, ret: _ } | BirTypeNode.Simd { lane: _, width: _ } |
+        BirTypeNode.View { elem: _ } | BirTypeNode.Mut { elem: _ } | BirTypeNode.RuntimeCell { .. } => false
+    }
+}
+
+/// `ty`'s layout for an emitter that already checked it has one: every function's slot, register
+/// and parameter type passes [[compiler.layout_or_gap]] before its body is emitted, so the
+/// fallback here is never read for a type a body touches. It is `{ 0, 1 }`, the bytes of the `{}`
+/// an unknown enum is spelled as, and never a fabricated `{ 1, 1 }` that disagrees with the type.
+pub fn type_size_align(m: BirModule, mut memo: AbiMemo, ty: u32) -> TypeLayout {
+    type_layout(m, mut memo, ty) ?? TypeLayout { size: 0, align: 1 }
+}
+
+/// A variant's fields as its `%EV_` typedef places them: the same [[compiler.LayoutPlan]] rule a
+/// struct takes, so an `@align(N)` field sits where the layout put it.
+pub fn variant_plan(m: BirModule, mut memo: AbiMemo, def: u32, variant: u32) -> Option<LayoutPlan> {
+    let idx = ensure_variant_plan(m, mut memo, def, variant) ?? return .None
+    .Some(memo.variant_plans.values_view()[idx].plan.clone())
+}
+
+pub fn layout_is_niche(layout: EnumLayout) -> bool {
+    layout.encoding is EnumEncoding.Niche
+}
+
+/// True when `ty` is an empty C-ABI `Ok` record (zero-size or a 0-field struct).
+/// Fails closed (`false`) when `ty` is out of range or `type_layout` returns `None`,
+/// shared by both `verify_bir` and `compiler/llvm/ffi/ccall.blood`.
+pub fn c_ok_record_empty(m: BirModule, mut abi: AbiMemo, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    let tl = type_layout(m, mut abi, ty) ?? return false
+    if tl.size == 0u64 { return true }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Struct { def } => match memo_struct_row(abi, def) {
+            Option.Some(si) => m.structs[si.to_u64()].fields.len() == 0u64
+            Option.None => false
+        }
+        _ => false
+    }
+}
+
+/// Whether variant `vi` of the enum at `ty` is a recursive heap cell, whose payload the emitter reads
+/// through a pointer it loads out of the enum (`row_data_ptr`).
+pub fn variant_reads_a_cell(m: BirModule, memo: AbiMemo, ty: u32, vi: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return true }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Enum { def } => enum_variant_reads_a_cell(m, memo, def, vi)
+        _ => false
+    }
+}
+
+/// Whether variant `vi` of enum `def` is a recursive heap cell. A row or variant index the tables do
+/// not hold keeps the wider class: `verify_fn` refuses one before anything is emitted.
+pub fn enum_variant_reads_a_cell(m: BirModule, memo: AbiMemo, def: u32, vi: u32) -> bool {
+    let row: u64 = match memo_enum_row(memo, def) { Option.Some(value) => value.to_u64(), Option.None => return true }
+    if row >= m.enums.len() { return true }
+    if vi.to_u64() >= m.enums[row].variants.len() { return true }
+    is_cell(m.enums[row], m, vi)
+}
+
+@inline
+priv fn owned_children_with_row(m: BirModule, ty: u32, row: Option<u32>) -> Vec<u32> {
+    let kids: Vec<u32> = Vec.new()
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Buf { elem } | BirTypeNode.Array { elem, len: _ } => kids.push(elem)
+        BirTypeNode.RuntimeCell { kind, elem } => if !(kind is RuntimeCellKind.SlabArena) { kids.push(elem) }
+        BirTypeNode.Tuple { items } => kids = items.clone()
+        BirTypeNode.Struct { def: _ } => if row is Option.Some(at) {
+            for f in m.structs[at.to_u64()].fields { kids.push(f.ty) }
+        }
+        BirTypeNode.Enum { def: _ } => if row is Option.Some(at) {
+            for v in m.enums[at.to_u64()].variants { for f in v.fields { kids.push(f.ty) } }
+        }
+        _ => ()
+    }
+    kids
+}
+
+priv fn owned_children_memo(m: BirModule, memo: AbiMemo, ty: u32) -> Vec<u32> {
+    let row: Option<u32> = match m.types[ty.to_u64()] {
+        BirTypeNode.Struct { def } => memo_struct_row(memo, def)
+        BirTypeNode.Enum { def } => memo_enum_row(memo, def)
+        _ => Option.None
+    }
+    owned_children_with_row(m, ty, row)
+}
+
+pub fn owned_children(m: BirModule, ty: u32) -> Vec<u32> {
+    let row: Option<u32> = match m.types[ty.to_u64()] {
+        BirTypeNode.Struct { def } => struct_at(m, def)
+        BirTypeNode.Enum { def } => enum_at(m, def)
+        _ => Option.None
+    }
+    owned_children_with_row(m, ty, row)
+}

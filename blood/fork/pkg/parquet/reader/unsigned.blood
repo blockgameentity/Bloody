@@ -1,0 +1,122 @@
+/// Interpret integer physical values as unsigned after dictionary lookup or
+/// wrapping DELTA reconstruction at the physical width.
+namespace parquet
+
+@derive(Copy)
+priv enum UnsignedOp {
+    Sum,
+    Stats,
+    Filter { op: CmpOp, target: i64 },
+    SelectedSum,
+}
+
+@derive(Copy)
+priv struct UnsignedResult {
+    priv count: u64,
+    priv nulls: u64,
+    priv sum: I128,
+    priv min: u64,
+    priv max: u64,
+}
+
+priv fn eval_cmp_unsigned(x: u64, op: CmpOp, target: i64) -> bool {
+    // Every unsigned value exceeds a negative literal, even zero.
+    if target < 0 { return op == .Gt || op == .Ge || op == .Ne }
+    let y = target.to_u64()
+    match op {
+        .Eq => x == y,
+        .Ne => x != y,
+        .Lt => x < y,
+        .Le => x <= y,
+        .Gt => x > y,
+        .Ge => x >= y,
+    }
+}
+
+priv fn scan_unsigned_chunk(
+    chunk: [u8],
+    codec: CompressionCodec,
+    leaf: LeafColumn,
+    rows: u64,
+    op: UnsignedOp,
+    mut sc: QueryScratch,
+) -> UnsignedResult fails { Error } {
+    let result = UnsignedResult { count: 0, nulls: 0, sum: I128.zero(), min: std.u64.MAX, max: 0 }
+    let pt = leaf.phys_type
+    if pt != .Int32 && pt != .Int64 { fail .InvalidPage }
+    let narrow = pt == .Int32
+    let selected = op is .Filter { .. } || op is .SelectedSum
+    let pos: u64 = 0
+    let base: u64 = 0
+    let dict_len: u64 = 0
+    while base < rows {
+        let (hdr, off) = parse_page_header(chunk, pos)?
+        pos = off + hdr.compressed_page_size.to_u64()
+        let body = chunk[off..pos]
+        if hdr.page_type == .IndexPage { continue }
+        if hdr.page_type == .DictionaryPage {
+            dict_len = load_dictionary_page(hdr, body, codec, pt, mut sc)?
+            continue
+        }
+        let n = data_page_num_values(hdr)?
+        if n > rows - base { fail .InvalidPage }
+        if selected && !bitset_any_in_range(sc.sel_bits, base, n) {
+            base += n
+            continue
+        }
+        let page = prepare_data_page(hdr, body, codec, leaf.repetition == .Optional, mut sc)?
+        let pay = page_payload(page, body, sc.page_buf.view_of())
+        let dict = page.encoding == .PlainDictionary || page.encoding == .RleDictionary
+        let delta = page.encoding == .DeltaBinaryPacked
+        if page.non_null > 0 {
+            if dict {
+                if dict_len == 0 { fail .InvalidDictionary }
+                decode_dict_codes(pay, page.non_null, mut sc.codes)?
+            } else if delta {
+                decode_delta_binary_packed_i64(pay, page.non_null, narrow, mut sc.delta_vals)?
+            } else if page.encoding == .Plain {
+                let width: u64 = if narrow { 4 } else { 8 }
+                if page.non_null > pay.len() / width { fail .Truncated }
+            } else {
+                fail .UnsupportedEncoding { code: encoding_code(page.encoding) }
+            }
+        }
+
+        // Only present rows consume a value, including those filtered out earlier.
+        let i: u64 = 0
+        for j in 0..n {
+            let row = base + j
+            if !page.all_valid && !bitset_test(sc.def_bits, j) {
+                if op is .Filter { .. } { bitset_clear(mut sc.sel_bits.view_of_mut(), row) }
+                result.nulls += 1
+                continue
+            }
+            let x: u64 = if dict {
+                let code = sc.codes[i].to_u64()
+                if code >= dict_len { fail .InvalidDictionary }
+                if narrow { sc.dict_i32[code].to_u32().to_u64() } else { sc.dict_i64[code].to_u64() }
+            } else if delta {
+                if narrow { sc.delta_vals[i].to_u32().to_u64() } else { sc.delta_vals[i].to_u64() }
+            } else if narrow {
+                std.bytes.load_u32_le(pay, i * 4).to_u64()
+            } else {
+                std.bytes.load_u64_le(pay, i * 8)
+            }
+            i += 1
+            if selected && !bitset_test(sc.sel_bits, row) { continue }
+            result.count += 1
+            match op {
+                .Filter { op: cmp, target } => {
+                    if !eval_cmp_unsigned(x, cmp, target) { bitset_clear(mut sc.sel_bits.view_of_mut(), row) }
+                },
+                .Stats => {
+                    if x < result.min { result.min = x }
+                    if x > result.max { result.max = x }
+                },
+                .Sum | .SelectedSum => result.sum.add_assign(I128 { hi: 0, lo: x }),
+            }
+        }
+        base += n
+    }
+    result
+}

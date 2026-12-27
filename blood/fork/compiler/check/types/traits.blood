@@ -1,0 +1,460 @@
+/// Trait evidence: bounds, impl selection over closing slots, trait op calls and impl op
+namespace blood.check;
+
+pub struct ImplMatch { slot: blood.SlotPath, args: Vec<blood.TyId> }
+
+pub struct ImplCandidate { slot: blood.SlotPath, binds: Vec<Option<blood.TyId>> }
+
+/// The checker's one index over the environment's signatures, filled part by part on a body's first
+/// query of that part, so a body that never selects an impl or resolves a dot pays nothing for it.
+/// It reads only `blood.Sigs`, so it lives beside the checker and needs nothing from the conductor:
+/// - `rows`: each definition hash's first row (a dot candidate names its definition by hash);
+/// - `traits`: each trait slot by the first word of its origin (`std_trait_slot`);
+/// - `members`: first slot per trait row, grouped by static operation name;
+/// - `impls`: each closing impl slot by the row its trait names, then by the head of the type it
+///   implements for, so selection matches only the impls whose head could fit.
+pub struct CheckSigIndex {
+    rows: Option<Map<blood.Hash, u32>> = .None
+    traits: Option<Map<u64, Vec<TraitSlot>>> = .None
+    members: Option<Map<str, Vec<u16>>> = .None
+    impls: Option<ImplTable> = .None
+}
+
+/// The closing impls of one trait: `all` in slot order, `by_head` by `impl_head_key` of their
+/// self type, and `open` the ones whose head takes no key (a parameter, a view, a function type),
+/// which any type may still match.
+pub struct ImplBucket { all: Vec<u16> = [], by_head: Map<u64, Vec<u16>> = Map.new(), open: Vec<u16> = [] }
+
+pub struct ImplTable { at: Map<u32, u64> = Map.new(), buckets: Vec<ImplBucket> = [] }
+
+/// The head two types must share before matching can join them: the constructor, with an int's
+/// sign and width, a float's width, an array's length, a tuple's arity or a nominal's row. None for
+/// a head that takes no bucket.
+priv fn impl_head_key(node: blood.TyNode, row: Option<u32>) -> Option<u64> {
+    let (tag, word): (u64, u64) = match node {
+        blood.TyNode.Unit => (1, 0)
+        blood.TyNode.Bool => (2, 0)
+        blood.TyNode.Str => (3, 0)
+        blood.TyNode.Int { signed, bits } => (4, (if signed { 256u64 } else { 0u64 }) | bits.to_u64())
+        blood.TyNode.Float { bits } => (5, bits.to_u64())
+        blood.TyNode.Slice { .. } => (6, 0)
+        blood.TyNode.Buf { .. } => (7, 0)
+        blood.TyNode.Array { len, .. } => (8, len.to_u64())
+        blood.TyNode.Tuple { items } => (9, items.len())
+        blood.TyNode.Named { .. } => match row { .Some(value) => (10, value.to_u64()), .None => return .None }
+        _ => return .None
+    }
+    .Some((tag << 56) | word)
+}
+
+/// `ImplSeen.first_row` before a bucket's first row arrives (a row is a `u32`, never this).
+priv const NO_ROW: u64 = std.u64.MAX
+
+/// The rows and subjects one bucket already cites, as two sets whose first member is held apart:
+/// most traits have one impl, so a bucket's sets stay empty (`Set.new` takes no table until its
+/// first insert) unless a second distinct row or subject reaches it. `first_row` is `NO_ROW`
+/// and `first_lin` None until the first arrives; a later one is new when it differs from the
+/// first and `more_*` had no copy, the answer one set holding both would give.
+priv struct ImplSeen { first_row: u64 = NO_ROW, more_rows: Set<u32> = Set.new(), first_lin: Option<blood.DefSubject> = .None, more_lins: Set<blood.DefSubject> = Set.new() }
+
+/// Whether `row` is new to `seen`, recording it (`Set.insert` over `{first_row} ∪ more_rows`).
+priv fn impl_seen_row(mut seen: ImplSeen, row: u32) -> bool {
+    if seen.first_row == NO_ROW { seen.first_row = row.to_u64(); return true }
+    seen.first_row != row.to_u64() && seen.more_rows.insert(row)
+}
+
+/// Whether `lin` is new to `seen`, recording it (`Set.insert` over `{first_lin} ∪ more_lins`).
+priv fn impl_seen_lin(mut seen: ImplSeen, lin: blood.DefSubject) -> bool {
+    let first = seen.first_lin ?? {
+        seen.first_lin = Option.Some(lin)
+        return true
+    }
+    first != lin && seen.more_lins.insert(lin)
+}
+
+/// Bucket every closing impl slot once per body: the one scan, keyed by the row each impl's
+/// target rebases to and then by its self type's head, with one entry per impl however many slots
+/// cite it. Each bucket keeps an `ImplSeen` beside its entries while the scan runs, so a slot is
+/// deduped in one probe: its rows are the ones the bucket already cites (a repeated row), and its
+/// subjects the ones those rows carry (a second row closing compaction appended beside the interface
+/// slot that already names the impl). Identity is `lineages` (the definition's subject), never `defs`
+/// (its content hash): two distinct impls with equal bodies share a hash, and merging them by
+/// content would hide `AmbiguousImpl`.
+priv fn impl_table(env: Env, at: blood.Site) -> ImplTable fails { blood.Unsupported } {
+    let out = ImplTable {}
+    let seen: Vec<ImplSeen> = []
+    for i in env.d.slots.len()..env.sigs.slot.len() {
+        let row = env.sigs.slot[i]
+        if row.to_u64() >= env.sigs.sig_count() { fail missing(at, blood.Construct.Malformed) }
+        let sig = env.sigs.sig_view(row.to_u64())
+        let blood.SigNode.Impl { target, self_ty, .. } = sig.node else { continue }
+        if !blood.slot_rows_ok(i + 1) || blood.Ordinal.index(self_ty) >= sig.types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
+        let target_row = impl_row_from(env.sigs, row, target) ?? fail missing(at, blood.Construct.Malformed)
+        let bi: u64 = out.at.get_cloned(target_row) ?? {
+            out.at.insert(target_row, out.buckets.len())
+            out.buckets.push(ImplBucket {})
+            seen.push(ImplSeen {})
+            out.buckets.len() - 1
+        }
+        if !impl_seen_row(mut seen[bi], row) { continue }
+        if row.to_u64() < env.sigs.lineages.len() {
+            if !impl_seen_lin(mut seen[bi], env.sigs.lineages[row.to_u64()]) { continue }
+        }
+        let slot = i.to_u16()
+        out.buckets[bi].all.push(slot)
+        let head = sig.types.nodes[blood.Ordinal.index(self_ty)]
+        let head_row: Option<u32> = match head { blood.TyNode.Named { slot: own, .. } => impl_row_from(env.sigs, row, own), _ => .None }
+        match impl_head_key(head, head_row) {
+            .Some(key) => out.buckets[bi].by_head.push_entry(key, slot)
+            .None => out.buckets[bi].open.push(slot)
+        }
+    }
+    out
+}
+
+priv fn index_impls(env: Env, mut s: State, at: blood.Site) fails { blood.Unsupported } {
+    if s.index.impls is .None { s.index.impls = Option.Some(impl_table(env, at)?) }
+}
+
+/// Match `ty` against the closing impls of trait row `row` in place without copying slot lists:
+/// those of `ty`'s head and the open ones, or every one when `ty`'s head takes no key (`Never` fits
+/// any, a variable or the subject's own nominal may still become any).
+priv fn impl_match_bucket(env: Env, core_types: blood.Types, table: ImplTable, row: u32, ty: blood.TyId, at: blood.Site) -> Option<ImplCandidate> fails { blood.Unsupported } {
+    let .Some(bi) = table.at.get_cloned(row) else { return .None }
+    let bucket = table.buckets[bi]
+    let idx = blood.Ordinal.index(blood.ty_strip_view(core_types, ty))
+    let found: Option<ImplCandidate> = .None
+    let bare = false
+    if idx >= core_types.nodes.len() {
+        impl_match_scan(env, core_types, bucket.all.view_of(), ty, at, mut found, mut bare)?
+    } else {
+        let head = core_types.nodes[idx]
+        let head_row: Option<u32> = match head { blood.TyNode.Named { slot, .. } => blood.row_at(env.sigs, slot), _ => .None }
+        match impl_head_key(head, head_row) {
+            .Some(key) => {
+                if bucket.by_head.get_view(key) is .Some(head_slots) {
+                    impl_match_scan(env, core_types, head_slots.view_of(), ty, at, mut found, mut bare)?
+                }
+                if bucket.open.len() != 0 {
+                    impl_match_scan(env, core_types, bucket.open.view_of(), ty, at, mut found, mut bare)?
+                }
+            }
+            .None => impl_match_scan(env, core_types, bucket.all.view_of(), ty, at, mut found, mut bare)?
+        }
+    }
+    if found is .None && bare { fail missing(at, blood.Construct.BareParamImpl) }
+    found
+}
+
+/// Result of selecting an impl given `Self` and any already-known trait arguments.
+pub enum ImplSelection { Found(ImplMatch), Missing, Open(ImplCandidate), Mismatch }
+
+/// Result of resolving the trait arguments carried by a bound on a type.
+pub enum BoundArgs { Found(Vec<blood.TyId>), Missing, Open, Mismatch }
+
+/// Import the trait arguments instantiated by a resolved impl match.
+priv fn impl_trait_args(
+    env: Env, mut s: State, found: ImplMatch, at: blood.Site,
+) -> Vec<blood.TyId> fails { blood.Unsupported } {
+    let sig = env.sigs.sig_view(row_of(env, found.slot, at)?)
+    let .Impl { args, .. } = sig.node else { fail missing(at, .Malformed) }
+    let sub = args_subst(found.args)
+    [import_inst(env, mut s, sig.types, found.slot, a, sub, at)? for a in args]
+}
+
+/// Import the trait arguments already closed by a partially bound impl candidate.
+priv fn impl_open_trait_args(
+    env: Env, mut s: State, cand: ImplCandidate, at: blood.Site,
+) -> Vec<Option<blood.TyId>> fails { blood.Unsupported } {
+    let sig = env.sigs.sig_view(row_of(env, cand.slot, at)?)
+    let .Impl { args, .. } = sig.node else { fail missing(at, .Malformed) }
+    bound_want_args(env, mut s, sig, cand.slot, args.view_of(), cand.binds, at)?
+}
+
+/// Import a bound's arguments under `binds`, leaving unbound entries (and trait `Self`) as `.None`.
+priv fn bound_want_args(
+    env: Env, mut s: State, sig: blood.Sig, path: blood.SlotPath, args: [blood.TyId],
+    binds: Vec<Option<blood.TyId>>, at: blood.Site,
+) -> Vec<Option<blood.TyId>> fails { blood.Unsupported } {
+    let self_map: TySelfMap = if sig.node is .Trait { .Replace { target: .None } } else { .Keep }
+    let spec = TyImportSpec {
+        params: .Subst { binds: binds.clone() }, self_map, paths: .Rebase, bounds: .Strict, at,
+    }
+    [
+        sig_type_import(env.sigs, path, sig.types, a, spec, mut s.b.g.types, mut s.ty_index)?
+        for a in args
+    ]
+}
+
+/// Count how many parameter bindings in `binds` remain open.
+priv fn open_bind_count(binds: [Option<blood.TyId>]) -> u64 {
+    let open: u64 = 0
+    for b in binds {
+        if b is .None { open += 1 }
+    }
+    open
+}
+
+/// A final lookup either supplies the complete trait arguments or relies on `Self` alone.
+pub fn select_impl(
+    env: Env, mut s: State, trait_: blood.SlotPath, ty: blood.TyId, want: Vec<blood.TyId>,
+    at: blood.Site,
+) -> Option<ImplMatch> fails { blood.Unsupported } {
+    let known = [Option.Some(a) for a in want]
+    match select_impl_depth(env, mut s, trait_, ty, known, at, 0)? {
+        .Found(value) => .Some(value)
+        .Missing | .Mismatch => .None
+        .Open => fail missing(at, .UnboundImplParam)
+    }
+}
+
+pub fn select_impl_depth(
+    env: Env, mut s: State, trait_: blood.SlotPath, ty: blood.TyId,
+    want: Vec<Option<blood.TyId>>, at: blood.Site, depth: u32,
+) -> ImplSelection fails { blood.Unsupported } {
+    if depth > 32 { fail missing(at, .ImplDepth) }
+    let found = match impl_match(env, mut s, trait_, ty, at)? {
+        .Some(value) => impl_solve(env, mut s, move value, want, at, depth)?
+        .None => ImplSelection.Missing
+    }
+    if found is .Found(value) {
+        let stored = value.slot.clone()
+        s.impl_lookups.push(
+            blood.ImplLookup { trait_: trait_.clone(), ty, chosen: .Some(stored) },
+        )
+    }
+    found
+}
+
+priv fn impl_solve(
+    env: Env, mut s: State, move c: ImplCandidate, want: Vec<Option<blood.TyId>>,
+    at: blood.Site, depth: u32,
+) -> ImplSelection fails { blood.Unsupported } {
+    let ImplCandidate { slot, binds } = move c
+    let sig = env.sigs.sig_view(row_of(env, slot, at)?)
+    // `bound_solve` returns `false` only on a definite trait-arg contradiction, so surface
+    // `.Mismatch` rather than `.Missing` so an outer `bound_solve` rolls back earlier bindings.
+    if !bound_solve(env, mut s, sig, slot, mut binds, at, depth)? { return .Mismatch }
+    // Solve `Self`'s own bounds first so mismatches against already-fixed parameters report
+    // `TypeMismatch` downstream instead of `TraitImpl`. Only match `want` while a parameter is
+    // still open, then re-solve bounds if at least one slot closed.
+    if want.len() != 0 && binds.any({ b => b is .None }) {
+        let .Impl { args, .. } = sig.node else { fail missing(at, .Malformed) }
+        if args.len() != want.len() { fail missing(at, .Malformed) }
+        let open_before = open_bind_count(binds.view_of())
+        let ctx = MatchContext { self_mode: .Closed, rel: .Exact, at }
+        let st = MatchState { binds: move binds, self_ty: .None }
+        for k in 0..args.len() {
+            let .Some(actual) = want[k] else { continue }
+            let ok = match_sig_type(
+                env, s.b.g.types, sig.types, slot, ctx, args[k], actual, mut st,
+            )?
+            if !ok { return .Mismatch }
+        }
+        binds = st.binds
+        if open_bind_count(binds.view_of()) < open_before
+            && !bound_solve(env, mut s, sig, slot, mut binds, at, depth)? {
+            return .Mismatch
+        }
+    }
+    let args: Vec<blood.TyId> = Vec.with_capacity(binds.len())
+    for b in binds {
+        let .Some(ty) = b else { break }
+        args.push(ty)
+    }
+    if args.len() != binds.len() { return .Open(ImplCandidate { slot, binds }) }
+    .Found(ImplMatch { slot, args })
+}
+
+/// A bound that does not hold writes nothing: its partial substitution and speculative impl
+/// lookups are never committed, so a caller that keeps reading `binds` (`infer_finish`) cannot
+/// close a call through a type the failed bound guessed or retain an uncommitted witness.
+pub fn bound_solve(env: Env, mut s: State, sig: blood.Sig, path: blood.SlotPath, mut binds: Vec<Option<blood.TyId>>, at: blood.Site, depth: u32) -> bool fails { blood.Unsupported } {
+    let saved: Option<Vec<Option<blood.TyId>>> = Option.None
+    let saved_lookups = s.impl_lookups.len()
+    let fits = true
+    loop (round: u64 = 0) {
+        let open: u64 = 0; for b in binds { if b is .None { open = open + 1 } }
+        if open == 0 || round == sig.generics.len() { break }
+        for i in 0..sig.generics.len() {
+            let on = match binds[i] { .Some(value) => value, .None => continue }
+            for b in sig.generics[i].bounds {
+                if b.args.len() == 0 { continue }
+                let want = bound_want_args(env, mut s, sig, path, b.args.view_of(), binds, at)?
+                let target = rebase(env, path, b.target, at)?
+                let have = match bound_args(env, mut s, target, on, want, at, depth)? {
+                    .Found(value) => value
+                    .Missing | .Open => continue
+                    .Mismatch => { fits = false; break }
+                }
+                if have.len() != b.args.len() { fail missing(at, blood.Construct.Malformed) }
+                let mctx = MatchContext { self_mode: MatchSelf.Closed, rel: Rel.Read, at }
+                let st = MatchState { binds: binds.clone(), self_ty: Option.None }
+                let held = true
+                for k in 0..have.len() {
+                    if !match_sig_type(env, s.b.g.types, sig.types, path, mctx, b.args[k], have[k], mut st)? {
+                        held = false
+                        break
+                    }
+                }
+                if !held { fits = false; break }
+                if saved is Option.None { saved = Option.Some(binds.clone()) }
+                binds = st.binds
+            }
+            if !fits { break }
+        }
+        if !fits { break }
+        let left: u64 = 0; for b in binds { if b is .None { left = left + 1 } }
+        if left == open { break }
+        continue(round + 1)
+    }
+    if !fits {
+        s.impl_lookups.truncate(saved_lookups)
+        if saved is Option.Some(prev) { binds = prev }
+        return false
+    }
+    true
+}
+
+pub fn bound_args(
+    env: Env, mut s: State, trait_: blood.SlotPath, ty: blood.TyId,
+    want: Vec<Option<blood.TyId>>, at: blood.Site, depth: u32,
+) -> BoundArgs fails { blood.Unsupported } {
+    if blood.Ordinal.index(ty) >= s.b.g.types.nodes.len() { fail missing(at, .Malformed) }
+    match s.b.g.types.nodes[blood.Ordinal.index(ty)] {
+        .Param { index } => {
+            if index.to_u64() >= env.own.generics.len() { fail missing(at, .Malformed) }
+            let empty = blood.SlotPath { slots: [] }
+            for b in env.own.generics[index.to_u64()].bounds {
+                if same_path(env, b.target, trait_, at)? {
+                    let have = [import_ty(env, mut s, env.own.types, empty, a, at)? for a in b.args]
+                    break .Found(have)
+                }
+            } else { .Missing }
+        }
+        _ => match select_impl_depth(env, mut s, trait_, ty, want, at, depth + 1)? {
+            .Found(found) => .Found(impl_trait_args(env, mut s, found, at)?)
+            .Missing => .Missing
+            .Open => .Open
+            .Mismatch => .Mismatch
+        }
+    }
+}
+
+/// The impl among `slots` whose self type matches `ty`. A bare-param `impl<T> Trait for T` is
+/// refused `blanket_impl` where it is declared (`check_impl_blanket`), but its row still sits in
+/// the trait's bucket, so it is never a match here: a rejected blanket must not fail the trait's
+/// lookups workspace-wide. Such a row is held back and refused `BareParamImpl` only when it is the
+/// answer nothing else gives.
+priv fn impl_match_scan(env: Env, core_types: blood.Types, slots: [u16], ty: blood.TyId, at: blood.Site, mut found: Option<ImplCandidate>, mut bare: bool) fails { blood.Unsupported } {
+    for slot in slots {
+        if slot.to_u64() >= env.sigs.slot.len() { fail missing(at, blood.Construct.Malformed) }
+        let row = env.sigs.slot[slot.to_u64()]
+        if row.to_u64() >= env.sigs.sig_count() { fail missing(at, blood.Construct.Malformed) }
+        let sig = env.sigs.sig_view(row.to_u64())
+        let blood.SigNode.Impl { self_ty, .. } = sig.node else { fail missing(at, blood.Construct.Malformed) }
+        if sig.types.nodes[blood.Ordinal.index(self_ty)] is blood.TyNode.Param {
+            bare = true
+            continue
+        }
+        let path = blood.SlotPath { slots: [slot] }
+        let st = MatchState { binds: Vec.filled(sig.generics.len(), Option<blood.TyId>.None), self_ty: Option.None }
+        if match_sig_type(env, core_types, sig.types, path, MatchContext { self_mode: MatchSelf.Closed, rel: Rel.Read, at }, self_ty, ty, mut st)? {
+            if found is Option.Some { fail missing(at, blood.Construct.AmbiguousImpl) }
+            found = Option.Some(ImplCandidate { slot: path, binds: st.binds })
+        }
+    }
+}
+
+pub fn impl_match(env: Env, mut s: State, trait_: blood.SlotPath, ty: blood.TyId, at: blood.Site) -> Option<ImplCandidate> fails { blood.Unsupported } {
+    let .Some(row) = blood.row_at(env.sigs, trait_) else { return .None }
+    index_impls(env, mut s, at)?
+    let direct: Option<ImplCandidate> = if s.index.impls is .Some(table) {
+        impl_match_bucket(env, s.b.g.types, table, row, ty, at)?
+    } else { .None }
+    if direct is Option.Some { return direct }
+    // `[T; N]` satisfies `std.Eq` through `impl<T: std.Eq> std.Eq for [T]`; direct and
+    // instantiated calls borrow both operands as `[T]` slices before dispatching (pain #227).
+    if row.to_u64() < env.sigs.sig_count() && blood.cfg.is_eq_trait_sig(env.sigs.sig_view(row.to_u64())) {
+        if blood.cfg.array_eq_elem_len(s.b.g.types, ty) is .Some(pair) {
+            let (elem, _) = pair
+            let slice_ty = sig_type_intern_with(mut s.b.g.types, mut s.ty_index, blood.TyNode.Slice { elem })?
+            if s.index.impls is .Some(table) {
+                return impl_match_bucket(env, s.b.g.types, table, row, slice_ty, at)?
+            }
+        }
+    }
+    .None
+}
+
+
+pub fn eq_slot(env: Env, mut s: State, at: blood.Site) -> u16 fails { blood.Unsupported } {
+    std_trait_slot(env, mut s, blood.STD_EQ_ORIGIN, at)?
+}
+
+/// A trait slot with the second word of its origin, bucketed by the first in `CheckSigIndex.traits`:
+/// one small probe in slot order, never a rescan of every slot.
+@derive(Copy)
+pub struct TraitSlot { b: u64, slot: u32 }
+
+/// Static calls consider each declaring trait once, at its first representable slot.
+/// Copy only the matching bucket: selecting an impl below needs the state mutably.
+pub fn trait_member_slots(sigs: blood.Sigs, mut index: CheckSigIndex, member: str) -> Vec<u16> {
+    if index.members is .None {
+        let members: Map<str, Vec<u16>> = Map.new()
+        let seen: Set<u32> = []
+        for i in 0..sigs.slot.len() {
+            if i > std.u16.MAX.to_u64() { break }
+            let row = sigs.slot[i]
+            if row.to_u64() >= sigs.sig_count() { continue }
+            // Only trait rows reach `seen`: any other row is skipped whether seen or not.
+            let sig = sigs.sig_view(row.to_u64())
+            let blood.SigNode.Trait { ops } = sig.node else { continue }
+            if !seen.insert(row) { continue }
+            let slot = i.to_u16()
+            for op in ops {
+                let mi = members.ensure_str<Vec<u16>>(op.name, [])
+                members.with_value_mut<str, Vec<u16>>(mi, |mut xs: Vec<u16>| -> () { if xs.len() == 0 || xs[xs.len() - 1] != slot { xs.push(slot) } })
+            }
+        }
+        index.members = .Some(members)
+    }
+    let .Some(table) = index.members else { return [] }
+    table.get_cloned(member) ?? []
+}
+
+priv fn index_traits(env: Env, mut s: State) {
+    if s.index.traits is Option.Some { return }
+    let out: Map<u64, Vec<TraitSlot>> = Map.new()
+    for i in 0..env.sigs.slot.len() {
+        let row = env.sigs.slot[i].to_u64()
+        if row < env.sigs.sig_count() {
+            let sig = env.sigs.sig_view(row)
+            if sig.node is blood.SigNode.Trait { origin, .. } { out.push_entry(origin.a, TraitSlot { b: origin.b, slot: i.to_u32() }) }
+        }
+    }
+    s.index.traits = Option.Some(out)
+}
+
+pub fn std_trait_slot(env: Env, mut s: State, want: blood.NominalOrigin, at: blood.Site) -> u16 fails { blood.Unsupported } {
+    index_traits(env, mut s)
+    let hit: Option<u16> = if s.index.traits is .Some(table) && table.get_view(want.a) is .Some(slots) {
+        for i in 0..slots.len() {
+            if slots[i].b == want.b {
+                if !blood.slot_rows_ok(slots[i].slot.to_u64() + 1) { fail missing(at, blood.Construct.Malformed) }
+                break Option.Some(slots[i].slot.to_u16())
+            }
+        } else { Option.None }
+    } else { .None }
+    hit ?? fail gap(at, blood.Feature.TraitCall)
+}
+
+
+/// Whether two signature rows identify the same definition (by row index or shared lineage).
+priv fn same_sig_row(sigs: blood.Sigs, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    let au = a.to_u64()
+    let bu = b.to_u64()
+    au < sigs.lineages.len() && bu < sigs.lineages.len() && sigs.lineages[au] == sigs.lineages[bu]
+}
+

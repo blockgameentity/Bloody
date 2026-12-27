@@ -1,0 +1,435 @@
+/// POSIX read/wait, cancellation-slice, setup, and abort helpers for `IoChild`.
+namespace std;
+
+priv fn io_scope_cancelled() -> bool {
+    std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED
+}
+
+/// Initial sleep (50 us) between `WNOHANG` polls in [[io_wait_within_posix]] once no captured pipe
+/// remains open. An exiting child closes its pipes microseconds before becoming reapable, so the
+/// loop starts here and doubles each poll up to [[RUN_EXIT_POLL_NS]] (10 ms).
+priv const IO_EXIT_POLL_INIT_NS: u64 = 50_000u64
+
+/// Computes `(sleep_ns, next_nap_ns)` for one post-EOF exit-poll sleep in [[io_wait_within_posix]]:
+/// clamps `nap_ns` into `IO_EXIT_POLL_INIT_NS..=RUN_EXIT_POLL_NS`, caps `sleep_ns` at `step_ns`,
+/// and doubles `nap_ns` up to `RUN_EXIT_POLL_NS` without overflowing or overshooting the cap.
+priv fn io_exit_poll_step(step_ns: u64, nap_ns: u64) -> (u64, u64) {
+    let cur: u64 = if nap_ns < IO_EXIT_POLL_INIT_NS {
+        IO_EXIT_POLL_INIT_NS
+    } else if nap_ns > RUN_EXIT_POLL_NS {
+        RUN_EXIT_POLL_NS
+    } else {
+        nap_ns
+    }
+    let sleep_ns: u64 = if step_ns < cur { step_ns } else { cur }
+    let next_nap: u64 = if cur >= RUN_EXIT_POLL_NS / 2u64 {
+        RUN_EXIT_POLL_NS
+    } else {
+        cur * 2u64
+    }
+    (sleep_ns, next_nap)
+}
+
+/// Computes the next bounded wait slice as `min(call_rem, budget_rem, IO_CANCEL_SLICE_NS, poll_cap_ns)`
+/// over whichever bounds are present.
+priv fn io_wait_step_ns(
+    budget_rem: std.Option<u64>,
+    call_rem: std.Option<u64>,
+    poll_cap_ns: u64,
+) -> u64 {
+    let step: u64 = if poll_cap_ns < IO_CANCEL_SLICE_NS { poll_cap_ns } else { IO_CANCEL_SLICE_NS }
+    if call_rem is std.Option.Some { value: c_rem } && c_rem < step {
+        step = c_rem
+    }
+    if budget_rem is std.Option.Some { value: b_rem } && b_rem < step {
+        step = b_rem
+    }
+    step
+}
+
+/// Acquires a scoped `SIGPIPE` guard after spawning a POSIX child with an open `stdin` write end.
+/// On failure, closes the pipes, kills and reaps the child, and fails with `IoError`.
+priv fn io_acquire_sigpipe(
+    mut poller: std.Vec<std.sys.Poller>,
+    mut stdin: std.sys.PipeEnds,
+    mut child: std.sys.Child,
+    program: str,
+) -> std.Option<std.sys.SigpipeGuard>
+    needs { std.sys.Process, std.os.Libc, std.sys.ProcSys }
+    fails { std.sys.IoError }
+{
+    if raw_of(stdin.write) < 0 {
+        return .None
+    }
+    match try std.sys.ignore_sigpipe_scoped() {
+        .Ok(value) => .Some(value),
+        .Err(error) => {
+            io_abort_posix(mut poller, mut stdin, mut child)
+            fail std.sys.io_of(error.code, program)
+        },
+    }
+}
+
+priv fn io_restore_sigpipe(move guard: std.Option<std.sys.SigpipeGuard>) needs { std.sys.Process } {
+    match move guard {
+        std.Option.Some { value } => std.sys.SigpipeGuard.restore(move value),
+        std.Option.None => (),
+    }
+}
+
+/// Closes a child's `stdin` pipe without waiting or closing `stdout`/`stderr`, and releases its
+/// scoped `SIGPIPE` guard.
+priv fn io_close_stdin(
+    mut win: WinPipeChild,
+    mut poller: std.Vec<std.sys.Poller>,
+    mut stdin: std.sys.PipeEnds,
+    mut sigpipe: std.Option<std.sys.SigpipeGuard>,
+) needs { std.sys.Process } {
+    if std.os.target() is .Windows {
+        winp_finalize_write_pipe(mut win.stdin_pipe)
+    } else if !(std.os.target() is .Wasm) {
+        provide { std.os.Libc } {
+            pipe_close_poller_quiet(mut poller)
+            close_write(mut stdin)
+            close_read(mut stdin)
+        }
+    }
+    let prev: std.Option<std.sys.SigpipeGuard> =
+        std.mem.replace<std.Option<std.sys.SigpipeGuard>>(mut sigpipe, .None)
+    io_restore_sigpipe(move prev)
+}
+
+priv fn io_close_stream_read(
+    mut poller: std.Vec<std.sys.Poller>,
+    mut child: std.sys.Child,
+    stream: PipeStream,
+) needs { std.os.Libc } {
+    match stream {
+        PipeStream.Stdout => pipe_close_read_end(mut poller, mut child.out),
+        PipeStream.Stderr => pipe_close_read_end(mut poller, mut child.err),
+    }
+}
+
+priv fn io_sleep_step(step_ns: u64) {
+    if std.os.target() is .Windows | .Wasm || step_ns == 0u64 {
+        return
+    }
+    let slice: u64 = std.rt.pool_host_wait_slice_ns()
+    let sliced: bool = slice != 0u64 && slice < step_ns
+    let budget: u64 = if sliced { slice } else { step_ns }
+    let us: i32 = std.sys.sleep_step_us(budget, 0u64)
+    if us <= 0i32 { return }
+    let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall)
+    defer std.rt.exit_blocking(tok)
+    let _ = provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(us) }
+    if sliced { std.rt.pool_block_hint() }
+}
+
+priv fn io_drain_discard(
+    mut poller: std.Vec<std.sys.Poller>,
+    mut ends: std.sys.PipeEnds,
+    mut scratch: buf<u8>,
+    program: str,
+) needs { std.os.Libc } fails { std.sys.IoError } {
+    let raw: i32 = raw_of(ends.read)
+    if raw < 0 { return }
+    let chunk: [u8] = std.buf.slice_u8_mut(mut scratch, 0u64, std.sys.READ_CHUNK)
+    let step: std.Result<u64, i32> = try {
+        std.Result.Ok(std.sys.read_raw(raw, mut chunk)?)
+    } catch {
+        std.os.Errno { code } => std.Result.Err(code),
+    }
+    match step {
+        std.Result.Ok(n) => if n == 0u64 {
+            pipe_close_read_end(mut poller, mut ends)
+        },
+        std.Result.Err(code) => if code != std.os.EAGAIN {
+            fail std.sys.io_of(code, program)
+        },
+    }
+}
+
+priv fn io_step_read_stream(
+    mut poller: std.Vec<std.sys.Poller>,
+    mut ends: std.sys.PipeEnds,
+    mut scratch: buf<u8>,
+    mut out: std.Vec<u8>,
+    program: str,
+    discard: bool,
+) needs { std.os.Libc } fails { std.sys.IoError } {
+    if discard {
+        io_drain_discard(mut poller, mut ends, mut scratch, program)?
+    } else {
+        pipe_drain_sibling(mut poller, mut ends, mut scratch, mut out, program)?
+    }
+}
+
+priv fn io_read_single_fd_within(
+    fd: i32,
+    program: str,
+    mut into: std.bytes.Bytes,
+    end: u64,
+    mut closed: bool,
+) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    loop {
+        let scope_state: u8 = std.rt.cancel_scope_state()
+        if scope_state == std.rt.CANCEL_SCOPE_CANCELLED {
+            fail std.sys.io_of(std.os.EINTR, program)
+        }
+        let now: u64 = std.rt.monotonic_ns()
+        let rem_ns: u64 = if end > now { end - now } else { 0u64 }
+        let live_scope: bool = scope_state == std.rt.CANCEL_SCOPE_LIVE
+        let sliced: bool = live_scope && rem_ns > IO_CANCEL_SLICE_NS
+        let step_ns: u64 = if sliced { IO_CANCEL_SLICE_NS } else { rem_ns }
+        let attempt: std.Result<u64, std.sys.IoError> = try {
+            std.Result.Ok(std.sys.read_fd_within(fd, program, mut into, step_ns, false)?)
+        } catch {
+            e => std.Result.Err(e),
+        }
+        match move attempt {
+            std.Result.Ok { value: n } => {
+                if n == 0u64 { closed = true }
+                break n
+            },
+            std.Result.Err { error } => {
+                if error.kind is std.sys.IoKind.TimedOut && io_scope_cancelled() {
+                    fail std.sys.io_of(std.os.EINTR, program)
+                }
+                if error.kind is std.sys.IoKind.TimedOut && sliced && std.rt.monotonic_ns() < end {
+                    continue
+                }
+                fail std.sys.io(error.kind, error.path)
+            },
+        }
+    }
+}
+
+priv fn io_read_posix(
+    mut poller: std.Vec<std.sys.Poller>,
+    mut child: std.sys.Child,
+    mut out_bytes: std.Vec<u8>,
+    mut err_bytes: std.Vec<u8>,
+    mut scratch: buf<u8>,
+    program: str,
+    stream: PipeStream,
+    mut into: std.bytes.Bytes,
+    deadline: std.Option<u64>,
+) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    pipe_read_posix_loop(
+        mut poller, mut child, mut out_bytes, mut err_bytes, mut scratch,
+        program, stream, mut into, deadline, PipeReadMode.Cancellable,
+    )?
+}
+
+priv fn io_read_stream(
+    mut poller: std.Vec<std.sys.Poller>,
+    mut child: std.sys.Child,
+    mut win: WinPipeChild,
+    mut out_bytes: std.Vec<u8>,
+    mut err_bytes: std.Vec<u8>,
+    mut scratch: buf<u8>,
+    program: str,
+    stream: PipeStream,
+    mut into: std.bytes.Bytes,
+    timeout_ns: std.Option<u64>,
+) -> u64 fails { std.sys.IoError } {
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    if std.os.target() is .Windows {
+        let deadline: std.Option<u64> = pipe_effective_deadline(win.child.budget, timeout_ns)
+        return win_pipe_read_stream(mut win, program, stream, mut out_bytes, mut err_bytes, mut into, deadline)?
+    }
+    let deadline: std.Option<u64> = pipe_effective_deadline(child.budget, timeout_ns)
+    provide { std.os.Libc } {
+        io_read_posix(mut poller, mut child, mut out_bytes, mut err_bytes, mut scratch, program, stream, mut into, deadline)?
+    }
+}
+
+priv fn io_try_wait_posix(mut child: std.sys.Child) -> std.Option<std.sys.Exit> needs { std.sys.ProcSys } fails { std.sys.IoError } {
+    let phase: std.sys.ChildPhase = child.phase
+    match phase {
+        std.sys.ChildPhase.Spawned { pid } => {
+            let status: std.Option<std.sys.Exit> = poll_exit(pid)?
+            if status is std.Option.Some { value } {
+                child.phase = reaped_phase(pid, child.grouped, value)
+            }
+            status
+        },
+        std.sys.ChildPhase.Reaped { exit, .. } => std.Option.Some { value: exit },
+        std.sys.ChildPhase.Built => std.Option.Some { value: std.sys.Exit.Unknown },
+    }
+}
+
+priv fn io_wait_within_posix(
+    mut poller: std.Vec<std.sys.Poller>,
+    mut child: std.sys.Child,
+    mut out_bytes: std.Vec<u8>,
+    mut err_bytes: std.Vec<u8>,
+    mut scratch: buf<u8>,
+    mut exit_waiter: ProcExitWaitState,
+    program: str,
+    deadline: std.Option<u64>,
+    discard: bool,
+) -> std.Option<std.sys.Exit> needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    if io_try_wait_posix(mut child)? is std.Option.Some { value } {
+        proc_exit_waiter_close(mut exit_waiter)
+        return std.Option.Some { value }
+    }
+    loop {
+        let now: u64 = std.rt.monotonic_ns()
+        let budget_rem: std.Option<u64> = poll_wait_ns_at(child.budget, now, program)?
+        if io_scope_cancelled() {
+            break std.Option.None
+        }
+        let call_rem: std.Option<u64> = match deadline {
+            std.Option.None => std.Option.None,
+            std.Option.Some { value: end } => {
+                if now >= end {
+                    break std.Option.None
+                }
+                std.Option.Some { value: end - now }
+            },
+        }
+        let out_fd: i32 = raw_of(child.out.read)
+        let err_fd: i32 = raw_of(child.err.read)
+        if out_fd >= 0 || err_fd >= 0 {
+            let step_ns: u64 = io_wait_step_ns(budget_rem, call_rem, RUN_EXIT_POLL_NS)
+            let target_fd: i32 = if out_fd >= 0 { out_fd } else { err_fd }
+            let sibling_fd: i32 = if out_fd >= 0 { err_fd } else { -1i32 }
+            let step_end: u64 = pipe_deadline_from(now, step_ns)
+            let ms: i32 = std.os.remaining_ms(step_end, now)
+            let (target_ready, sibling_ready): (bool, bool) = pipe_poll_read(
+                target_fd,
+                sibling_fd,
+                ms,
+                std.Option.Some { value: step_end },
+                program,
+            )?
+            if target_ready {
+                if out_fd >= 0 {
+                    io_step_read_stream(mut poller, mut child.out, mut scratch, mut out_bytes, program, discard)?
+                } else {
+                    io_step_read_stream(mut poller, mut child.err, mut scratch, mut err_bytes, program, discard)?
+                }
+            }
+            if sibling_ready {
+                io_step_read_stream(mut poller, mut child.err, mut scratch, mut err_bytes, program, discard)?
+            }
+        } else {
+            let step_ns: u64 = io_wait_step_ns(budget_rem, call_rem, IO_CANCEL_SLICE_NS)
+            if exit_waiter is .Unopened {
+                let child_pid: i32 = match child.phase {
+                    .Spawned { pid } => pid.value,
+                    .Reaped { .. } | .Built => -1,
+                }
+                match proc_exit_waiter_open(child_pid) {
+                    .ProbeFirst(opened) => {
+                        exit_waiter = opened
+                        if io_try_wait_posix(mut child)? is .Some(value) {
+                            proc_exit_waiter_close(mut exit_waiter)
+                            break .Some(value)
+                        }
+                        continue
+                    },
+                    .Ready(opened) => {
+                        exit_waiter = opened
+                    },
+                }
+            }
+            proc_exit_waiter_step(mut exit_waiter, step_ns)
+        }
+        if io_try_wait_posix(mut child)? is std.Option.Some { value } {
+            proc_exit_waiter_close(mut exit_waiter)
+            break std.Option.Some { value }
+        }
+        continue
+    }
+}
+
+priv fn io_spawn_posix_setup(
+    cmd: std.sys.Command,
+    options: std.sys.SpawnOptions,
+    mut child: std.sys.Child,
+    mut stdin: std.sys.PipeEnds,
+    mut poller: std.Vec<std.sys.Poller>,
+    mut events: std.Vec<std.sys.PollEvent>,
+    mut scratch: buf<u8>,
+) needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    validate_command(cmd)?
+    let group: SpawnGroup = SpawnGroup.Raw {
+        own_group: options.own_group,
+        reset_sigpipe: options.reset_sigpipe,
+        detached: options.detached,
+    }
+    try {
+        let stdin_mode: SpawnStdin = match options.stdin {
+            std.sys.StdinMode.Pipe => {
+                pipe_into(mut stdin, cmd.program)?
+                SpawnStdin.Pipe { raw: raw_of(stdin.read) }
+            },
+            std.sys.StdinMode.Null => SpawnStdin.Null,
+            std.sys.StdinMode.Inherit => SpawnStdin.Inherit,
+        }
+        spawn_child(mut child, cmd, stdin_mode, group)?
+        close_read(mut stdin)
+        let in_fd: i32 = raw_of(stdin.write)
+        let out_fd: i32 = raw_of(child.out.read)
+        let err_fd: i32 = raw_of(child.err.read)
+        try {
+            if in_fd >= 0 { std.os.fcntl_nonblocking(in_fd, true)? }
+            if out_fd >= 0 { std.os.fcntl_nonblocking(out_fd, true)? }
+            if err_fd >= 0 { std.os.fcntl_nonblocking(err_fd, true)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, cmd.program),
+        }
+        if out_fd >= 0 || err_fd >= 0 {
+            scratch = std.buf.filled<u8>(std.sys.READ_CHUNK, 0u8)
+        }
+        if in_fd >= 0 {
+            provide { std.sys.Poll.Live } {
+                let p: std.sys.Poller = std.sys.Poll.open()?
+                poller.push(move p)
+                std.sys.Poll.register(mut poller[0u64], in_fd, std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Writable))?
+                if out_fd >= 0 {
+                    std.sys.Poll.register(mut poller[0u64], out_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+                }
+                if err_fd >= 0 {
+                    std.sys.Poll.register(mut poller[0u64], err_fd, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
+                }
+            }
+            let zero_ev: std.sys.PollEvent = std.sys.PollEvent {
+                token: std.sys.Token { raw: 0u64 },
+                readable: false,
+                writable: false,
+                hangup: false,
+                error: false,
+            }
+            events = std.Vec.filled<std.sys.PollEvent>(std.sys.POLL_BATCH, zero_ev)
+            events.clear()
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            pipe_close_poller_quiet(mut poller)
+            close_read(mut stdin)
+            close_write(mut stdin)
+            if child.phase is std.sys.ChildPhase.Spawned { pid } { kill_tree(pid, child.grouped) }
+            child.budget.limit_ns = 0u64
+            let _ = abandon(mut child)
+            fail std.sys.io(kind, path)
+        },
+    }
+}
+
+priv fn io_abort_posix(
+    mut poller: std.Vec<std.sys.Poller>,
+    mut stdin: std.sys.PipeEnds,
+    mut child: std.sys.Child,
+) needs { std.os.Libc, std.sys.ProcSys } {
+    pipe_close_poller_quiet(mut poller)
+    close_write(mut stdin)
+    close_read(mut stdin)
+    child.budget.limit_ns = 0u64
+    kill_child_phase(mut child)
+    let _ = abandon(mut child)
+}

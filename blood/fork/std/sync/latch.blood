@@ -1,0 +1,199 @@
+/// One-shot countdown gate (`Portable + Shareable`, 0 heap allocations, 0 FDs).
+///
+/// Threads decrement the counter with [[Latch.count_down]] or [[Latch.count_down_by]]; once it
+/// saturates at `0`, every current and future waiter proceeds. Built directly on `Atomic<u64>`
+/// and [[WaitFlag]], so `Latch` is non-`Copy`, affine (compatible with `Shared.new` /
+/// `Shared.release`), and borrowable across `fork`.
+///
+/// Wake words are one-shot (`0 -> 1`, plus at most one poison bump), so `Latch` cannot suffer
+/// 32-bit wake-counter ABA.
+/// On a native `@export` boundary, the `cur -> 0` transition links a [[MutexUnwindNode]] before
+/// committing `0` and unlinks it only after [[WaitFlag.notify_all]] finishes: if a trap (such as
+/// `StepCount.Shared` exhaustion) unwinds between publishing `0` and waking waiters,
+/// `@__blood_export_unwind` poisons the latch and bumps and wakes `done` so parked waiters trap
+/// with [[mutex_trap_unrecoverable]] instead of sleeping forever.
+///
+/// Blocking and native timed waits park via [[std.rt.park_point]] (cooperating with `PoolTasks`) and
+/// check the poison word around every park. Timed waits under BIR VM fibers delegate to
+/// [[WaitFlag.wait_timeout]] for its virtual-clock timer; on WASM, which cannot block, they answer at
+/// once.
+/// Under native `Tasks.Deterministic`, `fork` runs inline on the calling thread; fixed cooperating
+/// sets should use `PoolTasks` natively (which keeps forks off-thread and releases its runnable
+/// token on `park_point`, subject to the dynamic overflow carrier cap bounded by `POOL_MAX_SLOTS` and the shared OS-thread budget and inline fallback) or
+/// `Tasks.Deterministic` on the BIR VM.
+namespace std.sync;
+
+/// Single-use countdown synchronization latch.
+pub struct Latch {
+    priv remaining: Atomic<u64>,
+    priv done: WaitFlag,
+    priv poison: Atomic<u32>,
+    priv poison_owner: Atomic<u64>,
+}
+
+/// [[sync_unwind_link_waking2]] with a single external wake word, for `Barrier`, `Semaphore` and
+/// `SingleFlight`.
+priv fn sync_unwind_link_waking(node_a: u64, state_a: u64, owner_a: u64, wake_a: u64, depth: u64) -> u64 {
+    sync_unwind_link_waking2(node_a, state_a, owner_a, wake_a, 0u64, depth)
+}
+
+/// Fills a blank caller-frame [[MutexUnwindNode]] at `node_a` with `(state_a, owner_a, depth)` and
+/// the external wake words `wake_a` and `wake_b` (`0` for none), then links it onto
+/// [[TLS_HELD_MUTEX]]. Caller must have checked `depth != 0` via [[mutex_unwind_depth]]. Shared by
+/// `Latch`, `Barrier`, `Semaphore` and `SingleFlight` so the `depth == 0` fast path stays off
+/// `TLS_HELD_MUTEX`.
+priv fn sync_unwind_link_waking2(node_a: u64, state_a: u64, owner_a: u64, wake_a: u64, wake_b: u64, depth: u64) -> u64 {
+    std.rt.atomic_store_at<u64>(node_a.wrapping_add(MUTEX_NODE_STATE), state_a, Ordering.Relaxed);
+    std.rt.atomic_store_at<u64>(node_a.wrapping_add(MUTEX_NODE_OWNER), owner_a, Ordering.Relaxed);
+    std.rt.atomic_store_at<u64>(node_a.wrapping_add(MUTEX_NODE_DEPTH), depth, Ordering.Relaxed);
+    std.rt.atomic_store_at<u64>(node_a.wrapping_add(MUTEX_NODE_WAKE_A), wake_a, Ordering.Relaxed);
+    std.rt.atomic_store_at<u64>(node_a.wrapping_add(MUTEX_NODE_WAKE_B), wake_b, Ordering.Relaxed);
+    mutex_unwind_enter_slow(node_a)
+}
+
+@inline
+priv fn latch_check_unpoisoned(l: Latch) {
+    mutex_trap_unrecoverable(mutex_is_poisoned_state(l.poison.load(Ordering.Acquire)));
+}
+
+/// Creates a `Latch` initialized with `count`. A latch created with `0` starts already released.
+pub fn Latch.new(count: u64) -> Latch {
+    Latch {
+        remaining: Atomic.new<u64>(count),
+        done: WaitFlag.new(),
+        poison: Atomic.new<u32>(MUTEX_UNLOCKED),
+        poison_owner: Atomic.new<u64>(0u64),
+    }
+}
+
+/// Returns the current remaining count (`Acquire` ordering). Traps if the latch was poisoned.
+@inline
+pub fn Latch.count(l: Latch) -> u64 {
+    latch_check_unpoisoned(l);
+    let c: u64 = l.remaining.load(Ordering.Acquire);
+    latch_check_unpoisoned(l);
+    c
+}
+
+/// Returns `true` once the latch's count has reached `0`, without blocking. Traps if poisoned.
+@inline
+pub fn Latch.try_wait(l: Latch) -> bool {
+    latch_check_unpoisoned(l);
+    let ready: bool = l.remaining.load(Ordering.Acquire) == 0u64;
+    latch_check_unpoisoned(l);
+    ready
+}
+
+/// Decrements the latch count by `1`, saturating at `0`, and wakes all waiters when it reaches `0`.
+@inline
+pub fn Latch.count_down(l: Latch) {
+    l.count_down_by(1u64)
+}
+
+/// Decrements the latch count by `n`, saturating at `0` (`n == 0` is a no-op), and wakes all
+/// waiters on the single transition that reaches `0`. Traps if the latch was poisoned.
+pub fn Latch.count_down_by(l: Latch, n: u64) {
+    latch_check_unpoisoned(l);
+    if n == 0u64 { return }
+    let node = mutex_unwind_blank();
+    let depth: u64 = mutex_unwind_depth();
+    let node_a: u64 = if depth != 0u64 { mutex_unwind_node_addr(node) } else { 0u64 };
+    let pa: u64 = atomic_addr_of(l.poison);
+    let oa: u64 = atomic_addr_of(l.poison_owner);
+    let da: u64 = atomic_addr_of(l.done.state);
+    let wa: u64 = atomic_addr_of(l.done.wake);
+    loop (cur: u64 = l.remaining.load(Ordering.Acquire)) {
+        latch_check_unpoisoned(l);
+        if cur == 0u64 { return }
+        let next: u64 = if n >= cur { 0u64 } else { cur - n };
+        if next == 0u64 {
+            // Link before the `cur -> 0` CAS so no trap between publishing `0` and finishing
+            // `done.notify_all()` can leave waiters stranded on an unset `WaitFlag`: the unwind
+            // bumps and wakes `done.state`, the word they park on, and `done.wake`, so a future
+            // cancellable `Latch` wait wakes too (it must call `latch_check_unpoisoned` before it
+            // parks again).
+            let tok: u64 = if node_a != 0u64 {
+                sync_unwind_link_waking2(node_a, pa, oa, da, wa, depth)
+            } else {
+                MUTEX_UNWIND_SKIP
+            };
+            let (prev, won) = l.remaining.compare_exchange(cur, 0u64, Ordering.AcqRel, Ordering.Acquire);
+            if won {
+                l.done.notify_all();
+                std.rt.mutex_unwind_leave(tok);
+                latch_check_unpoisoned(l);
+                return
+            }
+            std.rt.mutex_unwind_leave(tok);
+            continue(prev)
+        }
+        let (prev, won) = l.remaining.compare_exchange(cur, next, Ordering.AcqRel, Ordering.Acquire);
+        if won { return }
+        continue(prev)
+    }
+}
+
+@cold
+priv fn latch_wait_slow(l: Latch) {
+    let addr: u64 = atomic_addr_of(l.done.state);
+    loop {
+        let st: u32 = l.done.state.load(Ordering.Acquire);
+        // `@__blood_mutex_unwind` writes `MUTEX_POISONED` before it adds `1` to `done.state`, so an
+        // `Acquire` load seeing the bumped word observes the poison too. A trap after the flag was
+        // set moves the word `1 -> 2`, which clears `WAIT_FLAG_SET`, so check before testing it.
+        latch_check_unpoisoned(l);
+        if (st & WAIT_FLAG_SET) != 0u32 { break }
+        std.rt.park_point(addr, st, .None);
+    }
+}
+
+/// Blocks until the latch count reaches `0`. Returns immediately if already `0`. Traps if poisoned.
+@inline
+pub fn Latch.wait(l: Latch) {
+    if l.try_wait() { return }
+    latch_wait_slow(l)
+}
+
+/// Blocks up to `timeout` until the latch count reaches `0`, returning `true` if released or
+/// `false` on timeout. Returns `true` immediately when already `0`, even for a zero or negative
+/// `timeout`. Traps if the latch is or becomes poisoned.
+pub fn Latch.wait_timeout(l: Latch, timeout: std.time.Duration) -> bool {
+    if l.try_wait() { return true }
+    if timeout.ns <= 0 { return false }
+    let total_ns: u64 = timeout.ns.to_u64();
+    if std.rt.fibers_active() {
+        // Only native code runs `@__blood_mutex_unwind`, so no poison bump can reach a parked fiber.
+        let got: bool = l.done.wait_timeout(total_ns);
+        latch_check_unpoisoned(l);
+        return got
+    }
+    if std.os.target_os() == 3u8 {
+        latch_check_unpoisoned(l);
+        return false
+    }
+    // [[WaitFlag.wait_timeout]] would read a `1 -> 2` poison bump as `WAIT_FLAG_HAS_WAKE` and park
+    // again for the time left, so this loop checks the poison after every load of `done.state`.
+    let start: u64 = std.rt.monotonic_ns();
+    let addr: u64 = atomic_addr_of(l.done.state);
+    loop (left: u64 = total_ns) {
+        let st: u32 = l.done.state.load(Ordering.Acquire);
+        latch_check_unpoisoned(l);
+        if (st & WAIT_FLAG_SET) != 0u32 { break true }
+        if left == 0u64 { break false }
+        std.rt.park_point(addr, st, .Some(left));
+        let cur: u32 = l.done.state.load(Ordering.Acquire);
+        latch_check_unpoisoned(l);
+        if (cur & WAIT_FLAG_SET) != 0u32 { break true }
+        // A timed park returns with the word unchanged only when its time is up.
+        let parked: u64 = if cur == st { total_ns } else { 0u64 };
+        let next_left: u64 = wait_flag_left(.Some(total_ns), start, parked) ?? 0u64;
+        continue(next_left)
+    }
+}
+
+/// Decrements the latch count by `1` (saturating at `0`) and blocks until the count reaches `0`.
+@inline
+pub fn Latch.arrive_and_wait(l: Latch) {
+    l.count_down();
+    l.wait();
+}

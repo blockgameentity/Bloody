@@ -1,0 +1,242 @@
+/// NDK-gated end-to-end smoke test for `--cdylib --target android-arm64`.
+///
+/// Builds both release and dev shared libraries for a tiny package with C-defined
+/// `ANativeActivity_onCreate` and `JNI_OnLoad` plus a Blood `android_smoke_add` export
+/// (allocating a `Vec<u64>` so `std.rt` and Bionic `errno` stay linked), then inspects the
+/// emitted ELF64 images directly with
+/// `binfmt` (class, endianness, `ET_DYN`, `EM_AARCH64`, 16 KiB `PT_LOAD` alignment, `SONAME`,
+/// `DT_NEEDED`, `GLOBAL DEFAULT` exports, and `__errno` without `__errno_location`). Also checks
+/// the pre-store refusal when no Android NDK and no `BLOOD_CC` are configured.
+namespace blood.drive;
+
+priv const AC_DT_STRSZ: i64 = 10
+priv const AC_DT_SONAME: i64 = 14
+priv const AC_PT_LOAD_ALIGN: u64 = 0x4000
+priv const AC_STB_GLOBAL: u8 = 1
+priv const AC_STV_DEFAULT: u8 = 0
+
+priv struct AcDynSyms {
+    exports: Set<str>
+    has_errno: bool
+    has_errno_location: bool
+}
+
+/// Write a minimal `android_smoke` workspace into `dir`.
+priv fn ac_write_smoke_pkg(dir: str, std_mounted: bool) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.mkdir_all("$dir/src")?
+    hot_build_write(
+        "$dir/workspace.blood",
+        if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" },
+    )?
+    hot_build_write(
+        "$dir/package.blood",
+        "Package {\n    name: \"android_smoke\"\n    src: \"src\"\n    ffi: .Some { value: Ffi {\n        symbols: [\"android_smoke_add\"]\n        common: Link { c_sources: [\"src/android_entrypoints.c\"], c_flags: [\"-std=c23\"] }\n    } }\n}\n",
+    )?
+    hot_build_write(
+        "$dir/src/android_entrypoints.c",
+        "#include <android/native_activity.h>\n#include <jni.h>\n\n__attribute__((visibility(\"default\"))) void ANativeActivity_onCreate(\n    ANativeActivity *activity, void *saved_state, size_t saved_state_size) {\n    (void)activity;\n    (void)saved_state;\n    (void)saved_state_size;\n}\n\n__attribute__((visibility(\"default\"))) jint JNI_OnLoad(JavaVM *vm, void *reserved) {\n    (void)vm;\n    (void)reserved;\n    return JNI_VERSION_1_6;\n}\n",
+    )?
+    hot_build_write(
+        "$dir/src/lib.blood",
+        "namespace android_smoke;\n\n@export(\"android_smoke_add\")\nfn smoke_add(a: i64, b: i64) -> i64 {\n    let xs: Vec<u64> = []\n    xs.push(1u64)\n    let _ = xs.len()\n    a + b\n}\n",
+    )?
+}
+
+/// Read `DT_SONAME` from `file`'s `PT_DYNAMIC` table, or `None` when absent or malformed.
+priv fn ac_elf_soname(bytes: [u8], file: binfmt.Elf64File) -> Option<str> {
+    let ph = binfmt.find_phdr(file, binfmt.PT_DYNAMIC)?
+    if ph.p_filesz == 0u64 || ph.p_filesz % 16u64 != 0u64 { return .None }
+    let table = binfmt.span(bytes, ph.p_offset, ph.p_filesz)?
+    let strtab_vaddr: Option<u64> = .None
+    let strtab_sz: Option<u64> = .None
+    let soname_off: Option<u64> = .None
+    let i: u64 = 0u64
+    while table.len >= 16u64 && i <= table.len - 16u64 {
+        let tag = binfmt.u64_le(table, i)?.to_i64()
+        let val = binfmt.u64_le(table, i + 8u64)?
+        if tag == 0i64 { break }
+        if tag == binfmt.DT_STRTAB { strtab_vaddr = .Some(val) }
+        if tag == AC_DT_STRSZ { strtab_sz = .Some(val) }
+        if tag == AC_DT_SONAME { soname_off = .Some(val) }
+        i += 16u64
+    }
+    let vaddr = strtab_vaddr?
+    let noff = soname_off?
+    let base = binfmt.vaddr_to_offset(file, vaddr)?
+    if base > bytes.len { return .None }
+    let avail = bytes.len - base
+    let limit = match strtab_sz {
+        .Some(sz) => std.num.min(sz, avail)
+        .None => avail
+    }
+    if noff >= limit { return .None }
+    let at = binfmt.checked_add(base, noff)?
+    binfmt.cstr(bytes, at, limit - noff)
+}
+
+/// Collect defined `GLOBAL DEFAULT` dynamic exports and Bionic/glibc `errno` symbols from `.dynsym`.
+priv fn ac_elf_dynsyms(bytes: [u8], file: binfmt.Elf64File) -> Option<AcDynSyms> {
+    let dynsym_idx = binfmt.find_section_by_type(file, binfmt.SHT_DYNSYM)?
+    let dynsym_sh = file.shdrs[dynsym_idx]
+    let dynsym = binfmt.section_bytes(bytes, file, dynsym_idx)?
+    let dynstr = binfmt.section_bytes(bytes, file, dynsym_sh.sh_link.to_u64())?
+    let stride = if dynsym_sh.sh_entsize == 0u64 { 24u64 } else { dynsym_sh.sh_entsize }
+    if stride < 24u64 { return .None }
+    let exports = Set.new<str>()
+    let has_errno: bool = false
+    let has_errno_location: bool = false
+    let off: u64 = 0u64
+    while stride <= dynsym.len && off <= dynsym.len - stride {
+        let name_off = binfmt.u32_le(dynsym, off)?.to_u64()
+        let info = dynsym[off + 4u64]
+        let other = dynsym[off + 5u64]
+        let shndx = binfmt.u16_le(dynsym, off + 6u64)?
+        if name_off > 0u64 && name_off < dynstr.len {
+            if binfmt.cstr(dynstr, name_off, dynstr.len - name_off) is .Some(name) {
+                if (info >> 4u8) == AC_STB_GLOBAL && (other & 3u8) == AC_STV_DEFAULT && shndx != 0u16 {
+                    let _ = exports.insert(name.clone())
+                }
+                if name == "__errno" && shndx == 0u16 { has_errno = true }
+                if name == "__errno_location" { has_errno_location = true }
+            }
+        }
+        off += stride
+    }
+    .Some(AcDynSyms { exports, has_errno, has_errno_location })
+}
+
+/// Assert the shared ELF64 little-endian AArch64 `ET_DYN` invariants common to release and dev `.so`.
+priv fn ac_assert_android_cdylib_base(bytes: [u8], elf: binfmt.Elf64File, soname: str) needs { std.test.Asserts } {
+    assert elf.ehdr.e_type == binfmt.ET_DYN
+    assert elf.ehdr.e_machine == binfmt.EM_AARCH64
+    let load_count: u64 = 0u64
+    for ph in elf.phdrs {
+        if ph.p_type == binfmt.PT_LOAD {
+            assert ph.p_align == AC_PT_LOAD_ALIGN
+            load_count += 1u64
+        }
+    }
+    assert load_count > 0u64
+    assert ac_elf_soname(bytes, elf) == Option.Some(soname.clone())
+}
+
+test "android-arm64 cdylib: missing NDK refuses before creating a store" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        ac_write_smoke_pkg(dir, true)?
+        let env_vars: Vec<str> = [
+            "BLOOD_CC",
+            "ANDROID_NDK_HOME",
+            "ANDROID_NDK_ROOT",
+            "NDK_HOME",
+            "ANDROID_HOME",
+            "ANDROID_SDK_ROOT",
+            "HOME",
+            "LOCALAPPDATA",
+        ]
+        let saved = bp_save_env(env_vars)
+        defer { bp_restore_env(saved) }
+        for k in ["BLOOD_CC", "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+            bp_unsetenv(k)
+        }
+        let empty_home = "$dir/empty-home"
+        blood.drive_core.host_setenv("HOME", empty_home)
+        blood.drive_core.host_setenv("LOCALAPPDATA", empty_home)
+        let db = "$dir/missing-db"
+        let out_path = "$dir/libandroid_smoke.so"
+        let cmd = Command.Build {
+            entry: "android_smoke",
+            out: out_path.clone(),
+            target: "android-arm64",
+            dev: false,
+            kind: blood.drive_core.LinkKind.CDylib,
+        }
+        let rep = tgt_run(tgt_inv(db, cmd), dir)?
+        assert rep.code == 1u8
+        assert rep.text.contains(blood.drive_core.android_ndk_missing_message())
+        assert !std.sys.Fs.exists(db)?
+        assert !std.sys.Fs.exists(out_path)?
+    }
+}
+
+test "live android-arm64 cdylib: release and dev build valid 16 KiB ELF64 AArch64 shared libraries" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if blood.drive_core.env_text("BLOOD_CC") != "" || blood.drive_core.android_ndk_clang() is Option.None {
+            assert blood.drive_core.android_ndk_missing_message().contains("Android NDK")
+            return
+        }
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
+        ac_write_smoke_pkg(dir, std_mounted)?
+
+        let rel_path = "$dir/libandroid_smoke.so"
+        let dev_path = "$dir/libandroid_smoke_dev.so"
+        k2_build_expect_ok_std(
+            dir,
+            "$dir/db",
+            Command.Build {
+                entry: "android_smoke",
+                out: rel_path.clone(),
+                target: "android-arm64",
+                dev: false,
+                kind: blood.drive_core.LinkKind.CDylib,
+            },
+            mut std_lib,
+            std_id,
+        )?
+        k2_build_expect_ok_std(
+            dir,
+            "$dir/db",
+            Command.Build {
+                entry: "android_smoke",
+                out: dev_path.clone(),
+                target: "android-arm64",
+                dev: true,
+                kind: blood.drive_core.LinkKind.CDylib,
+            },
+            mut std_lib,
+            std_id,
+        )?
+
+        let rel_raw = std.sys.Fs.read(rel_path)?
+        let rel_bytes = rel_raw.view_of()
+        let .Some(rel_elf) = binfmt.parse_elf64(rel_bytes) else { assert false; return }
+        ac_assert_android_cdylib_base(rel_bytes, rel_elf, "libandroid_smoke.so")
+
+        let .Some(dyn_info) = binfmt.dynamic_info(rel_bytes, rel_elf) else { assert false; return }
+        assert dyn_info.needed.contains("libc.so")
+        assert !dyn_info.needed.contains("libpthread.so")
+        assert !dyn_info.needed.contains("librt.so")
+        assert !dyn_info.needed.contains("libm.so")
+
+        let .Some(syms) = ac_elf_dynsyms(rel_bytes, rel_elf) else { assert false; return }
+        for sym in [
+            "ANativeActivity_onCreate",
+            "JNI_OnLoad",
+            "android_smoke_add",
+            "blood_thread_enter",
+            "blood_thread_leave",
+            "blood_last_trap_code",
+            "blood_last_trap_msg",
+            "blood_cdylib_last_trap",
+        ] {
+            assert syms.exports.contains(sym)
+        }
+        // The fixed Android allowlist names this optional hook without requiring a definition.
+        assert !syms.exports.contains("JNI_OnUnload")
+        assert syms.has_errno
+        assert !syms.has_errno_location
+
+        let dev_raw = std.sys.Fs.read(dev_path)?
+        let dev_bytes = dev_raw.view_of()
+        let .Some(dev_elf) = binfmt.parse_elf64(dev_bytes) else { assert false; return }
+        ac_assert_android_cdylib_base(dev_bytes, dev_elf, "libandroid_smoke_dev.so")
+        let .Some(dev_syms) = ac_elf_dynsyms(dev_bytes, dev_elf) else { assert false; return }
+        assert dev_syms.exports.contains("ANativeActivity_onCreate")
+        assert dev_syms.exports.contains("JNI_OnLoad")
+        assert dev_syms.exports.contains("android_smoke_add")
+        assert !dev_syms.exports.contains("JNI_OnUnload")
+    }
+}

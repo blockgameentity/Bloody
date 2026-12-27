@@ -1,0 +1,419 @@
+/// Compile-time `@derive(config.Config)` implementation and typed single-value decoding for
+/// configuration snapshots.
+namespace config
+
+/// Attribute keys accepted inside `@config.Config(...)` on struct fields.
+pub struct ConfigAttrs {
+    /// Explicit dotted snapshot key (defaults to the field's own name).
+    pub key: str = "",
+    /// Optional alternate key checked first before `key` (for example `"PORT"`).
+    pub env: str = "",
+}
+
+/// Typed decoder for one raw configuration value.
+///
+/// Implementations must use [[loader_invalid_err]] (or return the same redacted [[Issue]]) so
+/// invalid raw values are never echoed in diagnostics.
+pub trait Value {
+    /// Decodes `raw`; `key` and `origin` describe where the value came from.
+    fn from_config(raw: str, key: str, origin: Origin) -> Self from {} fails { Error }
+}
+
+impl Value for str {
+    fn from_config(raw: str, _key: str, _origin: Origin) -> str fails { Error } {
+        raw.clone()
+    }
+}
+
+impl Value for bool {
+    fn from_config(raw: str, key: str, origin: Origin) -> bool fails { Error } {
+        let .Some(b) = parse_bool(raw) else {
+            fail loader_invalid_err(key, "bool", origin)
+        }
+        b
+    }
+}
+
+impl Value for u16 {
+    fn from_config(raw: str, key: str, origin: Origin) -> u16 fails { Error } {
+        let n: u64 = loader_parse_u64(raw, key, "u16", origin)?
+        if n > std.u16.MAX.to_u64() {
+            fail loader_invalid_err(key, "u16", origin)
+        }
+        n.to_u16()
+    }
+}
+
+impl Value for u64 {
+    fn from_config(raw: str, key: str, origin: Origin) -> u64 fails { Error } {
+        loader_parse_u64(raw, key, "u64", origin)?
+    }
+}
+
+impl Value for i64 {
+    fn from_config(raw: str, key: str, origin: Origin) -> i64 fails { Error } {
+        let n: i64 = try {
+            std.text.parse_i64(raw)?
+        } catch {
+            std.Malformed { .. } => fail loader_invalid_err(key, "i64", origin),
+            std.Overflow {} => fail loader_invalid_err(key, "i64", origin),
+        }
+        n
+    }
+}
+
+impl Value for std.Redacted<str> {
+    fn from_config(raw: str, _key: str, _origin: Origin) -> std.Redacted<str> fails { Error } {
+        std.Redacted.new<str>(raw.clone())
+    }
+}
+
+/// Typed configuration decoder derived via `@derive(config.Config)`.
+@deriver(
+    config.derive_config,
+    attrs: config.ConfigAttrs,
+    uses: [
+        config.Error,
+        config.Snapshot,
+        config.Value,
+        std.Option,
+        config.internal.new_err,
+        config.internal.req,
+        config.internal.opt,
+        config.internal.opt_if_present,
+        config.internal.finish_err,
+        config.internal.unwrap_req,
+        config.internal.apply_opt,
+    ],
+)
+pub trait Config {
+    /// Decodes `Self` from an immutable configuration snapshot, collecting every missing and
+    /// invalid field issue in struct declaration order into one `Error`.
+    fn from_snapshot(snapshot: Snapshot) -> Self from {} fails { Error }
+}
+
+// ── Shared comptime reflection helpers ──────────────────────────────────────────────────────
+
+priv fn dc_refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn dc_check_non_linear_ty(s: std.meta.Schema, field: str, ty: std.meta.Ty, trait_name: str) fails { std.meta.Refused } {
+    if ty.id >= s.types.len() {
+        fail dc_refuse(field, "unknown field type in `${trait_name}`")
+    }
+    match s.types[ty.id] {
+        std.meta.TyNode.Named { def, .. } => {
+            let info = std.meta.def_info(s, def)
+            match info.shape {
+                std.meta.DefShape.Struct { linear: true, .. }
+                    | std.meta.DefShape.Enum { linear: true, .. } => {
+                    fail dc_refuse(field, "`${trait_name}` does not support linear type `${info.name}`")
+                },
+                std.meta.DefShape.Service { .. }
+                    | std.meta.DefShape.Trait { .. }
+                    | std.meta.DefShape.Fn { .. } => {
+                    fail dc_refuse(field, "`${trait_name}` does not support non-value type `${info.name}`")
+                },
+                _ => (),
+            }
+        },
+        std.meta.TyNode.Str | std.meta.TyNode.Bool | std.meta.TyNode.Scalar { .. } => (),
+        _ => fail dc_refuse(field, "unsupported field type in `${trait_name}`"),
+    }
+}
+
+priv fn dc_bind_step(
+    mut b: std.meta.Builder,
+    mut steps: Vec<std.meta.Step>,
+    name: str,
+    ty: std.meta.Ty,
+    value: std.meta.Expr,
+) -> std.meta.Expr {
+    steps.push(std.meta.Step.Let { name: name.clone(), ty, value })
+    std.meta.local(mut b, name)
+}
+
+// ── `@derive(config.Config)` ───────────────────────────────────────────────────────────────
+
+@derive(Copy)
+priv enum ConfigFieldKind {
+    Scalar,
+    Opt,
+}
+
+priv struct ConfigFieldPlan {
+    priv name: str,
+    priv key: str,
+    priv env: str,
+    priv kind: ConfigFieldKind,
+    priv ty: std.meta.Ty,
+    priv inner_ty: std.meta.Ty,
+    priv has_default: bool,
+}
+
+priv fn plan_config_field(
+    s: std.meta.Schema,
+    f: std.meta.Field,
+    trait_name: str,
+) -> (ConfigFieldKind, std.meta.Ty) fails { std.meta.Refused } {
+    if f.refined is .Some(_) {
+        fail dc_refuse(f.name, "`${trait_name}` does not support refined fields")
+    }
+    match std.meta.instance_item(s, f.ty, "std.Option") {
+        .Some(inner) => {
+            if std.meta.instance_item(s, inner, "std.Option") is .Some(_) {
+                fail dc_refuse(f.name, "`${trait_name}` does not support nested `Option` on `${f.name}`")
+            }
+            dc_check_non_linear_ty(s, f.name, inner, trait_name)?
+            (.Opt, inner)
+        },
+        .None => {
+            dc_check_non_linear_ty(s, f.name, f.ty, trait_name)?
+            (.Scalar, f.ty)
+        },
+    }
+}
+
+priv fn config_decode_call(
+    mut b: std.meta.Builder,
+    snapshot: std.meta.Expr,
+    plan: ConfigFieldPlan,
+    err_local: std.meta.Expr,
+    callee: std.meta.Def,
+    ty_arg: std.meta.Ty,
+) -> std.meta.Expr {
+    let key_lit: std.meta.Expr = std.meta.str_lit(mut b, plan.key)
+    let env_lit: std.meta.Expr = std.meta.str_lit(mut b, plan.env)
+    std.meta.push_expr(
+        mut b,
+        std.meta.ExprNode.Call {
+            callee,
+            type_args: [ty_arg],
+            has_member: false,
+            member: "",
+            args: [
+                std.meta.read_arg(snapshot),
+                std.meta.read_arg(key_lit),
+                std.meta.read_arg(env_lit),
+                std.meta.inout_arg(err_local),
+            ],
+        },
+    )
+}
+
+priv fn build_config(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    std.meta.check_target_non_generic(s, "config.Config")?
+    let fields: Vec<std.meta.Field> = match info.shape {
+        std.meta.DefShape.Struct { linear: true, .. } => {
+            fail dc_refuse("", "`config.Config` cannot be derived for a linear struct")
+        },
+        std.meta.DefShape.Struct { linear: false, fields } => fields,
+        _ => fail dc_refuse("", "`config.Config` can only be derived for a non-linear struct"),
+    }
+    if std.meta.is_positional(fields.view_of()) {
+        fail dc_refuse("", "`config.Config` requires a struct with named fields")
+    }
+    let header_attrs: Vec<std.meta.AttrArg> = std.meta.def_attrs(s, s.target)
+    if header_attrs.len() != 0u64 {
+        fail dc_refuse("", "`@config.Config(...)` is only valid on struct fields, not on the struct header")
+    }
+    let error_def: std.meta.Def = std.meta.declared_use(s, "config.Error")?
+    let _ = std.meta.declared_use(s, "config.Snapshot")?
+    let _ = std.meta.declared_use(s, "config.Value")?
+    let option_def: std.meta.Def = std.meta.declared_use(s, "std.Option")?
+    let new_err_fn: std.meta.Def = std.meta.declared_use(s, "config.internal.new_err")?
+    let req_fn: std.meta.Def = std.meta.declared_use(s, "config.internal.req")?
+    let opt_fn: std.meta.Def = std.meta.declared_use(s, "config.internal.opt")?
+    let opt_if_present_fn: std.meta.Def = std.meta.declared_use(s, "config.internal.opt_if_present")?
+    let finish_err_fn: std.meta.Def = std.meta.declared_use(s, "config.internal.finish_err")?
+    let unwrap_req_fn: std.meta.Def = std.meta.declared_use(s, "config.internal.unwrap_req")?
+    let apply_opt_fn: std.meta.Def = std.meta.declared_use(s, "config.internal.apply_opt")?
+
+    let plans: Vec<ConfigFieldPlan> = Vec.with_capacity(fields.len())
+    let seen_snapshot_keys: Set<str> = Set.new<str>()
+    for f in fields {
+        for i in 0u64..f.attrs.len() {
+            let .Some(a) = f.attrs.get_view(i) else { continue }
+            if a.key != "key" && a.key != "env" {
+                fail dc_refuse(
+                    f.name,
+                    "unknown `@config.Config` attribute key `".concat(a.key).concat("`"),
+                )
+            }
+        }
+        let key: str = if std.meta.has_attr(f.attrs, "key")? {
+            let k: str = std.meta.attr_str(f.attrs, "key", "")?
+            if k.len() == 0u64 {
+                fail dc_refuse(f.name, "`@config.Config(key: ...)` must not be empty")
+            }
+            k
+        } else {
+            f.name.clone()
+        }
+        let env: str = if std.meta.has_attr(f.attrs, "env")? {
+            let e: str = std.meta.attr_str(f.attrs, "env", "")?
+            if e.len() == 0u64 {
+                fail dc_refuse(f.name, "`@config.Config(env: ...)` must not be empty")
+            }
+            e
+        } else {
+            ""
+        }
+        if !seen_snapshot_keys.insert(key.clone()) {
+            fail dc_refuse(f.name, "duplicate config key `${key}`")
+        }
+        if env.len() > 0u64 {
+            if env == key {
+                fail dc_refuse(f.name, "`@config.Config(env: ...)` must differ from `key`")
+            }
+            if !seen_snapshot_keys.insert(env.clone()) {
+                fail dc_refuse(f.name, "duplicate config env `${env}`")
+            }
+        }
+        let (kind, inner_ty) = plan_config_field(s, f, "config.Config")?
+        let has_default: bool = !(f.default is std.meta.Default.Required)
+        plans.push(ConfigFieldPlan {
+            name: f.name.clone(),
+            key,
+            env,
+            kind,
+            ty: f.ty,
+            inner_ty,
+            has_default,
+        })
+    }
+
+    let b: std.meta.Builder = std.meta.builder(s)
+    let target: std.meta.Def = s.target
+    let snap_p: std.meta.Expr = std.meta.param(mut b, 0u32)
+    let body: std.meta.Expr = if plans.len() == 0u64 {
+        std.meta.quote_record(mut b, target, [])
+    } else {
+        let steps: Vec<std.meta.Step> = []
+        let err_ty: std.meta.Ty = std.meta.named_ty(mut b, error_def)
+        let new_err_call: std.meta.Expr = std.meta.fn_call(mut b, new_err_fn, [])
+        let _ = dc_bind_step(mut b, mut steps, "config_err", err_ty, new_err_call)
+
+        // Phase 1: decode every field in declaration order, accumulating issues.
+        for i in 0u64..plans.len() {
+            let p = plans[i]
+            let err_local: std.meta.Expr = std.meta.local(mut b, "config_err")
+            let callee: std.meta.Def = if !p.has_default && p.kind is ConfigFieldKind.Scalar {
+                req_fn
+            } else if p.has_default && p.kind is ConfigFieldKind.Opt {
+                opt_if_present_fn
+            } else {
+                opt_fn
+            }
+            let ty_arg: std.meta.Ty = if p.kind is ConfigFieldKind.Scalar { p.ty } else { p.inner_ty }
+            let call: std.meta.Expr = config_decode_call(mut b, snap_p, p, err_local, callee, ty_arg)
+            let f_ty: std.meta.Ty = if !p.has_default && p.kind is ConfigFieldKind.Opt {
+                p.ty
+            } else {
+                std.meta.push_ty(mut b, std.meta.TyNode.Named { def: option_def, args: [p.ty] })
+            }
+            let _ = dc_bind_step(
+                mut b,
+                mut steps,
+                std.meta.numbered("config_f_", i),
+                f_ty,
+                call,
+            )
+        }
+
+        // Phase 2: fail once with every accumulated issue.
+        let err_move: std.meta.Expr = std.meta.local(mut b, "config_err")
+        let finish_call: std.meta.Expr = std.meta.fn_call(
+            mut b,
+            finish_err_fn,
+            [std.meta.CallArg { convention: std.meta.Convention.Move, value: err_move }],
+        )
+        let finish_prop: std.meta.Expr = std.meta.push_expr(
+            mut b,
+            std.meta.ExprNode.Propagate { value: finish_call },
+        )
+        steps.push(std.meta.Step.Do { expr: finish_prop })
+
+        // Phase 3: unwrap required scalars and construct Self with all non-default fields.
+        let inits: Vec<std.meta.FieldInit> = []
+        for i in 0u64..plans.len() {
+            let p = plans[i]
+            let f_name: str = std.meta.numbered("config_f_", i)
+            if p.has_default {
+                continue
+            }
+            if p.kind is ConfigFieldKind.Scalar {
+                let key_lit: std.meta.Expr = std.meta.str_lit(mut b, p.key)
+                let f_local: std.meta.Expr = std.meta.local(mut b, f_name)
+                let unwrap_call: std.meta.Expr = std.meta.push_expr(
+                    mut b,
+                    std.meta.ExprNode.Call {
+                        callee: unwrap_req_fn,
+                        type_args: [p.ty],
+                        has_member: false,
+                        member: "",
+                        args: [
+                            std.meta.CallArg { convention: std.meta.Convention.Move, value: f_local },
+                            std.meta.read_arg(key_lit),
+                        ],
+                    },
+                )
+                let unwrap_prop: std.meta.Expr = std.meta.push_expr(
+                    mut b,
+                    std.meta.ExprNode.Propagate { value: unwrap_call },
+                )
+                let v_loc: std.meta.Expr = dc_bind_step(
+                    mut b,
+                    mut steps,
+                    std.meta.numbered("config_v_", i),
+                    p.ty,
+                    unwrap_prop,
+                )
+                inits.push(std.meta.FieldInit { name: p.name.clone(), value: v_loc })
+            } else {
+                let f_local: std.meta.Expr = std.meta.local(mut b, f_name)
+                inits.push(std.meta.FieldInit { name: p.name.clone(), value: f_local })
+            }
+        }
+        let built: std.meta.Expr = std.meta.quote_record(mut b, target, inits)
+        let self_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.SelfType)
+        let _ = dc_bind_step(mut b, mut steps, "config_out", self_ty, built)
+
+        // Phase 4: apply present overrides for defaulted fields over their native defaults.
+        for i in 0u64..plans.len() {
+            let p = plans[i]
+            if !p.has_default { continue }
+            let out_local: std.meta.Expr = std.meta.local(mut b, "config_out")
+            let slot: std.meta.Expr = std.meta.field_expr(mut b, out_local, p.name)
+            let f_local: std.meta.Expr = std.meta.local(mut b, std.meta.numbered("config_f_", i))
+            let apply_call: std.meta.Expr = std.meta.push_expr(
+                mut b,
+                std.meta.ExprNode.Call {
+                    callee: apply_opt_fn,
+                    type_args: [p.ty],
+                    has_member: false,
+                    member: "",
+                    args: [
+                        std.meta.inout_arg(slot),
+                        std.meta.CallArg { convention: std.meta.Convention.Move, value: f_local },
+                    ],
+                },
+            )
+            steps.push(std.meta.Step.Do { expr: apply_call })
+        }
+        let out_tail: std.meta.Expr = std.meta.local(mut b, "config_out")
+        std.meta.seq(mut b, steps, out_tail)
+    }
+    std.meta.emit(
+        b,
+        [std.meta.ImplFn { name: "from_snapshot", overflow: .Default, body }],
+    )
+}
+
+/// Compile-time deriver for `@derive(config.Config)`.
+@budget(max_steps: 4000000)
+pub fn derive_config(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    build_config(s)?
+}

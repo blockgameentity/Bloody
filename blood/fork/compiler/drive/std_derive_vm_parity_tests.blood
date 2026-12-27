@@ -1,0 +1,1821 @@
+/// K2 VM-compiled `std` deriver parity guard (`docs/design/eval.md` §3).
+///
+/// Stages the repository's real `std/` tree in a scratch workspace, compiles 16 real `std`
+/// deriver traits (`DerivePlan.Emit` and multi-item `DerivePlan.Items`) through
+/// `QuerySession.inspect` (`stage_expand` with `RowNames.None`), decodes each
+/// `DeriverProgram.wire` BIR module, and asserts:
+///   1. Every compiled `std` deriver carries linker-stamped `STD_META_SCHEMA_NAME` and
+///      `STD_META_PLAN_NAME` matching its entry parameter 0 and return type.
+///   2. Executing the compiled BIR in the VM (`blood.eval.derive_sealed_items`) matches
+///      host-compiled `derive_*` byte-for-byte (`bytes` and `names`) on accepted synthetic
+///      `Sealed` schemas and matches `Refused { field, reason }` verbatim (with pinned
+///      `field`) on refused ones. Each fixture declares whether it must emit or refuse. For `FromName` and
+///      `Variants` (whose `quote` blocks capture `std.Option`), the test checks
+///      `batch.reached == [slot_lineage_handle(std.Option)]`; `sdv_remap_plan` remaps all `Def`-bearing
+///      nodes with `base_len <= id < EMITTED_DEF_BIT` before calling `derive_finish_items`. Host-direct
+///      quote ids live in `[QUOTE_DEF_HOST_BIT, EMITTED_DEF_BIT)` and key strictly by `d.id`. `cli.Value`
+///      and `cli.Command` similarly pin their expected `std` `slot_lineage_handle` lists independently
+///      and use `sdv_remap_plan_pair` on a `+1`-shifted schema (`sdv_shift_schema`): walking both plans
+///      in lockstep tells a quoted host `QuoteDef` ref id apart from a `Schema.defs` slot even when
+///      `ref_id < s.defs.len()`.
+///   3. Because `deriver_build_wire` always stubs `std.meta.*` host callees for the BIR VM,
+///      every one of the 16 compiled modules carries host stubs (`module_has_host_stubs`).
+/// The remaining `std.Json` deriver, blocked by b1770: `std/meta/json.blood:723` (`json_fast_record`)
+/// (30 `let`s + 12 `quote`s) overflows `PoolTasks`'s 8 MB `WORKER_STACK_BYTES` in recursive
+/// `blood.check.flow_let` under the unoptimized Direct backend (`--engine native`); `bind.Pack`,
+/// `cli.Value`, `cli.Command`, and `std.SoA` all inspect clean.
+namespace blood.drive;
+
+priv struct SdvItem {
+    out_kind: blood.OutKind,
+    name: str,
+    bytes: Vec<u8>,
+    names: Vec<u8>,
+}
+
+priv enum SdvOutcome {
+    Ok { items: Vec<SdvItem>, reached: Vec<blood.Hash> },
+    Refused { field: str, reason: str },
+}
+
+priv fn sdv_world() -> blood.eval.World {
+    blood.eval.World {
+        defs: Map.new<blood.Hash, blood.Def>(),
+        names: blood.Names {
+            bindings: Map.new<str, blood.Hash>(),
+            by_hash: Map.new<blood.Hash, Vec<str>>(),
+            prelude: Map.new<str, str>(),
+        },
+        docs: Map.new<blood.Hash, str>(),
+        blobs: Map.new<blood.Hash, Vec<u8>>(),
+    }
+}
+
+priv fn sdv_trait_def(
+    outputs: Vec<blood.DeriveOutSpec>,
+    refs: Vec<blood.DefRef>,
+    slots: Vec<blood.Slot>,
+) -> blood.Def {
+    let origin: [u8; 16] = [0; 16]
+    let d = blood.codec.empty_def()
+    d.refs = refs.clone()
+    d.slots = slots.clone()
+    d.kind = blood.DefKind.Trait {
+        origin,
+        type_params: [],
+        ops: [],
+        deriver_fn: Option<std.meta.Def>.None,
+        attrs: Option<std.meta.Def>.None,
+        uses: [],
+        outputs: outputs.clone(),
+        forward_derives: [],
+    }
+    d
+}
+
+priv fn sdv_world_with(
+    s: blood.eval.Sealed,
+    rows: Vec<Option<blood.Hash>>,
+    trait_def: blood.Def,
+) -> blood.eval.World {
+    let w = sdv_world()
+    for row in rows {
+        match row {
+            Option.Some { value: h } => { w.defs.insert(h, blood.codec.empty_def()) },
+            Option.None => (),
+        }
+    }
+    for i in 0u64..s.defs.len() {
+        let h = s.defs[i]
+        if i < s.schema.defs.len() && s.schema.defs[i].shape is std.meta.DefShape.Trait { .. } {
+            w.defs.insert(h, sdv_trait_def([], [], []))
+        } else {
+            w.defs.insert(h, blood.codec.empty_def())
+        }
+    }
+    w.defs.insert(s.target, blood.codec.empty_def())
+    w.defs.insert(s.trait_, trait_def.clone())
+    w
+}
+
+priv fn sdv_with_trait_fns(s: blood.eval.Sealed, def_id: u64, sigs: Vec<std.meta.FnSig>) -> blood.eval.Sealed {
+    let ns = s.clone()
+    ns.schema.defs[def_id].shape = std.meta.DefShape.Trait { fns: sigs.clone() }
+    ns
+}
+
+priv fn sdv_hash(seed: u64) -> blood.Hash {
+    blood.Hash { a: 9400u64 + seed, b: 19u64, c: 37u64, d: seed }
+}
+
+priv fn sdv_field(name: str, ty_id: u64) -> std.meta.Field {
+    std.meta.Field {
+        name: name.clone(),
+        ty: std.meta.Ty { id: ty_id },
+        born: name.clone(),
+        attrs: [],
+        refined: Option.None,
+    }
+}
+
+priv fn sdv_variant(name: str, fields: Vec<std.meta.Field>) -> std.meta.Variant {
+    std.meta.Variant { name: name.clone(), fields: fields.clone(), attrs: [] }
+}
+
+priv fn sdv_named_variant(name: str, text: str) -> std.meta.Variant {
+    std.meta.Variant {
+        name: name.clone(),
+        fields: [],
+        attrs: [std.meta.AttrArg { key: "text", value: std.meta.AttrValue.Str { value: text.clone() } }],
+    }
+}
+
+priv fn sdv_bool_attr(key: str, value: bool) -> std.meta.AttrArg {
+    std.meta.AttrArg { key: key.clone(), value: std.meta.AttrValue.Bool { value } }
+}
+
+priv fn sdv_def(name: str, path: str, shape: std.meta.DefShape) -> std.meta.DefInfo {
+    std.meta.DefInfo {
+        name: name.clone(),
+        has_origin: true,
+        shape: shape.clone(),
+        path: path.clone(),
+        generic_path: "",
+        type_args: [],
+    }
+}
+
+priv fn sdv_param(name: str, ty_id: u64, convention: std.meta.Convention) -> std.meta.ParamSig {
+    std.meta.ParamSig {
+        name: name.clone(),
+        ty: std.meta.Ty { id: ty_id },
+        convention,
+        attrs: [],
+        refined: Option.None,
+    }
+}
+
+priv fn sdv_sig(name: str, params: Vec<std.meta.ParamSig>, ret_id: u64) -> std.meta.FnSig {
+    std.meta.FnSig {
+        name: name.clone(),
+        params: params.clone(),
+        return_type: std.meta.Ty { id: ret_id },
+        fails: [],
+        needs: [],
+    }
+}
+
+priv fn sdv_sig_fails(name: str, params: Vec<std.meta.ParamSig>, ret_id: u64, fails: Vec<u64>) -> std.meta.FnSig {
+    let fds: Vec<std.meta.Def> = [std.meta.Def { id } for id in fails]
+    std.meta.FnSig {
+        name: name.clone(),
+        params: params.clone(),
+        return_type: std.meta.Ty { id: ret_id },
+        fails: fds,
+        needs: [],
+    }
+}
+
+priv fn sdv_seal(
+    target_name: str,
+    target_shape: std.meta.DefShape,
+    trait_name: str,
+    trait_path: str,
+    sigs: Vec<std.meta.FnSig>,
+    types: Vec<std.meta.TyNode>,
+    impl_ids: Vec<u64>,
+    use_paths: Vec<str>,
+    extra_defs: Vec<(str, str, std.meta.DefShape)>,
+) -> blood.eval.Sealed {
+    let target_h = sdv_hash(1u64)
+    let trait_h = sdv_hash(2u64)
+    let deriver_h = sdv_hash(3u64)
+    let defs: Vec<std.meta.DefInfo> = [
+        sdv_def(target_name, "parity.${target_name}", target_shape),
+        sdv_def(trait_name, trait_path, std.meta.DefShape.Trait { fns: sigs.clone() }),
+    ]
+    let hashes: Vec<blood.Hash> = [target_h, trait_h]
+    let next_seed: u64 = 10u64
+    let uses: Vec<std.meta.Def> = []
+    for p in use_paths {
+        let id = defs.len()
+        defs.push(sdv_def(p, p, std.meta.DefShape.Other))
+        hashes.push(sdv_hash(next_seed))
+        next_seed += 1u64
+        uses.push(std.meta.Def { id })
+    }
+    for (nm, path, shape) in extra_defs {
+        defs.push(sdv_def(nm, path, shape))
+        hashes.push(sdv_hash(next_seed))
+        next_seed += 1u64
+    }
+    let implemented: Vec<std.meta.Ty> = [std.meta.Ty { id } for id in impl_ids]
+    let schema = std.meta.Schema {
+        target: std.meta.Def { id: 0u64 },
+        trait_def: std.meta.Def { id: 1u64 },
+        defs,
+        types: types.clone(),
+        implemented,
+        uses,
+    }
+    blood.eval.Sealed {
+        schema,
+        defs: hashes,
+        target: target_h,
+        trait_: trait_h,
+        deriver: deriver_h,
+        on_fn: false,
+        label: Option.Some("${trait_name}_for_${target_name}"),
+    }
+}
+
+priv struct SdvRemap {
+    map: Map<u64, u64>,
+    base: u64,
+    recording: bool = false,
+    recorded: Vec<std.meta.Def> = [],
+    use_shifted: bool = false,
+    shifted: Vec<std.meta.Def> = [],
+    cursor: u64 = 0u64,
+}
+
+priv fn sdv_remap_def(mut r: SdvRemap, d: std.meta.Def) -> std.meta.Def {
+    if r.recording {
+        r.recorded.push(d)
+        return d
+    }
+    if r.use_shifted {
+        assert r.cursor < r.shifted.len()
+        let db = r.shifted[r.cursor]
+        r.cursor += 1u64
+        if d.id >= std.meta.EMITTED_DEF_BIT {
+            assert db.id == d.id
+            return d
+        }
+        if d.id < compiler.QUOTE_DEF_HOST_BIT && db.id == d.id + 1u64 { return d }
+        assert db.id == d.id
+    } else if d.id < r.base || d.id >= std.meta.EMITTED_DEF_BIT {
+        return d
+    }
+    // Host-direct `QuoteDef` IDs live in `[QUOTE_DEF_HOST_BIT, EMITTED_DEF_BIT)` (62-bit keyed
+    // BLAKE3 digest per lineage; birthday bound ~2^31) and are consistent across units, so key
+    // them strictly by `d.id`.
+    if r.map.get_cloned(d.id) is Option.Some { value: id } {
+        return std.meta.Def { id }
+    }
+    let fresh: u64 = r.base + r.map.len()
+    r.map.insert(d.id, fresh)
+    std.meta.Def { id: fresh }
+}
+
+priv fn sdv_remap_defs(defs: Vec<std.meta.Def>, mut r: SdvRemap) -> Vec<std.meta.Def> {
+    let out = Vec.with_capacity<std.meta.Def>(defs.len())
+    for d in defs { out.push(sdv_remap_def(mut r, d)) }
+    out
+}
+
+priv fn sdv_remap_closure(c: std.meta.Closure, mut r: SdvRemap) -> std.meta.Closure {
+    std.meta.Closure {
+        params: c.params.clone(),
+        ret: c.ret,
+        fails: sdv_remap_defs(c.fails.clone(), mut r),
+        body: c.body,
+        spelling: c.spelling,
+    }
+}
+
+priv fn sdv_remap_quote(q: std.meta.Quote, mut r: SdvRemap) -> std.meta.Quote {
+    std.meta.Quote {
+        builder: q.builder.clone(),
+        builders: sdv_remap_defs(q.builders.clone(), mut r),
+        tree: q.tree.clone(),
+    }
+}
+
+priv fn sdv_remap_exprs(exprs: Vec<std.meta.ExprNode>, mut r: SdvRemap) -> Vec<std.meta.ExprNode> {
+    let out = Vec.with_capacity<std.meta.ExprNode>(exprs.len())
+    for e in exprs {
+        let node: std.meta.ExprNode = match e {
+            std.meta.ExprNode.Def { target, type_args } => std.meta.ExprNode.Def {
+                target: sdv_remap_def(mut r, target),
+                type_args: type_args.clone(),
+            },
+            std.meta.ExprNode.Call { callee, type_args, has_member, member, args } => std.meta.ExprNode.Call {
+                callee: if has_member && blood.builtin_copy_member(member) { callee } else { sdv_remap_def(mut r, callee) },
+                type_args: type_args.clone(),
+                has_member,
+                member: member.clone(),
+                args: args.clone(),
+            },
+            std.meta.ExprNode.StructInit { ty, type_args, fields } => std.meta.ExprNode.StructInit {
+                ty: sdv_remap_def(mut r, ty),
+                type_args: type_args.clone(),
+                fields: fields.clone(),
+            },
+            std.meta.ExprNode.EnumInit { ty, type_args, variant, fields } => std.meta.ExprNode.EnumInit {
+                ty: sdv_remap_def(mut r, ty),
+                type_args: type_args.clone(),
+                variant: variant.clone(),
+                fields: fields.clone(),
+            },
+            std.meta.ExprNode.StructUpdate { ty, type_args, fields, base } => std.meta.ExprNode.StructUpdate {
+                ty: sdv_remap_def(mut r, ty),
+                type_args: type_args.clone(),
+                fields: fields.clone(),
+                base,
+            },
+            std.meta.ExprNode.Provide { services, body } => {
+                let ns = Vec.with_capacity<std.meta.Def>(services.len())
+                for d in services { ns.push(sdv_remap_def(mut r, d)) }
+                std.meta.ExprNode.Provide { services: ns, body }
+            },
+            std.meta.ExprNode.ProvideItems { items, body } => {
+                let ni = Vec.with_capacity<std.meta.ProvideItem>(items.len())
+                for it in items {
+                    match it {
+                        std.meta.ProvideItem.Service { service, layer } => ni.push(std.meta.ProvideItem.Service {
+                            service: sdv_remap_def(mut r, service),
+                            layer,
+                        }),
+                        _ => ni.push(it),
+                    }
+                }
+                std.meta.ExprNode.ProvideItems { items: ni, body }
+            },
+            std.meta.ExprNode.Assert { service, cond } => std.meta.ExprNode.Assert {
+                service: sdv_remap_def(mut r, service),
+                cond,
+            },
+            std.meta.ExprNode.Closure { closure } => std.meta.ExprNode.Closure {
+                closure: sdv_remap_closure(closure, mut r),
+            },
+            std.meta.ExprNode.Quote { quote } => std.meta.ExprNode.Quote {
+                quote: sdv_remap_quote(quote, mut r),
+            },
+            std.meta.ExprNode.WithTimeout { duration_ty, timeout_ty, wait_fn, duration, body } => std.meta.ExprNode.WithTimeout {
+                duration_ty: sdv_remap_def(mut r, duration_ty),
+                timeout_ty: sdv_remap_def(mut r, timeout_ty),
+                wait_fn: sdv_remap_def(mut r, wait_fn),
+                duration,
+                body,
+            },
+            _ => e.clone(),
+        }
+        out.push(node)
+    }
+    out
+}
+
+priv fn sdv_remap_pats(pats: Vec<std.meta.PatNode>, mut r: SdvRemap) -> Vec<std.meta.PatNode> {
+    let out = Vec.with_capacity<std.meta.PatNode>(pats.len())
+    for p in pats {
+        let node: std.meta.PatNode = match p {
+            std.meta.PatNode.Variant { ty, variant, fields } => std.meta.PatNode.Variant {
+                ty: sdv_remap_def(mut r, ty),
+                variant: variant.clone(),
+                fields: fields.clone(),
+            },
+            std.meta.PatNode.Struct { ty, fields } => std.meta.PatNode.Struct {
+                ty: sdv_remap_def(mut r, ty),
+                fields: fields.clone(),
+            },
+            std.meta.PatNode.Const { ty, name } => std.meta.PatNode.Const {
+                ty: sdv_remap_def(mut r, ty),
+                name: name.clone(),
+            },
+            _ => p.clone(),
+        }
+        out.push(node)
+    }
+    out
+}
+
+priv fn sdv_remap_types(types: Vec<std.meta.TyNode>, mut r: SdvRemap) -> Vec<std.meta.TyNode> {
+    let out = Vec.with_capacity<std.meta.TyNode>(types.len())
+    for t in types {
+        let node: std.meta.TyNode = match t {
+            std.meta.TyNode.Named { def, args } => std.meta.TyNode.Named {
+                def: sdv_remap_def(mut r, def),
+                args: args.clone(),
+            },
+            std.meta.TyNode.Variant { target, variant } => std.meta.TyNode.Variant {
+                target: sdv_remap_def(mut r, target),
+                variant: variant.clone(),
+            },
+            std.meta.TyNode.Any { target } => std.meta.TyNode.Any {
+                target: sdv_remap_def(mut r, target),
+            },
+            _ => t.clone(),
+        }
+        out.push(node)
+    }
+    out
+}
+
+priv fn sdv_remap_refined(rf: std.meta.Refined, mut r: SdvRemap) -> std.meta.Refined {
+    std.meta.Refined {
+        base: rf.base,
+        name: rf.name.clone(),
+        rule: rf.rule.clone(),
+        holds: sdv_remap_def(mut r, rf.holds),
+    }
+}
+
+priv fn sdv_remap_refined_opt(o: Option<std.meta.Refined>, mut r: SdvRemap) -> Option<std.meta.Refined> {
+    match o {
+        Option.Some { value: rf } => Option.Some { value: sdv_remap_refined(rf, mut r) },
+        Option.None => Option<std.meta.Refined>.None,
+    }
+}
+
+priv fn sdv_remap_attr_arg(a: std.meta.AttrArg, mut r: SdvRemap) -> std.meta.AttrArg {
+    let value: std.meta.AttrValue = match a.value.clone() {
+        std.meta.AttrValue.Fn { def } => std.meta.AttrValue.Fn { def: sdv_remap_def(mut r, def) },
+        other => other,
+    }
+    std.meta.AttrArg { key: a.key.clone(), value }
+}
+
+priv fn sdv_remap_attrs(attrs: Vec<std.meta.AttrArg>, mut r: SdvRemap) -> Vec<std.meta.AttrArg> {
+    let out = Vec.with_capacity<std.meta.AttrArg>(attrs.len())
+    for a in attrs { out.push(sdv_remap_attr_arg(a, mut r)) }
+    out
+}
+
+priv fn sdv_remap_attr(a: std.meta.Attr, mut r: SdvRemap) -> std.meta.Attr {
+    std.meta.Attr {
+        by: sdv_remap_def(mut r, a.by),
+        args: sdv_remap_attrs(a.args.clone(), mut r),
+    }
+}
+
+priv fn sdv_remap_param(p: std.meta.ParamSig, mut r: SdvRemap) -> std.meta.ParamSig {
+    std.meta.ParamSig {
+        name: p.name.clone(),
+        ty: p.ty,
+        convention: p.convention,
+        attrs: sdv_remap_attrs(p.attrs.clone(), mut r),
+        refined: sdv_remap_refined_opt(p.refined.clone(), mut r),
+    }
+}
+
+priv fn sdv_remap_params(params: Vec<std.meta.ParamSig>, mut r: SdvRemap) -> Vec<std.meta.ParamSig> {
+    let out = Vec.with_capacity<std.meta.ParamSig>(params.len())
+    for p in params { out.push(sdv_remap_param(p, mut r)) }
+    out
+}
+
+priv fn sdv_remap_field(f: std.meta.Field, mut r: SdvRemap) -> std.meta.Field {
+    std.meta.Field {
+        name: f.name.clone(),
+        ty: f.ty,
+        born: f.born.clone(),
+        attrs: sdv_remap_attrs(f.attrs.clone(), mut r),
+        refined: sdv_remap_refined_opt(f.refined.clone(), mut r),
+        default: f.default.clone(),
+        doc: f.doc.clone(),
+        private: f.private,
+    }
+}
+
+priv fn sdv_remap_variant(v: std.meta.Variant, mut r: SdvRemap) -> std.meta.Variant {
+    let nf = Vec.with_capacity<std.meta.Field>(v.fields.len())
+    for f in v.fields { nf.push(sdv_remap_field(f, mut r)) }
+    std.meta.Variant {
+        name: v.name.clone(),
+        fields: nf,
+        attrs: sdv_remap_attrs(v.attrs.clone(), mut r),
+        doc: v.doc.clone(),
+        positional: v.positional,
+        private: v.private,
+    }
+}
+
+priv fn sdv_remap_struct_field(f: std.meta.StructField, mut r: SdvRemap) -> std.meta.StructField {
+    let na = Vec.with_capacity<std.meta.Attr>(f.attrs.len())
+    for a in f.attrs { na.push(sdv_remap_attr(a, mut r)) }
+    std.meta.StructField {
+        name: f.name.clone(),
+        ty: f.ty,
+        attrs: na,
+        private: f.private,
+        default: f.default,
+        source_field: f.source_field.clone(),
+    }
+}
+
+priv fn sdv_remap_forward(f: std.meta.ForwardAttr, mut r: SdvRemap) -> std.meta.ForwardAttr {
+    std.meta.ForwardAttr {
+        owner: sdv_remap_def(mut r, f.owner),
+        keep: f.keep.clone(),
+        refuse: f.refuse.clone(),
+    }
+}
+
+priv fn sdv_remap_items(items: Vec<std.meta.Item>, mut r: SdvRemap) -> Vec<std.meta.Item> {
+    let out = Vec.with_capacity<std.meta.Item>(items.len())
+    for item in items {
+        match item {
+            std.meta.Item.Layer { name, params, needs, ops, target } => {
+                let ntarget: Option<std.meta.Def> = match target {
+                    Option.Some { value: d } => Option.Some { value: sdv_remap_def(mut r, d) },
+                    Option.None => Option<std.meta.Def>.None,
+                }
+                out.push(std.meta.Item.Layer {
+                    name: name.clone(),
+                    params: sdv_remap_params(params, mut r),
+                    needs: needs.clone(),
+                    ops: ops.clone(),
+                    target: ntarget,
+                })
+            },
+            std.meta.Item.Fn { name, params, return_type, needs, overflow, body } => {
+                out.push(std.meta.Item.Fn {
+                    name: name.clone(),
+                    params: sdv_remap_params(params, mut r),
+                    return_type,
+                    needs: needs.clone(),
+                    overflow,
+                    body,
+                })
+            },
+            std.meta.Item.Type { name, linear, variants } => {
+                let nv = Vec.with_capacity<std.meta.Variant>(variants.len())
+                for v in variants { nv.push(sdv_remap_variant(v, mut r)) }
+                out.push(std.meta.Item.Type { name: name.clone(), linear, variants: nv })
+            },
+            std.meta.Item.Struct { name, linear, inherit_copy, fields, attrs, forward_attrs } => {
+                let nf = Vec.with_capacity<std.meta.StructField>(fields.len())
+                for f in fields { nf.push(sdv_remap_struct_field(f, mut r)) }
+                let na = Vec.with_capacity<std.meta.Attr>(attrs.len())
+                for a in attrs { na.push(sdv_remap_attr(a, mut r)) }
+                let nfwd = Vec.with_capacity<std.meta.ForwardAttr>(forward_attrs.len())
+                for fw in forward_attrs { nfwd.push(sdv_remap_forward(fw, mut r)) }
+                out.push(std.meta.Item.Struct {
+                    name: name.clone(),
+                    linear,
+                    inherit_copy,
+                    fields: nf,
+                    attrs: na,
+                    forward_attrs: nfwd,
+                })
+            },
+            std.meta.Item.Impl { trait_def, self_type, fns } => {
+                out.push(std.meta.Item.Impl {
+                    trait_def: sdv_remap_def(mut r, trait_def),
+                    self_type,
+                    fns: fns.clone(),
+                })
+            },
+            std.meta.Item.Const { name, ty, value } => {
+                out.push(std.meta.Item.Const { name: name.clone(), ty, value })
+            },
+        }
+    }
+    out
+}
+
+priv fn sdv_remap_plan_in(plan: std.meta.DerivePlan, mut r: SdvRemap) -> std.meta.DerivePlan {
+    match plan {
+        std.meta.DerivePlan.Refuse { field, reason } => std.meta.DerivePlan.Refuse {
+            field: field.clone(),
+            reason: reason.clone(),
+        },
+        std.meta.DerivePlan.Emit { types, pats, exprs, fns } => {
+            let ne = sdv_remap_exprs(exprs, mut r)
+            let np = sdv_remap_pats(pats, mut r)
+            let nt = sdv_remap_types(types, mut r)
+            std.meta.DerivePlan.Emit { types: nt, pats: np, exprs: ne, fns: fns.clone() }
+        },
+        std.meta.DerivePlan.Define { types, pats, exprs, params, return_type, overflow, body } => {
+            let ne = sdv_remap_exprs(exprs, mut r)
+            let np = sdv_remap_pats(pats, mut r)
+            let nt = sdv_remap_types(types, mut r)
+            let npar = sdv_remap_params(params, mut r)
+            std.meta.DerivePlan.Define {
+                types: nt,
+                pats: np,
+                exprs: ne,
+                params: npar,
+                return_type,
+                overflow,
+                body,
+            }
+        },
+        std.meta.DerivePlan.Items { types, pats, exprs, items } => {
+            let ne = sdv_remap_exprs(exprs, mut r)
+            let np = sdv_remap_pats(pats, mut r)
+            let nt = sdv_remap_types(types, mut r)
+            let ni = sdv_remap_items(items, mut r)
+            std.meta.DerivePlan.Items { types: nt, pats: np, exprs: ne, items: ni }
+        },
+    }
+}
+
+priv fn sdv_remap_plan(plan: std.meta.DerivePlan, base_len: u64) -> (std.meta.DerivePlan, Map<u64, u64>) {
+    let r = SdvRemap { map: Map.new<u64, u64>(), base: base_len }
+    let adj = sdv_remap_plan_in(plan, mut r)
+    let SdvRemap { map, .. } = move r
+    (adj, map)
+}
+
+priv fn sdv_remap_plan_pair(
+    plan_a: std.meta.DerivePlan,
+    plan_b: std.meta.DerivePlan,
+    base_len: u64,
+) -> (std.meta.DerivePlan, Map<u64, u64>) {
+    let rec = SdvRemap { map: Map.new<u64, u64>(), base: base_len, recording: true }
+    let _ = sdv_remap_plan_in(plan_b, mut rec)
+    let SdvRemap { recorded, .. } = move rec
+    let r = SdvRemap {
+        map: Map.new<u64, u64>(),
+        base: base_len,
+        use_shifted: true,
+        shifted: recorded,
+    }
+    let adj = sdv_remap_plan_in(plan_a, mut r)
+    assert r.cursor == r.shifted.len()
+    let SdvRemap { map, .. } = move r
+    (adj, map)
+}
+
+priv fn sdv_shift_def(d: std.meta.Def) -> std.meta.Def {
+    std.meta.Def { id: d.id + 1u64 }
+}
+
+priv fn sdv_shift_attr_arg(a: std.meta.AttrArg) -> std.meta.AttrArg {
+    let value: std.meta.AttrValue = match a.value.clone() {
+        std.meta.AttrValue.Fn { def } => std.meta.AttrValue.Fn { def: sdv_shift_def(def) },
+        other => other,
+    }
+    std.meta.AttrArg { key: a.key.clone(), value }
+}
+
+priv fn sdv_shift_attrs(attrs: Vec<std.meta.AttrArg>) -> Vec<std.meta.AttrArg> {
+    let out = Vec.with_capacity<std.meta.AttrArg>(attrs.len())
+    for a in attrs { out.push(sdv_shift_attr_arg(a)) }
+    out
+}
+
+priv fn sdv_shift_refined(rf: std.meta.Refined) -> std.meta.Refined {
+    std.meta.Refined {
+        base: rf.base,
+        name: rf.name.clone(),
+        rule: rf.rule.clone(),
+        holds: sdv_shift_def(rf.holds),
+    }
+}
+
+priv fn sdv_shift_refined_opt(o: Option<std.meta.Refined>) -> Option<std.meta.Refined> {
+    match o {
+        Option.Some { value: rf } => Option.Some { value: sdv_shift_refined(rf) },
+        Option.None => Option<std.meta.Refined>.None,
+    }
+}
+
+priv fn sdv_shift_attr(a: std.meta.Attr) -> std.meta.Attr {
+    std.meta.Attr {
+        by: sdv_shift_def(a.by),
+        args: sdv_shift_attrs(a.args),
+    }
+}
+
+priv fn sdv_shift_attr_list(attrs: Vec<std.meta.Attr>) -> Vec<std.meta.Attr> {
+    let out = Vec.with_capacity<std.meta.Attr>(attrs.len())
+    for a in attrs { out.push(sdv_shift_attr(a)) }
+    out
+}
+
+priv fn sdv_shift_param(p: std.meta.ParamSig) -> std.meta.ParamSig {
+    std.meta.ParamSig {
+        name: p.name.clone(),
+        ty: p.ty,
+        convention: p.convention,
+        attrs: sdv_shift_attrs(p.attrs),
+        refined: sdv_shift_refined_opt(p.refined),
+    }
+}
+
+priv fn sdv_shift_params(params: Vec<std.meta.ParamSig>) -> Vec<std.meta.ParamSig> {
+    let out = Vec.with_capacity<std.meta.ParamSig>(params.len())
+    for p in params { out.push(sdv_shift_param(p)) }
+    out
+}
+
+priv fn sdv_shift_field(f: std.meta.Field) -> std.meta.Field {
+    std.meta.Field {
+        name: f.name.clone(),
+        ty: f.ty,
+        born: f.born.clone(),
+        attrs: sdv_shift_attrs(f.attrs),
+        refined: sdv_shift_refined_opt(f.refined),
+        default: f.default.clone(),
+        doc: f.doc.clone(),
+        private: f.private,
+    }
+}
+
+priv fn sdv_shift_variant(v: std.meta.Variant) -> std.meta.Variant {
+    let nf = Vec.with_capacity<std.meta.Field>(v.fields.len())
+    for f in v.fields { nf.push(sdv_shift_field(f)) }
+    std.meta.Variant {
+        name: v.name.clone(),
+        fields: nf,
+        attrs: sdv_shift_attrs(v.attrs),
+        doc: v.doc.clone(),
+        positional: v.positional,
+        private: v.private,
+    }
+}
+
+priv fn sdv_shift_fn_sig(sig: std.meta.FnSig) -> std.meta.FnSig {
+    let nf = Vec.with_capacity<std.meta.Def>(sig.fails.len())
+    for d in sig.fails { nf.push(sdv_shift_def(d)) }
+    let nn = Vec.with_capacity<std.meta.Def>(sig.needs.len())
+    for d in sig.needs { nn.push(sdv_shift_def(d)) }
+    std.meta.FnSig {
+        name: sig.name.clone(),
+        params: sdv_shift_params(sig.params),
+        return_type: sig.return_type,
+        fails: nf,
+        needs: nn,
+        export_name: sig.export_name.clone(),
+    }
+}
+
+priv fn sdv_shift_op_sig(o: std.meta.OpSig) -> std.meta.OpSig {
+    std.meta.OpSig {
+        sig: sdv_shift_fn_sig(o.sig),
+        suspends: o.suspends,
+        attrs: sdv_shift_attr_list(o.attrs),
+        doc: o.doc.clone(),
+        symbol: o.symbol.clone(),
+        variadic_from: o.variadic_from,
+        ptr_params: o.ptr_params.clone(),
+    }
+}
+
+priv fn sdv_shift_mount(m: std.meta.Mount) -> std.meta.Mount {
+    std.meta.Mount {
+        name: m.name.clone(),
+        service: sdv_shift_def(m.service),
+        attrs: sdv_shift_attr_list(m.attrs),
+    }
+}
+
+priv fn sdv_shift_shape(shape: std.meta.DefShape) -> std.meta.DefShape {
+    match shape {
+        std.meta.DefShape.Struct { linear, fields } => {
+            let nf = Vec.with_capacity<std.meta.Field>(fields.len())
+            for f in fields { nf.push(sdv_shift_field(f)) }
+            std.meta.DefShape.Struct { linear, fields: nf }
+        },
+        std.meta.DefShape.Enum { linear, variants } => {
+            let nv = Vec.with_capacity<std.meta.Variant>(variants.len())
+            for v in variants { nv.push(sdv_shift_variant(v)) }
+            std.meta.DefShape.Enum { linear, variants: nv }
+        },
+        std.meta.DefShape.Trait { fns } => {
+            let nf = Vec.with_capacity<std.meta.FnSig>(fns.len())
+            for s in fns { nf.push(sdv_shift_fn_sig(s)) }
+            std.meta.DefShape.Trait { fns: nf }
+        },
+        std.meta.DefShape.Fn { sig, doc } => std.meta.DefShape.Fn {
+            sig: sdv_shift_fn_sig(sig),
+            doc: doc.clone(),
+        },
+        std.meta.DefShape.Service { ops, mounts, attrs, doc } => {
+            let no = Vec.with_capacity<std.meta.OpSig>(ops.len())
+            for o in ops { no.push(sdv_shift_op_sig(o)) }
+            let nm = Vec.with_capacity<std.meta.Mount>(mounts.len())
+            for m in mounts { nm.push(sdv_shift_mount(m)) }
+            std.meta.DefShape.Service {
+                ops: no,
+                mounts: nm,
+                attrs: sdv_shift_attr_list(attrs),
+                doc: doc.clone(),
+            }
+        },
+        std.meta.DefShape.Refined { refined } => std.meta.DefShape.Refined {
+            refined: sdv_shift_refined(refined),
+        },
+        std.meta.DefShape.Other => std.meta.DefShape.Other,
+    }
+}
+
+priv fn sdv_shift_def_info(d: std.meta.DefInfo) -> std.meta.DefInfo {
+    std.meta.DefInfo {
+        name: d.name.clone(),
+        has_origin: d.has_origin,
+        shape: sdv_shift_shape(d.shape),
+        path: d.path.clone(),
+        generic_path: d.generic_path.clone(),
+        type_args: d.type_args.clone(),
+        doc: d.doc.clone(),
+    }
+}
+
+priv fn sdv_shift_ty_node(t: std.meta.TyNode) -> std.meta.TyNode {
+    match t {
+        std.meta.TyNode.Named { def, args } => std.meta.TyNode.Named {
+            def: sdv_shift_def(def),
+            args: args.clone(),
+        },
+        std.meta.TyNode.Variant { target, variant } => std.meta.TyNode.Variant {
+            target: sdv_shift_def(target),
+            variant: variant.clone(),
+        },
+        std.meta.TyNode.Any { target } => std.meta.TyNode.Any { target: sdv_shift_def(target) },
+        _ => t.clone(),
+    }
+}
+
+priv fn sdv_shift_schema(s: std.meta.Schema) -> std.meta.Schema {
+    let defs = Vec.with_capacity<std.meta.DefInfo>(s.defs.len() + 1u64)
+    defs.push(sdv_def("_shift", "_shift", std.meta.DefShape.Other))
+    for d in s.defs { defs.push(sdv_shift_def_info(d)) }
+    let layouts = Vec.with_capacity<std.meta.Layout>(s.layouts.len() + 1u64)
+    if s.layouts.len() > 0u64 {
+        layouts.push(std.meta.Layout { repr: std.meta.Repr.Default, align: 0u32, fields: [] })
+        for l in s.layouts { layouts.push(l.clone()) }
+    }
+    let def_attrs = Vec.with_capacity<Vec<std.meta.AttrArg>>(s.def_attrs.len() + 1u64)
+    if s.def_attrs.len() > 0u64 {
+        def_attrs.push(Vec.new<std.meta.AttrArg>())
+        for row in s.def_attrs { def_attrs.push(sdv_shift_attrs(row)) }
+    }
+    let types = Vec.with_capacity<std.meta.TyNode>(s.types.len())
+    for t in s.types { types.push(sdv_shift_ty_node(t)) }
+    let uses = Vec.with_capacity<std.meta.Def>(s.uses.len())
+    for u in s.uses { uses.push(sdv_shift_def(u)) }
+    std.meta.Schema {
+        target: sdv_shift_def(s.target),
+        trait_def: sdv_shift_def(s.trait_def),
+        defs,
+        types,
+        implemented: s.implemented.clone(),
+        uses,
+        layouts,
+        def_attrs,
+    }
+}
+
+priv fn sdv_host_outcome_map_in(
+    label: str,
+    w: blood.eval.World,
+    s: blood.eval.Sealed,
+    plan: std.meta.DerivePlan,
+    handles: Vec<blood.Hash>,
+    host_shifted: Option<std.meta.DerivePlan> = Option.None,
+) -> (SdvOutcome, Map<u64, u64>) needs { std.os.Libc } fails { blood.eval.Gap } {
+    let base_len = s.defs.len()
+    let (adj_plan, remap_map) = match host_shifted {
+        Option.Some { value: shifted } => sdv_remap_plan_pair(plan, shifted, base_len),
+        Option.None => sdv_remap_plan(plan, base_len),
+    }
+    if remap_map.len() != handles.len() {
+        sdv_report_host_quotes(label, base_len, remap_map.clone(), handles.len())
+    }
+    let heap = blood.eval.heap_new()
+    let pv = blood.eval.plan_val(adj_plan, mut heap)?
+    let outcome: SdvOutcome = try {
+        let batch = blood.eval.derive_finish_items(w, s.clone(), pv, mut heap, handles.clone())?
+        let items = Vec.with_capacity<SdvItem>(batch.items.len())
+        for di in batch.items {
+            items.push(SdvItem {
+                out_kind: di.out_kind,
+                name: di.name.clone(),
+                bytes: di.derived.bytes.clone(),
+                names: di.derived.names.clone(),
+            })
+        }
+        SdvOutcome.Ok { items, reached: batch.reached.clone() }
+    } catch {
+        blood.eval.Refused { field, reason } => SdvOutcome.Refused { field, reason },
+        blood.eval.Gap { what } => {
+            std.os.eprint("sdv HOST GAP ${label}: ${what}\n") ?? ()
+            fail blood.eval.Gap { what }
+        },
+    }
+    (outcome, remap_map)
+}
+
+priv fn sdv_host_outcome_in(
+    label: str,
+    w: blood.eval.World,
+    s: blood.eval.Sealed,
+    plan: std.meta.DerivePlan,
+    handles: Vec<blood.Hash>,
+) -> SdvOutcome needs { std.os.Libc } fails { blood.eval.Gap } {
+    let (outcome, _map) = sdv_host_outcome_map_in(label, w, s, plan, handles)?
+    outcome
+}
+
+priv fn sdv_vm_batch(
+    label: str,
+    w: blood.eval.World,
+    s: blood.eval.Sealed,
+    m: compiler.BirModule,
+    callees: Vec<Option<u32>>,
+    hosts: blood.eval.MetaHostTable,
+    quotes: blood.eval.QuoteHandles,
+) -> SdvOutcome needs { std.os.Libc } fails { blood.eval.Trap, blood.eval.Gap } {
+    try {
+        let batch = blood.eval.derive_sealed_items(
+            w, s.clone(), m, callees, hosts, quotes, blood.eval.Budget.derive(),
+        )?
+        let items = Vec.with_capacity<SdvItem>(batch.items.len())
+        for di in batch.items {
+            items.push(SdvItem {
+                out_kind: di.out_kind,
+                name: di.name.clone(),
+                bytes: di.derived.bytes.clone(),
+                names: di.derived.names.clone(),
+            })
+        }
+        SdvOutcome.Ok { items, reached: batch.reached.clone() }
+    } catch {
+        blood.eval.Refused { field, reason } => SdvOutcome.Refused { field, reason },
+        blood.eval.Trap { kind, func, steps, site, detail } => {
+            std.os.eprint("sdv TRAP ${label}: func=${func} steps=${steps} detail=${detail}\n") ?? ()
+            fail blood.eval.Trap { kind, func, steps, site, detail }
+        },
+        blood.eval.Gap { what } => {
+            std.os.eprint("sdv GAP ${label}: ${what}\n") ?? ()
+            fail blood.eval.Gap { what }
+        },
+    }
+}
+
+priv fn sdv_byte_window(bytes: [u8], at: u64) -> str {
+    let lo: u64 = if at > 8u64 { at - 8u64 } else { 0u64 }
+    let hi_pre: u64 = at + 9u64
+    let hi: u64 = if hi_pre < bytes.len() { hi_pre } else { bytes.len() }
+    let out: str = "["
+    for i in lo..hi {
+        if i != lo { out.push(" ") }
+        if i == at { out.push("*") }
+        out.push("${bytes[i].to_u64()}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn sdv_report_byte_diff(label: str, k: u64, field: str, a: [u8], b: [u8], window: bool) needs { std.os.Libc } {
+    let common: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let first: Option<u64> = Option.None
+    let diffs: u64 = 0u64
+    for i in 0..common {
+        if a[i] != b[i] {
+            if first is Option.None { first = Option.Some { value: i } }
+            diffs += 1u64
+        }
+    }
+    if a.len() > common { diffs += a.len() - common }
+    if b.len() > common { diffs += b.len() - common }
+    if first is Option.None {
+        if a.len() != b.len() { first = Option.Some { value: common } }
+    }
+    match first {
+        Option.Some { value: at } => {
+            let a_txt: str = if at < a.len() { "${a[at].to_u64()}" } else { "eof" }
+            let b_txt: str = if at < b.len() { "${b[at].to_u64()}" } else { "eof" }
+            std.os.eprint("sdv diff ${label}[${k}].${field}: first=${at} a=${a_txt} b=${b_txt} diffs=${diffs} len=${a.len()}/${b.len()}\n") ?? ()
+            if window && a.len() == b.len() {
+                std.os.eprint("sdv window ${label}[${k}].${field}: a=${sdv_byte_window(a, at)} b=${sdv_byte_window(b, at)}\n") ?? ()
+            }
+        },
+        Option.None => {
+            std.os.eprint("sdv diff ${label}[${k}].${field}: equal diffs=${diffs} len=${a.len()}/${b.len()}\n") ?? ()
+        },
+    }
+}
+
+priv fn sdv_report_host_quotes(label: str, base_len: u64, map: Map<u64, u64>, reached_len: u64) needs { std.os.Libc } {
+    let pairs: str = ""
+    for id in map.keys_view() {
+        let fresh = map.get_cloned(id) ?? 0u64
+        if pairs.len() != 0u64 { pairs.push(",") }
+        pairs.push("(${id} -> ${fresh})")
+    }
+    std.os.eprint("sdv host quotes ${label}: base=${base_len} host_quotes=[${pairs}] reached_len=${reached_len}\n") ?? ()
+}
+
+priv fn q_handle(handles: Map<str, blood.Hash>, name: str) -> blood.Hash needs { std.os.Libc } {
+    match handles.get_cloned(name) {
+        Option.Some { value: h } => h,
+        Option.None => {
+            std.os.eprint("sdv: missing quote handle ${name}\n") ?? ()
+            assert false
+            blood.Hash { a: 0u64, b: 0u64, c: 0u64, d: 0u64 }
+        },
+    }
+}
+
+priv fn sdv_assert_same(label: str, want: SdvOutcome, got: SdvOutcome) needs { std.os.Libc } {
+    sdv_assert_same_with(label, want, got, 0u64, Map.new<u64, u64>())
+}
+
+priv fn sdv_assert_same_with(
+    label: str,
+    want: SdvOutcome,
+    got: SdvOutcome,
+    host_base: u64,
+    host_map: Map<u64, u64>,
+) needs { std.os.Libc } {
+    match (want, got) {
+        (SdvOutcome.Ok { items: i1, reached: r1 }, SdvOutcome.Ok { items: i2, reached: r2 }) => {
+            if r1 != r2 {
+                std.os.eprint("sdv mismatch ${label}: reached ${r1.len()} vs ${r2.len()}\n") ?? ()
+                let common: u64 = if r1.len() < r2.len() { r1.len() } else { r2.len() }
+                for k in 0..common {
+                    if r1[k] != r2[k] {
+                        let h1 = r1[k]
+                        let h2 = r2[k]
+                        std.os.eprint("sdv reached diff ${label}[${k}]: a=${h1.a} b=${h1.b} c=${h1.c} d=${h1.d} vs a=${h2.a} b=${h2.b} c=${h2.c} d=${h2.d}\n") ?? ()
+                    }
+                }
+                if host_map.len() > 0u64 {
+                    sdv_report_host_quotes(label, host_base, host_map.clone(), r2.len())
+                }
+                assert false
+            }
+            if i1.len() != i2.len() || i1.len() == 0u64 {
+                std.os.eprint("sdv mismatch ${label}: items ${i1.len()} vs ${i2.len()}\n") ?? ()
+                if host_map.len() > 0u64 {
+                    sdv_report_host_quotes(label, host_base, host_map.clone(), r2.len())
+                }
+                assert false
+            }
+            for k in 0..i1.len() {
+                let a = i1[k]
+                let b = i2[k]
+                if a.out_kind != b.out_kind || a.name != b.name || a.bytes != b.bytes || a.names != b.names || a.bytes.len() == 0u64 {
+                    std.os.eprint("sdv item mismatch ${label}[${k}]: name ${a.name} vs ${b.name}, bytes ${a.bytes.len()} vs ${b.bytes.len()}, names ${a.names.len()} vs ${b.names.len()} kind_eq=${a.out_kind == b.out_kind} reached=${r1.len()}\n") ?? ()
+                    sdv_report_byte_diff(label, k, "bytes", a.bytes.view_of(), b.bytes.view_of(), false)
+                    sdv_report_byte_diff(label, k, "names", a.names.view_of(), b.names.view_of(), true)
+                    if host_map.len() > 0u64 {
+                        sdv_report_host_quotes(label, host_base, host_map.clone(), r2.len())
+                    }
+                    assert false
+                }
+            }
+        },
+        (SdvOutcome.Refused { field: f1, reason: r1 }, SdvOutcome.Refused { field: f2, reason: r2 }) => {
+            if f1 != f2 || r1 != r2 || r1 == "" {
+                std.os.eprint("sdv refused mismatch ${label}: (${f1}, ${r1}) vs (${f2}, ${r2})\n") ?? ()
+                assert false
+            }
+        },
+        (SdvOutcome.Ok { items, .. }, SdvOutcome.Refused { field, reason }) => {
+            std.os.eprint("sdv ${label}: expected Ok(${items.len()} items), got Refused(${field}: ${reason})\n") ?? ()
+            assert false
+        },
+        (SdvOutcome.Refused { field, reason }, SdvOutcome.Ok { items, .. }) => {
+            std.os.eprint("sdv ${label}: expected Refused(${field}: ${reason}), got Ok(${items.len()} items)\n") ?? ()
+            assert false
+        },
+    }
+}
+
+priv struct SdvCompiled {
+    priv m: compiler.BirModule,
+    priv callees: Vec<Option<u32>>,
+    priv hosts: blood.eval.MetaHostTable,
+    priv quotes: blood.eval.QuoteHandles,
+}
+
+priv fn sdv_check_emit_in(
+    label: str,
+    w: blood.eval.World,
+    comp: SdvCompiled,
+    s: blood.eval.Sealed,
+    host_plan: std.meta.DerivePlan,
+    want_reached: Vec<blood.Hash> = [],
+    host_shifted: Option<std.meta.DerivePlan> = Option.None,
+) -> SdvOutcome needs { std.os.Libc } fails { blood.eval.Trap, blood.eval.Gap } {
+    let emit_single: bool = host_plan is std.meta.DerivePlan.Emit { .. }
+    let vm_host = sdv_vm_batch(
+        "${label} (vm+host)", w.clone(), s.clone(), comp.m, comp.callees, comp.hosts, comp.quotes,
+    )?
+    if vm_host is SdvOutcome.Refused { field, reason } {
+        std.os.eprint("sdv ${label}: expected Emit, got VM Refused(${field}: ${reason})\n") ?? ()
+        assert false
+    }
+    let reached_len: u64 = want_reached.len()
+    let (want, host_map) = sdv_host_outcome_map_in(
+        label, w, s, host_plan, want_reached, host_shifted,
+    )?
+    if want is SdvOutcome.Refused { field, reason } {
+        std.os.eprint("sdv ${label}: expected Emit, got Host Refused(${field}: ${reason})\n") ?? ()
+        assert false
+    }
+    match want {
+        SdvOutcome.Ok { reached, .. } => {
+            if reached != want_reached {
+                std.os.eprint("sdv ${label}: host reached ${reached.len()} vs pinned ${want_reached.len()}\n") ?? ()
+                assert false
+            }
+        },
+        SdvOutcome.Refused { .. } => assert false,
+    }
+    if emit_single {
+        match want {
+            SdvOutcome.Ok { items, .. } => assert items.len() == 1u64,
+            SdvOutcome.Refused { .. } => assert false,
+        }
+    }
+    if host_map.len() != reached_len {
+        std.os.eprint("sdv quote-count mismatch ${label}: base=${s.defs.len()} host_quotes=${host_map.len()} reached=${reached_len}\n") ?? ()
+        assert false
+    }
+    sdv_assert_same_with("${label} (vm+host)", want, vm_host, s.defs.len(), host_map)
+    want
+}
+
+priv fn sdv_check_emit_with_quote(
+    label: str,
+    comp: SdvCompiled,
+    s: blood.eval.Sealed,
+    host_plan: std.meta.DerivePlan,
+    want_reached: Vec<blood.Hash>,
+) needs { std.os.Libc } fails { blood.eval.Trap, blood.eval.Gap } {
+    let _ = sdv_check_emit_in(label, sdv_world(), comp, s, host_plan, want_reached)?
+}
+
+priv fn sdv_check_emit(
+    label: str,
+    comp: SdvCompiled,
+    s: blood.eval.Sealed,
+    host_plan: std.meta.DerivePlan,
+) needs { std.os.Libc } fails { blood.eval.Trap, blood.eval.Gap } {
+    sdv_check_emit_with_quote(label, comp, s, host_plan, [])?
+}
+
+priv fn sdv_check_refuse(
+    label: str,
+    comp: SdvCompiled,
+    s: blood.eval.Sealed,
+    host_plan: std.meta.DerivePlan,
+    want_field: str,
+) needs { std.os.Libc } fails { blood.eval.Trap, blood.eval.Gap } {
+    let w = sdv_world()
+    let want = sdv_host_outcome_in(label, w.clone(), s.clone(), host_plan, [])?
+    match want {
+        SdvOutcome.Refused { field, reason } => {
+            if field != want_field || reason == "" {
+                std.os.eprint("sdv ${label}: expected Refused field '${want_field}', got ('${field}', '${reason}')\n") ?? ()
+                assert false
+            }
+        },
+        SdvOutcome.Ok { items, .. } => {
+            std.os.eprint("sdv ${label}: expected Refused, got ${items.len()} item(s)\n") ?? ()
+            assert false
+        },
+    }
+    let vm_host = sdv_vm_batch(
+        "${label} (vm+host)", w, s, comp.m, comp.callees, comp.hosts, comp.quotes,
+    )?
+    sdv_assert_same("${label} (vm+host)", want, vm_host)
+}
+
+priv fn sdv_peel_ref(m: compiler.BirModule, start: u32) -> Option<u32> {
+    let ty = start
+    for _step in 0u64..8u64 {
+        let idx = ty.to_u64()
+        if idx >= m.types.len() { return Option<u32>.None }
+        match m.types[idx] {
+            compiler.BirTypeNode.View { elem } | compiler.BirTypeNode.Mut { elem } => { ty = elem },
+            _ => return Option<u32>.Some { value: ty },
+        }
+    }
+    Option<u32>.None
+}
+
+priv fn module_has_host_stubs(m: compiler.BirModule) -> bool {
+    let hosted = Set.new<u32>()
+    for row in m.names { if blood.eval.meta_host_is_stubbed(row.name) { let _ = hosted.insert(row.def) } }
+    if hosted.len() == 0 { return false }
+    for fe in m.functions {
+        if !hosted.contains(fe.def) { continue }
+        let f = fe.function
+        if f.blocks.len() == 1 && f.blocks[0].insts.len() == 0 && f.blocks[0].term is .Trap { kind: .AssertionFailed, .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sdv_assert_stamped(m: compiler.BirModule) {
+    assert m.functions.len() > 0u64
+    let entry_fn = for fe in m.functions {
+        if fe.function.def == m.entry { break fe.function.clone() }
+    } else { m.functions[0].function.clone() }
+    assert entry_fn.def == m.entry && entry_fn.params.len() >= 1u64
+    let Option.Some { value: p0_ty } = sdv_peel_ref(m, entry_fn.params[0].ty) else { assert false; return }
+    let compiler.BirTypeNode.Struct { def: sch_def } = m.types[p0_ty.to_u64()] else { assert false; return }
+    let Option.Some { value: ret_ty } = sdv_peel_ref(m, entry_fn.return_type) else { assert false; return }
+    let compiler.BirTypeNode.Enum { def: plan_def } = m.types[ret_ty.to_u64()] else { assert false; return }
+    let has_sch = for row in m.names { if row.def == sch_def && row.name == compiler.STD_META_SCHEMA_NAME { break true } } else { false }
+    let has_plan = for row in m.names { if row.def == plan_def && row.name == compiler.STD_META_PLAN_NAME { break true } } else { false }
+    assert has_sch && has_plan
+}
+
+priv fn sdv_base_types() -> Vec<std.meta.TyNode> {
+    [
+        std.meta.TyNode.SelfType,
+        std.meta.TyNode.Bool,
+        std.meta.TyNode.Scalar { kind: std.meta.Scalar.U64 },
+        std.meta.TyNode.Str,
+        std.meta.TyNode.Unit,
+        std.meta.TyNode.Scalar { kind: std.meta.Scalar.U8 },
+        std.meta.TyNode.Scalar { kind: std.meta.Scalar.U32 },
+    ]
+}
+
+priv fn sdv_point() -> std.meta.DefShape {
+    std.meta.DefShape.Struct { linear: false, fields: [sdv_field("x", 2u64), sdv_field("y", 2u64)] }
+}
+
+priv fn sdv_color() -> std.meta.DefShape {
+    std.meta.DefShape.Enum {
+        linear: false,
+        variants: [
+            sdv_named_variant("Red", "crimson"),
+            sdv_variant("DarkGreen", []),
+            sdv_variant("Blue", []),
+        ],
+    }
+}
+
+priv fn sdv_payload() -> std.meta.DefShape {
+    std.meta.DefShape.Enum {
+        linear: false,
+        variants: [
+            sdv_variant("Empty", []),
+            sdv_variant("Num", [sdv_field("value", 2u64)]),
+        ],
+    }
+}
+
+@timeout(secs: 240)
+test "K2 VM-compiled std derivers carry root stamps and match host derive_* byte-for-byte" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !std.os.linux() { return }
+        let saved_env = bp_save_env(["BLOOD_STD_STORE", "B2_STD_STORE"])
+        defer { bp_restore_env(saved_env) }
+        blood.drive_core.host_set_knob("STD_STORE", "0")
+
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        drive_copy_std(dir)?
+        hot_build_write("$dir/workspace.blood", "Workspace { members: [\".\", \"std\"] }\n")?
+        hot_build_write("$dir/package.blood", "Package {\n    name: \"parity_probe\"\n    src: \"src\"\n}\n")?
+        hot_build_write("$dir/src/lib.blood", "namespace parity_probe;\npub fn unused() -> u64 { 0u64 }\n")?
+
+        let db = "$dir/db"
+        let load_inv = parse_args(["load", "--stage-only", "."], db.clone(), blood.diag.RenderFormat.Compact)?
+        let load_rep = tgt_run(load_inv, dir.clone())?
+        if load_rep.code != 0u8 { std.os.eprint("load: ${load_rep.text}") ?? () }
+        assert load_rep.code == 0u8
+
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 941, b: 942, c: 943, d: 944 }, "")?
+        let lib = QueryStd {}
+        let chk_inv = parse_args(["check", "src/lib.blood"], db.clone(), blood.diag.RenderFormat.Compact)?
+        let prep = match qv2_prepare(chk_inv, dir.clone(), mut lib, id) {
+            Result.Ok { value } => value,
+            Result.Err { error } => {
+                std.os.eprint("prepare: ${error.text}") ?? ()
+                assert false
+                return
+            },
+        }
+
+        // 16 real `std` derivers; the remaining `std.Json` is blocked by b1770:
+        // `std/meta/json.blood:723` (`json_fast_record`) overflows the 8 MB `WORKER_STACK_BYTES` in `blood.check.flow_let` under `--engine native`.
+        let trait_names: Vec<str> = [
+            "std.Eq", "std.Ord", "std.Hash", "std.Default", "std.Show",
+            "std.Name", "std.FromName", "std.Variants", "std.EnumTag",
+            "std.arena.Ordinal", "std.BitFlags", "std.Draw",
+            "bind.Pack", "cli.Value", "cli.Command", "std.SoA",
+        ]
+        let trait_ids: Map<str, blood_core.DefId> = Map.new<str, blood_core.DefId>()
+        let quote_names: Vec<str> = [
+            "std.Option", "std.Vec.reserve", "cli.ValueError", "cli.ArgRole", "cli.ArgOptions", "cli.Attrs", "cli.Header",
+        ]
+        let quote_ids: Map<str, blood_core.DefId> = Map.new<str, blood_core.DefId>()
+        let pin = prep.pin
+        for e in pin.entries()? {
+            if e.name.pkg == "std" {
+                let full = blood.declared_join(e.name.ns.clone(), e.name.label.clone())
+                if trait_names.contains(full) {
+                    if trait_ids.contains(full) {
+                        std.os.eprint("duplicate std trait entry ${full}\n") ?? ()
+                        assert false
+                    }
+                    let _ = trait_ids.insert(full.clone(), e.id)
+                }
+                if quote_names.contains(full) {
+                    if quote_ids.contains(full) {
+                        std.os.eprint("duplicate std quote entry ${full}\n") ?? ()
+                        assert false
+                    }
+                    let _ = quote_ids.insert(full, e.id)
+                }
+            }
+        }
+        for tn in trait_names {
+            if !trait_ids.contains(tn) {
+                std.os.eprint("missing std trait ${tn}\n") ?? ()
+                assert false
+            }
+        }
+        for qn in quote_names {
+            if !quote_ids.contains(qn) {
+                std.os.eprint("missing std quote ${qn}\n") ?? ()
+                assert false
+            }
+        }
+        let quote_handles: Map<str, blood.Hash> = Map.new<str, blood.Hash>()
+        for qn in quote_names {
+            let qid = quote_ids.get_cloned(qn) ?? fail NotFound {}
+            let _ = quote_handles.insert(qn.clone(), blood.slot_lineage_handle(qid.hi, qid.lo))
+        }
+        let opt_handle = q_handle(quote_handles, "std.Option")
+
+        let roots: Vec<blood_core.Product> = []
+        for tn in trait_names {
+            let tid = trait_ids.get_cloned(tn) ?? {
+                std.os.eprint("missing std trait ${tn}\n") ?? ()
+                assert false
+                blood_core.DefId { hi: 0, lo: 0 }
+            }
+            roots.push(blood.query.member_product(tid, .Behavior))
+        }
+
+        let req = prep.request
+        req.scope = .Roots(roots)
+        req.index = .Selection
+        std.sys.Fs.make_dir_all(req.cache_dir)?
+        let owner = blood.query.QuerySession.open(k2_store_dir(db))?
+        let cs = blood.query.QuerySession.inspect(move owner, req)?
+        defer cs.close()
+        if !cs.is_clean() {
+            std.os.eprint("inspect issues: ${cs.result.issues.len()}\n") ?? ()
+        }
+        assert cs.is_clean()
+
+        let compiled: Map<str, SdvCompiled> = Map.new<str, SdvCompiled>()
+        for tn in trait_names {
+            let tid = trait_ids.get_cloned(tn) ?? fail NotFound {}
+            let prod = blood.query.member_product(tid, .Behavior)
+            let raw = cs.output(prod, .Behavior)? ?? {
+                std.os.eprint("sdv: missing output for ${tn}\n") ?? ()
+                fail NotFound {}
+            }
+            let prog = blood.query.decode_answer<blood.query.DeriverProgram>(raw.view_of())?
+            let m = compiler.decode_version(prog.wire.view_of(), compiler.WIRE_VERSION)?.module
+            sdv_assert_stamped(m)
+            let callees = blood.eval.eval_callees(m)
+            let hosts = blood.eval.meta_host_table(m)
+            let quotes = blood.eval.quote_handles(m)
+            assert module_has_host_stubs(m)
+            let _ = compiled.insert(tn.clone(), SdvCompiled { m, callees, hosts, quotes })
+        }
+
+        let ts = sdv_base_types()
+        let lin_struct = std.meta.DefShape.Struct { linear: true, fields: [sdv_field("fd", 2u64)] }
+        let lin_enum = std.meta.DefShape.Enum { linear: true, variants: [sdv_variant("Open", [])] }
+        let empty_enum = std.meta.DefShape.Enum { linear: false, variants: [] }
+        let unit_struct = std.meta.DefShape.Struct { linear: false, fields: [] }
+        let dup_enum = std.meta.DefShape.Enum {
+            linear: false,
+            variants: [sdv_named_variant("First", "same"), sdv_named_variant("Second", "same")],
+        }
+
+        // 1. std.Eq
+        let eq_c = compiled.get_cloned("std.Eq") ?? fail NotFound {}
+        let eq_sig: Vec<std.meta.FnSig> = [sdv_sig("eq", [sdv_param("a", 0u64, .Read), sdv_param("b", 0u64, .Read)], 1u64)]
+        for (nm, sh) in [("Empty", unit_struct.clone()), ("Point", sdv_point()), ("Color", sdv_color()), ("Tok", sdv_payload())] {
+            let s = sdv_seal(nm, sh, "Eq", "std.Eq", eq_sig, ts, [2u64], [], [])
+            sdv_check_emit("Eq/${nm}", eq_c, s, std.meta.derive_eq(s.schema))?
+        }
+        let s_eq_lin = sdv_seal("Lin", lin_struct.clone(), "Eq", "std.Eq", eq_sig, ts, [2u64], [], [])
+        sdv_check_refuse("Eq/Lin", eq_c, s_eq_lin, std.meta.derive_eq(s_eq_lin.schema), "")?
+
+        // 2. std.Hash
+        let hash_c = compiled.get_cloned("std.Hash") ?? fail NotFound {}
+        let hash_sig: Vec<std.meta.FnSig> = [sdv_sig("hash", [sdv_param("v", 0u64, .Read)], 2u64)]
+        for (nm, sh) in [("Point", sdv_point()), ("Tok", sdv_payload())] {
+            let s = sdv_seal(nm, sh, "Hash", "std.Hash", hash_sig, ts, [2u64], [], [])
+            sdv_check_emit("Hash/${nm}", hash_c, s, std.meta.derive_hash(s.schema))?
+        }
+
+        // 3. std.Default
+        let def_c = compiled.get_cloned("std.Default") ?? fail NotFound {}
+        let def_sig: Vec<std.meta.FnSig> = [sdv_sig("default", [], 0u64)]
+        let f_lit = std.meta.Field {
+            name: "port", ty: std.meta.Ty { id: 2u64 }, born: "port", attrs: [], refined: Option.None,
+            default: std.meta.Default.Literal { value: std.meta.Literal.U64 { value: 8080u64 } },
+        }
+        let cfg = std.meta.DefShape.Struct { linear: false, fields: [sdv_field("x", 2u64), f_lit] }
+        for (nm, sh) in [("Empty", unit_struct), ("Cfg", cfg)] {
+            let s = sdv_seal(nm, sh, "Default", "std.Default", def_sig, ts, [2u64], [], [])
+            sdv_check_emit("Default/${nm}", def_c, s, std.meta.derive_default(s.schema))?
+        }
+        let def_unit_enum = std.meta.DefShape.Enum {
+            linear: false,
+            variants: [
+                std.meta.Variant { name: "First", fields: [], attrs: [sdv_bool_attr("default", false)] },
+                std.meta.Variant { name: "Second", fields: [], attrs: [sdv_bool_attr("default", true)] },
+            ],
+        }
+        let def_named_lit = std.meta.Field {
+            name: "lit", ty: std.meta.Ty { id: 2u64 }, born: "lit", attrs: [], refined: Option.None,
+            default: std.meta.Default.Literal { value: std.meta.Literal.U64 { value: 8080u64 } },
+        }
+        let def_named_enum = std.meta.DefShape.Enum {
+            linear: false,
+            variants: [
+                std.meta.Variant { name: "Other", fields: [], attrs: [] },
+                std.meta.Variant {
+                    name: "Cfg",
+                    fields: [sdv_field("req", 2u64), def_named_lit],
+                    attrs: [sdv_bool_attr("default", true)],
+                },
+            ],
+        }
+        let def_pos_enum = std.meta.DefShape.Enum {
+            linear: false,
+            variants: [
+                std.meta.Variant {
+                    name: "Wrap",
+                    fields: [sdv_field("0", 2u64)],
+                    attrs: [sdv_bool_attr("default", true)],
+                    positional: true,
+                },
+            ],
+        }
+        for (nm, sh) in [("UnitEnum", def_unit_enum), ("NamedEnum", def_named_enum), ("PosEnum", def_pos_enum)] {
+            let s = sdv_seal(nm, sh, "Default", "std.Default", def_sig, ts, [2u64], [], [])
+            sdv_check_emit("Default/${nm}", def_c, s, std.meta.derive_default(s.schema))?
+        }
+        let def_unmarked_enum = std.meta.DefShape.Enum {
+            linear: false,
+            variants: [
+                std.meta.Variant { name: "First", fields: [], attrs: [] },
+                std.meta.Variant { name: "Second", fields: [], attrs: [] },
+            ],
+        }
+        let s_def_unmarked = sdv_seal("UnmarkedEnum", def_unmarked_enum, "Default", "std.Default", def_sig, ts, [2u64], [], [])
+        sdv_check_refuse("Default/UnmarkedEnum", def_c, s_def_unmarked, std.meta.derive_default(s_def_unmarked.schema), "")?
+        let def_dup_enum = std.meta.DefShape.Enum {
+            linear: false,
+            variants: [
+                std.meta.Variant { name: "First", fields: [], attrs: [sdv_bool_attr("default", true)] },
+                std.meta.Variant { name: "Second", fields: [], attrs: [sdv_bool_attr("default", true)] },
+            ],
+        }
+        let s_def_dup = sdv_seal("DupEnum", def_dup_enum, "Default", "std.Default", def_sig, ts, [2u64], [], [])
+        sdv_check_refuse("Default/DupEnum", def_c, s_def_dup, std.meta.derive_default(s_def_dup.schema), "Second")?
+        let s_def_lin = sdv_seal("Lin", lin_struct.clone(), "Default", "std.Default", def_sig, ts, [2u64], [], [])
+        sdv_check_refuse("Default/Lin", def_c, s_def_lin, std.meta.derive_default(s_def_lin.schema), "")?
+
+        // 4. std.Show
+        let show_c = compiled.get_cloned("std.Show") ?? fail NotFound {}
+        let show_sig: Vec<std.meta.FnSig> = [sdv_sig("show", [sdv_param("x", 0u64, .Read), sdv_param("s", 3u64, .Inout)], 4u64)]
+        for (nm, sh) in [("Point", sdv_point()), ("Tok", sdv_payload())] {
+            let s = sdv_seal(nm, sh, "Show", "std.Show", show_sig, ts, [2u64], [], [])
+            sdv_check_emit("Show/${nm}", show_c, s, std.meta.derive_show(s.schema))?
+        }
+
+        // 5. std.Ord
+        let ord_c = compiled.get_cloned("std.Ord") ?? fail NotFound {}
+        let ord_ts = ts.clone()
+        ord_ts.push(std.meta.TyNode.Named { def: std.meta.Def { id: 2u64 }, args: [] })
+        let ord_sig: Vec<std.meta.FnSig> = [
+            sdv_sig("cmp", [sdv_param("a", 0u64, .Read), sdv_param("b", 0u64, .Read)], 7u64),
+            sdv_sig("unordered", [sdv_param("v", 0u64, .Read)], 1u64),
+        ]
+        let ordering_sh = std.meta.DefShape.Enum {
+            linear: false,
+            variants: [sdv_variant("Less", []), sdv_variant("Equal", []), sdv_variant("Greater", [])],
+        }
+        let ord_extra: Vec<(str, str, std.meta.DefShape)> = [("Ordering", "std.Ordering", ordering_sh)]
+        for (nm, sh) in [("Point", sdv_point()), ("Color", sdv_color())] {
+            let s = sdv_seal(nm, sh, "Ord", "std.Ord", ord_sig, ord_ts, [2u64], [], ord_extra)
+            sdv_check_emit("Ord/${nm}", ord_c, s, std.meta.derive_ord(s.schema))?
+        }
+
+        // 6. std.Name
+        let name_c = compiled.get_cloned("std.Name") ?? fail NotFound {}
+        let name_sig: Vec<std.meta.FnSig> = [sdv_sig("name", [sdv_param("x", 0u64, .Read)], 3u64)]
+        let name_uses: Vec<str> = ["std.text.concat"]
+        for (nm, sh) in [("Color", sdv_color()), ("Tok", sdv_payload())] {
+            let s = sdv_seal(nm, sh, "Name", "std.Name", name_sig, ts, [], name_uses, [])
+            sdv_check_emit("Name/${nm}", name_c, s, std.meta.derive_name(s.schema))?
+        }
+        for (nm, sh, field) in [("Point", sdv_point(), ""), ("Lin", lin_enum.clone(), "")] {
+            let s = sdv_seal(nm, sh, "Name", "std.Name", name_sig, ts, [], name_uses, [])
+            sdv_check_refuse("Name/${nm}", name_c, s, std.meta.derive_name(s.schema), field)?
+        }
+
+        // 7. std.FromName (quotes std.Option)
+        let fn_c = compiled.get_cloned("std.FromName") ?? fail NotFound {}
+        let fn_ts = ts.clone()
+        fn_ts.push(std.meta.TyNode.Named { def: std.meta.Def { id: 2u64 }, args: [std.meta.Ty { id: 0u64 }] })
+        let fn_sig: Vec<std.meta.FnSig> = [sdv_sig("from_name", [sdv_param("text", 3u64, .Read)], 7u64)]
+        let fn_extra: Vec<(str, str, std.meta.DefShape)> = [("Option", "std.Option", std.meta.DefShape.Other)]
+        for (nm, sh) in [("Color", sdv_color()), ("Empty", empty_enum.clone())] {
+            let s = sdv_seal(nm, sh, "FromName", "std.FromName", fn_sig, fn_ts, [], [], fn_extra)
+            sdv_check_emit_with_quote("FromName/${nm}", fn_c, s, std.meta.derive_from_name(s.schema), [opt_handle])?
+        }
+        for (nm, sh, field) in [("Dup", dup_enum, "Second"), ("Tok", sdv_payload(), "Num"), ("Lin", lin_enum.clone(), "")] {
+            let s = sdv_seal(nm, sh, "FromName", "std.FromName", fn_sig, fn_ts, [], [], fn_extra)
+            sdv_check_refuse("FromName/${nm}", fn_c, s, std.meta.derive_from_name(s.schema), field)?
+        }
+
+        // 8. std.Variants (quotes std.Option)
+        let var_c = compiled.get_cloned("std.Variants") ?? fail NotFound {}
+        let var_ts = fn_ts.clone()
+        var_ts.push(std.meta.TyNode.Named { def: std.meta.Def { id: 3u64 }, args: [std.meta.Ty { id: 0u64 }] })
+        let var_sig: Vec<std.meta.FnSig> = [
+            sdv_sig("count", [], 2u64),
+            sdv_sig("at", [sdv_param("index", 2u64, .Read)], 7u64),
+            sdv_sig("values", [], 8u64),
+        ]
+        let var_extra: Vec<(str, str, std.meta.DefShape)> = [
+            ("Option", "std.Option", std.meta.DefShape.Other),
+            ("Vec", "std.Vec", std.meta.DefShape.Other),
+        ]
+        for (nm, sh) in [("Color", sdv_color()), ("Empty", empty_enum.clone())] {
+            let s = sdv_seal(nm, sh, "Variants", "std.Variants", var_sig, var_ts, [], [], var_extra)
+            sdv_check_emit_with_quote("Variants/${nm}", var_c, s, std.meta.derive_variants(s.schema), [opt_handle])?
+        }
+        for (nm, sh, field) in [("Tok", sdv_payload(), "Num"), ("Lin", lin_enum.clone(), "")] {
+            let s = sdv_seal(nm, sh, "Variants", "std.Variants", var_sig, var_ts, [], [], var_extra)
+            sdv_check_refuse("Variants/${nm}", var_c, s, std.meta.derive_variants(s.schema), field)?
+        }
+
+        // 9. std.EnumTag
+        let tag_c = compiled.get_cloned("std.EnumTag") ?? fail NotFound {}
+        let tag_sig: Vec<std.meta.FnSig> = [sdv_sig("tag", [sdv_param("x", 0u64, .Read)], 2u64)]
+        for (nm, sh) in [("Color", sdv_color()), ("Tok", sdv_payload())] {
+            let s = sdv_seal(nm, sh, "EnumTag", "std.EnumTag", tag_sig, ts, [], [], [])
+            sdv_check_emit("EnumTag/${nm}", tag_c, s, std.meta.derive_enum_tag(s.schema))?
+        }
+        let s_tag_pt = sdv_seal("Point", sdv_point(), "EnumTag", "std.EnumTag", tag_sig, ts, [], [], [])
+        sdv_check_refuse("EnumTag/Point", tag_c, s_tag_pt, std.meta.derive_enum_tag(s_tag_pt.schema), "")?
+
+        // 10. std.arena.Ordinal
+        let o_c = compiled.get_cloned("std.arena.Ordinal") ?? fail NotFound {}
+        let o_sig: Vec<std.meta.FnSig> = [
+            sdv_sig("of", [sdv_param("value", 2u64, .Read)], 0u64),
+            sdv_sig("index", [sdv_param("id", 0u64, .Read)], 2u64),
+        ]
+        let o_uses: Vec<str> = [
+            "std.arena.narrow_u8", "std.arena.narrow_u16", "std.arena.narrow_u32",
+            "std.arena.check_ordinal_bound", "std.u8.to_u64", "std.u16.to_u64", "std.u32.to_u64",
+        ]
+        let id_u32 = std.meta.DefShape.Struct { linear: false, fields: [sdv_field("raw", 6u64)] }
+        for (nm, sh) in [("NodeId", id_u32), ("Color", sdv_color())] {
+            let s = sdv_seal(nm, sh, "Ordinal", "std.arena.Ordinal", o_sig, ts, [], o_uses, [])
+            sdv_check_emit("Ordinal/${nm}", o_c, s, std.meta.derive_ordinal(s.schema))?
+        }
+        for (nm, sh, field) in [("Empty", empty_enum.clone(), ""), ("Tok", sdv_payload(), "Num"), ("Lin", lin_struct.clone(), "")] {
+            let s = sdv_seal(nm, sh, "Ordinal", "std.arena.Ordinal", o_sig, ts, [], o_uses, [])
+            sdv_check_refuse("Ordinal/${nm}", o_c, s, std.meta.derive_ordinal(s.schema), field)?
+        }
+
+        // 11. std.BitFlags
+        let bf_c = compiled.get_cloned("std.BitFlags") ?? fail NotFound {}
+        let bf_sig: Vec<std.meta.FnSig> = [
+            sdv_sig("to_mask", [sdv_param("flag", 0u64, .Read)], 2u64),
+            sdv_sig("all_mask", [], 2u64),
+        ]
+        for (nm, sh) in [("Empty", empty_enum), ("Color", sdv_color())] {
+            let s = sdv_seal(nm, sh, "BitFlags", "std.BitFlags", bf_sig, ts, [], [], [])
+            sdv_check_emit("BitFlags/${nm}", bf_c, s, std.meta.derive_bitflags(s.schema))?
+        }
+        for (nm, sh, field) in [("Tok", sdv_payload(), "Num"), ("Lin", lin_enum, "")] {
+            let s = sdv_seal(nm, sh, "BitFlags", "std.BitFlags", bf_sig, ts, [], [], [])
+            sdv_check_refuse("BitFlags/${nm}", bf_c, s, std.meta.derive_bitflags(s.schema), field)?
+        }
+
+        // 12. std.Draw
+        let draw_c = compiled.get_cloned("std.Draw") ?? fail NotFound {}
+        let draw_ts = ts.clone()
+        draw_ts.push(std.meta.TyNode.Named { def: std.meta.Def { id: 5u64 }, args: [] })
+        let draw_sig: Vec<std.meta.FnSig> = [sdv_sig("draw", [sdv_param("tape", 7u64, .Inout)], 0u64)]
+        let draw_uses: Vec<str> = ["std.draw.pick_tag", "std.Tape.step_in", "std.Tape.leave"]
+        let draw_extra: Vec<(str, str, std.meta.DefShape)> = [("Tape", "std.Tape", std.meta.DefShape.Other)]
+        for (nm, sh) in [("Point", sdv_point()), ("Color", sdv_color()), ("Tok", sdv_payload())] {
+            let s = sdv_seal(nm, sh, "Draw", "std.Draw", draw_sig, draw_ts, [2u64], draw_uses, draw_extra)
+            sdv_check_emit("Draw/${nm}", draw_c, s, std.draw.derive_draw(s.schema))?
+        }
+        let s_draw_lin = sdv_seal("Lin", lin_struct, "Draw", "std.Draw", draw_sig, draw_ts, [2u64], draw_uses, draw_extra)
+        sdv_check_refuse("Draw/Lin", draw_c, s_draw_lin, std.draw.derive_draw(s_draw_lin.schema), "")?
+
+        // 13. bind.Pack
+        let pack_c = compiled.get_cloned("bind.Pack") ?? fail NotFound {}
+        let pack_ts = ts.clone()
+        pack_ts.push(std.meta.TyNode.Buf { elem: std.meta.Ty { id: 5u64 } })
+        pack_ts.push(std.meta.TyNode.Slice { elem: std.meta.Ty { id: 5u64 } })
+        pack_ts.push(std.meta.TyNode.Named { def: std.meta.Def { id: 9u64 }, args: [] })
+        let pack_uses: Vec<str> = [
+            "bind.enter_record", "bind.leave", "std.Malformed",
+            "bind.pack_u8_vec", "bind.unpack_u8_vec", "bind.pack_u8_buf", "bind.unpack_u8_buf",
+        ]
+        let pack_extra: Vec<(str, str, std.meta.DefShape)> = [("Reader", "bind.Reader", std.meta.DefShape.Other)]
+        let pack_sigs: Vec<std.meta.FnSig> = [
+            sdv_sig("pack", [sdv_param("x", 0u64, .Read), sdv_param("out", 7u64, .Inout)], 4u64),
+            sdv_sig_fails("unpack", [sdv_param("bytes", 8u64, .Read), sdv_param("r", 9u64, .Inout)], 0u64, [4u64]),
+        ]
+        for (nm, sh) in [("Point", sdv_point()), ("Color", sdv_color())] {
+            let s = sdv_seal(nm, sh, "Pack", "bind.Pack", pack_sigs, pack_ts, [2u64], pack_uses, pack_extra)
+            sdv_check_emit("Pack/${nm}", pack_c, s, bind.derive_pack(s.schema))?
+        }
+        let pack_lin_sh = std.meta.DefShape.Struct { linear: true, fields: [sdv_field("fd", 2u64)] }
+        let s_pack_lin = sdv_seal("Lin", pack_lin_sh, "Pack", "bind.Pack", pack_sigs, pack_ts, [2u64], pack_uses, pack_extra)
+        sdv_check_refuse("Pack/Lin", pack_c, s_pack_lin, bind.derive_pack(s_pack_lin.schema), "")?
+
+        // 14. cli.Value
+        let value_c = compiled.get_cloned("cli.Value") ?? fail NotFound {}
+        let value_ts = ts.clone()
+        value_ts.push(std.meta.TyNode.Named { def: std.meta.Def { id: 3u64 }, args: [] })
+        value_ts.push(std.meta.TyNode.Named { def: std.meta.Def { id: 6u64 }, args: [std.meta.Ty { id: 3u64 }] })
+        let value_uses: Vec<str> = ["cli.ValueError", "cli.Kind", "cli.internal.last", "std.text.eq_ignore_ascii_case"]
+        let value_extra: Vec<(str, str, std.meta.DefShape)> = [("Vec", "std.Vec", std.meta.DefShape.Other)]
+        let value_sigs: Vec<std.meta.FnSig> = [
+            sdv_sig("kind", [], 7u64),
+            sdv_sig_fails("read", [sdv_param("texts", 8u64, .Move)], 0u64, [2u64]),
+            sdv_sig("choices", [], 8u64),
+        ]
+        let value_outputs: Vec<blood.DeriveOutSpec> = [
+            blood.DeriveOutSpec.Default,
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Fn, pattern: "{T}.parse" },
+        ]
+        let value_trait = sdv_trait_def(value_outputs, [], [])
+        let s_value_color = sdv_seal("Color", sdv_color(), "Value", "cli.Value", value_sigs, value_ts, [], value_uses, value_extra)
+        let value_want_reached: Vec<blood.Hash> = [q_handle(quote_handles, "cli.ValueError")]
+        let value_w = sdv_world_with(s_value_color.clone(), value_c.quotes.rows.clone(), value_trait)
+        let s_value_color_host = cli.internal.derive_value(sdv_shift_schema(s_value_color.schema.clone()))
+        let value_want = sdv_check_emit_in(
+            "Value/Color", value_w, value_c, s_value_color.clone(), cli.internal.derive_value(s_value_color.schema),
+            value_want_reached, Option.Some { value: s_value_color_host },
+        )?
+        match value_want {
+            SdvOutcome.Ok { items, .. } => {
+                assert items.len() == 2u64
+                assert items[0].out_kind == blood.OutKind.Fn && items[0].name == "Color.parse"
+                assert items[1].out_kind == blood.OutKind.Impl && items[1].name == "Value_for_Color"
+            },
+            SdvOutcome.Refused { field, reason } => {
+                std.os.eprint("sdv Value/Color: expected Emit, got Refused(${field}: ${reason})\n") ?? ()
+                assert false
+            },
+        }
+        let s_value_pt = sdv_seal("Point", sdv_point(), "Value", "cli.Value", value_sigs, value_ts, [], value_uses, value_extra)
+        sdv_check_refuse("Value/Point", value_c, s_value_pt, cli.internal.derive_value(s_value_pt.schema), "")?
+        let s_value_tok = sdv_seal("Tok", sdv_payload(), "Value", "cli.Value", value_sigs, value_ts, [], value_uses, value_extra)
+        sdv_check_refuse("Value/Tok", value_c, s_value_tok, cli.internal.derive_value(s_value_tok.schema), "Num")?
+
+        // 15. cli.Command
+        let cmd_c = compiled.get_cloned("cli.Command") ?? fail NotFound {}
+        let cmd_ts = ts.clone()
+        cmd_ts.push(std.meta.TyNode.Named { def: std.meta.Def { id: 37u64 }, args: [] })
+        cmd_ts.push(std.meta.TyNode.Named { def: std.meta.Def { id: 38u64 }, args: [] })
+        cmd_ts.push(std.meta.TyNode.Named { def: std.meta.Def { id: 47u64 }, args: [] })
+        cmd_ts.push(std.meta.TyNode.Named { def: std.meta.Def { id: 48u64 }, args: [] })
+        let cmd_uses: Vec<str> = [
+            "cli.Value", "cli.Kind", "cli.ArgRole", "cli.Attrs", "cli.ValueError",
+            "cli.arg", "cli.sub", "cli.sub_aliased", "cli.default_sub",
+            "cli.texts",
+            "cli.internal.raw_operands", "cli.internal.raw_operand", "cli.internal.raw_operand_one",
+            "cli.internal.os_paths", "cli.internal.os_path", "cli.internal.os_path_one",
+            "cli.internal.os_path_pairs", "cli.internal.os_path_pair", "cli.internal.os_path_pair_one",
+            "cli.internal.pairs", "cli.internal.pair", "cli.internal.pair_one", "cli.internal.groups", "cli.internal.group",
+            "cli.count_hits", "cli.internal.count_u8", "cli.internal.count_u16", "cli.internal.count_u32", "cli.chosen",
+            "cli.internal.cmd_name", "cli.internal.is_default_cmd", "cli.invalid", "cli.conflicts_of", "cli.internal.last", "cli.last_of",
+            "cli.Spec", "cli.Matches", "cli.Usage", "cli.root", "cli.match_env_bytes", "cli.report", "cli.refuse",
+            "std.text.show", "std.sys.SystemEnv", "std.sys.SystemStdio", "cli.Header",
+            "cli.CmdId", "cli.ROOT_CMD", "cli.hide",
+        ]
+        let cmd_sigs: Vec<std.meta.FnSig> = [
+            sdv_sig("header", [], 9u64),
+            sdv_sig("spec", [sdv_param("s", 7u64, .Inout), sdv_param("cmd", 10u64, .Read)], 4u64),
+            sdv_sig_fails("decode", [sdv_param("m", 8u64, .Read), sdv_param("cmd", 10u64, .Read)], 0u64, [39u64]),
+        ]
+        let s_cmd_pt = sdv_seal("Point", sdv_point(), "Command", "cli.Command", cmd_sigs, cmd_ts, [], cmd_uses, [])
+        let s_cmd_pt_host = cli.internal.derive_command(sdv_shift_schema(s_cmd_pt.schema.clone()))
+        let cmd_want_reached: Vec<blood.Hash> = [
+            q_handle(quote_handles, "cli.Header"),
+            q_handle(quote_handles, "std.Vec.reserve"),
+            q_handle(quote_handles, "std.Option"),
+            q_handle(quote_handles, "cli.ArgRole"),
+            q_handle(quote_handles, "cli.ArgOptions"),
+            q_handle(quote_handles, "cli.Attrs"),
+        ]
+        let _ = sdv_check_emit_in(
+            "Command/Point", sdv_world(), cmd_c, s_cmd_pt.clone(), cli.internal.derive_command(s_cmd_pt.schema),
+            cmd_want_reached, Option.Some { value: s_cmd_pt_host },
+        )?
+        let cmd_lin_sh = std.meta.DefShape.Struct { linear: true, fields: [sdv_field("fd", 2u64)] }
+        let s_cmd_lin = sdv_seal("Lin", cmd_lin_sh, "Command", "cli.Command", cmd_sigs, cmd_ts, [], cmd_uses, [])
+        sdv_check_refuse("Command/Lin", cmd_c, s_cmd_lin, cli.internal.derive_command(s_cmd_lin.schema), "")?
+
+        // 16. std.SoA
+        let soa_c = compiled.get_cloned("std.SoA") ?? fail NotFound {}
+        let soa_uses: Vec<str> = [
+            "std.Vec", "std.Vec.new", "std.Vec.with_capacity", "std.Vec.len", "std.Vec.reserve",
+            "std.Vec.push", "std.Vec.pop", "std.Vec.set", "std.Vec.swap_remove", "std.Vec.clear",
+            "std.Vec.truncate", "std.Vec.view_of", "std.Vec.slice_mut", "std.Option", "std.NotFound", "std.Default",
+        ]
+        let soa_outputs: Vec<blood.DeriveOutSpec> = [
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Struct, pattern: "{T}.SoA" },
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Struct, pattern: "{T}.SoA.View" },
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Struct, pattern: "{T}.SoA.Ref" },
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Struct, pattern: "{T}.SoA.Iter" },
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Fn, pattern: "{T}.SoA.new" },
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Fn, pattern: "{T}.SoA.with_capacity" },
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Fn, pattern: "{T}.SoA.len" },
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Fn, pattern: "{T}.SoA.is_empty" },
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Fn, pattern: "{T}.SoA.reserve" },
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Fn, pattern: "{T}.SoA.push" },
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Fn, pattern: "{T}.SoA.pop" },
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Fn, pattern: "{T}.SoA.swap_remove" },
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Fn, pattern: "{T}.SoA.clear" },
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Fn, pattern: "{T}.SoA.truncate" },
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Fn, pattern: "{T}.SoA.get_view" },
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Fn, pattern: "{T}.SoA.set" },
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Fn, pattern: "{T}.SoA.view_of" },
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Fn, pattern: "{T}.SoA.view_of_mut" },
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Fn, pattern: "{T}.SoA.iter" },
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Fn, pattern: "{T}.SoA.Iter.next" },
+            blood.DeriveOutSpec.Named { kind: blood.OutKind.Impl, pattern: "{T}.SoA", trait_def: Option.Some { value: std.meta.Def { id: 1u64 } } },
+        ]
+        let soa_base = sdv_seal("Point", sdv_point(), "SoA", "std.SoA", [], ts, [], soa_uses, [])
+        let soa_default_sig: Vec<std.meta.FnSig> = [
+            std.meta.FnSig { name: "default", params: [], return_type: std.meta.Ty { id: 0u64 }, fails: [], needs: [] },
+        ]
+        let s_soa = sdv_with_trait_fns(soa_base, 17u64, soa_default_sig)
+        let soa_refs: Vec<blood.DefRef> = [blood.DefRef.SelfRef, blood.DefRef.External { slot: 0u16 }]
+        let soa_slots: Vec<blood.Slot> = [
+            blood.Slot { target: s_soa.defs[17u64], iface: false, body: false, calls: false },
+        ]
+        let soa_trait = sdv_trait_def(soa_outputs, soa_refs, soa_slots)
+        let soa_w = sdv_world_with(s_soa.clone(), soa_c.quotes.rows.clone(), soa_trait)
+        let soa_want = sdv_check_emit_in("SoA/Point", soa_w, soa_c, s_soa.clone(), std.derive_soa(s_soa.schema), [])?
+        match soa_want {
+            SdvOutcome.Ok { items, .. } => {
+                assert items.len() == 21u64
+                assert items[0].out_kind == blood.OutKind.Struct && items[0].name == "Point.SoA"
+            },
+            SdvOutcome.Refused { field, reason } => {
+                std.os.eprint("sdv SoA/Point: expected Emit, got Refused(${field}: ${reason})\n") ?? ()
+                assert false
+            },
+        }
+        let soa_unit_sh = std.meta.DefShape.Struct { linear: false, fields: [] }
+        let s_soa_unit = sdv_seal("Unit", soa_unit_sh, "SoA", "std.SoA", [], ts, [], soa_uses, [])
+        sdv_check_refuse("SoA/Unit", soa_c, s_soa_unit, std.derive_soa(s_soa_unit.schema), "")?
+        let soa_lin_sh = std.meta.DefShape.Struct { linear: true, fields: [sdv_field("fd", 2u64)] }
+        let s_soa_lin = sdv_seal("Lin", soa_lin_sh, "SoA", "std.SoA", [], ts, [], soa_uses, [])
+        sdv_check_refuse("SoA/Lin", soa_c, s_soa_lin, std.derive_soa(s_soa_lin.schema), "")?
+        let s_soa_color = sdv_seal("Color", sdv_color(), "SoA", "std.SoA", [], ts, [], soa_uses, [])
+        sdv_check_refuse("SoA/Color", soa_c, s_soa_color, std.derive_soa(s_soa_color.schema), "")?
+    }
+}
+
+test "std derive vm parity: sdv_remap_variant preserves positional and private" {
+    let v = std.meta.Variant {
+        name: "Tok",
+        fields: [sdv_field("value", 2u64)],
+        attrs: [],
+        doc: "a token variant",
+        positional: true,
+        private: true,
+    }
+    let r = SdvRemap { map: Map.new<u64, u64>(), base: 0u64 }
+    let out = sdv_remap_variant(v, mut r)
+    assert out.name == "Tok"
+    assert out.doc == "a token variant"
+    assert out.positional
+    assert out.private
+
+    let open = std.meta.Variant {
+        name: "Open",
+        fields: [],
+        attrs: [],
+        doc: "",
+        positional: false,
+        private: false,
+    }
+    let r2 = SdvRemap { map: Map.new<u64, u64>(), base: 0u64 }
+    let out2 = sdv_remap_variant(open, mut r2)
+    assert out2.name == "Open"
+    assert out2.fields.len() == 0u64
+    assert !out2.positional
+    assert !out2.private
+}

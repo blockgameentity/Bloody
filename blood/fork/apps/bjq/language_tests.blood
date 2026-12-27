@@ -1,0 +1,1678 @@
+namespace bjq
+
+// bjq's jq-language contract: what each expression means, what bytes it writes, and which
+// failures it raises. Cases are pinned to what jq 1.7/1.8 prints for the same query and input;
+// jq's own bytes are the oracle. Fixtures live in test_support_tests.blood.
+
+/// CLI flag combinations passed to `cli_text`; `BundledNc` passes one argv word (`-nc`),
+/// while `SplitNc` passes two separate words (`-n`, `-c`).
+@derive(Copy)
+priv enum CliCase.Flags { Plain, Compact, Null, BundledNc, SplitNc }
+
+priv enum CliCase.Stderr { Any, Empty, Contains(str), NonEmpty }
+
+priv struct CliCase {
+    priv stdin: str,
+    priv flags: CliCase.Flags,
+    priv filter: str,
+    priv rc: u8,
+    priv out: str,
+    priv err: CliCase.Stderr,
+}
+
+priv fn expect_eval(filter: str, input: str, want: str) needs { std.r#test.Asserts } fails { Fault } {
+    let got = try { run_filter(filter, input, true)? } catch {
+        Fault { kind, msg, path } => {
+            std.r#test.fail_msg("$filter on $input faulted: $msg")
+            fail Fault { kind, msg, path }
+        }
+    }
+    std.r#test.assert_eq_str("$filter on $input", got, want)
+}
+
+priv fn check_eval(cases: [(str, str, str)]) needs { std.r#test.Asserts } fails { Fault } {
+    for (filter, input, want) in cases { expect_eval(filter, input, want)? }
+}
+
+priv fn check_null(cases: [(str, str)]) needs { std.r#test.Asserts } fails { Fault } {
+    for (filter, want) in cases { expect_eval(filter, "null", want)? }
+}
+
+priv fn check_faults(cases: [(str, str)], matches: FaultKind -> bool) needs { std.r#test.Asserts } {
+    for (filter, input) in cases {
+        std.r#test.assert_msg(matches(fault_kind(filter, input)), "unexpected fault for $filter on $input")
+    }
+}
+
+priv fn check_refuses(cases: [(str, str)]) needs { std.r#test.Asserts } {
+    for (filter, input) in cases {
+        std.r#test.assert_msg(refuses(filter, input), "expected fault for $filter on $input")
+    }
+}
+
+priv fn CliCase.run(row: CliCase) needs { std.sys.Fs, std.r#test.Asserts } fails { Fault, std.Malformed } {
+    let (rc, out, err) = match row.flags {
+        .Plain => cli_text(row.stdin, [row.filter.clone()])?,
+        .Compact => cli_text(row.stdin, ["-c", row.filter.clone()])?,
+        .Null => cli_text(row.stdin, ["-n", row.filter.clone()])?,
+        .BundledNc => cli_text(row.stdin, ["-nc", row.filter.clone()])?,
+        .SplitNc => cli_text(row.stdin, ["-n", "-c", row.filter.clone()])?,
+    }
+    let err_ok = match row.err {
+        .Any => true,
+        .Empty => err == "",
+        .Contains(pat) => err.contains(pat),
+        .NonEmpty => err != "",
+    }
+    let rc_s = u64_text(rc.to_u64())
+    std.r#test.assert_msg(rc == row.rc && out == row.out && err_ok, "${row.filter} on ${row.stdin}: rc=$rc_s out=$out err=$err")
+}
+
+priv fn check_cli(cases: [CliCase]) needs { std.r#test.Asserts } fails { Fault, std.Malformed } {
+    provide { std.sys.MemFs } {
+        for row in cases { row.run()? }
+    }
+}
+
+priv fn wrap_query(open: str, mid: str, close: str, depth: u64) -> str {
+    let out = ""
+    for _ in 0..depth { out.push(open) }
+    out.push(mid)
+    for _ in 0..depth { out.push(close) }
+    out
+}
+
+priv fn eval_with_var(move filter: str, move name: str, move val: str, want: str) needs { std.r#test.Asserts } fails { Fault } {
+    let vars: Vec<Var> = []
+    vars.push(Var { name: move name, value: .Str(move val) })
+    let ast = parse_query(move filter, move vars)?
+    let root = ast.root
+    let res = provide { TestHost } { eval(mut ast, root, .Null)? }
+    assert res.len() == 1 && to_json_text(res.get(0)) == want
+}
+
+// --- Documents, fields, indexes, slices and iteration ---
+
+priv const ACCESS: [(str, str, str); 30] = [
+    (".", "{\"b\":1,\"a\":[1,2]}", "{\"b\":1,\"a\":[1,2]}"), (".a.b", "{\"a\":{\"b\":7}}", "7"),
+    (".\"a b\"", "{\"a b\":5}", "5"), (".a.z", "{\"a\":{\"b\":1}}", "null"), (".a", "null", "null"),
+    (".a?", "5", ""), (".[1], .[-1], .[-2]", "[10,20,30]", "20\n30\n20"),
+    (".[99], .[-99]", "[10,20,30]", "null\nnull"), (".[1.5]", "[10,20,30]", "20"), (".[]?", "3", ""),
+    (".[1:3]", "[0,1,2,3,4]", "[1,2]"), (".[:2], .[3:], .[-2:]", "[0,1,2,3,4]", "[0,1]\n[3,4]\n[3,4]"),
+    (".[-99:2], .[2:99]", "[0,1,2,3,4]", "[0,1]\n[2,3,4]"), (".[3:1]", "[0,1,2,3,4]", "[]"),
+    (".[999999999999]", "[1,2,3]", "null"), (".[-999999999999]", "[1,2,3]", "null"),
+    (".[1:999999999999]", "[1,2,3]", "[2,3]"), (".[-999999999999:]", "[1,2,3]", "[1,2,3]"),
+    (".[1:3]", "\"abcdef\"", "\"bc\""), (".[-2:]", "\"abcdef\"", "\"ef\""),
+    (".", "\"a\\tb\\u00e9\\u0001\"", "\"a\\tbé\\u0001\""), (".", "\"\\ud83d\\ude00\"", "\"😀\""),
+    (".items[]", "{\"items\":[1,2]}", "1\n2"), (".items[] | . * 2", "{\"items\":[1,2]}", "2\n4"),
+    (".a.b[]", "{\"a\":{\"b\":[1,2]}}", "1\n2"), (".[] | . + 1", "[1,2]", "2\n3"),
+    ("[[1,2]] | .[0].[1]", "null", "2"), ("{\"a\":[7]} | .a.[0]", "null", "7"),
+    ("{\"a\":{\"b\":1}} | .a.[\"b\"]", "null", "1"), ("[{\"x\":1}] | .[0].[\"x\"]", "null", "1"),
+]
+test "identity, fields, indexes, slices and iteration match jq" {
+    check_eval(ACCESS)?
+    assert run_filter(".", "{\"b\":1,\"a\":[1,2]}", false)? == "{\n  \"b\": 1,\n  \"a\": [\n    1,\n    2\n  ]\n}"
+}
+
+priv const FLOW: [(str, str, str); 16] = [
+    (".a, .b", "{\"a\":1,\"b\":2}", "1\n2"), ("[.[] | . * 2]", "[1,2,3]", "[2,4,6]"),
+    (".[] | select(. > 1, . > 2)", "[1,2,3]", "2\n3\n3"),
+    ("{a, b: .x}", "{\"a\":1,\"x\":2}", "{\"a\":1,\"b\":2}"),
+    ("{(.k): .v}", "{\"k\":\"name\",\"v\":9}", "{\"name\":9}"),
+    ("if . == 1 then \"one\" elif . == 2 then \"two\" else \"many\" end", "2", "\"two\""),
+    ("if . == 2 then \"y\" end", "1", "1"), ("if . == 1 then \"y\" else empty end", "2", ""),
+    (". // \"fallback\"", "false", "\"fallback\""), (". // \"fallback\"", "0", "0"),
+    (".\"a\\(1)\"", "{\"a1\":99}", "99"), ("{\"a\\(1)\"}", "{\"a1\":99}", "{\"a1\":99}"), (".[empty]", "1", ""),
+    (".[empty:1]", "1", ""), (".[1:empty]", "1", ""), (".[\"a\":1]?", "[1,2]", ""),
+]
+priv const FLOW_NULL: [(str, str); 43] = [
+    ("{\"c d\": 1}", "{\"c d\":1}"), ("{\"\": 1}", "{\"\":1}"), ("{a: (1,2)}", "{\"a\":1}\n{\"a\":2}"),
+    ("{a: (1,2), b: (3,4)}", "{\"a\":1,\"b\":3}\n{\"a\":1,\"b\":4}\n{\"a\":2,\"b\":3}\n{\"a\":2,\"b\":4}"),
+    ("{a: 1, b: 2, a: 3}", "{\"a\":3,\"b\":2}"),
+    ("if (true, false) then 1 elif false then 2 else 3 end", "1\n3"), (". // \"fallback\"", "\"fallback\""),
+    ("null // false // 3", "3"), ("(1,null,2) // 9", "1\n2"), ("1, 2 | . + 10", "11\n12"),
+    ("1, 2, 3 | . * 10", "10\n20\n30"), ("[1, 2 | . + 1]", "[2,3]"), ("1 | ., . + 1 | . * 10", "10\n20"),
+    ("{a: 1, b: 2}", "{\"a\":1,\"b\":2}"), ("{a: 1, b: 2} | .a, .b", "1\n2"),
+    ("{a: (1 | . + 1), b: 2}", "{\"a\":2,\"b\":2}"), ("(1,2) + (10,20)", "11\n12\n21\n22"),
+    ("(1,2) + (10,20) + (100,200)", "111\n112\n121\n122\n211\n212\n221\n222"), ("(1/0) + empty", ""),
+    ("(1/0) + 1 + empty", ""), ("{a: empty, b: (1/0)}", ""), ("{(empty): (1/0)}", ""),
+    ("{a: (1,2), b: empty, c: (1/0)}", ""),
+    ("1 < 2, 2 <= 2, \"a\" < \"b\", null < false", "true\ntrue\ntrue\ntrue"),
+    ("[] < {}, {} < []", "true\nfalse"), ("1 == 1.0, 1.10 == 1.1", "true\ntrue"),
+    ("{\"a\":1,\"b\":2} == {\"b\":2,\"a\":1}", "true"), ("true and false, true or false", "false\ntrue"),
+    ("false and (1/0)", "false"), ("null and (1/0)", "false"), ("true or (1/0)", "true"),
+    ("0 or (1/0)", "true"), ("false and empty", "false"), ("true or empty", "true"), ("empty and (1/0)", ""),
+    ("empty or (1/0)", ""), ("(false, true) and (true, false)", "false\ntrue\nfalse"),
+    ("(true, false) or (true, false)", "true\ntrue\nfalse"),
+    ("\"a\\(1,2)b\\(3,4)\"", "\"a1b3\"\n\"a2b3\"\n\"a1b4\"\n\"a2b4\""), ("\"a\\(empty)b\"", ""),
+    ("\"outer \\(\"a\\(1+2)b\") end\"", "\"outer a3b end\""), ("([1,2],[10,20])[0,1]", "1\n10\n2\n20"),
+    (".[\"a\":\"b\"]", "null"),
+]
+test "constructors, pipes, commas, comparisons and control flow match jq" {
+    check_eval(FLOW)?
+    check_null(FLOW_NULL)?
+}
+
+test "object values take jq 1.8 expressions on both sides of a pipe" {
+    expect_eval("{total: .price * .qty, ok: .qty > 0}", r#"{"price":2,"qty":3}"#, r#"{"total":6,"ok":true}"#)?
+    check_null([
+        ("{a: 1 | . + 1, b: 2}", r#"{"a":2,"b":2}"#),
+        ("{a: 1 + 2 | . * 3, b: .x // 4}", r#"{"a":9,"b":4}"#),
+        ("{a: if . then 1 else 2 end, b: try error(3) catch .}", r#"{"a":2,"b":3}"#),
+        (r"{a: reduce (1,2) as $i (0; . + $i)}", r#"{"a":3}"#),
+        (r"[{a: foreach (1,2) as $i (0; . + $i)}]", r#"[{"a":1},{"a":3}]"#),
+        ("{a: .x |= 1, b: 2?}", r#"{"a":{"x":1},"b":2}"#),
+    ])?
+}
+
+test "an odd backslash run continues a comment across LF or CRLF" {
+    for newline in ["\n", "\r\n"] {
+        expect_eval("[1,#\\${newline}2,\n3]", "null", "[1,3]")?
+        expect_eval("[1,#\\\\${newline}2,\n3]", "null", "[1,2,3]")?
+        expect_eval("[1,#\\\\\\${newline}2,\\${newline}3,\n4]", "null", "[1,4]")?
+    }
+    expect_eval("[1,#\\\r2,\n3]", "null", "[1,3]")?
+    expect_eval("[1,#\\\n\n2]", "null", "[1,2]")?
+    expect_eval("1 #\\", "null", "1")?
+    check_cli([
+        CliCase { stdin: "", flags: .Null, filter: "1 + #a\\\nb\\\nc", rc: 3, out: "", err: .Contains("line 3:") },
+        CliCase { stdin: "", flags: .Null, filter: "1 + #a\\\r\n", rc: 3, out: "", err: .Contains("line 1:") },
+    ])?
+}
+
+test "EOF points to the comment terminator or the following blank line" {
+    // bjq appends one space per byte before the error: none for column 1, eight for column 9.
+    assert r2_fault("1 + #\\\nabc\n\n", "null").path == " at <top-level>, line 3:\n"
+    assert r2_fault("1 + #\\\nabc\r\n\n", "null").path == " at <top-level>, line 3:\n"
+    assert r2_fault("1 + #abc\n\n", "null").path == " at <top-level>, line 2:\n"
+    assert r2_fault("1 + #abc\n", "null").path == " at <top-level>, line 1:\n1 + #abc        "
+    assert r2_fault("1 + #abc\r\n", "null").path == " at <top-level>, line 1:\n1 + #abc\r        "
+}
+
+priv const STRICT: [(str, str); 23] = [
+    ("reduce range(93) as $$_ (nan; [{foo:.}]) | [. < ., . <= ., . > ., . >= ., . == ., . != .]", "[true,true,false,false,true,false]"),
+    ("nan | [. == ., . != .]", "[false,true]"),
+    ("[nan] as $$a | [$$a == $$a, $$a != $$a, $$a[0] == $$a[0]]", "[true,false,false]"),
+    ("{x:[[nan]], y:[[nan]]} | [.x == .x, .x[0] == .x[0], .x == .y]", "[true,true,false]"),
+    ("[nan] | [(. | .) == ., ((. == .) == true) == true]", "[true,true]"),
+    ("[[nan] == [nan], {x:nan} == {x:nan}]", "[false,false]"),
+    ("[nan, 1] | [.[] == .[]]", "[false,false,false,true]"), ("1 | [.x? == .x?]", "[]"),
+    ("(1/0 // 2) + empty", ""), ("(1, 2) + (10, 20)", "11\n12\n21\n22"),
+    ("(null // 1, 2) + (10, 20)", "11\n12\n21\n22"), ("((1/0 // 2) + empty) * 3", ""),
+    ("((1/0 // 2) + 3/0) + empty", ""), ("((1/0 // 2) + empty) // 9", "9"),
+    ("(((1/0 // 2) + empty) // 9) + 100", "109"),
+    ("(((null // 2) + empty) // (8, 9)) + (10, 20)", "18\n19\n28\n29"), ("((1/0 // 2) and empty) + empty", ""),
+    ("(((1, 2) // 99) * (10, 20)) + (100, 200)", "110\n120\n120\n140\n210\n220\n220\n240"),
+    ("(((1/0 // 2) + empty) and 5) // 99", "99"), ("(((1/0 // 2) + empty) or 5) // 99", "99"),
+    ("(((false and (1/0)) or true) and empty) // 42", "42"),
+    ("[nan] as $$a | (($$a == $$a) and true) and true", "true"),
+    ("1 | ((.x? == .x?) and true) // 42", "42"),
+]
+test "strict binary chains and shared NaN equality match jq" { check_null(STRICT)? }
+
+// --- Values, collections and strings ---
+
+priv const ENTRIES: [(str, str, str); 21] = [
+    ("length", "\"abcd\"", "4"), ("length", "-5", "5"), ("keys", "{\"b\":1,\"a\":2}", "[\"a\",\"b\"]"),
+    ("keys", "[5,6]", "[0,1]"), ("keys_unsorted", "{\"b\":1,\"a\":2}", "[\"b\",\"a\"]"),
+    ("type", "[]", "\"array\""), ("has(\"a\"), has(\"z\")", "{\"a\":1}", "true\nfalse"),
+    ("map(.n)", "[{\"n\":1},{\"n\":2}]", "[1,2]"),
+    ("map(type)", "{\"a\":1,\"b\":\"x\"}", "[\"number\",\"string\"]"),
+    ("to_entries", "{\"b\":2,\"a\":1}", "[{\"key\":\"b\",\"value\":2},{\"key\":\"a\",\"value\":1}]"),
+    ("to_entries | from_entries", "{\"b\":2,\"a\":1}", "{\"b\":2,\"a\":1}"),
+    ("from_entries", "[{\"name\":\"c\",\"value\":3},{\"Name\":\"d\",\"Value\":4}]", "{\"c\":3,\"d\":4}"),
+    ("from_entries", "[{\"key\":\"a\",\"\":99}]", "{\"a\":null}"),
+    ("from_entries", "[{\"key\":\"a\",\"value\":false,\"\":99}]", "{\"a\":false}"),
+    ("from_entries", "[{\"key\":\"a\",\"value\":null,\"Value\":7}]", "{\"a\":null}"),
+    ("from_entries", "[{\"key\":\"a\",\"Value\":7}]", "{\"a\":7}"),
+    ("from_entries", "[{\"key\":\"a\"}]", "{\"a\":null}"),
+    ("from_entries", "[{\"key\":\"\",\"value\":1}]", "{\"\":1}"),
+    ("from_entries", "[{\"key\":false,\"Key\":\"b\",\"value\":1}]", "{\"b\":1}"),
+    ("from_entries", "[{\"key\":null,\"Key\":\"b\",\"value\":1}]", "{\"b\":1}"),
+    ("from_entries", "[{\"key\":\"a\",\"value\":1},{\"key\":\"b\",\"value\":2},{\"key\":\"a\",\"value\":3}]", "{\"a\":3,\"b\":2}"),
+]
+test "length, keys, type, has, map and entries match jq" { check_eval(ENTRIES)? }
+
+/// jq 1.8 stops seeding last() with null, and add preserves single-element literal digits.
+priv const COLLECT: [(str, str, str); 30] = [
+    ("sort", "[3,\"a\",[1],null,true,false,2]", "[null,false,true,2,3,\"a\",[1]]"),
+    ("unique", "[3,1,2,1,3]", "[1,2,3]"),
+    ("unique", "[{\"a\":1},{\"a\":1},{\"b\":1}]", "[{\"a\":1},{\"b\":1}]"), ("reverse", "[1,2,3]", "[3,2,1]"),
+    ("add", "[1,2,3]", "6"), ("add", "[]", "null"), ("first, last", "[1,2,3]", "1\n3"), ("last(.[])", "[]", ""),
+    ("last(.[] | select(. > 5))", "[1,9,2]", "9"), ("[last(.[])]", "[1,2]", "[2]"), ("add", "[-0.0]", "-0.0"),
+    ("add", "[-0.0, -0.0]", "-0"), ("add", "[-0, -0]", "-0"), ("add(.[])", "[-0, -0]", "-0"),
+    (".[0] + .[1]", "[-0, -0]", "-0"), (". - 0", "-0", "-0"),
+    ("group_by(.k)", "[{\"k\":2,\"v\":1},{\"k\":1,\"v\":2},{\"k\":2,\"v\":3}]", "[[{\"k\":1,\"v\":2}],[{\"k\":2,\"v\":1},{\"k\":2,\"v\":3}]]"),
+    ("sort_by(.k)", "[{\"k\":2,\"v\":\"a\"},{\"k\":1,\"v\":\"b\"},{\"k\":2,\"v\":\"c\"}]", "[{\"k\":1,\"v\":\"b\"},{\"k\":2,\"v\":\"a\"},{\"k\":2,\"v\":\"c\"}]"),
+    ("unique_by(.k)", "[{\"k\":2,\"v\":\"a\"},{\"k\":1,\"v\":\"b\"},{\"k\":2,\"v\":\"c\"}]", "[{\"k\":1,\"v\":\"b\"},{\"k\":2,\"v\":\"a\"}]"),
+    ("min", "[1,1.0,2]", "1"), ("max", "[1,1.0,0]", "1.0"),
+    ("min_by(.k)", "[{\"k\":1,\"v\":\"a\"},{\"k\":1,\"v\":\"b\"}]", "{\"k\":1,\"v\":\"a\"}"),
+    ("max_by(.k)", "[{\"k\":1,\"v\":\"a\"},{\"k\":1,\"v\":\"b\"}]", "{\"k\":1,\"v\":\"b\"}"),
+    ("first(.[] | 10 / .)", "[1, 0]", "10"), ("map_values(., .+10)", "{\"a\":1,\"b\":2}", "{\"a\":1,\"b\":2}"),
+    ("map_values(., .+10)", "[1,2]", "[1,2]"), ("map_values(empty)", "{\"a\":1,\"b\":2}", "{}"),
+    ("tojson | fromjson", "{\"a\":[1,true,null]}", "{\"a\":[1,true,null]}"),
+    ("fromjson", "\"{\\\"a\\\":1,\\\"b\\\":2,\\\"a\\\":3}\"", "{\"a\":3,\"b\":2}"),
+    ("utf8bytelength", "\"hé😀\"", "7"),
+]
+priv const COLLECT_NULL: [(str, str); 27] = [
+    ("last(empty)", ""), ("[last(empty)]", "[]"), ("first(empty)", ""), ("[first(empty)]", "[]"),
+    ("last(1,2,3)", "3"), ("first(1,2,3)", "1"), ("[1.10] | add", "1.10"), ("[null, 1.10, null] | add", "1.10"),
+    ("[1.10, 0] | add", "1.1"), ("[1e2] | add", "1E+2"), ("[-0.0, -0.0] | add", "0"),
+    ("add((-0.0, -0.0))", "0"), ("[null, \"ab\", null, \"cd\"] | add", "\"abcd\""),
+    ("[null, [1,2], null, [3]] | add", "[1,2,3]"),
+    ("[{\"a\":1,\"b\":2}, null, {\"b\":9,\"c\":3}] | add", "{\"a\":1,\"b\":9,\"c\":3}"),
+    ("[true] | add", "true"), ("[null, null] | add", "null"), ("first(1, (1/0))", "1"), ("last(1, 2, 3)", "3"),
+    ("1 | in([10,20])", "true"), ("\"a\" | in(null)", "false"), ("[1] | inside([1,2])", "true"),
+    ("[last(last(empty))]", "[]"), ("[last(null,empty)]", "[null]"), ("[last(1,2,false)]", "[false]"),
+    ("[last(1,limit(0;2))]", "[1]"), ("[last(foreach range(5) as $$x (0; .+$$x))]", "[10]"),
+]
+test "sort, unique, reverse, add, first, last and collections match jq" {
+    check_eval(COLLECT)?
+    check_null(COLLECT_NULL)?
+}
+
+priv const IMPLODE: [(str, str, str); 11] = [
+    ("implode", "[55296]", "\"\u{fffd}\""), ("implode", "[57343]", "\"\u{fffd}\""),
+    ("implode", "[65, 55296, 66]", "\"A\u{fffd}B\""), ("implode", "[-1]", "\"\u{fffd}\""),
+    ("implode", "[1114112]", "\"\u{fffd}\""), ("implode", "[1e30]", "\"\u{fffd}\""),
+    ("implode", "[-1e30]", "\"\u{fffd}\""), ("implode", "[1.5]", "\"\\u0001\""),
+    ("implode", "[-0.5]", "\"\\u0000\""), ("implode", "[0]", "\"\\u0000\""),
+    ("implode", "[1114111]", "\"\u{10ffff}\""),
+]
+test "implode maps surrogates and out-of-range numbers to U+FFFD" { check_eval(IMPLODE)? }
+
+priv const STRINGS: [(str, str, str); 40] = [
+    ("contains(\"bc\")", "\"abcd\"", "true"), ("contains([2,3])", "[1,2,3,4]", "true"),
+    ("contains({\"a\":{\"b\":1}})", "{\"a\":{\"b\":1,\"c\":2}}", "true"),
+    ("startswith(\"abc\"), endswith(\"def\")", "\"abcdef\"", "true\ntrue"),
+    ("ascii_downcase, ascii_upcase", "\"AbCé\"", "\"abcé\"\n\"ABCé\""),
+    ("split(\",\")", "\"a,b,,c\"", "[\"a\",\"b\",\"\",\"c\"]"),
+    ("join(\"-\")", "[\"x\",1,null,true]", "\"x-1--true\""), ("startswith(empty)", "\"abc\"", ""),
+    ("split(empty)", "\"a,b\"", ""), ("join(empty)", "[\"a\",\"b\"]", ""),
+    ("startswith(\"a\", \"b\")", "\"abc\"", "true\nfalse"),
+    ("split(\",\", \"b\")", "\"a,b\"", "[\"a\",\"b\"]\n[\"a,\",\"\"]"),
+    ("join(\",\", \"-\")", "[\"a\",\"b\"]", "\"a,b\"\n\"a-b\""), ("contains([null])", "[1]", "false"),
+    ("contains([null])", "[1,null]", "true"), ("contains({\"a\":null})", "{\"a\":1}", "false"),
+    ("contains({\"a\":null})", "{\"a\":null}", "true"), ("contains([\"a\"])", "[1,2]", "false"),
+    ("contains({\"a\":\"x\"})", "{\"a\":1}", "false"), ("has(-0.1)", "[10,20]", "true"),
+    ("has(-0.5)", "[10,20]", "true"), ("has(-0.9)", "[10,20]", "true"), ("has(-0.1)", "[]", "false"),
+    ("has(-1.0)", "[10,20]", "false"), ("has(-1)", "[10,20]", "false"), ("has(0)", "[10,20]", "true"),
+    ("has(0.5)", "[10,20]", "true"), ("has(1.9)", "[10,20]", "true"), ("has(2)", "[10,20]", "false"),
+    ("has(1e30)", "[10,20]", "false"), ("has(-1e30)", "[10,20]", "false"), ("contains(true)", "true", "true"),
+    ("contains(false)", "false", "true"), ("contains([false])", "[true]", "false"),
+    ("contains({\"a\":false})", "{\"a\":true}", "false"), ("contains(1)", "0", "false"),
+    ("split(\",\")", "\"\"", "[]"), ("split(\"\")", "\"\"", "[]"),
+    ("split(\"\")", "\"abc\"", "[\"a\",\"b\",\"c\"]"), ("split(\"\")", "\"café🚀\"", "[\"c\",\"a\",\"f\",\"é\",\"🚀\"]"),
+]
+priv const STRINGS_NULL: [(str, str); 18] = [
+    ("contains(null)", "true"),
+    ("\"aaaa\" | indices(\"aa\")", "[0,1,2]"), ("\"h\u{e9}llo\" | indices(\"l\")", "[2,3]"),
+    ("\"h\u{e9}llo\" | [index(\"l\"), rindex(\"l\"), index(\"\u{e9}\"), rindex(\"o\")]", "[2,3,1,4]"),
+    ("\"😀😁😀😁😀\" | [indices(\"😀😁\"), index(\"😀😁\"), rindex(\"😀😁\")]", "[[0,2],0,2]"),
+    ("\"ééé\" | [indices(\"éé\"), index(\"éé\"), rindex(\"éé\")]", "[[0,1],0,1]"),
+    ("\"a\\u0000b\\u0000a\" | [indices(\"a\"), indices(\"\\u0000\"), index(\"b\"), rindex(\"a\")]", "[[0,4],[1,3],2,4]"),
+    ("[(\"abc\" | indices(\"\")), (\"abc\" | index(\"\")), (\"abc\" | rindex(\"\"))]", "[[],null,null]"),
+    ("[1,2,1] | indices(1)", "[0,2]"), ("[1,2,3,1,2] | indices([1,2])", "[0,3]"),
+    ("[1,2,3] | index(3), rindex(3)", "2\n2"), ("\"abc\" | index(\"z\")", "null"),
+    ("\"foo.rb\" | ltrimstr(\"foo.\")", "\"rb\""), ("\"foo.rb\" | rtrimstr(\".rb\")", "\"foo\""),
+    ("\"foo\" | ltrimstr(\"x\")", "\"foo\""), ("\"  x  \" | ltrim", "\"x  \""),
+    ("\"  x  \" | rtrim", "\"  x\""), ("\"  x  \" | ltrim | rtrim", "\"x\""),
+]
+test "string builtins, contains and has match jq" {
+    check_eval(STRINGS)?
+    check_null(STRINGS_NULL)?
+}
+
+priv const CONV: [(str, str, str); 25] = [
+    ("tostring", "[1,\"x\"]", "\"[1,\\\"x\\\"]\""), ("tonumber", "\"1.5\"", "1.5"),
+    (".[0.5:2.5]", "[0,1,2,3,4]", "[0,1,2]"), (".[-2.5:-0.5]", "[0,1,2,3,4]", "[2,3,4]"),
+    (".[0.5:2.5]", "\"abcde\"", "\"abc\""), (".[-2.5:-0.5]", "\"héllo\"", "\"llo\""),
+    (".[:-0.0]", "\"abc\"", "\"\""), (". as $$i | \"abc\"[:$$i]", "-0.0", "\"\""),
+    (".[(1e309-1e309):2]", "[0,1,2,3]", "[0,1]"), (".[1:(1e309-1e309)]", "[0,1,2,3]", "[1,2,3]"),
+    ("add", "{\"a\":1,\"b\":2,\"c\":3}", "6"), ("add", "{}", "null"),
+    ("join(\",\")", "{\"a\":\"x\",\"b\":null,\"c\":1}", "\"x,,1\""),
+    ("from_entries", "{\"x\":{\"key\":\"a\",\"value\":1},\"y\":{\"name\":\"b\",\"Value\":2}}", "{\"a\":1,\"b\":2}"),
+    ("join(empty)", "123", ""), ("split(empty)", "123", ""), ("startswith(empty)", "123", ""),
+    ("endswith(empty)", "123", ""), ("tonumber", "\"+1.5\"", "1.5"), ("tonumber", "\"01\"", "1"),
+    ("tonumber", "\".5\"", "0.5"), ("tonumber", "\"1.\"", "1"), ("tonumber | type", "\"NaN\"", "\"number\""),
+    ("tonumber", "\"Infinity\"", "1.7976931348623157e+308"),
+    ("tonumber", "\"-Infinity\"", "-1.7976931348623157e+308"),
+]
+priv const CONV_NULL: [(str, str); 11] = [
+    ("tostring", "\"null\""), ("\"nan\" | tonumber", "null"), ("\"nAn\" | tonumber", "null"),
+    ("\"-nan\" | tonumber", "null"), ("\"NaN\" | tonumber | type", "\"number\""),
+    ("\"infinity\" | tonumber", "1.7976931348623157e+308"), ("\"+inf\" | tonumber", "1.7976931348623157e+308"),
+    ("\"-Infinity\" | tonumber", "-1.7976931348623157e+308"), ("\"sNaN0\" | tonumber | type", "\"number\""),
+    ("has(\"a\")", "false"), ("has(0)", "false"),
+]
+test "tostring, tonumber, float slices and null/object builtins match jq" {
+    check_eval(CONV)?
+    check_null(CONV_NULL)?
+}
+
+priv const EQ: [(str, str, str); 10] = [
+    (". == {\"a\":1,\"a\":2}", "{\"a\":1,\"a\":2}", "true"), (". == {\"a\":2}", "{\"a\":1,\"a\":2}", "true"),
+    (". == {\"a\":2}", "{\"a\":2,\"a\":1}", "false"),
+    (". == {\"b\":3,\"a\":2}", "{\"a\":1,\"a\":2,\"b\":3}", "true"),
+    (". == {\"a\":1,\"a\":1}", "{\"a\":1}", "true"), (". == .", "{\"a\":1,\"a\":2}", "true"),
+    (". > {\"a\":2}", "{\"a\":1,\"a\":2}", "false"), (". < {\"a\":2}", "{\"a\":1,\"a\":2}", "false"),
+    ("unique | length", "[{\"a\":1,\"a\":2},{\"a\":3},{\"a\":2}]", "2"),
+    ("unique | length", "[{\"a\":2},{\"a\":3},{\"a\":1,\"a\":2}]", "2"),
+]
+test "value_eq and value_cmp are reflexive and last-wins on duplicate keys" {
+    check_eval(EQ)?
+    // Exercise indexed ObjAccum path (>= OBJ_MAP_THRESHOLD) with duplicate keys.
+    let big_a = "{\"k0\":999"
+    let big_b = "{"
+    for i in 0..40 {
+        big_a.push(",\"k$i\":$i")
+        if i > 0 { big_b.push(",") }
+        big_b.push("\"k$i\":$i")
+    }
+    big_a.push("}")
+    big_b.push("}")
+    let va = decode_strict_str(big_a)?
+    let vb = decode_strict_str(big_b)?
+    assert value_eq(va, va)
+    assert value_eq(va, vb)
+    assert value_eq(vb, va)
+}
+
+priv const GROUP: [(str, str); 19] = [
+    ("[{\"k\":\"b\"},{\"k\":\"a\"},{\"k\":\"b\"},{\"k\":\"c\"}] | group_by(.k) | map(map(.k))", "[[\"a\"],[\"b\",\"b\"],[\"c\"]]"),
+    ("[{\"k\":\"b\",\"n\":1},{\"k\":\"a\",\"n\":2},{\"k\":\"b\",\"n\":3}] | group_by(.k) | map(map(.n))", "[[2],[1,3]]"),
+    ("[{\"k\":1},{\"k\":1.0},{\"k\":2}] | group_by(.k) | map(length)", "[2,1]"),
+    ("[{\"k\":\"b\"},{\"x\":1},{\"k\":\"a\"}] | group_by(.k)", "[[{\"x\":1}],[{\"k\":\"a\"}],[{\"k\":\"b\"}]]"),
+    ("[3,1,1,2] | group_by(.) | length", "3"), ("[1,2] | group_by(empty) | length", "1"),
+    ("[{\"k\":\"a\",\"j\":2},{\"k\":\"a\",\"j\":1}] | group_by(.k, .j) | map(map(.j))", "[[1],[2]]"),
+    ("[] | group_by(.k)", "[]"), ("[range(40) | {k: (. % 3)}] | group_by(.k) | map(length)", "[14,13,13]"),
+    ("[range(60) | {k: (\"k\" + ((. % 7) | tostring))}] | group_by(.k) | map(length)", "[9,9,9,9,8,8,8]"),
+    ("[range(50) | {k: (if . % 2 == 0 then null else \"x\" end)}] | group_by(.k) | map(length)", "[25,25]"),
+    ("[range(200) | {k: (. % 5), n: .}] | group_by(.k) | map(map(.n)) | length", "5"),
+    ("[range(200) | {k: (. % 5), n: .}] | group_by(.k) | map(map(.n)) | .[0] | .[0:4]", "[0,5,10,15]"),
+    ("[range(40) | {k: (. % 3)}] | sort_by(.k) | map(.k) | length", "40"),
+    ("[range(40) | {k: (. % 3)}] | unique_by(.k) | map(.k)", "[0,1,2]"),
+    ("[range(40) | {k: (. % 3)}] | sort_by(.k) | map(.k) | .[0:3]", "[0,0,0]"),
+    ("[{\"k\":\"b\"},{\"k\":\"a\"},{\"k\":\"b\"}] | unique_by(.k) | map(.k)", "[\"a\",\"b\"]"),
+    ("[{\"k\":\"b\"},{\"k\":\"a\"},{\"k\":\"a\"}] | sort_by(.k) | map(.k)", "[\"a\",\"a\",\"b\"]"),
+    ("[{\"k\":2,\"n\":\"x\"},{\"k\":1,\"n\":\"y\"},{\"k\":2,\"n\":\"z\"}] | group_by(.k) | map(map(.n))", "[[\"y\"],[\"x\",\"z\"]]"),
+]
+test "group_by, unique_by and sort_by stay stable across sizes" { check_null(GROUP)? }
+
+// --- Numbers and their bytes ---
+
+priv const ARITH: [(str, str, str); 11] = [
+    (". + [3]", "[1,2]", "[1,2,3]"), (". + \"cd\", . * 3", "\"ab\"", "\"abcd\"\n\"ababab\""),
+    (". + {\"b\":2}", "{\"a\":1}", "{\"a\":1,\"b\":2}"), (". - [1]", "[1,2,3,1]", "[2,3]"),
+    (". * {\"a\":{\"c\":2}}", "{\"a\":{\"b\":1}}", "{\"a\":{\"b\":1,\"c\":2}}"),
+    (". - [9007199254740992,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]", "[9007199254740992,9007199254740993,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]", "[9007199254740993]"),
+    (". - ([9007199254740992 + 0] + [range(16)])", "[9007199254740992,9007199254740993,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]", "[]"),
+    (".[-9223372036854775808]", "[1,2,3]", "null"), (".[-9223372036854775808:]", "[1,2,3]", "[1,2,3]"),
+    (".[:9223372036854775808]", "[1,2,3]", "[1,2,3]"),
+    // GitHub issue #241: * / % associate left to right.
+    ("10 / . * 3", "5", "6"),
+]
+priv const ARITH_NULL: [(str, str); 44] = [
+    ("1 + 2 * 3, (1 + 2) * 3, 7 % 3, 7 / 2, -7 % 3, -7 / 2", "7\n9\n1\n3.5\n-1\n-3.5"),
+    ("1e30 % 3", "1"), ("-1e30 % 3", "-2"), ("-(1e30 % 3)", "-1"), ("5 % 1e30", "5"),
+    ("(-6) % 3", "0"), ("-6 % 3", "0"), ("-(6 % 3)", "-0"),
+    ("1 / 3", "0.3333333333333333"), ("0.1 + 0.2", "0.30000000000000004"), ("1e16 * 1", "1e+16"),
+    ("([range(20)] + [20, 21]) - [range(20)]", "[20,21]"),
+    ("[0, 1.0, 1e0, -0, 1.5, 2, null, true, false, \"a\", \"b\", [1], {\"k\":1}, 99, 100, 101] - ([range(18)] + [null, true, \"a\"])", "[1.5,false,\"b\",[1],{\"k\":1},99,100,101]"),
+    ("[-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] - ([range(-5; 12; 2)] + [range(100; 108)])", "[-4,-2,0,2,4,6,8,10]"),
+    ("([range(30)] + [null, true, \"foobar\"]) | contains([range(0; 30; 2)] + [null, true, 1.0, -0])", "true"),
+    ("[range(30)] | contains([range(0; 30; 2)] + [999])", "false"),
+    ("[range(30)] | contains([range(0; 30; 2)] + [nan])", "false"),
+    ("([range(20)] + [\"foobar\"]) | contains([range(16)] + [\"bar\"])", "true"),
+    ("[9007199254740992,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15] | contains([9007199254740993,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15])", "false"),
+    ("([9007199254740992 + 0] + [range(16)]) | contains([9007199254740993,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15])", "true"),
+    ("([range(20)] + [1.5]) | contains([range(16)] + [1.5])", "true"), ("-(-3)", "3"), ("-(-3.5)", "3.5"),
+    ("(-3 | length)", "3"), ("(-3.7 | length)", "3.7"), ("-(-7) % 3", "1"), ("-9223372036854775808 % -1", "0"),
+    ("\"\" * 1e20", "\"\""), ("\"x\" * -1", "null"), ("\"x\" * 0", "\"\""), ("\"ab\" * 2", "\"abab\""),
+    // repeat_str guards huge float counts without fptosi overflow.
+    ("\"\" * 1e30", "\"\""), ("\"a\" * 0.9", "\"\""), ("\"a\" * -1e30", "null"),
+    // GitHub issue #241: * / % associate left to right.
+    ("16/4/2", "2"), ("7 % 4 * 2", "6"), ("6 / 3 * 2", "4"), ("6 * 3 / 2", "9"), ("12 / 2 % 4", "2"),
+    ("12 % 5 / 2", "1"), ("6 / -3 / 2", "-1"), ("6 * -3 / 2", "-9"), ("-6 / 3 * 2", "-4"), ("24 % 7 * 2", "6"),
+]
+test "arithmetic, remainder, precedence, wide arrays and 2^53 boundary match jq" {
+    check_eval(ARITH)?
+    check_null(ARITH_NULL)?
+    let nan_val: Value = .Number(std.json.Number { text: "NaN" })
+    let one_val: Value = .Number(std.json.Number { text: "1" })
+    assert value_mod(nan_val, one_val)? is .Number(std.json.Number { text: "+nan" })
+    assert value_mod(one_val, nan_val)? is .Number(std.json.Number { text: "+nan" })
+}
+
+/// Written numbers keep their digits; exponents follow decNumber's 999999999 cap and subnormal rounding.
+priv const NUMFMT: [(str, str, str); 37] = [
+    (".", "1.10", "1.10"), (".", "3.000", "3.000"), (".", "-0", "-0"), (".", "1e2", "1E+2"),
+    (".", "1.10e2", "110"), (".", "1.2300e-5", "0.000012300"), (".", "1e400", "1E+400"),
+    (".", "9007199254740993", "9007199254740993"), (".", "0.5e1", "5"), (".", "0.05e1", "0.5"),
+    (".", "0.10e1", "1.0"), (".", "0.0e0", "0.0"), (".", "-0.0e0", "-0.0"), (".", "0e-100", "0E-100"),
+    (".", "123.456e2", "12345.6"), (".", "1e+10000000", "1E+10000000"), (".", "1e-10000000", "1E-10000000"),
+    (".", "1e999999999", "1E+999999999"), (".", "0.1e1000000000", "1E+999999999"),
+    (".", "1e1000000000", "1.7976931348623157e+308"), (".", "-1e1000000000", "-1.7976931348623157e+308"),
+    (".", "0e1000000000", "0E+999999999"), (".", "1e100000000000000000000", "1.7976931348623157e+308"),
+    (".", "1e+0000000000000002", "1E+2"), (".", "1e-1147483646", "1E-1147483646"),
+    (".", "123e-1147483646", "1.23E-1147483644"), (".", "123e-1147483647", "1.2E-1147483645"),
+    (".", "123e-1147483648", "1E-1147483646"), (".", "4e-1147483647", "0E-1147483646"),
+    (".", "5e-1147483647", "1E-1147483646"), (".", "15e-1147483647", "2E-1147483646"),
+    (".", "25e-1147483647", "3E-1147483646"), (".", "95e-1147483647", "1.0E-1147483645"),
+    (".", "995e-1147483647", "1.00E-1147483644"), (".", "1e-999999999999999999999", "0E-1147483646"),
+    (".", "-1e-999999999999999999999", "-0E-1147483646"), (".", "0e-999999999999999999999", "0E-1147483646"),
+]
+test "written numbers, exponents and decNumber underflow match jq" { check_eval(NUMFMT)? }
+
+/// Two literals compare as exact decimals; computed operands round through f64. Tiny fractions (< 1e-6) format as E-7+.
+priv const DEC: [(str, str, str); 11] = [
+    (". == 0", "-0", "true"), (".[0] == .[1]", "[-0,0]", "true"), (". == -0", "-0", "true"),
+    (".", "0.0000001", "1E-7"), (".", "0.0000000", "0E-7"), (".", "-0.0000000", "-0E-7"),
+    (".", "0.00000010", "1.0E-7"), (".", "0.000001", "0.000001"),
+    ("sort", "[-1e309, -1e310]", "[-1E+310,-1E+309]"), ("-.a % 3", "{\"a\":6}", "0"),
+    ("-(.a % 3)", "{\"a\":6}", "-0"),
+]
+priv const DEC_NULL: [(str, str); 34] = [
+    ("9007199254740993 == 9007199254740992", "false"), ("01", "1"), ("00", "0"), ("01.5", "1.5"),
+    ("00.0", "0.0"),
+    // jq 1.8 prints a negated zero query literal as 0 (jq 1.7 printed -0).
+    ("-00", "0"),
+    ("9007199254740992 == 9007199254740993.0", "false"),
+    ("1e309 == 1e310", "false"), ("1e-400 == 0", "false"),
+    ("1.00000000000000001 == 1.00000000000000002", "false"), ("1e309 == 1e308 * 2", "true"),
+    ("9007199254740993 == 9007199254740992 + 0", "true"), ("1e1000000000 == 1e2000000000", "true"),
+    ("5e-1147483647 == 1e-1147483646", "true"), ("1e-1147483647 == 0", "true"), ("-1e-400 < 0", "true"),
+    ("-1e-400 == 0", "false"), ("-1e-400 < 1e-400", "true"), ("-1e-1147483647 == 0", "true"),
+    ("-1e-1147483647 < 0", "false"), ("-5e-1147483647 < 0", "true"),
+    ("-5e-1147483647 == -1e-1147483646", "true"),
+    // Unary minus binds tighter than * / % (jq 1.8).
+    ("6 / -3 * 2", "-4"), ("6 / -(3 * 2)", "-1"),
+    ("6 / -3 % 2", "0"), ("(-1e30) % 3", "-2"), ("(-9223372036854775808) % 2", "0"),
+    ("(-9223372036854775808) % 3", "-2"), ("(-9223372036854775808) % -1", "0"), ("(1e309 - 1e309) % 1", "null"),
+    ("(1e309 - 1e309) % 1 | type", "\"number\""), ("(1e309 - 1e309) == (1e309 - 1e309)", "false"),
+    ("[1, -1e309, 1e309 - 1e309, 0] | sort", "[null,-1E+309,0,1]"),
+    ("[1e309 - 1e309, 1e309 - 1e309, 1] | unique", "[null,null,1]"),
+]
+test "exact decimal comparison, tiny fractions and i64.MIN mod match jq" {
+    check_eval(DEC)?
+    check_null(DEC_NULL)?
+    let fmt = Format { compact: true, sorted: false }
+    assert run_doc_bytes(".", b"0.0000001", fmt, .Json)? == "1E-7\n"
+    assert run_doc_bytes(".x", b"{\"x\":0.0000001}", fmt, .Json)? == "1E-7\n"
+    assert run_doc_bytes("add", b"[0.0000001]", fmt, .Json)? == "1E-7\n"
+    assert run_doc_bytes("select(.x == 123.0000000000000001)", b"{\"x\":123}", fmt, .Json)? == ""
+    assert run_doc_bytes("select(.x == 0.1)", b"{\"x\":0.1000000000000000001}", fmt, .Json)? == ""
+    assert run_doc_bytes("select(.x == 0.1)", b"{\"x\":0.10}", fmt, .Json)? == "{\"x\":0.10}\n"
+}
+
+/// jq 1.8 abs and unary minus keep lexical digits (e.g. trailing zeros, where jq 1.7 printed -12.5) and never add a sign to a literal zero.
+priv const SIGN: [(str, str, str); 29] = [
+    ("length", "-0", "0"), ("length", "-0.0", "0.0"), ("length", "-12.50", "12.50"), ("abs", "0.0", "0.0"),
+    ("abs", "-0.0", "-0.0"), ("abs", "-0e5", "-0E+5"), ("abs", "-12.50", "12.50"), ("abs", "-1e-400", "1E-400"),
+    ("abs", "-1e309", "1E+309"), ("abs", "-1e-1147483647", "-0E-1147483646"),
+    ("abs", "-5e-1147483647", "1E-1147483646"), ("-.", "12.50", "-12.50"), ("-.", "-12.50", "12.50"),
+    ("-.", "1e3", "-1E+3"), ("-.", "1.0e3", "-1.0E+3"), ("-.", "1e-3", "-0.001"), ("-.", "100", "-100"),
+    ("-.", "123456789012345678901234567890", "-123456789012345678901234567890"), ("-.", "0", "0"),
+    ("-.", "-0", "0"), ("-.", "0.0", "0.0"), ("-.", "-0.0", "0.0"), ("-.", "0.00", "0.00"),
+    ("-.", "0e5", "0E+5"), ("-.", "-0e5", "0E+5"), ("-. | -.", "12.50", "12.50"),
+    ("-.", "4e-1147483647", "0E-1147483646"), ("-.", "-4e-1147483647", "0E-1147483646"),
+    ("-.", "5e-1147483647", "-1E-1147483646"),
+]
+priv const SIGN_NULL: [(str, str); 30] = [
+    ("(-0) | length", "0"), ("(-0.0) | length", "0.0"), ("((0 * -1) | length)", "0"),
+    ("(-1e309) | length", "1E+309"), ("((-1e308 * 10) | length)", "1.7976931348623157e+308"),
+    ("(1e308 * 10) - (1e308 * 10)", "null"), ("(1e308 * 10) + (-1e308 * 10)", "null"),
+    ("(1e308 * 10) * 0", "null"), ("(1e308 * 10) / (1e308 * 10)", "null"), ("1e309 == (1e309 * 1)", "true"),
+    ("(-1e309) == (-1e308 * 10)", "true"), ("(1e308 * 10) == (1e308 * 100)", "true"),
+    ("(1e308 * 10) == 1.7976931348623157e+308", "false"), ("1e309 > 1.7976931348623157e+308", "true"),
+    ("-1e309 < -1.7976931348623157e+308", "true"), ("1e308 * 10", "1.7976931348623157e+308"),
+    ("-(1e308 * 10)", "-1.7976931348623157e+308"), ("1 / (1e308 * 10)", "0"), ("1 / (-1e308 * 10)", "-0"),
+    ("0.0 | abs", "0.0"), ("1.50 | abs", "1.50"), ("1e2 | abs", "1E+2"), ("-0.0 | abs", "0.0"),
+    ("-100.0 | abs", "100.0"), ("(0 * -1) | abs", "-0"), ("1 + 1 | -.", "-2"), ("-(0)", "0"),
+    ("-0.0 | [abs, floor, ceil, round]", "[0.0,0,0,0]"), ("(1 - 1) | -.", "-0"), ("(0 * -1) | -.", "0"),
+]
+test "length -0 normalization, Inf/NaN, abs and unary minus match jq" {
+    check_eval(SIGN)?
+    check_null(SIGN_NULL)?
+}
+
+// --- Query syntax and parser limits ---
+
+priv const SYNTAX: [(str, str, str); 24] = [
+    (".[1e2]", "[10,20,30]", "null"), (".[-1.5]", "[10,20,30]", "30"), (".[-0.5]", "[10,20,30]", "10"),
+    (".\"café\"", "{\"café\":9}", "9"), (".[1:3]?", "[1,2,3,4]", "[2,3]"), (".[:2]?", "[1,2,3,4]", "[1,2]"),
+    (".[2:]?", "[1,2,3,4]", "[3,4]"), (".[1:3]?", "\"abcd\"", "\"bc\""), (".[1:3]?", "42", ""),
+    (".[1:3]?", "{\"a\":1}", ""), (".[1:3]? // \"nope\"", "42", "\"nope\""), ("(.a)?", "42", ""),
+    ("(.[0])?", "42", ""), ("(.a)?", "{\"a\":1}", "1"), ("(1/0)?", "42", ""), ("(1, .a, 2)?", "42", "1"),
+    ("(.a, 1)?", "42", ""), ("(.a) ?", "42", ""), ("((.a)?)?", "42", ""),
+    ("(.a)? // \"fallback\"", "42", "\"fallback\""), ("(.a)? | length", "{\"a\":[1,2]}", "2"),
+    ("(.a)? | length", "42", ""), (".[.5]", "[10,20]", "10"), ("{a,}", "{\"a\":7}", "{\"a\":7}"),
+]
+priv const SYNTAX_NULL: [(str, str); 15] = [
+    ("1.", "1"), ("0.", "0"), ("1. + 2", "3"), ("[1., 2.]", "[1,2]"), ("1.e2", "1E+2"),
+    ("\"café\"", "\"café\""), ("\"😀x\"", "\"😀x\""), (".[1:3]?", "null"), (".5", "0.5"), ("-.5", "-0.5"),
+    (".50", "0.50"), (".5e2", "5E+1"), ("[.5, .25]", "[0.5,0.25]"), ("{\"a\":1,}", "{\"a\":1}"),
+    ("{\"a\":1, \"b\":2, }", "{\"a\":1,\"b\":2}"),
+]
+test "loose syntax, optional slices, leading-dot floats and shorthand match jq" {
+    check_eval(SYNTAX)?
+    check_null(SYNTAX_NULL)?
+    eval_with_var("{$$x, b: 2,}", "x", "hi", "{\"x\":\"hi\",\"b\":2}")?
+    eval_with_var("{$$k: 9}", "k", "dyn", "{\"dyn\":9}")?
+}
+
+/// jq 1.8.2 decodes lone low surrogates to U+FFFD and rejects unpaired high surrogates with rc=3.
+priv const QSTR_SURR: [(str, str); 5] = [
+    ("\"\\uDC00\\u0041\"", "\"\u{FFFD}A\""), ("\"\\uDC00\\uD83D\\uDE00\"", "\"\u{FFFD}😀\""),
+    ("\"\\uDFFF\"", "\"\u{FFFD}\""), ("\"\\uDC00\\(1)\"", "\"\u{FFFD}1\""), ("\"\\\\uD800\"", "\"\\\\uD800\""),
+]
+priv const QSTR_SURR_BAD: [str; 9] = [
+    "\"\\uD800\\u0041\"", "\"\\uD800\\uD800\\uDC00\"", "\"\\uD800\\uD801\"", "\"\\uD800\"",
+    "\"\\uD800\\uZZZZ\"", "\"\\uD800\\uDC0Z\"", "\"\\uD800\\u12\"", "\"\\uD800\\(1)\"", "\"abc\\uD800xyz\"",
+]
+test "query string surrogates and escape offsets match jq" {
+    check_null(QSTR_SURR)?
+    let s_bad = "\"\\uD800\\u123é\""
+    let end_bad = escape_run_end(s_bad, 1)
+    assert end_bad == 12
+    assert std.text.is_char_boundary(s_bad, end_bad)
+    let p_bad = parser(s_bad.clone(), [])
+    p_bad.at = 3
+    let out_bad = ""
+    let rejected_bad = try {
+        p_bad.push_escape_bounded('u', end_bad, mut out_bad)?
+        false
+    } catch {
+        Fault { .. } => true,
+    }
+    assert rejected_bad
+    let s_ok = "\"\\uD800\\uDC00\\u123é\""
+    let end_ok = escape_run_end(s_ok, 1)
+    assert end_ok == 18
+    assert std.text.is_char_boundary(s_ok, end_ok)
+    let p_ok = parser(s_ok.clone(), [])
+    p_ok.at = 3
+    let out_ok = ""
+    p_ok.push_escape_bounded('u', end_ok, mut out_ok)?
+    assert out_ok == "\u{10000}"
+    provide { std.sys.MemFs } {
+        for q in QSTR_SURR_BAD {
+            let (rc, out, err) = cli_text("", ["-cn", q.clone()])?
+            assert rc == 3 && out == "" && err.contains("Invalid \\uXXXX\\uXXXX surrogate pair escape")
+        }
+        let (rc_mid, _, err_mid) = cli_text("", ["-cn", "\"abc\\uD800xyz\""])?
+        assert rc_mid == 3 && err_mid.contains("Invalid \\uXXXX\\uXXXX surrogate pair escape at line 1, column 8 (while parsing '\"\\uD800\"')") && err_mid.contains(" at <top-level>, line 1:")
+        let (rc_hex, _, err_hex) = cli_text("", ["-cn", "\"\\uD80Z\""])?
+        assert rc_hex == 3 && err_hex.contains("Invalid characters in \\uXXXX escape at line 1, column 8 (while parsing '\"\\uD80Z\"')")
+        let (rc_short, _, err_short) = cli_text("", ["-cn", "\"\\u12\""])?
+        assert rc_short == 3 && err_short.contains("Invalid \\uXXXX escape at line 1, column 6 (while parsing '\"\\u12\"')")
+        let (rc_ishort, _, err_ishort) = cli_text("", ["-cn", "\"\\u12\\(1)\""])?
+        assert rc_ishort == 3 && err_ishort.contains("Invalid \\uXXXX escape at line 1, column 6 (while parsing '\"\\u12\"')")
+    }
+}
+
+test "bad escapes with non-ASCII characters report compile errors without trapping" {
+    let pair_msg = "Invalid \\uXXXX\\uXXXX surrogate pair escape at line 1, column 13 "
+        .concat("(while parsing '\"\\uD800\\u123\"')")
+    let quad_msg = "Invalid \\uXXXX escape at line 1, column 19 "
+        .concat("(while parsing '\"\\uD800\\uDC00\\u123\"')")
+    let pair_esc = "Invalid \\uXXXX\\uXXXX surrogate pair escape at line 1, column 11 "
+        .concat("(while parsing '\"\\uD800\\\u{00E9}\"')")
+    let pair_raw = "Invalid \\uXXXX\\uXXXX surrogate pair escape at line 1, column 8 "
+        .concat("(while parsing '\"\\uD800\"')")
+    let cases: [(str, str); 20] = [
+        ("\"\\\u{00E9}\"", "Invalid escape at line 1, column 5 (while parsing '\"\\\u{00E9}\"')"),
+        ("\"\\\u{20AC}\"", "Invalid escape at line 1, column 6 (while parsing '\"\\\u{20AC}\"')"),
+        ("\"\\\u{1F600}\"", "Invalid escape at line 1, column 7 (while parsing '\"\\\u{1F600}\"')"),
+        (
+            "\"\\\u{00E9}\\n\"",
+            "Invalid escape at line 1, column 5 (while parsing '\"\\\u{00E9}\"')",
+        ),
+        (
+            "\"\\n\\\u{00E9}\"",
+            "Invalid escape at line 1, column 7 (while parsing '\"\\n\\\u{00E9}\"')",
+        ),
+        (
+            "\"\\u123\u{00E9}\"",
+            "Invalid \\uXXXX escape at line 1, column 7 (while parsing '\"\\u123\"')",
+        ),
+        (
+            "\"\\u12\u{00E9}3\"",
+            "Invalid \\uXXXX escape at line 1, column 6 (while parsing '\"\\u12\"')",
+        ),
+        (
+            "\"\\u\u{00E9}123\"",
+            "Invalid \\uXXXX escape at line 1, column 4 (while parsing '\"\\u\"')",
+        ),
+        (
+            "\"\\u123\u{20AC}\"",
+            "Invalid \\uXXXX escape at line 1, column 7 (while parsing '\"\\u123\"')",
+        ),
+        (
+            "\"\\u1\u{1F600}\"",
+            "Invalid \\uXXXX escape at line 1, column 5 (while parsing '\"\\u1\"')",
+        ),
+        ("\"\\uD800\\u123\u{00E9}\"", pair_msg),
+        ("\"\\uD800\\uDC00\\u123\u{00E9}\"", quad_msg),
+        (
+            "\"\\u12\\\u{00E9}\"",
+            "Invalid characters in \\uXXXX escape at line 1, column 9 "
+                .concat("(while parsing '\"\\u12\\\u{00E9}\"')"),
+        ),
+        (
+            "\"\\u\\\u{1F600}\"",
+            "Invalid characters in \\uXXXX escape at line 1, column 9 "
+                .concat("(while parsing '\"\\u\\\u{1F600}\"')"),
+        ),
+        (
+            "\"\\u1\\\u{20AC}\"",
+            "Invalid characters in \\uXXXX escape at line 1, column 9 "
+                .concat("(while parsing '\"\\u1\\\u{20AC}\"')"),
+        ),
+        ("\"\\uD800\\\u{00E9}\"", pair_esc),
+        ("\"\\uD800\u{00E9}\"", pair_raw),
+        ("\"\\\u{00E9}", "Invalid escape at line 1, column 5 (while parsing '\"\\\u{00E9}\"')"),
+        (
+            "\"\\u12\u{00E9}",
+            "Invalid \\uXXXX escape at line 1, column 6 (while parsing '\"\\u12\"')",
+        ),
+        (
+            "\"\\\\\\\u{00E9}\"",
+            "Invalid escape at line 1, column 7 (while parsing '\"\\\\\\\u{00E9}\"')",
+        ),
+    ]
+    provide { std.sys.MemFs } {
+        for (query, expected) in cases {
+            let (rc, out, err) = cli_text("", ["-cn", query.clone()])?
+            assert rc == 3
+            assert out == ""
+            assert err.contains(expected)
+        }
+        let (rc_pref, out_pref, err_pref) = cli_text("", ["-cn", "\"\u{00E9}\\u123\u{00E9}\""])?
+        assert rc_pref == 3
+        assert out_pref == ""
+        let pref_want = "Invalid \\uXXXX escape at line 1, column 7 (while parsing '\"\\u123\"')"
+        assert err_pref.contains(pref_want)
+        let (rc_ok, out_ok, err_ok) = cli_text("", ["-cn", "\"\\u0041\u{00E9}\""])?
+        assert rc_ok == 0
+        assert out_ok == "\"A\u{00E9}\"\n"
+        assert err_ok == ""
+        let (rc_bs, out_bs, err_bs) = cli_text("", ["-cn", "\"\\\\\u{00E9}\""])?
+        assert rc_bs == 0
+        assert out_bs == "\"\\\\\u{00E9}\"\n"
+        assert err_bs == ""
+    }
+}
+
+test "flat chains over 64 items compile and deep nesting is refused" {
+    let arr = "["
+    for i in 1..201 {
+        if i > 1 { arr.push(",") }
+        arr.push(u64_text(i))
+    }
+    arr.push("]")
+    assert run_filter(arr.concat(" | length"), "null", true)? == "200"
+    assert run_filter(wrap_query("", "1", " + 1", 119), "null", true)? == "120"
+    assert run_filter(wrap_query("", ".", " | . + 1", 100), "0", true)? == "100"
+    let if_q = "if . == 0 then 0"
+    for i in 1..80 {
+        if_q.push(" elif . == ")
+        if_q.push(u64_text(i))
+        if_q.push(" then ")
+        if_q.push(u64_text(i * 10))
+    }
+    if_q.push(" else -1 end")
+    assert run_filter(if_q, "75", true)? == "750"
+    assert run_filter(wrap_query(".a", "", "", 80), "null", true)? == "null"
+    assert !refuses(wrap_query("[", "1", "]", 64), "null")
+    assert fault_kind(wrap_query("[", "1", "]", 65), "null") is .Compile(_)
+    assert fault_kind(wrap_query("(", ".", ")", 65), "1") is .Compile(_)
+    assert fault_kind(wrap_query("{a:", "1", "}", 65), "null") is .Compile(_)
+    assert run_filter(wrap_query("", "(1)", " + (1)", 100), "null", true)? == "101"
+    assert fault_kind(wrap_query("-", "1", "", 200), "null") is .Compile(_)
+    assert fault_kind(wrap_query("(", ".", ")", 200), "1") is .Compile(_)
+}
+
+// --- Variables, defs, reduce and foreach ---
+
+/// jq 1.8: `as` is looser than +/*/= and tighter than `,`; foreach's source is a whole expression (jq 1.7 requires parens), and INIT runs before PATTERN is bound.
+priv const BIND: [(str, str, str); 27] = [
+    (".a as $$x | $$x, [$$x]", "{\"a\":7}", "7\n[7]"),
+    (". as $$x | . as $$y | [$$x,$$y]", "1", "[1,1]"),
+    (".a as {b: $$v} | $$v", "{\"a\":{\"b\":3}}", "3"),
+    (". as [$$a,$$b,$$c] | [$$c,$$b,$$a]", "[1,2]", "[null,2,1]"),
+    (". as {a: [$$x, {b: $$y}]} | [$$x,$$y]", "{\"a\":[1,{\"b\":2}]}", "[1,2]"),
+    (". as {$$a,$$b} | [$$a,$$b]", "{\"a\":1,\"b\":2}", "[1,2]"),
+    (". as {a: $$v, $$b} | [$$v,$$b]", "{\"a\":1,\"b\":2}", "[1,2]"),
+    (".a as $$x | .b as $$x | $$x", "{\"a\":1,\"b\":2}", "2"),
+    (". as $$x | [$$x, (1 as $$x | $$x), $$x]", "7", "[7,1,7]"),
+    (".[] as $$x | [$$x, $$x*2]", "[1,2]", "[1,2]\n[2,4]"),
+    (". as $$x | {v: $$x, w: [$$x]}", "{\"k\":1}", "{\"v\":{\"k\":1},\"w\":[{\"k\":1}]}"),
+    ("[.[] | . as $$v | $$v + 1]", "[1,2]", "[2,3]"),
+    (".a as $$y | {$$y}", "{\"a\":9}", "{\"y\":9}"), (". as {a: $$x} | $$x", "{}", "null"),
+    (". as [$$a] | $$a", "[]", "null"), (".[]? as $$x | $$x", "5", ""),
+    (". as $$x | \"v=\\($$x)\"", "{\"k\":1}", "\"v={\\\"k\\\":1}\""),
+    ("reduce .[] as $$x (0; .+$$x)", "[1,2,3]", "6"),
+    ("reduce .[] as [$$a,$$b] (0; .+$$a+$$b)", "[[1,2],[3,4]]", "10"),
+    ("reduce .[] as $$x ({}; . + {($$x|tostring): $$x})", "[1,2]", "{\"1\":1,\"2\":2}"),
+    ("reduce .[] as {k: $$k, v: $$v} ({}; . + {($$k): $$v})", "[{\"k\":\"a\",\"v\":1},{\"k\":\"b\",\"v\":2}]", "{\"a\":1,\"b\":2}"),
+    ("reduce .[] as $$x (0; .+$$x) | . * 2", "[1,2]", "6"),
+    ("foreach .[] as $$x (0; .+$$x)", "[1,2,3]", "1\n3\n6"),
+    ("foreach .[] as $$x (0; .+$$x; [$$x, .])", "[1,2]", "[1,1]\n[2,3]"),
+    ("foreach .[] as $$x (0; .+$$x) | select(. > 1)", "[1,2,3]", "3\n6"),
+    ("[foreach .[] as $$x (0; .+$$x)]", "[1,2]", "[1,3]"),
+    (".a = 1 + 2 as $$x | $$x", "{\"a\":0}", "{\"a\":3}"),
+]
+priv const BIND_NULL: [(str, str); 23] = [
+    ("1 as $$x | 2 as $$x | $$x", "2"), ("\"a\\(1 as $$x | $$x)b\"", "\"a1b\""),
+    ("reduce (1,2) as $$x (0,100; .+$$x)", "3\n103"),
+    ("reduce (1,2,3) as $$x (0; ., .+100)", "300"), ("reduce empty as $$x (99; .+$$x)", "99"),
+    ("reduce (1,2) as $$x (0; empty)", "null"),
+    ("reduce (1,2) as $$x (0; if $$x==1 then empty else .+10 end)", "10"),
+    ("foreach (1,2) as $$x (0,5; .+$$x; .)", "1\n3\n6\n8"),
+    ("foreach (1,2) as $$x (0; .+$$x, .*10)", "1\n0\n2\n0"),
+    ("foreach empty as $$x (0; .+$$x)", ""), ("1 + 2 as $$x | $$x * 10", "30"),
+    ("1, 2 as $$x | $$x * 10", "1\n20"), ("[1+2 as $$x | $$x]", "[3]"),
+    ("(\"k\"+\"ey\") as $$x | $$x", "\"key\""),
+    ("10 as $$x | reduce (1,2) as $$x ($$x; .+$$x)", "13"),
+    ("10 as $$x | foreach (1,2) as $$x ($$x; .+$$x)", "11\n13"),
+    ("1 as $$x | reduce (2,3) as $$x ($$x*10; .+$$x)", "15"),
+    ("10 as $$x | foreach (1,2) as $$x ($$x; .+$$x; $$x)", "1\n2"),
+    ("reduce 1+2 as $$x (0; .+$$x)", "3"), ("reduce (1+2) as $$x (0; .+$$x)", "3"),
+    ("reduce 2*3 as $$x (0; .+$$x)", "6"), ("reduce -1 as $$x (0; .+$$x)", "-1"),
+    ("foreach 1+2 as $$x (0; .+$$x)", "3"),
+]
+test "as bindings, destructuring, reduce and foreach match jq" {
+    check_eval(BIND)?
+    check_null(BIND_NULL)?
+}
+
+priv const DEF: [(str, str); 20] = [
+    ("def fact: if . <= 1 then 1 else . * ((. - 1) | fact) end; 5 | fact", "120"),
+    ("def fact($$n): if $$n <= 1 then 1 else $$n * fact($$n - 1) end; 0 | fact(6)", "720"),
+    ("def add($$x): . + $$x; 10 | add(1,2)", "11\n12"),
+    ("def map2(f): [ .[] | f ]; [1,2,3] | map2(. * 2)", "[2,4,6]"),
+    ("def twice(f): (f), (f); 3 | twice(. + 1)", "4\n4"), ("def sev: 7; def pick(f): f; 0 | pick(sev)", "7"),
+    ("1 as $$x | (def f: $$x; 2 as $$x | f)", "1"), ("[def f: 2; f, f]", "[2,2]"),
+    ("def f: 1; 2 | def g: . + f; g", "3"), ("def a(f): def b: f; b; 5 | a(. + 1)", "6"),
+    ("def f(a; b): a | b; 5 | f(. + 1; . * 2)", "12"),
+    ("def f(g): [.[] | g]; [1,2,3] | f(select(. > 1))", "[2,3]"), ("1 | def inc: . + 1; inc", "2"),
+    ("[1,2] | def arr: .; arr | length", "2"), ("def f: 1; def f(x): x + 10; [f, f(5)]", "[1,15]"),
+    ("def f(x): x; def f: 1; [f, f(2)]", "[1,2]"), ("def f(x): x; def f: 1; f(2)", "2"),
+    ("def first: 99; [first, first(10, 20)]", "[99,10]"), ("def first(x): x; first", "null"),
+    ("def f($$n): if $$n <= 0 then 0 else 1 + f($$n - 1) end; 0 | f(150)", "150"),
+]
+test "def binds, recurses, resolves by arity and keeps lexical scope" { check_null(DEF)? }
+
+test "infinite and runaway recursion stop as a typed fault" {
+    // Request the grown stack first so deep calls hit the typed cap instead of the guard page.
+    provide { std.os.Libc } {
+        let stack_bytes = ensure_stack()
+        assert fault_kind_deep("def f: f; f", "null", stack_bytes) is .Runtime
+        assert fault_kind_deep("def f($$n): if $$n <= 0 then 0 else 1 + f($$n - 1) end; 0 | f(5000)", "null", stack_bytes) is .Runtime
+    }
+}
+
+test "recursion reaches jq's depths, then stops as a typed fault" {
+    provide { std.os.Libc } {
+        let stack_bytes = ensure_stack()
+        // 2048 calls of a bare (filter) parameter, 4096 of a value parameter, where the stack
+        // can grow; both stay well inside the budget the cap was computed from.
+        if std.os.linux() {
+            assert run_filter_deep("def f(n): if n <= 0 then 0 else f(n - 1) end; 0 | f(2000)", "null", true, stack_bytes)? == "0"
+            assert run_filter_deep("def f($$n): if $$n <= 0 then 0 else f($$n - 1) end; 0 | f(3000)", "null", true, stack_bytes)? == "0"
+        }
+        assert fault_kind_deep("def f(n): if n <= 0 then 0 else f(n - 1) end; 0 | f(20000)", "null", stack_bytes) is .Runtime
+    }
+}
+
+/// Top-level foreach flushes earlier values before a later source, update, extract or branch faults.
+priv const CLI_FOREACH: [CliCase; 7] = [
+    CliCase { stdin: "", flags: .SplitNc, filter: "foreach (1,(1/0)) as $$x (0; .+$$x)", rc: 5, out: "1\n", err: .Any },
+    CliCase { stdin: "", flags: .SplitNc, filter: "foreach (1,2) as $$x (0; if $$x==2 then 1/0 else .+$$x end)", rc: 5, out: "1\n", err: .Any },
+    CliCase { stdin: "", flags: .SplitNc, filter: "foreach (1,2,3) as $$x (0; .+$$x; if $$x==2 then 1/0 else . end)", rc: 5, out: "1\n", err: .Any },
+    CliCase { stdin: "", flags: .SplitNc, filter: "foreach (1,2,3) as $$x (0; .+$$x; .)", rc: 0, out: "1\n3\n6\n", err: .Any },
+    CliCase { stdin: "", flags: .SplitNc, filter: "foreach (0, 1) as $$i ({a: 1, b: \"x\"}; .[\"k\\($$i)\"] = $$i; (.a, .b) + 1)", rc: 5, out: "2\n", err: .Contains("cannot be added") },
+    CliCase { stdin: "", flags: .SplitNc, filter: "foreach (0, 1) as $$i ({a: 10}; .[\"k\\($$i)\"] = $$i; .[(\"a\", 1)])", rc: 5, out: "10\n", err: .Contains("Cannot index object with number") },
+    CliCase { stdin: "", flags: .SplitNc, filter: "foreach (0, 1) as $$i ({a: 10}; .[\"k\\($$i)\"] = $$i; has(\"a\", 1))", rc: 5, out: "true\n", err: .Contains("Cannot check whether object has a number key") },
+]
+test "foreach streams its source, update, extract and generator order" { check_cli(CLI_FOREACH)? }
+
+// --- Paths, del and in-place updates ---
+
+priv const ASSIGN: [(str, str, str); 50] = [
+    (".a = 5", "{\"a\":1}", "{\"a\":5}"), (".a = (5,6)", "{\"a\":1}", "{\"a\":5}\n{\"a\":6}"),
+    (".a = 5,6", "{\"a\":1}", "{\"a\":5}\n6"), (".a |= .+1", "{\"a\":1}", "{\"a\":2}"),
+    (".a |= empty", "{\"a\":1}", "{}"), (".a |= (1,2)", "{\"a\":1}", "{\"a\":1}"),
+    (".a |= (empty, 5)", "{\"a\":1}", "{\"a\":5}"), (".a += 1", "{\"a\":1}", "{\"a\":2}"),
+    (".a += (1,2)", "{\"a\":10}", "{\"a\":11}\n{\"a\":12}"), (".a -= 1", "{\"a\":5}", "{\"a\":4}"),
+    (".a *= 2", "{\"a\":5}", "{\"a\":10}"), (".a /= 2", "{\"a\":5}", "{\"a\":2.5}"),
+    (".a %= 2", "{\"a\":5}", "{\"a\":1}"), (".a //= 7", "{\"a\":null}", "{\"a\":7}"),
+    (".a //= (7,8)", "{\"a\":null}", "{\"a\":7}\n{\"a\":8}"), (".a //= 9", "{\"a\":1}", "{\"a\":1}"),
+    (".a += \"x\"", "{\"a\":\"y\"}", "{\"a\":\"yx\"}"), (".a += [1]", "{\"a\":[2]}", "{\"a\":[2,1]}"),
+    (".a += {b:1}", "{\"a\":{\"c\":2}}", "{\"a\":{\"c\":2,\"b\":1}}"),
+    (".a.b.c = 1", "{}", "{\"a\":{\"b\":{\"c\":1}}}"), (".[2] = 1", "[]", "[null,null,1]"),
+    (".[-1] = 1", "[1,2]", "[1,1]"), ("(.a,.b) = 3", "{\"a\":1,\"b\":2}", "{\"a\":3,\"b\":3}"),
+    ("(.a,.b) += 1", "{\"a\":1,\"b\":10}", "{\"a\":2,\"b\":11}"),
+    ("(.a,.c) += (1,2)", "{\"a\":1,\"b\":10,\"c\":100}", "{\"a\":2,\"b\":10,\"c\":101}\n{\"a\":3,\"b\":10,\"c\":102}"),
+    ("(.a,.c) //= (7,8)", "{\"a\":1,\"c\":null}", "{\"a\":1,\"c\":7}\n{\"a\":1,\"c\":8}"),
+    (".[] |= .+1", "[1,2]", "[2,3]"), (".[] = 9", "[1,2]", "[9,9]"), (".[] |= empty", "[1,2]", "[]"),
+    (".[] |= (if . == 2 then empty else . end)", "[1,2,3]", "[1,3]"),
+    (".a = .b", "{\"a\":1,\"b\":2}", "{\"a\":2,\"b\":2}"),
+    (".a = (.b,.c)", "{\"a\":1,\"b\":2,\"c\":3}", "{\"a\":2,\"b\":2,\"c\":3}\n{\"a\":3,\"b\":2,\"c\":3}"),
+    (".a = null", "{\"a\":1}", "{\"a\":null}"), ("empty = 1", "{\"a\":1}", "{\"a\":1}"),
+    ("empty = (1,2)", "{\"a\":1}", "{\"a\":1}\n{\"a\":1}"), (".a.b += 1", "{}", "{\"a\":{\"b\":1}}"),
+    ("to_entries | .[] |= (.value *= 10)", "{\"a\":1}", "[{\"key\":\"a\",\"value\":10}]"),
+    (".[1:2] = [9]", "[1,2,3]", "[1,9,3]"), (".[1:3] |= map(. * 10)", "[1,2,3,4]", "[1,20,30,4]"),
+    (".a[1:2] = [9]", "{\"a\":[1,2,3]}", "{\"a\":[1,9,3]}"),
+    (".. |= (if type == \"number\" then . + 1 else . end)", "{\"a\":[1,2]}", "{\"a\":[2,3]}"),
+    ("(.. | select(type == \"number\")) |= . * 2", "{\"a\":[1,2]}", "{\"a\":[2,4]}"),
+    ("reduce .[] as $$x ({}; .[$$x] = true)", "[\"a\",\"b\"]", "{\"a\":true,\"b\":true}"),
+    (".[] |= (. + 1)", "[1,2,3]", "[2,3,4]"), (".[] += 1", "[1,2,3]", "[2,3,4]"), (".[] = 7", "[1,2]", "[7,7]"),
+    (".[] |= (. * 2) | length", "[1,2,3]", "3"), (".[] |= empty", "[1,2,3]", "[]"),
+    (".[] |= empty | length", "[1,2,3]", "0"), (".[] |= (., . + 10)", "[1,2]", "[1,2]"),
+]
+priv const ASSIGN_NULL: [(str, str); 26] = [
+    (".a[2] = 1", "{\"a\":[null,null,1]}"), ("{\"a\":1,\"b\":2} | .[] |= (. + 1)", "{\"a\":2,\"b\":3}"),
+    ("{\"z\":1,\"a\":2} | .[] |= (. * 2)", "{\"z\":2,\"a\":4}"),
+    ("{\"a\":[1,2],\"b\":3} | .a[] |= (. * 2)", "{\"a\":[2,4],\"b\":3}"), ("[] | .[] |= (. + 1)", "[]"),
+    ("{} | .[] |= (. + 1)", "{}"), ("{\"a\":1,\"b\":2} | .[] |= empty", "{}"),
+    ("{\"a\":[1,2],\"b\":3} | .a[] |= empty", "{\"a\":[],\"b\":3}"),
+    ("{\"a\":1,\"b\":2} | .a |= empty", "{\"b\":2}"),
+    ("{\"a\":{\"b\":1,\"c\":2}} | .a.b |= empty", "{\"a\":{\"c\":2}}"), ("[1,2,3] | .[1] |= empty", "[1,3]"),
+    ("[1,2,3] | (.[0],.[1]) |= empty", "[3]"), ("{\"a\":1,\"b\":2} | (.a,.b) |= empty", "{}"),
+    ("[[1,2],[3]] | .[] |= (.[])", "[1,3]"), ("[0] | .[] |= (empty, 1)", "[1]"),
+    ("{\"a\":[7]} | .a[0] |= (1,2)", "{\"a\":[1]}"), ("{\"count\":9} | .count += 1", "{\"count\":10}"),
+    ("{\"count\":9} | .count |= . * 2", "{\"count\":18}"), ("{\"a\":1,\"b\":2} | .a = 9", "{\"a\":9,\"b\":2}"),
+    ("{\"a\":{\"b\":1,\"c\":2},\"d\":3} | .a.b |= (. + 1)", "{\"a\":{\"b\":2,\"c\":2},\"d\":3}"),
+    ("{\"list\":[1,2]} | .list[0] = 9", "{\"list\":[9,2]}"), ("[1,2,3] | .[1] |= (. + 1)", "[1,3,3]"),
+    ("[1,2,3] | .[-1] |= (. * 10)", "[1,2,30]"), ("[1,2,3] | .[1:3] |= reverse", "[1,3,2]"),
+    ("{\"a\":null} | .a //= 5", "{\"a\":5}"), ("{\"a\":1} | .a //= 5", "{\"a\":1}"),
+]
+test "=, |=, op= and slice assignment match jq" {
+    check_eval(ASSIGN)?
+    check_null(ASSIGN_NULL)?
+}
+
+test "fallback binds below every assignment and assignments cannot chain" {
+    for op in ["=", "|=", "+=", "-=", "*=", "/=", "%=", "//="] {
+        expect_eval(".x // .y $op 2", r#"{"x":4,"y":8}"#, "4")?
+        assert fault_kind(".x $op .y = 1", "{}") is .Compile(_)
+    }
+    expect_eval(r#".x = .missing // "default""#, "{}", r#"{"x":null}"#)?
+    expect_eval(r#".x = (.missing // "default")"#, "{}", r#"{"x":"default"}"#)?
+    expect_eval(".x = empty # no result\n // 1", "{}", "1")?
+    expect_eval(".x // .y = 2", r#"{"x":null}"#, r#"{"x":null,"y":2}"#)?
+    expect_eval(r"null // 3 as $x | $x", "null", "3")?
+    expect_eval(".x = null // .y = 1", "{}", r#"{"x":null}"#)?
+    expect_eval("null // (false, 1, 2) // error", "null", "1\n2")?
+    expect_eval("null // false // (false, null)", "null", "false\nnull")?
+    expect_eval(r"reduce null // 3 as $x (0; . + $x)", "null", "3")?
+    expect_eval(r"foreach null // 3 as $x (0; . + $x)", "null", "3")?
+}
+
+priv const DEL: [(str, str, str); 58] = [
+    ("del(.a)", "{\"a\":1,\"b\":2}", "{\"b\":2}"), ("del(.a,.b)", "{\"a\":1,\"b\":2,\"c\":3}", "{\"c\":3}"),
+    ("del(.[0,2])", "[1,2,3]", "[2]"), ("del(.a[])", "{\"a\":[1,2]}", "{\"a\":[]}"),
+    ("del(..)", "{\"a\":[1]}", "null"), ("del(.a[1])", "{\"a\":[1,2,3]}", "{\"a\":[1,3]}"),
+    ("del(.a[-1])", "{\"a\":[1,2,3]}", "{\"a\":[1,2]}"), ("del(.[] | select(. == 2))", "[1,2,3]", "[1,3]"),
+    ("del(.[0])", "[]", "[]"), ("del(.[1:3])", "[1,2,3,4]", "[1,4]"), ("del(.zz)", "{\"a\":1}", "{\"a\":1}"),
+    ("del(.[] | select(. > 1))", "[1,2,3]", "[1]"),
+    ("del(.a, .b.c)", "{\"a\":1,\"b\":{\"c\":2,\"d\":3}}", "{\"b\":{\"d\":3}}"),
+    ("del(.[].a)", "[{\"a\":1,\"b\":2},{\"a\":3}]", "[{\"b\":2},{}]"), ("del(.[])", "[1,2]", "[]"),
+    ("del(.a[] | select(. > 1))", "{\"a\":[1,2,3]}", "{\"a\":[1]}"), ("del(empty)", "{\"a\":1}", "{\"a\":1}"),
+    (".a[.k] = 9", "{\"k\":\"x\",\"a\":{}}", "{\"k\":\"x\",\"a\":{\"x\":9}}"),
+    (".a[.k] = 9", "{\"k\":\"b\",\"a\":{\"b\":1}}", "{\"k\":\"b\",\"a\":{\"b\":9}}"), ("del(.a.b)", "{}", "{}"),
+    (".a.b |= empty", "{}", "{}"), ("del(.a[0].b)", "{}", "{}"), ("del(.[0],.[0])", "[1,2,3]", "[2,3]"),
+    ("del(.[-1],.[2])", "[1,2,3]", "[1,2]"), ("del(.[-1],.[-2])", "[1,2,3]", "[1]"),
+    ("del(.[1],.[0],.[0])", "[1,2,3]", "[3]"), ("del(.[-5])", "[1,2,3]", "[1,2,3]"),
+    ("del(.a[-1], .a[-1])", "{\"a\":[1,2,3]}", "{\"a\":[1,2]}"),
+    ("del(.a[-3])", "{\"a\":[1,2,3]}", "{\"a\":[2,3]}"), ("(.[0],.[0]) |= .+1", "[1,2]", "[3,2]"),
+    ("(.[0],.[1]) |= empty", "[1,2,3]", "[3]"), ("(.[1],.[0]) |= empty", "[1,2,3]", "[3]"),
+    ("(.[0],.[1]) |= (if .==1 then empty else .+100 end)", "[1,2,3]", "[102,3]"),
+    ("(.a, .a.b) |= null", "{\"a\":{\"b\":1}}", "{\"a\":{\"b\":null}}"),
+    ("(.a.b, .a) |= null", "{\"a\":{\"b\":1}}", "{\"a\":null}"), ("(.[-1],.[-2]) |= empty", "[1,2,3]", "[1]"),
+    ("(.[-1],.[-1]) |= .+10", "[1,2,3]", "[1,2,23]"), ("(.a,.a) |= .+1", "{\"a\":1}", "{\"a\":3}"),
+    // A bare `=` is one byte: `.[0]=9` must not swallow the digit; jq 1.7 resolves `.[1:3][-1]` inside the slice (3), and inverted ranges stay empty.
+    (".[0]=9", "[1,2]", "[9,2]"), (".[1:3][0]", "[1,2,3,4]", "2"), (".[1:3][0]=99", "[1,2,3,4]", "[1,99,3,4]"),
+    ("del(.[1:3][0])", "[1,2,3,4]", "[1,3,4]"),
+    ("(.a,.a[-1]) |= (if .==null then [10,20] else empty end)", "{}", "{\"a\":[10]}"),
+    ("del(.[1:3][-1])", "[1,2,3,4]", "[1,2,4]"), (".[1:3][-1] |= empty", "[1,2,3,4]", "[1,2,4]"),
+    ("del(.[1:3][-2])", "[1,2,3,4]", "[1,3,4]"), ("del(.[3:1])", "[1,2,3,4]", "[1,2,3,4]"),
+    ("del(.[3:1][0])", "[1,2,3,4]", "[1,2,3,4]"), (".[3:1][0]=99", "[1,2,3,4]", "[1,2,3,99,4]"),
+    ("del(.[3:3])", "[1,2,3,4]", "[1,2,3,4]"), ("del(.[5:2])", "[1,2,3,4]", "[1,2,3,4]"),
+    ("del(.[3], .[1:3])", "[10,20,30,40,50]", "[10,50]"), ("del(.[-2:], .[-4:-2])", "[10,20,30,40,50]", "[10]"),
+    ("(. as $$s | .[] |= (. + 1))", "[1,2,3]", "[2,3,4]"),
+    ("(. as $$s | .a.b |= (. + 1))", "{\"a\":{\"b\":1}}", "{\"a\":{\"b\":2}}"),
+    ("(. as $$s | .[] |= empty)", "[1,2]", "[]"), (".a = empty", "5", ""), (".a += empty", "5", ""),
+]
+priv const DEL_NULL: [(str, str); 14] = [
+    ("del(.a)", "null"), ("{} | .a.b = 9", "{\"a\":{\"b\":9}}"), ("[3,1,2] | .[3] |= (. + 1)", "[3,1,2,1]"),
+    ("{\"a\":1} | .b = 2", "{\"a\":1,\"b\":2}"), ("5 | .[]? |= (. + 1)", "5"),
+    ("null | .[]? |= (. + 1)", "null"), ("1 | . |= (. + 1)", "2"),
+    ("[[1,2],[3,4]] | (.[][] = 9)", "[[9,9],[9,9]]"), ("[[1,2],[3,4]] | (.[][] |= (. + 1))", "[[2,3],[4,5]]"),
+    ("{\"a\":[[1,2],[3]]} | (.a[][] |= (. * 10))", "{\"a\":[[10,20],[30]]}"), ("42 | (.[]? |= . + 1)", "42"),
+    ("(. as $$s | [{\"k\":\"b\"},{\"k\":\"a\"}] | group_by(.k) | map(map(.k)))", "[[\"a\"],[\"b\"]]"),
+    ("{} | .a = empty", ""), ("empty = 1", "null"),
+]
+test "del(path), dynamic keys, overlapping paths and slices match jq" {
+    check_eval(DEL)?
+    check_null(DEL_NULL)?
+}
+
+priv const LVAL: [(str, str, str); 11] = [
+    // GitHub issue #253: bindings work inside path expressions targeting the input (filter parameters like `def at(k)` and `as`-bound indices like `.[$k]`).
+    ("def x: .[1,2]; x=10", "[0,1,2]", "[0,10,10]"),
+    ("def inc(x): x |= .+1; inc(.[].a)", "[{\"a\":1,\"b\":2}]", "[{\"a\":2,\"b\":2}]"),
+    ("(.a as $$x | .b) = \"b\"", "{\"a\":null,\"b\":null}", "{\"a\":null,\"b\":\"b\"}"),
+    ("def at(k): .[k]; at(\"a\") = 7", "{\"a\":1,\"b\":2}", "{\"a\":7,\"b\":2}"),
+    ("(.a as $$k | .[$$k]) = 9", "{\"a\":\"b\",\"b\":1}", "{\"a\":\"b\",\"b\":9}"),
+    ("def x: .[1]; del(x)", "[1,2,3]", "[1,3]"),
+    // Optional path expressions (postfix ? and try/catch) suppress path errors such as incompatible indexing while preserving paths already emitted.
+    ("del((.a)?)", "{\"a\":1,\"b\":2}", "{\"b\":2}"),
+    ("[path((.a)?)]", "1", "[]"), ("[path((.a.b)?,.c)]", "{\"a\":1,\"c\":2}", "[[\"c\"]]"),
+    ("[path(try (.a, error(\"x\")) catch empty)]", "{}", "[[\"a\"]]"),
+    ("(.a?, .b?) |= . + 1", "{\"a\":1,\"b\":5}", "{\"a\":2,\"b\":6}"),
+]
+test "binding lvalues and optional path expressions match jq" { check_eval(LVAL)? }
+
+// --- Formatters ---
+
+priv const FMT: [(str, str, str); 34] = [
+    ("@text", "\"ab\"", "\"ab\""), ("@text", "{\"a\":1}", "\"{\\\"a\\\":1}\""),
+    ("@json", "{\"a\":[1,2]}", "\"{\\\"a\\\":[1,2]}\""),
+    ("@html", "\"<a href=\\\"x\\\">&\\u0027</a>\"", "\"&lt;a href=&quot;x&quot;&gt;&amp;&apos;&lt;/a&gt;\""),
+    ("@html", "1", "\"1\""), ("@html", "{\"a\":\"<\"}", "\"{&quot;a&quot;:&quot;&lt;&quot;}\""),
+    ("@uri", "\"a b/c?d=e&f~g_.-*\\u00e9\"", "\"a%20b%2Fc%3Fd%3De%26f~g_.-%2A%C3%A9\""), ("@uri", "1", "\"1\""),
+    ("@uri", "\"a@b:$&+,;=!*()\\u0027\"", "\"a%40b%3A%24%26%2B%2C%3B%3D%21%2A%28%29%27\""),
+    ("@csv", "[1,\"a b\",null,true,false]", "\"1,\\\"a b\\\",,true,false\""),
+    ("@csv", "[\"a\\\"b\",\"c,d\",\"e\\nf\"]", "\"\\\"a\\\"\\\"b\\\",\\\"c,d\\\",\\\"e\\nf\\\"\""),
+    ("@csv", "[]", "\"\""), ("@csv", "[1.50,1e100,-0,1.10,0.1]", "\"1.50,1E+100,-0,1.10,0.1\""),
+    ("@tsv", "[1,\"a\\tb\",\"c\\nd\",\"e\\\\f\",null,true]", "\"1\\ta\\\\tb\\tc\\\\nd\\te\\\\\\\\f\\t\\ttrue\""),
+    ("@tsv", "[1,\"a\\rb\"]", "\"1\\ta\\\\rb\""), ("@tsv", "[]", "\"\""),
+    ("@sh", "[\"a b\",\"it\\u0027s\",\"c$$d\",\"e\\\\f\",\"\"]", "\"'a b' 'it'\\\\''s' 'c$$d' 'e\\\\f' ''\""),
+    ("@sh", "\"a b\"", "\"'a b'\""), ("@sh", "[1,null,true]", "\"1 null true\""), ("@sh", "1.50", "\"1.50\""),
+    ("@base64", "\"hello\\u0000\\u00ff\"", "\"aGVsbG8Aw78=\""), ("@base64", "[1]", "\"WzFd\""),
+    ("@base64d", "\"aGVsbG8=\"", "\"hello\""), ("@base64d", "\"/w==\"", "\"�\""),
+    ("@text, @json", "\"x\"", "\"x\"\n\"\\\"x\\\"\""), ("@uri", "\"\\u00ff\\u0100\"", "\"%C3%BF%C4%80\""),
+    ("@base64d", "\"aGk\"", "\"hi\""), ("@base64d", "\"AB\"", "\"\\u0000\""),
+    ("@base64d", "\"ABC\"", "\"\\u0000\\u0010\""), ("@base64d", "\"AAAA=\"", "\"\\u0000\\u0000\\u0000\""),
+    ("@base64d", "\"AB=C\"", "\"\\u0000\""), ("@base64d", "\"AB==\"", "\"\\u0000\""),
+    ("@base64d", "\"////\"", "\"\u{fffd}\u{fffd}\u{fffd}\""), ("@tsv", "[\"a\\u0000b\"]", "\"a\\\\0b\""),
+]
+priv const FMT_NULL: [(str, str); 9] = [
+    ("@text", "\"null\""), ("@base64", "\"bnVsbA==\""), ("@html \"x\\(@uri \"a b\")y\"", "\"xa by\""),
+    ("@uri \"a\\(@html \"<b>\")c\"", "\"a%3Cb%3Ec\""),
+    ("@html \"a\\(1)\\(@uri \"x y\")\\(2)b\"", "\"a1x y2b\""),
+    ("@csv \"x=\\([\"\\(\"hi\")\"])\"", "\"x=\\\"hi\\\"\""),
+    ("@uri \"x=\\({\"a b\":99}|.[\"\\(\"a b\")\"])\"", "\"x=99\""),
+    ("@uri \"x=\\(\"a b \\(\"c d\")\")\"", "\"x=a%20b%20c%20d\""),
+    ("\"eyJhIjoxfQ\" | @base64d | fromjson", "{\"a\":1}"),
+]
+test "formatters @text through @base64d and @tsv NUL escape match jq" {
+    check_eval(FMT)?
+    check_null(FMT_NULL)?
+}
+
+/// jq's @sh escapes single quotes as '\'' and NUL as \0; other control bytes pass through verbatim.
+priv const FMT_SH: [(str, str, str); 13] = [
+    ("@sh", "\"a\\u0000b\"", "\"'a\\\\0b'\""), ("@sh", "\"\\u0000\"", "\"'\\\\0'\""),
+    ("@sh", "\"a'\\u0000b\"", "\"'a'\\\\''\\\\0b'\""),
+    ("@sh", "[\"a\\u0000b\",\"c'd\",1,true,null]", "\"'a\\\\0b' 'c'\\\\''d' 1 true null\""),
+    ("@sh", "\"ab\\u0000\"", "\"'ab\\\\0'\""), ("@sh", "\"\\u0000ab\"", "\"'\\\\0ab'\""),
+    ("@sh", "\"\\u0000\\u0000\"", "\"'\\\\0\\\\0'\""),
+    ("@sh", "\"a\\u0001\\u001fb\"", "\"'a\\u0001\\u001fb'\""),
+    ("@sh", "\"tab\\tnl\\ncr\\r\"", "\"'tab\\tnl\\ncr\\r'\""), ("@sh", "\"x\\u007fy\"", "\"'x\\u007fy'\""),
+    ("@sh | length", "\"a\\u0000b\"", "6"), ("@sh | length", "\"\\u0000\"", "4"),
+    ("@sh | length", "\"x\\u007fy\"", "5"),
+]
+test "@sh escapes single quotes and NUL bytes like jq" { check_eval(FMT_SH)? }
+
+// --- Regex ---
+
+/// GitHub issue #252: trailing empty matches stay in the global match stream; jq 1.8.2 advances one byte in Oniguruma while reporting codepoint offsets without splitting UTF-8.
+priv const RE_EMPTY: [(str, str, str); 26] = [
+    ("[scan(\"a*\")]", "\"banana\"", "[\"\",\"a\",\"\",\"a\",\"\",\"a\",\"\"]"),
+    ("gsub(\"(a*)*\";\"x\")", "\"aaaa\"", "\"xx\""),
+    ("[splits(\"a*\")]", "\"banana\"", "[\"\",\"b\",\"\",\"n\",\"\",\"n\",\"\",\"\"]"),
+    ("sub(\"a*\";\"x\")", "\"banana\"", "\"xbanana\""), ("gsub(\"a*\";\"x\")", "\"banana\"", "\"xbxxnxxnxx\""),
+    ("test(\"( )*\";\"gn\")", "\"abc\"", "false"), ("test(\"( )*\";\"n\")", "\"abc\"", "false"),
+    ("test(\"a*\";\"n\")", "\"banana\"", "true"), ("[scan(\"a*\";\"n\")]", "\"banana\"", "[\"a\",\"a\",\"a\"]"),
+    ("[match(\"( )*\";\"n\")]", "\"abc\"", "[]"),
+    ("[match(\"a*\";\"n\")]", "\"banana\"", "[{\"offset\":1,\"length\":1,\"string\":\"a\",\"captures\":[]}]"),
+    ("sub(\"a*\";\"X\";\"n\")", "\"banana\"", "\"bXnana\""),
+    ("capture(\"(?<x>a*)\";\"n\")", "\"banana\"", "{\"x\":\"a\"}"), ("[scan(\"\")] | length", "\"éé\"", "5"),
+    ("[scan(\"\")]", "\"éé\"", "[\"\",\"\",\"\",\"\",\"\"]"),
+    ("[match(\"\"; \"g\") | .offset]", "\"éé\"", "[0,1,1,2,2]"),
+    ("[sub(\"\"; \"X\"), gsub(\"\"; \"X\"), [splits(\"\")], split(\"\"; \"\")]", "\"éé\"", "[\"Xéé\",\"XéXXéXX\",[\"\",\"é\",\"\",\"é\",\"\",\"\"],[\"\",\"é\",\"\",\"é\",\"\",\"\"]]"),
+    ("[([scan(\"\")] | length), [match(\"\"; \"g\") | .offset], gsub(\"\"; \"-\")]", "\"😀b\"", "[6,[0,1,1,1,1,2],\"-😀----b-\"]"),
+    ("[[scan(\"a*\")], gsub(\"a*\"; \"X\"), [match(\"a*\"; \"g\") | .offset]]", "\"caféa\"", "[[\"\",\"a\",\"\",\"\",\"\",\"a\",\"\"],\"XcXXfXéXXX\",[0,1,2,3,4,4,5]]"),
+    ("[[scan(\"(a)?\")], [scan(\"()(a)?\")], [capture(\"(?<x>a)?\"; \"g\")], gsub(\"(?<x>a)?\"; \"[\\(.x // \"N\")]\")]", "\"é\"", "[[[null],[null],[null]],[[\"\",null],[\"\",null],[\"\",null]],[{\"x\":null},{\"x\":null},{\"x\":null}],\"[N]é[N][N]\"]"),
+    ("match(\"(?=(ab))(z)?\")", "\"ab\"", "{\"offset\":0,\"length\":0,\"string\":\"\",\"captures\":[{\"offset\":0,\"string\":\"\",\"length\":0,\"name\":null},{\"offset\":-1,\"string\":null,\"length\":0,\"name\":null}]}"),
+    // Unanchored empty branch in ^-alternation echoes like jq 1.8.2; positive lookahead, ^, \A and ASCII (?<=a) do not.
+    ("[[match(\"^|\"; \"g\") | .offset], [match(\"(?=é)\"; \"g\") | .offset], [match(\"^\"; \"g\") | .offset], [match(\"\\\\A\"; \"g\") | .offset]]", "\"éé\"", "[[0,1,1,2,2],[0,1],[0],[0]]"),
+    ("[match(\"(?<=a)\"; \"g\") | .offset]", "\"aé\"", "[1]"),
+    // Empty lookbehind must not consume part of the next character; jq 1.8.2 can report a spurious nonempty match at offset zero here.
+    ("[match(\"(?<=é)\"; \"g\") | [.offset, .length, .string]]", "\"éé\"", "[[1,0,\"\"],[2,0,\"\"],[2,0,\"\"]]"),
+    ("gsub(\"(?<=é)\"; \"X\")", "\"abcéé\"", "\"abcéXéXX\""),
+    // jq 1.8 streams split/splits flag arguments independently.
+    ("[[splits(\"a\"; \"i\", \"\")], [split(\"a\"; \"i\", \"\")], first(splits(\"a\"; \"i\", \"bad\")), first(split(\"a\"; \"i\", \"bad\"))]", "\"éAé\"", "[[\"é\",\"é\",\"éAé\"],[[\"é\",\"é\"],[\"éAé\"]],\"é\",[\"é\",\"é\"]]"),
+]
+test "regex global matching, empty-match UTF-8 advance and n flag" { check_eval(RE_EMPTY)? }
+
+priv const RE_SUB: [(str, str, str); 39] = [
+    ("\"aaaa\" | sub(\"a\";\"b\";\"g\")", "null", "\"bbbb\""),
+    ("\"aaaa\" | gsub(\"A\";\"b\";\"i\")", "null", "\"bbbb\""),
+    ("\"aaaa\" | sub(\"a\";\"b\";\"i\")", "null", "\"baaa\""),
+    ("\"aaaa\" | sub(\"a\";\"b\";null)", "null", "\"baaa\""),
+    ("\"a-b-c\" | gsub(\"-\";\"_\";null)", "null", "\"a_b_c\""),
+    ("\"AbC\" | [sub(\"a\"; \"X\"; \"i\"), gsub(\"A\"; \"X\"; \"i\")]", "null", "[\"XbC\",\"XbC\"]"),
+    ("\"abc\" | test(\"B\"; null)", "null", "false"), ("\"abc\" | test(\"b\"; null)", "null", "true"),
+    ("\"abc\" | match(\"b\"; null) | .string", "null", "\"b\""),
+    ("[splits(\"b\"; null)]", "\"abc\"", "[\"a\",\"c\"]"), ("[scan(\"b\"; null)]", "\"abc\"", "[\"b\"]"),
+    ("\"ab\" | [sub(\"a\"; \"x\", \"y\")]", "null", "[\"xb\",\"yb\"]"),
+    ("\"a\" | [gsub(\"a\"; \"x\", \"y\", \"z\")]", "null", "[\"x\",\"y\",\"z\"]"),
+    ("\"aba\" | [gsub(\"a\"; \"x\", \"y\")]", "null", "[\"xbx\",\"yby\"]"),
+    ("\"aba\" | [sub(\"a\"; \"x\", \"y\"; \"g\")]", "null", "[\"xbx\",\"yby\"]"),
+    ("\"abc\" | [gsub(\"a\",\"b\",\"c\"; \"x\", \"y\")]", "null", "[\"xbc\",\"ybc\",\"axc\",\"ayc\",\"abx\",\"aby\"]"),
+    ("\"aX\" | [gsub(\"(?<x>a)|(?<y>X)\"; (if .x then \"A\",\"B\" else \"C\" end))]", "null", "[\"AC\",\"B\"]"),
+    ("\"ab\" | [sub(\"a\"; empty)]", "null", "[\"ab\"]"),
+    ("\"ab\" | [gsub(\"q\"; \"x\", \"y\")]", "null", "[\"ab\"]"),
+    ("\"ab\" | match(\"(a)(?<opt>c)?(b)\")", "null", "{\"offset\":0,\"length\":2,\"string\":\"ab\",\"captures\":[{\"offset\":0,\"length\":1,\"string\":\"a\",\"name\":null},{\"offset\":-1,\"string\":null,\"length\":0,\"name\":\"opt\"},{\"offset\":1,\"length\":1,\"string\":\"b\",\"name\":null}]}"),
+    ("\"acb\" | match(\"(a)(?<opt>c)?(b)\")", "null", "{\"offset\":0,\"length\":3,\"string\":\"acb\",\"captures\":[{\"offset\":0,\"length\":1,\"string\":\"a\",\"name\":null},{\"offset\":1,\"length\":1,\"string\":\"c\",\"name\":\"opt\"},{\"offset\":2,\"length\":1,\"string\":\"b\",\"name\":null}]}"),
+    ("\"abc\" | [match(\"(a)(?<n>b)\")]", "null", "[{\"offset\":0,\"length\":2,\"string\":\"ab\",\"captures\":[{\"offset\":0,\"length\":1,\"string\":\"a\",\"name\":null},{\"offset\":1,\"length\":1,\"string\":\"b\",\"name\":\"n\"}]}]"),
+    ("\"h\u{e9}llo\" | match(\"l\")", "null", "{\"offset\":2,\"length\":1,\"string\":\"l\",\"captures\":[]}"),
+    ("\"abc\" | [match(\".\"; \"g\")] | map(.offset)", "null", "[0,1,2]"),
+    ("\"abc\" | capture(\"(?<x>.)(?<y>.)\")", "null", "{\"x\":\"a\",\"y\":\"b\"}"),
+    ("\"abc\" | capture(\"z\")", "null", ""),
+    ("\"ab\" | capture(\"(?<x>a)(?<y>z)?\")", "null", "{\"x\":\"a\",\"y\":null}"),
+    ("\"\u{c4}BC\" | test(\"\u{e4}bc\"; \"i\")", "null", "true"),
+    ("\"abc\" | test(\"B\"; \"i\")", "null", "true"),
+    ("\"a1b2\" | [scan(\"([0-9])(x)?\")]", "null", "[[\"1\",null],[\"2\",null]]"),
+    ("\"a,b,,c\" | [splits(\",\")]", "null", "[\"a\",\"b\",\"\",\"c\"]"),
+    ("\"abc\" | [splits(\"\")]", "null", "[\"\",\"a\",\"b\",\"c\",\"\"]"),
+    ("\"\" | [splits(\",\")]", "null", "[\"\"]"), ("\"abc\" | sub(\"b\"; \"X\")", "null", "\"aXc\""),
+    ("\"abc\" | sub(\"(?<x>b)\"; \"\\(.x)-\\(.x)\")", "null", "\"ab-bc\""),
+    ("\"a-b-c\" | gsub(\"-\"; \"_\")", "null", "\"a_b_c\""), ("\"abc\" | sub(\"b\"; empty)", "null", "\"abc\""),
+    ("\"abc\" | gsub(\"\"; \"-\")", "null", "\"-a-b-c-\""),
+    ("\"x=12\" | gsub(\"(?<d>[0-9])\"; \"<\\(.d)>\")", "null", "\"x=<1><2>\""),
+]
+test "regex flags, replacement streaming, match and capture match jq" { check_eval(RE_SUB)? }
+
+/// POSIX bracket classes follow Oniguruma's Unicode properties (so `é` is alpha in every locale) while negated and ASCII-only classes keep their contrast.
+priv const RE_ANCHOR: [(str, str, str); 36] = [
+    ("test(\"a$\")", "\"a\\n\"", "true"), ("test(\"a$\"; \"s\")", "\"a\\n\"", "true"),
+    ("test(\"a$\"; \"m\")", "\"a\\n\"", "true"), ("test(\"a$\")", "\"a\\nb\"", "false"),
+    ("test(\"^b\")", "\"a\\nb\"", "false"), ("test(\"(?m)a$\")", "\"a\\nb\"", "true"),
+    ("test(\"a[$]\")", "\"a\\n\"", "false"), ("test(\"a\\\\$\")", "\"a\\n\"", "false"),
+    ("test(\"a\\\\z\")", "\"a\\n\"", "false"), ("test(\"a\\\\Z\")", "\"a\\n\"", "true"),
+    ("test(\"a$\")", "\"a\\n\\n\"", "false"), ("test(\"a$\")", "\"a\\r\\n\"", "false"),
+    ("test(\"^$\")", "\"\\n\"", "true"),
+    ("match(\"a$\")", "\"a\\n\"", "{\"offset\":0,\"length\":1,\"string\":\"a\",\"captures\":[]}"),
+    ("[match(\"$\"; \"g\")] | map(.offset)", "\"a\\n\"", "[1,2]"),
+    ("sub(\"a$\"; \"X\")", "\"a\\n\"", "\"X\\n\""), ("gsub(\"$\"; \"X\")", "\"a\\n\"", "\"aX\\nX\""),
+    ("test(\"^[[:alpha:]]+$\")", "\"é\"", "true"), ("test(\"^[[:alpha:]]+$\")", "\"Éñ日本\"", "true"),
+    ("test(\"[[:alpha:]]\")", "\"é\"", "true"), ("test(\"a[[:alpha:]]\")", "\"aé\"", "true"),
+    ("test(\"^[[:alnum:]]+$\")", "\"é1\"", "true"), ("test(\"^[[:lower:]]+$\")", "\"é\"", "true"),
+    ("test(\"^[[:upper:]]+$\")", "\"É\"", "true"), ("test(\"^[[:digit:]]+$\")", "\"٣\"", "true"),
+    ("test(\"^[[:space:]]$\")", "\"\\u00a0\"", "true"), ("[scan(\"[[:alpha:]]+\")] | length", "\"1é2\"", "1"),
+    ("[scan(\"[[:alpha:]]+\")]", "\"1é2\"", "[\"é\"]"), ("gsub(\"[[:alpha:]]\";\"X\")", "\"aéb\"", "\"XXX\""),
+    ("[splits(\"[[:alpha:]]\")] | length", "\"aé b\"", "4"), ("test(\"^[[:^alpha:]]+$\")", "\"12\"", "true"),
+    ("test(\"^[[:^alpha:]]+$\")", "\"é\"", "false"), ("test(\"^[[:ascii:]]$\")", "\"é\"", "false"),
+    ("test(\"^[[:ascii:]]$\")", "\"a\"", "true"), ("test(\"^[[:alpha:]]+$\")", "\"abc\"", "true"),
+    ("test(\"^[[:alpha:]]+$\")", "\"ab1\"", "false"),
+]
+test "regex $ anchor and Unicode POSIX bracket classes match jq" { check_eval(RE_ANCHOR)? }
+
+// --- Sequence and transform builtins ---
+
+priv const SEQ: [(str, str); 22] = [
+    ("[range(5)]", "[0,1,2,3,4]"), ("[range(2;5)]", "[2,3,4]"), ("[range(-2;1)]", "[-2,-1,0]"),
+    ("[range(3)] | length", "3"), ("[range(10;0;-2)]", "[10,8,6,4,2]"),
+    ("[range(0;6;2)]", "[0,2,4]"), ("[range(0;3;0)]", "[]"), ("[range(0;3;-1)]", "[]"),
+    ("[range(0;1;0.25)]", "[0,0.25,0.5,0.75]"), ("[range((1,2);(4,5);1)]", "[1,2,3,1,2,3,4,2,3,2,3,4]"),
+    ("[range(0; 10; 3)]", "[0,3,6,9]"), ("[[1],[2,3]] | transpose", "[[1,2],[null,3]]"),
+    ("[[1,2],[3,4],[5,6]] | transpose", "[[1,3,5],[2,4,6]]"), ("[] | transpose", "[]"),
+    ("[[1,2],[3,4]] | combinations", "[1,3]\n[1,4]\n[2,3]\n[2,4]"),
+    ("[1,2] | combinations(2)", "[1,1]\n[1,2]\n[2,1]\n[2,2]"), ("[] | combinations", "[]"),
+    ("[1,2,3,4] | bsearch(3)", "2"), ("[1,2,3,4] | bsearch(2.5)", "-3"), ("[1,5] | bsearch(4)", "-2"),
+    ("[1,3,5] | bsearch(0)", "-1"), ("[1,3,5] | bsearch(9)", "-4"),
+]
+test "range, transpose, combinations and bsearch match jq" { check_null(SEQ)? }
+
+priv const BSEARCH_NON_ARRAY: [(str, str); 18] = [
+    ("try (null | bsearch(1)) catch .", r#""null (null) cannot be searched from""#),
+    ("try (true | bsearch(1)) catch .", r#""boolean (true) cannot be searched from""#),
+    ("try (false | bsearch(1)) catch .", r#""boolean (false) cannot be searched from""#),
+    ("try (0 | bsearch(1)) catch .", r#""number (0) cannot be searched from""#),
+    ("try (1.5 | bsearch(1)) catch .", r#""number (1.5) cannot be searched from""#),
+    ("try (1.50 | bsearch(1)) catch .", r#""number (1.50) cannot be searched from""#),
+    ("try (nan | bsearch(1)) catch .", r#""number (null) cannot be searched from""#),
+    (r#"try ("" | bsearch(1)) catch ."#, r#""string (\"\") cannot be searched from""#),
+    (r#"try ("abc" | bsearch(1)) catch ."#, r#""string (\"abc\") cannot be searched from""#),
+    ("try ({} | bsearch(1)) catch .", r#""object ({}) cannot be searched from""#),
+    ("try ({a:1} | bsearch(1)) catch .", r#""object ({\"a\":1}) cannot be searched from""#),
+    ("[] | bsearch(1)", "-1"),
+    ("null | bsearch(empty)", ""),
+    (r#"try ({} | bsearch(error("boom"))) catch ."#, r#""boom""#),
+    ("try (null | bsearch(1, 2)) catch .", r#""null (null) cannot be searched from""#),
+    ("null | [bsearch(1, 2)?]", "[]"),
+    (
+        r#"try (null | bsearch(1, error("boom"))) catch ."#,
+        r#""null (null) cannot be searched from""#,
+    ),
+    (
+        r#"try first(null | bsearch(1, error("boom"))) catch ."#,
+        r#""null (null) cannot be searched from""#,
+    ),
+]
+test "bsearch rejects non-array inputs matching jq 1.8" {
+    check_null(BSEARCH_NON_ARRAY)?
+    check_faults([("bsearch(1)", "null"), ("bsearch(1)", "{}")]) { k => k is .Runtime }
+}
+
+test "error previews truncate at 29 bytes matching jq 1.8" {
+    let cases = [
+        (
+            r#""123456789012345" | keys"#,
+            r#"string ("123456789012345") has no keys"#,
+        ),
+        (
+            r#""123456789012345678901234567" | keys"#,
+            r#"string ("123456789012345678901234567") has no keys"#,
+        ),
+        (
+            r#""1234567890123456789012345678" | keys"#,
+            r#"string ("123456789012345678901234...") has no keys"#,
+        ),
+        (
+            r#""aaaaaaaaaaaaaaaaaaaaaaaéééé" | keys"#,
+            r#"string ("aaaaaaaaaaaaaaaaaaaaaaa...") has no keys"#,
+        ),
+        (
+            r#""aaaaaaaaaaaaaaaaaaaaaaaaéééé" | keys"#,
+            r#"string ("aaaaaaaaaaaaaaaaaaaaaaaa...") has no keys"#,
+        ),
+        (
+            "infinite | bsearch(1)",
+            "number (1.7976931348623157e+308) cannot be searched from",
+        ),
+        (
+            "(-infinite) | bsearch(1)",
+            "number (-1.7976931348623157e+308) cannot be searched from",
+        ),
+        (
+            r#""123456789012345678901234567890" | bsearch(1)"#,
+            r#"string ("123456789012345678901234...") cannot be searched from"#,
+        ),
+        (
+            "{alpha:1,beta:2,gamma:3,delta:4} | bsearch(1)",
+            r#"object ({"alpha":1,"beta":2,"gamm...}) cannot be searched from"#,
+        ),
+        (
+            "12345678901234567890123456789 | keys",
+            "number (12345678901234567890123456789) has no keys",
+        ),
+        (
+            "123456789012345678901234567890 | keys",
+            "number (12345678901234567890123456...) has no keys",
+        ),
+        (
+            "{alpha:1,beta:2,gamma:3,delta:4} | tonumber",
+            r#"object ({"alpha":1,"beta":2,"gamm...}) cannot be parsed as a number"#,
+        ),
+        (
+            "[1,2,3,4,5,6,7,8,9,10,11,12,13,14] | tonumber",
+            "array ([1,2,3,4,5,6,7,8,9,10,11,...]) cannot be parsed as a number",
+        ),
+        (
+            r#""123456789012345678901234567890" + 1"#,
+            r#"string ("123456789012345678901234...") and number (1) cannot be added"#,
+        ),
+        (
+            r#""123456789012345678901234567890" | .[]"#,
+            r#"Cannot iterate over string ("123456789012345678901234...")"#,
+        ),
+        (
+            "{}[{alpha:1,beta:2,gamma:3,delta:4}]",
+            r#"Cannot index object with object ({"alpha":1,"beta":2,"gamm...})"#,
+        ),
+        (
+            r#"[1]["123456789012345678901234567890"]"#,
+            r#"Cannot index array with string ("123456789012345678901234...")"#,
+        ),
+        (
+            "{}[infinite]",
+            "Cannot index object with number (1.7976931348623157e+308)",
+        ),
+    ]
+    for (filter, want) in cases {
+        std.r#test.assert_eq_str(filter, r2_msg(filter, "null"), want)
+    }
+    let div_lhs = "number (12345678901234567890123456...) and number (0)"
+    let div_filter = "123456789012345678901234567890 / 0"
+    let div_want = "$div_lhs cannot be divided because the divisor is zero"
+    std.r#test.assert_eq_str(div_filter, r2_msg(div_filter, "null"), div_want)
+    expect_eval(
+        "try (infinite | bsearch(1)) catch .",
+        "null",
+        r#""number (1.7976931348623157e+308) cannot be searched from""#,
+    )?
+    let bad_key = "{(123456789012345678901234567890): 1}"
+    assert fault_kind(bad_key, "null") is .Compile
+    std.r#test.assert_eq_str(
+        bad_key,
+        r2_msg(bad_key, "null"),
+        "Cannot use number (12345678901234567890123456...) as object key",
+    )
+}
+
+priv const GEN: [(str, str, str); 39] = [
+    ("{\"a\":[1,{\"b\":2}]} | walk(if type == \"number\" then .+1 else . end)", "null", "{\"a\":[2,{\"b\":3}]}"),
+    ("[1,2,3] | [limit(2; .[])]", "null", "[1,2]"), ("[limit(3; repeat(1))]", "null", "[1,1,1]"),
+    ("[1,2,3] | nth(1)", "null", "2"), ("[1,2] | nth(5)", "null", "null"),
+    ("[1,2,3] | [nth(2; .[])]", "null", "[3]"), ("[1] | [nth(5; .[])]", "null", "[]"),
+    ("[isempty(empty), isempty(1)]", "null", "[true,false]"), ("1 | until(. > 10; . * 2)", "null", "16"),
+    ("1 | [while(. < 5; . + 1)]", "null", "[1,2,3,4]"), ("limit(2; 1,2,3)", "null", "1\n2"),
+    ("limit(1.5; 1,2,3)", "null", "1\n2"), ("limit(0; 1,2)", "null", ""),
+    ("[limit(5; repeat(1))]", "null", "[1,1,1,1,1]"), ("[limit(3; while(true; . + 1))]", "null", "[null,1,2]"),
+    ("[limit(2; until(. > 100; . + 1))]", "null", "[101]"),
+    ("[first(repeat(1,2) | select(. == 2))]", "null", "[2]"),
+    ("[limit(3; repeat(1) | . + 1)]", "null", "[2,2,2]"),
+    ("[limit(3; repeat(1) | .+1 | .+1)]", "null", "[3,3,3]"),
+    ("[limit(2; repeat(1) | ., . + 10)]", "null", "[1,11]"), ("[limit(3; while(true; . + 1))]", "0", "[0,1,2]"),
+    ("[limit(2; [1,2,3] | combinations(2))]", "null", "[[1,1],[1,2]]"),
+    ("[limit(3; range(1000000))]", "null", "[0,1,2]"),
+    ("[limit(2; ..)]", "{\"a\":{\"b\":1}}", "[{\"a\":{\"b\":1}},{\"b\":1}]"),
+    ("[limit(0; repeat(1))]", "null", "[]"), ("[7,8,9] | [first(.[])]", "null", "[7]"),
+    ("[first(repeat(1) | . + 1)]", "null", "[2]"), ("[first(1, (1/0))]", "null", "[1]"),
+    // `isempty` shares the single-item sink cap and stops `repeat` after the first value.
+    ("[isempty(repeat(1))]", "null", "[false]"),
+    // A recursive def respects the sink limit instead of hitting the recursion limit.
+    ("[limit(2; def f: 1, f; f)]", "null", "[1,1]"),
+    ("[limit(\"bad\";empty),skip({};empty)]", "null", "[]"), ("[limit(1e-400;0,1)]", "null", "[0]"),
+    ("[limit(1.5;0,1,2),skip(1.5;0,1,2)]", "null", "[0,1,1,2]"),
+    ("[limit(0;error(\"unused\")),limit(1;42,error(\"unused\"))]", "null", "[42]"),
+    ("[limit((1,2);0,1,2)]", "null", "[0,0,1]"),
+    // Each `nth` selection stops reading the generator after its requested item.
+    ("[nth((0.5,1.5);10,20,error(\"unused\"))]", "null", "[10,20]"),
+    ("[nth(\"x\"; empty)]", "null", "[]"),
+    ("try nth(\"x\"; 10) catch .", "null", "\"string (\\\"x\\\") and number (1) cannot be subtracted\""),
+    ("try nth(-1; empty) catch .", "null", "\"nth doesn't support negative indices\""),
+]
+priv const CLI_LIMIT: [CliCase; 7] = [
+    CliCase { stdin: "", flags: .BundledNc, filter: "limit(null; 1,2,3)", rc: 5, out: "", err: .Contains("limit doesn't support negative count") },
+    CliCase { stdin: "", flags: .BundledNc, filter: "limit(null; 1)", rc: 5, out: "", err: .Any },
+    CliCase { stdin: "", flags: .BundledNc, filter: "limit(true; 1)", rc: 5, out: "", err: .Any },
+    CliCase { stdin: "", flags: .BundledNc, filter: "limit(false; 1)", rc: 5, out: "", err: .Any },
+    CliCase { stdin: "", flags: .BundledNc, filter: "limit(\"2\"; 1)", rc: 5, out: "", err: .Any },
+    CliCase { stdin: "", flags: .BundledNc, filter: "limit({}; 1)", rc: 5, out: "", err: .Any },
+    CliCase { stdin: "", flags: .BundledNc, filter: "limit([]; 1)", rc: 5, out: "", err: .Any },
+]
+test "walk, limit, skip, nth, isempty, until, while and repeat match jq" {
+    check_eval(GEN)?
+    assert run_stream("[nth((0.5,1.5);10,20,error(\"unused\"))]", "null", .None)? == "[10,20]"
+    check_cli(CLI_LIMIT)?
+}
+
+/// Generators and `as` sources stream one value at a time into the sink so `limit` and `first` stop before later `repeat` or fault stages run.
+priv const LIMIT: [(str, str); 32] = [
+    ("first([1,2,3])", "[1,2,3]"), ("first([1,2,3] | map(. + 1))", "[2,3,4]"),
+    ("first(reduce (1,2,3) as $$x (0; .+$$x))", "6"), ("first({a: (1,2,3)})", "{\"a\":1}"),
+    ("[limit(1; range(10) | select(. > 5))]", "[6]"), ("[limit(3; range(10) | select(. > 5))]", "[6,7,8]"),
+    ("[first((1,2,3) | select(. > 1))]", "[2]"), ("0 | [limit(3; while(true; . + 1))]", "[0,1,2]"),
+    ("first(last(1,2,3))", "3"), ("first([1,2,3] | walk(.))", "[1,2,3]"), ("first([range(5)] | length)", "5"),
+    ("first([{a:1,b:2},{a:1,b:1}] | sort_by(.a, .b))", "[{\"a\":1,\"b\":1},{\"a\":1,\"b\":2}]"),
+    ("first([10,20] | (.[0,1] = 9))", "[9,9]"),
+    ("[first((1,2) as $$x | select($$x > 1) | $$x)]", "[2]"),
+    ("[limit(1; 10 | range(.) | select(. > 5))]", "[6]"),
+    ("[limit(2; 10 | range(.) | select(. > 5))]", "[6,7]"),
+    ("[first(0 | repeat(1,2) | select(. == 2))]", "[2]"), ("[first(def g: 1,2; g | select(. > 1))]", "[2]"),
+    ("[first([1,2] | combinations(2) | select(.[0] == 2))]", "[[2,1]]"), ("first([1/0]?, 2, (1/0))", "2"),
+    ("first(try [1/0] catch repeat(1))", "1"), ("10 | range(.) | select(. > 5)", "6\n7\n8\n9"),
+    ("def g: 1,2; g | select(. > 1)", "2"),
+    ("def g: 1,2; 100 as $$y | [first(g | .+$$y)]", "[101]"),
+    ("def apply(f): 10 as $$k | f | .+$$k; [first(apply((1,2)))]", "[11]"),
+    ("def g: 1,2; def h: .+10; [first(g | h)]", "[11]"), ("[first(repeat(1) as $$x | $$x)]", "[1]"),
+    ("[first((1, (1/0)) as $$x | $$x)]", "[1]"), ("first(if true then repeat(1) else 0 end)", "1"),
+    ("first([[1,2],[3,4]] | combinations)", "[1,3]"),
+    ("[limit(2; [[1,2],[3,4]] | combinations)]", "[[1,3],[1,4]]"),
+    ("[first(if false then (1/0) else 1 end)]", "[1]"),
+]
+test "limit and first count the sink, not inner buffers or frames" { check_null(LIMIT)? }
+
+priv const LOOP: [(str, str); 49] = [
+    ("0 | [while(. < 3; . + 1, . + 2)]", "[0,1,2,2]"), ("0 | [until(. >= 3; . + 1, . + 2)]", "[3,4,3,3,4]"),
+    ("0 | [while((. < 2, . == 0); . + 1)]", "[0,1,0,1]"),
+    ("0 | [until((. >= 2, . >= 1); . + 1)]", "[2,2,1,2,2,1]"),
+    ("0 | [until((. >= 2, . >= 1); . + 1, . + 2)]", "[2,2,3,3,1,2,2,2,2,3,3,1,2,2]"),
+    ("0 | [until((. >= 2, . >= 1, true); . + 1)]", "[2,2,2,1,1,2,2,2,1,1,0]"),
+    ("0 | [while(empty; . + 1)]", "[]"), ("0 | [until(empty; . + 1)]", "[]"),
+    ("0 | [while(. < 2; empty)]", "[0]"), ("0 | [until(. >= 2; empty)]", "[]"),
+    ("0 | [while((true, true); empty)]", "[0,0]"), ("0 | [until((true, true); empty)]", "[0,0]"),
+    ("0 | [until((false, true); empty)]", "[0]"), ("0 | [while((. < 2, . < 1); . + 1, . + 2)]", "[0,1,0,1]"),
+    ("0 | [while((. < 2, false, . < 2); . + 1)]", "[0,1,1,0,1,1]"),
+    ("0 | [while((true, true); if . == 0 then 1, 2 else empty end)]", "[0,1,1,2,2,0,1,1,2,2]"),
+    ("0 | [until((false, true); if . == 0 then 1 else empty end)]", "[1,0]"),
+    ("0 | [until((. >= 2, false); if . < 2 then . + 1 else empty end)]", "[2,2,2,2]"),
+    ("0 | until(. == 20000; . + 1)", "20000"), ("0 | [limit(2; while(. < 3; . + 1, . + 2))]", "[0,1]"),
+    ("0 | [limit(3; while(. < 3; . + 1, . + 2))]", "[0,1,2]"),
+    ("0 | [limit(4; while(. < 3; . + 1, . + 2))]", "[0,1,2,2]"),
+    ("0 | [limit(2; while((true, true); . + 1))]", "[0,1]"),
+    ("0 | [limit(3; while((. < 2, . == 0); . + 1))]", "[0,1,0]"), ("0 | [limit(1; while(true; 1/0))]", "[0]"),
+    ("0 | [limit(1; while((true, false); 1/0))]", "[0]"),
+    ("0 | [limit(2; while((true, true); empty))]", "[0,0]"),
+    ("0 | [limit(1; while((true, true); empty))]", "[0]"), ("0 | [limit(0; while(1/0; . + 1))]", "[]"),
+    ("0 | [limit(5; while(empty; . + 1))]", "[]"), ("0 | [limit(5; while(. < 2; empty))]", "[0]"),
+    ("0 | [limit(4; while((true, true); if . == 0 then 1, 2 else empty end))]", "[0,1,1,2]"),
+    ("0 | [limit(2; until(. >= 3; . + 1, . + 2))]", "[3,4]"),
+    ("0 | [limit(3; until((. >= 2, . >= 1); . + 1))]", "[2,2,1]"),
+    ("0 | [limit(1; until((true, false); 1/0))]", "[0]"),
+    ("0 | [limit(1; until((true, false); 1/0) | . + 10)]", "[10]"),
+    ("0 | [limit(1; until((true, false); 1/0)) | . + 10]", "[10]"),
+    ("0 | first(until((. >= 2, . == 1); . + 1))", "2"),
+    ("0 | [limit(3; until((. >= 2, . == 1); . + 1))]", "[2,3,4]"),
+    ("0 | [limit(2; until((. >= 2, . == 1); . + 1) | select(. > 2))]", "[3,4]"),
+    // `isempty` and `nth` stop `until` early without forcing unvisited branches.
+    ("0 | isempty(until((true, false); 1/0))", "false"), ("0 | nth(0; until((true, false); 1/0))", "0"),
+    ("0 | [limit(0; until(1/0; 1/0))]", "[]"),
+    ("0 | [limit(4; until((. >= 2, false); (. + 1, . + 10)))]", "[2,3,4,5]"),
+    ("0 | [limit(4; while(. < 2 and (true, true); (. + 1, . + 10)))]", "[0,1,1,0]"),
+    ("0 | [limit(1; while((true, true); 1/0))]", "[0]"),
+    ("[range(0;5)] | [limit(2; until((true, true); 1/0))] | map(length)", "[5,5]"),
+    ("[range(0;10000)] | limit(1; while(range(0;5000); empty)) | length", "10000"),
+    ("[range(0;10000)] | limit(1; until((true, range(0;5000)); 1/0)) | length", "10000"),
+]
+/// Diverging and wide fan-out while/until streams fault at MAX_LOOP_STEPS.
+priv const LOOP_FAULTS: [(str, str); 7] = [
+    ("0 | [until((. >= 2, . == 1); . + 1)]", "until ran too long"),
+    ("0 | [while((true, true); . + 1)]", "while ran too long"),
+    ("0 | [limit(1; while((true, true); . + 1) | select(. < 0))]", "while ran too long"),
+    ("0 | [while(true; range(0; 2000))]", "while ran too long"),
+    ("0 | [until(false; range(0; 2000))]", "until ran too long"),
+    ("0 | [limit(1; while(range(0; 2000); . + 1) | select(. < 0))]", "while ran too long"),
+    ("0 | [limit(1; until(range(0; 2000) | false; . + 1))]", "until ran too long"),
+]
+test "while and until explore DFS branches and stop early under limit" {
+    check_null(LOOP)?
+    for (filter, want) in LOOP_FAULTS {
+        std.r#test.assert_eq_str(filter, r2_msg(filter, "null"), want)
+    }
+}
+
+// --- Dates ---
+
+priv const DATE: [(str, str); 7] = [
+    ("\"2023-01-02T03:04:05Z\" | fromdateiso8601", "1672628645"),
+    ("\"2023-01-02T03:04:05Z\" | fromdate", "1672628645"),
+    ("1672628645 | todateiso8601", "\"2023-01-02T03:04:05Z\""),
+    ("1672628645 | todate", "\"2023-01-02T03:04:05Z\""), ("0 | todateiso8601", "\"1970-01-01T00:00:00Z\""),
+    ("-1 | todateiso8601", "\"1969-12-31T23:59:59Z\""),
+    ("\"2024-02-29T00:00:00Z\" | fromdateiso8601 | todateiso8601", "\"2024-02-29T00:00:00Z\""),
+]
+test "ISO-8601 date builtins match jq" { check_null(DATE)? }
+
+// --- Errors, escaping and input decoding ---
+
+priv const ERR: [(str, str, str); 9] = [
+    ("try .a catch try .b catch \"c\"", "1", "\"c\""), (".?", "1", "1"), ("keys?", "1", ""), (".a??", "1", ""),
+    ("(.a)??", "1", ""), (".a ?", "1", ""), (". .a", "{\"a\":1}", "1"), (". [\"a\"]", "{\"a\":1}", "1"),
+    ("..", "{\"a\":[1,2]}", "{\"a\":[1,2]}\n[1,2]\n1\n2"),
+]
+priv const ERR_NULL: [(str, str); 13] = [
+    ("try error({\"a\":42}) catch .a", "42"), ("try error(42) catch . + 1", "43"),
+    ("try error(null) catch . == null", "true"), ("try error([1,2]) catch .[1]", "2"),
+    ("try (1/0) catch type", "\"string\""), ("try ((error({\"a\":1})?), (1/0)) catch type", "\"string\""),
+    ("try (1/0) catch 42", "42"), ("try (1, (1/0), 2) catch 99", "1\n99"), ("try 1 catch 2 + 10", "11"),
+    ("try -\"a\" catch \"ok\"", "\"ok\""), ("1?", "1"),
+    ("[try error(\"boom\") catch .]", "[\"boom\"]"), ("\"v\" | [try error catch .]", "[\"v\"]"),
+]
+test "error payload, try, catch and optional operator match jq" {
+    check_eval(ERR)?
+    check_null(ERR_NULL)?
+}
+
+priv const FAULT_COMPILE: [(str, str); 36] = [
+    ("{a: 1, 2}", "null"), (r"{a: . as $x | $x}", "null"),
+    ("{a: def f: 1; f}", "null"), ("{a: 1 | def f: 2; f}", "null"), (r"{a: label $out | 1}", "null"),
+    ("1 == 1 == true", "null"), ("1 < 2 < 3", "null"),
+    ("1 != 2 != true", "null"), ("1 <= 2 >= 1", "null"), ("1e+", "[10,20,30]"), ("1e-", "[10,20,30]"),
+    ("1e", "[10,20,30]"), ("1.e+", "[10,20,30]"), ("1.a", "[10,20,30]"), ("1abc", "[10,20,30]"),
+    (".[-]", "[10,20,30]"), (".[:-]", "[10,20,30]"), (".[1:-]", "[10,20,30]"), (".[foo]", "[10,20,30]"),
+    ("{123:1}", "[10,20,30]"), ("{0:1}", "[10,20,30]"), (".[:]", "[1,2]"),
+    (".[:]?", "[1,2]"), ("{,}", "null"), ("{\"a\":1,,}", "null"), (".5a", "null"), (".5e", "null"),
+    (".5.6", "null"),
+    // An unbound `$x` in INIT is a compile error, never an out-of-bounds read at run time.
+    ("reduce (1,2) as $$x ($$x; .+$$x)", "null"),
+    ("foreach (1,2) as $$x ($$x; .+$$x)", "null"),
+    ("$$nope", "null"),
+    ("reduce .[] as $$x (0; .+$$x", "null"), ("foreach .[] as (0; .)", "null"),
+    ("try 1/0 catch .", "null"), ("nosuch", "1"), (". ,", "1"),
+]
+test "compile faults match jq" { check_faults(FAULT_COMPILE) { k => k is .Compile(_) } }
+
+priv const FAULT_RUNTIME: [(str, str); 92] = [
+    ("empty + (1/0)", "null"), ("1 + empty + (1/0)", "null"),
+    ("from_entries", "[{\"key\":0,\"Key\":\"b\",\"value\":1}]"), ("implode", "[\"a\"]"),
+    ("tonumber", "\" 2 \""), ("\" inf \" | tonumber", "null"), ("\"sNaN1\" | tonumber", "null"),
+    ("\"1\\u0000\" | tonumber", "null"), ("\" 12 \" | tonumber", "null"), ("\"12\\n\" | tonumber", "null"),
+    ("\"1 2\" | tonumber", "null"), ("\"infx\" | tonumber", "null"), ("\"0x10\" | tonumber", "null"),
+    ("startswith(123)", "\"abc\""), ("endswith(null)", "\"abc\""), ("split(123)", "\"a,b\""),
+    ("join(123)", "[\"a\",\"b\"]"), ("contains(null)", "1"), ("contains(null)", "\"a\""),
+    ("contains(null)", "true"), ("contains(null)", "[]"), ("contains(null)", "{}"), ("5 % 0", "null"),
+    ("5 % 0.5", "null"), ("(-5) % 0.5", "null"), ("[true, false] | add", "null"), ("[1, \"a\"] | add", "null"),
+    ("contains(false)", "true"), ("contains(true)", "false"), ("true | inside(false)", "null"),
+    // repeat_str guards huge float counts without fptosi overflow.
+    ("\"a\" * 1e30", "null"), ("\"a\" * (1e308 * 10)", "null"),
+    ("tonumber", "\" 1e2 \""),
+    ("tonumber", "\"+-1\""), ("tonumber", "\"-+1\""), ("-\"a\"", "null"), ("(false, true) and (1/0)", "null"),
+    ("(true, false) or (1/0)", "null"), ("error(\"x\")", "null"), ("range(\"a\")", "null"),
+    ("5 | .a = 1", "null"), ("[1] | .[] |= error(\"boom\")", "null"), ("5 | .[] |= (. + 1)", "null"),
+    ("{\"a\":{\"b\":1}} | .a |= . + 1", "null"), (".a |= empty", "5"), (".a = 1", "5"), ("(1+1) = 2", "null"),
+    ("def f: 1+1; f = 2", "null"),
+    // A recursive path def is a typed fault, never a native stack overflow.
+    ("def f: f; f = 1", "null"),
+    (".a = 1", "[1,2]"), (".[-3] = 1", "[1,2]"),
+    ("1 = 2", "null"), ("del(.a.b)", "{\"a\":1}"), (".a[0] = 1", "{\"a\":{}}"), (".a |= .+1", "[1]"),
+    (".[] = 1", "\"str\""), (".a *= \"x\"", "{\"a\":\"ab\"}"), ("@csv", "\"abc\""),
+    ("1 as [$$a] | $$a", "null"), ("1 as {a: $$v} | $$v", "null"), (".[1:2] = 9", "[1,2,3]"),
+    ("@tsv", "[[1],{\"a\":1}]"), ("@sh", "{\"a\":1}"), ("@base64d", "\"!!!\""), ("@base64d", "1"),
+    ("@nope", "null"), ("1 //= 2", "null"), ("@base64d", "\"A\""), ("@base64d", "\"A===\""),
+    ("@base64d", "\"e y J h\""), ("\"abc\" | sub(\"a\";\"b\";\"q\")", "null"), ("range(\"a\";3)", "null"),
+    ("limit(-1; 1)", "null"), ("[limit(null; 1,2,3)]", "null"),
+    // Unlike jq (where this never finishes), discarding every output fails with a runtime fault at MAX_LOOP_STEPS instead of looping forever or exhausting memory.
+    ("[repeat(1) | empty]", "null"),
+    // `combinations(n)` checks the synthetic pick count against `MAX_PICKS` before iterative enumeration, so a huge `n` fails with a runtime fault.
+    ("[1] | combinations(100000) | length", "null"),
+    ("[3,1,2] | group_by(.k)", "null"), ("try 1/0", "null"),
+    (". / 0", "1"), (". % 0", "1"), (".[]", "1"), (".a", "\"s\""), ("path(try .a catch .)", "1"),
+    ("limit(-1e-400;empty)", "null"), ("limit(nan;empty)", "null"), ("1 | .x == .x", "null"),
+    ("(1/0 // 2) + 1", "null"), ("empty + (1/0 // 2)", "null"), ("(1/0 // 2) and empty", "null"),
+    ("(((1/0) + empty) + (2/0)) // 7", "null"), ("0 | [limit(2; while((true, true); 1/0))]", "null"),
+    ("0 | [limit(2; until((true, false); 1/0))]", "null"),
+]
+test "runtime faults and safety bounds" { check_faults(FAULT_RUNTIME) { k => k is .Runtime } }
+
+priv const FAULT_PARSE: [(str, str); 5] = [
+    (".", "\"\\ud800\""), (".", "\"\\ud800x\""), (".", "\"\\ud800\\u0041\""), (".", "\"\\ud800\\udc0Z\""),
+    (".a", "{\"a\":1,\"b\":\"\\ud800\"}"),
+]
+priv const REFUSES: [(str, str); 17] = [
+    (".a", "5"), (".[]", "null"), ("keys", "null"), ("length", "true"),
+    ("to_entries | from_entries", "[\"x\",\"y\"]"), ("reverse", "\"abc\""), ("tonumber", "\"0x10\""),
+    ("\"x\" * 1e20", "null"),
+    ("foreach (1,2) as $$x (10; if $$x==1 then empty else .*2 end; .)", "null"),
+    ("def f($$x): $$x; f(1; 2)", "null"), ("def f(f): f; f", "null"), ("def f: 1; f(2)", "null"),
+    ("def f(x): x; f", "null"), ("test(\"[\"; \"\")", "\"abc\""), ("test(\"a\"; \"q\")", "\"abc\""),
+    ("fromdateiso8601", "\"abc\""), ("todateiso8601", "\"x\""),
+]
+test "parse faults and refusals match jq" {
+    check_faults(FAULT_PARSE) { k => k is .Parse }
+    check_refuses(REFUSES)
+}
+
+/// Partial stdout flushes before mid-stream faults; postfix ? and try do not swallow downstream errors.
+priv const CLI_ERRORS: [CliCase; 14] = [
+    // A recursive path def exits 5 with a typed fault, never a native stack overflow.
+    CliCase { stdin: "1\n", flags: .Plain, filter: "def f: f; f = 1", rc: 5, out: "", err: .Contains("recursion limit") },
+    CliCase { stdin: "", flags: .BundledNc, filter: "(1,error(\"x\")) // 2", rc: 5, out: "1\n", err: .Contains("x") },
+    CliCase { stdin: "", flags: .BundledNc, filter: "(false,error(\"x\")) // 2", rc: 5, out: "", err: .Contains("x") },
+    CliCase { stdin: "", flags: .BundledNc, filter: "(false,null) // 2", rc: 0, out: "2\n", err: .Empty },
+    CliCase { stdin: "", flags: .BundledNc, filter: "limit(2; 1,error(\"x\"),3)", rc: 5, out: "1\n", err: .Contains("x") },
+    CliCase { stdin: "", flags: .BundledNc, filter: "limit(2; 1,error(\"x\"),3) | . + 1", rc: 5, out: "2\n", err: .Contains("x") },
+    CliCase { stdin: "", flags: .BundledNc, filter: "limit(1; 1,error(\"x\"),3)", rc: 0, out: "1\n", err: .Empty },
+    CliCase { stdin: "", flags: .BundledNc, filter: "(1)?|error(\"boom\")", rc: 5, out: "", err: .Contains("boom") },
+    CliCase { stdin: "", flags: .BundledNc, filter: "try 1 | error(\"boom\")", rc: 5, out: "", err: .Contains("boom") },
+    CliCase { stdin: "", flags: .BundledNc, filter: "((1)?|error(\"boom\"))?", rc: 0, out: "", err: .Empty },
+    CliCase { stdin: "", flags: .BundledNc, filter: "(1,error(\"a\"))?|. + 1", rc: 0, out: "2\n", err: .Empty },
+    CliCase { stdin: "", flags: .BundledNc, filter: "(1,2)?|if . == 2 then error(\"b\") else . end", rc: 5, out: "1\n", err: .Contains("b") },
+    CliCase { stdin: "1\n", flags: .Compact, filter: "nosuch_builtin(.)", rc: 3, out: "", err: .Contains("nosuch_builtin/1 is not defined") },
+    CliCase { stdin: "", flags: .Null, filter: "(1/0 // 2) + empty", rc: 0, out: "", err: .Empty },
+]
+test "CLI mid-stream errors, postfix ?, unknown function and recursion guard" { check_cli(CLI_ERRORS)? }
+
+/// ?// lexes atomically and rejects non-destructuring uses with compile error rc=3.
+priv const CLI_ALT: [CliCase; 21] = [
+    CliCase { stdin: "", flags: .SplitNc, filter: "1 ?// 2", rc: 3, out: "", err: .Contains("syntax error, unexpected ?//, expecting end of file") },
+    CliCase { stdin: "", flags: .SplitNc, filter: "1??// 2", rc: 3, out: "", err: .Contains("syntax error, unexpected ?//, expecting end of file") },
+    CliCase { stdin: "", flags: .SplitNc, filter: "error(\"boom\") ?// 2", rc: 3, out: "", err: .Contains("syntax error, unexpected ?//") },
+    CliCase { stdin: "1\n", flags: .Compact, filter: ".a?// 2", rc: 3, out: "", err: .Contains("syntax error, unexpected ?//") },
+    CliCase { stdin: "1\n", flags: .Compact, filter: ".[0]?// 2", rc: 3, out: "", err: .Contains("syntax error, unexpected ?//") },
+    CliCase { stdin: "1\n", flags: .Compact, filter: ".[]?// 2", rc: 3, out: "", err: .Contains("syntax error, unexpected ?//") },
+    CliCase { stdin: "1\n", flags: .Compact, filter: ".[\"a\"]?// 2", rc: 3, out: "", err: .Contains("syntax error, unexpected ?//") },
+    CliCase { stdin: "", flags: .SplitNc, filter: "1 as $$a ? | $$a", rc: 3, out: "", err: .Contains("syntax error, unexpected '?', expecting '|'") },
+    CliCase { stdin: "", flags: .SplitNc, filter: "1? // 2", rc: 0, out: "1\n", err: .Any },
+    CliCase { stdin: "", flags: .SplitNc, filter: "error(\"boom\")? // 2", rc: 0, out: "2\n", err: .Any },
+    CliCase { stdin: "[42]\n", flags: .Compact, filter: ". as {$$a} ?// [$$a] | $$a", rc: 0, out: "42\n", err: .Any },
+    CliCase { stdin: "", flags: .SplitNc, filter: "(1) ?// 2", rc: 3, out: "", err: .Contains("syntax error, unexpected ?//") },
+    CliCase { stdin: "", flags: .SplitNc, filter: "(1)?// 2", rc: 3, out: "", err: .Contains("syntax error, unexpected ?//") },
+    CliCase { stdin: "", flags: .SplitNc, filter: "(1) ??// 2", rc: 3, out: "", err: .Contains("syntax error, unexpected ?//") },
+    CliCase { stdin: "", flags: .SplitNc, filter: "(error(\"boom\")) ?// 2", rc: 3, out: "", err: .Contains("syntax error, unexpected ?//") },
+    CliCase { stdin: "", flags: .SplitNc, filter: "([1]) ?// 2", rc: 3, out: "", err: .Contains("syntax error, unexpected ?//") },
+    CliCase { stdin: "", flags: .SplitNc, filter: "((1)?) ?// 2", rc: 3, out: "", err: .Contains("syntax error, unexpected ?//") },
+    CliCase { stdin: "", flags: .SplitNc, filter: "(1)? // 2", rc: 0, out: "1\n", err: .Any },
+    CliCase { stdin: "", flags: .SplitNc, filter: "(error(\"boom\"))? // 2", rc: 0, out: "2\n", err: .Any },
+    CliCase { stdin: "", flags: .SplitNc, filter: "({b:1})?.b", rc: 0, out: "1\n", err: .Any },
+    CliCase { stdin: "", flags: .SplitNc, filter: "(({b:1})?).b", rc: 0, out: "1\n", err: .Any },
+]
+test "CLI ?// atomic lexing and parenthesized postfix ? match jq" { check_cli(CLI_ALT)? }
+
+test "postfix steps follow optional ? per jq 1.8" {
+    check_eval([
+        ("capture(\"(?<y>[0-9]+)-\")?.y", "\"2024-05\"", "\"2024\""),
+        ("fromjson?.a", "\"{\\\"a\\\":1}\"", "1"),
+        ("[fromjson?.a]", "\"notjson\"", "[]"),
+        ("(.a)?.b", "{\"a\":{\"b\":1}}", "1"),
+        ("({b:1})?.b", "null", "1"),
+        (". as $$x | $$x?.a", "{\"a\":1}", "1"),
+        ("first?[0]", "[[10,20]]", "10"),
+        ("map(.+1)?[1:]", "[1,2,3]", "[3,4]"),
+        (".a??.b", "{\"a\":{\"b\":2}}", "2"),
+        ("[.a??.b]", "1", "[]"),
+        (".?.a", "{\"a\":1}", "1"),
+        ("[(.[], error(\"x\"))?.a]", "[{\"a\":1},{\"a\":2}]", "[1,2]"),
+        (
+            "\"a\" as $$k | [({\"a\":1}, {\"a\":2}, error(\"x\"))?.\"\\($$k)\"]",
+            "null",
+            "[1,2]",
+        ),
+        ("0 as $$i | [([10], [20], error(\"x\"))?[$$i]]", "null", "[10,20]"),
+        ("1?.a? // 9", "null", "9"),
+        ("fromjson?.a // 9", "\"notjson\"", "9"),
+        ("path((.a)?.b)", "{\"a\":{}}", "[\"a\",\"b\"]"),
+        ("path(.?.a)", "{\"a\":{}}", "[\"a\"]"),
+        ("path(.a??.b)", "{\"a\":{\"b\":1}}", "[\"a\",\"b\"]"),
+        ("(.a)?.b |= . + 1", "{\"a\":{\"b\":1}}", "{\"a\":{\"b\":2}}"),
+        ("(.a)?.b = 2", "1", "1"),
+        ("del((.a)?.b)", "{\"a\":{\"b\":1}}", "{\"a\":{}}"),
+        ("[({a:{b:1}}, 2, {a:{b:3}})?.a ?.b]", "null", "[1,3]"),
+        (".a ? # c\n.b", "{\"a\":{\"b\":7}}", "7"),
+        ("[.a ? ?]", "1", "[]"),
+    ])?
+    // Errors raised by the suffix after `?` are not caught by the earlier `?`, and whitespace or
+    // comments before `?` still bind `?` to the single selector step rather than wrapping `base`.
+    check_faults([
+        ("1?.a", "null"),
+        ("(.a)?.b", "{\"a\":1}"),
+        (".a??.b", "{\"a\":1}"),
+        (".?.a", "1"),
+        ("1?[0]", "null"),
+        ("1?[]", "null"),
+        ("(.a)?.b = 2", "{\"a\":1}"),
+        (".a.b ?.c", "1"),
+        (".a.b # c\n?.c", "1"),
+        (".a[0] ?.c", "1"),
+        (".a[] ?.c", "1"),
+        (".a.\"b\" ?.c", "1"),
+    ]) { k => k is .Runtime }
+    check_faults([("1?.2", "null"), ("1?..a", "null")]) { k => k is .Compile }
+    check_cli([
+        CliCase {
+            stdin: "1\n", flags: .Compact, filter: ".a.b ?.c", rc: 5, out: "", err: .NonEmpty,
+        },
+        CliCase {
+            stdin: "1\n", flags: .Compact, filter: ".a ?// 1", rc: 3, out: "",
+            err: .Contains("syntax error, unexpected ?//"),
+        },
+        CliCase {
+            stdin: "1\n", flags: .Compact, filter: ".a # c\n?// 1", rc: 3, out: "",
+            err: .Contains("syntax error, unexpected ?//"),
+        },
+    ])?
+    let p_eof = parser(".a   ", [])
+    p_eof.at = 2
+    assert !p_eof.eat_opt_q()
+    assert p_eof.at == 2
+    assert p_eof.last is .None
+    // Interleaved postfix `?` chains add a recursive `Node.Try` per step and share the 64-level
+    // nesting cap (including across parens), while flat `.a?` steps and siblings stay uncharged.
+    assert run_filter(wrap_query(".a??", "", "", 32), "null", true)? == "null"
+    assert run_filter(wrap_query(".a?", "", "", 80), "null", true)? == "null"
+    assert run_filter(wrap_query(".a ?", "", "", 65), "null", true)? == "null"
+    let sib = wrap_query(".a??", "", "", 40)
+    assert run_filter("[${sib}, ${sib}]", "null", true)? == "[null,null]"
+    assert fault_kind(wrap_query(".a??", "", "", 65), "null") is .Compile
+    assert fault_kind(wrap_query(".a??", "", "", 5000), "null") is .Compile
+    assert fault_kind("(${sib})${sib}", "null") is .Compile
+}
+
+/// jq 1.8.2 surrogate parity across document decoding, fromjson, --stream, --stream-errors and --seq.
+priv const IN_SURR: [(str, str, str); 12] = [
+    (".", "\"\\udc00x\"", "\"\u{fffd}x\""),
+    (".", "\"\\ud800\\udc00\\udbff\\udfff\"", "\"\u{10000}\u{10ffff}\""),
+    ("\"\\ud800\\udc00\\udbff\\udfff\"", "null", "\"\u{10000}\u{10ffff}\""),
+    ("\"\\udc00\\udfff\"", "null", "\"\u{fffd}\u{fffd}\""),
+    (".", "\"\\udc00\\ud83d\\ude00\"", "\"\u{fffd}😀\""), (".", "{\"k\":\"\\udfff\"}", "{\"k\":\"\u{fffd}\"}"),
+    (".", "\"\\\\ud800\"", "\"\\\\ud800\""), (".a", "{\"a\":1,\"b\":\"\\\\ud800\"}", "1"),
+    (".a", "{\"a\":\"\\udc00\"}", "\"\u{fffd}\""), ("fromjson", "\"\\\"\\\\udc00\\\"\"", "\"\u{fffd}\""),
+    ("fromjson", "\"\\\"\\\\\\\\ud800\\\"\"", "\"\\\\ud800\""),
+    ("try fromjson catch .", "\"\\\"\\\\ud800\\\"\"", "\"Invalid \\\\uXXXX\\\\uXXXX surrogate pair escape at line 1, column 8 (while parsing '\\\"\\\\ud800\\\"')\""),
+]
+test "input surrogate escapes, helpers and stream/seq CLI modes match jq" {
+    check_eval(IN_SURR)?
+    assert is_high_surrogate(0xd800) && is_high_surrogate(0xdbff) && !is_high_surrogate(0xd7ff) && !is_high_surrogate(0xdc00)
+    assert is_low_surrogate(0xdc00) && is_low_surrogate(0xdfff) && !is_low_surrogate(0xdbff) && !is_low_surrogate(0xe000)
+    assert decode_surrogate_pair(0xd83d, b"\\ude00", 0) is .Some(0x1f600)
+    assert decode_surrogate_pair(0xd800, b"\\u0041", 0) is .None
+    assert decode_surrogate_pair(0xd800, b"\\udc0", 0) is .None
+    provide { std.sys.MemFs } {
+        let (c1, _, e1) = cli_text("\"\\ud800\\udc0Z\"\n", ["-c", "."])?
+        assert c1 == 5 && e1.contains("Invalid \\uXXXX\\uXXXX surrogate pair escape at line 1, column 14")
+        let (c2, _, e2) = cli_text("\"\\ud80Z\"\n", ["-c", "."])?
+        assert c2 == 5 && e2.contains("Invalid characters in \\uXXXX escape at line 1, column 8")
+        let (c3, _, e3) = cli_text("\"\\x\\ud800\"\n", ["-c", "."])?
+        assert c3 == 5 && e3.contains("Invalid escape at line 1, column 10")
+        let (c4, _, e4) = cli_text("{\"a\": tru, \"b\": \"\\ud800\"}\n", ["-c", "."])?
+        assert c4 == 5 && e4.contains("Invalid literal at line 1, column 10")
+        provide { std.sys.Stdio.Capture, StdioTestHost } {
+            let (c5, o5, e5) = cli_stdio_text("{\"a\":\"\\ud800\"}\n", ["-c", "--stream-errors", "."])?
+            assert c5 == 0 && e5 == "" && o5 == "[\"Invalid \\\\uXXXX\\\\uXXXX surrogate pair escape at line 1, column 13\",[\"a\"]]\n"
+            let (c6, o6, e6) = cli_stdio_text("{\"a\":\"\\udc00\"}\n", ["-c", "--stream", "."])?
+            assert c6 == 0 && e6 == "" && o6 == "[[\"a\"],\"\u{fffd}\"]\n[[\"a\"]]\n"
+            let (c7, o7, e7) = cli_stdio_text("{\"a\":\"\\ud800\"}\n", ["-c", "--stream", "."])?
+            assert c7 == 5 && o7 == "" && e7.contains("Invalid \\uXXXX\\uXXXX surrogate pair escape at line 1, column 13")
+            let (c8, o8, e8) = cli_stdio_text("\u{001e}\"\\ud800\"\n\u{001e}\"\\udc00\"\n", ["-c", "--seq", "."])?
+            assert c8 == 0 && o8 == "\u{001e}\"\u{fffd}\"\n" && e8.contains("ignoring parse error: Invalid \\uXXXX\\uXXXX surrogate pair escape at line 1, column 9")
+        }
+    }
+}

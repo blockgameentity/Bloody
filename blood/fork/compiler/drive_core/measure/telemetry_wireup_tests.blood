@@ -1,0 +1,305 @@
+/// Narrow unit tests for deterministic telemetry counter wire-ups across `WorkLedger` and `RunProfile`.
+namespace blood.drive;
+
+test "telemetry wire-ups: WorkLedger.with_reads copies k2_bytes_read and round-trips through JSON" {
+    let reads = blood.store_v2.Reads { pages: 7u64, bytes: 28672u64, index: 2u64, objects: 5u64, delta_nodes: 11u64 }
+    let ledger = blood.query.WorkLedger.with_reads(blood.query.WorkLedger { blobs_read: 3u64 }, reads)
+    assert ledger.blobs_read == 3u64
+    assert ledger.k2_pages_read == 7u64
+    assert ledger.k2_bytes_read == 28672u64
+    assert ledger.k2_delta_nodes_visited == 11u64
+    let encoded = std.json.encode<blood.query.WorkLedger>(ledger)
+    assert encoded.contains("\"k2_bytes_read\":28672")
+    let decoded = std.json.decode<blood.query.WorkLedger>(encoded)?
+    assert decoded.k2_bytes_read == 28672u64 && decoded.k2_pages_read == 7u64
+}
+
+test "telemetry wire-ups: qv2_profile_result sums phases batches into wave_rounds" {
+    let stats = blood.query.QueryStats {
+        phases: [
+            blood.query.PhaseStats { batches: 2u64 },
+            blood.query.PhaseStats { batches: 5u64 },
+            blood.query.PhaseStats { batches: 1u64 },
+        ],
+        rebuilds: 1u64,
+        checks: 9u64,
+        seal_hit: false,
+    }
+    let off = blood.drive_core.RunProfile.off()
+    qv2_profile_result(mut off, stats)
+    assert off.query is Option.None
+
+    let prof = blood.drive_core.RunProfile.on(0u64)
+    qv2_profile_result(mut prof, stats)
+    assert prof.query is Option.Some(q) && q.wave_rounds == 8u64 && q.rebuilds == 1u64 && q.rechecked == 9u64 && q.seal_hits == 0u64 && q.seal_misses == 1u64
+    let json = blood.drive_core.format_profile_json(prof)
+    assert json.contains("\"wave_rounds\":8") && json.contains("\"rebuilds\":1") && json.contains("\"rechecked\":9") && json.contains("\"seal_misses\":1")
+}
+
+test "telemetry wire-ups: finish_drive_profile snapshots allocs before CallTelemetry.finish" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "blood-tel-alloc")?
+        defer { std.os.remove_all(dir) ?? () }
+        let calls = "$dir/sub/calls.jsonl"
+        let tel = blood.diag.CallTelemetry {
+            verb: "check",
+            argv: ["check", "src/main.blood"],
+            sink: Option<str>.Some(calls.clone()),
+            begun: Option<blood.diag.CallBegun>.Some { value: blood.diag.CallBegun {
+                ts: "2026-12-18T00:00:00Z",
+                trace_id: Option<str>.Some { value: "0123456789abcdef0123456789abcdef" },
+                session: Option<str>.Some { value: "ses-test-telemetry-alloc-order" },
+                host: Option<str>.Some { value: "test-host-for-telemetry-check" },
+                pid: 42u64,
+                cwd: Option<str>.Some { value: "/workspace/sample-project-path" },
+                argv: ["check", "src/main.blood"],
+                verb: "check",
+                db: "/workspace/sample-project-path/.blood",
+                branch: "main",
+                start_ns: 0u64,
+            } },
+        }
+        let prof = blood.drive_core.RunProfile.on(0u64)
+        blood.drive_core.record_stage(mut prof, blood.drive_core.ProfileStage.Check, 2500000u64)
+        let image = blood.zero_hash()
+        let start = blood.drive_core.MainThreadAlloc { allocs: std.perf.heap_allocs(), bytes: std.perf.heap_bytes() }
+        finish_drive_profile(
+            mut tel,
+            mut prof,
+            ProfileOutput.Off,
+            0u64,
+            Option<blood.drive_core.MainThreadAlloc>.Some(start),
+            Option<(u64, u64)>.None,
+            0u8,
+            image,
+        )
+        let after_allocs = std.perf.heap_allocs()
+        let after_bytes = std.perf.heap_bytes()
+        assert after_allocs > start.allocs && after_bytes > start.bytes
+        assert prof.alloc == Option<blood.drive_core.MainThreadAlloc>.Some(blood.drive_core.MainThreadAlloc { allocs: 0u64, bytes: 0u64 })
+        assert (std.sys.Fs.read_text(calls) ?? "").len() > 0u64
+
+        // None skips recording; a start above the live counter saturates to zero.
+        let skipped = blood.drive_core.RunProfile.on(0u64)
+        let off_tel = blood.diag.CallTelemetry.off()
+        finish_drive_profile(mut off_tel, mut skipped, ProfileOutput.Off, 0u64, Option<blood.drive_core.MainThreadAlloc>.None, Option<(u64, u64)>.None, 0u8, image)
+        assert skipped.alloc is Option.None
+
+        let sat = blood.drive_core.RunProfile.on(0u64)
+        let sat_tel = blood.diag.CallTelemetry.off()
+        let high = blood.drive_core.MainThreadAlloc { allocs: std.u64.MAX, bytes: std.u64.MAX }
+        finish_drive_profile(mut sat_tel, mut sat, ProfileOutput.Off, 0u64, Option<blood.drive_core.MainThreadAlloc>.Some(high), Option<(u64, u64)>.None, 0u8, image)
+        assert sat.alloc == Option<blood.drive_core.MainThreadAlloc>.Some(blood.drive_core.MainThreadAlloc { allocs: 0u64, bytes: 0u64 })
+    }
+}
+
+test "telemetry wire-ups: qv2_profile_result exports all 15 producer phases, pack_ns, rings, and gated access_phases" {
+    // Keep PRODUCER_PHASE_NAMES aligned with blood.query.code_phase (0 = grouped loans, 1..14 = Phase).
+    assert blood.drive_core.PRODUCER_PHASE_COUNT == 15u64
+    assert blood.query.code_phase(0u64) is .None
+    assert blood.query.code_phase(15u64) is .None
+    assert blood.drive_core.PRODUCER_PHASE_NAMES[0] == ("grouped_loans", "grouped loans")
+    for i in 1u64..blood.drive_core.PRODUCER_PHASE_COUNT {
+        let .Some(phase) = blood.query.code_phase(i) else { assert false; return }
+        assert blood.query.phase_code(phase) == i
+        let want = match phase {
+            .Expand => ("expand", "expand")
+            .Members => ("members", "members")
+            .Contract => ("contract", "contract")
+            .Access => ("access", "access")
+            .Check => ("check", "check")
+            .Emit => ("emit", "deriver emit")
+            .Behavior => ("behavior", "deriver")
+            .Link => ("link_plan", "link plan")
+            .Test => ("test", "test")
+            .Bake => ("bake", "const eval")
+            .Instance => ("instance", "instance")
+            .Verify => ("verify", "verify")
+            .Unit => ("unit", "unit")
+            .CountedUnit => ("counted_unit", "counted unit")
+        }
+        assert blood.drive_core.PRODUCER_PHASE_NAMES[i] == want
+    }
+    let bake = blood.query.phase_code(.Bake)
+    let access = blood.query.phase_code(.Access)
+
+    let stats = blood.query.QueryStats {
+        phases: [
+            blood.query.PhaseStats { pack_ns: 10u64 },
+            blood.query.PhaseStats { pack_ns: 20u64 },
+            blood.query.PhaseStats { pack_ns: 30u64 },
+        ],
+        wave_ns: 500u64,
+        producer_ns: 100u64,
+        proof_ns: 7u64,
+        replay_ns: 15u64,
+        ring_calls: 2u64,
+        ring_attempts: 6u64,
+        ring_done: 3u64,
+        ring_refused: 2u64,
+        ring_fallbacks: 1u64,
+        ring_max: 4u64,
+        ring_ns: 90u64,
+        ring_solve_ns: 40u64,
+        ring_worker_ns: 120u64,
+        bir_verify_ns: 55u64,
+    }
+    stats.passes[0] = 2u64
+    stats.single[0] = 11u64
+    stats.passes[bake] = 3u64
+    stats.rerun[bake] = 1u64
+    stats.single[bake] = 45u64
+    stats.demand[bake] = 12u64
+    stats.pack[bake] = 9u64
+    stats.pack_mask = 1u64 << bake
+    stats.passes[access] = 1u64
+    stats.single[access] = 25u64
+
+    // Unsampled (prof.on == false): bir_verify_ns is null and access_phases is omitted; all 15
+    // producer_phases still render even when top_k == 0.
+    let unsampled = blood.drive_core.RunProfile.on(0u64)
+    qv2_profile_result(mut unsampled, stats)
+    let j0 = blood.drive_core.format_profile_json(unsampled)
+    assert j0.contains("\"pack_ns\":60")
+    assert j0.contains("\"bir_verify_ns\":null")
+    assert !j0.contains("\"access_phases\":")
+    assert j0.contains("\"id\":\"grouped_loans\",\"label\":\"grouped loans\",\"passes\":2,\"unfinished\":0,\"elapsed_ns\":11,\"unfinished_ns\":0,\"pack_ns\":null")
+    assert j0.contains("\"id\":\"bake\",\"label\":\"const eval\",\"passes\":3,\"unfinished\":1,\"elapsed_ns\":45,\"unfinished_ns\":12,\"pack_ns\":9")
+    assert j0.contains("\"id\":\"access\",\"label\":\"access\",\"passes\":1,\"unfinished\":0,\"elapsed_ns\":25,\"unfinished_ns\":0,\"pack_ns\":null")
+    assert j0.contains("\"id\":\"counted_unit\",\"label\":\"counted unit\",\"passes\":0")
+    assert j0.contains("\"rings\":{\"calls\":2,\"members\":6,\"accepted\":3,\"refused\":2,\"fallbacks\":1,\"max_members\":4,\"elapsed_ns\":90,\"solve_ns\":40,\"worker_elapsed_ns\":120,\"cpu_ns\":null}")
+    // proof_ns stays separate from bir_verify_ns and pack_ns/rings do not shrink leftover_ns.
+    assert j0.contains("\"proof_ns\":7") && j0.contains("\"replay_ns\":8") && j0.contains("\"leftover_ns\":385")
+
+    // Sampled (prof.on == true) and folded across two waves: sums counters, keeps max_members max,
+    // and labels Bake as "const eval" in slowest.
+    stats.prof.on = true
+    stats.access = blood.drive_core.AccessPhaseStats {
+        sigs_splice_ns: 1u64, own_solve_ns: 2u64, plan_translate_types_ns: 3u64,
+        own_plan_cfg_ns: 4u64, emit_bir_ns: 5u64, bir_verify_ns: 6u64, write_exact_table_ns: 7u64,
+    }
+    let sampled = blood.drive_core.RunProfile.on(4u64)
+    qv2_profile_result(mut sampled, stats)
+    let second = blood.query.QueryStats {
+        prof: blood.query.ProfileTrace { on: true },
+        ring_calls: 1u64, ring_attempts: 2u64, ring_done: 2u64, ring_max: 2u64,
+        bir_verify_ns: 5u64,
+        access: blood.drive_core.AccessPhaseStats { own_solve_ns: 10u64, bir_verify_ns: 4u64 },
+    }
+    qv2_profile_result(mut sampled, second)
+    let j1 = blood.drive_core.format_profile_json(sampled)
+    assert j1.contains("\"bir_verify_ns\":60")
+    assert j1.contains("\"rings\":{\"calls\":3,\"members\":8,\"accepted\":5,\"refused\":2,\"fallbacks\":1,\"max_members\":4,\"elapsed_ns\":90,\"solve_ns\":40,\"worker_elapsed_ns\":120,\"cpu_ns\":null}")
+    assert j1.contains("\"access_phases\":{\"sigs_splice_ns\":1,\"own_solve_ns\":12,\"plan_translate_types_ns\":3,\"own_plan_cfg_ns\":4,\"emit_bir_ns\":5,\"bir_verify_ns\":10,\"write_exact_table_ns\":7}")
+    assert j1.contains("\"name\":\"const eval\"")
+    let parsed = std.json.decode<std.json.Value>(j1)?
+    assert parsed is .Object
+
+    // Marker-only add_query preserves sampled totals; mixing a sampled wave with an unsampled
+    // non-marker wave collapses bir_verify_ns to null and omits access_phases in either order.
+    blood.drive_core.RunProfile.add_query(mut sampled, blood.drive_core.QueryProfile { close_passes: 1u64 })
+    assert blood.drive_core.format_profile_json(sampled).contains("\"bir_verify_ns\":60")
+    let raw_unsampled = blood.query.QueryStats { wave_ns: 20u64, producer_ns: 10u64 }
+    qv2_profile_result(mut sampled, raw_unsampled)
+    let j_mix1 = blood.drive_core.format_profile_json(sampled)
+    assert j_mix1.contains("\"bir_verify_ns\":null") && !j_mix1.contains("\"access_phases\":")
+
+    let rev = blood.drive_core.RunProfile.on(0u64)
+    qv2_profile_result(mut rev, raw_unsampled)
+    qv2_profile_result(mut rev, stats)
+    let j_mix2 = blood.drive_core.format_profile_json(rev)
+    assert j_mix2.contains("\"bir_verify_ns\":null") && !j_mix2.contains("\"access_phases\":")
+}
+
+test "telemetry wire-ups: thread CPU is all-or-nothing, exclusive spans partition wall, and alloc_scope is inclusive" {
+    let p = blood.drive_core.RunProfile.on(2u64)
+    blood.drive_core.RunProfile.set_startup_ns(mut p, 500u64)
+    blood.drive_core.RunProfile.set_identity_ns(mut p, 200u64)
+    blood.drive_core.RunProfile.set_teardown_ns(mut p, 50u64)
+
+    // Nested span subtracts from outer exclusive_ns while keeping total_ns unchanged.
+    let outer = blood.drive_core.start_span(mut p, .Stage)
+    let inner = blood.drive_core.start_span(mut p, .CatalogReadUnpack)
+    let _ = blood.drive_core.finish_span(mut p, inner)
+    let _ = blood.drive_core.finish_span(mut p, outer)
+    let stage_ord = blood.drive_core.ProfileStage.Stage.wire_ordinal()
+    let cat_ord = blood.drive_core.ProfileStage.CatalogReadUnpack.wire_ordinal()
+    assert p.stats[stage_ord].alloc_inclusive
+    assert !p.stats[cat_ord].alloc_inclusive
+    assert p.stats[stage_ord].exclusive_ns + p.stats[cat_ord].exclusive_ns == p.stats[stage_ord].total_ns
+
+    // advance_excluding with nested_ns == 0 still marks the closed stage alloc_inclusive (sub-tick child).
+    let disp = blood.drive_core.start_span(mut p, .Dispatch)
+    let _ = blood.drive_core.advance_excluding(mut p, mut disp, .Render, 0u64)
+    let _ = blood.drive_core.finish_span(mut p, disp)
+    let disp_ord = blood.drive_core.ProfileStage.Dispatch.wire_ordinal()
+    assert p.stats[disp_ord].alloc_inclusive
+    // Force a non-zero alloc count to verify alloc_scope renders only when allocs are present.
+    p.stats[disp_ord].allocs = 3u64
+    p.stats[disp_ord].alloc_bytes = 64u64
+
+    // Overlap check: wall_ns smaller than exclusive_stage_ns emits unaccounted_wall_ns: null (no clamp).
+    let excl = blood.drive_core.profile_exclusive_stage_ns(p)
+    p.wall_ns = excl + 100u64
+    assert blood.drive_core.profile_unaccounted_wall_ns(p) == .Some(100u64)
+
+    // CPU all-or-nothing: marker-only add_query does not poison worker_cpu_ns; a missing sample does.
+    // Group-only frontier_loans timing in phases[2] must not leak into worker_elapsed_ns or yield cpu_ns: 0.
+    let grp_only = blood.drive_core.RunProfile.on(0u64)
+    qv2_profile_result(mut grp_only, blood.query.QueryStats {
+        prof: blood.query.ProfileTrace { on: true },
+        phases: [blood.query.PhaseStats {}, blood.query.PhaseStats {}, blood.query.PhaseStats { calls: 1u64, worker_ns: 999u64 }],
+    })
+    let j_grp = blood.drive_core.format_profile_json(grp_only)
+    assert j_grp.contains("\"worker_elapsed_ns\":0,\"worker_cpu_ns\":null")
+
+    let s1 = blood.query.QueryStats {
+        prof: blood.query.ProfileTrace { on: true },
+        phases: [blood.query.PhaseStats { calls: 2u64, worker_ns: 400u64 }, blood.query.PhaseStats {}, blood.query.PhaseStats { calls: 1u64, worker_ns: 999u64 }],
+        worker_calls: 2u64,
+        worker_elapsed_ns: 400u64,
+        worker_cpu_ns: 300u64,
+        ring_calls: 1u64, ring_attempts: 2u64, ring_done: 2u64, ring_cpu_ns: 70u64, ring_cpu_sampled: true,
+    }
+    qv2_profile_result(mut p, s1)
+    blood.drive_core.RunProfile.add_query(mut p, blood.drive_core.QueryProfile { close_passes: 1u64 })
+    let j_ok = blood.drive_core.format_profile_json(p)
+    assert j_ok.contains("\"startup_ns\":500") && j_ok.contains("\"identity_ns\":200") && j_ok.contains("\"teardown_ns\":50")
+    assert j_ok.contains("\"unaccounted_wall_ns\":100")
+    assert j_ok.contains("\"nested\":true")
+    assert j_ok.contains("\"alloc_scope\":\"inclusive\"")
+    assert j_ok.contains("\"worker_elapsed_ns\":400") && j_ok.contains("\"worker_cpu_ns\":300")
+    assert j_ok.contains("\"cpu_ns\":70")
+
+    let s2 = blood.query.QueryStats {
+        prof: blood.query.ProfileTrace { on: true },
+        worker_calls: 1u64,
+        worker_elapsed_ns: 100u64,
+        worker_cpu_missing: true,
+        ring_calls: 1u64, ring_attempts: 4u64, ring_done: 4u64, ring_cpu_missing: true,
+    }
+    qv2_profile_result(mut p, s2)
+    p.wall_ns = 0u64
+    let j_miss = blood.drive_core.format_profile_json(p)
+    assert j_miss.contains("\"worker_elapsed_ns\":500") && j_miss.contains("\"worker_cpu_ns\":null")
+    assert j_miss.contains("\"worker_elapsed_ns\":0,\"cpu_ns\":null}")
+    // Deferred nested PublishCatalog passes nested_ns to extend_stage_call (does not subtract from Render).
+    let q = blood.drive_core.RunProfile.on(0u64)
+    blood.drive_core.record_stage(mut q, .CheckoutPublish, 100u64)
+    blood.drive_core.extend_stage_call(mut q, .CheckoutPublish, 100u64, 40u64, 40u64)
+    blood.drive_core.record_stage(mut q, .PublishCatalog, 40u64)
+    let cp = blood.drive_core.ProfileStage.CheckoutPublish.wire_ordinal()
+    let pc = blood.drive_core.ProfileStage.PublishCatalog.wire_ordinal()
+    assert q.stats[cp].total_ns == 140u64 && q.stats[cp].exclusive_ns == 100u64 && q.stats[pc].exclusive_ns == 40u64
+    assert blood.drive_core.profile_exclusive_stage_ns(q) == 140u64
+    q.wall_ns = 100u64
+    assert blood.drive_core.profile_unaccounted_wall_ns(q) is .None
+    assert blood.drive_core.format_profile_json(q).contains("\"unaccounted_wall_ns\":null")
+
+    // A nested stage recorded with no open parent must not shrink an earlier, already-closed Stage call.
+    blood.drive_core.record_stage(mut q, .Stage, 50u64)
+    blood.drive_core.record_stage(mut q, .CatalogReadUnpack, 80u64)
+    assert q.stats[stage_ord].exclusive_ns == 50u64 && !q.stats[stage_ord].alloc_inclusive
+    assert q.stats[cat_ord].exclusive_ns == 80u64
+    assert blood.drive_core.profile_exclusive_stage_ns(q) == 270u64
+}

@@ -1,0 +1,675 @@
+/// Engine options, metadata records, file naming, and durable `std.sys.Fs` helpers.
+namespace kv;
+
+priv const NUM_LEVELS: u64 = 5u64
+pub const DEFAULT_MEMTABLE_BYTES: u64 = 16_777_216u64
+pub const DEFAULT_BLOB_THRESHOLD: u64 = 1024u64
+pub const DEFAULT_BLOB_FILE_MAX: u64 = 67_108_864u64
+pub const DEFAULT_L0_TRIGGER: u32 = 4u32
+pub const DEFAULT_L1_MAX_BYTES: u64 = 67_108_864u64
+pub const DEFAULT_LEVEL_RATIO: u64 = 10u64
+pub const DEFAULT_TARGET_FILE_BYTES: u64 = 16_777_216u64
+pub const DEFAULT_COLD_BLOCK_SIZE: u64 = 16_384u64
+pub const DEFAULT_CACHE_SLOTS: u64 = 1024u64
+priv const MAX_BITS_PER_KEY: u32 = 1024u32
+
+/// WAL commit durability mode: `Async` (no sync), `Ordered` (`fdatasync` / `F_BARRIERFSYNC`),
+/// or `Stable` (`fsync` / `F_FULLFSYNC`).
+@derive(std.Eq, std.Show, Copy)
+pub enum Durability { Async, Ordered, Stable }
+
+@derive(Copy)
+pub struct Config {
+    pub memtable_bytes: u64 = DEFAULT_MEMTABLE_BYTES,
+    pub blob_threshold: u64 = DEFAULT_BLOB_THRESHOLD,
+    pub blob_file_max_bytes: u64 = DEFAULT_BLOB_FILE_MAX,
+    pub l0_trigger: u32 = DEFAULT_L0_TRIGGER,
+    pub l1_max_bytes: u64 = DEFAULT_L1_MAX_BYTES,
+    pub level_ratio: u64 = DEFAULT_LEVEL_RATIO,
+    pub target_file_bytes: u64 = DEFAULT_TARGET_FILE_BYTES,
+    pub block_size: u64 = DEFAULT_BLOCK_SIZE,
+    pub cold_block_size: u64 = DEFAULT_COLD_BLOCK_SIZE,
+    pub bits_per_key: u32 = DEFAULT_BITS_PER_KEY,
+    pub checksum: ChecksumKind = ChecksumKind.Xxh64,
+    pub durability: Durability = Durability.Stable,
+    pub verify_on_open: VerifyMode = VerifyMode.Fast,
+    pub block_cache_slots: u64 = DEFAULT_CACHE_SLOTS,
+    pub auto_compact: bool = true,
+}
+
+pub struct SstFileMeta {
+    pub id: u32,
+    pub level: u8,
+    pub file_size: u64,
+    pub entries: u64,
+    pub min_seq: u64,
+    pub max_seq: u64,
+    pub min_key: Vec<u8>,
+    pub max_key: Vec<u8>,
+    pub seal: [u8; 32],
+}
+
+@derive(Copy)
+pub struct BlobFileMeta {
+    pub id: u32,
+    pub file_size: u64,
+    pub record_count: u64,
+    pub total_val_bytes: u64,
+    pub seal: [u8; 32],
+}
+
+/// One live key/value entry returned by `scan` / `scan_prefix`.
+pub struct Entry {
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+/// Only a live flush can certify a run of distinct user keys (all puts, no deletions). A reopened
+/// file has no such in-memory proof and goes through the ordinary MVCC merge.
+@derive(Copy)
+priv enum FlushShape { General, IncreasingPuts }
+
+pub struct OpenTable {
+    priv shape: FlushShape = FlushShape.General,
+    pub id: u32,
+    priv backing: TableBacking,
+    pub meta: TableMeta,
+    /// Base bit of this table's blocks in `KvDb.verified` (`block idx` = `bit_off + idx`).
+    pub bit_off: u64,
+    /// Compact per-block index for `Mapped`/`Mem` tables and `Pread` tables with resident
+    /// `meta_bytes` (empty for empty tables and `Pread` tables over `SST_STREAM_BOUND`):
+    /// `[0..bc)` holds 8-byte fence-key prefixes past `idx_pfx`; when `len == 2 * bc`,
+    /// `[bc..2*bc)` holds validated packed `(block_off << 24) | block_len` spans; when
+    /// `len == 2 * bc + 128`, the final 128 words pack a 256-bucket `u32` fanout on the
+    /// first byte past `idx_pfx`.
+    pub idx_prefixes: Vec<u64> = Vec.new<u64>(),
+    pub idx_pfx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Verified `[filter_off .. footer_off)` tail retained for `Pread` tables up to
+    /// `SST_STREAM_BOUND` so Bloom probes and index searches avoid per-lookup `pread` calls.
+    /// Empty for `Mapped`/`Mem`, empty, and oversized-metadata tables.
+    priv meta_bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+pub struct OpenBlob {
+    pub id: u32,
+    priv backing: TableBacking,
+    pub seal: [u8; 32],
+}
+
+/// Row and total `key + value` byte counts returned by streaming scans and `scan_stats`.
+@derive(Copy)
+pub struct ScanStats {
+    pub rows: u64,
+    pub bytes: u64,
+}
+
+@derive(Copy)
+pub struct Stats {
+    pub mem_bytes: u64,
+    pub mem_entries: u64,
+    pub next_seq: u64,
+    pub flushed_seq: u64,
+    pub wal_id: u32,
+    pub level_counts: [u32; 5],
+    pub level_bytes: [u64; 5],
+    pub blob_files: u32,
+    pub blob_bytes: u64,
+    pub active_snapshots: u64,
+    pub poisoned: bool,
+    /// Bytes of torn WAL tail this handle's open cut off (0 after a clean shutdown).
+    pub wal_torn_bytes: u64,
+    /// Count of isolated post-flush auto-compaction steps that failed on this handle.
+    pub auto_compact_faults: u64,
+    /// Most recent fault returned by an isolated post-flush auto-compaction step.
+    pub last_auto_compact_fault: Option<Error>,
+}
+
+priv fn format_hex_u32(v: u32) -> str {
+    std.text.fmt_hex_u64(v.to_u64(), 8u64)
+}
+
+priv fn parse_hex_u32(s: view str, start: u64, len: u64) -> Option<u32> {
+    if len != 8u64 || !fits_to(s.len, start, len) { return .None }
+    let out: u64 = 0u64
+    for i: u64 in 0u64..8u64 {
+        let .Some(d) = std.enc.hex_nibble(s.byte(start + i)) else { return .None }
+        out = (out << 4u64) | d.to_u64()
+    }
+    .Some(out.to_u32())
+}
+
+/// The fixed name shape every artifact is written under: `<prefix><8 hex digits><suffix>`.
+priv const WAL_NAME_PREFIX: str = "wal-"
+priv const WAL_NAME_SUFFIX: str = ".log"
+priv const SST_NAME_PREFIX: str = "sst-"
+priv const SST_NAME_SUFFIX: str = ".sst"
+priv const BLOB_NAME_PREFIX: str = "blob-"
+priv const BLOB_NAME_SUFFIX: str = ".b2b"
+priv const MANIFEST_NAME_PREFIX: str = "MANIFEST-"
+priv const MANIFEST_NAME_SUFFIX: str = ""
+
+/// What an on-disk name names, decoded with the same prefix/suffix constants the path builders
+/// below format with, so a name and its path can never drift apart. `Other` is every name this
+/// database does not write.
+@derive(Copy)
+priv enum ArtifactName { Sst { id: u32 }, Blob { id: u32 }, Manifest { id: u32 }, Wal { id: u32 }, Other }
+
+/// Formats `<dir>/<prefix><8 hex digits><suffix>`, the one shape every artifact path takes.
+priv fn artifact_file_path(dir: str, prefix: str, suffix: str, id: u32) -> str {
+    std.path.join(dir, "${prefix}${format_hex_u32(id)}${suffix}")
+}
+
+/// Reads the `id` out of a `<prefix><8 hex digits><suffix>` name, or `None` for any other name.
+priv fn parse_artifact_id(name: view str, prefix: str, suffix: str) -> Option<u32> {
+    if !name.starts_with(prefix) || !name.ends_with(suffix) { return Option<u32>.None }
+    if name.len != prefix.len + 8u64 + suffix.len { return Option<u32>.None }
+    parse_hex_u32(name, prefix.len, 8u64)
+}
+
+/// Which artifact `name` names (see [[ArtifactName]]).
+priv fn parse_artifact_name(name: view str) -> ArtifactName {
+    if parse_artifact_id(name, SST_NAME_PREFIX, SST_NAME_SUFFIX) is Option.Some { value: id } { return ArtifactName.Sst { id } }
+    if parse_artifact_id(name, BLOB_NAME_PREFIX, BLOB_NAME_SUFFIX) is Option.Some { value: id } { return ArtifactName.Blob { id } }
+    if parse_artifact_id(name, MANIFEST_NAME_PREFIX, MANIFEST_NAME_SUFFIX) is Option.Some { value: id } { return ArtifactName.Manifest { id } }
+    if parse_artifact_id(name, WAL_NAME_PREFIX, WAL_NAME_SUFFIX) is Option.Some { value: id } { return ArtifactName.Wal { id } }
+    ArtifactName.Other
+}
+
+priv fn wal_file_path(dir: str, id: u32) -> str { artifact_file_path(dir, WAL_NAME_PREFIX, WAL_NAME_SUFFIX, id) }
+
+priv fn sst_file_path(dir: str, id: u32) -> str { artifact_file_path(dir, SST_NAME_PREFIX, SST_NAME_SUFFIX, id) }
+
+priv fn blob_file_path(dir: str, id: u32) -> str { artifact_file_path(dir, BLOB_NAME_PREFIX, BLOB_NAME_SUFFIX, id) }
+
+priv fn manifest_file_path(dir: str, id: u32) -> str { artifact_file_path(dir, MANIFEST_NAME_PREFIX, MANIFEST_NAME_SUFFIX, id) }
+
+priv fn current_file_path(dir: str) -> str { std.path.join(dir, "CURRENT") }
+
+priv fn lock_file_path(dir: str) -> str { std.path.join(dir, "LOCK") }
+
+/// Checks `opts` invariants before opening a database.
+priv fn validate_db_options(opts: Config) fails { Error } {
+    if opts.block_size < 128u64 || opts.block_size > MAX_DECOMPRESS_BYTES
+        || opts.cold_block_size < 128u64 || opts.cold_block_size > MAX_DECOMPRESS_BYTES
+        || opts.bits_per_key > MAX_BITS_PER_KEY {
+        fail Error.InvalidOption
+    }
+    if opts.memtable_bytes < 1024u64 || opts.l0_trigger == 0u32 || opts.level_ratio < 2u64
+        || opts.target_file_bytes == 0u64 || opts.blob_file_max_bytes == 0u64 || opts.l1_max_bytes == 0u64 {
+        fail Error.InvalidOption
+    }
+}
+
+/// Returns `SstOptions` for `target_level` (`Zstd` + cold block size at `L3+`).
+priv fn sst_opts_for_level(opts: Config, target_level: u8) -> SstOptions {
+    if target_level >= 3u8 {
+        SstOptions {
+            block_size: opts.cold_block_size,
+            bits_per_key: opts.bits_per_key,
+            checksum: opts.checksum,
+            compression: CompressionKind.Zstd,
+        }
+    } else {
+        SstOptions {
+            block_size: opts.block_size,
+            bits_per_key: opts.bits_per_key,
+            checksum: opts.checksum,
+            compression: CompressionKind.None,
+        }
+    }
+}
+
+/// Whether two inclusive byte ranges `[a_lo, a_hi]` and `[b_lo, b_hi]` overlap.
+priv fn ranges_overlap(a_lo: [u8], a_hi: [u8], b_lo: [u8], b_hi: [u8]) -> bool {
+    !(std.bytes.cmp(a_hi, b_lo) is std.Ordering.Less) && !(std.bytes.cmp(b_hi, a_lo) is std.Ordering.Less)
+}
+
+/// Copies an `SstFileMeta` without calling `.copy()`.
+priv fn dup_sst_meta(m: SstFileMeta) -> SstFileMeta {
+    SstFileMeta {
+        id: m.id,
+        level: m.level,
+        file_size: m.file_size,
+        entries: m.entries,
+        min_seq: m.min_seq,
+        max_seq: m.max_seq,
+        min_key: owned_vec(m.min_key.view_of()),
+        max_key: owned_vec(m.max_key.view_of()),
+        seal: m.seal,
+    }
+}
+
+/// Flushes directory `dir`'s entries (`std.sys.Fs.sync_dir_os`), so a rename or create in it is
+/// durable. The host layer treats a filesystem that cannot sync a directory (`EINVAL`/`ENOTSUP`)
+/// and Windows (NTFS journals directory metadata) as already flushed; `SimFs` lands the names.
+priv fn fs_sync_dir(dir: str) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? } catch { std.sys.IoError { .. } => fail Error.Io }
+}
+
+/// Removes `path` only when it is a regular file or symlink, answering `false` when absent or not
+/// a regular file or symlink (and `true` when a concurrent remove already took a regular file or
+/// symlink), and failing `Io` on any other stat or remove error, so cleanup never `rmdir`s or
+/// rejects a user directory named like a KV artifact. Judged without following a final link
+/// (`stat` answers for the entry itself).
+priv fn remove_file_or_symlink_checked(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let stat_r: std.Result<std.sys.Stat, std.sys.IoError> = try {
+        std.Result<std.sys.Stat, std.sys.IoError>.Ok { value: std.sys.Fs.stat(path)? }
+    } catch { e => std.Result<std.sys.Stat, std.sys.IoError>.Err { error: e } }
+    let st: std.sys.Stat = match stat_r {
+        std.Result.Ok { value } => value
+        std.Result.Err { error } => match error.kind {
+            std.sys.IoKind.NotFound => return false
+            _ => fail Error.Io
+        }
+    }
+    if !(st.kind is std.sys.FileKind.File || st.kind is std.sys.FileKind.Symlink) { return false }
+    let rm_r: std.Result<(), std.sys.IoError> = try {
+        std.sys.Fs.remove(path)?
+        std.Result<(), std.sys.IoError>.Ok { value: () }
+    } catch { e => std.Result<(), std.sys.IoError>.Err { error: e } }
+    match rm_r {
+        std.Result.Ok { .. } => true
+        std.Result.Err { error } => match error.kind {
+            std.sys.IoKind.NotFound => true
+            _ => fail Error.Io
+        }
+    }
+}
+
+/// Best-effort removal of a regular file or link itself (ignores missing/errors on cleanup
+/// paths), delegating to [[remove_file_or_symlink_checked]].
+priv fn fs_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = (try remove_file_or_symlink_checked(path)).ok()
+}
+
+/// Whether a writer's owned descriptor is still open. The handle itself is a linear `std.os.Fd`
+/// held as `Option`, so no raw `i32` ever stands in for a live descriptor: the only ways out are
+/// a borrow (I/O) and [[kv_fd_close]], and a closed writer cannot be closed twice.
+priv fn kv_fd_is_open(fd: Option<std.os.Fd>) -> bool {
+    fd is .Some(_)
+}
+
+/// Spends a writer's owned descriptor; an absent one is already closed.
+priv fn kv_fd_close(move fd: Option<std.os.Fd>) -> std.Result<(), Error> needs { std.sys.Fs } {
+    match fd {
+        Option.Some { value: f } => try {
+            std.sys.Fs.close(move f)?
+            std.Result.Ok { value: () }
+        } catch { _ => std.Result.Err { error: Error.Io } }
+        Option.None {} => std.Result.Ok { value: () }
+    }
+}
+
+/// Spends a writer's owned descriptor, discarding the result (cleanup paths).
+priv fn kv_fd_close_quiet(move fd: Option<std.os.Fd>) needs { std.sys.Fs } {
+    let _ = kv_fd_close(move fd)
+}
+
+/// Examines `path` once without following a final link: returns `true` for a regular file,
+/// `false` if absent, fails `Io` on a symlink or other stat error, and `Corrupt` on a directory
+/// or other node.
+priv fn fs_stat_regular(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let kind: Option<std.sys.FileKind> = try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        Option<std.sys.FileKind>.Some { value: st.kind }
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => Option<std.sys.FileKind>.None
+        _ => fail Error.Io
+    }
+    match kind {
+        Option.None => false
+        Option.Some { value: k } => match k {
+            std.sys.FileKind.File => true
+            std.sys.FileKind.Symlink => fail Error.Io
+            std.sys.FileKind.Dir | std.sys.FileKind.Other => fail Error.Corrupt
+        }
+    }
+}
+
+/// Refuses anything but a regular file or nothing at `path`, judged without following a final
+/// link (`stat` answers for the entry itself): a symlink fails `Io`, a directory or other node
+/// `Corrupt`, and a path that cannot be examined fails `Io` rather than passing unchecked.
+pub fn kv.internal.fs_refuse_symlink(path: str) needs { std.sys.Fs } fails { Error } {
+    let _ = fs_stat_regular(path)?
+}
+
+@inline
+priv fn fs_refuse_symlink(path: str) needs { std.sys.Fs } fails { Error } {
+    kv.internal.fs_refuse_symlink(path)?
+}
+
+priv const READ_REGULAR_CHUNK: u64 = 65536u64
+priv const READ_REGULAR_HINT_CAP: u64 = 16_777_216u64
+
+/// An open regular file descriptor paired with its `stat_fd` byte length, optional identity,
+/// and hard-link count (zero when unavailable or unlinked).
+priv struct OpenedRegular {
+    priv fd: std.os.Fd,
+    priv len: u64,
+    priv file_id: Option<std.sys.FileId>,
+    priv nlink: u64,
+}
+
+/// Opens `path` read-only with `ReadNonBlockNoFollow` (never following a final symlink or blocking
+/// on a writerless FIFO) and verifies via `stat_fd` that the opened descriptor is a regular file.
+/// Returns `None` when absent, fails `Corrupt` for a directory or other non-regular node, and fails
+/// `Io` for a symlink or other open/stat error.
+priv fn fs_open_regular_read_opt(path: str) -> Option<OpenedRegular> needs { std.sys.Fs } fails { Error } {
+    let opened: std.Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?)
+    } catch { e => .Err(e) }
+    let fd: std.os.Fd = match opened {
+        .Ok(value) => value
+        .Err(error) => match error.kind {
+            std.sys.IoKind.NotFound => return Option<OpenedRegular>.None
+            std.sys.IoKind.IsDir => fail Error.Corrupt
+            _ => fail Error.Io
+        }
+    }
+    let checked: std.Result<std.sys.Stat, Error> = try {
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        match st.kind {
+            .File => .Ok(st)
+            std.sys.FileKind.Symlink => .Err(Error.Io)
+            std.sys.FileKind.Dir | std.sys.FileKind.Other => .Err(Error.Corrupt)
+        }
+    } catch { _ => .Err(Error.Io) }
+    match checked {
+        .Ok(st) => .Some(OpenedRegular { fd, len: st.len, file_id: st.file_id(), nlink: st.nlink })
+        .Err(error) => {
+            let _ = (try std.sys.Fs.close(move fd)).ok()
+            fail error
+        }
+    }
+}
+
+/// Reads the whole regular file at `path` through [[fs_open_regular_read_opt]] (no stat-then-open
+/// symlink window), rejecting files longer than `max_bytes` (initially or if they grow during the
+/// read) with `Corrupt`, and returns its bytes paired with the descriptor's `stat_fd` file
+/// identity. Returns `None` when absent; fails `Io` on a symlink or I/O fault and `Corrupt` on a
+/// directory or other non-regular node.
+priv fn fs_read_regular_id_opt(path: str, max_bytes: u64) -> Option<(Vec<u8>, Option<std.sys.FileId>)> needs { std.sys.Fs } fails { Error } {
+    let opened: OpenedRegular = match fs_open_regular_read_opt(path)? {
+        .Some(value) => value
+        .None => return Option<(Vec<u8>, Option<std.sys.FileId>)>.None
+    }
+    let OpenedRegular { fd, len, file_id, .. } = move opened
+    let limit: u64 = if max_bytes < std.sys.MAX_FILE_LEN { max_bytes } else { std.sys.MAX_FILE_LEN }
+    if len > limit {
+        let _ = (try std.sys.Fs.close(move fd)).ok()
+        fail Error.Corrupt
+    }
+    let hint: u64 = if len > READ_REGULAR_HINT_CAP { READ_REGULAR_HINT_CAP } else { len }
+    let out: std.bytes.Bytes = if hint == 0u64 { std.bytes.Bytes.new() } else { std.bytes.Bytes.with_capacity(hint) }
+    let res: std.Result<(), Error> = try {
+        let off: u64 = 0u64
+        loop {
+            if off > limit { fail Error.Corrupt }
+            if off == limit {
+                if off >= std.sys.MAX_FILE_LEN { break }
+                let before: u64 = out.len()
+                let extra: u64 = try { std.sys.Fs.read_at(fd, off, 1u64, mut out)? } catch { _ => fail Error.Io }
+                if extra == 0u64 { break }
+                if extra > 1u64 || out.len() != before + extra { fail Error.Io }
+                fail Error.Corrupt
+            }
+            let room: u64 = limit - off
+            let rem: u64 = if len > off { len - off } else { READ_REGULAR_CHUNK }
+            let want: u64 = if rem < READ_REGULAR_CHUNK { rem } else { READ_REGULAR_CHUNK }
+            let take: u64 = if want < room { want } else { room }
+            let before: u64 = out.len()
+            let n: u64 = try { std.sys.Fs.read_at(fd, off, take, mut out)? } catch { _ => fail Error.Io }
+            if n == 0u64 { break }
+            if n > take || out.len() != before + n { fail Error.Io }
+            off = off + n
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    let closed: std.Result<(), Error> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch { _ => .Err(Error.Io) }
+    if res is .Err(error) { fail error }
+    if closed is .Err(error) { fail error }
+    Option<(Vec<u8>, Option<std.sys.FileId>)>.Some {
+        value: (Vec<u8> { items: std.bytes.Bytes.into_buf(move out) }, file_id),
+    }
+}
+
+/// Reads the whole regular file at `path` through [[fs_read_regular_id_opt]], rejecting files over
+/// `max_bytes` with `Corrupt`.
+priv fn fs_read_regular_opt(path: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    match fs_read_regular_id_opt(path, max_bytes)? {
+        .Some((bytes, _)) => Option<Vec<u8>>.Some { value: bytes }
+        .None => Option<Vec<u8>>.None
+    }
+}
+
+/// Reads an expected regular file via [[fs_read_regular_opt]], failing `Io` when absent and
+/// `Corrupt` when longer than `max_bytes`.
+priv fn fs_read_regular(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let .Some(bytes) = fs_read_regular_opt(path, max_bytes)? else { fail Error.Io }
+    bytes
+}
+
+/// Adopts only a singly linked regular file. Existing paths open without `O_CREAT` or following
+/// a final symlink; an absent path may only be created exclusively, never adopted after the probe.
+/// Rechecks the link count and any known `file_id` on the opened descriptor before mutation.
+priv fn fs_open_rw_nofollow(
+    path: str, must_exist: bool, expected_id: Option<std.sys.FileId>,
+) -> OpenedRegular needs { std.sys.Fs } fails { Error } {
+    let before_id: Option<std.sys.FileId> = Option<std.sys.FileId>.None
+    let how: std.sys.OpenHow = .ReadWriteNoFollow
+    let probed: std.Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat(path)?)
+    } catch { e => .Err(e) }
+    match probed {
+        .Ok(st) => match st.kind {
+            .File => {
+                if st.nlink != 1 { fail .Io }
+                before_id = st.file_id()
+            }
+            std.sys.FileKind.Symlink => fail Error.Io
+            std.sys.FileKind.Dir | std.sys.FileKind.Other => fail Error.Corrupt
+        }
+        .Err(error) => {
+            if !(error.kind is std.sys.IoKind.NotFound) { fail Error.Io }
+            if must_exist || expected_id is .Some(_) { fail .Io }
+            how = .ReadWriteCreateNew
+        }
+    }
+    let pin_id: Option<std.sys.FileId> = match expected_id {
+        .Some(id) => Option<std.sys.FileId>.Some { value: id }
+        .None => before_id
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, how)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.IsDir, .. } => fail Error.Corrupt
+        _ => fail Error.Io
+    }
+    let checked: std.Result<std.sys.Stat, Error> = try {
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        match st.kind {
+            .File => {
+                if st.nlink != 1 {
+                    .Err(.Io)
+                } else {
+                    let got_id: Option<std.sys.FileId> = st.file_id()
+                    match (pin_id, got_id) {
+                        (.None, _) => .Ok(st)
+                        (.Some(a), .Some(b)) => if a == b { .Ok(st) } else { .Err(.Io) }
+                        (.Some(_), .None) => .Err(.Io)
+                    }
+                }
+            }
+            std.sys.FileKind.Symlink => .Err(Error.Io)
+            std.sys.FileKind.Dir | std.sys.FileKind.Other => .Err(Error.Corrupt)
+        }
+    } catch { _ => .Err(Error.Io) }
+    match checked {
+        .Ok(st) => OpenedRegular { fd, len: st.len, file_id: st.file_id(), nlink: st.nlink }
+        .Err(error) => {
+            let _ = (try std.sys.Fs.close(move fd)).ok()
+            fail error
+        }
+    }
+}
+
+/// Durably replaces `target` with `data` through `std.sys.Fs.write_durable`: an exclusive sibling
+/// temp (`.<leaf>.blood-tmp-<pid>-<n>`), `write_all`, a `Stable` sync, close before the rename,
+/// the atomic rename, and a directory sync. A crash leaves at most that temp, which
+/// [[is_kv_temp_name]] knows and the next open sweeps.
+priv fn fs_write_durable(target: str, data: [u8]) needs { std.sys.Fs } fails { Error } {
+    fs_refuse_symlink(target)?
+    try { std.sys.Fs.write_durable(target, data, std.os.SyncMode.Stable)? } catch { std.sys.IoError { .. } => fail Error.Io }
+}
+
+/// Durably replaces `target` with `len` bytes streamed from `fd` starting at `start`, reading at
+/// most `chunk_size` bytes at a time into one reusable buffer through `std.sys.AtomicFile` (same
+/// sibling temp naming, `Stable` sync, close-before-rename, atomic rename, and directory sync as
+/// [[fs_write_durable]]). Verifies the copied bytes against `expected_digest` (`BLAKE3`) and aborts
+/// with `Corrupt` before committing if the byte count or digest differs; fails `Io` on invalid
+/// range, symlink target, or I/O error.
+priv fn fs_copy_range_durable(
+    fd: std.os.Fd, start: u64, len: u64, target: str, chunk_size: u64, expected_digest: [u8; 32],
+) needs { std.sys.Fs } fails { Error } {
+    if len > std.sys.MAX_FILE_LEN || start > std.sys.MAX_FILE_LEN - len { fail Error.Io }
+    fs_refuse_symlink(target)?
+    let eff_chunk: u64 = if chunk_size == 0u64 { READ_REGULAR_CHUNK } else { chunk_size }
+    let staged: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(target, 420u32)?
+    } catch { std.sys.IoError { .. } => fail Error.Io }
+    let copy_cap: u64 = if len < eff_chunk { len } else { eff_chunk }
+    let buf: std.bytes.Bytes = if copy_cap == 0u64 { std.bytes.Bytes.new() } else { std.bytes.Bytes.with_capacity(copy_cap) }
+    let hasher: std.hash.Blake3 = std.hash.Blake3.new()
+    let copied_r: Option<Error> = try {
+        let copied: u64 = 0u64
+        while copied < len {
+            let rem: u64 = len - copied
+            let want: u64 = if rem < eff_chunk { rem } else { eff_chunk }
+            buf.clear()
+            let n: u64 = try { std.sys.Fs.read_at(fd, start + copied, want, mut buf)? } catch { std.sys.IoError { .. } => fail Error.Io }
+            if n == 0u64 { fail Error.Corrupt }
+            if n > want || buf.len() != n { fail Error.Io }
+            let slice: [u8] = buf.view_of()
+            hasher.update(slice)
+            try { std.sys.AtomicFile.write_all(staged, slice)? } catch { std.sys.IoError { .. } => fail Error.Io }
+            copied += n
+        }
+        if !std.crypto.ct_eq(hasher.finish(), expected_digest) { fail Error.Corrupt }
+        Option<Error>.None
+    } catch { e => Option<Error>.Some { value: e } }
+    if copied_r is .Some(err) {
+        std.sys.AtomicFile.abort(move staged)
+        fail err
+    }
+    try {
+        std.sys.AtomicFile.commit_durable(move staged, std.os.SyncMode.Stable)?
+    } catch { std.sys.IoError { .. } => fail Error.Io }
+}
+
+/// Opens a streaming writer's `tmp` exclusively (`CreateNew`), so a planted file or link there is
+/// never written through. The id behind the name is fresh, so a file already there is a leftover of
+/// an earlier crash: it is removed (unlinking a link, never its target) and the create retried once.
+priv fn fs_create_tmp(tmp: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    let first: std.Result<std.os.Fd, std.sys.IoError> = try {
+        std.Result<std.os.Fd, std.sys.IoError>.Ok { value: std.sys.Fs.open(tmp, std.sys.OpenHow.CreateNew)? }
+    } catch { e => std.Result<std.os.Fd, std.sys.IoError>.Err { error: e } }
+    match first {
+        std.Result.Ok { value: fd } => fd
+        std.Result.Err { error } => {
+            if !(error.kind is std.sys.IoKind.Exists) { fail Error.Io }
+            fs_remove_quiet(tmp)
+            try { std.sys.Fs.open(tmp, std.sys.OpenHow.CreateNew)? } catch { _ => fail Error.Io }
+        }
+    }
+}
+
+/// Exclusively creates `tmp`, writes `data` in full, `Stable`-syncs it, and closes the descriptor
+/// before returning; any failure closes the descriptor and unlinks `tmp`.
+priv fn fs_stage_tmp(tmp: str, data: [u8]) needs { std.sys.Fs } fails { Error } {
+    let fd: std.os.Fd = fs_create_tmp(tmp)?
+    let wrote: std.Result<(), Error> = try {
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        std.Result.Ok { value: () }
+    } catch { std.sys.IoError { .. } => std.Result.Err { error: Error.Io } }
+    let closed: std.Result<(), Error> = try {
+        std.sys.Fs.close(move fd)?
+        std.Result.Ok { value: () }
+    } catch { std.sys.IoError { .. } => std.Result.Err { error: Error.Io } }
+    if wrote is std.Result.Err || closed is std.Result.Err {
+        fs_remove_quiet(tmp)
+        fail Error.Io
+    }
+}
+
+/// Whether `name` is a temp file this engine writes for one of its own files: a streaming writer's
+/// `<artifact>.tmp`, or the `.<artifact>.blood-tmp-<pid>-<n>` sibling of [[fs_write_durable]],
+/// where `<artifact>` is `CURRENT`, a `MANIFEST`, WAL, table or blob name, or a kept torn tail.
+/// Any other temp (a user's `notes.tmp` or `.notes.blood-tmp-1-2`) is not the engine's to delete.
+priv fn is_kv_temp_name(name: str) -> bool {
+    if name.ends_with(".tmp") {
+        let stem: view str = name[0u64..name.len - 4u64]
+        return is_kv_file_stem(stem)
+    }
+    if !name.starts_with(".") { return false }
+    match (try std.text.find(name, ".blood-tmp-")) {
+        std.Result.Ok { value: at } => {
+            if at <= 1u64 || !is_blood_tmp_tail(name, at + 11u64) { return false }
+            let stem: view str = name[1u64..at]
+            is_kv_file_stem(stem)
+        }
+        std.Result.Err { .. } => false
+    }
+}
+
+/// Whether `name` is `wal-<id>.log.torn-<seq>`: a torn WAL tail recovery kept beside its log.
+priv fn is_torn_wal_name(name: view str) -> bool {
+    match (try std.text.find(name, ".torn-")) {
+        std.Result.Ok { value: at } => {
+            if at + 6u64 >= name.len || !all_ascii_digits(name, at + 6u64) { return false }
+            let stem: view str = name[0u64..at]
+            parse_artifact_name(stem) is ArtifactName.Wal { .. }
+        }
+        std.Result.Err { .. } => false
+    }
+}
+
+/// Whether `stem` names a file this engine keeps in its directory.
+priv fn is_kv_file_stem(stem: view str) -> bool {
+    stem == "CURRENT" || !(parse_artifact_name(stem) is ArtifactName.Other) || is_torn_wal_name(stem)
+}
+
+/// Whether `name` from byte `from` on is `<digits>-<digits>` (`std.sys.Fs.write_durable`'s
+/// `<pid>-<n>` temp suffix).
+priv fn is_blood_tmp_tail(name: str, from: u64) -> bool {
+    let digits: u64 = 0u64
+    let dashed: bool = false
+    let i: u64 = from
+    while i < name.len {
+        let ch: u8 = name.byte(i)
+        if ch == 45u8 {
+            if digits == 0u64 || dashed { return false }
+            dashed = true
+            digits = 0u64
+        } else if std.text.is_ascii_digit(ch) {
+            digits += 1u64
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    dashed && digits > 0u64
+}
+
+/// Whether every byte of `name` from `from` on is an ASCII digit.
+priv fn all_ascii_digits(name: view str, from: u64) -> bool {
+    let i: u64 = from
+    while i < name.len {
+        if !std.text.is_ascii_digit(name.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}

@@ -1,0 +1,646 @@
+/// Fixed-string and regex scanning: core types, line and word helpers, query shaping, and the
+/// engine dispatch that picks a scanner. Plain literals scan via `std.bytes.find` (or [[find_fold]]),
+/// alternations sweep once via [[scan_alternation_plan]] (`alt.blood`), and regexes skip spans via
+/// leading literal hints or the sound AST `regex.Prefilter` (`prefilter.blood`) before verifying
+/// candidate lines with the DFA. Sinks and literal drives live in `search/literal.blood`, the
+/// streaming and inverted output in `search/human.blood`, and regex verification in `search/regex.blood`.
+namespace bgrep
+
+@derive(Copy)
+pub struct Submatch { start: u64, end: u64 }
+pub struct LineMatch { number: u64, start: u64, text_end: u64, full_end: u64, matches: Vec<Submatch> }
+pub struct Scan { lines: Vec<LineMatch>, binary: bool }
+
+/// How a scan filters hits: `-i` folding, `-w` boundaries, span collection, and `-r` leftmost-first spans.
+@derive(Copy)
+pub struct MatchFlags { fold: bool, word: bool, spans: bool, pike_spans: bool = false, crlf: bool = false, ascii_fold: bool = false, anchor_hit: u64 = std.u64.MAX }
+
+/// Line body end before `\n`, also stripping a preceding `\r` when `--crlf` is enabled.
+@inline
+priv fn crlf_text_end(data: [u8], start: u64, line_end: u64, crlf: bool) -> u64 {
+    if crlf && line_end > start && data[line_end - 1] == 13u8 { line_end - 1 } else { line_end }
+}
+
+/// How leading-literal regex hits are sliced before DFA verification (makes anchored + tail invalid).
+@derive(Copy)
+pub enum LineSlice { Anchored, FullLine, Tail }
+
+/// `\n`, the byte that ends a line.
+pub const NL: u8 = 10u8
+
+/// Sentinel for an unpopulated per-branch cursor in cached multi-needle scans.
+priv const NO_POS: u64 = std.u64.MAX
+
+/// First NUL byte offset in `data`, or `data.len` when none is present (AVX2 SIMD).
+@inline
+pub fn find_nul(data: [u8]) -> u64 {
+    find_nul_range(data, 0, data.len)
+}
+
+/// Whether `data` contains a NUL byte anywhere in the buffer.
+@inline
+pub fn is_binary(data: [u8]) -> bool {
+    find_nul(data) < data.len
+}
+
+/// The start of the line holding byte `at`: byte after the previous newline, or 0.
+@inline
+@overflow(wrap)
+pub fn line_begin(data: [u8], at: u64) -> u64 {
+    let i: u64 = at
+    while i >= 32 {
+        let base: u64 = i - 32
+        let pm: u32 = (std.simd.u8x32.load(data, base) == NL).bitmask()
+        if pm != 0u32 { return base + 32 - pm.leading_zeros().to_u64() }
+        i = base
+    }
+    while i > 0 { i = i - 1; if data[i] == NL { return i + 1 } }
+    0
+}
+
+/// Whether `c` is an ASCII word byte: `[A-Za-z0-9_]`.
+@inline
+pub fn is_word(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+}
+
+/// Whether the scalar immediately before byte `start` is BOF or a valid UTF-8 non-word scalar.
+@inline
+pub fn word_left_ok(data: [u8], start: u64) -> bool {
+    if start == 0 { return true }
+    let b: u8 = data[start - 1]
+    if b < 128u8 { return !is_word(b) }
+    let dec: DecodedScalar = decode_utf8_before(data, start)
+    dec.width > 0 && !regex.is_word_scalar(dec.scalar)
+}
+
+/// Whether the scalar starting at byte `end` is EOF or a valid UTF-8 non-word scalar.
+@inline
+pub fn word_right_ok(data: [u8], end: u64) -> bool {
+    if end >= data.len { return true }
+    let b: u8 = data[end]
+    if b < 128u8 { return !is_word(b) }
+    let dec: DecodedScalar = decode_utf8_at(data, end)
+    dec.width > 0 && !regex.is_word_scalar(dec.scalar)
+}
+
+/// Whether `start..end` is bounded on both sides by valid non-word Unicode scalars (or buffer edges).
+/// Inline single-byte check when adjacent bytes are ASCII; decodes UTF-8 only on bytes `>= 0x80`.
+@inline
+pub fn word_ok(data: [u8], start: u64, end: u64) -> bool {
+    word_left_ok(data, start) && word_right_ok(data, end)
+}
+
+@inline
+pub fn reached_limit(count: u64, limit: Option<u64>) -> bool {
+    match limit { Option.None => false, Option.Some(n) => count >= n }
+}
+
+@inline
+pub fn budget_spent(limit: Option<u64>) -> bool {
+    match limit { Option.None => false, Option.Some(n) => n == 0 }
+}
+
+pub fn any_has_nl(needles: Vec<Vec<u8>>) -> bool {
+    for i in 0..needles.len() {
+        let h: [u8] = needles[i].view_of()
+        if std.bytes.find_byte(h, 0, h.len, NL) < h.len { return true }
+    }
+    false
+}
+
+pub fn submatch_total(scan: Scan) -> u64 {
+    let n: u64 = 0
+    for i in 0..scan.lines.len() { n = n + scan.lines[i].matches.len() }
+    n
+}
+
+/// Whether `submatch_total_for` should drop the zero-span 1-match floor: JSON and non-count
+/// `--stats` report `0 matches` on a line whose only match was a trimmed EOF empty span, while
+/// both count modes (even with `--stats`) still count it as `1` (matching `rg 16.0.0`).
+@inline
+pub fn suppress_zero_span_floor(opts: Options) -> bool {
+    opts.json || (opts.stats && !is_count_mode(opts))
+}
+
+/// Counts matches for `--count-matches` / `-c -o` (non-JSON): a matched line whose sole
+/// zero-width trailing `$` was trimmed on a no-trailing-NL EOF still counts as 1 (matching `rg`).
+pub fn submatch_total_for(scan: Scan, suppress_floor: bool) -> u64 {
+    if suppress_floor { return submatch_total(scan) }
+    let n: u64 = 0
+    for i in 0..scan.lines.len() {
+        let m: u64 = scan.lines[i].matches.len()
+        n = n + (if m == 0 { 1 } else { m })
+    }
+    n
+}
+
+pub fn is_regex_meta(c: u8) -> bool {
+    c == 94u8 || c == 36u8 || c == '.' || c == 42u8 || c == '+' || c == 63u8
+        || c == 40u8 || c == 41u8 || c == '[' || c == ']' || c == '{' || c == '}'
+        || c == 124u8 || c == '\\'
+}
+
+pub fn needs_regex(query: str) -> bool {
+    for i in 0..query.len { if is_regex_meta(query.byte(i)) { return true } }
+    false
+}
+
+/// Returns `(lo, hi)` bounds of `query` after stripping balanced outer `(...)` / `(?:...)`.
+pub fn strip_outer_parens_range(query: str) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi: u64 = query.len
+    loop {
+        if hi - lo < 2 || query.byte(lo) != '(' || query.byte(hi - 1) != ')' { return (lo, hi) }
+        let inner_start: u64 = if query.byte(lo + 1) == '?' {
+            if hi - lo >= 4 && query.byte(lo + 2) == ':' { lo + 3 } else { return (lo, hi) }
+        } else {
+            lo + 1
+        }
+        let depth: u64 = 1
+        let in_class: bool = false
+        let class_start: u64 = 0
+        let balanced_outer: bool = false
+        let i: u64 = inner_start
+        while i < hi {
+            let c: u8 = query.byte(i)
+            if c == '\\' {
+                i += if i + 1 < hi { 2 } else { 1 }
+                continue
+            }
+            if in_class {
+                if c == '[' && i + 1 < hi && query.byte(i + 1) == ':' {
+                    i += 2
+                    while i + 1 < hi && !(query.byte(i) == ':' && query.byte(i + 1) == ']') { i += 1 }
+                    i += if i + 1 < hi { 2 } else { 1 }
+                    continue
+                }
+                if c == ']' && i > class_start { in_class = false }
+                i += 1
+                continue
+            }
+            if c == '[' {
+                in_class = true
+                class_start = if i + 1 < hi && query.byte(i + 1) == '^' { i + 2 } else { i + 1 }
+                i += 1
+                continue
+            }
+            if c == '(' {
+                depth += 1
+            } else if c == ')' {
+                depth -= 1
+                if depth == 0 {
+                    balanced_outer = i + 1 == hi
+                    break
+                }
+            }
+            i += 1
+        }
+        if !balanced_outer { return (lo, hi) }
+        lo = inner_start
+        hi = hi - 1
+    }
+}
+
+/// Strips redundant balanced outer `(...)` and non-capturing `(?:...)` wrappers from `query`.
+pub fn strip_outer_parens(query: str) -> str {
+    let (lo, hi) = strip_outer_parens_range(query)
+    query[lo..hi].clone()
+}
+
+/// Whether `query` (after stripping balanced outer `(...)` / `(?:...)`) is strictly a
+/// `|`-separated list of non-empty plain UTF-8 literals.
+pub fn alternatives_literal(query: str) -> bool {
+    let q: str = strip_outer_parens(query)
+    let seg: u64 = 0
+    for i in 0..q.len {
+        let c: u8 = q.byte(i)
+        if c == 124u8 { if seg == 0 { return false }; seg = 0 }
+        else if is_regex_meta(c) { return false }
+        else { seg = seg + 1 }
+    }
+    seg > 0
+}
+
+/// Line-anchored single plain literal (`^lit`, `lit$`, or `^lit$`) verified directly by SIMD
+/// newline-augmented search without calling `regex.is_match_bytes` per candidate.
+@derive(Copy)
+pub enum LitAnchorKind { Start, End, Whole }
+
+pub struct LitAnchor {
+    kind: LitAnchorKind,
+    lit: Vec<u8>,
+    aug: Vec<u8>,
+    probe: LitScanProbe,
+    fold: bool,
+    has_sk: bool,
+}
+
+pub fn try_build_lit_anchor(raw_q: str, fold: bool) -> Option<LitAnchor> {
+    let (rlo, rhi) = strip_outer_parens_range(raw_q)
+    let lo: u64 = rlo
+    let hi: u64 = rhi
+    if hi - lo > 4 && raw_q[lo..hi].starts_with("(?m)") {
+        let (mlo, mhi) = strip_outer_parens_range(raw_q[lo + 4..hi])
+        let base_m: u64 = lo + 4
+        lo = base_m + mlo
+        hi = base_m + mhi
+    }
+    let has_start: bool = false
+    if hi - lo >= 2 && raw_q.byte(lo) == '^' {
+        has_start = true
+        lo += 1
+    } else if hi - lo >= 3 && raw_q.byte(lo) == '\\' && raw_q.byte(lo + 1) == 'A' {
+        has_start = true
+        lo += 2
+    }
+    let has_end: bool = false
+    if hi - lo >= 2 && raw_q.byte(hi - 1) == '$' {
+        has_end = true
+        hi -= 1
+    } else if hi - lo >= 3 && raw_q.byte(hi - 2) == '\\' && raw_q.byte(hi - 1) == 'z' {
+        has_end = true
+        hi -= 2
+    }
+    let q: str = raw_q[lo..hi]
+    if (!has_start && !has_end) || q.len == 0 || needs_regex(q) { return .None }
+    let lit: Vec<u8> = std.bytes.of_str(q)
+    let lv: [u8] = lit.view_of()
+    if std.bytes.find_byte(lv, 0, lv.len, NL) < lv.len { return .None }
+    if fold && !std.bytes.is_ascii(lv) { return .None }
+    let kind: LitAnchorKind = if has_start && has_end { LitAnchorKind.Whole } else if has_end { LitAnchorKind.End } else { LitAnchorKind.Start }
+    let aug: Vec<u8> = Vec.with_capacity(lv.len + 1)
+    if kind is LitAnchorKind.Start {
+        aug.push(NL)
+        for i in 0..lv.len { aug.push(lv[i]) }
+    } else {
+        for i in 0..lv.len { aug.push(lv[i]) }
+        aug.push(NL)
+    }
+    let probe: LitScanProbe = make_lit_probe(aug.view_of(), fold)
+    let (ws, wk) = needle_sk_flags(lv)
+    .Some(LitAnchor { kind, lit, aug, probe, fold, has_sk: ws || wk })
+}
+
+@inline
+priv fn drive_lit_anchor<S: MatchSink>(data: [u8], la: LitAnchor, flags: MatchFlags, limit: Option<u64>, mut sink: S) {
+    if budget_spent(limit) || data.len == 0 { return }
+    let lit: [u8] = la.lit.view_of()
+    let aug: [u8] = la.aug.view_of()
+    let n: u64 = lit.len
+    if data.len < n { return }
+    match la.kind {
+        LitAnchorKind.Start => {
+            let from: u64 = 0
+            if alt_holds(data, 0, lit, la.fold) && (!flags.word || word_right_ok(data, n)) {
+                from = sink.on_span(data, 0, n, flags.spans, limit)
+                if from >= data.len { return }
+                if flags.spans {
+                    let le: u64 = std.bytes.find_byte(data, n, data.len, NL)
+                    if le >= data.len { return }
+                    from = le
+                } else if from > 0 && data[from - 1] == NL {
+                    from = from - 1
+                }
+            }
+            while from + aug.len <= data.len {
+                let p: u64 = find_lit_probe(data, from, data.len, aug, la.fold, la.probe)
+                if p >= data.len { break }
+                let st: u64 = p + 1
+                let en: u64 = st + n
+                if flags.word && !word_right_ok(data, en) {
+                    from = en
+                    continue
+                }
+                let nxt: u64 = sink.on_span(data, st, en, flags.spans, limit)
+                if nxt >= data.len { break }
+                if flags.spans {
+                    let le: u64 = std.bytes.find_byte(data, en, data.len, NL)
+                    if le >= data.len { break }
+                    from = le
+                } else {
+                    from = if nxt > 0 && data[nxt - 1] == NL { nxt - 1 } else { nxt }
+                }
+            }
+        },
+        LitAnchorKind.End | LitAnchorKind.Whole => {
+            let whole: bool = la.kind is LitAnchorKind.Whole
+            let from: u64 = 0
+            while from + aug.len <= data.len {
+                let p: u64 = find_lit_probe(data, from, data.len, aug, la.fold, la.probe)
+                if p >= data.len { break }
+                let en: u64 = p + n
+                let left_ok: bool = if whole {
+                    p == 0 || data[p - 1] == NL
+                } else {
+                    !flags.word || word_left_ok(data, p)
+                }
+                if !left_ok {
+                    from = en + 1
+                    continue
+                }
+                let nxt: u64 = sink.on_span(data, p, en, flags.spans, limit)
+                if nxt >= data.len { return }
+                from = if nxt > en { nxt } else { en + 1 }
+            }
+            if data[data.len - 1] != NL {
+                let eof_p: u64 = data.len - n
+                if eof_p >= from && alt_holds(data, eof_p, lit, la.fold) {
+                    let left_ok: bool = if whole {
+                        eof_p == 0 || data[eof_p - 1] == NL
+                    } else {
+                        !flags.word || word_left_ok(data, eof_p)
+                    }
+                    if left_ok {
+                        let _ = sink.on_span(data, eof_p, data.len, flags.spans, limit)
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Total lines in `data` (empty slice has 0 lines; a trailing line without `\n` counts as 1).
+pub fn count_lines(data: [u8]) -> u64 {
+    if data.len() == 0u64 { return 0u64 }
+    let nl: u64 = count_byte_avx2(data, NL)
+    if data[data.len() - 1u64] == NL { nl } else { nl + 1u64 }
+}
+
+priv fn clamp_limit(n: u64, limit: Option<u64>) -> u64 {
+    match limit {
+        Option.None => n,
+        Option.Some(lim) => if n < lim { n } else { lim },
+    }
+}
+
+/// Dispatches `e` over `data` into `sink`. Returns `true` when the caller must still merge
+/// empty-pattern line coverage (`-F -e foo -e ""` with submatch spans enabled).
+priv fn drive_engine<S: MatchSink>(data: [u8], e: Engine, flags: MatchFlags, inner: Option<u64>, mut sink: S) -> bool fails { std.os.Errno } {
+    match e {
+        Engine.Regex { matcher, ascii_matcher, anchor, lit_anchor, hints, hint_plan, req_lits: _, req_fold: _, hint_fold, slice, fold, has_lazy: _, whole_buf_ok, non_ascii_req, dot_pair, class_pair, anchored_matcher, anchored_skip, suffix_check, alt_req_plan, min_one: _ } => {
+            if non_ascii_req && std.bytes.is_ascii(data) { return false }
+            if lit_anchor is Option.Some(la) {
+                if (!flags.crlf || (la.kind is LitAnchorKind.Start)) && (!la.fold || !la.has_sk || !data_has_ascii_fold_twin(data)) {
+                    drive_lit_anchor(data, la, MatchFlags { fold, ..flags }, inner, mut sink)
+                    return false
+                }
+            }
+            if dot_pair is Option.Some(dp) {
+                drive_regex_dot_pair(data, matcher, ascii_matcher, anchor, dp, MatchFlags { fold: hint_fold, ..flags }, inner, mut sink)
+                return false
+            }
+            if class_pair is Option.Some(cp) {
+                drive_regex_class_pair(data, matcher, ascii_matcher, anchor, cp, MatchFlags { fold: hint_fold, ..flags }, inner, mut sink)
+                return false
+            }
+            if !flags.spans && !flags.word && !flags.crlf && !hint_fold && (slice is LineSlice.Tail) && hints.len() == 1u64 {
+                if anchored_matcher is Option.Some(am) {
+                    drive_regex_prefix_anchored(data, matcher, ascii_matcher, anchor, am, hints[0].view_of(), anchored_skip, suffix_check, alt_req_plan, MatchFlags { fold: hint_fold, ..flags }, inner, mut sink)
+                    return false
+                }
+            }
+            drive_regex_block(data, matcher, ascii_matcher, anchor, hints, hint_plan, alt_req_plan, slice, MatchFlags { fold: hint_fold, ..flags }, inner, whole_buf_ok, mut sink)
+            false
+        },
+        Engine.Pcre { matcher, fold } => {
+            drive_pcre_block(data, matcher, MatchFlags { fold, ..flags }, inner, mut sink)?
+            false
+        },
+        Engine.Literal { needle, fold, fold_needle, probe, has_nl } => {
+            let nflags: MatchFlags = MatchFlags { fold, ..flags }
+            match probe {
+                Option.Some(cached_probe) => drive_literal_cached_with(data, needle.view_of(), fold_needle, .Some(cached_probe), has_nl, nflags, inner, mut sink),
+                Option.None => drive_literal_with(data, needle.view_of(), fold_needle, nflags, inner, mut sink),
+            }
+            false
+        },
+        Engine.Literals { plan, fold_needles, has_empty, probe, has_nl, sk_teddy } => {
+            let lflags: MatchFlags = MatchFlags { fold: plan.fold, ..flags }
+            if has_empty && !lflags.word && (!lflags.spans || plan.needles.len() == 0) {
+                sink.on_empty(data, lflags.spans, lflags.ascii_fold, inner)
+                false
+            } else if plan.needles.len() == 0 {
+                false
+            } else {
+                if plan.needles.len() == 1 {
+                    let one: [u8] = plan.needles[0].view_of()
+                    if lflags.fold && !lflags.ascii_fold && fold_needles.len() == 1 && !std.bytes.is_ascii(one) {
+                        drive_literal_uni_fold(data, fold_needles[0], lflags, inner, mut sink)
+                    } else {
+                        drive_literal_cached_with(data, one, Option.None, probe, has_nl, lflags, inner, mut sink)
+                    }
+                } else if plan.fold && !lflags.ascii_fold && any_needs_uni_fold(plan.needles) {
+                    let ascii_fast: bool = all_needles_ascii(plan.needles) && ((sk_teddy is Option.None) || plan.needles.len() > 4u64) && !data_has_ascii_fold_twin(data)
+                    if ascii_fast {
+                        drive_alternation_plan(data, plan, lflags, inner, mut sink)
+                    } else if sk_teddy is Option.Some(td) {
+                        drive_sk_teddy(data, td, fold_needles, lflags, inner, mut sink)
+                    } else {
+                        drive_literals_uni_fold(data, plan.needles, fold_needles, lflags, inner, mut sink)
+                    }
+                } else {
+                    drive_alternation_plan(data, plan, lflags, inner, mut sink)
+                }
+                has_empty && !lflags.word
+            }
+        },
+    }
+}
+
+/// Fast path for unbounded non-word single-literal line counting (exact, ASCII-folded, and `-v`).
+@inline
+priv fn try_count_exact_literal(data: [u8], opts: Options, e: Engine, limit: Option<u64>) -> Option<u64> {
+    if opts.word || !(limit is Option.None) || data.len() < 64u64 {
+        return Option.None
+    }
+    let Engine.Literal { needle, fold, probe, has_nl, .. } = e else { return Option.None }
+    if needle.len() == 0u64 { return Option.None }
+    let nv: [u8] = needle.view_of()
+    let matched: u64 = if fold {
+        if !std.bytes.is_ascii(nv) { return Option.None }
+        if !query_no_unicode(opts) && needs_uni_fold(nv) {
+            let (want_s, want_k) = needle_sk_flags(nv)
+            if next_ascii_fold_twin_for(data, 1u64, data.len(), want_s, want_k) < data.len() {
+                return Option.None
+            }
+        }
+        let pr: LitScanProbe = match probe {
+            Option.Some(p) => if has_nl { return Option.None } else { p },
+            Option.None => if std.bytes.find_byte(nv, 0u64, nv.len(), NL) < nv.len() { return Option.None } else { make_lit_probe(nv, true) },
+        }
+        count_lit_fold_lines_simd(data, nv, pr)
+    } else {
+        let pr: LitScanProbe = match probe {
+            Option.Some(p) => if has_nl { return Option.None } else { p },
+            Option.None => if std.bytes.find_byte(nv, 0u64, nv.len(), NL) < nv.len() { return Option.None } else { make_lit_probe(nv, false) },
+        }
+        count_literal_lines_simd(data, nv, pr)
+    }
+    if opts.invert {
+        let total: u64 = count_lines(data)
+        Option.Some { value: if total > matched { total - matched } else { 0u64 } }
+    } else {
+        Option.Some { value: matched }
+    }
+}
+
+/// Counts matching lines in `data` with zero `Vec<LineMatch>` allocation and zero eager line-number
+/// tracking, applying `-v` and `limit` (`Some(1)` for `-l`/`-q`).
+pub fn count_block(data: [u8], opts: Options, e: Engine, limit: Option<u64>) -> u64 fails { std.os.Errno } {
+    if budget_spent(limit) || data.len == 0 { return 0 }
+    if try_count_exact_literal(data, opts, e, limit) is Option.Some(n) { return n }
+    if opts.invert {
+        if single_byte_invert_pair(e, opts.word) is .Some(pair) {
+            return clamp_limit(count_invert_byte_avx2(data, pair.0, pair.1), limit)
+        }
+    }
+    let inner: Option<u64> = if opts.invert { Option.None } else { limit }
+    let flags: MatchFlags = MatchFlags { fold: opts.ignore_case, word: opts.word, spans: false, crlf: opts.crlf, ascii_fold: query_no_unicode(opts) }
+    let sink: CountSink = CountSink { count: 0 }
+    let _ = drive_engine(data, e, flags, inner, mut sink)?
+    if opts.invert {
+        let total: u64 = count_lines(data)
+        let non: u64 = if total > sink.count { total - sink.count } else { 0 }
+        clamp_limit(non, limit)
+    } else {
+        sink.count
+    }
+}
+
+priv fn opts_needs_pike_spans(opts: Options, e: Engine) -> bool {
+    match e {
+        Engine.Regex { has_lazy, .. } => {
+            if has_lazy { return true }
+            if (opts.replace is Option.Some) || opts.patterns.len() > 1 { return true }
+            if opts.fixed { return false }
+            let q: str = if opts.patterns.len() == 1 { opts.patterns[0] } else { opts.query }
+            pattern_needs_pike_spans_fold(q, opts.ignore_case)
+        },
+        _ => false,
+    }
+}
+
+priv fn scan_block_impl(data: [u8], opts: Options, e: Engine, limit: Option<u64>, spans: bool, line_cap: u64, do_invert: bool) -> Scan fails { std.os.Errno } {
+    let inner: Option<u64> = if do_invert { .None } else { limit }
+    let pike_spans: bool = spans && opts_needs_pike_spans(opts, e)
+    let flags: MatchFlags = MatchFlags { fold: opts.ignore_case, word: opts.word, spans, pike_spans, crlf: opts.crlf, ascii_fold: query_no_unicode(opts) }
+    let sink: CollectSink = CollectSink.new()
+    sink.line_cap = line_cap
+    sink.crlf = opts.crlf
+    let merge: bool = drive_engine(data, e, flags, inner, mut sink)?
+    let raw: Scan = Scan { lines: sink.lines, binary: false }
+    let base: Scan = if merge { merge_empty_lines(data, raw, inner, opts.crlf) } else { raw }
+    if do_invert { invert(data, base, limit) } else { base }
+}
+
+/// Scans one block with `e`, applying `-v` afterwards so `-m` counts printed lines.
+pub fn scan_block(data: [u8], opts: Options, e: Engine, limit: Option<u64>, spans: bool) -> Scan fails { std.os.Errno } {
+    scan_block_impl(data, opts, e, limit, spans, 0, opts.invert)?
+}
+
+/// Positive-only [[scan_block]] (ignores `opts.invert` without cloning `Options`): used by
+/// `--passthru -v` to keep real submatches on pattern-matching lines.
+pub fn scan_block_positive(data: [u8], opts: Options, e: Engine, limit: Option<u64>, spans: bool) -> Scan fails { std.os.Errno } {
+    scan_block_impl(data, opts, e, limit, spans, 0, false)?
+}
+
+/// Scans one block with the record scanner under `--null-data` and the line scanner otherwise, so
+/// streamed callers stay framing-agnostic while the newline hot path keeps one predictable branch.
+@inline
+pub fn scan_part(data: [u8], opts: Options, e: Engine, limit: Option<u64>, spans: bool) -> Scan fails { std.os.Errno } {
+    if opts.null_data { return scan_records(data, opts, e, limit, spans)? }
+    scan_block(data, opts, e, limit, spans)?
+}
+
+/// Positive-only [[scan_part]] (ignores `opts.invert` without cloning `Options`).
+@inline
+pub fn scan_part_positive(data: [u8], opts: Options, e: Engine, limit: Option<u64>, spans: bool) -> Scan fails { std.os.Errno } {
+    if opts.null_data { return scan_records_positive(data, opts, e, limit, spans)? }
+    scan_block_positive(data, opts, e, limit, spans)?
+}
+
+/// Counts matching records under `--null-data` and matching lines otherwise ([[count_block]]).
+@inline
+pub fn count_part(data: [u8], opts: Options, e: Engine, limit: Option<u64>) -> u64 fails { std.os.Errno } {
+    if opts.null_data {
+        let found: Scan = scan_records(data, opts, e, limit, false)?
+        return found.lines.len()
+    }
+    count_block(data, opts, e, limit)?
+}
+
+/// Interleaves non-empty literal spans appearing strictly before `""` with zero-width empty
+/// matches using ripgrep's exact leftmost-first stepping rule (one empty match per byte, skipping a
+/// zero-width match immediately after a non-empty match and omitting the trailing EOF zero-width
+/// match when `!has_nl`).
+priv fn merge_empty_line_spans(line: [u8], has_nl: bool, subs: [Submatch]) -> Vec<Submatch> {
+    let out: Vec<Submatch> = Vec.with_capacity(line.len + 1)
+    let pos: u64 = 0
+    let si: u64 = 0
+    let has_last_ne: bool = false
+    let last_ne_end: u64 = 0
+    loop {
+        while si < subs.len && subs[si].start < pos { si += 1 }
+        if si < subs.len && subs[si].start == pos {
+            let sm: Submatch = subs[si]
+            out.push(sm)
+            pos = sm.end
+            has_last_ne = true
+            last_ne_end = pos
+            si += 1
+            continue
+        }
+        if pos == line.len && !has_nl { break }
+        if !has_last_ne || pos != last_ne_end {
+            out.push(Submatch { start: pos, end: pos })
+        }
+        if pos >= line.len { break }
+        pos += 1
+    }
+    out
+}
+
+/// Merges non-empty literal spans with empty-pattern matches (`-F -e foo -e ""`) across every
+/// line in `data`, preserving exact leftmost-first branch priority and empty stepping.
+priv fn merge_empty_lines(data: [u8], non_empty: Scan, limit: Option<u64>, crlf: bool) -> Scan {
+    let out: Vec<LineMatch> = Vec.new()
+    if budget_spent(limit) { return Scan { lines: out, binary: false } }
+    let at: u64 = 0; let number: u64 = 1; let k: u64 = 0
+    while at < data.len {
+        let end: u64 = std.bytes.find_byte(data, at, data.len, NL)
+        let full_end: u64 = if end < data.len { end + 1 } else { end }
+        let has_nl: bool = full_end > end
+        let te: u64 = crlf_text_end(data, at, end, crlf)
+        let line: [u8] = data[at..te]
+        if k < non_empty.lines.len() && non_empty.lines[k].number == number {
+            let subs: Vec<Submatch> = merge_empty_line_spans(line, has_nl, non_empty.lines[k].matches.view_of())
+            out.push(LineMatch { number, start: at, text_end: te, full_end, matches: subs })
+            k = k + 1
+        } else {
+            out.push(LineMatch { number, start: at, text_end: te, full_end, matches: empty_line_spans(line, has_nl) })
+        }
+        if reached_limit(out.len(), limit) || (full_end == end && end == data.len) { break }
+        at = full_end; number = number + 1
+    }
+    Scan { lines: out, binary: false }
+}
+
+/// Whether a pattern matches one `--null-data` record that holds no bytes: an empty record is
+/// still a line, so `''`, `^$`, `a*` and `-x ''` match it while `a` and `\n` do not.
+pub fn empty_record_matches(opts: Options, e: Engine) -> bool fails { std.os.Errno } {
+    match e {
+        Engine.Literal { needle, .. } => needle.len() == 0 && !opts.word,
+        Engine.Literals { has_empty, .. } => has_empty && !opts.word,
+        Engine.Regex { matcher, .. } => regex.is_match_bytes(matcher, []),
+        Engine.Pcre { matcher, .. } => {
+            let sc: regex.PcreScratch = matcher.scratch()
+            pcre_try_find_multi(matcher, [], 0, mut sc)? is Option.Some { .. }
+        },
+    }
+}
+
+/// Scans a whole file, rejecting inputs containing any NUL byte unless `-a`/`--text` is set.
+pub fn scan_whole(data: [u8], opts: Options, e: Engine, limit: Option<u64>, spans: bool) -> Scan fails { std.os.Errno } {
+    if !opts.text && is_binary(data) { Scan { lines: Vec.new(), binary: true } } else { scan_block(data, opts, e, limit, spans)? }
+}

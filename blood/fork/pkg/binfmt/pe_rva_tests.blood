@@ -1,0 +1,470 @@
+/// Regression tests for `build_sorted_pe_sections` and `rva_to_offset_cached` covering disjoint
+/// fast paths, the indexing threshold, sweep-line flattening of overlapping sections, first-match
+/// precedence, zero-size and BSS-tail shadowing, EOF truncation, and `u32` upper-bound clamping.
+namespace binfmt
+
+priv fn pe_rva_test_header(nsecs: u64) -> PeHeader {
+    PeHeader {
+        machine: PE_MACHINE_AMD64,
+        number_of_sections: nsecs.to_u16(),
+        time_date_stamp: 0u32,
+        pointer_to_symbol_table: 0u32,
+        number_of_symbols: 0u32,
+        size_of_optional_header: 240u16,
+        characteristics: 0u16,
+        magic: PE32_PLUS_MAGIC,
+        pe32_plus: true,
+        address_of_entry_point: 0u32,
+        image_base: 0x1_4000_0000u64,
+        section_alignment: 0x1000u32,
+        file_alignment: 0x200u32,
+        size_of_image: 0u32,
+        size_of_headers: 0x200u32,
+        checksum: 0u32,
+        subsystem: 3u16,
+        dll_characteristics: 0u16,
+        number_of_rva_and_sizes: 16u32,
+        dirs_offset: 0u64,
+    }
+}
+
+priv fn pe_rva_test_sec(va: u32, vsz: u32, raw: u32, rsz: u32) -> PeSection {
+    PeSection {
+        name: [0u8; 8],
+        virtual_size: vsz,
+        virtual_address: va,
+        size_of_raw_data: rsz,
+        pointer_to_raw_data: raw,
+        pointer_to_relocations: 0u32,
+        pointer_to_linenumbers: 0u32,
+        number_of_relocations: 0u16,
+        number_of_linenumbers: 0u16,
+        characteristics: PE_SCN_MEM_READ,
+    }
+}
+
+priv fn pe_rva_test_file(move sections: Vec<PeSection>, file_len: u64, header_limit: u64, import_rva: u32, import_size: u32) -> PeFile {
+    let nsecs: u64 = sections.len()
+    PeFile {
+        header: pe_rva_test_header(nsecs),
+        sections: move sections,
+        import_rva: import_rva,
+        import_size: import_size,
+        export_rva: 0u32,
+        export_size: 0u32,
+        file_len: file_len,
+        header_limit: header_limit,
+    }
+}
+
+/// Brute-force reference directly over `section_for_rva`, mirroring `rva_to_offset`.
+priv fn pe_rva_brute(file: view PeFile, rva: u32) -> Option<u64> {
+    let r: u64 = rva.to_u64()
+    if r < file.header_limit && r < file.file_len { return .Some(r) }
+    let sec: PeSection = section_for_rva(file, rva)?
+    let delta: u64 = r - sec.virtual_address.to_u64()
+    if delta >= sec.size_of_raw_data.to_u64() { return .None }
+    let off: u64 = checked_add(sec.pointer_to_raw_data.to_u64(), delta)?
+    if off >= file.file_len { return .None }
+    .Some(off)
+}
+
+priv fn pe_rva_spans_disjoint(spans: [PeRvaSpan]) -> bool {
+    for i in 0u64..spans.len() {
+        if spans[i].mapped == 0u64 { return false }
+        if i > 0u64 {
+            let prev: PeRvaSpan = spans[i - 1u64]
+            if prev.va >= spans[i].va { return false }
+            if prev.va + prev.mapped > spans[i].va { return false }
+        }
+    }
+    true
+}
+
+priv fn pe_rva_push_probe(mut probes: Vec<u32>, v: u64) {
+    if v <= 0xFFFF_FFFFu64 { probes.push(v.to_u32()) }
+}
+
+priv fn pe_rva_push_bounds(mut probes: Vec<u32>, at: u64) {
+    if at > 0u64 { pe_rva_push_probe(mut probes, at - 1u64) }
+    pe_rva_push_probe(mut probes, at)
+    if at < 0xFFFF_FFFFu64 { pe_rva_push_probe(mut probes, at + 1u64) }
+}
+
+priv fn pe_rva_parity(file: view PeFile, probes: [u32]) -> bool {
+    let spans: Vec<PeRvaSpan> = build_sorted_pe_sections(file)
+    if !pe_rva_spans_disjoint(spans.view_of()) { return false }
+    let slot: PeRvaSlot = make_pe_rva_slot(file)
+    let n: u64 = probes.len()
+    // Forward pass (plus immediate repeat to exercise 1-slot cache hits).
+    for i in 0u64..n {
+        let rva: u32 = probes[i]
+        let want: Option<u64> = pe_rva_brute(file, rva)
+        if rva_to_offset_cached(file, spans.view_of(), mut slot, rva) != want { return false }
+        if rva_to_offset_cached(file, spans.view_of(), mut slot, rva) != want { return false }
+    }
+    // Reverse pass (exercises backward transitions across split sub-intervals).
+    let k: u64 = n
+    while k > 0u64 {
+        k -= 1u64
+        let rva: u32 = probes[k]
+        let want: Option<u64> = pe_rva_brute(file, rva)
+        if rva_to_offset_cached(file, spans.view_of(), mut slot, rva) != want { return false }
+    }
+    // Fresh-slot pass (exercises cold cache misses).
+    for i in 0u64..n {
+        let rva: u32 = probes[i]
+        let fresh: PeRvaSlot = make_pe_rva_slot(file)
+        if rva_to_offset_cached(file, spans.view_of(), mut fresh, rva) != pe_rva_brute(file, rva) { return false }
+    }
+    true
+}
+
+priv fn pe_rva_random_trial() -> bool needs { Gen } {
+    let n: u64 = Gen.range(10u64, 24u64)
+    let file_len: u64 = 0x2_0000u64
+    let secs: Vec<PeSection> = Vec.with_capacity(n)
+    let probes: Vec<u32> = []
+    pe_rva_push_probe(mut probes, 0u64)
+    pe_rva_push_probe(mut probes, 0xFFu64)
+    pe_rva_push_probe(mut probes, 0x100u64)
+    for _ in 0u64..n {
+        let va: u64 = 0x1000u64 + Gen.below(64u64) * 0x100u64
+        let vsz_kind: u64 = Gen.below(6u64)
+        let vsz: u64 = if vsz_kind == 0u64 { 0u64 } else { (1u64 + Gen.below(16u64)) * 0x100u64 }
+        let rsz_kind: u64 = Gen.below(5u64)
+        let rsz: u64 = if rsz_kind == 0u64 { 0u64 } else { (1u64 + Gen.below(16u64)) * 0x100u64 }
+        let raw_kind: u64 = Gen.below(8u64)
+        let raw: u64 = if raw_kind == 0u64 {
+            file_len + 0x200u64
+        } else if raw_kind == 1u64 {
+            file_len - 0x180u64
+        } else {
+            0x200u64 + Gen.below(256u64) * 0x100u64
+        }
+        secs.push(pe_rva_test_sec(va.to_u32(), vsz.to_u32(), raw.to_u32(), rsz.to_u32()))
+        let vlen: u64 = if vsz != 0u64 { vsz } else { rsz }
+        pe_rva_push_bounds(mut probes, va)
+        pe_rva_push_bounds(mut probes, va + vlen)
+        pe_rva_push_bounds(mut probes, va + rsz)
+    }
+    pe_rva_push_probe(mut probes, 0xFFFF_FFFFu64)
+    let file: PeFile = pe_rva_test_file(move secs, file_len, 0x100u64, 0u32, 0u32)
+    let spans: Vec<PeRvaSpan> = build_sorted_pe_sections(file)
+    if spans.len() > 2u64 * n { return false }
+    pe_rva_parity(file, probes.view_of())
+}
+
+/// Section counts at `PE_RVA_INDEX_THRESHOLD` stay unindexed (preserving zero-allocation linear
+/// lookup), while counts above it build sorted disjoint spans for both sorted and unsorted tables.
+test "pe rva index handles threshold boundary and disjoint sections" {
+    let s8_sorted: Vec<PeSection> = []
+    let p8: Vec<u32> = [0u32, 0xFFu32, 0x100u32, 0xFFFF_FFFFu32]
+    for i in 0u64..8u64 {
+        let va: u64 = 0x1000u64 + i * 0x200u64
+        s8_sorted.push(pe_rva_test_sec(va.to_u32(), 0x100u32, (0x400u64 + i * 0x200u64).to_u32(), 0x100u32))
+        pe_rva_push_bounds(mut p8, va)
+        pe_rva_push_bounds(mut p8, va + 0x100u64)
+    }
+    let f8_sorted: PeFile = pe_rva_test_file(move s8_sorted, 0x1_0000u64, 0x100u64, 0u32, 0u32)
+    assert build_sorted_pe_sections(f8_sorted).len() == 0u64
+    let is_lin_disjoint: bool = make_pe_rva_slot(f8_sorted).mode is PeRvaMode.LinearDisjoint
+    assert is_lin_disjoint
+    assert pe_rva_parity(f8_sorted, p8.view_of())
+
+    let s8_overlap: Vec<PeSection> = []
+    s8_overlap.push(pe_rva_test_sec(0x1100u32, 0x100u32, 0x5000u32, 0x100u32))
+    s8_overlap.push(pe_rva_test_sec(0x1000u32, 0x300u32, 0x4000u32, 0x300u32))
+    for i in 0u64..6u64 {
+        let va: u64 = 0x2000u64 + i * 0x200u64
+        s8_overlap.push(pe_rva_test_sec(va.to_u32(), 0x100u32, (0x6000u64 + i * 0x200u64).to_u32(), 0x100u32))
+    }
+    let f8_overlap: PeFile = pe_rva_test_file(move s8_overlap, 0x1_0000u64, 0x100u64, 0u32, 0u32)
+    assert build_sorted_pe_sections(f8_overlap).len() == 0u64
+    let is_lin_overlap: bool = make_pe_rva_slot(f8_overlap).mode is PeRvaMode.LinearOverlap
+    assert is_lin_overlap
+    assert pe_rva_parity(f8_overlap, [0x1000u32, 0x10FFu32, 0x1100u32, 0x11FFu32, 0x1200u32, 0x12FFu32, 0x1300u32])
+
+    // 9 touching/gapped sorted sections cross the threshold and include a `virtual_size == 0` entry.
+    let s9: Vec<PeSection> = []
+    let p9: Vec<u32> = [0u32, 0xFFu32, 0x100u32, 0xFFFF_FFFFu32]
+    for i in 0u64..9u64 {
+        let va: u64 = if i < 4u64 { 0x1000u64 + i * 0x100u64 } else { 0x2000u64 + i * 0x200u64 }
+        let vsz: u32 = if i == 2u64 { 0u32 } else { 0x100u32 }
+        s9.push(pe_rva_test_sec(va.to_u32(), vsz, (0x1000u64 + i * 0x200u64).to_u32(), 0x100u32))
+        pe_rva_push_bounds(mut p9, va)
+        pe_rva_push_bounds(mut p9, va + 0x100u64)
+    }
+    let f9: PeFile = pe_rva_test_file(move s9, 0x1_0000u64, 0x100u64, 0u32, 0u32)
+    assert build_sorted_pe_sections(f9).len() == 9u64
+    let is_indexed9: bool = make_pe_rva_slot(f9).mode is PeRvaMode.Indexed
+    assert is_indexed9
+    assert pe_rva_parity(f9, p9.view_of())
+
+    // 10 reverse-sorted disjoint sections take the sorted non-sweep path.
+    let s10: Vec<PeSection> = []
+    let p10: Vec<u32> = []
+    let ri: u64 = 10u64
+    while ri > 0u64 {
+        ri -= 1u64
+        let va: u64 = 0x1000u64 + ri * 0x300u64
+        s10.push(pe_rva_test_sec(va.to_u32(), 0x100u32, (0x1000u64 + ri * 0x200u64).to_u32(), 0x100u32))
+        pe_rva_push_bounds(mut p10, va)
+        pe_rva_push_bounds(mut p10, va + 0x100u64)
+    }
+    let f10: PeFile = pe_rva_test_file(move s10, 0x1_0000u64, 0x100u64, 0u32, 0u32)
+    assert build_sorted_pe_sections(f10).len() == 10u64
+    assert pe_rva_parity(f10, p10.view_of())
+}
+
+/// Overlapping sections still produce a non-empty disjoint index, earlier table indices win on
+/// every overlap, and the 1-slot RVA cache clamps to the winning sub-interval boundary.
+test "pe rva sweep flattens partial overlaps with first-section precedence" {
+    let secs: Vec<PeSection> = [
+        pe_rva_test_sec(0x1200u32, 0x400u32, 0x2_0000u32, 0x400u32),
+        pe_rva_test_sec(0x1000u32, 0x800u32, 0x1_0000u32, 0x800u32),
+        pe_rva_test_sec(0x2000u32, 0x600u32, 0x3_0000u32, 0x600u32),
+        pe_rva_test_sec(0x2300u32, 0x600u32, 0x4_0000u32, 0x600u32),
+        pe_rva_test_sec(0x3300u32, 0x600u32, 0x5_0000u32, 0x600u32),
+        pe_rva_test_sec(0x3000u32, 0x600u32, 0x6_0000u32, 0x600u32),
+        pe_rva_test_sec(0x4200u32, 0x100u32, 0x7_0000u32, 0x100u32),
+        pe_rva_test_sec(0x4100u32, 0x300u32, 0x8_0000u32, 0x300u32),
+        pe_rva_test_sec(0x4000u32, 0x500u32, 0x9_0000u32, 0x500u32),
+        pe_rva_test_sec(0x5000u32, 0x100u32, 0xA_0000u32, 0x100u32),
+    ]
+    let file: PeFile = pe_rva_test_file(move secs, 0x10_0000u64, 0x200u64, 0u32, 0u32)
+    let spans: Vec<PeRvaSpan> = build_sorted_pe_sections(file)
+    assert spans.len() > 0u64
+    let is_indexed: bool = make_pe_rva_slot(file).mode is PeRvaMode.Indexed
+    assert is_indexed
+
+    // Caching the prefix of section 1 (`[0x1000, 0x1200)`) must stop before section 0 at `0x1200`.
+    let slot: PeRvaSlot = make_pe_rva_slot(file)
+    assert rva_to_offset_cached(file, spans.view_of(), mut slot, 0x1000u32) == .Some(0x1_0000u64)
+    assert slot.va == 0x1000u64 && slot.limit == 0x200u64
+    assert rva_to_offset_cached(file, spans.view_of(), mut slot, 0x11FFu32) == .Some(0x1_01FFu64)
+    assert rva_to_offset_cached(file, spans.view_of(), mut slot, 0x1200u32) == .Some(0x2_0000u64)
+    assert rva_to_offset_cached(file, spans.view_of(), mut slot, 0x1600u32) == .Some(0x1_0600u64)
+    let gap_after: bool = rva_to_offset_cached(file, spans.view_of(), mut slot, 0x1800u32) is .None
+    assert gap_after
+    assert rva_to_offset_cached(file, spans.view_of(), mut slot, 0x2300u32) == .Some(0x3_0300u64)
+    assert rva_to_offset_cached(file, spans.view_of(), mut slot, 0x2600u32) == .Some(0x4_0300u64)
+    assert rva_to_offset_cached(file, spans.view_of(), mut slot, 0x3300u32) == .Some(0x5_0000u64)
+    assert rva_to_offset_cached(file, spans.view_of(), mut slot, 0x4300u32) == .Some(0x8_0200u64)
+    assert rva_to_offset_cached(file, spans.view_of(), mut slot, 0x4400u32) == .Some(0x9_0400u64)
+
+    let probes: Vec<u32> = [0u32, 0x1FFu32, 0x200u32, 0x1900u32, 0x2F00u32, 0x3F00u32, 0x4F00u32, 0x6000u32]
+    let cuts: [u64; 18] = [
+        0x1000u64, 0x1200u64, 0x1600u64, 0x1800u64,
+        0x2000u64, 0x2300u64, 0x2600u64, 0x2900u64,
+        0x3000u64, 0x3300u64, 0x3600u64, 0x3900u64,
+        0x4000u64, 0x4100u64, 0x4200u64, 0x4300u64, 0x4400u64, 0x4500u64,
+    ]
+    for i in 0u64..18u64 { pe_rva_push_bounds(mut probes, cuts[i]) }
+    assert pe_rva_parity(file, probes.view_of())
+}
+
+/// A giant section enclosing many inner sections coalesces to one span when placed first, and
+/// splits into bounded disjoint slices when placed last.
+test "pe rva sweep handles giant enclosing section with many inner sections" {
+    let first_secs: Vec<PeSection> = Vec.with_capacity(65u64)
+    let first_probes: Vec<u32> = [0xFFFu32, 0x1000u32, 0xF_FFFFu32, 0x10_0000u32]
+    first_secs.push(pe_rva_test_sec(0x1000u32, 0xF_F000u32, 0x1_0000u32, 0xF_F000u32))
+    for i in 0u64..64u64 {
+        let va: u64 = 0x1000u64 + i * 0x1000u64
+        first_secs.push(pe_rva_test_sec(va.to_u32(), 0x1400u32, (0x20_0000u64 + i * 0x1000u64).to_u32(), 0x1400u32))
+        pe_rva_push_bounds(mut first_probes, va)
+        pe_rva_push_bounds(mut first_probes, va + 0x1400u64)
+    }
+    let first_file: PeFile = pe_rva_test_file(move first_secs, 0x100_0000u64, 0x100u64, 0u32, 0u32)
+    let first_spans: Vec<PeRvaSpan> = build_sorted_pe_sections(first_file)
+    assert first_spans.len() == 1u64
+    assert first_spans[0u64].va == 0x1000u64 && first_spans[0u64].mapped == 0xF_F000u64 && first_spans[0u64].raw == 0x1_0000u64
+    assert pe_rva_parity(first_file, first_probes.view_of())
+
+    let last_secs: Vec<PeSection> = Vec.with_capacity(66u64)
+    let last_probes: Vec<u32> = [0xFFFu32, 0x1000u32, 0x1800u32, 0xF_FFFFu32, 0x10_1000u32]
+    for i in 0u64..64u64 {
+        let va: u64 = 0x2000u64 + i * 0x2000u64
+        last_secs.push(pe_rva_test_sec(va.to_u32(), 0x800u32, (0x20_0000u64 + i * 0x1000u64).to_u32(), 0x800u32))
+        pe_rva_push_bounds(mut last_probes, va)
+        pe_rva_push_bounds(mut last_probes, va + 0x800u64)
+        pe_rva_push_probe(mut last_probes, va + 0x1000u64)
+    }
+    // Bridge overlapping sections 0 and 1 so three layers overlap at once.
+    last_secs.push(pe_rva_test_sec(0x2400u32, 0x2400u32, 0x50_0000u32, 0x2400u32))
+    last_secs.push(pe_rva_test_sec(0x1000u32, 0x10_0000u32, 0x1_0000u32, 0x10_0000u32))
+    let last_file: PeFile = pe_rva_test_file(move last_secs, 0x100_0000u64, 0x100u64, 0u32, 0u32)
+    let last_spans: Vec<PeRvaSpan> = build_sorted_pe_sections(last_file)
+    assert last_spans.len() > 0u64 && last_spans.len() <= 2u64 * 66u64 - 1u64
+    let slot: PeRvaSlot = make_pe_rva_slot(last_file)
+    assert rva_to_offset_cached(last_file, last_spans.view_of(), mut slot, 0x1000u32) == .Some(0x1_0000u64)
+    assert rva_to_offset_cached(last_file, last_spans.view_of(), mut slot, 0x2000u32) == .Some(0x20_0000u64)
+    assert rva_to_offset_cached(last_file, last_spans.view_of(), mut slot, 0x2800u32) == .Some(0x50_0400u64)
+    assert rva_to_offset_cached(last_file, last_spans.view_of(), mut slot, 0x4000u32) == .Some(0x20_1000u64)
+    assert rva_to_offset_cached(last_file, last_spans.view_of(), mut slot, 0x4800u32) == .Some(0x1_3800u64)
+    assert pe_rva_parity(last_file, last_probes.view_of())
+}
+
+/// Identical-start ties break by table index, zero-size sections never shadow non-empty ones,
+/// and `virtual_size == 0` falls back to `size_of_raw_data`.
+test "pe rva sweep handles identical-start ties and zero-size sections" {
+    let secs: Vec<PeSection> = [
+        pe_rva_test_sec(0x4000u32, 0u32, 0x1_0000u32, 0u32),
+        pe_rva_test_sec(0x4000u32, 0x100u32, 0x2_0000u32, 0x100u32),
+        pe_rva_test_sec(0x4000u32, 0x300u32, 0x3_0000u32, 0x300u32),
+        pe_rva_test_sec(0x4000u32, 0x300u32, 0x4_0000u32, 0x300u32),
+        pe_rva_test_sec(0x4000u32, 0x200u32, 0x5_0000u32, 0x200u32),
+        pe_rva_test_sec(0x4000u32, 0x500u32, 0x6_0000u32, 0x500u32),
+        pe_rva_test_sec(0x4100u32, 0u32, 0x7_0000u32, 0u32),
+        pe_rva_test_sec(0x5000u32, 0u32, 0x8_0000u32, 0x200u32),
+        pe_rva_test_sec(0x5000u32, 0x400u32, 0x9_0000u32, 0x400u32),
+    ]
+    let file: PeFile = pe_rva_test_file(move secs, 0x10_0000u64, 0x100u64, 0u32, 0u32)
+    let spans: Vec<PeRvaSpan> = build_sorted_pe_sections(file)
+    assert spans.len() == 5u64
+    let slot: PeRvaSlot = make_pe_rva_slot(file)
+    assert rva_to_offset_cached(file, spans.view_of(), mut slot, 0x4000u32) == .Some(0x2_0000u64)
+    assert rva_to_offset_cached(file, spans.view_of(), mut slot, 0x4100u32) == .Some(0x3_0100u64)
+    assert rva_to_offset_cached(file, spans.view_of(), mut slot, 0x4300u32) == .Some(0x6_0300u64)
+    let past_ties: bool = rva_to_offset_cached(file, spans.view_of(), mut slot, 0x4500u32) is .None
+    assert past_ties
+    assert rva_to_offset_cached(file, spans.view_of(), mut slot, 0x5000u32) == .Some(0x8_0000u64)
+    assert rva_to_offset_cached(file, spans.view_of(), mut slot, 0x5200u32) == .Some(0x9_0200u64)
+    let probes: Vec<u32> = [0x3FFFu32, 0x4000u32, 0x40FFu32, 0x4100u32, 0x42FFu32, 0x4300u32, 0x44FFu32, 0x4500u32, 0x4FFFu32, 0x5000u32, 0x51FFu32, 0x5200u32, 0x53FFu32, 0x5400u32]
+    assert pe_rva_parity(file, probes.view_of())
+
+    let empty_secs: Vec<PeSection> = []
+    for i in 0u64..16u64 {
+        empty_secs.push(pe_rva_test_sec((0x1000u64 + i * 0x100u64).to_u32(), 0u32, 0x200u32, 0u32))
+    }
+    let empty_file: PeFile = pe_rva_test_file(move empty_secs, 0x1000u64, 0x100u64, 0u32, 0u32)
+    assert build_sorted_pe_sections(empty_file).len() == 0u64
+    let empty_indexed: bool = make_pe_rva_slot(empty_file).mode is PeRvaMode.Indexed
+    assert empty_indexed
+    assert pe_rva_parity(empty_file, [0u32, 0x50u32, 0xFFu32, 0x100u32, 0x1000u32, 0x1500u32])
+}
+
+/// Earlier virtual-only sections, BSS tails, and past-EOF raw windows still shadow later raw-backed
+/// sections, and sections extending past `std.u32.MAX` clamp without overflow.
+test "pe rva sweep preserves BSS-tail and EOF shadowing plus u32-max clamping" {
+    let secs: Vec<PeSection> = [
+        pe_rva_test_sec(0x1000u32, 0x400u32, 0x1000u32, 0u32),
+        pe_rva_test_sec(0x1000u32, 0x400u32, 0x1_0000u32, 0x400u32),
+        pe_rva_test_sec(0x2000u32, 0x400u32, 0x1_2000u32, 0x100u32),
+        pe_rva_test_sec(0x2080u32, 0x480u32, 0x1_4000u32, 0x480u32),
+        pe_rva_test_sec(0x3000u32, 0x400u32, 0x2_FF00u32, 0x400u32),
+        pe_rva_test_sec(0x3000u32, 0x500u32, 0x1_6000u32, 0x500u32),
+        pe_rva_test_sec(0x4000u32, 0x200u32, 0x9_0000u32, 0x200u32),
+        pe_rva_test_sec(0x4000u32, 0x300u32, 0x1_8000u32, 0x300u32),
+        pe_rva_test_sec(0x6000u32, 0x100u32, 0x1_A000u32, 0x100u32),
+    ]
+    let file: PeFile = pe_rva_test_file(move secs, 0x3_0000u64, 0x100u64, 0u32, 0u32)
+    let spans: Vec<PeRvaSpan> = build_sorted_pe_sections(file)
+    let slot: PeRvaSlot = make_pe_rva_slot(file)
+    let bss_shadow: bool = rva_to_offset_cached(file, spans.view_of(), mut slot, 0x1100u32) is .None
+    assert bss_shadow
+    assert rva_to_offset_cached(file, spans.view_of(), mut slot, 0x20FFu32) == .Some(0x1_20FFu64)
+    let tail_shadow: bool = rva_to_offset_cached(file, spans.view_of(), mut slot, 0x2100u32) is .None
+    assert tail_shadow
+    assert rva_to_offset_cached(file, spans.view_of(), mut slot, 0x2400u32) == .Some(0x1_4380u64)
+    assert rva_to_offset_cached(file, spans.view_of(), mut slot, 0x3000u32) == .Some(0x2_FF00u64)
+    assert slot.limit == 0x100u64
+    let eof_shadow: bool = rva_to_offset_cached(file, spans.view_of(), mut slot, 0x3100u32) is .None
+    assert eof_shadow
+    assert rva_to_offset_cached(file, spans.view_of(), mut slot, 0x3400u32) == .Some(0x1_6400u64)
+    let past_eof_shadow: bool = rva_to_offset_cached(file, spans.view_of(), mut slot, 0x4050u32) is .None
+    assert past_eof_shadow
+    assert rva_to_offset_cached(file, spans.view_of(), mut slot, 0x4200u32) == .Some(0x1_8200u64)
+    let probes: Vec<u32> = []
+    let cuts: [u64; 14] = [
+        0x1000u64, 0x1400u64, 0x2000u64, 0x2080u64, 0x2100u64, 0x2400u64, 0x2500u64,
+        0x3000u64, 0x3100u64, 0x3400u64, 0x3500u64, 0x4000u64, 0x4200u64, 0x4300u64,
+    ]
+    for i in 0u64..14u64 { pe_rva_push_bounds(mut probes, cuts[i]) }
+    assert pe_rva_parity(file, probes.view_of())
+
+    // Overlapping all-BSS table flattens to zero spans while staying indexed.
+    let bss_only: Vec<PeSection> = []
+    for i in 0u64..12u64 {
+        bss_only.push(pe_rva_test_sec((0x1000u64 + i * 0x40u64).to_u32(), 0x400u32, 0u32, 0u32))
+    }
+    let bss_file: PeFile = pe_rva_test_file(move bss_only, 0x1_0000u64, 0x100u64, 0u32, 0u32)
+    assert build_sorted_pe_sections(bss_file).len() == 0u64
+    let bss_indexed: bool = make_pe_rva_slot(bss_file).mode is PeRvaMode.Indexed
+    assert bss_indexed
+    assert pe_rva_parity(bss_file, [0x50u32, 0x1000u32, 0x1200u32, 0x16FFu32])
+
+    // Clamping past `std.u32.MAX` and preserving a shifted 64-bit raw offset exceeding `std.u32.MAX`.
+    let hi_secs: Vec<PeSection> = [
+        pe_rva_test_sec(0x8000_0000u32, 0x7FFF_FFF0u32, 0x2000u32, 0x7FFF_FFF0u32),
+        pe_rva_test_sec(0xFFFF_FFF8u32, 0x100u32, 0x1000u32, 0x100u32),
+        pe_rva_test_sec(0x8000_0000u32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32),
+    ]
+    for i in 0u64..7u64 {
+        hi_secs.push(pe_rva_test_sec((0x1000u64 + i * 0x200u64).to_u32(), 0x100u32, 0x3000u32, 0x100u32))
+    }
+    let hi_file: PeFile = pe_rva_test_file(move hi_secs, 0x2_0000_0000u64, 0x100u64, 0u32, 0u32)
+    let hi_spans: Vec<PeRvaSpan> = build_sorted_pe_sections(hi_file)
+    let hi_slot: PeRvaSlot = make_pe_rva_slot(hi_file)
+    assert rva_to_offset_cached(hi_file, hi_spans.view_of(), mut hi_slot, 0xFFFF_FFF7u32) == .Some(0x1_7FFF_FFF6u64)
+    assert rva_to_offset_cached(hi_file, hi_spans.view_of(), mut hi_slot, 0xFFFF_FFF8u32) == .Some(0x1000u64)
+    assert rva_to_offset_cached(hi_file, hi_spans.view_of(), mut hi_slot, 0xFFFF_FFFFu32) == .Some(0x1007u64)
+    assert pe_rva_parity(hi_file, [0x7FFF_FFFFu32, 0x8000_0000u32, 0xFFFF_FFEFu32, 0xFFFF_FFF0u32, 0xFFFF_FFF7u32, 0xFFFF_FFF8u32, 0xFFFF_FFFFu32])
+}
+
+/// Deterministic pseudo-random differential checks against brute-force `section_for_rva`.
+@trials(16)
+@seed(11400714819323198485)
+prop "pe rva sweep matches brute force across deterministic layouts" {
+    assert pe_rva_random_trial()
+}
+
+/// `parse_imports` resolves both an earlier overlapping section and a later section's resumed tail.
+test "pe parse_imports resolves overlapping sections with first-match order" {
+    let s: ByteSink = ByteSink.with_capacity(0x500u64)
+    s.zeros(0x500u64)
+    // Descriptor 0 at raw 0x200: ILT 0x2000, DLL name 0x3020, IAT 0x2000.
+    let _ = s.patch_u32_le(0x200u64, 0x2000u32)
+    let _ = s.patch_u32_le(0x20Cu64, 0x3020u32)
+    let _ = s.patch_u32_le(0x210u64, 0x2000u32)
+    // Descriptor 1 at raw 0x214: no thunks, DLL name 0x3040 (resumed tail of section 4).
+    let _ = s.patch_u32_le(0x220u64, 0x3040u32)
+    // Good payloads at raw 0x300..0x360.
+    let _ = s.patch_u64_le(0x300u64, 0x4010u64)
+    let _ = s.patch_bytes(0x320u64, b"KERNEL32.dll")
+    let _ = s.patch_bytes(0x342u64, b"CreateFileW")
+    // Decoy at 0x420 (shadowed by section 2) and valid resumed tail at 0x440 (section 4).
+    let _ = s.patch_bytes(0x420u64, b"libgcc_s.dll")
+    let _ = s.patch_bytes(0x440u64, b"ntdll.dll")
+    let bytes: Vec<u8> = s.into_vec()
+
+    let secs: Vec<PeSection> = [
+        pe_rva_test_sec(0x1000u32, 0x100u32, 0x200u32, 0x100u32),
+        pe_rva_test_sec(0x2000u32, 0x20u32, 0x300u32, 0x20u32),
+        pe_rva_test_sec(0x3020u32, 0x20u32, 0x320u32, 0x20u32),
+        pe_rva_test_sec(0x4010u32, 0x20u32, 0x340u32, 0x20u32),
+        pe_rva_test_sec(0x3000u32, 0x100u32, 0x400u32, 0x100u32),
+        pe_rva_test_sec(0x2000u32, 0x100u32, 0x400u32, 0x100u32),
+        pe_rva_test_sec(0x4000u32, 0x100u32, 0x400u32, 0x100u32),
+        pe_rva_test_sec(0x5000u32, 0x100u32, 0x400u32, 0x100u32),
+        pe_rva_test_sec(0x5080u32, 0x100u32, 0x400u32, 0x100u32),
+        pe_rva_test_sec(0x6000u32, 0x100u32, 0x400u32, 0x100u32),
+    ]
+    let file: PeFile = pe_rva_test_file(move secs, 0x500u64, 0x100u64, 0x1000u32, 60u32)
+    let imports: Vec<PeImport> = parse_imports(bytes.view_of(), file)
+    assert imports.len() == 2u64
+    let first_ok: bool = match imports.get_view(0u64) {
+        .Some(imp) => match imp.functions.get_view(0u64) {
+            .Some(fn_name) => imp.dll == "KERNEL32.dll" && imp.functions.len() == 1u64 && fn_name == "CreateFileW",
+            .None => false,
+        },
+        .None => false,
+    }
+    assert first_ok
+    let second_ok: bool = match imports.get_view(1u64) {
+        .Some(imp) => imp.dll == "ntdll.dll" && imp.functions.len() == 0u64,
+        .None => false,
+    }
+    assert second_ok
+}

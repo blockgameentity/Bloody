@@ -1,0 +1,1732 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// ChaCha20, Poly1305, and AEAD_CHACHA20_POLY1305 (RFC 8439).
+///
+/// Pure Blood, zero hidden heap allocations (keystream and AEAD outputs append into the caller's
+/// `std.bytes.Bytes`). ChaCha20 processes eight blocks per SIMD batch (including padded 4–8 block
+/// tails) with a three-stage 8×8 SIMD transpose and 1-/2-/4-block row-SIMD short paths for
+/// [[chacha20_block]] and [[chacha20_xor_into]]. Poly1305 uses a scalar radix-2^64 accumulator over
+/// `2^130 - 5` with hardware carry chains via [[ct_add_carry_u64]], plus 4-way radix-2^26
+/// `simd<u64, 4>` accumulation ([[cc_poly_feed4_v4]]) for unstitched inputs `>= 384` bytes. Short
+/// single-span AEAD (`0..=192` bytes, [[cc_aead_short]]) uses 1-, 2-, or 4-block row-SIMD
+/// ([[cc_block1_row_kn]], [[cc_blocks2_row_kn]], [[cc_blocks4_row_kn]]). Single-span AEAD (`>= 193`
+/// bytes) folds the Poly1305 one-time key block into the first 8-block
+/// SIMD batch (`0..7`), write directly into the output slice or `SpareWriter` tail via
+/// [[cc_aead_stitched_slice]], stitch Poly1305 over each completed batch across the next batch's
+/// ten ChaCha20 double-rounds, and handle trailing 1–3 block tails (`1..=192` B) via a stitched
+/// 128-bit row-SIMD pass ([[cc_aead_tail_row_mac]]).
+///
+/// Cipher and MAC loops branch only on public lengths with no secret-indexed memory lookups. Tag
+/// verification in [[chacha20_poly1305_open]] and [[chacha20_poly1305_open_into]] uses two `u64`
+/// words with `black_box` barriers via [[ct_eq16]]; on mismatch any
+/// plaintext written into `out`'s spare tail is wiped with `Bytes.truncate_zeroize` and `out` is
+/// restored to its original length before failing [[AeadOpenError.BadTag]].
+///
+/// All explicit stack byte buffers holding one-time keys, keystream tails, or expected tags are
+/// wiped with `std.mem.volatile_zero`; indexed word and limb arrays are cleared via
+/// `std.mem.volatile_zero_slice`. Clearing the flat `CcBatch` SIMD fields, CPU registers, LLVM backend
+/// spill slots, and unoptimized (`--dev` / `-O0`) copy temporaries is best-effort.
+///
+/// Tests: `chacha20_poly1305_tests.blood` (RFC 8439, Wycheproof).
+namespace std.crypto;
+
+/// ChaCha20 and AEAD_CHACHA20_POLY1305 key length in bytes (RFC 8439 §2.3, §2.8).
+pub const CHACHA20_KEY_LEN: u64 = 32
+/// ChaCha20 block size in bytes (RFC 8439 §2.3).
+pub const CHACHA20_BLOCK_LEN: u64 = 64
+/// Poly1305 one-time key length in bytes (RFC 8439 §2.5).
+pub const POLY1305_KEY_LEN: u64 = 32
+/// Maximum RFC 8439 §2.8 AEAD plaintext/ciphertext length: `(2^32 - 1) * 64` bytes (block 0
+/// derives the one-time Poly1305 key; counters `1..=2^32 - 1` encrypt).
+pub const CHACHA20_POLY1305_MAX_LEN: u64 = 64u64 * 0xffff_ffffu64
+
+/// "expand 32-byte k" (§2.3), little-endian: the four words every state opens with.
+priv const CC_SIGMA0: u32 = 0x61707865
+priv const CC_SIGMA1: u32 = 0x3320646e
+priv const CC_SIGMA2: u32 = 0x79622d32
+priv const CC_SIGMA3: u32 = 0x6b206574
+
+/// Minimum remaining byte count (4+ blocks) that uses a padded 8-block SIMD pass instead of the
+/// short-tail path; 1–3 blocks (`<= 192` B) stay scalar for standalone ChaCha20 and use
+/// [[cc_aead_tail_row_mac]] (128-bit row-SIMD) on multi-batch AEAD so 128-bit targets do not regress.
+priv const CC_SIMD_TAIL_MIN: u64 = 193
+/// Minimum AEAD payload length where [[chacha20_poly1305_open]] decrypts straight into `out`'s
+/// spare tail (wiping on [[AeadOpenError.BadTag]]). Below this it stages on the stack without
+/// reserving capacity on `out`.
+priv const CC_AEAD_SIMD_MIN: u64 = 129
+/// Minimum AEAD payload length for the 8-block folded-block-0 SIMD path (`193+` B).
+priv const CC_AEAD_STITCH_MIN: u64 = 193
+/// Minimum byte length for 4-way radix-2^26 `simd<u64, 4>` Poly1305 (`r, r^2, r^3, r^4`).
+priv const CC_POLY_4WAY_MIN: u64 = 384
+/// Highest starting counter where all 8 lanes (`counter..=counter + 7`) stay within `u32` without
+/// wrapping into block 0.
+priv const CC_BATCH_MAX_CTR: u32 = 0xffff_fff8u32
+
+priv fn cc_u64x4_from(a: [u64; 4]) -> simd<u64, 4> = @intrinsic("simd_from_array");
+priv fn cc_u64x4_splat(x: u64) -> simd<u64, 4> = @intrinsic("simd_splat");
+priv fn cc_u64x4_lane(v: simd<u64, 4>, i: u64) -> u64 = @intrinsic("simd_lane");
+priv fn cc_u64x4_load(bytes: [u8], at: u64) -> simd<u64, 4> = @intrinsic("simd_load");
+
+/// The quarter round (§2.1): wrapping add, rotate and XOR, so nothing carries out of the word.
+@inline
+priv fn cc_round(mut x: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    x[a] = x[a].wrapping_add(x[b])
+    x[d] = (x[d] ^ x[a]).rotate_left(16)
+    x[c] = x[c].wrapping_add(x[d])
+    x[b] = (x[b] ^ x[c]).rotate_left(12)
+    x[a] = x[a].wrapping_add(x[b])
+    x[d] = (x[d] ^ x[a]).rotate_left(8)
+    x[c] = x[c].wrapping_add(x[d])
+    x[b] = (x[b] ^ x[c]).rotate_left(7)
+}
+
+/// The state every block of one message starts from (§2.3): the constants, the key and the
+/// nonce, with the counter's word left at zero for `cc_block_words` to fill. It is read once a
+/// message and not once a block. `s` holds the key, so the caller that owns it wipes it.
+priv fn cc_state(key: [u8; 32], nonce: [u8; 12], mut s: [u32; 16]) {
+    s[0] = CC_SIGMA0
+    s[1] = CC_SIGMA1
+    s[2] = CC_SIGMA2
+    s[3] = CC_SIGMA3
+    for i in 0..8 { s[4 + i] = std.bytes.load_u32_le(key, 4 * i) }
+    s[12] = 0
+    for i in 0..3 { s[13 + i] = std.bytes.load_u32_le(nonce, 4 * i) }
+}
+
+/// The block function's sixteen words (§2.3), written over `x`: `s` with `counter` in its word,
+/// through ten double rounds, each word added back to the one it started from. The counter is a
+/// word of its own and never carries into the nonce. `x` is keystream, so the caller wipes it.
+priv fn cc_block_words(s: [u32; 16], counter: u32, mut x: [u32; 16]) {
+    for i in 0..16 { x[i] = s[i] }
+    x[12] = counter
+    for _ in 0..10 {
+        cc_round(mut x, 0, 4, 8, 12)
+        cc_round(mut x, 1, 5, 9, 13)
+        cc_round(mut x, 2, 6, 10, 14)
+        cc_round(mut x, 3, 7, 11, 15)
+        cc_round(mut x, 0, 5, 10, 15)
+        cc_round(mut x, 1, 6, 11, 12)
+        cc_round(mut x, 2, 7, 8, 13)
+        cc_round(mut x, 3, 4, 9, 14)
+    }
+    for i in 0..16 { x[i] = x[i].wrapping_add(s[i]) }
+    x[12] = x[12].wrapping_add(counter)
+}
+
+/// Eight transposed 64-byte ChaCha20 blocks: word `i` of block `b` is lane `b` of `x{i}`.
+/// Stored as a flat move-only struct (rather than an indexed array) so LLVM SROA keeps all 16
+/// vectors in SIMD registers without triggering implicit 512-byte copies.
+priv struct CcBatch {
+    priv x0: simd<u32, 8>, priv x1: simd<u32, 8>, priv x2: simd<u32, 8>, priv x3: simd<u32, 8>,
+    priv x4: simd<u32, 8>, priv x5: simd<u32, 8>, priv x6: simd<u32, 8>, priv x7: simd<u32, 8>,
+    priv x8: simd<u32, 8>, priv x9: simd<u32, 8>, priv x10: simd<u32, 8>, priv x11: simd<u32, 8>,
+    priv x12: simd<u32, 8>, priv x13: simd<u32, 8>, priv x14: simd<u32, 8>, priv x15: simd<u32, 8>,
+}
+
+/// Rotates each `u32` lane of `v` left by 16 bits via an explicit byte permutation
+/// (`shufflevector`): lowers to `vpshufb` on AVX2, `pshuflw`/`pshufhw` on SSE2/SSSE3, and
+/// `rev32` on NEON while cutting duplicate `vpshufb` distribution across `vpxor` on Clang 23
+/// without invoking `simd_swizzle` (whose `SimdIsa.Generic` fallback is a 16-way lane sweep).
+@inline(always)
+priv fn cc_rotl16_x8(v: simd<u32, 8>) -> simd<u32, 8> {
+    let tmp: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(v, mut tmp, 0)
+    let b = std.simd.u8x32.load(tmp, 0)
+    let r = std.simd.u8x32.from_array([
+        std.simd.u8x32.lane(b, 2), std.simd.u8x32.lane(b, 3), std.simd.u8x32.lane(b, 0), std.simd.u8x32.lane(b, 1),
+        std.simd.u8x32.lane(b, 6), std.simd.u8x32.lane(b, 7), std.simd.u8x32.lane(b, 4), std.simd.u8x32.lane(b, 5),
+        std.simd.u8x32.lane(b, 10), std.simd.u8x32.lane(b, 11), std.simd.u8x32.lane(b, 8), std.simd.u8x32.lane(b, 9),
+        std.simd.u8x32.lane(b, 14), std.simd.u8x32.lane(b, 15), std.simd.u8x32.lane(b, 12), std.simd.u8x32.lane(b, 13),
+        std.simd.u8x32.lane(b, 18), std.simd.u8x32.lane(b, 19), std.simd.u8x32.lane(b, 16), std.simd.u8x32.lane(b, 17),
+        std.simd.u8x32.lane(b, 22), std.simd.u8x32.lane(b, 23), std.simd.u8x32.lane(b, 20), std.simd.u8x32.lane(b, 21),
+        std.simd.u8x32.lane(b, 26), std.simd.u8x32.lane(b, 27), std.simd.u8x32.lane(b, 24), std.simd.u8x32.lane(b, 25),
+        std.simd.u8x32.lane(b, 30), std.simd.u8x32.lane(b, 31), std.simd.u8x32.lane(b, 28), std.simd.u8x32.lane(b, 29),
+    ])
+    std.simd.u8x32.store(r, mut tmp, 0)
+    std.simd.u32x8.load(tmp, 0)
+}
+
+/// One independent 32-bit quarter round per lane across 8 blocks simultaneously.
+@inline(always)
+@overflow(wrap)
+priv fn cc_qr(
+    a: simd<u32, 8>, b: simd<u32, 8>, c: simd<u32, 8>, d: simd<u32, 8>,
+) -> (simd<u32, 8>, simd<u32, 8>, simd<u32, 8>, simd<u32, 8>) {
+    let a1 = a + b
+    let d1 = cc_rotl16_x8(d ^ a1)
+    let c1 = c + d1
+    let b1 = std.simd.u32x8.rotate_left(b ^ c1, 12)
+    let a2 = a1 + b1
+    let d2 = std.simd.u32x8.rotate_left(d1 ^ a2, 8)
+    let c2 = c1 + d2
+    let b2 = std.simd.u32x8.rotate_left(b1 ^ c2, 7)
+    (a2, b2, c2, d2)
+}
+
+/// Broadcasts `s` across 8 lanes with consecutive block counters `counter..=counter + 7`.
+@inline(always)
+@overflow(wrap)
+priv fn cc_batch_init(s: [u32; 16], counter: u32) -> CcBatch {
+    let counters = std.simd.u32x8.splat(counter) + std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+    CcBatch {
+        x0: std.simd.u32x8.splat(s[0]), x1: std.simd.u32x8.splat(s[1]),
+        x2: std.simd.u32x8.splat(s[2]), x3: std.simd.u32x8.splat(s[3]),
+        x4: std.simd.u32x8.splat(s[4]), x5: std.simd.u32x8.splat(s[5]),
+        x6: std.simd.u32x8.splat(s[6]), x7: std.simd.u32x8.splat(s[7]),
+        x8: std.simd.u32x8.splat(s[8]), x9: std.simd.u32x8.splat(s[9]),
+        x10: std.simd.u32x8.splat(s[10]), x11: std.simd.u32x8.splat(s[11]),
+        x12: counters, x13: std.simd.u32x8.splat(s[13]),
+        x14: std.simd.u32x8.splat(s[14]), x15: std.simd.u32x8.splat(s[15]),
+    }
+}
+
+/// Four column quarter rounds of one ChaCha20 double-round across 8 blocks.
+@inline(always)
+@overflow(wrap)
+priv fn cc_batch_col(x: CcBatch) -> CcBatch {
+    let (x0, x4, x8, x12) = cc_qr(x.x0, x.x4, x.x8, x.x12)
+    let (x1, x5, x9, x13) = cc_qr(x.x1, x.x5, x.x9, x.x13)
+    let (x2, x6, x10, x14) = cc_qr(x.x2, x.x6, x.x10, x.x14)
+    let (x3, x7, x11, x15) = cc_qr(x.x3, x.x7, x.x11, x.x15)
+    CcBatch { x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15 }
+}
+
+/// Four diagonal quarter rounds of one ChaCha20 double-round across 8 blocks.
+@inline(always)
+@overflow(wrap)
+priv fn cc_batch_diag(x: CcBatch) -> CcBatch {
+    let (x0, x5, x10, x15) = cc_qr(x.x0, x.x5, x.x10, x.x15)
+    let (x1, x6, x11, x12) = cc_qr(x.x1, x.x6, x.x11, x.x12)
+    let (x2, x7, x8, x13) = cc_qr(x.x2, x.x7, x.x8, x.x13)
+    let (x3, x4, x9, x14) = cc_qr(x.x3, x.x4, x.x9, x.x14)
+    CcBatch { x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15 }
+}
+
+/// Feed-forward addition of the initial state `b` into `x`.
+@inline(always)
+@overflow(wrap)
+priv fn cc_batch_add(x: CcBatch, b: CcBatch) -> CcBatch {
+    CcBatch {
+        x0: x.x0 + b.x0, x1: x.x1 + b.x1, x2: x.x2 + b.x2, x3: x.x3 + b.x3,
+        x4: x.x4 + b.x4, x5: x.x5 + b.x5, x6: x.x6 + b.x6, x7: x.x7 + b.x7,
+        x8: x.x8 + b.x8, x9: x.x9 + b.x9, x10: x.x10 + b.x10, x11: x.x11 + b.x11,
+        x12: x.x12 + b.x12, x13: x.x13 + b.x13, x14: x.x14 + b.x14, x15: x.x15 + b.x15,
+    }
+}
+
+/// Eight transposed 64-byte blocks starting at `counter`. Callers must verify `counter..=counter+7`
+/// does not wrap `u32`.
+@inline(always)
+@overflow(wrap)
+priv fn cc_batch_words(s: [u32; 16], counter: u32) -> CcBatch {
+    let base = cc_batch_init(s, counter)
+    let x = cc_batch_init(s, counter)
+    for _ in 0..10 {
+        x = cc_batch_diag(cc_batch_col(x))
+    }
+    cc_batch_add(x, base)
+}
+
+/// Best-effort clear of a flat `CcBatch` with opaque zero stores and masked read-back.
+@inline(always)
+priv fn cc_wipe_batch(mut x: CcBatch) {
+    let z = std.simd.u32x8.splat(0u32.black_box())
+    x.x0 = z; x.x1 = z; x.x2 = z; x.x3 = z
+    x.x4 = z; x.x5 = z; x.x6 = z; x.x7 = z
+    x.x8 = z; x.x9 = z; x.x10 = z; x.x11 = z
+    x.x12 = z; x.x13 = z; x.x14 = z; x.x15 = z
+    let seen = (x.x0 | x.x1 | x.x2 | x.x3) | (x.x4 | x.x5 | x.x6 | x.x7)
+             | (x.x8 | x.x9 | x.x10 | x.x11) | (x.x12 | x.x13 | x.x14 | x.x15)
+    let _kept = std.simd.u32x8.reduce_add(seen).black_box()
+}
+
+/// Rotates each 128-bit lane of `v` by `(c0, c1, c2, c3)` (`vpshufd` on AVX2).
+@inline(always)
+@overflow(wrap)
+priv fn cc_shuf4(v: simd<u32, 8>, c0: u64, c1: u64, c2: u64, c3: u64) -> simd<u32, 8> {
+    std.simd.u32x8.from_array([
+        std.simd.u32x8.lane(v, c0), std.simd.u32x8.lane(v, c1),
+        std.simd.u32x8.lane(v, c2), std.simd.u32x8.lane(v, c3),
+        std.simd.u32x8.lane(v, c0 + 4), std.simd.u32x8.lane(v, c1 + 4),
+        std.simd.u32x8.lane(v, c2 + 4), std.simd.u32x8.lane(v, c3 + 4),
+    ])
+}
+
+@inline
+@overflow(wrap)
+priv fn cc_dr2(r0: simd<u32, 8>, r1: simd<u32, 8>, r2: simd<u32, 8>, r3: simd<u32, 8>) -> (simd<u32, 8>, simd<u32, 8>, simd<u32, 8>, simd<u32, 8>) {
+    let (a0, a1, a2, a3) = cc_qr(r0, r1, r2, r3)
+    let (d0, d1, d2, d3) = cc_qr(a0, cc_shuf4(a1, 1, 2, 3, 0), cc_shuf4(a2, 2, 3, 0, 1), cc_shuf4(a3, 3, 0, 1, 2))
+    (d0, cc_shuf4(d1, 3, 0, 1, 2), cc_shuf4(d2, 2, 3, 0, 1), cc_shuf4(d3, 1, 2, 3, 0))
+}
+
+@inline
+priv fn cc_dup128(w0: u32, w1: u32, w2: u32, w3: u32) -> simd<u32, 8> {
+    std.simd.u32x8.from_array([w0, w1, w2, w3, w0, w1, w2, w3])
+}
+
+@inline
+priv fn cc_dup128_bytes(src: [u8], at: u64) -> simd<u32, 8> {
+    let v = std.simd.u32x4.load(src, at)
+    cc_dup128(std.simd.u32x4.lane(v, 0), std.simd.u32x4.lane(v, 1), std.simd.u32x4.lane(v, 2), std.simd.u32x4.lane(v, 3))
+}
+
+/// Computes two consecutive 64-byte ChaCha20 blocks (`counter..=counter + 1`) row-wise into `out[0..128]`.
+@overflow(wrap)
+priv fn cc_blocks2_row_kn(key: [u8; 32], nonce: [u8; 12], counter: u32, mut out: [u8]) requires out.len >= 128 {
+    let b0 = cc_dup128(CC_SIGMA0, CC_SIGMA1, CC_SIGMA2, CC_SIGMA3)
+    let b1 = cc_dup128_bytes(key, 0); let b2 = cc_dup128_bytes(key, 16)
+    let b3 = cc_dup128(counter, std.bytes.load_u32_le(nonce, 0), std.bytes.load_u32_le(nonce, 4), std.bytes.load_u32_le(nonce, 8))
+        + std.simd.u32x8.from_array([0, 0, 0, 0, 1, 0, 0, 0])
+    let r0 = b0; let r1 = b1; let r2 = b2; let r3 = b3
+    for _ in 0..10 { let (n0, n1, n2, n3) = cc_dr2(r0, r1, r2, r3); r0 = n0; r1 = n1; r2 = n2; r3 = n3 }
+    let o0 = r0 + b0; let o1 = r1 + b1; let o2 = r2 + b2; let o3 = r3 + b3
+    std.simd.u32x8.store(cc_hi128(o2, o3), mut out, 96); std.simd.u32x8.store(cc_hi128(o0, o1), mut out, 64)
+    std.simd.u32x8.store(cc_lo128(o2, o3), mut out, 32); std.simd.u32x8.store(cc_lo128(o0, o1), mut out, 0)
+    let z = std.simd.u32x8.splat(0u32.black_box())
+    b0 = z; b1 = z; b2 = z; b3 = z; r0 = z; r1 = z; r2 = z; r3 = z
+    let _k = std.simd.u32x8.reduce_add((b0 | b1 | b2 | b3) | (r0 | r1 | r2 | r3)).black_box()
+}
+
+/// Computes four consecutive 64-byte ChaCha20 blocks (`counter..=counter + 3`) as two interleaved
+/// 2-block row-SIMD streams (10 double-rounds), writing into `out[0..256]`.
+@overflow(wrap)
+priv fn cc_blocks4_row_kn(key: [u8; 32], nonce: [u8; 12], counter: u32, mut out: [u8]) requires out.len >= 256 {
+    let b0 = cc_dup128(CC_SIGMA0, CC_SIGMA1, CC_SIGMA2, CC_SIGMA3)
+    let b1 = cc_dup128_bytes(key, 0); let b2 = cc_dup128_bytes(key, 16)
+    let nb = cc_dup128(counter, std.bytes.load_u32_le(nonce, 0), std.bytes.load_u32_le(nonce, 4), std.bytes.load_u32_le(nonce, 8))
+    let b3a = nb + std.simd.u32x8.from_array([0, 0, 0, 0, 1, 0, 0, 0])
+    let b3b = nb + std.simd.u32x8.from_array([2, 0, 0, 0, 3, 0, 0, 0])
+    let r0 = b0; let r1 = b1; let r2 = b2; let r3 = b3a
+    let q0 = b0; let q1 = b1; let q2 = b2; let q3 = b3b
+    for _ in 0..10 {
+        let (nr0, nr1, nr2, nr3) = cc_dr2(r0, r1, r2, r3)
+        let (nq0, nq1, nq2, nq3) = cc_dr2(q0, q1, q2, q3)
+        r0 = nr0; r1 = nr1; r2 = nr2; r3 = nr3; q0 = nq0; q1 = nq1; q2 = nq2; q3 = nq3
+    }
+    let o0 = r0 + b0; let o1 = r1 + b1; let o2 = r2 + b2; let o3 = r3 + b3a
+    let p0 = q0 + b0; let p1 = q1 + b1; let p2 = q2 + b2; let p3 = q3 + b3b
+    std.simd.u32x8.store(cc_hi128(p2, p3), mut out, 224); std.simd.u32x8.store(cc_hi128(p0, p1), mut out, 192)
+    std.simd.u32x8.store(cc_lo128(p2, p3), mut out, 160); std.simd.u32x8.store(cc_lo128(p0, p1), mut out, 128)
+    std.simd.u32x8.store(cc_hi128(o2, o3), mut out, 96); std.simd.u32x8.store(cc_hi128(o0, o1), mut out, 64)
+    std.simd.u32x8.store(cc_lo128(o2, o3), mut out, 32); std.simd.u32x8.store(cc_lo128(o0, o1), mut out, 0)
+    let z = std.simd.u32x8.splat(0u32.black_box())
+    b0 = z; b1 = z; b2 = z; b3a = z; b3b = z; r0 = z; r1 = z; r2 = z; r3 = z; q0 = z; q1 = z; q2 = z; q3 = z
+    let _k = std.simd.u32x8.reduce_add((b0 | b1 | b2 | b3a | b3b) | (r0 | r1 | r2 | r3) | (q0 | q1 | q2 | q3)).black_box()
+}
+
+/// Two-input in-lane 32-bit unpack low (`vpunpckldq` on AVX2).
+@inline(always)
+priv fn cc_ulo32(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> {
+    std.simd.u32x8.from_array([
+        std.simd.u32x8.lane(a, 0), std.simd.u32x8.lane(b, 0),
+        std.simd.u32x8.lane(a, 1), std.simd.u32x8.lane(b, 1),
+        std.simd.u32x8.lane(a, 4), std.simd.u32x8.lane(b, 4),
+        std.simd.u32x8.lane(a, 5), std.simd.u32x8.lane(b, 5),
+    ])
+}
+
+/// Two-input in-lane 32-bit unpack high (`vpunpckhdq` on AVX2).
+@inline(always)
+priv fn cc_uhi32(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> {
+    std.simd.u32x8.from_array([
+        std.simd.u32x8.lane(a, 2), std.simd.u32x8.lane(b, 2),
+        std.simd.u32x8.lane(a, 3), std.simd.u32x8.lane(b, 3),
+        std.simd.u32x8.lane(a, 6), std.simd.u32x8.lane(b, 6),
+        std.simd.u32x8.lane(a, 7), std.simd.u32x8.lane(b, 7),
+    ])
+}
+
+/// Two-input in-lane 64-bit unpack low (`vpunpcklqdq` on AVX2).
+@inline(always)
+priv fn cc_ulo64(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> {
+    std.simd.u32x8.from_array([
+        std.simd.u32x8.lane(a, 0), std.simd.u32x8.lane(a, 1),
+        std.simd.u32x8.lane(b, 0), std.simd.u32x8.lane(b, 1),
+        std.simd.u32x8.lane(a, 4), std.simd.u32x8.lane(a, 5),
+        std.simd.u32x8.lane(b, 4), std.simd.u32x8.lane(b, 5),
+    ])
+}
+
+/// Two-input in-lane 64-bit unpack high (`vpunpckhqdq` on AVX2).
+@inline(always)
+priv fn cc_uhi64(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> {
+    std.simd.u32x8.from_array([
+        std.simd.u32x8.lane(a, 2), std.simd.u32x8.lane(a, 3),
+        std.simd.u32x8.lane(b, 2), std.simd.u32x8.lane(b, 3),
+        std.simd.u32x8.lane(a, 6), std.simd.u32x8.lane(a, 7),
+        std.simd.u32x8.lane(b, 6), std.simd.u32x8.lane(b, 7),
+    ])
+}
+
+/// Low 128-bit halves of `a` and `b` concatenated (`vinserti128` / `vperm2i128 0x20`).
+@inline(always)
+priv fn cc_lo128(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> {
+    std.simd.u32x8.from_array([
+        std.simd.u32x8.lane(a, 0), std.simd.u32x8.lane(a, 1),
+        std.simd.u32x8.lane(a, 2), std.simd.u32x8.lane(a, 3),
+        std.simd.u32x8.lane(b, 0), std.simd.u32x8.lane(b, 1),
+        std.simd.u32x8.lane(b, 2), std.simd.u32x8.lane(b, 3),
+    ])
+}
+
+/// High 128-bit halves of `a` and `b` concatenated (`vperm2i128 0x31`).
+@inline(always)
+priv fn cc_hi128(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> {
+    std.simd.u32x8.from_array([
+        std.simd.u32x8.lane(a, 4), std.simd.u32x8.lane(a, 5),
+        std.simd.u32x8.lane(a, 6), std.simd.u32x8.lane(a, 7),
+        std.simd.u32x8.lane(b, 4), std.simd.u32x8.lane(b, 5),
+        std.simd.u32x8.lane(b, 6), std.simd.u32x8.lane(b, 7),
+    ])
+}
+
+/// Transposes an 8×8 `u32` matrix (eight 32-byte half-blocks) via 24 two-input shuffles.
+/// Forced inline so the eight transposed vectors stay in registers instead of spilling.
+@inline(always)
+@overflow(wrap)
+priv fn cc_transpose8(
+    r0: simd<u32, 8>, r1: simd<u32, 8>, r2: simd<u32, 8>, r3: simd<u32, 8>,
+    r4: simd<u32, 8>, r5: simd<u32, 8>, r6: simd<u32, 8>, r7: simd<u32, 8>,
+) -> [simd<u32, 8>; 8] {
+    let t0 = cc_ulo32(r0, r1); let t1 = cc_uhi32(r0, r1)
+    let t2 = cc_ulo32(r2, r3); let t3 = cc_uhi32(r2, r3)
+    let t4 = cc_ulo32(r4, r5); let t5 = cc_uhi32(r4, r5)
+    let t6 = cc_ulo32(r6, r7); let t7 = cc_uhi32(r6, r7)
+    let u0 = cc_ulo64(t0, t2); let u1 = cc_uhi64(t0, t2)
+    let u2 = cc_ulo64(t1, t3); let u3 = cc_uhi64(t1, t3)
+    let u4 = cc_ulo64(t4, t6); let u5 = cc_uhi64(t4, t6)
+    let u6 = cc_ulo64(t5, t7); let u7 = cc_uhi64(t5, t7)
+    [
+        cc_lo128(u0, u4), cc_lo128(u1, u5), cc_lo128(u2, u6), cc_lo128(u3, u7),
+        cc_hi128(u0, u4), cc_hi128(u1, u5), cc_hi128(u2, u6), cc_hi128(u3, u7),
+    ]
+}
+
+/// Transposes an 8×8 `u32` matrix and XORs row `b` against `src[src_off + 64 * b .. + 32]` into
+/// `dst[dst_off + 64 * b .. + 32]`, highest offset first so LLVM collapses bounds checks.
+@inline(always)
+@overflow(wrap)
+priv fn cc_transpose_xor8(
+    r0: simd<u32, 8>, r1: simd<u32, 8>, r2: simd<u32, 8>, r3: simd<u32, 8>,
+    r4: simd<u32, 8>, r5: simd<u32, 8>, r6: simd<u32, 8>, r7: simd<u32, 8>,
+    src: [u8], src_off: u64, mut dst: [u8], dst_off: u64,
+) requires src_off <= src.len && src.len - src_off >= 480 && dst_off <= dst.len && dst.len - dst_off >= 480 {
+    let o = cc_transpose8(r0, r1, r2, r3, r4, r5, r6, r7)
+    std.simd.u32x8.store(std.simd.u32x8.load(src, src_off + 448) ^ o[7], mut dst, dst_off + 448)
+    std.simd.u32x8.store(std.simd.u32x8.load(src, src_off + 384) ^ o[6], mut dst, dst_off + 384)
+    std.simd.u32x8.store(std.simd.u32x8.load(src, src_off + 320) ^ o[5], mut dst, dst_off + 320)
+    std.simd.u32x8.store(std.simd.u32x8.load(src, src_off + 256) ^ o[4], mut dst, dst_off + 256)
+    std.simd.u32x8.store(std.simd.u32x8.load(src, src_off + 192) ^ o[3], mut dst, dst_off + 192)
+    std.simd.u32x8.store(std.simd.u32x8.load(src, src_off + 128) ^ o[2], mut dst, dst_off + 128)
+    std.simd.u32x8.store(std.simd.u32x8.load(src, src_off + 64) ^ o[1], mut dst, dst_off + 64)
+    std.simd.u32x8.store(std.simd.u32x8.load(src, src_off) ^ o[0], mut dst, dst_off)
+}
+
+/// Transposes an 8×8 `u32` matrix and stores row `b` at `blk[dst_off + 64 * b .. + 32]`.
+@inline(always)
+@overflow(wrap)
+priv fn cc_transpose_store8(
+    r0: simd<u32, 8>, r1: simd<u32, 8>, r2: simd<u32, 8>, r3: simd<u32, 8>,
+    r4: simd<u32, 8>, r5: simd<u32, 8>, r6: simd<u32, 8>, r7: simd<u32, 8>,
+    mut blk: [u8; 512], dst_off: u64,
+) requires dst_off <= 32 {
+    let o = cc_transpose8(r0, r1, r2, r3, r4, r5, r6, r7)
+    std.simd.u32x8.store(o[7], mut blk, dst_off + 448)
+    std.simd.u32x8.store(o[6], mut blk, dst_off + 384)
+    std.simd.u32x8.store(o[5], mut blk, dst_off + 320)
+    std.simd.u32x8.store(o[4], mut blk, dst_off + 256)
+    std.simd.u32x8.store(o[3], mut blk, dst_off + 192)
+    std.simd.u32x8.store(o[2], mut blk, dst_off + 128)
+    std.simd.u32x8.store(o[1], mut blk, dst_off + 64)
+    std.simd.u32x8.store(o[0], mut blk, dst_off)
+}
+
+/// Transposes an 8×8 `u32` matrix, XORs rows `1..=7` against `src` into `dst` (7 blocks = 448 B
+/// stride 64), and returns row 0 (used to extract the 32-byte Poly1305 one-time key).
+@inline(always)
+@overflow(wrap)
+priv fn cc_transpose_skip0_xor7(
+    r0: simd<u32, 8>, r1: simd<u32, 8>, r2: simd<u32, 8>, r3: simd<u32, 8>,
+    r4: simd<u32, 8>, r5: simd<u32, 8>, r6: simd<u32, 8>, r7: simd<u32, 8>,
+    src: [u8], src_off: u64, mut dst: [u8], dst_off: u64,
+) -> simd<u32, 8>
+    requires src_off <= src.len && src.len - src_off >= 416 && dst_off <= dst.len && dst.len - dst_off >= 416 {
+    let o = cc_transpose8(r0, r1, r2, r3, r4, r5, r6, r7)
+    std.simd.u32x8.store(std.simd.u32x8.load(src, src_off + 384) ^ o[7], mut dst, dst_off + 384)
+    std.simd.u32x8.store(std.simd.u32x8.load(src, src_off + 320) ^ o[6], mut dst, dst_off + 320)
+    std.simd.u32x8.store(std.simd.u32x8.load(src, src_off + 256) ^ o[5], mut dst, dst_off + 256)
+    std.simd.u32x8.store(std.simd.u32x8.load(src, src_off + 192) ^ o[4], mut dst, dst_off + 192)
+    std.simd.u32x8.store(std.simd.u32x8.load(src, src_off + 128) ^ o[3], mut dst, dst_off + 128)
+    std.simd.u32x8.store(std.simd.u32x8.load(src, src_off + 64) ^ o[2], mut dst, dst_off + 64)
+    std.simd.u32x8.store(std.simd.u32x8.load(src, src_off) ^ o[1], mut dst, dst_off)
+    o[0]
+}
+
+/// XORs 512 bytes starting at `src[src_off..]` with the 8 transposed blocks in `x` into
+/// `dst[dst_off..]`. Forced inline so the 16 SIMD vectors stay in registers instead of spilling.
+@inline(always)
+priv fn cc_batch_xor_512(x: CcBatch, src: [u8], src_off: u64, mut dst: [u8], dst_off: u64)
+    requires src_off <= src.len && src.len - src_off >= 512 && dst_off <= dst.len && dst.len - dst_off >= 512 {
+    cc_transpose_xor8(x.x0, x.x1, x.x2, x.x3, x.x4, x.x5, x.x6, x.x7, src, src_off, mut dst, dst_off)
+    cc_transpose_xor8(x.x8, x.x9, x.x10, x.x11, x.x12, x.x13, x.x14, x.x15, src, src_off + 32, mut dst, dst_off + 32)
+}
+
+/// Stores the 8 transposed keystream blocks (512 bytes) from `x` in block order into `blk`.
+@inline(always)
+priv fn cc_batch_store_ks(x: CcBatch, mut blk: [u8; 512]) {
+    cc_transpose_store8(x.x0, x.x1, x.x2, x.x3, x.x4, x.x5, x.x6, x.x7, mut blk, 0)
+    cc_transpose_store8(x.x8, x.x9, x.x10, x.x11, x.x12, x.x13, x.x14, x.x15, mut blk, 32)
+}
+
+/// Batch 0 (`0..7`): writes the 32-byte Poly1305 one-time key from block 0 into `pk` and XORs
+/// blocks `1..=7` (448 bytes) with `src[0..448]` into `dst[0..448]`.
+@inline(always)
+@overflow(wrap)
+priv fn cc_batch0_pk_xor_448(s: [u32; 16], src: [u8], mut pk: [u8; 32], mut dst: [u8])
+    requires src.len >= 448 && dst.len >= 448 {
+    let x = cc_batch_words(s, 0)
+    let b0_lo = cc_transpose_skip0_xor7(x.x0, x.x1, x.x2, x.x3, x.x4, x.x5, x.x6, x.x7, src, 0, mut dst, 0)
+    std.simd.u32x8.store(b0_lo, mut pk, 0)
+    let _ = cc_transpose_skip0_xor7(x.x8, x.x9, x.x10, x.x11, x.x12, x.x13, x.x14, x.x15, src, 32, mut dst, 32)
+    // Inline opaque wipe: functions containing `black_box` are not cross-CGU-inlined without LTO,
+    // which would spill the 512-byte batch to the stack and emit an out-of-line call.
+    let wz = std.simd.u32x8.splat(0u32.black_box())
+    x.x0 = wz; x.x1 = wz; x.x2 = wz; x.x3 = wz
+    x.x4 = wz; x.x5 = wz; x.x6 = wz; x.x7 = wz
+    x.x8 = wz; x.x9 = wz; x.x10 = wz; x.x11 = wz
+    x.x12 = wz; x.x13 = wz; x.x14 = wz; x.x15 = wz
+    let _wk = std.simd.u32x8.reduce_add(
+        (x.x0 | x.x1 | x.x2 | x.x3) | (x.x4 | x.x5 | x.x6 | x.x7)
+        | (x.x8 | x.x9 | x.x10 | x.x11) | (x.x12 | x.x13 | x.x14 | x.x15),
+    ).black_box()
+}
+
+/// Single-batch keystream helper for 129..=447-byte AEAD inputs (blocks `0..7`).
+@inline(always)
+@overflow(wrap)
+priv fn cc_batch0_store_ks(s: [u32; 16], mut blk: [u8; 512]) {
+    let x = cc_batch_words(s, 0)
+    cc_batch_store_ks(x, mut blk)
+    let wz = std.simd.u32x8.splat(0u32.black_box())
+    x.x0 = wz; x.x1 = wz; x.x2 = wz; x.x3 = wz
+    x.x4 = wz; x.x5 = wz; x.x6 = wz; x.x7 = wz
+    x.x8 = wz; x.x9 = wz; x.x10 = wz; x.x11 = wz
+    x.x12 = wz; x.x13 = wz; x.x14 = wz; x.x15 = wz
+    let _wk = std.simd.u32x8.reduce_add(
+        (x.x0 | x.x1 | x.x2 | x.x3) | (x.x4 | x.x5 | x.x6 | x.x7)
+        | (x.x8 | x.x9 | x.x10 | x.x11) | (x.x12 | x.x13 | x.x14 | x.x15),
+    ).black_box()
+}
+
+/// XORs `src` with `ks` into `dst` (all exact length `src.len`, disjoint by aliasing rules).
+/// Hoists the overlapping final 32-byte vector when `src.len >= 32` to skip a byte tail loop.
+@inline(always)
+@overflow(wrap)
+priv fn cc_xor_exact(src: [u8], ks: [u8], mut dst: [u8])
+    requires ks.len == src.len && dst.len == src.len {
+    let n = src.len
+    if n >= 32 {
+        let stop = n - 32
+        let tail_v = std.simd.u8x32.load(src, stop) ^ std.simd.u8x32.load(ks, stop)
+        std.simd.u8x32.store(tail_v, mut dst, stop)
+        let i: u64 = 0
+        while i < stop {
+            std.simd.u8x32.store(std.simd.u8x32.load(src, i) ^ std.simd.u8x32.load(ks, i), mut dst, i)
+            i += 32
+        }
+        return
+    }
+    if n >= 16 {
+        let stop = n - 16
+        std.simd.u8x16.store(std.simd.u8x16.load(src, stop) ^ std.simd.u8x16.load(ks, stop), mut dst, stop)
+        std.simd.u8x16.store(std.simd.u8x16.load(src, 0) ^ std.simd.u8x16.load(ks, 0), mut dst, 0)
+        return
+    }
+    if n >= 8 {
+        let stop = n - 8
+        std.bytes.store_u64_le_slice(mut dst, stop, std.bytes.load_u64_le(src, stop) ^ std.bytes.load_u64_le(ks, stop))
+        std.bytes.store_u64_le_slice(mut dst, 0, std.bytes.load_u64_le(src, 0) ^ std.bytes.load_u64_le(ks, 0))
+        return
+    }
+    let i: u64 = 0
+    if n >= 4 { std.bytes.store_u32_le_slice(mut dst, 0, std.bytes.load_u32_le(src, 0) ^ std.bytes.load_u32_le(ks, 0)); i = 4 }
+    while i < n {
+        dst[i] = src[i] ^ ks[i]
+        i += 1
+    }
+}
+
+/// Whether a trailing `tail_len < 512` byte remainder after `bulk` bytes qualifies for a padded
+/// 8-block SIMD pass without wrapping the 32-bit block counter.
+@inline(always)
+@overflow(wrap)
+priv fn cc_use_simd_tail(counter: u32, bulk: u64, tail_len: u64) -> bool {
+    tail_len >= CC_SIMD_TAIL_MIN && counter + (bulk >> 6).to_u32() <= CC_BATCH_MAX_CTR
+}
+
+/// Processes every full 512-byte batch of `src[src_off..]` plus a padded 8-block SIMD pass when
+/// the remaining tail is at least [[CC_SIMD_TAIL_MIN]] bytes and all 8 lane counters fit without
+/// wrapping. Runs one loop over `cc_batch_words` to keep code size and register pressure tight.
+/// Returns `(consumed, ks_off)`, preserving the unused tail of the final 64-byte keystream block
+/// in `ks` when `consumed` ends mid-block so a following span continues seamlessly.
+@overflow(wrap)
+priv fn cc_batches_at(
+    s: [u32; 16],
+    counter: u32,
+    src: [u8],
+    src_off: u64,
+    mut ks: [u8; 64],
+    mut dst: std.bytes.SpareWriter,
+) -> (u64, u64) requires src_off <= src.len {
+    let blk: [u8; 512] = [0; 512]
+    let rem = src.len - src_off
+    let bulk = rem - (rem & 511)
+    let tail_len = rem - bulk
+    let batches = bulk >> 9
+    let do_tail = cc_use_simd_tail(counter, bulk, tail_len)
+    let total = batches + (if do_tail { 1 } else { 0 })
+    let ko: u64 = 64
+    for i in 0..total {
+        let x = cc_batch_words(s, counter + (8 * i).to_u32())
+        let s_base = src_off + 512 * i
+        if i < batches {
+            cc_batch_xor_512(x, src, s_base, mut blk, 0)
+            dst.push_bytes(blk)
+        } else {
+            cc_batch_store_ks(x, mut blk)
+            dst.push_xor(src[s_base..src.len], blk[0..tail_len])
+            let part = tail_len & 63
+            if part != 0 {
+                let last_blk = tail_len - part
+                std.simd.u8x32.store(std.simd.u8x32.load(blk, last_blk), mut ks, 0)
+                std.simd.u8x32.store(std.simd.u8x32.load(blk, last_blk + 32), mut ks, 32)
+                ko = part
+            }
+        }
+        if i + 1 == total { cc_wipe_batch(mut x) }
+    }
+    std.mem.volatile_zero(mut blk)
+    let done: u64 = if do_tail { rem } else { bulk }
+    (done, ko)
+}
+
+/// The ChaCha20 block function (RFC 8439 §2.3): the 64 keystream bytes of block `counter`.
+pub fn chacha20_block(key: [u8; 32], counter: u32, nonce: [u8; 12], mut out: [u8]) requires out.len == 64 {
+    cc_block1_row_kn(key, nonce, counter, mut out)
+}
+
+/// Whether encrypting `total_len` bytes starting at `counter` fits within the 32-bit block
+/// counter without carrying into the nonce (RFC 8439 §2.3).
+@inline
+priv fn cc_blocks_fit(counter: u32, total_len: u64) -> bool {
+    let blocks: u64 = (total_len >> 6) + (if (total_len & 63) != 0 { 1 } else { 0 })
+    counter.to_u64() + blocks <= (1u64 << 32)
+}
+
+priv fn cc_xor_span_step(
+    s: [u32; 16],
+    counter: u32,
+    mut w: [u32; 16],
+    mut ks: [u8; 64],
+    ks_off: u64,
+    pos: u64,
+    src: [u8],
+    mut dst: std.bytes.SpareWriter,
+) -> (u64, u64) {
+    if src.len == 0 { return (ks_off, pos) }
+    let ko = ks_off
+    let p = pos
+    let at: u64 = 0
+    if ko < 64 {
+        let take = std.num.min<u64>(64 - ko, src.len)
+        dst.push_xor(src[0..take], ks[ko..ko + take])
+        ko += take
+        p += take
+        at = take
+    }
+    if at < src.len {
+        let rem = src.len - at
+        let blk_ctr = counter.wrapping_add((p >> 6).to_u32())
+        if rem >= CC_SIMD_TAIL_MIN && blk_ctr <= CC_BATCH_MAX_CTR {
+            let (done, next_ko) = cc_batches_at(s, blk_ctr, src, at, mut ks, mut dst)
+            at += done
+            p += done
+            ko = next_ko
+        }
+        while src.len - at >= 64 {
+            cc_block_words(s, counter.wrapping_add((p >> 6).to_u32()), mut w)
+            for j in 0..8 {
+                let kw: u64 = w[j * 2].to_u64() | (w[j * 2 + 1].to_u64() << 32)
+                let off: u64 = j * 8
+                std.bytes.store_u64_le_slice(mut ks, off, std.bytes.load_u64_le(src, at + off) ^ kw)
+            }
+            dst.push_bytes(ks)
+            at += 64
+            p += 64
+        }
+        if at < src.len {
+            let tail = src.len - at
+            cc_block_words(s, counter.wrapping_add((p >> 6).to_u32()), mut w)
+            for j in 0..16 {
+                std.bytes.store_u32_le_slice(mut ks, j * 4, w[j])
+            }
+            dst.push_xor(src[at..src.len], ks[0..tail])
+            ko = tail
+            p += tail
+        }
+    }
+    (ko, p)
+}
+
+/// `chacha20_xor` across up to three logical plaintext spans `(s0, s1, s2)` directly into `out`
+/// with zero intermediate plaintext staging buffer, preserving 8-block SIMD batching even when
+/// `s0` ends mid-64-byte block.
+priv fn cc_xor_spans(s: [u32; 16], counter: u32, s0: [u8], s1: [u8], s2: [u8], mut out: std.bytes.Bytes) fails { AeadSealError } {
+    let max_bytes: u64 = 64u64 << 32
+    if !aead_spans_fit(s0.len, s1.len, s2.len, max_bytes) { fail .InputTooLong }
+    let total_len: u64 = s0.len + s1.len + s2.len
+    if total_len == 0 { return }
+    if !cc_blocks_fit(counter, total_len) { fail .InputTooLong }
+    let w: [u32; 16] = [0; 16]
+    let ks: [u8; 64] = [0; 64]
+    let _ = out.write_spare(total_len, |mut dst: std.bytes.SpareWriter| -> () {
+        let (ko0, p0) = cc_xor_span_step(s, counter, mut w, mut ks, 64, 0, s0, mut dst)
+        let (ko1, p1) = cc_xor_span_step(s, counter, mut w, mut ks, ko0, p0, s1, mut dst)
+        let (_ko2, _p2) = cc_xor_span_step(s, counter, mut w, mut ks, ko1, p1, s2, mut dst)
+    })
+    std.mem.volatile_zero_slice(mut w)
+    std.mem.volatile_zero(mut ks)
+}
+
+/// Zero-heap-allocation SIMD core for [[cc_xor_slice]]: writes full 512-byte batches directly into
+/// `out`, plus a padded 8-block stack-keystream pass for a remaining tail of at least
+/// [[CC_SIMD_TAIL_MIN]] bytes when all 8 lane counters fit without wrapping. Returns bytes written.
+@overflow(wrap)
+priv fn cc_xor_slice_simd(s: [u32; 16], counter: u32, data: [u8], mut out: [u8]) -> u64
+    requires out.len >= data.len {
+    let bulk = data.len - (data.len & 511)
+    let tail_len = data.len - bulk
+    let batches = bulk >> 9
+    let do_tail = cc_use_simd_tail(counter, bulk, tail_len)
+    let total = batches + (if do_tail { 1 } else { 0 })
+    for bi in 0..total {
+        let x = cc_batch_words(s, counter + (8 * bi).to_u32())
+        let at = 512 * bi
+        if bi < batches {
+            cc_batch_xor_512(x, data[at..at + 512], 0, mut out[at..at + 512], 0)
+        } else {
+            let blk: [u8; 512] = [0; 512]
+            cc_batch_store_ks(x, mut blk)
+            cc_xor_exact(data[at..at + tail_len], blk[0..tail_len], mut out[at..at + tail_len])
+            std.mem.volatile_zero(mut blk)
+        }
+        if bi + 1 == total { cc_wipe_batch(mut x) }
+    }
+    if do_tail { data.len } else { bulk }
+}
+
+/// `chacha20_xor` into a caller-provided slice with zero heap allocation: XORs `data` with the
+/// keystream starting at block `counter` into `out[0..data.len]`, using the same 8-block SIMD
+/// batching and padded tail pass as [[cc_xor_spans]], and the scalar block function for short
+/// inputs (`< 193` bytes) or tails at the end of the 32-bit counter range. Fails
+/// [[AeadSealError.InputTooLong]] when `data` would carry past the 32-bit block counter, leaving
+/// `out` untouched.
+priv fn cc_xor_slice(key: [u8; 32], nonce: [u8; 12], counter: u32, data: [u8], mut out: [u8]) fails { AeadSealError } requires out.len >= data.len {
+    let max_bytes: u64 = 64u64 << 32
+    if !aead_spans_fit(data.len, 0, 0, max_bytes) { fail .InputTooLong }
+    if data.len == 0 { return }
+    if !cc_blocks_fit(counter, data.len) { fail .InputTooLong }
+    let at: u64 = 0
+    if data.len >= CC_SIMD_TAIL_MIN && counter <= CC_BATCH_MAX_CTR {
+        let s: [u32; 16] = [0; 16]
+        cc_state(key, nonce, mut s)
+        at = cc_xor_slice_simd(s, counter, data, mut out)
+        std.mem.volatile_zero_slice(mut s)
+    }
+    if at < data.len {
+        let ctr = counter.wrapping_add((at >> 6).to_u32())
+        let rem = data.len - at
+        if rem > 128 && rem <= 192 && ctr <= 0xffff_fffcu32 {
+            let ks4: [u8; 256] = [0; 256]
+            cc_blocks4_row_kn(key, nonce, ctr, mut ks4)
+            cc_xor_exact(data[at..data.len], ks4[0..rem], mut out[at..data.len])
+            std.mem.volatile_zero(mut ks4)
+            return
+        }
+        let ks: [u8; 128] = [0; 128]
+        while data.len - at > 64 {
+            let take = std.num.min<u64>(128, data.len - at)
+            cc_blocks2_row_kn(key, nonce, ctr, mut ks)
+            cc_xor_exact(data[at..at + take], ks[0..take], mut out[at..at + take])
+            at += take; ctr = ctr.wrapping_add(2)
+        }
+        if at < data.len {
+            cc_block1_row_kn(key, nonce, ctr, mut ks[0..64])
+            cc_xor_exact(data[at..data.len], ks[0..data.len - at], mut out[at..data.len])
+        }
+        std.mem.volatile_zero(mut ks)
+    }
+}
+
+/// Appends `data` (65..=192 B) XORed with the keystream at `counter` using 4- or 2-block
+/// row-SIMD directly from `(key, nonce)` without building a scalar `[u32; 16]` state.
+/// Leaving `1..=64` B on the scalar path avoids 1-block `simd<u32, 4>` rotate-latency regression on `arm64`.
+priv fn cc_xor_short(key: [u8; 32], nonce: [u8; 12], counter: u32, data: [u8], mut out: std.bytes.Bytes)
+    requires data.len > 64 && data.len < CC_SIMD_TAIL_MIN && cc_blocks_fit(counter, data.len) {
+    let _ = out.write_spare(data.len, |mut dst: std.bytes.SpareWriter| -> () {
+        if data.len > 128 && counter <= 0xffff_fffcu32 {
+            let ks4: [u8; 256] = [0; 256]
+            cc_blocks4_row_kn(key, nonce, counter, mut ks4)
+            dst.push_xor(data, ks4[0..data.len])
+            std.mem.volatile_zero(mut ks4)
+        } else {
+            let ks: [u8; 128] = [0; 128]
+            let take: u64 = std.num.min<u64>(128, data.len)
+            cc_blocks2_row_kn(key, nonce, counter, mut ks)
+            dst.push_xor(data[0..take], ks[0..take])
+            if data.len > 128 {
+                cc_block1_row_kn(key, nonce, counter.wrapping_add(2), mut ks[0..64])
+                dst.push_xor(data[128..data.len], ks[0..data.len - 128])
+            }
+            std.mem.volatile_zero(mut ks)
+        }
+    })
+}
+
+/// ChaCha20 encryption (RFC 8439 §2.4): appends `data` XOR the keystream starting at block
+/// `counter`. Its own inverse. Fails [[AeadError.InvalidNonceLength]] when `nonce.len != 12` or
+/// [[AeadError.InputTooLong]] when `data` would overflow the 32-bit block counter past
+/// `2^32 - 1`, leaving `out` untouched.
+pub fn chacha20_xor(key: [u8; 32], counter: u32, nonce: [u8], data: [u8], mut out: std.bytes.Bytes) fails { AeadError } {
+    let n12 = aead_nonce_from_slice(nonce)?
+    if !cc_blocks_fit(counter, data.len) { fail AeadError.InputTooLong }
+    if data.len > 64 && data.len < CC_SIMD_TAIL_MIN {
+        cc_xor_short(key, n12, counter, data, mut out)
+        return
+    }
+    let s: [u32; 16] = [0; 16]
+    defer std.mem.volatile_zero_slice(mut s)
+    cc_state(key, n12, mut s)
+    try { cc_xor_spans(s, counter, data, "", "", mut out)? } catch { AeadSealError.InputTooLong => fail .InputTooLong }
+}
+
+/// ChaCha20 encryption into a caller-provided buffer with zero heap allocation (RFC 8439 §2.4):
+/// writes `data` XOR the keystream starting at block `counter` into `out`, its own inverse.
+/// Fails [[AeadSealError.InputTooLong]] when `data` would overflow the 32-bit block counter past
+/// `2^32 - 1`, leaving `out` untouched.
+pub fn chacha20_xor_into(
+    key: [u8; 32],
+    counter: u32,
+    nonce: [u8; 12],
+    data: [u8],
+    mut out: [u8],
+) fails { AeadSealError } requires out.len == data.len {
+    cc_xor_slice(key, nonce, counter, data, mut out)?
+}
+
+/// RFC 8439 §2.5: r = r0 + B*r1 with B = 2^64. Clamping leaves both halves
+/// below 2^60 and r1 divisible by four. Since 4*B² = 5 mod p, the third word
+/// stores r1*B² mod p = 5*(r1/4), below 2^61.
+@inline(always)
+@overflow(wrap)
+priv fn cc_poly_init_raw(key: [u8]) -> (u64, u64, u64) requires key.len >= 16 {
+    let r0 = std.bytes.load_u64_le(key, 0) & 0x0ffffffc0fffffff
+    let r1 = std.bytes.load_u64_le(key, 8) & 0x0ffffffc0ffffffc
+    (r0, r1, r1 + (r1 >> 2))
+}
+
+@inline
+@overflow(wrap)
+priv fn cc_poly_init(key: [u8; 32], mut r: [u64; 3]) {
+    let (r0, r1, s1) = cc_poly_init_raw(key)
+    r[0] = r0; r[1] = r1; r[2] = s1
+}
+
+/// Horner step `h = (h + block) * r mod (2^130 - 5)` over scalar GPR limbs. At both ends `h2 <= 4`.
+/// The block with its leading one is below `2*B²`, so `z <= 6`. `m0 + m1 < 2^126`, `m2 + m3 < 2^125`,
+/// `t1 + z * s1 < 2^64`, and `d2 < 2^63`, so only four `mul_wide` and two `u64` multiplies run and
+/// every carry folds into `add`/`adc` via [[ct_add_carry_u64]].
+@inline(always)
+@overflow(wrap)
+priv fn cc_poly_step_raw(
+    r0: u64, r1: u64, s1: u64,
+    h0: u64, h1: u64, h2: u64,
+    lo: u64, hi: u64, top: u64,
+) -> (u64, u64, u64) {
+    let (x, c0) = ct_add_carry_u64(h0, lo, 0)
+    let (y, c1) = ct_add_carry_u64(h1, hi, c0)
+    let (z, _) = ct_add_carry_u64(h2, top, c1)
+
+    let m0 = x.mul_wide(r0)
+    let m1 = y.mul_wide(s1)
+    let (d0, cl) = ct_add_carry_u64(m0.lo, m1.lo, 0)
+    let (t1, _) = ct_add_carry_u64(m0.hi, m1.hi, cl)
+
+    let m2 = x.mul_wide(r1)
+    let m3 = y.mul_wide(r0)
+    let (d1a, ch) = ct_add_carry_u64(m2.lo, m3.lo, 0)
+    let (t2, _) = ct_add_carry_u64(m2.hi, m3.hi, ch)
+
+    let (d1, cd) = ct_add_carry_u64(d1a, t1 + z * s1, 0)
+    let (d2, _) = ct_add_carry_u64(t2, z * r0, cd)
+
+    let fold = (d2 >> 2) * 5
+    let (nh0, f0) = ct_add_carry_u64(d0, fold, 0)
+    let (nh1, f1) = ct_add_carry_u64(d1, 0, f0)
+    (nh0, nh1, (d2 & 3) + f1)
+}
+
+@inline
+@overflow(wrap)
+priv fn cc_poly_step(r: [u64; 3], mut h: [u64; 3], lo: u64, hi: u64, top: u64) {
+    let (nh0, nh1, nh2) = cc_poly_step_raw(r[0], r[1], r[2], h[0], h[1], h[2], lo, hi, top)
+    h[0] = nh0; h[1] = nh1; h[2] = nh2
+}
+
+/// Computes 8 transposed ChaCha20 blocks starting at `counter` while feeding `mac_slice`
+/// (`448` bytes when `!full32`, `512` bytes when `full32`) into `(h0, h1, h2)`. Interleaves
+/// three 16-byte Poly1305 blocks into each of the first 9 double-rounds (432 B), then runs the
+/// remaining 1 block (448 B) or 5 blocks (512 B) across round 9 and feed-forward. `full32` is
+/// derived solely from the public batch index (`i > 0`).
+@inline(always)
+@overflow(wrap)
+priv fn cc_batch_words_mac(
+    s: [u32; 16],
+    counter: u32,
+    r0: u64, r1: u64, s1: u64,
+    h0_in: u64, h1_in: u64, h2_in: u64,
+    mac_slice: [u8],
+    full32: bool,
+) -> (CcBatch, u64, u64, u64) requires mac_slice.len >= (if full32 { 512 } else { 448 }) {
+    let _hi = std.bytes.load_u64_le(mac_slice, if full32 { 504 } else { 440 })
+    let base = cc_batch_init(s, counter)
+    let x = cc_batch_init(s, counter)
+    let h0 = h0_in; let h1 = h1_in; let h2 = h2_in
+    let at: u64 = 0
+    for _ in 0..9 {
+        x = cc_batch_col(x)
+        let w0 = std.bytes.load_u64_le(mac_slice, at)
+        let w1 = std.bytes.load_u64_le(mac_slice, at + 8)
+        let (a0, a1, a2) = cc_poly_step_raw(r0, r1, s1, h0, h1, h2, w0, w1, 1)
+        let w2 = std.bytes.load_u64_le(mac_slice, at + 16)
+        let w3 = std.bytes.load_u64_le(mac_slice, at + 24)
+        let (b0, b1, b2) = cc_poly_step_raw(r0, r1, s1, a0, a1, a2, w2, w3, 1)
+        x = cc_batch_diag(x)
+        let w4 = std.bytes.load_u64_le(mac_slice, at + 32)
+        let w5 = std.bytes.load_u64_le(mac_slice, at + 40)
+        let (c0, c1, c2) = cc_poly_step_raw(r0, r1, s1, b0, b1, b2, w4, w5, 1)
+        h0 = c0; h1 = c1; h2 = c2
+        at += 48
+    }
+    x = cc_batch_col(x)
+    let t0_hi = std.bytes.load_u64_le(mac_slice, 440)
+    let t0_lo = std.bytes.load_u64_le(mac_slice, 432)
+    let (d0, d1, d2) = cc_poly_step_raw(r0, r1, s1, h0, h1, h2, t0_lo, t0_hi, 1)
+    h0 = d0; h1 = d1; h2 = d2
+    if full32 {
+        let u0 = std.bytes.load_u64_le(mac_slice, 448)
+        let u1 = std.bytes.load_u64_le(mac_slice, 456)
+        let (e0, e1, e2) = cc_poly_step_raw(r0, r1, s1, h0, h1, h2, u0, u1, 1)
+        x = cc_batch_diag(x)
+        let u2 = std.bytes.load_u64_le(mac_slice, 464)
+        let u3 = std.bytes.load_u64_le(mac_slice, 472)
+        let (f0, f1, f2) = cc_poly_step_raw(r0, r1, s1, e0, e1, e2, u2, u3, 1)
+        let u4 = std.bytes.load_u64_le(mac_slice, 480)
+        let u5 = std.bytes.load_u64_le(mac_slice, 488)
+        let (g0, g1, g2) = cc_poly_step_raw(r0, r1, s1, f0, f1, f2, u4, u5, 1)
+        let u6 = std.bytes.load_u64_le(mac_slice, 496)
+        let u7 = std.bytes.load_u64_le(mac_slice, 504)
+        let (k0, k1, k2) = cc_poly_step_raw(r0, r1, s1, g0, g1, g2, u6, u7, 1)
+        h0 = k0; h1 = k1; h2 = k2
+    } else {
+        x = cc_batch_diag(x)
+    }
+    (cc_batch_add(x, base), h0, h1, h2)
+}
+
+/// Multiplies `a` by clamped `r` and folds once more so the top limb is strictly `<= 3`:
+/// `k2 <= 4`, so either `k2 <= 3` (fold is `0`, `u2 = k2`) or `k2 == 4` (`k2 & 3 == 0`, `u2 <= 1`).
+@inline
+@overflow(wrap)
+priv fn cc_poly_mul_r_strict(r0: u64, r1: u64, s1: u64, a0: u64, a1: u64, a2: u64) -> (u64, u64, u64) {
+    let (k0, k1, k2) = cc_poly_step_raw(r0, r1, s1, a0, a1, a2, 0, 0, 0)
+    let (u0, c0) = ct_add_carry_u64(k0, (k2 >> 2) * 5, 0)
+    let (u1, c1) = ct_add_carry_u64(k1, 0, c0)
+    (u0, u1, (k2 & 3) + c1)
+}
+
+@inline
+@overflow(wrap)
+priv fn cc_poly_unpack26(
+    lo: simd<u64, 4>, hi: simd<u64, 4>, top_shifted: simd<u64, 4>,
+) -> (simd<u64, 4>, simd<u64, 4>, simd<u64, 4>, simd<u64, 4>, simd<u64, 4>) {
+    let m26 = cc_u64x4_splat(0x3ffffffu64)
+    (lo & m26, (lo >> 26u64) & m26, ((lo >> 52u64) | (hi << 12u64)) & m26, (hi >> 14u64) & m26, (hi >> 40u64) | top_shifted)
+}
+
+/// Unreduced 4-lane radix-2^26 multiply modulo `2^130 - 5` (all operands `< 2^30` -> 25 `vpmuldq`).
+@inline
+@overflow(wrap)
+priv fn cc_poly4_mul_raw(
+    a0: simd<u64, 4>, a1: simd<u64, 4>, a2: simd<u64, 4>, a3: simd<u64, 4>, a4: simd<u64, 4>,
+    k0: simd<u64, 4>, k1: simd<u64, 4>, k2: simd<u64, 4>, k3: simd<u64, 4>, k4: simd<u64, 4>,
+    s1: simd<u64, 4>, s2: simd<u64, 4>, s3: simd<u64, 4>, s4: simd<u64, 4>,
+) -> (simd<u64, 4>, simd<u64, 4>, simd<u64, 4>, simd<u64, 4>, simd<u64, 4>) {
+    (
+        a0 * k0 + a1 * s4 + a2 * s3 + a3 * s2 + a4 * s1,
+        a0 * k1 + a1 * k0 + a2 * s4 + a3 * s3 + a4 * s2,
+        a0 * k2 + a1 * k1 + a2 * k0 + a3 * s4 + a4 * s3,
+        a0 * k3 + a1 * k2 + a2 * k1 + a3 * k0 + a4 * s4,
+        a0 * k4 + a1 * k3 + a2 * k2 + a3 * k1 + a4 * k0,
+    )
+}
+
+/// Partial radix-2^26 carry reduction; `o0b >> 26` is strictly `< 512`, masked with `0xfff` so
+/// LLVM proves every reduced limb fits in 27 bits (`< 2^31`) for single-op `vpmuldq` multiplies.
+@inline
+@overflow(wrap)
+priv fn cc_poly4_carry(
+    d0: simd<u64, 4>, d1: simd<u64, 4>, d2: simd<u64, 4>, d3: simd<u64, 4>, d4: simd<u64, 4>,
+) -> (simd<u64, 4>, simd<u64, 4>, simd<u64, 4>, simd<u64, 4>, simd<u64, 4>) {
+    let m26 = cc_u64x4_splat(0x3ffffffu64)
+    let o0 = d0 & m26; let d1c = d1 + (d0 >> 26u64)
+    let o1 = d1c & m26; let d2c = d2 + (d1c >> 26u64)
+    let o2 = d2c & m26; let d3c = d3 + (d2c >> 26u64)
+    let o3 = d3c & m26; let d4c = d4 + (d3c >> 26u64)
+    let o4 = d4c & m26; let c4 = d4c >> 26u64
+    let o0b = o0 + c4 + (c4 << 2u64)
+    (o0b & m26, o1 + ((o0b >> 26u64) & cc_u64x4_splat(0xfffu64)), o2, o3, o4)
+}
+
+/// Processes `end64` bytes (`end64 >= 128`, multiple of 64) in 4 parallel radix-2^26 lanes stored
+/// in in-lane unpack order `[m0, m2, m1, m3]` (`vpunpcklqdq`/`vpunpckhqdq`), multiplying by `r^4`
+/// per 64-byte chunk and reducing once against `[r^4, r^2, r^3, r]`.
+@overflow(wrap)
+priv fn cc_poly_feed4_v4(
+    r0: u64, r1: u64, s1_r: u64, h0_in: u64, h1_in: u64, h2_in: u64, data: [u8], end64: u64,
+) -> (u64, u64, u64) requires end64 >= 128 && end64 <= data.len && (end64 & 63) == 0 {
+    let (r20, r21, r22) = cc_poly_mul_r_strict(r0, r1, s1_r, r0, r1, 0)
+    let (r30, r31, r32) = cc_poly_mul_r_strict(r0, r1, s1_r, r20, r21, r22)
+    let (r40, r41, r42) = cc_poly_mul_r_strict(r0, r1, s1_r, r30, r31, r32)
+    let bit24 = cc_u64x4_splat(1u64 << 24)
+    let (q0, q1, q2, q3, q4) = cc_poly_unpack26(
+        cc_u64x4_splat(r40), cc_u64x4_splat(r41), cc_u64x4_splat((r42 & 3) << 24),
+    )
+    let sq1 = q1 + (q1 << 2u64); let sq2 = q2 + (q2 << 2u64)
+    let sq3 = q3 + (q3 << 2u64); let sq4 = q4 + (q4 << 2u64)
+    let (x0, ic0) = ct_add_carry_u64(h0_in, std.bytes.load_u64_le(data, 0), 0)
+    let (x1, ic1) = ct_add_carry_u64(h1_in, std.bytes.load_u64_le(data, 8), ic0)
+    let (x2, _) = ct_add_carry_u64(h2_in, 1, ic1)
+    let iv1 = cc_u64x4_load(data, 32); let iv0 = cc_u64x4_load(data, 0)
+    let (h0, h1, h2, h3, h4) = cc_poly_unpack26(
+        cc_u64x4_from([x0, cc_u64x4_lane(iv1, 0), cc_u64x4_lane(iv0, 2), cc_u64x4_lane(iv1, 2)]),
+        cc_u64x4_from([x1, cc_u64x4_lane(iv1, 1), cc_u64x4_lane(iv0, 3), cc_u64x4_lane(iv1, 3)]),
+        cc_u64x4_from([x2 << 24, 1u64 << 24, 1u64 << 24, 1u64 << 24]),
+    )
+    let (d0, d1, d2, d3, d4) = cc_poly4_mul_raw(h0, h1, h2, h3, h4, q0, q1, q2, q3, q4, sq1, sq2, sq3, sq4)
+    let at: u64 = 64
+    let last: u64 = end64 - 64
+    while at < end64 {
+        let v1 = cc_u64x4_load(data, at + 32); let v0 = cc_u64x4_load(data, at)
+        let lo = cc_u64x4_from([cc_u64x4_lane(v0, 0), cc_u64x4_lane(v1, 0), cc_u64x4_lane(v0, 2), cc_u64x4_lane(v1, 2)])
+        let hi = cc_u64x4_from([cc_u64x4_lane(v0, 1), cc_u64x4_lane(v1, 1), cc_u64x4_lane(v0, 3), cc_u64x4_lane(v1, 3)])
+        let (b0, b1, b2, b3, b4) = cc_poly_unpack26(lo, hi, bit24)
+        let (o0, o1, o2, o3, o4) = cc_poly4_carry(d0, d1, d2, d3, d4)
+        h0 = o0 + b0; h1 = o1 + b1; h2 = o2 + b2; h3 = o3 + b3; h4 = o4 + b4
+        if at == last { break }
+        let (n0, n1, n2, n3, n4) = cc_poly4_mul_raw(h0, h1, h2, h3, h4, q0, q1, q2, q3, q4, sq1, sq2, sq3, sq4)
+        d0 = n0; d1 = n1; d2 = n2; d3 = n3; d4 = n4
+        at += 64
+    }
+    let (p0, p1, p2, p3, p4) = cc_poly_unpack26(
+        cc_u64x4_from([r40, r20, r30, r0]),
+        cc_u64x4_from([r41, r21, r31, r1]),
+        cc_u64x4_from([(r42 & 3) << 24, (r22 & 3) << 24, (r32 & 3) << 24, 0]),
+    )
+    let (fd0, fd1, fd2, fd3, fd4) = cc_poly4_mul_raw(
+        h0, h1, h2, h3, h4, p0, p1, p2, p3, p4,
+        p1 + (p1 << 2u64), p2 + (p2 << 2u64), p3 + (p3 << 2u64), p4 + (p4 << 2u64),
+    )
+    let (f0, f1, f2, f3, f4) = cc_poly4_carry(fd0, fd1, fd2, fd3, fd4)
+    let t0 = cc_u64x4_lane(f0, 0) + cc_u64x4_lane(f0, 1) + cc_u64x4_lane(f0, 2) + cc_u64x4_lane(f0, 3)
+    let t1 = cc_u64x4_lane(f1, 0) + cc_u64x4_lane(f1, 1) + cc_u64x4_lane(f1, 2) + cc_u64x4_lane(f1, 3)
+    let t2 = cc_u64x4_lane(f2, 0) + cc_u64x4_lane(f2, 1) + cc_u64x4_lane(f2, 2) + cc_u64x4_lane(f2, 3)
+    let t3 = cc_u64x4_lane(f3, 0) + cc_u64x4_lane(f3, 1) + cc_u64x4_lane(f3, 2) + cc_u64x4_lane(f3, 3)
+    let t4 = cc_u64x4_lane(f4, 0) + cc_u64x4_lane(f4, 1) + cc_u64x4_lane(f4, 2) + cc_u64x4_lane(f4, 3)
+    let sm = 0x3ffffffu64
+    t1 += t0 >> 26; t0 = t0 & sm; t2 += t1 >> 26; t1 = t1 & sm; t3 += t2 >> 26; t2 = t2 & sm; t4 += t3 >> 26; t3 = t3 & sm
+    t0 += (t4 >> 26) * 5; t4 = t4 & sm; t1 += t0 >> 26; t0 = t0 & sm; t2 += t1 >> 26; t1 = t1 & sm; t3 += t2 >> 26; t2 = t2 & sm; t4 += t3 >> 26; t3 = t3 & sm
+    let out0 = t0 | (t1 << 26) | (t2 << 52)
+    let out1 = (t2 >> 12) | (t3 << 14) | (t4 << 40)
+    let out2 = t4 >> 24
+    let vz = cc_u64x4_splat(0u64.black_box())
+    h0 = vz; h1 = vz; h2 = vz; h3 = vz; h4 = vz; d0 = vz; d1 = vz; d2 = vz; d3 = vz; d4 = vz
+    q0 = vz; q1 = vz; q2 = vz; q3 = vz; q4 = vz; sq1 = vz; sq2 = vz; sq3 = vz; sq4 = vz
+    p0 = vz; p1 = vz; p2 = vz; p3 = vz; p4 = vz
+    let seen = (h0 | h1 | h2 | h3 | h4 | d0 | d1 | d2 | d3 | d4) | (q0 | q1 | q2 | q3 | q4 | sq1 | sq2 | sq3 | sq4) | (p0 | p1 | p2 | p3 | p4)
+    let _vk = (cc_u64x4_lane(seen, 0) | cc_u64x4_lane(seen, 1) | cc_u64x4_lane(seen, 2) | cc_u64x4_lane(seen, 3)).black_box()
+    (out0, out1, out2)
+}
+
+/// Feeds a partial tail `1..=15` bytes starting at `data[at..data.len]` via overlapping loads on
+/// public lengths.
+@inline
+@overflow(wrap)
+priv fn cc_poly_feed_tail(
+    r0: u64, r1: u64, s1: u64, h0: u64, h1: u64, h2: u64, data: [u8], at: u64, zero_pad: bool,
+) -> (u64, u64, u64) requires at < data.len && data.len - at < 16 {
+    let rem = data.len - at
+    let lo: u64 = 0; let hi: u64 = 0
+    if rem >= 8 {
+        lo = std.bytes.load_u64_le(data, at)
+        if rem > 8 { hi = std.bytes.load_u64_le(data, data.len - 8) >> ((16 - rem) * 8) }
+        if !zero_pad { hi = hi | (1u64 << ((rem - 8) * 8)) }
+    } else if rem >= 4 {
+        lo = std.bytes.load_u32_le(data, at).to_u64()
+        if rem > 4 { lo = lo | ((std.bytes.load_u32_le(data, data.len - 4) >> ((8 - rem) * 8).to_u32()).to_u64() << 32) }
+        if !zero_pad { lo = lo | (1u64 << (rem * 8)) }
+    } else {
+        lo = data[at].to_u64()
+        if rem >= 2 { lo = lo | (data[at + 1].to_u64() << 8) }
+        if rem == 3 { lo = lo | (data[at + 2].to_u64() << 16) }
+        if !zero_pad { lo = lo | (1u64 << (rem * 8)) }
+    }
+    cc_poly_step_raw(r0, r1, s1, h0, h1, h2, lo, hi, if zero_pad { 1 } else { 0 })
+}
+
+/// Feeds `data` into `(h0, h1, h2)` using 4-way SIMD Poly1305 for `>= CC_POLY_4WAY_MIN` bytes and
+/// scalar Horner for shorter inputs and tails.
+@overflow(wrap)
+priv fn cc_poly_feed_raw(
+    r0: u64, r1: u64, s1: u64, h0_in: u64, h1_in: u64, h2_in: u64, data: [u8], zero_pad: bool,
+) -> (u64, u64, u64) {
+    let h0 = h0_in; let h1 = h1_in; let h2 = h2_in
+    let at: u64 = 0
+    if data.len >= CC_POLY_4WAY_MIN {
+        let end64: u64 = data.len - (data.len & 63)
+        let (nh0, nh1, nh2) = cc_poly_feed4_v4(r0, r1, s1, h0, h1, h2, data, end64)
+        h0 = nh0; h1 = nh1; h2 = nh2; at = end64
+    }
+    let end16: u64 = data.len - (data.len & 15)
+    while at < end16 {
+        let (a0, a1, a2) = cc_poly_step_raw(r0, r1, s1, h0, h1, h2, std.bytes.load_u64_le(data, at), std.bytes.load_u64_le(data, at + 8), 1)
+        h0 = a0; h1 = a1; h2 = a2; at += 16
+    }
+    if at < data.len { return cc_poly_feed_tail(r0, r1, s1, h0, h1, h2, data, at, zero_pad) }
+    (h0, h1, h2)
+}
+
+/// Inline short-span AEAD feed (`0..=64` B in-place, `65+` B via [[cc_poly_feed_raw]]).
+@inline(always)
+@overflow(wrap)
+priv fn cc_poly_feed_short(
+    r0: u64, r1: u64, s1: u64, h0_in: u64, h1_in: u64, h2_in: u64, data: [u8],
+) -> (u64, u64, u64) {
+    if data.len == 0 { return (h0_in, h1_in, h2_in) }
+    if data.len > 64 { return cc_poly_feed_raw(r0, r1, s1, h0_in, h1_in, h2_in, data, true) }
+    let h0 = h0_in; let h1 = h1_in; let h2 = h2_in
+    let at: u64 = 0
+    while data.len - at >= 16 {
+        let (a0, a1, a2) = cc_poly_step_raw(r0, r1, s1, h0, h1, h2, std.bytes.load_u64_le(data, at), std.bytes.load_u64_le(data, at + 8), 1)
+        h0 = a0; h1 = a1; h2 = a2; at += 16
+    }
+    if at < data.len { return cc_poly_feed_tail(r0, r1, s1, h0, h1, h2, data, at, true) }
+    (h0, h1, h2)
+}
+
+/// Poly1305 puts a one directly above the last byte. AEAD pads each input
+/// component with zeros first, so even its partial blocks use the 129th bit.
+@inline
+@overflow(wrap)
+priv fn cc_poly_feed(r: [u64; 3], mut h: [u64; 3], data: [u8], zero_pad: bool) {
+    let (h0, h1, h2) = cc_poly_feed_raw(r[0], r[1], r[2], h[0], h[1], h[2], data, zero_pad)
+    h[0] = h0; h[1] = h1; h[2] = h2
+}
+
+/// Finalizes `(h0, h1, h2)` (`h2 <= 4`) plus pad `(p0, p1)` into `tag` using hardware carries.
+@inline(always)
+@overflow(wrap)
+priv fn cc_poly_finish_raw(h0: u64, h1: u64, h2: u64, p0: u64, p1: u64, mut tag: [u8]) requires tag.len == 16 {
+    let (x, c0) = ct_add_carry_u64(h0, 5, 0)
+    let (y, c1) = ct_add_carry_u64(h1, 0, c0)
+    let mask = 0u64.wrapping_sub(((h2 + c1) >> 2).black_box()).black_box()
+    let lo = ct_pick_u64(mask, x, h0)
+    let hi = ct_pick_u64(mask, y, h1)
+    let (t0, tc) = ct_add_carry_u64(lo, p0, 0)
+    let (t1, _) = ct_add_carry_u64(hi, p1, tc)
+    std.bytes.store_u64_le_slice(mut tag, 0, t0)
+    std.bytes.store_u64_le_slice(mut tag, 8, t1)
+}
+
+/// h < 5*B² < 2p. Adding five reaches bit 130 iff h >= p. Keep the low
+/// 128 bits of the selected residue plus the second half of the one-time key.
+@inline
+@overflow(wrap)
+priv fn cc_poly_finish(key: [u8; 32], h: [u64; 3], mut tag: [u8]) requires tag.len == 16 {
+    cc_poly_finish_raw(h[0], h[1], h[2], std.bytes.load_u64_le(key, 16), std.bytes.load_u64_le(key, 24), mut tag)
+}
+
+/// Poly1305 (§2.5): the tag of `msg` under the one-time key `key`.
+pub fn poly1305_mac(key: [u8; 32], msg: [u8], mut tag: [u8]) requires tag.len == 16 {
+    let (r0, r1, s1) = cc_poly_init_raw(key)
+    let (h0, h1, h2) = cc_poly_feed_raw(r0, r1, s1, 0, 0, 0, msg, false)
+    let p0 = std.bytes.load_u64_le(key, 16); let p1 = std.bytes.load_u64_le(key, 24)
+    cc_poly_finish_raw(h0, h1, h2, p0, p1, mut tag)
+    let sz = 0u64.black_box()
+    r0 = sz; r1 = sz; s1 = sz; h0 = sz; h1 = sz; h2 = sz; p0 = sz; p1 = sz
+    let _sk = (r0 | r1 | s1 | h0 | h1 | h2 | p0 | p1).black_box()
+}
+
+/// The one-time Poly1305 key, written over `pk`: the first 32 bytes of keystream block 0 (§2.6),
+/// which encryption never reuses because it starts at block 1. The block is wiped here and `pk`
+/// by the caller.
+priv fn cc_one_time_key(s: [u32; 16], mut pk: [u8; 32]) {
+    let b: [u32; 16] = [0; 16]
+    cc_block_words(s, 0, mut b)
+    for j in 0..8 { std.bytes.store_u32_le_slice(mut pk, j * 4, b[j]) }
+    std.mem.volatile_zero_slice(mut b)
+}
+
+/// Computes the AEAD Poly1305 tag over `aad` and `cipher` directly in a streaming pass (§2.8,
+/// zero temporary MAC buffer copy or allocation), wiping the one-time key and limbs before return.
+priv fn cc_aead_tag(s: [u32; 16], aad: [u8], cipher: [u8], mut tag: [u8; 16]) {
+    let pk: [u8; 32] = [0; 32]
+    let r: [u64; 3] = [0; 3]
+    let h: [u64; 3] = [0; 3]
+    cc_one_time_key(s, mut pk)
+    cc_poly_init(pk, mut r)
+    if aad.len > 0 { cc_poly_feed(r, mut h, aad, true) }
+    cc_poly_feed(r, mut h, cipher, true)
+    cc_poly_step(r, mut h, aad.len, cipher.len, 1)
+    cc_poly_finish(pk, h, mut tag)
+    std.mem.volatile_zero(mut pk)
+    std.mem.volatile_zero_slice(mut r)
+    std.mem.volatile_zero_slice(mut h)
+}
+
+/// Rotates the four `u32` lanes of `v` left by 1, 2, or 3 lanes (`vpshufd` / `pshufd` / `ext`).
+@inline(always)
+priv fn cc_rotl1(v: simd<u32, 4>) -> simd<u32, 4> {
+    std.simd.u32x4.from_array([
+        std.simd.u32x4.lane(v, 1), std.simd.u32x4.lane(v, 2),
+        std.simd.u32x4.lane(v, 3), std.simd.u32x4.lane(v, 0),
+    ])
+}
+
+@inline(always)
+priv fn cc_rotl2(v: simd<u32, 4>) -> simd<u32, 4> {
+    std.simd.u32x4.from_array([
+        std.simd.u32x4.lane(v, 2), std.simd.u32x4.lane(v, 3),
+        std.simd.u32x4.lane(v, 0), std.simd.u32x4.lane(v, 1),
+    ])
+}
+
+@inline(always)
+priv fn cc_rotl3(v: simd<u32, 4>) -> simd<u32, 4> {
+    std.simd.u32x4.from_array([
+        std.simd.u32x4.lane(v, 3), std.simd.u32x4.lane(v, 0),
+        std.simd.u32x4.lane(v, 1), std.simd.u32x4.lane(v, 2),
+    ])
+}
+
+/// Rotates each `u32` lane of `v` left by 16 bits via an explicit byte permutation
+/// ([[cc_rotl16_x8]] for 128-bit row vectors).
+@inline(always)
+priv fn cc_rotl16_x4(v: simd<u32, 4>) -> simd<u32, 4> {
+    let tmp: [u8; 16] = [0; 16]
+    std.simd.u32x4.store(v, mut tmp, 0)
+    let b = std.simd.u8x16.load(tmp, 0)
+    let r = std.simd.u8x16.from_array([
+        std.simd.u8x16.lane(b, 2), std.simd.u8x16.lane(b, 3), std.simd.u8x16.lane(b, 0), std.simd.u8x16.lane(b, 1),
+        std.simd.u8x16.lane(b, 6), std.simd.u8x16.lane(b, 7), std.simd.u8x16.lane(b, 4), std.simd.u8x16.lane(b, 5),
+        std.simd.u8x16.lane(b, 10), std.simd.u8x16.lane(b, 11), std.simd.u8x16.lane(b, 8), std.simd.u8x16.lane(b, 9),
+        std.simd.u8x16.lane(b, 14), std.simd.u8x16.lane(b, 15), std.simd.u8x16.lane(b, 12), std.simd.u8x16.lane(b, 13),
+    ])
+    std.simd.u8x16.store(r, mut tmp, 0)
+    std.simd.u32x4.load(tmp, 0)
+}
+
+/// One row-parallel ChaCha20 quarter round across all four columns or diagonals of one block.
+@inline(always)
+@overflow(wrap)
+priv fn cc_row_qr4(
+    a: simd<u32, 4>, b: simd<u32, 4>, c: simd<u32, 4>, d: simd<u32, 4>,
+) -> (simd<u32, 4>, simd<u32, 4>, simd<u32, 4>, simd<u32, 4>) {
+    let a1 = a + b
+    let d1 = cc_rotl16_x4(d ^ a1)
+    let c1 = c + d1
+    let b1 = std.simd.u32x4.rotate_left(b ^ c1, 12)
+    let a2 = a1 + b1
+    let d2 = std.simd.u32x4.rotate_left(d1 ^ a2, 8)
+    let c2 = c1 + d2
+    let b2 = std.simd.u32x4.rotate_left(b1 ^ c2, 7)
+    (a2, b2, c2, d2)
+}
+
+/// One row-parallel ChaCha20 double-round (columns then diagonals) on a single 64-byte block.
+@inline(always)
+@overflow(wrap)
+priv fn cc_row_dr4(
+    r0: simd<u32, 4>, r1: simd<u32, 4>, r2: simd<u32, 4>, r3: simd<u32, 4>,
+) -> (simd<u32, 4>, simd<u32, 4>, simd<u32, 4>, simd<u32, 4>) {
+    let (a0, a1, a2, a3) = cc_row_qr4(r0, r1, r2, r3)
+    let (b0, b1, b2, b3) = cc_row_qr4(a0, cc_rotl1(a1), cc_rotl2(a2), cc_rotl3(a3))
+    (b0, cc_rotl3(b1), cc_rotl2(b2), cc_rotl1(b3))
+}
+
+/// Stitched 128-bit row-SIMD tail keystream helper for `1..=192` bytes (1–3 blocks) after full
+/// AEAD batches, folding `mac_slice` (`448` B when `!full32`, `512` B when `full32`) into
+/// `(h0_in, h1_in, h2_in)` across the first tail block's ten double-rounds. Writes only the blocks
+/// needed for `tail_len` into `blk` (no speculative blocks past `u32` counter limits) and branches
+/// strictly on public lengths.
+@overflow(wrap)
+priv fn cc_aead_tail_row_mac(
+    s: [u32; 16],
+    ctr_start: u32,
+    r0: u64, r1: u64, s1: u64,
+    h0_in: u64, h1_in: u64, h2_in: u64,
+    mac_slice: [u8],
+    full32: bool,
+    tail_len: u64,
+    mut blk: [u8; 192],
+) -> (u64, u64, u64)
+    requires tail_len > 0 && tail_len <= 192 && mac_slice.len >= (if full32 { 512 } else { 448 }) {
+    let _hi = std.bytes.load_u64_le(mac_slice, if full32 { 504 } else { 440 })
+    let b0 = std.simd.u32x4.from_array([s[0], s[1], s[2], s[3]])
+    let b1 = std.simd.u32x4.from_array([s[4], s[5], s[6], s[7]])
+    let b2 = std.simd.u32x4.from_array([s[8], s[9], s[10], s[11]])
+    let b3 = std.simd.u32x4.from_array([ctr_start, s[13], s[14], s[15]])
+    let x0 = b0; let x1 = b1; let x2 = b2; let x3 = b3
+    let h0 = h0_in; let h1 = h1_in; let h2 = h2_in
+    let m_at: u64 = 0
+    for _ in 0..9 {
+        let (a0, a1, a2, a3) = cc_row_qr4(x0, x1, x2, x3)
+        let w0 = std.bytes.load_u64_le(mac_slice, m_at)
+        let w1 = std.bytes.load_u64_le(mac_slice, m_at + 8)
+        let (p0, p1, p2) = cc_poly_step_raw(r0, r1, s1, h0, h1, h2, w0, w1, 1)
+        let w2 = std.bytes.load_u64_le(mac_slice, m_at + 16)
+        let w3 = std.bytes.load_u64_le(mac_slice, m_at + 24)
+        let (q0, q1, q2) = cc_poly_step_raw(r0, r1, s1, p0, p1, p2, w2, w3, 1)
+        let (c0, c1, c2, c3) = cc_row_qr4(a0, cc_rotl1(a1), cc_rotl2(a2), cc_rotl3(a3))
+        let w4 = std.bytes.load_u64_le(mac_slice, m_at + 32)
+        let w5 = std.bytes.load_u64_le(mac_slice, m_at + 40)
+        let (t0, t1, t2) = cc_poly_step_raw(r0, r1, s1, q0, q1, q2, w4, w5, 1)
+        x0 = c0; x1 = cc_rotl3(c1); x2 = cc_rotl2(c2); x3 = cc_rotl1(c3)
+        h0 = t0; h1 = t1; h2 = t2
+        m_at += 48
+    }
+    let (fa0, fa1, fa2, fa3) = cc_row_qr4(x0, x1, x2, x3)
+    let f_hi = std.bytes.load_u64_le(mac_slice, 440)
+    let f_lo = std.bytes.load_u64_le(mac_slice, 432)
+    let (d0, d1, d2) = cc_poly_step_raw(r0, r1, s1, h0, h1, h2, f_lo, f_hi, 1)
+    h0 = d0; h1 = d1; h2 = d2
+    let (fc0, fc1, fc2, fc3) = cc_row_qr4(fa0, cc_rotl1(fa1), cc_rotl2(fa2), cc_rotl3(fa3))
+    if full32 {
+        let u7 = std.bytes.load_u64_le(mac_slice, 504)
+        let u6 = std.bytes.load_u64_le(mac_slice, 496)
+        let u5 = std.bytes.load_u64_le(mac_slice, 488)
+        let u4 = std.bytes.load_u64_le(mac_slice, 480)
+        let u3 = std.bytes.load_u64_le(mac_slice, 472)
+        let u2 = std.bytes.load_u64_le(mac_slice, 464)
+        let u1 = std.bytes.load_u64_le(mac_slice, 456)
+        let u0 = std.bytes.load_u64_le(mac_slice, 448)
+        let (e0, e1, e2) = cc_poly_step_raw(r0, r1, s1, h0, h1, h2, u0, u1, 1)
+        let (g0, g1, g2) = cc_poly_step_raw(r0, r1, s1, e0, e1, e2, u2, u3, 1)
+        let (k0, k1, k2) = cc_poly_step_raw(r0, r1, s1, g0, g1, g2, u4, u5, 1)
+        let (l0, l1, l2) = cc_poly_step_raw(r0, r1, s1, k0, k1, k2, u6, u7, 1)
+        h0 = l0; h1 = l1; h2 = l2
+    }
+    std.simd.u32x4.store(fc0 + b0, mut blk, 0)
+    std.simd.u32x4.store(cc_rotl3(fc1) + b1, mut blk, 16)
+    std.simd.u32x4.store(cc_rotl2(fc2) + b2, mut blk, 32)
+    std.simd.u32x4.store(cc_rotl1(fc3) + b3, mut blk, 48)
+    x0 = fc0; x1 = fc1; x2 = fc2; x3 = fc3
+    let at: u64 = 64
+    let ctr = ctr_start
+    while at < tail_len {
+        ctr += 1
+        b3 = std.simd.u32x4.from_array([ctr, s[13], s[14], s[15]])
+        let y0 = b0; let y1 = b1; let y2 = b2; let y3 = b3
+        for _ in 0..10 {
+            let (ny0, ny1, ny2, ny3) = cc_row_dr4(y0, y1, y2, y3)
+            y0 = ny0; y1 = ny1; y2 = ny2; y3 = ny3
+        }
+        std.simd.u32x4.store(y0 + b0, mut blk, at)
+        std.simd.u32x4.store(y1 + b1, mut blk, at + 16)
+        std.simd.u32x4.store(y2 + b2, mut blk, at + 32)
+        std.simd.u32x4.store(y3 + b3, mut blk, at + 48)
+        x0 = y0; x1 = y1; x2 = y2; x3 = y3
+        at += 64
+    }
+    let z = std.simd.u32x4.splat(0u32.black_box())
+    b0 = z; b1 = z; b2 = z; b3 = z
+    x0 = z; x1 = z; x2 = z; x3 = z
+    let _kept = std.simd.u32x4.reduce_add((b0 | b1 | b2 | b3) | (x0 | x1 | x2 | x3)).black_box()
+    (h0, h1, h2)
+}
+
+/// Computes one 64-byte ChaCha20 block row-wise in four `simd<u32, 4>` vectors.
+@inline
+@overflow(wrap)
+priv fn cc_block1_row_kn(key: [u8; 32], nonce: [u8; 12], counter: u32, mut out: [u8]) requires out.len >= 64 {
+    let b0 = std.simd.u32x4.from_array([CC_SIGMA0, CC_SIGMA1, CC_SIGMA2, CC_SIGMA3])
+    let b1 = std.simd.u32x4.load(key, 0); let b2 = std.simd.u32x4.load(key, 16)
+    let b3 = std.simd.u32x4.from_array([
+        counter, std.bytes.load_u32_le(nonce, 0), std.bytes.load_u32_le(nonce, 4), std.bytes.load_u32_le(nonce, 8),
+    ])
+    let r0 = b0; let r1 = b1; let r2 = b2; let r3 = b3
+    for _ in 0..10 { let (n0, n1, n2, n3) = cc_row_dr4(r0, r1, r2, r3); r0 = n0; r1 = n1; r2 = n2; r3 = n3 }
+    std.simd.u32x4.store(r3 + b3, mut out, 48); std.simd.u32x4.store(r2 + b2, mut out, 32)
+    std.simd.u32x4.store(r1 + b1, mut out, 16); std.simd.u32x4.store(r0 + b0, mut out, 0)
+    let z = std.simd.u32x4.splat(0u32.black_box())
+    b0 = z; b1 = z; b2 = z; b3 = z; r0 = z; r1 = z; r2 = z; r3 = z
+    let _k = std.simd.u32x4.reduce_add((b0 | b1 | b2 | b3) | (r0 | r1 | r2 | r3)).black_box()
+}
+
+/// Finishes short-AEAD MACing over `aad`, `mac_in` (length `n`), and the length block.
+@inline(always)
+@overflow(wrap)
+priv fn cc_aead_short_mac(pk: [u8], aad: [u8], mac_in: [u8], n: u64, mut tag: [u8; 16]) requires pk.len >= 32 {
+    let (r0, r1, s1) = cc_poly_init_raw(pk)
+    let p0 = std.bytes.load_u64_le(pk, 16); let p1 = std.bytes.load_u64_le(pk, 24)
+    let (h0, h1, h2) = cc_poly_feed_short(r0, r1, s1, 0, 0, 0, aad)
+    if n > 0 { let (c0, c1, c2) = cc_poly_feed_short(r0, r1, s1, h0, h1, h2, mac_in); h0 = c0; h1 = c1; h2 = c2 }
+    let (f0, f1, f2) = cc_poly_step_raw(r0, r1, s1, h0, h1, h2, aad.len, n, 1)
+    cc_poly_finish_raw(f0, f1, f2, p0, p1, mut tag)
+    let sz = 0u64.black_box()
+    r0 = sz; r1 = sz; s1 = sz; p0 = sz; p1 = sz; h0 = sz; h1 = sz; h2 = sz; f0 = sz; f1 = sz; f2 = sz
+    let _sk = (r0 | r1 | s1 | p0 | p1 | h0 | h1 | h2 | f0 | f1 | f2).black_box()
+}
+
+/// Single-pass short AEAD (`0..=192` bytes, optional seal-only 1-byte `suffix`): uses 1-block
+/// row-SIMD for `n == 0`, 2-block for `1..=64` B, and 4-block interleaved for `65..=192` B.
+@overflow(wrap)
+priv fn cc_aead_short(
+    key: [u8; 32], nonce: [u8; 12], aad: [u8], src: [u8], suffix: [u8], is_seal: bool, mut dst: [u8], mut tag: [u8; 16],
+) requires suffix.len <= 1 && (is_seal || suffix.len == 0) && src.len <= 192 - suffix.len && dst.len >= src.len + suffix.len {
+    let n: u64 = src.len + suffix.len
+    let ks: [u8; 256] = [0; 256]
+    if n == 0 {
+        cc_block1_row_kn(key, nonce, 0, mut ks[0..64])
+    } else if n <= 64 {
+        cc_blocks2_row_kn(key, nonce, 0, mut ks[0..128])
+    } else {
+        cc_blocks4_row_kn(key, nonce, 0, mut ks)
+    }
+    if src.len > 0 { cc_xor_exact(src, ks[64..64 + src.len], mut dst[0..src.len]) }
+    if suffix.len == 1 { dst[src.len] = suffix[0] ^ ks[64 + src.len] }
+    cc_aead_short_mac(ks, aad, if is_seal { dst[0..n] } else { src }, n, mut tag)
+    if n == 0 {
+        std.mem.volatile_zero(mut ks[0..64])
+    } else if n <= 64 {
+        std.mem.volatile_zero(mut ks[0..128])
+    } else {
+        std.mem.volatile_zero(mut ks)
+    }
+}
+
+/// Unified stitched single-pass AEAD seal (`is_seal == true`, with optional 1-byte `suffix`) and
+/// open (`is_seal == false`, `suffix` empty) directly into `dst[0..src.len + suffix.len]` for
+/// `src.len + suffix.len >= CC_AEAD_SIMD_MIN`. Writes the computed Poly1305 tag into `tag`. Runs a
+/// single loop over [[cc_batch_words_mac]] (covering full 512-byte batches and padded 4–8 block
+/// SIMD tails `193..=512` B, where 512 occurs for `tail_src == 511` plus 1-byte `suffix`) plus
+/// [[cc_aead_tail_row_mac]] for 1–3 block tails (`1..=192` B).
+@overflow(wrap)
+priv fn cc_aead_stitched_slice(
+    s: [u32; 16],
+    aad: [u8],
+    src: [u8],
+    suffix: [u8],
+    is_seal: bool,
+    mut dst: [u8],
+    mut tag: [u8; 16],
+) requires suffix.len <= 1 && (is_seal || suffix.len == 0) && src.len <= CHACHA20_POLY1305_MAX_LEN - suffix.len && src.len + suffix.len >= CC_AEAD_STITCH_MIN && dst.len >= src.len + suffix.len {
+    let n: u64 = src.len + suffix.len
+    let pk: [u8; 32] = [0; 32]
+    let r: [u64; 3] = [0; 3]
+    let h: [u64; 3] = [0; 3]
+    if src.len < 448 {
+        let blk: [u8; 512] = [0; 512]
+        cc_batch0_store_ks(s, mut blk)
+        cc_xor_exact(src, blk[64..64 + src.len], mut dst[0..src.len])
+        if suffix.len == 1 { dst[src.len] = suffix[0] ^ blk[64 + src.len] }
+        cc_aead_short_mac(blk, aad, if is_seal { dst[0..n] } else { src }, n, mut tag)
+        std.mem.volatile_zero(mut blk)
+        return
+    } else {
+        cc_batch0_pk_xor_448(s, src[0..448], mut pk, mut dst[0..448])
+        cc_poly_init(pk, mut r)
+        let r0 = r[0]; let r1 = r[1]; let s1 = r[2]
+        let (h0, h1, h2) = cc_poly_feed_short(r0, r1, s1, 0, 0, 0, aad)
+        let rem = src.len - 448
+        let bulk = rem - (rem & 511)
+        let tail_src = rem - bulk
+        let tail = tail_src + suffix.len
+        let batches = bulk >> 9
+        let do_tail = cc_use_simd_tail(8, bulk, tail)
+        let total = batches + (if do_tail { 1 } else { 0 })
+        let pos: u64 = 448
+        let mac_at: u64 = 0
+        for bi in 0..total {
+            let full32 = bi > 0
+            let mac_len: u64 = if full32 { 512 } else { 448 }
+            let ctr: u32 = 8 + (8 * bi).to_u32()
+            let mac_src = if is_seal { dst[mac_at..mac_at + mac_len] } else { src[mac_at..mac_at + mac_len] }
+            let (xb, nh0, nh1, nh2) = cc_batch_words_mac(s, ctr, r0, r1, s1, h0, h1, h2, mac_src, full32)
+            h0 = nh0; h1 = nh1; h2 = nh2
+            mac_at = pos
+            if bi < batches {
+                cc_batch_xor_512(xb, src[pos..pos + 512], 0, mut dst[pos..pos + 512], 0)
+                pos += 512
+            } else {
+                let blk: [u8; 512] = [0; 512]
+                cc_batch_store_ks(xb, mut blk)
+                if tail_src > 0 { cc_xor_exact(src[pos..src.len], blk[0..tail_src], mut dst[pos..src.len]) }
+                if suffix.len == 1 { dst[src.len] = suffix[0] ^ blk[tail_src] }
+                std.mem.volatile_zero(mut blk)
+                pos = n
+            }
+            if bi + 1 == total {
+                let wz = std.simd.u32x8.splat(0u32.black_box())
+                xb.x0 = wz; xb.x1 = wz; xb.x2 = wz; xb.x3 = wz
+                xb.x4 = wz; xb.x5 = wz; xb.x6 = wz; xb.x7 = wz
+                xb.x8 = wz; xb.x9 = wz; xb.x10 = wz; xb.x11 = wz
+                xb.x12 = wz; xb.x13 = wz; xb.x14 = wz; xb.x15 = wz
+                let _wk = std.simd.u32x8.reduce_add(
+                    (xb.x0 | xb.x1 | xb.x2 | xb.x3) | (xb.x4 | xb.x5 | xb.x6 | xb.x7)
+                    | (xb.x8 | xb.x9 | xb.x10 | xb.x11) | (xb.x12 | xb.x13 | xb.x14 | xb.x15),
+                ).black_box()
+            }
+        }
+        if !do_tail && tail > 0 {
+            let full32 = batches > 0
+            let mac_len: u64 = if full32 { 512 } else { 448 }
+            let mac_src = if is_seal { dst[mac_at..mac_at + mac_len] } else { src[mac_at..mac_at + mac_len] }
+            let tblk: [u8; 192] = [0; 192]
+            let (nh0, nh1, nh2) = cc_aead_tail_row_mac(
+                s, 8 + (8 * batches).to_u32(), r0, r1, s1, h0, h1, h2,
+                mac_src, full32, tail, mut tblk,
+            )
+            h0 = nh0; h1 = nh1; h2 = nh2
+            mac_at = pos
+            if tail_src > 0 { cc_xor_exact(src[pos..src.len], tblk[0..tail_src], mut dst[pos..src.len]) }
+            if suffix.len == 1 { dst[src.len] = suffix[0] ^ tblk[tail_src] }
+            std.mem.volatile_zero(mut tblk)
+        }
+        let (th0, th1, th2) = cc_poly_feed_short(r0, r1, s1, h0, h1, h2, if is_seal { dst[mac_at..n] } else { src[mac_at..n] })
+        h[0] = th0; h[1] = th1; h[2] = th2
+        let sz = 0u64.black_box()
+        h0 = sz; h1 = sz; h2 = sz; r0 = sz; r1 = sz; s1 = sz
+        let _sk = (h0 | h1 | h2 | r0 | r1 | s1).black_box()
+    }
+    cc_poly_step(r, mut h, aad.len, n, 1)
+    // Inline [[cc_poly_finish]] here so its `black_box` mask does not force a cross-CGU call without LTO.
+    let px = h[0] + 5
+    let pc = ct_carry_u64(h[0], 5, px)
+    let py = h[1] + pc
+    let pred = (h[2] + ct_carry_u64(h[1], pc, py)) >> 2
+    let pmask = 0u64.wrapping_sub(pred.black_box()).black_box()
+    let plo = ct_pick_u64(pmask, px, h[0])
+    let phi = ct_pick_u64(pmask, py, h[1])
+    let ps0 = std.bytes.load_u64_le(pk, 16)
+    let ps1 = std.bytes.load_u64_le(pk, 24)
+    let psum = plo + ps0
+    std.bytes.store_u64_le_slice(mut tag, 0, psum)
+    std.bytes.store_u64_le_slice(mut tag, 8, phi + ps1 + ct_carry_u64(plo, ps0, psum))
+    std.mem.volatile_zero(mut pk)
+    std.mem.volatile_zero_slice(mut r)
+    std.mem.volatile_zero_slice(mut h)
+}
+
+namespace std.bytes;
+
+/// Seals `src || suffix` (`suffix.len <= 1`) and appends its 16-byte tag directly into `dst`.
+@inline(always)
+@overflow(wrap)
+priv fn std.crypto.cc_spare_seal(
+    key: [u8; 32], nonce: [u8; 12], aad: [u8], src: [u8], suffix: [u8], mut dst: SpareWriter,
+) requires suffix.len <= 1 && src.len <= std.crypto.CHACHA20_POLY1305_MAX_LEN - suffix.len {
+    let n: u64 = src.len + suffix.len
+    spare_write_exact_uninit(mut dst, n + std.crypto.AEAD_TAG_LEN, |mut slot: [u8]| -> () {
+        let tag: [u8; 16] = [0; 16]
+        std.crypto.cc_aead_slice(key, nonce, aad, src, suffix, true, mut slot, mut tag)
+        std.simd.u8x16.store(std.simd.u8x16.load(tag, 0), mut slot, n)
+        std.mem.volatile_zero(mut tag)
+    })
+}
+
+/// Decrypts `src` directly into `dst`'s spare slice and writes the computed tag into `tag`.
+@inline(always)
+@overflow(wrap)
+priv fn std.crypto.cc_spare_open_stitched(
+    key: [u8; 32], nonce: [u8; 12], aad: [u8], src: [u8], mut tag: [u8; 16], mut dst: SpareWriter,
+) requires src.len >= std.crypto.CC_AEAD_SIMD_MIN && src.len <= std.crypto.CHACHA20_POLY1305_MAX_LEN {
+    spare_write_exact_uninit(mut dst, src.len, |mut slot: [u8]| -> () {
+        std.crypto.cc_aead_slice(key, nonce, aad, src, b"", false, mut slot, mut tag)
+    })
+}
+
+namespace std.crypto;
+
+/// Dispatches single- or suffix-span ChaCha20-Poly1305 encryption/decryption between the stitched
+/// SIMD path and the short-message path, wiping the temporary ChaCha20 state on the stitched path.
+@inline(always)
+@overflow(wrap)
+priv fn cc_aead_slice(
+    key: [u8; 32], nonce: [u8; 12], aad: [u8], src: [u8], suffix: [u8], encrypt: bool, mut out: [u8], mut tag: [u8; 16],
+) requires suffix.len <= 1 && src.len <= CHACHA20_POLY1305_MAX_LEN - suffix.len && out.len >= src.len + suffix.len {
+    if src.len + suffix.len >= CC_AEAD_STITCH_MIN {
+        let s: [u32; 16] = [0; 16]
+        cc_state(key, nonce, mut s)
+        cc_aead_stitched_slice(s, aad, src, suffix, encrypt, mut out, mut tag)
+        std.mem.volatile_zero_slice(mut s)
+    } else {
+        cc_aead_short(key, nonce, aad, src, suffix, encrypt, mut out, mut tag)
+    }
+}
+
+/// AEAD_CHACHA20_POLY1305 encryption (RFC 8439 §2.8) across three logical plaintext spans
+/// `(s0, s1, s2)` without staging them into a contiguous plaintext buffer. Appends the
+/// ciphertext followed by the 16-byte tag. Fails [[AeadSealError.InputTooLong]] if the combined
+/// span length exceeds [[CHACHA20_POLY1305_MAX_LEN]], leaving `out` untouched.
+pub fn chacha20_poly1305_seal_spans(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    aad: [u8],
+    s0: [u8],
+    s1: [u8],
+    s2: [u8],
+    mut out: std.bytes.Bytes,
+) fails { AeadSealError } {
+    if !aead_spans_fit(s0.len, s1.len, s2.len, CHACHA20_POLY1305_MAX_LEN) {
+        fail .InputTooLong
+    }
+    let total_len: u64 = s0.len + s1.len + s2.len
+    if s1.len == 0 && s2.len <= 1 {
+        let _ = out.write_spare(total_len + AEAD_TAG_LEN, |mut dst: std.bytes.SpareWriter| -> () {
+            cc_spare_seal(key, nonce, aad, s0, s2, mut dst)
+        })
+        return
+    }
+    let s: [u32; 16] = [0; 16]
+    defer std.mem.volatile_zero_slice(mut s)
+    cc_state(key, nonce, mut s)
+    let at: u64 = out.len()
+    out.reserve(total_len + AEAD_TAG_LEN)
+    cc_xor_spans(s, 1, s0, s1, s2, mut out)?
+    let tag: [u8; 16] = [0; 16]
+    cc_aead_tag(s, aad, out.view_of()[at..at + total_len], mut tag)
+    out.push_bytes(tag)
+    std.mem.volatile_zero(mut tag)
+}
+
+/// AEAD_CHACHA20_POLY1305 encryption (RFC 8439 §2.8): appends the ciphertext, as long as
+/// `plain`, then the 16-byte tag. The one-time Poly1305 key is the first 32 bytes of keystream
+/// block 0 (§2.6), encryption starts at block 1, and the MAC covers `aad`, ciphertext, and both
+/// lengths, each part zero-padded to 16 bytes. Key and nonce lengths are enforced statically
+/// (`[u8; 32]` and `[u8; 12]`); fails [[AeadSealError.InputTooLong]] when
+/// `plain.len > CHACHA20_POLY1305_MAX_LEN`, leaving `out` untouched. Never use a nonce twice with
+/// the same key: one repeat breaks the encryption.
+@inline
+pub fn chacha20_poly1305_seal(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    aad: [u8],
+    plain: [u8],
+    mut out: std.bytes.Bytes,
+) fails { AeadSealError } {
+    chacha20_poly1305_seal_spans(key, nonce, aad, plain, "", "", mut out)?
+}
+
+/// AEAD_CHACHA20_POLY1305 encryption into a caller-provided buffer with zero heap allocation
+/// (RFC 8439 §2.8): writes the ciphertext into `out[0..plain.len]` and the 16-byte tag into
+/// `out[plain.len..plain.len + 16]`. Fails [[AeadSealError.InputTooLong]] when `plain.len`
+/// exceeds [[CHACHA20_POLY1305_MAX_LEN]], leaving `out` untouched.
+pub fn chacha20_poly1305_seal_into(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    aad: [u8],
+    plain: [u8],
+    mut out: [u8],
+) fails { AeadSealError } requires out.len >= 16 && out.len - 16 == plain.len {
+    if !aead_spans_fit(plain.len, 0, 0, CHACHA20_POLY1305_MAX_LEN) { fail .InputTooLong }
+    let tag: [u8; 16] = [0; 16]
+    cc_aead_slice(key, nonce, aad, plain, b"", true, mut out, mut tag)
+    std.simd.u8x16.store(std.simd.u8x16.load(tag, 0), mut out, plain.len)
+    std.mem.volatile_zero(mut tag)
+}
+
+/// AEAD_CHACHA20_POLY1305 decryption (RFC 8439 §2.8): `sealed` is ciphertext then 16-byte tag.
+/// The tag is compared in constant time via [[ct_eq16]]; on mismatch (or `sealed` under 16
+/// bytes), any plaintext written into `out`'s spare tail is wiped via `Bytes.truncate_zeroize`
+/// and the call fails [[AeadOpenError.BadTag]] with `out` restored to its original length (on
+/// the stitched path, `out` may still have reserved `sealed.len - 16` bytes of spare capacity).
+/// Key and nonce lengths are enforced statically (`[u8; 32]` and `[u8; 12]`); fails
+/// [[AeadOpenError.InputTooLong]] when `sealed.len - 16 > CHACHA20_POLY1305_MAX_LEN`. The
+/// computed tag and cipher state are wiped before return on every path.
+pub fn chacha20_poly1305_open(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    aad: [u8],
+    sealed: [u8],
+    mut out: std.bytes.Bytes,
+) fails { AeadOpenError } {
+    if sealed.len < AEAD_TAG_LEN { fail .BadTag }
+    let n: u64 = sealed.len - AEAD_TAG_LEN
+    if n > CHACHA20_POLY1305_MAX_LEN { fail .InputTooLong }
+    let tag: [u8; 16] = [0; 16]
+    if n >= CC_AEAD_SIMD_MIN {
+        let start: u64 = out.len()
+        let _ = out.write_spare(n, |mut dst: std.bytes.SpareWriter| -> () {
+            cc_spare_open_stitched(key, nonce, aad, sealed[0..n], mut tag, mut dst)
+        })
+        let matches: bool = ct_eq16(tag, sealed[n..sealed.len])
+        std.mem.volatile_zero(mut tag)
+        if !matches {
+            out.truncate_zeroize(start)
+            fail .BadTag
+        }
+        return
+    }
+    let tmp: [u8; 128] = [0; 128]
+    cc_aead_short(key, nonce, aad, sealed[0..n], b"", false, mut tmp, mut tag)
+    let matches: bool = ct_eq16(tag, sealed[n..sealed.len])
+    std.mem.volatile_zero(mut tag)
+    if !matches {
+        std.mem.volatile_zero(mut tmp)
+        fail .BadTag
+    }
+    if n > 0 { out.push_bytes(tmp[0..n]) }
+    std.mem.volatile_zero(mut tmp)
+}
+
+/// AEAD_CHACHA20_POLY1305 decryption into a caller-provided buffer with zero heap allocation
+/// (RFC 8439 §2.8). Slice companion to [[chacha20_poly1305_seal_into]] and
+/// [[chacha20_poly1305_open]]: `sealed` is ciphertext (`sealed.len - 16` bytes) followed by the
+/// 16-byte tag, and the caller must pass `sealed.len >= 16` ([[AEAD_TAG_LEN]]) with
+/// `out.len == sealed.len - 16` (callers reading untrusted inputs shorter than 16 bytes must check
+/// length first or use [[chacha20_poly1305_open]]). Fails [[AeadOpenError.InputTooLong]] when
+/// `sealed.len - 16 > CHACHA20_POLY1305_MAX_LEN`, leaving `out` untouched. Otherwise verifies the
+/// tag in constant time via [[ct_eq16]]; on mismatch, wipes all `out.len` bytes of `out` with
+/// `std.mem.volatile_zero` so no unauthenticated plaintext remains before failing
+/// [[AeadOpenError.BadTag]]. The computed tag and cipher state are wiped before return on every
+/// path.
+pub fn chacha20_poly1305_open_into(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    aad: [u8],
+    sealed: [u8],
+    mut out: [u8],
+) fails { AeadOpenError } requires sealed.len >= 16 && out.len == sealed.len - 16 {
+    let n: u64 = sealed.len - AEAD_TAG_LEN
+    if n > CHACHA20_POLY1305_MAX_LEN { fail .InputTooLong }
+    let tag: [u8; 16] = [0; 16]
+    defer std.mem.volatile_zero(mut tag)
+    cc_aead_slice(key, nonce, aad, sealed[0..n], b"", false, mut out, mut tag)
+    if !ct_eq16(tag, sealed[n..sealed.len]) {
+        std.mem.volatile_zero(mut out)
+        fail .BadTag
+    }
+}

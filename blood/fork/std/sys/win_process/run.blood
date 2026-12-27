@@ -1,0 +1,797 @@
+/// Overlapped pipe state machine, safe cancellation and reaping, and the
+/// single-child IOCP runner (`win_run_child*`) for `win_process.blood`.
+namespace std;
+
+// ---------------------------------------------------------------------------
+// Overlapped pipe state machine & safe cancellation / freeing
+// ---------------------------------------------------------------------------
+
+priv fn winp_release_idle_read_pipe(mut p: WinReadPipe) {
+    if !p.in_flight {
+        if p.handle != 0u64 {
+            winp_close_handle(p.handle)
+            p.handle = 0u64
+        }
+        if p.block != 0u64 {
+            std.rt.cell_free(p.block)
+            p.block = 0u64
+        }
+        p.closed_eof = true
+    }
+}
+
+priv fn winp_is_pipe_eof_err(err: u32) -> bool {
+    err == WINP_ERROR_BROKEN_PIPE
+        || err == WINP_ERROR_HANDLE_EOF
+        || err == WINP_ERROR_PIPE_NOT_CONNECTED
+        || err == WINP_ERROR_NO_DATA
+        || err == WINP_ERROR_OPERATION_ABORTED
+}
+
+/// Whether [[winp_arm_read_mode]] arms a regular stream read or a post-cancel tail probe.
+@derive(Copy)
+priv enum ReadArmMode {
+    Normal,
+    CancelTail,
+}
+
+/// Arms one overlapped `ReadFile` on `p`. Whenever this leaves `p.in_flight == true`, a
+/// completion packet is guaranteed to arrive on the pipe's IOCP. Under `.CancelTail`, allows
+/// `p.closed_eof` to be set (draining bytes buffered behind a racing completion), releases an
+/// idle unusable pipe, and cancels immediately on `ERROR_IO_PENDING` so a quiet grandchild cannot
+/// stall exit.
+priv fn winp_arm_read_mode(
+    mut p: WinReadPipe,
+    program: str,
+    mode: ReadArmMode,
+) fails { std.sys.IoError } {
+    if p.in_flight || p.handle == 0 || p.block == 0 {
+        if mode is .CancelTail {
+            winp_release_idle_read_pipe(mut p)
+        }
+        return
+    }
+    if (mode is .Normal) && p.closed_eof {
+        return
+    }
+    winp_zero_words(p.block, 4)
+    let ok = winp_read_file_ov(
+        p.handle, p.block + WINP_OV_BYTES, std.sys.READ_CHUNK.to_u32(), p.block,
+    )
+    if ok != 0 {
+        p.in_flight = true
+        return
+    }
+    let err = winp_get_last_error()
+    if err == WINP_ERROR_IO_PENDING {
+        p.in_flight = true
+        if mode is .CancelTail {
+            let _ = winp_cancel_io_ex(p.handle, p.block)
+        }
+    } else if winp_is_pipe_eof_err(err) {
+        p.closed_eof = true
+        winp_release_idle_read_pipe(mut p)
+    } else {
+        p.closed_eof = true
+        winp_release_idle_read_pipe(mut p)
+        fail std.sys.win_error_to_io(err, program)
+    }
+}
+
+/// Arms one normal overlapped `ReadFile` on `p` via [[winp_arm_read_mode]].
+priv fn winp_arm_read(mut p: WinReadPipe, program: str) fails { std.sys.IoError } {
+    winp_arm_read_mode(mut p, program, .Normal)?
+}
+
+/// Appends `n` bytes from pinned buffer `src_addr` into `out`, enforcing `limit`.
+priv fn winp_append_pinned(mut out: Vec<u8>, src_addr: u64, n: u64, limit: u64, path: str) fails { std.sys.IoError } {
+    if n == 0u64 { return }
+    provide { Arena } {
+        let tmp: [u8] = std.slice.new<u8>(n, 0u8)
+        winp_rt_memcpy(winp_slice_u8_ptr(tmp), 0u64, src_addr, 0u64, n)
+        append_captured(mut out, tmp, limit, path)?
+    }
+}
+
+/// Whether a completed overlapped read appends bytes to the capture buffer or discards them.
+/// `CaptureTail` behaves like `Capture`, and when `p.closed_eof` is already set after
+/// [[winp_cancel_read]], also re-arms one probe read to collect bytes buffered behind a racing
+/// completion (immediately cancelling it if the pipe is empty).
+@derive(Copy)
+priv enum ReadDrain {
+    Capture,
+    CaptureTail(std.sys.RunBudget),
+    Discard,
+}
+
+/// Upper bound on post-cancel tail-read continuations per stream and drain call. Each byte-mode
+/// pipe holds `WINP_PIPE_BUF_BYTES` (64 KiB = 8 `READ_CHUNK`s), so 16 gives 2x headroom per stream
+/// while preventing a continuously writing grandchild on one stream from starving the other or
+/// keeping teardown alive.
+priv const WINP_MAX_CANCEL_TAIL_READS: u64 = 16
+
+/// Upper bound on consecutive non-blocking post-exit IOCP sweep batches so a continuously writing
+/// grandchild or busy sibling cannot starve cancellation or timeout checks.
+priv const WINP_MAX_EXIT_SWEEP_ROUNDS: u64 = 64
+
+/// Handles one IOCP completion packet for `p` under `std.sys.MAX_CAPTURE_BYTES`.
+priv fn winp_on_read_completion(
+    mut p: WinReadPipe,
+    mut out: Vec<u8>,
+    program: str,
+    drain: ReadDrain,
+) fails { std.sys.IoError } {
+    winp_on_read_completion_limited(mut p, mut out, program, std.sys.MAX_CAPTURE_BYTES, drain)?
+}
+
+/// Handles one IOCP completion packet for `p`: `.Capture` and `.CaptureTail` append transferred
+/// bytes up to `limit`, while `.Discard` drops unread bytes without hitting the capture cap. When
+/// `p.closed_eof` was already set by [[winp_cancel_read]], `.Capture` keeps racing bytes and
+/// releases `p`, `.CaptureTail` also probes for buffered bytes behind them, and unexpected non-EOF
+/// read errors still propagate (`ERROR_OPERATION_ABORTED` counts as EOF).
+priv fn winp_on_read_completion_limited(
+    mut p: WinReadPipe,
+    mut out: Vec<u8>,
+    program: str,
+    limit: u64,
+    drain: ReadDrain,
+) fails { std.sys.IoError } {
+    p.in_flight = false
+    if p.handle == 0 || p.block == 0 || (p.closed_eof && (drain is .Discard)) {
+        winp_release_idle_read_pipe(mut p)
+        return
+    }
+    let was_closed = p.closed_eof
+    let capturing = drain is .Capture | .CaptureTail
+    let transferred: u32 = 0
+    let ok: i32 = winp_get_overlapped_result(p.handle, p.block, mut transferred)
+    if ok != 0 {
+        if transferred == 0 {
+            p.closed_eof = true
+            winp_release_idle_read_pipe(mut p)
+        } else {
+            if capturing {
+                let cap_err: Option<std.sys.IoError> = try {
+                    winp_append_pinned(
+                        mut out, p.block + WINP_OV_BYTES, transferred.to_u64(), limit, program,
+                    )?
+                    .None
+                } catch {
+                    e => .Some(e),
+                }
+                if cap_err is .Some(value) {
+                    p.closed_eof = true
+                    winp_release_idle_read_pipe(mut p)
+                    fail value
+                }
+            }
+            if !was_closed {
+                winp_arm_read_mode(mut p, program, .Normal)?
+            } else if drain is .CaptureTail(budget) && !winp_cancel_budget_spent(budget) {
+                // Recheck right before arming so earlier batch entries or capture-buffer appends
+                // that spent the budget cannot start a fresh pending ReadFile.
+                winp_arm_read_mode(mut p, program, .CancelTail)?
+            } else {
+                winp_release_idle_read_pipe(mut p)
+            }
+        }
+    } else {
+        let err: u32 = winp_get_last_error()
+        let cap_err: Option<std.sys.IoError> = if transferred > 0 && capturing {
+            try {
+                winp_append_pinned(
+                    mut out, p.block + WINP_OV_BYTES, transferred.to_u64(), limit, program,
+                )?
+                .None
+            } catch {
+                e => .Some(e),
+            }
+        } else {
+            .None
+        }
+        p.closed_eof = true
+        winp_release_idle_read_pipe(mut p)
+        if !winp_is_pipe_eof_err(err) {
+            fail std.sys.win_error_to_io(err, program)
+        }
+        if cap_err is .Some(value) {
+            fail value
+        }
+    }
+}
+
+/// Requests cancellation of any in-flight read on `p`. Does NOT free `p.block` until the
+/// cancellation completion arrives on IOCP (`p.in_flight` becomes `false`).
+priv fn winp_cancel_read(mut p: WinReadPipe) {
+    p.closed_eof = true
+    if p.in_flight && p.handle != 0u64 && p.block != 0u64 {
+        let _ = winp_cancel_io_ex(p.handle, p.block)
+    } else {
+        winp_release_idle_read_pipe(mut p)
+    }
+}
+
+priv fn winp_child_in_flight(c: WinChild) -> bool {
+    c.out_pipe.in_flight || c.err_pipe.in_flight
+}
+
+/// Maximum IOCP wait slice (ms) for `c` while pipes are in flight: drops to
+/// `WINP_JOBLESS_SLICE_MS` (10 ms) when no Job Object IOCP is attached or after a one-shot job
+/// exit packet arrived before `h_process` signaled.
+priv fn winp_child_iocp_slice_ms(c: WinChild) -> u32 {
+    if c.job_iocp_attached && !c.exit_pending {
+        WINP_IOCP_SLICE_MS
+    } else {
+        WINP_JOBLESS_SLICE_MS
+    }
+}
+
+/// Outcome of inspecting one Job Object IOCP entry against a `WinChild`.
+@derive(Copy)
+priv enum WinJobExit {
+    Ignored,
+    Exited,
+    Pending,
+    Failed { code: u32 },
+}
+
+/// Marks `child.process_exited` (and clears `child.exit_pending`) on a matching job exit packet
+/// only after `child.h_process` signals within `wait_ms`. Windows can post
+/// `JOB_OBJECT_MSG_EXIT_PROCESS` before kernel handle teardown finishes, so an unsignaled exit
+/// sets `child.exit_pending` and returns `.Pending`; callers must not cancel pipes until exited.
+priv fn winp_on_job_exit_within(
+    mut child: WinChild,
+    entries_ptr: u64,
+    off: u64,
+    wait_ms: u32,
+) -> WinJobExit {
+    if child.process_exited || child.h_process == 0 {
+        return .Ignored
+    }
+    let msg = winp_load_u32_le(entries_ptr, off + WINP_OV_ENTRY_OFF_TRANSFERRED)
+    let ev_pid = winp_rt_load_u64(entries_ptr, off + WINP_OV_ENTRY_OFF_OVERLAPPED)
+    let is_exit = msg == WINP_JOB_MSG_EXIT_PROCESS || msg == WINP_JOB_MSG_ABNORMAL_EXIT_PROCESS
+    if !is_exit || ev_pid != child.pid.to_u64() {
+        return .Ignored
+    }
+    let waited = winp_wait_single(child.h_process, wait_ms)
+    if waited == WINP_WAIT_OBJECT_0 {
+        child.process_exited = true
+        child.exit_pending = false
+        .Exited
+    } else if waited == WINP_WAIT_TIMEOUT {
+        child.exit_pending = true
+        .Pending
+    } else {
+        .Failed { code: winp_get_last_error() }
+    }
+}
+
+/// Non-blocking [[winp_on_job_exit_within]] for interactive pipe loops that must honor caller
+/// deadlines, cancellation scopes, and scheduler blocking brackets.
+priv fn winp_on_job_notification(mut child: WinChild, entries_ptr: u64, off: u64) {
+    let _ = winp_on_job_exit_within(mut child, entries_ptr, off, 0)
+}
+
+priv fn winp_kill_child_tree(mut c: WinChild) {
+    if c.h_job != 0u64 && c.grouped {
+        let _ = winp_terminate_job(c.h_job, WINP_KILL_EXIT_CODE)
+    } else if c.h_process != 0u64 {
+        let _ = winp_terminate_process(c.h_process, WINP_KILL_EXIT_CODE)
+    }
+}
+
+/// Computes remaining budget in milliseconds for `GetQueuedCompletionStatusEx`, or `None` when
+/// no timeout is set; returns `Some(0u32)` if the budget is already spent.
+priv fn winp_budget_wait_ms(budget: std.sys.RunBudget) -> Option<u32> {
+    if budget.limit_ns == 0u64 {
+        return .None
+    }
+    let now: u64 = std.rt.monotonic_ns()
+    let spent: u64 = if now > budget.started { now - budget.started } else { 0u64 }
+    if spent >= budget.limit_ns {
+        return .Some(0u32)
+    }
+    let left_ns: u64 = budget.limit_ns - spent
+    Option.Some(std.sys.poll_timeout_ms(.Some(left_ns)).to_u32())
+}
+
+/// Waits up to `wait_ms` for `c.h_process` to signal, closes process & job handles, and returns
+/// `None` if the wait timed out before the process exited. When `c` was already reaped by
+/// `win_pipe_try_wait`, closes any retained `c.h_job` and returns the cached exit status.
+priv fn winp_reap_child_handles_bounded(mut c: WinChild, wait_ms: u32) -> Option<std.sys.Exit> {
+    if c.reaped {
+        if c.h_job != 0 {
+            winp_close_handle(c.h_job)
+            c.h_job = 0
+        }
+        return .Some(c.exit)
+    }
+    let result: Option<std.sys.Exit> = if c.h_process != 0u64 {
+        let w: u32 = winp_wait_single(c.h_process, wait_ms)
+        let out: Option<std.sys.Exit> = if w == WINP_WAIT_TIMEOUT {
+            Option.None
+        } else {
+            let code: u32 = 0u32
+            let ok: i32 = winp_get_exit_code_process(c.h_process, mut code)
+            Option.Some(if ok != 0 { std.sys.win_exit_code_to_exit(code) } else { std.sys.Exit.Unknown })
+        }
+        winp_close_handle(c.h_process)
+        c.h_process = 0u64
+        out
+    } else {
+        Option.Some(std.sys.Exit.Unknown)
+    }
+    if c.h_job != 0u64 {
+        winp_close_handle(c.h_job)
+        c.h_job = 0u64
+    }
+    c.reaped = true
+    c.exit_pending = false
+    c.exit = match result {
+        .Some(value) => value,
+        .None => std.sys.Exit.Unknown,
+    }
+    result
+}
+
+/// Waits for `c.h_process` to signal, reads its 32-bit `DWORD` exit code, closes process & job
+/// handles, and converts the code via `win_exit_code_to_exit`.
+priv fn winp_reap_child_handles(mut c: WinChild) -> std.sys.Exit {
+    match winp_reap_child_handles_bounded(mut c, WINP_INFINITE) {
+        .Some(value) => value,
+        .None => std.sys.Exit.Unknown,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-child event-driven IOCP runner (`SystemProcess.run_status`)
+// ---------------------------------------------------------------------------
+
+/// Drains IOCP completions for one `WinChild` under `std.sys.MAX_CAPTURE_BYTES`.
+priv fn winp_drain_single_child(
+    iocp: u64,
+    entries_ptr: u64,
+    mut child: WinChild,
+    program: str,
+    mut out_bytes: Vec<u8>,
+    mut err_bytes: Vec<u8>,
+) fails { std.sys.IoError } {
+    winp_drain_single_child_limited(iocp, entries_ptr, mut child, program, std.sys.MAX_CAPTURE_BYTES, mut out_bytes, mut err_bytes)?
+}
+
+/// Drains IOCP completions for one `WinChild` until the child exits and all pipes reach EOF or
+/// are cleanly cancelled, appending at most `limit` bytes to each captured stream.
+priv fn winp_drain_single_child_limited(
+    iocp: u64,
+    entries_ptr: u64,
+    mut child: WinChild,
+    program: str,
+    limit: u64,
+    mut out_bytes: Vec<u8>,
+    mut err_bytes: Vec<u8>,
+) fails { std.sys.IoError } {
+    winp_arm_read(mut child.out_pipe, program)?
+    winp_arm_read(mut child.err_pipe, program)?
+
+    let drain_err: Option<std.sys.IoError> = Option.None
+    let exit_sweeps: u64 = 0
+    loop {
+        if child.process_exited && !winp_child_in_flight(child) {
+            break
+        }
+        if !child.process_exited && child.h_process != 0u64 {
+            if winp_wait_single(child.h_process, 0u32) == WINP_WAIT_OBJECT_0 {
+                child.process_exited = true
+                child.exit_pending = false
+            }
+        }
+        if child.process_exited {
+            // Child exited! Do a 0ms non-blocking IOCP sweep to grab any already-buffered bytes
+            // written right before exit, then cancel any still-open pipe held by a grandchild.
+            let removed: u32 = 0
+            let sweep_ok = winp_get_completions(iocp, entries_ptr, WINP_IOCP_BATCH, mut removed, 0)
+            if sweep_ok == 0 {
+                let err = winp_get_last_error()
+                if err != WINP_WAIT_TIMEOUT && drain_err is .None {
+                    drain_err = .Some(std.sys.win_error_to_io(err, program))
+                }
+            } else if removed > 0 {
+                let had_pipe_data: bool = false
+                for i in 0u64..removed.to_u64() {
+                    let off: u64 = i * WINP_OV_BYTES
+                    let key: u64 = winp_rt_load_u64(entries_ptr, off + WINP_OV_ENTRY_OFF_KEY)
+                    if key == 0u64 || key == 1u64 {
+                        had_pipe_data = true
+                        let step_err: Option<std.sys.IoError> = try {
+                            if key == 0u64 {
+                                winp_on_read_completion_limited(mut child.out_pipe, mut out_bytes, program, limit, ReadDrain.Capture)?
+                            } else {
+                                winp_on_read_completion_limited(mut child.err_pipe, mut err_bytes, program, limit, ReadDrain.Capture)?
+                            }
+                            Option.None
+                        } catch {
+                            e => Option.Some(e),
+                        }
+                        if step_err is .Some(_) && drain_err is .None {
+                            drain_err = step_err
+                        }
+                    }
+                }
+                exit_sweeps += 1
+                if (had_pipe_data || removed == WINP_IOCP_BATCH)
+                    && exit_sweeps < WINP_MAX_EXIT_SWEEP_ROUNDS
+                    && drain_err is .None
+                {
+                    continue
+                }
+            }
+            winp_cancel_read(mut child.out_pipe)
+            winp_cancel_read(mut child.err_pipe)
+            break
+        }
+
+        // Check run budget before waiting.
+        let wait_ms: u32 = match winp_budget_wait_ms(child.budget) {
+            .Some(0u32) => {
+                if winp_wait_single(child.h_process, 0u32) == WINP_WAIT_OBJECT_0 {
+                    child.process_exited = true
+                    child.exit_pending = false
+                    continue
+                }
+                child.spent = true
+                winp_kill_child_tree(mut child)
+                winp_cancel_read(mut child.out_pipe)
+                winp_cancel_read(mut child.err_pipe)
+                break
+            },
+            .Some(ms) => ms,
+            .None => WINP_INFINITE,
+        }
+
+        // When NO pipe reads are in flight, ALWAYS wait directly on `h_process` (zero risk of
+        // hanging forever if a job notification was dropped or never associated!).
+        if !winp_child_in_flight(child) {
+            let w: u32 = winp_wait_single(child.h_process, wait_ms)
+            if w == WINP_WAIT_OBJECT_0 {
+                child.process_exited = true
+                child.exit_pending = false
+            }
+            continue
+        }
+
+        // Pipes ARE in flight: bound IOCP wait slice so a dropped job notification can never hang.
+        let max_slice = winp_child_iocp_slice_ms(child)
+        let iocp_wait_ms: u32 = if wait_ms > max_slice { max_slice } else { wait_ms }
+        let removed: u32 = 0u32
+        let ok: i32 = winp_get_completions(iocp, entries_ptr, WINP_IOCP_BATCH, mut removed, iocp_wait_ms)
+        if ok == 0 {
+            let err: u32 = winp_get_last_error()
+            if err != WINP_WAIT_TIMEOUT {
+                drain_err = Option.Some(std.sys.win_error_to_io(err, program))
+                break
+            }
+            continue
+        }
+
+        for i in 0u64..removed.to_u64() {
+            let off: u64 = i * WINP_OV_BYTES
+            let key: u64 = winp_rt_load_u64(entries_ptr, off + WINP_OV_ENTRY_OFF_KEY)
+            if key == 0u64 || key == 1u64 {
+                let step_err: Option<std.sys.IoError> = try {
+                    if key == 0u64 {
+                        winp_on_read_completion_limited(mut child.out_pipe, mut out_bytes, program, limit, ReadDrain.Capture)?
+                    } else {
+                        winp_on_read_completion_limited(mut child.err_pipe, mut err_bytes, program, limit, ReadDrain.Capture)?
+                    }
+                    Option.None
+                } catch {
+                    e => Option.Some(e),
+                }
+                if step_err is .Some(_) && drain_err is .None {
+                    drain_err = step_err
+                }
+            }
+        }
+        if drain_err is .Some(_) {
+            winp_kill_child_tree(mut child)
+            winp_cancel_read(mut child.out_pipe)
+            winp_cancel_read(mut child.err_pipe)
+            break
+        }
+        for i in 0u64..removed.to_u64() {
+            let off: u64 = i * WINP_OV_BYTES
+            let key: u64 = winp_rt_load_u64(entries_ptr, off + WINP_OV_ENTRY_OFF_KEY)
+            if key == 2 {
+                let exit_wait_ms = winp_budget_wait_ms(child.budget) ?? WINP_INFINITE
+                if winp_on_job_exit_within(mut child, entries_ptr, off, exit_wait_ms)
+                    is .Failed { code }
+                {
+                    if drain_err is .None {
+                        drain_err = .Some(std.sys.win_error_to_io(code, program))
+                    }
+                }
+            }
+        }
+        if drain_err is .Some {
+            winp_kill_child_tree(mut child)
+            winp_cancel_read(mut child.out_pipe)
+            winp_cancel_read(mut child.err_pipe)
+            break
+        }
+        continue
+    }
+
+    // Drain any cancelled in-flight completions BEFORE freeing pipe buffers or closing handles.
+    let cancel_drain = if child.process_exited && !child.spent && drain_err is .None {
+        ReadDrain.CaptureTail(winp_stuck_reap_budget())
+    } else {
+        ReadDrain.Discard
+    }
+    let cancel_error = winp_drain_cancelled_single_into(
+        iocp, entries_ptr, mut child, program, limit, cancel_drain, mut out_bytes, mut err_bytes,
+    )
+    if !(cancel_drain is .Discard) && cancel_error is .Some && drain_err is .None {
+        drain_err = cancel_error
+    }
+    if drain_err is .Some(value) {
+        fail value
+    }
+}
+
+/// Releases `p` only after its IOCP completion packet has been dequeued (`!p.in_flight`).
+/// Never probes `GetOverlappedResult` to clear `in_flight` without dequeuing from the IOCP: if
+/// `p.in_flight` is still `true`, closes `p.handle` (unblocking any writer) and sets
+/// `p.closed_eof = true`, leaving the pinned `OVERLAPPED` `p.block` leaked to guarantee zero UAF.
+priv fn winp_finalize_cancelled_read_pipe(mut p: WinReadPipe) {
+    if !p.in_flight {
+        winp_release_idle_read_pipe(mut p)
+    } else {
+        if p.handle != 0u64 {
+            winp_close_handle(p.handle)
+            p.handle = 0u64
+        }
+        p.closed_eof = true
+    }
+}
+
+priv fn winp_child_drainable_in_flight(c: WinChild) -> bool {
+    (c.out_pipe.in_flight && c.out_pipe.handle != 0u64)
+        || (c.err_pipe.in_flight && c.err_pipe.handle != 0u64)
+}
+
+priv fn winp_stuck_reap_budget() -> std.sys.RunBudget {
+    std.sys.RunBudget {
+        started: std.rt.monotonic_ns(),
+        limit_ns: WINP_STUCK_REAP_MS.to_u64() * 1_000_000,
+    }
+}
+
+/// Returns the next IOCP wait slice (ms) for a bounded cancellation drain, guaranteeing one final
+/// 0 ms poll after `budget` is spent before returning `.None`.
+priv fn winp_cancel_drain_wait_ms(
+    budget: std.sys.RunBudget,
+    mut polled_after_expiry: bool,
+) -> Option<u32> {
+    match winp_budget_wait_ms(budget) {
+        .Some(0) | .None => if polled_after_expiry {
+            .None
+        } else {
+            polled_after_expiry = true
+            .Some(0)
+        },
+        .Some(ms) => .Some(ms),
+    }
+}
+
+/// Returns `true` once a bounded cancellation-drain `budget` has no remaining time (`limit_ns == 0`
+/// counts as spent, matching [[winp_cancel_drain_wait_ms]]).
+priv fn winp_cancel_budget_spent(budget: std.sys.RunBudget) -> bool {
+    winp_budget_wait_ms(budget) is .Some(0) | .None
+}
+
+/// Chooses the [[ReadDrain]] mode for one cancelled stream's completion. Downgrades `.CaptureTail`
+/// to `.Capture` once its `budget` is spent (including when `winp_get_completions` returns right
+/// after expiry, before `polled_after_expiry` flips) or once `stream_tails` reaches
+/// `WINP_MAX_CANCEL_TAIL_READS`.
+priv fn winp_cancel_step_drain(
+    drain: ReadDrain,
+    polled_after_expiry: bool,
+    stream_tails: u64,
+) -> ReadDrain {
+    let .CaptureTail(budget) = drain else { return drain }
+    if polled_after_expiry
+        || winp_cancel_budget_spent(budget)
+        || stream_tails >= WINP_MAX_CANCEL_TAIL_READS
+    {
+        .Capture
+    } else {
+        .CaptureTail(budget)
+    }
+}
+
+/// Drains IOCP up to `WINP_STUCK_REAP_MS` while either pipe still has an open handle with an
+/// in-flight read (skipping already-finalized pipes whose handle was closed), then finalizes each
+/// pipe via [[winp_finalize_cancelled_read_pipe]]. Under `.CaptureTail`, bytes from a read that
+/// finished before `CancelIoEx` took effect (plus up to `WINP_MAX_CANCEL_TAIL_READS` buffered
+/// follow-up reads per stream while `budget` remains) are appended up to `limit`.
+priv fn winp_drain_cancelled_single_into(
+    iocp: u64,
+    entries_ptr: u64,
+    mut child: WinChild,
+    program: str,
+    limit: u64,
+    drain: ReadDrain,
+    mut out_bytes: Vec<u8>,
+    mut err_bytes: Vec<u8>,
+) -> Option<std.sys.IoError> {
+    winp_cancel_read(mut child.out_pipe)
+    winp_cancel_read(mut child.err_pipe)
+    let budget = match drain {
+        .CaptureTail(b) => b,
+        .Capture | .Discard => winp_stuck_reap_budget(),
+    }
+    let polled_after_expiry = false
+    let out_tails: u64 = 0
+    let err_tails: u64 = 0
+    let first_error: Option<std.sys.IoError> = .None
+    while winp_child_drainable_in_flight(child) {
+        let .Some(wait_ms) = winp_cancel_drain_wait_ms(budget, mut polled_after_expiry) else {
+            break
+        }
+        let removed: u32 = 0
+        if winp_get_completions(iocp, entries_ptr, WINP_IOCP_BATCH, mut removed, wait_ms) == 0 {
+            let err = winp_get_last_error()
+            if err == WINP_WAIT_TIMEOUT {
+                if !polled_after_expiry { continue }
+                break
+            }
+            if first_error is .None {
+                first_error = .Some(std.sys.win_error_to_io(err, program))
+            }
+            break
+        }
+        for i in 0..removed.to_u64() {
+            let key = winp_rt_load_u64(entries_ptr, i * WINP_OV_BYTES + WINP_OV_ENTRY_OFF_KEY)
+            if key == 0 || key == 1 {
+                let base_drain = if first_error is .Some { ReadDrain.Discard } else { drain }
+                let stream_tails = if key == 0 { out_tails } else { err_tails }
+                let step_drain = winp_cancel_step_drain(
+                    base_drain, polled_after_expiry, stream_tails,
+                )
+                let step_error: Option<std.sys.IoError> = try {
+                    if key == 0 {
+                        winp_on_read_completion_limited(
+                            mut child.out_pipe, mut out_bytes, program, limit, step_drain,
+                        )?
+                    } else {
+                        winp_on_read_completion_limited(
+                            mut child.err_pipe, mut err_bytes, program, limit, step_drain,
+                        )?
+                    }
+                    .None
+                } catch {
+                    e => .Some(e),
+                }
+                if step_drain is .CaptureTail {
+                    if key == 0 && child.out_pipe.in_flight {
+                        out_tails += 1
+                    } else if key == 1 && child.err_pipe.in_flight {
+                        err_tails += 1
+                    }
+                }
+                if step_error is .Some && first_error is .None {
+                    first_error = step_error
+                }
+            }
+        }
+    }
+    winp_finalize_cancelled_read_pipe(mut child.out_pipe)
+    winp_finalize_cancelled_read_pipe(mut child.err_pipe)
+    first_error
+}
+
+/// Discarding wrapper over [[winp_drain_cancelled_single_into]] for abort, close, and error paths.
+priv fn winp_drain_cancelled_single(iocp: u64, entries_ptr: u64, mut child: WinChild) {
+    let unused_out: Vec<u8> = Vec.new()
+    let unused_err: Vec<u8> = Vec.new()
+    let _ = winp_drain_cancelled_single_into(
+        iocp, entries_ptr, mut child, "", 0, .Discard, mut unused_out, mut unused_err,
+    )
+}
+
+priv fn win_run_child_raw(cmd: std.sys.Command, limit: Option<u64>) -> std.sys.BytesOutput fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, cmd.program)
+    }
+    let iocp: u64 = winp_create_iocp(WINP_INVALID_HANDLE, 0u64, 0u64)
+    if iocp == 0u64 {
+        fail std.sys.win_error_to_io(winp_get_last_error(), cmd.program)
+    }
+    let entries_ptr: u64 = try { winp_alloc_zeroed(WINP_IOCP_BATCH.to_u64() * WINP_OV_BYTES)? } catch {
+        e => {
+            winp_close_handle(iocp)
+            fail e
+        },
+    }
+    let group: WinGroupMode = if cmd.timeout_ns > 0u64 { WinGroupMode.KillTree } else { WinGroupMode.Ungrouped }
+    let console: WinConsoleMode = win_console_for(false, cmd.stdout, cmd.stderr)
+    let child: WinChild = try {
+        winp_spawn_child(cmd, iocp, 0u64, 1u64, 2u64, WinStdinMode.Null, group, console)?
+    } catch {
+        e => {
+            std.rt.cell_free(entries_ptr)
+            winp_close_handle(iocp)
+            fail e
+        },
+    }
+    let out_bytes: Vec<u8> = Vec.new()
+    let err_bytes: Vec<u8> = Vec.new()
+    let too_large: bool = false
+    let drain_err: Option<std.sys.IoError> = try {
+        match limit {
+            .Some(lim) => {
+                let cap: u64 = if lim == 0u64 { std.sys.MAX_CAPTURE_BYTES } else { lim }
+                winp_drain_single_child_limited(iocp, entries_ptr, mut child, cmd.program, cap, mut out_bytes, mut err_bytes)?
+            },
+            .None => winp_drain_single_child(iocp, entries_ptr, mut child, cmd.program, mut out_bytes, mut err_bytes)?,
+        }
+        Option.None
+    } catch {
+        e => {
+            if limit is .Some(_) {
+                match e.kind {
+                    std.sys.IoKind.Other { code } => {
+                        if code == CAPTURE_TOO_BIG_ERRNO { too_large = true }
+                    },
+                    _ => (),
+                }
+            }
+            Option.Some(e)
+        },
+    }
+    if drain_err is .Some(_) {
+        winp_kill_child_tree(mut child)
+        winp_drain_cancelled_single(iocp, entries_ptr, mut child)
+    }
+    let status: std.sys.Exit = winp_reap_child_handles(mut child)
+    std.rt.cell_free(entries_ptr)
+    winp_close_handle(iocp)
+    if drain_err is .Some(e) {
+        if !too_large { fail e }
+    } else if child.spent {
+        fail std.sys.io(std.sys.IoKind.TimedOut, cmd.program)
+    }
+    let now = std.rt.monotonic_ns()
+    let elapsed_ms = if now > child.budget.started {
+        (now - child.budget.started) / 1_000_000
+    } else {
+        0
+    }
+    std.sys.BytesOutput {
+        status,
+        stdout: out_bytes,
+        stderr: err_bytes,
+        truncated: too_large,
+        timed_out: child.spent,
+        elapsed_ms,
+    }
+}
+
+priv fn win_run_child(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+    let raw: std.sys.BytesOutput = win_run_child_raw(cmd, .None)?
+    std.sys.Output {
+        status: raw.status,
+        stdout: std.sys.decode_utf8_lossy(raw.stdout),
+        stderr: std.sys.decode_utf8_lossy(raw.stderr),
+        elapsed_ms: raw.elapsed_ms,
+    }
+}
+
+/// `run_bytes`'s Win32 body: the exact `win_run_child` IOCP path, but stdout stays raw bytes and
+/// each stream stops at `limit` (`0` means `std.sys.MAX_CAPTURE_BYTES`). A cap overflow kills the
+/// child tree and answers the bytes captured so far with `truncated` set; any other drain failure
+/// propagates after the child is killed and reaped.
+priv fn win_run_child_bytes(cmd: std.sys.Command, limit: u64) -> std.sys.BytesOutput fails { std.sys.IoError } {
+    win_run_child_raw(cmd, .Some(limit))?
+}

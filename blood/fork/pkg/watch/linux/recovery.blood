@@ -1,0 +1,811 @@
+/// Watch liveness checks, overflow recovery, root rearm, and rescan.
+namespace watch
+
+/// The one fault every dead watcher raises: a real error instead of an endless `0 events`.
+priv fn dead_watch(what: str) -> std.sys.IoError {
+    std.sys.io_of(std.os.EBADF, what)
+}
+
+priv fn path_file_id(path: [u8]) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat_os(std.path.OsPath.from_bytes(path))?
+        st.file_id()
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn file_id_displaced(expected: Option<std.sys.FileId>, actual: Option<std.sys.FileId>) -> bool {
+    match expected {
+        .Some(a) => match actual {
+            .Some(b) => !file_id_eq(a, b),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+@derive(Copy)
+priv enum FileIdProbe {
+    Same,
+    Displaced,
+    Error,
+}
+
+priv fn io_kind_is_displaced(kind: std.sys.IoKind) -> bool {
+    match kind {
+        std.sys.IoKind.NotFound | std.sys.IoKind.NotDir => true,
+        std.sys.IoKind.Other { code } => code == std.os.ELOOP,
+        _ => false,
+    }
+}
+
+/// Checks via `lstat` (`std.sys.Fs.stat_os`, matching `attach`'s capture under `IN_DONT_FOLLOW`)
+/// whether `path` still names the same directory `expected`, distinguishing confirmed displacement
+/// (`Displaced`) from transient or permission errors (`Error`).
+priv fn probe_root_file_id(path: [u8], expected: std.sys.FileId) -> FileIdProbe needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat_os(std.path.OsPath.from_bytes(path))?
+        if !(st.kind is std.sys.FileKind.Dir) { return FileIdProbe.Displaced }
+        match st.file_id() {
+            .Some(actual) => if file_id_eq(expected, actual) { FileIdProbe.Same } else { FileIdProbe.Displaced },
+            .None => FileIdProbe.Error,
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if io_kind_is_displaced(kind) { FileIdProbe.Displaced } else { FileIdProbe.Error }
+        },
+    }
+}
+
+priv fn guard_owns_ifd(guard_ep: i32, ifd: i32, token: u64) -> bool needs { std.sys.Fs } {
+    ifd >= 0i32 && std.sys.pal_watch_linux_guard_owns(guard_ep, ifd, token)
+}
+
+priv fn guard_owns_ep(guard_ep: i32, ep: i32, token: u64) -> bool needs { std.sys.Fs } {
+    ep >= 0i32 && token != 0u64 && std.sys.pal_watch_linux_guard_owns(guard_ep, ep, token ^ 1u64)
+}
+
+priv fn fd_distinct_from(fd: i32, a: i32, b: i32, c: i32) -> bool {
+    fd >= 0i32 && fd != a && fd != b && fd != c
+}
+
+/// Closes only those descriptors from `(old_ifd, old_ep)` still verified as owned by
+/// `(old_guard, old_tok)` (and distinct from the replacement triple), then closes `old_guard`
+/// itself only when at least one guarded descriptor was verified live so unrelated descriptors
+/// are never closed even if all exposed descriptors were already closed and reused.
+priv fn close_guarded_handles(
+    old_ifd: i32,
+    old_ep: i32,
+    old_guard: i32,
+    old_tok: u64,
+    keep_ifd: i32,
+    keep_ep: i32,
+    keep_guard: i32,
+) needs { std.sys.Fs } {
+    let guard_distinct: bool = fd_distinct_from(old_guard, keep_ifd, keep_ep, keep_guard)
+    let close_ifd: i32 = if guard_distinct
+        && fd_distinct_from(old_ifd, keep_ifd, keep_ep, keep_guard)
+        && guard_owns_ifd(old_guard, old_ifd, old_tok) {
+        old_ifd
+    } else {
+        -1i32
+    }
+    let close_ep: i32 = if guard_distinct
+        && fd_distinct_from(old_ep, keep_ifd, keep_ep, keep_guard)
+        && guard_owns_ep(old_guard, old_ep, old_tok) {
+        old_ep
+    } else {
+        -1i32
+    }
+    let close_guard: i32 = if guard_distinct && (close_ifd >= 0i32 || close_ep >= 0i32) {
+        old_guard
+    } else {
+        -1i32
+    }
+    if close_ifd >= 0i32 || close_ep >= 0i32 {
+        std.sys.pal_watch_linux_close(close_ifd, close_ep)
+    }
+    if close_guard >= 0i32 {
+        std.sys.pal_watch_linux_close(-1i32, close_guard)
+    }
+}
+
+/// Whether `lw.ifd` still names the exact `inotify` open file description registered in
+/// `lw.guard_ep`, invalidating the stored number once it no longer matches so later operations or
+/// `close()` never touch an unrelated descriptor (including another `inotify` instance).
+priv fn check_ifd_live(mut lw: LinuxWatch) -> bool needs { std.sys.Fs } {
+    if guard_owns_ifd(lw.guard_ep, lw.ifd, lw.guard_token) { return true }
+    lw.ifd = -1i32
+    false
+}
+
+/// Whether `lw.ep` still names the exact `epoll` open file description registered in
+/// `lw.guard_ep`, invalidating the stored number once it no longer matches so later waits,
+/// overflow, or `close()` never touch an unrelated descriptor (including another `epoll` instance).
+priv fn LinuxWatch.check_ep_live(mut lw: LinuxWatch) -> bool needs { std.sys.Fs } {
+    if guard_owns_ep(lw.guard_ep, lw.ep, lw.guard_token) { return true }
+    lw.ep = -1i32
+    false
+}
+
+/// Drains every queued event. `expect_data` is set when `epoll` has just reported the descriptor
+/// readable: an empty first read then means the inotify descriptor was closed underneath the
+/// watcher (a stray `close_range`, a double close, a reused number) rather than a drained queue.
+/// The Linux PAL collapses every `read` errno into `-1`, so an empty first read is checked
+/// against the descriptor's identity as well: a dead watcher fails instead of idling at
+/// `0 events` forever.
+pub fn LinuxWatch.pump(mut lw: LinuxWatch, mut core: Core, expect_data: bool) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if lw.ifd < 0i32 || !check_ifd_live(mut lw) { fail dead_watch("inotify read") }
+    let buf: Vec<u8> = std.mem.take(mut lw.read_buf)
+    defer lw.read_buf = move buf
+    if buf.len() < READ_BUF_LEN { buf = Vec.filled(READ_BUF_LEN, 0u8) }
+    let got: u64 = 0u64
+    let first: bool = true
+    let saw_overflow: bool = lw.need_overflow
+    loop {
+        if lw.ifd < 0i32 { fail dead_watch("inotify read") }
+        let n: i64 = std.sys.pal_watch_linux_read(lw.ifd, mut buf[0u64..READ_BUF_LEN])
+        if n <= 0i64 {
+            // An empty first read is only quiet when the queue was merely drained: a live
+            // readiness signal or a vanished inotify descriptor both mean the watcher died.
+            if first && (!check_ifd_live(mut lw) || expect_data) { fail dead_watch("inotify read") }
+            break
+        }
+        first = false
+        let chunk_len: u64 = n.to_u64()
+        let chunk: [u8] = buf[0u64..chunk_len]
+        if saw_overflow {
+            got += count_events(chunk)
+            continue
+        }
+        let (n_ev, hit_ov): (u64, bool) = ingest_chunk(mut lw, mut core, chunk, true)
+        got += n_ev
+        if hit_ov { saw_overflow = true }
+    }
+    if saw_overflow {
+        lw.overflow_already_drained(mut core)
+    } else {
+        let need_after: bool = got > 0u64
+            || lw.ambig_buf.len() > 0u64
+            || lw.renamed.len() > 0u64
+            || lw.landed.len() > 0u64
+            || lw.deferred_new.len() > 0u64
+            || lw.reconcile.len() > 0u64
+            || lw.pruned_wds.slots.len() > 0u64
+            || lw.has_blind_root
+        if need_after { after_batch(mut lw, mut core) }
+    }
+    got
+}
+
+pub fn LinuxWatch.poll_once(
+    mut lw: LinuxWatch,
+    mut core: Core,
+    timeout_ns: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if lw.ep < 0i32 || !lw.check_ep_live() { fail dead_watch("epoll_wait") }
+    if lw.ifd < 0i32 || !check_ifd_live(mut lw) { fail dead_watch("inotify wait") }
+    if lw.need_overflow {
+        lw.overflow(mut core)
+        return 1u64
+    }
+    let wait_res: Result<bool, std.sys.IoError> = try std.sys.pal_watch_linux_wait(lw.ep, ns_to_ms_i32(timeout_ns))
+    let ready: bool = match move wait_res {
+        .Ok(r) => r,
+        .Err(err) => {
+            let _ = lw.check_ep_live()
+            fail err
+        },
+    }
+    if ready {
+        let _ = lw.pump(mut core, true)?
+        1u64
+    } else {
+        // Nothing ready is only healthy while the inotify descriptor is still ours: once it is
+        // closed the kernel drops it from `epoll` and the wait can never report it again.
+        if !check_ifd_live(mut lw) { fail dead_watch("inotify wait") }
+        0u64
+    }
+}
+
+priv fn LinuxWatch.retire_displaced_root(mut lw: LinuxWatch, mut core: Core, slab_id: u32, rec_pub: u32) needs { std.sys.Fs } {
+    if lw.dirs.is_live(slab_id) {
+        drop_subtree_in(mut lw, slab_id, rec_pub)
+    }
+    retire_root(mut lw, mut core, slab_id, rec_pub)
+}
+
+priv fn LinuxWatch.discard_unbound_add(mut lw: LinuxWatch, mut core: Core, res: std.sys.LinuxWatchAdd) needs { std.sys.Fs } {
+    if res.wd < 0i32 { return }
+    match res.kind {
+        std.sys.LinuxWatchAddKind.Created => {
+            retire_recycled_wd(mut lw, mut core, res.wd)
+            if lw.dirs.dir_of_wd(res.wd) is .None { remove_watch(mut lw, res.wd) }
+        },
+        std.sys.LinuxWatchAddKind.Existing | std.sys.LinuxWatchAddKind.ExistingUnpinned => {
+            if lw.dirs.dir_of_wd(res.wd) is .None { remove_watch(mut lw, res.wd) }
+        },
+        std.sys.LinuxWatchAddKind.Ambiguous | std.sys.LinuxWatchAddKind.PinFailed | std.sys.LinuxWatchAddKind.Displaced | std.sys.LinuxWatchAddKind.Failed => (),
+    }
+}
+
+priv fn rearm_unbound_root_apply(
+    mut lw: LinuxWatch,
+    mut core: Core,
+    r: LinuxRoot,
+    rec_pub: u32,
+    id_gen: u32,
+    res: std.sys.LinuxWatchAdd,
+    post: FileIdProbe,
+) -> bool needs { std.sys.Fs } {
+    if res.kind is std.sys.LinuxWatchAddKind.Displaced {
+        lw.retire_displaced_root(mut core, r.slab_id, rec_pub)
+        return false
+    }
+    match post {
+        FileIdProbe.Same => {
+            let _ = watch_dir_apply(mut lw, mut core, r.slab_id, r.slab_id, rec_pub, id_gen, id_gen, res)
+            let bound: bool = lw.dirs.is_live(r.slab_id) && pub_id_of_slab(lw, r.slab_id) == .Some(r.pub_id) && lw.dirs.record(r.slab_id).wd >= 0i32
+            if bound { close_root_pin(mut lw, r.slab_id) }
+            bound
+        },
+        FileIdProbe.Displaced => {
+            if res.kind is std.sys.LinuxWatchAddKind.Ambiguous { lw.need_overflow = true }
+            lw.discard_unbound_add(mut core, res)
+            if lw.dirs.is_live(r.slab_id) && pub_id_of_slab(lw, r.slab_id) == .Some(r.pub_id) {
+                lw.retire_displaced_root(mut core, r.slab_id, rec_pub)
+            } else {
+                close_root_pin(mut lw, r.slab_id)
+            }
+            false
+        },
+        FileIdProbe.Error => {
+            if res.kind is std.sys.LinuxWatchAddKind.Ambiguous { lw.need_overflow = true }
+            lw.discard_unbound_add(mut core, res)
+            core.watch_errors += 1u64
+            false
+        },
+    }
+}
+
+/// Rearms an unbound (`wd < 0`) root, requiring both its saved `file_id` and a live (`st_nlink > 0`)
+/// inode pin descriptor held continuously across the unbound interval (so `(st_dev, st_ino)` cannot
+/// be recycled). Verifies the pin and `lstat` before and after the pinned `add_watch`, closes the
+/// pin once bound, retires immediately if the pin is missing/unlinked or displacement is confirmed,
+/// and returns `true` only when `r` remains live and bound (`wd >= 0`).
+priv fn LinuxWatch.rearm_unbound_root(
+    mut lw: LinuxWatch,
+    mut core: Core,
+    r: LinuxRoot,
+    rec_pub: u32,
+) -> bool needs { std.sys.Fs } {
+    let .Some(expected) = r.file_id else {
+        lw.retire_displaced_root(mut core, r.slab_id, rec_pub)
+        return false
+    }
+    let pin_fd: i32 = root_pin_fd(lw, r.slab_id, r.pub_id)
+    if pin_fd < 0i32 || !std.sys.pal_watch_linux_pin_is_live(pin_fd, expected) {
+        lw.retire_displaced_root(mut core, r.slab_id, rec_pub)
+        return false
+    }
+    if !lw.dirs.write_path(r.slab_id, mut lw.full) {
+        core.watch_errors += 1u64
+        return false
+    }
+    match probe_root_file_id(lw.full.view_of(), expected) {
+        FileIdProbe.Same => (),
+        FileIdProbe.Displaced => {
+            lw.retire_displaced_root(mut core, r.slab_id, rec_pub)
+            return false
+        },
+        FileIdProbe.Error => {
+            core.watch_errors += 1u64
+            return false
+        },
+    }
+    if !check_ifd_live(mut lw) {
+        core.watch_errors += 1u64
+        return false
+    }
+    let id_gen: u32 = slab_gen(lw.dirs, r.slab_id)
+    let raw: std.sys.LinuxWatchAdd = std.sys.pal_watch_linux_add_watch_if_id(
+        lw.ifd, lw.full.view_of(), WATCH_MASK, expected, lw.allow_proc,
+    )
+    let res: std.sys.LinuxWatchAdd = resolve_add_checked(lw, lw.full.view_of(), raw)
+    let post: FileIdProbe = if (res.kind is std.sys.LinuxWatchAddKind.Displaced) || !std.sys.pal_watch_linux_pin_is_live(pin_fd, expected) {
+        FileIdProbe.Displaced
+    } else {
+        probe_root_file_id(lw.full.view_of(), expected)
+    }
+    rearm_unbound_root_apply(mut lw, mut core, r, rec_pub, id_gen, res, post)
+}
+
+priv fn rearm_root(
+    mut lw: LinuxWatch,
+    mut core: Core,
+    r: LinuxRoot,
+    mode: WalkMode,
+    prune: bool,
+    verify_root: bool,
+) -> u64 needs { std.sys.Fs } {
+    let old_wd: i32 = lw.dirs.record(r.slab_id).wd
+    if old_wd < 0i32 {
+        let rec_pub: u32 = if mode is WalkMode.Overflow { 0u32 } else { r.pub_id }
+        if !lw.rearm_unbound_root(mut core, r, rec_pub) { return 0u64 }
+    } else if mode is WalkMode.Overflow {
+        if verify_root {
+            // Confirm the handed-off root watch still points at the attached path before walking it,
+            // catching a root moved or replaced while an earlier root was walked without retiring
+            // on an inconclusive `Ambiguous` probe.
+            match probe_wd_state(mut lw, r.slab_id) {
+                WdProbe.Same => (),
+                WdProbe.Displaced => {
+                    lw.drop_subtree(r.slab_id)
+                    retire_root(mut lw, mut core, r.slab_id, 0u32)
+                    return 0u64
+                },
+                WdProbe.Ambiguous => {
+                    if lw.dirs.write_path(r.slab_id, mut lw.full) && file_id_displaced(r.file_id, path_file_id(lw.full.view_of())) {
+                        lw.drop_subtree(r.slab_id)
+                        retire_root(mut lw, mut core, r.slab_id, 0u32)
+                        return 0u64
+                    }
+                    core.watch_errors += 1u64
+                },
+            }
+        } else if lw.dirs.write_path(r.slab_id, mut lw.full) && file_id_displaced(r.file_id, path_file_id(lw.full.view_of())) {
+            lw.drop_subtree(r.slab_id)
+            retire_root(mut lw, mut core, r.slab_id, 0u32)
+            return 0u64
+        }
+    }
+    slab_clear_seen_any(mut lw.dirs, r.slab_id)
+    let protected: Vec<DirRef> = Vec.with_capacity(0u64)
+    let added: u64 = grow_tree(mut lw, mut core, r.pub_id, r.slab_id, r.slab_id, 0u64, mode, mut protected)
+    if protected.len() > 0u64 {
+        mark_protected_seen(mut lw, core, r.pub_id, r.slab_id, core_has_ignore_rules(core, r.pub_id), protected)
+    }
+    if prune { prune_unseen(mut lw, r.slab_id, 0u32) }
+    added
+}
+
+priv fn LinuxWatch.drain_ifd(mut lw: LinuxWatch) needs { std.sys.Fs } {
+    if lw.ifd < 0i32 || !check_ifd_live(mut lw) { return }
+    let buf: Vec<u8> = std.mem.take(mut lw.read_buf)
+    defer lw.read_buf = move buf
+    if buf.len() < READ_BUF_LEN { buf = Vec.filled(READ_BUF_LEN, 0u8) }
+    loop {
+        let n: i64 = std.sys.pal_watch_linux_read(lw.ifd, mut buf[0u64..READ_BUF_LEN])
+        if n <= 0i64 { break }
+    }
+}
+
+priv fn LinuxWatch.clear_overflow_transient(mut lw: LinuxWatch) {
+    lw.ambig_buf.clear()
+    clear_pending_ignored(mut lw)
+    slab_clear_all_flag(mut lw.dirs, DIR_SEEN)
+    slab_clear_all_flag(mut lw.dirs, DIR_ROTATED)
+    clear_overflow_synced(mut lw)
+    lw.renamed.clear()
+    lw.parked_evs.clear()
+    lw.parked_names.clear()
+    lw.landed.clear()
+    lw.deferred_new.clear()
+    clear_reconcile(mut lw)
+    clear_from_reconcile(mut lw)
+    clear_sync_pending(mut lw)
+    clear_inner_untracked(mut lw)
+    clear_pruned_wds(mut lw)
+    clear_blind_roots(mut lw)
+}
+
+@derive(Copy)
+priv enum HandoffProbe {
+    Live,
+    ForceAmbiguous,
+}
+
+priv fn LinuxWatch.overflow_already_drained(mut lw: LinuxWatch, mut core: Core) needs { std.sys.Fs } {
+    let probe: HandoffProbe = if lw.allow_proc { HandoffProbe.Live } else { HandoffProbe.ForceAmbiguous }
+    overflow_already_drained_in(mut lw, mut core, probe)
+}
+
+priv fn overflow_already_drained_in(mut lw: LinuxWatch, mut core: Core, probe: HandoffProbe) needs { std.sys.Fs } {
+    lw.need_overflow = false
+    let snap: Vec<LinuxRoot> = Vec.with_capacity(lw.roots.len())
+    let si: u64 = 0u64
+    while si < lw.roots.len() {
+        let r: LinuxRoot = lw.roots[si]
+        si += 1u64
+        snap.push(r)
+        if lw.dirs.is_live(r.slab_id) && pub_id_of_slab(lw, r.slab_id) == .Some(r.pub_id) {
+            core.push_overflow(r.pub_id)
+        }
+    }
+    let retired_roots: Vec<u32> = Vec.with_capacity(0u64)
+    let handoff_wds: Vec<i32> = Vec.filled(snap.len(), -1i32)
+    let pin_fds: Vec<i32> = Vec.filled(snap.len(), -1i32)
+    let root_ambig: Vec<bool> = Vec.filled(snap.len(), false)
+    let has_pins: bool = false
+    if lw.ifd >= 0i32 {
+        if !check_ifd_live(mut lw) {
+            let _ = lw.check_ep_live()
+            // `check_ifd_live` already invalidated `lw.ifd = -1` so later reads and `close()`
+            // cannot touch a reused descriptor, while `pump()` still fails with `EBADF`.
+            lw.ambig_buf.clear()
+            clear_pending_ignored(mut lw)
+            clear_pruned_wds(mut lw)
+            lw.need_overflow = true
+            core.watch_errors += 1u64
+            return
+        }
+        // Validate `lw.ep` before opening the replacement pair so a closed or reused `ep` number
+        // is invalidated before `pal_watch_linux_open()` can receive that same descriptor number.
+        let _ = lw.check_ep_live()
+        let opened: Option<std.sys.LinuxWatchHandles> = if lw.allow_reopen {
+            try {
+                .Some(std.sys.pal_watch_linux_open()?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+        } else {
+            .None
+        }
+        let new_h: std.sys.LinuxWatchHandles = match opened {
+            .Some(h) => h,
+            .None => {
+                if check_ifd_live(mut lw) { lw.drain_ifd() }
+                lw.ambig_buf.clear()
+                clear_pending_ignored(mut lw)
+                clear_pruned_wds(mut lw)
+                lw.need_overflow = true
+                core.watch_errors += 1u64
+                return
+            },
+        }
+        let opened_guard: Option<std.sys.LinuxWatchGuard> = try {
+            .Some(std.sys.pal_watch_linux_guard_open(new_h.ifd, new_h.ep)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let new_g: std.sys.LinuxWatchGuard = match opened_guard {
+            .Some(g) => g,
+            .None => {
+                std.sys.pal_watch_linux_close(new_h.ifd, new_h.ep)
+                if check_ifd_live(mut lw) { lw.drain_ifd() }
+                lw.ambig_buf.clear()
+                clear_pending_ignored(mut lw)
+                clear_pruned_wds(mut lw)
+                lw.need_overflow = true
+                core.watch_errors += 1u64
+                return
+            },
+        }
+        let old_ifd: i32 = lw.ifd
+        let old_ep: i32 = lw.ep
+        let old_guard: i32 = lw.guard_ep
+        let old_tok: u64 = lw.guard_token
+        // Hand each previously-armed root directly from `old_ifd` to `new_h.ifd` while pinning its
+        // directory inode. On an `Ambiguous` probe (e.g. `chmod 000` `EACCES` or missing `/proc`),
+        // acquire an `O_PATH` inode pin and then confirm `old_wd` is still live on `old_ifd` for
+        // that exact `(s_dev, st_ino)` via `/proc/self/fdinfo/<old_ifd>` (guarded before and after
+        // by `guard_owns_ifd`), proving `old_wd`'s original inode remained alive past the `O_PATH`
+        // open so a dropped `IN_IGNORED` plus inode reuse cannot slip in. Retire any root whose
+        // inode is displaced, lacks a saved `file_id`, cannot be pinned, or cannot be verified live
+        // on `old_ifd`. Already-unbound roots (`old_wd < 0`) keep their `unbound_pin_fd` intact.
+        let follow_dir: bool = (WATCH_MASK & IN_DONT_FOLLOW) == 0u32
+        let ri: u64 = 0u64
+        while ri < snap.len() {
+            let idx: u64 = ri
+            let r: LinuxRoot = snap[idx]
+            ri += 1u64
+            if lw.dirs.is_live(r.slab_id) && pub_id_of_slab(lw, r.slab_id) == .Some(r.pub_id) {
+                let old_wd: i32 = lw.dirs.record(r.slab_id).wd
+                if old_wd >= 0i32 && lw.dirs.write_path(r.slab_id, mut lw.full) {
+                    if !guard_owns_ifd(old_guard, old_ifd, old_tok) {
+                        retired_roots.push(r.slab_id)
+                        core.watch_errors += 1u64
+                        continue
+                    }
+                    let ho: std.sys.LinuxWatchHandoff = match probe {
+                        HandoffProbe.Live => std.sys.pal_watch_linux_handoff_watch(old_ifd, new_h.ifd, lw.full.view_of(), WATCH_MASK, old_wd),
+                        HandoffProbe.ForceAmbiguous => std.sys.LinuxWatchHandoff {
+                            wd: -1i32,
+                            pin_fd: -1i32,
+                            kind: std.sys.LinuxWatchHandoffKind.Ambiguous,
+                        },
+                    }
+                    match ho.kind {
+                        std.sys.LinuxWatchHandoffKind.Transferred => {
+                            if ho.wd >= 0i32 { handoff_wds[idx] = ho.wd }
+                        },
+                        std.sys.LinuxWatchHandoffKind.Pinned => {
+                            if ho.pin_fd >= 0i32 && guard_owns_ifd(old_guard, old_ifd, old_tok) {
+                                pin_fds[idx] = ho.pin_fd
+                                has_pins = true
+                            } else {
+                                std.sys.pal_watch_linux_pin_close(ho.pin_fd)
+                                retired_roots.push(r.slab_id)
+                                core.watch_errors += 1u64
+                            }
+                        },
+                        std.sys.LinuxWatchHandoffKind.Displaced => {
+                            retired_roots.push(r.slab_id)
+                        },
+                        std.sys.LinuxWatchHandoffKind.Ambiguous => {
+                            if !guard_owns_ifd(old_guard, old_ifd, old_tok) {
+                                retired_roots.push(r.slab_id)
+                                core.watch_errors += 1u64
+                            } else {
+                                match r.file_id {
+                                    .Some(expected) => {
+                                        match std.sys.pal_watch_linux_pin_if_id(lw.full.view_of(), expected, follow_dir) {
+                                            std.sys.LinuxPinResult.Pinned { fd } => {
+                                                let watch_state: std.sys.LinuxWatchLive = if guard_owns_ifd(old_guard, old_ifd, old_tok) {
+                                                    let live: std.sys.LinuxWatchLive = std.sys.pal_watch_linux_ifd_has_watch(
+                                                        old_ifd, old_wd, fd, lw.allow_proc,
+                                                    )
+                                                    if guard_owns_ifd(old_guard, old_ifd, old_tok) {
+                                                        live
+                                                    } else {
+                                                        std.sys.LinuxWatchLive.Unavailable
+                                                    }
+                                                } else {
+                                                    std.sys.LinuxWatchLive.Unavailable
+                                                }
+                                                match watch_state {
+                                                    std.sys.LinuxWatchLive.Live => {
+                                                        set_root_pin(mut lw, r.slab_id, r.pub_id, fd)
+                                                        root_ambig[idx] = true
+                                                        core.watch_errors += 1u64
+                                                    },
+                                                    std.sys.LinuxWatchLive.Missing => {
+                                                        std.sys.pal_watch_linux_pin_close(fd)
+                                                        retired_roots.push(r.slab_id)
+                                                    },
+                                                    std.sys.LinuxWatchLive.Unavailable => {
+                                                        std.sys.pal_watch_linux_pin_close(fd)
+                                                        retired_roots.push(r.slab_id)
+                                                        core.watch_errors += 1u64
+                                                    },
+                                                }
+                                            },
+                                            std.sys.LinuxPinResult.Displaced => {
+                                                retired_roots.push(r.slab_id)
+                                            },
+                                            std.sys.LinuxPinResult.Unavailable => {
+                                                retired_roots.push(r.slab_id)
+                                                core.watch_errors += 1u64
+                                            },
+                                        }
+                                    },
+                                    .None => {
+                                        retired_roots.push(r.slab_id)
+                                        core.watch_errors += 1u64
+                                    },
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        lw.ifd = new_h.ifd
+        lw.ep = new_h.ep
+        lw.guard_ep = new_g.fd
+        lw.guard_token = new_g.token
+        // Verify each old descriptor still belongs to the old guard sentinel (and differs from the
+        // new triple) before closing it to free old watches and discard the old queue.
+        close_guarded_handles(old_ifd, old_ep, old_guard, old_tok, lw.ifd, lw.ep, lw.guard_ep)
+    }
+    lw.clear_overflow_transient()
+    // Unbind every watch descriptor without calling `inotify_rm_watch` (the old instance is closed
+    // or absent when `ifd < 0`), and detach every non-root record while keeping live roots ready
+    // for re-arming.
+    let ci: u64 = lw.dirs.recs.len()
+    while ci > 0u64 {
+        ci -= 1u64
+        let cid: u32 = ci.to_u32()
+        if !lw.dirs.is_live(cid) { continue }
+        let _ = lw.dirs.set_wd(cid, -1i32)
+        if (lw.dirs.record(cid).flags & DIR_ROOT) == 0u16 {
+            let _ = lw.dirs.detach(cid)
+        }
+    }
+    let di: u64 = 0u64
+    while di < retired_roots.len() {
+        let rsid: u32 = retired_roots[di]
+        di += 1u64
+        if lw.dirs.is_live(rsid) {
+            let _ = lw.dirs.detach(rsid)
+            retire_root(mut lw, mut core, rsid, 0u32)
+        }
+    }
+    if has_pins {
+        let pi: u64 = 0u64
+        while pi < snap.len() {
+            let pfd: i32 = pin_fds[pi]
+            if pfd >= 0i32 {
+                pin_fds[pi] = -1i32
+                let r: LinuxRoot = snap[pi]
+                let keep_pin: bool = false
+                if lw.ifd >= 0i32 && check_ifd_live(mut lw) && lw.dirs.is_live(r.slab_id) && pub_id_of_slab(lw, r.slab_id) == .Some(r.pub_id) {
+                    let ares: std.sys.LinuxWatchAdd = std.sys.pal_watch_linux_add_watch_fd(lw.ifd, pfd, WATCH_MASK)
+                    match ares.kind {
+                        std.sys.LinuxWatchAddKind.Created | std.sys.LinuxWatchAddKind.Existing => {
+                            if ares.wd >= 0i32 { handoff_wds[pi] = ares.wd }
+                        },
+                        std.sys.LinuxWatchAddKind.ExistingUnpinned | std.sys.LinuxWatchAddKind.Ambiguous | std.sys.LinuxWatchAddKind.PinFailed | std.sys.LinuxWatchAddKind.Displaced | std.sys.LinuxWatchAddKind.Failed => {
+                            root_ambig[pi] = true
+                            core.watch_errors += 1u64
+                            if r.file_id is .Some(expected) {
+                                if std.sys.pal_watch_linux_pin_is_live(pfd, expected) {
+                                    set_root_pin(mut lw, r.slab_id, r.pub_id, pfd)
+                                    keep_pin = true
+                                }
+                            }
+                        },
+                    }
+                }
+                if !keep_pin {
+                    std.sys.pal_watch_linux_close(pfd, -1i32)
+                }
+            }
+            pi += 1u64
+        }
+    }
+    if lw.ifd < 0i32 { return }
+    // Bind all handed-off and ambiguous roots before walking any subtree so a later root is
+    // already anchored on `new_ifd` while an earlier root's tree is traversed.
+    let bi: u64 = 0u64
+    while bi < snap.len() {
+        let nwd: i32 = handoff_wds[bi]
+        if nwd >= 0i32 {
+            let r: LinuxRoot = snap[bi]
+            if lw.dirs.is_live(r.slab_id) && pub_id_of_slab(lw, r.slab_id) == .Some(r.pub_id) {
+                if lw.dirs.set_wd(r.slab_id, nwd) { close_root_pin(mut lw, r.slab_id) }
+            } else if lw.dirs.dir_of_wd(nwd) is .None {
+                remove_watch(mut lw, nwd)
+            }
+        }
+        bi += 1u64
+    }
+    let ai: u64 = 0u64
+    while ai < snap.len() {
+        if root_ambig[ai] {
+            let r: LinuxRoot = snap[ai]
+            if lw.dirs.is_live(r.slab_id) && pub_id_of_slab(lw, r.slab_id) == .Some(r.pub_id) && lw.dirs.record(r.slab_id).wd < 0i32 {
+                let _ = lw.rearm_unbound_root(mut core, r, 0u32)
+            }
+        }
+        ai += 1u64
+    }
+    let i: u64 = 0u64
+    while i < snap.len() {
+        let r: LinuxRoot = snap[i]
+        let was_ambig: bool = root_ambig[i]
+        i += 1u64
+        if !lw.dirs.is_live(r.slab_id) || !(pub_id_of_slab(lw, r.slab_id) == .Some(r.pub_id)) { continue }
+        if was_ambig && lw.dirs.record(r.slab_id).wd < 0i32 { continue }
+        let _ = rearm_root(mut lw, mut core, r, WalkMode.Overflow, true, !was_ambig)
+    }
+}
+
+pub fn LinuxWatch.overflow(mut lw: LinuxWatch, mut core: Core) needs { std.sys.Fs } {
+    lw.overflow_already_drained(mut core)
+}
+
+pub fn LinuxWatch.rescan(mut lw: LinuxWatch, mut core: Core) -> u64 needs { std.sys.Fs } {
+    if lw.need_overflow {
+        lw.overflow(mut core)
+        return 0u64
+    }
+    if lw.ambig_buf.len() > 0u64 {
+        let pending_tail: std.bytes.Bytes = std.mem.take(mut lw.ambig_buf)
+        let tail: [u8] = pending_tail.view_of()
+        let total: u64 = tail.len
+        let scan: u64 = 0u64
+        while scan + INOTIFY_HDR <= total {
+            let ev: InotifyEvent = parse_event(tail, scan)
+            if ev.total.to_u64() < INOTIFY_HDR || scan + ev.total.to_u64() > total { break }
+            if (ev.mask & IN_Q_OVERFLOW) != 0u32 {
+                lw.overflow(mut core)
+                return 0u64
+            }
+            scan += ev.total.to_u64()
+        }
+        let off: u64 = 0u64
+        while off + INOTIFY_HDR <= total {
+            let ev: InotifyEvent = parse_event(tail, off)
+            if ev.total.to_u64() < INOTIFY_HDR || off + ev.total.to_u64() > total { break }
+            off += ev.total.to_u64()
+            if (ev.mask & IN_IGNORED) != 0u32 {
+                if lw.pending_ignored.len() > 0u64 && (lw.pending_ignored.get(ev.wd) is .Some) {
+                    if consume_pending_ignored(mut lw.pending_ignored, ev.wd) {
+                        let _ = lw.pruned_wds.remove(ev.wd)
+                        drop_rotated_on_wd(mut lw, mut core, ev.wd)
+                    }
+                } else {
+                    if lw.pruned_wds.len() > 0u64 { let _ = lw.pruned_wds.remove(ev.wd) }
+                    if lw.dirs.dir_of_wd(ev.wd) is .Some {
+                        let targets: Vec<u32> = std.mem.take(mut lw.wd_hits)
+                        lw.dirs.dirs_of_wd(ev.wd, mut targets)
+                        let ti: u64 = 0u64
+                        while ti < targets.len() {
+                            let d: u32 = targets[ti]
+                            ti += 1u64
+                            if lw.dirs.is_live(d) && lw.dirs.record(d).wd == ev.wd {
+                                let _ = lw.dirs.set_wd(d, -1i32)
+                            }
+                        }
+                        lw.wd_hits = move targets
+                    }
+                }
+            }
+        }
+    }
+    reset_blind_overflowed(mut lw)
+    let drop_wds: u64 = lw.dirs.wds.len()
+    drop_pending_renames(mut lw, true)
+    if lw.dirs.wds.len() < drop_wds && lw.deferred_new.len() > 0u64 { notify_deferred_grow(mut lw, mut core, NO_DIR, false) }
+    lw.landed.clear()
+    lw.deferred_new.clear()
+    clear_reconcile(mut lw)
+    clear_overflow_synced(mut lw)
+    clear_sync_pending(mut lw)
+    clear_inner_untracked(mut lw)
+    let snap: Vec<LinuxRoot> = Vec.with_capacity(lw.roots.len())
+    let si: u64 = 0u64
+    while si < lw.roots.len() {
+        snap.push(lw.roots[si])
+        si += 1u64
+    }
+    let added: u64 = 0u64
+    let i: u64 = 0u64
+    while i < snap.len() {
+        let r: LinuxRoot = snap[i]
+        i += 1u64
+        if lw.dirs.is_live(r.slab_id) && pub_id_of_slab(lw, r.slab_id) == .Some(r.pub_id) {
+            let root_added: u64 = rearm_root(mut lw, mut core, r, WalkMode.Reconcile, false, false)
+            if lw.need_overflow {
+                lw.overflow(mut core)
+                return 0u64
+            }
+            if root_added > 0u64 && lw.dirs.is_live(r.slab_id) && pub_id_of_slab(lw, r.slab_id) == .Some(r.pub_id) {
+                mark_root_blind(mut lw, r.slab_id, true)
+            }
+            added += root_added
+        }
+    }
+    let shrank_first: u32 = NO_DIR
+    let shrank_many: bool = false
+    i = 0u64
+    while i < snap.len() {
+        let r: LinuxRoot = snap[i]
+        i += 1u64
+        if !lw.dirs.is_live(r.slab_id) || !(pub_id_of_slab(lw, r.slab_id) == .Some(r.pub_id)) { continue }
+        let before: u64 = lw.dirs.wds.len()
+        prune_unseen(mut lw, r.slab_id, r.pub_id)
+        if lw.dirs.wds.len() < before {
+            if shrank_first == NO_DIR {
+                shrank_first = r.slab_id
+            } else if shrank_first != r.slab_id {
+                shrank_many = true
+            }
+        }
+    }
+    // Single deferred-grow notification pass (linear in deferred entries and roots; earlier
+    // `queue_deferred_kind` and `prune_unseen` still scan per entry/root).
+    if shrank_first != NO_DIR && lw.deferred_new.len() > 0u64 {
+        let skip: u32 = if shrank_many { NO_DIR } else { shrank_first }
+        notify_deferred_grow(mut lw, mut core, skip, false)
+    }
+    added += flush_deferred_new(mut lw, mut core, ForeignRootPolicy.Reject)
+    if lw.need_overflow {
+        lw.overflow(mut core)
+        return 0u64
+    }
+    reset_blind_overflowed(mut lw)
+    added
+}

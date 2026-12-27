@@ -1,0 +1,568 @@
+/// Batched event-driven IOCP runner (`WinBatchSlot` and `win_batch_run`) for
+/// `win_process.blood`.
+namespace std;
+
+// ---------------------------------------------------------------------------
+// Batched event-driven IOCP runner (`run_batch` / `run_batch_each`)
+// ---------------------------------------------------------------------------
+
+priv struct WinBatchSlot {
+    index: u64,
+    program: str,
+    child: WinChild,
+    out: Vec<u8>,
+    err: Vec<u8>,
+}
+
+priv fn winp_batch_slot_of(active: Vec<WinBatchSlot>, index: u64) -> Option<u64> {
+    for at in 0u64..active.len() {
+        if active[at].index == index { break Option.Some(at) }
+    } else {
+        Option.None
+    }
+}
+
+priv fn winp_batch_any_in_flight(active: Vec<WinBatchSlot>) -> bool {
+    for i in 0u64..active.len() {
+        if winp_child_in_flight(active[i].child) { return true }
+    }
+    false
+}
+
+priv fn winp_batch_any_drainable_in_flight(active: Vec<WinBatchSlot>) -> bool {
+    for i in 0..active.len() {
+        if winp_child_drainable_in_flight(active[i].child) { return true }
+    }
+    false
+}
+
+priv fn winp_batch_any_short_slice(active: Vec<WinBatchSlot>) -> bool {
+    for i in 0..active.len() {
+        if winp_child_iocp_slice_ms(active[i].child) == WINP_JOBLESS_SLICE_MS { return true }
+    }
+    false
+}
+
+priv fn winp_batch_wait_ms(active: Vec<WinBatchSlot>) -> u32 {
+    let best: u32 = WINP_INFINITE
+    for i in 0..active.len() {
+        if !active[i].child.process_exited {
+            if winp_budget_wait_ms(active[i].child.budget) is .Some(ms) {
+                if ms < best { best = ms }
+            }
+        }
+    }
+    best
+}
+
+/// Probes live slots for confirmed exit (recording the first unexpected wait failure in
+/// `first_error`) and kills/cancels any still-live slot whose run budget is spent, returning `true`
+/// when at least one slot has `process_exited` set.
+priv fn winp_batch_check_slots(
+    mut active: Vec<WinBatchSlot>,
+    mut first_error: Option<std.sys.IoError>,
+) -> bool {
+    let any_exited = false
+    for item in mut active {
+        if !item.child.process_exited && item.child.h_process != 0 {
+            let waited = winp_wait_single(item.child.h_process, 0)
+            if waited == WINP_WAIT_OBJECT_0 {
+                item.child.process_exited = true
+                item.child.exit_pending = false
+            } else if waited != WINP_WAIT_TIMEOUT && first_error is .None {
+                first_error = .Some(std.sys.win_error_to_io(winp_get_last_error(), item.program))
+            }
+        }
+        if item.child.process_exited {
+            any_exited = true
+        } else if winp_budget_wait_ms(item.child.budget) is .Some(0) {
+            item.child.spent = true
+            item.child.budget.limit_ns = 0
+            winp_kill_child_tree(mut item.child)
+            winp_cancel_read(mut item.child.out_pipe)
+            winp_cancel_read(mut item.child.err_pipe)
+        }
+    }
+    any_exited
+}
+
+/// Dispatches `removed` IOCP completions across `active` slots (pipe reads first, then job exits).
+/// Job exit packets only set `process_exited` once `h_process` is signaled (0 ms probe so one
+/// exiting child never stalls sibling pipe drains or timeouts); an unsignaled exit marks
+/// `child.exit_pending` so the caller switches to `WINP_JOBLESS_SLICE_MS`. `out_drain` and
+/// `err_drain` apply independently to stdout and stderr so one stream's tail-read cap never
+/// downgrades the other.
+priv fn winp_batch_dispatch(
+    entries_ptr: u64,
+    removed: u32,
+    mut active: Vec<WinBatchSlot>,
+    out_drain: ReadDrain,
+    err_drain: ReadDrain,
+) -> Option<std.sys.IoError> {
+    let first_err: Option<std.sys.IoError> = .None
+    for i in 0..removed.to_u64() {
+        let off: u64 = i * WINP_OV_BYTES
+        let key: u64 = winp_rt_load_u64(entries_ptr, off + WINP_OV_ENTRY_OFF_KEY)
+        let tag: u64 = key & 3
+        if tag == 0 || tag == 1 {
+            let idx: u64 = key >> 2
+            if winp_batch_slot_of(active, idx) is .Some(at) {
+                let prog: str = active[at].program.clone()
+                let slot_drain = if active[at].child.spent || first_err is .Some {
+                    ReadDrain.Discard
+                } else if tag == 0 {
+                    out_drain
+                } else {
+                    err_drain
+                }
+                let step_err: Option<std.sys.IoError> = try {
+                    if tag == 0 {
+                        winp_on_read_completion(
+                            mut active[at].child.out_pipe, mut active[at].out, prog, slot_drain,
+                        )?
+                    } else {
+                        winp_on_read_completion(
+                            mut active[at].child.err_pipe, mut active[at].err, prog, slot_drain,
+                        )?
+                    }
+                    .None
+                } catch {
+                    e => .Some(e),
+                }
+                if step_err is .Some && first_err is .None {
+                    first_err = step_err
+                }
+            }
+        }
+    }
+    for i in 0..removed.to_u64() {
+        let off: u64 = i * WINP_OV_BYTES
+        let key: u64 = winp_rt_load_u64(entries_ptr, off + WINP_OV_ENTRY_OFF_KEY)
+        if (key & 3) == 2 {
+            let idx: u64 = key >> 2
+            if winp_batch_slot_of(active, idx) is .Some(at) {
+                if winp_on_job_exit_within(mut active[at].child, entries_ptr, off, 0)
+                    is .Failed { code }
+                {
+                    if first_err is .None {
+                        first_err = .Some(std.sys.win_error_to_io(code, active[at].program))
+                    }
+                }
+            }
+        }
+    }
+    first_err
+}
+
+/// Drains up to `WINP_MAX_EXIT_SWEEP_ROUNDS` already-queued IOCP batches without blocking,
+/// stopping on the first dequeue or dispatch error after finishing the current batch.
+priv fn winp_batch_sweep_ready(
+    iocp: u64,
+    entries_ptr: u64,
+    mut active: Vec<WinBatchSlot>,
+) -> Option<std.sys.IoError> {
+    let first_error: Option<std.sys.IoError> = .None
+    for _ in 0..WINP_MAX_EXIT_SWEEP_ROUNDS {
+        let sweep: u32 = 0
+        if winp_get_completions(iocp, entries_ptr, WINP_IOCP_BATCH, mut sweep, 0) == 0 {
+            let err = winp_get_last_error()
+            if err != WINP_WAIT_TIMEOUT && first_error is .None {
+                first_error = .Some(std.sys.win_error_to_io(err, ""))
+            }
+            break
+        }
+        if sweep == 0 { break }
+        let step_error = winp_batch_dispatch(entries_ptr, sweep, mut active, .Capture, .Capture)
+        if step_error is .Some {
+            first_error = step_error
+            break
+        }
+    }
+    first_error
+}
+
+/// Cancels `active[ri]`'s read pipes and drains their IOCP completions up to `WINP_STUCK_REAP_MS`
+/// while still dispatching sibling completions and enforcing sibling run budgets, then finalizes
+/// both pipes via [[winp_finalize_cancelled_read_pipe]] so stuck reads close their handle without
+/// freeing their pinned `OVERLAPPED` block. When a non-spent slot still has an unconfirmed read in
+/// flight after the drain expires and no earlier error occurred, returns `WINP_ERROR_IO_INCOMPLETE`
+/// (matching `win_pipe_close_exit` and `read_pipe.blood`) so `win_batch_run` does not report
+/// incomplete output as `Ok` with `truncated: false`.
+priv fn winp_batch_drain_cancelled_slot(
+    iocp: u64,
+    entries_ptr: u64,
+    mut active: Vec<WinBatchSlot>,
+    ri: u64,
+) -> Option<std.sys.IoError> {
+    if ri >= active.len() { return .None }
+    let slot_idx = active[ri].index
+    winp_cancel_read(mut active[ri].child.out_pipe)
+    winp_cancel_read(mut active[ri].child.err_pipe)
+    let budget = winp_stuck_reap_budget()
+    let polled_after_expiry = false
+    let out_tails: u64 = 0
+    let err_tails: u64 = 0
+    let first_error: Option<std.sys.IoError> = .None
+    while winp_child_drainable_in_flight(active[ri].child) {
+        let _ = winp_batch_check_slots(mut active, mut first_error)
+        let .Some(wait_ms) = winp_cancel_drain_wait_ms(budget, mut polled_after_expiry) else {
+            break
+        }
+        let sib_ms = winp_batch_wait_ms(active)
+        let step_ms = if sib_ms < wait_ms { sib_ms } else { wait_ms }
+        let drained: u32 = 0
+        if winp_get_completions(iocp, entries_ptr, WINP_IOCP_BATCH, mut drained, step_ms) == 0 {
+            let err = winp_get_last_error()
+            if err == WINP_WAIT_TIMEOUT {
+                if !polled_after_expiry { continue }
+                break
+            }
+            if first_error is .None {
+                first_error = .Some(std.sys.win_error_to_io(err, ""))
+            }
+            break
+        }
+        let base_drain = if first_error is .Some {
+            ReadDrain.Discard
+        } else {
+            ReadDrain.CaptureTail(budget)
+        }
+        let out_drain = winp_cancel_step_drain(base_drain, polled_after_expiry, out_tails)
+        let err_drain = winp_cancel_step_drain(base_drain, polled_after_expiry, err_tails)
+        let out_before = active[ri].out.len()
+        let err_before = active[ri].err.len()
+        let step_error = winp_batch_dispatch(
+            entries_ptr, drained, mut active, out_drain, err_drain,
+        )
+        if step_error is .Some && first_error is .None {
+            first_error = step_error
+        }
+        if ri >= active.len() || active[ri].index != slot_idx { break }
+        if (out_drain is .CaptureTail)
+            && active[ri].out.len() > out_before
+            && active[ri].child.out_pipe.in_flight
+        {
+            out_tails += 1
+        }
+        if (err_drain is .CaptureTail)
+            && active[ri].err.len() > err_before
+            && active[ri].child.err_pipe.in_flight
+        {
+            err_tails += 1
+        }
+    }
+    if ri < active.len() && active[ri].index == slot_idx {
+        winp_finalize_cancelled_read_pipe(mut active[ri].child.out_pipe)
+        winp_finalize_cancelled_read_pipe(mut active[ri].child.err_pipe)
+        if first_error is .None
+            && !active[ri].child.spent
+            && winp_child_in_flight(active[ri].child)
+        {
+            first_error = .Some(std.sys.win_error_to_io(WINP_ERROR_IO_INCOMPLETE, active[ri].program))
+        }
+    }
+    first_error
+}
+
+/// Cancels and drains all remaining in-flight pipes across `active` up to `WINP_STUCK_REAP_MS`,
+/// kills all running children, and finalizes/reaps every handle under a shared
+/// `WINP_STUCK_REAP_MS` budget (leaving any still-in-flight pinned `OVERLAPPED` block allocated to
+/// prevent use-after-free).
+priv fn winp_batch_abandon(iocp: u64, entries_ptr: u64, mut active: Vec<WinBatchSlot>) {
+    for item in mut active {
+        winp_kill_child_tree(mut item.child)
+        winp_cancel_read(mut item.child.out_pipe)
+        winp_cancel_read(mut item.child.err_pipe)
+    }
+    let budget = winp_stuck_reap_budget()
+    let polled_after_expiry = false
+    while winp_batch_any_drainable_in_flight(active) {
+        let .Some(wait_ms) = winp_cancel_drain_wait_ms(budget, mut polled_after_expiry) else {
+            break
+        }
+        let removed: u32 = 0
+        if winp_get_completions(iocp, entries_ptr, WINP_IOCP_BATCH, mut removed, wait_ms) == 0 {
+            if winp_get_last_error() == WINP_WAIT_TIMEOUT && !polled_after_expiry { continue }
+            break
+        }
+        let _ = winp_batch_dispatch(entries_ptr, removed, mut active, .Discard, .Discard)
+    }
+    let reap_budget = winp_stuck_reap_budget()
+    for item in mut active {
+        winp_finalize_cancelled_read_pipe(mut item.child.out_pipe)
+        winp_finalize_cancelled_read_pipe(mut item.child.err_pipe)
+        let reap_ms = winp_budget_wait_ms(reap_budget) ?? 0
+        let _ = winp_reap_child_handles_bounded(mut item.child, reap_ms)
+    }
+    active.clear()
+}
+
+/// Records completed slot `idx` in `progress` and invokes `on_done` when `watch` is enabled,
+/// setting `progress.stopped_early` when `on_done` returns `false` (matching POSIX `batch_window`).
+priv fn winp_batch_report_done(
+    watch: bool,
+    results: [std.sys.BytesOutput],
+    idx: u64,
+    mut progress: std.sys.BatchProgress,
+    on_done: |std.sys.BatchProgress, std.sys.Output| -> bool,
+) {
+    if !watch { return }
+    let done_out: std.sys.Output = output_at(results, idx)
+    progress.completed += 1u64
+    progress.last_index = idx
+    if !exit_zero(done_out.status) {
+        progress.failed += 1u64
+    }
+    progress.order.push(idx)
+    if !on_done(progress, done_out) {
+        progress.stopped_early = true
+    }
+}
+
+priv fn win_batch_run(
+    cmds: Vec<std.sys.Command>,
+    width: u64,
+    watch: bool,
+    mut progress: std.sys.BatchProgress,
+    on_done: |std.sys.BatchProgress, std.sys.Output| -> bool,
+) -> Result<Vec<std.sys.BytesOutput>, std.sys.IoError> {
+    if !(std.os.target() is .Windows) {
+        return .Err(std.sys.io_of(std.os.ENOSYS, ""))
+    }
+    let limit: u64 = if width < 1u64 { 1u64 } else { width }
+    progress.total = cmds.len()
+    let blank: std.sys.BytesOutput = std.sys.BytesOutput { status: std.sys.Exit.Unknown, stdout: Vec.new(), stderr: Vec.new() }
+    let results: Vec<std.sys.BytesOutput> = Vec.filled<std.sys.BytesOutput>(cmds.len(), blank)
+    if cmds.len() == 0u64 {
+        return .Ok(results)
+    }
+
+    let iocp: u64 = winp_create_iocp(WINP_INVALID_HANDLE, 0u64, 0u64)
+    if iocp == 0u64 {
+        return .Err(std.sys.win_error_to_io(winp_get_last_error(), ""))
+    }
+    let entries_res: Result<u64, std.sys.IoError> = try {
+        Result.Ok(winp_alloc_zeroed(WINP_IOCP_BATCH.to_u64() * WINP_OV_BYTES)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let entries_ptr: u64 = match entries_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            winp_close_handle(iocp)
+            return .Err(e)
+        },
+    }
+    let wait_res: Result<u64, std.sys.IoError> = try {
+        Result.Ok(winp_alloc_zeroed(64u64 * 8u64)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let wait_handles_ptr: u64 = match wait_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.rt.cell_free(entries_ptr)
+            winp_close_handle(iocp)
+            return .Err(e)
+        },
+    }
+
+    let active: Vec<WinBatchSlot> = Vec.new()
+    let next: u64 = 0u64
+    let fatal_err: Option<std.sys.IoError> = Option.None
+
+    loop {
+        // 1. Refill active window up to `limit`. A command that cannot start is that entry's
+        // own answer, recorded where its output would go and reported immediately when `watch` is
+        // set so a fail-fast `on_done` stops launching later queued entries; otherwise the next
+        // entry still launches, matching POSIX and `fd`.
+        while !progress.stopped_early && active.len() < limit && next < cmds.len() {
+            let base_key: u64 = next * 4u64
+            // A program that cannot start is this entry's own answer; a pipe that cannot be
+            // armed after its child exists is the window's, so the spawn is caught apart from
+            // (and before) `winp_arm_read`, never wrapped into a slot's spawn error.
+            if cmds[next].program.len == 0u64 {
+                results[next] = std.sys.BytesOutput {
+                    status: std.sys.Exit.Unknown,
+                    stdout: Vec.new(),
+                    stderr: Vec.new(),
+                    spawn: Option.Some(std.sys.slot_spawn_error(std.sys.io(std.sys.IoKind.NotFound, ""))),
+                }
+                winp_batch_report_done(watch, results.view_of(), next, mut progress, on_done)
+                next += 1u64
+                continue
+            }
+            let born: Result<WinChild, std.sys.IoError> = try {
+                Result.Ok(winp_spawn_child(
+                    cmds[next],
+                    iocp,
+                    base_key,
+                    base_key + 1u64,
+                    base_key + 2u64,
+                    WinStdinMode.Null,
+                    WinGroupMode.KillTree,
+                    win_console_for(false, cmds[next].stdout, cmds[next].stderr),
+                )?)
+            } catch {
+                e => Result.Err(std.sys.slot_spawn_error(e)),
+            }
+            match born {
+                .Ok(ch) => {
+                    let child: WinChild = ch
+                    let armed: Result<(), std.sys.IoError> = try {
+                        winp_arm_read(mut child.out_pipe, cmds[next].program)?
+                        winp_arm_read(mut child.err_pipe, cmds[next].program)?
+                        Result.Ok(())
+                    } catch {
+                        e => Result.Err(e),
+                    }
+                    match armed {
+                        .Ok(()) => active.push(WinBatchSlot {
+                            index: next,
+                            program: cmds[next].program.clone(),
+                            child: child,
+                            out: Vec.new(),
+                            err: Vec.new(),
+                        }),
+                        .Err(e) => {
+                            // The child exists but its pipes are not armed: that is the window's
+                            // fault, not the program's, so the slot is carried in `active` for
+                            // the abandon path to kill and release.
+                            active.push(WinBatchSlot {
+                                index: next,
+                                program: cmds[next].program.clone(),
+                                child: child,
+                                out: Vec.new(),
+                                err: Vec.new(),
+                            })
+                            fatal_err = Option.Some(e)
+                            break
+                        },
+                    }
+                },
+                .Err(e) => {
+                    results[next] = std.sys.BytesOutput {
+                        status: std.sys.Exit.Unknown,
+                        stdout: Vec.new(),
+                        stderr: Vec.new(),
+                        spawn: Option.Some(e),
+                    }
+                    winp_batch_report_done(watch, results.view_of(), next, mut progress, on_done)
+                },
+            }
+            next += 1u64
+        }
+        if fatal_err is .Some(_) { break }
+        if active.len() == 0u64 { break }
+
+        // 2. Check timeouts & already-exited slots.
+        let any_exited = winp_batch_check_slots(mut active, mut fatal_err)
+        if fatal_err is .Some { break }
+
+        // 3. Reap every exited slot (draining any already-buffered IOCP bytes first, then
+        // cancelling any pipe held open by a grandchild until `in_flight == false`).
+        if any_exited {
+            let sweep_error = winp_batch_sweep_ready(iocp, entries_ptr, mut active)
+            if sweep_error is .Some && fatal_err is .None {
+                fatal_err = sweep_error
+            }
+            if fatal_err is .Some { break }
+
+            let ri: u64 = 0
+            while ri < active.len() {
+                if active[ri].child.process_exited {
+                    if winp_child_drainable_in_flight(active[ri].child) {
+                        // An earlier slot's cancel-drain may have observed this slot's exit and
+                        // re-armed its pipe, so sweep queued completions before cancelling it.
+                        let late_error = winp_batch_sweep_ready(iocp, entries_ptr, mut active)
+                        if late_error is .Some && fatal_err is .None {
+                            fatal_err = late_error
+                        }
+                        if fatal_err is .Some { break }
+                    }
+                    let drain_error = winp_batch_drain_cancelled_slot(
+                        iocp, entries_ptr, mut active, ri,
+                    )
+                    if drain_error is .Some && fatal_err is .None {
+                        fatal_err = drain_error
+                    }
+                    if fatal_err is .Some { break }
+                    let done_slot: WinBatchSlot = active.swap_remove(ri) ?? break
+                    let status: std.sys.Exit = winp_reap_child_handles(mut done_slot.child)
+                    let now: u64 = std.rt.monotonic_ns()
+                    let elapsed_ms: u64 = if now > done_slot.child.budget.started {
+                        (now - done_slot.child.budget.started) / 1000000u64
+                    } else {
+                        0u64
+                    }
+                    results[done_slot.index] = std.sys.BytesOutput {
+                        status,
+                        stdout: done_slot.out,
+                        stderr: done_slot.err,
+                        timed_out: done_slot.child.spent,
+                        elapsed_ms,
+                    }
+                    winp_batch_report_done(watch, results.view_of(), done_slot.index, mut progress, on_done)
+                } else {
+                    ri += 1u64
+                }
+            }
+            if fatal_err is .Some(_) { break }
+            continue
+        }
+
+        // 4. Event-driven wait:
+        //    - When NO pipes are in flight, wait directly on child process handles via
+        //      `WaitForMultipleObjects` (zero risk of hanging on a dropped job message!).
+        //    - When pipes ARE in flight, bound each IOCP wait slice (`<= 250 ms`, or `<= 10 ms`
+        //      if any active slot has no Job Object completion port attached).
+        let wait_ms: u32 = winp_batch_wait_ms(active)
+        let any_pipes: bool = winp_batch_any_in_flight(active)
+
+        if !any_pipes {
+            let cnt: u64 = if active.len() > 64u64 { 64u64 } else { active.len() }
+            let wfmo_ms: u32 = if active.len() > 64u64 && wait_ms > WINP_IOCP_SLICE_MS { WINP_IOCP_SLICE_MS } else { wait_ms }
+            for i in 0u64..cnt {
+                winp_rt_store_u64(wait_handles_ptr, i * 8u64, active[i].child.h_process)
+            }
+            let _ = winp_wait_multiple(cnt.to_u32(), wait_handles_ptr, wfmo_ms)
+            continue
+        }
+
+        let max_slice: u32 = if winp_batch_any_short_slice(active) {
+            WINP_JOBLESS_SLICE_MS
+        } else {
+            WINP_IOCP_SLICE_MS
+        }
+        let iocp_ms: u32 = if wait_ms > max_slice { max_slice } else { wait_ms }
+        let removed: u32 = 0u32
+        let ok: i32 = winp_get_completions(iocp, entries_ptr, WINP_IOCP_BATCH, mut removed, iocp_ms)
+        if ok == 0 {
+            let err: u32 = winp_get_last_error()
+            if err != WINP_WAIT_TIMEOUT {
+                fatal_err = Option.Some(std.sys.win_error_to_io(err, ""))
+                break
+            }
+            continue
+        }
+        let d_err = winp_batch_dispatch(entries_ptr, removed, mut active, .Capture, .Capture)
+        if d_err is .Some(_) {
+            fatal_err = d_err
+            break
+        }
+        continue
+    }
+
+    if fatal_err is .Some(value) {
+        winp_batch_abandon(iocp, entries_ptr, mut active)
+        std.rt.cell_free(wait_handles_ptr)
+        std.rt.cell_free(entries_ptr)
+        winp_close_handle(iocp)
+        Result.Err(value)
+    } else {
+        std.rt.cell_free(wait_handles_ptr)
+        std.rt.cell_free(entries_ptr)
+        winp_close_handle(iocp)
+        Result.Ok(results)
+    }
+}

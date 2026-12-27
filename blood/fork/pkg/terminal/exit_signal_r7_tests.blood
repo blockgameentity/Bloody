@@ -1,0 +1,836 @@
+/// Regression test for POSIX `std/rt/term_exit/` crash-snapshot sizing and lifecycle (`ExitCleanup`).
+namespace terminal;
+
+priv fn r7_exit_range_eq(s: str, start: u64, end: u64, want: u8) -> bool {
+    for i in start..end { if s.byte(i) != want { break false } } else { true }
+}
+
+priv fn r7_open_temp_fd() -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Fs } fails { std.os.Errno } {
+    let dir: str = std.sys.temp_dir()
+    let (pid, seed): (i32, u64) = std.sys.Fs.temp_seed("blood-exit-r7")
+    let flags: i32 = std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL
+    for n in 0u64..64u64 {
+        let path: str = std.os.temp_name(dir, "blood-exit-r7", pid, std.u64.wrapping_add(seed, n))
+        let fd: std.os.Fd = try {
+            std.os.open(path, flags, 384u32)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EEXIST { continue }
+                fail std.os.Errno { code }
+            },
+        }
+        try {
+            std.os.unlink(path)?
+        } catch {
+            std.os.Errno { code } => {
+                std.os.close_quiet(move fd)
+                fail std.os.Errno { code }
+            },
+        }
+        return std.os.into_raw(move fd)
+    }
+    fail std.os.Errno { code: std.os.EEXIST }
+}
+
+priv fn r7_read_from(fd: std.os.Fd, mut off: u64) -> str needs { std.os.Libc, std.mem.Arena } fails { std.os.Errno } {
+    let acc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let tmp: [u8] = std.slice.new<u8>(4096u64, 0u8)
+    loop {
+        let n: u64 = fd.pread(mut tmp, off)?
+        if n == 0u64 { break }
+        acc.push_bytes(tmp[0u64..n])
+        off = off + n
+    }
+    ot_bytes_str(acc)
+}
+
+priv fn r7_exit_large_snapshot() -> bool needs { std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.mem.Arena } fails { std.os.Errno } {
+    let raw_fd: i32 = r7_open_temp_fd()?
+    assert raw_fd >= 0
+    let fd: std.os.Fd = std.os.from_raw(raw_fd)
+    defer std.os.close_quiet(move fd)
+    defer { let _ = std.os.ExitCleanup.clear(); }
+    let out_fd: i32 = fd.borrow().raw_fd()
+    let off: u64 = 0u64
+
+    let base1: [u8] = std.slice.new<u8>(9000u64, 65u8)
+    let extra: [u8] = std.slice.new<u8>(3000u64, 66u8)
+    let base2: [u8] = std.slice.new<u8>(9000u64, 65u8)
+    let bigger: [u8] = std.slice.new<u8>(20000u64, 67u8)
+
+    let reg1: bool = try { let _ = std.os.ExitCleanup.register(out_fd, base1, -1i32, 0i32)?; true } catch { std.os.Errno { .. } => false }
+    let step_ok: bool = reg1 && std.os.ExitCleanup.step(b"ON", extra) == 0i32
+    let fwd: str = if step_ok { r7_read_from(fd, mut off)? } else { "" }
+    let fin1: bool = reg1 && std.os.ExitCleanup.finish() == 0i32
+    let td: str = if fin1 { r7_read_from(fd, mut off)? } else { "" }
+    let phase1_ok: bool = step_ok && fin1 && fwd == "ON"
+        && td.len == 12000u64
+        && r7_exit_range_eq(td, 0u64, 3000u64, 66u8)
+        && r7_exit_range_eq(td, 3000u64, 12000u64, 65u8)
+
+    // Replace an active >8 KiB registration with a >16 KiB one (grows both slots across a second doubling), then clear.
+    let reg2: bool = phase1_ok && (try { let _ = std.os.ExitCleanup.register(out_fd, base2, -1i32, 0i32)?; true } catch { std.os.Errno { .. } => false })
+    let rep2: bool = reg2 && (try { let _ = std.os.ExitCleanup.register(out_fd, bigger, -1i32, 0i32)?; true } catch { std.os.Errno { .. } => false })
+    let clr2: bool = reg2 && std.os.ExitCleanup.clear() == 0i32
+    let after_clr: str = if clr2 { r7_read_from(fd, mut off)? } else { "ERR" }
+
+    // Subsequent small registration works cleanly after release_snaps().
+    let reg3: bool = phase1_ok && rep2 && clr2 && after_clr == ""
+        && (try { let _ = std.os.ExitCleanup.register(out_fd, b"OK", -1i32, 0i32)?; true } catch { std.os.Errno { .. } => false })
+    let fin3: bool = reg3 && std.os.ExitCleanup.finish() == 0i32
+    let small_td: str = if fin3 { r7_read_from(fd, mut off)? } else { "" }
+
+    fin3 && small_td == "OK"
+}
+
+test "r7 ExitCleanup preserves snapshots larger than 8192 bytes across register, step, replace and clear" {
+    let ok: bool = if std.os.target_os() >= 2u8 {
+        true
+    } else {
+        provide { std.os.Libc, std.os.ExitCleanup, std.sys.SystemEnv, std.sys.SystemFs, std.mem.Arena } {
+            try { r7_exit_large_snapshot()? } catch { std.os.Errno { .. } => false }
+        }
+    }
+    assert ok
+}
+
+priv const R7_PTY_TIMEOUT_NS: u64 = 2_000_000_000u64
+priv const R7_PTY_FILL_BYTE: u8 = 88u8
+priv const R7_PTY_WUNTRACED: i32 = 2i32
+// Exceeds `restore_abnormal_tail()`'s 25 ms write window to prove the drained case does not
+// depend on the parent waking or reading `master` while the child runs teardown after `SIGCONT`.
+priv const R7_PTY_POST_CONT_DELAY_MS: i32 = 40i32
+
+priv fn r7_write_byte(fd: i32, byte: u8) -> bool needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return false }
+    let buf: [u8; 1] = [byte]
+    loop {
+        let got: Result<i64, std.os.Errno> = try std.os.Libc.write(fd, buf)
+        match got {
+            .Ok(n) => if n == 1i64 { break true } else { break false },
+            .Err(std.os.Errno { code }) => if code == std.os.EINTR { continue } else { break false },
+        }
+    }
+}
+
+priv fn r7_read_byte_blocking(fd: i32, want: u8) -> bool needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return false }
+    let buf: [u8; 1] = [0u8]
+    loop {
+        let got: Result<i64, std.os.Errno> = try std.os.Libc.read(fd, mut buf)
+        match got {
+            .Ok(n) => if n == 1i64 && buf[0] == want { break true } else { break false },
+            .Err(std.os.Errno { code }) => if code == std.os.EINTR { continue } else { break false },
+        }
+    }
+}
+
+priv fn r7_try_reap(pid: i32, mut status: i32) -> bool needs { std.sys.ProcSys } {
+    if std.os.target_os() >= 2u8 { return false }
+    let st = std.sys.SpawnStatus { value: 0i32 }
+    let got: Result<i32, std.os.Errno> = try std.sys.ProcSys.wait(pid, mut st, std.sys.WNOHANG)
+    match got {
+        .Ok(wp) => if wp == pid {
+            status = st.value
+            true
+        } else {
+            false
+        },
+        .Err(std.os.Errno { .. }) => false,
+    }
+}
+
+priv fn r7_kill_and_reap(pid: i32) needs { HostSys, std.os.Libc, std.sys.ProcSys } {
+    if std.os.target_os() >= 2u8 { return }
+    // `SIGKILL` terminates even a `SIGSTOP`ped child immediately on Linux; send `SIGCONT` only
+    // if `SIGKILL` succeeded, and always run a bounded `WNOHANG` reap (so `ESRCH` on an already
+    // exited child still reaps without hanging).
+    if std.sys.ProcSys.kill(pid, std.sys.SIGKILL) == 0i32 {
+        let _ = std.sys.ProcSys.kill(pid, std.os.SIGCONT)
+    }
+    let deadline: u64 = std.perf.now_ns() + R7_PTY_TIMEOUT_NS
+    let st = std.sys.SpawnStatus { value: 0i32 }
+    loop {
+        let got: Result<i32, std.os.Errno> = try std.sys.ProcSys.wait(pid, mut st, std.sys.WNOHANG)
+        match got {
+            .Ok(wp) => if wp == pid { break },
+            .Err(std.os.Errno { code }) => if code == std.os.EINTR { continue } else { break },
+        }
+        if std.perf.now_ns() >= deadline { break }
+        let _ = std.os.term_poll(-1i32, 0i16, 2i32)
+    }
+}
+
+priv fn r7_wait_stopped_sig(pid: i32, want_sig: i32, timeout_ns: u64, mut reaped: bool, mut status: i32) -> i32 needs { HostSys, std.os.Libc, std.sys.ProcSys } {
+    if std.os.target_os() >= 2u8 { return -1i32 }
+    let deadline: u64 = std.perf.now_ns() + timeout_ns
+    let st = std.sys.SpawnStatus { value: 0i32 }
+    loop {
+        let got: Result<i32, std.os.Errno> = try std.sys.ProcSys.wait(pid, mut st, std.sys.WNOHANG | R7_PTY_WUNTRACED)
+        match got {
+            .Ok(wp) => if wp == pid {
+                status = st.value
+                if (st.value & 0xffi32) == 0x7fi32 {
+                    let stop_sig: i32 = (st.value >> 8i32) & 0xffi32
+                    break if stop_sig == want_sig { 0i32 } else { 2i32 }
+                } else {
+                    reaped = true
+                    break 3i32
+                }
+            },
+            .Err(std.os.Errno { code }) => if code == std.os.EINTR { continue } else { break 4i32 },
+        }
+        if std.perf.now_ns() >= deadline { break 1i32 }
+        let _ = std.os.term_poll(-1i32, 0i16, 1i32)
+    }
+}
+
+priv fn r7_wait_stopped(pid: i32, mut reaped: bool, mut status: i32) -> i32 needs { HostSys, std.os.Libc, std.sys.ProcSys } {
+    r7_wait_stopped_sig(pid, std.os.SIGSTOP, R7_PTY_TIMEOUT_NS, mut reaped, mut status)
+}
+
+priv fn r7_expect_enter(
+    master: i32,
+    pid: i32,
+    want: [u8],
+    mut reaped: bool,
+    mut status: i32,
+) -> bool needs { HostSys, std.os.Libc, std.sys.ProcSys } {
+    if std.os.target_os() >= 2u8 { return false }
+    let deadline: u64 = std.perf.now_ns() + R7_PTY_TIMEOUT_NS
+    let chunk: [u8; 256] = [0u8; 256]
+    loop (at: u64 = 0u64) {
+        if at == want.len {
+            break std.os.term_poll(master, std.os.POLLIN, 0i32) == 0i32
+        }
+        let got: Result<i64, std.os.Errno> = try std.os.Libc.read(master, mut chunk)
+        match got {
+            .Ok(n) => {
+                if n <= 0i64 || n.to_u64() > want.len - at { break false }
+                let end: u64 = at + n.to_u64()
+                if !std.bytes.eq(chunk[0u64..n.to_u64()], want[at..end]) { break false }
+                continue(end)
+            },
+            .Err(std.os.Errno { code }) => if code == std.os.EINTR {
+                continue(at)
+            } else if code != std.os.EAGAIN {
+                break false
+            } else {
+                if r7_try_reap(pid, mut status) {
+                    reaped = true
+                    break false
+                }
+                if std.perf.now_ns() >= deadline { break false }
+                let _ = std.os.term_poll(master, std.os.POLLIN, 10i32)
+                continue(at)
+            },
+        }
+    }
+}
+
+priv fn r7_wait_byte_or_exit(fd: i32, pid: i32, want: u8, mut reaped: bool, mut status: i32) -> bool needs { HostSys, std.os.Libc, std.sys.ProcSys } {
+    if std.os.target_os() >= 2u8 { return false }
+    let deadline: u64 = std.perf.now_ns() + R7_PTY_TIMEOUT_NS
+    let buf: [u8; 1] = [0u8]
+    loop {
+        let pr: i32 = std.os.term_poll(fd, std.os.POLLIN, 10i32)
+        if pr > 0i32 {
+            let got: Result<i64, std.os.Errno> = try std.os.Libc.read(fd, mut buf)
+            match got {
+                .Ok(n) => break n == 1i64 && buf[0] == want,
+                .Err(std.os.Errno { code }) => if code == std.os.EINTR { continue } else { break false },
+            }
+        }
+        if r7_try_reap(pid, mut status) {
+            reaped = true
+            break false
+        }
+        if std.perf.now_ns() >= deadline { break false }
+    }
+}
+
+priv fn r7_drain_master(master: i32, mut tail: std.bytes.Bytes) -> bool needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return false }
+    let chunk: [u8; 4096] = [0u8; 4096]
+    let saw_any: bool = false
+    loop {
+        let got: Result<i64, std.os.Errno> = try std.os.Libc.read(master, mut chunk)
+        match got {
+            .Ok(n) => if n <= 0i64 {
+                break saw_any
+            } else {
+                saw_any = true
+                for i in 0u64..n.to_u64() {
+                    if chunk[i] != R7_PTY_FILL_BYTE {
+                        tail.push_byte(chunk[i])
+                    }
+                }
+            },
+            .Err(std.os.Errno { code }) => if code == std.os.EINTR {
+                continue
+            } else {
+                break saw_any
+            },
+        }
+    }
+}
+
+// Drains `master` until `slave` reports `POLLOUT` and `master` stays quiet for `want_quiet`
+// consecutive `step_ms` polls, ensuring `flush_to_ldisc` has actually freed room in the PTY.
+priv fn r7_drain_until_writable(
+    master: i32,
+    slave: i32,
+    mut tail: std.bytes.Bytes,
+    want_quiet: u64,
+    step_ms: i32,
+) -> bool needs { HostSys, std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return false }
+    let deadline: u64 = std.perf.now_ns() + R7_PTY_TIMEOUT_NS
+    loop (quiet: u64 = 0u64) {
+        if r7_drain_master(master, mut tail) {
+            continue(0u64)
+        }
+        let writable: bool = std.os.term_poll(slave, std.os.POLLOUT, 0i32) > 0i32
+        if writable && quiet >= want_quiet {
+            break true
+        }
+        if std.perf.now_ns() >= deadline { break false }
+        let _ = std.os.term_poll(master, std.os.POLLIN, step_ms)
+        continue(if writable { quiet + 1u64 } else { 0u64 })
+    }
+}
+
+priv fn r7_fill_chunk(slave: i32, buf: [u8], mut filled_any: bool) -> bool needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return false }
+    loop (writes: u64 = 0u64) {
+        if writes >= 8192u64 { break false }
+        let got: Result<i64, std.os.Errno> = try std.os.Libc.write(slave, buf)
+        match got {
+            .Ok(n) => if n > 0i64 {
+                filled_any = true
+                continue(writes + 1u64)
+            } else {
+                break false
+            },
+            .Err(std.os.Errno { code }) => if code == std.os.EINTR {
+                continue(writes)
+            } else if code == std.os.EAGAIN {
+                break true
+            } else {
+                break false
+            },
+        }
+    }
+}
+
+priv fn r7_fill_pty(slave: i32) -> bool needs { HostSys, std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return false }
+    let saved_res: Result<i32, std.os.Errno> = try std.os.Libc.fcntl(slave, std.os.F_GETFL, 0i32)
+    let .Ok(saved_fl) = saved_res else { return false }
+    if (try std.os.Libc.fcntl(slave, std.os.F_SETFL, saved_fl | std.os.O_NONBLOCK)) is .Err { .. } {
+        return false
+    }
+    let fill: [u8; 1024] = [R7_PTY_FILL_BYTE; 1024]
+    let one: [u8; 1] = [R7_PTY_FILL_BYTE]
+    let filled_any: bool = false
+    let settled: bool = loop (round: u64 = 0u64, quiet: u64 = 0u64) {
+        if round >= 16u64 { break false }
+        if !r7_fill_chunk(slave, fill, mut filled_any) { break false }
+        if !r7_fill_chunk(slave, one, mut filled_any) { break false }
+        // Probe with a real 1-byte write (not `POLLOUT`, which hides room below Linux's
+        // `WAKEUP_CHARS` threshold) after letting `flush_to_ldisc` settle.
+        let _ = std.os.term_poll(-1i32, 0i16, 5i32)
+        let probe: Result<i64, std.os.Errno> = try std.os.Libc.write(slave, one)
+        match probe {
+            .Ok(n) => if n > 0i64 {
+                filled_any = true
+                continue(round + 1u64, 0u64)
+            } else {
+                break false
+            },
+            .Err(std.os.Errno { code }) => if code == std.os.EAGAIN {
+                if quiet + 1u64 >= 2u64 { break true }
+                continue(round + 1u64, quiet + 1u64)
+            } else if code == std.os.EINTR {
+                continue(round + 1u64, 0u64)
+            } else {
+                break false
+            },
+        }
+    }
+    let restored_ok: bool = (try std.os.Libc.fcntl(slave, std.os.F_SETFL, saved_fl)) is .Ok { .. }
+    filled_any && settled && restored_ok
+}
+
+priv fn r7_pty_child(master: i32, slave: i32, ready_r: i32, ready_w: i32, go_r: i32, go_w: i32) needs { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.r#test.TrapChild } {
+    if std.os.target_os() >= 2u8 { return }
+    let _ = std.r#test.TrapChild.alarm(5u32)
+    tty_test_close(master)
+    tty_test_close(ready_r)
+    tty_test_close(go_w)
+    let _ = std.sys.ProcSys.signal(std.os.SIGTERM, std.os.SIG_DFL)
+    let _ = std.sys.ProcSys.signal(std.os.SIGINT, std.os.SIG_DFL)
+    let _ = std.sys.ProcSys.signal(std.os.SIGCONT, std.os.SIG_DFL)
+    let empty_mask = std.sys.SigSet { words: [0u64; 16] }
+    let prev_mask = std.sys.SigSet { words: [0u64; 16] }
+    let _ = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut empty_mask, mut prev_mask)
+    let h = provide { std.sys.Env.Empty } { host_open_fds(slave, slave, HostOptions { kitty: false, probes: false }) }
+    let ready_to_close: bool = h.is_tty()
+        && h.set_cursor_shape(CursorShape.Bar)
+        && r7_write_byte(ready_w, 69u8)
+        && r7_read_byte_blocking(go_r, 71u8)
+        && r7_fill_pty(slave)
+        && r7_write_byte(ready_w, 67u8)
+    tty_test_close(go_r)
+    tty_test_close(ready_w)
+    if ready_to_close {
+        let close_rc: i32 = Host.close(move h)
+        std.sys.ProcSys._exit(30i32 + (close_rc & 63i32))
+    } else {
+        host_disarm(mut h)
+        let _ = Host.close(move h)
+        std.sys.ProcSys._exit(20i32)
+    }
+}
+
+priv fn r7_pty_is_raw(slave: i32) -> Option<bool> needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return .None }
+    match (try tty_attrs(slave)) {
+        .Ok(attrs) => .Some(tty_lflag_is_raw(attrs)),
+        .Err(std.os.Errno { .. }) => .None,
+    }
+}
+
+priv fn r7_pty_has_nonblock(fd: i32) -> bool needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return false }
+    if (try std.os.Libc.fcntl(fd, std.os.F_GETFL, 0i32)) is .Ok(fl) {
+        (fl & std.os.O_NONBLOCK) != 0i32
+    } else {
+        false
+    }
+}
+
+priv fn r7_wait_exit(pid: i32, mut reaped: bool, mut status: i32) -> bool needs { HostSys, std.os.Libc, std.sys.ProcSys } {
+    if std.os.target_os() >= 2u8 { return false }
+    let deadline: u64 = std.perf.now_ns() + R7_PTY_TIMEOUT_NS
+    loop {
+        if r7_try_reap(pid, mut status) {
+            reaped = true
+            break true
+        }
+        if std.perf.now_ns() >= deadline { break false }
+        let _ = std.os.term_poll(-1i32, 0i16, 1i32)
+    }
+}
+
+priv fn r7_pty_parent(
+    pid: i32,
+    master: i32,
+    slave: i32,
+    ready_r: i32,
+    go_w: i32,
+    before: std.os.SockValue,
+    before_flags: i32,
+    sig: i32,
+    drain_before_cont: bool,
+    mut reaped: bool,
+) -> i32 needs { HostSys, std.os.Libc, std.sys.ProcSys } {
+    if std.os.target_os() >= 2u8 { return -1i32 }
+    let status: i32 = 0i32
+    if !r7_wait_byte_or_exit(ready_r, pid, 69u8, mut reaped, mut status) {
+        return if reaped { 100_000i32 + status } else { 1i32 }
+    }
+    if !(r7_pty_is_raw(slave) is .Some(true)) { return 2i32 }
+    let .Ok(mfl) = (try std.os.Libc.fcntl(master, std.os.F_GETFL, 0i32)) else { return 3i32 }
+    if (try std.os.Libc.fcntl(master, std.os.F_SETFL, mfl | std.os.O_NONBLOCK)) is .Err { .. } { return 4i32 }
+    let enter_seq: [u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?2004h\x1b[?1003h\x1b[?1006h\x1b[?2048h\x1b[6 q"
+    if !r7_expect_enter(master, pid, enter_seq, mut reaped, mut status) {
+        return if reaped { 150_000i32 + status } else { 5i32 }
+    }
+    if !r7_write_byte(go_w, 71u8) { return 6i32 }
+    if !r7_wait_byte_or_exit(ready_r, pid, 67u8, mut reaped, mut status) {
+        return if reaped { 200_000i32 + status } else { 7i32 }
+    }
+
+    // Wait until `Host.close`'s `write_until` flips `O_NONBLOCK` on the shared file description
+    // and remains blocked with raw mode still active.
+    let block_deadline: u64 = std.perf.now_ns() + R7_PTY_TIMEOUT_NS
+    let in_close: bool = loop {
+        if r7_pty_has_nonblock(slave) { break true }
+        if r7_try_reap(pid, mut status) {
+            reaped = true
+            break false
+        }
+        if std.perf.now_ns() >= block_deadline { break false }
+        let _ = std.os.term_poll(-1i32, 0i16, 1i32)
+    }
+    if !in_close { return if reaped { 300_000i32 + status } else { 8i32 } }
+    let _ = std.os.term_poll(-1i32, 0i16, 5i32)
+    if r7_try_reap(pid, mut status) {
+        reaped = true
+        return 400_000i32 + status
+    }
+    if !(r7_pty_is_raw(slave) is .Some(true)) { return 9i32 }
+
+    // Freeze the child with `SIGSTOP`, verify it is still stopped inside blocked `Host.close`,
+    // queue `sig` while stopped (Linux keeps `SIGTERM`/`SIGINT` pending until `SIGCONT` and
+    // delivers them before returning to userspace), and optionally drain `master` to `POLLOUT`
+    // before `SIGCONT` so teardown never races `restore_abnormal_tail()`'s 25 ms write window.
+    if std.sys.ProcSys.kill(pid, std.os.SIGSTOP) != 0i32 { return 10i32 }
+    let stop_rc: i32 = r7_wait_stopped(pid, mut reaped, mut status)
+    if stop_rc != 0i32 {
+        return if reaped { 500_000i32 + status } else { 10i32 + stop_rc }
+    }
+    if !(r7_pty_is_raw(slave) is .Some(true)) { return 14i32 }
+    if !r7_pty_has_nonblock(slave) { return 15i32 }
+    if std.sys.ProcSys.kill(pid, sig) != 0i32 { return 16i32 }
+
+    let tail = std.bytes.Bytes.with_capacity(256u64)
+    if drain_before_cont {
+        if !r7_drain_until_writable(master, slave, mut tail, 2u64, 2i32) { return 17i32 }
+        if r7_try_reap(pid, mut status) {
+            reaped = true
+            return 600_000i32 + status
+        }
+    }
+    if std.sys.ProcSys.kill(pid, std.os.SIGCONT) != 0i32 { return 18i32 }
+    if drain_before_cont {
+        let _ = std.os.term_poll(-1i32, 0i16, R7_PTY_POST_CONT_DELAY_MS)
+    }
+
+    // Do not read `master` while waiting for exit: in the drained case the child must finish into
+    // the already-`POLLOUT`-ready buffer without parent help, and in the permanently-full case the
+    // buffer stays full so the child must still exit promptly once its 25 ms window expires.
+    if !r7_wait_exit(pid, mut reaped, mut status) { return 19i32 }
+    let term_sig: i32 = status & 0x7fi32
+    if term_sig == 0i32 || term_sig == 0x7fi32 || term_sig != sig { return 700_000i32 + status }
+    if !(r7_pty_is_raw(slave) is .Some(false)) { return 20i32 }
+    let .Ok(after) = (try tty_attrs(slave)) else { return 21i32 }
+    let .Ok(after_flags) = (try std.os.Libc.fcntl(slave, std.os.F_GETFL, 0i32)) else { return 22i32 }
+    if !tty_attrs_eq(before, after) { return 23i32 }
+    if !tty_flags_eq(after_flags, before_flags) { return 24i32 }
+
+    let core: [u8] = b"\x1b[0 q\x1b[?2048l\x1b[?1006l\x1b[?1003l\x1b[?2004l\x1b[?1004l\x1b[?2026l\x1b]8;;\x1b\\\x1b[0m\x1b[?25h\x1b[r\x1b[?1049l"
+    let with_osc8: [u8] = b"\x1b]8;;\x1b\\\x1b[0 q\x1b[?2048l\x1b[?1006l\x1b[?1003l\x1b[?2004l\x1b[?1004l\x1b[?2026l\x1b]8;;\x1b\\\x1b[0m\x1b[?25h\x1b[r\x1b[?1049l"
+    if !r7_drain_until_writable(master, slave, mut tail, 4u64, 5i32) { return 25i32 }
+    if drain_before_cont && !std.bytes.eq(tail.view_of(), with_osc8) && !std.bytes.eq(tail.view_of(), core) {
+        // Give `flush_to_ldisc` extra margin if delayed beyond 20 ms after child exit.
+        let settle_deadline: u64 = std.perf.now_ns() + 200_000_000u64
+        loop {
+            let _ = r7_drain_master(master, mut tail)
+            if std.bytes.eq(tail.view_of(), with_osc8) || std.bytes.eq(tail.view_of(), core) {
+                let _ = std.os.term_poll(master, std.os.POLLIN, 5i32)
+                let _ = r7_drain_master(master, mut tail)
+                break
+            }
+            if std.perf.now_ns() >= settle_deadline { break }
+            let _ = std.os.term_poll(master, std.os.POLLIN, 5i32)
+        }
+    }
+    let got_tail: [u8] = tail.view_of()
+    let seq_ok: bool = if drain_before_cont {
+        std.bytes.eq(got_tail, with_osc8) || std.bytes.eq(got_tail, core)
+    } else {
+        std.bytes.starts_with(with_osc8, got_tail) || std.bytes.starts_with(core, got_tail)
+    }
+    if !seq_ok { return 26i32 }
+    0i32
+}
+
+priv fn r7_pty_signal_during_blocked_close(sig: i32, drain_before_cont: bool) -> i32 needs { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.r#test.TrapChild } fails { std.os.Errno } {
+    if std.os.target_os() >= 2u8 { return 0i32 }
+    let (master, peer) = tty_open_pty_master_and_path()?
+    defer { tty_test_close(master) }
+    let slave: i32 = std.os.Libc.open(peer, std.os.O_RDWR | tty_o_noctty(), 0u32)?
+    defer { tty_test_close(slave) }
+    let before = tty_attrs(slave)?
+    if tty_lflag_is_raw(before) { return -2i32 }
+    let before_flags: i32 = std.os.Libc.fcntl(slave, std.os.F_GETFL, 0i32)?
+    let ready = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let _ = std.sys.ProcSys.pipe(mut ready)?
+    let ready_r: i32 = ready.read
+    let ready_w: i32 = ready.write
+    defer {
+        tty_test_close(ready_r)
+        tty_test_close(ready_w)
+    }
+    let go = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let _ = std.sys.ProcSys.pipe(mut go)?
+    let go_r: i32 = go.read
+    let go_w: i32 = go.write
+    defer {
+        tty_test_close(go_r)
+        tty_test_close(go_w)
+    }
+    let pid: i32 = std.r#test.TrapChild.fork()?
+    if pid == 0i32 {
+        r7_pty_child(master, slave, ready_r, ready_w, go_r, go_w)
+        -3i32
+    } else {
+        let reaped: bool = false
+        let rc: i32 = r7_pty_parent(pid, master, slave, ready_r, go_w, before, before_flags, sig, drain_before_cont, mut reaped)
+        if !reaped {
+            r7_kill_and_reap(pid)
+        }
+        rc
+    }
+}
+
+test "r7 SIGTERM and SIGINT interrupting Host.close during a blocked PTY write restore modes and cursor" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.r#test.TrapChild } {
+        let term_rc: i32 = try { r7_pty_signal_during_blocked_close(std.os.SIGTERM, true)? } catch { std.os.Errno { code } => -100i32 - code }
+        let int_rc: i32 = try { r7_pty_signal_during_blocked_close(std.os.SIGINT, true)? } catch { std.os.Errno { code } => -100i32 - code }
+        let term_full_rc: i32 = try { r7_pty_signal_during_blocked_close(std.os.SIGTERM, false)? } catch { std.os.Errno { code } => -100i32 - code }
+        let int_full_rc: i32 = try { r7_pty_signal_during_blocked_close(std.os.SIGINT, false)? } catch { std.os.Errno { code } => -100i32 - code }
+        assert term_rc == 0i32
+        assert int_rc == 0i32
+        assert term_full_rc == 0i32
+        assert int_full_rc == 0i32
+    }
+}
+
+priv fn r9_exit_crash_snap_sigsegv() -> i32 needs { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.mem.Arena, std.r#test.TrapChild } fails { std.os.Errno } {
+    if std.os.target_os() >= 2u8 { return 0i32 }
+    let raw_fd: i32 = r7_open_temp_fd()?
+    if raw_fd < 0i32 { return 1i32 }
+    let fd: std.os.Fd = std.os.from_raw(raw_fd)
+    defer std.os.close_quiet(move fd)
+    let pid: i32 = std.r#test.TrapChild.fork()?
+    if pid == 0i32 {
+        let _ = std.r#test.TrapChild.alarm(5u32)
+        let _ = std.os.ExitCleanup.clear()
+        let base: [u8] = std.slice.new<u8>(9000u64, 65u8)
+        let extra: [u8] = std.slice.new<u8>(3000u64, 66u8)
+        let reg_ok: bool = try { let _ = std.os.ExitCleanup.register(raw_fd, base, -1i32, 0i32)?; true } catch { std.os.Errno { .. } => false }
+        if !reg_ok || std.os.ExitCleanup.step(b"ON", extra) != 0i32 {
+            std.sys.ProcSys._exit(98i32)
+        }
+        // SIGSEGV (11) is not caught by std/rt/term_exit/; Blood's @__blood_crash_handler calls
+        // blood_restore_abnormal_exit_async() directly on crash_snaps[idx] and re-raises.
+        let _ = std.sys.ProcSys.kill(std.os.current_pid().to_i32(), 11i32)
+        std.sys.ProcSys._exit(99i32)
+        -3i32
+    } else {
+        let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 }
+        let reaped: bool = false
+        let wp: i32 = try {
+            let r: i32 = std.sys.ProcSys.wait(pid, mut st, 0i32)?
+            if r == pid { reaped = true }
+            r
+        } catch {
+            std.os.Errno { .. } => -1i32,
+        }
+        if !reaped {
+            r7_kill_and_reap(pid)
+            return 2i32
+        }
+        if wp != pid || (st.value & 0x7fi32) != 11i32 { return 100i32 + (st.value & 0xffi32) }
+        let off: u64 = 0u64
+        let td: str = r7_read_from(fd, mut off)?
+        if td.len != 12002u64 { return 3i32 }
+        if td.byte(0u64) != 'O' || td.byte(1u64) != 'N' { return 4i32 }
+        if !r7_exit_range_eq(td, 2u64, 3002u64, 66u8) { return 5i32 }
+        if !r7_exit_range_eq(td, 3002u64, 12002u64, 65u8) { return 6i32 }
+        0i32
+    }
+}
+
+test "r9 ExitCleanup delivers >8192-byte crash_snaps on SIGSEGV via blood_restore_abnormal_exit_async" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.sys.SystemEnv, std.sys.SystemFs, std.mem.Arena, std.r#test.TrapChild } {
+        let rc: i32 = try { r9_exit_crash_snap_sigsegv()? } catch { std.os.Errno { code } => -100i32 - code }
+        assert rc == 0i32
+    }
+}
+
+priv fn r11_pty_resume_child(master: i32, slave: i32, ready_r: i32, ready_w: i32) needs { HostSys, TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.r#test.TrapChild } {
+    if std.os.target_os() >= 2u8 { return }
+    let _ = std.r#test.TrapChild.alarm(5u32)
+    tty_test_close(master)
+    tty_test_close(ready_r)
+    let _ = std.sys.ProcSys.signal(std.os.SIGTERM, std.os.SIG_DFL)
+    let _ = std.sys.ProcSys.signal(std.os.SIGINT, std.os.SIG_DFL)
+    let _ = std.sys.ProcSys.signal(std.os.SIGTSTP, std.os.SIG_DFL)
+    let _ = std.sys.ProcSys.signal(std.os.SIGCONT, std.os.SIG_DFL)
+    let empty_mask = std.sys.SigSet { words: [0u64; 16] }
+    let prev_mask = std.sys.SigSet { words: [0u64; 16] }
+    let _ = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut empty_mask, mut prev_mask)
+    let h = provide { std.sys.Env.Empty } { host_open_fds(slave, slave, HostOptions { kitty: false, probes: false }) }
+    let wch = WakeChannel.open()
+    let code: i32 = if !h.is_tty() || !wch.is_open() {
+        1i32
+    } else if !h.set_cursor_shape(CursorShape.Bar) {
+        2i32
+    } else if !r7_write_byte(ready_w, 69u8) {
+        3i32
+    } else {
+        tty_test_close(ready_w)
+        // Loop past a benign WAIT_RESIZE|WAIT_RESUMED if an orphaned process group bounced SIGTSTP.
+        let w_rc: i32 = loop {
+            let r: i32 = wch.wait_host(mut h, -1i32, 2_000_000_000i64)
+            if r <= 0i32 { break r }
+            continue
+        }
+        let cooked_now: bool = match (try tty_attrs(slave)) {
+            .Ok(a) => !tty_lflag_is_raw(a),
+            .Err { .. } => false,
+        }
+        let rerr: i32 = std.os.term_exit_resume_err()
+        let step_rc: i32 = std.os.term_exit_step_for(slave, 1i32, b"x", b"y")
+        let wb_rc: i32 = std.os.term_exit_write_bounded(slave, b"x", 25u64)
+        let wo_rc: i64 = provide { TermExitBridgeLive } { std.os.term_write_once(slave, b"x") }
+        let buf: [u8; 64] = [0u8; 64]
+        let rd_rc: i64 = h.read(h.now() + 1_000_000_000u64, mut buf)
+        let st: i32 = h.status()
+        let inactive: bool = !h.is_tty()
+        let wr_after: bool = h.write(b"z")
+        if w_rc != -std.os.ETIMEDOUT { 10i32 }
+        else if rerr != std.os.ETIMEDOUT { 11i32 }
+        else if step_rc != std.os.ETIMEDOUT { 12i32 }
+        else if wb_rc != std.os.ETIMEDOUT { 13i32 }
+        else if wo_rc != -std.os.ETIMEDOUT.to_i64() { 14i32 }
+        else if rd_rc != -1i64 { 15i32 }
+        else if !inactive || st != std.os.ETIMEDOUT { 16i32 }
+        else if wr_after { 17i32 }
+        else if !cooked_now { 20i32 }
+        else { 0i32 }
+    }
+    let c_rc: i32 = Host.close(move h)
+    WakeChannel.close(move wch)
+    let rerr_after: i32 = std.os.term_exit_resume_err()
+    if code != 0i32 {
+        std.sys.ProcSys._exit(code)
+    } else if c_rc != std.os.ETIMEDOUT {
+        std.sys.ProcSys._exit(18i32)
+    } else if rerr_after != 0i32 {
+        std.sys.ProcSys._exit(19i32)
+    } else {
+        std.sys.ProcSys._exit(0i32)
+    }
+}
+
+priv fn r11_pty_resume_parent(
+    pid: i32,
+    master: i32,
+    slave: i32,
+    ready_r: i32,
+    before: std.os.SockValue,
+    before_flags: i32,
+    mut reaped: bool,
+) -> i32 needs { HostSys, std.os.Libc, std.sys.ProcSys } {
+    if std.os.target_os() >= 2u8 { return -1i32 }
+    let status: i32 = 0i32
+    if !r7_wait_byte_or_exit(ready_r, pid, 69u8, mut reaped, mut status) {
+        return if reaped { 100_000i32 + status } else { 1i32 }
+    }
+    let .Ok(raw_attrs) = (try tty_attrs(slave)) else { return 2i32 }
+    if !tty_lflag_is_raw(raw_attrs) { return 2i32 }
+    let .Ok(mfl) = (try std.os.Libc.fcntl(master, std.os.F_GETFL, 0i32)) else { return 3i32 }
+    if (try std.os.Libc.fcntl(master, std.os.F_SETFL, mfl | std.os.O_NONBLOCK)) is .Err { .. } { return 4i32 }
+    let enter_seq: [u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?2004h\x1b[?1003h\x1b[?1006h\x1b[?2048h\x1b[6 q"
+    if !r7_expect_enter(master, pid, enter_seq, mut reaped, mut status) {
+        return if reaped { 150_000i32 + status } else { 5i32 }
+    }
+    let tail = std.bytes.Bytes.with_capacity(256u64)
+    if std.sys.ProcSys.kill(pid, std.os.SIGTSTP) != 0i32 { return 6i32 }
+    let tstp_rc: i32 = r7_wait_stopped_sig(pid, std.os.SIGTSTP, 300_000_000u64, mut reaped, mut status)
+    if tstp_rc == 0i32 {
+        let .Ok(cooked_attrs) = (try tty_attrs(slave)) else { return 7i32 }
+        if tty_lflag_is_raw(cooked_attrs) { return 7i32 }
+        let _ = r7_drain_master(master, mut tail)
+        // Linux n_tty reserves 1536 bytes of OPOST headroom in cooked mode; filling in raw mode
+        // and restoring cooked termios ensures switching back to raw on resume leaves 0 bytes free.
+        let req: u64 = if std.os.linux() { 0x5402u64 } else { 0x8048_7414u64 }
+        let raw_copy: std.os.SockValue = raw_attrs
+        let cooked_copy: std.os.SockValue = cooked_attrs
+        let filled_raw: bool = if (try std.os.Libc.ioctl(slave, req, mut raw_copy)) is .Ok { .. } {
+            let ok_fill: bool = r7_fill_pty(slave)
+            let ok_rest: bool = (try std.os.Libc.ioctl(slave, req, mut cooked_copy)) is .Ok { .. }
+            ok_fill && ok_rest
+        } else {
+            false
+        }
+        if !filled_raw { return 8i32 }
+        if std.sys.ProcSys.kill(pid, std.os.SIGCONT) != 0i32 { return 9i32 }
+    } else if tstp_rc == 1i32 {
+        // Headless CI may run in an orphaned process group where default SIGTSTP is discarded.
+        // Do not queue SIGTSTP before SIGCONT: POSIX/Linux discards pending stop signals on
+        // SIGCONT. The child is idle in wait_host, so fill the slave directly and send SIGTSTP
+        // so `suspend_self` runs its bounded replay against the full PTY (and if it does stop,
+        // the wait loop below resumes it with SIGCONT).
+        let _ = r7_drain_master(master, mut tail)
+        if !r7_fill_pty(slave) { return 12i32 }
+        if std.sys.ProcSys.kill(pid, std.os.SIGTSTP) != 0i32 { return 13i32 }
+    } else {
+        return 20i32 + tstp_rc
+    }
+    let deadline: u64 = std.perf.now_ns() + R7_PTY_TIMEOUT_NS
+    let st = std.sys.SpawnStatus { value: 0i32 }
+    let exited: bool = loop {
+        let got: Result<i32, std.os.Errno> = try std.sys.ProcSys.wait(pid, mut st, std.sys.WNOHANG | R7_PTY_WUNTRACED)
+        match got {
+            .Ok(wp) => if wp == pid {
+                status = st.value
+                if (st.value & 0xffi32) == 0x7fi32 {
+                    let _ = std.sys.ProcSys.kill(pid, std.os.SIGCONT)
+                } else {
+                    reaped = true
+                    break true
+                }
+            },
+            .Err(std.os.Errno { code }) => if code != std.os.EINTR { break false },
+        }
+        if std.perf.now_ns() >= deadline { break false }
+        let _ = std.os.term_poll(-1i32, 0i16, 1i32)
+    }
+    if !exited { return 30i32 }
+    if (status & 0x7fi32) != 0i32 || ((status >> 8i32) & 0xffi32) != 0i32 {
+        return 300_000i32 + status
+    }
+    if !(r7_pty_is_raw(slave) is .Some(false)) { return 31i32 }
+    let .Ok(after) = (try tty_attrs(slave)) else { return 32i32 }
+    let .Ok(after_flags) = (try std.os.Libc.fcntl(slave, std.os.F_GETFL, 0i32)) else { return 33i32 }
+    if !tty_attrs_eq(before, after) { return 34i32 }
+    if !tty_flags_eq(after_flags, before_flags) { return 35i32 }
+    0i32
+}
+
+priv fn r11_pty_resume_backpressure() -> i32 needs { HostSys, TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.r#test.TrapChild } fails { std.os.Errno } {
+    if std.os.target_os() >= 2u8 { return 0i32 }
+    let (master, peer) = tty_open_pty_master_and_path()?
+    defer { tty_test_close(master) }
+    let slave: i32 = std.os.Libc.open(peer, std.os.O_RDWR | tty_o_noctty(), 0u32)?
+    defer { tty_test_close(slave) }
+    let before = tty_attrs(slave)?
+    if tty_lflag_is_raw(before) { return -2i32 }
+    let before_flags: i32 = std.os.Libc.fcntl(slave, std.os.F_GETFL, 0i32)?
+    let ready = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let _ = std.sys.ProcSys.pipe(mut ready)?
+    let ready_r: i32 = ready.read
+    let ready_w: i32 = ready.write
+    defer {
+        tty_test_close(ready_r)
+        tty_test_close(ready_w)
+    }
+    let pid: i32 = std.r#test.TrapChild.fork()?
+    if pid == 0i32 {
+        r11_pty_resume_child(master, slave, ready_r, ready_w)
+        -3i32
+    } else {
+        let reaped: bool = false
+        let rc: i32 = r11_pty_resume_parent(pid, master, slave, ready_r, before, before_flags, mut reaped)
+        if !reaped {
+            r7_kill_and_reap(pid)
+        }
+        rc
+    }
+}
+
+test "r11 SIGCONT resume replay failure under PTY backpressure surfaces ETIMEDOUT and closes bounded" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { HostSys, TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.r#test.TrapChild } {
+        let rc: i32 = try { r11_pty_resume_backpressure()? } catch { std.os.Errno { code } => -100i32 - code }
+        assert rc == 0i32
+    }
+}

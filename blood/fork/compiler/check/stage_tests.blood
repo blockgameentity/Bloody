@@ -1,0 +1,572 @@
+/// Reverse slot-index construction before checking pending wide slot tables.
+namespace blood.check;
+
+priv fn st_pack<T: bind.Pack>(x: T) -> Vec<u8> {
+    let bytes: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(x, mut bytes)
+    [bytes.get(i) for i in 0..bytes.len()]
+}
+
+priv fn st_sparse_sigs(slot: Vec<u32>, n_defs: u64) -> blood.Sigs {
+    blood.Sigs { slot: slot.clone(), defs: Vec.filled(n_defs, fx_hash(0)), sigs: [], edges: [] }
+}
+
+priv fn st_check_pending(d: blood.Draft, env: blood.Sigs, own: blood.Sig) -> (blood.Checked, blood.Sigs) fails { blood.Rejected, blood.Unsupported } {
+    let out = CheckOut {}
+    let mode = if d.open.len() != 0 { CheckMode.FillAndCheck } else { CheckMode.Full }
+    check_pending_with_sig(move d.clone(), move env.clone(), move CheckOpts { subject: Option<blood.Hash>.None, own: own.clone(), check_const_closed: false, mode }, mut out)?
+}
+
+priv fn st_check_subject(d: blood.Draft, env: blood.Sigs, own: blood.Sig) -> (blood.Checked, blood.Sigs) fails { blood.Rejected, blood.Unsupported } {
+    check_subject_with_sig(
+        move d.clone(),
+        move env.clone(),
+        Option.None,
+        own.clone(),
+        "",
+        "",
+        .None,
+        move .None,
+        .None,
+        move [],
+        move [],
+        .None,
+        move [],
+        .Public,
+        move [],
+    )?
+}
+
+test "ensure_pending_slot_index honors width, density, mismatches, aliases, masks, and untrusted entries" {
+    // Narrow tables (<= 16 slots) and empty def tables stay unindexed.
+    let narrow = st_sparse_sigs([i.to_u32() % 4u32 for i in 0u64..16u64], 4u64)
+    ensure_pending_slot_index(mut narrow)
+    assert narrow.slot_index.len() == 0u64
+
+    let empty_defs = st_sparse_sigs([i.to_u32() for i in 0u64..17u64], 0u64)
+    ensure_pending_slot_index(mut empty_defs)
+    assert empty_defs.slot_index.len() == 0u64
+
+    // Wide table (> 16 slots) with repeated aliases, masked slots, OOB row ids, and wrong-length index.
+    let slots: Vec<u32> = [
+        std.u32.MAX, 99u32, 1u32, std.u32.MAX, 2u32, 1u32, std.u32.MAX, 0u32,
+        std.u32.MAX, std.u32.MAX, 2u32, std.u32.MAX, std.u32.MAX, 1u32, std.u32.MAX, 0u32,
+        std.u32.MAX, 3u32,
+    ]
+    let wide = st_sparse_sigs(slots, 5u64)
+    wide.slot_index = [77u32]
+    ensure_pending_slot_index(mut wide)
+    assert wide.slot_index == [8u32, 3u32, 5u32, 18u32, 0u32]
+    // First occurrence wins and upto/missing/OOB rows match the scan contract.
+    assert blood.Sigs.slot_of(wide, 1u64, 18u64) is Option.Some(2u64)
+    assert blood.Sigs.slot_of(wide, 1u64, 3u64) is Option.Some(2u64)
+    assert blood.Sigs.slot_of(wide, 1u64, 2u64) is Option.None
+    assert blood.Sigs.slot_of(wide, 4u64, 18u64) is Option.None
+    assert blood.Sigs.slot_of(wide, 99u64, 18u64) is Option.Some(1u64)
+
+    // Already-sized slot_index is left untouched; untrusted entries still fall back to scanning.
+    let untrusted = st_sparse_sigs(wide.slot.clone(), 5u64)
+    untrusted.slot_index = [999u32, 1u32, 0u32, 18u32, 5u32]
+    ensure_pending_slot_index(mut untrusted)
+    assert untrusted.slot_index[0] == 999u32 && untrusted.slot_index[1] == 1u32
+    assert blood.Sigs.slot_of(untrusted, 0u64, 18u64) is Option.Some(7u64)
+    assert blood.Sigs.slot_of(untrusted, 1u64, 18u64) is Option.Some(2u64)
+    assert blood.Sigs.slot_of(untrusted, 2u64, 18u64) is Option.Some(4u64)
+    assert blood.Sigs.slot_of(untrusted, 4u64, 18u64) is Option.None
+
+    // Density guard around the 4096-row floor and 1:64 ratio.
+    let at_floor = st_sparse_sigs([i.to_u32() for i in 0u64..17u64], 4096u64)
+    ensure_pending_slot_index(mut at_floor)
+    assert at_floor.slot_index.len() == 4096u64
+
+    let sparse_17 = st_sparse_sigs([i.to_u32() for i in 0u64..17u64], 4097u64)
+    ensure_pending_slot_index(mut sparse_17)
+    assert sparse_17.slot_index.len() == 0u64
+
+    let sparse_64 = st_sparse_sigs([i.to_u32() for i in 0u64..64u64], 4097u64)
+    ensure_pending_slot_index(mut sparse_64)
+    assert sparse_64.slot_index.len() == 0u64
+
+    let dense_65 = st_sparse_sigs([i.to_u32() for i in 0u64..65u64], 4097u64)
+    ensure_pending_slot_index(mut dense_65)
+    assert dense_65.slot_index.len() == 4097u64
+}
+
+test "check_pending_with_sig indexes wide aliased tables, preserves masked restore, and skips sparse tables" {
+    let w = cc_resolve("struct Point { x: u64 }\nfn make() -> Point { Point { x: 1 } }\nfn use_it() -> Point { make() }\nfn id_pt(p: Point) -> Point { p }")?
+    let draft = w.drafts[2].clone()
+    let base_env = cc_env_of(draft.def, w.defs)?
+    let own = sig_of(draft.def, base_env)?
+
+    // Narrow baseline stays unindexed before seal_checked_owned runs.
+    let (c_base, s_base) = st_check_pending(draft, base_env, own)?
+    assert s_base.slot_index.len() == 0u64
+
+    // Wide table: masked slots plus repeated aliases of the real rows, starting with empty slot_index.
+    let wide_env = base_env.clone()
+    for _ in 0u64..16u64 { wide_env.slot.push(std.u32.MAX) }
+    for r in base_env.slot { wide_env.slot.push(r) }
+    let (c_wide, s_wide) = st_check_pending(draft, wide_env, own)?
+    assert st_pack(c_wide.cfg) == st_pack(c_base.cfg)
+    assert c_wide.closing == c_base.closing
+    assert s_wide.slot_index.len() == s_wide.defs.len()
+
+    // Full check_subject_with_sig (including sealing when open) matches the narrow baseline.
+    let (sc_base, _) = st_check_subject(draft, base_env, own)?
+    let (sc_wide, _) = st_check_subject(draft, wide_env, own)?
+    assert st_pack(sc_wide.cfg) == st_pack(sc_base.cfg)
+    assert sc_wide.closing == sc_base.closing
+
+    // Rebase resolves aliased tail slots back to their earliest direct slot and respects upto.
+    let alias_idx = (base_env.slot.len() + 16u64).to_u16()
+    let rebased = sig_rebase_path(s_wide, blood.SlotPath { slots: [] }, blood.SlotPath { slots: [alias_idx] }, blood.Site.Whole)?
+    assert rebased.slots == [0u16]
+    let first_row = base_env.slot[0].to_u64()
+    assert blood.Sigs.slot_of(s_wide, first_row, 1u64) is Option.Some(0u64)
+    assert blood.Sigs.slot_of(s_wide, first_row, 0u64) is Option.None
+
+    // Masking and restoring non-interface slots on the indexed table matches sig_of and restores cleanly.
+    let saved_slot = s_wide.slot.clone()
+    let saved_index = s_wide.slot_index.clone()
+    let masked_sig = sig_single_in_mut(draft.def, mut s_wide, Option.None)?
+    assert st_pack(masked_sig) == st_pack(own)
+    assert s_wide.slot == saved_slot
+    assert s_wide.slot_index == saved_index
+
+    // Wide but sparse (> 4096 rows, < 1:64 slot ratio): check succeeds without allocating slot_index.
+    let sparse_env = base_env.clone()
+    let pad_sig = fx_sig([], blood.SigNode.Test { params: [] })
+    while sparse_env.defs.len() < 4097u64 {
+        let _ = blood.Sigs.push_instance(mut sparse_env, fx_hash(10000u64 + sparse_env.defs.len()), pad_sig, [])
+    }
+    while sparse_env.slot.len() < 17u64 { sparse_env.slot.push(std.u32.MAX) }
+    let (c_sparse, s_sparse) = st_check_pending(draft, sparse_env, own)?
+    assert st_pack(c_sparse.cfg) == st_pack(c_base.cfg)
+    assert s_sparse.slot_index.len() == 0u64
+
+    // Closed draft through check_subject_with_sig skips sealing and exposes the same narrow/wide behavior.
+    let closed_draft = w.drafts[3].clone()
+    assert closed_draft.open.len() == 0u64
+    let closed_env = cc_env_of(closed_draft.def, w.defs)?
+    let closed_own = sig_of(closed_draft.def, closed_env)?
+    let (_, sc_narrow) = st_check_subject(closed_draft, closed_env, closed_own)?
+    assert sc_narrow.slot_index.len() == 0u64
+    let closed_wide = closed_env.clone()
+    while closed_wide.slot.len() < 17u64 { closed_wide.slot.push(std.u32.MAX) }
+    let (_, sc_indexed) = st_check_subject(closed_draft, closed_wide, closed_own)?
+    assert sc_indexed.slot_index.len() == sc_indexed.defs.len()
+}
+
+test "implicit Tasks and Option slots stay indexed when combined with ensure_pending_slot_index" {
+    let tasks_svc = fx_sig([], blood.SigNode.Service { origin: blood.own.STD_TASKS_ORIGIN, ops: [], foreign: false })
+    let pool_layer = fx_sig([], blood.SigNode.Layer { services: [blood.SlotPath { slots: [0] }], self_ty: Option.None, params: [], needs: [] })
+    let conc_def = fx_def([std.meta.ExprNode.All { arms: [] }], [fx_slot(20)], [blood.DefRef.External { slot: 0 }])
+    let t_slots: Vec<u32> = [0u32]
+    while t_slots.len() < 16u64 { t_slots.push(std.u32.MAX) }
+    let t_sigs = blood.Sigs { slot: t_slots, defs: [fx_hash(20), fx_hash(21)], sigs: [pool_layer, tasks_svc], edges: [[Option.Some(1u32)], []] }
+    ensure_tasks_slot(conc_def, mut t_sigs)
+    ensure_pending_slot_index(mut t_sigs)
+    assert t_sigs.slot.len() == 17u64 && t_sigs.slot[16] == 1u32
+    assert t_sigs.slot_index == [1u32, 17u32]
+
+    let opt_sig = fx_sig([], blood.SigNode.Enum { origin: blood.STD_OPTION_ORIGIN, variants: [], ownership: blood.DeclOwnership.Affine })
+    opt_sig.generics = [blood.SigGeneric { bounds: [] }]
+    let ok_fn = fx_sig([], blood.SigNode.Test { params: [] })
+    let exprs: Vec<std.meta.ExprNode> = [
+        std.meta.ExprNode.Call { callee: std.meta.Def { id: 0 }, type_args: [], has_member: false, member: "", args: [std.meta.CallArg { convention: std.meta.Convention.Read, value: fx_e(1) }] },
+        std.meta.ExprNode.FailValue { value: fx_e(2), on_fail: std.meta.OnFail.Result { result: std.meta.Ty { id: 0 } } },
+        std.meta.ExprNode.Unit,
+    ]
+    let opt_def = fx_def(exprs, [fx_slot(20)], [blood.DefRef.Open])
+    let o_slots: Vec<u32> = [0u32]
+    while o_slots.len() < 16u64 { o_slots.push(std.u32.MAX) }
+    let o_sigs = blood.Sigs { slot: o_slots, defs: [fx_hash(20), fx_hash(21)], sigs: [ok_fn, opt_sig], edges: [[Option.Some(1u32)], []] }
+    ensure_option_slot(opt_def, [blood.Open.DotCall { expr: 0u32, member: "ok" }, blood.Open.ResultType { expr: 1u32 }], mut o_sigs)
+    ensure_pending_slot_index(mut o_sigs)
+    assert o_sigs.slot.len() == 17u64 && o_sigs.slot[16] == 1u32
+    assert o_sigs.slot_index == [1u32, 17u32]
+}
+
+priv fn stage_spell_tuple_dag(arity: u64, depth: u64) -> (blood.Types, u64) {
+    let nodes: Vec<blood.TyNode> = [.Int { signed: false, bits: 64 }]
+    for _ in 0..depth {
+        let prev: blood.TyId = blood.Ordinal.of(nodes.len() - 1)
+        nodes.push(.Tuple { items: Vec.filled(arity, prev) })
+    }
+    let root = nodes.len() - 1
+    (blood.Types { nodes }, root)
+}
+
+priv fn stage_spell_slice_chain(depth: u64) -> (blood.Types, u64) {
+    let nodes: Vec<blood.TyNode> = [.Int { signed: false, bits: 64 }]
+    for _ in 0..depth {
+        let prev: blood.TyId = blood.Ordinal.of(nodes.len() - 1)
+        nodes.push(.Slice { elem: prev })
+    }
+    let root = nodes.len() - 1
+    (blood.Types { nodes }, root)
+}
+
+test "stage_spell_simple formats small types and bounds depth, steps, bytes, cycles, and DAGs" {
+    let small = blood.Types { nodes: [
+        .Int { signed: false, bits: 64 },
+        .Tuple { items: [] },
+        .Tuple { items: [blood.Ordinal.of(0)] },
+        .Array { elem: blood.Ordinal.of(0), len: 4 },
+        .View { elem: blood.Ordinal.of(3) },
+        .Mut { elem: blood.Ordinal.of(0) },
+        .Int { signed: true, bits: 32 },
+        .Float { bits: 64 },
+        .Bool,
+        .Str,
+        .Unit,
+        .Never,
+        .Tuple { items: [blood.Ordinal.of(i) for i in 6..12] },
+        .Param { index: 0 },
+        .Tuple { items: [blood.Ordinal.of(0), blood.Ordinal.of(13)] },
+    ] }
+    assert stage_spell_simple(small, 1) == .Some("()")
+    assert stage_spell_simple(small, 2) == .Some("(u64,)")
+    assert stage_spell_simple(small, 4) == .Some("view [u64; 4]")
+    assert stage_spell_simple(small, 5) == .Some("mut u64")
+    assert stage_spell_simple(small, 12) == .Some("(i32, f64, bool, str, (), !)")
+    assert stage_spell_simple(small, 13) is .None
+    assert stage_spell_simple(small, 14) is .None
+    assert stage_spell_simple(small, 99) is .None
+
+    let (d2, d2_root) = stage_spell_tuple_dag(2, 2)
+    assert stage_spell_simple(d2, d2_root) == .Some("((u64, u64), (u64, u64))")
+
+    // Exact depth boundary: leaf at depth 16 fits; depth 17 returns None.
+    let (s16, s16_root) = stage_spell_slice_chain(STAGE_SPELL_MAX_DEPTH)
+    let want16 = "${std.text.repeat("[", STAGE_SPELL_MAX_DEPTH)}u64${std.text.repeat("]", STAGE_SPELL_MAX_DEPTH)}"
+    assert stage_spell_simple(s16, s16_root) == .Some(want16)
+    let (s17, s17_root) = stage_spell_slice_chain(STAGE_SPELL_MAX_DEPTH + 1)
+    assert stage_spell_simple(s17, s17_root) is .None
+
+    // Exact step boundary below the byte cap: flat (1 + 63 `!` = 64 steps, 189 bytes) and nested
+    // (1 + 31 * `[u64]` + 1 `u64` = 64 steps, 222 bytes; 1 + 32 * `[u64]` = 65 steps, 224 bytes).
+    let fit_n = STAGE_SPELL_MAX_STEPS - 1
+    let step_ok = blood.Types { nodes: [.Never, .Tuple { items: Vec.filled(fit_n, blood.Ordinal.of(0)) }] }
+    assert stage_spell_simple(step_ok, 1) is .Some(sp) && sp.len() == 3 * fit_n
+    let step_over = blood.Types { nodes: [.Never, .Tuple { items: Vec.filled(STAGE_SPELL_MAX_STEPS, blood.Ordinal.of(0)) }] }
+    assert stage_spell_simple(step_over, 1) is .None
+    let nested_fit: Vec<blood.TyId> = Vec.filled(31, blood.Ordinal.of(1))
+    nested_fit.push(blood.Ordinal.of(0))
+    let nested_steps = blood.Types { nodes: [
+        .Int { signed: false, bits: 64 },
+        .Slice { elem: blood.Ordinal.of(0) },
+        .Tuple { items: nested_fit },
+        .Tuple { items: Vec.filled(32, blood.Ordinal.of(1)) },
+    ] }
+    assert stage_spell_simple(nested_steps, 2) is .Some(nsp) && nsp.len() == 222
+    assert stage_spell_simple(nested_steps, 3) is .None
+
+    // Exact byte boundary below the step cap (44 steps each): 42 `bool` + 1 `u8` = 256 bytes;
+    // 42 `bool` + 1 `str` = 257 bytes (exceeds cap by 1).
+    let fit_items: Vec<blood.TyId> = Vec.filled(42, blood.Ordinal.of(0))
+    fit_items.push(blood.Ordinal.of(1))
+    let over_items: Vec<blood.TyId> = Vec.filled(42, blood.Ordinal.of(0))
+    over_items.push(blood.Ordinal.of(2))
+    let byte_exact = blood.Types { nodes: [
+        .Bool,
+        .Int { signed: false, bits: 8 },
+        .Str,
+        .Tuple { items: fit_items },
+        .Tuple { items: over_items },
+    ] }
+    assert stage_spell_simple(byte_exact, 3) is .Some(exact_sp) && exact_sp.len() == STAGE_SPELL_MAX_BYTES
+    assert stage_spell_simple(byte_exact, 4) is .None
+
+    // Direct and mutual cycles return None.
+    let self_cyc = blood.Types { nodes: [.Tuple { items: [blood.Ordinal.of(0)] }] }
+    assert stage_spell_simple(self_cyc, 0) is .None
+    let mut_cyc = blood.Types { nodes: [.Slice { elem: blood.Ordinal.of(1) }, .View { elem: blood.Ordinal.of(0) }] }
+    assert stage_spell_simple(mut_cyc, 0) is .None
+
+    // Depth-16 arity-8 tuple DAG (8^16 leaves, within depth cap) falls back to `-> T` immediately.
+    let (big, big_root) = stage_spell_tuple_dag(8, STAGE_SPELL_MAX_DEPTH)
+    assert stage_spell_simple(big, big_root) is .None
+    let unit_tree = blood.TyTree { types: blood.Types { nodes: [.Unit] }, root: blood.Ordinal.of(0) }
+    let big_tree = blood.TyTree { types: big, root: blood.Ordinal.of(big_root) }
+    let base_env = fx_env([.Unit], fx_sig([], .Test { params: [] }))
+    let fn_env = Env { subject_kind: .TopFn, ..base_env }
+    let diag = blood.Diag { code: .TypeMismatch, site: fx_at(0), args: [.Ty { ty: unit_tree }, .Ty { ty: big_tree }] }
+    let enriched = stage_enrich_unit_return_diag(fn_env, fx_e(0), diag)
+    assert enriched.args.len() == 3 && enriched.args[0] is .Word { text } && text.contains("add `-> T`")
+}
+
+priv const ST_DBG_SITE: str = "pub fn dbg_site() -> u64 = @intrinsic(\"site_here\");\n"
+priv const ST_DBG_BODY: str =
+    "pub fn dbg<T: ?Discard>(move x: T, site: u64) -> T { let _ = site; x }\n${ST_DBG_SITE}"
+priv const ST_DBG_DEFS: str = "namespace std;\n${ST_DBG_BODY}"
+priv const ST_DBG_STD_REALM: str = "namespace std;\npub trait Discard {}\n${ST_DBG_BODY}"
+priv const ST_DBG_STD: str = "${ST_DBG_STD_REALM}namespace app;\n"
+
+priv const ST_SEMI_NOTE: str = "(a trailing `;` still returns the last expression)"
+
+priv fn st_check_status(src: str, home: str) -> str {
+    try {
+        let _ = ct_check_program_at(src, home, "src/main.blood")?
+        "ok"
+    } catch {
+        blood.Rejected { diags } => {
+            if diags.len() == 0 { return "rej:empty" }
+            "rej:${diags[0].code.name()}:${cs_diag_text(diags[0])}"
+        }
+        blood.Unsupported { feature, .. } => "unsup:${feature.name()}"
+    }
+}
+
+priv fn st_dbg_test_hint(got: str) -> bool {
+    let body = "a test body returns `()`, and `dbg(x)` returns its argument"
+    got == "rej:type_mismatch:$body: discard it with `let _ = dbg(...)` $ST_SEMI_NOTE"
+}
+
+priv fn st_plain_test_hint(got: str) -> bool {
+    let head = "a test body returns `()`"
+    got == "rej:type_mismatch:$head: discard this value with `let _ = ...` $ST_SEMI_NOTE"
+}
+
+priv fn st_dbg_fn_hint(got: str, spelled: str) -> bool {
+    let head = "this function's return type is `()` (omitting `-> T` defaults to `()`)"
+    let via = ", and `dbg(x)` returns its argument"
+    let add = "add `-> $spelled` to the signature to return it"
+    got == "rej:type_mismatch:$head$via: $add, or discard it with `let _ = dbg(...)` $ST_SEMI_NOTE"
+}
+
+priv fn st_test(body: str) -> str { st_check_status("${ST_DBG_STD}test \"t\" { $body }", "app.t") }
+
+test "unit return hint covers dbg and tail values in tests, props, and fns" {
+    // Plain tests ending in dbg (with and without `;`, locals, nesting, branches, early return).
+    let tail_dbg = st_test("dbg(\"x\")")
+    assert st_dbg_test_hint(tail_dbg) && !tail_dbg.contains("add `->")
+    assert st_dbg_test_hint(st_test("dbg(\"x\");"))
+    assert st_dbg_test_hint(st_test("let s = \"hi\"; dbg(s)"))
+    assert st_dbg_test_hint(st_test("dbg(dbg(\"x\"))"))
+    assert st_dbg_test_hint(st_test("dbg(if true { \"a\" } else { \"b\" })"))
+    assert st_dbg_test_hint(st_test("if true { \"a\" } else { dbg(\"b\") }"))
+    assert st_dbg_test_hint(st_test("if true { return dbg(\"x\") }; ()"))
+    let std_direct = "${ST_DBG_STD_REALM}test \"t\" { std.dbg<str>(\"x\", std.dbg_site()) }"
+    assert st_dbg_test_hint(st_check_status(std_direct, "std.t"))
+    let svc = "service S { fn op() }\nlayer L : S { fn op() {} }\n"
+    let prov = "${ST_DBG_STD}${svc}test \"t\" { provide { L } { dbg(\"x\") } }"
+    assert st_dbg_test_hint(st_check_status(prov, "app.t"))
+    assert st_dbg_test_hint(st_test("dbg(1)"))
+
+    // Plain test ending in a non-dbg value gets a test-specific discard hint (never `add ->`).
+    let lit = st_test("\"x\"")
+    assert st_plain_test_hint(lit) && !lit.contains("add `->")
+
+    // Discarded or unit dbg calls and non-tail dbg calls are accepted.
+    assert st_test("let _ = dbg(\"x\")") == "ok"
+    assert st_test("dbg(())") == "ok"
+    assert st_test("dbg(\"x\"); ()") == "ok"
+
+    // Unit functions: dbg gets the dbg-aware fn hint; plain tail keeps the exact existing wording.
+    assert st_dbg_fn_hint(st_check_status("${ST_DBG_STD}fn f() { dbg(\"x\") }", "app.f"), "str")
+    assert st_dbg_fn_hint(st_check_status("${ST_DBG_STD}fn f() { dbg(\"x\"); }", "app.f"), "str")
+    let req = "fn f() requires true { dbg(\"x\") }"
+    assert st_dbg_fn_hint(st_check_status("${ST_DBG_STD}$req", "app.f"), "str")
+    let fn_head = "this function's return type is `()` (omitting `-> T` defaults to `()`)"
+    let fn_add = "add `-> str` to the signature to return this value"
+    let fn_drop = "or discard it with `let _ = ...` $ST_SEMI_NOTE"
+    let plain = "rej:type_mismatch:$fn_head: $fn_add, $fn_drop"
+    assert st_check_status("${ST_DBG_STD}fn f() { \"x\" }", "app.f") == plain
+
+    // Non-dbg calls, dbg inside a non-dbg call, and shadowed dbg must not get a discard hint.
+    let takes = "fn takes(x: ()) { let _ = x }\n"
+    assert st_check_status("${ST_DBG_STD}${takes}test \"t\" { takes(1) }", "app.t")
+        == "rej:type_mismatch:"
+    assert st_check_status("${ST_DBG_STD}${takes}test \"t\" { takes(dbg(\"x\")) }", "app.t")
+        == "rej:type_mismatch:"
+    assert st_check_status("${ST_DBG_STD}${takes}test \"t\" { dbg(takes(1)) }", "app.t")
+        == "rej:type_mismatch:"
+    let shadow = "fn dbg(x: ()) { let _ = x }\n"
+    assert st_check_status("${ST_DBG_STD}${shadow}test \"t\" { dbg(1) }", "app.t")
+        == "rej:type_mismatch:"
+    let local_dbg = "test \"t\" { let dbg: fn(()) = takes; dbg(1) }"
+    assert st_check_status("${ST_DBG_STD}${takes}$local_dbg", "app.t") == "rej:type_mismatch:"
+    let std_unit = "${ST_DBG_STD_REALM}test \"t\" { std.dbg<()>(\"x\", std.dbg_site()) }"
+    assert st_check_status(std_unit, "std.t") == "rej:type_mismatch:"
+
+    // A user package's spoofed `std.dbg` fails the trust check and gets no hint; real `std` does.
+    let world_src = "namespace std;\npub fn dbg<T>(move x: T, site: u64) -> T { x }\n"
+    let w = cs_world("std", "${world_src}${ST_DBG_SITE}", "std/dbg.blood")?
+    let app_pkg = dt_app_pkg()
+    let std_id = blood.PackageId.of_root("std")
+    let probe = "namespace app;\ntest \"t\" { dbg(\"x\") }"
+    let spoof_rows: Vec<blood.PackageId> = [app_pkg.id, app_pkg.id]
+    let spoofed = cs_status_pkg(w, probe, "apps/demo/t.blood", "app.t", app_pkg, spoof_rows)
+    assert spoofed == "rej:type_mismatch:"
+    let trusted = cs_status_pkg(w, probe, "apps/demo/t.blood", "app.t", app_pkg, [std_id, std_id])
+    assert st_dbg_test_hint(trusted)
+
+    // Property tests enrich tail and return mismatches without attaching hints to guard mismatches.
+    let prop_dbg = "${PT_FIXTURE}${ST_DBG_DEFS}namespace app;\n"
+    assert st_dbg_test_hint(st_check_status("${prop_dbg}prop \"p\" (n: u64) { dbg(n) }", "app.p"))
+    let prop_ret = "${prop_dbg}prop \"p\" (n: u64) { if true { return dbg(n) }; () }"
+    assert st_dbg_test_hint(st_check_status(prop_ret, "app.p"))
+    assert st_plain_test_hint(st_check_status("${prop_dbg}prop \"p\" { \"x\" }", "app.p"))
+    assert st_check_status("${prop_dbg}prop \"p\" (n: u64) { let _ = dbg(n) }", "app.p") == "ok"
+    assert st_check_status("${prop_dbg}prop \"p\" (n: u64) where n { () }", "app.p")
+        == "rej:type_mismatch:"
+}
+
+/// Check `src`'s last item (`app.f`), returning its single `TypeMismatch` site node, first `Word`
+/// argument, and TTY-rendered diagnostic text using the resolver's `Presented` spans.
+priv fn check_rendered_mismatch(
+    src: str,
+) -> (std.meta.ExprNode, str, str)
+    needs { std.test.Asserts }
+    fails { blood.Rejected, blood.Unsupported }
+{
+    let tree = blood.parse(src)?
+    let ids: Vec<u32> = [i.to_u32() for i in 0..tree.items.len()]
+    let names = blood.Names {
+        bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude(),
+    }
+    let rows = blood.resolve.resolve_items_at(tree, ids, names, "std/ct_fixture.blood")?
+    let presented = rows[rows.len() - 1].clone()
+    let diags: Vec<blood.Diag> = try {
+        let _ = ct_check_program_at(src, "app.f", "src/main.blood")?
+        []
+    } catch {
+        blood.Rejected { diags } => diags
+        _ => ?
+    }
+    assert diags.len() == 1
+    assert diags[0].code is .TypeMismatch
+    let word = cs_diag_text(diags[0])
+    let .Expr { id } = diags[0].site else {
+        assert false
+        return (.Unit, word, "")
+    }
+    let idx = id.to_u64()
+    assert idx < presented.draft.def.exprs.len()
+    let node = presented.draft.def.exprs[idx].clone()
+    let fault = blood.drive_core.Fault.rejected(.Check, "app.f", diags)
+    let ctx = blood.diag.DiagSpanContext.Presented {
+        path: "src/main.blood", source: src.clone(), presented,
+    }
+    let rendered = blood.diag.render_fault_with_context(fault, .Some(ctx), .Tty)
+    (node, word, rendered)
+}
+
+test "trailing while true in a non-unit function points at the loop and hints loop" {
+    let head = "`while true` always has type `()`: write `loop { ... }` "
+    let tail = "when it exits via `return`, `fail`, or `break value`"
+    let want = "$head$tail"
+    let ns = "namespace app\n"
+    let err_defs = "${ns}struct E { x: () }\nfn g() -> u64 fails { E } { 1 }\n"
+    let svc_defs = "${ns}service S { fn op() }\nlayer L : S { fn op() {} }\n"
+    let else_let = "if c { 1 } else { let i: u64 = 2; while true { return i } }"
+    let catch_ok = "try { g()? } catch { E { x: () } => while true { return 2 } }"
+    let positives = [
+        "${ns}fn f() -> u64 { let i: u64 = 0; while true { if i == 2 { return i }; i += 1 } }\n",
+        "${ns}fn f(c: bool) -> u64 { while true { if c { return 1 } } }\n",
+        "${ns}fn f(c: bool) -> u64 { while true { let k: u64 = 1; if c { return k } } }\n",
+        "${ns}fn f(c: bool) -> u64 { while (true) { if c { return 1 } } }\n",
+        "${ns}fn f(c: bool) -> u64 { (while true { if c { return 1 } }) }\n",
+        "${ns}fn f(c: bool) -> u64 requires true { let i: u64 = 0; while true { return i } }\n",
+        "${ns}fn f(c: bool) -> u64 { if c { 1 } else { while true { return 2 } } }\n",
+        "${ns}fn f(c: bool) -> u64 { $else_let }\n",
+        "${ns}fn f(c: bool) -> u64 { match c { true => 1, false => while true { return 2 } } }\n",
+        "${err_defs}fn f() -> u64 { $catch_ok }\n",
+        "${svc_defs}fn f() -> u64 { provide { L } { while true { return 1 } } }\n",
+    ]
+    for src in positives {
+        let (node, word, rendered) = check_rendered_mismatch(src)?
+        assert node is .TailLoop
+        assert word == ""
+        assert rendered.contains(want)
+    }
+
+    // Non-true cond, non-tail binding, explicit loop, and unit-fn branch stay unhinted.
+    let negatives = [
+        "${ns}fn f(c: bool) -> u64 { while c { return 1 } }\n",
+        "${ns}fn f() -> u64 { let x: u64 = while true { return 1 }; x }\n",
+        "${ns}fn f() -> u64 { loop { if true { return 1 } else { break } } }\n",
+        "${ns}fn f(c: bool) { if c { c } else { while true { return } } }\n",
+    ]
+    for src in negatives {
+        let (_, word, rendered) = check_rendered_mismatch(src)?
+        assert word == ""
+        assert !rendered.contains("always has type `()`")
+    }
+    let unit_ok = "${ns}fn f(c: bool) { while true { if c { break } } }\n"
+    assert st_check_status(unit_ok, "app.f") == "ok"
+    let loop_ok = "${ns}fn f(c: bool) -> u64 { let i: u64 = 0; loop { if c { return i } } }\n"
+    assert st_check_status(loop_ok, "app.f") == "ok"
+}
+
+test "trailing while true does not hijack earlier let pattern mismatch" {
+    let ns = "namespace app\n"
+    let cases = [
+        "${ns}fn f(s: str) -> u64 { let () = s; return 0; while true { return 1 } }\n",
+        "${ns}fn f(x: u64) -> u64 { let () = x; return 0; while true { return 1 } }\n",
+        "${ns}fn f() -> u64 { let \"a\" = () else { return 0 }; while true { return 1 } }\n",
+    ]
+    for src in cases {
+        let (node, word, rendered) = check_rendered_mismatch(src)?
+        assert node is .Destructure
+        assert word == ""
+        assert !rendered.contains("always has type `()`")
+    }
+}
+
+test "trailing while true does not hijack catch arm pattern mismatch" {
+    let defs = "namespace app\nstruct E { x: () }\nfn g() -> u64 fails { E } { 1 }\n"
+    let direct_arm = "E { x: \"a\" } => while true { return 1 }, _ => 0"
+    let direct = "${defs}fn f() -> u64 { try { g()? } catch { $direct_arm } }\n"
+    let (dnode, dword, drendered) = check_rendered_mismatch(direct)?
+    assert dnode is .TailLoop
+    assert dword == ""
+    assert !drendered.contains("always has type `()`")
+
+    let wrapped_arm = "E { x: \"a\" } => { let i: u64 = 0; while true { return i } }, _ => 0"
+    let wrapped = "${defs}fn f() -> u64 { try { g()? } catch { $wrapped_arm } }\n"
+    let (wnode, wword, wrendered) = check_rendered_mismatch(wrapped)?
+    assert wnode is .Let
+    assert wword == ""
+    assert !wrendered.contains("always has type `()`")
+}
+
+test "explicit loop matching lowered while true does not get while true hint" {
+    let ns = "namespace app\n"
+    let body = "loop { if true { continue } else { break } }"
+    for src in [
+        "${ns}fn f() -> u64 { $body }\n",
+        "${ns}fn f(c: bool) -> u64 { if c { 1 } else { $body } }\n",
+    ] {
+        let (node, word, rendered) = check_rendered_mismatch(src)?
+        assert node is .TailLoop
+        assert word == ""
+        assert !rendered.contains("always has type `()`")
+    }
+}
+
+test "move parameter defaults reject implicit view borrows at declaration" {
+    for move_decl in [
+        "fn bad(move x: view u64 = 5) -> u64 { x }\n",
+        "fn bad(move x: view [u8; 3] = [7; 3]) -> u64 { let _ = x; 0 }\n",
+    ] {
+        assert sc_diag_msg(move_decl).starts_with("rejected type_mismatch:")
+    }
+    let move_vec = """
+namespace std
+pub struct Vec<T> { pub items: buf<T> }
+namespace app
+fn bad(move x: view std.Vec<u64> = []) -> u64 { let _ = x; 0 }
+"""
+    let mv_got = try {
+        let _ = seal_check_last(move_vec, [0])?
+        "ok"
+    } catch {
+        blood.Rejected { diags } => {
+            if diags.len() == 0 { "empty" } else { diags[0].code.name() }
+        }
+        _ => ?
+    }
+    assert mv_got == "type_mismatch"
+}

@@ -1,0 +1,307 @@
+/// Adaptive noise-floor speech classifier, fixed 20 ms framer, and pause-based chunk
+/// segmenter over 16 kHz mono audio (320 samples/frame). Reuses [[level_db]] from
+/// `dsp/level.blood` for DC-removed frame energy.
+namespace audio
+
+priv const PAUSE_SAMPLE_RATE: u64 = 16_000
+/// Fixed 20 ms speech-analysis frame length at 16 kHz (`320` samples).
+pub const PAUSE_FRAME_SAMPLES: u64 = 320
+priv const PAUSE_SPEECH_MARGIN_DB: f32 = 12.0
+priv const PAUSE_QUIET_MARGIN_DB: f32 = 4.0
+priv const PAUSE_MINIMUM_SPEECH_DB: f32 = -55.0
+priv const PAUSE_QUIET_MINIMUM_DB: f32 = -70.0
+priv const PAUSE_LOWEST_FLOOR_DB: f32 = -90.0
+/// ~3 dB/s at 50 frames/s: drops instantly on quieter frames, rises slowly across word gaps.
+priv const PAUSE_FLOOR_RISE_DB_PER_FRAME: f32 = 0.06
+
+/// Classification of one 20 ms frame against the adaptive noise floor.
+/// A frame can be neither quiet nor speech, never both.
+@derive(Copy, Eq, Show)
+pub struct FrameLevel {
+    quiet: bool
+    speech: bool
+}
+
+/// Chunking thresholds for [[PauseSegmenter]] (all durations in milliseconds).
+@derive(Copy, Eq, Show)
+pub struct PauseThresholds {
+    minimum_piece_ms: u32
+    pause_ms: u32
+    long_piece_ms: u32
+    long_piece_pause_ms: u32
+}
+
+/// Balanced default profile: cuts at `>= 600 ms` after `3 s`, `>= 300 ms` after `8 s`.
+pub fn PauseThresholds.default() -> PauseThresholds {
+    PauseThresholds {
+        minimum_piece_ms: 3_000
+        pause_ms: 600
+        long_piece_ms: 8_000
+        long_piece_pause_ms: 300
+    }
+}
+
+/// Long-dictation profile: keeps `< 12 s` clips whole, cuts at `>= 650 ms` pause (or
+/// `>= 480 ms` once `>= 18 s`).
+pub fn PauseThresholds.dictation() -> PauseThresholds {
+    PauseThresholds {
+        minimum_piece_ms: 12_000
+        pause_ms: 650
+        long_piece_ms: 18_000
+        long_piece_pause_ms: 480
+    }
+}
+
+/// Meeting profile: cuts at `>= 600 ms` after `3 s`, `>= 480 ms` after `8 s`.
+pub fn PauseThresholds.meeting() -> PauseThresholds {
+    PauseThresholds {
+        minimum_piece_ms: 3_000
+        pause_ms: 600
+        long_piece_ms: 8_000
+        long_piece_pause_ms: 480
+    }
+}
+
+/// Converts milliseconds to sample count at the 16 kHz speech-analysis rate.
+pub fn pause_ms_to_samples(ms: u32) -> u64 {
+    ms.to_u64() * PAUSE_SAMPLE_RATE / 1_000
+}
+
+/// Streaming adaptive noise floor over consecutive 20 ms 16 kHz frames.
+@derive(Copy, Eq, Show)
+pub struct SpeechFrames {
+    floor_db: f32
+    has_floor: u32
+}
+
+/// Creates an uninitialized noise-floor tracker; the first frame seeds `floor_db`.
+pub fn SpeechFrames.new() -> SpeechFrames {
+    SpeechFrames { floor_db: 0.0, has_floor: 0 }
+}
+
+/// Returns whether a frame at `level` dBFS counts as quiet relative to `floor` dBFS.
+pub fn SpeechFrames.quiet_at(level: f32, floor: f32) -> bool {
+    let thresh = std.f32.max(
+        std.f32.max(floor, PAUSE_LOWEST_FLOOR_DB) + PAUSE_QUIET_MARGIN_DB,
+        PAUSE_QUIET_MINIMUM_DB,
+    )
+    level <= thresh
+}
+
+/// Measures `frame` in dBFS via [[level_db]], updates the adaptive floor, and returns
+/// `(level_db, floor_db)`.
+pub fn SpeechFrames.measure(mut sf: SpeechFrames, frame: [f32]) -> (f32, f32) {
+    let lvl = level_db(frame)
+    let fl = if sf.has_floor != 0 && lvl >= sf.floor_db {
+        sf.floor_db + PAUSE_FLOOR_RISE_DB_PER_FRAME
+    } else {
+        std.f32.max(lvl, PAUSE_LOWEST_FLOOR_DB)
+    }
+    sf.has_floor = 1
+    sf.floor_db = fl
+    (lvl, fl)
+}
+
+/// Measures `frame`, updates the adaptive floor, and classifies it as quiet, speech, or
+/// neither.
+pub fn SpeechFrames.classify(mut sf: SpeechFrames, frame: [f32]) -> FrameLevel {
+    let (lvl, fl) = sf.measure(frame)
+    let speech_thresh = std.f32.max(fl + PAUSE_SPEECH_MARGIN_DB, PAUSE_MINIMUM_SPEECH_DB)
+    FrameLevel {
+        quiet: SpeechFrames.quiet_at(lvl, fl)
+        speech: lvl > speech_thresh
+    }
+}
+
+/// Classifies `frame` and returns `true` when it exceeds the adaptive speech threshold.
+pub fn SpeechFrames.is_speech(mut sf: SpeechFrames, frame: [f32]) -> bool {
+    sf.classify(frame).speech
+}
+
+/// Buffers arbitrary-length 16 kHz chunks into exact 320-sample (20 ms) frames before
+/// calling [[SpeechFrames.classify]], keeping the noise-floor rise rate anchored at
+/// ~3 dB/s regardless of callback size. Zero heap allocations after `new`.
+pub struct SpeechFramer {
+    speech: SpeechFrames
+    frame: Vec<f32>
+    frame_len: u64
+    last_speech: bool
+}
+
+/// Allocates a new 20 ms speech framer.
+pub fn SpeechFramer.new() -> SpeechFramer {
+    SpeechFramer {
+        speech: SpeechFrames.new()
+        frame: Vec.filled(PAUSE_FRAME_SAMPLES, 0.0)
+        frame_len: 0
+        last_speech: false
+    }
+}
+
+/// Drops any buffered partial frame and clears `last_speech` while retaining the learned
+/// noise floor.
+pub fn SpeechFramer.reset(mut f: SpeechFramer) {
+    f.frame_len = 0
+    f.last_speech = false
+}
+
+/// Feeds `samples` and returns `true` if any completed 20 ms frame contained speech (or
+/// returns the previous completed frame's classification when fewer than 320 samples have
+/// accumulated).
+pub fn SpeechFramer.push(mut f: SpeechFramer, samples: [f32]) -> bool {
+    let any_speech = false
+    let completed = false
+    let off: u64 = 0
+    let n = samples.len()
+    while off < n {
+        let rem = n - off
+        let need = PAUSE_FRAME_SAMPLES - f.frame_len
+        let take = if rem < need { rem } else { need }
+        for i in 0..take {
+            f.frame[f.frame_len + i] = samples[off + i]
+        }
+        f.frame_len += take
+        off += take
+        if f.frame_len == PAUSE_FRAME_SAMPLES {
+            let sp = f.speech.is_speech(f.frame.view_of())
+            f.last_speech = sp
+            if sp { any_speech = true }
+            completed = true
+            f.frame_len = 0
+        }
+    }
+    if completed { any_speech } else { f.last_speech }
+}
+
+/// Splits continuous 16 kHz mono audio at the midpoint of natural pauses (zero heap
+/// allocations after `new`).
+pub struct PauseSegmenter {
+    thresholds: PauseThresholds
+    speech: SpeechFrames
+    frame: Vec<f32>
+    frame_len: u64
+    position: u64
+    piece_start: u64
+    silent_frames: u64
+    heard_speech: bool
+}
+
+/// Allocates a pause segmenter with the given `thresholds`.
+pub fn PauseSegmenter.new(thresholds: PauseThresholds) -> PauseSegmenter {
+    PauseSegmenter {
+        thresholds
+        speech: SpeechFrames.new()
+        frame: Vec.filled(PAUSE_FRAME_SAMPLES, 0.0)
+        frame_len: 0
+        position: 0
+        piece_start: 0
+        silent_frames: 0
+        heard_speech: false
+    }
+}
+
+/// Allocates a pause segmenter with [[PauseThresholds.default]].
+pub fn PauseSegmenter.default() -> PauseSegmenter {
+    PauseSegmenter.new(PauseThresholds.default())
+}
+
+/// Allocates a pause segmenter with [[PauseThresholds.dictation]].
+pub fn PauseSegmenter.for_dictation() -> PauseSegmenter {
+    PauseSegmenter.new(PauseThresholds.dictation())
+}
+
+/// Allocates a pause segmenter with [[PauseThresholds.meeting]].
+pub fn PauseSegmenter.for_meeting() -> PauseSegmenter {
+    PauseSegmenter.new(PauseThresholds.meeting())
+}
+
+/// Advances or resets `piece_start` (clamped to `seg.position`) and clears pending pause
+/// state for the new piece.
+pub fn PauseSegmenter.set_piece_start(mut seg: PauseSegmenter, piece_start: u64) {
+    seg.piece_start = if piece_start < seg.position { piece_start } else { seg.position }
+    seg.silent_frames = 0
+    seg.heard_speech = false
+}
+
+priv fn pause_complete_frame(mut seg: PauseSegmenter) -> Option<u64> {
+    seg.position += PAUSE_FRAME_SAMPLES
+    if seg.speech.is_speech(seg.frame.view_of()) {
+        seg.silent_frames = 0
+        seg.heard_speech = true
+        return .None
+    }
+    seg.silent_frames += 1
+    let piece = seg.position - seg.piece_start
+    let pause_ms = if piece >= pause_ms_to_samples(seg.thresholds.long_piece_ms) {
+        seg.thresholds.long_piece_pause_ms
+    } else {
+        seg.thresholds.pause_ms
+    }
+    if !seg.heard_speech
+        || piece < pause_ms_to_samples(seg.thresholds.minimum_piece_ms)
+        || seg.silent_frames * PAUSE_FRAME_SAMPLES < pause_ms_to_samples(pause_ms)
+    {
+        return .None
+    }
+    let raw_back = (seg.silent_frames * PAUSE_FRAME_SAMPLES) / 2
+    let back = if raw_back > piece / 2 { piece / 2 } else { raw_back }
+    let cut = seg.position - back
+    seg.piece_start = cut
+    seg.silent_frames = 0
+    seg.heard_speech = false
+    .Some(cut)
+}
+
+/// Feeds contiguous 16 kHz mono samples and writes every cut offset found (absolute samples
+/// from stream start) into `out_cuts`. Stops before consuming another sample when `out_cuts`
+/// fills; resume at the change in `position + frame_len` since the start of the call.
+pub fn PauseSegmenter.push_cuts(mut seg: PauseSegmenter, samples: [f32], mut out_cuts: [u64]) -> u64 {
+    let written: u64 = 0
+    let off: u64 = 0
+    let n = samples.len()
+    let cap = out_cuts.len()
+    while off < n {
+        if written >= cap { break }
+        let rem = n - off
+        let need = PAUSE_FRAME_SAMPLES - seg.frame_len
+        let take = if rem < need { rem } else { need }
+        for i in 0..take {
+            seg.frame[seg.frame_len + i] = samples[off + i]
+        }
+        seg.frame_len += take
+        off += take
+        if seg.frame_len == PAUSE_FRAME_SAMPLES {
+            if pause_complete_frame(mut seg) is .Some(c) {
+                out_cuts[written] = c
+                written += 1
+            }
+            seg.frame_len = 0
+        }
+    }
+    written
+}
+
+/// Feeds contiguous 16 kHz mono samples and returns the last cut offset found, in absolute
+/// samples from the start of the stream.
+pub fn PauseSegmenter.push(mut seg: PauseSegmenter, samples: [f32]) -> Option<u64> {
+    let cut: Option<u64> = .None
+    let off: u64 = 0
+    let n = samples.len()
+    while off < n {
+        let rem = n - off
+        let need = PAUSE_FRAME_SAMPLES - seg.frame_len
+        let take = if rem < need { rem } else { need }
+        for i in 0..take {
+            seg.frame[seg.frame_len + i] = samples[off + i]
+        }
+        seg.frame_len += take
+        off += take
+        if seg.frame_len == PAUSE_FRAME_SAMPLES {
+            if pause_complete_frame(mut seg) is .Some(c) {
+                cut = .Some(c)
+            }
+            seg.frame_len = 0
+        }
+    }
+    cut
+}

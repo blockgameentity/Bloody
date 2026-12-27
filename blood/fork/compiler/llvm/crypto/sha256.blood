@@ -1,0 +1,426 @@
+/// Hardware-accelerated SHA-256 and 64-bit carry-less multiply (`clmul_u64`) IR emitters.
+/// Uses shared x86 CPUID and AArch64 runtime feature-probe helpers in `probes.blood`. When target
+/// attributes disable the required crypto or SIMD features, falls back to `@__blood_sha256_scalar`
+/// (or directly to `@__blood_sha256_avx2` with no `#2` group or CPUID probe on x86-64
+/// AVX2/AVX-512 targets when only SHA-NI is disabled and SSE/AVX2 remain enabled).
+namespace compiler;
+
+priv fn sha256_k_vec(g: u64) -> str {
+    let b = g * 4
+    "<i32 ${SHA256_K[b].to_i32()}, i32 ${SHA256_K[b + 1].to_i32()}, i32 ${SHA256_K[b + 2].to_i32()}, i32 ${SHA256_K[b + 3].to_i32()}>"
+}
+
+priv fn sha256_k_global() -> str {
+    let out: str = "@__blood_sha256_k = internal unnamed_addr constant [64 x i32] ["
+    for i in 0..64 {
+        if i > 0 { out.push(", ") }
+        out.push("i32 "); out.push("${SHA256_K[i].to_i32()}")
+    }
+    out.push("], align 16\n")
+    out
+}
+
+/// Unrolled scalar FIPS 180-4 SHA-256 compressor (unrolled 16-word big-endian load, 4-way
+/// unrolled message schedule expansion, and 16-round unrolled compression loop) backed by the
+/// shared `@__blood_sha256_k` table and a 256-byte `%w` stack schedule that is volatile-zeroed
+/// before return. Uses `(e & f) ^ (~e & g)` and `(a & (b | c)) | (b & c)` (matching
+/// `sha256_avx2.blood` for BMI1 `andn` / BMI2 `rorx`).
+priv fn sha256_scalar_ir(ptr: PtrWidth) -> str {
+    let bp_gep: str = match ptr {
+        .B32 => "  %boff32 = trunc i64 %boff to i32\n  %bp = getelementptr i8, ptr %blocks, i32 %boff32\n"
+        .B64 => "  %bp = getelementptr inbounds i8, ptr %blocks, i64 %boff\n"
+    }
+    let out: str = "define internal fastcc void @__blood_sha256_scalar(ptr %state, ptr %blocks, i64 %nblocks) #0 {\nentry:\n  %w = alloca [64 x i32], align 16\n"
+    for i in 0u64..8 {
+        out.push("  %s${i}p = getelementptr inbounds i32, ptr %state, i64 $i\n  %h${i}_0 = load i32, ptr %s${i}p, align 4\n")
+    }
+    out.push("  br label %blk\nblk:\n  %bi = phi i64 [ 0, %entry ], [ %bi1, %blk_end ]\n")
+    for i in 0u64..8 {
+        out.push("  %h$i = phi i32 [ %h${i}_0, %entry ], [ %nh$i, %blk_end ]\n")
+    }
+    out.push("  %boff = shl i64 %bi, 6\n$bp_gep")
+    for i in 0u64..16 {
+        out.push("  %lsrc_$i = getelementptr inbounds i32, ptr %bp, i64 $i\n  %lraw_$i = load i32, ptr %lsrc_$i, align 1\n  %lbe_$i = call i32 @llvm.bswap.i32(i32 %lraw_$i)\n  %ldst_$i = getelementptr inbounds i32, ptr %w, i64 $i\n  store i32 %lbe_$i, ptr %ldst_$i, align 4\n")
+    }
+    out.push("  br label %exp_w\nexp_w:\n  %ei = phi i64 [ 16, %blk ], [ %ei4, %exp_w ]\n")
+    for u in 0u64..4 {
+        out.push("  %ei_$u = add nuw nsw i64 %ei, $u\n  %ep_$u = getelementptr inbounds i32, ptr %w, i64 %ei_$u\n  %p15_$u = getelementptr inbounds i32, ptr %ep_$u, i64 -15\n  %p2_$u = getelementptr inbounds i32, ptr %ep_$u, i64 -2\n  %p16_$u = getelementptr inbounds i32, ptr %ep_$u, i64 -16\n  %p7_$u = getelementptr inbounds i32, ptr %ep_$u, i64 -7\n  %w15_$u = load i32, ptr %p15_$u, align 4\n  %w2_$u = load i32, ptr %p2_$u, align 4\n  %w16_$u = load i32, ptr %p16_$u, align 4\n  %w7_$u = load i32, ptr %p7_$u, align 4\n  %r7_$u = call i32 @llvm.fshr.i32(i32 %w15_$u, i32 %w15_$u, i32 7)\n  %r18_$u = call i32 @llvm.fshr.i32(i32 %w15_$u, i32 %w15_$u, i32 18)\n  %sh3_$u = lshr i32 %w15_$u, 3\n  %es0a_$u = xor i32 %r7_$u, %r18_$u\n  %es0_$u = xor i32 %es0a_$u, %sh3_$u\n  %r17_$u = call i32 @llvm.fshr.i32(i32 %w2_$u, i32 %w2_$u, i32 17)\n  %r19_$u = call i32 @llvm.fshr.i32(i32 %w2_$u, i32 %w2_$u, i32 19)\n  %sh10_$u = lshr i32 %w2_$u, 10\n  %es1a_$u = xor i32 %r17_$u, %r19_$u\n  %es1_$u = xor i32 %es1a_$u, %sh10_$u\n  %ea_$u = add i32 %w16_$u, %es0_$u\n  %eb_$u = add i32 %w7_$u, %es1_$u\n  %ec_$u = add i32 %ea_$u, %eb_$u\n  store i32 %ec_$u, ptr %ep_$u, align 4\n")
+    }
+    out.push("  %ei4 = add nuw nsw i64 %ei, 4\n  %emore = icmp ult i64 %ei4, 64\n  br i1 %emore, label %exp_w, label %rnd\nrnd:\n  %ri = phi i64 [ 0, %exp_w ], [ %ri16, %rnd ]\n  %ra = phi i32 [ %h0, %exp_w ], [ %na_15, %rnd ]\n  %rb = phi i32 [ %h1, %exp_w ], [ %na_14, %rnd ]\n  %rc = phi i32 [ %h2, %exp_w ], [ %na_13, %rnd ]\n  %rd = phi i32 [ %h3, %exp_w ], [ %na_12, %rnd ]\n  %re = phi i32 [ %h4, %exp_w ], [ %ne_15, %rnd ]\n  %rf = phi i32 [ %h5, %exp_w ], [ %ne_14, %rnd ]\n  %rg = phi i32 [ %h6, %exp_w ], [ %ne_13, %rnd ]\n  %rh = phi i32 [ %h7, %exp_w ], [ %ne_12, %rnd ]\n  %kb = getelementptr inbounds i32, ptr @__blood_sha256_k, i64 %ri\n  %wb = getelementptr inbounds i32, ptr %w, i64 %ri\n")
+    let a: str = "%ra"; let b: str = "%rb"; let c: str = "%rc"; let d: str = "%rd"
+    let e: str = "%re"; let f: str = "%rf"; let g: str = "%rg"; let h: str = "%rh"
+    for k in 0u64..16 {
+        out.push("  %kp_$k = getelementptr inbounds i32, ptr %kb, i64 $k\n  %kv_$k = load i32, ptr %kp_$k, align 4\n  %wp_$k = getelementptr inbounds i32, ptr %wb, i64 $k\n  %wv_$k = load i32, ptr %wp_$k, align 4\n  %wk_$k = add i32 %kv_$k, %wv_$k\n  %hw_$k = add i32 $h, %wk_$k\n  %r6_$k = call i32 @llvm.fshr.i32(i32 $e, i32 $e, i32 6)\n  %r11_$k = call i32 @llvm.fshr.i32(i32 $e, i32 $e, i32 11)\n  %r25_$k = call i32 @llvm.fshr.i32(i32 $e, i32 $e, i32 25)\n  %s1a_$k = xor i32 %r6_$k, %r11_$k\n  %s1_$k = xor i32 %s1a_$k, %r25_$k\n  %ef_$k = and i32 $e, $f\n  %note_$k = xor i32 $e, -1\n  %eg_$k = and i32 %note_$k, $g\n  %ch_$k = xor i32 %ef_$k, %eg_$k\n  %hwc_$k = add i32 %hw_$k, %ch_$k\n  %t1_$k = add i32 %hwc_$k, %s1_$k\n  %r2_$k = call i32 @llvm.fshr.i32(i32 $a, i32 $a, i32 2)\n  %r13_$k = call i32 @llvm.fshr.i32(i32 $a, i32 $a, i32 13)\n  %r22_$k = call i32 @llvm.fshr.i32(i32 $a, i32 $a, i32 22)\n  %s0a_$k = xor i32 %r2_$k, %r13_$k\n  %s0_$k = xor i32 %s0a_$k, %r22_$k\n  %bc_$k = and i32 $b, $c\n  %boc_$k = or i32 $b, $c\n  %abc_$k = and i32 $a, %boc_$k\n  %maj_$k = or i32 %abc_$k, %bc_$k\n  %t2_$k = add i32 %s0_$k, %maj_$k\n  %ne_$k = add i32 $d, %t1_$k\n  %na_$k = add i32 %t1_$k, %t2_$k\n")
+        h = g; g = f; f = e; e = "%ne_$k"; d = c; c = b; b = a; a = "%na_$k"
+    }
+    out.push("  %ri16 = add nuw nsw i64 %ri, 16\n  %rmore = icmp ult i64 %ri16, 64\n  br i1 %rmore, label %rnd, label %blk_end\nblk_end:\n  %nh0 = add i32 %h0, %na_15\n  %nh1 = add i32 %h1, %na_14\n  %nh2 = add i32 %h2, %na_13\n  %nh3 = add i32 %h3, %na_12\n  %nh4 = add i32 %h4, %ne_15\n  %nh5 = add i32 %h5, %ne_14\n  %nh6 = add i32 %h6, %ne_13\n  %nh7 = add i32 %h7, %ne_12\n  %bi1 = add i64 %bi, 1\n  %bmore = icmp ult i64 %bi1, %nblocks\n  br i1 %bmore, label %blk, label %done\ndone:\n")
+    for i in 0u64..8 {
+        out.push("  store i32 %nh$i, ptr %s${i}p, align 4\n")
+    }
+    out.push("  call void @llvm.memset.p0.i64(ptr align 16 %w, i8 0, i64 256, i1 true)\n  ret void\n}\n")
+    out
+}
+
+priv fn sha256_shani_ir() -> str {
+    let out: str = "define internal fastcc void @__blood_sha256_shani(ptr %state, ptr %blocks, i64 %nblocks) #2 {\nentry:\n  %p1 = getelementptr inbounds i8, ptr %state, i64 16\n  %s0 = load <4 x i32>, ptr %state, align 4\n  %s1 = load <4 x i32>, ptr %p1, align 4\n  %abef0 = shufflevector <4 x i32> %s0, <4 x i32> %s1, <4 x i32> <i32 5, i32 4, i32 1, i32 0>\n  %cdgh0 = shufflevector <4 x i32> %s0, <4 x i32> %s1, <4 x i32> <i32 7, i32 6, i32 3, i32 2>\n  br label %blk\nblk:\n  %bi = phi i64 [ 0, %entry ], [ %bi1, %blk ]\n  %abef_s = phi <4 x i32> [ %abef0, %entry ], [ %abef_n, %blk ]\n  %cdgh_s = phi <4 x i32> [ %cdgh0, %entry ], [ %cdgh_n, %blk ]\n  %boff = shl i64 %bi, 6\n  %bp0 = getelementptr inbounds i8, ptr %blocks, i64 %boff\n  %bp1 = getelementptr inbounds i8, ptr %bp0, i64 16\n  %bp2 = getelementptr inbounds i8, ptr %bp0, i64 32\n  %bp3 = getelementptr inbounds i8, ptr %bp0, i64 48\n  %r0 = load <4 x i32>, ptr %bp0, align 1\n  %r1 = load <4 x i32>, ptr %bp1, align 1\n  %r2 = load <4 x i32>, ptr %bp2, align 1\n  %r3 = load <4 x i32>, ptr %bp3, align 1\n  %m0 = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %r0)\n  %m1 = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %r1)\n  %m2 = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %r2)\n  %m3 = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %r3)\n"
+    let ms: [str; 4] = ["%m0", "%m1", "%m2", "%m3"]
+    let abef = "%abef_s"
+    let cdgh = "%cdgh_s"
+    for g in 0..16 {
+        let idx = g & 3
+        let kv = sha256_k_vec(g)
+        out.push("  %wk_$g = add <4 x i32> ${ms[idx]}, $kv\n")
+        out.push("  %c_$g = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> $cdgh, <4 x i32> $abef, <4 x i32> %wk_$g)\n")
+        out.push("  %wh_$g = shufflevector <4 x i32> %wk_$g, <4 x i32> poison, <4 x i32> <i32 2, i32 3, i32 2, i32 3>\n")
+        out.push("  %a_$g = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> $abef, <4 x i32> %c_$g, <4 x i32> %wh_$g)\n")
+        cdgh = "%c_$g"
+        abef = "%a_$g"
+        if g < 12 {
+            let ma = ms[idx]; let mb = ms[(g + 1) & 3]; let mc = ms[(g + 2) & 3]; let md = ms[(g + 3) & 3]
+            out.push("  %s1_$g = call <4 x i32> @llvm.x86.sha256msg1(<4 x i32> $ma, <4 x i32> $mb)\n")
+            out.push("  %pa_$g = shufflevector <4 x i32> $mc, <4 x i32> $md, <4 x i32> <i32 1, i32 2, i32 3, i32 4>\n")
+            out.push("  %ad_$g = add <4 x i32> %s1_$g, %pa_$g\n")
+            out.push("  %mn_$g = call <4 x i32> @llvm.x86.sha256msg2(<4 x i32> %ad_$g, <4 x i32> $md)\n")
+            ms[idx] = "%mn_$g"
+        }
+    }
+    out.push("  %abef_n = add <4 x i32> $abef, %abef_s\n  %cdgh_n = add <4 x i32> $cdgh, %cdgh_s\n  %bi1 = add i64 %bi, 1\n  %more = icmp ult i64 %bi1, %nblocks\n  br i1 %more, label %blk, label %done\ndone:\n  %o0 = shufflevector <4 x i32> %abef_n, <4 x i32> %cdgh_n, <4 x i32> <i32 3, i32 2, i32 7, i32 6>\n  %o1 = shufflevector <4 x i32> %abef_n, <4 x i32> %cdgh_n, <4 x i32> <i32 1, i32 0, i32 5, i32 4>\n  store <4 x i32> %o0, ptr %state, align 4\n  store <4 x i32> %o1, ptr %p1, align 4\n  ret void\n}\n")
+    out
+}
+
+priv fn sha256_x86_dispatch_ir(sw_sym: str) -> str {
+    let probe = x86_shani_probe_ir()
+    "define internal fastcc void @__blood_sha256_dispatch(ptr %state, ptr %blocks, i64 %nblocks) #0 {\nentry:\n${probe}  %use_hw = icmp eq i8 %cur, 2\n  br i1 %use_hw, label %hw, label %sw\nhw:\n  tail call fastcc void @__blood_sha256_shani(ptr %state, ptr %blocks, i64 %nblocks)\n  ret void\nsw:\n  tail call fastcc void ${sw_sym}(ptr %state, ptr %blocks, i64 %nblocks)\n  ret void\n}\n"
+}
+
+priv fn sha256_arm_dispatch_ir(probe: str) -> str {
+    "define internal fastcc void @__blood_sha256_dispatch(ptr %state, ptr %blocks, i64 %nblocks) #0 {\n${probe}  %use_hw = icmp eq i8 %cur, 2\n  br i1 %use_hw, label %hw, label %sw\nhw:\n  tail call fastcc void @__blood_sha256_arm(ptr %state, ptr %blocks, i64 %nblocks)\n  ret void\nsw:\n  tail call fastcc void @__blood_sha256_scalar(ptr %state, ptr %blocks, i64 %nblocks)\n  ret void\n}\n"
+}
+
+priv fn sha256_arm_ir() -> str {
+    let out: str = "define internal fastcc void @__blood_sha256_arm(ptr %state, ptr %blocks, i64 %nblocks) #2 {\nentry:\n  %p1 = getelementptr inbounds i8, ptr %state, i64 16\n  %s0_0 = load <4 x i32>, ptr %state, align 4\n  %s1_0 = load <4 x i32>, ptr %p1, align 4\n  br label %blk\nblk:\n  %bi = phi i64 [ 0, %entry ], [ %bi1, %blk ]\n  %s0_s = phi <4 x i32> [ %s0_0, %entry ], [ %s0_n, %blk ]\n  %s1_s = phi <4 x i32> [ %s1_0, %entry ], [ %s1_n, %blk ]\n  %boff = shl i64 %bi, 6\n  %bp0 = getelementptr inbounds i8, ptr %blocks, i64 %boff\n  %bp1 = getelementptr inbounds i8, ptr %bp0, i64 16\n  %bp2 = getelementptr inbounds i8, ptr %bp0, i64 32\n  %bp3 = getelementptr inbounds i8, ptr %bp0, i64 48\n  %r0 = load <4 x i32>, ptr %bp0, align 1\n  %r1 = load <4 x i32>, ptr %bp1, align 1\n  %r2 = load <4 x i32>, ptr %bp2, align 1\n  %r3 = load <4 x i32>, ptr %bp3, align 1\n  %m0 = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %r0)\n  %m1 = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %r1)\n  %m2 = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %r2)\n  %m3 = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %r3)\n"
+    let ms: [str; 4] = ["%m0", "%m1", "%m2", "%m3"]
+    let s0 = "%s0_s"
+    let s1 = "%s1_s"
+    for g in 0..16 {
+        let idx = g & 3
+        let kv = sha256_k_vec(g)
+        out.push("  %wk_$g = add <4 x i32> ${ms[idx]}, $kv\n")
+        out.push("  %h0_$g = call <4 x i32> @llvm.aarch64.crypto.sha256h(<4 x i32> $s0, <4 x i32> $s1, <4 x i32> %wk_$g)\n")
+        out.push("  %h1_$g = call <4 x i32> @llvm.aarch64.crypto.sha256h2(<4 x i32> $s1, <4 x i32> $s0, <4 x i32> %wk_$g)\n")
+        s0 = "%h0_$g"
+        s1 = "%h1_$g"
+        if g < 12 {
+            let ma = ms[idx]; let mb = ms[(g + 1) & 3]; let mc = ms[(g + 2) & 3]; let md = ms[(g + 3) & 3]
+            out.push("  %u0_$g = call <4 x i32> @llvm.aarch64.crypto.sha256su0(<4 x i32> $ma, <4 x i32> $mb)\n")
+            out.push("  %u1_$g = call <4 x i32> @llvm.aarch64.crypto.sha256su1(<4 x i32> %u0_$g, <4 x i32> $mc, <4 x i32> $md)\n")
+            ms[idx] = "%u1_$g"
+        }
+    }
+    out.push("  %s0_n = add <4 x i32> $s0, %s0_s\n  %s1_n = add <4 x i32> $s1, %s1_s\n  %bi1 = add i64 %bi, 1\n  %more = icmp ult i64 %bi1, %nblocks\n  br i1 %more, label %blk, label %done\ndone:\n  store <4 x i32> %s0_n, ptr %state, align 4\n  store <4 x i32> %s1_n, ptr %p1, align 4\n  ret void\n}\n")
+    out
+}
+
+@derive(Copy)
+priv enum Sha256Decl {
+    Scalar,
+    Arm,
+    X86Avx2,
+    X86Dispatch { avx2: bool },
+    ArmLinuxDispatch,
+    ArmWinDispatch,
+    WasmV128,
+}
+
+/// Selected SHA-256 entry symbol and matching helper-definition set for `(target, isa, attrs)`.
+/// Shared by [[emit_crypto_sha256_blocks]] and [[push_sha256_decls]] so call sites and decls stay paired.
+priv fn sha256_plan(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs) -> (str, Sha256Decl) {
+    let crypto = target_crypto_state(target, attrs)
+    match target {
+        LlvmTarget.Aarch64MacOs
+        | LlvmTarget.Aarch64Ios
+        | LlvmTarget.Aarch64IosSimulator
+        | LlvmTarget.Aarch64MacCatalyst
+        | LlvmTarget.Aarch64Tvos
+        | LlvmTarget.Aarch64TvosSimulator
+        | LlvmTarget.Aarch64Xros
+        | LlvmTarget.Aarch64XrosSimulator
+        | LlvmTarget.Aarch64Watchos
+        | LlvmTarget.Aarch64WatchosSimulator => {
+            if isa is .NeonCrypto && crypto.sha256 { ("@__blood_sha256_arm", .Arm) } else { ("@__blood_sha256_scalar", .Scalar) }
+        }
+        LlvmTarget.X86_64Linux | LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Windows => {
+            let avx2 = (isa is .X86Avx2 || isa is .X86Avx512Bw) && crypto.avx2
+            if !crypto.sha256 {
+                if avx2 { ("@__blood_sha256_avx2", .X86Avx2) } else { ("@__blood_sha256_scalar", .Scalar) }
+            } else {
+                ("@__blood_sha256_dispatch", .X86Dispatch { avx2 })
+            }
+        }
+        LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android => {
+            if !crypto.sha256 { ("@__blood_sha256_scalar", .Scalar) }
+            else if isa is .NeonCrypto { ("@__blood_sha256_arm", .Arm) }
+            else { ("@__blood_sha256_dispatch", .ArmLinuxDispatch) }
+        }
+        LlvmTarget.Aarch64Windows => {
+            if !crypto.sha256 { ("@__blood_sha256_scalar", .Scalar) }
+            else if isa is .NeonCrypto { ("@__blood_sha256_arm", .Arm) }
+            else { ("@__blood_sha256_dispatch", .ArmWinDispatch) }
+        }
+        LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => {
+            if isa is .WasmSimd128 && crypto.wasm_simd128 { ("@__blood_sha256_wasm_v128", .WasmV128) } else { ("@__blood_sha256_scalar", .Scalar) }
+        }
+    }
+}
+
+/// Emits `BirOp.CryptoSha256Blocks`: bounds-checks `state.len >= 8` and dispatches full 64B blocks.
+pub fn emit_crypto_sha256_blocks(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, state: BirPlace, blocks: u32, bounds: Bounds) fails { BodyGap } {
+    invalidate_union_caps(mut out, fe, state)
+    let (sp, slen) = slice_slot_parts(mut out, mut fe, c, m, mut memo, state)?
+    let n = fresh_tmp(mut fe)
+    if !bounds_trap_free(bounds, fe.bounds) {
+        emit_ir1(mut out, fe, "  %sh_oob_~n = icmp ult i64 ~0, 8\n", n, slen)
+        trap_guard(mut out, mut fe, TrapGuard { cond: "%sh_oob_$n", bad: "sh_trap_$n", ok: "sh_ok_$n" }, "bounds_check")
+    }
+    let br = reg_ssa(fe, blocks)
+    let (callee, _) = sha256_plan(c.target, c.simd_isa, c.target_attrs)
+    emit_ir1(mut out, fe, "  %sh_bp_~n = extractvalue { ptr, i64 } ~0, 0\n  %sh_bl_~n = extractvalue { ptr, i64 } ~0, 1\n  %sh_nb_~n = lshr i64 %sh_bl_~n, 6\n  %sh_go_~n = icmp ne i64 %sh_nb_~n, 0\n  br i1 %sh_go_~n, label %sh_run_~n, label %sh_done_~n\nsh_run_~:", n, br)
+    if fe.monotonic_contracts && !(fe.steps is StepCount.Off) {
+        emit_ir0(mut out, fe, "  %sh_cost_~n = shl i64 %sh_nb_~n, 6\n  call fastcc void @__blood_step_n(i64 %sh_cost_~n)\n", n)
+    }
+    emit_ir2(mut out, fe, "  call fastcc void ~0(ptr ~1, ptr %sh_bp_~n, i64 %sh_nb_~n)\n  br label %sh_done_~n\nsh_done_~:", n, callee, sp)
+}
+
+/// 4-block `<4 x i32>` `v128` FIPS 180-4 SHA-256 compressor for `wasm32 +simd128`: vectorizes
+/// input byte-swap, 4x4 transpose, 48-step message schedule expansion, and `+ K[t]` across 4
+/// sequential blocks in `<4 x i32>`, feeds pre-added `WK` words into an 8x-unrolled sequential
+/// round loop, volatile-zeroes the 1024-byte stack schedule, and delegates `< 4` trailing blocks
+/// to `@__blood_sha256_scalar`.
+priv fn sha256_wasm_v128_ir() -> str {
+    let out: str = "define internal fastcc void @__blood_sha256_wasm_v128(ptr %state, ptr %blocks, i64 %nblocks) #0 {\nentry:\n  %has4 = icmp uge i64 %nblocks, 4\n  br i1 %has4, label %setup, label %tail_only\ntail_only:\n  tail call fastcc void @__blood_sha256_scalar(ptr %state, ptr %blocks, i64 %nblocks)\n  ret void\nsetup:\n  %w = alloca [64 x <4 x i32>], align 16\n  %s0p = getelementptr inbounds i32, ptr %state, i32 0\n  %s1p = getelementptr inbounds i32, ptr %state, i32 1\n  %s2p = getelementptr inbounds i32, ptr %state, i32 2\n  %s3p = getelementptr inbounds i32, ptr %state, i32 3\n  %s4p = getelementptr inbounds i32, ptr %state, i32 4\n  %s5p = getelementptr inbounds i32, ptr %state, i32 5\n  %s6p = getelementptr inbounds i32, ptr %state, i32 6\n  %s7p = getelementptr inbounds i32, ptr %state, i32 7\n  %h0_0 = load i32, ptr %s0p, align 4\n  %h1_0 = load i32, ptr %s1p, align 4\n  %h2_0 = load i32, ptr %s2p, align 4\n  %h3_0 = load i32, ptr %s3p, align 4\n  %h4_0 = load i32, ptr %s4p, align 4\n  %h5_0 = load i32, ptr %s5p, align 4\n  %h6_0 = load i32, ptr %s6p, align 4\n  %h7_0 = load i32, ptr %s7p, align 4\n  %n4 = and i64 %nblocks, -4\n  br label %blk4\nblk4:\n  %bi = phi i64 [ 0, %setup ], [ %bi4, %blk4_end ]\n  %h0 = phi i32 [ %h0_0, %setup ], [ %nh0, %blk4_end ]\n  %h1 = phi i32 [ %h1_0, %setup ], [ %nh1, %blk4_end ]\n  %h2 = phi i32 [ %h2_0, %setup ], [ %nh2, %blk4_end ]\n  %h3 = phi i32 [ %h3_0, %setup ], [ %nh3, %blk4_end ]\n  %h4 = phi i32 [ %h4_0, %setup ], [ %nh4, %blk4_end ]\n  %h5 = phi i32 [ %h5_0, %setup ], [ %nh5, %blk4_end ]\n  %h6 = phi i32 [ %h6_0, %setup ], [ %nh6, %blk4_end ]\n  %h7 = phi i32 [ %h7_0, %setup ], [ %nh7, %blk4_end ]\n  %boff = shl i64 %bi, 6\n  %boff32 = trunc i64 %boff to i32\n  %bp0 = getelementptr i8, ptr %blocks, i32 %boff32\n  %bp1 = getelementptr inbounds i8, ptr %bp0, i32 64\n  %bp2 = getelementptr inbounds i8, ptr %bp0, i32 128\n  %bp3 = getelementptr inbounds i8, ptr %bp0, i32 192\n  br label %load_g\nload_g:\n  %gi = phi i32 [ 0, %blk4 ], [ %gi1, %load_g ]\n  %goff = shl i32 %gi, 4\n  %p0 = getelementptr inbounds i8, ptr %bp0, i32 %goff\n  %p1 = getelementptr inbounds i8, ptr %bp1, i32 %goff\n  %p2 = getelementptr inbounds i8, ptr %bp2, i32 %goff\n  %p3 = getelementptr inbounds i8, ptr %bp3, i32 %goff\n  %r0 = load <4 x i32>, ptr %p0, align 1\n  %r1 = load <4 x i32>, ptr %p1, align 1\n  %r2 = load <4 x i32>, ptr %p2, align 1\n  %r3 = load <4 x i32>, ptr %p3, align 1\n  %m0 = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %r0)\n  %m1 = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %r1)\n  %m2 = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %r2)\n  %m3 = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %r3)\n  %t0 = shufflevector <4 x i32> %m0, <4 x i32> %m1, <4 x i32> <i32 0, i32 4, i32 1, i32 5>\n  %t1 = shufflevector <4 x i32> %m2, <4 x i32> %m3, <4 x i32> <i32 0, i32 4, i32 1, i32 5>\n  %t2 = shufflevector <4 x i32> %m0, <4 x i32> %m1, <4 x i32> <i32 2, i32 6, i32 3, i32 7>\n  %t3 = shufflevector <4 x i32> %m2, <4 x i32> %m3, <4 x i32> <i32 2, i32 6, i32 3, i32 7>\n  %w0 = shufflevector <4 x i32> %t0, <4 x i32> %t1, <4 x i32> <i32 0, i32 1, i32 4, i32 5>\n  %w1 = shufflevector <4 x i32> %t0, <4 x i32> %t1, <4 x i32> <i32 2, i32 3, i32 6, i32 7>\n  %w2 = shufflevector <4 x i32> %t2, <4 x i32> %t3, <4 x i32> <i32 0, i32 1, i32 4, i32 5>\n  %w3 = shufflevector <4 x i32> %t2, <4 x i32> %t3, <4 x i32> <i32 2, i32 3, i32 6, i32 7>\n  %widx = shl i32 %gi, 2\n  %wd0 = getelementptr inbounds <4 x i32>, ptr %w, i32 %widx\n  %wd1 = getelementptr inbounds <4 x i32>, ptr %wd0, i32 1\n  %wd2 = getelementptr inbounds <4 x i32>, ptr %wd0, i32 2\n  %wd3 = getelementptr inbounds <4 x i32>, ptr %wd0, i32 3\n  store <4 x i32> %w0, ptr %wd0, align 16\n  store <4 x i32> %w1, ptr %wd1, align 16\n  store <4 x i32> %w2, ptr %wd2, align 16\n  store <4 x i32> %w3, ptr %wd3, align 16\n  %gi1 = add nuw nsw i32 %gi, 1\n  %gmore = icmp ult i32 %gi1, 4\n  br i1 %gmore, label %load_g, label %exp_w\nexp_w:\n  %ei = phi i32 [ 16, %load_g ], [ %ei1, %exp_w ]\n  %i15 = sub nsw i32 %ei, 15\n  %i2 = sub nsw i32 %ei, 2\n  %i16 = sub nsw i32 %ei, 16\n  %i7 = sub nsw i32 %ei, 7\n  %p15 = getelementptr inbounds <4 x i32>, ptr %w, i32 %i15\n  %p2e = getelementptr inbounds <4 x i32>, ptr %w, i32 %i2\n  %p16 = getelementptr inbounds <4 x i32>, ptr %w, i32 %i16\n  %p7 = getelementptr inbounds <4 x i32>, ptr %w, i32 %i7\n  %w15 = load <4 x i32>, ptr %p15, align 16\n  %w2e = load <4 x i32>, ptr %p2e, align 16\n  %w16 = load <4 x i32>, ptr %p16, align 16\n  %w7 = load <4 x i32>, ptr %p7, align 16\n  %r7 = call <4 x i32> @llvm.fshr.v4i32(<4 x i32> %w15, <4 x i32> %w15, <4 x i32> <i32 7, i32 7, i32 7, i32 7>)\n  %r18 = call <4 x i32> @llvm.fshr.v4i32(<4 x i32> %w15, <4 x i32> %w15, <4 x i32> <i32 18, i32 18, i32 18, i32 18>)\n  %sh3 = lshr <4 x i32> %w15, <i32 3, i32 3, i32 3, i32 3>\n  %es0a = xor <4 x i32> %r7, %r18\n  %es0 = xor <4 x i32> %es0a, %sh3\n  %r17 = call <4 x i32> @llvm.fshr.v4i32(<4 x i32> %w2e, <4 x i32> %w2e, <4 x i32> <i32 17, i32 17, i32 17, i32 17>)\n  %r19 = call <4 x i32> @llvm.fshr.v4i32(<4 x i32> %w2e, <4 x i32> %w2e, <4 x i32> <i32 19, i32 19, i32 19, i32 19>)\n  %sh10 = lshr <4 x i32> %w2e, <i32 10, i32 10, i32 10, i32 10>\n  %es1a = xor <4 x i32> %r17, %r19\n  %es1 = xor <4 x i32> %es1a, %sh10\n  %ea = add <4 x i32> %w16, %es0\n  %eb = add <4 x i32> %w7, %es1\n  %ec = add <4 x i32> %ea, %eb\n  %edst = getelementptr inbounds <4 x i32>, ptr %w, i32 %ei\n  store <4 x i32> %ec, ptr %edst, align 16\n  %kp16 = getelementptr inbounds i32, ptr @__blood_sha256_k, i32 %i16\n  %kv16 = load i32, ptr %kp16, align 4\n  %ks0 = insertelement <4 x i32> poison, i32 %kv16, i32 0\n  %ks16 = shufflevector <4 x i32> %ks0, <4 x i32> poison, <4 x i32> zeroinitializer\n  %wk16 = add <4 x i32> %w16, %ks16\n  store <4 x i32> %wk16, ptr %p16, align 16\n  %ei1 = add nuw nsw i32 %ei, 1\n  %emore = icmp ult i32 %ei1, 64\n  br i1 %emore, label %exp_w, label %addk_tail\naddk_tail:\n  %ki = phi i32 [ 48, %exp_w ], [ %ki1, %addk_tail ]\n  %pk = getelementptr inbounds <4 x i32>, ptr %w, i32 %ki\n  %wv_k = load <4 x i32>, ptr %pk, align 16\n  %kpt = getelementptr inbounds i32, ptr @__blood_sha256_k, i32 %ki\n  %kvt = load i32, ptr %kpt, align 4\n  %kt0 = insertelement <4 x i32> poison, i32 %kvt, i32 0\n  %kts = shufflevector <4 x i32> %kt0, <4 x i32> poison, <4 x i32> zeroinitializer\n  %wkt = add <4 x i32> %wv_k, %kts\n  store <4 x i32> %wkt, ptr %pk, align 16\n  %ki1 = add nuw nsw i32 %ki, 1\n  %kmore = icmp ult i32 %ki1, 64\n  br i1 %kmore, label %addk_tail, label %lane\nlane:\n  %li = phi i32 [ 0, %addk_tail ], [ %li1, %lane_end ]\n  %lh0 = phi i32 [ %h0, %addk_tail ], [ %nh0, %lane_end ]\n  %lh1 = phi i32 [ %h1, %addk_tail ], [ %nh1, %lane_end ]\n  %lh2 = phi i32 [ %h2, %addk_tail ], [ %nh2, %lane_end ]\n  %lh3 = phi i32 [ %h3, %addk_tail ], [ %nh3, %lane_end ]\n  %lh4 = phi i32 [ %h4, %addk_tail ], [ %nh4, %lane_end ]\n  %lh5 = phi i32 [ %h5, %addk_tail ], [ %nh5, %lane_end ]\n  %lh6 = phi i32 [ %h6, %addk_tail ], [ %nh6, %lane_end ]\n  %lh7 = phi i32 [ %h7, %addk_tail ], [ %nh7, %lane_end ]\n  %lbase = getelementptr inbounds i32, ptr %w, i32 %li\n  br label %rnd8\nrnd8:\n  %ri = phi i32 [ 0, %lane ], [ %ri8, %rnd8 ]\n  %a0 = phi i32 [ %lh0, %lane ], [ %na_7, %rnd8 ]\n  %b0 = phi i32 [ %lh1, %lane ], [ %na_6, %rnd8 ]\n  %c0 = phi i32 [ %lh2, %lane ], [ %na_5, %rnd8 ]\n  %d0 = phi i32 [ %lh3, %lane ], [ %na_4, %rnd8 ]\n  %e0 = phi i32 [ %lh4, %lane ], [ %ne_7, %rnd8 ]\n  %f0 = phi i32 [ %lh5, %lane ], [ %ne_6, %rnd8 ]\n  %g0 = phi i32 [ %lh6, %lane ], [ %ne_5, %rnd8 ]\n  %h0r = phi i32 [ %lh7, %lane ], [ %ne_4, %rnd8 ]\n  %wki = shl i32 %ri, 2\n  %wkp = getelementptr inbounds i32, ptr %lbase, i32 %wki\n"
+    let a: str = "%a0"; let b: str = "%b0"; let c: str = "%c0"; let d: str = "%d0"
+    let e: str = "%e0"; let f: str = "%f0"; let g: str = "%g0"; let h: str = "%h0r"
+    for k in 0..8 {
+        let off = k * 4
+        out.push("  %wp_$k = getelementptr inbounds i32, ptr %wkp, i32 $off\n  %wk_$k = load i32, ptr %wp_$k, align 4\n  %hw_$k = add i32 $h, %wk_$k\n  %r6_$k = call i32 @llvm.fshr.i32(i32 $e, i32 $e, i32 6)\n  %r11_$k = call i32 @llvm.fshr.i32(i32 $e, i32 $e, i32 11)\n  %r25_$k = call i32 @llvm.fshr.i32(i32 $e, i32 $e, i32 25)\n  %s1a_$k = xor i32 %r6_$k, %r11_$k\n  %s1_$k = xor i32 %s1a_$k, %r25_$k\n  %fg_$k = xor i32 $f, $g\n  %efg_$k = and i32 %fg_$k, $e\n  %ch_$k = xor i32 %efg_$k, $g\n  %hwc_$k = add i32 %hw_$k, %ch_$k\n  %t1_$k = add i32 %hwc_$k, %s1_$k\n  %r2_$k = call i32 @llvm.fshr.i32(i32 $a, i32 $a, i32 2)\n  %r13_$k = call i32 @llvm.fshr.i32(i32 $a, i32 $a, i32 13)\n  %r22_$k = call i32 @llvm.fshr.i32(i32 $a, i32 $a, i32 22)\n  %s0a_$k = xor i32 %r2_$k, %r13_$k\n  %s0_$k = xor i32 %s0a_$k, %r22_$k\n  %ab_$k = and i32 $a, $b\n  %aob_$k = or i32 $a, $b\n  %abc_$k = and i32 %aob_$k, $c\n  %maj_$k = or i32 %ab_$k, %abc_$k\n  %t2_$k = add i32 %s0_$k, %maj_$k\n  %ne_$k = add i32 $d, %t1_$k\n  %na_$k = add i32 %t1_$k, %t2_$k\n")
+        h = g; g = f; f = e; e = "%ne_$k"; d = c; c = b; b = a; a = "%na_$k"
+    }
+    out.push("  %ri8 = add nuw nsw i32 %ri, 8\n  %rmore = icmp ult i32 %ri8, 64\n  br i1 %rmore, label %rnd8, label %lane_end\nlane_end:\n  %nh0 = add i32 %lh0, %na_7\n  %nh1 = add i32 %lh1, %na_6\n  %nh2 = add i32 %lh2, %na_5\n  %nh3 = add i32 %lh3, %na_4\n  %nh4 = add i32 %lh4, %ne_7\n  %nh5 = add i32 %lh5, %ne_6\n  %nh6 = add i32 %lh6, %ne_5\n  %nh7 = add i32 %lh7, %ne_4\n  %li1 = add nuw nsw i32 %li, 1\n  %lmore = icmp ult i32 %li1, 4\n  br i1 %lmore, label %lane, label %blk4_end\nblk4_end:\n  %bi4 = add i64 %bi, 4\n  %bmore = icmp ult i64 %bi4, %n4\n  br i1 %bmore, label %blk4, label %finish4\nfinish4:\n  store i32 %nh0, ptr %s0p, align 4\n  store i32 %nh1, ptr %s1p, align 4\n  store i32 %nh2, ptr %s2p, align 4\n  store i32 %nh3, ptr %s3p, align 4\n  store i32 %nh4, ptr %s4p, align 4\n  store i32 %nh5, ptr %s5p, align 4\n  store i32 %nh6, ptr %s6p, align 4\n  store i32 %nh7, ptr %s7p, align 4\n  call void @llvm.memset.p0.i64(ptr align 16 %w, i8 0, i64 1024, i1 true)\n  %rem = sub i64 %nblocks, %n4\n  %has_rem = icmp ne i64 %rem, 0\n  br i1 %has_rem, label %tail_rem, label %done\ntail_rem:\n  %roff = shl i64 %n4, 6\n  %roff32 = trunc i64 %roff to i32\n  %rbp = getelementptr i8, ptr %blocks, i32 %roff32\n  tail call fastcc void @__blood_sha256_scalar(ptr %state, ptr %rbp, i64 %rem)\n  ret void\ndone:\n  ret void\n}\n")
+    out
+}
+
+priv fn push_sha256_wasm_v128_decls(mut set: Vec<EmitRow>) {
+    set.push(c_decl("llvm.bswap.v4i32", DECL_BSWAP_V4I32))
+    set.push(c_decl("llvm.fshr.v4i32", "declare <4 x i32> @llvm.fshr.v4i32(<4 x i32>, <4 x i32>, <4 x i32>) nounwind readnone"))
+    set.push(text_def_row("@__blood_sha256_wasm_v128", sha256_wasm_v128_ir(), true))
+}
+
+priv fn push_sha256_scalar_decls(ptr: PtrWidth, mut set: Vec<EmitRow>) {
+    set.push(c_decl("llvm.bswap.i32", DECL_BSWAP_I32))
+    set.push(c_decl("llvm.fshr.i32", "declare i32 @llvm.fshr.i32(i32, i32, i32) nounwind readnone"))
+    set.push(c_decl("llvm.memset.p0.i64", DECL_MEMSET))
+    set.push(global_row("@__blood_sha256_k", sha256_k_global(), true))
+    set.push(text_def_row("@__blood_sha256_scalar", sha256_scalar_ir(ptr), true))
+}
+
+priv fn push_sha256_arm_decls(attrs: TargetCpuAttrs, mut set: Vec<EmitRow>) {
+    set.push(c_decl("llvm.bswap.v4i32", DECL_BSWAP_V4I32))
+    set.push(c_decl("llvm.aarch64.crypto.sha256h", "declare <4 x i32> @llvm.aarch64.crypto.sha256h(<4 x i32>, <4 x i32>, <4 x i32>) nounwind readnone"))
+    set.push(c_decl("llvm.aarch64.crypto.sha256h2", "declare <4 x i32> @llvm.aarch64.crypto.sha256h2(<4 x i32>, <4 x i32>, <4 x i32>) nounwind readnone"))
+    set.push(c_decl("llvm.aarch64.crypto.sha256su0", "declare <4 x i32> @llvm.aarch64.crypto.sha256su0(<4 x i32>, <4 x i32>) nounwind readnone"))
+    set.push(c_decl("llvm.aarch64.crypto.sha256su1", "declare <4 x i32> @llvm.aarch64.crypto.sha256su1(<4 x i32>, <4 x i32>, <4 x i32>) nounwind readnone"))
+    set.push(target_feature_attr_row("#2", "+sha2", attrs))
+    set.push(text_def_row("@__blood_sha256_arm", sha256_arm_ir(), true))
+}
+
+/// Emits internal SHA-256 helper definitions and LLVM intrinsic decls for `target`/`isa`/`attrs`.
+pub fn push_sha256_decls(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs, mut set: Vec<EmitRow>) {
+    let ptr: PtrWidth = target_ptr_width(target)
+    let (_, decl) = sha256_plan(target, isa, attrs)
+    match decl {
+        .Scalar => push_sha256_scalar_decls(ptr, mut set)
+        .Arm => push_sha256_arm_decls(attrs, mut set)
+        .X86Avx2 => {
+            push_sha256_scalar_decls(ptr, mut set)
+            set.push(c_decl("llvm.bswap.v4i32", DECL_BSWAP_V4I32))
+            set.push(text_def_row("@__blood_sha256_avx2", sha256_avx2_ir(), true))
+        }
+        .X86Dispatch { avx2 } => {
+            push_sha256_scalar_decls(ptr, mut set)
+            set.push(c_decl("llvm.bswap.v4i32", DECL_BSWAP_V4I32))
+            set.push(c_decl("llvm.x86.sha256rnds2", "declare <4 x i32> @llvm.x86.sha256rnds2(<4 x i32>, <4 x i32>, <4 x i32>) nounwind readnone"))
+            set.push(c_decl("llvm.x86.sha256msg1", "declare <4 x i32> @llvm.x86.sha256msg1(<4 x i32>, <4 x i32>) nounwind readnone"))
+            set.push(c_decl("llvm.x86.sha256msg2", "declare <4 x i32> @llvm.x86.sha256msg2(<4 x i32>, <4 x i32>) nounwind readnone"))
+            set.push(global_row("@__blood_cpuid_shani", "@__blood_cpuid_shani = internal global i8 0, align 1\n", true))
+            set.push(target_feature_attr_row("#2", "+sha,+ssse3,+sse4.1", attrs))
+            if avx2 { set.push(text_def_row("@__blood_sha256_avx2", sha256_avx2_ir(), true)) }
+            let sw_sym = if avx2 { "@__blood_sha256_avx2" } else { "@__blood_sha256_scalar" }
+            set.push(text_def_row("@__blood_sha256_shani", sha256_shani_ir(), true))
+            set.push(text_def_row("@__blood_sha256_dispatch", sha256_x86_dispatch_ir(sw_sym), true))
+        }
+        .ArmLinuxDispatch | .ArmWinDispatch => {
+            let (c_fn, glob, probe) = if decl is .ArmLinuxDispatch {
+                ("getauxval", "@__blood_hwcap_sha2", arm64_auxval_probe_ir("@__blood_hwcap_sha2", 64, "%shab", "%has_sha"))
+            } else {
+                ("IsProcessorFeaturePresent", "@__blood_win_sha2", arm64_win_crypto_probe_ir("@__blood_win_sha2", "%ok", "%has_sha"))
+            }
+            push_c_decls(mut set, [c_fn], target)
+            push_sha256_scalar_decls(ptr, mut set)
+            push_sha256_arm_decls(attrs, mut set)
+            set.push(global_row(glob, "${glob} = internal global i8 0, align 1\n", true))
+            set.push(text_def_row("@__blood_sha256_dispatch", sha256_arm_dispatch_ir(probe), true))
+        }
+        .WasmV128 => {
+            push_sha256_scalar_decls(ptr, mut set)
+            push_sha256_wasm_v128_decls(mut set)
+        }
+    }
+}
+
+/// Hardware carry-less multiply lowering selected for a 64-bit GF(2) product.
+@derive(Copy)
+pub enum ClmulMode {
+    Software,
+    X86Pclmul,
+    X86PclmulDirect,
+    ArmPmull,
+    ArmPmullLinuxProbe,
+    ArmPmullWinProbe,
+}
+
+pub fn clmul_u64_mode(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs) -> ClmulMode {
+    if clmul_hw_disabled(target, attrs) { return .Software }
+    if target_is_apple_arm64(target) {
+        if isa is SimdIsa.NeonCrypto { return ClmulMode.ArmPmull }
+        return ClmulMode.Software
+    }
+    if is_x86_64_target(target) {
+        if target_has_pclmul(target, attrs) { return .X86PclmulDirect }
+        // Every x86-64 tier supports CPUID; runtime dispatch matches crc32.blood and aes_gcm.blood.
+        return .X86Pclmul
+    }
+    match target {
+        // Keep SimdIsa.Generic on Software (matching sha1_mode) for an explicit non-SIMD opt-out.
+        LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android | LlvmTarget.Aarch64Windows => match isa {
+            SimdIsa.NeonCrypto => ClmulMode.ArmPmull
+            SimdIsa.Generic => ClmulMode.Software
+            _ => if target is LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android { ClmulMode.ArmPmullLinuxProbe } else { ClmulMode.ArmPmullWinProbe }
+        }
+        LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => ClmulMode.Software
+        _ => ClmulMode.Software,
+    }
+}
+
+/// Emits external C probe declarations needed by [[push_clmul_u64_helper]] on AArch64 targets
+/// without static `NeonCrypto`, deduplicating with `push_crc32_ieee_decls` and `push_sha256_decls`.
+pub fn push_clmul_u64_decls(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs, mut set: Vec<EmitRow>) {
+    match clmul_u64_mode(target, isa, attrs) {
+        .ArmPmullLinuxProbe => push_c_decls(mut set, ["getauxval"], target)
+        .ArmPmullWinProbe => push_c_decls(mut set, ["IsProcessorFeaturePresent"], target)
+        _ => ()
+    }
+}
+
+/// Fixed 64-round branchless GF(2) carry-less multiply fallback (no operand-dependent early exit
+/// or select, so callers passing secret GHASH keys stay constant-time when hardware CLMUL is absent).
+priv fn clmul_u64_sw_ir() -> str {
+    "define internal fastcc i64 @__blood_clmul_u64_sw(i64 %a, i64 %b) align 64 inlinehint nofree nosync memory(none) #0 {\nentry:\n  br label %clmul_loop\nclmul_loop:\n  %i = phi i64 [ 0, %entry ], [ %i_next, %clmul_loop ]\n  %acc = phi i64 [ 0, %entry ], [ %acc_next, %clmul_loop ]\n  %x = phi i64 [ %a, %entry ], [ %x_next, %clmul_loop ]\n  %y = phi i64 [ %b, %entry ], [ %y_next, %clmul_loop ]\n  %bit = and i64 %y, 1\n  %mask = sub i64 0, %bit\n  %term = and i64 %x, %mask\n  %acc_next = xor i64 %acc, %term\n  %y_next = lshr i64 %y, 1\n  %x_next = shl i64 %x, 1\n  %i_next = add nuw nsw i64 %i, 1\n  %more = icmp ne i64 %i_next, 64\n  br i1 %more, label %clmul_loop, label %clmul_done\nclmul_done:\n  ret i64 %acc_next\n}\n"
+}
+
+/// `inline_hint` is set only on static `NeonCrypto` targets; runtime-probed AArch64 callers omit
+/// it so LLVM never inlines `+aes` `pmull` into a caller compiled without `+aes`.
+priv fn clmul_u64_pmull_ir(inline_hint: bool) -> str {
+    let hint = if inline_hint { "inlinehint " } else { "" }
+    "define internal fastcc i64 @__blood_clmul_u64_pmull(i64 %a, i64 %b) ${hint}nofree nosync memory(none) #3 {\nentry:\n  %p = call <16 x i8> @llvm.aarch64.neon.pmull64(i64 %a, i64 %b)\n  %v = bitcast <16 x i8> %p to <2 x i64>\n  %r = extractelement <2 x i64> %v, i32 0\n  ret i64 %r\n}\n"
+}
+
+priv fn clmul_u64_arm_dispatch_ir(probe: str) -> str {
+    "define internal fastcc i64 @__blood_clmul_u64_arm(i64 %a, i64 %b) #0 {\n${probe}  %use_hw = icmp eq i8 %cur, 2\n  br i1 %use_hw, label %hw, label %use_sw\nhw:\n  %rh = tail call fastcc i64 @__blood_clmul_u64_pmull(i64 %a, i64 %b)\n  ret i64 %rh\nuse_sw:\n  %rs = tail call fastcc i64 @__blood_clmul_u64_sw(i64 %a, i64 %b)\n  ret i64 %rs\n}\n"
+}
+
+/// Marks the software fallback call `noinline` so dispatched callers do not copy the 64-round
+/// loop at every site while `ClmulMode.Software` keeps `inlinehint` on its direct call.
+priv fn clmul_u64_x86_dispatch_ir() -> str {
+    let out = "define internal fastcc i64 @__blood_clmul_u64_x86(i64 %a, i64 %b) #0 {\nentry:\n"
+    out.push("  %hw = call fastcc i1 @__blood_has_pclmul()\n")
+    out.push("  br i1 %hw, label %use_hw, label %use_sw, !prof ${COLD_PROF_ELSE_WEIGHTS}\n")
+    out.push("use_hw:\n  %rh = tail call fastcc i64 @__blood_clmul_u64_pclmul(i64 %a, i64 %b)\n")
+    out.push("  ret i64 %rh\nuse_sw:\n")
+    out.push("  %rs = tail call fastcc i64 @__blood_clmul_u64_sw(i64 %a, i64 %b) noinline\n")
+    out.push("  ret i64 %rs\n}\n")
+    out
+}
+
+/// Builds `@__blood_clmul_u64_pclmul` under attribute group `#3` (`+pclmul`) for runtime-probed
+/// x86-64 callers.
+priv fn clmul_u64_pclmul_ir() -> str {
+    let out = "define internal fastcc i64 @__blood_clmul_u64_pclmul(i64 %a, i64 %b) "
+    out.push("nofree nosync memory(none) #3 {\nentry:\n")
+    out.push("  %va = insertelement <2 x i64> zeroinitializer, i64 %a, i32 0\n")
+    out.push("  %vb = insertelement <2 x i64> zeroinitializer, i64 %b, i32 0\n")
+    out.push("  %p = call <2 x i64> @llvm.x86.pclmulqdq(<2 x i64> %va, <2 x i64> %vb, i8 0)\n")
+    out.push("  %r = extractelement <2 x i64> %p, i32 0\n")
+    out.push("  ret i64 %r\n}\n")
+    out
+}
+
+/// Non-inline `clmul_u64` helper modes (`ClmulMode.X86PclmulDirect` lowers inline in
+/// `emit_clmul_u64` without a helper).
+@derive(Copy)
+priv enum ClmulHelperMode { Software, X86Pclmul, ArmPmull, ArmPmullLinuxProbe, ArmPmullWinProbe }
+
+/// Registers the carry-less multiply helper and declarations for `mode`, returning the symbol.
+/// `X86Pclmul` gates `PCLMULQDQ` behind the cached `@__blood_has_pclmul` probe because the
+/// x86-64-v3 psABI does not promise it; the hardware helper keeps its `+pclmul` attribute group #3
+/// and no `inlinehint` (matching `@__blood_sha256_shani`), so LLVM never inlines it into a caller
+/// compiled without `-mpclmul`. `ArmPmull` wraps `pmull` under #3 (static `NeonCrypto`);
+/// `ArmPmullLinuxProbe` and `ArmPmullWinProbe` guard `pmull` (without `inlinehint`) behind shared
+/// cached `@__blood_hwcap_pmull` / `@__blood_win_pmull` probes; `Software` runs the portable 64-bit
+/// GF(2) shift-XOR loop with no target features (wasm32, masked Apple ARM64, `SimdIsa.Generic`
+/// ARM64, and any target, including x86-64, whose target attributes disable the required carry-less
+/// multiply, crypto, or SIMD features).
+priv fn push_clmul_u64_helper(
+    mode: ClmulHelperMode,
+    attrs: TargetCpuAttrs,
+    mut traps: TrapSiteTable,
+) -> str {
+    match mode {
+        .X86Pclmul => {
+            push_x86_pclmul_decl(mut traps)
+            traps.sites.push(target_feature_attr_row("#3", "+pclmul", attrs))
+            push_x86_has_pclmul(mut traps)
+            traps.allocs.push(text_def_row(
+                "@__blood_clmul_u64_pclmul", clmul_u64_pclmul_ir(), true,
+            ))
+            traps.allocs.push(text_def_row("@__blood_clmul_u64_sw", clmul_u64_sw_ir(), true))
+            traps.allocs.push(text_def_row(
+                "@__blood_clmul_u64_x86", clmul_u64_x86_dispatch_ir(), true,
+            ))
+            "@__blood_clmul_u64_x86"
+        }
+        .ArmPmull => {
+            traps.sites.push(c_decl("llvm.aarch64.neon.pmull64", "declare <16 x i8> @llvm.aarch64.neon.pmull64(i64, i64) nounwind readnone"))
+            traps.sites.push(target_feature_attr_row("#3", "+aes", attrs))
+            traps.allocs.push(text_def_row("@__blood_clmul_u64_pmull", clmul_u64_pmull_ir(true), true))
+            "@__blood_clmul_u64_pmull"
+        }
+        .ArmPmullLinuxProbe | .ArmPmullWinProbe => {
+            let (glob, probe) = if mode is .ArmPmullLinuxProbe {
+                ("@__blood_hwcap_pmull", arm64_auxval_probe_ir("@__blood_hwcap_pmull", 16, "%bit", "%has"))
+            } else {
+                ("@__blood_win_pmull", arm64_win_crypto_probe_ir("@__blood_win_pmull", "%ok", "%has"))
+            }
+            traps.sites.push(c_decl("llvm.aarch64.neon.pmull64", "declare <16 x i8> @llvm.aarch64.neon.pmull64(i64, i64) nounwind readnone"))
+            traps.sites.push(target_feature_attr_row("#3", "+aes", attrs))
+            traps.sites.push(global_row(glob, "${glob} = internal global i8 0, align 1\n", true))
+            traps.allocs.push(text_def_row("@__blood_clmul_u64_pmull", clmul_u64_pmull_ir(false), true))
+            traps.allocs.push(text_def_row("@__blood_clmul_u64_sw", clmul_u64_sw_ir(), true))
+            traps.allocs.push(text_def_row("@__blood_clmul_u64_arm", clmul_u64_arm_dispatch_ir(probe), true))
+            "@__blood_clmul_u64_arm"
+        }
+        .Software => {
+            traps.allocs.push(text_def_row("@__blood_clmul_u64_sw", clmul_u64_sw_ir(), true))
+            "@__blood_clmul_u64_sw"
+        }
+    }
+}

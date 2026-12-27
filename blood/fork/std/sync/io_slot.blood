@@ -1,0 +1,672 @@
+/// `IoSlot`: one owner's table of wait sources (descriptors, deadlines, inboxes and channel
+/// receivers) for [[wait_any]] and for an event loop's bounded [[IoSlot.turn]].
+///
+/// Each source is a row in a slab with a generation, handed out as a `Copy` [[WaitSource]]; a row
+/// freed by [[IoSlot.remove]] bumps its generation before it is reused, so a stale handle never
+/// aliases the next occupant. Descriptors register on one [[std.sys.Poller]] the slot opens on its
+/// first [[IoSlot.io]]; deadlines live in a [[std.sys.TimerHeap]] (for `turn`) and on their rows
+/// (for `wait_any`); an inbox is a refcounted heap cell other threads fire through an
+/// [[InboxSignal]]; a channel is watched through a [[ChanSource]] holding its own [[Receiver]]
+/// reference, so dropping the caller's receiver never frees a block the slot still names.
+///
+/// Every op takes the slot `mut` (or spends it), so no two of them, and no op and a [[wait_any]],
+/// ever run at once on one slot: only [[InboxSignal]]s and channel peers touch its state from
+/// other threads, and both go through claim-before-wake links that a wait drains before it returns.
+///
+/// Pool fairness: [[std.rt.io_slot_bind]] binds the slot to a pool worker's `IoSlot` fairness bits
+/// (`std.rt.pool_ioslot_*`). Every [[IoSlot.turn]] clears `ready` first and sets it again only when
+/// it leaves work queued (also when its poll fails); every block in [[wait_any]] sets `parked`
+/// around it; and since all of those run with the slot borrowed `mut`, they are serialized with
+/// [[IoSlot.unbind]], which [[IoSlot.close]] runs before the slot is gone. The binding is the
+/// worker's: bind, use and unbind (or close) the slot on the worker thread that owns the pool slot,
+/// before that worker exits. A pool restart or worker exit clears the bits underneath a binding.
+///
+/// [[IoSlot.turn]] and [[wait_any]] may share a slot: readiness one of them has taken (a `turn`
+/// backlog entry, a descriptor readiness a wait latched) is reported by whichever runs next, once.
+namespace std.sync;
+
+/// One row of the slab: a live source of `kind`, or a free row waiting for reuse (`live == false`).
+/// `gen` is never `0`. `hit` latches a descriptor readiness a poll saw that no wait reported yet;
+/// `queued` marks a source sitting in the `turn` backlog; `armed` marks a row registered in the
+/// current wait round (so a list naming it twice registers it once). `cell` is an inbox's
+/// refcounted cell or a channel's arm.
+@derive(Copy)
+priv struct IoRow {
+    gen: u32,
+    kind: u8,
+    live: bool,
+    hit: bool,
+    queued: bool,
+    armed: bool,
+    fd: i32,
+    due: u64,
+    cell: u64,
+    /// While `queued`: the stream position of the row's current backlog entry, so an older entry
+    /// for the same row (left behind when a wait took it, and it was queued again) is skipped.
+    qpos: u64,
+}
+
+/// A slot's sources, the queue and timers behind them, and its waiter words. See the file comment.
+pub linear struct IoSlot {
+    priv rows: Vec<IoRow>,
+    priv free: Vec<u32>,
+    priv timers: std.sys.TimerHeap,
+    /// A placeholder until the first [[IoSlot.io]] opens the real queue (`has_poller`).
+    priv poller: std.sys.Poller,
+    priv has_poller: bool,
+    priv events: Vec<std.sys.PollEvent>,
+    /// `turn`'s FIFO of ready sources, read from `head`.
+    priv backlog: Vec<WaitSource>,
+    priv head: u64,
+    /// The stream position of `backlog[0]`.
+    priv qbase: u64,
+    /// Heap waiter words: `claim: u32` at `+0`, `firing: u32` at `+4` ([[wait_any]]).
+    priv core: u64,
+    priv io_n: u64,
+    priv inbox_n: u64,
+    priv chan_n: u64,
+    /// The pool page and slot this `IoSlot` is bound to (`page == 0`: unbound).
+    priv page: u64,
+    priv pslot: u64,
+}
+
+/// A watched channel: the [[WaitSource]] to pass to [[wait_any]] plus this slot's own receiver
+/// reference. `linear`: spend it with [[IoSlot.remove_chan]] on the slot that minted it, which
+/// hands back any item a wait moved into it.
+pub linear struct ChanSource<T> {
+    priv src: WaitSource,
+    priv rx: Receiver<T>,
+}
+
+/// A cross-thread handle that fires one inbox source: `Portable` and `Shareable` through its sealed
+/// [[std.rt.AtomicCell]] (one reference to the inbox's cell), non-copy and non-discard, so every
+/// handle is spent with [[InboxSignal.release]]; [[InboxSignal.share]] mints another. Firing an
+/// inbox the slot has since removed (or closed) is a no-op.
+pub struct InboxSignal {
+    priv cell: std.rt.AtomicCell,
+}
+
+/// Inbox cell layout (heap, refcounted like a `Shared` block: the slot's row holds one reference,
+/// every [[InboxSignal]] one more). `lock`/`owner` are a `std.rt.mutex_lock_at` pair; `pending` is
+/// the latched signal; `closed` is set once the source is removed; `tag`, `claim_a` and `poll_cell`
+/// name the waiter while a wait round has the inbox linked (`tag == 0`: not linked).
+priv const INBOX_OWNER: u64 = 8u64;
+priv const INBOX_LOCK: u64 = 16u64;
+priv const INBOX_PENDING: u64 = 20u64;
+priv const INBOX_CLOSED: u64 = 24u64;
+priv const INBOX_TAG: u64 = 28u64;
+priv const INBOX_CLAIM_A: u64 = 32u64;
+priv const INBOX_POLL_CELL: u64 = 40
+priv const INBOX_BYTES: u64 = 48u64;
+
+/// An empty slot: no source, no readiness queue, no heap beyond its two waiter words.
+pub fn IoSlot.new() -> IoSlot {
+    let core = std.rt.cell_alloc(WAIT_CORE_BYTES);
+    shared_check_live(core != 0u64);
+    std.rt.atomic_store_at<u32>(core, 0u32, Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(core + WAIT_CORE_ULOCK, MUTEX_UNLOCKED, Ordering.Relaxed);
+    std.rt.atomic_store_at<u64>(core + WAIT_CORE_UOWNER, 0u64, Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(core + WAIT_CORE_FIRING, 0u32, Ordering.Release);
+    IoSlot {
+        rows: [], free: [], timers: std.sys.TimerHeap.new(), poller: std.sys.test_poller(), has_poller: false,
+        events: [], backlog: [], head: 0u64, qbase: 0u64, core, io_n: 0u64, inbox_n: 0u64, chan_n: 0u64, page: 0u64, pslot: 0u64,
+    }
+}
+
+/// How many sources `s` holds.
+pub fn IoSlot.len(s: IoSlot) -> u64 { s.rows.len() - s.free.len() }
+
+/// Whether `src` names a source `s` still holds (minted here and not removed since).
+pub fn IoSlot.contains(s: IoSlot, src: WaitSource) -> bool { io_slot_find(s, src) is .Some }
+
+/// Watches borrowed descriptor `fd` for `interest`, opening the slot's readiness queue on first use. Remove the source
+/// before closing `fd`.
+pub fn IoSlot.io(mut s: IoSlot, fd: std.os.BorrowedFd, interest: std.sys.Interest) -> WaitSource needs { std.sys.Poll } fails { std.sys.IoError } {
+    if !s.has_poller {
+        s.poller = std.sys.Poll.open()?;
+        s.has_poller = true;
+    }
+    let raw = fd.raw_fd();
+    let src = io_slot_alloc(mut s, WAIT_KIND_IO, raw, 0u64, 0u64);
+    let slot = wait_source_slot(src);
+    try {
+        std.sys.Poll.register(mut s.poller, raw, io_token(slot, wait_source_gen(src)), interest)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            io_slot_free(mut s, slot);
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    s.io_n = s.io_n + 1u64;
+    src
+}
+
+/// A deadline at `at_ns` on [[wait_clock_ns]]: ready from then on (`wait_any` reports it until it is
+/// moved or removed; `turn` reports it once).
+pub fn IoSlot.timer(mut s: IoSlot, at_ns: u64) -> WaitSource {
+    let src = io_slot_alloc(mut s, WAIT_KIND_TIMER, -1, at_ns, 0u64);
+    s.timers.set(wait_source_slot(src), .Some(at_ns));
+    src
+}
+
+/// Moves timer `src` to `at_ns`; `false` (and nothing changed) if `src` is not a timer `s` holds.
+pub fn IoSlot.set_timer(mut s: IoSlot, src: WaitSource, at_ns: u64) -> bool {
+    match io_slot_find_kind(s, src, WAIT_KIND_TIMER) {
+        .Some(slot) => {
+            // Moving the deadline also drops a firing `turn` queued but has not emitted yet.
+            let r = s.rows[slot];
+            r.due = at_ns;
+            r.queued = false;
+            s.rows[slot] = r;
+            s.timers.set(slot, .Some(at_ns));
+            io_slot_settle(mut s);
+            true
+        }
+        .None => false,
+    }
+}
+
+/// An inbox: ready once something fires it through an [[InboxSignal]] ([[IoSlot.inbox_signal]]),
+/// consumed when a wait or turn reports it.
+pub fn IoSlot.inbox(mut s: IoSlot) -> WaitSource {
+    let c = std.rt.cell_alloc(INBOX_BYTES);
+    shared_check_live(c != 0u64);
+    std.rt.atomic_store_at<u64>(c + INBOX_OWNER, 0u64, Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(c + INBOX_LOCK, MUTEX_UNLOCKED, Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(c + INBOX_PENDING, 0u32, Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(c + INBOX_CLOSED, 0u32, Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(c + INBOX_TAG, 0u32, Ordering.Relaxed);
+    std.rt.atomic_store_at<u64>(c + INBOX_CLAIM_A, 0u64, Ordering.Relaxed);
+    std.rt.atomic_store_at<u64>(c + INBOX_POLL_CELL, 0, .Relaxed)
+    std.rt.atomic_store_at<u64>(c, 1u64, Ordering.Release);
+    let src = io_slot_alloc(mut s, WAIT_KIND_INBOX, -1, 0u64, c);
+    s.inbox_n = s.inbox_n + 1u64;
+    src
+}
+
+/// A new [[InboxSignal]] for inbox `src`, or `None` if `src` is not an inbox `s` holds.
+pub fn IoSlot.inbox_signal(s: IoSlot, src: WaitSource) -> Option<InboxSignal> {
+    match io_slot_find_kind(s, src, WAIT_KIND_INBOX) {
+        .Some(slot) => .Some(inbox_signal_make(shared_inc(s.rows[slot].cell))),
+        .None => .None,
+    }
+}
+
+/// A mixed wait consumes the signal only if its post-poll scan selects this inbox.
+priv fn inbox_claim(c: u64, claim_a: u64, tag: u32) -> bool {
+    if !wait_claim(claim_a, tag) { return false }
+    if tag != WAIT_TAG_RECHECK { std.rt.atomic_store_at<u32>(c + INBOX_PENDING, 0, .Relaxed) }
+    true
+}
+
+/// Fires the inbox: latches its signal and, if a wait has it linked, wins that wait for it and
+/// wakes the waiter (claim-before-wake, pinned on the waiter's `firing` word until the wake is done).
+/// `true` when this call latched a new signal (`false`: one was already pending, or the inbox is
+/// gone). Thread-safe and allocation-free.
+pub fn InboxSignal.signal(sig: InboxSignal) -> bool {
+    let c = sig.cell.addr();
+    std.rt.mutex_lock_at(c + INBOX_LOCK, c + INBOX_OWNER);
+    if std.rt.atomic_load_at<u32>(c + INBOX_CLOSED, Ordering.Relaxed) != 0u32 {
+        std.rt.mutex_unlock_at(c + INBOX_LOCK, c + INBOX_OWNER);
+        return false
+    }
+    let fresh = std.rt.atomic_swap_at<u32>(c + INBOX_PENDING, 1u32, Ordering.SeqCst) == 0u32;
+    let tag = std.rt.atomic_load_at<u32>(c + INBOX_TAG, Ordering.Relaxed);
+    let claim_a = std.rt.atomic_load_at<u64>(c + INBOX_CLAIM_A, Ordering.Relaxed);
+    let poll_cell = std.rt.atomic_load_at<u64>(c + INBOX_POLL_CELL, .Relaxed)
+    let won = tag != 0 && inbox_claim(c, claim_a, tag)
+    let firing_a: u64 = if won { claim_a + WAIT_CORE_FIRING } else { 0 }
+    if won {
+        // Pin the waiter before the lock drops: its teardown unlinks under this lock, then waits
+        // for `firing == 0`, so the claim word and retained wake cell outlive the wake below.
+        let _ = std.rt.atomic_fetch_add_at<u32>(firing_a, 1u32, Ordering.AcqRel);
+        std.rt.atomic_store_at<u32>(c + INBOX_TAG, 0u32, Ordering.Relaxed);
+    }
+    std.rt.mutex_unlock_at(c + INBOX_LOCK, c + INBOX_OWNER);
+    if won { wait_fire(claim_a, firing_a, poll_cell) }
+    fresh
+}
+
+/// Another handle on the same inbox (one more cell reference).
+pub fn InboxSignal.share(sig: InboxSignal) -> InboxSignal { inbox_signal_make(shared_inc(sig.cell.addr())) }
+
+/// Whether the inbox behind `sig` has been removed from its slot (or the slot closed).
+pub fn InboxSignal.is_closed(sig: InboxSignal) -> bool {
+    std.rt.atomic_load_at<u32>(sig.cell.addr() + INBOX_CLOSED, Ordering.Acquire) != 0u32
+}
+
+/// Spends this handle; the inbox cell is freed once the slot and every handle let go of it.
+pub fn InboxSignal.release(move sig: InboxSignal) {
+    let InboxSignal { cell } = move sig;
+    inbox_cell_dec(cell.into_addr());
+}
+
+priv fn inbox_signal_make(c: u64) -> InboxSignal { InboxSignal { cell: std.rt.AtomicCell.new(c) } }
+
+priv fn inbox_cell_dec(c: u64) { if shared_dec(c) { if std.rt.lockdep_maybe_retire() { std.rt.lockdep_retire_if_ready(c + INBOX_LOCK) }; std.rt.cell_free(c) } }
+
+/// Takes a latched signal (`pending: 1 -> 0`); only called while no wait has the inbox linked.
+priv fn inbox_take(c: u64) -> bool {
+    if std.rt.atomic_load_at<u32>(c + INBOX_PENDING, Ordering.Acquire) == 0u32 { return false }
+    let (_, won) = std.rt.atomic_cas_at<u32>(c + INBOX_PENDING, 1u32, 0u32, Ordering.SeqCst, Ordering.Acquire);
+    won
+}
+
+/// `claim_a` is the base of `IoSlot.core`, which also holds the pin count.
+/// A pending signal claims the waiter at once; only a direct claim consumes it here.
+/// Otherwise publish the unclaimed round for [[InboxSignal.signal]] under the inbox lock.
+priv fn inbox_link(c: u64, claim_a: u64, poll_cell: u64, tag: u32) {
+    std.rt.mutex_lock_at(c + INBOX_LOCK, c + INBOX_OWNER);
+    if std.rt.atomic_load_at<u32>(c + INBOX_PENDING, Ordering.SeqCst) != 0u32 {
+        let _ = inbox_claim(c, claim_a, tag)
+    } else if std.rt.atomic_load_at<u32>(claim_a, Ordering.Acquire) == 0u32 {
+        std.rt.atomic_store_at<u64>(c + INBOX_CLAIM_A, claim_a, Ordering.Relaxed);
+        std.rt.atomic_store_at<u64>(c + INBOX_POLL_CELL, poll_cell, .Relaxed)
+        std.rt.atomic_store_at<u32>(c + INBOX_TAG, tag, Ordering.Relaxed);
+    }
+    std.rt.mutex_unlock_at(c + INBOX_LOCK, c + INBOX_OWNER);
+}
+
+/// Unlinks the inbox from the round (under its lock); the caller drains `firing` afterwards.
+priv fn inbox_unlink(c: u64) {
+    std.rt.mutex_lock_at(c + INBOX_LOCK, c + INBOX_OWNER);
+    std.rt.atomic_store_at<u32>(c + INBOX_TAG, 0u32, Ordering.Relaxed);
+    std.rt.atomic_store_at<u64>(c + INBOX_CLAIM_A, 0u64, Ordering.Relaxed);
+    std.rt.atomic_store_at<u64>(c + INBOX_POLL_CELL, 0, .Relaxed)
+    std.rt.mutex_unlock_at(c + INBOX_LOCK, c + INBOX_OWNER);
+}
+
+/// Marks the inbox gone (later signals are no-ops) and drops the slot's reference.
+priv fn inbox_close(c: u64) {
+    std.rt.mutex_lock_at(c + INBOX_LOCK, c + INBOX_OWNER);
+    std.rt.atomic_store_at<u32>(c + INBOX_CLOSED, 1u32, Ordering.Release);
+    std.rt.atomic_store_at<u32>(c + INBOX_TAG, 0u32, Ordering.Relaxed);
+    std.rt.mutex_unlock_at(c + INBOX_LOCK, c + INBOX_OWNER);
+    inbox_cell_dec(c);
+}
+
+/// Watches `rx`'s channel: ready while an item is queued or handed off, or once it is closed.
+/// The source holds its own receiver reference (`rx.share()`), so the channel block outlives every
+/// registration even if the caller releases `rx`. A wait that wins on it may move the next item
+/// into the source's slot; take items with [[IoSlot.chan_recv]].
+pub fn IoSlot.chan<T: ?Discard + std.Portable>(mut s: IoSlot, rx: Receiver<T>) -> ChanSource<T> {
+    // `wait_any` drives the queue as `ChanQueue<u8>` (it never moves an item): same layout required.
+    shared_check_live(std.mem.size_of<ChanQueue<T>>() == std.mem.size_of<ChanQueue<u8>>() && std.mem.align_of<ChanQueue<T>>() == std.mem.align_of<ChanQueue<u8>>());
+    shared_check_live(std.mem.size_of<ChanWait>() <= ARM_HELD && std.mem.size_of<ChanAddrs>() <= ARM_SLOT - ARM_ADDRS);
+    let own = rx.share();
+    let t_align = std.mem.align_of<T>();
+    let slot_off = (ARM_SLOT + t_align - 1u64) & ~(t_align - 1u64);
+    let align = if t_align > 16u64 { t_align } else { 16u64 };
+    let arm = std.rt.cell_alloc_aligned(slot_off + std.mem.size_of<T>(), align);
+    shared_check_live(arm != 0u64);
+    std.rt.atomic_store_at<u32>(arm + ARM_HELD, 0u32, Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(arm + ARM_ALIGN, align.to_u32(), Ordering.Relaxed);
+    std.rt.cell_store_at<ChanAddrs>(arm + ARM_ADDRS, chan_addrs<T>(own.ptr));
+    std.rt.cell_store_at<ChanWait>(arm, chan_wait_node(s.core, s.core + WAIT_CORE_FIRING, arm + slot_off, 0, 1))
+    let src = io_slot_alloc(mut s, WAIT_KIND_CHAN, -1, 0u64, arm);
+    s.chan_n = s.chan_n + 1u64;
+    chan_source_make<T>(src, move own)
+}
+
+priv fn chan_source_make<T: ?Discard + std.Portable>(src: WaitSource, move rx: Receiver<T>) -> ChanSource<T> { ChanSource<T> { src, rx } }
+priv fn chan_source_parts<T: ?Discard + std.Portable>(move c: ChanSource<T>) -> (WaitSource, Receiver<T>) {
+    let ChanSource { src, rx } = move c;
+    (src, rx)
+}
+
+/// The handle to pass to [[wait_any]] for this channel.
+pub fn ChanSource.source<T: ?Discard + std.Portable>(c: ChanSource<T>) -> WaitSource { c.src }
+
+/// Takes the next item: the one a wait moved into the source, else `try_recv` on the channel.
+/// `c` must come from `s` (traps otherwise).
+pub fn IoSlot.chan_recv<T: ?Discard + std.Portable>(mut s: IoSlot, c: ChanSource<T>) -> Result<T, TryRecvError> {
+    let arm = s.rows[chan_source_row<T>(s, c.src, c.rx)].cell;
+    if std.rt.atomic_load_at<u32>(arm + ARM_HELD, Ordering.Acquire) != 0u32 {
+        std.rt.atomic_store_at<u32>(arm + ARM_HELD, 0u32, Ordering.Relaxed);
+        return Result<T, TryRecvError>.Ok(std.rt.cell_load_at<T>(chan_wait_load(arm).slot_a))
+    }
+    c.rx.try_recv()
+}
+
+/// Stops watching the channel and spends `c` (and its receiver reference), handing back the item a
+/// wait had moved into it, if any. `c` must come from `s` (traps otherwise).
+pub fn IoSlot.remove_chan<T: ?Discard + std.Portable>(mut s: IoSlot, move c: ChanSource<T>) -> Option<T> {
+    let (src, rx) = chan_source_parts<T>(move c);
+    let slot = chan_source_row<T>(s, src, rx);
+    let arm = s.rows[slot].cell;
+    let out: Option<T> = if std.rt.atomic_load_at<u32>(arm + ARM_HELD, Ordering.Acquire) != 0u32 {
+        Option<T>.Some(std.rt.cell_load_at<T>(chan_wait_load(arm).slot_a))
+    } else { Option<T>.None };
+    std.rt.cell_free_aligned(arm, std.rt.atomic_load_at<u32>(arm + ARM_ALIGN, Ordering.Relaxed).to_u64());
+    io_slot_free(mut s, slot);
+    s.chan_n = s.chan_n - 1u64;
+    Receiver.release<T>(move rx);
+    out
+}
+
+/// The row of chan source `src`, checked against the receiver it was minted with.
+priv fn chan_source_row<T: ?Discard + std.Portable>(s: IoSlot, src: WaitSource, rx: Receiver<T>) -> u64 {
+    let found = io_slot_find_kind(s, src, WAIT_KIND_CHAN);
+    shared_check_live(found is .Some);
+    let slot = if found is .Some(v) { v } else { 0u64 };
+    shared_check_live(arm_addrs(s.rows[slot].cell).sa == chan_addrs<T>(rx.ptr).sa);
+    slot
+}
+
+/// Stops watching `src` and frees its row (bumping its generation): deregisters a descriptor,
+/// cancels a timer, and closes an inbox (its [[InboxSignal]]s become no-ops). `false` for a handle
+/// `s` does not hold and for a channel source, which [[IoSlot.remove_chan]] spends instead.
+pub fn IoSlot.remove(mut s: IoSlot, src: WaitSource) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let slot = match io_slot_find(s, src) { .Some(v) => v, .None => return false };
+    let r = s.rows[slot];
+    if r.kind == WAIT_KIND_CHAN { return false }
+    if r.kind == WAIT_KIND_IO {
+        // Deregister first: if that fails the row (and the caller's handle) stays, so the caller can
+        // retry, and no new occupant of the row ever shares a token with a live registration.
+        std.sys.Poll.deregister(mut s.poller, r.fd)?;
+        io_slot_free(mut s, slot);
+        s.io_n = s.io_n - 1u64;
+    } else {
+        if r.kind == WAIT_KIND_TIMER { s.timers.set(slot, .None) } else { inbox_close(r.cell); s.inbox_n = s.inbox_n - 1u64 }
+        io_slot_free(mut s, slot);
+    }
+    true
+}
+
+/// Unbinds the slot, closes every inbox (their signals become no-ops) and the readiness queue, and
+/// frees the slot. Every [[ChanSource]] must be spent with [[IoSlot.remove_chan]] first (traps
+/// otherwise, since only it can hand back an item a wait moved into the source).
+pub fn IoSlot.close(move s: IoSlot) needs { std.sys.Poll } fails { std.sys.IoError } {
+    shared_check_live(s.chan_n == 0u64);
+    s.unbind();
+    for slot in 0u64..s.rows.len() {
+        let r = s.rows[slot];
+        if r.live && r.kind == WAIT_KIND_INBOX { inbox_close(r.cell) }
+    }
+    let IoSlot { rows: _, free: _, timers: _, poller, has_poller, events: _, backlog: _, head: _, qbase: _, core, io_n: _, inbox_n: _, chan_n: _, page: _, pslot: _ } = move s;
+    std.rt.cell_free(core);
+    let p = poller;
+    if has_poller { std.sys.Poll.close(mut p)? }
+}
+
+/// Binds `s` to slot `slot` of pool page `page` (`std.rt.pool_ioslot_set_bind_on`), unbinding any
+/// earlier binding first. `false` (left unbound) when that slot is already bound or out of range.
+pub fn std.rt.io_slot_bind(mut s: IoSlot, page: u64, slot: u64) -> bool { io_slot_bind_at(mut s, page, slot) }
+
+priv fn io_slot_bind_at(mut s: IoSlot, page: u64, slot: u64) -> bool {
+    s.unbind();
+    if !std.rt.pool_ioslot_set_bind_on(page, slot, true) { return false }
+    s.page = page;
+    s.pslot = slot;
+    // A backlog left by earlier turns is work the new worker owns.
+    io_slot_settle(mut s);
+    true
+}
+
+/// Clears the pool binding (and with it the slot's `ready` and `parked` bits). A no-op when unbound.
+pub fn IoSlot.unbind(mut s: IoSlot) {
+    if s.page != 0u64 {
+        let _ = std.rt.pool_ioslot_set_bind_on(s.page, s.pslot, false);
+        s.page = 0u64;
+        s.pslot = 0u64;
+    }
+}
+
+/// Whether `s` is bound to a pool worker.
+pub fn IoSlot.is_bound(s: IoSlot) -> bool { s.page != 0u64 }
+
+/// One bounded, non-blocking event-loop turn: clears the pool `ready` bit, then gathers what is
+/// ready in a fixed order (due timers earliest first, one zero-timeout poll of the descriptors,
+/// one snapshot of the inboxes, one pass over the channels) behind whatever earlier turns left
+/// queued, and moves at most [[std.sys.POLL_BATCH]] sources, oldest first, into `out` (cleared
+/// first). A source becoming ready after its phase waits for the next turn. If work is left queued
+/// the `ready` bit is set again, so the bound worker comes back before stealing. Answers how many
+/// sources `out` holds. A timer is reported once per arming, an inbox once per signal, a descriptor
+/// and a ready channel on every turn they are ready. A queued source a [[wait_any]] reports first
+/// is dropped from the backlog.
+pub fn IoSlot.turn(mut s: IoSlot, mut out: Vec<WaitSource>) -> u64 needs { std.sys.Poll } fails { std.sys.IoError } {
+    out.clear();
+    if s.page != 0u64 { let _ = std.rt.pool_ioslot_set_ready_on(s.page, s.pslot, false); }
+    if s.timers.len() > 0u64 {
+        let now = wait_clock_ns();
+        while s.timers.pop_due(now) is .Some(slot) { io_slot_enqueue(mut s, slot) }
+    }
+    let rows_n = s.rows.len();
+    if s.io_n > 0u64 {
+        // Readiness a wait latched first, then what the queue reports now.
+        for slot in 0u64..rows_n {
+            let r = s.rows[slot];
+            if r.live && r.hit {
+                let q = r;
+                q.hit = false;
+                s.rows[slot] = q;
+                io_slot_enqueue(mut s, slot)
+            }
+        }
+        let n = try { std.sys.Poll.wait(mut s.poller, mut s.events, .Some(0u64))? } catch {
+            std.sys.IoError { kind, path } => {
+                io_slot_settle(mut s);
+                fail std.sys.IoError { kind, path }
+            }
+        };
+        for k in 0u64..n {
+            if io_token_row(s, s.events[k].token) is .Some(slot) { io_slot_enqueue(mut s, slot) }
+        }
+    }
+    if s.inbox_n > 0u64 {
+        for slot in 0u64..rows_n {
+            let r = s.rows[slot];
+            if r.live && !r.queued && r.kind == WAIT_KIND_INBOX && inbox_take(r.cell) { io_slot_enqueue(mut s, slot) }
+        }
+    }
+    if s.chan_n > 0u64 {
+        for slot in 0u64..rows_n {
+            let r = s.rows[slot];
+            if r.live && !r.queued && r.kind == WAIT_KIND_CHAN && chan_arm_ready(r.cell) { io_slot_enqueue(mut s, slot) }
+        }
+    }
+    let emitted = loop (k: u64 = 0u64) {
+        if k == std.sys.POLL_BATCH || s.head >= s.backlog.len() { break k }
+        let src = s.backlog[s.head];
+        let pos = s.qbase + s.head;
+        s.head = s.head + 1u64;
+        // A row removed, re-armed, or reported by a wait since it was queued is skipped, and so is
+        // an older entry for a row queued again since.
+        if io_slot_find(s, src) is .Some(slot) {
+            let r = s.rows[slot];
+            if r.queued && r.qpos == pos {
+                r.queued = false;
+                s.rows[slot] = r;
+                out.push(src);
+                continue(k + 1u64)
+            }
+        }
+        continue(k)
+    };
+    io_slot_settle(mut s);
+    if s.head >= s.backlog.len() {
+        s.qbase = s.qbase + s.backlog.len();
+        s.backlog.clear();
+        s.head = 0u64;
+    } else {
+        if s.head >= 4096u64 {
+            let rest: Vec<WaitSource> = [s.backlog[i] for i in s.head..s.backlog.len()];
+            s.backlog = rest;
+            s.qbase = s.qbase + s.head;
+            s.head = 0u64;
+        }
+    }
+    emitted
+}
+
+// ---- rows ----
+
+priv fn io_slot_alloc(mut s: IoSlot, kind: u8, fd: i32, due: u64, cell: u64) -> WaitSource {
+    let nf = s.free.len();
+    let slot: u64 = if nf > 0u64 {
+        let v = s.free[nf - 1u64].to_u64();
+        s.free.truncate(nf - 1u64);
+        v
+    } else {
+        let v = s.rows.len();
+        shared_check_live(v < WAIT_SLOT_LIMIT);
+        // A fresh row's first generation mixes the slot's address, the clock and the row, so a
+        // handle minted by another slot is unlikely to name a live row here (and is memory-safe
+        // even when it does).
+        let seed = ((s.core >> 4u64) ^ (s.core >> 36u64) ^ wait_clock_ns() ^ (v * 0x9E37_79B9u64)) & 0xFFFF_FFFFu64;
+        s.rows.push(IoRow { gen: if seed == 0u64 { 1u32 } else { seed.to_u32() }, kind: 0u8, live: false, hit: false, queued: false, armed: false, fd: -1, due: 0u64, cell: 0u64, qpos: 0u64 });
+        v
+    };
+    let gen = s.rows[slot].gen;
+    s.rows[slot] = IoRow { gen, kind, live: true, hit: false, queued: false, armed: false, fd, due, cell, qpos: 0u64 };
+    wait_source_make(kind, slot, gen)
+}
+
+/// Frees row `slot` for reuse under the next generation (skipping `0`).
+priv fn io_slot_free(mut s: IoSlot, slot: u64) {
+    let g = s.rows[slot].gen;
+    let next = if g == 0xFFFF_FFFFu32 { 1u32 } else { g + 1u32 };
+    let was_queued = s.rows[slot].queued;
+    s.rows[slot] = IoRow { gen: next, kind: 0u8, live: false, hit: false, queued: false, armed: false, fd: -1, due: 0u64, cell: 0u64, qpos: 0u64 };
+    s.free.push(slot.to_u32());
+    if was_queued { io_slot_settle(mut s) }
+}
+
+/// The row `src` names if `s` still holds it under the same generation and kind.
+priv fn io_slot_find(s: IoSlot, src: WaitSource) -> Option<u64> {
+    if src.raw == 0u64 { return .None }
+    let slot = wait_source_slot(src);
+    if slot >= s.rows.len() { return .None }
+    let r = s.rows[slot];
+    if r.live && r.gen == wait_source_gen(src) && r.kind == wait_source_kind(src) { .Some(slot) } else { .None }
+}
+
+priv fn io_slot_find_kind(s: IoSlot, src: WaitSource, kind: u8) -> Option<u64> {
+    if wait_source_kind(src) != kind { return .None }
+    io_slot_find(s, src)
+}
+
+/// Drops stale entries at the head of the `turn` backlog and, on a bound slot, sets the pool
+/// `ready` bit exactly when live work is left queued. Runs whenever a backlog entry may have gone
+/// stale (a wait reporting it, a removal, a re-arming) and at the end of every turn.
+priv fn io_slot_settle(mut s: IoSlot) {
+    while s.head < s.backlog.len() && !io_slot_entry_live(s, s.head) { s.head = s.head + 1u64 }
+    if s.page != 0u64 { let _ = std.rt.pool_ioslot_set_ready_on(s.page, s.pslot, s.head < s.backlog.len()); }
+}
+
+/// Whether backlog entry `at` is still its row's current one.
+priv fn io_slot_entry_live(s: IoSlot, at: u64) -> bool {
+    if io_slot_find(s, s.backlog[at]) is .Some(slot) {
+        let r = s.rows[slot];
+        r.queued && r.qpos == s.qbase + at
+    } else { false }
+}
+
+/// Queues live row `slot` on the `turn` backlog unless it is already there.
+priv fn io_slot_enqueue(mut s: IoSlot, slot: u64) {
+    let r = s.rows[slot];
+    if !r.live || r.queued { return }
+    let q = r;
+    q.queued = true;
+    q.qpos = s.qbase + s.backlog.len();
+    s.rows[slot] = q;
+    s.backlog.push(wait_source_make(r.kind, slot, r.gen));
+}
+
+/// A descriptor's queue token: its row and the low 31 bits of its generation, so the high word is
+/// never [[std.sys.TIMER_TOKEN_TAG]]'s or a wake token's, and an event left over from a row's
+/// earlier occupant is recognised and dropped.
+priv fn io_token(slot: u64, gen: u32) -> std.sys.Token {
+    std.sys.Token { raw: ((gen.to_u64() & 0x7FFF_FFFFu64) << 32u64) | slot }
+}
+
+/// The live descriptor row `token` names, if its generation still matches.
+priv fn io_token_row(s: IoSlot, token: std.sys.Token) -> Option<u64> {
+    let slot = token.raw & 0xFFFF_FFFFu64;
+    if slot >= s.rows.len() { return .None }
+    let r = s.rows[slot];
+    if r.live && r.kind == WAIT_KIND_IO && (r.gen.to_u64() & 0x7FFF_FFFFu64) == (token.raw >> 32u64) { .Some(slot) } else { .None }
+}
+
+/// How one [[io_slot_poll]] call returned. Kept single-segment rather than `SlotPoll.End` because
+/// `priv` companions are visible only in their declaring file, and `wait_any.blood` names it
+/// without widening the public API.
+@derive(Copy)
+priv enum SlotPollEnd {
+    /// At least one non-wake descriptor event was reported.
+    Ready,
+    /// Returned with no descriptor events after a filtered [[std.sys.WAKE_TOKEN]], a
+    /// backend-suppressed event (such as a stale cancellation wake or concurrently closed socket),
+    /// an empty untimed return, or a custom wrapper that skipped [[std.sys.Poll.Live]].
+    Woken,
+    /// The kernel wait was cut short by a signal (`EINTR` / `WSAEINTR`).
+    Interrupted,
+    /// The calling task scope was cancelled before or during the wait.
+    Cancelled,
+    /// Returned empty from a non-system queue (`Poll.Test`, `SimPoll`, or a closed handle).
+    Simulated,
+    /// [[std.sys.Poll.Live]] finished cleanly with no events after one or more finite OS timeout
+    /// slices (or a Windows empty-set sleep) or completed bounded stalled-clock naps totaling the
+    /// carried nanoseconds, capped at [[std.sys.poll_timeout_ms]] per kernel slice and clamped to
+    /// a finite `timeout_ns`.
+    TimedOut(u64),
+}
+
+/// Result of [[io_slot_poll]]: non-wake descriptor event count and completion reason.
+@derive(Copy)
+priv struct SlotPoll {
+    priv events: u64,
+    priv end: SlotPollEnd,
+}
+
+/// One kernel wait of at most `bound` on the slot's queue, with the pool `parked` bit set around
+/// it, latching each reported descriptor's readiness on its row (`hit`). Exclude the slot's wake
+/// token from `events` (a late wake must not trigger the unrelated-descriptor backoff) while still
+/// reporting `SlotPollEnd.Woken` so callers do not mistake a filtered wake for a timeout.
+priv fn io_slot_poll(
+    mut s: IoSlot,
+    bound: Option<u64>,
+) -> SlotPoll needs { std.sys.Poll } fails { std.sys.IoError } {
+    let blocks = if bound is .Some(ns) { ns != 0u64 } else { true };
+    let page = if blocks { s.page } else { 0u64 };
+    let pslot = s.pslot;
+    io_slot_set_parked_on(page, pslot, true);
+    defer io_slot_set_parked_on(page, pslot, false);
+    wait_poll_clear_status(mut s.poller)
+    let n = std.sys.Poll.wait(mut s.poller, mut s.events, bound)?
+    let count = n
+    for k in 0..n {
+        if s.events[k].token == std.sys.WAKE_TOKEN {
+            count -= 1
+        } else if io_token_row(s, s.events[k].token) is .Some(slot) {
+            let r = s.rows[slot];
+            r.hit = true;
+            s.rows[slot] = r;
+        }
+    }
+    let end: SlotPollEnd = if count > 0 {
+        .Ready
+    } else if n > 0 {
+        .Woken
+    } else if s.poller.was_interrupted() {
+        .Interrupted
+    } else if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
+        .Cancelled
+    } else if !s.poller.is_system() {
+        .Simulated
+    } else if wait_poll_timed_out_ns(s.poller) is .Some(served_ns) {
+        .TimedOut(served_ns)
+    } else {
+        .Woken
+    }
+    SlotPoll { events: count, end }
+}
+
+/// Marks descriptor `fd` readable on the slot's [[std.sys.Poll.Test]] queue (`std.sync` tests only).
+priv fn io_slot_test_ready(mut s: IoSlot, fd: i32) fails { std.sys.IoError } { std.sys.test_poll_ready(mut s.poller, fd, std.sys.ReadySet.of(.Readable))? }
+
+priv fn io_slot_set_parked(s: IoSlot, on: bool) { io_slot_set_parked_on(s.page, s.pslot, on) }
+
+priv fn io_slot_set_parked_on(page: u64, pslot: u64, on: bool) {
+    if page != 0u64 { let _ = std.rt.pool_ioslot_set_parked_on(page, pslot, on); }
+}

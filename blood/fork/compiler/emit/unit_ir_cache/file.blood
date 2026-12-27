@@ -1,0 +1,843 @@
+/// Chunked-base and bounded delta-tail binary table framing, BLAKE3 verification, parallel
+/// decoding, loading, and locked append/atomic save I/O for `unit_ir_cache.blood`.
+namespace blood.emit;
+
+/// Binary file header magic (`"BLST"`), version byte (`EMIT_SCAN_FORMAT_VERSION`), and fixed
+/// header sizes.
+priv const EMIT_SCAN_MAGIC: [u8; 4] = [66u8, 76u8, 83u8, 84u8]
+priv const EMIT_SCAN_FORMAT_VERSION: u8 = 20
+priv const EMIT_SCAN_FILE_HEADER_LEN: u64 = 8u64
+priv const EMIT_SCAN_FRAME_HEADER_LEN: u64 = 41u64
+priv const EMIT_SCAN_FRAME_BASE: u8 = 1u8
+priv const EMIT_SCAN_FRAME_DELTA: u8 = 2u8
+/// Rows per base chunk in a full or compacted snapshot.
+priv const EMIT_SCAN_CHUNK_ROWS: u64 = 2048u64
+/// Maximum delta frames allowed after the base snapshot before compacting atomically.
+priv const EMIT_SCAN_MAX_DELTA_FRAMES: u64 = 64u64
+/// Maximum total frame headers scanned during a save pre-check; longer chains compact outright.
+priv const EMIT_SCAN_PROBE_MAX_FRAMES: u64 = 4096u64
+/// Minimum file bytes before parallel chunk verification/decode fans out across `PoolTasks`.
+priv const EMIT_SCAN_PAR_LOAD_MIN_BYTES: u64 = 131072u64
+/// Minimum packed wire bytes per `CachedUnitScan` row: `Hash` (4) + 8 `bool`s (8) + `UnitEdges`
+/// (`UnitId` 5 + `UnitStepBudget` 1 + `callees` 1 + `IndirectCallUse` 1 + `make_fn_targets` 1) +
+/// 3 `Option`s (3) + `wops` (1) + 2 `Vec`s (2) + `ScanInlineClass` (1) + `TargetReachScan`
+/// (`pruned_callees` 1 + `pruned_any` 1 + `c_syms` 1 + `export_name` 1 + `binds_objc` 1) = 33.
+priv const EMIT_SCAN_ROW_MIN_WIRE_BYTES: u64 = 33u64
+/// Absolute initial row reservation ceiling per decoded `EmitScanTable` frame: fits full
+/// `EMIT_SCAN_CHUNK_ROWS` base chunks and large delta frames in one allocation while bounding
+/// pre-validation memory on a malformed BLAKE3-matched frame (larger valid frames still grow).
+priv const EMIT_SCAN_ROWS_RESERVE_MAX: u64 = 65_536u64
+/// `@derive(bind.Pack)` recursive inline record cost for `EmitScanTable`: `1 + Vec (5) = 6`.
+priv const EMIT_SCAN_TABLE_RECORD_COST: u64 = 6u64
+
+@derive(Copy)
+priv struct ScanFrameSpan {
+    priv kind: u8
+    priv digest: blood.Hash
+    priv body_start: u64
+    priv body_end: u64
+}
+
+/// Verified snapshot identity for an open regular scan-table file: non-zero `std.sys.FileId`
+/// (from `std.sys.Stat.file_id`), exact length, and `modified`/`changed` nanosecond timestamps.
+/// `emit_scan_snapshot_id` returns `None` when `file_id()` is absent (all-zero inode/inode_hi),
+/// so two files lacking an identity can never match.
+@derive(Copy, Eq)
+priv struct ScanSnapshotId {
+    priv file_id: std.sys.FileId
+    priv len: u64
+    priv modified_ns: i64
+    priv changed_ns: i64
+}
+
+priv fn emit_scan_snapshot_id(meta: std.sys.Stat) -> Option<ScanSnapshotId> {
+    if !(meta.kind is std.sys.FileKind.File) { return Option.None }
+    let file_id = meta.file_id() ?? return Option.None
+    Option.Some(ScanSnapshotId {
+        file_id,
+        len: meta.len,
+        modified_ns: meta.modified.ns,
+        changed_ns: meta.changed.ns,
+    })
+}
+
+/// Snapshot identity for an open `CStat`, requiring a single link (`std.sys.stat_nlink(st) == 1`)
+/// so unlinked (`0`) and hard-linked (`> 1`) inodes are rejected at snapshot-check time.
+/// On Windows, `std.sys.win_fill_cstat_from_info` maps `nlink == 0` to `1`, so hard links
+/// (`> 1`) are rejected while unlinked/delete-pending handles still need a Windows-side check.
+priv fn emit_scan_cstat_snapshot_id(st: std.sys.CStat) -> Option<ScanSnapshotId> {
+    if std.sys.stat_nlink(st) != 1 { return .None }
+    emit_scan_snapshot_id(std.sys.stat_meta(st))
+}
+
+priv fn emit_scan_open_bounded(path: str, max_bytes: u64) -> Option<(std.os.Fd, std.sys.CStat, u64)> needs { std.os.Libc } {
+    let (fd, st, file_len) = emit_open_regular_file(path)?
+    if file_len < EMIT_SCAN_FILE_HEADER_LEN || file_len > max_bytes {
+        std.os.close_quiet(move fd)
+        return Option.None
+    }
+    Option.Some((move fd, st, file_len))
+}
+
+/// Read `file_len` bytes from `fd` (opened with initial stat `st0`) and re-`fstat` once.
+/// Returns `(Some(snapshot), raw)` only when both stats are single-link (`stat_nlink == 1`) and
+/// yield the same non-zero `ScanSnapshotId`; otherwise returns `(None, raw)` so callers can still
+/// decode rows while refusing to append against an unverified, hard-linked, unlinked, or
+/// concurrently modified snapshot.
+priv fn emit_scan_read_fd_stable(fd: std.os.Fd, st0: std.sys.CStat, file_len: u64) -> Option<(Option<ScanSnapshotId>, Vec<u8>)> needs { std.os.Libc } {
+    let raw = emit_scan_read_fd_exact(fd.raw, 0u64, file_len) ?? return Option.None
+    let snap0 = emit_scan_cstat_snapshot_id(st0)
+    let snap1: Option<ScanSnapshotId> = try { emit_scan_cstat_snapshot_id(fd.fstat()?) } catch {
+        std.os.Errno { .. } => .None
+    }
+    let stable: Option<ScanSnapshotId> = match (snap0, snap1) {
+        (Option.Some(a), Option.Some(b)) if a == b => Option.Some(a)
+        _ => Option.None
+    }
+    Option.Some((stable, raw))
+}
+
+priv struct ScanPackedFrame {
+    priv kind: u8
+    priv digest: blood.Hash
+    priv body: Vec<u8>
+}
+
+priv enum ScanDecoded {
+    BaseRows { rows: Vec<CachedUnitScan> }
+    DeltaRows { removed: Vec<blood.Hash>, added: Vec<CachedUnitScan> }
+    BaseKeys { keys: Vec<blood.Hash> }
+    DeltaKeys { removed: Vec<blood.Hash>, added: Vec<blood.Hash> }
+}
+
+/// Verified structural metadata for a complete, strictly clean `"BLST"` snapshot at
+/// `EMIT_SCAN_FORMAT_VERSION` on disk.
+@derive(Copy)
+priv struct ScanLoadedMeta {
+    priv snapshot: ScanSnapshotId
+    priv delta_frames: u64
+    priv base_live: u64
+    priv delta_ops: u64
+}
+
+/// Decoded scan-table rows plus `meta` when the entire on-disk file passed strict frame,
+/// BLAKE3, unpack, and key-index verification (eligible to append a delta without re-reading).
+priv struct ScanLoadedTable {
+    priv rows: Map<blood.Hash, CachedUnitScan>
+    priv meta: Option<ScanLoadedMeta> = Option.None
+}
+
+/// Per-unit hit bitmap and evicted keys captured while consuming a strictly verified
+/// `ScanLoadedTable`, so saving a partial miss skips re-reading and re-decoding the file.
+priv struct ScanPriorDiff {
+    priv meta: ScanLoadedMeta
+    priv was_hit: Vec<bool>
+    priv removed: Vec<blood.Hash>
+}
+
+priv struct ScanVerifiedState {
+    priv meta: ScanLoadedMeta
+    priv live: Set<blood.Hash>
+}
+
+@derive(Copy)
+priv enum ScanAppendResult { Ok, Busy, Stale, Err }
+
+@derive(Copy)
+priv enum ScanAppendStep { Saved, Stop, Stale, Full }
+
+/// The scan table K2 keeps beside its object receipts: one per leaf mode, since a release scan
+/// also records weights, call edges and leaf summaries that a test or dev scan does not.
+pub fn emit_scan_file_path(objs_dir: str, collect_leaves: bool) -> str {
+    if collect_leaves { "$objs_dir/scan-table.v20.release" } else { "$objs_dir/scan-table.v20" }
+}
+
+priv fn emit_scan_header_ok(bytes: [u8]) -> bool {
+    bytes.len >= EMIT_SCAN_FILE_HEADER_LEN
+        && bytes[0u64] == EMIT_SCAN_MAGIC[0u64]
+        && bytes[1u64] == EMIT_SCAN_MAGIC[1u64]
+        && bytes[2u64] == EMIT_SCAN_MAGIC[2u64]
+        && bytes[3u64] == EMIT_SCAN_MAGIC[3u64]
+        && bytes[4u64] == EMIT_SCAN_FORMAT_VERSION
+        && bytes[5u64] == 0u8
+        && bytes[6u64] == 0u8
+        && bytes[7u64] == 0u8
+}
+
+priv fn emit_scan_put_file_header(mut out: Vec<u8>) {
+    out.push(EMIT_SCAN_MAGIC[0u64])
+    out.push(EMIT_SCAN_MAGIC[1u64])
+    out.push(EMIT_SCAN_MAGIC[2u64])
+    out.push(EMIT_SCAN_MAGIC[3u64])
+    out.push(EMIT_SCAN_FORMAT_VERSION)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+}
+
+priv fn emit_scan_frame_digest(kind: u8, body: [u8], mut hasher: std.hash.Blake3) -> blood.Hash {
+    hasher.reset()
+    hasher.update([kind])
+    hasher.update(body)
+    blood.hash_from_bytes(hasher.finish())
+}
+
+priv fn emit_scan_parse_frame_header(hdr: [u8], at: u64) -> Option<(u8, u64, blood.Hash)> {
+    if at > hdr.len || hdr.len - at < EMIT_SCAN_FRAME_HEADER_LEN { return Option.None }
+    let kind = hdr[at]
+    if kind != EMIT_SCAN_FRAME_BASE && kind != EMIT_SCAN_FRAME_DELTA { return Option.None }
+    let body_len = std.bytes.load_u64_le(hdr, at + 1u64)
+    let digest = try { blood.codec.slice_hash_at_checked(hdr, at + 9u64)? } catch {
+        std.Malformed { .. } => return Option.None
+    }
+    Option.Some((kind, body_len, digest))
+}
+
+priv fn emit_scan_parse_frames(bytes: [u8]) -> (Vec<ScanFrameSpan>, u64, u64, bool) {
+    let spans: Vec<ScanFrameSpan> = []
+    if !emit_scan_header_ok(bytes) { return (spans, 0u64, 0u64, false) }
+    let total = bytes.len
+    let off = EMIT_SCAN_FILE_HEADER_LEN
+    let base_frames: u64 = 0u64
+    let delta_frames: u64 = 0u64
+    while off < total {
+        let Option.Some((kind, body_len, digest)) = emit_scan_parse_frame_header(bytes, off) else { break }
+        if (kind == EMIT_SCAN_FRAME_BASE && delta_frames > 0u64) || (kind == EMIT_SCAN_FRAME_DELTA && base_frames == 0u64) { break }
+        let body_start = off + EMIT_SCAN_FRAME_HEADER_LEN
+        if body_len > total - body_start { break }
+        if kind == EMIT_SCAN_FRAME_BASE { base_frames = base_frames + 1u64 } else { delta_frames = delta_frames + 1u64 }
+        let body_end = body_start + body_len
+        spans.push(ScanFrameSpan { kind, digest, body_start, body_end })
+        off = body_end
+    }
+    (spans, base_frames, delta_frames, off == total && base_frames > 0u64)
+}
+
+priv fn emit_scan_read_fd_exact(raw_fd: i32, off: u64, len: u64) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if len == 0u64 { return Option.Some([]) }
+    let b = std.bytes.Bytes.with_capacity(len)
+    if !tool_read_at_exact(raw_fd, off, len, mut b) { return Option.None }
+    Option.Some(Vec<u8> { items: std.bytes.Bytes.into_buf(move b) })
+}
+
+priv fn emit_scan_read_hashes(body: [u8], at: u64, count: u64) -> Option<Vec<blood.Hash>> {
+    if at > body.len || count > (body.len - at) / 32u64 { return Option.None }
+    let out: Vec<blood.Hash> = Vec.with_capacity(count)
+    for i in 0..count {
+        let h = try { blood.codec.slice_hash_at_checked(body, at + i * 32u64)? } catch {
+            std.Malformed { .. } => return Option.None
+        }
+        out.push(h)
+    }
+    Option.Some(out)
+}
+
+priv fn emit_scan_keys_match_rows(body: [u8], at: u64, rows: Vec<CachedUnitScan>) -> bool {
+    let n = rows.len()
+    if at > body.len || n > (body.len - at) / 32u64 { return false }
+    for i in 0..n {
+        let h = try { blood.codec.slice_hash_at_checked(body, at + i * 32u64)? } catch {
+            std.Malformed { .. } => return false
+        }
+        if !h.eq(rows[i].key) { return false }
+    }
+    true
+}
+
+/// Unpack an `EmitScanTable` payload while pre-sizing `rows` past `bind`'s 64 KiB `reserve_hint`
+/// cap (and `rem / size_of` underestimate), preserving `enter_record` cost, `open_vec_buf` depth
+/// and word-scaled budget, `charge_empty_item`, and `bind.finished`. When `expected` is `Some(n)`,
+/// a mismatched leading count fails before reserving `cap` slots.
+priv fn emit_scan_table_unpack(payload: [u8], mut r: bind.Reader, expected: Option<u64>) -> Vec<CachedUnitScan> fails { std.Malformed } {
+    bind.enter_record(mut r, EMIT_SCAN_TABLE_RECORD_COST)?
+    defer bind.leave(mut r)
+    let out = blood.codec.unpack_vec_presized<CachedUnitScan>(payload, mut r, EMIT_SCAN_ROW_MIN_WIRE_BYTES, EMIT_SCAN_ROWS_RESERVE_MAX, expected)?
+    bind.finished(payload, r)?
+    out
+}
+
+priv fn emit_scan_unpack_table(payload: [u8], expected_count: u64) -> Option<Vec<CachedUnitScan>> {
+    let r = (try { bind.reader_with_limit(payload, blood.codec.DERIVED_FRAME_MAX)? }).ok() ?? return Option.None
+    (try { emit_scan_table_unpack(payload, mut r, Option.Some(expected_count))? }).ok()
+}
+
+priv fn emit_scan_row_keys(rows: Vec<CachedUnitScan>) -> Vec<blood.Hash> {
+    let keys: Vec<blood.Hash> = Vec.with_capacity(rows.len())
+    for r in rows { keys.push(r.key) }
+    keys
+}
+
+priv fn emit_scan_decode_frame(raw: Vec<u8>, span: ScanFrameSpan, keys_only: bool, mut hasher: std.hash.Blake3) -> Option<ScanDecoded> {
+    let bytes = raw.view_of()
+    let body: [u8] = bytes[span.body_start..span.body_end]
+    if !emit_scan_frame_digest(span.kind, body, mut hasher).eq(span.digest) { return Option.None }
+    if span.kind == EMIT_SCAN_FRAME_BASE {
+        if body.len < 8u64 { return Option.None }
+        let count = std.bytes.load_u64_le(body, 0u64)
+        if count > (body.len - 8u64) / 32u64 { return Option.None }
+        let rows_off = 8u64 + count * 32u64
+        let rows = emit_scan_unpack_table(body[rows_off..body.len], count) ?? return Option.None
+        if !emit_scan_keys_match_rows(body, 8u64, rows) { return Option.None }
+        if keys_only {
+            Option.Some(ScanDecoded.BaseKeys { keys: emit_scan_row_keys(rows) })
+        } else {
+            Option.Some(ScanDecoded.BaseRows { rows })
+        }
+    } else if span.kind == EMIT_SCAN_FRAME_DELTA {
+        if body.len < 8u64 { return Option.None }
+        let rem_count = std.bytes.load_u64_le(body, 0u64)
+        let removed = emit_scan_read_hashes(body, 8u64, rem_count) ?? return Option.None
+        let add_off = 8u64 + rem_count * 32u64
+        if body.len - add_off < 8u64 { return Option.None }
+        let add_count = std.bytes.load_u64_le(body, add_off)
+        if (rem_count == 0u64 && add_count == 0u64) || add_count > (body.len - add_off - 8u64) / 32u64 { return Option.None }
+        let keys_off = add_off + 8u64
+        let rows_off = keys_off + add_count * 32u64
+        let rows = emit_scan_unpack_table(body[rows_off..body.len], add_count) ?? return Option.None
+        if !emit_scan_keys_match_rows(body, keys_off, rows) { return Option.None }
+        if keys_only {
+            Option.Some(ScanDecoded.DeltaKeys { removed, added: emit_scan_row_keys(rows) })
+        } else {
+            Option.Some(ScanDecoded.DeltaRows { removed, added: rows })
+        }
+    } else {
+        Option.None
+    }
+}
+
+priv fn emit_scan_decode_batch(
+    raw: Vec<u8>,
+    spans: Vec<ScanFrameSpan>,
+    order: Vec<u64>,
+    batch: ChunkSpan,
+    keys_only: bool,
+) -> Vec<(u64, Option<ScanDecoded>)> {
+    let lo = batch.start.to_u64()
+    let hi = batch.end.to_u64()
+    let out: Vec<(u64, Option<ScanDecoded>)> = Vec.with_capacity(hi - lo)
+    let hasher = std.hash.Blake3.derive_key(EMIT_SCAN_FILE_DOMAIN)
+    for pos in lo..hi {
+        let idx = order[pos]
+        out.push((idx, emit_scan_decode_frame(raw, spans[idx], keys_only, mut hasher)))
+    }
+    out
+}
+
+priv fn emit_scan_decode_frames(
+    raw: Vec<u8>,
+    spans: Vec<ScanFrameSpan>,
+    file_len: u64,
+    workers: u64,
+    keys_only: bool,
+) -> Vec<Option<ScanDecoded>> {
+    let nf = spans.len()
+    let decoded: Vec<Option<ScanDecoded>> = Vec.filled<Option<ScanDecoded>>(nf, Option.None)
+    if nf >= 2u64 && workers > 1u64 && file_len >= EMIT_SCAN_PAR_LOAD_MIN_BYTES {
+        let width = if nf < workers { nf } else { workers }
+        let weights: Vec<u64> = [(s.body_end - s.body_start) + 256u64 for s in spans]
+        let (order, batches) = partition_weighted(weights, width)
+        let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_map(batches.view_of(), |batch: ChunkSpan| -> Vec<(u64, Option<ScanDecoded>)> {
+                emit_scan_decode_batch(raw, spans, order, batch, keys_only)
+            })
+        }
+        for part in move parts {
+            for pair in move part {
+                let (idx, frame_opt) = move pair
+                decoded[idx] = frame_opt
+            }
+        }
+    } else {
+        let hasher = std.hash.Blake3.derive_key(EMIT_SCAN_FILE_DOMAIN)
+        for i in 0..nf {
+            let got = emit_scan_decode_frame(raw, spans[i], keys_only, mut hasher)
+            if got is Option.None { break }
+            decoded[i] = got
+        }
+    }
+    decoded
+}
+
+priv fn emit_scan_valid_prefix(frames: Vec<Option<ScanDecoded>>) -> (u64, u64) {
+    let valid: u64 = 0u64
+    let cap: u64 = 0u64
+    for i in 0..frames.len() {
+        match frames[i] {
+            Option.Some(fr) => {
+                valid = valid + 1u64
+                let add_len = match fr {
+                    ScanDecoded.BaseRows { rows } => rows.len()
+                    ScanDecoded.DeltaRows { added, .. } => added.len()
+                    ScanDecoded.BaseKeys { keys } => keys.len()
+                    ScanDecoded.DeltaKeys { added, .. } => added.len()
+                }
+                cap = sat_add_u64(cap, add_len)
+            }
+            Option.None => break
+        }
+    }
+    (valid, cap)
+}
+
+priv fn emit_scan_decode_prefix(raw: Vec<u8>, workers: u64, keys_only: bool, strict: bool) -> Option<(Vec<Option<ScanDecoded>>, u64, u64, bool)> {
+    let (spans, base_frames, delta_frames, tail_clean) = emit_scan_parse_frames(raw.view_of())
+    let nf = spans.len()
+    if nf == 0u64 || base_frames == 0u64 || (strict && (!tail_clean || delta_frames >= EMIT_SCAN_MAX_DELTA_FRAMES)) { return Option.None }
+    let decoded = emit_scan_decode_frames(raw, spans, raw.len(), workers, keys_only)
+    let (valid_frames, cap) = emit_scan_valid_prefix(decoded)
+    if valid_frames == 0u64 || (strict && valid_frames != nf) { return Option.None }
+    let strict_ok = tail_clean && valid_frames == nf && delta_frames < EMIT_SCAN_MAX_DELTA_FRAMES && nf <= EMIT_SCAN_PROBE_MAX_FRAMES
+    decoded.truncate(valid_frames)
+    decoded.reverse()
+    Option.Some((decoded, cap, delta_frames, strict_ok))
+}
+
+priv fn emit_scan_insert_rows(mut dst: Map<blood.Hash, CachedUnitScan>, move rows: Vec<CachedUnitScan>) {
+    let n = rows.len()
+    for _ in 0..n {
+        let r = rows.pop() ?? break
+        dst.insert(r.key, r)
+    }
+}
+
+priv fn emit_scan_read_file_exact(path: str, max_bytes: u64) -> Option<(Option<ScanSnapshotId>, Vec<u8>)> needs { std.os.Libc } {
+    let (fd, st0, file_len) = emit_scan_open_bounded(path, max_bytes)?
+    defer { std.os.close_quiet(move fd) }
+    emit_scan_read_fd_stable(fd, st0, file_len)
+}
+
+/// Load the framed table at `path` and retain `ScanLoadedMeta` when the entire file passed strict
+/// framing, BLAKE3, unpack, and key-index verification and has a stable, single-link, non-zero
+/// snapshot identity. A subsequent partial-miss save can append directly under `flock` after
+/// matching `ScanSnapshotId`, falling back to full inspection on concurrent modification,
+/// hard-linked or unlinked inodes, or absent file IDs.
+/// Never writes to disk.
+priv fn emit_scan_file_load_verified(path: str) -> ScanLoadedTable needs { std.os.Libc } {
+    let empty = ScanLoadedTable { rows: Map.new<blood.Hash, CachedUnitScan>(), meta: Option.None }
+    let (snap_opt, raw) = emit_scan_read_file_exact(path, EMIT_SCAN_FILE_MAX_BYTES) ?? return empty
+    let (decoded, cap_rows, delta_frames, decoded_strict) = emit_scan_decode_prefix(raw, emit_width(), false, false) ?? return empty
+    if cap_rows == 0u64 { return empty }
+    let sized = Map.with_capacity<blood.Hash, CachedUnitScan>(cap_rows)
+    let base_live: u64 = 0u64
+    let in_deltas = false
+    let delta_ops: u64 = 0u64
+    loop {
+        let Option.Some(fr) = decoded.pop() ?? Option.None else { break }
+        match fr {
+            ScanDecoded.BaseRows { rows: rs } => emit_scan_insert_rows(mut sized, move rs)
+            ScanDecoded.DeltaRows { removed, added } => {
+                if !in_deltas {
+                    base_live = sized.len()
+                    in_deltas = true
+                }
+                delta_ops = sat_add_u64(delta_ops, sat_add_u64(removed.len(), added.len()))
+                for k in removed { let _ = sized.remove(k) }
+                emit_scan_insert_rows(mut sized, move added)
+            }
+            _ => ()
+        }
+    }
+    if !in_deltas { base_live = sized.len() }
+    let meta: Option<ScanLoadedMeta> = match snap_opt {
+        Option.Some(snapshot) if decoded_strict => Option.Some(ScanLoadedMeta { snapshot, delta_frames, base_live, delta_ops })
+        _ => Option.None
+    }
+    ScanLoadedTable { rows: sized, meta }
+}
+
+/// Every row of the framed table at `path`, keyed by its scan key; empty when the file is missing,
+/// oversized, a symlink, lacks the `"BLST"` `EMIT_SCAN_FORMAT_VERSION` header, or its first frame
+/// is truncated or fails its digest (one cold scan, never a wrong row). Trailing truncated or
+/// corrupt frames are ignored while keeping the verified prefix intact. Never writes to disk.
+priv fn emit_scan_file_load(path: str) -> Map<blood.Hash, CachedUnitScan> needs { std.os.Libc } {
+    emit_scan_file_load_verified(path).rows
+}
+
+/// Append the LE `u64` row count, fixed-width 32-byte row keys, and `bind.Pack`-encoded
+/// `EmitScanTable` payload (`count` prefix followed by each indexed row packed in place,
+/// matching `unpack_bytes<EmitScanTable>` without cloning rows into a temporary `EmitScanTable`).
+priv fn emit_scan_pack_table_rows(mut body: Vec<u8>, rows: Vec<CachedUnitScan>, indices: [u64]) {
+    let count = indices.len
+    blood.codec.put_le(mut body, count, 8u64)
+    for idx in indices { blood.codec.put_hash(mut body, rows[idx].key) }
+    bind.Pack.pack(count, mut body.items)
+    for idx in indices { bind.Pack.pack(rows[idx], mut body.items) }
+}
+
+priv fn emit_scan_seal_frame(kind: u8, move body: Vec<u8>) -> ScanPackedFrame {
+    let hasher = std.hash.Blake3.derive_key(EMIT_SCAN_FILE_DOMAIN)
+    let digest = emit_scan_frame_digest(kind, body.view_of(), mut hasher)
+    ScanPackedFrame { kind, digest, body }
+}
+
+priv fn emit_scan_pack_base_range(rows: Vec<CachedUnitScan>, unique_idx: Vec<u64>, lo: u64, hi: u64) -> ScanPackedFrame {
+    let count = hi - lo
+    let cap = if count > 4_194_304u64 { 0u64 } else { 16u64 + count * 160u64 }
+    let body: Vec<u8> = Vec.with_capacity_u8(cap)
+    emit_scan_pack_table_rows(mut body, rows, unique_idx.view_of()[lo..hi])
+    emit_scan_seal_frame(EMIT_SCAN_FRAME_BASE, move body)
+}
+
+priv fn emit_scan_pack_delta(rows: Vec<CachedUnitScan>, added_idx: Vec<u64>, removed: Vec<blood.Hash>) -> ScanPackedFrame {
+    let rc = removed.len()
+    let ac = added_idx.len()
+    let cap = 24u64 + sat_add_u64(rc * 32u64, if ac > 4_194_304u64 { 0u64 } else { ac * 160u64 })
+    let body: Vec<u8> = Vec.with_capacity_u8(cap)
+    blood.codec.put_le(mut body, rc, 8u64)
+    for k in removed { blood.codec.put_hash(mut body, k) }
+    emit_scan_pack_table_rows(mut body, rows, added_idx.view_of())
+    emit_scan_seal_frame(EMIT_SCAN_FRAME_DELTA, move body)
+}
+
+priv fn emit_scan_append_encoded_frame(mut out: Vec<u8>, fr: ScanPackedFrame) {
+    out.push(fr.kind)
+    blood.codec.put_le(mut out, fr.body.len(), 8u64)
+    blood.codec.put_hash(mut out, fr.digest)
+    out.push_bytes(fr.body.view_of())
+}
+
+/// Read `path` only when its frame headers show a clean, bounded delta tail whose existing size
+/// stays within `max_bytes`; returns `None` if the file is missing, invalid, truncated,
+/// hard-linked, or unlinked, lacks a stable snapshot identity, has reached
+/// `EMIT_SCAN_MAX_DELTA_FRAMES`, or has an incoming key count `incoming_len` that clearly exceeds
+/// the delta budget relative to the base snapshot.
+priv fn emit_scan_read_candidate(path: str, incoming_len: u64, max_bytes: u64) -> Option<(ScanSnapshotId, Vec<u8>)> needs { std.os.Libc } {
+    let (fd, st0, file_len) = emit_scan_open_bounded(path, max_bytes)?
+    let raw_fd: i32 = fd.raw
+    defer { std.os.close_quiet(move fd) }
+    if emit_scan_cstat_snapshot_id(st0) is .None { return .None }
+    // Reuse one scratch buffer across the header probe; every valid frame needs `body_len >= 8`,
+    // so the 41-byte header and its leading 8-byte count read together in one `read_at`.
+    let probe_hdr_len = EMIT_SCAN_FRAME_HEADER_LEN + 8u64
+    let scratch = std.bytes.Bytes.with_capacity(probe_hdr_len)
+    if !tool_read_at_exact(raw_fd, 0u64, EMIT_SCAN_FILE_HEADER_LEN, mut scratch) { return Option.None }
+    if !emit_scan_header_ok(scratch.view_of()) { return Option.None }
+    let off = EMIT_SCAN_FILE_HEADER_LEN
+    let base_frames: u64 = 0u64
+    let delta_frames: u64 = 0u64
+    let est_base_rows: u64 = 0u64
+    let est_rem: u64 = 0u64
+    let est_add: u64 = 0u64
+    while off < file_len {
+        if base_frames + delta_frames >= EMIT_SCAN_PROBE_MAX_FRAMES { return Option.None }
+        if file_len - off < probe_hdr_len { return Option.None }
+        if !tool_read_at_exact(raw_fd, off, probe_hdr_len, mut scratch) { return Option.None }
+        let hdr = scratch.view_of()
+        let Option.Some((kind, body_len, _)) = emit_scan_parse_frame_header(hdr, 0u64) else { return Option.None }
+        let body_start = off + EMIT_SCAN_FRAME_HEADER_LEN
+        if body_len < 8u64 || body_len > file_len - body_start { return Option.None }
+        let c0 = std.bytes.load_u64_le(hdr, EMIT_SCAN_FRAME_HEADER_LEN)
+        if kind == EMIT_SCAN_FRAME_BASE {
+            if delta_frames > 0u64 || c0 > (body_len - 8u64) / 32u64 { return Option.None }
+            base_frames = base_frames + 1u64
+            est_base_rows = sat_add_u64(est_base_rows, c0)
+        } else {
+            if base_frames == 0u64 || delta_frames >= EMIT_SCAN_MAX_DELTA_FRAMES || c0 > (body_len - 8u64) / 32u64 {
+                return Option.None
+            }
+            let add_off = body_start + 8u64 + c0 * 32u64
+            if body_len - (8u64 + c0 * 32u64) < 8u64 { return Option.None }
+            if !tool_read_at_exact(raw_fd, add_off, 8u64, mut scratch) { return Option.None }
+            let c1 = std.bytes.load_u64_le(scratch.view_of(), 0u64)
+            if (c0 == 0u64 && c1 == 0u64) || c1 > (body_len - (16u64 + c0 * 32u64)) / 32u64 { return Option.None }
+            delta_frames = delta_frames + 1u64
+            est_rem = sat_add_u64(est_rem, c0)
+            est_add = sat_add_u64(est_add, c1)
+        }
+        off = body_start + body_len
+    }
+    if base_frames == 0u64 || off != file_len || delta_frames >= EMIT_SCAN_MAX_DELTA_FRAMES { return Option.None }
+    let est_delta_ops = sat_add_u64(est_rem, est_add)
+    if est_delta_ops > est_base_rows / 2u64 { return Option.None }
+    let est_live = if est_rem <= est_base_rows { sat_add_u64(est_base_rows - est_rem, est_add) } else { 0u64 }
+    let size_diff = if incoming_len >= est_live { incoming_len - est_live } else { est_live - incoming_len }
+    if size_diff > est_base_rows / 4u64 || sat_add_u64(est_delta_ops, size_diff) > est_base_rows / 2u64 {
+        return Option.None
+    }
+    let (snap_opt, raw) = emit_scan_read_fd_stable(fd, st0, file_len)?
+    let snapshot = snap_opt ?? return Option.None
+    Option.Some((snapshot, raw))
+}
+
+/// Cryptographically verify EVERY frame body in the candidate file (no size skip and no skipped
+/// intermediate frames) with the exact same `emit_scan_decode_frame` unpack and key-index check as
+/// `emit_scan_file_load`, then rebuild its exact deduplicated live key set. Returns `None` if any
+/// frame fails framing, BLAKE3 verification, unpack, or key-index parity.
+priv fn emit_scan_inspect_verified(path: str, incoming_len: u64, max_bytes: u64, workers: u64) -> Option<ScanVerifiedState> needs { std.os.Libc } {
+    let (snapshot, raw) = emit_scan_read_candidate(path, incoming_len, max_bytes) ?? return Option.None
+    // Every single frame must pass before appending or skipping a rewrite.
+    let (verified, cap, delta_frames, _) = emit_scan_decode_prefix(raw, workers, true, true) ?? return Option.None
+    let live = Set.with_capacity<blood.Hash>(cap)
+    let base_live: u64 = 0u64
+    let in_deltas = false
+    let delta_ops: u64 = 0u64
+    while verified.len() > 0u64 {
+        let Option.Some(fk) = verified.pop() ?? Option.None else { return Option.None }
+        match fk {
+            ScanDecoded.BaseKeys { keys } => {
+                for k in keys { let _ = live.insert(k) }
+            }
+            ScanDecoded.DeltaKeys { removed, added } => {
+                if !in_deltas {
+                    base_live = live.len()
+                    in_deltas = true
+                }
+                delta_ops = sat_add_u64(delta_ops, sat_add_u64(removed.len(), added.len()))
+                for k in removed { let _ = live.remove(k) }
+                for k in added { let _ = live.insert(k) }
+            }
+            _ => ()
+        }
+    }
+    if !in_deltas { base_live = live.len() }
+    Option.Some {
+        value: ScanVerifiedState {
+            meta: ScanLoadedMeta { snapshot, delta_frames, base_live, delta_ops },
+            live,
+        },
+    }
+}
+
+priv fn emit_scan_file_same_snapshot(path: str, expected: ScanSnapshotId) -> bool needs { std.os.Libc } {
+    match emit_open_regular_file(path) {
+        Option.Some { value: (fd, st, _) } => {
+            let ok = emit_scan_cstat_snapshot_id(st) == .Some(expected)
+            std.os.close_quiet(move fd)
+            ok
+        }
+        Option.None => false
+    }
+}
+
+priv fn emit_scan_file_append(path: str, expected: ScanSnapshotId, frame: [u8]) -> ScanAppendResult needs { std.os.Libc } {
+    let flags: i32 = std.os.O_WRONLY | std.os.O_APPEND | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd: std.os.Fd = try { std.os.open(path, flags, 0u32)? } catch {
+        std.os.Errno { .. } => return ScanAppendResult.Stale
+    }
+    defer { std.os.close_quiet(move fd) }
+    let lock_err: i32 = try {
+        std.os.flock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        0
+    } catch {
+        std.os.Errno { code } => code
+    }
+    if lock_err == std.os.EAGAIN { return ScanAppendResult.Busy }
+    if lock_err != 0 { return ScanAppendResult.Stale }
+    let st: std.sys.CStat = try { fd.fstat()? } catch {
+        std.os.Errno { .. } => return ScanAppendResult.Err
+    }
+    // Reject at snapshot-check time unless flock landed on the exact single-link regular file
+    // snapshot (guards against a prior append, replace/unlink, hard link, or metadata/timestamp
+    // change; advisory flock cannot block link/unlink racing between fstat and write_all).
+    if emit_scan_cstat_snapshot_id(st) != .Some(expected) { return .Stale }
+    try {
+        std.os.write_all(fd, frame)?
+        ScanAppendResult.Ok
+    } catch {
+        std.os.Errno { .. } => {
+            let _ = try std.os.ftruncate(mut fd, expected.len)
+            ScanAppendResult.Err
+        }
+    }
+}
+
+priv fn emit_scan_file_write_full(path: str, rows: Vec<CachedUnitScan>, unique_idx: Vec<u64>, workers: u64, max_bytes: u64) -> bool needs { std.os.Libc } {
+    let n = unique_idx.len()
+    let chunks: Vec<ScanPackedFrame> = if n <= EMIT_SCAN_CHUNK_ROWS {
+        [emit_scan_pack_base_range(rows, unique_idx, 0u64, n)]
+    } else {
+        let n_chunks = (n + EMIT_SCAN_CHUNK_ROWS - 1u64) / EMIT_SCAN_CHUNK_ROWS
+        let ranges: Vec<(u64, u64)> = Vec.with_capacity(n_chunks)
+        let start: u64 = 0u64
+        while start < n {
+            let end = if n - start > EMIT_SCAN_CHUNK_ROWS { start + EMIT_SCAN_CHUNK_ROWS } else { n }
+            ranges.push((start, end))
+            start = end
+        }
+        if workers <= 1u64 || ranges.len() <= 1u64 {
+            let out: Vec<ScanPackedFrame> = Vec.with_capacity(ranges.len())
+            for rg in ranges { out.push(emit_scan_pack_base_range(rows, unique_idx, rg.0, rg.1)) }
+            out
+        } else {
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_map(ranges.view_of(), |rg: (u64, u64)| -> ScanPackedFrame {
+                    emit_scan_pack_base_range(rows, unique_idx, rg.0, rg.1)
+                })
+            }
+        }
+    }
+    if max_bytes < EMIT_SCAN_FILE_HEADER_LEN { return false }
+    let total = EMIT_SCAN_FILE_HEADER_LEN
+    for i in 0..chunks.len() {
+        let blen = chunks[i].body.len()
+        if EMIT_SCAN_FRAME_HEADER_LEN > max_bytes - total { return false }
+        total = total + EMIT_SCAN_FRAME_HEADER_LEN
+        if blen > max_bytes - total { return false }
+        total = total + blen
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(total)
+    emit_scan_put_file_header(mut out)
+    for ch in move chunks { emit_scan_append_encoded_frame(mut out, ch) }
+    try {
+        std.os.replace_file(path, out.view_of(), std.os.Durability.RenameOnly)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+/// Attempt to satisfy a save against verified snapshot `meta` without rewriting the base frames:
+/// returns `Saved` on a verified unchanged single-link snapshot or locked delta append, `Stop` on
+/// `Busy` or write error, `Stale` when the on-disk `ScanSnapshotId` changed or the inode is not
+/// single-link, and `Full` when the delta frame, operation, or `max_bytes` budget requires
+/// compaction.
+priv fn emit_scan_try_append_delta(
+    path: str,
+    rows: Vec<CachedUnitScan>,
+    meta: ScanLoadedMeta,
+    added_idx: Vec<u64>,
+    removed: Vec<blood.Hash>,
+    max_bytes: u64,
+) -> ScanAppendStep needs { std.os.Libc } {
+    let step_ops = sat_add_u64(added_idx.len(), removed.len())
+    if step_ops == 0u64 {
+        return if emit_scan_file_same_snapshot(path, meta.snapshot) {
+            ScanAppendStep.Saved
+        } else {
+            ScanAppendStep.Stale
+        }
+    }
+    if meta.delta_frames < EMIT_SCAN_MAX_DELTA_FRAMES
+        && step_ops <= meta.base_live / 4u64
+        && sat_add_u64(meta.delta_ops, step_ops) <= meta.base_live / 2u64
+    {
+        let fr = emit_scan_pack_delta(rows, added_idx, removed)
+        let frame_len = sat_add_u64(EMIT_SCAN_FRAME_HEADER_LEN, fr.body.len())
+        if frame_len <= max_bytes && meta.snapshot.len <= max_bytes - frame_len {
+            let encoded: Vec<u8> = Vec.with_capacity_u8(frame_len)
+            emit_scan_append_encoded_frame(mut encoded, fr)
+            return match emit_scan_file_append(path, meta.snapshot, encoded.view_of()) {
+                ScanAppendResult.Ok => ScanAppendStep.Saved
+                ScanAppendResult.Busy | ScanAppendResult.Err => ScanAppendStep.Stop
+                ScanAppendResult.Stale => ScanAppendStep.Stale
+            }
+        }
+    }
+    ScanAppendStep.Full
+}
+
+priv const EMIT_SCAN_SMALL_MISS_SCAN_MAX: u64 = 8u64
+
+priv fn emit_scan_dedupe_rows(rows: Vec<CachedUnitScan>) -> (Set<blood.Hash>, Vec<u64>) {
+    let raw_n = rows.len()
+    let seen = Set.with_capacity<blood.Hash>(raw_n)
+    let unique_idx: Vec<u64> = Vec.with_capacity(raw_n)
+    for i in 0..raw_n {
+        if seen.insert(rows[i].key) { unique_idx.push(i) }
+    }
+    (seen, unique_idx)
+}
+
+/// Indices of missed rows (`!was_hit[i]`) whose key has no earlier occurrence anywhere in `rows`
+/// (including hits), without allocating a full-table `Set<Hash>` when at most
+/// `EMIT_SCAN_SMALL_MISS_SCAN_MAX` rows missed; returns `None` above that cap so the caller uses
+/// `emit_scan_dedupe_rows`.
+priv fn emit_scan_prior_added_small(rows: Vec<CachedUnitScan>, was_hit: Vec<bool>) -> Option<Vec<u64>> {
+    let n = rows.len()
+    let raw_miss: Vec<u64> = []
+    for i in 0..n {
+        if !was_hit[i] {
+            if raw_miss.len() >= EMIT_SCAN_SMALL_MISS_SCAN_MAX { return Option.None }
+            raw_miss.push(i)
+        }
+    }
+    let m = raw_miss.len()
+    if m == 0u64 { return Option.Some([]) }
+    let dup: Vec<bool> = Vec.filled(m, false)
+    let remaining = m
+    let max_i = raw_miss[m - 1u64]
+    for j in 0..max_i {
+        let k = rows[j].key
+        for r in 0..m {
+            if !dup[r] && j < raw_miss[r] && k.eq(rows[raw_miss[r]].key) {
+                dup[r] = true
+                remaining -= 1u64
+                if remaining == 0u64 { return Option.Some([]) }
+            }
+        }
+    }
+    let added: Vec<u64> = Vec.with_capacity(remaining)
+    for r in 0..m {
+        if !dup[r] { added.push(raw_miss[r]) }
+    }
+    Option.Some(added)
+}
+
+/// Replace the logical table at `path` with borrowed `rows` (deduplicated first-wins by
+/// content-addressed `CachedUnitScan.key`), so the caller keeps `rows` after the write. When `path`
+/// already holds a single-link, cryptographically verified `"BLST"` table at
+/// `EMIT_SCAN_FORMAT_VERSION` within the delta bounds (`delta_frames < 64`,
+/// `step_ops <= base_live / 4`, and cumulative `delta_ops <= base_live / 2`), writes nothing if the
+/// live key set is unchanged or appends only a framed delta under non-blocking `flock` (retaining
+/// already-verified on-disk rows for matching keys without re-packing them); a hard-linked or
+/// unlinked table is rewritten via atomic rename instead. When `prior` is supplied from
+/// `emit_scan_file_load_verified`, it is trusted only after a `ScanSnapshotId` match (under `flock`
+/// for appends); otherwise the file is inspected in full before deciding to append or rewrite via
+/// one atomic rename. A failed write (or a snapshot exceeding `max_bytes`) leaves the previous
+/// table (or none) untouched: the table is disposable evidence.
+priv fn emit_scan_file_save_rows_with(path: str, rows: Vec<CachedUnitScan>, max_bytes: u64, move prior: Option<ScanPriorDiff>) -> bool needs { std.os.Libc } {
+    let raw_n = rows.len()
+    let need_inspect = true
+    let deduped: Option<(Set<blood.Hash>, Vec<u64>)> = Option.None
+    if move prior is Option.Some(pd) && pd.meta.snapshot.len <= max_bytes && pd.was_hit.len() == raw_n {
+        let added_idx: Vec<u64> = match emit_scan_prior_added_small(rows, pd.was_hit) {
+            Option.Some(small) => small
+            Option.None => {
+                let (s, u) = emit_scan_dedupe_rows(rows)
+                let out: Vec<u64> = []
+                for idx in u {
+                    if !pd.was_hit[idx] { out.push(idx) }
+                }
+                deduped = Option.Some((s, u))
+                out
+            }
+        }
+        match emit_scan_try_append_delta(path, rows, pd.meta, added_idx, pd.removed, max_bytes) {
+            ScanAppendStep.Saved => return true
+            ScanAppendStep.Stop => return false
+            ScanAppendStep.Stale => ()
+            ScanAppendStep.Full => {
+                if emit_scan_file_same_snapshot(path, pd.meta.snapshot) {
+                    need_inspect = false
+                }
+            }
+        }
+    }
+    let (seen, unique_idx) = match move deduped {
+        Option.Some(pair) => pair
+        Option.None => emit_scan_dedupe_rows(rows)
+    }
+    let n = unique_idx.len()
+    let workers = emit_width()
+    if need_inspect && emit_scan_inspect_verified(path, n, max_bytes, workers) is Option.Some(cur) {
+        let added_idx: Vec<u64> = []
+        for idx in unique_idx {
+            if !cur.live.contains(rows[idx].key) { added_idx.push(idx) }
+        }
+        let removed: Vec<blood.Hash> = []
+        for k in cur.live.items_view() {
+            if !seen.contains(k) { removed.push(k) }
+        }
+        match emit_scan_try_append_delta(path, rows, cur.meta, added_idx, removed, max_bytes) {
+            ScanAppendStep.Saved => return true
+            ScanAppendStep.Stop => return false
+            ScanAppendStep.Stale | ScanAppendStep.Full => ()
+        }
+    }
+    seen = Set.new<blood.Hash>()
+    emit_scan_file_write_full(path, rows, unique_idx, workers, max_bytes)
+}
+
+priv fn emit_scan_file_save_rows(path: str, rows: Vec<CachedUnitScan>, max_bytes: u64) -> bool needs { std.os.Libc } {
+    emit_scan_file_save_rows_with(path, rows, max_bytes, Option.None)
+}

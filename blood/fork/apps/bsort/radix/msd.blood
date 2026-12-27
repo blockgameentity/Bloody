@@ -1,0 +1,803 @@
+/// Bucket distribution, small-slice sorting, MSD radix recursion, in-place partitioning, and transpose.
+namespace bsort
+
+/// Counts, exclusive-prefix-sums, and stably scatters `src` into `dst` using a zeroed `ends`
+/// buffer of length `mask + 2` (`mask = 2^k - 1`, `nb <= mask + 1`). Returns `false` without
+/// scattering when the prefix sum over `1..=nb` does not equal `src.len()`.
+@inline(always)
+@overflow(wrap)
+priv fn rdx_distribute_masked_u32(src: [LineRec], mut dst: [LineRec], mut ends: [u32], base: u64, shift: u64, nb: u64) -> bool {
+    let n: u64 = src.len()
+    let mask: u64 = ends.len() - 2u64
+    for i in 0u64..n {
+        let d: u64 = ((src[i].key - base) >> shift) & mask
+        ends[d + 1u64] = ends[d + 1u64] + 1u32
+    }
+    let at: u32 = 0u32
+    for d in 1u64..nb + 1u64 {
+        let c: u32 = ends[d]
+        ends[d] = at
+        at += c
+    }
+    if at.to_u64() != n { return false }
+    for i in 0u64..n {
+        let r: LineRec = src[i]
+        let d: u64 = 1u64 + (((r.key - base) >> shift) & mask)
+        let pos: u32 = ends[d]
+        ends[d] = pos + 1u32
+        dst[pos.to_u64()] = r
+    }
+    true
+}
+
+/// Compact 32-bit-counter MSD digit scatter for buckets with `src.len() < u32::MAX`
+/// (halves the histogram stack frame from 2056 B to 1028 B).
+@inline(always)
+@overflow(wrap)
+priv fn rdx_distribute_u32(src: [LineRec], mut dst: [LineRec], mut ends: [u32], base: u64, shift: u64) requires ends.len() >= 257u64 && dst.len() >= src.len() {
+    for i in 0u64..257u64 { ends[i] = 0u32 }
+    if src.len() >= std.u32.MAX.to_u64() { return }
+    let _ = rdx_distribute_masked_u32(src, mut dst, mut ends[0u64..257u64], base, shift, 256u64)
+}
+
+@inline
+@overflow(wrap)
+priv fn rdx_insertion(mut rows: [LineRec]) {
+    let n: u64 = rows.len()
+    if n < 2u64 { return }
+    let (s0, s1) = rdx_cswap(rows[0u64], rows[1u64])
+    rows[0u64] = s0; rows[1u64] = s1
+    let i: u64 = 2u64
+    while n - i >= 2u64 {
+        let (lo, hi) = rdx_cswap(rows[i], rows[i + 1u64])
+        let j: u64 = i
+        while j > 0u64 && rows[j - 1u64].key > hi.key { rows[j + 1u64] = rows[j - 1u64]; j -= 1u64 }
+        rows[j + 1u64] = hi
+        while j > 0u64 && rows[j - 1u64].key > lo.key { rows[j] = rows[j - 1u64]; j -= 1u64 }
+        rows[j] = lo
+        i += 2u64
+    }
+    if i < n {
+        let r = rows[i]; let j = i
+        while j > 0u64 && rows[j - 1u64].key > r.key { rows[j] = rows[j - 1u64]; j -= 1u64 }
+        rows[j] = r
+    }
+}
+
+/// Stable pair insertion sort reading from `src` and writing directly into `dst`, eliminating the
+/// follow-up `copy_from` pass when a radix leaf finishes on the wrong side of the ping-pong.
+@inline
+@overflow(wrap)
+priv fn rdx_insertion_copy(src: [LineRec], mut dst: [LineRec]) {
+    let n: u64 = src.len()
+    if n == 0u64 || dst.len() < n { return }
+    if n == 1u64 { dst[0u64] = src[0u64]; return }
+    let (s0, s1) = rdx_cswap(src[0u64], src[1u64])
+    dst[0u64] = s0; dst[1u64] = s1
+    let i: u64 = 2u64
+    while n - i >= 2u64 {
+        let (lo, hi) = rdx_cswap(src[i], src[i + 1u64])
+        let j: u64 = i
+        while j > 0u64 && dst[j - 1u64].key > hi.key { dst[j + 1u64] = dst[j - 1u64]; j -= 1u64 }
+        dst[j + 1u64] = hi
+        while j > 0u64 && dst[j - 1u64].key > lo.key { dst[j] = dst[j - 1u64]; j -= 1u64 }
+        dst[j] = lo
+        i += 2u64
+    }
+    if i < n {
+        let r: LineRec = src[i]; let j: u64 = i
+        while j > 0u64 && dst[j - 1u64].key > r.key { dst[j] = dst[j - 1u64]; j -= 1u64 }
+        dst[j] = r
+    }
+}
+
+/// Branchless stable compare-swap on two 16-byte `LineRec` values (preserves order on equal keys).
+@inline(always)
+@overflow(wrap)
+priv fn rdx_cswap(a: LineRec, b: LineRec) -> (LineRec, LineRec) {
+    let gt: bool = a.key > b.key
+    let k0: u64 = if gt { b.key } else { a.key }
+    let o0: u32 = if gt { b.off } else { a.off }
+    let l0: u32 = if gt { b.len } else { a.len }
+    let k1: u64 = if gt { a.key } else { b.key }
+    let o1: u32 = if gt { a.off } else { b.off }
+    let l1: u32 = if gt { a.len } else { b.len }
+    (LineRec { key: k0, off: o0, len: l0 }, LineRec { key: k1, off: o1, len: l1 })
+}
+
+/// Stable 3-element adjacent compare-swap network writing to `dst[p..p + 3]` (or in place).
+@inline(always)
+@overflow(wrap)
+priv fn rdx_sort3_into(r0_in: LineRec, r1_in: LineRec, r2_in: LineRec, mut dst: [LineRec], p: u64) {
+    if p > dst.len() || dst.len() - p < 3u64 { return }
+    let (a0, a1) = rdx_cswap(r0_in, r1_in)
+    let (b1, r2) = rdx_cswap(a1, r2_in)
+    let (r0, r1) = rdx_cswap(a0, b1)
+    dst[p] = r0
+    dst[p + 1u64] = r1
+    dst[p + 2u64] = r2
+}
+
+/// Stable 4-element odd-even transposition network writing sorted records to `dst[p..p + 4]`.
+@inline(always)
+@overflow(wrap)
+priv fn rdx_sort4_into(r0_in: LineRec, r1_in: LineRec, r2_in: LineRec, r3_in: LineRec, mut dst: [LineRec], p: u64) {
+    if p > dst.len() || dst.len() - p < 4u64 { return }
+    let (a0, a1) = rdx_cswap(r0_in, r1_in)
+    let (a2, a3) = rdx_cswap(r2_in, r3_in)
+    let (b1, b2) = rdx_cswap(a1, a2)
+    let (r0, c1) = rdx_cswap(a0, b1)
+    let (c2, r3) = rdx_cswap(b2, a3)
+    let (r1, r2) = rdx_cswap(c1, c2)
+    dst[p] = r0
+    dst[p + 1u64] = r1
+    dst[p + 2u64] = r2
+    dst[p + 3u64] = r3
+}
+
+/// Alternate source and destination. Only a leaf on the wrong side of the
+/// ping-pong needs copying. Recomputing the range also skips common interior
+/// digits and finishes a uniform bucket without descending.
+/// 4-bit (16-bucket) stable MSD radix pass with a single-cache-line 68-byte histogram,
+/// used for medium-small buckets (`RDX_KEY_LEAF < n <= RDX_KEY_RADIX16`) to avoid both
+/// `O(n^2)` insertion-sort branch mispredictions and 1 KiB 256-bucket histogram overhead.
+@overflow(wrap)
+priv fn rdx_level_16(mut a: [LineRec], mut b: [LineRec], start: u64, end: u64, to_b: bool) {
+    if start >= end || end > a.len() || end > b.len() { return }
+    let n: u64 = end - start
+    if n <= 1u64 {
+        if to_b { b[start] = a[start] }
+        return
+    }
+    if n <= RDX_KEY_LEAF {
+        if to_b {
+            rdx_insertion_copy(a[start..end], mut b[start..end])
+        } else {
+            rdx_insertion(mut a[start..end])
+        }
+        return
+    }
+    let min: u64 = a[start].key
+    let max: u64 = min
+    for i in start + 1u64..end {
+        let k: u64 = a[i].key
+        if k < min { min = k }
+        if k > max { max = k }
+    }
+    if min == max {
+        if to_b { let _ = std.slice.copy_from(mut b[start..end], a[start..end]) }
+        return
+    }
+    if n >= std.u32.MAX.to_u64() {
+        rdx_level_minmax_u64(mut a, mut b, start, end, to_b, min, max)
+        return
+    }
+    let lz: u64 = (max - min).leading_zeros()
+    let shift: u64 = if lz < 60u64 { 60u64 - lz } else { 0u64 }
+    let copy_back: bool = !to_b
+    let ends: [u32; 17] = [0u32; 17]
+    let _ = rdx_distribute_masked_u32(a[start..end], mut b[start..end], mut ends, min, shift, 16u64)
+    if shift == 0u64 {
+        if copy_back { let _ = std.slice.copy_from(mut a[start..end], b[start..end]) }
+        return
+    }
+    for d in 0u64..16u64 {
+        let lo: u64 = ends[d].to_u64()
+        let hi: u64 = ends[d + 1u64].to_u64()
+        if lo < hi {
+            let cnt: u64 = hi - lo
+            let p: u64 = start + lo
+            if cnt == 1u64 {
+                if copy_back { a[p] = b[p] }
+            } else if cnt == 2u64 {
+                let (r0, r1) = rdx_cswap(b[p], b[p + 1u64])
+                if copy_back { a[p] = r0; a[p + 1u64] = r1 } else { b[p] = r0; b[p + 1u64] = r1 }
+            } else if cnt == 3u64 {
+                if copy_back { rdx_sort3_into(b[p], b[p + 1u64], b[p + 2u64], mut a, p) } else { rdx_sort3_into(b[p], b[p + 1u64], b[p + 2u64], mut b, p) }
+            } else if cnt == 4u64 {
+                if copy_back { rdx_sort4_into(b[p], b[p + 1u64], b[p + 2u64], b[p + 3u64], mut a, p) } else { rdx_sort4_into(b[p], b[p + 1u64], b[p + 2u64], b[p + 3u64], mut b, p) }
+            } else if cnt <= RDX_KEY_LEAF {
+                if copy_back { rdx_insertion_copy(b[p..p + cnt], mut a[p..p + cnt]) } else { rdx_insertion(mut b[p..p + cnt]) }
+            } else {
+                rdx_level_16(mut b, mut a, p, p + cnt, copy_back)
+            }
+        }
+    }
+}
+
+priv fn rdx_msd(mut a: [LineRec], mut b: [LineRec], to_b: bool) {
+    let n = a.len
+    if n > b.len() { return }
+    if n <= RDX_KEY_LEAF {
+        if to_b {
+            rdx_insertion_copy(a[0..n], mut b[0..n])
+        } else if n > 1 {
+            rdx_insertion(mut a[0..n])
+        }
+        return
+    }
+    if n <= RDX_KEY_RADIX16 {
+        rdx_level_16(mut a, mut b, 0u64, n, to_b)
+        return
+    }
+    rdx_level(mut a, mut b, 0, n, to_b)
+}
+
+/// Same as `rdx_msd` when the caller already computed `min` and `max` keys.
+priv fn rdx_msd_minmax(mut a: [LineRec], mut b: [LineRec], min: u64, max: u64) {
+    let n = a.len()
+    if n <= 1 || min == max || n > b.len() { return }
+    if min > max {
+        rdx_level(mut a, mut b, 0, n, false)
+        return
+    }
+    if n <= RDX_KEY_LEAF {
+        rdx_insertion(mut a[0..n])
+        return
+    }
+    if n <= RDX_KEY_RADIX16 {
+        rdx_level_16(mut a, mut b, 0u64, n, false)
+        return
+    }
+    rdx_level_minmax(mut a, mut b, 0, n, false, min, max)
+}
+
+/// Dispatches a single radix child bucket `[p, q)` residing in `b`, writing sorted results
+/// to `a` when `copy_back` is true or finishing in place in `b` otherwise.
+@inline(always)
+@overflow(wrap)
+priv fn rdx_finish_child(mut a: [LineRec], mut b: [LineRec], p: u64, cnt: u64, copy_back: bool) requires p <= a.len() && cnt <= a.len() - p && p <= b.len() && cnt <= b.len() - p {
+    if cnt == 0u64 { return }
+    if cnt == 1u64 {
+        if copy_back { a[p] = b[p] }
+    } else if cnt == 2u64 {
+        let (r0, r1) = rdx_cswap(b[p], b[p + 1u64])
+        if copy_back {
+            a[p] = r0
+            a[p + 1u64] = r1
+        } else {
+            b[p] = r0
+            b[p + 1u64] = r1
+        }
+    } else if cnt == 3u64 {
+        let r0: LineRec = b[p]
+        let r1: LineRec = b[p + 1u64]
+        let r2: LineRec = b[p + 2u64]
+        if copy_back {
+            rdx_sort3_into(r0, r1, r2, mut a, p)
+        } else {
+            rdx_sort3_into(r0, r1, r2, mut b, p)
+        }
+    } else if cnt == 4u64 {
+        let r0: LineRec = b[p]
+        let r1: LineRec = b[p + 1u64]
+        let r2: LineRec = b[p + 2u64]
+        let r3: LineRec = b[p + 3u64]
+        if copy_back {
+            rdx_sort4_into(r0, r1, r2, r3, mut a, p)
+        } else {
+            rdx_sort4_into(r0, r1, r2, r3, mut b, p)
+        }
+    } else if cnt <= RDX_KEY_LEAF {
+        let q: u64 = p + cnt
+        if copy_back {
+            rdx_insertion_copy(b[p..q], mut a[p..q])
+        } else {
+            rdx_insertion(mut b[p..q])
+        }
+    } else if cnt <= RDX_KEY_RADIX16 {
+        rdx_level_16(mut b, mut a, p, p + cnt, copy_back)
+    } else {
+        rdx_level(mut b, mut a, p, p + cnt, copy_back)
+    }
+}
+
+/// Cold 64-bit-histogram fallback for `rdx_level_minmax` when `end - start >= u32::MAX`,
+/// keeping the common recursive stack frame at 1028 B instead of 3084 B.
+@cold
+@overflow(wrap)
+priv fn rdx_level_minmax_u64(mut a: [LineRec], mut b: [LineRec], start: u64, end: u64, to_b: bool, min: u64, max: u64) {
+    if start >= end || end > a.len() || end > b.len() { return }
+    if min >= max {
+        if min > max {
+            rdx_level(mut a, mut b, start, end, to_b)
+        } else if to_b {
+            let _ = std.slice.copy_from(mut b[start..end], a[start..end])
+        }
+        return
+    }
+    let shift: u64 = rdx_shift(min, max)
+    let copy_back: bool = !to_b
+    let ends: [u64; 257] = [0u64; 257]
+    rdx_distribute(a[start..end], mut b[start..end], mut ends, min, shift)
+    if shift == 0u64 {
+        if copy_back { let _ = std.slice.copy_from(mut a[start..end], b[start..end]) }
+        return
+    }
+    for d in 0u64..256u64 {
+        let lo: u64 = ends[d]
+        let hi: u64 = ends[d + 1u64]
+        if lo < hi {
+            rdx_finish_child(mut a, mut b, start + lo, hi - lo, copy_back)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn rdx_level_minmax(mut a: [LineRec], mut b: [LineRec], start: u64, end: u64, to_b: bool, min: u64, max: u64) requires start <= end && end <= a.len() && end <= b.len() {
+    if start >= end { return }
+    if min >= max {
+        if min > max {
+            rdx_level(mut a, mut b, start, end, to_b)
+        } else if to_b {
+            let _ = std.slice.copy_from(mut b[start..end], a[start..end])
+        }
+        return
+    }
+    let n: u64 = end - start
+    if n >= std.u32.MAX.to_u64() {
+        rdx_level_minmax_u64(mut a, mut b, start, end, to_b, min, max)
+        return
+    }
+    if n <= RDX_KEY_RADIX64 {
+        rdx_level_64(mut a, mut b, start, end, to_b, min, max)
+        return
+    }
+    let span: u64 = max - min
+    if n >= RDX_KEY_WIDE && span >= 2048u64 {
+        rdx_level_wide(mut a, mut b, start, end, to_b, min, max)
+        return
+    }
+    if n >= RDX_KEY_RADIX2048 && span >= 256u64 && (n < RDX_KEY_WIDE || span < 2048u64) {
+        rdx_level_2048(mut a, mut b, start, end, to_b, min, max)
+        return
+    }
+    let shift: u64 = rdx_shift(min, max)
+    let nb_raw: u64 = ((span >> shift) & 255u64) + 1u64
+    let copy_back: bool = !to_b
+    let ends: [u32; 257] = [0u32; 257]
+    rdx_distribute_u32(a[start..end], mut b[start..end], mut ends, min, shift)
+    if shift == 0u64 {
+        if copy_back { let _ = std.slice.copy_from(mut a[start..end], b[start..end]) }
+        return
+    }
+    let nb: u64 = if ends[nb_raw].to_u64() == n { nb_raw } else { 256u64 }
+    rdx_finish_u32_buckets(mut a, mut b, start, ends, nb, copy_back)
+}
+
+@derive(Copy)
+priv struct RdxRange {
+    priv start: u64,
+    priv end: u64,
+    priv min: u64,
+    priv max: u64,
+}
+
+@overflow(wrap)
+priv fn rdx_finish_u32_buckets(mut a: [LineRec], mut b: [LineRec], start: u64, ends: [u32], nb: u64, copy_back: bool) {
+    for d in 0u64..nb {
+        let lo: u64 = ends[d].to_u64()
+        let hi: u64 = ends[d + 1u64].to_u64()
+        if lo < hi {
+            rdx_finish_child(mut a, mut b, start + lo, hi - lo, copy_back)
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rdx_level_ready(mut a: [LineRec], mut b: [LineRec], r: RdxRange, to_b: bool) -> bool requires r.start <= r.end && r.end <= a.len() && r.end <= b.len() {
+    let n: u64 = r.end - r.start
+    if n > 1u64 && r.min < r.max && n < std.u32.MAX.to_u64() { return true }
+    if r.min > r.max {
+        rdx_level(mut a, mut b, r.start, r.end, to_b)
+    } else if n >= std.u32.MAX.to_u64() {
+        rdx_level_minmax_u64(mut a, mut b, r.start, r.end, to_b, r.min, r.max)
+    } else if to_b && n > 0u64 {
+        let _ = std.slice.copy_from(mut b[r.start..r.end], a[r.start..r.end])
+    }
+    false
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rdx_level_masked_pass(mut a: [LineRec], mut b: [LineRec], mut ends: [u32], r: RdxRange, to_b: bool, bits: u64) requires r.start <= r.end && r.end <= a.len() && r.end <= b.len() {
+    let span: u64 = r.max - r.min
+    let top_cut: u64 = 64u64 - bits
+    let lz: u64 = span.leading_zeros()
+    let shift: u64 = if lz < top_cut { top_cut - lz } else { 0u64 }
+    let nb: u64 = ((span >> shift) & ((1u64 << bits) - 1u64)) + 1u64
+    let copy_back: bool = !to_b
+    if !rdx_distribute_masked_u32(a[r.start..r.end], mut b[r.start..r.end], mut ends, r.min, shift, nb) {
+        rdx_level(mut a, mut b, r.start, r.end, to_b)
+        return
+    }
+    if shift == 0u64 {
+        if copy_back { let _ = std.slice.copy_from(mut a[r.start..r.end], b[r.start..r.end]) }
+        return
+    }
+    rdx_finish_u32_buckets(mut a, mut b, r.start, ends, nb, copy_back)
+}
+
+/// Stable 6-bit (64-bucket) MSD radix pass with a 260-byte stack histogram for medium buckets
+/// (`RDX_KEY_RADIX16 < n <= RDX_KEY_RADIX64`), using tight `max - min` scaling.
+@overflow(wrap)
+priv fn rdx_level_64(mut a: [LineRec], mut b: [LineRec], start: u64, end: u64, to_b: bool, min: u64, max: u64) requires start <= end && end <= a.len() && end <= b.len() {
+    let r = RdxRange { start, end, min, max }
+    if !rdx_level_ready(mut a, mut b, r, to_b) { return }
+    let ends: [u32; 65] = [0u32; 65]
+    rdx_level_masked_pass(mut a, mut b, mut ends, r, to_b, 6u64)
+}
+
+/// Stable 11-bit (2048-bucket, 8 KiB stack histogram) MSD radix pass for large L1 buckets
+/// (`n >= RDX_KEY_RADIX2048`) with wide key span (`max - min >= 256`), collapsing 2-level
+/// 8-bit/4-bit trees straight into tiny 1..24-row leaves.
+@overflow(wrap)
+priv fn rdx_level_2048(mut a: [LineRec], mut b: [LineRec], start: u64, end: u64, to_b: bool, min: u64, max: u64) requires start <= end && end <= a.len() && end <= b.len() {
+    let r = RdxRange { start, end, min, max }
+    if !rdx_level_ready(mut a, mut b, r, to_b) { return }
+    let ends: [u32; 2049] = [0u32; 2049]
+    rdx_level_masked_pass(mut a, mut b, mut ends, r, to_b, 11u64)
+}
+
+/// Stable wide (up to 16-bit) MSD radix pass for large buckets (`n >= RDX_KEY_WIDE`) whose
+/// span exceeds 11 bits, using a single heap histogram so multi-byte ASCII/integer spans
+/// collapse directly into small leaves in one pass.
+@overflow(wrap)
+priv fn rdx_level_wide(mut a: [LineRec], mut b: [LineRec], start: u64, end: u64, to_b: bool, min: u64, max: u64) requires start <= end && end <= a.len() && end <= b.len() {
+    let r = RdxRange { start, end, min, max }
+    if !rdx_level_ready(mut a, mut b, r, to_b) { return }
+    let ends_vec: Vec<u32> = Vec.filled((1u64 << RDX_WIDE_BITS) + 1u64, 0u32)
+    rdx_level_masked_pass(mut a, mut b, mut ends_vec.view_of_mut(), r, to_b, RDX_WIDE_BITS)
+}
+@overflow(wrap)
+priv fn rdx_level(mut a: [LineRec], mut b: [LineRec], start: u64, end: u64, to_b: bool) requires start <= end && end <= a.len() && end <= b.len() {
+    let n = end - start
+    if n <= RDX_KEY_LEAF {
+        if to_b {
+            rdx_insertion_copy(a[start..end], mut b[start..end])
+        } else if n > 1 {
+            rdx_insertion(mut a[start..end])
+        }
+        return
+    }
+    if n <= RDX_KEY_RADIX16 {
+        rdx_level_16(mut a, mut b, start, end, to_b)
+        return
+    }
+    let min = a[start].key
+    let max = min
+    for i in start + 1..end {
+        let k = a[i].key
+        if k < min { min = k }
+        if k > max { max = k }
+    }
+    if min == max {
+        if to_b { let _ = std.slice.copy_from(mut b[start..end], a[start..end]) }
+        return
+    }
+    rdx_level_minmax(mut a, mut b, start, end, to_b, min, max)
+}
+
+/// A local partition only needs one other array. Transfer ownership of it;
+/// don't copy it back. All local scatters share the global scale.
+/// In-place 8-bit MSD radix partition (American Flag sort) over `rows`, writing the 257 bucket
+/// boundaries into `ends[0..257]`. Used only when stability is not required (`!opts.stable` and
+/// either `!opts.unique` or whole-line plain) to eliminate the full-size `Vec.filled(n)` scratch
+/// buffer and cut minor page faults and RSS nearly in half. Returns `false` if `ends` is too small
+/// or `rows.len() >= u32::MAX` (leaving `rows` untouched).
+@overflow(wrap)
+priv fn rdx_inplace_part_u32(mut rows: [LineRec], mut ends: [u64], base: u64, shift: u64) -> bool {
+    let n: u64 = rows.len()
+    if ends.len() < 257u64 || n >= std.u32.MAX.to_u64() { return false }
+    if n == 0u64 {
+        for b in 0u64..257u64 { ends[b] = 0u64 }
+        return true
+    }
+    let sh: u64 = shift & 63u64
+    let cur: [u32; 256] = [0u32; 256]
+    let lim: [u32; 256] = [0u32; 256]
+    for i in 0u64..n {
+        let b: u64 = ((rows[i].key - base) >> sh) & 255u64
+        cur[b] = cur[b] + 1u32
+    }
+    ends[0u64] = 0u64
+    let at: u32 = 0u32
+    for b in 0u64..256u64 {
+        let c: u32 = cur[b]
+        cur[b] = at
+        at += c
+        lim[b] = at
+        ends[b + 1u64] = at.to_u64()
+    }
+    for b in 0u64..255u64 {
+        let stop: u32 = lim[b]
+        let cb: u32 = cur[b]
+        if n >= 262_144u64 && stop > cb && (stop - cb) >= 8u32 && (stop - cb).to_u64() * 3u64 <= n - cb.to_u64() {
+            let h0: u64 = 0u64
+            let h1: u64 = 0u64
+            let r0: LineRec = rdx_blank()
+            let r1: LineRec = rdx_blank()
+            let d0: u64 = b
+            let d1: u64 = b
+            loop {
+                while d0 == b && cb < stop {
+                    let p: u64 = cb.to_u64()
+                    cb += 1u32
+                    let x: LineRec = rows[p]
+                    let d: u64 = ((x.key - base) >> sh) & 255u64
+                    if d != b { h0 = p; r0 = x; d0 = d }
+                }
+                while d1 == b && cb < stop {
+                    let p: u64 = cb.to_u64()
+                    cb += 1u32
+                    let x: LineRec = rows[p]
+                    let d: u64 = ((x.key - base) >> sh) & 255u64
+                    if d != b { h1 = p; r1 = x; d1 = d }
+                }
+                if d0 == b || d1 == b { break }
+                while d0 != b && d1 != b {
+                    let p0: u32 = cur[d0]
+                    cur[d0] = p0 + 1u32
+                    let p1: u32 = cur[d1]
+                    cur[d1] = p1 + 1u32
+                    let u0: u64 = p0.to_u64()
+                    let u1: u64 = p1.to_u64()
+                    let n0: LineRec = rows[u0]
+                    let n1: LineRec = rows[u1]
+                    rows[u0] = r0
+                    rows[u1] = r1
+                    r0 = n0
+                    r1 = n1
+                    d0 = ((r0.key - base) >> sh) & 255u64
+                    d1 = ((r1.key - base) >> sh) & 255u64
+                }
+                if d0 == b { rows[h0] = r0 }
+                if d1 == b { rows[h1] = r1 }
+            }
+            while d0 != b {
+                let dp: u32 = cur[d0]
+                cur[d0] = dp + 1u32
+                let dpi: u64 = dp.to_u64()
+                let nx: LineRec = rows[dpi]
+                rows[dpi] = r0
+                r0 = nx
+                d0 = ((r0.key - base) >> sh) & 255u64
+                if d0 == b { rows[h0] = r0 }
+            }
+            while d1 != b {
+                let dp: u32 = cur[d1]
+                cur[d1] = dp + 1u32
+                let dpi: u64 = dp.to_u64()
+                let nx: LineRec = rows[dpi]
+                rows[dpi] = r1
+                r1 = nx
+                d1 = ((r1.key - base) >> sh) & 255u64
+                if d1 == b { rows[h1] = r1 }
+            }
+        }
+        while cb < stop {
+            let pos: u64 = cb.to_u64()
+            let r: LineRec = rows[pos]
+            let dest: u64 = ((r.key - base) >> sh) & 255u64
+            if dest != b {
+                let item: LineRec = r
+                while dest != b {
+                    let dp: u32 = cur[dest]
+                    cur[dest] = dp + 1u32
+                    let dpi: u64 = dp.to_u64()
+                    let next: LineRec = rows[dpi]
+                    rows[dpi] = item
+                    item = next
+                    dest = ((item.key - base) >> sh) & 255u64
+                }
+                rows[pos] = item
+            }
+            cb += 1u32
+        }
+        cur[b] = cb
+    }
+    true
+}
+
+priv fn rdx_partition(mut part: Stripe, base: u64, shift: u64, unstable: bool) {
+    let ends: Vec<u64> = Vec.filled(257, 0)
+    if unstable && part.rows.len() >= 4096u64 && part.rows.len() < std.u32.MAX.to_u64() {
+        let ok: bool = rdx_inplace_part_u32(mut part.rows.view_of_mut(), mut ends.view_of_mut(), base, shift)
+        if ok {
+            part.ends = move ends
+            return
+        }
+    }
+    let rows = Vec.filled(part.rows.len(), rdx_blank())
+    rdx_distribute(part.rows.view_of(), mut rows.view_of_mut(), mut ends.view_of_mut(), base, shift)
+    part.rows = move rows
+    part.ends = move ends
+}
+
+/// Pick worker boundaries between buckets, rounding each target rank to
+/// the nearer edge. Empty lanes are fine; equal keys always stay together.
+priv fn rdx_cuts(parts: [Stripe], total: u64) -> Vec<u64> {
+    let w = parts.len
+    let cuts: Vec<u64> = Vec.filled(w + 1, 0)
+    cuts[w] = 256
+    let lane: u64 = 1
+    let before: u64 = 0
+    for d in 1..257 {
+        let after: u64 = 0
+        for p in 0..w { after += parts[p].ends[d] }
+        while lane < w && total * lane / w <= after {
+            let target = total * lane / w
+            cuts[lane] = if target - before < after - target { d - 1 } else { d }
+            lane += 1
+        }
+        before = after
+    }
+    cuts
+}
+
+priv fn rdx_gather(parts: [Stripe], lo: u64, hi: u64) -> Stripe {
+    let n: u64 = 0
+    for p in 0..parts.len { n += parts[p].ends[hi] - parts[p].ends[lo] }
+    let rows = Vec.with_capacity<LineRec>(n)
+    let ends: Vec<u64> = Vec.with_capacity(hi - lo + 1)
+    let at: u64 = 0
+    ends.push(0)
+    for d in lo..hi {
+        for p in 0..parts.len {
+            let start = parts[p].ends[d]
+            let count = parts[p].ends[d + 1] - start
+            if count > 0 {
+                std.buf.copy_from_slice<LineRec>(mut rows.items, at, parts[p].rows.view_of(), start, count)
+                at += count
+            }
+        }
+        ends.push(at)
+    }
+    Stripe { rows, ends, min: 0, max: 0 }
+}
+
+/// Return the sorted-by-first-digit stripes. Source stripes are consumed
+/// before any worker allocates the scratch for subsequent digits.
+priv fn rdx_transpose(move parts: Vec<Stripe>, unstable: bool) -> Vec<Stripe> needs { std.tasks.Tasks } {
+    let w = parts.len()
+    let min = std.u64.MAX
+    let max: u64 = 0
+    let total: u64 = 0
+    for i in 0..w {
+        if parts[i].min < min { min = parts[i].min }
+        if parts[i].max > max { max = parts[i].max }
+        total += parts[i].rows.len()
+    }
+    if total == 0 { return [] }
+    let shift = rdx_shift(min, max)
+    std.tasks.par_for_chunks_mut<Stripe>(mut parts.view_of_mut(), 1, |_idx: u64, mut chunk: [Stripe]| -> () {
+        rdx_partition(mut chunk[0], min, shift, unstable)
+    })
+    let cuts = rdx_cuts(parts.view_of(), total)
+    let src: [Stripe] = parts.view_of()
+    let out: Vec<Stripe> = rdx_empty_stripes(w)
+    std.tasks.par_for_chunks_mut<Stripe>(mut out.view_of_mut(), 1, |idx: u64, mut chunk: [Stripe]| -> () {
+        chunk[0] = rdx_gather(src, cuts[idx], cuts[idx + 1])
+    })
+    out
+}
+
+/// Returns `(blo, bhi)` of a single bucket inside `stripe.ends` holding strictly more than
+/// `thresh` rows, or `(0, 0)` when none exists.
+@overflow(wrap)
+priv fn rdx_heavy_bucket(ends: [u64], row_n: u64, thresh: u64) -> (u64, u64) {
+    let en: u64 = ends.len()
+    if en < 2u64 || ends[0u64] != 0u64 || ends[en - 1u64] != row_n { return (0u64, 0u64) }
+    let best_lo: u64 = 0u64
+    let best_hi: u64 = 0u64
+    let best_n: u64 = thresh
+    for i in 1u64..en {
+        let lo: u64 = ends[i - 1u64]
+        let hi: u64 = ends[i]
+        if hi < lo || hi > row_n { return (0u64, 0u64) }
+        if hi - lo > best_n {
+            best_n = hi - lo
+            best_lo = lo
+            best_hi = hi
+        }
+    }
+    (best_lo, best_hi)
+}
+
+/// Re-partitions any single bucket carrying more than 3/8 of `total` rows across `w` workers
+/// on its next differing digit while preserving relative order, avoiding 1-core skew.
+priv fn rdx_transpose_balance(move stripes: Vec<Stripe>, w: u64) -> Vec<Stripe> needs { std.tasks.Tasks } {
+    let workers: u64 = rdx_min(w, ENG_MAX_WORKERS)
+    if workers < 2u64 || stripes.len() == 0u64 { return stripes }
+    let total: u64 = 0u64
+    for i in 0u64..stripes.len() { total += stripes[i].rows.len() }
+    let thresh: u64 = (total / 8u64) * 3u64
+    let min_split: u64 = RDX_PAR_MIN * 2u64
+    let limit: u64 = if thresh > min_split { thresh } else { min_split }
+    if total <= limit { return stripes }
+    let has_heavy: bool = for i in 0u64..stripes.len() {
+        let rn: u64 = stripes[i].rows.len()
+        if rn > limit {
+            let (blo, bhi) = rdx_heavy_bucket(stripes[i].ends.view_of(), rn, limit)
+            if bhi > blo { break true }
+        }
+    } else { false }
+    if !has_heavy { return stripes }
+    let out: Vec<Stripe> = Vec.with_capacity<Stripe>(stripes.len() + workers)
+    Vec.drain_with<Stripe>(move stripes, |move s: Stripe| {
+        let rn: u64 = s.rows.len()
+        let (blo, bhi) = if rn > limit { rdx_heavy_bucket(s.ends.view_of(), rn, limit) } else { (0u64, 0u64) }
+        let bn: u64 = if bhi > blo { bhi - blo } else { 0u64 }
+        let sw: u64 = rdx_min(workers, bn)
+        if sw < 2u64 {
+            out.push(move s)
+        } else {
+            let parts: Vec<Stripe> = rdx_empty_stripes(sw)
+            let chunk_sz: u64 = (bn + sw - 1u64) / sw
+            let has_nul = s.has_nul
+            {
+                let sv: [LineRec] = s.rows.view_of()
+                std.tasks.par_for_chunks_mut<Stripe>(mut parts.view_of_mut(), 1u64, |idx: u64, mut slot: [Stripe]| -> () {
+                    let c_lo: u64 = blo + idx * chunk_sz
+                    if c_lo < bhi {
+                        let c_hi: u64 = if bhi - c_lo < chunk_sz { bhi } else { c_lo + chunk_sz }
+                        let cn: u64 = c_hi - c_lo
+                        if cn > 0u64 {
+                            let sub_rows = sv[c_lo..c_hi].to_vec()
+                            let mn: u64 = sv[c_lo].key
+                            let mx: u64 = mn
+                            for j in c_lo + 1u64..c_hi {
+                                let k: u64 = sv[j].key
+                                if k < mn { mn = k }
+                                if k > mx { mx = k }
+                            }
+                            slot[0] = Stripe { rows: move sub_rows, ends: [], min: mn, max: mx, has_nul }
+                        }
+                    }
+                })
+            }
+            let gmin: u64 = std.u64.MAX
+            let gmax: u64 = 0u64
+            for p in 0u64..sw {
+                if parts[p].min < gmin { gmin = parts[p].min }
+                if parts[p].max > gmax { gmax = parts[p].max }
+            }
+            if gmin >= gmax {
+                out.push(move s)
+            } else {
+                let post_opt: Option<Stripe> = {
+                    let sv: [LineRec] = s.rows.view_of()
+                    if blo > 0u64 {
+                        let pre = sv[0..blo].to_vec()
+                        let pe: Vec<u64> = []
+                        for j in 0u64..s.ends.len() {
+                            let ev: u64 = s.ends[j]
+                            pe.push(ev)
+                            if ev == blo { break }
+                        }
+                        out.push(Stripe { rows: move pre, ends: move pe, min: 0u64, max: 0u64, has_nul })
+                    }
+                    if bhi < rn {
+                        let post = sv[bhi..rn].to_vec()
+                        let te: Vec<u64> = []
+                        for j in 0u64..s.ends.len() {
+                            let ev: u64 = s.ends[j]
+                            if ev >= bhi { te.push(ev - bhi) }
+                        }
+                        .Some(Stripe { rows: move post, ends: move te, min: 0u64, max: 0u64, has_nul })
+                    } else { .None }
+                }
+                // Release `s` before transposing `parts` so peak index memory stays <= 2 * total rows.
+                s.rows = []
+                s.ends = []
+                let sub_stripes = rdx_transpose(move parts, false)
+                Vec.drain_with<Stripe>(move sub_stripes, |move ss: Stripe| {
+                    if ss.rows.len() > 0u64 { out.push(move ss) }
+                })
+                if move post_opt is .Some(ps) { out.push(move ps) }
+            }
+        }
+    })
+    out
+}

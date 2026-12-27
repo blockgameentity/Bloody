@@ -1,0 +1,237 @@
+/// Arrow `RecordBatch` (owned) and `BatchLayout` (zero-copy IPC view indexing).
+namespace arrow
+
+/// A two-dimensional columnar table batch pairing a `Schema` with equal-length `Array` columns.
+pub struct RecordBatch {
+    priv schema: Schema
+    priv columns: Vec<Array>
+    priv num_rows: u64
+}
+
+/// Zero-copy byte-range descriptor for a single flat column inside an IPC body buffer.
+@derive(Copy, Eq, Show)
+pub struct ColumnSpan {
+    pub null_start: u64
+    pub null_len: u64
+    pub null_count: u64
+    pub buf1_start: u64
+    pub buf1_len: u64
+    pub buf2_start: u64
+    pub buf2_len: u64
+}
+
+/// Owned zero-copy layout descriptor for an uncompressed flat IPC RecordBatch.
+/// Holds only byte offsets into the source IPC slice; pair with the source `[u8]`
+/// to obtain zero-copy `PrimitiveView` / `BinaryView` / `BoolView` columns with zero copies.
+pub struct BatchLayout {
+    priv schema: Schema
+    priv columns: Vec<ColumnSpan>
+    priv num_rows: u64
+}
+
+/// Construct a validated `RecordBatch`, enforcing schema/column count, types, equal row counts,
+/// and non-nullable field constraints.
+pub fn RecordBatch.new(move schema: Schema, move columns: Vec<Array>) -> RecordBatch fails { Error } {
+    let rows: u64 = if columns.len() == 0u64 { 0u64 } else { columns[0u64].len() }
+    RecordBatch.with_row_count(move schema, move columns, rows)?
+}
+
+/// Construct a `RecordBatch` with an explicit row count (supports 0-column batches with `num_rows > 0`).
+pub fn RecordBatch.with_row_count(move schema: Schema, move columns: Vec<Array>, num_rows: u64) -> RecordBatch fails { Error } {
+    schema.validate()?
+    record_batch_from_validated_schema(move schema, move columns, num_rows, .Enforce)?
+}
+
+/// IPC readers validate and budget the schema and column nullability before constructing
+/// owned columns, passing `.Defer` to avoid re-walking nested columns.
+priv fn record_batch_from_validated_schema(
+    move schema: Schema,
+    move columns: Vec<Array>,
+    num_rows: u64,
+    nullability: NullabilityCheck
+) -> RecordBatch fails { Error } {
+    let n_fields: u64 = schema.fields.len()
+    if columns.len() != n_fields {
+        fail Error.ColumnCountMismatch
+    }
+    for i in 0u64..n_fields {
+        if columns[i].len() != num_rows {
+            fail Error.LengthMismatch
+        }
+        if !array_matches_type(columns[i], schema.fields[i].data_type) {
+            fail Error.TypeMismatch
+        }
+        if nullability is .Enforce {
+            validate_field_nullability(columns[i], schema.fields[i].nullable)?
+        }
+    }
+    RecordBatch { schema: move schema, columns: move columns, num_rows }
+}
+
+/// Construct a 0-row `RecordBatch` conforming to `schema`.
+pub fn RecordBatch.new_empty(move schema: Schema) -> RecordBatch fails { Error } {
+    schema.validate()?
+    let cols: Vec<Array> = Vec.with_capacity(schema.fields.len())
+    for i in 0u64..schema.fields.len() {
+        cols.push(Array.new_empty(schema.fields[i].data_type)?)
+    }
+    RecordBatch { schema: move schema, columns: move cols, num_rows: 0u64 }
+}
+
+@inline(always)
+pub fn RecordBatch.num_rows(b: RecordBatch) -> u64 { b.num_rows }
+
+@inline(always)
+pub fn RecordBatch.num_columns(b: RecordBatch) -> u64 { b.columns.len() }
+
+@inline
+pub fn RecordBatch.schema(b: RecordBatch) -> view Schema from { b } { b.schema }
+
+@inline
+pub fn RecordBatch.column(b: RecordBatch, idx: u64) -> view Array from { b } requires idx < b.columns.len() {
+    b.columns[idx]
+}
+
+/// Look up a column by field name.
+pub fn RecordBatch.column_by_name(b: RecordBatch, name: str) -> Option<view Array> from { b } {
+    match b.schema.index_of(name) {
+        .None => .None
+        .Some(idx) => .Some(b.columns[idx])
+    }
+}
+
+/// Zero-copy owned slice across all columns (O(columns) with column-vector allocation when
+/// all-valid or all-null; also O(len) per partially null column, and recursively for structs).
+pub fn RecordBatch.into_slice(move b: RecordBatch, offset: u64, len: u64) -> RecordBatch fails { Error } {
+    if offset > b.num_rows || len > b.num_rows - offset {
+        fail Error.OutOfBounds
+    }
+    let next_cols: Vec<Array> = slice_columns_move(move b.columns, offset, len)?
+    RecordBatch { schema: move b.schema, columns: move next_cols, num_rows: len }
+}
+
+/// Compact owned slice across all columns.
+pub fn RecordBatch.slice(b: RecordBatch, offset: u64, len: u64) -> RecordBatch fails { Error } {
+    if offset > b.num_rows || len > b.num_rows - offset {
+        fail Error.OutOfBounds
+    }
+    let next_cols: Vec<Array> = Vec.with_capacity(b.columns.len())
+    for i in 0u64..b.columns.len() {
+        next_cols.push(b.columns[i].slice(offset, len)?)
+    }
+    RecordBatch { schema: b.schema.clone(), columns: move next_cols, num_rows: len }
+}
+
+/// Select a subset of columns by index.
+pub fn RecordBatch.project(b: RecordBatch, indices: [u64]) -> RecordBatch fails { Error } {
+    let proj_schema: Schema = b.schema.project(indices)?
+    let cols: Vec<Array> = Vec.with_capacity(indices.len())
+    for i in 0u64..indices.len() {
+        let idx: u64 = indices[i]
+        cols.push(b.columns[idx].slice(0u64, b.num_rows)?)
+    }
+    RecordBatch { schema: move proj_schema, columns: move cols, num_rows: b.num_rows }
+}
+
+// ---------------------------------------------------------------------------
+// BatchLayout (zero-copy IPC view indexing)
+// ---------------------------------------------------------------------------
+
+/// Construct a validated `BatchLayout`, enforcing schema validity, column count, and
+/// non-nullable / `null_count` invariants for every column span. Bufferless
+/// `DataType.Null` columns must carry `null_len == 0` and `null_count == num_rows`.
+pub fn BatchLayout.from_parts(
+    move schema: Schema,
+    move columns: Vec<ColumnSpan>,
+    num_rows: u64
+) -> BatchLayout fails { Error } {
+    schema.validate()?
+    let n_fields: u64 = schema.fields.len()
+    if columns.len() != n_fields {
+        fail Error.ColumnCountMismatch
+    }
+    for i in 0u64..n_fields {
+        let sp: ColumnSpan = columns[i]
+        if schema.fields[i].data_type is .Null {
+            if sp.null_len != 0u64 || sp.null_count != num_rows {
+                fail Error.InvalidBuffer
+            }
+        } else if sp.null_count > num_rows || (sp.null_len == 0u64 && sp.null_count > 0u64) {
+            fail Error.InvalidBuffer
+        }
+        if !schema.fields[i].nullable && sp.null_count > 0u64 {
+            fail Error.NullabilityViolation
+        }
+    }
+    BatchLayout { schema: move schema, columns: move columns, num_rows }
+}
+
+@inline(always)
+pub fn BatchLayout.num_rows(v: BatchLayout) -> u64 { v.num_rows }
+
+@inline(always)
+pub fn BatchLayout.num_columns(v: BatchLayout) -> u64 { v.columns.len() }
+
+@inline
+pub fn BatchLayout.schema(v: BatchLayout) -> view Schema from { v } { v.schema }
+
+@inline
+pub fn BatchLayout.column_span(v: BatchLayout, idx: u64) -> ColumnSpan requires idx < v.columns.len() {
+    v.columns[idx]
+}
+
+/// Validate a column's validity span and build its `NullView` from `ipc_bytes`.
+priv fn layout_null_view(ipc_bytes: [u8], sp: ColumnSpan, num_rows: u64, nullable: bool) -> NullView from { ipc_bytes } fails { Error } {
+    if sp.null_count > num_rows { fail Error.InvalidBuffer }
+    if sp.null_len == 0u64 {
+        if sp.null_count > 0u64 { fail Error.InvalidBuffer }
+        return NullView.none(ipc_bytes, num_rows)
+    }
+    if !nullable && sp.null_count > 0u64 { fail Error.NullabilityViolation }
+    let null_end: u64 = checked_add_u64(sp.null_start, sp.null_len)?
+    if null_end > ipc_bytes.len() { fail Error.InvalidBuffer }
+    NullView.from_parts(ipc_bytes[sp.null_start..null_end], 0u64, num_rows, sp.null_count)?
+}
+
+/// Zero-copy `PrimitiveView` directly borrowing `ipc_bytes`.
+pub fn BatchLayout.primitive_view(v: BatchLayout, ipc_bytes: [u8], idx: u64) -> PrimitiveView from { ipc_bytes } fails { Error } {
+    if idx >= v.columns.len() || idx >= v.schema.fields.len() { fail Error.OutOfBounds }
+    let .Some(bw) = v.schema.fields[idx].data_type.primitive_byte_width() else { fail Error.TypeMismatch }
+    let sp: ColumnSpan = v.columns[idx]
+    let need_bytes: u64 = checked_mul_u64(v.num_rows, bw)?
+    let b1_end: u64 = checked_add_u64(sp.buf1_start, sp.buf1_len)?
+    if b1_end > ipc_bytes.len() || sp.buf1_len < need_bytes {
+        fail Error.InvalidBuffer
+    }
+    let nulls: NullView = layout_null_view(ipc_bytes, sp, v.num_rows, v.schema.fields[idx].nullable)?
+    PrimitiveView { byte_width: bw, values: ipc_bytes[sp.buf1_start..sp.buf1_start + need_bytes], nulls }
+}
+
+/// Zero-copy `BoolView` directly borrowing `ipc_bytes`.
+pub fn BatchLayout.bool_view(v: BatchLayout, ipc_bytes: [u8], idx: u64) -> BoolView from { ipc_bytes } fails { Error } {
+    if idx >= v.columns.len() || idx >= v.schema.fields.len() { fail Error.OutOfBounds }
+    if !(v.schema.fields[idx].data_type is .Boolean) { fail Error.TypeMismatch }
+    let sp: ColumnSpan = v.columns[idx]
+    let need_bytes: u64 = bit_ceil_bytes(v.num_rows)
+    let b1_end: u64 = checked_add_u64(sp.buf1_start, sp.buf1_len)?
+    if b1_end > ipc_bytes.len() || sp.buf1_len < need_bytes {
+        fail Error.InvalidBuffer
+    }
+    let nulls: NullView = layout_null_view(ipc_bytes, sp, v.num_rows, v.schema.fields[idx].nullable)?
+    BoolView { values: ipc_bytes[sp.buf1_start..b1_end], nulls, bit_offset: 0u64 }
+}
+
+/// Zero-copy `BinaryView` directly borrowing `ipc_bytes`.
+pub fn BatchLayout.binary_view(v: BatchLayout, ipc_bytes: [u8], idx: u64) -> BinaryView from { ipc_bytes } fails { Error } {
+    if idx >= v.columns.len() || idx >= v.schema.fields.len() { fail Error.OutOfBounds }
+    let kind: BinaryKind = binary_kind_from_data_type(v.schema.fields[idx].data_type)?
+    let sp: ColumnSpan = v.columns[idx]
+    let b1_end: u64 = checked_add_u64(sp.buf1_start, sp.buf1_len)?
+    let b2_end: u64 = checked_add_u64(sp.buf2_start, sp.buf2_len)?
+    if b1_end > ipc_bytes.len() || b2_end > ipc_bytes.len() { fail Error.InvalidBuffer }
+    let offsets: [u8] = ipc_bytes[sp.buf1_start..b1_end]
+    let data: [u8] = ipc_bytes[sp.buf2_start..b2_end]
+    validate_binary_buffers(kind, offsets, data, 0u64, v.num_rows)?
+    let nulls: NullView = layout_null_view(ipc_bytes, sp, v.num_rows, v.schema.fields[idx].nullable)?
+    BinaryView { kind, offsets, data, nulls, offset: 0u64 }
+}

@@ -1,0 +1,814 @@
+/// Independent, always-on stack-frame translation validator for the shared
+/// native backend (`check_stack_slots`). Verifies bounds, alignment, over-16
+/// slack, fixed-region and pinned-cell disjointness, and closed-interval
+/// disjointness via an independent backward bitset liveness pass (without
+/// reusing `SpillLife.touch` or `SpillLife.extend_with`).
+namespace compiler
+
+@derive(Copy, Eq)
+priv enum FrameRefusal {
+    UnalignedFrame
+    FrameTooLarge
+    CountMismatch
+    InvalidOwnership
+    MissingLayout
+    InvalidCell
+    CellOutOfBounds
+    CellMisaligned
+    MissingFixedRegion
+    UnexpectedFixedRegion
+    FixedOutOfBounds
+    FixedMisaligned
+    FixedOverlap
+    FixedCellOverlap
+    PinnedOverlap
+    MissingCell
+    LocalOutOfRange
+    FixpointCap
+    LiveOverlap(u64, u64)
+    InvalidCalleeSave
+}
+
+@derive(Copy, Eq)
+priv struct FrameSpan {
+    priv lo: u64
+    priv hi: u64
+    priv id: u64
+    priv pinned: bool
+}
+
+priv fn cf_is_pow2(a: u64) -> bool {
+    a > 0u64 && (a & (a - 1u64)) == 0u64
+}
+
+priv fn cf_eff_align(align: u64) -> u64 {
+    if align > 16u64 { 16u64 } else { align }
+}
+
+priv fn cf_checked_extent(size: u64, align: u64, limit: u64) -> Option<u64> {
+    if size > limit || size > 0x100_0000u64 || align > 0x100_0000u64 || !cf_is_pow2(align) { return .None }
+    let slack = if align > 16u64 { align - 16u64 } else { 0u64 }
+    if slack > limit - size { return .None }
+    .Some(size + slack)
+}
+
+priv fn cf_bit_has(bits: Vec<u64>, base: u64, idx: u64) -> bool {
+    let w = idx / 64u64
+    let b = idx % 64u64
+    (bits[base + w] & (1u64 << b)) != 0u64
+}
+
+priv fn cf_bit_set(mut bits: Vec<u64>, base: u64, idx: u64) {
+    let w = idx / 64u64
+    let b = idx % 64u64
+    bits[base + w] = bits[base + w] | (1u64 << b)
+}
+
+priv struct ActiveSet {
+    priv words: Vec<u64>
+    priv nonempty: Vec<u64>
+    priv pos: Vec<u64>
+}
+
+priv fn active_set_new(word_count: u64) -> ActiveSet {
+    ActiveSet {
+        words: Vec.filled(word_count, 0u64),
+        nonempty: [],
+        pos: Vec.filled(word_count, std.u64.MAX),
+    }
+}
+
+priv fn active_set_load(mut a: ActiveSet, bits: Vec<u64>, base: u64, word_count: u64) {
+    let old_len = a.nonempty.len()
+    for i in 0..old_len {
+        let w = a.nonempty[i]
+        a.pos[w] = std.u64.MAX
+    }
+    a.nonempty.clear()
+    for w in 0..word_count {
+        let v = bits[base + w]
+        a.words[w] = v
+        if v != 0u64 {
+            a.pos[w] = a.nonempty.len()
+            a.nonempty.push(w)
+        }
+    }
+}
+
+priv fn active_set_insert(mut a: ActiveSet, idx: u64) {
+    let w = idx / 64u64
+    let b = idx % 64u64
+    let prev = a.words[w]
+    let next = prev | (1u64 << b)
+    a.words[w] = next
+    if prev == 0u64 && next != 0u64 {
+        a.pos[w] = a.nonempty.len()
+        a.nonempty.push(w)
+    }
+}
+
+priv fn active_set_remove(mut a: ActiveSet, idx: u64) {
+    let w = idx / 64u64
+    let b = idx % 64u64
+    let prev = a.words[w]
+    let next = prev & ((1u64 << b) ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+    a.words[w] = next
+    if prev != 0u64 && next == 0u64 {
+        let p = a.pos[w]
+        let last_idx = a.nonempty.len() - 1u64
+        let last_word = a.nonempty[last_idx]
+        if p != last_idx {
+            a.nonempty[p] = last_word
+            a.pos[last_word] = p
+        }
+        a.pos[w] = std.u64.MAX
+        let _ = a.nonempty.try_pop()
+    }
+}
+
+priv fn active_set_has(a: ActiveSet, idx: u64) -> bool {
+    let w = idx / 64u64
+    let b = idx % 64u64
+    (a.words[w] & (1u64 << b)) != 0u64
+}
+
+priv fn cf_push_fixed(mut fixed: Vec<FrameSpan>, off: i32, size: u64, align: u64, limit: u64, id: u64) -> Option<FrameRefusal> {
+    if off >= 0i32 || off <= -0x100_0000i32 || size == 0u64 { return .Some(.FixedOutOfBounds) }
+    let .Some(ext) = cf_checked_extent(size, align, limit) else { return .Some(.FixedOutOfBounds) }
+    let hi = (-off).to_u64()
+    if hi < ext || hi > limit { return .Some(.FixedOutOfBounds) }
+    let eff = cf_eff_align(align)
+    if eff > 1u64 && hi % eff != 0u64 { return .Some(.FixedMisaligned) }
+    fixed.push(FrameSpan { lo: hi - ext, hi, id, pinned: true })
+    .None
+}
+
+priv fn cf_spans_overlap(a: FrameSpan, b: FrameSpan) -> bool {
+    a.lo < b.hi && b.lo < a.hi
+}
+
+priv fn cf_check_conflict(x: u64, active: ActiveSet, overlaps: Vec<Vec<u64>>, use_adj: bool, span_of: Vec<FrameSpan>) -> Option<FrameRefusal> {
+    if use_adj {
+        for y in overlaps[x] {
+            if active_set_has(active, y) {
+                return if x < y { .Some(.LiveOverlap(x, y)) } else { .Some(.LiveOverlap(y, x)) }
+            }
+        }
+        return .None
+    }
+    let sx = span_of[x]
+    if sx.hi <= sx.lo { return .None }
+    let best = std.u64.MAX
+    for w in active.nonempty {
+        let base = w * 64u64
+        if base >= best { continue }
+        let word = active.words[w]
+        let cur = word
+        while cur != 0u64 {
+            let bit = cur.trailing_zeros()
+            let y = base + bit
+            if y >= best { break }
+            if y != x && y < span_of.len() && cf_spans_overlap(sx, span_of[y]) {
+                best = y
+                break
+            }
+            cur = cur & (cur - 1u64)
+        }
+    }
+    if best == std.u64.MAX { return .None }
+    if x < best { .Some(.LiveOverlap(x, best)) } else { .Some(.LiveOverlap(best, x)) }
+}
+
+priv fn cf_collect_fixed(
+    m: BirModule,
+    mut memo: AbiMemo,
+    f: BirFunction,
+    sig: NativeSig,
+    program: Option<NativeProgram>,
+    frame: NativeFrame,
+    x86: bool,
+    mut fixed: Vec<FrameSpan>,
+) -> Option<FrameRefusal> {
+    let limit = frame.bytes
+    let fid = 0u64
+    for s in 0..f.slots.len() {
+        if f.slots[s].guarded {
+            if frame.guard[s] == 0i32 { return .Some(.MissingFixedRegion) }
+            if cf_push_fixed(mut fixed, frame.guard[s], 1u64, 1u64, limit, fid) is .Some(e) { return .Some(e) }
+            fid += 1u64
+        } else if frame.guard[s] != 0i32 {
+            return .Some(.UnexpectedFixedRegion)
+        }
+    }
+    if sig.ret.sret {
+        if frame.sret == 0i32 { return .Some(.MissingFixedRegion) }
+        if cf_push_fixed(mut fixed, frame.sret, 8u64, 8u64, limit, fid) is .Some(e) { return .Some(e) }
+        fid += 1u64
+    } else if frame.sret != 0i32 {
+        return .Some(.UnexpectedFixedRegion)
+    }
+    if sig.caller is .Some {
+        if frame.blame == 0i32 { return .Some(.MissingFixedRegion) }
+        if cf_push_fixed(mut fixed, frame.blame, 16u64, 8u64, limit, fid) is .Some(e) { return .Some(e) }
+        fid += 1u64
+    } else if frame.blame != 0i32 {
+        return .Some(.UnexpectedFixedRegion)
+    }
+    if f.counted is .Some {
+        if frame.saved == 0i32 { return .Some(.MissingFixedRegion) }
+        if cf_push_fixed(mut fixed, frame.saved, 64u64, 16u64, limit, fid) is .Some(e) { return .Some(e) }
+        fid += 1u64
+        let max_stage = 0u64
+        let env_seen = 0u64
+        let snap_seen = Vec.filled(frame.snapshots.len(), false)
+        for block in f.blocks {
+            for inst in block.insts {
+                if native_replacement(m, mut memo, f, inst) is .Some(r) {
+                    if r >= frame.homes.cells.len() { return .Some(.LocalOutOfRange) }
+                    let rc = frame.homes.cells[r]
+                    if rc.size > 0u64 {
+                        let .Some(ext) = cf_checked_extent(rc.size, rc.align, limit) else { return .Some(.CellOutOfBounds) }
+                        if ext > max_stage { max_stage = ext }
+                    }
+                }
+                if inst.op is .MakeStackFn { dst, code, captures } && captures.len() > 0 {
+                    let env = frame.env.get(dst) ?? return .Some(.MissingFixedRegion)
+                    let want_packet = program is .Some(p) && p.packets.contains(dst)
+                    if env.packet != want_packet || env.fields.len() != captures.len() { return .Some(.CountMismatch) }
+                    env_seen += 1u64
+                    let row = fn_row(memo.functions, code) ?? return .Some(.MissingFixedRegion)
+                    let callee = m.functions[row].function
+                    if callee.params.len() < captures.len() { return .Some(.CountMismatch) }
+                    let abi = for_function(m, mut memo, callee)
+                    let exp_size = 0u64
+                    let exp_align = 8u64
+                    for i in 0..captures.len() {
+                        let j = callee.params.len() - captures.len() + i
+                        let p = callee.params[j]
+                        let .Ok((csz_cap, calign, cptr)) = try native_capture(m, mut memo, p, abi.params[j], want_packet) else { return .Some(.InvalidCell) }
+                        if calign == 0u64 || calign > 0x100_0000u64 || !cf_is_pow2(calign) || csz_cap > limit { return .Some(.FixedOutOfBounds) }
+                        let off = native_align(exp_size, calign)
+                        if off > limit || csz_cap > limit - off { return .Some(.FixedOutOfBounds) }
+                        let cap = env.fields[i]
+                        if cap.ty != p.ty || cap.ptr != cptr || cap.off != off.to_i32() { return .Some(.InvalidCell) }
+                        exp_size = off + csz_cap
+                        if calign > exp_align { exp_align = calign }
+                        let ty = native_arg_cell_ty(m, f, captures[i])
+                        let want_conv = if native_str_conversion(m, ty, p.ty) { 24u64 }
+                            else if thin_depth(m, p.ty) > thin_depth(m, ty) { 8u64 }
+                            else { 0u64 }
+                        if want_conv > 0u64 {
+                            if cap.convert == 0i32 { return .Some(.MissingFixedRegion) }
+                            if cf_push_fixed(mut fixed, cap.convert, want_conv, 8u64, limit, fid) is .Some(e) { return .Some(e) }
+                            fid += 1u64
+                        } else if cap.convert != 0i32 {
+                            return .Some(.UnexpectedFixedRegion)
+                        }
+                        let want_snap = captures[i] is .ByValue { reg, .. }
+                            && f.counted is .Some(own)
+                            && !own.regs[reg.to_u64()].borrowed
+                            && owns_buf(m, ty, mut memo)
+                        if want_snap {
+                            let .ByValue { reg, .. } = captures[i] else { return .Some(.InvalidCell) }
+                            let .Some(si) = cap.snap else { return .Some(.MissingFixedRegion) }
+                            if si >= frame.snapshots.len() { return .Some(.FixedOutOfBounds) }
+                            let cell = frame.homes.cells[reg.to_u64()]
+                            let .Some(cext) = cf_checked_extent(cell.size, cell.align, limit) else { return .Some(.CellOutOfBounds) }
+                            if 16u64 > limit || cext > limit - 16u64 { return .Some(.FixedOutOfBounds) }
+                            let snap = frame.snapshots[si]
+                            if snap.bytes != 16u64 + cext || snap.align != cell.align || snap.ty != ty || snap.chain != want_packet {
+                                return .Some(.InvalidCell)
+                            }
+                            if snap_seen[si] { return .Some(.FixedOverlap) }
+                            snap_seen[si] = true
+                        } else if cap.snap is .Some {
+                            return .Some(.UnexpectedFixedRegion)
+                        }
+                    }
+                    let aligned_env = native_align(exp_size, exp_align)
+                    if env.align != exp_align || env.size != aligned_env { return .Some(.InvalidCell) }
+                    let prefix = if want_packet { env.align } else { 0u64 }
+                    if prefix > limit || env.size > limit - prefix || env.at < -0x100_0000i32 + prefix.to_i32() {
+                        return .Some(.FixedOutOfBounds)
+                    }
+                    let base_off = env.at - prefix.to_i32()
+                    let total_env = env.size + prefix
+                    if total_env > 0u64 {
+                        if cf_push_fixed(mut fixed, base_off, total_env, env.align, limit, fid) is .Some(e) { return .Some(e) }
+                        fid += 1u64
+                    } else if env.at != 0i32 {
+                        return .Some(.UnexpectedFixedRegion)
+                    }
+                }
+            }
+        }
+        if env_seen != frame.env.len() { return .Some(.UnexpectedFixedRegion) }
+        for si in 0..frame.snapshots.len() {
+            if !snap_seen[si] { return .Some(.UnexpectedFixedRegion) }
+            let snap = frame.snapshots[si]
+            if cf_push_fixed(mut fixed, snap.head, 8u64, 8u64, limit, fid) is .Some(e) { return .Some(e) }
+            fid += 1u64
+            if cf_push_fixed(mut fixed, snap.first, snap.bytes, 16u64, limit, fid) is .Some(e) { return .Some(e) }
+            fid += 1u64
+            if snap.chain {
+                if snap.scratch == 0i32 { return .Some(.MissingFixedRegion) }
+                if cf_push_fixed(mut fixed, snap.scratch, 8u64, 8u64, limit, fid) is .Some(e) { return .Some(e) }
+                fid += 1u64
+            } else if snap.scratch != 0i32 {
+                return .Some(.UnexpectedFixedRegion)
+            }
+        }
+        if max_stage > 0u64 {
+            if frame.stage == 0i32 { return .Some(.MissingFixedRegion) }
+            if cf_push_fixed(mut fixed, frame.stage, max_stage, 16u64, limit, fid) is .Some(e) { return .Some(e) }
+            fid += 1u64
+        } else if frame.stage != 0i32 {
+            return .Some(.UnexpectedFixedRegion)
+        }
+    } else if frame.saved != 0i32 || frame.stage != 0i32 || frame.env.len() > 0 || frame.snapshots.len() > 0 {
+        return .Some(.UnexpectedFixedRegion)
+    }
+    cf_collect_tail_fixed(f, program, frame, x86, mut fixed, mut fid)
+}
+
+priv fn cf_collect_tail_fixed(
+    f: BirFunction,
+    program: Option<NativeProgram>,
+    frame: NativeFrame,
+    x86: bool,
+    mut fixed: Vec<FrameSpan>,
+    mut fid: u64,
+) -> Option<FrameRefusal> {
+    let limit = frame.bytes
+    let need_deadlines = program is .Some(p) && (f.budget is .Some || !(p.steps is .Off))
+    if need_deadlines {
+        if frame.deadlines == 0i32 { return .Some(.MissingFixedRegion) }
+        if cf_push_fixed(mut fixed, frame.deadlines, 48u64, 8u64, limit, fid) is .Some(e) { return .Some(e) }
+        fid += 1u64
+    } else if frame.deadlines != 0i32 {
+        return .Some(.UnexpectedFixedRegion)
+    }
+    let (gp_allowed, fp_allowed) = native_callee_masks(x86)
+    if (frame.callee_gp & (0xffffu16 ^ gp_allowed)) != 0u16 || (frame.callee_fp & (0xffffu16 ^ fp_allowed)) != 0u16 {
+        return .Some(.InvalidCalleeSave)
+    }
+    if frame.callee_gp != 0u16 {
+        if frame.callee_gp_off == 0i32 { return .Some(.MissingFixedRegion) }
+        let gp_size = native_callee_count(frame.callee_gp) * 8u64
+        if cf_push_fixed(mut fixed, frame.callee_gp_off, gp_size, 8u64, limit, fid) is .Some(e) { return .Some(e) }
+        fid += 1u64
+    } else if frame.callee_gp_off != 0i32 {
+        return .Some(.UnexpectedFixedRegion)
+    }
+    if frame.callee_fp != 0u16 {
+        if frame.callee_fp_off == 0i32 { return .Some(.MissingFixedRegion) }
+        let fp_size = native_callee_count(frame.callee_fp) * 8u64
+        if cf_push_fixed(mut fixed, frame.callee_fp_off, fp_size, 8u64, limit, fid) is .Some(e) { return .Some(e) }
+    } else if frame.callee_fp_off != 0i32 {
+        return .Some(.UnexpectedFixedRegion)
+    }
+    .None
+}
+
+priv struct BlockFacts {
+    priv use_bits: Vec<u64>
+    priv def_bits: Vec<u64>
+    priv block_flat_start: Vec<u64>
+    priv full_kills: Vec<bool>
+    priv ret_drops: Vec<Vec<u64>>
+}
+
+priv fn build_block_facts(
+    m: BirModule,
+    mut memo: AbiMemo,
+    f: BirFunction,
+    program: Option<NativeProgram>,
+    owned: Vec<bool>,
+    mut pin_lives: Vec<SpillLife>,
+    mut must_exist: Vec<bool>,
+) -> Result<BlockFacts, FrameRefusal> {
+    let n = f.reg_types.len()
+    let total = n + f.slots.len()
+    let words = if total == 0 { 0u64 } else { (total + 63) / 64 }
+    let nb = f.blocks.len()
+    let use_bits = Vec.filled(nb * words, 0u64)
+    let def_bits = Vec.filled(nb * words, 0u64)
+    let block_flat_start = Vec.filled(nb, 0u64)
+    let full_kills: Vec<bool> = []
+    let ret_drops: Vec<Vec<u64>> = []
+    let states: Vec<SlotState> = []
+    let ids = LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+    for b in 0..nb {
+        let block = f.blocks[b]
+        let base = b * words
+        block_flat_start[b] = full_kills.len()
+        if f.counted is .Some(own) {
+            states.clear()
+            states.append_copy(own.blocks[b].entry)
+            for r in own.blocks[b].dead_on_entry {
+                let ri = r.to_u64()
+                if ri >= n { return .Err(.LocalOutOfRange) }
+                must_exist[ri] = true
+                if !cf_bit_has(def_bits, base, ri) { cf_bit_set(mut use_bits, base, ri) }
+            }
+        }
+        for ii in 0..block.insts.len() {
+            let inst = block.insts[ii]
+            slot_clear_locals(mut ids)
+            BirIds.push_locals(inst.op, mut ids)
+            spill_reads(mut ids.reads, inst, program, block.id, ii)
+            if f.counted is .Some(own) {
+                for r in own.blocks[b].insts[ii].dead_uses { ids.reads.push(r) }
+            }
+            for r in ids.reads {
+                let ri = r.to_u64()
+                if ri >= n { return .Err(.LocalOutOfRange) }
+                must_exist[ri] = true
+                if !cf_bit_has(def_bits, base, ri) { cf_bit_set(mut use_bits, base, ri) }
+            }
+            let is_full_kill = false
+            for s in ids.slots {
+                let si = s.to_u64()
+                if si >= f.slots.len() { return .Err(.LocalOutOfRange) }
+                let idx = n + si
+                must_exist[idx] = true
+                let full = inst.op is .StorePlace { place, .. } && place.projections.len() == 0 && place.root == s
+                let replace = inst.ownership is .Some(.Replace) || (owned[si] && !(states[si] is .Uninit))
+                if full && !replace {
+                    is_full_kill = true
+                    cf_bit_set(mut def_bits, base, idx)
+                } else if !cf_bit_has(def_bits, base, idx) {
+                    cf_bit_set(mut use_bits, base, idx)
+                }
+            }
+            full_kills.push(is_full_kill)
+            for r in ids.defs {
+                let ri = r.to_u64()
+                if ri >= n { return .Err(.LocalOutOfRange) }
+                must_exist[ri] = true
+                cf_bit_set(mut def_bits, base, ri)
+            }
+            spill_lenders(m, mut memo, f, inst, program, ids, mut pin_lives)
+            if f.counted is .Some(own) {
+                let info = own.blocks[b].insts[ii]
+                if info.unused_def is .Some(r) {
+                    let ri = r.to_u64()
+                    if ri >= n { return .Err(.LocalOutOfRange) }
+                    must_exist[ri] = true
+                }
+                step_ownership(mut states, info)
+            }
+        }
+        match block.term {
+            .Branch { cond: r, .. } | .Switch { discr: r, .. } | .Return { value: r, .. } => {
+                let ri = r.to_u64()
+                if ri >= n { return .Err(.LocalOutOfRange) }
+                must_exist[ri] = true
+                if !cf_bit_has(def_bits, base, ri) { cf_bit_set(mut use_bits, base, ri) }
+            }
+            .Trap | .Jump | .Interrupt => ()
+        }
+        let drops: Vec<u64> = []
+        if block.term is .Return || block.term is .Interrupt {
+            for i in 0..states.len() {
+                if owned[i] && dropped_at_return(f.slots[i]) && !(states[i] is .Uninit) {
+                    let idx = n + i
+                    must_exist[idx] = true
+                    drops.push(idx)
+                    if !cf_bit_has(def_bits, base, idx) { cf_bit_set(mut use_bits, base, idx) }
+                }
+            }
+        }
+        ret_drops.push(drops)
+        for succ in successors(block.term) {
+            if succ.to_u64() >= nb { return .Err(.LocalOutOfRange) }
+        }
+    }
+    .Ok(BlockFacts {
+        use_bits: move use_bits,
+        def_bits: move def_bits,
+        block_flat_start: move block_flat_start,
+        full_kills: move full_kills,
+        ret_drops: move ret_drops,
+    })
+}
+
+priv struct FrameAdjacency {
+    priv overlaps: Vec<Vec<u64>>
+    priv use_adj: bool
+    priv any_overlap: bool
+}
+
+priv fn build_frame_overlaps(cell_spans: Vec<FrameSpan>, total: u64) -> FrameAdjacency {
+    let overlaps: Vec<Vec<u64>> = []
+    for _ in 0..total { overlaps.push([]) }
+    let use_adj = true
+    let edges = 0u64
+    let any_overlap = false
+    for i in 0..cell_spans.len() {
+        if !use_adj { break }
+        let a = cell_spans[i]
+        if a.pinned { continue }
+        let j = i + 1
+        while j < cell_spans.len() && cell_spans[j].lo < a.hi {
+            let b = cell_spans[j]
+            any_overlap = true
+            edges += 1u64
+            if edges > 65536u64 {
+                use_adj = false
+                overlaps = []
+                break
+            }
+            overlaps[a.id].push(b.id)
+            overlaps[b.id].push(a.id)
+            j += 1
+        }
+    }
+    FrameAdjacency { overlaps: move overlaps, use_adj, any_overlap }
+}
+
+priv fn solve_frame_liveness(f: BirFunction, bits: BlockFacts, words: u64) -> Option<Vec<u64>> {
+    let nb = f.blocks.len()
+    let live_in = Vec.filled(nb * words, 0u64)
+    let live_out = Vec.filled(nb * words, 0u64)
+    let cap = 16u64 * (nb + 1u64)
+    let iter = 0u64
+    let changed = true
+    while changed {
+        if iter >= cap { return .None }
+        iter += 1u64
+        changed = false
+        let bi = nb
+        while bi > 0 {
+            bi -= 1
+            let base = bi * words
+            for w in 0..words { live_out[base + w] = 0u64 }
+            for succ in successors(f.blocks[bi].term) {
+                let sbase = succ.to_u64() * words
+                for w in 0..words { live_out[base + w] = live_out[base + w] | live_in[sbase + w] }
+            }
+            for w in 0..words {
+                let next_in = bits.use_bits[base + w] | (live_out[base + w] & (bits.def_bits[base + w] ^ 0xFFFF_FFFF_FFFF_FFFFu64))
+                if next_in != live_in[base + w] {
+                    live_in[base + w] = next_in
+                    changed = true
+                }
+            }
+        }
+    }
+    .Some(live_out)
+}
+
+priv fn check_frame_conflicts(
+    m: BirModule,
+    f: BirFunction,
+    program: Option<NativeProgram>,
+    adj: FrameAdjacency,
+    live_out: Vec<u64>,
+    facts: BlockFacts,
+    span_of: Vec<FrameSpan>,
+) -> Option<FrameRefusal> {
+    let n = f.reg_types.len()
+    let total = n + f.slots.len()
+    let words = if total == 0 { 0u64 } else { (total + 63) / 64 }
+    let nb = f.blocks.len()
+    let use_adj = adj.use_adj
+    let active = active_set_new(words)
+    let kills: Vec<u64> = []
+    let ids = LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+    for b in 0..nb {
+        let block = f.blocks[b]
+        let base = b * words
+        active_set_load(mut active, live_out, base, words)
+        for w in active.nonempty {
+            let cur = active.words[w]
+            while cur != 0u64 {
+                let i = w * 64u64 + cur.trailing_zeros()
+                if i >= total { break }
+                if !use_adj || adj.overlaps[i].len() > 0 {
+                    if cf_check_conflict(i, active, adj.overlaps, use_adj, span_of) is .Some(e) { return .Some(e) }
+                }
+                cur = cur & (cur - 1u64)
+            }
+        }
+        for idx in facts.ret_drops[b] {
+            active_set_insert(mut active, idx)
+            if !use_adj || adj.overlaps[idx].len() > 0 {
+                if cf_check_conflict(idx, active, adj.overlaps, use_adj, span_of) is .Some(e) { return .Some(e) }
+            }
+        }
+        match block.term {
+            .Branch { cond: r, .. } | .Switch { discr: r, .. } | .Return { value: r, .. } => {
+                let ri = r.to_u64()
+                active_set_insert(mut active, ri)
+                if !use_adj || adj.overlaps[ri].len() > 0 {
+                    if cf_check_conflict(ri, active, adj.overlaps, use_adj, span_of) is .Some(e) { return .Some(e) }
+                }
+            }
+            .Trap | .Jump | .Interrupt => ()
+        }
+        let ii = block.insts.len()
+        while ii > 0 {
+            ii -= 1
+            let inst = block.insts[ii]
+            slot_clear_locals(mut ids)
+            BirIds.push_locals(inst.op, mut ids)
+            spill_reads(mut ids.reads, inst, program, block.id, ii)
+            kills.clear()
+            for r in ids.defs {
+                let ri = r.to_u64()
+                active_set_insert(mut active, ri)
+                kills.push(ri)
+            }
+            if f.counted is .Some(own) {
+                for r in own.blocks[b].insts[ii].dead_uses { ids.reads.push(r) }
+                if own.blocks[b].insts[ii].unused_def is .Some(r) {
+                    let ri = r.to_u64()
+                    active_set_insert(mut active, ri)
+                    kills.push(ri)
+                }
+            }
+            let is_full_kill = facts.full_kills[facts.block_flat_start[b] + ii]
+            // Only an exact handoff can share the store's closed endpoint. Check the
+            // source against every other live cell, including any partial overlap.
+            if is_full_kill && array_store_source(m, f, inst, program) is .Some(src) && !active_set_has(active, src) {
+                let slot = n + ids.slots[0].to_u64()
+                if span_of[src].lo == span_of[slot].lo && span_of[src].hi == span_of[slot].hi {
+                    active_set_remove(mut active, slot)
+                    ids.slots.clear()
+                }
+            }
+            for s in ids.slots {
+                let idx = n + s.to_u64()
+                active_set_insert(mut active, idx)
+                let kills_s = is_full_kill && inst.op is .StorePlace { place, .. } && place.root == s
+                if kills_s { kills.push(idx) }
+            }
+            for r in ids.reads {
+                active_set_insert(mut active, r.to_u64())
+            }
+            for r in ids.defs {
+                let ri = r.to_u64()
+                if !use_adj || adj.overlaps[ri].len() > 0 {
+                    if cf_check_conflict(ri, active, adj.overlaps, use_adj, span_of) is .Some(e) { return .Some(e) }
+                }
+            }
+            for s in ids.slots {
+                let idx = n + s.to_u64()
+                if !use_adj || adj.overlaps[idx].len() > 0 {
+                    if cf_check_conflict(idx, active, adj.overlaps, use_adj, span_of) is .Some(e) { return .Some(e) }
+                }
+            }
+            for r in ids.reads {
+                let ri = r.to_u64()
+                if !use_adj || adj.overlaps[ri].len() > 0 {
+                    if cf_check_conflict(ri, active, adj.overlaps, use_adj, span_of) is .Some(e) { return .Some(e) }
+                }
+            }
+            if f.counted is .Some(own) && own.blocks[b].insts[ii].unused_def is .Some(r) {
+                let ri = r.to_u64()
+                if !use_adj || adj.overlaps[ri].len() > 0 {
+                    if cf_check_conflict(ri, active, adj.overlaps, use_adj, span_of) is .Some(e) { return .Some(e) }
+                }
+            }
+            for k in kills { active_set_remove(mut active, k) }
+            for r in ids.reads { active_set_insert(mut active, r.to_u64()) }
+            for s in ids.slots {
+                let kills_s = is_full_kill && inst.op is .StorePlace { place, .. } && place.root == s
+                if !kills_s { active_set_insert(mut active, n + s.to_u64()) }
+            }
+        }
+        if f.counted is .Some(own) {
+            for r in own.blocks[b].dead_on_entry {
+                let ri = r.to_u64()
+                active_set_insert(mut active, ri)
+                if !use_adj || adj.overlaps[ri].len() > 0 {
+                    if cf_check_conflict(ri, active, adj.overlaps, use_adj, span_of) is .Some(e) { return .Some(e) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Independently validate `frame` against `f`, `sig`, `program`, and target `x86`.
+/// Returns `.None` when valid, or `.Some(reason)` on the first violated invariant.
+priv fn check_stack_slots(
+    m: BirModule,
+    mut memo: AbiMemo,
+    f: BirFunction,
+    sig: NativeSig,
+    program: Option<NativeProgram>,
+    frame: NativeFrame,
+    x86: bool,
+) -> Option<FrameRefusal> {
+    if frame.bytes % 16u64 != 0u64 { return .Some(.UnalignedFrame) }
+    if frame.bytes >= 0x100_0000u64 || (x86 && frame.bytes > 1048576u64) { return .Some(.FrameTooLarge) }
+    let n = f.reg_types.len()
+    let total = n + f.slots.len()
+    if frame.homes.cells.len() != total || frame.indirect.len() != f.slots.len() || frame.guard.len() != f.slots.len() {
+        return .Some(.CountMismatch)
+    }
+    let owned = Vec.filled(f.slots.len(), false)
+    if f.counted is .Some(own) {
+        if !counted_bounds_ok(own, f) { return .Some(.InvalidOwnership) }
+        for i in 0..f.slots.len() {
+            owned[i] = !own.slots[i].borrowed && owns_buf(m, f.slots[i].ty, mut memo)
+        }
+    }
+
+    // 1. Independently derive pinned cells and verify fixed regions.
+    let pin_lives = Vec.filled(total, SpillLife {})
+    let must_exist = Vec.filled(total, false)
+    for i in 0..f.slots.len() {
+        let s = f.slots[i]
+        if s.guarded || !(s.kind is .Temp | .Local) {
+            pin_lives[n + i].pin = true
+            must_exist[n + i] = true
+        }
+    }
+    if sig.args.len() != f.params.len() { return .Some(.CountMismatch) }
+    let exp_indirect = Vec.filled(f.slots.len(), false)
+    for pi in 0..f.params.len() {
+        let si = f.params[pi].slot.to_u64()
+        if si >= f.slots.len() { return .Some(.LocalOutOfRange) }
+        exp_indirect[si] = sig.args[pi].indirect
+        pin_lives[n + si].pin = true
+        must_exist[n + si] = true
+    }
+    for si in 0..f.slots.len() {
+        if frame.indirect[si] != exp_indirect[si] { return .Some(.CountMismatch) }
+    }
+
+    // 2. Build per-block use/def bitsets, flat full-kill flags, and pin mask in one forward scan.
+    let words = if total == 0 { 0u64 } else { (total + 63) / 64 }
+    let facts = match build_block_facts(m, mut memo, f, program, owned, mut pin_lives, mut must_exist) {
+        .Ok(v) => v
+        .Err(e) => return .Some(e)
+    }
+
+    // 3. Validate each cell's canonical size, alignment, over-16 slack, and bounds.
+    let cell_spans: Vec<FrameSpan> = []
+    let span_of = Vec.filled(total, FrameSpan { lo: 0u64, hi: 0u64, id: 0u64, pinned: false })
+    for i in 0..total {
+        let c = frame.homes.cells[i]
+        let ty = if i < n { f.reg_types[i] } else { f.slots[i - n].ty }
+        let exp = if i >= n && frame.indirect[i - n] { TypeLayout { size: 8u64, align: 8u64 } }
+            else { type_layout(m, mut memo, ty) ?? return .Some(.MissingLayout) }
+        if c.size == 0u64 {
+            if c.depth != 0u64 { return .Some(.InvalidCell) }
+            if f.counted is .None || must_exist[i] { return .Some(.MissingCell) }
+            continue
+        }
+        let exp_size = if exp.size == 0u64 { 8u64 } else { exp.size }
+        let exp_align = if exp.size == 0u64 && exp.align <= 1u64 { 8u64 } else { exp.align }
+        if c.size != exp_size || c.align != exp_align { return .Some(.InvalidCell) }
+        let .Some(ext) = cf_checked_extent(c.size, c.align, frame.bytes) else { return .Some(.CellOutOfBounds) }
+        if c.depth < ext || c.depth > frame.bytes { return .Some(.CellOutOfBounds) }
+        let eff = cf_eff_align(c.align)
+        if eff > 1u64 && c.depth % eff != 0u64 { return .Some(.CellMisaligned) }
+        let sp = FrameSpan { lo: c.depth - ext, hi: c.depth, id: i, pinned: pin_lives[i].pin }
+        cell_spans.push(sp)
+        span_of[i] = sp
+    }
+
+    // 4. Validate fixed regions and pairwise disjointness (fixed vs fixed, fixed vs cells, pinned vs cells).
+    let fixed: Vec<FrameSpan> = []
+    if cf_collect_fixed(m, mut memo, f, sig, program, frame, x86, mut fixed) is .Some(e) { return .Some(e) }
+    fixed.sort_by(|a: FrameSpan, b: FrameSpan| -> Ordering { a.lo.cmp(b.lo).then(a.hi.cmp(b.hi)) })
+    for i in 1..fixed.len() {
+        if fixed[i].lo < fixed[i - 1].hi { return .Some(.FixedOverlap) }
+    }
+    cell_spans.sort_by(|a: FrameSpan, b: FrameSpan| -> Ordering { a.lo.cmp(b.lo).then(a.hi.cmp(b.hi)) })
+    let fi = 0u64
+    for cs in cell_spans {
+        while fi < fixed.len() && fixed[fi].hi <= cs.lo { fi += 1u64 }
+        if fi < fixed.len() && cf_spans_overlap(fixed[fi], cs) { return .Some(.FixedCellOverlap) }
+    }
+
+    // Check pinned-vs-any-cell overlaps in a single O(N) sweep over the
+    // `(lo, hi)`-sorted spans so we can exit the pair loop immediately past
+    // the adjacency cap without risking a missed pinned overlap.
+    let max_hi = 0u64
+    let max_pin_hi = 0u64
+    for cs in cell_spans {
+        if cs.lo < max_pin_hi || (cs.pinned && cs.lo < max_hi) { return .Some(.PinnedOverlap) }
+        if cs.hi > max_hi { max_hi = cs.hi }
+        if cs.pinned && cs.hi > max_pin_hi { max_pin_hi = cs.hi }
+    }
+
+    // Build a bounded physical-overlap adjacency list among non-empty unpinned cells.
+    // If physical overlap density exceeds 65,536 pairs (e.g., 50k sequential temps
+    // reusing one word), drop the adjacency list and stop scanning immediately;
+    // the liveness walk falls back to scanning live bits so time and memory stay bounded.
+    let adjacency = build_frame_overlaps(cell_spans, total)
+
+    // 5. Fast exit if no unpinned cells share bytes (e.g., bump-allocated frames).
+    if !adjacency.any_overlap || words == 0u64 { return .None }
+
+    // 6. Independent backward bitset liveness fixpoint (bounded).
+    let .Some(live_out) = solve_frame_liveness(f, facts, words) else { return .Some(.FixpointCap) }
+
+    // 7. Backward closed-interval conflict check at every block exit, instruction, and entry.
+    check_frame_conflicts(m, f, program, adjacency, live_out, facts, span_of)
+}

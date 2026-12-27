@@ -1,0 +1,784 @@
+/// The compiler is the only source of C declarations. This reader extracts the declarations the
+/// binding schema names and proves each one matches: symbol, return, parameter order and type,
+/// record field order and names, fieldless-enum tags, and tagged-union tag/body layout.
+namespace blood_swift;
+
+pub struct CParam {
+    ctype: str,
+    name: str,
+}
+
+pub struct CFunc {
+    ret: str,
+    name: str,
+    params: Vec<CParam>,
+}
+
+pub struct CBlock {
+    name: str,
+    lines: Vec<str>,
+}
+
+pub struct CEnumCase {
+    name: str,
+    value: i64,
+}
+
+pub struct CEnum {
+    name: str,
+    cases: Vec<CEnumCase>,
+}
+
+pub struct CTypedef {
+    name: str,
+    ctype: str,
+}
+
+pub struct Header {
+    funcs: Vec<CFunc>,
+    blocks: Vec<CBlock>,
+    enums: Vec<CEnum>,
+    typedefs: Vec<CTypedef>,
+    lines: Vec<str>,
+    problems: Vec<str>,
+}
+
+@derive(Copy)
+pub struct Report {
+    pub symbols: u64,
+    pub types: u64,
+}
+
+priv fn type_error(why: str) -> Fault {
+    Fault { line: 0u64, why: why.clone() }
+}
+
+/// A C type with single spaces and no space before `*`, so `const uint8_t *` is `const uint8_t*`.
+pub fn canonical_type(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    let pending: bool = false
+    let i: u64 = 0u64
+    while i < s.len {
+        let c: u8 = s.byte(i)
+        if c == ' ' || c == '\t' {
+            pending = true
+        } else {
+            if pending && out.len() > 0u64 && c != '*' && out.byte(out.len() - 1u64) != '*' {
+                out.push_byte(' ')
+            }
+            out.push_byte(c)
+            pending = false
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn strip_comments(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len)
+    let i: u64 = 0u64
+    let in_comment: bool = false
+    while i < text.len {
+        if !in_comment && i + 1u64 < text.len && text.byte(i) == '/' && text.byte(i + 1u64) == '*' {
+            in_comment = true
+            i += 2u64
+        } else if in_comment && i + 1u64 < text.len && text.byte(i) == '*' && text.byte(i + 1u64) == '/' {
+            in_comment = false
+            i += 2u64
+        } else {
+            if !in_comment { out.push_byte(text.byte(i)) }
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn join_before_last(words: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i + 1u64 < words.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push(words[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Splits a C parameter or field into its type and name, moving leading `*`s from the name
+/// token onto the type: `uint8_t *out_ptr` is type `uint8_t*`, name `out_ptr`.
+priv fn split_ptr_name(words: Vec<str>) -> (str, str) {
+    let last: str = words[words.len() - 1u64]
+    let stars: u64 = 0u64
+    while stars < last.len && last.byte(stars) == '*' { stars += 1u64 }
+    let name: str = last[stars..last.len].clone()
+    let base: str = join_before_last(words)
+    let out: str = base.clone()
+    let s: u64 = 0u64
+    while s < stars {
+        out.push("*")
+        s += 1u64
+    }
+    (canonical_type(out), name)
+}
+
+priv fn parse_param(text: str) -> CParam {
+    let t: str = text.trim()
+    let words: Vec<str> = std.text.split_whitespace(t)
+    if words.len() < 2u64 { return CParam { ctype: canonical_type(t), name: "" } }
+    let (ctype, name): (str, str) = split_ptr_name(words)
+    CParam { ctype: ctype, name: name }
+}
+
+priv fn parse_func(line: str) -> Option<CFunc> {
+    if !line.starts_with("extern ") || !line.ends_with(";") { return .None }
+    let inner: str = line[7u64..line.len - 1u64]
+    let open: u64 = find_opt(inner, "(")?
+    let close: u64 = find_opt(inner, ")")?
+    if close < open { return .None }
+    let head: str = inner[0u64..open].trim()
+    let head_words: Vec<str> = std.text.split_whitespace(head)
+    if head_words.len() < 2u64 { return .None }
+    let (ret, name): (str, str) = split_ptr_name(head_words)
+    let params: Vec<CParam> = Vec.new()
+    let inside: str = inner[open + 1u64..close].trim()
+    if inside == "void" { () } else if inside.len > 0u64 {
+        let parts: Vec<str> = inside.split(",")
+        for part in parts { params.push(parse_param(part)) }
+    }
+    .Some(CFunc { ret: ret, name: name, params: params })
+}
+
+/// Strips one leading `<prefix><N>)` alignment specifier when `N` is a non-zero-prefixed ASCII
+/// decimal positive power of two followed by a space or tab. Malformed or duplicate specifiers
+/// stay intact so callers fail closed.
+priv fn strip_align_prefix(text: str, prefix: str) -> str {
+    if !text.starts_with(prefix) { return text.clone() }
+    let start: u64 = prefix.len()
+    let .Some(rel_close) = find_opt(text[start..text.len()], ")") else { return text.clone() }
+    if rel_close == 0 { return text.clone() }
+    let close: u64 = start + rel_close
+    let digits: str = text[start..close]
+    if digits.byte(0) == '0' { return text.clone() }
+    let i: u64 = 0
+    while i < digits.len() {
+        let b: u8 = digits.byte(i)
+        if b < '0' || b > '9' { return text.clone() }
+        i += 1
+    }
+    let .Some(n) = parse_u64_opt(digits) else { return text.clone() }
+    if n == 0 || (n & (n - 1)) != 0 { return text.clone() }
+    if close + 1 >= text.len() { return text.clone() }
+    let sep: u8 = text.byte(close + 1)
+    if sep != ' ' && sep != '\t' { return text.clone() }
+    text[close + 1..text.len()].trim()
+}
+
+priv fn parse_field_line(line: str) -> Option<CParam> {
+    let t: str = line.trim()
+    if !t.ends_with(";") { return .None }
+    let body: str = strip_align_prefix(t[0..t.len() - 1].trim(), "_Alignas(")
+    if body.len == 0u64 || body.contains("{") || body.contains("}") { return .None }
+    let words: Vec<str> = std.text.split_whitespace(body)
+    if words.len() < 2u64 { return .None }
+    let (ctype, name): (str, str) = split_ptr_name(words)
+    .Some(CParam { ctype: ctype, name: name })
+}
+
+priv fn parse_enum_case(line: str) -> Option<CEnumCase> {
+    let t: str = line.trim()
+    let body: str = if t.ends_with(",") { t[0u64..t.len - 1u64].trim() } else { t.clone() }
+    let eq: u64 = find_opt(body, "=")?
+    let name: str = body[0u64..eq].trim()
+    let value: i64 = parse_i64_opt(body[eq + 1u64..body.len].trim())?
+    .Some(CEnumCase { name: name.clone(), value: value })
+}
+
+/// Parses the declarations a compiler-emitted header carries. Anything else is left in `lines`
+/// for the static-assert checks.
+pub fn parse_header(text: str) -> Header {
+    let stripped: str = strip_comments(text)
+    let raw: Vec<view str> = std.text.lines_views(stripped)
+    let lines: Vec<str> = Vec.new()
+    for r in raw {
+        let t: str = r.trim()
+        if t.len > 0u64 { lines.push(t.clone()) }
+    }
+    let funcs: Vec<CFunc> = Vec.new()
+    let blocks: Vec<CBlock> = Vec.new()
+    let enums: Vec<CEnum> = Vec.new()
+    let typedefs: Vec<CTypedef> = Vec.new()
+    let problems: Vec<str> = Vec.new()
+    let pending_enum: str = ""
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i]
+        if line.starts_with("typedef struct ") && line.ends_with("{") {
+            let open_name: str =
+                strip_align_prefix(line[15..line.len() - 1].trim(), "BLOOD_ALIGN(")
+            let body: Vec<str> = Vec.new()
+            let depth: u64 = 1u64
+            i += 1u64
+            let closed: bool = false
+            while i < lines.len() {
+                let l: str = lines[i]
+                if l.starts_with("union {") { depth += 1u64 }
+                if l.starts_with("}") {
+                    depth -= 1u64
+                    if depth == 0u64 {
+                        let close: str = l.trim()
+                        if !close.ends_with(";") {
+                            problems.push("struct `$open_name` does not close with `};`")
+                        } else {
+                            let name: str = close[1u64..close.len - 1u64].trim()
+                            if name != open_name { problems.push("struct `$open_name` closes as `$name`") }
+                            blocks.push(CBlock { name: name.clone(), lines: body.clone() })
+                        }
+                        closed = true
+                        break
+                    }
+                }
+                body.push(l.clone())
+                i += 1u64
+            }
+            if !closed { problems.push("struct `$open_name` is not closed") }
+        } else if line.starts_with("typedef ") && line.ends_with(";") {
+            let inner: str = line[8u64..line.len - 1u64].trim()
+            let words: Vec<str> = std.text.split_whitespace(inner)
+            if words.len() >= 2u64 {
+                let name: str = words[words.len() - 1u64].clone()
+                typedefs.push(CTypedef { name: name.clone(), ctype: canonical_type(join_before_last(words)) })
+                pending_enum = name
+            } else {
+                problems.push("cannot read typedef `$line`")
+            }
+        } else if line == "enum {" {
+            if pending_enum.len == 0u64 { problems.push("enum block has no preceding typedef") }
+            let cases: Vec<CEnumCase> = Vec.new()
+            i += 1u64
+            while i < lines.len() && lines[i] != "};" {
+                match parse_enum_case(lines[i]) {
+                    .Some(c) => cases.push(c),
+                    .None => problems.push("cannot read enum constant `${lines[i]}`"),
+                }
+                i += 1u64
+            }
+            if i >= lines.len() { problems.push("enum block for `$pending_enum` is not closed") }
+            enums.push(CEnum { name: pending_enum.clone(), cases: cases })
+            pending_enum = ""
+        } else if line.starts_with("extern \"C\"") {
+            ()
+        } else if line.starts_with("extern ") && line.ends_with(";") {
+            match parse_func(line) {
+                .Some(f) => funcs.push(f),
+                .None => problems.push("cannot read declaration `$line`"),
+            }
+        } else if line.starts_with("extern ") {
+            problems.push("cannot read declaration `$line`")
+        }
+        i += 1u64
+    }
+    Header { funcs: funcs, blocks: blocks, enums: enums, typedefs: typedefs, lines: lines, problems: problems }
+}
+
+pub fn c_named(s: Schema, name: str) -> str {
+    "${s.types}$name"
+}
+
+/// The compiler capitalizes a variant name in C (text -> Text); the schema keeps the
+/// Swift-facing lowerCamel spelling and this one rule derives the C spelling.
+pub fn c_variant(name: str) -> str {
+    if name.len == 0u64 { return name.clone() }
+    let b: u8 = name.byte(0u64)
+    let up: u8 = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len)
+    out.push_byte(up)
+    out.push_bytes(name[1u64..name.len])
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn c_of_ty(s: Schema, ty: Ty) -> str {
+    match ty {
+        Ty.Str | Ty.Bytes => "const uint8_t*",
+        Ty.Bool => "bool",
+        Ty.Scalar { scalar } => scalar.c_type(),
+        Ty.Named { name } => match repr_of_enum(s, name) {
+            .Some(repr) if wire_enum(s, name) => repr.c_type(),
+            _ => c_named(s, name),
+        },
+        Ty.Handle { .. } => "uint64_t",
+    }
+}
+
+priv fn c_out_scalar(s: Schema, ty: Ty) -> str fails { Fault } {
+    match ty {
+        Ty.Bool => "bool*",
+        Ty.Scalar { scalar } => "${scalar.c_type()}*",
+        Ty.Named { name } => match repr_of_enum(s, name) {
+            .Some(repr) if wire_enum(s, name) => "${repr.c_type()}*",
+            _ => fail type_error("flat output field `$name` is not a scalar or wire enum"),
+        },
+        _ => fail type_error("flat output field has no scalar wire type"),
+    }
+}
+
+priv fn c_out_of_ty(s: Schema, ty: Ty) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match ty {
+        Ty.Str | Ty.Bytes => {
+            out.push("uint8_t*")
+            out.push("size_t")
+            out.push("uint64_t*")
+        }
+        Ty.Bool => out.push("bool*"),
+        Ty.Scalar { scalar } => out.push("${scalar.c_type()}*"),
+        Ty.Named { name } => out.push("${c_of_ty(s, Ty.Named { name: name.clone() })}*"),
+        Ty.Handle { .. } => out.push("uint64_t*"),
+    }
+    out
+}
+
+priv fn expected_params(s: Schema, f: FnDecl) -> Vec<str> fails { Fault } {
+    let out: Vec<str> = Vec.new()
+    for p in f.params {
+        if flat_type(s, p.ty) {
+            for leaf in flat_leaves(s, p.ty, 1u64)? { out.push(leaf_c_type(s, leaf)?) }
+            continue
+        }
+        match p.ty {
+            Ty.Str | Ty.Bytes => {
+                out.push("const uint8_t*")
+                out.push("size_t")
+            }
+            Ty.Bool => out.push("bool"),
+            Ty.Scalar { scalar } => out.push(scalar.c_type()),
+            Ty.Named { name } => out.push(c_of_ty(s, Ty.Named { name: name.clone() })),
+            Ty.Handle { .. } => out.push("uint64_t"),
+        }
+    }
+    if f.error is .Some(_) {
+        match f.ret {
+            Ret.Unit => (),
+            Ret.Optional { ty } => {
+                out.push("bool*")
+                for t in c_out_of_ty(s, ty) { out.push(t.clone()) }
+            }
+            Ret.Plain { ty } => {
+                match ty {
+                    Ty.Str | Ty.Bytes => {
+                        out.push("uint8_t*")
+                        out.push("size_t")
+                        out.push("uint64_t*")
+                    }
+                    _ => for t in c_out_of_ty(s, ty) { out.push(t.clone()) },
+                }
+            }
+        }
+        out.push("uint8_t*")
+        out.push("size_t")
+    } else {
+        match f.ret {
+            Ret.Plain { ty } => if flat_type(s, ty) {
+                for leaf in flat_leaves(s, ty, 1u64)? { out.push(c_out_scalar(s, leaf.ty)?) }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn expected_ret(s: Schema, f: FnDecl) -> str {
+    if f.error is .Some(_) { return "int32_t" }
+    match f.ret {
+        Ret.Unit => "void",
+        Ret.Plain { ty } => if flat_type(s, ty) { "void" } else {
+            match ty {
+                Ty.Str | Ty.Bytes => "int32_t",
+                _ => c_of_ty(s, ty),
+            }
+        },
+        Ret.Optional { .. } => "int32_t",
+    }
+}
+
+priv const SIZE_ASSERT_PREFIX: str = "_Static_assert(sizeof("
+priv const ALIGN_ASSERT_PREFIX: str = "_Static_assert(_Alignof("
+priv const ASSERT_SUFFIX: str = ") == "
+
+priv struct HeaderIndex {
+    priv funcs: Map<str, u64>,
+    priv blocks: Map<str, u64>,
+    priv enums: Map<str, u64>,
+    priv typedefs: Map<str, u64>,
+    priv size_asserts: Set<str>,
+    priv align_asserts: Set<str>,
+}
+
+priv fn record_assert_target(mut set: Set<str>, line: str, prefix: str) {
+    if !line.starts_with(prefix) { return }
+    let found: Option<u64> = try {
+        .Some(std.text.find_from(line, ASSERT_SUFFIX, prefix.len)?)
+    } catch {
+        NotFound {} => .None,
+    }
+    let .Some(end) = found else { return }
+    let _ = set.insert_str_view(line[prefix.len..end])
+}
+
+priv fn build_header_index(h: Header) -> HeaderIndex {
+    let funcs: Map<str, u64> = Map.with_capacity<str, u64>(h.funcs.len())
+    let i: u64 = 0u64
+    while i < h.funcs.len() {
+        let _ = funcs.ensure_str(h.funcs[i].name, i)
+        i += 1u64
+    }
+    let blocks: Map<str, u64> = Map.with_capacity<str, u64>(h.blocks.len())
+    let b: u64 = 0u64
+    while b < h.blocks.len() {
+        let _ = blocks.ensure_str(h.blocks[b].name, b)
+        b += 1u64
+    }
+    let enums: Map<str, u64> = Map.with_capacity<str, u64>(h.enums.len())
+    let e: u64 = 0u64
+    while e < h.enums.len() {
+        let _ = enums.ensure_str(h.enums[e].name, e)
+        e += 1u64
+    }
+    let typedefs: Map<str, u64> = Map.with_capacity<str, u64>(h.typedefs.len())
+    let t: u64 = 0u64
+    while t < h.typedefs.len() {
+        let _ = typedefs.ensure_str(h.typedefs[t].name, t)
+        t += 1u64
+    }
+    let size_asserts: Set<str> = Set.new<str>()
+    let align_asserts: Set<str> = Set.new<str>()
+    let l: u64 = 0u64
+    while l < h.lines.len() {
+        let line: str = h.lines[l]
+        if line.starts_with(SIZE_ASSERT_PREFIX) {
+            record_assert_target(mut size_asserts, line, SIZE_ASSERT_PREFIX)
+        } else if line.starts_with(ALIGN_ASSERT_PREFIX) {
+            record_assert_target(mut align_asserts, line, ALIGN_ASSERT_PREFIX)
+        }
+        l += 1u64
+    }
+    HeaderIndex {
+        funcs: funcs,
+        blocks: blocks,
+        enums: enums,
+        typedefs: typedefs,
+        size_asserts: size_asserts,
+        align_asserts: align_asserts,
+    }
+}
+
+priv fn check_func(s: Schema, h: Header, idx: HeaderIndex, f: FnDecl) -> () fails { Fault } {
+    let .Some(fi) = idx.funcs.get_cloned_str(f.symbol) else {
+        fail type_error("C header has no symbol `${f.symbol}` (fn `${f.name}`)")
+    }
+    let actual: view CFunc = h.funcs[fi]
+    let want_ret: str = expected_ret(s, f)
+    if actual.ret != want_ret {
+        fail type_error("`${f.symbol}`: return is `${actual.ret}`, the schema requires `$want_ret`")
+    }
+    let want: Vec<str> = expected_params(s, f)?
+    if actual.params.len() != want.len() {
+        fail type_error("`${f.symbol}`: ${actual.params.len()} parameters, the schema requires ${want.len()}")
+    }
+    let i: u64 = 0u64
+    while i < want.len() {
+        if actual.params[i].ctype != want[i] {
+            fail type_error("`${f.symbol}` parameter ${i + 1u64}: C says `${actual.params[i].ctype}`, the schema requires `${want[i]}`")
+        }
+        i += 1u64
+    }
+}
+
+priv fn check_flat(s: Schema, h: Header, idx: HeaderIndex, cname: str, fields: Vec<Field>, owner: str, require_assert: bool) -> () fails { Fault } {
+    let .Some(bi) = idx.blocks.get_cloned_str(cname) else {
+        fail type_error("C header has no struct `$cname` for `$owner`")
+    }
+    let block: view CBlock = h.blocks[bi]
+    let actual: Vec<CParam> = Vec.new()
+    for l in block.lines {
+        let .Some(p) = parse_field_line(l) else {
+            fail type_error("`$cname`: cannot read field line `$l`")
+        }
+        actual.push(p)
+    }
+    if actual.len() != fields.len() {
+        fail type_error("`$cname`: ${actual.len()} fields, the schema declares ${fields.len()}")
+    }
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let want: str = c_of_ty(s, fields[i].ty)
+        if actual[i].name != fields[i].name {
+            fail type_error("`$cname.${fields[i].name}`: C names the field `${actual[i].name}`, the schema names it `${fields[i].name}`")
+        }
+        if actual[i].ctype != want {
+            fail type_error("`$cname.${fields[i].name}`: C says `${actual[i].ctype}`, the schema requires `$want`")
+        }
+        i += 1u64
+    }
+    if require_assert && !idx.size_asserts.contains_str(cname) { fail type_error("`$cname`: header has no size static assert") }
+    if require_assert && !idx.align_asserts.contains_str(cname) { fail type_error("`$cname`: header has no alignment static assert") }
+}
+
+priv fn check_record(s: Schema, h: Header, idx: HeaderIndex, r: RecordDecl) -> () fails { Fault } {
+    if r.flat { return }
+    check_flat(s, h, idx, c_named(s, r.name), r.fields, r.name, true)?
+}
+
+priv fn check_enum(s: Schema, h: Header, idx: HeaderIndex, e: EnumDecl) -> () fails { Fault } {
+    if e.wire { return }
+    let cname: str = c_named(s, e.name)
+    let .Some(ti) = idx.typedefs.get_cloned_str(cname) else {
+        fail type_error("C header has no typedef `$cname`")
+    }
+    let td: view CTypedef = h.typedefs[ti]
+    if td.ctype != e.repr.c_type() {
+        fail type_error("`$cname`: typedef is `${td.ctype}`, the schema requires `${e.repr.c_type()}`")
+    }
+    let .Some(ei) = idx.enums.get_cloned_str(cname) else {
+        fail type_error("C header has no enum constants for `$cname`")
+    }
+    let actual: view CEnum = h.enums[ei]
+    if actual.cases.len() != e.cases.len() {
+        fail type_error("`$cname`: ${actual.cases.len()} constants, the schema declares ${e.cases.len()}")
+    }
+    let i: u64 = 0u64
+    while i < e.cases.len() {
+        let want_name: str = "${cname}_${c_variant(e.cases[i].name)}"
+        if actual.cases[i].name != want_name {
+            fail type_error("`$cname` constant ${i + 1u64}: C names `${actual.cases[i].name}`, the schema requires `$want_name`")
+        }
+        if actual.cases[i].value != e.cases[i].value {
+            fail type_error("`$want_name`: C says ${actual.cases[i].value}, the schema says ${e.cases[i].value}")
+        }
+        i += 1u64
+    }
+    if !idx.size_asserts.contains_str(cname) { fail type_error("`$cname`: header has no size static assert") }
+    if !idx.align_asserts.contains_str(cname) { fail type_error("`$cname`: header has no alignment static assert") }
+}
+
+priv fn check_tagged(s: Schema, h: Header, idx: HeaderIndex, t: TaggedDecl) -> () fails { Fault } {
+    let cname: str = c_named(s, t.name)
+    let tag_name: str = "${cname}_Tag"
+    let .Some(ti) = idx.typedefs.get_cloned_str(tag_name) else {
+        fail type_error("C header has no tag typedef `$tag_name`")
+    }
+    let td: view CTypedef = h.typedefs[ti]
+    if td.ctype != t.repr.c_type() {
+        fail type_error("`$tag_name`: typedef is `${td.ctype}`, the schema requires `${t.repr.c_type()}`")
+    }
+    let .Some(ei) = idx.enums.get_cloned_str(tag_name) else {
+        fail type_error("C header has no tag constants for `$cname`")
+    }
+    let tag_enum: view CEnum = h.enums[ei]
+    if tag_enum.cases.len() != t.variants.len() {
+        fail type_error("`$tag_name`: ${tag_enum.cases.len()} constants, the schema declares ${t.variants.len()} variants")
+    }
+    let .Some(bi) = idx.blocks.get_cloned_str(cname) else {
+        fail type_error("C header has no tagged struct `$cname`")
+    }
+    let block: view CBlock = h.blocks[bi]
+    if block.lines.len() < 3u64 { fail type_error("`$cname`: tagged struct is too short") }
+    let .Some(tag_field) = parse_field_line(block.lines[0]) else {
+        fail type_error("`$cname`: cannot read tag field")
+    }
+    if tag_field.name != "tag" || tag_field.ctype != tag_name {
+        fail type_error("`$cname`: first field must be `$tag_name tag`")
+    }
+    if block.lines[1].trim() != "union {" { fail type_error("`$cname`: second line must open the payload union") }
+    if block.lines[block.lines.len() - 1u64].trim() != "} payload;" {
+        fail type_error("`$cname`: last line must close `payload`")
+    }
+    let members: Vec<CParam> = Vec.new()
+    let m: u64 = 2u64
+    while m + 1u64 < block.lines.len() {
+        let .Some(p) = parse_field_line(block.lines[m]) else {
+            fail type_error("`$cname`: cannot read payload member `${block.lines[m]}`")
+        }
+        members.push(p)
+        m += 1u64
+    }
+    let with_payload: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.variants.len() {
+        let v: VariantDecl = t.variants[i]
+        let tag_const: str = "${tag_name}_${c_variant(v.name)}"
+        if tag_enum.cases[i].name != tag_const {
+            fail type_error("`$cname` tag ${i}: C names `${tag_enum.cases[i].name}`, the schema requires `$tag_const`")
+        }
+        if tag_enum.cases[i].value != i.to_i64() {
+            fail type_error("`$tag_const`: C tag ${tag_enum.cases[i].value}, the schema's variant order requires ${i}")
+        }
+        if v.fields.len() > 0u64 {
+            let vc: str = c_variant(v.name)
+            let body_name: str = "${cname}_${vc}_Body"
+            if with_payload >= members.len() {
+                fail type_error("`$cname`: payload member for `$body_name` is missing")
+            }
+            if members[with_payload].name != vc || members[with_payload].ctype != body_name {
+                fail type_error("`$cname`: payload member ${with_payload + 1u64} must be `$body_name $vc`")
+            }
+            check_flat(s, h, idx, body_name, v.fields, "${t.name}.${v.name}", false)?
+            with_payload += 1u64
+        }
+        i += 1u64
+    }
+    if with_payload != members.len() { fail type_error("`$cname`: ${members.len()} payload members, the schema declares $with_payload") }
+    if !idx.size_asserts.contains_str(cname) { fail type_error("`$cname`: header has no size static assert") }
+    if !idx.align_asserts.contains_str(cname) { fail type_error("`$cname`: header has no alignment static assert") }
+}
+
+pub fn runtime_symbol(name: str) -> bool {
+    if name == "blood_thread_enter" { return true }
+    if name == "blood_thread_leave" { return true }
+    if name == "blood_last_trap_code" { return true }
+    if name == "blood_last_trap_msg" { return true }
+    if name == "blood_cdylib_last_trap" { return true }
+    false
+}
+
+priv fn check_runtime_one(h: Header, idx: HeaderIndex, name: str, ret: str, params: Vec<str>) -> () fails { Fault } {
+    let .Some(fi) = idx.funcs.get_cloned_str(name) else {
+        fail type_error("C header is missing the embedding runtime declaration `$name`")
+    }
+    let actual: view CFunc = h.funcs[fi]
+    if actual.ret != ret {
+        fail type_error("`$name`: return is `${actual.ret}`, the embedding runtime requires `$ret`")
+    }
+    if actual.params.len() != params.len() {
+        fail type_error("`$name`: ${actual.params.len()} parameters, the embedding runtime requires ${params.len()}")
+    }
+    let i: u64 = 0u64
+    while i < params.len() {
+        if actual.params[i].ctype != params[i] {
+            fail type_error("`$name` parameter ${i + 1u64}: C says `${actual.params[i].ctype}`, the embedding runtime requires `${params[i]}`")
+        }
+        i += 1u64
+    }
+}
+
+/// The compiler's header owns the five embedding declarations the generated wrapper calls. A header
+/// that omits or changes one cannot host this wrapper.
+priv fn check_runtime(h: Header, idx: HeaderIndex) -> () fails { Fault } {
+    check_runtime_one(h, idx, "blood_thread_enter", "int32_t", Vec.new())?
+    check_runtime_one(h, idx, "blood_thread_leave", "void", Vec.new())?
+    check_runtime_one(h, idx, "blood_last_trap_code", "int32_t", Vec.new())?
+    check_runtime_one(h, idx, "blood_last_trap_msg", "const char*", Vec.new())?
+    check_runtime_one(h, idx, "blood_cdylib_last_trap", "int32_t", Vec.new())?
+}
+
+priv fn check_unique(h: Header) -> () fails { Fault } {
+    let seen_funcs: Set<str> = Set.with_capacity<str>(h.funcs.len())
+    let i: u64 = 0u64
+    while i < h.funcs.len() {
+        if !seen_funcs.insert_str_view(h.funcs[i].name) {
+            fail type_error("C header declares `${h.funcs[i].name}` twice")
+        }
+        i += 1u64
+    }
+    let seen_blocks: Set<str> = Set.with_capacity<str>(h.blocks.len())
+    let b: u64 = 0u64
+    while b < h.blocks.len() {
+        if !seen_blocks.insert_str_view(h.blocks[b].name) {
+            fail type_error("C header declares struct `${h.blocks[b].name}` twice")
+        }
+        b += 1u64
+    }
+    let seen_enums: Set<str> = Set.with_capacity<str>(h.enums.len())
+    let e: u64 = 0u64
+    while e < h.enums.len() {
+        if !seen_enums.insert_str_view(h.enums[e].name) {
+            fail type_error("C header declares enum `${h.enums[e].name}` twice")
+        }
+        e += 1u64
+    }
+    let seen_typedefs: Set<str> = Set.with_capacity<str>(h.typedefs.len())
+    let t: u64 = 0u64
+    while t < h.typedefs.len() {
+        if !seen_typedefs.insert_str_view(h.typedefs[t].name) {
+            fail type_error("C header declares typedef `${h.typedefs[t].name}` twice")
+        }
+        t += 1u64
+    }
+}
+
+priv fn check_no_c_mod_shadow(s: Schema, h: Header) -> () fails { Fault } {
+    let c_mod: str = "C${s.module}"
+    let b: u64 = 0u64
+    while b < h.blocks.len() {
+        if h.blocks[b].name == c_mod {
+            fail type_error("C header struct `$c_mod` is reserved by the imported C module `$c_mod`")
+        }
+        b += 1u64
+    }
+    let t: u64 = 0u64
+    while t < h.typedefs.len() {
+        if h.typedefs[t].name == c_mod {
+            fail type_error("C header typedef `$c_mod` is reserved by the imported C module `$c_mod`")
+        }
+        t += 1u64
+    }
+    let e: u64 = 0u64
+    while e < h.enums.len() {
+        let c: u64 = 0u64
+        while c < h.enums[e].cases.len() {
+            if h.enums[e].cases[c].name == c_mod {
+                fail type_error("C header enum constant `$c_mod` is reserved by the imported C module `$c_mod`")
+            }
+            c += 1u64
+        }
+        e += 1u64
+    }
+}
+
+/// Proves the compiler's header is exactly the schema's ABI plus the embedding runtime. Returns the
+/// counts it checked.
+pub fn validate(s: Schema, h: Header) -> Report fails { Fault } {
+    if h.problems.len() > 0u64 {
+        fail type_error("C header is not well formed: ${h.problems[0]}")
+    }
+    check_unique(h)?
+    let idx: HeaderIndex = build_header_index(h)
+    check_runtime(h, idx)?
+    let i: u64 = 0u64
+    while i < s.records.len() {
+        check_record(s, h, idx, s.records[i])?
+        i += 1u64
+    }
+    let e: u64 = 0u64
+    while e < s.enums.len() {
+        check_enum(s, h, idx, s.enums[e])?
+        e += 1u64
+    }
+    let t: u64 = 0u64
+    while t < s.taggeds.len() {
+        check_tagged(s, h, idx, s.taggeds[t])?
+        t += 1u64
+    }
+    let f: u64 = 0u64
+    while f < s.funcs.len() {
+        check_func(s, h, idx, s.funcs[f])?
+        f += 1u64
+    }
+    // The generator calls exactly the schema's symbols and the five runtime entry points. Anything
+    // else in the header is either a drift it must see or a symbol it would silently ignore.
+    let declared: Set<str> = Set.with_capacity<str>(s.funcs.len())
+    let d: u64 = 0u64
+    while d < s.funcs.len() {
+        let _ = declared.insert_str_view(s.funcs[d].symbol)
+        d += 1u64
+    }
+    let k: u64 = 0u64
+    while k < h.funcs.len() {
+        let name: str = h.funcs[k].name
+        if !runtime_symbol(name) && !declared.contains_str(name) {
+            fail type_error("C header declares symbols the schema does not own: $name")
+        }
+        k += 1u64
+    }
+    check_no_c_mod_shadow(s, h)?
+    Report { symbols: s.funcs.len(), types: s.records.len() + s.enums.len() + s.taggeds.len() }
+}

@@ -1,0 +1,567 @@
+/// `-x/--exec` and `-X/--exec-batch`: run a command over the results, as `fd` does. `{}` is the
+/// path, `{/}` its basename, `{//}` its parent directory, `{.}` the path without its extension and
+/// `{/.}` the basename without one; `{{` and `}}` are literal braces. A command with no
+/// placeholder gets the path appended (once per result for `-x`, once for the whole batch with
+/// `-X`). Every word is built as the bytes the walk found, so a name that is not UTF-8
+/// reaches a child exactly as the OS stores it. `-x` runs the command once per result, `-X` once
+/// with every result in the placeholder's word, split into as many children as the OS command-line
+/// budget needs (no run ever sees `E2BIG`). `fd` runs commands in parallel; bfd runs them in
+/// waves of `-j` over the whole result set, forwarding one wave's output in result order
+/// before the next starts, so the printed bytes are exactly one child at a time's. A child's stdout
+/// and stderr are forwarded byte for byte; any non-zero child makes the search exit `1`, and a
+/// child that cannot start is reported without killing the wave's other children, matching `fd`.
+/// Stacked `-x` commands run in command-line order for each result, with that result's output
+/// buffered together, which is what `fd 10.5.2` promises; batch `-X` commands each receive the
+/// whole result set.
+namespace bfd
+
+/// A parsed `-x`/`-X` command: the words to run and whether every result goes to one child.
+priv struct Exec {
+    priv batch: bool,
+    priv words: Vec<Word>,
+}
+
+/// Reads one UTF-8 command word into literal runs and placeholders.
+priv fn parse_word(text: str) -> Word {
+    parse_word_bytes(text)
+}
+
+/// Parses raw OS command words after `-x`/`-X` without UTF-8 loss. `None` is a command `fd`
+/// refuses: no executable at all, a placeholder in `-X`'s executable position, or more than one
+/// `-X` word carrying placeholders.
+pub fn Exec.parse_raw(words: Vec<std.bytes.Bytes>, batch: bool) -> Option<Exec> {
+    if words.len() == 0 { return .None }
+    let out: Vec<Word> = []
+    let token_words: u64 = 0
+    let first_has_tokens: bool = false
+    for i in 0..words.len() {
+        let w: Word = parse_word_bytes(words[i].view_of())
+        let has: bool = w is .Tokens(_)
+        if has {
+            token_words += 1
+            if i == 0 { first_has_tokens = true }
+        }
+        out.push(move w)
+    }
+    if batch && (first_has_tokens || token_words > 1) { return .None }
+    .Some(Exec { batch, words: out })
+}
+
+/// Parses UTF-8 command words after `-x`/`-X`.
+pub fn Exec.parse(words: Vec<str>, batch: bool) -> Option<Exec> {
+    let raw: Vec<std.bytes.Bytes> = Vec.with_capacity(words.len())
+    for w in words { raw.push(bytes_of(w)) }
+    Exec.parse_raw(raw, batch)
+}
+
+/// `s`'s bytes as an owned buffer, so a rendered word never borrows a result.
+priv fn bytes_of(s: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    b.push_bytes(s)
+    b
+}
+
+/// The separator byte of `flavor`.
+@inline
+priv fn sep_of(flavor: std.path.PathFlavor) -> u8 {
+    match flavor {
+        .Posix => '/',
+        .Windows => '\\',
+    }
+}
+
+/// The last path separator in `p`, if any, under the host's path flavor.
+priv fn last_sep_of(p: [u8]) -> Option<u64> {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let at: Option<u64> = .None
+    for i in 0..p.len {
+        if std.path.is_sep_in(flavor, p[i]) { at = .Some(i) }
+    }
+    at
+}
+
+/// `p`'s final component (`fd`'s `{/}`): the whole path when it holds no separator.
+@inline
+priv fn base_slice_bytes(p: [u8]) -> [u8] {
+    match last_sep_of(p) { .Some(i) => p[i + 1u64..p.len], .None => p }
+}
+
+/// `p`'s parent (`fd`'s `{//}`): `.` for a bare name, the root for its child (`/`, or `C:\` on
+/// Windows), and the path up to its last separator otherwise.
+@inline
+priv fn dir_slice_bytes(p: [u8]) -> [u8] {
+    match last_sep_of(p) {
+        .None => b".",
+        .Some(0u64) => p[0u64..1u64],
+        .Some(i) => if std.path.host_flavor() is std.path.PathFlavor.Windows && i == 2u64 && p[1u64] == ':' { p[0u64..3u64] } else { p[0u64..i] },
+    }
+}
+
+/// A leaf without its extension, by Rust's/`fd`'s rule: the last `.` after the first byte starts
+/// the extension, so `.hidden` keeps its name and `a.tar.gz` loses only `.gz`.
+@inline
+priv fn stem_leaf_slice(leaf: [u8]) -> [u8] {
+    let i: u64 = leaf.len
+    while i > 1u64 {
+        i -= 1u64
+        if leaf[i] == '.' { return leaf[0u64..i] }
+    }
+    leaf
+}
+
+/// `p` with a leading `./` (or `.\` on Windows) dropped, as `fd` prints it. `.` alone is the
+/// current-directory component, which `fd`'s own `strip_prefix(".")` turns into the empty path.
+@inline
+priv fn strip_dot_slash_slice(p: [u8]) -> [u8] {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if p.len >= 2u64 && p[0u64] == '.' && std.path.is_sep_in(flavor, p[1u64]) { return p[2u64..p.len] }
+    if p.len == 1u64 && p[0u64] == '.' { return b"" }
+    p
+}
+
+/// Appends `p` without its extension (`fd`'s `{.}`) into `out`, built as `fd` builds it: the parent and
+/// the stem rejoined, then a leading `./` (or `.\` on Windows) dropped. A stem of `.` is the
+/// current-directory component, which normalizes away, so `..dots` gives `""` and `dir/..dots` gives
+/// `dir`. With `sep_on`, each separator is written as `sep_repl`.
+priv fn push_no_ext_bytes(p: [u8], sep_on: bool, sep_repl: [u8], mut out: std.bytes.Bytes) {
+    let dir: [u8] = dir_slice_bytes(p)
+    let stem: [u8] = stem_leaf_slice(base_slice_bytes(p))
+    if stem.len == 1u64 && stem[0u64] == '.' {
+        push_mapped(mut out, strip_dot_slash_slice(dir), sep_on, sep_repl)
+        return
+    }
+    if dir.len == 1u64 && dir[0u64] == '.' {
+        push_mapped(mut out, stem, sep_on, sep_repl)
+        return
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let d_trim: [u8] = strip_dot_slash_slice(dir)
+    if d_trim.len > 0u64 { push_mapped(mut out, d_trim, sep_on, sep_repl) }
+    if dir.len > 0u64 && !std.path.is_sep_in(flavor, dir[dir.len - 1u64]) {
+        if sep_on { out.push_bytes(sep_repl) } else {
+            let sep: u8 = match last_sep_of(p) { .Some(i) => p[i], .None => sep_of(flavor) }
+            out.push_byte(sep)
+        }
+    }
+    push_mapped(mut out, stem, sep_on, sep_repl)
+}
+
+/// `path` as an owned buffer, rewriting path separators when `sep` is `.Some` (`.Some("")` strips).
+priv fn mapped_path(path: [u8], sep: Option<str>) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len)
+    match sep {
+        .Some(s) => push_mapped(mut out, path, true, s),
+        .None => out.push_bytes(path),
+    }
+    out
+}
+
+/// `tokens` rendered for `path`: literals copied and placeholders expanded into the path's own
+/// bytes, so no decode ever stands between the walk and the child. When `sep` is `.Some`, path
+/// separators inside expanded placeholders are rewritten to it (`.Some("")` strips them).
+priv fn render(tokens: [FmtTok], path: [u8], sep: Option<str>) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len + 8u64)
+    match sep {
+        .Some(s) => expand_fmt_tokens(tokens, path, false, true, s, mut out),
+        .None => expand_fmt_tokens(tokens, path, false, false, b"", mut out),
+    }
+    out
+}
+
+/// Splits the captured walk (NUL-separated display paths) into results, each keeping its own
+/// bytes: a name that is not UTF-8 reaches the child exactly as the walk found it.
+priv fn split_nul_raw(blob: [u8]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < blob.len {
+        if blob[i] == 0 {
+            if i > start { out.push(bytes_of(blob[start..i])) }
+            i += 1
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if blob.len > start { out.push(bytes_of(blob[start..blob.len])) }
+    out
+}
+
+/// This result's argv for `-x`: every word rendered, with the path appended when no word holds a
+/// placeholder.
+priv fn argv_one(words: [Word], path: [u8], sep: Option<str>) -> Vec<std.bytes.Bytes> {
+    let argv: Vec<std.bytes.Bytes> = []
+    let has: bool = false
+    for w in words {
+        match w {
+            .Plain(t) => argv.push(bytes_of(t.view_of())),
+            .Tokens(ts) => {
+                argv.push(render(ts.view_of(), path, sep))
+                has = true
+            },
+        }
+    }
+    if !has { argv.push(mapped_path(path, sep)) }
+    argv
+}
+
+/// How many waves of children one [[Exec.run]] window holds: enough that the pool never starves
+/// between windows, few enough that a whole tree's captured output is never held at once.
+priv const EXEC_WINDOW_WAVES: u64 = 8
+
+/// Descriptors reserved beside the 2 captured read-pipe ends per active child in
+/// `std.sys.run_bytes_batch`: 3 stdio, 1 poller, 2 transient stdout/stderr write ends during
+/// spawn, plus 1 `/dev/null` stdin fd and 2 error-pipe ends on the Linux `fork`+`chdir` fallback.
+priv const EXEC_FD_RESERVE: u64 = 9
+
+/// The most argv bytes one `-X` child may carry. Windows builds the whole command line into
+/// `CreateProcessW`'s 32,767-character buffer, so the batch stays far under it; POSIX hosts allow
+/// much more (`ARG_MAX` is 256 KiB on macOS and 2 MiB on Linux), and this conservative budget keeps
+/// every child well clear of `E2BIG`.
+priv const BATCH_BYTES_WINDOWS: u64 = 24_000
+priv const BATCH_BYTES_POSIX: u64 = 128_000
+/// The most results one `-X` child carries, however short their paths are.
+priv const BATCH_MAX_ARGS: u64 = 4_096
+
+pub fn batch_byte_budget() -> u64 {
+    if std.os.windows() { BATCH_BYTES_WINDOWS } else { BATCH_BYTES_POSIX }
+}
+
+/// The argv bytes every batch pays for the command itself: each word, a placeholder word's literal
+/// text, and one NUL per word.
+priv fn batch_fixed_bytes(words: [Word]) -> u64 {
+    let n: u64 = 0
+    for w in words {
+        match w {
+            .Plain(t) => n += t.len() + 1u64,
+            .Tokens(ts) => {
+                for i in 0..ts.len() {
+                    match ts[i] {
+                        FmtTok.Text(t) => n += t.len(),
+                        _ => (),
+                    }
+                }
+                n += 1u64
+            },
+        }
+    }
+    n
+}
+
+/// The argv bytes `path` adds to a batch: its own word when the command holds no placeholder, or
+/// its rendered placeholder word, plus the NUL that separates it. `-X` admits one placeholder
+/// word, so a result renders at most once.
+priv fn batch_result_bytes(words: [Word], path: [u8], sep: Option<str>) -> u64 {
+    let i: u64 = 0
+    while i < words.len {
+        match words[i] {
+            .Plain(_) => (),
+            .Tokens(ts) => return render(ts.view_of(), path, sep).len() + 1u64,
+        }
+        i += 1u64
+    }
+    if sep is .None { return path.len + 1u64 }
+    mapped_path(path, sep).len() + 1u64
+}
+
+/// The first result after the batch that starts at `start`: results join it while its argv stays
+/// inside `budget` bytes and `max_args` results. One result always joins its own batch, however
+/// long its name, because a single path cannot be split.
+priv fn batch_end_with(
+    words: [Word], paths: [std.bytes.Bytes], start: u64, budget: u64, max_args: u64,
+    sep: Option<str>,
+) -> u64 {
+    let bytes: u64 = batch_fixed_bytes(words)
+    let end: u64 = start
+    while end < paths.len && end - start < max_args {
+        let cost: u64 = batch_result_bytes(words, paths[end].view_of(), sep)
+        if end > start && bytes + cost > budget { break }
+        bytes += cost
+        end += 1
+    }
+    end
+}
+
+/// [[batch_end_with]] at this host's byte budget and `--batch-size` (0 keeps bfd's own cap).
+priv fn batch_end(
+    words: [Word], paths: [std.bytes.Bytes], start: u64, max_args: u64, sep: Option<str>,
+) -> u64 {
+    batch_end_with(words, paths, start, batch_byte_budget(), max_args, sep)
+}
+
+/// The argv for one batch: the one placeholder word rendered once per result in place, and every
+/// path appended when the command holds no placeholder.
+priv fn argv_batch(
+    words: [Word], paths: [std.bytes.Bytes], first: u64, last: u64, sep: Option<str>,
+) -> Vec<std.bytes.Bytes> {
+    let argv: Vec<std.bytes.Bytes> = []
+    let any_token: bool = false
+    for w in words {
+        match w {
+            .Plain(t) => argv.push(bytes_of(t.view_of())),
+            .Tokens(ts) => {
+                any_token = true
+                for i in first..last { argv.push(render(ts.view_of(), paths[i].view_of(), sep)) }
+            },
+        }
+    }
+    if !any_token {
+        for i in first..last { argv.push(mapped_path(paths[i].view_of(), sep)) }
+    }
+    argv
+}
+
+/// `argv` as a `RawCommand`: `argv[0]` is the program, the rest its arguments, and `cwd` the
+/// directory it runs in (empty keeps the caller's own), which is what `-C` hands a child.
+priv fn command_of(move argv: Vec<std.bytes.Bytes>, cwd: str) -> std.sys.RawCommand {
+    let cmd: std.sys.RawCommand = std.sys.RawCommand.new(move argv)
+    if cwd.len > 0 { std.sys.RawCommand.in_dir(mut cmd, cwd.clone()) }
+    cmd
+}
+
+/// Outcome of forwarding one finished child's output to stdout.
+@derive(Copy)
+priv enum ForwardOut {
+    Ok,
+    Epipe,
+    Err,
+}
+
+/// Writes one finished child's output whole, its stdout before its stderr: the window's children
+/// are forwarded one after another, so two records never interleave inside a line. `Epipe` once
+/// stdout is a closed pipe (the reader's choice to stop the search); `Err` after reporting any
+/// other stdout write failure to stderr. Stderr write failures are ignored.
+priv fn forward_out(out: std.sys.BytesOutput) -> ForwardOut needs { std.sys.Stdio } {
+    if out.stdout.len() > 0 {
+        let res: ForwardOut = try {
+            if std.sys.Stdio.write_out_or_broken_pipe(out.stdout.view_of())? { ForwardOut.Ok } else { ForwardOut.Epipe }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .BrokenPipe {
+                    ForwardOut.Epipe
+                } else {
+                    std.sys.Stdio.eprintln("bfd: could not forward a command's output")
+                    ForwardOut.Err
+                }
+            },
+        }
+        if !(res is ForwardOut.Ok) { return res }
+    }
+    if out.stderr.len() > 0 {
+        try {
+            std.sys.Stdio.write_err_bytes(out.stderr.view_of())?
+        } catch {
+            std.sys.IoError { .. } => return .Ok,
+        }
+    }
+    ForwardOut.Ok
+}
+
+/// The one line a run prints when a child could not start: the program and why, in words.
+@inline
+priv fn report_unrunnable(err: std.sys.IoError) needs { std.sys.Stdio } {
+    let why: str = std.sys.IoKind.message(err.kind)
+    if err.path.len > 0 {
+        std.sys.Stdio.eprintln("bfd: could not run '${err.path}': $why")
+    } else {
+        std.sys.Stdio.eprintln("bfd: could not run a command: $why")
+    }
+}
+
+/// Splits `blob` into captured paths and resolves the working directory, worker width (`0` uses
+/// the host CPU count, clamped to `1..=walk.MAX_WORKERS` and the `RLIMIT_NOFILE` budget via
+/// [[walk.compute_fd_plan_reserved]]), and saturating wave-window size. Returns `None` when empty.
+priv fn exec_setup(
+    blob: [u8], threads: u64, cwd: Option<str>,
+) -> Option<(str, Vec<std.bytes.Bytes>, u64, u64)> needs { std.os.Libc } {
+    let paths: Vec<std.bytes.Bytes> = split_nul_raw(blob)
+    if paths.len() == 0 { return .None }
+    let run_in: str = match cwd { .Some(d) => d.clone(), .None => "" }
+    let width: u64 = walk.compute_fd_plan_reserved(threads, EXEC_FD_RESERVE).workers
+    let window: u64 = std.u64.saturating_mul(width, EXEC_WINDOW_WAVES)
+    .Some((run_in, move paths, width, window))
+}
+
+pub fn Exec.run(
+    spec: Exec, blob: [u8], threads: u64, cwd: Option<str>, batch_size: u64,
+    path_separator: Option<str>,
+) -> u8 needs { std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let (run_in, paths, width, window): (str, Vec<std.bytes.Bytes>, u64, u64) = match exec_setup(blob, threads, cwd) {
+        .Some(s) => s,
+        .None => return 0,
+    }
+    let view: [std.bytes.Bytes] = paths.view_of()
+    let max_args: u64 = if batch_size > 0u64 { batch_size } else { BATCH_MAX_ARGS }
+    let failed: bool = false
+    let start: u64 = 0
+    while start < view.len {
+        let chunk: Vec<std.sys.RawCommand> = []
+        if spec.batch {
+            // `fd` batches too: one child cannot carry a command line the OS refuses, so the walk's
+            // whole result set runs as many children as its argv budget needs, in order.
+            while start < view.len && chunk.len() < window {
+                let last: u64 = batch_end(
+                    spec.words.view_of(), view, start, max_args, path_separator,
+                )
+                let argv: Vec<std.bytes.Bytes> = argv_batch(
+                    spec.words.view_of(), view, start, last, path_separator,
+                )
+                chunk.push(command_of(move argv, run_in))
+                start = last
+            }
+        } else {
+            let rem: u64 = view.len - start
+            let take: u64 = if window < rem { window } else { rem }
+            chunk.reserve(take)
+            for i in start..(start + take) {
+                let argv: Vec<std.bytes.Bytes> = argv_one(
+                    spec.words.view_of(), view[i].view_of(), path_separator,
+                )
+                chunk.push(command_of(move argv, run_in))
+            }
+            start += take
+        }
+        let outs: Vec<std.sys.BytesOutput> = try {
+            std.sys.run_bytes_batch(chunk, width)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                report_unrunnable(std.sys.IoError { kind, path })
+                return 1
+            },
+        }
+        let done: u64 = outs.len()
+        for k in 0..done {
+            match outs[k].spawn {
+                .Some(err) => {
+                    report_unrunnable(err.clone())
+                    failed = true
+                },
+                .None => {
+                    match forward_out(outs[k].clone()) {
+                        ForwardOut.Ok => (),
+                        ForwardOut.Epipe => return 0,
+                        ForwardOut.Err => return 1,
+                    }
+                    match outs[k].status {
+                        .Code { code } => if code != 0u8 { failed = true },
+                        _ => failed = true,
+                    }
+                },
+            }
+        }
+    }
+    if failed { 1 } else { 0 }
+}
+
+/// Every `-x` command in the order they were written, once per result: for one result the
+/// commands run one after another and their output prints together before the next result's, the
+/// order `fd 10.5.2` documents for stacked `--exec`. A single command (and every `-X` batch set,
+/// where each command receives the whole result set) takes [[Exec.run]] unchanged, so the ordinary
+/// run keeps the same windowing and forwarding.
+pub fn Exec.run_many(
+    specs: [Exec], blob: [u8], threads: u64, cwd: Option<str>, batch_size: u64,
+    path_separator: Option<str>,
+) -> u8 needs { std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    if specs.len == 0u64 { return 0 }
+    if specs.len == 1u64 {
+        return Exec.run(specs[0], blob, threads, cwd, batch_size, path_separator)
+    }
+    let all_one: bool = true
+    for i in 0..specs.len {
+        if specs[i].batch { all_one = false }
+    }
+    // `fd` refuses `-x` beside `-X`, so the parser never builds a mixed set; if one ever
+    // reaches here, each set still runs whole rather than dropping a command.
+    if !all_one {
+        let code: u8 = 0
+        for i in 0..specs.len {
+            let rc: u8 = Exec.run(specs[i], blob, threads, cwd, batch_size, path_separator)
+            if rc != 0 { code = rc }
+        }
+        return code
+    }
+    let (run_in, paths, width, window): (str, Vec<std.bytes.Bytes>, u64, u64) = match exec_setup(blob, threads, cwd) {
+        .Some(s) => s,
+        .None => return 0,
+    }
+    let view: [std.bytes.Bytes] = paths.view_of()
+    let total: u64 = view.len
+    let per: u64 = specs.len
+    let max_n: u64 = std.u64.MAX / per
+    let step: u64 = if window < max_n { window } else { max_n }
+    let failed: bool = false
+    let start: u64 = 0
+    while start < total {
+        let rem: u64 = total - start
+        let n: u64 = if step < rem { step } else { rem }
+        let last: u64 = start + n
+        // One stage per written command: cmd_0 runs for every live result, then cmd_1 for every
+        // result cmd_0 did not fail, and so on. Commands of one result therefore never race each
+        // other, while different results still run across the whole worker pool.
+        let alive: Vec<bool> = Vec.filled<bool>(n, true)
+        let collected: Vec<Option<std.sys.BytesOutput>> = Vec.with_capacity(n * per)
+        for _i in 0..(n * per) { collected.push(.None) }
+        for k in 0..per {
+            let cmds: Vec<std.sys.RawCommand> = Vec.with_capacity(n)
+            let rows: Vec<u64> = Vec.with_capacity(n)
+            for r in 0..n {
+                if !alive[r] { continue }
+                let argv: Vec<std.bytes.Bytes> = argv_one(
+                    specs[k].words.view_of(), view[start + r].view_of(), path_separator,
+                )
+                cmds.push(command_of(move argv, run_in))
+                rows.push(r)
+            }
+            if cmds.len() == 0u64 { break }
+            let outs: Vec<std.sys.BytesOutput> = try {
+                std.sys.run_bytes_batch(cmds, width)?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    report_unrunnable(std.sys.IoError { kind, path })
+                    return 1
+                },
+            }
+            let done: u64 = outs.len()
+            for j in 0..done {
+                let r: u64 = rows[j]
+                collected[r * per + k] = .Some(outs[j].clone())
+                // A result whose command cannot start, or exits non-zero, runs no later command;
+                // the failure still prints this command's own output in the result-major pass.
+                match outs[j].spawn {
+                    .Some(_) => alive[r] = false,
+                    .None => match outs[j].status {
+                        .Code { code } => if code != 0u8 { alive[r] = false },
+                        _ => alive[r] = false,
+                    },
+                }
+            }
+        }
+        // Forward result-major now that every stage ran: all of one result's buffered output
+        // prints together, in command-line order, before the next result's, as fd documents.
+        for r in 0..n {
+            for k in 0..per {
+                if collected[r * per + k] is .Some(out) {
+                    match out.spawn {
+                        .Some(err) => {
+                            report_unrunnable(err.clone())
+                            failed = true
+                        },
+                        .None => {
+                            match forward_out(out.clone()) {
+                                ForwardOut.Ok => (),
+                                ForwardOut.Epipe => return 0,
+                                ForwardOut.Err => return 1,
+                            }
+                            match out.status {
+                                .Code { code } => if code != 0u8 { failed = true },
+                                _ => failed = true,
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        start = last
+    }
+    if failed { 1 } else { 0 }
+}

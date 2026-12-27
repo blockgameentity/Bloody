@@ -1,0 +1,787 @@
+/// Header search, `-isystem`, and local root collection, direct `..` include checks,
+/// watched directory discovery, and directory-guard digesting for `native/probe.blood`.
+namespace blood.emit;
+
+priv fn np_dir_entry_count_memo(mut memo: NativeProbeMemo, dir: str) -> Option<u64> needs { std.os.Libc } {
+    if memo.dirs.get_view(dir) is .Some(cached_opt) {
+        return match cached_opt {
+            .Some(names) => .Some(names.len())
+            .None => .None
+        }
+    }
+    let entries = try { std.os.list_dir(dir)? } catch {
+        std.os.Errno { code } => {
+            if code != std.os.ENOENT && code != std.os.ENOTDIR {
+                memo.dirs.insert_str_view(dir, .None)
+                return .None
+            }
+            []
+        }
+    }
+    let names: Vec<str> = [native_search_entry(dir, e) for e in entries]
+    names.sort()
+    let count = names.len()
+    memo.dirs.insert_str_view(dir, .Some(names))
+    .Some(count)
+}
+
+priv fn np_clean_dir_slashes(raw: str) -> str {
+    let s = blood.drive_core.path_to_slashes(raw)
+    let end = s.len()
+    while end > 1 && s.byte(end - 1) == '/' {
+        if end == 3 && blood.drive_core.ascii_is_alpha(s.byte(0)) && s.byte(1) == ':' {
+            break
+        }
+        end -= 1
+    }
+    if end == s.len() { s } else { s[0..end].clone() }
+}
+
+priv fn np_is_abs_probe(path: str) -> bool {
+    std.path.is_abs(path)
+        || (path.len() >= 3 && blood.drive_core.ascii_is_alpha(path.byte(0)) && path.byte(1) == ':' && path.byte(2) == '/')
+}
+
+priv fn np_has_win_drive_prefix(p: str) -> bool {
+    p.len() >= 2 && blood.drive_core.ascii_is_alpha(p.byte(0)) && p.byte(1) == ':'
+}
+
+priv fn np_clean_join_path(p: str) -> str {
+    let eff: std.path.PathFlavor = if np_has_win_drive_prefix(p) { .Windows } else { std.path.host_flavor() }
+    np_clean_resolved_path_in(eff, p)
+}
+
+priv fn np_host_parent_dir(path: str) -> str {
+    if std.path.host_flavor() is .Windows {
+        return blood.drive_core.path_parent_dir(np_clean_dir_slashes(path))
+    }
+    let clean = np_clean_resolved_path(path)
+    (try std.path.parent_in(.Posix, clean)).ok() ?? (if clean.starts_with("/") { "/" } else { "" })
+}
+
+/// `rel` under `base` (an absolute `rel` stands alone, an empty one is `base`), preserving POSIX
+/// literal backslashes while normalizing Windows/drive paths.
+priv fn np_slash_join(base: str, rel: str) -> str {
+    if rel == "" || rel == "." { return base.clone() }
+    if np_is_abs_probe(rel) || base == "" || base == "." { return np_clean_join_path(rel) }
+    let clean_base = np_clean_join_path(base)
+    if clean_base.ends_with("/") { np_clean_join_path("$clean_base$rel") } else { np_clean_join_path("$clean_base/$rel") }
+}
+
+/// `raw` lexically absolute (`..` folded) and appended once.
+priv fn np_push_dir(mut out: Vec<str>, raw: str) {
+    if raw == "" || raw.starts_with("=") || raw.starts_with("-") { return }
+    let d = np_lexical_abs_preserve_case(raw)
+    if !out.contains(d) { out.push(d) }
+}
+
+/// Absolutize a validated `--embed-dir=<raw>` operand (where `""` means CWD and leading `=` / `-`
+/// are literal relative directory names, never `-I=` / `-I-` sentinels) and append once when
+/// anchored to an absolute path. Callers guarding receipt installation/reuse pair this with
+/// `np_flags_have_uncacheable_embed_dir` so an unanchored relative root always fails closed.
+priv fn np_push_embed_dir(mut out: Vec<str>, raw: str) {
+    // Clang converts backslashes to slashes before resolving `--embed-dir=` even on POSIX.
+    let slashed = blood.drive_core.path_to_slashes(raw)
+    let d = np_lexical_abs_preserve_case(if slashed == "" { "." } else { slashed })
+    if !np_is_abs_sys_path_in(std.path.host_flavor(), d) { return }
+    if !out.contains(d) { out.push(d) }
+}
+
+priv fn np_key_inside_any(root_keys: Vec<str>, dk: str) -> bool {
+    for rk in root_keys {
+        if np_has_path_prefix(dk, rk) { return true }
+    }
+    false
+}
+
+/// Whether `d` is one of `roots` or below one (ignoring case on Windows).
+priv fn np_inside(roots: Vec<str>, d: str) -> bool {
+    let dk = np_lexical_abs_cmp_key(d)
+    for r in roots {
+        let rk = np_lexical_abs_cmp_key(r)
+        if np_has_path_prefix(dk, rk) { return true }
+    }
+    false
+}
+
+/// Every tail of `dir` (`sys`, `include/sys`, `usr/include/sys` for `/usr/include/sys`), and
+/// `Foo/x` for `Foo.framework/Headers/x` or `Foo.framework/Versions/A/Headers/x`: each way an
+/// include could have spelled the directory, added to `out` once.
+priv fn np_push_tails(mut out: Vec<str>, mut seen: Set<str>, dir: str) {
+    let clean = np_clean_resolved_path(dir)
+    let n = clean.len()
+    let spans: Vec<(u64, u64)> = []
+    let i: u64 = 0u64
+    let contiguous = true
+    let prev_end: u64 = 0u64
+    while i <= n {
+        let s = i
+        while i < n && clean.byte(i) != '/' { i += 1u64 }
+        if i > s && clean.byte(i - 1u64) != ':' {
+            if spans.len() > 0u64 && s != prev_end + 1u64 { contiguous = false }
+            spans.push((s, i))
+            prev_end = i
+        }
+        i += 1u64
+    }
+    if spans.len() == 0u64 { return }
+    let tail_end = spans[spans.len() - 1u64].1
+    let tail_owned = ""
+    let k = spans.len()
+    while k > 0u64 {
+        k -= 1u64
+        let (s, e) = spans[k]
+        let seg: view str = clean[s..e]
+        if !contiguous {
+            tail_owned = if tail_owned == "" { clean[s..e].clone() } else { "$seg/$tail_owned" }
+        }
+        let tail: view str = if contiguous { clean[s..tail_end] } else { tail_owned }
+        if seen.insert_str_view(tail) {
+            out.push(if contiguous { clean[s..tail_end].clone() } else { tail_owned.clone() })
+        }
+        if seg != "Headers" && seg != "PrivateHeaders" { continue }
+        let fw_span: Option<(u64, u64)> = if k >= 1u64 && clean[spans[k - 1u64].0..spans[k - 1u64].1].ends_with(".framework") {
+            .Some(spans[k - 1u64])
+        } else if k >= 3u64
+            && clean[spans[k - 2u64].0..spans[k - 2u64].1] == "Versions"
+            && clean[spans[k - 3u64].0..spans[k - 3u64].1].ends_with(".framework") {
+            .Some(spans[k - 3u64])
+        } else {
+            .None
+        }
+        let .Some((fs, fe)) = fw_span else { continue }
+        let fw: view str = clean[fs..(fe - 10u64)]
+        let rest: view str = tail[seg.len()..tail.len()]
+        let ft = "$fw$rest"
+        if seen.insert_str_view(ft) { out.push(ft) }
+    }
+}
+
+/// `base/rel`'s directories (`rel` has no `..`), down to the first missing or empty one: its
+/// listing is enough to see the rest of `rel` appear. `dead_first` remembers first segments under
+/// this `base` whose directory is already in `seen` and missing, empty, or unreadable in `memo`.
+priv fn np_push_chain(
+    mut out: Vec<str>,
+    mut seen: Set<str>,
+    mut dead_first: Set<str>,
+    mut memo: NativeProbeMemo,
+    clean_base: str,
+    rel: str,
+) needs { std.os.Libc } {
+    let n = rel.len()
+    let i: u64 = 0u64
+    let first = true
+    let cur = ""
+    let fast_posix = (std.path.host_flavor() is .Posix)
+        && clean_base != ""
+        && clean_base != "."
+        && !np_has_win_drive_prefix(clean_base)
+    while i < n {
+        let s = i
+        while i < n && rel.byte(i) != '/' { i += 1u64 }
+        let e = i
+        i += 1u64
+        if e == s || (e - s == 1u64 && rel.byte(s) == '.') { continue }
+        let seg: view str = rel[s..e]
+        if first && dead_first.contains_str(seg) { return }
+        // Both join helpers take `str` and reject a borrowed slice here with `view_escapes`;
+        // clone only after the zero-alloc `dead_first` check above (SSO for segments <= 23 B).
+        let seg_owned = rel[s..e].clone()
+        let next: str = if fast_posix {
+            if first { std.path.join(clean_base, seg_owned) } else { std.path.join(cur, seg_owned) }
+        } else if first {
+            np_slash_join(clean_base, seg_owned)
+        } else {
+            np_slash_join(cur, seg_owned)
+        }
+        cur = next
+        if seen.insert_str_view(cur) { out.push(cur.clone()) }
+        let stop = match np_dir_entry_count_memo(mut memo, cur) {
+            .Some(count) => count == 0u64
+            .None => true
+        }
+        if stop {
+            if first { let _ = dead_first.insert_str_view(seg) }
+            return
+        }
+        first = false
+    }
+}
+
+priv enum NpRootFlagKind { All, Isystem }
+
+priv const NP_ALL_ROOT_PREFIXES: [str; 4] = ["-isystem", "-iquote", "-idirafter", "-I"]
+
+priv fn np_root_flag_prefix_len(f: str, kind: NpRootFlagKind) -> u64 {
+    match kind {
+        .Isystem => if f.starts_with("-isystem") { "-isystem".len() } else { 0 }
+        .All => {
+            for pfx in NP_ALL_ROOT_PREFIXES {
+                if f.starts_with(pfx) { return pfx.len() }
+            }
+            0
+        }
+    }
+}
+
+priv fn np_push_flag_roots(mut out: Vec<str>, flags: Vec<str>, kind: NpRootFlagKind) {
+    let i: u64 = 0
+    while i < flags.len() {
+        let f = flags[i]
+        if f == "-I-" || f.starts_with("-iframeworkwithsysroot") || f.starts_with("-isystem-after") {
+            i += if np_flag_takes_next_arg(f) && i + 1 < flags.len() { 2 } else { 1 }
+            continue
+        }
+        match np_embed_dirs_at(flags, i) {
+            .None => ()
+            .Direct(d) => {
+                if kind is .All { np_push_embed_dir(mut out, d) }
+                i += 1
+                continue
+            }
+            .Forwarded { dirs, step } => {
+                if kind is .All {
+                    for d in dirs { np_push_embed_dir(mut out, d) }
+                }
+                i += step
+                continue
+            }
+        }
+        let pfx_len = np_root_flag_prefix_len(f, kind)
+        if pfx_len > 0 && f.len() == pfx_len && i + 1 < flags.len() {
+            np_push_dir(mut out, flags[i + 1])
+            i += 2
+            continue
+        }
+        if np_flag_takes_next_arg(f) && i + 1 < flags.len() {
+            i += 2
+            continue
+        }
+        if pfx_len > 0 && f.len() > pfx_len {
+            np_push_dir(mut out, f[pfx_len..f.len()].clone())
+        }
+        i += 1
+    }
+}
+
+/// Where a source's own headers and `#embed` resources can be found: its directory, the plan's
+/// `include_dirs`, and every search directory its flags name (`-I`, `-iquote`, `-isystem`,
+/// `-idirafter`, and programmatic `--embed-dir=<dir>` direct or preprocessor-forwarded). An
+/// unrelated forwarded operand (`-Xlinker -I`) is another tool's and never a root.
+priv fn np_search_roots(src_path: str, include_dirs: Vec<str>, flags: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    np_push_dir(mut out, np_host_parent_dir(src_path))
+    for d in include_dirs { np_push_dir(mut out, d) }
+    np_push_flag_roots(mut out, flags, .All)
+    out
+}
+
+/// Every `-isystem` directory named in `flags` (separate or joined), skipping forwarded operands.
+priv fn np_isystem_roots(flags: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    np_push_flag_roots(mut out, flags, .Isystem)
+    out
+}
+
+priv fn np_abs_path_in(flavor: std.path.PathFlavor, path: str) -> str {
+    if std.sys.resolve_needs_cwd_in(flavor, path) {
+        match (try { provide { std.sys.FsSys } { std.sys.cwd()? } }).ok() {
+            .Some(cwd) => std.path.join_in(flavor, cwd, path),
+            .None => path.clone(),
+        }
+    } else {
+        path.clone()
+    }
+}
+
+/// The lexically absolute directory prefix of `path` strictly before its first `..` segment
+/// (empty when `path` cannot be anchored), keeping `/usr/include/sys/../machine/types.h` rooted
+/// in `/usr/include/sys` rather than treating it as a local climb.
+priv fn np_dotdot_prefix(path: str) -> str {
+    let joined = np_abs_path_in(std.path.host_flavor(), path)
+    let slashed = blood.drive_core.path_to_slashes(joined)
+    let cut: Option<u64> = .None
+    let i: u64 = 0
+    let n = slashed.len()
+    while i < n {
+        while i < n && slashed.byte(i) == '/' { i += 1 }
+        let s = i
+        while i < n && slashed.byte(i) != '/' { i += 1 }
+        if i - s == 2u64 && slashed.byte(s) == '.' && slashed.byte(s + 1u64) == '.' {
+            cut = .Some(s)
+            break
+        }
+    }
+    let raw_pfx = match cut {
+        .Some(pos) => if pos == 0u64 { "" } else { slashed[0u64..pos].clone() },
+        .None => slashed,
+    }
+    if raw_pfx == "" { return "" }
+    np_lexical_abs_preserve_case(raw_pfx)
+}
+
+priv fn np_push_canon_root(mut canon_out: Vec<str>, mut memo: NativeProbeMemo, dir: str) needs { std.os.Libc } {
+    let .Some(c) = np_canon_path(mut memo, dir) else { return }
+    if np_is_fs_root(c) { return }
+    let key = np_cmp_key(c)
+    if !canon_out.contains(key) { canon_out.push(key) }
+}
+
+priv fn np_inside_canon(canon_roots: Vec<str>, dir: str, mut memo: NativeProbeMemo) -> bool needs { std.os.Libc } {
+    let .Some(c) = np_canon_path(mut memo, dir) else { return false }
+    let key = np_cmp_key(c)
+    for r in canon_roots {
+        if np_path_within(r, key) { return true }
+    }
+    false
+}
+
+priv fn np_inside_local_keys(root_keys: Vec<str>, canon_roots: Vec<str>, dir: str, mut memo: NativeProbeMemo) -> bool needs { std.os.Libc } {
+    if dir == "" { return false }
+    if np_key_inside_any(root_keys, np_lexical_abs_cmp_key(dir)) { return true }
+    np_inside_canon(canon_roots, dir, mut memo)
+}
+
+priv fn np_inside_local_keys_cached(root_keys: Vec<str>, canon_roots: Vec<str>, dir: str, mut memo: NativeProbeMemo, mut cache: Map<str, bool>) -> bool needs { std.os.Libc } {
+    if cache.get_cloned(dir) is .Some(hit) { return hit }
+    let val = np_inside_local_keys(root_keys, canon_roots, dir, mut memo)
+    cache.insert_str_view(dir, val)
+    val
+}
+
+priv fn np_inside_local(roots: Vec<str>, canon_roots: Vec<str>, dir: str, mut memo: NativeProbeMemo) -> bool needs { std.os.Libc } {
+    if dir == "" { return false }
+    if np_inside(roots, dir) { return true }
+    np_inside_canon(canon_roots, dir, mut memo)
+}
+
+/// Declared `roots` plus the parent directory of every `dotdots` entry whose pre-`..` prefix
+/// starts inside the set (transitively), paired with their canonical comparison keys. Returns
+/// `None` if a local `..` climb lands on a filesystem root.
+priv fn np_local_roots(
+    roots: Vec<str>,
+    dotdots: Vec<(str, str)>,
+    mut memo: NativeProbeMemo,
+) -> Option<(Vec<str>, Vec<str>)> needs { std.os.Libc } {
+    let local = roots.clone()
+    let local_set = Set.with_capacity<str>(local.len())
+    let local_keys = Vec.with_capacity<str>(local.len())
+    let local_canon: Vec<str> = []
+    let canon_set = Set.with_capacity<str>(local.len())
+    for r in roots {
+        let _ = local_set.insert_str_view(r)
+        local_keys.push(np_lexical_abs_cmp_key(r))
+        if np_canon_path(mut memo, r) is .Some(c) && !np_is_fs_root(c) {
+            let key = np_cmp_key(c)
+            if canon_set.insert_str_view(key) { local_canon.push(move key) }
+        }
+    }
+    let n = dotdots.len()
+    let pfxs = Vec.with_capacity<str>(n)
+    let done = Vec.filled<bool>(n, false)
+    for i in 0..n {
+        let pfx = np_dotdot_prefix(dotdots[i].0)
+        if pfx == "" { done[i] = true }
+        pfxs.push(move pfx)
+    }
+    let grew = true
+    while grew {
+        grew = false
+        for i in 0..n {
+            if done[i] || !np_inside_local_keys(local_keys, local_canon, pfxs[i], mut memo) { continue }
+            done[i] = true
+            let dd_dir = blood.drive_core.path_parent_dir(np_lexical_abs_preserve_case(dotdots[i].1))
+            if dd_dir == "" || np_is_fs_root(dd_dir) { return .None }
+            if !dd_dir.starts_with("=") && !dd_dir.starts_with("-") {
+                let norm = np_lexical_abs_preserve_case(dd_dir)
+                if local_set.insert_str_view(norm) {
+                    local_keys.push(np_lexical_abs_cmp_key(norm))
+                    local.push(move norm)
+                    grew = true
+                }
+            }
+            if np_canon_path(mut memo, dd_dir) is .Some(c) && !np_is_fs_root(c) {
+                let key = np_cmp_key(c)
+                if canon_set.insert_str_view(key) {
+                    local_canon.push(move key)
+                    grew = true
+                }
+            }
+        }
+    }
+    .Some((local, local_canon))
+}
+
+priv fn np_raw_clean_rel(rel: str) -> str {
+    let s = blood.drive_core.path_to_slashes(rel)
+    let out = ""
+    let first = true
+    for seg in s.split("/") {
+        if seg == "" || seg == "." { continue }
+        if first {
+            out = seg.clone()
+            first = false
+        } else {
+            out = "$out/$seg"
+        }
+    }
+    if std.path.host_flavor() is .Windows { std.text.lower(out) } else { out }
+}
+
+/// Lexically absolute comparison key preserving `..` segments (unlike `np_lexical_abs_cmp_key`),
+/// with `/` separators, empty/`.` segments dropped, and Windows case folding.
+priv fn np_raw_abs_key(path: str) -> str {
+    let flavor = std.path.host_flavor()
+    let joined = np_abs_path_in(flavor, path)
+    let s = blood.drive_core.path_to_slashes(joined)
+    let prefix = ""
+    let rest_start: u64 = 0u64
+    if s.starts_with("//") {
+        prefix = "//"
+        rest_start = 2u64
+    } else if s.starts_with("/") {
+        prefix = "/"
+        rest_start = 1u64
+    } else if s.len() >= 2u64 && blood.drive_core.ascii_is_alpha(s.byte(0u64)) && s.byte(1u64) == ':' {
+        if s.len() >= 3u64 && s.byte(2u64) == '/' {
+            prefix = "${s[0u64..2u64]}/"
+            rest_start = 3u64
+        } else {
+            prefix = s[0u64..2u64].clone()
+            rest_start = 2u64
+        }
+    }
+    let tail = np_raw_clean_rel(s[rest_start..s.len()].clone())
+    let pfx = if flavor is .Windows { std.text.lower(prefix) } else { prefix }
+    "$pfx$tail"
+}
+
+priv fn np_raw_parent_dir(key: str) -> str {
+    let i = key.len()
+    while i > 0u64 && key.byte(i - 1u64) != '/' { i -= 1u64 }
+    if i == 0u64 { return "" }
+    if i == 1u64 || (i == 2u64 && key.starts_with("//")) { return key[0u64..i].clone() }
+    if i == 3u64 && blood.drive_core.ascii_is_alpha(key.byte(0u64)) && key.byte(1u64) == ':' {
+        return key[0u64..3u64].clone()
+    }
+    key[0u64..(i - 1u64)].clone()
+}
+
+/// Insert every non-empty slash-delimited suffix tail of `key` so `key.ends_with("/$tail")`
+/// becomes an `O(1)` lookup in `suffixes`.
+priv fn np_insert_slash_tails(mut suffixes: Set<str>, key: str) {
+    let n = key.len()
+    for i in 0..n {
+        if key.byte(i) == '/' && i + 1u64 < n {
+            let _ = suffixes.insert_str_view(key[(i + 1u64)..n])
+        }
+    }
+}
+
+/// Whether any strict ancestor directory of `lk` lies in `ok_dirs` with no `..` segment below it.
+priv fn np_under_ok_dir(ok_dirs: Set<str>, lk: str) -> bool {
+    if ok_dirs.len() == 0u64 { return false }
+    let n = lk.len()
+    let seg_end = n
+    let s = n
+    while s > 0u64 {
+        s -= 1u64
+        if lk.byte(s) != '/' { continue }
+        if lk[(s + 1u64)..seg_end] == ".." { break }
+        seg_end = s
+        if s + 1u64 < n && ((s > 0u64 && ok_dirs.contains_str(lk[0..s])) || ok_dirs.contains_str(lk[0..(s + 1u64)])) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether every local `..` depfile entry was reached directly from its own includer's quoted
+/// `#include`/`#import`/`#embed` (or strictly downward from an already-justified `..` header's raw
+/// directory), with no local `..` include falling back to a later search dir. Fails closed when an
+/// earlier search dir's `..` could shadow a fallback match (e.g. `src/main.c` `#include "../cfg.h"`
+/// resolved via `-I other/inc`, or angled `<../cfg.h>`). Unpreprocessed `#embed`/`__has_*`
+/// payloads in `pure_embeds` are skipped as directive sources while still requiring their own
+/// `..` entry in `local_dd_keys` to be justified by their embedding C file.
+priv fn np_dotdots_all_direct(
+    local_roots: Vec<str>,
+    local_canon: Vec<str>,
+    raw: Vec<str>,
+    dotdots: Vec<(str, str)>,
+    pure_embeds: Set<str>,
+    mut memo: NativeProbeMemo,
+) -> bool needs { std.os.Libc } {
+    if dotdots.len() == 0u64 { return true }
+    let local_keys = [np_lexical_abs_cmp_key(r) for r in local_roots]
+    let inside_cache: Map<str, bool> = Map.new()
+    let dd_real: Map<str, str> = Map.new()
+    let all_dd_keys = Set.new<str>()
+    let dd_suffixes = Set.new<str>()
+    let local_dd_set = Set.new<str>()
+    let local_dd_keys: Vec<str> = []
+    for (raw_dd, real_dd) in dotdots {
+        dd_real.insert_str_view(raw_dd, real_dd.clone())
+        let rk = np_raw_abs_key(raw_dd)
+        if all_dd_keys.insert_str_view(rk) { np_insert_slash_tails(mut dd_suffixes, rk) }
+        let pfx = np_dotdot_prefix(raw_dd)
+        if pfx != "" && np_inside_local_keys_cached(local_keys, local_canon, pfx, mut memo, mut inside_cache) && local_dd_set.insert_str_view(rk) {
+            local_dd_keys.push(move rk)
+        }
+    }
+    let has_local_dd = local_dd_keys.len() > 0u64
+    let justified_dd = Set.new<str>()
+    let local_dd_entries: Vec<(str, str)> = []
+    for r in raw {
+        let is_dd = np_path_has_dotdot_seg(r)
+        let memo_key = r.clone()
+        if is_dd {
+            let .Some(mk) = dd_real.get_cloned(r) else { continue }
+            memo_key = mk
+        }
+        if pure_embeds.contains(memo_key) { continue }
+        let (has_nonlit_inc, dd_includes, dd_embeds) = match memo.files.get_view(memo_key) {
+            .Some(f) => {
+                if !is_dd && !f.has_nonlit_inc && f.dd_includes.len() == 0 { continue }
+                (f.has_nonlit_inc, f.dd_includes.clone(), f.dd_embeds.clone())
+            }
+            .None => continue
+        }
+        let from_dir = blood.drive_core.path_parent_dir(np_lexical_abs_preserve_case(memo_key))
+        if !np_inside_local_keys_cached(local_keys, local_canon, from_dir, mut memo, mut inside_cache) { continue }
+        // `dotdots` is non-empty; external-prefix `..` entries must also reject non-literal local includes.
+        if has_nonlit_inc { return false }
+        let r_key = np_raw_abs_key(r)
+        let raw_dir = np_raw_parent_dir(r_key)
+        if raw_dir == "" { continue }
+        // Clang's C23 `#embed` resolves quoted operands from the embedding file's canonical
+        // parent directory (e.g. macOS `/tmp/.../src` -> `/private/tmp/.../src`). Apply this
+        // canonical parent ONLY for `#embed` operands (`dd_embeds`), never for `#include`.
+        let embed_canon_dir: Option<str> = if dd_embeds.len() > 0 {
+            match np_canon_path(mut memo, memo_key) {
+                .Some(cf) => {
+                    let cd = np_raw_abs_key(blood.drive_core.path_parent_dir(cf))
+                    if cd != "" && cd != raw_dir { .Some(cd) } else { .None }
+                }
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        for (rel, direct_q) in dd_includes {
+            let rel_s = blood.drive_core.path_to_slashes(rel)
+            if np_is_abs_probe(rel_s) {
+                let ak = np_raw_abs_key(rel_s)
+                if direct_q {
+                    let _ = justified_dd.insert(ak)
+                } else if all_dd_keys.contains(ak) {
+                    return false
+                }
+                continue
+            }
+            let clean_rel = np_raw_clean_rel(rel_s)
+            if clean_rel == "" { return false }
+            let direct = if raw_dir.ends_with("/") { "$raw_dir$clean_rel" } else { "$raw_dir/$clean_rel" }
+            if direct_q {
+                let _ = justified_dd.insert_str_view(direct)
+                let hit = all_dd_keys.contains(direct)
+                if dd_embeds.contains(rel) && embed_canon_dir is .Some(cd) {
+                    let c_direct = if cd.ends_with("/") { "$cd$clean_rel" } else { "$cd/$clean_rel" }
+                    let _ = justified_dd.insert_str_view(c_direct)
+                    if all_dd_keys.contains(c_direct) { hit = true }
+                }
+                if !hit && dd_suffixes.contains_str(clean_rel) {
+                    return false
+                }
+            } else if dd_suffixes.contains_str(clean_rel) {
+                return false
+            }
+        }
+        if is_dd { local_dd_entries.push((move r_key, move raw_dir)) }
+    }
+    if !has_local_dd { return true }
+    let ok_dd_dirs = Set.new<str>()
+    for (r_key, raw_dir) in move local_dd_entries {
+        if justified_dd.contains(r_key) { let _ = ok_dd_dirs.insert(move raw_dir) }
+    }
+    for lk in local_dd_keys {
+        if !justified_dd.contains(lk) && !np_under_ok_dir(ok_dd_dirs, lk) { return false }
+    }
+    true
+}
+
+/// The directories whose entries decide which files a source's depfile (`raw`, as Clang spelled
+/// it; `paths`, as read) resolves to, paired with resolved `(raw, real)` `..` probe operands to
+/// pin in `memo.dotdot_deps`, or `None` when they cannot all be watched (including when any local
+/// `..` include fell back past an earlier search dir, per `np_dotdots_all_direct`). Declared `roots` expand
+/// transitively to include the resolved parent directory of every local `..` depfile entry
+/// (`np_local_roots`, leaving system climbs like `/usr/include/sys/../machine` out), so headers
+/// reached via `../` have their own directory watched for quoted-include shadowing and their
+/// computed or climbing `__has_*` operands checked. Under every local base, each tail of each read
+/// file's directory (`np_push_tails`) and each literal `__has_include` / `__has_embed` operand's
+/// directory is watched down to its first missing or empty directory. A climbing (`..`) operand
+/// from a local file is resolved through the kernel (`np_resolve_dep_dotdot_path`) and cached only
+/// when its resolved directory matches its lexical directory and lies inside declared `roots`.
+priv fn np_watched_dirs(
+    roots: Vec<str>,
+    raw: Vec<str>,
+    paths: Vec<str>,
+    dotdots: Vec<(str, str)>,
+    pure_embeds: Set<str>,
+    mut memo: NativeProbeMemo,
+) -> Option<(Vec<str>, Vec<(str, str)>)> needs { std.os.Libc } {
+    // Clang searches process CWD after the embedding file's real directory for quoted
+    // `#embed "..."` and `__has_embed("...")`. Include CWD in `effective_roots` BEFORE
+    // `np_local_roots` / `np_dotdots_all_direct` so a CWD-fallback `#embed "../foo.bin"` is
+    // recognized as a local `..` fallback and declined rather than silently shadowed later.
+    let effective_roots = roots.clone()
+    let has_any_quoted_embed = for p in paths {
+        if !pure_embeds.contains(p) && memo.files.get_view(p) is .Some(f) && f.has_quoted_embed {
+            break true
+        }
+    } else { false }
+    let cwd_pin: Option<str> = if has_any_quoted_embed {
+        let cwd_abs = np_lexical_abs_preserve_case(".")
+        if !np_is_abs_sys_path_in(std.path.host_flavor(), cwd_abs) { return .None }
+        if !effective_roots.contains(cwd_abs) { effective_roots.push(cwd_abs.clone()) }
+        .Some(cwd_abs)
+    } else {
+        .None
+    }
+    let roots_canon: Vec<str> = []
+    for r in effective_roots { np_push_canon_root(mut roots_canon, mut memo, r) }
+    let .Some((local_roots, local_canon)) = np_local_roots(effective_roots, dotdots, mut memo) else { return .None }
+    if !np_dotdots_all_direct(local_roots, local_canon, raw, dotdots, pure_embeds, mut memo) { return .None }
+    let local_keys = [np_lexical_abs_cmp_key(r) for r in local_roots]
+    let bases = local_roots.clone()
+    let tails: Vec<str> = []
+    let tail_set = Set.new<str>()
+    let probe_dd: Vec<(str, str)> = match cwd_pin {
+        .Some(res_cwd) => [(".", res_cwd)]
+        .None => []
+    }
+    let local_cache: Map<str, bool> = Map.new()
+    let seen_plain_dirs = Set.new<str>()
+    let seen_dd_dirs = Set.new<str>()
+    let posix = std.path.host_flavor() is .Posix
+    for pass in 0..2u64 {
+        let list = if pass == 0u64 { raw } else { paths }
+        for f in list {
+            let is_dd = np_path_has_dotdot_seg(f)
+            if !is_dd && posix && std.path.is_abs(f) && std.path.is_normalized(f) {
+                let plen = match std.path.parent_view(f) {
+                    .Some(pv) => pv.len()
+                    .None => 1u64
+                }
+                let dir_v: view str = f[0..plen]
+                if !seen_plain_dirs.insert_str_view(dir_v) { continue }
+                let dir = f[0..plen].clone()
+                if np_inside_local_keys_cached(local_keys, local_canon, dir, mut memo, mut local_cache) {
+                    np_push_dir(mut bases, dir)
+                }
+                np_push_tails(mut tails, mut tail_set, dir)
+                continue
+            }
+            let dir = np_host_parent_dir(np_lexical_abs_preserve_case(f))
+            let first = if is_dd { seen_dd_dirs.insert_str_view(dir) } else { seen_plain_dirs.insert_str_view(dir) }
+            if !first { continue }
+            if !is_dd && np_inside_local_keys_cached(local_keys, local_canon, dir, mut memo, mut local_cache) {
+                np_push_dir(mut bases, dir)
+            } else if is_dd && np_inside(effective_roots, dir) {
+                np_push_dir(mut bases, dir)
+            }
+            np_push_tails(mut tails, mut tail_set, dir)
+        }
+    }
+    for p in paths {
+        if pure_embeds.contains(p) { continue }
+        let (computed_op, operands, has_q_emb, has_nl_emb, has_dd_emb) = match memo.files.get_view(p) {
+            .Some(f) => {
+                if f.scan_overflow { return .None }
+                if !f.computed_op && f.operands.len() == 0 && !f.has_quoted_embed && !f.has_nonlit_embed && !f.has_dd_embed { continue }
+                (f.computed_op, f.operands.clone(), f.has_quoted_embed, f.has_nonlit_embed, f.has_dd_embed)
+            }
+            .None => continue
+        }
+        let from = np_host_parent_dir(np_lexical_abs_preserve_case(p))
+        let is_local = np_inside_local_keys_cached(local_keys, local_canon, from, mut memo, mut local_cache)
+        if has_nl_emb || (!is_local && has_dd_emb) { return .None }
+        if has_q_emb {
+            let .Some(canon_p) = np_canon_path(mut memo, p) else { return .None }
+            if !std.os.windows() && canon_p.contains("\\") { return .None }
+            let real_dir = blood.drive_core.path_parent_dir(canon_p)
+            if real_dir != "" { np_push_dir(mut bases, real_dir) }
+            // Pin embedding-file parent directories into `probe_dd` on POSIX (even when initially
+            // non-symlinked, so replacing a real parent dir with a symlink invalidates reuse) and
+            // when symlinked on Windows; decline caching if `p` itself is a file symlink (whose
+            // target parent could retarget without changing `np_resolve_dep_dotdot_path(p)`).
+            if !std.os.windows() || np_cmp_key(canon_p) != np_lexical_abs_cmp_key(p) {
+                let .Some(res_parent_p) = np_resolve_dep_dotdot_path(p) else { return .None }
+                if np_cmp_key(res_parent_p) != np_cmp_key(canon_p) { return .None }
+                probe_dd.push((p.clone(), res_parent_p))
+            }
+        }
+        if computed_op && (is_local || has_q_emb) { return .None }
+        for (op, quoted) in operands {
+            // On POSIX, a backslash inside a `__has_embed` / `__has_include` operand is a
+            // literal filename character (not a path separator); fail closed rather than watching
+            // the slash-converted path.
+            if !std.os.windows() && (is_local || has_q_emb) && op.contains("\\") {
+                return .None
+            }
+            let op_slashed = blood.drive_core.path_to_slashes(op)
+            let od = blood.drive_core.path_parent_dir(op_slashed)
+            let has_dd = np_path_has_dotdot_seg(op_slashed)
+            if !np_is_abs_probe(op_slashed) && !has_dd {
+                if od != "" && tail_set.insert_str_view(od) { tails.push(od) }
+                continue
+            }
+            if !is_local {
+                if has_q_emb { return .None }
+                continue
+            }
+            let at = if np_is_abs_probe(op_slashed) { op_slashed.clone() } else { np_slash_join(from, op_slashed) }
+            if !(quoted || np_is_abs_probe(op_slashed)) || !np_regular_file_follow_present(at, false) { return .None }
+            let ad = if np_path_has_dotdot_seg(at) {
+                let .Some(resolved_at) = np_resolve_dep_dotdot_path(at) else { return .None }
+                let rad = blood.drive_core.path_parent_dir(resolved_at)
+                let lex_ad = blood.drive_core.path_parent_dir(np_lexical_abs_preserve_case(at))
+                let .Some(c_rad) = np_canon_path(mut memo, rad) else { return .None }
+                let .Some(c_lex) = np_canon_path(mut memo, lex_ad) else { return .None }
+                if np_cmp_key(c_rad) != np_cmp_key(c_lex) { return .None }
+                if !np_inside_local(effective_roots, roots_canon, c_rad, mut memo) { return .None }
+                probe_dd.push((at, resolved_at))
+                rad
+            } else {
+                let lad = blood.drive_core.path_parent_dir(np_lexical_abs_preserve_case(at))
+                let .Some(c_lad) = np_canon_path(mut memo, lad) else { return .None }
+                if !np_inside_local(effective_roots, roots_canon, c_lad, mut memo) { return .None }
+                lad
+            }
+            np_push_dir(mut bases, ad)
+        }
+    }
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    let dead_first = Set.new<str>()
+    for b in bases {
+        if seen.insert_str_view(b) { out.push(b.clone()) }
+        let clean_b = if b == "" || b == "." {
+            b.clone()
+        } else {
+            let c = np_clean_join_path(b)
+            if c == "." { "./" } else { c }
+        }
+        dead_first.clear()
+        for t in tails { np_push_chain(mut out, mut seen, mut dead_first, mut memo, clean_b, t) }
+    }
+    .Some((out, probe_dd))
+}
+
+/// The digest of `dirs`' entries (`np_hash_watched_dirs_snapshot`), listing each once into
+/// `memo`; `None` when one cannot be listed.
+priv fn np_dirs_guard(dirs: Vec<str>, mut memo: NativeProbeMemo) -> Option<blood.Hash> needs { std.os.Libc } {
+    for d in dirs {
+        if np_dir_entry_count_memo(mut memo, d) is .None { return .None }
+    }
+    np_hash_watched_dirs_snapshot(dirs, memo)
+}

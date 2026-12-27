@@ -1,0 +1,772 @@
+/// Buffered PostgreSQL v3.0 client connection with optional TLS 1.3 (`SSLRequest`),
+/// startup auth, framing synchronization, bounded async queues, `LISTEN`/`NOTIFY`,
+/// and collision-checked implicit prepared-statement caching.
+namespace pg
+
+priv const READ_CHUNK: u64 = 8192u64
+priv const COMPACT_THRESHOLD: u64 = 4096u64
+priv const SCRAM_NONCE_BYTES: u64 = 18u64
+
+/// Constructs a text-encoded `Param` with `UNSPECIFIED` OID.
+pub fn Param.text(s: str) -> Param {
+    Param { oid: UNSPECIFIED, binary: false, bytes: .Some(std.bytes.of_str(s)) }
+}
+
+/// Constructs a `NULL` `Param` with `UNSPECIFIED` OID.
+pub fn Param.null() -> Param {
+    Param { oid: UNSPECIFIED, binary: false, bytes: .None }
+}
+
+/// Constructs a `Param` with an explicit type OID, format flag, and raw payload bytes.
+pub fn Param.ext(oid: u32, binary: bool, move bytes: Option<Vec<u8>>) -> Param {
+    Param { oid, binary, bytes }
+}
+
+/// Single result set returned by `Conn.simple_query`, `Conn.query`, or `PipelineResult.Query`.
+@derive(Eq, Show)
+pub struct QueryResult {
+    pub fields: Vec<FieldDesc>,
+    pub rows: Vec<Vec<Option<Vec<u8>>>>,
+    pub rows_affected: i64,
+    pub command_tag: str,
+}
+
+priv const NO_LRU: u32 = 0xffff_ffffu32
+
+@derive(Copy)
+priv struct CacheLruNode {
+    priv key: u64,
+    priv prev: u32,
+    priv next: u32,
+}
+
+priv struct CachedStmt {
+    priv name: str,
+    priv sql: str,
+    priv param_oids: Vec<u32>,
+    priv fields: Vec<FieldDesc>,
+    priv has_fields: bool,
+    priv lru_slot: u32,
+}
+
+priv const DEFAULT_MAX_SERVER_PARAMS: u64 = 128u64
+priv const DEFAULT_MAX_SERVER_PARAM_BYTES: u64 = 65_536u64
+priv const MAX_QUEUED_INBOX_BYTES: u64 = 16_777_216u64
+
+priv struct AsyncInbox {
+    priv params: std.SecureMap<str, str>,
+    priv notices: std.VecDeque<ServerError>,
+    priv notifications: std.VecDeque<Notification>,
+    priv max_notices: u64,
+    priv max_notifications: u64,
+    priv max_params: u64,
+    priv max_param_bytes: u64,
+    priv param_bytes: u64,
+    priv queued_notice_bytes: u64,
+    priv queued_notification_bytes: u64,
+    priv dropped_notices: u64,
+    priv dropped_notifications: u64,
+    priv dropped_params: u64,
+}
+
+priv fn new_async_inbox_with_key(
+    max_notices: u64,
+    max_notifications: u64,
+    max_params: u64,
+    max_param_bytes: u64,
+    key: std.crypto.SipKey,
+) -> AsyncInbox {
+    AsyncInbox {
+        params: std.SecureMap.with_key<str, str>(key),
+        notices: std.VecDeque.new<ServerError>(),
+        notifications: std.VecDeque.new<Notification>(),
+        max_notices,
+        max_notifications,
+        max_params,
+        max_param_bytes,
+        param_bytes: 0u64,
+        queued_notice_bytes: 0u64,
+        queued_notification_bytes: 0u64,
+        dropped_notices: 0u64,
+        dropped_notifications: 0u64,
+        dropped_params: 0u64,
+    }
+}
+
+/// Zero-capacity dummy inbox for paths that discard async frames without buffering
+/// (e.g. interleaved flush or non-blocking drain helpers).
+priv fn new_dummy_async_inbox() -> AsyncInbox {
+    new_async_inbox_with_key(0u64, 0u64, 0u64, 0u64, std.crypto.SipKey.from_bytes([0u8; 16]))
+}
+
+priv fn inbox_push_param(mut inbox: AsyncInbox, move name: str, move value: str) {
+    let nlen: u64 = name.len()
+    let vlen: u64 = value.len()
+    if nlen > inbox.max_param_bytes || vlen > inbox.max_param_bytes - nlen {
+        inbox.dropped_params += 1u64
+        return
+    }
+    let new_len: u64 = nlen + vlen
+    let existing: Option<u64> = inbox.params.index_of_str_opt(name)
+    match existing {
+        .Some(idx) => {
+            let old_vlen: u64 = inbox.params.values_view()[idx].len()
+            let old_len: u64 = nlen + old_vlen
+            let base: u64 = inbox.param_bytes - old_len
+            if new_len > inbox.max_param_bytes - base {
+                inbox.dropped_params += 1u64
+                return
+            }
+            inbox.params.insert(move name, move value)
+            inbox.param_bytes = base + new_len
+        }
+        .None => {
+            if inbox.params.len() >= inbox.max_params || new_len > inbox.max_param_bytes - inbox.param_bytes {
+                inbox.dropped_params += 1u64
+                return
+            }
+            inbox.params.insert(move name, move value)
+            inbox.param_bytes += new_len
+        }
+    }
+}
+
+priv fn server_error_bytes(err: ServerError) -> u64 {
+    err.severity.len()
+        .saturating_add(err.code.len())
+        .saturating_add(err.message.len())
+        .saturating_add(err.detail.len())
+        .saturating_add(err.hint.len())
+        .saturating_add(err.schema.len())
+        .saturating_add(err.table.len())
+        .saturating_add(err.column.len())
+        .saturating_add(err.constraint.len())
+}
+
+priv fn inbox_push_notice(mut inbox: AsyncInbox, move notice: ServerError) {
+    let entry_bytes: u64 = server_error_bytes(notice)
+    if inbox.max_notices == 0u64 || entry_bytes > MAX_QUEUED_INBOX_BYTES {
+        inbox.dropped_notices += 1u64
+        return
+    }
+    while inbox.notices.len() >= inbox.max_notices ||
+          inbox.queued_notice_bytes.saturating_add(entry_bytes) > MAX_QUEUED_INBOX_BYTES {
+        let .Some(oldest) = inbox.notices.pop_front() else { break }
+        inbox.queued_notice_bytes -= server_error_bytes(oldest)
+        inbox.dropped_notices += 1u64
+    }
+    inbox.queued_notice_bytes += entry_bytes
+    inbox.notices.push_back(move notice)
+}
+
+priv fn inbox_push_notification(mut inbox: AsyncInbox, move n: Notification) {
+    let entry_bytes: u64 = n.channel.len().saturating_add(n.payload.len())
+    if inbox.max_notifications == 0u64 || entry_bytes > MAX_QUEUED_INBOX_BYTES {
+        inbox.dropped_notifications += 1u64
+        return
+    }
+    while inbox.notifications.len() >= inbox.max_notifications ||
+          inbox.queued_notification_bytes.saturating_add(entry_bytes) > MAX_QUEUED_INBOX_BYTES {
+        let .Some(oldest) = inbox.notifications.pop_front() else { break }
+        inbox.queued_notification_bytes -= oldest.channel.len().saturating_add(oldest.payload.len())
+        inbox.dropped_notifications += 1u64
+    }
+    inbox.queued_notification_bytes += entry_bytes
+    inbox.notifications.push_back(move n)
+}
+
+priv fn inbox_pop_notice(mut inbox: AsyncInbox) -> Option<ServerError> {
+    let old_bytes: u64 = match inbox.notices.front() {
+        .Some(oldest) => server_error_bytes(oldest),
+        .None => 0u64,
+    }
+    let out: Option<ServerError> = inbox.notices.pop_front()
+    if out is .Some(_) {
+        inbox.queued_notice_bytes -= old_bytes
+    }
+    out
+}
+
+priv fn inbox_pop_notification(mut inbox: AsyncInbox) -> Option<Notification> {
+    let old_bytes: u64 = match inbox.notifications.front() {
+        .Some(oldest) => oldest.channel.len().saturating_add(oldest.payload.len()),
+        .None => 0u64,
+    }
+    let out: Option<Notification> = inbox.notifications.pop_front()
+    if out is .Some(_) {
+        inbox.queued_notification_bytes -= old_bytes
+    }
+    out
+}
+
+priv fn inbox_record_async(mut inbox: AsyncInbox, move msg: BackendMsg) -> Option<BackendMsg> {
+    match move msg {
+        .ParameterStatus { name, value } => { inbox_push_param(mut inbox, move name, move value); .None }
+        .NoticeResponse(notice) => { inbox_push_notice(mut inbox, move notice); .None }
+        .NotificationResponse { pid, channel, payload } => {
+            inbox_push_notification(mut inbox, Notification { pid, channel, payload })
+            .None
+        }
+        other => .Some(move other),
+    }
+}
+
+/// Drains complete async backend frames (`NoticeResponse`, `NotificationResponse`,
+/// `ParameterStatus`) from the front of `rx` into `inbox`, stopping without consuming on any
+/// other tag (such as `ErrorResponse`, `CommandComplete`, `ReadyForQuery`), incomplete frame, or
+/// malformed frame header.
+priv fn inbox_drain_rx(mut inbox: AsyncInbox, mut rx: std.bytes.Bytes) -> bool {
+    let consumed: u64 = {
+        let buf: [u8] = rx.view_of()
+        let total: u64 = buf.len()
+        let pos: u64 = 0u64
+        while total - pos >= 5u64 {
+            let tag: u8 = buf[pos]
+            if !is_async_tag(tag) {
+                break
+            }
+            let .Some(body_end) = peek_frame_end(buf, pos) else { break }
+            let body_start: u64 = pos + 5u64
+            let dec: Result<BackendMsg, Error> = try {
+                .Ok(decode_backend(tag, buf[body_start..body_end])?)
+            } catch { err => .Err(err) }
+            match move dec {
+                .Ok(msg) => {
+                    if inbox_record_async(mut inbox, move msg) is .Some(_) {
+                        break
+                    }
+                }
+                .Err(_) => break,
+            }
+            pos = body_end
+        }
+        pos
+    }
+    if consumed == 0u64 {
+        return false
+    }
+    if consumed == rx.len() {
+        rx.clear()
+    } else {
+        rx.consume(consumed)
+    }
+    true
+}
+
+priv fn peek_frame_end(buf: [u8], pos: u64) -> Option<u64> {
+    let rpos: u64 = pos + 1u64
+    let .Ok(body_len) = (try { validate_frame_len(read_u32_be(buf, mut rpos, "message header")?)? }) else { return .None }
+    let body_start: u64 = pos + 5u64
+    if buf.len() - body_start < body_len { .None } else { .Some(body_start + body_len) }
+}
+
+/// Scans complete PostgreSQL backend frames starting at `start` for the first `ErrorResponse`
+/// (`'E'`), returning `.None` on incomplete or invalid frames without underflow or OOB indexing.
+priv fn scan_buffered_server_error(buf: [u8], start: u64) -> Option<ServerError> {
+    let total: u64 = buf.len()
+    let pos: u64 = start
+    while pos <= total && total - pos >= 5u64 {
+        let tag: u8 = buf[pos]
+        let .Some(body_end) = peek_frame_end(buf, pos) else { return .None }
+        let body_start: u64 = pos + 5u64
+        if tag == 'E' {
+            let dec: Result<BackendMsg, Error> = try {
+                .Ok(decode_backend('E', buf[body_start..body_end])?)
+            } catch { err => .Err(err) }
+            return match move dec {
+                .Ok(.ErrorResponse(srv)) => .Some(move srv),
+                _ => .None,
+            }
+        }
+        pos = body_end
+    }
+    .None
+}
+
+/// Live PostgreSQL v3.0 connection. Linear: callers must release it with `Conn.close`.
+pub linear struct Conn {
+    priv transport: Transport,
+    priv tls: bool,
+    priv rx: std.bytes.Bytes,
+    priv rx_pos: u64,
+    priv tx: Vec<u8>,
+    priv tx_status: TxStatus,
+    priv backend_pid: u32,
+    priv secret_key: u32,
+    priv inbox: AsyncInbox,
+    priv max_pipeline_rx_bytes: u64,
+    priv cache: Map<u64, CachedStmt>,
+    priv pending_closes: Vec<str>,
+    priv max_cached_stmts: u64,
+    priv prepare: PrepareMode,
+    priv lru_nodes: Vec<CacheLruNode>,
+    priv lru_free: Vec<u32>,
+    priv lru_head: u32,
+    priv lru_tail: u32,
+    priv next_stmt_seq: u64,
+    priv closed: bool,
+}
+
+/// Current transaction status reported by the server's latest `ReadyForQuery`.
+pub fn Conn.tx_status(c: Conn) -> TxStatus { c.tx_status }
+
+/// True once the connection hit an unrecoverable I/O or protocol framing failure.
+pub fn Conn.is_closed(c: Conn) -> bool { c.closed }
+
+/// True when the connection was upgraded to TLS 1.3 via `SSLRequest`.
+pub fn Conn.is_tls(c: Conn) -> bool { c.tls }
+
+/// Looks up a server runtime parameter received via `ParameterStatus` (such as `server_version`).
+pub fn Conn.server_param(c: Conn, name: str) -> Option<str> {
+    c.inbox.params.get_cloned_str(name)
+}
+
+/// Backend process ID reported by `BackendKeyData` (`0` if not received).
+pub fn Conn.backend_pid(c: Conn) -> u32 { c.backend_pid }
+
+/// Number of prepared statements currently retained in the connection cache.
+pub fn Conn.cached_stmt_count(c: Conn) -> u64 { c.cache.len() }
+
+/// Number of `NoticeResponse` entries dropped because the queue count or byte limit was reached.
+pub fn Conn.dropped_notices(c: Conn) -> u64 { c.inbox.dropped_notices }
+
+/// Number of `NotificationResponse` entries dropped because the queue count or byte limit was reached.
+pub fn Conn.dropped_notifications(c: Conn) -> u64 { c.inbox.dropped_notifications }
+
+/// Number of `ParameterStatus` entries dropped because the server parameter count or byte limit was reached.
+pub fn Conn.dropped_params(c: Conn) -> u64 { c.inbox.dropped_params }
+
+/// Clears all cached prepared statements and queues server-side `Close` frames
+/// to be flushed on the next extended-query batch outside a failed transaction.
+pub fn Conn.clear_stmt_cache(mut c: Conn) {
+    let vals: [CachedStmt] = c.cache.values_view()
+    for i in 0u64..vals.len() {
+        c.pending_closes.push(vals[i].name.clone())
+    }
+    c.cache.clear()
+    cache_lru_clear(mut c)
+}
+
+@derive(Copy)
+priv enum CacheInvalidation {
+    Unchanged,
+    ClearAndClose,
+    DroppedAll,
+}
+
+priv fn apply_tag_invalidation(mut c: Conn, tag: str) -> CacheInvalidation {
+    if tag == "DISCARD ALL" || tag == "DEALLOCATE ALL" {
+        c.cache.clear()
+        cache_lru_clear(mut c)
+        c.pending_closes.clear()
+        return .DroppedAll
+    }
+    if tag == "DISCARD PLANS" || std.text.starts_with(tag, "DEALLOCATE") {
+        c.clear_stmt_cache()
+        return .ClearAndClose
+    }
+    .Unchanged
+}
+
+/// Returns and clears all queued `NoticeResponse` messages in FIFO order.
+pub fn Conn.drain_notices(mut c: Conn) -> Vec<ServerError> {
+    let out: Vec<ServerError> = Vec.with_capacity<ServerError>(c.inbox.notices.len())
+    while inbox_pop_notice(mut c.inbox) is .Some(item) {
+        out.push(move item)
+    }
+    out
+}
+
+/// Returns and clears all queued `NotificationResponse` messages in FIFO order.
+pub fn Conn.drain_notifications(mut c: Conn) -> Vec<Notification> {
+    let out: Vec<Notification> = Vec.with_capacity<Notification>(c.inbox.notifications.len())
+    while inbox_pop_notification(mut c.inbox) is .Some(item) {
+        out.push(move item)
+    }
+    out
+}
+
+/// Subscribes this session to `channel` via `LISTEN "channel"`.
+pub fn Conn.listen(mut c: Conn, channel: str) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let q: str = quote_ident(channel)?
+    let _ = c.simple_query("LISTEN ${q}")?
+}
+
+/// Unsubscribes this session from `channel` via `UNLISTEN "channel"`.
+pub fn Conn.unlisten(mut c: Conn, channel: str) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let q: str = quote_ident(channel)?
+    let _ = c.simple_query("UNLISTEN ${q}")?
+}
+
+/// Unsubscribes this session from all channels via `UNLISTEN *`.
+pub fn Conn.unlisten_all(mut c: Conn) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let _ = c.simple_query("UNLISTEN *")?
+}
+
+/// Sends a notification on `channel` with `payload` via `NOTIFY "channel", 'payload'`.
+pub fn Conn.notify(mut c: Conn, channel: str, payload: str) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let q: str = quote_ident(channel)?
+    let p: str = quote_literal(payload)?
+    let _ = c.simple_query("NOTIFY ${q}, ${p}")?
+}
+
+priv fn is_async_tag(tag: u8) -> bool { tag == 'N' || tag == 'S' || tag == 'A' }
+
+priv const MAX_IDLE_CHECK_FRAMES: u64 = 64
+priv const MAX_IDLE_CHECK_READS: u64 = 8
+priv const MAX_IDLE_CHECK_RX_BYTES: u64 = 65_536
+
+/// Performs a bounded, best-effort non-blocking liveness check on an idle connection without
+/// sending a query.
+///
+/// Processes immediately available async frames (`NoticeResponse`, `ParameterStatus`,
+/// `NotificationResponse`) into the connection's bounded inbox until the socket reports
+/// `WouldBlock`, up to 64 frames, 8 non-blocking reads, and
+/// `min(65_536, Config.max_pipeline_rx_bytes)` bytes read or buffered (on TLS,
+/// `tls.io.Stream.read` decrypts one record of up to 16 KiB plaintext at a time, so the byte
+/// budget may be exceeded by up to one record before failing closed). When
+/// `max_pipeline_rx_bytes == 0`, `check_idle` performs a single 1-byte non-blocking probe on
+/// plain TCP (up to one non-empty application-data record on TLS), retains 0 buffered plaintext
+/// bytes in `Conn`'s receive buffer, returns `true` only on `WouldBlock`, and discards any unread
+/// or waiting plaintext byte (including async frames) while marking the connection closed. On TLS,
+/// `tls.io.Stream.read` may still absorb zero-plaintext control or empty records and keep a partial
+/// ciphertext record buffered internally before returning `WouldBlock`. Incomplete async frames within budget remain buffered in the
+/// connection's receive buffer.
+///
+/// Returns `false` if the connection is already closed or not in `TxStatus.Idle`. Marks the
+/// connection closed (`Conn.is_closed() == true`, so a subsequent `Conn.close()` skips sending
+/// `Terminate` and TLS `close_notify`) and returns `false` on EOF/reset, read/decode errors,
+/// malformed or oversized headers, any leading byte other than `'N'`, `'S'`, or `'A'` (including
+/// incomplete `ErrorResponse` or stray `ReadyForQuery` frames), or exhausting the frame, read,
+/// or byte budget before observing `WouldBlock`.
+pub fn Conn.check_idle(mut c: Conn) -> bool needs { std.sys.Net } {
+    if c.closed || !(c.tx_status is .Idle) { return false }
+    let ok = c.drain_idle_async()
+    if !ok { c.closed = true }
+    ok
+}
+
+priv fn Conn.drain_idle_async(mut c: Conn) -> bool needs { std.sys.Net } {
+    let rx_limit = std.num.min(c.max_pipeline_rx_bytes, MAX_IDLE_CHECK_RX_BYTES)
+    if rx_limit == 0 {
+        if c.rx.len() > c.rx_pos {
+            c.rx.clear()
+            c.rx_pos = 0
+            return false
+        }
+        conn_compact_rx_all(mut c)
+        if (try transport_try_read_some(mut c.transport, mut c.rx, 1)) is .Ok(.WouldBlock) {
+            return true
+        }
+        c.rx.clear()
+        c.rx_pos = 0
+        return false
+    }
+    let frames: u64 = 0
+    let reads: u64 = 0
+    let rx_read: u64 = 0
+    loop {
+        let avail = c.rx.len() - c.rx_pos
+        if avail > rx_limit { return false }
+        if avail > 0 {
+            if frames >= MAX_IDLE_CHECK_FRAMES { return false }
+            let tag = c.rx.view_of()[c.rx_pos]
+            if !is_async_tag(tag) { return false }
+            if avail >= 5 {
+                let .Ok((_, body_len)) = (try conn_peek_header(mut c)) else { return false }
+                if body_len > rx_limit - 5 { return false }
+                if avail - 5 >= body_len {
+                    c.rx_pos += 5
+                    let .Ok(msg) = (try conn_decode_ready_frame(mut c, tag, body_len)) else { return false }
+                    frames += 1
+                    if inbox_record_async(mut c.inbox, move msg) is .Some { return false }
+                    continue
+                }
+            }
+        }
+        if reads >= MAX_IDLE_CHECK_READS || rx_read >= rx_limit { return false }
+        conn_compact_rx(mut c)
+        let rem = rx_limit - rx_read
+        let buf_rem = rx_limit - (c.rx.len() - c.rx_pos)
+        let want = std.num.min(READ_CHUNK, std.num.min(rem, buf_rem))
+        if want == 0 { return false }
+        match (try transport_try_read_some(mut c.transport, mut c.rx, want)) {
+            .Err | .Ok(.Eof) => return false,
+            .Ok(.WouldBlock) => return true,
+            .Ok(.Bytes(n)) => {
+                reads += 1
+                if n > rem || c.rx.len() - c.rx_pos > rx_limit { return false }
+                rx_read += n
+            }
+        }
+    }
+}
+
+/// Returns the next pending notification without blocking when no complete frame is available.
+/// Drains any already-queued notification first; otherwise reads immediately available bytes from
+/// the socket (non-blocking `recv` on plain TCP, `Stream.read` on TLS), buffering partial
+/// frames in `rx` and recording interleaved `NoticeResponse` / `ParameterStatus` messages.
+pub fn Conn.poll_notification(mut c: Conn) -> Option<Notification> needs { std.sys.Net } fails { Error } {
+    if inbox_pop_notification(mut c.inbox) is .Some(n) {
+        return .Some(move n)
+    }
+    if c.closed { fail .Closed }
+    while true {
+        if try_decode_buffered_msg(mut c)? is .Some(msg) {
+            match move msg {
+                .NotificationResponse { pid, channel, payload } => {
+                    return .Some(Notification { pid, channel, payload })
+                }
+                other => {
+                    if inbox_record_async(mut c.inbox, move other) is .Some(rest) {
+                        match move rest {
+                            .ErrorResponse(srv) => {
+                                c.closed = true
+                                fail Error.Server(move srv)
+                            }
+                            _ => fail conn_protocol_err(mut c, "unexpected backend message while polling notifications")
+                        }
+                    }
+                }
+            }
+        } else {
+            conn_compact_rx(mut c)
+            let got: TryRead = try { transport_try_read_some(mut c.transport, mut c.rx, READ_CHUNK)? } catch {
+                err => {
+                    c.closed = true
+                    fail err
+                }
+            }
+            match got {
+                .Bytes(_) => (),
+                .WouldBlock => return .None,
+                .Eof => {
+                    c.closed = true
+                    fail Error.Io("unexpected EOF from PostgreSQL server")
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Dials a PostgreSQL server using `config`, performs `SSLRequest` / TLS 1.3 upgrade according
+/// to `config.sslmode` (loading system trust roots on demand via `std.sys.TlsRoots`), and
+/// completes the startup and authentication handshake.
+pub fn connect(config: Config) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    validate_config(config)?
+    let _ = validate_tls_host(config)?
+    let deadline_ns: u64 = compute_deadline_ns(config.connect_timeout_ms)
+    let stream: TcpTransport = dial_tcp_deadline(config.host, config.port, deadline_ns)?
+    connect_with_stream_deadline(config, move stream, deadline_ns)?
+}
+
+/// Dials a PostgreSQL server using `config` and an explicit `tls.TrustStore` (no `std.sys.TlsRoots`).
+pub fn connect_with_roots(config: Config, move roots: tls.TrustStore) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    validate_config(config)?
+    let _ = validate_tls_host(config)?
+    let deadline_ns: u64 = compute_deadline_ns(config.connect_timeout_ms)
+    let stream: TcpTransport = dial_tcp_deadline(config.host, config.port, deadline_ns)?
+    connect_with_stream_roots_deadline(config, move stream, move roots, deadline_ns)?
+}
+
+/// Runs `SSLRequest` negotiation (loading `tls.TrustStore.system()` only when the server replies
+/// `'S'`) and the PostgreSQL startup handshake over an already-open `TcpTransport`.
+/// Always closes `stream` on error so the underlying descriptor cannot leak.
+///
+/// Plain TCP connections switch `stream` to non-blocking mode on first non-blocking I/O and keep
+/// it non-blocking for the connection's lifetime (with `connect_timeout_ms == 0`, an initially
+/// blocking socket stays blocking during the PostgreSQL startup handshake until the first
+/// post-startup non-blocking I/O; under `SslMode.Disable` a caller-supplied non-blocking socket
+/// keeps its mode, while `SslMode.Prefer` fallback restores blocking mode after `SSLRequest`). Once
+/// non-blocking, caller-supplied `SO_RCVTIMEO`/`SO_SNDTIMEO` no longer bound plain-TCP waits; use
+/// `with_timeout` or task-scope cancellation instead. Because task-scope cancellation (including
+/// `with_timeout`) is masked inside `defer`, deferred `Conn.tx`, `Conn.tx_with`, and
+/// `Conn.savepoint` rollbacks (plus deferred `Conn.copy_out` drain and `Conn.copy_in` abort) on a
+/// still-open connection have no time limit against a stalled peer. Each plain connection that
+/// waits retains one poller fd (plus `Poll.Live`'s cancel wake channel inside a task scope) until
+/// `Conn.close()`.
+pub fn connect_with_stream(config: Config, move stream: TcpTransport) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let deadline_ns: u64 = compute_deadline_ns(config.connect_timeout_ms)
+    connect_with_stream_deadline(config, move stream, deadline_ns)?
+}
+
+priv fn conn_finish_tls_upgrade(config: Config, move tcp: TcpTransport, move server_name: tls.ServerName, move roots: tls.TrustStore, deadline_ns: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if roots.len() == 0u64 {
+        tcp.close()
+        fail Error.Tls("TLS trust store is empty")
+    }
+    let tls_t: TlsTransport = upgrade_tls(move tcp, move server_name, move roots, deadline_ns)?
+    finish_connect(config, .Tls(move tls_t), true, deadline_ns)?
+}
+
+priv fn connect_with_stream_deadline(config: Config, move stream: TcpTransport, deadline_ns: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    match ssl_negotiate(config, move stream, deadline_ns)? {
+        .Plain(tcp) => finish_connect(config, .Plain(plain_new(move tcp)), false, deadline_ns)?,
+        .Upgrade { stream: tcp, server_name } => {
+            let roots_res: Result<tls.TrustStore, tls.Error> = try { .Ok(tls.TrustStore.system()?) } catch { err => .Err(err) }
+            let roots: tls.TrustStore = match move roots_res {
+                .Ok(r) => r,
+                .Err(err) => {
+                    tcp.close()
+                    fail Error.Tls("failed to load system trust roots: ${err}")
+                }
+            }
+            conn_finish_tls_upgrade(config, move tcp, move server_name, move roots, deadline_ns)?
+        }
+    }
+}
+
+/// Runs `SSLRequest` negotiation using an explicit `tls.TrustStore` and the PostgreSQL startup
+/// handshake over an already-open `TcpTransport`. Always closes `stream` on error.
+///
+/// Plain TCP connections switch `stream` to non-blocking mode on first non-blocking I/O and keep
+/// it non-blocking for the connection's lifetime (with `connect_timeout_ms == 0`, an initially
+/// blocking socket stays blocking during the PostgreSQL startup handshake until the first
+/// post-startup non-blocking I/O; under `SslMode.Disable` a caller-supplied non-blocking socket
+/// keeps its mode, while `SslMode.Prefer` fallback restores blocking mode after `SSLRequest`). Once
+/// non-blocking, caller-supplied `SO_RCVTIMEO`/`SO_SNDTIMEO` no longer bound plain-TCP waits; use
+/// `with_timeout` or task-scope cancellation instead. Because task-scope cancellation (including
+/// `with_timeout`) is masked inside `defer`, deferred `Conn.tx`, `Conn.tx_with`, and
+/// `Conn.savepoint` rollbacks (plus deferred `Conn.copy_out` drain and `Conn.copy_in` abort) on a
+/// still-open connection have no time limit against a stalled peer. Each plain connection that
+/// waits retains one poller fd (plus `Poll.Live`'s cancel wake channel inside a task scope) until
+/// `Conn.close()`.
+pub fn connect_with_stream_roots(config: Config, move stream: TcpTransport, move roots: tls.TrustStore) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = compute_deadline_ns(config.connect_timeout_ms)
+    connect_with_stream_roots_deadline(config, move stream, move roots, deadline_ns)?
+}
+
+priv fn connect_with_stream_roots_deadline(config: Config, move stream: TcpTransport, move roots: tls.TrustStore, deadline_ns: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    match ssl_negotiate(config, move stream, deadline_ns)? {
+        .Plain(tcp) => finish_connect(config, .Plain(plain_new(move tcp)), false, deadline_ns)?,
+        .Upgrade { stream: tcp, server_name } => {
+            conn_finish_tls_upgrade(config, move tcp, move server_name, move roots, deadline_ns)?
+        }
+    }
+}
+
+/// Sends `Terminate` (`'X'`) when the connection is still healthy and closes the transport.
+/// On plain TCP, `Terminate` is a single best-effort non-blocking send (retrying only `EINTR`),
+/// so it may be dropped or truncated without polling on `WouldBlock`, a short write, or a
+/// `set_nonblocking` or send failure. On TLS, `Terminate` is likewise best-effort and
+/// non-blocking: it stops without polling on backpressure or error, and closing then queues
+/// `close_notify` after any unsent ciphertext tail (when the session is still alive) and attempts
+/// one non-blocking drain before closing the socket.
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    let Conn { transport, closed, .. } = move c
+    if !closed {
+        let term: [u8; 5] = ['X', 0u8, 0u8, 0u8, 4u8]
+        transport_send_terminate(mut transport, term) ?? ()
+    }
+    transport_close(move transport, closed)
+}
+
+/// Executes one or more SQL statements via the simple query protocol (`'Q'`).
+/// Always drains messages until `ReadyForQuery` so framing remains synchronized after errors.
+pub fn Conn.simple_query(mut c: Conn, sql: str) -> Vec<QueryResult> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    conn_send_simple_query(mut c, sql)?
+    let results: Vec<QueryResult> = []
+    let cur_fields: Vec<FieldDesc> = []
+    let cur_rows: Vec<Vec<Option<Vec<u8>>>> = []
+    let first_err: Option<ServerError> = .None
+    while true {
+        let msg: BackendMsg = read_non_async_preserving_err(mut c, mut first_err)?
+        match move msg {
+            .RowDescription { fields } => {
+                cur_fields = move fields
+                cur_rows = []
+            }
+            .DataRow { values } => {
+                cur_rows.push(move values)
+            }
+            .CommandComplete { tag } => {
+                let _ = apply_tag_invalidation(mut c, tag)
+                let affected: i64 = parse_command_tag_rows(tag)
+                results.push(QueryResult {
+                    fields: std.mem.replace<Vec<FieldDesc>>(mut cur_fields, []),
+                    rows: std.mem.replace<Vec<Vec<Option<Vec<u8>>>>>(mut cur_rows, []),
+                    rows_affected: affected,
+                    command_tag: move tag,
+                })
+            }
+            .EmptyQueryResponse => {
+                results.push(QueryResult {
+                    fields: std.mem.replace<Vec<FieldDesc>>(mut cur_fields, []),
+                    rows: std.mem.replace<Vec<Vec<Option<Vec<u8>>>>>(mut cur_rows, []),
+                    rows_affected: 0i64,
+                    command_tag: "",
+                })
+            }
+            .ErrorResponse(srv) => {
+                cur_fields.clear()
+                cur_rows.clear()
+                if first_err is .None {
+                    first_err = .Some(move srv)
+                }
+            }
+            .ReadyForQuery { status } => {
+                c.tx_status = status
+                if first_err is .Some(srv) {
+                    fail Error.Server(move srv)
+                }
+                return results
+            }
+            _ => fail conn_protocol_err(mut c, "unexpected backend message during simple query")
+        }
+    }
+    results
+}
+
+/// Executes a parameterized statement via the extended query protocol and returns `rows_affected`.
+///
+/// `stmt_id` is treated strictly as a lookup hash when `prepare` is `PrepareMode.Auto` and
+/// `stmt_id != 0`: the lookup key mixes `stmt_id` with parameter OIDs so distinct OID lists get
+/// separate slots (bounded by `max_cached_stmts` LRU). Hits still require identical `sql` and
+/// parameter OIDs, and hash collisions execute unnamed.
+pub fn Conn.exec(mut c: Conn, sql: str, params: [Param], stmt_id: u64, prepare: PrepareMode) -> i64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let res: QueryResult = run_extended(mut c, sql, params, stmt_id, prepare, false)?
+    res.rows_affected
+}
+
+/// Executes a parameterized query via the extended query protocol and returns its `QueryResult`.
+///
+/// `stmt_id` is treated strictly as a lookup hash when `prepare` is `PrepareMode.Auto` and
+/// `stmt_id != 0`: the lookup key mixes `stmt_id` with parameter OIDs so distinct OID lists get
+/// separate slots (bounded by `max_cached_stmts` LRU). Hits still require identical `sql` and
+/// parameter OIDs, and hash collisions execute unnamed.
+pub fn Conn.query(mut c: Conn, sql: str, params: [Param], stmt_id: u64, prepare: PrepareMode) -> QueryResult needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    run_extended(mut c, sql, params, stmt_id, prepare, true)?
+}
+
+/// Sends a single `CopyData` payload frame over `c` (splitting slices larger than a frame).
+priv fn conn_send_copy_data(mut c: Conn, data: [u8]) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.closed { fail .Closed }
+    let max_chunk: u64 = MAX_MESSAGE_LEN - 4u64
+    let at: u64 = 0u64
+    let total: u64 = data.len()
+    if total == 0u64 {
+        return
+    }
+    while at < total {
+        let take: u64 = std.num.min<u64>(max_chunk, total - at)
+        c.tx.clear()
+        encode_copy_data(data[at..(at + take)], mut c.tx)?
+        conn_flush_copy(mut c)?
+        at += take
+    }
+}
+
+/// Sends `CopyDone` (`'c'`) and flushes with interleaved reads/async draining.
+priv fn conn_send_copy_done(mut c: Conn) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    c.tx.clear()
+    encode_copy_done(mut c.tx)
+    conn_flush_copy(mut c)?
+}
+
+/// Sends `CopyFail` (`'f'`) with `msg` and flushes with interleaved reads/async draining.
+priv fn conn_send_copy_fail(mut c: Conn, msg: str) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    c.tx.clear()
+    encode_copy_fail(msg, mut c.tx)?
+    conn_flush_copy(mut c)?
+}

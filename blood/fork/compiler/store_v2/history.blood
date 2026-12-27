@@ -1,0 +1,469 @@
+namespace blood.store_v2
+
+/// The v4 frame ends with a packed Vec<Snapshot>. Read its count, not a Vec. Keep verified
+/// suffix descriptors only during replay; the base history stays on disk until a cross-base
+/// edge or explicit expansion.
+@derive(bind.Pack)
+priv struct Prefix {
+    priv format: u64
+    priv serial: u64
+    priv previous: blood_core.ContentDigest
+    priv expected: Option<blood_core.PublishFence>
+    priv fence: blood_core.PublishFence
+    priv writer: u64
+    priv issued: u64
+    priv start: u64
+    priv end: u64
+    priv directory: Vec<Block>
+    priv count: u64
+}
+
+priv struct Frontier {
+    priv last: blood_core.Snapshot
+    priv count: u64
+    priv history: IndexTree = IndexTree {}
+}
+
+priv struct Part { priv seal: Anchor, priv segment: Segment }
+
+priv fn part_value<T: bind.Pack>(data: [u8], mut cursor: bind.Reader) -> T fails { Malformed } {
+    let value: T = bind.Pack.unpack(data, mut cursor)?
+    value
+}
+
+priv fn read_prefix(data: [u8], mut cursor: bind.Reader) -> Prefix fails { DiskFault } {
+    let p = part_value<Prefix>(data, mut cursor) ?? fail DiskFault.Corrupt
+    if p.count > data.len - cursor.at { fail DiskFault.Corrupt }
+    p
+}
+
+priv fn as_frame(move p: Prefix) -> Frame {
+    Frame {
+        format: p.format, serial: p.serial, previous: p.previous, expected: p.expected,
+        fence: p.fence, writer: p.writer, issued: p.issued, start: p.start, end: p.end,
+        directory: move p.directory, added: []
+    }
+}
+
+priv fn revision(data: [u8], mut cursor: bind.Reader) -> blood_core.Snapshot fails { DiskFault } {
+    let s = part_value<blood_core.Snapshot>(data, mut cursor) ?? fail DiskFault.Corrupt
+    s
+}
+
+/// The verified suffix is an in-memory membership table while replaying. A fork crossing the
+/// checkpoint needs one indexed descriptor, never a scan of [0, offset). Current and forward
+/// nodes are not inserted yet.
+priv fn earlier(store: Store, fd: std.os.Fd, frontier: Frontier, wanted: blood_core.SnapshotId, mut reads: Reads) -> Option<blood_core.Snapshot> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if store.version(wanted) is .Some(s) { return .Some(s) }
+    archived(fd, frontier.history, wanted, mut reads)?
+}
+
+/// The last newly introduced node cannot already have a child. A single parent equal to this
+/// frontier therefore proves both reachability and novelty. Only non-linear edges or pure
+/// checkouts need a lookup.
+priv fn tip_replay(mut store: Store, mut frontier: Frontier, fd: std.os.Fd, offset: u64, tag: str, raw: [u8], prior: Option<Anchor>, mut reads: Reads) -> Part needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let data = payload(tag, raw)?
+    let cursor = bind.reader(data) ?? fail DiskFault.Corrupt
+    let prefix = read_prefix(data, mut cursor)?
+    let count = prefix.count
+    if prior is .None && count != 0 { fail DiskFault.Corrupt }
+    let frame = as_frame(move prefix)
+    validate_frame(frame, prior, store)?
+    let latest = frontier.last.id()
+    for _ in 0..count {
+        let s = revision(data, mut cursor)?
+        let id = s.id()
+        if s.parents != blood_core.Parents.One(latest) {
+            let parents: Vec<blood_core.SnapshotId> = match s.parents {
+                .Genesis => fail DiskFault.Corrupt
+                .One(p) => [p]
+                .Merge { left, right } => {
+                    if left == right { fail DiskFault.Corrupt }
+                    [left, right]
+                }
+            }
+            for p in parents {
+                if p != latest && earlier(store, fd, frontier, p, mut reads)? is .None { fail DiskFault.Corrupt }
+            }
+            if earlier(store, fd, frontier, id, mut reads)? is .Some(_) { fail DiskFault.Corrupt }
+        }
+        store.versions.insert(id, s)
+        frontier.last = s
+        latest = id
+        if frontier.count == std.u64.MAX { fail DiskFault.Corrupt }
+        frontier.count += 1
+    }
+    bind.finished(data, cursor) ?? fail DiskFault.Corrupt
+    if frame.fence.head == latest { store_set_tip(mut store, frontier.last, latest) }
+    else if frame.fence.head != store.tip_id {
+        let head = earlier(store, fd, frontier, frame.fence.head, mut reads)? ?? fail DiskFault.Corrupt
+        store_set_tip(mut store, head, frame.fence.head)
+    }
+    let seal = seal_replay(mut store, frame, prior, raw, offset + raw.len)?
+    let segment = Segment { start: frame.start, directory: move frame.directory }
+    Part { seal, segment }
+}
+
+priv struct Inventory {
+    priv store: Store
+    priv base: Option<Base>
+    priv frames: Vec<Segment>
+    priv count: u64
+    priv latest: bool
+}
+
+/// The checkpoint seal commits to the header, the two paged indexes and the exact ticket ledger.
+/// Only the bounded suffix is a v4 frame stream. History expansion reuses this reducer on the
+/// ORIGINAL anchored prefix.
+priv fn inventory(
+    dir: str, anchor: Anchor, fd: std.os.Fd, thin: bool,
+    mut ledger: std.bytes.Bytes, mut reads: Reads,
+) -> Inventory needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let wal = read_part(dir, anchor.format, "journal")?
+    defer std.sys.close_quiet(move wal)
+    if std.sys.Fs.size(wal)? < anchor.journal || std.sys.Fs.size(fd)? < anchor.extent { fail DiskFault.Corrupt }
+    let store = Store.new(0, "")
+    let prior: Option<Anchor> = .None
+    let frames: Vec<Segment> = []
+    let frontier = Frontier { last: genesis(), count: 1 }
+    let at = 0u64
+    let base: Option<Base> = .None
+    let window: Vec<u8> = []
+    let cursor = 0u64
+    while at < anchor.journal {
+        if cursor == window.len() {
+            window = read_records(wal, at, anchor.journal, mut reads)?
+            cursor = 0
+        }
+        let n = record_length(window.view_of()[cursor..window.len()])?
+        let raw = window.view_of()[cursor..cursor + n]
+        let offset = at
+        at += raw.len
+        cursor += raw.len
+        if offset == 0 && anchor.format != WAL_FORMAT {
+            let b = open_envelope<Base>(BASE_HEADER_DOMAIN, raw)?
+            let seal = base_anchor(b, raw)?
+            if b.format != anchor.format || seal.extent > anchor.extent || seal.serial > anchor.serial { fail DiskFault.Corrupt }
+            store.writer = b.writer
+            store.scope = b.fence.scope
+            store.serial = b.fence.generation.value
+            store.issued = b.issued
+            store_set_tip(mut store, b.tip, b.tip.id())
+            if store.fence() != b.fence { fail DiskFault.Corrupt }
+            if !thin { restore_archive(fd, b, mut store, mut ledger, mut reads)? }
+            frontier = Frontier { last: b.last, count: b.count, history: b.history.clone() }
+            base = .Some(move b)
+            prior = .Some(seal)
+        } else if thin {
+            let part = tip_replay(mut store, mut frontier, fd, offset, FRAME_DOMAIN, raw, prior, mut reads)?
+            prior = .Some(part.seal)
+            frames.push(move part.segment)
+        } else {
+            let frame = open_envelope<Frame>(FRAME_DOMAIN, raw)?
+            let seal = replay(mut store, frame, prior, raw, at)?
+            if prior is .Some(a) { record_ticket(mut ledger, a, seal) }
+            prior = .Some(seal)
+            frames.push(Segment { start: frame.start, directory: move frame.directory })
+        }
+    }
+    if prior != Option.Some(anchor) { fail DiskFault.Corrupt }
+    if thin {
+        store.versions = []
+        store.versions.insert(genesis().id(), genesis())
+        store.versions.insert(store.tip.id(), store.tip)
+    }
+    let count = if thin { frontier.count } else { store.versions.len() }
+    let latest = !thin || store.tip == frontier.last
+    Inventory { store, base, frames, count, latest }
+}
+
+/// Explicitly expand a thin view to the full DAG for arbitrary historical Catalog access,
+/// stale-base work and merges. Replay only the original CAS prefix, never whatever a subsequent
+/// writer happened to make current.
+priv fn admit_history_with(
+    mut s: Session, fd: std.os.Fd,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if !s.sparse { return }
+    let ledger = std.bytes.Bytes.new()
+    let inv = inventory(s.dir, s.anchor, fd, false, mut ledger, mut s.reads)?
+    if inv.count != s.durable_count { fail DiskFault.Corrupt }
+    expand_history(mut s, move inv.store)?
+}
+
+pub fn Session.admit_history(mut s: Session) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if !s.sparse { return }
+    let fd = read_part(s.dir, s.anchor.format, "objects")?
+    defer std.sys.close_quiet(move fd)
+    admit_history_with(mut s, fd)?
+}
+
+/// Keep the recorded insertion order. Only reachable, previously unseen nodes may join.
+priv fn expand_history(mut s: Session, move live: Store) fails { DiskFault } {
+    let rows = s.store.history().to_vec()
+    for i in s.history_len..rows.len() {
+        if !reachable(live, rows[i].parents) || live.knows(rows[i]) { fail DiskFault.Corrupt }
+        live.versions.insert(rows[i].id(), rows[i])
+    }
+    if !live.knows(s.current()) { fail DiskFault.Corrupt }
+    s.store.versions = move live.versions
+    s.history_len = s.durable_count
+    s.sparse = false
+}
+
+/// The head and the *last introduced* revision differ after a checkout. Both are needed to
+/// decide whether the next edit can take the thin path.
+@derive(bind.Pack)
+priv struct Base {
+    priv format: u64
+    priv serial: u64
+    priv fence: blood_core.PublishFence
+    priv writer: u64
+    priv issued: u64
+    priv count: u64
+    priv tip: blood_core.Snapshot
+    priv last: blood_core.Snapshot
+    priv objects: IndexTree
+    priv history: IndexTree
+    priv tickets: Locator
+}
+
+@derive(bind.Pack)
+priv struct SavedRevision { priv position: u64, priv at: blood_core.Snapshot }
+
+@derive(Copy)
+pub struct OrderedId { key: blood_core.ContentDigest, position: u64 }
+
+/// Sort by snapshot id for point membership, keep insertion order explicitly for exact history
+/// expansion. No dependence on the current checkout order.
+priv fn stream_pack_history(mut sink: PackSink, fd: std.os.Fd, history: [blood_core.Snapshot]) -> IndexTree needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let order = Vec.with_capacity<OrderedId>(history.len)
+    for position in 0..history.len { order.push(OrderedId { key: history[position].id().root, position }) }
+    order.sort_unstable_by(|a: OrderedId, b: OrderedId| -> Ordering { digest_order(a.key, b.key) })
+    let leaves: Vec<IndexPage> = []
+    let i = 0u64
+    while i < order.len() {
+        let first = order[i].key
+        let rows: Vec<SavedRevision> = []
+        while i < order.len() && rows.len() < FANOUT {
+            let position = order[i].position
+            rows.push(SavedRevision { position, at: history[position] })
+            i += 1
+        }
+        let index = stream_page(mut sink, fd, blood_core.packed(rows))?
+        leaves.push(IndexPage { first, last: order[i - 1].key, start: index.at, index })
+    }
+    stream_finish_tree(mut sink, fd, move leaves)?
+}
+
+/// A leaf holds one ascending run of ids, each row carrying its recorded position.
+priv fn read_revisions(fd: std.os.Fd, p: IndexPage, mut reads: Reads) -> Vec<SavedRevision> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let raw = read_checked(fd, p.index, mut reads)?
+    let rows = blood_core.unpacked<Vec<SavedRevision>>(raw) ?? fail DiskFault.Corrupt
+    if rows.len() == 0 || rows.len() > FANOUT || p.start != p.index.at { fail DiskFault.Corrupt }
+    let previous = p.first
+    for i in 0..rows.len() {
+        let key = rows[i].at.id().root
+        if i == 0 && key != p.first { fail DiskFault.Corrupt }
+        if i > 0 && !(digest_order(previous, key) is .Less) { fail DiskFault.Corrupt }
+        previous = key
+    }
+    if previous != p.last { fail DiskFault.Corrupt }
+    rows
+}
+
+priv fn archived(
+    fd: std.os.Fd, tree: IndexTree, id: blood_core.SnapshotId, mut reads: Reads,
+) -> Option<blood_core.Snapshot> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let d = Directory { pages: Map.new() }
+    let .Some(p) = locate_leaf(mut d, fd, tree, id.root, mut reads)? else { return .None }
+    for row in read_revisions(fd, p, mut reads)? { if row.at.id() == id { return .Some(row.at) } }
+    .None
+}
+
+/// One 32-byte commitment per publication after genesis. A ticket includes the original physical
+/// prior and exact frame hash, even for a publication folded into a checkpoint at the same commit
+/// point.
+priv fn ticket_id(ticket: PublishTicket) -> blood_core.ContentDigest {
+    blood_core.digest("k2.base.ticket.v1", blood_core.packed(ticket))
+}
+
+priv fn record_ticket(mut ledger: std.bytes.Bytes, prior: Anchor, installed: Anchor) {
+    let t = PublishTicket { prior, after: installed.fence, fingerprint: installed.checksum }
+    ticket_id(t).append_le(mut ledger)
+}
+
+priv fn restore_archive(
+    fd: std.os.Fd, b: Base, mut store: Store, mut ledger: std.bytes.Bytes, mut reads: Reads,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let revisions: Vec<SavedRevision> = []
+    for p in all_leaves(fd, b.history, mut reads)? {
+        revisions.append_move(read_revisions(fd, p, mut reads)?)
+    }
+    if b.count == 0 || revisions.len() != b.count { fail DiskFault.Corrupt }
+    revisions.sort_unstable_by(|a: SavedRevision, z: SavedRevision| -> Ordering { a.position.cmp(z.position) })
+    if revisions[0].position != 0 || revisions[0].at != genesis() || revisions[b.count - 1].at != b.last { fail DiskFault.Corrupt }
+    for i in 1..b.count {
+        let s = revisions[i].at
+        let id = s.id()
+        if revisions[i].position != i || store.versions.contains(id) || !reachable(store, s.parents) { fail DiskFault.Corrupt }
+        store.versions.insert(id, s)
+    }
+    if !store.knows(b.tip) { fail DiskFault.Corrupt }
+    ledger.push_bytes(read_checked(fd, b.tickets, mut reads)?)
+}
+
+priv fn base_anchor(b: Base, raw: [u8]) -> Anchor fails { DiskFault } {
+    let tickets = b.tickets
+    if b.serial == 0 || b.serial - 1 > MAX_OBJECT / 32 || tickets.len != (b.serial - 1) * 32 { fail DiskFault.Corrupt }
+    if tickets.at > std.i64.MAX.to_u64() - tickets.len || b.history.root is .None { fail DiskFault.Corrupt }
+    let gen = b.fence.generation.value
+    if b.serial - 1 > gen || b.count == 0 || b.count - 1 > gen || b.tip.id() != b.fence.head { fail DiskFault.Corrupt }
+    if b.count == 1 {
+        if b.last != genesis() || b.tip != genesis() || b.issued != 0 { fail DiskFault.Corrupt }
+    } else if b.last.parents is .Genesis { fail DiskFault.Corrupt }
+    check_tree(b.history, tickets.at)?
+    let .Some(root) = b.history.root else { fail DiskFault.Corrupt }
+    check_tree(b.objects, root.start)?
+    Anchor {
+        format: b.format, fence: b.fence, serial: b.serial, extent: tickets.at + tickets.len,
+        journal: raw.len, checksum: blood_core.digest("k2.base.link.v1", raw)
+    }
+}
+
+/// What a cell of each committed tree holds. The two image halves pair in
+/// lockstep; every index tree decodes its own value type.
+@derive(Eq, Hash, Copy)
+pub enum ScrubKind { Definitions, Assets, Names, Candidates, References, Retired, Paths, Members }
+
+/// One page walked as one kind of tree at one routed position, with the page it
+/// pairs with (zero when unpaired). A page many revisions share is scrubbed
+/// once; the same bytes at another position or role are still checked there.
+@derive(Eq, Hash)
+priv struct ScrubKey {
+    priv page: blood_core.ContentDigest
+    priv paired: blood_core.ContentDigest
+    priv kind: ScrubKind
+    priv depth: u64
+    priv route: u64
+}
+
+/// Every tree one revision names: both image halves, the assets, the index
+/// record and all six index trees.
+priv fn scrub_snapshot(
+    f: Forest, at: blood_core.Snapshot, mut seen: Set<ScrubKey>,
+) fails { Demand } {
+    scrub_map(f, at.image.definitions, .Some(at.image.bindings), .Definitions, TREE_DEPTH, 0, mut seen)?
+    scrub_map(f, at.image.assets, .None, .Assets, TREE_DEPTH, 0, mut seen)?
+    let ix = f.indexes(at)?
+    scrub_map(f, ix.names, .None, .Names, TREE_DEPTH, 0, mut seen)?
+    scrub_map(f, ix.candidates, .None, .Candidates, TREE_DEPTH, 0, mut seen)?
+    scrub_map(f, ix.references, .None, .References, TREE_DEPTH, 0, mut seen)?
+    scrub_map(f, ix.retired, .None, .Retired, TREE_DEPTH, 0, mut seen)?
+    scrub_map(f, ix.asset_paths, .None, .Paths, TREE_DEPTH, 0, mut seen)?
+    scrub_map(f, ix.members, .None, .Members, TREE_DEPTH, 0, mut seen)?
+}
+
+/// True when leaf `rows[i]` is strictly ordered after `rows[i - 1]` and routes to `routed`.
+priv fn scrub_leaf_key_ok(rows: Vec<Cell>, i: u64, routed: u64) -> bool {
+    if i > 0 && !(rows[i - 1].key.cmp(rows[i].key) is .Less) { return false }
+    route(rows[i].key.view_of()) == routed
+}
+
+/// Validate one depth-0 `.Definitions` leaf cell against its paired `bindings` cell and return
+/// its referenced `DefContent` blob digest, or `.None` if malformed.
+priv fn scrub_def_leaf_blob(row: Cell, meta: Cell) -> Option<blood_core.ContentDigest> {
+    if meta.key != row.key { return .None }
+    let _ = blood_core.unpacked<blood_core.DefId>(row.key.view_of()) ?? return .None
+    let body = blood_core.unpacked<blood_core.ContentHash>(row.value.view_of()) ?? return .None
+    let _ = blood_core.unpacked<blood_core.DefName>(meta.value.view_of()) ?? return .None
+    .Some(body.blob)
+}
+
+/// Validate one depth-0 `.Assets` leaf cell and return its `(blob, spec_id)` digests, or `.None`
+/// if malformed.
+priv fn scrub_asset_leaf_blobs(row: Cell) -> Option<(blood_core.ContentDigest, blood_core.ContentDigest)> {
+    let file = blood_core.unpacked<blood_core.AssetEntry>(row.value.view_of()) ?? return .None
+    if row.key != blood_core.packed(blood_core.path_id(file.spec.path)) { return .None }
+    .Some((file.blob, blood_core.blob_id(blood_core.packed(file.spec).view_of())))
+}
+
+/// A full audit must validate both halves of every definition and every asset. Walk the paired
+/// radix maps in lockstep: the same routed id must occur in both leaves. Keep only a path, not two
+/// workspace-sized diffs and a sorted Catalog whose rows the audit would immediately discard.
+/// Every cell must sit at the leaf its key routes to, so a lookup can find it.
+priv fn scrub_map(
+    f: Forest, root: blood_core.ContentDigest, bindings: Option<blood_core.ContentDigest>,
+    kind: ScrubKind, depth: u64, routed: u64, mut seen: Set<ScrubKey>,
+) fails { Demand } {
+    if kind is .Definitions && bindings is .None { fail damaged() }
+    if root.is_zero() {
+        if bindings is .Some(h) && !h.is_zero() { fail damaged() }
+        return
+    }
+    if !seen.insert(ScrubKey { page: root, paired: bindings ?? blood_core.ContentDigest.zero(), kind, depth, route: routed }) { return }
+    if depth > 0 {
+        let links = unpack<Vec<Link>>(f.bytes(root)?)?
+        // A writer prunes an emptied subtree to a zero root and drops its link
+        // (`Forest.seal`, `patch_dir`): an empty page or a zero link is damage.
+        if !dir_link_count_ok(links.len()) { fail damaged() }
+        let other: Vec<Link> = if bindings is .Some(h) { unpack<Vec<Link>>(f.bytes(h)?)? } else { [] }
+        if bindings is .Some(_) && links.len() != other.len() { fail damaged() }
+        let prev = 0u64
+        for i in 0..links.len() {
+            let link = links[i]
+            if !dir_link_step_ok(link, i, prev) { fail damaged() }
+            prev = link.slot
+            let paired: Option<blood_core.ContentDigest> = .None
+            if bindings is .Some(_) {
+                if other[i].slot != link.slot || other[i].address.is_zero() { fail damaged() }
+                paired = .Some(other[i].address)
+            }
+            scrub_map(f, link.address, paired, kind, depth - 1, routed * DIR_FANOUT + link.slot, mut seen)?
+        }
+        return
+    }
+    let rows = unpack<Vec<Cell>>(f.bytes(root)?)?
+    if rows.len() == 0 { fail damaged() }
+    let meta: Vec<Cell> = if bindings is .Some(h) { unpack<Vec<Cell>>(f.bytes(h)?)? } else { [] }
+    if bindings is .Some(_) && rows.len() != meta.len() { fail damaged() }
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if !scrub_leaf_key_ok(rows, i, routed) { fail damaged() }
+        match kind {
+            .Definitions => {
+                let blob = scrub_def_leaf_blob(row, meta[i]) ?? fail damaged()
+                let _ = unpack<blood_core.DefContent>(f.bytes(blob)?)?
+            }
+            .Assets => {
+                let (blob, spec_id) = scrub_asset_leaf_blobs(row) ?? fail damaged()
+                let _ = f.bytes(blob)?
+                let _ = f.bytes(spec_id)?
+            }
+            .Names => {
+                let _ = unpack<blood_core.ContentDigest>(row.key)?
+                let _ = unpack<blood_core.DefId>(row.value)?
+            }
+            .Candidates => {
+                let _ = unpack<blood_core.ContentDigest>(row.key)?
+                if unpack<Vec<blood_core.DefId>>(row.value)?.len() == 0 { fail damaged() }
+            }
+            .References => {
+                let _ = unpack<blood_core.DefId>(row.key)?
+                if unpack<i64>(row.value)? <= 0 { fail damaged() }
+            }
+            .Retired => {
+                let _ = unpack<blood_core.DefId>(row.key)?
+                if row.value.len() != 1 || row.value[0] != 1u8 { fail damaged() }
+            }
+            .Paths => {
+                let _ = unpack<str>(row.key)?
+                let n = unpack<Counts>(row.value)?
+                if n.source < 0 || n.asset < 0 || n.descendants < 0 || (n.source == 0 && n.asset == 0 && n.descendants == 0) { fail damaged() }
+            }
+            .Members => {
+                let path = unpack<blood_core.WorkspacePath>(row.value)?
+                if row.key != blood_core.packed(blood_core.path_id(path)) { fail damaged() }
+            }
+        }
+    }
+}

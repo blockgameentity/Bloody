@@ -1,0 +1,3421 @@
+namespace blood.query;
+
+priv layer DisappearOnOpenFs: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.ends_with("/intern.pack") {
+            fail std.sys.io(.NotFound, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv layer VanishOnCopyFs: std.sys.Fs needs { std.sys.Fs } {
+    fn copy_file_with(from: str, _to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.remove(from) ?? ()
+        fail std.sys.io(.NotFound, from)
+    }
+    ..
+}
+
+priv struct LinkOnReadState {
+    priv tmp_path: str = ""
+    priv peer_path: str = ""
+    priv armed: bool = false
+    priv linked: bool = false
+}
+
+priv shareable service LinkOnReadHook {
+    fn arm(peer: str);
+    fn record_tmp(path: str);
+    fn maybe_link() -> Option<(str, str)>;
+    fn did_link() -> bool;
+}
+
+priv layer LinkOnReadStore(): LinkOnReadHook {
+    let state: std.sync.Shared<std.sync.Mutex<LinkOnReadState>> =
+        std.sync.Shared.new_mutex<LinkOnReadState>(LinkOnReadState {})
+    fn arm(peer: str) {
+        std.sync.Shared.with_mutex<LinkOnReadState, ()>(state) { mut s: LinkOnReadState =>
+            s = LinkOnReadState { peer_path: peer.clone(), armed: true }
+        }
+    }
+    fn record_tmp(path: str) {
+        std.sync.Shared.with_mutex<LinkOnReadState, ()>(state) { mut s: LinkOnReadState =>
+            if s.armed && path.contains(".intern.pack.blood-tmp-") {
+                s.tmp_path = path.clone()
+            }
+        }
+    }
+    fn maybe_link() -> Option<(str, str)> {
+        std.sync.Shared.with_mutex<LinkOnReadState, Option<(str, str)>>(state) { mut s: LinkOnReadState =>
+            if s.armed && !s.linked && s.tmp_path.len() > 0 {
+                s.linked = true
+                .Some((s.tmp_path.clone(), s.peer_path.clone()))
+            } else {
+                .None
+            }
+        }
+    }
+    fn did_link() -> bool {
+        std.sync.Shared.with_mutex<LinkOnReadState, bool>(state) { mut s: LinkOnReadState => s.linked }
+    }
+}
+
+priv layer LinkTempOnReadFs: std.sys.Fs needs { std.sys.Fs, LinkOnReadHook } {
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        LinkOnReadHook.record_tmp(to)
+        std.sys.Fs.copy_file_with(from, to, opts)?
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Fs.read_at(fd, at, len, mut into)?
+        if LinkOnReadHook.maybe_link() is .Some((tmp_path, peer_path)) {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(tmp_path), std.path.OsPath.from_str(peer_path))?
+        }
+        n
+    }
+    ..
+}
+
+priv fn proof_question() -> QueryRequest {
+    let q = cutoff_request()
+    q.durable = ["std"]
+    q.upstream = .Some(blood_core.input_digest(b"lib"))
+    q.copy_answers = false
+    q.scope = .Default(["std"])
+    q.parameters.insert(pkg_meta_key("std"), [1u8])
+    q.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "x86_64-unknown-linux-gnu" }))
+    q
+}
+
+test "a library proof isolates project inputs but binds the compiler, library, schema, stage policy, target and ban epoch" {
+    let q = proof_question()
+    let key = std_key(q)
+    assert key is .Some(_)
+    q.parameters.insert(pkg_meta_key("app"), [1u8])
+    q.scope = .Roots([member_product(blood_core.DefId { hi: K2_WRITER, lo: 1 }, .Access)])
+    q.cache_dir = "/other"
+    assert std_key(q) == key
+    q.ban.epoch += 1
+    assert std_key(q) != key
+    q = proof_question()
+    q.upstream = .Some(blood_core.input_digest(b"edit"))
+    assert std_key(q) != key
+    q = proof_question()
+    q.parameters.insert(pkg_meta_key("std"), [2u8])
+    assert std_key(q) != key
+    q = proof_question()
+    q.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "aarch64-unknown-linux-gnu" }))
+    assert std_key(q) != key
+    q = proof_question()
+    q.domains.contract.policy = blood_core.input_digest(b"changed policy")
+    assert std_key(q) != key
+    for change in 0..2 {
+        q = proof_question()
+        let d = q.domains.check
+        if change == 0 { d.space.toolchain = blood_core.input_digest(b"compiler") } else { d.space.format += 1 }
+        q.domains = StageDomains { expand: d, contract: d, check: d, access: d, emit: d, bake: d, instance: d, link: d, tests: d }
+        q.ban.space = d.space
+        assert std_key(q) != key
+    }
+    q = proof_question()
+    q.mode = .Cold
+    assert std_key(q) is .None
+    q = proof_question()
+    q.scope = .Default([])
+    assert std_key(q) is .None
+}
+
+test "COW log tails leave shared library files immutable; rebase survives loss of the source" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let q = proof_question()
+            q.cache_dir = "/certifier"
+            std.sys.Fs.make_dir_all(q.cache_dir)?
+            let pin = log_pin()?
+            let c = engine_fresh(pin, q)
+            let wave = Wave { domains: q.domains, parameters: Map.new() }
+            let high = blood_core.DefId { hi: LIBRARY_WRITER, lo: 1 }
+            let product = member_product(high, .Link)
+            let probe = blood_core.Probe { product, domain: q.domains.link }
+            assert c.ordinals.intern(.Member(high))? == 1
+            assert c.ordinals.intern(.Durable(high))? == 2
+            c.library = c.ordinals.intern(.Observation { node: .Library(q.upstream.get()?), foreign: false })?
+            assert c.library == 3
+            let out = log_output(55)
+            let facet = stage_blob(mut c, product, out, blood_core.projection(out), .None)?
+            wave.computed.insert(product, [out])
+            let row = ensure_row(mut c, 1)?
+            c.rows[row].memos.push(Memo { probe, reads: [3], peers: [], outputs: [facet] })
+            pg_mark(mut c, 1)
+            engine_install(mut c, q, pin.fence, mut wave)
+            let seal = read_seal(q.cache_dir)?
+            let st = std.sys.Fs.lstat("/certifier/intern.pack")?
+            let prefix = StdPrefix {
+                members: 1, intern_len: 3, intern_digest: seal.intern_digest, intern_size: st.len,
+                memo_size: seal.image.length, memo_root: seal.image.root
+            }
+            let raw_memo = std.sys.Fs.read("/certifier/memo.pack")?
+            let raw_ix = std.sys.Fs.read("/certifier/intern.pack")?
+            q.cache_dir = "/project"
+            q.std_proof_dir = .Some("/certifier")
+            std.sys.Fs.make_dir_all(q.cache_dir)?
+            let local = engine_fresh(pin, q)
+            local.seed = .Some(prefix)
+            local.pack_dir = "/certifier"
+            local.std_proof_dir = .Some("/certifier")
+            local.image = .Some(seal.image)
+            local.ordinals = qi_open_interner(local.pack_dir, 3, prefix.intern_digest)?
+            local.library = 3
+            let id = blood_core.DefId { hi: 7, lo: 1 }
+            let p = member_product(id, .Link)
+            let reader = blood_core.Probe { product: p, domain: probe.domain }
+            let word = local.ordinals.task(p)?
+            assert task_ordinal(word) == 4
+            let key = blood.store_v2.member(id, .Binding)
+            let read = blood_core.Read { selector: .Input(key), seen: .Absent }
+            assert observe_node(mut local.ordinals, p, read)? == 5
+            let at = ensure_row(mut local, 4)?
+            local.rows[at].memos.push(Memo { probe: reader, reads: [3, 5], peers: [], outputs: [] })
+            pg_mark(mut local, 4)
+            let stale = blood_core.PublishFence { scope: blood_core.input_digest(b"foreign"), ..pin.fence }
+            engine_install(mut local, q, stale, mut wave)
+            assert local.parent is .None && (try read_seal(q.cache_dir)) is .Err(_)
+            engine_install(mut local, q, pin.fence, mut wave)
+            let mixed = read_seal(q.cache_dir)?
+            assert mixed.intern_len == 5 && mixed.image.prefix is .Some(_)
+            assert !std.sys.Fs.exists("/project/std")?
+            assert std.sys.Fs.read("/certifier/intern.pack")? == raw_ix
+            assert std.sys.Fs.read("/certifier/memo.pack")? == raw_memo
+            for i in 0..2 {
+                local = open_cache(pin, q)?
+                let high_memo = read_memo(mut local, probe)?.get()?
+                let low_memo = read_memo(mut local, reader)?.get()?
+                assert high_memo.reads == [3u32] && low_memo.reads == [3u32, 5]
+                assert local.ordinals.observation(3)? == .Library(q.upstream.get()?)
+                assert local.ordinals.observation(5)? == .Input(key)
+                assert read_blob(mut local, output_key(product, .DevInput), high_memo.outputs[0].blob)? == log_output(55)
+                if i == 0 {
+                    assert install_kind(local)? is .Append
+                    let pad = blood_core.Output {
+                        facet: .DevInput,
+                        answer: .Ready(std.rand.stream_bytes(7, mixed.image.length)),
+                    }
+                    let pfacet = stage_blob(mut local, p, pad, blood_core.projection(pad), .None)?
+                    let pwave = Wave { domains: q.domains, parameters: Map.new() }
+                    pwave.computed.insert(p, [pad])
+                    let row = ensure_row(mut local, 4)?
+                    local.rows[row].memos[0].outputs = [pfacet]
+                    pg_mark(mut local, 4)
+                    engine_install(mut local, q, pin.fence, mut pwave)
+                    assert local.stats.install_failures == 0 && install_kind(local)? is .Base
+                    let rwave = Wave { domains: q.domains, parameters: Map.new() }
+                    pg_mark(mut local, 4)
+                    engine_install(mut local, q, pin.fence, mut rwave)
+                    assert local.stats.install_failures == 0
+                    let merged = read_seal(q.cache_dir)?
+                    assert merged.image.prefix is .None && merged.intern_len == 5
+                    assert local.std_proof_dir is .None
+                    assert !std.sys.Fs.exists("/project/std")?
+                    assert std.sys.Fs.read("/certifier/intern.pack")? == raw_ix
+                    assert std.sys.Fs.read("/certifier/memo.pack")? == raw_memo
+                    // Once materialized into a standalone base, dropping the source still opens.
+                    std.sys.Fs.remove("/certifier/memo.pack")?
+                    std.sys.Fs.remove("/certifier/intern.pack")?
+                    q.std_proof_dir = .None
+                }
+            }
+        }
+    }
+}
+
+test "a cold std Fields replay through the frontier hits std.front and runs no std producer" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let _ = cutoff_start(cutoff_request())?
+            let owner = blood.store_v2.recover_tip("/store")?
+            let request = cutoff_request()
+            request.cache_dir = "/certifier"
+            std.sys.Fs.make_dir_all(request.cache_dir)?
+            let pin = CacheStamp.of(owner)
+            let high = blood_core.DefId { hi: LIBRARY_WRITER, lo: 1 }
+            let product = member_product(high, .Contract)
+            let probe = blood_core.Probe { product, domain: request.domains.contract }
+            let fields = blood_core.packed(("b2.test.std.fields.v1", 7u64))
+            let out = blood_core.Output { facet: .Fields, answer: .Ready(fields.clone()) }
+            let cache = engine_fresh(pin, request)
+            assert cache.ordinals.intern(.Member(high))? == 1
+            assert cache.ordinals.intern(.Durable(high))? == 2
+            cache.library = cache.ordinals.intern(.Observation { node: .Library(blood_core.input_digest(b"std")), foreign: false })?
+            assert cache.library == 3
+            let facet = stage_blob(mut cache, product, out.clone(), blood_core.projection(out), .None)?
+            let wave = Wave { domains: request.domains, parameters: Map.new() }
+            wave.computed.insert(product, [out])
+            let row = ensure_row(mut cache, 1)?
+            cache.rows[row].memos.push(Memo { probe, reads: [3], peers: [], outputs: [facet] })
+            pg_mark(mut cache, 1)
+            engine_install(mut cache, request, pin.fence, mut wave)
+            let seal = read_seal(request.cache_dir)?
+            let st = std.sys.Fs.lstat("/certifier/intern.pack")?
+            let prefix = StdPrefix {
+                members: 1, intern_len: 3, intern_digest: seal.intern_digest, intern_size: st.len,
+                memo_size: seal.image.length, memo_root: seal.image.root
+            }
+            request.cache_dir = "/project"
+            std.sys.Fs.make_dir_all(request.cache_dir)?
+            request.durable = []
+            request.scope = .Roots([product])
+            let local = engine_fresh(pin, request)
+            local.seed = .Some(prefix)
+            local.pack_dir = "/certifier"
+            local.std_proof_dir = .Some("/certifier")
+            local.image = .Some(seal.image)
+            local.ordinals = qi_open_interner(local.pack_dir, 3, prefix.intern_digest)?
+            local.library = 3
+            let view = pin_delta(mut owner, .None)?
+            let run = run_wave(mut local, mut owner, CutoffStage<WaveRecorder> {}, request, .WhenClean, move view)?
+            assert run.computed.contains(product)
+            assert local.stats.std_replayed == 1
+            assert local.stats.producers == 0
+            assert local.stats.work.pages_dirtied == 0
+            let table = summary_table(run, 1)
+            let hit = std_summary(table, output_key(product, .Fields)) ?? fail NotFound {}
+            assert hit.answer == .Some(.Ready(fields))
+            assert std_summary(table, output_key(product, .Signature)) is .None
+        }
+    }
+}
+
+test "a COW std prefix survives alternating folds and reclaims only project IDs at the exact fence" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            // A narrow library certifier: two dense subjects, the library marker,
+            // and one wide answer so its own pack is a real frozen base.
+            let q = proof_question()
+            q.cache_dir = "/certifier"
+            std.sys.Fs.make_dir_all(q.cache_dir)?
+            let pin = log_pin()?
+            let c = engine_fresh(pin, q)
+            let wave = Wave { domains: q.domains, parameters: Map.new() }
+            let high = blood_core.DefId { hi: LIBRARY_WRITER, lo: 1 }
+            let sproduct = member_product(high, .Link)
+            let sprobe = blood_core.Probe { product: sproduct, domain: q.domains.link }
+            assert c.ordinals.intern(.Member(high))? == 1
+            assert c.ordinals.intern(.Durable(high))? == 2
+            c.library = c.ordinals.intern(.Observation { node: .Library(q.upstream.get()?), foreign: false })?
+            assert c.library == 3
+            let wide = blood_core.Output { facet: .DevInput, answer: .Ready(std.rand.stream_bytes(6, 65536)) }
+            let sfacet = stage_blob(mut c, sproduct, wide, blood_core.projection(wide), .None)?
+            wave.computed.insert(sproduct, [wide.clone()])
+            let srow = ensure_row(mut c, 1)?
+            c.rows[srow].memos.push(Memo { probe: sprobe, reads: [3], peers: [], outputs: [sfacet] })
+            pg_mark(mut c, 1)
+            engine_install(mut c, q, pin.fence, mut wave)
+            let seal = read_seal("/certifier")?
+            assert seal.image.prefix is .None && seal.image.length == seal.image.base
+            let st = std.sys.Fs.lstat("/certifier/intern.pack")?
+            let prefix = StdPrefix {
+                members: 1, intern_len: 3, intern_digest: seal.intern_digest, intern_size: st.len,
+                memo_size: seal.image.length, memo_root: seal.image.root
+            }
+            let raw_memo = std.sys.Fs.read("/certifier/memo.pack")?
+            let raw_ix = std.sys.Fs.read("/certifier/intern.pack")?
+
+            // The project seeds from that pair, so a std replay answers through
+            // the copy-on-write prefix before any project pack exists.
+            let id = blood_core.DefId { hi: 7, lo: 1 }
+            let product = member_product(id, .Link)
+            let probe = blood_core.Probe { product, domain: q.domains.link }
+            q.cache_dir = "/project"
+            q.std_proof_dir = .Some("/certifier")
+            std.sys.Fs.make_dir_all(q.cache_dir)?
+            let local = engine_fresh(pin, q)
+            local.seed = .Some(prefix)
+            local.pack_dir = "/certifier"
+            local.std_proof_dir = .Some("/certifier")
+            local.image = .Some(seal.image)
+            local.ordinals = qi_open_interner("/certifier", 3, prefix.intern_digest)?
+            local.library = 3
+            let replay = Wave { domains: q.domains, parameters: Map.new() }
+            assert replay_std(mut local, mut replay, sproduct)?
+            assert local.stats.std_replayed == 1 && replay.computed.contains(sproduct)
+
+            // Alternate two project edits. Every published change keeps the same
+            // base tier, so a fold can rewrite only the change pair and move only
+            // the trailing project observation.
+            let folds = 0u64
+            let tail: Option<PackSlot> = .None
+            let edit = blood.store_v2.member(id, .Binding)
+            let out = log_output(1)
+            // `install_tail_limit` is `base / 2`, so 24 rounds trigger at least two folds.
+            for round in 0..24 {
+                let next = Wave { domains: q.domains, parameters: Map.new() }
+                edit = blood.store_v2.member(id, if round % 2 == 0 { .Binding } else { .Form })
+                out = blood_core.Output { facet: .DevInput, answer: .Ready(std.rand.stream_bytes(round + 1, 4096)) }
+                tail_edit(mut local, mut next, probe, out, edit)?
+                engine_install(mut local, q, pin.fence, mut next)
+                let current = read_seal("/project")?
+                assert current.pin.fence == pin.fence
+                assert current.image.prefix is .Some(_) && current.image.base == prefix.memo_size
+                // A fold rewrites only the change pair, and it collapses every
+                // dead project observation back to one live id above the prefix.
+                let folded = tail is .Some(prior) && current.image.tail is .Some(now) && prior != now
+                if folded { folds += 1 }
+                tail = current.image.tail
+                // No change ever leaks an ordinal: an append adds at most the one
+                // member subject and its observation, and a fold reclaims the rest.
+                assert current.intern_len <= 6
+                // The shared certified pair stays immutable and uncopied through
+                // every change; only the alternating tail ever grows or folds.
+                assert std.sys.Fs.read("/certifier/memo.pack")? == raw_memo
+                assert std.sys.Fs.read("/certifier/intern.pack")? == raw_ix
+                assert !std.sys.Fs.exists("/project/std")?
+                let reopened = open_cache(pin, q)?
+                assert reopened.parent == .Some(current)
+                if folded {
+                    // A fold rewrites only the change pair, and it collapses every
+                    // accumulated observation onto one live id above the prefix.
+                    assert current.intern_len == 5
+                    assert reopened.ordinals.resolve(4)? == .Some(.Member(id))
+                }
+                let memo = read_memo(mut reopened, probe)? ?? fail NotFound {}
+                assert memo.reads.len() == 1
+                assert reopened.ordinals.observation(memo.reads[0])? == .Input(edit)
+                assert reopened.ordinals.resolve(1)? == .Some(.Member(high))
+                assert reopened.ordinals.observation(3)? == .Library(q.upstream.get()?)
+                assert read_blob(mut reopened, output_key(product, .DevInput), memo.outputs[0].blob)? == out
+            }
+            assert folds >= 2
+
+            // Both tiers answer through the shared source while it exists.
+            let warm = open_cache(pin, q)?
+            assert warm.parent is .Some(_) && warm.ordinals.prefix <= 6
+            assert warm.ordinals.resolve(4)? == .Some(.Member(id))
+            let last = read_memo(mut warm, probe)? ?? fail NotFound {}
+            assert warm.ordinals.observation(last.reads[0])? == .Input(edit)
+            assert read_blob(mut warm, output_key(product, .DevInput), last.outputs[0].blob)? == out
+            let library = read_memo(mut warm, sprobe)? ?? fail NotFound {}
+            assert library.reads == [3u32]
+            let lib_key = output_key(sproduct, .DevInput)
+            assert read_blob(mut warm, lib_key, library.outputs[0].blob)? == wide
+            warm.close()
+            // Once the shared source disappears, reopening misses cleanly for a fresh base.
+            std.sys.Fs.remove("/certifier/memo.pack")?
+            std.sys.Fs.remove("/certifier/intern.pack")?
+            assert !repeat_check(pin, q)
+            let cold = open_cache(pin, q)?
+            assert cold.parent is .None
+        }
+    }
+}
+
+test "a seeded install with a live prior seal rotates slots and leaves the live pair untouched" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            // A narrow certified library pair.
+            let q = proof_question()
+            q.cache_dir = "/certifier"
+            std.sys.Fs.make_dir_all(q.cache_dir)?
+            let pin = log_pin()?
+            let c = engine_fresh(pin, q)
+            let wave = Wave { domains: q.domains, parameters: Map.new() }
+            let high = blood_core.DefId { hi: LIBRARY_WRITER, lo: 1 }
+            let sproduct = member_product(high, .Link)
+            let sprobe = blood_core.Probe { product: sproduct, domain: q.domains.link }
+            assert c.ordinals.intern(.Member(high))? == 1
+            assert c.ordinals.intern(.Durable(high))? == 2
+            c.library = c.ordinals.intern(.Observation { node: .Library(q.upstream.get()?), foreign: false })?
+            assert c.library == 3
+            let wide = blood_core.Output { facet: .DevInput, answer: .Ready(std.rand.stream_bytes(6, 65536)) }
+            let sfacet = stage_blob(mut c, sproduct, wide, blood_core.projection(wide), .None)?
+            wave.computed.insert(sproduct, [wide.clone()])
+            let srow = ensure_row(mut c, 1)?
+            c.rows[srow].memos.push(Memo { probe: sprobe, reads: [3], peers: [], outputs: [sfacet] })
+            pg_mark(mut c, 1)
+            engine_install(mut c, q, pin.fence, mut wave)
+            let cert = read_seal("/certifier")?
+            let st = std.sys.Fs.lstat("/certifier/intern.pack")?
+            let prefix = StdPrefix {
+                members: 1, intern_len: 3, intern_digest: cert.intern_digest, intern_size: st.len,
+                memo_size: cert.image.length, memo_root: cert.image.root
+            }
+
+            // Install the project once so a live seal owns slot A.
+            let id = blood_core.DefId { hi: 7, lo: 1 }
+            let product = member_product(id, .Link)
+            let probe = blood_core.Probe { product, domain: q.domains.link }
+            let key = blood.store_v2.member(id, .Binding)
+            q.cache_dir = "/project"
+            q.std_proof_dir = .Some("/certifier")
+            std.sys.Fs.make_dir_all(q.cache_dir)?
+            let first = engine_fresh(pin, q)
+            first.seed = .Some(prefix)
+            first.pack_dir = "/certifier"
+            first.std_proof_dir = .Some("/certifier")
+            first.image = .Some(cert.image)
+            first.ordinals = qi_open_interner("/certifier", 3, prefix.intern_digest)?
+            first.library = 3
+            let edit = Wave { domains: q.domains, parameters: Map.new() }
+            tail_edit(mut first, mut edit, probe, log_output(4), key)?
+            engine_install(mut first, q, pin.fence, mut edit)
+            let prior = read_seal("/project")?
+            assert prior.image.slot is .Main && prior.image.prefix is .Some(_)
+            let prior_prefix = prior.image.prefix ?? fail NotFound {}
+            let saved_memo = std.sys.Fs.read("/project/memo.a")?
+            let saved_ix = std.sys.Fs.read("/project/intern.a")?
+            assert !std.sys.Fs.exists("/project/std")?
+            let saved_std_memo = std.sys.Fs.read("/certifier/memo.pack")?
+            let saved_std_ix = std.sys.Fs.read("/certifier/intern.pack")?
+
+            // A seeded re-install with a live prior seal but no admitted parent —
+            // a scope, target or library change — writes a whole new first tier.
+            // It must publish into slot B and bind the resident interner there,
+            // even when this wave interned nothing new.
+            let next = engine_fresh(pin, q)
+            next.opened = .Some(prior)
+            next.parent = .None
+            next.seed = .Some(prefix)
+            next.pack_dir = "/certifier"
+            next.std_proof_dir = .Some("/certifier")
+            next.image = .Some(cert.image)
+            next.ordinals = qi_open_interner("/certifier", 3, prefix.intern_digest)?
+            next.library = 3
+            assert next.ordinals.from_ord.len() == 0
+            let empty = Wave { domains: q.domains, parameters: Map.new() }
+            engine_install(mut next, q, pin.fence, mut empty)
+            let after = read_seal("/project")?
+            assert after.pin.fence == pin.fence
+            assert after.image.slot is .Spare && after.image.slot == prior.image.slot.other()
+            assert after.image.prefix is .Some(_) && after.intern_len == 3
+
+            // Slot A is byte-identical and still a complete, readable generation.
+            assert std.sys.Fs.read("/project/memo.a")? == saved_memo
+            assert std.sys.Fs.read("/project/intern.a")? == saved_ix
+            assert std.sys.Fs.read("/certifier/memo.pack")? == saved_std_memo
+            assert std.sys.Fs.read("/certifier/intern.pack")? == saved_std_ix
+            prior_prefix.check("/certifier")?
+            assert (try QueryIndex.open_packs(prior, "/project")) is .Err(.Stale)
+            let (old_dir, old_ix) = QueryIndex.open_packs(prior, "/project", .Some("/certifier"))?
+            assert old_dir == "/project" && old_ix.prefix == prior.intern_len
+            old_ix.close()
+
+            // The rotated slot carries only its own change files and no copied std pair.
+            assert std.sys.Fs.exists("/project/spare/memo.a")?
+            assert !std.sys.Fs.exists("/project/std")?
+            assert !std.sys.Fs.exists("/project/spare/std")?
+
+            // The resident interner keeps its read-only base on the shared source
+            // while moving its writable tail path onto the rotated slot.
+            assert next.ordinals.base_path == "/certifier/intern.pack"
+            assert next.ordinals.path == "/project/spare/intern.a"
+            assert next.ordinals.prefix == 3 && next.ordinals.flushed_len == 3
+            assert next.ordinals.resolve(1)? == .Some(.Member(high))
+            assert next.ordinals.observation(3)? == .Library(q.upstream.get()?)
+            let warm = open_cache(pin, q)?
+            assert warm.parent == .Some(after)
+            let library = read_memo(mut warm, sprobe)? ?? fail NotFound {}
+            assert library.reads == [3u32]
+            let lib_key = output_key(sproduct, .DevInput)
+            assert read_blob(mut warm, lib_key, library.outputs[0].blob)? == wide
+            warm.close()
+            next.close()
+            std.sys.Fs.remove("/certifier/memo.pack")?
+            std.sys.Fs.remove("/certifier/intern.pack")?
+            assert open_cache(pin, q)?.parent is .None
+        }
+    }
+}
+
+test "foreign borrowed install folds above a pinned std prefix without copying std or mutating source" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let q = proof_question()
+            q.cache_dir = "/certifier"
+            std.sys.Fs.make_dir_all(q.cache_dir)?
+            let pin = log_pin()?
+            let c = engine_fresh(pin, q)
+            let wave = Wave { domains: q.domains, parameters: Map.new() }
+            let high = blood_core.DefId { hi: LIBRARY_WRITER, lo: 1 }
+            let hprod = member_product(high, .Link)
+            let hprobe = blood_core.Probe { product: hprod, domain: q.domains.link }
+            assert c.ordinals.intern(.Member(high))? == 1
+            assert c.ordinals.intern(.Durable(high))? == 2
+            c.library = c.ordinals.intern(.Observation { node: .Library(q.upstream.get()?), foreign: false })?
+            let hout = log_output(77)
+            let hfacet = stage_blob(mut c, hprod, hout, blood_core.projection(hout), .None)?
+            wave.computed.insert(hprod, [hout.clone()])
+            let hrow = ensure_row(mut c, 1)?
+            c.rows[hrow].memos.push(Memo { probe: hprobe, reads: [3], peers: [], outputs: [hfacet] })
+            pg_mark(mut c, 1)
+            engine_install(mut c, q, pin.fence, mut wave)
+            let cert = read_seal("/certifier")?
+            let st = std.sys.Fs.lstat("/certifier/intern.pack")?
+            let prefix = StdPrefix {
+                members: 1, intern_len: 3, intern_digest: cert.intern_digest, intern_size: st.len,
+                memo_size: cert.image.length, memo_root: cert.image.root
+            }
+
+            // Seed `/workspace` above `/certifier`'s std prefix with one project memo.
+            let ws_q = QueryRequest {
+                cache_dir: "/workspace", std_proof_dir: .Some("/certifier"), ..q.clone()
+            }
+            std.sys.Fs.make_dir_all("/workspace")?
+            let ws = engine_fresh(pin, ws_q)
+            ws.seed = .Some(prefix)
+            ws.pack_dir = "/certifier"
+            ws.std_proof_dir = .Some("/certifier")
+            ws.image = .Some(cert.image)
+            ws.ordinals = qi_open_interner("/certifier", 3, prefix.intern_digest)?
+            ws.library = 3
+            let local_id = blood_core.DefId { hi: K2_WRITER, lo: 1 }
+            let lprod = member_product(local_id, .Check)
+            let lprobe = blood_core.Probe { product: lprod, domain: q.domains.check }
+            let lword = ws.ordinals.task(lprod)?
+            let lout = log_output(88)
+            let lfacet = stage_blob(mut ws, lprod, lout, blood_core.projection(lout), .None)?
+            let wwave = Wave { domains: q.domains, parameters: Map.new() }
+            wwave.computed.insert(lprod, [lout.clone()])
+            let lrow = ensure_row(mut ws, task_ordinal(lword))?
+            ws.rows[lrow].memos.push(Memo { probe: lprobe, reads: [3], peers: [], outputs: [lfacet] })
+            pg_mark(mut ws, task_ordinal(lword))
+            engine_install(mut ws, ws_q, pin.fence, mut wwave)
+            let ws_seal = read_seal("/workspace")?
+            assert ws_seal.image.prefix is .Some(_)
+            let ws_memo = std.sys.Fs.read("/workspace/memo.a")?
+            let ws_ix = std.sys.Fs.read("/workspace/intern.a")?
+
+            // Foreign-borrow `/workspace` into `/selected-build` and add one build-only memo.
+            let bq = QueryRequest {
+                cache_dir: "/selected-build", std_proof_dir: .Some("/certifier"),
+                scope: .Roots([member_product(local_id, .Link)]), ..q.clone()
+            }
+            std.sys.Fs.make_dir_all("/selected-build")?
+            let borrowed = engine_attach(pin, ws_q, .Some((ws_seal, .None)))?
+            borrowed.opened = .None
+            borrowed.foreign = true
+            let bprod = member_product(local_id, .Link)
+            let bprobe = blood_core.Probe { product: bprod, domain: q.domains.link }
+            let bword = borrowed.ordinals.task(bprod)?
+            let bout = log_output(99)
+            let bfacet = stage_blob(mut borrowed, bprod, bout, blood_core.projection(bout), .None)?
+            let bwave = Wave { domains: q.domains, parameters: Map.new() }
+            bwave.computed.insert(bprod, [bout.clone()])
+            let brow = ensure_row(mut borrowed, task_ordinal(bword))?
+            borrowed.rows[brow].memos.push(Memo { probe: bprobe, reads: [3], peers: [], outputs: [bfacet] })
+            pg_mark(mut borrowed, task_ordinal(bword))
+            engine_install(mut borrowed, bq, pin.fence, mut bwave)
+
+            assert !borrowed.foreign
+            let bseal = read_seal("/selected-build")?
+            assert bseal.image.prefix is .Some(_) && bseal.image.base == prefix.memo_size
+            assert !std.sys.Fs.exists("/workspace/std")?
+            assert !std.sys.Fs.exists("/selected-build/std")?
+            assert std.sys.Fs.read("/workspace/memo.a")? == ws_memo
+            assert std.sys.Fs.read("/workspace/intern.a")? == ws_ix
+            assert read_seal("/workspace")? == ws_seal
+
+            // Evicting `/workspace` leaves `/selected-build` completely self-contained.
+            std.sys.Fs.remove_tree("/workspace")?
+            let reopened = open_cache(pin, bq)?
+            assert reopened.parent == .Some(bseal)
+            let hm = read_memo(mut reopened, hprobe)?.get()?
+            let lm = read_memo(mut reopened, lprobe)?.get()?
+            let bm = read_memo(mut reopened, bprobe)?.get()?
+            assert read_blob(mut reopened, output_key(hprod, .DevInput), hm.outputs[0].blob)? == hout
+            assert read_blob(mut reopened, output_key(lprod, .DevInput), lm.outputs[0].blob)? == lout
+            assert read_blob(mut reopened, output_key(bprod, .DevInput), bm.outputs[0].blob)? == bout
+        }
+    }
+}
+test "std_question normalizes dev_image, exports, and state while preserving other CloseTarget fields and rejections" {
+    let rt: Vec<RuntimeRoot> = [RuntimeRoot { name: "rt.alloc", id: blood_core.DefId { hi: LIBRARY_WRITER, lo: 9 } }]
+    let opts = CloseOptions { located: true, unchecked_bounds: false, recoverable_handles: true }
+    let canon = CloseTarget { triple: "x86_64-unknown-linux-gnu", runtime: rt.clone(), options: opts }
+    let canon_raw = blood_core.packed(canon.clone())
+    let base = proof_question()
+    base.parameters.insert(close_target_key(), canon_raw.clone())
+    let base_key = std_key(base)
+    assert base_key is .Some(_)
+
+    let exp1 = blood_core.DefId { hi: K2_WRITER, lo: 10 }
+    let exp2 = blood_core.DefId { hi: K2_WRITER, lo: 11 }
+    let st1 = blood_core.DefId { hi: K2_WRITER, lo: 12 }
+    let normalized_cases: Vec<CloseTarget> = [
+        CloseTarget { dev_image: true, ..canon.clone() },
+        CloseTarget { exports: [exp1, exp2], ..canon.clone() },
+        CloseTarget { ffi_packages: ["app"], native_callbacks: ["cb_step"], ..canon.clone() },
+        CloseTarget { state: .Some(st1), ..canon.clone() },
+        CloseTarget { dev_image: true, exports: [exp1, exp2], ffi_packages: ["app"], native_callbacks: ["cb_step"], state: .Some(st1), ..canon.clone() },
+    ]
+    // Normalized targets are restricted strictly to `.Roots(_)`; `.Default(_)` stays rejected
+    // (while canonical `.Default(skip)` above still returns `.Some`).
+    assert std_question(base) is .Some(_)
+    let default_probe = base.clone()
+    let probe = QueryRequest { scope: .Roots([]), ..base.clone() }
+    for target in normalized_cases {
+        let packed_target = blood_core.packed(target)
+        default_probe.parameters.insert(close_target_key(), packed_target.clone())
+        assert std_question(default_probe) is .None && std_key(default_probe) is .None
+        probe.parameters.insert(close_target_key(), packed_target)
+        assert std_key(probe) == base_key
+        let .Some(norm) = std_question(probe) else { fail CacheFault.Invariant }
+        let raw = norm.parameters.get_cloned(close_target_key()) ?? fail CacheFault.Invariant
+        assert raw == canon_raw
+        let got = blood_core.unpacked<CloseTarget>(raw.view_of()) ?? fail CacheFault.Invariant
+        assert !got.dev_image && got.exports.len() == 0 && got.state is .None
+        assert got.triple == "x86_64-unknown-linux-gnu"
+        assert got.runtime.len() == 1 && got.runtime[0].name == "rt.alloc" && got.runtime[0].id == rt[0].id
+        assert got.options.located && !got.options.unchecked_bounds && got.options.recoverable_handles
+    }
+    // `close_root_mode_key()` normalizes like `exports`/`state` (only on `.Roots(_)`), matching
+    // `bare_close_target_params`; malformed payloads are rejected.
+    for mode in [LinkRootMode.BinaryEntry, LinkRootMode.FunctionCone] {
+        let packed_mode = blood_core.packed<LinkRootMode>(mode)
+        let mode_default = base.clone()
+        mode_default.parameters.insert(close_root_mode_key(), packed_mode.clone())
+        assert std_question(mode_default) is .None && std_key(mode_default) is .None
+        let mode_roots = QueryRequest { scope: .Roots([]), ..base.clone() }
+        mode_roots.parameters.insert(close_root_mode_key(), packed_mode)
+        assert std_key(mode_roots) == base_key
+        let .Some(norm) = std_question(mode_roots) else { fail CacheFault.Invariant }
+        assert !norm.parameters.contains(close_root_mode_key())
+    }
+    let bad_mode = QueryRequest { scope: .Roots([]), ..base.clone() }
+    bad_mode.parameters.insert(close_root_mode_key(), [0xffu8])
+    assert std_question(bad_mode) is .None && std_key(bad_mode) is .None
+
+    // `options`, `runtime`, and `triple` remain part of the proof key.
+    let diff_opts = base.clone()
+    diff_opts.parameters.insert(close_target_key(), blood_core.packed(CloseTarget {
+        options: CloseOptions { unchecked_bounds: true, ..opts }, ..canon.clone()
+    }))
+    assert std_key(diff_opts) is .Some(_) && std_key(diff_opts) != base_key
+
+    let diff_rt = base.clone()
+    diff_rt.parameters.insert(close_target_key(), blood_core.packed(CloseTarget {
+        runtime: [], ..canon.clone()
+    }))
+    assert std_key(diff_rt) is .Some(_) && std_key(diff_rt) != base_key
+
+    let diff_triple = base.clone()
+    diff_triple.parameters.insert(close_target_key(), blood_core.packed(CloseTarget {
+        triple: "aarch64-unknown-linux-gnu", ..canon
+    }))
+    assert std_key(diff_triple) is .Some(_) && std_key(diff_triple) != base_key
+
+    // Group-scoped `.Parameter` inputs (cohort rosters) are permitted and ignored.
+    let with_group = base.clone()
+    with_group.parameters.insert(test_cohort_param_key(blood_core.input_digest(b"roster")), [1u8, 2u8])
+    assert std_key(with_group) == base_key
+
+    // Rejections still return `.None`.
+    let q = base.clone()
+    q.mode = .Cold
+    assert std_question(q) is .None
+
+    q = base.clone()
+    q.durable = []
+    assert std_question(q) is .None
+
+    q = base.clone()
+    q.upstream = .None
+    assert std_question(q) is .None
+
+    q = base.clone()
+    q.copy_answers = true
+    assert std_question(q) is .None
+
+    q = base.clone()
+    q.collect_dependencies = true
+    assert std_question(q) is .None
+
+    q = base.clone()
+    q.scope = .Default([])
+    assert std_question(q) is .None
+
+    q = base.clone()
+    q.scope = .Workspace([])
+    assert std_question(q) is .None
+
+    q = base.clone()
+    q.parameters.insert(inst_key(.Member(exp1), blood_core.input_digest(b"spec")), [7u8])
+    assert std_question(q) is .None
+
+    q = base.clone()
+    let _ = q.parameters.remove(close_target_key())
+    assert std_question(q) is .None
+
+    q = base.clone()
+    q.parameters.insert(close_target_key(), [0xffu8])
+    assert std_question(q) is .None
+
+    q = base.clone()
+    let _ = q.parameters.remove(pkg_meta_key("std"))
+    assert std_question(q) is .None
+
+    q = base.clone()
+    q.domains.check.policy = blood_core.ContentDigest.zero()
+    assert std_question(q) is .None
+
+    q = base.clone()
+    q.ban.state = .Banned
+    assert std_question(q) is .None
+}
+
+@derive(Copy)
+priv struct SeedTargetStage {}
+
+impl blood_core.Stage<WaveRecorder> for SeedTargetStage {
+    fn produce(s: Self, mut ctx: WaveRecorder, product: blood_core.Product) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+        let _ = s
+        let .Member(id) = product.subject else { fail blood_core.ReadFault.Inconsistent }
+        match product.phase {
+            .Contract => {
+                let _ = required(mut ctx, .Input(blood.store_v2.member(id, .Binding)))?
+                [blood_core.Output { facet: .Signature, answer: .Ready([99u8]) }]
+            }
+            .Instance => {
+                let inst = decode_answer<InstanceTarget>(required(mut ctx, .Input(instance_target_key()))?)?
+                let tag: u8 = if inst.dev_image { 2u8 } else { 1u8 }
+                [blood_core.Output { facet: .Body, answer: .Ready([tag]) }]
+            }
+            .Unit => {
+                let target = close_target(mut ctx)?
+                let tag: u8 = if target.dev_image { 22u8 } else { 11u8 }
+                [blood_core.Output { facet: .DevInput, answer: .Ready([tag]) }]
+            }
+            .Link => {
+                let target = close_target(mut ctx)?
+                let tag: u8 = if target.dev_image { 2u8 } else { 1u8 }
+                let has_state: u8 = if target.state is .Some(_) { 1u8 } else { 0u8 }
+                [blood_core.Output { facet: .LinkInputs, answer: .Ready([tag, target.exports.len().to_u8(), has_state]) }]
+            }
+            _ => fail blood_core.ReadFault.Inconsistent
+        }
+    }
+}
+
+priv fn seed_target_build_proof(key: blood_core.ContentDigest, base_target: CloseTarget) -> StdSource needs { std.sys.Fs, std.sys.Process } fails { QueryFault, CacheFault, blood.store_v2.DiskFault, std.sys.IoError } {
+    seed_target_build_proof_in("/std-cache", "/seed-store", key, base_target)?
+}
+
+priv fn seed_target_build_proof_in(
+    std_root: str,
+    seed_dir: str,
+    key: blood_core.ContentDigest,
+    base_target: CloseTarget,
+) -> StdSource needs { std.sys.Fs, std.sys.Process } fails { QueryFault, CacheFault, blood.store_v2.DiskFault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std_root)?
+    let cuts = blood.store_v2.Cuts {}
+    blood.store_v2.initialize(seed_dir, 11, "std", mut cuts)?
+    let seed = blood.store_v2.recover_tip(seed_dir)?
+    let edits: Vec<blood_core.EditOp> = []
+    let shared = Set.new<blood_core.DraftId>()
+    for lo in 1..5u64 {
+        let draft = blood_core.DraftId { index: (lo - 1).to_u32() }
+        let _ = shared.insert(draft)
+        edits.push(.CreateDef {
+            birth: .Fresh(draft)
+            name: blood_core.DefName { pkg: "std", ns: "std", label: "m$lo" }
+            body: blood_core.DefDraft { form: [lo.to_u8()], slots: [] }
+        })
+    }
+    let .Ok(tree) = seed.prepare_layers(edits, shared, LIBRARY_WRITER)? else { fail CacheFault.Invariant }
+    seed.save_genesis(std_root, key, LIBRARY_WRITER, tree.id().root)?
+
+    let cert_req = proof_question()
+    cert_req.upstream = .Some(key)
+    cert_req.parameters.insert(close_target_key(), blood_core.packed(base_target))
+    let .Some(source) = StdSource.for_request(cert_req, std_root) else { fail CacheFault.Invariant }
+    std.sys.Fs.make_dir_all(source.dir)?
+    cert_req.cache_dir = source.dir.clone()
+
+    let m1 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 1 }
+    let m2 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 2 }
+    let m3 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 3 }
+    let m4 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 4 }
+    cert_req.scope = .Roots([
+        member_product(m1, .Contract),
+        member_product(m1, .Instance),
+        member_product(m2, .Instance),
+        member_product(m3, .Unit),
+        member_product(m3, .Link),
+    ])
+
+    let pin = CacheStamp.of(seed)
+    let c = engine_fresh(pin, cert_req)
+    defer c.close()
+    c.certifying = true
+    for lo in 1..5u64 {
+        assert (c.ordinals.intern(.Member(blood_core.DefId { hi: LIBRARY_WRITER, lo })) ?? 0).to_u64() == lo
+    }
+    let view = pin_delta(mut seed, .None)?
+    let wave = run_wave(mut c, mut seed, SeedTargetStage {}, cert_req, .WhenClean, move view)?
+    assert wave.issues.len() == 0 && c.library.to_u64() == 9u64
+
+    // Also plant `m4.Instance` and `m4.Link` reading only `c.library` so `replay_std`'s
+    // phase guard is exercised even without an explicit input read edge.
+    let lib_ord = c.library
+    let row4 = ensure_row(mut c, 4u32)?
+    let p4_inst = member_product(m4, .Instance)
+    let o4_inst = blood_core.Output { facet: .Body, answer: .Ready([7u8]) }
+    let f4_inst = stage_blob(mut c, p4_inst, o4_inst, blood_core.projection(o4_inst), .None)?
+    wave.computed.insert(p4_inst, [o4_inst])
+    c.rows[row4].memos.push(Memo {
+        probe: blood_core.Probe { product: p4_inst, domain: cert_req.domains.instance }
+        reads: [lib_ord], peers: [], outputs: [f4_inst]
+    })
+    let p4_link = member_product(m4, .Link)
+    let o4_link = blood_core.Output { facet: .LinkInputs, answer: .Ready([8u8]) }
+    let f4_link = stage_blob(mut c, p4_link, o4_link, blood_core.projection(o4_link), .None)?
+    wave.computed.insert(p4_link, [o4_link])
+    c.rows[row4].memos.push(Memo {
+        probe: blood_core.Probe { product: p4_link, domain: cert_req.domains.link }
+        reads: [lib_ord], peers: [], outputs: [f4_link]
+    })
+    pg_mark(mut c, 4u32)
+
+    let hints = std_hints(c.ordinals)
+    let seed_cuts = blood.store_v2.Cuts { mode: cert_req.sync.mode() }
+    seed.publish(mut seed_cuts)?
+    let moved: Vec<Relocation> = []
+    install_log(mut c, cert_req, seed.owner(), mut wave, mut moved)?
+    c.close()
+    let seal = read_seal(source.dir)?
+    let ix_size = std.sys.Fs.lstat("${source.dir}/intern.pack")?.len
+    let front = summary_table(Wave { domains: cert_req.domains, parameters: Map.new() }, 4u64)
+    std.sys.Fs.write_atomic("${source.dir}/std.front", front.view_of())?
+    let prefix = StdPrefix {
+        members: 4u32, intern_len: seal.intern_len, intern_digest: seal.intern_digest,
+        intern_size: ix_size, memo_size: seal.image.length, memo_root: seal.image.root
+    }
+    let proof = StdProof {
+        key: std_key(cert_req) ?? fail CacheFault.Invariant, tree: tree.id(), prefix, library: seal.library,
+        root: seal.image.root, hints, programs: [],
+        summaries: blood_core.digest(SUMMARY_DOMAIN, front.view_of()), summary_size: front.len()
+    }
+    std.sys.Fs.write_atomic("${source.dir}/std.proof", blood.store_v2.envelope(STD_PROOF_DOMAIN, blood_core.packed(proof)))?
+    assert source.ready()
+    source
+}
+
+priv fn seed_target_owner(store: str, key: blood_core.ContentDigest, writer: u64, branch: str) -> blood.store_v2.Session needs { std.sys.Fs, std.sys.Process } fails { CacheFault, blood.store_v2.DiskFault, std.sys.IoError } {
+    let cuts = blood.store_v2.Cuts {}
+    blood.store_v2.initialize(store, writer, branch, mut cuts)?
+    let owner = blood.store_v2.recover_tip(store)?
+    let g = blood.store_v2.StdGenesis.open("/std-cache", key, LIBRARY_WRITER) ?? fail CacheFault.Missing
+    let .Ok(_) = owner.prepare_genesis(move g, [])? else { fail CacheFault.Invariant }
+    owner
+}
+
+test "seed_std refreshes demanded target-sensitive std memos and retires un-demanded ones across BranchGreen and Selection" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let key = blood_core.digest("b2.test.seed-target", b"v1")
+            let base_target = CloseTarget { triple: "x86_64-unknown-linux-gnu" }
+            let source = seed_target_build_proof(key, base_target.clone())?
+            let orig_memo = std.sys.Fs.read("${source.dir}/memo.pack")?
+            let orig_ix = std.sys.Fs.read("${source.dir}/intern.pack")?
+
+            let m1 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 1 }
+            let m2 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 2 }
+            let m3 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 3 }
+            let m4 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 4 }
+            let p1_c = member_product(m1, .Contract)
+            let p1_i = member_product(m1, .Instance)
+            let p2_i = member_product(m2, .Instance)
+            let p3_u = member_product(m3, .Unit)
+            let p3_l = member_product(m3, .Link)
+
+            for kind_idx in 0..2u64 {
+                let is_sel = kind_idx == 1u64
+                let index: IndexKind = if is_sel { .Selection } else { .BranchGreen }
+                let writer = if is_sel { IMAGE_WRITER } else { K2_WRITER }
+                let branch = if is_sel { IMAGE_BRANCH } else { "main" }
+
+                // 1. `dev_image: true` seeds from `dev_image: false` proof, recomputes demanded
+                //    `Instance`/`Unit`, replays `Contract`, and retires un-demanded `m2.Instance`/`m3.Link`.
+                let dev_store = "/dev-store-$kind_idx"
+                let dev_cache = "/dev-cache-$kind_idx"
+                std.sys.Fs.make_dir_all(dev_cache)?
+                let owner = seed_target_owner(dev_store, key, writer, branch)?
+                let dev_req = proof_question()
+                dev_req.upstream = .Some(key)
+                dev_req.index = index
+                dev_req.cache_dir = dev_cache.clone()
+                dev_req.scope = .Roots([p1_c, p1_i, p3_u])
+                dev_req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "x86_64-unknown-linux-gnu", dev_image: true }))
+                dev_req.proofs = StdSource.for_request(dev_req, "/std-cache")
+
+                let ev1 = run_query(move owner, SeedTargetStage {}, dev_req.clone(), .WhenClean)?
+                assert ev1.result.issues.len() == 0
+                assert ev1.result.stats.std_prefix != 0 && ev1.result.stats.std_replayed == 1
+                assert ev1.reader.cache.options_changed && ev1.reader.cache.instance_changed
+                assert !ev1.reader.wave.produced.contains(p1_c)
+                assert ev1.reader.wave.produced.contains(p1_i) && ev1.reader.wave.produced.contains(p3_u)
+                assert resident_facet(ev1.reader.wave, output_key(p1_i, .Body)) == .Some([2u8])
+                assert resident_facet(ev1.reader.wave, output_key(p3_u, .DevInput)) == .Some([22u8])
+                assert read_memo(mut ev1.reader.cache, blood_core.Probe { product: p2_i, domain: dev_req.domains.instance })? is .None
+                assert read_memo(mut ev1.reader.cache, blood_core.Probe { product: p3_l, domain: dev_req.domains.link })? is .None
+                ev1.reader.close()
+
+                // Run 2 against the newly sealed `dev_image: true` cache (exact seal hit, no target-changed flags)
+                // must recompute the previously un-demanded `m2.Instance` and `m3.Link` rather than serving
+                // stale `dev_image: false` memos from the shared `memo.pack`.
+                let owner2 = blood.store_v2.recover_tip(dev_store)?
+                let cached = open_cache(CacheStamp.of(owner2), dev_req.clone())?
+                assert cached.parent is .Some(_) && !cached.options_changed && !cached.instance_changed
+                let view2 = pin_delta(mut owner2, .Some(owner2.owner().head))?
+                let follow = QueryRequest { scope: .Roots([p2_i, p3_l]), proofs: .None, ..dev_req.clone() }
+                let w2 = run_wave(mut cached, mut owner2, SeedTargetStage {}, follow, .ReadOnly, move view2)?
+                assert w2.issues.len() == 0 && w2.produced.contains(p2_i) && w2.produced.contains(p3_l)
+                assert resident_facet(w2, output_key(p2_i, .Body)) == .Some([2u8])
+                assert resident_facet(w2, output_key(p3_l, .LinkInputs)) == .Some([2u8, 0u8, 0u8])
+                cached.close()
+
+                // 2. `dev_image: false` with `exports`/`state` sets `options_changed && !instance_changed`:
+                //    `Instance` memos stay replayed/retained while `Unit`/`Link` recompute/retire.
+                let lib_store = "/lib-store-$kind_idx"
+                let lib_cache = "/lib-cache-$kind_idx"
+                std.sys.Fs.make_dir_all(lib_cache)?
+                let lowner = seed_target_owner(lib_store, key, writer, branch)?
+                let exp_a = blood_core.DefId { hi: writer, lo: 50 }
+                let exp_b = blood_core.DefId { hi: writer, lo: 51 }
+                let st_a = blood_core.DefId { hi: writer, lo: 52 }
+                let lib_req = proof_question()
+                lib_req.upstream = .Some(key)
+                lib_req.index = index
+                lib_req.cache_dir = lib_cache.clone()
+                lib_req.scope = .Roots([p1_i, p3_u])
+                lib_req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget {
+                    triple: "x86_64-unknown-linux-gnu", exports: [exp_a, exp_b], state: .Some(st_a)
+                }))
+                lib_req.proofs = StdSource.for_request(lib_req, "/std-cache")
+
+                let lev1 = run_query(move lowner, SeedTargetStage {}, lib_req.clone(), .WhenClean)?
+                assert lev1.result.issues.len() == 0 && lev1.result.stats.std_prefix != 0
+                assert lev1.reader.cache.options_changed && !lev1.reader.cache.instance_changed
+                assert !lev1.reader.wave.produced.contains(p1_i) && lev1.result.stats.std_replayed == 1
+                assert lev1.reader.wave.produced.contains(p3_u)
+                assert read_memo(mut lev1.reader.cache, blood_core.Probe { product: p2_i, domain: lib_req.domains.instance })? is .Some(_)
+                assert read_memo(mut lev1.reader.cache, blood_core.Probe { product: p3_l, domain: lib_req.domains.link })? is .None
+                lev1.reader.close()
+
+                let lowner2 = blood.store_v2.recover_tip(lib_store)?
+                let lcached = open_cache(CacheStamp.of(lowner2), lib_req.clone())?
+                assert lcached.parent is .Some(_) && !lcached.options_changed && !lcached.instance_changed
+                let lview2 = pin_delta(mut lowner2, .Some(lowner2.owner().head))?
+                let lfollow = QueryRequest { scope: .Roots([p2_i, p3_l]), proofs: .None, ..lib_req.clone() }
+                let lw2 = run_wave(mut lcached, mut lowner2, SeedTargetStage {}, lfollow, .ReadOnly, move lview2)?
+                assert lw2.issues.len() == 0 && !lw2.produced.contains(p2_i) && lw2.produced.contains(p3_l)
+                assert resident_facet(lw2, output_key(p3_l, .LinkInputs)) == .Some([1u8, 2u8, 1u8])
+                lcached.close()
+            }
+
+            // 3. `.ReadOnly` `dev_image: true` refuses stale `Instance`/`Unit` replay and hides un-demanded `m2.Instance`.
+            let ro_cache = "/ro-cache"
+            std.sys.Fs.make_dir_all(ro_cache)?
+            let ro_owner = seed_target_owner("/ro-store", key, K2_WRITER, "main")?
+            let ro_req = proof_question()
+            ro_req.upstream = .Some(key)
+            ro_req.cache_dir = ro_cache
+            ro_req.scope = .Roots([p1_c, p1_i, p3_u])
+            ro_req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { dev_image: true, ..base_target.clone() }))
+            ro_req.proofs = .Some(source.clone())
+            let ro_ev = run_query(move ro_owner, SeedTargetStage {}, ro_req, .ReadOnly)?
+            assert ro_ev.result.issues.len() == 0 && ro_ev.result.stats.std_replayed == 1
+            assert ro_ev.reader.wave.produced.contains(p1_i) && resident_facet(ro_ev.reader.wave, output_key(p1_i, .Body)) == .Some([2u8])
+            let ro_cs = QuerySession { result: move ro_ev.result, reader: move ro_ev.reader, selected: Set.new() }
+            assert ro_cs.output(p2_i, .Body)? is .None
+            ro_cs.close()
+
+            // 4. `replay_std` phase guard rejects `m4.Instance`/`m4.Link` even when `reads == [library]`.
+            let p4_i = member_product(m4, .Instance)
+            let p4_l = member_product(m4, .Link)
+            let pg_owner = seed_target_owner("/pg-store", key, K2_WRITER, "main")?
+            for dev_flag in [true, false] {
+                let pg_req = proof_question()
+                pg_req.upstream = .Some(key)
+                pg_req.scope = .Roots([])
+                pg_req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget {
+                    triple: "x86_64-unknown-linux-gnu", dev_image: dev_flag, exports: [blood_core.DefId { hi: K2_WRITER, lo: 7 }]
+                }))
+                pg_req.proofs = StdSource.for_request(pg_req, "/std-cache")
+                let pg_cache = engine_fresh(CacheStamp.of(pg_owner), pg_req)
+                assert seed_std(mut pg_cache, mut pg_owner, pg_req) is .Some(_)
+                let pg_wave = Wave { domains: pg_req.domains, parameters: copy_parameters(pg_req)? }
+                assert replay_std(mut pg_cache, mut pg_wave, p4_i)? == !dev_flag
+                assert !replay_std(mut pg_cache, mut pg_wave, p4_l)?
+                pg_cache.close()
+            }
+
+            // 5. `close_root_mode_key()` alone marks `options_changed` (not `instance_changed`),
+            //    flags direct `close_root_mode_key()` memo reads, and keeps all fixed
+            //    `Environment` roots exact (non-high) for library tasks.
+            let mode_req = proof_question()
+            mode_req.upstream = .Some(key)
+            mode_req.scope = .Roots([])
+            mode_req.parameters.insert(
+                close_target_key(),
+                blood_core.packed(base_target.clone()),
+            )
+            mode_req.parameters.insert(
+                close_root_mode_key(),
+                blood_core.packed<LinkRootMode>(.FunctionCone),
+            )
+            mode_req.proofs = StdSource.for_request(mode_req, "/std-cache")
+            let mode_cache = engine_fresh(CacheStamp.of(pg_owner), mode_req)
+            assert seed_std(mut mode_cache, mut pg_owner, mode_req) is .Some(_)
+            assert mode_cache.options_changed && !mode_cache.instance_changed
+            let mode_wave = Wave {
+                domains: mode_req.domains,
+                parameters: copy_parameters(mode_req)?,
+            }
+            assert replay_std(mut mode_cache, mut mode_wave, p4_i)?
+            assert !replay_std(mut mode_cache, mut mode_wave, p4_l)?
+            let mode_ord = mode_cache.ordinals.intern(
+                .Observation { node: .Input(close_root_mode_key()), foreign: true },
+            )?
+            let mode_memo = Memo {
+                probe: blood_core.Probe { product: p1_c, domain: mode_req.domains.contract },
+                reads: [mode_ord], peers: [], outputs: [],
+            }
+            assert memo_reads_changed_target(mut mode_cache, mode_memo)?
+            mode_cache.options_changed = false
+            assert !memo_reads_changed_target(mut mode_cache, mode_memo)?
+            for fixed in [
+                close_target_key(), close_root_mode_key(), host_triple_key(),
+                instance_target_key(), runtime_target_key(),
+            ] {
+                assert !high_read(mut mode_cache, true, .Input(fixed))?
+            }
+            assert high_read(mut mode_cache, true, .Input(pkg_meta_key("std")))?
+            mode_cache.close()
+
+            // Source proof packs remain byte-identical.
+            assert std.sys.Fs.read("${source.dir}/memo.pack")? == orig_memo
+            assert std.sys.Fs.read("${source.dir}/intern.pack")? == orig_ix
+        }
+    }
+}
+
+@derive(Copy)
+priv struct SeedTransitiveStage {}
+
+impl blood_core.Stage<WaveRecorder> for SeedTransitiveStage {
+    fn produce(s: Self, mut ctx: WaveRecorder, product: blood_core.Product) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+        let _ = s
+        let .Member(id) = product.subject else { fail blood_core.ReadFault.Inconsistent }
+        if id.hi != LIBRARY_WRITER {
+            let form = decode_answer<blood_core.DefContent>(required(mut ctx, .Input(blood.store_v2.member(id, .Form)))?)?
+            let kind = if form.form.len() != 0 { form.form[0] } else { 0u8 }
+            let m1 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 1 }
+            let m3 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 3 }
+            let m4 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 4 }
+            let m5 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 5 }
+            let m7 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 7 }
+            return match (kind, product.phase) {
+                (1u8, .Link) => {
+                    let b1 = required(mut ctx, .Output(output_key(member_product(m1, .Bake), .BakedValue)))?
+                    let b3 = required(mut ctx, .Output(output_key(member_product(m3, .Bake), .BakedValue)))?
+                    let b4 = required(mut ctx, .Output(output_key(member_product(m4, .Behavior), .Behavior)))?
+                    let b7 = required(mut ctx, .Output(output_key(member_product(m7, .Contract), .Signature)))?
+                    [blood_core.Output { facet: .LinkInputs, answer: .Ready([b1[0], b3[0], b4[0], b7[0]]) }]
+                }
+                (2u8, .Check) => [blood_core.Output { facet: .Diagnostics, answer: .Rejected([77u8]) }]
+                (3u8, .Link) => {
+                    let b5 = required(mut ctx, .Output(output_key(member_product(m5, .Bake), .BakedValue)))?
+                    [blood_core.Output { facet: .LinkInputs, answer: .Ready([b5[0]]) }]
+                }
+                (4u8, .Expand) => {
+                    let b5 = required(mut ctx, .Output(output_key(member_product(m5, .Behavior), .Behavior)))?
+                    [blood_core.Output { facet: .Generated, answer: .Ready([b5[0]]) }]
+                }
+                _ => fail blood_core.ReadFault.Inconsistent
+            }
+        }
+        match product.phase {
+            .Contract => {
+                let _ = required(mut ctx, .Input(blood.store_v2.member(id, .Binding)))?
+                [blood_core.Output { facet: .Signature, answer: .Ready([99u8]) }]
+            }
+            .Instance => {
+                let inst = decode_answer<InstanceTarget>(required(mut ctx, .Input(instance_target_key()))?)?
+                if id.lo == 5 && inst.dev_image && inst.runtime.len() == 0 {
+                    return [blood_core.Output { facet: .Diagnostics, answer: .Rejected([55u8]) }]
+                }
+                let tag: u8 = if inst.dev_image { 2u8 } else { 1u8 }
+                [
+                    blood_core.Output { facet: .CheckedUnit, answer: .Ready([tag]) },
+                    blood_core.Output { facet: .Body, answer: .Ready([tag]) },
+                ]
+            }
+            .Bake => {
+                if id.lo == 3 {
+                    let _ = required(mut ctx, .Input(blood.store_v2.member(id, .Binding)))?
+                    return [blood_core.Output { facet: .BakedValue, answer: .Ready([33u8]) }]
+                }
+                let unit = required(mut ctx, .Output(output_key(member_product(id, .Instance), .CheckedUnit)))?
+                [blood_core.Output { facet: .BakedValue, answer: .Ready([unit[0] + 10u8]) }]
+            }
+            .Behavior => {
+                let unit = required(mut ctx, .Output(output_key(member_product(id, .Instance), .CheckedUnit)))?
+                [blood_core.Output { facet: .Behavior, answer: .Ready([unit[0] + 20u8]) }]
+            }
+            .Unit => {
+                let target = close_target(mut ctx)?
+                let tag: u8 = if target.dev_image { 22u8 } else { 11u8 }
+                [blood_core.Output { facet: .DevInput, answer: .Ready([tag]) }]
+            }
+            _ => fail blood_core.ReadFault.Inconsistent
+        }
+    }
+}
+
+priv fn seed_transitive_build_proof(key: blood_core.ContentDigest, base_target: CloseTarget) -> StdSource needs { std.sys.Fs, std.sys.Process } fails { QueryFault, CacheFault, blood.store_v2.DiskFault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/std-tr-cache")?
+    let cuts = blood.store_v2.Cuts {}
+    blood.store_v2.initialize("/seed-tr-store", 11u64, "std", mut cuts)?
+    let seed = blood.store_v2.recover_tip("/seed-tr-store")?
+    let edits: Vec<blood_core.EditOp> = []
+    let shared = Set.new<blood_core.DraftId>()
+    for lo in 1..9u64 {
+        let draft = blood_core.DraftId { index: (lo - 1).to_u32() }
+        let _ = shared.insert(draft)
+        edits.push(.CreateDef {
+            birth: .Fresh(draft)
+            name: blood_core.DefName { pkg: "std", ns: "std", label: "t$lo" }
+            body: blood_core.DefDraft { form: [lo.to_u8()], slots: [] }
+        })
+    }
+    let .Ok(tree) = seed.prepare_layers(edits, shared, LIBRARY_WRITER)? else { fail CacheFault.Invariant }
+    seed.save_genesis("/std-tr-cache", key, LIBRARY_WRITER, tree.id().root)?
+
+    let cert_req = proof_question()
+    cert_req.upstream = .Some(key)
+    cert_req.parameters.insert(close_target_key(), blood_core.packed(base_target))
+    let .Some(source) = StdSource.for_request(cert_req, "/std-tr-cache") else { fail CacheFault.Invariant }
+    std.sys.Fs.make_dir_all(source.dir)?
+    cert_req.cache_dir = source.dir.clone()
+
+    let m = [blood_core.DefId { hi: LIBRARY_WRITER, lo } for lo in 1..9u64]
+    cert_req.scope = .Roots([
+        member_product(m[0], .Bake),
+        member_product(m[1], .Bake),
+        member_product(m[2], .Bake),
+        member_product(m[3], .Behavior),
+        member_product(m[4], .Bake),
+        member_product(m[4], .Behavior),
+        member_product(m[5], .Unit),
+        member_product(m[6], .Contract),
+    ])
+
+    let pin = CacheStamp.of(seed)
+    let c = engine_fresh(pin, cert_req.clone())
+    defer c.close()
+    c.certifying = true
+    for lo in 1..9u64 {
+        assert (c.ordinals.intern(.Member(blood_core.DefId { hi: LIBRARY_WRITER, lo })) ?? 0).to_u64() == lo
+    }
+    let view = pin_delta(mut seed, .None)?
+    let wave = run_wave(mut c, mut seed, SeedTransitiveStage {}, cert_req.clone(), .WhenClean, move view)?
+    assert wave.issues.len() == 0 && c.library.to_u64() == 17u64
+
+    // Plant m8.Instance with reads == [library] to exercise memo_holds' seed_phase_stale guard.
+    let row8 = ensure_row(mut c, 8u32)?
+    let p8_inst = member_product(m[7], .Instance)
+    let o8_inst = blood_core.Output { facet: .Body, answer: .Ready([8u8]) }
+    let f8_inst = stage_blob(mut c, p8_inst, o8_inst.clone(), blood_core.projection(o8_inst.clone()), .None)?
+    wave.computed.insert(p8_inst, [o8_inst])
+    c.rows[row8].memos.push(Memo {
+        probe: blood_core.Probe { product: p8_inst, domain: cert_req.domains.instance }
+        reads: [c.library], peers: [], outputs: [f8_inst]
+    })
+    pg_mark(mut c, 8u32)
+
+    let front = summary_table(wave, 8u64)
+    let programs: Vec<StdProgram> = []
+    for idx in [3u64, 4u64] {
+        let lo = idx + 1u64
+        let out = blood_core.Output { facet: .Behavior, answer: .Ready([21u8]) }
+        let path = "${source.dir}/behavior-$lo"
+        std.sys.Fs.write_atomic(path, [21u8])?
+        let st = std.sys.Fs.lstat(path)?
+        programs.push(StdProgram { lo, digest: blood_core.projection(out).digest, size: st.len })
+    }
+    std.sys.Fs.write_atomic("${source.dir}/std.front", front.view_of())?
+
+    let hints = std_hints(c.ordinals)
+    engine_commit(mut seed, cert_req.clone())?
+    let moved: Vec<Relocation> = []
+    install_log(mut c, cert_req.clone(), seed.owner(), mut wave, mut moved)?
+    c.close()
+    let seal = read_seal(source.dir)?
+    let ix_size = std.sys.Fs.lstat("${source.dir}/intern.pack")?.len
+    let prefix = StdPrefix {
+        members: 8u32, intern_len: seal.intern_len, intern_digest: seal.intern_digest,
+        intern_size: ix_size, memo_size: seal.image.length, memo_root: seal.image.root
+    }
+    let proof = StdProof {
+        key: std_key(cert_req) ?? fail CacheFault.Invariant, tree: tree.id(), prefix, library: seal.library,
+        root: seal.image.root, hints, programs,
+        summaries: blood_core.digest(SUMMARY_DOMAIN, front.view_of()), summary_size: front.len()
+    }
+    std.sys.Fs.write_atomic("${source.dir}/std.proof", blood.store_v2.envelope(STD_PROOF_DOMAIN, blood_core.packed(proof)))?
+    let _ = source.used.insert(4u64)
+    let _ = source.used.insert(5u64)
+    assert source.ready()
+    source
+}
+
+priv fn seed_transitive_owner(store: str, key: blood_core.ContentDigest, writer: u64, branch: str) -> (blood.store_v2.Session, Vec<blood_core.DefId>) needs { std.sys.Fs, std.sys.Process } fails { CacheFault, blood.store_v2.DiskFault, std.sys.IoError } {
+    let cuts = blood.store_v2.Cuts {}
+    blood.store_v2.initialize(store, writer, branch, mut cuts)?
+    let owner = blood.store_v2.recover_tip(store)?
+    let g = blood.store_v2.StdGenesis.open("/std-tr-cache", key, LIBRARY_WRITER) ?? fail CacheFault.Missing
+    let labels = ["app_ok", "app_bad", "app_clock", "app_beh"]
+    let edits: Vec<blood_core.EditOp> = []
+    for i in 0..labels.len() {
+        let draft = blood_core.DraftId { index: i.to_u32() }
+        edits.push(.CreateDef {
+            birth: .Fresh(draft)
+            name: blood_core.DefName { pkg: "app", ns: "app", label: labels[i].clone() }
+            body: blood_core.DefDraft { form: [(i + 1).to_u8()], slots: [] }
+        })
+    }
+    let .Ok(_) = owner.prepare_genesis(move g, edits)? else { fail CacheFault.Invariant }
+    let ids = Vec.filled(4u64, blood_core.DefId { hi: 0, lo: 0 })
+    let catalog = owner.admit_catalog() ?? fail CacheFault.Invariant
+    for row in catalog {
+        if row.name.pkg != "app" { continue }
+        for i in 0..labels.len() {
+            if row.name.label == labels[i] { ids[i] = row.id }
+        }
+    }
+    for id in ids { assert id.lo != 0 }
+    (owner, ids)
+}
+
+priv fn seed_transitive_check_clean(key: blood_core.ContentDigest, dev_target_raw: Vec<u8>, source: StdSource, is_sel: bool, tag: str) needs { std.sys.Fs, std.sys.Process } fails { QueryFault, CacheFault, blood.store_v2.DiskFault, std.sys.IoError } {
+    let m1 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 1 }
+    let m2 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 2 }
+    let m3 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 3 }
+    let m4 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 4 }
+    let m5 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 5 }
+    let m6 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 6 }
+    let m7 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 7 }
+    let index: IndexKind = if is_sel { .Selection } else { .BranchGreen }
+    let writer = if is_sel { IMAGE_WRITER } else { K2_WRITER }
+    let branch = if is_sel { IMAGE_BRANCH } else { "main" }
+    let store = "/tr-store-$tag"
+    let cache_dir = "/tr-cache-$tag"
+    std.sys.Fs.make_dir_all(cache_dir)?
+    let (owner, ids) = seed_transitive_owner(store, key, writer, branch)?
+    let app_ok = member_product(ids[0], .Link)
+
+    let req = proof_question()
+    req.upstream = .Some(key)
+    req.index = index
+    req.cache_dir = cache_dir
+    req.scope = .Roots([app_ok, member_product(m3, .Bake), member_product(m7, .Contract)])
+    req.parameters.insert(close_target_key(), dev_target_raw.clone())
+    req.proofs = .Some(source.clone())
+
+    let ev1 = run_query(move owner, SeedTransitiveStage {}, req.clone(), .WhenClean)?
+    assert ev1.result.issues.len() == 0
+    assert ev1.result.stats.std_prefix != 0
+    assert ev1.result.stats.std_replayed == 2
+    assert ev1.reader.wave.produced.contains(member_product(m1, .Instance))
+    assert ev1.reader.wave.produced.contains(member_product(m1, .Bake))
+    assert ev1.reader.wave.produced.contains(member_product(m4, .Instance))
+    assert ev1.reader.wave.produced.contains(member_product(m4, .Behavior))
+    assert !ev1.reader.wave.produced.contains(member_product(m3, .Bake))
+    assert !ev1.reader.wave.produced.contains(member_product(m7, .Contract))
+    assert !ev1.reader.wave.target_affected.contains(member_product(m3, .Bake))
+    assert !ev1.reader.wave.target_affected.contains(member_product(m7, .Contract))
+    assert resident_facet(ev1.reader.wave, output_key(app_ok, .LinkInputs)) == .Some([12u8, 33u8, 22u8, 99u8])
+    assert read_memo(mut ev1.reader.cache, blood_core.Probe { product: member_product(m2, .Instance), domain: req.domains.instance })? is .None
+    assert read_memo(mut ev1.reader.cache, blood_core.Probe { product: member_product(m2, .Bake), domain: req.domains.bake })? is .None
+    assert read_memo(mut ev1.reader.cache, blood_core.Probe { product: member_product(m5, .Instance), domain: req.domains.instance })? is .None
+    assert read_memo(mut ev1.reader.cache, blood_core.Probe { product: member_product(m5, .Bake), domain: req.domains.bake })? is .None
+    assert read_memo(mut ev1.reader.cache, blood_core.Probe { product: member_product(m5, .Behavior), domain: req.domains.emit })? is .None
+    assert read_memo(mut ev1.reader.cache, blood_core.Probe { product: member_product(m6, .Unit), domain: req.domains.link })? is .None
+    open_for_close(mut ev1.reader.cache, mut ev1.reader.wave, output_key(member_product(m1, .Bake), .BakedValue))?
+    open_for_close(mut ev1.reader.cache, mut ev1.reader.wave, output_key(member_product(m3, .Bake), .BakedValue))?
+    open_for_close(mut ev1.reader.cache, mut ev1.reader.wave, output_key(member_product(m4, .Behavior), .Behavior))?
+    ev1.reader.close()
+
+    // Run 2: exact seal hit; open_for_close replays m1.Bake and m4.Behavior without MissingMemo.
+    let owner2 = blood.store_v2.recover_tip(store)?
+    let req2 = QueryRequest { proofs: .None, std_proof_dir: .Some(source.dir.clone()), ..req }
+    let ev2 = run_query(move owner2, SeedTransitiveStage {}, req2, .WhenClean)?
+    assert ev2.result.issues.len() == 0
+    assert !ev2.reader.wave.produced.contains(app_ok)
+    open_for_close(mut ev2.reader.cache, mut ev2.reader.wave, output_key(member_product(m1, .Bake), .BakedValue))?
+    open_for_close(mut ev2.reader.cache, mut ev2.reader.wave, output_key(member_product(m3, .Bake), .BakedValue))?
+    open_for_close(mut ev2.reader.cache, mut ev2.reader.wave, output_key(member_product(m4, .Behavior), .Behavior))?
+    assert resident_facet(ev2.reader.wave, output_key(member_product(m1, .Bake), .BakedValue)) == .Some([12u8])
+    assert resident_facet(ev2.reader.wave, output_key(member_product(m4, .Behavior), .Behavior)) == .Some([22u8])
+    ev2.reader.close()
+}
+
+priv fn seed_transitive_check_refusal(key: blood_core.ContentDigest, dev_target_raw: Vec<u8>, source: StdSource, is_beh: bool, tag: str) needs { std.sys.Fs, std.sys.Process } fails { QueryFault, CacheFault, blood.store_v2.DiskFault, std.sys.IoError } {
+    let s_dir = "/tr-rt-s-$tag"
+    let c_dir = "/tr-rt-c-$tag"
+    std.sys.Fs.make_dir_all("$s_dir/cache")?
+    std.sys.Fs.make_dir_all("$c_dir/cache")?
+    let (s_owner, s_ids) = seed_transitive_owner("$s_dir/store", key, K2_WRITER, "main")?
+    let (c_owner, c_ids) = seed_transitive_owner("$c_dir/store", key, K2_WRITER, "main")?
+    let s_root = if is_beh { member_product(s_ids[3], .Expand) } else { member_product(s_ids[2], .Link) }
+    let c_root = if is_beh { member_product(c_ids[3], .Expand) } else { member_product(c_ids[2], .Link) }
+
+    let s_req = proof_question()
+    s_req.upstream = .Some(key)
+    s_req.cache_dir = "$s_dir/cache"
+    s_req.scope = .Roots([s_root])
+    s_req.parameters.insert(close_target_key(), dev_target_raw.clone())
+    s_req.proofs = .Some(source.clone())
+    let s_ev = run_query(move s_owner, SeedTransitiveStage {}, s_req, .ReadOnly)?
+
+    let c_req = proof_question()
+    c_req.mode = .Cold
+    c_req.upstream = .Some(key)
+    c_req.cache_dir = "$c_dir/cache"
+    c_req.scope = .Roots([c_root])
+    c_req.parameters.insert(close_target_key(), dev_target_raw.clone())
+    let c_ev = run_query(move c_owner, SeedTransitiveStage {}, c_req, .ReadOnly)?
+
+    assert s_ev.result.stats.std_prefix != 0
+    assert c_ev.result.issues.len() != 0
+    assert s_ev.result.issues.len() == c_ev.result.issues.len()
+    s_ev.reader.close()
+    c_ev.reader.close()
+}
+
+test "seed_std masks std.front, retires transitive target readers, rejects stale Selection output, and matches cold runtime refusal" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let key = blood_core.digest("b2.test.seed-transitive", b"v1")
+            let base_target = CloseTarget { triple: "x86_64-unknown-linux-gnu" }
+            let source = seed_transitive_build_proof(key, base_target.clone())?
+            let dev_target_raw = blood_core.packed(CloseTarget { dev_image: true, ..base_target.clone() })
+
+            let m2 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 2 }
+            let m3 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 3 }
+            let m6 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 6 }
+            let m7 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 7 }
+            let m8 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 8 }
+
+            // 1. Clean dev_image=true on BranchGreen and Selection masks std.front, keeps .Bits/.Contract
+            //    replayed, retires un-demanded transitive readers, and keeps open_for_close valid on Run 1+2.
+            seed_transitive_check_clean(key, dev_target_raw.clone(), source.clone(), false, "bg")?
+            seed_transitive_check_clean(key, dev_target_raw.clone(), source.clone(), true, "sel")?
+
+            // 2. Seeded Selection .ReadOnly with dev_image=true and exports!=[] hides stale memos.
+            std.sys.Fs.make_dir_all("/tr-sel-ro-cache")?
+            let (ro_owner, ro_ids) = seed_transitive_owner("/tr-sel-ro-store", key, IMAGE_WRITER, IMAGE_BRANCH)?
+            let ro_req = proof_question()
+            ro_req.upstream = .Some(key)
+            ro_req.index = .Selection
+            ro_req.cache_dir = "/tr-sel-ro-cache"
+            ro_req.scope = .Roots([member_product(m3, .Bake)])
+            ro_req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget {
+                dev_image: true, exports: [ro_ids[0]], ..base_target.clone()
+            }))
+            ro_req.proofs = .Some(source.clone())
+            let ro_ev = run_query(move ro_owner, SeedTransitiveStage {}, ro_req, .ReadOnly)?
+            assert ro_ev.result.issues.len() == 0 && ro_ev.result.stats.std_prefix != 0 && ro_ev.result.stats.std_replayed == 1
+            let ro_cs = QuerySession { result: move ro_ev.result, reader: move ro_ev.reader, selected: Set.new() }
+            assert ro_cs.output(member_product(m2, .Instance), .Body)? is .None
+            assert ro_cs.output(member_product(m2, .Bake), .BakedValue)? is .None
+            assert ro_cs.output(member_product(m6, .Unit), .DevInput)? is .None
+            assert ro_cs.output(member_product(m8, .Instance), .Body)? is .None
+            assert ro_cs.output(member_product(m3, .Bake), .BakedValue)? == .Some([33u8])
+            assert ro_cs.output(member_product(m7, .Contract), .Signature)? == .Some([99u8])
+            ro_cs.close()
+
+            // 3. Seeded Selection failed-with-issues .WhenClean with dev_image=true and exports!=[] hides stale memos.
+            std.sys.Fs.make_dir_all("/tr-sel-bad-cache")?
+            let (bad_owner, bad_ids) = seed_transitive_owner("/tr-sel-bad-store", key, IMAGE_WRITER, IMAGE_BRANCH)?
+            let bad_req = proof_question()
+            bad_req.upstream = .Some(key)
+            bad_req.index = .Selection
+            bad_req.cache_dir = "/tr-sel-bad-cache"
+            bad_req.scope = .Roots([member_product(bad_ids[1], .Check)])
+            bad_req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget {
+                dev_image: true, exports: [bad_ids[0]], ..base_target
+            }))
+            bad_req.proofs = .Some(source.clone())
+            let bad_ev = run_query(move bad_owner, SeedTransitiveStage {}, bad_req, .WhenClean)?
+            assert bad_ev.result.issues.len() != 0 && bad_ev.result.stats.std_prefix != 0
+            let bad_cs = QuerySession { result: move bad_ev.result, reader: move bad_ev.reader, selected: Set.new() }
+            assert bad_cs.output(member_product(m2, .Instance), .Body)? is .None
+            assert bad_cs.output(member_product(m2, .Bake), .BakedValue)? is .None
+            assert bad_cs.output(member_product(m6, .Unit), .DevInput)? is .None
+            assert bad_cs.output(member_product(m8, .Instance), .Body)? is .None
+            assert bad_cs.output(member_product(m7, .Contract), .Signature)? == .Some([99u8])
+            bad_cs.close()
+
+            // 4. Missing runtime roots under dev_image=true refuse m5.Bake and m5.Behavior matching cold.
+            seed_transitive_check_refusal(key, dev_target_raw.clone(), source.clone(), false, "bake")?
+            seed_transitive_check_refusal(key, dev_target_raw, source, true, "beh")?
+        }
+    }
+}
+
+priv fn assert_seed_table_refused(mut s: blood.store_v2.Session, at: blood_core.SnapshotId) {
+    assert s.swap_table(b"refused").len() == 0
+    assert s.view().genesis_table(at).len() == 0
+    assert s.swap_table([]).len() == 0
+}
+
+test "seed_std accepts matching staged_genesis after gen 0 -> 1 and rejects mismatched upstream, target, or gen >= 2" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let key = blood_core.digest("b2.test.seed-staged", b"v1")
+            let base_target = CloseTarget { triple: "x86_64-unknown-linux-gnu" }
+            let source = seed_target_build_proof(key, base_target)?
+            let proof_dir = source.dir.clone()
+            let proof_key = source.key
+            let owner = seed_target_owner("/sg-store", key, K2_WRITER, "main")?
+            let (base, delta) = owner.genesis_delta(key) ?? fail CacheFault.Missing
+            let target = owner.current().id()
+            let cuts = blood.store_v2.Cuts {}
+            owner.publish(mut cuts)?
+            assert owner.owner().generation.value == 1 && owner.genesis_delta(key) is .None
+            assert_seed_table_refused(mut owner, target)
+
+            let req = proof_question()
+            req.upstream = .Some(key)
+            req.scope = .Roots([member_product(blood_core.DefId { hi: LIBRARY_WRITER, lo: 1 }, .Contract)])
+            req.proofs = .Some(source)
+
+            // Without staged_genesis, a published gen-1 owner verifies its pinned
+            // backing and cached genesis.k2; a missing genesis.k2 fails closed.
+            let saved_genesis = std.sys.Fs.read("/std-cache/genesis.k2")?
+            std.sys.Fs.remove("/std-cache/genesis.k2")?
+            let c_no_genesis = engine_fresh(CacheStamp.of(owner), req)
+            assert seed_std(mut c_no_genesis, mut owner, req) is .None
+            c_no_genesis.close()
+            assert_seed_table_refused(mut owner, target)
+            std.sys.Fs.write("/std-cache/genesis.k2", saved_genesis)?
+
+            let req_prof = QueryRequest { profile: true, ..req.clone() }
+            let c_none = engine_fresh(CacheStamp.of(owner), req_prof)
+            let .Some(seeded_req) = seed_std(mut c_none, mut owner, req_prof) else { assert false; return }
+            assert seeded_req.profile
+            c_none.close()
+            assert owner.view().genesis_table(target).len() != 0
+            let taken_none = owner.swap_table([])
+            assert taken_none.len() != 0
+            assert owner.view().genesis_table(target).len() == 0
+            let old_none = owner.swap_table(b"t")
+            assert old_none.len() == 0
+            assert owner.view().genesis_table(target) == b"t"
+            let _ = owner.swap_table([])
+            assert owner.view().genesis_table(target).len() == 0
+
+            let back = blood.store_v2.recover_tip("/sg-store")?
+            assert_seed_table_refused(mut back, target)
+            let c_back = engine_fresh(CacheStamp.of(back), req)
+            assert seed_std(mut c_back, mut back, req) is .Some(_)
+            c_back.close()
+            assert back.view().genesis_table(back.current().id()).len() != 0
+            let taken_back = back.swap_table([])
+            assert taken_back.len() != 0
+            let old_back = back.swap_table(b"t")
+            assert old_back.len() == 0
+            assert back.view().genesis_table(back.current().id()) == b"t"
+            let _ = back.swap_table([])
+
+            // Matching upstream and target succeeds at gen 1 on a fresh owner and installs std.front.
+            let req_ok = QueryRequest {
+                staged_genesis: .Some(StagedGenesis { upstream: key, target, base, delta: delta.clone() }), ..req.clone()
+            }
+            let staged_owner = blood.store_v2.recover_tip("/sg-store")?
+            assert_seed_table_refused(mut staged_owner, target)
+            let c_ok = engine_fresh(CacheStamp.of(staged_owner), req_ok)
+            assert seed_std(mut c_ok, mut staged_owner, req_ok) is .Some(_)
+            c_ok.close()
+            assert staged_owner.view().genesis_table(target).len() != 0
+            assert staged_owner.verified_backing_at == .Some((staged_owner.store.serial, target))
+            let taken_staged = staged_owner.swap_table([])
+            assert taken_staged.len() != 0
+            let old_staged = staged_owner.swap_table(b"t")
+            assert old_staged.len() == 0
+            assert staged_owner.view().genesis_table(target) == b"t"
+            let _ = staged_owner.swap_table([])
+            assert staged_owner.view().genesis_table(target).len() == 0
+
+            // Mismatched upstream is rejected after clearing prior authorization.
+            let bad_up = blood_core.digest("b2.test.seed-staged", b"other")
+            let req_up = QueryRequest {
+                staged_genesis: .Some(StagedGenesis { upstream: bad_up, target, base, delta: delta.clone() }), ..req.clone()
+            }
+            let c_auth_up = engine_fresh(CacheStamp.of(owner), req)
+            assert seed_std(mut c_auth_up, mut owner, req) is .Some(_)
+            c_auth_up.close()
+            assert owner.view().genesis_table(target).len() != 0
+            let c_up = engine_fresh(CacheStamp.of(owner), req_up)
+            assert seed_std(mut c_up, mut owner, req_up) is .None
+            c_up.close()
+            assert_seed_table_refused(mut owner, target)
+
+            // Mismatched target snapshot is rejected after clearing prior authorization.
+            let bad_target = blood_core.SnapshotId { root: blood_core.ContentDigest.zero() }
+            let req_tgt = QueryRequest {
+                staged_genesis: .Some(StagedGenesis { upstream: key, target: bad_target, base, delta: delta.clone() }), ..req.clone()
+            }
+            let c_auth_tgt = engine_fresh(CacheStamp.of(owner), req)
+            assert seed_std(mut c_auth_tgt, mut owner, req) is .Some(_)
+            c_auth_tgt.close()
+            assert owner.view().genesis_table(target).len() != 0
+            let c_tgt = engine_fresh(CacheStamp.of(owner), req_tgt)
+            assert seed_std(mut c_tgt, mut owner, req_tgt) is .None
+            c_tgt.close()
+            assert_seed_table_refused(mut owner, target)
+
+            // A staged base that differs from proof.tree is rejected after clearing prior authorization.
+            let wrong_base = blood_core.Snapshot { image: base.image, indexes: base.indexes, parents: .One(base.id()) }
+            assert wrong_base.id() != base.id()
+            let req_base = QueryRequest {
+                staged_genesis: .Some(StagedGenesis { upstream: key, target, base: wrong_base, delta: delta.clone() }), ..req.clone()
+            }
+            let c_auth_base = engine_fresh(CacheStamp.of(owner), req)
+            assert seed_std(mut c_auth_base, mut owner, req) is .Some(_)
+            c_auth_base.close()
+            assert owner.view().genesis_table(target).len() != 0
+            let c_base = engine_fresh(CacheStamp.of(owner), req_base)
+            assert seed_std(mut c_base, mut owner, req_base) is .None
+            c_base.close()
+            assert_seed_table_refused(mut owner, target)
+
+            // Early refusals on an authorized owner still revoke authorization and the side table.
+            let c_auth_none_input = engine_fresh(CacheStamp.of(owner), req)
+            assert seed_std(mut c_auth_none_input, mut owner, req) is .Some(_)
+            c_auth_none_input.close()
+            assert owner.verified_backing_at == .Some((owner.store.serial, target))
+            let _ = owner.swap_table(b"pre")
+            assert owner.view().genesis_table(target) == b"pre"
+            let req_no_proofs = QueryRequest { proofs: .None, ..req.clone() }
+            let c_no_proofs = engine_fresh(CacheStamp.of(owner), req_no_proofs)
+            assert seed_std(mut c_no_proofs, mut owner, req_no_proofs) is .None
+            c_no_proofs.close()
+            assert owner.verified_backing_at is .None
+            assert_seed_table_refused(mut owner, target)
+
+            let c_auth_cold = engine_fresh(CacheStamp.of(owner), req)
+            assert seed_std(mut c_auth_cold, mut owner, req) is .Some(_)
+            c_auth_cold.close()
+            assert owner.verified_backing_at == .Some((owner.store.serial, target))
+            let _ = owner.swap_table(b"pre")
+            assert owner.view().genesis_table(target) == b"pre"
+            let c_cold = engine_fresh(CacheStamp.of(owner), req)
+            c_cold.mode = .Cold
+            assert seed_std(mut c_cold, mut owner, req) is .None
+            c_cold.close()
+            assert owner.verified_backing_at is .None
+            assert_seed_table_refused(mut owner, target)
+
+            let c_auth_key = engine_fresh(CacheStamp.of(owner), req)
+            assert seed_std(mut c_auth_key, mut owner, req) is .Some(_)
+            c_auth_key.close()
+            assert owner.verified_backing_at == .Some((owner.store.serial, target))
+            let _ = owner.swap_table(b"pre")
+            assert owner.view().genesis_table(target) == b"pre"
+            let bad_key_src = StdSource { key: blood_core.digest("b2.test.seed-staged", b"wrong-key"), dir: proof_dir.clone() }
+            let req_bad_key = QueryRequest { proofs: .Some(bad_key_src), ..req.clone() }
+            let c_bad_key = engine_fresh(CacheStamp.of(owner), req_bad_key)
+            assert seed_std(mut c_bad_key, mut owner, req_bad_key) is .None
+            c_bad_key.close()
+            assert owner.verified_backing_at is .None
+            assert_seed_table_refused(mut owner, target)
+
+            // A staged_genesis source outside a proofs leaf clears authorization and installs no table.
+            let src_none_owner = blood.store_v2.recover_tip("/sg-store")?
+            let c_auth_src = engine_fresh(CacheStamp.of(src_none_owner), req)
+            assert seed_std(mut c_auth_src, mut src_none_owner, req) is .Some(_)
+            c_auth_src.close()
+            assert src_none_owner.view().genesis_table(target).len() != 0
+            let bad_dir = "/std-cache/notproofs/x"
+            std.sys.Fs.make_dir_all(bad_dir)?
+            for name in ["std.proof", "memo.pack", "intern.pack", "std.front"] {
+                let raw = std.sys.Fs.read("${proof_dir}/$name")?
+                std.sys.Fs.write("$bad_dir/$name", raw)?
+            }
+            let bad_src = StdSource { dir: bad_dir.clone(), key: proof_key }
+            let req_bad_src = QueryRequest {
+                staged_genesis: .Some(StagedGenesis { upstream: key, target, base, delta: delta.clone() }),
+                proofs: .Some(bad_src),
+                ..req.clone()
+            }
+            let c_bad_src = engine_fresh(CacheStamp.of(src_none_owner), req_bad_src)
+            assert seed_std(mut c_bad_src, mut src_none_owner, req_bad_src) is .Some(_)
+            c_bad_src.close()
+            assert src_none_owner.view().genesis_table(target).len() == 0
+            assert src_none_owner.verified_backing_at is .None
+            assert_seed_table_refused(mut src_none_owner, target)
+
+            // An unrooted staged_genesis at gen == 0 seeds without installing std.front.
+            let gen0_owner = seed_target_owner("/sg-store-g0", key, K2_WRITER, "main")?
+            let gen0_target = gen0_owner.current().id()
+            let (gen0_base, gen0_delta) = gen0_owner.genesis_delta(key) ?? fail CacheFault.Missing
+            let gen0_src = StdSource { dir: bad_dir.clone(), key: proof_key }
+            let req_gen0 = QueryRequest {
+                staged_genesis: .Some(StagedGenesis { upstream: key, target: gen0_target, base: gen0_base, delta: gen0_delta }),
+                proofs: .Some(gen0_src),
+                ..req.clone()
+            }
+            let c_gen0 = engine_fresh(CacheStamp.of(gen0_owner), req_gen0)
+            assert seed_std(mut c_gen0, mut gen0_owner, req_gen0) is .Some(_)
+            c_gen0.close()
+            assert gen0_owner.view().genesis_table(gen0_target).len() == 0
+            assert gen0_owner.verified_backing_at is .None
+
+            // Generation >= 2 rejects staged_genesis after clearing prior authorization.
+            assert owner.prepare(owner.current(), [])? is .Ok(_)
+            owner.publish(mut cuts)?
+            let target2 = owner.current().id()
+            assert owner.owner().generation.value == 2
+            assert_seed_table_refused(mut owner, target2)
+            let req_g2 = QueryRequest {
+                staged_genesis: .Some(StagedGenesis { upstream: key, target: target2, base, delta }), ..req.clone()
+            }
+            // Without staged_genesis at gen == 2, the verified backing table still resolves.
+            let c_g2_none = engine_fresh(CacheStamp.of(owner), req)
+            assert seed_std(mut c_g2_none, mut owner, req) is .Some(_)
+            c_g2_none.close()
+            assert owner.view().genesis_table(target2).len() != 0
+            let taken_g2 = owner.swap_table([])
+            assert taken_g2.len() != 0
+            let old_g2 = owner.swap_table(b"t")
+            assert old_g2.len() == 0
+            assert owner.view().genesis_table(target2) == b"t"
+            let _ = owner.swap_table([])
+            let c_auth_g2 = engine_fresh(CacheStamp.of(owner), req)
+            assert seed_std(mut c_auth_g2, mut owner, req) is .Some(_)
+            c_auth_g2.close()
+            assert owner.view().genesis_table(target2).len() != 0
+            let c_g2 = engine_fresh(CacheStamp.of(owner), req_g2)
+            assert seed_std(mut c_g2, mut owner, req_g2) is .None
+            c_g2.close()
+            assert_seed_table_refused(mut owner, target2)
+
+            // An uncommitted dirty prepare at gen == 2 clears prior authorization, then resolves its own tip.
+            let dirty_edit = blood_core.EditOp.CreateDef {
+                birth: .Fresh(blood_core.DraftId { index: 0 })
+                name: blood_core.DefName { pkg: "main", ns: "main", label: "dirty" }
+                body: blood_core.DefDraft { form: b"dirty", slots: [] }
+            }
+            let .Ok(dirty) = owner.prepare(owner.current(), [dirty_edit])? else { fail CacheFault.Invariant }
+            assert dirty.id() != target2
+            assert_seed_table_refused(mut owner, dirty.id())
+            let c_dirty = engine_fresh(CacheStamp.of(owner), req)
+            assert seed_std(mut c_dirty, mut owner, req) is .Some(_)
+            c_dirty.close()
+            assert owner.view().genesis_table(dirty.id()).len() != 0
+            let old_d = owner.swap_table(b"d")
+            assert old_d.len() != 0
+            assert owner.view().genesis_table(dirty.id()) == b"d"
+            let _ = owner.swap_table([])
+            assert owner.view().genesis_table(dirty.id()).len() == 0
+
+            // Removing the pinned backing fails closed and clears prior authorization.
+            std.sys.Fs.remove("/sg-store/backing")?
+            let c_no_back = engine_fresh(CacheStamp.of(owner), req)
+            assert seed_std(mut c_no_back, mut owner, req) is .None
+            c_no_back.close()
+            assert_seed_table_refused(mut owner, dirty.id())
+        }
+    }
+}
+
+test "std_source_root rejects suffix matches, roots, and dot leaves across path flavors" {
+    let px: std.path.PathFlavor = std.path.PathFlavor.Posix
+    let wn: std.path.PathFlavor = std.path.PathFlavor.Windows
+    assert std_source_root("/cache/proofs/abc") == .Some("/cache")
+    assert std_source_root("/a/b/proofs/abc") == .Some("/a/b")
+    assert std_source_root("cache/proofs/abc") == .Some("cache")
+    assert std_source_root_in(px, "/cache/proofs/abc") == .Some("/cache")
+    assert std_source_root_in(px, "/a/b/proofs/abc") == .Some("/a/b")
+    assert std_source_root_in(px, "cache/proofs/abc") == .Some("cache")
+    assert std_source_root_in(px, "") is .None
+    assert std_source_root_in(px, "proofs/abc") is .None
+    assert std_source_root_in(px, "/proofs/abc") is .None
+    assert std_source_root_in(px, "//proofs/abc") is .None
+    assert std_source_root_in(px, "./proofs/abc") is .None
+    assert std_source_root_in(px, "../proofs/abc") is .None
+    assert std_source_root_in(px, "/cache/notproofs/abc") is .None
+    assert std_source_root_in(px, "/cache/old-proofs/abc") is .None
+    assert std_source_root_in(px, "/cache/proofs/.") is .None
+    assert std_source_root_in(px, "/cache/proofs/..") is .None
+    assert std_source_root_in(px, "/cache/./proofs/abc") is .None
+    assert std_source_root_in(px, "/cache/../proofs/abc") is .None
+    assert std_source_root_in(px, "/cache/foo\\proofs/abc") is .None
+    assert std_source_root_in(px, "C:/foo\\proofs/abc") is .None
+    assert std_source_root_in(wn, "C:\\cache\\proofs\\abc") == .Some("C:\\cache")
+    assert std_source_root_in(wn, "C:/foo\\proofs/abc") == .Some("C:/foo")
+    assert std_source_root_in(wn, "\\\\srv\\share\\cache\\proofs\\abc") == .Some("\\\\srv\\share\\cache")
+    assert std_source_root_in(wn, "C:\\proofs\\abc") is .None
+    assert std_source_root_in(wn, "C:proofs\\abc") is .None
+    assert std_source_root_in(wn, "\\\\srv\\share\\proofs\\abc") is .None
+    assert std_source_root_in(wn, "\\\\?\\C:\\proofs\\abc") is .None
+    assert std_source_root_in(wn, "\\\\?\\UNC\\srv\\share\\proofs\\abc") is .None
+    assert std_source_root_in(wn, "C:\\notproofs\\abc") is .None
+    assert std_source_root_in(wn, "C:\\cache\\proofs\\..") is .None
+    assert std_source_root_in(wn, "C:\\cache\\proofs\\.") is .None
+    assert std_source_root_in(wn, "\\\\srv\\cache\\proofs\\abc") is .None
+    assert std_source_root_in(wn, "\\\\srv\\\\cache\\proofs\\abc") is .None
+    assert std_source_root_in(wn, "\\\\?\\\\cache\\proofs\\abc") is .None
+    let win_target = 2u8
+    assert std_source_root_in(std_source_root_flavor_for(win_target, "//srv/share/proofs/abc"), "//srv/share/proofs/abc") is .None
+    assert std_source_root_in(std_source_root_flavor_for(win_target, "//?/C:/proofs/abc"), "//?/C:/proofs/abc") is .None
+    assert std_source_root_in(std_source_root_flavor_for(win_target, "//./C:/proofs/abc"), "//./C:/proofs/abc") is .None
+    assert std_source_root_in(std_source_root_flavor_for(win_target, "/\\srv\\share/proofs/abc"), "/\\srv\\share/proofs/abc") is .None
+    assert std_source_root_in(std_source_root_flavor_for(win_target, "//srv/share/cache/proofs/abc"), "//srv/share/cache/proofs/abc") == .Some("//srv/share/cache")
+}
+
+priv fn certify_stage_seed(cache_root: str) -> (blood_core.ContentDigest, QueryRequest, StdSource, u64) needs { std.sys.Fs, std.sys.Process } fails { QueryFault, blood.store_v2.DiskFault, blood.drive.ImportFault, std.sys.IoError } {
+    let cuts = blood.store_v2.Cuts {}
+    std.sys.Fs.make_dir_all(cache_root)?
+    let seed_root = "${cache_root}-seed"
+    blood.store_v2.initialize(seed_root, 11u64, "std", mut cuts)?
+    let seed = blood.store_v2.recover_tip(seed_root)?
+    let std_pkg = blood.PkgMeta { id: blood.PackageId.of_root("std"), root: "std", entry: "", trust: .Std, allow_ffi: false }
+    let names = Map.new<blood.PackageId, str>()
+    names.insert(std_pkg.id, "std")
+    let delta = blood.ingest.IngestDelta {
+        pkgs: [std_pkg.clone()]
+        ops: [
+            .Upsert { unit: blood.ingest.SourceUnit { path: "std/probe.blood", batch: "std", text: "${LIVE_DERIVER_STD_SRC}\n${LIVE_DERIVER_SRC}\n/// Seeded tag.\npub const SEED_TAG: u64 = 7\n" } }
+        ]
+    }
+    let registry: Vec<blood.drive.V2Decl> = []
+    let sites = blood.drive.ImportSites {}
+    let edits = blood.drive.import_query_edits(mut seed, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, names, mut registry, mut sites)?
+    let shared = Set.new<blood_core.DraftId>()
+    for e in edits {
+        if e is .CreateDef { birth: .Fresh(d), .. } { let _ = shared.insert(d) }
+    }
+    let .Ok(tree) = seed.prepare_layers(edits, shared, LIBRARY_WRITER)? else { fail QueryFault.Invalid }
+    let runtime: Vec<RuntimeRoot> = []
+    let trait_lo = std.u64.MAX
+    for row in seed.admit_catalog()? {
+        if row.name.label == "FieldCount" { trait_lo = row.id.lo }
+        if row.name.ns == "std.rt" {
+            let full = "std.rt.${row.name.label}"
+            if blood.link.rt_known_helper(full) { runtime.push(RuntimeRoot { name: full, id: row.id }) }
+        }
+    }
+    assert trait_lo != std.u64.MAX
+    let key = blood_core.digest("b2.test.certify-stage", b"v1")
+    seed.save_genesis(cache_root, key, LIBRARY_WRITER, tree.id().root)?
+
+    let req = proof_question()
+    req.upstream = .Some(key)
+    req.parameters.insert(pkg_meta_key("std"), blood_core.packed(std_pkg))
+    req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "x86_64-unknown-linux-gnu", runtime }))
+    let .Some(source) = StdSource.for_request(req, cache_root) else { fail QueryFault.Invalid }
+    (key, req, source, trait_lo)
+}
+
+priv fn certify_stage_mount(work: str, cache_root: str, key: blood_core.ContentDigest) -> blood.store_v2.Session needs { std.sys.Fs, std.sys.Process } fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(work)?
+    let cuts = blood.store_v2.Cuts {}
+    blood.store_v2.initialize("$work/k2", K2_WRITER, "library", mut cuts)?
+    let owner = blood.store_v2.recover_tip("$work/k2")?
+    let g = blood.store_v2.StdGenesis.open(cache_root, key, LIBRARY_WRITER) ?? fail QueryFault.Unavailable
+    let _ = ingest_mounted(mut owner, [], .Some(move g))?
+    owner
+}
+
+priv layer CertAliasDisk(fs: std.sync.Shared<std.sync.Mutex<std.sim.SimFs>>): std.sim.Disk {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: Result<std.sim.SimOut, std.sys.IoError> = Result.Err {
+            error: std.sys.io(std.sys.IoKind.Invalid, ""),
+        }
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            got = try { Result.Ok(std.sim.sim_fs_run(mut m, op)?) } catch { e => Result.Err(e) }
+        })
+        match move got {
+            Result.Ok(value) => value
+            Result.Err(error) => fail error
+        }
+    }
+    fn crash(seed: u64) {
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            std.sim.sim_fs_crash(mut m, seed)
+        })
+    }
+    fn crash_from(mut t: std.Tape) {
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            std.sim.sim_fs_crash_from(mut m, mut t)
+        })
+    }
+    fn faults(f: std.sim.SimFsFaults) {
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            m.faults = f
+        })
+    }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        let eio: u64 = t.pick(max_eio_op + 1)
+        let sp: u64 = t.pick(max_space + 1)
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            m.faults = std.sim.SimFsFaults { eio_at: eio, space: sp }
+        })
+    }
+}
+
+test "certifying std source stages behavior and front files until commit and seal checks pass" {
+    let sim_fs = std.sync.Shared.new_mutex<std.sim.SimFs>(std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }))
+    defer std.sync.Shared.release_mutex<std.sim.SimFs>(move sim_fs)
+    provide { CertAliasDisk(sim_fs) } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cache_root = "/cert-stage-cache"
+            let (key, req, source, trait_lo) = certify_stage_seed(cache_root)?
+            std.sys.Fs.make_dir_all(source.dir)?
+
+            // 1. Clean baseline certification writes std.front, behavior-<lo>, and std.proof.
+            let owner_ok = certify_stage_mount("/cert-work-ok", cache_root, key)?
+            let const_id_opt: Option<blood_core.DefId> = for row in owner_ok.admit_catalog()? {
+                if row.name.label == "SEED_TAG" { break .Some(row.id) }
+            } else { .None }
+            let const_id = const_id_opt ?? fail NotFound {}
+            source.certify(move owner_ok, req, "/cert-work-ok", 1u64)?
+            assert source.ready()
+            let beh_path = "${source.dir}/behavior-$trait_lo"
+            let front_path = "${source.dir}/std.front"
+            let orig_beh = std.sys.Fs.read(beh_path)?
+            let orig_front = std.sys.Fs.read(front_path)?
+            assert orig_beh.len() > 0u64
+            assert orig_front.len() > 0u64
+            // Seeded std.front includes (.Emit, .Behavior) reflections for documented constants.
+            let const_key = output_key(member_product(const_id, .Emit), .Behavior)
+            let const_hit = std_summary(orig_front.view_of(), const_key) ?? fail NotFound {}
+            let .Some(.Ready(const_raw)) = const_hit.answer else { assert false; return }
+            let const_refl = reflect_decode_bytes(const_raw.view_of())?
+            assert const_refl.def.kind is .Const
+            assert const_refl.doc == "Seeded tag."
+
+            // Replace published files with distinct sentinels so any premature write is detected.
+            let prior_beh = std.bytes.of_str("prior-valid-behavior-bytes")
+            let prior_front = std.bytes.of_str("prior-valid-front-bytes")
+            assert orig_beh != prior_beh
+            assert orig_front != prior_front
+            std.sys.Fs.write_atomic(beh_path, prior_beh.view_of())?
+            std.sys.Fs.write_atomic(front_path, prior_front.view_of())?
+
+            // 2. Failure during `engine_commit` (corrupt/superseded HEAD) preserves prior files and cleans staged files.
+            let work_commit = "/cert-work-commit-fail"
+            let owner_commit = certify_stage_mount(work_commit, cache_root, key)?
+            let rival = blood.store_v2.recover_tip("$work_commit/k2")?
+            let .Ok(_) = rival.prepare(rival.current(), [])? else { fail QueryFault.Invalid }
+            let cuts = blood.store_v2.Cuts {}
+            rival.publish(mut cuts)?
+            let commit_err = try {
+                source.certify(move owner_commit, req, work_commit, 1u64)?
+                false
+            } catch {
+                QueryFault.Source(.Superseded) => true
+                _ => ?
+            }
+            assert commit_err
+            assert std.sys.Fs.read(beh_path)? == prior_beh
+            assert std.sys.Fs.read(front_path)? == prior_front
+            assert !(std.sys.Fs.exists("$work_commit/behavior-$trait_lo")?)
+            assert !(std.sys.Fs.exists("$work_commit/std.front")?)
+
+            // 3. Failure during `install_log` (blocked cache.lock) preserves prior files and cleans staged files.
+            let work_log = "/cert-work-log-fail"
+            let owner_log = certify_stage_mount(work_log, cache_root, key)?
+            std.sys.Fs.make_dir_all("$work_log/cache.lock")?
+            let log_err = try {
+                source.certify(move owner_log, req, work_log, 1u64)?
+                false
+            } catch {
+                QueryFault.Cache(.Storage) => true
+                _ => ?
+            }
+            assert log_err
+            assert std.sys.Fs.read(beh_path)? == prior_beh
+            assert std.sys.Fs.read(front_path)? == prior_front
+            assert !(std.sys.Fs.exists("$work_log/behavior-$trait_lo")?)
+            assert !(std.sys.Fs.exists("$work_log/std.front")?)
+
+            // 4. Aliasing `work` to `source.dir` (exact, trailing slash, `/.`, or symlink) is rejected without touching published files.
+            let sym_work = "/cert-work-sym"
+            let sym_res: Result<(), std.sys.IoError> = Result.Ok(())
+            std.sync.Shared.with_mutex<std.sim.SimFs, ()>(sim_fs, |mut m: std.sim.SimFs| {
+                sym_res = try {
+                    std.sim.mem_tree_symlink(mut m.live, sym_work, source.dir)?
+                    Result.Ok(())
+                } catch { e => Result.Err(e) }
+            })
+            match move sym_res { Result.Ok(()) => (), Result.Err(error) => fail error }
+            let aliases: Vec<str> = [source.dir.clone(), "${source.dir}/", "${source.dir}/.", sym_work.clone()]
+            for k in 0u64..aliases.len() {
+                let owner_alias = certify_stage_mount("/cert-work-alias-$k", cache_root, key)?
+                let alias_err = try {
+                    source.certify(move owner_alias, req, aliases[k], 1u64)?
+                    false
+                } catch {
+                    QueryFault.Invalid => true
+                    _ => ?
+                }
+                assert alias_err
+                assert std.sys.Fs.read(beh_path)? == prior_beh
+                assert std.sys.Fs.read(front_path)? == prior_front
+            }
+
+            // 5. Subsequent clean certification atomically replaces both sentinels and passes ready().
+            let owner_retry = certify_stage_mount("/cert-work-retry", cache_root, key)?
+            source.certify(move owner_retry, req, "/cert-work-retry", 1u64)?
+            assert source.ready()
+            assert std.sys.Fs.read(beh_path)? == orig_beh
+            assert std.sys.Fs.read(front_path)? == orig_front
+        }
+    }
+}
+
+@derive(Copy)
+priv enum CertifyProbeMode {
+    Trace
+    SpoofIntern
+    SpoofMemoSize
+    FailInternSync
+}
+
+priv struct CertifyProbeState {
+    dir: str = ""
+    work: str = ""
+    mode: CertifyProbeMode = CertifyProbeMode.Trace
+    proof_fd: i32 = -1i32
+    intern_fd: i32 = -1i32
+    seal_done: bool = false
+    fired: u64 = 0u64
+    proof_temp_path: str = ""
+    synced_proof_path: str = ""
+    proof_rename_count: u64 = 0u64
+    proof_rename_from: str = ""
+}
+
+priv shareable service CertifyProbe {
+    fn reset(dir: str, work: str, mode: CertifyProbeMode);
+    fn trace() -> Vec<str>;
+    fn fired() -> u64;
+    fn synced_proof_path() -> str;
+    fn proof_rename_count() -> u64;
+    fn proof_rename_from() -> str;
+    fn note_open(path: str, how: std.sys.OpenHow, raw: i32);
+    fn note_sync(raw: i32, how: std.os.SyncMode) -> bool;
+    fn note_sync_done(raw: i32, how: std.os.SyncMode);
+    fn note_close(raw: i32);
+    fn note_rename(from: str, to: str);
+    fn note_sync_dir(dir: str);
+    fn adjust_stat(path: str, st: std.sys.Stat) -> std.sys.Stat;
+}
+
+priv layer CertifyProbeStore(): CertifyProbe {
+    let state: std.sync.Shared<std.sync.Mutex<CertifyProbeState>> =
+        std.sync.Shared.new_mutex<CertifyProbeState>(CertifyProbeState {})
+    let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>([])
+
+    fn reset(dir: str, work: str, mode: CertifyProbeMode) {
+        std.sync.Shared.with_mutex<CertifyProbeState, ()>(state, |mut s: CertifyProbeState| {
+            s = CertifyProbeState {
+                dir: dir.clone(), work: work.clone(), mode,
+                proof_fd: -1i32, intern_fd: -1i32, seal_done: false,
+                fired: 0u64, proof_temp_path: "", synced_proof_path: "",
+                proof_rename_count: 0u64, proof_rename_from: "",
+            }
+        })
+        std.sync.Shared.with_mutex<Vec<str>, ()>(log, |mut v: Vec<str>| { v = [] })
+    }
+
+    fn trace() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(log, |mut v: Vec<str>| -> Vec<str> { v.clone() })
+    }
+
+    fn fired() -> u64 {
+        std.sync.Shared.with_mutex<CertifyProbeState, u64>(state, |mut s: CertifyProbeState| -> u64 { s.fired })
+    }
+
+    fn synced_proof_path() -> str {
+        std.sync.Shared.with_mutex<CertifyProbeState, str>(state, |mut s: CertifyProbeState| -> str {
+            s.synced_proof_path.clone()
+        })
+    }
+
+    fn proof_rename_count() -> u64 {
+        std.sync.Shared.with_mutex<CertifyProbeState, u64>(state, |mut s: CertifyProbeState| -> u64 { s.proof_rename_count })
+    }
+
+    fn proof_rename_from() -> str {
+        std.sync.Shared.with_mutex<CertifyProbeState, str>(state, |mut s: CertifyProbeState| -> str {
+            s.proof_rename_from.clone()
+        })
+    }
+
+    fn note_open(path: str, how: std.sys.OpenHow, raw: i32) {
+        std.sync.Shared.with_mutex<CertifyProbeState, ()>(state, |mut s: CertifyProbeState| {
+            if s.dir.len > 0 {
+                let prefix = std.path.join_in(std.path.host_flavor(), s.dir, ".std.proof.")
+                if path.starts_with(prefix) {
+                    s.proof_fd = raw
+                    s.proof_temp_path = path.clone()
+                }
+            }
+            if s.work.len > 0 && how is std.sys.OpenHow.ReadWriteNoFollow {
+                if path == "${s.work}/intern.pack" { s.intern_fd = raw }
+            }
+        })
+    }
+
+    fn note_sync(raw: i32, how: std.os.SyncMode) -> bool {
+        std.sync.Shared.with_mutex<CertifyProbeState, bool>(state, |mut s: CertifyProbeState| -> bool {
+            if s.mode is CertifyProbeMode.FailInternSync && s.seal_done
+                && how is std.os.SyncMode.Stable && s.intern_fd >= 0 && raw == s.intern_fd {
+                s.fired += 1u64
+                return true
+            }
+            false
+        })
+    }
+
+    fn note_sync_done(raw: i32, how: std.os.SyncMode) {
+        let proof_event: u8 = std.sync.Shared.with_mutex<CertifyProbeState, u8>(
+            state, |mut s: CertifyProbeState| -> u8 {
+                if s.proof_fd >= 0 && raw == s.proof_fd {
+                    if how is std.os.SyncMode.Stable {
+                        if s.proof_temp_path.len > 0 { s.synced_proof_path = s.proof_temp_path.clone() }
+                        return 1u8
+                    }
+                    return 2u8
+                }
+                0u8
+            })
+        if proof_event == 1u8 {
+            std.sync.Shared.with_mutex<Vec<str>, ()>(log, |mut v: Vec<str>| { v.push("sync_proof_stable") })
+        } else if proof_event == 2u8 {
+            std.sync.Shared.with_mutex<Vec<str>, ()>(log, |mut v: Vec<str>| { v.push("sync_proof_ordered") })
+        }
+    }
+
+    fn note_close(raw: i32) {
+        std.sync.Shared.with_mutex<CertifyProbeState, ()>(state, |mut s: CertifyProbeState| {
+            if s.proof_fd == raw { s.proof_fd = -1i32 }
+            if s.intern_fd == raw { s.intern_fd = -1i32 }
+        })
+    }
+
+    fn note_rename(from: str, to: str) {
+        let flavor: std.path.PathFlavor = std.path.host_flavor()
+        let kind: u8 = std.sync.Shared.with_mutex<CertifyProbeState, u8>(state, |mut s: CertifyProbeState| -> u8 {
+            if s.work.len > 0 && to == "${s.work}/HEAD" {
+                s.seal_done = true
+            }
+            if s.dir.len > 0 {
+                if to == "${s.dir}/std.proof" {
+                    s.proof_rename_count += 1u64
+                    s.proof_rename_from = from.clone()
+                    return 1u8
+                }
+                if std.path.is_under_in(flavor, to, s.dir) {
+                    return 2u8
+                }
+            }
+            0u8
+        })
+        if kind == 1u8 {
+            std.sync.Shared.with_mutex<Vec<str>, ()>(log, |mut v: Vec<str>| { v.push("rename_proof") })
+        } else if kind == 2u8 {
+            std.sync.Shared.with_mutex<Vec<str>, ()>(log, |mut v: Vec<str>| { v.push("rename_payload") })
+        }
+    }
+
+    fn note_sync_dir(dir: str) {
+        let is_dir: bool = std.sync.Shared.with_mutex<CertifyProbeState, bool>(state, |mut s: CertifyProbeState| -> bool {
+            s.dir.len > 0 && dir == s.dir
+        })
+        if is_dir {
+            std.sync.Shared.with_mutex<Vec<str>, ()>(log, |mut v: Vec<str>| { v.push("sync_dir") })
+        }
+    }
+
+    fn adjust_stat(path: str, st: std.sys.Stat) -> std.sys.Stat {
+        let spoof: u8 = std.sync.Shared.with_mutex<CertifyProbeState, u8>(state, |mut s: CertifyProbeState| -> u8 {
+            if s.seal_done && s.work.len > 0 && st.kind is std.sys.FileKind.File {
+                if s.mode is CertifyProbeMode.SpoofIntern
+                    && path == "${s.work}/intern.pack" {
+                    s.fired += 1u64
+                    return 1u8
+                }
+                if s.mode is CertifyProbeMode.SpoofMemoSize
+                    && path == "${s.work}/memo.pack" {
+                    s.fired += 1u64
+                    return 2u8
+                }
+            }
+            0u8
+        })
+        let out = st
+        if spoof == 1u8 { out.kind = std.sys.FileKind.Symlink }
+        if spoof == 2u8 { out.len = out.len + 1u64 }
+        out
+    }
+}
+
+priv layer CertifyProbeFs: std.sys.Fs needs { std.sys.Fs, CertifyProbe } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        CertifyProbe.adjust_stat(path.clone(), st)
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.rename(from, to)?
+        CertifyProbe.note_rename(from.clone(), to.clone())
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, how)?
+        let raw: i32 = fd.raw
+        CertifyProbe.note_open(path.clone(), how, raw)
+        move fd
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let raw: i32 = fd.raw
+        if CertifyProbe.note_sync(raw, how) { fail std.sys.io(std.sys.IoKind.Denied, "intern.pack") }
+        std.sys.Fs.sync(fd, how)?
+        CertifyProbe.note_sync_done(raw, how)
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw: i32 = fd.raw
+        CertifyProbe.note_close(raw)
+        std.sys.Fs.close(move fd)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let shown = path.display_safe()
+        let fd = std.sys.Fs.open_mode_os(path, how, mode)?
+        let raw: i32 = fd.raw
+        CertifyProbe.note_open(shown, how, raw)
+        move fd
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let from_shown = from.display_safe()
+        let to_shown = to.display_safe()
+        std.sys.Fs.rename_os(from, to)?
+        CertifyProbe.note_rename(from_shown, to_shown)
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let shown = dir.display_safe()
+        std.sys.Fs.sync_dir_os(dir)?
+        CertifyProbe.note_sync_dir(shown)
+    }
+    ..
+}
+
+test "certify syncs std.proof with Stable and flushes the proof directory before and after rename" {
+    provide { std.sim.SimDisk, CertifyProbeStore } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cache_root = "/cert-durable-cache"
+            let (key, req, source, _trait_lo) = certify_stage_seed(cache_root)?
+            std.sys.Fs.make_dir_all(source.dir)?
+            let work = "/cert-durable-work"
+            let owner = certify_stage_mount(work, cache_root, key)?
+            CertifyProbe.reset(source.dir.clone(), work.clone(), CertifyProbeMode.Trace)
+            provide { CertifyProbeFs } {
+                source.certify(move owner, req, work, 1u64)?
+            }
+            assert source.ready()
+            let events = CertifyProbe.trace()
+            let rename_at = std.u64.MAX
+            let pre_dir_at = std.u64.MAX
+            let sync_proof_stable_at = std.u64.MAX
+            let last_payload_rename_at = std.u64.MAX
+            let post_dir_at = std.u64.MAX
+            let stable_syncs = 0u64
+            let ordered_syncs = 0u64
+            for i in 0..events.len() {
+                let ev = events[i]
+                if ev == "rename_proof" {
+                    rename_at = i
+                } else if ev == "sync_dir" {
+                    if rename_at == std.u64.MAX { pre_dir_at = i } else { post_dir_at = i }
+                } else if ev == "sync_proof_stable" {
+                    stable_syncs += 1u64
+                    sync_proof_stable_at = i
+                } else if ev == "sync_proof_ordered" {
+                    ordered_syncs += 1u64
+                } else if ev == "rename_payload" {
+                    last_payload_rename_at = i
+                }
+            }
+            assert rename_at != std.u64.MAX
+            assert CertifyProbe.proof_rename_count() == 1u64
+            assert CertifyProbe.synced_proof_path() != ""
+            assert CertifyProbe.proof_rename_from() == CertifyProbe.synced_proof_path()
+            assert last_payload_rename_at != std.u64.MAX && last_payload_rename_at < pre_dir_at
+            assert pre_dir_at < rename_at
+            assert sync_proof_stable_at < rename_at
+            assert stable_syncs == 1u64
+            assert ordered_syncs == 0u64
+            assert post_dir_at != std.u64.MAX && post_dir_at > rename_at
+        }
+    }
+}
+
+test "certify rejects a regular file, symlink, or dangling symlink at the proof directory" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cache_root = "/cert-dir-cache"
+            let (key, req, source, _trait_lo) = certify_stage_seed(cache_root)?
+            std.sys.Fs.make_dir_all(source.dir)?
+
+            // 1. A regular file at s.dir fails the alias check before staging.
+            std.sys.Fs.remove_tree(source.dir)?
+            std.sys.Fs.write_atomic(source.dir, std.bytes.of_str("not-a-dir").view_of())?
+            let work_file = "/cert-dir-work-file"
+            let owner_file = certify_stage_mount(work_file, cache_root, key)?
+            let file_rejected = try {
+                source.certify(move owner_file, req, work_file, 1u64)?
+                false
+            } catch {
+                QueryFault.Invalid => true
+                _ => ?
+            }
+            assert file_rejected
+            assert std.sys.Fs.read(source.dir)? == std.bytes.of_str("not-a-dir")
+
+            // 2. A symlink to a distinct real directory passes the alias check but fails
+            //    std_require_dir, and the real target receives no proof files.
+            std.sys.Fs.remove_tree(source.dir)?
+            let real_dir = "/cert-dir-real"
+            std.sys.Fs.make_dir_all(real_dir)?
+            std.sys.Fs.symlink(real_dir, source.dir)?
+            let work_link = "/cert-dir-work-link"
+            let owner_link = certify_stage_mount(work_link, cache_root, key)?
+            let link_rejected = try {
+                source.certify(move owner_link, req, work_link, 1u64)?
+                false
+            } catch {
+                QueryFault.Cache(.Damaged) => true
+                _ => ?
+            }
+            assert link_rejected
+            assert !(std.sys.Fs.exists("$real_dir/std.proof")?)
+            assert !(std.sys.Fs.exists("$real_dir/memo.pack")?)
+            assert !(std.sys.Fs.exists("$real_dir/intern.pack")?)
+            assert std.sys.Fs.list(real_dir)?.len() == 0u64
+
+            // 3. A dangling symlink at s.dir fails closed as damaged.
+            std.sys.Fs.remove_tree(source.dir)?
+            std.sys.Fs.symlink("/cert-dir-dangling-target", source.dir)?
+            let work_dangle = "/cert-dir-work-dangle"
+            let owner_dangle = certify_stage_mount(work_dangle, cache_root, key)?
+            let dangle_rejected = try {
+                source.certify(move owner_dangle, req, work_dangle, 1u64)?
+                false
+            } catch {
+                QueryFault.Cache(.Damaged) => true
+                _ => ?
+            }
+            assert dangle_rejected
+            assert !(std.sys.Fs.exists("/cert-dir-dangling-target")?)
+        }
+    }
+}
+
+test "certify rejects a non-regular intern pack, a wrong-sized memo pack, and a failed intern sync" {
+    provide { std.sim.SimDisk, CertifyProbeStore } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cache_root = "/cert-pack-cache"
+            let (key, req, source, _trait_lo) = certify_stage_seed(cache_root)?
+            std.sys.Fs.make_dir_all(source.dir)?
+
+            // 1. Non-regular staged intern.pack is rejected as Damaged after the seal lands.
+            let work_intern = "/cert-pack-work-intern"
+            let owner_intern = certify_stage_mount(work_intern, cache_root, key)?
+            CertifyProbe.reset("", work_intern.clone(), CertifyProbeMode.SpoofIntern)
+            let intern_rejected = provide { CertifyProbeFs } {
+                try {
+                    source.certify(move owner_intern, req, work_intern, 1u64)?
+                    false
+                } catch {
+                    QueryFault.Cache(.Damaged) => true
+                    _ => ?
+                }
+            }
+            assert intern_rejected
+            assert !(std.sys.Fs.exists("${source.dir}/std.proof")?)
+            assert std.sys.Fs.list(source.dir)?.len() == 0u64
+            assert CertifyProbe.fired() == 1u64
+
+            // 2. Wrong-sized staged memo.pack is rejected as Damaged.
+            let work_memo = "/cert-pack-work-memo"
+            let owner_memo = certify_stage_mount(work_memo, cache_root, key)?
+            CertifyProbe.reset("", work_memo.clone(), CertifyProbeMode.SpoofMemoSize)
+            let memo_rejected = provide { CertifyProbeFs } {
+                try {
+                    source.certify(move owner_memo, req, work_memo, 1u64)?
+                    false
+                } catch {
+                    QueryFault.Cache(.Damaged) => true
+                    _ => ?
+                }
+            }
+            assert memo_rejected
+            assert !(std.sys.Fs.exists("${source.dir}/std.proof")?)
+            assert std.sys.Fs.list(source.dir)?.len() == 0u64
+            assert CertifyProbe.fired() == 1u64
+
+            // 3. A failed sync on the ReadWriteNoFollow intern.pack fd fails as Storage.
+            let work_sync = "/cert-pack-work-sync"
+            let owner_sync = certify_stage_mount(work_sync, cache_root, key)?
+            CertifyProbe.reset("", work_sync.clone(), CertifyProbeMode.FailInternSync)
+            let sync_rejected = provide { CertifyProbeFs } {
+                try {
+                    source.certify(move owner_sync, req, work_sync, 1u64)?
+                    false
+                } catch {
+                    QueryFault.Cache(.Storage) => true
+                    _ => ?
+                }
+            }
+            assert sync_rejected
+            assert !(std.sys.Fs.exists("${source.dir}/std.proof")?)
+            assert std.sys.Fs.list(source.dir)?.len() == 0u64
+            assert CertifyProbe.fired() == 1u64
+        }
+    }
+}
+
+test "directory alias check rejects trailing slash, dot, and symlink on host filesystem" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        if std.os.windows() { return }
+        let tmp = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
+        let root = std.os.temp_dir(if tmp.len != 0 { tmp } else { "/tmp" }, "b2_cert_alias")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let target = std.path.join(root, "published")
+        let distinct = std.path.join(root, "other")
+        let link = std.path.join(root, "work-link")
+        std.sys.Fs.make_dir_all(target)?
+        std.sys.Fs.make_dir_all(distinct)?
+        std.sys.Fs.symlink("published", link)?
+        assert !std_work_aliases_dir(distinct, target)
+        assert std_work_aliases_dir("$target/", target)
+        assert std_work_aliases_dir("$target/.", target)
+        assert std_work_aliases_dir(link, target)
+        assert std_work_aliases_dir("$link/", target)
+    }
+}
+
+test "std_require_dir rejects missing paths, regular files, and symlinks" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/req-dir/real")?
+            std.sys.Fs.write_atomic("/req-dir/file", std.bytes.of_str("x").view_of())?
+            std.sys.Fs.symlink("/req-dir/real", "/req-dir/link")?
+            std_require_dir("/req-dir/real")?
+            std_require_dir("/req-dir/real/")?
+            assert (try std_require_dir("/req-dir/absent")) is .Err(.Storage)
+            assert (try std_require_dir("/req-dir/file")) is .Err(.Damaged)
+            assert (try std_require_dir("/req-dir/link")) is .Err(.Damaged)
+            assert (try std_require_dir("/req-dir/link/")) is .Err(.Damaged)
+        }
+    }
+}
+
+test "StdSource.certify rejects mismatched runtime root ids before certifying" {
+    let faults = std.sim.SimFsFaults { eio_at: 0, space: 0 }
+    let sim_fs = std.sync.Shared.new_mutex<std.sim.SimFs>(std.sim.sim_fs(faults))
+    defer std.sync.Shared.release_mutex<std.sim.SimFs>(move sim_fs)
+    provide { CertAliasDisk(sim_fs) } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cache_root = "/cert-rt-cache"
+            let (key, base_req, _, _) = certify_stage_seed(cache_root)?
+            let probe = certify_stage_mount("/cert-rt-probe", cache_root, key)?
+            let rows = probe.admit_catalog()?
+            assert rows.len() > 0
+            let row0 = rows[0]
+            let row0_name = blood.declared_join(row0.name.ns, row0.name.label)
+            assert std_runtime_matches_rows([], rows.view_of())
+            let ok_rt = RuntimeRoot { name: row0_name.clone(), id: row0.id }
+            let ok_list: Vec<RuntimeRoot> = [ok_rt]
+            assert std_runtime_matches_rows(ok_list.view_of(), rows.view_of())
+
+            let bad_hi = blood_core.DefId { hi: K2_WRITER, lo: 1 }
+            let bad_zero = blood_core.DefId { hi: LIBRARY_WRITER, lo: 0 }
+            let bad_oob = blood_core.DefId { hi: LIBRARY_WRITER, lo: rows.len() + 1 }
+            let bad_roots: Vec<RuntimeRoot> = [
+                RuntimeRoot { name: "std.rt.wrong_name", id: row0.id },
+                RuntimeRoot { name: row0_name.clone(), id: bad_hi },
+                RuntimeRoot { name: row0_name.clone(), id: bad_zero },
+                RuntimeRoot { name: row0_name, id: bad_oob },
+            ]
+            for i in 0..bad_roots.len() {
+                let bad_rt: Vec<RuntimeRoot> = [bad_roots[i].clone()]
+                assert !std_runtime_matches_rows(bad_rt.view_of(), rows.view_of())
+                let bad_req = base_req.clone()
+                let tgt = CloseTarget { triple: "x86_64-unknown-linux-gnu", runtime: bad_rt }
+                bad_req.parameters.insert(close_target_key(), blood_core.packed(tgt))
+                let .Some(src) = StdSource.for_request(bad_req, cache_root) else {
+                    fail QueryFault.Invalid
+                }
+                std.sys.Fs.make_dir_all(src.dir)?
+                let work = "/cert-rt-work-$i"
+                let owner = certify_stage_mount(work, cache_root, key)?
+                let res = try src.certify(move owner, bad_req, work, 1)
+                assert res is .Err(.Invalid)
+                assert !src.ready()
+            }
+        }
+    }
+}
+
+test "detach_shared_pack maps concurrent disappearance and drift to Stale" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "k2-proof-drift")?
+        defer { std.os.remove_all(root) ?? () }
+        let src = "$root/src.pack"
+        let bytes = std.bytes.of_str("shared-pack-bytes")
+        std.sys.Fs.write_atomic(src, bytes.view_of())?
+        let ws = "$root/ws"
+        let dst = "$ws/intern.pack"
+        std.sys.Fs.make_dir_all(ws)?
+        if blood.store_v2.link_if_supported(src, dst)? {
+            let st = blood.store_v2.shared_linked_pack_stat(dst)? ?? fail NotFound {}
+            // Disappearance between lstat and open maps to `.Stale`, never `.Storage`.
+            let open_vanished = provide { DisappearOnOpenFs } {
+                (try detach_shared_pack(dst, st)) is .Err(.Stale)
+            }
+            assert open_vanished
+            // Disappearing or drifting before detach fails `.Stale`, never `.Ok(())`.
+            std.sys.Fs.remove(dst)?
+            assert (try detach_shared_pack(dst, st)) is .Err(.Stale)
+            std.sys.Fs.write_atomic(dst, bytes.view_of())?
+            assert (try detach_shared_pack(dst, st)) is .Err(.Stale)
+        }
+    }
+}
+
+test "detach_shared_pack maps copy_file_with source vanish to Stale" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "k2-proof-copy-vanish")?
+        defer { std.os.remove_all(root) ?? () }
+        let src = "$root/src.pack"
+        let bytes = std.bytes.of_str("shared-pack-bytes")
+        std.sys.Fs.write_atomic(src, bytes.view_of())?
+        if !(std.os.target() is .Windows) {
+            let pfd = std.os.open(src, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+            defer std.os.close_quiet(move pfd)
+            std.os.fchmod(pfd.borrow().raw_fd(), 0o644)?
+        }
+        let ws = "$root/ws"
+        let dst = "$ws/intern.pack"
+        std.sys.Fs.make_dir_all(ws)?
+        if blood.store_v2.link_if_supported(src, dst)? {
+            let st = blood.store_v2.shared_linked_pack_stat(dst)? ?? fail NotFound {}
+            let copy_vanished = provide { VanishOnCopyFs } {
+                (try detach_shared_pack(dst, st)) is .Err(.Stale)
+            }
+            assert copy_vanished
+            assert !(std.sys.Fs.exists(dst)?)
+        }
+    }
+}
+
+test "detach_shared_pack rejects a hard link added to the staged temp during compare as Stale" {
+    if std.os.target() is .Wasm { return }
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, LinkOnReadStore,
+    } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "k2-proof-link-midcmp")?
+        defer { std.os.remove_all(root) ?? () }
+        let src = "$root/src.pack"
+        let bytes = std.bytes.of_str("shared-pack-midcmp-bytes")
+        std.sys.Fs.write_atomic(src, bytes.view_of())?
+        if !(std.os.target() is .Windows) {
+            let pfd = std.os.open(src, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+            defer std.os.close_quiet(move pfd)
+            std.os.fchmod(pfd.borrow().raw_fd(), 0o644)?
+        }
+        let ws = "$root/ws"
+        let dst = "$ws/intern.pack"
+        std.sys.Fs.make_dir_all(ws)?
+        if blood.store_v2.link_if_supported(src, dst)? {
+            let st = blood.store_v2.shared_linked_pack_stat(dst)? ?? fail NotFound {}
+            let peer = "$root/midcmp-peer.pack"
+            LinkOnReadHook.arm(peer)
+            let stale = provide { LinkTempOnReadFs } {
+                (try detach_shared_pack(dst, st)) is .Err(.Stale)
+            }
+            assert stale
+            assert LinkOnReadHook.did_link()
+            // Original link stays intact and no stray temp file remains in `$ws`.
+            assert std.sys.stat_nlink(std.os.lstat(src)?) == 2
+            assert std.sys.Fs.list(ws)?.len() == 1
+        }
+    }
+}
+
+/// Zeroes directory `FileId`s returned by `stat_follow_os` to verify
+/// `std_work_aliases_dir` stays fail-closed when directory identity is absent.
+priv layer ZeroDirIdFs: std.sys.Fs needs { std.sys.Fs } {
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_follow_os(path)?
+        if st.kind is .Dir {
+            st.inode = 0
+            st.inode_hi = 0
+        }
+        st
+    }
+    ..
+}
+
+test "std_work_aliases_dir fails closed on missing FileId and normalizes verbatim prefixes" {
+    // Windows verbatim prefix normalization catches `\\?\` and `\\?\UNC\` spellings.
+    let win_os: u8 = 2
+    let posix_os: u8 = 0
+    assert std_alias_paths_equal_for(win_os, "\\\\?\\C:\\work\\std", "C:\\work\\std")
+    assert std_alias_paths_equal_for(win_os, "\\\\?\\UNC\\srv\\share\\std", "\\\\srv\\share\\std")
+    assert std_alias_paths_equal_for(win_os, "\\\\?\\uNc\\srv\\share\\std", "\\\\srv\\share\\std")
+    assert std_alias_paths_equal_for(posix_os, "/work/std", "/work/std")
+    assert !std_alias_paths_equal_for(posix_os, "\\\\?\\C:\\work\\std", "C:\\work\\std")
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/zdir-a")?
+        std.sys.Fs.make_dir_all("/zdir-b")?
+        assert !std_work_aliases_dir("/zdir-a", "/zdir-b")
+        provide { ZeroDirIdFs } {
+            // `StdSource.certify`'s guard stays strictly fail-closed without dir FileIds,
+            // even for distinct directories.
+            assert std_work_aliases_dir("/zdir-a", "/zdir-b")
+        }
+    }
+}
+
+
+test "rotating install_log rejects a planted spare symlink without touching external packs" {
+    if std.os.target() is .Wasm { return }
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "k2-spare-symlink")?
+        defer { std.os.remove_all(root) ?? () }
+        let std_root = "$root/std-root"
+        let app_store = "$root/app-store"
+        let cache_dir = "$root/cache"
+        let ext_dir = "$root/external"
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.make_dir_all("$ext_dir/std")?
+        let sentinel = std.bytes.of_str("external-sentinel-do-not-touch")
+        std.sys.Fs.write_atomic("$ext_dir/std/intern.pack", sentinel.view_of())?
+        std.sys.Fs.write_atomic("$ext_dir/std/memo.pack", sentinel.view_of())?
+
+        let key = blood_core.digest("b2.test.spare-symlink-install", b"v1")
+        let source = seed_target_build_proof_in(std_root, "$root/seed-store", key, CloseTarget { triple: "x86_64-unknown-linux-gnu" })?
+        let m1 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 1 }
+        let p1_c = member_product(m1, .Contract)
+        let cuts = blood.store_v2.Cuts {}
+        blood.store_v2.initialize(app_store, K2_WRITER, "main", mut cuts)?
+        let app_owner = blood.store_v2.recover_tip(app_store)?
+        let g = blood.store_v2.StdGenesis.open(std_root, key, LIBRARY_WRITER) ?? fail CacheFault.Missing
+        let .Ok(_) = app_owner.prepare_genesis(move g, [])? else { fail CacheFault.Invariant }
+        let req = proof_question()
+        req.upstream = .Some(key)
+        req.cache_dir = cache_dir.clone()
+        req.scope = .Roots([p1_c])
+        req.proofs = .Some(source.clone())
+        // First seeded install lands on `Main`.
+        let ev1 = run_query(move app_owner, SeedTargetStage {}, req.clone(), .WhenClean)?
+        assert ev1.reader.cache.stats.install_failures == 0
+        ev1.reader.close()
+
+        // Plant a symlink at `$cache_dir/spare -> $ext_dir` and trigger a rotating install
+        // (changing `scope` and `checkout` so `proof_parent_rewrite` targets `PackSlot.Spare`).
+        std.sys.Fs.symlink(ext_dir, "$cache_dir/spare")?
+        let owner2 = blood.store_v2.recover_tip(app_store)?
+        let m2 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 2 }
+        let req2 = QueryRequest {
+            checkout: .Some(blood_core.input_digest(b"co-rotate-spare")),
+            scope: .Roots([p1_c, member_product(m2, .Contract)]),
+            ..req.clone()
+        }
+        let ev2 = run_query(move owner2, SeedTargetStage {}, req2.clone(), .WhenClean)?
+        assert ev2.reader.cache.stats.install_failures > 0
+        assert ev2.reader.cache.stats.install_fault == .Some(.Storage)
+        ev2.reader.close()
+        // External directory and its sentinel packs must remain completely untouched.
+        assert std.sys.Fs.read("$ext_dir/std/intern.pack")? == sentinel
+        assert std.sys.Fs.read("$ext_dir/std/memo.pack")? == sentinel
+        assert !(std.sys.Fs.exists("$ext_dir/memo.tmp")?)
+
+        // Reverse-rotation regression (`Spare` -> `Main`): let a legitimate rotating install
+        // land in real `spare`, then replace `spare` with a symlink to `$ext_dir` holding
+        // sentinel `memo.pack`, `intern.pack`, and `base.ref`, and trigger a fresh unseeded
+        // base install back to `Main`. `remove_retired_slot` must skip the symlinked `spare`
+        // and leave all external sentinel files intact.
+        std.sys.Fs.remove("$cache_dir/spare")?
+        let owner3 = blood.store_v2.recover_tip(app_store)?
+        let ev3 = run_query(move owner3, SeedTargetStage {}, req2, .WhenClean)?
+        assert ev3.reader.cache.stats.install_failures == 0
+        let spare_slot = match ev3.reader.cache.image {
+            .Some(img) => img.slot
+            .None => fail CacheFault.Invariant
+        }
+        assert spare_slot == PackSlot.Spare
+        ev3.reader.close()
+
+        std.os.remove_all("$cache_dir/spare")?
+        std.sys.Fs.write_atomic("$ext_dir/memo.pack", sentinel.view_of())?
+        std.sys.Fs.write_atomic("$ext_dir/intern.pack", sentinel.view_of())?
+        std.sys.Fs.write_atomic("$ext_dir/base.ref", sentinel.view_of())?
+        std.sys.Fs.symlink(ext_dir, "$cache_dir/spare")?
+        let owner4 = blood.store_v2.recover_tip(app_store)?
+        let req4 = QueryRequest {
+            checkout: .Some(blood_core.input_digest(b"co-rotate-main")),
+            proofs: .None,
+            ..req
+        }
+        let ev4 = run_query(move owner4, SeedTargetStage {}, req4, .WhenClean)?
+        assert ev4.reader.cache.stats.install_failures == 0
+        assert ev4.reader.cache.stats.work.staged_segment_bytes > 0
+        let main_slot = match ev4.reader.cache.image {
+            .Some(img) => img.slot
+            .None => fail CacheFault.Invariant
+        }
+        assert main_slot == PackSlot.Main
+        ev4.reader.close()
+        assert std.sys.Fs.read("$ext_dir/memo.pack")? == sentinel
+        assert std.sys.Fs.read("$ext_dir/intern.pack")? == sentinel
+        assert std.sys.Fs.read("$ext_dir/base.ref")? == sentinel
+    }
+}
+
+test "std_dirs_alias_with handles Windows UNC paths and fails closed without FileId" {
+    let win_os: u8 = 2
+    let posix_os: u8 = 0
+    assert std_alias_paths_equal_for(win_os, "//server/share/std", "//SERVER/share/std")
+    assert std_alias_paths_equal_for(
+        win_os, "\\\\?\\UNC\\SERVER\\share\\std", "//server/share/std",
+    )
+    assert std_alias_paths_equal_for(
+        win_os, "//server/share/std", "\\\\?\\UNC\\SERVER\\share\\std",
+    )
+    assert !std_alias_paths_equal_for(win_os, "//server/share/std", "//server/other/std")
+    assert !std_alias_paths_equal_for(posix_os, "//server/share/std", "//SERVER/share/std")
+    // Single-slash virtual-FS paths stay POSIX on Windows until `Fs.resolve` anchors them.
+    assert !std_alias_paths_equal_for(win_os, "/work/std", "/WORK/std")
+    // Non-drive, incomplete, and dot/slash verbatim paths stay unstripped before normalization.
+    assert !std_alias_paths_equal_for(win_os, "\\\\?\\Volume{abc}\\std", "Volume{abc}\\std")
+    assert !std_alias_paths_equal_for(win_os, "\\\\?\\C:", "C:")
+    assert !std_alias_paths_equal_for(win_os, "\\\\?\\", ".")
+    assert !std_alias_paths_equal_for(win_os, "\\\\?\\UNC\\srv", "\\\\srv")
+    assert !std_alias_paths_equal_for(win_os, "\\\\?\\C:\\a/b", "C:\\a\\b")
+    assert !std_alias_paths_equal_for(win_os, "\\\\?\\C:\\a\\..\\b", "C:\\b")
+    assert !std_alias_paths_equal_for(win_os, "\\\\?\\C:\\a\\.\\b", "C:\\a\\b")
+
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        // Forward-slash UNC destination matches case-folded and verbatim UNC source spellings.
+        assert std_dirs_alias_with("\\\\?\\UNC\\SERVER\\share\\std", "//server/share/std", win_os)
+        // Distinct existing directories with missing FileIds fail closed without Fs.resolve.
+        std.sys.Fs.make_dir_all("/link-a")?
+        std.sys.Fs.make_dir_all("/link-b")?
+        provide { ZeroDirIdFs } {
+            assert std_dirs_alias_with("/link-a", "/link-b", win_os)
+        }
+    }
+}
+
+test "shared std proof packs fail closed without caller dir and ignore workspace std copies" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let key = blood_core.digest("blood.test.shared-std-fail-closed.v1", b"v1")
+            let target = CloseTarget { triple: "x86_64-unknown-linux-gnu" }
+            let source = seed_target_build_proof(key, target)?
+            let p = source.open()?.prefix
+            let orig_memo = std.sys.Fs.read("${source.dir}/memo.pack")?
+            let orig_ix = std.sys.Fs.read("${source.dir}/intern.pack")?
+
+            let store = "/fc-store"
+            let cache_dir = "/fc-cache"
+            std.sys.Fs.make_dir_all(cache_dir)?
+            let p1_c = member_product(blood_core.DefId { hi: LIBRARY_WRITER, lo: 1 }, .Contract)
+            let req = proof_question()
+            req.upstream = .Some(key)
+            req.cache_dir = cache_dir.clone()
+            req.scope = .Roots([p1_c])
+            req.proofs = .Some(source.clone())
+            let owner1 = seed_target_owner(store, key, K2_WRITER, "main")?
+            let ev1 = run_query(move owner1, SeedTargetStage {}, req.clone(), .WhenClean)?
+            assert ev1.result.issues.len() == 0 && ev1.result.stats.install_failures == 0
+            assert ev1.result.stats.std_prefix != 0
+            ev1.reader.close()
+
+            let seal = read_seal(cache_dir)?
+            assert seal.image.prefix == .Some(p)
+            assert !std.sys.Fs.exists("$cache_dir/std")?
+
+            // Even with a valid pair planted inside `$cache_dir/std`, missing or empty
+            // caller-supplied `std_proof_dir` must fail closed without reading `.blood/`.
+            std.sys.Fs.make_dir_all("$cache_dir/std")?
+            std.sys.Fs.write("$cache_dir/std/memo.pack", orig_memo)?
+            std.sys.Fs.write("$cache_dir/std/intern.pack", orig_ix)?
+            for absent in [Option<str>.None, Option<str>.Some("")] {
+                assert (try seal.open_packs(cache_dir, absent)) is .Err(.Stale)
+                assert (try seal.verify_packs(cache_dir, absent)) is .Err(.Stale)
+                let no_dir = QueryRequest {
+                    proofs: .None, std_proof_dir: absent.clone(), ..req.clone()
+                }
+                let miss = open_cache(seal.pin, no_dir)?
+                assert miss.parent is .None
+                miss.close()
+            }
+
+            // A planted `base.ref` inside a prefixed workspace is rejected as damaged.
+            std.sys.Fs.write("$cache_dir/base.ref", std.bytes.of_str(source.dir))?
+            assert (try seal.open_packs(cache_dir, .Some(source.dir.clone()))) is .Err(.Damaged)
+            std.sys.Fs.remove("$cache_dir/base.ref")?
+
+            // `request.proofs.dir` takes precedence over `request.std_proof_dir`.
+            let both = QueryRequest { std_proof_dir: .Some("/missing-std"), ..req.clone() }
+            let hit_both = open_cache(seal.pin, both)?
+            assert hit_both.parent == .Some(seal)
+            assert hit_both.std_proof_dir == .Some(source.dir.clone())
+
+            // `Cache.close` and `cache_unmap_idle` preserve `std_proof_dir` for lazy remaps.
+            cache_unmap_idle(mut hit_both)
+            assert hit_both.std_proof_dir == .Some(source.dir.clone())
+            hit_both.close()
+            assert hit_both.std_proof_dir == .Some(source.dir.clone())
+            let probe = blood_core.Probe { product: p1_c, domain: req.domains.contract }
+            assert read_memo(mut hit_both, probe)? is .Some(_)
+            assert retained_seal_of(hit_both, cache_dir, seal.pin.fence) == .Some(seal)
+
+            // `ResidentCache` reuse requires a matching non-empty `std_proof_dir`, even
+            // when a second directory holds byte-identical proof packs.
+            let res_in = ResidentCache {
+                store_dir: store.clone(), cache_dir: cache_dir.clone(),
+                index: .BranchGreen, seal, cache: move hit_both,
+            }
+            let reused = false
+            let same_req = QueryRequest {
+                proofs: .None, std_proof_dir: .Some(source.dir.clone()), ..req.clone()
+            }
+            let res_hit = open_or_reuse_cache(
+                seal.pin, same_req, .Some(move res_in), mut reused,
+            )?
+            assert reused && res_hit.std_proof_dir == .Some(source.dir.clone())
+            let alt_dir = "/fc-alt"
+            std.sys.Fs.make_dir_all(alt_dir)?
+            std.sys.Fs.write("$alt_dir/memo.pack", orig_memo)?
+            std.sys.Fs.write("$alt_dir/intern.pack", orig_ix)?
+            let res_in2 = ResidentCache {
+                store_dir: store.clone(), cache_dir: cache_dir.clone(),
+                index: .BranchGreen, seal, cache: move res_hit,
+            }
+            let reused2 = false
+            let alt_req = QueryRequest {
+                proofs: .None, std_proof_dir: .Some(alt_dir.clone()), ..req.clone()
+            }
+            let res_miss = open_or_reuse_cache(
+                seal.pin, alt_req, .Some(move res_in2), mut reused2,
+            )?
+            assert !reused2 && res_miss.parent == .Some(seal)
+            assert res_miss.std_proof_dir == .Some(alt_dir)
+            res_miss.close()
+
+            // `OrdinalInterner.staged` fails closed before writing when `std_proof_dir` is
+            // absent, and rejects unflushed prefixed writes with `tail: .None`.
+            let stage_dir = "/fc-stage"
+            std.sys.Fs.make_dir_all(stage_dir)?
+            let ix = open_ordinals(
+                stage_dir, .Some(.Main), p.intern_len, p.intern_digest,
+                .Some(p), .Some(source.dir.clone()),
+            )?
+            let _ = ix.intern(.Member(blood_core.DefId { hi: K2_WRITER, lo: 77 }))?
+            assert (try ix.staged(stage_dir, .Some(.Main), .Some(p), .None)) is .Err(.Stale)
+            assert (try ix.staged(stage_dir, .Some(.Main), .Some(p), .Some(""))) is .Err(.Stale)
+            assert !std.sys.Fs.exists("$stage_dir/intern.a")?
+            let bad_tail = try ix.staged(stage_dir, .None, .Some(p), .Some(source.dir.clone()))
+            assert bad_tail is .Err(.Invariant)
+            ix.close()
+
+            // A mismatched `std_proof_dir` starts a fresh unprefixed base without touching
+            // either the mismatched directory or the real toolchain proof directory.
+            let wrong_dir = "/fc-wrong"
+            std.sys.Fs.make_dir_all(wrong_dir)?
+            let bad_memo = orig_memo.clone()
+            bad_memo[p.memo_root.at] = bad_memo[p.memo_root.at] ^ 1u8
+            std.sys.Fs.write("$wrong_dir/memo.pack", bad_memo)?
+            std.sys.Fs.write("$wrong_dir/intern.pack", orig_ix)?
+            let wrong_req = QueryRequest {
+                proofs: .None, std_proof_dir: .Some(wrong_dir.clone()), ..req
+            }
+            let owner2 = blood.store_v2.recover_tip(store)?
+            let ev2 = run_query(move owner2, SeedTargetStage {}, wrong_req, .WhenClean)?
+            assert ev2.result.issues.len() == 0 && ev2.result.stats.install_failures == 0
+            ev2.reader.close()
+            let rebuilt = read_seal(cache_dir)?
+            assert rebuilt.image.prefix is .None
+            assert std.sys.Fs.read("$wrong_dir/memo.pack")? == bad_memo
+            assert std.sys.Fs.read("$wrong_dir/intern.pack")? == orig_ix
+            assert std.sys.Fs.read("${source.dir}/memo.pack")? == orig_memo
+            assert std.sys.Fs.read("${source.dir}/intern.pack")? == orig_ix
+        }
+    }
+}
+
+test "shared std proof packs recover cold on mid-pack damage without unlinking toolchain files" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let key = blood_core.digest("blood.test.shared-std-midpack.v1", b"v1")
+            let target = CloseTarget { triple: "x86_64-unknown-linux-gnu" }
+            let source = seed_target_build_proof(key, target)?
+            let p = source.open()?.prefix
+            let orig_memo = std.sys.Fs.read("${source.dir}/memo.pack")?
+            let orig_ix = std.sys.Fs.read("${source.dir}/intern.pack")?
+            let root_at = p.memo_root.at
+            assert root_at > 8u64
+            let corrupt = orig_memo.clone()
+            for i in 1u64..(root_at - 1u64) { corrupt[i] = 0u8 }
+            assert corrupt.len() == orig_memo.len() && corrupt != orig_memo
+
+            let store = "/mp-store"
+            let cache_dir = "/mp-cache"
+            std.sys.Fs.make_dir_all(cache_dir)?
+            let p1_c = member_product(blood_core.DefId { hi: LIBRARY_WRITER, lo: 1 }, .Contract)
+            let p2_i = member_product(blood_core.DefId { hi: LIBRARY_WRITER, lo: 2 }, .Instance)
+            let req = proof_question()
+            req.upstream = .Some(key)
+            req.cache_dir = cache_dir.clone()
+            req.scope = .Roots([p1_c])
+            req.sync = .LocalDev
+            req.proofs = .Some(source.clone())
+            let owner1 = seed_target_owner(store, key, K2_WRITER, "main")?
+            let ev1 = run_query(move owner1, SeedTargetStage {}, req.clone(), .WhenClean)?
+            assert ev1.result.stats.std_prefix != 0 && ev1.result.stats.install_failures == 0
+            ev1.reader.close()
+            let first = read_seal(cache_dir)?
+            assert first.image.slot is .Main && first.image.prefix is .Some(_)
+
+            // Zero mid-pack bytes in the shared toolchain pack while keeping `memo_root` valid.
+            std.sys.Fs.write_atomic("${source.dir}/memo.pack", corrupt.view_of())?
+            p.check(source.dir)?
+            let req2 = QueryRequest { scope: .Roots([p1_c, p2_i]), ..req.clone() }
+            let ro_owner = blood.store_v2.recover_tip(store)?
+            let ev_ro = run_query(move ro_owner, SeedTargetStage {}, req2.clone(), .ReadOnly)?
+            assert ev_ro.result.issues.len() == 0
+            let k1 = output_key(p1_c, .Signature)
+            assert resident_facet(ev_ro.reader.wave, k1) == .Some([99u8])
+            ev_ro.reader.close()
+            assert std.sys.Fs.read("${source.dir}/memo.pack")? == corrupt
+
+            // `.WhenClean` falls back to a standalone unprefixed base and never unlinks or
+            // alters the shared toolchain proof files.
+            let fix_owner = blood.store_v2.recover_tip(store)?
+            let ev_fix = run_query(move fix_owner, SeedTargetStage {}, req2.clone(), .WhenClean)?
+            assert ev_fix.result.issues.len() == 0 && ev_fix.result.stats.install_failures == 0
+            ev_fix.reader.close()
+            let repaired = read_seal(cache_dir)?
+            assert repaired.image.slot is .Spare && repaired.image.prefix is .None
+            assert !std.sys.Fs.exists("$cache_dir/std")?
+            assert !std.sys.Fs.exists("$cache_dir/spare/std")?
+            assert std.sys.Fs.read("${source.dir}/memo.pack")? == corrupt
+            assert std.sys.Fs.read("${source.dir}/intern.pack")? == orig_ix
+
+            let warm_owner = blood.store_v2.recover_tip(store)?
+            let warm_req = QueryRequest { proofs: .None, std_proof_dir: .None, ..req2 }
+            let ev_warm = run_query(move warm_owner, SeedTargetStage {}, warm_req, .WhenClean)?
+            assert ev_warm.result.issues.len() == 0 && ev_warm.result.stats.producers == 0
+            open_for_close(mut ev_warm.reader.cache, mut ev_warm.reader.wave, k1)?
+            assert resident_facet(ev_warm.reader.wave, k1) == .Some([99u8])
+            ev_warm.reader.close()
+
+            // `discard_damaged_seal` also leaves the shared toolchain directory intact.
+            let d_dir = "/mp-discard"
+            std.sys.Fs.make_dir_all(d_dir)?
+            std.sys.Fs.write("$d_dir/HEAD", seal_bytes(first, .BranchGreen, .None))?
+            discard_damaged_seal(d_dir, .BranchGreen, .Some(first))
+            assert (try read_seal(d_dir)) is .Err(.Missing)
+            assert std.sys.Fs.read("${source.dir}/memo.pack")? == corrupt
+            assert std.sys.Fs.read("${source.dir}/intern.pack")? == orig_ix
+        }
+    }
+}
+
+test "shared std proof packs stay readable from read-only store and across replacement" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "k2-shared-std-ro")?
+        defer { std.os.remove_all(root) ?? () }
+        let std_root = "$root/std-v1"
+        let store = "$root/app-store"
+        let cache_dir = "$root/cache"
+        std.sys.Fs.make_dir_all(cache_dir)?
+        let key = blood_core.digest("blood.test.shared-std-ro.v1", b"v1")
+        let target = CloseTarget { triple: "x86_64-unknown-linux-gnu" }
+        let source = seed_target_build_proof_in(std_root, "$root/seed", key, target)?
+        let src_memo = "${source.dir}/memo.pack"
+        let src_ix = "${source.dir}/intern.pack"
+        let orig_memo = std.sys.Fs.read(src_memo)?
+        let orig_ix = std.sys.Fs.read(src_ix)?
+        if !(std.os.target() is .Windows) {
+            for path in [src_memo.clone(), src_ix.clone()] {
+                let fd = std.os.open(path, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+                defer std.os.close_quiet(move fd)
+                std.os.fchmod(fd.borrow().raw_fd(), 0o444)?
+            }
+            let dfd = std.os.open(source.dir, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+            defer std.os.close_quiet(move dfd)
+            std.os.fchmod(dfd.borrow().raw_fd(), 0o555)?
+        }
+        defer {
+            if !(std.os.target() is .Windows) {
+                if (try std.os.open(source.dir, std.os.O_RDONLY | std.os.o_nofollow(), 0))
+                    is .Ok(dfd)
+                {
+                    let _ = try std.os.fchmod(dfd.borrow().raw_fd(), 0o755)
+                    std.os.close_quiet(move dfd)
+                }
+            }
+        }
+
+        let m1 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 1 }
+        let p1_c = member_product(m1, .Contract)
+        let req = proof_question()
+        req.upstream = .Some(key)
+        req.cache_dir = cache_dir.clone()
+        req.scope = .Roots([p1_c])
+        req.proofs = .Some(source.clone())
+        let cuts = blood.store_v2.Cuts {}
+        blood.store_v2.initialize(store, K2_WRITER, "main", mut cuts)?
+        let owner = blood.store_v2.recover_tip(store)?
+        let g = blood.store_v2.StdGenesis.open(std_root, key, LIBRARY_WRITER)
+            ?? fail CacheFault.Missing
+        let .Ok(_) = owner.prepare_genesis(move g, [])? else { fail CacheFault.Invariant }
+        let ev = run_query(move owner, SeedTargetStage {}, req.clone(), .WhenClean)?
+        assert ev.result.issues.len() == 0 && ev.result.stats.install_failures == 0
+        assert ev.result.stats.std_prefix != 0
+        ev.reader.close()
+
+        // Zero workspace copies, symlinks, or hard links to the shared toolchain packs.
+        assert !std.sys.Fs.exists("$cache_dir/std")?
+        assert !std.sys.Fs.exists("${source.dir}/proof.lock")?
+        assert std.sys.Fs.lstat(src_memo)?.nlink <= 1
+        assert std.sys.Fs.lstat(src_ix)?.nlink <= 1
+        for entry in std.sys.Fs.list(cache_dir)? {
+            assert !(std.sys.Fs.lstat("$cache_dir/${entry.name}")?.kind is .Symlink)
+        }
+
+        // Open a mapped reader, then stage a side-by-side slot (as versioned updates do on
+        // all platforms) and, on POSIX, atomically replace the mapped files in place.
+        let seal = read_seal(cache_dir)?
+        let warm_req = QueryRequest {
+            proofs: .None, std_proof_dir: .Some(source.dir.clone()), ..req.clone()
+        }
+        let held = open_cache(seal.pin, warm_req)?
+        defer held.close()
+        load_directory(mut held)?
+        assert pack_map_is_mapped(held.maps.base) && pack_map_is_mapped(held.ordinals.base_map)
+
+        let v2_dir = "$root/std-v2"
+        std.sys.Fs.make_dir_all(v2_dir)?
+        std.sys.Fs.write_atomic("$v2_dir/memo.pack", [1u8, 2u8, 3u8])?
+        std.sys.Fs.write_atomic("$v2_dir/intern.pack", [4u8, 5u8, 6u8])?
+        let v2_req = QueryRequest { proofs: .None, std_proof_dir: .Some(v2_dir), ..req }
+        let v2_open = open_cache(seal.pin, v2_req)?
+        assert v2_open.parent is .None
+        v2_open.close()
+
+        if !(std.os.target() is .Windows) {
+            let dfd = std.os.open(source.dir, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+            defer std.os.close_quiet(move dfd)
+            std.os.fchmod(dfd.borrow().raw_fd(), 0o755)?
+            std.sys.Fs.write_atomic(src_memo, [9u8, 8u8, 7u8])?
+            std.sys.Fs.write_atomic(src_ix, [6u8, 5u8, 4u8])?
+            let after_open = open_cache(seal.pin, warm_req)?
+            assert after_open.parent is .None
+            after_open.close()
+        } else {
+            assert std.sys.Fs.read(src_memo)? == orig_memo
+            assert std.sys.Fs.read(src_ix)? == orig_ix
+        }
+
+        let probe = blood_core.Probe { product: p1_c, domain: warm_req.domains.contract }
+        let memo = read_memo(mut held, probe)? ?? fail NotFound {}
+        assert memo.outputs.len() != 0
+        let sig_key = output_key(p1_c, .Signature)
+        let sig_out = read_blob(mut held, sig_key, memo.outputs[0].blob)?
+        assert sig_out.answer == .Ready([99u8])
+        assert held.ordinals.resolve(1)? == .Some(.Member(m1))
+    }
+}
+
+priv fn proof_lock_is_busy(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    match (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) {
+        .Ok(_) => {
+            let _ = try std.sys.Fs.lock(fd, .Unlock)
+            false
+        }
+        .Err(std.sys.IoError { kind, .. }) if kind is .WouldBlock => true
+        .Err(err) => fail err
+    }
+}
+
+test "StdSource.for_prefix and in_root share the std_key projection across roots" {
+    let base = proof_question()
+    base.upstream = .Some(blood_core.digest("blood.test.for-prefix.v1", b"v1"))
+    base.scope = .Roots([])
+    let seed = StdSource.for_request(base, "/sysroot") ?? fail NotFound {}
+    let user_seed = StdSource.for_request(base, "/user") ?? fail NotFound {}
+
+    // `for_prefix` matches `for_request` while skipping seeding-only guards.
+    let warm = base.clone()
+    warm.scope = .Default(["std"])
+    warm.copy_answers = true
+    warm.collect_dependencies = true
+    let dev = CloseTarget { triple: "x86_64-unknown-linux-gnu", dev_image: true }
+    warm.parameters.insert(close_target_key(), blood_core.packed(dev))
+    let member_param = blood_core.InputKey {
+        kind: .Parameter, subject: .Member(blood_core.DefId { hi: 9, lo: 1 }),
+    }
+    warm.parameters.insert(member_param, [7u8])
+    assert StdSource.for_request(warm, "/sysroot") is .None
+    let pref = StdSource.for_prefix(warm, "/sysroot") ?? fail NotFound {}
+    assert pref.dir == seed.dir && pref.key == seed.key
+
+    // `in_root` re-roots without re-hashing and resets `genesis_dir` and `used`.
+    pref.genesis_dir = "/sysroot/gen"
+    let _ = pref.used.insert(3u64)
+    let rerooted = pref.in_root("/user")
+    assert rerooted.dir == user_seed.dir && rerooted.key == seed.key
+    assert rerooted.genesis_dir == "" && rerooted.used.len() == 0
+
+    // Core key guards still apply.
+    assert StdSource.for_prefix(QueryRequest { mode: .Cold, ..warm.clone() }, "/sysroot") is .None
+    assert StdSource.for_prefix(QueryRequest { upstream: .None, ..warm.clone() }, "/sysroot")
+        is .None
+    assert StdSource.for_prefix(QueryRequest { durable: [], ..warm.clone() }, "/sysroot") is .None
+    let bad_target = warm.clone()
+    bad_target.parameters.insert(close_target_key(), [0xffu8])
+    assert StdSource.for_prefix(bad_target, "/sysroot") is .None
+}
+
+test "shared std proof lease holds proof.lock while active and keeps base maps across install_log" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "k2-shared-std-lease")?
+        defer { std.os.remove_all(root) ?? () }
+        let std_root = "$root/std-v1"
+        let store = "$root/app-store"
+        let cache_dir = "$root/cache"
+        std.sys.Fs.make_dir_all(cache_dir)?
+        let key = blood_core.digest("blood.test.shared-std-lease.v1", b"v1")
+        let target = CloseTarget { triple: "x86_64-unknown-linux-gnu" }
+        let source = seed_target_build_proof_in(std_root, "$root/seed", key, target)?
+        let lock_path = "${source.dir}/proof.lock"
+        let src_memo = "${source.dir}/memo.pack"
+        let src_ix = "${source.dir}/intern.pack"
+        {
+            let created = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow)?
+            std.sys.close_quiet(move created)
+        }
+
+        let m1 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 1 }
+        let m2 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 2 }
+        let m3 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 3 }
+        let p1_c = member_product(m1, .Contract)
+        let p2_u = member_product(m2, .Unit)
+        let p3_u = member_product(m3, .Unit)
+        let req = proof_question()
+        req.upstream = .Some(key)
+        req.cache_dir = cache_dir.clone()
+        req.scope = .Roots([p1_c])
+        req.proofs = .Some(source.clone())
+
+        // 1. Seeded `run_query` + `install_log` holds a shared lease and keeps base maps open.
+        let cuts = blood.store_v2.Cuts {}
+        blood.store_v2.initialize(store, K2_WRITER, "main", mut cuts)?
+        let owner = blood.store_v2.recover_tip(store)?
+        let g = blood.store_v2.StdGenesis.open(std_root, key, LIBRARY_WRITER)
+            ?? fail CacheFault.Missing
+        let .Ok(_) = owner.prepare_genesis(move g, [])? else { fail CacheFault.Invariant }
+        let ev = run_query(move owner, SeedTargetStage {}, req.clone(), .WhenClean)?
+        assert ev.result.issues.len() == 0 && ev.result.stats.install_failures == 0
+        assert ev.result.stats.std_prefix != 0
+        assert proof_lock_is_busy(lock_path)?
+        assert pack_map_is_mapped(ev.reader.cache.maps.base)
+        assert pack_map_is_mapped(ev.reader.cache.ordinals.base_map)
+
+        // 2. Idle `ResidentCache` releases the lease; `open_or_reuse_cache` re-acquires it and
+        //    `cache_unmap_idle` preserves it while the cache remains active.
+        let (res_owner_slot, res_cache_slot) = pinned_query_into_resident(move ev.reader)
+        let .Some(res_owner) = move res_owner_slot else { fail CacheFault.Invariant }
+        let .Some(res_cache) = move res_cache_slot else { fail CacheFault.Invariant }
+        assert !proof_lock_is_busy(lock_path)?
+
+        let seal = read_seal(cache_dir)?
+        let warm_req = QueryRequest {
+            proofs: .None, std_proof_dir: .Some(source.dir.clone()), ..req.clone()
+        }
+        let reused = false
+        let rc = open_or_reuse_cache(seal.pin, warm_req, .Some(move res_cache), mut reused)?
+        assert reused && proof_lock_is_busy(lock_path)?
+        assert !pack_map_is_open(rc.maps.base)
+        let probe1 = blood_core.Probe { product: p1_c, domain: warm_req.domains.contract }
+        assert read_memo(mut rc, probe1)? is .Some(_)
+        cache_unmap_idle(mut rc)
+        assert proof_lock_is_busy(lock_path)?
+        rc.close()
+        assert !proof_lock_is_busy(lock_path)?
+
+        // 3. Multiple concurrent readers share `proof.lock` until the last one closes.
+        let c1 = open_cache(seal.pin, warm_req)?
+        let c2 = open_cache(seal.pin, warm_req)?
+        assert c1.parent is .Some(_) && c2.parent is .Some(_)
+        assert proof_lock_is_busy(lock_path)?
+        c1.close()
+        assert proof_lock_is_busy(lock_path)?
+        c2.close()
+        assert !proof_lock_is_busy(lock_path)?
+
+        // 4. An exclusive holder (pruner or certifier) makes `open_cache`, `open_or_reuse_cache`,
+        //    and `seed_std` fail closed without blocking.
+        let idle_c = open_cache(seal.pin, warm_req)?
+        assert idle_c.parent is .Some(_)
+        cache_unmap_idle(mut idle_c)
+        std_proof_lease_release(mut idle_c.std_proof_lease)
+        let idle_res = ResidentCache {
+            store_dir: store.clone(), cache_dir: cache_dir.clone(),
+            index: .BranchGreen, seal, cache: move idle_c,
+        }
+        {
+            let excl = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow)?
+            defer std.sys.close_quiet(move excl)
+            std.sys.Fs.lock(excl, .ExclusiveNonBlocking)?
+            let busy_open = open_cache(seal.pin, warm_req)?
+            assert busy_open.parent is .None
+            busy_open.close()
+            let busy_reused = false
+            let busy_rc = open_or_reuse_cache(
+                seal.pin, warm_req, .Some(move idle_res), mut busy_reused,
+            )?
+            assert !busy_reused && busy_rc.parent is .None
+            busy_rc.close()
+            let fresh_c = engine_fresh(seal.pin, req)
+            let probe_owner = res_owner.clone()
+            assert seed_std(mut fresh_c, mut probe_owner, req) is .None
+            fresh_c.close()
+            let _ = try std.sys.Fs.lock(excl, .Unlock)
+        }
+
+        // 5. A symlinked `proof.lock` is rejected without following it.
+        if !(std.os.target() is .Windows) {
+            let link_target = "$root/other.lock"
+            std.sys.Fs.write_atomic(link_target, [])?
+            std.sys.Fs.remove(lock_path)?
+            std.sys.Fs.symlink(link_target, lock_path)?
+            let sym_open = open_cache(seal.pin, warm_req)?
+            assert sym_open.parent is .None
+            sym_open.close()
+            std.sys.Fs.remove(lock_path)?
+            let recreated = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow)?
+            std.sys.close_quiet(move recreated)
+        }
+
+        // 6. A non-base prefixed `install_log` keeps `maps.base`, `ordinals.base_map`, and the
+        //    shared lease open for post-wave reads (including across POSIX atomic replacement).
+        let append_req = QueryRequest { scope: .Roots([p1_c, p2_u]), ..warm_req.clone() }
+        let ev2 = run_query(move res_owner, SeedTargetStage {}, append_req, .WhenClean)?
+        defer ev2.reader.close()
+        assert ev2.result.issues.len() == 0 && ev2.result.stats.install_failures == 0
+        assert ev2.result.stats.work.staged_segment_bytes > 0
+        assert ev2.result.stats.work.staged_rebases == 0
+        let seal2 = read_seal(cache_dir)?
+        assert seal2.image.prefix is .Some(_)
+        assert proof_lock_is_busy(lock_path)?
+        assert pack_map_is_mapped(ev2.reader.cache.maps.base)
+        assert pack_map_is_mapped(ev2.reader.cache.ordinals.base_map)
+        if !(std.os.target() is .Windows) {
+            std.sys.Fs.write_atomic(src_memo, [9u8, 8u8, 7u8])?
+            std.sys.Fs.write_atomic(src_ix, [6u8, 5u8, 4u8])?
+        }
+        let probe3 = blood_core.Probe { product: p3_u, domain: warm_req.domains.at(.Unit) }
+        let memo3 = read_memo(mut ev2.reader.cache, probe3)? ?? fail NotFound {}
+        assert memo3.outputs.len() != 0
+        let out3 = read_blob(
+            mut ev2.reader.cache, output_key(p3_u, .DevInput), memo3.outputs[0].blob,
+        )?
+        assert out3.answer == .Ready([11u8])
+        assert ev2.reader.cache.ordinals.resolve(1)? == .Some(.Member(m1))
+        ev2.reader.close()
+        assert !proof_lock_is_busy(lock_path)?
+    }
+}
+
+@derive(Copy)
+priv enum ProofLockStatFault { MissingId, MismatchPath }
+
+priv layer ProofLockStatFs(
+    target: str,
+    fault: ProofLockStatFault,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        if path != target { return st }
+        match fault {
+            .MissingId => std.sys.Stat { inode: 0u64, inode_hi: 0u64, ..st }
+            .MismatchPath => {
+                let next = if st.inode == 1u64 { 2u64 } else { st.inode ^ 1u64 }
+                std.sys.Stat { inode: next, ..st }
+            }
+        }
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_fd(fd)?
+        match fault {
+            .MissingId => std.sys.Stat { inode: 0u64, inode_hi: 0u64, ..st }
+            .MismatchPath => st
+        }
+    }
+    ..
+}
+
+test "std proof lease rejects absent or changed FileId and cleanup keeps aliased std_proof_dir" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "k2-shared-std-guards")?
+        defer { std.os.remove_all(root) ?? () }
+        let std_root = "$root/std-v1"
+        let store = "$root/app-store"
+        let cache_dir = "$root/cache"
+        let local_std = "$cache_dir/std"
+        let spare_std = "$cache_dir/spare/std"
+        std.sys.Fs.make_dir_all(local_std)?
+        let key = blood_core.digest("blood.test.shared-std-guards.v1", b"v1")
+        let target = CloseTarget { triple: "x86_64-unknown-linux-gnu" }
+        let source = seed_target_build_proof_in(std_root, "$root/seed", key, target)?
+        let lock_path = "${source.dir}/proof.lock"
+        {
+            let created = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow)?
+            std.sys.close_quiet(move created)
+        }
+
+        // Post-lock `FileId` check fails closed on `(.None, .None)` and on a replaced inode,
+        // releasing the shared lock before returning `CacheFault.Stale`.
+        let no_id_res = provide { ProofLockStatFs(lock_path.clone(), .MissingId) } {
+            try std_proof_lease_acquire(.Some(source.dir.clone()))
+        }
+        assert no_id_res is .Err(.Stale) && !proof_lock_is_busy(lock_path)?
+        let swap_res = provide { ProofLockStatFs(lock_path.clone(), .MismatchPath) } {
+            try std_proof_lease_acquire(.Some(source.dir.clone()))
+        }
+        assert swap_res is .Err(.Stale) && !proof_lock_is_busy(lock_path)?
+
+        // Copy the certified proof into `$cache_dir/std` to verify cleanup never unlinks it.
+        for entry in std.sys.Fs.list(source.dir)? {
+            let raw = std.sys.Fs.read("${source.dir}/${entry.name}")?
+            std.sys.Fs.write("$local_std/${entry.name}", raw)?
+        }
+        let orig_memo = std.sys.Fs.read("$local_std/memo.pack")?
+        let orig_ix = std.sys.Fs.read("$local_std/intern.pack")?
+        let local_src = StdSource { dir: local_std.clone(), ..source.clone() }
+        let p1_c = member_product(blood_core.DefId { hi: LIBRARY_WRITER, lo: 1 }, .Contract)
+        let p2_c = member_product(blood_core.DefId { hi: LIBRARY_WRITER, lo: 2 }, .Contract)
+        let req1 = proof_question()
+        req1.upstream = .Some(key)
+        req1.cache_dir = cache_dir.clone()
+        req1.scope = .Roots([p1_c])
+        req1.proofs = .Some(local_src)
+
+        // 1. Seeded install into `.Main` preserves `$cache_dir/std`.
+        let cuts = blood.store_v2.Cuts {}
+        blood.store_v2.initialize(store, K2_WRITER, "main", mut cuts)?
+        let o1 = blood.store_v2.recover_tip(store)?
+        let g = blood.store_v2.StdGenesis.open(std_root, key, LIBRARY_WRITER)
+            ?? fail CacheFault.Missing
+        let .Ok(_) = o1.prepare_genesis(move g, [])? else { fail CacheFault.Invariant }
+        let ev1 = run_query(move o1, SeedTargetStage {}, req1.clone(), .WhenClean)?
+        assert ev1.result.stats.install_failures == 0
+        ev1.reader.close()
+        let s1 = read_seal(cache_dir)?
+        assert s1.image.slot is .Main && s1.image.prefix is .Some(_)
+        assert std.sys.Fs.read("$local_std/memo.pack")? == orig_memo
+        assert std.sys.Fs.read("$local_std/intern.pack")? == orig_ix
+
+        // 2. Rotating non-`.Base` `proof_parent_rewrite` (`.Main -> .Spare`, `was_seeded = false`)
+        //    preserves `$old_dir/std` (`$cache_dir/std`).
+        let req2 = QueryRequest {
+            checkout: .Some(blood_core.input_digest(b"co-alias-spare")),
+            scope: .Roots([p1_c, p2_c]),
+            ..req1.clone()
+        }
+        let ev2 = run_query(
+            move blood.store_v2.recover_tip(store)?, SeedTargetStage {}, req2, .WhenClean,
+        )?
+        assert ev2.result.stats.install_failures == 0 && ev2.result.stats.std_prefix == 0
+        ev2.reader.close()
+        let s2 = read_seal(cache_dir)?
+        assert s2.image.slot is .Spare && s2.image.prefix is .Some(_)
+        assert std.sys.Fs.read("$local_std/memo.pack")? == orig_memo
+        assert std.sys.Fs.read("$local_std/intern.pack")? == orig_ix
+
+        // 3. `.Base` rebase (`.Spare -> .Main`) with a trailing-slash `std_proof_dir` alias
+        //    preserves `$cache_dir/std` even after `cache.std_proof_dir` is cleared.
+        let req3 = QueryRequest {
+            checkout: .Some(blood_core.input_digest(b"co-alias-base-main")),
+            proofs: .None,
+            std_proof_dir: .Some("$local_std/"),
+            ..req1.clone()
+        }
+        req3.domains.contract = blood_core.DomainDigest {
+            policy: blood_core.input_digest(b"shared-std-guards-d3"), ..req3.domains.contract
+        }
+        let ev3 = run_query(
+            move blood.store_v2.recover_tip(store)?, SeedTargetStage {}, req3, .WhenClean,
+        )?
+        assert ev3.result.stats.install_failures == 0
+        ev3.reader.close()
+        let s3 = read_seal(cache_dir)?
+        assert s3.image.slot is .Main && s3.image.prefix is .None
+        assert std.sys.Fs.read("$local_std/memo.pack")? == orig_memo
+        assert std.sys.Fs.read("$local_std/intern.pack")? == orig_ix
+
+        // 4. `.Base` install (`.Main -> .Spare`) with a symlink (or `.` segment on Windows)
+        //    pointing to `$cache_dir/spare/std` preserves it; a disjoint `std_proof_dir` still
+        //    cleans up leftover `$cache_dir/std` packs.
+        std.sys.Fs.make_dir_all(spare_std)?
+        let sentinel: Vec<u8> = [7u8, 8u8, 9u8]
+        std.sys.Fs.write("$spare_std/memo.pack", sentinel)?
+        std.sys.Fs.write("$spare_std/intern.pack", sentinel)?
+        let spare_alias = if std.os.target() is .Windows {
+            "$cache_dir/spare/./std"
+        } else {
+            let link = "$root/spare-std-link"
+            std.sys.Fs.symlink(spare_std, link)?
+            link
+        }
+        let req4 = QueryRequest {
+            checkout: .Some(blood_core.input_digest(b"co-alias-base-spare")),
+            proofs: .None,
+            std_proof_dir: .Some(spare_alias),
+            ..req1
+        }
+        req4.domains.contract = blood_core.DomainDigest {
+            policy: blood_core.input_digest(b"shared-std-guards-d4"), ..req4.domains.contract
+        }
+        let ev4 = run_query(
+            move blood.store_v2.recover_tip(store)?, SeedTargetStage {}, req4, .WhenClean,
+        )?
+        assert ev4.result.stats.install_failures == 0
+        ev4.reader.close()
+        let s4 = read_seal(cache_dir)?
+        assert s4.image.slot is .Spare && s4.image.prefix is .None
+        assert std.sys.Fs.read("$spare_std/memo.pack")? == sentinel
+        assert std.sys.Fs.read("$spare_std/intern.pack")? == sentinel
+        assert !(std.sys.Fs.exists("$local_std/memo.pack")?)
+        assert !(std.sys.Fs.exists("$local_std/intern.pack")?)
+    }
+}

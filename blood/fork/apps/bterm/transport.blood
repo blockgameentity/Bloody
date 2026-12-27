@@ -1,0 +1,1142 @@
+/// PTY and remote WebSocket transport lifecycle, shell-integration staging, and OSC 7/9;9
+/// working-directory decoding for `bterm` (`namespace bterm`).
+namespace bterm
+
+priv enum DmPollOutcome {
+    Running,
+    StreamClosed,
+    Exited { banner: str, status: Option<pty.ExitStatus> },
+}
+
+priv enum DmTransport {
+    Static,
+    Local(ui.terminal.LocalSession),
+    LocalDraining(ui.terminal.LocalSession),
+    Remote {
+        ws: ui.terminal.WsSession,
+        resize_url: Option<str>,
+        resize_config: http.ClientFetchConfig,
+        auth_header: Option<str>,
+    },
+}
+
+priv fn dm_close_transport(move transport: DmTransport)
+    needs { pty.PtySys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    match move transport {
+        .Static => {}
+        .Local(local) | .LocalDraining(local) => { let _ = local.kill_and_close() }
+        .Remote { ws, auth_header, .. } => {
+            dm_zeroize_auth(move auth_header)
+            ws.close()
+        }
+    }
+}
+
+priv fn dm_transport_active(transport: DmTransport) -> bool {
+    !(transport is DmTransport.Static)
+}
+
+priv fn dm_transport_draining(transport: DmTransport) -> bool {
+    transport is DmTransport.LocalDraining(_)
+}
+
+priv fn dm_has_pending_tx(transport: DmTransport) -> bool {
+    match transport {
+        .Local(local) => local.has_pending_tx(),
+        .Static | .LocalDraining(_) | .Remote { .. } => false,
+    }
+}
+
+priv fn dm_transport_can_poll_fd(transport: DmTransport) -> bool {
+    if std.os.target_os() >= 2u8 {
+        return false
+    }
+    match transport {
+        .Local(_) => true,
+        .Static | .LocalDraining(_) | .Remote { .. } => false,
+    }
+}
+
+priv fn dm_wait_local_readable(transport: DmTransport, timeout_ms: i32) -> bool needs { std.os.Libc } {
+    match transport {
+        .Local(local) => local.wait_readable(timeout_ms),
+        .Static | .LocalDraining(_) | .Remote { .. } => false,
+    }
+}
+
+priv fn dm_sync_password_input(
+    transport: DmTransport,
+    exited: bool,
+    now_ns: u64,
+    mut last_check_ns: Option<u64>,
+    mut pane: ui.terminal.PaneState,
+) needs { pty.PtySys } {
+    if exited {
+        last_check_ns = .None
+        if pane.is_password_input() {
+            pane.set_password_input(false)
+            pane.dirty = true
+        }
+        return
+    }
+    match transport {
+        .Local(local) => {
+            let due: bool = match last_check_ns {
+                .None => true,
+                .Some(prev) => now_ns < prev || (now_ns - prev) >= dm_LINE_MODE_CHECK_INTERVAL_NS,
+            }
+            if due {
+                last_check_ns = .Some(now_ns)
+                let pw: bool = local.line_mode().is_password_prompt()
+                if pane.is_password_input() != pw {
+                    pane.set_password_input(pw)
+                    pane.dirty = true
+                }
+            }
+        }
+        .LocalDraining(_) | .Static | .Remote { .. } => {
+            last_check_ns = .None
+            if pane.is_password_input() {
+                pane.set_password_input(false)
+                pane.dirty = true
+            }
+        }
+    }
+}
+
+priv fn dm_try_remote_resize(
+    resize_url: Option<str>,
+    size: vt.GridSize,
+    resize_config: http.ClientFetchConfig,
+    auth_header: Option<str>,
+) needs { std.Log, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(url) = resize_url else { return }
+    try {
+        let _ = ui.terminal.send_pty_resize_http(url, size, resize_config, ui.terminal.WS_SEND_TIMEOUT_MS, auth_header)?
+    } catch {
+        std.sys.IoError { kind, path } => dm_report_io("remote PTY resize failed", std.sys.IoError { kind, path }),
+        err => dm_report_client("remote PTY resize failed", move err)
+    }
+}
+
+/// Maps a child PTY exit status to a process exit code: normal `0..=255` codes pass through,
+/// signals `1..=127` map to `128 + signal`, and `Unknown` or out-of-range values map to `1` so a
+/// non-zero status never wraps to `0`.
+priv fn dm_exit_status_to_u8(status: pty.ExitStatus) -> u8 {
+    match status {
+        .Exited(code) => {
+            if code == 0u32 {
+                0u8
+            } else if code <= 255u32 {
+                code.to_u8()
+            } else {
+                1u8
+            }
+        }
+        .Signaled(sig) => {
+            if sig >= 1u32 && sig <= 127u32 {
+                (128u32 + sig).to_u8()
+            } else {
+                1u8
+            }
+        }
+        .Unknown => 1u8,
+    }
+}
+
+priv fn dm_format_exit_status(status: pty.ExitStatus) -> str {
+    match status {
+        .Exited(code) => {
+            let out: str = std.text.with_capacity(40u64)
+            out.push("\r\n[process exited with status ")
+            std.text.push_u64(mut out, code.to_u64())
+            out.push("]")
+            out
+        }
+        .Signaled(sig) => {
+            let out: str = std.text.with_capacity(40u64)
+            out.push("\r\n[process terminated by signal ")
+            std.text.push_u64(mut out, sig.to_u64())
+            out.push("]")
+            out
+        }
+        .Unknown => "\r\n[process exited]",
+    }
+}
+
+priv fn dm_feed_text(mut pane: ui.terminal.PaneState, text: str, now_ns: u64, mut actions: Vec<ui.terminal.PaneAction>) {
+    pane.feed(text, now_ns, mut actions)
+}
+
+/// Whether the viewport has visible non-whitespace text or pending/active Kitty media (ignoring
+/// protocol-only startup bytes such as ConPTY init sequences so `--screenshot` does not settle on
+/// a blank frame).
+priv fn dm_pane_has_visible_output(pane: ui.terminal.PaneState) -> bool {
+    if pane.has_pending_media_sync() || pane.term.kitty_placement_count() > 0u64 {
+        return true
+    }
+    let rows: u64 = pane.term.rows()
+    let r: u64 = 0u64
+    while r < rows {
+        let line: str = pane.term.row_text(r)
+        if std.text.trim_view(line).len() > 0u64 {
+            return true
+        }
+        r += 1u64
+    }
+    false
+}
+
+priv fn dm_ceil_u32(v: f32) -> u32 {
+    if !std.f32.is_finite(v) || v <= 10.0 { return 10u32 }
+    if v >= 16384.0 { return 16384u32 }
+    let f: u32 = v.to_u32()
+    if f.to_f32() < v { f + 1u32 } else { f }
+}
+
+priv fn bt_hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_i32()
+    } else if b >= 'a' && b <= 'f' {
+        10i32 + (b - 'a').to_i32()
+    } else if b >= 'A' && b <= 'F' {
+        10i32 + (b - 'A').to_i32()
+    } else {
+        -1i32
+    }
+}
+
+/// Returns the local machine hostname for matching OSC 7 `file://host/...` URIs, checking the
+/// OS hostname first and then `HOST`, `HOSTNAME`, and `COMPUTERNAME`.
+priv fn bt_local_hostname() -> str needs { std.sys.Env } {
+    let sys_name: str = try {
+        std.sys.Env.hostname()?
+    } catch {
+        std.sys.IoError { .. } => "",
+    }
+    if sys_name.len() > 0u64 {
+        return sys_name
+    }
+    if std.sys.Env.var("HOST") is .Some(v) && v.len() > 0u64 {
+        return v
+    }
+    if std.sys.Env.var("HOSTNAME") is .Some(v) && v.len() > 0u64 {
+        return v
+    }
+    if std.sys.Env.var("COMPUTERNAME") is .Some(v) && v.len() > 0u64 {
+        return v
+    }
+    ""
+}
+
+/// Decodes a raw OSC 7 `file://host/path` URI or OSC 9;9 local directory payload into a safe
+/// local directory path (rejecting empty values, remote hosts, NUL/control bytes, invalid percent
+/// escapes, and invalid UTF-8).
+priv fn bt_decode_osc7_cwd(raw: str, is_windows: bool, local_host: str) -> Option<str> {
+    let raw_len: u64 = raw.len()
+    if raw_len == 0u64 || raw_len > 4096u64 {
+        return .None
+    }
+    let scan: u64 = 0u64
+    while scan < raw_len {
+        let b: u8 = raw.byte(scan)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return .None
+        }
+        scan += 1u64
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = raw_len
+    while lo < hi && raw.byte(lo) == 0x20u8 {
+        lo += 1u64
+    }
+    while hi > lo && raw.byte(hi - 1u64) == 0x20u8 {
+        hi -= 1u64
+    }
+    if lo >= hi {
+        return .None
+    }
+    let trimmed: str = raw[lo..hi].clone()
+    let decoded: str = if trimmed.starts_with("file://") {
+        let tlen: u64 = trimmed.len()
+        if tlen < 7u64 {
+            return .None
+        }
+        let slash: u64 = std.text.find_byte_in(trimmed, 7u64, tlen, '/')
+        if slash >= tlen {
+            return .None
+        }
+        let host: str = trimmed[7u64..slash].clone()
+        let host_ok: bool = host.is_empty()
+            || std.text.eq_ignore_ascii_case(host, "localhost")
+            || (local_host.len() > 0u64 && std.text.eq_ignore_ascii_case(host, local_host))
+        if !host_ok {
+            return .None
+        }
+        let path_part: str = trimmed[slash..tlen].clone()
+        let n: u64 = path_part.len()
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+        let i: u64 = 0u64
+        while i < n {
+            let b: u8 = path_part.byte(i)
+            if b == '%' {
+                if i + 2u64 >= n {
+                    return .None
+                }
+                let h: i32 = bt_hex_val(path_part.byte(i + 1u64))
+                let l: i32 = bt_hex_val(path_part.byte(i + 2u64))
+                if h < 0i32 || l < 0i32 {
+                    return .None
+                }
+                let dec: u8 = ((h * 16i32) + l).to_u8()
+                if dec < 0x20u8 || dec == 0x7Fu8 {
+                    return .None
+                }
+                out.push_byte(dec)
+                i += 3u64
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+        }
+        let utf8_res: Option<str> = try {
+            .Some(std.bytes.to_str(out.view_of())?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        let .Some(s) = utf8_res else { return .None }
+        s
+    } else {
+        trimmed
+    }
+    let norm: str = dm_normalize_reveal_path(decoded, is_windows)
+    if norm.is_empty() {
+        .None
+    } else {
+        .Some(norm)
+    }
+}
+
+/// Returns a compact display name for a working directory (e.g. `~/code/app` -> `app`, `~` -> `~`).
+priv fn bt_short_cwd(path: str, home: str) -> str {
+    if path.is_empty() {
+        return ""
+    }
+    let end: u64 = path.len()
+    while end > 1u64 && (path.byte(end - 1u64) == '/' || path.byte(end - 1u64) == '\\') {
+        end -= 1u64
+    }
+    let clean: str = path[0u64..end]
+    if home.len() > 0u64 {
+        let hend: u64 = home.len()
+        while hend > 1u64 && (home.byte(hend - 1u64) == '/' || home.byte(hend - 1u64) == '\\') {
+            hend -= 1u64
+        }
+        if clean == home[0u64..hend] {
+            return "~"
+        }
+    }
+    let i: u64 = clean.len()
+    while i > 0u64 {
+        let b: u8 = clean.byte(i - 1u64)
+        if b == '/' || b == '\\' {
+            if i == clean.len() {
+                return "/"
+            }
+            return clean[i..clean.len()].clone()
+        }
+        i -= 1u64
+    }
+    clean.clone()
+}
+
+priv fn bt_detect_shell_kind(shell: str) -> Option<ui.terminal.ShellKind> {
+    let base: str = dm_shell_basename(shell)
+    if std.text.eq_ignore_ascii_case(base, "zsh") {
+        .Some(.Zsh)
+    } else if std.text.eq_ignore_ascii_case(base, "bash") || std.text.eq_ignore_ascii_case(base, "bash.exe") {
+        .Some(.Bash)
+    } else if std.text.eq_ignore_ascii_case(base, "fish") {
+        .Some(.Fish)
+    } else if std.text.eq_ignore_ascii_case(base, "pwsh") || std.text.eq_ignore_ascii_case(base, "powershell")
+        || std.text.eq_ignore_ascii_case(base, "pwsh.exe") || std.text.eq_ignore_ascii_case(base, "powershell.exe")
+    {
+        .Some(.PowerShell)
+    } else if std.text.eq_ignore_ascii_case(base, "cmd") || std.text.eq_ignore_ascii_case(base, "cmd.exe") {
+        .Some(.Cmd)
+    } else {
+        .None
+    }
+}
+
+priv fn bt_strip_trailing_slashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 1u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn bt_colon_list_contains(list: str, item: str) -> bool {
+    let n: u64 = list.len()
+    let start: u64 = 0u64
+    loop {
+        let sep: u64 = std.text.find_byte_in(list, start, n, ':')
+        if list[start..sep].clone() == item {
+            return true
+        }
+        if sep >= n {
+            return false
+        }
+        start = sep + 1u64
+    }
+}
+
+priv fn bt_bytes_eq_str(bytes: std.bytes.Bytes, s: str) -> bool {
+    let n: u64 = s.len()
+    if bytes.len() != n {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if bytes.byte(i) != s.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bt_write_str_file(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let same: bool = try {
+        let existing: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path, content.len() + 1u64)?
+        bt_bytes_eq_str(existing, content)
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if same {
+        return true
+    }
+    let pid: u64 = std.sys.Process.pid().to_u64()
+    let tmp_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len() + 26u64)
+    tmp_buf.push_str(path)
+    tmp_buf.push_str(".tmp.")
+    tmp_buf.push_u64(pid)
+    let tmp: str = tmp_buf.into_str_lossy()
+    let wrote: bool = try {
+        std.sys.write_text(tmp, content)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { _ => false }
+        return false
+    }
+    let renamed: bool = try {
+        std.sys.Fs.rename(tmp, path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !renamed {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { _ => false }
+        return false
+    }
+    true
+}
+
+priv fn bt_shell_integration_root() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) && home.len() > 0u64 {
+        if std.os.target_os() == 1u8 {
+            return .Some(std.text.concat(home, "/Library/Caches/bterm/shell-integration"))
+        }
+        return .Some(std.text.concat(home, "/.cache/bterm/shell-integration"))
+    }
+    .None
+}
+
+/// Stages shell integration scripts for Zsh/Bash/Fish when enabled and returns extra env pairs
+/// plus an optional replacement Bash rcfile path. Always sets `TERM_PROGRAM` and
+/// `TERM_PROGRAM_VERSION`.
+priv fn bt_prepare_shell_env(
+    shell: str,
+    command: str,
+    enable_integration: bool,
+    login_shell: bool,
+) -> (Vec<(str, str)>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let env: Vec<(str, str)> = [
+        ("TERM_PROGRAM", "BloodTerminal"),
+        ("TERM_PROGRAM_VERSION", VERSION_TRIPLE),
+    ]
+    if !enable_integration || command.len() > 0u64 || (std.os.target() is .Windows) {
+        return (move env, .None)
+    }
+    let .Some(kind) = bt_detect_shell_kind(shell) else { return (move env, .None) }
+    let .Some(root) = bt_shell_integration_root() else { return (move env, .None) }
+    match kind {
+        .Zsh => {
+            let zdir: str = std.text.concat(root, "/zsh")
+            let made: bool = try { std.sys.Fs.make_dir_all(zdir)?; true } catch { _ => false }
+            if !made { return (move env, .None) }
+            let hook: str = ui.terminal.shell_integration_script(.Zsh)
+            let hook_path: str = std.text.concat(zdir, "/integration.zsh")
+            let zshenv: str = r##"__bt_self="${ZDOTDIR:-}"
+__bt_user="${BTERM_ORIG_ZDOTDIR:-$HOME}"
+[[ -n "$__bt_user" && "$__bt_user" != "$__bt_self" && -r "$__bt_user/.zshenv" ]] && source "$__bt_user/.zshenv"
+unset __bt_self __bt_user
+"##
+            let zprofile: str = r##"__bt_self="${ZDOTDIR:-}"
+__bt_user="${BTERM_ORIG_ZDOTDIR:-$HOME}"
+[[ -n "$__bt_user" && "$__bt_user" != "$__bt_self" && -r "$__bt_user/.zprofile" ]] && source "$__bt_user/.zprofile"
+unset __bt_self __bt_user
+"##
+            let zshrc: str = r##"__bt_dir="${ZDOTDIR:-}"
+if [[ -n "${BTERM_ORIG_ZDOTDIR:-}" && "$BTERM_ORIG_ZDOTDIR" != "$__bt_dir" ]]; then export ZDOTDIR="$BTERM_ORIG_ZDOTDIR"; else unset ZDOTDIR; fi
+unset BTERM_ORIG_ZDOTDIR
+__bt_user="${ZDOTDIR:-$HOME}"
+[[ -n "$__bt_user" && "$__bt_user" != "$__bt_dir" && -r "$__bt_user/.zshrc" ]] && source "$__bt_user/.zshrc"
+[[ -n "$__bt_dir" && -r "$__bt_dir/integration.zsh" ]] && source "$__bt_dir/integration.zsh"
+unset __bt_dir __bt_user
+"##
+            let zlogin: str = r##"__bt_self="${ZDOTDIR:-}"
+__bt_user="${BTERM_ORIG_ZDOTDIR:-$HOME}"
+if [[ -n "${BTERM_ORIG_ZDOTDIR:-}" && "$BTERM_ORIG_ZDOTDIR" != "$__bt_self" ]]; then export ZDOTDIR="$BTERM_ORIG_ZDOTDIR"; else unset ZDOTDIR; fi
+unset BTERM_ORIG_ZDOTDIR
+[[ -n "$__bt_user" && "$__bt_user" != "$__bt_self" && -r "$__bt_user/.zlogin" ]] && source "$__bt_user/.zlogin"
+unset __bt_self __bt_user
+"##
+            let ok: bool = bt_write_str_file(hook_path, hook)
+                && bt_write_str_file(std.text.concat(zdir, "/.zshenv"), zshenv)
+                && bt_write_str_file(std.text.concat(zdir, "/.zprofile"), zprofile)
+                && bt_write_str_file(std.text.concat(zdir, "/.zshrc"), zshrc)
+                && bt_write_str_file(std.text.concat(zdir, "/.zlogin"), zlogin)
+            if ok {
+                if std.sys.Env.var("ZDOTDIR") is .Some(orig)
+                    && orig.len() > 0u64
+                    && bt_strip_trailing_slashes(orig) != bt_strip_trailing_slashes(zdir)
+                {
+                    env.push(("BTERM_ORIG_ZDOTDIR", orig))
+                } else {
+                    env.push(("BTERM_ORIG_ZDOTDIR", ""))
+                }
+                env.push(("ZDOTDIR", zdir))
+            }
+            (move env, .None)
+        }
+        .Bash => {
+            let bdir: str = std.text.concat(root, "/bash")
+            let made: bool = try { std.sys.Fs.make_dir_all(bdir)?; true } catch { _ => false }
+            if !made { return (move env, .None) }
+            let hook_path: str = std.text.concat(bdir, "/integration.bash")
+            let rc_path: str = std.text.concat(bdir, "/bashrc")
+            let rc: str = r##"if [ "${BTERM_LOGIN:-}" = "1" ]; then
+    [ -r /etc/profile ] && . /etc/profile
+    if [ -r "$HOME/.bash_profile" ]; then . "$HOME/.bash_profile"
+    elif [ -r "$HOME/.bash_login" ]; then . "$HOME/.bash_login"
+    elif [ -r "$HOME/.profile" ]; then . "$HOME/.profile"
+    fi
+else
+    [ -r "$HOME/.bashrc" ] && . "$HOME/.bashrc"
+fi
+[ -n "${BTERM_BASH_HOOK:-}" ] && [ -r "$BTERM_BASH_HOOK" ] && . "$BTERM_BASH_HOOK"
+unset BTERM_LOGIN BTERM_BASH_HOOK
+"##
+            if bt_write_str_file(hook_path, ui.terminal.shell_integration_script(.Bash))
+                && bt_write_str_file(rc_path, rc)
+            {
+                let login_val: str = if login_shell { "1" } else { "" }
+                env.push(("BTERM_LOGIN", login_val))
+                env.push(("BTERM_BASH_HOOK", hook_path))
+                (move env, .Some(rc_path))
+            } else {
+                (move env, .None)
+            }
+        }
+        .Fish => {
+            let froot: str = std.text.concat(root, "/fish")
+            let vdir: str = std.text.concat(froot, "/fish/vendor_conf.d")
+            let made: bool = try { std.sys.Fs.make_dir_all(vdir)?; true } catch { _ => false }
+            if !made { return (move env, .None) }
+            let hook_path: str = std.text.concat(vdir, "/bterm-shell-integration.fish")
+            if bt_write_str_file(hook_path, ui.terminal.shell_integration_script(.Fish)) {
+                let prev: str = match std.sys.Env.var("XDG_DATA_DIRS") {
+                    .Some(v) => if v.len() > 0u64 { v } else { "/usr/local/share:/usr/share" },
+                    .None => "/usr/local/share:/usr/share",
+                }
+                if !bt_colon_list_contains(prev, froot) {
+                    env.push(("XDG_DATA_DIRS", std.text.concat(froot, std.text.concat(":", prev))))
+                }
+            }
+            (move env, .None)
+        }
+        _ => (move env, .None),
+    }
+}
+
+/// Exact coding-agent session/harness variables stripped (when truthy) from fresh interactive
+/// shells so a terminal launched from an agent session does not suppress styled TTY output in the
+/// user's shell. Mirrors `AGENT_ENV_PRESENCE` in `compiler/drive/scalpel_cli.blood` plus the
+/// session-only markers `AI_AGENT`, `OPENCODE_SESSION_ID`, and `OPENCODE_TERMINAL` (never blanket
+/// `OPENCODE_*` / `CODEX_*` prefixes, which would wipe user config/credential variables such as
+/// `OPENCODE_RG_BIN` or `CODEX_HOME`). Kept local across the `compiler` / `apps/bterm` package wall
+/// without putting vendor harness names in `std` (upstream-gap #6546).
+priv const BT_AGENT_ENV_KEYS: [str; 15] = [
+    "CLAUDECODE",
+    "CLAUDE_CODE",
+    "OPENCODE",
+    "CODEX_CI",
+    "CODEX_SANDBOX",
+    "CODEX_THREAD_ID",
+    "CURSOR_AGENT",
+    "AIDER_MODEL",
+    "AMP_CURRENT_THREAD_ID",
+    "GEMINI_CLI",
+    "GOOSE_MODE",
+    "WINDSURF_AGENT",
+    "AI_AGENT",
+    "OPENCODE_SESSION_ID",
+    "OPENCODE_TERMINAL",
+]
+
+/// Matches `env_val_is_truthy` in `compiler/drive/scalpel_cli.blood` (upstream-gap #6546):
+/// non-empty and not `0`, `false`, or `FALSE` (non-empty non-UTF-8 bytes are truthy).
+priv fn bt_env_val_is_truthy(raw: [u8]) -> bool {
+    if raw.len() == 0u64 { return false }
+    let v: str = std.text.from_utf8_slice(raw) ?? ""
+    v != "0" && v != "false" && v != "FALSE"
+}
+
+priv fn bt_env_val_is_generic_agent(raw: [u8]) -> bool {
+    let v: str = std.text.from_utf8_slice(raw) ?? ""
+    v == "1" || v == "true" || v == "TRUE"
+}
+
+/// Environment overlay edits computed for a fresh interactive local shell.
+@derive(Eq, Show)
+priv struct BtEnvScrub {
+    /// Canonical uppercase keys to remove via `pty.EnvPolicy.Overlay.unset` (drops all duplicates).
+    unset: Vec<str>,
+    /// Kept first-wins `(key, value)` pairs re-emitted via `Overlay.set` when a later duplicate
+    /// exists under `.Exact` (POSIX), so `pkg/pty/pty.c` strips shadowed duplicates that last-wins
+    /// shells (`/bin/sh`, `bash`, `dash`) would otherwise promote. Windows ConPTY deduplicates
+    /// inherited `base` entries first-wins in `pkg/pty/win_conpty.blood`.
+    pin: Vec<(str, str)>,
+}
+
+/// Resolves one kept first-wins key under `.Exact` when `entries` holds a later duplicate: valid
+/// UTF-8 values are re-pinned via `Overlay.set` (always true for `BLOOD_AGENT` and
+/// `BT_AGENT_ENV_KEYS`, whose kept values are `""`, `"0"`, `"false"`, or `"FALSE"`). A non-UTF-8
+/// first `AGENT` cannot be encoded into `Overlay.set`, so it is unset only if a later duplicate is
+/// `1`, `true`, or `TRUE`.
+priv fn bt_resolve_shadowed_kept(
+    entries: [std.sys.EnvEntryBytes],
+    key: str,
+    first_val: [u8],
+    mut scrub: BtEnvScrub,
+) {
+    let seen_first: bool = false
+    let has_dup: bool = false
+    let has_truthy_agent_dup: bool = false
+    for entry in entries {
+        if !bt_bytes_eq_str(entry.key, key) { continue }
+        if !seen_first {
+            seen_first = true
+        } else {
+            has_dup = true
+            if key == "AGENT" && bt_env_val_is_generic_agent(entry.value.view_of()) {
+                has_truthy_agent_dup = true
+            }
+        }
+    }
+    if !has_dup { return }
+    try {
+        let text: str = std.text.from_utf8_slice(first_val)?
+        scrub.pin.push((key.clone(), move text))
+    } catch {
+        std.Malformed { .. } => {
+            if has_truthy_agent_dup {
+                scrub.unset.push(key.clone())
+            }
+        }
+    }
+}
+
+/// Computes inherited agent-environment edits for a fresh interactive shell, matching
+/// `std.sys.Env`'s first-wins duplicate-key lookup and `compiler/drive/scalpel_cli.blood`'s value
+/// semantics (upstream-gap #6546). `pkg/pty` drops every matching entry on `unset` (exact on POSIX,
+/// ASCII case-insensitive on Windows ConPTY).
+/// - `BT_AGENT_ENV_KEYS` are stripped only when truthy (non-empty and not `0`/`false`/`FALSE`).
+/// - `AGENT` is stripped only when `1`, `true`, or `TRUE` (non-boolean values are preserved, except
+///   a non-UTF-8 POSIX `AGENT` shadowing a later `1`/`true`/`TRUE` duplicate, which is unset
+///   without marking the session as an active agent).
+/// - Non-empty `BLOOD_AGENT` is authoritative for whether the session counts as an active agent:
+///   truthy values are stripped, while explicit `0`/`false`/`FALSE` opt-outs are preserved and
+///   prevent stripping `NO_COLOR`; an empty first `BLOOD_AGENT` counts as unset and still shadows
+///   any later duplicate.
+/// - Under `.Exact` (POSIX), kept keys that have a later duplicate are re-pinned in `pin` so
+///   last-wins shells cannot promote a shadowed duplicate; under `.AsciiFold` (Windows),
+///   `win_merge_env_lines` deduplicates inherited entries first-wins.
+/// - `NO_COLOR` is stripped at most once, only when the inherited environment counts as an active
+///   agent, so an intentional `NO_COLOR=1 bterm` outside an agent session is preserved (and login
+///   shells still re-apply any `NO_COLOR` exported from the user's startup files).
+priv fn bt_scrub_shell_env(env: std.sys.EnvMap) -> BtEnvScrub {
+    let scrub: BtEnvScrub = BtEnvScrub { unset: Vec.new<str>(), pin: Vec.new<(str, str)>() }
+    let kept: Vec<(str, std.bytes.Bytes)> = Vec.new<(str, std.bytes.Bytes)>()
+    let blood_agent: Option<bool> = if env.get_bytes("BLOOD_AGENT") is .Some(val) {
+        if val.len() == 0u64 {
+            kept.push(("BLOOD_AGENT", move val))
+            .None
+        } else {
+            let on: bool = bt_env_val_is_truthy(val.view_of())
+            if on {
+                scrub.unset.push("BLOOD_AGENT")
+            } else {
+                kept.push(("BLOOD_AGENT", move val))
+            }
+            .Some(on)
+        }
+    } else {
+        .None
+    }
+    let saw_agent: bool = false
+    if env.get_bytes("AGENT") is .Some(val) {
+        if bt_env_val_is_generic_agent(val.view_of()) {
+            saw_agent = true
+            scrub.unset.push("AGENT")
+        } else {
+            kept.push(("AGENT", move val))
+        }
+    }
+    for key in BT_AGENT_ENV_KEYS {
+        if env.get_bytes(key) is .Some(val) {
+            if bt_env_val_is_truthy(val.view_of()) {
+                saw_agent = true
+                scrub.unset.push(key.clone())
+            } else {
+                kept.push((key.clone(), move val))
+            }
+        }
+    }
+    if (env.case_mode() is .Exact) && !kept.is_empty() {
+        let entries: Vec<std.sys.EnvEntryBytes> = env.entries_bytes()
+        for pair in kept {
+            bt_resolve_shadowed_kept(entries.view_of(), pair.0, pair.1.view_of(), mut scrub)
+        }
+    }
+    if (blood_agent ?? saw_agent) && (env.get_bytes("NO_COLOR") is .Some(_)) {
+        scrub.unset.push("NO_COLOR")
+    }
+    scrub
+}
+
+/// Returns `HOME` as the default working directory for an unspecified POSIX interactive shell
+/// when `proc_cwd` is `/` (e.g. a macOS `.app` launch) and `HOME` is an absolute path resolving
+/// (following symlinks) to a directory; otherwise returns `""` to inherit the process cwd.
+priv fn bt_default_root_cwd(proc_cwd: str, flavor: std.path.PathFlavor) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !(flavor is .Posix) || proc_cwd != "/" { return "" }
+    let .Some(home) = std.sys.home_dir_for(.Posix) else { return "" }
+    if !std.path.is_abs_in(.Posix, home) { return "" }
+    let .Some(st) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(home))).ok() else { return "" }
+    if st.kind is std.sys.FileKind.Dir { move home } else { "" }
+}
+
+priv fn dm_open_transport(mode: DmMode, move auth_header: Option<str>, size: vt.GridSize, mut pane: ui.terminal.PaneState, now_ns: u64, mut actions: Vec<ui.terminal.PaneAction>) -> Result<DmTransport, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, pty.PtySys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    dm_open_transport_in(mode, move auth_header, size, "", false, false, mut pane, now_ns, mut actions)
+}
+
+/// Opens a pane transport, returning a formatted (and for WebSocket, URL-redacted) error message
+/// so fatal startup callers can attach the Windows parent console before printing it.
+priv fn dm_open_transport_in(
+    mode: DmMode,
+    move auth_header: Option<str>,
+    size: vt.GridSize,
+    cwd: str,
+    enable_shell_integration: bool,
+    login_shell: bool,
+    mut pane: ui.terminal.PaneState,
+    now_ns: u64,
+    mut actions: Vec<ui.terminal.PaneAction>,
+) -> Result<DmTransport, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, pty.PtySys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    match mode {
+        .Demo => {
+            dm_zeroize_auth(move auth_header)
+            let sample: str = ui.terminal.build_demo_sample()
+            pane.feed(sample, now_ns, mut actions)
+            .Ok(DmTransport.Static)
+        }
+        .Local { command } => {
+            dm_zeroize_auth(move auth_header)
+            let is_win: bool = std.os.target() is .Windows
+            let shell: str = dm_resolve_local_shell(is_win)
+            let shell_cmd: std.sys.Command = dm_local_shell_command(shell, command, is_win)
+            let (extra_env, bash_rc) = bt_prepare_shell_env(shell, command, enable_shell_integration, login_shell)
+            if command.is_empty() && !is_win {
+                let kind: Option<ui.terminal.ShellKind> = bt_detect_shell_kind(shell)
+                if bash_rc is .Some(rc_path) {
+                    shell_cmd.args = ["--rcfile", rc_path, "-i"]
+                } else if login_shell && ((kind is .Some(.Zsh)) || (kind is .Some(.Bash)) || (kind is .Some(.Fish))) {
+                    shell_cmd.args = ["-l", "-i"]
+                }
+            }
+            let interactive: bool = command.is_empty()
+            let unset_env: Vec<str> = if interactive {
+                let env: std.sys.EnvMap = std.sys.Env.snapshot()
+                let scrub: BtEnvScrub = bt_scrub_shell_env(env)
+                extra_env.append_move(move scrub.pin)
+                move scrub.unset
+            } else {
+                Vec.new<str>()
+            }
+            let spawn_cwd: str = if interactive && cwd.is_empty() {
+                let proc_cwd: str = (try std.sys.Fs.resolve(".")).ok() ?? ""
+                bt_default_root_cwd(proc_cwd, std.path.host_flavor())
+            } else {
+                cwd.clone()
+            }
+            let defaulted_cwd: bool = cwd.is_empty() && !spawn_cwd.is_empty()
+            let retry_unset: Vec<str> = if defaulted_cwd { unset_env.clone() } else { Vec.new<str>() }
+            let first_res: Result<ui.terminal.LocalSession, std.sys.IoError> = try {
+                ui.terminal.LocalSession.spawn_with_env(
+                    shell_cmd.program,
+                    shell_cmd.args.view_of(),
+                    spawn_cwd,
+                    size,
+                    extra_env.view_of(),
+                    shell_cmd.raw_win_args,
+                    move unset_env,
+                )?
+            }
+            // `stat_follow_os` does not check `+x` search permission (e.g. mode 0700 HOME owned by
+            // another user) and can race with removal; retry once in the inherited cwd only for a
+            // synthesized HOME default, keeping explicit `--dir` failures fatal.
+            let spawn_res: Result<ui.terminal.LocalSession, std.sys.IoError> = match move first_res {
+                .Ok(local) => .Ok(move local),
+                .Err(err) => {
+                    if defaulted_cwd && (err.kind is (.Denied | .NotPermitted | .NotFound | .NotDir)) {
+                        std.Log.log(.Warn, "bterm", "failed to enter HOME; retrying in inherited cwd", [.Str("error", std.text.show(err))])
+                        try {
+                            ui.terminal.LocalSession.spawn_with_env(
+                                shell_cmd.program,
+                                shell_cmd.args.view_of(),
+                                "",
+                                size,
+                                extra_env.view_of(),
+                                shell_cmd.raw_win_args,
+                                move retry_unset,
+                            )?
+                        }
+                    } else {
+                        .Err(err)
+                    }
+                }
+            }
+            match move spawn_res {
+                .Ok(local) => .Ok(DmTransport.Local(move local)),
+                .Err(err) => .Err("failed to spawn PTY: ${std.text.show(err)}"),
+            }
+        }
+        .Remote { url, allow_insecure, allow_private_ips, .. } => {
+            let dial_config: http.WsDialConfig = http.WsDialConfig { allow_insecure, allow_private_ips }
+            let ws_res: Result<ui.terminal.WsSession, str> = try {
+                .Ok(ui.terminal.WsSession.connect(url, dial_config, auth_header)?)
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    .Err("failed to connect WebSocket: ${std.text.show(std.sys.IoError { kind, path })}")
+                }
+                err => {
+                    .Err("failed to connect WebSocket: ${dm_format_ws_error(move err)}")
+                }
+            }
+            match move ws_res {
+                .Ok(ws) => {
+                    let resize_url: Option<str> = ui.terminal.pty_update_url_from_ws(url)
+                    let resize_config: http.ClientFetchConfig = http.ClientFetchConfig {
+                        allow_http: allow_insecure,
+                        allow_private_ips,
+                    }
+                    let kept_auth: Option<str> = if resize_url is .Some(_) {
+                        dm_try_remote_resize(resize_url, size, resize_config, auth_header)
+                        move auth_header
+                    } else {
+                        dm_zeroize_auth(move auth_header)
+                        .None
+                    }
+                    .Ok(DmTransport.Remote { ws: move ws, resize_url, resize_config, auth_header: move kept_auth })
+                }
+                .Err(msg) => {
+                    dm_zeroize_auth(move auth_header)
+                    .Err(msg)
+                }
+            }
+        }
+    }
+}
+
+priv fn dm_flush_local_tx(mut local: ui.terminal.LocalSession) needs { pty.PtySys, std.os.Libc, std.Log } {
+    let _ = dm_flush_local_tx_status(mut local)
+}
+
+/// Flushes pending outbound bytes, returning `(written_bytes, hard_error)`.
+priv fn dm_flush_local_tx_status(mut local: ui.terminal.LocalSession) -> (u64, bool) needs { pty.PtySys, std.os.Libc, std.Log } {
+    if !local.has_pending_tx() {
+        return (0u64, false)
+    }
+    try {
+        (local.flush_tx()?, false)
+    } catch {
+        err => {
+            dm_report_io("PTY write flush failed", err)
+            (0u64, true)
+        }
+    }
+}
+
+/// Immediately sends any queued `SendBytes` terminal replies (such as DA1, XTVERSION, or OSC 10/11)
+/// back to the local PTY without waiting for the outer event loop to drain `actions`, preserving
+/// all other actions in FIFO order.
+priv fn dm_flush_local_send_actions(
+    mut local: ui.terminal.LocalSession,
+    mut actions: Vec<ui.terminal.PaneAction>,
+) -> bool needs { pty.PtySys, std.os.Libc, std.Log } {
+    if actions.len() == 0u64 {
+        dm_flush_local_tx(mut local)
+        return false
+    }
+    let sent: bool = false
+    let drained: Vec<ui.terminal.PaneAction> = std.mem.replace(mut actions, Vec.new<ui.terminal.PaneAction>())
+    for act in move drained {
+        match move act {
+            .SendBytes(bytes) => {
+                sent = true
+                try {
+                    let _ = local.send(bytes.view_of())?
+                } catch {
+                    err => dm_report_io("PTY write failed", err)
+                }
+            }
+            .ResizePty { size, pixels } => {
+                try {
+                    local.resize(size, pixels)?
+                } catch {
+                    err => dm_report_io("PTY resize failed", err)
+                }
+            }
+            other => {
+                actions.push(move other)
+            }
+        }
+    }
+    dm_flush_local_tx(mut local)
+    sent
+}
+
+priv fn dm_poll_transport(
+    move transport: DmTransport,
+    mut pane: ui.terminal.PaneState,
+    now_ns: u64,
+    kitty_limits: ui.terminal.KittyTransferLimits,
+    defer_snapshot: bool,
+    trace_on: bool,
+    wait_budget_ns: u64,
+    mut rx_buf: std.bytes.Bytes,
+    mut actions: Vec<ui.terminal.PaneAction>,
+) -> (DmTransport, DmPollOutcome, DmPollStats) needs { pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move transport {
+        .Static => (DmTransport.Static, DmPollOutcome.Running, DmPollStats {}),
+        .Local(local) => {
+            let stats: DmPollStats = DmPollStats {}
+            let alive: bool = true
+            let feed_now_ns: u64 = now_ns
+            let can_poll: bool = std.os.target_os() < 2u8
+            let last_read_len: u64 = 0u64
+            let retries: u64 = 0u64
+            dm_flush_local_tx(mut local)
+            while alive {
+                if (pane.sync_hold_since_ns is .Some(_)) && pane.has_pending_media_sync() {
+                    break
+                }
+                if stats.got_bytes >= dm_MAX_POLL_BYTES {
+                    stats.hit_budget = true
+                    break
+                }
+                if stats.reads > 0u64 && (stats.reads & 15u64) == 0u64 {
+                    feed_now_ns = std.sys.Clock.now()
+                    if dm_elapsed_ns(now_ns, feed_now_ns) >= dm_POLL_BUDGET_NS {
+                        stats.hit_budget = true
+                        break
+                    }
+                }
+                rx_buf.clear()
+                let status: ui.terminal.PollRead = try {
+                    local.poll_read(mut rx_buf)?
+                } catch {
+                    err => {
+                        dm_report_io("PTY read failed", err)
+                        ui.terminal.PollRead.Eof
+                    }
+                }
+                match status {
+                    .Ready(n) => {
+                        stats.got_bytes += n
+                        stats.reads += 1u64
+                        last_read_len = n
+                        retries = 0u64
+                        let f0: u64 = if trace_on { std.sys.Clock.now() } else { 0u64 }
+                        if defer_snapshot {
+                            pane.feed_local_deferred(rx_buf.view_of(), feed_now_ns, kitty_limits, mut actions)
+                        } else {
+                            pane.feed_local(rx_buf.view_of(), feed_now_ns, kitty_limits, mut actions)
+                        }
+                        if trace_on {
+                            stats.feed_ns += dm_elapsed_ns(f0, std.sys.Clock.now())
+                        }
+                        if dm_flush_local_send_actions(mut local, mut actions) {
+                            stats.sent_tx = true
+                        }
+                    }
+                    .Pending => {
+                        if can_poll && last_read_len >= dm_POSIX_FULL_READ_HINT && retries < dm_POSIX_RETRY_READS {
+                            retries += 1u64
+                            continue
+                        }
+                        if can_poll && wait_budget_ns > 0u64 && last_read_len >= dm_POSIX_FULL_READ_HINT {
+                            feed_now_ns = std.sys.Clock.now()
+                            if dm_elapsed_ns(now_ns, feed_now_ns) < wait_budget_ns && local.wait_readable(1i32) {
+                                last_read_len = 0u64
+                                retries = 0u64
+                                continue
+                            }
+                        }
+                        break
+                    }
+                    .Eof => { alive = false }
+                }
+            }
+            dm_flush_local_tx(mut local)
+            if !alive || local.is_eof() {
+                match local.try_wait() {
+                    .Some(exit_status) => {
+                        // Already reaped, so `close` only releases the descriptor without blocking.
+                        let _ = local.close()
+                        (DmTransport.Static, DmPollOutcome.Exited { banner: dm_format_exit_status(exit_status), status: .Some(exit_status) }, stats)
+                    }
+                    .None => {
+                        // Child is still alive; avoid blocking 2 s in `Pty.close` on the UI thread.
+                        (DmTransport.LocalDraining(move local), DmPollOutcome.StreamClosed, stats)
+                    }
+                }
+            } else {
+                (DmTransport.Local(move local), DmPollOutcome.Running, stats)
+            }
+        }
+        .LocalDraining(local) => {
+            match local.try_wait() {
+                .Some(exit_status) => {
+                    let _ = local.close()
+                    (DmTransport.Static, DmPollOutcome.Exited { banner: dm_format_exit_status(exit_status), status: .Some(exit_status) }, DmPollStats {})
+                }
+                .None => (DmTransport.LocalDraining(move local), DmPollOutcome.Running, DmPollStats {}),
+            }
+        }
+        .Remote { ws, resize_url, resize_config, auth_header } => {
+            let stats: DmPollStats = DmPollStats {}
+            let rounds: u64 = 0u64
+            let alive: bool = !ws.is_closed()
+            while alive {
+                if (pane.sync_hold_since_ns is .Some(_)) && pane.has_pending_media_sync() {
+                    break
+                }
+                if rounds >= dm_MAX_REMOTE_POLL_READS || stats.got_bytes >= dm_MAX_POLL_BYTES {
+                    stats.hit_budget = true
+                    break
+                }
+                if rounds > 0u64 && dm_elapsed_ns(now_ns, std.sys.Clock.now()) >= dm_POLL_BUDGET_NS {
+                    stats.hit_budget = true
+                    break
+                }
+                let ev_opt: Option<ui.terminal.WsIncoming> = try {
+                    ws.poll_event(1u64)?
+                } catch {
+                    err => {
+                        dm_report_ws("WebSocket read failed", move err)
+                        .Some(ui.terminal.WsIncoming.Closed(http.WsClosed.Abnormal))
+                    }
+                }
+                match move ev_opt {
+                    .None => { break }
+                    .Some(ui.terminal.WsIncoming.Output(bytes)) => {
+                        stats.got_bytes += bytes.len()
+                        stats.reads += 1u64
+                        let f0: u64 = if trace_on { std.sys.Clock.now() } else { 0u64 }
+                        if defer_snapshot {
+                            pane.feed_deferred(bytes.view_of(), now_ns, mut actions)
+                        } else {
+                            pane.feed(bytes.view_of(), now_ns, mut actions)
+                        }
+                        if trace_on {
+                            stats.feed_ns += dm_elapsed_ns(f0, std.sys.Clock.now())
+                        }
+                        rounds += 1u64
+                    }
+                    .Some(ui.terminal.WsIncoming.Closed(_)) => { alive = false }
+                    .Some(ui.terminal.WsIncoming.Cursor(_)) | .Some(ui.terminal.WsIncoming.ControlIgnored) | .Some(ui.terminal.WsIncoming.Ignored) => { rounds += 1u64 }
+                }
+            }
+            if !alive || ws.is_closed() {
+                dm_zeroize_auth(move auth_header)
+                ws.abort()
+                (DmTransport.Static, DmPollOutcome.Exited { banner: "\r\n[connection closed]", status: .None }, stats)
+            } else {
+                (DmTransport.Remote { ws: move ws, resize_url, resize_config, auth_header: move auth_header }, DmPollOutcome.Running, stats)
+            }
+        }
+    }
+}
+
+priv fn dm_send_transport(move transport: DmTransport, data: [u8]) -> DmTransport
+    needs { pty.PtySys, std.os.Libc, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    match move transport {
+        .Static => DmTransport.Static,
+        .Local(local) => {
+            try {
+                let _ = local.send(data)?
+            } catch {
+                err => dm_report_io("PTY write failed", err)
+            }
+            DmTransport.Local(move local)
+        }
+        .LocalDraining(local) => DmTransport.LocalDraining(move local),
+        .Remote { ws, resize_url, resize_config, auth_header } => {
+            if !ws.is_closed() {
+                try { ws.send_input(data)? } catch { err => dm_report_ws("WebSocket write failed", move err) }
+            }
+            DmTransport.Remote { ws: move ws, resize_url, resize_config, auth_header: move auth_header }
+        }
+    }
+}
+
+priv fn dm_resize_transport(move transport: DmTransport, size: vt.GridSize, pixels: Option<vt.PixelSize>) -> DmTransport
+    needs { pty.PtySys, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    match move transport {
+        .Static => DmTransport.Static,
+        .Local(local) => {
+            try { local.resize(size, pixels)? } catch { err => dm_report_io("PTY resize failed", err) }
+            DmTransport.Local(move local)
+        }
+        .LocalDraining(local) => DmTransport.LocalDraining(move local),
+        .Remote { ws, resize_url, resize_config, auth_header } => {
+            if !ws.is_closed() {
+                dm_try_remote_resize(resize_url, size, resize_config, auth_header)
+            }
+            DmTransport.Remote { ws: move ws, resize_url, resize_config, auth_header: move auth_header }
+        }
+    }
+}

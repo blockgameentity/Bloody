@@ -1,0 +1,752 @@
+/// Crash-safe, zero-daemon cross-process jobserver backed by per-slot `flock` files
+/// (`slot.0` .. `slot.(cap - 1)`) inside a private, owner-verified `0700` directory.
+///
+/// Why per-slot `flock` instead of pipe/FIFO tokens:
+/// - Ownership lives strictly in the kernel's open-file-description table (`flock` on POSIX,
+///   `LockFileEx` via `std.os.flock` on Windows). `exit`, `SIGKILL`, and OOM-kill release every
+///   held slot atomically with zero leaked tokens, zero daemon, and zero stale PID files.
+/// - Every acquired slot opens its own descriptor relative to an anchored `DirFd` handle (`O_RDWR |
+///   O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on POSIX; kernel handle-relative `NtCreateFile`
+///   with `OPEN_REPARSE_POINT` and non-inheritable handles on Windows), followed by regular-file
+///   `fstat` and post-lock `fstatat(AT_SYMLINK_NOFOLLOW)` `file_id()` verification. Sibling threads
+///   mutually exclude each other, children never inherit locks, and slot files are never unlinked.
+/// - Deadlock-freedom: every invocation owns one implicit self-token without acquiring a lock file;
+///   directory slots cap parallel workers above that baseline while recording the first worker in
+///   the pool whenever a slot is free so solo and racing runs avoid overshoot.
+///
+/// Environment controls:
+/// - `BLOOD_JOBSERVER`: `"off"` / `"0"` / `"none"` / `"false"` disables coordination; an absolute
+///   directory path selects an explicit slot directory; unset / `"auto"` / `"on"` / `"1"` uses
+///   `$XDG_RUNTIME_DIR/blood-jobserver` (when absolute, uid-owned, and `0700`) or
+///   `/tmp/blood-jobserver-<uid>` on POSIX, and `%LOCALAPPDATA%\blood-jobserver` (else `%TEMP%` /
+///   `%TMP%`) on Windows.
+/// - `BLOOD_JOBSERVER_SLOTS`: optional positive decimal override (`1..=64`) for the pool slot cap.
+///   Precedence: `BLOOD_JOBSERVER_SLOTS` -> explicit `BLOOD_JOBS` (if `> 64`, coordination falls
+///   open so explicit widths above the slot ceiling stay exact) -> `ram_aware_jobs_default` using
+///   effective cores (clamped by Linux cgroup v2 `cpu.max`) and available memory (Linux
+///   `/proc/meminfo` `MemAvailable` and cgroup v2 `min(memory.max, memory.high) -
+///   (memory.current - inactive_file)` — `memory.swap.max` is parsed separately without
+///   capping or adding to RAM — falling back to physical host RAM).
+/// - Determinism: slot indices only bound how many workers execute concurrently; callers always
+///   reassemble outputs and diagnostics in deterministic plan order.
+namespace blood.drive_core;
+
+/// Maximum number of per-slot lock files scanned in one jobserver directory.
+pub const JOBSERVER_MAX_SLOTS: u64 = 64u64
+
+/// Outcome of [[jobserver_try_acquire_fd]]: `Acquired` carries an owned slot descriptor
+/// (`>= 0`, release via [[jobserver_release_fd]]), `Busy` means at least one slot was locked
+/// (`EAGAIN`) and no slot could be acquired, and `Unsupported` means locking is unsupported
+/// (`ENOLCK`, `ENOTSUP`, `ENOSYS`) or every slot failed with a non-contention operational error,
+/// signalling callers to degrade to local execution.
+@derive(Copy, Eq)
+pub enum JobAcquire { Acquired { fd: i32 }, Busy, Unsupported }
+
+/// Internal single-slot outcome: like [[JobAcquire]] plus `Unusable` for a slot that failed
+/// operational checks and may be skipped while scanning the remaining slots.
+@derive(Copy, Eq)
+priv enum SlotAcquire { Acquired { fd: i32 }, Busy, Unsupported, Unusable }
+priv const JS_DIR_CREATE_MODE: u32 = 448u32 // 0o700
+priv const JS_SLOT_CREATE_MODE: u32 = 384u32 // 0o600
+priv const JS_MODE_TYPE_PERM_MASK: u32 = 0xFFFFu32 // S_IFMT | 0o7777
+priv const JS_MODE_PRIVATE_DIR: u32 = 0x41C0u32 // S_IFDIR | 0o700
+priv const JS_PROC_READ_MAX: u64 = 16_384u64
+priv const JS_GIB_BYTES: u64 = 1_073_741_824u64
+priv const CGROUP_V2_ROOT: str = "/sys/fs/cgroup"
+
+/// An opened, verified cross-process jobserver pool. Safe to share across workers while the caller
+/// keeps it alive; close once after all workers return via [[jobserver_close]].
+pub struct JobPool {
+    dir_fd: i32 = -1i32,
+    cap: u64 = 1u64,
+    active: bool = false,
+}
+
+/// A batch of acquired jobserver slot descriptors for a parallel emit fan-out.
+/// Release promptly via `defer blood.drive_core.jobserver_release(mut lease)`.
+pub struct JobLease {
+    fds: Vec<i32>,
+    active: bool,
+}
+
+/// Effective worker width for `wanted` given `lease`: at least `1` (the implicit self-token) when
+/// coordination is active, or `wanted` unchanged when coordination is disabled or unsupported.
+pub fn JobLease.width(lease: JobLease, wanted: u64) -> u64 {
+    let w = if wanted < 1u64 { 1u64 } else { wanted }
+    if !lease.active { return w }
+    let held = lease.fds.len()
+    if held < 1u64 { 1u64 } else if held > w { w } else { held }
+}
+
+/// Transfers ownership of slot descriptor `idx` out of `lease` (`-1` if absent or already taken),
+/// clearing its slot in `lease` so `jobserver_release` never double-closes it.
+pub fn jobserver_take_fd(mut lease: JobLease, idx: u64) -> i32 {
+    if idx >= lease.fds.len() { return -1i32 }
+    let fd = lease.fds[idx]
+    lease.fds[idx] = -1i32
+    fd
+}
+
+priv fn js_inactive() -> JobPool {
+    JobPool { dir_fd: -1i32, cap: 1u64, active: false }
+}
+
+priv fn js_is_disabled_value(raw: str) -> bool {
+    let s = raw.trim()
+    env_value_disabled(s) || s == "false" || s == "FALSE"
+        || s == "OFF" || s == "Off" || s == "NONE"
+}
+
+priv fn js_is_auto_value(raw: str) -> bool {
+    let s = raw.trim()
+    s == "" || s == "1" || s == "auto" || s == "AUTO" || s == "on" || s == "ON"
+}
+
+priv fn js_find_byte(s: str, ch: u8) -> Option<u64> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == ch { return .Some(i) }
+    }
+    .None
+}
+
+priv fn js_rfind_byte(s: str, ch: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == ch { return .Some(i) }
+    }
+    .None
+}
+
+priv fn js_has_dot_or_nul(path: str) -> bool {
+    let n = path.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (path.byte(i) == '/' || path.byte(i) == '\\') { i += 1u64 }
+        let start = i
+        while i < n && path.byte(i) != '/' && path.byte(i) != '\\' {
+            if path.byte(i) == 0u8 { return true }
+            i += 1u64
+        }
+        let seg_len = i - start
+        if seg_len == 1u64 && path.byte(start) == '.' { return true }
+        if seg_len == 2u64 && path.byte(start) == '.' && path.byte(start + 1u64) == '.' { return true }
+    }
+    false
+}
+
+priv fn js_strip_trailing_eol(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && (s.byte(end - 1u64) == '\n' || s.byte(end - 1u64) == '\r') { end -= 1u64 }
+    if end == s.len() { s.clone() } else { s[0u64..end].clone() }
+}
+
+priv fn js_is_abs_windows(path: str) -> bool {
+    if js_has_dot_or_nul(path) || !std.path.is_fully_qualified_win(path) { return false }
+    match std.path.parse_win_prefix(path).kind {
+        std.path.WinPrefixKind.DriveAbs
+        | std.path.WinPrefixKind.Unc
+        | std.path.WinPrefixKind.VerbatimDrive
+        | std.path.WinPrefixKind.VerbatimUnc => true,
+        std.path.WinPrefixKind.Relative
+        | std.path.WinPrefixKind.Rooted
+        | std.path.WinPrefixKind.DriveRel
+        | std.path.WinPrefixKind.Verbatim
+        | std.path.WinPrefixKind.Device => false,
+    }
+}
+
+/// Validates automatic Windows base dir and appends `blood-jobserver` only after confirming
+/// the base itself is fully qualified (a server-only `\\server` cannot become a share root).
+priv fn js_win_auto_dir(base: str) -> Option<str> {
+    let norm_base = trim_trailing_win_seps(base)
+    if norm_base == "" || !js_is_abs_windows(norm_base) { return .None }
+    if path_is_sep(norm_base.byte(norm_base.len() - 1u64)) {
+        .Some("${norm_base}blood-jobserver")
+    } else {
+        .Some("${norm_base}\\blood-jobserver")
+    }
+}
+
+priv fn js_split_posix(path: str) -> Option<(str, str)> {
+    let norm = trim_trailing_slash(path)
+    if norm.len() <= 1u64 || norm.byte(0u64) != '/' || js_has_dot_or_nul(norm) {
+        return .None
+    }
+    let .Some(slash) = js_rfind_byte(norm, 47u8) else { return .None }
+    if slash + 1u64 >= norm.len() { return .None }
+    let parent = if slash == 0u64 { "/" } else { norm[0u64..slash].clone() }
+    let leaf = norm[slash + 1u64..norm.len()].clone()
+    if leaf == "" || leaf == "." || leaf == ".." { return .None }
+    .Some((parent, leaf))
+}
+
+priv fn js_clamp_slots(n: u64) -> u64 {
+    if n < 1u64 { 1u64 } else if n > JOBSERVER_MAX_SLOTS { JOBSERVER_MAX_SLOTS } else { n }
+}
+
+/// Reads a small virtual procfs/cgroupfs file completely up to `max_bytes`.
+/// Returns `None` on open/read error or if the file exceeds `max_bytes` (when `require_eof` is true).
+priv fn js_read_virtual_text(path: str, max_bytes: u64, require_eof: bool) -> Option<str> needs { std.os.Libc } {
+    let opened = try std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0u32)
+    let fd = match move opened {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    // Allocate 1 extra byte when require_eof is true so an exact `max_bytes` file is not mistaken for overflow.
+    let cap = if require_eof { max_bytes + 1u64 } else { max_bytes }
+    let buf: Vec<u8> = Vec.filled(cap, 0u8)
+    let total: u64 = 0u64
+    let ok = true
+    loop {
+        if total >= cap { break }
+        let chunk = buf.slice_mut(total, cap)
+        let r = try std.os.read(fd, mut chunk)
+        match r {
+            .Ok(0u64) => { break }
+            .Ok(got) => { total += got }
+            .Err(_) => { ok = false; break }
+        }
+    }
+    std.os.close_quiet(move fd)
+    if !ok || total == 0u64 || (require_eof && total > max_bytes) { return .None }
+    .Some(std.text.from_utf8_lossy(buf.view_of()[0u64..total]))
+}
+
+priv fn js_parse_first_u64(s: str) -> Option<u64> {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1u64 }
+    let start = i
+    while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1u64 }
+    if i == start { return .None }
+    (try std.num.parse_u64(s[start..i])).ok()
+}
+
+/// Parses `MemAvailable: <kB> kB` from Linux `/proc/meminfo` text into whole GiB (`< 1 GiB` => `0`).
+pub fn js_parse_meminfo_avail_gib(text: str) -> Option<u64> {
+    let n = text.len()
+    let i: u64 = 0u64
+    let prefix = "MemAvailable:"
+    while i < n {
+        let start = i
+        while i < n && text.byte(i) != '\n' { i += 1u64 }
+        let line = text[start..i]
+        if i < n { i += 1u64 }
+        if line.starts_with(prefix) {
+            let kb = js_parse_first_u64(line[prefix.len()..line.len()])?
+            return .Some(kb / 1_048_576u64)
+        }
+    }
+    .None
+}
+
+/// Parses Linux cgroup v2 `cpu.max` (`"<quota> <period>"`) into `Some(max(1, quota / period))`,
+/// returning `None` for `"max"` or malformed values.
+pub fn js_parse_cgroup_cpu_max(text: str) -> Option<u64> {
+    let s = text.trim()
+    if s.starts_with("max") { return .None }
+    let .Some(sp) = js_find_byte(s, 32u8) else { return .None }
+    let quota = (try std.num.parse_u64(s[0u64..sp])).ok()?
+    let period = js_parse_first_u64(s[sp + 1u64..s.len()])?
+    if period == 0u64 { return .None }
+    let q = quota / period
+    .Some(if q < 1u64 { 1u64 } else { q })
+}
+
+/// Parses a Linux cgroup v2 byte-limit or usage value (`memory.max`, `memory.high`,
+/// `memory.swap.max`, or `memory.current`): returns `Some(bytes)` (including `0`) for an
+/// unsigned decimal `u64`, and `None` for `"max"`, empty, signed, malformed, or overflowing text.
+pub fn js_parse_cgroup_u64(text: str) -> Option<u64> {
+    let s = text.trim()
+    if s == "" || s == "max" || s.starts_with("+") { return .None }
+    (try std.num.parse_u64(s)).ok()
+}
+
+priv fn js_min_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(if x < y { x } else { y })
+        (.Some(x), .None) => .Some(x)
+        (.None, .Some(y)) => .Some(y)
+        (.None, .None) => .None
+    }
+}
+
+/// Parsed Linux cgroup v2 memory limits for one cgroup directory (`None` means `"max"`,
+/// missing, or malformed; `Some(0)` preserves an explicit `0` such as `memory.swap.max = 0`).
+@derive(Copy, Eq)
+pub struct CgroupMemLimits {
+    memory_max: Option<u64> = .None,
+    memory_high: Option<u64> = .None,
+    swap_max: Option<u64> = .None,
+}
+
+/// Tighter finite RAM ceiling of `memory.max` (hard cap) and `memory.high` (soft throttle cap),
+/// or `None` when both are `"max"` or absent. Excludes `swap_max` because cgroup v2 bounds swap
+/// separately from RAM (`0` disables swap; it does not cap available RAM).
+pub fn CgroupMemLimits.ram_ceiling(limits: CgroupMemLimits) -> Option<u64> {
+    js_min_opt(limits.memory_max, limits.memory_high)
+}
+
+priv fn js_read_cgroup_u64(path: str) -> Option<u64> needs { std.os.Libc } {
+    let text = js_read_virtual_text(path, 256u64, true)?
+    js_parse_cgroup_u64(text)
+}
+
+/// Reads `memory.max`, `memory.high`, and `memory.swap.max` from one Linux cgroup v2 directory.
+/// Missing, unreadable, symlinked, `"max"`, overflowing, or malformed files yield `None`.
+pub fn js_read_cgroup_mem_limits(dir: str) -> CgroupMemLimits needs { std.os.Libc } {
+    CgroupMemLimits {
+        memory_max: js_read_cgroup_u64("$dir/memory.max"),
+        memory_high: js_read_cgroup_u64("$dir/memory.high"),
+        swap_max: js_read_cgroup_u64("$dir/memory.swap.max"),
+    }
+}
+
+/// Parses the integer value for `key` from Linux cgroup v2 `memory.stat` (`"<key> <bytes>\n"`),
+/// requiring an exact key followed by ASCII space or tab and a decimal integer occupying the rest
+/// of the trimmed line. Returns `None` when absent, malformed, or truncated at `JS_PROC_READ_MAX`.
+pub fn js_parse_cgroup_stat_u64(text: str, key: str) -> Option<u64> {
+    let n = text.len()
+    if key.len() == 0u64 || n <= key.len() { return .None }
+    let i: u64 = 0u64
+    while i < n {
+        let start = i
+        while i < n && text.byte(i) != '\n' { i += 1u64 }
+        let has_nl = i < n
+        let line = text[start..i]
+        if has_nl { i += 1u64 }
+        if !has_nl && n >= JS_PROC_READ_MAX { break }
+        if line.len() > key.len() && line.starts_with(key) {
+            let sep = line.byte(key.len())
+            if sep == ' ' || sep == '\t' {
+                let val = line[key.len() + 1u64..line.len()].trim()
+                if val == "" { return .None }
+                return (try std.num.parse_u64(val)).ok()
+            }
+        }
+    }
+    .None
+}
+
+/// Computes available bytes in a Linux cgroup v2 (`max_b - max(0, cur_b - inactive_file)`), treating
+/// a missing or unparseable `inactive_file` as `0` so live `memory.current` usage is not discarded.
+pub fn js_cgroup_avail_bytes(max_b: u64, cur_b: u64, inactive_file: Option<u64>) -> u64 {
+    let reclaim = inactive_file ?? 0u64
+    let used_b = if cur_b > reclaim { cur_b - reclaim } else { 0u64 }
+    if max_b > used_b { max_b - used_b } else { 0u64 }
+}
+
+priv fn js_linux_cgroup_rel() -> str needs { std.os.Libc } {
+    let .Some(text) = js_read_virtual_text("/proc/self/cgroup", JS_PROC_READ_MAX, true) else { return "" }
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let start = i
+        while i < n && text.byte(i) != '\n' { i += 1u64 }
+        let line = text[start..i]
+        if i < n { i += 1u64 }
+        if line.starts_with("0::") {
+            // Preserve whitespace in cgroup component names; strip only trailing CR/LF.
+            let rel = js_strip_trailing_eol(line[3u64..line.len()].clone())
+            if !js_has_dot_or_nul(rel) && rel.starts_with("/") {
+                return rel
+            }
+        }
+    }
+    ""
+}
+
+@derive(Copy, Eq)
+priv struct CgroupLimits {
+    cpu: Option<u64> = .None,
+    avail_ram_gib: Option<u64> = .None,
+    swap_max: Option<u64> = .None,
+    priv ram_ceiling_gib: Option<u64> = .None,
+}
+
+priv fn js_read_cgroup_tree_limits(root_in: str, rel: str) -> CgroupLimits needs { std.os.Libc } {
+    let root = trim_trailing_slash(root_in)
+    if root == "" { return CgroupLimits {} }
+    let min_cpu: Option<u64> = .None
+    let min_ram_gib: Option<u64> = .None
+    let min_swap_max: Option<u64> = .None
+    let min_ceiling_gib: Option<u64> = .None
+    let full = if rel == "" || rel == "/" || js_has_dot_or_nul(rel) || !rel.starts_with("/") {
+        root.clone()
+    } else if root == "/" {
+        trim_trailing_slash(rel)
+    } else {
+        trim_trailing_slash("$root$rel")
+    }
+    let cur_len = full.len()
+    loop {
+        let cur = full[0u64..cur_len]
+        if js_read_virtual_text("$cur/cpu.max", 256u64, true) is .Some(ct) {
+            min_cpu = js_min_opt(min_cpu, js_parse_cgroup_cpu_max(ct))
+        }
+        let mem = js_read_cgroup_mem_limits(cur)
+        min_swap_max = js_min_opt(min_swap_max, mem.swap_max)
+        if mem.ram_ceiling() is .Some(limit_b) {
+            min_ceiling_gib = js_min_opt(min_ceiling_gib, .Some(limit_b / JS_GIB_BYTES))
+            // Only subtract `memory.current` when it parses cleanly; otherwise cap at `limit_b`
+            // rather than manufacturing zero usage or silently dropping the limit. Exclude
+            // reclaimable `inactive_file` page cache from `memory.stat` (defaulting to `0` when
+            // absent or unparseable) so routine I/O does not serialize the pool to 1 slot.
+            let avail_b: u64 = match js_read_cgroup_u64("$cur/memory.current") {
+                .Some(cur_b) => {
+                    let reclaim: Option<u64> = match js_read_virtual_text("$cur/memory.stat", JS_PROC_READ_MAX, false) {
+                        .Some(st) => js_parse_cgroup_stat_u64(st, "inactive_file")
+                        .None => .None
+                    }
+                    js_cgroup_avail_bytes(limit_b, cur_b, reclaim)
+                }
+                .None => limit_b
+            }
+            min_ram_gib = js_min_opt(min_ram_gib, .Some(avail_b / JS_GIB_BYTES))
+        }
+        if cur_len <= root.len() || cur == root { break }
+        let .Some(slash) = js_rfind_byte(cur, 47u8) else { break }
+        if slash <= root.len() { cur_len = root.len() } else { cur_len = slash }
+    }
+    CgroupLimits { cpu: min_cpu, avail_ram_gib: min_ram_gib, swap_max: min_swap_max, ram_ceiling_gib: min_ceiling_gib }
+}
+
+priv fn js_linux_limits() -> (Option<u64>, Option<u64>) needs { std.os.Libc } {
+    // `MemAvailable:` sits near the top of `/proc/meminfo` (typically line 3); reading the first
+    // 16 KiB without requiring EOF avoids failing on kernels with very long meminfo output.
+    let meminfo_gib: Option<u64> = match js_read_virtual_text("/proc/meminfo", JS_PROC_READ_MAX, false) {
+        .Some(txt) => js_parse_meminfo_avail_gib(txt)
+        .None => .None
+    }
+    let cg = js_read_cgroup_tree_limits(CGROUP_V2_ROOT, js_linux_cgroup_rel())
+    (cg.cpu, js_min_opt(meminfo_gib, cg.avail_ram_gib))
+}
+
+/// Resolves the pool slot cap (`1..=64`) with precedence:
+/// `BLOOD_JOBSERVER_SLOTS` -> explicit `BLOOD_JOBS` (returns `None` when `> 64` so callers fail
+/// open instead of silently capping an explicit width) -> automatic `ram_aware_jobs_default` over
+/// effective cores and available/total RAM.
+pub fn jobserver_resolve_cap(gib_per_worker: u64) -> Option<u64> needs { std.os.Libc } {
+    if parse_jobs_override(env_text("BLOOD_JOBSERVER_SLOTS")) is .Some(n) {
+        return .Some(js_clamp_slots(n))
+    }
+    if env_jobs() is .Some(explicit) {
+        if explicit > JOBSERVER_MAX_SLOTS { return .None }
+        return .Some(explicit)
+    }
+    let cores = std.os.cpu_count()
+    let ram = host_physical_ram_gib()
+    if std.os.target() is .Linux {
+        let (cg_cpu, avail_ram) = js_linux_limits()
+        if cg_cpu is .Some(c) && c < cores { cores = c }
+        // Avoid a second cgroup v2 tree walk on Linux: `js_linux_limits` already returns
+        // `avail_ram <= ram_ceiling_gib`, matching `host_ram_gib`'s cgroup ceiling.
+        ram = js_min_opt(ram, avail_ram)
+    }
+    .Some(js_clamp_slots(ram_aware_jobs_default(cores, ram, gib_per_worker)))
+}
+
+priv fn js_is_private_dir_stat(st: std.sys.CStat, uid: u32) -> bool {
+    let mode = std.sys.stat_mode(st).to_u32()
+    (mode & JS_MODE_TYPE_PERM_MASK) == JS_MODE_PRIVATE_DIR && std.sys.stat_uid(st) == uid
+}
+
+priv fn js_open_private_leaf(parent_path: str, leaf: str, uid: u32, require_private_parent: bool) -> Option<i32> needs { std.os.Libc } {
+    let p_open = try std.os.DirFd.open_dir(parent_path)
+    let pdir = match move p_open {
+        .Ok(d) => d
+        .Err(_) => return .None
+    }
+    defer std.os.DirFd.close_quiet(move pdir)
+    if require_private_parent {
+        let pst = (try pdir.fstatat_bytes(".", 0i32)).ok() ?? return .None
+        if !js_is_private_dir_stat(pst, uid) { return .None }
+    }
+    let opened = try pdir.open_dir_at_nofollow(leaf)
+    let dir: std.os.DirFd = match move opened {
+        .Ok(d) => d
+        .Err(std.os.Errno { code }) => {
+            if code != std.os.ENOENT { return .None }
+            let mk_ok: bool = try {
+                pdir.mkdir_at_bytes(leaf, JS_DIR_CREATE_MODE)?
+                true
+            } catch {
+                std.os.Errno { code: mc } => mc == std.os.EEXIST
+            }
+            if !mk_ok { return .None }
+            let r2 = try pdir.open_dir_at_nofollow(leaf)
+            match move r2 {
+                .Ok(d) => d
+                .Err(_) => return .None
+            }
+        }
+    }
+    let st = (try dir.fstatat_bytes(".", 0i32)).ok() ?? {
+        std.os.DirFd.close_quiet(move dir)
+        return .None
+    }
+    if !js_is_private_dir_stat(st, uid) {
+        std.os.DirFd.close_quiet(move dir)
+        return .None
+    }
+    .Some(std.os.DirFd.into_raw(move dir))
+}
+
+priv fn js_open_win_dir(dir_path: str) -> Option<i32> needs { std.os.Libc } {
+    let dir = trim_trailing_win_seps(dir_path.trim())
+    if !js_is_abs_windows(dir) { return .None }
+    let opened = try std.os.DirFd.open_dir_nofollow(dir)
+    let handle: std.os.DirFd = match move opened {
+        .Ok(d) => d
+        .Err(std.os.Errno { code }) => {
+            if code != std.os.ENOENT { return .None }
+            let mk_ok: bool = try {
+                std.os.mkdir(dir, JS_DIR_CREATE_MODE)?
+                true
+            } catch {
+                std.os.Errno { code: mc } => mc == std.os.EEXIST
+            }
+            if !mk_ok { return .None }
+            let retry_open = try std.os.DirFd.open_dir_nofollow(dir)
+            match move retry_open {
+                .Ok(d) => d
+                .Err(_) => return .None
+            }
+        }
+    }
+    .Some(std.os.DirFd.into_raw(move handle))
+}
+
+/// Opens a jobserver pool from explicit absolute directory `dir_path` and `cap` (`1..=64`), pinned
+/// by an open `DirFd` handle. Fails open (`active == false`) if the directory cannot be created, is
+/// a symlink/junction or non-directory, or fails `0700`/UID checks (on POSIX).
+pub fn jobserver_open_in(dir_path: str, cap: u64) -> JobPool needs { std.os.Libc } {
+    let eff_cap = js_clamp_slots(cap)
+    if std.os.target() is .Wasm { return js_inactive() }
+    if std.os.target() is .Windows {
+        let .Some(raw) = js_open_win_dir(dir_path) else { return js_inactive() }
+        return JobPool { dir_fd: raw, cap: eff_cap, active: true }
+    }
+    let .Some((parent, leaf)) = js_split_posix(dir_path) else { return js_inactive() }
+    let uid = host_geteuid()
+    let .Some(raw) = js_open_private_leaf(parent, leaf, uid, false) else { return js_inactive() }
+    JobPool { dir_fd: raw, cap: eff_cap, active: true }
+}
+
+/// Opens the configured host jobserver pool for a worker tier costing `gib_per_worker` GiB.
+/// Returns an inactive [[JobPool]] when disabled (`BLOOD_JOBSERVER=off`), when explicit
+/// `BLOOD_JOBS` exceeds `64`, when unsupported, or when the slot directory cannot be opened safely
+/// (`0700`/UID on POSIX; non-symlink/junction directory handle on Windows).
+pub fn jobserver_open(gib_per_worker: u64) -> JobPool needs { std.os.Libc } {
+    if std.os.target() is .Wasm { return js_inactive() }
+    let raw_env = std.text.trim(env_text("BLOOD_JOBSERVER"))
+    if js_is_disabled_value(raw_env) { return js_inactive() }
+    let .Some(cap) = jobserver_resolve_cap(gib_per_worker) else { return js_inactive() }
+    if !js_is_auto_value(raw_env) {
+        return jobserver_open_in(raw_env, cap)
+    }
+    if std.os.target() is .Windows {
+        let base = provide { std.sys.SystemEnv } {
+            let b = std.text.trim(std.sys.Env.var("LOCALAPPDATA") ?? "")
+            if b == "" { b = std.text.trim(std.sys.Env.var("TEMP") ?? "") }
+            if b == "" { b = std.text.trim(std.sys.Env.var("TMP") ?? "") }
+            b
+        }
+        let .Some(full) = js_win_auto_dir(base) else { return js_inactive() }
+        return jobserver_open_in(full, cap)
+    }
+    let uid = host_geteuid()
+    let xdg = std.text.trim(provide { std.sys.SystemEnv } { std.sys.Env.var("XDG_RUNTIME_DIR") ?? "" })
+    if xdg.len() > 0u64 && xdg.byte(0u64) == '/' && !js_has_dot_or_nul(xdg) {
+        if js_open_private_leaf(trim_trailing_slash(xdg), "blood-jobserver", uid, true) is .Some(raw) {
+            return JobPool { dir_fd: raw, cap, active: true }
+        }
+    }
+    let leaf = "blood-jobserver-${uid.to_u64()}"
+    match js_open_private_leaf("/tmp", leaf, uid, false) {
+        .Some(raw) => JobPool { dir_fd: raw, cap, active: true }
+        .None => js_inactive()
+    }
+}
+
+/// Closes `pool`'s anchored directory descriptor (if open). Call only after every worker using
+/// `pool` has exited.
+pub fn jobserver_close(pool: JobPool) needs { std.os.Libc } {
+    if pool.dir_fd >= 0i32 {
+        std.os.DirFd.close_quiet(std.os.DirFd.from_raw(pool.dir_fd))
+    }
+}
+
+priv fn js_is_unsupported_lock_errno(code: i32) -> bool {
+    if code == std.os.ENOTSUP || code == std.os.ENOSYS { return true }
+    let enolck: i32 = if std.os.target() is .Linux { 37i32 } else if std.os.target() is .MacOs { 77i32 } else { -1i32 }
+    enolck >= 0i32 && code == enolck
+}
+
+priv fn js_try_lock_slot(pool: JobPool, idx: u64) -> SlotAcquire needs { std.os.Libc } {
+    let name = "slot.$idx"
+    let dir = std.os.DirFd.from_raw(pool.dir_fd)
+    defer { let _ = std.os.DirFd.into_raw(move dir) }
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let f_open = try dir.open_at_bytes(name, flags, JS_SLOT_CREATE_MODE)
+    let fd = match move f_open {
+        .Ok(v) => v
+        .Err(_) => return .Unusable
+    }
+    let st_fd = (try fd.fstat()).ok() ?? {
+        std.os.close_quiet(move fd)
+        return .Unusable
+    }
+    let meta_fd = std.sys.stat_meta(st_fd)
+    if !(meta_fd.kind is std.sys.FileKind.File) {
+        std.os.close_quiet(move fd)
+        return .Unusable
+    }
+    let .Some(want_id) = meta_fd.file_id() else {
+        std.os.close_quiet(move fd)
+        return .Unsupported
+    }
+    let rc: i32 = try {
+        std.os.flock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        0i32
+    } catch {
+        std.os.Errno { code } => code
+    }
+    if rc != 0i32 {
+        std.os.close_quiet(move fd)
+        if rc == std.os.EAGAIN { return .Busy }
+        return if js_is_unsupported_lock_errno(rc) { .Unsupported } else { .Unusable }
+    }
+    // Verify the directory entry still refers to the exact locked regular file (guards against unlinked/renamed slots).
+    let same_inode: bool = match (try dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)).ok() {
+        .Some(st_path) => {
+            let meta_path = std.sys.stat_meta(st_path)
+            meta_path.kind is std.sys.FileKind.File && meta_path.file_id() is .Some(got_id) && got_id == want_id
+        }
+        .None => false
+    }
+    if !same_inode {
+        std.os.close_quiet(move fd)
+        return .Unusable
+    }
+    .Acquired { fd: std.os.into_raw(move fd) }
+}
+
+priv fn js_scan_start(cap: u64) -> u64 needs { std.os.Libc } {
+    let pid = std.os.current_pid().to_u64()
+    let nonce = std.rt.temp_nonce(pid.to_i32(), "js")
+    (pid ^ (nonce >> 4u64) ^ nonce) % cap
+}
+
+/// Non-blocking attempt to acquire one exclusive slot in `0..pool.cap`, starting from a per-call
+/// randomized offset to avoid hot-spotting `slot.0`.
+/// Returns `JobAcquire.Acquired { fd }` with an owned fd (release via [[jobserver_release_fd]]),
+/// `JobAcquire.Busy` when at least one slot was genuinely contended (`EAGAIN`), or
+/// `JobAcquire.Unsupported` when locking is unsupported or every slot failed with a
+/// non-contention operational error.
+pub fn jobserver_try_acquire_fd(pool: JobPool) -> JobAcquire needs { std.os.Libc } {
+    if !pool.active || pool.cap == 0u64 || pool.dir_fd < 0i32 { return .Unsupported }
+    let start = js_scan_start(pool.cap)
+    let rem = pool.cap - start
+    let saw_busy = false
+    for k in 0u64..pool.cap {
+        let idx = if k < rem { start + k } else { k - rem }
+        match js_try_lock_slot(pool, idx) {
+            .Acquired { fd } => return .Acquired { fd }
+            .Unsupported => return .Unsupported
+            .Busy => { saw_busy = true }
+            .Unusable => ()
+        }
+    }
+    if saw_busy { .Busy } else { .Unsupported }
+}
+
+/// Releases one slot descriptor returned by [[jobserver_try_acquire_fd]].
+pub fn jobserver_release_fd(raw_fd: i32) needs { std.os.Libc } {
+    if raw_fd >= 0i32 {
+        std.os.close_quiet(std.os.from_raw(raw_fd))
+    }
+}
+
+@inline
+priv fn js_acquire_sweep(
+    pool: JobPool,
+    wanted: u64,
+    start: u64,
+    try_slot: |u64| -> SlotAcquire,
+    release_fd: |i32| -> (),
+) -> JobLease {
+    let fds: Vec<i32> = []
+    if !pool.active || wanted == 0u64 {
+        return JobLease { fds, active: pool.active }
+    }
+    if pool.cap == 0u64 || pool.dir_fd < 0i32 {
+        return JobLease { fds, active: false }
+    }
+    let goal = if wanted > pool.cap { pool.cap } else { wanted }
+    let origin = start % pool.cap
+    let rem = pool.cap - origin
+    let saw_busy = false
+    for k in 0u64..pool.cap {
+        if fds.len() >= goal { break }
+        let idx = if k < rem { origin + k } else { k - rem }
+        match try_slot(idx) {
+            .Acquired { fd } => { fds.push(fd) }
+            .Busy => { saw_busy = true }
+            .Unsupported => {
+                while fds.len() > 0u64 {
+                    let fd = fds.pop() ?? break
+                    release_fd(fd)
+                }
+                return JobLease { fds, active: false }
+            }
+            .Unusable => ()
+        }
+    }
+    if fds.len() == 0u64 && !saw_busy {
+        return JobLease { fds, active: false }
+    }
+    JobLease { fds, active: true }
+}
+
+/// Non-blocking single-pass attempt to acquire up to `wanted` slots from `pool`, starting from a
+/// per-call randomized offset so at most `pool.cap` slots are probed. If locking is unsupported or
+/// every slot is permanently unusable, releases any already-held slots and returns an inactive
+/// [[JobLease]] (fail-open to `wanted`).
+pub fn jobserver_acquire(pool: JobPool, wanted: u64) -> JobLease needs { std.os.Libc } {
+    if !pool.active || wanted == 0u64 {
+        return JobLease { fds: [], active: pool.active }
+    }
+    if wanted == 1u64 {
+        let fds: Vec<i32> = []
+        match jobserver_try_acquire_fd(pool) {
+            .Acquired { fd } => {
+                fds.push(fd)
+                return JobLease { fds, active: true }
+            }
+            .Busy => return JobLease { fds, active: true }
+            .Unsupported => return JobLease { fds, active: false }
+        }
+    }
+    let start = if pool.cap > 0u64 && pool.dir_fd >= 0i32 {
+        js_scan_start(pool.cap)
+    } else {
+        0u64
+    }
+    js_acquire_sweep(
+        pool,
+        wanted,
+        start,
+        |idx: u64| -> SlotAcquire { js_try_lock_slot(pool, idx) },
+        |fd: i32| -> () { jobserver_release_fd(fd) },
+    )
+}
+
+/// Releases every slot descriptor held by `lease`.
+pub fn jobserver_release(mut lease: JobLease) needs { std.os.Libc } {
+    while lease.fds.len() > 0u64 {
+        let fd = lease.fds.pop() ?? break
+        jobserver_release_fd(fd)
+    }
+}

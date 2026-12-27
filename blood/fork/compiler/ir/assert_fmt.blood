@@ -1,0 +1,208 @@
+/// Shared string-assertion formatting for the BIR VM and the native test runner.
+///
+/// Both engines print the operands of a failed string check, so both call this one helper
+/// instead of keeping separate byte-200 truncations. It depends only on `std`: the native
+/// runner's Emit stage cone must stay free of `blood.eval`.
+namespace blood;
+
+/// Longest string operand printed whole; longer ones get a bounded window and a length tag.
+pub const ASSERT_MAX_STR_BYTES: u64 = 200
+/// Bytes of matching prefix kept before a `!=` mismatch so the differing tail is visible.
+priv const ASSERT_DIFF_LEAD_BYTES: u64 = 40
+/// Framed prefix and closing sentinel emitted by `std.test.fail_msg_tag` /
+/// `std.test.assert_msg_tag` in `std/asserts.blood` so both the BIR VM and native runner print
+/// the message directly instead of a truncated `"..." != ""` comparison.
+pub const FAIL_MSG_PREFIX: str = "\x1eBLOOD_FAIL_MSG_V1\x1f"
+pub const FAIL_MSG_SUFFIX: str = "\x1e"
+/// Generous UTF-8-safe emitted byte cap for framed `fail_msg` / `assert_msg` payloads (tracks
+/// emitted bytes including 4-byte `\xHH` escapes so control-heavy or multi-MB inputs cannot
+/// blow up diagnostic/JSON buffers while keeping 2 KiB / 4 KiB / 8 KiB messages complete).
+pub const FAIL_MSG_MAX_OUT_BYTES: u64 = 16_384u64
+priv const FAIL_MSG_HEX_DIGITS: str = "0123456789abcdef"
+
+/// Quote `s` for a failure message: RFC 8259 escapes plus ASCII DEL (`0x7f`) as `\u007f`.
+/// Ordinary UTF-8 (`é`, `€`, `🚀`) stays readable when `s` has no C1 control
+/// (`U+0080..=U+009F`); if any C1 control is present, `PutStrOptions.escape_non_ascii`
+/// escapes every non-ASCII scalar (`>= U+0080`) in `s` as `\uXXXX` (RFC 8259 JSON escapes).
+/// Mirrors `trace_str_val` so terminal controls never reach stderr raw.
+priv fn quote_assert_str(s: str) -> str {
+    let n: u64 = s.len
+    let has_del: bool = false
+    let has_c1: bool = false
+    for i: u64 in 0..n {
+        let b = s.byte(i)
+        if b == 0x7fu8 {
+            has_del = true
+        } else if b == 0xc2u8 && i + 1 < n {
+            let b2 = s.byte(i + 1)
+            if b2 >= 0x80u8 && b2 <= 0x9fu8 { has_c1 = true }
+        }
+    }
+    if !has_del && !has_c1 { return std.json.encode<str>(s) }
+    let opts = std.json.PutStrOptions { escape_del: true, escape_non_ascii: has_c1 }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.json.push_str_with(mut buf, s, opts)
+    buf.to_str() ?? "\"\""
+}
+
+/// Format one assertion operand: quoted verbatim when short, else a prefix window plus
+/// `… (len N)` so a long string never looks identical to its sibling.
+pub fn format_assert_str(s: str) -> str {
+    if s.len <= ASSERT_MAX_STR_BYTES { return quote_assert_str(s) }
+    let n = s.floor_char_boundary(ASSERT_MAX_STR_BYTES)
+    "${quote_assert_str(s[0u64..n])}… (len ${s.len})"
+}
+
+/// One bounded UTF-8-safe slice of `s` starting near `start`, marked with `…` where cut.
+priv fn format_assert_window(s: str, start: u64, budget: u64) -> str {
+    let lo: u64 = if start >= s.len { s.len } else { s.floor_char_boundary(start) }
+    let rem: u64 = s.len - lo
+    let hi_raw: u64 = if rem > budget { lo + budget } else { s.len }
+    let hi: u64 = s.floor_char_boundary(hi_raw)
+    if hi < lo { hi = lo }
+    let quoted = quote_assert_str(s[lo..hi])
+    let pre = if lo > 0u64 { "…" } else { "" }
+    let suf = if hi < s.len { "…" } else { "" }
+    if lo > 0u64 || hi < s.len { "${pre}${quoted}${suf} (len ${s.len})" } else { quoted }
+}
+
+/// First byte where `a` and `b` differ, or the shorter length when one is a prefix of the other.
+priv fn first_diff_byte(a: str, b: str) -> Option<u64> {
+    let lim: u64 = if a.len < b.len { a.len } else { b.len }
+    for i: u64 in 0..lim {
+        if a.byte(i) != b.byte(i) { return Option.Some { value: i } }
+    }
+    if a.len != b.len { return Option.Some { value: lim } }
+    Option.None
+}
+
+/// 1-based `(line, col)` of `byte_at` in `s`, counting Unicode scalar starts for columns.
+priv fn line_col_at(s: str, byte_at: u64) -> (u64, u64) {
+    let end: u64 = if byte_at > s.len { s.len } else { byte_at }
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    for i: u64 in 0..end {
+        let b = s.byte(i)
+        if (b & 192u8) != 128u8 { col = col + 1u64 }
+        if b == '\n' { line = line + 1u64; col = 1u64 }
+    }
+    (line, col)
+}
+
+
+/// Format `msg[start..end]` as a `std.test.fail_msg` / `assert_msg` payload without `!= ""`.
+/// Escapes terminal-unsafe controls (C0 except `\t` and `\n`, DEL `0x7f`, and C1
+/// `U+0080..=U+009F`) as `\xHH` while preserving printable ASCII, quotes, backslashes, tabs,
+/// newlines, and printable UTF-8 verbatim. Enforces `FAIL_MSG_MAX_OUT_BYTES` on the emitted
+/// byte count (stopping cleanly at a UTF-8 scalar boundary) so multi-MB or control-heavy
+/// payloads cannot blow up diagnostic/JSON buffers.
+priv fn format_fail_msg_range(msg: str, start: u64, end: u64, total_len: u64) -> str {
+    if start > end || end > msg.len() { return "" }
+    let slice_len = end - start
+    let raw_len = if total_len > slice_len { total_len } else { slice_len }
+    if raw_len == 0 { return "" }
+    if raw_len <= FAIL_MSG_MAX_OUT_BYTES && raw_len == slice_len {
+        let needs_escape: bool = for i: u64 in start..end {
+            let b = msg.byte(i)
+            if (b < 32u8 && b != 9u8 && b != 10u8) || b == 0x7fu8 {
+                break true
+            }
+            if b == 0xc2u8 && i + 1u64 < end {
+                let b2 = msg.byte(i + 1u64)
+                if b2 >= 0x80u8 && b2 <= 0x9fu8 {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if !needs_escape { return msg[start..end].clone() }
+    }
+    let cap = if slice_len < FAIL_MSG_MAX_OUT_BYTES + 48 {
+        slice_len + 16
+    } else {
+        FAIL_MSG_MAX_OUT_BYTES + 64
+    }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let i: u64 = start
+    let emitted: u64 = 0u64
+    let truncated = raw_len > slice_len
+    while i < end {
+        let b = msg.byte(i)
+        let ctrl: Option<(u8, u64)> = if b == 0xc2u8 && i + 1 < end {
+            let b2 = msg.byte(i + 1)
+            if b2 >= 0x80u8 && b2 <= 0x9fu8 { .Some((b2, 2)) } else { .None }
+        } else if (b < 32u8 && b != '\t' && b != '\n') || b == 0x7fu8 {
+            .Some((b, 1))
+        } else {
+            .None
+        }
+        if ctrl is .Some((code, step)) {
+            if emitted + 4 > FAIL_MSG_MAX_OUT_BYTES {
+                truncated = true
+                break
+            }
+            out.push_byte('\\')
+            out.push_byte('x')
+            out.push_byte(FAIL_MSG_HEX_DIGITS.byte((code >> 4u8).to_u64()))
+            out.push_byte(FAIL_MSG_HEX_DIGITS.byte((code & 15u8).to_u64()))
+            emitted += 4
+            i += step
+        } else {
+            let step = std.num.min<u64>(std.text.scalar_len(b), end - i)
+            if emitted + step > FAIL_MSG_MAX_OUT_BYTES {
+                truncated = true
+                break
+            }
+            for k: u64 in 0..step {
+                out.push_byte(msg.byte(i + k))
+            }
+            emitted += step
+            i += step
+        }
+    }
+    let prefix = out.to_str() ?? ""
+    if truncated { "${prefix}… (truncated, ${raw_len} bytes total)" } else { prefix }
+}
+
+/// Sanitize and bound a raw failure message to `FAIL_MSG_MAX_OUT_BYTES` emitted bytes (UTF-8-safe),
+/// escaping C0 (except `\t`/`\n`), DEL, and C1 terminal controls as `\xHH`.
+pub fn format_fail_msg(msg: str) -> str {
+    format_fail_msg_range(msg, 0, msg.len(), msg.len())
+}
+
+/// Like [[format_fail_msg]] for a valid UTF-8 `prefix` of a message whose full original length was
+/// `raw_len` bytes, matching `format_fail_msg` on the full string when `prefix` holds at least its
+/// first `FAIL_MSG_MAX_OUT_BYTES` bytes (minus any trailing incomplete UTF-8 scalar).
+pub fn format_fail_msg_prefix(prefix: str, raw_len: u64) -> str {
+    format_fail_msg_range(prefix, 0, prefix.len(), raw_len)
+}
+
+/// Format a failed string comparison. Short operands keep the plain quote-diff form; a long
+/// `!=` mismatch prints the same bounded window around the first differing scalar from both
+/// strings, followed by its exact byte/line/column, so two long strings differing at the tail
+/// never print the same prefix. `op` is the relation that held instead (`!=` or `==`).
+/// Framed `std.test.fail_msg` / `assert_msg` payloads (`FAIL_MSG_PREFIX`..`FAIL_MSG_SUFFIX`)
+/// against `""` are printed directly (bounded by `FAIL_MSG_MAX_OUT_BYTES`) without `!= ""`.
+pub fn format_assert_str_cmp(lhs: str, rhs: str, op: str) -> str {
+    if op == "!=" && rhs.len == 0u64
+        && lhs.len >= FAIL_MSG_PREFIX.len + FAIL_MSG_SUFFIX.len
+        && lhs.starts_with(FAIL_MSG_PREFIX)
+        && lhs.ends_with(FAIL_MSG_SUFFIX)
+    {
+        let end = lhs.len() - FAIL_MSG_SUFFIX.len()
+        return format_fail_msg_range(lhs, FAIL_MSG_PREFIX.len(), end, end - FAIL_MSG_PREFIX.len())
+    }
+    if lhs.len <= ASSERT_MAX_STR_BYTES && rhs.len <= ASSERT_MAX_STR_BYTES {
+        return "${quote_assert_str(lhs)} $op ${quote_assert_str(rhs)}"
+    }
+    if op == "!=" && first_diff_byte(lhs, rhs) is Option.Some { value: raw_diff } {
+        let fl = lhs.floor_char_boundary(raw_diff)
+        let fr = rhs.floor_char_boundary(raw_diff)
+        let diff_at: u64 = if fl < fr { fl } else { fr }
+        let start: u64 = if diff_at > ASSERT_DIFF_LEAD_BYTES { diff_at - ASSERT_DIFF_LEAD_BYTES } else { 0u64 }
+        let (line, col) = line_col_at(lhs, diff_at)
+        return "${format_assert_window(lhs, start, ASSERT_MAX_STR_BYTES)} != ${format_assert_window(rhs, start, ASSERT_MAX_STR_BYTES)}\nfirst diff at byte ${diff_at} (line ${line}, col ${col})"
+    }
+    "${format_assert_str(lhs)} $op ${format_assert_str(rhs)}"
+}

@@ -1,0 +1,1321 @@
+/// Unified hazard table, store-forwarding scan, `VbCapMap` capture tracking, and slot-field isolation.
+namespace blood.prove;
+
+// --- Unified hazard table & store-forwarding scan (replaces compiler/prove/bir_scan.blood) ---
+
+priv fn vb_mem_root(mem: compiler.BirMem) -> u32 {
+    match mem { compiler.BirMem.Root { at } | compiler.BirMem.Through { at, .. } => at.root }
+}
+
+priv fn vb_mem_has_projs(mem: compiler.BirMem) -> bool {
+    match mem { compiler.BirMem.Root { at } | compiler.BirMem.Through { at, .. } => at.projections.len() != 0 }
+}
+
+priv fn vb_mem_place(mem: compiler.BirMem) -> compiler.BirPlace {
+    match mem { compiler.BirMem.Root { at } | compiler.BirMem.Through { at, .. } => at.clone() }
+}
+
+priv fn vb_projs_deref_mut(projs: Vec<compiler.BirProj>) -> bool {
+    for p in projs { if p is compiler.BirProj.Deref { mutable: true, .. } { break true } } else { false }
+}
+
+priv fn vb_place_deref_mut(place: compiler.BirPlace) -> bool { vb_projs_deref_mut(place.projections) }
+
+priv fn vb_mem_deref_mut(mem: compiler.BirMem) -> bool {
+    match mem {
+        compiler.BirMem.Root { at } => vb_place_deref_mut(at)
+        compiler.BirMem.Through { at, path, .. } => vb_place_deref_mut(at) || vb_projs_deref_mut(path)
+    }
+}
+
+/// Whether a `BirPlaceAccess` directly writes, atomically writes, or COW-prepares (writable
+/// `BufSlice`) its target place. Exhaustive over all `BirPlaceAccess` variants so adding or
+/// splitting a writing variant fails to compile here until classified.
+@inline priv fn vb_access_writes_place(acc: compiler.BirPlaceAccess) -> bool {
+    match acc {
+        compiler.BirPlaceAccess.Write | compiler.BirPlaceAccess.BufSliceWrite | compiler.BirPlaceAccess.AtomicWrite => true
+        compiler.BirPlaceAccess.Read | compiler.BirPlaceAccess.Lend | compiler.BirPlaceAccess.AtomicAddr
+        | compiler.BirPlaceAccess.Call { .. } | compiler.BirPlaceAccess.StackCapture { .. } => false
+    }
+}
+
+/// Whether `inst` directly writes through a `BirProj.Deref { mutable: true }` (including
+/// `AtomicWrite`, writable `BufSlice`, and writing ownership overlays). Opaque call and
+/// raw-address writes are handled separately by `bir_opaque_write`, and COW-preparing
+/// `StackCapture` indirect projections are handled by `vb_inst_writes_slot` /
+/// `vb_inst_writes_raw_seq`.
+priv fn vb_inst_deref_mut_write(inst: compiler.BirInst) -> bool {
+    let op_mut = compiler.any_op_place(inst.op, |place, acc| vb_access_writes_place(acc) && vb_place_deref_mut(place))
+    op_mut || vb_own_deref_mut_write(inst.ownership)
+}
+
+/// Whether `place` writes through a pointer indirection: a pointer-backed dynamic sequence
+/// (`Slice`/`Buf`/`Str`, not an inline `Array` or bare stack slot), a `BirProj.Variant` (whose
+/// recursive-enum cell variants dereference a heap cell pointer in `walk_place`; `BirEnumDef` is
+/// not in scope here, so all variants fail closed under `field_alias_hazard`, matching `TakeRec`),
+/// or any `BirProj.Deref`. When `target_is_seq` is true (ops whose `place` names the sequence
+/// itself, e.g. `BufSet`, `StoreLe`, `LaneOp.Store*`, `BufCopyBytes`, `VolatileZero`, `Crypto*`),
+/// the leaf type itself is checked; otherwise only projections count (bare-slot, inline `Field`,
+/// and `UnionField` stores touch the stack slot directly, handled by `vb_inst_writes_addr_exposed`).
+priv fn vb_place_writes_raw_seq(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, place: compiler.BirPlace, target_is_seq: bool) -> bool {
+    let ri = place.root.to_u64()
+    if ri >= f.slots.len() { return true }
+    let cur_ty = f.slots[ri].ty
+    for p in place.projections {
+        match p {
+            compiler.BirProj.Variant | compiler.BirProj.Deref => return true
+            compiler.BirProj.Index => if vb_ty_is_dyn_seq_deep(types, cur_ty, false) { return true }
+            compiler.BirProj.Field | compiler.BirProj.UnionField => ()
+        }
+        cur_ty = compiler.proj_ty(p)
+    }
+    target_is_seq && vb_ty_is_dyn_seq_deep(types, cur_ty, false)
+}
+
+priv fn vb_place_has_indirect_proj(place: compiler.BirPlace) -> bool {
+    for p in place.projections {
+        if p is compiler.BirProj.Index | compiler.BirProj.Variant | compiler.BirProj.Deref { break true }
+    } else { false }
+}
+
+/// Whether `ty` can cross a `ParamConvention.Move` boundary by caller pointer (`RetAbi.Sret` /
+/// `ParamAbi.AggregateByMovePtr`, or an indirect exported `arm_record` pointer), matching
+/// `direct_value(...) is Option.None` and `is_aggregate_ty` in `compiler/codegen/abi.blood`
+/// (failing closed to `true` on all `Enum`s and out-of-range type indices, including empty `types`).
+@inline priv fn vb_ty_may_be_move_ptr(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
+    let tu = ty.to_u64()
+    if tu >= types.len() { return true }
+    match types[tu] {
+        compiler.BirTypeNode.Struct | compiler.BirTypeNode.Enum | compiler.BirTypeNode.Tuple
+        | compiler.BirTypeNode.Array | compiler.BirTypeNode.Simd => true
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar
+        | compiler.BirTypeNode.Slice | compiler.BirTypeNode.Buf | compiler.BirTypeNode.Str
+        | compiler.BirTypeNode.View | compiler.BirTypeNode.Mut | compiler.BirTypeNode.Fn
+        | compiler.BirTypeNode.Closure | compiler.BirTypeNode.RuntimeCell => false
+    }
+}
+
+/// Whether `ty` can stage through an `%areg_<r>` cell in LLVM (matching `uses_reg_cell` in
+/// `compiler/llvm/abi.blood` and `is_aggregate_ty` in `compiler/codegen/abi.blood`, failing closed
+/// to `true` on all `Enum`s and out-of-range type indices). Strictly subsumes `holds_inline_str`.
+@inline priv fn vb_ty_may_use_reg_cell(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
+    let tu = ty.to_u64()
+    if tu >= types.len() { return true }
+    match types[tu] {
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar
+        | compiler.BirTypeNode.Slice | compiler.BirTypeNode.View | compiler.BirTypeNode.Mut => false
+        compiler.BirTypeNode.Struct | compiler.BirTypeNode.Enum | compiler.BirTypeNode.Tuple
+        | compiler.BirTypeNode.Array | compiler.BirTypeNode.Simd | compiler.BirTypeNode.Buf
+        | compiler.BirTypeNode.Str | compiler.BirTypeNode.Fn | compiler.BirTypeNode.Closure
+        | compiler.BirTypeNode.RuntimeCell => true
+    }
+}
+
+@derive(Copy)
+priv enum InteriorMutReach { Inline, Deep }
+
+/// Conservative reachability over `BirTypeNode` for interior mutability when `BirModule` nominal
+/// defs are absent: `Inline` mirrors `inline_interior_mut_leaf(..., InlineRuntimeCell.Include)`
+/// (skipping zero-length `Array`s and pointer/sequence wrappers); `Deep` mirrors
+/// `compiler.interior_mut` (also walking zero-length `Array`s and `View`/`Mut`/`Slice`/`Buf`).
+/// Fails closed (`true`) on `RuntimeCell`, `Struct`/`Enum`, out-of-range type indices, and
+/// step-budget exhaustion.
+priv fn vb_ty_may_be_interior_mut(types: Vec<compiler.BirTypeNode>, ty: u32, reach: InteriorMutReach, mut steps: u64) -> bool {
+    if steps == 0u64 { return true }
+    steps = steps - 1u64
+    let tu = ty.to_u64()
+    if tu >= types.len() { return true }
+    match types[tu] {
+        compiler.BirTypeNode.RuntimeCell | compiler.BirTypeNode.Struct | compiler.BirTypeNode.Enum => true
+        compiler.BirTypeNode.Array { elem, len } => match reach {
+            InteriorMutReach.Inline => len != 0u32 && vb_ty_may_be_interior_mut(types, elem, reach, mut steps)
+            InteriorMutReach.Deep => vb_ty_may_be_interior_mut(types, elem, reach, mut steps)
+        }
+        compiler.BirTypeNode.View { elem } | compiler.BirTypeNode.Mut { elem }
+        | compiler.BirTypeNode.Slice { elem } | compiler.BirTypeNode.Buf { elem } => match reach {
+            InteriorMutReach.Inline => false
+            InteriorMutReach.Deep => vb_ty_may_be_interior_mut(types, elem, reach, mut steps)
+        }
+        compiler.BirTypeNode.Tuple { items } => {
+            for item in items {
+                if vb_ty_may_be_interior_mut(types, item, reach, mut steps) { break true }
+            } else { false }
+        }
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar
+        | compiler.BirTypeNode.Simd | compiler.BirTypeNode.Str
+        | compiler.BirTypeNode.Fn | compiler.BirTypeNode.Closure => false
+    }
+}
+
+/// Whether a `MakeStackFn` `ByPlace` capture runs `walk_place(..., true)` in LLVM's
+/// `env_capture_cell` (`compiler/llvm/calls/captures.blood:55`): true for non-`Read` conventions,
+/// and for `Read` whenever the captured place (unwrapping thin `View` layers and stopping at wide
+/// `view str` / `view [T]`, which pass as `UnpackedSlice`) can map to `RefAccess.SharedInteriorMut`
+/// in `param_abi` (mirroring `ha_read_place_is_writable` in `compiler/codegen/heap_alloc.blood`).
+/// Fails closed (`true`) on out-of-range slots/types or view-chain depth >= 16.
+priv fn vb_stack_capture_is_writable(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, place: compiler.BirPlace, convention: compiler.ParamConvention) -> bool {
+    if !(convention is compiler.ParamConvention.Read) { return true }
+    if place.root.to_u64() >= f.slots.len() { return true }
+    let cur = compiler.place_ty(f, place)
+    for _: u64 in 0..16 {
+        let tu = cur.to_u64()
+        if tu >= types.len() { return true }
+        match types[tu] {
+            compiler.BirTypeNode.View { elem } => {
+                let eu = elem.to_u64()
+                if eu >= types.len() { return true }
+                if types[eu] is compiler.BirTypeNode.Str | compiler.BirTypeNode.Slice { return false }
+                cur = elem
+            }
+            _ => {
+                let steps = 64u64
+                return vb_ty_may_be_interior_mut(types, cur, InteriorMutReach.Inline, mut steps)
+            }
+        }
+    }
+    true
+}
+
+/// Matches ownership overlays that may write or COW-prepare `access` (`NativeCode.prepare` also
+/// calls `writable_path` on `Lend { kind: Mut }`).
+priv fn vb_any_own_write_mem(own: Option<compiler.OwnershipOp>, pred: |compiler.BirMem| -> bool) -> bool {
+    match own {
+        Option.Some { value: compiler.OwnershipOp.Fill { access, .. } }
+        | Option.Some { value: compiler.OwnershipOp.Replace { access, .. } }
+        | Option.Some { value: compiler.OwnershipOp.Drop { access, .. } }
+        | Option.Some { value: compiler.OwnershipOp.Take { access, .. } }
+        | Option.Some { value: compiler.OwnershipOp.Lend { access, kind: compiler.BirLoanKind.Mut, .. } }
+        | Option.Some { value: compiler.OwnershipOp.BeginEdit { access, .. } }
+        | Option.Some { value: compiler.OwnershipOp.CommitEdit { access, .. } } => pred(access)
+        Option.Some { value: compiler.OwnershipOp.Read | compiler.OwnershipOp.Copy | compiler.OwnershipOp.CopyReg | compiler.OwnershipOp.Lend { kind: compiler.BirLoanKind.View, .. } | compiler.OwnershipOp.LendValue | compiler.OwnershipOp.End | compiler.OwnershipOp.DropValue | compiler.OwnershipOp.ScopeEnd } | Option.None => false
+    }
+}
+
+/// Covers projected ownership writes (`Fill`/`Replace`/`Drop`/`Take`/`Lend { Mut }`/`BeginEdit`/
+/// `CommitEdit`, checked before `bir_no_write` so `LoadPlace`+`Take` and `DropSlot`+`Drop` are
+/// caught; only `access.at` is walked at runtime because `BirMem.Through.path` is coverage-only)
+/// and every writing op outside `bir_opaque_write` (below) that can store bytes through a dynamic
+/// sequence's data pointer or recursive-enum cell (`BirProj.Variant`), COW-rewrite an indexed
+/// buffer handle (`BufSlice { writable: true }` or writable `MakeStackFn` `ByPlace` captures,
+/// including `Read` `SharedInteriorMut` captures), or zero a recursive-enum cell field (`TakeRec`).
+/// Called only when `field_alias_hazard` is true.
+priv fn vb_inst_writes_raw_seq(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, inst: compiler.BirInst) -> bool {
+    if vb_any_own_write_mem(inst.ownership, |access| match access {
+        compiler.BirMem.Root { at } | compiler.BirMem.Through { at, .. } => vb_place_writes_raw_seq(types, f, at, false)
+    }) { return true }
+    if bir_no_write(inst.op) { return false }
+    match inst.op {
+        compiler.BirOp.StorePlace { place, .. } | compiler.BirOp.BufSlice { place, writable: true, .. } => vb_place_writes_raw_seq(types, f, place, false)
+        compiler.BirOp.SwapPlaces { a, b } => vb_place_writes_raw_seq(types, f, a, false) || vb_place_writes_raw_seq(types, f, b, false)
+        compiler.BirOp.MakeStackFn { captures, .. } => {
+            for c in captures {
+                if c is compiler.BirCallArg.ByPlace { place, convention }
+                    && vb_stack_capture_is_writable(types, f, place, convention)
+                    && vb_place_writes_raw_seq(types, f, place, false)
+                {
+                    break true
+                }
+            } else { false }
+        }
+        compiler.BirOp.TakeRec => true
+        compiler.BirOp.BufGet { source: compiler.BirBufRead.Place { place }, take: true, .. }
+        | compiler.BirOp.BufSet { place, .. } | compiler.BirOp.StoreLe { place, .. }
+        | compiler.BirOp.LaneOp { kind: compiler.LaneOpKind.Store | compiler.LaneOpKind.StoreSlice, place: Option.Some { value: place }, .. }
+        | compiler.BirOp.BufCopyBytes { place, .. } | compiler.BirOp.BufPush { place, .. } | compiler.BirOp.BufPushWithinCap { place, .. }
+        | compiler.BirOp.BufPop { place, .. } | compiler.BirOp.BufTruncate { place, .. }
+        | compiler.BirOp.BufDropFrom { place, .. } | compiler.BirOp.BufGrowU8 { place, .. }
+        | compiler.BirOp.StrPush { place, .. } | compiler.BirOp.VolatileZero { place }
+        | compiler.BirOp.CryptoSha256Blocks { state: place, .. } | compiler.BirOp.CryptoAesCtrXor { dst: place, .. }
+        | compiler.BirOp.CryptoGhashBlocks { tag: place, .. } | compiler.BirOp.CryptoSha512Blocks { state: place, .. }
+        | compiler.BirOp.CryptoSha1Blocks { state: place, .. } => vb_place_writes_raw_seq(types, f, place, true)
+        _ => false
+    }
+}
+
+/// Whether `inst` writes to (or clears via ownership, take/drop, or writable `BufSlice`/capture COW)
+/// a slot satisfying `pred`. Checks ownership overlays before `bir_no_write`, excludes read-only
+/// `LaneOp`, and delegates bare-slot ops to `compiler.any_op_bare_slot` (all bare-slot ops are
+/// writes, pinned in `compiler/bir/local_operands_tests.blood`).
+priv fn vb_inst_writes_slot(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, inst: compiler.BirInst, pred: |u32| -> bool) -> bool {
+    if vb_any_own_write_mem(inst.ownership, |access| pred(vb_mem_root(access))) { return true }
+    if bir_no_write(inst.op) { return false }
+    match inst.op {
+        compiler.BirOp.LaneOp { kind: compiler.LaneOpKind.Store | compiler.LaneOpKind.StoreSlice, place: Option.Some { value: place }, .. } => pred(place.root)
+        compiler.BirOp.LaneOp => false
+        _ => compiler.any_op_bare_slot(inst.op, |slot| pred(slot)) || compiler.any_op_place(inst.op, |place, acc| match acc {
+            compiler.BirPlaceAccess.Write | compiler.BirPlaceAccess.BufSliceWrite | compiler.BirPlaceAccess.AtomicWrite => pred(place.root)
+            // Writable `MakeStackFn` `ByPlace` captures (non-`Read`, or `Read` of interior-mutable
+            // types via `RefAccess.SharedInteriorMut`) run `walk_place(..., true)` at capture time,
+            // which can COW-rewrite a `Buf` header along `Index`/`Variant`/`Deref` projections; bare
+            // captures only take `&slot` and wait until the closure is called.
+            compiler.BirPlaceAccess.StackCapture { convention } =>
+                vb_place_has_indirect_proj(place) && pred(place.root) && vb_stack_capture_is_writable(types, f, place, convention)
+            compiler.BirPlaceAccess.Read | compiler.BirPlaceAccess.Lend | compiler.BirPlaceAccess.AtomicAddr | compiler.BirPlaceAccess.Call { .. } => false
+        })
+    }
+}
+
+/// Whether `inst` writes to a slot whose own storage address escaped (`addr_exposed`), so a
+/// raw-derived thin `view`/`mut` pointer (e.g. `CellLoad<view buf<u8>>(AtomicAddr(b))`) or an
+/// aliased caller-backed parameter slot may observe the update without sharing `inst`'s root slot.
+priv fn vb_inst_writes_addr_exposed(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, inst: compiler.BirInst, addr_exposed: Vec<bool>) -> bool {
+    addr_exposed.len() > 0 && vb_inst_writes_slot(types, f, inst, |s| { let si = s.to_u64(); si < addr_exposed.len() && addr_exposed[si] })
+}
+
+/// Whether `slot` may bind directly to caller-owned storage (`ParamBorrow`, `ParamInout`, or
+/// `ParamSink` whose type can cross via `AggregateByMovePtr` / indirect exported `arm_record`).
+/// Returns `false` for out-of-range slot indices; passing empty `types` fails closed on `ParamSink`.
+@inline priv fn vb_slot_is_param_ref(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, slot: u32) -> bool {
+    let si = slot.to_u64()
+    if si >= f.slots.len() { return false }
+    match f.slots[si].kind {
+        compiler.BirSlotKind.ParamBorrow | compiler.BirSlotKind.ParamInout => true
+        compiler.BirSlotKind.ParamSink => vb_ty_may_be_move_ptr(types, f.slots[si].ty)
+        compiler.BirSlotKind.Local | compiler.BirSlotKind.Temp | compiler.BirSlotKind.ParamValue => false
+    }
+}
+
+/// Public entry point for `vb_slot_is_param_ref` for cross-namespace BIR passes (e.g. `loop_stride`).
+@inline pub fn bir_slot_is_param_ref(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, slot: u32) -> bool {
+    vb_slot_is_param_ref(types, f, slot)
+}
+
+priv fn vb_own_deref_mut_write(own: Option<compiler.OwnershipOp>) -> bool {
+    vb_any_own_write_mem(own, |access| vb_mem_deref_mut(access))
+}
+
+/// Whether `own` may rewrite or lend out `slot`.
+pub fn bir_own_touches(own: compiler.OwnershipOp, slot: u32) -> bool {
+    match own {
+        compiler.OwnershipOp.Take { access, .. } | compiler.OwnershipOp.Lend { access, .. }
+        | compiler.OwnershipOp.Fill { access, .. } | compiler.OwnershipOp.Replace { access, .. }
+        | compiler.OwnershipOp.Drop { access, .. } | compiler.OwnershipOp.BeginEdit { access, .. }
+        | compiler.OwnershipOp.CommitEdit { access, .. } => vb_mem_root(access) == slot
+        compiler.OwnershipOp.ScopeEnd { slots } => slots.contains(slot)
+        compiler.OwnershipOp.Read | compiler.OwnershipOp.Copy | compiler.OwnershipOp.CopyReg | compiler.OwnershipOp.LendValue | compiler.OwnershipOp.End | compiler.OwnershipOp.DropValue => false
+    }
+}
+
+/// Opcodes that neither perform a named/opaque slot write nor mutably expose a slot in
+/// `bir_opaque_write` or `vb_build_write_info_with` (not a raw-memory isolation predicate).
+/// Callers still handle `inst.ownership` overlays and mut-capture havoc. `PerfCounter.NowNs`
+/// is excluded because it is rewritten to zero-arg `BirOp.Call` (`std.rt.monotonic_ns`) after
+/// `plan_unit` inference (`compiler/link/rt.blood`, `compiler/link/decoded.blood`), so treat it
+/// as opaque here to match `Mode.Check` at emit time. `CellLoad` is also excluded because LLVM
+/// (`compiler/llvm/llvm_rt_glue.blood`) and native (`compiler/asm/native.blood`) zero `*addr`
+/// on `owns_buf` (non-`View`) loads (all `CellLoad` ops are excluded because `bir_no_write` is
+/// opcode-only). `VolatileLoad` is excluded too: a device read is a side effect (it can pop a FIFO
+/// or acknowledge an interrupt), so with `VolatileStore` it stays an opaque write in
+/// `bir_opaque_write` and no fact is carried across it.
+@inline
+priv fn bir_no_write(op: compiler.BirOp) -> bool {
+    match op {
+        compiler.BirOp.Const | compiler.BirOp.LoadConstDef | compiler.BirOp.QuoteDef | compiler.BirOp.Copy
+        | compiler.BirOp.Unary | compiler.BirOp.Binary | compiler.BirOp.Cast | compiler.BirOp.MathUnary | compiler.BirOp.CarryArith
+        | compiler.BirOp.BlackBox | compiler.BirOp.LaneBinary | compiler.BirOp.LaneSplat | compiler.BirOp.LaneGet
+        | compiler.BirOp.ContractBegin | compiler.BirOp.ContractEnd | compiler.BirOp.UnwindBegin | compiler.BirOp.InterruptTake | compiler.BirOp.CpuHas | compiler.BirOp.UnwindEnd
+        | compiler.BirOp.TraceFail | compiler.BirOp.MonotonicNs | compiler.BirOp.WallNs
+        | compiler.BirOp.PerfCounter { counter: compiler.PerfCounter.HeapAllocs | compiler.PerfCounter.HeapBytes | compiler.PerfCounter.BufferCopies | compiler.PerfCounter.Steps, .. }
+        | compiler.BirOp.TestCheck | compiler.BirOp.TargetLinux | compiler.BirOp.TypeSize | compiler.BirOp.SiteHere | compiler.BirOp.MakeStruct
+        | compiler.BirOp.RtCellAddr | compiler.BirOp.CurrentTid | compiler.BirOp.TargetOs | compiler.BirOp.RtSlicePtr | compiler.BirOp.Crc32Ieee
+        | compiler.BirOp.MakeTuple | compiler.BirOp.MakeArrayRepeat | compiler.BirOp.ExtractField | compiler.BirOp.MakeEnum
+        | compiler.BirOp.ExtractEnumTag | compiler.BirOp.ExtractEnumField | compiler.BirOp.ConstructRec
+        | compiler.BirOp.ReadRecTag | compiler.BirOp.LoadPlace | compiler.BirOp.CheckBounds
+        | compiler.BirOp.StrConst | compiler.BirOp.StrLen | compiler.BirOp.StrSlice | compiler.BirOp.StrEq
+        | compiler.BirOp.StrByte | compiler.BirOp.StrConcat | compiler.BirOp.StrFromChar | compiler.BirOp.StrFromUtf8Unchecked
+        | compiler.BirOp.LoadLe | compiler.BirOp.SliceSub | compiler.BirOp.BufNew | compiler.BirOp.BufFilled
+        | compiler.BirOp.BufLen | compiler.BirOp.BufStrView | compiler.BirOp.SliceLen | compiler.BirOp.ArenaSave
+        | compiler.BirOp.ArenaRestore | compiler.BirOp.ArenaAllocSlice | compiler.BirOp.ArenaEmptySlice
+        | compiler.BirOp.MakeFn | compiler.BirOp.RtLoadU8 | compiler.BirOp.RtLoadU64 | compiler.BirOp.RtMemcmp
+        | compiler.BirOp.RtAlloc | compiler.BirOp.RtAtomicLoadU64 | compiler.BirOp.RtStateGet | compiler.BirOp.RtTrap
+        | compiler.BirOp.RtStrParts | compiler.BirOp.RtStrFromParts | compiler.BirOp.RtSliceFromParts | compiler.BirOp.RtBindBorrow
+        | compiler.BirOp.RtJobParts | compiler.BirOp.RtBufFromParts | compiler.BirOp.AtomicLoad | compiler.BirOp.AtomicFence
+        | compiler.BirOp.BufIntoStr => true
+        _ => false
+    }
+}
+
+/// Whether `op` may write memory without naming its place. `SwapPlaces` and `VolatileZero` name
+/// their target places explicitly (mut-deref targets are caught by `vb_inst_deref_mut_write`).
+priv fn bir_opaque_write(op: compiler.BirOp) -> bool {
+    if bir_no_write(op) { return false }
+    match op {
+        // The 26 non-opaque ops that may write or expose a named place (not in `bir_no_write`).
+        compiler.BirOp.StorePlace | compiler.BirOp.DropSlot | compiler.BirOp.TakeSlot
+        | compiler.BirOp.TakeRec | compiler.BirOp.StrPush | compiler.BirOp.StoreLe
+        | compiler.BirOp.VolatileZero | compiler.BirOp.SwapPlaces | compiler.BirOp.BufGet
+        | compiler.BirOp.BufSet | compiler.BirOp.BufPush | compiler.BirOp.BufPushWithinCap | compiler.BirOp.BufPop
+        | compiler.BirOp.BufTruncate | compiler.BirOp.BufDropFrom | compiler.BirOp.BufCopyBytes
+        | compiler.BirOp.BufGrowU8 | compiler.BirOp.BufSlice | compiler.BirOp.MakeStackFn
+        | compiler.BirOp.LaneOp | compiler.BirOp.CryptoSha256Blocks
+        | compiler.BirOp.CryptoAesCtrXor | compiler.BirOp.CryptoGhashBlocks
+        | compiler.BirOp.CryptoSha512Blocks | compiler.BirOp.CryptoSha1Blocks
+        | compiler.BirOp.LendPlace => false
+        _ => true
+    }
+}
+
+priv fn vb_inst_opaque_write(inst: compiler.BirInst) -> bool { bir_opaque_write(inst.op) || vb_inst_deref_mut_write(inst) }
+
+/// Whether `inst` may rewrite `slot` or hides its effect behind an opaque write.
+/// Callers scanning functions that may carry raw-alias or interior-mutability hazards should use
+/// `bir_slot_hazard_with` with `bir_fn_field_alias_hazard` (or `cfg.flags.has_field_alias_hazard`).
+priv fn bir_slot_hazard(inst: compiler.BirInst, slot: u32) -> bool {
+    if vb_inst_deref_mut_write(inst) { return true }
+    let named = if bir_opaque_write(inst.op) {
+        true
+    } else {
+        compiler.any_op_bare_slot(inst.op, |s| s == slot)
+            || compiler.any_op_place(inst.op, |place, acc| vb_access_writes_place(acc) && place.root == slot)
+    }
+    named || (inst.ownership is Option.Some { value: own } && bir_own_touches(own, slot))
+}
+
+/// Like `bir_slot_hazard`, plus indirect dynamic-sequence/ownership writes and caller-backed
+/// `ParamBorrow`/`ParamInout`/move-pointer `ParamSink` cross-writes when `field_alias_hazard` is true.
+/// Passing empty `types` fails closed on indexed/sequence writes and `ParamSink` move-pointers.
+pub fn bir_slot_hazard_with(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, inst: compiler.BirInst, slot: u32, field_alias_hazard: bool) -> bool {
+    if bir_slot_hazard(inst, slot) { return true }
+    if !field_alias_hazard { return false }
+    if vb_inst_writes_raw_seq(types, f, inst) { return true }
+    vb_slot_is_param_ref(types, f, slot) && vb_inst_writes_slot(types, f, inst, |s| vb_slot_is_param_ref(types, f, s))
+}
+
+/// Source register of the last whole-slot store to `slot` in block `bi` before `ii`, stopping at
+/// `bir_slot_hazard` (and full `bir_slot_hazard_with` when `field_alias_hazard` is true).
+/// Passing empty `types` fails closed on indexed/sequence writes and `ParamSink` move-pointers.
+pub fn bir_prior_src_with(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, bi: u64, ii: u64, slot: u32, field_alias_hazard: bool) -> Option<u32> {
+    if bi >= f.blocks.len() || ii > f.blocks[bi].insts.len() { return Option.None }
+    let k = ii
+    while k > 0 {
+        k = k - 1
+        let inst = f.blocks[bi].insts[k]
+        if inst.op is compiler.BirOp.StorePlace { place, src } && place.root == slot {
+            return if place.projections.len() == 0 { Option.Some { value: src } } else { Option.None }
+        }
+        if bir_slot_hazard_with(types, f, inst, slot, field_alias_hazard) { return Option.None }
+    }
+    Option.None
+}
+
+// --- Bitset `VbCapMap` (bits 0..62 = capture id, bit 63 = unknown; zero `local_operands` allocs) ---
+
+pub const CAP_UNK: u64 = 1u64 << 63
+pub struct VbCapPlace { place: compiler.BirPlace, mutates: bool }
+pub struct VbCapMap { all: Vec<VbCapPlace>, has_mut: bool, regs: Vec<u64>, slots: Vec<u64> }
+
+priv fn vb_can_hold_closure(types: Vec<compiler.BirTypeNode>, ty: u32, depth: u32) -> bool {
+    if depth > 8 || ty.to_u64() >= types.len() { return true }
+    match types[ty.to_u64()] {
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar
+        | compiler.BirTypeNode.Str | compiler.BirTypeNode.Simd => false
+        compiler.BirTypeNode.Array { elem, .. } | compiler.BirTypeNode.Slice { elem }
+        | compiler.BirTypeNode.Buf { elem } | compiler.BirTypeNode.View { elem }
+        | compiler.BirTypeNode.Mut { elem } => vb_can_hold_closure(types, elem, depth + 1)
+        compiler.BirTypeNode.Tuple { items } => for it in items { if vb_can_hold_closure(types, it, depth + 1) { break true } } else { false }
+        _ => true
+    }
+}
+
+priv const ISOLATION_INCOMING: u64 = 1
+priv const ISOLATION_LOCAL: u64 = 2
+priv const ISOLATION_BOTH: u64 = 3
+
+@derive(Copy)
+priv enum CaptureParamSeed { Unknown, Isolated }
+
+@derive(Copy)
+priv enum CaptureMode { Captures, Isolation }
+
+@derive(Copy)
+priv enum CaptureStep { Continue, Bail }
+
+/// Whether `kind` lives inside the current activation frame (`Local` or `Temp`).
+priv fn is_frame_slot(kind: compiler.BirSlotKind) -> bool {
+    kind is .Local | .Temp
+}
+
+/// Whether `slot` is a bare incoming `Closure` or `Fn` parameter (`ParamBorrow`, `ParamValue`,
+/// or `ParamSink`).
+pub fn is_bare_callable_param(
+    types: Vec<compiler.BirTypeNode>,
+    slot: compiler.BirSlot,
+) -> bool {
+    let type_index = slot.ty.to_u64()
+    let is_param = slot.kind is .ParamBorrow | .ParamValue | .ParamSink
+    is_param && type_index < types.len() && types[type_index] is .Closure | .Fn
+}
+
+/// Merge `bits` into `table[index]`, returning `true` when at least one new bit is set.
+priv fn merge_capture_bits(mut table: Vec<u64>, index: u32, bits: u64) -> bool {
+    let pos = index.to_u64()
+    if pos >= table.len() { return false }
+    let next = table[pos] | bits
+    if next != table[pos] {
+        table[pos] = next
+        true
+    } else {
+        false
+    }
+}
+
+priv fn call_args_mask(
+    regs: Vec<u64>,
+    slots: Vec<u64>,
+    args: Vec<compiler.BirCallArg>,
+    unknown: u64,
+) -> u64 {
+    let mask: u64 = 0
+    for arg in args {
+        let bits = match arg {
+            .ByValue { reg, .. } => {
+                let idx = reg.to_u64()
+                if idx < regs.len() { regs[idx] } else { unknown }
+            }
+            .ByPlace { place, .. } => {
+                let idx = place.root.to_u64()
+                if idx < slots.len() { slots[idx] } else { unknown }
+            }
+        }
+        mask = mask | bits
+    }
+    mask
+}
+
+priv fn call_op_mask(
+    regs: Vec<u64>,
+    slots: Vec<u64>,
+    op: compiler.BirOp,
+    unknown: u64,
+) -> u64 {
+    match op {
+        .Call { args, .. } | .CCall { args, .. } => call_args_mask(regs, slots, args, unknown)
+        .CallFn { callee, args, .. } => {
+            let idx = callee.to_u64()
+            let head = if idx < regs.len() { regs[idx] } else { unknown }
+            head | call_args_mask(regs, slots, args, unknown)
+        }
+        _ => 0
+    }
+}
+
+priv fn cap_args_deref_mut(op: compiler.BirOp) -> bool {
+    let args = match op {
+        .Call { args, .. } | .CCall { args, .. } | .CallFn { args, .. } => args
+        _ => return false
+    }
+    for arg in args {
+        if arg is .ByPlace { place, convention }
+            && !(convention is .Read)
+            && vb_place_deref_mut(place) {
+            break true
+        }
+    } else { false }
+}
+
+/// Bitmask of captures reachable from a call op (`CAP_UNK` means all captures in `caps.all`).
+priv fn vb_call_cap_mask(caps: VbCapMap, op: compiler.BirOp) -> u64 {
+    if caps.all.len() == 0 { return 0 }
+    call_op_mask(caps.regs, caps.slots, op, CAP_UNK)
+}
+
+/// Whether `cfg` carries CSR read/def tables populated by `build_bir_cfg_structural`.
+priv fn cfg_has_csr(cfg: BirCfg) -> bool {
+    cfg.inst_d0.len() > 0 && cfg.read_off.len() > 0
+}
+
+/// Union register bits read by `op`, using `cfg`'s CSR read table when populated.
+priv fn read_union_bits(
+    regs: Vec<u64>,
+    cfg: BirCfg,
+    inst_index: u64,
+    op: compiler.BirOp,
+    mut read_buf: Vec<u32>,
+) -> u64 {
+    let bits: u64 = 0
+    if cfg_has_csr(cfg) {
+        let start = cfg.read_off.get(inst_index).to_u64()
+        let end = cfg.read_off.get(inst_index + 1).to_u64()
+        for pos in start..end {
+            let idx = cfg.read_regs.get(pos).to_u64()
+            if idx < regs.len() { bits = bits | regs[idx] }
+        }
+        return bits
+    }
+    read_buf.clear()
+    compiler.op_push_reads(op, mut read_buf)
+    for reg in read_buf {
+        let idx = reg.to_u64()
+        if idx < regs.len() { bits = bits | regs[idx] }
+    }
+    bits
+}
+
+/// Mark every callable-holding slot written by a call's `write_buf` with `unknown`.
+priv fn mark_written_slots(
+    mut slots: Vec<u64>,
+    slot_hold: Vec<bool>,
+    write_buf: Vec<u32>,
+    unknown: u64,
+) -> bool {
+    let updated = false
+    for slot in write_buf {
+        let idx = slot.to_u64()
+        if idx < slot_hold.len() && slot_hold[idx] && merge_capture_bits(mut slots, slot, unknown) {
+            updated = true
+        }
+    }
+    updated
+}
+
+/// Shared monotone, flow-insensitive fixpoint state used for both isolation discovery
+/// (`.Isolation`, two bits: incoming vs. local stack closure) and the final capture bitset map
+/// (`.Captures`, bits `0..62` plus `CAP_UNK`).
+priv struct CaptureFlow {
+    priv mode: CaptureMode
+    priv unknown: u64
+    priv has_csr: bool
+    priv has_mut: bool
+    priv changed: bool
+    priv next_capture: u64
+    priv regs: Vec<u64>
+    priv slots: Vec<u64>
+    priv read_buf: Vec<u32>
+    priv write_buf: Vec<u32>
+}
+
+priv fn CaptureFlow.new(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    mode: CaptureMode,
+    param_seed: CaptureParamSeed,
+    has_mut: bool,
+    reg_hold: Vec<bool>,
+    slot_hold: Vec<bool>,
+) -> CaptureFlow {
+    let unknown = match mode {
+        .Captures => CAP_UNK
+        .Isolation => ISOLATION_BOTH
+    }
+    let reg_count = f.reg_types.len()
+    let slot_count = f.slots.len()
+    let has_csr = cfg_has_csr(cfg)
+    let regs = [
+        if cfg.def_block.get(i) == cfg.nb && reg_hold[i] { unknown } else { 0u64 }
+        for i in 0..reg_count
+    ]
+    let slots = [
+        if !slot_hold[i] || is_frame_slot(f.slots[i].kind) {
+            0u64
+        } else if is_bare_callable_param(types, f.slots[i]) {
+            match mode {
+                .Isolation => ISOLATION_INCOMING
+                .Captures => match param_seed {
+                    .Isolated => 0u64
+                    .Unknown => CAP_UNK
+                }
+            }
+        } else {
+            unknown
+        }
+        for i in 0..slot_count
+    ]
+    CaptureFlow {
+        mode, unknown, has_csr, has_mut, changed: false, next_capture: 0,
+        regs, slots, read_buf: [], write_buf: [],
+    }
+}
+
+priv fn CaptureFlow.merge_reg(mut flow: CaptureFlow, reg: u32, bits: u64) {
+    if merge_capture_bits(mut flow.regs, reg, bits) { flow.changed = true }
+}
+
+priv fn CaptureFlow.merge_slot(mut flow: CaptureFlow, slot: u32, bits: u64) {
+    if merge_capture_bits(mut flow.slots, slot, bits) { flow.changed = true }
+}
+
+priv fn CaptureFlow.reg_bits(flow: CaptureFlow, reg: u32) -> u64 {
+    let idx = reg.to_u64()
+    if idx < flow.regs.len() { flow.regs[idx] } else { 0 }
+}
+
+priv fn CaptureFlow.slot_bits(flow: CaptureFlow, slot: u32) -> u64 {
+    let idx = slot.to_u64()
+    if idx < flow.slots.len() { flow.slots[idx] } else { 0 }
+}
+
+priv fn CaptureFlow.mark_unknown_def(
+    mut flow: CaptureFlow,
+    reg_hold: Vec<bool>,
+    reg: u32,
+) {
+    let idx = reg.to_u64()
+    if reg != std.u32.MAX && idx < reg_hold.len() && reg_hold[idx] {
+        let bits = flow.unknown
+        CaptureFlow.merge_reg(mut flow, reg, bits)
+    }
+}
+
+priv fn CaptureFlow.mark_unknown_defs(
+    mut flow: CaptureFlow,
+    cfg: BirCfg,
+    reg_hold: Vec<bool>,
+    inst_index: u64,
+    op: compiler.BirOp,
+) {
+    if flow.has_csr {
+        let def0 = cfg.inst_d0.get(inst_index)
+        let def1 = if cfg.inst_d1.len() > 0 { cfg.inst_d1.get(inst_index) } else { cfg.nr }
+        CaptureFlow.mark_unknown_def(mut flow, reg_hold, def0)
+        CaptureFlow.mark_unknown_def(mut flow, reg_hold, def1)
+        return ()
+    }
+    let (def0, def1) = compiler.op_defs(op)
+    if def0 is .Some(d) { CaptureFlow.mark_unknown_def(mut flow, reg_hold, d) }
+    if def1 is .Some(d) { CaptureFlow.mark_unknown_def(mut flow, reg_hold, d) }
+}
+
+priv fn CaptureFlow.broadcast_slots(
+    mut flow: CaptureFlow,
+    slot_hold: Vec<bool>,
+    bits: u64,
+) -> CaptureStep {
+    if flow.mode is .Isolation { return .Bail }
+    for idx in 0..slot_hold.len() {
+        if slot_hold[idx] { CaptureFlow.merge_slot(mut flow, idx.to_u32(), bits) }
+    }
+    .Continue
+}
+
+priv fn CaptureFlow.store_place(
+    mut flow: CaptureFlow,
+    f: compiler.BirFunction,
+    slot_hold: Vec<bool>,
+    place: compiler.BirPlace,
+    bits: u64,
+) -> CaptureStep {
+    let root = place.root
+    let root_idx = root.to_u64()
+    if flow.mode is .Isolation
+        && (bits & ISOLATION_LOCAL) != 0
+        && root_idx < f.slots.len()
+        && !is_frame_slot(f.slots[root_idx].kind) {
+        return .Bail
+    }
+    CaptureFlow.merge_slot(mut flow, root, bits)
+    if bits != 0 {
+        let indirect = match flow.mode {
+            .Captures => vb_place_deref_mut(place)
+            .Isolation => vb_place_has_indirect_proj(place)
+        }
+        if indirect { return CaptureFlow.broadcast_slots(mut flow, slot_hold, bits) }
+    }
+    .Continue
+}
+
+priv fn CaptureFlow.step_call(
+    mut flow: CaptureFlow,
+    all: Vec<VbCapPlace>,
+    slot_hold: Vec<bool>,
+    op: compiler.BirOp,
+) -> CaptureStep {
+    // Taint `Inout` / `Move` destination roots before inspecting the call's argument mask.
+    flow.write_buf.clear()
+    compiler.op_push_writes(op, mut flow.write_buf)
+    if mark_written_slots(mut flow.slots, slot_hold, flow.write_buf, flow.unknown) {
+        flow.changed = true
+    }
+    let call_mask = call_op_mask(flow.regs, flow.slots, op, flow.unknown)
+    if flow.mode is .Isolation && call_mask == ISOLATION_BOTH { return .Bail }
+    if call_mask == 0 { return .Continue }
+    if flow.has_mut {
+        match flow.mode {
+            .Captures => {
+                if (call_mask & CAP_UNK) != 0 {
+                    for capture in all {
+                        if !capture.mutates { continue }
+                        let root = capture.place.root
+                        let idx = root.to_u64()
+                        if idx < slot_hold.len() && slot_hold[idx] {
+                            CaptureFlow.merge_slot(mut flow, root, CAP_UNK)
+                        }
+                    }
+                } else {
+                    let count = all.len()
+                    let remaining = call_mask
+                    while remaining != 0 {
+                        let ci = remaining.trailing_zeros()
+                        remaining = remaining & (remaining - 1)
+                        if ci >= count { break }
+                        if !all[ci].mutates { continue }
+                        let root = all[ci].place.root
+                        let idx = root.to_u64()
+                        if idx < slot_hold.len() && slot_hold[idx] {
+                            CaptureFlow.merge_slot(mut flow, root, CAP_UNK)
+                        }
+                    }
+                }
+            }
+            .Isolation if (call_mask & ISOLATION_LOCAL) != 0 => {
+                for capture in all {
+                    if !capture.mutates { continue }
+                    let root = capture.place.root
+                    let idx = root.to_u64()
+                    if idx >= slot_hold.len() || !slot_hold[idx] { continue }
+                    if vb_place_has_indirect_proj(capture.place) { return .Bail }
+                    CaptureFlow.merge_slot(mut flow, root, ISOLATION_BOTH)
+                }
+            }
+            .Isolation => ()
+        }
+    }
+    if cap_args_deref_mut(op) {
+        return CaptureFlow.broadcast_slots(mut flow, slot_hold, call_mask)
+    }
+    .Continue
+}
+
+priv fn CaptureFlow.step(
+    mut flow: CaptureFlow,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    all: Vec<VbCapPlace>,
+    reg_hold: Vec<bool>,
+    slot_hold: Vec<bool>,
+    inst_index: u64,
+    op: compiler.BirOp,
+) -> CaptureStep {
+    match op {
+        .MakeStackFn { dst, captures, .. } => {
+            let bits: u64 = 0
+            for arg in captures {
+                match arg {
+                    .ByPlace { place, .. } => {
+                        match flow.mode {
+                            .Captures => {
+                                let ci = flow.next_capture
+                                bits = bits | (if ci < 63 { 1u64 << ci } else { CAP_UNK })
+                                flow.next_capture = ci + 1
+                            }
+                            .Isolation => bits = bits | ISOLATION_LOCAL
+                        }
+                        bits = bits | CaptureFlow.slot_bits(flow, place.root)
+                    }
+                    .ByValue { reg, .. } => bits = bits | CaptureFlow.reg_bits(flow, reg)
+                }
+            }
+            CaptureFlow.merge_reg(mut flow, dst, bits)
+        }
+        .MakeFn { dst, .. } | .Copy { dst, .. } | .ExtractField { dst, .. }
+        | .ExtractEnumField { dst, .. } | .MakeStruct { dst, .. }
+        | .MakeEnum { dst, .. } | .ConstructRec { dst, .. } | .MakeTuple { dst, .. } => {
+            let bits = read_union_bits(flow.regs, cfg, inst_index, op, mut flow.read_buf)
+            CaptureFlow.merge_reg(mut flow, dst, bits)
+        }
+        .MakeArrayRepeat { dst, elem: src, .. } | .BufFilled { dst, elem: src, .. }
+        | .SliceSub { dst, src, .. } => {
+            let bits = CaptureFlow.reg_bits(flow, src)
+            CaptureFlow.merge_reg(mut flow, dst, bits)
+        }
+        .ArenaAllocSlice { dst, init: src, .. } => {
+            let di = dst.to_u64()
+            let alias = if flow.mode is .Isolation && di < reg_hold.len() && reg_hold[di] {
+                ISOLATION_BOTH
+            } else {
+                0
+            }
+            let bits = CaptureFlow.reg_bits(flow, src) | alias
+            CaptureFlow.merge_reg(mut flow, dst, bits)
+        }
+        .BufSlice { dst, place, .. } => {
+            // `BirTypeNode.Slice` does not separate `[T]` from `mut [T]`, so in isolation mode
+            // seed both the slice register and its backing root when it can hold a closure.
+            let di = dst.to_u64()
+            if flow.mode is .Isolation && di < reg_hold.len() && reg_hold[di] {
+                CaptureFlow.merge_slot(mut flow, place.root, ISOLATION_BOTH)
+            }
+            let bits = CaptureFlow.slot_bits(flow, place.root)
+            CaptureFlow.merge_reg(mut flow, dst, bits)
+        }
+        .LoadPlace { dst, place } | .BufPop { dst, place, .. }
+        | .RtSliceFromParts { dst, place, .. } | .LendPlace { dst, place }
+        | .BufGet { dst, source: .Place { place }, .. } => {
+            let bits = CaptureFlow.slot_bits(flow, place.root)
+            CaptureFlow.merge_reg(mut flow, dst, bits)
+        }
+        .RtBindBorrow { dst, place, src } => {
+            let di = dst.to_u64()
+            if flow.mode is .Isolation && di < reg_hold.len() && reg_hold[di] {
+                CaptureFlow.merge_slot(mut flow, place.root, ISOLATION_BOTH)
+            }
+            let bits = CaptureFlow.slot_bits(flow, place.root) | CaptureFlow.reg_bits(flow, src)
+            CaptureFlow.merge_reg(mut flow, dst, bits)
+        }
+        .TakeSlot { dst, slot } | .TakeRec { dst, owner: slot, .. } => {
+            let bits = CaptureFlow.slot_bits(flow, slot)
+            CaptureFlow.merge_reg(mut flow, dst, bits)
+        }
+        .StorePlace { place, src } | .BufPush { place, elem: src }
+        | .BufSet { place, elem: src, .. }
+        | .BufCopyBytes { place, src: .Some(src), .. } => {
+            let bits = CaptureFlow.reg_bits(flow, src)
+            return CaptureFlow.store_place(mut flow, f, slot_hold, place, bits)
+        }
+        .BufPushWithinCap { dst, place, elem, .. } => {
+            let bits = CaptureFlow.reg_bits(flow, elem)
+            if CaptureFlow.store_place(mut flow, f, slot_hold, place, bits) is .Bail {
+                return .Bail
+            }
+            CaptureFlow.merge_reg(mut flow, dst, bits)
+        }
+        .SwapPlaces { a, b } => {
+            let bits = CaptureFlow.slot_bits(flow, a.root) | CaptureFlow.slot_bits(flow, b.root)
+            if CaptureFlow.store_place(mut flow, f, slot_hold, a, bits) is .Bail { return .Bail }
+            return CaptureFlow.store_place(mut flow, f, slot_hold, b, bits)
+        }
+        .Call | .CallFn | .CCall => {
+            // Non-`RuntimeArg` `CCall` already bailed in isolation via `has_field_alias_hazard`;
+            // `RuntimeArg` (`blood_arg`) rewrites to `BirOp.Call` in `compiler/link/decoded.blood`.
+            if CaptureFlow.step_call(mut flow, all, slot_hold, op) is .Bail { return .Bail }
+            CaptureFlow.mark_unknown_defs(mut flow, cfg, reg_hold, inst_index, op)
+        }
+        .DropSlot | .BufTruncate | .BufDropFrom | .BufGrowU8
+        | .BufCopyBytes { src: .None, .. } | .BufGet { source: .Const, .. } | .PerfCounter => {
+            CaptureFlow.mark_unknown_defs(mut flow, cfg, reg_hold, inst_index, op)
+        }
+        .StrPush | .StoreLe | .VolatileZero | .LaneOp | .CryptoSha256Blocks
+        | .CryptoAesCtrXor | .CryptoGhashBlocks | .CryptoSha512Blocks | .CryptoSha1Blocks => {
+            if flow.mode is .Isolation {
+                let reads = read_union_bits(flow.regs, cfg, inst_index, op, mut flow.read_buf)
+                if reads != 0 { return .Bail }
+            }
+            CaptureFlow.mark_unknown_defs(mut flow, cfg, reg_hold, inst_index, op)
+        }
+        .AtomicLoad | .AtomicStore | .AtomicRmw | .AtomicCmpXchg => {
+            if flow.mode is .Isolation { return .Bail }
+            CaptureFlow.mark_unknown_defs(mut flow, cfg, reg_hold, inst_index, op)
+        }
+        _ => {
+            if flow.mode is .Isolation && !bir_no_write(op) { return .Bail }
+            CaptureFlow.mark_unknown_defs(mut flow, cfg, reg_hold, inst_index, op)
+        }
+    }
+    .Continue
+}
+
+priv fn CaptureFlow.run(
+    mut flow: CaptureFlow,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    all: Vec<VbCapPlace>,
+    reg_hold: Vec<bool>,
+    slot_hold: Vec<bool>,
+) -> CaptureStep {
+    loop {
+        flow.changed = false
+        flow.next_capture = 0
+        let inst_index: u64 = 0
+        for block in f.blocks {
+            for inst in block.insts {
+                let outcome = CaptureFlow.step(
+                    mut flow, f, cfg, all, reg_hold, slot_hold, inst_index, inst.op,
+                )
+                if outcome is .Bail { return .Bail }
+                inst_index += 1
+            }
+        }
+        if !flow.changed { return .Continue }
+    }
+}
+
+/// Decide whether bare incoming callable parameters can skip the initial `CAP_UNK` seed.
+/// At entry they cannot hold a `MakeStackFn` of this activation, so keeping them clear is sound
+/// while incoming and local callables stay disjoint (no relay through a call, non-local store,
+/// indirect write, `@interior_mut` slot or register, raw-alias hazard, or callable slice alias).
+/// Requires a structural CFG with CSR tables: only `build_bir_cfg_structural_cbs` seeds
+/// `@interior_mut` slot and register flags and validates operand bounds up front.
+priv fn CaptureFlow.solve_param_seed(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    all: Vec<VbCapPlace>,
+    has_mut: bool,
+    reg_hold: Vec<bool>,
+    slot_hold: Vec<bool>,
+) -> CaptureParamSeed {
+    if !cfg_has_csr(cfg) || cfg.flags.has_field_alias_hazard || cfg.flags.has_interior_mut_reg {
+        return .Unknown
+    }
+    let slot_count = f.slots.len()
+    let has_candidate = for i in 0..slot_count {
+        if slot_hold[i] && is_bare_callable_param(types, f.slots[i]) { break true }
+    } else { false }
+    if !has_candidate { return .Unknown }
+    let probe = CaptureFlow.new(
+        types, f, cfg, .Isolation, .Unknown, has_mut, reg_hold, slot_hold,
+    )
+    match CaptureFlow.run(mut probe, f, cfg, all, reg_hold, slot_hold) {
+        .Continue => .Isolated
+        .Bail => .Unknown
+    }
+}
+
+priv fn vb_cap_map_with_defs(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+) -> VbCapMap {
+    let all: Vec<VbCapPlace> = []
+    for block in f.blocks {
+        for inst in block.insts {
+            if inst.op is .MakeStackFn { captures, .. } {
+                for arg in captures {
+                    if arg is .ByPlace { place, convention } {
+                        all.push(VbCapPlace {
+                            place: place.clone(),
+                            mutates: !(convention is .Read),
+                        })
+                    }
+                }
+            }
+        }
+    }
+    if all.len() == 0 { return VbCapMap { all, has_mut: false, regs: [], slots: [] } }
+    let reg_count = f.reg_types.len()
+    let slot_count = f.slots.len()
+    let has_mut = for capture in all { if capture.mutates { break true } } else { false }
+    let reg_hold = [vb_can_hold_closure(types, f.reg_types[i], 0) for i in 0..reg_count]
+    let slot_hold = [vb_can_hold_closure(types, f.slots[i].ty, 0) for i in 0..slot_count]
+    let param_seed = CaptureFlow.solve_param_seed(
+        types, f, cfg, all, has_mut, reg_hold, slot_hold,
+    )
+    let solved = CaptureFlow.new(
+        types, f, cfg, .Captures, param_seed, has_mut, reg_hold, slot_hold,
+    )
+    let _ = CaptureFlow.run(mut solved, f, cfg, all, reg_hold, slot_hold)
+    VbCapMap { all, has_mut, regs: move solved.regs, slots: move solved.slots }
+}
+
+priv fn vb_ty_no_inline_borrow(m: compiler.BirModule, abi: compiler.AbiMemo, ty: u32, depth: u32) -> bool {
+    if depth > 16u32 || ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar { .. }
+        | compiler.BirTypeNode.Simd { .. } | compiler.BirTypeNode.Str | compiler.BirTypeNode.Slice { .. }
+        | compiler.BirTypeNode.Buf { .. } => true
+        compiler.BirTypeNode.View { .. } | compiler.BirTypeNode.Mut { .. } | compiler.BirTypeNode.RuntimeCell { .. }
+        | compiler.BirTypeNode.Fn { .. } | compiler.BirTypeNode.Closure { .. } => false
+        compiler.BirTypeNode.Array { elem, .. } => vb_ty_no_inline_borrow(m, abi, elem, depth + 1u32)
+        compiler.BirTypeNode.Tuple { items } => for it in items { if !vb_ty_no_inline_borrow(m, abi, it, depth + 1u32) { break false } } else { true }
+        compiler.BirTypeNode.Struct { def } => match compiler.memo_struct_row(abi, def) {
+            Option.Some { value: si } => !(m.structs[si.to_u64()].repr is compiler.BirRepr.Union) && (for fd in m.structs[si.to_u64()].fields { if !vb_ty_no_inline_borrow(m, abi, fd.ty, depth + 1u32) { break false } } else { true })
+            Option.None => false
+        }
+        compiler.BirTypeNode.Enum { def } => match compiler.memo_enum_row(abi, def) {
+            Option.Some { value: ei } => for v in m.enums[ei.to_u64()].variants {
+                if !(for fd in v.fields { if !vb_ty_no_inline_borrow(m, abi, fd.ty, depth + 1u32) { break false } } else { true }) { break false }
+            } else { true }
+            Option.None => false
+        }
+    }
+}
+
+/// Whether a read-only argument of type `ty` (passed `ByValue` or `ByPlace(Read)`) cannot reach any
+/// mutable reference, runtime cell, `@interior_mut` struct, `linear` handle, `union`, function
+/// pointer/closure, or unresolved/cyclic/over-deep nominal. Mirrors the read-only `ParamBorrow`
+/// contract in `compiler/codegen/abi.blood` (`noalias readonly` on `Read` `RefPtr`),
+/// `compiler/llvm/calls/aliasing.blood` (`ty_read_may_write`), and `vb_ty_read_may_write`
+/// (which already clears `Tuple`/`Array`/`Buf`/`Str`/`View`/`Slice`): `AtomicAddr` on a `ParamBorrow`
+/// stays allowed for read-only inspection, while trusted raw-address runtime intrinsics
+/// (`std/sync/atomic.blood`, Law S3/S4) must not mutate non-`@interior_mut` `ParamBorrow` storage
+/// or leak its address for a later raw-writing callee (interprocedural callee summaries are tracked
+/// in `b2624`). Strictly stricter than `ty_read_may_write`, also rejecting `linear`,
+/// `BirRepr.Union`, and cycles; `depth > 16` caps recursion work (cached clean `1u8` hits are reused).
+/// Returns `1u8` = clean, `2u8` = dirty/cyclic, or `3u8` = depth-truncated.
+/// `memo` stores `1u8` = clean, `2u8` = dirty/cyclic (or active visit), and `d >= 3u8` = truncated
+/// when reached at `depth >= d - 3`, so a deep truncation never poisons a later shallower visit.
+priv fn vb_ty_read_clean_in(m: compiler.BirModule, abi: compiler.AbiMemo, ty: u32, depth: u32, mut memo: Map<u32, u8>) -> u8 {
+    if depth > 16u32 { return 3u8 }
+    if ty.to_u64() >= m.types.len() { return 2u8 }
+    if memo.get_cloned(ty) is Option.Some { value: st } {
+        if st <= 2u8 { return st }
+        if depth >= (st - 3u8).to_u32() { return 3u8 }
+    }
+    memo.insert(ty, 2u8)
+    let res: u8 = match m.types[ty.to_u64()] {
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar { .. }
+        | compiler.BirTypeNode.Simd { .. } | compiler.BirTypeNode.Str => 1u8
+        compiler.BirTypeNode.Mut { .. } | compiler.BirTypeNode.RuntimeCell { .. }
+        | compiler.BirTypeNode.Fn { .. } | compiler.BirTypeNode.Closure { .. } => 2u8
+        compiler.BirTypeNode.View { elem } | compiler.BirTypeNode.Slice { elem }
+        | compiler.BirTypeNode.Buf { elem } | compiler.BirTypeNode.Array { elem, .. } =>
+            vb_ty_read_clean_in(m, abi, elem, depth + 1u32, mut memo)
+        compiler.BirTypeNode.Tuple { items } => {
+            let acc = 1u8
+            for it in items {
+                let r = vb_ty_read_clean_in(m, abi, it, depth + 1u32, mut memo)
+                if r == 2u8 { acc = 2u8; break }
+                if r == 3u8 { acc = 3u8 }
+            }
+            acc
+        }
+        compiler.BirTypeNode.Struct { def } => match compiler.memo_struct_row(abi, def) {
+            Option.Some { value: si } => {
+                let sd = m.structs[si.to_u64()]
+                if sd.interior_mut || sd.linear || sd.repr is compiler.BirRepr.Union { 2u8 }
+                else {
+                    let acc = 1u8
+                    for fd in sd.fields {
+                        let r = vb_ty_read_clean_in(m, abi, fd.ty, depth + 1u32, mut memo)
+                        if r == 2u8 { acc = 2u8; break }
+                        if r == 3u8 { acc = 3u8 }
+                    }
+                    acc
+                }
+            }
+            Option.None => 2u8
+        }
+        compiler.BirTypeNode.Enum { def } => match compiler.memo_enum_row(abi, def) {
+            Option.Some { value: ei } => {
+                let ed = m.enums[ei.to_u64()]
+                if ed.linear { 2u8 }
+                else {
+                    let acc = 1u8
+                    for v in ed.variants {
+                        for fd in v.fields {
+                            let r = vb_ty_read_clean_in(m, abi, fd.ty, depth + 1u32, mut memo)
+                            if r == 2u8 { acc = 2u8; break }
+                            if r == 3u8 { acc = 3u8 }
+                        }
+                        if acc == 2u8 { break }
+                    }
+                    acc
+                }
+            }
+            Option.None => 2u8
+        }
+    }
+    if res == 1u8 { memo.insert(ty, 1u8) }
+    else if res == 3u8 { memo.insert(ty, (depth + 3u32).to_u8()) }
+    res
+}
+
+priv fn vb_collect_read_clean_args(m: compiler.BirModule, abi: compiler.AbiMemo, f: compiler.BirFunction, args: Vec<compiler.BirCallArg>, mut memo: Map<u32, u8>, mut out: Vec<u32>) {
+    if !vb_args_all_read(args) { return () }
+    let need: Vec<u32> = []
+    for a in args {
+        let Option.Some { value: ty } = vb_arg_ty_opt(f, a) else { return () }
+        if vb_ty_read_may_write(m.types, ty, 0) {
+            if vb_ty_read_clean_in(m, abi, ty, 0u32, mut memo) != 1u8 { return () }
+            if !need.contains(ty) { need.push(ty) }
+        }
+    }
+    for ty in need { if !out.contains(ty) { out.push(ty) } }
+}
+
+/// Sorted, deduplicated top-level argument type indices of read-only calls in `f` that fail the
+/// nominal-blind `vb_ty_read_may_write` fast path yet are verified read-clean against `m`'s struct
+/// and enum tables. Performs zero allocation when `f` has no read-only call with an argument
+/// not cleared by the fast path; returns empty when none of those calls are read-clean.
+priv fn vb_compute_read_clean_tys(m: compiler.BirModule, f: compiler.BirFunction, abi: compiler.AbiMemo) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let memo: Map<u32, u8> = Map.new()
+    for blk in f.blocks {
+        for inst in blk.insts {
+            // Mirrors `vb_call_read_only_with`'s argument-bearing arms without cloning `args`.
+            match inst.op {
+                compiler.BirOp.Call { args, .. } => vb_collect_read_clean_args(m, abi, f, args, mut memo, mut out)
+                compiler.BirOp.CallFn { callee, args, .. } if !vb_reg_is_closure(m.types, f, callee) =>
+                    vb_collect_read_clean_args(m, abi, f, args, mut memo, mut out)
+                compiler.BirOp.CCall { errno, sig, args, .. } if vb_is_runtime_arg_ccall(errno, sig, args) =>
+                    vb_collect_read_clean_args(m, abi, f, args, mut memo, mut out)
+                _ => ()
+            }
+        }
+    }
+    if out.len() > 1u64 { out.sort() }
+    out
+}
+
+priv fn vb_place_has_field(p: compiler.BirPlace) -> bool {
+    for pr in p.projections { if pr is compiler.BirProj.Field { return true } }
+    false
+}
+
+/// Whether a `CCall` is the `blood_arg` runtime marker (`compiler/link/rt.blood` `RT_MARKERS` and
+/// `rt_validate_marker_call`), which `rt_args` and `finish_decoded` rewrite into `BirOp.Call` to
+/// `std.rt.arg_at` with the same `args`. Matches the shape enforced by `c_shapes` so `Mode.Infer`
+/// handles the marker identically to its post-decode `Call` in `Mode.Check`.
+priv fn vb_is_runtime_arg_ccall(errno: Option<u32>, sig: compiler.CSignature, args: Vec<compiler.BirCallArg>) -> bool {
+    errno is Option.None && sig.kind is compiler.FfiKind.RuntimeArg && sig.symbol == "blood_arg"
+        && sig.variadic_from is Option.None && !sig.errno
+        && sig.params.len() == 1 && sig.params[0] is compiler.CParam.Int { scalar: compiler.BirScalar.U64 }
+        && sig.ret is compiler.CRet.NullableCStr && sig.callbacks.len() == 0 && args.len() == 1
+}
+
+/// Whether `op` performs non-`RuntimeArg` `CCall`, retired `HostIo`, raw-address atomic, or
+/// raw-memory/runtime-state work that forces whole-function bail-out (`return []`) in both
+/// `vb_compute_slot_field_local_with` and `vb_compute_slot_elem_cand_with_cfg`.
+/// Exhaustive (no wildcard): every new `BirOp` must be classified here so the two analyses
+/// cannot drift apart. `AtomicAddr` is handled per caller (`vb_compute_slot_field_local_with`
+/// bails only on projected `AtomicAddr` and relies on `vb_note_exposed` for unprojected roots;
+/// `vb_compute_slot_elem_cand_with_cfg` bails unconditionally).
+@inline
+priv fn vb_op_bails_slot_isolation(op: compiler.BirOp) -> bool {
+    match op {
+        compiler.BirOp.CCall { errno, sig, args, .. } => !vb_is_runtime_arg_ccall(errno, sig, args)
+        compiler.BirOp.HostIo
+        | compiler.BirOp.AtomicLoad { target: compiler.AtomTarget.Addr { .. }, .. }
+        | compiler.BirOp.AtomicStore { target: compiler.AtomTarget.Addr { .. }, .. }
+        | compiler.BirOp.AtomicRmw { target: compiler.AtomTarget.Addr { .. }, .. }
+        | compiler.BirOp.AtomicCmpXchg { target: compiler.AtomTarget.Addr { .. }, .. }
+        | compiler.BirOp.RtCellAddr | compiler.BirOp.RtSlicePtr | compiler.BirOp.RtStrParts | compiler.BirOp.RtJobParts
+        | compiler.BirOp.RtStoreU8 | compiler.BirOp.RtStoreU64 | compiler.BirOp.RtAtomicStoreU64 | compiler.BirOp.RtAtomicAddI64
+        | compiler.BirOp.RtMemcpy | compiler.BirOp.RtMemmove | compiler.BirOp.CellStore
+        | compiler.BirOp.RtSliceFromParts | compiler.BirOp.RtFree | compiler.BirOp.RtBufFromParts | compiler.BirOp.RtFreeGuarded
+        | compiler.BirOp.RtStrFromParts | compiler.BirOp.CellLoad | compiler.BirOp.RtStateSet
+        | compiler.BirOp.RtAtomicLoadU64 | compiler.BirOp.Park | .VolatileLoad | .VolatileStore => true
+        compiler.BirOp.AtomicLoad { target: compiler.AtomTarget.Place { .. }, .. }
+        | compiler.BirOp.AtomicStore { target: compiler.AtomTarget.Place { .. }, .. }
+        | compiler.BirOp.AtomicRmw { target: compiler.AtomTarget.Place { .. }, .. }
+        | compiler.BirOp.AtomicCmpXchg { target: compiler.AtomTarget.Place { .. }, .. }
+        | compiler.BirOp.Const | compiler.BirOp.LoadConstDef | compiler.BirOp.QuoteDef | compiler.BirOp.Copy | compiler.BirOp.Unary | compiler.BirOp.Binary
+        | compiler.BirOp.Cast | compiler.BirOp.MathUnary | compiler.BirOp.BlackBox | compiler.BirOp.LaneBinary | compiler.BirOp.LaneSplat | compiler.BirOp.LaneGet
+        | compiler.BirOp.ContractBegin | compiler.BirOp.ContractEnd | compiler.BirOp.UnwindBegin | compiler.BirOp.UnwindEnd | compiler.BirOp.TraceFail | compiler.BirOp.MonotonicNs
+        | compiler.BirOp.WallNs | compiler.BirOp.PerfCounter | compiler.BirOp.TestCheck | compiler.BirOp.TargetLinux | compiler.BirOp.SiteHere | compiler.BirOp.MakeStruct
+        | compiler.BirOp.MakeTuple | compiler.BirOp.MakeArrayRepeat | compiler.BirOp.ExtractField | compiler.BirOp.MakeEnum | compiler.BirOp.ExtractEnumTag | compiler.BirOp.ExtractEnumField
+        | compiler.BirOp.ConstructRec | compiler.BirOp.TakeRec | compiler.BirOp.ReadRecTag | compiler.BirOp.LoadPlace | compiler.BirOp.StorePlace | compiler.BirOp.DropSlot
+        | compiler.BirOp.TakeSlot | compiler.BirOp.CheckBounds | compiler.BirOp.StrConst | compiler.BirOp.StrLen | compiler.BirOp.StrSlice | compiler.BirOp.StrEq
+        | compiler.BirOp.StrByte | compiler.BirOp.StrConcat | compiler.BirOp.StrPush | compiler.BirOp.StrFromChar | compiler.BirOp.StrFromUtf8Unchecked | compiler.BirOp.LoadLe
+        | compiler.BirOp.StoreLe | compiler.BirOp.SliceSub | compiler.BirOp.BufNew | compiler.BirOp.BufFilled | compiler.BirOp.BufLen | compiler.BirOp.BufGet
+        | compiler.BirOp.BufSet | compiler.BirOp.BufPush | compiler.BirOp.BufPushWithinCap | compiler.BirOp.BufPop | compiler.BirOp.BufTruncate | compiler.BirOp.BufDropFrom | compiler.BirOp.BufCopyBytes
+        | compiler.BirOp.BufGrowU8 | compiler.BirOp.BufSlice | compiler.BirOp.BufStrView | compiler.BirOp.SliceLen | compiler.BirOp.ArenaSave | compiler.BirOp.ArenaRestore
+        | compiler.BirOp.ArenaAllocSlice | compiler.BirOp.ArenaEmptySlice | compiler.BirOp.Call | compiler.BirOp.MakeFn | compiler.BirOp.MakeStackFn | compiler.BirOp.CallFn
+        | compiler.BirOp.RtLoadU8 | compiler.BirOp.RtLoadU64 | compiler.BirOp.RtMemcmp | compiler.BirOp.RtAlloc | compiler.BirOp.RtStateGet
+        | compiler.BirOp.RtTrap | compiler.BirOp.AtomicFence | compiler.BirOp.AtomicAddr | compiler.BirOp.SwapPlaces | compiler.BirOp.LendPlace
+        | compiler.BirOp.BufIntoStr | compiler.BirOp.VolatileZero | compiler.BirOp.LaneOp | compiler.BirOp.CryptoSha256Blocks | compiler.BirOp.TypeSize | compiler.BirOp.CurrentTid
+        | compiler.BirOp.TargetOs | compiler.BirOp.Crc32Ieee | compiler.BirOp.CryptoAesCtrXor | compiler.BirOp.CryptoGhashBlocks | compiler.BirOp.CryptoSha512Blocks | compiler.BirOp.CryptoSha1Blocks
+        | compiler.BirOp.RtBindBorrow | compiler.BirOp.CarryArith | compiler.BirOp.InterruptTake | compiler.BirOp.CpuHas => false
+    }
+}
+
+/// Whether `op` introduces a raw-address write, raw pointer, or opaque FFI/runtime alias hazard
+/// that can mutate fields or dynamic-sequence headers through a `u64` address without naming the
+/// owning slot. Shares the exhaustive classification of `vb_op_bails_slot_isolation` plus
+/// `AtomicAddr` (so `note_inst_flags`, `walk.blood`'s exposure scans, and copied-element loan
+/// isolation share the raw-memory classification;
+/// `RuntimeArg` `CCall` remains `false`; `Park` and `RtAtomicLoadU64` are included via
+/// `vb_op_bails_slot_isolation` so thread/fiber sync and acquire raw-address loads match
+/// `AtomicLoad { Addr }`).
+@inline
+priv fn vb_op_field_alias_hazard(op: compiler.BirOp) -> bool {
+    op is compiler.BirOp.AtomicAddr || vb_op_bails_slot_isolation(op)
+}
+
+/// Public entry point for `vb_op_field_alias_hazard` for cross-namespace passes (e.g. `own_sink`).
+@inline
+pub fn bir_op_field_alias_hazard(op: compiler.BirOp) -> bool { vb_op_field_alias_hazard(op) }
+
+/// Whether `f` may introduce raw-address or interior-mutability aliasing when only `types` (not
+/// `BirModule` nominal defs) is available, matching `build_bir_cfg`'s `has_field_alias_hazard`:
+/// true when any slot type may reach interior mutability (`InteriorMutReach.Deep`, failing closed
+/// on `Struct`/`Enum`/`RuntimeCell`/OOB/budget exhaustion) or any op matches
+/// `vb_op_field_alias_hazard`.
+pub fn bir_fn_field_alias_hazard(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction) -> bool {
+    for sl in f.slots {
+        let steps = 64u64
+        if vb_ty_may_be_interior_mut(types, sl.ty, InteriorMutReach.Deep, mut steps) { return true }
+    }
+    for b in f.blocks {
+        for inst in b.insts {
+            if vb_op_field_alias_hazard(inst.op) { return true }
+        }
+    }
+    false
+}
+
+/// Frame-owned aggregate slots whose inline fields cannot be mutated by unrelated calls or
+/// dereference writes: `Local`/`Temp`/`ParamValue`, unguarded, free of
+/// `interior_mut` and inline borrows (`View`/`Mut`/`RuntimeCell`/`Fn`/`Closure`), never mutably
+/// exposed, and in a function without non-marker `CCall`, `HostIo`, raw-address atomics, or
+/// raw-memory/runtime-state ops (`vb_op_bails_slot_isolation`), nor projected `AtomicAddr`.
+/// Returns empty when no candidate, field projection, or field-epoch hazard exists.
+priv fn vb_compute_slot_field_local_with(m: compiler.BirModule, f: compiler.BirFunction, mut om: OwnMemo, read_clean: Vec<u32>) -> Vec<bool> {
+    let ns = f.slots.len()
+    let nt = m.types.len()
+    if ns == 0 { return [] }
+    let any_cand = false
+    for si: u64 in 0..ns {
+        let sl = f.slots[si]
+        let tu = sl.ty.to_u64()
+        if !sl.guarded && tu < nt && (sl.kind is compiler.BirSlotKind.Local || sl.kind is compiler.BirSlotKind.Temp || sl.kind is compiler.BirSlotKind.ParamValue) {
+            if m.types[tu] is compiler.BirTypeNode.Struct | compiler.BirTypeNode.Enum | compiler.BirTypeNode.Tuple | compiler.BirTypeNode.Array {
+                any_cand = true; break
+            }
+        }
+    }
+    if !any_cand { return [] }
+    let has_im_slot = for si: u64 in 0..ns {
+        if compiler.interior_mut(m, mut om.abi, f.slots[si].ty) { break true }
+    } else { false }
+    let bad: Vec<bool> = []
+    let has_field = false
+    let has_haz = false
+    for b in f.blocks {
+        for inst in b.insts {
+            if vb_op_bails_slot_isolation(inst.op) { return [] }
+            match inst.op {
+                compiler.BirOp.RtBindBorrow { place, .. } => {
+                    vb_mark_exp(mut bad, ns, place.root.to_u64())
+                }
+                compiler.BirOp.AtomicAddr { place, .. } => {
+                    if place.projections.len() > 0 { return [] }
+                    has_haz = true
+                }
+                compiler.BirOp.AtomicLoad { target, .. } | compiler.BirOp.AtomicStore { target, .. } | compiler.BirOp.AtomicRmw { target, .. } | compiler.BirOp.AtomicCmpXchg { target, .. } => {
+                    if target is compiler.AtomTarget.Place { place } { vb_mark_exp(mut bad, ns, place.root.to_u64()) }
+                }
+                compiler.BirOp.LendPlace { dst, place } => {
+                    if vb_lends_mut(m.types, f, dst) { has_haz = true }
+                    if !has_field && vb_place_has_field(place) { has_field = true }
+                }
+                compiler.BirOp.LoadPlace { place, .. } | compiler.BirOp.StorePlace { place, .. }
+                | compiler.BirOp.SliceLen { place, .. } | compiler.BirOp.BufSet { place, .. }
+                | compiler.BirOp.StoreLe { place, .. } | compiler.BirOp.CheckBounds { place, .. }
+                | compiler.BirOp.BufSlice { place, .. } | compiler.BirOp.BufStrView { place, .. }
+                | compiler.BirOp.ReadRecTag { place, .. } => {
+                    if !has_field && vb_place_has_field(place) { has_field = true }
+                    if !has_haz && !(inst.op is compiler.BirOp.LoadPlace | compiler.BirOp.SliceLen | compiler.BirOp.CheckBounds | compiler.BirOp.BufStrView | compiler.BirOp.ReadRecTag) && vb_place_deref_mut(place) { has_haz = true }
+                }
+                compiler.BirOp.SwapPlaces { a, b } => {
+                    if !has_field && (vb_place_has_field(a) || vb_place_has_field(b)) { has_field = true }
+                    if !has_haz && (vb_place_deref_mut(a) || vb_place_deref_mut(b)) { has_haz = true }
+                }
+                compiler.BirOp.BufLen { source, .. } | compiler.BirOp.BufGet { source, .. } => {
+                    if source is compiler.BirBufRead.Place { place } && !has_field && vb_place_has_field(place) { has_field = true }
+                }
+                _ => {
+                    if !has_haz && (vb_inst_deref_mut_write(inst) || (vb_inst_opaque_write(inst) && (has_im_slot || !vb_call_read_only_with(m.types, f, inst.op, read_clean)))) { has_haz = true }
+                }
+            }
+            if !has_haz && vb_own_deref_mut_write(inst.ownership) { has_haz = true }
+            vb_note_exposed(m.types, f, ns, inst, mut bad)
+        }
+    }
+    if !has_field || !has_haz { return [] }
+    let out = Vec.filled(ns, false)
+    let any = false
+    for si: u64 in 0..ns {
+        if si < bad.len() && bad[si] { continue }
+        let sl = f.slots[si]
+        let tu = sl.ty.to_u64()
+        if !sl.guarded && tu < nt && (sl.kind is compiler.BirSlotKind.Local || sl.kind is compiler.BirSlotKind.Temp || sl.kind is compiler.BirSlotKind.ParamValue) {
+            if m.types[tu] is compiler.BirTypeNode.Struct | compiler.BirTypeNode.Enum | compiler.BirTypeNode.Tuple | compiler.BirTypeNode.Array {
+                if !compiler.interior_mut(m, mut om.abi, sl.ty) && vb_ty_no_inline_borrow(m, om.abi, sl.ty, 0u32) {
+                    out[si] = true; any = true
+                }
+            }
+        }
+    }
+    if any { out } else { [] }
+}

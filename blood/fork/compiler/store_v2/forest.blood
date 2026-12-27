@@ -1,0 +1,533 @@
+namespace blood.store_v2
+
+/// All addresses in a forest name immutable bytes. A miss here is *not* a
+/// negative query result. It is a demand on the host's page admission loop.
+@derive(Copy)
+pub struct Demand { pub address: blood_core.ContentDigest, pub damaged: bool = false }
+
+/// Sparse 64 x 64 radix directory. Routing uses a portable hash of the entire
+/// encoded key; collisions share a sorted leaf, never a logical identity.
+@derive(Eq, bind.Pack, Copy)
+pub struct Link { slot: u64, address: blood_core.ContentDigest }
+
+@derive(Eq, bind.Pack)
+pub struct Cell { key: Vec<u8>, value: Vec<u8> }
+
+pub struct Change { priv key: Vec<u8>, value: Option<Vec<u8>>, priv route: u64 }
+
+pub struct Difference { key: Vec<u8>, old: Option<Vec<u8>>, new: Option<Vec<u8>> }
+
+@derive(Eq, Copy)
+pub enum RouteSlot { Definitions, Bindings, Assets, Names, Candidates }
+
+@derive(Copy)
+priv enum TopState { Empty, Pending, Ready, Damaged }
+
+@derive(Copy)
+priv enum DirState {
+    Empty
+    Pending(blood_core.ContentDigest)
+    Ready(u64)
+    Damaged(blood_core.ContentDigest)
+}
+
+priv enum IndexState { Empty, Pending, Ready(Indexes), Damaged(blood_core.ContentDigest) }
+
+@derive(Copy, Eq)
+priv enum LeafState {
+    Empty
+    Pending
+    Ready { start: u64, count: u64 }
+    Damaged
+}
+
+/// Waiting slot for an absent leaf digest in `PinRoute.pending_leaves`.
+/// When two slots or trees share an absent digest, it degrades to `.Shared`
+/// and both stay `.Pending` (falling back to [[leaf_range]]).
+@derive(Copy, Eq)
+priv enum PendingLeaf {
+    One { slot: RouteSlot, index: u32 }
+    Shared
+}
+
+/// Packed byte bounds of one validated `(key, value)` cell inside a radix leaf.
+@derive(Copy)
+priv struct LeafSpan {
+    priv k_start: u32
+    priv k_end: u32
+    priv v_start: u32
+    priv v_end: u32
+}
+
+priv struct RootRoute {
+    root: blood_core.ContentDigest = blood_core.ContentDigest.zero()
+    top: TopState = .Empty
+    pending_mids: u64 = 0
+    mids: Vec<DirState> = []
+    leaves: Vec<blood_core.ContentDigest> = []
+    priv leaf_states: Vec<LeafState> = []
+    priv leaf_heads: Vec<u64> = []
+    priv leaf_spans: Vec<LeafSpan> = []
+    priv indexed_leaves: std.BTreeMap<blood_core.ContentDigest, LeafState> = std.BTreeMap.new()
+}
+
+priv struct PinRoute {
+    admit_gen: u64 = 0
+    priv leaves_indexed: bool = false
+    indexes_at: blood_core.ContentDigest = blood_core.ContentDigest.zero()
+    indexes_state: IndexState = .Empty
+    priv pending_leaves: std.BTreeMap<blood_core.ContentDigest, PendingLeaf> = std.BTreeMap.new()
+    definitions: RootRoute = RootRoute {}
+    bindings: RootRoute = RootRoute {}
+    assets: RootRoute = RootRoute {}
+    names: RootRoute = RootRoute {}
+    candidates: RootRoute = RootRoute {}
+    references: RootRoute = RootRoute {}
+}
+
+pub struct Forest {
+    priv objects: Map<blood_core.ContentDigest, Vec<u8>>
+    priv pending: Vec<blood_core.ContentDigest>
+    /// Digests resident in `objects` only from lazy indexed `$dir/backing` reads (always a subset
+    /// of `objects`; only `stage_at` promotes an entry to local, as `admit` skips resident ones).
+    priv backing_admitted: Set<blood_core.ContentDigest> = Set.new()
+    /// Strictly increasing `pending` indices promoted from `backing_admitted`, restored in place
+    /// on `rewind` so aborted prepares keep monotonic residency unless backing was cleared.
+    priv promoted: Vec<u64> = []
+    priv table: Vec<u8> = []
+    priv table_at: Option<(u64, blood_core.SnapshotId)> = .None
+    priv std_prefix: Option<StdIndex> = .None
+    priv std_raw: StdPack = .Lazy
+    priv backing: Vec<u8>
+    priv ranges: Map<blood_core.ContentDigest, (u64, u64)>
+    priv resident_gen: u64 = 0
+    priv route: PinRoute = PinRoute {}
+}
+
+pub fn Forest.new() -> Forest { Forest { objects: [], pending: [], backing: [], ranges: [] } }
+
+pub fn Forest.mark(f: Forest) -> u64 { f.pending.len() }
+
+pub fn Forest.staged(f: Forest) -> [blood_core.ContentDigest] from { f } { f.pending.view_of() }
+
+pub fn Forest.saved(mut f: Forest) {
+    f.pending.clear()
+    f.promoted.clear()
+}
+
+pub fn Forest.resident(f: Forest) -> u64 { f.objects.len() }
+
+pub fn Forest.rewind(mut f: Forest, mark: u64) {
+    if f.pending.len() <= mark { return }
+    while f.pending.len() > mark {
+        let idx = f.pending.len() - 1
+        let h = f.pending.pop() ?? break
+        if f.promoted.len() != 0 && f.promoted[f.promoted.len() - 1] == idx {
+            let _ = f.promoted.pop() ?? break
+            let _ = f.backing_admitted.insert(h)
+        } else {
+            let _ = f.objects.remove(h)
+        }
+    }
+    f.route = PinRoute {}
+    f.resident_gen += 1
+}
+
+/// A damaged genesis slot fails closed (`damaged`), never as a miss the host
+/// would try to satisfy from somewhere else.
+pub fn Forest.bytes(f: Forest, h: blood_core.ContentDigest) -> [u8] from { f } fails { Demand } {
+    if f.objects.get_view(h) is .Some(bytes) { return bytes.view_of() }
+    if f.ranges.get_cloned(h) is .Some((lo, hi)) { return f.backing.view_of()[lo..hi] }
+    if f.std_prefix is .Some(g) {
+        match f.std_raw {
+            .Resident(raw) => {
+                if std_index_range(g, raw.view_of(), h)? is .Some((lo, hi)) {
+                    return raw.view_of()[lo..hi]
+                }
+            }
+            .Lazy => {
+                // Check the slot so a damaged slot still fails closed (`damaged: true`)
+                // instead of reporting a satisfiable miss; a valid unloaded slot demands `h`.
+                let _ = std_index_slot(g, g.stamp.len, h)?
+            }
+        }
+    }
+    fail Demand { address: h }
+}
+
+pub fn Forest.admit(mut f: Forest, h: blood_core.ContentDigest, move bytes: Vec<u8>) fails { Demand } {
+    if blood_core.blob_id(bytes) != h { fail Demand { address: h, damaged: true } }
+    forest_admit_verified(mut f, h, move bytes)
+}
+
+/// Package-private [[Forest.admit]] helper for bytes whose digest a caller already verified equals `h`.
+priv fn forest_admit_verified(mut f: Forest, h: blood_core.ContentDigest, move bytes: Vec<u8>) {
+    if !f.has(h) {
+        if f.route.pending_leaves.len() != 0 {
+            forest_index_pending_leaf(mut f.route, h, bytes.view_of())
+        }
+        f.objects.insert(h, move bytes)
+        f.resident_gen += 1
+    }
+}
+
+pub fn Forest.stage(mut f: Forest, move bytes: Vec<u8>) -> blood_core.ContentDigest {
+    f.stage_at(blood_core.blob_id(bytes), move bytes)
+}
+
+/// [[Forest.stage]] for bytes whose address a worker already hashed: `h` is
+/// `blob_id(bytes)`, so dedup and staging order stay exactly the serial ones.
+/// Deduplicate only against local `objects` (not attached backing,
+/// `std_prefix`, or lazily loaded `backing_admitted` pages) so a newly staged
+/// object matching an unreferenced backing page is promoted into `pending`
+/// until publication and survives backing eviction or repacking.
+pub fn Forest.stage_at(
+    mut f: Forest, h: blood_core.ContentDigest, move bytes: Vec<u8>,
+) -> blood_core.ContentDigest {
+    let before = f.objects.len()
+    if f.route.pending_leaves.len() != 0 {
+        forest_index_pending_leaf(mut f.route, h, bytes.view_of())
+    }
+    let inserted = f.objects.ensure(h, move bytes) == before
+    let promoted = !inserted && f.backing_admitted.len() != 0 && f.backing_admitted.remove(h)
+    if inserted || promoted {
+        if promoted { f.promoted.push(f.pending.len()) }
+        f.pending.push(h)
+        f.resident_gen += 1
+    }
+    h
+}
+
+priv fn Forest.page<T: bind.Pack>(f: Forest, h: blood_core.ContentDigest) -> Vec<T> fails { Demand } {
+    if h.is_zero() { return [] }
+    let raw = f.bytes(h)?
+    blood_core.unpacked<Vec<T>>(raw) ?? fail Demand { address: h, damaged: true }
+}
+
+/// The decoded link rows of a resident directory page; a zero root has none.
+priv fn forest_links(f: Forest, h: blood_core.ContentDigest) -> Vec<Link> fails { Demand } {
+    let links: Vec<Link> = f.page(h)?
+    links
+}
+
+/// Every radix page is read back by the bounded decoder (`MAX_FRAME`, the same
+/// cap `Forest.page`, `leaf_range` and `unpack` apply). A page they would
+/// refuse is refused here, before it is staged, so a publish can never commit a
+/// tree its own readers call damaged.
+priv fn Forest.seal<T: bind.Pack>(mut f: Forest, rows: Vec<T>) -> blood_core.ContentDigest fails { blood_core.Conflict } {
+    if rows.len() == 0 { return blood_core.ContentDigest.zero() }
+    let raw = blood_core.packed(rows)
+    if raw.len() > MAX_FRAME { fail blood_core.Conflict.InvalidBatch }
+    f.stage(move raw)
+}
+
+priv fn route(key: [u8]) -> u64 { blood_core.digest("k2.key.v1", key).a & 4095 }
+
+priv fn change(move key: Vec<u8>, move value: Option<Vec<u8>>) -> Change {
+    let r = route(key)
+    Change { key, value, route: r }
+}
+
+/// [[change]] for a key whose route the caller already computed with [[route]];
+/// [[sort_patch_edits]] still verifies every route matches its key before patching.
+priv fn change_at(move key: Vec<u8>, move value: Option<Vec<u8>>, r: u64) -> Change {
+    Change { key, value, route: r }
+}
+
+priv fn child(links: Vec<Link>, slot: u64) -> blood_core.ContentDigest {
+    for link in links { if link.slot == slot { return link.address } }
+    blood_core.ContentDigest.zero()
+}
+
+/// Sorted-zip a whole batch into a leaf. Unchanged subtrees are neither
+/// decoded nor rehashed. A deletion of the last item prunes the path.
+priv fn Forest.patch_leaf(mut f: Forest, old: blood_core.ContentDigest, edits: [Change]) -> blood_core.ContentDigest fails { Demand, blood_core.Conflict } {
+    let rows = patch_leaf_page(f, old)?
+    f.seal(merge_cells(move rows, edits))?
+}
+
+/// A leaf's sorted rows with one sorted run of changes applied: a change replaces the row with
+/// its key, a deletion drops it, and every untouched row keeps its place. Kept rows move into
+/// the result; only a change's own bytes are copied.
+priv fn merge_cells(move rows: Vec<Cell>, edits: [Change]) -> Vec<Cell> {
+    let out = Vec.with_capacity<Cell>(rows.len() + edits.len)
+    let j = 0u64
+    for row in move rows {
+        while j < edits.len && edits[j].key.cmp(row.key) is .Less {
+            push_change(edits[j], mut out)
+            j += 1
+        }
+        if j < edits.len && row.key == edits[j].key {
+            push_change(edits[j], mut out)
+            j += 1
+        } else {
+            out.push(move row)
+        }
+    }
+    while j < edits.len {
+        push_change(edits[j], mut out)
+        j += 1
+    }
+    out
+}
+
+/// The row change `e` writes, pushed onto `out`; a deletion pushes nothing.
+priv fn push_change(e: Change, mut out: Vec<Cell>) {
+    if e.value is .Some(value) { out.push(Cell { key: e.key.clone(), value: value.clone() }) }
+}
+
+priv fn Forest.patch_dir(mut f: Forest, old: blood_core.ContentDigest, edits: [Change], level: u64) -> blood_core.ContentDigest fails { Demand, blood_core.Conflict } {
+    let links = patch_dir_page(f, old)?
+    let out: Vec<Link> = []
+    let i = 0u64
+    let start = 0u64
+    while start < edits.len {
+        let slot = (edits[start].route / level) % 64
+        let end = start + 1
+        while end < edits.len && (edits[end].route / level) % 64 == slot { end += 1 }
+        while i < links.len() && links[i].slot < slot {
+            out.push(links[i])
+            i += 1
+        }
+        let prior = blood_core.ContentDigest.zero()
+        if i < links.len() && links[i].slot == slot {
+            prior = links[i].address
+            i += 1
+        }
+        let address = if level == 1 {
+            f.patch_leaf(prior, edits[start..end])?
+        } else {
+            f.patch_dir(prior, edits[start..end], 1)?
+        }
+        if !address.is_zero() { out.push(Link { slot, address }) }
+        start = end
+    }
+    while i < links.len() {
+        out.push(links[i])
+        i += 1
+    }
+    f.seal(out)?
+}
+
+pub fn Forest.patch(mut f: Forest, root: blood_core.ContentDigest, move edits: Vec<Change>) -> blood_core.ContentDigest fails { Demand, blood_core.Conflict } {
+    f.patch_with(root, move edits, COLD_PAR_MIN)?
+}
+
+/// [[Forest.patch]] with the cold-tree parallel threshold explicit, so a test
+/// can pin the serial and the parallel build of one batch to the same bytes.
+pub fn Forest.patch_with(
+    mut f: Forest, root: blood_core.ContentDigest, move edits: Vec<Change>, par_min: u64,
+) -> blood_core.ContentDigest fails { Demand, blood_core.Conflict } {
+    if edits.len() == 0 { return root }
+    sort_patch_edits(root, mut edits, par_min)?
+    if edits.len() >= par_min {
+        let plan = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            prepare_sorted_patch(f, root, edits.view_of(), true)
+        }
+        match move plan {
+            .Empty { root: r } => return r
+            .Ready { root: r, pages } => {
+                f.stage_patch(move pages)
+                return r
+            }
+            .Fallback => ()
+        }
+    }
+    f.patch_dir(root, edits.view_of(), 64)?
+}
+
+priv const SPARSE_PAIR_MAX: u64 = 8u64
+
+/// The children of two directory pages paired by slot. A slot only one side holds pairs with zero.
+pub fn Forest.child_pairs(f: Forest, a: blood_core.ContentDigest, b: blood_core.ContentDigest) -> Vec<(blood_core.ContentDigest, blood_core.ContentDigest)> fails { Demand } {
+    let left: Vec<Link> = f.page(a)?
+    let right: Vec<Link> = f.page(b)?
+    pair_links(left, right)
+}
+
+/// Pair two link lists in `left`'s order followed by each `right` link whose slot maps to zero in
+/// `left`, matching [[pair_links_dense]] without allocating either [[slot_table]] when either side
+/// is empty, `left.len() + right.len() <= 8`, or both sides are canonical.
+priv fn pair_links(left: Vec<Link>, right: Vec<Link>) -> Vec<(blood_core.ContentDigest, blood_core.ContentDigest)> {
+    let zero = blood_core.ContentDigest.zero()
+    let left_len = left.len()
+    let right_len = right.len()
+    if right_len == 0u64 {
+        let out: Vec<(blood_core.ContentDigest, blood_core.ContentDigest)> = Vec.with_capacity(left_len)
+        for x in left { out.push((x.address, zero)) }
+        return out
+    }
+    if left_len == 0u64 {
+        let out: Vec<(blood_core.ContentDigest, blood_core.ContentDigest)> = Vec.with_capacity(right_len)
+        for y in right { out.push((zero, y.address)) }
+        return out
+    }
+    if left_len + right_len <= SPARSE_PAIR_MAX {
+        let out: Vec<(blood_core.ContentDigest, blood_core.ContentDigest)> = Vec.with_capacity(left_len + right_len)
+        for x in left { out.push((x.address, child(right, x.slot))) }
+        for y in right {
+            if child(left, y.slot).is_zero() { out.push((zero, y.address)) }
+        }
+        return out
+    }
+    if canonical_links(left) && canonical_links(right) {
+        return pair_canonical_links(left, right)
+    }
+    pair_links_dense(left, right)
+}
+
+/// [[pair_links]] for two canonical directory pages (strictly ascending slots in `0..64`).
+/// Computes the exact output length with a 64-bit mask of `left`'s non-zero slots and matches
+/// `right` with a monotone cursor in one pass.
+priv fn pair_canonical_links(left: Vec<Link>, right: Vec<Link>) -> Vec<(blood_core.ContentDigest, blood_core.ContentDigest)> {
+    let zero = blood_core.ContentDigest.zero()
+    let left_nz = 0u64
+    for x in left {
+        if !x.address.is_zero() { left_nz = left_nz | (1u64 << x.slot) }
+    }
+    let right_only = 0u64
+    for y in right {
+        if (left_nz & (1u64 << y.slot)) == 0u64 { right_only += 1u64 }
+    }
+    let out: Vec<(blood_core.ContentDigest, blood_core.ContentDigest)> = Vec.with_capacity(left.len() + right_only)
+    let j = 0u64
+    let right_len = right.len()
+    for x in left {
+        while j < right_len && right[j].slot < x.slot { j += 1u64 }
+        let rhs = if j < right_len && right[j].slot == x.slot {
+            let addr = right[j].address
+            j += 1u64
+            addr
+        } else {
+            zero
+        }
+        out.push((x.address, rhs))
+    }
+    if right_only != 0u64 {
+        for y in right {
+            if (left_nz & (1u64 << y.slot)) == 0u64 { out.push((zero, y.address)) }
+        }
+    }
+    out
+}
+
+priv fn pair_links_dense(left: Vec<Link>, right: Vec<Link>) -> Vec<(blood_core.ContentDigest, blood_core.ContentDigest)> {
+    let zero = blood_core.ContentDigest.zero()
+    let out: Vec<(blood_core.ContentDigest, blood_core.ContentDigest)> = Vec.with_capacity(left.len())
+    let left_at = slot_table(left)
+    let right_at = slot_table(right)
+    for x in left { out.push((x.address, table_child(right_at, right, x.slot))) }
+    for y in right {
+        if table_child(left_at, left, y.slot).is_zero() { out.push((zero, y.address)) }
+    }
+    out
+}
+
+/// [[child]] for every slot below 64 at once: entry `s` is the address of the first link at
+/// slot `s`, zero when there is none. Filling back to front lets the first link win, as it
+/// does in [[child]].
+priv fn slot_table(links: Vec<Link>) -> Vec<blood_core.ContentDigest> {
+    let table: Vec<blood_core.ContentDigest> = Vec.filled(64u64, blood_core.ContentDigest.zero())
+    let k = links.len()
+    while k > 0u64 {
+        k -= 1u64
+        let link = links[k]
+        if link.slot < 64u64 { table[link.slot] = link.address }
+    }
+    table
+}
+
+/// [[child]] answered from `links`'s [[slot_table]]; a slot past the table scans `links`.
+priv fn table_child(table: Vec<blood_core.ContentDigest>, links: Vec<Link>, slot: u64) -> blood_core.ContentDigest {
+    if slot < 64u64 { table[slot] } else { child(links, slot) }
+}
+
+/// Directory levels above the leaves of every radix tree: a top page, then a mid page.
+pub const TREE_DEPTH: u64 = 2
+
+priv fn Forest.compare(f: Forest, a: blood_core.ContentDigest, b: blood_core.ContentDigest, depth: u64, mut out: Vec<Difference>) fails { Demand } {
+    if a == b { return }
+    if depth > 0 {
+        for (x, y) in f.child_pairs(a, b)? { f.compare(x, y, depth - 1, mut out)? }
+        return
+    }
+    let left: Vec<Cell> = f.page(a)?
+    let right: Vec<Cell> = f.page(b)?
+    let i = 0u64
+    let j = 0u64
+    while i < left.len() || j < right.len() {
+        if j == right.len() || (i < left.len() && left[i].key.cmp(right[j].key) is .Less) {
+            let key = std.mem.take(mut left[i].key)
+            let old = std.mem.take(mut left[i].value)
+            out.push(Difference { key, old: .Some(old), new: .None })
+            i += 1
+        } else if i == left.len() || right[j].key.cmp(left[i].key) is .Less {
+            let key = std.mem.take(mut right[j].key)
+            let added = std.mem.take(mut right[j].value)
+            out.push(Difference { key, old: .None, new: .Some(added) })
+            j += 1
+        } else {
+            if left[i].value != right[j].value {
+                let key = std.mem.take(mut left[i].key)
+                let old = std.mem.take(mut left[i].value)
+                let added = std.mem.take(mut right[j].value)
+                out.push(Difference { key, old: .Some(old), new: .Some(added) })
+            }
+            i += 1
+            j += 1
+        }
+    }
+}
+
+pub fn Forest.diff(f: Forest, a: blood_core.ContentDigest, b: blood_core.ContentDigest) -> Vec<Difference> fails { Demand } {
+    let out: Vec<Difference> = []
+    f.compare(a, b, TREE_DEPTH, mut out)?
+    out
+}
+
+pub fn Forest.mounted(f: Forest) -> bool { f.std_prefix is .Some(_) || f.backing.len() != 0 }
+
+/// Whether a genesis prefix is mounted with frames read on demand (`StdPack.Lazy`).
+priv fn has_lazy_std_prefix(f: Forest) -> bool {
+    f.std_prefix is .Some(_) && f.std_raw is .Lazy
+}
+
+/// Drop a lazy `std_prefix` once publication has pinned or compacted its contents into the
+/// workspace store, keeping already-verified `backing_admitted` entries tracked in `objects`.
+priv fn drop_lazy_std_prefix(mut f: Forest) -> Option<StdIndex> {
+    if !has_lazy_std_prefix(f) { return .None }
+    let taken = std.mem.replace<Option<StdIndex>>(mut f.std_prefix, .None)
+    f.route = PinRoute {}
+    f.resident_gen += 1
+    move taken
+}
+
+/// Whether `h` is resident or listed by a mounted `std_prefix` (including damaged slots).
+priv fn forest_known_in_base(f: Forest, h: blood_core.ContentDigest) -> bool {
+    if f.objects.contains(h) || f.ranges.contains(h) { return true }
+    let .Some(g) = f.std_prefix else { return false }
+    match f.std_raw {
+        .Lazy => !((try std_index_slot(g, g.stamp.len, h)) is .Ok(.None))
+        .Resident(raw) => !((try std_index_range(g, raw.view_of(), h)) is .Ok(.None))
+    }
+}
+
+pub fn Forest.has(f: Forest, h: blood_core.ContentDigest) -> bool {
+    if f.objects.contains(h) || f.ranges.contains(h) { return true }
+    let .Some(g) = f.std_prefix else { return false }
+    // A damaged slot counts as held: the read that follows fails closed
+    // instead of a miss sending the caller to admit the page elsewhere.
+    match f.std_raw {
+        .Lazy => (try std_index_slot(g, g.stamp.len, h)).is_err()
+        .Resident(raw) => !((try std_index_range(g, raw.view_of(), h)) is .Ok(.None))
+    }
+}
+
+pub fn Forest.attach(
+    mut f: Forest, move bytes: Vec<u8>, move index: Map<blood_core.ContentDigest, (u64, u64)>,
+) {
+    f.backing = move bytes
+    f.ranges = move index
+    f.route = PinRoute {}
+    f.resident_gen += 1
+}

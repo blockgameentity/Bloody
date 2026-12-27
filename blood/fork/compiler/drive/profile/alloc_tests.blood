@@ -1,0 +1,1420 @@
+/// Tests for PR 8: honest `--alloc` via `BLOOD_PROFILE_STATS_FD`, strict stats parser,
+/// stdout anti-forgery, `profile_alloc_site_of` (`buf_alloc`/`buf_regrow`),
+/// `STATIC ALLOC RELOCS` + `RUNTIME ALLOC SITES` rendering honoring `--limit`, legacy JSON
+/// decode, symlink/oversize rejection, and an end-to-end 4-thread POSIX `--alloc` test.
+namespace blood.drive;
+
+priv fn pa_glue_map(tag: str, label: str, aliases: Vec<str>) -> Map<str, ProfGlueLabel> {
+    let m = Map.new<str, ProfGlueLabel>()
+    m.insert(tag.clone(), ProfGlueLabel { label: label.clone(), aliases: aliases.clone() })
+    m
+}
+
+test "profile_alloc: stdout anti-forgery" {
+    let meta = profile_parse_child_stdout("ROW app.main 0xBEEF\nck=0xCAFE allocs=999999 heap_bytes=999999999 buf_copies=999999\n", "app.main")
+    assert meta.checksum == Option.Some(0xCAFEu64)
+    assert meta.heap_allocs is Option.None
+    assert meta.heap_bytes is Option.None
+    assert meta.buffer_copies is Option.None
+}
+
+test "profile_alloc: profile_parse_stats merges shards, demangles glue, and rejects malformed records" {
+    let empty_glue = Map.new<str, ProfGlueLabel>()
+    // Header-only valid record.
+    let Option.Some(hdr) = profile_parse_stats("blood.profile.stats.v1\t10\t640\t2\n", empty_glue.clone()) else {
+        assert false; return
+    }
+    assert hdr.heap_allocs == 10u64 && hdr.heap_bytes == 640u64 && hdr.buffer_copies == 2u64
+    assert hdr.sites.len() == 0u64 && hdr.overflow_count == 0u64 && hdr.overflow_bytes == 0u64
+
+    // Duplicate (fn, loc, elem_size) across shards merge; glue symbols demangle with aliases; sorted by bytes desc.
+    let tag = "t_Foo_0123456789abcdef0123456789abcdef"
+    let gl = pa_glue_map(tag.clone(), "Foo", ["Bar"])
+    let raw = std.text.join([
+        "blood.profile.stats.v1\t15\t1200\t3",
+        "site\t2\t128\t8\tapp.worker\tsrc/main.blood:42",
+        "site\t3\t192\t8\tapp.worker\tsrc/main.blood:42",
+        "site\t1\t512\t16\t__blood_drop_${tag}\t-",
+        "site\t4\t32\t0\tapp.zst\tsrc/main.blood:10",
+        "overflow\t5\t336",
+        "",
+    ], "\n")
+    let Option.Some(parsed) = profile_parse_stats(raw, gl) else { assert false; return }
+    assert parsed.sites.len() == 3u64
+    assert parsed.sites[0].fn_name == "drop<Foo> (+1 same-layout: Bar)" && parsed.sites[0].loc == "" && parsed.sites[0].elem_size == 16u64 && parsed.sites[0].bytes == 512u64 && parsed.sites[0].count == 1u64
+    assert parsed.sites[1].fn_name == "app.worker" && parsed.sites[1].loc == "src/main.blood:42" && parsed.sites[1].elem_size == 8u64 && parsed.sites[1].count == 5u64 && parsed.sites[1].bytes == 320u64
+    assert parsed.sites[2].fn_name == "app.zst" && parsed.sites[2].elem_size == 0u64 && parsed.sites[2].count == 4u64
+    assert parsed.overflow_count == 5u64 && parsed.overflow_bytes == 336u64
+
+    // Reject empty, wrong magic, bad columns, non-digit/negative/hex/overflow, zero count, dup overflow, >512 sites, >64 KiB.
+    for bad in [
+        "",
+        "wrong.magic\t1\t2\t3\n",
+        "blood.profile.stats.v1\t1\t2\n",
+        "blood.profile.stats.v1\t-1\t2\t3\n",
+        "blood.profile.stats.v1\t0x1\t2\t3\n",
+        "blood.profile.stats.v1\t99999999999999999999999\t2\t3\n",
+        "blood.profile.stats.v1\t1\t2\t3\nsite\t0\t16\t8\tapp.f\t-\n",
+        "blood.profile.stats.v1\t1\t2\t3\nsite\t1\t16\t8\t\t-\n",
+        "blood.profile.stats.v1\t1\t2\t3\nsite\t1\t16\t8\tapp.f\n",
+        "blood.profile.stats.v1\t1\t2\t3\nunknown\t1\n",
+        "blood.profile.stats.v1\t1\t2\t3\noverflow\t1\t2\noverflow\t3\t4\n",
+        "site\t1\t16\t8\tapp.f\t-\n",
+    ] {
+        assert profile_parse_stats(bad, empty_glue.clone()) is Option.None
+    }
+
+    // > 512 site lines rejected.
+    let too_many = std.bytes.Bytes.with_capacity(16384u64)
+    too_many.push_str("blood.profile.stats.v1\t513\t513\t0\n")
+    for i in 0..513 {
+        too_many.push_str("site\t1\t1\t1\tf${i}\t-\n")
+    }
+    assert profile_parse_stats(too_many.to_str()?, empty_glue.clone()) is Option.None
+
+    // > 65536 bytes rejected.
+    let huge = std.bytes.Bytes.with_capacity(70000u64)
+    huge.push_str("blood.profile.stats.v1\t1\t1\t0\n")
+    let pad = "a"
+    for _ in 0..8 { pad.push(pad.clone()) }
+    for i in 0..260 {
+        huge.push_str("site\t1\t1\t1\t${pad}\t${pad}\n")
+    }
+    assert huge.len() > PROFILE_STATS_MAX_BYTES
+    assert profile_parse_stats(huge.to_str()?, empty_glue) is Option.None
+}
+
+test "profile_alloc: static relocs include buf_alloc/buf_regrow, render honors limit, legacy JSON decodes" {
+    assert profile_alloc_site_of("app.clean", "a.blood", ["printf", "memcpy"]) is Option.None
+    let Option.Some(s1) = profile_alloc_site_of("app.a", "a.blood", ["_blood$$std.rt.buf_alloc_checked$$00"]) else { assert false; return }
+    assert s1.alloc_relocs == 1u64 && s1.copy_relocs == 0u64
+    let Option.Some(s2) = profile_alloc_site_of("app.b", "a.blood", ["blood$$std.rt.buf_regrow_u8_val$$00", "blood$$std.rt.buf_alloc_exact_buf$$00", "blood$$std.rt.buf_copy_val_aligned$$00"]) else { assert false; return }
+    assert s2.alloc_relocs == 2u64 && s2.copy_relocs == 1u64
+
+    // Legacy ProfileAllocReport JSON without trailing runtime_sites / overflow_* fields.
+    let legacy = "{\"heap_allocs\":12,\"heap_bytes\":768,\"buffer_copies\":1,\"bytes_per_alloc\":64.0,\"sites\":[]}"
+    let dec = std.json.decode<ProfileAllocReport>(legacy)?
+    assert dec.heap_allocs == Option.Some(12u64)
+    assert dec.runtime_sites is Option.None && dec.overflow_count is Option.None && dec.overflow_bytes is Option.None
+
+    // Render with 10 static relocs and 6 runtime sites: no hardcoded cap of 3 or 8, and distinct labels.
+    let stat_sites: Vec<ProfileAllocSite> = [ProfileAllocSite { fn_name: "app.s$i", file: "a.blood", alloc_relocs: 1u64, copy_relocs: 0u64, top_reloc: "buf_alloc_checked" } for i in 0..10]
+    let rt_sites: Vec<ProfileRuntimeAllocSite> = [ProfileRuntimeAllocSite { fn_name: "app.r$i", loc: "a.blood:${i + 1}", elem_size: 8u64, count: i + 1, bytes: (i + 1) * 64u64 } for i in 0..6]
+    let rep = ProfileReport {
+        schema: PROFILE_SCHEMA_V1, ok: true, exit_code: 0u8,
+        target: ProfileTarget { entry: "app.main", def_hash: "1111aaaa", head: "2222bbbb", cpu: "x86_64", triple: "x86_64-unknown-linux-gnu", emit_hash: "3333cccc", cc_digest: "clang-23", std_store: "default", std_store_ok: true, build_mode: "release", objects_scanned: 1u64, objdump: Option.None, checksum: Option.None },
+        summary: Option.None, hot: [], findings: [], saved: Option.None, compare: Option.None,
+        alloc: Option.Some(ProfileAllocReport { heap_allocs: Option.Some(21u64), heap_bytes: Option.Some(1344u64), buffer_copies: Option.Some(0u64), bytes_per_alloc: Option.Some(64.0), sites: stat_sites, runtime_sites: Option.Some(rt_sites), overflow_count: Option.Some(2u64), overflow_bytes: Option.Some(128u64) }),
+    }
+    let tty = render_profile(rep, blood.diag.RenderFormat.Tty)
+    assert tty.text.contains("RUNTIME ALLOC SITES (6):")
+    assert tty.text.contains("STATIC ALLOC RELOCS (10):")
+    assert tty.text.contains("app.r5") && tty.text.contains("app.s9")
+    assert tty.text.contains("elem=8B") && tty.text.contains("<overflow>")
+}
+
+@target(os = "linux", os = "macos")
+priv extern service PaPosix {
+    fn symlink(target: str, linkpath: str) -> i32 fails { std.os.Errno } = "symlink";
+}
+
+priv fn pa_symlink(target: str, linkpath: str) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target_os() < 2u8 {
+        let _ = provide { PaPosix } { PaPosix.symlink(target, linkpath)? }
+    }
+}
+
+priv fn pa_copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst.clone())?
+    let entries = std.sys.Fs.list(src.clone())?
+    for e in entries {
+        let sp = "$src/${e.name}"
+        let dp = "$dst/${e.name}"
+        if e.kind is std.sys.FileKind.Dir {
+            pa_copy_tree(sp, dp)?
+        } else if e.name.ends_with(".blood") && !e.name.ends_with("_tests.blood") && e.name != "tests.blood" {
+            let bytes = std.sys.Fs.read(sp)?
+            std.sys.Fs.write(dp, bytes)?
+        }
+    }
+}
+
+test "profile_alloc: POSIX fd capture rejects symlinks, oversize files, and fake stdout" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("prof-alloc-fd")?
+        defer { let _ = try { std.os.remove_all(dir.clone())?; true } catch { std.os.Errno { .. } => false } }
+        let empty_glue = Map.new<str, ProfGlueLabel>()
+
+        // Symlink refused by prof_read_stats_file.
+        let real = "$dir/real.tsv"
+        let link = "$dir/link.tsv"
+        std.sys.Fs.write(real.clone(), std.bytes.of_str("blood.profile.stats.v1\t1\t2\t3\n"))?
+        pa_symlink(real, link.clone())?
+        assert prof_read_stats_file(link) is Option.None
+
+        // Oversized (> 65536 bytes) refused by prof_read_stats_file.
+        let big = "$dir/big.tsv"
+        let bb = std.bytes.Bytes.with_capacity(66000u64)
+        for _ in 0..65537 { bb.push_byte('a') }
+        std.sys.Fs.write(big.clone(), std.bytes.Bytes.into_vec(move bb))?
+        assert prof_read_stats_file(big) is Option.None
+
+        // Child printing fake allocs= to stdout without writing BLOOD_PROFILE_STATS_FD yields None.
+        assert prof_run_alloc_stats("/bin/sh", ["-c", "echo allocs=999999 heap_bytes=999 buf_copies=9"], dir.clone(), [], true, false, [], empty_glue.clone()) is Option.None
+
+        // Child writing valid record to fd 3 via BLOOD_PROFILE_STATS_FD succeeds even while printing fake stdout.
+        let d = "$"
+        let script = "echo allocs=999999; printf 'blood.profile.stats.v1\\t7\\t448\\t2\\nsite\\t7\\t448\\t8\\tapp.f\\ta.blood:9\\n' >&\"${d}BLOOD_PROFILE_STATS_FD\""
+        let Option.Some(got) = prof_run_alloc_stats("/bin/sh", ["-c", script], dir, [], true, false, [], empty_glue) else {
+            assert false; return
+        }
+        assert got.heap_allocs == 7u64 && got.heap_bytes == 448u64 && got.buffer_copies == 2u64
+        assert got.sites.len() == 1u64 && got.sites[0].fn_name == "app.f" && got.sites[0].loc == "a.blood:9" && got.sites[0].elem_size == 8u64
+    }
+}
+
+
+test "profile_alloc: reader sanitizes ESC/CR/DEL control bytes and hides empty overflow=0 header" {
+    let empty_glue = Map.new<str, ProfGlueLabel>()
+    let raw_b = std.bytes.Bytes.with_capacity(256u64)
+    raw_b.push_str("blood.profile.stats.v1\t3\t192\t0\n")
+    raw_b.push_str("site\t3\t192\t8\tapp.")
+    raw_b.push_byte(0x1Bu8)
+    raw_b.push_str("[31mred")
+    raw_b.push_byte(0x0Du8)
+    raw_b.push_byte(0x7Fu8)
+    raw_b.push_str("\tsrc/")
+    raw_b.push_byte(0x1Bu8)
+    raw_b.push_str("loc")
+    raw_b.push_byte(0x0Du8)
+    raw_b.push_str(":9\n")
+    let Option.Some(parsed) = profile_parse_stats(raw_b.to_str()?, empty_glue) else {
+        assert false; return
+    }
+    assert parsed.sites.len() == 1u64
+    let st = parsed.sites[0]
+    for i in 0..st.fn_name.len() {
+        let b = st.fn_name.byte(i)
+        assert b >= ' ' && b != 127u8
+    }
+    for i in 0..st.loc.len {
+        let b = st.loc.byte(i)
+        assert b >= ' ' && b != 127u8
+    }
+    assert st.fn_name == "app.?[31mred??" && st.loc == "src/?loc?:9"
+
+    // overflow_count == Some(0) with empty runtime_sites must NOT print an empty header.
+    let rep = ProfileReport {
+        schema: PROFILE_SCHEMA_V1, ok: true, exit_code: 0u8,
+        target: ProfileTarget { entry: "app.empty", def_hash: "1111aaaa", head: "2222bbbb", cpu: "x86_64", triple: "x86_64-unknown-linux-gnu", emit_hash: "3333cccc", cc_digest: "clang-23", std_store: "default", std_store_ok: true, build_mode: "release", objects_scanned: 1u64, objdump: Option.None, checksum: Option.None },
+        summary: Option.None, hot: [], findings: [], saved: Option.None, compare: Option.None,
+        alloc: Option.Some(ProfileAllocReport { heap_allocs: Option.Some(0u64), heap_bytes: Option.Some(0u64), buffer_copies: Option.Some(0u64), bytes_per_alloc: Option.None, sites: [], runtime_sites: Option.Some([]), overflow_count: Option.Some(0u64), overflow_bytes: Option.Some(0u64) }),
+    }
+    let tty = render_profile(rep, blood.diag.RenderFormat.Tty)
+    assert !tty.text.contains("RUNTIME ALLOC SITES")
+    assert !tty.text.contains("<overflow>")
+
+    // incomplete TSV line parses cleanly (n > 0 -> true, 0 -> false) and renders a concise note.
+    let Option.Some(inc1) = profile_parse_stats("blood.profile.stats.v1\t4\t256\t1\nincomplete\t1\n", Map.new<str, ProfGlueLabel>()) else {
+        assert false; return
+    }
+    assert inc1.incomplete && inc1.heap_allocs == 4u64 && inc1.sites.len() == 0u64
+    // Optional pmu and retain lines parse strictly and reject malformed/duplicate lines.
+    let Option.Some(pmu_ret) = profile_parse_stats(
+        "blood.profile.stats.v1\t10\t640\t2\npmu\t2000\t1000\nretain\t1048576\t32768\t1048576\t2097152\t0\t1048576\n",
+        Map.new<str, ProfGlueLabel>(),
+    ) else { assert false; return }
+    assert pmu_ret.pmu_insns == Option.Some(2000u64) && pmu_ret.pmu_cycles == Option.Some(1000u64)
+    let Option.Some(pmu_zero) = profile_parse_stats("blood.profile.stats.v1\t1\t2\t3\npmu\t0\t1000\n", Map.new<str, ProfGlueLabel>()) else { assert false; return }
+    assert pmu_zero.pmu_insns is Option.None && pmu_zero.pmu_cycles == Option.Some(1000u64)
+    // base + sitec parsing, caller + first_non_std resolution, and re-merge after symbolization.
+    let Option.Some(sc_ps) = profile_parse_stats(
+        "blood.profile.stats.v1\t5\t320\t0\nbase\t4096\nsitec\t2\t128\t8\tstd.Vec.push\t-\t4200,4300\nsitec\t3\t192\t8\tstd.Vec.push\t-\t4204,4304\n",
+        Map.new<str, ProfGlueLabel>(),
+    ) else { assert false; return }
+    assert sc_ps.load_base == 4096u64 && sc_ps.sites.len() == 2u64
+    let smap = Map.new<u64, Vec<ProfSymLoc>>()
+    smap.insert(4200u64, [ProfSymLoc { fn_name: "std.Map.insert" }])
+    smap.insert(4300u64, [ProfSymLoc { fn_name: "app.parse" }])
+    smap.insert(4204u64, [ProfSymLoc { fn_name: "std.Map.insert" }])
+    smap.insert(4304u64, [ProfSymLoc { fn_name: "app.parse" }])
+    profile_apply_symbolized_callers(smap, Map.new<str, ProfGlueLabel>(), mut sc_ps)
+    assert sc_ps.sites.len() == 1u64 && sc_ps.sites[0].count == 5u64 && sc_ps.sites[0].bytes == 320u64
+    assert sc_ps.sites[0].caller == Option.Some("std.Map.insert")
+    assert sc_ps.sites[0].first_non_std == Option.Some("app.parse")
+    for bad_sc in [
+        "blood.profile.stats.v1\t1\t2\t3\nbase\t1\nbase\t2\n",
+        "blood.profile.stats.v1\t1\t2\t3\nsitec\t1\t8\t8\ta\t-\t\n",
+        "blood.profile.stats.v1\t1\t2\t3\nsitec\t1\t8\t8\ta\t-\t0\n",
+        "blood.profile.stats.v1\t1\t2\t3\nsitec\t1\t8\t8\ta\t-\t1,2,3,4,5,6,7\n",
+    ] {
+        assert profile_parse_stats(bad_sc, Map.new<str, ProfGlueLabel>()) is Option.None
+    }
+    let Option.Some(rt) = pmu_ret.retention else { assert false; return }
+    assert rt.slab_mapped_bytes == 1048576u64 && rt.slab_kept_bytes == 32768u64
+    assert rt.arena_heap_live_bytes == 1048576u64 && rt.arena_heap_peak_bytes == 2097152u64
+    assert rt.arena_region_live_bytes == 0u64 && rt.arena_region_peak_bytes == 1048576u64
+    for bad_ext in [
+        "blood.profile.stats.v1\t1\t2\t3\npmu\t1\n",
+        "blood.profile.stats.v1\t1\t2\t3\npmu\t1\t2\npmu\t3\t4\n",
+        "blood.profile.stats.v1\t1\t2\t3\nretain\t1\t2\t3\n",
+        "blood.profile.stats.v1\t1\t2\t3\nretain\t1\t2\t3\t4\t5\t6\nretain\t1\t2\t3\t4\t5\t6\n",
+    ] {
+        assert profile_parse_stats(bad_ext, Map.new<str, ProfGlueLabel>()) is Option.None
+    }
+    let Option.Some(inc0) = profile_parse_stats("blood.profile.stats.v1\t4\t256\t1\nincomplete\t0\n", Map.new<str, ProfGlueLabel>()) else {
+        assert false; return
+    }
+    assert !inc0.incomplete
+    for bad_inc in [
+        "blood.profile.stats.v1\t1\t2\t3\nincomplete\n",
+        "blood.profile.stats.v1\t1\t2\t3\nincomplete\tabc\n",
+        "blood.profile.stats.v1\t1\t2\t3\nincomplete\t1\t2\n",
+        "blood.profile.stats.v1\t1\t2\t3\nincomplete\t1\nincomplete\t1\n",
+    ] {
+        assert profile_parse_stats(bad_inc, Map.new<str, ProfGlueLabel>()) is Option.None
+    }
+    let inc_rep = ProfileReport {
+        schema: PROFILE_SCHEMA_V1, ok: true, exit_code: 0u8,
+        target: ProfileTarget { entry: "app.inc", def_hash: "1111aaaa", head: "2222bbbb", cpu: "x86_64", triple: "x86_64-unknown-linux-gnu", emit_hash: "3333cccc", cc_digest: "clang-23", std_store: "default", std_store_ok: true, build_mode: "release", objects_scanned: 1u64, objdump: Option.None, checksum: Option.None },
+        summary: Option.None, hot: [], findings: [], saved: Option.None, compare: Option.None,
+        alloc: Option.Some(ProfileAllocReport { heap_allocs: Option.Some(4u64), heap_bytes: Option.Some(256u64), buffer_copies: Option.Some(1u64), bytes_per_alloc: Option.Some(64.0), sites: [], runtime_sites: Option.Some([]), incomplete: Option.Some(true) }),
+    }
+    let inc_tty = render_profile(inc_rep, blood.diag.RenderFormat.Tty)
+    assert inc_tty.text.contains("(incomplete — concurrent exit or OOM)")
+}
+test "profile_alloc: incomplete stats do not poison regime, save receipt, or compare verdict" {
+    let ck = Option.Some(7u64)
+    let rr: Vec<ProfileRun> = [ProfileRun { exit_code: .Some(0u8), signal: .None, checksum: ck } for _ in 0..5]
+    let walls: Vec<u64> = [1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000]
+    let pt = ProfileTarget { entry: "app.inc", def_hash: "1111aaaa", head: "2222bbbb", cpu: "x86_64", triple: "x86_64-unknown-linux-gnu", emit_hash: "3333cccc", cc_digest: "clang-23", std_store: "default", std_store_ok: true, build_mode: "release", objects_scanned: 1u64, objdump: Option.None, checksum: ck }
+    let sm = ProfileSummary { runs: 5, run_results: rr, bytes: 0, wall_ns: 1_000_000, wall_ms: 1.0, rss_bytes: Option.Some(4_194_304), binary_bytes: 90_000, stripped_bytes: 70_000, text_bytes: 20_000, insns: Option.Some(1_000_000), cycles: Option.Some(250_000), ipc: Option.Some(4.0), branch_misses: Option.Some(100), cache_misses: Option.None, l1d_misses: Option.None, dtlb_misses: Option.None, llc_misses: Option.None, fe_stall_pct: Option.Some(1.0), be_stall_pct: Option.Some(1.0), stlf: Option.None, minor_faults: 0, major_faults: 0, voluntary_csw: 0, involuntary_csw: 0, heap_allocs: Option.None, heap_bytes: Option.None, buffer_copies: Option.None, regime: "COMPUTE_BOUND", mb_per_s: Option.None, bw_gbs: Option.None, insns_per_byte: Option.None, cycles_per_byte: Option.None, wall_samples: walls }
+    let req = ProfileRequest { entry: "app.inc", release_only: true, alloc: true, runs: 5u64, warmup: 0u64, save: Option.Some("base") }
+    let ps_base = ProfParsedStats { heap_allocs: 10u64, heap_bytes: 640u64, buffer_copies: 1u64, sites: [], overflow_count: 0u64, overflow_bytes: 0u64, incomplete: false }
+    let base = profile_make_receipt(pt.clone(), profile_apply_alloc_stats(sm.clone(), ps_base), req.clone(), Option.None, Option.None, Option.None)
+    let ps_inc = ProfParsedStats { heap_allocs: 50_000u64, heap_bytes: 500_000u64, buffer_copies: 99u64, sites: [], overflow_count: 0u64, overflow_bytes: 0u64, incomplete: true }
+    let sm_inc = profile_apply_alloc_stats(sm.clone(), ps_inc)
+    assert sm_inc.heap_allocs is Option.None && sm_inc.heap_bytes is Option.None && sm_inc.buffer_copies is Option.None
+    assert sm_inc.regime == "COMPUTE_BOUND"
+    let rec_inc = profile_make_receipt(pt.clone(), sm_inc, req.clone(), Option.None, Option.None, Option.None)
+    assert rec_inc.heap_allocs is Option.None && rec_inc.heap_bytes is Option.None && rec_inc.buffer_copies is Option.None
+    let (cmp_inc, code_inc) = profile_judge_compare_with("base", base.clone(), rec_inc, false)
+    assert code_inc == 0u8 && cmp_inc.verdict != "SLOWER" && cmp_inc.d_heap_allocs is Option.None
+    // Same spike with incomplete=false must still classify ALLOCATOR_BOUND and fail compare (SLOWER, exit 2).
+    let ps_ok = ProfParsedStats { heap_allocs: 50_000u64, heap_bytes: 500_000u64, buffer_copies: 99u64, sites: [], overflow_count: 0u64, overflow_bytes: 0u64, incomplete: false }
+    let sm_ok = profile_apply_alloc_stats(sm, ps_ok)
+    assert sm_ok.regime == "ALLOCATOR_BOUND" && sm_ok.heap_allocs == Option.Some(50_000u64)
+    // When summary lacks PMU (e.g. macOS child), profile_apply_alloc_stats fills insns/cycles/ipc/ipb/cpb and retention; never overwrites existing PMU.
+    let sm_nopmu = ProfileSummary { insns: Option.None, cycles: Option.None, ipc: Option.None, insns_per_byte: Option.None, cycles_per_byte: Option.None, bytes: 1000u64, ..sm.clone() }
+    let ret_val = ProfileRetention { slab_mapped_bytes: 1_048_576u64, slab_kept_bytes: 16_384u64, arena_heap_live_bytes: 1_048_576u64, arena_heap_peak_bytes: 2_097_152u64, arena_region_live_bytes: 0u64, arena_region_peak_bytes: 0u64 }
+    let ps_mac = ProfParsedStats { heap_allocs: 10u64, heap_bytes: 640u64, buffer_copies: 1u64, sites: [], overflow_count: 0u64, overflow_bytes: 0u64, incomplete: false, pmu_insns: Option.Some(4000u64), pmu_cycles: Option.Some(2000u64), retention: Option.Some(ret_val) }
+    let sm_mac = profile_apply_alloc_stats(sm_nopmu.clone(), ps_mac.clone())
+    assert sm_mac.insns == Option.Some(4000u64) && sm_mac.cycles == Option.Some(2000u64) && sm_mac.ipc == Option.Some(2.0)
+    assert sm_mac.insns_per_byte == Option.Some(4.0) && sm_mac.cycles_per_byte == Option.Some(2.0)
+    assert sm_mac.retention == Option.Some(ret_val)
+    let sm_keep = profile_apply_alloc_stats(sm.clone(), ps_mac.clone())
+    assert sm_keep.insns == Option.Some(1_000_000u64) && sm_keep.cycles == Option.Some(250_000u64) && sm_keep.retention == Option.Some(ret_val)
+    let sm_partial = ProfileSummary { insns: Option.Some(500u64), cycles: Option.None, ipc: Option.None, ..sm.clone() }
+    let sm_part_out = profile_apply_alloc_stats(sm_partial, ps_mac)
+    assert sm_part_out.insns == Option.Some(500u64) && sm_part_out.cycles is Option.None
+    let ps_mac_inc = ProfParsedStats { heap_allocs: 10u64, heap_bytes: 640u64, buffer_copies: 1u64, sites: [], overflow_count: 0u64, overflow_bytes: 0u64, incomplete: true, pmu_insns: Option.Some(4000u64), pmu_cycles: Option.Some(2000u64), retention: Option.Some(ret_val) }
+    let sm_mac_inc = profile_apply_alloc_stats(sm_nopmu, ps_mac_inc)
+    assert sm_mac_inc.insns is Option.None && sm_mac_inc.cycles is Option.None && sm_mac_inc.retention is Option.None
+    let rec_ok = profile_make_receipt(pt, sm_ok, req, Option.None, Option.None, Option.None)
+    assert rec_ok.heap_allocs == Option.Some(50_000u64) && rec_ok.buffer_copies == Option.Some(99u64)
+    let (cmp_ok, code_ok) = profile_judge_compare_with("base", base, rec_ok, false)
+    assert code_ok == 2u8 && cmp_ok.verdict == "SLOWER"
+    assert base.alloc_source == Option.Some(PROFILE_ALLOC_SOURCE_STATS_V1)
+    assert rec_inc.alloc_source is Option.None
+
+    // Legacy v2 receipt (missing alloc_source JSON field, e.g. stdout-scraped per-iter counts)
+    // must not trigger SLOWER (exit 2) or false FASTER against a whole-process stats_fd receipt.
+    let enc = std.json.encode<ProfileReceipt>(base.clone())
+    let Option.Some(cut) = (try std.text.find(enc, ",\"alloc_source\":")).ok() else { assert false; return }
+    let legacy_json = "${enc[0u64..cut]}}"
+    let key = ProfileBaselineKey { entry: "app.inc", cpu: "x86_64", triple: "x86_64-unknown-linux-gnu", build_mode: "release", args: [], bytes: 0, tag: "base" }
+    let .Ok(leg_base) = profile_decode_receipt_jsonl(legacy_json, key) else { assert false; return }
+    assert leg_base.alloc_source is Option.None && leg_base.heap_allocs == Option.Some(10u64)
+    let (cmp_leg, code_leg) = profile_judge_compare_with("base", leg_base.clone(), rec_ok.clone(), false)
+    assert code_leg == 0u8 && cmp_leg.verdict == "NOISE" && cmp_leg.d_heap_allocs is Option.None
+    assert cmp_leg.note.contains("incompatible provenance")
+    // Higher legacy count vs lower stats_fd count must not claim FASTER either.
+    let leg_hi = ProfileReceipt { heap_allocs: Option.Some(99_999u64), buffer_copies: Option.Some(99u64), ..leg_base.clone() }
+    let (cmp_hi, code_hi) = profile_judge_compare_with("base", leg_hi, base.clone(), false)
+    assert code_hi == 0u8 && cmp_hi.verdict == "NOISE" && cmp_hi.d_heap_allocs is Option.None
+    // Unknown/mismatched provenance is also skipped without failing exit 2.
+    let oth_base = ProfileReceipt { alloc_source: Option.Some("other.v0"), ..base }
+    let (cmp_oth, code_oth) = profile_judge_compare_with("base", oth_base, rec_ok, false)
+    assert code_oth == 0u8 && cmp_oth.verdict == "NOISE" && cmp_oth.d_heap_allocs is Option.None
+}
+/// Local repo-root probe so `profile_alloc_tests` has no reaching-test edge from `skill_drift_tests`.
+priv fn pa_repo_root(mut disk: blood.drive_core.Disk) -> str needs { std.os.Libc } {
+    for prefix in ["", "../", "../../"] {
+        let ok: bool = try { let _ = blood.drive_core.disk_read(mut disk, "${prefix}std/rt/buf.blood")?; true } catch { _ => false }
+        if ok { return prefix.clone() }
+    }
+    ""
+}
+
+priv fn pa_build_release(root: str, db: str, entry: str, out: str, id: blood.emit.BinaryIdentity, mut lib: QueryStd) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    blood.dev_x64.enable_test_host_override()
+    let prof = blood.drive_core.RunProfile.with_sink(.Off)
+    let built = try { qv2_run(b2b_inv(db, Command.Build { entry: entry.clone(), out: out.clone() }), root, mut lib, id, mut prof)? } catch {
+        blood.drive_core.IoFailed { path, code } => blood.diag.Rendered { text: "error: $path: errno $code\n", code: 2u8 }
+        blood.drive_core.BackingRefused { dir, .. } => blood.diag.Rendered { text: "error: $dir: backing refused\n", code: 2u8 }
+    }
+    if built.code != 0u8 { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(built.text) } }
+    assert built.code == 0u8
+}
+priv fn pa_seed_summary() -> ProfileSummary {
+    ProfileSummary {
+        runs: 1, run_results: [ProfileRun { exit_code: .Some(0u8), signal: .None, checksum: .None }],
+        bytes: 0, wall_ns: 1_000_000, wall_ms: 1.0, rss_bytes: Option.Some(4_194_304),
+        binary_bytes: 90_000, stripped_bytes: 70_000, text_bytes: 20_000,
+        insns: Option.None, cycles: Option.None, ipc: Option.None, branch_misses: Option.None,
+        cache_misses: Option.None, l1d_misses: Option.None, dtlb_misses: Option.None, llc_misses: Option.None,
+        fe_stall_pct: Option.None, be_stall_pct: Option.None, stlf: Option.None,
+        minor_faults: 0, major_faults: 0, voluntary_csw: 0, involuntary_csw: 0,
+        heap_allocs: Option.Some(999999u64),
+        heap_bytes: Option.Some(999999999u64),
+        buffer_copies: Option.Some(999999u64),
+        regime: "COMPUTE_BOUND", mb_per_s: Option.None, bw_gbs: Option.None,
+        insns_per_byte: Option.None, cycles_per_byte: Option.None, wall_samples: [1_000_000],
+    }
+}
+
+priv fn pa_must_stats(bin: str, args: Vec<str>, dir: str, env: Vec<str>, want_sites: bool, glue: Map<str, ProfGlueLabel>) -> ProfParsedStats needs { std.os.Libc } {
+    match prof_run_alloc_stats(bin, args, dir, env, want_sites, false, [], glue) {
+        Option.Some(value) => value
+        Option.None => {
+            assert false
+            ProfParsedStats { heap_allocs: 0u64, heap_bytes: 0u64, buffer_copies: 0u64, sites: [], overflow_count: 0u64, overflow_bytes: 0u64, incomplete: false }
+        }
+    }
+}
+
+priv fn pa_has_u64_site(sites: Vec<ProfileRuntimeAllocSite>, min_count: u64, min_bytes: u64) -> bool {
+    for s in sites {
+        if s.elem_size == 8u64 && s.count >= min_count && s.bytes >= min_bytes && s.loc.contains(".blood:") {
+            return true
+        }
+    }
+    false
+}
+
+test "profile_alloc: e2e 4-thread program ignores fake stdout and reports cross-thread totals + sites" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let disk = blood.drive_core.system_disk()
+        let repo = pa_repo_root(mut disk)
+        if !(std.sys.Fs.exists("${repo}std/rt/buf.blood") ?? false) { return }
+        let dir = blood.drive_core.scratch_work_dir("prof-alloc-e2e")?
+        defer { let _ = try { std.os.remove_all(dir.clone())?; true } catch { std.os.Errno { .. } => false } }
+        let root = "$dir/ws"
+        let base = blood.Hash { a: 8, b: 8, c: 8, d: 8 }
+        let (std_lib, id) = match tgt_std_store(repo, base) {
+            Option.Some((lib, run_id)) => {
+                b2b_put(root.clone(), "workspace.blood", "Workspace { members: [\"app\"] }\n")
+                (lib, run_id)
+            }
+            Option.None => {
+                pa_copy_tree("${repo}std", "$root/std")?
+                let fp_probe = std.text.join([
+                    "namespace std.rt;",
+                    "@inline(never)",
+                    "priv fn s2_fp_leaf(tbl: u64, rptr: u64) -> u64 {",
+                    "    let pcs = prof_capture_callers(tbl, rptr)",
+                    "    std.u64.black_box(pcs.0)",
+                    "}",
+                    "@inline(never)",
+                    "priv fn s2_fp_mid(tbl: u64, rptr: u64) -> u64 {",
+                    "    std.u64.black_box(s2_fp_leaf(tbl, rptr))",
+                    "}",
+                    "pub fn s2_fp_probe_main() {",
+                    "    assert frame_address() != 0",
+                    "    let ctl = root_at(ROOT_PROF_CTL)",
+                    "    let ord = std.sync.Ordering.Release",
+                    "    std.rt.atomic_store_at<u64>(ctl, 4 | PROF_CTL_SITES, ord)",
+                    "    let cfg = ProfRetainConfig {",
+                    "        want_sites: true, want_live: false, sample_word: 0,",
+                    "    }",
+                    "    rt_prof_init_retain(cfg)",
+                    "    let rptr = rt_prof_retain_ptr()",
+                    "    assert rptr != 0",
+                    "    rt_store_u64(rptr, PROF_RET_BACKTRACE_FP, 0)",
+                    "    let tbl = rt_alloc_host(PROF_SITE_TLS_BYTES)",
+                    "    assert tbl != 0",
+                    "    zero_bytes(tbl, PROF_SITE_TLS_BYTES)",
+                    "    let pc = s2_fp_mid(tbl, rptr)",
+                    "    assert pc != 0",
+                    "    std.rt.atomic_store_at<u64>(ctl, 0, ord)",
+                    "}",
+                    "",
+                ], "\n")
+                b2b_put(root, "std/rt/s2_fp_probe.blood", fp_probe)
+                b2b_put(root.clone(), "std/package.blood", "Package { name: \"std\", trust: .Std }\n")
+                b2b_put(root.clone(), "workspace.blood", "Workspace { members: [\"std\", \"app\"] }\n")
+                (QueryStd {}, blood.emit.BinaryIdentity.from_hash(base, "")?)
+            }
+        }
+        b2b_put(root.clone(), "app/package.blood", "Package { name: \"app\", ffi: .Some { value: Ffi { symbols: [\"fork\", \"waitpid\"] } } }\n")
+        // Kept as a dedicated binary so 0-alloc measurement runs without `std.os.args()`.
+        b2b_put(root.clone(), "app/zero.blood", "namespace zero_app;\npub fn main() {}\n")
+        let d = "$"
+        // Single compiled release dispatch binary for the 8 non-zero runtime scenarios so we compile
+        // real `std` once instead of running 12 full `b2b_profile` builds/disassemblies in one test.
+        let dispatch_src = std.text.join([
+            "namespace app;",
+            "@target(os = \"linux\", os = \"macos\")",
+            "priv extern service ForkSys {",
+            "    fn fork() -> i32 = \"fork\";",
+            "    fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, opts: i32) -> i32 fails { std.os.Errno } = \"waitpid\";",
+            "}",
+            "@derive(Copy)",
+            "struct S16 { a: u64, b: u64 }",
+            "@derive(Copy)",
+            "struct S24 { a: u64, b: u64, c: u64 }",
+            "fn work(tid: u64) -> u64 {",
+            "    let v = Vec.with_capacity<u64>(64u64)",
+            "    for i: u64 in 0..64 { v.push(tid + i) }",
+            "    let c = v.clone()",
+            "    c[0] + c[63]",
+            "}",
+            "fn one_job(x: u64) -> u64 {",
+            "    let v = Vec.with_capacity<u64>(16u64)",
+            "    for i: u64 in 0..16 { v.push(x + i) }",
+            "    v[0] + v[15]",
+            "}",
+            "@inline(never)",
+            "fn sample_work() -> u64 {",
+            "    let acc: u64 = 0",
+            "    for i in 0..256 {",
+            "        let v = Vec.with_capacity<u64>(256)",
+            "        v.push(i)",
+            "        acc = acc ^ v[0]",
+            "    }",
+            "    acc",
+            "}",
+            "pub fn main() {",
+            "    let mode: str = match provide { std.os.Libc, std.sys.SystemEnv } { std.sys.Env.arg(0u64) } {",
+            "        Option.Some { value } => value,",
+            "        Option.None => { provide { std.os.Libc } { std.os.exit(90u8) }; \"\" },",
+            "    }",
+            "    if mode == \"par\" {",
+            "        let items: Vec<u64> = [0u64, 1u64, 2u64, 3u64]",
+            "        let acc = std.sync.Atomic.new<u64>(0u64)",
+            "        provide { std.tasks.PoolTasks } {",
+            "            std.tasks.par_for(items.view_of(), |tid: u64| -> () {",
+            "                let s = work(tid)",
+            "                let _ = acc.fetch_add(s, std.sync.Ordering.Relaxed)",
+            "            })",
+            "        }",
+            "        let total = std.sync.Atomic.into_inner(move acc)",
+            "        let line = \"allocs=999999 heap_bytes=999999999 buf_copies=999999 ck=${d}{total}\\n\"",
+            "        let line_b = std.bytes.of_str(line)",
+            "        let _ = provide { std.sys.SystemStdio } { try std.sys.Stdio.write_out(line_b.view_of()) }",
+            "    } else if mode == \"exit0\" {",
+            "        let v = Vec.with_capacity<u64>(16u64)",
+            "        v.push(7u64)",
+            "        provide { std.os.Libc } { std.os.exit(0u8) }",
+            "    } else if mode == \"sample\" {",
+            "        let _ = std.u64.black_box(sample_work())",
+            "    } else if mode == \"parity\" {",
+            "        let v16: Vec<S16> = []",
+            "        for i: u64 in 0..40 { v16.push(S16 { a: i, b: i + 1u64 }) }",
+            "        let v24: Vec<S24> = []",
+            "        for i: u64 in 0..40 { v24.push(S24 { a: i, b: i + 1u64, c: i + 2u64 }) }",
+            "        let s: str = \"\"",
+            "        for _ in 0..30 { s.push(\"ab\") }",
+            "        let _ = std.u64.black_box(v16.len() + v24.len() + s.len)",
+            "    } else if mode == \"--child\" || mode == \"parent\" {",
+            "        provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {",
+            "            let args = std.os.args()",
+            "            if args.len() >= 2u64 && args[0] == \"--child\" {",
+            "                // Open a fresh file FIRST so it reuses fd 3 after FD_CLOEXEC closed the parent's stats fd.",
+            "                let raw: i32 = try {",
+            "                    std.os.Libc.open(args[1].clone(), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 420u32)?",
+            "                } catch { std.os.Errno { .. } => { std.os.exit(91u8); -1i32 } }",
+            "                if raw != 3i32 { std.os.exit(95u8) }",
+            "                let v = Vec.with_capacity<u64>(32u64)",
+            "                for i: u64 in 0..32 { v.push(i) }",
+            "                let _ = try {",
+            "                    let msg = std.bytes.of_str(\"OK\")",
+            "                    std.os.write_raw_all(raw, msg.view_of())?",
+            "                    // Intentionally leave fd 3 open across exit so a buggy grandchild writes stats here.",
+            "                    std.os.exit(0u8)",
+            "                } catch { std.os.Errno { .. } => std.os.exit(92u8) }",
+            "            }",
+            "            if args.len() < 3u64 { std.os.exit(93u8) }",
+            "            let self_bin: str = try { std.os.self_path()? } catch { std.os.Errno { .. } => { std.os.exit(94u8); \"\" } }",
+            "            // 1. Default inherited env (cmd.env = None): stripped by std/sys/process_spawn.blood.",
+            "            let c1_code: u8 = try {",
+            "                let c1 = std.sys.command(self_bin.clone())",
+            "                std.sys.arg(mut c1, \"--child\")",
+            "                std.sys.arg(mut c1, args[1].clone())",
+            "                let r1 = std.sys.Process.run_status(c1)?",
+            "                match r1.status { std.sys.Exit.Code { code } => code, _ => 96u8 }",
+            "            } catch { std.sys.IoError { .. } => 97u8 }",
+            "            if c1_code != 0u8 { std.os.exit(c1_code) }",
+            "            // 2. Explicit inherited env carrying BLOOD_PROFILE_STATS_PPID of profiler: rejected via getppid().",
+            "            let c2_code: u8 = try {",
+            "                let c2 = std.sys.command(self_bin)",
+            "                std.sys.arg(mut c2, \"--child\")",
+            "                std.sys.arg(mut c2, args[2].clone())",
+            "                c2.env = Option.Some { value: provide { std.sys.ProcSys } { std.sys.inherited_env() } }",
+            "                let r2 = std.sys.Process.run_status(c2)?",
+            "                match r2.status { std.sys.Exit.Code { code } => code, _ => 98u8 }",
+            "            } catch { std.sys.IoError { .. } => 99u8 }",
+            "            if c2_code != 0u8 { std.os.exit(c2_code) }",
+            "        }",
+            "    } else if mode == \"pool_repeat\" {",
+            "        let items: Vec<u64> = [i for i in 0..12]",
+            "        let acc = std.sync.Atomic.new<u64>(0u64)",
+            "        provide { std.tasks.PoolTasks } {",
+            "            for _ in 0..3 {",
+            "                std.tasks.par_for(items.view_of(), |x: u64| -> () {",
+            "                    let _ = acc.fetch_add(one_job(x), std.sync.Ordering.Relaxed)",
+            "                })",
+            "            }",
+            "        }",
+            "        for b: u64 in 0..4 {",
+            "            let done = std.sync.WaitFlag.new()",
+            "            let r: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } {",
+            "                scope {",
+            "                    let t = fork {",
+            "                        let v = one_job(b)",
+            "                        done.notify_all()",
+            "                        v",
+            "                    }",
+            "                    let _ = done.wait_timeout(5_000_000_000u64)",
+            "                    match std.tasks.Task.join(move t) { .Ok(v) => v, .Err(_) => 0u64 }",
+            "                }",
+            "            }",
+            "            std.sync.WaitFlag.close(move done)",
+            "            let _ = acc.fetch_add(r, std.sync.Ordering.Relaxed)",
+            "        }",
+            "        let _ = std.u64.black_box(std.sync.Atomic.into_inner(move acc))",
+            "    } else if mode == \"fork\" {",
+            "        // Trigger profiling init before fork() so ROOT_PROF_CTL and owner PID are latched.",
+            "        let pv = Vec.with_capacity<u64>(8u64)",
+            "        pv.push(1u64)",
+            "        if std.os.target_os() < 2u8 {",
+            "            let pid: i32 = provide { ForkSys } { ForkSys.fork() }",
+            "            if pid < 0i32 { provide { std.os.Libc } { std.os.exit(2u8) } }",
+            "            if pid == 0i32 {",
+            "                // Post-fork child without exec: allocate a distinct 16 KiB buffer and exit directly.",
+            "                let cv = Vec.with_capacity<u64>(2048u64)",
+            "                cv.push(99u64)",
+            "                provide { std.os.Libc } { std.os.exit(0u8) }",
+            "            }",
+            "            let st = std.sys.SpawnStatus { value: 0i32 }",
+            "            let waited: i32 = try { provide { ForkSys } { ForkSys.waitpid(pid, mut st, 0i32)? } } catch { std.os.Errno { .. } => -1i32 }",
+            "            if waited < 0i32 { provide { std.os.Libc } { std.os.exit(3u8) } }",
+            "        }",
+            "        let _ = std.u64.black_box(pv[0])",
+            "    } else if mode == \"conc_exit\" {",
+            "        let pv = Vec.with_capacity<u64>(8u64)",
+            "        pv.push(1u64)",
+            "        let ready = std.sync.WaitFlag.new()",
+            "        let stop = std.sync.WaitFlag.new()",
+            "        provide { std.tasks.Tasks = std.tasks.PoolTasks } {",
+            "            scope {",
+            "                let t = fork {",
+            "                    let wv = Vec.with_capacity<u64>(1024u64)",
+            "                    wv.push(42u64)",
+            "                    ready.notify_all()",
+            "                    let _ = stop.wait_timeout(5_000_000_000u64)",
+            "                    std.u64.black_box(wv[0])",
+            "                }",
+            "                let _ = ready.wait_timeout(5_000_000_000u64)",
+            "                provide { std.os.Libc } { std.os.exit(0u8) }",
+            "                let _ = std.tasks.Task.join(move t)",
+            "            }",
+            "        }",
+            "        std.sync.WaitFlag.close(move stop)",
+            "        std.sync.WaitFlag.close(move ready)",
+            "        let _ = std.u64.black_box(pv[0])",
+            "    } else if mode == \"worker_exit\" {",
+            "        let pv = Vec.with_capacity<u64>(64u64)",
+            "        pv.push(7u64)",
+            "        let stop = std.sync.WaitFlag.new()",
+            "        provide { std.tasks.Tasks = std.tasks.PoolTasks } {",
+            "            scope {",
+            "                let t = fork {",
+            "                    let wv = Vec.with_capacity<u64>(16u64)",
+            "                    wv.push(9u64)",
+            "                    provide { std.os.Libc } { std.os.exit(0u8) }",
+            "                    std.u64.black_box(wv[0])",
+            "                }",
+            "                let _ = stop.wait_timeout(5_000_000_000u64)",
+            "                let _ = std.tasks.Task.join(move t)",
+            "            }",
+            "        }",
+            "        std.sync.WaitFlag.close(move stop)",
+            "        let _ = std.u64.black_box(pv[0])",
+            "    } else {",
+            "        provide { std.os.Libc } { std.os.exit(90u8) }",
+            "    }",
+            "}",
+            "",        ], "\n")
+        b2b_put(root.clone(), "app/main.blood", dispatch_src)
+        let db = "$dir/db"
+        let dispatch = "$dir/dispatch"
+        let zero = "$dir/zero"
+        pa_build_release(root.clone(), db.clone(), "app.main", dispatch.clone(), id.clone(), mut std_lib)
+        // Emitted only on the copied-std branch; skipped when reusing a matching BLOOD_STD_STORE.
+        let has_s2_probe = std.sys.Fs.exists("$root/std/rt/s2_fp_probe.blood") ?? false
+        if has_s2_probe {
+            let fp_bin = "$dir/s2_fp_probe"
+            pa_build_release(
+                root, db, "std.rt.s2_fp_probe_main", fp_bin, id, mut std_lib,
+            )
+            let fp_res = std.sys.Process.run_status(std.sys.command(fp_bin))?
+            assert fp_res.status is std.sys.Exit.Code { code: 0 }
+        }
+        pa_build_release(root, db, "zero_app.main", zero.clone(), id, mut std_lib)
+
+        let empty_glue = Map.new<str, ProfGlueLabel>()
+        let base_env = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+        let seed_sm = pa_seed_summary()
+
+        // 1. 4-thread program ignores fake stdout and reports cross-thread totals + sites.
+        let t4_env = profile_with_thread_env(base_env.clone(), 4u64)
+        let al = pa_must_stats(dispatch.clone(), ["par"], dir.clone(), t4_env, true, empty_glue.clone())
+        let sum = profile_apply_alloc_stats(seed_sm.clone(), al.clone())
+        assert sum.heap_allocs == Option.Some(al.heap_allocs)
+        assert sum.heap_bytes == Option.Some(al.heap_bytes)
+        assert sum.buffer_copies == Option.Some(al.buffer_copies)
+        assert al.heap_allocs != 999999u64 && al.heap_bytes != 999999999u64 && al.buffer_copies != 999999u64
+        // 4 threads each allocate Vec<u64>(64) (>= 520 B) + clone (>= 520 B) => >= 8 allocs, >= 4096 bytes, >= 4 copies.
+        assert al.heap_allocs >= 8u64 && al.heap_bytes >= 4096u64 && al.buffer_copies >= 4u64
+        assert !al.incomplete && al.sites.len() > 0u64
+        assert pa_has_u64_site(al.sites, 4u64, 1u64)
+
+        // 2. 0-alloc `fn main() {}` reports exact 0 (never Option.None / n/a).
+        let z_al = pa_must_stats(zero, [], dir.clone(), [], true, empty_glue.clone())
+        let z_sum = profile_apply_alloc_stats(seed_sm.clone(), z_al.clone())
+        assert z_sum.heap_allocs == Option.Some(0u64)
+        assert z_sum.heap_bytes == Option.Some(0u64)
+        assert z_sum.buffer_copies == Option.Some(0u64)
+
+        // 3. `std.os.exit(0)` with BLOOD_PROFILE_ALLOC_SITES=1 emits valid totals + exact `sitec`.
+        let clean_env: Vec<str> = ["PATH=/usr/bin"]
+        let e_al = pa_must_stats(dispatch, ["exit0"], dir, clean_env, true, empty_glue)
+        assert e_al.heap_allocs == 1
+        assert e_al.heap_bytes >= 128
+        assert e_al.sites.len() >= 1
+        assert pa_has_u64_site(e_al.sites, 1, 128)
+        let e_has_sitec = for pcs in e_al.site_pcs {
+            if pcs.len() > 0 { break true }
+        } else { false }
+        assert e_has_sitec
+
+        // 3b. Opt-in `BLOOD_PROFILE_ALLOC_SAMPLE_BYTES=4096` emits both sampled `sitec` and
+        //     unsampled `site` rows while matching exact `heap_allocs` / `heap_bytes`.
+        let s_exact = pa_must_stats(
+            dispatch, ["sample"], dir, ["BLOOD_PROFILE_ALLOC_SAMPLE_BYTES=0"], true, empty_glue,
+        )
+        let s_samp = pa_must_stats(
+            dispatch, ["sample"], dir, ["BLOOD_PROFILE_ALLOC_SAMPLE_BYTES=4096"], true, empty_glue,
+        )
+        assert !s_exact.incomplete
+        assert !s_samp.incomplete
+        assert s_samp.heap_allocs == s_exact.heap_allocs
+        assert s_samp.heap_bytes == s_exact.heap_bytes
+        let samp_with_pcs: u64 = 0
+        let samp_no_pcs: u64 = 0
+        for pcs in s_samp.site_pcs {
+            if pcs.len() > 0 { samp_with_pcs += 1 } else { samp_no_pcs += 1 }
+        }
+        assert samp_with_pcs > 0
+        assert samp_no_pcs > 0
+
+        // 4. Plain vs `--alloc` (CACHE_PROF_SITES_ON) report identical heap_bytes on 16B/24B cached classes + realloc.
+        let p0 = pa_must_stats(dispatch.clone(), ["parity"], dir.clone(), [], false, empty_glue.clone())
+        let p1 = pa_must_stats(dispatch.clone(), ["parity"], dir.clone(), [], true, empty_glue.clone())
+        assert p0.heap_allocs > 0u64
+        assert p0.heap_allocs == p1.heap_allocs
+        assert p0.heap_bytes == p1.heap_bytes
+        assert p0.buffer_copies == p1.buffer_copies
+
+        // 5. Blood child spawning Blood grandchildren (cmd.env = None and inherited env) neither corrupts
+        //    the parent's stats file nor writes stats into a freshly opened file in the grandchild.
+        let gc1 = "$dir/gc1.txt"
+        let gc2 = "$dir/gc2.txt"
+        let par_al = pa_must_stats(dispatch.clone(), ["parent", gc1.clone(), gc2.clone()], dir.clone(), [], true, empty_glue.clone())
+        assert par_al.heap_allocs > 0u64
+        let gc1_b = std.sys.Fs.read(gc1)?
+        let gc2_b = std.sys.Fs.read(gc2)?
+        assert gc1_b.len() == 2u64 && gc1_b[0] == 'O' && gc1_b[1] == 'K'
+        assert gc2_b.len() == 2u64 && gc2_b[0] == 'O' && gc2_b[1] == 'K'
+
+        // 6. Repeated pool and forked pool jobs flush exact deltas with zero double-counting (t=1 == t=2, plain == --alloc).
+        let t1_env = profile_with_thread_env(base_env.clone(), 1u64)
+        let t2_env = profile_with_thread_env(base_env, 2u64)
+        let r1 = pa_must_stats(dispatch.clone(), ["pool_repeat"], dir.clone(), t1_env, true, empty_glue.clone())
+        let r2 = pa_must_stats(dispatch.clone(), ["pool_repeat"], dir.clone(), t2_env.clone(), true, empty_glue.clone())
+        let rp = pa_must_stats(dispatch.clone(), ["pool_repeat"], dir.clone(), t2_env, false, empty_glue.clone())
+        // 3 * 12 = 36 pool jobs + 4 forked pool jobs = 40 jobs (+ items Vec = 41 allocs).
+        assert r1.heap_allocs >= 40u64
+        assert r1.heap_allocs == r2.heap_allocs && r1.heap_bytes == r2.heap_bytes
+        assert r2.heap_allocs == rp.heap_allocs && r2.heap_bytes == rp.heap_bytes
+
+        // 7. `fork()` without `exec()` after init: forked child must not emit a duplicate header.
+        let fk_al = pa_must_stats(dispatch.clone(), ["fork"], dir.clone(), [], true, empty_glue.clone())
+        assert fk_al.heap_allocs == 1u64
+        // Parent only allocated Vec<u64>(8); child's 16 KiB post-fork allocation must not appear.
+        assert fk_al.heap_bytes < 16384u64
+        assert pa_has_u64_site(fk_al.sites, 1u64, 64u64)
+        assert !fk_al.incomplete && !z_al.incomplete && !e_al.incomplete && !p0.incomplete && !p1.incomplete && !par_al.incomplete && !r1.incomplete && !r2.incomplete && !rp.incomplete
+
+        // 8. Concurrent exit while a pool worker holds unflushed allocations (uncontended lock)
+        //    must report incomplete=true and omit alloc totals from summary/receipt.
+        let ce_al = pa_must_stats(dispatch.clone(), ["conc_exit"], dir.clone(), [], true, empty_glue.clone())
+        assert ce_al.incomplete
+        let ce_s = profile_apply_alloc_stats(seed_sm.clone(), ce_al)
+        assert ce_s.heap_allocs is Option.None && ce_s.heap_bytes is Option.None && ce_s.buffer_copies is Option.None
+
+        // 9. Worker calling std.os.exit(0) while main holds unflushed allocations must report incomplete=true.
+        let we_al = pa_must_stats(dispatch, ["worker_exit"], dir, [], true, empty_glue)
+        assert we_al.incomplete
+        let we_s = profile_apply_alloc_stats(seed_sm, we_al)
+        assert we_s.heap_allocs is Option.None && we_s.heap_bytes is Option.None && we_s.buffer_copies is Option.None
+    }
+}
+
+priv fn pa_run_b2b_profile(root: str, db: str, req: ProfileRequest, id: blood.emit.BinaryIdentity) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    blood.dev_x64.enable_test_host_override()
+    let out = b2b_profile(root, CliInvocation { format: blood.diag.RenderFormat.Json, ..b2b_inv(db, Command.Profile { req: req.clone() }) }, id)
+    if out.code != 0u8 { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(out.text) } }
+    assert out.code == 0u8
+    out.text.trim()
+}
+
+test "profile_alloc: b2b_profile wires stats fd into JSON, validates env, ignores fake stdout, and covers plain/zero/incomplete" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("prof-alloc-b2b")?
+        defer { let _ = try { std.os.remove_all(dir.clone())?; true } catch { std.os.Errno { .. } => false } }
+        let root = "$dir/ws"
+        b2b_std_workspace(root.clone())
+        b2b_put(root.clone(), "std/pa_io.blood", std.text.join([
+            "namespace std.pa_io;",
+            "@derive(Copy)",
+            "@repr(transparent)",
+            "priv struct PaPtr { priv addr: u64 }",
+            "priv fn load_u8(base: u64, off: u64) -> u8 = @intrinsic(\"rt_load_u8\")",
+            "priv fn u8_to_i64(x: u8) -> i64 = @intrinsic(\"cast\")",
+            "priv fn i32_to_i64(x: i32) -> i64 = @intrinsic(\"cast\")",
+            "@target(os = \"linux\", os = \"macos\")",
+            "priv extern service PaIo {",
+            "    fn putchar(ch: i32) -> i32 = \"putchar\";",
+            "    fn dup(oldfd: i32) -> i32 = \"dup\";",
+            "    fn dup2(oldfd: i32, newfd: i32) -> i32 = \"dup2\";",
+            "    fn close(fd: i32) -> i32 = \"close\";",
+            "    fn getenv(name: str) -> std.Option<PaPtr> = \"getenv\";",
+            "    fn strcmp(a: PaPtr, b: str) -> i32 = \"strcmp\";",
+            "    fn getppid() -> i32 = \"getppid\";",
+            "    fn exit(code: i32) = \"_exit\";",
+            "}",
+            "priv fn put_str(s: str) needs { PaIo } {",
+            "    for i: u64 in 0u64..s.len { let _ = PaIo.putchar(std.u8.to_i32(std.text.byte(s, i))) }",
+            "}",
+            "priv fn cstr_eq_i32(p: PaPtr, want: i32) -> bool {",
+            "    if want <= 0i32 { return false }",
+            "    let i: u64 = 0u64",
+            "    let acc: i64 = 0i64",
+            "    let target: i64 = i32_to_i64(want)",
+            "    loop {",
+            "        let b: u8 = load_u8(p.addr, i)",
+            "        if b == 0u8 { break }",
+            "        if b < 48u8 || b > 57u8 || (i == 0u64 && b == 48u8) { return false }",
+            "        acc = acc * 10i64 + u8_to_i64(b - 48u8)",
+            "        if acc > target { return false }",
+            "        i = i + 1u64",
+            "    }",
+            "    i > 0u64 && acc == target",
+            "}",
+            "pub fn emit(plain_stats: str, alloc_stats: str) {",
+            "    provide { PaIo } {",
+            "        match PaIo.getenv(\"BLOOD_PROFILE_STATS_FD\") {",
+            "            std.Option.None => {",
+            "                if PaIo.getenv(\"BLOOD_PROFILE_STATS_PPID\") is std.Option.Some { PaIo.exit(81i32) }",
+            "                if PaIo.getenv(\"BLOOD_PROFILE_ALLOC_SITES\") is std.Option.Some { PaIo.exit(82i32) }",
+            "                let probe = PaIo.dup(3i32)",
+            "                if probe >= 0i32 { let _ = PaIo.close(probe); PaIo.exit(83i32) }",
+            "                put_str(\"allocs=999999 heap_bytes=999999999 buf_copies=999999 ck=0x42\\n\")",
+            "            }",
+            "            std.Option.Some { value: fd_p } => {",
+            "                if PaIo.strcmp(fd_p, \"3\") != 0i32 { PaIo.exit(84i32) }",
+            "                match PaIo.getenv(\"BLOOD_PROFILE_STATS_PPID\") {",
+            "                    std.Option.Some { value: pp_p } => if !cstr_eq_i32(pp_p, PaIo.getppid()) { PaIo.exit(85i32) },",
+            "                    std.Option.None => PaIo.exit(85i32),",
+            "                }",
+            "                let chosen: str = match PaIo.getenv(\"BLOOD_PROFILE_ALLOC_SITES\") {",
+            "                    std.Option.Some { value: sp } => {",
+            "                        if PaIo.strcmp(sp, \"1\") != 0i32 { PaIo.exit(86i32) }",
+            "                        if alloc_stats.len == 0u64 { PaIo.exit(87i32) }",
+            "                        alloc_stats",
+            "                    }",
+            "                    std.Option.None => {",
+            "                        if plain_stats.len == 0u64 { PaIo.exit(88i32) }",
+            "                        plain_stats",
+            "                    }",
+            "                }",
+            "                if PaIo.dup2(3i32, 1i32) < 0i32 { PaIo.exit(89i32) }",
+            "                put_str(chosen)",
+            "            }",
+            "        }",
+            "    }",
+            "}",
+            "",
+        ], "\n"))
+        b2b_put(root.clone(), "src/app.blood", std.text.join([
+            "namespace app;",
+            "pub fn ok() {",
+            "    std.pa_io.emit(",
+            "        \"blood.profile.stats.v1\\t6\\t384\\t1\\n\",",
+            "        \"blood.profile.stats.v1\\t10\\t800\\t2\\nsite\\t10\\t800\\t8\\tapp.work\\tsrc/app.blood:7\\n\",",
+            "    )",
+            "}",
+            "pub fn zero() {",
+            "    std.pa_io.emit(\"\", \"blood.profile.stats.v1\\t0\\t0\\t0\\n\")",
+            "}",
+            "pub fn inc() {",
+            "    std.pa_io.emit(\"\", \"blood.profile.stats.v1\\t50\\t4000\\t1\\nincomplete\\t1\\n\")",
+            "}",
+            "",
+        ], "\n"))
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 8, b: 8, c: 8, d: 9 }, "")?
+        let db = "$dir/db"
+
+        // 1. --alloc with thread sweep: validates BLOOD_PROFILE_ALLOC_SITES=1, populates summary + alloc + sites.
+        let ok_req = ProfileRequest { entry: "app.ok", release_only: true, alloc: true, runs: 1u64, warmup: 0u64, threads: [4u64], no_checksum: true }
+        let rep = std.json.decode<ProfileReport>(pa_run_b2b_profile(root.clone(), db.clone(), ok_req, id.clone()))?
+        assert rep.ok && rep.exit_code == 0u8
+        let Option.Some(sum) = rep.summary else { assert false; return }
+        let Option.Some(al) = rep.alloc else { assert false; return }
+        assert sum.heap_allocs == al.heap_allocs && sum.heap_bytes == al.heap_bytes && sum.buffer_copies == al.buffer_copies
+        assert al.heap_allocs == Option.Some(10u64) && al.heap_bytes == Option.Some(800u64) && al.buffer_copies == Option.Some(2u64)
+        assert al.incomplete is Option.None
+        let Option.Some(rs) = al.runtime_sites else { assert false; return }
+        assert rs.len() == 1u64 && rs[0].fn_name == "app.work" && rs[0].loc == "src/app.blood:7" && rs[0].elem_size == 8u64 && rs[0].count == 10u64 && rs[0].bytes == 800u64
+
+        // 2. Plain (alloc: false) on the same binary: BLOOD_PROFILE_ALLOC_SITES must stay unset, summary populated, alloc omitted.
+        let plain_req = ProfileRequest { entry: "app.ok", release_only: true, alloc: false, runs: 1u64, warmup: 0u64, no_checksum: true }
+        let plain_rep = std.json.decode<ProfileReport>(pa_run_b2b_profile(root.clone(), db.clone(), plain_req, id.clone()))?
+        assert plain_rep.ok && plain_rep.exit_code == 0u8 && plain_rep.alloc is Option.None
+        let Option.Some(plain_sum) = plain_rep.summary else { assert false; return }
+        assert plain_sum.heap_allocs == Option.Some(6u64) && plain_sum.heap_bytes == Option.Some(384u64) && plain_sum.buffer_copies == Option.Some(1u64)
+
+        // 3. Zero-valued alloc report: preserves explicit Some(0) totals (never Option.None) and empty runtime_sites.
+        let zero_req = ProfileRequest { entry: "app.zero", release_only: true, alloc: true, runs: 1u64, warmup: 0u64, no_checksum: true }
+        let zero_rep = std.json.decode<ProfileReport>(pa_run_b2b_profile(root.clone(), db.clone(), zero_req, id.clone()))?
+        assert zero_rep.ok && zero_rep.exit_code == 0u8
+        let Option.Some(z_sum) = zero_rep.summary else { assert false; return }
+        let Option.Some(z_al) = zero_rep.alloc else { assert false; return }
+        assert z_sum.heap_allocs == Option.Some(0u64) && z_sum.heap_bytes == Option.Some(0u64) && z_sum.buffer_copies == Option.Some(0u64)
+        assert z_al.heap_allocs == Option.Some(0u64) && z_al.heap_bytes == Option.Some(0u64) && z_al.buffer_copies == Option.Some(0u64)
+        assert z_al.bytes_per_alloc is Option.None && z_al.overflow_count is Option.None && z_al.overflow_bytes is Option.None && z_al.incomplete is Option.None
+        let Option.Some(z_rs) = z_al.runtime_sites else { assert false; return }
+        assert z_rs.len() == 0u64
+
+        // 4. Incomplete stats: preserves alloc.incomplete = Some(true) and clears summary counters.
+        let inc_req = ProfileRequest { entry: "app.inc", release_only: true, alloc: true, runs: 1u64, warmup: 0u64, no_checksum: true }
+        let inc_rep = std.json.decode<ProfileReport>(pa_run_b2b_profile(root, db, inc_req, id))?
+        assert inc_rep.ok && inc_rep.exit_code == 0u8
+        let Option.Some(inc_al) = inc_rep.alloc else { assert false; return }
+        let Option.Some(inc_s) = inc_rep.summary else { assert false; return }
+        assert inc_al.incomplete == Option.Some(true)
+        assert inc_s.heap_allocs is Option.None && inc_s.heap_bytes is Option.None && inc_s.buffer_copies is Option.None
+    }
+}
+
+test "profile_alloc: labels RSS as instrumentation rss in text while keeping rss_bytes JSON stable" {
+    let sm = pa_seed_summary()
+    let target = ProfileTarget {
+        entry: "app.main", def_hash: "1111aaaa", head: "2222bbbb", cpu: "x86_64",
+        triple: "x86_64-unknown-linux-gnu", emit_hash: "3333cccc", cc_digest: "clang-23",
+        std_store: "default", std_store_ok: true, build_mode: "release",
+        objects_scanned: 1, objdump: .None, checksum: .None,
+    }
+    let side = ProfileDuelSide {
+        run_results: [], wall_ns: 1_000_000, wall_ms: 1.0, rss_bytes: .Some(4_194_304),
+        minor_faults: 0, stripped_bytes: .None, checksum: .Some(1), insns: .None,
+        cycles: .None, ipc: .None, branch_misses: .None, l1d_misses: .None,
+        dtlb_misses: .None, fe_stall_pct: .None, be_stall_pct: .None, stlf: .None,
+    }
+    let duel = ProfileDuel {
+        rival_cmd: "./old", runs: 6, schedule: "ABBA", verdict: "NOISE",
+        checksum_status: "verified", checksum_ok: true, blood_wins: 3, rival_wins: 3, ties: 0,
+        wall_ratio: 1.0, insns_ratio: .None, cycles_ratio: .None, rss_ratio: .Some(1.0),
+        size_ratio: .None, blood: side.clone(), rival: side,
+    }
+    let plain_rep = ProfileReport {
+        schema: PROFILE_SCHEMA_V1, ok: true, exit_code: 0, target: target.clone(),
+        summary: .Some(sm.clone()), hot: [], findings: [], saved: .None, compare: .None,
+        duel: .Some(duel.clone()),
+    }
+    let plain_tty = render_profile(plain_rep, blood.diag.RenderFormat.Tty).text
+    assert plain_tty.contains("  rss 4.0MiB") && !plain_tty.contains("instrumentation rss")
+
+    let alloc_rep = ProfileReport {
+        schema: PROFILE_SCHEMA_V1, ok: true, exit_code: 0, target: target.clone(),
+        summary: .Some(sm.clone()), hot: [], findings: [], saved: .None, compare: .None,
+        duel: .Some(duel),
+        alloc: .Some(ProfileAllocReport {
+            heap_allocs: .Some(4), heap_bytes: .Some(256), buffer_copies: .Some(0),
+            bytes_per_alloc: .Some(64.0), sites: [], runtime_sites: .Some([]),
+        }),
+    }
+    let alloc_tty = render_profile(alloc_rep.clone(), blood.diag.RenderFormat.Tty).text
+    assert alloc_tty.contains("  instrumentation rss 4.0MiB")
+    let run_ln: str = for ln in alloc_tty.split("\n") { if ln.starts_with("run (") { break ln.clone() } } else { "" }
+    assert run_ln.contains("instrumentation rss 4.0MiB") && !run_ln.contains("  rss ")
+    let blood_ln: str = for ln in alloc_tty.split("\n") { if ln.starts_with("  blood:") { break ln.clone() } } else { "" }
+    let rival_ln: str = for ln in alloc_tty.split("\n") { if ln.starts_with("  rival:") { break ln.clone() } } else { "" }
+    assert blood_ln.contains("instrumentation rss 4.0MiB") && !blood_ln.contains("  rss ")
+    assert rival_ln.contains("  rss 4.0MiB") && !rival_ln.contains("instrumentation rss")
+
+    // JSON keeps the existing `rss_bytes` field name and round-trips cleanly.
+    let alloc_json = render_profile(alloc_rep.clone(), blood.diag.RenderFormat.Json).text.trim()
+    assert alloc_json.contains("\"rss_bytes\":4194304")
+    assert std.json.decode<ProfileReport>(alloc_json)? == alloc_rep
+
+    // Missing RSS under `--alloc` still carries the instrumentation label.
+    let na_rep = ProfileReport {
+        schema: PROFILE_SCHEMA_V1, ok: true, exit_code: 0, target,
+        summary: .Some(ProfileSummary { rss_bytes: .None, ..sm }), hot: [], findings: [],
+        saved: .None, compare: .None,
+        alloc: .Some(ProfileAllocReport {
+            heap_allocs: .Some(0), heap_bytes: .Some(0), buffer_copies: .Some(0),
+            bytes_per_alloc: .None, sites: [], runtime_sites: .Some([]),
+        }),
+    }
+    assert render_profile(na_rep, blood.diag.RenderFormat.Tty).text.contains("instrumentation rss n/a")
+}
+
+test "profile_parse_stats parses and validates live_total, live, and live_overflow rows" {
+    let glue = Map.new<str, ProfGlueLabel>()
+    let raw = "blood.profile.stats.v1\t10\t1024\t1\nlive_total\t3\t384\t512\t0\nlive\t1\t128\t8\tapp.leak_b\tsrc/b.blood:10\nlive\t1\t128\t8\tapp.leak_b\tsrc/b.blood:10\nlive\t1\t128\t16\tapp.leak_a\t-\nlive_overflow\t2\t64\n"
+    let Option.Some(ps) = profile_parse_stats(raw, glue.clone()) else { assert false; return }
+    assert ps.live_total == Option.Some((3u64, 384u64, 512u64, 0u64))
+    assert ps.live_sites.len() == 2u64
+    // Identical (app.leak_b, src/b.blood:10, 8) merged to 256 bytes and sorted first.
+    assert ps.live_sites[0].fn_name == "app.leak_b" && ps.live_sites[0].count == 2u64 && ps.live_sites[0].bytes == 256u64 && ps.live_sites[0].loc == "src/b.blood:10"
+    assert ps.live_sites[1].fn_name == "app.leak_a" && ps.live_sites[1].count == 1u64 && ps.live_sites[1].bytes == 128u64 && ps.live_sites[1].loc == ""
+    assert ps.live_overflow_count == 2u64 && ps.live_overflow_bytes == 64u64
+
+    // Reject duplicate live_total, duplicate live_overflow, live without live_total, zero-count live, bad arity.
+    let bad: Vec<str> = [
+        "blood.profile.stats.v1\t1\t8\t0\nlive_total\t1\t8\t8\t0\nlive_total\t1\t8\t8\t0\n",
+        "blood.profile.stats.v1\t1\t8\t0\nlive_total\t1\t8\t8\t0\nlive_overflow\t1\t8\nlive_overflow\t1\t8\n",
+        "blood.profile.stats.v1\t1\t8\t0\nlive\t1\t8\t8\tapp.f\t-\n",
+        "blood.profile.stats.v1\t1\t8\t0\nlive_overflow\t1\t8\n",
+        "blood.profile.stats.v1\t1\t8\t0\nlive_total\t1\t8\t8\t0\nlive\t0\t8\t8\tapp.f\t-\n",
+        "blood.profile.stats.v1\t1\t8\t0\nlive_total\t1\t8\t8\n",
+    ]
+    for b in bad {
+        assert profile_parse_stats(b, Map.new()) is Option.None
+    }
+
+    // Env helper strips inherited BLOOD_PROFILE_HEAP_LIVE and sets it iff want_live == true.
+    let base: Vec<str> = ["PATH=/usr/bin", "BLOOD_PROFILE_HEAP_LIVE=1", "BLOOD_PROFILE_ALLOC_SITES=1", "KEEP=1"]
+    let live_only = prof_env_with_stats(base.clone(), 3i32, false, true, 42u32)
+    assert live_only.contains("BLOOD_PROFILE_HEAP_LIVE=1") && !live_only.contains("BLOOD_PROFILE_ALLOC_SITES=1") && live_only.contains("KEEP=1")
+    let neither = prof_env_with_stats(base, 3i32, false, false, 42u32)
+    assert !neither.contains("BLOOD_PROFILE_HEAP_LIVE=1") && !neither.contains("BLOOD_PROFILE_ALLOC_SITES=1") && neither.contains("KEEP=1")
+}
+
+test "render_profile renders HEAP LIVE section in text and round-trips JSON" {
+    let target = ProfileTarget { entry: "app.main", def_hash: "deadbeef", head: "0", cpu: "test", triple: "x86_64-unknown-linux-gnu", emit_hash: "0", cc_digest: "0", std_store: "none", std_store_ok: true, build_mode: "bin", objects_scanned: 0, objdump: .None, checksum: .None }
+    let sm = ProfileSummary { runs: 1, run_results: [], bytes: 0, wall_ns: 1_000_000, wall_ms: 1.0, rss_bytes: Option.Some(1_048_576), binary_bytes: 90_000, stripped_bytes: 70_000, text_bytes: 20_000, insns: Option.None, cycles: Option.None, ipc: Option.None, branch_misses: Option.None, cache_misses: Option.None, l1d_misses: Option.None, dtlb_misses: Option.None, llc_misses: Option.None, fe_stall_pct: Option.None, be_stall_pct: Option.None, stlf: Option.None, minor_faults: 0, major_faults: 0, voluntary_csw: 0, involuntary_csw: 0, heap_allocs: Option.Some(2), heap_bytes: Option.Some(256), buffer_copies: Option.Some(0), regime: "unknown", mb_per_s: Option.None, bw_gbs: Option.None, insns_per_byte: Option.None, cycles_per_byte: Option.None, wall_samples: [] }
+    let hl = ProfileHeapLiveReport {
+        live_count: 2u64, live_bytes: 256u64, peak_bytes: 512u64, dropped: 1u64,
+        sites: [ProfileRuntimeAllocSite { fn_name: "app.leak", loc: "src/main.blood:7", elem_size: 8u64, count: 2u64, bytes: 256u64 }],
+        overflow_count: .Some(1u64), overflow_bytes: .Some(32u64), incomplete: .Some(true),
+    }
+    let rep = ProfileReport { schema: PROFILE_SCHEMA_V1, ok: true, exit_code: 0, target, summary: .Some(sm), hot: [], findings: [], saved: .None, compare: .None, heap_live: .Some(hl) }
+    let tty = render_profile(rep.clone(), blood.diag.RenderFormat.Tty).text
+    assert tty.contains("instrumentation rss 1.0MiB")
+    assert tty.contains("HEAP LIVE (at exit): count 2")
+    assert tty.contains("dropped 1")
+    assert tty.contains("incomplete")
+    assert tty.contains("LIVE HEAP SITES (1):")
+    assert tty.contains("app.leak (src/main.blood:7)")
+    assert tty.contains("<overflow>")
+    let js = render_profile(rep.clone(), blood.diag.RenderFormat.Json).text.trim()
+    assert std.json.decode<ProfileReport>(js)? == rep
+}
+
+test "prof_run_alloc_stats passes BLOOD_PROFILE_HEAP_LIVE=1 iff want_live" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("prof-heap-live-fd")?
+        defer { let _ = try { std.os.remove_all(dir.clone())?; true } catch { std.os.Errno { .. } => false } }
+        let glue = Map.new<str, ProfGlueLabel>()
+        let d = "$"
+        let script = "printf 'blood.profile.stats.v1\\t1\\t64\\t0\\n' >&3; if [ \"${d}BLOOD_PROFILE_HEAP_LIVE\" = '1' ] && [ -z \"${d}BLOOD_PROFILE_ALLOC_SITES\" ]; then printf 'live_total\\t1\\t64\\t64\\t0\\nlive\\t1\\t64\\t8\\tsh.probe\\t-\\n' >&3; fi"
+        let Option.Some(got_live) = prof_run_alloc_stats("/bin/sh", ["-c", script.clone()], dir.clone(), [], false, true, [], glue.clone()) else { assert false; return }
+        assert got_live.live_total == Option.Some((1u64, 64u64, 64u64, 0u64))
+        assert got_live.live_sites.len() == 1u64 && got_live.live_sites[0].fn_name == "sh.probe"
+        let Option.Some(got_plain) = prof_run_alloc_stats("/bin/sh", ["-c", script], dir, [], false, false, [], glue) else { assert false; return }
+        assert got_plain.live_total is Option.None && got_plain.live_sites.len() == 0u64
+    }
+}
+
+test "profile_alloc: sealed std-store DWARF and symbolizer path helpers normalize std frames without altering user or in-repo paths" {
+    // 1. `sealed_std_comp_dir` / `sealed_std_source_request`: ELF omits comp_dir (`""`), Apple uses `"."`.
+    assert blood.emit.sealed_std_comp_dir("x86_64-unknown-linux-gnu") == ""
+    assert blood.emit.sealed_std_comp_dir("aarch64-unknown-linux-gnu") == ""
+    assert blood.emit.sealed_std_comp_dir("aarch64-apple-darwin") == "."
+    assert blood.emit.sealed_std_comp_dir("x86_64-apple-darwin") == "."
+    let user_req = blood.emit.SourceRequest.Lines { dir: "/home/user/proj" }
+    assert blood.emit.sealed_std_source_request(blood.emit.SourceRequest.Traps, "x86_64-unknown-linux-gnu") == blood.emit.SourceRequest.Traps
+    assert blood.emit.sealed_std_source_request(blood.emit.SourceRequest.Traps, "aarch64-apple-darwin") == blood.emit.SourceRequest.Traps
+    assert blood.emit.sealed_std_source_request(user_req, "x86_64-unknown-linux-gnu") == blood.emit.SourceRequest.Lines { dir: "" }
+    assert blood.emit.sealed_std_source_request(user_req, "aarch64-apple-darwin") == blood.emit.SourceRequest.Lines { dir: "." }
+
+    // 2. `prof_normalize_sym_path`: sealed mode strips `<project_root>/` only from `<project_root>/std/...`
+    //    and strips `./` from `./std/...`; user files, nested `src/std/...`, partial dir matches, and
+    //    in-repo workspace `std/...` paths stay intact.
+    let sealed = ProfSymPathMode.SealedStd { project_root: "/home/user/proj" }
+    let sealed_slash = ProfSymPathMode.SealedStd { project_root: "/home/user/proj/" }
+    let sealed_root = ProfSymPathMode.SealedStd { project_root: "/" }
+    assert prof_normalize_sym_path("/home/user/proj/std/tasks.blood", sealed) == "std/tasks.blood"
+    assert prof_normalize_sym_path("/home/user/proj/./std/tasks.blood", sealed) == "std/tasks.blood"
+    assert prof_normalize_sym_path("/home/user/proj/././std/rt/buf.blood", sealed_slash) == "std/rt/buf.blood"
+    assert prof_normalize_sym_path("/home/user/proj/std/rt/buf.blood", sealed_slash) == "std/rt/buf.blood"
+    assert prof_normalize_sym_path("/./std/tasks.blood", sealed_root) == "std/tasks.blood"
+    assert prof_normalize_sym_path("/std/tasks.blood", sealed_root) == "std/tasks.blood"
+    assert prof_normalize_sym_path("./std/tasks.blood", sealed) == "std/tasks.blood"
+    assert prof_normalize_sym_path("std/tasks.blood", sealed) == "std/tasks.blood"
+    assert prof_normalize_sym_path("/home/user/proj/src/main.blood", sealed) == "/home/user/proj/src/main.blood"
+    assert prof_normalize_sym_path("/home/user/proj/./src/main.blood", sealed) == "/home/user/proj/./src/main.blood"
+    assert prof_normalize_sym_path("/home/user/proj/src/std/helper.blood", sealed) == "/home/user/proj/src/std/helper.blood"
+    assert prof_normalize_sym_path("/home/user/proj_other/std/tasks.blood", sealed) == "/home/user/proj_other/std/tasks.blood"
+    assert prof_normalize_sym_path("", sealed) == ""
+    assert prof_normalize_sym_path("??", sealed) == "??"
+
+    let ws = ProfSymPathMode.Workspace
+    assert prof_normalize_sym_path("/work/blood/std/tasks.blood", ws) == "/work/blood/std/tasks.blood"
+    assert prof_normalize_sym_path("./std/tasks.blood", ws) == "std/tasks.blood"
+    assert prof_normalize_sym_path("./src/main.blood", ws) == "./src/main.blood"
+
+    // 3. `prof_normalize_asm_source_line` handles LLVM `; <path>:<line>`, GNU `<path>:<line>`,
+    //    and GNU `<path>:<line> (discriminator N)` headers cleanly while ignoring instructions/labels.
+    assert prof_normalize_asm_source_line("; /home/user/proj/std/tasks.blood:62", sealed) == "; std/tasks.blood:62"
+    assert prof_normalize_asm_source_line("; /home/user/proj/./std/tasks.blood:62", sealed) == "; std/tasks.blood:62"
+    assert prof_normalize_asm_source_line("; ./std/tasks.blood:62", sealed) == "; std/tasks.blood:62"
+    assert prof_normalize_asm_source_line("/home/user/proj/std/tasks.blood:62", sealed) == "std/tasks.blood:62"
+    assert prof_normalize_asm_source_line("./std/tasks.blood:62", sealed) == "std/tasks.blood:62"
+    assert prof_normalize_asm_source_line("/home/user/proj/std/tasks.blood:62 (discriminator 1)", sealed) == "std/tasks.blood:62 (discriminator 1)"
+    assert prof_normalize_asm_source_line("; /home/user/proj/./std/tasks.blood:62 (discriminator 2)", sealed) == "; std/tasks.blood:62 (discriminator 2)"
+    assert prof_normalize_asm_source_line("; /home/user/proj/src/main.blood:12", sealed) == "; /home/user/proj/src/main.blood:12"
+    assert prof_normalize_asm_source_line("/home/user/proj/src/main.blood:12", sealed) == "/home/user/proj/src/main.blood:12"
+    assert prof_normalize_asm_source_line("; /work/blood/std/tasks.blood:62", ws) == "; /work/blood/std/tasks.blood:62"
+    assert prof_normalize_asm_source_line("/work/blood/std/tasks.blood:62", ws) == "/work/blood/std/tasks.blood:62"
+    assert prof_normalize_asm_source_line("  movq %rax, %rbx", sealed) == "  movq %rax, %rbx"
+    assert prof_normalize_asm_source_line("0000000000000000 <std.tasks.for_n_bounded>:", sealed) == "0000000000000000 <std.tasks.for_n_bounded>:"
+    assert prof_normalize_asm_source_line("; std.tasks.for_n_bounded():", sealed) == "; std.tasks.for_n_bounded():"
+
+    // 4. `prof_normalize_sym_map` + `profile_apply_symbolized_callers` fixes `<std.rt>` alloc sites
+    //    while keeping user paths under `<project_root>/src/...`.
+    let glue = Map.new<str, ProfGlueLabel>()
+    let stats_raw = "blood.profile.stats.v1\t5\t320\t0\nbase\t0\nsitec\t3\t192\t8\t<std.rt>\t-\t4096\nsitec\t2\t128\t8\t<std.rt>\t-\t8192\n"
+    let Option.Some(ps) = profile_parse_stats(stats_raw, glue) else { assert false; return }
+    let sm = Map.new<u64, Vec<ProfSymLoc>>()
+    sm.insert(4096u64, [
+        ProfSymLoc { fn_name: "std.tasks.for_n_bounded", file: "/home/user/proj/std/tasks.blood", line: 26u32, col: 0u32 },
+        ProfSymLoc { fn_name: "qfnthunk_deadbeef", file: "??", line: 0u32, col: 0u32 },
+    ])
+    sm.insert(8192u64, [
+        ProfSymLoc { fn_name: "app.main", file: "/home/user/proj/src/main.blood", line: 5u32, col: 0u32 },
+    ])
+    prof_normalize_sym_map(mut sm, sealed)
+    profile_apply_symbolized_callers(sm, glue, mut ps)
+    assert ps.sites.len() == 2u64
+    assert ps.sites[0].loc == "std/tasks.blood:26" && ps.sites[0].caller == Option.Some("std.tasks.for_n_bounded")
+    assert ps.sites[1].loc == "/home/user/proj/src/main.blood:5" && ps.sites[1].caller == Option.Some("app.main")
+
+    // 5. `prof_normalize_sample_sources` + `prof_sample_aggregate` normalizes ordinary sampling frames.
+    let parsed = ProfSampleParsed {
+        stacks: [ProfSampleStack {
+            count: 10u64,
+            frames: [
+                ProfSampleFrame { addr: 0x3000u64, raw_sym: "app.main", module: "bench", file: "/home/user/proj/src/main.blood", line: 9u32, col: 1u32 },
+                ProfSampleFrame { addr: 0x4000u64, raw_sym: "std.tasks.par_map", module: "bench", file: "/home/user/proj/std/tasks.blood", line: 22u32, col: 3u32 },
+            ],
+        }],
+    }
+    let sample_sm = Map.new<u64, Vec<ProfSymLoc>>()
+    sample_sm.insert(0x4000u64, [
+        ProfSymLoc { fn_name: "std.tasks.par_map", file: "/home/user/proj/./std/tasks.blood", line: 22u32, col: 3u32 },
+    ])
+    prof_normalize_sample_sources(mut parsed, mut sample_sm, sealed)
+    let (sp, _) = prof_sample_aggregate(parsed, "cycles:u", "perf", "llvm-symbolizer", sample_sm, Map.new<str, (str, str)>(), "bench", "", true, 10u64, Option.None)
+    assert sp.hot_lines.len() >= 1u64 && sp.hot_lines[0].file == "std/tasks.blood" && sp.hot_lines[0].line == 22u32
+    assert sp.hot_fns.len() >= 1u64 && sp.hot_fns[0].file == "std/tasks.blood"
+
+    // 6. `query_unit_source_with_std` gives sealed `StdOverlay` units `std_req` while keeping
+    //    workspace units under `user_req`.
+    let std_name = blood_core.DefName { pkg: "std", ns: "std.tasks", label: "pick" }
+    let ctx = qv2_doc_ctx()
+    let tbl = Map.new<blood_core.DefName, ItemSource>()
+    tbl.insert(std_name.clone(), item_source(ctx))
+    let sites = ImportSites { origin: .Mounted, library: StdOverlay { sources: blood.ingest.freeze_lookup(tbl) } }
+    let app_name = blood_core.DefName { pkg: "app", ns: "app", label: "main" }
+    sites.sources.insert(app_name.clone(), compiler.UnitSource { file: "src/main.blood", name: "app.main", dir: "/home/user/proj", line: 5u32 })
+    let linux_std = blood.emit.sealed_std_source_request(user_req, "x86_64-unknown-linux-gnu")
+    let mac_std = blood.emit.sealed_std_source_request(user_req, "aarch64-apple-darwin")
+    let got_std_linux = query_unit_source_with_std(sites, std_name, user_req, linux_std) ?? fail NotFound {}
+    let got_std_mac = query_unit_source_with_std(sites, std_name, user_req, mac_std) ?? fail NotFound {}
+    let got_app = query_unit_source_with_std(sites, app_name, user_req, blood.emit.sealed_std_source_request(user_req, "x86_64-unknown-linux-gnu")) ?? fail NotFound {}
+    assert got_std_linux.dir == "" && got_std_linux.file.ends_with(".blood")
+    assert got_std_mac.dir == "."
+    assert got_app.dir == "/home/user/proj" && got_app.file == "src/main.blood"
+
+    // 7. Full-importer provenance: mounted `std` items captured into `sites.names` with
+    //    `ImportSiteOrigin.Mounted` still receive `std_req` in BOTH `query_unit_source_with_std`
+    //    and `build_product_src_digest_for_row`, while `ImportSiteOrigin.Local` items receive `user_req`.
+    let full_sites = ImportSites {}
+    let lin_std = blood.ingest.Lineage { hi: 1u64, lo: 0u64 }
+    let lin_usr = blood.ingest.Lineage { hi: 2u64, lo: 0u64 }
+    let smap_bytes = blood.codec.pack(ctx.smap)
+    let txt_bytes = std.slice.to_vec(std.bytes.of_str(ctx.item_text).view_of())
+    full_sites.payloads.push(txt_bytes)
+    full_sites.payloads.push(smap_bytes)
+    if ctx.anchor is .Some(anc) {
+        full_sites.anchors.insert(lin_std, blood.ingest.ItemAnchor { lineage: lin_std, ..anc })
+        full_sites.anchors.insert(lin_usr, blood.ingest.ItemAnchor { lineage: lin_usr, ..anc })
+    }
+    let mounted_name = blood_core.DefName { pkg: "std", ns: "std.tasks", label: "mounted_full" }
+    let local_name = blood_core.DefName { pkg: "app", ns: "app", label: "local_full" }
+    full_sites.names.insert(mounted_name.clone(), ImportSite { path: "std/tasks.blood", lineage: lin_std, text: 0u32, map: 1u32, origin: .Mounted })
+    full_sites.names.insert(local_name.clone(), ImportSite { path: "src/main.blood", lineage: lin_usr, text: 0u32, map: 1u32, origin: .Local })
+    let got_m_linux = query_unit_source_with_std(full_sites, mounted_name, user_req, linux_std) ?? fail NotFound {}
+    let got_m_mac = query_unit_source_with_std(full_sites, mounted_name, user_req, mac_std) ?? fail NotFound {}
+    let got_l = query_unit_source_with_std(full_sites, local_name, user_req, linux_std) ?? fail NotFound {}
+    assert got_m_linux.dir == "" && got_m_linux.file == "std/tasks.blood"
+    assert got_m_mac.dir == "." && got_m_mac.file == "std/tasks.blood"
+    assert got_l.dir == "/home/user/proj" && got_l.file == "src/main.blood"
+    let empty_srcs = Map.new<blood.link.UnitId, compiler.UnitSource>()
+    let uid_m = blood.link.UnitId.Content { hash: blood.Hash { a: 91u64, b: 0u64, c: 0u64, d: 0u64 } }
+    let sc_cache = Map.new<blood_core.DefName, blood_core.ContentDigest>()
+    let sc_buf: Vec<u8> = Vec.with_capacity_u8(256u64)
+    let sc_hasher = std.hash.Blake3.derive_key_from_cv(ARTIFACT_SRC_SOME_CV)
+    let none_d = blood_core.digest(ARTIFACT_SRC_NONE_DOMAIN, b"")
+    let d_from_sites = build_product_src_digest_for_row(empty_srcs, false, full_sites, uid_m, mounted_name, Option.None, user_req, linux_std, mut sc_cache, mut sc_buf, mut sc_hasher, none_d)
+    let expected_srcs = Map.new<blood.link.UnitId, compiler.UnitSource>()
+    expected_srcs.insert(uid_m, got_m_linux)
+    let d_from_map = build_product_src_digest_for_row(expected_srcs, true, ImportSites {}, uid_m, mounted_name, Option.None, user_req, linux_std, mut sc_cache, mut sc_buf, mut sc_hasher, none_d)
+    assert d_from_sites == d_from_map
+    let wrong_srcs = Map.new<blood.link.UnitId, compiler.UnitSource>()
+    wrong_srcs.insert(uid_m, compiler.UnitSource { dir: "/home/user/proj", ..query_unit_source_with_std(full_sites, mounted_name, user_req, linux_std) ?? fail NotFound {} })
+    let d_wrong = build_product_src_digest_for_row(wrong_srcs, true, ImportSites {}, uid_m, mounted_name, Option.None, user_req, linux_std, mut sc_cache, mut sc_buf, mut sc_hasher, none_d)
+    assert d_from_sites != d_wrong
+}
+
+test "profile_alloc: standalone project with sealed std-store resolves std DWARF frames without user project prefix" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = blood.drive_core.scratch_work_dir("prof-alloc-sealed-std")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+
+        // 1. Seal a minimal K2 `std-store` whose `std/tasks.blood` emits two `sitec` rows with
+        //    real runtime PCs: one inside `std.tasks.alloc_probe` (sealed `std-store` CU) and one
+        //    inside the standalone user project's `src/main.blood`.
+        let std_src = "$dir/std_src"
+        std.sys.Fs.make_dir_all("$std_src/std")?
+        b2b_put(std_src, "workspace.blood", "Workspace { members: [\"std\"] }\n")
+        b2b_put(std_src, "std/package.blood", "Package { name: \"std\", trust: .Std }\n")
+        b2b_put(std_src, "std/tasks.blood", std.text.join([
+            "namespace std.tasks;",
+            "priv fn u64_to_i32(x: u64) -> i32 = @intrinsic(\"cast\")",
+            "priv fn bb(x: u64) -> u64 = @intrinsic(\"black_box\")",
+            "pub fn digit_ch(d: u64) -> i32 { 48i32 + u64_to_i32(d) }",
+            "@inline(always)",
+            "pub fn inlined_step(x: u64) -> u64 {",
+            "    let a = bb(x) * 3u64",
+            "    let b = bb(a + 7u64)",
+            "    b ^ x",
+            "}",
+            "pub service ProbeCb { fn run(tag: u64) -> u64; }",
+            "@inline(never)",
+            "pub fn alloc_probe(seed: u64) -> u64 needs { ProbeCb } {",
+            "    let x = bb(seed) + 1u64",
+            "    let r = ProbeCb.run(x)",
+            "    bb(r + x)",
+            "}",
+            "",
+        ], "\n"))
+
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 15, b: 46, c: 15, d: 46 }, "")?
+        let sysroot = "$dir/sysroot"
+        let seal_env = CliEnv { branch: "main", fmt: .Compact, identity: id.clone() }
+        let sealed_out = build_query_std_in(mut disk, std_src, sysroot, seal_env)?
+        if sealed_out.code != 0u8 { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(sealed_out.text) } }
+        assert sealed_out.code == 0u8
+        k2_test_thaw(sysroot)
+
+        // 2. Standalone user project outside the blood repo with NO `std/` directory.
+        let app_root = "$dir/user_app"
+        b2b_put(app_root, "package.blood", std.text.join([
+            "Package {",
+            "    name: \"user_app\"",
+            "    ffi: Ffi { symbols: [\"putchar\", \"fflush\", \"dup2\", \"backtrace\", \"dladdr\"] }",
+            "}",
+            "",
+        ], "\n"))
+        b2b_put(app_root, "src/main.blood", std.text.join([
+            "namespace user_app;",
+            "@repr(C) @derive(Copy) priv struct BtBuf { p0: u64, p1: u64, p2: u64, p3: u64, p4: u64, p5: u64, p6: u64, p7: u64 }",
+            "@repr(C) @derive(Copy) priv struct DlInfo { fname: u64, fbase: u64, sname: u64, saddr: u64 }",
+            "priv extern service BtIo {",
+            "    fn putchar(ch: i32) -> i32 = \"putchar\";",
+            "    fn fflush(stream: u64) -> i32 = \"fflush\";",
+            "    fn dup2(oldfd: i32, newfd: i32) -> i32 = \"dup2\";",
+            "    fn backtrace(mut buf: BtBuf, n: i32) -> i32 = \"backtrace\";",
+            "    fn dladdr(addr: u64, mut info: DlInfo) -> i32 = \"dladdr\";",
+            "}",
+            "priv fn put_u64(v: u64) needs { BtIo } {",
+            "    if v == 0u64 { let _ = BtIo.putchar(48i32); return }",
+            "    let div: u64 = 1u64",
+            "    while v / div >= 10u64 { div = div * 10u64 }",
+            "    let rem: u64 = v",
+            "    while div > 0u64 {",
+            "        let d: u64 = rem / div",
+            "        let _ = BtIo.putchar(std.tasks.digit_ch(d))",
+            "        rem = rem % div",
+            "        div = div / 10u64",
+            "    }",
+            "}",
+            "priv fn put_hdr() needs { BtIo } {",
+            "    let s: [i32; 36] = [",
+            "        98,108,111,111,100,46,112,114,111,102,105,108,101,46,115,116,97,116,115,46,118,49,",
+            "        9,53,9,51,50,48,9,48,10,98,97,115,101,9",
+            "    ]",
+            "    let i: u64 = 0u64",
+            "    while i < 36u64 { let _ = BtIo.putchar(s[i]); i = i + 1u64 }",
+            "}",
+            "priv fn put_sitec(cnt: u64, bytes: u64, pc: u64) needs { BtIo } {",
+            "    let p: [i32; 7] = [10,115,105,116,101,99,9]",
+            "    let i: u64 = 0u64",
+            "    while i < 7u64 { let _ = BtIo.putchar(p[i]); i = i + 1u64 }",
+            "    put_u64(cnt)",
+            "    let _ = BtIo.putchar(9i32)",
+            "    put_u64(bytes)",
+            "    let m: [i32; 14] = [9,56,9,60,115,116,100,46,114,116,62,9,45,9]",
+            "    let j: u64 = 0u64",
+            "    while j < 14u64 { let _ = BtIo.putchar(m[j]); j = j + 1u64 }",
+            "    put_u64(pc)",
+            "}",
+            "priv layer LiveProbe: std.tasks.ProbeCb needs { BtIo } {",
+            "    @inline(never)",
+            "    fn run(tag: u64) -> u64 {",
+            "        if BtIo.dup2(3i32, 1i32) < 0i32 { return tag }",
+            "        let buf = BtBuf { p0: 0u64, p1: 0u64, p2: 0u64, p3: 0u64, p4: 0u64, p5: 0u64, p6: 0u64, p7: 0u64 }",
+            "        let n = BtIo.backtrace(mut buf, 8i32)",
+            "        if n < 3i32 { return 2u64 }",
+            "        let std_pc: u64 = if buf.p1 > 1u64 { buf.p1 - 1u64 } else { buf.p1 }",
+            "        let user_pc: u64 = if buf.p2 > 1u64 { buf.p2 - 1u64 } else { buf.p2 }",
+            "        let info = DlInfo { fname: 0u64, fbase: 0u64, sname: 0u64, saddr: 0u64 }",
+            "        let _ = BtIo.dladdr(std_pc, mut info)",
+            "        put_hdr()",
+            "        put_u64(info.fbase)",
+            "        put_sitec(3u64, 192u64, std_pc)",
+            "        put_sitec(2u64, 128u64, user_pc)",
+            "        let _ = BtIo.putchar(10i32)",
+            "        let _ = BtIo.fflush(0u64)",
+            "        tag",
+            "    }",
+            "}",
+            "@inline(never)",
+            "pub fn inlined_entry() -> u64 {",
+            "    std.tasks.inlined_step(4u64)",
+            "}",
+            "@inline(never)",
+            "pub fn main() {",
+            "    provide { BtIo } {",
+            "        provide { LiveProbe } {",
+            "            let seed = std.tasks.inlined_step(4u64)",
+            "            let _ = std.tasks.alloc_probe(seed)",
+            "        }",
+            "    }",
+            "}",
+            "",
+        ], "\n"))
+        assert !(std.sys.Fs.exists("$app_root/std") ?? false)
+        let resolved_root = blood.emit.build_comp_dir(app_root)
+        let bad_std_prefix = "$resolved_root/std/"
+        let bad_std_dot_prefix = "$resolved_root/./std/"
+
+        let lib = query_std(mut disk, sysroot, id.image)?
+        assert lib.k2 && lib.dir != ""
+        let db = "$dir/app_db"
+
+        // 3. `blood profile --alloc --json`: sealed std frame resolves to canonical `std/tasks.blood:<line>`
+        //    (never under `<user_app>/std/...`), while the user frame resolves under `<user_app>/src/main.blood:<line>`.
+        let req_alloc = ProfileRequest { entry: "user_app.main", release_only: true, alloc: true, runs: 1u64, warmup: 0u64, no_checksum: true }
+        let prof1 = blood.drive_core.RunProfile.with_sink(.Off)
+        let inv_json = CliInvocation { format: blood.diag.RenderFormat.Json, ..b2b_inv(db, Command.Profile { req: req_alloc.clone() }) }
+        let out_json = exec_profile_v2(inv_json, app_root, mut lib, id, mut prof1)?
+        if out_json.code != 0u8 { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(out_json.text) } }
+        assert out_json.code == 0u8
+        assert !out_json.text.contains(bad_std_prefix) && !out_json.text.contains(bad_std_dot_prefix)
+        let rep = std.json.decode<ProfileReport>(out_json.text.trim())?
+        assert rep.ok && rep.exit_code == 0u8
+        let Option.Some(al) = rep.alloc else { assert false; return }
+        let Option.Some(rs) = al.runtime_sites else { assert false; return }
+        assert rs.len() == 2u64
+        let saw_std = false
+        let saw_user = false
+        for s in rs {
+            assert !s.loc.contains(bad_std_prefix)
+            if s.loc.starts_with("std/tasks.blood:") { saw_std = true }
+            if s.loc.starts_with("$resolved_root/src/main.blood:") { saw_user = true }
+        }
+        assert saw_std && saw_user
+
+        // 4. Default text rendering (`blood profile --alloc`) also reports canonical `std/tasks.blood:<line>`.
+        let prof2 = blood.drive_core.RunProfile.with_sink(.Off)
+        let inv_tty = CliInvocation { format: blood.diag.RenderFormat.Tty, ..b2b_inv(db, Command.Profile { req: req_alloc }) }
+        let out_tty = exec_profile_v2(inv_tty, app_root, mut lib, id, mut prof2)?
+        assert out_tty.code == 0u8
+        assert out_tty.text.contains("(std/tasks.blood:")
+        assert out_tty.text.contains("($resolved_root/src/main.blood:")
+        assert !out_tty.text.contains(bad_std_prefix) && !out_tty.text.contains(bad_std_dot_prefix)
+
+        // 5. Ordinary `blood profile --asm` on both the sealed `std` function and the user function
+        //    (which inlines `std.tasks.inlined_step` from the sealed `std-store`) emits canonical
+        //    `std/tasks.blood:` and never `<user_app>/std/...`.
+        let req_asm = ProfileRequest { entry: "user_app.main", mode: ProfileMode.Asm {}, filter: "std.tasks.alloc_probe", limit: 1u64, limit_explicit: true }
+        let prof3 = blood.drive_core.RunProfile.with_sink(.Off)
+        let inv_asm = CliInvocation { format: blood.diag.RenderFormat.Tty, ..b2b_inv(db, Command.Profile { req: req_asm }) }
+        let out_asm = exec_profile_v2(inv_asm, app_root, mut lib, id, mut prof3)?
+        assert out_asm.code == 0u8
+        if !out_asm.text.contains("tool=otool") {
+            assert out_asm.text.contains("\n; std/tasks.blood:") || out_asm.text.contains("\nstd/tasks.blood:")
+            assert !out_asm.text.contains("./std/tasks.blood:")
+        }
+        assert !out_asm.text.contains(bad_std_prefix) && !out_asm.text.contains(bad_std_dot_prefix)
+
+        // Separate minimal entry (`inlined_entry`) calling only `std.tasks.inlined_step` keeps its
+        // own shard so `llvm-objdump`/`objdump` resolves its `.debug_line` entries directly and
+        // proves an inlined sealed `std` leaf renders canonically without `<user_app>/std/...` or `./std/...`.
+        let req_user_asm = ProfileRequest { entry: "user_app.inlined_entry", mode: ProfileMode.Asm {}, filter: "user_app.inlined_entry", limit: 1u64, limit_explicit: true }
+        let prof4 = blood.drive_core.RunProfile.with_sink(.Off)
+        let inv_user_asm = CliInvocation { format: blood.diag.RenderFormat.Tty, ..b2b_inv(db, Command.Profile { req: req_user_asm }) }
+        let out_user_asm = exec_profile_v2(inv_user_asm, app_root, mut lib, id, mut prof4)?
+        assert out_user_asm.code == 0u8
+        if !out_user_asm.text.contains("tool=otool") {
+            assert out_user_asm.text.contains("\n; std/tasks.blood:") || out_user_asm.text.contains("\nstd/tasks.blood:")
+            assert !out_user_asm.text.contains("./std/tasks.blood:")
+        }
+        assert !out_user_asm.text.contains(bad_std_prefix) && !out_user_asm.text.contains(bad_std_dot_prefix)
+    }
+}

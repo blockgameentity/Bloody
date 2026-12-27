@@ -1,0 +1,403 @@
+/// Capability-scoped configuration loading (`std.sys.Fs` and `std.sys.Env`), an accumulating
+/// layered [[Loader]], and secret-safe typed decoding helpers on [[Snapshot]].
+///
+/// Every function keeps host access strictly in its `needs` row and omits raw values from
+/// invalid-value diagnostics by always calling [[Issue.invalid_value]] with `secret = true` and
+/// an empty `raw` argument.
+namespace config
+
+@cold
+priv fn loader_single_issue(move issue: Issue) -> Error {
+    let err: Error = Error.new()
+    err.push(move issue)
+    err
+}
+
+@cold
+priv fn loader_append_error(mut dst: Error, move err: Error) {
+    dst.issues.append_move(move err.issues)
+}
+
+@cold
+priv fn loader_missing_err(key: str) -> Error {
+    loader_single_issue(Issue {
+        key: key.clone(),
+        kind: IssueKind.Missing,
+        message: "required configuration key",
+        origin: .None,
+        secret: false,
+    })
+}
+
+@cold
+priv fn loader_invalid_err(key: str, expected: str, origin: Origin) -> Error {
+    loader_single_issue(Issue.invalid_value(
+        key,
+        expected,
+        "",
+        .Some(origin.clone()),
+        true,
+    ))
+}
+
+@derive(Copy, std.Eq)
+priv enum FileFormat {
+    Toml,
+    DotEnv,
+}
+
+@cold
+priv fn loader_file_origin(format: FileFormat, path: str) -> Origin {
+    match format {
+        FileFormat.Toml => Origin.file(path, "", .None),
+        FileFormat.DotEnv => Origin.dotenv(path, "", .None),
+    }
+}
+
+@cold
+priv fn loader_io_issue(source: FileFormat, path: str, kind: std.sys.IoKind) -> Issue {
+    let issue_kind: IssueKind = if kind is std.sys.IoKind.NotFound {
+        IssueKind.Missing
+    } else {
+        IssueKind.InvalidSyntax
+    }
+    let msg: str = "could not read file: "
+    msg.push(std.sys.IoKind.message(kind))
+    Issue {
+        key: "",
+        kind: issue_kind,
+        message: msg,
+        origin: .Some(loader_file_origin(source, path)),
+        secret: false,
+    }
+}
+
+priv fn loader_read_file(path: str, optional: bool, source: FileFormat) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if optional && kind is std.sys.IoKind.NotFound {
+                return .None
+            }
+            fail loader_single_issue(loader_io_issue(source, path, kind))
+        },
+        std.Malformed { .. } => fail loader_single_issue(Issue {
+            key: "",
+            kind: IssueKind.InvalidSyntax,
+            message: "file is not valid UTF-8",
+            origin: .Some(loader_file_origin(source, path)),
+            secret: false,
+        }),
+    }
+}
+
+priv fn loader_env_into(mut snap: Snapshot, prefix: str, keys: [str]) needs { std.sys.Env } {
+    let n: u64 = keys.len()
+    if n == 0u64 { return }
+    if prefix.len() > 0u64 {
+        let env_buf: str = ""
+        for i in 0..n {
+            let key: str = keys[i]
+            std.text.clear(mut env_buf)
+            env_buf.push(prefix)
+            env_buf.push(key)
+            if std.sys.Env.var(env_buf) is .Some(value) {
+                let origin: Origin = Origin.env(env_buf)
+                snapshot_set(mut snap, key.clone(), move value, move origin)
+            }
+        }
+    } else {
+        for i in 0..n {
+            let key: str = keys[i]
+            if std.sys.Env.var(key) is .Some(value) {
+                let origin: Origin = Origin.env(key)
+                snapshot_set(mut snap, key.clone(), move value, move origin)
+            }
+        }
+    }
+}
+
+priv fn loader_merge(mut loader: Loader, move next_snap: Snapshot) {
+    if !loader.errors.is_empty() { return }
+    let prev: Snapshot = std.mem.replace<Snapshot>(mut loader.snap, Snapshot.new())
+    loader.snap = Snapshot.merge(move prev, move next_snap)
+}
+
+@inline
+priv fn loader_parse_u64(raw: str, key: str, expected: str, origin: Origin) -> u64 fails { Error } {
+    try {
+        std.text.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } => fail loader_invalid_err(key, expected, origin),
+        std.Overflow {} => fail loader_invalid_err(key, expected, origin),
+    }
+}
+
+/// Reads each logical key in `keys` from `std.sys.Env` by looking up `prefix + key`, storing
+/// present values under `key` (exact case, matching `config.dotenv` and [[Snapshot]]) with
+/// provenance recording the full environment variable name.
+///
+/// `std.sys.Env` exposes single-key `var(name)` without full-environment enumeration, so callers
+/// declare the exact keys to read instead of scanning unrelated environment variables. Unset
+/// variables are omitted; variables set to `""` are preserved as empty strings.
+pub fn load_env_prefixed(prefix: str, keys: [str]) -> Snapshot needs { std.sys.Env } {
+    let snap: Snapshot = Snapshot.new()
+    loader_env_into(mut snap, prefix, keys)
+    snap
+}
+
+/// Reads each environment variable named in `keys` from `std.sys.Env` via [[load_env_prefixed]]
+/// with an empty prefix.
+pub fn load_env_keys(keys: [str]) -> Snapshot needs { std.sys.Env } {
+    load_env_prefixed("", keys)
+}
+
+/// Parses `.env` text tagged with `label` into an immutable [[Snapshot]]. Later entries win
+/// when a key is repeated, retaining the winning entry's provenance.
+pub fn parse_dotenv_config(text: str, label: str) -> Snapshot fails { Error } {
+    let entries: Vec<config.dotenv.Entry> = config.dotenv.parse(text, label)?
+    let snap: Snapshot = Snapshot.new()
+    for entry in move entries {
+        let config.dotenv.Entry { key, value, line, col } = move entry
+        let origin: Origin = Origin.dotenv(label, key, Location.new(line, col))
+        snapshot_set(mut snap, move key, move value, move origin)
+    }
+    snap
+}
+
+/// Reads and parses a `.env` file at `path` via `std.sys.Fs.read_text` and
+/// [[parse_dotenv_config]], tagging every entry and diagnostic with `path`.
+///
+/// When `optional` is `true` and the file is absent (`IoKind.NotFound`), returns an empty
+/// [[Snapshot]]. All other I/O failures (such as permission denied or a directory) and invalid
+/// UTF-8 still fail with a [[Error]] that never echoes file contents.
+pub fn load_dotenv_file(path: str, optional: bool = false) -> Snapshot needs { std.sys.Fs } fails { Error } {
+    let .Some(text) = loader_read_file(path, optional, FileFormat.DotEnv)? else {
+        return Snapshot.new()
+    }
+    parse_dotenv_config(text, path)?
+}
+
+/// Accumulating, layered configuration builder.
+///
+/// Sources are merged in the order they are added: later sources win on conflicting keys and keep
+/// their winning [[Origin]]. Errors from `.env` and TOML reads and parses are accumulated so
+/// [[Loader.finish]] reports every failing source at once without echoing secret values.
+///
+/// Intentionally omits `std.Show` so raw values inside the staged [[Snapshot]] are never printed
+/// implicitly.
+pub struct Loader {
+    priv snap: Snapshot,
+    priv errors: Error,
+}
+
+/// Creates an empty [[Loader]] with no sources and no recorded errors.
+pub fn Loader.new() -> Loader {
+    Loader {
+        snap: Snapshot.new(),
+        errors: Error.new(),
+    }
+}
+
+/// Merges `pairs` as entries tagged with [[Origin.Default]] (`Origin.default_val`), returning
+/// the updated loader.
+pub fn Loader.with_defaults(move loader: Loader, move pairs: Vec<(str, str)>) -> Loader {
+    let out = move loader
+    if out.errors.is_empty() && pairs.len() != 0u64 {
+        for pair in move pairs {
+            let (k, v) = move pair
+            let origin: Origin = Origin.default_val(k)
+            snapshot_set(mut out.snap, move k, move v, move origin)
+        }
+    }
+    out
+}
+
+/// Merges a pre-built [[Snapshot]] as the next higher-precedence layer, returning the updated
+/// loader.
+pub fn Loader.with_snapshot(move loader: Loader, move snap: Snapshot) -> Loader {
+    let out = move loader
+    loader_merge(mut out, move snap)
+    out
+}
+
+priv fn loader_dotenv_into(mut loader: Loader, text: str, label: str) {
+    try {
+        let entries: Vec<config.dotenv.Entry> = config.dotenv.parse(text, label)?
+        if !loader.errors.is_empty() || entries.len() == 0u64 { return }
+        for entry in move entries {
+            let config.dotenv.Entry { key, value, line, col } = move entry
+            let origin: Origin = Origin.dotenv(label, key, Location.new(line, col))
+            snapshot_set(mut loader.snap, move key, move value, move origin)
+        }
+    } catch {
+        err => loader_append_error(mut loader.errors, move err),
+    }
+}
+
+/// Loads a `.env` file like [[load_dotenv_file]] and merges it, or appends its issues on failure,
+/// returning the updated loader. When `optional` is `true` and the file is absent, nothing is
+/// merged.
+pub fn Loader.with_dotenv_file(move loader: Loader, path: str, optional: bool = false) -> Loader needs { std.sys.Fs } {
+    let out = move loader
+    let text_opt: Option<str> = try {
+        loader_read_file(path, optional, FileFormat.DotEnv)?
+    } catch {
+        err => {
+            loader_append_error(mut out.errors, move err)
+            return out
+        },
+    }
+    if text_opt is .Some(text) {
+        loader_dotenv_into(mut out, text, path)
+    }
+    out
+}
+
+/// Parses inline `.env` `text` tagged with `label` like [[parse_dotenv_config]] and merges
+/// it, or appends its issues on failure, returning the updated loader.
+pub fn Loader.with_dotenv_str(move loader: Loader, text: str, label: str) -> Loader {
+    let out = move loader
+    loader_dotenv_into(mut out, text, label)
+    out
+}
+
+/// Loads a TOML file like [[load_toml_file]] and merges its flattened keys (replacing earlier
+/// indexed entries for any TOML array, including `[]`), or appends its issues on failure, returning
+/// the updated loader. When `optional` is `true` and the file is absent, nothing is merged.
+pub fn Loader.with_toml_file(move loader: Loader, path: str, optional: bool = false) -> Loader needs { std.sys.Fs } {
+    let out = move loader
+    try {
+        if loader_read_file(path, optional, FileFormat.Toml)? is .Some(text) {
+            toml_src_parse_into(text, path, mut out.snap, out.errors.is_empty())?
+        }
+    } catch {
+        err => loader_append_error(mut out.errors, move err),
+    }
+    out
+}
+
+/// Parses inline TOML `text` tagged with `source_name` like [[parse_toml_config]] and merges its
+/// flattened keys (replacing earlier indexed entries for any TOML array, including `[]`), or
+/// appends its issues on failure, returning the updated loader.
+pub fn Loader.with_toml_str(move loader: Loader, text: str, source_name: str) -> Loader {
+    let out = move loader
+    try {
+        toml_src_parse_into(text, source_name, mut out.snap, out.errors.is_empty())?
+    } catch {
+        err => loader_append_error(mut out.errors, move err),
+    }
+    out
+}
+
+/// Loads the listed keys from `std.sys.Env` like [[load_env_keys]] and merges them, returning the
+/// updated loader.
+pub fn Loader.with_env_keys(move loader: Loader, keys: [str]) -> Loader needs { std.sys.Env } {
+    let out = move loader
+    if out.errors.is_empty() {
+        loader_env_into(mut out.snap, "", keys)
+    }
+    out
+}
+
+/// Loads the listed keys prefixed by `prefix` from `std.sys.Env` like [[load_env_prefixed]] and
+/// merges them under their unprefixed names, returning the updated loader.
+pub fn Loader.with_env_prefixed(move loader: Loader, prefix: str, keys: [str]) -> Loader needs { std.sys.Env } {
+    let out = move loader
+    if out.errors.is_empty() {
+        loader_env_into(mut out.snap, prefix, keys)
+    }
+    out
+}
+
+/// Merges `pairs` tagged with [[Origin.Inline]] (`"override"`) as the next higher-precedence
+/// layer, returning the updated loader.
+pub fn Loader.with_override_pairs(move loader: Loader, move pairs: Vec<(str, str)>) -> Loader {
+    let out = move loader
+    if out.errors.is_empty() && pairs.len() != 0u64 {
+        for pair in move pairs {
+            let (k, v) = move pair
+            let origin: Origin = Origin.inline("override", k)
+            snapshot_set(mut out.snap, move k, move v, move origin)
+        }
+    }
+    out
+}
+
+/// Consumes `loader` and returns the merged [[Snapshot]], or fails with a single [[Error]]
+/// containing every accumulated [[Issue]].
+pub fn Loader.finish(move loader: Loader) -> Snapshot fails { Error } {
+    let Loader { snap, errors } = move loader
+    if !errors.is_empty() {
+        fail errors
+    }
+    snap
+}
+
+/// Decodes `s` into `C` via its [[Config]] implementation.
+pub fn Snapshot.decode<C: Config>(s: Snapshot) -> C from {} fails { Error } {
+    C.from_snapshot(s)?
+}
+
+/// Finishes `loader` and decodes the merged [[Snapshot]] into `C` via [[Config]].
+pub fn Loader.decode<C: Config>(move loader: Loader) -> C from {} fails { Error } {
+    let snap: Snapshot = Loader.finish(move loader)?
+    C.from_snapshot(snap)?
+}
+
+/// Decodes `key` as `T` via [[Value]], returning `None` when absent and failing with a redacted
+/// `InvalidValue` [[Error]] when present but invalid. A custom `Value` decoder that fails with an
+/// empty [[Error]] is normalized to a redacted `InvalidValue` issue carrying `key` and its origin;
+/// non-empty custom errors propagate unchanged.
+pub fn Snapshot.get<T: Value>(s: Snapshot, key: str) -> Option<T> from {} fails { Error } {
+    let .Some(st) = snapshot_get(s, key) else {
+        return .None
+    }
+    try {
+        .Some(T.from_config(st.value, key, st.origin)?)
+    } catch {
+        err => {
+            if err.is_empty() {
+                fail loader_invalid_err(key, "valid value", st.origin)
+            }
+            fail err
+        }
+    }
+}
+
+/// Decodes `key` as a required `T` via [[Value]], failing `Missing` when absent or `InvalidValue`
+/// when present but invalid.
+pub fn Snapshot.require<T: Value>(s: Snapshot, key: str) -> T from {} fails { Error } {
+    let decoded: Option<T> = Snapshot.get<T>(s, key)?
+    match move decoded {
+        .Some(value) => move value,
+        .None => fail loader_missing_err(key),
+    }
+}
+
+/// Parses a boolean string ASCII case-insensitively with no whitespace trimming.
+///
+/// Accepts `"true"`, `"1"`, and `"yes"` as `true`, and `"false"`, `"0"`, and `"no"` as `false`.
+/// Returns `None` for every other input (including `""`, `"on"`, and `"off"`).
+pub fn parse_bool(raw: str) -> Option<bool> {
+    let b: [u8] = raw
+    match b.len {
+        1u64 => if b[0u64] == '1' { .Some(true) }
+            else if b[0u64] == '0' { .Some(false) }
+            else { .None },
+        2u64 => if (std.bytes.load_u16_le(b, 0u64) | 0x2020u16) == 0x6f6eu16 {
+            .Some(false)
+        } else { .None },
+        3u64 => if (std.bytes.load_u16_le(b, 0u64) | 0x2020u16) == 0x6579u16 && (b[2u64] | 0x20u8) == 's' {
+            .Some(true)
+        } else { .None },
+        4u64 => if (std.bytes.load_u32_le(b, 0u64) | 0x2020_2020u32) == 0x65757274u32 {
+            .Some(true)
+        } else { .None },
+        5u64 => if (std.bytes.load_u32_le(b, 0u64) | 0x2020_2020u32) == 0x736c6166u32 && (b[4u64] | 0x20u8) == 'e' {
+            .Some(false)
+        } else { .None },
+        _ => .None,
+    }
+}

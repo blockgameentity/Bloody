@@ -1,0 +1,974 @@
+/// Directory watch add/remove, pending-ignored, and deferred-removal bookkeeping.
+namespace watch
+
+priv fn clear_pending_ignored(mut lw: LinuxWatch) {
+    if lw.pending_ignored.len() > 0u64 || lw.pending_ignored.slots.len() > 0u64 {
+        lw.pending_ignored = empty_wd_table()
+    }
+}
+
+priv fn note_pending_ignored(mut lw: LinuxWatch, wd: i32) {
+    if wd < 0i32 { return }
+    let cur: u32 = lw.pending_ignored.get(wd) ?? 0u32
+    let next: u32 = if cur < std.u32.MAX { cur + 1u32 } else { std.u32.MAX }
+    lw.pending_ignored.put(wd, next)
+}
+
+/// Consumes one queued stale `IN_IGNORED` for `wd`; answers true when `wd`'s pending count hits 0.
+priv fn consume_pending_ignored(mut pending_ignored: WdTable, wd: i32) -> bool {
+    let cur: u32 = match pending_ignored.get(wd) {
+        .Some(c) => c,
+        .None => return true,
+    }
+    if cur <= 1u32 {
+        let _ = pending_ignored.remove(wd)
+        if pending_ignored.len() == 0u64 && pending_ignored.slots.len() > 64u64 {
+            pending_ignored = empty_wd_table()
+        }
+        true
+    } else {
+        pending_ignored.put(wd, cur - 1u32)
+        false
+    }
+}
+
+/// Removes kernel watch `wd` once no live slab record remains bound to it, keeping
+/// `active_in_kernel(wd) + queued_ignored(wd) == has_slab_owner(wd) + pending_ignored[wd]`
+/// for the lifetime of the current `inotify` instance (overflow replaces the instance cleanly).
+priv fn remove_watch(mut lw: LinuxWatch, wd: i32) needs { std.sys.Fs } {
+    if lw.ifd < 0i32 || wd < 0i32 || !check_ifd_live(mut lw) { return }
+    std.sys.pal_watch_linux_rm_watch(lw.ifd, wd)
+    note_pending_ignored(mut lw, wd)
+}
+
+priv fn file_id_eq(a: std.sys.FileId, b: std.sys.FileId) -> bool {
+    a.dev == b.dev && a.low == b.low && a.high == b.high
+}
+
+/// Confirms a `wd` returned by the no-`/proc` pinned-`FileId` fallback corresponds to a live,
+/// non-rotated slab record already tracking `path` (or the same directory `FileId`, including
+/// nested roots and bind-mounted aliases), rejecting untracked, displaced, or rotated descriptors.
+priv fn LinuxWatch.verify_unpinned_wd(lw: LinuxWatch, wd: i32, path: [u8]) -> bool needs { std.sys.Fs } {
+    if wd < 0i32 { return false }
+    let .Some(head) = lw.dirs.dir_of_wd(wd) else { return false }
+    let trim_len: u64 = path.len
+    while trim_len > 1u64 && path[trim_len - 1u64] == '/' { trim_len -= 1u64 }
+    let norm: [u8] = path[0u64..trim_len]
+    let target_fid: Option<std.sys.FileId> = path_file_id(norm)
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(norm.len)
+    let cur: u32 = head
+    while cur != NO_DIR {
+        if lw.dirs.is_live(cur) && lw.dirs.record(cur).wd == wd && !slab_is_rotated(lw.dirs, cur) {
+            if (lw.dirs.record(cur).flags & DIR_ROOT) != 0u16 {
+                if root_index_of_slab(lw, cur) is .Some(ri) {
+                    if lw.roots[ri].file_id is .Some(rfid) {
+                        if target_fid is .Some(tfid) {
+                            if file_id_eq(rfid, tfid) { return true }
+                        }
+                        cur = slab_next_wd_dir(lw.dirs, cur)
+                        continue
+                    }
+                }
+            }
+            if lw.dirs.write_path(cur, mut tmp) {
+                if std.bytes.eq(tmp.view_of(), norm) { return true }
+                if target_fid is .Some(tfid) {
+                    if path_file_id(tmp.view_of()) is .Some(cfid) {
+                        if file_id_eq(cfid, tfid) { return true }
+                    }
+                }
+            }
+        }
+        cur = slab_next_wd_dir(lw.dirs, cur)
+    }
+    false
+}
+
+priv fn resolve_add_checked(lw: LinuxWatch, path: [u8], res: std.sys.LinuxWatchAdd) -> std.sys.LinuxWatchAdd needs { std.sys.Fs } {
+    if res.kind is std.sys.LinuxWatchAddKind.ExistingUnpinned {
+        if lw.verify_unpinned_wd(res.wd, path) {
+            std.sys.LinuxWatchAdd { wd: res.wd, kind: std.sys.LinuxWatchAddKind.Existing }
+        } else {
+            std.sys.LinuxWatchAdd { wd: -1i32, kind: std.sys.LinuxWatchAddKind.Ambiguous }
+        }
+    } else {
+        res
+    }
+}
+
+priv fn add_watch_checked_raw(ifd: i32, allow_proc: bool, path: [u8]) -> std.sys.LinuxWatchAdd needs { std.sys.Fs } {
+    if allow_proc {
+        std.sys.pal_watch_linux_add_watch_checked(ifd, path, WATCH_MASK)
+    } else {
+        std.sys.pal_watch_linux_add_watch_checked_unproc(ifd, path, WATCH_MASK)
+    }
+}
+
+/// Adds or looks up a watch on `path`, distinguishing `Created` (`IN_MASK_CREATE` succeeded),
+/// `Existing` (verified via `/proc/self/fd` or resolved from the pinned-`FileId` fallback against
+/// a matching live slab owner), `PinFailed`, `Ambiguous`, `Displaced`, and `Failed`.
+priv fn add_watch_checked(lw: LinuxWatch, path: [u8]) -> std.sys.LinuxWatchAdd needs { std.sys.Fs } {
+    resolve_add_checked(lw, path, add_watch_checked_raw(lw.ifd, lw.allow_proc, path))
+}
+
+priv fn add_watch_batch_checked(
+    ifd: i32,
+    allow_proc: bool,
+    paths: Vec<std.bytes.Bytes>,
+    mut out: Vec<std.sys.LinuxWatchAdd>,
+) needs { std.sys.Fs } {
+    if allow_proc {
+        std.sys.pal_watch_linux_add_watch_batch_checked(ifd, paths, WATCH_MASK, mut out)
+    } else {
+        out.clear()
+        let i: u64 = 0u64
+        while i < paths.len() {
+            out.push(std.sys.pal_watch_linux_add_watch_checked_unproc(ifd, paths[i].view_of(), WATCH_MASK))
+            i += 1u64
+        }
+    }
+}
+
+priv fn all_wd_rotated(dirs: DirSlab, wd: i32) -> bool {
+    let cur: u32 = match dirs.dir_of_wd(wd) {
+        .Some(h) => h,
+        .None => return false,
+    }
+    let any: bool = false
+    while cur != NO_DIR {
+        if dirs.is_live(cur) {
+            if !slab_is_rotated(dirs, cur) { return false }
+            any = true
+        }
+        cur = slab_next_wd_dir(dirs, cur)
+    }
+    any
+}
+
+/// Accounts for `inotify_add_watch` allocating a fresh watch on a `wd` whose only remaining slab
+/// records are `DIR_ROTATED` (already removed from the kernel with an un-drained `IN_IGNORED`).
+/// Skips when `wd` already has an active watch held in `batch_deferred_rm` (not yet removed).
+priv fn note_bind_wd(mut lw: LinuxWatch, wd: i32) {
+    if wd >= 0i32 && all_wd_rotated(lw.dirs, wd) && !lw.has_batch_deferred_rm(wd) {
+        note_pending_ignored(mut lw, wd)
+    }
+}
+
+priv fn push_unique_wd(mut wds: Vec<i32>, wd: i32) {
+    if wd < 0i32 { return }
+    let i: u64 = 0u64
+    while i < wds.len() {
+        if wds[i] == wd { return }
+        i += 1u64
+    }
+    wds.push(wd)
+}
+
+priv fn remove_wd(mut wds: Vec<i32>, wd: i32) {
+    let i: u64 = 0u64
+    while i < wds.len() {
+        if wds[i] == wd {
+            let last: u64 = wds.len() - 1u64
+            if i < last { wds[i] = wds[last] }
+            wds.truncate(last)
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn is_batch_keep_wd(batch_keep_wds: Vec<i32>, wd: i32) -> bool {
+    if wd < 0i32 { return false }
+    let i: u64 = 0u64
+    while i < batch_keep_wds.len() {
+        if batch_keep_wds[i] == wd { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Whether a strictly later entry in `adds[start..batch_n]` allocated a fresh watch on `wd`.
+priv fn batch_has_later_created_wd(adds: Vec<std.sys.LinuxWatchAdd>, start: u64, batch_n: u64, wd: i32) -> bool {
+    if wd < 0i32 { return false }
+    let j: u64 = start
+    while j < batch_n {
+        let ar: std.sys.LinuxWatchAdd = adds[j]
+        if (ar.kind is std.sys.LinuxWatchAddKind.Created) && ar.wd == wd { return true }
+        j += 1u64
+    }
+    false
+}
+
+priv fn LinuxWatch.has_batch_deferred_rm(lw: LinuxWatch, wd: i32) -> bool {
+    if wd < 0i32 { return false }
+    let i: u64 = 0u64
+    while i < lw.batch_deferred_rm.len() {
+        if lw.batch_deferred_rm[i].wd == wd { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn defer_batch_rm(mut batch_deferred_rm: Vec<DeferredWatchRm>, wd: i32, record_pub: u32) {
+    if wd < 0i32 { return }
+    let i: u64 = 0u64
+    while i < batch_deferred_rm.len() {
+        let cur: DeferredWatchRm = batch_deferred_rm[i]
+        if cur.wd == wd {
+            if cur.record_pub == 0u32 && record_pub != 0u32 {
+                batch_deferred_rm[i] = DeferredWatchRm { wd, record_pub }
+            }
+            return
+        }
+        i += 1u64
+    }
+    batch_deferred_rm.push(DeferredWatchRm { wd, record_pub })
+}
+
+priv fn take_batch_deferred_rm(
+    mut batch_deferred_rm: Vec<DeferredWatchRm>,
+    wd: i32,
+) -> Option<DeferredWatchRm> {
+    if wd < 0i32 || batch_deferred_rm.len() == 0u64 { return .None }
+    let i: u64 = 0u64
+    while i < batch_deferred_rm.len() {
+        if batch_deferred_rm[i].wd == wd {
+            let last: u64 = batch_deferred_rm.len() - 1u64
+            let hit: DeferredWatchRm = batch_deferred_rm[i]
+            if i < last { batch_deferred_rm[i] = batch_deferred_rm[last] }
+            batch_deferred_rm.truncate(last)
+            return .Some(hit)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn LinuxWatch.flush_batch_deferred_rm(mut lw: LinuxWatch, mut deferred_rm: Vec<i32>) needs { std.sys.Fs } {
+    while lw.batch_deferred_rm.len() > 0u64 {
+        let entry: DeferredWatchRm = lw.batch_deferred_rm.pop() ?? DeferredWatchRm { wd: -1i32, record_pub: 0u32 }
+        let wd: i32 = entry.wd
+        if wd < 0i32 { continue }
+        if lw.dirs.dir_of_wd(wd) is .None {
+            if entry.record_pub != 0u32 { lw.pruned_wds.put(wd, entry.record_pub) }
+            remove_watch(mut lw, wd)
+            remove_wd(mut deferred_rm, wd)
+        } else if all_wd_rotated(lw.dirs, wd) {
+            if entry.record_pub != 0u32 { lw.pruned_wds.put(wd, entry.record_pub) }
+            // A `DIR_ROTATED` record still keeps `has_slab_owner(wd) == 1`, so removing the
+            // kernel watch shifts `active -> queued` without increasing `pending_ignored`.
+            if check_ifd_live(mut lw) { std.sys.pal_watch_linux_rm_watch(lw.ifd, wd) }
+            remove_wd(mut deferred_rm, wd)
+        }
+    }
+    lw.batch_keep_wds.clear()
+}
+
+priv fn notify_pruned_wd(mut lw: LinuxWatch, mut core: Core, wd: i32, mask: u32) {
+    let is_dir_add: bool = (mask & IN_ISDIR) != 0u32 && (mask & (IN_CREATE | IN_MOVED_TO)) != 0u32
+    if !lw.has_blind_root && !is_dir_add { return }
+    let src_pub: u32 = match lw.pruned_wds.get(wd) {
+        .Some(p) => p,
+        .None => return,
+    }
+    let src_root: u32 = NO_DIR
+    let i: u64 = 0u64
+    while i < lw.roots.len() {
+        let r: LinuxRoot = lw.roots[i]
+        if r.pub_id == src_pub {
+            src_root = r.slab_id
+            break
+        }
+        i += 1u64
+    }
+    if lw.has_blind_root {
+        if src_root != NO_DIR && is_root_blind(lw, src_root) && pruned_root_arrived(lw, src_pub) {
+            push_root_blind_overflow(mut lw, mut core, src_root)
+        }
+        notify_foreign_blind_overflow(mut lw, mut core, src_root, -1i32, false)
+    }
+    if is_dir_add && src_root != NO_DIR {
+        mark_pruned_arrived(mut lw, src_pub)
+        mark_root_blind(mut lw, src_root, true)
+    }
+}
+
+/// Retires a watched root whose slab record has been detached (`IN_IGNORED` or root
+/// `IN_MOVE_SELF`): prunes `lw.roots` and calls `core.forget_root`, matching `DarwinWatch.detach`,
+/// so a recycled `slab_id` never inherits a dead root's `pub_id` or ignore rules.
+priv fn retire_root(mut lw: LinuxWatch, mut core: Core, slab_root: u32, record_pub: u32) needs { std.sys.Fs } {
+    if lw.renamed.len() > 0u64 {
+        let orphans: Vec<Renamed> = Vec.with_capacity(0u64)
+        let n_ren: u64 = lw.renamed.len()
+        let kept_ren: u64 = 0u64
+        let ri: u64 = 0u64
+        while ri < n_ren {
+            let held: Renamed = lw.renamed[ri]
+            if held.slab_root == slab_root {
+                if renamed_live_slot(lw, held) { orphans.push(held) }
+            } else {
+                if kept_ren < ri { lw.renamed.swap(kept_ren, ri) }
+                kept_ren += 1u64
+            }
+            ri += 1u64
+        }
+        if kept_ren < n_ren { lw.renamed.truncate(kept_ren) }
+        let oi: u64 = 0u64
+        while oi < orphans.len() {
+            let held: Renamed = orphans[oi]
+            oi += 1u64
+            if renamed_live_slot(lw, held) { drop_subtree_in(mut lw, held.dir, record_pub) }
+        }
+    }
+    let n: u64 = lw.roots.len()
+    let kept: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let r: LinuxRoot = lw.roots[i]
+        if r.slab_id == slab_root {
+            if r.unbound_pin_fd >= 0i32 {
+                lw.roots[i] = LinuxRoot { pub_id: r.pub_id, slab_id: r.slab_id, blind: r.blind, blind_overflowed: r.blind_overflowed, unbound_pin_fd: -1i32, file_id: r.file_id }
+                std.sys.pal_watch_linux_pin_close(r.unbound_pin_fd)
+            }
+            if r.slab_id.to_u64() < lw.root_slots.len() { lw.root_slots[r.slab_id.to_u64()] = NO_DIR }
+            core.forget_root(r.pub_id)
+        } else {
+            if kept < i {
+                lw.roots.swap(kept, i)
+                if r.slab_id.to_u64() < lw.root_slots.len() { lw.root_slots[r.slab_id.to_u64()] = kept.to_u32() }
+            }
+            kept += 1u64
+        }
+        i += 1u64
+    }
+    if kept < n { lw.roots.truncate(kept) }
+    if lw.roots.len() == 0u64 && lw.root_slots.len() > 0u64 { lw.root_slots = Vec.new<u32>() }
+}
+
+/// Joins one component onto a POSIX raw-byte directory path without doubling `/`, so a root of `/`
+/// names its child `/etc`, never `//etc`.
+priv fn join_path_bytes(dir: [u8], name: [u8]) -> std.bytes.Bytes {
+    let need_sep: bool = dir.len > 0u64 && dir[dir.len - 1u64] != '/'
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dir.len + name.len + 1u64)
+    out.push_bytes(dir)
+    if need_sep { out.push_byte('/') }
+    out.push_bytes(name)
+    out
+}
+
+/// `path` with the first `prefix_len` bytes and the one separator after them removed: with a
+/// root of `/` (one byte) `/etc` is `etc`, and with `/repo` `/repo/src` is `src`.
+priv fn strip_prefix_bytes(path: [u8], prefix_len: u64) -> [u8] {
+    if path.len <= prefix_len { return b"" }
+    let at: u64 = prefix_len
+    if path[at] == '/' { at += 1u64 }
+    path[at..path.len]
+}
+
+/// Joins a parent-relative directory path and an entry name into `out`.
+priv fn join_rel(mut out: std.bytes.Bytes, parent: [u8], name: [u8]) {
+    out.clear()
+    out.push_bytes(parent)
+    if parent.len > 0u64 && name.len > 0u64 { out.push_byte('/') }
+    out.push_bytes(name)
+}
+
+/// Appends `(id, gen)` to `out` if absent. Answers true only on the first insertion.
+priv fn push_protected(mut out: Vec<DirRef>, id: u32, gen: u32) -> bool {
+    let i: u64 = 0u64
+    while i < out.len() {
+        let cur: DirRef = out[i]
+        if cur.id == id && cur.gen == gen { return false }
+        i += 1u64
+    }
+    out.push(DirRef { id, gen })
+    true
+}
+
+/// Whether `cid` equals, contains (so its parent chain and `IN_MOVED_FROM` parent stay live), or
+/// sits inside any live record in `protected`.
+priv fn is_protected_dir(s: DirSlab, cid: u32, protected: Vec<DirRef>) -> bool {
+    let i: u64 = 0u64
+    while i < protected.len() {
+        let p: DirRef = protected[i]
+        i += 1u64
+        if !s.is_live(p.id) || slab_gen(s, p.id) != p.gen { continue }
+        if cid == p.id || slab_is_descendant_any(s, p.id, cid) || slab_is_descendant_any(s, cid, p.id) {
+            return true
+        }
+    }
+    false
+}
+
+/// Records `owner` in `protected` and leaves it at its pre-rename path so queued inotify moves
+/// replay in order; descends `owner` once at the discovered disk path without moving its slot.
+priv fn LinuxWatch.defer_existing_owner(
+    mut lw: LinuxWatch,
+    slab_root: u32,
+    parent: u32,
+    id: u32,
+    was_fresh: bool,
+    owner: u32,
+    ki: u64,
+    mut kid_ids: Vec<u32>,
+    mut kid_gens: Vec<u32>,
+    mut kid_kinds: Vec<KidKind>,
+    mut protected: Vec<DirRef>,
+) {
+    let owner_gen: u32 = slab_gen(lw.dirs, owner)
+    let first_seen: bool = push_protected(mut protected, owner, owner_gen)
+    if was_fresh { detach_dir(mut lw, id) }
+    if first_seen && owner != parent && owner != slab_root {
+        kid_ids[ki] = owner
+        kid_gens[ki] = owner_gen
+        kid_kinds[ki] = KidKind.Deferred
+    } else {
+        kid_ids[ki] = NO_DIR
+    }
+}
+
+/// Relocates an existing live, non-moving record `owner` (already bound to the `wd` just returned
+/// for `(parent, name)`) onto `(parent, name)` so one `slab_root` never tracks the same kernel
+/// watch descriptor twice. Refuses to reparent `slab_root` or introduce a parent cycle.
+priv fn LinuxWatch.relocate_existing_wd(
+    mut lw: LinuxWatch,
+    slab_root: u32,
+    parent: u32,
+    name: [u8],
+    owner: u32,
+) -> bool {
+    if owner == slab_root || !lw.dirs.is_live(owner) || !lw.dirs.is_live(parent) { return false }
+    if slab_is_descendant_any(lw.dirs, parent, owner) { return false }
+    lw.dirs.move_to(owner, parent, name)
+}
+
+priv fn watch_dir(
+    mut lw: LinuxWatch,
+    mut core: Core,
+    slab_root: u32,
+    id: u32,
+    record_pub: u32,
+) -> Option<u32> needs { std.sys.Fs } {
+    let _ = lw.dirs.write_path(id, mut lw.full)
+    let id_gen: u32 = slab_gen(lw.dirs, id)
+    let root_gen: u32 = slab_gen(lw.dirs, slab_root)
+    if !check_ifd_live(mut lw) {
+        core.watch_errors += 1u64
+        return .Some(id)
+    }
+    let res: std.sys.LinuxWatchAdd = add_watch_checked(lw, lw.full.view_of())
+    watch_dir_apply(mut lw, mut core, slab_root, id, record_pub, id_gen, root_gen, res)
+}
+
+priv fn watch_dir_apply(
+    mut lw: LinuxWatch,
+    mut core: Core,
+    slab_root: u32,
+    id: u32,
+    record_pub: u32,
+    id_gen: u32,
+    root_gen: u32,
+    res: std.sys.LinuxWatchAdd,
+) -> Option<u32> needs { std.sys.Fs } {
+    if res.kind is std.sys.LinuxWatchAddKind.Ambiguous {
+        lw.need_overflow = true
+        core.watch_errors += 1u64
+        return .Some(id)
+    }
+    let created: bool = res.kind is std.sys.LinuxWatchAddKind.Created
+    let wd: i32 = match res.kind {
+        std.sys.LinuxWatchAddKind.Created | std.sys.LinuxWatchAddKind.Existing => res.wd,
+        std.sys.LinuxWatchAddKind.ExistingUnpinned | std.sys.LinuxWatchAddKind.Ambiguous | std.sys.LinuxWatchAddKind.PinFailed | std.sys.LinuxWatchAddKind.Displaced | std.sys.LinuxWatchAddKind.Failed => -1i32,
+    }
+    if wd < 0i32 {
+        core.watch_errors += 1u64
+        return .Some(id)
+    }
+    if created {
+        retire_recycled_wd(mut lw, mut core, wd)
+        if !lw.dirs.is_live(id) || slab_gen(lw.dirs, id) != id_gen || !lw.dirs.is_live(slab_root) || slab_gen(lw.dirs, slab_root) != root_gen {
+            if lw.dirs.dir_of_wd(wd) is .None { remove_watch(mut lw, wd) }
+            return .None
+        }
+    }
+    if slab_find_wd_in_root(lw.dirs, slab_root, wd, id, lw.renamed.len() > 0u64) is .Some {
+        if id == slab_root {
+            note_bind_wd(mut lw, wd)
+            if lw.dirs.set_wd(id, wd) { close_root_pin(mut lw, id) }
+            let _ = detach_moving_wd_dups(mut lw, slab_root, wd, id)
+            loop {
+                let dup: u32 = match slab_find_wd_in_root(lw.dirs, slab_root, wd, id, lw.renamed.len() > 0u64) {
+                    .Some(d) => d,
+                    .None => break,
+                }
+                if dup == slab_root || slab_is_descendant_any(lw.dirs, slab_root, dup) { break }
+                drop_subtree_in(mut lw, dup, record_pub)
+            }
+            return .Some(id)
+        }
+        return .None
+    }
+    note_bind_wd(mut lw, wd)
+    if lw.dirs.set_wd(id, wd) && id == slab_root { close_root_pin(mut lw, id) }
+    let _ = detach_moving_wd_dups(mut lw, slab_root, wd, id)
+    .Some(id)
+}
+
+priv fn watch_many(
+    mut lw: LinuxWatch,
+    mut core: Core,
+    pub_root: u32,
+    slab_root: u32,
+    parent_id: u32,
+    dir_len: u64,
+    parent_fresh: bool,
+    mode: WalkMode,
+    mut pend_kids: Vec<u64>,
+    mut pend_paths: Vec<std.bytes.Bytes>,
+    mut kid_ids: Vec<u32>,
+    mut kid_gens: Vec<u32>,
+    mut kid_kinds: Vec<KidKind>,
+    mut added: u64,
+    mut relocated: bool,
+    mut protected: Vec<DirRef>,
+    mut deferred_rm: Vec<i32>,
+) needs { std.sys.Fs } {
+    if pend_kids.len() == 0u64 { return }
+    if !check_ifd_live(mut lw) {
+        core.watch_errors += 1u64
+        pend_kids.clear()
+        pend_paths.clear()
+        return
+    }
+    let adds: Vec<std.sys.LinuxWatchAdd> = Vec.with_capacity(pend_kids.len())
+    add_watch_batch_checked(lw.ifd, lw.allow_proc, pend_paths, mut adds)
+    watch_many_adds(
+        mut lw,
+        mut core, pub_root, slab_root, parent_id, dir_len, parent_fresh, mode, adds,
+        mut pend_kids, mut pend_paths,
+        mut kid_ids, mut kid_gens, mut kid_kinds,
+        mut added, mut relocated, mut protected, mut deferred_rm,
+    )
+}
+
+priv fn watch_many_adds(
+    mut lw: LinuxWatch,
+    mut core: Core,
+    pub_root: u32,
+    slab_root: u32,
+    parent_id: u32,
+    dir_len: u64,
+    parent_fresh: bool,
+    mode: WalkMode,
+    adds: Vec<std.sys.LinuxWatchAdd>,
+    mut pend_kids: Vec<u64>,
+    mut pend_paths: Vec<std.bytes.Bytes>,
+    mut kid_ids: Vec<u32>,
+    mut kid_gens: Vec<u32>,
+    mut kid_kinds: Vec<KidKind>,
+    mut added: u64,
+    mut relocated: bool,
+    mut protected: Vec<DirRef>,
+    mut deferred_rm: Vec<i32>,
+) needs { std.sys.Fs } {
+    if pend_kids.len() == 0u64 { return }
+    let parent_gen: u32 = if parent_id != NO_DIR { slab_gen(lw.dirs, parent_id) } else { 0u32 }
+    let root_gen: u32 = slab_gen(lw.dirs, slab_root)
+    // Record every non-negative `wd` returned by this batch (`Created`, `Existing`, or
+    // `ExistingUnpinned`) in `batch_keep_wds` and unbind every stale owner of a freshly allocated
+    // `Created` descriptor, then retire all pre-unbound subtrees before the binding loop runs.
+    // Retiring up front keeps every `Created` watch alive and puts any retired descendant's
+    // `Existing` `wd` into `batch_deferred_rm` before any entry binds, so both `[Created, Existing]`
+    // and `[Existing, Created]` batch orders reject reusing a watch with queued pre-move events
+    // and trigger overflow recovery.
+    let pre_targets: Vec<u32> = Vec.with_capacity(0u64)
+    let batch_n: u64 = if pend_kids.len() < adds.len() { pend_kids.len() } else { adds.len() }
+    let bi: u64 = 0u64
+    while bi < batch_n {
+        let ar: std.sys.LinuxWatchAdd = adds[bi]
+        // Only multi-entry batches need `batch_keep_wds` to hold a sibling entry's `wd` alive.
+        if batch_n > 1u64 {
+            let keep_wd: bool = match ar.kind {
+                std.sys.LinuxWatchAddKind.Created | std.sys.LinuxWatchAddKind.Existing | std.sys.LinuxWatchAddKind.ExistingUnpinned => ar.wd >= 0i32,
+                std.sys.LinuxWatchAddKind.Ambiguous | std.sys.LinuxWatchAddKind.PinFailed | std.sys.LinuxWatchAddKind.Displaced | std.sys.LinuxWatchAddKind.Failed => false,
+            }
+            if keep_wd { lw.batch_keep_wds.push(ar.wd) }
+        }
+        if (ar.kind is std.sys.LinuxWatchAddKind.Created) && ar.wd >= 0i32 && (lw.dirs.dir_of_wd(ar.wd) is .Some) {
+            let one: Vec<u32> = Vec.with_capacity(2u64)
+            if unbind_recycled_wd(mut lw, ar.wd, mut one) {
+                let oi: u64 = 0u64
+                while oi < one.len() {
+                    let d: u32 = one[oi]
+                    oi += 1u64
+                    if lw.dirs.is_live(d) {
+                        pre_targets.push(d)
+                    }
+                }
+            }
+        }
+        bi += 1u64
+    }
+    if pre_targets.len() > 0u64 {
+        retire_ignored_targets(mut lw, mut core, -1i32, pre_targets, true, true)
+    }
+    let is_overflow: bool = mode is WalkMode.Overflow
+    let is_reconcile: bool = mode is WalkMode.Reconcile
+    let is_watch_mode: bool = match mode {
+        WalkMode.NewSubtree | WalkMode.Reconcile => true,
+        WalkMode.Attach | WalkMode.Overflow => false,
+    }
+    let init_flags: u16 = if is_reconcile {
+        DIR_FROM_RECONCILE
+    } else if is_overflow {
+        DIR_OVERFLOW_SYNCED
+    } else {
+        0u16
+    }
+    let i: u64 = 0u64
+    while i < batch_n {
+        let pi: u64 = i
+        let ki: u64 = pend_kids[pi]
+        let raw_add: std.sys.LinuxWatchAdd = adds[pi]
+        let raw_wd: i32 = match raw_add.kind {
+            std.sys.LinuxWatchAddKind.Created | std.sys.LinuxWatchAddKind.Existing | std.sys.LinuxWatchAddKind.ExistingUnpinned => raw_add.wd,
+            std.sys.LinuxWatchAddKind.Ambiguous | std.sys.LinuxWatchAddKind.PinFailed | std.sys.LinuxWatchAddKind.Displaced | std.sys.LinuxWatchAddKind.Failed => -1i32,
+        }
+        let superseded: bool = raw_wd >= 0i32 && batch_has_later_created_wd(adds, pi + 1u64, batch_n, raw_wd)
+        i += 1u64
+        let id: u32 = kid_ids[ki]
+        let id_gen: u32 = kid_gens[ki]
+        let orig_kind: KidKind = kid_kinds[ki]
+        let was_fresh: bool = orig_kind is KidKind.Fresh
+        let was_verify: bool = orig_kind is KidKind.Verify
+        let id_alive: bool = id != NO_DIR && lw.dirs.is_live(id) && slab_gen(lw.dirs, id) == id_gen
+        if superseded {
+            // A later `Created(raw_wd)` in this batch proves the kernel retired `raw_wd` and
+            // allocated a fresh watch after entry `pi` ran. Skip binding and leave `deferred_rm`
+            // and `pending_ignored` untouched so the pre-batch owner is not rebound and retired a
+            // second time; the later `Created` entry owns the live kernel watch.
+            // `[Created(w), Created(w)]` counts only one `pending_ignored` safely because
+            // `need_overflow = true` blocks `handle_event` and forces reopening the inotify fd,
+            // discarding the old queue.
+            lw.need_overflow = true
+            core.watch_errors += 1u64
+            if id_alive && was_fresh { detach_dir(mut lw, id) }
+            if is_watch_mode && lw.dirs.is_live(slab_root) && slab_gen(lw.dirs, slab_root) == root_gen {
+                if was_verify || parent_fresh { mark_root_blind(mut lw, slab_root, true) }
+                if was_verify { push_root_blind_overflow(mut lw, mut core, slab_root) }
+            }
+            kid_ids[ki] = NO_DIR
+            continue
+        }
+        let add_res: std.sys.LinuxWatchAdd = resolve_add_checked(lw, pend_paths[pi].view_of(), raw_add)
+        let is_ambig: bool = add_res.kind is std.sys.LinuxWatchAddKind.Ambiguous
+        let is_new_wd: bool = add_res.kind is std.sys.LinuxWatchAddKind.Created
+        let wd: i32 = match add_res.kind {
+            std.sys.LinuxWatchAddKind.Created | std.sys.LinuxWatchAddKind.Existing => add_res.wd,
+            std.sys.LinuxWatchAddKind.ExistingUnpinned | std.sys.LinuxWatchAddKind.Ambiguous | std.sys.LinuxWatchAddKind.PinFailed | std.sys.LinuxWatchAddKind.Displaced | std.sys.LinuxWatchAddKind.Failed => -1i32,
+        }
+        if is_ambig { lw.need_overflow = true }
+        if id == NO_DIR || parent_id == NO_DIR || !lw.dirs.is_live(parent_id) || slab_gen(lw.dirs, parent_id) != parent_gen || !lw.dirs.is_live(slab_root) || slab_gen(lw.dirs, slab_root) != root_gen || (!id_alive && !was_verify) {
+            if is_ambig { core.watch_errors += 1u64 }
+            if wd >= 0i32 && is_new_wd {
+                // Drain any `batch_deferred_rm` entry queued before entry `pi`.
+                retire_recycled_wd(mut lw, mut core, wd)
+                if lw.dirs.dir_of_wd(wd) is .None { push_unique_wd(mut deferred_rm, wd) }
+            }
+            kid_ids[ki] = NO_DIR
+            continue
+        }
+        // Read the child's name from its immutable `pend_paths` snapshot instead of `lw.dirs.name(id)`,
+        // because an earlier entry in the same batch may have relocated or detached `id`.
+        let kid_name: [u8] = strip_prefix_bytes(pend_paths[pi].view_of(), dir_len)
+        let still_here: bool = !was_verify
+            || (id_alive && lw.dirs.record(id).parent == parent_id && std.bytes.eq(lw.dirs.name(id), kid_name))
+        if wd >= 0i32 && is_new_wd {
+            retire_recycled_wd(mut lw, mut core, wd)
+            if !lw.dirs.is_live(parent_id) || slab_gen(lw.dirs, parent_id) != parent_gen || !lw.dirs.is_live(slab_root) || slab_gen(lw.dirs, slab_root) != root_gen {
+                if lw.dirs.dir_of_wd(wd) is .None { push_unique_wd(mut deferred_rm, wd) }
+                kid_ids[ki] = NO_DIR
+                continue
+            }
+            if !lw.dirs.is_live(id) || slab_gen(lw.dirs, id) != id_gen {
+                if !was_verify {
+                    if lw.dirs.dir_of_wd(wd) is .None { push_unique_wd(mut deferred_rm, wd) }
+                    kid_ids[ki] = NO_DIR
+                    continue
+                }
+                still_here = false
+            }
+        }
+        if !is_new_wd && wd >= 0i32 && lw.has_batch_deferred_rm(wd) {
+            // The batch prepass or an earlier entry retired `wd`'s previous owner and deferred its
+            // `rm_watch`. Because the kernel watch stayed live with no `IN_IGNORED` boundary,
+            // queued pre-move events on `wd` would leak into this destination; skip binding,
+            // leave `wd` in `batch_deferred_rm` for `flush_batch_deferred_rm` to remove, and
+            // force overflow recovery to discard the old queue before dispatching anything.
+            lw.need_overflow = true
+            core.watch_errors += 1u64
+            if id_alive && was_fresh { detach_dir(mut lw, id) }
+            if is_watch_mode && (was_verify || parent_fresh) { mark_root_blind(mut lw, slab_root, true) }
+            if is_watch_mode && was_verify { push_root_blind_overflow(mut lw, mut core, slab_root) }
+            kid_ids[ki] = NO_DIR
+            continue
+        }
+        if was_verify {
+            if wd < 0i32 {
+                core.watch_errors += 1u64
+                if is_watch_mode {
+                    mark_root_blind(mut lw, slab_root, true)
+                    push_root_blind_overflow(mut lw, mut core, slab_root)
+                }
+                kid_ids[ki] = NO_DIR
+                continue
+            }
+            if still_here && wd == lw.dirs.record(id).wd {
+                if is_overflow { lw.dirs.mark_seen(id) }
+                kid_kinds[ki] = KidKind.Existing
+                continue
+            }
+        }
+        if wd < 0i32 {
+            if is_watch_mode && parent_fresh { mark_root_blind(mut lw, slab_root, true) }
+            core.watch_errors += 1u64
+            continue
+        }
+        let skip_id: u32 = if still_here { id } else { NO_DIR }
+        let has_moving: bool = lw.renamed.len() > 0u64
+        let moving_hit: bool = false
+        let found_owner: Option<u32> = slab_find_wd_in_root(lw.dirs, slab_root, wd, skip_id, has_moving)
+        if (found_owner is .None) && is_watch_mode && has_moving {
+            if slab_find_moving_wd_in_root(lw.dirs, slab_root, wd, skip_id) is .Some(mowner) {
+                if parent_fresh || !is_carried_child(lw, mowner, parent_id, kid_name) {
+                    found_owner = .Some(mowner)
+                    moving_hit = true
+                }
+            }
+        }
+        let shared_out: bool = slab_wd_shared_outside_root(lw.dirs, slab_root, wd)
+        if found_owner is .Some(owner) {
+            match mode {
+                WalkMode.Attach => {
+                    if was_fresh { detach_dir(mut lw, id) }
+                    kid_ids[ki] = NO_DIR
+                },
+                WalkMode.NewSubtree | WalkMode.Reconcile => {
+                    if moving_hit { mark_inner_moving_seen(mut lw, slab_root, owner, !parent_fresh) }
+                    if !parent_fresh {
+                        if moving_hit {
+                            if was_fresh { detach_dir(mut lw, id) }
+                            kid_ids[ki] = NO_DIR
+                            queue_deferred_new(mut lw, slab_root, pub_root, parent_id)
+                        } else {
+                            if lw.has_sync_pending && slab_in_sync_pending_subtree(lw.dirs, owner) {
+                                queue_deferred_new(mut lw, slab_root, pub_root, parent_id)
+                            }
+                            lw.defer_existing_owner(
+                                slab_root, parent_id, id, was_fresh, owner, ki,
+                                mut kid_ids, mut kid_gens, mut kid_kinds, mut protected,
+                            )
+                        }
+                    } else if owner != slab_root && !slab_is_descendant_any(lw.dirs, parent_id, owner) && !shared_out {
+                        // `parent_id` had no watch before this walk, so it missed `IN_MOVED_TO`.
+                        // Rotate the descriptor (even when `owner` is already `DIR_MOVING`, since
+                        // `MOVED_FROM` may have drained before `parent_id` was created) so queued
+                        // pre-rotation events still drain through `owner` up to `IN_IGNORED`
+                        // without redirecting outside-detour writes onto the new record, while
+                        // post-rotation events arrive directly on `rotated`.
+                        let _ = push_protected(mut protected, owner, slab_gen(lw.dirs, owner))
+                        // `owner` stays bound to `wd` until its `IN_IGNORED` drains (no `pending_ignored`
+                        // bump unless the `add_watch` below immediately recycles the same `wd`).
+                        if !check_ifd_live(mut lw) {
+                            if was_verify { kid_ids[ki] = NO_DIR }
+                            core.watch_errors += 1u64
+                            continue
+                        }
+                        std.sys.pal_watch_linux_rm_watch(lw.ifd, wd)
+                        if take_batch_deferred_rm(mut lw.batch_deferred_rm, wd) is .Some(entry) {
+                            if entry.record_pub != 0u32 && (lw.pruned_wds.get(wd) is .None) {
+                                lw.pruned_wds.put(wd, entry.record_pub)
+                            }
+                        }
+                        push_root_blind_overflow(mut lw, mut core, slab_root)
+                        let rot_res: std.sys.LinuxWatchAdd = add_watch_checked(lw, pend_paths[pi].view_of())
+                        let rot_created: bool = rot_res.kind is std.sys.LinuxWatchAddKind.Created
+                        let rotated: i32 = match rot_res.kind {
+                            std.sys.LinuxWatchAddKind.Created | std.sys.LinuxWatchAddKind.Existing => rot_res.wd,
+                            std.sys.LinuxWatchAddKind.ExistingUnpinned | std.sys.LinuxWatchAddKind.Ambiguous => {
+                                lw.need_overflow = true
+                                -1i32
+                            },
+                            std.sys.LinuxWatchAddKind.PinFailed | std.sys.LinuxWatchAddKind.Displaced | std.sys.LinuxWatchAddKind.Failed => -1i32,
+                        }
+                        if !rot_created && rotated >= 0i32 && lw.has_batch_deferred_rm(rotated) {
+                            lw.need_overflow = true
+                            rotated = -1i32
+                        }
+                        if rotated == wd && rot_created {
+                            note_pending_ignored(mut lw, wd)
+                            lw.pruned_wds.put(wd, pub_root)
+                        } else if rotated >= 0i32 && rot_created {
+                            retire_recycled_wd(mut lw, mut core, rotated)
+                            if !lw.dirs.is_live(parent_id) || slab_gen(lw.dirs, parent_id) != parent_gen || !lw.dirs.is_live(slab_root) || slab_gen(lw.dirs, slab_root) != root_gen {
+                                if lw.dirs.dir_of_wd(rotated) is .None { push_unique_wd(mut deferred_rm, rotated) }
+                                kid_ids[ki] = NO_DIR
+                                continue
+                            }
+                        }
+                        if rotated < 0i32 {
+                            slab_mark_rotated(mut lw.dirs, owner)
+                            if was_verify { kid_ids[ki] = NO_DIR }
+                            core.watch_errors += 1u64
+                        } else if slab_find_wd_in_root(lw.dirs, slab_root, rotated, NO_DIR, lw.renamed.len() > 0u64) is .Some(owner2) {
+                            if was_verify && still_here && owner2 == id {
+                                slab_mark_rotated(mut lw.dirs, owner)
+                                kid_kinds[ki] = KidKind.Existing
+                            } else if owner2 != owner {
+                                slab_mark_rotated(mut lw.dirs, owner)
+                                lw.defer_existing_owner(
+                                    slab_root, parent_id, id, was_fresh, owner2, ki,
+                                    mut kid_ids, mut kid_gens, mut kid_kinds, mut protected,
+                                )
+                                queue_deferred_new(mut lw, slab_root, pub_root, parent_id)
+                            } else if rotated == wd {
+                                if was_fresh { detach_dir(mut lw, id) }
+                                kid_ids[ki] = NO_DIR
+                                queue_deferred_new(mut lw, slab_root, pub_root, parent_id)
+                            } else if was_verify {
+                                kid_ids[ki] = NO_DIR
+                            }
+                        } else if (lw.renamed.len() > 0u64 && (slab_find_moving_wd_in_root(lw.dirs, slab_root, rotated, NO_DIR) is .Some)) || slab_wd_shared_outside_root(lw.dirs, slab_root, rotated) {
+                            if lw.renamed.len() > 0u64 { mark_inner_moving_seen(mut lw, slab_root, NO_DIR, true) }
+                            if rotated != wd { slab_mark_rotated(mut lw.dirs, owner) }
+                            if was_fresh { detach_dir(mut lw, id) }
+                            kid_ids[ki] = NO_DIR
+                            queue_deferred_new(mut lw, slab_root, pub_root, parent_id)
+                        } else if was_verify {
+                            slab_mark_rotated(mut lw.dirs, owner)
+                            note_bind_wd(mut lw, rotated)
+                            let made: u32 = lw.dirs.add(parent_id, kid_name, init_flags, rotated)
+                            if made != NO_DIR {
+                                if is_reconcile { lw.has_reconcile_fresh = true }
+                                let _ = detach_moving_wd_dups(mut lw, slab_root, rotated, made)
+                                kid_ids[ki] = made
+                                kid_gens[ki] = slab_gen(lw.dirs, made)
+                                kid_kinds[ki] = KidKind.Armed
+                                added += 1u64
+                            } else {
+                                if lw.dirs.dir_of_wd(rotated) is .None {
+                                    push_unique_wd(mut deferred_rm, rotated)
+                                }
+                                kid_ids[ki] = NO_DIR
+                            }
+                        } else {
+                            slab_mark_rotated(mut lw.dirs, owner)
+                            note_bind_wd(mut lw, rotated)
+                            if lw.dirs.set_wd(id, rotated) {
+                                let _ = detach_moving_wd_dups(mut lw, slab_root, rotated, id)
+                                if was_fresh { added += 1u64 }
+                                kid_kinds[ki] = KidKind.Armed
+                            }
+                        }
+                    } else if owner != slab_root && !slab_is_descendant_any(lw.dirs, parent_id, owner) {
+                        // `wd` is shared with another root, so rotating it would retire that root's
+                        // watch. Keep `owner` at its pre-rename path until its queued `MOVED_FROM`
+                        // drains, then revisit `parent_id` once pending renames are dropped.
+                        if moving_hit {
+                            mark_inner_moving_seen(mut lw, slab_root, NO_DIR, true)
+                            if was_fresh { detach_dir(mut lw, id) }
+                            kid_ids[ki] = NO_DIR
+                        } else {
+                            mark_root_blind(mut lw, slab_root, true)
+                            lw.defer_existing_owner(
+                                slab_root, parent_id, id, was_fresh, owner, ki,
+                                mut kid_ids, mut kid_gens, mut kid_kinds, mut protected,
+                            )
+                        }
+                        queue_deferred_new(mut lw, slab_root, pub_root, parent_id)
+                    } else {
+                        if was_fresh { detach_dir(mut lw, id) }
+                        kid_ids[ki] = NO_DIR
+                    }
+                },
+                WalkMode.Overflow => {
+                    // Leave displaced `Verify`/`Rearm` records alive and their `wd`s watched until
+                    // the overflow walk ends and `prune_unseen` runs, so a later entry in this
+                    // batch or another directory (sibling swap, chain rename, cross-dir swap) can
+                    // still reclaim them without firing `rm_watch` on an already-batched `wd`.
+                    if lw.relocate_existing_wd(slab_root, parent_id, kid_name, owner) {
+                        if was_fresh { detach_dir(mut lw, id) }
+                        slab_mark_overflow_synced(mut lw.dirs, owner)
+                        lw.has_overflow_synced = true
+                        kid_ids[ki] = owner
+                        kid_gens[ki] = slab_gen(lw.dirs, owner)
+                        kid_kinds[ki] = KidKind.Existing
+                        relocated = true
+                    } else if was_verify {
+                        kid_ids[ki] = NO_DIR
+                    }
+                },
+            }
+            continue
+        }
+        if is_watch_mode && shared_out {
+            let root_policy: ForeignRootPolicy = if parent_fresh {
+                ForeignRootPolicy.Reject
+            } else {
+                lw.deferred_root_policy
+            }
+            if wd_shared_foreign_elsewhere(lw.dirs, slab_root, parent_id, kid_name, wd, parent_fresh, lw.has_sync_pending, root_policy) {
+                // `wd` is already owned by another attached root at a different `(parent_wd, name)`,
+                // as an independently departing `DIR_MOVING` record, inside a `DIR_SYNC_PENDING`
+                // subtree, or as a foreign `DIR_ROOT` / moving subtree while `parent_id` is fresh.
+                // Defer binding until `after_batch` drops pending renames and prunes overflowed
+                // subtrees so queued outside writes cannot leak into `parent_id`, while intact
+                // same-peer descendants and carried cross-root descendants still bind.
+                if has_moving { mark_inner_moving_seen(mut lw, slab_root, NO_DIR, true) }
+                if was_fresh { detach_dir(mut lw, id) }
+                kid_ids[ki] = NO_DIR
+                queue_deferred_new(mut lw, slab_root, pub_root, parent_id)
+                continue
+            }
+        }
+        if was_verify {
+            if is_overflow || parent_fresh || is_reconcile {
+                note_bind_wd(mut lw, wd)
+                let made: u32 = lw.dirs.add(parent_id, kid_name, init_flags, wd)
+                if made != NO_DIR {
+                    if is_reconcile { lw.has_reconcile_fresh = true }
+                    if is_overflow { lw.has_overflow_synced = true }
+                    let _ = detach_moving_wd_dups(mut lw, slab_root, wd, made)
+                    kid_ids[ki] = made
+                    kid_gens[ki] = slab_gen(lw.dirs, made)
+                    kid_kinds[ki] = KidKind.Armed
+                    added += 1u64
+                } else {
+                    if is_overflow || (lw.dirs.dir_of_wd(wd) is .None) {
+                        push_unique_wd(mut deferred_rm, wd)
+                    }
+                    kid_ids[ki] = NO_DIR
+                }
+            } else {
+                if lw.dirs.dir_of_wd(wd) is .None {
+                    push_unique_wd(mut deferred_rm, wd)
+                }
+                kid_ids[ki] = NO_DIR
+            }
+            continue
+        }
+        note_bind_wd(mut lw, wd)
+        if lw.dirs.set_wd(id, wd) {
+            let det: bool = detach_moving_wd_dups(mut lw, slab_root, wd, id)
+            if was_fresh { added += 1u64 }
+            if is_overflow && !was_fresh {
+                slab_mark_overflow_synced(mut lw.dirs, id)
+                lw.has_overflow_synced = true
+            }
+            kid_kinds[ki] = if !parent_fresh && (det || shared_out) { KidKind.Existing } else { KidKind.Armed }
+        }
+    }
+    lw.flush_batch_deferred_rm(mut deferred_rm)
+    pend_kids.clear()
+    pend_paths.clear()
+}

@@ -1,0 +1,741 @@
+namespace blood.store_v2;
+
+/// Full-history test opener shared by `compiler/store_v2/*_tests.blood`.
+priv fn recover(dir: str) -> Session needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    open_session(dir, false)?
+}
+
+/// A simulated disk that also lets a test place a symbolic link, and answers
+/// `exists` the way POSIX does: an intermediate symbolic link is followed.
+priv service SymlinkSeed {
+    fn seed_symlink(link: str, target: str) fails { std.sys.IoError };
+}
+
+priv fn symlink_exists(fs: std.sim.SimFs, path: str) -> bool fails { std.sys.IoError } {
+    if std.sim.mem_tree_exists(fs.live, path)? { return true }
+    let parent = std.path.parent(path) ?? return false
+    let leaf = std.path.file_name(path) ?? return false
+    let resolved = try {
+        std.sim.mem_tree_resolve(fs.live, parent)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if resolved == parent { return false }
+    let joined = std.path.join_in(std.path.PathFlavor.Posix, resolved, leaf)
+    std.sim.mem_tree_exists(fs.live, joined)?
+}
+
+priv layer SymlinkDisk(): std.sim.Disk, SymlinkSeed {
+    let fs: std.sync.Shared<std.sync.Mutex<std.sim.SimFs>> =
+        std.sync.Shared.new_mutex<std.sim.SimFs>(std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }));
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: std.Result<std.sim.SimOut, std.sys.IoError> = std.Result<std.sim.SimOut, std.sys.IoError>.Err {
+            error: std.sys.io(std.sys.IoKind.Invalid, ""),
+        };
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            got = try {
+                let out: std.sim.SimOut = match op {
+                    std.sim.SimOp.Exists { path } => std.sim.SimOut.Flag { yes: symlink_exists(m, path)? },
+                    _ => std.sim.sim_fs_run(mut m, op)?,
+                };
+                std.Result.Ok { value: out }
+            } catch {
+                e => std.Result.Err { error: e },
+            };
+        });
+        match move got {
+            std.Result.Ok { value } => value,
+            std.Result.Err { error } => fail error,
+        }
+    }
+    fn crash(seed: u64) {
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| { std.sim.sim_fs_crash(mut m, seed) })
+    }
+    fn crash_from(mut t: std.Tape) {
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| { std.sim.sim_fs_crash_from(mut m, mut t) })
+    }
+    fn faults(f: std.sim.SimFsFaults) {
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| { m.faults = f })
+    }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        let eio: u64 = t.pick(max_eio_op + 1);
+        let sp: u64 = t.pick(max_space + 1);
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            m.faults = std.sim.SimFsFaults { eio_at: eio, space: sp }
+        })
+    }
+    fn seed_symlink(link: str, target: str) fails { std.sys.IoError } {
+        let got: std.Result<(), std.sys.IoError> = std.Result<(), std.sys.IoError>.Err {
+            error: std.sys.io(std.sys.IoKind.Invalid, ""),
+        };
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            got = try {
+                std.sim.mem_tree_symlink(mut m.live, link, target)?;
+                std.Result<(), std.sys.IoError>.Ok { value: () }
+            } catch {
+                e => std.Result<(), std.sys.IoError>.Err { error: e },
+            };
+        });
+        match move got {
+            std.Result.Ok { .. } => (),
+            std.Result.Err { error } => fail error,
+        }
+    }
+}
+
+/// Move the file at `path` to `outside` and leave a symbolic link at `path`
+/// pointing there. The old bytes are returned as the untouched sentinel.
+priv fn symlink_out(path: str, outside: str) -> Vec<u8> needs { std.sys.Fs, SymlinkSeed } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    std.sys.Fs.make_dir_all("/outside")?
+    std.sys.Fs.write(outside, raw)?
+    std.sys.Fs.remove(path)?
+    SymlinkSeed.seed_symlink(path, outside)?
+    raw
+}
+
+/// POSIX `symlink` and `mkfifo` to build real host fixtures without a subprocess.
+@target(os: "linux", os: "macos")
+priv extern service DiskV2TestPosix {
+    fn symlink(target: str, linkpath: str) -> i32 fails { std.os.Errno } = "symlink";
+    fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
+}
+
+test "a symlinked objects file refuses publish and stays byte-for-byte untouched" {
+    provide { SymlinkDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let cuts = Cuts {}
+        initialize("/k2", 7, "main", mut cuts)?
+        let s = recover_tip("/k2")?
+        let .Ok(_) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+        let sentinel = symlink_out("/k2/objects", "/outside/objects")?
+        let failed = try {
+            s.publish(mut cuts)?
+            false
+        } catch {
+            DiskFault.Corrupt => true
+            _ => ?
+        }
+        assert failed
+        assert std.sys.Fs.read("/outside/objects")? == sentinel
+    }
+}
+
+test "a symlinked journal refuses publish and stays byte-for-byte untouched" {
+    provide { SymlinkDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let cuts = Cuts {}
+        initialize("/k2", 7, "main", mut cuts)?
+        let s = recover_tip("/k2")?
+        let .Ok(_) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+        let sentinel = symlink_out("/k2/journal", "/outside/journal")?
+        let failed = try {
+            s.publish(mut cuts)?
+            false
+        } catch {
+            DiskFault.Corrupt => true
+            _ => ?
+        }
+        assert failed
+        assert std.sys.Fs.read("/outside/journal")? == sentinel
+    }
+}
+
+test "a symlinked HEAD is refused by disk_anchor and recover_tip" {
+    provide { SymlinkDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let cuts = Cuts {}
+        initialize("/k2", 7, "main", mut cuts)?
+        let sentinel = symlink_out("/k2/HEAD", "/outside/HEAD")?
+        let denied_anchor = try {
+            let _ = disk_anchor("/k2")?
+            false
+        } catch {
+            DiskFault.Corrupt => true
+            _ => ?
+        }
+        assert denied_anchor
+        let denied_open = try {
+            let _ = recover_tip("/k2")?
+            false
+        } catch {
+            DiskFault.Corrupt => true
+            _ => ?
+        }
+        assert denied_open
+        assert std.sys.Fs.read("/outside/HEAD")? == sentinel
+    }
+}
+
+test "initialize_atomic refuses a dangling symlink or directory at HEAD" {
+    provide { SymlinkDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let cuts = Cuts {}
+        std.sys.Fs.create_dir("/dangling")?
+        SymlinkSeed.seed_symlink("/dangling/HEAD", "/missing")?
+        let dangling_refused = try {
+            initialize_atomic("/dangling", 7, "main", mut cuts)?
+            false
+        } catch {
+            DiskFault.Corrupt => true
+            _ => ?
+        }
+        assert dangling_refused
+        std.sys.Fs.create_dir("/dirhead")?
+        std.sys.Fs.create_dir("/dirhead/HEAD")?
+        let dir_refused = try {
+            initialize_atomic("/dirhead", 7, "main", mut cuts)?
+            false
+        } catch {
+            DiskFault.Corrupt => true
+            _ => ?
+        }
+        assert dir_refused
+    }
+}
+
+test "initialize_atomic refuses a symlinked store root" {
+    provide { SymlinkDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let cuts = Cuts {}
+        initialize_atomic("/real", 7, "main", mut cuts)?
+        SymlinkSeed.seed_symlink("/linked", "/real")?
+        let refused = try {
+            initialize_atomic("/linked", 7, "main", mut cuts)?
+            false
+        } catch {
+            DiskFault.Corrupt => true
+            _ => ?
+        }
+        assert refused
+    }
+}
+
+/// On the real host filesystem, regular store files open normally while a real
+/// symlink (even to valid moved store bytes) or writerless FIFO at `objects`,
+/// `HEAD`, `journal`, or `<leaf>.init.lock` fails Corrupt without blocking.
+test "real SystemFs opens regular store files and refuses symlinks and FIFOs without blocking" {
+    if std.os.target_os() >= 2u8 { return }
+    let ok: bool = provide { std.os.Libc, std.sys.SystemFs, std.sys.Process.Test, std.sys.SystemEnv } {
+        let root: str = std.os.temp_dir("/tmp", "store-v2-link")?
+        defer { std.os.remove_all(root) ?? () }
+        let dir = "$root/store"
+        let cuts = Cuts {}
+        initialize(dir, 7, "main", mut cuts)?
+        let s = recover_tip(dir)?
+        assert s.current() == genesis()
+
+        // 1. Symlink at `objects` pointing to the VALID moved `$root/objects.real`:
+        //    pre-fix code follows the link and succeeds; hardened code must fail Corrupt.
+        let real_obj = "$root/objects.real"
+        std.sys.Fs.rename("$dir/objects", real_obj)?
+        let orig_obj = std.sys.Fs.read(real_obj)?
+        provide { DiskV2TestPosix } {
+            let _ = DiskV2TestPosix.symlink(real_obj, "$dir/objects")?
+        }
+        let refused_sym = try {
+            let _ = recover_tip(dir)?
+            false
+        } catch {
+            DiskFault.Corrupt => true
+            _ => ?
+        }
+        assert refused_sym
+        assert std.sys.Fs.read(real_obj)? == orig_obj
+
+        // Restore regular `objects` before testing write-side FIFO at `journal`.
+        std.sys.Fs.remove("$dir/objects")?
+        std.sys.Fs.rename(real_obj, "$dir/objects")?
+
+        // 2. Write-side FIFO at `journal` during `publish` (`write_segment` / `open_regular_stat`):
+        //    must fail Corrupt without blocking.
+        let pub_s = recover_tip(dir)?
+        let .Ok(_) = pub_s.prepare(pub_s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+        std.sys.Fs.remove("$dir/journal")?
+        provide { DiskV2TestPosix } {
+            let _ = DiskV2TestPosix.mkfifo("$dir/journal", 0o600u32)?
+        }
+        let refused_fifo_wal = try {
+            pub_s.publish(mut cuts)?
+            false
+        } catch {
+            DiskFault.Corrupt => true
+            _ => ?
+        }
+        assert refused_fifo_wal
+
+        // 3. Read-side writerless FIFO at `objects`: ReadNonBlockNoFollow + stat_fd fails Corrupt without blocking.
+        std.sys.Fs.remove("$dir/objects")?
+        provide { DiskV2TestPosix } {
+            let _ = DiskV2TestPosix.mkfifo("$dir/objects", 0o600u32)?
+        }
+        let refused_fifo_obj = try {
+            let _ = recover_tip(dir)?
+            false
+        } catch {
+            DiskFault.Corrupt => true
+            _ => ?
+        }
+        assert refused_fifo_obj
+
+        // 4. Read-side writerless FIFO at `HEAD`: disk_anchor fails Corrupt without blocking.
+        std.sys.Fs.remove("$dir/HEAD")?
+        provide { DiskV2TestPosix } {
+            let _ = DiskV2TestPosix.mkfifo("$dir/HEAD", 0o600u32)?
+        }
+        let refused_fifo_head = try {
+            let _ = disk_anchor(dir)?
+            false
+        } catch {
+            DiskFault.Corrupt => true
+            _ => ?
+        }
+        assert refused_fifo_head
+
+        // 5. Write-side symlink and FIFO at `<leaf>.init.lock` during `initialize_atomic`:
+        //    must fail Corrupt without following or blocking.
+        let lock_sym = "$root/fresh_sym.init.lock"
+        std.sys.Fs.write("$root/lock_target", b"untouched")?
+        provide { DiskV2TestPosix } {
+            let _ = DiskV2TestPosix.symlink("$root/lock_target", lock_sym)?
+        }
+        let refused_init_sym = try {
+            initialize_atomic("$root/fresh_sym", 7, "main", mut cuts)?
+            false
+        } catch {
+            DiskFault.Corrupt => true
+            _ => ?
+        }
+        assert refused_init_sym
+
+        let lock_fifo = "$root/fresh_fifo.init.lock"
+        provide { DiskV2TestPosix } {
+            let _ = DiskV2TestPosix.mkfifo(lock_fifo, 0o600u32)?
+        }
+        let refused_init_fifo = try {
+            initialize_atomic("$root/fresh_fifo", 7, "main", mut cuts)?
+            false
+        } catch {
+            DiskFault.Corrupt => true
+            _ => ?
+        }
+        assert refused_init_fifo
+        true
+    }
+    assert ok
+}
+
+priv fn dt_parse_owner(text: str) -> Option<OwnerInfo> {
+    let bytes = std.bytes.of_str(text)
+    parse_owner_info(bytes.view_of())
+}
+
+test "initialize stamps the current pid with an empty label and publish stamps clean labels" {
+    provide { SymlinkDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let cuts = Cuts {}
+        initialize("/k2", 7, "main", mut cuts)?
+        assert std.sys.Fs.read("/k2/owner")? == std.bytes.of_str("")
+        assert std.sys.Fs.read("/k2/owner.info")? == std.bytes.of_str("1\n")
+        let .Some(who) = read_owner_info("/k2") else { fail damaged() }
+        assert who.pid == 1u32 && who.label == ""
+
+        let s = recover_tip("/k2")?
+        s.set_owner_label("load")
+        let .Ok(_) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+        s.publish(mut cuts)?
+        assert std.sys.Fs.read("/k2/owner")? == std.bytes.of_str("")
+        let .Some(loaded) = read_owner_info("/k2") else { fail damaged() }
+        assert loaded.pid == 1u32 && loaded.label == "load"
+    }
+}
+
+test "owner stamps replace a longer label with a shorter one through the sidecar" {
+    provide { SymlinkDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let cuts = Cuts {}
+        initialize("/k2", 7, "main", mut cuts)?
+        let s = recover_tip("/k2")?
+        let .Ok(_) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+        s.set_owner_label("build-std-store")
+        s.publish(mut cuts)?
+        assert std.sys.Fs.read("/k2/owner")? == std.bytes.of_str("")
+        assert std.sys.Fs.read("/k2/owner.info")? == std.bytes.of_str("1 build-std-store\n")
+
+        let id = s.admit_catalog()?[0].id
+        let .Ok(_) = s.prepare(s.current(), [k2_update(id, std.bytes.of_str("two"))])? else { fail damaged() }
+        s.set_owner_label("run")
+        s.publish(mut cuts)?
+        assert std.sys.Fs.read("/k2/owner")? == std.bytes.of_str("")
+        assert std.sys.Fs.read("/k2/owner.info")? == std.bytes.of_str("1 run\n")
+        let .Some(who) = read_owner_info("/k2") else { fail damaged() }
+        assert who.pid == 1u32 && who.label == "run"
+    }
+}
+
+test "swap_checkpoint stamps the new owner label under the lock" {
+    provide { SymlinkDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let cuts = Cuts {}
+        initialize("/k2", 7, "main", mut cuts)?
+        let s = recover_tip("/k2")?
+        let .Ok(_) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+        s.set_owner_label("load")
+        s.publish(mut cuts)?
+        let id = s.admit_catalog()?[0].id
+        let .Ok(_) = s.prepare(s.current(), [k2_update(id, std.bytes.of_str("two"))])? else { fail damaged() }
+        s.set_owner_label("compact")
+        swap_checkpoint(mut s, true, mut cuts)?
+        assert std.sys.Fs.read("/k2/owner")? == std.bytes.of_str("")
+        let .Some(who) = read_owner_info("/k2") else { fail damaged() }
+        assert who.pid == 1u32 && who.label == "compact"
+    }
+}
+
+test "a stale writer failing Superseded leaves the winner's owner stamp intact" {
+    provide { SymlinkDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let cuts = Cuts {}
+        initialize("/k2", 7, "main", mut cuts)?
+        let winner = recover_tip("/k2")?
+        let stale = recover_tip("/k2")?
+        winner.set_owner_label("load")
+        stale.set_owner_label("stale")
+        let .Ok(_) = winner.prepare(winner.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+        winner.publish(mut cuts)?
+        let .Ok(_) = stale.prepare(stale.current(), [k2_create(1, "two", b"two", [])])? else { fail damaged() }
+        let failed = try {
+            stale.publish(mut cuts)?
+            false
+        } catch {
+            DiskFault.Superseded => true
+            _ => ?
+        }
+        assert failed
+        assert std.sys.Fs.read("/k2/owner")? == std.bytes.of_str("")
+        assert std.sys.Fs.read("/k2/owner.info")? == std.bytes.of_str("1 load\n")
+        let .Some(who) = read_owner_info("/k2") else { fail damaged() }
+        assert who.pid == 1u32 && who.label == "load"
+    }
+}
+
+test "sanitize_owner_label rejects unsafe tags and parse_owner_info enforces its grammar" {
+    assert sanitize_owner_label("load") == "load"
+    assert sanitize_owner_label("a-1") == "a-1"
+    assert sanitize_owner_label("load\nfoo") == ""
+    assert sanitize_owner_label("LOAD") == ""
+    assert sanitize_owner_label("12345678901234567890123456789012") == "12345678901234567890123456789012"
+    assert sanitize_owner_label("123456789012345678901234567890123") == ""
+    assert sanitize_owner_label("") == ""
+
+    let long_label = ""
+    for _ in 0..33u64 { long_label.push("a") }
+    assert sanitize_owner_label(long_label) == ""
+
+    for bad in [
+        "", "\n", "42", "42 load", "42\n43\n", "0\n", "007\n", "4294967296\n", "abc\n",
+        "42 \n", "42 LOAD\n", "42 a b\n", "42 a\"b\n", "42 a_b\n", "-1\n",
+        "1 123456789012345678901234567890123\n",
+    ] {
+        assert dt_parse_owner(bad) is Option.None
+    }
+    let huge = "1 "
+    for _ in 0..126u64 { huge.push("a") }
+    let huge_end = "${huge}\n"
+    assert huge_end.len > OWNER_INFO_MAX
+    assert dt_parse_owner(huge_end) is Option.None
+
+    let .Some(one) = dt_parse_owner("1\n") else { fail damaged() }
+    assert one.pid == 1u32 && one.label == ""
+    let .Some(max) = dt_parse_owner("4294967295 a-1\n") else { fail damaged() }
+    assert max.pid == 4294967295u32 && max.label == "a-1"
+    let .Some(max_label) = dt_parse_owner("7 12345678901234567890123456789012\n") else { fail damaged() }
+    assert max_label.pid == 7u32 && max_label.label == "12345678901234567890123456789012"
+}
+
+test "read_owner_info returns None for missing, empty, non-regular, or malformed owner sidecars" {
+    provide { SymlinkDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let cuts = Cuts {}
+        initialize("/k2", 7, "main", mut cuts)?
+        std.sys.Fs.remove("/k2/owner.info")?
+        assert read_owner_info("/k2") is Option.None
+
+        std.sys.Fs.write("/k2/owner.info", std.bytes.of_str(""))?
+        assert read_owner_info("/k2") is Option.None
+
+        std.sys.Fs.write("/k2/owner.info", std.bytes.of_str("42 LOAD\n"))?
+        assert read_owner_info("/k2") is Option.None
+
+        std.sys.Fs.remove("/k2/owner.info")?
+        std.sys.Fs.create_dir("/k2/owner.info")?
+        assert read_owner_info("/k2") is Option.None
+
+        std.sys.Fs.remove_tree("/k2/owner.info")?
+        SymlinkSeed.seed_symlink("/k2/owner.info", "/k2/HEAD")?
+        assert read_owner_info("/k2") is Option.None
+    }
+}
+
+test "real SystemFs read_owner_info refuses a POSIX FIFO, symlink, and directory without blocking" {
+    if std.os.target_os() >= 2u8 { return }
+    let ok: bool = provide { std.os.Libc, std.sys.SystemFs, std.sys.Process.Test, std.sys.SystemEnv } {
+        let root: str = std.os.temp_dir("/tmp", "store-v2-owner")?
+        defer { std.os.remove_all(root) ?? () }
+        let dir = "$root/store"
+        let cuts = Cuts {}
+        initialize(dir, 7, "main", mut cuts)?
+        assert read_owner_info(dir) is Option.Some(_)
+        assert std.sys.Fs.read("$dir/owner")? == std.bytes.of_str("")
+
+        std.sys.Fs.remove("$dir/owner.info")?
+        provide { DiskV2TestPosix } { let _ = DiskV2TestPosix.mkfifo("$dir/owner.info", 0o600u32)? }
+        assert read_owner_info(dir) is Option.None
+
+        std.sys.Fs.remove("$dir/owner.info")?
+        provide { DiskV2TestPosix } { let _ = DiskV2TestPosix.symlink("$dir/HEAD", "$dir/owner.info")? }
+        assert read_owner_info(dir) is Option.None
+
+        std.sys.Fs.remove("$dir/owner.info")?
+        std.sys.Fs.create_dir("$dir/owner.info")?
+        assert read_owner_info(dir) is Option.None
+        true
+    }
+    assert ok
+}
+
+test "real SystemFs publish never truncates a hard-linked owner lock" {
+    if std.os.target_os() >= 2u8 { return }
+    let ok: bool = provide { std.os.Libc, std.sys.SystemFs, std.sys.Process.Test, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "store-v2-owner-lock-link")?
+        defer { std.os.remove_all(root) ?? () }
+        let dir = "$root/store"
+        let cuts = Cuts {}
+        initialize(dir, 7, "main", mut cuts)?
+        let victim = "$root/victim"
+        std.sys.Fs.write(victim.clone(), std.bytes.of_str("sentinel"))?
+        std.sys.Fs.remove("$dir/owner")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(victim.clone()), std.path.OsPath.from_str("$dir/owner"))?
+        let s = recover_tip(dir)?
+        s.set_owner_label("load")
+        let .Ok(_) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+        s.publish(mut cuts)?
+        assert std.sys.Fs.read(victim.clone())? == std.bytes.of_str("sentinel")
+        assert std.sys.Fs.read("$dir/owner")? == std.bytes.of_str("sentinel")
+        let .Some(who) = read_owner_info(dir) else { fail damaged() }
+        assert who.pid == 1u32 && who.label == "load"
+        let _ = recover_tip(dir)?
+        true
+    }
+    assert ok
+}
+
+test "real SystemFs publish replaces a hard-linked owner sidecar without touching its peer" {
+    if std.os.target_os() >= 2u8 { return }
+    let ok: bool = provide { std.os.Libc, std.sys.SystemFs, std.sys.Process.Test, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "store-v2-owner-info-link")?
+        defer { std.os.remove_all(root) ?? () }
+        let dir = "$root/store"
+        let cuts = Cuts {}
+        initialize(dir, 7, "main", mut cuts)?
+        let victim = "$root/victim2"
+        std.sys.Fs.write(victim.clone(), std.bytes.of_str("sentinel2"))?
+        std.sys.Fs.remove("$dir/owner.info")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(victim.clone()), std.path.OsPath.from_str("$dir/owner.info"))?
+        let s = recover_tip(dir)?
+        s.set_owner_label("check")
+        let .Ok(_) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+        s.publish(mut cuts)?
+        assert std.sys.Fs.read(victim.clone())? == std.bytes.of_str("sentinel2")
+        let .Some(who) = read_owner_info(dir) else { fail damaged() }
+        assert who.pid == 1u32 && who.label == "check"
+        let _ = recover_tip(dir)?
+        true
+    }
+    assert ok
+}
+
+test "real SystemFs publish replaces a symlinked owner sidecar and read_owner_info refuses a symlink" {
+    if std.os.target_os() >= 2u8 { return }
+    let ok: bool = provide { std.os.Libc, std.sys.SystemFs, std.sys.Process.Test, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "store-v2-owner-info-symlink")?
+        defer { std.os.remove_all(root) ?? () }
+        let dir = "$root/store"
+        let cuts = Cuts {}
+        initialize(dir, 7, "main", mut cuts)?
+        let victim = "$root/victim3"
+        std.sys.Fs.write(victim.clone(), std.bytes.of_str("sentinel3"))?
+        std.sys.Fs.remove("$dir/owner.info")?
+        std.sys.Fs.symlink(victim.clone(), "$dir/owner.info")?
+        let s = recover_tip(dir)?
+        s.set_owner_label("load")
+        let .Ok(_) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+        s.publish(mut cuts)?
+        assert std.sys.Fs.read(victim.clone())? == std.bytes.of_str("sentinel3")
+        let .Some(who) = read_owner_info(dir) else { fail damaged() }
+        assert who.pid == 1u32 && who.label == "load"
+
+        std.sys.Fs.remove("$dir/owner.info")?
+        std.sys.Fs.symlink(victim.clone(), "$dir/owner.info")?
+        assert read_owner_info(dir) is Option.None
+        assert std.sys.Fs.read(victim.clone())? == std.bytes.of_str("sentinel3")
+        let _ = recover_tip(dir)?
+        true
+    }
+    assert ok
+}
+
+test "real SystemFs publish stays best-effort when a directory occupies owner.info" {
+    if std.os.target_os() >= 2u8 { return }
+    let ok: bool = provide { std.os.Libc, std.sys.SystemFs, std.sys.Process.Test, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "store-v2-owner-info-dir")?
+        defer { std.os.remove_all(root) ?? () }
+        let dir = "$root/store"
+        let cuts = Cuts {}
+        initialize(dir, 7, "main", mut cuts)?
+        std.sys.Fs.remove("$dir/owner.info")?
+        std.sys.Fs.create_dir("$dir/owner.info")?
+        let s = recover_tip(dir)?
+        s.set_owner_label("load")
+        let .Ok(_) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+        s.publish(mut cuts)?
+        for entry in std.sys.Fs.list(dir)? {
+            assert !entry.name.starts_with(".owner.info.blood-tmp-")
+        }
+        assert std.sys.Fs.read("$dir/owner")? == std.bytes.of_str("")
+        assert read_owner_info(dir) is Option.None
+        let _ = recover_tip(dir)?
+        true
+    }
+    assert ok
+}
+
+priv layer Fs.MkdirModeSpy(log: std.sync.Shared<std.sync.Mutex<Vec<(str, u32)>>>): std.sys.Fs needs { std.sys.Fs } {
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Vec<(str, u32)>, ()>(log, { mut l => l.push((path.clone(), mode)) })
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    ..
+}
+
+test "initialize_atomic creates its transient staging wrapper with mode 0o700" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let spy = std.sync.Shared.new_mutex(Vec.new<(str, u32)>())
+        defer std.sync.Shared.release_mutex(move spy)
+        let cuts = Cuts {}
+        provide { Fs.MkdirModeSpy(spy) } {
+            initialize_atomic("/fresh", 7, "main", mut cuts)?
+        }
+        let flavor = std.path.host_flavor()
+        let wrappers: Vec<(str, u32)> = []
+        let stage_modes: Vec<u32> = []
+        std.sync.Shared.with_mutex(spy, { log =>
+            for (path, mode) in log {
+                let leaf = std.path.file_name_in(flavor, path) ?? ""
+                if leaf.starts_with("fresh.init.") {
+                    wrappers.push((path.clone(), mode))
+                } else if leaf == "stage" {
+                    let parent = std.path.parent_in(flavor, path) ?? ""
+                    if (std.path.file_name_in(flavor, parent) ?? "").starts_with("fresh.init.") {
+                        stage_modes.push(mode)
+                    }
+                }
+            }
+        })
+        assert blood.host.PRIVATE_DIR_CREATE_MODE == 0o700
+        assert wrappers.len() == 1 && wrappers[0].1 == blood.host.PRIVATE_DIR_CREATE_MODE
+        assert stage_modes == [0o755]
+        assert (try std.sys.Fs.lstat(wrappers[0].0)) is .Err(err) && err.kind is .NotFound
+        let _ = recover_tip("/fresh")?
+    }
+}
+
+/// Forwarding `std.sys.Fs` wrapper that hard-links `target` to `alias` right after
+/// opening `target` for write, exercising the post-open single-link check.
+priv layer Fs.LinkSegmentOnOpen(target: str, alias: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, how)?
+        if path == target && !(how is .Read | .ReadNonBlock | .ReadNonBlockNoFollow) {
+            errdefer std.sys.close_quiet(move fd)
+            std.sys.Fs.link_os(
+                std.path.OsPath.from_str(path), std.path.OsPath.from_str(alias),
+            )?
+        }
+        move fd
+    }
+    ..
+}
+
+priv fn assert_hardlinked_store_publish_isolated(root: str)
+needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    let orig = "$root/orig"
+    let copy = "$root/copy"
+    let cuts = Cuts {}
+    initialize(orig, 7, "main", mut cuts)?
+    let s0 = recover_tip(orig)?
+    let .Ok(_) = s0.prepare(s0.current(), [k2_create(0, "one", b"one", [])])?
+        else { fail DiskFault.Corrupt }
+    s0.publish(mut cuts)?
+    let anchor0 = disk_anchor(orig)?
+    let orig_obj = part_path(orig, anchor0.format, "objects")
+    let orig_wal = part_path(orig, anchor0.format, "journal")
+    // Append an unsealed tail to `journal` so the next publish exercises truncation too.
+    {
+        let fd = std.sys.Fs.open(orig_wal, .Append)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, b"unsealed-tail-bytes")?
+    }
+    let want_obj = std.sys.Fs.read(orig_obj)?
+    let want_wal = std.sys.Fs.read(orig_wal)?
+
+    // Simulate a `cp -al` copy sharing `HEAD`, `objects`, `journal`, and `owner` inodes.
+    std.sys.Fs.make_dir_all(copy)?
+    for name in ["HEAD", "objects", "journal", "owner"] {
+        std.sys.Fs.link_os(
+            std.path.OsPath.from_str("$orig/$name"),
+            std.path.OsPath.from_str("$copy/$name"),
+        )?
+    }
+    let copy_obj = part_path(copy, anchor0.format, "objects")
+    let copy_wal = part_path(copy, anchor0.format, "journal")
+    assert std.sys.Fs.lstat(copy_obj)?.nlink == 2
+    assert std.sys.Fs.lstat(copy_wal)?.nlink == 2
+
+    let sc = recover_tip(copy)?
+    let .Ok(_) = sc.prepare(sc.current(), [k2_create(0, "two", b"two-in-copy", [])])?
+        else { fail DiskFault.Corrupt }
+    sc.publish(mut cuts)?
+
+    assert std.sys.Fs.lstat(orig_obj)?.nlink == 1
+    assert std.sys.Fs.lstat(orig_wal)?.nlink == 1
+    assert std.sys.Fs.lstat(copy_obj)?.nlink == 1
+    assert std.sys.Fs.lstat(copy_wal)?.nlink == 1
+    assert std.sys.Fs.read(orig_obj)? == want_obj
+    assert std.sys.Fs.read(orig_wal)? == want_wal
+    assert disk_anchor(orig)? == anchor0
+    assert disk_anchor(copy)?.fence.generation.value == anchor0.fence.generation.value + 1
+    let _ = recover_tip(orig)?
+    let _ = recover_tip(copy)?
+}
+
+test "write_segment detaches hard-linked store segments and rejects post-open linking" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Process.Test } {
+        assert_hardlinked_store_publish_isolated("/hl-store")?
+
+        // A hard link appearing between detach and write fails Superseded without mutating bytes.
+        let seg = "/hl-store/race-seg"
+        let alias = "/hl-store/race-alias"
+        std.sys.Fs.write(seg, b"prefix-extra")?
+        let cuts = Cuts {}
+        let superseded = provide { Fs.LinkSegmentOnOpen(seg.clone(), alias.clone()) } {
+            try {
+                write_segment(seg, 6, b"new", mut cuts)?
+                false
+            } catch {
+                DiskFault.Superseded => true
+                _ => ?
+            }
+        }
+        assert superseded
+        assert std.sys.Fs.read(seg)? == b"prefix-extra"
+        assert std.sys.Fs.read(alias)? == b"prefix-extra"
+    }
+    if !(std.os.target() is .Wasm | .Windows) {
+        provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+            let dir = std.os.temp_dir(std.sys.temp_dir(), "k2-hl-store")?
+            defer { std.os.remove_all(dir) ?? () }
+            assert_hardlinked_store_publish_isolated(dir)?
+        }
+    }
+}

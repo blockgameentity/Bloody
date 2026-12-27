@@ -1,0 +1,491 @@
+/// Semantic dead `provide { Arena }` detection: pure and fail-closed on missing signature facts.
+namespace blood.lint;
+
+priv const ARENA_WALK_LIMIT: u32 = 32u32
+priv const ARENA_BUNDLE_VISIT_LIMIT: u64 = 4096u64
+
+/// Whether `sig` is the `std.mem.Arena` service.
+priv fn is_mem_arena_sig(sig: blood.Sig, arena_origin: blood.NominalOrigin) -> bool {
+    match sig.node {
+        blood.SigNode.Service { origin, .. } => origin.a == arena_origin.a && origin.b == arena_origin.b
+        _ => false
+    }
+}
+
+/// Whether `needs` relative to row `start` (`std.u32.MAX` for the subject's own slots) includes
+/// `std.mem.Arena` or fails closed on an unresolved dependency row.
+priv fn arena_needs_hit(env: blood.Sigs, start: u32, needs: Vec<blood.SlotPath>, arena_origin: blood.NominalOrigin) -> bool {
+    for path in needs {
+        let hit: Option<u32> = if start == std.u32.MAX { blood.row_at(env, path) } else { blood.row_from(env, start, path) }
+        let .Some(row) = hit else { return true }
+        if row.to_u64() >= env.sig_count() { return true }
+        if is_mem_arena_sig(env.sig_view(row.to_u64()), arena_origin) { return true }
+    }
+    false
+}
+
+/// Whether provider row `row` (a `Service`, `Layer`, or `Bundle`) requires `std.mem.Arena` or
+/// fails closed on missing rows, cycles, depth overflow, or visit-budget exhaustion.
+priv fn provider_row_needs_arena(env: blood.Sigs, row: u32, arena_origin: blood.NominalOrigin, depth: u32) -> bool {
+    let active: Vec<u32> = []
+    let seen: Map<u32, u32> = Map.new<u32, u32>()
+    let visits: u64 = 0u64
+    provider_row_needs_arena_in(env, row, arena_origin, depth, mut active, mut seen, mut visits).0
+}
+
+/// Walk `row`, returning `(true, 0)` on `std.mem.Arena` or any fail-closed guard (depth/visit
+/// overflow, cycle, missing row), and `(false, height)` once the entire reachable subgraph is
+/// verified clean and acyclic of height `height`. Storing `height` in `seen` only on exit keeps
+/// the exact `ARENA_WALK_LIMIT` decision when a clean bundle visited shallowly is revisited deep
+/// enough that `depth + height >= ARENA_WALK_LIMIT`.
+priv fn provider_row_needs_arena_in(
+    env: blood.Sigs,
+    row: u32,
+    arena_origin: blood.NominalOrigin,
+    depth: u32,
+    mut active: Vec<u32>,
+    mut seen: Map<u32, u32>,
+    mut visits: u64,
+) -> (bool, u32) {
+    if depth >= ARENA_WALK_LIMIT || visits >= ARENA_BUNDLE_VISIT_LIMIT || row.to_u64() >= env.sig_count() { return (true, 0u32) }
+    visits = visits + 1u64
+    if active.contains(row) { return (true, 0u32) }
+    if seen.lookup(row) is .Some(height) {
+        if depth + height >= ARENA_WALK_LIMIT { return (true, 0u32) }
+        return (false, height)
+    }
+    let ru = row.to_u64()
+    let sig = env.sig_view(ru)
+    match sig.node {
+        blood.SigNode.Service { origin, .. } => {
+            if origin.a == arena_origin.a && origin.b == arena_origin.b { return (true, 0u32) }
+            seen.insert(row, 0u32)
+            (false, 0u32)
+        }
+        blood.SigNode.Layer { needs, .. } => {
+            if arena_needs_hit(env, row, needs, arena_origin) { return (true, 0u32) }
+            seen.insert(row, 0u32)
+            (false, 0u32)
+        }
+        blood.SigNode.Bundle => {
+            if ru >= env.edges.len() { return (true, 0u32) }
+            active.push(row)
+            let height: u32 = 0u32
+            for edge in env.edges[ru] {
+                let .Some(child) = edge else { return (true, 0u32) }
+                let (hit, sub_h) = provider_row_needs_arena_in(env, child, arena_origin, depth + 1u32, mut active, mut seen, mut visits)
+                if hit { return (true, 0u32) }
+                let child_h = 1u32 + sub_h
+                if child_h > height { height = child_h }
+            }
+            active.truncate(active.len() - 1)
+            seen.insert(row, height)
+            (false, height)
+        }
+        _ => {
+            seen.insert(row, 0u32)
+            (false, 0u32)
+        }
+    }
+}
+
+/// Whether evidence entry `eid` (or any nested evidence it carries) invokes a layer or trait impl
+/// that needs `std.mem.Arena`, or fails closed on missing entries/rows, cycles, depth overflow,
+/// or visit-budget exhaustion.
+priv fn evidence_uses_arena(
+    env: blood.Sigs,
+    table: Vec<blood.Evidence>,
+    eid: blood.EvidenceId,
+    arena_origin: blood.NominalOrigin,
+    depth: u32,
+) -> bool {
+    if depth >= ARENA_WALK_LIMIT { return true }
+    let idx = blood.Ordinal.index(eid)
+    if idx >= table.len() { return true }
+    match table[idx] {
+        blood.Evidence.Bound { .. } => return false
+        blood.Evidence.Impl { .. } => ()
+    }
+    let active: Vec<u32> = []
+    let seen: Map<u32, u32> = Map.new<u32, u32>()
+    let visits: u64 = 0u64
+    evidence_uses_arena_in(env, table, eid, arena_origin, depth, mut active, mut seen, mut visits).0
+}
+
+/// Walk evidence entry `eid`, returning `(true, 0)` on `std.mem.Arena` or any fail-closed guard
+/// (depth/visit overflow, cycle, missing entry or signature row), and `(false, height)` once the
+/// entire reachable subgraph is verified clean and acyclic of height `height`. Storing `height` in
+/// `seen` only on exit preserves the exact `ARENA_WALK_LIMIT` decision when a clean entry visited
+/// shallowly is revisited deep enough that `depth + height >= ARENA_WALK_LIMIT`.
+priv fn evidence_uses_arena_in(
+    env: blood.Sigs,
+    table: Vec<blood.Evidence>,
+    eid: blood.EvidenceId,
+    arena_origin: blood.NominalOrigin,
+    depth: u32,
+    mut active: Vec<u32>,
+    mut seen: Map<u32, u32>,
+    mut visits: u64,
+) -> (bool, u32) {
+    let idx = blood.Ordinal.index(eid)
+    if depth >= ARENA_WALK_LIMIT || visits >= ARENA_BUNDLE_VISIT_LIMIT || idx >= table.len() || idx > std.u32.MAX.to_u64() {
+        return (true, 0u32)
+    }
+    visits = visits + 1u64
+    let id = idx.to_u32()
+    if active.contains(id) { return (true, 0u32) }
+    if seen.lookup(id) is .Some(height) {
+        if depth + height >= ARENA_WALK_LIMIT { return (true, 0u32) }
+        return (false, height)
+    }
+    match table[idx] {
+        blood.Evidence.Bound { .. } => {
+            seen.insert(id, 0u32)
+            (false, 0u32)
+        }
+        blood.Evidence.Impl { slot, inner, .. } => {
+            if slot.slots.len() != 0 {
+                let .Some(row) = blood.row_at(env, slot) else { return (true, 0u32) }
+                if row.to_u64() >= env.sig_count() { return (true, 0u32) }
+                let sig = env.sig_view(row.to_u64())
+                match sig.node {
+                    blood.SigNode.Layer { needs, .. } => {
+                        if arena_needs_hit(env, row, needs, arena_origin) { return (true, 0u32) }
+                    }
+                    blood.SigNode.Impl { op_needs, .. } => {
+                        for op in op_needs {
+                            if arena_needs_hit(env, row, op.needs, arena_origin) { return (true, 0u32) }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            if inner.len() == 0u64 {
+                seen.insert(id, 0u32)
+                return (false, 0u32)
+            }
+            active.push(id)
+            let height: u32 = 0u32
+            for child in inner {
+                let (hit, sub_h) = evidence_uses_arena_in(env, table, child, arena_origin, depth + 1u32, mut active, mut seen, mut visits)
+                if hit { return (true, 0u32) }
+                let child_h = 1u32 + sub_h
+                if child_h > height { height = child_h }
+            }
+            active.truncate(active.len() - 1)
+            seen.insert(id, height)
+            (false, height)
+        }
+    }
+}
+
+/// Whether a single CFG op directly requires an enclosing `std.mem.Arena` region.
+priv fn op_uses_arena(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    op: blood.cfg.Op,
+    arena_origin: blood.NominalOrigin,
+    closure_fuel: u64,
+) -> bool {
+    match op {
+        blood.cfg.Op.Make { dst, shape, .. } => {
+            let ti = blood.Ordinal.index(g.temp_ty(dst))
+            ti < g.types.nodes.len()
+                && g.types.nodes[ti] is blood.TyNode.Slice
+                && (shape is blood.cfg.Shape.Array || shape is blood.cfg.Shape.Repeat)
+        }
+        blood.cfg.Op.Intrinsic { row, .. } => row is blood.intrinsics.IntrinsicId.RegionSliceNew
+        blood.cfg.Op.Call { callee, evidence, .. } => {
+            for eid in evidence {
+                if evidence_uses_arena(subject.env, g.evidence, eid, arena_origin, 0u32) { return true }
+            }
+            match callee {
+                blood.Callee.Slot { slot } => {
+                    let .Some(row) = arena_sig_row(subject.env, slot) else { return true }
+                    match subject.env.sig_view(row.to_u64()).node {
+                        blood.SigNode.Fn { needs, .. } => arena_needs_hit(subject.env, row, needs, arena_origin)
+                        _ => false
+                    }
+                }
+                blood.Callee.SelfRef => arena_needs_hit(subject.env, std.u32.MAX, g.header.needs, arena_origin)
+                blood.Callee.Op { slot, .. } => {
+                    let .Some(row) = arena_sig_row(subject.env, slot) else { return true }
+                    is_mem_arena_sig(subject.env.sig_view(row.to_u64()), arena_origin)
+                }
+                blood.Callee.Member { .. } => true
+                blood.Callee.Local { .. } => false
+            }
+        }
+        blood.cfg.Op.Closure { closure, .. } => {
+            let ci = blood.Ordinal.index(closure)
+            if closure_fuel == 0u64 || ci >= g.closures.rows.len() { return true }
+            cfg_uses_outer_arena(subject, g.closures.rows[ci].body, arena_origin, closure_fuel - 1u64)
+        }
+        _ => false
+    }
+}
+
+/// Whether `g` (a closure body) executes any arena-requiring op at its own arena-stack depth 0
+/// (meaning it relies on an enclosing `provide { Arena }` rather than its own inner region).
+priv fn cfg_uses_outer_arena(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    arena_origin: blood.NominalOrigin,
+    closure_fuel: u64,
+) -> bool {
+    let nb = g.blocks.rows.len()
+    if nb == 0u64 { return false }
+    let incoming: Vec<Option<Vec<blood.cfg.BlockId>>> = Vec.filled(nb, Option<Vec<blood.cfg.BlockId>>.None)
+    let entry_i = blood.Ordinal.index(g.entry)
+    if entry_i >= nb { return true }
+    incoming[entry_i] = Option.Some([])
+    let queue: Vec<blood.cfg.BlockId> = [g.entry]
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        let bid = queue[qi]
+        qi = qi + 1u64
+        let bi = blood.Ordinal.index(bid)
+        let stack: Vec<blood.cfg.BlockId> = incoming[bi].clone() ?? []
+        for id in g.blocks.rows[bi].ops {
+            let oi = blood.Ordinal.index(id)
+            if oi >= g.ops.rows.len() { continue }
+            let op = g.ops.rows[oi]
+            match op {
+                blood.cfg.Op.Enter { arena } => stack.push(arena)
+                blood.cfg.Op.Leave { arena } => {
+                    if stack.len() == 0u64 || stack[stack.len() - 1u64] != arena { return true }
+                    stack.truncate(stack.len() - 1u64)
+                }
+                _ => {
+                    if stack.len() == 0u64 && op_uses_arena(subject, g, op, arena_origin, closure_fuel) {
+                        return true
+                    }
+                }
+            }
+        }
+        for succ in blood.cfg.term_targets(g.blocks.rows[bi].term) {
+            let si = blood.Ordinal.index(succ)
+            if si >= nb { continue }
+            match incoming[si] {
+                .None => {
+                    incoming[si] = Option.Some(stack.clone())
+                    queue.push(succ)
+                }
+                .Some(prev) => if prev != stack { return true }
+            }
+        }
+    }
+    false
+}
+
+/// AST-side safety check on `body` of a candidate `ExprNode.Region`: catches any inner
+/// `ProvideItems`/`Provide` whose layer/bundle demands `std.mem.Arena` (even if none of its ops is
+/// called) and any direct `Call` to an `Arena`-needing fn/layer that lowered to a non-`RegionSliceNew`
+/// op. Stops at nested `ExprNode.Region` (which opens its own arena) and delegates child traversal to
+/// `push_expr_children` (exhaustive over every `std.meta.ExprNode`, including `FailValue`).
+priv fn ast_body_needs_arena(subject: LintSubject, root: std.meta.Expr, arena_origin: blood.NominalOrigin) -> bool {
+    let n = subject.def.exprs.len()
+    if root.id >= n { return true }
+    let visited: Vec<bool> = Vec.filled(n, false)
+    let work: Vec<u64> = [root.id]
+    let kids: Vec<u32> = []
+    while work.len() != 0u64 {
+        let id = work[work.len() - 1u64]
+        work.truncate(work.len() - 1u64)
+        if id >= n || visited[id] { continue }
+        visited[id] = true
+        match subject.def.exprs[id] {
+            std.meta.ExprNode.Region { .. } => continue
+            std.meta.ExprNode.ProvideItems { items, .. } => {
+                for item in items {
+                    match item {
+                        std.meta.ProvideItem.Wiring { item: arg } => {
+                            if arg.value.id < n && subject.def.exprs[arg.value.id] is std.meta.ExprNode.Def { target } {
+                                if def_ref_provider_needs_arena(subject, target, arena_origin) { return true }
+                            }
+                        }
+                        std.meta.ProvideItem.Service { layer, .. } => {
+                            if layer.id < n && subject.def.exprs[layer.id] is std.meta.ExprNode.Def { target } {
+                                if def_ref_provider_needs_arena(subject, target, arena_origin) { return true }
+                            }
+                        }
+                    }
+                }
+            }
+            std.meta.ExprNode.Provide { services, .. } => {
+                for svc in services {
+                    if def_ref_provider_needs_arena(subject, svc, arena_origin) { return true }
+                }
+            }
+            std.meta.ExprNode.Call { callee, .. } => {
+                if def_ref_fn_needs_arena(subject, callee, arena_origin) { return true }
+            }
+            std.meta.ExprNode.Quote { quote } => {
+                kids.clear()
+                blood.push_quote_tree_exprs(mut kids, quote.tree, 256u64)
+                for cid in kids { work.push(cid.to_u64()) }
+                continue
+            }
+            _ => ()
+        }
+        kids.clear()
+        blood.push_expr_children(mut kids, subject.def.exprs[id])
+        for cid in kids { work.push(cid.to_u64()) }
+    }
+    false
+}
+
+priv fn def_ref_provider_needs_arena(subject: LintSubject, target: std.meta.Def, arena_origin: blood.NominalOrigin) -> bool {
+    if target.id >= subject.def.refs.len() { return true }
+    match subject.def.refs[target.id] {
+        blood.DefRef.External { slot } => {
+            let .Some(row) = arena_def_sig_row(subject, slot) else { return true }
+            provider_row_needs_arena(subject.env, row, arena_origin, 0u32)
+        }
+        _ => false
+    }
+}
+
+priv fn def_ref_fn_needs_arena(subject: LintSubject, callee: std.meta.Def, arena_origin: blood.NominalOrigin) -> bool {
+    if callee.id >= subject.def.refs.len() { return true }
+    match subject.def.refs[callee.id] {
+        blood.DefRef.External { slot } => {
+            let .Some(row) = arena_def_sig_row(subject, slot) else { return true }
+            let sig = subject.env.sig_view(row.to_u64())
+            match sig.node {
+                blood.SigNode.Fn { needs, .. } => arena_needs_hit(subject.env, row, needs, arena_origin)
+                blood.SigNode.Layer { .. } | blood.SigNode.Bundle | blood.SigNode.Service { .. } => {
+                    provider_row_needs_arena(subject.env, row, arena_origin, 0u32)
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Resolve a single-slot AST reference in `subject.def` by target identity and confirm its row is
+/// a valid `u32` signature row in `subject.env`.
+priv fn arena_def_sig_row(subject: LintSubject, slot: u16) -> Option<u32> {
+    let .Some(row) = def_slot_env_row_in(subject.def, subject.env, slot) else { return Option.None }
+    if row < subject.env.sig_count() && row <= std.u32.MAX.to_u64() { Option.Some(row.to_u32()) } else { Option.None }
+}
+
+/// Resolve a checked-CFG single-slot signature reference and confirm its row is in range of `env`.
+priv fn arena_sig_row(env: blood.Sigs, slot: u16) -> Option<u32> {
+    let row = blood.row_at(env, blood.SlotPath { slots: [slot] })?
+    if row.to_u64() < env.sig_count() { Option.Some(row) } else { Option.None }
+}
+
+/// Flag every single-service `provide { Arena } { body }` (`ExprNode.Region`) in `g` that reaches
+/// zero `needs { std.mem.Arena }` callees, zero `RegionSliceNew` / slice-allocating ops, and zero
+/// inner layers needing `Arena`. Mixed `provide { Arena, X }` (`Region { ProvideItems }`) is never
+/// flagged.
+priv fn check_dead_provide_arena(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    has_synthetic: bool,
+    synthetic: Set<u32>,
+    closure_fuel: u64,
+    mut seen: Set<u32>,
+    mut out: LintReport,
+) {
+    if closure_fuel == 0u64 { return }
+    let nb = g.blocks.rows.len()
+    // Skip the block BFS when `blocks` is empty (e.g. `step_cfg` after `state_finish_steps`)
+    // or when this CFG has no `Op.Enter` (still recurse into closures below).
+    let has_enter: bool = if nb == 0u64 { false } else {
+        for op in g.ops.rows {
+            if op is blood.cfg.Op.Enter { break true }
+        } else { false }
+    }
+    if has_enter {
+        let arena_origin = blood.check.provide_arena_origin()
+        let incoming: Vec<Option<Vec<(u64, blood.cfg.BlockId)>>> = Vec.filled(nb, Option<Vec<(u64, blood.cfg.BlockId)>>.None)
+        let entry_i = blood.Ordinal.index(g.entry)
+        if entry_i < nb {
+            incoming[entry_i] = Option.Some([])
+            let queue: Vec<blood.cfg.BlockId> = [g.entry]
+            let qi: u64 = 0u64
+            let entered: Vec<(u64, u32)> = []
+            let entered_seen: Set<u64> = Set.new<u64>()
+            let live: Set<u64> = Set.new<u64>()
+            let malformed = false
+
+            while qi < queue.len() {
+                let bid = queue[qi]
+                qi = qi + 1u64
+                let bi = blood.Ordinal.index(bid)
+                let stack: Vec<(u64, blood.cfg.BlockId)> = incoming[bi].clone() ?? []
+                for id in g.blocks.rows[bi].ops {
+                    let oi = blood.Ordinal.index(id)
+                    if oi >= g.ops.rows.len() { continue }
+                    let op = g.ops.rows[oi]
+                    match op {
+                        blood.cfg.Op.Enter { arena } => {
+                            if entered_seen.insert(oi) && oi < g.spans.rows.len() {
+                                if g.spans.rows[oi] is .Some(sp) {
+                                    entered.push((oi, sp))
+                                }
+                            }
+                            stack.push((oi, arena))
+                        }
+                        blood.cfg.Op.Leave { arena } => {
+                            if stack.len() == 0u64 || stack[stack.len() - 1u64].1 != arena {
+                                malformed = true
+                                break
+                            }
+                            stack.truncate(stack.len() - 1u64)
+                        }
+                        _ => {
+                            if stack.len() > 0u64 {
+                                let top = stack[stack.len() - 1u64].0
+                                if !live.contains(top) && op_uses_arena(subject, g, op, arena_origin, closure_fuel) {
+                                    let _ = live.insert(top)
+                                }
+                            }
+                        }
+                    }
+                }
+                if malformed { break }
+                for succ in blood.cfg.term_targets(g.blocks.rows[bi].term) {
+                    let si = blood.Ordinal.index(succ)
+                    if si >= nb { continue }
+                    match incoming[si] {
+                        .None => {
+                            incoming[si] = Option.Some(stack.clone())
+                            queue.push(succ)
+                        }
+                        .Some(prev) => {
+                            if prev != stack { malformed = true; break }
+                        }
+                    }
+                }
+                if malformed { break }
+            }
+
+            if !malformed {
+                for (ai, span_id) in entered {
+                    if live.contains(ai) { continue }
+                    if has_synthetic && synthetic.contains(span_id) { continue }
+                    let eid = span_id.to_u64()
+                    if eid >= subject.def.exprs.len() { continue }
+                    let std.meta.ExprNode.Region { body } = subject.def.exprs[eid] else { continue }
+                    // Mixed `provide { Arena, Fs } { ... }` resolves to `Region { ProvideItems }`: never strip.
+                    if body.id < subject.def.exprs.len() && subject.def.exprs[body.id] is std.meta.ExprNode.ProvideItems { continue }
+                    if ast_body_needs_arena(subject, body, arena_origin) { continue }
+                    if seen.insert(span_id) {
+                        flag_finding(mut out, RuleId.DeadProvideArena, subject.def_name, blood.Site.Expr { id: span_id },
+                            "dead `provide { Arena }`: body reaches zero `std.mem.Arena` requirements",
+                            "unwrap the `provide { Arena }` block to its inner expression")
+                    }
+                }
+            }
+        }
+    }
+
+    for ci in 0..g.closures.rows.len() {
+        check_dead_provide_arena(subject, g.closures.rows[ci].body, has_synthetic, synthetic, closure_fuel - 1u64, mut seen, mut out)
+    }
+}
+

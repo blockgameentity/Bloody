@@ -1,0 +1,990 @@
+/// Type and mutation queries, liftability, arena needs, and splice gating for `expand_cfg.blood`.
+/// Covers `XTyQuery`, `XMutQuery`, `x_body_mutates`, `x_closure_liftable`, `x_*_needs_arena`, and `x_expandable`.
+namespace blood.cfg;
+
+@derive(Copy)
+priv enum XTyQuery { MayHoldRef, NonPureBits, InteriorMut, InlineCell }
+
+priv fn x_is_interior_mut_origin(origin: blood.NominalOrigin) -> bool {
+    blood.is_interior_mut_origin(origin)
+}
+
+/// Number of declared trait bounds on rigid type parameter `index` of the enclosing `Fn` or
+/// `Impl` definition (0 for all other kinds or out-of-range indices; `trait_op_state` gives
+/// trait type parameters empty bounds and appends synthetic `Self` separately). Matches the
+/// evidence-index layout in `blood.check.own_need_evidence`: `param < generics.len()` names a
+/// type parameter's trait bounds, while `generics.len() + k` names ambient `needs`.
+priv fn x_param_bound_count(kind: blood.DefKind, index: u32) -> u64 {
+    let i = index.to_u64()
+    match kind {
+        .Fn { func } => if i < func.type_params.len() { func.type_params[i].bounds.len() } else { 0u64 }
+        .Impl { type_params, .. } => if i < type_params.len() { type_params[i].bounds.len() } else { 0u64 }
+        .Struct | .Enum | .Const | .Test | .Service | .Layer | .Refined | .Trait
+        | .Bundle | .Unsupported => 0u64
+    }
+}
+
+/// Caller rigid type parameters with a `std.Storable` structural grant in `evidence`. The
+/// `std.Storable` grant itself comes from `blood.check.structural_grants` in `caller.evidence`
+/// and is validated via `blood.storable_param_grant` (including `inner.len() == 0`).
+/// `x_param_bound_count(kind, index) == 0u64` skips `index` when it is out of range or has no
+/// declared bound on the enclosing `Fn` or `Impl` (it does not itself verify `std.Storable`).
+priv fn x_storable_params(types: blood.Types, env: blood.Sigs, evidence: Vec<blood.Evidence>, kind: blood.DefKind) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for e in evidence {
+        let .Some(index) = blood.storable_param_grant(types, env, e) else { continue }
+        if x_param_bound_count(kind, index) == 0u64 { continue }
+        compiler.grow_to(mut out, index.to_u64() + 1u64, false)
+        out[index.to_u64()] = true
+    }
+    out
+}
+
+priv fn x_ty_has(x: XOut, q: XTyQuery, ty: blood.TyId) -> bool {
+    let stack: Vec<(u32, u32, u64)> = []
+    x_ty_walk(x.types, x.env, x.storable_params, q, std.u32.MAX, 0, ty, mut stack, 0)
+}
+
+priv fn x_ty_walk(types: blood.Types, env: blood.Sigs, storable_params: Vec<bool>, q: XTyQuery, home: u32, arg_mask: u64, ty: blood.TyId, mut stack: Vec<(u32, u32, u64)>, depth: u64) -> bool {
+    if depth >= 64 { return true }
+    let ti = blood.Ordinal.index(ty)
+    let node: blood.TyNode = if home == std.u32.MAX {
+        if ti >= types.nodes.len() { return true }
+        types.nodes[ti].clone()
+    } else {
+        let r = home.to_u64()
+        if r >= env.sig_count() { return true }
+        let sig = env.sig_view(r)
+        if ti >= sig.types.nodes.len() { return true }
+        sig.types.nodes[ti].clone()
+    }
+    match node {
+        .Unit | .Never | .Bool | .Int | .Float | .Fn => false
+        blood.TyNode.Str => q is XTyQuery.NonPureBits
+        blood.TyNode.View { elem } | blood.TyNode.Slice { elem } | blood.TyNode.Mut { elem } =>
+            if q is XTyQuery.InteriorMut { x_ty_walk(types, env, storable_params, q, home, arg_mask, elem, mut stack, depth + 1) } else { !(q is XTyQuery.InlineCell) }
+        .Closure => !(q is .InteriorMut | .InlineCell)
+        blood.TyNode.Infer => !(q is XTyQuery.InlineCell)
+        blood.TyNode.Param { index } =>
+            if home == std.u32.MAX {
+                let storable = index.to_u64() < storable_params.len() && storable_params[index.to_u64()]
+                !(q is XTyQuery.InlineCell) && !(q is XTyQuery.MayHoldRef && storable)
+            }
+            else if index.to_u64() < 64 { ((arg_mask >> index.to_u64()) & 1) != 0 }
+            else { true }
+        blood.TyNode.Buf { elem } =>
+            if q is XTyQuery.InlineCell { false } else if q is XTyQuery.NonPureBits { true } else { x_ty_walk(types, env, storable_params, q, home, arg_mask, elem, mut stack, depth + 1) }
+        blood.TyNode.Array { elem, .. } => x_ty_walk(types, env, storable_params, q, home, arg_mask, elem, mut stack, depth + 1)
+        blood.TyNode.Simd { lane, .. } => x_ty_walk(types, env, storable_params, q, home, arg_mask, lane, mut stack, depth + 1)
+        blood.TyNode.Tuple { items } => {
+            for item in items { if x_ty_walk(types, env, storable_params, q, home, arg_mask, item, mut stack, depth + 1) { return true } }
+            false
+        }
+        blood.TyNode.Named { slot, args } => x_ty_walk_nominal(types, env, storable_params, q, home, arg_mask, slot, args, std.u32.MAX, mut stack, depth)
+        blood.TyNode.Variant { slot, variant } => x_ty_walk_nominal(types, env, storable_params, q, home, arg_mask, slot, [], variant, mut stack, depth)
+    }
+}
+
+priv fn x_ty_walk_nominal(types: blood.Types, env: blood.Sigs, storable_params: Vec<bool>, q: XTyQuery, home: u32, arg_mask: u64, slot: blood.SlotPath, args: Vec<blood.TyId>, variant_only: u32, mut stack: Vec<(u32, u32, u64)>, depth: u64) -> bool {
+    let Option.Some { value: row } = blood.row_from(env, home, slot) else { return true }
+    let r = row.to_u64()
+    if r >= env.sig_count() { return true }
+    let sig = env.sig_view(r)
+    if args.len() != sig.generics.len() || args.len() > 64 { return true }
+    let next_mask: u64 = 0
+    for ai in 0..args.len() {
+        if x_ty_walk(types, env, storable_params, q, home, arg_mask, args[ai], mut stack, depth + 1) {
+            next_mask = next_mask | (1u64 << ai)
+        }
+    }
+    let key = (row, variant_only, next_mask)
+    if stack.contains(key) { return q is XTyQuery.NonPureBits }
+    match sig.node {
+        blood.SigNode.Struct { origin, ownership, interior_mut, .. } => {
+            if (q is XTyQuery.MayHoldRef || q is XTyQuery.NonPureBits) && blood.own.is_scope_ref_origin(origin) { return true }
+            if q is XTyQuery.NonPureBits && ownership.is_linear() { return true }
+            if q is XTyQuery.InteriorMut && (interior_mut || x_is_interior_mut_origin(origin)) { return true }
+            if q is XTyQuery.InlineCell && interior_mut { return true }
+        }
+        blood.SigNode.Enum { ownership, .. } => {
+            if q is XTyQuery.NonPureBits && ownership.is_linear() { return true }
+        }
+        blood.SigNode.Refined { .. } => ()
+        blood.SigNode.Fn | blood.SigNode.Const | blood.SigNode.Test | blood.SigNode.Service
+        | blood.SigNode.Layer | blood.SigNode.Trait | blood.SigNode.Impl | blood.SigNode.Bundle => return true
+    }
+    let saved = stack.len()
+    stack.push(key)
+    let hit: bool = match sig.node {
+        blood.SigNode.Struct { fields, .. } => {
+            let found = for f in fields {
+                if x_ty_walk(types, env, storable_params, q, row, next_mask, f.ty, mut stack, depth + 1) { break true }
+            } else { false }
+            found
+        }
+        blood.SigNode.Enum { variants, .. } => {
+            if variant_only != std.u32.MAX && variant_only.to_u64() >= variants.len() {
+                stack.truncate(saved)
+                return true
+            }
+            let found = false
+            for vi in 0..variants.len() {
+                if variant_only != std.u32.MAX && vi != variant_only.to_u64() { continue }
+                for f in variants[vi].fields {
+                    if x_ty_walk(types, env, storable_params, q, row, next_mask, f.ty, mut stack, depth + 1) { found = true; break }
+                }
+                if found { break }
+            }
+            found
+        }
+        blood.SigNode.Refined { base, .. } => x_ty_walk(types, env, storable_params, q, row, next_mask, base, mut stack, depth + 1)
+        blood.SigNode.Fn | blood.SigNode.Const | blood.SigNode.Test | blood.SigNode.Service
+        | blood.SigNode.Layer | blood.SigNode.Trait | blood.SigNode.Impl | blood.SigNode.Bundle => true
+    }
+    stack.truncate(saved)
+    hit
+}
+
+/// Whether `Evidence.Bound { param, bound }` names an existing trait bound on the enclosing
+/// definition's own generic parameter (or the synthetic trailing `Self` bound on a trait default
+/// method) rather than an ambient `needs` service (per `blood.check.own_need_evidence`:
+/// `param = generics.len() + k`, or `Test`'s synthetic `Asserts` at `param = 0`). Trait and
+/// impl methods cannot declare `needs` in source, and `instantiate_cfg` resolves every trait
+/// bound across closure bodies before `lift_cfg`.
+priv fn x_ev_is_trait_bound(kind: blood.DefKind, param: u32, bound: u32) -> bool {
+    let b = bound.to_u64()
+    if b < x_param_bound_count(kind, param) { return true }
+    match kind {
+        .Trait { type_params, defaults, .. } => defaults is .Some(_) && param.to_u64() == type_params.len() && b == 0u64
+        .Fn | .Impl | .Struct | .Enum | .Const | .Test | .Service | .Layer
+        | .Refined | .Bundle | .Unsupported => false
+    }
+}
+
+/// Whether `id` reaches an ambient `needs` service bound (or an out-of-range, malformed, or
+/// over-depth `Evidence.Bound`). Returns `false` when every reachable `Evidence.Bound` is a
+/// declared trait bound on the enclosing definition's own generic parameter.
+priv fn x_ev_reaches_ambient_bound(kind: blood.DefKind, evs: Vec<blood.Evidence>, id: blood.EvidenceId, depth: u64) -> bool {
+    if depth >= 32 { return true }
+    let idx = blood.Ordinal.index(id)
+    if idx >= evs.len() { return true }
+    match evs[idx] {
+        .Bound { param, bound } => !x_ev_is_trait_bound(kind, param, bound)
+        .Impl { inner, .. } => {
+            for c in inner { if x_ev_reaches_ambient_bound(kind, evs, c, depth + 1) { return true } }
+            false
+        }
+    }
+}
+
+priv fn x_temp_read_place(body: Cfg, temp: TempId) -> Option<PlaceId> {
+    for op in body.ops.rows {
+        if op is Op.Read { dst, site } && dst == temp {
+            return Option.Some { value: body.use_site(site).place }
+        }
+    }
+    Option.None
+}
+
+priv fn x_arg_place(body: Cfg, arg: Arg) -> Option<PlaceId> {
+    match arg {
+        Arg.Site { site } => Option.Some { value: body.use_site(site).place }
+        Arg.Temp { temp } => x_temp_read_place(body, temp)
+    }
+}
+
+priv fn x_arg_target_ty(body: Cfg, arg: Arg, target: blood.LocalId) -> Option<blood.TyId> {
+    let Option.Some { value: pid } = x_arg_place(body, arg) else { return Option.None }
+    let p = body.place(pid)
+    if p.root is Root.Local { local } && local == target { Option.Some { value: p.ty } } else { Option.None }
+}
+
+/// Element type written by a `writes_elements` intrinsic on a slice/buf/array place (unwrapping
+/// one leading `Mut`). For `Mut { elem }` over an unrecognized or out-of-bounds pointee, falls back
+/// to the pointee `elem` rather than `ty`; for any other unrecognized or out-of-bounds type, falls
+/// back to `ty`.
+priv fn x_container_elem_ty(x: XOut, ty: blood.TyId) -> blood.TyId {
+    let ti = blood.Ordinal.index(ty)
+    if ti >= x.types.nodes.len() { return ty }
+    match x.types.nodes[ti] {
+        blood.TyNode.Slice { elem } | blood.TyNode.Buf { elem } | blood.TyNode.Array { elem, .. } => elem
+        blood.TyNode.Mut { elem } => {
+            let ei = blood.Ordinal.index(elem)
+            if ei < x.types.nodes.len() {
+                match x.types.nodes[ei] {
+                    blood.TyNode.Slice { elem: inner } | blood.TyNode.Buf { elem: inner } | blood.TyNode.Array { elem: inner, .. } => inner
+                    blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool | blood.TyNode.Int
+                    | blood.TyNode.Float | blood.TyNode.Str | blood.TyNode.Named | blood.TyNode.Param
+                    | blood.TyNode.Tuple | blood.TyNode.Simd | blood.TyNode.Fn | blood.TyNode.Closure
+                    | blood.TyNode.View | blood.TyNode.Mut | blood.TyNode.Variant | blood.TyNode.Infer => elem
+                }
+            } else { elem }
+        }
+        blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool | blood.TyNode.Int
+        | blood.TyNode.Float | blood.TyNode.Str | blood.TyNode.Named | blood.TyNode.Param
+        | blood.TyNode.Tuple | blood.TyNode.Simd | blood.TyNode.Fn | blood.TyNode.Closure
+        | blood.TyNode.View | blood.TyNode.Variant | blood.TyNode.Infer => ty
+    }
+}
+
+/// Whether `u` (at `site_id`) is solely an element-writing operand of a `writes_elements` intrinsic,
+/// which cannot rebind the root slice/buf header and is checked at its element type instead.
+priv fn x_use_is_writes_elements_only(body: Cfg, u: UseSite, site_id: UseId) -> bool {
+    let oi = blood.Ordinal.index(u.op)
+    if oi >= body.ops.rows.len() { return false }
+    let Op.Intrinsic { row, args, .. } = body.ops.rows[oi] else { return false }
+    let r = blood.intrinsics.row_at(row)
+    for i in 0..args.len() {
+        if blood.intrinsics.writes_elements_at(r, i) && args[i] is Arg.Site { site } && site == site_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Policy for `x_body_mutates`, preserving the three callers' exact write, move, and nested-closure
+/// rules without duplicating the op/use walk.
+@derive(Copy)
+priv enum XMutQuery {
+    /// Any write or non-pure-bits move (`x_body_mutates_local`). Checks `Mut` on `target`'s own
+    /// nested capture slot and skips out-of-range closure indices.
+    Direct
+    /// Write or move transferring a value whose written place (or element type for
+    /// `writes_elements` intrinsics) matches `q` (`x_body_mutates_local_has`). Checks `Mut` on
+    /// `target`'s own nested capture slot, falls back to `target`'s root type when the inner body
+    /// shows no direct mutation, skips out-of-range closures, and ignores element-only `Use.Mut`.
+    Has { q: XTyQuery }
+    /// In-place write only (`x_capture_needs_mut`): ignores `Binder.Move`/`Use.Move`, checks `Mut`
+    /// on `target`'s own nested capture slot, and fails closed on out-of-range closure indices.
+    CaptureNeedsMut
+}
+
+priv fn x_mut_matches_ty(x: XOut, mode: XMutQuery, ty: blood.TyId) -> bool {
+    match mode {
+        XMutQuery.Has { q } => x_ty_has(x, q, ty)
+        XMutQuery.Direct | XMutQuery.CaptureNeedsMut => true
+    }
+}
+
+priv fn x_closure_captures_mut(cl: CfgClosure, target: blood.LocalId) -> bool {
+    for k in 0..cl.captures.len() {
+        if cl.captures[k] == target && k < cl.capture_modes.len() && cl.capture_modes[k] is blood.Binder.Mut {
+            return true
+        }
+    }
+    false
+}
+
+priv fn x_body_mutates(x: XOut, body: Cfg, target: blood.LocalId, mode: XMutQuery, depth: u64) -> bool {
+    if depth >= 16 { return true }
+    let check_move = match mode {
+        XMutQuery.Direct => x_ty_has(x, XTyQuery.NonPureBits, x.locals.rows[blood.Ordinal.index(target)].ty)
+        XMutQuery.Has { .. } => true
+        XMutQuery.CaptureNeedsMut => false
+    }
+    for op in body.ops.rows {
+        match op {
+            Op.Fill { dst, .. } => {
+                let p = body.place(dst)
+                if p.root is Root.Local { local } && local == target && x_mut_matches_ty(x, mode, p.ty) {
+                    return true
+                }
+            }
+            Op.Intrinsic { row, args, .. } => {
+                let r = blood.intrinsics.row_at(row)
+                for i in 0..args.len() {
+                    if !blood.intrinsics.writes_elements_at(r, i) { continue }
+                    if x_arg_target_ty(body, args[i], target) is Option.Some { value: ty } {
+                        let check_ty = if mode is XMutQuery.Has { x_container_elem_ty(x, ty) } else { ty }
+                        if x_mut_matches_ty(x, mode, check_ty) { return true }
+                    }
+                }
+            }
+            Op.Call { args, conventions, .. } => if check_move {
+                for i in 0..args.len() {
+                    if i < conventions.len() && conventions[i] is blood.Binder.Move
+                        && x_arg_target_ty(body, args[i], target) is Option.Some { value: ty }
+                        && x_mut_matches_ty(x, mode, ty)
+                    {
+                        return true
+                    }
+                }
+            }
+            Op.Closure { closure, .. } => {
+                let ci = blood.Ordinal.index(closure)
+                if ci >= x.closures.rows.len() {
+                    if mode is XMutQuery.CaptureNeedsMut { return true }
+                } else if x.closures.rows[ci].captures.contains(target) {
+                    let inner = x.closures.rows[ci]
+                    match mode {
+                        .Direct | .CaptureNeedsMut => {
+                            if x_closure_captures_mut(inner, target) || x_body_mutates(x, inner.body, target, mode, depth + 1) {
+                                return true
+                            }
+                        }
+                        XMutQuery.Has { q } => {
+                            if x_body_mutates(x, inner.body, target, mode, depth + 1) { return true }
+                            if x_closure_captures_mut(inner, target)
+                                && !x_body_mutates(x, inner.body, target, XMutQuery.Direct, depth + 1)
+                                && x_ty_has(x, q, x.locals.rows[blood.Ordinal.index(target)].ty)
+                            {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+            Op.Read | Op.Bind | Op.Make | Op.Pure | Op.Assert | Op.Enter | Op.Leave | Op.ScopeEnd | Op.SpliceMut => ()
+        }
+    }
+    for ui in 0..body.uses.rows.len() {
+        let u = body.uses.rows[ui]
+        let p = body.place(u.place)
+        if p.root is Root.Local { local } && local == target {
+            match u.how {
+                Use.Mut => match mode {
+                    XMutQuery.Has { q } => if !x_use_is_writes_elements_only(body, u, blood.Ordinal.of(ui)) && x_ty_has(x, q, p.ty) { return true }
+                    XMutQuery.Direct | XMutQuery.CaptureNeedsMut => return true
+                }
+                Use.Move => if check_move && x_mut_matches_ty(x, mode, p.ty) { return true }
+                Use.View | Use.Value | Use.Copy => ()
+            }
+        }
+    }
+    false
+}
+
+priv fn x_body_mutates_local(x: XOut, body: Cfg, target: blood.LocalId, depth: u64) -> bool {
+    x_body_mutates(x, body, target, XMutQuery.Direct, depth)
+}
+
+/// Whether `body` mutates `target` in a way that can write or transfer a value matching `q`.
+/// Unlike `x_body_mutates_local` on the root container type, projected element/field writes
+/// (`buf[i] = byte`, `writes_elements` intrinsics) evaluate `q` on the actual written place or
+/// element type (`u8`), while root rebinds (`buf = other`, `steps.len() == 0`), non-element-only
+/// `Use.Mut` passes, and writes to reference-bearing elements still evaluate on the full type.
+priv fn x_body_mutates_local_has(x: XOut, body: Cfg, target: blood.LocalId, q: XTyQuery, depth: u64) -> bool {
+    x_body_mutates(x, body, target, XMutQuery.Has { q }, depth)
+}
+
+priv fn x_inline_changes_outer(x: XOut, cl: CfgClosure) -> bool {
+    if cl.capture_modes.contains(blood.Binder.Mut) { return true }
+    for cap in cl.captures {
+        if x_body_mutates_local(x, cl.body, cap, 0) { return true }
+    }
+    false
+}
+
+/// Whether `op` in `body` mints from or calls into `std.mem.Arena` without naming an open block.
+priv fn x_op_needs_arena_in(x: XOut, body: Cfg, op: Op) -> bool {
+    if blood.cfg.op_mints_arena_in(body, x.types, op) { return true }
+    let Op.Call { callee, evidence, .. } = op else { return false }
+    // A generic callee (`run_touch<M>(M {})` by name, or `self`'s own method) states no
+    // arena in its own `needs`: the bound's impl or layer does, and only the evidence it
+    // was met with names that method (`Impl.op_needs`, `Layer.needs`).
+    if callee is blood.Callee.Slot || callee is blood.Callee.SelfRef { if x_evidence_needs_arena(x, evidence) { return true } }
+    if callee is blood.Callee.Slot { slot } && x_slot_needs_arena(x, slot) { return true }
+    // A service or layer op whose own signature takes the arena, or a bound met by an
+    // impl whose method for it does (`Impl.op_needs`, `Layer.needs`): a lifted closure
+    // has no `needs` slot and no open block, so the call would find no arena in its frame.
+    if callee is blood.Callee.Op { slot, op: which } {
+        if x_op_needs_arena(x, slot) { return true }
+        for ev in evidence { if x_ev_op_needs_arena(x, ev, which, 0) { return true } }
+    }
+    false
+}
+
+priv fn x_closure_liftable(x: XOut, cl: CfgClosure, depth: u64) -> bool {
+    if depth >= 16 { return false }
+    if (try cl.body.refuse_nonlocal()).ok() is Option.None { return false }
+    if cl.inline is Option.Some && x_inline_changes_outer(x, cl) { return false }
+    for blk in cl.body.blocks.rows {
+        if blk.term is Term.Raise { return false }
+    }
+    for op in cl.body.ops.rows {
+        // A lifted closure is a body of its own — no `provide { Arena }` block, no `needs` slot —
+        // so the arena it was checked against is not there and its bump would outlive the block.
+        if x_op_needs_arena_in(x, cl.body, op) { return false }
+        match op {
+            Op.Enter | Op.Leave => return false
+            Op.Closure { closure, captures, .. } => {
+                if captures.len() != 0 { return false }
+                let ci = blood.Ordinal.index(closure)
+                if ci >= x.closures.rows.len() || !x_closure_liftable(x, x.closures.rows[ci], depth + 1) { return false }
+            }
+            Op.Call { callee, evidence, .. } => {
+                if callee is blood.Callee.Local { local } && cl.captures.contains(blood.Ordinal.of(local.to_u64())) { return false }
+                if callee is blood.Callee.SelfRef || callee is blood.Callee.Member { return false }
+                for ev in evidence { if x_ev_reaches_ambient_bound(x.kind, x.evidence, ev, 0) { return false } }
+            }
+            Op.Pure { scalar: Scalar.Const { target }, .. } => {
+                if target is blood.Callee.SelfRef || target is blood.Callee.Member { return false }
+            }
+            Op.Pure | Op.Read | Op.Fill | Op.Bind | Op.Make | Op.Intrinsic | Op.Assert | Op.ScopeEnd | Op.SpliceMut => ()
+        }
+    }
+    true
+}
+
+priv const X_BLOCK_DEPTH_MSG: str = "a block nested too deeply cannot be called inside a closure or forked task"
+
+/// Checks that a caller block literal can be spliced inside a lifted callee closure body: no
+/// enclosing recursive `SelfRef`/`Member` (which `lift_cfg` refuses) and no `std.mem.Arena` use
+/// outside a local `Op.Enter .. Op.Leave` region inside the block itself. Unlike
+/// `x_closure_liftable`, `Evidence.Bound` (caller `needs`) and nested capturing closures remain
+/// allowed so `blood.own` and `crossing` check and instantiate them on the enclosing caller.
+priv fn x_block_ok_in_lifted(x: XOut, body: Cfg, depth: u64) -> Option<str> {
+    if depth >= 16 { return Option.Some { value: X_BLOCK_DEPTH_MSG } }
+    let self_msg = "a block that calls its enclosing recursive function cannot be called inside a closure or forked task"
+    let arena_msg = "a block that uses the caller's arena region cannot be called inside a closure or forked task"
+    let has_region = false
+    for op in body.ops.rows {
+        match op {
+            Op.Enter | Op.Leave => { has_region = true }
+            Op.Call { callee, .. } => if callee is blood.Callee.SelfRef || callee is blood.Callee.Member { return Option.Some { value: self_msg } }
+            Op.Pure { scalar: Scalar.Const { target }, .. } => if target is blood.Callee.SelfRef || target is blood.Callee.Member { return Option.Some { value: self_msg } }
+            Op.Pure | Op.Read | Op.Fill | Op.Bind | Op.Make | Op.Intrinsic | Op.Closure | Op.Assert | Op.ScopeEnd | Op.SpliceMut => ()
+        }
+    }
+    if !has_region {
+        for op in body.ops.rows {
+            if x_op_needs_arena_in(x, body, op) { return Option.Some { value: arena_msg } }
+        }
+    } else if body.blocks.rows.len() != 0 {
+        let depths: Vec<Option<u64>> = Vec.filled(body.blocks.rows.len(), Option<u64>.None)
+        let entry_i = blood.Ordinal.index(body.entry)
+        if entry_i < depths.len() {
+            depths[entry_i] = Option.Some { value: 0u64 }
+            let work: Vec<BlockId> = [body.entry]
+            while work.len() != 0 {
+                let bb = work.pop() ?? break
+                let bi = blood.Ordinal.index(bb)
+                let cur = depths[bi] ?? 0u64
+                for oid in body.blocks.rows[bi].ops {
+                    let op = body.op(oid)
+                    match op {
+                        Op.Enter => { cur += 1u64 }
+                        Op.Leave => if cur == 0u64 { return Option.Some { value: arena_msg } } else { cur -= 1u64 }
+                        Op.Read | Op.Fill | Op.Bind | Op.Make | Op.Call | Op.Intrinsic | Op.Pure | Op.Closure
+                        | Op.Assert | Op.ScopeEnd | Op.SpliceMut => if cur == 0u64 && x_op_needs_arena_in(x, body, op) { return Option.Some { value: arena_msg } }
+                    }
+                }
+                for to in term_targets(body.blocks.rows[bi].term) {
+                    let ti = blood.Ordinal.index(to)
+                    if ti >= depths.len() { continue }
+                    match depths[ti] {
+                        Option.None => {
+                            depths[ti] = Option.Some { value: cur }
+                            work.push(to)
+                        }
+                        Option.Some { value: prev } => if prev != cur { return Option.Some { value: arena_msg } }
+                    }
+                }
+            }
+        }
+    }
+    for op in body.ops.rows {
+        if op is Op.Closure { closure, .. } {
+            let ci = blood.Ordinal.index(closure)
+            if ci >= x.closures.rows.len() { return Option.Some { value: arena_msg } }
+            if x_block_ok_in_lifted(x, x.closures.rows[ci].body, depth + 1) is Option.Some { value: msg } {
+                return Option.Some { value: msg }
+            }
+        }
+    }
+    Option.None
+}
+
+/// Whether `body` writes `target` in place (`Op.Fill`, element-writing intrinsic, `Use.Mut`, or
+/// a nested closure mutating `target`), matching `v_captures`'s `Binder.Mut` rule without
+/// upgrading `Use.Move` (which `blood.own` checks against `Binder.View`).
+priv fn x_capture_needs_mut(x: XOut, body: Cfg, target: blood.LocalId, depth: u64) -> bool {
+    x_body_mutates(x, body, target, XMutQuery.CaptureNeedsMut, depth)
+}
+
+priv fn x_add_extra_cap(mut caps: Vec<(blood.LocalId, blood.Binder)>, local: blood.LocalId, mode: blood.Binder) {
+    for i in 0..caps.len() {
+        if caps[i].0 == local {
+            if caps[i].1 is blood.Binder.View && mode is blood.Binder.Mut { caps[i].1 = blood.Binder.Mut }
+            return
+        }
+    }
+    caps.push((local, mode))
+}
+
+/// Collects outer `Callee.Local` targets invoked inside `body` into `out`.
+/// Returns `true` if nested-closure traversal hits the depth cap (16) so callers fail closed
+/// instead of keeping an incomplete capture set.
+priv fn x_collect_callee_locals(x: XOut, body: Cfg, outer_caps: Vec<blood.LocalId>, owned: Vec<blood.LocalId>, mut out: Vec<(blood.LocalId, blood.Binder)>, depth: u64) -> bool {
+    if depth >= 16 { return true }
+    let local_owned = owned.clone()
+    x_admit_owned_locals(body, outer_caps, mut local_owned)
+    for op in body.ops.rows {
+        match op {
+            Op.Call { callee: blood.Callee.Local { local }, .. } => {
+                let lid: blood.LocalId = blood.Ordinal.of(local.to_u64())
+                if !local_owned.contains(lid) { x_add_extra_cap(mut out, lid, blood.Binder.View) }
+            }
+            Op.Closure { closure, .. } => {
+                let ci = blood.Ordinal.index(closure)
+                if ci < x.closures.rows.len() {
+                    let inner = x.closures.rows[ci]
+                    let next_owned = local_owned.clone()
+                    for p in inner.params { next_owned.push(p) }
+                    if x_collect_callee_locals(x, inner.body, outer_caps, next_owned, mut out, depth + 1) { return true }
+                }
+            }
+            Op.Call | Op.Read | Op.Fill | Op.Bind | Op.Make | Op.Intrinsic | Op.Pure
+            | Op.Assert | Op.Enter | Op.Leave | Op.ScopeEnd | Op.SpliceMut => ()
+        }
+    }
+    false
+}
+
+/// Outer locals `cl` reaches when spliced into a separate callee closure body: its recorded
+/// captures with their recorded `capture_modes` (every closure body kind records `Binder.Mut` for
+/// in-place writes in `v_captures`) plus any outer `Callee.Local` invoked inside `cl`.
+/// Returns `true` if nested-closure traversal hit the depth cap (16) and truncated.
+priv fn x_block_outer_captures(x: XOut, cl: CfgClosure, mut out: Vec<(blood.LocalId, blood.Binder)>) -> bool {
+    for k in 0..cl.captures.len() {
+        let cap = cl.captures[k]
+        let mode: blood.Binder = if k < cl.capture_modes.len() && cl.capture_modes[k] is .Mut { .Mut } else { .View }
+        x_add_extra_cap(mut out, cap, mode)
+    }
+    x_collect_callee_locals(x, cl.body, cl.captures, cl.params, mut out, 0)
+}
+
+
+/// Whether a call reaches a body that takes `std.mem.Arena` in its `needs`: a lifted closure lends
+/// no arena of its own, so the call could only be satisfied by one that is not in its frame. A
+/// call whose row this graph cannot name is left liftable: `flow` still refuses a mint that finds
+/// no arena in reach (`LoanTable.unscoped_arena`).
+priv fn x_slot_needs_arena(x: XOut, at: u16) -> bool {
+    let au = at.to_u64()
+    if au >= x.env.slot.len() { return false }
+    let row = x.env.slot[au]
+    if row.to_u64() >= x.env.sig_count() { return false }
+    let sig = x.env.sig_view(row.to_u64())
+    let blood.SigNode.Fn { needs, .. } = sig.node else { return false }
+    x_needs_arena(x, row, needs)
+}
+
+/// Whether `needs` names `std.mem.Arena` for the signature at `row`: the one service a lifted
+/// closure can never take, having no `needs` of its own.
+priv fn x_needs_arena(x: XOut, row: u32, needs: Vec<blood.SlotPath>) -> bool {
+    for q in needs {
+        if blood.row_from(x.env, row, q) is Option.Some { value: r } && r.to_u64() < x.env.sig_count() {
+            let sig = x.env.sig_view(r.to_u64())
+            if sig.node is blood.SigNode.Service { origin } && origin == blood.own.STD_MEM_ARENA_ORIGIN { return true }
+        }
+    }
+    false
+}
+
+/// Whether a called op's own signature takes the arena: a service op states none (its impl's
+/// method does, `x_ev_op_needs_arena`), a layer node states it once for every op it serves.
+priv fn x_op_needs_arena(x: XOut, at: u16) -> bool {
+    let au = at.to_u64()
+    if au >= x.env.slot.len() { return false }
+    let row = x.env.slot[au]
+    if row.to_u64() >= x.env.sig_count() { return false }
+    let sig = x.env.sig_view(row.to_u64())
+    let blood.SigNode.Layer { needs, .. } = sig.node else { return false }
+    x_needs_arena(x, row, needs)
+}
+
+/// Whether evidence row `id` (or any nested `inner` row) meets its bound with a layer whose node
+/// takes the arena (`SigNode.Layer.needs`) or an impl whose method does (`SigNode.Impl.op_needs`).
+/// A direct trait-op call names its one method (`any_op` false); a bound-chosen impl holds the
+/// union of its methods' needs, so a nested row is judged by that union. The recursion closes the
+/// nested `Wrap.wrap(Box<M> { inner: M {} })` shape, where the arena need sits one evidence level down.
+priv fn x_ev_needs_arena(x: XOut, id: blood.EvidenceId, op: u32, any_op: bool, depth: u64) -> bool {
+    if depth >= 32 { return true }
+    let idx = blood.Ordinal.index(id)
+    if idx >= x.evidence.len() { return true }
+    let blood.Evidence.Impl { slot, inner, .. } = x.evidence[idx].clone() else { return false }
+    if blood.row_at(x.env, slot) is Option.Some { value: row } && row.to_u64() < x.env.sig_count() {
+        let sig = x.env.sig_view(row.to_u64())
+        match sig.node {
+            blood.SigNode.Layer { needs, .. } => if x_needs_arena(x, row, needs) { return true }
+            blood.SigNode.Impl { op_needs, .. } => {
+                let needs = if any_op { blood.impl_needs_union(op_needs) } else { blood.impl_op_needs(op_needs, op) }
+                if x_needs_arena(x, row, needs) { return true }
+            }
+            blood.SigNode.Fn | blood.SigNode.Struct | blood.SigNode.Enum | blood.SigNode.Const
+            | blood.SigNode.Test | blood.SigNode.Service | blood.SigNode.Trait | blood.SigNode.Refined | blood.SigNode.Bundle => ()
+        }
+    }
+    for child in inner { if x_ev_needs_arena(x, child, op, true, depth + 1) { return true } }
+    false
+}
+
+/// Whether evidence row `id` meets its bound with a layer or impl whose method `op` takes the
+/// arena: the one place a bound's method states a service the trait op cannot, and so the one way
+/// a lifted closure's call could still need an arena it does not hold.
+priv fn x_ev_op_needs_arena(x: XOut, id: blood.EvidenceId, op: u32, depth: u64) -> bool {
+    x_ev_needs_arena(x, id, op, false, depth)
+}
+
+/// Whether any evidence row a slot- or self-named generic is met with takes the arena: the callee
+/// states none of its own, and a bound holds the union of its impl's methods' needs.
+priv fn x_evidence_needs_arena(x: XOut, evs: Vec<blood.EvidenceId>) -> bool {
+    for ev in evs { if x_ev_needs_arena(x, ev, 0, true, 0) { return true } }
+    false
+}
+
+priv fn x_callback_boundary_has(x: XOut, d: XG, cl: CfgClosure, q: XTyQuery) -> bool {
+    if x_ty_has(x, q, cl.ret) { return true }
+    if cl.inline is .Some(meta) {
+        for s in meta.stubs {
+            if s.param is .Some(p) && x_ty_has(x, q, d.g.temp_ty(p)) { return true }
+        }
+    }
+    for blk in cl.body.blocks.rows {
+        if blk.term is Term.Raise { value, .. } && x_ty_has(x, q, cl.body.temp_ty(value)) { return true }
+    }
+    for ci in 0..cl.captures.len() {
+        let cap = cl.captures[ci]
+        let cap_ty = x.locals.rows[blood.Ordinal.index(cap)].ty
+        if x_ty_has(x, XTyQuery.InteriorMut, cap_ty) && x_ty_has(x, q, cap_ty) {
+            return true
+        }
+        if x_body_mutates_local_has(x, cl.body, cap, q, 0) {
+            return true
+        }
+        if ci < cl.capture_modes.len() && cl.capture_modes[ci] is blood.Binder.Mut
+            && !x_body_mutates_local(x, cl.body, cap, 0)
+            && x_ty_has(x, q, cap_ty) {
+            return true
+        }
+    }
+    if cl.params.len() > 1 || cl.captures.len() != 0 {
+        for p in cl.params {
+            let pl = x.locals.rows[blood.Ordinal.index(p)]
+            if (pl.binder is blood.Binder.Mut || x_ty_has(x, XTyQuery.InteriorMut, pl.ty)) && x_ty_has(x, q, pl.ty) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Gate splicing on functions whose signature carries a `SigEscaping.Callback` (`from { f }`)
+/// ceiling: non-`@inline` callees never splice (preserving `Op.Closure`/`Op.Call` for `blood.own`'s
+/// `check_made_rules`), and `@inline` callees refuse splicing whenever any callback exit or mutated
+/// boundary may hold a reference (or holds non-bits while the callback is liftable as a closure).
+priv fn x_sig_forwards_fails(sig: blood.Sig) -> bool {
+    for n in sig.types.nodes {
+        if n is blood.TyNode.Closure { forwards_fails: true, .. } { return true }
+    }
+    false
+}
+
+priv fn x_from_has_callback(from: Vec<blood.SigFromRow>) -> bool {
+    for r in from {
+        if r.root is blood.SigEscaping.Callback { return true }
+    }
+    false
+}
+
+/// Whether the declared `SigOp` for `row` (`SigNode.Impl` or `SigNode.Layer`) at flat op index
+/// `flat` is free of `SigEscaping.Callback` rows. Fails closed (`false`) for any other node, an
+/// empty layer service list, a foreign service, an unresolved edge, or an out-of-bounds index.
+priv fn x_declared_op_callback_free(env: blood.Sigs, row: u64, flat: u32) -> bool {
+    let fi = flat.to_u64()
+    let sig = env.sig_view(row)
+    match sig.node {
+        blood.SigNode.Impl { target, .. } => {
+            let Option.Some { value: tr } = blood.sig_walk(env, row.to_u32(), target, 0) else { return false }
+            let tru = tr.to_u64()
+            if tru >= env.sig_count() { return false }
+            let trait_sig = env.sig_view(tru)
+            let blood.SigNode.Trait { ops, .. } = trait_sig.node else { return false }
+            fi < ops.len() && !x_from_has_callback(ops[fi].from)
+        }
+        blood.SigNode.Layer { services, .. } => {
+            let off: u64 = 0
+            for s in services {
+                let Option.Some { value: sr } = blood.sig_walk(env, row.to_u32(), s, 0) else { return false }
+                let sru = sr.to_u64()
+                if sru >= env.sig_count() { return false }
+                let svc_sig = env.sig_view(sru)
+                let blood.SigNode.Service { ops, foreign: false, .. } = svc_sig.node else { return false }
+                if fi - off < ops.len() { return !x_from_has_callback(ops[fi - off].from) }
+                off += ops.len()
+            }
+            false
+        }
+        blood.SigNode.Fn | blood.SigNode.Struct | blood.SigNode.Enum | blood.SigNode.Const
+        | blood.SigNode.Test | blood.SigNode.Service | blood.SigNode.Trait | blood.SigNode.Refined | blood.SigNode.Bundle => false
+    }
+}
+
+priv fn x_callback_splice_ok(x: XOut, d: XG, callee: blood.Callee, row: u64, args: Vec<Arg>) -> bool {
+    if row >= x.env.sig_count() { return false }
+    let sig = x.env.sig_view(row)
+    match sig.node {
+        blood.SigNode.Fn { inline, from, .. } => {
+            if !(callee is blood.Callee.Slot) { return false }
+            if !x_from_has_callback(from) { return true }
+            if !inline { return false }
+            let check_lent_owner = !x_sig_forwards_fails(sig)
+            for a in args {
+                let Option.Some { value: (_, cid) } = x_closure_arg(d, a) else { continue }
+                let cl = x.closures.rows[blood.Ordinal.index(cid)]
+                if x_callback_boundary_has(x, d, cl, XTyQuery.MayHoldRef) { return false }
+                if check_lent_owner && x_callback_boundary_has(x, d, cl, XTyQuery.NonPureBits) && x_closure_liftable(x, cl, 0) { return false }
+            }
+            true
+        }
+        blood.SigNode.Impl | blood.SigNode.Layer => {
+            // Trait and service ops refuse `SigEscaping.Callback` ceilings (`sn_no_ceilings`,
+            // `blood.own.sg_trait_op`); fail closed when one is present or the target op cannot
+            // be resolved so `blood.own` keeps the real call instead of splicing past it.
+            let blood.Callee.Op { op, .. } = callee else { return false }
+            x_declared_op_callback_free(x.env, row, op)
+        }
+        blood.SigNode.Struct | blood.SigNode.Enum | blood.SigNode.Const | blood.SigNode.Test
+        | blood.SigNode.Service | blood.SigNode.Trait | blood.SigNode.Refined | blood.SigNode.Bundle => false
+    }
+}
+
+priv enum XExpandable {
+    Ready { body: ExpandCfgBody, cfg: Cfg }
+    CallbackCeiling
+    /// A `@cold` callee keeps a real call: its body is never expanded into a caller.
+    Cold
+    /// An `@inline(never)` callee keeps a real call: its body is never expanded into a caller.
+    InlineNever
+    /// A `@target_feature` callee keeps a real call: its body is never expanded into a caller.
+    TargetFeature
+    /// A callee checking its own contract keeps a real call, so its trap blames the callee.
+    Contract
+    /// A `@overflow(wrap)` callee keeps a real call from a checked caller so its arithmetic keeps
+    /// wrapping without changing the caller's checked `FnHeader.overflow`.
+    Overflow { name: str, def: blood.Hash }
+    Unavailable
+}
+
+/// Whether `g` checks its own `requires` or `ensures`. Spliced into a caller, its trap would name
+/// the caller and the call's site as the function that broke the contract.
+priv fn x_checks_contract(g: Cfg) -> bool {
+    for b in g.blocks.rows { if term_is_contract_trap(b.term) { return true } }
+    false
+}
+
+/// Why a call that takes a block kept its real call, for the refusal a block that changes the
+/// caller's locals then earns.
+@derive(Copy)
+priv enum XKept { Unavailable, CallbackCeiling, Cold, InlineNever, TargetFeature, Contract, Overflow }
+
+priv fn x_gate_body(caller_overflow: std.meta.OverflowMode, b: ExpandCfgBody, g: Cfg) -> XExpandable {
+    if g.header.group is Option.Some { XExpandable.Unavailable }
+    else if g.header.cold { XExpandable.Cold }
+    else if g.header.inline_never { XExpandable.InlineNever }
+    else if g.header.target_features != 0u16 { XExpandable.TargetFeature }
+    // A diverging postcondition has no trap, but its proof still needs a real instance.
+    else if b.has_contract_bounds || x_checks_contract(g) { .Contract }
+    else if !x_overflow_compatible(g.header.overflow, caller_overflow) { XExpandable.Overflow { name: b.name.clone(), def: b.def } }
+    else { XExpandable.Ready { body: b.clone(), cfg: g.clone() } }
+}
+
+/// Whether `cl`'s header and adapter kind mark a concrete-failing callback slot adapter
+/// (`publish_local` set, empty `fails`, and `Forwarding`, `SuppressPublish`, or
+/// `PropagatePublish`). Does not inspect `cl.body`'s ops or terminators; the synthetic row-1 `Unit`
+/// forwarding raise is recognized when splicing the block in `x_splice_block`.
+priv fn x_is_slot_adapter(cl: CfgClosure) -> bool {
+    cl.body.header.publish_local is Option.Some
+        && cl.body.header.fails.len() == 0
+        && (cl.adapter is CallbackAdapter.Forwarding || cl.adapter is CallbackAdapter.SuppressPublish || cl.adapter is CallbackAdapter.PropagatePublish)
+}
+
+/// Whether any call argument is a closure literal carrying a `publish_local` slot-adapter flag.
+priv fn x_has_slot_adapter_arg(x: XOut, d: XG, args: Vec<Arg>) -> bool {
+    for a in args {
+        let Option.Some { value: (_, cid) } = x_closure_arg(d, a) else { continue }
+        let ci = blood.Ordinal.index(cid)
+        if ci < x.closures.rows.len() && x.closures.rows[ci].body.header.publish_local is Option.Some {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `g` uses callback formal `li` solely through direct `Callee.Local` calls that
+/// `x_splice` can inline (`<= 1` call, or same-span mutually exclusive defer copies, with no
+/// nested-closure capture/call and no value or place use). A slot adapter whose formal fails this
+/// check (for example forwarding `f` into a non-inline helper) stays lifted instead.
+priv fn x_formal_direct_splice_ok(g: Cfg, li: u64) -> bool {
+    let lid: blood.LocalId = blood.Ordinal.of(li)
+    let top_calls: Vec<OpId> = []
+    for oi: u64 in 0..g.ops.rows.len() {
+        let op = g.ops.rows[oi]
+        if op is Op.Call { callee: blood.Callee.Local { local }, .. } && local.to_u64() == li {
+            top_calls.push(blood.Ordinal.of(oi))
+        }
+        if op is Op.ScopeEnd { locals } && locals.contains(lid) { return false }
+        for r in g.roles(op) {
+            if r is Role.Stated { touch } {
+                match touch.operand {
+                    Operand.Local { local } => if local == lid { return false }
+                    Operand.Place { place } => if g.place(place).root is Root.Local { local } && local == lid { return false }
+                    Operand.Site | Operand.Temp => ()
+                }
+            }
+        }
+    }
+    for u in g.uses.rows {
+        if g.place(u.place).root is Root.Local { local } && local == lid { return false }
+    }
+    for scl in g.closures.rows {
+        if scl.captures.contains(lid) { return false }
+        for o in scl.body.ops.rows {
+            if o is Op.Call { callee: blood.Callee.Local { local }, .. } && local.to_u64() == li { return false }
+        }
+    }
+    for sc in g.spliced_calls {
+        for a in sc.args {
+            if a.place is Option.Some { value: pl } && g.place(pl).root is Root.Local { local } && local == lid { return false }
+        }
+        for cap in sc.captures {
+            if g.place(cap.place).root is Root.Local { local } && local == lid { return false }
+        }
+    }
+    top_calls.len() <= 1 || x_same_defer_call_copies(g, top_calls)
+}
+
+/// Whether any `publish_local` slot-adapter argument cannot be directly spliced once outside
+/// nested closures into `g`. This checks only slot-adapter arguments themselves; non-slot sibling
+/// callbacks and any other splice refusal are left to `x_try_call`, which falls back
+/// transactionally to the lifted call on `ExpandCfgStop.Needs`.
+priv fn x_slot_adapter_blocks_splice(x: XOut, d: XG, g: Cfg, args: Vec<Arg>) -> bool {
+    if !x_has_slot_adapter_arg(x, d, args) { return false }
+    let pc = g.header.param_count.to_u64()
+    if pc > g.locals.rows.len() { return true }
+    let formals = g.callback_params()
+    for ai: u64 in 0..args.len() {
+        let Option.Some { value: (_, cid) } = x_closure_arg(d, args[ai]) else { continue }
+        let ci = blood.Ordinal.index(cid)
+        if ci >= x.closures.rows.len() || x.closures.rows[ci].body.header.publish_local is Option.None { continue }
+        if ai >= pc || !x_is_slot_adapter(x.closures.rows[ci]) || !formals.contains(blood.Ordinal.of(ai)) || !x_formal_direct_splice_ok(g, ai) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn x_gate_call_body(x: XOut, d: XG, b: ExpandCfgBody, g: Cfg, args: Vec<Arg>) -> XExpandable {
+    match x_gate_body(d.g.header.overflow, b, g) {
+        XExpandable.Ready { body, cfg } => if x_slot_adapter_blocks_splice(x, d, cfg, args) { XExpandable.Unavailable } else { XExpandable.Ready { body, cfg } }
+        other => other
+    }
+}
+
+/// Shared splice gate for `Callee.Slot` (`op_graph = None`) and `Callee.Op` (`op_graph = Some`)
+/// so both enforce `splice_eligible`, `x_callback_splice_ok`, group membership, `@cold`,
+/// contract-trap blame, and `x_slot_adapter_blocks_splice` in one place.
+priv fn x_check_expandable(x: XOut, d: XG, callee: blood.Callee, row: u64, last: bool, args: Vec<Arg>, op_graph: Option<u64>) -> XExpandable {
+    if row >= x.env.defs.len() || row >= x.env.sig_count() || !blood.splice_eligible(callee, x.env.sig_view(row), last, x.kind) { return XExpandable.Unavailable }
+    if !x_callback_splice_ok(x, d, callee, row, args) { return XExpandable.CallbackCeiling }
+    // x_alias cannot splice an indexed place. Keep the call so its reservation and
+    // bounds check stay intact, and let the usual closure lifting rules apply.
+    for arg in args {
+        if arg is Arg.Site { site } {
+            let u = d.uses[blood.Ordinal.index(site)]
+            if u.how is Use.Mut && d.g.place_view(u.place).indexes() { return XExpandable.Unavailable }
+        }
+    }
+    for b in x.bodies {
+        if b.def != x.env.defs[row] { continue }
+        return match op_graph {
+            Option.None => match b.cfg {
+                Option.Some { value: g } => x_gate_call_body(x, d, b, g, args)
+                Option.None => XExpandable.Unavailable
+            }
+            Option.Some { value: graph } => if graph < b.ops.len() {
+                match b.ops[graph] {
+                    Option.Some { value: g } => x_gate_call_body(x, d, b, g, args)
+                    Option.None => XExpandable.Unavailable
+                }
+            } else { XExpandable.Unavailable }
+        }
+    }
+    XExpandable.Unavailable
+}
+
+priv fn x_expandable(x: XOut, d: XG, callee: blood.Callee, at: u16, last: bool, args: Vec<Arg>) -> XExpandable {
+    if at.to_u64() >= x.env.slot.len() { return XExpandable.Unavailable }
+    x_check_expandable(x, d, callee, x.env.slot[at.to_u64()].to_u64(), last, args, Option<u64>.None)
+}
+
+priv fn x_slot_row(mut x: XOut, row: u32) -> u16 fails { ExpandCfgStop } {
+    for k: u64 in 0..x.env.slot.len() { if x.env.slot[k] == row { return k.to_u16() } }
+    if !blood.slot_rows_ok(x.env.slot.len() + 1) { fail x_needs("too many slots", blood.Site.Whole) }
+    x.env.slot.push(row)
+    (x.env.slot.len() - 1).to_u16()
+}
+
+/// Gate an `@inline` impl or layer op called through its evidence with `x_check_expandable`
+/// without mutating `x.env.slot` on refusal. A layer of several services numbers its ops flat
+/// across them, in service order.
+priv fn x_op_expandable(x: XOut, d: XG, target: MethodTarget, args: Vec<Arg>) -> XExpandable {
+    let idx = blood.Ordinal.index(target.receiver)
+    if idx >= x.evidence.len() || !(x.evidence[idx] is blood.Evidence.Impl) { return XExpandable.Unavailable }
+    let ru = target.row.to_u64()
+    if ru >= x.env.defs.len() || ru >= x.env.sig_count() { return XExpandable.Unavailable }
+    let oi = target.flat.to_u64()
+    let sig = x.env.sig_view(ru)
+    let graph = match sig.node {
+        blood.SigNode.Layer { routes, .. } => {
+            if oi >= routes.len() { return XExpandable.Unavailable }
+            let .Written { body, .. } = routes[oi] else { return XExpandable.Unavailable }
+            blood.Ordinal.index(body)
+        }
+        blood.SigNode.Impl { ops, .. } => (blood.impl_dense_op(ops, target.flat) ?? return XExpandable.Unavailable).to_u64()
+        blood.SigNode.Fn | blood.SigNode.Struct | blood.SigNode.Enum | blood.SigNode.Const
+        | blood.SigNode.Test | blood.SigNode.Service | blood.SigNode.Trait | blood.SigNode.Refined | blood.SigNode.Bundle => oi
+    }
+    x_check_expandable(x, d, blood.Callee.Op { slot: 0, op: target.flat }, ru, true, args, Option.Some { value: graph })
+}
+
+/// Bind an accepted impl or layer op's slot and splice arguments: the impl's type arguments then
+/// the method's own, and the impl's inner evidence then the call's after the first.
+priv fn x_op_splice_args(mut x: XOut, target: MethodTarget, evs: Vec<blood.EvidenceId>, targs: Vec<blood.TyId>) -> (u16, Vec<blood.TyId>, Vec<blood.EvidenceId>) fails { ExpandCfgStop } {
+    let idx = blood.Ordinal.index(target.receiver)
+    if idx >= x.evidence.len() { fail x_bad() }
+    let blood.Evidence.Impl { args: itargs, inner: ievs, .. } = x.evidence[idx].clone() else { fail x_bad() }
+    let all_evs = expand_op_inner(x.env, target.row.to_u64(), target.flat, ievs) ?? fail x_needs("an impl's evidence does not match the needs its ops name", x_site(Option.None))
+    for i: u64 in 1..evs.len() { all_evs.push(evs[i]) }
+    let at = x_slot_row(mut x, target.row)?
+    let all_targs = itargs
+    all_targs.append_cloned(targs)
+    (at, all_targs, all_evs)
+}
+
+/// An impl's inner evidence as op `op`'s own graph numbers it: the bounds' rows, then only the
+/// needs that op names, picked out of the union all its ops' needs make (as the linker's
+/// impl_op_inner does). None when `inner` is neither shape.
+priv fn expand_op_inner(env: blood.Sigs, row: u64, op: u32, inner: Vec<blood.EvidenceId>) -> Option<Vec<blood.EvidenceId>> {
+    let sig = env.sig_view(row)
+    let blood.SigNode.Impl { op_needs, .. } = sig.node else { return Option.Some { value: inner.clone() } }
+    let union = x_blood_needs(env, row, blood.impl_needs_union(op_needs))
+    let mine = x_blood_needs(env, row, blood.impl_op_needs(op_needs, op))
+    let bounds: u64 = 0
+    for g in sig.generics { bounds += g.bounds.len() }
+    if inner.len() == bounds + mine.len() { return Option.Some { value: inner.clone() } }
+    if inner.len() != bounds + union.len() { return Option.None }
+    let out: Vec<blood.EvidenceId> = [inner[i] for i: u64 in 0..bounds]
+    for q in mine { out.push(inner[bounds + (union.index_of(q) ?? return Option.None)]) }
+    Option.Some { value: out }
+}
+
+/// The needs of `needs` that are Blood services with ops: the only ones evidence is passed for.
+priv fn x_blood_needs(env: blood.Sigs, row: u64, needs: Vec<blood.SlotPath>) -> Vec<blood.SlotPath> {
+    let out: Vec<blood.SlotPath> = []
+    for p in needs {
+        let Option.Some { value: r } = blood.sig_walk(env, row.to_u32(), p, 0) else { continue }
+        if env.sig_view(r.to_u64()).takes_evidence() { out.push(p.clone()) }
+    }
+    out
+}

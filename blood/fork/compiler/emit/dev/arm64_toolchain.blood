@@ -1,0 +1,510 @@
+/// Darwin/arm64 provider toolchain identity capture and pre-publication revalidation.
+/// Reuses `blood.drive_core` SDK and `COMPILER_PATH` owners and `blood.emit` Darwin driver/linker
+/// probes, packing compile and link identities with `bind.Pack` (no new hash domain and no `stat`
+/// metadata in either key). Executable digests come from [[tool_content]] under the
+/// trusted-toolchain contract (embedded ELF64 `NT_GNU_BUILD_ID` or thin Mach-O 64 `LC_UUID` unless
+/// absent or `BLOOD_VERIFY=1` / `full`).
+namespace blood.emit
+
+/// Compile-affecting toolchain environment variables left intact by `cc_scrubbed_env`.
+/// Each field keeps `None` (unset) distinct from `Some([])` (empty) and preserves raw bytes.
+@derive(bind.Pack)
+priv struct DevCompileEnv {
+    priv sdkroot: Option<Vec<u8>>
+    priv developer_dir: Option<Vec<u8>>
+    priv toolchains: Option<Vec<u8>>
+    priv compiler_path: Option<Vec<u8>>
+    priv gcc_exec_prefix: Option<Vec<u8>>
+    priv clang_no_default_config: Option<Vec<u8>>
+}
+
+/// All raw toolchain environment variables bound into `dev_arm64` provider cache keys.
+priv struct DevToolchainEnv {
+    priv compile: DevCompileEnv
+    priv library_path: Option<Vec<u8>>
+}
+
+/// Whether a `COMPILER_PATH` or `GCC_EXEC_PREFIX` entry acted as a directory or a file prefix.
+@derive(Copy, bind.Pack)
+priv enum DevPrefixKind {
+    Directory
+    FilePrefix
+}
+
+/// One probed `ld` candidate derived from `COMPILER_PATH` or `GCC_EXEC_PREFIX`. When executable,
+/// `hit` stores the canonical path (via [[std.os.physical_path]]) paired with its [[tool_content]]
+/// digest so symlink retargets and relative-prefix cwd changes cannot collide on identical bytes.
+@derive(bind.Pack)
+priv struct DevPrefixLd {
+    priv kind: DevPrefixKind
+    priv candidate: str
+    priv hit: Option<(str, blood.Hash)>
+}
+
+/// Compile-affecting (and transitively link-affecting) identity hashed into both provider module
+/// object keys and the provider dylib key. Excludes `LIBRARY_PATH` and `ld` digests so cached `.o`
+/// modules survive linker-only and library-search-path changes.
+@derive(bind.Pack)
+priv struct DevCompileIdentity {
+    priv base_toolchain: str
+    priv resolved_cc: str
+    priv driver_kind: DarwinDriverKind
+    priv driver_digest: blood.Hash
+    priv toolchains_clang: Option<(str, blood.Hash)>
+    priv resolved_developer_dir: Option<str>
+    priv resolved_sdk: Option<str>
+    priv env: DevCompileEnv
+}
+
+/// Link-only identity hashed into the provider dylib key (never into `RuntimeSource.dependencies`
+/// or per-module `.o` keys).
+@derive(bind.Pack)
+priv struct DevLinkIdentity {
+    priv ld_tools: Vec<u8>
+    priv toolchains_ld: Option<(str, blood.Hash)>
+    priv compiler_path_ld: Vec<DevPrefixLd>
+    priv gcc_exec_prefix_ld: Vec<DevPrefixLd>
+    priv library_path: Option<Vec<u8>>
+}
+
+@derive(Copy)
+priv enum DevXcrunTool {
+    Clang
+    Ld
+}
+
+/// Host-root and tool-probe configuration for capturing and revalidating a [[DevToolchainPin]].
+/// `sdk_env.xcrun_mode` governs SDK lookup in [[blood.drive_core.macos_host_sdk_path_with]];
+/// `toolchains_xcrun` holds the `xcrun` executable for bounded `TOOLCHAINS` `--find` lookups
+/// (`.Some("/usr/bin/xcrun")` on macOS, `.None` when disabled).
+priv struct DevToolchainProbe {
+    priv cache_dir: str
+    priv clang: str
+    priv base_toolchain: str
+    priv sdk_env: blood.drive_core.MacOsSdkEnv
+    priv shim_dir: Option<str>
+    priv toolchains_xcrun: Option<str>
+}
+
+/// Pinned Darwin/arm64 provider toolchain inputs captured before provisioning (distinct from
+/// [[DevProviderTool]] in `index.blood`, which tracks the snapshot-level driver generation).
+/// Revalidates pinned toolchain inputs before publishing cached provider objects and the dylib.
+pub struct DevToolchainPin {
+    priv probe: DevToolchainProbe
+    priv compile_bytes: Vec<u8>
+    priv link_bytes: Vec<u8>
+}
+
+/// Whether this pin was captured for the exact driver spelling `clang`.
+pub fn DevToolchainPin.matches_clang(pin: DevToolchainPin, clang: str) -> bool {
+    pin.probe.clang == clang
+}
+
+/// Packed compile-side identity bytes for the provider module and dylib cache keys.
+pub fn DevToolchainPin.compile_key(pin: DevToolchainPin) -> Vec<u8> {
+    pin.compile_bytes.clone()
+}
+
+/// Packed link-side identity bytes for the provider dylib cache key.
+pub fn DevToolchainPin.link_key(pin: DevToolchainPin) -> Vec<u8> {
+    pin.link_bytes.clone()
+}
+
+/// Re-probe the compile-side toolchain inputs and report whether they still match `pin`.
+/// Linker-only and `LIBRARY_PATH` changes leave `compile_holds` true and are caught by [[holds]].
+pub fn DevToolchainPin.compile_holds(pin: DevToolchainPin) -> bool needs { std.os.Libc } {
+    let env = dev_arm64_capture_env()
+    let .Some((compile_id, _, _)) = (try dev_arm64_probe_compile(
+        pin.probe, move env.compile,
+    )).ok() else {
+        return false
+    }
+    blood.codec.pack(compile_id) == pin.compile_bytes
+}
+
+/// Re-probe the full compile and link toolchain pin and report whether both still match `pin`.
+pub fn DevToolchainPin.holds(pin: DevToolchainPin) -> bool needs { std.os.Libc } {
+    let env = dev_arm64_capture_env()
+    let .Some(fresh) = (try dev_arm64_capture_toolchain_in(pin.probe, move env)).ok() else {
+        return false
+    }
+    fresh.compile_bytes == pin.compile_bytes && fresh.link_bytes == pin.link_bytes
+}
+
+priv fn dev_arm64_env_var(name: str) -> Option<Vec<u8>> needs { std.os.Libc } {
+    match blood.drive_core.env_bytes(name) {
+        .Some(bytes) => .Some(std.bytes.Bytes.into_vec(move bytes))
+        .None => .None
+    }
+}
+
+priv fn dev_arm64_to_bytes(raw: Option<Vec<u8>>) -> Option<std.bytes.Bytes> {
+    match raw {
+        .Some(bytes) => .Some(std.bytes.Bytes.from_vec(bytes.clone()))
+        .None => .None
+    }
+}
+
+/// Capture the 7 toolchain environment variables verbatim via [[blood.drive_core.env_bytes]].
+priv fn dev_arm64_capture_env() -> DevToolchainEnv needs { std.os.Libc } {
+    DevToolchainEnv {
+        compile: DevCompileEnv {
+            sdkroot: dev_arm64_env_var("SDKROOT"),
+            developer_dir: dev_arm64_env_var("DEVELOPER_DIR"),
+            toolchains: dev_arm64_env_var("TOOLCHAINS"),
+            compiler_path: dev_arm64_env_var("COMPILER_PATH"),
+            gcc_exec_prefix: dev_arm64_env_var("GCC_EXEC_PREFIX"),
+            clang_no_default_config: dev_arm64_env_var("CLANG_NO_DEFAULT_CONFIG"),
+        },
+        library_path: dev_arm64_env_var("LIBRARY_PATH"),
+    }
+}
+
+/// Decode a raw environment variable, returning `None` when unset or empty and failing closed on
+/// non-UTF-8 bytes or embedded NUL.
+priv fn dev_arm64_decode_utf8_env(
+    name: str,
+    raw: Option<Vec<u8>>,
+) -> Option<str> fails { blood.dev.BackendFault } {
+    let .Some(bytes) = raw else { return .None }
+    if bytes.len() == 0 { return .None }
+    let .Some(text) = (try std.bytes.to_str(bytes.view_of())).ok() else {
+        fail blood.dev.BackendFault.Io("non-UTF-8 $name")
+    }
+    if cc_has_byte(text, 0) {
+        fail blood.dev.BackendFault.Io("embedded NUL in $name")
+    }
+    .Some(text)
+}
+
+/// Whether a directory entry exists at `path` (without following symlinks) via [[std.os.exists]],
+/// mapping errors other than `ENOENT`/`ENOTDIR` to `BackendFault.Io`.
+priv fn dev_arm64_entry_exists(
+    path: str,
+    label: str,
+) -> bool needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    try {
+        std.os.exists(path)?
+    } catch {
+        std.os.Errno { code } => {
+            fail blood.dev.BackendFault.Io("cannot stat $label $path: errno $code")
+        }
+    }
+}
+
+priv fn dev_arm64_resolve_existing_dir(
+    path: str,
+    label: str,
+) -> str needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    let .Some(canon) = np_resolve_canon(path) else {
+        fail blood.dev.BackendFault.Io("cannot resolve $label: $path")
+    }
+    let .Some(meta) = np_stat_follow(canon) else {
+        fail blood.dev.BackendFault.Io("cannot stat $label: $canon")
+    }
+    if !(meta.kind is .Dir) {
+        fail blood.dev.BackendFault.Io("$label is not a directory: $canon")
+    }
+    canon
+}
+
+/// Resolve an optional directory path (following symlinks), returning `None` only on genuine
+/// absence (`ENOENT` or `ENOTDIR`) and failing closed on dangling links, files, or stat errors.
+priv fn dev_arm64_resolve_optional_dir(
+    path: str,
+    label: str,
+) -> Option<str> needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    if !dev_arm64_entry_exists(path, label)? { return .None }
+    .Some(dev_arm64_resolve_existing_dir(path, label)?)
+}
+
+/// Resolve `clang` or `ld` via bounded [[cc_xcrun_find_in]] and digest it with [[tool_content]]
+/// (trusted-toolchain contract) when `TOOLCHAINS` is non-empty and `toolchains_xcrun` is enabled.
+/// Canonicalizes once via [[std.os.physical_path]] (inside [[classify_darwin_shim_in]] or
+/// [[lp_resolve_non_shim_darwin_tool]]), rejecting relative paths, shims, Apple `gcc`/`g++` and
+/// Xcode `ld` forwarding wrappers, empty or non-executable targets, and unreadable binaries.
+priv fn dev_arm64_xcrun_tool(
+    probe: DevToolchainProbe,
+    xcrun_bin: str,
+    tool: DevXcrunTool,
+) -> (str, blood.Hash) needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    let (name, lane) = match tool {
+        .Clang => ("clang", "darwin-clang-toolchains")
+        .Ld => ("ld", "darwin-ld-toolchains")
+    }
+    let .Some(found) = cc_xcrun_find_in(xcrun_bin, name) else {
+        fail blood.dev.BackendFault.Io("cannot resolve Darwin $name for TOOLCHAINS")
+    }
+    let shim_dir = match probe.shim_dir {
+        .Some(dir) => dir.clone()
+        .None => "/usr/bin"
+    }
+    let canon = match tool {
+        .Clang => match classify_darwin_shim_in(found, shim_dir) {
+            .NotShim(resolved) => resolved
+            .Compiler | .Rejected => {
+                fail blood.dev.BackendFault.Io("Darwin clang for TOOLCHAINS resolved to a shim")
+            }
+        }
+        .Ld => {
+            let (ld_ok, ld_id) = lp_darwin_shim_fid_checked("$shim_dir/ld")
+            let (lt_ok, lt_id) = lp_darwin_shim_fid_checked("$shim_dir/libtool")
+            if !ld_ok || !lt_ok {
+                fail blood.dev.BackendFault.Io("cannot inspect Darwin ld shim for TOOLCHAINS")
+            }
+            let .Some(resolved) = lp_resolve_non_shim_darwin_tool(found, ld_id, lt_id) else {
+                fail blood.dev.BackendFault.Io("Darwin ld for TOOLCHAINS resolved to a shim")
+            }
+            resolved
+        }
+    }
+    if !darwin_exec_present(canon) {
+        fail blood.dev.BackendFault.Io("Darwin $name for TOOLCHAINS is not executable")
+    }
+    let .Some(digest) = tool_content(probe.cache_dir, canon, lane) else {
+        fail blood.dev.BackendFault.Io("cannot hash Darwin $name for TOOLCHAINS")
+    }
+    (canon, digest)
+}
+
+/// Whether `prefix` resolves (following symlinks) to a directory via
+/// [[blood.drive_core.posix_compiler_prefix_kind]], returning `false` on genuine absence
+/// (`ENOENT`/`ENOTDIR`, including `""`) or non-directory targets. Fails closed on dangling leaf
+/// symlinks and `stat` errors (`EACCES`, `ELOOP`, `ENAMETOOLONG`, embedded NUL `EINVAL`) so an
+/// unreadable prefix cannot flip dir-vs-prefix selection silently.
+priv fn dev_arm64_prefix_is_dir(
+    prefix: str,
+) -> bool needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    let kind = try {
+        blood.drive_core.posix_compiler_prefix_kind(prefix)?
+    } catch {
+        std.os.Errno { code } => {
+            fail blood.dev.BackendFault.Io("cannot stat linker prefix $prefix: errno $code")
+        }
+    }
+    match kind {
+        .Dir => true
+        .FilePrefix => false
+        .DanglingSymlink => {
+            fail blood.dev.BackendFault.Io("dangling symlink linker prefix: $prefix")
+        }
+    }
+}
+
+/// Identify one optional `COMPILER_PATH` or `GCC_EXEC_PREFIX` `ld` candidate via
+/// [[lp_classify_darwin_candidate]], [[std.os.physical_path]], and [[tool_content]]
+/// (trusted-toolchain contract). Returns `None` when genuinely absent or a non-empty,
+/// non-executable regular file (skipped by driver lookup), and fails closed on `stat` errors,
+/// empty or non-regular entries,
+/// dangling symlinks, non-UTF-8 or unresolvable symlink targets, or unreadable executables (kept
+/// separate from `lld.blood`'s `elf_first_prefix_exec` / `host_tool_candidate_executable` for
+/// candidate-level fail-closed validation).
+priv fn dev_arm64_probe_ld_candidate(
+    cache_dir: str,
+    candidate: str,
+    lane: str,
+) -> Option<(str, blood.Hash)> needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    match lp_classify_darwin_candidate(candidate) {
+        .Skip => return .None
+        .Invalid => fail blood.dev.BackendFault.Io("invalid linker candidate: $candidate")
+        .Exec => ()
+    }
+    let .Some(resolved) = (try std.os.physical_path(candidate)).ok() else {
+        fail blood.dev.BackendFault.Io("cannot canonicalize linker candidate: $candidate")
+    }
+    let .Some(digest) = tool_content(cache_dir, resolved, lane) else {
+        fail blood.dev.BackendFault.Io("cannot hash linker candidate: $resolved")
+    }
+    .Some((resolved, digest))
+}
+
+/// Probe `COMPILER_PATH` entries parsed by [[blood.drive_core.parse_compiler_path]] using POSIX
+/// directory-vs-file-prefix rules (preserving literal backslashes via [[std.path.join]]). Rejects
+/// `.Opaque` values (non-UTF-8, bare `:`, leading `:`, or `::`) and embedded NUL bytes.
+priv fn dev_arm64_probe_compiler_path_ld(
+    cache_dir: str,
+    raw: Option<Vec<u8>>,
+) -> Vec<DevPrefixLd> needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    let .Some(bytes) = raw else { return [] }
+    let (dirs_opt, state) = blood.drive_core.parse_compiler_path(bytes.view_of(), .Posix)
+    if state is .Opaque {
+        fail blood.dev.BackendFault.Io("unsupported or opaque COMPILER_PATH")
+    }
+    let .Some(dirs) = dirs_opt else { return [] }
+    let out: Vec<DevPrefixLd> = []
+    for index in 0..dirs.len() {
+        let entry = dirs[index]
+        if cc_has_byte(entry, 0) {
+            fail blood.dev.BackendFault.Io("embedded NUL in COMPILER_PATH")
+        }
+        let (kind, candidate): (DevPrefixKind, str) = if dev_arm64_prefix_is_dir(entry)? {
+            (.Directory, std.path.join(entry, "ld"))
+        } else {
+            (.FilePrefix, "${entry}ld")
+        }
+        let hit = dev_arm64_probe_ld_candidate(cache_dir, candidate, "darwin-ld-cp-$index")?
+        out.push(DevPrefixLd { kind, candidate, hit })
+    }
+    out
+}
+
+/// Probe `GCC_EXEC_PREFIX` with POSIX semantics, recording whether the prefix is a directory.
+/// When an existing directory lacks a trailing `/`, also probes `${prefix}ld` for literal prefix
+/// concatenation while keeping the `.Directory` entry so creating an empty directory moves the key.
+priv fn dev_arm64_probe_gcc_prefix_ld(
+    cache_dir: str,
+    raw: Option<Vec<u8>>,
+) -> Vec<DevPrefixLd> needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    let .Some(prefix) = dev_arm64_decode_utf8_env("GCC_EXEC_PREFIX", raw)? else { return [] }
+    let out: Vec<DevPrefixLd> = []
+    if dev_arm64_prefix_is_dir(prefix)? {
+        let dir_candidate = std.path.join(prefix, "ld")
+        let dir_hit = dev_arm64_probe_ld_candidate(cache_dir, dir_candidate, "darwin-ld-gcc-0")?
+        out.push(DevPrefixLd { kind: .Directory, candidate: dir_candidate, hit: dir_hit })
+        if !prefix.ends_with("/") {
+            let file_candidate = "${prefix}ld"
+            let file_hit = dev_arm64_probe_ld_candidate(
+                cache_dir, file_candidate, "darwin-ld-gcc-1",
+            )?
+            out.push(DevPrefixLd {
+                kind: .FilePrefix, candidate: file_candidate, hit: file_hit,
+            })
+        }
+    } else {
+        let file_candidate = "${prefix}ld"
+        let file_hit = dev_arm64_probe_ld_candidate(cache_dir, file_candidate, "darwin-ld-gcc-0")?
+        out.push(DevPrefixLd { kind: .FilePrefix, candidate: file_candidate, hit: file_hit })
+    }
+    out
+}
+
+priv fn dev_arm64_probe_compile(
+    probe: DevToolchainProbe,
+    move compile_env: DevCompileEnv,
+) -> (DevCompileIdentity, str, Option<str>) needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    if probe.base_toolchain == "" {
+        fail blood.dev.BackendFault.InvalidIr("empty runtime toolchain identity")
+    }
+    let sdkroot = dev_arm64_decode_utf8_env("SDKROOT", compile_env.sdkroot)?
+    if sdkroot is .Some(sdk_raw) && sdk_raw != sdk_raw.trim() {
+        fail blood.dev.BackendFault.Io("unsupported SDKROOT spelling")
+    }
+    let dev_raw = dev_arm64_to_bytes(compile_env.developer_dir)
+    let .Some(dev_text) = parse_darwin_developer_dir(dev_raw) else {
+        fail blood.dev.BackendFault.Io("unsupported DEVELOPER_DIR spelling")
+    }
+    let toolchains = dev_arm64_decode_utf8_env("TOOLCHAINS", compile_env.toolchains)?
+    let toolchains_raw = dev_arm64_to_bytes(compile_env.toolchains)
+    // Fail closed on a dangling xcode-select link even when SDKROOT is explicit so a broken
+    // selection is never treated as absent; `macos_host_sdk_path_with` owns SDK lookup precedence.
+    let resolved_developer_dir: Option<str> = if dev_text != "" {
+        .Some(dev_arm64_resolve_existing_dir(dev_text, "DEVELOPER_DIR")?)
+    } else {
+        dev_arm64_resolve_optional_dir(probe.sdk_env.select_link, "xcode-select link")?
+    }
+    let (cc_lookup, driver_kind) = resolve_cc_no_xcrun_kind(
+        probe.clang, probe.shim_dir, dev_raw, toolchains_raw,
+    )
+    let .Resolved(resolved_cc) = cc_lookup else {
+        fail blood.dev.BackendFault.Io("cannot resolve Darwin driver: ${probe.clang}")
+    }
+    let .Some(driver_digest) = tool_content(probe.cache_dir, resolved_cc, "clang") else {
+        fail blood.dev.BackendFault.Io("cannot hash Darwin driver: $resolved_cc")
+    }
+    let sdk_text = match sdkroot {
+        .Some(sdk) => sdk.clone()
+        .None => ""
+    }
+    let sdk_env = blood.drive_core.MacOsSdkEnv {
+        sdkroot: sdk_text,
+        dev_dir: dev_text,
+        ..probe.sdk_env.clone()
+    }
+    let resolved_sdk: Option<str> = match blood.drive_core.macos_host_sdk_path_with(sdk_env) {
+        .Some(found) => .Some(dev_arm64_resolve_existing_dir(found, "macOS SDK")?)
+        .None => {
+            if sdkroot is .Some(sdk) {
+                fail blood.dev.BackendFault.Io("cannot resolve SDKROOT: $sdk")
+            }
+            if std.os.macos() {
+                fail blood.dev.BackendFault.Io("cannot resolve active macOS SDK")
+            }
+            .None
+        }
+    }
+    let toolchains_clang: Option<(str, blood.Hash)> =
+        if toolchains is .Some && probe.toolchains_xcrun is .Some(xcrun_bin) {
+            .Some(dev_arm64_xcrun_tool(probe, xcrun_bin, .Clang)?)
+        } else {
+            .None
+        }
+    let compile_id = DevCompileIdentity {
+        base_toolchain: probe.base_toolchain.clone(),
+        resolved_cc: resolved_cc.clone(),
+        driver_kind,
+        driver_digest,
+        toolchains_clang,
+        resolved_developer_dir,
+        resolved_sdk,
+        env: move compile_env,
+    }
+    (compile_id, resolved_cc, toolchains)
+}
+
+/// Capture a [[DevToolchainPin]] for `probe` and a pre-captured environment snapshot `env`.
+/// `resolve_cc_no_xcrun_kind` consumes the snapshot's `DEVELOPER_DIR` and `TOOLCHAINS` (reading
+/// live `PATH` only for bare driver names), while `lp_hash_darwin_tools` reads live `PATH` and
+/// `DEVELOPER_DIR`; `macos_host_sdk_path_with` (when `probe.sdk_env.xcrun_mode` is `.Live` on
+/// macOS) and `dev_arm64_xcrun_tool` (when `TOOLCHAINS` is non-empty and `probe.toolchains_xcrun`
+/// is `.Some`) spawn `xcrun` inheriting the live process environment.
+priv fn dev_arm64_capture_toolchain_in(
+    probe: DevToolchainProbe,
+    move env: DevToolchainEnv,
+) -> DevToolchainPin needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    let compiler_path_raw = env.compile.compiler_path.clone()
+    let gcc_exec_prefix_raw = env.compile.gcc_exec_prefix.clone()
+    let (compile_id, resolved_cc, toolchains) = dev_arm64_probe_compile(probe, move env.compile)?
+    let ld_bytes = std.bytes.Bytes.new()
+    if !lp_hash_darwin_tools(probe.cache_dir, resolved_cc, "ld", mut ld_bytes) {
+        fail blood.dev.BackendFault.Io("cannot resolve or hash Darwin ld for $resolved_cc")
+    }
+    let toolchains_ld: Option<(str, blood.Hash)> =
+        if toolchains is .Some && probe.toolchains_xcrun is .Some(xcrun_bin) {
+            .Some(dev_arm64_xcrun_tool(probe, xcrun_bin, .Ld)?)
+        } else {
+            .None
+        }
+    let compiler_path_ld = dev_arm64_probe_compiler_path_ld(probe.cache_dir, compiler_path_raw)?
+    let gcc_exec_prefix_ld = dev_arm64_probe_gcc_prefix_ld(probe.cache_dir, gcc_exec_prefix_raw)?
+    let link_id = DevLinkIdentity {
+        ld_tools: std.bytes.Bytes.into_vec(move ld_bytes),
+        toolchains_ld,
+        compiler_path_ld,
+        gcc_exec_prefix_ld,
+        library_path: move env.library_path,
+    }
+    DevToolchainPin {
+        probe: probe.clone(),
+        compile_bytes: blood.codec.pack(compile_id),
+        link_bytes: blood.codec.pack(link_id),
+    }
+}
+
+/// Capture the live Darwin/arm64 provider toolchain pin for `clang` and `base_toolchain`.
+priv fn dev_arm64_capture_toolchain(
+    clang: str,
+    base_toolchain: str,
+) -> DevToolchainPin needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    let on_macos = std.os.macos()
+    let mode: blood.drive_core.XcrunProbe = if on_macos { .Live } else { .Disabled }
+    let probe = DevToolchainProbe {
+        cache_dir: emit_toolchain_cache_dir(),
+        clang: clang.clone(),
+        base_toolchain: base_toolchain.clone(),
+        sdk_env: blood.drive_core.MacOsSdkEnv.host("", "", mode),
+        shim_dir: if on_macos { .Some("/usr/bin") } else { .None },
+        toolchains_xcrun: if on_macos { .Some("/usr/bin/xcrun") } else { .None },
+    }
+    let env = dev_arm64_capture_env()
+    dev_arm64_capture_toolchain_in(probe, move env)?
+}

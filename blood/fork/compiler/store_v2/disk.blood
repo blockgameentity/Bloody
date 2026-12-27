@@ -1,0 +1,462 @@
+namespace blood.store_v2
+
+// Ported from the verified K2 kernel (`src/disk.blood` @ 7eec383).
+
+/// Default retry cap for bounded `DiskFault.Superseded` retries.
+pub const SUPERSEDED_RETRY_LIMIT: u64 = 8
+
+/// OS recovery and the in-memory crash judge share every index check.
+priv fn checked_index(raw: [u8], block: Block, start: u64) -> Vec<Locator> fails { DiskFault } {
+    let ix = block.index
+    if start > ix.at || raw.len() != ix.len { fail DiskFault.Corrupt }
+    if blood_core.blob_id(raw) != ix.address { fail DiskFault.Corrupt }
+    let rows = blood_core.unpacked<Vec<Locator>>(raw) ?? fail DiskFault.Corrupt
+    if rows.len() == 0 || rows.len() > BLOCK_WIDTH { fail DiskFault.Corrupt }
+    if rows[0].address.a != block.first || rows[rows.len() - 1].address.a != block.last { fail DiskFault.Corrupt }
+    let at = start
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if row.at != at || row.len > MAX_OBJECT || row.len > ix.at - at { fail DiskFault.Corrupt }
+        if i > 0 && !(digest_order(rows[i - 1].address, row.address) is .Less) { fail DiskFault.Corrupt }
+        at += row.len
+    }
+    if at != ix.at { fail DiskFault.Corrupt }
+    rows
+}
+
+priv fn disk_rows(fd: std.os.Fd, block: Block, start: u64, mut reads: Reads) -> Vec<Locator> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let ix = block.index
+    let raw = read_range(fd, ix.at, ix.len)?
+    reads.pages += 1
+    reads.index += 1
+    reads.bytes += raw.len()
+    checked_index(raw, block, start)?
+}
+
+priv fn read_object_into(fd: std.os.Fd, row: Locator, mut dst: Forest, mut reads: Reads) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let data = read_range(fd, row.at, row.len)?
+    reads.pages += 1
+    reads.objects += 1
+    reads.bytes += data.len()
+    dst.admit(row.address, move data) ?? fail DiskFault.Corrupt
+}
+
+priv fn find_row_in_block(fd: std.os.Fd, block: Block, start: u64, h: blood_core.ContentDigest, mut blocks: Map<blood_core.ContentDigest, Vec<Locator>>, mut reads: Reads) -> Option<Locator> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let key = block.index.address
+    if !blocks.contains(key) {
+        let rows = disk_rows(fd, block, start, mut reads)?
+        blocks.insert(key, move rows)
+    }
+    indexed_row(blocks, block.index, h)
+}
+
+priv fn find_row_in_leaf(fd: std.os.Fd, p: IndexPage, h: blood_core.ContentDigest, mut blocks: Map<blood_core.ContentDigest, Vec<Locator>>, mut reads: Reads) -> Option<Locator> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let block = Block { first: p.first.a, last: p.last.a, index: p.index }
+    if !blocks.contains(p.index.address) {
+        let rows = disk_rows(fd, block, p.start, mut reads)?
+        check_bounds(rows.view_of(), p)?
+        blocks.insert(p.index.address, move rows)
+    } else {
+        let .Some(rows) = blocks.get_view(p.index.address) else { fail DiskFault.Corrupt }
+        check_bounds(rows.view_of(), p)?
+    }
+    indexed_row(blocks, p.index, h)
+}
+
+/// A v4 segment sorts by the first word and may need a second leaf on
+/// ties. Search in place so a hit never builds a list of older candidates.
+priv fn probe_segment_into(seg: Segment, fd: std.os.Fd, h: blood_core.ContentDigest, mut blocks: Map<blood_core.ContentDigest, Vec<Locator>>, mut dst: Forest, mut reads: Reads) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let low = 0u64
+    let high = seg.directory.len()
+    while low < high {
+        let i = low + (high - low) / 2
+        if seg.directory[i].last < h.a { low = i + 1 } else { high = i }
+    }
+    while low < seg.directory.len() {
+        let block = seg.directory[low]
+        if block.first > h.a { break }
+        let start = if low > 0 {
+            let prev = seg.directory[low - 1].index
+            prev.at + prev.len
+        } else { seg.start }
+        if find_row_in_block(fd, block, start, h, mut blocks, mut reads)? is .Some(row) {
+            read_object_into(fd, row, mut dst, mut reads)?
+            return true
+        }
+        low += 1
+    }
+    false
+}
+
+@derive(Copy)
+priv enum ObjectLookupTier {
+    Frame { index: u64 }
+    Base
+}
+
+/// Canonical immutable-object lookup order: newest frame first, then the disjoint compacted base,
+/// then older overlapping frames in reverse order. Shared by [[load_objects_page_into]] and
+/// [[Session.admit_batch]] with zero allocation.
+@inline
+priv fn object_lookup_tier(frame_count: u64, has_base: bool, step: u64) -> Option<ObjectLookupTier> {
+    if step == 0 && frame_count > 0 { return .Some(.Frame { index: frame_count - 1 }) }
+    let after_top = if frame_count > 0 { step - 1 } else { step }
+    if has_base && after_top == 0 { return .Some(.Base) }
+    let older = if has_base { after_top - 1 } else { after_top }
+    if frame_count > 1 && older < frame_count - 1 {
+        .Some(.Frame { index: frame_count - 2 - older })
+    } else { .None }
+}
+
+/// Search `frames` (newest edit first, then the disjoint compacted `base`, then
+/// older overlapping segments) for `h` and admit it into `dst`, storing newly
+/// decoded index blocks in `blocks`.
+priv fn load_objects_page_into(frames: [Segment], base: Option<Base>, fd: std.os.Fd, h: blood_core.ContentDigest, mut blocks: Map<blood_core.ContentDigest, Vec<Locator>>, mut directory: Directory, mut dst: Forest, mut reads: Reads) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let step = 0u64
+    while object_lookup_tier(frames.len(), base is .Some(_), step) is .Some(tier) {
+        step += 1u64
+        match tier {
+            .Frame { index } => if probe_segment_into(frames[index], fd, h, mut blocks, mut dst, mut reads)? { return true }
+            .Base => if base is .Some(b) {
+                if locate_leaf(mut directory, fd, b.objects, h, mut reads)? is .Some(p) {
+                    if find_row_in_leaf(fd, p, h, mut blocks, mut reads)? is .Some(row) {
+                        read_object_into(fd, row, mut dst, mut reads)?
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn check_bounds(rows: [Locator], p: IndexPage) fails { DiskFault } {
+    if rows.len() == 0 { fail DiskFault.Corrupt }
+    if rows[0].address != p.first || rows[rows.len() - 1].address != p.last { fail DiskFault.Corrupt }
+}
+
+priv fn indexed_row_in(rows: [Locator], h: blood_core.ContentDigest) -> Option<Locator> {
+    let lo = 0u64
+    let hi = rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match digest_order(rows[mid].address, h) {
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+            .Equal => return .Some(rows[mid])
+        }
+    }
+    .None
+}
+
+priv fn indexed_row(blocks: Map<blood_core.ContentDigest, Vec<Locator>>, index: Locator, h: blood_core.ContentDigest) -> Option<Locator> {
+    if blocks.get_view(index.address) is .Some(rows) {
+        return indexed_row_in(rows.view_of(), h)
+    }
+    .None
+}
+
+pub fn Session.load_page(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, h: blood_core.ContentDigest) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if h.is_zero() || s.store.pages.has(h) { return }
+    if load_objects_page_into(s.frames.view_of(), s.base, fd, h, mut s.blocks, mut s.directory, mut s.store.pages, mut s.reads)? { return }
+    let backing_corrupt = try {
+        s.load_backing_page(mut bfd, h)?
+        false
+    } catch {
+        DiskFault.Corrupt => true
+        DiskFault.Unavailable => {
+            require_incarnation(s.dir, s.anchor.format)?
+            fail DiskFault.Unavailable
+        }
+        _ => ?
+    }
+    if backing_corrupt || !s.store.pages.has(h) {
+        corrupt_or_superseded(s.dir, s.anchor.format)?
+    }
+}
+
+pub fn Session.roots(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let head = s.current()
+    s.load_page(fd, mut bfd, head.image.definitions)?
+    s.load_page(fd, mut bfd, head.image.bindings)?
+    s.load_page(fd, mut bfd, head.image.assets)?
+    s.load_page(fd, mut bfd, head.indexes)?
+    let ix = s.store.pages.indexes(head) ?? fail DiskFault.Corrupt
+    s.load_page(fd, mut bfd, ix.names)?
+    s.load_page(fd, mut bfd, ix.candidates)?
+    s.load_page(fd, mut bfd, ix.references)?
+    s.load_page(fd, mut bfd, ix.retired)?
+    s.load_page(fd, mut bfd, ix.asset_paths)?
+    s.load_page(fd, mut bfd, ix.members)?
+}
+
+/// A scrub needs every byte. Read an adjacent run together and drop its
+/// locators immediately; admit into `pages` while verifying every digest.
+priv fn scrub_block_into(mut pages: Forest, fd: std.os.Fd, block: Block, start: u64, page: Option<IndexPage>, mut reads: Reads) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let rows = disk_rows(fd, block, start, mut reads)?
+    if page is .Some(p) { check_bounds(rows.view_of(), p)? }
+    let size = block.index.at - start
+    if size > MAX_OBJECT {
+        for row in rows {
+            let data = read_range(fd, row.at, row.len)?
+            reads.pages += 1
+            reads.objects += 1
+            reads.bytes += data.len()
+            pages.admit(row.address, move data) ?? fail DiskFault.Corrupt
+        }
+        return
+    }
+    let data = read_range(fd, start, size)?
+    reads.pages += 1
+    reads.bytes += size
+    for row in rows {
+        let offset = row.at - start
+        let bytes = data.view_of()[offset..offset + row.len].to_vec()
+        pages.admit(row.address, move bytes) ?? fail DiskFault.Corrupt
+        reads.objects += 1
+    }
+}
+
+/// Full audit / projection is deliberately separate from root admission.
+/// Populate a fresh forest strictly from the anchored files and current
+/// `$dir/backing` pin, check every object (including older revisions), and
+/// decode every tree every durable revision names: its image and all six index
+/// trees. Warm resident pages and uncommitted revisions neither satisfy nor
+/// get scrubbed by this check, and staged uncommitted objects are preserved on
+/// success. A page two revisions share is walked once.
+pub fn Session.audit(mut s: Session) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    audit_session(mut s, .Unlocked)?
+}
+
+@derive(Copy, Eq)
+priv enum AuditLock {
+    Unlocked
+    SharedHeld
+}
+
+priv fn audit_session(
+    mut s: Session,
+    lock_state: AuditLock,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let durable_gen = s.anchor.fence.generation.value != 0
+    errdefer {
+        if durable_gen { reset_backing_state(mut s) }
+    }
+    let fd = read_part(s.dir, s.anchor.format, "objects")?
+    defer std.sys.close_quiet(move fd)
+    admit_history_with(mut s, fd)?
+    if s.history_len > s.store.versions.len() || s.history_len != s.durable_count { fail DiskFault.Corrupt }
+    if std.sys.Fs.size(fd)? < s.anchor.extent { fail DiskFault.Corrupt }
+    s.blocks.clear()
+    s.directory.pages.clear()
+    let fresh = Forest.new()
+    // Admit anchored local blocks before attaching backing so `Forest.admit`
+    // keeps genuine local copies (such as `pack_overlay`'s shared directory roots)
+    // in `fresh.objects` for compaction instead of discarding them.
+    let leaves: Vec<IndexPage> = if s.base is .Some(b) { all_leaves(fd, b.objects, mut s.reads)? } else { [] }
+    let count = leaves.len()
+    for i in 0..s.frames.len() { count += s.frames[i].directory.len() }
+    if count > 0 && count <= std.u64.MAX / BLOCK_WIDTH {
+        fresh.objects.reserve(scratch_capacity(count * BLOCK_WIDTH))
+    }
+    let cursor = 0u64
+    for p in move leaves {
+        if p.start != cursor { fail DiskFault.Corrupt }
+        let block = Block { first: p.first.a, last: p.last.a, index: p.index }
+        let next_cursor = p.index.at + p.index.len
+        scrub_block_into(mut fresh, fd, block, cursor, .Some(move p), mut s.reads)?
+        cursor = next_cursor
+    }
+    for i in 0..s.frames.len() {
+        let start = s.frames[i].start
+        for j in 0..s.frames[i].directory.len() {
+            let b = s.frames[i].directory[j]
+            scrub_block_into(mut fresh, fd, b, start, .None, mut s.reads)?
+            start = b.index.at + b.index.len
+        }
+    }
+    if durable_gen {
+        let pack_corrupt = false
+        let pack: Option<(Vec<u8>, Map<blood_core.ContentDigest, (u64, u64)>)> = try {
+            read_backing_pack(s.dir, s.std_backing_dir)?
+        } catch {
+            DiskFault.Corrupt => {
+                pack_corrupt = true
+                .None
+            }
+            DiskFault.Unavailable => {
+                if lock_state is .Unlocked { require_incarnation(s.dir, s.anchor.format)? }
+                fail DiskFault.Unavailable
+            }
+            _ => ?
+        }
+        if pack_corrupt {
+            if lock_state is .Unlocked { corrupt_or_superseded(s.dir, s.anchor.format)? }
+            fail DiskFault.Corrupt
+        }
+        if move pack is .Some((bytes, index)) {
+            if lock_state is .Unlocked { require_incarnation(s.dir, s.anchor.format)? }
+            fresh.attach(move bytes, move index)
+        }
+    }
+    // Verify a lazy genesis prefix before moving `pending` so a corrupt pack fails cleanly.
+    let audited_std_raw: Option<Vec<u8>> = if !durable_gen && has_lazy_std_prefix(s.store.pages) {
+        match s.store.pages.std_prefix {
+            .Some(g) => .Some(read_verified_std_pack(g)?)
+            .None => .None
+        }
+    } else { .None }
+    let seen: Set<ScrubKey> = []
+    for at in s.store.history()[0..s.history_len] {
+        let scrub_missing = try {
+            scrub_snapshot(fresh, at, mut seen)?
+            false
+        } catch {
+            Demand { damaged: true, .. } => fail DiskFault.Corrupt
+            Demand { damaged: false, .. } => true
+        }
+        if scrub_missing {
+            if lock_state is .Unlocked { corrupt_or_superseded(s.dir, s.anchor.format)? }
+            fail DiskFault.Corrupt
+        }
+    }
+    // Deduplicate pending objects only against durable local `fresh.objects`,
+    // never against backing, so a backing-only staged blob cannot be dropped
+    // before `publish` if a replacement backing pack omits that unreferenced page.
+    for h in s.store.pages.pending.view_of() {
+        if !fresh.objects.contains(h) && !s.store.pages.objects.contains(h) { fail DiskFault.Corrupt }
+    }
+    let pending = std.mem.take(mut s.store.pages.pending)
+    let kept_prefix = 0u64
+    for i in 0..pending.len() {
+        let h = pending[i]
+        if !fresh.objects.contains(h) {
+            let raw = s.store.pages.objects.remove(h) ?? fail DiskFault.Corrupt
+            fresh.pending.push(h)
+            fresh.objects.insert(h, move raw)
+            if i < s.prefix { kept_prefix += 1 }
+        }
+    }
+    if !durable_gen {
+        fresh.std_prefix = std.mem.replace<Option<StdIndex>>(mut s.store.pages.std_prefix, Option<StdIndex>.None)
+        fresh.std_raw = match move audited_std_raw {
+            .Some(raw) => .Resident(move raw)
+            .None => std.mem.replace(mut s.store.pages.std_raw, .Lazy)
+        }
+        fresh.table = std.mem.take(mut s.store.pages.table)
+        fresh.table_at = std.mem.replace<Option<(u64, blood_core.SnapshotId)>>(mut s.store.pages.table_at, Option<(u64, blood_core.SnapshotId)>.None)
+    }
+    fresh.resident_gen = s.store.pages.resident_gen + 1
+    s.prefix = kept_prefix
+    s.store.pages = move fresh
+    if durable_gen {
+        s.backing_index = .None
+        s.std_backing_index = .None
+        s.verified_backing_at = .None
+    }
+}
+
+/// The reducer is local to recovery. A caller can open a new store, but
+/// cannot apply a WAL frame to any existing Store or Session.
+pub fn replay(mut store: Store, frame: Frame, prior: Option<Anchor>, raw: [u8], end: u64) -> Anchor fails { DiskFault } {
+    validate_frame(frame, prior, store)?
+    for s in frame.added {
+        let id = s.id()
+        if store.versions.contains(id) || !reachable(store, s.parents) { fail DiskFault.Corrupt }
+        store.versions.insert(id, s)
+    }
+    let head = store.versions.get(frame.fence.head) ?? fail DiskFault.Corrupt
+    store_set_tip(mut store, head, frame.fence.head)
+    seal_replay(mut store, frame, prior, raw, end)?
+}
+
+priv fn seal_replay(
+    mut store: Store, frame: Frame, prior: Option<Anchor>, raw: [u8], end: u64,
+) -> Anchor fails { DiskFault } {
+    store.writer = frame.writer
+    store.scope = frame.fence.scope
+    store.serial = frame.fence.generation.value
+    store_set_issued(mut store, frame.issued)
+    if store.fence() != frame.fence { fail DiskFault.Corrupt }
+    Anchor { format: layout(prior), serial: frame.serial, fence: frame.fence, journal: end, extent: frame.end, checksum: wal_address(raw) }
+}
+
+priv fn read_frame(wal: std.os.Fd, at: u64, end: u64, mut reads: Reads) -> Vec<u8> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if at > end || end - at < 40 { fail DiskFault.Corrupt }
+    let prefix = read_range(wal, at, 8)?
+    let size = std.bytes.load_u64_le(prefix, 0)
+    if size > MAX_FRAME || size > end - at - 40 { fail DiskFault.Corrupt }
+    reads.pages += 2
+    reads.bytes += 48 + size
+    read_range(wal, at, size + 40)?
+}
+
+/// Read a short anchored journal in one logical range. A large batch or
+/// legacy journal still streams one bounded frame at a time. Never read
+/// through HEAD's extent, even when its successor is already on disk.
+priv fn read_records(
+    wal: std.os.Fd, at: u64, end: u64, mut reads: Reads,
+) -> Vec<u8> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if at >= end { fail DiskFault.Corrupt }
+    if end - at > 262_144 { return read_frame(wal, at, end, mut reads)? }
+    let raw = read_range(wal, at, end - at)?
+    reads.pages += 1
+    reads.bytes += raw.len()
+    raw
+}
+
+/// Recover the store tip at `dir`. `backing` supplies the running toolchain's immutable
+/// `backing.pack` / `genesis.k2` directory and verification mode when `dir` holds a digest-only
+/// `backing.seal` (never resolved from `dir` itself). Under `BackingVerify.Audit`, a published
+/// `backing.seal` store is audited in full while holding the shared `$dir/owner` lock.
+pub fn recover_tip(
+    dir: str,
+    backing: StdBacking = blood.store_v2.StdBacking.empty(),
+) -> Session needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    open_session(dir, true, backing)?
+}
+
+priv fn open_session(
+    dir: str,
+    thin: bool,
+    backing: StdBacking = blood.store_v2.StdBacking.empty(),
+) -> Session needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let lock = lock_owner(dir, .Shared, .None)?
+    defer std.sys.close_quiet(move lock)
+    let ledger = std.bytes.Bytes.new()
+    let session = session_at(dir, disk_anchor(dir)?, thin, backing.dir, mut ledger)?
+    if backing.verify is .Audit && session.anchor.fence.generation.value != 0 {
+        let is_sealed = match open_backing_pin(dir)? {
+            .Absent => false
+            .Local(fd, _) => { std.sys.close_quiet(move fd); false }
+            .Sealed(_) => true
+        }
+        if is_sealed { audit_session(mut session, .SharedHeld)? }
+    }
+    session
+}
+
+priv fn session_at(
+    dir: str,
+    anchor: Anchor,
+    thin: bool,
+    std_backing_dir: Option<str>,
+    mut ledger: std.bytes.Bytes,
+) -> Session needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let fd = read_part(dir, anchor.format, "objects")?
+    defer std.sys.close_quiet(move fd)
+    let reads = Reads { pages: 1, bytes: head_bytes(anchor).len() }
+    let inv = inventory(dir, anchor, fd, thin, mut ledger, mut reads)?
+    let history_len = inv.store.versions.len()
+    let sparse = thin && (inv.count > history_len || inv.base is .Some(_))
+    let session = Session {
+        dir: dir.clone(), store: move inv.store, anchor, history_len,
+        base: move inv.base, directory: Directory { pages: [] }, frames: move inv.frames,
+        durable_count: inv.count, std_backing_dir: normalize_std_backing_dir(std_backing_dir),
+        sparse, latest: inv.latest, blocks: [], reads
+    }
+    let bfd: Option<std.os.Fd> = .None
+    defer close_backing_fd(move bfd)
+    session.roots(fd, mut bfd)?
+    session
+}

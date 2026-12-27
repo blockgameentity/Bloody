@@ -1,0 +1,333 @@
+/// Argv-safe command builder (`std.sys.ShBuilder`) implementing the Tier 1 tagged-string
+/// protocol (`begin` / `lit` / `val` / `finish`) and returning [[std.sys.Command]] directly.
+///
+/// Static literal chunks (`lit`) are split on ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`)
+/// with `'...'` and `"..."` quoting (`\"` and `\\` inside `"..."` only). Interpolated values
+/// (`val`) append verbatim bytes into the active argument with zero word-splitting, globbing,
+/// tilde expansion, quote-breakout, or shell invocation (`raw_win_args` stays `.None`, so
+/// Windows applies MSVCRT quoting via [[std.sys.win_command_line_for]]).
+///
+/// `lit` and `val` are infallible and latch the first [[std.sys.ShError]]; subsequent calls
+/// become no-ops and `finish` surfaces the latched error (or any end-of-input error).
+///
+/// Caveats:
+/// - Leading `-` is preserved so flags can be interpolated; pass `--` before untrusted
+///   positional arguments.
+/// - On Windows, `CreateProcessW` implicitly routes `.bat`/`.cmd` executables through `cmd.exe`
+///   even when `raw_win_args` is `.None`.
+/// - [[std.sys.Command]] carries UTF-8 `str`; non-UTF-8 paths belong in [[std.sys.RawCommand]].
+namespace std
+
+/// Validation failure surfaced by [[std.sys.ShBuilder.finish]].
+@derive(Copy, Eq, Show)
+pub enum std.sys.ShError {
+    /// No non-empty program token was produced (e.g. empty input, whitespace, or `""`).
+    EmptyCommand,
+    /// A single- or double-quoted span opened at byte offset `at` (in concatenated `lit` bytes)
+    /// was never closed before `finish`.
+    UnclosedQuote { at: u64 },
+    /// An unquoted `\`, an escape other than `\"` or `\\` inside `"..."`, or a trailing `\`
+    /// immediately before a hole or `finish`, at byte offset `at` in concatenated `lit` bytes.
+    UnsupportedEscape { at: u64 },
+    /// An unquoted shell metacharacter (`|`, `&`, `;`, `<`, `>`, `` ` ``, `(`, `)`) appeared in
+    /// a `lit` chunk at byte offset `at`. Quote the character to pass it literally.
+    ShellMetachar { at: u64, byte: u8 },
+    /// A NUL byte (`'\0'`) appeared in `lit` or `val` while building argv slot `arg`
+    /// (`0` is `program`, `1 + i` is `args[i]`).
+    EmbeddedNul { arg: u64 },
+}
+
+@derive(Copy, Eq)
+priv enum ShMode {
+    Between,
+    Unquoted,
+    SingleQuoted,
+    DoubleQuoted,
+}
+
+/// Maximum upfront `args` capacity honored by [[std.sys.ShBuilder.begin]] so huge caller hints
+/// (such as `std.u64.MAX`) cannot trap or OOM; larger commands still grow normally.
+priv const SH_MAX_HINT_ARGS: u64 = 4_096
+
+/// Incremental argv-safe builder producing a [[std.sys.Command]] without invoking a shell.
+///
+/// Empty interpolated values keep their argument slot as `""` so argument arity never shifts.
+/// Consume with [[std.sys.ShBuilder.finish]] to move `program` and `args` without cloning.
+pub struct std.sys.ShBuilder {
+    priv has_program: bool,
+    priv program: str,
+    priv args: Vec<str>,
+    priv cur: str,
+    priv in_token: bool,
+    priv mode: ShMode,
+    priv esc_next: bool,
+    priv lit_pos: u64,
+    priv quote_at: u64,
+    priv err: Option<std.sys.ShError>,
+}
+
+/// Appends `Self` verbatim into the active argument of [[std.sys.ShBuilder]].
+pub trait std.sys.ToShArg {
+    fn write_sh_arg(v: Self, mut b: std.sys.ShBuilder)
+}
+
+/// Starts building a [[std.sys.Command]] for `holes` interpolated values and `static_bytes`
+/// bytes of static literal text. Upfront `args` capacity is clamped to 4,096 slots and skipped
+/// when both hints are zero.
+/// Marked `@interpolator` so callers can write tagged strings directly (for example
+/// `std.sys.ShBuilder"git status"?` or `try std.sys.ShBuilder"echo $arg"`).
+@interpolator
+pub fn std.sys.ShBuilder.begin(holes: u64, static_bytes: u64) -> std.sys.ShBuilder {
+    let args: Vec<str> = if holes == 0 && static_bytes == 0 {
+        []
+    } else {
+        let wanted: u64 = std.u64.saturating_add(holes, 4)
+        let cap: u64 = if wanted > SH_MAX_HINT_ARGS { SH_MAX_HINT_ARGS } else { wanted }
+        Vec.with_capacity<str>(cap)
+    }
+    std.sys.ShBuilder {
+        has_program: false,
+        program: "",
+        args,
+        cur: "",
+        in_token: false,
+        mode: .Between,
+        esc_next: false,
+        lit_pos: 0,
+        quote_at: 0,
+        err: .None,
+    }
+}
+
+priv fn sh_is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+priv fn sh_is_meta(c: u8) -> bool {
+    c == '|' || c == '&' || c == ';' || c == '<' || c == '>' || c == '`' || c == '(' || c == ')'
+}
+
+priv fn std.sys.ShBuilder.arg_index(b: std.sys.ShBuilder) -> u64 {
+    if !b.has_program { 0 } else { 1 + b.args.len() }
+}
+
+priv fn std.sys.ShBuilder.flush_token(mut b: std.sys.ShBuilder) {
+    if !b.in_token { return }
+    let tok: str = std.mem.replace(mut b.cur, "")
+    if !b.has_program {
+        b.program = tok
+        b.has_program = true
+    } else {
+        b.args.push(tok)
+    }
+    b.in_token = false
+}
+
+@inline
+priv fn std.sys.ShBuilder.prepare_val(mut b: std.sys.ShBuilder) -> bool {
+    if b.err is .Some(_) { return false }
+    if b.esc_next {
+        b.err = .Some(std.sys.ShError.UnsupportedEscape { at: b.lit_pos })
+        return false
+    }
+    if b.mode is .Between { b.mode = .Unquoted }
+    b.in_token = true
+    true
+}
+
+@inline
+priv fn std.sys.ShBuilder.push_u64_arg(mut b: std.sys.ShBuilder, v: u64) {
+    if !b.prepare_val() { return }
+    b.cur.push_u64(v)
+}
+
+@inline
+priv fn std.sys.ShBuilder.push_i64_arg(mut b: std.sys.ShBuilder, v: i64) {
+    if !b.prepare_val() { return }
+    b.cur.push_i64(v)
+}
+
+/// Scans and appends one static literal chunk `s` (including empty chunks emitted between
+/// adjacent holes). Splits on unquoted ASCII whitespace, honors `'...'` and `"..."` quoting,
+/// and latches the first error on NUL bytes, unquoted metacharacters, or unsupported escapes.
+pub fn std.sys.ShBuilder.lit(mut b: std.sys.ShBuilder, s: str) {
+    if b.err is .Some(_) || s.len() == 0 { return }
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let run_start: u64 = 0
+    for i in 0..n {
+        let c: u8 = bs[i]
+        let pos: u64 = b.lit_pos + i
+        if c == '\0' {
+            b.err = .Some(std.sys.ShError.EmbeddedNul { arg: b.arg_index() })
+            return
+        }
+        if b.esc_next {
+            if c != '"' && c != '\\' {
+                b.err = .Some(std.sys.ShError.UnsupportedEscape { at: pos })
+                return
+            }
+            b.esc_next = false
+            continue
+        }
+        match b.mode {
+            .Between => {
+                if sh_is_ws(c) {
+                    run_start = i + 1
+                } else if c == '\'' {
+                    b.mode = .SingleQuoted
+                    b.in_token = true
+                    b.quote_at = pos
+                    run_start = i + 1
+                } else if c == '"' {
+                    b.mode = .DoubleQuoted
+                    b.in_token = true
+                    b.quote_at = pos
+                    run_start = i + 1
+                } else if c == '\\' {
+                    b.err = .Some(std.sys.ShError.UnsupportedEscape { at: pos })
+                    return
+                } else if sh_is_meta(c) {
+                    b.err = .Some(std.sys.ShError.ShellMetachar { at: pos, byte: c })
+                    return
+                } else {
+                    b.mode = .Unquoted
+                    b.in_token = true
+                }
+            },
+            .Unquoted => {
+                if sh_is_ws(c) {
+                    if i > run_start { b.cur.push(s[run_start..i]) }
+                    b.flush_token()
+                    b.mode = .Between
+                    run_start = i + 1
+                } else if c == '\'' {
+                    if i > run_start { b.cur.push(s[run_start..i]) }
+                    b.mode = .SingleQuoted
+                    b.quote_at = pos
+                    run_start = i + 1
+                } else if c == '"' {
+                    if i > run_start { b.cur.push(s[run_start..i]) }
+                    b.mode = .DoubleQuoted
+                    b.quote_at = pos
+                    run_start = i + 1
+                } else if c == '\\' {
+                    b.err = .Some(std.sys.ShError.UnsupportedEscape { at: pos })
+                    return
+                } else if sh_is_meta(c) {
+                    b.err = .Some(std.sys.ShError.ShellMetachar { at: pos, byte: c })
+                    return
+                }
+            },
+            .SingleQuoted => {
+                if c == '\'' {
+                    if i > run_start { b.cur.push(s[run_start..i]) }
+                    b.mode = .Unquoted
+                    run_start = i + 1
+                }
+            },
+            .DoubleQuoted => {
+                if c == '"' {
+                    if i > run_start { b.cur.push(s[run_start..i]) }
+                    b.mode = .Unquoted
+                    run_start = i + 1
+                } else if c == '\\' {
+                    if i > run_start { b.cur.push(s[run_start..i]) }
+                    b.esc_next = true
+                    run_start = i + 1
+                }
+            },
+        }
+    }
+    if run_start < n { b.cur.push(s[run_start..n]) }
+    b.lit_pos += n
+}
+
+/// Appends `s` verbatim into the active argument without splitting or escape processing.
+/// Latches [[std.sys.ShError.EmbeddedNul]] if `s` contains `'\0'`, or
+/// [[std.sys.ShError.UnsupportedEscape]] if the preceding `lit` ended with an open `\` inside
+/// double quotes.
+pub fn std.sys.ShBuilder.push_str_arg(mut b: std.sys.ShBuilder, s: str) {
+    if !b.prepare_val() { return }
+    if std.text.find_byte_in(s, 0, s.len(), 0u8) < s.len() {
+        b.err = .Some(std.sys.ShError.EmbeddedNul { arg: b.arg_index() })
+        return
+    }
+    b.cur.push(s)
+}
+
+/// Appends one interpolated value `v` verbatim into the active argument via [[std.sys.ToShArg]].
+@inline
+pub fn std.sys.ShBuilder.val<T: std.sys.ToShArg>(mut b: std.sys.ShBuilder, v: T) {
+    if !b.prepare_val() { return }
+    std.sys.ToShArg.write_sh_arg(v, mut b)
+}
+
+/// Consumes `b` and returns a [[std.sys.Command]] with `stdout` and `stderr` set to
+/// [[std.sys.Stream.Capture]] and `raw_win_args` set to `.None`, moving `program` and `args`
+/// without cloning.
+pub fn std.sys.ShBuilder.finish(move b: std.sys.ShBuilder) -> std.sys.Command fails { std.sys.ShError } {
+    let st: std.sys.ShBuilder = move b
+    if st.err is .Some(err) { fail err }
+    if st.esc_next { fail std.sys.ShError.UnsupportedEscape { at: st.lit_pos } }
+    if st.mode is .SingleQuoted | .DoubleQuoted {
+        fail std.sys.ShError.UnclosedQuote { at: st.quote_at }
+    }
+    st.flush_token()
+    if !st.has_program || st.program.len() == 0 {
+        fail std.sys.ShError.EmptyCommand
+    }
+    let std.sys.ShBuilder { program, args, .. } = move st
+    std.sys.Command {
+        program,
+        args,
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+        raw_win_args: .None,
+    }
+}
+
+impl std.sys.ToShArg for str {
+    @inline fn write_sh_arg(v: str, mut b: std.sys.ShBuilder) { b.push_str_arg(v) }
+}
+
+impl std.sys.ToShArg for bool {
+    @inline fn write_sh_arg(v: bool, mut b: std.sys.ShBuilder) {
+        b.push_str_arg(if v { "true" } else { "false" })
+    }
+}
+
+impl std.sys.ToShArg for u8 {
+    @inline fn write_sh_arg(v: u8, mut b: std.sys.ShBuilder) { b.push_u64_arg(v.to_u64()) }
+}
+
+impl std.sys.ToShArg for u16 {
+    @inline fn write_sh_arg(v: u16, mut b: std.sys.ShBuilder) { b.push_u64_arg(v.to_u64()) }
+}
+
+impl std.sys.ToShArg for u32 {
+    @inline fn write_sh_arg(v: u32, mut b: std.sys.ShBuilder) { b.push_u64_arg(v.to_u64()) }
+}
+
+impl std.sys.ToShArg for u64 {
+    @inline fn write_sh_arg(v: u64, mut b: std.sys.ShBuilder) { b.push_u64_arg(v) }
+}
+
+impl std.sys.ToShArg for i8 {
+    @inline fn write_sh_arg(v: i8, mut b: std.sys.ShBuilder) { b.push_i64_arg(v.to_i64()) }
+}
+
+impl std.sys.ToShArg for i16 {
+    @inline fn write_sh_arg(v: i16, mut b: std.sys.ShBuilder) { b.push_i64_arg(v.to_i64()) }
+}
+
+impl std.sys.ToShArg for i32 {
+    @inline fn write_sh_arg(v: i32, mut b: std.sys.ShBuilder) { b.push_i64_arg(v.to_i64()) }
+}
+
+impl std.sys.ToShArg for i64 {
+    @inline fn write_sh_arg(v: i64, mut b: std.sys.ShBuilder) { b.push_i64_arg(v) }
+}

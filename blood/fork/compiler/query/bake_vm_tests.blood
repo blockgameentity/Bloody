@@ -1,0 +1,143 @@
+/// Shared differential probe and regression tests verifying `bake_vm` and `bake_narrow` return
+/// post-link VM `Trap`, `Gap`, and purity refusals without widening into runtime roots, while still
+/// widening on link refusals and matching `FullBakeStage` whenever omitted runtime roots link.
+namespace blood.query
+
+@derive(Copy)
+priv enum BakeProbePkg { App, Std }
+
+@derive(Copy)
+priv enum BakeProbeRuntime { Whole, PartialNoStr, PartialWithStr }
+
+@derive(Copy)
+priv enum BakeProbeStage { Shipped, Full }
+
+priv struct BakeProbeResult {
+    priv answer: Vec<u8>
+    priv ready: bool
+    priv hit_fake: bool
+    priv hit_str_rt: bool
+    priv bake_passes: u64
+}
+
+priv fn run_bake_probe(
+    pkg: BakeProbePkg,
+    body: str,
+    rt_mode: BakeProbeRuntime,
+    stage: BakeProbeStage,
+) -> BakeProbeResult fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault, NotFound } {
+    let all_caps = blood.Cap.Unsafe.bit() | blood.Cap.Clock.bit()
+    let std_meta = blood.PkgMeta {
+        id: blood.PackageId.of_root("std"), trust: .Std, allow_ffi: false,
+        is_root: true, is_external: false, caps: all_caps, test_caps: all_caps, root: "std", entry: "",
+    }
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let owner = match pkg {
+                .Std => {
+                    let o = blood.store_v2.recover_tip("/store")?
+                    let pkg_names = Map.new<blood.PackageId, str>()
+                    pkg_names.insert(std_meta.id, "std")
+                    let delta = blood.ingest.IngestDelta {
+                        pkgs: [std_meta.clone()],
+                        ops: [.Upsert { unit: blood.ingest.SourceUnit { path: "std/bake_probe.blood", batch: "std", text: "namespace std\n$body" } }],
+                    }
+                    let registry: Vec<blood.drive.V2Decl> = []
+                    let sites = blood.drive.ImportSites {}
+                    let edits = blood.drive.import_query_edits(mut o, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, pkg_names, mut registry, mut sites)?
+                    let _ = ingest_k2(mut o, move edits)?
+                    o
+                }
+                .App => real_owner(body)?
+            }
+            let ids = Map.new<str, blood_core.DefId>()
+            for e in owner.admit_catalog()? { ids.insert(e.name.label.clone(), e.id) }
+            let id = ids.get_cloned("C") ?? fail NotFound {}
+            let fake = ids.get_cloned("fake") ?? fail NotFound {}
+            let str_rt = ids.get_cloned("str_rt")
+            let whole = direct_bake_runtime(fake)
+            let rt: Vec<RuntimeRoot> = match rt_mode {
+                .Whole => whole
+                .PartialNoStr => bake_runtime_for(whole, ~blood.link.rt_str_flush_bits())
+                .PartialWithStr => {
+                    let srt = str_rt ?? fail NotFound {}
+                    let str_bits = blood.link.rt_str_flush_bits()
+                    let kept = bake_runtime_for(whole, ~blood.link.rt_need_bit(.Args))
+                    let out: Vec<RuntimeRoot> = Vec.with_capacity(kept.len())
+                    for root in kept {
+                        let target_id = if bake_root_wanted(root, str_bits) { srt } else { fake }
+                        out.push(RuntimeRoot { name: root.name.clone(), id: target_id })
+                    }
+                    out
+                }
+            }
+            let req = image_request(id, .Bake)
+            req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "aarch64-apple-darwin", dev_image: true, runtime: rt }))
+            if pkg is .Std { req.parameters.insert(pkg_meta_key("std"), blood_core.packed(std_meta)) }
+            let ev = match stage {
+                .Full => run_query(move owner, FullBakeStage {}, req, .WhenClean)?
+                .Shipped => run_query(move owner, QueryStage<WaveRecorder> {}, req, .WhenClean)?
+            }
+            let bake_passes = ev.result.stats.passes[phase_code(.Bake)]
+            let hit_fake = false
+            let hit_str_rt = false
+            let ready = false
+            let answer: Vec<u8> = []
+            for entry in ev.result.answers {
+                if entry.product == member_product(fake, .Instance) { hit_fake = true }
+                if str_rt is .Some(srt) && entry.product == member_product(srt, .Instance) { hit_str_rt = true }
+                if entry.product == member_product(id, .Bake) {
+                    ready = entry.outputs[0].answer is .Ready(_)
+                    answer = blood_core.packed(entry.outputs[0].answer)
+                }
+            }
+            assert answer.len() != 0
+            BakeProbeResult { answer, ready, hit_fake, hit_str_rt, bake_passes }
+        }
+    }
+}
+
+test "bake_vm returns post-link Trap and Gap without widening into runtime roots" {
+    let rt_chain = "fn rt3() -> u64 { 0 }\nfn rt2() -> u64 { rt3() }\nfn rt1() -> u64 { rt2() }\npub fn fake() -> u64 { rt1() }\n"
+    let loop_trap = "fn spin() -> u64 { let i: u64 = 0\n loop { i = i + 1\n if i == 0 { return 0 } } }\n@budget(max_steps: 200)\npub const C: u64 = spin()\n$rt_chain"
+    let div_trap = "fn boom(d: u64) -> u64 { 10 / d }\npub const C: u64 = boom(0)\n$rt_chain"
+    let str_trap = "fn boom_str(d: u64) -> str { let _ = 10 / d\n \"hi\" }\npub const C: str = boom_str(0)\n$rt_chain"
+    let cycle_gap = "pub const C: u64 = D\npub const D: u64 = C\n$rt_chain"
+    let nondet_gap = "priv fn cpu_has(mask: u16) -> bool = @intrinsic(\"cpu_has\")\nfn probe() -> bool { cpu_has(1u16) }\npub const C: bool = probe()\n$rt_chain"
+    let cases: Vec<(BakeProbePkg, str, BakeProbeRuntime)> = [
+        (.App, loop_trap, .Whole),
+        (.App, div_trap.clone(), .Whole),
+        (.App, str_trap.clone(), .Whole),
+        (.App, cycle_gap, .Whole),
+        (.Std, nondet_gap, .Whole),
+        (.App, div_trap, .PartialNoStr),
+    ]
+    for (pkg, src, rt_mode) in cases {
+        let got = run_bake_probe(pkg, src, rt_mode, .Shipped)?
+        let full = run_bake_probe(pkg, src, rt_mode, .Full)?
+        assert !got.ready && !full.ready
+        assert !got.hit_fake && full.hit_fake
+        assert got.bake_passes < full.bake_passes
+        assert got.answer == full.answer
+    }
+
+    // Under a partial catalog that binds string glue, `bake_narrow` widens only to `str_rt`, then
+    // returns the post-link VM trap without falling through to `bake_cone` (`fake`).
+    let narrow_src = "pub fn str_rt() -> u64 { 0 }\n$str_trap"
+    let got_narrow = run_bake_probe(.App, narrow_src, .PartialWithStr, .Shipped)?
+    let full_narrow = run_bake_probe(.App, narrow_src, .PartialWithStr, .Full)?
+    assert !got_narrow.ready && got_narrow.hit_str_rt && !got_narrow.hit_fake
+    assert got_narrow.answer == full_narrow.answer
+
+    // `site_here` (including under `.Partial` when trapping) still widens; missing string glue
+    // and `now_ns` widening are covered in `stage_inst_tests.blood` via the same `run_bake_probe`.
+    let site_trap = "pub fn dbg(move x: u64, site: u64) -> u64 { site / x }\npub fn dbg_site() -> u64 = @intrinsic(\"site_here\")\npub const C: u64 = dbg(0u64, dbg_site())\n$rt_chain"
+    for rt_mode in [BakeProbeRuntime.Whole, .PartialNoStr] {
+        let got_site = run_bake_probe(.Std, site_trap, rt_mode, .Shipped)?
+        let full_site = run_bake_probe(.Std, site_trap, rt_mode, .Full)?
+        assert !got_site.ready && got_site.hit_fake && got_site.answer == full_site.answer
+    }
+}

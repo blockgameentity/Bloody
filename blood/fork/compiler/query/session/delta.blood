@@ -1,0 +1,827 @@
+namespace blood.query;
+
+/// Decode a resident `InstanceBody` directly from `wave.computed` via `decode_answer`
+/// (`QUERY_UNPACK_LIMIT`).
+priv fn decode_resident_instance_body(wave: Wave, key: blood_core.OutputKey) -> Option<InstanceBody> {
+    let rows = wave.computed.get_view(key.provider) ?? return .None
+    for row in rows.view_of() {
+        if row.facet == key.facet && row.answer is .Ready(bytes) {
+            return (try decode_answer<InstanceBody>(bytes.view_of())).ok()
+        }
+    }
+    .None
+}
+
+priv fn close_try_delta_snapshot_body(mut owner: blood.store_v2.Session, mut cache: Cache, mut wave: Wave, inputs: LinkInputs, env: DeltaSnapshotEnv, move header: DeltaSnapshotHeader, mut manifest: CloseManifest, mut saw_corrupt: bool) -> Option<(ClosedBundle, Option<PendingCloseWrite>)> needs { std.sys.Fs } {
+    let cur_seal = header.seal
+    let dispatch_unit_opt = header.dispatch_unit
+    if inputs.units.len() != manifest.units.len() { return .None }
+    let row_by_key = Map.with_capacity<DevKey, u64>(inputs.units.len())
+    for ri in 0..inputs.units.len() {
+        let rk = inputs.units[ri].key
+        if row_by_key.contains(rk) { return .None }
+        row_by_key.insert(rk, ri)
+    }
+    let seen_row = Vec.filled<bool>(inputs.units.len(), false)
+    let seen_uidx = Vec.filled<bool>(manifest.total_units, false)
+    let uidx_to_meta = Vec.filled<u64>(manifest.total_units, std.u64.MAX)
+    if dispatch_unit_opt is .Some(du) { seen_uidx[du] = true }
+    let expected_in_bucket = Vec.filled<u32>(CLOSE_BUCKETS, 0u32)
+    let unit_idx_to_meta: Vec<u64> = Vec.with_capacity(manifest.units.len())
+    for mi in 0..manifest.units.len() {
+        let ri = row_by_key.get_cloned(manifest.units[mi].key) ?? return .None
+        if seen_row[ri] { saw_corrupt = true; return .None }
+        seen_row[ri] = true
+        if inputs.units[ri].id != manifest.units[mi].row_id ||
+            !inputs.units[ri].memo.eq(manifest.units[mi].content) ||
+            inputs.units[ri].name != manifest.units[mi].name {
+            return .None
+        }
+        let b = manifest.units[mi].bucket.to_u64()
+        let uidx = manifest.units[mi].unit_index
+        if b >= CLOSE_BUCKETS || uidx >= manifest.total_units || seen_uidx[uidx] {
+            saw_corrupt = true
+            return .None
+        }
+        seen_uidx[uidx] = true
+        uidx_to_meta[uidx] = mi
+        expected_in_bucket[b] += 1u32
+        unit_idx_to_meta.push(ri)
+    }
+    for b in 0..CLOSE_BUCKETS {
+        if manifest.buckets[b].count != expected_in_bucket[b] {
+            saw_corrupt = true
+            return .None
+        }
+    }
+    let cur_ref = close_seal_ref(cur_seal)
+    let same_base = close_matches_opened_parent(cache, wave, env.replayed_from, cur_seal, cur_ref, manifest.seal)
+    let exact_seal = same_base && !cur_seal.unverified_roots &&
+        cache.stats.work.staged_segment_bytes == 0u64 && cache.stats.install_fault is .None &&
+        wave.changed.is_empty() && wave.removed.is_empty() &&
+        wave.invalidated.is_empty() && wave.produced.is_empty() &&
+        wave.target_affected.is_empty() && cache.dirty.is_empty()
+    let same_base_selection = same_base && wave.selection && !cache.ancestor
+    // Sound because every invalidated product from the exact `want` delta settled in
+    // `wave.computed` (changed-facet readers were woken into `wave.invalidated`), there are
+    // no deletions, issues or gaps, and the base seal did not keep an unverified root.
+    let same_base_ranked_settled = if same_base && wave.ranked && !cache.ancestor &&
+        !cur_seal.unverified_roots && wave.removed.is_empty() &&
+        wave.issues.is_empty() && !wave.had_issues && wave.gap is .None {
+        let all = true
+        for q in wave.invalidated.items_view() {
+            if !wave.computed.contains(q) { all = false; break }
+        }
+        all
+    } else { false }
+    let dirty_contracts: Vec<(u64, blood_core.ContentDigest)> = []
+    if !exact_seal {
+        for (id, want) in manifest.bindings {
+            let bk = blood.store_v2.member(id, .Binding)
+            if same_base && !wave.changed.contains(bk) && !wave.removed.contains(id) { continue }
+            if close_live_binding_digest(mut owner, env.pin, wave, id) != .Some(want) { return .None }
+        }
+        for ci in 0..manifest.contracts.len() {
+            let c = manifest.contracts[ci]
+            let p = member_product(c.id, .Contract)
+            if same_base_selection && !wave.affected.contains(p) && !wave.target_affected.contains(p) &&
+                !wave.invalidated.contains(p) && !wave.produced.contains(p) && !wave.computed.contains(p) { continue }
+            if same_base_ranked_settled && !wave.invalidated.contains(p) && !wave.produced.contains(p) &&
+                !wave.target_affected.contains(p) { continue }
+            match close_live_contract_check(mut cache, mut wave, p, c.sig_digest, c.fields_digest) {
+                .Match => {}
+                .SigChanged(got_sig) => dirty_contracts.push((ci, got_sig))
+                .Mismatch => return .None
+            }
+        }
+        for (id, want) in manifest.bakes {
+            let p = member_product(id, .Bake)
+            if same_base_selection && !wave.affected.contains(p) && !wave.target_affected.contains(p) &&
+                !wave.invalidated.contains(p) && !wave.produced.contains(p) && !wave.computed.contains(p) { continue }
+            if same_base_ranked_settled && !wave.invalidated.contains(p) && !wave.produced.contains(p) &&
+                !wave.target_affected.contains(p) { continue }
+            if close_live_facet_digest(mut cache, mut wave, p, .BakedValue) != .Some(want) { return .None }
+        }
+    }
+    let dirty: Vec<(u64, u64, blood_core.ContentDigest)> = []
+    if !exact_seal {
+        for mi in 0..manifest.units.len() {
+            let p = manifest.units[mi].key.instance()
+            if same_base_selection && !wave.affected.contains(p) && !wave.target_affected.contains(p) &&
+                !wave.invalidated.contains(p) && !wave.produced.contains(p) && !wave.computed.contains(p) { continue }
+            if same_base_ranked_settled && !wave.invalidated.contains(p) && !wave.produced.contains(p) &&
+                !wave.target_affected.contains(p) { continue }
+            let (got_checked, got_calls) = close_live_instance_digests(mut cache, mut wave, p) ?? return .None
+            if got_calls != manifest.units[mi].calls_digest { return .None }
+            if got_checked != manifest.units[mi].checked_digest {
+                dirty.push((mi, unit_idx_to_meta[mi], got_checked))
+            }
+        }
+    }
+    if dirty.len() > 4 && dirty.len() > manifest.units.len() / 2 { return .None }
+    if dirty_contracts.len() > 4 && dirty_contracts.len() > manifest.contracts.len() / 2 { return .None }
+    if dirty.len() != 0 {
+        if manifest.entry is .Tests { cases, .. } {
+            let test_ids = Set.with_capacity<blood.Hash>(cases.len())
+            for c in cases { let _ = test_ids.insert(c.run_id) }
+            for (mi, _, _) in dirty {
+                if test_ids.contains(manifest.units[mi].content) { return .None }
+            }
+        }
+    }
+    let dirty_fn_sigs: Vec<DirtyFnSig> = if dirty_contracts.len() != 0 {
+        close_load_dirty_fn_sigs(mut cache, mut wave, inputs, manifest, dirty_contracts.view_of(), mut saw_corrupt) ?? return .None
+    } else { [] }
+    let dirty_final = Map.with_capacity<u64, FinalUnit>(dirty.len())
+    let dirty_buckets = Set.new<u64>()
+    let dirty_updates: Vec<(u64, blood_core.ContentDigest, blood.Hash)> = Vec.with_capacity(dirty.len())
+    let dirty_indices: Vec<u64> = Vec.with_capacity(dirty.len())
+    if dirty.len() != 0 {
+        let unit_hashes = Set.with_capacity<blood.Hash>(manifest.total_units)
+        if manifest.dispatch_hash is .Some(dh) { let _ = unit_hashes.insert(dh) }
+        for mi in 0..manifest.units.len() { let _ = unit_hashes.insert(manifest.units[mi].content) }
+        let digest_buf: Vec<u8> = []
+        for (mi, _ri, new_checked) in dirty {
+            let ukey = manifest.units[mi].key
+            let p = ukey.instance()
+            let okey = output_key(p, .CheckedUnit)
+            let opened_ok = (try open_for_close(mut cache, mut wave, okey)).ok() is .Some(_)
+            if !opened_ok { return .None }
+            let answer = decode_resident_instance_body(wave, okey) ?? return .None
+            if !answer.id.eq(manifest.units[mi].content) || answer.refs.len() != answer.unit.refs.len() { return .None }
+            if close_const_refs_digest(answer.refs.view_of(), answer.unit.refs.view_of(), mut digest_buf) != manifest.units[mi].const_refs_digest { return .None }
+            if close_nominal_keys_digest(answer.nominals.view_of(), mut digest_buf) != manifest.units[mi].nominal_keys_digest { return .None }
+            if close_non_unit_refs_digest(answer.refs.view_of(), unit_hashes, mut digest_buf) != manifest.units[mi].non_unit_sig_refs_digest { return .None }
+            let binding = close_live_binding_name(mut owner, env.pin, wave, ukey.id, manifest.units[mi].binding_digest) ?? return .None
+            let label = display_name(binding)
+            let qual = if binding.pkg == "std" && header.std_trusted { label } else { "${binding.pkg}:$label" }
+            let sym = close_symbol(ukey, qual, answer.spec ?? answer.id)
+            let lu = blood.link.LinkUnit {
+                id: answer.id, unit: answer.unit, refs: answer.refs, nominals: []
+                origin: close_origin(answer.origin), symbol: .Some(sym), inst_digest: answer.inst_digest
+            }
+            let uid = blood.link.unit_id_of(lu)
+            if uid != manifest.units[mi].id { return .None }
+            let content_digest = raw_unit_content_digest(lu.unit)
+            let uidx = manifest.units[mi].unit_index
+            dirty_final.insert(uidx, FinalUnit { id: uid, content: answer.id, content_digest, unit: lu })
+            let _ = dirty_buckets.insert(manifest.units[mi].bucket.to_u64())
+            dirty_updates.push((mi, new_checked, content_digest))
+            dirty_indices.push(uidx)
+        }
+    }
+    let clean_in_bucket = Vec.filled<u64>(CLOSE_BUCKETS, 0u64)
+    for mi in 0..manifest.units.len() {
+        if !dirty_final.contains(manifest.units[mi].unit_index) {
+            let b = manifest.units[mi].bucket.to_u64()
+            clean_in_bucket[b] += 1
+        }
+    }
+    let .Some(tail_raw) = close_read_file(close_tail_path(env.disk_dir, header.key, manifest.tail_digest)) else {
+        saw_corrupt = true
+        return .None
+    }
+    let .Some(tail_plain) = close_frame_decode(CLOSE_TAIL_TAG, tail_raw.view_of(), .Some(manifest.tail_digest)) else {
+        saw_corrupt = true
+        return .None
+    }
+    let .Some(tail) = (try blood_core.unpacked_within<CloseTailWire>(tail_plain.view_of(), QUERY_UNPACK_LIMIT)).ok() else {
+        saw_corrupt = true
+        return .None
+    }
+    let sig_len = tail.sigs.sigs.len()
+    let .Some(def_rows) = close_validate_tail_def_rows(tail) else {
+        saw_corrupt = true
+        return .None
+    }
+    // Validate and patch changed plain-fn signature rows before reading the 64 unit buckets so an
+    // ineligible signature edit falls back without unpacking clean unit payloads.
+    if dirty_fn_sigs.len() != 0 {
+        if !close_patch_dirty_fn_sigs(mut tail, def_rows, manifest, uidx_to_meta.view_of(), move dirty_fn_sigs, mut saw_corrupt) {
+            return .None
+        }
+    }
+    let decode_jobs: Vec<CloseBucketDecodeJob> = []
+    for b in 0..CLOSE_BUCKETS {
+        if clean_in_bucket[b] == 0 { continue }
+        let bref = manifest.buckets[b]
+        if bref.count == 0u32 { saw_corrupt = true; return .None }
+        let .Some(raw) = close_read_file(close_bucket_path(env.disk_dir, header.key, b, bref.digest)) else {
+            saw_corrupt = true
+            return .None
+        }
+        decode_jobs.push(CloseBucketDecodeJob { bucket: b, expected: bref.digest, raw: move raw })
+    }
+    let decoded_buckets: Vec<Option<(u64, Vec<CloseBucketItem>)>> = if decode_jobs.len() >= CLOSE_PAR_BUCKETS_MIN && manifest.total_units >= CLOSE_PAR_UNITS_MIN {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_map_dynamic(decode_jobs.view_of(), 1u64, close_decode_bucket_job)
+        }
+    } else {
+        let out: Vec<Option<(u64, Vec<CloseBucketItem>)>> = Vec.with_capacity(decode_jobs.len())
+        for job in decode_jobs { out.push(close_decode_bucket_job(job)) }
+        out
+    }
+    decode_jobs = []
+    let slots: Vec<Option<FinalUnit>> = [Option<FinalUnit>.None for _ in 0..manifest.total_units]
+    let filled = 0u64
+    match (dispatch_unit_opt, manifest.dispatch_hash, move tail.dispatch_unit) {
+        (.Some(want_di), .Some(want_dh), .Some((di, dw))) => {
+            if di != want_di || di >= manifest.total_units || slots[di] is .Some(_) {
+                saw_corrupt = true
+                return .None
+            }
+            if !dw.content.eq(want_dh) || !dw.content.eq(dw.unit.hash) {
+                saw_corrupt = true
+                return .None
+            }
+            let fu = close_unit_from_wire(move dw)
+            if !fu.content_digest.eq(raw_unit_content_digest(fu.unit.unit)) || fu.id != blood.link.unit_id_of(fu.unit) {
+                saw_corrupt = true
+                return .None
+            }
+            slots[di] = .Some(move fu)
+            filled += 1
+        }
+        (.None, .None, .None) => ()
+        _ => {
+            saw_corrupt = true
+            return .None
+        }
+    }
+    let seen_bucket_item = Vec.filled<bool>(manifest.total_units, false)
+    for maybe_bucket in move decoded_buckets {
+        let .Some((want_bucket, items)) = move maybe_bucket else { saw_corrupt = true; return .None }
+        if want_bucket >= CLOSE_BUCKETS || items.len().to_u32() != manifest.buckets[want_bucket].count {
+            saw_corrupt = true
+            return .None
+        }
+        for item in move items {
+            let CloseBucketItem { unit_index, unit } = move item
+            if unit_index >= manifest.total_units || seen_bucket_item[unit_index] {
+                saw_corrupt = true
+                return .None
+            }
+            let mi = uidx_to_meta[unit_index]
+            if mi == std.u64.MAX || manifest.units[mi].bucket.to_u64() != want_bucket {
+                saw_corrupt = true
+                return .None
+            }
+            seen_bucket_item[unit_index] = true
+            if dirty_final.contains(unit_index) { continue }
+            if unit.id != manifest.units[mi].id ||
+                !unit.content.eq(manifest.units[mi].content) ||
+                !unit.content_digest.eq(manifest.units[mi].content_digest) {
+                saw_corrupt = true
+                return .None
+            }
+            if slots[unit_index] is .Some(_) { saw_corrupt = true; return .None }
+            slots[unit_index] = .Some(close_unit_from_wire(move unit))
+            filled += 1
+        }
+    }
+    for entry in move dirty_final.into_entries() {
+        let (uidx, fu) = move entry
+        if uidx >= manifest.total_units || slots[uidx] is .Some(_) { saw_corrupt = true; return .None }
+        slots[uidx] = .Some(move fu)
+        filled += 1
+    }
+    if filled != manifest.total_units { saw_corrupt = true; return .None }
+    let units: Vec<FinalUnit> = Vec.with_capacity(manifest.total_units)
+    for slot in move slots {
+        let .Some(fu) = move slot else { saw_corrupt = true; return .None }
+        units.push(move fu)
+    }
+    let unit_by_id = Map.with_capacity<blood.link.UnitId, u64>(units.len())
+    let unit_by_hash = Map.with_capacity<blood.Hash, u64>(units.len())
+    for i in 0..units.len() {
+        if unit_by_id.contains(units[i].id) || unit_by_hash.contains(units[i].content) {
+            saw_corrupt = true
+            return .None
+        }
+        unit_by_id.insert(units[i].id, i)
+        unit_by_hash.insert(units[i].content, i)
+    }
+    match manifest.entry {
+        .Main { entry_unit, .. } => {
+            if entry_unit >= units.len() { saw_corrupt = true; return .None }
+        }
+        .Tests { cases, dispatch_unit } => {
+            if dispatch_unit >= units.len() { saw_corrupt = true; return .None }
+            for c in cases {
+                let .Some(ci) = unit_by_hash.get_cloned(c.run_id) else { saw_corrupt = true; return .None }
+                if units[ci].id != c.unit_id { saw_corrupt = true; return .None }
+            }
+        }
+        .Exports { exports } => {
+            for e in exports {
+                let .Some(ei) = unit_by_hash.get_cloned(e.run_id) else { saw_corrupt = true; return .None }
+                if units[ei].id != e.unit_id { saw_corrupt = true; return .None }
+            }
+        }
+    }
+    let sw = move tail.sigs
+    let consts: Vec<FinalConst> = Vec.with_capacity(tail.consts.len())
+    let const_by_id = Map.with_capacity<blood.link.UnitId, u64>(tail.consts.len())
+    for cw in move tail.consts {
+        let FinalConstWire { id, row, baked, symbol, slice } = move cw
+        if row >= sig_len || const_by_id.contains(id) { saw_corrupt = true; return .None }
+        let b = blood.Baked { def: baked.def, ty: move baked.ty, refs: move baked.refs, nodes: move baked.nodes, root: baked.root, symbol: move symbol }
+        const_by_id.insert(id, consts.len())
+        consts.push(FinalConst { id, row, baked: move b, slice: move slice })
+    }
+    if tail.nominal_order.len() != tail.nominals.len() { saw_corrupt = true; return .None }
+    let nominals = Map.with_capacity<blood.link.LayoutId, blood.link.NominalLayout>(tail.nominals.len())
+    let nominal_order = move tail.nominal_order
+    let nom_i: u64 = 0
+    for nom in move tail.nominals {
+        let lh = nominal_order[nom_i]
+        nom_i += 1
+        if blood.link.nominal_layout_id(nom) != lh || nominals.contains(lh) {
+            saw_corrupt = true
+            return .None
+        }
+        nominals.insert(lh, move nom)
+    }
+    let runtime: Vec<FinalRuntime> = Vec.with_capacity(tail.runtime.len())
+    let rt_by_name = Map.with_capacity<str, blood.link.UnitId>(tail.runtime.len())
+    for rw in move tail.runtime {
+        let FinalRuntimeWire { name, id, unit_index } = move rw
+        if unit_index >= units.len() || units[unit_index].id != id {
+            saw_corrupt = true
+            return .None
+        }
+        rt_by_name.insert(name.clone(), id)
+        runtime.push(FinalRuntime { name: move name, id, unit_index })
+    }
+    if dirty_indices.len() != 0 {
+        if !close_check_dirty_runtime(units.view_of(), dirty_indices.view_of(), runtime.view_of(), nominals) { return .None }
+    }
+    let sigs = blood.Sigs {
+        lineages: move sw.lineages, slot: move sw.slot, defs: move sw.defs, sigs: move sw.sigs
+        edges: move sw.edges, names: move sw.names, edge_lens: move sw.edge_lens
+        slot_index: move sw.slot_index
+        shells: [match s { .Some((flags, packet)) => .Some(blood.ShellValue { flags, packet }), .None => .None } for s in sw.shells]
+    }
+    let (test_cones, test_case_plans) = if inputs.request.roots is .Tests {
+        (inputs.cones.clone(), inputs.cases.clone())
+    } else { (Vec.new<TestConeSpec>(), Vec.new<TestCasePlanRow>()) }
+    let program = ClosedBundle {
+        target: inputs.request.target.clone()
+        entry: manifest.entry.clone()
+        units: move units, unit_by_id, unit_by_hash
+        consts: move consts, const_by_id
+        nominals, nominal_order, nominal_keys: move tail.nominal_keys
+        runtime: move runtime, rt_by_name
+        sigs: move sigs, def_rows
+        graph_nodes: inputs.graph.clone()
+        test_cones, test_case_plans
+        native_roots: inputs.native_roots.clone()
+    }
+    let need_tail = dirty_contracts.len() != 0
+    let pending: Option<PendingCloseWrite> = if env.writable && !cur_seal.unverified_roots && (dirty_updates.len() != 0 || need_tail || !exact_seal) {
+        let prior = close_manifest_head(header.manifest_digest, manifest, header.manifest_stat)
+        for (mi, new_checked, new_cd) in dirty_updates {
+            manifest.units[mi].checked_digest = new_checked
+            manifest.units[mi].content_digest = new_cd
+        }
+        for (ci, new_sig) in dirty_contracts {
+            manifest.contracts[ci].sig_digest = new_sig
+        }
+        let plans: Vec<CloseBucketPlan> = Vec.with_capacity(dirty_buckets.len())
+        let dirty_bucket_units: u64 = 0u64
+        if dirty_buckets.len() != 0 {
+            let plan_of = Map.with_capacity<u64, u64>(dirty_buckets.len())
+            for b in dirty_buckets.items_view() {
+                plan_of.insert(b, plans.len())
+                plans.push(CloseBucketPlan { bucket: b, units: [] })
+            }
+            for mi in 0..manifest.units.len() {
+                let b = manifest.units[mi].bucket.to_u64()
+                if plan_of.get_cloned(b) is .Some(pi) { plans[pi].units.push(manifest.units[mi].unit_index) }
+            }
+            for plan in plans.view_of() { dirty_bucket_units += plan.units.len() }
+        }
+        let new_tail: Option<(Vec<u8>, blood_core.ContentDigest)> = .None
+        let new_buckets: Vec<(u64, Vec<u8>, blood_core.ContentDigest)> = []
+        let encode_ok = true
+        let encoded: Vec<Option<(u64, u32, Vec<u8>, blood_core.ContentDigest)>> = if need_tail {
+            let workers = if plans.len() >= 1u64 && dirty_bucket_units >= CLOSE_PAR_UNITS_MIN { CLOSE_ENCODE_WORKERS_MAX } else { 1u64 }
+            let (tail_enc, rows) = close_encode_all(program, dispatch_unit_opt, plans.view_of(), workers)
+            match move tail_enc {
+                .Some((framed, digest)) => {
+                    manifest.tail_digest = digest
+                    new_tail = .Some((move framed, digest))
+                }
+                .None => { encode_ok = false }
+            }
+            move rows
+        } else if plans.len() != 0 {
+            let workers = if plans.len() >= CLOSE_PAR_BUCKETS_MIN && dirty_bucket_units >= CLOSE_PAR_UNITS_MIN { CLOSE_ENCODE_WORKERS_MAX } else { 1u64 }
+            close_encode_buckets(program.units.view_of(), plans.view_of(), workers)
+        } else { [] }
+        if encode_ok {
+            for item in move encoded {
+                let .Some((b, count, framed, digest)) = move item else { encode_ok = false; break }
+                manifest.buckets[b] = CloseBucketRef { digest, count }
+                new_buckets.push((b, move framed, digest))
+            }
+        }
+        if encode_ok {
+            .Some(PendingCloseWrite {
+                disk_dir: env.disk_dir.to_owned()
+                index_kind: env.index_kind
+                key: move header.key
+                cur_seal
+                force_rewrite: false
+                is_delta: true
+                buckets: move new_buckets
+                tail: move new_tail
+                manifest: CloseManifest {
+                    version: manifest.version, seal: move cur_ref,
+                    target_digest: manifest.target_digest
+                    std_meta_seen: manifest.std_meta_seen, request: manifest.request.clone()
+                    entry: std.mem.replace(mut manifest.entry, .Exports { exports: [] })
+                    total_units: manifest.total_units, dispatch_hash: manifest.dispatch_hash
+                    tail_digest: manifest.tail_digest
+                    buckets: std.mem.take(mut manifest.buckets)
+                    units: std.mem.take(mut manifest.units)
+                    bindings: std.mem.take(mut manifest.bindings)
+                    contracts: std.mem.take(mut manifest.contracts)
+                    bakes: std.mem.take(mut manifest.bakes)
+                }
+                prior: .Some(move prior)
+            })
+        } else { .None }
+    } else { .None }
+    cache.stats.work.close_passes += 1
+    .Some((move program, move pending))
+}
+
+priv fn close_verified_memo_slot(mut cache: Cache, mut wave: Wave, p: blood_core.Product) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    if wave.ranked && wave.invalidated.contains(p) { return .None }
+    let probe = blood_core.Probe { product: p, domain: wave.domains.at(p.phase) }
+    let (at, i) = ((try read_memo_slot(mut cache, probe)).ok() ?? .None) ?? return .None
+    if cache.rows[at].memos[i].reads.len() == 0 || cache.rows[at].memos[i].outputs.len() == 0 { return .None }
+    if !wave.verified_clean.contains(p) {
+        if cache.rows[at].memos[i].peers.len() != 0 {
+            let task = (try cache.ordinals.task(p)).ok() ?? return .None
+            let ring = ((try converged_ring(mut cache, wave, task)).ok() ?? .None) ?? return .None
+            let ok = (try reads_hold_slots(mut cache, mut wave, ring.view_of())).ok() ?? return .None
+            if !ok { return .None }
+        } else {
+            let ok = (try reads_hold_slots(mut cache, mut wave, [(at, i)])).ok() ?? return .None
+            if !ok { return .None }
+        }
+    }
+    .Some((at, i))
+}
+
+priv fn close_live_facet_digest(mut cache: Cache, mut wave: Wave, p: blood_core.Product, facet: blood_core.Facet) -> Option<blood_core.ContentDigest> needs { std.sys.Fs } {
+    let key = output_key(p, facet)
+    if wave.computed.get_view(p) is .Some(rows) {
+        if outputs_refused(rows.view_of()) { return .None }
+        if wave.memo.digests.get_cloned(key) is .Some(d) { return .Some(d) }
+        for out in rows.view_of() {
+            if out.facet == facet {
+                if out.answer is .Ready(_) { return .Some(blood_core.projection(out).digest) }
+                return .None
+            }
+        }
+        return .None
+    }
+    let (at, i) = close_verified_memo_slot(mut cache, mut wave, p) ?? return .None
+    for saved in cache.rows[at].memos[i].outputs {
+        if saved.facet == facet { return .Some(saved.blob.digest) }
+    }
+    .None
+}
+
+priv fn close_live_instance_digests(mut cache: Cache, mut wave: Wave, p: blood_core.Product) -> Option<(blood_core.ContentDigest, blood_core.ContentDigest)> needs { std.sys.Fs } {
+    if wave.computed.contains(p) {
+        let checked = close_live_facet_digest(mut cache, mut wave, p, .CheckedUnit) ?? return .None
+        let calls = close_live_facet_digest(mut cache, mut wave, p, .Calls) ?? return .None
+        return .Some((checked, calls))
+    }
+    let (at, i) = close_verified_memo_slot(mut cache, mut wave, p) ?? return .None
+    let checked: Option<blood_core.ContentDigest> = .None
+    let calls: Option<blood_core.ContentDigest> = .None
+    for saved in cache.rows[at].memos[i].outputs {
+        if saved.facet is .CheckedUnit { checked = .Some(saved.blob.digest) }
+        else if saved.facet is .Calls { calls = .Some(saved.blob.digest) }
+    }
+    match (checked, calls) {
+        (.Some(a), .Some(b)) => .Some((a, b))
+        _ => .None
+    }
+}
+
+@derive(Copy)
+priv enum CloseContractCheck {
+    Match
+    SigChanged(blood_core.ContentDigest)
+    Mismatch
+}
+
+priv struct DirtyFnSig {
+    priv id: blood_core.DefId
+    priv sig: blood.Sig
+    priv edges: Vec<Option<blood.ingest.Lineage>>
+}
+
+priv struct ResolvedFnSigPatch {
+    priv row: u64
+    priv sig: blood.Sig
+    priv edges: Vec<Option<u32>>
+}
+
+priv fn close_is_plain_fn_sig(sig: blood.Sig) -> bool {
+    sig.node is .Fn { intrinsic: .None, export_name: .None, .. }
+}
+
+priv fn close_has_protected_sig_root(inputs: LinkInputs, entry: BundleEntry, dirty: Set<blood_core.DefId>) -> bool {
+    if inputs.request.state is .Some(id) && dirty.contains(id) { return true }
+    for lin in inputs.request.exports {
+        if dirty.contains(as_id(lin)) { return true }
+    }
+    match entry {
+        .Main { lineage, .. } => dirty.contains(as_id(lineage))
+        .Tests { cases, .. } => {
+            for tc in cases { if dirty.contains(as_id(tc.lin)) { return true } }
+            false
+        }
+        .Exports { exports } => {
+            for e in exports { if dirty.contains(as_id(e.lin)) { return true } }
+            false
+        }
+    }
+}
+
+/// Open and validate changed field-free `Contract.Signature` rows before reading `tail` or unit
+/// buckets. Only plain non-root `.Fn` rows (no `@export`/`@c_fn`, no `@intrinsic`, no `.Fields`)
+/// qualify for in-place tail patching; everything else falls back cleanly to a full close.
+priv fn close_load_dirty_fn_sigs(
+    mut cache: Cache,
+    mut wave: Wave,
+    inputs: LinkInputs,
+    manifest: CloseManifest,
+    dirty_contracts: [(u64, blood_core.ContentDigest)],
+    mut saw_corrupt: bool,
+) -> Option<Vec<DirtyFnSig>> needs { std.sys.Fs } {
+    let seen = Set.with_capacity<blood_core.DefId>(dirty_contracts.len())
+    for (ci, _) in dirty_contracts {
+        if !seen.insert(manifest.contracts[ci].id) { saw_corrupt = true; return .None }
+    }
+    if close_has_protected_sig_root(inputs, manifest.entry, seen) { return .None }
+    if !inputs.native_roots.is_empty() {
+        let nat = Set.with_capacity<blood.link.UnitId>(inputs.native_roots.len())
+        for uid in inputs.native_roots { let _ = nat.insert(uid) }
+        for u in manifest.units {
+            if seen.contains(u.key.id) && (nat.contains(u.id) || nat.contains(u.row_id)) {
+                return .None
+            }
+        }
+    }
+    let out: Vec<DirtyFnSig> = Vec.with_capacity(dirty_contracts.len())
+    for (ci, new_sig) in dirty_contracts {
+        let c = manifest.contracts[ci]
+        if c.fields_digest is .Some(_) { return .None }
+        let okey = output_key(member_product(c.id, .Contract), .Signature)
+        if (try open_for_close(mut cache, mut wave, okey)).ok() is .None { return .None }
+        let (read, shell) = settled_signature(wave, c.id, okey) ?? return .None
+        if read.seen != .Present(new_sig) { return .None }
+        if shell.facts is .Some(_) || shell.row.impl_entry is .Some(_) || !close_is_plain_fn_sig(shell.row.sig) {
+            return .None
+        }
+        let FrontSigRow { sig, edges, .. } = move shell.row
+        out.push(DirtyFnSig { id: c.id, sig: move sig, edges: move edges })
+    }
+    .Some(move out)
+}
+
+priv fn close_edges_after(edges: [Option<u32>], known: u32) -> Vec<u32> {
+    let seen = Set.new<u32>()
+    let out: Vec<u32> = []
+    for e in edges {
+        if e is .Some(t) && t > known && seen.insert(t) { out.push(t) }
+    }
+    out
+}
+
+priv fn close_def_row_of(def_rows: Map<blood.Hash, u32>, lineages: [blood.DefSubject], id: blood_core.DefId) -> Option<u32> {
+    let subj = blood.DefSubject.Definition { hi: id.hi, lo: id.lo }
+    let r = def_rows.get_cloned(blood.DefSubject.id(subj)) ?? return .None
+    if r.to_u64() >= lineages.len() || lineages[r.to_u64()] != subj { return .None }
+    .Some(r)
+}
+
+/// Lower bound on the highest row already in `SigsView.at` before `SigsView.complete` begins:
+/// `close_step` inserts every unit and baked-const definition sequentially before `complete`, and
+/// later link steps only append `.Instance` rows.
+priv fn close_pre_complete_max_row(manifest: CloseManifest, def_rows: Map<blood.Hash, u32>, lineages: [blood.DefSubject]) -> Option<u32> {
+    if manifest.units.is_empty() { return .None }
+    let hi: u32 = 0u32
+    for u in manifest.units {
+        let r = close_def_row_of(def_rows, lineages, u.key.id) ?? return .None
+        if r > hi { hi = r }
+    }
+    for (id, _) in manifest.bakes {
+        let r = close_def_row_of(def_rows, lineages, id) ?? return .None
+        if r > hi { hi = r }
+    }
+    .Some(hi)
+}
+
+/// Check that no clean row directly references an edge-changed row in `edges` (clean rows still
+/// match their live `Contract.Signature` digest) and that edge-changed rows (with `patches` sorted
+/// by ascending `row`) cannot alter `SigsView.complete`'s row-discovery order.
+priv fn close_edge_changes_preserve_order(
+    sigs: SigsWire,
+    manifest: CloseManifest,
+    def_rows: Map<blood.Hash, u32>,
+    dirty_rows: Set<u32>,
+    edge_changed_rows: Set<u32>,
+    patches: [ResolvedFnSigPatch],
+    mut saw_corrupt: bool,
+) -> bool {
+    let sig_len = sigs.sigs.len()
+    let .Some(pre_max) = close_pre_complete_max_row(manifest, def_rows, sigs.lineages.view_of()) else {
+        return false
+    }
+    for q in 0..sig_len {
+        if dirty_rows.contains(q.to_u32()) { continue }
+        for e in sigs.edges[q] {
+            if e is .Some(t) && edge_changed_rows.contains(t) { return false }
+        }
+    }
+    let scan: u64 = 0u64
+    let known: u32 = pre_max
+    for patch in patches {
+        if !edge_changed_rows.contains(patch.row.to_u32()) { continue }
+        // Scanning unpatched `sigs.edges[i]` for an earlier patched row `i` yields the same `known`
+        // because its `close_edges_after(..., known)` already matched its new edges.
+        for i in scan..patch.row {
+            if !(sigs.lineages[i] is .Definition) { return false }
+            for e in sigs.edges[i] {
+                if e is .Some(t) {
+                    if t.to_u64() >= sig_len { saw_corrupt = true; return false }
+                    if !(sigs.lineages[t.to_u64()] is .Definition) { return false }
+                    if t > known { known = t }
+                }
+            }
+        }
+        scan = patch.row
+        if patch.row.to_u32() > known { known = patch.row.to_u32() }
+        if close_edges_after(sigs.edges[patch.row].view_of(), known) !=
+            close_edges_after(patch.edges.view_of(), known) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validate `tail.sigs` parallel-table lengths and build the bounds-checked `def_rows` index once
+/// right after decoding `tail`, so delta signature patching and final assembly share it.
+priv fn close_validate_tail_def_rows(tail: CloseTailWire) -> Option<Map<blood.Hash, u32>> {
+    let sig_len = tail.sigs.sigs.len()
+    if tail.sigs.defs.len() != sig_len || tail.sigs.edges.len() != sig_len ||
+        tail.sigs.lineages.len() > sig_len || tail.sigs.slot.len() > sig_len ||
+        tail.sigs.names.len() > sig_len || tail.sigs.shells.len() > sig_len {
+        return .None
+    }
+    let def_rows = Map.with_capacity<blood.Hash, u32>(tail.def_rows.len())
+    for (h, r) in tail.def_rows {
+        if r.to_u64() >= sig_len { return .None }
+        def_rows.insert(h, r)
+    }
+    .Some(move def_rows)
+}
+
+/// Patch `tail.sigs` in place for plain non-root `.Fn -> .Fn` signature edits when `SigsView` row
+/// membership and discovery order stay identical to a full close. `tail` and `def_rows` must come
+/// from `close_validate_tail_def_rows`. Rejects runtime roots, new or reordered post-frontier
+/// signature edges, and edge-changed rows directly referenced by any clean row's `edges`.
+priv fn close_patch_dirty_fn_sigs(
+    mut tail: CloseTailWire,
+    def_rows: Map<blood.Hash, u32>,
+    manifest: CloseManifest,
+    uidx_to_meta: [u64],
+    move dirty_fn_sigs: Vec<DirtyFnSig>,
+    mut saw_corrupt: bool,
+) -> bool {
+    let sig_len = tail.sigs.sigs.len()
+    if sig_len > std.u32.MAX.to_u64() || tail.sigs.lineages.len() != sig_len {
+        saw_corrupt = true
+        return false
+    }
+    if !tail.sigs.edge_lens.is_empty() { return false }
+    let dirty_ids = Set.with_capacity<blood_core.DefId>(dirty_fn_sigs.len())
+    for item in dirty_fn_sigs { let _ = dirty_ids.insert(item.id) }
+    for rw in tail.runtime {
+        if rw.unit_index >= uidx_to_meta.len() { saw_corrupt = true; return false }
+        let mi = uidx_to_meta[rw.unit_index]
+        if mi < manifest.units.len() && dirty_ids.contains(manifest.units[mi].key.id) {
+            return false
+        }
+    }
+    let dirty_rows = Set.with_capacity<u32>(dirty_fn_sigs.len())
+    let edge_changed_rows = Set.new<u32>()
+    let patches: Vec<ResolvedFnSigPatch> = Vec.with_capacity(dirty_fn_sigs.len())
+    for item in move dirty_fn_sigs {
+        let DirtyFnSig { id, sig, edges } = move item
+        let subj = blood.DefSubject.Definition { hi: id.hi, lo: id.lo }
+        let subj_id = blood.DefSubject.id(subj)
+        let .Some(r_u32) = def_rows.get_cloned(subj_id) else { return false }
+        let r = r_u32.to_u64()
+        if tail.sigs.lineages[r] != subj || !tail.sigs.defs[r].eq(subj_id) {
+            saw_corrupt = true
+            return false
+        }
+        if r < tail.sigs.shells.len() && tail.sigs.shells[r] is .Some(_) { return false }
+        if !close_is_plain_fn_sig(tail.sigs.sigs[r]) || !close_is_plain_fn_sig(sig) { return false }
+        if !dirty_rows.insert(r_u32) { saw_corrupt = true; return false }
+        let resolved: Vec<Option<u32>> = Vec.with_capacity(edges.len())
+        for hop in edges {
+            match hop {
+                .None => resolved.push(.None)
+                .Some(lin) => {
+                    let .Some(t) = close_def_row_of(def_rows, tail.sigs.lineages.view_of(), as_id(lin)) else {
+                        return false
+                    }
+                    resolved.push(.Some(t))
+                }
+            }
+        }
+        if resolved != tail.sigs.edges[r] { let _ = edge_changed_rows.insert(r_u32) }
+        patches.push(ResolvedFnSigPatch { row: r, sig: move sig, edges: move resolved })
+    }
+    if !edge_changed_rows.is_empty() {
+        if patches.len() > 1 {
+            patches.sort_by_key({ p: ResolvedFnSigPatch => p.row })
+        }
+        if !close_edge_changes_preserve_order(tail.sigs, manifest, def_rows, dirty_rows, edge_changed_rows, patches.view_of(), mut saw_corrupt) {
+            return false
+        }
+    }
+    for patch in move patches {
+        let ResolvedFnSigPatch { row, sig, edges } = move patch
+        tail.sigs.sigs[row] = move sig
+        tail.sigs.edges[row] = move edges
+    }
+    true
+}
+
+priv fn close_live_contract_check(mut cache: Cache, mut wave: Wave, p: blood_core.Product, want_sig: blood_core.ContentDigest, want_fields: Option<blood_core.ContentDigest>) -> CloseContractCheck needs { std.sys.Fs } {
+    if wave.computed.contains(p) {
+        let .Some(got_sig) = close_live_facet_digest(mut cache, mut wave, p, .Signature) else { return .Mismatch }
+        if want_fields is .Some(wf) {
+            if got_sig != want_sig { return .Mismatch }
+            if close_live_facet_digest(mut cache, mut wave, p, .Fields) != .Some(wf) { return .Mismatch }
+            return .Match
+        }
+        if got_sig == want_sig { return .Match }
+        if wave.computed.get_view(p) is .Some(rows) {
+            for out in rows.view_of() {
+                if out.facet is .Fields { return .Mismatch }
+            }
+        }
+        return .SigChanged(got_sig)
+    }
+    let .Some((at, i)) = close_verified_memo_slot(mut cache, mut wave, p) else { return .Mismatch }
+    let got_sig: Option<blood_core.ContentDigest> = .None
+    let got_fields: Option<blood_core.ContentDigest> = .None
+    for saved in cache.rows[at].memos[i].outputs {
+        if saved.facet is .Signature { got_sig = .Some(saved.blob.digest) }
+        else if saved.facet is .Fields { got_fields = .Some(saved.blob.digest) }
+    }
+    let .Some(sig) = got_sig else { return .Mismatch }
+    if want_fields is .Some(wf) {
+        return if sig == want_sig && got_fields == .Some(wf) { .Match } else { .Mismatch }
+    }
+    if sig == want_sig { return .Match }
+    if got_fields is .Some(_) { .Mismatch } else { .SigChanged(sig) }
+}
+
+priv fn close_live_binding_digest(mut owner: blood.store_v2.Session, pin: blood_core.PublishFence, wave: Wave, id: blood_core.DefId) -> Option<blood_core.ContentDigest> needs { std.sys.Fs } {
+    let key = blood.store_v2.member(id, .Binding)
+    if wave_memo_inputs_fresh(wave, pin) && wave.memo.inputs.get_view(key) is .Some(hit) {
+        return match hit.seen { .Present(d) => .Some(d), .Absent => .None }
+    }
+    let fact = (try fetch_input(mut owner, pin, key)).ok() ?? return .None
+    let bytes = fact.bytes ?? return .None
+    .Some(blood_core.input_digest(bytes.view_of()))
+}
+
+priv fn close_live_binding_name(mut owner: blood.store_v2.Session, pin: blood_core.PublishFence, wave: Wave, id: blood_core.DefId, want: blood_core.ContentDigest) -> Option<blood_core.DefName> needs { std.sys.Fs } {
+    let key = blood.store_v2.member(id, .Binding)
+    if wave_memo_inputs_fresh(wave, pin) && wave.memo.inputs.get_view(key) is .Some(hit) {
+        if hit.seen != .Present(want) { return .None }
+        if hit.bytes is .Some(bytes) {
+            return (try decode_answer<blood_core.DefName>(bytes.view_of())).ok()
+        }
+        return .None
+    }
+    let fact = (try fetch_input(mut owner, pin, key)).ok() ?? return .None
+    let bytes = fact.bytes ?? return .None
+    if blood_core.input_digest(bytes.view_of()) != want { return .None }
+    (try decode_answer<blood_core.DefName>(bytes.view_of())).ok()
+}

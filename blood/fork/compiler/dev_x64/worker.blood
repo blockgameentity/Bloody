@@ -1,0 +1,382 @@
+/// Installation and execution are separate phases. The supervisor never
+/// runs a user instruction. Only one snapshot is active; the next edit
+/// cannot arrive at the publisher while a batch is running.
+namespace blood.dev_x64;
+
+@derive(bind.Pack)
+struct Request {
+    image: Image
+    program: str = ""
+    cases: Vec<blood.dev.WorkerCase> = []
+    width: u64 = 0
+    one_shot: bool = false
+}
+
+@derive(bind.Pack)
+pub struct Ack { pid: u32, stats: PatchStats, reason: str = "" }
+
+/// Outcome of submitting a test batch to the x64 fork-server supervisor.
+/// `Declined` means no commit byte left the client and no test body ran, so a
+/// caller may fall back to `posix_spawn` when strict/JIT mode is off.
+/// `Failed` means the commit byte may have been delivered; never retry.
+pub enum RunWorkerResult {
+    Ran(TestOutputs),
+    Declined(str),
+    Failed(str),
+}
+
+fn single_threaded() -> bool needs { std.sys.Fs } {
+    std.os.linux() && blood.dev.single_threaded()
+}
+
+/// Handle one accepted connection. Returns `true` when the supervisor should retire
+/// immediately after closing the connection (one-shot request or environment, post-prepare
+/// error while one-shot, or unexpected thread).
+/// Callers close `fd` after any `retire_listener_fd` so a peer waking on EOF cannot queue into a
+/// dying listener.
+priv fn handle(mut worker: Worker, fd: i32, busy_raw: i32, one_shot_env: bool, path: str, own_ino: u64, listener_fd: i32, mut retired: bool) -> bool needs { std.os.Libc, LocalSys, std.sys.Fs } fails { blood.dev.Fallback } {
+    let peer_pid = worker_peer(fd) ?? fail decline("worker peer")
+    let request = receive<Request>(fd, 5000)?
+    let pid = std.os.current_pid()
+    let stats = try { prepare(mut worker, request.image)? } catch {
+        blood.dev.Fallback { reason } => {
+            let retire = request.one_shot || one_shot_env || !single_threaded()
+            if retire { retire_listener_fd(path, own_ino, listener_fd, mut retired) }
+            let sent = try send(fd, Ack { pid, stats: PatchStats {}, reason })
+            if retire { return true }
+            if sent is .Err(e) { fail e }
+            return false
+        }
+    }
+    if !single_threaded() {
+        retire_listener_fd(path, own_ino, listener_fd, mut retired)
+        // Retire unconditionally even when the peer already disconnected and `send` fails.
+        let _ = try send(fd, Ack { pid, stats: PatchStats {}, reason: "worker acquired a thread" })
+        return true
+    }
+    if request.one_shot || one_shot_env {
+        // Past `prepare`, a one-shot request or environment never accepts another connection
+        // (including preflight and uncommitted requests); retire before sending `Ack` so a
+        // concurrent or subsequent client cannot queue into a dying listener.
+        retire_listener_fd(path, own_ino, listener_fd, mut retired)
+    }
+    let outcome = try {
+        send(fd, Ack { pid, stats })?
+        let empty = request.cases.len() == 0
+        let committed = if empty { false } else { receive<bool>(fd, 5000)? }
+        if !empty && committed {
+            let cmds = [blood.dev.command(request.program, c) for c in request.cases]
+            if request.width == 0 {
+                if cmds.len() != 1 { fail decline("missing command") }
+                let status = run_program(worker.entry, cmds[0], fd, peer_pid, busy_raw)?
+                send(fd, status)?
+            } else {
+                let base_high = if listener_fd > fd { listener_fd } else { fd }
+                let high = if busy_raw > base_high { busy_raw } else { base_high }
+                let reply = match (try observed_cases_on(worker, cmds, request.width, fd, high)) {
+                    .Ok(r) => r
+                    .Err(blood.dev.Fallback { reason }) => {
+                        send_reply_failure(fd, reason.clone())
+                        fail decline(reason.clone())
+                    }
+                }
+                send_observed_reply(fd, reply)?
+            }
+        }
+        request.one_shot || one_shot_env
+    } catch {
+        e => {
+            if request.one_shot || one_shot_env || !single_threaded() {
+                retire_listener_fd(path, own_ino, listener_fd, mut retired)
+                return true
+            }
+            fail e
+        }
+    }
+    outcome
+}
+
+priv fn serve_handle_outcome(outcome: Result<bool, blood.dev.Fallback>, is_single_threaded: bool) -> (bool, bool) {
+    match outcome {
+        .Ok(done) => (true, done || !is_single_threaded)
+        .Err(_) => (false, !is_single_threaded)
+    }
+}
+
+/// Validate `path` against the spawner's `BLOOD_WORKER_INO` before the worker enables unlinking.
+/// A missing, malformed or mismatched inode fails closed without touching the endpoint socket.
+priv fn verified_worker_ino(path: str, expected_raw: str) -> u64 needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if expected_raw == "" { fail decline("missing worker inode") }
+    let expected_ino = std.text.parse_u64(expected_raw) ?? fail decline("invalid worker inode")
+    let own = std.os.lstat(path) ?? fail decline("missing worker endpoint")
+    if std.sys.stat_ino(own) != expected_ino { fail decline("worker endpoint replaced before start") }
+    expected_ino
+}
+
+/// Reject a pid or session id that cannot be a live worker identity and missing or zero
+/// `start_ticks` so a live worker never publishes `.meta` that `check_worker_live` classifies
+/// as `.Gone` (e.g. after `EMFILE`).
+priv fn make_worker_meta(pid: u32, uid: u32, sid: i32, start_ticks: Option<u64>, socket_ino: u64, cohort: blood.Hash, last_used_ns: u64) -> Option<WorkerMeta> {
+    if pid <= 1u32 || pid > 2147483647u32 || sid <= 0 { return .None }
+    let .Some(ticks) = start_ticks else { return .None }
+    if ticks == 0u64 { return .None }
+    .Some(WorkerMeta { pid, uid, sid, start_ticks: ticks, socket_ino, cohort, last_used_ns })
+}
+
+priv fn retire_listener_fd(path: str, own_ino: u64, listener_fd: i32, mut retired: bool) needs { std.os.Libc, std.sys.Fs } {
+    if retired { return }
+    retired = true
+    retire_own_endpoint(path, own_ino)
+    if listener_fd >= 0i32 { std.sys.close_raw(listener_fd) }
+}
+
+/// Lock an existing private `<sock>.busy` sidecar via `StageDir.lock`, closing the parent handle
+/// before returning so a `fork()`-only child never inherits it.
+priv fn acquire_worker_busy(
+    busy_path: str, wait_ms: u64,
+) -> blood.host.Lock needs { std.sys.Fs } fails { blood.dev.Fallback } {
+    let (stage, leaf) = open_private_stage_parent(busy_path, "worker busy")?
+    defer blood.host.StageDir.close(move stage)
+    lock_private_within(stage, leaf, wait_ms, "worker busy", .Existing)?
+}
+
+fn serve(root: str, provider: blood.Hash, path: str) needs { std.os.Libc, LocalSys, std.sys.Fs } fails { blood.dev.Fallback } {
+    if !std.os.linux() { fail decline("requires Linux") }
+    let exe = std.os.self_path() ?? fail decline("locate worker")
+    if endpoint(exe, root, provider)? != path { fail decline("worker identity changed") }
+    let expected_raw = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_WORKER_INO") ?? "" }
+    let own_ino = verified_worker_ino(path, expected_raw)?
+    let retired = false
+    // Early-failure cleanup if busy-file or provider setup fails before the ordered defers.
+    defer retire_listener_fd(path, own_ino, LISTENER, mut retired)
+    let busy_path = "$path.busy"
+    {
+        let (parent, leaf) = split_private_parent(busy_path, "worker busy")?
+        let bdir = blood.dev.open_private_dir(parent)?
+        defer std.os.DirFd.close_quiet(move bdir)
+        let init = blood.host.open_private_rw_at(bdir, leaf) ?? fail decline("open worker busy")
+        std.os.close_quiet(move init)
+    }
+    let held_busy: Option<blood.host.Lock> = .None
+    defer { if move held_busy is .Some(lk) { blood.host.Lock.release(move lk) } }
+    let worker = start(root, provider)?
+    defer stop(worker)
+    // LIFO teardown: retire `LISTENER` and sidecars under `<path>.lock` first, then run
+    // `stop(worker)` (`dlclose`/`munmap`), then release `held_busy` last. Request teardown
+    // exits retain the exclusive `.busy` lock across `stop(worker)`; on idle exits unlinking
+    // the socket first keeps `worker_still_live` false during `stop(worker)`.
+    defer retire_listener_fd(path, own_ino, LISTENER, mut retired)
+    if !single_threaded() { fail decline("worker acquired a thread") }
+    let pid = std.os.current_pid()
+    let uid = std.os.current_euid() ?? fail decline("worker effective uid")
+    let sid = LocalSys.session(0)
+    let meta = make_worker_meta(pid, uid, sid, proc_start_ticks(pid), own_ino, provider, std.rt.monotonic_ns())
+        ?? fail decline("worker startup identity")
+    if !((try std.os.lstat(path)) is .Ok(now) && std.sys.stat_ino(now) == own_ino) { return }
+    write_worker_meta(path, meta)
+    let idle_ms = blood.dev.worker_idle_ms("BLOOD_WORKER_IDLE_MS")
+    let served: u64 = 0u64
+    let idle_deadline: Option<u64> = .None
+    loop {
+        if served > 0u64 && idle_ms == 0 { break }
+        let wait_ms = if served == 0u64 && (idle_ms == 0 || idle_ms < FIRST_CLIENT_MS) { FIRST_CLIENT_MS } else { idle_ms }
+        let (poll_ms, next_deadline) = blood.dev.remaining_idle_ms_at(std.rt.monotonic_ns(), idle_deadline, wait_ms)
+        idle_deadline = next_deadline
+        if wait_ms > 0 && poll_ms <= 0 { break }
+        if !blood.dev.readable(LISTENER, poll_ms) { break }
+        let einval_streak: u64 = 0u64
+        let .Some(fd) = blood.dev.accept_worker_fd(LISTENER, mut einval_streak)? else { continue }
+        idle_deadline = .None
+        if !((try std.os.lstat(path)) is .Ok(now) && std.sys.stat_ino(now) == own_ino) {
+            retire_listener_fd(path, own_ino, LISTENER, mut retired)
+            std.sys.close_raw(fd)
+            break
+        }
+        // Wait a bounded time for the exclusive busy lock; timeout, missing `.busy`, or any other
+        // lock error tears down the worker so a batch never runs without holding it.
+        let .Ok(busy_lock) = (try acquire_worker_busy(busy_path, BUSY_LOCK_WAIT_MS)) else {
+            retire_listener_fd(path, own_ino, LISTENER, mut retired)
+            std.sys.close_raw(fd)
+            break
+        }
+        let still_mine = (try std.os.lstat(path)) is .Ok(now) && std.sys.stat_ino(now) == own_ino
+        let busy_raw = match busy_lock.raw_fd() {
+            .Some(r) if still_mine && r >= 0i32 => r
+            _ => {
+                // Release now so a replacement worker's `.busy` is not held across `stop(worker)`.
+                blood.host.Lock.release(move busy_lock)
+                retire_listener_fd(path, own_ino, LISTENER, mut retired)
+                std.sys.close_raw(fd)
+                break
+            }
+        }
+        meta.last_used_ns = std.rt.monotonic_ns()
+        write_worker_meta(path, meta)
+        // An interrupted client does not poison the next snapshot, unless the
+        // worker acquired a thread (subsequent `fork()` would be unsafe).
+        let outcome = try handle(
+            mut worker, fd, busy_raw, idle_ms == 0, path, own_ino, LISTENER, mut retired,
+        )
+        let (ok, stop_after) = serve_handle_outcome(outcome, single_threaded())
+        let still_mine_after = !retired && (try std.os.lstat(path)) is .Ok(now) && std.sys.stat_ino(now) == own_ino
+        if still_mine_after {
+            meta.last_used_ns = std.rt.monotonic_ns()
+            write_worker_meta(path, meta)
+        }
+        if ok { served += 1u64 }
+        if stop_after || !still_mine_after || (served > 0u64 && idle_ms == 0) {
+            let prev = std.mem.replace<Option<blood.host.Lock>>(
+                mut held_busy, .Some(move busy_lock),
+            )
+            if move prev is .Some(old) { blood.host.Lock.release(move old) }
+            retire_listener_fd(path, own_ino, LISTENER, mut retired)
+            std.sys.close_raw(fd)
+            break
+        }
+        std.sys.close_raw(fd)
+        blood.host.Lock.release(move busy_lock)
+    }
+}
+
+pub fn worker_main(args: Vec<str>) -> u8 {
+    if !std.os.linux() || args.len() != 4 { return 2 }
+    let provider = blood.Hash.from_hex(args[2]) ?? return 2
+    provide { std.os.Libc, LocalSys, std.sys.SystemFs, std.sys.ProcSys } {
+        // Detach via double-fork before `dlopen` or mapping the arena so `spawn_worker` can
+        // reap the intermediate process immediately and init reaps the supervisor on idle exit.
+        if !blood.dev.single_threaded() { return 1 }
+        if !blood.dev.detach_worker_process() { return 1 }
+        serve(args[1], provider, args[3]) ?? return 1
+        0
+    }
+}
+
+fn exchange(fd: i32, request: Request) -> Ack needs { std.os.Libc } fails { blood.dev.Fallback } {
+    send(fd, request)?
+    receive<Ack>(fd, 30000)?
+}
+
+/// A connect queued at idle expiry or LRU eviction can succeed without ever being accepted.
+/// Retry a lost connection once under the spawn lock, before authorization.
+/// A supervisor refusal is final even if it has already closed the socket.
+fn ready(mut request: Request) -> (i32, Ack) needs { std.os.Libc, LocalSys, std.sys.Fs } fails { blood.dev.Fallback } {
+    let idle_ms = blood.dev.worker_idle_ms("BLOOD_WORKER_IDLE_MS")
+    request.one_shot = idle_ms == 0
+    let mode = DialMode.Fast
+    loop {
+        let fd = connect(request.image, mode, idle_ms)?
+        match (try exchange(fd, request)) {
+            .Ok(ack) => {
+                if ack.reason == "" { return (fd, ack) }
+                std.sys.close_raw(fd)
+                fail decline(ack.reason)
+            }
+            .Err(e) => {
+                let retry = mode is .Fast && blood.dev.readable(fd, 0)
+                std.sys.close_raw(fd)
+                if !retry { fail e }
+                mode = .Locked
+            }
+        }
+    }
+}
+
+pub fn preflight(image: Image) -> Ack needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if !std.os.linux() { fail decline("requires Linux") }
+    provide { LocalSys, std.sys.SystemFs } {
+        let req = Request { image: image.clone() }
+        let (fd, ack) = ready(mut req)?
+        std.sys.close_raw(fd)
+        ack
+    }
+}
+
+fn process_env() -> Vec<str> fails { blood.dev.Fallback } {
+    let env: Vec<str> = []
+    provide { std.sys.SystemEnv } {
+        for entry in std.sys.Env.vars_bytes() {
+            let k: str = std.bytes.to_str(entry.key.view_of()) ?? fail decline("non-UTF8 environment")
+            let v: str = std.bytes.to_str(entry.value.view_of()) ?? fail decline("non-UTF8 environment")
+            env.push("${k}=${v}")
+        }
+    }
+    env
+}
+
+fn current_dir() -> str fails { blood.dev.Fallback } {
+    provide { std.sys.FsSys } { std.sys.cwd() ?? fail decline("read current directory") }
+}
+
+priv fn cached_or_load<T: std.Clone + std.Storable>(mut slot: Option<T>, keep: bool, load: || -> Result<T, blood.dev.Fallback>) -> Result<T, blood.dev.Fallback> {
+    if !keep {
+        return match std.mem.take(mut slot) {
+            .Some(cached) => .Ok(cached)
+            .None => load()
+        }
+    }
+    if slot is .Some(cached) { return .Ok(cached.clone()) }
+    match load() {
+        .Ok(loaded) => { slot = .Some(loaded.clone()); .Ok(loaded) }
+        .Err(err) => .Err(err)
+    }
+}
+
+/// The launcher is not a test retry path. Distinguishes pre-commit declines (safe to fall back
+/// to `posix_spawn`) from post-commit runner errors (never retried).
+pub fn run_worker_checked(image: Image, cmds: Vec<std.sys.Command>, width: u64) -> RunWorkerResult needs { std.os.Libc } {
+    if !std.os.linux() || cmds.len() == 0 || width == 0 { return .Declined("invalid x64 test window") }
+    let cases: Vec<blood.dev.WorkerCase> = Vec.with_capacity(cmds.len())
+    let default_env: Option<Vec<str>> = .None
+    let default_cwd: Option<str> = .None
+    let remaining = cmds.len()
+    let limit: u64 = 15000
+    for c in cmds {
+        remaining -= 1u64
+        if c.program != cmds[0].program { return .Declined("mixed programs") }
+        let env = match c.env.clone() {
+            .Some(e) => e
+            .None => match cached_or_load(mut default_env, remaining > 0u64, || try process_env()) {
+                .Ok(e) => e
+                .Err(blood.dev.Fallback { reason }) => return .Declined(reason)
+            }
+        }
+        let cwd = if c.cwd == "" {
+            match cached_or_load(mut default_cwd, remaining > 0u64, || try current_dir()) {
+                .Ok(d) => d
+                .Err(blood.dev.Fallback { reason }) => return .Declined(reason)
+            }
+        } else { c.cwd.clone() }
+        if !cwd.starts_with("/") { return .Declined("relative test directory") }
+        cases.push(blood.dev.WorkerCase { args: c.args.clone(), cwd, env, timeout_ns: c.timeout_ns })
+        if c.timeout_ns == 0 { limit = 2147483647 }
+        else if limit < 2147483647 { limit += c.timeout_ns / 1000000 + 1 }
+    }
+    provide { LocalSys, std.sys.SystemFs } {
+        let req = Request { image: image.clone(), program: cmds[0].program.clone(), cases, width }
+        let (fd, _) = match (try ready(mut req)) {
+            .Ok(pair) => pair
+            .Err(blood.dev.Fallback { reason }) => return .Declined(reason)
+        }
+        defer std.sys.close_raw(fd)
+        match (try {
+            send(fd, true)?
+            let head_ms = if limit > 2147483647 { 2147483647i32 } else { limit.to_i32() }
+            let seen = receive_observed_reply(fd, cmds.len(), head_ms)?
+            let direct = witnessed(image.roots, cmds, seen.entered)?
+            TestOutputs { batch: blood.dev.worker_results(seen.reply), direct }
+        }) {
+            .Ok(out) => .Ran(out)
+            .Err(blood.dev.Fallback { reason }) => .Failed(reason)
+        }
+    }
+}
+
+/// The launcher is not a test retry path. Once the commit byte leaves the
+/// compiler, lost replies and setup failures are explicit runner errors.
+pub fn run_worker(image: Image, cmds: Vec<std.sys.Command>, width: u64) -> TestOutputs needs { std.os.Libc } fails { blood.dev.Fallback } {
+    match run_worker_checked(image, cmds, width) {
+        .Ran(out) => out
+        .Declined(reason) => fail decline(reason)
+        .Failed(reason) => fail decline(reason)
+    }
+}

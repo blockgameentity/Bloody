@@ -1,0 +1,1390 @@
+/// Layer 4 dependencies (`std`, `defs`, `utf`, `value`, `regex_ere`).
+/// Owns `InputReader`, `RecordState`, lazy SIMD field splitting, and record-aware `pin_slot`
+/// (kept out of `value.blood` so the module DAG stays strictly acyclic).
+namespace bawk2;
+
+priv const IO_CHUNK: u64 = 65_536u64;
+priv const COMPACT_THRESHOLD: u64 = 32_768u64;
+priv const SMALL_READ_MARK: u64 = 4_088u64;
+priv const MAX_REBUILD_RESERVE: u64 = 1_048_576u64;
+
+/// Tag bit (bit 63) inside `FieldRef.hi_tag` distinguishing a modified field index (`mod_fields[lo]`)
+/// from an unmodified 0-based byte span (`lo..hi_tag`). Safe because `MAX_STR_BYTES = 1 GiB`.
+pub const FIELD_MOD_BIT: u64 = 1u64 << 63;
+
+/// Packed 16-byte field entry inside `RecordState.fields`.
+/// Unmodified spans store 0-based `u64` byte offsets relative to the active record start
+/// (`rec.owned_rec[lo..hi]` when `is_owned`, or `reader_buf[borrow_lo + lo..borrow_lo + hi]`
+/// when borrowed), so `detach_rec0` preserves every existing span without rebasing.
+@repr(C)
+@derive(Copy, std.Eq, std.Show)
+pub struct FieldRef {
+    pub lo: u64,
+    pub hi_tag: u64,
+}
+
+@inline(always)
+pub fn FieldRef.span(lo: u64, hi: u64) -> FieldRef { FieldRef { lo, hi_tag: hi } }
+
+@inline(always)
+pub fn FieldRef.modified(idx: u32) -> FieldRef { FieldRef { lo: idx.to_u64(), hi_tag: FIELD_MOD_BIT } }
+
+@inline(always)
+pub fn FieldRef.is_modified(f: FieldRef) -> bool { (f.hi_tag & FIELD_MOD_BIT) != 0u64 }
+
+@inline(always)
+pub fn FieldRef.mod_idx(f: FieldRef) -> u32 { f.lo.to_u32() }
+
+@inline(always)
+pub fn FieldRef.hi(f: FieldRef) -> u64 { f.hi_tag }
+
+/// Structurally linear backing source for an `InputReader`.
+pub enum ReaderSource {
+    Closed,
+    Stdin,
+    File { fd: std.os.Fd },
+    Pipe { child: std.sys.ReadPipeChild },
+    Mem,
+}
+
+/// Streaming input reader starting empty (staying inside 4 KiB on tiny streams) and scaling to
+/// a reused 64 KiB buffer on multi-chunk streams. `buf_gen` increments whenever `buf` is reset,
+/// compacted, refilled, or edited in place so borrowed output slices cannot outlive it.
+pub struct InputReader {
+    pub id: u32,
+    pub buf_gen: u64,
+    pub src: ReaderSource,
+    pub buf: std.bytes.Bytes,
+    pub pos: u64,
+    pub eof: bool,
+    pub at_stream_start: bool,
+    pub has_filled_4k: bool,
+}
+
+pub fn InputReader.closed(id: u32) -> InputReader {
+    InputReader { id, buf_gen: 0, src: ReaderSource.Closed, buf: std.bytes.Bytes.new(), pos: 0, eof: true, at_stream_start: false, has_filled_4k: false }
+}
+
+pub fn InputReader.from_stdin(id: u32) -> InputReader {
+    InputReader { id, buf_gen: 0, src: ReaderSource.Stdin, buf: std.bytes.Bytes.new(), pos: 0, eof: false, at_stream_start: true, has_filled_4k: false }
+}
+
+pub fn InputReader.from_mem(id: u32, move data: std.bytes.Bytes) -> InputReader {
+    InputReader { id, buf_gen: 0, src: ReaderSource.Mem, buf: move data, pos: 0, eof: true, at_stream_start: true, has_filled_4k: true }
+}
+
+priv fn close_reader_source(move src: ReaderSource) needs { std.sys.Fs, std.sys.Process } {
+    match move src {
+        .Closed | .Stdin | .Mem => (),
+        .File { fd } => std.sys.Fs.close_quiet(move fd),
+        .Pipe { child } => {
+            let _ = (try std.sys.ReadPipeChild.close(move child)).ok()
+        },
+    }
+}
+
+pub fn InputReader.close(move r: InputReader) needs { std.sys.Fs, std.sys.Process } {
+    let InputReader { src, .. } = move r
+    close_reader_source(move src)
+}
+
+/// Replaces `r.src` with `next_src`, resets reader framing state, and returns the previous source
+/// so callers (such as `close(cmd)`) can observe a closed pipe's wait status.
+pub fn InputReader.take_source(mut r: InputReader, move next_src: ReaderSource) -> ReaderSource {
+    let prev: ReaderSource = std.mem.replace(mut r.src, move next_src)
+    r.buf.clear()
+    r.pos = 0
+    r.buf_gen += 1
+    r.eof = (r.src is ReaderSource.Closed) || (r.src is ReaderSource.Mem)
+    r.at_stream_start = true
+    r.has_filled_4k = false
+    move prev
+}
+
+/// Replaces `r.src` with `next_src`, closing the previous `Fd` or `ReadPipeChild` if any.
+pub fn InputReader.reset_source(mut r: InputReader, move next_src: ReaderSource) needs { std.sys.Fs, std.sys.Process } {
+    let prev: ReaderSource = r.take_source(move next_src)
+    close_reader_source(move prev)
+}
+
+/// Active record state with lazy 0-based `FieldRef` splitting and snapshotted `saved_fs`.
+/// Invariant: `split_done == false && split_cursor == rec_len` (with `rec_len > 0`) holds iff a
+/// non-whitespace separator ended right at `rec_len` and its trailing empty field is pending.
+pub struct RecordState {
+    pub is_owned: bool,
+    pub borrow_lo: u64,
+    pub borrow_hi: u64,
+    pub owned_rec: std.bytes.Bytes,
+    pub saved_fs: FsSnap,
+    pub fields: Vec<FieldRef>,
+    pub mod_fields: Vec<Val>,
+    pub mod_count: u64,
+    pub split_cursor: u64,
+    pub split_done: bool,
+    pub rec0_dirty: bool,
+    pub rec0_strnum: bool,
+    /// Exact assigned `Val` (`Int`, `Float`, or `Uninit` — never owns a `StrPool` `StrId`)
+    /// when `$0` was written directly via `$0 = expr` or `++$0`/`--$0`.
+    /// Invariant: `rec0_val is .Some(_)` implies `is_owned && !rec0_dirty && !rec0_strnum`.
+    pub rec0_val: Option<Val> = Option.None,
+    pub gen: u64,
+    pub last_hash_fk: u32 = 0u32,
+    pub last_hash_val: u64 = 0u64,
+}
+
+pub fn RecordState.new() -> RecordState {
+    RecordState {
+        is_owned: true, borrow_lo: 0, borrow_hi: 0, owned_rec: std.bytes.Bytes.new(),
+        saved_fs: FsSnap.DefaultSpace, fields: [], mod_fields: [], mod_count: 0,
+        split_cursor: 0, split_done: true, rec0_dirty: false, rec0_strnum: false, rec0_val: Option.None, gen: 0,
+        last_hash_fk: 0u32, last_hash_val: 0u64,
+    }
+}
+
+priv fn clear_mod_fields(mut rec: RecordState, mut pool: StrPool) {
+    let n: u64 = rec.mod_fields.len()
+    if n > 0 {
+        for i in 0..n { drop_slot(mut pool, mut rec.mod_fields[i]) }
+        rec.mod_fields.clear()
+    }
+    rec.mod_count = 0
+}
+
+/// Drops all `mod_fields` `StrId`s into `pool` and clears record state for a new record.
+pub fn RecordState.reset(mut rec: RecordState, mut pool: StrPool) {
+    clear_mod_fields(mut rec, mut pool)
+    rec.fields.clear()
+    rec.owned_rec.clear()
+    rec.is_owned = true
+    rec.borrow_lo = 0
+    rec.borrow_hi = 0
+    rec.split_cursor = 0
+    rec.split_done = true
+    rec.rec0_dirty = false
+    rec.rec0_strnum = false
+    rec.rec0_val = Option.None
+    rec.last_hash_val = 0u64
+    rec.gen += 1
+}
+
+/// Copies borrowed `$0` into `rec.owned_rec` if currently backed by `reader_buf`.
+/// Existing `FieldRef.span` entries stay valid without rebasing because spans are 0-based.
+pub fn RecordState.detach_rec0(mut rec: RecordState, reader_buf: [u8]) {
+    if !rec.is_owned {
+        rec.owned_rec.clear()
+        if rec.borrow_hi > rec.borrow_lo {
+            rec.owned_rec.push_bytes(reader_buf[rec.borrow_lo..rec.borrow_hi])
+        }
+        rec.is_owned = true
+        rec.borrow_lo = 0
+        rec.borrow_hi = 0
+    }
+}
+
+// ============================================================================
+// Internal `Bytes` / I/O Helpers (isolated for future `std` migration)
+// ============================================================================
+
+priv fn format_io_error(err: std.sys.IoError) -> RuntimeError {
+    let msg: str = "error reading input: "
+    err.show(mut msg)
+    RuntimeError { msg }
+}
+
+priv fn format_regex_error(err: RegexError) -> RuntimeError {
+    match err {
+        .Invalid { msg } => RuntimeError { msg: msg.clone() },
+        .TooDeep => RuntimeError { msg: "regex RS nesting exceeds limit" },
+        .BudgetExceeded => RuntimeError { msg: "regex cache budget exceeded" },
+    }
+}
+
+/// Drops consumed prefix bytes while retaining 1 consumed sentinel byte once `!at_stream_start`,
+/// keeping `pos >= 1` so `^` anchoring (`anchor_zero = 0`) in regex `RS` never fires mid-stream.
+priv fn compact_reader_buf(mut r: InputReader) {
+    if r.pos == 0 { return }
+    if r.at_stream_start {
+        r.buf.consume(r.pos)
+        r.pos = 0
+        r.buf_gen += 1
+    } else if r.pos > 1 {
+        r.buf.consume(r.pos - 1)
+        r.pos = 1
+        r.buf_gen += 1
+    }
+}
+
+priv fn read_source_once(src: ReaderSource, mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match src {
+        .Stdin => std.sys.Stdio.read_in(mut buf)?,
+        .File { fd } => std.sys.Fs.read_some(fd, mut buf)?,
+        .Closed | .Mem | .Pipe { .. } => 0u64,
+    }
+}
+
+priv fn read_pipe_once(mut r: InputReader) -> u64 needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let prev: ReaderSource = std.mem.replace(mut r.src, ReaderSource.Closed)
+    match move prev {
+        .Pipe { child } => {
+            let c: std.sys.ReadPipeChild = move child
+            let rr: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.ReadPipeChild.read_some(mut c, mut r.buf)?)
+            } catch {
+                e => .Err(e),
+            }
+            let gone: ReaderSource = std.mem.replace(mut r.src, ReaderSource.Pipe { child: move c })
+            close_reader_source(move gone)
+            match rr {
+                .Ok(n) => n,
+                .Err(e) => fail e,
+            }
+        },
+        other => {
+            let gone: ReaderSource = std.mem.replace(mut r.src, move other)
+            close_reader_source(move gone)
+            0u64
+        },
+    }
+}
+
+/// Compacts consumed prefix bytes when worthwhile and appends another chunk from `r.src`.
+/// Returns `true` if at least one byte arrived, `false` on EOF.
+priv fn fill_reader_more(mut r: InputReader) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { RuntimeError } {
+    if r.eof { return false }
+    if r.pos >= COMPACT_THRESHOLD || (r.pos > 1 && r.buf.len() > IO_CHUNK - 4_096u64) {
+        compact_reader_buf(mut r)
+    }
+    if r.has_filled_4k && r.buf.len() < IO_CHUNK {
+        r.buf.reserve(IO_CHUNK - r.buf.len())
+    }
+    let before: u64 = r.buf.len()
+    let got: u64 = if r.src is ReaderSource.Pipe { .. } {
+        try { read_pipe_once(mut r)? } catch { err => fail format_io_error(err) }
+    } else {
+        try { read_source_once(r.src, mut r.buf)? } catch { err => fail format_io_error(err) }
+    }
+    if got == 0 || r.buf.len() == before {
+        r.eof = true
+        return false
+    }
+    r.buf_gen += 1
+    if r.buf.len() >= SMALL_READ_MARK { r.has_filled_4k = true }
+    true
+}
+
+// ============================================================================
+// Record Framing (`RS`: single-byte, paragraph, streaming literal, regex)
+// ============================================================================
+
+/// Returns a complete single-byte-delimited record already in `r.buf` without allocation.
+/// When `crlf` is `true` and `sep == '\n'`, strips one `\r` immediately preceding `\n`.
+@inline(always)
+@overflow(wrap)
+priv fn rec_mask64(s: [u8], at: u64, b: u8) -> u64 {
+    let vb: simd<u8, 32> = std.simd.u8x32.splat(b)
+    let m0: u32 = (std.simd.u8x32.load(s, at) == vb).bitmask()
+    let m1: u32 = (std.simd.u8x32.load(s, at + 32) == vb).bitmask()
+    m0.to_u64() | (m1.to_u64() << 32)
+}
+
+@cold
+@overflow(wrap)
+priv fn take_delimited_far(view: [u8], from: u64, len: u64, sep: u8) -> u64 {
+    std.bytes.find_byte(view, from, len, sep)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn take_delimited_for(mut r: InputReader, sep: u8, crlf: bool) -> Option<(u64, u64)> {
+    let len: u64 = r.buf.len()
+    let start: u64 = r.pos
+    if start >= len { return .None }
+    let view: [u8] = r.buf.view_of()
+    let rem: u64 = len - start
+    let hit: u64 = if rem >= 64 {
+        let m0: u64 = rec_mask64(view, start, sep)
+        if m0 != 0 {
+            start + m0.trailing_zeros()
+        } else if rem >= 128 {
+            let m1: u64 = rec_mask64(view, start + 64, sep)
+            if m1 != 0 { start + 64 + m1.trailing_zeros() } else { take_delimited_far(view, start + 128, len, sep) }
+        } else {
+            take_delimited_far(view, start + 64, len, sep)
+        }
+    } else {
+        std.bytes.find_byte(view, start, len, sep)
+    }
+    if hit >= len { return .None }
+    r.pos = hit + 1
+    r.at_stream_start = false
+    let end: u64 = if crlf && sep == '\n' && hit > start && view[hit - 1] == '\r' { hit - 1 } else { hit };
+    .Some((start, end))
+}
+
+@inline(always)
+priv fn take_eof_tail(mut r: InputReader, blen: u64) -> Option<(u64, u64)> {
+    if r.pos >= blen { return .None }
+    let start: u64 = r.pos
+    r.pos = blen
+    r.at_stream_start = false
+    .Some((start, blen))
+}
+
+priv fn scan_single_byte_rs(mut r: InputReader, sep: u8, crlf: bool) -> Option<(u64, u64)> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { RuntimeError } {
+    loop {
+        if take_delimited_for(mut r, sep, crlf) is .Some(span) { return .Some(span) }
+        if r.eof {
+            return take_eof_tail(mut r, r.buf.len())
+        }
+        let _ = fill_reader_more(mut r)?
+    }
+}
+
+/// Compacts intra-paragraph `\r\n` pairs to `\n` in place inside `buf[start..end]`, leaving lone
+/// interior `\r` and a trailing `\r` at `end - 1` untouched. Returns the compacted end offset.
+priv fn compact_crlf_in_place(mut buf: std.bytes.Bytes, start: u64, end: u64) -> u64 {
+    let first_cr: u64 = std.bytes.find_byte(buf.view_of(), start, end, '\r')
+    if first_cr >= end { return end }
+    let r_idx: u64 = first_cr
+    let w_idx: u64 = first_cr
+    while r_idx < end {
+        let b: u8 = buf.byte(r_idx)
+        if b == '\r' && r_idx + 1 < end && buf.byte(r_idx + 1) == '\n' {
+            buf.set(w_idx, '\n')
+            w_idx += 1
+            r_idx += 2
+        } else {
+            if w_idx != r_idx { buf.set(w_idx, b) }
+            w_idx += 1
+            r_idx += 1
+        }
+    }
+    w_idx
+}
+
+/// Advances past complete `\n` and `\r\n` sequences inside `view[from..blen]`, stopping before a
+/// trailing `\r` at `blen - 1` so the next call resolves any chunk-split `\r|\n`.
+@inline
+priv fn skip_crlf_blank_tail(view: [u8], from: u64, blen: u64) -> u64 {
+    let skip_end: u64 = from
+    while skip_end < blen {
+        let b: u8 = view[skip_end]
+        if b == '\n' {
+            skip_end += 1
+        } else if b == '\r' && skip_end + 1 < blen && view[skip_end + 1] == '\n' {
+            skip_end += 2
+        } else {
+            break
+        }
+    }
+    skip_end
+}
+
+@overflow(wrap)
+priv fn scan_paragraph_rs(mut r: InputReader, crlf: bool) -> Option<(u64, u64)> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { RuntimeError } {
+    loop {
+        let blen: u64 = r.buf.len()
+        let need_more: bool = false
+        while r.pos < blen {
+            let b: u8 = r.buf.byte(r.pos)
+            if b == '\n' {
+                r.pos += 1
+            } else if crlf && b == '\r' {
+                if r.pos + 1 < blen {
+                    if r.buf.byte(r.pos + 1) == '\n' { r.pos += 2 } else { break }
+                } else {
+                    if !r.eof { need_more = true }
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        if !need_more && r.pos < blen { break }
+        if r.eof {
+            if r.pos >= blen { return .None }
+            break
+        }
+        let _ = fill_reader_more(mut r)?
+    }
+    let search_from: u64 = r.pos
+    loop {
+        let blen: u64 = r.buf.len()
+        let cur: u64 = search_from
+        let found: bool = false
+        let found_end: u64 = 0
+        let found_skip: u64 = 0;
+        {
+            let view: [u8] = r.buf.view_of()
+            while cur < blen {
+                let nl: u64 = std.bytes.find_byte(view, cur, blen, '\n')
+                if nl >= blen { cur = blen; break }
+                if nl + 1 >= blen { cur = nl; break }
+                let next_b: u8 = view[nl + 1]
+                let sep_len: u64 = if next_b == '\n' {
+                    2u64
+                } else if crlf && next_b == '\r' {
+                    if nl + 2 >= blen { cur = nl; break }
+                    if view[nl + 2] == '\n' { 3u64 } else { 0u64 }
+                } else { 0u64 }
+                if sep_len > 0u64 {
+                    found = true
+                    found_end = if crlf && nl > r.pos && view[nl - 1] == '\r' { nl - 1 } else { nl }
+                    found_skip = if crlf {
+                        skip_crlf_blank_tail(view, nl + sep_len, blen)
+                    } else {
+                        let se: u64 = nl + 2
+                        while se < blen && view[se] == '\n' { se += 1 }
+                        se
+                    }
+                    break
+                }
+                cur = nl + 1
+            }
+        }
+        if !found && r.eof {
+            if r.pos >= blen { return .None }
+            let rec_end: u64 = blen
+            while rec_end > r.pos && r.buf.byte(rec_end - 1) == '\n' {
+                rec_end -= 1
+                if crlf && rec_end > r.pos && r.buf.byte(rec_end - 1) == '\r' { rec_end -= 1 }
+            }
+            found = true
+            found_end = rec_end
+            found_skip = blen
+        }
+        if found {
+            let start: u64 = r.pos
+            r.pos = found_skip
+            r.at_stream_start = false
+            let out_end: u64 = if crlf {
+                let oe: u64 = compact_crlf_in_place(mut r.buf, start, found_end)
+                if oe != found_end { r.buf_gen += 1 }
+                oe
+            } else { found_end }
+            return .Some((start, out_end))
+        }
+        let old_pos: u64 = r.pos
+        let _ = fill_reader_more(mut r)?
+        let consumed: u64 = old_pos - r.pos
+        search_from = if cur >= consumed { cur - consumed } else { r.pos }
+    }
+}
+
+/// Returns `true` iff `pat` contains no POSIX ERE metacharacters.
+priv fn is_pure_literal_ere(pat: [u8]) -> bool {
+    for i in 0..pat.len {
+        let c: u8 = pat[i]
+        if c == '^' || c == '$' || c == '.' || c == '*' || c == '+' || c == '?'
+            || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}'
+            || c == '|' || c == '\\'
+        {
+            return false
+        }
+    }
+    true
+}
+
+/// Valid UTF-8 is self-synchronizing, so byte-level literal matches in UTF-8 mode always align
+/// on character-unit boundaries even in streams with isolated malformed bytes.
+@inline
+priv fn is_streaming_literal_rs(rs: [u8], enc: Encoding) -> bool {
+    if !is_pure_literal_ere(rs) { return false }
+    if enc is Encoding.Single { return true }
+    std.bytes.is_valid_utf8(rs)
+}
+
+/// True streaming scanner for fixed literal multi-char `RS` (`L = rs.len >= 2`), keeping only a
+/// bounded `L - 1` byte carry across refills and delegating search to `utf.find_bytes_from`.
+priv fn scan_literal_rs(mut r: InputReader, rs: [u8]) -> Option<(u64, u64)> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { RuntimeError } {
+    let needle_len: u64 = rs.len
+    let search_from: u64 = r.pos
+    loop {
+        let blen: u64 = r.buf.len()
+        if search_from <= blen && blen - search_from >= needle_len {
+            match find_bytes_from(r.buf.view_of(), search_from, rs) {
+                .Some(hit) => {
+                    let start: u64 = r.pos
+                    r.pos = hit + needle_len
+                    r.at_stream_start = false
+                    return .Some((start, hit))
+                },
+                .None => { search_from = blen - (needle_len - 1) },
+            }
+        }
+        if r.eof {
+            return take_eof_tail(mut r, blen)
+        }
+        let old_pos: u64 = r.pos
+        let _ = fill_reader_more(mut r)?
+        let consumed: u64 = old_pos - r.pos
+        search_from = if search_from >= consumed { search_from - consumed } else { r.pos }
+    }
+}
+
+/// Buffers remaining bytes of `r` through EOF (retaining at most 1 consumed sentinel byte for
+/// `^` anchoring), failing `RuntimeError` if unconsumed bytes exceed `limit`.
+priv fn buffer_to_eof_bounded(mut r: InputReader, limit: u64) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { RuntimeError } {
+    if !r.eof {
+        compact_reader_buf(mut r)
+        loop {
+            let blen: u64 = r.buf.len()
+            if blen > r.pos && blen - r.pos > limit {
+                fail RuntimeError { msg: "regex RS input exceeds maximum buffered size" }
+            }
+            if r.eof { break }
+            let _ = fill_reader_more(mut r)?
+        }
+    }
+    let final_len: u64 = r.buf.len()
+    if final_len > r.pos && final_len - r.pos > limit {
+        fail RuntimeError { msg: "regex RS input exceeds maximum buffered size" }
+    }
+    r.pos < final_len
+}
+
+priv fn finish_regex_rs(mut r: InputReader, chosen: Option<MatchSpan>, blen: u64) -> (u64, u64) {
+    let start: u64 = r.pos
+    r.at_stream_start = false
+    match chosen {
+        .Some(sp) => { r.pos = sp.hi; (start, sp.lo) },
+        .None => { r.pos = blen; (start, blen) },
+    }
+}
+
+/// General regex `RS` scanner: buffers through EOF up to `limit` (`MAX_REGEX_RS_BYTES`)
+/// so leftmost-longest semantics (`"a.*z|b"` on `"abx" + "z"`) never commit prematurely.
+priv fn scan_regex_rs_cached(
+    mut r: InputReader, rs: [u8], mut re_cache: RegexCache, enc: Encoding, limit: u64,
+) -> Option<(u64, u64)> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { RuntimeError } {
+    if !buffer_to_eof_bounded(mut r, limit)? { return .None }
+    let handle: RegexHandle = try { re_cache.get_or_compile(rs, enc, false, false)? } catch { err => fail format_regex_error(err) }
+    let blen: u64 = r.buf.len()
+    let search_from: u64 = r.pos
+    let chosen: Option<MatchSpan> = .None
+    while search_from <= blen {
+        match re_cache.find_from(handle, r.buf.view_of(), search_from, 0) {
+            .None => break,
+            .Some(sp) => {
+                if sp.hi > sp.lo { chosen = .Some(sp); break }
+                if sp.lo >= blen { break }
+                search_from = sp.lo + decode_unit(r.buf.view_of(), sp.lo, enc).byte_len
+            },
+        }
+    }
+    .Some(finish_regex_rs(mut r, chosen, blen))
+}
+
+// ============================================================================
+// Snapshotted `FS` & Lazy SIMD Field Splitting
+// ============================================================================
+
+@inline
+priv fn promote_paragraph_fs(fs_snap: FsSnap) -> FsSnap {
+    match fs_snap {
+        .SingleByte { sep } => if sep == '\n' { fs_snap } else { FsSnap.ParagraphByte { sep } },
+        .Regex { handle } => FsSnap.ParagraphRegex { handle },
+        _ => fs_snap,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn accept_borrowed_record_fast(mut rec: RecordState, mut pool: StrPool, lo: u64, hi: u64, fs_snap: FsSnap) {
+    if rec.mod_fields.len() > 0 { clear_mod_fields(mut rec, mut pool) }
+    rec.fields.clear()
+    if !rec.owned_rec.is_empty() { rec.owned_rec.clear() }
+    rec.is_owned = false
+    rec.borrow_lo = lo
+    rec.borrow_hi = hi
+    rec.saved_fs = fs_snap
+    rec.split_cursor = 0
+    rec.split_done = lo == hi
+    rec.rec0_dirty = false
+    rec.rec0_strnum = true
+    rec.rec0_val = Option.None
+    rec.last_hash_val = 0u64
+    rec.gen += 1
+}
+
+priv fn accept_borrowed_record(mut rec: RecordState, mut pool: StrPool, lo: u64, hi: u64, fs_snap: FsSnap, is_paragraph: bool) {
+    if rec.mod_fields.len() == 0 { rec.mod_count = 0 }
+    let snap: FsSnap = if is_paragraph { promote_paragraph_fs(fs_snap) } else { fs_snap }
+    accept_borrowed_record_fast(mut rec, mut pool, lo, hi, snap)
+}
+
+/// 32-byte SIMD scan for the first `' '`, `'\t'`, or `'\n'` at or after `from` in `rec`.
+@inline(always)
+@overflow(wrap)
+priv fn find_awk_ws(rec: [u8], from: u64) -> u64 {
+    let n: u64 = rec.len
+    let at: u64 = from
+    if at <= n && n - at >= 32 {
+        let vsp: simd<u8, 32> = std.simd.u8x32.splat(' ')
+        let vtb: simd<u8, 32> = std.simd.u8x32.splat('\t')
+        let vnl: simd<u8, 32> = std.simd.u8x32.splat('\n')
+        while n - at >= 32 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(rec, at)
+            let m: u32 = ((v == vsp) | (v == vtb) | (v == vnl)).bitmask()
+            if m != 0u32 { return at + m.to_u64().trailing_zeros() }
+            at += 32
+        }
+    }
+    while at < n {
+        let b: u8 = rec[at]
+        if b == ' ' || b == '\t' || b == '\n' { return at }
+        at += 1
+    }
+    n
+}
+
+/// 32-byte SIMD scan for the first byte NOT in `{' ', '\t', '\n'}` at or after `from` in `rec`.
+@inline(always)
+@overflow(wrap)
+priv fn skip_awk_ws(rec: [u8], from: u64) -> u64 {
+    let n: u64 = rec.len
+    let at: u64 = from
+    while at < n {
+        let b: u8 = rec[at]
+        if b != ' ' && b != '\t' && b != '\n' { return at }
+        at += 1
+        if n - at >= 32 && (rec[at] == ' ' || rec[at] == '\t' || rec[at] == '\n') {
+            let vsp: simd<u8, 32> = std.simd.u8x32.splat(' ')
+            let vtb: simd<u8, 32> = std.simd.u8x32.splat('\t')
+            let vnl: simd<u8, 32> = std.simd.u8x32.splat('\n')
+            while n - at >= 32 {
+                let v: simd<u8, 32> = std.simd.u8x32.load(rec, at)
+                let ws_mask: u32 = ((v == vsp) | (v == vtb) | (v == vnl)).bitmask()
+                if ws_mask != 0xffff_ffffu32 {
+                    return at + (ws_mask ^ 0xffff_ffffu32).to_u64().trailing_zeros()
+                }
+                at += 32
+            }
+        }
+    }
+    n
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn drain_ws_chunk(rec: [u8], ws_mask: u64, non_ws_all: u64, width: u64, want: u64, mut fields: Vec<FieldRef>, mut cur: u64) {
+    let off: u64 = 0
+    while off < width && fields.len() < want {
+        let rem_non_ws: u64 = non_ws_all >> off
+        if rem_non_ws == 0 { cur += width; off = width + 1; break }
+        let tok_off: u64 = off + rem_non_ws.trailing_zeros()
+        let tok_lo: u64 = cur + tok_off
+        let rem_ws: u64 = ws_mask >> tok_off
+        if rem_ws == 0 {
+            let tok_hi: u64 = find_awk_ws(rec, cur + width)
+            fields.push(FieldRef.span(tok_lo, tok_hi))
+            cur = tok_hi
+            off = width + 1
+            break
+        }
+        let tok_len: u64 = rem_ws.trailing_zeros()
+        fields.push(FieldRef.span(tok_lo, tok_lo + tok_len))
+        off = tok_off + tok_len
+    }
+    if off <= width { cur += off }
+}
+
+@inline(always)
+priv fn rec_mask32(rec: [u8], at: u64, sep: u8) -> u64 {
+    let vsep: simd<u8, 32> = std.simd.u8x32.splat(sep)
+    (std.simd.u8x32.load(rec, at) == vsep).bitmask().to_u64()
+}
+
+/// Bitmask of `sep` in `rec[scan_from..n]` via one overlapping 32-byte load.
+/// Requires `n >= 32`, `n <= rec.len()`, `scan_from < n`, and `n - scan_from < 32`.
+@inline(always)
+@overflow(wrap)
+priv fn rec_tail_mask32(rec: [u8], scan_from: u64, n: u64, sep: u8) -> u64 {
+    let tail_at: u64 = n - 32
+    rec_mask32(rec, tail_at, sep) >> (scan_from - tail_at)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn drain_nth_mask(mask_in: u64, scan_from: u64, mut cur: u64, mut rem: u64) -> Option<(u64, u64)> {
+    let mask: u64 = mask_in
+    while mask != 0 {
+        let hit: u64 = scan_from + mask.trailing_zeros()
+        if rem == 1 { return .Some((cur, hit)) }
+        rem -= 1
+        cur = hit + 1
+        mask = mask & (mask - 1)
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn split_default_space(rec: [u8], want: u64, mut fields: Vec<FieldRef>, mut cursor: u64, mut done: bool) {
+    let n: u64 = rec.len
+    let cur: u64 = cursor
+    while fields.len() < want && cur <= n && n - cur >= 64 {
+        let ws_mask: u64 = std.bytes.mask64_3(rec, cur, ' ', '\t', '\n')
+        if ws_mask == 0xffff_ffff_ffff_ffffu64 { cur += 64; continue }
+        let non_ws_all: u64 = ws_mask ^ 0xffff_ffff_ffff_ffffu64
+        drain_ws_chunk(rec, ws_mask, non_ws_all, 64, want, mut fields, mut cur)
+        if cur >= n { cursor = n; done = true; return }
+    }
+    if fields.len() < want && cur <= n && n - cur >= 32 {
+        let vsp: simd<u8, 32> = std.simd.u8x32.splat(' ')
+        let vtb: simd<u8, 32> = std.simd.u8x32.splat('\t')
+        let vnl: simd<u8, 32> = std.simd.u8x32.splat('\n')
+        let v: simd<u8, 32> = std.simd.u8x32.load(rec, cur)
+        let ws_m: u64 = ((v == vsp) | (v == vtb) | (v == vnl)).bitmask().to_u64()
+        let non_m: u64 = (ws_m ^ 0xffff_ffffu64) & 0xffff_ffffu64
+        drain_ws_chunk(rec, ws_m, non_m, 32, want, mut fields, mut cur)
+        if cur >= n { cursor = n; done = true; return }
+    }
+    while fields.len() < want {
+        let tok_lo: u64 = skip_awk_ws(rec, cur)
+        if tok_lo >= n { cursor = n; done = true; return }
+        let tok_hi: u64 = find_awk_ws(rec, tok_lo + 1)
+        fields.push(FieldRef.span(tok_lo, tok_hi))
+        cur = tok_hi
+        if cur >= n { cursor = n; done = true; return }
+    }
+    cursor = cur
+}
+
+@inline
+@overflow(wrap)
+priv fn drain_sep_mask(mask_in: u64, scan_from: u64, want: u64, mut fields: Vec<FieldRef>, mut cur: u64) {
+    let mask: u64 = mask_in
+    while mask != 0 && fields.len() < want {
+        let hit: u64 = scan_from + mask.trailing_zeros()
+        fields.push(FieldRef.span(cur, hit))
+        cur = hit + 1
+        mask = mask & (mask - 1)
+    }
+}
+
+@overflow(wrap)
+priv fn split_byte_core(rec: [u8], sep: u8, also_nl: bool, want: u64, mut fields: Vec<FieldRef>, mut cursor: u64, mut done: bool) {
+    let n: u64 = rec.len
+    let cur: u64 = cursor
+    let scan_from: u64 = cur
+    while fields.len() < want && scan_from <= n && n - scan_from >= 64 {
+        let mask: u64 = if also_nl { std.bytes.mask64_2(rec, scan_from, sep, '\n') } else { rec_mask64(rec, scan_from, sep) }
+        if mask != 0 { drain_sep_mask(mask, scan_from, want, mut fields, mut cur) }
+        scan_from += 64
+    }
+    if !also_nl && fields.len() < want && n >= 32 && scan_from < n {
+        if n - scan_from >= 32 {
+            let mask: u64 = rec_mask32(rec, scan_from, sep)
+            if mask != 0 { drain_sep_mask(mask, scan_from, want, mut fields, mut cur) }
+            scan_from += 32
+        }
+        if fields.len() < want && scan_from < n {
+            let mask: u64 = rec_tail_mask32(rec, scan_from, n, sep)
+            if mask != 0 { drain_sep_mask(mask, scan_from, want, mut fields, mut cur) }
+            scan_from = n
+        }
+    }
+    if also_nl {
+        while fields.len() < want {
+            if cur == n { fields.push(FieldRef.span(n, n)); cursor = n; done = true; return }
+            let hit: u64 = std.bytes.find_byte2(rec, scan_from, n, sep, '\n')
+            if hit >= n { fields.push(FieldRef.span(cur, n)); cursor = n; done = true; return }
+            fields.push(FieldRef.span(cur, hit))
+            cur = hit + 1
+            scan_from = cur
+        }
+    } else {
+        let i: u64 = scan_from
+        while i < n && fields.len() < want {
+            if rec[i] == sep {
+                fields.push(FieldRef.span(cur, i))
+                cur = i + 1
+            }
+            i += 1
+        }
+        if fields.len() < want {
+            fields.push(FieldRef.span(cur, n))
+            cursor = n
+            done = true
+            return
+        }
+    }
+    cursor = cur
+}
+
+priv fn split_single_byte(rec: [u8], sep: u8, want: u64, mut fields: Vec<FieldRef>, mut cursor: u64, mut done: bool) {
+    split_byte_core(rec, sep, false, want, mut fields, mut cursor, mut done)
+}
+
+priv fn split_paragraph_byte(rec: [u8], sep: u8, want: u64, mut fields: Vec<FieldRef>, mut cursor: u64, mut done: bool) {
+    split_byte_core(rec, sep, true, want, mut fields, mut cursor, mut done)
+}
+
+@overflow(wrap)
+priv fn split_empty_chars(rec: [u8], enc: Encoding, want: u64, mut fields: Vec<FieldRef>, mut cursor: u64, mut done: bool) {
+    let n: u64 = rec.len
+    let cur: u64 = cursor
+    while fields.len() < want && cur < n {
+        let step: u64 = if enc is Encoding.Single || rec[cur] < 0x80u8 { 1 } else { decode_unit(rec, cur, enc).byte_len }
+        fields.push(FieldRef.span(cur, cur + step))
+        cur += step
+    }
+    cursor = cur
+    if cur >= n { done = true }
+}
+
+/// Returns the leftmost-longest separator between `re_hit` and `[nl, nl + 1)` when `also_nl` is true.
+@inline
+priv fn select_regex_sep(re_hit: Option<MatchSpan>, nl: u64, n: u64, also_nl: bool) -> Option<MatchSpan> {
+    if !also_nl || nl >= n { return re_hit }
+    let nl_span: MatchSpan = MatchSpan { lo: nl, hi: nl + 1 }
+    match re_hit {
+        .None => .Some(nl_span),
+        .Some(sp) => if sp.lo < nl || (sp.lo == nl && sp.hi >= nl + 1) { .Some(sp) } else { .Some(nl_span) },
+    }
+}
+
+@inline
+priv fn is_handle_paragraph_wrapped(cache: RegexCache, handle: RegexHandle) -> bool {
+    if !cache.is_live(handle) { return false }
+    cache.entries[handle.id.to_u64()].re is .Some(re) && re.paragraph_wrapped
+}
+
+/// Applies one regex-separator lookup result; returns `true` when splitting has reached EOF.
+@inline
+priv fn apply_regex_sep_step(
+    rec: [u8], sep_opt: Option<MatchSpan>, enc: Encoding,
+    mut fields: Vec<FieldRef>, mut cur: u64, mut search_at: u64, mut cursor: u64, mut done: bool,
+) -> bool {
+    let n: u64 = rec.len
+    match sep_opt {
+        .None => { fields.push(FieldRef.span(cur, n)); cursor = n; done = true; true },
+        .Some(sp) => {
+            if sp.hi <= sp.lo {
+                if sp.lo >= n { fields.push(FieldRef.span(cur, n)); cursor = n; done = true; return true }
+                search_at = sp.lo + decode_unit(rec, sp.lo, enc).byte_len
+                return false
+            }
+            fields.push(FieldRef.span(cur, sp.lo))
+            cur = sp.hi
+            search_at = sp.hi
+            false
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn split_regex_cached(
+    rec: [u8], handle: RegexHandle, also_nl: bool, enc: Encoding, want: u64,
+    mut fields: Vec<FieldRef>, mut cursor: u64, mut done: bool, mut re_cache: RegexCache,
+) {
+    let n: u64 = rec.len
+    let cur: u64 = cursor
+    let .Some(ridx) = re_cache.resolve_live_idx(handle) else {
+        if fields.len() < want {
+            fields.push(FieldRef.span(cur, n))
+            cursor = n
+            done = true
+        }
+        return
+    }
+    if !also_nl {
+        if re_cache.byteset_at_idx(ridx) is .Some((set, plus)) {
+            split_byteset_loop(rec, set, set, plus, want, mut fields, mut cursor, mut done)
+            return
+        }
+        if re_cache.byteset_seq_at_idx(ridx) is .Some((head, tail)) {
+            split_byteset_loop(rec, head, tail, true, want, mut fields, mut cursor, mut done)
+            return
+        }
+        if cur == 0 && fields.len() == 0 && (want == std.u64.MAX || n <= 256) && re_cache.fill_all_spans_idx(ridx, rec) {
+            let sc: u64 = re_cache.raw_span_len()
+            for i in 0..sc {
+                let sp: MatchSpan = re_cache.raw_span_at(i)
+                if sp.hi <= sp.lo { continue }
+                fields.push(FieldRef.span(cur, sp.lo))
+                cur = sp.hi
+            }
+            fields.push(FieldRef.span(cur, n))
+            cursor = n
+            done = true
+            return
+        }
+    }
+    split_regex_with(rec, also_nl, enc, want, mut fields, mut cursor, mut done, |rb, at| re_cache.find_from_idx(ridx, rb, at, 0))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn split_byteset_loop(
+    rec: [u8], head: std.bytes.ByteSet, tail: std.bytes.ByteSet, plus: bool, want: u64,
+    mut fields: Vec<FieldRef>, mut cursor: u64, mut done: bool,
+) {
+    let n: u64 = rec.len
+    let cur: u64 = cursor
+    while fields.len() < want {
+        if cur == n { fields.push(FieldRef.span(n, n)); cursor = n; done = true; return }
+        match head.find_first(rec, cur) {
+            .None => { fields.push(FieldRef.span(cur, n)); cursor = n; done = true; return },
+            .Some(lo) => {
+                fields.push(FieldRef.span(cur, lo))
+                cur = if plus {
+                    match tail.find_first_not(rec, lo + 1) { .Some(e) => e, .None => n }
+                } else {
+                    lo + 1
+                }
+            },
+        }
+    }
+    cursor = cur
+}
+
+/// Same regex `FS` lazy splitting loop with a caller-supplied matcher callback (shared by `split_regex_cached` and unit tests).
+@overflow(wrap)
+priv fn split_regex_with(
+    rec: [u8], also_nl: bool, enc: Encoding, want: u64,
+    mut fields: Vec<FieldRef>, mut cursor: u64, mut done: bool, find_at: |[u8], u64| -> Option<MatchSpan>,
+) {
+    let n: u64 = rec.len
+    let cur: u64 = cursor
+    let search_at: u64 = cur
+    while fields.len() < want {
+        if cur == n { fields.push(FieldRef.span(n, n)); cursor = n; done = true; return }
+        if search_at >= n { fields.push(FieldRef.span(cur, n)); cursor = n; done = true; return }
+        let nl: u64 = if also_nl { std.bytes.find_byte(rec, search_at, n, '\n') } else { n }
+        let sep: Option<MatchSpan> = select_regex_sep(find_at(rec, search_at), nl, n, also_nl)
+        if apply_regex_sep_step(rec, sep, enc, mut fields, mut cur, mut search_at, mut cursor, mut done) { return }
+    }
+    cursor = cur
+}
+
+@inline
+priv fn split_non_regex_into(
+    rec: [u8], saved_fs: FsSnap, enc: Encoding, want: u64,
+    mut fields: Vec<FieldRef>, mut cursor: u64, mut done: bool,
+) -> bool {
+    if done || fields.len() >= want { return true }
+    if rec.len == 0 { done = true; return true }
+    match saved_fs {
+        .DefaultSpace => { split_default_space(rec, want, mut fields, mut cursor, mut done); true },
+        .SingleByte { sep } => { split_single_byte(rec, sep, want, mut fields, mut cursor, mut done); true },
+        .ParagraphByte { sep } => { split_paragraph_byte(rec, sep, want, mut fields, mut cursor, mut done); true },
+        .EmptyChars => { split_empty_chars(rec, enc, want, mut fields, mut cursor, mut done); true },
+        .Regex { .. } | .ParagraphRegex { .. } => false,
+    }
+}
+
+priv fn split_fields_into(
+    rec: [u8], saved_fs: FsSnap, enc: Encoding, want: u64,
+    mut fields: Vec<FieldRef>, mut cursor: u64, mut done: bool, mut re_cache: RegexCache,
+) {
+    if split_non_regex_into(rec, saved_fs, enc, want, mut fields, mut cursor, mut done) { return }
+    match saved_fs {
+        .Regex { handle } => split_regex_cached(rec, handle, false, enc, want, mut fields, mut cursor, mut done, mut re_cache),
+        .ParagraphRegex { handle } => {
+            let also_nl: bool = !is_handle_paragraph_wrapped(re_cache, handle)
+            split_regex_cached(rec, handle, also_nl, enc, want, mut fields, mut cursor, mut done, mut re_cache)
+        },
+        _ => (),
+    }
+}
+
+priv fn next_record_with_opts(
+    mut r: InputReader, mut rec: RecordState, mut pool: StrPool, rs: [u8], fs_snap: FsSnap,
+    mut re_cache: RegexCache, enc: Encoding, crlf: bool, regex_rs_limit: u64,
+) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { RuntimeError } {
+    let is_paragraph: bool = rs.len == 0
+    let span_opt: Option<(u64, u64)> = if rs.len == 1 {
+        scan_single_byte_rs(mut r, rs[0], crlf)?
+    } else if is_paragraph {
+        scan_paragraph_rs(mut r, crlf)?
+    } else if is_streaming_literal_rs(rs, enc) {
+        scan_literal_rs(mut r, rs)?
+    } else {
+        scan_regex_rs_cached(mut r, rs, mut re_cache, enc, regex_rs_limit)?
+    }
+    match span_opt {
+        .Some((lo, hi)) => { accept_borrowed_record(mut rec, mut pool, lo, hi, fs_snap, is_paragraph); true },
+        .None => false,
+    }
+}
+
+// ============================================================================
+// Locked Public Entry Points
+// ============================================================================
+
+/// Reads the next record using `rs` (single-byte, empty/paragraph, fixed literal, or regex `RS`).
+/// General regex `RS` buffers up to `MAX_REGEX_RS_BYTES` and fails `RuntimeError` if exceeded.
+/// Preserves `rec` untouched on EOF (`false`) and `RuntimeError`; callers whose `rec` currently
+/// borrows from `r` must call `rec.detach_rec0` (via `before_record_clobber`) before a call that
+/// may refill or compact `r.buf`.
+pub fn InputReader.next_record(
+    mut r: InputReader,
+    mut rec: RecordState,
+    mut pool: StrPool,
+    rs: [u8],
+    fs_snap: FsSnap,
+    mut re_cache: RegexCache,
+    enc: Encoding,
+) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { RuntimeError } {
+    next_record_with_opts(mut r, mut rec, mut pool, rs, fs_snap, mut re_cache, enc, std.os.target_os() == 2u8, MAX_REGEX_RS_BYTES)?
+}
+
+/// Splits an arbitrary borrowed slice `src` into `fields` without copying `src`.
+@inline
+pub fn split_slice_fast_byte(src: [u8], sep: u8, mut fields: Vec<FieldRef>) {
+    fields.clear()
+    if src.len == 0 { return }
+    let cursor: u64 = 0
+    let done: bool = false
+    split_single_byte(src, sep, std.u64.MAX, mut fields, mut cursor, mut done)
+}
+
+@inline
+pub fn split_slice_fast_ws(src: [u8], mut fields: Vec<FieldRef>) {
+    fields.clear()
+    if src.len == 0 { return }
+    let cursor: u64 = 0
+    let done: bool = false
+    split_default_space(src, std.u64.MAX, mut fields, mut cursor, mut done)
+}
+
+pub fn split_slice_fields(
+    src: [u8],
+    snap: FsSnap,
+    enc: Encoding,
+    mut fields: Vec<FieldRef>,
+    mut re_cache: RegexCache,
+) {
+    fields.clear()
+    if src.len == 0 { return }
+    let cursor: u64 = 0
+    let done: bool = false
+    split_fields_into(src, snap, enc, std.u64.MAX, mut fields, mut cursor, mut done, mut re_cache)
+}
+
+@cold
+priv fn ensure_field_slow(
+    mut rec: RecordState,
+    want: u64,
+    reader_buf: [u8],
+    mut re_cache: RegexCache,
+    enc: Encoding,
+) {
+    if rec.is_owned {
+        split_fields_into(rec.owned_rec.view_of(), rec.saved_fs, enc, want, mut rec.fields, mut rec.split_cursor, mut rec.split_done, mut re_cache)
+    } else {
+        split_fields_into(reader_buf[rec.borrow_lo..rec.borrow_hi], rec.saved_fs, enc, want, mut rec.fields, mut rec.split_cursor, mut rec.split_done, mut re_cache)
+    }
+}
+
+/// Returns `(nl_mask, ws_mask)` for `buf[at..at + 64]` under default AWK whitespace (`' '`, `'\t'`, `'\n'`).
+@inline(always)
+@overflow(wrap)
+pub fn ws_line_masks64(buf: [u8], at: u64) -> (u64, u64)
+    requires at <= buf.len && buf.len - at >= 64
+{
+    let vsp: simd<u8, 32> = std.simd.u8x32.splat(' ')
+    let vtb: simd<u8, 32> = std.simd.u8x32.splat('\t')
+    let vnl: simd<u8, 32> = std.simd.u8x32.splat('\n')
+    let v0: simd<u8, 32> = std.simd.u8x32.load(buf, at)
+    let v1: simd<u8, 32> = std.simd.u8x32.load(buf, at + 32)
+    let nl0: simd<bool, 32> = v0 == vnl
+    let nl1: simd<bool, 32> = v1 == vnl
+    let nl_m: u64 = nl0.bitmask().to_u64() | (nl1.bitmask().to_u64() << 32)
+    let ws0: u32 = ((v0 == vsp) | (v0 == vtb) | nl0).bitmask()
+    let ws1: u32 = ((v1 == vsp) | (v1 == vtb) | nl1).bitmask()
+    (nl_m, ws0.to_u64() | (ws1.to_u64() << 32))
+}
+
+/// Scans one `width`-byte (`16`, `32`, or `64`) whitespace bitmask starting at a non-token boundary
+/// (`cur`). Returns `.Some((lo, hi))` if the `rem`-th remaining token starts inside `[cur, cur + width)`.
+@inline(always)
+@overflow(wrap)
+priv fn ws_mask_step_nth(rec: [u8], ws_m: u64, valid_m: u64, width: u64, mut cur: u64, mut rem: u64) -> Option<(u64, u64)> {
+    let non_m: u64 = (ws_m ^ valid_m) & valid_m
+    let starts: u64 = non_m & ((non_m << 1) ^ valid_m)
+    let cnt: u64 = starts.popcount()
+    if rem <= cnt {
+        let s: u64 = starts
+        let skip: u64 = rem - 1
+        while skip > 0 {
+            s = s & (s - 1)
+            skip -= 1
+        }
+        let tok_off: u64 = s.trailing_zeros()
+        let tok_lo: u64 = cur + tok_off
+        let rw: u64 = ws_m >> tok_off
+        let tok_hi: u64 = if rw == 0 { find_awk_ws(rec, cur + width) } else { tok_lo + rw.trailing_zeros() }
+        return .Some((tok_lo, tok_hi))
+    }
+    rem -= cnt
+    cur = if ((non_m >> (width - 1)) & 1u64) != 0u64 { find_awk_ws(rec, cur + width) } else { cur + width }
+    .None
+}
+
+/// Returns the 0-based `(lo, hi)` span of the 1-based `k`-th field under default whitespace
+/// splitting without pushing intermediate spans into `RecordState.fields`, or `(0, 0)` if absent.
+@overflow(wrap)
+pub fn find_nth_field_ws(rec: [u8], k: u64) -> (u64, u64) {
+    let n: u64 = rec.len
+    if k == 0 || n == 0 { return (0, 0) }
+    let cur: u64 = 0
+    let rem: u64 = k
+    while cur <= n && n - cur >= 64 {
+        let ws_m: u64 = std.bytes.mask64_3(rec, cur, ' ', '\t', '\n')
+        if ws_m == 0xffff_ffff_ffff_ffffu64 { cur += 64; continue }
+        if ws_mask_step_nth(rec, ws_m, 0xffff_ffff_ffff_ffffu64, 64, mut cur, mut rem) is .Some(sp) { return sp }
+    }
+    if cur <= n && n - cur >= 32 {
+        let v: simd<u8, 32> = std.simd.u8x32.load(rec, cur)
+        let ws_m: u64 = ((v == std.simd.u8x32.splat(' ')) | (v == std.simd.u8x32.splat('\t')) | (v == std.simd.u8x32.splat('\n'))).bitmask().to_u64()
+        if ws_mask_step_nth(rec, ws_m, 0xffff_ffffu64, 32, mut cur, mut rem) is .Some(sp) { return sp }
+    }
+    if cur <= n && n - cur >= 16 {
+        let v: simd<u8, 16> = std.simd.u8x16.load(rec, cur)
+        let ws_m: u64 = ((v == std.simd.u8x16.splat(' ')) | (v == std.simd.u8x16.splat('\t')) | (v == std.simd.u8x16.splat('\n'))).bitmask().to_u64()
+        if ws_mask_step_nth(rec, ws_m, 0xffffu64, 16, mut cur, mut rem) is .Some(sp) { return sp }
+    }
+    loop {
+        let tok_lo: u64 = skip_awk_ws(rec, cur)
+        if tok_lo >= n { return (0, 0) }
+        let tok_hi: u64 = find_awk_ws(rec, tok_lo + 1)
+        if rem == 1 { return (tok_lo, tok_hi) }
+        rem -= 1
+        cur = tok_hi
+    }
+}
+
+/// Returns the 0-based `(lo, hi)` span of the 1-based `k`-th field under single-byte `sep`
+/// without pushing intermediate spans into `RecordState.fields`, or `.None` if `k == 0` or `k > NF`.
+/// In-range empty fields return `.Some((pos, pos))`.
+@overflow(wrap)
+priv fn find_nth_field_byte_opt(rec: [u8], sep: u8, k: u64) -> Option<(u64, u64)> {
+    let n: u64 = rec.len
+    if k == 0 || n == 0 { return .None }
+    let cur: u64 = 0
+    let scan_from: u64 = 0
+    let rem: u64 = k
+    while scan_from <= n && n - scan_from >= 64 {
+        let mask: u64 = rec_mask64(rec, scan_from, sep)
+        if mask != 0 {
+            if drain_nth_mask(mask, scan_from, mut cur, mut rem) is .Some(sp) { return .Some(sp) }
+        }
+        scan_from += 64
+    }
+    if n >= 32 && scan_from < n {
+        if n - scan_from >= 32 {
+            let mask: u64 = rec_mask32(rec, scan_from, sep)
+            if mask != 0 {
+                if drain_nth_mask(mask, scan_from, mut cur, mut rem) is .Some(sp) { return .Some(sp) }
+            }
+            scan_from += 32
+        }
+        if scan_from < n {
+            let mask: u64 = rec_tail_mask32(rec, scan_from, n, sep)
+            if mask != 0 {
+                if drain_nth_mask(mask, scan_from, mut cur, mut rem) is .Some(sp) { return .Some(sp) }
+            }
+            scan_from = n
+        }
+    }
+    let i: u64 = scan_from
+    while i < n {
+        if rec[i] == sep {
+            if rem == 1 { return .Some((cur, i)) }
+            rem -= 1
+            cur = i + 1
+        }
+        i += 1
+    }
+    if rem == 1 { .Some((cur, n)) } else { .None }
+}
+
+/// Returns the 0-based `(lo, hi)` span of the 1-based `k`-th field under single-byte `sep`
+/// without pushing intermediate spans into `RecordState.fields`, or `(0, 0)` if absent/empty.
+pub fn find_nth_field_byte(rec: [u8], sep: u8, k: u64) -> (u64, u64) {
+    match find_nth_field_byte_opt(rec, sep, k) {
+        .Some(sp) => sp,
+        .None => (0, 0),
+    }
+}
+
+/// Ensures field `idx` (`1..=NF`, or `std.u32.MAX` to split all fields) has been lazily split
+/// under `rec.saved_fs`.
+@inline(always)
+pub fn RecordState.ensure_field(
+    mut rec: RecordState,
+    idx: u32,
+    reader_buf: [u8],
+    mut re_cache: RegexCache,
+    enc: Encoding,
+) {
+    let want: u64 = idx.to_u64()
+    if rec.split_done || rec.fields.len() >= want { return }
+    if !rec.is_owned {
+        if rec.borrow_lo == rec.borrow_hi { rec.split_done = true; return }
+        match rec.saved_fs {
+            .DefaultSpace => {
+                split_default_space(reader_buf[rec.borrow_lo..rec.borrow_hi], want, mut rec.fields, mut rec.split_cursor, mut rec.split_done)
+                return
+            },
+            .SingleByte { sep } => {
+                split_single_byte(reader_buf[rec.borrow_lo..rec.borrow_hi], sep, want, mut rec.fields, mut rec.split_cursor, mut rec.split_done)
+                return
+            },
+            _ => (),
+        }
+    }
+    ensure_field_slow(mut rec, want, reader_buf, mut re_cache, enc)
+}
+
+priv fn estimate_rebuild_cap(old_len: u64, nf: u64, ofs_len: u64) -> u64 {
+    let sep_count: u64 = if nf > 1 { nf - 1 } else { 0 }
+    if old_len >= MAX_REBUILD_RESERVE { return MAX_REBUILD_RESERVE }
+    if ofs_len == 0 || sep_count == 0 { return old_len }
+    let room: u64 = MAX_REBUILD_RESERVE - old_len
+    if sep_count >= room / ofs_len { return MAX_REBUILD_RESERVE }
+    old_len + sep_count * ofs_len
+}
+
+/// Rebuilds `$0` from `rec.fields` using `ofs`, `convfmt`, and `enc` if `rec.rec0_dirty`,
+/// clearing `rec.rec0_strnum` (a rebuilt `$0` is a plain `Str`, never a `Strnum`).
+/// Finishes lazy splitting automatically for non-regex `saved_fs`; for `Regex`/`ParagraphRegex`,
+/// the caller must call `rec.ensure_field(std.u32.MAX, ...)` before `ensure_rec0` or `pin_slot`.
+pub fn RecordState.ensure_rec0(
+    mut rec: RecordState,
+    pool: StrPool,
+    consts: [u8],
+    spans: [ByteSpan],
+    reader_buf: [u8],
+    ofs: [u8],
+    convfmt: [u8],
+    enc: Encoding,
+) {
+    if !rec.rec0_dirty { return }
+    let source_owned: bool = rec.is_owned
+    let reused: std.bytes.Bytes = if !source_owned && rec.owned_rec.cap() <= MAX_REBUILD_RESERVE { std.mem.replace(mut rec.owned_rec, std.bytes.Bytes.new()) } else { std.bytes.Bytes.new() }
+    let old_owned: std.bytes.Bytes = if source_owned { std.mem.replace(mut rec.owned_rec, std.bytes.Bytes.new()) } else { std.bytes.Bytes.new() }
+    let old_rec: [u8] = if source_owned { old_owned.view_of() } else { reader_buf[rec.borrow_lo..rec.borrow_hi] }
+    if !rec.split_done {
+        if !split_non_regex_into(old_rec, rec.saved_fs, enc, std.u64.MAX, mut rec.fields, mut rec.split_cursor, mut rec.split_done) {
+            if rec.split_cursor <= old_rec.len {
+                rec.fields.push(FieldRef.span(rec.split_cursor, old_rec.len))
+            }
+            rec.split_cursor = old_rec.len
+            rec.split_done = true
+        }
+    }
+    let nf: u64 = rec.fields.len()
+    let need_cap: u64 = estimate_rebuild_cap(old_rec.len, nf, ofs.len)
+    let out: std.bytes.Bytes = if !source_owned {
+        let b: std.bytes.Bytes = move reused; b.clear(); if b.cap() < need_cap { b.reserve(need_cap) }; b
+    } else { std.bytes.Bytes.with_capacity(need_cap) }
+    for i in 0..nf {
+        if i > 0 && ofs.len > 0 { out.push_bytes(ofs) }
+        let fld_lo: u64 = out.len()
+        let fref: FieldRef = rec.fields[i]
+        if fref.is_modified() {
+            let midx: u64 = fref.mod_idx().to_u64()
+            if midx < rec.mod_fields.len() {
+                write_val_str_into(rec.mod_fields[midx], pool, consts, spans, mut out, convfmt, enc)
+            }
+        } else {
+            let lo: u64 = fref.lo
+            let hi: u64 = fref.hi()
+            if lo <= hi && hi <= old_rec.len { out.push_bytes(old_rec[lo..hi]) }
+            let fld_hi: u64 = out.len()
+            rec.fields[i] = FieldRef.span(fld_lo, fld_hi)
+        }
+    }
+    let new_len: u64 = out.len()
+    let _ = std.mem.replace(mut rec.owned_rec, move out)
+    rec.is_owned = true
+    rec.borrow_lo = 0
+    rec.borrow_hi = 0
+    rec.split_cursor = new_len
+    rec.split_done = true
+    rec.rec0_dirty = false
+    rec.rec0_strnum = false
+    rec.rec0_val = Option.None
+    rec.last_hash_val = 0u64
+}
+
+/// Record-aware slot pin: if `slot` holds `ValTag.RecSpan`, verifies `slot.rec_gen() == rec.gen`,
+/// materializes its bytes into `pool` (preserving `Str` vs `Strnum` provenance), replaces `slot`,
+/// and returns `true`. Returns `false` untouched for any non-`RecSpan` slot.
+pub fn pin_slot(
+    mut pool: StrPool,
+    mut rec: RecordState,
+    reader_buf: [u8],
+    consts: [u8],
+    spans: [ByteSpan],
+    ofs: [u8],
+    convfmt: [u8],
+    enc: Encoding,
+    mut slot: Val,
+) -> bool fails { RuntimeError } {
+    if !slot.is_rec_span() { return false }
+    if slot.rec_gen() != rec.gen {
+        fail RuntimeError { msg: "stale record span generation" }
+    }
+    let field_idx: u32 = slot.id
+    if field_idx == 0u32 {
+        if rec.rec0_dirty {
+            rec.ensure_rec0(pool, consts, spans, reader_buf, ofs, convfmt, enc)
+        }
+        if rec.rec0_val is .Some(rv) {
+            slot = rv
+            return true
+        }
+        let is_sn: bool = rec.rec0_strnum
+        let mat: Val = if rec.is_owned {
+            materialize_bytes(mut pool, rec.owned_rec.view_of(), is_sn)?
+        } else {
+            if rec.borrow_hi < rec.borrow_lo || rec.borrow_hi > reader_buf.len {
+                fail RuntimeError { msg: "record span out of reader buffer bounds" }
+            }
+            materialize_bytes(mut pool, reader_buf[rec.borrow_lo..rec.borrow_hi], is_sn)?
+        }
+        slot = mat
+        return true
+    }
+    let fidx: u64 = (field_idx - 1u32).to_u64()
+    if fidx >= rec.fields.len() {
+        slot = Val.str_val(STR_EMPTY)
+        return true
+    }
+    let fref: FieldRef = rec.fields[fidx]
+    if fref.is_modified() {
+        let midx: u64 = fref.mod_idx().to_u64()
+        if midx >= rec.mod_fields.len() {
+            fail RuntimeError { msg: "modified field index out of bounds" }
+        }
+        let copied: Val = copy_slot(mut pool, rec.mod_fields[midx])
+        if copied.is_rec_span() {
+            fail RuntimeError { msg: "modified field holds unpinned record span" }
+        }
+        slot = copied
+    } else {
+        let lo: u64 = fref.lo
+        let hi: u64 = fref.hi()
+        let mat: Val = if rec.is_owned {
+            if lo > hi || hi > rec.owned_rec.len() {
+                fail RuntimeError { msg: "record field span out of bounds" }
+            }
+            materialize_bytes(mut pool, rec.owned_rec.view_range(lo, hi), true)?
+        } else {
+            if rec.borrow_hi < rec.borrow_lo || rec.borrow_hi > reader_buf.len {
+                fail RuntimeError { msg: "record span out of reader buffer bounds" }
+            }
+            let rec_len: u64 = rec.borrow_hi - rec.borrow_lo
+            if lo > hi || hi > rec_len {
+                fail RuntimeError { msg: "record field span out of bounds" }
+            }
+            materialize_bytes(mut pool, reader_buf[rec.borrow_lo + lo..rec.borrow_lo + hi], true)?
+        }
+        slot = mat
+    }
+    true
+}

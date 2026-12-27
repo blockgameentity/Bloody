@@ -1,0 +1,143 @@
+/// Coverage-guided search's mutations and the guarded child environment for `blood test`; the
+/// guided loop itself is `selected_test_exec.blood`'s.
+namespace blood.runner;
+
+/// The `KEY` half of one `KEY=VALUE` environment entry, upper-cased for a case-insensitive match.
+pub fn fuzz_env_key(entry: str) -> str {
+    let at = std.text.find_byte_in(entry, 0u64, entry.len, 61u8)
+    if at < entry.len { std.text.upper(entry[0u64..at].clone()) } else { std.text.upper(entry) }
+}
+
+/// A guarded or sanitized child's environment: the parent's entries, minus conflicting
+/// `BLOOD_RT_*` knobs (guard/scrub when `guard` is enabled, or `sanitizer_blocked_run_env` when
+/// `sanitizer` is enabled), then the requested mode's entries. Replacing (not appending a
+/// duplicate) ensures the child sees the exact requested mode even when the parent carries
+/// conflicting values. Guard and sanitizer are mutually exclusive; if both are supplied
+/// programmatically, `sanitizer` wins so `BLOOD_RT_GUARD=1` is never emitted alongside it.
+pub fn fuzz_child_env(inherited: Vec<str>, guard: GuardMode, sanitizer: compiler.Sanitizer) -> Vec<str> {
+    let use_guard = guard.enabled() && sanitizer.is_compatible_with_guard()
+    let blocked = compiler.sanitizer_blocked_run_env(sanitizer)
+    let out: Vec<str> = []
+    for e in inherited {
+        let key = fuzz_env_key(e)
+        // Windows' hidden per-drive entries (`=C:=C:\dir`) carry an empty key, which the
+        // runtime's `validate_command` rejects as `IoKind.Invalid`; a child never needs one.
+        if key.len == 0u64 { continue }
+        let guard_owned = use_guard && (key == "BLOOD_RT_GUARD" || key == "BLOOD_RT_SCRUB" || key == "BLOOD_RT_GUARD_UNDERFLOW")
+        let san_blocked = blocked.len() > 0u64 && blocked.contains(key)
+        if !guard_owned && !san_blocked { out.push(e.clone()) }
+    }
+    if use_guard {
+        match guard {
+            .Off => ()
+            .On | .Underflow => {
+                out.push("BLOOD_RT_GUARD=1")
+                out.push("BLOOD_RT_SCRUB=1")
+                if guard is .Underflow { out.push("BLOOD_RT_GUARD_UNDERFLOW=1") }
+            }
+        }
+    } else {
+        out.append_cloned(compiler.sanitizer_run_env(sanitizer))
+    }
+    out
+}
+
+/// One search budget per target. Time-limited searches use an unbounded
+/// candidate count; count-limited searches have no clock cutoff.
+@derive(Copy)
+pub struct FuzzGuidedPlan { pub seed: u64, pub runs: u64, pub secs: u64 }
+
+/// Seeds a guided campaign starts its corpus from, beside the all-zero input: the same eight
+/// seeds `blood test`'s ring uses, so a failure the ring already finds is in the corpus at once.
+pub const FUZZ_GUIDED_SEED_CORPUS: u64 = 8u64
+/// Corpus entries one campaign keeps: enough diversity to steer, bounded so a long campaign's
+/// memory does not grow with its candidate count.
+pub const FUZZ_CORPUS_MAX: u64 = 4096u64
+
+/// One guided candidate: the draw list to replay.
+priv struct FuzzMutation { priv draws: Vec<u64>, priv swept: bool }
+
+/// Bitmask for draw slot `idx`. `SeedRing` encodes a full 64-bit word (2^64) as `std.u64.MAX`;
+/// absent slots (body-only tape draws past `widths`) stay unmasked, and width `0` maps to `0`
+/// without underflow.
+priv fn fuzz_width_mask(widths: [u64], idx: u64) -> u64 {
+    if idx >= widths.len() { return std.u64.MAX }
+    let w = widths[idx]
+    if w == std.u64.MAX { std.u64.MAX } else { w.saturating_sub(1) }
+}
+
+/// One candidate from `base`: mostly a deterministic byte sweep of the round-robin `slot` — the
+/// stage that makes an exact `==` reachable in `0..256` tries instead of `2^-32` — and otherwise
+/// one of the havoc ops `bit-flip`, `byte-havoc`, `arithmetic ±1..±16`, `splice`, or a length
+/// trim/extend on a harness-tape target. Every result is masked to its draw's width, so a
+/// candidate always replays as the same words.
+priv fn fuzz_mutate(base: [u64], widths: [u64], has_tape: bool, state: u64, slot: u64, sweep: u64, other: [u64]) -> FuzzMutation {
+    let n = base.len
+    if n == 0u64 { return FuzzMutation { draws: [], swept: false } }
+    let draws = std.slice.to_vec(base)
+    let at = if slot < n { slot } else { 0u64 }
+    let mask = fuzz_width_mask(widths, at)
+    let roll = std.rand.splitmix_word(state, 0u64) % 100u64
+    if roll < 60u64 {
+        draws[at] = sweep & mask
+        return FuzzMutation { draws, swept: true }
+    }
+    if roll < 70u64 {
+        let bit = std.rand.splitmix_word(state, 1u64) % 64u64
+        draws[at] = (base[at] ^ (1u64 << bit)) & mask
+        return FuzzMutation { draws, swept: false }
+    }
+    if roll < 80u64 {
+        let lane = std.rand.splitmix_word(state, 1u64) % 8u64
+        let b = std.rand.splitmix_word(state, 2u64) & 255u64
+        let shift = lane * 8u64
+        let keep = std.u64.MAX ^ (255u64 << shift)
+        draws[at] = ((base[at] & keep) | (b << shift)) & mask
+        return FuzzMutation { draws, swept: false }
+    }
+    if roll < 92u64 {
+        let d = 1u64 + std.rand.splitmix_word(state, 1u64) % 16u64
+        let down = std.rand.splitmix_word(state, 2u64) % 4u64 == 0u64 && base[at] >= d
+        draws[at] = (if down { base[at] - d } else { base[at].wrapping_add(d) }) & mask
+        return FuzzMutation { draws, swept: false }
+    }
+    if roll < 97u64 && other.len == n {
+        let from = std.rand.splitmix_word(state, 1u64) % n
+        draws[at] = other[from] & mask
+        return FuzzMutation { draws, swept: false }
+    }
+    if has_tape {
+        // A tape target may read a shorter or longer body tape: the used draws are recorded
+        // after the run, so the saved entry always replays exactly.
+        if std.rand.splitmix_word(state, 1u64) % 2u64 == 0u64 {
+            let cut = std.rand.splitmix_word(state, 2u64) % n
+            draws.truncate(cut)
+            return FuzzMutation { draws, swept: false }
+        }
+        draws.push(std.rand.splitmix_word(state, 3u64) & fuzz_width_mask(widths, n))
+        return FuzzMutation { draws, swept: false }
+    }
+    draws[at] = sweep & mask
+    FuzzMutation { draws, swept: true }
+}
+
+/// The draws a run actually read: the harness tape's read prefix when the test takes one, else the
+/// case words past the seed — the exact vector a `bt1_` replay reproduces.
+priv fn fuzz_used_draws(tape: Option<std.Tape>, words: [u64]) -> Vec<u64> {
+    match tape {
+        .Some(t) => t.used_draws()
+        .None => if words.len > 1u64 { std.slice.to_vec(words[1u64..words.len]) } else { [] }
+    }
+}
+
+/// A test's verdict as the sweep's `SimEnd`: a `vm_trap_final` trap is a failure a native run would
+/// hit too, any other trap a VM limit.
+priv fn fuzz_end_of(verdict: blood.eval.TestVerdict, seed: u64, move draws: Vec<u64>) -> SimEnd {
+    match verdict {
+        blood.eval.TestVerdict.Pass { .. } => SimEnd.Clean
+        .Skipped { reason, .. } => .Skipped { seed, reason: reason.clone() }
+        blood.eval.TestVerdict.Fail { kind, detail, .. } => if vm_trap_final(kind) { SimEnd.Failed { seed, draws, kind, detail: detail.clone() } } else { SimEnd.Gap { seed, what: "VM limit: ${compiler.trap_name(kind)}" } }
+        blood.eval.TestVerdict.Errored { .. } => SimEnd.Errored { seed, draws }
+        blood.eval.TestVerdict.Gap { what } => SimEnd.Gap { seed, what: what.clone() },
+    }
+}

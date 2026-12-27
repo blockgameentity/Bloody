@@ -1,0 +1,486 @@
+/// Value helpers: buffer moves, `ObjAccum`, duplicate-key collapse, truthiness, exact decNumber
+/// and total-order comparisons, comparison operators, and JSON path/index/slice accessors.
+namespace bjq;
+
+/// Object payload wrapped in a 1-field struct so `Value.Object(JsonObj)` moves its Zero-RC
+/// buffers (`keys`, `values`, and `index`) in O(1) with zero `@__blood_retain` deep-copies.
+/// Large decoded objects and frequently edited objects can carry an open-addressed `index`
+/// (`0` = empty, `pos + 1` = `keys.get(pos)`) so member reads and updates are both O(1).
+priv struct JsonObj {
+    keys: buf<str>,
+    values: buf<Value>,
+    index: buf<u32>,
+}
+
+/// Runtime JSON value with 0- or 1-field enum variants for O(1) Zero-RC moves.
+priv enum Value {
+    Null,
+    Bool { value: bool },
+    Number { value: std.json.Number },
+    Str { value: str },
+    List { items: buf<Value> },
+    Object(JsonObj),
+}
+
+/// Small decoded objects discard the scratch index after duplicate detection.
+/// `ObjAccum` can build one again on the first write.
+priv const DECODE_INDEX_THRESHOLD: u64 = 256u64;
+priv const OBJ_INDEX_MAX_KEYS: u64 = 1073741823u64;
+
+@inline
+priv fn obj_index_cap(n: u64) -> u64 {
+    if n < OBJ_MAP_THRESHOLD || n > OBJ_INDEX_MAX_KEYS { return 0u64 }
+    let c: u64 = 32u64;
+    let need: u64 = n << 1u64;
+    while c < need { c = c << 1u64 }
+    c
+}
+
+@inline
+@overflow(wrap)
+priv fn obj_key_slot_hash(key: str) -> u64 {
+    std.Hash.hash(key).wrapping_mul(0x9E3779B97F4A7C15u64).rotate_right(32)
+}
+
+@overflow(wrap)
+priv fn obj_index_put(keys: buf<str>, mut index: buf<u32>, key: str, pos: u64) {
+    let cap: u64 = index.len();
+    if cap == 0u64 { return }
+    let mask: u64 = cap - 1u64;
+    let slot: u64 = obj_key_slot_hash(key) & mask;
+    let entry: u32 = (pos + 1u64).to_u32();
+    loop {
+        let cur: u32 = index.get(slot);
+        if cur == 0u32 {
+            index.set(slot, entry);
+            return
+        }
+        let existing: u64 = cur.to_u64() - 1u64;
+        if keys.get(existing) == key {
+            index.set(slot, entry);
+            return
+        }
+        slot = (slot + 1u64) & mask
+    }
+}
+
+priv fn build_obj_index(keys: buf<str>) -> buf<u32> {
+    let n: u64 = keys.len();
+    let cap: u64 = obj_index_cap(n);
+    if cap == 0u64 { return std.buf.new<u32>() }
+    let index: buf<u32> = std.buf.filled<u32>(cap, 0u32);
+    for i in 0..n {
+        obj_index_put(keys, mut index, keys.get(i), i)
+    }
+    move index
+}
+
+@overflow(wrap)
+priv fn obj_parts_find_idx(keys: buf<str>, index: buf<u32>, key: str) -> Option<u64> {
+    let cap: u64 = index.len();
+    if cap != 0u64 && cap == obj_index_cap(keys.len()) {
+        let mask: u64 = cap - 1u64;
+        let slot: u64 = obj_key_slot_hash(key) & mask;
+        loop {
+            let cur: u32 = index.get(slot);
+            if cur == 0u32 { return Option.None }
+            let pos: u64 = cur.to_u64() - 1u64;
+            if pos < keys.len() && keys.get(pos) == key {
+                return Option.Some(pos)
+            }
+            slot = (slot + 1u64) & mask
+        }
+    }
+    object_find_idx(keys, key)
+}
+
+@inline
+priv fn json_obj_find_idx(obj: JsonObj, key: str) -> Option<u64> {
+    obj_parts_find_idx(obj.keys, obj.index, key)
+}
+
+
+priv fn drop_object_buffers(move _keys: buf<str>, move values: buf<Value>) {
+    drop_value_iter(list_of(move values))
+}
+
+/// One static slice bound: exact `i64` for plain integers or `f64` for fractional/exponent bounds
+/// so jq 1.7's `floor(start)` / `ceil(end)` rounding applies accurately.
+@derive(Copy)
+priv enum SliceBound {
+    Int(i64),
+    Float(f64),
+}
+
+/// Reverses a value buffer in place using bitwise swaps (zero element clones).
+priv fn reverse_buf(mut b: buf<Value>) {
+    let n: u64 = b.len();
+    for i in 0..n / 2u64 {
+        b.swap(i, n - 1u64 - i)
+    }
+}
+
+/// An array value owning `items`. A buffer taken out of a document is handed back through this
+/// call: passing it to an owned parameter is where the borrow becomes an owner again.
+priv fn list_of(move items: buf<Value>) -> Value {
+    Value.List { items }
+}
+
+priv fn object_of_parts(move keys: buf<str>, move values: buf<Value>, move index: buf<u32>) -> Value {
+    Value.Object(JsonObj { keys, values, index })
+}
+
+/// An object value owning `keys` and `values`, the pair `list_of` spells for arrays.
+priv fn object_of(move keys: buf<str>, move values: buf<Value>) -> Value {
+    let index = if keys.len() >= DECODE_INDEX_THRESHOLD {
+        build_obj_index(keys)
+    } else {
+        std.buf.new<u32>()
+    };
+    Value.Object(JsonObj { keys, values, index })
+}
+
+priv struct StrictListFrame {
+    items: buf<Value>,
+}
+
+priv struct StrictObjFrame {
+    keys: buf<str>,
+    values: buf<Value>,
+    pending_key: str,
+}
+
+priv enum StrictFrame {
+    List(StrictListFrame),
+    Obj(StrictObjFrame),
+}
+
+priv fn drop_strict_frames(move frames: Vec<StrictFrame>) {
+    let fs = move frames;
+    while fs.len() > 0 {
+        let f = fs.items.pop();
+        match move f {
+            .List(lf) => drop_value_iter(list_of(move lf.items)),
+            .Obj(of) => drop_object_buffers(move of.keys, move of.values),
+        }
+    }
+}
+
+@inline
+priv fn strict_at_val_end(bytes: [u8], i: u64) -> bool {
+    if i >= bytes.len { return true }
+    let c = bytes[i];
+    c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == ',' || c == ']' || c == '}'
+}
+
+priv fn strict_bad_at(bytes: [u8], at: u64, expected: str) -> std.json.Bad {
+    let probe = at;
+    std.json.Bad { at, field: .None, expected: expected.clone(), found: std.json.lex(bytes, mut probe) }
+}
+
+priv fn strict_read_key(bytes: [u8], mut at: u64) -> str fails { std.json.Bad } {
+    let key = std.json.get_str(bytes, mut at)?;
+    let cs = std.json.skip_ws(bytes, at);
+    if cs >= bytes.len || bytes[cs] != ':' {
+        fail strict_bad_at(bytes, cs, "`:`")
+    }
+    at = cs + 1;
+    move key
+}
+
+/// Iterative heap-stack continuation for subtrees at nesting depth >= 16.
+priv fn decode_deep_at(bytes: [u8], mut at: u64, base_depth: u64, cap: u64) -> Value fails { std.json.Bad } {
+    let n = bytes.len;
+    let frames: Vec<StrictFrame> = [];
+    let handoff = std.buf.new<Value>();
+    loop {
+        let i = std.json.skip_ws(bytes, at);
+        if i >= n {
+            drop_strict_frames(move frames);
+            fail std.json.Bad { at: i, field: .None, expected: "a JSON value", found: .End }
+        }
+        let c = bytes[i];
+        if c == '[' {
+            if base_depth + frames.len() >= cap {
+                drop_strict_frames(move frames);
+                fail std.json.Bad { at: i, field: .None, expected: "at most ${cap} levels of nesting", found: .OpenList }
+            }
+            let p = std.json.skip_ws(bytes, i + 1);
+            if p < n && bytes[p] == ']' {
+                at = p + 1;
+                handoff.push(list_of(std.buf.new<Value>()))
+            } else {
+                frames.push(.List(StrictListFrame { items: std.buf.new<Value>() }));
+                at = p;
+                continue
+            }
+        } else if c == '{' {
+            if base_depth + frames.len() >= cap {
+                drop_strict_frames(move frames);
+                fail std.json.Bad { at: i, field: .None, expected: "at most ${cap} levels of nesting", found: .Open }
+            }
+            let p = std.json.skip_ws(bytes, i + 1);
+            if p < n && bytes[p] == '}' {
+                at = p + 1;
+                handoff.push(object_of(std.buf.new<str>(), std.buf.new<Value>()))
+            } else {
+                at = p;
+                let key = try { strict_read_key(bytes, mut at)? } catch {
+                    err => {
+                        drop_strict_frames(move frames);
+                        fail err
+                    },
+                };
+                frames.push(.Obj(StrictObjFrame {
+                    keys: std.buf.new<str>(),
+                    values: std.buf.new<Value>(),
+                    pending_key: move key,
+                }));
+                continue
+            }
+        } else if c == '"' {
+            at = i;
+            let s = try { std.json.get_str(bytes, mut at)? } catch {
+                err => {
+                    drop_strict_frames(move frames);
+                    fail err
+                },
+            };
+            handoff.push(.Str { value: move s })
+        } else if c == '-' || (c >= '0' && c <= '9') {
+            at = i;
+            let num = try { std.json.Number.from_json(bytes, mut at)? } catch {
+                err => {
+                    drop_strict_frames(move frames);
+                    fail err
+                },
+            };
+            handoff.push(.Number { value: move num })
+        } else if c == 't' && i + 4 <= n && bytes[i + 1] == 'r' && bytes[i + 2] == 'u' && bytes[i + 3] == 'e' && strict_at_val_end(bytes, i + 4) {
+            at = i + 4;
+            handoff.push(.Bool { value: true })
+        } else if c == 'f' && i + 5 <= n && bytes[i + 1] == 'a' && bytes[i + 2] == 'l' && bytes[i + 3] == 's' && bytes[i + 4] == 'e' && strict_at_val_end(bytes, i + 5) {
+            at = i + 5;
+            handoff.push(.Bool { value: false })
+        } else if c == 'n' && i + 4 <= n && bytes[i + 1] == 'u' && bytes[i + 2] == 'l' && bytes[i + 3] == 'l' && strict_at_val_end(bytes, i + 4) {
+            at = i + 4;
+            handoff.push(.Null)
+        } else {
+            drop_strict_frames(move frames);
+            fail strict_bad_at(bytes, i, "a JSON value")
+        }
+
+        let cur = handoff.pop();
+        let descend = false;
+        while frames.len() > 0 {
+            let top_f = frames.items.pop();
+            match move top_f {
+                .List(lf) => {
+                    let b = move lf.items;
+                    if b.len() == 1 { b.reserve(4) }
+                    b.push(move cur);
+                    cur = .Null;
+                    let p = std.json.skip_ws(bytes, at);
+                    if p < n && bytes[p] == ',' {
+                        at = p + 1;
+                        frames.push(.List(StrictListFrame { items: move b }));
+                        descend = true;
+                        break
+                    }
+                    if p < n && bytes[p] == ']' {
+                        at = p + 1;
+                        cur = list_of(move b);
+                        continue
+                    }
+                    drop_value_iter(list_of(move b));
+                    drop_strict_frames(move frames);
+                    fail strict_bad_at(bytes, p, "`,` or `]`")
+                },
+                .Obj(of) => {
+                    let ks = move of.keys;
+                    let vs = move of.values;
+                    let pk = move of.pending_key;
+                    if ks.len() == 1 { ks.reserve(4); vs.reserve(4) }
+                    ks.push(move pk);
+                    vs.push(move cur);
+                    cur = .Null;
+                    let p = std.json.skip_ws(bytes, at);
+                    if p < n && bytes[p] == ',' {
+                        at = p + 1;
+                        let next_key = try { strict_read_key(bytes, mut at)? } catch {
+                            err => {
+                                drop_object_buffers(move ks, move vs);
+                                drop_strict_frames(move frames);
+                                fail err
+                            },
+                        };
+                        frames.push(.Obj(StrictObjFrame {
+                            keys: move ks,
+                            values: move vs,
+                            pending_key: move next_key,
+                        }));
+                        descend = true;
+                        break
+                    }
+                    if p < n && bytes[p] == '}' {
+                        at = p + 1;
+                        cur = decoded_object(move ks, move vs);
+                        continue
+                    }
+                    drop_object_buffers(move ks, move vs);
+                    drop_strict_frames(move frames);
+                    fail strict_bad_at(bytes, p, "`,` or `}`")
+                },
+            }
+        }
+        if descend { continue }
+        return move cur
+    }
+}
+
+/// Zero-frame fast path for shallow JSON (< 16 nesting levels), switching to `decode_deep_at` at depth 16.
+priv fn decode_shallow_at(bytes: [u8], mut at: u64, depth: u64, cap: u64, mut deep: bool) -> Value fails { std.json.Bad } {
+    if depth >= 16 { deep = true; return decode_deep_at(bytes, mut at, depth, cap)? }
+    let n = bytes.len;
+    let i = std.json.skip_ws(bytes, at);
+    if i >= n {
+        fail std.json.Bad { at: i, field: .None, expected: "a JSON value", found: .End }
+    }
+    let c = bytes[i];
+    if c == '{' {
+        if depth >= cap {
+            fail std.json.Bad { at: i, field: .None, expected: "at most ${cap} levels of nesting", found: .Open }
+        }
+        let p0 = std.json.skip_ws(bytes, i + 1);
+        if p0 < n && bytes[p0] == '}' {
+            at = p0 + 1;
+            return object_of(std.buf.new<str>(), std.buf.new<Value>())
+        }
+        at = p0;
+        let k0 = strict_read_key(bytes, mut at)?;
+        let v0 = decode_shallow_at(bytes, mut at, depth + 1, cap, mut deep)?;
+        let p1 = std.json.skip_ws(bytes, at);
+        if p1 < n && bytes[p1] == '}' {
+            at = p1 + 1;
+            return object_of(std.buf.one(move k0), std.buf.one(move v0))
+        }
+        if p1 >= n || bytes[p1] != ',' {
+            drop_value_iter(move v0);
+            fail strict_bad_at(bytes, p1, "`,` or `}`")
+        }
+        at = p1 + 1;
+        let ks = std.buf.new<str>();
+        ks.reserve(3);
+        ks.push(move k0);
+        let vs = std.buf.new<Value>();
+        vs.reserve(3);
+        vs.push(move v0);
+        loop {
+            let kn = try { strict_read_key(bytes, mut at)? } catch {
+                err => { drop_object_buffers(move ks, move vs); fail err },
+            };
+            let vn = try { decode_shallow_at(bytes, mut at, depth + 1, cap, mut deep)? } catch {
+                err => { drop_object_buffers(move ks, move vs); fail err },
+            };
+            ks.push(move kn);
+            vs.push(move vn);
+            let pn = std.json.skip_ws(bytes, at);
+            if pn < n && bytes[pn] == ',' {
+                at = pn + 1;
+                continue
+            }
+            if pn < n && bytes[pn] == '}' {
+                at = pn + 1;
+                return decoded_object(move ks, move vs)
+            }
+            drop_object_buffers(move ks, move vs);
+            fail strict_bad_at(bytes, pn, "`,` or `}`")
+        }
+    }
+    if c == '[' {
+        if depth >= cap {
+            fail std.json.Bad { at: i, field: .None, expected: "at most ${cap} levels of nesting", found: .OpenList }
+        }
+        let p0 = std.json.skip_ws(bytes, i + 1);
+        if p0 < n && bytes[p0] == ']' {
+            at = p0 + 1;
+            return list_of(std.buf.new<Value>())
+        }
+        at = p0;
+        let v0 = decode_shallow_at(bytes, mut at, depth + 1, cap, mut deep)?;
+        let p1 = std.json.skip_ws(bytes, at);
+        if p1 < n && bytes[p1] == ']' {
+            at = p1 + 1;
+            return list_of(std.buf.one(move v0))
+        }
+        if p1 >= n || bytes[p1] != ',' {
+            drop_value_iter(move v0);
+            fail strict_bad_at(bytes, p1, "`,` or `]`")
+        }
+        at = p1 + 1;
+        let b = std.buf.new<Value>();
+        b.reserve(4);
+        b.push(move v0);
+        loop {
+            let vn = try { decode_shallow_at(bytes, mut at, depth + 1, cap, mut deep)? } catch {
+                err => { drop_value_iter(list_of(move b)); fail err },
+            };
+            b.push(move vn);
+            let pn = std.json.skip_ws(bytes, at);
+            if pn < n && bytes[pn] == ',' {
+                at = pn + 1;
+                continue
+            }
+            if pn < n && bytes[pn] == ']' {
+                at = pn + 1;
+                return list_of(move b)
+            }
+            drop_value_iter(list_of(move b));
+            fail strict_bad_at(bytes, pn, "`,` or `]`")
+        }
+    }
+    if c == '"' {
+        at = i;
+        let s = std.json.get_str(bytes, mut at)?;
+        return .Str { value: move s }
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+        at = i;
+        let num = std.json.Number.from_json(bytes, mut at)?;
+        return .Number { value: move num }
+    }
+    if c == 't' && i + 4 <= n && bytes[i + 1] == 'r' && bytes[i + 2] == 'u' && bytes[i + 3] == 'e' && strict_at_val_end(bytes, i + 4) {
+        at = i + 4;
+        return .Bool { value: true }
+    }
+    if c == 'f' && i + 5 <= n && bytes[i + 1] == 'a' && bytes[i + 2] == 'l' && bytes[i + 3] == 's' && bytes[i + 4] == 'e' && strict_at_val_end(bytes, i + 5) {
+        at = i + 5;
+        return .Bool { value: false }
+    }
+    if c == 'n' && i + 4 <= n && bytes[i + 1] == 'u' && bytes[i + 2] == 'l' && bytes[i + 3] == 'l' && strict_at_val_end(bytes, i + 4) {
+        at = i + 4;
+        return .Null
+    }
+    fail strict_bad_at(bytes, i, "a JSON value")
+}
+
+/// Bounded-native-stack RFC 8259 decoder into `bjq.Value` with configurable `max_depth`.
+priv fn decode_value_bytes_strict_depth(bytes: [u8], max_depth: u64) -> (Value, bool) fails { std.json.Bad } {
+    let cap = std.num.min(max_depth, MAX_DOCUMENT_DEPTH);
+    let at: u64 = 0;
+    let deep: bool = false;
+    let cur = decode_shallow_at(bytes, mut at, 0, cap, mut deep)?;
+    let tail = std.json.skip_ws(bytes, at);
+    if tail != bytes.len {
+        drop_value_iter(move cur);
+        fail strict_bad_at(bytes, tail, "end of input")
+    }
+    (move cur, !deep)
+}
+
+priv fn decode_value_bytes_strict(bytes: [u8], max_depth: u64) -> Value fails { std.json.Bad } { let (v, _) = decode_value_bytes_strict_depth(bytes, max_depth)?; move v }
+
+priv fn decode_strict_str(text: str) -> Value fails { std.json.Bad } {
+    let raw = std.bytes.of_str(text);
+    decode_value_bytes_strict(raw.view_of(), std.json.MAX_DEPTH)?
+}

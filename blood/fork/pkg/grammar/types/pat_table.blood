@@ -1,0 +1,333 @@
+/// `PatStr` inner-byte stepping and materialized pattern-table builders.
+namespace grammar;
+
+/// Step 1 byte in `PatStr` (`[ascii-class]{min, max}`), supporting both raw ASCII in `bitmap`
+/// AND live-filtered `\u00XX` / 2-byte escapes when `allow_u00_esc` (`DIALECT_RFC8259`) is enabled!
+/// Sub-states for `PatStr` (`st.sub`):
+///   `0` = before opening `"`
+///   `1` = clean boundary inside `"..."`
+///   `2` = after `\`
+///   `3` = after `\u`
+///   `4` = after `\u0`
+///   `5` = after `\u00`
+///   `6..13` = after `\u00<h2: 0..7>` (`sub = 6 + h2`)
+@inline
+priv fn compute_pat_nibble2_mask(bm: [u64; 4]) -> u8 {
+    let m: u8 = 0u8;
+    for nib in 0..8u8 {
+        let base: u8 = nib << 4u8;
+        let any: bool = for lo in 0..16u8 {
+            if char_in_bitmap(bm, base | lo) { break true };
+        } else { false };
+        if any { m = m | (1u8 << nib); };
+    };
+    m
+}
+
+@inline
+priv fn step_pat_inner_byte(
+    bm: [u64; 4],
+    allow_u00_esc: bool,
+    nibble2_mask: u8,
+    sub: u32,
+    b: u8,
+) -> StrStep {
+    if sub == 1u32 {
+        if b == '"' { return StrStep.Closed };
+        if b == '\\' {
+            if !allow_u00_esc || nibble2_mask == 0u8 { return StrStep.Dead };
+            return StrStep.Cont(2u8)
+        };
+        if char_in_bitmap(bm, b) { return StrStep.CharDone };
+        return StrStep.Dead
+    };
+    if sub == 2u32 {
+        if b == 'u' { return StrStep.Cont(3u8) };
+        let dec: i32 = if b == '/' { 0x2fi32 }
+            else if b == 't' { 0x09i32 }
+            else if b == 'n' { 0x0ai32 }
+            else if b == 'r' { 0x0di32 }
+            else if b == 'b' { 0x08i32 }
+            else if b == 'f' { 0x0ci32 }
+            else if b == '"' { 0x22i32 }
+            else if b == '\\' { 0x5ci32 }
+            else { -1i32 };
+        if dec >= 0i32 && char_in_bitmap(bm, dec.to_u8()) {
+            return StrStep.CharDone
+        };
+        return StrStep.Dead
+    };
+    if sub == 3u32 {
+        if b == '0' { return StrStep.Cont(4u8) };
+        return StrStep.Dead
+    };
+    if sub == 4u32 {
+        if b == '0' { return StrStep.Cont(5u8) };
+        return StrStep.Dead
+    };
+    if sub == 5u32 {
+        if b >= '0' && b <= '7' {
+            let nib: u8 = b - '0';
+            if ((nibble2_mask >> nib) & 1u8) != 0u8 {
+                return StrStep.Cont(6u8 + nib)
+            };
+        };
+        return StrStep.Dead
+    };
+    if sub >= 6u32 && sub <= 13u32 {
+        let hv: i32 = hex_val(b);
+        if hv >= 0i32 {
+            let ch: u8 = ((sub - 6u32).to_u8() << 4u8) | hv.to_u8();
+            if char_in_bitmap(bm, ch) { return StrStep.CharDone };
+        };
+        return StrStep.Dead
+    };
+    StrStep.Dead
+}
+
+/// Build the 48-byte `PatTable` spec in O(1) (~50 ns, `0` `VocabTrie` walk, `0` heap), so
+/// `SCHEMA_D2` cold compile drops from 8.9 ms and `CompiledGrammar` stays 100% immutable.
+priv fn materialize_pat_table(v: VocabIndex, bm: [u64; 4], max_len_hint: u32) -> PatTable {
+    let allow_u00_esc: bool = v.dialect == DIALECT_RFC8259;
+    let nibble2_mask: u8 = if allow_u00_esc { compute_pat_nibble2_mask(bm) } else { 0u8 };
+    PatTable {
+        bitmap: bm,
+        allow_u00_esc,
+        nibble2_mask,
+        max_len_hint,
+    }
+}
+
+/// Materialize the heavy `BuiltPatTable` slabs in well under 0.2 ms by walking ONLY the matching
+/// `VocabTrie` branches. Two passes over the 129,301-token vocabulary are avoided entirely:
+/// the walk collects matching tokens into pre-sized hit lists, tracks the maximum codepoint
+/// count actually observed (`obs_max_bk`), and sizes every slab from that instead of from
+/// `maxLength` - so `{8,64}` costs ~20 buckets, not 66. `part_le` is dropped when no matching
+/// token ends mid-escape. Called lazily per matcher; `CompiledGrammar` is never mutated.
+priv fn build_pat_table_now(v: VocabIndex, spec: PatTable) -> BuiltPatTable {
+    let bm: [u64; 4] = spec.bitmap;
+    let allow_u00_esc: bool = spec.allow_u00_esc;
+    let nibble2_mask: u8 = spec.nibble2_mask;
+    let max_b_hint: u32 = if spec.max_len_hint < SHORT_LEN_CAP { spec.max_len_hint + 1u32 } else { UNBOUNDED_LEN_BUCKET };
+    let mw: u64 = v.mask_words.to_u64();
+
+    let hit_clean_tok: Vec<u32> = Vec.with_capacity<u32>(512u64);
+    let hit_clean_ch: Vec<u32> = Vec.with_capacity<u32>(512u64);
+    let hit_part_tok: Vec<u32> = Vec.with_capacity<u32>(512u64);
+    let hit_part_ch: Vec<u32> = Vec.with_capacity<u32>(512u64);
+    let raw_cand_tok: Vec<u32> = [];
+    let raw_cand_ch: Vec<u32> = [];
+    let raw_cand_soff: Vec<u32> = [];
+    let raw_cand_slen: Vec<u16> = [];
+    let raw_cand_fb: Vec<u8> = [];
+    let obs_max_bk: u32 = 0u32;
+
+    // Walk `VocabTrie` pruning dead edges immediately!
+    let st_u: Vec<u32> = Vec.with_capacity<u32>(512u64);
+    st_u.push(0u32);
+    let st_sub: Vec<u8> = Vec.with_capacity<u8>(512u64);
+    st_sub.push(1u8);
+    let st_chars: Vec<u32> = Vec.with_capacity<u32>(512u64);
+    st_chars.push(0u32);
+    let st_depth: Vec<u32> = Vec.with_capacity<u32>(512u64);
+    st_depth.push(0u32);
+
+    while st_u.len() > 0u64 {
+        let top: u64 = st_u.len() - 1u64;
+        let u: u64 = st_u[top].to_u64();
+        let csub: u8 = st_sub[top];
+        let cchars: u32 = st_chars[top];
+        let cdep: u32 = st_depth[top];
+        let _ = st_u.pop() ?? 0u32;
+        let _ = st_sub.pop() ?? 1u8;
+        let _ = st_chars.pop() ?? 0u32;
+        let _ = st_depth.pop() ?? 0u32;
+        if cchars > obs_max_bk { obs_max_bk = cchars; };
+
+        if u > 0u64 {
+            let tid0: i32 = v.node_tok[u];
+            if tid0 >= 0i32 {
+                if csub == 1u8 {
+                    hit_clean_tok.push(tid0.to_u32());
+                    hit_clean_ch.push(cchars);
+                } else {
+                    hit_part_tok.push(tid0.to_u32());
+                    hit_part_ch.push(cchars);
+                };
+                let dlen: u64 = v.node_dup_len[u].to_u64();
+                let doff: u64 = v.node_dup_off[u].to_u64();
+                for dk in 0..dlen {
+                    let dt: u32 = v.dup_toks[doff + dk];
+                    if csub == 1u8 {
+                        hit_clean_tok.push(dt);
+                        hit_clean_ch.push(cchars);
+                    } else {
+                        hit_part_tok.push(dt);
+                        hit_part_ch.push(cchars);
+                    };
+                };
+            };
+        };
+
+        let eoff: u64 = v.node_edge_off[u].to_u64();
+        let elen: u64 = v.node_edge_len[u].to_u64();
+        for k in 0..elen {
+            let cb: u8 = v.edge_byte[eoff + k];
+            let cc: u32 = v.edge_child[eoff + k];
+            match step_pat_inner_byte(bm, allow_u00_esc, nibble2_mask, csub.to_u32(), cb) {
+                .Dead => { () }
+                .Cont(ns) => {
+                    st_u.push(cc);
+                    st_sub.push(ns);
+                    st_chars.push(cchars);
+                    st_depth.push(cdep + 1u32);
+                }
+                .CharDone => {
+                    st_u.push(cc);
+                    st_sub.push(1u8);
+                    st_chars.push(cchars + 1u32);
+                    st_depth.push(cdep + 1u32);
+                }
+                .Closed => {
+                    // Every token in subtree `cc` has its quote at byte offset `cdep`
+                    // (`after_q = tok_start + cdep + 1`)!
+                    let din: u64 = v.node_dfs_in[cc.to_u64()].to_u64();
+                    let dout: u64 = v.node_dfs_out[cc.to_u64()].to_u64();
+                    let prefix_bytes: u64 = (cdep + 1u32).to_u64();
+                    for di in din..dout {
+                        let tid: u32 = v.dfs_toks[di];
+                        let ts: u64 = v.offsets[tid.to_u64()].to_u64();
+                        let te: u64 = v.offsets[tid.to_u64() + 1u64].to_u64();
+                        let after_q: u64 = ts + prefix_bytes;
+                        let slen_u64: u64 = te - after_q;
+                        if slen_u64 <= 65535u64 {
+                            let fb: u8 = if slen_u64 > 0u64 { v.data[after_q] } else { 0u8 };
+                            raw_cand_tok.push(tid);
+                            raw_cand_ch.push(cchars);
+                            raw_cand_soff.push(after_q.to_u32());
+                            raw_cand_slen.push(slen_u64.to_u16());
+                            raw_cand_fb.push(fb);
+                        };
+                    };
+                }
+            };
+        };
+    };
+
+    let eff_max_b: u32 = if obs_max_bk < max_b_hint { obs_max_bk } else { max_b_hint };
+    let has_overflow: bool = obs_max_bk > eff_max_b;
+    let slab_cap: u32 = if has_overflow { eff_max_b - 1u32 } else { eff_max_b };
+    // Only record exact overflow lists when the hint reaches the 128-char slab cap; shorter hints
+    // have `slab_cap == max_len_hint >= max_r` after the VM lifts the hint to `max_len`.
+    let track_long: bool = has_overflow && eff_max_b == UNBOUNDED_LEN_BUCKET;
+    let n_buckets: u64 = (eff_max_b + 1u32).to_u64();
+    let total_words: u64 = n_buckets * mw;
+
+    let clean_le: Vec<u32> = Vec.with_capacity<u32>(total_words);
+    for _ in 0..total_words { clean_le.push(0u32); };
+    let has_part: bool = hit_part_tok.len() > 0u64;
+    let part_le: Vec<u32> = Vec.with_capacity<u32>(if has_part { total_words } else { 0u64 });
+    if has_part {
+        for _ in 0..total_words { part_le.push(0u32); };
+    };
+    let long_str_toks: Vec<LongStrTok> = [];
+
+    for i in 0..hit_clean_tok.len() {
+        let t0: u32 = hit_clean_tok[i];
+        let ch: u32 = hit_clean_ch[i];
+        let bk: u64 = (if ch > eff_max_b { eff_max_b } else { ch }).to_u64();
+        let w0: u64 = (t0 >> 5u32).to_u64();
+        let base: u64 = bk * mw;
+        clean_le[base + w0] = clean_le[base + w0] | (1u32 << (t0 & 31u32));
+        if track_long && ch > slab_cap {
+            long_str_toks.push(LongStrTok { tok_id: t0, chars: ch, is_part: false });
+        };
+    };
+    for i in 0..hit_part_tok.len() {
+        let t0: u32 = hit_part_tok[i];
+        let ch: u32 = hit_part_ch[i];
+        let bk: u64 = (if ch > eff_max_b { eff_max_b } else { ch }).to_u64();
+        let w0: u64 = (t0 >> 5u32).to_u64();
+        let base: u64 = bk * mw;
+        part_le[base + w0] = part_le[base + w0] | (1u32 << (t0 & 31u32));
+        if track_long && ch > slab_cap {
+            long_str_toks.push(LongStrTok { tok_id: t0, chars: ch, is_part: true });
+        };
+    };
+
+    // Cumulative slabs via 4x-unrolled SIMD (`bucket r` holds every token with `chars <= r`).
+    prefix_or_buckets(mut clean_le, n_buckets, mw);
+    if has_part {
+        prefix_or_buckets(mut part_le, n_buckets, mw);
+    };
+
+    let bucket_counts: Vec<u32> = Vec.with_capacity<u32>(n_buckets);
+    for _ in 0..n_buckets { bucket_counts.push(0u32); };
+    for i in 0..raw_cand_ch.len() {
+        let ch: u32 = raw_cand_ch[i];
+        let bk: u64 = (if ch > eff_max_b { eff_max_b } else { ch }).to_u64();
+        bucket_counts[bk] += 1u32;
+    };
+
+    let close_bucket_off: Vec<u32> = Vec.with_capacity<u32>(n_buckets + 1u64);
+    let sum_c: u32 = 0u32;
+    for b_i in 0..n_buckets {
+        close_bucket_off.push(sum_c);
+        sum_c += bucket_counts[b_i];
+    };
+    close_bucket_off.push(sum_c);
+
+    let write_cur: Vec<u32> = Vec.with_capacity<u32>(n_buckets);
+    for b_i in 0..n_buckets { write_cur.push(close_bucket_off[b_i]); };
+
+    let close_cands: Vec<CloseCand> = Vec.with_capacity<CloseCand>(sum_c.to_u64());
+    for _ in 0..sum_c.to_u64() {
+        close_cands.push(CloseCand {
+            tok_id: 0u32,
+            suffix_off: 0u32,
+            suffix_len: 0u16,
+            first_b: 0u8,
+            pre_chars: 0u32,
+        });
+    };
+    let long_close_cands: Vec<LongCloseCand> = [];
+    for i in 0..raw_cand_tok.len() {
+        let ch: u32 = raw_cand_ch[i];
+        let bk: u64 = (if ch > eff_max_b { eff_max_b } else { ch }).to_u64();
+        let pos: u64 = write_cur[bk].to_u64();
+        write_cur[bk] += 1u32;
+        let tid: u32 = raw_cand_tok[i];
+        let soff: u32 = raw_cand_soff[i];
+        let slen: u16 = raw_cand_slen[i];
+        let fb: u8 = raw_cand_fb[i];
+        close_cands[pos] = CloseCand {
+            tok_id: tid,
+            suffix_off: soff,
+            suffix_len: slen,
+            first_b: fb,
+            pre_chars: ch,
+        };
+        if track_long && ch > slab_cap {
+            long_close_cands.push(LongCloseCand {
+                tok_id: tid,
+                pre_chars: ch,
+                suffix_off: soff,
+                suffix_len: slen,
+                first_b: fb,
+            });
+        };
+    };
+
+    BuiltPatTable {
+        max_bucket: eff_max_b,
+        slab_cap,
+        max_tok_chars: obs_max_bk,
+        has_part,
+        clean_le,
+        part_le,
+        close_cands,
+        close_bucket_off,
+        long_str_toks,
+        long_close_cands,
+    }
+}

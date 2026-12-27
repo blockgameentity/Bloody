@@ -1,0 +1,1405 @@
+/// Generic `ServerHandler` connection state and worker loop for `reactor_server.blood`.
+namespace grpc;
+
+// ---------------------------------------------------------------------------
+// Generic ServerHandler reactor connection state
+// ---------------------------------------------------------------------------
+
+priv struct ReactorSlot<H: ServerHandler> {
+    gen: u64
+    fd: i32
+    input: std.bytes.Bytes
+    in_at: u64
+    output: std.bytes.Bytes
+    out_at: u64
+    want_write: bool
+    read_paused: bool = false
+    closing: bool = false
+    priv conn_failed: bool = false
+    close_deadline: u64 = 0
+    stall_deadline: u64 = 0
+    conn: http.H2Conn
+    calls: Vec<ServerCall>
+    /// Dense stream IDs matching `calls` indices (4-byte stride for single-cache-line lookup).
+    call_ids: Vec<u32> = []
+    /// Open-addressed id -> (slot + 1) index used when `calls.len() > 16` (0 empty, 0xffff_ffff tomb).
+    call_index: Vec<u32> = []
+    call_index_fill: u64 = 0
+    /// Reusable message buffer passed by read borrow to `ServerHandler.message` (capped at 64 KiB).
+    scratch_payload: Vec<u8> = []
+    handler: H
+    limits: EnvelopeLimits
+    active_deadlines: u64
+    early_pending: u64
+    scratch_actions: Vec<ServerAction>
+}
+
+priv fn reactor_slot_new<H: ServerHandler>(gen: u64, fd: i32, move handler: H) -> ReactorSlot<H> {
+    let output: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RC_OUTPUT_CAP)
+    let conn: http.H2Conn = http.H2Conn.open(.Server, http.H2Config.streaming(), mut output)
+    let input: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RC_INPUT_CAP)
+    ReactorSlot {
+        gen, fd, input, in_at: 0, output, out_at: 0, want_write: false,
+        conn, calls: [], handler, limits: EnvelopeLimits.default(),
+        active_deadlines: 0, early_pending: 0,
+        scratch_actions: [],
+    }
+}
+
+priv fn ReactorSlot.flush<H: ServerHandler>(mut s: ReactorSlot<H>) -> RcFlush needs { std.sys.Net } {
+    flush_slot_output(s.fd, mut s.output, mut s.out_at)
+}
+
+priv const RC_CALL_TOMB: u32 = 0xffff_ffffu32
+
+@inline(always)
+priv fn rc_call_hash(id: u32) -> u64 {
+    let h: u64 = id.to_u64() * 2_654_435_761u64
+    h ^ (h >> 32)
+}
+
+priv fn rc_call_index_put(mut idx_tbl: Vec<u32>, mut fill: u64, id: u32, slot: u64) {
+    let cap: u64 = idx_tbl.len()
+    if cap == 0u64 { return }
+    let mask: u64 = cap - 1u64
+    let i: u64 = rc_call_hash(id) & mask
+    let first_tomb: u64 = cap
+    for _step in 0..cap {
+        let stored: u32 = idx_tbl[i]
+        if stored == 0u32 {
+            if first_tomb < cap {
+                idx_tbl[first_tomb] = (slot + 1u64).to_u32()
+            } else {
+                fill += 1u64
+                idx_tbl[i] = (slot + 1u64).to_u32()
+            }
+            return
+        }
+        if stored == RC_CALL_TOMB {
+            if first_tomb == cap { first_tomb = i }
+        } else if (stored - 1u32).to_u64() == slot {
+            return
+        }
+        i = (i + 1u64) & mask
+    }
+}
+
+priv fn rc_call_index_rebuild<H: ServerHandler>(mut s: ReactorSlot<H>) {
+    let n: u64 = s.call_ids.len()
+    let cap: u64 = 32u64
+    while cap < n * 2u64 { cap = cap * 2u64 }
+    let fresh: Vec<u32> = Vec.filled(cap, 0u32)
+    s.call_index = move fresh
+    s.call_index_fill = 0u64
+    for k in 0..n {
+        let id: u32 = s.call_ids[k]
+        rc_call_index_put(mut s.call_index, mut s.call_index_fill, id, k)
+    }
+}
+
+priv fn rc_call_index_delete(mut idx_tbl: Vec<u32>, ids: Vec<u32>, id: u32) {
+    let cap: u64 = idx_tbl.len()
+    if cap == 0u64 { return }
+    let mask: u64 = cap - 1u64
+    let i: u64 = rc_call_hash(id) & mask
+    for _step in 0..cap {
+        let stored: u32 = idx_tbl[i]
+        if stored == 0u32 { return }
+        if stored != RC_CALL_TOMB {
+            let slot: u64 = (stored - 1u32).to_u64()
+            if slot < ids.len() && ids[slot] == id {
+                idx_tbl[i] = RC_CALL_TOMB
+                return
+            }
+        }
+        i = (i + 1u64) & mask
+    }
+}
+
+@inline
+priv fn ReactorSlot.find_call<H: ServerHandler>(s: ReactorSlot<H>, stream: u32) -> Option<u64> {
+    let n: u64 = s.call_ids.len()
+    if n <= 16u64 || s.call_index.len() == 0u64 {
+        for i in 0..n {
+            if s.call_ids[i] == stream { return Option.Some { value: i } }
+        }
+        return Option.None
+    }
+    let cap: u64 = s.call_index.len()
+    let mask: u64 = cap - 1u64
+    let i: u64 = rc_call_hash(stream) & mask
+    for _step in 0..cap {
+        let stored: u32 = s.call_index[i]
+        if stored == 0u32 { return Option.None }
+        if stored != RC_CALL_TOMB {
+            let slot: u64 = (stored - 1u32).to_u64()
+            if slot < n && s.call_ids[slot] == stream { return Option.Some { value: slot } }
+        }
+        i = (i + 1u64) & mask
+    }
+    Option.None
+}
+
+priv fn ReactorSlot.take_call_at_counted<H: ServerHandler>(
+    mut s: ReactorSlot<H>,
+    index: u64,
+    had_deadline: bool,
+    had_early: bool,
+) -> Option<ServerCall> {
+    try {
+        let old_len: u64 = s.call_ids.len()
+        let rem_id: u32 = if index < old_len { s.call_ids[index] } else { 0u32 }
+        let has_moved: bool = index + 1u64 < old_len
+        let moved_id: u32 = if has_moved { s.call_ids[old_len - 1u64] } else { 0u32 }
+        let call: ServerCall = s.calls.swap_remove(index)?
+        if s.call_index.len() > 0u64 {
+            rc_call_index_delete(mut s.call_index, s.call_ids, rem_id)
+            if has_moved { rc_call_index_delete(mut s.call_index, s.call_ids, moved_id) }
+        }
+        let _ = try s.call_ids.swap_remove(index)
+        if s.call_index.len() > 0u64 {
+            if s.call_ids.len() == 0u64 {
+                s.call_index.clear()
+                s.call_index_fill = 0u64
+            } else if has_moved {
+                rc_call_index_put(mut s.call_index, mut s.call_index_fill, moved_id, index)
+            }
+        }
+        if had_deadline && s.active_deadlines > 0 { s.active_deadlines -= 1 }
+        if had_early && s.early_pending > 0 { s.early_pending -= 1 }
+        Option.Some { value: move call }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv fn ReactorSlot.take_call_at<H: ServerHandler>(mut s: ReactorSlot<H>, index: u64) -> Option<ServerCall> {
+    if index >= s.calls.len() { return Option.None }
+    let had_deadline: bool = s.calls[index].deadline_ns() is .Some
+    let had_early: bool = s.calls[index].is_closed() && s.calls[index].is_request_open()
+    s.take_call_at_counted(index, had_deadline, had_early)
+}
+
+priv fn ReactorSlot.take_call<H: ServerHandler>(mut s: ReactorSlot<H>, stream: u32) -> Option<ServerCall> {
+    if s.find_call(stream) is Option.Some { value: i } {
+        return s.take_call_at(i)
+    }
+    Option.None
+}
+
+priv fn ReactorSlot.retire_call<H: ServerHandler>(mut s: ReactorSlot<H>, move call: ServerCall) {
+    if call.is_request_open() || !call.is_closed() {
+        let cid: u32 = call.id()
+        if call.deadline_ns() is .Some { s.active_deadlines += 1 }
+        if call.is_closed() && call.is_request_open() { s.early_pending += 1 }
+        let slot: u64 = s.calls.len()
+        s.calls.push(move call)
+        s.call_ids.push(cid)
+        if s.call_index.len() == 0u64 {
+            if s.call_ids.len() > 16u64 { rc_call_index_rebuild<H>(mut s) }
+        } else if (s.call_index_fill + 1u64) * 2u64 > s.call_index.len() {
+            rc_call_index_rebuild<H>(mut s)
+        } else {
+            rc_call_index_put(mut s.call_index, mut s.call_index_fill, cid, slot)
+        }
+    }
+}
+
+priv fn ReactorSlot.notify_cancel<H: ServerHandler>(mut s: ReactorSlot<H>, mut call: ServerCall, cause: CancelCause) {
+    if !server_call_begin_cancel(mut call) { return }
+    s.handler.cancel(mut call, cause)
+}
+
+impl<H: ServerHandler> ServerResponseSink for ReactorSlot<H> {
+    fn send_headers(mut sink: Self, stream: u32, move headers: Vec<http.H2Field>, end_stream: bool) fails { http.H2Error } {
+        sink.conn.send_headers(stream, move headers, end_stream, mut sink.output)?
+    }
+    fn send_data(mut sink: Self, stream: u32, bytes: [u8], end_stream: bool) fails { http.H2Error } {
+        sink.conn.send_data(stream, bytes, end_stream, mut sink.output)?
+    }
+    fn send_trailers(mut sink: Self, stream: u32, move trailers: Vec<http.H2Field>) fails { http.H2Error } {
+        sink.conn.send_trailers(stream, move trailers, mut sink.output)?
+    }
+    fn send_grpc_ok_direct(mut sink: Self, stream: u32, payload: [u8]) -> bool fails { http.H2Error } {
+        sink.conn.send_grpc_ok(stream, payload, mut sink.output)?
+    }
+    fn send_grpc_data_direct(mut sink: Self, stream: u32, payload: [u8]) -> bool fails { http.H2Error } {
+        sink.conn.send_grpc_data(stream, payload, mut sink.output)?
+    }
+    fn reset_stream(mut sink: Self, stream: u32, code: http.H2Code) {
+        sink.conn.reset(stream, code, mut sink.output)
+    }
+    fn queued_out(sink: Self, stream: u32) -> u64 {
+        sink.conn.queued_out(stream)
+    }
+    fn notify_call_cancel(mut sink: Self, mut call: ServerCall, cause: CancelCause) {
+        sink.notify_cancel(mut call, cause)
+    }
+    fn mark_conn_failed(mut sink: Self) {
+        sink.conn_failed = true
+    }
+    fn is_conn_failed(sink: Self) -> bool {
+        sink.conn_failed
+    }
+}
+
+priv fn ReactorSlot.cleanup_early_responses<H: ServerHandler>(mut s: ReactorSlot<H>) {
+    if s.early_pending == 0 { return }
+    let i: u64 = 0
+    while i < s.calls.len() {
+        let sid: u32 = s.calls[i].id()
+        if s.calls[i].is_closed() && s.calls[i].is_request_open() && s.conn.queued_out(sid) == 0 {
+            s.conn.reset(sid, http.H2Code.NoError, mut s.output)
+            let taken = s.take_call_at(i)
+            match move taken {
+                .Some(found) => {
+                    let call = found
+                    server_call_mark_request_closed(mut call)
+                },
+                .None => (),
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn ReactorSlot.apply_call_actions<H: ServerHandler>(mut s: ReactorSlot<H>, mut call: ServerCall) {
+    let reuse: Vec<ServerAction> = move s.scratch_actions
+    s.scratch_actions = []
+    server_apply_call_actions<ReactorSlot<H>>(mut s, mut call, move reuse)
+}
+
+priv fn reactor_slot_on_headers<H: ServerHandler>(
+    mut s: ReactorSlot<H>,
+    stream: u32,
+    headers: Vec<http.H2Field>,
+    end_stream: bool,
+) needs { std.sys.Clock } {
+    s.on_headers(stream, headers, end_stream)
+}
+
+priv fn reactor_slot_on_data_slice<H: ServerHandler>(
+    mut s: ReactorSlot<H>,
+    stream: u32,
+    start: u64,
+    stop: u64,
+    end_stream: bool,
+) {
+    s.on_data_slice(stream, start, stop, end_stream)
+}
+
+priv fn ReactorSlot.on_headers<H: ServerHandler>(
+    mut s: ReactorSlot<H>,
+    stream: u32,
+    headers: Vec<http.H2Field>,
+    end_stream: bool,
+) needs { std.sys.Clock } {
+    let request: RequestState = if end_stream { .HalfClosed } else { .Open }
+    let parsed: Option<RequestHead> = try {
+        Option.Some { value: (parse_request_headers(headers)?) }
+    } catch {
+        status => {
+            server_send_early_error<ReactorSlot<H>>(mut s, stream, status, request)
+            Option.None
+        },
+    }
+    let .Some { value: head } = move parsed else { return }
+    let RequestHead { path, encoding, timeout_ns, accepts_gzip, metadata, .. } = move head
+    let now: u64 = match timeout_ns {
+        .Some(_) => std.sys.Clock.now(),
+        .None => 0,
+    }
+    let deadline: Option<u64> = match timeout_ns {
+        .Some(ns) => Option.Some { value: rc_saturating_add(now, ns) },
+        .None => Option.None,
+    }
+    let call = ServerCall.new(
+        stream, move path, move metadata, encoding, deadline, s.limits, request,
+    )
+    let accepted: AcceptedEncodings = if accepts_gzip { .IdentityOrGzip } else { .IdentityOnly }
+    server_call_set_accepted_encodings(mut call, accepted)
+    if call.is_deadline_due(now) {
+        call.finish(Status.deadline_exceeded("deadline exceeded"))
+        s.apply_call_actions(mut call)
+        s.retire_call(call)
+        return
+    }
+    try {
+        s.handler.start(mut call)?
+    } catch {
+        status => call.finish(status)
+    }
+    if !end_stream && !call.is_closed() && s.conn.expects_continue(stream) {
+        try { s.conn.send_continue(stream, mut s.output)? } catch {
+            err => server_handle_continue_error<ReactorSlot<H>>(mut s, mut call, err),
+        }
+    }
+    s.apply_call_actions(mut call)
+    if end_stream && !call.is_closed() && !s.conn_failed {
+        try {
+            s.handler.half_close(mut call)?
+        } catch {
+            status => call.finish(status)
+        }
+        s.apply_call_actions(mut call)
+    }
+    s.retire_call(call)
+}
+
+priv fn ReactorSlot.on_data<H: ServerHandler>(
+    mut s: ReactorSlot<H>,
+    stream: u32,
+    bytes: Vec<u8>,
+    end_stream: bool,
+) {
+    s.on_data_view(stream, bytes.view_of(), end_stream)
+}
+
+/// Dispatches one uncompressed streaming message against `call` in place (avoiding swap_remove
+/// and push of `ServerCall` across `ReactorSlot.calls`). Returns `0` when all actions were sent
+/// cleanly, `1` when the caller must apply remaining actions on `call`, or `2` when a single
+/// popped `.Message` payload is returned via `pending_msg` for `server_apply_message`.
+@inline(always)
+priv fn reactor_dispatch_single_in_place<H: ServerHandler>(
+    mut conn: http.H2Conn,
+    mut output: std.bytes.Bytes,
+    mut handler: H,
+    mut call: ServerCall,
+    payload: Vec<u8>,
+    mut pending_msg: Vec<u8>,
+) -> u8 {
+    try {
+        handler.message(mut call, payload)?
+    } catch {
+        status => call.finish(status)
+    }
+    let alen: u64 = server_call_actions_len(call)
+    if alen == 0u64 {
+        return if call.is_closed() { 1u8 } else { 0u8 }
+    }
+    if alen == 1u64 && call.has_sent_headers() && !call.is_closed() {
+        let out_payload: Vec<u8> = []
+        if server_call_pop_single_message(mut call, mut out_payload) {
+            if server_send_uncompressed(call.response_encoding(), out_payload.len())
+                && out_payload.len() <= call.limits().max_send_message_bytes {
+                let direct: bool = try {
+                    conn.send_grpc_data(call.id(), out_payload.view_of(), mut output)?
+                } catch { http.H2Error { .. } => false }
+                if direct { return 0u8 }
+            }
+            pending_msg = move out_payload
+            return 2u8
+        }
+    }
+    1u8
+}
+
+priv fn ReactorSlot.on_data_slice<H: ServerHandler>(
+    mut s: ReactorSlot<H>,
+    stream: u32,
+    start: u64,
+    stop: u64,
+    end_stream: bool,
+) {
+    let received: u64 = stop - start
+    if !end_stream && received > 0 {
+        try {
+            s.conn.release_stream_capacity_lazy(stream, received, mut s.output)?
+        } catch {
+            http.H2Error { code, .. } => {
+                s.conn.reset(stream, code, mut s.output)
+                s.on_reset(stream, code.to_u32())
+                return
+            },
+        }
+    }
+    let idx: u64 = match s.find_call(stream) {
+        .Some { value: i } => i,
+        .None => return,
+    }
+    // Hot in-place path: open stream, single complete uncompressed envelope, no deframer tail.
+    if !end_stream && received >= 5u64
+        && !s.calls[idx].is_closed()
+        && !s.calls[idx].has_pending_deframer()
+        && s.calls[idx].encoding() is .Identity {
+        let src: [u8] = s.input.view_of()
+        if src[start] == 0u8 {
+            let mlen: u64 = std.bytes.load_u32_be(src, start + 1u64).to_u64()
+            if mlen == received - 5u64 && mlen <= s.calls[idx].max_recv_bytes() {
+                let scratch: Vec<u8> = move s.scratch_payload
+                s.scratch_payload = []
+                scratch.clear()
+                if mlen > 0u64 {
+                    scratch.push_bytes(src[start + 5u64 .. stop])
+                }
+                let had_deadline: bool = s.calls[idx].deadline_ns() is .Some
+                let had_early: bool = s.calls[idx].is_closed() && s.calls[idx].is_request_open()
+                let pending_msg: Vec<u8> = []
+                let rc: u8 = reactor_dispatch_single_in_place<H>(
+                    mut s.conn, mut s.output, mut s.handler, mut s.calls[idx], scratch, mut pending_msg,
+                )
+                if mlen <= 65_536u64 {
+                    s.scratch_payload = move scratch
+                }
+                if rc == 0u8 {
+                    let has_deadline: bool = s.calls[idx].deadline_ns() is .Some
+                    let has_early: bool = s.calls[idx].is_closed() && s.calls[idx].is_request_open()
+                    if has_deadline == had_deadline && has_early == had_early && s.calls[idx].id() == stream {
+                        return
+                    }
+                }
+                let call = match s.take_call_at_counted(idx, had_deadline, had_early) {
+                    .Some { value: found } => found,
+                    .None => return,
+                }
+                if rc == 2u8 {
+                    let _ = server_apply_message<ReactorSlot<H>>(mut s, mut call, move pending_msg)
+                    server_maybe_reset_early<ReactorSlot<H>>(mut s, mut call)
+                } else {
+                    s.apply_call_actions(mut call)
+                }
+                s.finish_data_call(move call, false)
+                return
+            }
+        }
+    }
+    let taken = s.take_call_at(idx)
+    let call = match move taken {
+        .Some(found) => found,
+        .None => return,
+    }
+    if call.is_closed() {
+        if end_stream { server_call_mark_request_closed(mut call) }
+        s.retire_call(call)
+        return
+    }
+    let fast_done: bool = false
+    if !call.has_pending_deframer() && call.encoding() is .Identity && received >= 5 {
+        let max_recv: u64 = call.max_recv_bytes()
+        let max_bytes = server_recv_max_bytes(max_recv)
+        let src: [u8] = s.input.view_of()
+        // Use the fast path only within the bounded deframer's per-feed message and byte budgets.
+        // Larger inputs fall through so the 65th message fails with ResourceExhausted.
+        let pos: u64 = start
+        let messages: u64 = 0u64
+        let payload_bytes: u64 = 0u64
+        let ok: bool = true
+        while pos < stop {
+            if stop - pos < 5 { ok = false; break }
+            if src[pos] != 0u8 { ok = false; break }
+            let mlen: u64 = std.bytes.load_u32_be(src, pos + 1u64).to_u64()
+            if mlen > max_recv || 5 + mlen > stop - pos { ok = false; break }
+            if messages >= SERVER_RECV_MAX_MESSAGES || mlen > max_bytes - payload_bytes { ok = false; break }
+            pos += 5 + mlen
+            messages += 1u64
+            payload_bytes += mlen
+        }
+        if ok {
+            let dpos: u64 = start
+            let scratch: Vec<u8> = move s.scratch_payload
+            s.scratch_payload = []
+            let keep_scratch: bool = true
+            while dpos < stop && !call.is_closed() {
+                let mlen: u64 = std.bytes.load_u32_be(s.input.view_of(), dpos + 1u64).to_u64()
+                if mlen > 65_536u64 { keep_scratch = false }
+                let pstart: u64 = dpos + 5
+                scratch.clear()
+                if mlen > 0 {
+                    scratch.push_bytes(s.input.view_of()[pstart .. pstart + mlen])
+                }
+                try {
+                    s.handler.message(mut call, scratch)?
+                } catch {
+                    status => call.finish(status)
+                }
+                s.apply_call_actions(mut call)
+                dpos = pstart + mlen
+            }
+            if keep_scratch {
+                scratch.clear()
+                s.scratch_payload = move scratch
+            }
+            fast_done = true
+        }
+    }
+    if !fast_done {
+        let payloads: Vec<Vec<u8>> = []
+        let fed: bool = try {
+            call.feed_deframer(s.input.view_range(start, stop), mut payloads)?
+            true
+        } catch {
+            status => {
+                s.notify_cancel(mut call, CancelCause.ProtocolError)
+                call.finish(status)
+                false
+            },
+        }
+        if !fed {
+            if end_stream { server_call_mark_request_closed(mut call) }
+            s.apply_call_actions(mut call)
+            s.retire_call(call)
+            return
+        }
+        for payload in move payloads {
+            if call.is_closed() { break }
+            try {
+                s.handler.message(mut call, payload)?
+            } catch {
+                status => call.finish(status)
+            }
+            s.apply_call_actions(mut call)
+        }
+    }
+    s.finish_data_call(move call, end_stream)
+}
+
+priv fn ReactorSlot.finish_data_call<H: ServerHandler>(mut s: ReactorSlot<H>, move call: ServerCall, end_stream: bool) {
+    if end_stream {
+        server_call_mark_request_closed(mut call)
+        if !call.is_closed() {
+            let finished: bool = try {
+                call.finish_deframer()?
+                true
+            } catch {
+                status => {
+                    s.notify_cancel(mut call, CancelCause.ProtocolError)
+                    call.finish(status)
+                    false
+                },
+            }
+            if finished && !call.is_closed() {
+                try {
+                    s.handler.half_close(mut call)?
+                } catch {
+                    status => call.finish(status)
+                }
+            }
+            s.apply_call_actions(mut call)
+        }
+    }
+    s.retire_call(call)
+}
+
+priv fn ReactorSlot.on_data_view<H: ServerHandler>(
+    mut s: ReactorSlot<H>,
+    stream: u32,
+    bytes: [u8],
+    end_stream: bool,
+) {
+    let received: u64 = bytes.len()
+    if !end_stream && received > 0 {
+        try {
+            s.conn.release_stream_capacity_lazy(stream, received, mut s.output)?
+        } catch {
+            http.H2Error { code, .. } => {
+                s.conn.reset(stream, code, mut s.output)
+                s.on_reset(stream, code.to_u32())
+                return
+            },
+        }
+    }
+    let taken = s.take_call(stream)
+    let call = match move taken {
+        .Some(found) => found,
+        .None => return,
+    }
+    if call.is_closed() {
+        if end_stream { server_call_mark_request_closed(mut call) }
+        s.retire_call(call)
+        return
+    }
+    let payloads: Vec<Vec<u8>> = []
+    let fed: bool = try {
+        call.feed_deframer(bytes, mut payloads)?
+        true
+    } catch {
+        status => {
+            s.notify_cancel(mut call, CancelCause.ProtocolError)
+            call.finish(status)
+            false
+        },
+    }
+    if !fed {
+        if end_stream { server_call_mark_request_closed(mut call) }
+        s.apply_call_actions(mut call)
+        s.retire_call(call)
+        return
+    }
+    for payload in move payloads {
+        if call.is_closed() { break }
+        try {
+            s.handler.message(mut call, payload)?
+        } catch {
+            status => call.finish(status)
+        }
+        s.apply_call_actions(mut call)
+    }
+    s.finish_data_call(move call, end_stream)
+}
+
+priv fn ReactorSlot.on_trailers<H: ServerHandler>(mut s: ReactorSlot<H>, stream: u32) {
+    let taken = s.take_call(stream)
+    let call = match move taken {
+        .Some(found) => found,
+        .None => return,
+    }
+    server_call_mark_request_closed(mut call)
+    if !call.is_closed() {
+        let finished: bool = try {
+            call.finish_deframer()?
+            true
+        } catch {
+            status => {
+                s.notify_cancel(mut call, CancelCause.ProtocolError)
+                call.finish(status)
+                false
+            },
+        }
+        if finished && !call.is_closed() {
+            try {
+                s.handler.half_close(mut call)?
+            } catch {
+                status => call.finish(status)
+            }
+        }
+        s.apply_call_actions(mut call)
+    }
+    s.retire_call(call)
+}
+
+priv fn ReactorSlot.on_reset<H: ServerHandler>(mut s: ReactorSlot<H>, stream: u32, code: u32) {
+    let taken = s.take_call(stream)
+    match move taken {
+        .Some(found) => {
+            let call = found
+            call.clear_actions()
+            server_call_mark_outgoing_closed(mut call)
+            s.notify_cancel(mut call, CancelCause.Reset { code })
+        },
+        .None => (),
+    }
+}
+
+priv fn ReactorSlot.expire_due<H: ServerHandler>(mut s: ReactorSlot<H>, now: u64) {
+    if s.active_deadlines > 0 {
+        let i: u64 = s.calls.len()
+        while i > 0 {
+            i -= 1
+            if !s.calls[i].is_deadline_due(now) { continue }
+            let taken = s.take_call_at(i)
+            let call = match move taken {
+                .Some(found) => found,
+                .None => continue,
+            }
+            call.clear_actions()
+            s.notify_cancel(mut call, CancelCause.DeadlineExceeded)
+            call.clear_actions()
+            let status: Status = Status.deadline_exceeded("deadline exceeded")
+            call.finish(status)
+            s.apply_call_actions(mut call)
+            s.retire_call(call)
+            if s.conn_failed { break }
+        }
+    }
+    if !s.conn_failed && s.early_pending > 0 { s.cleanup_early_responses() }
+}
+
+priv fn ReactorSlot.disconnect<H: ServerHandler>(mut s: ReactorSlot<H>) {
+    while s.calls.len() > 0 {
+        let last: u64 = s.calls.len() - 1
+        let taken = s.take_call_at(last)
+        match move taken {
+            .Some(found) => {
+                let call = found
+                call.clear_actions()
+                server_call_mark_outgoing_closed(mut call)
+                s.notify_cancel(mut call, CancelCause.ConnectionClosed)
+            },
+            .None => (),
+        }
+    }
+    s.active_deadlines = 0
+    s.early_pending = 0
+}
+
+priv fn ReactorSlot.handle_event<H: ServerHandler>(
+    mut s: ReactorSlot<H>,
+    move event: http.H2StreamEvent,
+) needs { std.sys.Clock } {
+    match move event {
+        .Headers { stream, headers, end_stream } => s.on_headers(stream, headers, end_stream),
+        .Data { stream, bytes, end_stream } => s.on_data(stream, bytes, end_stream),
+        .Trailers { stream, trailers: _ } => s.on_trailers(stream),
+        .Reset { stream, code } => s.on_reset(stream, code),
+        .Informational { .. } => (),
+        .GoAway { .. } => (),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic ServerHandler worker
+// ---------------------------------------------------------------------------
+
+priv struct ReactorWorker<H: ServerHandler> {
+    poll: std.sys.Poller
+    events: Vec<std.sys.PollEvent>
+    slots: Vec<Option<ReactorSlot<H>>>
+    listener: i32
+    worker_id: u64
+    gen_next: u64
+    accept: RcAcceptState = RcAcceptState {}
+}
+
+priv fn ReactorWorker.add_connection<H: ServerHandler>(mut w: ReactorWorker<H>, fd: i32, move handler: H) -> bool
+    needs { std.sys.Net, std.sys.Poll } {
+    let idx: u64 = w.slots.len()
+    let found: Option<u64> = Option.None
+    for i in 0..w.slots.len() {
+        match w.slots[i] {
+            .Some { .. } => (),
+            .None => {
+                found = Option.Some { value: i }
+                break
+            },
+        }
+    }
+    match found {
+        .Some(i) => idx = i,
+        .None => {
+            let none_slot: Option<ReactorSlot<H>> = Option.None
+            w.slots.push(move none_slot)
+        },
+    }
+    let gen: u64 = rc_next_gen(mut w.gen_next)
+    let s = reactor_slot_new<H>(gen, fd, move handler)
+    let flushed = s.flush()
+    let queued0: u64 = rc_queued_len(s.out_at, s.output)
+    if !rc_register_flushed(mut w.poll, fd, gen, idx, flushed, queued0, mut s.want_write, mut s.read_paused) {
+        return false
+    }
+    w.slots[idx] = Option.Some { value: move s }
+    true
+}
+
+priv fn ReactorWorker.accept_ready<H: ServerHandler>(
+    mut w: ReactorWorker<H>,
+    make_handler: |u64| -> H from {},
+) -> Option<std.sys.IoError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let count: u64 = 0
+    let retries: u64 = 0
+    while count < RC_ACCEPT_BUDGET {
+        let res = rc_accept(w.listener)
+        match res {
+            .Ok { value: fd } => {
+                retries = 0
+                w.accept.rearm_failures = 0
+                let handler: H = make_handler(w.worker_id)
+                let _ = w.add_connection(fd, move handler)
+                count += 1
+            },
+            .Err { error } => match rc_accept_handle_err(move error, w.listener, mut w.accept, mut w.poll, mut retries) {
+                .Break => break,
+                .Continue => continue,
+                .Failed(err) => return Option.Some { value: err },
+            },
+        }
+    }
+    Option.None
+}
+
+priv fn ReactorWorker.drain_inbox<H: ServerHandler>(
+    mut w: ReactorWorker<H>,
+    inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<i32>>>>,
+    make_handler: |u64| -> H from {},
+) needs { std.sys.Net, std.sys.Poll } {
+    let wid: u64 = w.worker_id
+    let fds: Vec<i32> = rc_inbox_drain(inboxes, wid)
+    for fd in move fds {
+        let handler: H = make_handler(wid)
+        let _ = w.add_connection(fd, move handler)
+    }
+}
+
+priv fn reactor_slot_close<H: ServerHandler>(mut s: ReactorSlot<H>, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    s.disconnect()
+    rc_deregister(mut poll, s.fd)
+    rc_close(s.fd)
+}
+
+priv fn reactor_slot_sync_interest<H: ServerHandler>(mut poll: std.sys.Poller, mut s: ReactorSlot<H>, idx: u64, queued: u64, progressed: bool) -> bool
+    needs { std.sys.Poll, std.sys.Clock } {
+    let ww: bool = s.want_write
+    let rp: bool = s.read_paused
+    let was_rp: bool = rp
+    if rc_sync_interest(mut poll, s.fd, s.gen, idx, mut ww, mut rp, queued, s.closing) {
+        s.want_write = ww
+        s.read_paused = rp
+        if was_rp != rp || (rp && progressed) {
+            reactor_sync_stall<H>(mut s, was_rp, rp, progressed)
+        }
+        true
+    } else {
+        false
+    }
+}
+
+priv fn ReactorWorker.close_slot_at<H: ServerHandler>(mut w: ReactorWorker<H>, idx: u64) needs { std.sys.Net, std.sys.Poll } {
+    let taken: Option<ReactorSlot<H>> = rc_take<ReactorSlot<H>>(mut w.slots[idx])
+    match taken {
+        .Some { value: found } => {
+            let s = found
+            reactor_slot_close<H>(mut s, mut w.poll)
+        },
+        .None => (),
+    }
+}
+
+priv fn reactor_sync_stall<H: ServerHandler>(mut s: ReactorSlot<H>, was_paused: bool, now_paused: bool, progressed: bool) needs { std.sys.Clock } {
+    if s.closing {
+        s.stall_deadline = 0
+        return
+    }
+    if (!was_paused && now_paused) || (now_paused && progressed) {
+        s.stall_deadline = rc_saturating_add(std.sys.Clock.now(), RC_WRITE_STALL_NS)
+    } else if was_paused && !now_paused {
+        s.stall_deadline = 0
+    }
+}
+
+priv fn reactor_scan<H: ServerHandler>(w: ReactorWorker<H>) -> (Option<u64>, bool) {
+    let earliest: Option<u64> = Option.None
+    let any_early: bool = false
+    for i in 0..w.slots.len() {
+        match w.slots[i] {
+            .Some { value: s } => {
+                if s.closing {
+                    if s.close_deadline > 0 {
+                        match earliest {
+                            .None => earliest = Option.Some { value: s.close_deadline },
+                            .Some(e) => if s.close_deadline < e { earliest = Option.Some { value: s.close_deadline } },
+                        }
+                    }
+                } else {
+                    if s.early_pending > 0 { any_early = true }
+                    if s.stall_deadline > 0 {
+                        match earliest {
+                            .None => earliest = Option.Some { value: s.stall_deadline },
+                            .Some(e) => if s.stall_deadline < e { earliest = Option.Some { value: s.stall_deadline } },
+                        }
+                    }
+                    if s.active_deadlines > 0 {
+                        for j in 0..s.calls.len() {
+                            match s.calls[j].deadline_ns() {
+                                .Some(d) => match earliest {
+                                    .None => earliest = Option.Some { value: d },
+                                    .Some(e) => if d < e { earliest = Option.Some { value: d } },
+                                },
+                                .None => (),
+                            }
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    (earliest, any_early)
+}
+
+priv fn ReactorWorker.expire_slot<H: ServerHandler>(mut w: ReactorWorker<H>, i: u64, now: u64, slot_due: bool) -> Option<H>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let taken: Option<ReactorSlot<H>> = rc_take<ReactorSlot<H>>(mut w.slots[i])
+    let s: ReactorSlot<H> = match move taken {
+        .Some(found) => found,
+        .None => return Option.None,
+    }
+    if slot_due {
+        s.expire_due(now)
+    } else {
+        s.cleanup_early_responses()
+    }
+    let before_q: u64 = rc_queued_len(s.out_at, s.output)
+    let ok: bool = match s.flush() {
+        .Failed => false,
+        _ => true,
+    }
+    if ok {
+        let queued: u64 = rc_queued_len(s.out_at, s.output)
+        if s.conn_failed {
+            s.disconnect()
+            if queued == 0 {
+                ok = false
+            } else {
+                s.closing = true
+                s.stall_deadline = 0
+                s.close_deadline = rc_saturating_add(std.sys.Clock.now(), RC_CLOSE_DRAIN_NS)
+            }
+        }
+        if ok {
+            ok = reactor_slot_sync_interest<H>(mut w.poll, mut s, i, queued, queued < before_q)
+        }
+    }
+    if ok {
+        w.slots[i] = Option.Some { value: move s }
+        return Option.None
+    }
+    reactor_slot_close<H>(mut s, mut w.poll)
+    let ReactorSlot { handler, .. } = move s
+    Option.Some { value: move handler }
+}
+
+priv fn ReactorWorker.expire_all<H: ServerHandler>(mut w: ReactorWorker<H>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (earliest, any_early) = reactor_scan<H>(w)
+    let now: u64 = 0
+    let due: bool = match earliest {
+        .Some { value: at } => {
+            now = std.sys.Clock.now()
+            at <= now
+        },
+        .None => false,
+    }
+    if !due && !any_early { return }
+    for i in 0..w.slots.len() {
+        let (close_now, slot_due, slot_early): (bool, bool, bool) = match w.slots[i] {
+            .Some { value: s } => {
+                if s.closing { (due && s.close_deadline > 0 && s.close_deadline <= now, false, false) }
+                else if due && s.stall_deadline > 0 && s.stall_deadline <= now { (true, false, false) }
+                else { (false, due && s.active_deadlines > 0, s.early_pending > 0) }
+            },
+            .None => (false, false, false),
+        }
+        if close_now {
+            w.close_slot_at(i)
+            continue
+        }
+        if !slot_due && !slot_early { continue }
+        let _ = w.expire_slot(i, now, slot_due)
+    }
+}
+
+priv fn ReactorWorker.prepare_wait<H: ServerHandler>(mut w: ReactorWorker<H>) -> (Option<u64>, Option<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (earliest, any_early) = reactor_scan<H>(w)
+    let now: u64 = 0
+    let have_now: bool = false
+    let due: bool = match earliest {
+        .Some { value: at } => {
+            now = std.sys.Clock.now()
+            have_now = true
+            at <= now
+        },
+        .None => false,
+    }
+    let next_earliest: Option<u64> = if due || any_early {
+        w.expire_all()
+        have_now = false
+        let (e2, _) = reactor_scan<H>(w)
+        e2
+    } else {
+        earliest
+    }
+    let timeout: Option<u64> = match next_earliest {
+        .None => Option.None,
+        .Some { value: at } => {
+            if !have_now { now = std.sys.Clock.now() }
+            if at <= now { Option.Some { value: 0 } } else { Option.Some { value: at - now } }
+        },
+    }
+    (timeout, next_earliest)
+}
+
+priv fn ReactorWorker.handle_readable<H: ServerHandler>(mut w: ReactorWorker<H>, idx: u64, expected_gen: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let taken: Option<ReactorSlot<H>> = rc_take<ReactorSlot<H>>(mut w.slots[idx])
+    let slot = match taken {
+        .Some(found) => found,
+        .None => return,
+    }
+    let s = slot
+    if s.gen != expected_gen || s.closing || s.read_paused {
+        w.slots[idx] = Option.Some { value: move s }
+        return
+    }
+    let eof: bool = false
+    let io_failed: bool = false
+    let conn_failed: bool = false
+    if rc_queued_len(s.in_at, s.input) < RC_READ_BATCH_MAX {
+        let first: bool = true
+        loop {
+            let fresh: bool = first && s.in_at == 0 && s.input.len() == 0
+            let spare: u64 = if first { rc_read_spare(s.input, fresh) } else { RC_READ_CHUNK }
+            let res = rc_recv(s.fd, mut s.input, spare)
+            match res {
+                .Ok { value: n } => {
+                    if n == 0 {
+                        eof = true
+                        break
+                    }
+                    first = false
+                    if n < RC_READ_CHUNK || rc_queued_len(s.in_at, s.input) >= RC_READ_BATCH_MAX { break }
+                },
+                .Err { error } => {
+                    match rc_step_of(error) {
+                        .Blocked => break,
+                        .Failed => {
+                            io_failed = true
+                            break
+                        },
+                    }
+                },
+            }
+        }
+    }
+    if !io_failed {
+        loop {
+            if s.in_at >= s.input.len() { break }
+            let before: u64 = s.in_at
+            let retry_frame: bool = false
+            let fast_ev: http.H2GrpcEvent = try {
+                s.conn.try_receive_data_slice(s.input.view_of(), mut s.in_at, mut s.output)?
+            } catch {
+                http.H2Error { stream, code } => {
+                    if stream != 0 {
+                        s.on_reset(stream, code.to_u32())
+                        if s.in_at > before { retry_frame = true }
+                    } else {
+                        conn_failed = true
+                    }
+                    http.H2GrpcEvent.None
+                },
+            }
+            if conn_failed { break }
+            if retry_frame { continue }
+            match move fast_ev {
+                .DataSlice { stream, start, stop, end_stream } => {
+                    if s.active_deadlines > 0 { s.expire_due(std.sys.Clock.now()) }
+                    if s.conn_failed { conn_failed = true; break }
+                    s.on_data_slice(stream, start, stop, end_stream)
+                    if s.conn_failed { conn_failed = true; break }
+                    continue
+                },
+                _ => {
+                    if s.in_at > before { continue }
+                },
+            }
+            if !s.conn.has_complete_frame(s.input.view_of(), s.in_at) { break }
+            let ev: Option<http.H2StreamEvent> = try {
+                s.conn.receive_stream(s.input.view_of(), mut s.in_at, mut s.output)?
+            } catch {
+                http.H2Error { stream, code } => {
+                    if stream != 0 {
+                        s.on_reset(stream, code.to_u32())
+                        if s.in_at > before { retry_frame = true }
+                    } else {
+                        conn_failed = true
+                    }
+                    Option.None
+                },
+            }
+            if conn_failed { break }
+            if retry_frame { continue }
+            match ev {
+                .None => break,
+                .Some { value: event } => {
+                    if s.active_deadlines > 0 { s.expire_due(std.sys.Clock.now()) }
+                    if s.conn_failed { conn_failed = true; break }
+                    s.handle_event(move event)
+                    if s.conn_failed { conn_failed = true; break }
+                },
+            }
+        }
+        if s.conn_failed { conn_failed = true }
+        if !conn_failed && s.early_pending > 0 {
+            s.cleanup_early_responses()
+        }
+    }
+    rc_compact_input(mut s.input, mut s.in_at, false)
+    let flush_failed: bool = false
+    if !io_failed {
+        match s.flush() {
+            .Failed => flush_failed = true,
+            _ => (),
+        }
+    }
+    if eof && !io_failed && !conn_failed && !flush_failed {
+        let _: bool = try { s.conn.finish()?; true } catch { http.H2Error { .. } => false }
+    }
+    if io_failed || flush_failed {
+        reactor_slot_close<H>(mut s, mut w.poll)
+        return
+    }
+    let queued: u64 = rc_queued_len(s.out_at, s.output)
+    if eof || conn_failed {
+        s.disconnect()
+        if queued == 0 {
+            rc_deregister(mut w.poll, s.fd)
+            rc_close(s.fd)
+            return
+        }
+        s.closing = true
+        s.stall_deadline = 0
+        s.close_deadline = rc_saturating_add(std.sys.Clock.now(), RC_CLOSE_DRAIN_NS)
+    }
+    if !reactor_slot_sync_interest<H>(mut w.poll, mut s, idx, queued, false) {
+        reactor_slot_close<H>(mut s, mut w.poll)
+        return
+    }
+    w.slots[idx] = Option.Some { value: move s }
+}
+
+priv fn ReactorWorker.handle_writable<H: ServerHandler>(mut w: ReactorWorker<H>, idx: u64, expected_gen: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let taken: Option<ReactorSlot<H>> = rc_take<ReactorSlot<H>>(mut w.slots[idx])
+    let slot = match taken {
+        .Some(found) => found,
+        .None => return,
+    }
+    let s = slot
+    if s.gen != expected_gen {
+        w.slots[idx] = Option.Some { value: move s }
+        return
+    }
+    let before_queued: u64 = rc_queued_len(s.out_at, s.output)
+    let keep: bool = true
+    match s.flush() {
+        .Failed => {
+            reactor_slot_close<H>(mut s, mut w.poll)
+            keep = false
+        },
+        _ => (),
+    }
+    if keep {
+        let queued: u64 = rc_queued_len(s.out_at, s.output)
+        if queued == 0 && s.closing {
+            reactor_slot_close<H>(mut s, mut w.poll)
+            return
+        }
+        if !reactor_slot_sync_interest<H>(mut w.poll, mut s, idx, queued, queued < before_queued) {
+            reactor_slot_close<H>(mut s, mut w.poll)
+            keep = false
+        }
+    }
+    if keep {
+        w.slots[idx] = Option.Some { value: move s }
+    }
+}
+
+priv fn reactor_worker_shutdown<H: ServerHandler>(move w: ReactorWorker<H>) needs { std.sys.Net, std.sys.Poll } {
+    let ReactorWorker { poll, events, slots, listener, worker_id, gen_next, accept } = move w
+    let _ = (events, listener, worker_id, gen_next, accept)
+    let p = poll
+    for i in 0..slots.len() {
+        match move rc_take<ReactorSlot<H>>(mut slots[i]) {
+            .Some { value: s } => {
+                s.disconnect()
+                rc_close(s.fd)
+            },
+            .None => (),
+        }
+    }
+    std.sys.Poll.close(mut p) ?? ()
+}
+
+priv fn run_reactor_worker<H: ServerHandler>(
+    worker_id: u64,
+    listener: i32,
+    inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<i32>>>>,
+    wakers: std.sync.Channel<RcWorkerWake>,
+    stop: std.sync.WaitFlag,
+    root_err: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+    acc_wake: Vec<std.sys.Waker>,
+    publish: bool,
+    make_handler: |u64| -> H from {},
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(poll) = rc_open_worker_poll(worker_id, listener, wakers, stop, root_err, publish)? else { return }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let slots: Vec<Option<ReactorSlot<H>>> = Vec.with_capacity(64)
+    let w = ReactorWorker {
+        poll, events, slots, listener, worker_id, gen_next: 1,
+        accept: RcAcceptState { armed: listener >= 0 },
+    }
+    let loop_err: Option<std.sys.IoError> = Option.None
+    loop {
+        if rc_stopping(stop) || w.listener < -1 { break }
+        let (timeout, next_earliest) = w.prepare_wait()
+        let ready_n: u64 = match rc_prepare_and_wait(w.listener, mut w.accept, mut w.poll, mut w.events, timeout, false, 0u64) {
+            .Ok { value: n } => n,
+            .Err { error } => {
+                loop_err = rc_worker_fail(stop, publish, root_err, acc_wake, move error)
+                break
+            },
+        }
+        if rc_stopping(stop) { break }
+        if next_earliest is .Some(at) && std.sys.Clock.now() >= at {
+            w.expire_all()
+            let (e2, _) = reactor_scan<H>(w)
+            next_earliest = e2
+        }
+        let accept_failed: bool = false
+        for i in 0..ready_n {
+            let ev: std.sys.PollEvent = w.events[i]
+            let raw: u64 = ev.token.raw
+            if raw == RC_LISTENER_TOKEN {
+                if w.listener >= 0 && rc_accept_ready(w.accept) {
+                    if w.accept_ready(make_handler) is .Some(error) {
+                        loop_err = rc_worker_fail(stop, publish, root_err, acc_wake, move error)
+                        accept_failed = true
+                        break
+                    }
+                }
+                continue
+            }
+            if raw == std.sys.WAKE_TOKEN.raw {
+                w.drain_inbox(inboxes, make_handler)
+                continue
+            }
+            let idx: u64 = raw & 0xffff_ffffu64
+            let gen: u64 = raw >> 32
+            if idx >= w.slots.len() { continue }
+            if ev.readable || ev.hangup {
+                if next_earliest is .Some(at) && std.sys.Clock.now() >= at {
+                    w.expire_all()
+                    let (e3, _) = reactor_scan<H>(w)
+                    next_earliest = e3
+                }
+                let alive: bool = match w.slots[idx] {
+                    .Some { value: s } => s.gen == gen,
+                    .None => false,
+                }
+                if alive {
+                    w.handle_readable(idx, gen)
+                    let may_have_dl: bool = match w.slots[idx] {
+                        .Some { value: s } => s.active_deadlines > 0 || s.closing || s.stall_deadline > 0,
+                        .None => false,
+                    }
+                    if may_have_dl {
+                        let (e4, _) = reactor_scan<H>(w)
+                        next_earliest = e4
+                    }
+                }
+            }
+            if ev.writable {
+                let exists: bool = match w.slots[idx] {
+                    .Some { value: s } => s.gen == gen,
+                    .None => false,
+                }
+                if exists { w.handle_writable(idx, gen) }
+            }
+            if ev.error {
+                let exists: bool = match w.slots[idx] {
+                    .Some { value: s } => s.gen == gen,
+                    .None => false,
+                }
+                if exists { w.close_slot_at(idx) }
+            }
+        }
+        if accept_failed { break }
+    }
+    reactor_worker_shutdown<H>(move w)
+    if loop_err is .Some(err) { fail err }
+}
+
+priv fn reactor_worker_shared<H: ServerHandler>(
+    worker_id: u64,
+    listener: i32,
+    wakers: std.sync.Channel<RcWorkerWake>,
+    stop: std.sync.WaitFlag,
+    root_err: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+    publish: bool,
+    make_handler: |u64| -> H from {},
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let inboxes = rc_inboxes_new(1u64)
+    let no_wake: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+    let outcome: std.Result<(), std.sys.IoError> = try {
+        run_reactor_worker<H>(worker_id, listener, inboxes, wakers, stop, root_err, no_wake, publish, make_handler)?
+        std.Result.Ok { value: () }
+    } catch {
+        err => std.Result.Err { error: err }
+    }
+    rc_finish_single_inbox(move inboxes, move no_wake, move outcome)?
+}
+
+priv fn reactor_worker_in_place<H: ServerHandler>(
+    worker_id: u64,
+    listener: i32,
+    make_handler: |u64| -> H from {},
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let wakers = std.sync.Channel.new<RcWorkerWake>(0u64)
+    let stop = std.sync.WaitFlag.new()
+    let root_err = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(Option.None)
+    let outcome: std.Result<(), std.sys.IoError> = try {
+        reactor_worker_shared<H>(worker_id, listener, wakers, stop, root_err, false, make_handler)?
+        std.Result.Ok { value: () }
+    } catch {
+        err => std.Result.Err { error: err }
+    }
+    rc_finish_in_place(move wakers, move stop, move root_err, move outcome)?
+}
+
+/// Runs `listeners.len()` independent `ServerHandler` shard workers sharing a stop flag and
+/// wake channel. Each exiting shard invokes [[rc_stop_workers]] directly (so the coordinator joins
+/// immediately without parking slot 0 under [[std.tasks.PoolTasks]]), waking every sibling before
+/// the coordinator returns the originating error.
+priv fn serve_reactor_shards<H: ServerHandler>(
+    listeners: Vec<i32>,
+    make_handler: |u64| -> H from {},
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let count: u64 = listeners.len()
+    if count == 0u64 { return }
+    let wakers: std.sync.Channel<RcWorkerWake> = std.sync.Channel.new<RcWorkerWake>(0u64)
+    let stop = std.sync.WaitFlag.new()
+    let root_err = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(Option.None)
+    let first_err: Option<std.sys.IoError> = scope {
+        let jobs: Vec<std.tasks.Task<(), std.sys.IoError>> = Vec.new_linear()
+        for i in 0..count {
+            let lid: i32 = listeners[i]
+            let job: std.tasks.Task<(), std.sys.IoError> = fork {
+                let res: std.Result<(), std.sys.IoError> = try {
+                    reactor_worker_shared<H>(i, lid, wakers, stop, root_err, true, make_handler)?
+                    std.Result.Ok { value: () }
+                } catch {
+                    err => std.Result.Err { error: err }
+                }
+                rc_shard_stop(res, wakers, stop, root_err)
+                match res {
+                    .Ok { .. } => (),
+                    .Err { error } => fail error,
+                }
+            }
+            jobs.push_linear(move job)
+        }
+        rc_join_io_jobs(move jobs, Option.None)
+    }
+    rc_finish_shards(move wakers, move stop, move root_err, move first_err)?
+}
+
+// Package-private helpers for sibling grpc tests (private inherent methods are file-scoped).
+priv fn rc_t_reactor_handle_event<H: ServerHandler>(mut s: ReactorSlot<H>, move ev: http.H2StreamEvent) needs { std.sys.Clock } {
+    s.handle_event(move ev)
+}
+priv fn rc_t_reactor_apply_actions<H: ServerHandler>(mut s: ReactorSlot<H>, mut call: ServerCall) {
+    s.apply_call_actions(mut call)
+}
+priv fn rc_t_reactor_retire_call<H: ServerHandler>(mut s: ReactorSlot<H>, move call: ServerCall) {
+    s.retire_call(move call)
+}
+priv fn rc_t_reactor_add_conn<H: ServerHandler>(mut w: ReactorWorker<H>, fd: i32, move handler: H) -> bool needs { std.sys.Net, std.sys.Poll } {
+    w.add_connection(fd, move handler)
+}
+priv fn rc_t_reactor_expire_slot<H: ServerHandler>(mut w: ReactorWorker<H>, i: u64, now: u64, slot_due: bool) -> Option<H> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    w.expire_slot(i, now, slot_due)
+}
+priv fn rc_t_reactor_expire_all<H: ServerHandler>(mut w: ReactorWorker<H>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    w.expire_all()
+}
+priv fn rc_t_reactor_readable<H: ServerHandler>(mut w: ReactorWorker<H>, idx: u64, gen: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    w.handle_readable(idx, gen)
+}
+priv fn rc_t_reactor_writable<H: ServerHandler>(mut w: ReactorWorker<H>, idx: u64, gen: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    w.handle_writable(idx, gen)
+}
+priv fn rc_t_reactor_prepare_wait<H: ServerHandler>(mut w: ReactorWorker<H>) -> (Option<u64>, Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    w.prepare_wait()
+}

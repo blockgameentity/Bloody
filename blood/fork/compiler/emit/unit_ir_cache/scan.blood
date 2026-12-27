@@ -1,0 +1,610 @@
+/// Parallel scan miss decoding, held-row merge, and Release `$own` move-specialization
+/// scan patching for `unit_ir_cache.blood`.
+namespace blood.emit;
+
+priv fn emit_scan_decode_one(
+    cu: blood.query.FinalUnit,
+    key: blood.Hash,
+    need_resolved: bool,
+    const_u8: [(u32, u8)],
+    alloc_tags: [(u32, u8)],
+    refs: Vec<Option<blood.link.DefRef>>,
+    rt_by_name: Map<str, blood.link.UnitId>,
+    collect_leaves: bool,
+    target: Option<compiler.LlvmTarget> = Option.None,
+) -> CachedUnitScan fails { EmitFault } {
+    // With no runtime marker rewritten, `dec` holds the body and type table exactly as decoded, so
+    // the body marks read it instead of decoding `cu.unit` a second time.
+    let (dec, rewrote) = emit_decode_unit_raw_consts_tracked(cu.unit, refs.clone(), rt_by_name, const_u8)?
+    let wops: u64 = 0u64
+    let calls: Vec<(blood.link.UnitId, u64)> = []
+    let sites: Vec<(blood.link.UnitId, u64, u64)> = []
+    let leaf: Option<LeafCandSummary> = Option.None
+    let inline_class = if collect_leaves { emit_scan_inline_class(dec.function) } else { ScanInlineClass.Plain }
+    // A rewritten runtime marker could hide a whole copy from the body `specialize_owned_units`
+    // decodes, so such a unit stays a candidate.
+    let may_sink = collect_leaves && (rewrote || blood.link.fn_may_sink(dec.function, cu.unit.unit.types))
+    if collect_leaves {
+        wops = compiler.leaf_weight(dec.function)
+        let in_loop = emit_loop_blocks(dec.function)
+        calls = emit_unit_call_weights(cu.id, dec.function, dec.refs, in_loop.view_of())
+        sites = emit_unit_call_sites(dec.function, dec.refs, in_loop.view_of())
+        if cu.id is blood.link.UnitId.Symbol
+            && cu.unit.unit.body.len() <= DIRECT_LEAF_MAX_BODY_BYTES
+            && ((dec.function.always_inline || dec.function.inline_hint) || !emit_direct_has_fn_type(cu.unit.unit.types))
+        {
+            leaf = emit_direct_leaf_summary(cu.id, dec)
+        }
+    }
+    // Every other read of `dec.types` comes first, so the one branch that answers body marks takes it.
+    // Runs on post-rewrite `dec` so runtime-marker `CCall`s and `PerfCounter.NowNs` are already `Call`s.
+    let target_reach = emit_target_reach_scan(dec.function, dec.types, dec.refs, target)
+    let alloc_facts = blood.link.unit_local_alloc_facts(
+        dec.function, dec.types.view_of(), dec.refs.view_of(), alloc_tags,
+    )
+    let local = blood.link.unit_local_cones(
+        dec.function, dec.types.view_of(), dec.refs.view_of(), alloc_tags, alloc_facts,
+    )
+    let resolved: Option<ResolvedCallee> = if need_resolved {
+        let rc = try {
+            let base = blood.link.callee_abi_of(cu.id, dec.function, dec.refs, dec.types)?
+            // The scan holds the body, so the escape proof and effect summary are stated with the
+            // ABI it caches: a `false` here would answer `May` at every call site for a body that
+            // proved `Cannot`, and a missing effect keeps callers conservative. `callee_abi_of`
+            // read its `@cold`, and on an unrewritten body its effect summary is the body's own.
+            let failure = blood.link.failure_set_of(dec.function, dec.refs, dec.types)?
+            let (abi, sw_inline): (blood.link.CalleeAbi, bool) = if rewrote {
+                let marks = emit_body_marks_or_capture(cu.unit)
+                (blood.link.CalleeAbi { body_nocapture: marks.nocapture, memory: marks.memory, willreturn: marks.willreturn, ..base }, marks.switch_arm_inline)
+            } else {
+                let sw = compiler.body_switch_arm_inline(dec.function)
+                (blood.link.CalleeAbi { body_nocapture: blood.link.decoded_nocapture(dec.function, move std.mem.take(mut dec.types)), ..base }, sw)
+            }
+            ResolvedCallee { abi, failure, switch_arm_inline: sw_inline }
+        } catch { compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: "#${cu.content.a}", reason } }
+        Option.Some(rc)
+    } else { Option.None }
+    // A signature-row unit is resolved from its signature later; its body marks are the one thing
+    // that needs the body, and the body is decoded right here.
+    let marks: Option<BodyMarks> = if need_resolved { Option.None } else if !rewrote { Option.Some(emit_body_marks_of(dec.function, move std.mem.take(mut dec.types))) } else { (try emit_callee_body_marks(cu.unit)).ok() }
+    let edges = emit_unit_edges(cu.id, dec.function, dec.refs)?
+    CachedUnitScan {
+        key,
+        uses_arena: dec.function.uses_arena,
+        arena_pre_adopt: emit_arena_pre_adopt(dec.function),
+        local_arena: local.arena,
+        local_frame: local.frame,
+        local_may_alloc: alloc_facts.local_may_alloc,
+        has_heap_budget: alloc_facts.has_heap_budget,
+        process: dec.process is blood.link.ProcessUse.Used,
+        edges,
+        resolved,
+        wops,
+        calls,
+        leaf,
+        marks,
+        sites,
+        may_sink,
+        inline_class,
+        target_reach,
+    }
+}
+
+/// Zero-allocation slot holder pushed for a cache miss. [[emit_scan_decode_misses]] overwrites
+/// every miss slot before returning or fails with `EmitFault`, so it never escapes into `ScanRows`.
+priv fn emit_scan_placeholder_row(id: blood.link.UnitId, key: blood.Hash) -> CachedUnitScan {
+    CachedUnitScan {
+        key,
+        uses_arena: false,
+        process: false,
+        edges: blood.link.UnitEdges {
+            id,
+            step_budget: .None,
+            callees: [],
+            indirect_calls: .None,
+            make_fn_targets: [],
+        },
+        resolved: .None,
+        wops: 0,
+        calls: [],
+        leaf: .None,
+    }
+}
+
+/// Decodes `misses[order[pos]]` for `pos` in `span`, returning `(miss_index, row)` pairs or the
+/// lowest-`idx` fault.
+priv fn emit_scan_miss_range(
+    prog: blood.query.ClosedBundle,
+    all_refs: Vec<Vec<Option<blood.link.DefRef>>>,
+    deps: ScanKeyDeps,
+    misses: Vec<ScanMissMeta>,
+    order: Vec<u64>,
+    span: ChunkSpan,
+    collect_leaves: bool,
+) -> ScanChunkOutcome {
+    let lo = span.start.to_u64()
+    let hi = span.end.to_u64()
+    let out: Vec<(u64, CachedUnitScan)> = Vec.with_capacity(hi - lo)
+    let consts: Vec<(u32, u8)> = []
+    let alloc_tags: Vec<(u32, u8)> = []
+    let target_opt = compiler.target_from_triple(prog.target)
+    let best_idx: u64 = std.u64.MAX
+    let best_fault: Option<EmitFault> = Option.None
+    for pos in lo..hi {
+        let miss_index = order[pos]
+        let meta = misses[miss_index]
+        let idx = meta.idx
+        if idx >= best_idx { continue }
+        let rview = all_refs[idx].view_of()
+        blood.link.rt_refs_const_u8_map_into(rview, deps.const_u8, mut consts)
+        blood.link.unit_refs_alloc_tags_into(rview, deps.nom_reach, deps.nom_im, deps.static_text, mut alloc_tags)
+        match (try emit_scan_decode_one(prog.units[idx], meta.key, meta.need_resolved, consts.view_of(), alloc_tags.view_of(), all_refs[idx], prog.rt_by_name, collect_leaves, target_opt)) {
+            .Ok(row) => if best_fault is .None { out.push((miss_index, row)) }
+            .Err(error) => { best_idx = idx; best_fault = .Some(error) }
+        }
+    }
+    if best_fault is Option.Some(fault) { ScanChunkOutcome.Fault { idx: best_idx, fault } } else { ScanChunkOutcome.Ok { rows: out } }
+}
+
+/// What one scan answered: the program flags, the release leaf candidates and shard hints, every
+/// unit's resolved refs (so `emit_build_fn_shards` never resolves them twice), and how many units
+/// the held table answered. Scans persist rows before merging.
+priv struct ScanOutcome {
+    flags: EmitFlags
+    leaves: Vec<LeafCandSummary>
+    hints: ReleaseShardHints
+    all_refs: Vec<Vec<Option<blood.link.DefRef>>>
+    hits: u64
+    misses: u64
+}
+
+priv fn emit_scan_persist_rows(
+    objs_dir: str,
+    path: str,
+    rows: Vec<CachedUnitScan>,
+    move prior: Option<ScanPriorDiff>,
+) needs { std.os.Libc } {
+    let _ = try { std.os.mkdir_all(objs_dir)?; true } catch { std.os.Errno { .. } => false }
+    let _ = emit_scan_file_save_rows_with(path, rows, EMIT_SCAN_FILE_MAX_BYTES, move prior)
+}
+
+/// The scan over `held` rows: every unit is keyed and its signature-row callee resolved
+/// ([[emit_scan_keys]], across `PoolTasks` from `EMIT_SCAN_PAR_MIN_MISSES` units), every unit
+/// whose key `held` answers skips its decode, and the rest decode (across `PoolTasks` from
+/// `EMIT_SCAN_PAR_MIN_MISSES` misses). With `keep`, whenever anything missed, borrows and persists
+/// `rs.rows` to `path` before merging (creating `objs_dir` first, turning small diffs against a
+/// verified on-disk snapshot into bounded append-only delta frames via
+/// `emit_scan_file_save_rows_with`), then moves every row directly into `cache` and the hints
+/// without cloning or staging a second copy.
+priv fn emit_scan_flags_saved(
+    move held: Map<blood.Hash, CachedUnitScan>,
+    prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    collect_leaves: bool,
+    emitter: compiler.UnitEmitterId,
+    workers: u64,
+    mut cache: Map<blood.link.UnitId, ResolvedCallee>,
+    keep: bool,
+    objs_dir: str,
+    path: str,
+) -> ScanOutcome needs { std.os.Libc } fails { EmitFault } {
+    emit_scan_flags_saved_with(ScanLoadedTable { rows: move held, meta: Option.None }, prog, const_by_hash, collect_leaves, emitter, workers, mut cache, keep, objs_dir, path)?
+}
+
+priv fn emit_scan_flags_saved_with(
+    move loaded: ScanLoadedTable,
+    prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    collect_leaves: bool,
+    emitter: compiler.UnitEmitterId,
+    workers: u64,
+    mut cache: Map<blood.link.UnitId, ResolvedCallee>,
+    keep: bool,
+    objs_dir: str,
+    path: str,
+) -> ScanOutcome needs { std.os.Libc } fails { EmitFault } {
+    let prior_meta: Option<ScanLoadedMeta> = if keep { loaded.meta } else { Option.None }
+    let rs = emit_scan_rows(ScanLoadedTable { rows: move loaded.rows, meta: prior_meta }, prog, const_by_hash, collect_leaves, emitter, workers, cache)?
+    let prior = std.mem.replace<Option<ScanPriorDiff>>(mut rs.prior, Option.None)
+    if keep && rs.misses > 0u64 {
+        emit_scan_persist_rows(objs_dir, path, rs.rows, move prior)
+    }
+    emit_scan_merge(prog, collect_leaves, move rs, mut cache)?
+}
+
+/// Every unit's row before the merge ([[emit_scan_rows]]), in unit order, with its
+/// signature-row answer and resolved refs, and how many rows the held table answered.
+priv struct ScanRows {
+    rows: Vec<CachedUnitScan>
+    sigs: Vec<ScanSigAnswer>
+    all_refs: Vec<Vec<Option<blood.link.DefRef>>>
+    hits: u64
+    misses: u64
+    prior: Option<ScanPriorDiff> = Option.None
+}
+
+/// The first half of a scan: every unit keyed and its signature-row callee
+/// resolved ([[emit_scan_keys]]), every key `loaded.rows` answers taken from it, and the rest
+/// decoded ([[emit_scan_decode_misses]]). `cache` only decides which units need their body resolved.
+priv fn emit_scan_rows(
+    move loaded: ScanLoadedTable,
+    prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    collect_leaves: bool,
+    emitter: compiler.UnitEmitterId,
+    workers: u64,
+    cache: Map<blood.link.UnitId, ResolvedCallee>,
+) -> ScanRows fails { EmitFault } {
+    let ScanLoadedTable { rows: held, meta: prior_meta } = move loaded
+    let n = prog.units.len()
+    let w_n: u64 = if workers < 1u64 { 1u64 } else if workers > CHUNK_JOBS_MAX { CHUNK_JOBS_MAX } else { workers }
+    let rt_dig = emit_rt_names_digest(prog.rt_by_name)
+    let key_deps = emit_scan_key_deps(prog)
+    // Resolving refs, checking the single signature row, packing and digesting every unit's key,
+    // and resolving every signature-row callee run across `PoolTasks`; only the held-table probe
+    // below stays on this thread, consuming the worker chunks directly without flattening.
+    let keyed_parts = emit_scan_keys(prog, const_by_hash, key_deps, rt_dig, cache, collect_leaves, emitter, w_n)
+    let all_refs: Vec<Vec<Option<blood.link.DefRef>>> = Vec.with_capacity(n)
+    let sigs: Vec<ScanSigAnswer> = Vec.with_capacity(n)
+    let rows: Vec<CachedUnitScan> = Vec.with_capacity(n)
+    let track_prior = prior_meta is Option.Some(_)
+    let was_hit: Vec<bool> = if track_prior { Vec.with_capacity(n) } else { [] }
+    let misses: Vec<ScanMissMeta> = []
+    let i_next: u64 = 0u64
+    for part in move keyed_parts {
+        if i_next >= n { break }
+        for sk in move part {
+            if i_next >= n { break }; let i = i_next; i_next += 1u64
+            let ScanKeyed { refs, key, sig, need_resolved } = move sk
+            sigs.push(sig)
+            if held.remove(key) is Option.Some(hit) {
+                rows.push(hit)
+                if track_prior { was_hit.push(true) }
+            } else {
+                rows.push(emit_scan_placeholder_row(prog.units[i].id, key))
+                misses.push(ScanMissMeta { idx: i, at: i, key, need_resolved })
+                if track_prior { was_hit.push(false) }
+            }
+            all_refs.push(refs)
+        }
+    }
+    if i_next < n { fail EmitFault.BodyGap { item: "#${prog.units[i_next].content.a}", reason: "missing scan key" } }
+    let n_misses = misses.len()
+    let prior: Option<ScanPriorDiff> = if n_misses > 0u64 {
+        match prior_meta {
+            Option.Some(meta) => {
+                let removed: Vec<blood.Hash> = [k for k in held.keys_view()]
+                Option.Some(ScanPriorDiff { meta, was_hit, removed })
+            }
+            Option.None => Option.None
+        }
+    } else {
+        Option.None
+    }
+    // Release unused cached rows before decoding cold misses; keep `key_deps` until misses finish
+    // so they refill constant/alloc-tag slices into per-worker scratch.
+    held = Map.new<blood.Hash, CachedUnitScan>()
+    emit_scan_decode_misses(prog, all_refs, key_deps, misses, collect_leaves, w_n, mut rows)?
+    ScanRows { rows, sigs, all_refs, hits: n - n_misses, misses: n_misses, prior }
+}
+
+/// Decodes each miss (`emit_scan_decode_one`) into `rows[meta.at]`, across `PoolTasks` from
+/// `EMIT_SCAN_PAR_MIN_MISSES` misses; the lowest-index fault wins at any width, and the parallel
+/// path fails with `EmitFault.BodyGap` if any miss slot is left unfilled.
+priv fn emit_scan_decode_misses(
+    prog: blood.query.ClosedBundle,
+    all_refs: Vec<Vec<Option<blood.link.DefRef>>>,
+    deps: ScanKeyDeps,
+    misses: Vec<ScanMissMeta>,
+    collect_leaves: bool,
+    w_n: u64,
+    mut rows: Vec<CachedUnitScan>,
+) fails { EmitFault } {
+    let n_misses = misses.len()
+    if n_misses == 0u64 { return }
+    if n_misses < EMIT_SCAN_PAR_MIN_MISSES || w_n <= 1u64 {
+        let target_opt = compiler.target_from_triple(prog.target)
+        let consts: Vec<(u32, u8)> = []
+        let alloc_tags: Vec<(u32, u8)> = []
+        for mi in 0..n_misses {
+            let meta = misses[mi]
+            let idx = meta.idx
+            let rview = all_refs[idx].view_of()
+            blood.link.rt_refs_const_u8_map_into(rview, deps.const_u8, mut consts)
+            blood.link.unit_refs_alloc_tags_into(rview, deps.nom_reach, deps.nom_im, deps.static_text, mut alloc_tags)
+            rows[meta.at] = emit_scan_decode_one(prog.units[idx], meta.key, meta.need_resolved, consts.view_of(), alloc_tags.view_of(), all_refs[idx], prog.rt_by_name, collect_leaves, target_opt)?
+        }
+        return
+    }
+    let width: u64 = if n_misses < w_n { n_misses } else { w_n }
+    let weights: Vec<u64> = [prog.units[m.idx].unit.unit.body.len() + 256u64 for m in misses]
+    let (order, spans) = partition_weighted(weights, width)
+    let outcomes = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> ScanChunkOutcome {
+            emit_scan_miss_range(prog, all_refs, deps, misses, order, span, collect_leaves)
+        })
+    }
+    let filled = Vec.filled<bool>(n_misses, false)
+    let first_idx: u64 = std.u64.MAX
+    let first_fault: Option<EmitFault> = Option.None
+    for oc in move outcomes {
+        match move oc {
+            ScanChunkOutcome.Ok { rows: got } => if first_fault is Option.None {
+                for pair in move got {
+                    let (miss_index, row) = move pair
+                    rows[misses[miss_index].at] = row
+                    filled[miss_index] = true
+                }
+            }
+            ScanChunkOutcome.Fault { idx, fault } => if idx < first_idx {
+                first_idx = idx; first_fault = Option.Some(fault)
+            }
+        }
+    }
+    if first_fault is Option.Some(fault) { fail fault }
+    for miss_index in 0..n_misses {
+        if !filled[miss_index] {
+            fail .BodyGap { item: "#${prog.units[misses[miss_index].idx].content.a}", reason: "missing scan row" }
+        }
+    }
+}
+
+/// Record dense cone `seed` at `slot` (returned by `edges.put`): `arena` and `frame` are
+/// last-wins on duplicate `UnitId`s while `alloc` stays monotone.
+priv fn emit_record_cone_seed(
+    mut cone_seeds: Vec<blood.link.UnitConeSeeds>,
+    slot: u64,
+    seed: blood.link.UnitConeSeeds,
+) {
+    if slot == cone_seeds.len() {
+        cone_seeds.push(seed)
+    } else {
+        let alloc = cone_seeds[slot].alloc || seed.alloc
+        cone_seeds[slot] = blood.link.UnitConeSeeds {
+            arena: seed.arena, frame: seed.frame, alloc,
+        }
+    }
+}
+
+/// The second half of a scan: consumes `rs` (one row per unit of `prog`) into the program
+/// flags, `cache`, leaf candidates, and shard hints after any table persistence has finished.
+priv fn emit_scan_merge(
+    prog: blood.query.ClosedBundle,
+    collect_leaves: bool,
+    move rs: ScanRows,
+    mut cache: Map<blood.link.UnitId, ResolvedCallee>,
+) -> ScanOutcome fails { EmitFault } {
+    let n = prog.units.len()
+    let ScanRows { rows, sigs, all_refs, hits, misses: n_misses, prior: _ } = move rs
+    let dead = emit_target_dead_units_rows(prog, rows.view_of())
+    let has_dead = dead.len() > 0u64
+    let edges = Map.with_capacity<blood.link.UnitId, blood.link.UnitEdges>(n)
+    let cone_seeds = Vec.with_capacity<blood.link.UnitConeSeeds>(n)
+    let heap_budget_units = Set.new<blood.link.UnitId>()
+    let arena = ArenaUse.Absent
+    let proc = blood.link.ProcessUse.Absent
+    let arena_pre_adopt = false
+    let unit_binds_objc = false
+    let leaves: Vec<LeafCandSummary> = []
+    let wops = if collect_leaves { Map.with_capacity<blood.link.UnitId, u64>(n) } else { Map.new<blood.link.UnitId, u64>() }
+    let calls = if collect_leaves { Map.with_capacity<blood.link.UnitId, Vec<(blood.link.UnitId, u64)>>(n) } else { Map.new<blood.link.UnitId, Vec<(blood.link.UnitId, u64)>>() }
+    let sites = if collect_leaves { Map.with_capacity<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>(n) } else { Map.new<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>() }
+    let inline_class = Map.new<blood.link.UnitId, ScanInlineClass>()
+    if cache.len() < n { cache.reserve(n - cache.len()) }
+    let uncounted_bases = emit_uncounted_own_bases(prog)
+    let sig_len = sigs.len()
+    let i: u64 = 0u64
+    for row in move rows {
+        if i >= n { break }
+        let cu = prog.units[i]
+        let CachedUnitScan {
+            key: _, uses_arena: ua, arena_pre_adopt: apa, local_arena: la, local_frame: lf,
+            local_may_alloc: lma, has_heap_budget: hhb,
+            process: rp, edges: re, resolved: rr, wops: rw, calls: rcalls, leaf: rleaf,
+            marks: rmarks, sites: rsites, may_sink: _, inline_class: ric, target_reach: tr,
+        } = move row
+        // Keep ABI cache populated for every unit (including target-dead units) so unpruned
+        // callers still verify against `EmitFrozenTable` before `prune_target_blocks` cuts them.
+        if rr.take() is Option.Some(rc) {
+            let _ = cache.ensure(cu.id, rc)
+        } else if rmarks is Option.Some(m) && !cache.contains(cu.id) {
+            // Exactly `emit_resolve_callee_with`'s signature-row answer, resolved on a key
+            // worker, its marks read back from the row instead of a second decode of the body.
+            let sig = if i < sig_len {
+                std.mem.replace<ScanSigAnswer>(mut sigs[i], ScanSigAnswer.NoRow)
+            } else {
+                ScanSigAnswer.NoRow
+            }
+            match move sig {
+                ScanSigAnswer.Resolved { rc } => cache.insert(cu.id, emit_mark_resolved(move rc, m))
+                ScanSigAnswer.Fault { fault } => fail fault
+                ScanSigAnswer.NoRow => ()
+            }
+        }
+        if has_dead && dead.contains(cu.id) {
+            i += 1u64
+            continue
+        }
+        if tr.binds_objc { unit_binds_objc = true }
+        if ua { arena = ArenaUse.Used }
+        if apa { arena_pre_adopt = true }
+        if hhb { let _ = heap_budget_units.insert(cu.id) }
+        if rp { proc = blood.link.ProcessUse.Used }
+        if collect_leaves {
+            wops.insert(cu.id, rw)
+            emit_record_inline_class(mut inline_class, cu.id, ric)
+            if rcalls.len() > 0u64 {
+                calls.insert(cu.id, { let v = move rcalls; rcalls = []; v })
+            }
+            if rsites.len() > 0u64 {
+                sites.insert(cu.id, { let v = move rsites; rsites = []; v })
+            }
+            if rleaf.take() is Option.Some(sm) {
+                leaves.push(sm)
+            }
+        }
+        emit_stamp_uncounted_body(mut re, cu, uncounted_bases)
+        let slot = edges.put(cu.id, re)
+        let seed = blood.link.UnitConeSeeds { arena: la, frame: lf, alloc: lma }
+        emit_record_cone_seed(mut cone_seeds, slot, seed)
+        i += 1u64
+    }
+    if i < n { fail EmitFault.BodyGap { item: "#${prog.units[i].content.a}", reason: "missing scan row" } }
+    let cones = blood.link.cone_ids_from_seeds(edges, cone_seeds.view_of())
+    // For duplicate UnitIds, only the final edges row retained in `edges` supplies `make_fns`.
+    let make_fns: Option<Map<blood.link.UnitId, Vec<blood.link.UnitId>>> = if collect_leaves {
+        let mf = Map.new<blood.link.UnitId, Vec<blood.link.UnitId>>()
+        for cu in prog.units {
+            if edges.remove(cu.id) is Option.Some(re) {
+                let blood.link.UnitEdges { make_fn_targets, .. } = move re
+                let live_targets: Vec<blood.link.UnitId> = if has_dead {
+                    [tid for tid in make_fn_targets if !dead.contains(tid)]
+                } else {
+                    move make_fn_targets
+                }
+                if live_targets.len() > 0u64 { mf.insert(cu.id, move live_targets) }
+            }
+        }
+        Option.Some(mf)
+    } else {
+        Option.None
+    }
+    ScanOutcome {
+        flags: EmitFlags {
+            arena, process: proc, arena_pre_adopt,
+            step_cone: cones.step_cone, step_impure: cones.step_impure,
+            arena_cone: cones.arena_cone, frame_cone: cones.frame_cone,
+            alloc_cone: cones.alloc_cone, heap_budget_units, target_dead_units: dead,
+            unit_binds_objc,
+        },
+        leaves, hints: ReleaseShardHints { wops, calls, sites, has_sites: collect_leaves, make_fns, inline_class }, all_refs, hits, misses: n_misses,
+    }
+}
+
+/// The Release scan with `$own` move specialization ([[emit_specialize_owned]]) between its two
+/// halves. Every original unit is keyed and decoded once ([[emit_scan_rows]]) and, with `keep` and
+/// a miss, the original rows are saved, so a warm build answers every unit it did not edit from the
+/// table. Specialization decodes only the units whose row says `may_sink`; the callers it rewrote
+/// and the twins it appended are keyed and decoded again in memory ([[emit_scan_patch_units]])
+/// and never saved, so the one merge answers exactly what a cold scan of the specialized program
+/// would, and `misses` counts each twin. A fallible twin's cached failure set then names its base
+/// ([[emit_stamp_twin_fail_owners]]).
+priv fn emit_scan_flags_specialized(
+    move held: Map<blood.Hash, CachedUnitScan>,
+    mut prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    emitter: compiler.UnitEmitterId,
+    workers: u64,
+    mut cache: Map<blood.link.UnitId, ResolvedCallee>,
+    keep: bool,
+    objs_dir: str,
+    path: str,
+) -> ScanOutcome needs { std.os.Libc } fails { EmitFault } {
+    emit_scan_flags_specialized_with(ScanLoadedTable { rows: move held, meta: Option.None }, mut prog, const_by_hash, emitter, workers, mut cache, keep, objs_dir, path)?
+}
+
+priv fn emit_scan_flags_specialized_with(
+    move loaded: ScanLoadedTable,
+    mut prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    emitter: compiler.UnitEmitterId,
+    workers: u64,
+    mut cache: Map<blood.link.UnitId, ResolvedCallee>,
+    keep: bool,
+    objs_dir: str,
+    path: str,
+) -> ScanOutcome needs { std.os.Libc } fails { EmitFault } {
+    let prior_meta: Option<ScanLoadedMeta> = if keep { loaded.meta } else { Option.None }
+    let rs = emit_scan_rows(ScanLoadedTable { rows: move loaded.rows, meta: prior_meta }, prog, const_by_hash, true, emitter, workers, cache)?
+    let prior = std.mem.replace<Option<ScanPriorDiff>>(mut rs.prior, Option.None)
+    if keep && rs.misses > 0u64 {
+        emit_scan_persist_rows(objs_dir, path, rs.rows, move prior)
+    }
+    let may_sink: Vec<bool> = [r.may_sink for r in rs.rows]
+    let (touched, orig_n) = emit_specialize_owned(mut prog, may_sink)
+    if touched.len() > 0u64 || prog.units.len() > orig_n {
+        emit_scan_patch_units(prog, const_by_hash, emitter, workers, cache, mut rs, touched, orig_n)?
+    }
+    let sc = emit_scan_merge(prog, true, move rs, mut cache)?
+    if prog.units.len() > orig_n { emit_stamp_twin_fail_owners(prog, orig_n, mut cache) }
+    sc
+}
+
+/// Stamps each fallible `$own` twin's cached failure set (`prog.units[orig_n..]`) with the base
+/// whose `ResultOf` enum it keeps (`FailureSet.fail_exit_owner`): the original unit whose cached
+/// failure set names the same result layout. Every unit that names the twin then spells the
+/// base's `fail_exit` symbol for that enum, even in a wave whose table lacks the base. Without a
+/// fallible twin this does no work.
+priv fn emit_stamp_twin_fail_owners(prog: blood.query.ClosedBundle, orig_n: u64, mut cache: Map<blood.link.UnitId, ResolvedCallee>) {
+    let n = prog.units.len()
+    let want = Set.new<blood.link.LayoutId>()
+    for ti in orig_n..n {
+        if cache.get_view(prog.units[ti].id) is Option.Some(rc) && rc.failure is Option.Some(fs) && fs.fail_exit_owner is Option.None { let _ = want.insert(fs.result_layout) }
+    }
+    if want.len() == 0u64 { return }
+    let owner_by_layout = Map.with_capacity<blood.link.LayoutId, compiler.SymbolHash>(want.len())
+    for bi in 0..orig_n {
+        if prog.units[bi].id is blood.link.UnitId.Symbol { sym } && cache.get_view(prog.units[bi].id) is Option.Some(rc) && rc.failure is Option.Some(bfs) && want.contains(bfs.result_layout) {
+            owner_by_layout.insert(bfs.result_layout, bfs.fail_exit_owner ?? sym)
+        }
+    }
+    if owner_by_layout.len() == 0u64 { return }
+    for ti in orig_n..n {
+        let Option.Some(at) = cache.index_of_opt(prog.units[ti].id) else { continue }
+        let owner: Option<compiler.SymbolHash> = if cache.values_view()[at].failure is Option.Some(fs) && fs.fail_exit_owner is Option.None { owner_by_layout.get_cloned(fs.result_layout) } else { Option<compiler.SymbolHash>.None }
+        if owner is Option.Some(sh) {
+            cache.with_value_mut<blood.link.UnitId, ResolvedCallee>(at, |mut rc: ResolvedCallee| -> () { if rc.failure.take() is Option.Some(fs) { rc.failure = Option.Some(blood.link.FailureSet { fail_exit_owner: Option.Some(sh), ..fs }) } })
+        }
+    }
+}
+
+/// `rs` (the Release rows of `prog`'s first `orig_n` units before specialization) brought up to
+/// the specialized `prog`: each rewritten caller in `touched` (same id and content, new body) and
+/// each appended twin (`orig_n..`, no signature row) is keyed and decoded exactly as
+/// [[emit_scan_rows]] would on `prog`, its refs, signature answer and row replacing the caller's or
+/// appended in unit order. Every other unit's key is unchanged, since specialization only adds
+/// units no original unit refers to.
+priv fn emit_scan_patch_units(
+    prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    emitter: compiler.UnitEmitterId,
+    workers: u64,
+    cache: Map<blood.link.UnitId, ResolvedCallee>,
+    mut rs: ScanRows,
+    touched: Vec<u64>,
+    orig_n: u64,
+) fails { EmitFault } {
+    let n = prog.units.len()
+    if n < orig_n || rs.rows.len() != orig_n || rs.sigs.len() != orig_n || rs.all_refs.len() != orig_n {
+        fail EmitFault.BodyGap { item: "scan", reason: "scan rows out of step with move specialization" }
+    }
+    let idxs: Vec<u64> = Vec.with_capacity(touched.len() + n - orig_n)
+    for t in touched { if t < orig_n { idxs.push(t) } }
+    for i in orig_n..n { idxs.push(i) }
+    let rt_bytes = blood.codec.pack(emit_rt_names_digest(prog.rt_by_name))
+    let emitter_bytes = blood.codec.pack(emitter)
+    let key_deps = emit_scan_key_deps(prog)
+    let buf: Vec<u8> = Vec.with_capacity_u8(512u64)
+    let consts: Vec<(u32, u8)> = []
+    let alloc_tags: Vec<(u32, u8)> = []
+    let hasher = std.hash.Blake3.derive_key_from_cv(EMIT_SCAN_UNIT_KEY_CV)
+    let cache_empty = cache.len() == 0u64
+    let misses: Vec<ScanMissMeta> = Vec.with_capacity(idxs.len())
+    let got: Vec<CachedUnitScan> = Vec.with_capacity(idxs.len())
+    for k in 0..idxs.len() {
+        let i = idxs[k]
+        let ScanKeyed { refs, key, sig, need_resolved } = emit_scan_key_one(prog, i, const_by_hash, key_deps, rt_bytes.view_of(), emitter_bytes.view_of(), cache, cache_empty, true, mut buf, mut consts, mut alloc_tags, mut hasher)
+        if i < orig_n { rs.all_refs[i] = refs; rs.sigs[i] = sig } else { rs.all_refs.push(refs); rs.sigs.push(sig) }
+        got.push(emit_scan_placeholder_row(prog.units[i].id, key))
+        misses.push(ScanMissMeta { idx: i, at: k, key, need_resolved })
+    }
+    let w_n: u64 = if workers < 1u64 { 1u64 } else if workers > CHUNK_JOBS_MAX { CHUNK_JOBS_MAX } else { workers }
+    emit_scan_decode_misses(prog, rs.all_refs, key_deps, misses, true, w_n, mut got)?
+    let pos: u64 = 0u64
+    for row in move got {
+        let i = idxs[pos]
+        pos += 1u64
+        if i < orig_n { rs.rows[i] = row } else { rs.rows.push(row) }
+    }
+    rs.misses += n - orig_n
+}

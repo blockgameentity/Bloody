@@ -1,0 +1,71 @@
+/// Regression tests for `expand_derives` + `attrs` ownership validation in R1.
+namespace blood.ingest
+
+priv fn stage_bundle_unit(path: str, text: str) -> DeltaOp {
+    .Upsert { unit: SourceUnit { path: path.clone(), batch: "app", text: text.clone() } }
+}
+
+priv fn stage_bundle_src(text: str) -> Candidate fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    stage_projected(IngestDelta { ops: [stage_bundle_unit("app/m.blood", text)] }, .WhenClean, 1)?
+}
+
+test "expand_derives with attrs requires an expanded leaf declaring attr_owner" {
+    let base = "namespace app\npub fn gen() {}\npub struct A { pub k: u64 = 0 }\n@deriver(gen) pub trait Leaf {}\n"
+    let bad_inline = stage_bundle_src("${base}@deriver(expand_derives: [Leaf], attrs: A) pub trait Alias {}\n@derive(Alias) @Alias(totally_bogus: \"nope\") pub struct S { pub x: u64 }\n")?
+    assert dc_fmt_faults(bad_inline.faults) == "app/m.blood:derive_attr"
+    assert bad_inline.index.entries.get_view(.Item { scope: .Public, ns: "app", name: "Leaf_for_S" }) is .None
+
+    let bad_split = stage_bundle_src("${base}@deriver(expand_derives: [Leaf]) @attrs(A) pub trait Alias {}\n")?
+    assert dc_fmt_faults(bad_split.faults) == "app/m.blood:derive_attr"
+
+    let bad_other = stage_bundle_src("${base}@deriver(gen, attrs: A) pub trait Other {}\n@deriver(gen, attr_owner: Other) pub trait Wrong {}\n@deriver(gen, attr_owner: Alias) pub trait Outside {}\n@deriver(expand_derives: [Wrong], attrs: A) pub trait Alias {}\n")?
+    assert dc_fmt_faults(bad_other.faults) == "app/m.blood:derive_attr"
+
+    let bad_missing = stage_bundle_src("${base}@deriver(gen, attr_owner: Missing) pub trait Broken {}\n@deriver(expand_derives: [Broken], attrs: A) pub trait Alias {}\n")?
+    let missing_fmt = dc_fmt_faults(bad_missing.faults)
+    assert missing_fmt.contains("derive_attr") && missing_fmt.contains("unbound_name")
+
+    // Direct, transitive, and private bundles pass when a leaf names them; an outer bundle whose
+    // transitive leaf only names the inner bundle is still rejected.
+    let ok = stage_bundle_src("${base}@deriver(gen, attr_owner: Direct) pub trait Enc {}\n@deriver(expand_derives: [Enc, Leaf], attrs: A) pub trait Direct {}\n@deriver(gen, attr_owner: Outer) pub trait Deep {}\n@deriver(expand_derives: [Deep]) pub trait Mid {}\n@deriver(expand_derives: [Mid], attrs: A) priv trait Outer {}\n")?
+    assert dc_fmt_faults(ok.faults) == ""
+
+    let bad_outer = stage_bundle_src("${base}@deriver(gen, attr_owner: Inner) pub trait Enc {}\n@deriver(expand_derives: [Enc], attrs: A) pub trait Inner {}\n@deriver(expand_derives: [Inner], attrs: A) pub trait Outer {}\n")?
+    assert dc_fmt_faults(bad_outer.faults) == "app/m.blood:derive_attr"
+}
+
+test "expand_derives attrs ownership tracks incremental edits and frozen mounts" {
+    let b_src = "namespace app\npub fn gen() {}\npub struct A { pub k: u64 = 0 }\n@deriver(expand_derives: [Enc], attrs: A) pub trait Bundle {}\n"
+    let b_plain = "namespace app\npub fn gen() {}\npub struct A { pub k: u64 = 0 }\n@deriver(expand_derives: [Enc]) pub trait Bundle {}\n"
+    let e_ok = "namespace app\n@deriver(gen, attr_owner: Bundle) pub trait Enc {}\n"
+    let e_drop = "namespace app\n@deriver(gen) pub trait Enc {}\n"
+    let c0 = stage_projected(IngestDelta { ops: [stage_bundle_unit("app/b.blood", b_src), stage_bundle_unit("app/e.blood", e_ok)] }, .WhenClean, 1)?
+    assert dc_fmt_faults(c0.faults) == ""
+    assert c0.index.trait_attr_roles.len() == 2
+
+    // Dropping attr_owner on an unstaged bundle's leaf forces full restage; restaging both rejects.
+    assert dc_stage_unsupported([], [stage_bundle_unit("app/e.blood", e_drop)], c0.index)
+    let c_bad = stage_mounted(IngestDelta { ops: [stage_bundle_unit("app/b.blood", b_src), stage_bundle_unit("app/e.blood", e_drop)] }, .WhenClean, 1, c0.index.clone())?
+    assert dc_fmt_faults(c_bad.faults) == "app/b.blood:derive_attr"
+
+    // Editing only the bundle clears its role while retaining the untouched leaf's OwnedBy role.
+    let c_no_attrs = stage_mounted(IngestDelta { ops: [stage_bundle_unit("app/b.blood", b_plain)] }, .WhenClean, 1, c0.index.clone())?
+    assert dc_fmt_faults(c_no_attrs.faults) == ""
+    assert c_no_attrs.index.trait_attr_roles.len() == 1
+    let c_readd = stage_mounted(IngestDelta { ops: [stage_bundle_unit("app/b.blood", b_src)] }, .WhenClean, 1, c_no_attrs.index)?
+    assert dc_fmt_faults(c_readd.faults) == ""
+
+    // Clearing both roles, then re-adding attrs on the bundle alone, rejects against the plain leaf.
+    let c_plain = stage_mounted(IngestDelta { ops: [stage_bundle_unit("app/b.blood", b_plain), stage_bundle_unit("app/e.blood", e_drop)] }, .WhenClean, 1, c0.index.clone())?
+    assert dc_fmt_faults(c_plain.faults) == ""
+    assert c_plain.index.trait_attr_roles.len() == 0
+    let c_add_bad = stage_mounted(IngestDelta { ops: [stage_bundle_unit("app/b.blood", b_src)] }, .WhenClean, 1, c_plain.index)?
+    assert dc_fmt_faults(c_add_bad.faults) == "app/b.blood:derive_attr"
+
+    // A frozen valid bundle stays accepted; a live bundle wrapping it with its own attrs is rejected.
+    let frozen = dc_freeze_index(c0.index)
+    let cf_ok = stage_mounted(IngestDelta { ops: [stage_bundle_unit("u/ok.blood", "namespace u\n@derive(app.Bundle) pub struct T { pub x: u64 }\n")] }, .WhenClean, 1, NameIndex { frozen: frozen.clone() })?
+    assert dc_fmt_faults(cf_ok.faults) == ""
+    let cf_bad = stage_mounted(IngestDelta { ops: [stage_bundle_unit("u/bad.blood", "namespace u\npub struct B { pub k: u64 = 0 }\n@deriver(expand_derives: [app.Bundle], attrs: B) pub trait Wrap {}\n")] }, .WhenClean, 1, NameIndex { frozen })?
+    assert dc_fmt_faults(cf_bad.faults) == "u/bad.blood:derive_attr"
+}

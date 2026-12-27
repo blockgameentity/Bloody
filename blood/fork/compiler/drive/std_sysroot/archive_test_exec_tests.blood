@@ -1,0 +1,587 @@
+/// End-to-end tests for sealing and consuming the deduplicated `-O0` `Dev`/`Test` `std` static
+/// archive across `blood build --dev` (LLVM) and native `blood test` (singleton, cohort,
+/// `--release`, `--frozen`, trap coordinates, eligibility gates, and staging isolation).
+namespace blood.drive;
+
+priv fn sate_compiled(prof: blood.drive_core.RunProfile) -> u64 {
+    if prof.emit is .Some(e) { return e.compiled }
+    0u64
+}
+
+priv fn sate_ir_bytes(prof: blood.drive_core.RunProfile) -> u64 {
+    if prof.emit is .Some(e) { return e.ir_bytes }
+    0u64
+}
+
+priv fn sate_list_names(dir: str) -> Vec<str> needs { std.os.Libc } fails { std.os.Errno } {
+    let names: Vec<str> = [e.name.clone() for e in std.os.list_dir(dir)?]
+    names.sort()
+    names
+}
+
+priv fn sate_copy_dir(src: str, dst: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let res = std.sys.Process.run_status(std.sys.argv_command(["cp", "-R", src.clone(), dst.clone()]))?
+    assert blood.drive_core.exit_code(res.status) == 0u32
+}
+
+priv fn sate_flip_byte(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let n = raw.len()
+    assert n > 16u64
+    let mid = n / 2u64
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = raw.byte(i)
+        out.push_byte(if i == mid { b ^ 0x5au8 } else { b })
+    }
+    std.sys.Fs.write(path, out.into_vec())?
+}
+
+priv fn sate_expect_ok(res: blood.diag.Rendered) {
+    if res.code != 0u8 { let _ = dbg(res.text.clone()) }
+    assert res.code == 0u8
+}
+
+priv fn sate_eval(i: u64, x: u64) -> u64 {
+    let acc = x
+    let k = i + 1u64
+    let j = 0u64
+    while j < 4u64 {
+        acc = (acc * 3u64 + k + j) % 97u64
+        j += 1u64
+    }
+    acc
+}
+
+priv fn sate_first_line(text: str) -> str {
+    for i: u64 in 0..text.len {
+        if text.byte(i) == 10u8 { return text[0..i] }
+    }
+    text.clone()
+}
+
+priv fn sate_run_bin(path: str) -> u32 needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = std.sys.Process.run_status(std.sys.argv_command([path.clone()]))?
+    blood.drive_core.exit_code(out.status)
+}
+
+priv fn sate_sa_root(sysroot: str, row_key: blood_core.ContentDigest) -> str {
+    "${std_bundle(sysroot, row_key)}/${blood.emit.STD_ARCHIVE_SUBDIR}"
+}
+
+priv fn sate_verify_in_sysroot(
+    sysroot: str,
+    row_key: blood_core.ContentDigest,
+    target: str,
+    key: blood.Hash,
+) -> Option<blood.emit.VerifiedStdArchive> needs { std.os.Libc } {
+    let sa_fd: std.os.DirFd = blood.emit.open_std_archive_root_at_sysroot(sysroot, row_key) ?? return .None
+    defer std.os.DirFd.close_quiet(move sa_fd)
+    blood.emit.load_verified_std_archive_at(sa_fd, target, key, sate_sa_root(sysroot, row_key))
+}
+
+priv fn sate_write_pkg(root: str, pkg_name: str, file_rel: str, src: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/src")?
+    std.sys.Fs.write("$root/package.blood", std.bytes.of_str("Package { name: \"$pkg_name\", version: \"0.1.0\" }\n"))?
+    std.sys.Fs.write("$root/$file_rel", std.bytes.of_str(src))?
+}
+
+/// Compact synthetic `std/` carrying `RT_HELPERS`, `KF_ASSERTS_SHIM` (for `assert` inside `test`),
+/// 40 multi-step `std.text.sa_fn_*` functions, a bounds-trapping `std.text.sa_trap`, and two
+/// structurally identical nominals (`AaaShadow` vs `ZzzTag`) so `nominal_labels` diverge between
+/// the sealed archive and narrower callers (including unlabeled `Map.new()` test binaries).
+priv fn sate_seed_complete_std(src: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$src/std")?
+    std.sys.Fs.write("$src/workspace.blood", std.bytes.of_str("Workspace { members: [\"std\"] }\n"))?
+    std.sys.Fs.write(
+        "$src/std/package.blood",
+        std.bytes.of_str("Package { name: \"std\", trust: .Std }\n"),
+    )?
+    std.sys.Fs.write("$src/std/lib.blood", std.bytes.of_str(KF_ASSERTS_SHIM))?
+
+    let rt_src = k2_test_rt_helper_stubs("() {}")
+    std.sys.Fs.write("$src/std/rt.blood", std.bytes.of_str(rt_src))?
+
+    let text_src: str = "namespace std.text;\npub struct AaaShadow { v: u64 }\npub struct ZzzTag { v: u64 }\npub fn sa_wrap_shadow(s: AaaShadow) -> u64 { s.v }\npub fn sa_wrap_tag(t: ZzzTag) -> u64 { t.v }\npub fn sa_trap(i: u64) -> u64 {\n    let acc = i\n    let j = 0u64\n    while j < 4u64 {\n        acc = acc + j\n        j += 1u64\n    }\n    let xs: [u64; 2] = [10u64, 20u64]\n    xs[acc + 2u64]\n}\n"
+    for i: u64 in 0..40u64 {
+        let k = i + 1u64
+        text_src.push("pub fn sa_fn_$i(x: u64) -> u64 {\n")
+        text_src.push("    let acc = x\n")
+        text_src.push("    let j = 0u64\n")
+        text_src.push("    while j < 4u64 {\n")
+        text_src.push("        acc = (acc * 3u64 + ${k}u64 + j) % 97u64\n")
+        text_src.push("        j += 1u64\n")
+        text_src.push("    }\n")
+        if i == 0u64 {
+            text_src.push("    sa_wrap_tag(ZzzTag { v: acc })\n")
+        } else if i == 39u64 {
+            text_src.push("    sa_wrap_shadow(AaaShadow { v: acc })\n")
+        } else {
+            text_src.push("    acc\n")
+        }
+        text_src.push("}\n")
+    }
+    std.sys.Fs.write("$src/std/text.blood", std.bytes.of_str(text_src))?
+}
+
+test "k2 std archive: seals deduplicated Dev/Test O0 archive and accelerates dev and native test builds" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let host = blood.drive_core.host_target_triple()
+        assert host != ""
+        let .Some(lt) = compiler.target_from_triple(host) else {
+            assert false
+            return
+        }
+        if !blood.emit.std_archive_supported_target(lt) { return }
+
+        let saved = bp_save_env([
+            "BLOOD_OBJ_CACHE",
+            "BLOOD_QUERY_V2_COLD",
+            "BLOOD_VERIFY",
+            "BLOOD_STD_STORE",
+            "BLOOD_STD_SNAPSHOT",
+            "BLOOD_NO_VERDICT_CACHE",
+            "BLOOD_RELEASE_CC",
+            "BLOOD_DEV_CC",
+            "BLOOD_TEST_CC",
+            "BLOOD_CC",
+            "BLOOD_DEV_BACKEND",
+            "BLOOD_DEV_JIT",
+            "BLOOD_DEV_STRICT",
+            "BLOOD_TEST_COHORT",
+            "BLOOD_TEST_VM",
+            "BLOOD_LTO",
+            "BLOOD_NO_LTO",
+            "BLOOD_CPU",
+            "BLOOD_WORKER_IDLE_MS",
+            "BLOOD_QUERY_PROFILE",
+        ])
+        defer { bp_restore_env(saved) }
+
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "")
+        blood.drive_core.host_setenv("BLOOD_VERIFY", "")
+        blood.drive_core.host_setenv("BLOOD_RELEASE_CC", "")
+        blood.drive_core.host_setenv("BLOOD_DEV_CC", "")
+        blood.drive_core.host_setenv("BLOOD_TEST_CC", "")
+        blood.drive_core.host_setenv("BLOOD_CC", "")
+        blood.drive_core.host_setenv("BLOOD_TEST_VM", "")
+        blood.drive_core.host_setenv("BLOOD_LTO", "")
+        blood.drive_core.host_setenv("BLOOD_NO_LTO", "")
+        blood.drive_core.host_setenv("BLOOD_CPU", "")
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "llvm")
+        blood.drive_core.host_setenv("BLOOD_DEV_JIT", "0")
+        blood.drive_core.host_setenv("BLOOD_DEV_STRICT", "0")
+        blood.drive_core.host_setenv("BLOOD_STD_SNAPSHOT", "0")
+        blood.drive_core.host_setenv("BLOOD_NO_VERDICT_CACHE", "0")
+        blood.drive_core.host_setenv("BLOOD_WORKER_IDLE_MS", "0")
+        blood.drive_core.host_setenv("BLOOD_QUERY_PROFILE", "0")
+        bp_unsetenv("BLOOD_STD_STORE")
+
+        let raw_dir = std.os.temp_dir(sse_tmp(), "b2-sate")?
+        let dir = std.sys.Fs.resolve(raw_dir)?
+        let src = "$dir/std-src"
+        let sysroot = "$dir/sysroot"
+        let sysroot_no_sa = "$dir/sysroot-no-sa"
+        let sysroot_bad = "$dir/sysroot-bad"
+        let db_frz = "$dir/db-frz"
+        defer {
+            k2_test_thaw(sysroot)
+            k2_test_thaw(sysroot_no_sa)
+            k2_test_thaw(sysroot_bad)
+            k2_test_thaw(db_frz)
+            std.os.remove_all(dir) ?? ()
+        }
+
+        sate_seed_complete_std(src)?
+        let seal_cache = "$dir/seal-host-cache"
+        std.sys.Fs.make_dir_all(seal_cache)?
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", seal_cache)
+
+        let disk = blood.drive_core.system_disk()
+        let identity = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 0x61u64, b: 0x62u64, c: 0x63u64, d: 0x64u64 }, "")?
+        let env = CliEnv { branch: "main", fmt: .Compact, identity: identity.clone() }
+        sate_expect_ok(build_query_std_in(mut disk, src, sysroot, env)?)
+        assert lc_tree(seal_cache).len() == 0u64
+
+        let manifest = (k2_std_manifest(mut disk, sysroot)?) ?? fail NotFound {}
+        let base_lib = query_std(mut disk, sysroot, identity.image)?
+        assert base_lib.k2
+        let aref = k2_std_archive_root(base_lib) ?? fail NotFound {}
+
+        // 1. Dev O0 and Test O0 deduplicate to one archive alongside Release O1 and O3 (3 total).
+        let parsed_target = blood.drive_core.Target.parse_or_host(host)?
+        let cc_path = blood.drive_core.cc_program_for(parsed_target)
+        let (_, spec_o1) = blood.emit.std_archive_resolve_cc(cc_path, host, .Release, .O1)?
+        let (_, spec_o3) = blood.emit.std_archive_resolve_cc(cc_path, host, .Release, .O3)?
+        let (_, spec_dev) = blood.emit.std_archive_resolve_cc(cc_path, host, .Dev, .O0)?
+        let (_, spec_test) = blood.emit.std_archive_resolve_cc(cc_path, host, .Test, .O0)?
+        let key_o1 = blood.emit.std_archive_key(manifest.row_key, identity.emitter, spec_o1)
+        let key_o3 = blood.emit.std_archive_key(manifest.row_key, identity.emitter, spec_o3)
+        let key_dev = blood.emit.std_archive_key(manifest.row_key, identity.emitter, spec_dev)
+        let key_test = blood.emit.std_archive_key(manifest.row_key, identity.emitter, spec_test)
+        assert key_dev == key_test
+        assert spec_dev.target == spec_test.target && spec_dev.target == spec_o1.target
+        assert key_dev != key_o1 && key_dev != key_o3
+
+        let sa_root = sate_sa_root(sysroot, manifest.row_key)
+        let entries = sate_list_names("$sa_root/${spec_o1.target}")?
+        assert entries.len() == 3u64
+        let v_o0 = sate_verify_in_sysroot(sysroot, manifest.row_key, spec_dev.target, key_dev) ?? fail NotFound {}
+        assert v_o0.index.key == key_dev && v_o0.index.row_key == manifest.row_key
+        assert v_o0.index.units.len() >= 76u64 && v_o0.index.members.len() > 1u64
+        assert std.sys.Fs.exists(v_o0.archive_path)?
+
+        // 2. Per-invocation staging isolation: concurrent calls receive distinct private 0700 dirs.
+        let (none_ref, none_dir) = k2_std_archive_stage(.None)
+        assert none_ref is .None && none_dir is .None
+        let (st_ref1, st_dir1) = k2_std_archive_stage(.Some(aref.clone()))
+        let (st_ref2, st_dir2) = k2_std_archive_stage(.Some(aref.clone()))
+        defer {
+            if st_dir1 is .Some(d) { let _ = try std.os.remove_all(d) }
+            if st_dir2 is .Some(d) { let _ = try std.os.remove_all(d) }
+        }
+        let d1 = st_dir1 ?? fail NotFound {}
+        let d2 = st_dir2 ?? fail NotFound {}
+        assert d1 != "" && d2 != "" && d1 != d2
+        assert (st_ref1 ?? fail NotFound {}).stage_dir == d1
+        assert (st_ref2 ?? fail NotFound {}).stage_dir == d2
+        let fd1 = std.os.DirFd.open_dir_nofollow(d1)?
+        defer std.os.DirFd.close_quiet(move fd1)
+        let fd2 = std.os.DirFd.open_dir_nofollow(d2)?
+        defer std.os.DirFd.close_quiet(move fd2)
+        let m1 = std.sys.stat_meta(fd1.borrow().fstat()?)
+        let m2 = std.sys.stat_meta(fd2.borrow().fstat()?)
+        assert m1.kind is std.sys.FileKind.Dir && m2.kind is std.sys.FileKind.Dir
+        if !std.os.windows() {
+            assert (m1.mode & 0o777u16) == 0o700u16
+            assert (m2.mode & 0o777u16) == 0o700u16
+        }
+
+        // 3. Test archive root eligibility gates.
+        let gate_host = K2TestHost {
+            db: "$dir/gate-db", root: "$dir/gate-root", dir: "$dir/gate-dir", target: host.clone(),
+            direct: false, identity: identity.clone(), policy: blood.runner.TestPolicy {},
+            limits: blood.runner.TimeoutConfig.defaults(), sites: ImportSites {},
+            lib: .Some(base_lib.clone()),
+        }
+        let .Some(unfrozen_ref) = k2_test_std_archive_root(gate_host, false, .None) else { assert false; return }
+        assert !unfrozen_ref.frozen
+        let .Some(frozen_host_ref) = k2_test_std_archive_root(K2TestHost { frozen: true, ..gate_host.clone() }, false, .None) else { assert false; return }
+        assert frozen_host_ref.frozen
+        assert k2_test_std_archive_root(gate_host, true, .None) is .None
+        assert k2_test_std_archive_root(K2TestHost { mode: .Cold, ..gate_host.clone() }, false, .None) is .None
+        assert k2_test_std_archive_root(gate_host, false, .Address) is .None
+        assert k2_test_std_archive_root(K2TestHost { lib: .None, ..gate_host.clone() }, false, .None) is .None
+        assert k2_test_std_archive_root(K2TestHost { lib: .Some(QueryStd { k2: false, ..base_lib.clone() }), ..gate_host.clone() }, false, .None) is .None
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "1")
+        assert k2_test_std_archive_root(gate_host, false, .None) is .None
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "")
+        blood.drive_core.host_setenv("BLOOD_VERIFY", "1")
+        assert k2_test_std_archive_root(gate_host, false, .None) is .None
+        blood.drive_core.host_setenv("BLOOD_VERIFY", "")
+
+        // Prepare a baseline sysroot copy with `std-archive/` removed so both `k2_emit_cached_test_binary`
+        // runs report `RunProfile.emit` counts (`selected_test_binary` skips `add_emit`).
+        sate_copy_dir(sysroot, sysroot_no_sa)?
+        k2_test_thaw(sysroot_no_sa)
+        std.os.remove_all(sate_sa_root(sysroot_no_sa, manifest.row_key))?
+        let no_sa_lib = query_std(mut disk, sysroot_no_sa, identity.image)?
+        assert k2_std_archive_root(no_sa_lib) is .None
+
+        let sum_a = sate_eval(0u64, 1u64) + sate_eval(1u64, 2u64) + sate_eval(2u64, 3u64) + sate_eval(3u64, 4u64) + sate_eval(4u64, 5u64) + sate_eval(5u64, 6u64)
+        let sum_b = sate_eval(10u64, 2u64) + sate_eval(11u64, 3u64) + sate_eval(12u64, 4u64) + sate_eval(13u64, 5u64) + sate_eval(14u64, 6u64) + sate_eval(15u64, 7u64)
+
+        // 4. `blood build --dev` (LLVM): hits O0 archive, preserves trap `file:line`, and bypasses on `--symbols`.
+        let prog_a = "$dir/prog-a"
+        sate_write_pkg(
+            prog_a,
+            "prog_a",
+            "src/main.blood",
+            "namespace prog_a;\npub fn main() -> u8 {\n    let s = std.text.sa_fn_0(1u64) + std.text.sa_fn_1(2u64) + std.text.sa_fn_2(3u64) + std.text.sa_fn_3(4u64) + std.text.sa_fn_4(5u64) + std.text.sa_fn_5(6u64)\n    if s == ${sum_a}u64 { 17u8 } else { 1u8 }\n}\n",
+        )?
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "$dir/hc-dev-cold")
+        std.sys.Fs.make_dir_all("$dir/hc-dev-cold")?
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "1")
+        let lib_dc = base_lib.clone()
+        let prof_dc = blood.drive_core.RunProfile.on(1)
+        let out_dc = "$dir/bin-dev-cold"
+        sate_expect_ok(qv2_run(CliInvocation { db: "$dir/db-dev-cold", branch: "main", format: .Compact, cmd: Command.Build { entry: "prog_a.main", out: out_dc.clone(), dev: true } }, prog_a, mut lib_dc, identity, mut prof_dc)?)
+        assert sate_run_bin(out_dc)? == 17u32
+        let cold_dev_compiled = sate_compiled(prof_dc)
+        let cold_dev_ir = sate_ir_bytes(prof_dc)
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "")
+
+        std.sys.Fs.make_dir_all("$dir/hc-dev-hit")?
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "$dir/hc-dev-hit")
+        let lib_dh = base_lib.clone()
+        let prof_dh = blood.drive_core.RunProfile.on(1)
+        let out_dh = "$dir/bin-dev-hit"
+        sate_expect_ok(qv2_run(CliInvocation { db: "$dir/db-dev-hit", branch: "main", format: .Compact, cmd: Command.Build { entry: "prog_a.main", out: out_dh.clone(), dev: true } }, prog_a, mut lib_dh, identity, mut prof_dh)?)
+        assert sate_run_bin(out_dh)? == 17u32
+        let hit_dev_compiled = sate_compiled(prof_dh)
+        let hit_dev_ir = sate_ir_bytes(prof_dh)
+        assert hit_dev_compiled < cold_dev_compiled
+        assert hit_dev_ir < cold_dev_ir
+
+        std.sys.Fs.make_dir_all("$dir/hc-dev-sym")?
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "$dir/hc-dev-sym")
+        let lib_ds = base_lib.clone()
+        let prof_ds = blood.drive_core.RunProfile.on(1)
+        let out_ds = "$dir/bin-dev-sym"
+        sate_expect_ok(qv2_run(CliInvocation { db: "$dir/db-dev-sym", branch: "main", format: .Compact, cmd: Command.Build { entry: "prog_a.main", out: out_ds.clone(), dev: true, symbols: true } }, prog_a, mut lib_ds, identity, mut prof_ds)?)
+        assert sate_run_bin(out_ds)? == 17u32
+        assert sate_compiled(prof_ds) > hit_dev_compiled
+
+        let prog_trap = "$dir/prog-trap"
+        sate_write_pkg(
+            prog_trap,
+            "prog_trap",
+            "src/main.blood",
+            "namespace prog_trap;\npub fn main() -> u8 {\n    let idx = std.text.sa_fn_0(1u64) + std.text.sa_fn_1(2u64)\n    let v = std.text.sa_trap(idx) + std.text.sa_fn_2(3u64)\n    if v == 0u64 { 0u8 } else { 1u8 }\n}\n",
+        )?
+        std.sys.Fs.make_dir_all("$dir/hc-dtrap-cold")?
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "$dir/hc-dtrap-cold")
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "1")
+        let lib_dtc = base_lib.clone()
+        let prof_dtc = blood.drive_core.RunProfile.on(1)
+        let out_dtc = "$dir/bin-dtrap-cold"
+        sate_expect_ok(qv2_run(CliInvocation { db: "$dir/db-dtrap-cold", branch: "main", format: .Compact, cmd: Command.Build { entry: "prog_trap.main", out: out_dtc.clone(), dev: true } }, prog_trap, mut lib_dtc, identity, mut prof_dtc)?)
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "")
+        let cold_dtrap = std.sys.Process.run_status(std.sys.argv_command([out_dtc]))?
+        assert !(cold_dtrap.status is std.sys.Exit.Code { code: 0 })
+        let cold_dtrap_line = sate_first_line(cold_dtrap.stderr)
+        assert cold_dtrap_line.contains("at std/text.blood:") && cold_dtrap_line.contains("bounds_check") && cold_dtrap_line.contains("std.text.sa_trap") && !cold_dtrap_line.contains("(site ")
+
+        std.sys.Fs.make_dir_all("$dir/hc-dtrap-hit")?
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "$dir/hc-dtrap-hit")
+        let lib_dth = base_lib.clone()
+        let prof_dth = blood.drive_core.RunProfile.on(1)
+        let out_dth = "$dir/bin-dtrap-hit"
+        sate_expect_ok(qv2_run(CliInvocation { db: "$dir/db-dtrap-hit", branch: "main", format: .Compact, cmd: Command.Build { entry: "prog_trap.main", out: out_dth.clone(), dev: true } }, prog_trap, mut lib_dth, identity, mut prof_dth)?)
+        assert sate_compiled(prof_dth) < sate_compiled(prof_dtc)
+        let hit_dtrap = std.sys.Process.run_status(std.sys.argv_command([out_dth]))?
+        assert !(hit_dtrap.status is std.sys.Exit.Code { code: 0 })
+        assert sate_first_line(hit_dtrap.stderr) == cold_dtrap_line
+
+        // 5. Native `blood test`: singleton, trapping helper, cohort, and `--release` engine.
+        let tpkg = "$dir/tpkg"
+        sate_write_pkg(
+            tpkg,
+            "tpkg",
+            "src/a_tests.blood",
+            "namespace tpkg;\ntest \"use_std_a\" {\n    let s = std.text.sa_fn_0(1u64) + std.text.sa_fn_1(2u64) + std.text.sa_fn_2(3u64) + std.text.sa_fn_3(4u64) + std.text.sa_fn_4(5u64) + std.text.sa_fn_5(6u64)\n    assert s == ${sum_a}u64\n}\ntest \"use_std_b\" {\n    let s = std.text.sa_fn_10(2u64) + std.text.sa_fn_11(3u64) + std.text.sa_fn_12(4u64) + std.text.sa_fn_13(5u64) + std.text.sa_fn_14(6u64) + std.text.sa_fn_15(7u64)\n    assert s == ${sum_b}u64\n}\ntest \"trap_in_std\" {\n    let idx = std.text.sa_fn_0(1u64) + std.text.sa_fn_1(2u64)\n    let v = std.text.sa_trap(idx) + std.text.sa_fn_2(3u64)\n    assert v == 0u64\n}\n",
+        )?
+
+        // 5a. Singleton baseline (no std-archive) vs hit (O0 std-archive).
+        blood.drive_core.host_setenv("BLOOD_TEST_COHORT", "0")
+        let req_a = TestRequest { filter: ["use_std_a"], engine: .Native, show_output: true }
+        std.sys.Fs.make_dir_all("$dir/hc-ts-base")?
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "$dir/hc-ts-base")
+        let lib_tsb = no_sa_lib.clone()
+        let prof_tsb = blood.drive_core.RunProfile.on(1)
+        let r_tsb = k2_test_checkout(mut disk, CliInvocation { db: "$dir/db-ts-base", branch: "main", format: .Compact, cmd: .Test { req: req_a.clone() } }, req_a.clone(), tpkg, tpkg, mut lib_tsb, identity, mut prof_tsb)?
+        assert r_tsb.executed == 1u64 && r_tsb.passed == 1u64 && r_tsb.refused == 0u64
+        let base_ts_compiled = sate_compiled(prof_tsb)
+        let base_ts_ir = sate_ir_bytes(prof_tsb)
+        assert base_ts_compiled > 0u64
+
+        std.sys.Fs.make_dir_all("$dir/hc-ts-hit")?
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "$dir/hc-ts-hit")
+        let lib_tsh = base_lib.clone()
+        let prof_tsh = blood.drive_core.RunProfile.on(1)
+        let r_tsh = k2_test_checkout(mut disk, CliInvocation { db: "$dir/db-ts-hit", branch: "main", format: .Compact, cmd: .Test { req: req_a.clone() } }, req_a.clone(), tpkg, tpkg, mut lib_tsh, identity, mut prof_tsh)?
+        assert r_tsh.executed == 1u64 && r_tsh.passed == 1u64 && r_tsh.refused == 0u64
+        let hit_ts_compiled = sate_compiled(prof_tsh)
+        let hit_ts_ir = sate_ir_bytes(prof_tsh)
+        assert hit_ts_compiled < base_ts_compiled
+        assert hit_ts_ir < base_ts_ir
+
+        // 5b. Singleton trapping std helper matches base failure detail and `std/text.blood:`.
+        let req_trap = TestRequest { filter: ["trap_in_std"], engine: .Native, show_output: true }
+        std.sys.Fs.make_dir_all("$dir/hc-ttrap-base")?
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "$dir/hc-ttrap-base")
+        let lib_ttb = no_sa_lib.clone()
+        let prof_ttb = blood.drive_core.RunProfile.on(1)
+        let r_ttb = k2_test_checkout(mut disk, CliInvocation { db: "$dir/db-ttrap-base", branch: "main", format: .Compact, cmd: .Test { req: req_trap.clone() } }, req_trap.clone(), tpkg, tpkg, mut lib_ttb, identity, mut prof_ttb)?
+        assert r_ttb.failed == 1u64 && r_ttb.refused == 0u64
+        let obs_ttb = r_ttb.choices[0].observation ?? fail NotFound {}
+        let base_ttrap_line = sate_first_line(obs_ttb.detail)
+
+        std.sys.Fs.make_dir_all("$dir/hc-ttrap-hit")?
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "$dir/hc-ttrap-hit")
+        let lib_tth = base_lib.clone()
+        let prof_tth = blood.drive_core.RunProfile.on(1)
+        let r_tth = k2_test_checkout(mut disk, CliInvocation { db: "$dir/db-ttrap-hit", branch: "main", format: .Compact, cmd: .Test { req: req_trap.clone() } }, req_trap.clone(), tpkg, tpkg, mut lib_tth, identity, mut prof_tth)?
+        assert r_tth.failed == 1u64 && r_tth.refused == 0u64
+        let obs_tth = r_tth.choices[0].observation ?? fail NotFound {}
+        assert sate_first_line(obs_tth.detail) == base_ttrap_line
+        assert !obs_tth.detail.contains("(site ")
+        assert sate_compiled(prof_tth) < sate_compiled(prof_ttb)
+
+        // 5c. Cohort (2 tests linked into one binary) hits O0 std-archive.
+        blood.drive_core.host_setenv("BLOOD_TEST_COHORT", "1")
+        let req_coh = TestRequest { filter: ["use_std_"], engine: .Native, show_output: true }
+        std.sys.Fs.make_dir_all("$dir/hc-tc-base")?
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "$dir/hc-tc-base")
+        let lib_tcb = no_sa_lib.clone()
+        let prof_tcb = blood.drive_core.RunProfile.on(1)
+        let r_tcb = k2_test_checkout(mut disk, CliInvocation { db: "$dir/db-tc-base", branch: "main", format: .Compact, cmd: .Test { req: req_coh.clone() } }, req_coh.clone(), tpkg, tpkg, mut lib_tcb, identity, mut prof_tcb)?
+        assert r_tcb.executed == 2u64 && r_tcb.passed == 2u64 && r_tcb.refused == 0u64
+
+        std.sys.Fs.make_dir_all("$dir/hc-tc-hit")?
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "$dir/hc-tc-hit")
+        let lib_tch = base_lib.clone()
+        let prof_tch = blood.drive_core.RunProfile.on(1)
+        let r_tch = k2_test_checkout(mut disk, CliInvocation { db: "$dir/db-tc-hit", branch: "main", format: .Compact, cmd: .Test { req: req_coh.clone() } }, req_coh.clone(), tpkg, tpkg, mut lib_tch, identity, mut prof_tch)?
+        assert r_tch.executed == 2u64 && r_tch.passed == 2u64 && r_tch.refused == 0u64
+        assert sate_compiled(prof_tch) < sate_compiled(prof_tcb)
+        assert sate_ir_bytes(prof_tch) < sate_ir_bytes(prof_tcb)
+
+        // 5d. `engine: .Release` singleton hits the sealed Release std-archive.
+        blood.drive_core.host_setenv("BLOOD_TEST_COHORT", "0")
+        let req_rel = TestRequest { filter: ["use_std_a"], engine: .Release, release: true, show_output: true }
+        std.sys.Fs.make_dir_all("$dir/hc-tr-base")?
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "$dir/hc-tr-base")
+        let lib_trb = no_sa_lib.clone()
+        let prof_trb = blood.drive_core.RunProfile.on(1)
+        let r_trb = k2_test_checkout(mut disk, CliInvocation { db: "$dir/db-tr-base", branch: "main", format: .Compact, cmd: .Test { req: req_rel.clone() } }, req_rel.clone(), tpkg, tpkg, mut lib_trb, identity, mut prof_trb)?
+        assert r_trb.executed == 1u64 && r_trb.passed == 1u64 && r_trb.refused == 0u64
+
+        std.sys.Fs.make_dir_all("$dir/hc-tr-hit")?
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "$dir/hc-tr-hit")
+        let lib_trh = base_lib.clone()
+        let prof_trh = blood.drive_core.RunProfile.on(1)
+        let r_trh = k2_test_checkout(mut disk, CliInvocation { db: "$dir/db-tr-hit", branch: "main", format: .Compact, cmd: .Test { req: req_rel.clone() } }, req_rel.clone(), tpkg, tpkg, mut lib_trh, identity, mut prof_trh)?
+        assert r_trh.executed == 1u64 && r_trh.passed == 1u64 && r_trh.refused == 0u64
+        assert sate_compiled(prof_trh) < sate_compiled(prof_trb)
+
+        // 5e. Tampered O0 `.a` falls back cleanly without failing the test.
+        sate_copy_dir(sysroot, sysroot_bad)?
+        k2_test_thaw(sysroot_bad)
+        let bad_dir_o0 = blood.emit.std_archive_entry_dir(sate_sa_root(sysroot_bad, manifest.row_key), spec_dev.target, key_dev)
+        sate_flip_byte("$bad_dir_o0/${v_o0.index.archive_name}")?
+        std.sys.Fs.make_dir_all("$dir/hc-ts-bad")?
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "$dir/hc-ts-bad")
+        let lib_bad = query_std(mut disk, sysroot_bad, identity.image)?
+        let prof_bad = blood.drive_core.RunProfile.on(1)
+        let r_bad = k2_test_checkout(mut disk, CliInvocation { db: "$dir/db-ts-bad", branch: "main", format: .Compact, cmd: .Test { req: req_a.clone() } }, req_a.clone(), tpkg, tpkg, mut lib_bad, identity, mut prof_bad)?
+        assert r_bad.executed == 1u64 && r_bad.passed == 1u64 && r_bad.refused == 0u64
+        assert sate_compiled(prof_bad) > hit_ts_compiled
+
+        // 5f. Read-only sysroot + `--frozen` read-only DB hits archive with zero writes to either.
+        let lib_seed = query_std(mut disk, sysroot, identity.image)?
+        let prof_seed = blood.drive_core.RunProfile.off()
+        let r_seed = k2_test_checkout(mut disk, CliInvocation { db: db_frz.clone(), branch: "main", format: .Compact, cmd: .Test { req: TestRequest { filter: ["use_std_a"], list: true } } }, TestRequest { filter: ["use_std_a"], list: true }, tpkg, tpkg, mut lib_seed, identity, mut prof_seed)?
+        assert r_seed.refused == 0u64
+        lc_chmod_tree("a-w", sysroot)
+        lc_chmod_tree("a-w", db_frz)
+        let ro_sys_tree = lc_tree(sysroot)
+        let ro_sys_stamps = qv2_tree_stamps(sysroot)
+        let ro_db_tree = lc_tree(db_frz)
+        let ro_db_stamps = qv2_tree_stamps(db_frz)
+
+        std.sys.Fs.make_dir_all("$dir/hc-ts-frz")?
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "$dir/hc-ts-frz")
+        let lib_frz = query_std(mut disk, sysroot, identity.image)?
+        let prof_frz = blood.drive_core.RunProfile.on(1)
+        let r_frz = k2_test_checkout(mut disk, CliInvocation { db: db_frz.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Test { req: req_a.clone() } }, req_a, tpkg, tpkg, mut lib_frz, identity, mut prof_frz)?
+        assert r_frz.executed == 1u64 && r_frz.passed == 1u64 && r_frz.refused == 0u64
+        assert sate_compiled(prof_frz) == hit_ts_compiled
+        assert lc_tree(sysroot) == ro_sys_tree && qv2_tree_stamps(sysroot) == ro_sys_stamps
+        assert lc_tree(db_frz) == ro_db_tree && qv2_tree_stamps(db_frz) == ro_db_stamps
+    }
+}
+
+/// Sleeps in 50 ms steps (up to 5 s) until `std.rt.wall_ns()` reaches whole second `target_sec`.
+priv fn wait_for_wall_second(target_sec: i64) -> bool needs { std.os.Libc } {
+    for _ in 0..100 {
+        if std.rt.wall_ns() / 1_000_000_000 >= target_sec {
+            return true
+        }
+        provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.millis(50)) }
+    }
+    false
+}
+
+test "k2_test_std_archive_root propagates h.frozen and suppresses k2-tables memo writes" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "blood-k2-sa-frozen")?
+        defer { std.os.remove_all(dir) ?? () }
+        let resolved_dir = std.sys.Fs.resolve(dir)?
+        let cache_root = "$resolved_dir/cache-root"
+        let toolchain_dir = "$cache_root/toolchain"
+        let tables_dir = "$toolchain_dir/k2-tables"
+        std.os.mkdir(cache_root, 0o700)?
+        std.os.mkdir(toolchain_dir, 0o700)?
+
+        let saved_env = bp_save_env(["BLOOD_VERIFY", "BLOOD_QUERY_V2_COLD", "BLOOD_CACHE_DIR"])
+        defer { bp_restore_env(saved_env) }
+        blood.drive_core.host_setenv("BLOOD_VERIFY", "")
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "")
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", cache_root)
+        assert blood.drive_core.toolchain_cache_dir() == toolchain_dir
+
+        let sysroot = "$resolved_dir/sysroot"
+        let key = blood_core.digest("b2.test.k2-test-sa-frozen.key", b"key")
+        let bundle_dir = std_bundle(sysroot, key)
+        std.sys.Fs.make_dir_all("$bundle_dir/${blood.emit.STD_ARCHIVE_SUBDIR}")?
+        let names_path = "$bundle_dir/std.names"
+        let sources_path = "$bundle_dir/std.sources"
+        let names_bytes = std.bytes.of_str("std names table for frozen host test\n")
+        let sources_bytes = std.bytes.of_str("std sources table for frozen host test\n")
+        std.sys.Fs.write(names_path, names_bytes)?
+        std.sys.Fs.write(sources_path, sources_bytes)?
+        defer {
+            checkout_fs_chmod(names_path, 0o644) ?? ()
+            checkout_fs_chmod(sources_path, 0o644) ?? ()
+        }
+        checkout_fs_chmod(names_path, 0o444)?
+        checkout_fs_chmod(sources_path, 0o444)?
+
+        // verify_k2_tables_at reads the live wall clock and requires ctime_sec < now_sec - 1
+        // before creating k2-tables/ or writing a K2TablesMemo.
+        let names_sec = std.sys.stat_ctime(std.os.lstat(names_path)?).sec
+        let sources_sec = std.sys.stat_ctime(std.os.lstat(sources_path)?).sec
+        let latest_sec = if names_sec > sources_sec { names_sec } else { sources_sec }
+        assert latest_sec > 0
+        assert wait_for_wall_second(latest_sec + 2)
+
+        let lib = QueryStd {
+            dir: sysroot,
+            k2: true,
+            key,
+            catalog: blood_core.digest(STD_NAMES_DOMAIN, names_bytes.view_of()),
+            sources: blood_core.digest(STD_SOURCES_DOMAIN, sources_bytes.view_of()),
+        }
+        let identity = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 0x71, b: 0x72, c: 0x73, d: 0x74 }, "")?
+        let base_host = K2TestHost {
+            db: "$resolved_dir/db",
+            root: "$resolved_dir/root",
+            dir: "$resolved_dir/work",
+            target: blood.drive_core.host_target_triple(),
+            direct: false,
+            identity,
+            policy: blood.runner.TestPolicy {},
+            limits: blood.runner.TimeoutConfig.defaults(),
+            sites: ImportSites {},
+            lib: .Some(lib.clone()),
+        }
+        let memo_path = "$tables_dir/k2-tables-${std.text.to_hex(blood_core.packed(key))}.v1.memo"
+
+        // Frozen host with unfrozen QueryStd propagates frozen and skips k2-tables memo writes.
+        let .Some(frozen_host_ref) = k2_test_std_archive_root(K2TestHost { frozen: true, ..base_host.clone() }, false, .None) else { assert false; return }
+        assert frozen_host_ref.frozen
+        assert !std.os.exists(tables_dir)?
+
+        // Unfrozen host with frozen QueryStd keeps frozen and skips k2-tables memo writes.
+        let .Some(frozen_lib_ref) = k2_test_std_archive_root(K2TestHost { lib: .Some(QueryStd { frozen: true, ..lib }), ..base_host.clone() }, false, .None) else { assert false; return }
+        assert frozen_lib_ref.frozen
+        assert !std.os.exists(tables_dir)?
+
+        // Positive control: unfrozen host and QueryStd returns frozen = false and writes the memo.
+        let .Some(unfrozen_ref) = k2_test_std_archive_root(base_host, false, .None) else { assert false; return }
+        assert !unfrozen_ref.frozen
+        assert std.os.exists(memo_path)?
+    }
+}

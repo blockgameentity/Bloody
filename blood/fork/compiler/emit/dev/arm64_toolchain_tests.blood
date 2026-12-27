@@ -1,0 +1,1319 @@
+/// Tests for `dev_arm64` provider toolchain pinning and revalidation in `arm64_toolchain.blood`.
+namespace blood.emit
+
+@repr(C)
+priv struct ToolchainRawEnvBuf {
+    priv bytes: [u8; 4096]
+}
+
+@target(os: "linux", os: "macos")
+priv extern service ToolchainEnvSys {
+    fn fork() -> i32 = "fork";
+    fn setenv_raw(name: str, value: ToolchainRawEnvBuf, overwrite: i32) -> i32 = "setenv";
+    fn alarm(seconds: u32) -> u32 = "alarm";
+}
+
+priv fn toolchain_test_raw_env_buf(raw: [u8]) -> ToolchainRawEnvBuf {
+    assert raw.len() < 4096
+    let out = ToolchainRawEnvBuf { bytes: [0; 4096] }
+    for index in 0..raw.len() {
+        assert raw[index] != 0
+        out.bytes[index] = raw[index]
+    }
+    out
+}
+
+priv fn toolchain_test_setenv_bytes(name: str, raw: [u8]) needs { std.os.Libc } {
+    if std.os.target() is .Wasm | .Windows { return }
+    if (try std.bytes.to_str(raw)).ok() is .Some(text) {
+        blood.drive_core.host_setenv(name, text)
+        return
+    }
+    let buf = toolchain_test_raw_env_buf(raw)
+    let rc = provide { ToolchainEnvSys } { ToolchainEnvSys.setenv_raw(name, buf, 1) }
+    assert rc == 0
+}
+
+priv fn toolchain_test_wait_child(
+    pid: i32,
+) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
+    if std.os.target() is .Wasm | .Windows { return 0 }
+    let status = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let attempt: std.os.Attempt<i32> = try {
+            .Done(std.sys.ProcSys.wait(pid, mut status, 0)?)
+        } catch {
+            std.os.Errno { code } => std.os.interrupted<i32>(code)
+        }
+        if std.os.settle(attempt)? is .Some { break status.value }
+    }
+}
+
+priv fn toolchain_test_env_names() -> Vec<str> {
+    [
+        "PATH", "BLOOD_CACHE_DIR", "BLOOD_VERIFY",
+        "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "LIBRARY_PATH",
+        "COMPILER_PATH", "GCC_EXEC_PREFIX", "CLANG_NO_DEFAULT_CONFIG", "CLANG_CONFIG_PATH",
+    ]
+}
+
+priv fn toolchain_test_save_env(
+    names: Vec<str>,
+) -> Vec<(str, Option<Vec<u8>>)> needs { std.os.Libc } {
+    let saved: Vec<(str, Option<Vec<u8>>)> = []
+    for name in names {
+        saved.push((name.clone(), dev_arm64_env_var(name)))
+    }
+    saved
+}
+
+priv fn toolchain_test_restore_env(saved: Vec<(str, Option<Vec<u8>>)>) needs { std.os.Libc } {
+    for (name, previous) in saved {
+        match previous {
+            .Some(bytes) => toolchain_test_setenv_bytes(name, bytes.view_of())
+            .None => blood.drive_core.host_unsetenv(name)
+        }
+    }
+}
+
+priv fn toolchain_test_isolate_env(
+    root: str,
+) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let empty_path = "$root/empty-path"
+    let cache_home = "$root/cache-home"
+    std.sys.Fs.make_dir_all(empty_path)?
+    std.sys.Fs.make_dir_all(cache_home)?
+    for name in toolchain_test_env_names() {
+        blood.drive_core.host_unsetenv(name)
+    }
+    blood.drive_core.host_setenv("PATH", empty_path)
+    blood.drive_core.host_setenv("BLOOD_CACHE_DIR", cache_home)
+}
+
+priv fn toolchain_test_temp_dir(prefix: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let base = provide { std.sys.SystemEnv } { std.sys.temp_dir() }
+    std.os.temp_dir(base, prefix)?
+}
+
+priv fn toolchain_test_write_mode(
+    path: str,
+    body: str,
+    mode: u32,
+) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(body))?
+    let fd = std.os.open(path, std.os.O_RDONLY, 0)?
+    defer std.os.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), mode)?
+}
+
+priv fn toolchain_test_make_dev_dir(
+    root: str,
+    ld_body: str,
+    sdk_leaf: str,
+) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/usr/bin")?
+    std.sys.Fs.make_dir_all("$root/SDKs/$sdk_leaf")?
+    toolchain_test_write_mode("$root/usr/bin/ld", ld_body, 0o755)?
+    std.os.symlink(sdk_leaf, "$root/SDKs/MacOSX.sdk")?
+}
+
+priv fn toolchain_test_relink(
+    target: str,
+    link: str,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    let _ = try std.os.Libc.unlink(link)
+    std.os.symlink(target, link)?
+}
+
+priv fn toolchain_test_single_env(name: str, value: Option<Vec<u8>>) -> DevToolchainEnv {
+    let compile = DevCompileEnv {
+        sdkroot: if name == "SDKROOT" { value.clone() } else { .None },
+        developer_dir: if name == "DEVELOPER_DIR" { value.clone() } else { .None },
+        toolchains: if name == "TOOLCHAINS" { value.clone() } else { .None },
+        compiler_path: if name == "COMPILER_PATH" { value.clone() } else { .None },
+        gcc_exec_prefix: if name == "GCC_EXEC_PREFIX" { value.clone() } else { .None },
+        clang_no_default_config: if name == "CLANG_NO_DEFAULT_CONFIG" {
+            value.clone()
+        } else {
+            .None
+        },
+    }
+    let library_path: Option<Vec<u8>> = if name == "LIBRARY_PATH" {
+        value.clone()
+    } else {
+        .None
+    }
+    DevToolchainEnv { compile, library_path }
+}
+
+priv fn toolchain_test_probe(
+    cache_dir: str,
+    clang: str,
+    toolchain: str,
+    select_link: str,
+    default_roots: Vec<str>,
+    xcrun_mode: blood.drive_core.XcrunProbe,
+) -> DevToolchainProbe {
+    DevToolchainProbe {
+        cache_dir: cache_dir.clone(),
+        clang: clang.clone(),
+        base_toolchain: toolchain.clone(),
+        sdk_env: blood.drive_core.MacOsSdkEnv {
+            sdkroot: "",
+            dev_dir: "",
+            select_link: select_link.clone(),
+            default_roots: default_roots.clone(),
+            xcrun_mode: xcrun_mode.clone(),
+        },
+        shim_dir: .None,
+        toolchains_xcrun: .None,
+    }
+}
+
+priv fn toolchain_test_capture_live(
+    cache_dir: str,
+    clang: str,
+    toolchain: str,
+    select_link: str,
+    default_roots: Vec<str>,
+    xcrun_mode: blood.drive_core.XcrunProbe,
+) -> DevToolchainPin needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    let probe = toolchain_test_probe(
+        cache_dir, clang, toolchain, select_link, default_roots, xcrun_mode,
+    )
+    let env = dev_arm64_capture_env()
+    dev_arm64_capture_toolchain_in(probe, move env)?
+}
+
+priv fn toolchain_test_assert_distinct<T: Eq>(values: [T]) {
+    for left in 0..values.len() {
+        for right in (left + 1)..values.len() {
+            assert values[left] != values[right]
+        }
+    }
+}
+
+priv fn toolchain_test_runtime_source(target: str) -> blood.dev.RuntimeSource {
+    blood.dev.RuntimeSource {
+        rt: compiler.RtInput {
+            target: target.clone(),
+            arena_capacity_bytes: 1048576,
+            unchecked_bounds: false,
+        },
+        helpers: [],
+        dependencies: [],
+        bridges: [],
+    }
+}
+
+test "dev_arm64_capture_env distinguishes unset, empty, UTF-8, and non-UTF-8 for all 7 vars" {
+    if std.os.target() is .Wasm | .Windows { return }
+    provide { ToolchainEnvSys, std.sys.ProcSys } {
+        let pid = ToolchainEnvSys.fork()
+        assert pid >= 0
+        if pid == 0 {
+            let _ = ToolchainEnvSys.alarm(10)
+            let code: i32 = provide { std.os.Libc } {
+                let names: Vec<str> = [
+                    "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "LIBRARY_PATH",
+                    "COMPILER_PATH", "GCC_EXEC_PREFIX", "CLANG_NO_DEFAULT_CONFIG",
+                ]
+                for name in names { blood.drive_core.host_unsetenv(name) }
+                let baseline = dev_arm64_capture_env()
+                let baseline_compile = blood.codec.pack(baseline.compile)
+                let states: Vec<Option<Vec<u8>>> = [
+                    .None,
+                    .Some([]),
+                    .Some(std.bytes.of_str("alpha")),
+                    .Some([0xff, 0x80]),
+                    .Some([0xff, 0x81]),
+                ]
+                let exit_code: i32 = 0
+                for name in names {
+                    let packed: Vec<(Vec<u8>, Option<Vec<u8>>)> = []
+                    for state in states {
+                        match state {
+                            .None => blood.drive_core.host_unsetenv(name)
+                            .Some(bytes) => {
+                                let buf = toolchain_test_raw_env_buf(bytes.view_of())
+                                if ToolchainEnvSys.setenv_raw(name, buf, 1) != 0 {
+                                    exit_code = 11
+                                }
+                            }
+                        }
+                        let captured = dev_arm64_capture_env()
+                        let captured_compile = blood.codec.pack(captured.compile)
+                        if state is .Some {
+                            if name == "LIBRARY_PATH" {
+                                if captured_compile != baseline_compile { exit_code = 12 }
+                                if captured.library_path == baseline.library_path {
+                                    exit_code = 13
+                                }
+                            } else {
+                                if captured_compile == baseline_compile { exit_code = 14 }
+                                if captured.library_path != baseline.library_path {
+                                    exit_code = 15
+                                }
+                            }
+                        }
+                        packed.push((captured_compile, captured.library_path))
+                    }
+                    blood.drive_core.host_unsetenv(name)
+                    for left in 0..packed.len() {
+                        for right in (left + 1)..packed.len() {
+                            if packed[left] == packed[right] { exit_code = 16 }
+                        }
+                    }
+                }
+                // Verify the raw-byte env guard preserves a pre-existing non-UTF-8 value verbatim.
+                let raw_value: Vec<u8> = [0xfe, 0x80, 0x41]
+                let raw_buf = toolchain_test_raw_env_buf(raw_value.view_of())
+                if ToolchainEnvSys.setenv_raw("LIBRARY_PATH", raw_buf, 1) != 0 { exit_code = 17 }
+                let saved = toolchain_test_save_env(["LIBRARY_PATH"])
+                blood.drive_core.host_setenv("LIBRARY_PATH", "temporary")
+                toolchain_test_restore_env(saved)
+                let restored = dev_arm64_capture_env()
+                if restored.library_path != .Some(raw_value) { exit_code = 18 }
+                exit_code
+            }
+            std.sys.ProcSys._exit(code)
+        }
+        let status = toolchain_test_wait_child(pid)?
+        assert status == 0
+    }
+}
+
+test "dev_arm64 toolchain pin binds driver aliases, ld64, SDK, and splits compile vs link keys" {
+    if std.os.target() is .Wasm | .Windows { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let saved = toolchain_test_save_env(toolchain_test_env_names())
+        defer toolchain_test_restore_env(saved)
+        let root = toolchain_test_temp_dir("blood-pub-id")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        toolchain_test_isolate_env(root)?
+
+        let cache_dir = "$root/tc-cache"
+        let bin_dir = "$root/bin"
+        let alias_dir = "$root/alias"
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.Fs.make_dir_all(alias_dir)?
+        let clang = "$bin_dir/clang"
+        let alias_cc = "$alias_dir/cc"
+        let sibling_ld = "$bin_dir/ld"
+        toolchain_test_write_mode(clang, "#!/bin/sh\n# clang-v1\n", 0o755)?
+        toolchain_test_write_mode(sibling_ld, "#!/bin/sh\n# ld-v1\n", 0o755)?
+        std.os.symlink(clang, alias_cc)?
+
+        let dev_a = "$root/dev_a"
+        let dev_b = "$root/dev_b"
+        let dev_default = "$root/dev_default"
+        toolchain_test_make_dev_dir(dev_a, "#!/bin/sh\n# dev-a-ld-v1\n", "MacOSX15.2.sdk")?
+        toolchain_test_make_dev_dir(dev_b, "#!/bin/sh\n# dev-b-ld-v1\n", "MacOSX15.4.sdk")?
+        toolchain_test_make_dev_dir(
+            dev_default, "#!/bin/sh\n# dev-default-ld-v1\n", "MacOSX15.1.sdk",
+        )?
+        let select_link = "$root/xcode_select_link"
+        std.os.symlink(dev_a, select_link)?
+        let defaults: Vec<str> = [dev_default.clone()]
+
+        // Deterministic across repeated calls; base toolchain moves only the compile key.
+        let base_pin = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        let repeat_pin = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        assert base_pin.compile_key().len() > 0
+        assert base_pin.link_key().len() > 0
+        assert base_pin.compile_key() == repeat_pin.compile_key()
+        assert base_pin.link_key() == repeat_pin.link_key()
+
+        let base_v2_pin = toolchain_test_capture_live(
+            cache_dir, clang, "v2", select_link, defaults, .Disabled,
+        )?
+        assert base_v2_pin.compile_key() != base_pin.compile_key()
+        assert base_v2_pin.link_key() == base_pin.link_key()
+
+        // Symlink alias resolves to the real driver and tracks in-place real-driver replacement.
+        let alias_v1_pin = toolchain_test_capture_live(
+            cache_dir, alias_cc, "v1", select_link, defaults, .Disabled,
+        )?
+        assert alias_v1_pin.compile_key() == base_pin.compile_key()
+        assert alias_v1_pin.link_key() == base_pin.link_key()
+
+        // Sibling ld content change moves only the link key; cached .o compile key stays intact.
+        toolchain_test_write_mode(sibling_ld, "#!/bin/sh\n# ld-v2-updated\n", 0o755)?
+        let ld_v2_pin = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        assert ld_v2_pin.compile_key() == base_pin.compile_key()
+        assert ld_v2_pin.link_key() != base_pin.link_key()
+        assert base_pin.compile_holds()
+        assert !base_pin.holds()
+
+        // Driver binary content change moves the compile key through both direct and alias paths.
+        toolchain_test_write_mode(clang, "#!/bin/sh\n# clang-v2-updated\n", 0o755)?
+        let clang_v2_pin = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        let alias_v2_pin = toolchain_test_capture_live(
+            cache_dir, alias_cc, "v1", select_link, defaults, .Disabled,
+        )?
+        assert clang_v2_pin.compile_key() != base_pin.compile_key()
+        assert alias_v2_pin.compile_key() == clang_v2_pin.compile_key()
+        assert !alias_v1_pin.compile_holds()
+        assert !alias_v1_pin.holds()
+
+        // Hermetic shim-vs-direct driver identity: an alias pointing at a Darwin shim vs directly
+        // at the same resolved clang binary must produce distinct compile keys and trip holds().
+        let fake_shim_dir = "$root/fake-shim"
+        let switch_dir = "$alias_dir/switch"
+        std.sys.Fs.make_dir_all(fake_shim_dir)?
+        std.sys.Fs.make_dir_all(switch_dir)?
+        let fake_shim_clang = "$fake_shim_dir/clang"
+        let dev_a_clang = "$dev_a/usr/bin/clang"
+        toolchain_test_write_mode(fake_shim_clang, "#!/bin/sh\n# shim\n", 0o755)?
+        toolchain_test_write_mode(dev_a_clang, "#!/bin/sh\n# real-dev-a-clang\n", 0o755)?
+        let switch_clang = "$switch_dir/clang"
+        let switch_unknown = "$switch_dir/mycc"
+        std.os.symlink(fake_shim_clang, switch_clang)?
+        std.os.symlink(fake_shim_clang, switch_unknown)?
+        blood.drive_core.host_setenv("DEVELOPER_DIR", dev_a)
+        let shim_probe = DevToolchainProbe {
+            shim_dir: .Some(fake_shim_dir.clone()),
+            ..toolchain_test_probe(cache_dir, switch_clang, "v1", select_link, defaults, .Disabled)
+        }
+        let shim_pin = dev_arm64_capture_toolchain_in(shim_probe, dev_arm64_capture_env())?
+        let unknown_probe = DevToolchainProbe {
+            clang: switch_unknown,
+            ..shim_probe.clone()
+        }
+        assert (try dev_arm64_capture_toolchain_in(
+            unknown_probe, dev_arm64_capture_env(),
+        )) is .Err(.Io)
+        blood.drive_core.host_setenv("TOOLCHAINS", "tc-shim")
+        assert (try dev_arm64_capture_toolchain_in(
+            shim_probe, dev_arm64_capture_env(),
+        )) is .Err(.Io)
+        blood.drive_core.host_unsetenv("TOOLCHAINS")
+        toolchain_test_relink(dev_a_clang, switch_clang)?
+        let direct_pin = dev_arm64_capture_toolchain_in(shim_probe, dev_arm64_capture_env())?
+        assert shim_pin.compile_key() != direct_pin.compile_key()
+        assert !shim_pin.compile_holds()
+        assert !shim_pin.holds()
+        blood.drive_core.host_unsetenv("DEVELOPER_DIR")
+
+        // On macOS with an actively selected developer dir (without DEVELOPER_DIR), /usr/bin/cc and
+        // a `cc` symlink alias resolve past the shim, while an unknown basename fails closed.
+        if std.os.macos()
+            && std.sys.Fs.exists("/usr/bin/clang")?
+            && np_resolve_cc_no_xcrun("/usr/bin/clang") is .Some
+        {
+            let shim_cc_alias = "$alias_dir/shim-cc-dir/cc"
+            let shim_unknown_alias = "$alias_dir/shim-cc-dir/mycc"
+            std.sys.Fs.make_dir_all("$alias_dir/shim-cc-dir")?
+            std.os.symlink("/usr/bin/clang", shim_cc_alias)?
+            std.os.symlink("/usr/bin/clang", shim_unknown_alias)?
+            let host_clang_pin = dev_arm64_capture_toolchain("/usr/bin/clang", "v1")?
+            let host_cc_pin = dev_arm64_capture_toolchain("/usr/bin/cc", "v1")?
+            let host_alias_pin = dev_arm64_capture_toolchain(shim_cc_alias, "v1")?
+            assert host_cc_pin.compile_key() == host_clang_pin.compile_key()
+            assert host_alias_pin.compile_key() == host_clang_pin.compile_key()
+            assert (try dev_arm64_capture_toolchain(shim_unknown_alias, "v1")) is .Err(.Io)
+        }
+
+        // LIBRARY_PATH distinguishes unset, empty, and values without invalidating .o keys.
+        let lib_unset = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        blood.drive_core.host_setenv("LIBRARY_PATH", "")
+        let lib_empty = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        assert lib_unset.compile_holds()
+        assert !lib_unset.holds()
+        blood.drive_core.host_setenv("LIBRARY_PATH", "/lib/a")
+        let lib_a = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        blood.drive_core.host_setenv("LIBRARY_PATH", "/lib/b")
+        let lib_b = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        blood.drive_core.host_unsetenv("LIBRARY_PATH")
+        assert lib_empty.compile_key() == lib_unset.compile_key()
+        assert lib_a.compile_key() == lib_unset.compile_key()
+        assert lib_b.compile_key() == lib_unset.compile_key()
+        toolchain_test_assert_distinct([
+            lib_unset.link_key(), lib_empty.link_key(), lib_a.link_key(), lib_b.link_key(),
+        ])
+
+        // CLANG_NO_DEFAULT_CONFIG moves the compile key only; CLANG_CONFIG_PATH is scrubbed.
+        let cfg_unset = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        blood.drive_core.host_setenv("CLANG_NO_DEFAULT_CONFIG", "")
+        let cfg_empty = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        blood.drive_core.host_setenv("CLANG_NO_DEFAULT_CONFIG", "one")
+        let cfg_one = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        blood.drive_core.host_setenv("CLANG_NO_DEFAULT_CONFIG", "two")
+        let cfg_two = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        blood.drive_core.host_unsetenv("CLANG_NO_DEFAULT_CONFIG")
+        toolchain_test_assert_distinct([
+            cfg_unset.compile_key(), cfg_empty.compile_key(),
+            cfg_one.compile_key(), cfg_two.compile_key(),
+        ])
+        assert cfg_empty.link_key() == cfg_unset.link_key()
+        assert cfg_one.link_key() == cfg_unset.link_key()
+        assert cfg_two.link_key() == cfg_unset.link_key()
+        for val in ["", "one"] {
+            blood.drive_core.host_setenv("CLANG_CONFIG_PATH", val)
+            assert cfg_unset.holds()
+        }
+        blood.drive_core.host_unsetenv("CLANG_CONFIG_PATH")
+
+        // TOOLCHAINS distinguishes unset, empty, and distinct values without spawning xcrun when
+        // toolchains_xcrun is .None; when .Some, non-empty TOOLCHAINS also resolves clang and ld
+        // through bounded xcrun --find (failing closed on failure, shims, or wrappers).
+        let toolchains_unset = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        blood.drive_core.host_setenv("TOOLCHAINS", "")
+        let toolchains_empty = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        blood.drive_core.host_setenv("TOOLCHAINS", "tc-a")
+        let toolchains_a = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        blood.drive_core.host_setenv("TOOLCHAINS", "tc-b")
+        let toolchains_b = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        toolchain_test_assert_distinct([
+            toolchains_unset.compile_key(), toolchains_empty.compile_key(),
+            toolchains_a.compile_key(), toolchains_b.compile_key(),
+        ])
+        // Hermetic bounded xcrun --find probe for non-empty TOOLCHAINS (toolchains_xcrun = .Some).
+        let xcrun_dir = "$root/fake-xcrun"
+        let xcrun_wrap_dir = "$root/StubXcode.app/Contents/Developer/usr/bin"
+        std.sys.Fs.make_dir_all(xcrun_dir)?
+        std.sys.Fs.make_dir_all(xcrun_wrap_dir)?
+        let fake_shim_ld = "$fake_shim_dir/ld"
+        let tc_clang_a = "$xcrun_dir/clang-a"
+        let tc_clang_b = "$xcrun_dir/clang-b"
+        let tc_ld_a = "$xcrun_dir/ld-a"
+        let tc_ld_b = "$xcrun_dir/ld-b"
+        let tc_ld_link = "$xcrun_dir/ld-link"
+        let tc_ld_zero = "$xcrun_dir/ld-zero"
+        let tc_ld_wrap = "$xcrun_wrap_dir/ld"
+        let tc_clang_file = "$xcrun_dir/ans-clang"
+        let tc_ld_file = "$xcrun_dir/ans-ld"
+        let fake_xcrun = "$xcrun_dir/xcrun"
+        toolchain_test_write_mode(fake_shim_ld, "#!/bin/sh\n# shim-ld\n", 0o755)?
+        toolchain_test_write_mode(tc_clang_a, "#!/bin/sh\n# tc-clang-a\n", 0o755)?
+        toolchain_test_write_mode(tc_clang_b, "#!/bin/sh\n# tc-clang-b-longer\n", 0o755)?
+        toolchain_test_write_mode(tc_ld_a, "#!/bin/sh\n# tc-ld-a\n", 0o755)?
+        toolchain_test_write_mode(tc_ld_b, "#!/bin/sh\n# tc-ld-b-longer\n", 0o755)?
+        toolchain_test_write_mode(tc_ld_zero, "", 0o755)?
+        toolchain_test_write_mode(tc_ld_wrap, "#!/bin/sh\n# wrap-ld\n", 0o755)?
+        std.os.symlink(tc_ld_a, tc_ld_link)?
+        let q_clang_file = std.os.shell_quote(tc_clang_file)
+        let q_ld_file = std.os.shell_quote(tc_ld_file)
+        let xcrun_script = "#!/bin/sh\n[ \"$$1\" = \"--find\" ] || exit 2\ncase \"$$2\" in\n"
+        xcrun_script.push("  clang) /bin/cat $q_clang_file ;;\n")
+        xcrun_script.push("  ld) /bin/cat $q_ld_file ;;\n")
+        xcrun_script.push("  *) exit 1 ;;\nesac\n")
+        toolchain_test_write_mode(fake_xcrun, xcrun_script, 0o755)?
+        let tc_probe = DevToolchainProbe {
+            shim_dir: .Some(fake_shim_dir),
+            toolchains_xcrun: .Some(fake_xcrun),
+            ..toolchain_test_probe(cache_dir, clang, "v1", select_link, defaults, .Disabled)
+        }
+        std.sys.Fs.write(tc_clang_file, std.bytes.of_str("$tc_clang_a\n"))?
+        std.sys.Fs.write(tc_ld_file, std.bytes.of_str("$tc_ld_link\n"))?
+        let tc_pin_a = dev_arm64_capture_toolchain_in(tc_probe, dev_arm64_capture_env())?
+        std.sys.Fs.write(tc_ld_file, std.bytes.of_str("$tc_ld_b\n"))?
+        let tc_pin_ld_b = dev_arm64_capture_toolchain_in(tc_probe, dev_arm64_capture_env())?
+        assert tc_pin_ld_b.compile_key() == tc_pin_a.compile_key()
+        assert tc_pin_ld_b.link_key() != tc_pin_a.link_key()
+        assert tc_pin_a.compile_holds()
+        assert !tc_pin_a.holds()
+        std.sys.Fs.write(tc_clang_file, std.bytes.of_str("$tc_clang_b\n"))?
+        let tc_pin_clang_b = dev_arm64_capture_toolchain_in(tc_probe, dev_arm64_capture_env())?
+        assert tc_pin_clang_b.compile_key() != tc_pin_ld_b.compile_key()
+        assert !tc_pin_ld_b.compile_holds()
+        for bad_ld in [fake_shim_ld, tc_ld_wrap, tc_ld_zero, "relative/ld", "$xcrun_dir/missing"] {
+            std.sys.Fs.write(tc_ld_file, std.bytes.of_str("$bad_ld\n"))?
+            assert (try dev_arm64_capture_toolchain_in(
+                tc_probe, dev_arm64_capture_env(),
+            )) is .Err(.Io)
+        }
+        std.sys.Fs.write(tc_ld_file, std.bytes.of_str("$tc_ld_a\n"))?
+        std.sys.Fs.write(tc_clang_file, std.bytes.of_str("$fake_shim_clang\n"))?
+        assert (try dev_arm64_capture_toolchain_in(
+            tc_probe, dev_arm64_capture_env(),
+        )) is .Err(.Io)
+        std.sys.Fs.remove(tc_clang_file)?
+        assert (try dev_arm64_capture_toolchain_in(
+            tc_probe, dev_arm64_capture_env(),
+        )) is .Err(.Io)
+        blood.drive_core.host_unsetenv("TOOLCHAINS")
+
+        // xcode_select_link retargeting, absence (falling back to default_roots), and MacOSX.sdk
+        // symlink retargeting.
+        let selected_a = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        toolchain_test_relink(dev_b, select_link)?
+        let selected_b = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        let selected_absent = toolchain_test_capture_live(
+            cache_dir, clang, "v1", "$root/absent_select_link", defaults, .Disabled,
+        )?
+        toolchain_test_assert_distinct([
+            selected_a.compile_key(), selected_b.compile_key(), selected_absent.compile_key(),
+        ])
+
+        toolchain_test_relink(dev_a, select_link)?
+        std.sys.Fs.make_dir_all("$dev_a/SDKs/MacOSX15.5.sdk")?
+        toolchain_test_relink("MacOSX15.5.sdk", "$dev_a/SDKs/MacOSX.sdk")?
+        let selected_a_new_sdk = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        assert selected_a_new_sdk.compile_key() != selected_a.compile_key()
+
+        // Dangling xcode_select_link fails closed unless an explicit DEVELOPER_DIR overrides it.
+        toolchain_test_relink("$root/does-not-exist", select_link)?
+        let dangling_select = try toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )
+        assert dangling_select is .Err(.Io)
+        blood.drive_core.host_setenv("DEVELOPER_DIR", dev_a)
+        let dev_dir_a = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        toolchain_test_relink(dev_a, select_link)?
+
+        // DEVELOPER_DIR unset vs empty vs dev_a vs dev_b, symlink retarget, and in-place ld update.
+        blood.drive_core.host_unsetenv("DEVELOPER_DIR")
+        let dev_dir_unset = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        blood.drive_core.host_setenv("DEVELOPER_DIR", "")
+        let dev_dir_empty = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        blood.drive_core.host_setenv("DEVELOPER_DIR", dev_b)
+        let dev_dir_b = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        toolchain_test_assert_distinct([
+            dev_dir_unset.compile_key(), dev_dir_empty.compile_key(),
+            dev_dir_a.compile_key(), dev_dir_b.compile_key(),
+        ])
+        assert dev_dir_a.link_key() != dev_dir_b.link_key()
+
+        let dev_link = "$root/dev_link"
+        std.os.symlink(dev_a, dev_link)?
+        blood.drive_core.host_setenv("DEVELOPER_DIR", dev_link)
+        let dev_link_a = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        toolchain_test_relink(dev_b, dev_link)?
+        let dev_link_b = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        assert dev_link_a.compile_key() != dev_link_b.compile_key()
+
+        blood.drive_core.host_setenv("DEVELOPER_DIR", dev_a)
+        toolchain_test_write_mode(
+            "$dev_a/usr/bin/ld", "#!/bin/sh\n# dev-a-ld-v2-updated\n", 0o755,
+        )?
+        let dev_dir_a_updated = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        assert dev_dir_a_updated.compile_key() == dev_dir_a.compile_key()
+        assert dev_dir_a_updated.link_key() != dev_dir_a.link_key()
+        blood.drive_core.host_unsetenv("DEVELOPER_DIR")
+
+        // SDKROOT unset vs empty vs path A vs path B, symlink retarget, and bare name via xcrun.
+        let sdk_a = "$root/sdk_a"
+        let sdk_b = "$root/sdk_b"
+        let sdk_link = "$root/sdk_link"
+        std.sys.Fs.make_dir_all(sdk_a)?
+        std.sys.Fs.make_dir_all(sdk_b)?
+        let sdkroot_unset = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        blood.drive_core.host_setenv("SDKROOT", "")
+        let sdkroot_empty = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        blood.drive_core.host_setenv("SDKROOT", sdk_a)
+        let sdkroot_a = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        blood.drive_core.host_setenv("SDKROOT", sdk_b)
+        let sdkroot_b = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        toolchain_test_assert_distinct([
+            sdkroot_unset.compile_key(), sdkroot_empty.compile_key(),
+            sdkroot_a.compile_key(), sdkroot_b.compile_key(),
+        ])
+
+        std.os.symlink(sdk_a, sdk_link)?
+        blood.drive_core.host_setenv("SDKROOT", sdk_link)
+        let sdk_link_a = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        toolchain_test_relink(sdk_b, sdk_link)?
+        let sdk_link_b = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        assert sdk_link_a.compile_key() != sdk_link_b.compile_key()
+        assert !sdk_link_a.compile_holds()
+
+        blood.drive_core.host_setenv("SDKROOT", "macosx")
+        let bare_sdk_a = toolchain_test_capture_live(
+            cache_dir, alias_cc, "v1", select_link, defaults, .Fixed { path: sdk_a },
+        )?
+        let bare_sdk_b = toolchain_test_capture_live(
+            cache_dir, alias_cc, "v1", select_link, defaults, .Fixed { path: sdk_b },
+        )?
+        assert bare_sdk_a.compile_key() != bare_sdk_b.compile_key()
+    }
+}
+
+test "dev_arm64 toolchain pin tracks POSIX prefix ld selection, non-UTF-8, and fails closed" {
+    if std.os.target() is .Wasm | .Windows { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let saved = toolchain_test_save_env(toolchain_test_env_names())
+        defer toolchain_test_restore_env(saved)
+        let root = toolchain_test_temp_dir("blood-pub-pfx")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        toolchain_test_isolate_env(root)?
+
+        let cache_dir = "$root/tc-cache"
+        let bin_dir = "$root/bin"
+        std.sys.Fs.make_dir_all(bin_dir)?
+        let clang = "$bin_dir/clang"
+        toolchain_test_write_mode(clang, "#!/bin/sh\n# clang\n", 0o755)?
+        toolchain_test_write_mode("$bin_dir/ld", "#!/bin/sh\n# ld\n", 0o755)?
+        let dev_ok = "$root/dev_ok"
+        toolchain_test_make_dev_dir(dev_ok, "#!/bin/sh\n# dev-ld\n", "MacOSX15.2.sdk")?
+        let select_link = "$root/xcode_select_link"
+        std.os.symlink(dev_ok, select_link)?
+        let defaults: Vec<str> = []
+
+        // COMPILER_PATH: unset vs empty vs dirs, trailing colon, non-exec -> exec -> updated ld.
+        let compiler_dir_a = "$root/compiler_a"
+        let compiler_dir_b = "$root/compiler_b"
+        std.sys.Fs.make_dir_all(compiler_dir_a)?
+        std.sys.Fs.make_dir_all(compiler_dir_b)?
+        let compiler_path_unset = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        blood.drive_core.host_setenv("COMPILER_PATH", "")
+        let compiler_path_empty = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        blood.drive_core.host_setenv("COMPILER_PATH", compiler_dir_a)
+        let compiler_path_a = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        blood.drive_core.host_setenv("COMPILER_PATH", compiler_dir_b)
+        let compiler_path_b = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        toolchain_test_assert_distinct([
+            compiler_path_unset.compile_key(), compiler_path_empty.compile_key(),
+            compiler_path_a.compile_key(), compiler_path_b.compile_key(),
+        ])
+
+        blood.drive_core.host_setenv("COMPILER_PATH", "$compiler_dir_a:")
+        let compiler_path_trailing = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        assert compiler_path_trailing.link_key() == compiler_path_a.link_key()
+
+        blood.drive_core.host_setenv("COMPILER_PATH", compiler_dir_a)
+        toolchain_test_write_mode("$compiler_dir_a/ld", "#!/bin/sh\n# cp-ld-v1\n", 0o644)?
+        let compiler_path_noexec = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        assert compiler_path_noexec.compile_key() == compiler_path_a.compile_key()
+        assert compiler_path_noexec.link_key() == compiler_path_a.link_key()
+        toolchain_test_write_mode("$compiler_dir_a/ld", "#!/bin/sh\n# cp-ld-v1\n", 0o755)?
+        let compiler_path_v1 = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        toolchain_test_write_mode(
+            "$compiler_dir_a/ld", "#!/bin/sh\n# cp-ld-v2-updated\n", 0o755,
+        )?
+        let compiler_path_v2 = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        assert compiler_path_v1.compile_key() == compiler_path_a.compile_key()
+        assert compiler_path_v2.compile_key() == compiler_path_a.compile_key()
+        toolchain_test_assert_distinct([
+            compiler_path_a.link_key(), compiler_path_v1.link_key(), compiler_path_v2.link_key(),
+        ])
+
+        // Prefix ld canonicalization: retargeting a symlink between byte-identical wrappers in
+        // distinct directories, switching cwd for a relative COMPILER_PATH, or resolving a
+        // non-UTF-8 symlink target (Linux) must move the link key or fail closed.
+        let wrap_a = "$root/wrap_a"
+        let wrap_b = "$root/wrap_b"
+        let sym_cp = "$root/sym_cp"
+        std.sys.Fs.make_dir_all(wrap_a)?
+        std.sys.Fs.make_dir_all(wrap_b)?
+        std.sys.Fs.make_dir_all(sym_cp)?
+        let wrap_body = "#!/bin/sh\n# identical-relocatable-wrapper\n"
+        toolchain_test_write_mode("$wrap_a/ld", wrap_body, 0o755)?
+        toolchain_test_write_mode("$wrap_b/ld", wrap_body, 0o755)?
+        std.os.symlink("$wrap_a/ld", "$sym_cp/ld")?
+        blood.drive_core.host_setenv("COMPILER_PATH", sym_cp)
+        let sym_pin_a = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        toolchain_test_relink("$wrap_b/ld", "$sym_cp/ld")?
+        let sym_pin_b = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        assert sym_pin_a.link_key() != sym_pin_b.link_key()
+        assert !sym_pin_a.holds()
+        blood.drive_core.host_unsetenv("COMPILER_PATH")
+        blood.drive_core.host_setenv("GCC_EXEC_PREFIX", "$sym_cp/")
+        let gcc_sym_b = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        toolchain_test_relink("$wrap_a/ld", "$sym_cp/ld")?
+        let gcc_sym_a = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        assert gcc_sym_a.link_key() != gcc_sym_b.link_key()
+        assert !gcc_sym_b.holds()
+        blood.drive_core.host_unsetenv("GCC_EXEC_PREFIX")
+
+        let repo_a = "$root/repo_a"
+        let repo_b = "$root/repo_b"
+        std.sys.Fs.make_dir_all("$repo_a/rel_cp")?
+        std.sys.Fs.make_dir_all("$repo_b/rel_cp")?
+        toolchain_test_write_mode("$repo_a/rel_cp/ld", wrap_body, 0o755)?
+        toolchain_test_write_mode("$repo_b/rel_cp/ld", wrap_body, 0o755)?
+        let rel_probe = toolchain_test_probe(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )
+        {
+            let saved_cwd = provide { std.sys.FsSys } { std.sys.cwd()? }
+            defer {
+                let _ = try { provide { DiPosixCwd } { DiPosixCwd.chdir(saved_cwd)? } }
+                blood.drive_core.host_unsetenv("COMPILER_PATH")
+            }
+            blood.drive_core.host_setenv("COMPILER_PATH", "rel_cp")
+            provide { DiPosixCwd } { let _ = DiPosixCwd.chdir(repo_a)? }
+            let rel_pin_a = dev_arm64_capture_toolchain_in(rel_probe, dev_arm64_capture_env())?
+            provide { DiPosixCwd } { let _ = DiPosixCwd.chdir(repo_b)? }
+            let rel_pin_b = dev_arm64_capture_toolchain_in(rel_probe, dev_arm64_capture_env())?
+            assert rel_pin_a.link_key() != rel_pin_b.link_key()
+        }
+
+        if std.os.target() is .Linux {
+            let bad_utf8_dir = "$root/bad_utf8_cp"
+            std.sys.Fs.make_dir_all(bad_utf8_dir)?
+            let q_bad_dir = std.os.shell_quote(bad_utf8_dir)
+            let mk_cmd = std.sys.command("/bin/sh")
+            std.sys.arg(mut mk_cmd, "-c")
+            let mk_body = "d=$q_bad_dir; p=$$(printf '%s/ld\\377' \"$$d\"); "
+            mk_body.push("printf '#!/bin/sh\\n' > \"$$p\" && /bin/chmod 755 \"$$p\" ")
+            mk_body.push("&& /bin/ln -sfn \"$$p\" \"$$d/ld\"")
+            std.sys.arg(mut mk_cmd, mk_body)
+            let mk_out = std.sys.Process.run_status(mk_cmd)?
+            assert blood.drive_core.exit_code(mk_out.status) == 0
+            blood.drive_core.host_setenv("COMPILER_PATH", bad_utf8_dir)
+            assert (try toolchain_test_capture_live(
+                cache_dir, clang, "v1", select_link, defaults, .Disabled,
+            )) is .Err(.Io)
+            blood.drive_core.host_unsetenv("COMPILER_PATH")
+        }
+
+        // File prefix vs directory: creating an empty `cross-` dir flips selection while
+        // `cross-ld` stays unchanged and `cross-/ld` stays absent.
+        let prefix_dir = "$root/prefix"
+        std.sys.Fs.make_dir_all(prefix_dir)?
+        blood.drive_core.host_setenv("COMPILER_PATH", "$prefix_dir/cross-")
+        toolchain_test_write_mode("$prefix_dir/cross-ld", "#!/bin/sh\n# pfx-v1\n", 0o755)?
+        let file_prefix_v1 = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        toolchain_test_write_mode(
+            "$prefix_dir/cross-ld", "#!/bin/sh\n# pfx-v2-updated\n", 0o755,
+        )?
+        let file_prefix_v2 = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        assert file_prefix_v1.compile_key() == file_prefix_v2.compile_key()
+        assert file_prefix_v1.link_key() != file_prefix_v2.link_key()
+        std.sys.Fs.make_dir_all("$prefix_dir/cross-")?
+        let empty_dir_prefix = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        assert empty_dir_prefix.compile_key() == file_prefix_v2.compile_key()
+        assert empty_dir_prefix.link_key() != file_prefix_v2.link_key()
+
+        // Literal POSIX backslash inside a COMPILER_PATH directory is preserved (joined with `/`).
+        let backslash_dir = "$root/dir\\with\\slash"
+        std.sys.Fs.make_dir_all(backslash_dir)?
+        blood.drive_core.host_setenv("COMPILER_PATH", backslash_dir)
+        let backslash_absent = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        toolchain_test_write_mode("$backslash_dir/ld", "#!/bin/sh\n# bs-ld-v1\n", 0o755)?
+        let backslash_present = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        assert backslash_present.link_key() != backslash_absent.link_key()
+
+        // Opaque COMPILER_PATH (empty cwd segments), dangling prefix symlink, and empty/dangling ld
+        // all fail closed.
+        for opaque in [
+            ":", ":$compiler_dir_a", "$compiler_dir_a::", "$compiler_dir_a::$compiler_dir_b",
+        ] {
+            blood.drive_core.host_setenv("COMPILER_PATH", opaque)
+            let opaque_res = try toolchain_test_capture_live(
+                cache_dir, clang, "v1", select_link, defaults, .Disabled,
+            )
+            assert opaque_res is .Err(.Io)
+        }
+        assert dev_arm64_prefix_is_dir("/")?
+        let dangling_prefix = "$root/dangling-prefix"
+        std.os.symlink("$root/missing-prefix-target", dangling_prefix)?
+        for name in ["COMPILER_PATH", "GCC_EXEC_PREFIX"] {
+            blood.drive_core.host_setenv(name, dangling_prefix)
+            assert (try toolchain_test_capture_live(
+                cache_dir, clang, "v1", select_link, defaults, .Disabled,
+            )) is .Err(.Io)
+            blood.drive_core.host_setenv(name, "$dangling_prefix/")
+            assert (try toolchain_test_capture_live(
+                cache_dir, clang, "v1", select_link, defaults, .Disabled,
+            )) is .Err(.Io)
+            blood.drive_core.host_unsetenv(name)
+        }
+
+        let compiler_bad = "$root/compiler_bad"
+        std.sys.Fs.make_dir_all(compiler_bad)?
+        toolchain_test_write_mode("$compiler_bad/ld", "", 0o755)?
+        blood.drive_core.host_setenv("COMPILER_PATH", compiler_bad)
+        let zero_ld_res = try toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )
+        assert zero_ld_res is .Err(.Io)
+        toolchain_test_relink("$root/missing-ld", "$compiler_bad/ld")?
+        let dangling_ld_res = try toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )
+        assert dangling_ld_res is .Err(.Io)
+        blood.drive_core.host_unsetenv("COMPILER_PATH")
+
+        // GCC_EXEC_PREFIX: unset vs empty vs prefixes, in-place ld update, and dir-vs-prefix flip.
+        let gcc_dir_a = "$root/gcc_a"
+        let gcc_dir_b = "$root/gcc_b"
+        std.sys.Fs.make_dir_all(gcc_dir_a)?
+        std.sys.Fs.make_dir_all(gcc_dir_b)?
+        let gcc_unset = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        blood.drive_core.host_setenv("GCC_EXEC_PREFIX", "")
+        let gcc_empty = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        blood.drive_core.host_setenv("GCC_EXEC_PREFIX", "$gcc_dir_a/")
+        toolchain_test_write_mode("$gcc_dir_a/ld", "#!/bin/sh\n# gcc-v1\n", 0o755)?
+        let gcc_a_v1 = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        toolchain_test_write_mode("$gcc_dir_a/ld", "#!/bin/sh\n# gcc-v2-updated\n", 0o755)?
+        let gcc_a_v2 = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        blood.drive_core.host_setenv("GCC_EXEC_PREFIX", "$gcc_dir_b/")
+        let gcc_b = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        assert gcc_a_v2.compile_key() == gcc_a_v1.compile_key()
+        assert gcc_a_v1.link_key() != gcc_a_v2.link_key()
+        toolchain_test_assert_distinct([
+            gcc_unset.compile_key(), gcc_empty.compile_key(),
+            gcc_a_v1.compile_key(), gcc_b.compile_key(),
+        ])
+
+        blood.drive_core.host_setenv("GCC_EXEC_PREFIX", "$prefix_dir/gcross-")
+        toolchain_test_write_mode("$prefix_dir/gcross-ld", "#!/bin/sh\n# gpfx-v1\n", 0o755)?
+        let gcc_file_prefix = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        std.sys.Fs.make_dir_all("$prefix_dir/gcross-")?
+        let gcc_dir_prefix = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        assert gcc_dir_prefix.link_key() != gcc_file_prefix.link_key()
+        blood.drive_core.host_unsetenv("GCC_EXEC_PREFIX")
+
+        // Non-UTF-8 raw bytes: opaque vars stay distinct; path-probed vars fail closed.
+        let clean_pin = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        let raw_probe = toolchain_test_probe(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )
+        let lib_raw_one = dev_arm64_capture_toolchain_in(
+            raw_probe, toolchain_test_single_env("LIBRARY_PATH", .Some([0xff, 0x80])),
+        )?
+        let lib_raw_two = dev_arm64_capture_toolchain_in(
+            raw_probe, toolchain_test_single_env("LIBRARY_PATH", .Some([0xff, 0x81])),
+        )?
+        assert lib_raw_one.compile_key() == clean_pin.compile_key()
+        assert lib_raw_two.compile_key() == clean_pin.compile_key()
+        toolchain_test_assert_distinct([
+            clean_pin.link_key(), lib_raw_one.link_key(), lib_raw_two.link_key(),
+        ])
+
+        let raw_cfg_pin = dev_arm64_capture_toolchain_in(
+            raw_probe, toolchain_test_single_env("CLANG_NO_DEFAULT_CONFIG", .Some([0xff, 0x80])),
+        )?
+        assert raw_cfg_pin.compile_key() != clean_pin.compile_key()
+        for name in ["SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "COMPILER_PATH", "GCC_EXEC_PREFIX"] {
+            let bad_raw_res = try dev_arm64_capture_toolchain_in(
+                raw_probe, toolchain_test_single_env(name, .Some([0xff, 0x80])),
+            )
+            assert bad_raw_res is .Err(.Io)
+        }
+
+        // Empty toolchain, missing/non-exec driver, invalid SDKROOT, and bad DEVELOPER_DIR.
+        let blank_toolchain = try toolchain_test_capture_live(
+            cache_dir, clang, "", select_link, defaults, .Disabled,
+        )
+        assert blank_toolchain is .Err(.InvalidIr)
+        let missing_driver = try toolchain_test_capture_live(
+            cache_dir, "$root/no-such-clang", "v1", select_link, defaults, .Disabled,
+        )
+        assert missing_driver is .Err(.Io)
+        let noexec_clang = "$root/noexec-clang"
+        toolchain_test_write_mode(noexec_clang, "#!/bin/sh\n", 0o644)?
+        let noexec_driver = try toolchain_test_capture_live(
+            cache_dir, noexec_clang, "v1", select_link, defaults, .Disabled,
+        )
+        assert noexec_driver is .Err(.Io)
+
+        let plain_file = "$root/plain-file"
+        toolchain_test_write_mode(plain_file, "not a dir\n", 0o644)?
+        let dangling_sdk = "$root/dangling-sdk"
+        std.os.symlink("$root/missing-sdk", dangling_sdk)?
+        for bad_sdk in [
+            "/", "$root/missing-sdk", dangling_sdk, plain_file.clone(), "no_such_blood_sdk",
+        ] {
+            blood.drive_core.host_setenv("SDKROOT", bad_sdk)
+            let bad_sdk_res = try toolchain_test_capture_live(
+                cache_dir, clang, "v1", select_link, defaults, .Disabled,
+            )
+            assert bad_sdk_res is .Err(.Io)
+        }
+        for bad_sdk in ["   ", " $dev_ok/SDKs/MacOSX.sdk"] {
+            blood.drive_core.host_setenv("SDKROOT", bad_sdk)
+            let bad_sdk_res = try toolchain_test_capture_live(
+                cache_dir, clang, "v1", select_link, defaults, .Disabled,
+            )
+            let .Err(.Io(msg)) = bad_sdk_res else {
+                std.test.fail_msg("expected SDKROOT spelling Io error for '$bad_sdk'")
+                return
+            }
+            assert msg == "unsupported SDKROOT spelling"
+        }
+        blood.drive_core.host_unsetenv("SDKROOT")
+
+        let dev_no_ld = "$root/dev_no_ld"
+        let dev_zero_ld = "$root/dev_zero_ld"
+        let dev_dangling_ld = "$root/dev_dangling_ld"
+        let dev_wrapper_only = "$root/Xcode.app/Contents/Developer"
+        std.sys.Fs.make_dir_all("$dev_no_ld/usr/bin")?
+        std.sys.Fs.make_dir_all("$dev_no_ld/SDKs/MacOSX.sdk")?
+        std.sys.Fs.make_dir_all("$dev_zero_ld/usr/bin")?
+        std.sys.Fs.make_dir_all("$dev_zero_ld/SDKs/MacOSX.sdk")?
+        toolchain_test_write_mode("$dev_zero_ld/usr/bin/ld", "", 0o755)?
+        std.sys.Fs.make_dir_all("$dev_dangling_ld/usr/bin")?
+        std.sys.Fs.make_dir_all("$dev_dangling_ld/SDKs/MacOSX.sdk")?
+        std.os.symlink("$root/missing-ld", "$dev_dangling_ld/usr/bin/ld")?
+        std.sys.Fs.make_dir_all("$dev_wrapper_only/usr/bin")?
+        std.sys.Fs.make_dir_all("$dev_wrapper_only/SDKs/MacOSX.sdk")?
+        toolchain_test_write_mode("$dev_wrapper_only/usr/bin/ld", "#!/bin/sh\n# wrap\n", 0o755)?
+        for bad_dev in [
+            "$root/missing-dev", plain_file,
+            dev_no_ld, dev_zero_ld, dev_dangling_ld, dev_wrapper_only,
+        ] {
+            blood.drive_core.host_setenv("DEVELOPER_DIR", bad_dev)
+            let bad_dev_res = try toolchain_test_capture_live(
+                cache_dir, clang, "v1", select_link, defaults, .Disabled,
+            )
+            assert bad_dev_res is .Err(.Io)
+        }
+        let dev_sub = "$dev_ok/sub"
+        let dev_backslash = "$dev_ok\\sub"
+        toolchain_test_make_dev_dir(dev_sub, "#!/bin/sh\n# dev-sub-ld\n", "MacOSX15.2.sdk")?
+        toolchain_test_make_dev_dir(dev_backslash, "#!/bin/sh\n# dev-bs-ld\n", "MacOSX15.2.sdk")?
+        blood.drive_core.host_setenv("DEVELOPER_DIR", dev_sub)
+        let _ = toolchain_test_capture_live(
+            cache_dir, clang, "v1", select_link, defaults, .Disabled,
+        )?
+        for bad_dev in [" $dev_ok", dev_backslash] {
+            blood.drive_core.host_setenv("DEVELOPER_DIR", bad_dev)
+            let bad_dev_res = try toolchain_test_capture_live(
+                cache_dir, clang, "v1", select_link, defaults, .Disabled,
+            )
+            let .Err(.Io(msg)) = bad_dev_res else {
+                std.test.fail_msg("expected DEVELOPER_DIR spelling Io error for '$bad_dev'")
+                return
+            }
+            assert msg == "unsupported DEVELOPER_DIR spelling"
+        }
+        blood.drive_core.host_unsetenv("DEVELOPER_DIR")
+
+        if (try blood.dev.checked_worker_uid()).ok() is .Some(uid) && uid != 0 {
+            let dev_unreadable = "$root/dev_unreadable"
+            std.sys.Fs.make_dir_all("$dev_unreadable/usr/bin")?
+            std.sys.Fs.make_dir_all("$dev_unreadable/SDKs/MacOSX.sdk")?
+            toolchain_test_write_mode(
+                "$dev_unreadable/usr/bin/ld", "#!/bin/sh\n# secret\n", 0o111,
+            )?
+            blood.drive_core.host_setenv("DEVELOPER_DIR", dev_unreadable)
+            let unreadable_dev_res = try toolchain_test_capture_live(
+                cache_dir, clang, "v1", select_link, defaults, .Disabled,
+            )
+            assert unreadable_dev_res is .Err(.Io)
+            blood.drive_core.host_unsetenv("DEVELOPER_DIR")
+
+            let compiler_unreadable = "$root/compiler_unreadable"
+            std.sys.Fs.make_dir_all(compiler_unreadable)?
+            toolchain_test_write_mode(
+                "$compiler_unreadable/ld", "#!/bin/sh\n# secret\n", 0o111,
+            )?
+            blood.drive_core.host_setenv("COMPILER_PATH", compiler_unreadable)
+            let unreadable_cp_res = try toolchain_test_capture_live(
+                cache_dir, clang, "v1", select_link, defaults, .Disabled,
+            )
+            assert unreadable_cp_res is .Err(.Io)
+            blood.drive_core.host_unsetenv("COMPILER_PATH")
+
+            let locked_parent = "$root/locked_parent"
+            std.sys.Fs.make_dir_all("$locked_parent/sub")?
+            let locked_fd = std.os.open(locked_parent, std.os.O_RDONLY, 0)?
+            defer {
+                let _ = (try std.os.fchmod(locked_fd.borrow().raw_fd(), 0o700)).ok()
+                std.os.close_quiet(move locked_fd)
+            }
+            std.os.fchmod(locked_fd.borrow().raw_fd(), 0o000)?
+            let probe_stat = std.sys.zero_stat()
+            if std.os.lstat_code("$locked_parent/sub", mut probe_stat) == std.os.EACCES {
+                blood.drive_core.host_setenv("COMPILER_PATH", "$locked_parent/sub")
+                let denied_res = try toolchain_test_capture_live(
+                    cache_dir, clang, "v1", select_link, defaults, .Disabled,
+                )
+                assert denied_res is .Err(.Io)
+                blood.drive_core.host_unsetenv("COMPILER_PATH")
+            }
+        }
+    }
+}
+
+test "provision revalidates DevToolchainPin before build, object publish, and dylib publish" {
+    if std.os.target() is .Wasm | .Windows { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let saved = toolchain_test_save_env(toolchain_test_env_names())
+        defer toolchain_test_restore_env(saved)
+        let root = toolchain_test_temp_dir("blood-pub-reval")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        toolchain_test_isolate_env(root)?
+
+        let tc_cache = "$root/tc-cache"
+        let dev_dir = "$root/dev"
+        toolchain_test_make_dev_dir(dev_dir, "#!/bin/sh\n# dev-ld-v1\n", "MacOSX15.2.sdk")?
+        let select_link = "$root/xcode_select_link"
+        std.os.symlink(dev_dir, select_link)?
+        blood.drive_core.host_setenv("DEVELOPER_DIR", dev_dir)
+        let defaults: Vec<str> = []
+        let target = "aarch64-apple-darwin"
+
+        // 1. Replacement between capture and entering the locked build fails before staging.
+        let pre_bin = "$root/pre-bin"
+        std.sys.Fs.make_dir_all(pre_bin)?
+        let pre_clang = "$pre_bin/clang"
+        let pre_ld = "$pre_bin/ld"
+        let pre_marker = "$root/pre-invoked"
+        let q_pre_marker = std.os.shell_quote(pre_marker)
+        toolchain_test_write_mode(pre_clang, "#!/bin/sh\n: > $q_pre_marker\nexit 0\n", 0o755)?
+        toolchain_test_write_mode(pre_ld, "#!/bin/sh\n# pre-ld-v1\n", 0o755)?
+        let pre_pin = toolchain_test_capture_live(
+            tc_cache, pre_clang, "v1", select_link, defaults, .Disabled,
+        )?
+        let pre_cache = "$root/pre-cache"
+        let other_clang = "$pre_bin/other-clang"
+        assert pre_pin.matches_clang(pre_clang)
+        assert !pre_pin.matches_clang(other_clang)
+        assert (try blood.dev_arm64.provision(
+            pre_cache, toolchain_test_runtime_source(target), other_clang, pre_pin, 1,
+        )) is .Err(.InvalidIr)
+        assert !std.sys.Fs.exists(pre_cache)?
+        toolchain_test_write_mode(pre_ld, "#!/bin/sh\n# pre-ld-v2-replaced\n", 0o755)?
+        let pre_err = try {
+            let _ = blood.dev_arm64.provision(
+                pre_cache, toolchain_test_runtime_source(target), pre_clang, pre_pin, 1,
+            )?
+            ""
+        } catch {
+            blood.dev.BackendFault.Io(msg) => msg
+            err => fail err
+        }
+        assert pre_err.contains("provider toolchain changed before provider build")
+        assert !std.sys.Fs.exists(pre_marker)?
+        for entry in std.sys.Fs.list(pre_cache)? {
+            assert entry.name.ends_with(".lock")
+        }
+
+        // 2. Driver replacement during module compile discards staged files and publishes no .o.
+        let compile_bin = "$root/compile-bin"
+        std.sys.Fs.make_dir_all(compile_bin)?
+        let compile_clang = "$compile_bin/clang"
+        let compile_clang_next = "$root/compile-clang-v2"
+        let compile_marker = "$root/compile-swapped"
+        let compile_script = "#!/bin/sh\nout=\"\"; prev=\"\"\n"
+        compile_script.push("for a in \"$$@\"; do\n")
+        compile_script.push("  if [ \"$$prev\" = \"-o\" ]; then out=\"$$a\"; fi\n")
+        compile_script.push("  prev=\"$$a\"\ndone\nprintf 'obj' > \"$$out\"\n")
+        let q_compile_marker = std.os.shell_quote(compile_marker)
+        let q_compile_next = std.os.shell_quote(compile_clang_next)
+        let q_compile_clang = std.os.shell_quote(compile_clang)
+        compile_script.push("if [ ! -e $q_compile_marker ]; then\n  : > $q_compile_marker\n")
+        compile_script.push("  /bin/mv -f $q_compile_next $q_compile_clang\nfi\nexit 0\n")
+        toolchain_test_write_mode(compile_clang, compile_script, 0o755)?
+        toolchain_test_write_mode(
+            compile_clang_next, "#!/bin/sh\n# replaced-driver-v2-longer-content\nexit 0\n", 0o755,
+        )?
+        toolchain_test_write_mode("$compile_bin/ld", "#!/bin/sh\n# ld-v1\n", 0o755)?
+        let compile_pin = toolchain_test_capture_live(
+            tc_cache, compile_clang, "v1", select_link, defaults, .Disabled,
+        )?
+        let compile_cache = "$root/compile-cache"
+        let compile_err = try {
+            let _ = blood.dev_arm64.provision(
+                compile_cache, toolchain_test_runtime_source(target),
+                compile_clang, compile_pin, 1,
+            )?
+            ""
+        } catch {
+            blood.dev.BackendFault.Io(msg) => msg
+            err => fail err
+        }
+        assert compile_err.contains("provider compile toolchain changed during module compile")
+        assert std.sys.Fs.exists(compile_marker)?
+        assert std.sys.Fs.list("$compile_cache/objects")?.len() == 0
+        for entry in std.sys.Fs.list(compile_cache)? {
+            assert entry.name == "objects" || entry.name.ends_with(".lock")
+        }
+
+        // 3. Linker replacement during -dynamiclib keeps valid .o files and discards staged dylib.
+        let link_bin = "$root/link-bin"
+        std.sys.Fs.make_dir_all(link_bin)?
+        let link_clang = "$link_bin/clang"
+        let link_ld = "$link_bin/ld"
+        let link_ld_next = "$root/link-ld-v2"
+        let link_marker = "$root/link-swapped"
+        let link_script = "#!/bin/sh\nout=\"\"; prev=\"\"; is_link=0\n"
+        link_script.push("for a in \"$$@\"; do\n")
+        link_script.push("  if [ \"$$a\" = \"-dynamiclib\" ]; then is_link=1; fi\n")
+        link_script.push("  if [ \"$$prev\" = \"-o\" ]; then out=\"$$a\"; fi\n")
+        link_script.push("  prev=\"$$a\"\ndone\n")
+        link_script.push("printf 'artifact' > \"$$out\"\n")
+        let q_link_marker = std.os.shell_quote(link_marker)
+        let q_link_next = std.os.shell_quote(link_ld_next)
+        let q_link_ld = std.os.shell_quote(link_ld)
+        link_script.push("if [ \"$$is_link\" = \"1\" ] && [ ! -e $q_link_marker ]; then\n")
+        link_script.push("  : > $q_link_marker\n")
+        link_script.push("  /bin/mv -f $q_link_next $q_link_ld\nfi\nexit 0\n")
+        toolchain_test_write_mode(link_clang, link_script, 0o755)?
+        toolchain_test_write_mode(link_ld, "#!/bin/sh\n# link-ld-v1\n", 0o755)?
+        toolchain_test_write_mode(
+            link_ld_next, "#!/bin/sh\n# link-ld-v2-replaced-longer\n", 0o755,
+        )?
+        let link_pin = toolchain_test_capture_live(
+            tc_cache, link_clang, "v1", select_link, defaults, .Disabled,
+        )?
+        let link_cache = "$root/link-cache"
+        let link_err = try {
+            let _ = blood.dev_arm64.provision(
+                link_cache, toolchain_test_runtime_source(target), link_clang, link_pin, 1,
+            )?
+            ""
+        } catch {
+            blood.dev.BackendFault.Io(msg) => msg
+            err => fail err
+        }
+        assert link_err.contains("provider toolchain changed during provider link")
+        assert std.sys.Fs.exists(link_marker)?
+        assert std.sys.Fs.list("$link_cache/objects")?.len() > 0
+        for entry in std.sys.Fs.list(link_cache)? {
+            assert entry.name == "objects" || entry.name.ends_with(".lock")
+        }
+
+        // 4. SDKROOT symlink retarget during -dynamiclib also discards the staged provider dir.
+        let sdk_a = "$root/sdk-a"
+        let sdk_b = "$root/sdk-b"
+        let sdk_link = "$root/sdk-link"
+        std.sys.Fs.make_dir_all(sdk_a)?
+        std.sys.Fs.make_dir_all(sdk_b)?
+        std.os.symlink(sdk_a, sdk_link)?
+        blood.drive_core.host_setenv("SDKROOT", sdk_link)
+        let sdk_bin = "$root/sdk-bin"
+        std.sys.Fs.make_dir_all(sdk_bin)?
+        let sdk_clang = "$sdk_bin/clang"
+        let sdk_marker = "$root/sdk-swapped"
+        let sdk_script = "#!/bin/sh\nout=\"\"; prev=\"\"; is_link=0\n"
+        sdk_script.push("for a in \"$$@\"; do\n")
+        sdk_script.push("  if [ \"$$a\" = \"-dynamiclib\" ]; then is_link=1; fi\n")
+        sdk_script.push("  if [ \"$$prev\" = \"-o\" ]; then out=\"$$a\"; fi\n")
+        sdk_script.push("  prev=\"$$a\"\ndone\n")
+        sdk_script.push("printf 'artifact' > \"$$out\"\n")
+        let q_sdk_marker = std.os.shell_quote(sdk_marker)
+        let q_sdk_b = std.os.shell_quote(sdk_b)
+        let q_sdk_link = std.os.shell_quote(sdk_link)
+        sdk_script.push("if [ \"$$is_link\" = \"1\" ] && [ ! -e $q_sdk_marker ]; then\n")
+        sdk_script.push("  : > $q_sdk_marker\n  /bin/ln -sfn $q_sdk_b $q_sdk_link\nfi\nexit 0\n")
+        toolchain_test_write_mode(sdk_clang, sdk_script, 0o755)?
+        toolchain_test_write_mode("$sdk_bin/ld", "#!/bin/sh\n# sdk-ld-v1\n", 0o755)?
+        let sdk_pin = toolchain_test_capture_live(
+            tc_cache, sdk_clang, "v1", select_link, defaults, .Disabled,
+        )?
+        let sdk_cache = "$root/sdk-cache"
+        let sdk_err = try {
+            let _ = blood.dev_arm64.provision(
+                sdk_cache, toolchain_test_runtime_source(target), sdk_clang, sdk_pin, 1,
+            )?
+            ""
+        } catch {
+            blood.dev.BackendFault.Io(msg) => msg
+            err => fail err
+        }
+        assert sdk_err.contains("provider toolchain changed during provider link")
+        assert std.sys.Fs.exists(sdk_marker)?
+        for entry in std.sys.Fs.list(sdk_cache)? {
+            assert entry.name == "objects" || entry.name.ends_with(".lock")
+        }
+    }
+}

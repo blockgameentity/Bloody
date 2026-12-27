@@ -1,0 +1,486 @@
+/// C-locale `strptime` parsing and shared format-prefix scanning for `bjq`.
+namespace bjq;
+
+@derive(Copy)
+priv enum TimePad { Default, Space, Zero, Unpadded }
+
+@derive(Copy)
+priv struct TimeFlags {
+    priv pad: TimePad = .Default,
+    priv upper: bool = false,
+    priv change_case: bool = false,
+    priv width: u64 = 0,
+}
+
+/// strptime accepts the same prefix as strftime but ignores its formatting.
+priv fn time_flags(fmt: str, mut at: u64) -> TimeFlags {
+    let flags = TimeFlags {}
+    while at < fmt.len() {
+        match fmt.byte(at) {
+            '-' => flags.pad = .Unpadded,
+            '_' => flags.pad = .Space,
+            '0' => flags.pad = .Zero,
+            '^' => flags.upper = true,
+            '#' => flags.change_case = true,
+            _ => break,
+        }
+        at += 1
+    }
+    let start = at
+    while at < fmt.len() && std.text.is_ascii_digit(fmt.byte(at)) { at += 1 }
+    if at > start { flags.width = std.num.parse_u64(fmt[start..at]) ?? std.u64.MAX }
+    flags
+}
+
+@derive(Copy)
+priv enum WeekKind { None, Sunday, Monday }
+
+/// Accumulated broken-down fields and presence bits for one `strptime` call.
+priv struct ParsedTime {
+    priv year: i64 = 1900,
+    priv mon: i64 = 0,
+    priv mday: i64 = 0,
+    priv hour: i64 = 0,
+    priv min: i64 = 0,
+    priv sec: i64 = 0,
+    priv wday: i64 = 8,
+    priv yday: i64 = 367,
+    priv century: i64 = 0,
+    priv short_year: i64 = 0,
+    priv week: i64 = 0,
+    priv week_kind: WeekKind = .None,
+    priv has_date: bool = false,
+    priv has_century: bool = false,
+    priv has_short_year: bool = false,
+    priv has_mon: bool = false,
+    priv has_mday: bool = false,
+    priv has_wday: bool = false,
+    priv has_yday: bool = false,
+    priv hour_12: bool = false,
+    priv is_pm: bool = false,
+}
+
+priv fn skip_c_space(text: str, mut pos: u64) {
+    while pos < text.len && std.bytes.is_space(text.byte(pos)) { pos += 1 }
+}
+
+priv fn match_ascii_ci(text: str, pos: u64, lit: str) -> bool {
+    lit.len <= text.len - pos && std.bytes.eq_ignore_ascii_case(text, pos, pos + lit.len, lit)
+}
+
+/// Scans an unsigned decimal integer in `min..=max` of 1..=`max_digits` ASCII digits
+/// after optional leading C-locale whitespace. Stops early before another digit when
+/// multiplying the current value by 10 would already exceed `max`.
+priv fn scan_uint(text: str, mut pos: u64, min: i64, max: i64, max_digits: u64) -> Option<i64> {
+    skip_c_space(text, mut pos)
+    let val: i64 = 0
+    let count: u64 = 0
+    let step_limit: i64 = max / 10
+    while count < max_digits && pos < text.len {
+        if count > 0 && val > step_limit { break }
+        let b = text.byte(pos)
+        if !std.text.is_ascii_digit(b) { break }
+        val = val * 10 + (b - '0').to_i64()
+        pos += 1
+        count += 1
+    }
+    if count == 0 || val < min || val > max { return .None }
+    .Some(val)
+}
+
+/// Matches the longest ASCII case-insensitive prefix across `long_names` and `short_names`.
+priv fn scan_name(text: str, mut pos: u64, long_names: [str], short_names: [str]) -> Option<i64> {
+    let best_idx: i64 = -1
+    let best_len: u64 = 0
+    for i in 0..long_names.len {
+        let full = long_names[i]
+        if full.len > best_len && match_ascii_ci(text, pos, full) {
+            best_idx = i.to_i64()
+            best_len = full.len
+        }
+        let abbr = short_names[i]
+        if abbr.len > best_len && match_ascii_ci(text, pos, abbr) {
+            best_idx = i.to_i64()
+            best_len = abbr.len
+        }
+    }
+    if best_idx < 0 { return .None }
+    pos += best_len
+    .Some(best_idx)
+}
+
+/// Scans one or more unsigned ASCII digits (no leading whitespace or sign) as UTC
+/// seconds since 1970-01-01 and converts via `checked_civil`.
+priv fn scan_epoch(text: str, mut pos: u64) -> Option<CivilTime> {
+    let start = pos
+    let secs: i64 = 0
+    while pos < text.len {
+        let b = text.byte(pos)
+        if !std.text.is_ascii_digit(b) { break }
+        let d = (b - '0').to_i64()
+        if secs > (CIVIL_SECS_LIMIT - d) / 10 { return .None }
+        secs = secs * 10 + d
+        pos += 1
+    }
+    if pos == start { return .None }
+    checked_civil(secs)
+}
+
+/// Consumes a UTC offset: optional leading C-locale whitespace, then `Z`, or `+`/`-`
+/// followed by `HH`, `HHMM`, or `HH:MM` with `MM < 60`. A colon after `HH` is
+/// consumed only when followed by an ASCII digit.
+priv fn scan_tz_offset(text: str, mut pos: u64) -> bool {
+    skip_c_space(text, mut pos)
+    if pos >= text.len { return false }
+    let first = text.byte(pos)
+    if first == 'Z' {
+        pos += 1
+        return true
+    }
+    if first != '+' && first != '-' { return false }
+    pos += 1
+    if text.len - pos < 2 { return false }
+    if !std.text.is_ascii_digit(text.byte(pos)) || !std.text.is_ascii_digit(text.byte(pos + 1)) {
+        return false
+    }
+    pos += 2
+    if pos >= text.len { return true }
+    let next = text.byte(pos)
+    if next == ':' {
+        if pos + 1 >= text.len || !std.text.is_ascii_digit(text.byte(pos + 1)) {
+            return true
+        }
+        pos += 1
+    } else if !std.text.is_ascii_digit(next) {
+        return true
+    }
+    if text.len - pos < 2 { return false }
+    let m0 = text.byte(pos)
+    let m1 = text.byte(pos + 1)
+    if !std.text.is_ascii_digit(m0) || !std.text.is_ascii_digit(m1) { return false }
+    let mm = (m0 - '0') * 10 + (m1 - '0')
+    if mm >= 60 { return false }
+    pos += 2
+    true
+}
+
+/// POSIX C-locale `E` and `O` modifier acceptance for `strptime`.
+priv fn strptime_modifier_ok(modifier: u8, code: u8) -> bool {
+    if modifier == 'E' {
+        code is 'c' | 'C' | 'x' | 'X' | 'y' | 'Y'
+    } else {
+        code is 'b' | 'B' | 'd' | 'e' | 'h' | 'H' | 'I' | 'm' | 'M' | 'S' | 'U' | 'V' | 'w' | 'W' | 'y'
+    }
+}
+
+/// Applies one leaf (non-composite) conversion specifier at `pos`.
+priv fn scan_leaf_directive(text: str, mut pos: u64, code: u8, mut st: ParsedTime) -> bool {
+    match code {
+        '%' => {
+            if pos >= text.len || text.byte(pos) != '%' { return false }
+            pos += 1
+            true
+        },
+        'a' | 'A' => {
+            let .Some(v) = scan_name(text, mut pos, WEEKDAYS_LONG, WEEKDAYS_SHORT) else { return false }
+            st.wday = v
+            st.has_wday = true
+            true
+        },
+        'b' | 'B' | 'h' => {
+            let .Some(v) = scan_name(text, mut pos, MONTHS_LONG, MONTHS_SHORT) else { return false }
+            st.mon = v
+            st.has_mon = true
+            st.has_date = true
+            true
+        },
+        'C' => {
+            let .Some(v) = scan_uint(text, mut pos, 0, 99, 2) else { return false }
+            st.century = v
+            st.has_century = true
+            st.has_date = true
+            true
+        },
+        'd' | 'e' => {
+            let .Some(v) = scan_uint(text, mut pos, 1, 31, 2) else { return false }
+            st.mday = v
+            st.has_mday = true
+            st.has_date = true
+            true
+        },
+        'g' => scan_uint(text, mut pos, 0, 99, 2) is .Some(_),
+        'G' => {
+            let start = pos
+            while pos < text.len && std.text.is_ascii_digit(text.byte(pos)) { pos += 1 }
+            pos > start
+        },
+        'H' | 'k' => {
+            let .Some(v) = scan_uint(text, mut pos, 0, 23, 2) else { return false }
+            st.hour = v
+            st.hour_12 = false
+            true
+        },
+        'I' | 'l' => {
+            let .Some(v) = scan_uint(text, mut pos, 1, 12, 2) else { return false }
+            st.hour = if v == 12 { 0 } else { v }
+            st.hour_12 = true
+            true
+        },
+        'j' => {
+            let .Some(v) = scan_uint(text, mut pos, 1, 366, 3) else { return false }
+            st.yday = v - 1
+            st.has_yday = true
+            true
+        },
+        'm' => {
+            let .Some(v) = scan_uint(text, mut pos, 1, 12, 2) else { return false }
+            st.mon = v - 1
+            st.has_mon = true
+            st.has_date = true
+            true
+        },
+        'M' => {
+            let .Some(v) = scan_uint(text, mut pos, 0, 59, 2) else { return false }
+            st.min = v
+            true
+        },
+        'n' | 't' => {
+            skip_c_space(text, mut pos)
+            true
+        },
+        'p' => {
+            if match_ascii_ci(text, pos, "AM") {
+                st.is_pm = false
+                pos += 2
+                true
+            } else if match_ascii_ci(text, pos, "PM") {
+                st.is_pm = true
+                pos += 2
+                true
+            } else {
+                false
+            }
+        },
+        's' => {
+            let .Some(c) = scan_epoch(text, mut pos) else { return false }
+            st.year = c.y
+            st.mon = c.mo
+            st.mday = c.d
+            st.hour = c.hh
+            st.min = c.mm
+            st.sec = c.ss
+            st.wday = c.wday
+            st.yday = c.yday
+            st.week_kind = .None
+            st.hour_12 = false
+            st.has_century = false
+            st.has_short_year = false
+            // Leave explicit-field bits clear so later %j, %U, or %W can still derive
+            // month and day, and later %Y/%m/%d recomputes weekday and day-of-year.
+            st.has_mon = false
+            st.has_mday = false
+            st.has_wday = false
+            st.has_yday = false
+            st.has_date = true
+            true
+        },
+        'S' => {
+            let .Some(v) = scan_uint(text, mut pos, 0, 61, 2) else { return false }
+            st.sec = v
+            true
+        },
+        'u' => {
+            let .Some(v) = scan_uint(text, mut pos, 1, 7, 1) else { return false }
+            st.wday = v % 7
+            st.has_wday = true
+            true
+        },
+        'U' => {
+            let .Some(v) = scan_uint(text, mut pos, 0, 53, 2) else { return false }
+            st.week = v
+            st.week_kind = .Sunday
+            true
+        },
+        'V' => scan_uint(text, mut pos, 1, 53, 2) is .Some(_),
+        'w' => {
+            let .Some(v) = scan_uint(text, mut pos, 0, 6, 1) else { return false }
+            st.wday = v
+            st.has_wday = true
+            true
+        },
+        'W' => {
+            let .Some(v) = scan_uint(text, mut pos, 0, 53, 2) else { return false }
+            st.week = v
+            st.week_kind = .Monday
+            true
+        },
+        'y' => {
+            let .Some(v) = scan_uint(text, mut pos, 0, 99, 2) else { return false }
+            st.short_year = v
+            st.year = if v >= 69 { 1900 + v } else { 2000 + v }
+            st.has_short_year = true
+            st.has_date = true
+            true
+        },
+        'Y' => {
+            let .Some(v) = scan_uint(text, mut pos, 0, 9999, 4) else { return false }
+            st.year = v
+            st.has_short_year = false
+            st.has_century = false
+            st.has_date = true
+            true
+        },
+        'z' => scan_tz_offset(text, mut pos),
+        'Z' => {
+            skip_c_space(text, mut pos)
+            while pos < text.len && !std.bytes.is_space(text.byte(pos)) { pos += 1 }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Returns the flat C-locale template for a composite conversion specifier.
+priv fn composite_template(code: u8) -> Option<str> {
+    match code {
+        'c' => .Some("%a %b %e %H:%M:%S %Y"),
+        'D' | 'x' => .Some("%m/%d/%y"),
+        'F' => .Some("%Y-%m-%d"),
+        'r' => .Some("%I:%M:%S %p"),
+        'R' => .Some("%H:%M"),
+        'T' | 'X' => .Some("%H:%M:%S"),
+        _ => .None,
+    }
+}
+
+/// Scans `text` starting at `pos` against `fmt` across full byte lengths.
+/// Composite directives expand at most once (bounded depth 1) when
+/// `allow_composite` is true, sharing `st` with no heap allocation.
+priv fn scan_time_format(
+    text: str,
+    mut pos: u64,
+    fmt: str,
+    mut st: ParsedTime,
+    allow_composite: bool,
+) -> bool {
+    let fi: u64 = 0
+    while fi < fmt.len {
+        let b = fmt.byte(fi)
+        fi += 1
+        if std.bytes.is_space(b) {
+            skip_c_space(text, mut pos)
+            continue
+        }
+        if b != '%' {
+            if pos >= text.len || text.byte(pos) != b { return false }
+            pos += 1
+            continue
+        }
+        let _ = time_flags(fmt, mut fi)
+        if fi >= fmt.len { return false }
+        let code = fmt.byte(fi)
+        fi += 1
+        if code is 'E' | 'O' {
+            if fi >= fmt.len { return false }
+            let sub = fmt.byte(fi)
+            fi += 1
+            if !strptime_modifier_ok(code, sub) { return false }
+            code = sub
+        }
+        let ok = match composite_template(code) {
+            .Some(sub_fmt) => allow_composite && scan_time_format(text, mut pos, sub_fmt, mut st, false),
+            .None => scan_leaf_directive(text, mut pos, code, mut st),
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Fills missing month and day from `target` (days since 1970-01-01). When
+/// neither month nor day was explicitly parsed and `target` crosses a year
+/// boundary, updates `year` and `yday` together so the date stays consistent.
+priv fn fill_from_day(mut st: ParsedTime, target: i64, jan1: i64, set_yday: bool) {
+    let dy: i64 = 0
+    let dm: i64 = 0
+    let dd: i64 = 0
+    civil_from_days(target, mut dy, mut dm, mut dd)
+    if dy != st.year && !st.has_mon && !st.has_mday {
+        st.year = dy
+        st.yday = target - days_from_civil(dy, 1, 1)
+        st.has_yday = true
+    } else if set_yday {
+        st.yday = target - jan1
+        st.has_yday = true
+    }
+    if !st.has_mon { st.mon = dm - 1; st.has_mon = true }
+    if !st.has_mday { st.mday = dd; st.has_mday = true }
+}
+
+/// Resolves 12-hour PM, century/year, day-of-year, week-number, and weekday once
+/// after the full format has been scanned.
+priv fn resolve_time(mut st: ParsedTime) {
+    if st.hour_12 && st.is_pm {
+        st.hour += 12
+    }
+    if st.has_century {
+        let low = if st.has_short_year { st.short_year % 100 } else { 0 }
+        st.year = st.century * 100 + low
+    }
+    if st.has_date && st.has_yday && (!st.has_mon || !st.has_mday) {
+        let jan1 = days_from_civil(st.year, 1, 1)
+        fill_from_day(mut st, jan1 + st.yday, jan1, false)
+    }
+    if !(st.week_kind is .None) && st.has_wday {
+        let jan1 = days_from_civil(st.year, 1, 1)
+        let target = if st.has_yday {
+            jan1 + st.yday
+        } else {
+            let jan1_wday = std.i64.rem_floor(jan1 + 4, 7)
+            let (jan1_off, day_off) = match st.week_kind {
+                .Sunday => (jan1_wday, st.wday),
+                _ => ((jan1_wday + 6) % 7, (st.wday + 6) % 7),
+            }
+            let first_start = (7 - jan1_off) % 7
+            let yday = first_start + (st.week - 1) * 7 + day_off
+            jan1 + yday
+        }
+        if !st.has_mon || !st.has_mday {
+            fill_from_day(mut st, target, jan1, !st.has_yday)
+        } else if !st.has_yday {
+            st.yday = target - jan1
+            st.has_yday = true
+        }
+    }
+    if st.has_date && st.mon >= 0 && st.mon <= 11 {
+        let days = days_from_civil(st.year, st.mon + 1, st.mday)
+        if !st.has_wday {
+            st.wday = std.i64.rem_floor(days + 4, 7)
+        }
+        if !st.has_yday {
+            st.yday = days - days_from_civil(st.year, 1, 1)
+        }
+    }
+}
+
+/// A whitespace prefix on the unparsed tail makes the whole tail a ninth
+/// element, including that whitespace.
+priv fn parse_time(input: Value, format: Value) -> Value fails { Fault } {
+    let .Str(text) = input else { fail runtime("strptime/1 requires string inputs and arguments") }
+    let .Str(fmt) = format else { fail runtime("strptime/1 requires string inputs and arguments") }
+    let st = ParsedTime {}
+    let end: u64 = 0
+    if !scan_time_format(text, mut end, fmt, mut st, true) {
+        fail runtime("date \"${text}\" does not match format \"${fmt}\"")
+    }
+    if end < text.len && !std.bytes.is_space(text.byte(end)) {
+        fail runtime("date \"${text}\" does not match format \"${fmt}\"")
+    }
+    resolve_time(mut st)
+    let items = std.buf.new<Value>()
+    let fields: [i64; 8] = [st.year, st.mon, st.mday, st.hour, st.min, st.sec, st.wday, st.yday]
+    for n in fields {
+        items.push(number_of(n.to_f64()))
+    }
+    if end < text.len { items.push(.Str(text[end..text.len].clone())) }
+    list_of(move items)
+}

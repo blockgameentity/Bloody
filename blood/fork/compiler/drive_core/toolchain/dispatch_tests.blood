@@ -1,0 +1,965 @@
+/// Unit tests for `toolchain: "X.Y.Z"` parsing, root-only validation, and pre-load dispatch.
+namespace blood.drive_core;
+
+priv fn tc_test_write(path: str, text: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+    }
+}
+
+priv fn tc_test_rm_rf(path: str) needs { std.os.Libc } {
+    let _ = provide { std.sys.SystemFs } { (try std.sys.Fs.remove_tree(path)).ok() }
+}
+
+priv fn tc_test_chmod(path: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        let res = provide { std.sys.SystemProcess } {
+            std.sys.Process.run_status(std.sys.argv_command(["chmod", "+x", path.clone()]))?
+        }
+        assert exit_code(res.status) == 0u32
+    }
+}
+
+priv fn tc_test_make_complete(tc_root: str, ver: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    let bin = toolchain_bin_path(tc_root, ver)
+    let version_dir = "$tc_root/toolchains/v$ver"
+    let store_dir = if std.os.target() is .Windows {
+        "$version_dir/share/blood/std-store"
+    } else {
+        "$version_dir/std-store"
+    }
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all(path_parent_dir(bin))?
+        std.sys.Fs.make_dir_all(store_dir)?
+    }
+    tc_test_write(bin, "#!/bin/sh\nexit 0\n")?
+    tc_test_chmod(bin)?
+    tc_test_write("$store_dir/sysroot.k2", "k2\n")?
+}
+
+/// Normalize a non-verbatim temp root to the host's directory separator for path assertions.
+priv fn toolchain_test_host_root(raw: str) -> str {
+    if std.os.target() is .Windows && !raw.starts_with("\\\\?\\") {
+        raw.replace("/", "\\")
+    } else {
+        raw.clone()
+    }
+}
+
+/// Assert `message` tells the user to install `ver` with the host's supported command.
+priv fn toolchain_assert_missing_hint(message: str, ver: str) {
+    if std.os.target() is .Windows {
+        assert message.contains("tools/install/install.ps1 -InstallRoot")
+        assert message.contains(ver)
+        assert !message.contains("blood toolchain install")
+    } else {
+        assert message.contains("blood toolchain install $ver")
+    }
+}
+
+test "toolchain version validation accepts strict X.Y.Z and rejects malformed pins" {
+    for ok in ["0.0.1", "0.0.16", "1.2.3", "10.20.300", "0.10.0"] {
+        assert pkg_toolchain_version_ok(ok)
+    }
+    for bad in [
+        "", "v0.0.16", "0.0", "0.0.16.1", "01.0.0", "0.01.0", "0.0.01",
+        "0.0.16-rc.1", "0.0.16+build", "0.0.16 ", " 0.0.16", "../0.0.16",
+        "0/0/16", "0.0.a", "local", "latest",
+    ] {
+        assert !pkg_toolchain_version_ok(bad)
+    }
+}
+
+priv fn tc_extract_show(src: str) -> str {
+    try {
+        match pkg_toolchain_extract_pin(src)? {
+            Option.Some(v) => "ok:$v"
+            Option.None => "none"
+        }
+    } catch {
+        blood.Rejected { .. } => "rejected"
+        err => "merr:${pkg_error_plain(err)}"
+    }
+}
+
+priv fn tc_expect(label: str, got: str, want: str) needs { std.os.Libc } {
+    if got != want {
+        let _ = try std.os.eprint("tc_expect $label: got='$got' want='$want'\n")
+        assert false
+    }
+}
+
+test "toolchain manifest extraction ignores unknown future fields and fails closed on bad pins" {
+    provide { std.os.Libc } {
+        let future_ws = "Workspace {\n    toolchain: \"0.0.99\"\n    members: [\"src\"]\n    future_edition: \"2028\"\n    future_map: FutureCfg { a: [1, 2, 3] }\n}\n"
+        tc_expect("ws", tc_extract_show(future_ws), "ok:0.0.99")
+
+        let future_pkg = "Package {\n    name: \"app\"\n    toolchain: \"1.2.3\"\n    unknown_flag: true\n}\n"
+        tc_expect("pkg", tc_extract_show(future_pkg), "ok:1.2.3")
+        tc_expect("none", tc_extract_show("Workspace { members: [\"src\"] }\n"), "none")
+
+        let ws_dec = pkg_workspace_decode("Workspace { toolchain: \"0.0.16\", members: [\"src\"] }\n")?
+        tc_expect("ws_dec", ws_dec.toolchain, "0.0.16")
+        let pkg_dec = pkg_decode("Package { name: \"app\", toolchain: \"0.0.16\" }\n")?
+        tc_expect("pkg_dec", pkg_dec.toolchain, "0.0.16")
+
+        let bad = tc_extract_show("Workspace { toolchain: \"v0.0.16\", members: [\"src\"] }\n")
+        if !(bad.starts_with("merr:") && bad.contains("toolchain")) {
+            let _ = try std.os.eprint("bad='$bad'\n")
+            assert false
+        }
+
+        // Duplicate `toolchain` is converted to ManifestError.DuplicateKey so dispatch fails closed.
+        let dup = tc_extract_show("Workspace { toolchain: \"0.0.16\", toolchain: \"0.0.17\", members: [\"src\"] }\n")
+        if !(dup.starts_with("merr:") && dup.contains("toolchain")) {
+            let _ = try std.os.eprint("dup='$dup'\n")
+            assert false
+        }
+    }
+}
+
+test "toolchain field is allowed on standalone package and rejected in workspace member or root package with workspace.blood" {
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-root-only")?
+        defer tc_test_rm_rf(root)
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all("$root/solo")?
+            std.sys.Fs.make_dir_all("$root/ws/src")?
+            std.sys.Fs.make_dir_all("$root/ws_both/src")?
+        }
+        tc_test_write("$root/solo/package.blood", "Package { name: \"solo\", toolchain: \"0.0.16\" }\n")?
+        tc_test_write("$root/solo/main.blood", "namespace solo; pub fn main() {}\n")?
+        let disk = system_disk()
+        let solo_prog = pkg_discover(mut disk, "$root/solo")?
+        assert solo_prog.pkgs.len() == 1u64
+
+        // Member package.blood declaring toolchain inside a workspace must fail.
+        tc_test_write("$root/ws/workspace.blood", "Workspace { toolchain: \"0.0.16\", members: [\"src\"] }\n")?
+        tc_test_write("$root/ws/src/package.blood", "Package { name: \"app\", toolchain: \"0.0.16\" }\n")?
+        tc_test_write("$root/ws/src/main.blood", "namespace app; pub fn main() {}\n")?
+        let member_refused = try { let _ = pkg_discover(mut disk, "$root/ws")?; false } catch {
+            WorkspaceFault.Malformed { at, .. } => at.contains("root-only") && at.contains("workspace.blood")
+            err => fail err
+        }
+        assert member_refused
+
+        // Unlisted root package.blood declaring toolchain beside workspace.blood must fail.
+        tc_test_write("$root/ws_both/workspace.blood", "Workspace { members: [\"src\"] }\n")?
+        tc_test_write("$root/ws_both/package.blood", "Package { name: \"rootpkg\", toolchain: \"0.0.16\" }\n")?
+        tc_test_write("$root/ws_both/src/package.blood", "Package { name: \"app\" }\n")?
+        tc_test_write("$root/ws_both/src/main.blood", "namespace app; pub fn main() {}\n")?
+        let both_refused = try { let _ = pkg_discover(mut disk, "$root/ws_both")?; false } catch {
+            WorkspaceFault.Malformed { at, .. } => at.contains("root-only") && at.contains("workspace.blood")
+            err => fail err
+        }
+        assert both_refused
+
+        // manifest_workspace_snapshot_with shares the exact same root-only validator.
+        provide { SystemManifestWorkspaceReader } {
+            let snap_member_refused = try { let _ = manifest_workspace_snapshot_with("$root/ws", "", Option.None)?; false } catch {
+                WorkspaceFault.Malformed { at, .. } => at.contains("root-only") && at.contains("workspace.blood")
+                err => fail err
+            }
+            assert snap_member_refused
+            let snap_both_refused = try { let _ = manifest_workspace_snapshot_with("$root/ws_both", "", Option.None)?; false } catch {
+                WorkspaceFault.Malformed { at, .. } => at.contains("root-only") && at.contains("workspace.blood")
+                err => fail err
+            }
+            assert snap_both_refused
+            let _ = manifest_workspace_snapshot_with("$root/solo", "", Option.None)?
+        }
+    }
+}
+
+test "toolchain_is_self_verb and std-store unset policy" {
+    assert toolchain_is_self_verb(["toolchain", "install", "0.0.16"])
+    assert toolchain_is_self_verb(["--frozen", "--read-only-store", "--db", "/tmp/x", "--color=never", "toolchain", "list"])
+    assert toolchain_is_self_verb(["--format", "json", "toolchain", "install", "0.0.99"])
+    assert toolchain_is_self_verb(["--format=json", "--color", "never", "toolchain", "list"])
+    assert toolchain_is_self_verb(["--out", "toolchain"])
+    assert toolchain_is_self_verb(["update"])
+    assert toolchain_is_self_verb(["update", "--check"])
+    assert toolchain_is_self_verb(["--offline", "update"])
+    assert !toolchain_is_self_verb(["upgrade"])
+    assert !toolchain_is_self_verb(["--format", "toolchain", "check"])
+    assert !toolchain_is_self_verb(["check", "toolchain"])
+    assert !toolchain_is_self_verb(["--db", "toolchain", "check"])
+    assert !toolchain_is_self_verb(["--", "toolchain"])
+    assert !toolchain_is_self_verb(["+0.0.16", "check"])
+    assert !toolchain_is_self_verb([])
+
+    assert !toolchain_should_unset_std_store(Option.None)
+    assert !toolchain_should_unset_std_store(Option.Some(""))
+    assert !toolchain_should_unset_std_store(Option.Some("0"))
+    assert !toolchain_should_unset_std_store(Option.Some("off"))
+    assert !toolchain_should_unset_std_store(Option.Some("none"))
+    assert toolchain_should_unset_std_store(Option.Some("false"))
+    assert toolchain_should_unset_std_store(Option.Some("/opt/blood-0.0.15/std-store"))
+}
+
+test "toolchain_plan_dispatch handles skip guards, climbing, precedence, miss, and hit" {
+    provide { std.os.Libc } {
+        let root = toolchain_test_host_root(std.os.temp_dir(host_temp_dir(), "tc-dispatch")?)
+        defer tc_test_rm_rf(root)
+        let flavor = std.path.host_flavor()
+        let tc_root = std.path.join_in(flavor, root, "blood-home")
+        let ws = std.path.join_in(flavor, root, "repo")
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all("$ws/sub/deep")?
+            std.sys.Fs.make_dir_all("$tc_root/toolchains/v0.0.99")?
+        }
+        tc_test_write("$ws/workspace.blood", "Workspace { toolchain: \"0.0.99\", members: [\"sub\"], future_field: 123 }\n")?
+        tc_test_write("$ws/sub/package.blood", "Package { name: \"sub\" }\n")?
+        let disk = system_disk()
+
+        // Skip guards always run in place even when target is missing.
+        assert toolchain_plan_dispatch(mut disk, "$ws/sub/deep", ["check"], "local", "", .None, tc_root, "0.0.15") is .RunInPlace { notice: .None }
+        assert toolchain_plan_dispatch(mut disk, "$ws/sub/deep", ["check"], "", "1", .None, tc_root, "0.0.15") is .RunInPlace { notice: .None }
+        assert toolchain_plan_dispatch(mut disk, "$ws/sub/deep", ["toolchain", "install", "0.0.99"], "", "", .None, tc_root, "0.0.15") is .RunInPlace { notice: .None }
+
+        // Matching current version runs in place.
+        assert toolchain_plan_dispatch(mut disk, "$ws/sub/deep", ["check"], "", "", .None, tc_root, "0.0.99") is .RunInPlace { notice: .None }
+
+        // Invalid BLOOD_TOOLCHAIN fails closed.
+        assert toolchain_plan_dispatch(mut disk, "$ws/sub/deep", ["check"], "v0.0.99", "", Option.None, tc_root, "0.0.15") is ToolchainDispatchPlan.Fail { .. }
+        assert toolchain_plan_dispatch(mut disk, "$ws/sub/deep", ["check"], "../evil", "", Option.None, tc_root, "0.0.15") is ToolchainDispatchPlan.Fail { .. }
+
+        let miss = toolchain_plan_dispatch(mut disk, "$ws/sub/deep", ["check"], "", "", Option.None, tc_root, "0.0.15")
+        let .Fail { message: miss_msg } = miss else {
+            assert false
+            return
+        }
+        toolchain_assert_missing_hint(miss_msg, "0.0.99")
+        let auto_miss = toolchain_plan_dispatch(mut disk, "$ws/sub/deep", ["check"], "", "", .Some("/old/std-store"), tc_root, "0.0.15", .Auto)
+        assert auto_miss is ToolchainDispatchPlan.Install { version: "0.0.99", source: ToolchainPinSource.Manifest { path }, unset_std_store: true } && path == "$ws/workspace.blood"
+        let prompt_miss = toolchain_plan_dispatch(mut disk, "$ws/sub/deep", ["check"], "", "", .Some("/old/std-store"), tc_root, "0.0.15", .Prompt)
+        assert prompt_miss is .PromptInstall { version: "0.0.99", source: .Manifest { path }, unset_std_store: true } && path == "$ws/workspace.blood"
+
+        // Standalone package.blood pin installs with its own package path as the source.
+        let solo = std.path.join_in(flavor, root, "solo")
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(solo)? }
+        tc_test_write("$solo/package.blood", "Package { name: \"solo\", toolchain: \"0.0.77\" }\n")?
+        let solo_install = toolchain_plan_dispatch(mut disk, solo, ["check"], "", "", .None, tc_root, "0.0.15", .Auto)
+        assert solo_install is ToolchainDispatchPlan.Install { version: "0.0.77", source: ToolchainPinSource.Manifest { path }, .. } && path == "$solo/package.blood"
+
+        // A Blood source file named workspace.blood inside a subdirectory does not hide the standalone package pin.
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all("$solo/src")? }
+        tc_test_write("$solo/src/workspace.blood", "namespace solo\n\npub fn ok() -> u64 { 1 }\n")?
+        let solo_sub_ws = toolchain_plan_dispatch(mut disk, "$solo/src", ["check"], "", "", .None, tc_root, "0.0.15", .Auto)
+        assert solo_sub_ws is .Install { version: "0.0.77", source: .Manifest { path }, .. } && path == "$solo/package.blood"
+        // A non-Workspace file at checkout-root workspace.blood follows the root contract (not silently treated as package.blood).
+        tc_test_write("$solo/workspace.blood", "namespace solo\n\npub fn ok() -> u64 { 1 }\n")?
+        assert toolchain_plan_dispatch(mut disk, solo, ["check"], "", "", .None, tc_root, "0.0.15", .Auto) is .RunInPlace { notice: .None }
+        provide { std.sys.SystemFs } { std.sys.Fs.remove("$solo/workspace.blood")? }
+
+        // BLOOD_TOOLCHAIN env override with auto-install records the Env source.
+        let env_auto = toolchain_plan_dispatch(mut disk, "$ws/sub/deep", ["check"], "0.0.88", "", .None, tc_root, "0.0.15", .Auto)
+        assert env_auto is ToolchainDispatchPlan.Install { version: "0.0.88", source: ToolchainPinSource.Env, .. }
+        let env_prompt = toolchain_plan_dispatch(mut disk, "$ws/sub/deep", ["check"], "0.0.88", "", .None, tc_root, "0.0.15", .Prompt)
+        assert env_prompt is .PromptInstall { version: "0.0.88", source: .Env, .. }
+
+        // An empty `blood` binary fails on every platform, and a complete install requires a
+        // non-empty `sysroot.k2` under the host's std-store layout on every platform.
+        let bin = toolchain_bin_path(tc_root, "0.0.99")
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(path_parent_dir(bin))? }
+        tc_test_write(bin, "")?
+        tc_test_chmod(bin)?
+        let empty_bin = toolchain_plan_dispatch(mut disk, "$ws/sub/deep", ["check"], "", "", Option.None, tc_root, "0.0.15")
+        assert empty_bin is ToolchainDispatchPlan.Fail { .. }
+        let empty_bin_auto = toolchain_plan_dispatch(mut disk, "$ws/sub/deep", ["check"], "", "", .None, tc_root, "0.0.15", .Auto)
+        assert empty_bin_auto is ToolchainDispatchPlan.Install { version: "0.0.99", .. }
+        tc_test_write(bin, "#!/bin/sh\nexit 0\n")?
+        tc_test_chmod(bin)?
+        let store_dir = if std.os.target() is .Windows {
+            "$tc_root/toolchains/v0.0.99/share/blood/std-store"
+        } else {
+            "$tc_root/toolchains/v0.0.99/std-store"
+        }
+        let incomplete = toolchain_plan_dispatch(
+            mut disk, "$ws/sub/deep", ["check"], "", "", .None, tc_root, "0.0.15",
+        )
+        let .Fail { message: inc_msg } = incomplete else {
+            assert false
+            return
+        }
+        toolchain_assert_missing_hint(inc_msg, "0.0.99")
+        let incomplete_auto = toolchain_plan_dispatch(
+            mut disk, "$ws/sub/deep", ["check"], "", "", .None, tc_root, "0.0.15", .Auto,
+        )
+        assert incomplete_auto is .Install { version: "0.0.99", .. }
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(store_dir)? }
+        tc_test_write("$store_dir/sysroot.k2", "")?
+        let empty_sysroot_auto = toolchain_plan_dispatch(
+            mut disk, "$ws/sub/deep", ["check"], "", "", .None, tc_root, "0.0.15", .Auto,
+        )
+        assert empty_sysroot_auto is .Install { version: "0.0.99", .. }
+        let empty_sysroot = toolchain_plan_dispatch(
+            mut disk, "$ws/sub/deep", ["check"], "", "", .None, tc_root, "0.0.15",
+        )
+        assert empty_sysroot is .Fail
+        tc_test_write("$store_dir/sysroot.k2", "k2\n")?
+
+        // Complete install (non-empty binary and non-empty sysroot.k2) -> Exec plan.
+        let hit = toolchain_plan_dispatch(mut disk, "$ws/sub/deep", ["check"], "", "", Option.Some("/old/std-store"), tc_root, "0.0.15")
+        assert hit is ToolchainDispatchPlan.Exec { version: "0.0.99", unset_std_store: true, bin: b } && b == bin
+
+        // Explicit BLOOD_STD_STORE=0 is preserved.
+        let hit_off = toolchain_plan_dispatch(mut disk, "$ws/sub/deep", ["check"], "", "", Option.Some("0"), tc_root, "0.0.15")
+        assert hit_off is ToolchainDispatchPlan.Exec { version: "0.0.99", unset_std_store: false, .. }
+
+        // BLOOD_TOOLCHAIN env overrides manifest pin (both matching current -> RunInPlace and to another installed version -> Exec).
+        assert toolchain_plan_dispatch(mut disk, "$ws/sub/deep", ["check"], "0.0.15", "", .None, tc_root, "0.0.15") is .RunInPlace { notice: .None }
+        tc_test_make_complete(tc_root, "0.0.88")?
+        let bin88 = toolchain_bin_path(tc_root, "0.0.88")
+        let override_hit = toolchain_plan_dispatch(mut disk, "$ws/sub/deep", ["check"], "0.0.88", "", Option.None, tc_root, "0.0.15")
+        assert override_hit is ToolchainDispatchPlan.Exec { version: "0.0.88", bin: b88, .. } && b88 == bin88
+
+        // workspace.blood takes precedence over a sibling package.blood at the root.
+        tc_test_write("$ws/package.blood", "Package { name: \"rootpkg\", toolchain: \"0.0.88\" }\n")?
+        let ws_wins = toolchain_plan_dispatch(mut disk, "$ws", ["check"], "", "", Option.None, tc_root, "0.0.15")
+        assert ws_wins is ToolchainDispatchPlan.Exec { version: "0.0.99", .. }
+
+        // Duplicate toolchain pin fails closed during dispatch even for verbs that skip workspace loading (e.g. --version).
+        let dup_dir = "$root/dup"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(dup_dir)? }
+        tc_test_write("$dup_dir/workspace.blood", "Workspace { toolchain: \"0.0.88\", toolchain: \"0.0.99\", members: [] }\n")?
+        assert toolchain_plan_dispatch(mut disk, dup_dir, ["--version"], "", "", Option.None, tc_root, "0.0.15") is ToolchainDispatchPlan.Fail { .. }
+
+        // Unset or invalid tc_root fails closed.
+        let no_root = toolchain_plan_dispatch(mut disk, "$ws/sub/deep", ["check"], "", "", .None, "", "0.0.15")
+        assert no_root is .Fail { message } && message.contains("is unset or invalid")
+    }
+}
+
+test "toolchain_plan_dispatch rejects symlinked install roots and components" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-dispatch-sym")?
+        defer tc_test_rm_rf(root)
+        let ws = "$root/repo"
+        let tc_root = "$root/blood-home"
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(ws.clone())? }
+        tc_test_write("$ws/workspace.blood", "Workspace { toolchain: \"0.0.99\", members: [\"sub\"] }\n")?
+        tc_test_make_complete(tc_root, "0.0.99")?
+        let disk = system_disk()
+        let bin = toolchain_bin_path(tc_root, "0.0.99")
+        assert toolchain_plan_dispatch(mut disk, ws, ["check"], "", "", Option.None, tc_root, "0.0.15") is ToolchainDispatchPlan.Exec { .. }
+
+        // Symlinked target version directory pointing at a complete install is not installed.
+        let ext = "$root/ext"
+        tc_test_make_complete(ext, "0.0.99")?
+        let sym_target = "$root/sym-target"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all("$sym_target/toolchains")?
+            std.sys.Fs.symlink("$ext/toolchains/v0.0.99", "$sym_target/toolchains/v0.0.99")?
+        }
+        assert toolchain_plan_dispatch(mut disk, ws, ["check"], "", "", Option.None, sym_target, "0.0.15") is ToolchainDispatchPlan.Fail { .. }
+        assert toolchain_plan_dispatch(mut disk, ws, ["check"], "", "", .None, sym_target, "0.0.15", .Auto) is .Install
+
+        // Symlinked tc_root itself is rejected.
+        let sym_root = "$root/sym-root"
+        provide { std.sys.SystemFs } { std.sys.Fs.symlink(tc_root, sym_root)? }
+        assert toolchain_plan_dispatch(mut disk, ws, ["check"], "", "", Option.None, sym_root, "0.0.15") is ToolchainDispatchPlan.Fail { .. }
+        assert toolchain_plan_dispatch(mut disk, ws, ["check"], "", "", .None, sym_root, "0.0.15", .Auto) is .Install
+
+        // Symlinked `blood` binary or `sysroot.k2` inside an otherwise complete install is rejected.
+        let sym_bin = "$root/sym-bin"
+        tc_test_make_complete(sym_bin, "0.0.99")?
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.remove(toolchain_bin_path(sym_bin, "0.0.99"))?
+            std.sys.Fs.symlink(bin, toolchain_bin_path(sym_bin, "0.0.99"))?
+        }
+        assert toolchain_plan_dispatch(mut disk, ws, ["check"], "", "", Option.None, sym_bin, "0.0.15") is ToolchainDispatchPlan.Fail { .. }
+
+        let sym_sys = "$root/sym-sys"
+        tc_test_make_complete(sym_sys, "0.0.99")?
+        let ext_sys = "$root/ext-sys.k2"
+        tc_test_write(ext_sys, "k2\n")?
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.remove("$sym_sys/toolchains/v0.0.99/std-store/sysroot.k2")?
+            std.sys.Fs.symlink(ext_sys, "$sym_sys/toolchains/v0.0.99/std-store/sysroot.k2")?
+        }
+        assert toolchain_plan_dispatch(mut disk, ws, ["check"], "", "", Option.None, sym_sys, "0.0.15") is ToolchainDispatchPlan.Fail { .. }
+    }
+}
+
+test "toolchain_auto_install_notice names the pin source and skip switches" {
+    provide { std.os.Libc } {
+        tc_expect(
+            "manifest_notice",
+            toolchain_auto_install_notice("0.0.99", ToolchainPinSource.Manifest { path: "/repo/workspace.blood" }),
+            "blood: toolchain 0.0.99 pinned by /repo/workspace.blood; auto-installing (set BLOOD_TOOLCHAIN_AUTO=0 or BLOOD_TOOLCHAIN=local to skip)\n",
+        )
+        tc_expect(
+            "env_notice",
+            toolchain_auto_install_notice("0.0.88", ToolchainPinSource.Env),
+            "blood: toolchain 0.0.88 requested by BLOOD_TOOLCHAIN; auto-installing (set BLOOD_TOOLCHAIN_AUTO=0 or BLOOD_TOOLCHAIN=local to skip)\n",
+        )
+    }
+}
+
+test "host_unsetenv removes variable instead of leaving empty string" {
+    provide { std.os.Libc } {
+        let key = "BLOOD_TEST_TC_UNSETENV_9821"
+        host_setenv(key, "hello")
+        assert provide { std.sys.SystemEnv } { std.sys.Env.var(key) } == Option.Some("hello")
+        host_unsetenv(key)
+        assert provide { std.sys.SystemEnv } { std.sys.Env.var(key) } == Option.None
+        if !(std.os.target() is .Windows) && !(std.os.target() is .Wasm) {
+            assert host_exec_replace("/nonexistent-blood-toolchain-bin", [], std.sys.EnvMap.empty()) == 127u8
+        }
+    }
+}
+
+test "toolchain_dispatch_env sets BLOOD_TOOLCHAIN_ACTIVE, toggles BLOOD_STD_STORE, and preserves raw bytes" {
+    let base0: std.sys.EnvMap = std.sys.EnvMap.from_in(.Exact, [
+        ("KEEP", "yes"),
+        ("BLOOD_STD_STORE", "/old"),
+    ])?
+    let base: std.sys.EnvMap = base0.set_bytes(b"RAW", [0xffu8, 0xfeu8])?
+    let unset_env: std.sys.EnvMap = toolchain_dispatch_env(base.clone(), true)?
+    assert unset_env.get("BLOOD_TOOLCHAIN_ACTIVE") == Option.Some("1")
+    assert unset_env.get("KEEP") == Option.Some("yes")
+    assert unset_env.get("BLOOD_STD_STORE") is Option.None
+    let raw: Option<std.bytes.Bytes> = unset_env.get_bytes("RAW")
+    assert match raw {
+        Option.Some(v) => std.bytes.eq(v.view_of(), [0xffu8, 0xfeu8]),
+        Option.None => false,
+    }
+    let keep_env: std.sys.EnvMap = toolchain_dispatch_env(move base, false)?
+    assert keep_env.get("BLOOD_STD_STORE") == Option.Some("/old")
+    assert keep_env.get("BLOOD_TOOLCHAIN_ACTIVE") == Option.Some("1")
+
+    let win_base: std.sys.EnvMap = std.sys.EnvMap.from_in(.AsciiFold, [("blood_std_store", "C:\\old")])?
+    let win_env: std.sys.EnvMap = toolchain_dispatch_env(move win_base, true)?
+    assert win_env.get("BLOOD_STD_STORE") is Option.None
+    assert win_env.get("BLOOD_TOOLCHAIN_ACTIVE") == Option.Some("1")
+}
+
+test "host_exec_replace delivers explicit env without mutating parent environ" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.ProcSys, std.r#test.TrapChild } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-tc-exec")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let out_path = "${std.r#test.TempDir.path(td)}/env.txt"
+        let raw_path = "${std.r#test.TempDir.path(td)}/raw.bin"
+        let saved_probe: Option<str> = std.sys.Env.var("BLOOD_TC_EXEC_PROBE")
+        let child_env: std.sys.EnvMap = std.sys.EnvMap.from_in(.Exact, [
+            ("BLOOD_TOOLCHAIN_ACTIVE", "1"),
+            ("BLOOD_TC_EXEC_PROBE", "ok"),
+            ("BLOOD_TC_EMPTY", ""),
+        ])?.set_bytes(b"BLOOD_TC_RAW", [0xffu8, 0xfeu8])?
+        let pid: i32 = std.r#test.TrapChild.fork()?
+        if pid == 0i32 {
+            let _ = std.r#test.TrapChild.alarm(10u32)
+            host_setenv("BLOOD_STD_STORE", "/stale-parent")
+            let code = host_exec_replace("/bin/sh", ["-c", "printf '%s|%s|%s|%s' \"$$BLOOD_TOOLCHAIN_ACTIVE\" \"$$BLOOD_TC_EXEC_PROBE\" \"$${BLOOD_TC_EMPTY+SET}\" \"$${BLOOD_STD_STORE-UNSET}\" > \"$$1\" && LC_ALL=C printf '%s' \"$$BLOOD_TC_RAW\" > \"$$2\"", "sh", out_path.clone(), raw_path.clone()], child_env)
+            std.sys.ProcSys._exit(code.to_i32())
+        }
+        let status: i32 = std.r#test.wait_status(pid)?
+        assert (status & 127i32) == 0i32 && ((status >> 8) & 255i32) == 0i32
+        assert std.sys.Fs.read_text(out_path)? == "1|ok|SET|UNSET"
+        let raw_got: Vec<u8> = std.sys.Fs.read(raw_path)?
+        assert raw_got.len() == 2u64 && raw_got[0] == 0xffu8 && raw_got[1] == 0xfeu8
+        assert std.sys.Env.var("BLOOD_TC_EXEC_PROBE") == saved_probe
+    }
+}
+
+test "toolchain_bin_path normalizes roots and keeps Windows verbatim literal slashes" {
+    let suffix = if std.os.target() is .Windows { "bin/blood.exe" } else { "blood" }
+    assert toolchain_bin_path("/opt/blood/.", "0.1.0") == "/opt/blood/toolchains/v0.1.0/$suffix"
+    assert toolchain_bin_path("/opt/blood/", "0.1.0") == "/opt/blood/toolchains/v0.1.0/$suffix"
+    assert toolchain_bin_path_for(PathStyle.Posix, "/opt/blood/.", "0.1.0") == "/opt/blood/toolchains/v0.1.0/blood"
+    assert toolchain_bin_path_for(PathStyle.Posix, "/", "0.1.0") == "/toolchains/v0.1.0/blood"
+    assert toolchain_bin_path_for(PathStyle.Posix, "", "0.1.0") == "toolchains/v0.1.0/blood"
+    assert toolchain_bin_path_for(PathStyle.Windows, "C:\\Blood\\.", "0.1.0") == "C:\\Blood/toolchains/v0.1.0/bin/blood.exe"
+    assert toolchain_bin_path_for(PathStyle.Windows, "C:\\Blood\\", "0.1.0") == "C:\\Blood/toolchains/v0.1.0/bin/blood.exe"
+    assert toolchain_bin_path_for(PathStyle.Windows, "\\\\?\\C:\\a/", "0.1.0") == "\\\\?\\C:\\a/\\toolchains\\v0.1.0\\bin\\blood.exe"
+}
+
+test "tc_pin_too_old enforces OLDEST_CHECKOUT_PIN boundary and fails closed" {
+    assert pkg_toolchain_version_ok(OLDEST_CHECKOUT_PIN)
+    assert !tc_pin_too_old(OLDEST_CHECKOUT_PIN)
+    assert !tc_pin_too_old(blood.BLOOD_VERSION)
+    for old in [
+        "0.0.0", "0.0.9", "0.0.17", "0.0.18", "0.0.19", "0.0.20", "0.0.21", "0.0.22", "0.0.23",
+        "0.0.24-rc.1", "0.0.24-0", "0.0.24+build",
+        "v0.0.24", "", "nonsense", "0.0.23.1",
+    ] {
+        assert tc_pin_too_old(old)
+    }
+    for ok in ["0.0.24", "0.0.25", "0.1.0", "1.0.0"] {
+        assert !tc_pin_too_old(ok)
+    }
+}
+
+test "toolchain_plan_dispatch rejects manifest pins older than OLDEST_CHECKOUT_PIN" {
+    provide { std.os.Libc } {
+        let root = toolchain_test_host_root(std.os.temp_dir(host_temp_dir(), "tc-min-pin")?)
+        defer tc_test_rm_rf(root)
+        let flavor = std.path.host_flavor()
+        let tc_root = std.path.join_in(flavor, root, "blood-home")
+        let solo = std.path.join_in(flavor, root, "solo")
+        let ws = std.path.join_in(flavor, root, "repo")
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all(solo)?
+            std.sys.Fs.make_dir_all("$ws/sub/deep")?
+        }
+        tc_test_write("$ws/sub/package.blood", "Package { name: \"sub\" }\n")?
+        tc_test_make_complete(tc_root, "0.0.17")?
+        let disk = system_disk()
+
+        // An old standalone package pin fails with the manifest path, pin, floor, and overrides.
+        tc_test_write("$solo/package.blood", "Package { name: \"solo\", toolchain: \"0.0.9\" }\n")?
+        let too_old = toolchain_plan_dispatch(mut disk, solo, ["check"], "", "", .None, tc_root, "0.0.19", .Auto)
+        let too_old_msg = match too_old {
+            ToolchainDispatchPlan.Fail { message } => message,
+            _ => "",
+        }
+        assert too_old_msg.contains("$solo/package.blood")
+        assert too_old_msg.contains("0.0.9")
+        assert too_old_msg.contains(OLDEST_CHECKOUT_PIN)
+        assert too_old_msg.contains("BLOOD_TOOLCHAIN=0.0.9")
+        assert too_old_msg.contains("BLOOD_TOOLCHAIN=local")
+
+        // An installed older pin still fails instead of planning Exec.
+        tc_test_write("$solo/package.blood", "Package { name: \"solo\", toolchain: \"0.0.17\" }\n")?
+        let installed_old = toolchain_plan_dispatch(mut disk, solo, ["check"], "", "", .None, tc_root, "0.0.19", .Deny)
+        assert installed_old is ToolchainDispatchPlan.Fail { message } && message.contains(OLDEST_CHECKOUT_PIN)
+
+        // The pin floor is checked before the missing toolchain root.
+        let no_root = toolchain_plan_dispatch(mut disk, solo, ["check"], "", "", .None, "", "0.0.19", .Auto)
+        assert no_root is ToolchainDispatchPlan.Fail { message } && message.contains(OLDEST_CHECKOUT_PIN)
+
+        // A workspace pin fails when discovered from a nested subdirectory.
+        tc_test_write("$ws/workspace.blood", "Workspace { toolchain: \"0.0.17\", members: [\"sub\"] }\n")?
+        let ws_old = toolchain_plan_dispatch(mut disk, "$ws/sub/deep", ["check"], "", "", .None, tc_root, "0.0.19", .Auto)
+        assert ws_old is ToolchainDispatchPlan.Fail { message } && message.contains("$ws/workspace.blood") && message.contains(OLDEST_CHECKOUT_PIN)
+
+        // The exact floor pin is allowed to install and then exec.
+        tc_test_write("$ws/workspace.blood", "Workspace { toolchain: \"0.0.24\", members: [\"sub\"] }\n")?
+        let boundary_install = toolchain_plan_dispatch(mut disk, "$ws/sub/deep", ["check"], "", "", .None, tc_root, "0.0.25", .Auto)
+        assert boundary_install is ToolchainDispatchPlan.Install { version: "0.0.24", source: ToolchainPinSource.Manifest { path }, .. } && path == "$ws/workspace.blood"
+        tc_test_make_complete(tc_root, "0.0.24")?
+        let boundary_bin = toolchain_bin_path(tc_root, "0.0.24")
+        let boundary_exec = toolchain_plan_dispatch(mut disk, "$ws/sub/deep", ["check"], "", "", .None, tc_root, "0.0.25", .Deny)
+        assert boundary_exec is ToolchainDispatchPlan.Exec { version: "0.0.24", bin, .. } && bin == boundary_bin
+
+        // Running the pinned older version already runs in place.
+        assert toolchain_plan_dispatch(mut disk, solo, ["check"], "", "", .None, tc_root, "0.0.17", .Auto) is .RunInPlace { notice: .None }
+
+        // Explicit BLOOD_TOOLCHAIN overrides still run the requested older version.
+        let env_old_auto = toolchain_plan_dispatch(mut disk, solo, ["check"], "0.0.9", "", .None, tc_root, "0.0.19", .Auto)
+        assert env_old_auto is ToolchainDispatchPlan.Install { version: "0.0.9", source: ToolchainPinSource.Env, .. }
+        let env_old_prompt = toolchain_plan_dispatch(mut disk, solo, ["check"], "0.0.9", "", .None, tc_root, "0.0.19", .Prompt)
+        assert env_old_prompt is .PromptInstall { version: "0.0.9", source: .Env, .. }
+        let bin17 = toolchain_bin_path(tc_root, "0.0.17")
+        let env_old_exec = toolchain_plan_dispatch(mut disk, solo, ["check"], "0.0.17", "", .None, tc_root, "0.0.19", .Deny)
+        assert env_old_exec is ToolchainDispatchPlan.Exec { version: "0.0.17", bin, .. } && bin == bin17
+        assert toolchain_plan_dispatch(mut disk, solo, ["check"], "local", "", .None, tc_root, "0.0.19", .Auto) is .RunInPlace { notice: .None }
+
+        // Active dispatch and self verbs stay in place even with an older manifest pin.
+        assert toolchain_plan_dispatch(mut disk, solo, ["check"], "", "1", .None, tc_root, "0.0.19", .Auto) is .RunInPlace { notice: .None }
+        assert toolchain_plan_dispatch(mut disk, solo, ["toolchain", "install", "0.0.17"], "", "", .None, tc_root, "0.0.19", .Auto) is .RunInPlace { notice: .None }
+    }
+}
+
+test "tc_is_version_request matches pre-verb --version, -V, and version only" {
+    assert tc_is_version_request(["--version"])
+    assert tc_is_version_request(["-V"])
+    assert tc_is_version_request(["--version", "--json"])
+    assert tc_is_version_request(["-V", "--json"])
+    assert tc_is_version_request(["--json", "--version"])
+    assert tc_is_version_request(["--format=json", "--version"])
+    assert tc_is_version_request(["--format", "json", "-V"])
+    assert tc_is_version_request(["--color=never", "--version"])
+    assert tc_is_version_request(["--color", "always", "-V"])
+    assert tc_is_version_request(["--no-color", "--frozen", "--read-only-store", "--all-errors", "--self-profile", "--self-profile-json", "--version"])
+    assert tc_is_version_request(["--db", "/tmp/store", "--version"])
+    assert tc_is_version_request(["--db=/tmp/store", "-V"])
+    assert tc_is_version_request(["--db", "-V", "--version"])
+    assert tc_is_version_request(["--store-branch", "main", "--version"])
+    assert tc_is_version_request(["--store-branch=main", "-V"])
+    assert tc_is_version_request(["--self-profile-trace", "trace.json", "-V"])
+    assert tc_is_version_request(["--self-profile-trace=trace.json", "--version"])
+    assert tc_is_version_request(["--version", "--help"])
+
+    assert !tc_is_version_request([])
+    assert !tc_is_version_request(["check"])
+    assert !tc_is_version_request(["check", "--version"])
+    assert !tc_is_version_request(["check", "-V"])
+    assert !tc_is_version_request(["run", "app", "--", "--version"])
+    assert !tc_is_version_request(["script.blood", "--version"])
+    assert !tc_is_version_request(["--", "--version"])
+    assert !tc_is_version_request(["--", "-V"])
+    assert !tc_is_version_request(["-"])
+    assert !tc_is_version_request(["--db"])
+    assert !tc_is_version_request(["--db", "--version"])
+    assert !tc_is_version_request(["--db", "--version", "check"])
+    assert !tc_is_version_request(["--store-branch", "--version", "check"])
+    assert !tc_is_version_request(["--color", "-V"])
+    assert !tc_is_version_request(["--format", "--version"])
+    assert !tc_is_version_request(["--self-profile-trace", "-V"])
+    assert !tc_is_version_request(["--help", "--version"])
+    assert !tc_is_version_request(["-h", "-V"])
+    assert !tc_is_version_request(["--help-all", "--version"])
+    assert !tc_is_version_request(["--unknown", "--version"])
+    assert !tc_is_version_request(["--offline", "--version"])
+    assert !tc_is_version_request(["--json=true", "--version"])
+    assert !tc_is_version_request(["--version=1"])
+    assert tc_is_version_request(["version"])
+    assert tc_is_version_request(["version", "--json"])
+    assert tc_is_version_request(["--json", "version"])
+    assert !tc_is_version_request(["check", "version"])
+    assert !tc_is_version_request(["--db", "version", "check"])
+    assert !tc_is_version_request(["--", "version"])
+    assert !tc_is_version_request(["--help", "version"])
+}
+
+test "toolchain_plan_dispatch runs rewrite --to in place for manifest pins at or above OLDEST_CHECKOUT_PIN" {
+    assert tc_is_rewrite_to(["rewrite", "--to", "0.0.24"])
+    assert tc_is_rewrite_to(["--json", "--format", "json", "rewrite", "--from", "0.0.23", "--to=0.0.24"])
+    assert !tc_is_rewrite_to(["rewrite", "--pass", "--to"])
+    assert !tc_is_rewrite_to(["rewrite", "--in", "--to"])
+    assert !tc_is_rewrite_to(["rewrite", "--from", "--to"])
+    assert !tc_is_rewrite_to(["rewrite", "--color", "--to"])
+    assert !tc_is_rewrite_to(["rewrite", "--", "--to", "0.0.24"])
+    assert !tc_is_rewrite_to(["--db", "rewrite", "check", "--to", "0.0.24"])
+    assert !tc_is_rewrite_to(["rewrite", "rules.blood"])
+    assert !tc_is_rewrite_to(["check", "--to", "0.0.24"])
+    assert !toolchain_is_self_verb(["rewrite", "--to", "0.0.24"])
+
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-dispatch-rewrite-to")?
+        defer tc_test_rm_rf(root)
+        let tc_root = "$root/blood-home"
+        let ws = "$root/ws"
+        let old_ws = "$root/old"
+        let bad_ws = "$root/bad"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all(ws)?
+            std.sys.Fs.make_dir_all(old_ws)?
+            std.sys.Fs.make_dir_all(bad_ws)?
+            std.sys.Fs.make_dir_all("$tc_root/toolchains")?
+        }
+        tc_test_write("$ws/workspace.blood", "Workspace { toolchain: \"99.99.99\", members: [] }\n")?
+        tc_test_write("$old_ws/workspace.blood", "Workspace { toolchain: \"0.0.17\", members: [] }\n")?
+        tc_test_write("$bad_ws/workspace.blood", "Workspace { toolchain: \"v0.0.99\", members: [] }\n")?
+        let disk = system_disk()
+
+        // Missing install and empty toolchain root both run in place when the pin is older;
+        // a newer manifest pin still goes through normal dispatch (fails closed under .Deny).
+        assert toolchain_plan_dispatch(mut disk, ws, ["rewrite", "--to", "99.99.100"], "", "", .None, tc_root, "99.99.100", .Auto) is .RunInPlace { notice: .None }
+        assert toolchain_plan_dispatch(mut disk, ws, ["rewrite", "--to=99.99.100"], "", "", .None, "", "99.99.100", .Deny) is .RunInPlace { notice: .None }
+        assert toolchain_plan_dispatch(mut disk, ws, ["rewrite", "--to", "99.99.99", "--from", "99.99.98"], "", "", .None, tc_root, "99.99.98", .Deny) is .Fail
+
+        // Even when an older pinned toolchain is completely installed, rewrite --to stays on this
+        // binary, while a newer pinned toolchain, plain rewrite --pass, and pre-verb --version exec it.
+        tc_test_make_complete(tc_root, "99.99.99")?
+        assert toolchain_plan_dispatch(mut disk, ws, ["rewrite", "--to", "99.99.100"], "", "", .None, tc_root, "99.99.100", .Deny) is .RunInPlace { notice: .None }
+        assert toolchain_plan_dispatch(mut disk, ws, ["rewrite", "--to", "99.99.99", "--from", "99.99.98"], "", "", .None, tc_root, "99.99.98", .Deny) is .Exec { version: "99.99.99", .. }
+        assert toolchain_plan_dispatch(mut disk, ws, ["rewrite", "--pass", "namespace-semicolon"], "", "", .None, tc_root, "99.99.100", .Deny) is .Exec { version: "99.99.99", .. }
+        assert toolchain_plan_dispatch(mut disk, ws, ["--version", "rewrite", "--to", "99.99.100"], "", "", .None, tc_root, "99.99.100", .Deny) is .Exec { version: "99.99.99", .. }
+
+        // Pins below OLDEST_CHECKOUT_PIN and malformed pins still fail closed.
+        let too_old = toolchain_plan_dispatch(mut disk, old_ws, ["rewrite", "--to", "99.99.100"], "", "", .None, tc_root, "99.99.100", .Auto)
+        assert too_old is .Fail { message } && message.contains(OLDEST_CHECKOUT_PIN)
+        assert toolchain_plan_dispatch(mut disk, bad_ws, ["rewrite", "--to", "99.99.100"], "", "", .None, tc_root, "99.99.100", .Deny) is .Fail
+
+        // Explicit BLOOD_TOOLCHAIN is still honored (both installed and missing).
+        assert toolchain_plan_dispatch(mut disk, ws, ["rewrite", "--to", "99.99.100"], "99.99.99", "", .None, tc_root, "99.99.100", .Deny) is .Exec { version: "99.99.99", .. }
+        assert toolchain_plan_dispatch(mut disk, ws, ["rewrite", "--to", "99.99.100"], "0.0.88", "", .None, tc_root, "99.99.100", .Deny) is .Fail
+    }
+}
+
+test "toolchain_plan_dispatch skips auto-install for --version, -V, and version while execing complete local installs" {
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-dispatch-version")?
+        defer tc_test_rm_rf(root)
+        let tc_root = "$root/blood-home"
+        let ws = "$root/ws"
+        let solo = "$root/solo"
+        let old_ws = "$root/old"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all("$ws/sub")?
+            std.sys.Fs.make_dir_all(solo)?
+            std.sys.Fs.make_dir_all(old_ws)?
+            std.sys.Fs.make_dir_all("$tc_root/toolchains")?
+        }
+        tc_test_write("$ws/workspace.blood", "Workspace { toolchain: \"99.99.99\", members: [\"sub\"] }\n")?
+        tc_test_write("$solo/package.blood", "Package { name: \"solo\", toolchain: \"99.99.99\" }\n")?
+        tc_test_write("$old_ws/workspace.blood", "Workspace { toolchain: \"0.0.17\", members: [] }\n")?
+        let disk = system_disk()
+
+        // Missing manifest-pinned toolchain runs in place for --version / -V / version (both workspace and standalone package),
+        // regardless of auto_install or whether tc_root is configured.
+        let version_argvs: Vec<Vec<str>> = [
+            ["--version"],
+            ["-V"],
+            ["--json", "--version"],
+            ["--version", "--json"],
+            ["--db", "x", "-V"],
+            ["version"],
+        ]
+        for argv in version_argvs {
+            assert toolchain_plan_dispatch(mut disk, "$ws/sub", argv, "", "", .None, tc_root, "0.0.19", .Auto) is .RunInPlace { notice: .None }
+            assert toolchain_plan_dispatch(mut disk, "$ws/sub", argv, "", "", .None, tc_root, "0.0.19", .Deny) is .RunInPlace { notice: .None }
+            assert toolchain_plan_dispatch(mut disk, "$ws/sub", argv, "", "", .None, tc_root, "0.0.19", .Prompt) is .RunInPlace { notice: .None }
+            assert toolchain_plan_dispatch(mut disk, "$ws/sub", argv, "", "", .None, "", "0.0.19", .Auto) is .RunInPlace { notice: .None }
+            assert toolchain_plan_dispatch(mut disk, solo, argv, "", "", .None, tc_root, "0.0.19", .Auto) is .RunInPlace { notice: .None }
+        }
+
+        // Non-version invocations carrying `--version` as a flag value or verb argument still plan Install.
+        assert toolchain_plan_dispatch(mut disk, ws, ["check", "--version"], "", "", .None, tc_root, "0.0.19", .Auto) is .Install { version: "99.99.99", .. }
+        assert toolchain_plan_dispatch(mut disk, ws, ["--db", "--version", "check"], "", "", .None, tc_root, "0.0.19", .Auto) is .Install { version: "99.99.99", .. }
+
+        // Manifest pins below OLDEST_CHECKOUT_PIN run in place for --version / -V instead of failing or downgrading.
+        assert toolchain_plan_dispatch(mut disk, old_ws, ["--version"], "", "", .None, tc_root, "0.0.19", .Auto) is .RunInPlace { notice: .None }
+        assert toolchain_plan_dispatch(mut disk, old_ws, ["-V"], "", "", .None, tc_root, "0.0.19", .Auto) is .RunInPlace { notice: .None }
+        tc_test_make_complete(tc_root, "0.0.17")?
+        assert toolchain_plan_dispatch(mut disk, old_ws, ["--version"], "", "", .None, tc_root, "0.0.19", .Auto) is .RunInPlace { notice: .None }
+
+        // Incomplete manifest-pinned install falls back to RunInPlace for --version without auto-installing.
+        let bin99 = toolchain_bin_path(tc_root, "99.99.99")
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(path_parent_dir(bin99))? }
+        tc_test_write(bin99, "")?
+        tc_test_chmod(bin99)?
+        assert toolchain_plan_dispatch(mut disk, ws, ["--version"], "", "", .None, tc_root, "0.0.19", .Auto) is .RunInPlace { notice: .None }
+
+        // Once completely installed locally, --version / -V exec the pinned binary with no download.
+        tc_test_make_complete(tc_root, "99.99.99")?
+        let hit_argvs: Vec<Vec<str>> = [["--version"], ["-V"], ["--json", "--version"]]
+        for argv in hit_argvs {
+            let hit = toolchain_plan_dispatch(mut disk, "$ws/sub", argv, "", "", .Some("/old/std-store"), tc_root, "0.0.19", .Auto)
+            assert hit is ToolchainDispatchPlan.Exec { version: "99.99.99", bin, unset_std_store: true } && bin == bin99
+        }
+
+        // Symlinked toolchain root is still ignored (never followed) and runs in place for manifest --version.
+        if !(std.os.target() is .Windows) {
+            let sym_root = "$root/sym-blood-home"
+            provide { std.sys.SystemFs } { std.sys.Fs.symlink(tc_root, sym_root)? }
+            assert toolchain_plan_dispatch(mut disk, ws, ["--version"], "", "", .None, sym_root, "0.0.19", .Auto) is .RunInPlace { notice: .None }
+        }
+
+        // Explicit BLOOD_TOOLCHAIN never auto-installs on --version / -V: missing fails closed, installed execs.
+        let env_miss = toolchain_plan_dispatch(mut disk, ws, ["--version"], "0.0.88", "", .None, tc_root, "0.0.19", .Auto)
+        let .Fail { message: env_msg } = env_miss else {
+            assert false
+            return
+        }
+        toolchain_assert_missing_hint(env_msg, "0.0.88")
+        assert toolchain_plan_dispatch(mut disk, ws, ["-V"], "0.0.88", "", .None, tc_root, "0.0.19", .Auto) is .Fail
+        assert toolchain_plan_dispatch(mut disk, ws, ["--version"], "0.0.88", "", .None, "", "0.0.19", .Auto) is .Fail
+        tc_test_make_complete(tc_root, "0.0.88")?
+        let bin88 = toolchain_bin_path(tc_root, "0.0.88")
+        let env_hit = toolchain_plan_dispatch(mut disk, ws, ["--version"], "0.0.88", "", .None, tc_root, "0.0.19", .Auto)
+        assert env_hit is ToolchainDispatchPlan.Exec { version: "0.0.88", bin, .. } && bin == bin88
+        let env_hit_short = toolchain_plan_dispatch(mut disk, ws, ["-V"], "0.0.88", "", .None, tc_root, "0.0.19", .Auto)
+        assert env_hit_short is ToolchainDispatchPlan.Exec { version: "0.0.88", bin, .. } && bin == bin88
+    }
+}
+
+test "toolchain_root_dir_for validates POSIX and Windows home directories" {
+    assert toolchain_root_dir_for(.Posix, "/home/alice") == "/home/alice/.blood"
+    assert toolchain_root_dir_for(.Posix, "/home/alice/") == "/home/alice/.blood"
+    assert toolchain_root_dir_for(.Posix, "/home/alice\\") == "/home/alice\\/.blood"
+    assert toolchain_root_dir_for(.Windows, "C:\\Users\\alice\\AppData\\Local") == "C:\\Users\\alice\\AppData\\Local\\Blood"
+    assert toolchain_root_dir_for(.Windows, "C:\\Users\\alice\\AppData\\Local\\") == "C:\\Users\\alice\\AppData\\Local\\Blood"
+    assert toolchain_root_dir_for(.Windows, "C:/Users/alice/AppData/Local") == "C:/Users/alice/AppData/Local\\Blood"
+
+    for bad_posix in ["", "   ", ".home", "home", " /tmp/h", "/tmp/h ", "/tmp/a\0b", "/tmp/a/../b", "/tmp/./b", "//server/share"] {
+        assert toolchain_root_dir_for(.Posix, bad_posix) == ""
+    }
+    for bad_win in ["", "   ", ".home", "home", " C:\\Users\\a", "C:\\Users\\a ", "C:\\a\0b", "C:\\a\\..\\b", "C:\\.\\b", "\\\\?\\C:\\Users\\a", "\\\\.\\C:\\a", "C:rel", "\\rooted"] {
+        assert toolchain_root_dir_for(.Windows, bad_win) == ""
+    }
+
+    if !(std.os.target() is .Windows) {
+        provide { std.os.Libc } {
+            let prev_home = provide { std.sys.SystemEnv } { std.sys.Env.var("HOME") }
+            defer {
+                match prev_home {
+                    .Some(value) => host_setenv("HOME", value)
+                    .None => host_unsetenv("HOME")
+                }
+            }
+            host_setenv("HOME", "relative/home")
+            assert toolchain_root_dir() == ""
+            host_setenv("HOME", "/tmp/valid-blood-home")
+            assert toolchain_root_dir() == "/tmp/valid-blood-home/.blood"
+        }
+    }
+}
+
+test "toolchain_install_prompt formats source, older-version note, and control bytes" {
+    assert toolchain_install_prompt("0.0.99", .Manifest { path: "/repo/workspace.blood" }, "0.0.22")
+        == "/repo/workspace.blood asks for Blood 0.0.99. Download and run it? [y/N] "
+    assert toolchain_install_prompt("0.0.20", .Manifest { path: "/repo/workspace.blood" }, "0.0.22")
+        == "/repo/workspace.blood asks for Blood 0.0.20, older than this one (0.0.22). Download and run it? [y/N] "
+    assert toolchain_install_prompt("0.0.99", .Env, "0.0.22")
+        == "BLOOD_TOOLCHAIN asks for Blood 0.0.99. Download and run it? [y/N] "
+    assert toolchain_install_prompt("0.0.17", .Env, "0.0.22")
+        == "BLOOD_TOOLCHAIN asks for Blood 0.0.17, older than this one (0.0.22). Download and run it? [y/N] "
+
+    let control_path = "/repo/bad\x1b[31m/workspace.blood"
+    let quoted = std.text.fmt_quoted(control_path)
+    let rendered = toolchain_install_prompt("0.0.99", .Manifest { path: control_path }, "0.0.22")
+    assert rendered == "$quoted asks for Blood 0.0.99. Download and run it? [y/N] "
+    assert !rendered.contains("\x1b")
+}
+
+priv fn toolchain_test_run_confirm(input: [u8], prompt_text: str) -> (bool, Vec<u8>, Vec<u8>, Vec<u8>) fails { std.sys.IoError } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(input)
+        let accepted = toolchain_confirm_install(prompt_text)
+        let rest = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut rest)? > 0 {}
+        (accepted, rest.into_vec(), std.sys.Stdio.Capture.stdout_bytes(), std.sys.Stdio.Capture.stderr_bytes())
+    }
+}
+
+test "toolchain_confirm_install defaults to no, writes stderr only, and stops at newline" {
+    let prompt_text = "BLOOD_TOOLCHAIN asks for Blood 0.0.99. Download and run it? [y/N] "
+    for rejected in ["\n", "\r\n", "", "y", "yes", "YES\r", "n\n", "no\n", "maybe\n", "yes please\n"] {
+        let (accepted, rest, out, err) = toolchain_test_run_confirm(rejected, prompt_text)?
+        assert !accepted
+        assert rest.len() == 0
+        assert out.len() == 0
+        assert err == std.bytes.of_str(prompt_text)
+    }
+    for confirmed in ["y\n", "Y\n", "yes\n", "YES\r\n", "  y  \n"] {
+        let (accepted, rest, out, err) = toolchain_test_run_confirm(confirmed, prompt_text)?
+        assert accepted
+        assert rest.len() == 0
+        assert out.len() == 0
+        assert err == std.bytes.of_str(prompt_text)
+    }
+
+    // Trailing bytes after the first newline remain unread for the dispatched child.
+    let (accepted_tail, rest_tail, out_tail, err_tail) = toolchain_test_run_confirm(b"y\nchild-input\n", prompt_text)?
+    assert accepted_tail
+    assert rest_tail == std.bytes.of_str("child-input\n")
+    assert out_tail.len() == 0
+    assert err_tail == std.bytes.of_str(prompt_text)
+
+    // Overflow past 64 bytes rejects and still drains up to the first newline.
+    let long_input: Vec<u8> = []
+    for _ in 0..70 {
+        long_input.push(' ')
+    }
+    long_input.push_bytes(b"y\nafter")
+    let (accepted_long, rest_long, _, _) = toolchain_test_run_confirm(long_input.view_of(), prompt_text)?
+    assert !accepted_long
+    assert rest_long == std.bytes.of_str("after")
+
+    let invalid_utf8: [u8] = [0xff, 0xfe, '\n']
+    let (accepted_bad, rest_bad, _, _) = toolchain_test_run_confirm(invalid_utf8, prompt_text)?
+    assert !accepted_bad
+    assert rest_bad.len() == 0
+}
+
+test "toolchain_plan_dispatch runs lsp in place with a notice instead of prompting or installing" {
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(host_temp_dir(), "tc-dispatch-lsp")?
+        defer tc_test_rm_rf(root)
+        let tc_root = "$root/blood-home"
+        let ws = "$root/ws"
+        let old_ws = "$root/old"
+        let bad_ws = "$root/bad"
+        let dup_ws = "$root/dup"
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.make_dir_all(ws)?
+            std.sys.Fs.make_dir_all(old_ws)?
+            std.sys.Fs.make_dir_all(bad_ws)?
+            std.sys.Fs.make_dir_all(dup_ws)?
+            std.sys.Fs.make_dir_all("$tc_root/toolchains")?
+        }
+        tc_test_write("$ws/workspace.blood", "Workspace { toolchain: \"99.99.99\", members: [] }\n")?
+        tc_test_write("$old_ws/workspace.blood", "Workspace { toolchain: \"0.0.17\", members: [] }\n")?
+        tc_test_write("$bad_ws/workspace.blood", "Workspace { toolchain: \"v0.0.99\", members: [] }\n")?
+        tc_test_write("$dup_ws/workspace.blood", "Workspace { toolchain: \"0.0.88\", toolchain: \"0.0.99\", members: [] }\n")?
+        let disk = system_disk()
+
+        // A missing manifest-pinned toolchain runs in place with a notice for every install policy.
+        let policies: Vec<ToolchainInstallPolicy> = [.Deny, .Prompt, .Auto]
+        for policy in policies {
+            let plan = toolchain_plan_dispatch(mut disk, ws, ["lsp"], "", "", .None, tc_root, "0.0.22", policy)
+            let .RunInPlace { notice: .Some(message) } = plan else {
+                assert false
+                return
+            }
+            assert message.contains("99.99.99")
+            assert message.contains("0.0.22")
+            toolchain_assert_missing_hint(message, "99.99.99")
+        }
+
+        // Pre-verb --version wins over a trailing lsp token and stays silent.
+        assert toolchain_plan_dispatch(mut disk, ws, ["--version", "lsp"], "", "", .None, tc_root, "0.0.22", .Auto) is .RunInPlace { notice: .None }
+
+        // Empty/invalid toolchain root runs in place with a notice for manifest lsp.
+        let no_root = toolchain_plan_dispatch(mut disk, ws, ["lsp"], "", "", .None, "", "0.0.22", .Auto)
+        assert no_root is .RunInPlace { notice: .Some(message) }
+            && message.contains("99.99.99")
+            && message.contains("is unset or invalid")
+            && message.contains("0.0.22")
+
+        // Manifest pin below OLDEST_CHECKOUT_PIN runs in place with a notice.
+        let too_old = toolchain_plan_dispatch(mut disk, old_ws, ["lsp"], "", "", .None, tc_root, "0.0.22", .Auto)
+        assert too_old is .RunInPlace { notice: .Some(message) }
+            && message.contains("0.0.17")
+            && message.contains(OLDEST_CHECKOUT_PIN)
+            && message.contains("0.0.22")
+
+        // Incomplete install runs in place with a notice.
+        let bin99 = toolchain_bin_path(tc_root, "99.99.99")
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(path_parent_dir(bin99))? }
+        tc_test_write(bin99, "")?
+        tc_test_chmod(bin99)?
+        let incomplete = toolchain_plan_dispatch(mut disk, ws, ["lsp"], "", "", .None, tc_root, "0.0.22", .Auto)
+        let .RunInPlace { notice: .Some(inc_lsp_msg) } = incomplete else {
+            assert false
+            return
+        }
+        toolchain_assert_missing_hint(inc_lsp_msg, "99.99.99")
+
+        // Complete valid manifest pin still execs.
+        tc_test_make_complete(tc_root, "99.99.99")?
+        let hit = toolchain_plan_dispatch(mut disk, ws, ["lsp"], "", "", .None, tc_root, "0.0.22", .Auto)
+        assert hit is .Exec { version: "99.99.99", bin, .. } && bin == bin99
+
+        // Invalid or duplicate manifest pins still fail closed.
+        assert toolchain_plan_dispatch(mut disk, bad_ws, ["lsp"], "", "", .None, tc_root, "0.0.22", .Auto) is .Fail
+        assert toolchain_plan_dispatch(mut disk, dup_ws, ["lsp"], "", "", .None, tc_root, "0.0.22", .Auto) is .Fail
+
+        // Missing explicit BLOOD_TOOLCHAIN fails closed for lsp even with .Auto or .Prompt.
+        for policy in policies {
+            let env_miss = toolchain_plan_dispatch(mut disk, ws, ["lsp"], "0.0.88", "", .None, tc_root, "0.0.22", policy)
+            let .Fail { message: env_lsp_msg } = env_miss else {
+                assert false
+                return
+            }
+            toolchain_assert_missing_hint(env_lsp_msg, "0.0.88")
+        }
+    }
+}
+
+test "toolchain missing hints name install.ps1 on Windows and toolchain install on POSIX" {
+    let policies: Vec<ToolchainInstallPolicy> = [.Deny, .Prompt, .Auto]
+    for policy in policies {
+        let win_msg = toolchain_missing_message_for(.Windows, "9.9.9", policy)
+        assert win_msg.contains("tools/install/install.ps1 -InstallRoot")
+        assert win_msg.contains("v9.9.9")
+        assert win_msg.contains("BLOOD_TOOLCHAIN=local")
+        assert !win_msg.contains("blood toolchain install")
+        assert !win_msg.contains("BLOOD_TOOLCHAIN_AUTO=1")
+    }
+    let posix_prompt = toolchain_missing_message_for(.Linux, "9.9.9", .Prompt)
+    assert posix_prompt.contains("blood toolchain install 9.9.9")
+    assert posix_prompt.contains("BLOOD_TOOLCHAIN_AUTO=1")
+    let win_lsp = toolchain_lsp_missing_notice_for(.Windows, "9.9.9", "0.0.22")
+    assert win_lsp.contains("tools/install/install.ps1 -InstallRoot")
+    assert win_lsp.contains("0.0.22")
+    assert !win_lsp.contains("blood toolchain install")
+    let posix_lsp = toolchain_lsp_missing_notice_for(.Linux, "9.9.9", "0.0.22")
+    assert posix_lsp.contains("blood toolchain install 9.9.9")
+}

@@ -1,0 +1,137 @@
+namespace bsqlite;
+
+priv fn connection_int(mut db: Database, sql: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let result = db.query(sql)?
+    if result.cell(0, 0) is .Some && result.rows[0].vals[0] is .Int(n) { return n }
+    fail Error.Corrupt
+}
+
+priv fn connection_contended(path: str, writer: bool) -> bool needs { std.sys.Fs } {
+    let db = try {
+        if writer { Database.open_writer(path, "")? } else { Database.open(path)? }
+    } catch { e => return e is .Busy }
+    Database.close(move db)
+    false
+}
+
+test "connection retains earlier changes after failed VALUES, UPDATE and CREATE UNIQUE INDEX" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        assert !std.sys.Fs.exists("/db")?
+        assert db.exec("; ; -- nothing")?.rows == 0
+        let _ = db.exec("CREATE TABLE q(k INTEGER PRIMARY KEY,v INT UNIQUE,x INT); BEGIN; INSERT INTO q VALUES(1,7,1)")?
+        let bad = try db.exec("INSERT INTO q VALUES(2,8,1),(3,7,2) RETURNING k; COMMIT")
+        assert bad is .Err(.Constraint)
+        assert connection_int(mut db, "SELECT count(*) FROM q")? == 1
+        let _ = db.exec("SAVEPOINT a; INSERT INTO q VALUES(4,9,1)")?
+        assert (try db.exec("UPDATE q SET v=10 RETURNING v")) is .Err(.Constraint)
+        assert connection_int(mut db, "SELECT sum(v) FROM q")? == 16
+        assert (try db.exec("CREATE UNIQUE INDEX ix ON q(x)")) is .Err(.Constraint)
+        assert connection_int(mut db, "SELECT count(*) FROM sqlite_schema WHERE name='ix'")? == 0
+        let _ = db.exec("ROLLBACK TO a; RELEASE a; INSERT INTO q VALUES(4,9,1); COMMIT")?
+        assert connection_int(mut db, "SELECT sum(v) FROM q")? == 16
+        assert (try db.exec("INSERT INTO q VALUES(5,10,1),(6,9,1)")) is .Err(.Constraint)
+        assert !in_transaction(db.session.pager)
+        assert connection_int(mut db, "SELECT count(*) FROM q")? == 2
+        assert (try db.exec("SELECT abs(-9223372036854775808)")) is .Err(.IntegerOverflow)
+    }
+}
+
+test "connection holds file rights between calls; close aborts a pending transaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("db-lease")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let exclusive = std.os.target_os() == 2u8
+        {
+            let db = Database.open_writer(path, dir)?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE q(k INTEGER PRIMARY KEY, v); INSERT INTO q VALUES(2,42)")?
+            assert connection_contended(path, true) == exclusive
+            assert connection_contended(path, false) == exclusive
+            let _ = db.exec("BEGIN; UPDATE q SET v=17")?
+            assert connection_int(mut db, "SELECT v FROM q")? == 17
+        }
+        let r = Database.open(path)?
+        defer Database.close(move r)
+        assert connection_contended(path, true) == exclusive
+        assert (try r.exec("DELETE FROM q")) is .Err(.Transaction)
+        assert connection_int(mut r, "SELECT v FROM q")? == 42
+    }
+}
+
+test "connection point projections follow changed slots and schema rollback" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE q(k INTEGER PRIMARY KEY, v, x); INSERT INTO q VALUES(1,11,22)")?
+        let arg: Vec<OwnedVal> = [.Int(1)]
+        let point = "SELECT v FROM q WHERE k=?1"
+        let first = db.query_params(point, arg.view_of())?
+        assert first.rows[0].vals[0] is .Int(x) && x == 11
+        let _ = db.exec("SAVEPOINT s; DROP TABLE q; CREATE TABLE q(k INTEGER PRIMARY KEY, x, v); INSERT INTO q VALUES(1,33,44)")?
+        let second = db.query_params(point, arg.view_of())?
+        assert second.rows[0].vals[0] is .Int(x) && x == 44
+        let _ = db.exec("ROLLBACK TO s; RELEASE s; VACUUM MAIN")?
+        let last = db.query_params(point, arg.view_of())?
+        assert last.rows[0].vals[0] is .Int(x) && x == 11
+        assert (try db.query(point)) is .Err(.Usage)
+    }
+}
+
+test "connection refuses a substituted file before a new edit" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(v); INSERT INTO t VALUES(1)")?
+        std.sys.Fs.rename("/db", "/old")?
+        std.sys.Fs.write("/db", [])?
+        assert (try db.exec("UPDATE t SET v=3")) is .Err(.Busy)
+        assert std.sys.Fs.stat("/db")?.len == 0
+    }
+}
+
+test "connection cannot keep writing after publisher failure" {
+    provide { TraceDisk } {
+        provide { std.sys.SimFs } {
+            let db = Database.open_writer("/db", "/")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE q(k); INSERT INTO q VALUES(0)")?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1, space: 0 })
+            assert (try db.exec("UPDATE q SET k=1")) is .Err(.Io)
+            assert db.session.pager.phase is .Poisoned
+            assert (try db.exec("ROLLBACK")) is .Err(.Io)
+            assert (try db.query("SELECT * FROM q")) is .Err(.Io)
+        }
+    }
+}
+
+test "connection carries closed physical ownership through WAL successors, not across opens" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(k INTEGER PRIMARY KEY,v INT); INSERT INTO t VALUES(1,0); PRAGMA journal_mode=WAL")?
+        for start in [0i64, 32] {
+            let db = Database.open_writer("/db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=FULL")?
+            let seen = db.session.pager.observed
+            assert seen.admissions == 1
+            assert seen.closed == 1
+            assert seen.claims == 2
+            assert seen.visits >= 2
+            assert seen.successors == 0
+            for i in 1..33u64 {
+                let _ = db.exec("BEGIN IMMEDIATE; UPDATE t SET v=v+1 WHERE k=1; COMMIT")?
+                assert vs_proven(db.session.pager)
+                let now = db.session.pager.observed
+                assert now.admissions == seen.admissions
+                assert now.visits == seen.visits
+                assert now.claims == seen.claims
+                assert now.catalogs == seen.catalogs
+                assert now.successors == i
+            }
+            assert connection_int(mut db, "SELECT v FROM t")? == start + 32
+        }
+    }
+}

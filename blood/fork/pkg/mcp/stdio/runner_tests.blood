@@ -1,0 +1,396 @@
+/// Unit tests for `mcp.stdio.Runner` using `Stdio.Capture` and `Stdio.BrokenPipe`.
+namespace mcp.stdio
+
+priv fn make_session(max_bytes: u64) -> mcp.Session fails { mcp.Error } {
+    let tool = mcp.Tool.new("echo", "Echo.", mcp.Schema.empty_object())
+    let catalog = mcp.Catalog.new(tools: [move tool])?
+    let config = mcp.Session.Config {
+        max_message_bytes: max_bytes,
+        ..mcp.Session.Config.new("echo-srv", "0.1.0")
+    }
+    mcp.Session.new(move config, move catalog)?
+}
+
+priv fn init_line() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"#)
+    b.push_str(r#""protocolVersion":"2025-11-25","capabilities":{},"#)
+    b.push_str(r#""clientInfo":{"name":"t","version":"1"}}}"#)
+    b.into_str_lossy()
+}
+
+test "Runner serves initialize, tool call, and EOF line without trailing newline" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("\r\n")
+        std.sys.Stdio.Capture.feed_text(init_line())
+        std.sys.Stdio.Capture.feed_text("\r\n\n")
+        std.sys.Stdio.Capture.feed_text(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+        )
+        // Final request intentionally has no trailing newline.
+        std.sys.Stdio.Capture.feed_text(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo"}}"#,
+        )
+
+        let session = make_session(mcp.DEFAULT_MAX_MESSAGE_BYTES)?
+        let runner = Runner.new()
+        assert runner.stop_reason() == .Running
+
+        let saw_init = false
+        let saw_call = false
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .Initialized => { saw_init = true }
+                .CallTool(call) => {
+                    saw_call = true
+                    assert session.reply_tool(call.id, mcp.Tool.Result.text("pong")) == .Queued
+                }
+                _ => ()
+            }
+        }
+        assert saw_init
+        assert saw_call
+        assert runner.stop_reason() == .Eof
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        let lines = text.lines()
+        assert lines.len() == 2
+        assert jsonrpc.parse_response(lines[0])?.is_ok()
+        let r2 = jsonrpc.parse_response(lines[1])?
+        assert r2.id == jsonrpc.Id.int(2)
+        assert r2.is_ok()
+    }
+}
+
+test "Runner reads 1-byte chunks and flushes mid-handler progress" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(init_line())
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"#,
+        )
+        std.sys.Stdio.Capture.feed_text(r#""name":"echo","_meta":{"progressToken":7}}}"#)
+        std.sys.Stdio.Capture.feed_text("\r\n")
+
+        let session = make_session(1024)?
+        let runner = Runner.new(Config { read_chunk_bytes: 1 })
+        while runner.next(mut session)? is .Some(event) {
+            if move event is .CallTool(call) {
+                assert session.notify_progress(call.id, mcp.Progress { progress: 1.0 })
+                assert runner.flush(mut session)?
+                let mid = std.sys.Stdio.Capture.stdout_text()?.lines()
+                assert mid.len() == 2
+                assert session.reply_tool(call.id, mcp.Tool.Result.text("done")) == .Queued
+            }
+        }
+        assert runner.stop_reason() == .Eof
+        assert std.sys.Stdio.Capture.stdout_text()?.lines().len() == 3
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+test "Runner uses session.max_message_bytes for overlong resync and EOF" {
+    provide { std.sys.Stdio.Capture } {
+        let too_long = std.bytes.Bytes.new()
+        too_long.resize(80, 'x')
+        too_long.push_byte('\n')
+        std.sys.Stdio.Capture.feed(too_long.view_of())
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n")
+        let eof_long = std.bytes.Bytes.new()
+        eof_long.resize(80, 'y')
+        std.sys.Stdio.Capture.feed(eof_long.view_of())
+
+        let session = make_session(64)?
+        let runner = Runner.new(Config { read_chunk_bytes: 17 })
+        assert runner.next(mut session)? is .None
+        assert runner.stop_reason() == .Eof
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 3
+        assert jsonrpc.parse_response(lines[0])?.error() is .Some(e0)
+            && e0.code == jsonrpc.ERR_INVALID_REQUEST
+        assert jsonrpc.parse_response(lines[1])?.is_ok()
+        assert jsonrpc.parse_response(lines[2])?.error() is .Some(e2)
+            && e2.code == jsonrpc.ERR_INVALID_REQUEST
+    }
+}
+
+test "Runner replies -32700 on invalid UTF-8 and lone surrogate without exiting" {
+    provide { std.sys.Stdio.Capture } {
+        let bad: [u8; 4] = ['{', 0xff, '}', '\n']
+        std.sys.Stdio.Capture.feed(bad)
+        std.sys.Stdio.Capture.feed_text(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\\uD800\"}\n",
+        )
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+
+        let session = make_session(1024)?
+        let runner = Runner.new()
+        assert runner.next(mut session)? is .None
+        assert runner.stop_reason() == .Eof
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 3
+        let r0 = jsonrpc.parse_response(lines[0])?
+        assert r0.id.is_null() && r0.error() is .Some(e0) && e0.code == jsonrpc.ERR_PARSE_ERROR
+        let r1 = jsonrpc.parse_response(lines[1])?
+        assert r1.id.is_null() && r1.error() is .Some(e1) && e1.code == jsonrpc.ERR_PARSE_ERROR
+        assert jsonrpc.parse_response(lines[2])?.is_ok()
+    }
+}
+
+test "Runner handles Stdio.BrokenPipe cleanly" {
+    provide { std.sys.Stdio.BrokenPipe } {
+        let session = make_session(1024)?
+        assert session.feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}") is .None
+        let runner = Runner.new()
+        assert !runner.flush(mut session)?
+        assert runner.stop_reason() == .BrokenPipe
+        assert runner.next(mut session)? is .None
+        assert !runner.flush(mut session)?
+    }
+
+    provide { std.sys.Stdio.BrokenPipe } {
+        let session = make_session(1024)?
+        assert session.feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}") is .None
+        let runner = Runner.new()
+        assert runner.next(mut session)? is .None
+        assert runner.stop_reason() == .BrokenPipe
+    }
+}
+
+priv fn outbound_text(text: str) -> mcp.Outbound {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    mcp.Outbound { kind: .Notification, bytes }
+}
+
+test "write_frames rejects embedded CR and LF before writing any frame" {
+    provide { std.sys.Stdio.Capture } {
+        let r_lf = Runner.new()
+        let bad_lf: Vec<mcp.Outbound> = [
+            outbound_text("{\"first\":1}"),
+            outbound_text("{\"second\":2}\n"),
+            outbound_text("{\"third\":3}"),
+        ]
+        assert (try enqueue_frames(mut r_lf, move bad_lf))
+            is .Err(Error { kind: .EmbeddedNewline, .. })
+        assert r_lf.pending_state == .HasNewline
+        assert r_lf.pending_out.len() == 3
+        assert r_lf.pending_out.get(0) is .Some(f0)
+            && std.bytes.eq(f0.bytes.view_of(), "{\"first\":1}")
+        assert r_lf.pending_out.get(1) is .Some(f1)
+            && std.bytes.eq(f1.bytes.view_of(), "{\"second\":2}\n")
+        assert r_lf.pending_out.get(2) is .Some(f2)
+            && std.bytes.eq(f2.bytes.view_of(), "{\"third\":3}")
+        assert (try write_frames(mut r_lf)) is .Err(Error { kind: .EmbeddedNewline, .. })
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let r_cr = Runner.new()
+        let bad_cr: Vec<mcp.Outbound> = [
+            outbound_text("{\"first\":1}"),
+            outbound_text("{\"second\":\r2}"),
+        ]
+        assert (try enqueue_frames(mut r_cr, move bad_cr))
+            is .Err(Error { kind: .EmbeddedNewline, .. })
+        assert r_cr.pending_state == .HasNewline
+        assert r_cr.pending_out.len() == 2
+        assert (try write_frames(mut r_cr)) is .Err(Error { kind: .EmbeddedNewline, .. })
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let r_ok = Runner.new()
+        let good: Vec<mcp.Outbound> = [outbound_text("{\"a\":1}"), outbound_text("{\"b\":2}")]
+        enqueue_frames(mut r_ok, move good)?
+        assert r_ok.pending_state == .Clean
+        assert write_frames(mut r_ok)?
+        assert r_ok.pending_out.is_empty()
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"a\":1}\n{\"b\":2}\n"
+    }
+}
+
+test "Runner.next rejects zero read_chunk_bytes" {
+    provide { std.sys.Stdio.Capture } {
+        let session = make_session(1024)?
+        let runner = Runner.new(Config { read_chunk_bytes: 0 })
+        assert (try runner.next(mut session)) is .Err(Error { kind: .InvalidConfig, .. })
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+@derive(Copy)
+priv enum ProbeOutcome {
+    Forward
+    BrokenPipe
+    IoFailure
+    FailSecondId
+}
+
+/// Fails unprotected `write_out` calls so tests verify `Runner` uses `write_out_no_sigpipe`.
+priv layer Stdio.NoSigpipeProbe(outcome: ProbeOutcome): std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EIO, "<unprotected>")
+    }
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        match outcome {
+            .Forward => std.sys.Stdio.write_out(bytes)?,
+            .BrokenPipe => fail std.sys.io_of(std.os.EPIPE, "<stdout>"),
+            .IoFailure => fail std.sys.io_of(std.os.EIO, "<stdout>"),
+            .FailSecondId => {
+                if std.bytes.find(bytes, 0, bytes.len(), r#""id":2"#) < bytes.len() {
+                    fail std.sys.io_of(std.os.EIO, "<stdout>")
+                }
+                std.sys.Stdio.write_out(bytes)?
+            }
+        }
+    }
+    ..
+}
+
+test "Runner writes via write_out_no_sigpipe and distinguishes BrokenPipe from I/O errors" {
+    provide { std.sys.Stdio.Capture } {
+        provide { Stdio.NoSigpipeProbe(.Forward) } {
+            let session = make_session(1024)?
+            session.reject_oversized()
+            let runner = Runner.new()
+            assert runner.flush(mut session)?
+            assert runner.stop_reason() == .Running
+        }
+        assert !std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+
+    provide { std.sys.Stdio.Capture } {
+        provide { Stdio.NoSigpipeProbe(.BrokenPipe) } {
+            let session = make_session(1024)?
+            session.reject_oversized()
+            let runner = Runner.new()
+            assert !runner.flush(mut session)?
+            assert runner.stop_reason() == .BrokenPipe
+        }
+    }
+
+    provide { std.sys.Stdio.Capture } {
+        provide { Stdio.NoSigpipeProbe(.IoFailure) } {
+            let session = make_session(1024)?
+            session.reject_oversized()
+            let runner = Runner.new()
+            let .Err(Error { kind: .Io, message }) = try runner.flush(mut session) else {
+                assert false
+                return
+            }
+            assert message.starts_with("<stdout>:")
+            assert runner.stop_reason() == .Running
+        }
+    }
+}
+
+test "Runner.flush retains unsent frames in FIFO order after I/O failure" {
+    provide { std.sys.Stdio.Capture } {
+        let session = make_session(1024)?
+        assert session.feed(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#) is .None
+        assert session.feed(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#) is .None
+        let runner = Runner.new()
+
+        provide { Stdio.NoSigpipeProbe(.IoFailure) } {
+            assert (try runner.flush(mut session)) is .Err(Error { kind: .Io, .. })
+        }
+        assert !session.has_outbound()
+        assert runner.stop_reason() == .Running
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert runner.pending_out.len() == 2
+        assert runner.pending_state == .Clean
+
+        provide { Stdio.NoSigpipeProbe(.FailSecondId) } {
+            assert (try runner.flush(mut session)) is .Err(Error { kind: .Io, .. })
+        }
+        assert runner.pending_out.len() == 1
+        assert runner.pending_state == .Clean
+        let partial = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert partial.len() == 1
+        assert jsonrpc.parse_response(partial[0])?.id == jsonrpc.Id.int(1)
+
+        assert session.feed(r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#) is .None
+        provide { Stdio.NoSigpipeProbe(.Forward) } {
+            assert runner.flush(mut session)?
+        }
+        assert runner.pending_out.is_empty()
+        assert !session.has_outbound()
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 3
+        assert jsonrpc.parse_response(lines[0])?.id == jsonrpc.Id.int(1)
+        assert jsonrpc.parse_response(lines[1])?.id == jsonrpc.Id.int(2)
+        assert jsonrpc.parse_response(lines[2])?.id == jsonrpc.Id.int(3)
+    }
+
+    provide { std.sys.Stdio.Capture } {
+        let session = make_session(1024)?
+        assert session.feed(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#) is .None
+        assert session.feed(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#) is .None
+        let runner = Runner.new()
+        provide { Stdio.NoSigpipeProbe(.IoFailure) } {
+            assert (try runner.flush(mut session)) is .Err(Error { kind: .Io, .. })
+        }
+        assert runner.pending_out.len() == 2
+        provide { Stdio.NoSigpipeProbe(.BrokenPipe) } {
+            assert !runner.flush(mut session)?
+        }
+        assert runner.stop_reason() == .BrokenPipe
+        assert runner.pending_out.is_empty()
+        assert runner.pending_out.capacity() == 0
+    }
+}
+
+test "Runner.flush retains frames on embedded newline without draining newer output" {
+    provide { std.sys.Stdio.Capture } {
+        let session = make_session(1024)?
+        let runner = Runner.new()
+        let initial: Vec<mcp.Outbound> = [
+            outbound_text(r#"{"first":1}"#),
+            outbound_text("{\"bad\":2}\n"),
+        ]
+        assert (try enqueue_frames(mut runner, move initial))
+            is .Err(Error { kind: .EmbeddedNewline, .. })
+        assert runner.pending_state == .HasNewline
+        assert session.feed(r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#) is .None
+
+        assert (try runner.flush(mut session)) is .Err(Error { kind: .EmbeddedNewline, .. })
+        assert (try runner.flush(mut session)) is .Err(Error { kind: .EmbeddedNewline, .. })
+        assert runner.pending_out.len() == 2
+        assert session.has_outbound()
+        assert runner.stop_reason() == .Running
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        assert (try runner.next(mut session)) is .Err(Error { kind: .EmbeddedNewline, .. })
+        assert runner.pending_out.len() == 2
+        assert session.has_outbound()
+        assert runner.stop_reason() == .Running
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+
+    provide { std.sys.Stdio.Capture } {
+        let session = make_session(1024)?
+        assert session.feed(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#) is .None
+        let runner = Runner.new()
+        provide { Stdio.NoSigpipeProbe(.IoFailure) } {
+            assert (try runner.flush(mut session)) is .Err(Error { kind: .Io, .. })
+        }
+        assert runner.pending_out.len() == 1
+        assert runner.pending_state == .Clean
+
+        assert (try enqueue_frames(mut runner, [outbound_text("{\"bad\":2}\n")]))
+            is .Err(Error { kind: .EmbeddedNewline, .. })
+        assert runner.pending_state == .HasNewline
+        assert runner.pending_out.len() == 2
+        assert (try runner.flush(mut session)) is .Err(Error { kind: .EmbeddedNewline, .. })
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}

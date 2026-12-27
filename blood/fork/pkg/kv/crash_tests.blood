@@ -1,0 +1,333 @@
+/// Deterministic 64-seed `SimFs` power-loss suite cutting `commit`, `flush`, `compact`, `blob_gc`,
+/// and `manifest_roll`. Proves reopened DB always equals a valid committed prefix with zero lost
+/// committed writes, zero corruption, and zero partial transactions.
+namespace kv
+
+priv struct ModelRow { priv key: Vec<u8>, priv val: Vec<u8> }
+priv struct ModelSnap { priv rows: Vec<ModelRow> }
+
+priv fn m_set(mut rows: Vec<ModelRow>, key: [u8], val: [u8]) {
+    for i in 0u64..rows.len() {
+        if std.bytes.eq(rows[i].key.view_of(), key) {
+            rows[i].val = owned_vec(val); return
+        }
+    }
+    rows.push(ModelRow { key: owned_vec(key), val: owned_vec(val) })
+}
+
+priv fn m_del(mut rows: Vec<ModelRow>, key: [u8]) {
+    let kept: Vec<ModelRow> = Vec.with_capacity<ModelRow>(rows.len())
+    for i in 0u64..rows.len() {
+        if !std.bytes.eq(rows[i].key.view_of(), key) {
+            kept.push(ModelRow {
+                key: owned_vec(rows[i].key.view_of()),
+                val: owned_vec(rows[i].val.view_of()),
+            })
+        }
+    }
+    rows = kept
+}
+
+priv fn m_snap(rows: [ModelRow]) -> ModelSnap {
+    let out: Vec<ModelRow> = Vec.with_capacity<ModelRow>(rows.len)
+    for i in 0u64..rows.len {
+        out.push(ModelRow {
+            key: owned_vec(rows[i].key.view_of()),
+            val: owned_vec(rows[i].val.view_of()),
+        })
+    }
+    out.sort_by(|a: ModelRow, b: ModelRow| -> std.Ordering {
+        std.bytes.cmp(a.key.view_of(), b.key.view_of())
+    })
+    ModelSnap { rows: out }
+}
+
+priv fn m_matches(got: [Entry], want: ModelSnap) -> bool {
+    if got.len != want.rows.len() { return false }
+    for i in 0u64..got.len {
+        let ok: bool = std.bytes.eq(got[i].key.view_of(), want.rows[i].key.view_of())
+            && std.bytes.eq(got[i].value.view_of(), want.rows[i].val.view_of())
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn ct_key(idx: u64) -> Vec<u8> {
+    let s: str = "k"
+    s.push("${(idx / 10u64) % 10u64}${idx % 10u64}")
+    std.bytes.of_str(s)
+}
+
+priv fn ct_val(seed: u64, step: u64, large: bool) -> Vec<u8> {
+    let len: u64 = if large { 1200u64 } else { 24u64 }
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    for i in 0u64..len {
+        out.push(((seed.wrapping_mul(13u64) + step.wrapping_mul(7u64) + i) & 255u64).to_u8())
+    }
+    out
+}
+
+priv fn ct_open(dir: str, opts: Config) -> Result<KvDb, Error> needs { std.sys.Fs } {
+    try { Result<KvDb, Error>.Ok { value: KvDb.open_with(dir, opts)? } }
+    catch { e => Result<KvDb, Error>.Err { error: e } }
+}
+
+priv fn check_matches_prefix(dir: str, cfg: Config, history: [ModelSnap], min_committed: u64) -> Option<str> needs { std.sys.Fs } {
+    let db: KvDb = match ct_open(dir, cfg) {
+        Result.Ok { value } => value
+        Result.Err { .. } => return Option.Some("reopen")
+    }
+    let stage: str = "fault"
+    let fail_stage: Option<str> = try {
+        stage = "fsck"
+        db.fsck()?
+        stage = "scan"
+        let got: Vec<Entry> = db.scan(.None, .None)?
+        let matched: bool = false
+        for i in min_committed..history.len {
+            if m_matches(got.view_of(), history[i]) { matched = true; break }
+        }
+        if !matched {
+            Option.Some("prefix")
+        } else {
+            stage = "post_crash_put"
+            db.put(b"__post_crash__", b"ok")?
+            stage = "post_crash_get"
+            let v: Vec<u8> = db.get(b"__post_crash__")? ?? fail Error.Corrupt
+            if std.bytes.eq(v.view_of(), b"ok") { Option.None } else { Option.Some("post_crash_value") }
+        }
+    } catch { e => { let _: Error = e; Option.Some(stage) } }
+    let _ = (try db.close()).ok()
+    fail_stage
+}
+
+priv fn verify_matches_prefix(dir: str, cfg: Config, history: [ModelSnap], min_committed: u64) -> bool needs { std.sys.Fs } {
+    check_matches_prefix(dir, cfg, history, min_committed) is Option.None
+}
+
+priv fn run_crash_seed(mut t: std.Tape) -> bool needs { std.sim.Disk } {
+    let tag: u64 = t.pick(256u64)
+    let use_blake3: bool = t.bool()
+    let use_ordered: bool = t.bool()
+    let phase_cut: u64 = t.pick(8u64)
+    t.show("tag", tag)
+    t.show("checksum", if use_blake3 { "blake3" } else { "xxh64" })
+    t.show("durability", if use_ordered { "ordered" } else { "stable" })
+    t.show("phase_cut", phase_cut)
+    let cfg: Config = Config {
+        memtable_bytes: 16_384u64, blob_threshold: 1024u64, l0_trigger: 2u32,
+        l1_max_bytes: 4096u64, level_ratio: 2u64, target_file_bytes: 4096u64,
+        checksum: if !use_blake3 { ChecksumKind.Xxh64 } else { ChecksumKind.Blake3 },
+        durability: if !use_ordered { Durability.Stable } else { Durability.Ordered }, verify_on_open: VerifyMode.Full, auto_compact: false,
+    }
+    let dir: str = "/simdb"
+    let model: Vec<ModelRow> = Vec.new<ModelRow>()
+    let history: Vec<ModelSnap> = Vec.new<ModelSnap>()
+    let init_snap: ModelSnap = m_snap(model.view_of())
+    history.push(move init_snap)
+    let durable_idx: u64 = 0u64
+    let open_ok: bool = true
+    let stopped: bool = false
+
+    provide { std.sys.SimFs } {
+        match ct_open(dir, cfg) {
+            Result.Err { .. } => { open_ok = false }
+            Result.Ok { value } => {
+                let db: KvDb = value
+                for step in 0u64..8u64 {
+                    if t.draw_limit_hit() { stopped = true; break }
+                    let k1_i: u64 = t.pick(12u64)
+                    if t.draw_limit_hit() { stopped = true; break }
+                    let large: bool = t.pick(3u64) == 0u64
+                    if t.draw_limit_hit() { stopped = true; break }
+                    let do_del: bool = t.pick(4u64) == 1u64
+                    let k1: Vec<u8> = ct_key(k1_i)
+                    let k2: Vec<u8> = ct_key((k1_i + 5u64) % 12u64)
+                    let v1: Vec<u8> = ct_val(tag, step, large)
+                    if step == phase_cut {
+                        if t.draw_limit_hit() { stopped = true; break }
+                        let cut_op: u64 = 1u64 + t.pick(6u64)
+                        t.show("cut_op", cut_op)
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut_op, space: 0u64 })
+                    }
+                    let next_m: Vec<ModelRow> = m_snap(model.view_of()).rows
+                    let batch: WriteBatch = WriteBatch.new()
+                    {
+                        batch.put(k1.view_of(), v1.view_of())
+                        m_set(mut next_m, k1.view_of(), v1.view_of())
+                        if do_del {
+                            batch.delete(k2.view_of()); m_del(mut next_m, k2.view_of())
+                        } else {
+                            let v2: Vec<u8> = ct_val(tag + 7u64, step, false)
+                            batch.put(k2.view_of(), v2.view_of()); m_set(mut next_m, k2.view_of(), v2.view_of())
+                        }
+                    }
+                    let cand: ModelSnap = m_snap(next_m.view_of())
+                    history.push(move cand)
+                    if !(try { db.write_batch(batch)?; true } catch { e => { let _: Error = e; false } }) { break }
+                    model = next_m
+                    durable_idx = history.len() - 1u64
+                    if step == 2u64 || step == 5u64 {
+                        if !(try { db.flush()?; true } catch { e => { let _: Error = e; false } }) { break }
+                    }
+                    if step == 4u64 {
+                        if !(try { let _ = db.compact_step()?; true } catch { e => { let _: Error = e; false } }) { break }
+                    }
+                    if step == 6u64 {
+                        if t.draw_limit_hit() { stopped = true; break }
+                        let target: u8 = if t.bool() { 1u8 } else { 3u8 }
+                        if !(try { db.compact_to_level(target)?; true } catch { e => { let _: Error = e; false } }) { break }
+                    }
+                    if step == 7u64 {
+                        if !(try { let _ = db.blob_gc(1u64)?; true } catch { e => { let _: Error = e; false } }) { break }
+                    }
+                }
+                let _ = (try db.close()).ok()
+            }
+        }
+    }
+    if !open_ok {
+        t.show("stage", "open")
+        return false
+    }
+    if stopped { return true }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+    std.sim.Disk.crash_from(mut t)
+    provide { std.sys.SimFs } {
+        match check_matches_prefix(dir, cfg, history.view_of(), durable_idx) {
+            Option.None => true,
+            Option.Some(stage) => {
+                t.show("stage", stage)
+                t.show("durable_idx", durable_idx)
+                false
+            },
+        }
+    }
+}
+
+priv fn run_every_op_cut(cut: u64) -> bool needs { std.sim.Disk } {
+    let opts: Config = Config {
+        blob_threshold: 1024u64, auto_compact: false, verify_on_open: VerifyMode.Full,
+    }
+    let model: Vec<ModelRow> = Vec.new<ModelRow>()
+    let history: Vec<ModelSnap> = Vec.new<ModelSnap>()
+    let ready: bool = false
+    provide { std.sys.SimFs } {
+        match ct_open("/cut", opts) {
+            Result.Err { .. } => ()
+            Result.Ok { value } => {
+            let db: KvDb = value
+            let big: Vec<u8> = ct_val(cut, 1u64, true)
+            let big2: Vec<u8> = ct_val(cut, 2u64, true)
+            ready = try {
+                {
+                    db.put(b"a", big.view_of())?; m_set(mut model, b"a", big.view_of())
+                    db.put(b"b", b"small")?; m_set(mut model, b"b", b"small")
+                }
+                db.flush()?
+                {
+                    db.put(b"a", big2.view_of())?; m_set(mut model, b"a", big2.view_of())
+                    db.put(b"c", b"after")?; m_set(mut model, b"c", b"after")
+                }
+                true
+            } catch { e => { let _: Error = e; false } }
+            if ready {
+                let s: ModelSnap = m_snap(model.view_of())
+                history.push(move s)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64 })
+                let _: bool = try { db.flush()?; db.compact()?; let _ = db.blob_gc(1u64)?; true } catch { e => { let _: Error = e; false } }
+            }
+            let _ = (try db.close()).ok()
+            }
+        }
+    }
+    if !ready { return false }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+    std.sim.Disk.crash(cut.wrapping_mul(11400714819323198485u64))
+    provide { std.sys.SimFs } {
+        verify_matches_prefix("/cut", opts, history.view_of(), 0u64)
+    }
+}
+
+priv fn run_async_crash(mut t: std.Tape) -> bool needs { std.sim.Disk } {
+    let tag: u64 = t.pick(256u64)
+    t.show("tag", tag)
+    let cfg: Config = Config { durability: Durability.Async, verify_on_open: VerifyMode.Full }
+    let model: Vec<ModelRow> = Vec.new<ModelRow>()
+    let history: Vec<ModelSnap> = Vec.new<ModelSnap>()
+    let ready: bool = false
+    provide { std.sys.SimFs } {
+        match ct_open("/async", cfg) {
+            Result.Err { .. } => ()
+            Result.Ok { value } => {
+            let db: KvDb = value
+            ready = try {
+                let b0: WriteBatch = WriteBatch.new(); b0.put(b"base", b"synced")
+                db.write_batch_with(b0, Durability.Stable)?
+                m_set(mut model, b"base", b"synced")
+                let s0: ModelSnap = m_snap(model.view_of())
+                history.push(move s0)
+                for i in 0u64..4u64 {
+                    let k1: Vec<u8> = ct_key(i * 2u64)
+                    let k2: Vec<u8> = ct_key(i * 2u64 + 1u64)
+                    let v: Vec<u8> = ct_val(tag, i, false)
+                    let bi: WriteBatch = WriteBatch.new()
+                    {
+                        bi.put(k1.view_of(), v.view_of()); bi.put(k2.view_of(), v.view_of())
+                        m_set(mut model, k1.view_of(), v.view_of()); m_set(mut model, k2.view_of(), v.view_of())
+                    }
+                    db.write_batch_with(bi, Durability.Async)?
+                    let si: ModelSnap = m_snap(model.view_of())
+                    history.push(move si)
+                }
+                true
+            } catch { e => { let _: Error = e; false } }
+            let _ = (try db.close()).ok()
+            }
+        }
+    }
+    if !ready {
+        t.show("stage", "setup")
+        return false
+    }
+    std.sim.Disk.crash_from(mut t)
+    provide { std.sys.SimFs } {
+        match check_matches_prefix("/async", cfg, history.view_of(), 0u64) {
+            Option.None => true,
+            Option.Some(stage) => {
+                t.show("stage", stage)
+                false
+            },
+        }
+    }
+}
+
+test "64-seed SimFs power-loss suite across commit, flush, compact, blob_gc, and manifest_roll" {
+    let proof: verify.Proof<()> = verify.check(
+        name: "kv_crash_power_loss",
+        seed: 0x9e37_79b9_7f4a_7c15u64,
+        trials: 64u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        provide { std.sim.SimDisk } { run_crash_seed(mut t) }
+    }
+    proof.assert_ok()
+}
+
+test "every-op-cut SimFs power loss across flush, compact, and manifest roll" {
+    for cut in 1u64..32u64 {
+        assert provide { std.sim.SimDisk } { run_every_op_cut(cut) }
+    }
+}
+
+test "unflushed async WAL writes either land atomically or roll back on crash across 64 seeds" {
+    let proof: verify.Proof<()> = verify.check(
+        name: "kv_async_wal_crash",
+        seed: 0x517c_c1b7_2722_0a95u64,
+        trials: 64u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        provide { std.sim.SimDisk } { run_async_crash(mut t) }
+    }
+    proof.assert_ok()
+}

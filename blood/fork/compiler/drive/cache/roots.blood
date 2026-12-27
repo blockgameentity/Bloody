@@ -1,0 +1,1223 @@
+/// Soft-cap pruning and `blood cache prune` for the shared host cache roots under
+/// `blood.host.CacheEnv` (`BLOOD_CACHE_DIR`, then absolute `XDG_CACHE_HOME/blood` or
+/// `HOME/.cache/blood` on POSIX; `%LOCALAPPDATA%\blood\cache`, `%USERPROFILE%\.cache\blood`,
+/// or `%HOME%\.cache\blood` on Windows):
+/// - `objs`: `blood.emit.emit_host_obj_cache_dir()` (`<cache-root>/objs`, honoring
+///   `BLOOD_OBJ_CACHE` and `"0"`/`"off"`/`"none"`). Manages `o<64hex>.o`,
+///   `c<64hex>.{o,d,o.d,o.rcpt}`, and per-object PGO staleness notes `o<64hex>.pgo`, plus derived
+///   sub-roots `objs/object_receipt` (`<64hex>.k2r` / `.k2g`; the shared prune grammar also
+///   recognizes `.glueset`, which is written only under workspace-local
+///   `k2-objects/object_receipt`), `objs/thinlto` (`<16hex>` /
+///   `<16hex>-tlsdesc` guarded by sibling `.lock` files), and (`.Explicit`-only)
+///   `objs/dev-provider` (`<64hex>` dirs guarded by sibling `.lock` and `.jobs.lock`),
+///   `objs/dev-provider/objects` (`<64hex>.{o,o.digest}`), and `objs/dev-x64/provider`
+///   (`<64hex>.{o,o.digest,so,link,units}` guarded by sibling `provider.lock`; `.unit` is omitted
+///   until hot-patch selection checks every body file on disk).
+/// - `k2-std`: `<cache-root>/k2-std` (matching `cli_user_cache_dir()`).
+/// - `v1/bin-id` (`<64hex>.cache`), `v1/tmp` (`stale-<32hex>-<pid>-<ns>` retired dirs, swept even
+///   under cap once past grace), `toolchain/k2-cc` (`<64hex>`), `toolchain/derived` (generated
+///   `*.blake3` and `*.cache` memos), and (`.Explicit`-only) `v1/run` (`<64hex>` standalone script
+///   dirs) and `toolchain/pgo` (`<64hex>.profdata`).
+/// - `pkgs`: `blood.drive_core.resolve_package_cache_for_checkout` (`$BLOOD_PKG_CACHE` when
+///   non-empty, else the `v1/pkgs` subdirectory of the configured cache root; explicit overrides
+///   fail closed when invalid, unusable, or inside the checkout or enclosing git work tree; no
+///   `0`/`off`/`none` opt-out, no whitespace trimming before or after stripping flavor-specific
+///   trailing separators, and literal `\` on POSIX). Manages `<64hex>` sealed package trees only.
+///   Provenance receipts (`.git-<64hex>`, 64 bytes each) are intentionally never evicted or
+///   counted here; `pkg_check_cached_with` verifies them via `pkg_verify_receipt` before reading
+///   `pkg_cached`.
+/// - `pkgs/git`: `<pkgs>/git`, holding `<64hex>.git` bare Git mirrors guarded by non-blocking
+///   exclusive `flock` on sibling `<64hex>.lock` files (which are kept on disk to avoid racing
+///   with blocking `pkg_git_lock_acquire` callers).
+///
+/// Explicit `blood cache prune` also accounts for and prunes the active project store's
+/// rebuildable caches (`$db/k2-objects`, `$db/k2-objects/object_receipt`,
+/// `$db/k2-objects/finished`,
+/// `$db/k2-objects/thinlto` (`<16hex>` / `<16hex>-tlsdesc` partitions guarded by sibling
+/// `.lock` files, matching `link_acquire_per_db_thinlto_lock`),
+/// `$db/k2-objects/dev-provider`, `$db/k2-objects/dev-provider/objects`,
+/// `$db/k2-objects/dev-x64/provider`, `$db/k2-objects/dev-{arm64,x64}/streams` (guarded by sibling
+/// `<64hex>.lock`), `$db/k2-cache/presentations-v2`, `$db/k2-cache/build/presentations-v2`, and
+/// `$db/k2-cache/targets/<64hex>/build/presentations-v2`) through the same allowlist scanner and
+/// `max(atime, mtime)` LRU policy (trimming to 85% of the cap once over cap).
+/// Both explicit `blood cache prune` and `host_cache_auto_prune_if_under` also scan and prune
+/// external workspace stores under `<cache-root>/v1/ws/<32hex>/f<N>` (see `ws_prune.blood`) under
+/// the lock order `<cache>/.prune.lock` -> `v1/locks/<key>.lock` -> `f<N>/.prune.lock` ->
+/// `objs/.gate.lock` -> `objs/.lease.lock` (see `objs_lease.blood`; `v1/ws` probes are
+/// non-blocking, skipping leased stores and sweeping orphaned empty `v1/locks/<key>.lock` files on
+/// apply; explicit only when `v1/ws` is absent): Tier 1 reclaims proven-deleted worktrees (same
+/// non-zero `file_id.dev`; idle > 1 h under cap, or past `min(grace_ns, 1 h)` when over cap) and
+/// superseded `f<N>`
+/// (`N < CACHE_FORMAT`, idle > 7 d, or > 24 h when over cap); Tier 2 merges disposable child roots
+/// and whole-bucket dirs (`k2-reach`, `k2-tests`, `k2-lint-cache`, `k2-verdicts`, `k2-runs`,
+/// `ffi-symbols`, `run`) into the 85% LRU pass without deleting arbitrary files inside `k2-cache`;
+/// Tier 3 retires whole unlocked `f<N>` stores when still over the 85% low-water target
+/// (`N <= CACHE_FORMAT` first, plus any eligible `objs/` bytes deferred while busy).
+/// Explicit passes also report `unmanaged_bytes` outside managed roots and `v1/ws/<32hex>/f<N>`.
+/// `host_cache_auto_prune_if_under` stays strictly on `.Auto`-safe default host roots plus `v1/ws`
+/// and never touches host `dev-provider`, `dev-provider/objects`, `dev-x64/provider`, `v1/run`,
+/// `toolchain/pgo`, `pkgs`, `pkgs/git`, external overrides (including `BLOOD_PKG_CACHE` and
+/// non-default `BLOOD_OBJ_CACHE` located at or inside `v1/ws/<32hex>/f<N>`), or external `--db`
+/// project stores. Tier 2 also keeps per-store `k2-objects/dev-*` `.Explicit`-only; Tier 1/3
+/// whole-store retirement removes an entire unlocked `f<N>` directory, including any local fallback
+/// `k2-objects/dev-*` stored inside it.
+///
+/// Every root is validated against dangerous paths (relative, `.`/`..`/`.blood` segments other
+/// than a subdirectory strictly below `HOME/.blood` or Windows `USERPROFILE\.blood`, filesystem
+/// roots, UNC/device/drive-relative prefixes, `HOME`, `/tmp`, `/var/tmp`, `/private`,
+/// `/private/tmp`, `/private/var`, `/private/var/tmp`, `/private/var/home`, `/var/home`,
+/// `TMPDIR`/`TEMP`/`TMP`). Matching `blood.drive_core.is_cache_dir_usable`, the owning cache-root
+/// anchor (an explicit caller anchor, else an active non-default `BLOOD_OBJ_CACHE` or
+/// `BLOOD_PKG_CACHE` for itself and its managed sub-roots, else `CacheEnv.root()`, else the
+/// root itself, failing closed inside a forbidden `CacheEnv.root()` or on a mismatched explicit
+/// anchor) is opened with `O_NOFOLLOW | O_DIRECTORY` so symlinks and junctions strictly above the
+/// anchor are allowed, its resolved `std.os.physical_path` is re-validated against forbidden roots
+/// and verified against the opened descriptor's `FileId`, and every component below the anchor is
+/// opened with `O_NOFOLLOW | O_DIRECTORY`.
+/// Missing (`ENOENT`) roots are skipped cleanly; symlinked, forbidden, or unreadable roots
+/// fail with `HostCacheError` (surfaced as exit 2 by `blood cache prune` and reported as a
+/// sanitized stderr warning by best-effort auto-prune outside `--json` and `blood lsp`).
+/// Only entries matching each root's exact generated filename grammar (including
+/// actively emitted per-object PGO staleness notes `o<64hex>.pgo` (`blood.emit.blob_path(..., BlobKind.Pgo, ...)`),
+/// `objs/object_receipt/<64hex>.k2r`/`.k2g` (and `.glueset` via the shared grammar, though
+/// `.glueset` is written only under workspace-local `k2-objects/object_receipt`),
+/// `objs/thinlto/<16hex>` / `<16hex>-tlsdesc`,
+/// `k2-objects/object_receipt/<64hex>.k2r`/`.k2g`/`.glueset`, and `k2-objects/thinlto/<16hex>` /
+/// `<16hex>-tlsdesc`) are ever considered or removed (plus orphaned
+/// `.prune-trash-<pid>-<tag>` directories retired by this pruner under `k2-std`, `pkgs`,
+/// `pkgs/git`, or `thinlto` on non-dry-run POSIX passes, and under `pkgs`, `pkgs/git`,
+/// `thinlto`, or `k2-std` roots overlapping `pkgs` or `thinlto` on non-dry-run Windows passes); unknown
+/// entries (such as `ffi-symbols`, `.git-<64hex>` receipts, `pkgs/git/<64hex>.lock`,
+/// `objs/thinlto/<16hex>[-tlsdesc].lock`, and sibling `plan.key`), staging files/dirs,
+/// symlinks, and unknown siblings are skipped.
+/// Automatic pruning never touches `pkgs`, `pkgs/git`, or external `BLOOD_OBJ_CACHE` /
+/// `BLOOD_PKG_CACHE` overrides, never runs when `BLOOD_RT_NOCACHE=1`, and never runs on `--frozen`
+/// invocations.
+namespace blood.drive;
+
+pub const HOST_CACHE_GIB: u64 = 1_073_741_824u64
+pub const HOST_CACHE_DEFAULT_MAX_GB: u64 = 10u64
+/// Automatic pruning spares entries touched within the last 60 seconds so
+/// concurrent builds never lose freshly written artifacts mid-flight.
+pub const HOST_CACHE_AUTO_GRACE_NS: i64 = 60_000_000_000i64
+/// Minimum interval between automatic prune scans (10 minutes), keeping
+/// repeated builds at a single `fstatat` on `.prune.lock`.
+pub const HOST_CACHE_AUTO_COOLDOWN_NS: i64 = 600_000_000_000i64
+priv const HOST_CACHE_MAX_DEPTH: u64 = 16u64
+priv const HOST_CACHE_MAX_PROOFS_SCAN: u64 = 4096u64
+priv const HC_FD_NONE: i32 = -1i32
+priv const HC_FD_LOCK: i32 = -2i32
+/// Once total scanned bytes exceed `max_bytes`, LRU eviction trims down to this percentage of
+/// `max_bytes` so subsequent builds do not immediately re-trigger eviction.
+priv const HOST_CACHE_LOW_WATER_PCT: u64 = 85u64
+/// Child directory names derived from host `objs` roots and project `k2-objects` roots.
+priv const HC_OBJS_THINLTO_DIR: str = "thinlto"
+/// Prefix for sibling directories moved aside before deletion (on POSIX for `k2-std`, `pkgs`,
+/// `pkgs/git`, and `thinlto`; on Windows for `pkgs`, `pkgs/git`, `thinlto`, and `k2-std`
+/// roots overlapping `pkgs` or `thinlto`) so concurrent builders cannot open or populate a partially
+/// removed directory.
+priv const HOST_CACHE_TRASH_PREFIX: str = ".prune-trash-"
+
+@derive(Copy)
+pub enum CacheRequest {
+    Prune { max_gb: Option<u64> = Option.None, dry_run: bool = false }
+}
+
+/// Parsed `BLOOD_CACHE_MAX_GB` setting.
+/// - Unset / empty: `Bytes` at `HOST_CACHE_DEFAULT_MAX_GB` (10 GiB).
+/// - `"0"`, `"off"`, or `"none"`: `Disabled` (matches `BLOOD_OBJ_CACHE`,
+///   `BLOOD_STD_SNAPSHOT`, and `BLOOD_STD_STORE`).
+/// - Positive integer `N`: `Bytes` at `N * 1 GiB` (saturating at `u64.MAX`).
+/// - Anything else: `Invalid` (auto-prune warns on stderr and skips without deleting;
+///   `blood cache prune` exits 2 without deleting).
+pub enum HostCacheCap {
+    Bytes { limit: u64 }
+    Disabled
+    Invalid { raw: str }
+}
+
+/// Snapshot of environment variables controlling host cache root resolution and safety checks.
+pub struct HostCacheEnv {
+    flavor: std.path.PathFlavor = std.path.PathFlavor.Posix
+    case_insensitive: bool = false
+    pub cache_dir: str = ""
+    home: str = ""
+    xdg_cache_home: str = ""
+    local_app_data: str = ""
+    user_profile: str = ""
+    tmpdir: str = ""
+    temp: str = ""
+    tmp: str = ""
+    obj_cache: str = ""
+    pkg_cache: str = ""
+    // Populated once by `hc_ctx_ensure_resolved_env` from clean local absolute home vars.
+    priv resolved_home: str = ""
+    priv resolved_user_profile: str = ""
+}
+
+/// Which host cache roots a prune pass manages. `.Auto` covers default rebuildable roots
+/// (`objs` and `objs/{object_receipt,thinlto}` guarded by `objs/.lease.lock`, plus `k2-std`,
+/// `v1/{bin-id,tmp}`, `toolchain/{k2-cc,derived}`), excluding external `BLOOD_OBJ_CACHE` overrides,
+/// path-reused roots (`dev-provider`, `dev-provider/objects`, `dev-x64/provider`, `v1/run`,
+/// `toolchain/pgo`), and `pkgs` / `pkgs/git`. `.Explicit` (`blood cache prune`) includes them all.
+@derive(Copy, std.Eq)
+priv enum HostCacheRootScope {
+    Auto
+    Explicit
+}
+
+@derive(Copy, std.Eq)
+priv enum HostCacheEntryKind {
+    Objs
+    K2ObjsMeta
+    ObjReceipts
+    ThinLto
+    DevProvider
+    DevProviderObjs
+    DevX64Provider
+    DevStreams
+    Presentations
+    Finished
+    K2Std
+    RunCache
+    BinId
+    StaleTmp
+    ToolchainPgo
+    ToolchainK2Cc
+    ToolchainDerived
+    Pkgs
+    PkgGit
+}
+
+/// One validated, deduplicated cache root and which cache grammars it owns.
+@derive(std.Eq)
+priv struct HostCacheRoot {
+    priv path: str
+    priv allow_objs: bool = false
+    priv allow_k2_objs_meta: bool = false
+    priv allow_k2_std: bool = false
+    priv allow_pkgs: bool = false
+    priv allow_pkg_git: bool = false
+    priv allow_obj_receipts: bool = false
+    priv allow_thinlto: bool = false
+    priv allow_presentations: bool = false
+    priv allow_finished: bool = false
+    priv allow_dev_provider: bool = false
+    priv allow_dev_provider_objs: bool = false
+    priv allow_dev_x64_provider: bool = false
+    priv allow_dev_streams: bool = false
+    priv allow_run: bool = false
+    priv allow_bin_id: bool = false
+    priv allow_stale_tmp: bool = false
+    priv allow_toolchain_pgo: bool = false
+    priv allow_toolchain_k2_cc: bool = false
+    priv allow_toolchain_derived: bool = false
+    priv objs_lease: ObjsLeaseRole = .Unleased
+}
+
+/// Copies one root specification and all its allowlist flags.
+priv fn hc_copy_spec(root: HostCacheRoot) -> HostCacheRoot {
+    HostCacheRoot {
+        path: root.path.clone(),
+        allow_objs: root.allow_objs,
+        allow_k2_objs_meta: root.allow_k2_objs_meta,
+        allow_k2_std: root.allow_k2_std,
+        allow_pkgs: root.allow_pkgs,
+        allow_pkg_git: root.allow_pkg_git,
+        allow_obj_receipts: root.allow_obj_receipts,
+        allow_thinlto: root.allow_thinlto,
+        allow_presentations: root.allow_presentations,
+        allow_finished: root.allow_finished,
+        allow_dev_provider: root.allow_dev_provider,
+        allow_dev_provider_objs: root.allow_dev_provider_objs,
+        allow_dev_x64_provider: root.allow_dev_x64_provider,
+        allow_dev_streams: root.allow_dev_streams,
+        allow_run: root.allow_run,
+        allow_bin_id: root.allow_bin_id,
+        allow_stale_tmp: root.allow_stale_tmp,
+        allow_toolchain_pgo: root.allow_toolchain_pgo,
+        allow_toolchain_k2_cc: root.allow_toolchain_k2_cc,
+        allow_toolchain_derived: root.allow_toolchain_derived,
+        objs_lease: root.objs_lease,
+    }
+}
+
+/// Whether `root` owns a non-`pkgs` directory grammar that can match a 64-hex `v1/pkgs` tree.
+priv fn root_allows_hex64_dir(root: HostCacheRoot) -> bool {
+    root.allow_k2_std || root.allow_run || root.allow_dev_provider
+}
+
+/// Whether `kind` owns a directory grammar that can match a 64-hex directory name.
+priv fn root_kind_allows_hex64_dir(kind: HostCacheEntryKind) -> bool {
+    kind is .K2Std | .RunCache | .DevProvider | .Pkgs
+}
+
+/// Overflow-safe 85% low-water target for an over-cap prune pass.
+priv fn cache_low_water_bytes(max_bytes: u64) -> u64 {
+    (max_bytes / 100u64) * HOST_CACHE_LOW_WATER_PCT
+        + ((max_bytes % 100u64) * HOST_CACHE_LOW_WATER_PCT) / 100u64
+}
+
+@derive(Copy, std.Eq)
+pub struct HostCachePruneReport {
+    total_before: u64 = 0u64
+    freed_bytes: u64 = 0u64
+    remaining_bytes: u64 = 0u64
+    removed_entries: u64 = 0u64
+    scanned_entries: u64 = 0u64
+    skipped_busy: bool = false
+    /// Stores skipped because their file lock was busy while the host cache lock was held
+    /// (`skipped_busy` stays `false`), covering `v1/ws/<32hex>/f<N>` stores, a distinct external
+    /// `--db` store, and (at most once per pass) the shared `objs/` object store when
+    /// `objs/.lease.lock` is busy without the turnstile engaged. When the host lock (or an aliased
+    /// or sole external project lock with no `v1/ws` directory, and no `v1/locks` directory on
+    /// `.Explicit` apply) cannot be taken, `skipped_busy` is `true` and this stays `0`.
+    pub skipped_busy_stores: u64 = 0
+    /// Regular-file bytes under the configured cache root outside managed host roots and
+    /// `v1/ws/<32hex>/f<N>` stores, excluding `.prune.lock`, `v1/locks`, and slot `origin` files.
+    /// Measured on `.Explicit` passes only and excluded from `total_before` and `remaining_bytes`.
+    pub unmanaged_bytes: u64 = 0
+}
+
+pub struct HostCacheError {
+    path: str
+    code: i32
+    why: str
+}
+
+/// Active canonical top-level POSIX OS symlink aliases (`/tmp -> /private/tmp`,
+/// `/var -> /private/var` on macOS; `/home -> /var/home` on OSTree Linux).
+@derive(Copy, std.Eq)
+priv struct HcSystemAliases {
+    tmp_private: bool = false
+    var_private: bool = false
+    home_var: bool = false
+}
+
+/// Which configured override roots may anchor an `hc_open_safe_root` call.
+@derive(Copy, std.Eq)
+priv enum CacheAnchorPolicy {
+    /// Only `CacheEnv.root()` (`.Auto` pruning excludes external overrides and `BLOOD_PKG_CACHE`).
+    DefaultOnly
+    /// `CacheEnv.root()` plus explicit `BLOOD_OBJ_CACHE` (default for object-cache callers).
+    DefaultAndObj
+    /// `CacheEnv.root()`, explicit `BLOOD_OBJ_CACHE`, and explicit `BLOOD_PKG_CACHE` (`.Explicit`).
+    AllConfigured
+}
+
+/// Per-prune validation context caching resolved forbidden env paths and probed OS aliases
+/// so opening roots and evicting `N` entries never repeats path-resolution walks.
+priv struct HcSafeRootCtx {
+    env: HostCacheEnv
+    priv anchor_policy: CacheAnchorPolicy = .DefaultAndObj
+    forbidden_loaded: bool
+    forbidden: Vec<str>
+    // 0 = unknown, 1 = not alias, 2 = verified canonical OS alias
+    alias_tmp: u8
+    alias_var: u8
+    alias_home: u8
+}
+
+priv struct HostCacheItem {
+    root_idx: u64
+    name: str
+    kind: HostCacheEntryKind
+    size: u64
+    last_ns: i64
+}
+
+priv struct HcSavedDirMode {
+    parts: Vec<str>
+    dev: u64
+    ino: u64
+    mode: u32
+}
+
+priv struct HcTrashItem {
+    root_idx: u64
+    name: str
+    check_k2_locks: bool = false
+}
+
+/// Raw descriptor and `(dev, ino)` identity of an exclusively locked cache lock file held
+/// across retirement and removal of a `k2-std` entry (`HC_FD_NONE` once closed).
+@derive(Copy)
+priv struct HcLockedFile {
+    raw: i32
+    dev: u64
+    ino: u64
+}
+
+@derive(std.Json)
+priv struct CachePruneJson {
+    ok: bool
+    dry_run: bool
+    disabled: bool
+    skipped_busy: bool
+    priv skipped_busy_stores: u64
+    cap_bytes: u64
+    total_before: u64
+    freed_bytes: u64
+    remaining_bytes: u64
+    priv unmanaged_bytes: u64
+    removed_entries: u64
+    scanned_entries: u64
+}
+
+@derive(std.Json)
+priv struct CachePruneErrorJson {
+    ok: bool
+    error: str
+}
+
+pub fn host_cache_gb_to_bytes(gb: u64) -> u64 {
+    if gb > std.u64.MAX / HOST_CACHE_GIB { std.u64.MAX } else { gb * HOST_CACHE_GIB }
+}
+
+/// Strict unsigned decimal parser: trims whitespace and requires one or more ASCII digits
+/// (`0`..`9`), rejecting leading `+`, `-`, underscores, suffixes, and `u64` overflow.
+pub fn host_cache_parse_u64_strict(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0u64 { return Option<u64>.None }
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < '0' || b > '9' { return Option<u64>.None }
+        i = i + 1u64
+    }
+    try {
+        Option<u64>.Some(std.num.parse_u64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => Option<u64>.None,
+        std.Overflow {} => Option<u64>.None
+    }
+}
+
+pub fn host_cache_cap_from(raw: str) -> HostCacheCap {
+    let trimmed = raw.trim()
+    if trimmed == "" {
+        return HostCacheCap.Bytes { limit: HOST_CACHE_DEFAULT_MAX_GB * HOST_CACHE_GIB }
+    }
+    if blood.drive_core.env_value_disabled(trimmed) {
+        return HostCacheCap.Disabled
+    }
+    match host_cache_parse_u64_strict(trimmed) {
+        .Some(n) => if n == 0u64 { HostCacheCap.Disabled } else { HostCacheCap.Bytes { limit: host_cache_gb_to_bytes(n) } }
+        .None => HostCacheCap.Invalid { raw: trimmed.clone() }
+    }
+}
+
+priv fn hc_is_lower_hex(s: str, at: u64, len: u64) -> bool {
+    if at > s.len() || len > s.len() - at { return false }
+    for i in at..at + len {
+        if !std.enc.is_lower_hex_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// Exact file names emitted into `objs/` (and project `k2-objects/`):
+/// - `o<64 lowercase hex>.o` and `o<64 lowercase hex>.pgo` (`blood.emit.blob_path`)
+/// - `c<64 lowercase hex>.{o,d,o.d,o.rcpt}` (`native_obj_path`, depfiles, and native receipts)
+pub fn host_cache_objs_entry_ok(name: str) -> bool {
+    if name.len() < 67u64 { return false }
+    let b0 = name.byte(0u64)
+    if b0 != 'o' && b0 != 'c' { return false }
+    if !hc_is_lower_hex(name, 1u64, 64u64) { return false }
+    let tail = name[65u64..name.len()]
+    if b0 == 'o' {
+        tail == ".o" || tail == ".pgo"
+    } else {
+        tail == ".o" || tail == ".d" || tail == ".o.d" || tail == ".o.rcpt"
+    }
+}
+
+/// Exact bundle directory names emitted into `k2-std/`: lowercase hex of the canonical
+/// `bind.Pack` encoding of a `blood_core.ContentDigest` (4 unsigned LEB128 `u64`s,
+/// 4..=40 bytes -> 8..=80 even lowercase hex chars), matching `std_bundle` in
+/// `compiler/drive/std_sysroot/model.blood`. Disjoint from `objs/` (which contains `.`).
+pub fn host_cache_k2_std_entry_ok(name: str) -> bool {
+    if name.len() < 8u64 || name.len() > 80u64 || (name.len() & 1u64) != 0u64 { return false }
+    if !hc_is_lower_hex(name, 0u64, name.len()) { return false }
+    try {
+        let bytes = std.text.from_hex(name)?
+        let digest = blood_core.unpacked<blood_core.ContentDigest>(bytes.view_of())?
+        std.text.to_hex(blood_core.packed(digest)) == name
+    } catch {
+        std.Malformed { .. } => false
+    }
+}
+
+/// Exact sealed package tree directory names under `v1/pkgs/`: `<64 lowercase hex>`,
+/// matching `pkg_cached` (`compiler/drive_core/workspace/pkg_mount.blood`) for `blake3:<64hex>`.
+/// Provenance receipts (`.git-<64hex>`) are intentionally excluded from tree eviction because
+/// `pkg_verify_receipt` reads them alongside cached package trees.
+pub fn host_cache_pkgs_entry_ok(name: str) -> bool {
+    name.len() == 64u64 && hc_is_lower_hex(name, 0u64, 64u64)
+}
+
+/// Exact bare Git mirror directory names under `pkgs/git/`: `<64 lowercase hex>.git`,
+/// matching `pkg_git_mirror_dir` (`compiler/drive/pkg_git/lock.blood`).
+pub fn host_cache_pkg_git_entry_ok(name: str) -> bool {
+    name.len() == 68u64 && name.ends_with(".git") && hc_is_lower_hex(name, 0u64, 64u64)
+}
+
+/// Generated ThinLTO partition directory names under `thinlto/`: `<16 lowercase hex>` or
+/// `<16 lowercase hex>-tlsdesc`, matching `link_plan_for` and `link_thinlto_cache_dir`.
+/// Lock files (`<16hex>.lock`, `<16hex>-tlsdesc.lock`) and all other names are excluded.
+pub fn host_cache_thinlto_entry_ok(name: str) -> bool {
+    if name.len() == 16u64 {
+        return hc_is_lower_hex(name, 0u64, 16u64)
+    }
+    if name.len() == 24u64 && name.ends_with("-tlsdesc") {
+        return hc_is_lower_hex(name, 0u64, 16u64)
+    }
+    false
+}
+
+/// Version suffix `.v<1..=8 ASCII digits>` (optionally followed by `.release`) starting at
+/// `at` where `s[at] == 'v'`.
+priv fn hc_version_tag_ok(s: str, at: u64, allow_release: bool) -> bool {
+    if at >= s.len() || s.byte(at) != 'v' { return false }
+    let i = at + 1u64
+    let start = i
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { break }
+        i = i + 1u64
+    }
+    let digits = i - start
+    if digits < 1u64 || digits > 8u64 { return false }
+    if i == s.len() { return true }
+    if allow_release { s[i..s.len()] == ".release" } else { false }
+}
+
+/// `<prefix><hex_len lowercase hex>.v<1..=8 digits>` exact basename grammar.
+priv fn hc_prefixed_hex_version_ok(name: str, prefix: str, hex_len: u64) -> bool {
+    if !name.starts_with(prefix) { return false }
+    let hex_at = prefix.len()
+    if !hc_is_lower_hex(name, hex_at, hex_len) { return false }
+    let dot = hex_at + hex_len
+    if dot + 2u64 > name.len() || name.byte(dot) != '.' { return false }
+    hc_version_tag_ok(name, dot + 1u64, false)
+}
+
+/// Rebuildable metadata files beside `k2-objects` blob objects:
+/// - `entry-unit-<64 hex>.v<digits>`, `entry-unit-strip-<64 hex>.v<digits>`,
+///   `plan-stamps-<64 hex>.v<digits>` (`emit_plan_cache_path`)
+/// - `buf-facts-<16 hex>.v<digits>` (`emit_buf_facts_path`)
+/// - `shard-history-<16 hex>-<16 hex>.v<digits>` (`shard_history_path`)
+/// - `scan-table.v<digits>` and `scan-table.v<digits>.release` (`emit_scan_file_path`,
+///   version-agnostic so old leftover tables are pruned too)
+pub fn host_cache_k2_objs_meta_entry_ok(name: str) -> bool {
+    if hc_prefixed_hex_version_ok(name, "entry-unit-", 64u64) { return true }
+    if hc_prefixed_hex_version_ok(name, "entry-unit-strip-", 64u64) { return true }
+    if hc_prefixed_hex_version_ok(name, "plan-stamps-", 64u64) { return true }
+    if hc_prefixed_hex_version_ok(name, "buf-facts-", 16u64) { return true }
+    if name.starts_with("scan-table.") {
+        return hc_version_tag_ok(name, "scan-table.".len(), true)
+    }
+    let hprefix = "shard-history-"
+    if name.starts_with(hprefix) {
+        let a = hprefix.len()
+        if !hc_is_lower_hex(name, a, 16u64) { return false }
+        let dash = a + 16u64
+        if dash >= name.len() || name.byte(dash) != '-' { return false }
+        let b = dash + 1u64
+        if !hc_is_lower_hex(name, b, 16u64) { return false }
+        let dot = b + 16u64
+        if dot + 2u64 > name.len() || name.byte(dot) != '.' { return false }
+        return hc_version_tag_ok(name, dot + 1u64, false)
+    }
+    false
+}
+
+/// Receipt and glue files under host `objs/object_receipt` and project
+/// `k2-objects/object_receipt`: `<64 lowercase hex>.k2r`, `.k2g`, and `.glueset`. Glue-set memos
+/// (`.glueset`) are written only under workspace-local `k2-objects/object_receipt` (never host
+/// `objs/object_receipt`), while this shared prune grammar recognizes all three.
+pub fn host_cache_obj_receipt_entry_ok(name: str) -> bool {
+    let suffixes: [str; 3] = [".k2r", ".k2g", ".glueset"]
+    hex64_with_suffix(name, suffixes)
+}
+
+/// Exact `<64 lowercase hex><suffix>` basename grammar for one of `suffixes`.
+priv fn hex64_with_suffix(name: str, suffixes: [str]) -> bool {
+    if name.len() <= 64u64 || !hc_is_lower_hex(name, 0u64, 64u64) { return false }
+    let tail = name[64u64..name.len()]
+    for suf in suffixes {
+        if tail == suf { break true }
+    } else { false }
+}
+
+/// Matches `<digits>-<digits>` from byte offset `at` to the end of `name`.
+priv fn ascii_digit_pair_ok(name: str, at: u64) -> bool {
+    let i = at
+    while i < name.len() && name.byte(i) >= '0' && name.byte(i) <= '9' { i = i + 1u64 }
+    if i == at || i >= name.len() || name.byte(i) != '-' { return false }
+    i = i + 1u64
+    let second = i
+    while i < name.len() {
+        let b = name.byte(i)
+        if b < '0' || b > '9' { return false }
+        i = i + 1u64
+    }
+    i > second
+}
+
+/// Module object files under `dev-provider/objects/`: `<64hex>.o` and `<64hex>.o.digest`.
+priv fn dev_provider_obj_entry_ok(name: str) -> bool {
+    let suffixes: [str; 2] = [".o", ".o.digest"]
+    hex64_with_suffix(name, suffixes)
+}
+
+/// Provider artifacts under `dev-x64/provider/` (guarded by sibling `provider.lock`).
+/// Omits `.unit` so a live resident worker cannot publish a launcher referencing an evicted body.
+priv fn dev_x64_provider_entry_ok(name: str) -> bool {
+    let suffixes: [str; 5] = [".o", ".o.digest", ".so", ".link", ".units"]
+    hex64_with_suffix(name, suffixes)
+}
+
+/// Incremental dev stream files under `k2-objects/dev-{arm64,x64}/streams/` (guarded by sibling
+/// `<64hex>.lock`).
+priv fn dev_stream_entry_ok(name: str) -> bool {
+    let suffixes: [str; 7] = [".bin", ".receipt", ".meta", ".index", ".k2.receipt", ".k2.index", ".k2.hot"]
+    hex64_with_suffix(name, suffixes)
+}
+
+/// Cached compiler binary identity records under `v1/bin-id/`: `<64hex>.cache`.
+priv fn bin_id_entry_ok(name: str) -> bool {
+    let suffixes: [str; 1] = [".cache"]
+    hex64_with_suffix(name, suffixes)
+}
+
+/// Retired workspace slot directories under `v1/tmp/`: `stale-<32hex>-<pid>-<ns>`.
+priv fn stale_tmp_entry_ok(name: str) -> bool {
+    let prefix = blood.drive_core.WORKSPACE_STALE_PREFIX
+    let plen = prefix.len()
+    let klen = blood.drive_core.WORKSPACE_KEY_HEX_LEN
+    if !name.starts_with(prefix) || !hc_is_lower_hex(name, plen, klen) { return false }
+    let dash = plen + klen
+    if dash >= name.len() || name.byte(dash) != '-' { return false }
+    ascii_digit_pair_ok(name, dash + 1u64)
+}
+
+/// Content-addressed PGO profile snapshots under `toolchain/pgo/`: `<64hex>.profdata`.
+priv fn toolchain_pgo_entry_ok(name: str) -> bool {
+    let suffixes: [str; 1] = [".profdata"]
+    hex64_with_suffix(name, suffixes)
+}
+
+priv fn is_derived_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Generated memo files under `toolchain/derived/`: `<lane>.blake3` (`tool_content` /
+/// `pgo-profdata`) and known `*.cache` probe records (`cc-identity`, `elf-lld`, `darwin-ld`,
+/// `win-lld-link`, `clang-wasm32`, `clang-dumpmachine`, `lld-version`).
+priv fn toolchain_derived_entry_ok(name: str) -> bool {
+    if name.ends_with(".blake3") {
+        let end = name.len() - 7u64
+        if end == 0u64 || !is_derived_alnum(name.byte(0u64)) { return false }
+        let i = 1u64
+        while i < end {
+            let b = name.byte(i)
+            if !is_derived_alnum(b) && b != '_' && b != '-' { return false }
+            i = i + 1u64
+        }
+        return true
+    }
+    if !name.ends_with(".cache") { return false }
+    let end = name.len() - 6u64
+    if end == 0u64 { return false }
+    let stem = name[0u64..end]
+    if stem == "cc-identity" { return true }
+    if stem.starts_with("cc-identity.") {
+        return hc_version_tag_ok(stem, "cc-identity.".len(), false)
+    }
+    let prefixes: [str; 6] = [
+        "elf-lld.", "darwin-ld.", "win-lld-link-",
+        "clang-wasm32.", "clang-dumpmachine.", "lld-version.",
+    ]
+    let known = for p in prefixes {
+        if stem.len() > p.len() && stem.starts_with(p) { break true }
+    } else { false }
+    if !known || stem.byte(end - 1u64) == '.' { return false }
+    let i = 0u64
+    while i < end {
+        let b = stem.byte(i)
+        if !is_derived_alnum(b) && b != '_' && b != '-' && b != '.' { return false }
+        if b == '.' && i > 0u64 && stem.byte(i - 1u64) == '.' { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Content-addressed text presentation pages under `k2-cache/presentations-v2`,
+/// `k2-cache/build/presentations-v2` and `k2-cache/targets/<64hex>/build/presentations-v2`:
+/// `<64 lowercase hex>`, matching `checkout_text_page_name`. The `<64hex>` of a target has this
+/// shape too.
+pub fn host_cache_presentations_entry_ok(name: str) -> bool {
+    checkout_text_page_name(name)
+}
+
+priv fn hc_has_nul(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Whether a single cache-root path segment is `.`, `..`, or `.blood` (sharing
+/// `cli_is_dot_blood_segment`, and rejecting dot/space-only Windows segments).
+priv fn hc_segment_forbidden(flavor: std.path.PathFlavor, seg: str) -> bool {
+    if cli_is_dot_blood_segment(flavor, seg) { return true }
+    if flavor is .Windows {
+        return cli_win_strip_trailing_dots_spaces(seg) == ""
+    }
+    seg == "." || seg == ".."
+}
+
+@derive(Copy, std.Eq)
+priv enum DotBloodRule {
+    RejectAll
+    DeferExact
+}
+
+priv fn hc_has_forbidden_segment(
+    flavor: std.path.PathFlavor,
+    p: str,
+    from: u64,
+    rule: DotBloodRule = .RejectAll,
+) -> bool {
+    let at: u64 = from
+    while at < p.len() {
+        while at < p.len() && std.path.is_sep_in(flavor, p.byte(at)) { at = at + 1u64 }
+        if at >= p.len() { break }
+        let end: u64 = at
+        while end < p.len() && !std.path.is_sep_in(flavor, p.byte(end)) { end = end + 1u64 }
+        let seg = p[at..end]
+        if hc_segment_forbidden(flavor, seg) {
+            if rule is .RejectAll || !seg.eq_ignore_ascii_case(".blood") { return true }
+        }
+        at = end
+    }
+    false
+}
+
+/// Byte offset after the root prefix of a local absolute path (excluding UNC, verbatim, device,
+/// and drive-relative Windows paths).
+priv fn root_segment_start(flavor: std.path.PathFlavor, path: str) -> Option<u64> {
+    if path.starts_with("\\\\") || path.starts_with("//") { return .None }
+    match flavor {
+        .Posix => if std.path.is_abs_in(.Posix, path) { .Some(1) } else { .None }
+        .Windows => {
+            if !std.path.is_fully_qualified_win(path) { return .None }
+            let prefix = std.path.parse_win_prefix(path)
+            if !(prefix.kind is .DriveAbs) { return .None }
+            .Some(prefix.root_end)
+        }
+    }
+}
+
+/// Normalizes a clean, unpadded, absolute path accepted by `blood.host.cache_override_dir`
+/// (including Windows UNC paths, rejecting control bytes, leading POSIX `//`, verbatim, device, and
+/// `.`/`..` segments) without applying `.blood` or forbidden-root checks.
+priv fn normalize_cache_abs(flavor: std.path.PathFlavor, raw: str) -> Option<str> {
+    let .Some(clean) = blood.host.cache_override_dir(flavor, raw) else { return .None }
+    let norm = std.path.normalize_in(flavor, clean)
+    if norm == "" { .None } else { .Some(norm) }
+}
+
+/// Like [[normalize_cache_abs]], also rejecting Windows UNC paths so filesystem resolution only
+/// touches local absolute paths.
+priv fn normalize_local_abs(flavor: std.path.PathFlavor, raw: str) -> Option<str> {
+    let .Some(norm) = normalize_cache_abs(flavor, raw) else { return .None }
+    if root_segment_start(flavor, norm) is .None { return .None }
+    .Some(norm)
+}
+
+priv fn refused_root_error(path: str) -> HostCacheError {
+    HostCacheError { path: path.clone(), code: std.os.EACCES, why: "refused unsafe or forbidden cache root" }
+}
+
+priv fn refused_resolved_root_error(path: str) -> HostCacheError {
+    HostCacheError { path: path.clone(), code: std.os.EACCES, why: "refused cache root resolving to a forbidden directory" }
+}
+
+/// If `home_raw` is a clean local absolute non-root path without forbidden segments and `norm`
+/// sits strictly below `<home>/.blood/` (the installer's `~/.blood` directory, never
+/// `<home>/.blood` itself), returns the byte offset of the first segment after `<home>/.blood/`.
+priv fn home_dot_blood_rest_offset(norm: str, home_raw: str, env: HostCacheEnv) -> Option<u64> {
+    let flavor = env.flavor
+    let .Some(home) = blood.host.cache_override_dir(flavor, home_raw) else { return .None }
+    let .Some(home_start) = root_segment_start(flavor, home) else { return .None }
+    if hc_has_forbidden_segment(flavor, home, home_start) { return .None }
+    let home_norm = std.path.normalize_in(flavor, home)
+    if home_norm == "" || std.path.is_root_in(flavor, home_norm) { return .None }
+    let dot_blood = std.path.join_in(flavor, home_norm, ".blood")
+    if norm.len() <= dot_blood.len() + 1 || !hc_path_under_for(env, norm, dot_blood) { return .None }
+    .Some(dot_blood.len() + 1)
+}
+
+priv fn home_dot_blood_suffix_start(norm: str, env: HostCacheEnv) -> Option<u64> {
+    if home_dot_blood_rest_offset(norm, env.home, env) is .Some(offset) { return .Some(offset) }
+    if env.resolved_home != ""
+        && home_dot_blood_rest_offset(norm, env.resolved_home, env) is .Some(offset)
+    {
+        return .Some(offset)
+    }
+    if env.flavor is .Windows {
+        if home_dot_blood_rest_offset(norm, env.user_profile, env) is .Some(offset) {
+            return .Some(offset)
+        }
+        if env.resolved_user_profile != "" {
+            return home_dot_blood_rest_offset(norm, env.resolved_user_profile, env)
+        }
+    }
+    .None
+}
+
+priv fn hc_path_eq(flavor: std.path.PathFlavor, a: str, b: str) -> bool {
+    if flavor is std.path.PathFlavor.Windows {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+priv fn hc_path_eq_for(env: HostCacheEnv, a: str, b: str) -> bool {
+    if env.case_insensitive { a.eq_ignore_ascii_case(b) } else { hc_path_eq(env.flavor, a, b) }
+}
+
+priv fn hc_path_under_for(env: HostCacheEnv, path: str, parent: str) -> bool {
+    if hc_path_eq_for(env, path, parent) { return true }
+    if parent.len() == 0u64 || path.len() <= parent.len() { return false }
+    let ends_sep = std.path.is_sep_in(env.flavor, parent.byte(parent.len() - 1u64))
+    let sep_at = if ends_sep { parent.len() - 1u64 } else { parent.len() }
+    if !std.path.is_sep_in(env.flavor, path.byte(sep_at)) { return false }
+    hc_path_eq_for(env, path[0u64..parent.len()], parent)
+}
+
+priv fn hc_env_forbidden_vars(env: HostCacheEnv) -> Vec<str> {
+    [
+        env.home.clone(),
+        env.xdg_cache_home.clone(),
+        env.local_app_data.clone(),
+        env.user_profile.clone(),
+        env.tmpdir.clone(),
+        env.temp.clone(),
+        env.tmp.clone(),
+    ]
+}
+
+priv fn hc_is_forbidden_root(flavor: std.path.PathFlavor, norm: str, env: HostCacheEnv) -> bool {
+    if std.path.is_root_in(flavor, norm) { return true }
+    if flavor is std.path.PathFlavor.Posix {
+        let builtins: Vec<str> = [
+            "/tmp", "/var/tmp", "/private", "/private/tmp", "/private/var", "/private/var/tmp",
+            "/private/var/home", "/var", "/var/home", "/etc", "/usr", "/Users", "/home", "/root",
+        ]
+        for bad in builtins.view_of() {
+            if hc_path_eq_for(env, norm, bad) { return true }
+        }
+    }
+    let vars = hc_env_forbidden_vars(env)
+    for raw in vars.view_of() {
+        let tv = raw.trim()
+        if tv == "" || hc_has_nul(tv) { continue }
+        if !std.path.is_abs_in(flavor, tv) { continue }
+        let nv = std.path.normalize_in(flavor, tv)
+        if nv != "" && hc_path_eq_for(env, norm, nv) { return true }
+    }
+    false
+}
+
+/// Lexically validates and normalizes a candidate cache root path. Rejects relative paths,
+/// embedded NULs, UNC/verbatim/device/drive-relative prefixes (`\\server\share`, `//...`,
+/// `C:`, `\foo`), any `.`, `..`, or `.blood` segment (ASCII case-insensitive, stripping
+/// trailing ASCII `.` and `' '` on Windows) before or after normalization, filesystem roots
+/// (`/`, `C:\`), and sensitive top-level roots (`HOME`, `/tmp`, `/var/tmp`, `TMPDIR`, `TEMP`,
+/// `TMP`, `XDG_CACHE_HOME`, `LOCALAPPDATA`, `USERPROFILE`). The single `.blood` directory
+/// directly under a clean non-root `HOME` (or `USERPROFILE` on Windows) is permitted for
+/// subdirectories strictly below it (such as `~/.blood/cache`), while `<home>/.blood` itself and
+/// any further `.blood` segment stay rejected.
+pub fn host_cache_validate_root_for(raw: str, env: HostCacheEnv) -> Option<str> {
+    let flavor = env.flavor
+    let .Some(trimmed) = blood.host.strip_cache_base(flavor, raw.trim()) else { return .None }
+    if trimmed.len() == 0 || hc_has_nul(trimmed) { return .None }
+    let .Some(segment_start) = root_segment_start(flavor, trimmed) else { return .None }
+    if hc_has_forbidden_segment(flavor, trimmed, segment_start, .DeferExact) { return .None }
+    let norm = std.path.normalize_in(flavor, trimmed)
+    if norm.len() == 0 || std.path.is_root_in(flavor, norm) { return .None }
+    let .Some(norm_start) = root_segment_start(flavor, norm) else { return .None }
+    let check_from = home_dot_blood_suffix_start(norm, env) ?? norm_start
+    if hc_has_forbidden_segment(flavor, norm, check_from) { return .None }
+    if hc_is_forbidden_root(flavor, norm, env) { return .None }
+    .Some(norm)
+}
+
+priv fn hc_current_env() -> HostCacheEnv needs { std.os.Libc } {
+    HostCacheEnv {
+        flavor: std.path.host_flavor(),
+        case_insensitive: std.os.macos() || std.os.windows(),
+        cache_dir: blood.drive_core.env_text("BLOOD_CACHE_DIR"),
+        home: blood.drive_core.env_text("HOME"),
+        xdg_cache_home: blood.drive_core.env_text("XDG_CACHE_HOME"),
+        local_app_data: blood.drive_core.env_text("LOCALAPPDATA"),
+        user_profile: blood.drive_core.env_text("USERPROFILE"),
+        tmpdir: blood.drive_core.env_text("TMPDIR"),
+        temp: blood.drive_core.env_text("TEMP"),
+        tmp: blood.drive_core.env_text("TMP"),
+        obj_cache: blood.drive_core.env_text("BLOOD_OBJ_CACHE"),
+        pkg_cache: blood.drive_core.env_text("BLOOD_PKG_CACHE"),
+    }
+}
+
+priv fn HostCacheEnv.cache_env(env: HostCacheEnv) -> blood.host.CacheEnv {
+    blood.host.CacheEnv {
+        flavor: env.flavor,
+        cache_dir: env.cache_dir.clone(),
+        xdg_cache_home: env.xdg_cache_home.clone(),
+        local_app_data: env.local_app_data.clone(),
+        user_profile: env.user_profile.clone(),
+        home: env.home.clone(),
+    }
+}
+
+priv fn hc_default_objs_base_for(env: HostCacheEnv) -> Option<str> {
+    env.cache_env().root()
+}
+
+/// Default `objs` directory matching `emit_host_obj_cache_dir` with no `BLOOD_OBJ_CACHE`.
+priv fn hc_default_objs_dir_for(env: HostCacheEnv) -> Option<str> {
+    env.cache_env().subdir("objs")
+}
+
+/// Matches `blood.host.CacheEnv.root()` (`resolve_cache_root` without creating a temporary
+/// fallback directory).
+priv fn hc_xdg_base_dir_for(env: HostCacheEnv) -> Option<str> {
+    env.cache_env().root()
+}
+
+priv fn validated_cache_base(env: HostCacheEnv) -> Option<str> {
+    let .Some(base) = hc_xdg_base_dir_for(env) else { return .None }
+    host_cache_validate_root_for(base, env)
+}
+
+priv fn hc_path_eq_aliased(env: HostCacheEnv, a: str, b: str, aliases: HcSystemAliases) -> bool {
+    if hc_path_eq_for(env, a, b) { return true }
+    if !(env.flavor is std.path.PathFlavor.Posix) { return false }
+    if !aliases.tmp_private && !aliases.var_private && !aliases.home_var { return false }
+    let ae = hc_apply_system_aliases(env.flavor, a, aliases)
+    let be = hc_apply_system_aliases(env.flavor, b, aliases)
+    hc_path_eq_for(env, ae, be)
+}
+
+priv fn hc_obj_host_cache_dir_for(env: HostCacheEnv) -> Option<str> {
+    let trimmed = env.obj_cache.trim()
+    if trimmed != "" {
+        if blood.drive_core.env_value_disabled(trimmed) { return .None }
+        blood.host.cache_override_dir(env.flavor, env.obj_cache)
+    } else {
+        hc_default_objs_dir_for(env)
+    }
+}
+
+priv fn hc_k2_host_cache_dir_for(env: HostCacheEnv) -> Option<str> {
+    match hc_xdg_base_dir_for(env) {
+        .Some(base) => Option<str>.Some(std.path.join_in(env.flavor, base, "k2-std"))
+        .None => Option<str>.None
+    }
+}
+
+priv fn hc_default_pkgs_dir_for(env: HostCacheEnv) -> Option<str> {
+    env.cache_env().subdirs(blood.host.PACKAGE_CACHE_SUBDIRS)
+}
+
+priv fn ws_cache_dir_for(env: HostCacheEnv) -> Option<str> {
+    env.cache_env().subdirs(blood.drive_core.WORKSPACE_WS_SUBDIRS)
+}
+
+/// Strips trailing path separators matching `flavor` (`/` only on POSIX; `/` or `\` on Windows),
+/// keeping `/` and Windows drive roots (`C:\`) intact and leaving trailing `\` literal on POSIX.
+/// Returns `None` when `raw` is empty or padded with whitespace before or after stripping so
+/// paths like `"/cache "` or `"/cache /"` cannot silently redirect to `"/cache"`.
+priv fn hc_strip_base_for(flavor: std.path.PathFlavor, raw: str) -> Option<str> {
+    blood.host.strip_cache_base(flavor, raw)
+}
+
+/// Validates and normalizes an explicit `BLOOD_PKG_CACHE` override without trimming whitespace
+/// either before or after flavor-aware trailing separator stripping, so paths like `"/cache /"`
+/// cannot silently redirect to `"/cache"` and `"/cache\\"` stays literal on POSIX.
+priv fn hc_normalize_pkg_override(raw: str, env: HostCacheEnv) -> Option<str> {
+    let .Some(stripped) = blood.host.strip_cache_base(env.flavor, raw) else { return .None }
+    host_cache_validate_root_for(stripped, env)
+}
+
+/// Validates and normalizes an explicit `BLOOD_CACHE_DIR` override using
+/// `blood.host.cache_override_dir` (rejecting padding, dot segments, and control bytes) followed
+/// by `host_cache_validate_root_for`.
+priv fn normalize_cache_dir_override(raw: str, env: HostCacheEnv) -> Option<str> {
+    let .Some(dir) = blood.host.cache_override_dir(env.flavor, raw) else { return .None }
+    host_cache_validate_root_for(dir, env)
+}
+
+/// Matches `blood.drive_core.resolve_package_cache_for_checkout` without creating directories or
+/// probing a temporary fallback. Only an exact empty `BLOOD_PKG_CACHE` selects the default
+/// `v1/pkgs` root: whitespace is never trimmed and `0`/`off`/`none` is not an opt-out.
+priv fn hc_pkg_host_cache_dir_for(env: HostCacheEnv) -> Option<str> {
+    if env.pkg_cache != "" {
+        hc_normalize_pkg_override(env.pkg_cache, env)
+    } else {
+        hc_default_pkgs_dir_for(env)
+    }
+}
+
+priv fn enable_root_kind(mut root: HostCacheRoot, kind: HostCacheEntryKind) {
+    match kind {
+        .Objs => { root.allow_objs = true }
+        .K2ObjsMeta => { root.allow_k2_objs_meta = true }
+        .ObjReceipts => { root.allow_obj_receipts = true }
+        .ThinLto => { root.allow_thinlto = true }
+        .DevProvider => { root.allow_dev_provider = true }
+        .DevProviderObjs => { root.allow_dev_provider_objs = true }
+        .DevX64Provider => { root.allow_dev_x64_provider = true }
+        .DevStreams => { root.allow_dev_streams = true }
+        .Presentations => { root.allow_presentations = true }
+        .Finished => { root.allow_finished = true }
+        .K2Std => { root.allow_k2_std = true }
+        .RunCache => { root.allow_run = true }
+        .BinId => { root.allow_bin_id = true }
+        .StaleTmp => { root.allow_stale_tmp = true }
+        .ToolchainPgo => { root.allow_toolchain_pgo = true }
+        .ToolchainK2Cc => { root.allow_toolchain_k2_cc = true }
+        .ToolchainDerived => { root.allow_toolchain_derived = true }
+        .Pkgs => { root.allow_pkgs = true }
+        .PkgGit => { root.allow_pkg_git = true }
+    }
+}
+
+/// Whether `kind` is eligible for automatic (`.Auto`) pruning. Excludes runtime-loaded or
+/// path-reused artifacts without a reader lease, `pkgs` / `pkgs/git`, and project-only grammars.
+priv fn root_kind_in_auto(kind: HostCacheEntryKind) -> bool {
+    match kind {
+        .Objs | .ObjReceipts | .ThinLto | .K2Std
+        | .BinId | .StaleTmp | .ToolchainK2Cc | .ToolchainDerived => true
+        .DevProvider | .DevProviderObjs | .DevX64Provider | .RunCache | .ToolchainPgo
+        | .Pkgs | .PkgGit | .K2ObjsMeta | .Presentations | .Finished | .DevStreams => false
+    }
+}
+
+priv fn join_cache_subdirs(flavor: std.path.PathFlavor, base: str, subdirs: [str]) -> str {
+    let out = base.clone()
+    for part in subdirs { out = std.path.join_in(flavor, out, part) }
+    out
+}
+
+/// Managed sub-roots derived beneath a validated `objs` root, shared by root collection and
+/// override-anchor matching.
+priv fn objs_child_roots(flavor: std.path.PathFlavor, objs: str) -> Vec<(str, HostCacheEntryKind)> {
+    let dev_prov = std.path.join_in(flavor, objs, blood.emit.DEV_PROVIDER_LEAF)
+    let dev_x64 = std.path.join_in(flavor, objs, blood.emit.DEV_X64_LEAF)
+    [
+        (std.path.join_in(flavor, objs, blood.emit.OBJ_RECEIPT_LEAF), .ObjReceipts),
+        (std.path.join_in(flavor, objs, HC_OBJS_THINLTO_DIR), .ThinLto),
+        (dev_prov.clone(), .DevProvider),
+        (std.path.join_in(flavor, dev_prov, blood.dev_arm64.PROVIDER_OBJECTS_LEAF), .DevProviderObjs),
+        (std.path.join_in(flavor, dev_x64, blood.emit.DEV_X64_PROVIDER_LEAF), .DevX64Provider),
+    ]
+}
+
+/// Default rebuildable host cache roots beneath `base` besides `objs` and `k2-std`.
+priv fn extra_cache_roots_under(flavor: std.path.PathFlavor, base: str) -> Vec<(str, HostCacheEntryKind)> {
+    let tc = std.path.join_in(flavor, base, blood.drive_core.TOOLCHAIN_CACHE_LEAF)
+    [
+        (join_cache_subdirs(flavor, base, RUN_CACHE_SUBDIRS), .RunCache),
+        (join_cache_subdirs(flavor, base, blood.emit.IDENTITY_CACHE_SUBDIRS), .BinId),
+        (join_cache_subdirs(flavor, base, blood.drive_core.WORKSPACE_TMP_SUBDIRS), .StaleTmp),
+        (std.path.join_in(flavor, tc, blood.emit.PGO_CACHE_LEAF), .ToolchainPgo),
+        (std.path.join_in(flavor, tc, VERDICT_CC_MEMO_LEAF), .ToolchainK2Cc),
+        (std.path.join_in(flavor, tc, blood.drive_core.TOOLCHAIN_DERIVED_LEAF), .ToolchainDerived),
+    ]
+}
+
+priv fn is_default_host_root(candidate: str, env: HostCacheEnv, aliases: HcSystemAliases) -> bool {
+    if hc_same_as_default(candidate, hc_default_objs_dir_for(env), env, aliases)
+        || hc_same_as_default(candidate, hc_k2_host_cache_dir_for(env), env, aliases)
+        || hc_same_as_default(candidate, hc_default_pkgs_dir_for(env), env, aliases)
+    {
+        return true
+    }
+    let .Some(base) = hc_xdg_base_dir_for(env) else { return false }
+    let extras = extra_cache_roots_under(env.flavor, base)
+    for (dir, _) in move extras {
+        if hc_same_as_default(candidate, .Some(move dir), env, aliases) { break true }
+    } else { false }
+}
+
+priv fn hc_add_root(mut out: Vec<HostCacheRoot>, candidate: str, kind: HostCacheEntryKind, env: HostCacheEnv, aliases: HcSystemAliases, lease: ObjsLeaseRole = .Unleased) {
+    let .Some(norm) = host_cache_validate_root_for(candidate, env) else { return }
+    for item in mut out {
+        if hc_path_eq_aliased(env, item.path, norm, aliases) {
+            enable_root_kind(mut item, kind)
+            item.objs_lease = merge_objs_lease_role(item.objs_lease, lease)
+            return
+        }
+    }
+    let root = HostCacheRoot { path: norm, objs_lease: lease }
+    enable_root_kind(mut root, kind)
+    out.push(root)
+}
+
+priv fn hc_same_as_default(candidate: str, default_opt: Option<str>, env: HostCacheEnv, aliases: HcSystemAliases) -> bool {
+    let .Some(c_norm) = host_cache_validate_root_for(candidate, env) else { return false }
+    let .Some(d_raw) = default_opt else { return false }
+    let .Some(d_norm) = host_cache_validate_root_for(d_raw, env) else { return false }
+    hc_path_eq_aliased(env, c_norm, d_norm, aliases)
+}
+
+/// Resolves, validates, and deduplicates the managed host cache roots from `env` for `scope`.
+/// `.Explicit` includes `objs` and its sub-roots, `k2-std`, `v1/{run,bin-id,tmp}`,
+/// `toolchain/{pgo,k2-cc,derived}`, `pkgs`, and `pkgs/git` (including overrides). `.Auto` keeps
+/// only `root_kind_in_auto` default roots (excluding overrides, path-reused roots, and `pkgs`).
+priv fn hc_collect_roots(env: HostCacheEnv, obj_raw: Option<str>, k2_raw: Option<str>, scope: HostCacheRootScope, aliases: HcSystemAliases) -> Vec<HostCacheRoot> {
+    let out: Vec<HostCacheRoot> = []
+    let explicit = scope is .Explicit
+    let obj_overridden = env.obj_cache.trim() != ""
+    if obj_raw is .Some(p) {
+        if !obj_overridden || explicit || hc_same_as_default(p, hc_default_objs_dir_for(env), env, aliases) {
+            // Validate the parent `objs` root before deriving sub-roots so a forbidden parent
+            // (such as `/` or `/tmp`) never yields a validated child root.
+            if host_cache_validate_root_for(p, env) is .Some(pn) {
+                hc_add_root(mut out, pn, .Objs, env, aliases, .Owner)
+                for (child, kind) in objs_child_roots(env.flavor, pn) {
+                    if explicit || root_kind_in_auto(kind) { hc_add_root(mut out, child, kind, env, aliases, .Child) }
+                }
+            }
+        }
+    }
+    if k2_raw is .Some(p) {
+        hc_add_root(mut out, p, .K2Std, env, aliases)
+    }
+    if validated_cache_base(env) is .Some(base) {
+        for (dir, kind) in extra_cache_roots_under(env.flavor, base) {
+            if explicit || root_kind_in_auto(kind) { hc_add_root(mut out, dir, kind, env, aliases) }
+        }
+    }
+    if explicit && hc_pkg_host_cache_dir_for(env) is .Some(p) {
+        // Validate the parent `pkgs` root before deriving `pkgs/git` so a forbidden parent
+        // (such as `/` or `/tmp`) never yields a validated child like `/git` or `/tmp/git`.
+        if host_cache_validate_root_for(p, env) is .Some(pn) {
+            hc_add_root(mut out, pn, .Pkgs, env, aliases)
+            hc_add_root(mut out, std.path.join_in(env.flavor, pn, "git"), .PkgGit, env, aliases)
+        }
+    }
+    out
+}
+
+/// Returns the active package cache root omitted from the managed root list under `.Auto` (the raw
+/// `BLOOD_PKG_CACHE` override when non-empty, otherwise the default `v1/pkgs` root), so overlap
+/// detection skips ambiguous 64-hex `k2-std` entries in a directory sharing a path or physical
+/// identity with it (and keeps `restore_k2_on_fail = false`). Returns `.None` under `.Explicit` or
+/// on NUL.
+priv fn hc_excluded_pkg_root(env: HostCacheEnv, scope: HostCacheRootScope) -> Option<str> {
+    if scope is .Explicit { return .None }
+    if env.pkg_cache != "" {
+        if hc_has_nul(env.pkg_cache) { return .None }
+        return .Some(env.pkg_cache.clone())
+    }
+    hc_default_pkgs_dir_for(env)
+}
+
+/// Returns every configured root omitted from `hc_collect_roots` under `.Auto`, paired with its
+/// `HostCacheEntryKind`, so `v1/ws` scanning protects symlinked or bind-mounted excluded roots
+/// (including non-64-hex roots such as `pkgs/git`, `dev-provider/objects`, `dev-x64/provider`, and
+/// `toolchain/pgo`, plus a non-default `BLOOD_OBJ_CACHE` override and all of its derived children)
+/// and `excluded_hex64_roots` shares one traversal. Returns an empty list under `.Explicit`.
+priv fn excluded_auto_roots(
+    env: HostCacheEnv,
+    scope: HostCacheRootScope,
+    aliases: HcSystemAliases,
+) -> Vec<(str, HostCacheEntryKind)> {
+    let out: Vec<(str, HostCacheEntryKind)> = []
+    if scope is .Explicit { return out }
+    if hc_excluded_pkg_root(env, scope) is .Some(pkg) {
+        let git_dir = std.path.join_in(env.flavor, pkg, "git")
+        out.push((pkg, .Pkgs))
+        out.push((git_dir, .PkgGit))
+    }
+    if excluded_obj_override_root(env, scope, aliases) is .Some(ov_objs) {
+        let children = objs_child_roots(env.flavor, ov_objs)
+        out.push((ov_objs, .Objs))
+        for entry in move children {
+            out.push(move entry)
+        }
+    } else if !hc_has_nul(env.obj_cache) && hc_obj_host_cache_dir_for(env) is .Some(objs) {
+        let children = objs_child_roots(env.flavor, objs)
+        for (child, kind) in move children {
+            if !root_kind_in_auto(kind) {
+                out.push((move child, kind))
+            }
+        }
+    }
+    if validated_cache_base(env) is .Some(base) {
+        let extras = extra_cache_roots_under(env.flavor, base)
+        for (dir, kind) in move extras {
+            if !root_kind_in_auto(kind) {
+                out.push((move dir, kind))
+            }
+        }
+    }
+    out
+}
+
+/// Returns every configured 64-hex directory root omitted from `hc_collect_roots` under `.Auto`,
+/// derived from `excluded_auto_roots` by `root_kind_allows_hex64_dir`. Returns an empty list under
+/// `.Explicit`.
+priv fn excluded_hex64_roots(
+    env: HostCacheEnv,
+    scope: HostCacheRootScope,
+    aliases: HcSystemAliases,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let excl = excluded_auto_roots(env, scope, aliases)
+    for (dir, kind) in move excl {
+        if root_kind_allows_hex64_dir(kind) {
+            out.push(move dir)
+        }
+    }
+    out
+}
+
+/// Returns the excluded non-default `BLOOD_OBJ_CACHE` override under `.Auto` scope, or `.None`
+/// under `.Explicit`, when unset/whitespace/NUL-bearing/disabled, or when matching default `objs`.
+priv fn excluded_obj_override_root(env: HostCacheEnv, scope: HostCacheRootScope, aliases: HcSystemAliases) -> Option<str> {
+    let ov = env.obj_cache.trim()
+    if scope is .Explicit || ov == "" || hc_has_nul(env.obj_cache) {
+        return .None
+    }
+    if blood.drive_core.env_value_disabled(ov) {
+        return .None
+    }
+    if hc_obj_host_cache_dir_for(env) is .Some(p) {
+        if hc_same_as_default(p, hc_default_objs_dir_for(env), env, aliases) {
+            return .None
+        }
+        return .Some(p)
+    }
+    .None
+}
+
+/// Returns the excluded `<BLOOD_OBJ_CACHE>/thinlto` child when `.Auto` pruning omitted the
+/// override from the managed root list, so overlap detection can still guard `k2-std` entries from
+/// sharing a path or physical directory with a ThinLTO partition. Returns `.None` under
+/// `.Explicit`, when `BLOOD_OBJ_CACHE` is unset, whitespace, NUL-bearing, or disabled
+/// (`0`/`off`/`none`), or when the override validated as the default `objs` root.
+priv fn hc_excluded_thinlto_root(env: HostCacheEnv, scope: HostCacheRootScope, aliases: HcSystemAliases) -> Option<str> {
+    match excluded_obj_override_root(env, scope, aliases) {
+        .Some(p) => .Some(std.path.join_in(env.flavor, p, HC_OBJS_THINLTO_DIR))
+        .None => .None
+    }
+}

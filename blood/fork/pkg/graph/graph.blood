@@ -1,0 +1,1279 @@
+/// Core graph identifiers, error types, result containers, and dynamic Structure-of-Arrays
+/// adjacency-list graphs (`DiGraph<N, E>` and `UnGraph<N, E>`).
+///
+/// Both dynamic graphs store dense `0..node_count` `u32` node indices and `0..edge_count` `u32`
+/// edge indices with `Link { node: u32, next: u32 }` (8 bytes) separated from node/edge weights,
+/// and `NodeHead { head: u32, deg: u32 }` (8 bytes) pairing each node's adjacency head with its
+/// degree in a single cache line.
+namespace graph
+
+/// Internal sentinel index (`u32.MAX`) representing the end of a linked adjacency list or
+/// an absent predecessor / component.
+priv const NONE_IDX: u32 = 4_294_967_295u32
+
+/// Internal sentinel distance (`u64.MAX`) representing an unreachable node in `u64` shortest paths.
+priv const U64_INF: u64 = 18_446_744_073_709_551_615u64
+
+/// Internal sentinel distance (`i64.MAX`) representing an unreachable node in `i64` shortest paths.
+priv const I64_INF: i64 = 9_223_372_036_854_775_807i64
+
+/// Maximum number of nodes in any graph (`u32.MAX`, leaving `NONE_IDX` as sentinel).
+pub const MAX_NODES: u64 = 4_294_967_295u64
+
+/// Maximum number of edges in a directed graph (`u32.MAX`).
+pub const MAX_DIRECTED_EDGES: u64 = 4_294_967_295u64
+
+/// Maximum number of edges in an undirected graph (`(u32.MAX - 1) / 2`, because each edge stores
+/// two half-edges).
+pub const MAX_UNDIRECTED_EDGES: u64 = 2_147_483_647u64
+
+/// Compact `u32` node identifier (`0..node_count`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NodeId {
+    pub raw: u32,
+}
+
+/// Constructs a [[NodeId]] from a `u64` index, failing [[Error.CapacityExceeded]] when
+/// `index >= MAX_NODES`.
+@inline
+pub fn NodeId.new(index: u64) -> NodeId fails { Error } {
+    if index >= MAX_NODES {
+        fail Error.CapacityExceeded {}
+    }
+    NodeId { raw: index.to_u32() }
+}
+
+/// Constructs a [[NodeId]] directly from a `u32` raw index.
+@inline(always)
+pub fn NodeId.from_u32(raw: u32) -> NodeId {
+    NodeId { raw }
+}
+
+/// Returns the zero-based `u64` index of `id`.
+@inline(always)
+pub fn NodeId.index(id: NodeId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Compact `u32` edge identifier (`0..edge_count` on dynamic graphs; on CSR `f64`
+/// shortest-path errors, holds the CSR adjacency slot index instead, see [[Error.NegativeWeight]]).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct EdgeId {
+    pub raw: u32,
+}
+
+/// Constructs an [[EdgeId]] from a `u64` index, failing [[Error.CapacityExceeded]] when
+/// `index >= MAX_DIRECTED_EDGES`.
+@inline
+pub fn EdgeId.new(index: u64) -> EdgeId fails { Error } {
+    if index >= MAX_DIRECTED_EDGES {
+        fail Error.CapacityExceeded {}
+    }
+    EdgeId { raw: index.to_u32() }
+}
+
+/// Constructs an [[EdgeId]] directly from a `u32` raw index.
+@inline(always)
+pub fn EdgeId.from_u32(raw: u32) -> EdgeId {
+    EdgeId { raw }
+}
+
+/// Returns the zero-based `u64` index of `id`.
+@inline(always)
+pub fn EdgeId.index(id: EdgeId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Snapshot of an edge's identifier and endpoints `(from, to)`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct EdgeRef {
+    pub id: EdgeId,
+    pub from: NodeId,
+    pub to: NodeId,
+}
+
+/// Typed failure modes for graph construction, mutation, and algorithms.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Node identifier is outside `0..node_count`.
+    InvalidNode { node: NodeId, node_count: u64 },
+    /// Edge identifier is outside `0..edge_count`.
+    InvalidEdge { edge: EdgeId, edge_count: u64 },
+    /// Graph size would exceed the 32-bit index sentinel limit.
+    CapacityExceeded,
+    /// Directed graph contains a cycle; `node` belongs to a directed cycle.
+    Cycle { node: NodeId },
+    /// Dijkstra encountered a negative edge weight. On [[CsrDiGraph]] and [[CsrUnGraph]], `edge`
+    /// is the CSR adjacency slot index (not the original insertion ID), so on [[CsrUnGraph]] it
+    /// can be `>= edge_count()` (up to `2 * edge_count() - 1`).
+    NegativeWeight { edge: EdgeId },
+    /// Floating-point shortest-path algorithm encountered a NaN or infinite weight. On
+    /// [[CsrDiGraph]] and [[CsrUnGraph]], `edge` is the CSR adjacency slot index as in
+    /// [[Error.NegativeWeight]].
+    NonFiniteWeight { edge: EdgeId },
+    /// Bellman-Ford detected a reachable negative-weight cycle involving `node`.
+    NegativeCycle { node: NodeId },
+    /// Accumulated shortest-path distance overflowed its numeric representation.
+    DistanceOverflow,
+}
+
+/// Packed 8-byte adjacency link: neighbor node index + next link index (`NONE_IDX` at end).
+@derive(Copy, Eq)
+priv struct Link {
+    node: u32,
+    next: u32,
+}
+
+/// Packed 8-byte per-node adjacency head and degree (symmetric for outgoing/incoming,
+/// preserving `O(1)` zero-alloc `DiGraph.reverse` and `O(1)` degrees in 2 node vectors).
+@derive(Copy, Eq)
+priv struct NodeHead {
+    head: u32,
+    deg: u32,
+}
+
+/// Unlinks `target_link` from `adj[owner].head` and decrements `adj[owner].deg` in one cache line.
+@inline(always)
+@overflow(wrap)
+priv fn unlink_from_adj(mut adj: [NodeHead], mut links: [Link], owner: u64, target_link: u32) {
+    let nh: NodeHead = adj[owner]
+    let cur: u32 = nh.head
+    if cur == target_link {
+        adj[owner] = NodeHead { head: links[target_link.to_u64()].next, deg: nh.deg - 1u32 }
+        return
+    }
+    adj[owner] = NodeHead { head: cur, deg: nh.deg - 1u32 }
+    let prev: u32 = cur
+    while prev != NONE_IDX {
+        let lk: Link = links[prev.to_u64()]
+        if lk.next == target_link {
+            links[prev.to_u64()] = Link { node: lk.node, next: links[target_link.to_u64()].next }
+            return
+        }
+        prev = lk.next
+    }
+}
+
+/// Replaces `old_link` with `new_link` inside the list rooted at `adj[owner].head`.
+@inline(always)
+@overflow(wrap)
+priv fn relink_in_adj(mut adj: [NodeHead], mut links: [Link], owner: u64, old_link: u32, new_link: u32) {
+    let nh: NodeHead = adj[owner]
+    let cur: u32 = nh.head
+    if cur == old_link {
+        adj[owner] = NodeHead { head: new_link, deg: nh.deg }
+        return
+    }
+    let prev: u32 = cur
+    while prev != NONE_IDX {
+        let lk: Link = links[prev.to_u64()]
+        if lk.next == old_link {
+            links[prev.to_u64()] = Link { node: lk.node, next: new_link }
+            return
+        }
+        prev = lk.next
+    }
+}
+
+/// Partition of a graph's nodes into disjoint components (strongly connected components for
+/// `tarjan_scc`, weakly connected components for `DiGraph.connected_components`, and connected
+/// components for `UnGraph.connected_components`).
+///
+/// All components are stored flat in a single contiguous `nodes` buffer indexed by `offsets`
+/// (zero per-component heap allocations).
+pub struct Components {
+    priv comp_of: Vec<u32>,
+    priv offsets: Vec<u32>,
+    priv nodes: Vec<NodeId>,
+}
+
+/// Number of components in `c`.
+@inline(always)
+pub fn Components.len(c: Components) -> u64 {
+    let n: u64 = c.offsets.len()
+    if n == 0u64 { 0u64 } else { n - 1u64 }
+}
+
+/// Whether the graph had zero nodes (and therefore zero components).
+@inline(always)
+pub fn Components.is_empty(c: Components) -> bool {
+    c.len() == 0u64
+}
+
+/// Total number of nodes partitioned by `c`.
+@inline(always)
+pub fn Components.node_count(c: Components) -> u64 {
+    c.comp_of.len()
+}
+
+/// Zero-copy slice of nodes belonging to component `index`.
+/// Traps `bounds_check` if `index >= c.len()`.
+@inline
+pub fn Components.component(c: Components, index: u64) -> [NodeId] {
+    let start: u64 = c.offsets[index].to_u64()
+    let end: u64 = c.offsets[index + 1u64].to_u64()
+    c.nodes.view_of()[start..end]
+}
+
+/// Zero-copy slice of nodes belonging to component `index`, or `None` when out of range.
+@inline
+pub fn Components.component_view(c: Components, index: u64) -> Option<[NodeId]> {
+    if index >= c.len() {
+        return .None
+    }
+    let start: u64 = c.offsets[index].to_u64()
+    let end: u64 = c.offsets[index + 1u64].to_u64()
+    .Some(c.nodes.view_of()[start..end])
+}
+
+/// Component index (`0..c.len()`) containing `node`.
+@inline
+pub fn Components.component_of(c: Components, node: NodeId) -> u64 fails { Error } {
+    let idx: u64 = node.raw.to_u64()
+    if idx >= c.comp_of.len() {
+        fail Error.InvalidNode { node, node_count: c.comp_of.len() }
+    }
+    c.comp_of[idx].to_u64()
+}
+
+/// Whether `a` and `b` belong to the same component.
+@inline
+pub fn Components.same_component(c: Components, a: NodeId, b: NodeId) -> bool fails { Error } {
+    let ca: u64 = c.component_of(a)?
+    let cb: u64 = c.component_of(b)?
+    ca == cb
+}
+
+/// Materializes every component as an owned `Vec<Vec<NodeId>>`.
+pub fn Components.to_vecs(c: Components) -> Vec<Vec<NodeId>> {
+    let count: u64 = c.len()
+    let out: Vec<Vec<NodeId>> = Vec.with_capacity<Vec<NodeId>>(count)
+    let nodes_v: [NodeId] = c.nodes.view_of()
+    let off_v: [u32] = c.offsets.view_of()
+    for i in 0u64..count {
+        let start: u64 = off_v[i].to_u64()
+        let end: u64 = off_v[i + 1u64].to_u64()
+        let group: Vec<NodeId> = Vec.with_capacity<NodeId>(end - start)
+        for j in start..end {
+            group.push(nodes_v[j])
+        }
+        out.push(move group)
+    }
+    out
+}
+
+/// Unweighted shortest-path tree computed by BFS from a single `start` node.
+pub struct BfsTree {
+    priv start: NodeId,
+    priv dist: Vec<u32>,
+    priv pred: Vec<u32>,
+    priv reached: u64,
+}
+
+@inline(always)
+pub fn BfsTree.start(t: BfsTree) -> NodeId {
+    t.start
+}
+
+@inline(always)
+pub fn BfsTree.reached_count(t: BfsTree) -> u64 {
+    t.reached
+}
+
+@inline(always)
+pub fn BfsTree.is_reachable(t: BfsTree, node: NodeId) -> bool {
+    let idx: u64 = node.raw.to_u64()
+    idx < t.dist.len() && t.dist[idx] != NONE_IDX
+}
+
+@inline(always)
+pub fn BfsTree.distance(t: BfsTree, node: NodeId) -> Option<u64> {
+    let idx: u64 = node.raw.to_u64()
+    if idx >= t.dist.len() {
+        return .None
+    }
+    let d: u32 = t.dist[idx]
+    if d == NONE_IDX { .None } else { .Some(d.to_u64()) }
+}
+
+@inline(always)
+pub fn BfsTree.predecessor(t: BfsTree, node: NodeId) -> Option<NodeId> {
+    pred_at(t.pred.view_of(), node)
+}
+
+pub fn BfsTree.path_to(t: BfsTree, target: NodeId) -> Option<Vec<NodeId>> {
+    reconstruct_path(t.start, target, t.pred.view_of(), t.is_reachable(target))
+}
+
+/// Distance-only single-source shortest-path result for `u64` weights (no predecessor array).
+pub struct DistancesU64 {
+    priv start: NodeId,
+    priv dist: Vec<u64>,
+}
+
+@inline(always)
+pub fn DistancesU64.start(d: DistancesU64) -> NodeId {
+    d.start
+}
+
+@inline(always)
+pub fn DistancesU64.is_reachable(d: DistancesU64, node: NodeId) -> bool {
+    let idx: u64 = node.raw.to_u64()
+    idx < d.dist.len() && d.dist[idx] != U64_INF
+}
+
+@inline(always)
+pub fn DistancesU64.distance(d: DistancesU64, node: NodeId) -> Option<u64> {
+    dist_at_u64(d.dist.view_of(), node)
+}
+
+pub fn DistancesU64.reached_count(d: DistancesU64) -> u64 {
+    count_reached_u64(d.dist.view_of())
+}
+
+@inline(always)
+pub fn DistancesU64.raw(d: DistancesU64) -> [u64] {
+    d.dist.view_of()
+}
+
+/// Single-source shortest paths with `u64` edge weights, supporting `O(1)` distance lookup
+/// and full path reconstruction.
+pub struct ShortestPathsU64 {
+    priv start: NodeId,
+    priv dist: Vec<u64>,
+    priv pred: Vec<u32>,
+}
+
+@inline(always)
+pub fn ShortestPathsU64.start(sp: ShortestPathsU64) -> NodeId {
+    sp.start
+}
+
+@inline(always)
+pub fn ShortestPathsU64.is_reachable(sp: ShortestPathsU64, node: NodeId) -> bool {
+    let idx: u64 = node.raw.to_u64()
+    idx < sp.dist.len() && sp.dist[idx] != U64_INF
+}
+
+@inline(always)
+pub fn ShortestPathsU64.distance(sp: ShortestPathsU64, node: NodeId) -> Option<u64> {
+    dist_at_u64(sp.dist.view_of(), node)
+}
+
+@inline(always)
+pub fn ShortestPathsU64.predecessor(sp: ShortestPathsU64, node: NodeId) -> Option<NodeId> {
+    pred_at(sp.pred.view_of(), node)
+}
+
+pub fn ShortestPathsU64.reached_count(sp: ShortestPathsU64) -> u64 {
+    count_reached_u64(sp.dist.view_of())
+}
+
+pub fn ShortestPathsU64.path_to(sp: ShortestPathsU64, target: NodeId) -> Option<Vec<NodeId>> {
+    reconstruct_path(sp.start, target, sp.pred.view_of(), sp.is_reachable(target))
+}
+
+/// Distance-only single-source shortest-path result for `f64` weights.
+pub struct DistancesF64 {
+    priv start: NodeId,
+    priv dist: Vec<f64>,
+}
+
+@inline(always)
+pub fn DistancesF64.start(d: DistancesF64) -> NodeId {
+    d.start
+}
+
+@inline(always)
+pub fn DistancesF64.is_reachable(d: DistancesF64, node: NodeId) -> bool {
+    let idx: u64 = node.raw.to_u64()
+    idx < d.dist.len() && std.f64.is_finite(d.dist[idx])
+}
+
+@inline(always)
+pub fn DistancesF64.distance(d: DistancesF64, node: NodeId) -> Option<f64> {
+    dist_at_f64(d.dist.view_of(), node)
+}
+
+pub fn DistancesF64.reached_count(d: DistancesF64) -> u64 {
+    count_reached_f64(d.dist.view_of())
+}
+
+/// Single-source shortest paths with `f64` edge weights (Dijkstra or Bellman-Ford).
+pub struct ShortestPathsF64 {
+    priv start: NodeId,
+    priv dist: Vec<f64>,
+    priv pred: Vec<u32>,
+}
+
+@inline(always)
+pub fn ShortestPathsF64.start(sp: ShortestPathsF64) -> NodeId {
+    sp.start
+}
+
+@inline(always)
+pub fn ShortestPathsF64.is_reachable(sp: ShortestPathsF64, node: NodeId) -> bool {
+    let idx: u64 = node.raw.to_u64()
+    idx < sp.dist.len() && std.f64.is_finite(sp.dist[idx])
+}
+
+@inline(always)
+pub fn ShortestPathsF64.distance(sp: ShortestPathsF64, node: NodeId) -> Option<f64> {
+    dist_at_f64(sp.dist.view_of(), node)
+}
+
+@inline(always)
+pub fn ShortestPathsF64.predecessor(sp: ShortestPathsF64, node: NodeId) -> Option<NodeId> {
+    pred_at(sp.pred.view_of(), node)
+}
+
+pub fn ShortestPathsF64.reached_count(sp: ShortestPathsF64) -> u64 {
+    count_reached_f64(sp.dist.view_of())
+}
+
+pub fn ShortestPathsF64.path_to(sp: ShortestPathsF64, target: NodeId) -> Option<Vec<NodeId>> {
+    reconstruct_path(sp.start, target, sp.pred.view_of(), sp.is_reachable(target))
+}
+
+/// Single-source shortest paths with signed `i64` edge weights (Bellman-Ford).
+pub struct ShortestPathsI64 {
+    priv start: NodeId,
+    priv dist: Vec<i64>,
+    priv pred: Vec<u32>,
+    priv reached: Vec<u8>,
+}
+
+@inline(always)
+pub fn ShortestPathsI64.start(sp: ShortestPathsI64) -> NodeId {
+    sp.start
+}
+
+@inline(always)
+pub fn ShortestPathsI64.is_reachable(sp: ShortestPathsI64, node: NodeId) -> bool {
+    let idx: u64 = node.raw.to_u64()
+    idx < sp.reached.len() && sp.reached[idx] != 0u8
+}
+
+@inline(always)
+pub fn ShortestPathsI64.distance(sp: ShortestPathsI64, node: NodeId) -> Option<i64> {
+    let idx: u64 = node.raw.to_u64()
+    if idx >= sp.reached.len() || sp.reached[idx] == 0u8 {
+        return .None
+    }
+    .Some(sp.dist[idx])
+}
+
+@inline(always)
+pub fn ShortestPathsI64.predecessor(sp: ShortestPathsI64, node: NodeId) -> Option<NodeId> {
+    pred_at(sp.pred.view_of(), node)
+}
+
+pub fn ShortestPathsI64.reached_count(sp: ShortestPathsI64) -> u64 {
+    let xs: [u8] = sp.reached.view_of()
+    let count: u64 = 0u64
+    for i in 0u64..xs.len {
+        if xs[i] != 0u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+pub fn ShortestPathsI64.path_to(sp: ShortestPathsI64, target: NodeId) -> Option<Vec<NodeId>> {
+    reconstruct_path(sp.start, target, sp.pred.view_of(), sp.is_reachable(target))
+}
+
+/// A single shortest path with `u64` total cost.
+@derive(Eq, Show)
+pub struct PathU64 {
+    pub cost: u64,
+    pub nodes: Vec<NodeId>,
+}
+
+/// A single shortest path with `f64` total cost.
+@derive(Eq, Show)
+pub struct PathF64 {
+    pub cost: f64,
+    pub nodes: Vec<NodeId>,
+}
+
+/// Read-only predecessor lookup shared by single-source and bidirectional path reconstruction.
+priv trait PredecessorLookup {
+    fn predecessor_of(table: Self, node: u32) -> u32
+}
+
+@derive(Copy)
+priv struct PredecessorTable {
+    priv entries: [u32],
+}
+
+impl PredecessorLookup for PredecessorTable {
+    @inline(always)
+    fn predecessor_of(table: PredecessorTable, node: u32) -> u32 {
+        table.entries[node.to_u64()]
+    }
+}
+
+/// Reconstructs `[start, ..., target]` by walking `pred` backwards (at most `n` steps) and reversing.
+priv fn reconstruct_path_with<P: PredecessorLookup>(
+    start: NodeId,
+    target: NodeId,
+    pred: P,
+    n: u64,
+) -> Option<Vec<NodeId>> {
+    let cur = target.raw
+    if cur.to_u64() >= n {
+        return .None
+    }
+    let path = Vec.with_capacity(8)
+    let steps = 0
+    while cur != start.raw {
+        if steps >= n {
+            return .None
+        }
+        path.push(NodeId { raw: cur })
+        let prev = pred.predecessor_of(cur)
+        if prev == NONE_IDX || prev.to_u64() >= n {
+            return .None
+        }
+        cur = prev
+        steps += 1
+    }
+    path.push(start)
+    path.reverse()
+    .Some(move path)
+}
+
+/// Reconstructs `[start, ..., target]` by walking `pred` backwards and reversing.
+priv fn reconstruct_path(start: NodeId, target: NodeId, pred: [u32], reachable: bool) -> Option<Vec<NodeId>> {
+    if !reachable {
+        return .None
+    }
+    reconstruct_path_with(start, target, PredecessorTable { entries: pred }, pred.len())
+}
+
+/// Replaces `place` with `value` and returns the prior contents without cloning.
+@inline(always)
+priv fn replace_slot<T>(mut place: T, move value: T) -> T {
+    let old: T = move place
+    place = move value
+    old
+}
+
+/// Drops the last element of a non-empty `Vec<T>` without a failure path.
+@inline(always)
+@overflow(wrap)
+priv fn drop_last<T>(mut v: Vec<T>) {
+    let n: u64 = v.len()
+    if n > 0u64 {
+        v.truncate(n - 1u64)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pop_u32(mut v: Vec<u32>) -> u32 {
+    let last: u64 = v.len() - 1u64
+    let x: u32 = v[last]
+    v.truncate(last)
+    x
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pop_link(mut v: Vec<Link>) -> Link {
+    let last: u64 = v.len() - 1u64
+    let x: Link = v[last]
+    v.truncate(last)
+    x
+}
+
+@inline(always)
+priv fn pred_at(pred: [u32], node: NodeId) -> Option<NodeId> {
+    let idx: u64 = node.raw.to_u64()
+    if idx >= pred.len { return .None }
+    let p: u32 = pred[idx]
+    if p == NONE_IDX { .None } else { .Some(NodeId { raw: p }) }
+}
+
+@inline(always)
+priv fn dist_at_u64(dist: [u64], node: NodeId) -> Option<u64> {
+    let idx: u64 = node.raw.to_u64()
+    if idx >= dist.len { return .None }
+    let v: u64 = dist[idx]
+    if v == U64_INF { .None } else { .Some(v) }
+}
+
+@inline(always)
+priv fn dist_at_f64(dist: [f64], node: NodeId) -> Option<f64> {
+    let idx: u64 = node.raw.to_u64()
+    if idx >= dist.len { return .None }
+    let v: f64 = dist[idx]
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+@inline
+priv fn count_reached_u64(xs: [u64]) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..xs.len { if xs[i] != U64_INF { count += 1u64 } }
+    count
+}
+
+@inline
+priv fn count_reached_f64(xs: [f64]) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..xs.len { if std.f64.is_finite(xs[i]) { count += 1u64 } }
+    count
+}
+
+/// Validates that `node` is in `0..node_count`.
+@inline(always)
+priv fn check_node(node: NodeId, node_count: u64) -> u64 fails { Error } {
+    let idx: u64 = node.raw.to_u64()
+    if idx >= node_count {
+        fail Error.InvalidNode { node, node_count }
+    }
+    idx
+}
+
+/// Validates that `edge` is in `0..edge_count`.
+@inline(always)
+priv fn check_edge(edge: EdgeId, edge_count: u64) -> u64 fails { Error } {
+    let idx: u64 = edge.raw.to_u64()
+    if idx >= edge_count { fail Error.InvalidEdge { edge, edge_count } }
+    idx
+}
+
+priv fn collect_link_neighbors(adj: [NodeHead], links: [Link], node: NodeId) -> Vec<NodeId> fails { Error } {
+    let nh: NodeHead = adj[check_node(node, adj.len)?]
+    let out: Vec<NodeId> = Vec.with_capacity<NodeId>(nh.deg.to_u64())
+    let e: u32 = nh.head
+    while e != NONE_IDX {
+        let lk: Link = links[e.to_u64()]
+        out.push(NodeId { raw: lk.node })
+        e = lk.next
+    }
+    out
+}
+
+// ============================================================================
+// DiGraph<N, E>: dynamic directed graph (symmetric packed NodeHead SoA lists)
+// ============================================================================
+
+/// Dynamic directed graph with dense `0..node_count` `NodeId`s, arbitrary node weights `N`,
+/// edge weights `E`, parallel edges, self-loops, `O(1)` outgoing/incoming degree queries, and
+/// `O(1)` zero-allocation in-place `reverse`.
+///
+/// Packs `(head, deg)` into symmetric 8-byte `out_adj` / `in_adj` arrays so `add_edge` and
+/// `remove_edge` touch only two node cache lines, `add_node` pushes to three node vectors,
+/// and `DiGraph.reverse` swaps two `Vec` handles in `O(1)`.
+pub struct DiGraph<N, E> {
+    priv nodes: Vec<N>,
+    priv edges: Vec<E>,
+    priv out_adj: Vec<NodeHead>,
+    priv in_adj: Vec<NodeHead>,
+    priv out_links: Vec<Link>,
+    priv in_links: Vec<Link>,
+}
+
+pub fn DiGraph.new<N, E>() -> DiGraph<N, E> {
+    DiGraph<N, E> {
+        nodes: Vec.new<N>(),
+        edges: Vec.new<E>(),
+        out_adj: Vec.new<NodeHead>(),
+        in_adj: Vec.new<NodeHead>(),
+        out_links: Vec.new<Link>(),
+        in_links: Vec.new<Link>(),
+    }
+}
+
+pub fn DiGraph.with_capacity<N, E>(node_cap: u64, edge_cap: u64) -> DiGraph<N, E> {
+    DiGraph<N, E> {
+        nodes: Vec.with_capacity<N>(node_cap),
+        edges: Vec.with_capacity<E>(edge_cap),
+        out_adj: Vec.with_capacity<NodeHead>(node_cap),
+        in_adj: Vec.with_capacity<NodeHead>(node_cap),
+        out_links: Vec.with_capacity<Link>(edge_cap),
+        in_links: Vec.with_capacity<Link>(edge_cap),
+    }
+}
+
+@inline(always)
+pub fn DiGraph.node_count<N, E>(g: DiGraph<N, E>) -> u64 {
+    g.nodes.len()
+}
+
+@inline(always)
+pub fn DiGraph.edge_count<N, E>(g: DiGraph<N, E>) -> u64 {
+    g.edges.len()
+}
+
+@inline(always)
+pub fn DiGraph.is_empty<N, E>(g: DiGraph<N, E>) -> bool {
+    g.nodes.len() == 0u64
+}
+
+pub fn DiGraph.clear<N, E>(mut g: DiGraph<N, E>) {
+    g.nodes.clear()
+    g.edges.clear()
+    g.out_adj.clear()
+    g.in_adj.clear()
+    g.out_links.clear()
+    g.in_links.clear()
+}
+
+@inline
+pub fn DiGraph.add_node<N, E>(mut g: DiGraph<N, E>, move weight: N) -> NodeId fails { Error } {
+    let idx: u64 = g.nodes.len()
+    if idx >= MAX_NODES {
+        fail Error.CapacityExceeded {}
+    }
+    let empty: NodeHead = NodeHead { head: NONE_IDX, deg: 0u32 }
+    g.nodes.push(move weight)
+    g.out_adj.push(empty)
+    g.in_adj.push(empty)
+    NodeId { raw: idx.to_u32() }
+}
+
+@inline
+@overflow(wrap)
+pub fn DiGraph.add_edge<N, E>(mut g: DiGraph<N, E>, from: NodeId, to: NodeId, move weight: E) -> EdgeId fails { Error } {
+    let n_out: u64 = g.out_adj.len()
+    let u: u64 = from.raw.to_u64()
+    if u >= n_out {
+        fail Error.InvalidNode { node: from, node_count: n_out }
+    }
+    let n_in: u64 = g.in_adj.len()
+    let v: u64 = to.raw.to_u64()
+    if v >= n_in {
+        fail Error.InvalidNode { node: to, node_count: n_in }
+    }
+    let e_idx: u64 = g.edges.len()
+    if e_idx >= MAX_DIRECTED_EDGES {
+        fail Error.CapacityExceeded {}
+    }
+    let e_u32: u32 = e_idx.to_u32()
+    let o: NodeHead = g.out_adj[u]
+    g.out_adj[u] = NodeHead { head: e_u32, deg: o.deg + 1u32 }
+    let i: NodeHead = g.in_adj[v]
+    g.in_adj[v] = NodeHead { head: e_u32, deg: i.deg + 1u32 }
+    g.edges.push(move weight)
+    g.out_links.push(Link { node: to.raw, next: o.head })
+    g.in_links.push(Link { node: from.raw, next: i.head })
+    EdgeId { raw: e_u32 }
+}
+
+@overflow(wrap)
+pub fn DiGraph.remove_edge<N, E>(mut g: DiGraph<N, E>, edge: EdgeId) -> E fails { Error } {
+    let m: u64 = g.edges.len()
+    let e_idx: u64 = check_edge(edge, m)?
+    let e_u32: u32 = edge.raw
+    let u: u64 = g.in_links[e_idx].node.to_u64()
+    let v: u64 = g.out_links[e_idx].node.to_u64()
+    let last_idx: u64 = m - 1u64
+    {
+        let oa: [NodeHead] = g.out_adj.slice_mut(0u64, g.out_adj.len())
+        let ol: [Link] = g.out_links.slice_mut(0u64, g.out_links.len())
+        unlink_from_adj(mut oa, mut ol, u, e_u32)
+        if e_idx != last_idx {
+            let lu: u64 = g.in_links[last_idx].node.to_u64()
+            relink_in_adj(mut oa, mut ol, lu, last_idx.to_u32(), e_u32)
+            ol[e_idx] = ol[last_idx]
+        }
+    }
+    {
+        let ia: [NodeHead] = g.in_adj.slice_mut(0u64, g.in_adj.len())
+        let il: [Link] = g.in_links.slice_mut(0u64, g.in_links.len())
+        unlink_from_adj(mut ia, mut il, v, e_u32)
+        if e_idx != last_idx {
+            let lv: u64 = g.out_links[last_idx].node.to_u64()
+            relink_in_adj(mut ia, mut il, lv, last_idx.to_u32(), e_u32)
+            il[e_idx] = il[last_idx]
+        }
+    }
+    drop_last<Link>(mut g.out_links)
+    drop_last<Link>(mut g.in_links)
+    try { g.edges.swap_remove(e_idx)? } catch { _ => { fail Error.InvalidEdge { edge, edge_count: m } } }
+}
+
+pub fn DiGraph.remove_node<N, E>(mut g: DiGraph<N, E>, node: NodeId) -> N fails { Error } {
+    let n: u64 = g.nodes.len()
+    let u: u64 = check_node(node, n)?
+
+    while g.out_adj[u].head != NONE_IDX {
+        let e: EdgeId = EdgeId { raw: g.out_adj[u].head }
+        let _ = g.remove_edge(e)?
+    }
+    while g.in_adj[u].head != NONE_IDX {
+        let e: EdgeId = EdgeId { raw: g.in_adj[u].head }
+        let _ = g.remove_edge(e)?
+    }
+
+    let last_idx: u64 = n - 1u64
+    if u != last_idx {
+        let u_u32: u32 = node.raw
+        let oe: u32 = g.out_adj[last_idx].head
+        while oe != NONE_IDX {
+            let e_i: u64 = oe.to_u64()
+            let in_nxt: u32 = g.in_links[e_i].next
+            g.in_links[e_i] = Link { node: u_u32, next: in_nxt }
+            oe = g.out_links[e_i].next
+        }
+        let ie: u32 = g.in_adj[last_idx].head
+        while ie != NONE_IDX {
+            let e_i: u64 = ie.to_u64()
+            let out_nxt: u32 = g.out_links[e_i].next
+            g.out_links[e_i] = Link { node: u_u32, next: out_nxt }
+            ie = g.in_links[e_i].next
+        }
+        g.out_adj[u] = g.out_adj[last_idx]
+        g.in_adj[u] = g.in_adj[last_idx]
+    }
+    drop_last<NodeHead>(mut g.out_adj)
+    drop_last<NodeHead>(mut g.in_adj)
+    try { g.nodes.swap_remove(u)? } catch { _ => { fail Error.InvalidNode { node, node_count: n } } }
+}
+
+/// Reverses every edge in `g` in place in `O(1)` time and zero allocations.
+pub fn DiGraph.reverse<N, E>(mut g: DiGraph<N, E>) {
+    let tmp_a: Vec<NodeHead> = move g.out_adj
+    g.out_adj = move g.in_adj
+    g.in_adj = move tmp_a
+
+    let tmp_l: Vec<Link> = move g.out_links
+    g.out_links = move g.in_links
+    g.in_links = move tmp_l
+}
+
+@inline(always)
+pub fn DiGraph.node_weight<N, E>(g: DiGraph<N, E>, node: NodeId) -> Option<view N> {
+    g.nodes.get_view(node.raw.to_u64())
+}
+
+pub fn DiGraph.set_node_weight<N, E>(mut g: DiGraph<N, E>, node: NodeId, move weight: N) -> N fails { Error } {
+    let idx: u64 = check_node(node, g.nodes.len())?
+    replace_slot<N>(mut g.nodes[idx], move weight)
+}
+
+@inline(always)
+pub fn DiGraph.edge_weight<N, E>(g: DiGraph<N, E>, edge: EdgeId) -> Option<view E> {
+    g.edges.get_view(edge.raw.to_u64())
+}
+
+pub fn DiGraph.set_edge_weight<N, E>(mut g: DiGraph<N, E>, edge: EdgeId, move weight: E) -> E fails { Error } {
+    let idx: u64 = check_edge(edge, g.edges.len())?
+    replace_slot<E>(mut g.edges[idx], move weight)
+}
+
+@inline
+pub fn DiGraph.edge_endpoints<N, E>(g: DiGraph<N, E>, edge: EdgeId) -> Option<(NodeId, NodeId)> {
+    let idx: u64 = edge.raw.to_u64()
+    if idx >= g.edges.len() {
+        return .None
+    }
+    .Some((NodeId { raw: g.in_links[idx].node }, NodeId { raw: g.out_links[idx].node }))
+}
+
+@inline(always)
+pub fn DiGraph.out_degree<N, E>(g: DiGraph<N, E>, node: NodeId) -> u64 fails { Error } {
+    let n: u64 = g.out_adj.len()
+    let idx: u64 = node.raw.to_u64()
+    if idx >= n {
+        fail Error.InvalidNode { node, node_count: n }
+    }
+    g.out_adj[idx].deg.to_u64()
+}
+
+@inline(always)
+pub fn DiGraph.in_degree<N, E>(g: DiGraph<N, E>, node: NodeId) -> u64 fails { Error } {
+    let n: u64 = g.in_adj.len()
+    let idx: u64 = node.raw.to_u64()
+    if idx >= n {
+        fail Error.InvalidNode { node, node_count: n }
+    }
+    g.in_adj[idx].deg.to_u64()
+}
+
+pub fn DiGraph.find_edge<N, E>(g: DiGraph<N, E>, from: NodeId, to: NodeId) -> Option<EdgeId> {
+    let n: u64 = g.nodes.len()
+    let u: u64 = from.raw.to_u64()
+    let v: u64 = to.raw.to_u64()
+    if u >= n || v >= n {
+        return .None
+    }
+    let oa: NodeHead = g.out_adj[u]
+    let ia: NodeHead = g.in_adj[v]
+    if oa.deg <= ia.deg {
+        let links: [Link] = g.out_links.view_of()
+        let e: u32 = oa.head
+        while e != NONE_IDX {
+            let lk: Link = links[e.to_u64()]
+            if lk.node == to.raw {
+                return .Some(EdgeId { raw: e })
+            }
+            e = lk.next
+        }
+    } else {
+        let links: [Link] = g.in_links.view_of()
+        let e: u32 = ia.head
+        while e != NONE_IDX {
+            let lk: Link = links[e.to_u64()]
+            if lk.node == from.raw {
+                return .Some(EdgeId { raw: e })
+            }
+            e = lk.next
+        }
+    }
+    .None
+}
+
+@inline(always)
+pub fn DiGraph.contains_edge<N, E>(g: DiGraph<N, E>, from: NodeId, to: NodeId) -> bool {
+    g.find_edge(from, to) is .Some(_)
+}
+
+pub fn DiGraph.neighbors<N, E>(g: DiGraph<N, E>, node: NodeId) -> Vec<NodeId> fails { Error } {
+    collect_link_neighbors(g.out_adj.view_of(), g.out_links.view_of(), node)?
+}
+
+pub fn DiGraph.in_neighbors<N, E>(g: DiGraph<N, E>, node: NodeId) -> Vec<NodeId> fails { Error } {
+    collect_link_neighbors(g.in_adj.view_of(), g.in_links.view_of(), node)?
+}
+
+pub fn DiGraph.edges_from<N, E>(g: DiGraph<N, E>, node: NodeId) -> Vec<EdgeRef> fails { Error } {
+    let u: u64 = check_node(node, g.out_adj.len())?
+    let nh: NodeHead = g.out_adj[u]
+    let out: Vec<EdgeRef> = Vec.with_capacity<EdgeRef>(nh.deg.to_u64())
+    let links: [Link] = g.out_links.view_of()
+    let e: u32 = nh.head
+    while e != NONE_IDX {
+        let lk: Link = links[e.to_u64()]
+        out.push(EdgeRef { id: EdgeId { raw: e }, from: node, to: NodeId { raw: lk.node } })
+        e = lk.next
+    }
+    out
+}
+
+pub fn DiGraph.edges_to<N, E>(g: DiGraph<N, E>, node: NodeId) -> Vec<EdgeRef> fails { Error } {
+    let u: u64 = check_node(node, g.in_adj.len())?
+    let nh: NodeHead = g.in_adj[u]
+    let out: Vec<EdgeRef> = Vec.with_capacity<EdgeRef>(nh.deg.to_u64())
+    let links: [Link] = g.in_links.view_of()
+    let e: u32 = nh.head
+    while e != NONE_IDX {
+        let lk: Link = links[e.to_u64()]
+        out.push(EdgeRef { id: EdgeId { raw: e }, from: NodeId { raw: lk.node }, to: node })
+        e = lk.next
+    }
+    out
+}
+
+@inline
+pub fn DiGraph.for_each_neighbor<N, E>(g: DiGraph<N, E>, node: NodeId, f: |NodeId| -> () from { f }) fails { Error } {
+    let u: u64 = check_node(node, g.out_adj.len())?
+    let links: [Link] = g.out_links.view_of()
+    let e: u32 = g.out_adj[u].head
+    while e != NONE_IDX {
+        let lk: Link = links[e.to_u64()]
+        f(NodeId { raw: lk.node })
+        e = lk.next
+    }
+}
+
+@inline
+pub fn DiGraph.for_each_out_edge<N, E>(g: DiGraph<N, E>, node: NodeId, f: |EdgeId, NodeId| -> () from { f }) fails { Error } {
+    let u: u64 = check_node(node, g.out_adj.len())?
+    let links: [Link] = g.out_links.view_of()
+    let e: u32 = g.out_adj[u].head
+    while e != NONE_IDX {
+        let lk: Link = links[e.to_u64()]
+        f(EdgeId { raw: e }, NodeId { raw: lk.node })
+        e = lk.next
+    }
+}
+
+@inline
+pub fn DiGraph.for_each_in_edge<N, E>(g: DiGraph<N, E>, node: NodeId, f: |EdgeId, NodeId| -> () from { f }) fails { Error } {
+    let u: u64 = check_node(node, g.in_adj.len())?
+    let links: [Link] = g.in_links.view_of()
+    let e: u32 = g.in_adj[u].head
+    while e != NONE_IDX {
+        let lk: Link = links[e.to_u64()]
+        f(EdgeId { raw: e }, NodeId { raw: lk.node })
+        e = lk.next
+    }
+}
+
+// ============================================================================
+// UnGraph<N, E>: dynamic undirected graph (packed NodeHead + half-edge lists)
+// ============================================================================
+
+pub struct UnGraph<N, E> {
+    priv nodes: Vec<N>,
+    priv edges: Vec<E>,
+    priv adj: Vec<NodeHead>,
+    priv half_links: Vec<Link>,
+}
+
+pub fn UnGraph.new<N, E>() -> UnGraph<N, E> {
+    UnGraph<N, E> {
+        nodes: Vec.new<N>(),
+        edges: Vec.new<E>(),
+        adj: Vec.new<NodeHead>(),
+        half_links: Vec.new<Link>(),
+    }
+}
+
+pub fn UnGraph.with_capacity<N, E>(node_cap: u64, edge_cap: u64) -> UnGraph<N, E> {
+    UnGraph<N, E> {
+        nodes: Vec.with_capacity<N>(node_cap),
+        edges: Vec.with_capacity<E>(edge_cap),
+        adj: Vec.with_capacity<NodeHead>(node_cap),
+        half_links: Vec.with_capacity<Link>(edge_cap * 2u64),
+    }
+}
+
+@inline(always)
+pub fn UnGraph.node_count<N, E>(g: UnGraph<N, E>) -> u64 {
+    g.nodes.len()
+}
+
+@inline(always)
+pub fn UnGraph.edge_count<N, E>(g: UnGraph<N, E>) -> u64 {
+    g.edges.len()
+}
+
+@inline(always)
+pub fn UnGraph.is_empty<N, E>(g: UnGraph<N, E>) -> bool {
+    g.nodes.len() == 0u64
+}
+
+pub fn UnGraph.clear<N, E>(mut g: UnGraph<N, E>) {
+    g.nodes.clear()
+    g.edges.clear()
+    g.adj.clear()
+    g.half_links.clear()
+}
+
+@inline
+pub fn UnGraph.add_node<N, E>(mut g: UnGraph<N, E>, move weight: N) -> NodeId fails { Error } {
+    let idx: u64 = g.nodes.len()
+    if idx >= MAX_NODES {
+        fail Error.CapacityExceeded {}
+    }
+    g.nodes.push(move weight)
+    g.adj.push(NodeHead { head: NONE_IDX, deg: 0u32 })
+    NodeId { raw: idx.to_u32() }
+}
+
+@inline
+@overflow(wrap)
+pub fn UnGraph.add_edge<N, E>(mut g: UnGraph<N, E>, a: NodeId, b: NodeId, move weight: E) -> EdgeId fails { Error } {
+    let n: u64 = g.adj.len()
+    let u: u64 = a.raw.to_u64()
+    if u >= n {
+        fail Error.InvalidNode { node: a, node_count: n }
+    }
+    let v: u64 = b.raw.to_u64()
+    if v >= n {
+        fail Error.InvalidNode { node: b, node_count: n }
+    }
+    let e_idx: u64 = g.edges.len()
+    if e_idx >= MAX_UNDIRECTED_EDGES {
+        fail Error.CapacityExceeded {}
+    }
+    let h0: u32 = (e_idx << 1u64).to_u32()
+    let au: NodeHead = g.adj[u]
+    g.adj[u] = NodeHead { head: h0, deg: au.deg + 1u32 }
+
+    if u == v {
+        g.edges.push(move weight)
+        g.half_links.push(Link { node: b.raw, next: au.head })
+        g.half_links.push(Link { node: a.raw, next: NONE_IDX })
+    } else {
+        let h1: u32 = h0 + 1u32
+        let av: NodeHead = g.adj[v]
+        g.adj[v] = NodeHead { head: h1, deg: av.deg + 1u32 }
+        g.edges.push(move weight)
+        g.half_links.push(Link { node: b.raw, next: au.head })
+        g.half_links.push(Link { node: a.raw, next: av.head })
+    }
+    EdgeId { raw: e_idx.to_u32() }
+}
+
+@overflow(wrap)
+pub fn UnGraph.remove_edge<N, E>(mut g: UnGraph<N, E>, edge: EdgeId) -> E fails { Error } {
+    let m: u64 = g.edges.len()
+    let e_idx: u64 = check_edge(edge, m)?
+    let h0_idx: u64 = e_idx << 1u64
+    let h1_idx: u64 = h0_idx + 1u64
+    let h0: u32 = h0_idx.to_u32()
+    let h1: u32 = h1_idx.to_u32()
+    let u: u64 = g.half_links[h1_idx].node.to_u64()
+    let v: u64 = g.half_links[h0_idx].node.to_u64()
+    let last_idx: u64 = m - 1u64
+    {
+        let adjs: [NodeHead] = g.adj.slice_mut(0u64, g.adj.len())
+        let hl: [Link] = g.half_links.slice_mut(0u64, g.half_links.len())
+        unlink_from_adj(mut adjs, mut hl, u, h0)
+        if u != v {
+            unlink_from_adj(mut adjs, mut hl, v, h1)
+        }
+        if e_idx != last_idx {
+            let lh0_idx: u64 = last_idx << 1u64
+            let lh1_idx: u64 = lh0_idx + 1u64
+            let lh0: u32 = lh0_idx.to_u32()
+            let lh1: u32 = lh1_idx.to_u32()
+            let lu: u64 = hl[lh1_idx].node.to_u64()
+            let lv: u64 = hl[lh0_idx].node.to_u64()
+            relink_in_adj(mut adjs, mut hl, lu, lh0, h0)
+            if lu != lv {
+                relink_in_adj(mut adjs, mut hl, lv, lh1, h1)
+            }
+            hl[h0_idx] = hl[lh0_idx]
+            hl[h1_idx] = hl[lh1_idx]
+        }
+    }
+    drop_last<Link>(mut g.half_links)
+    drop_last<Link>(mut g.half_links)
+    try { g.edges.swap_remove(e_idx)? } catch { _ => { fail Error.InvalidEdge { edge, edge_count: m } } }
+}
+
+pub fn UnGraph.remove_node<N, E>(mut g: UnGraph<N, E>, node: NodeId) -> N fails { Error } {
+    let n: u64 = g.nodes.len()
+    let u: u64 = check_node(node, n)?
+
+    while g.adj[u].head != NONE_IDX {
+        let e: EdgeId = EdgeId { raw: g.adj[u].head >> 1u32 }
+        let _ = g.remove_edge(e)?
+    }
+
+    let last_idx: u64 = n - 1u64
+    if u != last_idx {
+        let u_u32: u32 = node.raw
+        let h: u32 = g.adj[last_idx].head
+        while h != NONE_IDX {
+            let h_i: u64 = h.to_u64()
+            let partner_i: u64 = h_i ^ 1u64
+            let p_nxt: u32 = g.half_links[partner_i].next
+            g.half_links[partner_i] = Link { node: u_u32, next: p_nxt }
+            let cur_lk: Link = g.half_links[h_i]
+            if cur_lk.node == last_idx.to_u32() {
+                g.half_links[h_i] = Link { node: u_u32, next: cur_lk.next }
+            }
+            h = cur_lk.next
+        }
+        g.adj[u] = g.adj[last_idx]
+    }
+    drop_last<NodeHead>(mut g.adj)
+    try { g.nodes.swap_remove(u)? } catch { _ => { fail Error.InvalidNode { node, node_count: n } } }
+}
+
+@inline(always)
+pub fn UnGraph.node_weight<N, E>(g: UnGraph<N, E>, node: NodeId) -> Option<view N> {
+    g.nodes.get_view(node.raw.to_u64())
+}
+
+pub fn UnGraph.set_node_weight<N, E>(mut g: UnGraph<N, E>, node: NodeId, move weight: N) -> N fails { Error } {
+    let idx: u64 = check_node(node, g.nodes.len())?
+    replace_slot<N>(mut g.nodes[idx], move weight)
+}
+
+@inline(always)
+pub fn UnGraph.edge_weight<N, E>(g: UnGraph<N, E>, edge: EdgeId) -> Option<view E> {
+    g.edges.get_view(edge.raw.to_u64())
+}
+
+pub fn UnGraph.set_edge_weight<N, E>(mut g: UnGraph<N, E>, edge: EdgeId, move weight: E) -> E fails { Error } {
+    let idx: u64 = check_edge(edge, g.edges.len())?
+    replace_slot<E>(mut g.edges[idx], move weight)
+}
+
+@inline
+pub fn UnGraph.edge_endpoints<N, E>(g: UnGraph<N, E>, edge: EdgeId) -> Option<(NodeId, NodeId)> {
+    let idx: u64 = edge.raw.to_u64()
+    if idx >= g.edges.len() {
+        return .None
+    }
+    let h0: u64 = idx << 1u64
+    .Some((NodeId { raw: g.half_links[h0 + 1u64].node }, NodeId { raw: g.half_links[h0].node }))
+}
+
+@inline(always)
+pub fn UnGraph.degree<N, E>(g: UnGraph<N, E>, node: NodeId) -> u64 fails { Error } {
+    let n: u64 = g.adj.len()
+    let idx: u64 = node.raw.to_u64()
+    if idx >= n {
+        fail Error.InvalidNode { node, node_count: n }
+    }
+    g.adj[idx].deg.to_u64()
+}
+
+pub fn UnGraph.find_edge<N, E>(g: UnGraph<N, E>, a: NodeId, b: NodeId) -> Option<EdgeId> {
+    let n: u64 = g.nodes.len()
+    let u: u64 = a.raw.to_u64()
+    let v: u64 = b.raw.to_u64()
+    if u >= n || v >= n {
+        return .None
+    }
+    let links: [Link] = g.half_links.view_of()
+    let au: NodeHead = g.adj[u]
+    let av: NodeHead = g.adj[v]
+    let (h_start, want): (u32, u32) = if au.deg <= av.deg { (au.head, b.raw) } else { (av.head, a.raw) }
+    let h: u32 = h_start
+    while h != NONE_IDX {
+        let lk: Link = links[h.to_u64()]
+        if lk.node == want {
+            return .Some(EdgeId { raw: h >> 1u32 })
+        }
+        h = lk.next
+    }
+    .None
+}
+
+@inline(always)
+pub fn UnGraph.contains_edge<N, E>(g: UnGraph<N, E>, a: NodeId, b: NodeId) -> bool {
+    g.find_edge(a, b) is .Some(_)
+}
+
+pub fn UnGraph.neighbors<N, E>(g: UnGraph<N, E>, node: NodeId) -> Vec<NodeId> fails { Error } {
+    collect_link_neighbors(g.adj.view_of(), g.half_links.view_of(), node)?
+}
+
+pub fn UnGraph.edges_of<N, E>(g: UnGraph<N, E>, node: NodeId) -> Vec<EdgeRef> fails { Error } {
+    let u: u64 = check_node(node, g.adj.len())?
+    let nh: NodeHead = g.adj[u]
+    let out: Vec<EdgeRef> = Vec.with_capacity<EdgeRef>(nh.deg.to_u64())
+    let links: [Link] = g.half_links.view_of()
+    let h: u32 = nh.head
+    while h != NONE_IDX {
+        let lk: Link = links[h.to_u64()]
+        out.push(EdgeRef { id: EdgeId { raw: h >> 1u32 }, from: node, to: NodeId { raw: lk.node } })
+        h = lk.next
+    }
+    out
+}
+
+@inline
+pub fn UnGraph.for_each_neighbor<N, E>(g: UnGraph<N, E>, node: NodeId, f: |NodeId| -> () from { f }) fails { Error } {
+    let u: u64 = check_node(node, g.adj.len())?
+    let links: [Link] = g.half_links.view_of()
+    let h: u32 = g.adj[u].head
+    while h != NONE_IDX {
+        let lk: Link = links[h.to_u64()]
+        f(NodeId { raw: lk.node })
+        h = lk.next
+    }
+}
+
+@inline
+pub fn UnGraph.for_each_edge<N, E>(g: UnGraph<N, E>, node: NodeId, f: |EdgeId, NodeId| -> () from { f }) fails { Error } {
+    let u: u64 = check_node(node, g.adj.len())?
+    let links: [Link] = g.half_links.view_of()
+    let h: u32 = g.adj[u].head
+    while h != NONE_IDX {
+        let lk: Link = links[h.to_u64()]
+        f(EdgeId { raw: h >> 1u32 }, NodeId { raw: lk.node })
+        h = lk.next
+    }
+}

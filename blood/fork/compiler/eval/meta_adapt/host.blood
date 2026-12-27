@@ -1,0 +1,457 @@
+/// Meta-host stub detection, layout-drift conflict checks, and host-table validation.
+namespace blood.eval
+
+/// True when `fn_` is a signature-only host stub: a 0-block bodyless `BirFunction` or a
+/// single `"stub"` block with no instructions ending in an assertion-failed trap.
+priv fn ma_is_host_stub(fn_: compiler.BirFunction) -> bool {
+    if fn_.blocks.len() == 0 { return true }
+    if fn_.blocks.len() != 1 { return false }
+    let blk = fn_.blocks[0]
+    blk.label == "stub" && blk.insts.len() == 0 && blk.term is .Trap { kind: .AssertionFailed, .. }
+}
+
+priv fn ma_first_drifted(names: Vec<str>, sp: Option<MaPlan>, rp: Option<MaPlan>) -> Option<str> {
+    for name in names {
+        let in_sp = sp is .Some(p) && p.drifted.contains(name)
+        let in_rp = rp is .Some(p) && p.drifted.contains(name)
+        if in_sp || in_rp { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// Returns the first drifted `std.meta.*` (or `std.Option`) type touched by a stubbed `MetaHostOp`.
+/// Exhaustive over `MetaHostOp` so new ops must declare their touched types.
+/// Note: `std.meta.Builder` and the compiler-synthesized `UnitRef.ResultOf` return enum for the
+/// four fallible ops (which do not return `std.Result`) lie outside the `Schema`/`DerivePlan`
+/// entry ABI and are checked directly from callee signatures via `ma_host_op_aux` in
+/// `ma_prepare_hosts`; fallible `@deriver` returns authenticate `std.meta.Refused` through
+/// `STD_META_REFUSED_NAME` (`compiler.fallible_derive_tys`, while `ma_refuse_tag` validates the host `MaCatalog` `Refused` / `DerivePlan.Refuse` shapes).
+priv fn ma_host_op_conflict(op: MetaHostOp, sp: Option<MaPlan>, rp: Option<MaPlan>) -> Option<str> {
+    match op {
+        .Numbered => .None,
+        .Builder =>
+            ma_first_drifted(["std.meta.Schema"], sp, rp),
+        .DefInfo | .Fields | .Variants
+        | .TraitFns | .CheckTargetNonLinear =>
+            ma_first_drifted(["std.meta.Schema", "std.meta.DefInfo", "std.meta.DefShape", "std.meta.Def"], sp, rp),
+        .TyNode | .IsSelf | .IsStr =>
+            ma_first_drifted(["std.meta.Schema", "std.meta.TyNode", "std.meta.Ty"], sp, rp),
+        .IsU64 =>
+            ma_first_drifted(["std.meta.Schema", "std.meta.TyNode", "std.meta.Ty", "std.meta.Scalar"], sp, rp),
+        .HasImpl =>
+            ma_first_drifted(["std.meta.Schema", "std.meta.Ty"], sp, rp),
+        .DeclaredUse =>
+            ma_first_drifted(["std.meta.Schema", "std.meta.DefInfo", "std.meta.Def"], sp, rp),
+        .TakesPart =>
+            ma_first_drifted([
+                "std.meta.Schema", "std.meta.DefInfo", "std.meta.DefShape", "std.meta.Def",
+                "std.meta.Field", "std.meta.Refined", "std.Option", "std.meta.TyNode",
+                "std.meta.Ty", "std.meta.Scalar",
+            ], sp, rp),
+        .IsRead | .IsInout =>
+            ma_first_drifted(["std.meta.Convention"], sp, rp),
+        .ReadArg | .InoutArg =>
+            ma_first_drifted(["std.meta.Convention", "std.meta.CallArg"], sp, rp),
+        .PushTy => ma_first_drifted(["std.meta.Ty"], sp, rp),
+        .PushPat => ma_first_drifted(["std.meta.Pat"], sp, rp),
+        .PushExpr => ma_first_drifted(["std.meta.Expr"], sp, rp),
+        .U64Ty => ma_first_drifted(["std.meta.TyNode", "std.meta.Scalar", "std.meta.Ty"], sp, rp),
+        .NamedTy => ma_first_drifted(["std.meta.TyNode", "std.meta.Def", "std.meta.Ty"], sp, rp),
+        .Unit | .BoolLit | .UintLit | .U64Lit
+        | .StrLit | .Param | .Local | .QuoteSite
+        | .QuoteRead | .FieldExpr | .IfExpr
+        | .BlockStmts | .BlockTail | .MatchExpr =>
+            ma_first_drifted(["std.meta.ExprNode", "std.meta.Expr"], sp, rp),
+        .QuoteLet | .LetExpr =>
+            ma_first_drifted(["std.meta.ExprNode", "std.meta.Expr", "std.meta.Ty"], sp, rp),
+        .EqLocalUint | .Bin =>
+            ma_first_drifted(["std.meta.ExprNode", "std.meta.BinOp", "std.meta.Expr"], sp, rp),
+        .CopyExpr =>
+            ma_first_drifted(["std.meta.ExprNode", "std.meta.Convention", "std.meta.CallArg", "std.meta.Def", "std.meta.Expr"], sp, rp),
+        .Arm =>
+            ma_first_drifted(["std.meta.ExprNode", "std.meta.Expr", "std.meta.MatchArm", "std.meta.Pat"], sp, rp),
+        .StructLit | .EnumUnit | .FnCall
+        | .TraitCall | .TraitCallTyped =>
+            ma_first_drifted(["std.meta.ExprNode", "std.meta.Expr", "std.meta.Def"], sp, rp),
+        .Emit => ma_first_drifted(["std.meta.DerivePlan"], sp, rp),
+        .EmitOne => ma_first_drifted(["std.meta.DerivePlan", "std.meta.ImplFn"], sp, rp),
+        .Define => ma_first_drifted(["std.meta.DerivePlan", "std.meta.OverflowMode"], sp, rp),
+    }
+}
+
+@derive(Copy)
+priv enum MaResultOkKind {
+    Def,
+    VecFnSig,
+    Unit,
+    Bool,
+}
+
+@derive(Copy)
+priv enum MaAuxKind {
+    BuilderReturn,
+    BuilderParam0,
+    ResultRefused { ok: MaResultOkKind },
+}
+
+@derive(Copy)
+priv enum MaResultStatus {
+    Ok,
+    ResultDrifted,
+    RefusedDrifted,
+}
+
+/// Which auxiliary layout outside the `Schema`/`DerivePlan` entry ABI a `MetaHostOp` touches.
+/// Exhaustive over `MetaHostOp` so new builder or fallible ops must be classified here.
+priv fn ma_host_op_aux(op: MetaHostOp) -> Option<MaAuxKind> {
+    match op {
+        .Builder => .Some(.BuilderReturn),
+        .PushTy | .U64Ty | .NamedTy
+        | .PushPat | .PushExpr
+        | .Unit | .BoolLit | .UintLit | .U64Lit
+        | .StrLit | .Param | .Local | .QuoteSite
+        | .QuoteRead | .QuoteLet | .EqLocalUint
+        | .CopyExpr | .FieldExpr | .Bin | .LetExpr
+        | .IfExpr | .BlockStmts | .BlockTail | .Arm
+        | .MatchExpr | .StructLit | .EnumUnit
+        | .FnCall | .TraitCall | .TraitCallTyped
+        | .Emit | .EmitOne | .Define => .Some(.BuilderParam0),
+        .DeclaredUse => .Some(.ResultRefused(.Def)),
+        .TraitFns => .Some(.ResultRefused(.VecFnSig)),
+        .CheckTargetNonLinear => .Some(.ResultRefused(.Unit)),
+        .TakesPart => .Some(.ResultRefused(.Bool)),
+        .DefInfo | .TyNode | .Fields | .Variants
+        | .IsSelf | .IsStr | .IsU64 | .IsRead
+        | .IsInout | .HasImpl | .ReadArg | .InoutArg
+        | .Numbered => .None,
+    }
+}
+
+priv fn ma_named_matches_catalog(
+    m: compiler.BirModule,
+    s_map: MaDefIndex,
+    e_map: MaDefIndex,
+    mut cat_opt: Option<MaCatalog>,
+    guest_ty: u32,
+    type_name: str,
+) -> bool {
+    if cat_opt is .None { cat_opt = .Some(ma_catalog()) }
+    let .Some(cat) = cat_opt else { return false }
+    let host_ty: Option<u32> = for i in 0..cat.types.len() {
+        if cat.types[i] is .Struct(id) && cat.structs[id.to_u64()].name == type_name {
+            break .Some(i.to_u32())
+        }
+        if cat.types[i] is .Enum(id) && cat.enums[id.to_u64()].name == type_name {
+            break .Some(i.to_u32())
+        }
+    } else { .None }
+    let .Some(hty) = host_ty else { return false }
+    let state = ma_empty_plan_state(.HostToGuest)
+    // Reject conservatively if any nested type reachable from `type_name` drifted (a partial
+    // stamped plan without this node does not propagate its nested drift to `ma_host_op_conflict`).
+    try {
+        let _ = ma_compile_pair(m, cat, s_map, e_map, mut state, hty, guest_ty, type_name, "", "", 0, "")?
+        state.drifted.len() == 0
+    } catch { Gap { .. } => false }
+}
+
+priv fn ma_seen_def_or_catalog(
+    m: compiler.BirModule,
+    s_map: MaDefIndex,
+    e_map: MaDefIndex,
+    mut cat_opt: Option<MaCatalog>,
+    ty: u32,
+    def: u32,
+    sp_def: MaSeenDef,
+    rp_def: MaSeenDef,
+    type_name: str,
+) -> bool {
+    match (sp_def, rp_def) {
+        (.Conflict, _) | (_, .Conflict) => false,
+        (.One(a), .One(b)) => def == a && def == b,
+        (.One(want), .Unseen) | (.Unseen, .One(want)) => def == want,
+        (.Unseen, .Unseen) => ma_named_matches_catalog(m, s_map, e_map, mut cat_opt, ty, type_name),
+    }
+}
+
+priv fn ma_builder_elem_ok(
+    m: compiler.BirModule,
+    s_map: MaDefIndex,
+    e_map: MaDefIndex,
+    mut cat_opt: Option<MaCatalog>,
+    raw_elem: u32,
+    sp_def: MaSeenDef,
+    rp_def: MaSeenDef,
+    enum_name: str,
+) -> bool {
+    let .Some(ety) = ma_peel_ref(m, raw_elem) else { return false }
+    let .Enum(edef) = m.types[ety.to_u64()] else { return false }
+    ma_seen_def_or_catalog(m, s_map, e_map, mut cat_opt, ety, edef, sp_def, rp_def, enum_name)
+}
+
+priv fn ma_builder_vec_elem(m: compiler.BirModule, s_map: MaDefIndex, raw_ty: u32) -> Option<u32> {
+    let .Some(vty) = ma_peel_ref(m, raw_ty) else { return .None }
+    let .Struct(def) = m.types[vty.to_u64()] else { return .None }
+    let .Some(row) = ma_def_index_get(s_map, def) else { return .None }
+    let vs = m.structs[row]
+    if !compiler.plain_struct_header_canonical(vs) || vs.fields.len() != 1 || vs.fields[0].align != 0 {
+        return .None
+    }
+    ma_guest_vec_elem(m, s_map, vty)
+}
+
+priv fn ma_builder_ty_ok(
+    m: compiler.BirModule,
+    s_map: MaDefIndex,
+    e_map: MaDefIndex,
+    mut cat_opt: Option<MaCatalog>,
+    mut ok_def: Option<u32>,
+    sp: Option<MaPlan>,
+    rp: Option<MaPlan>,
+    raw_ty: u32,
+) -> bool {
+    let .Some(bty) = ma_peel_ref(m, raw_ty) else { return false }
+    let .Struct(def) = m.types[bty.to_u64()] else { return false }
+    if ok_def is .Some(prev) && prev == def { return true }
+    let .Some(row) = ma_def_index_get(s_map, def) else { return false }
+    let sd = m.structs[row]
+    if !compiler.plain_struct_header_canonical(sd) || sd.fields.len() != 3 {
+        return false
+    }
+    let f0 = sd.fields[0]
+    let f1 = sd.fields[1]
+    let f2 = sd.fields[2]
+    if f0.name != "types" || f1.name != "pats" || f2.name != "exprs" { return false }
+    if f0.align != 0 || f1.align != 0 || f2.align != 0 { return false }
+    let .Some(e0) = ma_builder_vec_elem(m, s_map, f0.ty) else { return false }
+    let .Some(e1) = ma_builder_vec_elem(m, s_map, f1.ty) else { return false }
+    let .Some(e2) = ma_builder_vec_elem(m, s_map, f2.ty) else { return false }
+    let sp_ty = if sp is .Some(p) { p.ty_node_def } else { MaSeenDef.Unseen }
+    let rp_ty = if rp is .Some(p) { p.ty_node_def } else { MaSeenDef.Unseen }
+    let sp_pat = if sp is .Some(p) { p.pat_node_def } else { MaSeenDef.Unseen }
+    let rp_pat = if rp is .Some(p) { p.pat_node_def } else { MaSeenDef.Unseen }
+    let sp_expr = if sp is .Some(p) { p.expr_node_def } else { MaSeenDef.Unseen }
+    let rp_expr = if rp is .Some(p) { p.expr_node_def } else { MaSeenDef.Unseen }
+    if !ma_builder_elem_ok(m, s_map, e_map, mut cat_opt, e0, sp_ty, rp_ty, "std.meta.TyNode") { return false }
+    if !ma_builder_elem_ok(m, s_map, e_map, mut cat_opt, e1, sp_pat, rp_pat, "std.meta.PatNode") { return false }
+    if !ma_builder_elem_ok(m, s_map, e_map, mut cat_opt, e2, sp_expr, rp_expr, "std.meta.ExprNode") { return false }
+    ok_def = .Some(def)
+    true
+}
+
+priv fn ma_result_ok_tag(kind: MaResultOkKind) -> u64 {
+    match kind {
+        .Def => 0,
+        .VecFnSig => 1,
+        .Unit => 2,
+        .Bool => 3,
+    }
+}
+
+priv fn ma_result_struct_ok(
+    m: compiler.BirModule,
+    s_map: MaDefIndex,
+    e_map: MaDefIndex,
+    mut cat_opt: Option<MaCatalog>,
+    ty: u32,
+    sp_def: MaSeenDef,
+    rp_def: MaSeenDef,
+    type_name: str,
+) -> bool {
+    let .Struct(def) = m.types[ty.to_u64()] else { return false }
+    ma_seen_def_or_catalog(m, s_map, e_map, mut cat_opt, ty, def, sp_def, rp_def, type_name)
+}
+
+priv fn ma_result_ok_matches(
+    m: compiler.BirModule,
+    s_map: MaDefIndex,
+    e_map: MaDefIndex,
+    mut cat_opt: Option<MaCatalog>,
+    ok_kind: MaResultOkKind,
+    oty: u32,
+    sp_def: MaSeenDef,
+    rp_def: MaSeenDef,
+    sp_fnsig: MaSeenDef,
+    rp_fnsig: MaSeenDef,
+) -> bool {
+    match ok_kind {
+        .Unit => m.types[oty.to_u64()] is .Unit,
+        .Bool => m.types[oty.to_u64()] is .Bool,
+        .Def => ma_result_struct_ok(m, s_map, e_map, mut cat_opt, oty, sp_def, rp_def, "std.meta.Def"),
+        .VecFnSig => match ma_builder_vec_elem(m, s_map, oty) {
+            .Some(raw_elem) => match ma_peel_ref(m, raw_elem) {
+                .Some(elem_ty) => ma_result_struct_ok(m, s_map, e_map, mut cat_opt, elem_ty, sp_fnsig, rp_fnsig, "std.meta.FnSig"),
+                .None => false,
+            },
+            .None => false,
+        },
+    }
+}
+
+priv fn ma_result_refused_status(
+    m: compiler.BirModule,
+    s_map: MaDefIndex,
+    e_map: MaDefIndex,
+    ok_kind: MaResultOkKind,
+    sp_def: MaSeenDef,
+    rp_def: MaSeenDef,
+    sp_fnsig: MaSeenDef,
+    rp_fnsig: MaSeenDef,
+    mut cat_opt: Option<MaCatalog>,
+    mut ok_result: Set<u64>,
+    raw_ty: u32,
+) -> MaResultStatus {
+    let .Some(rty) = ma_peel_ref(m, raw_ty) else { return .ResultDrifted }
+    let .Enum(def) = m.types[rty.to_u64()] else { return .ResultDrifted }
+    let cache_key = (ma_result_ok_tag(ok_kind) << 32) | def.to_u64()
+    if ok_result.contains(cache_key) { return .Ok }
+    let .Some(row) = ma_def_index_get(e_map, def) else { return .ResultDrifted }
+    let ed = m.enums[row]
+    if META_RESULT_OK != 0 || META_RESULT_ERR != 1 { return .ResultDrifted }
+    let .Some(rtys) = compiler.result_enum_canonical_tys(ed) else {
+        return .ResultDrifted
+    }
+    let .Some(oty) = ma_peel_ref(m, rtys.ok_ty) else { return .ResultDrifted }
+    if !ma_result_ok_matches(m, s_map, e_map, mut cat_opt, ok_kind, oty, sp_def, rp_def, sp_fnsig, rp_fnsig) {
+        return .ResultDrifted
+    }
+    let .Some(ety) = ma_peel_ref(m, rtys.err_ty) else { return .RefusedDrifted }
+    let .Struct(rdef) = m.types[ety.to_u64()] else { return .RefusedDrifted }
+    let .Some(rrow) = ma_def_index_get(s_map, rdef) else { return .RefusedDrifted }
+    let rs = m.structs[rrow]
+    if !compiler.plain_struct_header_canonical(rs) || rs.fields.len() != 2 {
+        return .RefusedDrifted
+    }
+    let rf0 = rs.fields[0]
+    let rf1 = rs.fields[1]
+    if rf0.name != "field" || rf1.name != "reason" || rf0.align != 0 || rf1.align != 0 {
+        return .RefusedDrifted
+    }
+    let .Some(t0) = ma_peel_ref(m, rf0.ty) else { return .RefusedDrifted }
+    let .Some(t1) = ma_peel_ref(m, rf1.ty) else { return .RefusedDrifted }
+    if !(m.types[t0.to_u64()] is .Str) || !(m.types[t1.to_u64()] is .Str) {
+        return .RefusedDrifted
+    }
+    let _ = ok_result.insert(cache_key)
+    .Ok
+}
+
+priv fn ma_callee_fn(m: compiler.BirModule, callees: Vec<Option<u32>>, i: u64) -> Option<u32> {
+    if i < callees.len() && callees[i] is .Some(fi) && fi.to_u64() < m.functions.len() {
+        .Some(fi)
+    } else {
+        .None
+    }
+}
+
+/// Filter `hosts` on a stamped module (`schema_plan` or `ret_plan` present) whenever `Schema`,
+/// `DerivePlan`, `std.meta.Builder`, compiler-synthesized `UnitRef.ResultOf`, or
+/// `std.meta.Refused` drifted (or a wired builder/fallible op lacks a signature to verify):
+/// - Any `MetaHostOp` whose callee has a real compiled body in `m` is cleared so the VM runs the
+///   guest's own layout-matching code.
+/// - Any remaining stubbed (`"stub"` trap block) or bodyless (0-block) `MetaHostOp` that reads
+///   or constructs a drifted layout (or lacks a signature for its auxiliary `Builder` /
+///   `Refused` / `ResultOf` layout) fails closed with `Gap` instead of misreading swapped fields
+///   or shifted enum tags.
+priv fn ma_prepare_hosts(
+    m: compiler.BirModule,
+    callees: Vec<Option<u32>>,
+    hosts: MetaHostTable,
+    schema_plan: Option<MaPlan>,
+    ret_plan: Option<MaPlan>,
+) -> MetaHostTable fails { Gap } {
+    if hosts.ops.len() == 0 || (schema_plan is .None && ret_plan is .None) {
+        return hosts.clone()
+    }
+    let maps: Option<(MaDefIndex, MaDefIndex)> = .None
+    let cat_opt: Option<MaCatalog> = .None
+    let ok_builder: Option<u32> = .None
+    let ok_result: Set<u64> = Set.new()
+    let result_status: Vec<MaResultStatus> = Vec.filled(hosts.ops.len(), .Ok)
+    let sp_def = if schema_plan is .Some(p) { p.def_def } else { MaSeenDef.Unseen }
+    let rp_def = if ret_plan is .Some(p) { p.def_def } else { MaSeenDef.Unseen }
+    let sp_fnsig = if schema_plan is .Some(p) { p.fn_sig_def } else { MaSeenDef.Unseen }
+    let rp_fnsig = if ret_plan is .Some(p) { p.fn_sig_def } else { MaSeenDef.Unseen }
+    let builder_drifted = false
+    let refused_drifted = false
+    let result_drifted = false
+    let missing_aux_stub = false
+    for i in 0..hosts.ops.len() {
+        let .Some(op) = hosts.ops[i] else { continue }
+        let .Some(aux) = ma_host_op_aux(op) else { continue }
+        let .Some(fi) = ma_callee_fn(m, callees, i) else {
+            missing_aux_stub = true
+            continue
+        }
+        if maps is .None { maps = .Some(ma_build_maps(m)?) }
+        let .Some((s_map, e_map)) = maps else { continue }
+        let f = m.functions[fi.to_u64()].function
+        match aux {
+            .BuilderReturn => {
+                if !builder_drifted && !ma_builder_ty_ok(m, s_map, e_map, mut cat_opt, mut ok_builder, schema_plan, ret_plan, f.return_type) {
+                    builder_drifted = true
+                }
+            },
+            .BuilderParam0 => {
+                if !builder_drifted {
+                    let ok = f.params.len() > 0
+                        && ma_builder_ty_ok(m, s_map, e_map, mut cat_opt, mut ok_builder, schema_plan, ret_plan, f.params[0].ty)
+                    if !ok { builder_drifted = true }
+                }
+            },
+            .ResultRefused(ok) => {
+                let st = ma_result_refused_status(m, s_map, e_map, ok, sp_def, rp_def, sp_fnsig, rp_fnsig, mut cat_opt, mut ok_result, f.return_type)
+                result_status[i] = st
+                match st {
+                    .Ok => (),
+                    .ResultDrifted => { result_drifted = true },
+                    .RefusedDrifted => { refused_drifted = true },
+                }
+            },
+        }
+    }
+    let any_drift = (schema_plan is .Some(sp) && sp.drifted.len() > 0)
+        || (ret_plan is .Some(rp) && rp.drifted.len() > 0)
+        || builder_drifted || refused_drifted || result_drifted || missing_aux_stub
+    if !any_drift { return hosts.clone() }
+    let out = hosts.ops.clone()
+    for i in 0..out.len() {
+        let .Some(op) = out[i] else { continue }
+        let fn_opt = ma_callee_fn(m, callees, i)
+        let has_fn = fn_opt is .Some
+        let has_real_body = fn_opt is .Some(fi)
+            && !ma_is_host_stub(m.functions[fi.to_u64()].function)
+        if has_real_body {
+            out[i] = .None
+        } else if ma_host_op_conflict(op, schema_plan, ret_plan) is .Some(bad) {
+            let (op_name, _) = meta_op_spec(op)
+            fail Gap { what: "reflection: stubbed host op `${op_name}` is incompatible with adapted layout of `${bad}`" }
+        } else {
+            let (op_name, _) = meta_op_spec(op)
+            match ma_host_op_aux(op) {
+                .None => (),
+                .Some(.BuilderReturn | .BuilderParam0) => {
+                    if builder_drifted {
+                        fail Gap { what: "reflection: stubbed host op `${op_name}` is incompatible with adapted layout of `std.meta.Builder`" }
+                    }
+                    if !has_fn {
+                        fail Gap { what: "reflection: stubbed host op `${op_name}` is missing a signature to verify `std.meta.Builder`" }
+                    }
+                },
+                .Some(.ResultRefused) => {
+                    let st = result_status[i]
+                    if st is .ResultDrifted {
+                        fail Gap { what: "reflection: stubbed host op `${op_name}` is incompatible with adapted layout of `UnitRef.ResultOf`" }
+                    }
+                    if st is .RefusedDrifted {
+                        fail Gap { what: "reflection: stubbed host op `${op_name}` is incompatible with adapted layout of `std.meta.Refused`" }
+                    }
+                    if !has_fn {
+                        fail Gap { what: "reflection: stubbed host op `${op_name}` is missing a signature to verify `std.meta.Refused`" }
+                    }
+                },
+            }
+        }
+    }
+    MetaHostTable { ops: out }
+}

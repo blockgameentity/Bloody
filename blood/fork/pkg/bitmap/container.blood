@@ -1,0 +1,1313 @@
+/// Internal Roaring 16-bit container representations (`Array`, `Bitset`, `Run`), search primitives,
+/// SIMD-accelerated bitset kernels, single-container operations, conversions, and `run_optimize`.
+namespace bitmap
+
+/// One non-empty 16-bit Roaring container covering low values `0..=65535`.
+///
+/// Canonical invariants (enforced across every constructor and mutator):
+/// - `Array`: `1 <= values.len() <= 4096`, strictly ascending.
+/// - `Bitset`: `bytes.len() == 8192` (little-endian bit order: bit `i` at `bytes[i >> 3] & (1 << (i & 7))`,
+///   identical to the Roaring portable wire layout on all endiannesses), `4097 <= card <= 65536`,
+///   `card == exact popcount(bytes)`.
+/// - `Run`: `1 <= runs.len() <= 2047` (`2 + 4 * runs.len() < BITSET_BYTES`, so a `Run` container never exceeds a `Bitset` payload); each `u32` packs `(len_m1 << 16) | start` for inclusive interval
+///   `[start, start + len_m1]` with `start + len_m1 <= 65535`, strictly disjoint and non-adjacent
+///   (`prev_end + 1 < next_start`).
+priv enum Container {
+    Array { values: Vec<u16> },
+    Bitset { card: u32, bytes: Vec<u8> },
+    Run { runs: Vec<u32> },
+}
+
+impl std.Default for Container {
+    fn default() -> Container {
+        Container.Array { values: Vec.new<u16>() }
+    }
+}
+
+/// Infallibly inserts `x` at `idx` (`idx <= v.len()`) in a `Copy` vector via `copy_within`.
+@inline
+priv fn vec_insert_copy_at<T: std.Copy>(mut v: Vec<T>, idx: u64, move x: T) requires idx <= v.len() {
+    let n: u64 = v.len()
+    v.push(x.clone())
+    if idx < n {
+        v.copy_within(idx + 1u64, idx, n - idx)
+        v[idx] = move x
+    }
+}
+
+/// Infallibly removes the element at `idx` (`idx < v.len()`) from a `Copy` vector via `copy_within`.
+@inline
+priv fn vec_remove_copy_at<T: std.Copy>(mut v: Vec<T>, idx: u64) requires idx < v.len() {
+    let n: u64 = v.len()
+    if idx + 1u64 < n {
+        v.copy_within(idx, idx + 1u64, n - idx - 1u64)
+    }
+    v.truncate(n - 1u64)
+}
+
+/// Infallibly inserts a non-`Copy` element `x` at `idx` (`idx <= v.len()`) by shifting right.
+@inline
+priv fn vec_insert_at<T>(mut v: Vec<T>, idx: u64, move x: T) requires idx <= v.len() {
+    let i: u64 = v.len()
+    v.push(move x)
+    while i > idx {
+        v.swap(i - 1u64, i)
+        i -= 1u64
+    }
+}
+
+/// Infallibly removes the element at `idx` (`idx < v.len()`) from a non-`Copy` vector by shifting left.
+@inline
+priv fn vec_remove_at<T>(mut v: Vec<T>, idx: u64) requires idx < v.len() {
+    let n: u64 = v.len()
+    let i: u64 = idx
+    while i + 1u64 < n {
+        v.swap(i, i + 1u64)
+        i += 1u64
+    }
+    v.truncate(n - 1u64)
+}
+
+/// Full-container packed run (`[0, 65535]`: `start = 0`, `len_m1 = 65535`).
+priv const FULL_RUN: u32 = 0xffff_0000u32
+
+@inline @overflow(wrap)
+priv fn run_pack(start: u32, len_m1: u32) -> u32 {
+    start | (len_m1 << 16u32)
+}
+
+@inline @overflow(wrap)
+priv fn run_from_bounds(start: u32, end: u32) -> u32 {
+    start | ((end - start) << 16u32)
+}
+
+@inline @overflow(wrap)
+priv fn run_start(r: u32) -> u32 {
+    r & 0xffffu32
+}
+
+@inline @overflow(wrap)
+priv fn run_len_m1(r: u32) -> u32 {
+    r >> 16u32
+}
+
+@inline @overflow(wrap)
+priv fn run_end(r: u32) -> u32 {
+    (r & 0xffffu32) + (r >> 16u32)
+}
+
+@inline @overflow(wrap)
+priv fn run_card(r: u32) -> u32 {
+    (r >> 16u32) + 1u32
+}
+
+/// Branchless lower bound in a sorted `[u16]` slice: smallest index `i` with `xs[i] >= target`,
+/// or `xs.len` if all elements are `< target`.
+@inline
+@overflow(wrap)
+priv fn lower_bound_u16(xs: [u16], target: u16) -> u64 {
+    let base: u64 = 0u64
+    let len: u64 = xs.len
+    while len > 1u64 {
+        let half: u64 = len >> 1u64
+        if xs[base + half] < target {
+            base += half
+        }
+        len -= half
+    }
+    if len == 1u64 && xs[base] < target {
+        base += 1u64
+    }
+    base
+}
+
+/// Galloping (exponential) search from `pos` for the smallest index `>= pos` with `xs[i] >= target`.
+@inline
+@overflow(wrap)
+priv fn advance_until_u16(xs: [u16], pos: u64, target: u16) -> u64 {
+    let n: u64 = xs.len
+    if pos >= n || xs[pos] >= target {
+        return pos
+    }
+    let span: u64 = 1u64
+    let hi: u64 = pos + 1u64
+    while hi < n && xs[hi] < target {
+        span <<= 1u64
+        let next: u64 = pos + span
+        hi = if next < n { next } else { n }
+    }
+    let lo: u64 = pos + (span >> 1u64)
+    let len: u64 = hi - lo
+    while len > 1u64 {
+        let half: u64 = len >> 1u64
+        if xs[lo + half] < target {
+            lo += half
+        }
+        len -= half
+    }
+    if len == 1u64 && xs[lo] < target {
+        lo += 1u64
+    }
+    lo
+}
+
+/// Lower bound in sorted `[u32]` packed runs: smallest index `i` with `run_end(runs[i]) >= target`,
+/// or `runs.len` if all runs end strictly before `target`.
+@inline
+@overflow(wrap)
+priv fn lower_bound_run_end(runs: [u32], target: u32) -> u64 {
+    let base: u64 = 0u64
+    let len: u64 = runs.len
+    while len > 1u64 {
+        let half: u64 = len >> 1u64
+        if run_end(runs[base + half]) < target {
+            base += half
+        }
+        len -= half
+    }
+    if len == 1u64 && run_end(runs[base]) < target {
+        base += 1u64
+    }
+    base
+}
+
+/// Galloping search from `pos` for the smallest run index `>= pos` with `run_end(runs[i]) >= target`.
+@inline
+@overflow(wrap)
+priv fn advance_until_run_end(runs: [u32], pos: u64, target: u32) -> u64 {
+    let n: u64 = runs.len
+    if pos >= n || run_end(runs[pos]) >= target {
+        return pos
+    }
+    let span: u64 = 1u64
+    let hi: u64 = pos + 1u64
+    while hi < n && run_end(runs[hi]) < target {
+        span <<= 1u64
+        let next: u64 = pos + span
+        hi = if next < n { next } else { n }
+    }
+    let lo: u64 = pos + (span >> 1u64)
+    let len: u64 = hi - lo
+    while len > 1u64 {
+        let half: u64 = len >> 1u64
+        if run_end(runs[lo + half]) < target {
+            lo += half
+        }
+        len -= half
+    }
+    if len == 1u64 && run_end(runs[lo]) < target {
+        lo += 1u64
+    }
+    lo
+}
+
+/// SIMD `u8x16` + `udot` population count across an 8192-byte bitset slice.
+/// Accumulates 16 byte-popcounts in `u8x16` (max lane 128 <= 255) before widening via `udot`.
+@overflow(wrap)
+priv fn bitset_popcount(bytes: [u8]) -> u32 {
+    assert bytes.len >= BITSET_BYTES
+    let ones: simd<u8, 16> = std.simd.u8x16.splat(1u8)
+    let acc0: simd<u32, 4> = std.simd.u32x4.splat(0u32)
+    let acc1: simd<u32, 4> = std.simd.u32x4.splat(0u32)
+    for blk in 0u64..8u64 {
+        let base: u64 = blk << 10u64
+        let sb: [u8] = bytes[base..base + 1024u64]
+        let s0: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+        let s1: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+        let s2: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+        let s3: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+        for step in 0u64..16u64 {
+            let o: u64 = step << 6u64
+            s0 = s0 + std.simd.u8x16.popcount(std.simd.u8x16.load(sb, o))
+            s1 = s1 + std.simd.u8x16.popcount(std.simd.u8x16.load(sb, o + 16u64))
+            s2 = s2 + std.simd.u8x16.popcount(std.simd.u8x16.load(sb, o + 32u64))
+            s3 = s3 + std.simd.u8x16.popcount(std.simd.u8x16.load(sb, o + 48u64))
+        }
+        acc0 = std.simd.u8x16.udot(acc0, s0, ones)
+        acc1 = std.simd.u8x16.udot(acc1, s1, ones)
+        acc0 = std.simd.u8x16.udot(acc0, s2, ones)
+        acc1 = std.simd.u8x16.udot(acc1, s3, ones)
+    }
+    std.simd.u32x4.reduce_add(acc0 + acc1)
+}
+
+/// Counts the exact number of maximal contiguous 1-bit runs in an 8192-byte bitset using
+/// `std.simd.u8x16.alignr` + `popcount` + `udot`.
+/// Each byte can hold at most 4 run starts (`0x55`), so 16 steps accumulate at most 64 <= 255
+/// per lane before widening once per 1024-byte block.
+@overflow(wrap)
+priv fn bitset_count_runs(bytes: [u8]) -> u64 {
+    assert bytes.len >= BITSET_BYTES
+    let ones: simd<u8, 16> = std.simd.u8x16.splat(1u8)
+    let sh1: simd<u8, 16> = std.simd.u8x16.splat(1u8)
+    let sh7: simd<u8, 16> = std.simd.u8x16.splat(7u8)
+    let acc0: simd<u32, 4> = std.simd.u32x4.splat(0u32)
+    let acc1: simd<u32, 4> = std.simd.u32x4.splat(0u32)
+    let prev: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+    for blk in 0u64..8u64 {
+        let base: u64 = blk << 10u64
+        let sb: [u8] = bytes[base..base + 1024u64]
+        let s0: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+        let s1: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+        let s2: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+        let s3: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+        for step in 0u64..16u64 {
+            let o: u64 = step << 6u64
+            let c0: simd<u8, 16> = std.simd.u8x16.load(sb, o)
+            let c1: simd<u8, 16> = std.simd.u8x16.load(sb, o + 16u64)
+            let c2: simd<u8, 16> = std.simd.u8x16.load(sb, o + 32u64)
+            let c3: simd<u8, 16> = std.simd.u8x16.load(sb, o + 48u64)
+            let p0: simd<u8, 16> = std.simd.u8x16.alignr(prev, c0, 15u32)
+            let p1: simd<u8, 16> = std.simd.u8x16.alignr(c0, c1, 15u32)
+            let p2: simd<u8, 16> = std.simd.u8x16.alignr(c1, c2, 15u32)
+            let p3: simd<u8, 16> = std.simd.u8x16.alignr(c2, c3, 15u32)
+            prev = c3
+            s0 = s0 + std.simd.u8x16.popcount(c0 & ~((c0 << sh1) | (p0 >> sh7)))
+            s1 = s1 + std.simd.u8x16.popcount(c1 & ~((c1 << sh1) | (p1 >> sh7)))
+            s2 = s2 + std.simd.u8x16.popcount(c2 & ~((c2 << sh1) | (p2 >> sh7)))
+            s3 = s3 + std.simd.u8x16.popcount(c3 & ~((c3 << sh1) | (p3 >> sh7)))
+        }
+        acc0 = std.simd.u8x16.udot(acc0, s0 + s1, ones)
+        acc1 = std.simd.u8x16.udot(acc1, s2 + s3, ones)
+    }
+    std.simd.u32x4.reduce_add(acc0 + acc1).to_u64()
+}
+
+/// Counts the exact number of maximal contiguous runs in a strictly ascending non-empty `[u16]`,
+/// accumulating `u16x16` lane counts directly (no per-step `bitmask`/`popcount` round-trips).
+@overflow(wrap)
+priv fn array_count_runs(xs: [u16]) -> u64 {
+    let n: u64 = xs.len
+    if n == 0u64 {
+        return 0u64
+    }
+    let runs: u64 = 1u64
+    let i: u64 = 1u64
+    if n >= 17u64 {
+        let one: simd<u16, 16> = std.simd.u16x16.splat(1u16)
+        let zero: simd<u16, 16> = std.simd.u16x16.splat(0u16)
+        let acc: simd<u16, 16> = zero
+        let lim: u64 = n - 16u64
+        while i <= lim {
+            let cur: simd<u16, 16> = std.simd.u16x16.load_slice(xs, i)
+            let prev: simd<u16, 16> = std.simd.u16x16.load_slice(xs, i - 1u64)
+            acc = acc + std.simd.u16x16.select(cur != (prev + one), one, zero)
+            i += 16u64
+        }
+        runs += std.simd.u16x16.reduce_add(acc).to_u64()
+    }
+    while i < n {
+        if xs[i].to_u32() != xs[i - 1u64].to_u32() + 1u32 {
+            runs += 1u64
+        }
+        i += 1u64
+    }
+    runs
+}
+
+/// Sets every bit in inclusive `[lo, hi]` (`0 <= lo <= hi <= 65535`) of `bytes` (len 8192).
+@overflow(wrap)
+priv fn bitset_bytes_set_range(mut bytes: [u8], lo: u32, hi: u32) {
+    assert bytes.len >= BITSET_BYTES
+    let w_lo: u64 = (lo >> 6u32).to_u64()
+    let w_hi: u64 = (hi >> 6u32).to_u64()
+    let m_lo: u64 = 0xffff_ffff_ffff_ffffu64 << (lo & 63u32).to_u64()
+    let m_hi: u64 = 0xffff_ffff_ffff_ffffu64 >> (63u32 - (hi & 63u32)).to_u64()
+    if w_lo == w_hi {
+        let at: u64 = w_lo << 3u64
+        let w: u64 = std.bytes.load_u64_le(bytes, at) | (m_lo & m_hi)
+        std.bytes.store_u64_le_slice(mut bytes, at, w)
+        return
+    }
+    let at_lo: u64 = w_lo << 3u64
+    std.bytes.store_u64_le_slice(mut bytes, at_lo, std.bytes.load_u64_le(bytes, at_lo) | m_lo)
+    let w: u64 = w_lo + 1u64
+    while w < w_hi {
+        std.bytes.store_u64_le_slice(mut bytes, w << 3u64, 0xffff_ffff_ffff_ffffu64)
+        w += 1u64
+    }
+    let at_hi: u64 = w_hi << 3u64
+    std.bytes.store_u64_le_slice(mut bytes, at_hi, std.bytes.load_u64_le(bytes, at_hi) | m_hi)
+}
+
+/// Counts set bits in inclusive `[lo, hi]` of an 8192-byte bitset slice.
+@inline
+@overflow(wrap)
+priv fn bitset_bytes_range_card(bytes: [u8], lo: u32, hi: u32) -> u32 {
+    assert bytes.len >= BITSET_BYTES
+    let w_lo: u64 = (lo >> 6u32).to_u64()
+    let w_hi: u64 = (hi >> 6u32).to_u64()
+    let m_lo: u64 = 0xffff_ffff_ffff_ffffu64 << (lo & 63u32).to_u64()
+    let m_hi: u64 = 0xffff_ffff_ffff_ffffu64 >> (63u32 - (hi & 63u32)).to_u64()
+    if w_lo == w_hi {
+        return (std.bytes.load_u64_le(bytes, w_lo << 3u64) & m_lo & m_hi).popcount().to_u32()
+    }
+    let total: u64 = (std.bytes.load_u64_le(bytes, w_lo << 3u64) & m_lo).popcount()
+    let w: u64 = w_lo + 1u64
+    while w < w_hi {
+        total += std.bytes.load_u64_le(bytes, w << 3u64).popcount()
+        w += 1u64
+    }
+    (total + (std.bytes.load_u64_le(bytes, w_hi << 3u64) & m_hi).popcount()).to_u32()
+}
+
+/// Checks whether every bit in inclusive `[lo, hi]` is set in `bytes`.
+@overflow(wrap)
+priv fn bitset_bytes_contains_range(bytes: [u8], lo: u32, hi: u32) -> bool {
+    assert bytes.len >= BITSET_BYTES
+    let w_lo: u64 = (lo >> 6u32).to_u64()
+    let w_hi: u64 = (hi >> 6u32).to_u64()
+    let m_lo: u64 = 0xffff_ffff_ffff_ffffu64 << (lo & 63u32).to_u64()
+    let m_hi: u64 = 0xffff_ffff_ffff_ffffu64 >> (63u32 - (hi & 63u32)).to_u64()
+    if w_lo == w_hi {
+        let m: u64 = m_lo & m_hi
+        return (std.bytes.load_u64_le(bytes, w_lo << 3u64) & m) == m
+    }
+    if (std.bytes.load_u64_le(bytes, w_lo << 3u64) & m_lo) != m_lo {
+        return false
+    }
+    let w: u64 = w_lo + 1u64
+    while w < w_hi {
+        if std.bytes.load_u64_le(bytes, w << 3u64) != 0xffff_ffff_ffff_ffffu64 {
+            return false
+        }
+        w += 1u64
+    }
+    (std.bytes.load_u64_le(bytes, w_hi << 3u64) & m_hi) == m_hi
+}
+
+/// Checks whether ANY bit in inclusive `[lo, hi]` is set in `bytes`.
+@overflow(wrap)
+priv fn bitset_bytes_intersects_range(bytes: [u8], lo: u32, hi: u32) -> bool {
+    assert bytes.len >= BITSET_BYTES
+    let w_lo: u64 = (lo >> 6u32).to_u64()
+    let w_hi: u64 = (hi >> 6u32).to_u64()
+    let m_lo: u64 = 0xffff_ffff_ffff_ffffu64 << (lo & 63u32).to_u64()
+    let m_hi: u64 = 0xffff_ffff_ffff_ffffu64 >> (63u32 - (hi & 63u32)).to_u64()
+    if w_lo == w_hi {
+        return (std.bytes.load_u64_le(bytes, w_lo << 3u64) & m_lo & m_hi) != 0u64
+    }
+    if (std.bytes.load_u64_le(bytes, w_lo << 3u64) & m_lo) != 0u64 {
+        return true
+    }
+    let w: u64 = w_lo + 1u64
+    while w < w_hi {
+        if std.bytes.load_u64_le(bytes, w << 3u64) != 0u64 {
+            return true
+        }
+        w += 1u64
+    }
+    (std.bytes.load_u64_le(bytes, w_hi << 3u64) & m_hi) != 0u64
+}
+
+/// Extracts all set bits of an 8192-byte bitset slice with known `card` into a sorted `Vec<u16>`.
+@overflow(wrap)
+priv fn bitset_bytes_to_array(bytes: [u8], card: u32) -> Vec<u16> {
+    assert bytes.len >= BITSET_BYTES
+    let out: Vec<u16> = Vec.with_capacity<u16>(card.to_u64())
+    for wi in 0u64..BITSET_WORDS {
+        let w: u64 = std.bytes.load_u64_le(bytes, wi << 3u64)
+        let base: u64 = wi << 6u64
+        while w != 0u64 {
+            out.push((base | w.trailing_zeros()).to_u16())
+            w = w.clear_lowest()
+        }
+    }
+    out
+}
+
+/// Converts a sorted `Array` slice into a fresh 8192-byte `Bitset` container.
+@overflow(wrap)
+priv fn array_slice_to_bitset(xs: [u16]) -> Container {
+    let bytes: Vec<u8> = Vec.filled<u8>(BITSET_BYTES, 0u8)
+    {
+        let bv = bytes.slice_mut(0, BITSET_BYTES)
+        for i in 0u64..xs.len {
+            let v: u64 = xs[i].to_u64()
+            let bi: u64 = v >> 3u64
+            bv[bi] = bv[bi] | (1u8 << (v & 7u64).to_u8())
+        }
+    }
+    Container.Bitset { card: xs.len.to_u32(), bytes: move bytes }
+}
+
+/// Converts a `Run` slice into a fresh 8192-byte `Bitset` container.
+@overflow(wrap)
+priv fn run_slice_to_bitset(runs: [u32], card: u32) -> Container {
+    let bytes: Vec<u8> = Vec.filled<u8>(BITSET_BYTES, 0u8)
+    {
+        let bv = bytes.slice_mut(0, BITSET_BYTES)
+        for i in 0u64..runs.len {
+            let r: u32 = runs[i]
+            bitset_bytes_set_range(mut bv, run_start(r), run_end(r))
+        }
+    }
+    Container.Bitset { card, bytes: move bytes }
+}
+
+/// Converts a `Run` slice into a sorted `Vec<u16>` (caller ensures `card <= 4096`).
+@overflow(wrap)
+priv fn run_slice_to_array(runs: [u32], card: u32) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(card.to_u64())
+    for i in 0u64..runs.len {
+        let r: u32 = runs[i]
+        let s: u32 = run_start(r)
+        let e: u32 = run_end(r)
+        let v: u32 = s
+        while v <= e {
+            out.push(v.to_u16())
+            v += 1u32
+        }
+    }
+    out
+}
+
+/// Converts a sorted non-empty `Array` slice into a canonical `Run` vector.
+@overflow(wrap)
+priv fn array_slice_to_runs(xs: [u16], n_runs: u64) -> Vec<u32> {
+    let runs: Vec<u32> = Vec.with_capacity<u32>(n_runs)
+    let n: u64 = xs.len
+    if n == 0u64 {
+        return runs
+    }
+    let start: u32 = xs[0u64].to_u32()
+    let prev: u32 = start
+    for i in 1u64..n {
+        let cur: u32 = xs[i].to_u32()
+        if cur == prev + 1u32 {
+            prev = cur
+        } else {
+            runs.push(run_from_bounds(start, prev))
+            start = cur
+            prev = cur
+        }
+    }
+    runs.push(run_from_bounds(start, prev))
+    runs
+}
+
+/// Converts an 8192-byte `Bitset` slice with known exact `n_runs` into a canonical `Run` vector
+/// using 4-word (256-bit) all-zero/all-one skipping and direct slice stores (zero `push` checks).
+@overflow(wrap)
+priv fn bitset_bytes_to_runs(bytes: [u8], n_runs: u64) -> Vec<u32> {
+    let sb: [u8] = bytes[0u64..BITSET_BYTES]
+    let runs: Vec<u32> = Vec.filled<u32>(n_runs, 0u32)
+    let out_idx: u64 = 0u64
+    {
+        let ov = runs.slice_mut(0, n_runs)
+        let in_run: bool = false
+        let cur_start: u32 = 0u32
+        let wi: u64 = 0u64
+        while wi < BITSET_WORDS {
+            // Fast 4-word (256-bit) skip of uniform zero / full-one spans.
+            if (wi & 3u64) == 0u64 && wi + 4u64 <= BITSET_WORDS {
+                let b0: u64 = wi << 3u64
+                let w0: u64 = std.bytes.load_u64_le(sb, b0)
+                let w1: u64 = std.bytes.load_u64_le(sb, b0 + 8u64)
+                let w2: u64 = std.bytes.load_u64_le(sb, b0 + 16u64)
+                let w3: u64 = std.bytes.load_u64_le(sb, b0 + 24u64)
+                if (w0 | w1 | w2 | w3) == 0u64 {
+                    if in_run {
+                        ov[out_idx] = run_from_bounds(cur_start, (wi << 6u64).to_u32() - 1u32)
+                        out_idx += 1u64
+                        in_run = false
+                    }
+                    wi += 4u64
+                    continue
+                }
+                if (w0 & w1 & w2 & w3) == 0xffff_ffff_ffff_ffffu64 {
+                    if !in_run {
+                        cur_start = (wi << 6u64).to_u32()
+                        in_run = true
+                    }
+                    wi += 4u64
+                    continue
+                }
+            }
+            let w: u64 = std.bytes.load_u64_le(sb, wi << 3u64)
+            let base: u32 = (wi << 6u64).to_u32()
+            if w == 0u64 {
+                if in_run {
+                    ov[out_idx] = run_from_bounds(cur_start, base - 1u32)
+                    out_idx += 1u64
+                    in_run = false
+                }
+                wi += 1u64
+                continue
+            }
+            if w == 0xffff_ffff_ffff_ffffu64 {
+                if !in_run {
+                    cur_start = base
+                    in_run = true
+                }
+                wi += 1u64
+                continue
+            }
+            let cur: u64 = w
+            if in_run {
+                let z: u32 = (~cur).trailing_zeros().to_u32()
+                ov[out_idx] = run_from_bounds(cur_start, base + z - 1u32)
+                out_idx += 1u64
+                in_run = false
+                cur = cur & (0xffff_ffff_ffff_ffffu64 << z.to_u64())
+            }
+            while cur != 0u64 {
+                let s: u32 = cur.trailing_zeros().to_u32()
+                let shifted: u64 = cur >> s.to_u64()
+                let len: u32 = (~shifted).trailing_zeros().to_u32()
+                let end_bit: u32 = s + len
+                if end_bit >= 64u32 {
+                    cur_start = base + s
+                    in_run = true
+                    break
+                }
+                ov[out_idx] = run_pack(base + s, len - 1u32)
+                out_idx += 1u64
+                cur = cur & (0xffff_ffff_ffff_ffffu64 << end_bit.to_u64())
+            }
+            wi += 1u64
+        }
+        if in_run {
+            ov[out_idx] = run_from_bounds(cur_start, 65535u32)
+            out_idx += 1u64
+        }
+    }
+    runs.truncate(out_idx)
+    runs
+}
+
+/// Total cardinality of a `Run` slice (`1..=65536`).
+@inline
+@overflow(wrap)
+priv fn runs_cardinality(runs: [u32]) -> u32 {
+    let total: u32 = 0u32
+    for i in 0u64..runs.len {
+        total += run_card(runs[i])
+    }
+    total
+}
+
+/// Maximum number of runs kept in a `Run` container (`2 + 4 * 2047 = 8190 < 8192 = BITSET_BYTES`).
+priv const RUN_MAX_LEN: u64 = (BITSET_BYTES - 2u64) / 4u64
+
+/// Converts a `Run` vector with known exact `card` to the most space-efficient canonical
+/// representation (`Run`, `Array`, or `Bitset`), returning `None` if empty.
+@inline
+priv fn container_from_runs_card(move runs: Vec<u32>, card: u32) -> Option<Container> {
+    let nr: u64 = runs.len()
+    if nr == 0u64 {
+        return .None
+    }
+    let run_bytes: u64 = 2u64 + (nr << 2u64)
+    if card.to_u64() <= ARRAY_MAX_LEN {
+        let arr_bytes: u64 = card.to_u64() << 1u64
+        if arr_bytes <= run_bytes {
+            return .Some(Container.Array { values: run_slice_to_array(runs.view_of(), card) })
+        }
+    } else if BITSET_BYTES <= run_bytes {
+        return .Some(run_slice_to_bitset(runs.view_of(), card))
+    }
+    .Some(Container.Run { runs: move runs })
+}
+
+/// Converts a `Run` vector to the most space-efficient canonical representation.
+priv fn container_from_runs_efficient(move runs: Vec<u32>) -> Option<Container> {
+    if runs.len() == 0u64 {
+        return .None
+    }
+    let card: u32 = runs_cardinality(runs.view_of())
+    container_from_runs_card(move runs, card)
+}
+
+/// Wraps a non-empty canonical `Run` vector, demoting it to `Array` or `Bitset` once its
+/// serialized payload (`2 + 4 * runs.len()`) reaches or exceeds `BITSET_BYTES` (`8192`).
+@inline
+priv fn container_wrap_runs(move runs: Vec<u32>) -> Container {
+    if runs.len() > RUN_MAX_LEN {
+        match container_from_runs_efficient(move runs) {
+            .Some(c) => return c,
+            .None => {
+                assert false
+                return Container.Run { runs: Vec.new<u32>() }
+            },
+        }
+    }
+    Container.Run { runs: move runs }
+}
+
+/// Builds a canonical container for a single value `x`.
+@inline
+priv fn container_singleton(x: u16) -> Container {
+    let values: Vec<u16> = Vec.with_capacity<u16>(4u64)
+    values.push(x)
+    Container.Array { values: move values }
+}
+
+/// Maximum inclusive-range length stored as an Array (ties one Run at 6 bytes: 2 * 3 == 2 + 4).
+priv const RANGE_ARRAY_MAX: u32 = 3
+
+/// Builds a canonical container for an inclusive range `[lo, hi]` (`0 <= lo <= hi <= 65535`).
+priv fn container_from_range(lo: u32, hi: u32) -> Container {
+    let card: u32 = hi - lo + 1u32
+    if card <= RANGE_ARRAY_MAX {
+        let vals: Vec<u16> = Vec.with_capacity<u16>(card.to_u64())
+        let v: u32 = lo
+        while v <= hi {
+            vals.push(v.to_u16())
+            v += 1u32
+        }
+        return Container.Array { values: move vals }
+    }
+    let runs: Vec<u32> = Vec.with_capacity<u32>(1u64)
+    runs.push(run_from_bounds(lo, hi))
+    Container.Run { runs: move runs }
+}
+
+/// Builds a canonical full container (`0..=65535`).
+@inline
+priv fn container_full() -> Container {
+    let runs: Vec<u32> = Vec.with_capacity<u32>(1u64)
+    runs.push(FULL_RUN)
+    Container.Run { runs: move runs }
+}
+
+/// Cardinality of a container (`1..=65536`).
+@inline
+priv fn container_cardinality(c: Container) -> u32 {
+    match c {
+        Container.Array { values } => values.len().to_u32(),
+        Container.Bitset { card, .. } => card,
+        Container.Run { runs } => runs_cardinality(runs.view_of()),
+    }
+}
+
+/// Whether `c` is a `Run` container.
+@inline
+priv fn container_is_run(c: Container) -> bool {
+    c is Container.Run
+}
+
+/// Serialized payload byte length of `c` in the portable Roaring format.
+@inline
+priv fn container_portable_payload_size(c: Container) -> u64 {
+    match c {
+        Container.Array { values } => values.len() << 1u64,
+        Container.Bitset { .. } => BITSET_BYTES,
+        Container.Run { runs } => 2u64 + (runs.len() << 2u64),
+    }
+}
+
+/// Membership test for low 16-bit value `x` in `c`.
+@inline
+@overflow(wrap)
+priv fn container_contains(c: Container, x: u16) -> bool {
+    match c {
+        Container.Bitset { bytes, .. } => {
+            let v: u64 = x.to_u64()
+            ((bytes[v >> 3u64] >> (v & 7u64).to_u8()) & 1u8) != 0u8
+        },
+        Container.Array { values } => {
+            let xs: [u16] = values.view_of()
+            let idx: u64 = lower_bound_u16(xs, x)
+            idx < xs.len && xs[idx] == x
+        },
+        Container.Run { runs } => {
+            let rs: [u32] = runs.view_of()
+            let t: u32 = x.to_u32()
+            let idx: u64 = lower_bound_run_end(rs, t)
+            idx < rs.len && run_start(rs[idx]) <= t
+        },
+    }
+}
+
+/// Minimum element (`0..=65535`) of non-empty container `c`.
+@inline
+priv fn container_min(c: Container) -> u16 {
+    match c {
+        Container.Array { values } => values[0u64],
+        Container.Run { runs } => run_start(runs[0u64]).to_u16(),
+        Container.Bitset { bytes, .. } => {
+            let bv: [u8] = bytes.view_of()
+            for i in 0u64..BITSET_WORDS {
+                let w: u64 = std.bytes.load_u64_le(bv, i << 3u64)
+                if w != 0u64 {
+                    return ((i << 6u64) | w.trailing_zeros()).to_u16()
+                }
+            }
+            0u16
+        },
+    }
+}
+
+/// Maximum element (`0..=65535`) of non-empty container `c`.
+@inline
+priv fn container_max(c: Container) -> u16 {
+    match c {
+        Container.Array { values } => values[values.len() - 1u64],
+        Container.Run { runs } => run_end(runs[runs.len() - 1u64]).to_u16(),
+        Container.Bitset { bytes, .. } => {
+            let bv: [u8] = bytes.view_of()
+            let i: u64 = BITSET_WORDS
+            while i > 0u64 {
+                i -= 1u64
+                let w: u64 = std.bytes.load_u64_le(bv, i << 3u64)
+                if w != 0u64 {
+                    return ((i << 6u64) | (63u64 - w.leading_zeros())).to_u16()
+                }
+            }
+            0u16
+        },
+    }
+}
+
+/// Smallest element `>= x` in `c`, or `None` if all elements in `c` are `< x`.
+@overflow(wrap)
+priv fn container_next_set(c: Container, x: u16) -> Option<u16> {
+    match c {
+        Container.Array { values } => {
+            let xs: [u16] = values.view_of()
+            let idx: u64 = lower_bound_u16(xs, x)
+            if idx < xs.len { .Some(xs[idx]) } else { .None }
+        },
+        Container.Run { runs } => {
+            let rs: [u32] = runs.view_of()
+            let t: u32 = x.to_u32()
+            let idx: u64 = lower_bound_run_end(rs, t)
+            if idx >= rs.len {
+                return .None
+            }
+            let s: u32 = run_start(rs[idx])
+            .Some((if s > t { s } else { t }).to_u16())
+        },
+        Container.Bitset { bytes, .. } => {
+            let bv: [u8] = bytes.view_of()
+            let v: u64 = x.to_u64()
+            let wi: u64 = v >> 6u64
+            let first: u64 = std.bytes.load_u64_le(bv, wi << 3u64) & (0xffff_ffff_ffff_ffffu64 << (v & 63u64))
+            if first != 0u64 {
+                return .Some(((wi << 6u64) | first.trailing_zeros()).to_u16())
+            }
+            let i: u64 = wi + 1u64
+            while i < BITSET_WORDS {
+                let w: u64 = std.bytes.load_u64_le(bv, i << 3u64)
+                if w != 0u64 {
+                    return .Some(((i << 6u64) | w.trailing_zeros()).to_u16())
+                }
+                i += 1u64
+            }
+            .None
+        },
+    }
+}
+
+/// Number of elements `<= x` in `c`.
+@overflow(wrap)
+priv fn container_rank(c: Container, x: u16) -> u32 {
+    match c {
+        Container.Array { values } => {
+            let xs: [u16] = values.view_of()
+            let idx: u64 = lower_bound_u16(xs, x)
+            if idx < xs.len && xs[idx] == x { (idx + 1u64).to_u32() } else { idx.to_u32() }
+        },
+        Container.Bitset { bytes, .. } => {
+            bitset_bytes_range_card(bytes.view_of(), 0u32, x.to_u32())
+        },
+        Container.Run { runs } => {
+            let rs: [u32] = runs.view_of()
+            let t: u32 = x.to_u32()
+            let total: u32 = 0u32
+            for i in 0u64..rs.len {
+                let r: u32 = rs[i]
+                let s: u32 = run_start(r)
+                if s > t {
+                    break
+                }
+                let e: u32 = run_end(r)
+                if e <= t {
+                    total += e - s + 1u32
+                } else {
+                    total += t - s + 1u32
+                    break
+                }
+            }
+            total
+        },
+    }
+}
+
+/// 0-based `k`-th smallest element in `c` (caller guarantees `k < container_cardinality(c)`).
+@overflow(wrap)
+priv fn container_select(c: Container, k: u32) -> u16 {
+    match c {
+        Container.Array { values } => values[k.to_u64()],
+        Container.Run { runs } => {
+            let rs: [u32] = runs.view_of()
+            let rem: u32 = k
+            for i in 0u64..rs.len {
+                let r: u32 = rs[i]
+                let len: u32 = run_card(r)
+                if rem < len {
+                    return (run_start(r) + rem).to_u16()
+                }
+                rem -= len
+            }
+            0u16
+        },
+        Container.Bitset { bytes, .. } => {
+            let bv: [u8] = bytes.view_of()
+            let rem: u64 = k.to_u64()
+            for wi in 0u64..BITSET_WORDS {
+                let w: u64 = std.bytes.load_u64_le(bv, wi << 3u64)
+                let cnt: u64 = w.popcount()
+                if rem < cnt {
+                    return ((wi << 6u64) | select_in_word(w, rem)).to_u16()
+                }
+                rem -= cnt
+            }
+            0u16
+        },
+    }
+}
+
+/// Number of elements in inclusive `[lo, hi]` (`0 <= lo <= hi <= 65535`) of `c`.
+@overflow(wrap)
+priv fn container_range_cardinality(c: Container, lo: u32, hi: u32) -> u32 {
+    if lo == 0u32 && hi == 65535u32 {
+        return container_cardinality(c)
+    }
+    match c {
+        Container.Bitset { bytes, .. } => bitset_bytes_range_card(bytes.view_of(), lo, hi),
+        Container.Array { values } => {
+            let xs: [u16] = values.view_of()
+            let a: u64 = lower_bound_u16(xs, lo.to_u16())
+            let b: u64 = if hi == 65535u32 {
+                xs.len
+            } else {
+                lower_bound_u16(xs, (hi + 1u32).to_u16())
+            }
+            (b - a).to_u32()
+        },
+        Container.Run { runs } => {
+            let rs: [u32] = runs.view_of()
+            let idx: u64 = lower_bound_run_end(rs, lo)
+            let total: u32 = 0u32
+            while idx < rs.len {
+                let r: u32 = rs[idx]
+                let s: u32 = run_start(r)
+                if s > hi {
+                    break
+                }
+                let e: u32 = run_end(r)
+                let a: u32 = if s > lo { s } else { lo }
+                let b: u32 = if e < hi { e } else { hi }
+                total += b - a + 1u32
+                idx += 1u64
+            }
+            total
+        },
+    }
+}
+
+/// Whether every value in inclusive `[lo, hi]` is present in `c`.
+@overflow(wrap)
+priv fn container_contains_range(c: Container, lo: u32, hi: u32) -> bool {
+    let want: u32 = hi - lo + 1u32
+    match c {
+        Container.Bitset { bytes, .. } => bitset_bytes_contains_range(bytes.view_of(), lo, hi),
+        Container.Array { values } => {
+            if want.to_u64() > values.len() {
+                return false
+            }
+            let xs: [u16] = values.view_of()
+            let a: u64 = lower_bound_u16(xs, lo.to_u16())
+            let end_idx: u64 = a + want.to_u64() - 1u64
+            end_idx < xs.len && xs[a].to_u32() == lo && xs[end_idx].to_u32() == hi
+        },
+        Container.Run { runs } => {
+            let rs: [u32] = runs.view_of()
+            let idx: u64 = lower_bound_run_end(rs, lo)
+            idx < rs.len && run_start(rs[idx]) <= lo && run_end(rs[idx]) >= hi
+        },
+    }
+}
+
+/// Inserts `x` into owned `c`, returning `(updated_container, newly_inserted)`.
+@overflow(wrap)
+priv fn container_insert_owned(move c: Container, x: u16) -> (Container, bool) {
+    match move c {
+        Container.Bitset { card, bytes } => {
+            let v: u64 = x.to_u64()
+            let bi: u64 = v >> 3u64
+            let mask: u8 = 1u8 << (v & 7u64).to_u8()
+            let old: u8 = bytes[bi]
+            if (old & mask) != 0u8 {
+                return (Container.Bitset { card, bytes: move bytes }, false)
+            }
+            bytes[bi] = old | mask
+            (Container.Bitset { card: card + 1u32, bytes: move bytes }, true)
+        },
+        Container.Array { values } => {
+            let n: u64 = values.len()
+            if n > 0u64 && x > values[n - 1u64] {
+                if n == ARRAY_MAX_LEN {
+                    let bs: Container = array_slice_to_bitset(values.view_of())
+                    return container_insert_owned(move bs, x)
+                }
+                values.push(x)
+                return (Container.Array { values: move values }, true)
+            }
+            let idx: u64 = lower_bound_u16(values.view_of(), x)
+            if idx < n && values[idx] == x {
+                return (Container.Array { values: move values }, false)
+            }
+            if n == ARRAY_MAX_LEN {
+                let bs: Container = array_slice_to_bitset(values.view_of())
+                return container_insert_owned(move bs, x)
+            }
+            vec_insert_copy_at(mut values, idx, x)
+            (Container.Array { values: move values }, true)
+        },
+        Container.Run { runs } => {
+            let t: u32 = x.to_u32()
+            let n: u64 = runs.len()
+            let idx: u64 = lower_bound_run_end(runs.view_of(), t)
+            if idx < n {
+                let r: u32 = runs[idx]
+                let s: u32 = run_start(r)
+                let e: u32 = run_end(r)
+                if t >= s {
+                    return (Container.Run { runs: move runs }, false)
+                }
+                let touches_next: bool = (t + 1u32 == s)
+                let touches_prev: bool = (idx > 0u64 && run_end(runs[idx - 1u64]) + 1u32 == t)
+                if touches_prev && touches_next {
+                    let ps: u32 = run_start(runs[idx - 1u64])
+                    runs[idx - 1u64] = run_from_bounds(ps, e)
+                    vec_remove_copy_at(mut runs, idx)
+                } else if touches_prev {
+                    let ps: u32 = run_start(runs[idx - 1u64])
+                    runs[idx - 1u64] = run_from_bounds(ps, t)
+                } else if touches_next {
+                    runs[idx] = run_from_bounds(t, e)
+                } else {
+                    vec_insert_copy_at(mut runs, idx, run_pack(t, 0u32))
+                }
+                return (container_wrap_runs(move runs), true)
+            }
+            if n > 0u64 && run_end(runs[n - 1u64]) + 1u32 == t {
+                let ps: u32 = run_start(runs[n - 1u64])
+                runs[n - 1u64] = run_from_bounds(ps, t)
+            } else {
+                runs.push(run_pack(t, 0u32))
+            }
+            (container_wrap_runs(move runs), true)
+        },
+    }
+}
+
+/// Removes `x` from owned `c`, returning `(maybe_container, was_present)`.
+@overflow(wrap)
+priv fn container_remove_owned(move c: Container, x: u16) -> (Option<Container>, bool) {
+    match move c {
+        Container.Bitset { card, bytes } => {
+            let v: u64 = x.to_u64()
+            let bi: u64 = v >> 3u64
+            let mask: u8 = 1u8 << (v & 7u64).to_u8()
+            let old: u8 = bytes[bi]
+            if (old & mask) == 0u8 {
+                return (.Some(Container.Bitset { card, bytes: move bytes }), false)
+            }
+            bytes[bi] = old & ~mask
+            let new_card: u32 = card - 1u32
+            if new_card.to_u64() <= ARRAY_MAX_LEN {
+                let arr: Vec<u16> = bitset_bytes_to_array(bytes.view_of(), new_card)
+                return (.Some(Container.Array { values: move arr }), true)
+            }
+            (.Some(Container.Bitset { card: new_card, bytes: move bytes }), true)
+        },
+        Container.Array { values } => {
+            let n: u64 = values.len()
+            let idx: u64 = lower_bound_u16(values.view_of(), x)
+            if idx >= n || values[idx] != x {
+                return (.Some(Container.Array { values: move values }), false)
+            }
+            if n == 1u64 {
+                return (.None, true)
+            }
+            vec_remove_copy_at(mut values, idx)
+            (.Some(Container.Array { values: move values }), true)
+        },
+        Container.Run { runs } => {
+            let t: u32 = x.to_u32()
+            let n: u64 = runs.len()
+            let idx: u64 = lower_bound_run_end(runs.view_of(), t)
+            if idx >= n {
+                return (.Some(Container.Run { runs: move runs }), false)
+            }
+            let r: u32 = runs[idx]
+            let s: u32 = run_start(r)
+            let e: u32 = run_end(r)
+            if t < s {
+                return (.Some(Container.Run { runs: move runs }), false)
+            }
+            if s == e {
+                if n == 1u64 {
+                    return (.None, true)
+                }
+                vec_remove_copy_at(mut runs, idx)
+            } else if t == s {
+                runs[idx] = run_from_bounds(s + 1u32, e)
+            } else if t == e {
+                runs[idx] = run_from_bounds(s, e - 1u32)
+            } else {
+                runs[idx] = run_from_bounds(s, t - 1u32)
+                vec_insert_copy_at(mut runs, idx + 1u64, run_from_bounds(t + 1u32, e))
+            }
+            (.Some(container_wrap_runs(move runs)), true)
+        },
+    }
+}
+
+/// Inspects a borrowed container and returns `Some(converted)` when changing representation
+/// shrinks its serialized size — or matches an `Array` on a tie when converting from `Run`
+/// (`<=`, matching `container_from_runs_card`) — avoiding `std.mem.take` moves on containers
+/// that stay unchanged.
+priv fn container_try_run_optimize(c: Container) -> Option<Container> {
+    match c {
+        Container.Array { values } => {
+            let card: u64 = values.len()
+            if card <= 3u64 {
+                return .None
+            }
+            let nr: u64 = array_count_runs(values.view_of())
+            if (2u64 + (nr << 2u64)) < (card << 1u64) {
+                return .Some(Container.Run { runs: array_slice_to_runs(values.view_of(), nr) })
+            }
+            .None
+        },
+        Container.Bitset { bytes, .. } => {
+            let nr: u64 = bitset_count_runs(bytes.view_of())
+            if (2u64 + (nr << 2u64)) < BITSET_BYTES {
+                return .Some(Container.Run { runs: bitset_bytes_to_runs(bytes.view_of(), nr) })
+            }
+            .None
+        },
+        Container.Run { runs } => {
+            let nr: u64 = runs.len()
+            let card: u32 = runs_cardinality(runs.view_of())
+            let run_bytes: u64 = 2u64 + (nr << 2u64)
+            if card.to_u64() <= ARRAY_MAX_LEN {
+                if (card.to_u64() << 1u64) <= run_bytes {
+                    return .Some(Container.Array { values: run_slice_to_array(runs.view_of(), card) })
+                }
+            } else if BITSET_BYTES <= run_bytes {
+                return .Some(run_slice_to_bitset(runs.view_of(), card))
+            }
+            .None
+        },
+    }
+}
+
+/// Converts a `Run` container into `Array` (if `card <= 4096`) or `Bitset` (if `card > 4096`).
+/// Returns `(converted_container, was_run)`.
+priv fn container_remove_run_compression(move c: Container) -> (Container, bool) {
+    match move c {
+        Container.Run { runs } => {
+            let card: u32 = runs_cardinality(runs.view_of())
+            if card.to_u64() <= ARRAY_MAX_LEN {
+                (Container.Array { values: run_slice_to_array(runs.view_of(), card) }, true)
+            } else {
+                (run_slice_to_bitset(runs.view_of(), card), true)
+            }
+        },
+        other => (move other, false),
+    }
+}
+
+/// Calls `f` on every element `(hi_base | low)` in ascending order.
+priv fn container_for_each(c: Container, hi_base: u32, f: |u32| -> () fails E) fails E {
+    match c {
+        Container.Array { values } => {
+            let xs: [u16] = values.view_of()
+            for i in 0u64..xs.len {
+                f(hi_base | xs[i].to_u32())?
+            }
+        },
+        Container.Run { runs } => {
+            let rs: [u32] = runs.view_of()
+            for i in 0u64..rs.len {
+                let r: u32 = rs[i]
+                let s: u32 = run_start(r)
+                let e: u32 = run_end(r)
+                let v: u32 = s
+                while v <= e {
+                    f(hi_base | v)?
+                    v += 1u32
+                }
+            }
+        },
+        Container.Bitset { bytes, .. } => {
+            let bv: [u8] = bytes.view_of()
+            for wi in 0u64..BITSET_WORDS {
+                let w: u64 = std.bytes.load_u64_le(bv, wi << 3u64)
+                let base: u32 = hi_base | (wi << 6u64).to_u32()
+                while w != 0u64 {
+                    f(base | w.trailing_zeros().to_u32())?
+                    w = w.clear_lowest()
+                }
+            }
+        },
+    }
+}
+
+/// Appends every element `(hi_base | low)` of `c` into `out` in ascending order.
+@overflow(wrap)
+priv fn container_append_to_vec(c: Container, hi_base: u32, mut out: Vec<u32>) {
+    match c {
+        Container.Array { values } => {
+            let xs: [u16] = values.view_of()
+            for i in 0u64..xs.len {
+                out.push(hi_base | xs[i].to_u32())
+            }
+        },
+        Container.Run { runs } => {
+            let rs: [u32] = runs.view_of()
+            for i in 0u64..rs.len {
+                let r: u32 = rs[i]
+                let s: u32 = run_start(r)
+                let e: u32 = run_end(r)
+                let v: u32 = s
+                while v <= e {
+                    out.push(hi_base | v)
+                    v += 1u32
+                }
+            }
+        },
+        Container.Bitset { bytes, .. } => {
+            let bv: [u8] = bytes.view_of()
+            for wi in 0u64..BITSET_WORDS {
+                let w: u64 = std.bytes.load_u64_le(bv, wi << 3u64)
+                let base: u32 = hi_base | (wi << 6u64).to_u32()
+                while w != 0u64 {
+                    out.push(base | w.trailing_zeros().to_u32())
+                    w = w.clear_lowest()
+                }
+            }
+        },
+    }
+}
+
+/// SIMD 64-byte equality check on two 8192-byte bitset slices.
+@overflow(wrap)
+priv fn bitset_bytes_eq(a: [u8], b: [u8]) -> bool {
+    assert a.len >= BITSET_BYTES && b.len >= BITSET_BYTES
+    let off: u64 = 0u64
+    while off < BITSET_BYTES {
+        let va: simd<u8, 64> = std.simd.u8x64.load(a, off)
+        let vb: simd<u8, 64> = std.simd.u8x64.load(b, off)
+        if (va != vb).bitmask() != 0u64 {
+            return false
+        }
+        off += 64u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn array_eq_run(ax: [u16], rs: [u32]) -> bool {
+    let pos: u64 = 0u64
+    for i in 0u64..rs.len() {
+        let r: u32 = rs[i]
+        let s: u32 = run_start(r)
+        let e: u32 = run_end(r)
+        let len: u64 = (e - s + 1u32).to_u64()
+        if pos + len > ax.len() { return false }
+        if ax[pos].to_u32() != s || ax[pos + len - 1u64].to_u32() != e { return false }
+        pos += len
+    }
+    pos == ax.len()
+}
+
+priv fn bitset_eq_run(bv: [u8], rs: [u32]) -> bool {
+    for i in 0u64..rs.len() {
+        let r: u32 = rs[i]
+        if !bitset_bytes_contains_range(bv, run_start(r), run_end(r)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Equality of two containers by logical element set (representation-independent, e.g. Run == Array/Bitset).
+priv fn container_eq(a: Container, b: Container) -> bool {
+    if container_cardinality(a) != container_cardinality(b) {
+        return false
+    }
+    match a {
+        Container.Array { values: av } => match b {
+            Container.Array { values: bv } => std.slice.eq(av.view_of(), bv.view_of()),
+            Container.Bitset { .. } => false,
+            Container.Run { runs: br } => array_eq_run(av.view_of(), br.view_of()),
+        },
+        Container.Bitset { bytes: ab, .. } => match b {
+            Container.Array { .. } => false,
+            Container.Bitset { bytes: bb, .. } => bitset_bytes_eq(ab.view_of(), bb.view_of()),
+            Container.Run { runs: br } => bitset_eq_run(ab.view_of(), br.view_of()),
+        },
+        Container.Run { runs: ar } => match b {
+            Container.Run { runs: br } => std.slice.eq(ar.view_of(), br.view_of()),
+            Container.Array { values: bv } => array_eq_run(bv.view_of(), ar.view_of()),
+            Container.Bitset { bytes: bb, .. } => bitset_eq_run(bb.view_of(), ar.view_of()),
+        },
+    }
+}
+
+/// Mixes a u64 into a splitmix accumulator (representation-independent container hash).
+@inline
+@overflow(wrap)
+priv fn hash_mix(acc: u64, x: u64) -> u64 {
+    let v: u64 = acc ^ x
+    v.wrapping_mul(0x9e37_79b9_7f4a_7c15u64).rotate_left(27u64)
+}
+
+/// Representation-independent hash of a container's logical element set.
+@overflow(wrap)
+priv fn container_hash(c: Container, init: u64) -> u64 {
+    let h: u64 = init
+    match c {
+        Container.Array { values } => {
+            let xs: [u16] = values.view_of()
+            h = hash_mix(h, xs.len)
+            for i in 0u64..xs.len {
+                h = hash_mix(h, xs[i].to_u64())
+            }
+        },
+        Container.Run { runs } => {
+            let rs: [u32] = runs.view_of()
+            let card: u64 = runs_cardinality(rs).to_u64()
+            h = hash_mix(h, card)
+            for i in 0u64..rs.len {
+                let r: u32 = rs[i]
+                let v: u32 = run_start(r)
+                let e: u32 = run_end(r)
+                while v <= e {
+                    h = hash_mix(h, v.to_u64())
+                    v += 1u32
+                }
+            }
+        },
+        Container.Bitset { card, bytes } => {
+            h = hash_mix(h, card.to_u64())
+            let bv: [u8] = bytes.view_of()
+            for wi in 0u64..BITSET_WORDS {
+                let w: u64 = std.bytes.load_u64_le(bv, wi << 3u64)
+                let base: u64 = wi << 6u64
+                while w != 0u64 {
+                    h = hash_mix(h, base | w.trailing_zeros())
+                    w = w.clear_lowest()
+                }
+            }
+        },
+    }
+    h
+}

@@ -1,0 +1,564 @@
+/// Database directory lock, SSTable/blob open helpers, MemTable flush builder, and table probe.
+namespace kv
+
+/// Acquires an exclusive non-blocking lock on `LOCK` inside `dir`. [[fs_open_rw_nofollow]] pins
+/// the existing inode across open when `LOCK` is already present, and after `flock` succeeds we
+/// re-stat `LOCK` and verify its identity and single link still match the locked descriptor.
+priv fn lock_dir_acquire(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    let lp: str = lock_file_path(dir)
+    let opened: OpenedRegular = fs_open_rw_nofollow(lp, false, Option<std.sys.FileId>.None)?
+    let OpenedRegular { fd, .. } = move opened
+    let locked: Option<Error> = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        Option<Error>.None
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            std.sys.IoKind.WouldBlock => Option<Error>.Some { value: Error.Locked }
+            _ => Option<Error>.Some { value: Error.Io }
+        }
+    }
+    if locked is .Some(err) {
+        let _ = (try std.sys.Fs.close(move fd)).ok()
+        fail err
+    }
+    let same: std.Result<(), Error> = try {
+        let path_st: std.sys.Stat = std.sys.Fs.stat(lp)?
+        let fd_st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        if !(path_st.kind is .File) || path_st.nlink != 1 || fd_st.nlink != 1 {
+            .Err(Error.Io)
+        } else {
+            match (path_st.file_id(), fd_st.file_id()) {
+                (.Some(a), .Some(b)) => if a == b { .Ok(()) } else { .Err(Error.Io) }
+                _ => .Err(Error.Io)
+            }
+        }
+    } catch { _ => .Err(Error.Io) }
+    if same is .Err(err) {
+        let _ = (try std.sys.Fs.close(move fd)).ok()
+        fail err
+    }
+    fd
+}
+
+priv fn close_all_tables(move tables: Vec<OpenTable>) needs { std.sys.Fs } {
+    for t in move tables {
+        let OpenTable { backing, idx_prefixes: _p, idx_pfx: _x, .. } = move t
+        let _ = (try backing_close(move backing)).ok()
+    }
+}
+
+priv fn close_all_blobs(move blobs: Vec<OpenBlob>) needs { std.sys.Fs } {
+    for b in move blobs {
+        let OpenBlob { backing, .. } = move b
+        let _ = (try backing_close(move backing)).ok()
+    }
+}
+
+/// Closes an open table and best-effort removes its uncommitted `.sst` file from `dir`.
+priv fn close_and_remove_table(dir: str, move table: OpenTable) needs { std.sys.Fs } {
+    let OpenTable { id, backing, idx_prefixes: _p, idx_pfx: _x, .. } = move table
+    let _ = (try backing_close(move backing)).ok()
+    fs_remove_quiet(sst_file_path(dir, id))
+}
+
+/// Closes each open blob and best-effort removes its uncommitted `.b2b` file from `dir`.
+priv fn close_and_remove_blobs(dir: str, move blobs: Vec<OpenBlob>) needs { std.sys.Fs } {
+    for b in move blobs {
+        let OpenBlob { id, backing, .. } = move b
+        let _ = (try backing_close(move backing)).ok()
+        fs_remove_quiet(blob_file_path(dir, id))
+    }
+}
+
+priv fn load_tables_and_blobs(
+    dir: str, st: ManifestState, verify: VerifyMode, retain: MetaRetain,
+) -> (Vec<OpenTable>, Vec<OpenBlob>) needs { std.sys.Fs } fails { Error } {
+    load_files(dir, st, verify, retain, { move raw: TableBacking => .Ok(raw) })?
+}
+
+priv fn load_mapped_files(dir: str, st: ManifestState, verify: VerifyMode) -> (Vec<OpenTable>, Vec<OpenBlob>) needs { std.sys.Fs } fails { Error } {
+    load_files(dir, st, verify, .Drop, { move raw: TableBacking => try map_validated(move raw) })?
+}
+
+/// Prepare each open descriptor (retain or turn into a read-only map when non-empty), then verify it once.
+@inline
+priv fn load_files(
+    dir: str, st: ManifestState, verify: VerifyMode, retain: MetaRetain,
+    prepare: (move TableBacking) -> std.Result<TableBacking, Error>,
+) -> (Vec<OpenTable>, Vec<OpenBlob>) needs { std.sys.Fs } fails { Error } {
+    let tables: Vec<OpenTable> = Vec.new_linear<OpenTable>()
+    let blobs: Vec<OpenBlob> = Vec.new_linear<OpenBlob>()
+    let res: Option<Error> = try {
+        // The final pass opens the blob segments, after the SSTs of each level.
+        for l: u64 in 0u64..(NUM_LEVELS + 1u64) {
+            let segments = l == NUM_LEVELS
+            let count = if segments { st.blobs.len() } else { st.levels[l].len() }
+            for i: u64 in 0u64..count {
+                let p = if segments { blob_file_path(dir, st.blobs[i].id) } else { sst_file_path(dir, st.levels[l][i].id) }
+                let opened: OpenedRegular = match fs_open_regular_read_opt(p)? {
+                    .Some(value) => value
+                    .None => fail Error.Corrupt
+                }
+                let OpenedRegular { fd, len, .. } = move opened
+                let raw = backing_from_pread(move fd, len)
+                let tb = if backing_len(raw) > 0u64 {
+                    match prepare(move raw) {
+                        .Ok(value) => value
+                        .Err(error) => fail error
+                    }
+                } else {
+                    move raw
+                }
+                let meta_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+                let checked: std.Result<Option<TableMeta>, Error> = try {
+                    if segments {
+                        blob_validate_meta(tb, st.blobs[i], verify)?
+                        std.Result.Ok { value: Option<TableMeta>.None }
+                    } else {
+                        let meta = sst_validate_backing_into(tb, verify, retain, mut meta_bytes)?
+                        if !std.crypto.ct_eq(meta.seal, st.levels[l][i].seal)
+                            || meta.file_len != st.levels[l][i].file_size
+                            || meta.entries != st.levels[l][i].entries
+                            || meta.min_seq != st.levels[l][i].min_seq
+                            || meta.max_seq != st.levels[l][i].max_seq { fail Error.Corrupt }
+                        std.Result.Ok { value: Option.Some { value: meta } }
+                    }
+                } catch { e => std.Result.Err { error: e } }
+                let meta = match checked {
+                    .Ok(value) => value
+                    .Err(error) => { let _ = (try backing_close(move tb)).ok(); fail error }
+                }
+                match meta {
+                    .Some(value) => tables.push_linear(OpenTable { id: st.levels[l][i].id, backing: move tb, meta: value, bit_off: 0, meta_bytes })
+                    .None => blobs.push_linear(OpenBlob { id: st.blobs[i].id, backing: move tb, seal: st.blobs[i].seal })
+                }
+            }
+        }
+        Option<Error>.None
+    } catch { e => Option<Error>.Some { value: e } }
+    match res {
+        .Some(err) => {
+            close_all_tables(move tables); close_all_blobs(move blobs); fail err
+        }
+        .None => (tables, blobs)
+    }
+}
+
+/// Streams `mem` into a sealed SSTable (WiscKey-separating values `>= blob_threshold` into `.b2b`),
+/// targeting `prefer_level` when in `1..=2`, all entries are distinct puts, and the sealed
+/// `fm.file_size` fits in `opts.target_file_bytes`, or `L0` otherwise.
+priv fn flush_mem_to_level(
+    dir: str, opts: Config, mem: MemTable, mut next_st: ManifestState, prefer_level: u8,
+) -> (SstFileMeta, OpenTable, Vec<OpenBlob>) needs { std.sys.Fs } fails { Error } {
+    let n_ent: u64 = mem.entry_count()
+    let m_bytes: u64 = mem.byte_size()
+    let avg_ent: u64 = if n_ent > 0u64 { m_bytes / n_ent } else { 0u64 }
+    let est_sst: u64 = if opts.blob_threshold > 0u64 && avg_ent >= opts.blob_threshold {
+        n_ent * 64u64 + 4096u64
+    } else if m_bytes > opts.target_file_bytes {
+        opts.target_file_bytes
+    } else {
+        m_bytes + 4096u64
+    }
+    // The table's id is fixed before its `.tmp` opens; the builder streams blocks to that file and
+    // keeps only a bounded buffer, so a 64 MiB memtable no longer costs 64 MiB of anonymous RSS.
+    let sst_id: u32 = next_st.alloc_id()?
+    let out: SstSink = SstSink.new()
+    let new_blobs: Vec<OpenBlob> = Vec.new_linear<OpenBlob>()
+    let sink: BlobSink = blob_sink_new()
+    let ptr_enc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(BLOB_PTR_LEN)
+    let it: MemIter = MemIter.new()
+    let flushed: std.Result<(SstFileMeta, OpenTable), Error> = try {
+        SstSink.open(mut out, dir, sst_id, sst_opts_for_level(opts, 0u8), est_sst, n_ent, SST_STREAM_BOUND)?
+        it.seek_first(mem)?
+        let all_puts: bool = true
+        while it.valid() {
+            if !(it.kind() is ValueKind.Put) { all_puts = false }
+            let vlen: u64 = mem.iter_val(it).len
+            let sep: bool = opts.blob_threshold > 0u64 && (it.kind() is ValueKind.Put) && vlen >= opts.blob_threshold
+            if sep {
+                let ptr: BlobPtr = blob_sink_add(mut sink,
+                    dir, opts.blob_file_max_bytes, mut next_st, mut new_blobs,
+                    mem.iter_key(it), it.seq(), mem.iter_val(it),
+                )?
+                ptr_enc.clear(); ptr.encode_into(mut ptr_enc)
+                out.add(mem.iter_key(it), it.seq(), ValueKind.BlobRef, ptr_enc.view_of())?
+            } else {
+                out.add(mem.iter_key(it), it.seq(), it.kind(), mem.iter_val(it))?
+            }
+            it.next(mem)?
+        }
+        blob_sink_seal_open(mut sink, mut next_st, mut new_blobs)?
+        let distinct_puts: bool = all_puts && !out.has_duplicates()
+        let (fm, ot) = out.install(dir, sst_id, 0u8)?
+        if prefer_level >= 1u8 && prefer_level < 3u8 && distinct_puts && fm.file_size <= opts.target_file_bytes {
+            fm.level = prefer_level
+        }
+        ot.shape = if distinct_puts { FlushShape.IncreasingPuts } else { FlushShape.General }
+        std.Result<(SstFileMeta, OpenTable), Error>.Ok { value: (fm, ot) }
+    } catch { e => std.Result<(SstFileMeta, OpenTable), Error>.Err { error: e } }
+    match flushed {
+        .Ok((fm, ot)) => { out.close(); blob_sink_close(move sink); (fm, ot, new_blobs) }
+        .Err(fault) => {
+            out.close()
+            blob_sink_close(move sink)
+            close_and_remove_blobs(dir, move new_blobs)
+            fail fault
+        }
+    }
+}
+
+@inline
+priv fn find_in_sorted_level(row: [SstFileMeta], key: [u8]) -> Option<u32> {
+    if row.len == 0u64 { return Option<u32>.None }
+    let lo: u64 = 0u64
+    let hi: u64 = row.len
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        if std.bytes.cmp(row[mid].max_key.view_of(), key) is std.Ordering.Less {
+            lo = mid + 1u64
+        } else { hi = mid }
+    }
+    if lo >= row.len { return Option<u32>.None }
+    if std.bytes.cmp(row[lo].min_key.view_of(), key) is std.Ordering.Greater {
+        Option<u32>.None
+    } else { Option<u32>.Some { value: row[lo].id } }
+}
+
+@inline
+priv fn lookup_hit_resolve_indexed(
+    blobs: [OpenBlob], blob_slots: std.Map<u32, u64>, hit: LookupHit,
+    mut bscratch: std.bytes.Bytes, mut out: std.bytes.Bytes,
+) -> Option<bool> needs { std.sys.Fs } fails { Error } {
+    match hit {
+        LookupHit.Missing => Option<bool>.None
+        LookupHit.Deleted { .. } => { out.clear(); Option<bool>.Some { value: false } }
+        LookupHit.Put { .. } => Option<bool>.Some { value: true }
+        LookupHit.BlobRef { ptr, .. } => {
+            resolve_blob_into_indexed(blobs, blob_slots, ptr, mut bscratch, mut out)?
+            Option<bool>.Some { value: true }
+        }
+    }
+}
+
+/// Shared dispatch for retained-metadata `Pread` lookups and `BlockCache`-served `Zstd`/`Pread`
+/// lookups; returns `.None` when the caller should run its verified in-place/slow fallback.
+@inline
+priv fn probe_table_cached_or_meta(
+    t: OpenTable, key: [u8], key_hash: u64, key_be: u64, snap_seq: u64,
+    mut cache: BlockCache, use_cache: bool,
+    mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes,
+) -> Option<LookupHit> needs { std.sys.Fs } fails { Error } {
+    let cache_use: CacheUse = if use_cache { .Use } else { .Bypass }
+    if backing_is_pread(t.backing) && t.meta_bytes.len() > 0 {
+        return .Some(sst_get_pread_meta_into(t, mut cache, cache_use, key, key_hash, key_be, snap_seq, mut scratch, mut out)?)
+    }
+    if (cache_use is .Use) && ((t.meta.compression is .Zstd) || backing_is_pread(t.backing)) {
+        return .Some(sst_get_cached_into_hashed(t.backing, t.meta, mut cache, t.id.to_u64(), key, key_hash, key_be, snap_seq, mut scratch, mut out)?)
+    }
+    .None
+}
+
+/// One table's point lookup: the block cache serves `Zstd`/`Pread` blocks, and everything else
+/// reads in place through `bits` (each block's checksum verified at most once per open table).
+@inline
+priv fn probe_table_into(
+    t: OpenTable, key: [u8], key_hash: u64, key_be: u64, snap_seq: u64,
+    mut cache: BlockCache, use_cache: bool, mut bits: Vec<u64>,
+    mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes,
+) -> LookupHit needs { std.sys.Fs } fails { Error } {
+    if probe_table_cached_or_meta(t, key, key_hash, key_be, snap_seq, mut cache, use_cache, mut scratch, mut out)? is .Some(hit) {
+        return hit
+    }
+    sst_get_into_table(t, mut bits, key, key_hash, key_be, snap_seq, mut scratch, mut out)?
+}
+
+@derive(Copy)
+priv struct LevelSlot {
+    priv min_be: u64,
+    priv max_be: u64,
+    priv slot: u32,
+    priv meta_idx: u32,
+}
+
+@cold
+priv fn probe_table_packed_slow(
+    t: OpenTable, key: [u8], key_hash: u64, key_be: u64, snap_seq: u64,
+    mut cache: BlockCache, use_cache: bool, mut bits: Vec<u64>,
+    mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let hit: LookupHit = match probe_table_cached_or_meta(t, key, key_hash, key_be, snap_seq, mut cache, use_cache, mut scratch, mut out)? {
+        .Some(h) => h
+        .None => sst_get_into_verified_slow_bufs(
+            t.backing, t.meta, t.bit_off, mut bits, key, key_hash, key_be, snap_seq,
+            mut scratch, mut out, mut cache.decode_scratch, mut cache.decode_out,
+        )?
+    }
+    match hit {
+        LookupHit.Missing => HIT_MISSING
+        LookupHit.Put { seq } => (seq << 8u64) | HIT_PUT
+        LookupHit.Deleted { seq } => (seq << 8u64) | HIT_DELETED
+        LookupHit.BlobRef { seq, ptr } => {
+            if out.len() != BLOB_PTR_LEN {
+                out.clear()
+                ptr.encode_into(mut out)
+            }
+            (seq << 8u64) | HIT_BLOB
+        }
+    }
+}
+
+@inline(always)
+priv fn probe_table_packed_into(
+    t: OpenTable, key: [u8], key_hash: u64, key_be: u64, snap_seq: u64,
+    mut cache: BlockCache, use_cache: bool, mut bits: Vec<u64>,
+    mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    if (t.backing.kind is TableBackingKind.Mapped) && (t.meta.compression is CompressionKind.None) && !t.meta.has_split_key {
+        return sst_get_mapped_packed(t, mut bits, key, key_hash, snap_seq, mut out)?
+    }
+    probe_table_packed_slow(t, key, key_hash, key_be, snap_seq, mut cache, use_cache, mut bits, mut scratch, mut out)?
+}
+
+@cold
+priv fn resolve_blob_from_out(blobs: [OpenBlob], blob_slots: std.Map<u32, u64>, mut bscratch: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+    let ptr: BlobPtr = BlobPtr.decode(out.view_of())?
+    resolve_blob_into_indexed(blobs, blob_slots, ptr, mut bscratch, mut out)?
+    true
+}
+
+@inline(always)
+priv fn level_slot_in_range(ls: LevelSlot, row: [SstFileMeta], key: [u8], key_be: u64) -> bool {
+    if key_be < ls.min_be || key_be > ls.max_be { return false }
+    if key_be == ls.min_be && (std.bytes.cmp(key, row[ls.meta_idx.to_u64()].min_key.view_of()) is std.Ordering.Less) {
+        return false
+    }
+    if key_be == ls.max_be && (std.bytes.cmp(key, row[ls.meta_idx.to_u64()].max_key.view_of()) is std.Ordering.Greater) {
+        return false
+    }
+    true
+}
+
+@cold
+priv fn find_level_slot_tie(lvl: [LevelSlot], row: [SstFileMeta], start: u64, key: [u8], key_be: u64) -> u64 {
+    let lo: u64 = start
+    while lo < lvl.len && lvl[lo].max_be == key_be {
+        if !(std.bytes.cmp(row[lvl[lo].meta_idx.to_u64()].max_key.view_of(), key) is std.Ordering.Less) {
+            break
+        }
+        lo = lo + 1u64
+    }
+    lo
+}
+
+@cold
+priv fn level_slot_min_gt(row: [SstFileMeta], meta_idx: u32, key: [u8]) -> bool {
+    std.bytes.cmp(row[meta_idx.to_u64()].min_key.view_of(), key) is std.Ordering.Greater
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn find_in_level_slots(lvl: [LevelSlot], row: [SstFileMeta], key: [u8], key_be: u64) -> u64 {
+    let n: u64 = lvl.len
+    if n == 0u64 { return 0xffff_ffff_ffff_ffffu64 }
+    let lo: u64 = 0u64
+    if n <= 8u64 {
+        for i: u64 in 0u64..n {
+            let lt: u64 = if lvl[i].max_be < key_be { 1u64 } else { 0u64 }
+            lo = lo + lt
+        }
+    } else {
+        let rem: u64 = n
+        while rem > 1u64 {
+            let half: u64 = rem >> 1u64
+            let probe: u64 = lo + half
+            let lt: u64 = if lvl[probe].max_be < key_be { 1u64 } else { 0u64 }
+            lo = lo + (half & (0u64 - lt))
+            rem = rem - half
+        }
+        if lo < n && lvl[lo].max_be < key_be { lo = lo + 1u64 }
+    }
+    if lo < n && lvl[lo].max_be == key_be {
+        lo = find_level_slot_tie(lvl, row, lo, key, key_be)
+    }
+    if lo >= n { return 0xffff_ffff_ffff_ffffu64 }
+    let cand: LevelSlot = lvl[lo]
+    if cand.min_be > key_be { return 0xffff_ffff_ffff_ffffu64 }
+    if cand.min_be == key_be && level_slot_min_gt(row, cand.meta_idx, key) {
+        return 0xffff_ffff_ffff_ffffu64
+    }
+    cand.slot.to_u64()
+}
+
+/// Fast point lookup using precomputed 8-byte key-prefix level bounds, direct table slots,
+/// highest-non-empty-level cutoff, and packed `u64` probe results (zero 40-byte `LookupHit` copies).
+@inline(always)
+priv fn db_probe_fast_into(
+    mem: MemTable, st: ManifestState, tables: [OpenTable], lvl_slots: [LevelSlot], lvl_off: [u32; 6], lvl_max: u64,
+    blobs: [OpenBlob], blob_slots: std.Map<u32, u64>, key: [u8], snap_seq: u64, mut cache: BlockCache, use_cache: bool, mut bits: Vec<u64>,
+    mut scratch: std.bytes.Bytes, mut bscratch: std.bytes.Bytes, mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let kh: u64 = key_hash(key)
+    let key_be: u64 = key_prefix_be(key)
+    if !mem.is_empty() {
+        let mp: u64 = mem_get_packed_into(mem, key, kh, key_be, snap_seq, mut out)?
+        let mk: u64 = mp & 255u64
+        if mk == HIT_PUT { return true }
+        if mk == HIT_DELETED { out.clear(); return false }
+        if mk == HIT_BLOB { return resolve_blob_from_out(blobs, blob_slots, mut bscratch, mut out)? }
+    }
+    let l0_end: u64 = lvl_off[1u64].to_u64()
+    if l0_end > 0u64 {
+        let l0_row: [SstFileMeta] = st.levels[0u64].view_of()
+        let ri: u64 = l0_end
+        while ri > 0u64 {
+            let i: u64 = ri - 1u64; ri = i
+            let ls: LevelSlot = lvl_slots[i]
+            if !level_slot_in_range(ls, l0_row, key, key_be) { continue }
+            let p: u64 = probe_table_packed_into(tables[ls.slot.to_u64()], key, kh, key_be, snap_seq, mut cache, use_cache, mut bits, mut scratch, mut out)?
+            let pk: u64 = p & 255u64
+            if pk == HIT_PUT { return true }
+            if pk == HIT_DELETED { out.clear(); return false }
+            if pk == HIT_BLOB { return resolve_blob_from_out(blobs, blob_slots, mut bscratch, mut out)? }
+        }
+    }
+    if lvl_max >= 1u64 {
+        let l: u64 = 1u64
+        while l <= lvl_max {
+            let a: u64 = lvl_off[l].to_u64()
+            let b: u64 = lvl_off[l + 1u64].to_u64()
+            if a < b {
+                let slot: u64 = find_in_level_slots(lvl_slots[a..b], st.levels[l].view_of(), key, key_be)
+                if slot != 0xffff_ffff_ffff_ffffu64 {
+                    let p: u64 = probe_table_packed_into(tables[slot], key, kh, key_be, snap_seq, mut cache, use_cache, mut bits, mut scratch, mut out)?
+                    let pk: u64 = p & 255u64
+                    if pk == HIT_PUT { return true }
+                    if pk == HIT_DELETED { out.clear(); return false }
+                    if pk == HIT_BLOB { return resolve_blob_from_out(blobs, blob_slots, mut bscratch, mut out)? }
+                }
+            }
+            l = l + 1u64
+        }
+    }
+    out.clear()
+    false
+}
+
+/// Core point lookup across `mem`, `L0` (newest first), and binary-searched `L1..L4`.
+/// `slots` answers `table_id -> open-table index` via [[lookup_table_slot]] (an empty map below
+/// `KV_INDEX_MIN`); `bits` is the shared verified-block bitset every table's `bit_off` addresses.
+priv fn db_probe_into_indexed(
+    mem: MemTable, st: ManifestState, tables: [OpenTable], slots: std.Map<u32, u64>, blobs: [OpenBlob],
+    blob_slots: std.Map<u32, u64>, key: [u8], snap_seq: u64, mut cache: BlockCache, use_cache: bool, mut bits: Vec<u64>,
+    mut scratch: std.bytes.Bytes, mut bscratch: std.bytes.Bytes, mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let kh: u64 = key_hash(key)
+    let key_be: u64 = key_prefix_be(key)
+    if !mem.is_empty() {
+        let mh: LookupHit = mem_get_into_hashed(mem, key, kh, key_be, snap_seq, mut out)?
+        if lookup_hit_resolve_indexed(blobs, blob_slots, mh, mut bscratch, mut out)? is .Some(value) { return value }
+    }
+    let ri: u64 = st.levels[0u64].len()
+    while ri > 0u64 {
+        let i: u64 = ri - 1u64; ri = i
+        let in_rng: bool = !(std.bytes.cmp(key, st.levels[0u64][i].min_key.view_of()) is std.Ordering.Less)
+            && !(std.bytes.cmp(key, st.levels[0u64][i].max_key.view_of()) is std.Ordering.Greater)
+        if !in_rng { continue }
+        let tid: u32 = st.levels[0u64][i].id
+        let slot: u64 = lookup_table_slot(tables, slots, tid)?
+        let hit: LookupHit = probe_table_into(tables[slot], key, kh, key_be, snap_seq, mut cache, use_cache, mut bits, mut scratch, mut out)?
+        if lookup_hit_resolve_indexed(blobs, blob_slots, hit, mut bscratch, mut out)? is .Some(value) { return value }
+    }
+    for l: u64 in 1u64..NUM_LEVELS {
+        if st.levels[l].len() == 0u64 { continue }
+        let cand: Option<u32> = find_in_sorted_level(st.levels[l].view_of(), key)
+        if cand is .Some(tid) {
+            let slot: u64 = lookup_table_slot(tables, slots, tid)?
+            let hit: LookupHit = probe_table_into(tables[slot], key, kh, key_be, snap_seq, mut cache, use_cache, mut bits, mut scratch, mut out)?
+            if lookup_hit_resolve_indexed(blobs, blob_slots, hit, mut bscratch, mut out)? is .Some(value) { return value }
+        }
+    }
+    out.clear()
+    false
+}
+
+/// Cuts `path` back to `len` bytes in place and makes the new length durable. A crash part way
+/// leaves either length, and either one replays to the same state.
+priv fn wal_truncate_durable(path: str, len: u64, expected_id: Option<std.sys.FileId>) needs { std.sys.Fs } fails { Error } {
+    let opened: OpenedRegular = fs_open_rw_nofollow(path, true, expected_id)?
+    let OpenedRegular { fd, .. } = move opened
+    let cut: std.Result<(), Error> = try {
+        std.sys.Fs.truncate(fd, len)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        std.Result.Ok { value: () }
+    } catch { _ => std.Result.Err { error: Error.Io } }
+    let closed: std.Result<(), Error> = try {
+        std.sys.Fs.close(move fd)?
+        std.Result.Ok { value: () }
+    } catch { _ => std.Result.Err { error: Error.Io } }
+    if cut is std.Result.Err || closed is std.Result.Err { fail Error.Io }
+}
+
+/// What replaying the active WAL rebuilt: the memtable, where the next frame goes, how many
+/// torn-tail bytes recovery cut off (each run of them kept beside the log as `.torn-<seq>`), and
+/// the replayed file descriptor's `stat_fd` identity so recovery reopens the same inode.
+priv struct WalReplay {
+    pub mem: MemTable,
+    pub wal_len: u64,
+    pub torn_bytes: u64,
+    pub wal_file_id: Option<std.sys.FileId> = Option<std.sys.FileId>.None,
+}
+
+/// Checks `wb` (the whole `wal-<id>.log`) against the state `st` that names it: the segment
+/// header `st` expects, a frame chain that starts right after `flushed_seq`, and frames reaching
+/// at least `next_seq - 1`. Answers the scan, the frames and the frame bytes they index. Open and
+/// [[repair_current]] use the streaming scanner ([[wal_stream_open_and_scan]]); this whole-file
+/// helper is the reference against which the streaming scanner is tested.
+priv fn wal_scan_for(wb: [u8], st: ManifestState) -> (WalScan, Vec<WalFrame>, Vec<u8>) fails { Error } {
+    let expected_start_seq: u64 = st.flushed_seq + 1u64
+    wal_verify_seg_header(wb, st.wal_id, expected_start_seq)?
+    let (scan, frames, body) = wal_scan_and_collect(wb[WAL_SEG_HEADER_LEN..wb.len], st.flushed_seq)?
+    if frames.len() > 0u64 && frames[0u64].base_seq != expected_start_seq { fail Error.Corrupt }
+    if scan.last_seq + 1u64 < st.next_seq { fail Error.Corrupt }
+    (scan, frames, body)
+}
+
+/// Streaming counterpart of [[wal_scan_for]] for read-only verification ([[repair_current]]):
+/// checks `path` against `st` in `chunk_size`-byte reads without buffering the file or frame bodies.
+priv fn wal_stream_verify_with_chunk(path: str, st: ManifestState, chunk_size: u64) -> WalScan needs { std.sys.Fs } fails { Error } {
+    let (ws, _mem, _id) = wal_stream_open_and_scan(
+        path, st.wal_id, st.flushed_seq, st.next_seq, WalStreamMode.VerifyOnly, chunk_size, 0u64,
+    )?
+    ws.scan
+}
+
+/// Streaming counterpart of [[wal_scan_for]] using the default 64 KiB read chunk.
+priv fn wal_stream_verify_for(path: str, st: ManifestState) -> WalScan needs { std.sys.Fs } fails { Error } {
+    wal_stream_verify_with_chunk(path, st, WAL_STREAM_CHUNK)?
+}
+
+/// [[replay_active_wal]] parameterized by physical read chunk size and inline frame-body cap.
+priv fn replay_active_wal_with_chunk(
+    dir: str, mut st: ManifestState, chunk_size: u64, frame_buf_cap: u64,
+) -> WalReplay needs { std.sys.Fs } fails { Error } {
+    if st.version_id == 0u32 || st.wal_id == 0u32 { fail Error.Corrupt }
+    let wp: str = wal_file_path(dir, st.wal_id)
+    let (ws, mem, wal_file_id) = wal_stream_open_and_scan(
+        wp, st.wal_id, st.flushed_seq, st.next_seq, WalStreamMode.Replay, chunk_size, frame_buf_cap,
+    )?
+    if ws.scan.last_seq >= st.next_seq { st.next_seq = ws.scan.last_seq + 1u64 }
+    let valid_file_end: u64 = WAL_SEG_HEADER_LEN + ws.scan.valid_end
+    let torn_bytes: u64 = ws.file_len - valid_file_end
+    if ws.scan.had_torn_tail {
+        wal_truncate_durable(wp, valid_file_end, wal_file_id)?
+    }
+    WalReplay { mem, wal_len: valid_file_end, torn_bytes, wal_file_id }
+}
+
+/// Streams and replays `wal-<id>.log` into a `MemTable` in bounded chunks without buffering the
+/// entire file. A torn tail is streamed durably to `wal-<id>.log.torn-<seq>` and only then cut off
+/// in place; foreign, future, damaged or mid-hole logs are refused as `Corrupt` without modifying
+/// the file on disk.
+priv fn replay_active_wal(dir: str, mut st: ManifestState) -> WalReplay needs { std.sys.Fs } fails { Error } {
+    replay_active_wal_with_chunk(dir, mut st, WAL_STREAM_CHUNK, WAL_FRAME_BUF_CAP)?
+}

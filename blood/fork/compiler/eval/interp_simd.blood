@@ -1,0 +1,745 @@
+/// Pure-Blood BIR VM implementations for SIMD `LaneOp`, SIMD `Unary`, SIMD rotates, and FIPS 180-4 `CryptoSha256Blocks`.
+namespace blood.eval;
+
+priv fn vm_sat_addsub(sc: compiler.BirScalar, a_raw: u64, b_raw: u64, is_sub: bool) -> u64 {
+    let bw = compiler.bit_width(sc)
+    let mask = scalar_mask(sc)
+    let a = a_raw & mask; let b = b_raw & mask
+    if compiler.is_signed_int(sc) {
+        let sa = scalar_sext(a, bw); let sb = scalar_sext(b, bw)
+        let lo: i64 = if bw == 64 { std.i64.MIN } else { -(1i64 << (bw - 1).to_i64()) }
+        let hi: i64 = if bw == 64 { std.i64.MAX } else { (1i64 << (bw - 1).to_i64()) - 1 }
+        let res: i64 = if is_sub {
+            if sb < 0 && sa > hi + sb { hi } else if sb > 0 && sa < lo + sb { lo } else { sa - sb }
+        } else if sb > 0 && sa > hi - sb { hi } else if sb < 0 && sa < lo - sb { lo } else { sa + sb }
+        res.to_u64() & mask
+    } else if is_sub {
+        if a < b { 0u64 } else { (a - b) & mask }
+    } else if a > mask - b { mask } else { (a + b) & mask }
+}
+
+@inline priv fn vm_sat_add(sc: compiler.BirScalar, a_raw: u64, b_raw: u64) -> u64 { vm_sat_addsub(sc, a_raw, b_raw, false) }
+@inline priv fn vm_sat_sub(sc: compiler.BirScalar, a_raw: u64, b_raw: u64) -> u64 { vm_sat_addsub(sc, a_raw, b_raw, true) }
+
+/// Evaluates `BirOp.Unary` when its operand type is a SIMD or bool-lane vector.
+priv fn eval_lane_unary(m: compiler.BirModule, dst: u32, ty: u32, un: compiler.BirUnaryOp, src: u32, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    let di = eval_at(f, dst)?
+    let shape = lane_shape(m, ty)?
+    let width = match shape { LaneShape.Scalar { width, .. } | LaneShape.Bool { width } => width }
+    if shape is LaneShape.Bool { .. } && !(un is compiler.BirUnaryOp.BoolNot) { fail Gap { what: "invalid bool lane unary op" } }
+    let src_v = eval_reg(f, src)?
+    lane_reserve_check(clk, f, width)?
+    let out: Vec<Val> = match shape {
+        LaneShape.Scalar { scalar, .. } => {
+            let fs = lane_fields(src_v, width, h)?
+            let elem_ty = compiler.BirTypeNode.Scalar { scalar }
+            [scalar_unary(elem_ty, un, fs[i], f)? for i in 0..width]
+        }
+        LaneShape.Bool { .. } => {
+            let fs = lane_fields(src_v, width, h)?
+            [Val.Bool { b: !scalar_bool(fs[i])? } for i in 0..width]
+        }
+    }
+    eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
+}
+
+/// Evaluates `BirOp.Binary` `RotateLeft`/`RotateRight` on an integer SIMD vector by scalar `rhs`
+/// of any integer width, reducing the count modulo the lane bit width like LLVM and native asm.
+priv fn eval_lane_rotate(m: compiler.BirModule, dst: u32, ty: u32, bin: compiler.BirBinOp, lhs: u32, rhs: u32, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    let di = eval_at(f, dst)?
+    if !(bin is compiler.BirBinOp.RotateLeft || bin is compiler.BirBinOp.RotateRight) { fail Gap { what: "expected lane rotate op" } }
+    let LaneShape.Scalar { scalar, width } = lane_shape(m, ty)? else { fail Gap { what: "lane rotate expects int vector" } }
+    if compiler.is_float(scalar) { fail Gap { what: "lane rotate expects int vector" } }
+    let amt = Val.Bits { bits: eval_bits(eval_reg(f, rhs)?)? }
+    let lhs_v = eval_reg(f, lhs)?
+    lane_reserve_check(clk, f, width)?
+    let lf = lane_fields(lhs_v, width, h)?
+    let elem_ty = compiler.BirTypeNode.Scalar { scalar }
+    let out: Vec<Val> = [scalar_binary(elem_ty, bin, lf[i], amt, f)? for i in 0..width]
+    eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
+}
+
+priv fn lane_arg(args: Vec<u32>, i: u64, what: str) -> u32 fails { Gap } {
+    if i >= args.len() { fail Gap { what: "$what missing arg $i" } }
+    args[i]
+}
+
+/// Validates every cell id, `View`/`Diff` link, and `Prefix`/`Bytes` bank reachable from a
+/// buffer-like value under one hop limit before any host length or byte read, so a malformed
+/// direct, viewed, or diffed entry fails with `Gap` instead of trapping or walking forever.
+priv fn simd_checked_buffer(h: Heap, v: Val) fails { Gap } {
+    if v is Val.Str { .. } { return }
+    if v is .StrRef { id, start, len, .. } {
+        let _ = heap_str_ref_bank(h, id, start, len)?
+        return
+    }
+    let cid = heap_check_id(h, heap_id(v)?)?
+    let limit = h.cells.len()
+    loop (at: CellId = cid, hops: u64 = 0u64) {
+        let k = heap_check_id(h, at)?.raw.to_u64()
+        match h.cells[k] {
+            HeapEntry.View { base, .. } => {
+                if hops == limit { fail Gap { what: "cyclic heap view chain" } }
+                let _ = heap_check_id(h, base)?
+                continue(base, hops + 1u64)
+            }
+            HeapEntry.Diff { next, .. } => {
+                if hops == limit { fail Gap { what: "cyclic heap diff chain" } }
+                let _ = heap_check_id(h, next)?
+                continue(next, hops + 1u64)
+            }
+            HeapEntry.Prefix { bank, kind } => {
+                let bk = bank.raw.to_u64()
+                if bk >= h.banks.len() { fail Gap { what: "buffer view outside its bank" } }
+                if bank_view_len(h, bank, kind) > h.banks[bk].len() { fail Gap { what: "buffer view outside its bank" } }
+                break ()
+            }
+            HeapEntry.Bytes { bank, len } => {
+                let bk = bank.to_u64()
+                if bk >= h.bytes.len() || len > h.bytes[bk].len() { fail Gap { what: "buffer view outside its bank" } }
+                break ()
+            }
+            HeapEntry.Plain { cell: Cell.Record { .. } | Cell.Buf { .. } | Cell.Bytes { .. } } => break (),
+            _ => fail Gap { what: "buffer view over a non-buffer cell" },
+        }
+    }
+}
+
+/// Reads `count` elements starting at `start` from a buffer-like value in one bounded
+/// `O(count + chain)` pass, following `View` offsets and `Diff` overrides with cycle guards.
+priv fn simd_read_vals(h: Heap, v: Val, start: u64, count: u64) -> Vec<Val> fails { Gap } {
+    if count == 0u64 { return [] }
+    if start > std.u64.MAX - count { fail Gap { what: "buffer span overflow" } }
+    if v is Val.Str { s, .. } {
+        if start + count > s.len { fail Gap { what: "buffer index outside prefix" } }
+        let out: Vec<Val> = Vec.with_capacity(count)
+        for i in start..(start + count) { out.push(Val.Bits { bits: s.byte(i).to_u64() }) }
+        return out
+    }
+    if v is .StrRef { id, start: base, len: slen, .. } {
+        let bk = heap_str_ref_bank(h, id, base, slen)?
+        if start + count > slen { fail Gap { what: "buffer index outside prefix" } }
+        let bs = h.bytes[bk]
+        let out: Vec<Val> = Vec.with_capacity(count)
+        for i in start..(start + count) { out.push(.Bits(bs[base + i].to_u64())) }
+        return out
+    }
+    let cid = heap_check_id(h, heap_id(v)?)?
+    let limit = h.cells.len()
+    let (base_id, base_off): (CellId, u64) = loop (at: CellId = cid, off: u64 = start, hops: u64 = 0u64) {
+        let k = heap_check_id(h, at)?.raw.to_u64()
+        match h.cells[k] {
+            HeapEntry.View { base, start: vs, len: vl } => {
+                if hops == limit { fail Gap { what: "cyclic heap view chain" } }
+                if off > vl || count > vl - off { fail Gap { what: "buffer index outside prefix" } }
+                if vs > std.u64.MAX - off || count > std.u64.MAX - (off + vs) { fail Gap { what: "buffer view outside its bank" } }
+                continue(base, off + vs, hops + 1u64)
+            }
+            HeapEntry.Diff { .. } => break (at, off)
+            HeapEntry.Prefix { .. } | HeapEntry.Bytes { .. } | HeapEntry.Plain { .. } => break (at, off)
+        }
+    }
+    if h.cells[base_id.raw.to_u64()] is HeapEntry.Diff { len, .. } {
+        if base_off > len || count > len - base_off { fail Gap { what: "buffer index outside prefix" } }
+    }
+    let out: Vec<Val> = Vec.filled(count, Val.Unit)
+    let seen: Vec<bool> = Vec.filled(count, false)
+    let tip: CellId = loop (at: CellId = base_id, steps: u64 = 0u64) {
+        let c = heap_check_id(h, at)?
+        match h.cells[c.raw.to_u64()] {
+            HeapEntry.Diff { next, index, old, .. } => {
+                if steps == limit { fail Gap { what: "cyclic heap diff chain" } }
+                if index != std.u64.MAX && index >= base_off && index - base_off < count {
+                    let off = index - base_off
+                    if !seen[off] { out[off] = old.clone(); seen[off] = true }
+                }
+                continue(next, steps + 1u64)
+            }
+            _ => break c,
+        }
+    }
+    let tk = heap_check_id(h, tip)?.raw.to_u64()
+    match h.cells[tk] {
+        HeapEntry.Prefix { bank, kind } => {
+            let bk = bank.raw.to_u64()
+            if bk >= h.banks.len() { fail Gap { what: "buffer view outside its bank" } }
+            let logical = bank_view_len(h, bank, kind)
+            for i in 0..count {
+                if !seen[i] {
+                    let idx = base_off + i
+                    if idx >= logical || idx >= h.banks[bk].len() { fail Gap { what: "buffer view outside its bank" } }
+                    out[i] = h.banks[bk][idx].clone()
+                }
+            }
+        }
+        HeapEntry.Bytes { bank, len } => {
+            let bk = bank.to_u64()
+            if bk >= h.bytes.len() { fail Gap { what: "buffer view outside its bank" } }
+            for i in 0..count {
+                if !seen[i] {
+                    let idx = base_off + i
+                    if idx >= len || idx >= h.bytes[bk].len() { fail Gap { what: "buffer view outside its bank" } }
+                    out[i] = Val.Bits { bits: h.bytes[bk][idx].to_u64() }
+                }
+            }
+        }
+        HeapEntry.Plain { cell: Cell.Record { fields } } => {
+            for i in 0..count {
+                if !seen[i] {
+                    let idx = base_off + i
+                    if idx >= fields.len() { fail Gap { what: "buffer view outside its bank" } }
+                    out[i] = fields[idx].clone()
+                }
+            }
+        }
+        HeapEntry.Plain { cell: Cell.Buf { items } } => {
+            for i in 0..count {
+                if !seen[i] {
+                    let idx = base_off + i
+                    if idx >= items.len() { fail Gap { what: "buffer view outside its bank" } }
+                    out[i] = items[idx].clone()
+                }
+            }
+        }
+        HeapEntry.Plain { cell: Cell.Bytes { bytes } } => {
+            for i in 0..count {
+                if !seen[i] {
+                    let idx = base_off + i
+                    if idx >= bytes.len() { fail Gap { what: "buffer view outside its bank" } }
+                    out[i] = Val.Bits { bits: bytes[idx].to_u64() }
+                }
+            }
+        }
+        _ => fail Gap { what: "buffer view over a non-buffer cell" },
+    }
+    out
+}
+
+/// Evaluates `BirOp.LaneOp` matching LLVM vector semantics lane-for-lane.
+priv fn eval_lane_op(m: compiler.BirModule, dst: Option<u32>, ty: u32, kind: compiler.LaneOpKind, args: Vec<u32>, place: Option<compiler.BirPlace>, bounds: compiler.Bounds, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    match kind {
+        .Load | .LoadSlice => {
+            let is_slice = kind is .LoadSlice
+            let label = if is_slice { "lane load_slice" } else { "lane load" }
+            let .Some(d) = dst else { fail Gap { what: "$label missing dst" } }
+            let di = eval_at(f, d)?
+            let sr = lane_arg(args, 0, label)?
+            let at_r = lane_arg(args, 1, label)?
+            let src_v = eval_reg(f, sr)?
+            let at = seq_index(f, at_r)?
+            let shape = lane_shape(m, ty)?
+            let (width, eb) = match shape {
+                .Scalar { scalar, width } => (width, if is_slice { 1u64 } else { compiler.bit_width(scalar) / 8 })
+                .Bool(width) => (width, 1u64)
+            }
+            let span = seq_cap_mul(width, eb)
+            simd_checked_buffer(h, src_v)?
+            seq_check_span(f, at, span, seq_live_len(h, src_v)?, bounds)?
+            lane_reserve_check(clk, f, width)?
+            let out: Vec<Val> = if is_slice {
+                simd_read_vals(h, src_v, at, width)?
+            } else {
+                let bs = heap_read_bytes(h, src_v, at, at + span)?
+                match shape {
+                    .Scalar { scalar, .. } => {
+                        let mask = scalar_mask(scalar)
+                        let lanes: Vec<Val> = Vec.with_capacity(width)
+                        for i in 0..width {
+                            let word: u64 = 0u64
+                            for k in 0..eb { word = word | (bs[i * eb + k].to_u64() << (k * 8)) }
+                            lanes.push(.Bits(word & mask))
+                        }
+                        lanes
+                    }
+                    .Bool => [.Bool(bs[i] != 0) for i in 0..width]
+                }
+            }
+            eval_put(mut f, di, move heap_own(mut h, move .Record(out), mut clk, f)?)
+        }
+        .Store | .StoreSlice => {
+            let is_slice = kind is .StoreSlice
+            let label = if is_slice { "lane store_slice" } else { "lane store" }
+            let .Some(p) = place else { fail Gap { what: "$label missing place" } }
+            let vec_r = lane_arg(args, 0, label)?
+            let at_r = lane_arg(args, 1, label)?
+            let next = eval_load(p, f, h)?
+            let at = seq_index(f, at_r)?
+            let wm = if seq_place_is_stack_array(m, f, p) { WriteMode.NoAlloc } else { WriteMode.Native }
+            simd_checked_buffer(h, next)?
+            let shape = lane_shape(m, ty)?
+            let (width, eb) = match shape {
+                .Scalar { scalar, width } => (width, if is_slice { 1 } else { compiler.bit_width(scalar) / 8 })
+                .Bool(width) => (width, 1u64)
+            }
+            let span = seq_cap_mul(width, eb)
+            seq_check_span(f, at, span, seq_live_len(h, next)?, bounds)?
+            let fs = lane_fields(eval_reg(f, vec_r)?, width, h)?
+            let words: Vec<u64> = match shape {
+                .Scalar { scalar, .. } => {
+                    let mask = if is_slice { scalar_mask(scalar) } else { std.u64.MAX }
+                    [eval_bits(fs[i])? & mask for i in 0..width]
+                }
+                .Bool => [if scalar_bool(fs[i])? { 1 } else { 0 } for i in 0..width]
+            }
+            let hmk = heap_mark(h)
+            let cmk = eval_clock_mark(clk)
+            let snap = buf_write_snap(h, next, at, span, hmk.cells)?
+            errdefer {
+                buf_write_restore(mut h, move snap)
+                heap_rollback(mut h, hmk)
+                eval_clock_restore(mut clk, move cmk)
+            }
+            match shape {
+                .Scalar if !is_slice => {
+                    for i in 0..width {
+                        next = seq_store_le(f, mut h, move next, at + i * eb, words[i], eb, .Proved, wm, mut clk)?
+                    }
+                }
+                .Bool if is_slice => {
+                    for i in 0..width {
+                        next = heap_buf_set(mut h, next, at + i, .Bool(words[i] != 0), wm, mut clk, f)?
+                    }
+                }
+                .Scalar | .Bool => {
+                    for i in 0..width {
+                        next = heap_buf_set(mut h, next, at + i, .Bits(words[i]), wm, mut clk, f)?
+                    }
+                }
+            }
+            eval_store(p, next, mut f, mut h, mut clk)?
+        }
+        compiler.LaneOpKind.Movemask => {
+            let Option.Some(d) = dst else { fail Gap { what: "lane movemask missing dst" } }
+            let di = eval_at(f, d)?
+            let LaneShape.Bool { width } = lane_shape(m, ty)? else { fail Gap { what: "movemask expects bool lanes" } }
+            if width > 64 { fail Gap { what: "movemask width exceeds 64" } }
+            let fs = lane_fields(eval_reg(f, lane_arg(args, 0, "lane movemask")?)?, width, h)?
+            let bits: u64 = 0
+            for i in 0..width { if scalar_bool(fs[i])? { bits = bits | (1u64 << i) } }
+            eval_put(mut f, di, Val.Bits { bits })
+        }
+        compiler.LaneOpKind.Select => {
+            let Option.Some(d) = dst else { fail Gap { what: "lane select missing dst" } }
+            let di = eval_at(f, d)?
+            let width = match lane_shape(m, ty)? { LaneShape.Scalar { width, .. } | LaneShape.Bool { width } => width }
+            let mr = lane_arg(args, 0, "lane select")?; let tr = lane_arg(args, 1, "lane select")?; let fr = lane_arg(args, 2, "lane select")?
+            let mv = eval_reg(f, mr)?; let tv = eval_reg(f, tr)?; let fv = eval_reg(f, fr)?
+            lane_reserve_check(clk, f, width)?
+            let mf = lane_fields(mv, width, h)?
+            let tf = lane_fields(tv, width, h)?
+            let ff = lane_fields(fv, width, h)?
+            let out: Vec<Val> = [if scalar_bool(mf[i])? { tf[i].clone() } else { ff[i].clone() } for i in 0..width]
+            eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
+        }
+        compiler.LaneOpKind.Swizzle => {
+            let Option.Some(d) = dst else { fail Gap { what: "lane swizzle missing dst" } }
+            let di = eval_at(f, d)?
+            let LaneShape.Scalar { scalar: compiler.BirScalar.U8, width } = lane_shape(m, ty)? else { fail Gap { what: "swizzle expects u8 vector" } }
+            let tr = lane_arg(args, 0, "lane swizzle")?; let ir = lane_arg(args, 1, "lane swizzle")?
+            let tv = eval_reg(f, tr)?; let iv = eval_reg(f, ir)?
+            lane_reserve_check(clk, f, width)?
+            let tbl = lane_fields(tv, width, h)?
+            let idx = lane_fields(iv, width, h)?
+            let out: Vec<Val> = Vec.with_capacity(width)
+            for i in 0..width {
+                let base = i & ~15u64
+                let k = eval_bits(idx[i])? & 0xff
+                out.push(if k < 16 && base + k < width { tbl[base + k].clone() } else { Val.Bits { bits: 0 } })
+            }
+            eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
+        }
+        compiler.LaneOpKind.Alignr => {
+            let Option.Some(d) = dst else { fail Gap { what: "lane alignr missing dst" } }
+            let di = eval_at(f, d)?
+            let LaneShape.Scalar { scalar: compiler.BirScalar.U8, width } = lane_shape(m, ty)? else { fail Gap { what: "alignr expects u8 vector" } }
+            let pr = lane_arg(args, 0, "lane alignr")?; let cr = lane_arg(args, 1, "lane alignr")?; let kr = lane_arg(args, 2, "lane alignr")?
+            let k = eval_bits(eval_reg(f, kr)?)? & 0xffff_ffffu64
+            let pv = eval_reg(f, pr)?; let cv = eval_reg(f, cr)?
+            seq_bounds(f, bounds, k <= width)?
+            lane_reserve_check(clk, f, width)?
+            let prev = lane_fields(pv, width, h)?
+            let curr = lane_fields(cv, width, h)?
+            let out: Vec<Val> = [if k + i < width { prev[k + i].clone() } else { curr[k + i - width].clone() } for i in 0..width]
+            eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
+        }
+        compiler.LaneOpKind.Fma => {
+            let Option.Some(d) = dst else { fail Gap { what: "lane fma missing dst" } }
+            let di = eval_at(f, d)?
+            let LaneShape.Scalar { scalar, width } = lane_shape(m, ty)? else { fail Gap { what: "fma expects float vector" } }
+            if !compiler.is_float(scalar) { fail Gap { what: "lane fma requires float scalar" } }
+            let ar = lane_arg(args, 0, "lane fma")?; let br = lane_arg(args, 1, "lane fma")?; let cr = lane_arg(args, 2, "lane fma")?
+            let av = eval_reg(f, ar)?; let bv = eval_reg(f, br)?; let cv = eval_reg(f, cr)?
+            lane_reserve_check(clk, f, width)?
+            let af = lane_fields(av, width, h)?
+            let bf = lane_fields(bv, width, h)?
+            let cf = lane_fields(cv, width, h)?
+            let out: Vec<Val> = Vec.with_capacity(width)
+            for i in 0..width {
+                // A native build fuses this into one rounding, so the VM asks the compiler's own
+                // emitted SIMD fma rather than rounding twice: `blood test` then agrees with
+                // `blood build` bit for bit, including the cases where a*b rounds before +c.
+                let bits: u64 = match scalar {
+                    compiler.BirScalar.F16 => {
+                        // Widen f16 to f64 and fuse: 11-bit binary16 inputs cannot double-round
+                        // through 53-bit f64, matching native asm (widen_half -> fma -> narrow_half).
+                        let a = compiler.f16_value(eval_bits(af[i])?)
+                        let b = compiler.f16_value(eval_bits(bf[i])?)
+                        let c = compiler.f16_value(eval_bits(cf[i])?)
+                        let v = std.simd.f64x2.fma(std.simd.f64x2.from_array([a, 0.0f64]), std.simd.f64x2.from_array([b, 0.0f64]), std.simd.f64x2.from_array([c, 0.0f64])).lane(0u64)
+                        scalar_f16_result(v)
+                    }
+                    compiler.BirScalar.F32 => {
+                        let a = std.f32.from_bits(eval_bits(af[i])?.to_u32())
+                        let b = std.f32.from_bits(eval_bits(bf[i])?.to_u32())
+                        let c = std.f32.from_bits(eval_bits(cf[i])?.to_u32())
+                        let v = std.simd.f32x4.fma(std.simd.f32x4.from_array([a, 0.0f32, 0.0f32, 0.0f32]), std.simd.f32x4.from_array([b, 0.0f32, 0.0f32, 0.0f32]), std.simd.f32x4.from_array([c, 0.0f32, 0.0f32, 0.0f32])).lane(0u64)
+                        scalar_f32_result(v)
+                    }
+                    compiler.BirScalar.F64 => {
+                        let a = std.f64.from_bits(eval_bits(af[i])?)
+                        let b = std.f64.from_bits(eval_bits(bf[i])?)
+                        let c = std.f64.from_bits(eval_bits(cf[i])?)
+                        let v = std.simd.f64x2.fma(std.simd.f64x2.from_array([a, 0.0f64]), std.simd.f64x2.from_array([b, 0.0f64]), std.simd.f64x2.from_array([c, 0.0f64])).lane(0u64)
+                        scalar_f64_result(v)
+                    }
+                    _ => fail Gap { what: "lane fma requires float scalar" },
+                }
+                out.push(Val.Bits { bits })
+            }
+            eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
+        }
+        compiler.LaneOpKind.SatAdd | compiler.LaneOpKind.SatSub => {
+            let Option.Some(d) = dst else { fail Gap { what: "lane sat missing dst" } }
+            let di = eval_at(f, d)?
+            let LaneShape.Scalar { scalar, width } = lane_shape(m, ty)? else { fail Gap { what: "sat op expects int vector" } }
+            if compiler.is_float(scalar) { fail Gap { what: "sat op expects int vector" } }
+            let ar = lane_arg(args, 0, "lane sat")?; let br = lane_arg(args, 1, "lane sat")?
+            let av = eval_reg(f, ar)?; let bv = eval_reg(f, br)?
+            lane_reserve_check(clk, f, width)?
+            let af = lane_fields(av, width, h)?
+            let bf = lane_fields(bv, width, h)?
+            let is_add = kind is compiler.LaneOpKind.SatAdd
+            let out: Vec<Val> = [Val.Bits { bits: if is_add { vm_sat_add(scalar, eval_bits(af[i])?, eval_bits(bf[i])?) } else { vm_sat_sub(scalar, eval_bits(af[i])?, eval_bits(bf[i])?) } } for i in 0..width]
+            eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
+        }
+        compiler.LaneOpKind.ReduceAdd => {
+            let Option.Some(d) = dst else { fail Gap { what: "lane reduce_add missing dst" } }
+            let di = eval_at(f, d)?
+            let LaneShape.Scalar { scalar, width } = lane_shape(m, ty)? else { fail Gap { what: "reduce_add expects numeric vector" } }
+            let fs = lane_fields(eval_reg(f, lane_arg(args, 0, "lane reduce_add")?)?, width, h)?
+            if compiler.is_float(scalar) {
+                if width == 0 { fail Gap { what: "lane reduce_add requires non-empty vector" } }
+                let elem_ty = compiler.BirTypeNode.Scalar { scalar }
+                let acc = fs[0].clone()
+                for i in 1..width { acc = scalar_binary(elem_ty, compiler.BirBinOp.FloatAdd, acc, fs[i], f)? }
+                eval_put(mut f, di, move acc)
+            } else {
+                let mask = scalar_mask(scalar)
+                let acc: u64 = 0
+                for i in 0..width { acc = acc.wrapping_add(eval_bits(fs[i])? & mask) & mask }
+                eval_put(mut f, di, Val.Bits { bits: acc })
+            }
+        }
+        compiler.LaneOpKind.PopCount => {
+            let Option.Some(d) = dst else { fail Gap { what: "lane popcount missing dst" } }
+            let di = eval_at(f, d)?
+            let LaneShape.Scalar { scalar, width } = lane_shape(m, ty)? else { fail Gap { what: "popcount expects int vector" } }
+            if compiler.is_float(scalar) { fail Gap { what: "popcount expects int vector" } }
+            let mask = scalar_mask(scalar)
+            let sr = lane_arg(args, 0, "lane popcount")?
+            let sv = eval_reg(f, sr)?
+            lane_reserve_check(clk, f, width)?
+            let fs = lane_fields(sv, width, h)?
+            let out: Vec<Val> = [Val.Bits { bits: (eval_bits(fs[i])? & mask).popcount() & mask } for i in 0..width]
+            eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
+        }
+        compiler.LaneOpKind.UDot | compiler.LaneOpKind.SDot => {
+            let Option.Some(d) = dst else { fail Gap { what: "lane dot missing dst" } }
+            let di = eval_at(f, d)?
+            let LaneShape.Scalar { scalar, width } = lane_shape(m, ty)? else { fail Gap { what: "lane dot expects int vector" } }
+            let signed = kind is compiler.LaneOpKind.SDot
+            let ok_sc = if signed { scalar is compiler.BirScalar.I32 } else { scalar is compiler.BirScalar.U32 }
+            if !ok_sc || width != 4 { fail Gap { what: "lane dot expects simd<u32|i32, 4>" } }
+            let accr = lane_arg(args, 0, "lane dot")?; let ar = lane_arg(args, 1, "lane dot")?; let br = lane_arg(args, 2, "lane dot")?
+            let acc_v = eval_reg(f, accr)?; let a_v = eval_reg(f, ar)?; let b_v = eval_reg(f, br)?
+            lane_reserve_check(clk, f, width)?
+            let accf = lane_fields(acc_v, width, h)?
+            let af = lane_fields(a_v, 16, h)?
+            let bf = lane_fields(b_v, 16, h)?
+            let out: Vec<Val> = Vec.with_capacity(width)
+            for k in 0..width {
+                let total: u64 = eval_bits(accf[k])? & 0xffff_ffffu64
+                let sum: u64 = total
+                for j in 0..4 {
+                    let at = k * 4 + j
+                    let av = eval_bits(af[at])? & 0xff
+                    let bv = eval_bits(bf[at])? & 0xff
+                    if signed {
+                        let p = scalar_sext(av, 8) * scalar_sext(bv, 8)
+                        sum = sum.wrapping_add(p.to_u64())
+                    } else {
+                        sum = sum.wrapping_add(av * bv)
+                    }
+                }
+                out.push(Val.Bits { bits: sum & 0xffff_ffffu64 })
+            }
+            eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
+        }
+        compiler.LaneOpKind.Madd => {
+            let Option.Some(d) = dst else { fail Gap { what: "lane madd missing dst" } }
+            let di = eval_at(f, d)?
+            let LaneShape.Scalar { scalar, width } = lane_shape(m, ty)? else { fail Gap { what: "lane madd expects int vector" } }
+            if !(scalar is compiler.BirScalar.I32) || !(width == 4 || width == 8) { fail Gap { what: "lane madd expects simd<i32, 4|8>" } }
+            let in_w = width * 2
+            let ar = lane_arg(args, 0, "lane madd")?; let br = lane_arg(args, 1, "lane madd")?
+            let av = eval_reg(f, ar)?; let bv = eval_reg(f, br)?
+            lane_reserve_check(clk, f, width)?
+            let af = lane_fields(av, in_w, h)?
+            let bf = lane_fields(bv, in_w, h)?
+            let out: Vec<Val> = Vec.with_capacity(width)
+            for k in 0..width {
+                let a0 = scalar_sext(eval_bits(af[k * 2])? & 0xffff, 16)
+                let b0 = scalar_sext(eval_bits(bf[k * 2])? & 0xffff, 16)
+                let a1 = scalar_sext(eval_bits(af[k * 2 + 1])? & 0xffff, 16)
+                let b1 = scalar_sext(eval_bits(bf[k * 2 + 1])? & 0xffff, 16)
+                let prod = a0 * b0 + a1 * b1
+                out.push(Val.Bits { bits: prod.to_u64() & 0xffff_ffffu64 })
+            }
+            eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
+        }
+        compiler.LaneOpKind.WidenU8 | compiler.LaneOpKind.WidenI8 => {
+            let Option.Some(d) = dst else { fail Gap { what: "lane widen missing dst" } }
+            let di = eval_at(f, d)?
+            let LaneShape.Scalar { scalar, width } = lane_shape(m, ty)? else { fail Gap { what: "lane widen expects int vector" } }
+            if !(scalar is compiler.BirScalar.I16) { fail Gap { what: "lane widen expects simd<i16, N>" } }
+            let signed = kind is compiler.LaneOpKind.WidenI8
+            let sr = lane_arg(args, 0, "lane widen")?
+            let sv = eval_reg(f, sr)?
+            lane_reserve_check(clk, f, width)?
+            let fs = lane_fields(sv, width, h)?
+            let out: Vec<Val> = Vec.with_capacity(width)
+            for i in 0..width {
+                let raw = eval_bits(fs[i])? & 0xff
+                let bits: u64 = if signed { scalar_sext(raw, 8).to_u64() & 0xffff } else { raw }
+                out.push(Val.Bits { bits })
+            }
+            eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
+        }
+        compiler.LaneOpKind.UsDot => {
+            let Option.Some(d) = dst else { fail Gap { what: "lane usdot missing dst" } }
+            let di = eval_at(f, d)?
+            let LaneShape.Scalar { scalar: compiler.BirScalar.I32, width } = lane_shape(m, ty)? else { fail Gap { what: "lane usdot expects simd<i32, 4|8|16>" } }
+            if !(width == 4 || width == 8 || width == 16) { fail Gap { what: "lane usdot expects simd<i32, 4|8|16>" } }
+            let in_w = width * 4
+            let accr = lane_arg(args, 0, "lane usdot")?; let ar = lane_arg(args, 1, "lane usdot")?; let br = lane_arg(args, 2, "lane usdot")?
+            let acc_v = eval_reg(f, accr)?; let a_v = eval_reg(f, ar)?; let b_v = eval_reg(f, br)?
+            lane_reserve_check(clk, f, width)?
+            let accf = lane_fields(acc_v, width, h)?
+            let af = lane_fields(a_v, in_w, h)?
+            let bf = lane_fields(b_v, in_w, h)?
+            let out: Vec<Val> = Vec.with_capacity(width)
+            for k in 0..width {
+                let sum: u64 = eval_bits(accf[k])? & 0xffff_ffffu64
+                for j in 0..4 {
+                    let at = k * 4 + j
+                    let av = (eval_bits(af[at])? & 0xff).to_i64()
+                    let bv = scalar_sext(eval_bits(bf[at])? & 0xff, 8)
+                    sum = sum.wrapping_add((av * bv).to_u64())
+                }
+                out.push(Val.Bits { bits: sum & 0xffff_ffffu64 })
+            }
+            eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
+        }
+        compiler.LaneOpKind.Compress => {
+            let Option.Some(d) = dst else { fail Gap { what: "lane compress missing dst" } }
+            let di = eval_at(f, d)?
+            let LaneShape.Scalar { scalar: compiler.BirScalar.U8, width } = lane_shape(m, ty)? else { fail Gap { what: "lane compress expects simd<u8, 16|32|64>" } }
+            if !(width == 16 || width == 32 || width == 64) { fail Gap { what: "lane compress expects simd<u8, 16|32|64>" } }
+            let vr = lane_arg(args, 0, "lane compress")?; let mr = lane_arg(args, 1, "lane compress")?
+            let vv = eval_reg(f, vr)?; let mv = eval_reg(f, mr)?
+            lane_reserve_check(clk, f, width)?
+            let vf = lane_fields(vv, width, h)?
+            let mf = lane_fields(mv, width, h)?
+            let out: Vec<Val> = Vec.with_capacity(width)
+            for i in 0..width {
+                let b = eval_bits(vf[i])? & 0xff
+                if scalar_bool(mf[i])? { out.push(Val.Bits { bits: b }) }
+            }
+            out.reserve(width - out.len())
+            while out.len() < width { out.push(Val.Bits { bits: 0 }) }
+            eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
+        }
+    }
+}
+
+/// Charges 64 VM steps per 64-byte SHA-256 block before compression runs, matching `eval_tick`
+/// step-for-step under both outer `Budget.max_steps` and per-function `@budget(max_steps)`.
+priv fn sha256_charge_steps(nblocks: u64, mut clk: EvalClock, mut f: EvalFrame) fails { Trap } {
+    let cost = if nblocks > (std.u64.MAX >> 6) { std.u64.MAX } else { nblocks << 6 }
+    simd_charge_steps(cost, mut clk, mut f)?
+}
+
+priv fn simd_charge_steps(cost: u64, mut clk: EvalClock, mut f: EvalFrame) fails { Trap } {
+    if clk.steps <= clk.max && cost <= clk.max - clk.steps && (clk.left == NO_LIMIT || cost <= clk.left) {
+        clk.steps = clk.steps + cost; f.steps = clk.steps
+        if clk.left != NO_LIMIT { clk.left = clk.left - cost }
+        return
+    }
+    let rem_max = if clk.steps > clk.max { 0u64 } else { clk.max - clk.steps }
+    let d_max = if rem_max == std.u64.MAX { std.u64.MAX } else { rem_max + 1u64 }
+    let d_left = if clk.left == NO_LIMIT { std.u64.MAX } else { clk.left + 1u64 }
+    let first_fail = if d_max < d_left { d_max } else { d_left }
+    clk.steps = if first_fail > std.u64.MAX - clk.steps { std.u64.MAX } else { clk.steps + first_fail }
+    f.steps = clk.steps
+    if clk.left != NO_LIMIT && first_fail > 0u64 {
+        let spent = first_fail - 1u64
+        clk.left = if spent >= clk.left { 0u64 } else { clk.left - spent }
+    }
+    fail eval_trap(f, compiler.BirTrapKind.StepBudgetExceeded)
+}
+
+/// Validates bounds for `try_crypto_aes_ctr_xor` and returns `false` so callers take their
+/// deterministic constant-time software path inside the BIR VM.
+priv fn eval_crypto_aes_ctr_xor(dst_ok: u32, dst_p: compiler.BirPlace, rk_r: u32, iv_r: u32, src_r: u32, bounds: compiler.Bounds, mut f: EvalFrame, h: Heap) fails { Trap, Gap } {
+    let dv = eval_load(dst_p, f, h)?
+    let rk_v = eval_reg(f, rk_r)?; let iv_v = eval_reg(f, iv_r)?; let src_v = eval_reg(f, src_r)?
+    simd_checked_buffer(h, dv)?; simd_checked_buffer(h, rk_v)?; simd_checked_buffer(h, iv_v)?; simd_checked_buffer(h, src_v)?
+    let dlen = seq_live_len(h, dv)?
+    let rlen = seq_live_len(h, rk_v)?
+    let ilen = seq_live_len(h, iv_v)?
+    let slen = seq_live_len(h, src_v)?
+    seq_bounds(f, compiler.Bounds.Checked, rlen == 176u64 || rlen == 208u64 || rlen == 240u64)?
+    seq_bounds(f, bounds, ilen >= 16u64 && dlen >= slen)?
+    eval_set(mut f, dst_ok, move Val.Bool { b: false })?
+}
+
+/// Validates bounds for `try_crypto_ghash_blocks` and returns `false` so callers take their
+/// deterministic constant-time software path inside the BIR VM.
+priv fn eval_crypto_ghash_blocks(dst_ok: u32, tag_p: compiler.BirPlace, h_r: u32, blocks_r: u32, bounds: compiler.Bounds, mut f: EvalFrame, h: Heap) fails { Trap, Gap } {
+    let tv = eval_load(tag_p, f, h)?
+    let hv = eval_reg(f, h_r)?; let bv = eval_reg(f, blocks_r)?
+    simd_checked_buffer(h, tv)?; simd_checked_buffer(h, hv)?; simd_checked_buffer(h, bv)?
+    let tlen = seq_live_len(h, tv)?
+    let hlen = seq_live_len(h, hv)?
+    let _ = seq_live_len(h, bv)?
+    seq_bounds(f, bounds, tlen >= 16u64 && hlen >= 16u64)?
+    eval_set(mut f, dst_ok, move Val.Bool { b: false })?
+}
+
+/// Validates bounds for `try_crypto_sha512_blocks` and returns `false` so callers take their
+/// deterministic pure-Blood SHA-512 path inside the BIR VM.
+priv fn eval_crypto_sha512_blocks(dst_ok: u32, state_p: compiler.BirPlace, blocks_r: u32, bounds: compiler.Bounds, mut f: EvalFrame, h: Heap) fails { Trap, Gap } {
+    let sv = eval_load(state_p, f, h)?
+    let bv = eval_reg(f, blocks_r)?
+    simd_checked_buffer(h, sv)?; simd_checked_buffer(h, bv)?
+    let slen = seq_live_len(h, sv)?
+    let _ = seq_live_len(h, bv)?
+    seq_bounds(f, bounds, slen >= 8u64)?
+    eval_set(mut f, dst_ok, move Val.Bool { b: false })?
+}
+
+/// Validates bounds for `try_crypto_sha1_blocks` and returns `false` so callers take their
+/// deterministic pure-Blood SHA-1 path inside the BIR VM.
+priv fn eval_crypto_sha1_blocks(dst_ok: u32, state_p: compiler.BirPlace, blocks_r: u32, bounds: compiler.Bounds, mut f: EvalFrame, h: Heap) fails { Trap, Gap } {
+    let sv = eval_load(state_p, f, h)?
+    let bv = eval_reg(f, blocks_r)?
+    simd_checked_buffer(h, sv)?; simd_checked_buffer(h, bv)?
+    let slen = seq_live_len(h, sv)?
+    let _ = seq_live_len(h, bv)?
+    seq_bounds(f, bounds, slen >= 5u64)?
+    eval_set(mut f, dst_ok, move Val.Bool { b: false })?
+}
+
+/// Pure-Blood IEEE 802.3 CRC-32 update for the BIR VM with 1-step-per-byte budget billing.
+@overflow(wrap)
+priv fn eval_crc32_ieee(dst: u32, crc_reg: u32, data_reg: u32, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    let di = eval_at(f, dst)?
+    let cv = (eval_bits(eval_reg(f, crc_reg)?)? & 0xffff_ffffu64).to_u32()
+    let dv = eval_reg(f, data_reg)?
+    simd_checked_buffer(h, dv)?
+    let n = seq_live_len(h, dv)?
+    if n > 0u64 { simd_charge_steps(n, mut clk, mut f)? }
+    let c: u32 = cv ^ 0xffff_ffffu32
+    let pos: u64 = 0u64
+    while pos < n {
+        let chunk = if n - pos > SEQ_MAX_BYTES { SEQ_MAX_BYTES } else { n - pos }
+        let bs = heap_read_bytes(h, dv, pos, pos + chunk)?
+        for i in 0..chunk {
+            c ^= bs[i].to_u32()
+            for _ in 0..8u64 {
+                c = if (c & 1u32) != 0u32 { (c >> 1) ^ 0xedb8_8320u32 } else { c >> 1 }
+            }
+        }
+        pos = pos + chunk
+    }
+    eval_put(mut f, di, Val.Bits { bits: (c ^ 0xffff_ffffu32).to_u64() })
+}
+
+/// Pure-Blood FIPS 180-4 SHA-256 block compression for the BIR VM.
+@overflow(wrap)
+priv fn eval_crypto_sha256_blocks(m: compiler.BirModule, state_p: compiler.BirPlace, blocks_reg: u32, bounds: compiler.Bounds, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    let sv = eval_load(state_p, f, h)?
+    simd_checked_buffer(h, sv)?
+    let slen = seq_live_len(h, sv)?
+    seq_bounds(f, bounds, slen >= 8)?
+    let bv = eval_reg(f, blocks_reg)?
+    simd_checked_buffer(h, bv)?
+    let blen = seq_live_len(h, bv)?
+    let nblocks = blen >> 6
+    if nblocks == 0 { return }
+    sha256_charge_steps(nblocks, mut clk, mut f)?
+    let st_vals = simd_read_vals(h, sv, 0u64, 8u64)?
+    let st: [u32; 8] = [0u32; 8]
+    for i in 0..8 { st[i] = (eval_bits(st_vals[i])? & 0xffff_ffffu64).to_u32() }
+    let w: [u32; 64] = [0u32; 64]
+    let total_bytes = nblocks * 64u64
+    let block_pos: u64 = 0u64
+    while block_pos < nblocks {
+        let byte_off = block_pos * 64u64
+        let left = total_bytes - byte_off
+        let chunk_bytes = if left > SEQ_MAX_BYTES { SEQ_MAX_BYTES } else { left }
+        let chunk_blocks = chunk_bytes >> 6
+        let bs = heap_read_bytes(h, bv, byte_off, byte_off + chunk_bytes)?
+        for bi in 0..chunk_blocks {
+            let off = bi * 64u64
+            for i in 0..16 {
+                let b0 = bs[off + i * 4].to_u32()
+                let b1 = bs[off + i * 4 + 1].to_u32()
+                let b2 = bs[off + i * 4 + 2].to_u32()
+                let b3 = bs[off + i * 4 + 3].to_u32()
+                w[i] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7u32) ^ w[i - 15].rotate_right(18u32) ^ (w[i - 15] >> 3)
+                let s1 = w[i - 2].rotate_right(17u32) ^ w[i - 2].rotate_right(19u32) ^ (w[i - 2] >> 10)
+                w[i] = w[i - 16] + s0 + w[i - 7] + s1
+            }
+            let a = st[0]; let b = st[1]; let c = st[2]; let d = st[3]
+            let e = st[4]; let ff = st[5]; let g = st[6]; let hh = st[7]
+            for r in 0..64 {
+                let s1 = e.rotate_right(6u32) ^ e.rotate_right(11u32) ^ e.rotate_right(25u32)
+                let ch = (e & ff) ^ ((~e) & g)
+                let t1 = hh + s1 + ch + compiler.SHA256_K[r] + w[r]
+                let s0 = a.rotate_right(2u32) ^ a.rotate_right(13u32) ^ a.rotate_right(22u32)
+                let maj = (a & b) ^ (a & c) ^ (b & c)
+                let t2 = s0 + maj
+                hh = g; g = ff; ff = e; e = d + t1
+                d = c; c = b; b = a; a = t1 + t2
+            }
+            st[0] = st[0] + a; st[1] = st[1] + b; st[2] = st[2] + c; st[3] = st[3] + d
+            st[4] = st[4] + e; st[5] = st[5] + ff; st[6] = st[6] + g; st[7] = st[7] + hh
+        }
+        block_pos = block_pos + chunk_blocks
+    }
+    let wm = if seq_place_is_stack_array(m, f, state_p) { WriteMode.NoAlloc } else { WriteMode.Native }
+    let hmk = heap_mark(h)
+    let cmk = eval_clock_mark(clk)
+    let snap = buf_write_snap(h, sv, 0u64, 8u64, hmk.cells)?
+    errdefer {
+        buf_write_restore(mut h, move snap)
+        heap_rollback(mut h, hmk)
+        eval_clock_restore(mut clk, move cmk)
+    }
+    for i in 0..8 { sv = heap_buf_set(mut h, sv, i, .Bits(st[i].to_u64()), wm, mut clk, f)? }
+    eval_store(state_p, sv, mut f, mut h, mut clk)?
+}

@@ -1,0 +1,668 @@
+/// `bdev ci`: pure-Blood CI helpers (`pkg-tests`, `clean-room`,
+/// `api-diff`, `ratchet-diff`) shared across
+/// Linux, macOS, and Windows workflows.
+namespace bdev;
+
+/// Help text printed by `bdev ci` / `bdev ci -h` / `bdev ci --help`.
+pub const CI_USAGE: str = "usage: blood-dev ci <subcommand> [options]\n\nSubcommands:\n  pkg-tests    Select and run tests reaching touched workspace packages\n  clean-room   Test official packages from an isolated local Git mirror\n  api-diff     Diff public API signatures and check upgrade notes\n  ratchet-diff Compare a debt ratchet against the Git merge base\n\nRun `blood-dev ci <subcommand> --help` for subcommand options.\n"
+
+/// Result of running a child process with captured UTF-8 output.
+pub struct CiRun {
+    spawned: bool,
+    code: u64,
+    stdout: str,
+    stderr: str,
+}
+
+/// Result of running a child process with captured raw stdout bytes.
+pub struct CiBytesRun {
+    spawned: bool,
+    truncated: bool,
+    code: u64,
+    stdout: Vec<u8>,
+    stderr: str,
+}
+
+/// Converts a [[std.sys.Exit]] into a POSIX-style numeric status (`128 + signal` for signals).
+pub fn ci_exit_code(status: std.sys.Exit) -> u64 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_u64(),
+        std.sys.Exit.Signal { number } => 128u64 + number.to_u64(),
+        std.sys.Exit.Unknown => 255u64,
+    }
+}
+
+/// Builds a [[std.sys.Command]] with `args`, optional `cwd`, and optional `env_opt`.
+pub fn ci_build_cmd(program: str, args: [str], cwd: str, env_opt: Option<[str]>) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    if cwd.len > 0u64 && cwd != "." { std.sys.in_dir(mut cmd, cwd) }
+    cmd.env = match env_opt {
+        .Some(entries) => {
+            let owned: Vec<str> = Vec.with_capacity(entries.len)
+            for e in entries { owned.push(e.clone()) }
+            .Some(owned)
+        },
+        .None => .None,
+    }
+    cmd
+}
+
+/// Runs `program` with captured stdout/stderr text, distinguishing spawn failure from exit codes.
+pub fn ci_exec(program: str, args: [str], cwd: str, env_opt: Option<[str]>) -> CiRun needs { std.sys.Process } {
+    let cmd: std.sys.Command = ci_build_cmd(program, args, cwd, env_opt)
+    try {
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        CiRun { spawned: true, code: ci_exit_code(out.status), stdout: out.stdout, stderr: out.stderr }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            CiRun { spawned: false, code: 127u64, stdout: "", stderr: "${program}: ${path}: ${kind}" }
+        },
+    }
+}
+
+priv fn ci_exec_bytes_bounded(
+    program: str,
+    args: [str],
+    cwd: str,
+    env_opt: Option<[str]>,
+    max_bytes: Option<u64>,
+) -> CiBytesRun needs { std.sys.Process } {
+    let cmd: std.sys.Command = ci_build_cmd(program, args, cwd, env_opt)
+    // `std.sys.run_bytes` treats `0` as `MAX_CAPTURE_BYTES`, so probe `.Some(0)` with a 1-byte cap
+    // and treat any captured stdout/stderr byte as truncation instead of lifting the limit.
+    let zero_cap: bool = max_bytes is .Some(0u64)
+    let run_limit: u64 = match max_bytes {
+        .None => 0u64,
+        .Some(0u64) => 1u64,
+        .Some(n) => n,
+    }
+    try {
+        let out: std.sys.BytesOutput = std.sys.run_bytes(cmd, run_limit)?
+        let had_stderr: bool = out.stderr.len() > 0u64
+        let err_text: str = try { std.text.from_utf8(out.stderr)? } catch {
+            std.Malformed { .. } => "non-UTF-8 stderr",
+        }
+        match out.spawn {
+            .Some(err) => CiBytesRun {
+                spawned: false,
+                truncated: false,
+                code: 127u64,
+                stdout: [],
+                stderr: "${program}: ${err.path}: ${err.kind}",
+            },
+            .None => {
+                let over_zero: bool = zero_cap && (out.stdout.len() > 0u64 || had_stderr)
+                CiBytesRun {
+                    spawned: true,
+                    truncated: out.truncated || out.timed_out || over_zero,
+                    code: ci_exit_code(out.status),
+                    stdout: if zero_cap { [] } else { out.stdout },
+                    stderr: if zero_cap { "" } else { err_text },
+                }
+            },
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            CiBytesRun { spawned: false, truncated: false, code: 127u64, stdout: [], stderr: "${program}: ${path}: ${kind}" }
+        },
+    }
+}
+
+/// Runs `program` capturing raw stdout bytes so NUL-delimited output stays lossless.
+pub fn ci_exec_bytes(program: str, args: [str], cwd: str, env_opt: Option<[str]>) -> CiBytesRun needs { std.sys.Process } {
+    ci_exec_bytes_bounded(program, args, cwd, env_opt, .None)
+}
+
+/// Prepends `--no-replace-objects` so `bdev` Git calls read the same unreplaced object graph
+/// regardless of whether the caller passes an environment with `GIT_NO_REPLACE_OBJECTS`.
+priv fn ci_git_args(args: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(args.len() + 1u64)
+    out.push("--no-replace-objects")
+    for a in args { out.push(a.clone()) }
+    out
+}
+
+/// Runs `git --no-replace-objects` with `args` via [[ci_exec]].
+priv fn ci_git_exec(args: [str], cwd: str, env_opt: Option<[str]>) -> CiRun needs { std.sys.Process } {
+    let full: Vec<str> = ci_git_args(args)
+    ci_exec("git", full.view_of(), cwd, env_opt)
+}
+
+/// Runs `git --no-replace-objects` with `args`, capturing raw stdout bytes with an optional cap.
+priv fn ci_git_exec_bytes_bounded(
+    args: [str],
+    cwd: str,
+    env_opt: Option<[str]>,
+    max_bytes: Option<u64>,
+) -> CiBytesRun needs { std.sys.Process } {
+    let full: Vec<str> = ci_git_args(args)
+    ci_exec_bytes_bounded("git", full.view_of(), cwd, env_opt, max_bytes)
+}
+
+/// Runs `git --no-replace-objects` with `args`, capturing raw stdout bytes.
+priv fn ci_git_exec_bytes(args: [str], cwd: str, env_opt: Option<[str]>) -> CiBytesRun needs { std.sys.Process } {
+    ci_git_exec_bytes_bounded(args, cwd, env_opt, .None)
+}
+
+priv enum CiGitBlob {
+    Missing,
+    NonRegular,
+    Bytes(Vec<u8>),
+}
+
+/// Reads repo-root-relative `oid:path` from Git only when `ls-tree --full-tree -z` reports a
+/// single matching regular-file blob (`100644` or `100755`), reading that exact blob OID with
+/// `cat-file blob`. `max_bytes` caps pipe capture (`.Some(0)` permits only empty output; `.None`
+/// uses the default `std.sys.run_bytes` limit).
+priv fn ci_git_read_regular_blob(
+    root: str,
+    oid: str,
+    path: str,
+    env_opt: Option<[str]>,
+    max_bytes: Option<u64>,
+) -> Result<CiGitBlob, str> needs { std.sys.Process } {
+    let ls: CiBytesRun = ci_git_exec_bytes(
+        ["-c", "core.quotepath=false", "ls-tree", "--full-tree", "-z", oid.clone(), "--", path.clone()],
+        root,
+        env_opt,
+    )
+    if !ls.spawned || ls.truncated || ls.code != 0u64 {
+        let detail: str = ci_first_output(ls.stderr, "")
+        return .Err("git ls-tree failed for ${oid}:${path}: ${detail}")
+    }
+    let entries: Vec<str> = match ci_split_nul_strings(ls.stdout.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("git ls-tree parse error for ${path}: ${e}"),
+    }
+    if entries.len() == 0u64 { return .Ok(.Missing) }
+    if entries.len() != 1u64 { return .Ok(.NonRegular) }
+    let line: str = entries[0u64]
+    let after_mode: str = match (try std.text.strip_prefix(line, "100644 blob ")).ok() {
+        .Some(rest) => rest,
+        .None => match (try std.text.strip_prefix(line, "100755 blob ")).ok() {
+            .Some(rest) => rest,
+            .None => return .Ok(.NonRegular),
+        },
+    }
+    let .Some(pair) = (try std.text.split_once(after_mode, "\t")).ok() else {
+        return .Err("git ls-tree parse error for ${path}: missing tab separator")
+    }
+    let blob_oid: str = pair.before
+    if pair.after != path { return .Ok(.NonRegular) }
+    if blob_oid.len() == 0u64 || blob_oid.starts_with("-") {
+        return .Err("git ls-tree parse error for ${path}: invalid blob oid")
+    }
+    let spec: str = "${oid}:${path}"
+    let blob: CiBytesRun = ci_git_exec_bytes_bounded(
+        ["cat-file", "blob", blob_oid],
+        root,
+        env_opt,
+        max_bytes,
+    )
+    if !blob.spawned {
+        let detail: str = ci_first_output(blob.stderr, "")
+        return .Err("git cat-file blob ${spec} failed: ${detail}")
+    }
+    match max_bytes {
+        .Some(limit) => {
+            if blob.truncated || blob.stdout.len() > limit {
+                return .Err("git cat-file blob ${spec}: exceeds ${limit} bytes")
+            }
+        },
+        .None => {
+            if blob.truncated {
+                return .Err("git cat-file blob ${spec} failed: output truncated or timed out")
+            }
+        },
+    }
+    if blob.code != 0u64 {
+        let detail: str = ci_first_output(blob.stderr, "")
+        return .Err("git cat-file blob ${spec} failed: ${detail}")
+    }
+    .Ok(.Bytes(blob.stdout))
+}
+
+/// Creates a fresh private scratch directory under `std.sys.temp_dir()` and returns its canonical
+/// absolute path resolved via `std.sys.Fs.resolve`.
+pub fn ci_make_temp_dir(prefix: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let tmp: str = std.sys.temp_dir()
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
+    for n in 0u64..64u64 {
+        let dir: str = std.path.join_in(flavor, tmp, "${prefix}-${pid}-${nonce}-${n}")
+        let made: bool = try {
+            std.sys.Fs.create_dir_mode(dir, 448u32)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.Exists { false } else { return .Err("cannot create temp dir ${dir}: ${kind}") }
+            },
+        }
+        if made {
+            let canon: str = try { std.sys.Fs.resolve(dir)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    try {
+                        std.sys.Fs.remove_tree(dir)?
+                    } catch {
+                        std.sys.IoError { kind: rk, .. } => {
+                            return .Err("cannot resolve temp dir ${dir}: ${kind} (cleanup failed: ${rk})")
+                        },
+                    }
+                    return .Err("cannot resolve temp dir ${dir}: ${kind}")
+                },
+            }
+            return .Ok(canon)
+        }
+    }
+    .Err("cannot create temp dir under ${tmp}")
+}
+
+/// Removes a temporary directory tree, logging unexpected `std.sys.IoError` cleanup failures.
+pub fn ci_remove_tree_quiet(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != std.sys.IoKind.NotFound {
+                std.sys.Stdio.eprintln("blood-dev ci: warning: could not remove temp dir ${path}: ${kind}")
+            }
+        },
+    }
+}
+
+/// Writes UTF-8 `text` to `path` with owner-only executable permissions (`0o700`).
+pub fn ci_write_executable(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, 448u32)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot create executable ${path}: ${kind}"),
+    }
+    let raw: [u8] = text
+    let wrote: Result<(), str> = try {
+        std.sys.Fs.write_all(fd, raw)?
+        std.sys.set_file_mode(fd, 448u32)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("cannot write executable ${path}: ${kind}"),
+    }
+    let closed: Result<(), str> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("cannot close ${path}: ${kind}"),
+    }
+    match wrote {
+        .Err(e) => .Err(e),
+        .Ok(_) => closed,
+    }
+}
+
+/// Resolves an existing `path` to its canonical absolute path via `std.sys.Fs.resolve`.
+pub fn ci_resolve_canonical(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if path.len == 0u64 { return .Err("path is empty") }
+    try {
+        let canon: str = std.sys.Fs.resolve(path)?
+        let _ = std.sys.Fs.stat(canon)?
+        .Ok(canon)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("cannot resolve path '${path}': ${kind}"),
+    }
+}
+
+/// Resolves `path` to an absolute normalized path using `std.sys.Fs.resolve` when it exists,
+/// falling back to normalizing against the canonical current directory for not-yet-created paths.
+pub fn ci_resolve_abs(path: str) -> str needs { std.sys.Fs } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if std.path.is_abs_in(flavor, path) {
+        return try { std.sys.Fs.resolve(path)? } catch {
+            std.sys.IoError { .. } => std.path.normalize_in(flavor, path),
+        }
+    }
+    let cwd: str = std.sys.Fs.resolve(".") ?? "."
+    let joined: str = std.path.normalize_in(flavor, std.path.join_in(flavor, cwd, path))
+    try { std.sys.Fs.resolve(joined)? } catch {
+        std.sys.IoError { .. } => joined,
+    }
+}
+
+/// Resolves an executable path or bare `PATH` name to its canonical absolute path via `std.sys.Fs.resolve`.
+pub fn ci_resolve_tool_bin(raw: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    if raw.len == 0u64 { return .Err("executable path is empty") }
+    let has_sep: bool = raw.contains("/") || (std.os.windows() && raw.contains("\\"))
+    let located: str = if has_sep {
+        raw.clone()
+    } else {
+        let mode: std.sys.WhichMode = if std.os.windows() {
+            std.sys.WhichMode.BinaryOnly
+        } else {
+            std.sys.WhichMode.AllowScripts
+        }
+        match std.sys.which(raw, mode) {
+            .Some(p) => p,
+            .None => return .Err("cannot find '${raw}' on PATH"),
+        }
+    }
+    ci_resolve_canonical(located)
+}
+
+/// If `tok` equals `flag=VALUE`, returns `Some(VALUE)`.
+pub fn ci_split_flag_eq(tok: str, flag: str) -> Option<str> {
+    let prefix: str = "${flag}="
+    if tok.starts_with(prefix) { .Some(tok[prefix.len..tok.len].clone()) } else { .None }
+}
+
+/// Parses an unsigned base-10 integer containing only ASCII digits.
+pub fn ci_parse_u64(raw: str) -> Result<u64, str> {
+    if raw.len == 0u64 { return .Err("expected a non-negative integer, got ''") }
+    for i in 0u64..raw.len {
+        let b: u8 = raw.byte(i)
+        if b < '0' || b > '9' { return .Err("invalid integer: '${raw}'") }
+    }
+    try { .Ok(std.num.parse_u64(raw)?) } catch {
+        std.Malformed { .. } => .Err("invalid integer: '${raw}'"),
+        std.Overflow { .. } => .Err("integer overflow: '${raw}'"),
+    }
+}
+
+/// Whether `b` is a lowercase ASCII hexadecimal digit (`0-9`, `a-f`).
+pub fn ci_is_hex_lower(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+/// Whether `s` consists of exactly `want_len` lowercase ASCII hexadecimal digits.
+pub fn ci_is_lower_hex_len(s: str, want_len: u64) -> bool {
+    if s.len != want_len { return false }
+    for i in 0u64..want_len {
+        if !ci_is_hex_lower(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// Whether `s` is a valid 40-character lowercase hexadecimal Git commit OID.
+pub fn ci_is_commit_oid(s: str) -> bool {
+    ci_is_lower_hex_len(s, 40u64)
+}
+
+/// Rejects empty, option-like (leading `-`), whitespace, and control-byte Git revision strings
+/// before passing them to `git rev-parse`.
+pub fn ci_validate_git_ref(raw_ref: str) -> Result<(), str> {
+    if raw_ref.len == 0u64 { return .Err("git revision is empty") }
+    if raw_ref.byte(0u64) == '-' { return .Err("git revision must not start with '-': '${raw_ref}'") }
+    for i in 0u64..raw_ref.len {
+        let b: u8 = raw_ref.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return .Err("git revision contains invalid whitespace or control character")
+        }
+    }
+    .Ok(())
+}
+
+/// Resolves `raw_ref` inside `root` (with optional `env_opt`) via
+/// `git --no-replace-objects rev-parse --verify --end-of-options <ref>^{commit}` and validates the 40-hex lowercase OID.
+pub fn ci_resolve_commit_oid_env(root: str, raw_ref: str, env_opt: Option<[str]>) -> Result<str, str> needs { std.sys.Process } {
+    if ci_validate_git_ref(raw_ref) is .Err(e) { return .Err(e) }
+    let spec: str = "${raw_ref}^{commit}"
+    let run: CiRun = ci_git_exec(["rev-parse", "--verify", "--end-of-options", spec], root, env_opt)
+    if !run.spawned || run.code != 0u64 {
+        return .Err("cannot resolve commit '${raw_ref}': ${ci_first_output(run.stderr, run.stdout)}")
+    }
+    let oid: str = std.text.trim(run.stdout)
+    if !ci_is_commit_oid(oid) {
+        return .Err("git rev-parse did not return a 40-hex commit OID for '${raw_ref}': '${oid}'")
+    }
+    .Ok(oid)
+}
+
+/// Resolves `raw_ref` inside `root` to an immutable 40-hex lowercase Git commit OID.
+pub fn ci_resolve_commit_oid(root: str, raw_ref: str) -> Result<str, str> needs { std.sys.Process } {
+    ci_resolve_commit_oid_env(root, raw_ref, .None)
+}
+
+/// Whether `text` ends with `suffix`, comparing ASCII letters case-insensitively.
+pub fn ci_ends_with_ascii_ci(text: str, suffix: str) -> bool {
+    if suffix.len > text.len { return false }
+    let off: u64 = text.len - suffix.len
+    for i in 0u64..suffix.len {
+        if std.text.ascii_lower(text.byte(off + i)) != std.text.ascii_lower(suffix.byte(i)) { return false }
+    }
+    true
+}
+
+/// Strips trailing `/` bytes from `s`.
+pub fn ci_trim_trailing_slashes(s: str) -> str {
+    let n: u64 = s.len
+    while n > 0u64 && s.byte(n - 1u64) == '/' { n -= 1u64 }
+    s[0u64..n].clone()
+}
+
+/// Returns the final `/`-delimited path component of `path`.
+pub fn ci_basename(path: str) -> str {
+    let n: u64 = path.len
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == '/' { return path[i + 1u64..n].clone() }
+    }
+    path.clone()
+}
+
+/// Decodes `raw[from..to]` as UTF-8, returning `.Err(label)` on malformed bytes.
+priv fn ci_decode_utf8_span(raw: [u8], from: u64, to: u64, label: str) -> Result<str, str> {
+    let chunk: Vec<u8> = Vec.with_capacity(to - from)
+    for k in from..to { chunk.push(raw[k]) }
+    try { .Ok(std.text.from_utf8(chunk)?) } catch {
+        std.Malformed { .. } => .Err(label.clone()),
+    }
+}
+
+/// Splits raw NUL-delimited bytes into non-empty UTF-8 entries. Non-empty input must end with
+/// `0u8`; empty entries and non-UTF-8 sequences are rejected.
+pub fn ci_split_nul_strings(raw: [u8]) -> Result<Vec<str>, str> {
+    if raw.len == 0u64 { return .Ok([]) }
+    if raw[raw.len - 1u64] != 0u8 {
+        return .Err("NUL-delimited output missing trailing NUL")
+    }
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw[i] == 0u8 {
+            if i == start {
+                return .Err("empty entry in NUL-delimited output")
+            }
+            match ci_decode_utf8_span(raw, start, i, "non-UTF-8 path in NUL-delimited output") {
+                .Ok(s) => out.push(s),
+                .Err(e) => return .Err(e),
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn ci_is_valid_diff_status(raw: [u8], from: u64, to: u64) -> bool {
+    if to <= from { return false }
+    let tag: u8 = raw[from]
+    if tag == 'A' || tag == 'D' || tag == 'M' || tag == 'T' || tag == 'U' {
+        return to - from == 1u64
+    }
+    if tag == 'C' || tag == 'R' {
+        let k: u64 = from + 1u64
+        while k < to {
+            let b: u8 = raw[k]
+            if b < '0' || b > '9' { return false }
+            k += 1u64
+        }
+        return true
+    }
+    false
+}
+
+/// Strict parser for NUL-delimited `git diff --name-status -z --no-renames` output returning
+/// `(status, path)` pairs. Requires a trailing NUL on non-empty input, rejects odd field counts,
+/// empty status or path fields, non-UTF-8 bytes, and status letters outside `A/D/M/T/U/C/R`.
+pub fn ci_parse_nul_diff(raw: [u8]) -> Result<Vec<(str, str)>, str> {
+    if raw.len == 0u64 { return .Ok([]) }
+    if raw[raw.len - 1u64] != 0u8 {
+        return .Err("NUL-delimited git diff missing trailing NUL")
+    }
+    let end: u64 = raw.len - 1u64
+    if end == 0u64 { return .Err("empty status or path in NUL-delimited git diff") }
+    let tokens: Vec<(u64, u64)> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < end {
+        if raw[i] == 0u8 {
+            tokens.push((start, i))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    tokens.push((start, end))
+    if (tokens.len() & 1u64) != 0u64 {
+        return .Err("odd field count in NUL-delimited git diff")
+    }
+    let out: Vec<(str, str)> = Vec.with_capacity(tokens.len() / 2u64)
+    let idx: u64 = 0u64
+    while idx < tokens.len() {
+        let st_span: (u64, u64) = tokens[idx]
+        let p_span: (u64, u64) = tokens[idx + 1u64]
+        if st_span.1 <= st_span.0 || p_span.1 <= p_span.0 {
+            return .Err("empty status or path in NUL-delimited git diff")
+        }
+        if !ci_is_valid_diff_status(raw, st_span.0, st_span.1) {
+            return .Err("unknown status letter in NUL-delimited git diff")
+        }
+        let st: str = match ci_decode_utf8_span(raw, st_span.0, st_span.1, "non-UTF-8 status in git diff") {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        let pt: str = match ci_decode_utf8_span(raw, p_span.0, p_span.1, "non-UTF-8 path in git diff") {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        out.push((st, pt))
+        idx += 2u64
+    }
+    .Ok(out)
+}
+
+/// Sorts `items` bytewise and removes adjacent duplicates in place.
+pub fn ci_sort_dedup(mut items: Vec<str>) {
+    items.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    let prev: Option<str> = .None
+    for s in items {
+        let dup: bool = match prev {
+            .Some(p) => p == s,
+            .None => false,
+        }
+        if !dup {
+            out.push(s.clone())
+            prev = .Some(s.clone())
+        }
+    }
+    items = out
+}
+
+/// Whether `haystack` contains an element equal to `needle`.
+pub fn ci_vec_contains(haystack: [str], needle: str) -> bool {
+    for s in haystack {
+        if s == needle { return true }
+    }
+    false
+}
+
+/// Returns the trimmed stderr if non-empty, otherwise trimmed stdout.
+pub fn ci_first_output(stderr: str, stdout: str) -> str {
+    let e: str = std.text.trim(stderr)
+    if e.len > 0u64 { return e }
+    std.text.trim(stdout)
+}
+
+/// Writes `text` to stdout, returning `0` on success (or broken pipe) and `2` on I/O error.
+pub fn ci_write_out(text: str) -> u8 needs { std.sys.Stdio } {
+    sig_write_out(text) ?? 0u8
+}
+
+/// Non-config entries from `git rev-parse --local-env-vars`. `GIT_CONFIG*` is left out so
+/// callers like `ratchet-diff` that accept `git -c` settings can reference only repo-local overrides.
+priv const GIT_REPO_ENV_VARS: [str; 12] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_GRAFT_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+]
+
+/// Returns a hermetic Git child environment: strips [[GIT_REPO_ENV_VARS]] plus
+/// `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, and `GIT_CONFIG_SYSTEM`, disables system/global
+/// Git config (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL` -> null device), disables prompts
+/// (`GIT_TERMINAL_PROMPT=0`), and sets `GIT_NO_LAZY_FETCH=1` and `GIT_NO_REPLACE_OBJECTS=1`.
+priv fn ci_git_isolated_env_from(base: [str]) -> Vec<str> {
+    let unsets: Vec<str> = Vec.with_capacity(GIT_REPO_ENV_VARS.len() + 3u64)
+    for name in GIT_REPO_ENV_VARS { unsets.push(name.clone()) }
+    unsets.push("GIT_CONFIG_PARAMETERS")
+    unsets.push("GIT_CONFIG_COUNT")
+    unsets.push("GIT_CONFIG_SYSTEM")
+    let null_dev: str = if std.os.windows() { "NUL" } else { "/dev/null" }
+    merge_env_overrides(
+        base,
+        unsets.view_of(),
+        ["GIT_NO_LAZY_FETCH", "GIT_NO_REPLACE_OBJECTS", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_TERMINAL_PROMPT"],
+        ["1", "1", "1", null_dev, "0"],
+        host_env_case(),
+    )
+}
+
+/// Returns [[ci_git_isolated_env_from]] applied to the current process's inherited environment.
+priv fn ci_git_isolated_env() -> Vec<str> needs { std.sys.ProcSys } {
+    let base: Vec<str> = std.sys.inherited_env()
+    ci_git_isolated_env_from(base.view_of())
+}
+
+/// Required string field on a JSON object node, formatted with `label` on error.
+priv fn ci_json_req_str(obj: std.json.DocNode, key: str, label: str) -> Result<str, str> {
+    let .Some(node) = obj.get(key) else {
+        return .Err("${label}: missing '${key}'")
+    }
+    match node.as_str() {
+        .Some(s) => .Ok(s),
+        .None => .Err("${label}: '${key}' must be a string"),
+    }
+}
+
+/// Optional (missing or `null` -> `""`) string field on a JSON object node.
+priv fn ci_json_opt_str(obj: std.json.DocNode, key: str, label: str) -> Result<str, str> {
+    let .Some(node) = obj.get(key) else { return .Ok("") }
+    if node.is_null() { return .Ok("") }
+    match node.as_str() {
+        .Some(s) => .Ok(s),
+        .None => .Err("${label}: '${key}' must be a string or null"),
+    }
+}
+
+/// Dispatches `bdev ci <subcommand> [args...]`.
+pub fn run_ci(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
+    if args.len == 0u64 || args[0u64] == "-h" || args[0u64] == "--help" {
+        return ci_write_out(CI_USAGE)
+    }
+    let sub: str = args[0u64]
+    let rest: [str] = args[1u64..args.len]
+    if sub == "pkg-tests" { return run_ci_pkg_tests(rest) }
+    if sub == "clean-room" { return run_ci_clean_room(rest) }
+    if sub == "api-diff" { return run_ci_api_diff(rest) }
+    if sub == "ratchet-diff" { return run_ci_ratchet_diff(rest) }
+    std.sys.Stdio.eprintln("blood-dev ci: unknown subcommand '${sub}'")
+    std.sys.Stdio.eprintln(CI_USAGE)
+    2u8
+}

@@ -1,0 +1,327 @@
+/// Paired, alternating A/B benchmarking: a closure-free cursor that schedules warmup and timed
+/// pairs in alternating base-first / candidate-first order, checkpoints every timed pair as one
+/// JSONL line, resumes an interrupted run from that log, and summarizes the pairs through
+/// `std.perf.BenchStats`, `std.perf.ratio_ci_95` and the paired `std.perf.stats` verdict.
+///
+/// ```blood
+/// let run: std.perf.PairedRun = std.perf.PairedRun.open(cfg)?
+/// while run.next() is .Some(slot) {
+///     // time both sides in `slot.order`
+///     let _ = run.record(base_ns, cand_ns)?
+/// }
+/// let report: std.perf.PairedReport = run.report(std.perf.stats.VerdictConfig.default())
+/// ```
+namespace std.perf;
+
+/// Which side runs first inside one pair. Even pairs run the base first and odd pairs the
+/// candidate first, so cache warmth, turbo budget and thermal drift favour neither side.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub enum std.perf.PairOrder {
+    BaseFirst
+    CandFirst
+}
+
+/// The order pair `pair_idx` runs in: the one schedule warmup and timed pairs share.
+pub fn std.perf.PairOrder.of(pair_idx: u64) -> std.perf.PairOrder {
+    if (pair_idx & 1) == 0 { std.perf.PairOrder.BaseFirst } else { std.perf.PairOrder.CandFirst }
+}
+
+/// Whether a pair only warms the host (its durations are discarded) or is measured.
+@derive(std.Eq, std.Show, Copy)
+pub enum std.perf.PairPhase {
+    Warmup
+    Timed
+}
+
+/// The pair [[std.perf.PairedRun.next]] asks the caller to run: time both sides in `order`, then
+/// hand both durations to [[std.perf.PairedRun.record]].
+@derive(std.Eq, std.Show, Copy)
+pub struct std.perf.PairSlot {
+    pub phase: std.perf.PairPhase
+    pub pair_idx: u64
+    pub order: std.perf.PairOrder
+}
+
+/// Setup for one paired run.
+@derive(std.Eq, std.Show)
+pub struct std.perf.PairedConfig {
+    /// Timed pairs to collect.
+    pub pairs: u64 = 20
+    /// Untimed pairs run before the timed ones, again after every resume, in the same
+    /// alternating order.
+    pub warmup_pairs: u64 = 2
+    /// JSONL log holding one [[std.perf.PairedSample]] per line, appended as each timed pair
+    /// lands. A run opened on an existing log resumes with the pairs it does not hold yet.
+    pub checkpoint: Option<str> = .None
+}
+
+/// One timed pair: base and candidate elapsed nanoseconds measured back to back in `order`.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct std.perf.PairedSample {
+    pub pair_idx: u64
+    pub order: std.perf.PairOrder
+    pub base_ns: u64
+    pub cand_ns: u64
+}
+
+/// `s` as one JSONL line, newline included.
+pub fn std.perf.PairedSample.to_jsonl(s: std.perf.PairedSample) -> str {
+    let line: str = std.json.encode<std.perf.PairedSample>(s)
+    line.push("\n")
+    line
+}
+
+/// The checkpoint log holding exactly `samples`, one line each.
+pub fn std.perf.paired_encode_log(samples: [std.perf.PairedSample]) -> str {
+    let out: str = ""
+    for s in samples { out.push(s.to_jsonl()) }
+    out
+}
+
+/// Decodes a checkpoint log for a run of `pairs` timed pairs, answering its samples and whether
+/// a torn last line was dropped. A last line without its newline is a write an interrupted run
+/// never finished, so it is dropped rather than trusted. Every complete line must decode, name a
+/// pair below `pairs` in that pair's scheduled order, and name it once; otherwise this fails
+/// `Malformed` at that line's first byte. A line may end in `\r\n` as well as `\n`.
+pub fn std.perf.paired_decode_log(text: str, pairs: u64) -> (Vec<std.perf.PairedSample>, bool) fails { std.Malformed } {
+    let out: Vec<std.perf.PairedSample> = []
+    let seen: Set<u64> = Set.new()
+    let at: u64 = 0
+    while at < text.len {
+        let nl: u64 = std.text.find_byte_in(text, at, text.len, '\n')
+        if nl == text.len { return (out, true) }
+        let end: u64 = if nl > at && text.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let line: str = text[at..end]
+        if line.trim().len > 0 {
+            let s: std.perf.PairedSample = try {
+                std.json.decode<std.perf.PairedSample>(line)?
+            } catch {
+                std.json.Bad { .. } => fail std.Malformed { at }
+            }
+            if s.pair_idx >= pairs || s.order != std.perf.PairOrder.of(s.pair_idx) || !seen.insert(s.pair_idx) {
+                fail std.Malformed { at }
+            }
+            out.push(s)
+        }
+        at = nl + 1
+    }
+    (out, false)
+}
+
+/// A paired run in progress. `next` names the pair to run and `record` takes its durations,
+/// so the caller owns how each side is launched and timed.
+pub struct std.perf.PairedRun {
+    priv cfg: std.perf.PairedConfig
+    priv samples: Vec<std.perf.PairedSample>
+    /// Which timed pairs hold a sample (sparse, so large `cfg.pairs` does not allocate up front).
+    priv done: Set<u64>
+    priv warmed: u64
+    /// The first timed pair without a sample (`cfg.pairs` once the run is complete).
+    priv cursor: u64
+}
+
+priv fn paired_skip_done(mut run: std.perf.PairedRun) {
+    while run.cursor < run.cfg.pairs && run.done.contains(run.cursor) { run.cursor += 1 }
+}
+
+/// Opens a run. With a checkpoint that already exists, its samples are loaded and the run
+/// resumes with the first pair the log lacks; a torn last line is dropped from the file too, so
+/// the next append starts on a fresh line.
+pub fn std.perf.PairedRun.open(move cfg: std.perf.PairedConfig) -> std.perf.PairedRun needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let samples: Vec<std.perf.PairedSample> = []
+    if cfg.checkpoint is .Some(path) {
+        if std.sys.Fs.exists(path)? {
+            let text: str = std.sys.Fs.read_text(path)?
+            let (got, torn): (Vec<std.perf.PairedSample>, bool) = std.perf.paired_decode_log(text, cfg.pairs)?
+            if torn {
+                std.sys.Fs.write(path, std.bytes.of_str(std.perf.paired_encode_log(got.view_of())))?
+            }
+            samples = got
+        }
+    }
+    let done: Set<u64> = Set.new()
+    for s in samples { let _ = done.insert(s.pair_idx) }
+    let run: std.perf.PairedRun = std.perf.PairedRun { cfg, samples, done, warmed: 0, cursor: 0 }
+    paired_skip_done(mut run)
+    run
+}
+
+/// The pair to run next, or `None` once every timed pair holds a sample. Warmups come first and
+/// only while a timed pair is still missing.
+pub fn std.perf.PairedRun.next(run: std.perf.PairedRun) -> Option<std.perf.PairSlot> {
+    if run.cursor >= run.cfg.pairs { return .None }
+    if run.warmed < run.cfg.warmup_pairs {
+        return .Some(std.perf.PairSlot {
+            phase: std.perf.PairPhase.Warmup,
+            pair_idx: run.warmed,
+            order: std.perf.PairOrder.of(run.warmed),
+        })
+    }
+    .Some(std.perf.PairSlot {
+        phase: std.perf.PairPhase.Timed,
+        pair_idx: run.cursor,
+        order: std.perf.PairOrder.of(run.cursor),
+    })
+}
+
+/// Records the durations of the pair `next` answered. A warmup's durations are discarded. A
+/// timed pair is appended to the checkpoint before the cursor moves, so an interrupted run
+/// neither loses nor repeats a pair; if writing or closing fails, the checkpoint is truncated back
+/// to its prior length on a best-effort basis and the run stays on the same pair. Answers the timed
+/// sample, or `None` for a warmup or a run that is already complete.
+pub fn std.perf.PairedRun.record(mut run: std.perf.PairedRun, base_ns: u64, cand_ns: u64) -> Option<std.perf.PairedSample> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(slot) = run.next() else { return .None }
+    if slot.phase is std.perf.PairPhase.Warmup {
+        run.warmed += 1
+        return .None
+    }
+    let s: std.perf.PairedSample = std.perf.PairedSample { pair_idx: slot.pair_idx, order: slot.order, base_ns, cand_ns }
+    if run.cfg.checkpoint is .Some(path) { paired_append(path, s)? }
+    run.samples.push(s)
+    let _ = run.done.insert(s.pair_idx)
+    paired_skip_done(mut run)
+    .Some(s)
+}
+
+/// Truncate an open checkpoint descriptor back to `prior` bytes without masking the primary error.
+priv fn paired_truncate_quiet(fd: std.os.Fd, prior: u64) needs { std.sys.Fs } {
+    let res: Result<(), std.sys.IoError> = try std.sys.Fs.truncate(fd, prior)
+    if res is .Err { () }
+}
+
+/// Reopen `path` without creating it and truncate back to `prior` if it grew before a failed close.
+priv fn paired_rollback_path_inner(path: str, prior: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+    defer std.sys.close_quiet(move fd)
+    let cur: u64 = std.sys.Fs.size(fd)?
+    if cur > prior { std.sys.Fs.truncate(fd, prior)? }
+}
+
+priv fn paired_append(path: str, s: std.perf.PairedSample) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let line: Vec<u8> = std.bytes.of_str(s.to_jsonl())
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    let prior_res: Result<u64, std.sys.IoError> = try std.sys.Fs.size(fd)
+    let prior: u64 = match prior_res {
+        .Ok(n) => n,
+        .Err(e) => {
+            std.sys.close_quiet(move fd)
+            fail e
+        },
+    }
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, line.view_of())?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if failed is .Some(e) {
+        paired_truncate_quiet(fd, prior)
+        std.sys.close_quiet(move fd)
+        fail e
+    }
+    let closed: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
+    if closed is .Err(e) {
+        let rolled: Result<(), std.sys.IoError> = try paired_rollback_path_inner(path, prior)
+        if rolled is .Err { () }
+        fail e
+    }
+}
+
+/// The timed samples collected so far, loaded ones included, in the order they were recorded.
+pub fn std.perf.PairedRun.samples(run: std.perf.PairedRun) -> Vec<std.perf.PairedSample> {
+    run.samples.clone()
+}
+
+/// The summary of every timed sample collected so far.
+pub fn std.perf.PairedRun.report(run: std.perf.PairedRun, verdict: std.perf.stats.VerdictConfig) -> std.perf.PairedReport {
+    std.perf.PairedReport.from_samples(run.samples.view_of(), verdict)
+}
+
+/// Summary of a paired run. `median_delta_ns` and `p95_delta_ns` are candidate minus base, so a
+/// negative delta means the candidate is faster. Two ratios answer in opposite orientations, as
+/// their sources do: `ratio_ci` is the Hodges-Lehmann `cand / base` time ratio (`< 1.0` means
+/// the candidate is faster), and `verdict` is the paired bootstrap's `base / cand` speedup
+/// (`> 1.0` means the candidate is faster).
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct std.perf.PairedReport {
+    pub pairs: u64
+    /// Pairs where the candidate took strictly less time than the base.
+    pub cand_faster_pairs: u64
+    pub base: std.perf.BenchStats
+    pub cand: std.perf.BenchStats
+    pub median_delta_ns: f64
+    pub p95_delta_ns: f64
+    pub ratio_ci: Option<std.perf.RatioCi>
+    pub verdict: std.perf.stats.PerfVerdict
+}
+
+/// Summarizes `samples`; their order does not change the answer.
+pub fn std.perf.PairedReport.from_samples(samples: [std.perf.PairedSample], verdict: std.perf.stats.VerdictConfig) -> std.perf.PairedReport {
+    let sorted: Vec<std.perf.PairedSample> = [s for s in samples]
+    sorted.sort_by(|a: std.perf.PairedSample, b: std.perf.PairedSample| -> Ordering {
+        if a.pair_idx < b.pair_idx { Ordering.Less } else if a.pair_idx > b.pair_idx { Ordering.Greater } else { Ordering.Equal }
+    })
+    let base_ns: Vec<u64> = [s.base_ns for s in sorted]
+    let cand_ns: Vec<u64> = [s.cand_ns for s in sorted]
+    let none: Vec<u64> = []
+    let base: std.perf.BenchStats = std.perf.BenchStats.from_batches(base_ns.view_of(), none.view_of(), 1)
+    let cand: std.perf.BenchStats = std.perf.BenchStats.from_batches(cand_ns.view_of(), none.view_of(), 1)
+    let wins: u64 = 0
+    for s in sorted {
+        if s.cand_ns < s.base_ns { wins += 1 }
+    }
+    std.perf.PairedReport {
+        pairs: sorted.len(),
+        cand_faster_pairs: wins,
+        base,
+        cand,
+        median_delta_ns: cand.median_ns_per_iter - base.median_ns_per_iter,
+        p95_delta_ns: cand.p95_ns_per_iter - base.p95_ns_per_iter,
+        ratio_ci: std.perf.ratio_ci_95(cand_ns.view_of(), 1, base_ns.view_of(), 1, 1.0),
+        verdict: std.perf.stats.analyze_ns(cand_ns.view_of(), base_ns.view_of(), verdict),
+    }
+}
+
+/// `r` as canonical JSON.
+pub fn std.perf.PairedReport.to_json(r: std.perf.PairedReport) -> str {
+    std.json.encode<std.perf.PairedReport>(r)
+}
+
+/// `r` as a plain-text table: base, candidate and delta rows of median and p95 nanoseconds, then
+/// the win count, the time-ratio interval and the verdict.
+pub fn std.perf.PairedReport.to_table(r: std.perf.PairedReport) -> str {
+    let out: str = ""
+    paired_cells(mut out, "", "median_ns", "p95_ns")
+    paired_row(mut out, "base", r.base.median_ns_per_iter, r.base.p95_ns_per_iter)
+    paired_row(mut out, "candidate", r.cand.median_ns_per_iter, r.cand.p95_ns_per_iter)
+    paired_row(mut out, "delta", r.median_delta_ns, r.p95_delta_ns)
+    out.push("candidate faster in ${r.cand_faster_pairs} of ${r.pairs} pairs\n")
+    match r.ratio_ci {
+        .Some(ci) => out.push("time cand/base ${paired_f3(ci.median)} [${paired_f3(ci.ci_lo)}, ${paired_f3(ci.ci_hi)}] (95% Hodges-Lehmann)\n"),
+        .None => out.push("time cand/base n/a\n"),
+    }
+    let (lo, hi): (f64, f64) = r.verdict.ci()
+    let label: str = match r.verdict {
+        std.perf.stats.PerfVerdict.Faster { .. } => "faster",
+        std.perf.stats.PerfVerdict.Slower { .. } => "slower",
+        std.perf.stats.PerfVerdict.Inconclusive { reason, .. } => "inconclusive (${std.text.show(reason)})",
+    }
+    out.push("speedup base/cand ${paired_f3(r.verdict.ratio())} [${paired_f3(lo)}, ${paired_f3(hi)}]: ${label}\n")
+    out
+}
+
+priv fn paired_f3(x: f64) -> str {
+    std.text.fmt_f64_fixed(x, 3)
+}
+
+priv fn paired_row(mut out: str, label: str, median: f64, p95: f64) {
+    paired_cells(mut out, label, std.text.fmt_f64_fixed(median, 1), std.text.fmt_f64_fixed(p95, 1))
+}
+
+priv fn paired_cells(mut out: str, label: str, median: str, p95: str) {
+    let space: std.text.Char = std.text.Char(32)
+    std.text.push_pad_start(mut out, label, 10, space)
+    std.text.push_pad_start(mut out, median, 15, space)
+    std.text.push_pad_start(mut out, p95, 14, space)
+    out.push("\n")
+}

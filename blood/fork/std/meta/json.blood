@@ -1,0 +1,978 @@
+
+/// `std.Json` deriver (`to_json`, `from_json`, `from_json_at` and `absent`, keyed by field names).
+/// An absent key takes the field's own declaration: a scalar literal inline, any other declared
+/// initializer by leaving the member out of the built struct, an `omit_empty`/`Option` member
+/// its absent value, and a member with none of these is refused. A `raw` member is one `str`
+/// holding a whole JSON value, written unquoted and read back as its exact source text.
+namespace std;
+
+priv struct JsonCx {
+    pub trait_def: std.meta.Def,
+    pub enc: std.meta.FnSig,
+    pub dec_name: str,
+    pub dec_at_name: str,
+    pub opt: std.meta.Def,
+    pub absent: std.meta.FnSig,
+    pub bad: std.meta.Def,
+    pub token: std.meta.Def,
+    /// `std.json.lex`, the trait's declared helper: the token at a value's position, for the
+    /// error a refined field's broken rule fails with.
+    pub lex: std.meta.Def,
+    /// `std.json.skip_ws`, the trait's declared helper: where the value at a saved position
+    /// actually starts, past the post-colon whitespace, so that error's `at` points at the
+    /// value and not at the whitespace before it.
+    pub skip: std.meta.Def,
+    /// `std.json.skip_value_at`, the trait's declared strict value skipper.
+    pub skip_val: std.meta.Def,
+    /// `std.json.check_depth_at`, the trait's single-pass SWAR nesting guard.
+    pub check_depth: std.meta.Def,
+    pub depth_expected: str,
+    pub token_ty: std.meta.Ty,
+    pub str_ty: std.meta.Ty,
+    pub bool_ty: std.meta.Ty,
+    pub u64_ty: std.meta.Ty,
+    pub name: str,
+}
+
+/// A participating field saves its value's position in `j_p<i>`, where `i` is its
+/// declaration index. A field that writes nothing has no slot.
+priv struct JsonSlot {
+    priv field: std.meta.Field,
+    priv policy: JsonFieldPolicy,
+    priv slot: std.Option<u64>,
+}
+
+/// One node of a record's planning tree: a field holding its own value (`Leaf`, whose
+/// `slot_idx` indexes `JsonPlan.slots`), or a `flatten` field whose struct's members are
+/// written into the enclosing object (`Flat`).
+priv enum JsonPlanNode {
+    Leaf {
+        field_name: str,
+        slot_idx: u64,
+    },
+    Flat {
+        field_name: str,
+        struct_def: std.meta.Def,
+        /// The field's written type, so a struct built through it can be held in a local whose
+        /// type is exact even when the flattened struct is a generic instance.
+        ty: std.meta.Ty,
+        children: std.Vec<JsonPlanNode>,
+    },
+}
+
+/// A struct's or variant's members as its text spells them: `nodes` is the flatten tree in
+/// declaration order, `slots` lists every member once in the same depth-first order (a
+/// `flatten` field holds no slot of its own), and `has_flatten` says the text may hold a key
+/// a nested struct declares, so the reader uses the two-pass scanner.
+priv struct JsonPlan {
+    priv nodes: std.Vec<JsonPlanNode>,
+    priv slots: std.Vec<JsonSlot>,
+    priv has_flatten: bool,
+}
+
+/// The error contract is ordered: the fourth field names the token enum the reader matches.
+priv fn json_token(s: std.meta.Schema, bad: std.meta.Def) -> std.meta.Def fails { std.meta.Refused } {
+    let why: str = "expected the error to be `struct { at: u64, field: Option<str>, expected: str, found: std.json.Token }`"
+    let .Struct { fields, .. } = std.meta.def_info(s, bad).shape else {
+        fail std.meta.Refused { field: "", reason: why }
+    }
+    if fields.len() != 4 {
+        fail std.meta.Refused { field: "", reason: why }
+    }
+    let at = fields[0]
+    let field = fields[1]
+    let expected = fields[2]
+    let found = fields[3]
+    let field_is_opt_str: bool = match std.meta.instance_item(s, field.ty, "std.Option") {
+        std.Option.Some { value: inner } => std.meta.is_str(s, inner),
+        std.Option.None => false,
+    }
+    if at.name != "at" || !std.meta.is_u64(s, at.ty)
+        || field.name != "field" || !field_is_opt_str
+        || expected.name != "expected" || !std.meta.is_str(s, expected.ty)
+        || found.name != "found" {
+        fail std.meta.Refused { field: "", reason: why }
+    }
+    let .Named { def: token, args } = std.meta.ty_node(s, found.ty) else {
+        fail std.meta.Refused { field: "", reason: why }
+    }
+    let .Enum { variants, .. } = std.meta.def_info(s, token).shape else {
+        fail std.meta.Refused { field: "", reason: why }
+    }
+    if args.len() != 0 || !std.meta.has_unit_variants(variants, [
+        "Open", "Close", "OpenList", "CloseList", "Comma", "Colon", "Str",
+        "Number", "True", "False", "Null", "Missing", "End", "Other",
+    ]) {
+        fail std.meta.Refused { field: "", reason: why }
+    }
+    token
+}
+
+/// Whether `f` is `fn _(x: Self, mut out: [u8], mut at: u64)`, the shape of a JSON writer.
+priv fn is_put_fn(s: std.meta.Schema, f: std.meta.FnSig) -> bool {
+    f.params.len() == 3
+        && f.fails.len() == 0
+        && std.meta.is_self(s, f.params[0].ty)
+        && std.meta.is_read(f.params[0].convention)
+        && is_u8_slice(s, f.params[1].ty)
+        && std.meta.is_inout(f.params[1].convention)
+        && std.meta.is_u64(s, f.params[2].ty)
+        && std.meta.is_inout(f.params[2].convention)
+        && (std.meta.ty_node(s, f.return_type) is std.meta.TyNode.Unit)
+}
+
+/// Whether `f` is `fn _(bytes: [u8], mut at: u64) -> Self fails { E }`, the shape of a reader.
+priv fn is_get_fn(s: std.meta.Schema, f: std.meta.FnSig) -> bool {
+    f.params.len() == 2
+        && f.fails.len() == 1
+        && is_u8_slice(s, f.params[0].ty)
+        && std.meta.is_read(f.params[0].convention)
+        && std.meta.is_u64(s, f.params[1].ty)
+        && std.meta.is_inout(f.params[1].convention)
+        && std.meta.is_self(s, f.return_type)
+}
+
+/// Whether `f` is `fn _(bytes: [u8], mut at: u64, depth: u64) -> Self fails { E }`.
+priv fn is_get_at_fn(s: std.meta.Schema, f: std.meta.FnSig) -> bool {
+    f.params.len() == 3
+        && f.fails.len() == 1
+        && is_u8_slice(s, f.params[0].ty)
+        && std.meta.is_read(f.params[0].convention)
+        && std.meta.is_u64(s, f.params[1].ty)
+        && std.meta.is_inout(f.params[1].convention)
+        && std.meta.is_u64(s, f.params[2].ty)
+        && std.meta.is_read(f.params[2].convention)
+        && std.meta.is_self(s, f.return_type)
+}
+
+priv fn check_json_sig(mut b: std.meta.Builder, s: std.meta.Schema) -> JsonCx fails { std.meta.Refused } {
+    let bad_sig: str = "expected `fn to_json(x: Self, mut out: [u8], mut at: u64)`, `fn from_json(bytes: [u8], mut at: u64) -> Self fails { E }`, `fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { E }` and `fn absent() -> Self fails { E }`"
+    let fns: std.Vec<std.meta.FnSig> = std.meta.trait_fns(s)?
+    if fns.len() != 4 {
+        fail std.meta.Refused { field: "", reason: bad_sig }
+    }
+    let enc: std.meta.FnSig = fns[0]
+    let dec: std.meta.FnSig = fns[1]
+    let dec_at: std.meta.FnSig = fns[2]
+    let absent: std.meta.FnSig = fns[3]
+    let ok: bool = is_put_fn(s, enc)
+        && is_get_fn(s, dec)
+        && is_get_at_fn(s, dec_at)
+        && dec_at.fails[0].id == dec.fails[0].id
+        && absent.params.len() == 0
+        && absent.fails.len() == 1
+        && std.meta.is_self(s, absent.return_type)
+        && absent.fails[0].id == dec.fails[0].id
+    if !ok {
+        fail std.meta.Refused { field: "", reason: bad_sig }
+    }
+    let bad: std.meta.Def = dec.fails[0]
+    let token: std.meta.Def = json_token(s, bad)?
+    let lex: std.meta.Def = std.meta.declared_use(s, "std.json.lex")?
+    let skip: std.meta.Def = std.meta.declared_use(s, "std.json.skip_ws")?
+    let skip_val: std.meta.Def = std.meta.declared_use(s, "std.json.skip_value_at")?
+    let check_depth: std.meta.Def = std.meta.declared_use(s, "std.json.check_depth_at")?
+    let token_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: token, args: std.Vec.new<std.meta.Ty>() })
+    let str_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let bool_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Bool)
+    let u64_ty: std.meta.Ty = std.meta.u64_ty(mut b)
+    let name: str = json_def_name(s, s.target)
+    let opt = std.meta.declared_use(s, "std.Option")?
+    JsonCx {
+        trait_def: s.trait_def,
+        enc: enc.clone(),
+        dec_name: dec.name.clone(),
+        dec_at_name: dec_at.name.clone(),
+        absent: absent.clone(),
+        depth_expected: json_bad_depth(0, true).expected,
+        opt, bad, token, lex, skip, skip_val, check_depth, token_ty, str_ty, bool_ty, u64_ty, name,
+    }
+}
+
+/// `enc(value, mut out, mut at)`: a writer taking the value, the output slice and the cursor.
+/// A refined field's base writer is named with `Self` stated, and takes a copy of the
+/// refined value: the field is read out of this writer's read parameter, so handing its base
+/// the place itself would move the refined value out of a borrow.
+priv fn json_encode_call(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    enc: std.meta.FnSig,
+    self_ty: std.Option<std.meta.Ty>,
+    value: std.meta.Expr,
+) -> std.meta.Expr {
+    let out: std.meta.Expr = std.meta.param(mut b, 1)
+    let at: std.meta.Expr = std.meta.param(mut b, 2)
+    let tr: std.meta.Def = s.trait_def
+    let name: str = enc.name
+    match self_ty {
+        .Some(base) => quote { $tr.$(name)::<$(base)>($value.clone(), mut $out, mut $at) },
+        std.Option.None => quote { $tr.$name($value, mut $out, mut $at) },
+    }
+}
+
+priv fn json_lit(s: str) -> str { std.json.encode(s) }
+priv fn json_put_lit(mut b: std.meta.Builder, text: str) -> std.meta.Expr { let (o, a) = (std.meta.param(mut b, 1), std.meta.param(mut b, 2)); quote { std.json.put(mut $o, mut $a, $text) } }
+/// `std.json.put_raw_or_null(mut out, mut at, value)`: a `raw` field's text unquoted when it is
+/// one complete JSON value, else the safe `null` (`to_json` cannot fail, and must not splice
+/// broken or injected text into the document).
+priv fn json_put_raw(mut b: std.meta.Builder, value: std.meta.Expr) -> std.meta.Expr { let (o, a) = (std.meta.param(mut b, 1), std.meta.param(mut b, 2)); quote { std.json.put_raw_or_null(mut $o, mut $a, $value) } }
+priv fn json_word_u64(lit: str, off: u64) -> u64 { std.bytes.load_u64_le(lit, off) }
+priv fn json_word_u32(lit: str, off: u64) -> u32 { std.bytes.load_u32_le(lit, off) }
+priv fn json_at_off(mut b: std.meta.Builder, base: std.meta.Expr, off: u64) -> std.meta.Expr {
+    if off == 0 { base } else { let ol = quote { $off }; quote { $base + $ol } }
+}
+priv fn json_eq_u64(mut b: std.meta.Builder, bytes: std.meta.Expr, base: std.meta.Expr, lit: str, off: u64) -> std.meta.Expr {
+    let at_o = json_at_off(mut b, base, off)
+    let w = json_word_u64(lit, off)
+    let wl = quote { $w }
+    quote { std.bytes.load_u64_le($bytes, $at_o) == $wl }
+}
+priv fn json_eq_u32(mut b: std.meta.Builder, bytes: std.meta.Expr, base: std.meta.Expr, lit: str, off: u64) -> std.meta.Expr {
+    let at_o = json_at_off(mut b, base, off)
+    let w = json_word_u32(lit, off)
+    let wl = std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.U32 { value: w } })
+    quote { std.bytes.load_u32_le($bytes, $at_o) == $wl }
+}
+priv fn json_match_lit(
+    mut b: std.meta.Builder,
+    base: std.meta.Expr,
+    lit: str,
+) -> std.meta.Expr {
+    let bytes = std.meta.param(mut b, 0)
+    let n = lit.len()
+    let nl = quote { $n }
+    let cond = quote { $base <= std.slice.len($bytes) && std.slice.len($bytes) - $base >= $nl }
+    if n >= 8 {
+        if n > 8 && n <= 16 {
+            let tail_o = n - 8
+            let (a0, a1) = (base, json_at_off(mut b, base, tail_o))
+            let (w0, w1) = (json_word_u64(lit, 0), json_word_u64(lit, tail_o))
+            let (l0, l1) = (quote { $w0 }, quote { $w1 })
+            let eq = quote { ((std.bytes.load_u64_le($bytes, $a0) ^ $l0) | (std.bytes.load_u64_le($bytes, $a1) ^ $l1)) == 0u64 }
+            return quote { $cond && $eq }
+        }
+        let off: u64 = 0
+        while off + 8 < n {
+            let eq = json_eq_u64(mut b, bytes, base, lit, off)
+            cond = quote { $cond && $eq }
+            off += 8
+        }
+        let eq_t = json_eq_u64(mut b, bytes, base, lit, n - 8)
+        return quote { $cond && $eq_t }
+    }
+    if n >= 4 {
+        let eq0 = json_eq_u32(mut b, bytes, base, lit, 0)
+        cond = quote { $cond && $eq0 }
+        if n > 4 {
+            let eq1 = json_eq_u32(mut b, bytes, base, lit, n - 4)
+            cond = quote { $cond && $eq1 }
+        }
+        return cond
+    }
+    for off: u64 in 0..n {
+        let at_o = json_at_off(mut b, base, off)
+        let bl = std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.U8 { value: lit.byte(off) } })
+        let eq = quote { $bytes[$at_o] == $bl }
+        cond = quote { $cond && $eq }
+    }
+    cond
+}
+
+/// `depth + add` inside `from_json_at(bytes, mut at, depth)`.
+priv fn json_depth_expr(mut b: std.meta.Builder, add: u64) -> std.meta.Expr {
+    let d: std.meta.Expr = std.meta.param(mut b, 2)
+    quote { $d + $add }
+}
+
+/// `std.Json.from_json_at(bytes, mut at, depth)?`, its impl picked by the type it goes to.
+priv fn json_read_at(mut b: std.meta.Builder, cx: JsonCx, depth: std.meta.Expr) -> std.meta.Expr {
+    let bytes: std.meta.Expr = std.meta.param(mut b, 0)
+    let at: std.meta.Expr = std.meta.param(mut b, 1)
+    let tr: std.meta.Def = cx.trait_def
+    let name: str = cx.dec_at_name
+    quote { $tr.$name($bytes, mut $at, $depth)? }
+}
+
+/// `std.json.raw_value_at(bytes, mut at, depth)`: one whole JSON value's source text, which
+/// `@std.Json(raw: true)` keeps in a `str` field verbatim.
+priv fn json_read_raw(mut b: std.meta.Builder, depth: std.meta.Expr) -> std.meta.Expr {
+    let (bytes, at) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    quote { std.json.raw_value_at($bytes, mut $at, $depth)? }
+}
+
+/// Reads a leaf token or key string at depth 0 (never opens a container).
+priv fn json_read(mut b: std.meta.Builder, cx: JsonCx) -> std.meta.Expr {
+    let zero: std.meta.Expr = quote { 0u64 }
+    json_read_at(mut b, cx, zero)
+}
+
+/// `std.Json.absent()?`, its impl picked by the type it goes to.
+priv fn json_absent(mut b: std.meta.Builder, cx: JsonCx) -> std.meta.Expr {
+    let tr: std.meta.Def = cx.trait_def
+    let name: str = cx.absent.name
+    quote { $tr.$name()? }
+}
+
+priv fn json_field_none(mut b: std.meta.Builder, cx: JsonCx) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: cx.opt, type_args: [cx.str_ty], variant: "None", fields: [] })
+}
+
+priv fn json_field_some(mut b: std.meta.Builder, cx: JsonCx, value: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: cx.opt, type_args: [cx.str_ty], variant: "Some", fields: [std.meta.FieldInit { name: "value", value }] })
+}
+
+/// `fail Bad { at, field, expected, found }`, `found` naming a token.
+priv fn json_fail(
+    mut b: std.meta.Builder,
+    cx: JsonCx,
+    at: std.meta.Expr,
+    field: Option<str>,
+    expected: str,
+    found: str,
+) -> std.meta.Expr {
+    let token = cx.token
+    match field {
+        .None => quote { fail json_derive_bad($at, $expected, $token.$found {}) },
+        .Some(name) => {
+            let lit = std.meta.str_lit(mut b, name)
+            quote { fail json_derive_bad_field($at, $lit, $expected, $token.$found {}) }
+        },
+    }
+}
+
+/// `at = <to_local>`: back to a saved position.
+priv fn json_seek(mut b: std.meta.Builder, to_local: str) -> std.meta.Expr {
+    let at: std.meta.Expr = std.meta.param(mut b, 1)
+    let to: std.meta.Expr = std.meta.local(mut b, to_local)
+    quote { $at = $to }
+}
+
+/// Reads one token, which must be `token` (`expected` names it in the error).
+priv fn json_expect(
+    mut b: std.meta.Builder,
+    cx: JsonCx,
+    token: str,
+    expected: str,
+) -> std.meta.Expr {
+    let (bytes, at) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let tok = cx.token
+    quote { json_derive_expect_token($bytes, mut $at, $tok.$token {}, $expected)? }
+}
+
+/// Decoding a record
+///
+/// Skips one member value inside enclosing containers (`base_depth` = 1 for a struct, 2 for a
+/// wrapped enum variant `{"V":{..}}`), enforcing RFC 8259 grammar and `std.json.MAX_DEPTH`.
+priv fn json_skip(mut b: std.meta.Builder, cx: JsonCx, base_depth: u64) -> std.meta.Expr {
+    let (sv, bytes, at) = (cx.skip_val, std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let bd: std.meta.Expr = json_depth_expr(mut b, base_depth)
+    quote { $(sv)($bytes, mut $at, $bd)? }
+}
+
+/// Either retain the offset for a second pass, or decode the value as soon as its key matches.
+@derive(Copy)
+priv enum JsonMemberMode { Save, Decode }
+
+/// Runs `save` only when `Option` slot `place` is still empty; a second key (including an
+/// alias beside the wire key) mapping to the same slot fails at `j_ks`.
+priv fn json_store_once(mut b: std.meta.Builder, cx: JsonCx, ws: JsonSlot, place: std.meta.Expr, save: std.meta.Expr) -> std.meta.Expr {
+    let opt = cx.opt
+    let ks = std.meta.local(mut b, "j_ks")
+    let dup = json_fail(mut b, cx, ks, std.Option.Some(ws.policy.name.clone()), "a unique field", "Str")
+    quote { if $place is $opt.None { $save } else { $dup } }
+}
+
+priv fn json_save_offset(mut b: std.meta.Builder, cx: JsonCx, ws: JsonSlot, slot: u64) -> std.meta.Expr {
+    let place = std.meta.local(mut b, std.meta.numbered("j_p", slot))
+    let at = std.meta.param(mut b, 1)
+    let opt = cx.opt
+    let save = quote { $place = $opt.Some { value: $at } }
+    json_store_once(mut b, cx, ws, place, save)
+}
+
+/// `Option<T>`, the slot a single-pass reader holds a member's value in until the record is built.
+priv fn json_opt_ty(mut b: std.meta.Builder, opt: std.meta.Def, ty: std.meta.Ty) -> std.meta.Ty {
+    std.meta.push_ty(mut b, std.meta.TyNode.Named { def: opt, args: [ty] })
+}
+
+/// Every scanner attaches the wire name on failure, including depth errors that
+/// leave the fast path without a retry. Preserve a nested reader's more specific name.
+priv fn json_read_member(
+    mut b: std.meta.Builder,
+    cx: JsonCx,
+    policy: JsonFieldPolicy,
+    depth_add: u64,
+) -> std.meta.Expr {
+    let depth = json_depth_expr(mut b, depth_add)
+    let value = if policy.raw {
+        json_read_raw(mut b, depth)
+    } else {
+        json_read_at(mut b, cx, depth)
+    }
+    let here = std.meta.str_lit(mut b, policy.name)
+    json_in_named_field(mut b, here, value)
+}
+
+/// `j_o<slot> = Option.Some(<the member's value, read here>)`: a single-pass reader decodes a
+/// member the moment its key matches, refusing a second key for the same slot.
+priv fn json_decode_store(mut b: std.meta.Builder, cx: JsonCx, opt: std.meta.Def, ws: JsonSlot, slot: u64, depth_add: u64) -> std.meta.Expr {
+    let read = json_read_member(mut b, cx, ws.policy, depth_add)
+    let some: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: opt, type_args: [ws.field.ty], variant: "Some", fields: [std.meta.FieldInit { name: "value", value: read }] })
+    let place: std.meta.Expr = std.meta.local(mut b, std.meta.numbered("j_o", slot))
+    let save = quote { $place = $some }
+    json_store_once(mut b, cx, ws, place, save)
+}
+
+/// Plans `fields` of the record shaped by `root_def`: the tree the writer walks and the
+/// members the reader saves, in declaration order. A field's own rule is stated once by
+/// [[json_field_policy_in]]; a `flatten` field inlines its struct's planned members.
+priv fn json_plan_record(mut b: std.meta.Builder, s: std.meta.Schema, fields: std.Vec<std.meta.Field>, root_def: u64, owner_def: std.Option<std.meta.Def>) -> JsonPlan fails { std.meta.Refused } {
+    json_plan_record_with_case(mut b, s, fields, root_def, owner_def, JsonCase.None)?
+}
+
+priv fn json_plan_record_with_case(mut b: std.meta.Builder, s: std.meta.Schema, fields: std.Vec<std.meta.Field>, root_def: u64, owner_def: std.Option<std.meta.Def>, fallback_case: JsonCase) -> JsonPlan fails { std.meta.Refused } {
+    let seen_defs: std.Vec<u64> = [root_def]
+    let slots: std.Vec<JsonSlot> = []
+    let has_flatten: bool = false
+    let nodes: std.Vec<JsonPlanNode> = json_plan_fields(mut b, s, owner_def, fallback_case, fields, mut seen_defs, mut slots, mut has_flatten)?
+    json_check_unique_slots(slots)?
+    JsonPlan { nodes, slots, has_flatten }
+}
+
+/// [[json_plan_record]]'s walk: one node per field, descending into a `flatten` field's struct.
+/// `seen_defs` is the chain of structs being inlined, so a struct that flattens itself, or a
+/// ring of them, is refused instead of planned forever.
+priv fn json_plan_fields(mut b: std.meta.Builder, s: std.meta.Schema, owner_def: std.Option<std.meta.Def>, fallback_case: JsonCase, fields: std.Vec<std.meta.Field>, mut seen_defs: std.Vec<u64>, mut slots: std.Vec<JsonSlot>, mut has_flatten: bool) -> std.Vec<JsonPlanNode> fails { std.meta.Refused } {
+    let direct_case: JsonCase = json_struct_case(s, owner_def, fields)?
+    let case: JsonCase = if !(direct_case is JsonCase.None) { direct_case } else { fallback_case }
+    let nodes: std.Vec<JsonPlanNode> = []
+    for f in fields {
+        let pol: JsonFieldPolicy = json_field_policy_in(s, b, f, case)?
+        if !pol.flatten {
+            if seen_defs.len() > 1 && json_b_target_field(s, b, f) {
+                fail std.meta.Refused {
+                    field: f.name.clone(),
+                    reason: "flatten cannot inline a struct holding a recursive Self field",
+                }
+            }
+            let idx: u64 = slots.len()
+            let slot: std.Option<u64> = if pol.participates { std.Option.Some { value: idx } } else { std.Option<u64>.None }
+            slots.push(JsonSlot { field: f.clone(), policy: pol, slot })
+            nodes.push(JsonPlanNode.Leaf { field_name: f.name.clone(), slot_idx: idx })
+        } else {
+            has_flatten = true
+            let (def, args) = match json_b_ty_node(b, f.ty) {
+                std.meta.TyNode.Named { def, args } => (def, args),
+                _ => fail std.meta.Refused { field: f.name.clone(), reason: "flatten requires a struct field" },
+            }
+            for k: u64 in 0..seen_defs.len() {
+                if seen_defs[k] == def.id {
+                    fail std.meta.Refused {
+                        field: f.name.clone(),
+                        reason: "cyclic flatten through `${std.meta.def_info(s, def).path}`",
+                    }
+                }
+            }
+            let info: std.meta.DefInfo = std.meta.def_info(s, def)
+            if info.path.starts_with("std.") && !info.path.contains("_tests.") {
+                fail std.meta.Refused {
+                    field: f.name.clone(),
+                    reason: "flatten does not inline structs whose path begins with `std.` (`${info.path}`); move or wrap the struct",
+                }
+            }
+            match info.shape {
+                std.meta.DefShape.Struct { linear, .. } => if linear {
+                    fail std.meta.Refused { field: f.name.clone(), reason: "flatten cannot inline a linear struct" }
+                },
+                std.meta.DefShape.Enum { .. } => fail std.meta.Refused {
+                    field: f.name.clone(),
+                    reason: "flatten requires a struct field, not an enum",
+                },
+                _ => fail std.meta.Refused { field: f.name.clone(), reason: "flatten requires a struct field" },
+            }
+            let inner_hdr: JsonHeaderPolicy = json_header_policy(s, def)?
+            if inner_hdr.transparent {
+                fail std.meta.Refused {
+                    field: f.name.clone(),
+                    reason: "flatten cannot inline a transparent struct (`${info.path}`)",
+                }
+            }
+            json_refuse_tag(s, def, inner_hdr)?
+            json_refuse_fields_case(s, def, inner_hdr)?
+            if inner_hdr.deny_unknown_fields {
+                fail std.meta.Refused {
+                    field: f.name.clone(),
+                    reason: "flatten cannot inline a struct with deny_unknown_fields (`${info.path}`)",
+                }
+            }
+            let inner_fields: std.Vec<std.meta.Field> = match std.meta.instantiated_shape(mut b, s, def, args) {
+                std.meta.DefShape.Struct { linear: _, fields: fs } => fs,
+                _ => fail std.meta.Refused { field: f.name.clone(), reason: "flatten requires a struct field" },
+            }
+            seen_defs.push(def.id)
+            let children: std.Vec<JsonPlanNode> = json_plan_fields(mut b, s, std.Option.Some(def), JsonCase.None, inner_fields, mut seen_defs, mut slots, mut has_flatten)?
+            // The chain holds exactly the defs this walk pushed, so the last one is this field's.
+            let _: u64 = try { seen_defs.pop()? } catch { NotFound { .. } => 0 }
+            nodes.push(JsonPlanNode.Flat { field_name: f.name.clone(), struct_def: def, ty: f.ty, children })
+        }
+    }
+    nodes
+}
+
+/// Whether pair `(i, j, rank)` is the earlier refusal than `(best_i, best_j, best_rank)`.
+priv fn json_slot_pair_before(i: u64, j: u64, rank: u8, best_i: u64, best_j: u64, best_rank: u8) -> bool {
+    if i != best_i { return i < best_i }
+    if j != best_j { return j < best_j }
+    rank < best_rank
+}
+
+/// Refuses two members a reader cannot tell apart: the later of a pair whose wire names,
+/// wire name and alias, or aliases are the same key names itself.
+priv fn json_check_unique_slots(slots: std.Vec<JsonSlot>) fails { std.meta.Refused } {
+    let n: u64 = slots.len()
+    if n >= 16u64 {
+        let seen: std.Map<str, (u64, u8)> = std.Map.with_capacity<str, (u64, u8)>(n)
+        let best_i: u64 = n
+        let best_j: u64 = n
+        let best_rank: u8 = 4u8
+        let best_key: str = ""
+        for j: u64 in 0..n {
+            if slots[j].slot is std.Option.Some { .. } {
+                let name: str = slots[j].policy.name.clone()
+                if seen.get_cloned(name) is std.Option.Some { value: (prev, pk) } {
+                    let rank: u8 = pk
+                    if json_slot_pair_before(prev, j, rank, best_i, best_j, best_rank) {
+                        best_i = prev
+                        best_j = j
+                        best_rank = rank
+                        best_key = name
+                    }
+                } else {
+                    let _ = seen.insert(name.clone(), (j, 0u8))
+                }
+                if slots[j].policy.alias.len() > 0 {
+                    let alias: str = slots[j].policy.alias.clone()
+                    if seen.get_cloned(alias) is std.Option.Some { value: (prev, pk) } {
+                        let rank: u8 = 2u8 + pk
+                        if prev < j && json_slot_pair_before(prev, j, rank, best_i, best_j, best_rank) {
+                            best_i = prev
+                            best_j = j
+                            best_rank = rank
+                            best_key = alias
+                        }
+                    } else {
+                        let _ = seen.insert(alias.clone(), (j, 1u8))
+                    }
+                }
+            }
+        }
+        if best_j < n {
+            fail std.meta.Refused {
+                field: slots[best_j].field.name.clone(),
+                reason: "duplicate JSON field name `${best_key}`",
+            }
+        }
+        return
+    }
+    for i: u64 in 0..n {
+        if slots[i].slot is std.Option.Some { .. } {
+            let next: u64 = i + 1
+            for j: u64 in next..n {
+                if slots[j].slot is std.Option.Some { .. } {
+                    if slots[i].policy.name == slots[j].policy.name {
+                        fail std.meta.Refused {
+                            field: slots[j].field.name.clone(),
+                            reason: "duplicate JSON field name `${slots[j].policy.name}`",
+                        }
+                    }
+                    if slots[i].policy.alias.len() > 0 && slots[i].policy.alias == slots[j].policy.name {
+                        fail std.meta.Refused {
+                            field: slots[j].field.name.clone(),
+                            reason: "duplicate JSON field name `${slots[i].policy.alias}`",
+                        }
+                    }
+                    if slots[j].policy.alias.len() > 0 && slots[j].policy.alias == slots[i].policy.name {
+                        fail std.meta.Refused {
+                            field: slots[j].field.name.clone(),
+                            reason: "duplicate JSON field name `${slots[j].policy.alias}`",
+                        }
+                    }
+                    if slots[i].policy.alias.len() > 0 && slots[j].policy.alias == slots[i].policy.alias {
+                        fail std.meta.Refused {
+                            field: slots[j].field.name.clone(),
+                            reason: "duplicate JSON field name `${slots[j].policy.alias}`",
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn json_no_slots(mut b: std.meta.Builder, cx: JsonCx, slots: std.Vec<JsonSlot>, mut steps: std.Vec<std.meta.Step>) {
+    let ty = json_opt_ty(mut b, cx.opt, cx.u64_ty)
+    let opt = cx.opt
+    for ws in slots {
+        if ws.slot is .Some(slot) {
+            let none = quote { $opt.None {} }
+            steps.push(std.meta.Step.Let { name: std.meta.numbered("j_p", slot), ty, value: none })
+        }
+    }
+}
+
+priv fn json_when_wrapped(mut b: std.meta.Builder, then_branch: std.meta.Expr) -> std.meta.Expr {
+    let wrapped: std.meta.Expr = std.meta.local(mut b, "j_wrapped")
+    quote { if $wrapped { $then_branch } else { () } }
+}
+
+/// Reads the variant's name: from `{"Variant":` (then `j_wrapped`), or a bare `"Variant"`.
+priv fn json_variant_name(mut b: std.meta.Builder, cx: JsonCx, mut steps: std.Vec<std.meta.Step>) {
+    let (tt, expected) = (cx.token_ty, cx.name.clone())
+    let start: std.meta.Expr = std.meta.local(mut b, "j_start")
+    let lead: std.meta.Expr = json_read(mut b, cx)
+    let tok = cx.token
+    let wrapped = quote {
+        let got: $(tt) = $lead;
+        match got {
+            $tok.Open => true,
+            $tok.Str => false,
+            other => fail json_derive_bad($start, $expected, other),
+        }
+    }
+    steps.push(std.meta.Step.Let { name: "j_wrapped", ty: cx.bool_ty, value: wrapped })
+    let w: std.meta.Expr = std.meta.local(mut b, "j_wrapped")
+    let rewind: std.meta.Expr = json_seek(mut b, "j_start")
+    steps.push(std.meta.Step.Do { expr: quote { if $w { () } else { $rewind } } })
+    // In a wrapper the name is an object key. A partial unquoted literal cannot become one.
+    let bytes = std.meta.param(mut b, 0)
+    let read_name = json_read(mut b, cx)
+    let name = quote {
+        try { $read_name } catch {
+            e => if $w && (e.found is $tok.End)
+                && e.at < std.slice.len($bytes) && $bytes[e.at] != '"'
+            {
+                fail json_derive_bad(e.at, e.expected, $tok.Other {})
+            } else { fail e },
+        }
+    }
+    steps.push(std.meta.Step.Let { name: "j_name", ty: cx.str_ty, value: name })
+    let colon: std.meta.Expr = json_expect(mut b, cx, "Colon", "`:`")
+    steps.push(std.meta.Step.Do { expr: json_when_wrapped(mut b, colon) })
+}
+
+/// One variant's fields, read from `{..}}` when wrapped, all absent when bare. A repeated
+/// recognized key in the payload object is refused.
+priv fn json_variant(mut b: std.meta.Builder, s: std.meta.Schema, cx: JsonCx, v: std.meta.Variant, tag: str, deny_unknown: bool, fields_case: JsonCase) -> std.meta.Expr fails { std.meta.Refused } {
+    let plan: JsonPlan = json_plan_record_with_case(mut b, s, v.fields, s.target.id, std.Option<std.meta.Def>.None, fields_case)?
+    json_refuse_deny_flatten(plan, v.name, deny_unknown)?
+    let any_slot: bool = for ws in plan.slots { if ws.slot is std.Option.Some { break true } } else { false }
+    if tag.len() > 0 {
+        json_check_tag_collision(plan.slots, tag)?
+        if !any_slot {
+            let built: std.meta.Expr = json_build_record(mut b, s, cx, s.target, v.name, std.Option<std.meta.Ty>.None, plan.slots, plan.nodes, 1u64)?
+            if !deny_unknown { return built }
+            let steps: std.Vec<std.meta.Step> = [
+                std.meta.Step.Do { expr: json_seek(mut b, "j_start") },
+                std.meta.Step.Do { expr: json_scan_with(mut b, cx, plan.slots, 1u64, true, tag) },
+            ]
+            return std.meta.seq(mut b, steps, built)
+        }
+        let steps: std.Vec<std.meta.Step> = [std.meta.Step.Do { expr: json_seek(mut b, "j_start") }]
+        json_no_slots(mut b, cx, plan.slots, mut steps)
+        let scan: std.meta.Expr = if deny_unknown {
+            json_scan_with(mut b, cx, plan.slots, 1u64, true, tag)
+        } else {
+            json_scan(mut b, cx, plan.slots, 1u64, false)
+        }
+        steps.push(std.meta.Step.Do { expr: scan })
+        steps.push(std.meta.Step.Let { name: "j_end", ty: cx.u64_ty, value: std.meta.param(mut b, 1) })
+        let built: std.meta.Expr = json_build(mut b, s, cx, true, v.name, plan, 1u64)?
+        return std.meta.seq(mut b, steps, built)
+    }
+    let steps: std.Vec<std.meta.Step> = std.Vec.new()
+    json_no_slots(mut b, cx, plan.slots, mut steps)
+    if !any_slot && !deny_unknown {
+        // Nothing to read: every member of the wrapper's object is skipped by one shared reader.
+        let (bytes, at, depth, name) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2), cx.name.clone())
+        let unit: std.meta.Expr = quote { std.json.skip_unit_variant($bytes, mut $at, $depth, $name)? }
+        steps.push(std.meta.Step.Do { expr: json_when_wrapped(mut b, unit) })
+    } else {
+        let scan: std.meta.Expr = json_scan(mut b, cx, plan.slots, 2u64, deny_unknown)
+        steps.push(std.meta.Step.Do { expr: json_when_wrapped(mut b, scan) })
+        let close: std.meta.Expr = json_expect(mut b, cx, "Close", "`}`")
+        steps.push(std.meta.Step.Do { expr: json_when_wrapped(mut b, close) })
+    }
+    steps.push(std.meta.Step.Let { name: "j_end", ty: cx.u64_ty, value: std.meta.param(mut b, 1) })
+    let built: std.meta.Expr = json_build(mut b, s, cx, true, v.name, plan, 2u64)?
+    std.meta.seq(mut b, steps, built)
+}
+
+/// Externally tagged (`{"Wire":{..}}` or `"Wire"`) when `tag` is empty, or internally tagged
+/// (`{"<tag>":"Wire",..}`) when `tag` is set. The incoming tag is the variant's wire name
+/// (`rename` else `rename_all`), while the value is built under its Blood name.
+priv fn json_decode_enum(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    cx: JsonCx,
+    variants: std.Vec<std.meta.Variant>,
+    wire_names: std.Vec<str>,
+    tag: str,
+    deny_unknown: bool,
+    fields_case: JsonCase,
+    mut steps: std.Vec<std.meta.Step>,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let is_tagged: bool = tag.len() > 0
+    if is_tagged {
+        json_scan_tag(mut b, cx, tag, mut steps)
+    } else {
+        json_variant_name(mut b, cx, mut steps)
+    }
+    let fail_at: std.meta.Expr = std.meta.local(mut b, if is_tagged { "j_tag_at" } else { "j_start" })
+    let fail_field: std.Option<str> = if is_tagged { std.Option.Some(tag.clone()) } else { std.Option.None }
+    let tail: std.meta.Expr = json_fail(mut b, cx, fail_at, fail_field, cx.name, "Str")
+    let nv: u64 = variants.len()
+    for r: u64 in 0..nv {
+        let k: u64 = nv - 1 - r
+        let v: std.meta.Variant = variants[k]
+        let arm_body: std.meta.Expr = json_variant(mut b, s, cx, v, tag, deny_unknown, fields_case)?
+        let name: std.meta.Expr = std.meta.local(mut b, "j_name")
+        let written: str = wire_names[k]
+        tail = quote { if $name == $written { $arm_body } else { $tail } }
+    }
+    tail
+}
+
+/// Whether the fast scanner may read this record: it spells every key in declaration order, so
+/// a flattened member (whose nested struct names its own keys) and a refined member (whose
+/// broken rule needs the saved position) take the full scanner, as does more than 32 members.
+priv fn json_can_fast(plan: JsonPlan) -> bool {
+    json_can_one_pass(plan) && plan.slots.len() <= 32
+}
+
+/// Whether the single-pass reader may read this record: every member is a plain value decoded
+/// where its key is, so a flattened member (its keys belong to a nested struct), a refined
+/// member (its broken rule needs the saved position) and a computed default take the two-pass
+/// scanner. Any number of members.
+priv fn json_can_one_pass(plan: JsonPlan) -> bool {
+    if plan.has_flatten { return false }
+    for ws in plan.slots {
+        if ws.slot is std.Option.Some && ws.field.refined is std.Option.Some { return false }
+        if ws.policy.presence is JsonPresence.Computed { return false }
+    }; true
+}
+
+/// The fast scanner's body for an enum variant record with no flattened member: every key is
+/// matched where declaration order puts it, and a missing key leaves its member at its absent value.
+priv fn json_fast_record(mut b: std.meta.Builder, s: std.meta.Schema, cx: JsonCx, variant: str, plan: JsonPlan) -> std.meta.Expr fails { std.meta.Refused } {
+    let (bytes, at, one) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), quote { 1u64 })
+    let (inits, part_idxs): (std.Vec<std.meta.FieldInit>, std.Vec<u64>) = ([], [])
+    for k: u64 in 0..plan.slots.len() {
+        let val = if plan.slots[k].slot is std.Option.Some { value: sl } { part_idxs.push(k); std.meta.local(mut b, std.meta.numbered("jf_", sl)) } else { quote { () } }
+        inits.push(std.meta.FieldInit { name: plan.slots[k].field.name.clone(), value: val })
+    }
+    let target = s.target
+    let built = json_enum_init(mut b, target, variant, move inits)
+    let close_ok = json_match_lit(mut b, at, "}}")
+    let cont = quote { if $close_ok { $at = $at + 2u64; return $built } else { () } }
+    let np: u64 = part_idxs.len()
+    let first_req: u64 = for idx: u64 in 0..np { if plan.slots[part_idxs[idx]].policy.presence is JsonPresence.Required { break idx } } else { np }
+    let need_any: bool = np > 1 && first_req > 0
+    for r: u64 in 0..np {
+        let idx = np - 1 - r; let ws = plan.slots[part_idxs[idx]]
+        let sl = match ws.slot { std.Option.Some { value } => value, _ => 0 }
+        let read_v = json_read_member(mut b, cx, ws.policy, 2)
+        let (fname, key_lit, is_req) = (std.meta.numbered("jf_", sl), json_lit(ws.policy.name).concat(":"), ws.policy.presence is JsonPresence.Required)
+        let ja = std.meta.local(mut b, "j_any")
+        let set_any: std.meta.Expr = if need_any { quote { $ja = true } } else { quote { () } }
+        let abs_v: std.meta.Expr = json_presence_expr(mut b, s, cx, ws.field, ws.policy.presence, JsonAbsentMode.DirectOrAbsent)?
+        let fixed = idx == 0 || idx > first_req
+        let lit = if !fixed || idx == 0 { key_lit } else { ",".concat(key_lit) }
+        let (kp, fl) = (if fixed { at } else { std.meta.local(mut b, "j_kp") }, quote { $(lit.len) })
+        let m = json_match_lit(mut b, kp, lit)
+        let cond = if fixed { m } else { quote { ($ja == false || ($at < $bytes.len && $bytes[$at] == ',')) && $m } }
+        let step = if is_req {
+            let bd = std.meta.let_expr(mut b, fname, ws.field.ty, read_v, cont)
+            quote { if $cond { $at = $kp + $fl; $set_any; $bd } else { () } }
+        } else {
+            let val = quote { if $cond { $at = $kp + $fl; $set_any; $read_v } else { $abs_v } }
+            let vv = if fixed { val } else { let kv = quote { if $ja { $at + $one } else { $at } }; std.meta.let_expr(mut b, "j_kp", cx.u64_ty, kv, val) }
+            std.meta.let_expr(mut b, fname, ws.field.ty, vv, cont)
+        }
+        cont = if !fixed && is_req { let kv = quote { if $ja { $at + $one } else { $at } }; std.meta.let_expr(mut b, "j_kp", cx.u64_ty, kv, step) } else { step }
+    }
+    if need_any { let ff = quote { false }; std.meta.let_expr(mut b, "j_any", cx.bool_ty, ff, cont) } else { cont }
+}
+priv fn json_fast_enum(mut b: std.meta.Builder, s: std.meta.Schema, cx: JsonCx, variants: std.Vec<std.meta.Variant>, wire_names: std.Vec<str>, fields_case: JsonCase) -> std.meta.Expr fails { std.meta.Refused } {
+    let (bytes, at, fp, target) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.local(mut b, "j_fp"), s.target)
+    let bare: std.meta.Expr = quote { () }; let wrap: std.meta.Expr = quote { () }; let has_f: bool = false
+    for r: u64 in 0..variants.len() {
+        let k: u64 = variants.len() - 1 - r
+        let v = variants[k]
+        let v_wire: str = wire_names[k]
+        let plan: JsonPlan = json_plan_record_with_case(mut b, s, v.fields, s.target.id, std.Option<std.meta.Def>.None, fields_case)?
+        if json_can_fast(plan) {
+            let any_part: bool = for ws in plan.slots { if ws.slot is std.Option.Some { break true } } else { false }
+            if !any_part {
+                let lit = json_lit(v_wire)
+                let m = json_match_lit(mut b, fp, lit)
+                let (ll, vn) = (quote { $(lit.len()) }, v.name.clone())
+                let inits: std.Vec<std.meta.FieldInit> = [std.meta.FieldInit { name: ws.field.name.clone(), value: quote { () } } for ws in plan.slots]
+                let ev = json_enum_init(mut b, target, vn, move inits)
+                bare = quote { if $m { $at = $fp + $ll; return $ev } else { $bare } }
+            } else {
+                has_f = true; let open_lit = "{".concat(json_lit(v_wire)).concat(":{")
+                let inner_off: std.meta.Expr = quote { $(open_lit.len - 1u64) }
+                let inner_at: std.meta.Expr = quote { $fp + $inner_off }
+                let d1: std.meta.Expr = json_depth_expr(mut b, 1u64)
+                let guard = json_check_object_depth(mut b, inner_at, d1)
+                let m = json_match_lit(mut b, fp, open_lit)
+                let ol = quote { $(open_lit.len()) }
+                let rec = json_fast_record(mut b, s, cx, v.name, plan)?
+                wrap = quote { if $m { $guard; $at = $fp + $ol; $rec } else { $wrap } }
+            }
+        }
+    }
+    let disp = quote { if $fp < $bytes.len && $bytes[$fp] == '"' { $bare } else if $fp < $bytes.len && $bytes[$fp] == '{' { $wrap } else { () } }
+    json_try_fast(mut b, cx, disp, has_f)
+}
+
+/// Runs fast-path `body` and rewinds `at` to `j_start` on miss or `std.json.Bad`, so the reader
+/// after it (single-pass, or the two-pass scanner) reads whitespace, escapes, duplicate keys and
+/// exact field errors from the record's start.
+priv fn json_try_fast(mut b: std.meta.Builder, cx: JsonCx, body: std.meta.Expr, has_f: bool) -> std.meta.Expr {
+    let (at, start) = (std.meta.param(mut b, 1), std.meta.local(mut b, "j_start"))
+    if has_f {
+        // Bad carries no error code. Match the opening token and the parser's
+        // own diagnostic so a depth refusal never retries the entire subtree.
+        let (tok, expected) = (cx.token, cx.depth_expected.clone())
+        quote {
+            try { $body; $at = $start } catch {
+                err => if (err.found is $tok.Open || err.found is $tok.OpenList) && err.expected == $expected {
+                    fail err
+                } else { $at = $start },
+            }
+        }
+    } else {
+        quote { $body; $at = $start }
+    }
+}
+
+/// Binds `j_fp` (first non-whitespace byte at `at`) and checks `depth < MAX_DEPTH` in O(1) when an
+/// object starts at `j_fp`, preserving syntax errors for non-object tokens and any `at >= 0`.
+priv fn json_guard_depth(mut b: std.meta.Builder, cx: JsonCx, mut steps: std.Vec<std.meta.Step>) {
+    let (bytes, at, depth, skip_ws) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2), cx.skip)
+    let fp_v = quote { if $at < $bytes.len && $bytes[$at] > ' ' { $at } else { $(skip_ws)($bytes, $at) } }
+    steps.push(std.meta.Step.Let { name: "j_fp", ty: cx.u64_ty, value: fp_v })
+    let fp = std.meta.local(mut b, "j_fp")
+    let guard = json_check_object_depth(mut b, fp, depth)
+    steps.push(std.meta.Step.Do { expr: quote { if $fp < $bytes.len && $bytes[$fp] == '{' { $guard } } })
+}
+
+priv fn json_decode_body(mut b: std.meta.Builder, s: std.meta.Schema, cx: JsonCx, is_rec: bool, tag: str, deny_unknown: bool, fields_case: JsonCase) -> std.meta.Expr fails { std.meta.Refused } {
+    let steps: std.Vec<std.meta.Step> = [std.meta.Step.Let { name: "j_start", ty: cx.u64_ty, value: std.meta.param(mut b, 1) }]
+    let tail: std.meta.Expr = match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Struct { linear: _, fields } => {
+            let plan: JsonPlan = json_plan_record(mut b, s, fields, s.target.id, std.Option.Some(s.target))?
+            json_refuse_deny_flatten(plan, cx.name, deny_unknown)?
+            if !is_rec && json_can_one_pass(plan) {
+                let one_pass: std.meta.Expr = json_onepass_struct(mut b, s, cx, plan, deny_unknown, mut steps)?
+                return std.meta.seq(mut b, steps, one_pass)
+            }
+            json_no_slots(mut b, cx, plan.slots, mut steps)
+            steps.push(std.meta.Step.Do { expr: json_scan(mut b, cx, plan.slots, 1u64, deny_unknown) })
+            steps.push(std.meta.Step.Let { name: "j_end", ty: cx.u64_ty, value: std.meta.param(mut b, 1) })
+            json_build(mut b, s, cx, false, "", plan, 1u64)?
+        },
+        std.meta.DefShape.Enum { linear: _, variants } => {
+            let enum_case: JsonCase = json_enum_case(s, s.target, variants)?
+            let wire_names: std.Vec<str> = [json_variant_wire_name(v, enum_case)? for v in variants]
+            json_check_unique_variants(variants, wire_names)?
+            if !is_rec && tag.len() == 0 {
+                json_guard_depth(mut b, cx, mut steps)
+                if variants.len() <= 16 {
+                    let fast = json_fast_enum(mut b, s, cx, variants, wire_names, fields_case)?
+                    steps.push(std.meta.Step.Do { expr: fast })
+                }
+            }
+            json_decode_enum(mut b, s, cx, variants, wire_names, tag, deny_unknown, fields_case, mut steps)?
+        },
+        _ => return quote { () },
+    }
+    std.meta.seq(mut b, steps, tail)
+}
+
+// Large records plan encode, decode and absent linearly; this matches the reflection deriver's budget while staying well below the derive ceiling.
+@budget(max_steps: 20000000)
+pub fn std.meta.derive_json(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        std.meta.check_target_non_linear(s)?
+        let b: std.meta.Builder = std.meta.builder(s)
+        let cx = check_json_sig(mut b, s)?
+        let header: JsonHeaderPolicy = json_header_policy(s, s.target)?
+        let target_shape: std.meta.DefShape = std.meta.def_info(s, s.target).shape
+        if !(target_shape is std.meta.DefShape.Struct { .. }) {
+            json_refuse_transparent(s, s.target, header)?
+        }
+        if !(target_shape is std.meta.DefShape.Enum { .. }) {
+            json_refuse_tag(s, s.target, header)?
+            json_refuse_fields_case(s, s.target, header)?
+        }
+        let (enc_body, dec_at_body, absent_body): (std.meta.Expr, std.meta.Expr, std.meta.Expr) = if header.transparent {
+            let std.meta.DefShape.Struct { linear: _, fields } = target_shape else {
+                fail std.meta.Refused {
+                    field: cx.name.clone(),
+                    reason: "transparent is only supported on single-field structs",
+                }
+            }
+            let (f, pol) = json_transparent_field(s, b, fields)?
+            let enc: std.meta.Expr = json_transparent_encode(mut b, s, cx, f, pol)
+            let dec_at: std.meta.Expr = json_transparent_decode_at(mut b, s, cx, f, pol)?
+            let abs: std.meta.Expr = json_transparent_absent(mut b, s, cx, f, pol)?
+            (enc, dec_at, abs)
+        } else {
+            let enc: std.meta.Expr = match target_shape {
+                std.meta.DefShape.Enum { linear: _, variants } if walks(s) => {
+                    json_walk_no_omit(s, variants)?
+                    fold_walk(mut b, s, Folder { kind: Fold.Json { cx: cx.clone() }, sig: cx.enc.clone() }, variants)?
+                },
+                _ => json_encode_body(mut b, s, cx, header.tag, header.deny_unknown_fields, header.fields_case)?,
+            }
+            let is_rec: bool = std.meta.recursive(s)
+            if is_rec && header.tag.len() > 0 {
+                fail std.meta.Refused {
+                    field: cx.name.clone(),
+                    reason: "tag is not supported on a recursive target: its reader requires an external variant wrapper",
+                }
+            }
+            let dec_at: std.meta.Expr = json_decode_body(mut b, s, cx, is_rec, header.tag, header.deny_unknown_fields, header.fields_case)?
+            if is_rec {
+                let bad: std.meta.Expr = json_read_bad(mut b,cx)
+                let path: std.meta.Expr = std.meta.local(mut b,"read_label")
+                let opt: std.meta.Def = cx.opt
+                let fnone: std.meta.Expr = json_field_none(mut b, cx)
+                let opt_path: std.meta.Expr = quote { if $path == "" { $fnone } else { $opt.Some { value: $path.clone() } } }
+                let located: std.meta.Expr = json_in_field(mut b, opt_path, dec_at)
+                let walked: std.meta.Expr = std.meta.read_walk(mut b,located,bad)
+                let (bytes, at, depth, skip_ws, chk) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2), cx.skip, cx.check_depth)
+                let u = cx.u64_ty
+                dec_at = quote {
+                    let j_rfp: $(u) = if $at < $bytes.len && $bytes[$at] > ' ' { $at } else { $(skip_ws)($bytes, $at) };
+                    if j_rfp < $bytes.len && $bytes[j_rfp] == '{' { $(chk)($bytes, j_rfp, $depth)?; };
+                    $walked
+                }
+            }
+            let abs: std.meta.Expr = json_absent_body(mut b, s, cx)?
+            (enc, dec_at, abs)
+        }
+        let zero_d: std.meta.Expr = quote { 0u64 }
+        let dec_body: std.meta.Expr = json_read_at(mut b, cx, zero_d)
+        let fns: std.Vec<std.meta.ImplFn> = std.Vec.new()
+        fns.push(std.meta.ImplFn { name: cx.enc.name, overflow: std.meta.OverflowMode.Default, body: enc_body })
+        fns.push(std.meta.ImplFn { name: cx.dec_name, overflow: std.meta.OverflowMode.Default, body: dec_body })
+        fns.push(std.meta.ImplFn { name: cx.dec_at_name, overflow: std.meta.OverflowMode.Default, body: dec_at_body })
+        fns.push(std.meta.ImplFn { name: cx.absent.name, overflow: std.meta.OverflowMode.Default, body: absent_body })
+        std.meta.emit(b, fns)
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

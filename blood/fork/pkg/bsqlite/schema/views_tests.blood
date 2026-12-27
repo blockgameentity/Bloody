@@ -1,0 +1,178 @@
+namespace bsqlite
+
+test "views store canonical rootless rows and preserve physical identities through holes and VACUUM" {
+    provide { std.sys.MemFs } {
+        let seed = "CREATE TABLE obsolete(i);CREATE VIEW IF NOT EXISTS main.v (x,x) AS SELECT i,v FROM t;DROP TABLE obsolete;CREATE TABLE t(i INTEGER PRIMARY KEY,v INT);INSERT INTO t VALUES(1,8),(2,7)"
+        assert write_test_script(seed)? == ""
+        let catalog = "SELECT rowid,name,tbl_name,rootpage,sql FROM sqlite_schema WHERE type='view'"
+        let expected = "2\tv\tv\t0\tCREATE VIEW v (x,x) AS SELECT i,v FROM t\n"
+        assert write_test_script(catalog)? == expected
+        assert write_test_script("CREATE VIEW IF NOT EXISTS v AS SELECT 2;DROP VIEW IF EXISTS nope;PRAGMA schema_version")? == "4\n"
+        assert write_test_script("SELECT x,[x:1] FROM v ORDER BY x")? == "1\t8\n2\t7\n"
+        assert write_test_script("VACUUM MAIN;$catalog")? == expected
+        assert write_test_script("DROP VIEW v;SELECT rowid,name FROM sqlite_schema")? == "3\tt\n"
+        assert write_test_script("CREATE VIEW v AS SELECT * FROM t;SELECT rowid FROM sqlite_schema WHERE name='v'")? == "4\n"
+    }
+}
+
+test "stored SELECT syntax is checked recursively, names and functions are bound on use" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        for bad in ["SELECT FROM", "SELECT * FROM", "SELECT (SELECT FROM t)", "WITH x AS(SELECT ?) SELECT * FROM x",
+                    "SELECT * FROM (SELECT ?1)", "SELECT 1 UNION SELECT 1 +", "SELECT 2 FROM other.t", "DELETE FROM t",
+                    "SELECT table.* FROM t", "SELECT [cast](x AS INT)", "SELECT raise(x)", "SELECT current_date(x)", "SELECT cast",
+                    "SELECT x outer FROM t", "SELECT 1 COLLATE cross", "SELECT cast(1 AS right)",
+                    "SELECT * FROM (SELECT 1) INDEXED BY ix"] {
+            assert prepare_error(mut db, "CREATE VIEW v AS $bad") is .Some
+        }
+        let _ = db.exec("CREATE VIEW pending AS SELECT i FROM created_later;CREATE VIEW f AS SELECT unknown_fn(1,2) FROM pending")?
+        assert prepare_error(mut db, "SELECT * FROM pending") is .Some
+        let _ = db.exec("CREATE TABLE created_later(i INTEGER);INSERT INTO created_later VALUES(2)")?
+        assert connection_int(mut db, "SELECT * FROM pending")? == 2
+        assert prepare_error(mut db, "SELECT * FROM f") is .Some
+        assert connection_int(mut db, "WITH created_later(i) AS (VALUES(9)) SELECT i FROM pending")? == 2
+        let _ = db.exec("CREATE VIEW a AS SELECT * FROM b;CREATE VIEW b AS SELECT * FROM a")?
+        assert prepare_error(mut db, "SELECT * FROM a") is .Some
+        assert prepare_error(mut db, "SELECT * FROM b") is .Some
+        assert connection_int(mut db, "SELECT i FROM pending")? == 2
+    }
+}
+
+test "view kind conflicts, invalid neighbors and writes fail without catalog or cookie changes" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(i INT);CREATE INDEX j ON t(i);CREATE VIEW v AS SELECT * FROM t")?
+        let before = db.session.layout
+        for sql in ["DROP TABLE IF EXISTS v", "DROP VIEW IF EXISTS t", "CREATE VIEW IF NOT EXISTS j AS SELECT 1",
+                    "CREATE VIEW IF NOT EXISTS v AS SELECT FROM", "CREATE VIEW IF NOT EXISTS v AS SELECT ?1",
+                    "CREATE INDEX v ON t(i)", "CREATE INDEX i ON v(i)", "CREATE TABLE v(x)", "CREATE VIEW v AS SELECT 1",
+                    "CREATE VIEW sqlite_secret AS SELECT 1", "DELETE FROM v", "UPDATE v SET i=0", "INSERT INTO v VALUES(1)"] {
+            assert prepare_error(mut db, sql) is .Some
+        }
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS v(x);CREATE VIEW IF NOT EXISTS t AS SELECT 1;DROP VIEW IF EXISTS missing")?
+        assert db.session.layout == before
+        assert connection_int(mut db, "SELECT count(*) FROM sqlite_schema")? == 3
+        assert connection_int(mut db, "SELECT count(*) FROM t")? == 0
+    }
+}
+
+test "prepared DDL spans data commits, rolls back, and invalidates a dependent reader" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(i INTEGER PRIMARY KEY,v INT)")?
+        let ddl = db.prepare("CREATE VIEW v(a,b) AS WITH x AS (SELECT i,v FROM t) SELECT x.i,t.v FROM x JOIN t ON t.i=x.i")?
+        let publish = try {
+            let _ = db.exec("INSERT INTO t VALUES(1,8)")?
+            assert ddl.step(mut db)? == .Done
+        }
+        checked_finish(move ddl, mut db)?
+        if publish is .Err(e) { fail e }
+        let st = db.prepare("SELECT b FROM v WHERE a=?1")?
+        let run = try {
+            st.bind(1, .Int(1))?
+            assert st.step(mut db)? == .Row && test_integer(st, 0)? == 8
+            st.reset(mut db)?
+            let _ = db.exec("BEGIN;UPDATE t SET v=7;SAVEPOINT edit;DROP VIEW v;CREATE VIEW v(a,b) AS SELECT 1,42")?
+            assert st.step(mut db)? == .Row && test_integer(st, 0)? == 42
+            st.reset(mut db)?
+            let _ = db.exec("ROLLBACK TO edit;RELEASE edit;COMMIT")?
+            assert st.step(mut db)? == .Row && test_integer(st, 0)? == 7
+            st.reset(mut db)?
+            assert statement_run(mut db, "DROP VIEW v")? == .Done
+            assert (try st.step(mut db)) is .Err(.NotFound)
+            assert (try st.reset(mut db)) is .Err(.NotFound)
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+    }
+}
+
+test "catalog rejects forged view roots, owners and definitions before write admission" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(i INT)")?
+        for bad in ["root", "negative", "null", "owner", "name", "body", "collision"] {
+            let row: Vec<OwnedVal> = [ss_text("view"), ss_text("v"), ss_text("v"), .Int(0), ss_text("CREATE VIEW v AS SELECT 1")]
+            if bad == "root" { row[3] = .Int(2) }
+            if bad == "negative" { row[3] = .Int(-1) }
+            if bad == "null" { row[3] = .Null }
+            if bad == "owner" { row[2] = ss_text("t") }
+            if bad == "name" { row[4] = ss_text("CREATE VIEW other AS SELECT 2") }
+            if bad == "body" { row[4] = ss_text("CREATE VIEW v AS SELECT FROM") }
+            let rows: Vec<Vec<OwnedVal>> = [move row]
+            if bad == "collision" { rows.push(rows[0].clone()) }
+            assert (try writer_catalog(db.session.pager, rows.view_of())) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "stored views allow wide bodies above 960 tokens up to the stored-read cap" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES(1),(550),(999)")?
+        let ok_sql = "CREATE VIEW v_wide AS SELECT x FROM t WHERE x IN (0"
+        for i in 1..600u64 { ok_sql.push(",$i") }
+        ok_sql.push(")")
+        let _ = db.exec(ok_sql)?
+        assert connection_int(mut db, "SELECT count(*) FROM v_wide")? == 2
+        let over_sql = "CREATE VIEW v_over AS SELECT x FROM t WHERE x IN (0"
+        for i in 1..4200u64 { over_sql.push(",$i") }
+        over_sql.push(")")
+        assert (try db.exec(over_sql)) is .Err(.ResourceLimit)
+    }
+}
+
+priv fn view_keyed_probe(mut db: Database, sql: str, want: [str], values: [i64]) needs { std.sys.Fs } fails { Error } {
+    let rs = db.query(sql)?
+    assert rs.columns.len() == want.len
+    for i in 0..want.len { assert rs.columns[i].name == want[i] }
+    if values.len == 0 {
+        assert rs.rows.len() == 0
+    } else {
+        assert rs.rows.len() == 1
+        assert rs.rows[0].vals.len() == values.len
+        for i in 0..values.len {
+            assert rs.rows[0].vals[i] is .Int(v) && v == values[i]
+        }
+    }
+}
+
+test "relation names follow env.hash_key and match across distinct SipKeys" {
+    let key_a: std.crypto.SipKey = std.crypto.SipKey.from_bytes([31u8; 16])
+    let key_b: std.crypto.SipKey = std.crypto.SipKey.from_bytes([42u8; 16])
+    provide { std.sys.MemFs } {
+        let db_a = Database.open_memory_rw_with_key(key_a)?
+        defer Database.close(move db_a)
+        let db_b = Database.open_memory_rw_with_key(key_b)?
+        defer Database.close(move db_b)
+
+        let subquery_sql = "SELECT * FROM (SELECT 1 AS a, 2 AS a, 3 AS \"A\", 4 AS \"a:1\", 5 AS a, 6 AS b, 7 AS c, 8 AS d, 9 AS e, 10 AS f, 11 AS a)"
+        let subquery_names: [str] = ["a", "a:1", "A:2", "a:3", "a:4", "b", "c", "d", "e", "f", "a:5"]
+        let subquery_values: [i64] = [1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64, 10i64, 11i64]
+        view_keyed_probe(mut db_a, subquery_sql, subquery_names, subquery_values)?
+        view_keyed_probe(mut db_b, subquery_sql, subquery_names, subquery_values)?
+
+        let cte_sql = "WITH c(x, X, x, y, z, w, x) AS (SELECT 1,2,3,4,5,6,7) SELECT * FROM c"
+        let cte_names: [str] = ["x", "X:1", "x:2", "y", "z", "w", "x:3"]
+        let seven_values: [i64] = [1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64]
+        view_keyed_probe(mut db_a, cte_sql, cte_names, seven_values)?
+        view_keyed_probe(mut db_b, cte_sql, cte_names, seven_values)?
+
+        let limit_sql = "WITH c(x, X, x, y, z, w, x) AS (SELECT 1,2,3,4,5,6,7) SELECT * FROM c LIMIT 0"
+        let empty_values: [i64] = []
+        view_keyed_probe(mut db_a, limit_sql, cte_names, empty_values)?
+        view_keyed_probe(mut db_b, limit_sql, cte_names, empty_values)?
+
+        let view_sql = "CREATE VIEW v AS SELECT 1 AS k, 2 AS K, 3 AS k, 4 AS m, 5 AS n, 6 AS p, 7 AS k"
+        let _ = db_a.exec(view_sql)?
+        let _ = db_b.exec(view_sql)?
+        let view_names: [str] = ["k", "K:1", "k:2", "m", "n", "p", "k:3"]
+        view_keyed_probe(mut db_a, "SELECT * FROM v", view_names, seven_values)?
+        view_keyed_probe(mut db_b, "SELECT * FROM v", view_names, seven_values)?
+    }
+}

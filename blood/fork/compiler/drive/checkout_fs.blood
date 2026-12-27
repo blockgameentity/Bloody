@@ -1,0 +1,712 @@
+/// Disk reads and checked POSIX `DirFd`/`O_NOFOLLOW` replacement (`CheckedCheckoutWriter`) the
+/// driver and in-source expect updates share: a regular file's bytes with what stood at the path
+/// instead, and whole-file text reads that answer `None` or a message rather than failing.
+namespace blood.drive;
+
+/// The `lstat` kind at `path`, never what a link points at: a write's ancestor must be a real
+/// directory and a read's leaf a real file, so no edit follows a link out of the checkout.
+priv fn ws_kind_at(path: str) -> Option<std.sys.FileKind> needs { std.os.Libc } {
+    try {
+        provide { std.sys.SystemFs } { Option<std.sys.FileKind>.Some(std.sys.Fs.lstat(path)?.kind) }
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.FileKind>.None
+    }
+}
+
+/// Outcome of verifying and reading an already-open descriptor as a single regular file.
+priv enum FdRead {
+    Bytes { bytes: Vec<u8> }
+    StatFailed
+    NotRegular
+    TooBig { limit: Option<u64> }
+    ReadFailed
+    Changed
+}
+
+/// Verify `fd` (opened `O_NONBLOCK | O_NOFOLLOW` by the caller) names a regular file within
+/// `max_bytes`, read it once via `read_at`, and close `fd` on every exit path. `.Some(limit)`
+/// caps the file size; `.None` reads any regular file below `std.sys.MAX_FILE_LEN`.
+priv fn read_regular_fd(move fd: std.os.Fd, max_bytes: Option<u64>) -> FdRead needs { std.os.Libc } {
+    defer { std.os.close_quiet(move fd) }
+    let held: std.sys.Stat = try {
+        provide { std.sys.SystemFs } { std.sys.Fs.stat_fd(fd)? }
+    } catch {
+        std.sys.IoError { .. } => return .StatFailed
+    }
+    if !(held.kind is .File) { return .NotRegular }
+    if max_bytes is .Some(limit) && held.len > limit { return .TooBig { limit: .Some(limit) } }
+    if held.len >= std.sys.MAX_FILE_LEN { return .TooBig { limit: .None } }
+    let bytes: std.bytes.Bytes = if held.len <= blood.drive_core.PKG_MANIFEST_MAX_BYTES {
+        std.bytes.Bytes.with_capacity(held.len + 1)
+    } else {
+        std.bytes.Bytes.new()
+    }
+    let got: u64 = try {
+        provide { std.sys.SystemFs } { std.sys.Fs.read_at(fd, 0, held.len + 1, mut bytes)? }
+    } catch {
+        std.sys.IoError { .. } => return .ReadFailed
+    }
+    if got != held.len { return .Changed }
+    .Bytes { bytes: std.bytes.Bytes.into_vec(move bytes) }
+}
+
+/// A checkout read: a regular file's bytes, or why the path was not read.
+pub enum WsRead {
+    Bytes { bytes: Vec<u8> }
+    Missing
+    Symlink
+    Special
+    Changed
+    Unreadable
+}
+
+/// A file's bytes through one descriptor opened `O_NOFOLLOW | O_NONBLOCK` whose `fstat` must say
+/// regular, as `manifest.blood:pkg_file_bytes` reads a manifest: a symbolic link standing at the
+/// leaf is refused rather than followed outside the checkout, and a FIFO or device is refused
+/// rather than blocking or reading without bound.
+pub fn ws_read_regular(path: str) -> WsRead needs { std.os.Libc } {
+    let flags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = try { std.os.open(path, flags, 0)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return WsRead.Missing }
+            if code == std.os.ELOOP { return WsRead.Symlink }
+            if code == std.os.EISDIR { return WsRead.Special }
+            return WsRead.Unreadable
+        }
+    }
+    match read_regular_fd(move fd, .Some(blood.drive_core.PKG_MANIFEST_MAX_BYTES)) {
+        .Bytes { bytes } => .Bytes { bytes }
+        .NotRegular | .TooBig { .. } => .Special
+        .Changed => .Changed
+        .StatFailed | .ReadFailed => .Unreadable
+    }
+}
+
+/// Append-only benchmark baselines grow one JSONL line per `--save`; allow up to 128 MiB
+/// while still refusing symlinks, FIFOs, devices, and unbounded reads.
+priv const BENCH_BASELINE_MAX_BYTES: u64 = 134_217_728u64
+
+/// Outcome of reading a bounded CLI regular text file: distinguishes a genuinely absent path
+/// from a symlink, FIFO, directory, oversized, unreadable, or non-UTF-8 entry.
+priv enum CliTextRead {
+    Text { value: str }
+    Missing
+    Refused
+}
+
+/// Whether anything stands at `path` on `disk`, failing closed (`true`) on stat/IO faults so a
+/// broken path is never misclassified as absent.
+priv fn cli_path_present(mut disk: blood.drive_core.Disk, path: str) -> bool needs { std.os.Libc } {
+    if disk.is_system() {
+        return provide { std.sys.SystemFs } { std.sys.Fs.exists(path) ?? true }
+    }
+    try { let _ = blood.drive_core.disk_size(mut disk, path)?; true } catch {
+        NotFound {} => false,
+        blood.drive_core.IoFailed { .. } => true,
+    }
+}
+
+/// Reads a bounded raw regular file, answering `None` for missing, refused, or oversized entries.
+priv fn cli_read_raw_bounded(mut disk: blood.drive_core.Disk, path: str, limit: u64) -> Option<Vec<u8>> {
+    if disk.is_system() {
+        provide { std.sys.SystemFs } { CheckoutFile { path: path.clone(), limit }.read() }
+    } else {
+        let read: Option<blood.drive_core.DiskReadBounded> = try blood.drive_core.disk_read_bounded(mut disk, path, limit)
+        if read is .Some(blood.drive_core.DiskReadBounded.Ok { bytes }) { .Some(bytes) } else { .None }
+    }
+}
+
+/// Read a bounded regular UTF-8 text file, separating `Missing` from `Refused` in one place.
+priv fn cli_read_text_bounded(mut disk: blood.drive_core.Disk, path: str, limit: u64) -> CliTextRead needs { std.os.Libc } {
+    let raw: Option<Vec<u8>> = cli_read_raw_bounded(mut disk, path, limit)
+    let .Some(bytes) = raw else {
+        return if cli_path_present(mut disk, path) { CliTextRead.Refused } else { CliTextRead.Missing }
+    }
+    let opt: Option<str> = try bytes_to_utf8(bytes)
+    match opt {
+        Option.Some(value) => CliTextRead.Text { value }
+        Option.None => CliTextRead.Refused
+    }
+}
+
+/// A whole file's UTF-8 text, or `None`. On a system disk it reads only the regular file `lstat`
+/// names (`CheckoutFile.read`), so a symbolic link is not followed, a FIFO or device is not
+/// blocked on, and a file over 16 MiB is not read; a memory or simulated disk keeps the same cap.
+priv fn cli_read_text_opt(mut disk: blood.drive_core.Disk, path: str) -> Option<str> {
+    let limit = blood.drive_core.PKG_MANIFEST_MAX_BYTES
+    let raw: Option<Vec<u8>> = cli_read_raw_bounded(mut disk, path, limit)
+    let .Some(bytes) = raw else { return .None }
+    try bytes_to_utf8(bytes)
+}
+
+priv fn bench_read_file_text(path: str) -> CliTextRead needs { std.os.Libc } {
+    let disk = blood.drive_core.system_disk()
+    cli_read_text_bounded(mut disk, path, blood.drive_core.PKG_MANIFEST_MAX_BYTES)
+}
+
+priv fn bench_read_baseline_text(path: str) -> CliTextRead needs { std.os.Libc } {
+    let disk = blood.drive_core.system_disk()
+    cli_read_text_bounded(mut disk, path, BENCH_BASELINE_MAX_BYTES)
+}
+
+/// POSIX user/group/other write-bit mask (`0o222`).
+priv const CHECKOUT_WRITE_BITS: u16 = 146u16
+/// POSIX permission-bit mask (`0o777`).
+priv const CHECKOUT_PERM_MASK: u16 = 511u16
+/// Default POSIX file creation mode (`0o644`) when source metadata has zero permission bits.
+priv const CHECKOUT_DEFAULT_MODE: u32 = 420u32
+/// Error returned by the checked checkout writer on platforms without POSIX openat/fstatat.
+priv const CHECKOUT_UNSUPPORTED_MSG: str = "checked checkout writer is not supported on this platform"
+
+/// A regular file snapshot captured by `checkout_read_at`. POSIX-only;
+/// callers on Windows/WASM use `k2_replace_regular_file` / `std.sys.Fs.write_os`.
+priv struct CheckedCheckoutFile {
+    priv text: str
+    priv has_mode: bool
+    priv create_mode: u32
+    priv id: std.sys.FileId
+    priv len: u64
+    priv modified_ns: i64
+    priv changed_ns: i64
+}
+
+/// Construct a `CheckedCheckoutFile` from `text`, `st`, and its verified `std.sys.FileId`.
+priv fn checkout_file_from_id(
+    move text: str,
+    st: std.sys.Stat,
+    id: std.sys.FileId,
+) -> CheckedCheckoutFile {
+    let perms = st.mode & CHECKOUT_PERM_MASK
+    let create_mode: u32 = if perms == 0 { CHECKOUT_DEFAULT_MODE } else { perms.to_u32() }
+    CheckedCheckoutFile {
+        text: move text,
+        has_mode: st.mode != 0,
+        create_mode,
+        id,
+        len: st.len,
+        modified_ns: st.modified.ns,
+        changed_ns: st.changed.ns,
+    }
+}
+
+/// The mode to apply to the replacement temp file, if the source had mode bits.
+priv fn CheckedCheckoutFile.mode_to_apply(f: CheckedCheckoutFile) -> Option<u32> {
+    if f.has_mode {
+        Option.Some(f.create_mode & CHECKOUT_PERM_MASK.to_u32())
+    } else {
+        Option.None
+    }
+}
+
+/// The mode passed to `openat` for the replacement temp file.
+priv fn CheckedCheckoutFile.open_mode(f: CheckedCheckoutFile) -> u32 {
+    f.create_mode & CHECKOUT_PERM_MASK.to_u32()
+}
+
+/// Whether `st` still describes the same unchanged file this snapshot was read from. Returns
+/// `false` when `st.file_id()` is unavailable.
+priv fn checkout_file_matches_stat(f: CheckedCheckoutFile, st: std.sys.Stat) -> bool {
+    st.file_id() == .Some(f.id)
+        && st.len == f.len
+        && st.modified.ns == f.modified_ns
+        && st.changed.ns == f.changed_ns
+}
+
+/// Single-file outcome keeping the staged descriptor pinned until close (across `after_publish`,
+/// optional parent sync, and pre-close `RenameUncertain` reconciliation so its inode cannot be
+/// recycled; any check triggered after a delayed `close` error runs after `close(2)` releases
+/// `pin`). Callers must close `pin` promptly (via `checkout_close_pin` on confirmed publication)
+/// rather than holding descriptors across a multi-file batch.
+priv enum CheckoutReplacePinned {
+    Published { sync_errno: Option<i32>, id: std.sys.FileId, pin: std.os.Fd }
+    Stale
+    Failed { why: str }
+    RenameUncertain { why: str, id: std.sys.FileId, pin: std.os.Fd }
+}
+
+/// Stale-checked atomic file replacer. POSIX-only; callers on Windows/WASM use
+/// `k2_replace_regular_file` / `std.sys.Fs.write_os`.
+priv struct CheckedCheckoutWriter {
+    priv temp_prefix: str
+}
+
+@derive(Copy)
+priv enum CheckoutAccess {
+    ReadOnly
+    Writable
+}
+
+priv enum CheckoutOpenError {
+    NotFound
+    Symlink
+    SymlinkAncestor
+    NotRegular
+    NonDirAncestor
+    ReadOnly
+    Changed
+    TooBig { limit: u64 }
+    Invalid { why: str }
+    Io { why: str }
+}
+
+priv fn checkout_open_error_message(move err: CheckoutOpenError) -> str {
+    match move err {
+        .NotFound => "file not found"
+        .Symlink => "refused to write (is a symbolic link)"
+        .SymlinkAncestor => "refused to write (has a symbolic link ancestor)"
+        .NotRegular => "refused to write (is not a regular file)"
+        .NonDirAncestor => "refused to write (has a non-directory ancestor)"
+        .ReadOnly => "refused to write (not a writable regular file)"
+        .Changed => "changed while it was read"
+        .TooBig { limit } => checkout_too_big_msg(limit)
+        .Invalid { why } | .Io { why } => why
+    }
+}
+
+priv fn checkout_dir_open_err(code: i32) -> CheckoutOpenError {
+    if code == std.os.ENOENT { return .NotFound }
+    if code == std.os.ELOOP { return .SymlinkAncestor }
+    if code == std.os.ENOTDIR { return .NonDirAncestor }
+    .Io { why: "could not open directory (errno ${code})" }
+}
+
+/// Unlink `leaf` under `dir_fd` only when an `AT_SYMLINK_NOFOLLOW` stat immediately prior reports
+/// a regular file matching `expected`. Holding an open descriptor prevents inode recycling until
+/// `unlink_at`, though POSIX offers no atomic identity-conditional `unlinkat`, so concurrent
+/// renamers sharing the target directory must serialize. Shared by `CheckedCheckoutWriter` and
+/// `blood new`.
+priv fn checkout_unlink_if_same(
+    dir_fd: std.os.DirFd,
+    leaf: str,
+    expected: Option<std.sys.FileId>,
+) -> bool needs { std.os.Libc } {
+    let .Some(want) = expected else { return false }
+    let same = try {
+        let st = std.sys.stat_meta(dir_fd.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?)
+        st.kind is .File && st.file_id() == .Some(want)
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    if !same { return false }
+    try {
+        dir_fd.unlink_at(leaf, 0)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+priv fn checkout_leaf_valid(base: str) -> bool {
+    if base == "" || base == "." || base == ".." { return false }
+    for i in 0u64..base.len() {
+        let b = base.byte(i)
+        if b == 0u8 || b == '/' || b == '\\' { return false }
+    }
+    true
+}
+
+priv fn checkout_too_big_msg(limit: u64) -> str {
+    if limit == blood.drive_core.PKG_MANIFEST_MAX_BYTES {
+        "is larger than 16 MiB"
+    } else {
+        "is larger than ${limit} bytes"
+    }
+}
+
+priv fn checkout_open_dir(
+    root: str,
+    parts: [str],
+    invalid_msg: str = "invalid path segment",
+) -> Result<std.os.DirFd, CheckoutOpenError> needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return .Err(.Io { why: CHECKOUT_UNSUPPORTED_MSG }) }
+    for seg in parts {
+        if !checkout_leaf_valid(seg) {
+            return .Err(.Invalid { why: invalid_msg.clone() })
+        }
+    }
+    let root_path = if root == "" { "." } else { root }
+    let cur = try { std.os.DirFd.open_dir(root_path)? } catch {
+        std.os.Errno { code } => return .Err(checkout_dir_open_err(code))
+    }
+    for seg in parts {
+        let next = try { cur.open_dir_at_nofollow(seg)? } catch {
+            std.os.Errno { code } => {
+                std.os.DirFd.close_quiet(move cur)
+                return .Err(checkout_dir_open_err(code))
+            }
+        }
+        std.os.DirFd.close_quiet(move cur)
+        cur = next
+    }
+    .Ok(move cur)
+}
+
+/// Opens the parent directory for `parts` under `root`, refusing any invalid segment before
+/// touching the filesystem. POSIX-only; callers on Windows/WASM use `k2_replace_regular_file` /
+/// `std.sys.Fs.write_os`.
+priv fn checkout_open_parent(
+    root: str,
+    parts: [str],
+) -> Result<std.os.DirFd, CheckoutOpenError> needs { std.os.Libc } {
+    if parts.len() == 0 { return .Err(.Invalid { why: "empty path" }) }
+    let last = parts.len() - 1
+    let bad = "refused to write (invalid path segment)"
+    if !checkout_leaf_valid(parts[last]) {
+        return .Err(.Invalid { why: bad })
+    }
+    checkout_open_dir(root, parts[0..last], bad)
+}
+
+/// Reads a regular file safely through `parent` (enforcing `access`) and snapshots its metadata.
+/// POSIX-only; callers on Windows/WASM use `k2_replace_regular_file` / `std.sys.Fs.write_os`.
+priv fn checkout_read_at(
+    parent: std.os.DirFd,
+    base: str,
+    max_bytes: Option<u64>,
+    access: CheckoutAccess,
+) -> Result<CheckedCheckoutFile, CheckoutOpenError> needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return .Err(.Io { why: CHECKOUT_UNSUPPORTED_MSG }) }
+    if !checkout_leaf_valid(base) {
+        return .Err(.Invalid { why: "refused to write (invalid file name)" })
+    }
+    let base_bytes = std.bytes.of_str(base)
+    let rd_flags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let opened: Result<std.os.Fd, i32> = try {
+        .Ok(parent.open_at_bytes(base_bytes.view_of(), rd_flags, 0)?)
+    } catch {
+        std.os.Errno { code } => .Err(code)
+    }
+    let fd = match move opened {
+        .Ok(fd) => move fd
+        .Err(code) => {
+            if code == std.os.ENOENT { return .Err(.NotFound) }
+            if code == std.os.ELOOP { return .Err(.Symlink) }
+            if code == std.os.EISDIR { return .Err(.NotRegular) }
+            return .Err(.Io { why: "could not be opened (errno ${code})" })
+        }
+    }
+    defer { std.os.close_quiet(move fd) }
+    let st = try { std.sys.stat_meta(fd.borrow().fstat()?) } catch {
+        std.os.Errno { code } => return .Err(.Io { why: "could not be inspected (errno ${code})" })
+    }
+    if !(st.kind is .File) { return .Err(.NotRegular) }
+    let .Some(id) = st.file_id() else { return .Err(.Io { why: "file identity is unavailable" }) }
+    if access is .Writable && st.mode != 0 && (st.mode & CHECKOUT_WRITE_BITS) == 0 {
+        return .Err(.ReadOnly)
+    }
+    if max_bytes is .Some(limit) && st.len > limit {
+        return .Err(.TooBig { limit })
+    }
+    if st.len >= std.sys.MAX_FILE_LEN {
+        return .Err(.Invalid { why: "is too large to read" })
+    }
+    let cap: u64 = if st.len < 65_536 { st.len + 1 } else { 65_536 }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    loop {
+        // `buf.len() <= st.len` holds on entry: the loop exits as soon as a read passes `st.len`.
+        let rem = st.len - buf.len()
+        let want: u64 = if rem < 8192 { rem + 1 } else { 8192 }
+        let n = try { buf.read_from_fd_upto(fd, want)? } catch {
+            std.os.Errno { code } => return .Err(.Io { why: "could not be read (errno ${code})" })
+        }
+        if n == 0 { break }
+        if max_bytes is .Some(limit) && buf.len() > limit {
+            return .Err(.TooBig { limit })
+        }
+        if buf.len() > st.len { return .Err(.Changed) }
+    }
+    if buf.len() != st.len { return .Err(.Changed) }
+    let text = try { std.bytes.to_str(buf.view_of())? } catch {
+        std.Malformed { .. } => return .Err(.Invalid { why: "file is not valid UTF-8" })
+    }
+    .Ok(checkout_file_from_id(move text, st, id))
+}
+
+/// How `CheckoutStageHook.on_rename` directs `checkout_replace_staged`'s `renameat` call in tests.
+@derive(Copy)
+priv enum CheckoutRenameHook {
+    Run
+    FailWithoutRename { code: i32 }
+    FailAfterRename { code: i32 }
+}
+
+/// Package-private seam letting tests interleave staged-temp substitution, ambiguous `renameat`
+/// errnos, or delayed `close` errnos without production code writing hook-supplied bytes.
+priv service CheckoutStageHook {
+    fn before_verify(tmp_name: str)
+    fn on_rename() -> CheckoutRenameHook
+    fn on_close_errno() -> Option<i32>
+}
+
+priv layer NoCheckoutStageHook: CheckoutStageHook {
+    fn before_verify(_tmp_name: str) {}
+    fn on_rename() -> CheckoutRenameHook { .Run }
+    fn on_close_errno() -> Option<i32> { .None }
+}
+
+/// Whether local POSIX semantics guarantee a `renameat` failure with `code` left the destination
+/// entry untouched. Excludes `EIO`, `ENOMEM`, `ENOENT` (on NFS a successful rename followed by a
+/// lost reply and retransmission can return `ENOENT` even with a single writer), and unrecognized
+/// errnos (such as `ESTALE`, `EDQUOT`, `EMLINK`, or `ETIMEDOUT`), so callers reconcile those via
+/// `RenameUncertain`. Writers sharing networked checkouts must still serialize.
+priv fn checkout_rename_keeps_target(code: i32) -> bool {
+    code == std.os.EACCES
+        || code == std.os.EPERM
+        || code == std.os.ENOTDIR
+        || code == std.os.EISDIR
+        || code == std.os.ELOOP
+        || code == std.os.EXDEV
+        || code == std.os.ENAMETOOLONG
+        || code == std.os.EROFS
+        || code == std.os.EBUSY
+        || code == std.os.EEXIST
+        || code == std.os.ENOTEMPTY
+        || code == std.os.EINVAL
+        || code == std.os.ENOSPC
+}
+
+/// Sync `parent` directory and return any errno without propagating it.
+priv fn checkout_sync_parent(parent: std.os.DirFd) -> Option<i32> needs { std.os.Libc } {
+    try {
+        parent.sync()?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code)
+    }
+}
+
+/// Close `pin` once and return any delayed writeback/close errno (checking `CheckoutStageHook` when
+/// the OS close returns success).
+priv fn checkout_close_pin(
+    move pin: std.os.Fd,
+) -> Option<i32> needs { std.os.Libc, CheckoutStageHook } {
+    let actual: Option<i32> = try {
+        std.os.close(move pin)?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code)
+    }
+    match actual {
+        .Some(code) => .Some(code)
+        .None => CheckoutStageHook.on_close_errno()
+    }
+}
+
+priv fn checkout_cleanup_staged(
+    parent: std.os.DirFd,
+    tmp_name: str,
+    tmp_id: std.sys.FileId,
+    move tmp_fd: std.os.Fd,
+) needs { std.os.Libc } {
+    let _ = checkout_unlink_if_same(parent, tmp_name, .Some(tmp_id))
+    std.os.close_quiet(move tmp_fd)
+}
+
+priv fn checkout_staged_file_id(st: std.sys.Stat) -> Result<std.sys.FileId, str> {
+    match st.file_id() {
+        .Some(id) => .Ok(id)
+        .None => .Err("temp file identity is unavailable")
+    }
+}
+
+priv fn checkout_replace_staged(
+    parent: std.os.DirFd,
+    base_bytes: [u8],
+    tmp_name: str,
+    tmp_bytes: [u8],
+    move tmp_fd: std.os.Fd,
+    orig: CheckedCheckoutFile,
+    out_bytes: [u8],
+) -> CheckoutReplacePinned needs { std.os.Libc, CheckoutStageHook } {
+    let tmp_stat_res: Result<std.sys.Stat, i32> = try {
+        .Ok(std.sys.stat_meta(tmp_fd.borrow().fstat()?))
+    } catch {
+        std.os.Errno { code } => .Err(code)
+    }
+    let tmp_stat = match move tmp_stat_res {
+        .Err(code) => {
+            // Identity is unknown, so close and fail closed without unlinking `tmp_name`.
+            std.os.close_quiet(move tmp_fd)
+            return .Failed { why: "could not inspect temp file (errno ${code})" }
+        }
+        .Ok(st) => st
+    }
+    let tmp_id = match checkout_staged_file_id(tmp_stat) {
+        .Err(why) => {
+            std.os.close_quiet(move tmp_fd)
+            return .Failed { why }
+        }
+        .Ok(id) => id
+    }
+    let io_err: Option<i32> = try {
+        std.os.write_all(tmp_fd, out_bytes)?
+        if orig.mode_to_apply() is .Some(mode) { std.os.fchmod(tmp_fd.borrow().raw_fd(), mode)? }
+        std.os.sync(tmp_fd)?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code)
+    }
+    if io_err is .Some(code) {
+        checkout_cleanup_staged(parent, tmp_name, tmp_id, move tmp_fd)
+        return .Failed { why: "write/fsync failed (errno ${code})" }
+    }
+    CheckoutStageHook.before_verify(tmp_name)
+    let tmp_res: Result<std.sys.Stat, i32> = try {
+        .Ok(std.sys.stat_meta(parent.fstatat_bytes(tmp_bytes, std.os.AT_SYMLINK_NOFOLLOW)?))
+    } catch {
+        std.os.Errno { code } => .Err(code)
+    }
+    match move tmp_res {
+        .Err(code) => {
+            checkout_cleanup_staged(parent, tmp_name, tmp_id, move tmp_fd)
+            return .Failed { why: "could not re-verify temp file before replace (errno ${code})" }
+        }
+        .Ok(st_tmp) => {
+            if !(st_tmp.kind is .File) || st_tmp.file_id() != .Some(tmp_id) {
+                std.os.close_quiet(move tmp_fd)
+                return .Failed { why: "temp file changed before replace" }
+            }
+        }
+    }
+    let now_res: Result<std.sys.Stat, i32> = try {
+        .Ok(std.sys.stat_meta(parent.fstatat_bytes(base_bytes, std.os.AT_SYMLINK_NOFOLLOW)?))
+    } catch {
+        std.os.Errno { code } => .Err(code)
+    }
+    match move now_res {
+        .Err(code) => {
+            checkout_cleanup_staged(parent, tmp_name, tmp_id, move tmp_fd)
+            return .Failed { why: "could not re-verify target before replace (errno ${code})" }
+        }
+        .Ok(st_now) => {
+            if !(st_now.kind is .File) {
+                checkout_cleanup_staged(parent, tmp_name, tmp_id, move tmp_fd)
+                return .Failed { why: "refused to write (is not a regular file)" }
+            }
+            if !checkout_file_matches_stat(orig, st_now) {
+                checkout_cleanup_staged(parent, tmp_name, tmp_id, move tmp_fd)
+                return .Stale
+            }
+        }
+    }
+    let ren_err: Option<i32> = match CheckoutStageHook.on_rename() {
+        .Run => try {
+            parent.rename_at_bytes(tmp_bytes, parent, base_bytes)?
+            .None
+        } catch {
+            std.os.Errno { code } => .Some(code)
+        }
+        .FailWithoutRename { code } => .Some(code)
+        .FailAfterRename { code } => try {
+            parent.rename_at_bytes(tmp_bytes, parent, base_bytes)?
+            .Some(code)
+        } catch {
+            std.os.Errno { code: err } => .Some(err)
+        }
+    }
+    if ren_err is .Some(code) {
+        let why = "could not replace file (errno ${code})"
+        if checkout_rename_keeps_target(code) {
+            checkout_cleanup_staged(parent, tmp_name, tmp_id, move tmp_fd)
+            return .Failed { why }
+        }
+        let _ = checkout_unlink_if_same(parent, tmp_name, .Some(tmp_id))
+        return .RenameUncertain { why, id: tmp_id, pin: move tmp_fd }
+    }
+    let sync_errno = checkout_sync_parent(parent)
+    .Published { sync_errno, id: tmp_id, pin: move tmp_fd }
+}
+
+/// Replaces `base` with `replacement` via atomic rename while keeping the staged `tmp_fd` open
+/// through `fstatat(AT_SYMLINK_NOFOLLOW)` verification, `renameat`, and cleanup unlinks so its
+/// inode cannot be recycled until closed. Every failure cleanup unlink delegates to
+/// `checkout_unlink_if_same`, leaving substituted entries untouched. On `.Published` and
+/// `.RenameUncertain`, ownership of `pin` passes to the caller for single-file reconciliation and
+/// prompt closing (via `checkout_close_pin` on confirmed publication so delayed writeback/close
+/// errors are never swallowed or double-closed). `renameat` errors without a safe unchanged-target
+/// guarantee (such as `EIO`, `ENOMEM`, `ENOENT`, or `ESTALE`) return `.RenameUncertain` with the
+/// staged `std.sys.FileId`. Because POSIX offers neither atomic compare-and-rename nor atomic
+/// identity-conditional `unlinkat`, callers must serialize concurrent writers (and NFS
+/// retransmissions may surface errors after publishing). POSIX-only; callers on Windows/WASM use
+/// `k2_replace_regular_file` / `std.sys.Fs.write_os`.
+priv fn checkout_replace_at_pinned(
+    w: CheckedCheckoutWriter,
+    parent: std.os.DirFd,
+    base: str,
+    orig: CheckedCheckoutFile,
+    replacement: str,
+) -> CheckoutReplacePinned needs { std.os.Libc, std.sys.Fs, CheckoutStageHook } {
+    if std.os.target() is .Windows | .Wasm { return .Failed { why: CHECKOUT_UNSUPPORTED_MSG } }
+    if !checkout_leaf_valid(base) {
+        return .Failed { why: "refused to write (invalid file name)" }
+    }
+    if !checkout_leaf_valid(w.temp_prefix) {
+        return .Failed { why: "refused to write (invalid temp prefix)" }
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(base)
+    let wr_flags: i32 = std.os.O_CREAT | std.os.O_EXCL | std.os.O_WRONLY | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let base_bytes = std.bytes.of_str(base)
+    let out_bytes = std.bytes.of_str(replacement)
+    for attempt in 0..16 {
+        let tmp_name = "${w.temp_prefix}.${pid}.${nonce}.${attempt}.tmp"
+        let tmp_bytes = std.bytes.of_str(tmp_name)
+        let opened: Result<std.os.Fd, i32> = try {
+            .Ok(parent.open_at_bytes(tmp_bytes.view_of(), wr_flags, orig.open_mode())?)
+        } catch {
+            std.os.Errno { code } => .Err(code)
+        }
+        let tmp_fd = match move opened {
+            .Err(code) => {
+                if code == std.os.EEXIST { continue }
+                return .Failed { why: "could not create temp file (errno ${code})" }
+            }
+            .Ok(fd) => move fd
+        }
+        return checkout_replace_staged(
+            parent,
+            base_bytes.view_of(),
+            tmp_name,
+            tmp_bytes.view_of(),
+            move tmp_fd,
+            orig,
+            out_bytes.view_of(),
+        )
+    }
+    .Failed { why: "could not allocate unique temp file" }
+}
+
+/// Whether every ancestor of normalized `rel` under `root` is a real directory and its leaf is
+/// a regular file (`lstat`), used on the non-`DirFd` fallback path.
+priv fn checkout_no_symlink_under(root: str, rel: str) -> bool needs { std.sys.Fs } {
+    if checkout_rel_fault(rel) is .Some(_) { return false }
+    let parts = rel.split("/")
+    let cur = if root == "" || root == "." { "" } else { root.clone() }
+    let last = parts.len()
+    for i in 0..last {
+        cur = if cur == "" { parts[i].clone() } else { "${cur}/${parts[i]}" }
+        let st = match (try std.sys.Fs.lstat(cur)) {
+            .Ok(v) => v
+            .Err(_) => return false
+        }
+        let ok = if i + 1 == last { st.kind is .File } else { st.kind is .Dir }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Replace one regular, writable checkout file at `full` with `text` via `std.sys.Fs.write_os`.
+/// Only a regular file is replaced: `stat` answers for the entry itself (`lstat`), so a symlink,
+/// directory or missing path refuses rather than having `write_os` rename new bytes over the link.
+/// A file reporting permission bits with no write bit is refused before writing: `write_os`
+/// publishes through a sibling temp and a rename, so the kernel's permission check on the old path
+/// never runs. On POSIX `write_os` keeps an existing regular file's `0o777` bits (and Windows
+/// carries `FILE_ATTRIBUTE_READONLY` into the same write bits); virtual layers report `mode == 0`.
+/// Because `write_os` flushes the parent directory after renaming (`save_atomic_bytes`), `false`
+/// can still return after `text` was published; callers that roll back must account for that. No
+/// file-size limit is applied here; callers enforce their own caps.
+priv fn k2_replace_regular_file(full: str, text: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => return false }
+    if !(st.kind is std.sys.FileKind.File) { return false }
+    if st.mode != 0u16 && (st.mode & CHECKOUT_WRITE_BITS) == 0u16 { return false }
+    try { std.sys.Fs.write_os(std.path.OsPath.from_str(full), std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+}

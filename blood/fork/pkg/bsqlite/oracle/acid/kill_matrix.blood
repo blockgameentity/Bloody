@@ -1,0 +1,1066 @@
+/// Crash-kill matrix, stats, and `run_all` driver for `bsqlite.acid`.
+namespace bsqlite.acid;
+
+priv fn kill_matrix(ctx: EnvCtx, folder: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Fail } {
+    let dir: str = "$folder/kill"
+    fs_mkdir(dir)?
+    let seed: str = "$dir/plain.db"
+    let _ = run_sqlite(ctx, seed, "PRAGMA journal_mode=DELETE;\n        CREATE TABLE t(id INTEGER PRIMARY KEY, n INT, v TEXT);\n        WITH RECURSIVE x(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM x WHERE i<180)\n        INSERT INTO t SELECT i,i,hex(zeroblob(2000)) FROM x;")?
+    let wal: str = "$dir/wal.db"
+    copy_db(seed, wal)?
+    let _ = run_sqlite(ctx, wal, "PRAGMA journal_mode=WAL;")?
+    let logged_src: str = "$dir/logged-src.db"
+    let logged: str = "$dir/logged.db"
+    copy_db(wal, logged_src)?
+    let edit: str = "UPDATE t SET n=n+1000, v=v||'!';"
+    run_blood_keep_wal(ctx, logged_src, logged, "PRAGMA wal_autocheckpoint=0;$edit")?
+    let probe: str = "PRAGMA journal_mode;SELECT count(*),sum(n),sum(length(v)) FROM t;"
+    let old_s: str = "180\t16290\t720000\n"
+    let new_s: str = "180\t196290\t720180\n"
+    let start_s: str = "delete\n$old_s"
+    let end_s: str = "wal\n$new_s"
+    let journal: [CutSpec; 7] = [
+        cs("pwrite64", "-journal", 0i64),
+        cs("fsync", "-journal", 0i64),
+        cs("fsync", "-journal", 1i64),
+        cs("pwrite64", "", 0i64),
+        cs("fsync", "", 0i64),
+        cs("unlink", "-journal", 0i64),
+        cs("fsync", "-dir", -1i64),
+    ]
+    let wal_writes: [CutSpec; 5] = [
+        cs("pwrite64", "-wal", 0i64),
+        cs("fsync", "-wal", 0i64),
+        cs("pwrite64", "-wal", 1i64),
+        cs("pwrite64", "-wal", -1i64),
+        cs("fsync", "-wal", -1i64),
+    ]
+    let backfill: [CutSpec; 6] = [
+        cs("fsync", "-wal", 0i64),
+        cs("pwrite64", "", 0i64),
+        cs("pwrite64", "", -1i64),
+        cs("fsync", "", 0i64),
+        cs("ftruncate", "-wal", -1i64),
+        cs("fsync", "-wal", -1i64),
+    ]
+    let c_create: Vec<CutSpec> = Vec.new()
+    push_cuts(mut c_create, journal)
+    let c_delete: Vec<CutSpec> = Vec.new()
+    push_cuts(mut c_delete, journal)
+    c_delete.push(cs("pwrite64", "", 1i64))
+    let c_towal: Vec<CutSpec> = Vec.new()
+    push_cuts(mut c_towal, journal)
+    // wal_close adds a final unlink(-shm) + fsync(-dir) after stdout is published.
+    c_towal[c_towal.len() - 1u64] = cs("fsync", "-dir", -2i64)
+    let c_todel: Vec<CutSpec> = [
+        cs("unlink", "-wal", 0i64),
+        cs("pwrite64", "-journal", 0i64),
+        cs("fsync", "-journal", 0i64),
+        cs("fsync", "-journal", 1i64),
+        cs("pwrite64", "", -1i64),
+        cs("fsync", "", -1i64),
+        cs("unlink", "-journal", 0i64),
+        cs("fsync", "-dir", -1i64),
+    ]
+    let c_append: Vec<CutSpec> = Vec.new()
+    push_cuts(mut c_append, wal_writes)
+    // Cover close-time teardown, including recovery between the two unlinks.
+    c_append.push(cs("unlink", "-wal", -1i64))
+    c_append.push(cs("unlink", "-shm", -1i64))
+    c_append.push(cs("fsync", "-dir", -1i64))
+    let c_ckpt: Vec<CutSpec> = Vec.new()
+    push_cuts(mut c_ckpt, backfill)
+    let c_restart: Vec<CutSpec> = [cs("ftruncate", "-wal", 0i64), cs("fsync", "-wal", 1i64)]
+    push_cuts(mut c_restart, wal_writes)
+    // wal_close adds a checkpoint fsync(-wal) after stdout is published, so -2
+    // targets the pre-stdout commit drain (relies on the pre-existing traced
+    // fdatasync/F_BARRIERFSYNC gap at main.blood:861).
+    c_restart[c_restart.len() - 1] = cs("fsync", "-wal", -2i64)
+
+    let cases: Vec<KillCase> = [
+        KillCase { name: "create", template: .None, sql: "CREATE TABLE t(id INTEGER PRIMARY KEY);", query: "SELECT count(*) FROM sqlite_schema WHERE type='table';", before: bytes_of("0\n"), after: bytes_of("1\n"), cuts: c_create },
+        KillCase { name: "delete", template: .Some(seed.clone()), sql: edit.clone(), query: probe.clone(), before: bytes_of(start_s), after: bytes_of("delete\n$new_s"), cuts: c_delete },
+        KillCase { name: "to-wal", template: .Some(seed.clone()), sql: "PRAGMA journal_mode=WAL;", query: probe.clone(), before: bytes_of(start_s), after: bytes_of("wal\n$old_s"), cuts: c_towal },
+        KillCase { name: "to-delete", template: .Some(logged.clone()), sql: "PRAGMA journal_mode=DELETE;", query: probe.clone(), before: bytes_of(end_s), after: bytes_of("delete\n$new_s"), cuts: c_todel },
+        KillCase { name: "append", template: .Some(wal.clone()), sql: edit.clone(), query: probe.clone(), before: bytes_of("wal\n$old_s"), after: bytes_of(end_s), cuts: c_append },
+        KillCase { name: "checkpoint", template: .Some(logged.clone()), sql: "PRAGMA wal_checkpoint(TRUNCATE);", query: probe.clone(), before: bytes_of(end_s), after: bytes_of(end_s), cuts: c_ckpt },
+        KillCase { name: "restart", template: .Some(logged.clone()), sql: "PRAGMA wal_checkpoint(RESTART); UPDATE t SET n=n-1;", query: probe.clone(), before: bytes_of(end_s), after: bytes_of("wal\n180\t196110\t720180\n"), cuts: c_restart },
+    ]
+    let magic: [u8; 8] = [0xd9u8, 0xd5u8, 0x05u8, 0xf9u8, 0x20u8, 0xa1u8, 0x63u8, 0xd7u8]
+    let total: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < cases.len() {
+        let name: str = cases[ci].name.clone()
+        let template: Option<str> = cases[ci].template.clone()
+        let sql: str = cases[ci].sql.clone()
+        let query: str = cases[ci].query.clone()
+        let before: Vec<u8> = cases[ci].before.clone()
+        let after: Vec<u8> = cases[ci].after.clone()
+        let cuts_len: u64 = cases[ci].cuts.len()
+        let cal_stem: str = "$name-cal"
+        let cal: str = "$dir/$cal_stem.db"
+        if template is .Some(tpl) { copy_db(tpl, cal)? }
+        let plan: Vec<TraceHit> = km_trace(ctx, TraceTarget { dir: dir.clone(), stem: cal_stem, db: cal.clone() }, sql, .None, .None)?
+        ensure(bytes_eq_v(run_sqlite(ctx, cal, "PRAGMA integrity_check;PRAGMA foreign_key_check;$query")?, prefix_bytes("ok\n", after.view_of())),
+            "kill_matrix cal post-state $name")?
+        let results: Vec<str> = Vec.new()
+        for j: u64 in 0u64..cuts_len {
+            let evt: str = cases[ci].cuts[j].event.clone()
+            let side: str = cases[ci].cuts[j].side.clone()
+            let pos: i64 = cases[ci].cuts[j].pos
+            let db_stem: str = "$name-$j"
+            let db: str = "$dir/$db_stem.db"
+            if template is .Some(tpl) { copy_db(tpl, db)? }
+            let matched: Vec<u64> = Vec.new()
+            for pi: u64 in 0u64..plan.len() {
+                if plan[pi].syscall == evt && plan[pi].suffix == side {
+                    matched.push(plan[pi].nth)
+                }
+            }
+            ensure(matched.len() > 0u64, "kill_matrix no match $name $evt $side")?
+            let idx_i: i64 = if pos < 0i64 { matched.len().to_i64() + pos } else { pos }
+            ensure(idx_i >= 0i64 && idx_i.to_u64() < matched.len(), "kill_matrix pos out of range $name $evt $side $pos")?
+            let nth: u64 = matched[idx_i.to_u64()]
+            let actual: Vec<TraceHit> = km_trace(ctx, TraceTarget { dir: dir.clone(), stem: db_stem, db: db.clone() }, sql, .Some(evt.clone()), .Some(nth))?
+            ensure(actual.len() > 0u64, "kill_matrix empty actual $name $j")?
+            let last_i: u64 = actual.len() - 1u64
+            ensure(actual[last_i].syscall == evt && actual[last_i].nth == nth && actual[last_i].suffix == side,
+                "kill_matrix cut mismatch $name #$j: want ($evt,$nth,$side) got (${actual[last_i].syscall},${actual[last_i].nth},${actual[last_i].suffix})")?
+            total = total + 1u64
+            let twin: str = "$dir/$name-$j-stock.db"
+            copy_db(db, twin)?
+            let surviving: Vec<FileSnap> = files_snap(db)?
+            let got: Vec<u8> = run_blood(ctx, db, query)?
+            ensure(snap_eq(files_snap(db)?, surviving), "kill_matrix read mutated $db")?
+            ensure(run_blood_opt(ctx, db, "SELECT 1 FROM", false)?.len() == 0u64, "kill_matrix invalid read stdout")?
+            ensure(snap_eq(files_snap(db)?, surviving), "kill_matrix invalid mutated $db")?
+            // Writable invalid DDL still closes via wal_close; verify rejection on a copy.
+            let inv_db: str = "$dir/$name-$j-inv.db"
+            copy_db(db, inv_db)?
+            ensure(run_blood_opt(ctx, inv_db, "CREATE TRIGGER invalid", false)?.len() == 0u64, "kill_matrix invalid stdout")?
+            ensure(bytes_eq_v(run_blood(ctx, inv_db, query)?, got), "kill_matrix invalid query changed $db")?
+            let want: Vec<u8> = run_sqlite(ctx, twin, "PRAGMA integrity_check;PRAGMA foreign_key_check;$query")?
+            ensure(bytes_eq_v(want, prefix_bytes("ok\n", got.view_of())), "kill_matrix twin mismatch $db")?
+            ensure(bytes_eq_v(got, before) || bytes_eq_v(got, after), "kill_matrix torn $db")?
+            if name == "create" || name == "delete" || name == "to-wal" || name == "to-delete" || name == "recover" {
+                let exp: Vec<u8> = if side == "-dir" { after.clone() } else { before.clone() }
+                ensure(bytes_eq_v(got, exp), "kill_matrix commit boundary $name #$j")?
+            }
+            if name == "append" || name == "restart" {
+                let done = (evt == "fsync" && pos < 0i64) || evt == "unlink"
+                let exp: Vec<u8> = if done { after.clone() } else { before.clone() }
+                ensure(bytes_eq_v(got, exp), "kill_matrix wal boundary $name #$j")?
+            }
+            if name == "delete" && evt == "pwrite64" && side == "" && pos == 1i64 {
+                let jb: Vec<u8> = fs_read("$db-journal")?
+                ensure(jb.len() >= 8u64 && std.bytes.eq(jb.view_of()[0u64..8u64], magic), "hot journal magic")?
+                ensure(!bytes_eq_v(fs_read(seed)?, fs_read(db)?), "hot main unchanged")?
+                let hot: str = "$dir/hot.db"
+                copy_db(db, hot)?
+                cases.push(KillCase {
+                    name: "recover",
+                    template: .Some(hot),
+                    sql: "UPDATE t SET n=n-1;",
+                    query: probe.clone(),
+                    before: bytes_of(start_s),
+                    after: bytes_of("delete\n180\t16110\t720000\n"),
+                    cuts: [cs("pwrite64", "", 0i64), cs("fsync", "", 0i64)],
+                })
+            }
+            let _ = run_blood(ctx, db, "CREATE TABLE recovered(ok INT); INSERT INTO recovered VALUES(1);")?
+            ensure(bytes_eq_s(run_sqlite(ctx, db, "PRAGMA integrity_check; SELECT ok FROM recovered;")?, "ok\n1\n"),
+                "kill_matrix post-write ic $db")?
+            if name != "create" {
+                ensure(bytes_eq_v(run_sqlite(ctx, db, "PRAGMA integrity_check;PRAGMA foreign_key_check;$query")?, prefix_bytes("ok\n", got.view_of())),
+                    "kill_matrix post-write query $db")?
+            }
+            let st_s: str = if bytes_eq_v(before, after) {
+                "committed"
+            } else if bytes_eq_v(got, before) {
+                "old"
+            } else {
+                "new"
+            }
+            results.push("$evt#$nth$side:$st_s")
+        }
+        say("SIGKILL $name: $cuts_len actual kills, ${join_str(results, ", ")}")
+        ci = ci + 1u64
+    }
+    ensure(total == 50u64 && cases[cases.len() - 1u64].name == "recover", "kill_matrix total=$total")?
+    say("$total traced SIGKILLs; separate Blood/stock first opens and subsequent writes: ok")
+}
+
+priv fn check_busy(ctx: EnvCtx, db: str, sql: str) needs { std.sys.Process } fails { Fail } {
+    let p: RunOut = run_raw([ctx.blood.clone(), db.clone(), sql.clone()], b"", "", .None, 10u64)?
+    ensure(is_code(p.exit, 1u8) && p.stdout.len() == 0u64 && bytes_eq_s(p.stderr, "bsqlite: database is locked\n"),
+        "expected busy on '$sql': ${exit_str(p.exit)} out=${p.stdout.len()} err='${preview(p.stderr.view_of(), 200u64)}'")?
+}
+
+priv fn pinned_reader_epoch(
+    ctx: EnvCtx,
+    size: u64,
+    db: str,
+    shm: str,
+    mut stock: ChildPipe,
+    epoch: u64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fail } {
+    let query: str = "SELECT n FROM t WHERE id=1; SELECT pad FROM t; SELECT n FROM t WHERE id=600;"
+    check_busy(ctx, db, "UPDATE t SET n=-1;")?
+    if epoch == 1u64 {
+        ensure(cp_send_until(mut stock, "UPDATE t SET n=3 WHERE id=2;", "done", 15u64)?.len() == 0u64, "epoch1 update")?
+    }
+    let shm_all: Vec<u8> = fs_read(shm)?
+    ensure(shm_all.len() >= 120u64, "shm < 120")?
+    let head: [u8] = shm_all.view_of()[0u64..120u64]
+    let mx: u64 = u32_le(head, 16u64)
+    ensure((mx > 0u64) == (epoch > 0u64), "mx vs epoch mismatch")?
+
+    let fd: std.os.Fd = try { std.sys.Fs.open(shm, std.sys.OpenHow.ReadWrite)? } catch { e => fail io_fail("open shm", e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let mapped: std.SharedReadMap = try { std.sys.Fs.mmap_shm_ro_fd(fd)? } catch { e => fail io_fail("mmap shm", e) }
+    defer { let _ = try std.SharedReadMap.close(move mapped) }
+
+    let mhead: std.bytes.Bytes = std.bytes.Bytes.zeroed(120u64)
+    let _ = mapped.copy_out(0u64, mut mhead.slice_mut(0u64, 120u64))
+    ensure(std.bytes.eq(mhead.view_of(), head), "mmap != read head")?
+    if mx > 0u64 {
+        let off: u64 = 104u64
+        while off < 120u64 {
+            ensure(u32_le(head, off) != mx, "mx already in marks")?
+            off = off + 4u64
+        }
+    }
+    let is_root: bool = match std.os.current_euid() { .Some(u) => u == 0u32, .None => false }
+    if !is_root {
+        try { std.sys.set_file_mode(fd, 292u32)? } catch { e => fail io_fail("shm 0444", e) }
+        let ro_err: Option<str> = try {
+            if mx > 0u64 {
+                check_busy(ctx, db, query)?
+            } else {
+                ensure(bytes_eq_s(run_blood(ctx, db, "SELECT n FROM t WHERE id=1")?, "0\n"), "ro shm mx=0")?
+            }
+            .None
+        } catch { Fail { msg } => .Some(msg) }
+        try { std.sys.set_file_mode(fd, 420u32)? } catch { e => fail io_fail("shm 0644", e) }
+        if ro_err is .Some(msg) { fail Fail { msg } }
+    }
+    let lock_off: u64 = if mx > 0u64 { 124u64 } else { 123u64 }
+    let lock_cnt: u64 = if mx > 0u64 { 4u64 } else { 1u64 }
+    ensure(try_lock(fd, std.os.FlockMode.RangeExclusive { start: lock_off, len: lock_cnt })?, "lock read slots")?
+    let busy_err: Option<str> = try { check_busy(ctx, db, query)?; .None } catch { Fail { msg } => .Some(msg) }
+    let _ = try_lock(fd, std.os.FlockMode.RangeUnlock { start: lock_off, len: lock_cnt })?
+    if busy_err is .Some(msg) { fail Fail { msg } }
+
+    let write_sql: str = "BEGIN IMMEDIATE; UPDATE t SET n=n+1 WHERE id IN (1,600);"
+    if epoch == 0u64 {
+        ensure(cp_send_until(mut stock, write_sql, "done", 15u64)?.len() == 0u64, "epoch0 write")?
+    }
+    // `IoChild` keeps raw pipe fds private (no FFI `F_GETPIPE_SZ`); `try_wait() is .None`,
+    // the read-mark byte-lock probe, and the blocked checkpoints directly verify pinning.
+    let proc: ChildPipe = spawn_pipe([ctx.blood.clone(), db.clone(), query], "", 30u64, false)?
+    let expected: str = "$epoch\n"
+    let p_err: Option<str> = try {
+        let l1: Option<Vec<u8>> = cp_read_line(mut proc, 15u64)?
+        ensure(l1 is .Some(b1) && bytes_eq_s(b1, expected), "pinned first line mismatch")?
+        let polled: Option<std.sys.Exit> = try { proc.child.try_wait()? } catch { e => fail io_fail("poll pinned", e) }
+        ensure(polled is .None, "pinned reader exited early")?
+        if epoch == 1u64 {
+            ensure(cp_send_until(mut stock, write_sql, "done", 15u64)?.len() == 0u64, "epoch1 write")?
+        }
+        check_busy(ctx, db, "SELECT n FROM t; UPDATE t SET n=-7;")?
+        ensure(!try_lock(fd, std.os.FlockMode.RangeExclusive { start: 120u64, len: 1u64 })?, "missing SQLite WRITE_LOCK")?
+        ensure(cp_send_until(mut stock, "COMMIT;", "done", 15u64)?.len() == 0u64, "commit")?
+        let marks: std.bytes.Bytes = std.bytes.Bytes.new()
+        let got_m: u64 = try { std.sys.Fs.read_at(fd, 100u64, 20u64, mut marks)? } catch { e => fail io_fail("pread marks", e) }
+        ensure(got_m == 20u64, "pread marks len")?
+        let pinned: Vec<u64> = Vec.new()
+        for i: u64 in 0u64..5u64 {
+            if !try_lock(fd, std.os.FlockMode.RangeExclusive { start: 123u64 + i, len: 1u64 })? {
+                pinned.push(i)
+            } else {
+                let _ = try_lock(fd, std.os.FlockMode.RangeUnlock { start: 123u64 + i, len: 1u64 })?
+            }
+        }
+        ensure(pinned.len() == 1u64 && (pinned[0u64] > 0u64) == (mx > 0u64), "pinned slot count mismatch: ${pinned.len()}")?
+        let slot: u64 = pinned[0u64]
+        let pos: u64 = slot * 4u64
+        let mmarks: std.bytes.Bytes = std.bytes.Bytes.zeroed(20u64)
+        let _ = mapped.copy_out(100u64, mut mmarks.slice_mut(0u64, 20u64))
+        ensure(std.bytes.eq(marks.view_of(), mmarks.view_of()), "marks mmap != pread")?
+        ensure(u32_le(marks.view_of(), pos) == mx, "marks[slot] != mx")?
+        let cmodes: [str; 3] = ["PASSIVE", "RESTART", "TRUNCATE"]
+        let outs: Vec<str> = Vec.new()
+        for mi: u64 in 0u64..3u64 {
+            let cm: str = cmodes[mi]
+            let rows: Vec<str> = cp_send_until(mut stock, "PRAGMA wal_checkpoint($cm);", "done", 15u64)?
+            ensure(rows.len() == 1u64, "ckpt rows $cm")?
+            let parts: Vec<str> = split_byte(rows[0u64], 124u8)
+            ensure(parts.len() == 3u64, "ckpt parts $cm")?
+            let blocked: u64 = parse_u64_req(parts[0u64], "blocked")?
+            let log_n: u64 = parse_u64_req(parts[1u64], "log")?
+            let backfill: u64 = parse_u64_req(parts[2u64], "backfill")?
+            let want_blk: u64 = if cm != "PASSIVE" { 1u64 } else { 0u64 }
+            ensure(blocked == want_blk && log_n > mx && backfill == mx, "ckpt $cm: ${rows[0u64]} mx=$mx")?
+            ensure(fs_size("$db-wal")? > 32u64, "wal truncated under pinned reader")?
+            outs.push("$cm=${rows[0u64]}")
+        }
+        say("pinned page_size=$size mx=$mx byte=${123u64 + slot} mmap=pread ${join_str(outs, " ")}")
+        .None
+    } catch { Fail { msg } => .Some(msg) }
+    if p_err is .Some(msg) {
+        cp_abort(move proc)
+        fail Fail { msg }
+    }
+    let fin: RunOut = cp_finish(move proc, 15u64)?
+    let row400: str = "${std.text.repeat("0", 400u64)}\n"
+    let want_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(600u64 * 401u64 + 4u64)
+    for _r: u64 in 0u64..600u64 { want_body.push_str(row400) }
+    want_body.push_str(expected)
+    ensure(is_ok(fin.exit) && fin.stderr.len() == 0u64 && std.bytes.eq(fin.stdout.view_of(), want_body.view_of()),
+        "pinned body mismatch: ${exit_str(fin.exit)} err='${preview(fin.stderr.view_of(), 200u64)}'")?
+    ensure(try_lock(fd, std.os.FlockMode.RangeExclusive { start: 123u64, len: 5u64 })?, "slots not released on close")?
+}
+
+priv fn pinned_reader(ctx: EnvCtx, folder: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fail } {
+    let sizes: [u64; 3] = [512u64, 4096u64, 65536u64]
+    for si: u64 in 0u64..3u64 {
+        let size: u64 = sizes[si]
+        let db: str = "$folder/pinned-$size.db"
+        let stock: ChildPipe = spawn_pipe([ctx.sqlite.clone(), "-batch", "-bail", db.clone()], "", 60u64, false)?
+        let s_err: Option<str> = try {
+            let init_rows: Vec<str> = cp_send_until(mut stock, "PRAGMA page_size=$size; PRAGMA journal_mode=WAL;\n                PRAGMA wal_autocheckpoint=0;\n                CREATE TABLE t(id INTEGER PRIMARY KEY, n INT, pad TEXT);\n                WITH RECURSIVE r(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM r WHERE i<600)\n                INSERT INTO t SELECT i,0,hex(zeroblob(200)) FROM r;\n                PRAGMA wal_checkpoint(TRUNCATE);", "done", 30u64)?
+            ensure(init_rows.len() == 3u64 && init_rows[0u64] == "wal" && init_rows[1u64] == "0" && init_rows[2u64] == "0|0|0", "pinned init")?
+            let shm: str = "$db-shm"
+            pinned_reader_epoch(ctx, size, db, shm, mut stock, 0u64)?
+            pinned_reader_epoch(ctx, size, db, shm, mut stock, 1u64)?
+            let end_rows: Vec<str> = cp_send_until(mut stock, "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA integrity_check;", "done", 15u64)?
+            ensure(end_rows.len() == 2u64 && end_rows[0u64] == "0|0|0" && end_rows[1u64] == "ok", "pinned end")?
+            ensure(bytes_eq_s(run_blood(ctx, db, "SELECT sum(n) FROM t")?, "7\n"), "pinned sum")?
+            .None
+        } catch { Fail { msg } => .Some(msg) }
+        if s_err is .Some(msg) {
+            cp_abort(move stock)
+            fail Fail { msg }
+        }
+        let sr: RunOut = cp_finish(move stock, 10u64)?
+        ensure(is_ok(sr.exit), "pinned stock exit: ${preview(sr.stderr.view_of(), 200u64)}")?
+        say("pinned page_size=$size: slots 0 and >0 survive stock COMMIT, block TRUNCATE, preserve both endpoints, release on close; contention Busy, integrity_check=ok")
+    }
+}
+
+priv fn close_client_opt(move c: ChildPipe, timeout_sec: u64) -> Option<str> needs { std.sys.Process } {
+    try {
+        let r: RunOut = cp_finish(move c, timeout_sec)?
+        if is_ok(r.exit) { .None } else { .Some("client exit ${exit_str(r.exit)}: ${preview(r.stderr.view_of(), 200u64)}") }
+    } catch { Fail { msg } => .Some(msg) }
+}
+
+priv fn saturated_marks(ctx: EnvCtx, folder: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fail } {
+    let db: str = "$folder/saturated.db"
+    let cli: Vec<str> = [ctx.sqlite.clone(), "-init", "/dev/null", "-batch", "-bail", db.clone()]
+    let writer: ChildPipe = spawn_pipe(cli, "", 60u64, false)?
+    let r1: ChildPipe = match (try { std.Result<ChildPipe, Fail>.Ok(spawn_pipe(cli, "", 60u64, false)?) } catch { e => std.Result<ChildPipe, Fail>.Err(e) }) {
+        .Ok { value } => move value,
+        .Err { error } => { cp_abort(move writer); fail error },
+    }
+    let r2: ChildPipe = match (try { std.Result<ChildPipe, Fail>.Ok(spawn_pipe(cli, "", 60u64, false)?) } catch { e => std.Result<ChildPipe, Fail>.Err(e) }) {
+        .Ok { value } => move value,
+        .Err { error } => { cp_abort(move writer); cp_abort(move r1); fail error },
+    }
+    let r3: ChildPipe = match (try { std.Result<ChildPipe, Fail>.Ok(spawn_pipe(cli, "", 60u64, false)?) } catch { e => std.Result<ChildPipe, Fail>.Err(e) }) {
+        .Ok { value } => move value,
+        .Err { error } => { cp_abort(move writer); cp_abort(move r1); cp_abort(move r2); fail error },
+    }
+    let r4: ChildPipe = match (try { std.Result<ChildPipe, Fail>.Ok(spawn_pipe(cli, "", 60u64, false)?) } catch { e => std.Result<ChildPipe, Fail>.Err(e) }) {
+        .Ok { value } => move value,
+        .Err { error } => { cp_abort(move writer); cp_abort(move r1); cp_abort(move r2); cp_abort(move r3); fail error },
+    }
+    let max_mark: u64 = 0u64
+    let mx_val: u64 = 0u64
+    let blocked_str: str = ""
+    let body_err: Option<str> = try {
+        let init_r: Vec<str> = cp_send_until(mut writer, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;\n            CREATE TABLE v(id INTEGER PRIMARY KEY,x INT); INSERT INTO v VALUES(1,0);\n            CREATE TABLE ballast(pad TEXT);\n            WITH RECURSIVE r(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM r WHERE i<600)\n            INSERT INTO ballast SELECT hex(zeroblob(200)) FROM r;\n            PRAGMA wal_checkpoint(TRUNCATE);", "barrier", 30u64)?
+        ensure(init_r.len() == 3u64 && init_r[0u64] == "wal" && init_r[1u64] == "0" && init_r[2u64] == "0|0|0", "sat init")?
+        ensure(cp_send_until(mut writer, "UPDATE v SET x=x+1;", "barrier", 15u64)?.len() == 0u64, "sat u1")?
+        let s1: Vec<str> = cp_send_until(mut r1, "BEGIN; SELECT x FROM v;", "barrier", 15u64)?
+        ensure(s1.len() == 1u64 && s1[0u64] == "1", "sat r1")?
+        ensure(cp_send_until(mut writer, "UPDATE v SET x=x+1;", "barrier", 15u64)?.len() == 0u64, "sat u2")?
+        let s2: Vec<str> = cp_send_until(mut r2, "BEGIN; SELECT x FROM v;", "barrier", 15u64)?
+        ensure(s2.len() == 1u64 && s2[0u64] == "2", "sat r2")?
+        ensure(cp_send_until(mut writer, "UPDATE v SET x=x+1;", "barrier", 15u64)?.len() == 0u64, "sat u3")?
+        let s3: Vec<str> = cp_send_until(mut r3, "BEGIN; SELECT x FROM v;", "barrier", 15u64)?
+        ensure(s3.len() == 1u64 && s3[0u64] == "3", "sat r3")?
+        ensure(cp_send_until(mut writer, "UPDATE v SET x=x+1;", "barrier", 15u64)?.len() == 0u64, "sat u4")?
+        let s4: Vec<str> = cp_send_until(mut r4, "BEGIN; SELECT x FROM v;", "barrier", 15u64)?
+        ensure(s4.len() == 1u64 && s4[0u64] == "4", "sat r4")?
+        ensure(cp_send_until(mut writer, "UPDATE v SET x=5;", "barrier", 15u64)?.len() == 0u64, "sat u5")?
+
+        let shm: str = "$db-shm"
+        let head_v: Vec<u8> = fs_read(shm)?
+        let hv: [u8] = head_v.view_of()
+        let mx: u64 = u32_le(hv, 16u64)
+        mx_val = mx
+        let marks: Vec<u64> = [u32_le(hv, 104u64), u32_le(hv, 108u64), u32_le(hv, 112u64), u32_le(hv, 116u64)]
+        let sorted_m: Vec<u64> = marks.clone()
+        sorted_m.sort_u64()
+        ensure(sorted_m[0u64] > 0u64 && sorted_m[0u64] < sorted_m[1u64] && sorted_m[1u64] < sorted_m[2u64] && sorted_m[2u64] < sorted_m[3u64] && sorted_m[3u64] < mx,
+            "sat marks not 4 distinct < mx")?
+        max_mark = sorted_m[3u64]
+        ensure(bytes_eq_s(run_sqlite(ctx, db, "SELECT x FROM v;")?, "5\n"), "sat stock 5")?
+        say("4 stock read marks [${marks[0u64]}, ${marks[1u64]}, ${marks[2u64]}, ${marks[3u64]}], current mx=$mx")
+
+        let query: str = "SELECT x FROM v; SELECT pad FROM ballast; SELECT sum(x) FROM v;"
+        let child: ChildPipe = spawn_pipe([ctx.blood.clone(), db.clone(), query], "", 30u64, false)?
+        let c_err: Option<str> = try {
+            let l1: Option<Vec<u8>> = cp_read_line(mut child, 15u64)?
+            ensure(l1 is .Some(b1) && bytes_eq_s(b1, "5\n"), "sat child first line")?
+            let polled: Option<std.sys.Exit> = try { child.child.try_wait()? } catch { e => fail io_fail("sat poll", e) }
+            ensure(polled is .None, "sat child exited early")?
+            let shm2: Vec<u8> = fs_read(shm)?
+            ensure(std.bytes.eq(shm2.view_of()[104u64..120u64], hv[104u64..120u64]), "sat marks overwritten")?
+            let e1: Vec<str> = cp_send_until(mut r1, "SELECT x FROM v; COMMIT;", "barrier", 15u64)?
+            ensure(e1.len() == 1u64 && e1[0u64] == "1", "sat r1 end")?
+            let e2: Vec<str> = cp_send_until(mut r2, "SELECT x FROM v; COMMIT;", "barrier", 15u64)?
+            ensure(e2.len() == 1u64 && e2[0u64] == "2", "sat r2 end")?
+            let e3: Vec<str> = cp_send_until(mut r3, "SELECT x FROM v; COMMIT;", "barrier", 15u64)?
+            ensure(e3.len() == 1u64 && e3[0u64] == "3", "sat r3 end")?
+            let e4: Vec<str> = cp_send_until(mut r4, "SELECT x FROM v; COMMIT;", "barrier", 15u64)?
+            ensure(e4.len() == 1u64 && e4[0u64] == "4", "sat r4 end")?
+            ensure(cp_send_until(mut writer, "UPDATE v SET x=6;", "barrier", 15u64)?.len() == 0u64, "sat u6")?
+            let blk: Vec<str> = cp_send_until(mut writer, "PRAGMA wal_checkpoint(TRUNCATE);", "barrier", 15u64)?
+            ensure(blk.len() == 1u64, "sat blk rows")?
+            blocked_str = blk[0u64].clone()
+            let bp: Vec<str> = split_byte(blk[0u64], 124u8)
+            ensure(bp.len() == 3u64, "sat blk parts")?
+            let busy_n: u64 = parse_u64_req(bp[0u64], "busy")?
+            let log_n: u64 = parse_u64_req(bp[1u64], "log")?
+            let bf_n: u64 = parse_u64_req(bp[2u64], "bf")?
+            ensure(busy_n == 1u64 && log_n > mx && mx > bf_n && bf_n == max_mark, "sat blk ${blk[0u64]}")?
+            .None
+        } catch { Fail { msg } => .Some(msg) }
+        if c_err is .Some(msg) {
+            cp_abort(move child)
+            fail Fail { msg }
+        }
+        let fin: RunOut = cp_finish(move child, 15u64)?
+        let row400: str = "${std.text.repeat("0", 400u64)}\n"
+        let want_rest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(600u64 * 401u64 + 4u64)
+        for _r: u64 in 0u64..600u64 { want_rest.push_str(row400) }
+        want_rest.push_str("5\n")
+        ensure(is_ok(fin.exit) && fin.stderr.len() == 0u64 && std.bytes.eq(fin.stdout.view_of(), want_rest.view_of()), "sat rest mismatch")?
+        let fin_ck: Vec<str> = cp_send_until(mut writer, "PRAGMA wal_checkpoint(TRUNCATE);", "barrier", 15u64)?
+        ensure(fin_ck.len() == 1u64 && fin_ck[0u64] == "0|0|0", "sat final truncate")?
+        .None
+    } catch { Fail { msg } => .Some(msg) }
+    let ce0: Option<str> = close_client_opt(move writer, 10u64)
+    let ce1: Option<str> = close_client_opt(move r1, 10u64)
+    let ce2: Option<str> = close_client_opt(move r2, 10u64)
+    let ce3: Option<str> = close_client_opt(move r3, 10u64)
+    let ce4: Option<str> = close_client_opt(move r4, 10u64)
+    if body_err is .Some(msg) { fail Fail { msg } }
+    if ce0 is .Some(msg) { fail Fail { msg } }
+    if ce1 is .Some(msg) { fail Fail { msg } }
+    if ce2 is .Some(msg) { fail Fail { msg } }
+    if ce3 is .Some(msg) { fail Fail { msg } }
+    if ce4 is .Some(msg) { fail Fail { msg } }
+    check_s(ctx, db, "SELECT x FROM v;", "6\n")?
+    say("shared horizon=$max_mark, snapshot=$mx_val, TRUNCATE=$blocked_str; no mark overwritten, post-close TRUNCATE+integrity ok")
+}
+
+priv fn transfer_expected(n: u64, g: u64) -> str {
+    let total: u64 = n * 1000000u64
+    let a: i64 = 1000000i64 - g.to_i64()
+    let b: i64 = 1000000i64 + g.to_i64()
+    "$total\n$a\n$b\n$a\n$b\n"
+}
+
+priv fn transfer_reader(
+    blood: str,
+    db: str,
+    query: str,
+    n: u64,
+    rounds: u64,
+    commits: std.sync.Shared<std.sync.Atomic<u64>>,
+    barrier: std.sync.Shared<std.sync.Barrier>,
+) -> WorkerStats needs { std.sys.Process } {
+    let _ = std.sync.Shared.with(barrier, |b| b.wait())
+    let correct: u64 = 0u64
+    let busy: u64 = 0u64
+    let silent: u64 = 0u64
+    let unexpected: u64 = 0u64
+    let overlap: u64 = 0u64
+    let examples: Vec<str> = Vec.new()
+    let seen_busy: bool = false
+    let seen_silent: bool = false
+    let seen_unexp: bool = false
+    for _r: u64 in 0u64..rounds {
+        let lo: u64 = std.sync.Shared.with(commits, |a| a.load(std.sync.Ordering.Acquire))
+        let res: Result<RunOut, Fail> = try {
+            .Ok(run_raw([blood.clone(), db.clone(), query.clone()], b"", "", .None, 20u64)?)
+        } catch { e => .Err(e) }
+        let hi: u64 = std.sync.Shared.with(commits, |a| a.load(std.sync.Ordering.Acquire)) + 1u64
+        match res {
+            .Ok { value: p } => {
+                if is_ok(p.exit) && p.stderr.len() == 0u64 {
+                    let s: str = std.text.from_utf8_lossy(p.stdout.view_of())
+                    let rows: Vec<str> = std.text.lines(s)
+                    let is_good: bool = if rows.len() == 5u64 {
+                        match parse_i64_opt(rows[1u64]) {
+                            .Some(v) => {
+                                let gi: i64 = 1000000i64 - v
+                                gi >= 0i64 && gi.to_u64() >= lo && gi.to_u64() <= hi && s == transfer_expected(n, gi.to_u64())
+                            },
+                            .None => false,
+                        }
+                    } else {
+                        false
+                    }
+                    if is_good {
+                        correct = correct + 1u64
+                        if hi > lo + 1u64 { overlap = overlap + 1u64 }
+                    } else {
+                        silent = silent + 1u64
+                        if !seen_silent {
+                            seen_silent = true
+                            examples.push("silent: lo=$lo hi=$hi out='${preview(p.stdout.view_of(), 128u64)}'")
+                        }
+                    }
+                } else if is_code(p.exit, 1u8) && p.stdout.len() == 0u64 && bytes_eq_s(p.stderr, "bsqlite: database is locked\n") {
+                    busy = busy + 1u64
+                    if !seen_busy {
+                        seen_busy = true
+                        examples.push("busy: lo=$lo hi=$hi")
+                    }
+                } else {
+                    unexpected = unexpected + 1u64
+                    if !seen_unexp {
+                        seen_unexp = true
+                        examples.push("unexpected: lo=$lo hi=$hi ${exit_str(p.exit)} out='${preview(p.stdout.view_of(), 128u64)}' err='${preview(p.stderr.view_of(), 128u64)}'")
+                    }
+                }
+            },
+            .Err { error } => {
+                unexpected = unexpected + 1u64
+                if !seen_unexp {
+                    seen_unexp = true
+                    examples.push("unexpected: lo=$lo hi=$hi ${error.msg}")
+                }
+            },
+        }
+    }
+    WorkerStats { correct, busy, silent, unexpected, overlap, examples }
+}
+
+priv fn atomic_load(a: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(a, |x| x.load(std.sync.Ordering.Acquire))
+}
+
+priv fn atomic_inc(a: std.sync.Shared<std.sync.Atomic<u64>>) {
+    let _ = std.sync.Shared.with(a, |x| x.fetch_add(1u64, std.sync.Ordering.AcqRel))
+}
+
+priv fn merge_stats(mut dst: WorkerStats, src: WorkerStats) {
+    dst.correct = dst.correct + src.correct
+    dst.busy = dst.busy + src.busy
+    dst.silent = dst.silent + src.silent
+    dst.unexpected = dst.unexpected + src.unexpected
+    dst.overlap = dst.overlap + src.overlap
+    for i: u64 in 0u64..src.examples.len() {
+        dst.examples.push(src.examples[i].clone())
+    }
+}
+
+priv fn transfer_pump(
+    sqlite_bin: str,
+    db: str,
+    tx: str,
+    readers: u64,
+    w_pid: std.sync.Shared<std.sync.Atomic<u64>>,
+    stop_f: std.sync.Shared<std.sync.WaitFlag>,
+    start_f: std.sync.Shared<std.sync.WaitFlag>,
+    done_f: std.sync.Shared<std.sync.WaitFlag>,
+    commits: std.sync.Shared<std.sync.Atomic<u64>>,
+    p_ok: std.sync.Shared<std.sync.Atomic<u64>>,
+    p_blk: std.sync.Shared<std.sync.Atomic<u64>>,
+    r_ok: std.sync.Shared<std.sync.Atomic<u64>>,
+    r_blk: std.sync.Shared<std.sync.Atomic<u64>>,
+    t_ok: std.sync.Shared<std.sync.Atomic<u64>>,
+    t_blk: std.sync.Shared<std.sync.Atomic<u64>>,
+    full_p: std.sync.Shared<std.sync.Atomic<u64>>,
+    failures: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+) needs { std.sys.Process } {
+    let perr: Option<str> = try {
+        let w: ChildPipe = spawn_pipe([sqlite_bin.clone(), "-bail", "-batch", db.clone()], "", 0u64, false)?
+        std.sync.Shared.with(w_pid, |a| a.store(w.child.pid().to_u64(), std.sync.Ordering.Release))
+        let loop_err: Option<str> = try {
+            let hdr: Vec<u8> = bytes_of("PRAGMA busy_timeout=0; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0;\n")
+            try { w.child.write_all(hdr.view_of())? } catch { e => fail io_fail("pump hdr", e) }
+            let l1: Option<Vec<u8>> = cp_read_line(mut w, 15u64)?
+            let l2: Option<Vec<u8>> = cp_read_line(mut w, 15u64)?
+            ensure(l1 is .Some(b1) && bytes_eq_s(b1, "0\n") && l2 is .Some(b2) && bytes_eq_s(b2, "0\n"), "pump pragma init")?
+            while !std.sync.Shared.with(stop_f, |f| f.is_set()) {
+                let i: u64 = atomic_load(commits)
+                let mode: str = if readers > 1u64 {
+                    if i % 17u64 == 16u64 { "TRUNCATE" }
+                    else if i % 11u64 == 10u64 { "RESTART" }
+                    else { "PASSIVE" }
+                } else {
+                    "PASSIVE"
+                }
+                let msg: Vec<u8> = bytes_of("${tx}PRAGMA wal_checkpoint($mode);\n")
+                try { w.child.write_all(msg.view_of())? } catch { e => fail io_fail("pump tx", e) }
+                let rl: Option<Vec<u8>> = cp_read_line(mut w, 30u64)?
+                let line_s: str = match rl {
+                    .Some(b) => trim_bytes_str(b.view_of()),
+                    .None => fail die("pump EOF on checkpoint"),
+                }
+                let row: Vec<str> = split_byte(line_s, 124u8)
+                ensure(row.len() == 3u64 && (row[0u64] == "0" || row[0u64] == "1"), "pump bad row: $line_s")?
+                let r1v: u64 = parse_u64_req(row[1u64], "pump r1")?
+                let r2v: u64 = parse_u64_req(row[2u64], "pump r2")?
+                let is_blk: bool = row[0u64] == "1"
+                atomic_inc(commits)
+                if mode == "PASSIVE" {
+                    if is_blk { atomic_inc(p_blk) } else { atomic_inc(p_ok) }
+                    if r1v == r2v && r2v > 0u64 { atomic_inc(full_p) }
+                } else if mode == "RESTART" {
+                    if is_blk { atomic_inc(r_blk) } else { atomic_inc(r_ok) }
+                } else {
+                    if is_blk { atomic_inc(t_blk) } else { atomic_inc(t_ok) }
+                }
+                std.sync.Shared.with(start_f, |f| f.notify_all())
+            }
+            .None
+        } catch { Fail { msg } => .Some(msg) }
+        if loop_err is .Some(msg) {
+            cp_abort(move w)
+            fail Fail { msg }
+        }
+        let wr: RunOut = cp_finish(move w, 10u64)?
+        ensure(is_ok(wr.exit), "pump writer exit ${exit_str(wr.exit)}: ${preview(wr.stderr.view_of(), 400u64)}")?
+        .None
+    } catch { Fail { msg } => .Some(msg) }
+    if perr is .Some(msg) {
+        std.sync.Shared.with_mutex(failures, |mut v| { v.push(msg.clone()) })
+    }
+    std.sync.Shared.with(start_f, |f| f.notify_all())
+    std.sync.Shared.with(done_f, |f| f.notify_all())
+}
+
+priv fn transfer(ctx: EnvCtx, folder: str, readers: u64) needs { std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Fail } {
+    let rounds: u64 = if readers == 1u64 { 1000u64 } else { 350u64 }
+    let attempts: u64 = rounds * readers
+    let db: str = "$folder/transfer-$readers.db"
+    let n: u64 = 4096u64
+    let _ = run_sqlite(ctx, db, "PRAGMA page_size=1024; PRAGMA journal_mode=wal;\n        CREATE TABLE accounts(id INTEGER PRIMARY KEY, balance INT NOT NULL, pad TEXT);\n        WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<$n)\n        INSERT INTO accounts SELECT n,1000000,hex(zeroblob(100)) FROM r;\n        CREATE INDEX by_id ON accounts(id DESC, balance);")?
+    let query: str = "SELECT sum(balance) FROM accounts NOT INDEXED;SELECT balance FROM accounts WHERE id IN (1,4096) ORDER BY id;SELECT balance FROM accounts INDEXED BY by_id WHERE id<=1;SELECT balance FROM accounts INDEXED BY by_id WHERE id>=4096;"
+    ensure(bytes_eq_s(run_sqlite(ctx, db, query)?, transfer_expected(n, 0u64)), "transfer init query")?
+
+    let commits = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move commits)
+    let p_ok = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move p_ok)
+    let p_blk = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move p_blk)
+    let r_ok = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move r_ok)
+    let r_blk = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move r_blk)
+    let t_ok = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move t_ok)
+    let t_blk = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move t_blk)
+    let full_p = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move full_p)
+    let w_pid = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move w_pid)
+    let stop_f = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release_with(move stop_f, |move w| std.sync.WaitFlag.close(move w))
+    let start_f = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release_with(move start_f, |move w| std.sync.WaitFlag.close(move w))
+    let done_f = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release_with(move done_f, |move w| std.sync.WaitFlag.close(move w))
+    let barrier = std.sync.Shared.new<std.sync.Barrier>(std.sync.Barrier.new(readers))
+    defer std.sync.Shared.release(move barrier)
+    let failures = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    defer std.sync.Shared.release_mutex(move failures)
+
+    let sqlite_bin: str = ctx.sqlite.clone()
+    let blood_bin: str = ctx.blood.clone()
+    let tx: str = "BEGIN IMMEDIATE;\nUPDATE accounts SET balance=balance-1 WHERE id=1;\nUPDATE accounts SET balance=balance+1 WHERE id=4096;\nCOMMIT;\n"
+
+    let total: WorkerStats = WorkerStats { correct: 0u64, busy: 0u64, silent: 0u64, unexpected: 0u64, overlap: 0u64, examples: Vec.new() }
+    let d_commits: u64 = 0u64
+    let d_p_ok: u64 = 0u64
+    let d_p_blk: u64 = 0u64
+    let d_r_ok: u64 = 0u64
+    let d_r_blk: u64 = 0u64
+    let d_t_ok: u64 = 0u64
+    let d_t_blk: u64 = 0u64
+    let d_full_p: u64 = 0u64
+    let start_ok: bool = false
+
+    scope {
+        let pump_task = fork { transfer_pump(sqlite_bin, db, tx, readers, w_pid, stop_f, start_f, done_f, commits, p_ok, p_blk, r_ok, r_blk, t_ok, t_blk, full_p, failures) }
+
+        let _ = std.sync.Shared.with(start_f, |f| f.wait_timeout(10u64 * NS_SEC))
+        let has_fail_early: bool = std.sync.Shared.with_mutex(failures, |mut v| v.len() > 0u64)
+        start_ok = !has_fail_early && atomic_load(commits) > 0u64
+        let b_commits: u64 = atomic_load(commits)
+        let b_p_ok: u64 = atomic_load(p_ok)
+        let b_p_blk: u64 = atomic_load(p_blk)
+        let b_r_ok: u64 = atomic_load(r_ok)
+        let b_r_blk: u64 = atomic_load(r_blk)
+        let b_t_ok: u64 = atomic_load(t_ok)
+        let b_t_blk: u64 = atomic_load(t_blk)
+        let b_full_p: u64 = atomic_load(full_p)
+
+        if start_ok {
+            if readers == 1u64 {
+                let s0: WorkerStats = transfer_reader(blood_bin, db, query, n, rounds, commits, barrier)
+                merge_stats(mut total, s0)
+            } else {
+                let w0 = fork { transfer_reader(blood_bin, db, query, n, rounds, commits, barrier) }
+                let w1 = fork { transfer_reader(blood_bin, db, query, n, rounds, commits, barrier) }
+                let w2 = fork { transfer_reader(blood_bin, db, query, n, rounds, commits, barrier) }
+                let w3 = fork { transfer_reader(blood_bin, db, query, n, rounds, commits, barrier) }
+                merge_stats(mut total, std.tasks.Task.join_ok(move w0))
+                merge_stats(mut total, std.tasks.Task.join_ok(move w1))
+                merge_stats(mut total, std.tasks.Task.join_ok(move w2))
+                merge_stats(mut total, std.tasks.Task.join_ok(move w3))
+            }
+        }
+        d_commits = atomic_load(commits) - b_commits
+        d_p_ok = atomic_load(p_ok) - b_p_ok
+        d_p_blk = atomic_load(p_blk) - b_p_blk
+        d_r_ok = atomic_load(r_ok) - b_r_ok
+        d_r_blk = atomic_load(r_blk) - b_r_blk
+        d_t_ok = atomic_load(t_ok) - b_t_ok
+        d_t_blk = atomic_load(t_blk) - b_t_blk
+        d_full_p = atomic_load(full_p) - b_full_p
+
+        std.sync.Shared.with(stop_f, |f| f.notify_all())
+        if !std.sync.Shared.with(done_f, |f| f.wait_timeout(10u64 * NS_SEC)) {
+            let pid: u64 = atomic_load(w_pid)
+            if pid > 0u64 {
+                let _ = (try std.sys.Process.kill(pid, std.sys.SIGKILL)).ok()
+            }
+        }
+        std.tasks.Task.join_ok(move pump_task)
+    }
+
+    let fail_msgs: Vec<str> = std.sync.Shared.with_mutex(failures, |mut v| v.clone())
+    ensure(start_ok && fail_msgs.len() == 0u64, "transfer pump failed: ${join_str(fail_msgs, "; ")}")?
+    say("transfer readers=$readers attempts=$attempts correct=${total.correct} busy=${total.busy} silent=${total.silent} unexpected=${total.unexpected} overlap=${total.overlap} commits=$d_commits PASSIVE_ok=$d_p_ok PASSIVE_blocked=$d_p_blk RESTART_ok=$d_r_ok RESTART_blocked=$d_r_blk TRUNCATE_ok=$d_t_ok TRUNCATE_blocked=$d_t_blk full_passive=$d_full_p errors=[${join_str(total.examples, "; ")}]")
+    ensure(d_commits >= 500u64 && d_full_p > 0u64 && total.overlap > 0u64, "transfer coverage too low")?
+    if readers > 1u64 {
+        ensure(d_r_blk + d_r_ok > 0u64, "transfer missing RESTART")?
+        ensure(d_t_blk + d_t_ok > 0u64, "transfer missing TRUNCATE")?
+    }
+    ensure(total.correct == attempts, "transfer correct=${total.correct} != $attempts")?
+    let final_c: u64 = atomic_load(commits)
+    let exp_f: str = transfer_expected(n, final_c)
+    check_s(ctx, db, query, exp_f)?
+    ensure(bytes_eq_s(run_sqlite(ctx, db, "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA integrity_check;")?, "0\t0\t0\nok\n"), "transfer truncate")?
+    ensure(bytes_eq_s(run_blood(ctx, db, query)?, exp_f), "transfer post-truncate blood")?
+    say("transfer after close: TRUNCATE ok, integrity ok, exact table + index endpoints, no lost commits")
+}
+
+priv fn preflight(ctx: EnvCtx, folder: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fail } {
+    let db: str = "$folder/batch.db"
+    let _ = run_sqlite(ctx, db, r#"
+        CREATE TABLE big(id INTEGER PRIMARY KEY, pad TEXT);
+        CREATE TABLE w(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;
+        CREATE INDEX wx ON w(v);
+        CREATE INDEX wp ON w(v) WHERE v>0;
+        INSERT INTO w VALUES('one',1);
+        CREATE VIEW bad_view AS SELECT missing FROM big;
+        WITH RECURSIVE r(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM r WHERE i<89)
+        INSERT INTO big SELECT i, replace(hex(zeroblob(512)), '0', 'X') FROM r;
+    "#)?
+    let before: Vec<FileSnap> = files_snap(db)?
+    let x1024: str = std.text.repeat("X", 1024u64)
+    let pfx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(92000u64)
+    pfx.push_str("id\tpad\n")
+    for i: u64 in 1u64..90u64 {
+        pfx.push_str("$i\t$x1024\n")
+    }
+    ensure(pfx.len() == 91490u64, "preflight prefix len ${pfx.len()}")?
+    let pfx_v: Vec<u8> = std.bytes.Bytes.into_vec(move pfx)
+
+    let valid: RunOut = run_raw([ctx.blood.clone(), "--header", db.clone(), "SELECT id, pad FROM big; WITH c AS (SELECT id FROM big) SELECT count(*) AS n FROM c"], b"", "", .None, 15u64)?
+    let want_v: Vec<u8> = concat_bytes(pfx_v.view_of(), b"n\n89\n")
+    ensure(is_ok(valid.exit) && bytes_eq_v(valid.stdout, want_v) && valid.stderr.len() == 0u64, "preflight valid")?
+    let indexed: RunOut = run_raw([ctx.blood.clone(), "--header", db.clone(), "SELECT id, pad FROM big; SELECT k FROM w INDEXED BY wx WHERE v=1"], b"", "", .None, 15u64)?
+    let want_ix: Vec<u8> = concat_bytes(pfx_v.view_of(), b"k\none\n")
+    ensure(is_ok(indexed.exit) && bytes_eq_v(indexed.stdout, want_ix) && indexed.stderr.len() == 0u64, "preflight indexed")?
+
+    let tails: [str; 14] = [
+        "SELECT nosuch_col FROM big",
+        "SELECT * FROM nosuch_tbl",
+        "WITH c AS (SELECT id FROM big) SELECT missing FROM c",
+        "WITH c AS (SELECT missing FROM big) SELECT * FROM c",
+        "SELECT id FROM big UNION ALL SELECT id,pad FROM big",
+        "SELECT k FROM w INDEXED BY wp WHERE v=1",
+        "SELECT k FROM w INDEXED BY no_such_index",
+        "SELECT * FROM (SELECT missing FROM big)",
+        "SELECT (SELECT missing FROM big)",
+        "SELECT * FROM bad_view",
+        "SELECT 1+",
+        "PRAGMA journal_mode extra",
+        "PRAGMA main.synchronous = FULL junk",
+        "PRAGMA wal_checkpoint(TRUNCATE) extra",
+    ]
+    for ti: u64 in 0u64..14u64 {
+        let p: RunOut = run_raw([ctx.blood.clone(), "--header", db.clone(), "SELECT id, pad FROM big; ${tails[ti]}"], b"", "", .None, 15u64)?
+        ensure(is_code(p.exit, 1u8) && p.stdout.len() == 0u64 && bytes_starts_s(p.stderr.view_of(), "bsqlite: "),
+            "preflight tail '${tails[ti]}': ${exit_str(p.exit)} out=${p.stdout.len()} err='${preview(p.stderr.view_of(), 200u64)}'")?
+        ensure(snap_eq(files_snap(db)?, before), "preflight mutated files")?
+    }
+    let rt: RunOut = run_raw([ctx.blood.clone(), "--header", db.clone(), "SELECT id, pad FROM big; SELECT abs(-9223372036854775808)"], b"", "", .None, 15u64)?
+    ensure(is_code(rt.exit, 1u8) && bytes_contains_s(rt.stderr.view_of(), "integer overflow") && rt.stdout.len() == 0u64,
+        "preflight runtime overflow: ${exit_str(rt.exit)} out=${rt.stdout.len()}")?
+    say("read preflight: 14 late errors, zero stdout, exact files; valid 91495 bytes, runtime overflow zero stdout")
+}
+
+@derive(Copy)
+priv struct StrictCounts {
+    priv valid: u64,
+    priv valid_bytes: u64,
+    priv rejected: u64,
+    priv stock_prefix: u64,
+    priv blood_prefix: u64,
+}
+
+priv fn strict_parity(
+    ctx: EnvCtx,
+    scratch: str,
+    mut counts: StrictCounts,
+    sql: str,
+    tag: str,
+    ok: bool,
+    header: bool,
+    left: str,
+    right: str,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Fail } {
+    let argv: Vec<str> = if header {
+        [ctx.blood.clone(), "--header", left.clone()]
+    } else {
+        [ctx.blood.clone(), left.clone()]
+    }
+    let ref_argv: Vec<str> = [
+        ctx.sqlite.clone(), "-init", "/dev/null", "-bail", "-batch", "-noheader",
+        "-cmd", ".mode list --escape off", "-cmd", r#".separator "\t""#,
+    ]
+    if header {
+        ref_argv.push("-cmd")
+        ref_argv.push(".headers on")
+    }
+    ref_argv.push(right.clone())
+    let env: Vec<str> = env_copy()
+    env_set(mut env, "TMPDIR", scratch)
+    let sv: Vec<u8> = bytes_of(sql)
+    let a: RunOut = run_raw(argv, sv.view_of(), "", .Some(env.clone()), 15u64)?
+    let b: RunOut = run_raw(ref_argv, sv.view_of(), "", .Some(env), 15u64)?
+    ensure(fs_list(scratch)?.len() == 0u64, "scratch not empty after $tag")?
+    if ok {
+        ensure(is_ok(a.exit) && is_ok(b.exit) && a.stderr.len() == 0u64 && b.stderr.len() == 0u64,
+            "strict ok $tag: a=${exit_str(a.exit)}/${preview(a.stderr.view_of(), 200u64)} b=${exit_str(b.exit)}/${preview(b.stderr.view_of(), 200u64)}")?
+        ensure(bytes_eq_v(a.stdout, b.stdout), "strict stdout mismatch $tag")?
+        counts.valid = counts.valid + 1u64
+        counts.valid_bytes = counts.valid_bytes + a.stdout.len()
+    } else {
+        ensure(!is_ok(b.exit) && b.stderr.len() > 0u64, "strict stock expected fail $tag")?
+        ensure(is_code(a.exit, 1u8) && a.stdout.len() == 0u64 && bytes_starts_s(a.stderr.view_of(), "bsqlite: "),
+            "strict blood fail $tag: ${exit_str(a.exit)} out=${a.stdout.len()} err='${preview(a.stderr.view_of(), 200u64)}'")?
+        if tag == "busy" {
+            ensure(bytes_contains_s(a.stderr.view_of(), "locked") && bytes_contains_s(b.stderr.view_of(), "locked"), "strict busy msg")?
+        }
+        if tag == "overflow" {
+            ensure(bytes_contains_s(a.stderr.view_of(), "overflow") && bytes_contains_s(b.stderr.view_of(), "overflow"), "strict overflow msg")?
+        }
+        if tag == "late leaf" {
+            ensure(bytes_contains_s(a.stderr.view_of(), "malformed"), "strict late leaf msg")?
+        }
+        counts.rejected = counts.rejected + 1u64
+        if b.stdout.len() > 0u64 { counts.stock_prefix = counts.stock_prefix + 1u64 }
+        if a.stdout.len() > 0u64 { counts.blood_prefix = counts.blood_prefix + 1u64 }
+        if tag == "late leaf" || tag == "overflow" || tag == "autocommit" {
+            ensure(b.stdout.len() > 65536u64, "strict stock_prefix <= 65536 for $tag: ${b.stdout.len()}")?
+        }
+    }
+    a.stdout
+}
+
+priv fn strict_output(ctx: EnvCtx, folder: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Fail } {
+    let db: str = "$folder/stdout.db"
+    let stock: str = "$folder/stdout-ref.db"
+    let scratch: str = "$folder/spool"
+    fs_mkdir(scratch)?
+    let _ = run_sqlite(ctx, db, "PRAGMA page_size=4096; CREATE TABLE big(id INTEGER PRIMARY KEY, pad TEXT);\n        WITH RECURSIVE t(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM t WHERE n<320)\n        INSERT INTO big SELECT n, hex(zeroblob(512)) FROM t;")?
+    fs_copy(db, stock)?
+    let prefix: str = "SELECT id,pad FROM big NOT INDEXED;"
+    let counts: StrictCounts = StrictCounts { valid: 0u64, valid_bytes: 0u64, rejected: 0u64, stock_prefix: 0u64, blood_prefix: 0u64 }
+    for hi: u64 in 0u64..2u64 {
+        let hdr: bool = hi == 1u64
+        let _ = strict_parity(ctx, scratch, mut counts, "${prefix}SELECT count(*) AS n FROM big;", "scan", true, hdr, db, stock)?
+        let _ = strict_parity(ctx, scratch, mut counts, "SELECT * FROM big WHERE 0; SELECT * FROM big ORDER BY id LIMIT 0;SELECT id FROM big LIMIT 1 OFFSET 500; SELECT pad FROM big WHERE 0 UNION ALL SELECT pad FROM big WHERE 0;", "empty", true, hdr, db, stock)?
+        let _ = strict_parity(ctx, scratch, mut counts, "SELECT id FROM big ORDER BY id DESC LIMIT 3;SELECT id AS k FROM big WHERE id=3 UNION ALL SELECT id FROM big WHERE id=5;SELECT count(*),sum(id) FROM big;", "buffered", true, hdr, db, stock)?
+    }
+    let saved: Vec<FileSnap> = files_snap(db)?
+    let tails: [str; 7] = [
+        "SELECT 1+",
+        "SELECT 'incomplete",
+        "SELECT id FROM",
+        "SELECT (SELECT 1",
+        "PRAGMA main.user_version(",
+        "SELECT missing FROM big",
+        "SELECT * FROM missing",
+    ]
+    for ti: u64 in 0u64..7u64 {
+        let _ = strict_parity(ctx, scratch, mut counts, "$prefix${tails[ti]}", "partial/binding", false, true, db, stock)?
+    }
+    let _ = strict_parity(ctx, scratch, mut counts, "${prefix}SELECT abs(-9223372036854775808);", "overflow", false, false, db, stock)?
+    let _ = strict_parity(ctx, scratch, mut counts, "SELECT pad,CASE WHEN id=310 THEN abs(-9223372036854775808) ELSE id END FROM big;", "overflow", false, true, db, stock)?
+    let _ = strict_parity(ctx, scratch, mut counts, "BEGIN; UPDATE big SET pad=pad||'x' RETURNING id,pad; INSERT INTO big VALUES(1,'dup');", "transaction", false, false, db, stock)?
+    let _ = strict_parity(ctx, scratch, mut counts, "BEGIN; UPDATE big SET pad=pad||'x' RETURNING id,pad; PRAGMA synchronous=FULL;", "transaction", false, true, db, stock)?
+    ensure(snap_eq(files_snap(db)?, saved), "strict saved mutated")?
+
+    let invalid: str = "$folder/malformed.db"
+    let bad1: str = std.text.repeat("not a SQLite database", 16u64)
+    fs_write_str(invalid, bad1)?
+    let _ = strict_parity(ctx, scratch, mut counts, "SELECT 1; SELECT * FROM big;", "malformed", false, false, invalid, invalid)?
+    let orig_db: Vec<u8> = fs_read(db)?
+    fs_write_slice(invalid, orig_db.view_of()[0u64..90u64])?
+    let _ = strict_parity(ctx, scratch, mut counts, "SELECT 1; SELECT * FROM big;", "malformed", false, false, invalid, invalid)?
+
+    let data: std.bytes.Bytes = std.bytes.Bytes.from_vec(move orig_db)
+    let root_b: Vec<u8> = run_sqlite(ctx, db, "SELECT rootpage FROM sqlite_schema WHERE name='big'")?
+    let root_p: u64 = parse_u64_req(std.text.from_utf8_lossy(root_b.view_of()), "rootpage")?
+    let pos: u64 = (root_p - 1u64) * 4096u64
+    while data.byte(pos) == 5u8 {
+        let next_p: u64 = u32_be(data.view_of(), pos + 8u64)
+        pos = (next_p - 1u64) * 4096u64
+    }
+    ensure(data.byte(pos) == 13u8, "expected table leaf 13")?
+    data.set(pos, 0u8)
+    fs_write(invalid, std.bytes.Bytes.into_vec(move data))?
+    let _ = strict_parity(ctx, scratch, mut counts, prefix, "late leaf", false, true, invalid, invalid)?
+
+    {
+        let h: std.os.Fd = try { std.sys.Fs.open(db, std.sys.OpenHow.ReadWrite)? } catch { e => fail io_fail("open strict db", e) }
+        defer std.sys.Fs.close_quiet(move h)
+        ensure(try_lock(h, std.os.FlockMode.RangeExclusive { start: 0x40000000u64, len: 512u64 })?, "lock strict busy")?
+        let _ = strict_parity(ctx, scratch, mut counts, "SELECT 1; SELECT count(*) FROM big;", "busy", false, false, db, db)?
+        let _ = strict_parity(ctx, scratch, mut counts, "SELECT 1; UPDATE big SET pad='x';", "busy", false, false, db, db)?
+    }
+    ensure(snap_eq(files_snap(db)?, saved), "strict saved after busy")?
+
+    let pv: Vec<u8> = bytes_of(prefix)
+    let bin1: Vec<u8> = concat_bytes(pv.view_of(), b"\x00SELECT 2")
+    let bp1: RunOut = run_raw(cmd_blood(ctx, db), bin1.view_of(), "", .None, 15u64)?
+    ensure(is_code(bp1.exit, 2u8) && bp1.stdout.len() == 0u64 && bp1.stderr.len() > 0u64, "strict nul input")?
+    let bin2: Vec<u8> = concat_bytes(pv.view_of(), b"\xff")
+    let bp2: RunOut = run_raw(cmd_blood(ctx, db), bin2.view_of(), "", .None, 15u64)?
+    ensure(is_code(bp2.exit, 2u8) && bp2.stdout.len() == 0u64 && bp2.stderr.len() > 0u64, "strict 0xff input")?
+    let bad_env: Vec<str> = env_copy()
+    env_set(mut bad_env, "TMPDIR", "$scratch/absent")
+    let bp3: RunOut = run_raw(cmd_blood(ctx, db), pv.view_of(), "", .Some(bad_env), 15u64)?
+    ensure(is_code(bp3.exit, 1u8) && bp3.stdout.len() == 0u64 && bp3.stderr.len() > 0u64, "strict absent tmpdir")?
+
+    let _ = strict_parity(ctx, scratch, mut counts, "UPDATE big SET pad=pad||'!' RETURNING pad; INSERT INTO big VALUES(1,'dup');", "autocommit", false, true, db, stock)?
+    let dur: Vec<u8> = strict_parity(ctx, scratch, mut counts, "SELECT sum(length(pad)) FROM big;", "durable", true, false, db, stock)?
+    ensure(bytes_eq_s(dur, "328000\n"), "strict durable")?
+    check_s(ctx, db, "SELECT sum(length(pad)) FROM big;", "328000\n")?
+    say("strict stdout vs stock valid=${counts.valid} valid_bytes=${counts.valid_bytes} rejected=${counts.rejected} stock_prefix=${counts.stock_prefix} blood_prefix=${counts.blood_prefix} including partial input, Busy, malformed page 1/late leaf, overflow, RETURNING; +3 binary/scratch failures zero stdout")
+}
+
+priv fn persisted_index(ctx: EnvCtx, folder: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fail } {
+    let db: str = "$folder/persistent.db"
+    let _ = run_sqlite(ctx, db, "PRAGMA journal_mode=WAL;\n.filectrl persist_wal 1\nPRAGMA journal_size_limit=-1;\nCREATE TABLE t(id INTEGER PRIMARY KEY, n INT);\nINSERT INTO t VALUES(1,9),(2,11);\n")?
+    let saved: Vec<FileSnap> = files_snap(db)?
+    let shm: Vec<u8> = snap_get(saved, "-shm")?
+    let sv: [u8] = shm.view_of()
+    ensure(sv.len == 32768u64 && std.bytes.eq(sv[0u64..48u64], sv[48u64..96u64]) && any_nonzero(sv, 0u64, 48u64), "persist shm header")?
+    ensure(snap_get(saved, "-wal")?.len() > 32u64, "persist wal len")?
+    ensure(bytes_eq_s(run_blood(ctx, db, "SELECT sum(n) FROM t")?, "20\n"), "persist read")?
+    ensure(snap_eq(files_snap(db)?, saved), "persist read mutated")?
+    // Writable CREATE INDEX fails Unsupported without poisoning, so close runs
+    // wal_close and checkpoints/retires the idle sidecars (matching SQLite 3.55.0).
+    ensure(run_blood_opt(ctx, db, "CREATE INDEX expr ON t(n+1)", false)?.len() == 0u64, "persist reject")?
+    ensure(!fs_exists("$db-wal")? && !fs_exists("$db-shm")?, "persist reject left sidecars")?
+    check_s(ctx, db, "SELECT sum(n) FROM t", "20\n")?
+    let db_upd: str = "$folder/persistent-upd.db"
+    write_snap(saved, db_upd)?
+    let _ = run_blood(ctx, db_upd, "UPDATE t SET n=n+1;")?
+    ensure(!fs_exists("$db_upd-wal")? && !fs_exists("$db_upd-shm")?, "persist update left sidecars")?
+    check_s(ctx, db_upd, "SELECT sum(n) FROM t", "22\n")?
+    let _ = run_sqlite(ctx, db_upd, "INSERT INTO t VALUES(3,20);")?
+    check_s(ctx, db_upd, "SELECT sum(n) FROM t", "42\n")?
+    say("stock PERSIST_WAL: nonzero idle index and WAL read unchanged, writable close checkpoints and retires sidecars, stock rebuilds and commits")
+
+    let pa: [str; 4] = ["", "", "-journal", ""]
+    let pb: [str; 4] = ["-wal", "-journal", "-wal", "-shm"]
+    for i: u64 in 0u64..4u64 {
+        let adb: str = "$folder/alias-$i.db"
+        if pb[i] == "-shm" {
+            let _ = run_sqlite(ctx, adb, "PRAGMA page_size=16384; PRAGMA journal_mode=WAL; CREATE TABLE t(x);")?
+            ensure(fs_size(adb)? == 32768u64, "alias shm size")?
+            fs_unlink_ok("$adb-shm")
+        } else {
+            fs_touch("$adb${pa[i]}")?
+        }
+        fs_link("$adb${pa[i]}", "$adb${pb[i]}")?
+        let asaved: Vec<FileSnap> = files_snap(adb)?
+        let p: RunOut = run_raw([ctx.blood.clone(), adb.clone(), "CREATE TABLE fresh(v INT)"], b"", "", .None, 15u64)?
+        ensure(is_code(p.exit, 1u8) && p.stdout.len() == 0u64 && bytes_contains_s(p.stderr.view_of(), "i/o error"),
+            "alias $i failed: ${exit_str(p.exit)} '${preview(p.stderr.view_of(), 200u64)}'")?
+        ensure(snap_eq(files_snap(adb)?, asaved), "alias $i mutated")?
+    }
+    say("aliased journal, WAL, shm and main: four rejected writes, exact files")
+}
+
+priv fn run_all(blood: str, sqlite: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Fail } {
+    let ver_r: RunOut = run_raw([sqlite.clone(), "-version"], b"", "", .None, 15u64)?
+    ensure(is_ok(ver_r.exit), "sqlite3 -version failed")?
+    let version: str = trim_bytes_str(ver_r.stdout.view_of())
+    let darwin: bool = std.os.macos()
+    if darwin {
+        ensure(sqlite == "/usr/bin/sqlite3" && std.text.contains(version, "aapl"), "unexpected darwin sqlite3: $sqlite ($version)")?
+    } else {
+        ensure(std.text.starts_with(version, "3.54.0 ") && std.text.contains(version, "be8d059e9a49089ab2dce5ed26dd87aaf598fdc5fbe0b107c0dd758464bcd5e3"),
+            "unexpected linux sqlite3 version: $version")?
+    }
+    say(version)
+
+    let base: str = std.sys.temp_dir()
+    let (pid, nonce): (i32, u64) = std.sys.Fs.temp_seed("bsqlite-acid")
+    let raw_dir: str = "$base/bsqlite-acid-${pid}-${nonce}"
+    try { std.sys.Fs.create_dir_mode(raw_dir, 448u32)? } catch { e => fail io_fail("mkdtemp", e) }
+    defer { let _ = try std.sys.Fs.remove_tree(raw_dir) }
+    let directory: str = try { std.sys.Fs.resolve(raw_dir)? } catch { e => fail io_fail("resolve tmp", e) }
+
+    let ctx: EnvCtx = EnvCtx { blood: blood.clone(), sqlite: sqlite.clone(), probe: "$directory/cut.dylib", darwin }
+    if darwin {
+        build_probe(ctx)?
+    }
+    oracle(ctx, directory)?
+    edge_cases(ctx, directory)?
+    refusals(ctx, directory)?
+    crashes(ctx, directory)?
+    stock_crashes(ctx, directory)?
+    concurrency_and_aliases(ctx, directory)?
+    roundtrips(ctx, directory)?
+    interop_edges(ctx, directory)?
+    settings_and_empty(ctx, directory)?
+    composite_keys(ctx, directory)?
+    reserved_pages(ctx, directory)?
+    kill_matrix(ctx, directory)?
+    pinned_reader(ctx, directory)?
+    saturated_marks(ctx, directory)?
+    transfer(ctx, directory, 1u64)?
+    transfer(ctx, directory, 4u64)?
+    preflight(ctx, directory)?
+    strict_output(ctx, directory)?
+    persisted_index(ctx, directory)?
+}

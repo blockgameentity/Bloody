@@ -1,0 +1,1568 @@
+/// The outside judge for emitted IR: the LLVM that will build the program, run over the modules
+/// the emitter hands the linker. Every other test in this folder reads the text we wrote; this one
+/// asks `clang-23` whether it is IR at all, so an operand bundle or a `phi` ladder LLVM rejects
+/// fails here instead of at link time on a fresh box.
+namespace compiler;
+
+/// The oldest clang that judges the IR we emit: `@llvm.assume`'s operand-bundle form changed in
+/// LLVM 23, and Ubuntu ships 18 as a bare `clang`, which accepts the form 23 refuses.
+pub const IR_JUDGE_MIN_LLVM: u64 = 23;
+
+/// `$name` from the environment, or empty when nothing set it.
+pub fn ir_judge_env(name: str) -> str needs { std.os.Libc } {
+    if name.starts_with("BLOOD_") { return provide { std.sys.SystemEnv } { std.sys.env_knob(name[6u64..name.len]) } ?? "" }
+    provide { std.sys.SystemEnv } { std.sys.Env.var(name) } ?? ""
+}
+
+/// The clang major `<cc> --version` reports: 0 when this box cannot run `cc` at all.
+pub fn ir_judge_major(cc: str) -> u64 needs { std.os.Libc } {
+    if cc.len == 0 { return 0 }
+    let cmd = std.sys.command(cc)
+    std.sys.arg(mut cmd, "--version")
+    let ran: Option<std.sys.Output> = try {
+        Option.Some(provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? })
+    } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    let .Some(out) = ran else { return 0 }
+    if !(out.status is std.sys.Exit.Code { code: 0 }) { return 0 }
+    blood.drive_core.clang_version_major(out.stdout) ?? 0
+}
+
+/// Whether a named judge whose `--version` reports `major` may answer on this OS: LLVM 23 or
+/// newer on GNU/Linux, and any working clang (`major > 0`) on non-Linux hosts -- both macOS (whose
+/// Apple clang counts a different major) and Windows (where CI ships LLVM 21.1.8). On GNU/Linux a
+/// `BLOOD_CC=clang-18` therefore never answers: it parses IR 23 refuses and would green-light a
+/// module the real judge rejects.
+pub fn ir_judge_named_ok(major: u64, linux: bool) -> bool { major >= IR_JUDGE_MIN_LLVM || (!linux && major > 0) }
+
+/// The compiler that judges emitted IR: `$BLOOD_CC` when the harness names one, else the LLVM 23
+/// `clang-23` (or Scoop LLVM 23 on Windows), else on non-Linux hosts a working fallback (`clang` on
+/// macOS; `find_clang()` or Scoop `clang.exe` on Windows). On GNU/Linux a named judge must be LLVM
+/// 23 or newer: Ubuntu's bare `clang` is 18, and a `BLOOD_CC=clang-18` harness would otherwise
+/// downgrade the judge that parses IR 23 refuses. Non-Linux hosts -- macOS (whose Apple clang
+/// counts a different major) and Windows (which ships LLVM 21.1.8) -- intentionally allow a named
+/// judge below the minimum when `major > 0`. On GNU/Linux the
+/// fallback never reaches a bare `clang` either. Empty when the box has no judge at all, which
+/// every test here fails on: a silent skip is the rot this file exists to stop.
+/// Null output object path for `clang -c ... -o <null>`: bare `"NUL"` on Windows (never
+/// `"\\\\.\\NUL"`), `"/dev/null"` elsewhere.
+pub fn ir_judge_null_out() -> str {
+    if std.os.windows() { "NUL" } else { "/dev/null" }
+}
+
+/// Host target triple for IR judge tests (ignoring `BLOOD_NATIVE_TARGET`).
+pub fn ir_judge_host_target() -> str {
+    blood.drive_core.physical_host_target().triple()
+}
+
+pub fn ir_judge_cc() -> str needs { std.os.Libc } {
+    let named = ir_judge_env("BLOOD_CC")
+    if named != "" && ir_judge_named_ok(ir_judge_major(named), std.os.linux()) { return named.clone() }
+    if std.os.windows() {
+        let profile = ir_judge_env("USERPROFILE")
+        if profile != "" {
+            let scoop_cc = "$profile\\scoop\\apps\\llvm\\current\\bin\\clang.exe"
+            if ir_judge_major(scoop_cc) >= IR_JUDGE_MIN_LLVM { return scoop_cc }
+        }
+        let found = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.r#test.find_clang() }
+        if found != "" && ir_judge_major(found) > 0 { return found }
+        if profile != "" {
+            let scoop_cc = "$profile\\scoop\\apps\\llvm\\current\\bin\\clang.exe"
+            if ir_judge_major(scoop_cc) > 0 { return scoop_cc }
+        }
+        return ""
+    }
+    let newest: str = for cand in [
+        "/usr/bin/clang-23", "/usr/lib/llvm-23/bin/clang", "/bin/clang-23", "clang-23",
+        "/opt/homebrew/opt/llvm@23/bin/clang", "/usr/local/opt/llvm@23/bin/clang",
+    ] {
+        if ir_judge_major(cand) >= IR_JUDGE_MIN_LLVM { break cand.clone() }
+    } else { "" }
+    if newest != "" { return newest }
+    if std.os.linux() { return "" }
+    if ir_judge_major("clang") > 0 { return "clang" }
+    ""
+}
+
+/// `ir_judge_cc()` plus, on GNU/Linux, one installed clang per distinct legacy LLVM major in
+/// `18..=21` (preferring an explicit `BLOOD_CC`, then `clang-18`..`clang-21`, then bare `clang`).
+/// Keeps `ir_judge_cc()`'s LLVM 23 floor intact while letting tests for LLVM 18-21 lowering bugs
+/// run against older installed backends too. Non-Linux hosts already accept `BLOOD_CC` below 23
+/// (and Apple clang uses its own major numbering).
+priv fn ir_judge_ccs_with_legacy() -> Vec<(str, str)> needs { std.os.Libc } {
+    let primary = ir_judge_cc()
+    if primary == "" { return [] }
+    let out: Vec<(str, str)> = [(primary.clone(), "p")]
+    if !std.os.linux() { return out }
+    let seen: Vec<u64> = [ir_judge_major(primary)]
+    let groups: Vec<(u64, Vec<str>)> = [(0, [ir_judge_env("BLOOD_CC")])]
+    for want in [18u64, 19u64, 20u64, 21u64] {
+        groups.push((want, ["/usr/bin/clang-$want", "/usr/lib/llvm-$want/bin/clang", "clang-$want"]))
+    }
+    groups.push((0, ["clang"]))
+    for (want, cands) in groups {
+        if want != 0 && (for s in seen { if s == want { break true } } else { false }) { continue }
+        for cand in cands {
+            let major = ir_judge_major(cand)
+            if major < 18 || major > 21 { continue }
+            if for s in seen { if s == major { break true } } else { false } { continue }
+            seen.push(major)
+            out.push((cand.clone(), "l$major"))
+            if want != 0 && major == want { break }
+        }
+    }
+    if out.len() == 1 {
+        std.os.print("ir_judge_ccs_with_legacy: no legacy clang (18..=21) found; using primary only\n") ?? ()
+    }
+    out
+}
+
+/// Target triple to hand `cc` before `-x ir`: the module's own `target triple = "..."` when
+/// present, else `x86_64-unknown-linux-gnu` for ELF-only fixtures (`comdat`, `.blood_blame`, or
+/// `.blood_loc`).
+pub fn ir_judge_triple(ir: str) -> str {
+    let needle = "target triple = \""
+    let at: u64 = try { ir.find(needle)? } catch { NotFound {} => ir.len }
+    if at + needle.len < ir.len {
+        let start = at + needle.len
+        let end = start
+        while end < ir.len && std.text.byte(ir, end) != 34 { end = end + 1 }
+        if end > start { return ir[start..end].clone() }
+    }
+    if ir.contains("comdat") || ir.contains(".blood_blame") || ir.contains(".blood_loc") { return "x86_64-unknown-linux-gnu" }
+    ""
+}
+
+/// The judge's verdict on one module: `None` when LLVM accepts it without dropping debug info,
+/// else how the judge ended and what it said, so a failing test prints the judge's own
+/// diagnostics. Clang strips invalid or wrong-version debug metadata, warns on stderr, and still
+/// exits 0 (even under `-Werror`), so those warnings count as a rejection here. `what` also names
+/// the file the module is written to.
+pub fn ir_judge_run(cc: str, what: str, ir: str) -> Option<std.sys.Output> needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let dir = std.os.temp_dir("/tmp", "blood-ir-judge")?
+    shard_test_write("$dir/$what.ll", ir)?
+    let cmd = std.sys.command(cc)
+    let triple = ir_judge_triple(ir)
+    if triple != "" { std.sys.arg(mut cmd, "--target=$triple") }
+    for arg in ["-x", "ir", "-Wno-override-module", "-O2", "-c", "$dir/$what.ll", "-o", ir_judge_null_out()] { std.sys.arg(mut cmd, arg) }
+    let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+    std.os.remove_all(dir)?
+    let dropped_debug = out.stderr.contains("ignoring invalid debug info")
+        || out.stderr.contains("ignoring debug info with an invalid version")
+    if out.status is .Code { code: 0 } && !dropped_debug { .None } else { .Some(out) }
+}
+
+/// Fails unless the judge accepts the emitted module `ir`, printing what LLVM said about it.
+/// Rejections where clang exited 0 after stripping debug info still fail `std.sys.Nonzero` with
+/// the raw `Output` (exit code 0 and `stderr`).
+pub fn ir_judge(cc: str, what: str, ir: str) needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
+    let verdict = ir_judge_run(cc, what, ir)?
+    match verdict {
+        Option.None => ()
+        Option.Some(out) => {
+            std.os.print("ir judge $cc rejected $what.ll\n")?
+            std.os.print(out.stderr)?
+            fail std.sys.Nonzero { output: out }
+        }
+    }
+}
+
+/// Emit a standalone judge module around a wrapper function, declaring `callee_sym` through
+/// [[render_abi_params]] so ABI-affecting attributes such as `sret(%S_...) align N` match the
+/// wrapper's `call fastcc`.
+pub fn wrap_module_ir(
+    m: BirModule, mut memo: EmitMemo, traps: TrapSiteTable, abi: FnAbi, callee_sym: str,
+    roots: Vec<u32>, wrapper: str,
+) -> str fails { BodyGap } {
+    let full: str = "target triple = \"x86_64-unknown-linux-gnu\"\n"
+    push_unit_typedefs(mut full, m, mut memo, roots, [], [])?
+    full.push("$DECL_MEMCPY\n$DECL_UMUL_OVF_I64\n$DECL_UADD_OVF_I64\ndeclare void @__blood_trap_assertion_failed(ptr) cold noreturn nounwind\n")
+    full.push("${memo_blame_symbol(m, memo, 0)?} = private constant [2 x i8] c\"f\\00\"\n")
+    for i in 0..traps.sites.len() {
+        let dup = false
+        for j in 0..i { if traps.sites[j].key == traps.sites[i].key { dup = true; break } }
+        if !dup { full.push(traps.sites[i].text) }
+    }
+    let sret_ty = llvm_sret_ty(m, mut memo, abi.ret)
+    let ps = render_abi_params(abi, AbiNames.Omitted, sret_ty)
+    full.push("declare fastcc ${render_ret_abi(abi.ret)} $callee_sym(${c_join(ps)})\n$wrapper\n$UNIT_ATTRS")
+    full
+}
+
+/// The driver's shard: 31 caller units and the leaf they all call, the 32-unit object the
+/// 128-shard build links and the size `llvm_shard_tests` times.
+pub fn ir_judge_shard_units() -> Vec<UnitInput> fails { Malformed, BodyGap } {
+    let w = three_fn_wire(7, false)
+    let caller = fixture_unit_input(w, 1, StepCount.Off, true)?
+    let units: Vec<UnitInput> = Vec.filled(31, caller)
+    for i in 0..31 { units[i].self_sym = test_fn_syms("ir_judge_$i", Option.None)? }
+    units.push(fixture_unit_input(w, 2, StepCount.Off, true)?)
+    units
+}
+
+/// A fixture instruction: an op with no site, the shape the emitter reads.
+pub fn ir_probe_inst(op: BirOp) -> BirInst { BirInst { origin: Option.None, op: op.clone(), body_start: 0, body_len: 0 } }
+
+/// A fixture constant register.
+pub fn ir_probe_const(dst: u32, value: BirLiteral) -> BirInst { ir_probe_inst(BirOp.Const { dst, value }) }
+
+/// A whole-slot `LoadPlace` with the ownership read that makes it a register move, the shape a
+/// non-owning aggregate crosses a slot in.
+pub fn ir_probe_copy_load(dst: u32, place: BirPlace) -> BirInst {
+    let at = place.clone()
+    BirInst { origin: Option.None, op: BirOp.LoadPlace { dst, place: at.clone() }, body_start: 0, body_len: 0, ownership: Option.Some(OwnershipOp.Copy { dst, access: BirMem.Root { at } }) }
+}
+
+/// One fixture function over the slots the probe states: a linear entry block and an ownership
+/// record that copies nothing and drops nothing.
+pub fn ir_probe_fn(def: u32, params: Vec<BirParam>, slots: Vec<BirSlot>, ret: u32, reg_types: Vec<u32>, insts: Vec<BirInst>, ret_reg: u32) -> BirFunction {
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let no_io = InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] }
+    BirFunction {
+        def, always_inline: false, budget: Option.None, overflow: Option.None, params: params.clone(), return_type: ret, slots: slots.clone(), reg_types: reg_types.clone(),
+        blocks: [BirBlock { id: 0, label: "", insts: insts.clone(), term: BirTerminator.Return { value: ret_reg, origin: Option.None }, loop_origin: Option.None }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [], export_name: Option<str>.None,
+        counted: Option.Some { value: FnOwnership { regs: [no_rc for i in 0..reg_types.len()], slots: [no_rc for i in 0..slots.len()], blocks: [BlockOwnership { dead_on_entry: [], entry: [], insts: Vec.filled(insts.len(), no_io) }] } },
+    }
+}
+
+/// A runtime helper the probe's emitted body calls, as the wire records one: a def and its name.
+pub fn ir_probe_rt(mut m: BirModule, def: u32, name: str) {
+    ir_probe_rt_args(mut m, def, name, 1)
+}
+
+/// The same, for a helper whose emitted call passes `n` `u64` arguments (`buf_free_sized` takes 3).
+pub fn ir_probe_rt_args(mut m: BirModule, def: u32, name: str, n: u64) {
+    let params = [BirParam { name: "p", slot: i.to_u32(), ty: 1, convention: ParamConvention.Read } for i in 0..n]
+    let slots = [BirSlot { id: i.to_u32(), name: "p", ty: 1, kind: BirSlotKind.ParamValue } for i in 0..n]
+    let stub = ir_probe_fn(def, params, slots, 0, [1], [ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 })], 0)
+    m.runtime.push(BirName { def, name: name.clone() })
+    m.functions.push(BirFunctionEntry { def, function: stub })
+}
+
+/// The probe unit of the wire's def 0, with the runtime helpers its body calls bound as callees.
+pub fn ir_probe_unit(w: BirWire, rts: Vec<str>) -> UnitInput fails { Malformed, BodyGap } {
+    fixture_with_runtime(fixture_unit_input(w, 0, StepCount.Off, false)?, w.module, rts)?
+}
+
+/// One function that grows a `mut buf<u8>` parameter, so the module carries the growth path's
+/// `@llvm.assume` operand bundle: the form LLVM 23 rewrote and LLVM 18 accepts either way.
+pub fn ir_probe_bufgrow_wire() -> BirWire {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_scalar(BirScalar.U8), ty_buf(2)]
+    m.refs = [tcallee(0xC01), tcallee(0xC02), tcallee(0xC03)]
+    let proc = ir_probe_fn(0, [BirParam { name: "b", slot: 0, ty: 3, convention: ParamConvention.Inout }], [BirSlot { id: 0, name: "b", ty: 3, kind: BirSlotKind.ParamInout }], 0, [1, 1, 0], [
+        ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+        ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 256 }),
+        ir_probe_inst(BirOp.BufGrowU8 { place: BirPlace { root: 0, projections: [] }, used: 0, new_cap: 1, bounds: Bounds.Proved }),
+        ir_probe_const(2, BirLiteral.Unit),
+    ], 2)
+    m.functions.push(BirFunctionEntry { def: 0, function: proc })
+    ir_probe_rt(mut m, 1, "std.rt.buf_grow_val")
+    ir_probe_rt(mut m, 2, "std.rt.buf_regrow_u8_val")
+    BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+/// One function that pushes into a `mut str` parameter, so the module carries the append path's
+/// `phi` ladder and its `@llvm.memcpy`/cold slow path.
+pub fn ir_probe_strpush_wire() -> BirWire {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, BirTypeNode.Str]
+    m.refs = [tcallee(0xD01), tcallee(0xD02)]
+    let proc = ir_probe_fn(0, [BirParam { name: "s", slot: 0, ty: 1, convention: ParamConvention.Inout }], [BirSlot { id: 0, name: "s", ty: 1, kind: BirSlotKind.ParamInout }], 0, [1, 1, 0], [
+        ir_probe_inst(BirOp.StrPush { place: BirPlace { root: 0, projections: [] }, src: 1 }),
+        ir_probe_const(2, BirLiteral.Unit),
+    ], 2)
+    m.functions.push(BirFunctionEntry { def: 0, function: proc })
+    ir_probe_rt(mut m, 1, "std.rt.str_push_bytes")
+    BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+/// A caller whose `buf<u64>` local takes def 1's result, then writes it: the copy-on-write guard
+/// goes only when def 1's callee record carries `BUF_FRESH_RET`.
+pub fn ir_probe_fresh_call_wire() -> BirWire {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_buf(1)]
+    m.refs = [tcallee(0xE01), tcallee(0xE02), tcallee(0xE03), tcallee(0xE04), tcallee(0xE05)]
+    let p0 = BirPlace { root: 0, projections: [] }
+    let caller = ir_probe_fn(0, [], [BirSlot { id: 0, name: "v", ty: 2, kind: BirSlotKind.Local }], 0, [2, 1, 1, 0], [
+        ir_probe_inst(BirOp.Call { dst: 0, callee: 1, args: [] }),
+        ir_probe_inst(BirOp.StorePlace { place: p0.clone(), src: 0 }),
+        ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+        ir_probe_const(2, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 7 }),
+        ir_probe_inst(BirOp.BufSet { place: p0, index: 1, elem: 2, bounds: Bounds.Proved, taken: false }),
+        ir_probe_const(3, BirLiteral.Unit),
+    ], 3)
+    let own: FnOwnership = caller.counted.clone() ?? FnOwnership { regs: [], slots: [], blocks: [] }
+    own.blocks[0].entry = [SlotState.Uninit]
+    caller.counted = Option.Some(own)
+    m.functions.push(BirFunctionEntry { def: 0, function: caller })
+    m.functions.push(BirFunctionEntry { def: 1, function: ir_probe_fn(1, [], [], 2, [2], [ir_probe_inst(BirOp.BufNew { dst: 0, elem_ty: 1 })], 0) })
+    ir_probe_rt_args(mut m, 2, "std.rt.buf_free_sized", 3)
+    ir_probe_rt(mut m, 3, "std.rt.buf_copy_val_aligned")
+    BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+test "a named judge under LLVM 23 answers on no Linux box, and Apple clang answers on macOS" {
+    assert ir_judge_named_ok(23, true)
+    assert !ir_judge_named_ok(18, true)
+    assert !ir_judge_named_ok(21, true)
+    assert !ir_judge_named_ok(0, false)
+    assert ir_judge_named_ok(21, false)
+}
+
+/// J1's control: the judge is a real LLVM 23, so it refuses the pre-23 `@llvm.assume`
+/// operand-bundle form this repo emitted before `d9842657a` and accepts the form it writes now.
+/// A green run here proves the module tests below would have failed on that bug.
+test "the judge refuses the pre-23 @llvm.assume operand bundle and accepts the current form" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let old = "define void @f(ptr %p) {\n  %ok = icmp ne ptr %p, null\n  call void @llvm.assume(i1 %ok) [ \"nonnull\"(ptr %p) ]\n  ret void\n}\ndeclare void @llvm.assume(i1)\n"
+        let now = "define void @f(ptr %p) {\n  %ok = icmp ne ptr %p, null\n  call void @llvm.assume(i1 %ok)\n  call void @llvm.assume(i1 true) [ \"nonnull\"(ptr %p) ]\n  ret void\n}\ndeclare void @llvm.assume(i1)\n"
+        let refused = match ir_judge_run(cc, "assume_old", old)? { Option.Some { .. } => true, Option.None => false }
+        let accepted = match ir_judge_run(cc, "assume_now", now)? { Option.Some { .. } => false, Option.None => true }
+        assert accepted
+        assert refused || ir_judge_major(cc) < IR_JUDGE_MIN_LLVM
+    }
+}
+
+test "the judge refuses invalid and wrong-version debug info even when clang exits 0" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let flags = "!llvm.module.flags = !{!2}\n!2 = !{i32 2, !\"Debug Info Version\", i32 3}\n"
+        let cu = "!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, isOptimized: false, runtimeVersion: 0, emissionKind: LineTablesOnly)"
+        let sp_f = "!4 = distinct !DISubprogram(name: \"f\", scope: !1, file: !1, line: 1, type: !3, spFlags: DISPFlagDefinition, unit: !0)"
+        let sp_g = "!5 = distinct !DISubprogram(name: \"g\", scope: !1, file: !1, line: 2, type: !3, spFlags: DISPFlagDefinition, unit: !0)"
+        let base = "define i64 @f(i64 %x) !dbg !4 {\n  ret i64 %x, !dbg !6\n}\n!llvm.dbg.cu = !{!0}\n$cu\n!1 = !DIFile(filename: \"a.blood\", directory: \"\")\n!3 = !DISubroutineType(types: !{})\n$sp_f\n$sp_g\n"
+        let ok = "$base$flags!6 = !DILocation(line: 1, column: 1, scope: !4)\n"
+        let bad_scope = "$base$flags!6 = !DILocation(line: 1, column: 1, scope: !5)\n"
+        let bad_ver = "$base!6 = !DILocation(line: 1, column: 1, scope: !4)\n"
+        assert ir_judge_run(cc, "dbg_ok", ok)? is .None
+        let assert .Some(scope_out) = ir_judge_run(cc, "dbg_bad_scope", bad_scope)?
+        assert scope_out.status is .Code { code: 0 }
+        assert scope_out.stderr.contains("ignoring invalid debug info")
+        let assert .Some(ver_out) = ir_judge_run(cc, "dbg_bad_ver", bad_ver)?
+        assert ver_out.status is .Code { code: 0 }
+        assert ver_out.stderr.contains("ignoring debug info with an invalid version")
+    }
+}
+
+test "clang-23 parses, verifies and lowers the emitted runtime unit rt.ll" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "rt", unit_rt_ir(test_rt_input())?)?
+    }
+}
+
+test "clang-23 verifies the host runtime and shared TLS imports for ELF and Mach-O" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        for triple in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            let rt = test_rt_input()
+            rt.target = triple.clone()
+            rt.mode = RtMode.HostExport
+            let host = "target triple = \"$triple\"\n${unit_rt_ir(rt)?}"
+            ir_judge(cc, "host_rt", host)?
+            let shared = "target triple = \"$triple\"\n"
+            let meta = emit_meta()
+            add_rt_syms(mut meta.tls, ["@__blood_arena_base", "@__blood_export_jmp"])
+            push_tracked_rt_decls(mut shared, runtime_decls(RtMode.Shared), meta, PtrWidth.B64)?
+            shared.push("$DECL_TLS_ADDR\ndefine ptr @hot_probe(i64 %wm, ptr %jmp) {\nentry:\n  %cell = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %base = load ptr, ptr %cell, align 8\n  %jp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  store ptr %jmp, ptr %jp, align 8\n  call void @__blood_arena_restore(i64 %wm)\n  ret ptr %base\n}\n")
+            ir_judge(cc, "shared_rt", shared)?
+        }
+    }
+}
+
+test "located traps share a record by owner and line and lower on ELF and Mach-O" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        for target in [LlvmTarget.X86_64Linux, LlvmTarget.Aarch64Linux, LlvmTarget.Aarch64MacOs] {
+            let fe = plain_frame()
+            fe.target = target
+            fe.blame_sym = "@first"
+            fe.source = .Some(UnitSource { file: "src/a.blood", name: "a.first", line: 8,
+                expr_locs: [SourceLineCol { line: 8, col: 9 }, SourceLineCol { line: 9, col: 3 }] })
+            let site = emitter_site(mut fe, .None)
+            assert site == emitter_site(mut fe, .Some(0))
+            assert site != emitter_site(mut fe, .Some(1))
+            fe.blame_sym = "@second"
+            assert site != emitter_site(mut fe, .None)
+            let ir = "target triple = \"${target_profile(target).triple()}\"\n@first = external hidden constant i8\n@second = external hidden constant i8\n"
+            push_sorted_defs(mut ir, fe.traps.sites)
+            if target is .Aarch64MacOs {
+                assert ir.contains("$site = linkonce hidden constant")
+                assert ir.contains(", section \"__TEXT,__blood_loc,cstring_literals\", align 1\n")
+                assert ir.contains(", section \"__TEXT,__blood_blame\", align 4\n")
+            } else {
+                assert ir.contains("$site = linkonce hidden constant")
+                assert ir.contains(", section \".blood_loc\", align 1\n")
+                assert ir.contains(", section \".blood_blame\", comdat, align 4\n")
+            }
+            ir.push("define ptr @probe() {\nret ptr $site\n}\n")
+            ir_judge(cc, "located", ir)?
+            let ufe = plain_frame()
+            ufe.target = target
+            ufe.blame_sym = "@first"
+            let usite = emitter_site(mut ufe, .Some(7))
+            let uir = "target triple = \"${target_profile(target).triple()}\"\n@first = external hidden constant i8\n"
+            push_sorted_defs(mut uir, ufe.traps.sites)
+            if target is .Aarch64MacOs {
+                assert uir.contains("$usite = linkonce hidden constant")
+                assert uir.contains(", section \"__TEXT,__blood_blame\", align 4\n")
+            } else {
+                assert uir.contains("$usite = linkonce hidden constant")
+                assert uir.contains(", section \".blood_blame\", comdat, align 4\n")
+            }
+            uir.push("define ptr @probe() {\nret ptr $usite\n}\n")
+            ir_judge(cc, "unlocated", uir)?
+        }
+    }
+}
+
+test "clang-23 verifies the among trap PHI with and without export recovery" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        for library in [false, true] {
+            let rt = test_rt_input()
+            rt.mode = if library { RtMode.Library } else { RtMode.Program }
+            let ir = unit_rt_ir(rt)?
+            let first = if library { "die_done" } else { "entry_done" }
+            assert ir.contains("%i = phi i32 [ 1, %$first ], [ %i1, %body_done ]")
+            ir_judge(cc, "among_trap", ir)?
+        }
+    }
+}
+
+test "clang-23 parses, verifies and lowers the 32-unit shard the build links as one object" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let units = ir_judge_shard_units()?
+        ir_judge(cc, "shard", emit_fn_shard(units, ShardConfig { target: units[0].target.clone() })?)?
+    }
+}
+
+test "clang-23 accepts the BufGrowU8 unit carrying the @llvm.assume operand bundle" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ir = emit_fn_unit(ir_probe_unit(ir_probe_bufgrow_wire(), ["std.rt.buf_grow_val", "std.rt.buf_regrow_u8_val"])?)?
+        assert ir.contains("call void @llvm.assume(i1 true) [ \"nonnull\"(ptr ")
+        assert ir.contains(" = icmp uge i64 %bgwq_") && ir.contains("call void @llvm.assume(i1 %bgw_ok_cap_")
+        assert ir.contains(" = icmp uge i64 %bgwl_") && ir.contains("call void @llvm.assume(i1 %bgw_ok_len_")
+        ir_judge(cc, "bufgrow", ir)?
+    }
+}
+
+/// A `str` temp a register is sliced from, loaded from and lent: the lend reads the temp's own
+/// header, which names the lender's bytes itself once a borrowed copy is rehomed (`STR_CAP_BORROWED`).
+pub fn ir_probe_lend_str_wire() -> BirWire {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, BirTypeNode.Str, BirTypeNode.View { elem: 1 }, ty_scalar(BirScalar.U64)]; m.refs = [tcallee(0xF01), tcallee(0xF02), tcallee(0xF03)]
+    let p0 = BirPlace { root: 0, projections: [] }
+    let proc = ir_probe_fn(0, [], [BirSlot { id: 0, name: "s", ty: 1, kind: BirSlotKind.Temp, ownership: BirSlotOwn.LendingTemp { loan: 0 } }], 0, [1, 2, 2, 0, 3, 3], [
+        ir_probe_const(4, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }), ir_probe_const(5, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 }),
+        ir_probe_inst(BirOp.StrSlice { dst: 1, src: 0, start: 4, end: 5, bounds: Bounds.Proved }),
+        load_inst(0, p0.clone()),
+        ir_probe_inst(BirOp.LendPlace { dst: 2, place: p0.clone() }),
+        ir_probe_const(3, BirLiteral.Unit),
+    ], 3)
+    let own: FnOwnership = proc.counted.clone() ?? FnOwnership { regs: [], slots: [], blocks: [] }; own.blocks[0].entry = [SlotState.Init]; own.slots[0] = RcFlags { borrowed: true, needs_zero: false }
+    proc.counted = Option.Some(own)
+    m.functions.push(BirFunctionEntry { def: 0, function: proc }); ir_probe_rt_args(mut m, 1, "std.rt.str_clone_val", 3); ir_probe_rt_args(mut m, 2, "std.rt.str_free_val", 3)
+    BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+test "clang-23 accepts a lend of a str temp reading where its own header points, with no lender cell" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        let ir = emit_fn_unit(ir_probe_unit(ir_probe_lend_str_wire(), ["std.rt.str_clone_val", "std.rt.str_free_val"])?)?
+        assert !ir.contains("str_src_") && ir.contains("i64, i64 }, ptr %slot_0, align 8")
+        ir_judge(cc, "lend_str", ir)?
+    }
+}
+
+test "clang-23 accepts the StrPush unit carrying one outlined append call" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ir = emit_fn_unit(ir_probe_unit(ir_probe_strpush_wire(), ["std.rt.str_push_bytes"])?)?
+        assert ir.contains("%sp_new_") && ir.contains("%sp_z_") && !ir.contains("%sp_rest_")
+        ir_judge(cc, "strpush", ir)?
+    }
+}
+
+test "clang-23 accepts a fresh-call local's write both ways, and the guard goes only for a BUF_FRESH_RET callee" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dirty = ir_probe_unit(ir_probe_fresh_call_wire(), ["std.rt.buf_free_sized", "std.rt.buf_copy_val_aligned"])?
+        let kept = emit_fn_unit(dirty.clone())?
+        assert kept.contains("%bssh_") && kept.contains("bs_cow_")
+        ir_judge(cc, "fresh_call_kept", kept)?
+        let fresh = dirty.clone()
+        for i in 0..fresh.callees.len() { if fresh.callees[i].def == 1 { fresh.callees[i].clean_buf_params = BUF_FRESH_RET } }
+        let dropped = emit_fn_unit(fresh)?
+        assert !dropped.contains("%bssh_") && !dropped.contains("bs_cow_")
+        ir_judge(cc, "fresh_call_dropped", dropped)?
+    }
+}
+
+/// A program over `simd<f32, 4>` and `simd<u32, 4>`: splat, read a lane, and compare lane-wise.
+pub fn ir_judge_lane_program() -> BirWire {
+    let types: Vec<BirTypeNode> = [
+        BirTypeNode.Unit, BirTypeNode.Scalar { scalar: BirScalar.U64 }, BirTypeNode.Scalar { scalar: BirScalar.F32 },
+        BirTypeNode.Scalar { scalar: BirScalar.U32 }, BirTypeNode.Simd { lane: BirScalar.F32, width: 4 },
+        BirTypeNode.Simd { lane: BirScalar.U32, width: 4 }, BirTypeNode.Bool, BirTypeNode.Array { elem: 6, len: 4 },
+    ]
+    let body = deadline_fn(0, [1, 2, 4, 3, 5, 7, 7, 2, 3], [], Option<BirBudget>.None, [
+        BirOp.Const { dst: 0, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 3 } },
+        BirOp.Const { dst: 1, value: BirLiteral.Scalar { scalar: BirScalar.F32, bits: 0x3f800000 } },
+        BirOp.Const { dst: 3, value: BirLiteral.Scalar { scalar: BirScalar.U32, bits: 7 } },
+        BirOp.LaneSplat { dst: 2, ty: 4, src: 1 },
+        BirOp.LaneSplat { dst: 4, ty: 5, src: 3 },
+        BirOp.LaneGet { dst: 7, ty: 4, src: 2, index: 0, bounds: Bounds.Checked },
+        BirOp.LaneGet { dst: 8, ty: 5, src: 4, index: 0, bounds: Bounds.Checked },
+        BirOp.LaneBinary { dst: 5, ty: 4, op: BirBinOp.Eq, lhs: 2, rhs: 2 },
+        BirOp.LaneBinary { dst: 6, ty: 5, op: BirBinOp.Eq, lhs: 4, rhs: 4 },
+    ])
+    deadline_wire(types, [body])
+}
+
+/// A `simd<f32, 4>` that crosses a boundary: in from a parameter's slot, out through a local slot.
+/// A SIMD value is an aggregate, so every move of one is `%areg_<r>`; when the lane ops read and
+/// wrote SSA `%r_<r>` instead, nothing filled that register, so the module named a value it never
+/// defined and a stored splat handed on whatever the cell happened to hold.
+pub fn ir_probe_lane_slot_wire() -> BirWire {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_scalar(BirScalar.F32), BirTypeNode.Simd { lane: BirScalar.F32, width: 4 }, BirTypeNode.Bool, BirTypeNode.Array { elem: 4, len: 4 }]
+    m.refs = [tcallee(0x1E01)]
+    let vin = BirPlace { root: 0, projections: [] }
+    let vout = BirPlace { root: 1, projections: [] }
+    let proc = ir_probe_fn(0,
+        [BirParam { name: "v", slot: 0, ty: 3, convention: ParamConvention.Read }],
+        [BirSlot { id: 0, name: "v", ty: 3, kind: BirSlotKind.ParamValue }, BirSlot { id: 1, name: "o", ty: 3, kind: BirSlotKind.Local }],
+        3, [1, 2, 3, 2, 5, 3, 3],
+        [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+            ir_probe_copy_load(2, vin),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.F32, bits: 0x3f800000 }),
+            ir_probe_inst(BirOp.LaneSplat { dst: 5, ty: 3, src: 1 }),
+            ir_probe_inst(BirOp.LaneGet { dst: 3, ty: 3, src: 2, index: 0, bounds: Bounds.Checked }),
+            ir_probe_inst(BirOp.LaneBinary { dst: 4, ty: 3, op: BirBinOp.Eq, lhs: 2, rhs: 5 }),
+            ir_probe_inst(BirOp.StorePlace { place: vout, src: 5 }),
+            ir_probe_copy_load(6, BirPlace { root: 1, projections: [] }),
+        ], 6)
+    m.functions.push(BirFunctionEntry { def: 0, function: proc })
+    BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+test "clang-23 accepts a simd vector carried through a parameter slot and a local slot" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ir = emit_fn_unit(ir_probe_unit(ir_probe_lane_slot_wire(), [])?)?
+        assert ir.contains("load <4 x float>, ptr %areg_2, align 16")
+        assert ir.contains("store <4 x float> ")
+        assert ir.contains("extractelement <4 x float> %lnv_")
+        assert !ir.contains("load [4 x float], ptr %r_")
+        ir_judge(cc, "simd_lane_slot", ir)?
+    }
+}
+
+test "clang-23 accepts lane splat, lane get and lane == over float and integer vectors" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ir = emit_fn_unit(fixture_unit_input(ir_judge_lane_program(), 0, StepCount.Off, false)?)?
+        assert ir.contains("shufflevector <4 x float> %lns_i_") && ir.contains("<4 x i32> zeroinitializer")
+        assert ir.contains("fcmp oeq <4 x float>") && ir.contains("icmp eq <4 x i32>")
+        assert ir.contains("extractelement <4 x float>") && ir.contains("extractelement <4 x i32>")
+        assert !ir.contains("bitcast <4 x float>") && !ir.contains("bitcast [4 x float]")
+        ir_judge(cc, "simd_lane", ir)?
+    }
+}
+
+/// A buffer lent by value to a `Read` parameter is still the caller's: it stages with no retain and
+/// no zeroing move, and drops once, after the call returns. Before, the moved copy leaked.
+test "clang-23 accepts a buffer lent by value to a Read parameter and dropped after the call" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let types: Vec<BirTypeNode> = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_buf(1)]
+        let callee = BirFunction {
+            params: [BirParam { name: "b", slot: 0, ty: 2, convention: ParamConvention.Read }],
+            slots: [BirSlot { id: 0, name: "b", ty: 2, kind: BirSlotKind.ParamBorrow }],
+            ..deadline_fn(1, [1], [], Option<BirBudget>.None, [BirOp.Const { dst: 0, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 7 } }])
+        }
+        let caller = deadline_fn(0, [1, 2], [], Option<BirBudget>.None, [
+            BirOp.BufNew { dst: 1, elem_ty: 1 },
+            BirOp.Call { dst: 0, callee: 1, args: [BirCallArg.ByValue { reg: 1, convention: ParamConvention.Read }] },
+        ])
+        let own = caller.counted.clone() ?? FnOwnership { regs: [], slots: [], blocks: [] }
+        own.blocks[0].insts[1].dead_uses = [1]
+        own.blocks[0].insts[1].single_use_dead = [1]
+        caller.counted = Option.Some(own)
+        let w = deadline_wire(types, [caller, callee])
+        w.module.refs.append_move([tcallee(0x51f3), tcallee(0x51f4)])
+        ir_probe_rt_args(mut w.module, 2, "std.rt.buf_free_sized", 3)
+        ir_probe_rt_args(mut w.module, 3, "std.rt.buf_copy_val_aligned", 6)
+        let ir = emit_fn_unit(ir_probe_unit(w, ["std.rt.buf_free_sized", "std.rt.buf_copy_val_aligned"])?)?
+        let call_at: u64 = try { ir.find("%r_0 = call fastcc i8 @")? } catch { NotFound {} => ir.len }
+        assert call_at < ir.len
+        let before: str = ir[0..call_at].clone()
+        let after: str = ir[call_at..ir.len].clone()
+        let free_sym = rt_symbol_in(w.module, emit_memo(w.module), "std.rt.buf_free_sized")?
+        assert after.contains("  %bdcp_0 = getelementptr inbounds { ptr, i64, i64 }, ptr %areg_1, i64 0, i32 2\n")
+        assert after.contains("  call fastcc i8 ${free_sym}(i64 %bdpi_0, i64 %bdcap_0, i64 8) noinline\n  br label %bddn_0\nbddn_0:\n  ret i8 %r_0")
+        assert !after.contains("call void @__blood_drop_")
+        assert !before.contains("call void @__blood_retain_") && !before.contains("call void @__blood_drop_") && !before.contains("call fastcc i8 ${free_sym}(")
+        ir_judge(cc, "read_by_value_drop", ir)?
+    }
+}
+
+/// `std.simd.u32x4.rotate_left` and `rotate_right`: one `Binary` whose `lhs` is the vector and whose
+/// `rhs` is the scalar amount. `@llvm.fshl`/`@llvm.fshr` take three `<4 x i32>` operands, so the
+/// amount splats and masks to `31`; the scalar spelling `and [4 x i32]` parsed under no LLVM.
+test "clang-23 accepts a simd rotate whose scalar amount splats to the lane vector" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let types: Vec<BirTypeNode> = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_scalar(BirScalar.U32), BirTypeNode.Simd { lane: BirScalar.U32, width: 4 }]
+        let body = deadline_fn(0, [1, 2, 3, 3, 3, 2], [], Option<BirBudget>.None, [
+            BirOp.Const { dst: 0, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 } },
+            BirOp.Const { dst: 1, value: BirLiteral.Scalar { scalar: BirScalar.U32, bits: 33 } },
+            BirOp.LaneSplat { dst: 2, ty: 3, src: 1 },
+            BirOp.Binary { dst: 3, operand_ty: 3, op: BirBinOp.RotateLeft, lhs: 2, rhs: 1 },
+            BirOp.Binary { dst: 4, operand_ty: 3, op: BirBinOp.RotateRight, lhs: 3, rhs: 1 },
+            BirOp.LaneGet { dst: 5, ty: 3, src: 4, index: 0, bounds: Bounds.Checked },
+        ])
+        let ir = emit_fn_unit(fixture_unit_input(deadline_wire(types, [body]), 0, StepCount.Off, false)?)?
+        assert ir.contains("and <4 x i32> %lnr_s_") && ir.contains("<i32 31, i32 31, i32 31, i32 31>")
+        assert ir.contains("call <4 x i32> @llvm.fshl.v4i32(<4 x i32> %lnv_") && ir.contains("call <4 x i32> @llvm.fshr.v4i32(<4 x i32> %lnv_")
+        assert !ir.contains("[4 x i32] %r_")
+        ir_judge(cc, "simd_rotate", ir)?
+    }
+}
+
+/// A function taking all four RuntimeCell kinds (Shared<str>, Channel<buf<u64>>,
+/// Sink<buf<u64>>, SlabArena), cloning Shared/Sink, dropping taken registers via
+/// OwnershipOp.DropValue, and dropping the remaining cell slots on return.
+pub fn ir_probe_runtime_cells_wire() -> BirWire {
+    let m = empty_module()
+    m.types = [
+        BirTypeNode.Unit,
+        ty_scalar(BirScalar.U64),
+        BirTypeNode.Str,
+        ty_buf(1),
+        BirTypeNode.RuntimeCell { kind: RuntimeCellKind.Shared, elem: 2 },
+        BirTypeNode.RuntimeCell { kind: RuntimeCellKind.Channel, elem: 3 },
+        BirTypeNode.RuntimeCell { kind: RuntimeCellKind.Sink, elem: 3 },
+        BirTypeNode.RuntimeCell { kind: RuntimeCellKind.SlabArena, elem: 0 },
+    ]
+    m.refs = [tcallee(0xF101), tcallee(0xF102), tcallee(0xF103), tcallee(0xF104), tcallee(0xF105), tcallee(0xF106)]
+    let p0 = BirPlace { root: 0, projections: [] }
+    let p2 = BirPlace { root: 2, projections: [] }
+    let params: Vec<BirParam> = [
+        BirParam { name: "sh", slot: 0, ty: 4, convention: ParamConvention.Move },
+        BirParam { name: "ch", slot: 1, ty: 5, convention: ParamConvention.Move },
+        BirParam { name: "sk", slot: 2, ty: 6, convention: ParamConvention.Move },
+        BirParam { name: "sa", slot: 3, ty: 7, convention: ParamConvention.Move },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "sh", ty: 4, kind: BirSlotKind.ParamSink },
+        BirSlot { id: 1, name: "ch", ty: 5, kind: BirSlotKind.ParamSink },
+        BirSlot { id: 2, name: "sk", ty: 6, kind: BirSlotKind.ParamSink },
+        BirSlot { id: 3, name: "sa", ty: 7, kind: BirSlotKind.ParamSink },
+    ]
+    let insts: Vec<BirInst> = [
+        ir_probe_copy_load(0, p0),
+        BirInst { origin: Option.None, op: BirOp.ContractEnd, body_start: 0, body_len: 0, ownership: Option.Some(OwnershipOp.DropValue { src: BirValueUse.Consume { reg: 0 } }) },
+        ir_probe_copy_load(1, p2),
+        BirInst { origin: Option.None, op: BirOp.ContractEnd, body_start: 0, body_len: 0, ownership: Option.Some(OwnershipOp.DropValue { src: BirValueUse.Consume { reg: 1 } }) },
+        ir_probe_const(2, BirLiteral.Unit),
+    ]
+    let proc = ir_probe_fn(0, params, slots, 0, [4, 6, 0], insts, 2)
+    let own: FnOwnership = proc.counted.clone() ?? FnOwnership { regs: [], slots: [], blocks: [] }
+    own.blocks[0].entry = [SlotState.Init, SlotState.Init, SlotState.Init, SlotState.Init]
+    proc.counted = Option.Some(own)
+    m.functions.push(BirFunctionEntry { def: 0, function: proc })
+    ir_probe_rt(mut m, 1, "std.rt.str_clone_val")
+    ir_probe_rt(mut m, 2, "std.rt.str_free_val")
+    ir_probe_rt_args(mut m, 3, "std.rt.buf_free_sized", 3)
+    ir_probe_rt(mut m, 4, "std.rt.buf_copy_val_aligned")
+    ir_probe_rt(mut m, 5, "std.rt.slab_free")
+    BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+test "clang-23 accepts RuntimeCell Shared, Channel, Sink, SlabArena glue and OwnershipOp.DropValue" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let w = ir_probe_runtime_cells_wire()
+        verify_fn(w.module, w.module.functions[0].function)?
+        let ir = emit_fn_unit(ir_probe_unit(w, ["std.rt.str_clone_val", "std.rt.str_free_val", "std.rt.buf_free_sized", "std.rt.buf_copy_val_aligned", "std.rt.slab_free"])?)?
+        assert ir.contains("atomicrmw add ptr %cell, i64 1 monotonic, align 8")
+        assert ir.contains("atomicrmw sub ptr %cell, i64 1 release, align 8")
+        assert ir.contains("fence acquire")
+        assert ir.contains("getelementptr inbounds i8, ptr %cell, i64 8")
+        assert ir.contains("getelementptr inbounds i8, ptr %cell, i64 32")
+        assert ir.contains("call void @free(ptr %cell)")
+        assert ir.contains("%hi = ptrtoint ptr %head to i64")
+        ir_judge(cc, "runtime_cell_drop_value", ir)?
+    }
+}
+
+/// An 8-byte (`{ i8, [3 x i8], [4 x i8] }`) and 12-byte (`{ i8, [3 x i8], [8 x i8] }`) tagged
+/// enum returned via `RetAbi.Coerced` (`{ i64, i64 }`): returning must stage through a zeroed
+/// 16-byte `%retbuf` via exact-size `llvm.memcpy` instead of loading 16 bytes directly from
+/// `%areg_$value` (which is OOB/over-aligned UB on `< 16 B` / `< align 8` enum cells under -O2/-O3).
+pub fn ir_probe_coerced_small_ret_wire(bytes: u64) -> BirWire {
+    let m = empty_module()
+    m.refs = [tcallee(0xC001), tlayout(0xC002)]
+    m.types = [ty_scalar(BirScalar.U32), ty_enum(1)]
+    let fields_v0: Vec<BirField> = if bytes == 12 { fields([("a", 0), ("b", 0)]) } else { fields([("a", 0)]) }
+    m.enums = [BirEnumDef {
+        def: 1,
+        variants: [
+            variant("Some", fields_v0, no_ranges()),
+            variant("None", [], no_ranges()),
+        ],
+        group: [],
+    }]
+    m.enum_order = [1]
+    let insts: Vec<BirInst> = if bytes == 12 {
+        [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U32, bits: 0x11223344 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U32, bits: 0x55667788 }),
+            ir_probe_inst(BirOp.MakeEnum { dst: 2, enum_hash: 1, variant_idx: 0, fields: [0, 1] }),
+        ]
+    } else {
+        [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U32, bits: 0x11223344 }),
+            ir_probe_inst(BirOp.MakeEnum { dst: 2, enum_hash: 1, variant_idx: 0, fields: [0] }),
+        ]
+    }
+    let proc = ir_probe_fn(0, [], [], 1, [0, 0, 1], insts, 2)
+    m.functions.push(BirFunctionEntry { def: 0, function: proc })
+    BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+test "clang-23 accepts 8-byte and 12-byte RetAbi.Coerced returns staged through zeroed %retbuf without 16B OOB load" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ir8 = emit_fn_unit(ir_probe_unit(ir_probe_coerced_small_ret_wire(8), [])?)?
+        assert ir8.contains("  %retbuf = alloca { i64, i64 }, align 8\n")
+        assert ir8.contains("  store { i64, i64 } zeroinitializer, ptr %retbuf, align 8\n")
+        assert ir8.contains("call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %retbuf, ptr nonnull align 4 %areg_2, i64 8, i1 false)")
+        assert ir8.contains(" = load { i64, i64 }, ptr %retbuf, align 8\n")
+        assert !ir8.contains("load { i64, i64 }, ptr %areg_2")
+        ir_judge(cc, "coerced_ret_8b", ir8)?
+
+        let ir12 = emit_fn_unit(ir_probe_unit(ir_probe_coerced_small_ret_wire(12), [])?)?
+        assert ir12.contains("  %retbuf = alloca { i64, i64 }, align 8\n")
+        assert ir12.contains("  store { i64, i64 } zeroinitializer, ptr %retbuf, align 8\n")
+        assert ir12.contains("call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %retbuf, ptr nonnull align 4 %areg_2, i64 12, i1 false)")
+        assert ir12.contains(" = load { i64, i64 }, ptr %retbuf, align 8\n")
+        assert !ir12.contains("load { i64, i64 }, ptr %areg_2")
+        ir_judge(cc, "coerced_ret_12b", ir12)?
+    }
+}
+
+/// One `ArenaAllocSlice` in a probe function, as the module `clang-23` reads: the fill loop
+/// leaves through `aw_done_<n>:` and an owned element's tail links the drop node the arena runs on
+/// rewind. The element is `str` when `owned`, which owns a buffer, else `u64`, which does not.
+/// `located` emits the same body under a Dwarfd frame, where every instruction line names a debug
+/// location and a block label must not: a label sharing its line with an instruction takes one and
+/// stops being a label, so the module is not IR.
+priv fn arena_slice_probe(owned: bool, located: bool) -> str needs { std.test.Asserts } fails { BodyGap } {
+    let m = empty_module()
+    let elem: u32 = if owned { 1 } else { 2 }
+    m.types = [BirTypeNode.Unit, BirTypeNode.Str, ty_scalar(BirScalar.U64)]
+    m.refs = [tcallee(0xA500), tcallee(0xA501)]
+    m.runtime = [BirName { def: 1, name: "std.rt.arena_alloc" }]
+    let f = ir_probe_fn(0, [], [BirSlot { id: 0, name: "e", ty: elem, kind: BirSlotKind.Local }], 0, [elem, elem, 0, 0, 0], [], 0)
+    f.uses_arena = true
+    let memo = emit_memo(m)
+    let flags = RcFlags { needs_zero: false, borrowed: false }
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [flags], regs: [flags, flags, flags, flags, flags], blocks: [] }, strings: static_strings() }
+    let md = module_metadata(located)
+    let fe = plain_frame()
+    fe.frame = ValueFrame { slots: [], regs: ["%r_0", "%r_1", "%r_2", "%r_3", "%r_4"], next: 0 }
+    fe.blame_sym = "@.blame_probe"
+    let out: str = "source_filename = \"arena_slice\"\ntarget triple = \"x86_64-unknown-linux-gnu\"\n@__blood_arena_wm = external thread_local global i64, align 8\n@.blame_probe = private unnamed_addr constant [6 x i8] c\"probe\\00\", align 1\ndeclare ptr @llvm.threadlocal.address.p0(ptr)\ndeclare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)\n"
+    out.push("declare fastcc i64 ${rt_symbol_in(m, memo, "std.rt.arena_alloc")?}(i64, i64, i64, i1, i64)\n")
+    if owned {
+        let tag = memo_glue_tag(m, memo, 0, elem)?
+        out.push("declare void @__blood_arena_link_drop(ptr, i64, ptr, i64, ptr)\ndeclare void @__blood_retain_$tag(ptr)\ndeclare void @__blood_drop_slice_$tag()\n")
+    }
+    let sp: u64 = if located {
+        let s = profile_subprogram(mut md, "compiler/llvm/probe.blood", "probe", 1u32)
+        fe.debug = DebugInfo.Dwarfd { location: debug_location(mut md, s, 1) }
+        s
+    } else { 0 }
+    let body = ""
+    push_region_op(mut body, mut fe, c, m, mut memo, BirOp.ArenaAllocSlice { dst: 3, elem_ty: elem, len: 2, init: 1 })?
+    assert fe.looped
+    out.push("\ndefine void @probe(i64 %r_2, i64 %r_1)")
+    if located { out.push(" !dbg !$sp") }
+    out.push(" {\nentry:\n")
+    if owned { out.push("  %areg_1 = alloca { ptr, i64, i64 }, align 8\n") }
+    out.push(body)
+    inst_push(mut out, fe, "  ret void")
+    out.push("\n}\n\n")
+    push_sorted_defs(mut out, fe.traps.sites)
+    if located { push_metadata(mut out, md) }
+    out
+}
+
+/// The fill loop's exit `aw_done_<n>:` is a block of its own, and an owned tail (`aw_has`,
+/// then the drop-node link) opens one after the loop's `br`. When `aw_done` was emitted only on the
+/// unowned path, `br label %aw_hdr_<n>` ran into `%aw_has_<n>` with no label in between, so
+/// clang-23 refused every module that allocated an owned slice in an arena.
+test "clang-23 accepts an owned ArenaAllocSlice: aw_done closes the fill loop and the drop node links" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ir = arena_slice_probe(true, false)?
+        assert ir.contains("\naw_done_1:\n  %aw_has_1 = icmp ugt i64 %r_2, 0\n")
+        assert ir.contains("aw_reg_1:\n  call void @__blood_arena_link_drop(ptr %aw_nd_1, i64 %aw0_1, ptr %aw_ptr_2, i64 %r_2, ptr nonnull @__blood_drop_slice_0)")
+        assert ir.contains("aw_fin_1:\n  %aws0_1 = insertvalue { ptr, i64 } poison, ptr %aw_ptr_2, 0\n")
+        ir_judge(cc, "arena_owned_slice", ir)?
+    }
+}
+
+test "clang-23 accepts a non-owned ArenaAllocSlice: no drop node, and aw_done still closes the fill loop" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ir = arena_slice_probe(false, false)?
+        assert ir.contains("\naw_done_1:\n  %aws0_1 = insertvalue { ptr, i64 } poison, ptr %aw_ptr_2, 0\n")
+        assert !ir.contains("aw_has_") && !ir.contains("__blood_arena_link_drop")
+        ir_judge(cc, "arena_plain_slice", ir)?
+    }
+}
+
+/// The owned module's control: with its exit label deleted, the module is exactly the shape that
+/// leaked, and the judge refuses it. A green run above proves the label is what fixed it.
+test "the judge refuses the owned ArenaAllocSlice whose fill loop exits to no block" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ir = arena_slice_probe(true, false)?
+        let broken = std.text.replace(ir, "\naw_done_1:", "")
+        let refused = match ir_judge_run(cc, "arena_owned_slice_no_done", broken)? { Option.Some { .. } => true, Option.None => false }
+        assert refused
+    }
+}
+
+/// The same owned slice under a Dwarfd frame: every instruction line names a location, so `aw_done`
+/// and `aw_hdr` must still open their own lines or a debug location lands on a label.
+test "clang-23 accepts an owned ArenaAllocSlice under Dwarfd, where no block label takes a debug location" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ir = arena_slice_probe(true, true)?
+        assert ir.contains(", !dbg !")
+        assert ir.contains("\naw_done_1:\n  %aw_has_1 = icmp ugt i64 %r_2, 0, !dbg !")
+        assert !ir.contains("aw_done_1:, !dbg")
+        ir_judge(cc, "arena_owned_slice_dwarfd", ir)?
+    }
+}
+
+/// Whether every block label in `ir` stands alone on its line. A Dwarfd module names a location on
+/// each instruction line, so a label sharing its line with an instruction takes one and stops being
+/// a label; in any mode `label:  instruction` is the shape the diet left where a newline belonged.
+priv fn entry_labels_stand_alone(ir: str) -> bool { !ir.contains(":  ") }
+
+/// The whole test-batch entry wrapper: the dispatch body (one block per case, one fail block per
+/// fallible case, one parse block per case word) and the `main` that reads the case words and calls
+/// it. `clang-23` parses and lowers it as one module, so a block the body never opens, a branch into
+/// one it does not define, or a label sharing its line with an instruction fails here.
+test "clang-23 accepts the unit_entry test-batch dispatch and main, and every block label stands alone" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let w = test_batch_wire_with_props()
+        let abis = entry_test_abis(w.module, [1, 2, 3])?
+        let ds = fixture_fn_syms(w.module, 0)?
+        let t0 = fixture_fn_syms(w.module, 1)?
+        let t1 = fixture_fn_syms(w.module, 2)?
+        let t2 = fixture_fn_syms(w.module, 3)?
+        let bf = fixture_fn_syms(w.module, 5)?
+        let spec = EntryIrSpec {
+            target: w.target.clone(), rt_decls: runtime_decls(RtMode.Program), arena: EntryArena.Used, arena_pre_adopt: true, process: EntryProcess.Used,
+            buf_flush_sym: Option<UnitSym>.Some(bf.fn_sym), const_trap: Option<EntryConstTrap>.None,
+            blames: test_direct_blames(w.module)?,
+            kind: EntryIrKind.TestBatch {
+                dispatch_sym: ds.fn_sym.clone(), dispatch_blame: ds.blame_sym.clone(),
+                tests: [
+                    EntryTestCase { sym: t0.fn_sym.clone(), name: "demo.unit", args: [], result: abis.results[0].clone(), error_names: [], caller_site: EntryCallerSite.Off },
+                    EntryTestCase { sym: t1.fn_sym.clone(), name: "demo.prop", args: [], result: abis.results[1].clone(), error_names: ["std.NotFound"], caller_site: EntryCallerSite.Off },
+                    EntryTestCase {
+                        sym: t2.fn_sym.clone(),
+                        name: "demo.args",
+                        args: [
+                            EntryTestArg.Word { scalar: BirScalar.U64 },
+                            EntryTestArg.Word { scalar: BirScalar.I64 },
+                            EntryTestArg.Word { scalar: BirScalar.U16 },
+                            EntryTestArg.Flag,
+                            EntryTestArg.Bytes { len: 4 },
+                        ],
+                        result: abis.results[2].clone(), error_names: [], caller_site: EntryCallerSite.Off,
+                    },
+                ],
+                typedefs: abis.typedefs,
+            },
+        }
+        let ir = unit_entry_ir_direct(spec)?
+        assert ir.contains("\nbb_0:\n  %r_0 = load i64, ptr %slot_0, align 8\n")
+        assert ir.contains("\nbb_fail_2:\n")
+        assert ir.contains("\nargs_parse_0:\n  %have_0 = icmp sgt i32 %argc, 1\n")
+        assert ir.contains("\npok_0:\n  store i64 %pv_0, ptr %cli_slot_0, align 8\n")
+        assert entry_labels_stand_alone(ir)
+        ir_judge(cc, "unit_entry_test_batch", ir)?
+    }
+}
+/// One call whose argument, destination and result are an 8- or 12-byte tagged enum: the compact
+/// payload (`{ i8, [3 x i8], [4 x i8] }`) crosses `fastcc` as a `{ i64, i64 }` word pair, so the
+/// argument and destination registers are 16-byte carriers and every pair access names one of them.
+pub fn ir_probe_coerced_call_wire(bytes: u64) -> BirWire {
+    let m = empty_module()
+    m.refs = [tcallee(0xA001), tcallee(0xA003), tlayout(0xA002)]
+    m.types = [BirTypeNode.Unit, ty_enum(2), ty_scalar(BirScalar.U32)]
+    let fv: Vec<BirField> = if bytes == 12 { fields([("a", 2), ("b", 2)]) } else { fields([("a", 2)]) }
+    m.enums = [BirEnumDef { def: 2, variants: [variant("Some", fv, no_ranges()), variant("None", [], no_ranges())], group: [] }]
+    m.enum_order = [2]
+    let insts: Vec<BirInst> = if bytes == 12 {
+        [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U32, bits: 0x11223344 }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U32, bits: 0x55667788 }),
+            ir_probe_inst(BirOp.MakeEnum { dst: 2, enum_hash: 2, variant_idx: 0, fields: [0, 1] }),
+            ir_probe_inst(BirOp.Call { dst: 3, callee: 1, args: [BirCallArg.ByValue { reg: 2, convention: ParamConvention.Move }] }),
+        ]
+    } else {
+        [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U32, bits: 0x11223344 }),
+            ir_probe_inst(BirOp.MakeEnum { dst: 2, enum_hash: 2, variant_idx: 0, fields: [0] }),
+            ir_probe_inst(BirOp.Call { dst: 3, callee: 1, args: [BirCallArg.ByValue { reg: 2, convention: ParamConvention.Move }] }),
+        ]
+    }
+    let caller = ir_probe_fn(0, [], [], 1, [2, 2, 1, 1], insts, 3)
+    m.functions.push(BirFunctionEntry { def: 0, function: caller })
+    let callee = ir_probe_fn(1, [BirParam { name: "e", slot: 0, ty: 1, convention: ParamConvention.Move }], [BirSlot { id: 0, name: "e", ty: 1, kind: BirSlotKind.ParamValue }], 1, [1], [ir_probe_copy_load(0, BirPlace { root: 0, projections: [] })], 0)
+    m.functions.push(BirFunctionEntry { def: 1, function: callee })
+    BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+/// A caller holding `v: view E`, `E` an 8- or 12-byte word-pair enum, that passes `v` where the
+/// callee takes an `E` by value: the thin view points at `bytes` of memory, so the `{ i64, i64 }`
+/// argument must come through a zeroed pair slot, never a 16-byte load through the view.
+pub fn ir_probe_view_pair_call_wire(bytes: u64) -> BirWire {
+    let w = ir_probe_coerced_call_wire(bytes)
+    w.module.types.push(BirTypeNode.View { elem: 1 })
+    let caller = ir_probe_fn(0, [BirParam { name: "v", slot: 0, ty: 3, convention: ParamConvention.Move }], [BirSlot { id: 0, name: "v", ty: 3, kind: BirSlotKind.ParamValue }], 1, [3, 1], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_inst(BirOp.Call { dst: 1, callee: 1, args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] }),
+    ], 1)
+    w.module.functions[0] = BirFunctionEntry { def: 0, function: caller }
+    w
+}
+
+test "clang-23 accepts a view of a compact word-pair enum passed by value through a zeroed pair slot" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        for bytes in [8u64, 12u64] {
+            let ir = emit_fn_unit(ir_probe_unit(ir_probe_view_pair_call_wire(bytes), [])?)?
+            assert ir.contains("  %call_arg_0_1_0 = alloca { i64, i64 }, align 8")
+            assert ir.contains("  store { i64, i64 } zeroinitializer, ptr %call_arg_0_1_0, align 8")
+            assert ir.contains(", i64 $bytes, i1 false)")
+            assert ir.contains(" = load { i64, i64 }, ptr %call_arg_0_1_0, align 8")
+            ir_judge(cc, "view_pair_call_$bytes", ir)?
+        }
+    }
+}
+
+test "clang-23 accepts 8- and 12-byte Coerced arguments and results through their 16-byte register carriers" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ir8 = emit_fn_unit(ir_probe_unit(ir_probe_coerced_call_wire(8), [])?)?
+        assert ir8.contains("  %areg_2 = alloca { i64, i64 }, align 8\n")
+        assert ir8.contains("  %areg_3 = alloca { i64, i64 }, align 8\n")
+        assert ir8.contains("  %cargw_")
+        assert !ir8.contains("ptr %slot_")
+        ir_judge(cc, "coerced_call_8b", ir8)?
+
+        let ir12 = emit_fn_unit(ir_probe_unit(ir_probe_coerced_call_wire(12), [])?)?
+        assert ir12.contains("  %areg_2 = alloca { i64, i64 }, align 8\n")
+        assert ir12.contains("  %areg_3 = alloca { i64, i64 }, align 8\n")
+        assert ir12.contains("call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %retbuf, ptr nonnull align 4 %areg_3, i64 12, i1 false)")
+        assert !ir12.contains("ptr %slot_")
+        ir_judge(cc, "coerced_call_12b", ir12)?
+    }
+}
+
+/// `@repr(u32)` numbers an enum's variants in an `i32`, and every place that reads the tag with a
+/// `switch` is typed by [[compiler.enum_tag_ty]]. This pins that: the tag the emitter loads and the
+/// discriminator the switch reads are one type, which `clang-23` refuses at the first
+/// disagreement (`switch i32` over a `select` that wrote `i8`).
+test "clang-23 accepts a @repr(u32) enum's tag switch, where the loaded tag and the switch agree" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let m = empty_module()
+        m.refs = [tlayout(0), tlayout(1)]
+        m.types = [BirTypeNode.Unit, BirTypeNode.Str, ty_enum(1), ty_scalar(BirScalar.U32)]
+        m.enums = [BirEnumDef { def: 1, variants: [variant("None", [], no_ranges()), variant("Some", fields([("value", 1u32)]), no_ranges())], group: [], repr: BirRepr.Tag { tag: BirScalar.U32 } }]
+        m.enum_order = [1]
+        let memo = emit_memo(m)
+        let named = enum_tag_ty(m, 1)
+        assert named == "i32"
+        let f = BirFunction { def: 0, always_inline: false, budget: Option.None, overflow: Option.None, params: [], return_type: 3, slots: [], reg_types: [2, 3], blocks: [], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [] }
+        let flags = RcFlags { needs_zero: false, borrowed: false }
+        let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [], regs: [flags, flags], blocks: [] }, strings: static_strings() }
+        let fe = plain_frame()
+        fe.frame = ValueFrame { slots: [], regs: ["%areg_0", "%r_1"], next: 0 }
+        let body = ""
+        push_make_enum(mut body, mut fe, c, m, mut memo, 0, 1, 0, [])?
+        push_enum_tag(mut body, mut fe, c, m, mut memo, 1, 1, 0)?
+        assert body.contains("  store i32 0, ptr %areg_0, align 4\n")
+        assert body.contains("  %r_1 = load i32, ptr %areg_0, align 4\n")
+        let typedefs = ""
+        emit_enum_typedefs(mut typedefs, m, mut memo)
+        assert typedefs.contains("%E_01000000000000000000000000000000 = type { i32, [3 x i64] }")
+        let out = "source_filename = \"repr_u32_tag\"\ntarget triple = \"x86_64-unknown-linux-gnu\"\n"
+        out.push("\n")
+        out.push(typedefs)
+        out.push("define i32 @probe() #0 {\nentry:\n  %areg_0 = alloca %E_01000000000000000000000000000000, align 8\n")
+        out.push(body)
+        out.push("  switch i32 %r_1, label %bb_3 [\n    i32 0, label %bb_1\n    i32 1, label %bb_2\n  ]\nbb_1:\n  ret i32 0\nbb_2:\n  ret i32 1\nbb_3:\n  ret i32 2\n}\n\nattributes #0 = { nounwind }\n")
+        ir_judge(cc, "repr_u32_tag_switch", out)?
+    }
+}
+
+/// Exercise generated failure branches with a real LLVM parser, linker, and process.
+test "DX1 native assert prints scalar and string operands under clang 23" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let rt = test_rt_input()
+        rt.target = ir_judge_host_target()
+        let dir = std.os.temp_dir("/tmp", "blood-native-assert")?
+        defer { std.os.remove_all(dir) ?? () }
+        for mode in 0..2 {
+            let m = empty_module()
+            m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Bool, BirTypeNode.Str]
+            m.refs = [tcallee(0xD11)]
+            let operand: u32 = if mode == 0 { 1 } else { 3 }
+            let insts: Vec<BirInst> = if mode == 0 {
+                [ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+                 ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1 }),
+                 ir_probe_inst(BirOp.Binary { dst: 2, operand_ty: 1, op: BirBinOp.Eq, lhs: 0, rhs: 1 })]
+            } else {
+                [ir_probe_inst(BirOp.StrConst { dst: 0, value: "left" }),
+                 ir_probe_inst(BirOp.StrConst { dst: 1, value: "right" }),
+                 ir_probe_inst(BirOp.StrEq { dst: 2, lhs: 0, rhs: 1 })]
+            }
+            insts.push(ir_probe_const(3, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 42 }))
+            insts.push(ir_probe_inst(BirOp.TestCheck { site: 3, ok: 2 }))
+            insts.push(ir_probe_const(4, BirLiteral.Unit))
+            let f = ir_probe_fn(0, [], [], 0, [operand, operand, 2, 1, 0], insts, 4)
+            let own = f.counted.clone() ?? FnOwnership { regs: [], slots: [], blocks: [] }
+            own.regs[0].borrowed = true
+            own.regs[1].borrowed = true
+            f.counted = Option.Some(own)
+            m.functions = [BirFunctionEntry { def: 0, function: f }]
+            let wire = BirWire { target: ir_judge_host_target(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option.None }
+            let input = fixture_unit_input(wire, 0, StepCount.Off, false)?
+            let ir = emit_fn_unit(input)?
+            // An empty `str` carries a null pointer; `%.*s` with a null argument is undefined in POSIX.
+            assert mode == 0 || ir.contains("select i1 %csnul_")
+            ir.push("\ndefine i32 @main() {\nentry:\n  call fastcc void ${input.self_sym.fn_sym.raw}()\n  ret i32 0\n}\n")
+            shard_test_write("$dir/assert.ll", ir)?
+            let runtime = unit_rt_ir(rt)?
+            push_blame_cstr_hidden(mut runtime, input.self_sym.blame_sym.raw, "assert-probe", rt_input_target(rt)?)
+            shard_test_write("$dir/runtime.ll", runtime)?
+            let step_ok: bool = if std.os.target_os() == 2u8 {
+                let c1 = std.sys.command(cc)
+                for arg in ["--target=${rt.target}", "-x", "ir", "-Wno-override-module", "-O0", "-c", "$dir/assert.ll", "-o", ir_judge_null_out()] { std.sys.arg(mut c1, arg) }
+                let c2 = std.sys.command(cc)
+                for arg in ["--target=${rt.target}", "-x", "ir", "-Wno-override-module", "-O0", "-c", "$dir/runtime.ll", "-o", ir_judge_null_out()] { std.sys.arg(mut c2, arg) }
+                let o1 = provide { std.sys.SystemProcess } { std.sys.Process.run_status(c1)? }
+                let o2 = provide { std.sys.SystemProcess } { std.sys.Process.run_status(c2)? }
+                (o1.status is std.sys.Exit.Code { code: 0 }) && (o2.status is std.sys.Exit.Code { code: 0 })
+            } else {
+                let cmd = std.sys.command(cc)
+                for arg in ["--target=${rt.target}", "-x", "ir", "-O0", "$dir/assert.ll", "$dir/runtime.ll", "-o", "$dir/assert"] { std.sys.arg(mut cmd, arg) }
+                let built = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+                if !(built.status is std.sys.Exit.Code { code: 0 }) { std.os.print(built.stderr)? }
+                let run = std.sys.command("$dir/assert")
+                let failed = provide { std.sys.SystemProcess } { std.sys.Process.run_status(run)? }
+                let want = if mode == 0 { "0 != 1" } else { "\"left\" != \"right\"" }
+                (built.status is std.sys.Exit.Code { code: 0 })
+                    && (failed.status is std.sys.Exit.Code { code: 1 })
+                    && failed.stderr.contains(want)
+                    && failed.stderr.contains("(site 42)")
+            }
+            assert step_ok
+        }
+    }
+}
+
+
+/// A rotate amount of another integer width than the lane: a `u64` turning `u16` lanes
+/// truncates and a `u8` zero-extends before the splat, so `insertelement` always takes the lane type.
+test "clang-23 accepts a simd rotate whose amount is wider or narrower than the lane" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let types: Vec<BirTypeNode> = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_scalar(BirScalar.U16), BirTypeNode.Simd { lane: BirScalar.U16, width: 8 }, ty_scalar(BirScalar.U8)]
+        let body = deadline_fn(0, [1, 1, 3, 3, 3, 2, 4, 2], [], Option<BirBudget>.None, [
+            BirOp.Const { dst: 0, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 } },
+            BirOp.Const { dst: 1, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 19 } },
+            BirOp.Const { dst: 6, value: BirLiteral.Scalar { scalar: BirScalar.U8, bits: 3 } },
+            BirOp.Const { dst: 7, value: BirLiteral.Scalar { scalar: BirScalar.U16, bits: 7 } },
+            BirOp.LaneSplat { dst: 2, ty: 3, src: 7 },
+            BirOp.Binary { dst: 3, operand_ty: 3, op: BirBinOp.RotateLeft, lhs: 2, rhs: 1 },
+            BirOp.Binary { dst: 4, operand_ty: 3, op: BirBinOp.RotateRight, lhs: 3, rhs: 6 },
+            BirOp.LaneGet { dst: 5, ty: 3, src: 4, index: 0, bounds: Bounds.Checked },
+        ])
+        let ir = emit_fn_unit(fixture_unit_input(deadline_wire(types, [body]), 0, StepCount.Off, false)?)?
+        assert ir.contains("= trunc i64 ") && ir.contains("= zext i8 ")
+        assert ir.contains("insertelement <8 x i16> poison, i16 %lnr_w_")
+        assert !ir.contains("insertelement <8 x i16> poison, i64") && !ir.contains("insertelement <8 x i16> poison, i8")
+        ir_judge(cc, "simd_rotate_width", ir)?
+    }
+}
+
+/// A moved slice parameter stays the caller's SSA `{ ptr, len }` pair, so taking it builds the pair
+/// in the new owner's register and touches no storage. Before, the take asked for the slot's
+/// address and every native unit that moved a slice handle was refused (`expected owned slot`).
+test "clang-23 accepts a moved slice parameter taken straight from its SSA pair" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let m = empty_module()
+        m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_slice(1)]
+        m.refs = [tcallee(0xE51)]
+        let at = BirPlace { root: 0, projections: [] }
+        let take = BirInst { origin: Option.None, op: BirOp.TakeSlot { dst: 0, slot: 0 }, body_start: 0, body_len: 0, ownership: Option.Some(OwnershipOp.Take { dst: 0, access: BirMem.Root { at } }) }
+        let proc = ir_probe_fn(0, [BirParam { name: "s", slot: 0, ty: 2, convention: ParamConvention.Move }], [BirSlot { id: 0, name: "s", ty: 2, kind: BirSlotKind.ParamValue }], 2, [2], [take], 0)
+        m.functions.push(BirFunctionEntry { def: 0, function: proc })
+        let w = BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+        let ir = emit_fn_unit(ir_probe_unit(w, [])?)?
+        assert ir.contains("insertvalue { ptr, i64 } poison, ptr %arg_0_ptr, 0")
+        assert ir.contains(", i64 %arg_0_len, 1")
+        assert !ir.contains("%slot_0")
+        ir_judge(cc, "moved_slice_take", ir)?
+    }
+}
+
+priv fn ir_probe_lane_get_wire(target: str, sym_id: u64, vec_ty: BirTypeNode, elem_ty: BirTypeNode, const_idx: Option<u64>, bounds: Bounds) -> BirWire {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), vec_ty.clone(), elem_ty.clone()]
+    m.refs = [tcallee(sym_id)]
+    let pv = BirPlace { root: 0, projections: [] }
+    let pi = BirPlace { root: 1, projections: [] }
+    let params: Vec<BirParam> = [BirParam { name: "v", slot: 0, ty: 2, convention: ParamConvention.Read }]
+    let slots: Vec<BirSlot> = [BirSlot { id: 0, name: "v", ty: 2, kind: BirSlotKind.ParamValue }]
+    let idx_inst = match const_idx {
+        Option.Some(c) => ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: c })
+        Option.None => {
+            params.push(BirParam { name: "i", slot: 1, ty: 1, convention: ParamConvention.Read })
+            slots.push(BirSlot { id: 1, name: "i", ty: 1, kind: BirSlotKind.ParamValue })
+            ir_probe_copy_load(1, pi)
+        }
+    }
+    let proc = ir_probe_fn(0, params, slots, 3, [2, 1, 3], [
+        ir_probe_copy_load(0, pv),
+        idx_inst,
+        ir_probe_inst(BirOp.LaneGet { dst: 2, ty: 2, src: 0, index: 1, bounds }),
+    ], 2)
+    m.functions.push(BirFunctionEntry { def: 0, function: proc })
+    BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+priv fn ir_probe_lane_mask_get_wire(sym_id: u64, const_idx: Option<u64>) -> BirWire {
+    let m = empty_module()
+    // 0: (), 1: u64, 2: u32, 3: simd<u32, 8>, 4: bool, 5: [bool; 8]
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_scalar(BirScalar.U32), BirTypeNode.Simd { lane: BirScalar.U32, width: 8 }, BirTypeNode.Bool, BirTypeNode.Array { elem: 4, len: 8 }]
+    m.refs = [tcallee(sym_id)]
+    let pa = BirPlace { root: 0, projections: [] }
+    let pb = BirPlace { root: 1, projections: [] }
+    let pi = BirPlace { root: 2, projections: [] }
+    let params: Vec<BirParam> = [
+        BirParam { name: "a", slot: 0, ty: 3, convention: ParamConvention.Read },
+        BirParam { name: "b", slot: 1, ty: 3, convention: ParamConvention.Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "a", ty: 3, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "b", ty: 3, kind: BirSlotKind.ParamValue },
+    ]
+    let idx_inst = match const_idx {
+        Option.Some(c) => ir_probe_const(3, BirLiteral.Scalar { scalar: BirScalar.U64, bits: c })
+        Option.None => {
+            params.push(BirParam { name: "i", slot: 2, ty: 1, convention: ParamConvention.Read })
+            slots.push(BirSlot { id: 2, name: "i", ty: 1, kind: BirSlotKind.ParamValue })
+            ir_probe_copy_load(3, pi)
+        }
+    }
+    let proc = ir_probe_fn(0, params, slots, 4, [3, 3, 5, 1, 4], [
+        ir_probe_copy_load(0, pa),
+        ir_probe_copy_load(1, pb),
+        ir_probe_inst(BirOp.LaneBinary { dst: 2, ty: 3, op: BirBinOp.Eq, lhs: 0, rhs: 1 }),
+        idx_inst,
+        ir_probe_inst(BirOp.LaneGet { dst: 4, ty: 5, src: 2, index: 3, bounds: Bounds.Checked }),
+    ], 4)
+    m.functions.push(BirFunctionEntry { def: 0, function: proc })
+    BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+test "clang-23 accepts dynamic LaneGet as direct scalar GEP/load and keeps extractelement for constant index" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let x64 = "x86_64-unknown-linux-gnu"
+
+        // u32x8 dynamic (checked): bounds check precedes GEP + align-4 scalar load, no <8 x i32> reload/extract.
+        let u32_dyn = emit_fn_unit(ir_probe_unit(ir_probe_lane_get_wire(x64, 0x1E21, BirTypeNode.Simd { lane: BirScalar.U32, width: 8 }, ty_scalar(BirScalar.U32), Option.None, Bounds.Checked), [])?)?
+        assert u32_dyn.contains("icmp uge i64 %r_1, 8")
+        assert u32_dyn.contains("getelementptr inbounds i32, ptr %areg_0, i64 %r_1")
+        assert u32_dyn.contains("%r_2 = load i32, ptr %lng_p_")
+        assert u32_dyn.contains(", align 4")
+        assert !u32_dyn.contains("load <8 x i32>") && !u32_dyn.contains("extractelement <8 x i32>")
+        let chk_pos: u64 = try { u32_dyn.find("icmp uge i64 %r_1, 8")? } catch { NotFound {} => u32_dyn.len }
+        let gep_pos: u64 = try { u32_dyn.find("getelementptr inbounds i32, ptr %areg_0, i64 %r_1")? } catch { NotFound {} => 0 }
+        assert chk_pos < gep_pos
+        ir_judge(cc, "lane_get_u32x8_dyn", u32_dyn)?
+
+        // u32x8 constant in-bounds index keeps vector load + extractelement.
+        let u32_c = emit_fn_unit(ir_probe_unit(ir_probe_lane_get_wire(x64, 0x1E22, BirTypeNode.Simd { lane: BirScalar.U32, width: 8 }, ty_scalar(BirScalar.U32), Option.Some(3), Bounds.Proved), [])?)?
+        assert u32_c.contains("load <8 x i32>, ptr %areg_0, align 16")
+        assert u32_c.contains("%r_2 = extractelement <8 x i32> %lnv_") && u32_c.contains(", i64 3")
+        assert !u32_c.contains("%lng_p_")
+        ir_judge(cc, "lane_get_u32x8_const", u32_c)?
+
+        // f32x4 dynamic (checked) and non-pow2 f32x3 dynamic (proved).
+        let f32_dyn = emit_fn_unit(ir_probe_unit(ir_probe_lane_get_wire(x64, 0x1E23, BirTypeNode.Simd { lane: BirScalar.F32, width: 4 }, ty_scalar(BirScalar.F32), Option.None, Bounds.Checked), [])?)?
+        assert f32_dyn.contains("getelementptr inbounds float, ptr %areg_0, i64 %r_1")
+        assert f32_dyn.contains("%r_2 = load float, ptr %lng_p_") && f32_dyn.contains(", align 4")
+        assert !f32_dyn.contains("extractelement <4 x float>")
+        ir_judge(cc, "lane_get_f32x4_dyn", f32_dyn)?
+
+        let f32x3_dyn = emit_fn_unit(ir_probe_unit(ir_probe_lane_get_wire(x64, 0x1E24, BirTypeNode.Simd { lane: BirScalar.F32, width: 3 }, ty_scalar(BirScalar.F32), Option.None, Bounds.Proved), [])?)?
+        assert f32x3_dyn.contains("getelementptr inbounds float, ptr %areg_0, i64 %r_1")
+        assert f32x3_dyn.contains("%r_2 = load float, ptr %lng_p_") && f32x3_dyn.contains(", align 4")
+        assert !f32x3_dyn.contains("extractelement <3 x float>")
+        ir_judge(cc, "lane_get_f32x3_dyn", f32x3_dyn)?
+
+        // u8x16 dynamic uses align 1.
+        let u8_dyn = emit_fn_unit(ir_probe_unit(ir_probe_lane_get_wire(x64, 0x1E25, BirTypeNode.Simd { lane: BirScalar.U8, width: 16 }, ty_scalar(BirScalar.U8), Option.None, Bounds.Checked), [])?)?
+        assert u8_dyn.contains("getelementptr inbounds i8, ptr %areg_0, i64 %r_1")
+        assert u8_dyn.contains("%r_2 = load i8, ptr %lng_p_") && u8_dyn.contains(", align 1")
+        assert !u8_dyn.contains("extractelement <16 x i8>")
+        ir_judge(cc, "lane_get_u8x16_dyn", u8_dyn)?
+
+        // bool_lane mask ([bool; 8]) dynamic loads i8 (align 1) from %areg_2 and truncates to i1.
+        let mask_dyn = emit_fn_unit(ir_probe_unit(ir_probe_lane_mask_get_wire(0x1E26, Option.None), [])?)?
+        assert mask_dyn.contains("store <8 x i8> %rl_2_") && mask_dyn.contains(", ptr %areg_2, align 1")
+        assert mask_dyn.contains("getelementptr inbounds i8, ptr %areg_2, i64 %r_3")
+        assert mask_dyn.contains("%r_4.b8 = load i8, ptr %lng_p_") && mask_dyn.contains(", align 1")
+        assert mask_dyn.contains("%r_4 = trunc i8 %r_4.b8 to i1")
+        assert !mask_dyn.contains("extractelement <8 x i8>")
+        ir_judge(cc, "lane_get_mask_dyn", mask_dyn)?
+
+        // bool_lane mask constant index keeps extractelement + trunc.
+        let mask_c = emit_fn_unit(ir_probe_unit(ir_probe_lane_mask_get_wire(0x1E27, Option.Some(2)), [])?)?
+        assert mask_c.contains("%r_4.b8 = extractelement <8 x i8> %lnv_") && mask_c.contains(", i64 2")
+        assert mask_c.contains("%r_4 = trunc i8 %r_4.b8 to i1")
+        assert !mask_c.contains("%lng_p_")
+        ir_judge(cc, "lane_get_mask_const", mask_c)?
+
+        // Wasm32 dynamic LaneGet narrows index to i32 via plain getelementptr after i64 bounds check.
+        let wasm_dyn = emit_fn_unit(ir_probe_unit(ir_probe_lane_get_wire("wasm32-unknown-unknown", 0x1E28, BirTypeNode.Simd { lane: BirScalar.U32, width: 8 }, ty_scalar(BirScalar.U32), Option.None, Bounds.Checked), [])?)?
+        assert wasm_dyn.contains("icmp uge i64 %r_1, 8")
+        assert wasm_dyn.contains("trunc i64 %r_1 to i32")
+        assert wasm_dyn.contains("getelementptr i32, ptr %areg_0, i32 %lng_i_") && !wasm_dyn.contains("getelementptr nuw")
+        assert wasm_dyn.contains("%r_2 = load i32, ptr %lng_p_") && wasm_dyn.contains(", align 4")
+
+        // Out-of-bounds / negative literals and unspecified align:0 stay safe and never over-align.
+        let fe = plain_frame()
+        let parts_unaligned = LaneEmit { lane_text: "i16", width: 8, float: false }
+        let out_neg: str = ""
+        emit_lane_get(mut out_neg, mut fe, parts_unaligned, "%r_1", 0, "-1", Bounds.Checked)
+        assert out_neg.contains("icmp uge i64 -1, 8") && out_neg.contains("load i16, ptr %lng_p_") && out_neg.contains(", align 1")
+        let out_oob: str = ""
+        emit_lane_get(mut out_oob, mut fe, parts_unaligned, "%r_2", 0, "8", Bounds.Checked)
+        assert out_oob.contains("icmp uge i64 8, 8") && out_oob.contains("load i16, ptr %lng_p_") && out_oob.contains(", align 1")
+    }
+}
+
+test "LLVM push_check_row and push_check_site_exit emit file:line when located and (site N) when absent" {
+    let arm = CheckFull { site: 42, ty: 0, l: 0, r: 1, op: BirBinOp.Eq }
+
+    // Located via expr_locs[origin].
+    let (m1, c1, fe1) = check_emit_ctx([ty_scalar(BirScalar.U64)], [])
+    fe1.frame.regs = ["%r_0", "%r_1"]
+    fe1.blame_sym = "@fn_helper"
+    fe1.at = Option.Some(InstPosition { block: 0, index: 2, origin: Option.Some(1u32) })
+    fe1.source = Option.Some(UnitSource {
+        file: "/abs/repo/src/helper.blood",
+        name: "pkg.helper",
+        line: 10u32,
+        expr_locs: [SourceLineCol { line: 10u32, col: 1u32 }, SourceLineCol { line: 27u32, col: 5u32 }],
+    })
+    let row_ir = ""
+    push_check_row(mut row_ir, mut fe1, c1, m1, "0_2", "%ok", arm)?
+    let row_defs = ""
+    push_sorted_defs(mut row_defs, fe1.traps.sites)
+    assert row_ir.contains("ptr nonnull @.chk_loc_fmt, ptr nonnull @fn_helper, ptr nonnull @.loc_")
+    assert !row_ir.contains("@.chk_miss_fmt")
+    assert row_defs.contains("@.chk_loc_fmt = private unnamed_addr constant")
+    assert row_defs.contains("c\"blood failure: assert failed in %s (%s)\\0A\\00\"")
+    assert row_defs.contains("c\"helper.blood:27\\00\"")
+
+    // Located via UnitSource.line fallback when origin is None (and repo-relative path preserved).
+    let (_, _, fe2) = check_emit_ctx([ty_scalar(BirScalar.U64)], [])
+    fe2.blame_sym = "@fn_helper"
+    fe2.at = Option.Some(InstPosition { block: 0, index: 3, origin: Option<u32>.None })
+    fe2.source = Option.Some(UnitSource { file: "./src/helper.blood", name: "pkg.helper", line: 15u32, expr_locs: [] })
+    let miss_ir = ""
+    push_check_site_exit(mut miss_ir, mut fe2, "0_3", "%ok", "9")
+    let miss_defs = ""
+    push_sorted_defs(mut miss_defs, fe2.traps.sites)
+    assert miss_ir.contains("ptr nonnull @.chk_loc_fmt, ptr nonnull @fn_helper, ptr nonnull @.loc_")
+    assert miss_defs.contains("c\"src/helper.blood:15\\00\"")
+
+    // Unlocated: source = None, empty file, and zero line all fall back to @.chk_miss_fmt (site N).
+    let stripped: Vec<Option<UnitSource>> = [
+        Option<UnitSource>.None,
+        Option.Some(UnitSource { file: "", name: "pkg.helper", line: 15u32, expr_locs: [] }),
+        Option.Some(UnitSource { file: "src/helper.blood", name: "pkg.helper", line: 0u32, expr_locs: [] }),
+    ]
+    for src in stripped {
+        let (ms, cs, fes) = check_emit_ctx([ty_scalar(BirScalar.U64)], [])
+        fes.frame.regs = ["%r_0", "%r_1"]
+        fes.blame_sym = "@fn_helper"
+        fes.at = Option.Some(InstPosition { block: 0, index: 2, origin: Option<u32>.None })
+        fes.source = src.clone()
+        let r_ir = ""
+        push_check_row(mut r_ir, mut fes, cs, ms, "0_2", "%ok", arm)?
+        let s_ir = ""
+        push_check_site_exit(mut s_ir, mut fes, "0_3", "%ok", "9")
+        assert r_ir.contains("ptr nonnull @.chk_miss_fmt, ptr nonnull @fn_helper, i64 42")
+        assert s_ir.contains("ptr nonnull @.chk_miss_fmt, ptr nonnull @fn_helper, i64 9")
+        assert !r_ir.contains("@.chk_loc_fmt") && !s_ir.contains("@.chk_loc_fmt")
+        assert fes.traps.sites.len() == 0u64
+    }
+}
+
+test "clang-23 native assert prints file:line for Full and Miss and keeps (site N) when stripped" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let rt = test_rt_input()
+        rt.target = ir_judge_host_target()
+        let dir = std.os.temp_dir("/tmp", "blood-assert-loc")?
+        defer { std.os.remove_all(dir) ?? () }
+        // mode 0: Full located, mode 1: Miss located (helper), mode 2: Full stripped, mode 3: Miss empty file.
+        for mode in 0..4 {
+            let m = empty_module()
+            m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Bool]
+            m.refs = [tcallee(0xD20 + mode)]
+            let is_miss = mode == 1 || mode == 3
+            let insts: Vec<BirInst> = if is_miss {
+                [ir_probe_const(0, BirLiteral.Bool { value: false }),
+                 ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 42 }),
+                 BirInst { origin: Option.Some(1u32), op: BirOp.TestCheck { site: 1, ok: 0 }, body_start: 0, body_len: 0 },
+                 ir_probe_const(2, BirLiteral.Unit)]
+            } else {
+                [ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+                 ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1 }),
+                 ir_probe_inst(BirOp.Binary { dst: 2, operand_ty: 1, op: BirBinOp.Eq, lhs: 0, rhs: 1 }),
+                 ir_probe_const(3, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 42 }),
+                 BirInst { origin: Option.Some(1u32), op: BirOp.TestCheck { site: 3, ok: 2 }, body_start: 0, body_len: 0 },
+                 ir_probe_const(4, BirLiteral.Unit)]
+            }
+            let f = if is_miss {
+                ir_probe_fn(0, [], [], 0, [2, 1, 0], insts, 2)
+            } else {
+                ir_probe_fn(0, [], [], 0, [1, 1, 2, 1, 0], insts, 4)
+            }
+            m.functions = [BirFunctionEntry { def: 0, function: f }]
+            let wire = BirWire { target: ir_judge_host_target(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option.None }
+            let input = fixture_unit_input(wire, 0, StepCount.Off, false)?
+            if mode == 0 {
+                input.source = Option.Some(UnitSource { file: "src/check_full.blood", name: "t.full", line: 10u32, expr_locs: [SourceLineCol { line: 10u32, col: 1u32 }, SourceLineCol { line: 14u32, col: 5u32 }] })
+            } else if mode == 1 {
+                input.source = Option.Some(UnitSource { file: "src/check_ok.blood", name: "t.check_ok", line: 3u32, expr_locs: [SourceLineCol { line: 3u32, col: 1u32 }, SourceLineCol { line: 6u32, col: 5u32 }] })
+            } else if mode == 3 {
+                input.source = Option.Some(UnitSource { file: "", name: "t.stripped", line: 3u32, expr_locs: [] })
+            }
+            let ir = emit_fn_unit(input)?
+            ir.push("\ndefine i32 @main() {\nentry:\n  call fastcc void ${input.self_sym.fn_sym.raw}()\n  ret i32 0\n}\n")
+            shard_test_write("$dir/a_$mode.ll", ir)?
+            let runtime = unit_rt_ir(rt)?
+            let owner = if mode == 1 { "check_ok" } else { "assert-probe" }
+            push_blame_cstr_hidden(mut runtime, input.self_sym.blame_sym.raw, owner, rt_input_target(rt)?)
+            shard_test_write("$dir/r_$mode.ll", runtime)?
+            if std.os.target_os() != 2u8 {
+                let cmd = std.sys.command(cc)
+                for arg in ["--target=${rt.target}", "-x", "ir", "-Wno-override-module", "-O0", "$dir/a_$mode.ll", "$dir/r_$mode.ll", "-o", "$dir/bin_$mode"] { std.sys.arg(mut cmd, arg) }
+                let built = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+                assert built.status is std.sys.Exit.Code { code: 0 }
+                let failed = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command("$dir/bin_$mode"))? }
+                assert failed.status is std.sys.Exit.Code { code: 1 }
+                let want = if mode == 0 {
+                    "blood failure: assert failed in assert-probe (src/check_full.blood:14)\n0 != 1\n"
+                } else if mode == 1 {
+                    "blood failure: assert failed in check_ok (src/check_ok.blood:6)\n"
+                } else if mode == 2 {
+                    "blood failure: assert failed in assert-probe (site 42)\n0 != 1\n"
+                } else {
+                    "blood failure: assert failed in assert-probe (site 42)\n"
+                }
+                assert failed.stderr == want
+            }
+        }
+    }
+}
+
+test "dev_program_rt_ir @__blood_dev_check keeps 8-arg ABI and formats file:line or (site N)" {
+    let rt_x64 = test_rt_input()
+    rt_x64.target = "x86_64-unknown-linux-gnu"
+    rt_x64.mode = RtMode.Resident
+    let ir_x64 = dev_program_rt_ir(rt_x64)?
+    assert ir_x64.contains("define hidden void @__blood_dev_check(i64 %kind, ptr %owner, i64 %site, i64 %lhs, i64 %llen, i64 %rhs, i64 %rlen, ptr %op) cold noreturn")
+    assert ir_x64.contains("@.chk_loc_fmt = private unnamed_addr constant")
+
+    let rt_arm = test_rt_input()
+    rt_arm.target = "aarch64-apple-darwin"
+    rt_arm.mode = RtMode.Program
+    let ir_arm = dev_program_rt_ir(rt_arm)?
+    assert ir_arm.contains("define hidden void @__blood_dev_check(i64 %kind, ptr %owner, i64 %site, i64 %lhs, i64 %llen, i64 %rhs, i64 %rlen, ptr %op) cold noreturn")
+    assert ir_arm.contains("@.chk_loc_fmt = private unnamed_addr constant")
+
+    if !std.os.linux() { return }
+    provide { std.os.Libc } {
+        let arch = provide { std.sys.SystemEnv } { std.os.host_arch() }
+        if !(arch is Option.Some(std.os.CpuArch.X86_64)) { return }
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-dev-check")?
+        defer { std.os.remove_all(dir) ?? () }
+        shard_test_write("$dir/rt.ll", ir_x64)?
+        let k_uint_loc = CHECK_UINT | CHECK_LOCATED_BIT
+        let k_miss_loc = CHECK_MISS | CHECK_LOCATED_BIT
+        let driver = "#include <stdint.h>\n#include <stdlib.h>\nextern void __blood_dev_check(uint64_t, const char *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, const char *);\nint main(int argc, char **argv) {\n  int m = argc > 1 ? atoi(argv[1]) : 0;\n  if (m == 0) __blood_dev_check(${k_uint_loc}ULL, \"dev.fn\", (uintptr_t)\"src/helper.blood:19\", 0, 0, 1, 0, \" != \");\n  if (m == 1) __blood_dev_check(${k_miss_loc}ULL, \"dev.fn\", (uintptr_t)\"src/helper.blood:23\", 0, 0, 0, 0, 0);\n  if (m == 2) __blood_dev_check(${CHECK_UINT}ULL, \"dev.fn\", 42, 0, 0, 1, 0, \" != \");\n  if (m == 3) __blood_dev_check(${CHECK_MISS}ULL, \"dev.fn\", 7, 0, 0, 0, 0, 0);\n  if (m == 4) __blood_dev_check(${k_uint_loc}ULL, \"dev.fn\", 0, 0, 0, 1, 0, \" != \");\n  __blood_dev_check(${CHECK_PROP}ULL, \"dev.fn\", 3, 0, 0, 0, 0, 0);\n  return 0;\n}\n"
+        shard_test_write("$dir/main.c", driver)?
+        let cmd = std.sys.command(cc)
+        for arg in ["-Wno-override-module", "-O0", "-x", "ir", "$dir/rt.ll", "-x", "c", "$dir/main.c", "-lm", "-o", "$dir/dev_check"] { std.sys.arg(mut cmd, arg) }
+        let built = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let expected: Vec<str> = [
+            "blood failure: assert failed in dev.fn (src/helper.blood:19)\n0 != 1\n",
+            "blood failure: assert failed in dev.fn (src/helper.blood:23)\n",
+            "blood failure: assert failed in dev.fn (site 42)\n0 != 1\n",
+            "blood failure: assert failed in dev.fn (site 7)\n",
+            "blood failure: assert failed in dev.fn (site 0)\n0 != 1\n",
+            "blood failure: dispatched case 3 failed\n",
+        ]
+        for i in 0..expected.len() {
+            let run = std.sys.command("$dir/dev_check")
+            std.sys.arg(mut run, "$i")
+            let res = provide { std.sys.SystemProcess } { std.sys.Process.run_status(run)? }
+            assert res.status is std.sys.Exit.Code { code: 1 }
+            assert res.stderr == expected[i]
+        }
+    }
+}
+
+/// `inst_ir1..4` and `push_ir_*` write exact IR straight into `out`, ending each instruction with
+/// `push_inst_end`: a bare newline under `plain_frame()` and `, !dbg !7` under a located frame.
+/// Labels carry no location in either frame, `icmp_pred_llvm()` names all ten predicates, and
+/// `inst_ir*` keeps `~0..~3` escapes without an intermediate string.
+test "Spine 3.0-D2 zero-alloc instruction helpers and typed IR builders emit exact IR with debug locations" {
+    let p = plain_frame()
+    let d = plain_frame()
+    d.debug = DebugInfo.Dwarfd { location: 7 }
+
+    let i1 = ""
+    inst_ir1(mut i1, p, "  br label %~0", "done")
+    assert i1 == "  br label %done\n"
+    let i2 = ""
+    inst_ir2(mut i2, p, "  ~0 = load ~1", "%v", "i64")
+    assert i2 == "  %v = load i64\n"
+    let i3 = ""
+    inst_ir3(mut i3, p, "  ~0 = phi ~1 [ ~2, %b ]", "%r", "i64", "0")
+    assert i3 == "  %r = phi i64 [ 0, %b ]\n"
+    let i4 = ""
+    inst_ir4(mut i4, p, "  ~0 = call ~1 ~2(~3)", "%r", "i32", "@f", "i32 1")
+    assert i4 == "  %r = call i32 @f(i32 1)\n"
+
+    let di1 = ""
+    inst_ir1(mut di1, d, "  br label %~0", "done")
+    assert di1 == "  br label %done, !dbg !7\n"
+    let di2 = ""
+    inst_ir2(mut di2, d, "  ~0 = load ~1", "%v", "i64")
+    assert di2 == "  %v = load i64, !dbg !7\n"
+    let di3 = ""
+    inst_ir3(mut di3, d, "  ~0 = phi ~1 [ ~2, %b ]", "%r", "i64", "0")
+    assert di3 == "  %r = phi i64 [ 0, %b ], !dbg !7\n"
+    let di4 = ""
+    inst_ir4(mut di4, d, "  ~0 = call ~1 ~2(~3)", "%r", "i32", "@f", "i32 1")
+    assert di4 == "  %r = call i32 @f(i32 1), !dbg !7\n"
+
+    let preds: Vec<IcmpPred> = [IcmpPred.Eq, IcmpPred.Ne, IcmpPred.Slt, IcmpPred.Sle, IcmpPred.Sgt, IcmpPred.Sge, IcmpPred.Ult, IcmpPred.Ule, IcmpPred.Ugt, IcmpPred.Uge]
+    let spellings: Vec<str> = ["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"]
+    for i in 0..preds.len() {
+        assert icmp_pred_llvm(preds[i]) == spellings[i]
+    }
+    let icmps = ""
+    for i in 0..preds.len() {
+        push_ir_icmp(mut icmps, p, "%c", preds[i], "i64", "%a", "%b")
+    }
+    let want_icmps = ""
+    for i in 0..spellings.len() {
+        want_icmps.push("  %c = icmp ")
+        want_icmps.push(spellings[i])
+        want_icmps.push(" i64 %a, %b\n")
+    }
+    assert icmps == want_icmps
+
+    let plain = ""
+    push_ir_label(mut plain, "then")
+    push_ir_label_id(mut plain, "bb_", 0u64)
+    push_ir_label_id(mut plain, "bb_", 42u64)
+    push_ir_br(mut plain, p, "then")
+    push_ir_cond_br(mut plain, p, "%c", "then", "else")
+    push_ir_load(mut plain, p, "%v", "i64", "%p", 8)
+    push_ir_store(mut plain, p, "i64", "%v", "%p", 8)
+    push_ir_icmp(mut plain, p, "%c", IcmpPred.Slt, "i64", "%a", "%b")
+    push_ir_gep_field(mut plain, p, "%g", "%T", "%p", 2)
+    push_ir_memset_zero(mut plain, p, "%p", 16, 24)
+    assert plain == "then:\nbb_0:\nbb_42:\n  br label %then\n  br i1 %c, label %then, label %else\n  %v = load i64, ptr %p, align 8\n  store i64 %v, ptr %p, align 8\n  %c = icmp slt i64 %a, %b\n  %g = getelementptr inbounds %T, ptr %p, i64 0, i32 2\n  call void @llvm.memset.p0.i64(ptr nonnull align 16 %p, i8 0, i64 24, i1 false)\n"
+
+    let dbg = ""
+    push_ir_label(mut dbg, "then")
+    push_ir_label_id(mut dbg, "bb_", 0u64)
+    push_ir_label_id(mut dbg, "bb_", 42u64)
+    push_ir_br(mut dbg, d, "then")
+    push_ir_cond_br(mut dbg, d, "%c", "then", "else")
+    push_ir_load(mut dbg, d, "%v", "i64", "%p", 8)
+    push_ir_store(mut dbg, d, "i64", "%v", "%p", 8)
+    push_ir_icmp(mut dbg, d, "%c", IcmpPred.Slt, "i64", "%a", "%b")
+    push_ir_gep_field(mut dbg, d, "%g", "%T", "%p", 2)
+    push_ir_memset_zero(mut dbg, d, "%p", 16, 24)
+    assert dbg == "then:\nbb_0:\nbb_42:\n  br label %then, !dbg !7\n  br i1 %c, label %then, label %else, !dbg !7\n  %v = load i64, ptr %p, align 8, !dbg !7\n  store i64 %v, ptr %p, align 8, !dbg !7\n  %c = icmp slt i64 %a, %b, !dbg !7\n  %g = getelementptr inbounds %T, ptr %p, i64 0, i32 2, !dbg !7\n  call void @llvm.memset.p0.i64(ptr nonnull align 16 %p, i8 0, i64 24, i1 false), !dbg !7\n"
+    assert !dbg.contains("then:, !dbg")
+    assert !dbg.contains("bb_0:, !dbg") && !dbg.contains("bb_42:, !dbg")
+}

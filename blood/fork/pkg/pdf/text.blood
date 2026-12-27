@@ -1,0 +1,855 @@
+/// Content stream text extractor (`BT`/`ET`, `Tj`/`TJ`/`'`/`"`, `Td`/`TD`/`T*`/`Tm`).
+///
+/// Emits content-stream-order text with `\n` line breaks and `\x0c` (form-feed) page
+/// terminators, matching `pdftotext -raw` for 7-bit ASCII single-byte fonts.
+/// Bytes `>= 0x80` are emitted verbatim (not transcoded to UTF-8), and Form XObject
+/// (`Do`) text is not extracted. Selecting a Type0, Type3, embedded or
+/// `/ToUnicode` font fails with `Error.Unsupported`.
+namespace pdf
+
+@derive(Copy, Eq, Show)
+priv enum StrKind {
+    LitRaw,
+    LitEsc,
+    Hex,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ContentOp {
+    Num(f64),
+    Str { kind: StrKind, start: u64, end: u64 },
+    Array { start: u64, len: u64 },
+    Other,
+}
+
+@derive(Copy, Eq, Show)
+priv enum TjItem {
+    Str { kind: StrKind, start: u64, end: u64 },
+    Kern(f64),
+}
+
+@derive(Copy)
+priv struct TextState {
+    priv in_text: bool,
+    priv has_on_line: bool,
+    priv has_tm: bool,
+    priv tm_y: f64,
+}
+
+priv fn resolve_obj_with_num(data: [u8], mut doc: Doc, id: ObjId) -> (u32, ObjId) fails { Error } {
+    let cur = id
+    let last_num: u32 = 0
+    for _ in 0..MAX_DEPTH {
+        match arena_get(doc.arena, cur) {
+            .Ref { num, gen } => {
+                if !xref_gen_matches(doc, num, gen) {
+                    return (last_num, arena_push(mut doc.arena, .Null)?)
+                }
+                last_num = num
+                cur = get_obj(data, mut doc, num)?
+            },
+            _ => return (last_num, cur),
+        }
+    }
+    fail .DepthLimitExceeded
+}
+
+priv fn ensure_filled<T: std.Copy>(mut v: Vec<T>, want: u64, zero: T) {
+    let cur = v.len()
+    if cur >= want { return }
+    let z = zero
+    if cur == 0u64 { v = Vec.filled(want, move z); return }
+    v.append_copy(Vec.filled(want - cur, move z))
+}
+
+priv fn ensure_zeroed_u64(mut v: Vec<u64>, want: u64) { ensure_filled(mut v, want, 0u64) }
+
+priv fn ensure_zeroed_u32(mut v: Vec<u32>, want: u64) { ensure_filled(mut v, want, 0u32) }
+
+@inline(always)
+priv fn check_out_budget(out_len: u64, add: u64, max_out: u64) fails { Error } {
+    if add > max_out || out_len > max_out - add {
+        fail .LimitExceeded { what: "extracted text size" }
+    }
+}
+
+pub fn extract_all_text(
+    data: [u8],
+    mut doc: Doc,
+    pages: [PageInfo],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    extract_all_text_with_limits(data, mut doc, pages, mut out, MAX_DOC_TEXT_DECODE, MAX_DOC_TEXT_OUTPUT)?
+}
+
+pub fn extract_all_text_with_limits(
+    data: [u8],
+    mut doc: Doc,
+    pages: [PageInfo],
+    mut out: std.bytes.Bytes,
+    max_decode: u64,
+    max_out: u64,
+) fails { Error } {
+    check_out_budget(out.len(), 0, max_out)?
+    let remaining = max_decode
+    let res = TextResources {}
+    let ops: Vec<ContentOp> = Vec.with_capacity(16)
+    let tj: Vec<TjItem> = Vec.with_capacity(32)
+    let combined = std.bytes.Bytes.new()
+    let inf_scratch = std.compress.deflate.InflateScratch.new()
+    let dec_buf: Vec<u8> = []
+    let last_obj: u32 = 0
+    let last_decoded: Vec<u8> = []
+    let decoded_lens: Vec<u64> = []
+    let arr_counts: Vec<u32> = []
+    let arr_items: Vec<(u32, ObjId)> = []
+
+    for i in 0..pages.len() {
+        let p = pages[i]
+        res.page = p.inh_resources
+        let pid = get_obj(data, mut doc, p.obj_num)?
+        let os = doc.objstm_pool.view_of()
+        if dict_get(data, doc.arena, os, pid, "Contents") is .Some(cid) {
+            let (cnum, resolved) = resolve_obj_with_num(data, mut doc, cid)?
+            match arena_get(doc.arena, resolved) {
+                .Stream { dict, data_src: .Main, data_start, data_len } => {
+                    if cnum != 0 && cnum == last_obj {
+                        let slen = last_decoded.len()
+                        if slen > remaining {
+                            fail .LimitExceeded { what: "cumulative decoded text stream size" }
+                        }
+                        remaining -= slen
+                        extract_page_text(data, mut doc, mut res, last_decoded.view_of(), mut out, mut ops, mut tj, max_out)?
+                    } else {
+                        let cidx = cnum.to_u64()
+                        if cnum != 0 && cidx < decoded_lens.len() && decoded_lens[cidx] != 0 {
+                            let known = decoded_lens[cidx] - 1
+                            if known > remaining {
+                                fail .LimitExceeded { what: "cumulative decoded text stream size" }
+                            }
+                        }
+                        let stream_lim = std.num.min<u64>(MAX_STREAM_DECODE, remaining)
+                        let raw = data[data_start..(data_start + data_len)]
+                        let is_raw = decode_stream_fast(data, doc.arena, doc.objstm_pool.view_of(), dict, raw, stream_lim, mut inf_scratch, mut dec_buf)? == 1u8
+                        let slen = if is_raw { data_len } else { dec_buf.len() }
+                        if slen > remaining {
+                            fail .LimitExceeded { what: "cumulative decoded text stream size" }
+                        }
+                        remaining -= slen
+                        if cnum != 0 && cidx < decoded_lens.len() {
+                            decoded_lens[cidx] = slen + 1
+                        }
+                        if is_raw {
+                            extract_page_text(data, mut doc, mut res, raw, mut out, mut ops, mut tj, max_out)?
+                        } else {
+                            extract_page_text(data, mut doc, mut res, dec_buf.view_of(), mut out, mut ops, mut tj, max_out)?
+                            if cnum != 0 {
+                                last_obj = cnum
+                                let tmp = last_decoded
+                                last_decoded = dec_buf
+                                dec_buf = tmp
+                            }
+                        }
+                    }
+                },
+                .Array { start, len } => {
+                    let s = start.to_u64()
+                    let n = len.to_u64()
+                    if n > 0 {
+                        let multi = n > 1
+                        if multi {
+                            let n_xref = doc.xref.len()
+                            ensure_zeroed_u64(mut decoded_lens, n_xref)
+                            ensure_zeroed_u32(mut arr_counts, n_xref)
+                        }
+                        arr_items.clear()
+                        for k in 0..n {
+                            let item = doc.arena.items[s + k]
+                            let (rnum, ri) = resolve_obj_with_num(data, mut doc, item)?
+                            if arena_get(doc.arena, ri) is .Stream { data_src: .Main, .. } {
+                                arr_items.push((rnum, ri))
+                                if multi && rnum != 0 {
+                                    let ridx = rnum.to_u64()
+                                    if ridx < arr_counts.len() {
+                                        arr_counts[ridx] += 1
+                                    }
+                                }
+                            }
+                        }
+                        let m = arr_items.len()
+                        if m > 1 {
+                            let seps = m - 1
+                            if seps > remaining {
+                                fail .LimitExceeded { what: "cumulative decoded text stream size" }
+                            }
+                            remaining -= seps
+                        }
+                        combined.clear()
+                        for k in 0..m {
+                            let (rnum, ri) = arr_items[k]
+                            let .Stream { dict, data_src: .Main, data_start, data_len } = arena_get(doc.arena, ri) else {
+                                continue
+                            }
+                            let ridx = rnum.to_u64()
+                            let tracked = multi && rnum != 0 && ridx < arr_counts.len()
+                            let cnt: u64 = if tracked { arr_counts[ridx].to_u64() } else { 1 }
+                            if rnum != 0 && rnum == last_obj {
+                                let slen = last_decoded.len()
+                                if cnt > 0 {
+                                    if slen > remaining / cnt {
+                                        fail .LimitExceeded { what: "cumulative decoded text stream size" }
+                                    }
+                                    remaining -= slen * cnt
+                                    if tracked { arr_counts[ridx] = 0 }
+                                }
+                                combined.push_bytes(last_decoded.view_of())
+                            } else {
+                                let has_known = rnum != 0 && ridx < decoded_lens.len() && decoded_lens[ridx] != 0
+                                let per_lim: u64 = if cnt > 0 {
+                                    let budget_each = remaining / cnt
+                                    if has_known && decoded_lens[ridx] - 1 > budget_each {
+                                        fail .LimitExceeded { what: "cumulative decoded text stream size" }
+                                    }
+                                    std.num.min<u64>(MAX_STREAM_DECODE, budget_each)
+                                } else if has_known {
+                                    std.num.min<u64>(MAX_STREAM_DECODE, decoded_lens[ridx] - 1)
+                                } else {
+                                    MAX_STREAM_DECODE
+                                }
+                                let raw = data[data_start..(data_start + data_len)]
+                                let is_raw = decode_stream_fast(data, doc.arena, doc.objstm_pool.view_of(), dict, raw, per_lim, mut inf_scratch, mut dec_buf)? == 1u8
+                                let slen = if is_raw { data_len } else { dec_buf.len() }
+                                if rnum != 0 && ridx < decoded_lens.len() {
+                                    decoded_lens[ridx] = slen + 1
+                                }
+                                if cnt > 0 {
+                                    if slen > remaining / cnt {
+                                        fail .LimitExceeded { what: "cumulative decoded text stream size" }
+                                    }
+                                    remaining -= slen * cnt
+                                    if tracked { arr_counts[ridx] = 0 }
+                                }
+                                if is_raw {
+                                    if m == 1u64 {
+                                        if slen > 0u64 { extract_page_text(data, mut doc, mut res, raw, mut out, mut ops, mut tj, max_out)? }
+                                        continue
+                                    }
+                                    combined.push_bytes(raw)
+                                } else {
+                                    if m == 1u64 {
+                                        if slen > 0u64 { extract_page_text(data, mut doc, mut res, dec_buf.view_of(), mut out, mut ops, mut tj, max_out)? }
+                                    } else {
+                                        combined.push_bytes(dec_buf.view_of())
+                                    }
+                                    if rnum != 0 {
+                                        last_obj = rnum
+                                        let tmp = last_decoded
+                                        last_decoded = dec_buf
+                                        dec_buf = tmp
+                                    }
+                                    if m == 1u64 { continue }
+                                }
+                            }
+                            if k + 1 < m {
+                                combined.push_byte('\n')
+                            }
+                        }
+                        if !combined.is_empty() {
+                            extract_page_text(data, mut doc, mut res, combined.view_of(), mut out, mut ops, mut tj, max_out)?
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        check_out_budget(out.len(), 1, max_out)?
+        out.push_byte(12)
+    }
+}
+
+priv const MAX_TEXT_RESOURCE_LOOKUPS: u64 = 16_777_216
+priv const MAX_TEXT_RESOURCE_KEY_BYTES: u64 = 67_108_864
+priv const TEXT_RESOURCE_SEARCH_LIMIT: str = "text resource dictionary searches"
+priv const TEXT_RESOURCE_KEY_BYTES_LIMIT: str = "text resource dictionary key bytes"
+
+/// Font selection can recur for every glyph. Bound cumulative linear dictionary
+/// searches, indirect-reference hops, and equal-length compared key bytes
+/// independently of the stream byte budgets, including on shared resources.
+@derive(Copy)
+priv struct TextResources {
+    priv page: Option<ObjId> = .None,
+    priv remaining: u64 = MAX_TEXT_RESOURCE_LOOKUPS,
+    priv remaining_bytes: u64 = MAX_TEXT_RESOURCE_KEY_BYTES,
+}
+
+priv fn charge_text_searches(mut res: TextResources, cost: u64) fails { Error } {
+    if cost > res.remaining { fail .LimitExceeded { what: TEXT_RESOURCE_SEARCH_LIMIT } }
+    res.remaining -= cost
+}
+
+priv fn text_resolve(data: [u8], mut doc: Doc, mut res: TextResources, id: ObjId) -> Option<ObjId> fails { Error } {
+    resolve_existing_counted(data, mut doc, id, mut res.remaining, TEXT_RESOURCE_SEARCH_LIMIT)?
+}
+
+priv fn text_entry(data: [u8], mut doc: Doc, mut res: TextResources, dict: ObjId, key: [u8]) -> Option<ObjId> fails { Error } {
+    let .Dict { start, len } = arena_get(doc.arena, dict) else {
+        charge_text_searches(mut res, 1u64)?
+        return .None
+    }
+    let n = len.to_u64()
+    charge_text_searches(mut res, if n == 0u64 { 1u64 } else { n })?
+    let id = match dict_scan_entries(
+        data,
+        doc.arena,
+        doc.objstm_pool.view_of(),
+        start,
+        len,
+        key,
+        true,
+        mut res.remaining_bytes,
+    ) {
+        .Found(v) => v,
+        .Missing => return .None,
+        .LimitExceeded => fail .LimitExceeded { what: TEXT_RESOURCE_KEY_BYTES_LIMIT },
+    }
+    let .Some(value) = text_resolve(data, mut doc, mut res, id)? else { return .None }
+    if arena_get(doc.arena, value) is .Null { return .None }
+    .Some(value)
+}
+
+/// Reject at selection, before either the fast literal paths or the general
+/// string decoder can copy character codes. A font can also be set by `gs`.
+priv fn check_text_font(data: [u8], mut doc: Doc, mut res: TextResources, name: [u8], via_gs: bool) fails { Error } {
+    let .Some(page) = res.page else { return }
+    let .Some(resources) = text_resolve(data, mut doc, mut res, page)? else { return }
+    let category = if via_gs { "ExtGState" } else { "Font" }
+    let .Some(table) = text_entry(data, mut doc, mut res, resources, category)? else { return }
+    let .Some(entry) = text_entry(data, mut doc, mut res, table, name)? else { return }
+    let font = entry
+    if via_gs {
+        let .Some(arr) = text_entry(data, mut doc, mut res, font, "Font")? else { return }
+        let .Array { start, len } = arena_get(doc.arena, arr) else { fail .Unsupported { what: "graphics state /Font" } }
+        if len != 2 { fail .Unsupported { what: "graphics state /Font" } }
+        let id = doc.arena.items[start.to_u64()]
+        let .Some(selected) = text_resolve(data, mut doc, mut res, id)? else { return }
+        font = selected
+    }
+    if text_entry(data, mut doc, mut res, font, "Subtype")? is .Some(subtype) {
+        let os = doc.objstm_pool.view_of()
+        if obj_is_name(data, doc.arena, os, subtype, "Type0") || obj_is_name(data, doc.arena, os, subtype, "Type3") {
+            fail .Unsupported { what: "Type0 or Type3 font text extraction" }
+        }
+    }
+    if text_entry(data, mut doc, mut res, font, "ToUnicode")? is .Some(_) {
+        fail .Unsupported { what: "font text extraction with /ToUnicode" }
+    }
+    if text_entry(data, mut doc, mut res, font, "FontDescriptor")? is .Some(descriptor) {
+        for key in ["FontFile", "FontFile2", "FontFile3"] {
+            if text_entry(data, mut doc, mut res, descriptor, key)? is .Some(_) {
+                fail .Unsupported { what: "embedded font text extraction" }
+            }
+        }
+    }
+}
+
+/// Skip whitespace, numbers and non-`B*` operators outside `BT..ET`.
+/// Leave names for the font check: `gs` and `Tf` can precede `BT`.
+@overflow(wrap)
+priv fn skip_non_text(stream: [u8], p0: u64, slen: u64) -> u64 {
+    let p = p0
+    while p < slen {
+        let b = stream[p]
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' { p += 1u64; continue }
+        if (b - 48u8) < 10u8 || b == '-' || b == '+' {
+            let q = if b == '-' || b == '+' { p + 1u64 } else { p }
+            let d0 = q
+            while q < slen && (stream[q] - 48u8) < 10u8 { q += 1u64 }
+            if q < slen && stream[q] == '.' { q += 1u64; while q < slen && (stream[q] - 48u8) < 10u8 { q += 1u64 } }
+            if q > d0 && (q == slen || CHAR_CLASS[stream[q].to_u64()] != 0u8) && !(q == d0 + 1u64 && stream[d0] == '.') { p = q; continue }
+            break
+        }
+        if b != '.' && b != 'B' && CHAR_CLASS[b.to_u64()] == 0u8 {
+            p += 1u64; while p < slen && CHAR_CLASS[stream[p].to_u64()] == 0u8 { p += 1u64 }; continue
+        }
+        break
+    }
+    p
+}
+
+/// Fast-paths a plain `[ (lit) int_kern ... ] TJ` array inside `BT..ET` using a 256-byte staging
+/// buffer. Leaves `out` untouched and returns `false` on escapes, floats, nesting, overflow, or non-`TJ`.
+@overflow(wrap)
+priv fn try_emit_tj_fast(stream: [u8], p0: u64, slen: u64, mut out: std.bytes.Bytes, max_out: u64, has_on_line: bool) -> (bool, u64, bool) {
+    let tbuf: [u8; 256] = [0u8; 256]; let ti: u64 = 0u64; let p = p0 + 1u64; let on_line = has_on_line
+    while p < slen {
+        let b = stream[p]
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' { p += 1u64; continue }
+        if b == '(' {
+            let s = p + 1u64; let e = find_lit_stop(stream, s, slen)
+            if e >= slen || stream[e] != ')' || e - s > 256u64 - ti { return (false, p0, has_on_line) }
+            if e > s { let _ = std.slice.copy_bytes(mut tbuf[ti..ti + (e - s)], stream[s..e]); ti += e - s; on_line = true }
+            p = e + 1u64
+        } else if (b - 48u8) < 10u8 || b == '-' || b == '+' {
+            let neg = b == '-'; let q = if neg || b == '+' { p + 1u64 } else { p }
+            let d0 = q; let safe = if slen - q > 18u64 { q + 18u64 } else { slen }; let acc: u64 = 0u64
+            while q < safe && (stream[q] - 48u8) < 10u8 { acc = acc * 10u64 + (stream[q] - 48u8).to_u64(); q += 1u64 }
+            if q == d0 || (q < slen && is_pdf_regular(stream[q])) { return (false, p0, has_on_line) }
+            if neg && acc >= 180u64 && on_line { if ti >= 256u64 { return (false, p0, has_on_line) }; tbuf[ti] = ' '; ti += 1u64 }
+            p = q
+        } else if b == ']' {
+            let q = if p + 1u64 < slen && stream[p + 1u64] == ' ' { p + 2u64 } else { p + 1u64 }
+            if q + 2u64 <= slen && stream[q] == 'T' && stream[q + 1u64] == 'J' && (q + 2u64 == slen || !is_pdf_regular(stream[q + 2u64])) && ti <= max_out - out.len() {
+                if ti > 0u64 { out.push_bytes(tbuf[..ti]) }
+                return (true, q + 2u64, on_line)
+            }
+            return (false, p0, has_on_line)
+        } else { return (false, p0, has_on_line) }
+    }
+    (false, p0, has_on_line)
+}
+
+@inline(always)
+priv fn maybe_skip_non_text(
+    stream: [u8],
+    p: u64,
+    slen: u64,
+    in_text: bool,
+    resource_name: Option<(u64, u64)>,
+) -> u64 {
+    if !in_text && resource_name is .None { skip_non_text(stream, p, slen) } else { p }
+}
+
+priv const MAX_STREAM_TEXT_OPS: u64 = 1_048_576
+
+@inline(always)
+priv fn push_content_op(mut ops: Vec<ContentOp>, op: ContentOp) fails { Error } {
+    if ops.len() >= MAX_STREAM_TEXT_OPS {
+        fail .LimitExceeded { what: "content stream operands" }
+    }
+    ops.push(op)
+}
+
+@inline(always)
+priv fn push_tj_item(mut tj: Vec<TjItem>, item: TjItem) fails { Error } {
+    if tj.len() >= MAX_STREAM_TEXT_OPS {
+        fail .LimitExceeded { what: "content stream operands" }
+    }
+    tj.push(item)
+}
+
+@inline(always)
+priv fn clear_op_state(
+    mut ops: Vec<ContentOp>,
+    mut tj: Vec<TjItem>,
+    mut in_top_arr: bool,
+    mut arr_start: u64,
+    mut resource_name: Option<(u64, u64)>,
+) {
+    ops.clear(); tj.clear(); in_top_arr = false; arr_start = 0u64; resource_name = .None
+}
+
+@overflow(wrap)
+priv fn extract_page_text(
+    data: [u8],
+    mut doc: Doc,
+    mut res: TextResources,
+    stream: [u8],
+    mut out: std.bytes.Bytes,
+    mut ops: Vec<ContentOp>,
+    mut tj: Vec<TjItem>,
+    max_out: u64,
+) fails { Error } {
+    check_out_budget(out.len(), 0, max_out)?
+    ops.clear(); tj.clear()
+    let lex = Lexer.new(0, stream.len())
+    let resource_name: Option<(u64, u64)> = .None
+    let name = std.bytes.Bytes.new()
+    let st = TextState { in_text: false, has_on_line: false, has_tm: false, tm_y: 0.0 }
+    let arr_depth: u64 = 0; let arr_start: u64 = 0; let in_top_arr: bool = false
+    let dict_depth: u64 = 0; let open_kinds: [u8; 128] = [0u8; 128]; let open_len: u64 = 0
+    let slen = stream.len(); let p: u64 = maybe_skip_non_text(stream, 0u64, slen, st.in_text, resource_name)
+    while true {
+        if dict_depth == 0u64 && arr_depth <= 1u64 {
+            p = skip_ws_at(stream, p, slen)
+            if p >= slen { break }
+            let b = stream[p]
+            if b == '(' {
+                let s = p + 1u64; let e = find_lit_stop(stream, s, slen)
+                if e < slen && stream[e] == ')' {
+                    p = e + 1u64
+                    if st.in_text {
+                        if arr_depth == 1u64 { push_tj_item(mut tj, .Str { kind: .LitRaw, start: s, end: e })? }
+                        else {
+                            let q = if p < slen && stream[p] == ' ' { p + 1u64 } else { p }
+                            if q + 2u64 <= slen && stream[q] == 'T' && stream[q + 1u64] == 'j' && (q + 2u64 == slen || !is_pdf_regular(stream[q + 2u64])) {
+                                check_out_budget(out.len(), e - s, max_out)?
+                                out.push_bytes(stream[s..e])
+                                if e > s { st.has_on_line = true }
+                                clear_op_state(mut ops, mut tj, mut in_top_arr, mut arr_start, mut resource_name)
+                                p = q + 2u64
+                            } else { push_content_op(mut ops, .Str { kind: .LitRaw, start: s, end: e })? }
+                        }
+                    } else if arr_depth == 0u64 { p = maybe_skip_non_text(stream, p, slen, st.in_text, resource_name) }
+                    continue
+                }
+                let ltok = lex_lit_str_from(stream, p, e, slen, mut lex)?
+                p = lex.pos
+                if st.in_text {
+                    let kind: StrKind = if ltok.kind is .LitStr { needs_decode: true } { .LitEsc } else { .LitRaw }
+                    if arr_depth == 1u64 { push_tj_item(mut tj, .Str { kind, start: ltok.start, end: ltok.end })? }
+                    else { push_content_op(mut ops, .Str { kind, start: ltok.start, end: ltok.end })? }
+                }
+                continue
+            } else if b == '/' {
+                let start = p + 1
+                p = start
+                while p < slen && is_pdf_regular(stream[p]) { p += 1u64 }
+                if arr_depth == 0 && res.page is .Some(_) { resource_name = .Some((start, p)) }
+                if st.in_text && arr_depth == 0u64 { push_content_op(mut ops, .Other)? }
+                continue
+            } else if b == '[' && arr_depth == 0u64 && open_len < 128u64 {
+                if st.in_text {
+                    let (ok, np, nol) = try_emit_tj_fast(stream, p, slen, mut out, max_out, st.has_on_line)
+                    if ok {
+                        st.has_on_line = nol
+                        clear_op_state(mut ops, mut tj, mut in_top_arr, mut arr_start, mut resource_name)
+                        p = np; continue
+                    }
+                }
+                arr_depth = 1u64; open_kinds[open_len] = 0u8; open_len += 1u64
+                arr_start = tj.len(); in_top_arr = true; p += 1u64; continue
+            } else if b == ']' && arr_depth == 1u64 && open_len > 0u64 && open_kinds[open_len - 1u64] == 0u8 {
+                if in_top_arr && st.in_text && tj.len() >= arr_start { push_content_op(mut ops, .Array { start: arr_start, len: tj.len() - arr_start })? }
+                in_top_arr = false; arr_start = 0u64; arr_depth = 0u64; open_len -= 1u64; p = maybe_skip_non_text(stream, p + 1u64, slen, st.in_text, resource_name); continue
+            } else if (b - 48u8) < 10u8 || b == '-' || b == '+' {
+                let nstart = p; let neg = b == '-'; let q = if neg || b == '+' { p + 1u64 } else { p }
+                let dstart = q; let safe = if slen - q > 18u64 { q + 18u64 } else { slen }; let acc: u64 = 0u64
+                while q < safe && (stream[q] - 48u8) < 10u8 { acc = acc * 10u64 + (stream[q] - 48u8).to_u64(); q += 1u64 }
+                if q > dstart && (q == slen || !is_pdf_regular(stream[q])) {
+                    if st.in_text {
+                        let v: i64 = if neg { 0i64 - acc.to_i64() } else { acc.to_i64() }
+                        if arr_depth == 1u64 { if v <= -180i64 { push_tj_item(mut tj, .Kern(v.to_f64()))? } } else { push_content_op(mut ops, .Num(v.to_f64()))? }
+                    }
+                    p = q; continue
+                }
+                if q < slen && stream[q] == '.' {
+                    let f0 = q + 1u64; q = f0
+                    while q < slen && (stream[q] - 48u8) < 10u8 { q += 1u64 }
+                    if (q > f0 || f0 - 1u64 > dstart) && (q == slen || !is_pdf_regular(stream[q])) {
+                        if st.in_text {
+                            if arr_depth == 1u64 { if neg { let rv = parse_pdf_real(stream, nstart, q); if rv <= -180.0 { push_tj_item(mut tj, .Kern(rv))? } } }
+                            else { push_content_op(mut ops, .Num(parse_pdf_real(stream, nstart, q)))? }
+                        }
+                        p = q; continue
+                    }
+                }
+            } else if b != '.' && is_pdf_regular(b) {
+                let q = p + 1u64
+                while q < slen && is_pdf_regular(stream[q]) { q += 1u64 }
+                let kl = q - p
+                if arr_depth == 0u64 && !(kl == 2u64 && b == 'B' && stream[p + 1u64] == 'I') {
+                    if res.page is .Some(_) {
+                        // Contents streams must split at token boundaries. Don't
+                        // silently lose a font change on a broken name or Tf.
+                        if kl == 1 && (b == 'T' || b == 'g') && resource_name is .Some(_) {
+                            fail .Syntax { at: p, msg: "incomplete font or graphics state operator" }
+                        }
+                        let via_gs = kl == 2 && b == 'g' && stream[p + 1] == 's'
+                        if via_gs || (kl == 2 && b == 'T' && stream[p + 1] == 'f') {
+                            let .Some((start, end)) = resource_name else {
+                                fail .Syntax { at: p, msg: "missing font or graphics state name" }
+                            }
+                            name.clear()
+                            decode_name_into(stream, start, end, mut name)?
+                            check_text_font(data, mut doc, mut res, name.view_of(), via_gs)?
+                        }
+                    }
+                    resource_name = .None
+                    if !st.in_text {
+                        if kl == 2u64 && b == 'B' && stream[p + 1u64] == 'T' { st = TextState { in_text: true, has_on_line: false, has_tm: false, tm_y: 0.0 } }
+                    } else {
+                        if kl == 2u64 && b == 'T' && stream[p + 1u64] == '*' {
+                            if st.has_on_line { push_out_byte(mut out, '\n', max_out)?; st.has_on_line = false }
+                        } else {
+                            dispatch_text_op(stream, p, kl, ops.view_of(), tj.view_of(), mut st, mut out, max_out)?
+                        }
+                        clear_op_state(mut ops, mut tj, mut in_top_arr, mut arr_start, mut resource_name)
+                    }
+                    p = maybe_skip_non_text(stream, q, slen, st.in_text, resource_name); continue
+                }
+                if arr_depth == 1u64 { p = q; continue }
+            }
+        }
+        lex.pos = p
+        let tok = next_token(stream, mut lex)?
+        p = lex.pos
+        match tok.kind {
+            .Eof => break,
+            .LDict => {
+                if dict_depth >= MAX_DEPTH || open_len >= 128 { fail .DepthLimitExceeded }
+                dict_depth += 1
+                open_kinds[open_len] = 1u8
+                open_len += 1
+            },
+            .RDict => {
+                if open_len > 0 && open_kinds[open_len - 1] == 0u8 {
+                    fail .Syntax { at: tok.tok_start, msg: "mismatched '>>' inside array in content stream" }
+                }
+                if dict_depth > 0 {
+                    dict_depth -= 1
+                    open_len -= 1
+                }
+            },
+            .LBracket => {
+                if arr_depth >= MAX_DEPTH || open_len >= 128 { fail .DepthLimitExceeded }
+                arr_depth += 1
+                open_kinds[open_len] = 0u8
+                open_len += 1
+                if dict_depth == 0 && arr_depth == 1 {
+                    arr_start = tj.len()
+                    in_top_arr = true
+                }
+            },
+            .RBracket => {
+                if arr_depth == 0 || open_len == 0 || open_kinds[open_len - 1] != 0u8 {
+                    fail .Syntax { at: tok.tok_start, msg: "unmatched ']' in content stream" }
+                }
+                if in_top_arr && dict_depth == 0 && arr_depth == 1 && st.in_text && tj.len() >= arr_start {
+                    push_content_op(mut ops, .Array { start: arr_start, len: tj.len() - arr_start })?
+                }
+                if dict_depth == 0 && arr_depth == 1 {
+                    in_top_arr = false
+                    arr_start = 0
+                }
+                arr_depth -= 1
+                open_len -= 1
+            },
+            .Int(v) => {
+                if dict_depth == 0 && st.in_text {
+                    if arr_depth == 1 {
+                        push_tj_item(mut tj, .Kern(v.to_f64()))?
+                    } else if arr_depth == 0 {
+                        push_content_op(mut ops, .Num(v.to_f64()))?
+                    }
+                }
+            },
+            .Real => {
+                if dict_depth == 0 && st.in_text {
+                    if arr_depth == 1 {
+                        push_tj_item(mut tj, .Kern(parse_pdf_real(stream, tok.start, tok.end)))?
+                    } else if arr_depth == 0 {
+                        push_content_op(mut ops, .Num(parse_pdf_real(stream, tok.start, tok.end)))?
+                    }
+                }
+            },
+            .LitStr { needs_decode } => {
+                if dict_depth == 0 && st.in_text {
+                    let kind: StrKind = if needs_decode { .LitEsc } else { .LitRaw }
+                    if arr_depth == 1 {
+                        push_tj_item(mut tj, .Str { kind, start: tok.start, end: tok.end })?
+                    } else if arr_depth == 0 {
+                        push_content_op(mut ops, .Str { kind, start: tok.start, end: tok.end })?
+                    }
+                }
+            },
+            .HexStr => {
+                if dict_depth == 0 && st.in_text {
+                    if arr_depth == 1 {
+                        push_tj_item(mut tj, .Str { kind: .Hex, start: tok.start, end: tok.end })?
+                    } else if arr_depth == 0 {
+                        push_content_op(mut ops, .Str { kind: .Hex, start: tok.start, end: tok.end })?
+                    }
+                }
+            },
+            .Name { .. } => {
+                if dict_depth == 0 && arr_depth == 0 && st.in_text {
+                    push_content_op(mut ops, .Other)?
+                }
+            },
+            .Kw => {
+                if dict_depth > 0 || arr_depth > 0 { continue }
+                resource_name = .None
+                let n = tok.end - tok.start
+                if n == 2 && stream[tok.start] == 'B' && stream[tok.start + 1] == 'I' {
+                    skip_inline_image(stream, mut lex)?
+                    clear_op_state(mut ops, mut tj, mut in_top_arr, mut arr_start, mut resource_name)
+                    p = maybe_skip_non_text(stream, lex.pos, slen, st.in_text, resource_name)
+                    continue
+                }
+                if !st.in_text {
+                    if n == 2 && stream[tok.start] == 'B' && stream[tok.start + 1] == 'T' {
+                        st.in_text = true; st.has_on_line = false; st.has_tm = false; st.tm_y = 0.0
+                    }
+                } else {
+                    dispatch_text_op(stream, tok.start, n, ops.view_of(), tj.view_of(), mut st, mut out, max_out)?
+                    clear_op_state(mut ops, mut tj, mut in_top_arr, mut arr_start, mut resource_name)
+                }
+            },
+        }
+        if dict_depth == 0u64 && arr_depth == 0u64 { p = maybe_skip_non_text(stream, p, slen, st.in_text, resource_name) }
+    }
+    if st.has_on_line {
+        check_out_budget(out.len(), 1, max_out)?
+        out.push_byte('\n')
+    }
+}
+
+@inline(always)
+priv fn f64_abs(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+@inline(always)
+priv fn push_out_byte(mut out: std.bytes.Bytes, b: u8, max_out: u64) fails { Error } {
+    if out.len() >= max_out {
+        fail .LimitExceeded { what: "extracted text size" }
+    }
+    out.push_byte(b)
+}
+
+@inline
+priv fn emit_str_slice(stream: [u8], kind: StrKind, start: u64, end: u64, mut out: std.bytes.Bytes, max_out: u64) fails { Error } {
+    match kind {
+        .LitRaw => {
+            check_out_budget(out.len(), end - start, max_out)?
+            out.push_bytes(stream[start..end])
+        },
+        .LitEsc => {
+            if start > end || end > stream.len() { fail .UnexpectedEof { at: end } }
+            check_out_budget(out.len(), 0, max_out)?
+            if end - start <= max_out - out.len() {
+                decode_lit_str_into(stream, start, end, mut out)?
+            } else {
+                decode_lit_into_bounded(stream, start, end, mut out, max_out)?
+            }
+        },
+        .Hex => {
+            if start > end || end > stream.len() { fail .UnexpectedEof { at: end } }
+            check_out_budget(out.len(), 0, max_out)?
+            let raw_len = end - start
+            let max_dec = raw_len / 2 + (raw_len & 1)
+            if max_dec <= max_out - out.len() {
+                decode_hex_str_into(stream, start, end, mut out)?
+            } else {
+                decode_hex_into_bounded(stream, start, end, mut out, max_out, false)?
+            }
+        },
+    }
+}
+
+priv fn show_top_str(stream: [u8], ops: [ContentOp], min_ops: u64, mut st: TextState, mut out: std.bytes.Bytes, max_out: u64) fails { Error } {
+    if ops.len() >= min_ops && ops[ops.len() - 1] is .Str { kind, start, end } {
+        let before = out.len()
+        emit_str_slice(stream, kind, start, end, mut out, max_out)?
+        if out.len() > before { st.has_on_line = true }
+    }
+}
+
+@inline(always)
+priv fn dispatch_text_op(
+    stream: [u8],
+    at: u64,
+    n: u64,
+    ops: [ContentOp],
+    tj: [TjItem],
+    mut st: TextState,
+    mut out: std.bytes.Bytes,
+    max_out: u64,
+) fails { Error } {
+    let c0 = stream[at]
+    if n == 1 {
+        if c0 == '\'' || c0 == '"' {
+            if st.has_on_line {
+                push_out_byte(mut out, '\n', max_out)?
+                st.has_on_line = false
+            }
+            show_top_str(stream, ops, if c0 == '"' { 3 } else { 1 }, mut st, mut out, max_out)?
+        }
+        return
+    }
+    if n != 2 { return }
+    let c1 = stream[at + 1]
+    if c0 == 'T' {
+        if c1 == 'j' {
+            show_top_str(stream, ops, 1, mut st, mut out, max_out)?
+        } else if c1 == 'J' {
+            if ops.len() >= 1 {
+                if ops[ops.len() - 1] is .Array { start, len } {
+                    for i in start..(start + len) {
+                        match tj[i] {
+                            .Str { kind, start: ss, end: se } => {
+                                let before = out.len()
+                                emit_str_slice(stream, kind, ss, se, mut out, max_out)?
+                                if out.len() > before { st.has_on_line = true }
+                            },
+                            .Kern(k) => {
+                                if k <= -180.0 && st.has_on_line {
+                                    push_out_byte(mut out, ' ', max_out)?
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+        } else if c1 == 'd' || c1 == 'D' {
+            if ops.len() >= 2 {
+                if ops[ops.len() - 2] is .Num(tx) && ops[ops.len() - 1] is .Num(ty) {
+                    if f64_abs(ty) > 0.1 {
+                        if st.has_on_line {
+                            push_out_byte(mut out, '\n', max_out)?
+                            st.has_on_line = false
+                        }
+                    } else if tx > 0.5 && st.has_on_line && out.len() > 0 {
+                        let last = out.byte(out.len() - 1)
+                        if last != ' ' && last != '\n' {
+                            push_out_byte(mut out, ' ', max_out)?
+                        }
+                    }
+                }
+            }
+        } else if c1 == '*' {
+            if st.has_on_line {
+                push_out_byte(mut out, '\n', max_out)?
+                st.has_on_line = false
+            }
+        } else if c1 == 'm' {
+            if ops.len() >= 6 {
+                if ops[ops.len() - 1] is .Num(f) {
+                    if st.has_tm && f64_abs(f - st.tm_y) > 0.5 && st.has_on_line {
+                        push_out_byte(mut out, '\n', max_out)?
+                        st.has_on_line = false
+                    }
+                    st.tm_y = f
+                    st.has_tm = true
+                }
+            }
+        }
+    } else if c0 == 'E' && c1 == 'T' {
+        if st.has_on_line {
+            push_out_byte(mut out, '\n', max_out)?
+            st.has_on_line = false
+        }
+        st.in_text = false
+    }
+}
+
+priv fn skip_inline_image(stream: [u8], mut lex: Lexer) fails { Error } {
+    while true {
+        let tok = next_token(stream, mut lex)?
+        if tok.kind is .Eof { fail .UnexpectedEof { at: tok.tok_start } }
+        if tok.kind is .Kw && tok_eq(stream, tok, "ID") {
+            let n = stream.len()
+            let p = lex.pos + 1
+            while p + 2 <= n {
+                let hit = std.bytes.find(stream, p, n, b"EI")
+                if hit + 2 > n { break }
+                if is_pdf_ws(stream[hit - 1]) && (hit + 2 == n || is_pdf_ws(stream[hit + 2])) {
+                    lex.pos = hit + 2
+                    return
+                }
+                p = hit + 1
+            }
+            fail .UnexpectedEof { at: stream.len() }
+        }
+    }
+}

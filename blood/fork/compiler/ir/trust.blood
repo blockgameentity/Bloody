@@ -1,0 +1,153 @@
+/// Who a package is and what it may do: `PackageTrust` (its realm, one byte on disk) and
+/// `PackageId` (which package). Ingest stamps them; `resolve` and `check` read them.
+namespace blood
+
+/// What a package may do. `User` is every app, library and dependency, the fail-closed default and
+/// the zero byte on disk; `Compiler` is the compiler's own packages; `Std` is the standard library.
+/// The platform homes (`Std` and `Compiler`) alone write `@intrinsic`, name `std.rt.*` and write C
+/// with no manifest grant (`blood.resolve.in_std_realm_trusted`).
+@derive(Eq, std.Hash, Copy)
+pub enum PackageTrust { User, Compiler, Std }
+
+/// `t`'s one disk byte (`Binding.realm`, `DROW_REALM`): `0` `User`, `1` `Compiler`, `2` `Std`.
+pub fn realm_byte(t: PackageTrust) -> u8 {
+    match t { PackageTrust.User => 0u8, PackageTrust.Compiler => 1u8, PackageTrust.Std => 2u8 }
+}
+
+/// The trust `realm_byte` wrote; any other byte is refused.
+priv fn realm_from_byte(b: u8) -> PackageTrust fails { std.Malformed } {
+    if b == 0u8 { PackageTrust.User } else if b == 1u8 { PackageTrust.Compiler } else if b == 2u8 { PackageTrust.Std } else { fail std.Malformed { at: 0 } }
+}
+
+impl bind.Pack for PackageTrust {
+    fn pack(x: Self, mut out: buf<u8>) { out.push(realm_byte(x)) }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> PackageTrust fails { std.Malformed } {
+        let b = bind.byte(bytes, mut r)?
+        try { realm_from_byte(b)? } catch { std.Malformed { .. } => fail std.Malformed { at: r.at - 1 } }
+    }
+}
+
+/// Which package: 128 bits of `b2.pkg.id.v1` over its root directory, so two packages writing the
+/// same namespace (`pkg/ui` and `pkg/term` both write `namespace ui`) never share a private key.
+@derive(Eq, std.Hash, bind.Pack, Copy)
+pub struct PackageId { hi: u64, lo: u64 }
+
+pub fn PackageId.of_root(root: str) -> PackageId {
+    let raw = std.bytes.of_str(root)
+    let h = digest("b2.pkg.id.v1", raw.view_of())
+    PackageId { hi: h.a, lo: h.b }
+}
+
+/// Distinct package identity for an unclean path that cannot belong to any package root.
+/// Domain-separated from `b2.pkg.id.v1` so it never collides with `PackageId.of_root` for any
+/// root (including `""` and `"std"`), and keyed by `path` so distinct unclean paths stay
+/// isolated from each other while remaining deterministic for the same path.
+pub fn PackageId.unowned(path: str) -> PackageId {
+    let raw = std.bytes.of_str(path)
+    let h = digest("b2.pkg.id.unowned.v1", raw.view_of())
+    PackageId { hi: h.a, lo: h.b }
+}
+
+/// One package of a loaded checkout, as `Dir`'s `PKG2` trailer holds it: its id, its root-vouched
+/// trust, whether it may write FFI, whether it is a program root or external locked dependency,
+/// its `Cap.bit()` masks (`caps` includes `Cap.Ffi.bit()` iff `allow_ffi`), the checkout-relative
+/// directory its modules live under (`""` the checkout itself), the entry it owns (`""` none),
+/// its declared package name (`""` when unspecified), and the sorted, deduplicated ids of
+/// distinct direct ordinary `User` dependencies (never `std`, `compiler` or `compiler/<subpkg>`, or `test_deps`) whose
+/// own `allow_ffi` is enabled and that this package marked `allow_ffi: true` in `deps`:
+/// - for local packages reached by the ordinary FFI walk: direct grants usable by their
+///   tests and authorized program entries, never transitive grants;
+/// - for non-root external pure-Blood wrappers (`!allow_ffi` and no own `ffi` block): direct
+///   ordinary `deps` approved in the ordinary graph (either via an ordinary FFI-trusted wrapper
+///   path or a root `Grant` ending at the wrapper -> dep edge), for declared `needs` on direct
+///   non-`@indirect` `extern service`s only. External packages may never `provide` through these grants;
+/// `deps`, the sorted, deduplicated direct ordinary dependency names (matching `DefName.pkg`);
+/// and `test_deps`, for local packages (`!is_external`), the sorted, deduplicated direct
+/// `test_deps` names, populated identically under `Ordinary` and `Test` (empty for external packages).
+@derive(Eq, bind.Pack)
+pub struct PkgMeta {
+    id: PackageId
+    trust: PackageTrust
+    allow_ffi: bool
+    is_root: bool = false
+    is_external: bool = false
+    caps: u32 = 0u32
+    test_caps: u32 = 0u32
+    root: str
+    entry: str
+    name: str = ""
+    allow_ffi_deps: Vec<PackageId> = []
+    deps: Vec<str> = []
+    test_deps: Vec<str> = []
+}
+
+/// Whether `path` has no NUL, no backslash, and no `..` segment: a tree check must never be
+/// satisfied by `std/../evil.blood` or `compiler/../evil.blood`.
+pub fn path_is_clean(path: str) -> bool {
+    let seg_start: u64 = 0
+    for i in 0..path.len {
+        let b = path.byte(i)
+        if b == 0u8 || b == '\\' { return false }
+        if b == '/' {
+            if i - seg_start == 2 && path.byte(seg_start) == '.' && path.byte(seg_start + 1) == '.' { return false }
+            seg_start = i + 1
+        }
+    }
+    !(path.len - seg_start == 2 && path.byte(seg_start) == '.' && path.byte(seg_start + 1) == '.')
+}
+
+/// Whether clean `path` lies under package root `root`: the checkout's own root holds every
+/// clean path. Reads `root` then a `/` in place, so the per-decl package scan never builds
+/// `"$root/"`, and requires `path_is_clean(path)` so `..`, `\`, and NUL cannot escape `root`.
+pub fn pkg_root_holds(root: str, path: str) -> bool {
+    (root == "" || (path.len > root.len && path.starts_with(root) && path.byte(root.len) == '/')) && path_is_clean(path)
+}
+
+/// Whether `path` is a clean normalized checkout-relative path: empty (the checkout root or a row
+/// no file holds), or `/`-separated non-empty segments with no `.` or `..` segment, no `\`, no NUL
+/// byte, and no leading Windows volume/UNC/verbatim prefix (such as `C:`).
+pub fn path_is_clean_rel(path: str) -> bool {
+    if !path_is_clean(path) || std.path.has_win_prefix(path) { return false }
+    if path.len == 0 { return true }
+    let seg_start: u64 = 0
+    for i in 0..path.len {
+        if path.byte(i) == '/' {
+            let n = i - seg_start
+            if n == 0 || (n == 1 && path.byte(seg_start) == '.') { return false }
+            seg_start = i + 1
+        }
+    }
+    let tail = path.len - seg_start
+    !(tail == 0 || (tail == 1 && path.byte(seg_start) == '.'))
+}
+
+/// Whether `root` is a clean normalized package root in the compiler tree (`"compiler"` or
+/// `"compiler/<subpkg>"`), without allocating.
+priv fn is_compiler_root(root: str) -> bool {
+    (root == "compiler" || root.starts_with("compiler/")) && path_is_clean_rel(root)
+}
+
+/// Whether `m` is a vouched, non-external `Compiler` package with a clean normalized root under
+/// `compiler/` (`"compiler"` or `"compiler/<subpkg>"`) and an `id` matching that root.
+pub fn PkgMeta.is_vouched_compiler(m: PkgMeta) -> bool {
+    m.trust is PackageTrust.Compiler
+        && !m.is_external
+        && is_compiler_root(m.root)
+        && m.id == PackageId.of_root(m.root)
+}
+
+/// Whether `m` may be granted as a direct `allow_ffi: true` dependency: an FFI-enabled `User`
+/// package with a clean normalized root outside `std` and the `compiler/` tree, and an `id`
+/// matching that root. Every `compiler/` root (including unvouched `compiler/<subpkg>` members) is
+/// excluded to generalize the existing `compiler` exclusion consistently across the compiler tree.
+pub fn PkgMeta.is_ffi_dep_eligible(m: PkgMeta) -> bool {
+    m.allow_ffi
+        && m.trust is PackageTrust.User
+        && path_is_clean_rel(m.root)
+        && m.root != "std"
+        && !is_compiler_root(m.root)
+        && m.id == PackageId.of_root(m.root)
+}
+
+/// `Std` or `Compiler`: a package the workspace root vouches for.
+pub fn is_platform(t: PackageTrust) -> bool { !(t is PackageTrust.User) }

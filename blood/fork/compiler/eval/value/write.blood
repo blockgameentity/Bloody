@@ -1,0 +1,1029 @@
+/// Buffer capacity queries, in-place write planning, `BufSim`, and replace/set writes.
+namespace blood.eval
+
+@derive(Copy)
+priv struct ReplacePlan {
+    priv host_bytes: u64,
+    priv native_allocs: u64,
+    priv copies: u64,
+    priv extra_host: u64 = 0,
+}
+
+@derive(Copy)
+priv enum FixedTip { Locked, NotFixed, NonTip, Tip(u64) }
+
+priv fn heap_fixed_tip(h: Heap, k: u64) -> FixedTip fails { Gap } {
+    if heap_locked(h, k) { return .Locked }
+    let .Prefix { bank, kind: .Fixed(len) } = h.cells[k] else { return .NotFixed }
+    let bk = bank.raw.to_u64()
+    if !heap_bank_tables_ok(h, bk) { fail Gap { what: "missing buffer bank" } }
+    if h.banks[bk].len() == len { .Tip(bk) } else { .NonTip }
+}
+
+/// Sets the tracked capacity of an unlocked `.Fixed` item-buffer bank tip (`cap == 0` stays valid).
+pub fn heap_set_cap(mut h: Heap, v: Val, cap: u64) fails { Gap } {
+    let id = heap_check_id(h, heap_id(v)?)?
+    match heap_fixed_tip(h, id.raw.to_u64())? {
+        .Tip(bk) => { h.caps[bk] = .Some(cap) }
+        .Locked => fail Gap { what: "cannot set capacity on a locked buffer" }
+        .NotFixed => fail Gap { what: "expected item buffer" }
+        .NonTip => fail Gap { what: "cannot set capacity on a non-tip buffer" }
+    }
+}
+
+pub fn heap_cap(h: Heap, v: Val) -> Option<u64> fails { Gap } {
+    let id = heap_check_id(h, heap_id(v)?)?
+    let k = id.raw.to_u64()
+    match heap_fixed_tip(h, k)? {
+        .Tip(bk) => h.caps[bk]
+        .Locked | .NonTip => .None
+        .NotFixed => if h.cells[k] is .Bytes { bank, .. } {
+            let bk = bank.to_u64()
+            if !heap_byte_tables_ok(h, bk) { fail Gap { what: "missing byte bank" } }
+            if h.byte_newest[bk].raw == id.raw { .Some(h.byte_caps[bk]) } else { .None }
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn heap_older_len(h: Heap, b: u64, id: CellId) -> Option<u64> {
+    let k = id.raw.to_u64()
+    if k >= h.cells.len() { return .None }
+    match h.cells[k] { .Prefix { bank, kind: .Fixed(len) } if bank.raw.to_u64() == b => .Some(len), _ => .None }
+}
+priv fn heap_floor_peek(h: Heap, b: u64) -> u64 {
+    let olders = h.olders[b]
+    let live = for r in 0..olders.len() { if heap_older_len(h, b, olders[olders.len() - 1 - r]) is .Some(value) { break value } } else { 0 }
+    let pruned = heap_gc_pruned_floor(h, b)
+    if pruned > live { pruned } else { live }
+}
+priv fn heap_floor(mut h: Heap, b: u64) -> u64 {
+    let live = loop (k: u64 = h.olders[b].len()) {
+        if k == 0 { break 0 }
+        if heap_older_len(h, b, h.olders[b][k - 1]) is .Some(value) { break value }
+        h.olders[b].truncate(k - 1)
+        continue(k - 1)
+    }
+    let pruned = heap_gc_pruned_floor(h, b)
+    if pruned > live { pruned } else { live }
+}
+priv fn heap_byte_older_len(h: Heap, b: u64, id: CellId) -> Option<u64> {
+    let k = id.raw.to_u64()
+    if k >= h.cells.len() { return .None }
+    match h.cells[k] { .Bytes { bank, len } if bank.to_u64() == b => .Some(len), _ => .None }
+}
+/// Demotes every tracked append-only `Bytes` prefix of `b` whose `len > cut` into a length-only
+/// `Diff` pointing at `target`, leaving shorter/equal prefixes untouched as `HeapEntry.Bytes`.
+priv fn heap_byte_demote_above(mut h: Heap, b: u64, cut: u64, target: CellId) {
+    let keep: u64 = loop (j: u64 = h.byte_olders[b].len()) {
+        if j == 0 { break 0 }
+        let o = h.byte_olders[b][j - 1]
+        match heap_byte_older_len(h, b, o) {
+            .Some(olen) if olen <= cut => break j
+            .Some(olen) => {
+                h.cells[o.raw.to_u64()] = .Diff { next: target, index: std.u64.MAX, old: .Unit, len: olen }
+                continue(j - 1)
+            }
+            .None => continue(j - 1)
+        }
+    }
+    h.byte_olders[b].truncate(keep)
+}
+
+// ── Atomic plan + apply for element/place/range writes ──────────────────────────────────────────
+
+priv fn heap_newest_checked(h: Heap, id: CellId) -> (CellId, u64) fails { Gap } {
+    let limit = h.cells.len()
+    loop (at: CellId = id, steps: u64 = 0) {
+        let cid = heap_check_id(h, at)?
+        match h.cells[cid.raw.to_u64()] {
+            .Diff { next, .. } => {
+                if steps == limit { fail Gap { what: "cyclic heap diff chain" } }
+                continue(next, steps + 1)
+            }
+            _ => break (cid, steps)
+        }
+    }
+}
+
+/// Validates that replaying `Diff` chain `id` (after budget checks) succeeds with exact length
+/// `start_len` and returns its tip and whether its tip materializes as `Cell.Bytes` (matching `heap_get_older`).
+priv fn heap_diff_replay_check(h: Heap, id: CellId) -> (CellId, bool) fails { Gap } {
+    let cid = heap_check_id(h, id)?
+    let k0 = cid.raw.to_u64()
+    if !(h.cells[k0] is .Diff) {
+        let is_bytes = h.cells[k0] is .Bytes | .Plain(.Bytes)
+        return (cid, is_bytes)
+    }
+    let start_len = match h.cells[k0] {
+        .Diff { len, .. } => len,
+        _ => 0,
+    }
+    let limit = h.cells.len()
+    let diffs: Vec<CellId> = []
+    let tip = loop (at: CellId = cid, steps: u64 = 0) {
+        let c = heap_check_id(h, at)?
+        match h.cells[c.raw.to_u64()] {
+            .Diff { next, index, .. } => {
+                if steps == limit { fail Gap { what: "cyclic heap diff chain" } }
+                if index != std.u64.MAX { diffs.push(c) }
+                continue(next, steps + 1)
+            }
+            _ => break c,
+        }
+    }
+    let (tip_len, is_bytes) = match h.cells[tip.raw.to_u64()] {
+        .Prefix { bank, kind } => {
+            let (_, n) = heap_prefix_checked_len(h, bank, kind)?
+            (n, false)
+        }
+        .Bytes { bank, len } => {
+            let (_, n) = heap_bytes_checked_len(h, bank, len)?
+            (n, true)
+        }
+        .View { base, start, len } => {
+            heap_view_copy_checked(h, base, start, len)?
+            (len, false)
+        }
+        .Plain(.Buf(items)) => (items.len(), false),
+        .Plain(.Bytes(bytes)) => (bytes.len(), true),
+        _ => fail Gap { what: "buffer view over a non-buffer cell" },
+    }
+    let cur_len = tip_len
+    for r in 0..diffs.len() {
+        let d = diffs[diffs.len() - 1 - r]
+        if h.cells[d.raw.to_u64()] is .Diff { index: i, old, .. } {
+            if i > cur_len { fail Gap { what: "buffer diff index outside its version" } }
+            if i == cur_len { cur_len += 1 }
+            if is_bytes { let _ = seq_byte(old)? }
+        }
+    }
+    if cur_len < start_len { fail Gap { what: "buffer diff length mismatch" } }
+    (tip, is_bytes)
+}
+
+priv fn heap_holder_avail(h: Heap, cid: CellId) -> Option<u64> {
+    match h.cells[cid.raw.to_u64()] {
+        .Prefix { bank, kind } => .Some(try { heap_prefix_checked_len(h, bank, kind)?.1 } catch { Gap { .. } => 0 }),
+        .Bytes { bank, len } => .Some(try { heap_bytes_checked_len(h, bank, len)?.1 } catch { Gap { .. } => 0 }),
+        .Plain(.Record(fields)) => .Some(fields.len()),
+        _ => .None,
+    }
+}
+
+priv fn heap_diff_covers_range(h: Heap, id: CellId, chain_len: u64, lo: u64, end: u64, err: str) fails { Gap } {
+    let need = end - lo
+    if need > chain_len { fail Gap { what: err.clone() } }
+    let covered: Vec<bool> = Vec.filled(need, false)
+    let found: u64 = 0
+    loop (at: CellId = id) {
+        match h.cells[at.raw.to_u64()] {
+            .Diff { next, index, .. } => {
+                if index >= lo && index < end {
+                    let off = index - lo
+                    if !covered[off] {
+                        covered[off] = true
+                        found += 1
+                        if found == need { break }
+                    }
+                }
+                continue(next)
+            }
+            _ => break
+        }
+    }
+    if found < need { fail Gap { what: err.clone() } }
+}
+
+priv fn heap_view_copy_covered(h: Heap, base: CellId, start: u64, raw_len: u64, newest: CellId, chain_len: u64) fails { Gap } {
+    let end = start + raw_len
+    match heap_holder_avail(h, newest) {
+        .Some(avail) => {
+            let from = if start > avail { start } else { avail }
+            if from < end { heap_diff_covers_range(h, base, chain_len, from, end, "buffer view outside its bank")? }
+        }
+        .None => heap_diff_covers_range(h, base, chain_len, start, end, "buffer view over a non-buffer cell")?
+    }
+}
+
+priv fn heap_view_copy_readable(h: Heap, base: CellId, start: u64, raw_len: u64) fails { Gap } {
+    if raw_len == 0 { return }
+    if raw_len > std.u64.MAX - start { fail Gap { what: "buffer view outside its bank" } }
+    let (newest, chain_len) = heap_newest_checked(h, base)?
+    heap_view_copy_covered(h, base, start, raw_len, newest, chain_len)?
+}
+
+/// Verifies a `View` window stays within its base `Diff`'s logical length and that its chain tip
+/// has a valid bank and length before checking physical coverage, reporting a corrupt or missing
+/// tip bank as a view outside its bank. Reflection callers and lane-vector validation (in
+/// `interp_place.blood`) keep using `heap_view_copy_readable` directly, which treats a corrupt
+/// tip as zero availability so Diff overrides may still cover the requested window.
+priv fn heap_view_copy_checked(h: Heap, base: CellId, start: u64, len: u64) fails { Gap } {
+    if len == 0 { return }
+    if len > std.u64.MAX - start { fail Gap { what: "buffer view outside its bank" } }
+    let bid = heap_check_id(h, base)?
+    if h.cells[bid.raw.to_u64()] is .Diff { len: dlen, .. } && start + len > dlen {
+        fail Gap { what: "buffer view outside its bank" }
+    }
+    let (newest, chain_len) = heap_newest_checked(h, bid)?
+    let tip_valid = try {
+        heap_check_tip_bank(h, newest)?
+        true
+    } catch { Gap { .. } => false }
+    if !tip_valid { fail Gap { what: "buffer view outside its bank" } }
+    heap_view_copy_covered(h, bid, start, len, newest, chain_len)?
+}
+
+/// Verifies `heap_try_get(h, id)` will yield `Cell.Buf` or `Cell.Bytes` without failing in
+/// `O(chain_len + raw_len)` time (including that a non-empty `View` over a `Diff` stays within the
+/// `Diff`'s logical length, while `heap_view_copy_readable` checks raw physical readability for
+/// `heap_buf_inspect_view`). `heap_buf_set`, `heap_replace_one`, `heap_replace_chain`,
+/// `heap_buf_fill_val`, `heap_writable_slice`, and `heap_reserve_items` call this only after
+/// `bank_check_copy` and `heap_check_reserve`, keeping `heap_buf_copy_set_apply` infallible
+/// once reserved; `heap_fill_bytes_in` validates before choosing its in-place or copy path and
+/// only then gates the copy with `bank_check_copy` and `heap_charge_with_host`; `heap_buf_truncate`
+/// runs `heap_check_reserve` before this check and gates the copy with `heap_charge_with_host`
+/// after it; clone and open-walk callers invoke it directly for validation.
+priv fn heap_copy_readable(h: Heap, id: CellId) fails { Gap } {
+    let cid = heap_check_id(h, id)?
+    match h.cells[cid.raw.to_u64()] {
+        .Prefix { bank, kind } => { let _ = heap_prefix_checked_len(h, bank, kind)? }
+        .Bytes { bank, len } => { let _ = heap_bytes_checked_len(h, bank, len)? }
+        .View { base, start, len } => heap_view_copy_checked(h, base, start, len)?
+        .Diff => { let _ = heap_diff_replay_check(h, cid)? }
+        .Plain(.Buf | .Bytes) => ()
+        _ => fail Gap { what: "buf_set expects a buffer" }
+    }
+}
+
+priv fn heap_plan_sibling_str_bytes(h: Heap, v: Val, i: u64, len: u64) -> u64 {
+    let before = heap_plan_span_str_bytes(h, v, 0, i)
+    let after = if len > i + 1 { heap_plan_span_str_bytes(h, v, i + 1, len - i - 1) } else { 0 }
+    seq_cap_add(before, after)
+}
+
+/// Ensures the side tables for `id`'s destination bank family are aligned before reading metadata,
+/// planning, billing, or copying out. Callers must validate `id` through `heap_buf_len` first so
+/// `id` is in bounds and only `Plain { cell: Cell.Record { .. } }` can reach `.Plain { .. } => ()`
+/// (via `heap_buf_fill_val` -> `heap_copy_readable`, preserving its `"buf_set expects a buffer"`
+/// check). `Diff` entries skip walking on aligned heaps to preserve `max_bytes = 0` budget
+/// precedence and reuse `heap_is_bytes_checked` only when either family is skewed, matching
+/// `heap_buf_copy_set_apply` and `heap_try_get`.
+priv fn heap_check_dst_tables(h: Heap, id: CellId) fails { Gap } {
+    match h.cells[id.raw.to_u64()] {
+        .Prefix | .View => {
+            if !heap_bank_tables_aligned(h) { fail Gap { what: "missing buffer bank" } }
+        }
+        .Bytes => {
+            if !heap_byte_tables_aligned(h) { fail Gap { what: "missing byte bank" } }
+        }
+        .Diff => {
+            if !heap_bank_tables_aligned(h) || !heap_byte_tables_aligned(h) {
+                if heap_is_bytes_checked(h, id)? {
+                    if !heap_byte_tables_aligned(h) { fail Gap { what: "missing byte bank" } }
+                } else if !heap_bank_tables_aligned(h) {
+                    fail Gap { what: "missing buffer bank" }
+                }
+            }
+        }
+        .Plain => (),
+    }
+}
+
+/// Whether unlocked `Fixed` tip cell `k` on `bank` may overwrite slots starting at `at` in
+/// place without corrupting an older retained prefix or another locked snapshot on `bank`.
+/// Returns false when `bank` is missing or its side tables are misaligned.
+priv fn heap_prefix_can_write_in_place(h: Heap, k: u64, bank: BufBank, len: u64, at: u64) -> bool {
+    let b = bank.raw.to_u64()
+    if !heap_bank_tables_ok(h, b) { return false }
+    !heap_locked(h, k) && h.banks[b].len() == len && at >= heap_floor_peek(h, b) && !heap_bank_has_locked_other(h, k, bank, at)
+}
+
+priv fn heap_buf_set_plan(h: Heap, v: Val, i: u64, mode: WriteMode) -> ReplacePlan fails { Gap } {
+    let id = heap_check_id(h, heap_id(v)?)?
+    let k = id.raw.to_u64()
+    let len = heap_buf_len(h, v)?
+    if i >= len { fail Gap { what: "buffer store outside its backing buffer" } }
+    let plan = match h.cells[k] {
+        .Prefix { bank, kind } => {
+            heap_check_dst_tables(h, id)?
+            let b = bank.raw.to_u64()
+            let fixed = match kind { .Fixed(l) => h.banks[b].len() == l, .Arena | .Writable => false }
+            let alloc = if mode is .Native && !(!heap_locked(h, k) && fixed && h.caps[b] is .Some(c) && c > 0) { 1 } else { 0 }
+            let in_place = match kind { .Fixed(l) => heap_prefix_can_write_in_place(h, k, bank, l, i), .Arena | .Writable => false }
+            if in_place { ReplacePlan { host_bytes: DIFF_CELL_BYTES, native_allocs: alloc, copies: 0 } }
+            else {
+                let sibling_str = heap_plan_sibling_str_bytes(h, v, i, len)
+                ReplacePlan { host_bytes: seq_cap_add(seq_cap_mul(8, len), sibling_str), native_allocs: alloc, copies: 1, extra_host: sibling_str }
+            }
+        }
+        .View { base, start, len: raw_len } => {
+            if heap_view_mut_bank(h, id, base) is .Some(bank) {
+                let b = bank.raw.to_u64()
+                if start >= h.banks[b].len() || i >= h.banks[b].len() - start { fail Gap { what: "slice view outside its bank" } }
+                ReplacePlan { host_bytes: 0, native_allocs: 0, copies: 0 }
+            } else {
+                heap_check_dst_tables(h, id)?
+                let view_str = heap_plan_sibling_str_bytes(h, v, i, raw_len)
+                ReplacePlan { host_bytes: seq_cap_add(seq_cap_mul(8, raw_len), view_str), native_allocs: if mode is .Native { 1 } else { 0 }, copies: 1, extra_host: view_str }
+            }
+        }
+        .Bytes { len, .. } => {
+            heap_check_dst_tables(h, id)?
+            if heap_bytes_can_write_in_place(h, v, i)? { ReplacePlan { host_bytes: DIFF_CELL_BYTES, native_allocs: 0, copies: 0 } }
+            else {
+                let cap = heap_cap(h, v)?
+                let base = seq_cap_mul(8, len)
+                let kept_cap = cap ?? 0
+                let host = if kept_cap > base { kept_cap } else { base }
+                ReplacePlan { host_bytes: host, native_allocs: if mode is .Native && kept_cap == 0 { 1 } else { 0 }, copies: 1 }
+            }
+        }
+        .Diff => {
+            heap_check_dst_tables(h, id)?
+            let sibling_str = heap_plan_sibling_str_bytes(h, v, i, len)
+            ReplacePlan { host_bytes: seq_cap_add(seq_cap_mul(8, len), sibling_str), native_allocs: if mode is .Native { 1 } else { 0 }, copies: 1, extra_host: sibling_str }
+        }
+        _ => fail Gap { what: "buf_set expects a buffer" }
+    }
+    plan
+}
+
+priv fn heap_replace_plan(h: Heap, v: Val, i: u64) -> ReplacePlan fails { Gap } {
+    let id = heap_check_id(h, heap_id(v)?)?
+    match h.cells[id.raw.to_u64()] {
+        .Plain(.Record(fields)) | .Plain(.Enum { fields, .. }) => {
+            if i >= fields.len() { fail Gap { what: "place replace index outside layout" } }
+            let extra_str: u64 = 0
+            for j in 0..fields.len() {
+                if j != i { extra_str = seq_cap_add(extra_str, val_host_str_bytes(fields[j])) }
+            }
+            ReplacePlan { host_bytes: seq_cap_add(heap_cell_bytes(fields.len()), extra_str), native_allocs: 0, copies: 0, extra_host: extra_str }
+        }
+        .View { base, start, .. } => {
+            let b = (heap_mut_bank(h, base) ?? fail Gap { what: "unsupported slice aliasing in place store" }).raw.to_u64()
+            if start >= h.banks[b].len() || i >= h.banks[b].len() - start { fail Gap { what: "slice view outside its bank" } }
+            heap_buf_set_plan(h, v, i, .Native)?
+        }
+        .Prefix | .Diff | .Bytes => heap_buf_set_plan(h, v, i, .Native)?
+        _ => fail Gap { what: "unsupported slice aliasing in place rebuild" }
+    }
+}
+
+priv fn heap_cow_cap(old_cap: Option<u64>, len: u64, mode: WriteMode) -> Option<u64> {
+    if old_cap is .Some(c) && c > 0 { .Some(c) }
+    else if mode is .Native && len > 0 { .Some(std.rt.buf_cap(len)) }
+    else { .None }
+}
+
+priv fn heap_stamp_cow(mut h: Heap, bank: BufBank, old_cap: Option<u64>, len: u64, mode: WriteMode) {
+    if heap_cow_cap(old_cap, len, mode) is .Some(c) { h.caps[bank.raw.to_u64()] = .Some(c) }
+}
+
+/// Copies `0..live`, zero-pads to `cap_len` (`live <= bytes.len()` and `live <= cap_len`).
+priv fn heap_bytes_with_cap(move bytes: Vec<u8>, live: u64, cap_len: u64) -> Vec<u8> {
+    if cap_len == live && bytes.len() == live { return bytes }
+    if live == 0 { return Vec.filled(cap_len, 0) }
+    let next: Vec<u8> = Vec.with_capacity(cap_len)
+    next.push_bytes(bytes.view_of()[0..live])
+    next.resize_u8(cap_len, 0)
+    next
+}
+
+/// Overwrites slot `i` of unlocked `Fixed` tip cell `k` on `bank` in place, rewriting `k` to a
+/// `Diff` pointing at the newly pushed `Prefix` (sealing `k` when `cap == Some(0)`). Callers
+/// must already have checked `heap_prefix_can_write_in_place` at or below `i` (with no
+/// intervening snapshot changes), noted `x` via `heap_note_val`, and pruned `h.olders[b]` via
+/// `heap_floor`.
+priv fn heap_prefix_set_in_place(mut h: Heap, k: u64, bank: BufBank, kind: BankKind, i: u64, move x: Val, mode: WriteMode, cell_billed: u64) -> (Val, u64) {
+    let b = bank.raw.to_u64()
+    let next_k = h.cells.len()
+    let next = CellId { raw: next_k.to_u32() }
+    let len = h.banks[b].len()
+    let had_cap = h.caps[b] is .Some(c) && c > 0
+    let was_static = h.caps[b] is .Some(0)
+    let old = std.mem.replace(mut h.banks[b][i], move x)
+    let old_str = val_host_str_bytes(old)
+    h.cells[k] = .Diff { next, index: i, old, len }
+    if old_str > 0 {
+        heap_bill_transfer_bank_to_cell(mut h, b, k, old_str, .Logged)
+    }
+    if !had_cap && mode is .Native && len > 0 { h.caps[b] = .Some(std.rt.buf_cap(len)) }
+    let out = heap_entry(mut h, .Prefix { bank, kind }, cell_billed)
+    heap_advance_bank_lock_tip(mut h, bank, CellId { raw: k.to_u32() }, next, len)
+    if was_static { heap_seal_cell(mut h, k) }
+    (out, next_k)
+}
+
+/// Overwrites `ov` contiguous slots of unlocked `Fixed` tip cell `id` starting at `at` in place
+/// by moving `chunk[0..ov]` (replacing moved entries with `.Unit`). Checks eligibility, prunes
+/// `h.olders[b]`, and reserves the combined diff-cell, native-allocation, and string-clone
+/// budget once before mutating (matching `ov` sequential `heap_buf_set` calls, keeping
+/// `clk.heap_bytes` equal to one `DIFF_CELL_BYTES` when `native_allocs == 1`, and avoiding
+/// per-element re-scans of a growing sealed `Diff` chain). Returns `.None` without mutating
+/// `h`, `chunk`, or `clk` when `id` is not an eligible `Fixed` prefix or the span is empty/OOB.
+priv fn heap_buf_set_prefix_span_in_place(mut h: Heap, id: CellId, at: u64, mut chunk: Vec<Val>, ov: u64, mode: WriteMode, mut clk: EvalClock, f: EvalFrame) -> Option<Val> fails { Trap, Gap } {
+    let k = id.raw.to_u64()
+    if ov == 0 || ov > chunk.len() || k >= h.cells.len() { return .None }
+    let (bank, kind, plen) = match h.cells[k] {
+        .Prefix { bank, kind } => match kind {
+            .Fixed(len) => (bank, kind, len),
+            .Arena | .Writable => return .None,
+        }
+        _ => return .None,
+    }
+    if at > plen || ov > plen - at || !heap_prefix_can_write_in_place(h, k, bank, plen, at) { return .None }
+    let b = bank.raw.to_u64()
+    let first_alloc = if mode is .Native && !(h.caps[b] is .Some(c) && c > 0) { 1 } else { 0 }
+    let first_host = if first_alloc > 0 { DIFF_CELL_BYTES } else { 0 }
+    let rest_diff = seq_cap_mul(DIFF_CELL_BYTES, if first_alloc > 0 { ov - 1 } else { ov })
+    let ov_str: u64 = 0
+    for i in 0..ov { ov_str = seq_cap_add(ov_str, val_host_str_bytes(chunk[i])) }
+    heap_check_str_tables(h, ov_str)?
+    let _ = heap_charge_with_host(mut clk, f, Spend { host_bytes: first_host, native_allocs: first_alloc }, seq_cap_add(rest_diff, ov_str))?
+    let _ = heap_floor(mut h, b)
+    let cur: Val = .Cell(id)
+    let cur_k = k
+    for i in 0..ov {
+        let raw = std.mem.replace(mut chunk[i], .Unit)
+        let item = if ov_str > 0 { heap_promote_str(mut h, raw).0 } else { raw }
+        heap_note_val(mut h, item)
+        let (nv, nk) = heap_prefix_set_in_place(mut h, cur_k, bank, kind, at + i, move item, mode, DIFF_CELL_BYTES)
+        cur = nv
+        cur_k = nk
+    }
+    .Some(cur)
+}
+
+@derive(Copy)
+priv enum PrefixWrite { InPlace, CopyOut, Check }
+
+priv fn ReplacePlan.prefix_write(plan: ReplacePlan) -> PrefixWrite {
+    if plan.copies == 0 { .InPlace } else { .CopyOut }
+}
+
+priv fn heap_buf_set_apply(
+    mut h: Heap, v: Val, i: u64, move x: Val, mode: WriteMode, path: PrefixWrite, billed: u64,
+) -> Val fails { Gap } {
+    heap_note_val(mut h, x)
+    let id = heap_id(v)?
+    let k = id.raw.to_u64()
+    let next = CellId { raw: h.cells.len().to_u32() }
+    match h.cells[k] {
+        .Prefix { bank, kind } => {
+            let b = bank.raw.to_u64()
+            let in_place = match path {
+                .InPlace => true,
+                .CopyOut => false,
+                .Check => match kind { .Fixed(len) => heap_prefix_can_write_in_place(h, k, bank, len, i), .Arena | .Writable => false },
+            }
+            if !in_place { heap_buf_copy_set_apply(mut h, v, i, move x, mode, billed)? } else {
+                let _ = heap_floor(mut h, b)
+                heap_prefix_set_in_place(mut h, k, bank, kind, i, move x, mode, billed).0
+            }
+        }
+        .View { base, start, .. } => if heap_view_mut_bank(h, id, base) is .Some(bank) {
+            let b = bank.raw.to_u64()
+            heap_bill_add(mut h, .Bank, b, billed, .Logged)
+            h.banks[b][start + i] = move x
+            .Cell(id)
+        } else { heap_buf_copy_set_apply(mut h, v, i, move x, mode, billed)? }
+        .Bytes { bank, len } => if !heap_bytes_can_write_in_place(h, v, i)? { heap_buf_copy_set_apply(mut h, v, i, move x, mode, billed)? } else {
+            let bk = bank.to_u64()
+            let b = seq_byte(x)?
+            let old: Val = .Bits(h.bytes[bk][i].to_u64())
+            heap_byte_demote_above(mut h, bk, i, id)
+            h.bytes[bk][i] = b
+            h.cells[k] = .Diff { next, index: i, old, len }
+            h.byte_newest[bk] = next
+            heap_entry(mut h, .Bytes { bank, len }, billed)
+        }
+        .Plain | .Diff => heap_buf_copy_set_apply(mut h, v, i, move x, mode, billed)?
+    }
+}
+
+/// Item at `i` from a selected holder, following a `View` holder through its base at the same
+/// offset. Never materializes the whole cell, so callers can skip the overwritten slot.
+priv fn heap_holder_pick_at(h: Heap, holder: CellId, i: u64) -> Val fails { Gap } {
+    let cid = heap_check_id(h, holder)?
+    match h.cells[cid.raw.to_u64()] {
+        .Diff | .Prefix | .Bytes | .Plain(.Record) => heap_holder_at(h, cid, i)?
+        .View { base, start, .. } => heap_base_at(h, base, start + i)?
+        .Plain(.Buf(items)) => {
+            if i >= items.len() { fail Gap { what: "buffer view outside its bank" } }
+            items[i].clone()
+        }
+        .Plain(.Bytes(bytes)) => {
+            if i >= bytes.len() { fail Gap { what: "buffer view outside its bank" } }
+            .Bits(bytes[i].to_u64())
+        }
+        .Plain(.Enum | .Closure | .StackClosure) => fail Gap { what: "buf_set expects a buffer" }
+    }
+}
+
+/// Copy-out item replacement builds the new bank from the visible holders, skipping index `i`,
+/// so the overwritten payload and shadowed diff overrides are never cloned.
+priv fn heap_buf_copy_set_apply(mut h: Heap, v: Val, i: u64, move x: Val, mode: WriteMode, billed: u64) -> Val fails { Gap } {
+    let vid = heap_id(v)?
+    let (tip, _) = heap_newest_checked(h, vid)?
+    let tip_is_bytes = h.cells[tip.raw.to_u64()] is .Bytes | .Plain(.Bytes)
+    let cap = heap_cap(h, v)?
+    let n = heap_buf_len(h, v)?
+    if i >= n { fail Gap { what: "buffer store outside its backing buffer" } }
+    if tip_is_bytes {
+        let holders = heap_buf_holders(h, vid, n)?
+        let b = seq_byte(x)?
+        let parts: Vec<u8> = Vec.with_capacity(n)
+        for j in 0..i { parts.push(seq_byte(heap_holder_pick_at(h, holders[j], j)?)?) }
+        parts.push(b)
+        for j in (i + 1)..n { parts.push(seq_byte(heap_holder_pick_at(h, holders[j], j)?)?) }
+        bank_copied(mut h)
+        if cap is .Some(c) && c > 0 {
+            heap_retire_cap(mut h, vid)
+            heap_put_bytes_cap(mut h, move parts, n, c, billed)
+        } else {
+            let (backing, native_cap) = if mode is .Native { buf_u8_clone_caps(n) } else { (n, n) }
+            let next = heap_bytes_with_cap(move parts, n, backing)
+            heap_put_bytes_cap(mut h, move next, n, native_cap, billed)
+        }
+    } else {
+        match h.cells[tip.raw.to_u64()] {
+            .Prefix | .View | .Plain(.Buf) => (),
+            _ => fail Gap { what: "buf_set expects a buffer" },
+        }
+        let out: Vec<Val> = Vec.with_capacity(n)
+        if h.cells[vid.raw.to_u64()] is .View { base, start, .. } {
+            if n > 1 {
+                let (bid, holders) = heap_view_holders(h, base, start, n)?
+                for j in 0..i { out.push(heap_view_holder_at(h, bid, holders, start, j)?) }
+                out.push(move x)
+                for j in (i + 1)..n { out.push(heap_view_holder_at(h, bid, holders, start, j)?) }
+            } else {
+                out.push(move x)
+            }
+        } else {
+            let holders = heap_buf_holders(h, vid, n)?
+            for j in 0..i { out.push(heap_holder_pick_at(h, holders[j], j)?) }
+            out.push(move x)
+            for j in (i + 1)..n { out.push(heap_holder_pick_at(h, holders[j], j)?) }
+        }
+        bank_copied(mut h)
+        if cap is .Some(c) && c > 0 { heap_retire_cap(mut h, vid) }
+        let (next, bank) = heap_push_bank(mut h, move out, billed)
+        heap_stamp_cow(mut h, bank, cap, n, mode)
+        next
+    }
+}
+
+priv fn heap_replace_apply(
+    mut h: Heap, v: Val, i: u64, move x: Val, path: PrefixWrite, billed: u64,
+) -> Val fails { Gap } {
+    heap_note_val(mut h, x)
+    match h.cells[heap_id(v)?.raw.to_u64()] {
+        .Plain(.Record(fields)) => {
+            let n = fields.len()
+            if i >= n { fail Gap { what: "place replace index outside layout" } }
+            let out: Vec<Val> = Vec.with_capacity(n)
+            for j in 0..i { out.push(fields[j].clone()) }
+            out.push(move x)
+            for j in (i + 1)..n { out.push(fields[j].clone()) }
+            heap_entry(mut h, .Plain(.Record(out)), billed)
+        }
+        .Plain(.Enum { variant, fields }) => {
+            let n = fields.len()
+            if i >= n { fail Gap { what: "place replace index outside layout" } }
+            let out: Vec<Val> = Vec.with_capacity(n)
+            for j in 0..i { out.push(fields[j].clone()) }
+            out.push(move x)
+            for j in (i + 1)..n { out.push(fields[j].clone()) }
+            heap_entry(mut h, .Plain(.Enum { variant, fields: out }), billed)
+        }
+        .Plain(.Buf | .Bytes | .Closure | .StackClosure) | .Prefix | .View | .Diff | .Bytes => heap_buf_set_apply(mut h, v, i, move x, .Native, path, billed)?
+    }
+}
+
+/// Checks copy cap and reserve for an already-checked `leaf_id` (indexes `h.cells` directly); returns `val_host_str_bytes(x)`, not `pre_extra`.
+priv fn heap_write_precheck(h: Heap, leaf_id: CellId, plan: ReplacePlan, x: Val, clk: EvalClock, f: EvalFrame) -> u64 fails { Trap, Gap } {
+    let raw_extra = val_host_str_bytes(x)
+    let pre_extra = match h.cells[leaf_id.raw.to_u64()] {
+        .Bytes | .Plain(.Bytes) | .Diff => 0,
+        .Plain(.Record | .Enum | .Buf | .Closure | .StackClosure) | .Prefix | .View => raw_extra,
+    }
+    bank_check_copy(h, plan.copies)?
+    heap_check_reserve(clk, f, Spend { host_bytes: seq_cap_add(plan.host_bytes, pre_extra), native_allocs: plan.native_allocs })?
+    raw_extra
+}
+
+/// Checks byte-leaf validity, charges `plan`, and promotes a non-inline `Val.Str` `x`; returns `(stored, billed)`.
+priv fn heap_write_charge_leaf(
+    mut h: Heap, id: CellId, plan: ReplacePlan, x: Val, mut clk: EvalClock, f: EvalFrame,
+) -> (Val, u64) fails { Trap, Gap } {
+    if heap_is_bytes_checked(h, id)? { let _ = seq_byte(x)? }
+    let spend = Spend { host_bytes: std.u64.saturating_sub(plan.host_bytes, plan.extra_host), native_allocs: plan.native_allocs }
+    heap_charge_promote_str(mut h, x, 1, spend, mut clk, f, plan.extra_host)?
+}
+
+/// Prechecks, charges/promotes, and marks alias writes for checked `id`; returns `(stored, billed)`.
+priv fn heap_write_charge_one(
+    mut h: Heap, id: CellId, v: Val, plan: ReplacePlan, x: Val, mut clk: EvalClock, f: EvalFrame,
+) -> (Val, u64) fails { Trap, Gap } {
+    heap_check_str_tables(h, val_host_str_bytes(x))?
+    let _ = heap_write_precheck(h, id, plan, x, clk, f)?
+    if plan.copies > 0 { heap_copy_readable(h, id)? }
+    let charged = heap_write_charge_leaf(mut h, id, plan, x, mut clk, f)?
+    if heap_writes_alias(h, v) { clk.wrote = true }
+    charged
+}
+
+pub fn heap_buf_set(mut h: Heap, v: Val, i: u64, x: Val, mode: WriteMode, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    let plan = heap_buf_set_plan(h, v, i, mode)?
+    let id = heap_check_id(h, heap_id(v)?)?
+    let (stored, billed) = heap_write_charge_one(mut h, id, v, plan, x, mut clk, f)?
+    heap_buf_set_apply(mut h, v, i, move stored, mode, plan.prefix_write(), billed)?
+}
+
+@derive(Copy)
+priv enum BufSimKind { Other, Prefix, View, Bytes, Diff }
+
+priv struct BufSim {
+    priv kind: BufSimKind = .Other,
+    priv len: u64 = 0,
+    priv locked: bool = false,
+    priv fixed_ok: bool = false,
+    priv cap: Option<u64> = .None,
+    priv floor: u64 = 0,
+    priv bank: u64 = 0,
+    priv view_mut: bool = false,
+    priv view_raw_len: u64 = 0,
+    priv byte_newest: bool = false,
+    priv byte_cap: u64 = 0,
+    priv byte_host_len: u64 = 0,
+    priv byte_bank: Option<u64> = .None,
+    priv synth: bool = false,
+    priv orig_id: CellId = CellId { raw: 0 },
+}
+
+priv fn heap_buf_sim_initial(h: Heap, v: Val, len: u64) -> BufSim fails { Gap } {
+    let id = heap_check_id(h, heap_id(v)?)?
+    let st = BufSim { len, orig_id: id, synth: false }
+    match h.cells[id.raw.to_u64()] {
+        .Prefix { bank, kind } => {
+            let (b, _) = heap_prefix_checked_len(h, bank, kind)?
+            if !heap_bank_tables_aligned(h) { fail Gap { what: "missing buffer bank" } }
+            let fixed = match kind { .Fixed(l) => h.banks[b].len() == l, .Arena | .Writable => false }
+            st.kind = .Prefix
+            st.locked = heap_locked(h, id.raw.to_u64())
+            st.fixed_ok = fixed
+            st.cap = h.caps[b]
+            st.floor = heap_floor_peek(h, b)
+            st.bank = b
+            st
+        }
+        .View { base, len: raw_len, .. } => {
+            st.kind = .View
+            st.view_raw_len = raw_len
+            if heap_view_mut_bank(h, id, base) is .Some {
+                st.view_mut = true
+            }
+            st
+        }
+        .Bytes { bank, len: blen } => {
+            let (b, _) = heap_bytes_checked_len(h, bank, blen)?
+            if !heap_byte_tables_aligned(h) { fail Gap { what: "missing byte bank" } }
+            let newest = heap_byte_newest(h, v)?
+            st.kind = .Bytes
+            st.byte_newest = newest
+            st.byte_cap = if newest { h.byte_caps[b] } else { 0 }
+            st.byte_host_len = h.bytes[b].len()
+            st.byte_bank = .Some(b)
+            st
+        }
+        .Diff => {
+            st.kind = .Diff
+            st
+        }
+        _ => st
+    }
+}
+
+priv fn heap_buf_plan_set_step(h: Heap, mut st: BufSim, idx: u64, mode: WriteMode) -> ReplacePlan fails { Gap } {
+    let first = !st.synth
+    let first_plan = if first { heap_buf_set_plan(h, .Cell(st.orig_id), idx, mode)? } else { ReplacePlan { host_bytes: 0, native_allocs: 0, copies: 0 } }
+    if st.kind is .Prefix {
+        let fixed = st.fixed_ok
+        let has_positive_cap = (st.cap ?? 0) > 0
+        let keep_cap = !st.locked && fixed && has_positive_cap
+        let alloc: u64 = if mode is .Native && !keep_cap { 1 } else { 0 }
+        let step_in_place = if first { first_plan.copies == 0 } else { !st.locked && fixed && idx >= st.floor }
+        if step_in_place {
+            let plan = if first { first_plan } else { ReplacePlan { host_bytes: DIFF_CELL_BYTES, native_allocs: alloc, copies: 0 } }
+            if !has_positive_cap && mode is .Native && st.len > 0 { st.cap = .Some(std.rt.buf_cap(st.len)) }
+            st.locked = false
+            st.fixed_ok = true
+            st.synth = true
+            plan
+        } else {
+            let n = st.len
+            let plan = if first { first_plan } else { ReplacePlan { host_bytes: seq_cap_mul(8, n), native_allocs: alloc, copies: 1 } }
+            st.kind = .Prefix
+            st.fixed_ok = true
+            st.locked = false
+            st.floor = 0
+            st.synth = true
+            st.cap = heap_cow_cap(if keep_cap { st.cap } else { .None }, n, mode)
+            plan
+        }
+    } else if st.kind is .View {
+        if st.view_mut {
+            first_plan
+        } else {
+            let raw = st.view_raw_len
+            let alloc = if mode is .Native { 1 } else { 0 }
+            let plan = if first { first_plan } else { ReplacePlan { host_bytes: seq_cap_mul(8, raw), native_allocs: alloc, copies: 1 } }
+            st.kind = .Prefix
+            st.len = raw
+            st.fixed_ok = true
+            st.locked = false
+            st.floor = 0
+            st.synth = true
+            st.cap = heap_cow_cap(.None, raw, mode)
+            plan
+        }
+    } else if st.kind is .Bytes {
+        let locked_older = match st.byte_bank {
+            .Some(bb) => idx < std.u64.MAX && heap_has_locked_older(h, bb, idx + 1, .Bytes),
+            .None => false,
+        }
+        if st.byte_newest && !locked_older {
+            let plan = if first { first_plan } else { ReplacePlan { host_bytes: DIFF_CELL_BYTES, native_allocs: 0, copies: 0 } }
+            st.synth = true
+            plan
+        } else {
+            let n = st.len
+            let keep_cap = st.byte_newest && st.byte_cap > 0
+            let base = seq_cap_mul(8, n)
+            let host = if keep_cap && st.byte_cap > base { st.byte_cap } else { base }
+            let alloc = if mode is .Native && !keep_cap { 1 } else { 0 }
+            let plan = if first { first_plan } else { ReplacePlan { host_bytes: host, native_allocs: alloc, copies: 1 } }
+            if keep_cap {
+                st.byte_host_len = n
+            } else if mode is .Native {
+                let (backing, native_cap) = buf_u8_clone_caps(n)
+                st.byte_host_len = backing
+                st.byte_cap = native_cap
+            } else {
+                st.byte_host_len = n
+                st.byte_cap = n
+            }
+            st.byte_newest = true
+            st.byte_bank = .None
+            st.synth = true
+            plan
+        }
+    } else if st.kind is .Diff {
+        let old_len = st.len
+        let alloc = if mode is .Native { 1 } else { 0 }
+        let plan = if first { first_plan } else { ReplacePlan { host_bytes: seq_cap_mul(8, old_len), native_allocs: alloc, copies: 1 } }
+        st.kind = .Prefix
+        st.fixed_ok = true
+        st.locked = false
+        st.floor = 0
+        st.synth = true
+        st.cap = heap_cow_cap(.None, old_len, mode)
+        plan
+    } else {
+        fail Gap { what: "buf_set expects a buffer" }
+    }
+}
+
+priv fn heap_buf_plan_push_step(h: Heap, mut st: BufSim) -> ReplacePlan fails { Gap } {
+    let old_len = st.len
+    if st.kind is .Prefix {
+        let cap_zero = st.cap is .Some(0)
+        let static_cap0 = old_len > 0 && cap_zero
+        if !st.locked && st.fixed_ok && !static_cap0 {
+            let was_static_empty = old_len == 0 && cap_zero
+            let has_spare = old_len < (st.cap ?? 0)
+            let plan = if has_spare {
+                ReplacePlan { host_bytes: 8, native_allocs: 0, copies: 0 }
+            } else {
+                ReplacePlan { host_bytes: seq_cap_mul(8, seq_cap_add(old_len, 1)), native_allocs: 1, copies: 0 }
+            }
+            if !has_spare { st.cap = .Some(buf_push_cap(old_len + 1, .Value)) }
+            if !was_static_empty { st.floor = old_len }
+            st.len = old_len + 1
+            st.locked = false
+            st.fixed_ok = true
+            st.synth = true
+            plan
+        } else {
+            if !st.synth && st.len > h.banks[st.bank].len() { fail Gap { what: "buffer view outside its bank" } }
+            let n = old_len + 1
+            let plan = ReplacePlan { host_bytes: seq_cap_mul(8, n), native_allocs: 1, copies: 0 }
+            st.kind = .Prefix
+            st.len = n
+            st.fixed_ok = true
+            st.locked = false
+            st.floor = 0
+            st.synth = true
+            st.cap = .Some(buf_push_cap(n, .Value))
+            plan
+        }
+    } else if st.kind is .View {
+        fail Gap { what: "expected pushable buffer" }
+    } else if st.kind is .Bytes {
+        let target = seq_cap_add(old_len, 1)
+        if target > SEQ_MAX_BYTES { fail Gap { what: "buf_push byte materialization limit" } }
+        let cur_cap = if st.byte_newest { st.byte_cap } else { 0 }
+        if old_len < cur_cap && old_len < st.byte_host_len {
+            st.byte_newest = true
+            st.byte_cap = cur_cap
+            st.len = target
+            st.synth = true
+            ReplacePlan { host_bytes: DIFF_CELL_BYTES, native_allocs: 0, copies: 0 }
+        } else if old_len < cur_cap {
+            let alloc_cap = std.rt.buf_cap(target)
+            let plan = ReplacePlan { host_bytes: alloc_cap, native_allocs: 0, copies: 0 }
+            st.byte_newest = true
+            st.byte_cap = cur_cap
+            st.byte_host_len = alloc_cap
+            st.len = target
+            st.synth = true
+            plan
+        } else {
+            let alloc_cap = std.rt.buf_cap(target)
+            let plan = ReplacePlan { host_bytes: alloc_cap, native_allocs: 1, copies: 0 }
+            st.byte_newest = true
+            st.byte_cap = buf_push_cap(target, .Byte)
+            st.byte_host_len = alloc_cap
+            st.len = target
+            st.synth = true
+            plan
+        }
+    } else if st.kind is .Diff {
+        fail Gap { what: "cannot append to diff buffer without capacity" }
+    } else {
+        fail Gap { what: "expected pushable buffer" }
+    }
+}
+
+/// Plans the total spend of `seq_copy_bytes`'s non-byte loop (`heap_buf_set` while
+/// `at + i < len`, then `heap_buf_push`) before the loop mutates `h` or `clk`.
+priv fn heap_buf_copy_items_plan(h: Heap, v: Val, at: u64, count: u64, mode: WriteMode) -> ReplacePlan fails { Gap } {
+    if count == 0 { return ReplacePlan { host_bytes: 0, native_allocs: 0, copies: 0 } }
+    let len0 = heap_buf_len(h, v)?
+    let st = heap_buf_sim_initial(h, v, len0)?
+    let total = ReplacePlan { host_bytes: 0, native_allocs: 0, copies: 0 }
+    for i in 0..count {
+        let idx = at + i
+        let p = if idx < st.len {
+            heap_buf_plan_set_step(h, mut st, idx, mode)?
+        } else {
+            heap_buf_plan_push_step(h, mut st)?
+        }
+        total.host_bytes = seq_cap_add(total.host_bytes, p.host_bytes)
+        total.extra_host = seq_cap_add(total.extra_host, p.extra_host)
+        total.native_allocs = seq_cap_add(total.native_allocs, p.native_allocs)
+        total.copies = seq_cap_add(total.copies, p.copies)
+    }
+    total
+}
+
+priv fn heap_buf_bank_resolved(h: Heap, id: CellId) -> Option<u32> {
+    if id.raw.to_u64() >= h.cells.len() { return .None }
+    match h.cells[id.raw.to_u64()] {
+        .Prefix { bank, .. } => .Some(bank.raw),
+        .View { base, .. } => {
+            if base.raw.to_u64() < h.cells.len() && h.cells[base.raw.to_u64()] is .Prefix { bank, .. } {
+                .Some(bank.raw)
+            } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+priv fn heap_buf_bank_of(h: Heap, id: CellId) -> Option<u32> {
+    if id.raw.to_u64() >= h.cells.len() { return .None }
+    match h.cells[id.raw.to_u64()] {
+        .Diff => .None,
+        _ => heap_buf_bank_resolved(h, id),
+    }
+}
+
+/// Resolves `id`'s underlying item bank through the bounded snapshot walk over `View` and
+/// `Diff` links, failing on a cycle and returning `.None` for a missing cell or non-buffer tip.
+priv fn heap_buf_bank_tip(h: Heap, id: CellId) -> Option<u32> fails { Gap } {
+    let k = id.raw.to_u64()
+    if k >= h.cells.len() { return .None }
+    if heap_buf_bank_of(h, id) is .Some(b) {
+        if b.to_u64() < h.banks.len() { return .Some(b) }
+        return .None
+    }
+    if heap_snapshot_step(h, k) is .None { return .None }
+    let visited = Set.new()
+    match heap_snapshot_bank(h, id, mut visited) {
+        .Bank { bank, .. } => .Some(bank.raw),
+        .Cycle => fail Gap { what: "cyclic heap diff chain" },
+        .Missing | .Unresolved => .None,
+    }
+}
+
+priv const CHAIN_CYCLE_SET_MIN: u64 = 8
+
+priv fn heap_replace_chain_plan_steps(h: Heap, parents: Vec<Val>, indices: Vec<u64>, banked_idx: Option<u64>) -> (ReplacePlan, Vec<ReplacePlan>) fails { Gap } {
+    let d = parents.len()
+    if d == 0 || d != indices.len() { fail Gap { what: "malformed place replace chain" } }
+    let steps: Vec<ReplacePlan> = Vec.with_capacity(d)
+    let hb: u64 = 0
+    let eh: u64 = 0
+    let na: u64 = 0
+    let cp: u64 = 0
+    let use_set = d > CHAIN_CYCLE_SET_MIN
+    let seen: Set<u32> = Set.new()
+    let seen_banks: Set<u32> = Set.new()
+    let bank_cursor: u64 = 0
+    for k in 0..d {
+        let pk_id = heap_check_id(h, heap_id(parents[k])?)?
+        let pbank = heap_buf_bank_of(h, pk_id)
+        if use_set {
+            if !seen.insert(pk_id.raw) { fail Gap { what: "cyclic parent in place replace chain" } }
+        } else {
+            for j in 0..k {
+                if heap_id(parents[j])?.raw == pk_id.raw { fail Gap { what: "cyclic parent in place replace chain" } }
+            }
+        }
+        let p = match banked_idx {
+            .Some(bi) => if bi == k { ReplacePlan { host_bytes: DIFF_CELL_BYTES, native_allocs: 0, copies: 0 } } else { heap_replace_plan(h, parents[k], indices[k])? }
+            .None => heap_replace_plan(h, parents[k], indices[k])?
+        }
+        // Only an inner in-place write (`p.copies == 0`) can mutate, demote, or seal bank `pb` before
+        // an outer parent applies. An inner copy-out allocates a fresh bank and leaves `pb`'s elements
+        // untouched, though copying out an unlocked full-length `Prefix` tip retires `h.caps[pb]`.
+        if pbank is .Some(pb) && p.copies == 0 {
+            if use_set {
+                if seen_banks.contains(pb) { fail Gap { what: "cyclic parent in place replace chain" } }
+                while bank_cursor < k {
+                    if heap_buf_bank_tip(h, heap_id(parents[bank_cursor])?)? is .Some(jb) {
+                        let _ = seen_banks.insert(jb)
+                        if jb == pb { fail Gap { what: "cyclic parent in place replace chain" } }
+                    }
+                    bank_cursor += 1
+                }
+            } else {
+                for j in 0..k {
+                    if heap_buf_bank_tip(h, heap_id(parents[j])?)? is .Some(jb) && pb == jb {
+                        fail Gap { what: "cyclic parent in place replace chain" }
+                    }
+                }
+            }
+        }
+        hb = seq_cap_add(hb, p.host_bytes)
+        eh = seq_cap_add(eh, p.extra_host)
+        na = seq_cap_add(na, p.native_allocs)
+        cp = seq_cap_add(cp, p.copies)
+        steps.push(p)
+    }
+    (ReplacePlan { host_bytes: hb, native_allocs: na, copies: cp, extra_host: eh }, steps)
+}
+
+priv fn heap_replace_chain_plan(h: Heap, parents: Vec<Val>, indices: Vec<u64>, banked_idx: Option<u64>) -> ReplacePlan fails { Gap } {
+    heap_replace_chain_plan_steps(h, parents, indices, banked_idx)?.0
+}
+
+pub fn heap_replace_one(mut h: Heap, v: Val, i: u64, x: Val, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    let id = heap_check_id(h, heap_id(v)?)?
+    if h.cells[id.raw.to_u64()] is .Bytes && eval_bits(x)? > 255 { fail Gap { what: "byte place store requires u8 bits" } }
+    let plan = heap_replace_plan(h, v, i)?
+    let (stored, billed) = heap_write_charge_one(mut h, id, v, plan, x, mut clk, f)?
+    heap_replace_apply(mut h, v, i, move stored, plan.prefix_write(), billed)?
+}
+
+pub fn heap_replace_chain(mut h: Heap, parents: Vec<Val>, indices: Vec<u64>, val: Val, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    let d = parents.len()
+    if d == 0 || d != indices.len() { fail Gap { what: "malformed place replace chain" } }
+    if d == 1 { return heap_replace_one(mut h, parents[0], indices[0], val, mut clk, f)? }
+    let leaf_id = heap_check_id(h, heap_id(parents[d - 1])?)?
+    if h.cells[leaf_id.raw.to_u64()] is .Bytes && eval_bits(val)? > 255 { fail Gap { what: "byte place store requires u8 bits" } }
+    let (chain, steps) = heap_replace_chain_plan_steps(h, parents, indices, .None)?
+    let raw_extra = heap_write_precheck(h, leaf_id, chain, val, clk, f)?
+    if chain.copies > 0 {
+        for k in 0..d {
+            if steps[k].copies > 0 { heap_copy_readable(h, heap_id(parents[k])?)? }
+        }
+    }
+    for k in 0..d {
+        if k + 1 < d && heap_is_bytes_checked(h, heap_id(parents[k])?)? { fail Gap { what: "expected scalar" } }
+    }
+    heap_check_str_tables(h, raw_extra)?
+    let (out, rem) = heap_write_charge_leaf(mut h, leaf_id, chain, val, mut clk, f)?
+    for k in 0..d { if heap_writes_alias(h, parents[k]) { clk.wrote = true } }
+    loop (n: u64 = d) {
+        if n == 0 { break out }
+        let want = steps[n - 1].host_bytes
+        let step_billed = if want < rem { want } else { rem }
+        rem -= step_billed
+        out = heap_replace_apply(mut h, parents[n - 1], indices[n - 1], std.mem.replace(mut out, .Unit), .Check, step_billed)?
+        continue(n - 1)
+    }
+}

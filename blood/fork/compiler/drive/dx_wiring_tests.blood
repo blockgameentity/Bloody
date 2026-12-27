@@ -1,0 +1,995 @@
+/// End-to-end DX wiring tests for Wave B1:
+/// - Diagnostic caret snippets (`file:line:col` + `^^^`) via `render_site_snippet` / `render_presented_site_snippet` with clean `at expression N` fallback (pain #41).
+/// - private lookup & disambiguation in `exec_show` and `exec_check` (pain #49).
+/// - `exec_edit` explicit `ManifestMark.Group` batch staging + missing-file removal (pain #48).
+/// - `blood lint` wired to `blood.lint`.
+namespace blood.drive;
+
+priv fn dx_valid_json(text: str) -> bool {
+    try { let _ = std.json.decode<std.json.Value>(text)?; true } catch { std.json.Bad { .. } => false }
+}
+
+priv fn dx_id() -> blood.emit.BinaryIdentity fails { blood.emit.EmitFault } {
+    blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 0x41, b: 0x42, c: 0x43, d: 0x44 }, "")?
+}
+
+priv fn dx_k2_inv(db: str, fmt: blood.diag.RenderFormat, frozen: bool, cmd: Command) -> CliInvocation {
+    CliInvocation { db: db.clone(), branch: "main", format: fmt, read_only_store: frozen, cmd: cmd.clone() }
+}
+
+priv fn dx_k2_run(db: str, root: str, fmt: blood.diag.RenderFormat, cmd: Command, id: blood.emit.BinaryIdentity) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    blood.dev_x64.enable_test_host_override()
+    let lib = QueryStd {}
+    let prof = blood.drive_core.RunProfile.off()
+    qv2_run(dx_k2_inv(db, fmt, false, cmd), root, mut lib, id, mut prof)?
+}
+
+priv fn dx_k2_frozen(db: str, root: str, fmt: blood.diag.RenderFormat, cmd: Command, id: blood.emit.BinaryIdentity) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    blood.dev_x64.enable_test_host_override()
+    let lib = QueryStd {}
+    let prof = blood.drive_core.RunProfile.off()
+    qv2_run(dx_k2_inv(db, fmt, true, cmd), root, mut lib, id, mut prof)?
+}
+
+priv fn dx_slot_follows(mut cs: blood.query.QuerySession, id: blood_core.DefId, stage: blood.drive_core.Stage, dep: blood_core.DefId) -> bool needs { std.sys.Fs } {
+    let own = query_own_slot_targets(mut cs, id, stage)
+    for target in own {
+        if target is QuerySlotTarget.Follow(found) && found == dep { return true }
+    }
+    false
+}
+
+priv const DX_APP_PKG: str = "Package { name: \"app\", src: \"src\" }\n"
+
+priv fn dx_find_expr_id(d: blood.Def) -> Option<u32> {
+    for i in 0..d.exprs.len() {
+        if d.exprs[i] is std.meta.ExprNode.Lit { .. }
+            || d.exprs[i] is std.meta.ExprNode.Bool { .. }
+            || d.exprs[i] is std.meta.ExprNode.Binary { .. }
+        {
+            break Option<u32>.Some(i.to_u32())
+        }
+    } else { Option<u32>.None }
+}
+
+test "dx wiring: render_fault_with_context renders file:line:col + carets and falls back cleanly" {
+    let src = "namespace demo;\n\nfn bad() -> u64 {\n    let ok = true\n    ok\n}\n"
+    let surf = blood.parse(src)?
+    let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
+    let presented = blood.resolve.resolve_presented(surf, 0, names)?
+    let expr_id = dx_find_expr_id(presented.draft.def) ?? fail NotFound {}
+    let diag = blood.Diag { code: blood.Code.TypeMismatch, site: blood.Site.Expr { id: expr_id }, args: [] }
+    let fault = blood.drive_core.Fault.rejected(blood.drive_core.Stage.Check, "demo.bad", [diag])
+
+    let plain = blood.diag.render_fault_with_context(fault.clone(), Option<blood.diag.DiagSpanContext>.None, blood.diag.RenderFormat.Tty)
+    assert plain.contains("at expression $expr_id")
+    assert !plain.contains("^^^")
+
+    let ctx_pres = blood.diag.DiagSpanContext.Presented { path: "src/demo.blood", source: src.clone(), presented: presented.clone() }
+    let with_pres = blood.diag.render_fault_with_context(fault.clone(), Option<blood.diag.DiagSpanContext>.Some(ctx_pres), blood.diag.RenderFormat.Tty)
+    assert with_pres.contains("--> src/demo.blood:4:")
+    assert with_pres.contains("4 |     let ok = true")
+    assert with_pres.contains("^^^^ type_mismatch")
+    assert !with_pres.contains("at expression $expr_id")
+
+    let expr_spans = [blood.ingest.ExprSpan { rel_lo: presented.expr_offsets[i], len: if presented.expr_ends[i] >= presented.expr_offsets[i] { presented.expr_ends[i] - presented.expr_offsets[i] } else { 0u32 } } for i in 0..presented.expr_offsets.len()]
+    let smap = blood.ingest.SourceMap { text_key: blood.zero_hash(), prefix_bytes: 0u32, docs_len: 0u32, expr_spans, locals: presented.presentation.locals.clone(), type_params: presented.presentation.type_params.clone() }
+    let ctx_store = blood.diag.DiagSpanContext.Store { ctx: blood.diag.StoreSpanContext { path: "src/demo.blood", item_text: src.clone(), smap, anchor: Option.None, pres: presented.presentation } }
+    let with_store = blood.diag.render_fault_with_context(fault, Option<blood.diag.DiagSpanContext>.Some(ctx_store), blood.diag.RenderFormat.Tty)
+    assert with_store.contains("--> src/demo.blood:4:")
+    assert with_store.contains("^^^^ type_mismatch")
+}
+
+test "dx wiring: check and edit render caret snippets for rejected Site.Expr diagnostics" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "dx-caret")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/repo"
+        let db = "$dir/db"
+        let id = dx_id()?
+        b2b_put(root, "package.blood", DX_APP_PKG)
+        b2b_put(root, "src/ok.blood", "namespace demo;\nfn good(x: u64) -> u64 { x + 1 }\n")
+        b2b_put(root, "src/bad.blood", "namespace demo;\nfn bad() -> u64 {\n    true\n}\n")
+
+        let ck_ok = dx_k2_run(db, root, .Tty, .Check { names: ["src/ok.blood"] }, id.clone())?
+        assert ck_ok.code == 0u8
+
+        let ck_bad = dx_k2_run(db, root, .Tty, .Check { names: ["src/bad.blood"] }, id)?
+        assert ck_bad.code == 1u8
+        assert ck_bad.text.contains("--> src/bad.blood:3:5")
+        assert ck_bad.text.contains("3 |     true")
+        assert ck_bad.text.contains("^^^^ type_mismatch")
+    }
+}
+
+test "dx wiring: blood lint verb parses and reports semantic findings in human and JSON modes" {
+    let p_all = parse_args(["lint"], DRIVE_DEFAULT_DB, blood.diag.RenderFormat.Tty)?
+    assert p_all.cmd is Command.Lint { targets, .. } && targets.len() == 0
+    let p_some = parse_args(["--json", "lint", "app.flaggy"], DRIVE_DEFAULT_DB, blood.diag.RenderFormat.Tty)?
+    assert p_some.format is blood.diag.RenderFormat.Json
+    assert p_some.cmd is Command.Lint { targets, .. } && targets.len() == 1 && targets[0] == "app.flaggy"
+
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "dx-lint")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/repo"
+        let db = "$dir/db"
+        let id = dx_id()?
+        let src = "namespace lintdemo;\nfn flaggy(a: bool, b: bool) -> bool { a && b }\nfn copy_scalar(x: u64) -> u64 { let unused: u64 = 7; x.clone() }\nfn clean(x: u64) -> u64 { x + 1 }\n"
+        b2b_put(root, "package.blood", DX_APP_PKG)
+        b2b_put(root, "src/lintdemo.blood", src)
+
+        let clean_out = b2b_lint(root, dx_k2_inv(db, .Tty, false, .Lint { targets: ["lintdemo.clean"], fix: .None }), id.clone())
+        assert clean_out.code == 0u8
+        assert clean_out.text.contains("0 lint findings")
+
+        let human = b2b_lint(root, dx_k2_inv(db, .Tty, false, .Lint { targets: ["lintdemo.flaggy", "lintdemo.copy_scalar"], fix: .None }), id.clone())
+        assert human.code == 1u8
+        assert human.text.contains("bool_param_flag")
+        assert human.text.contains("redundant_self_copy")
+
+        let json = b2b_lint(root, dx_k2_inv(db, .Json, false, .Lint { targets: ["lintdemo.flaggy", "lintdemo.copy_scalar"], fix: .None }), id)
+        assert json.code == 1u8 && dx_valid_json(json.text)
+        assert json.text.contains("\"bool_param_flag\"")
+        assert json.text.contains("\"redundant_self_copy\"")
+    }
+}
+
+test "dx wiring: blood lint accepts directory targets, skips package.blood manifests and errors on missing directories" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "dx-lint-dirs")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/repo"
+        let db = "$dir/db"
+        let id = dx_id()?
+        b2b_put(root, "workspace.blood", "Workspace { members: [\"src\", \"other\"] }\n")
+        b2b_put(root, "src/package.blood", "Package { name: \"app\" }\n")
+        b2b_put(root, "other/package.blood", "Package { name: \"other\" }\n")
+        b2b_put(root, "src/sub/a.blood", "namespace app;\nfn main() -> u8 { 0u8 }\nfn unwired_helper(x: u64) -> u64 { x.clone() }\n")
+        b2b_put(root, "src/sub/a_tests.blood", "namespace app;\ntest \"uses helper\" { let _ = unwired_helper(1); () }\n")
+        b2b_put(root, "other/b.blood", "namespace other;\nfn two_bools(a: bool, b: bool) -> bool { a && b }\n")
+        assert b2b_check(root, db, id.clone()).code == 0u8
+
+        let pkg_only = b2b_lint(root, dx_k2_inv(db, .Tty, false, .Lint { targets: ["src/package.blood"], fix: .None }), id.clone())
+        assert pkg_only.code == 0u8 && pkg_only.text.contains("0 lint findings")
+        let root_pkg = b2b_lint(root, dx_k2_inv(db, .Tty, false, .Lint { targets: ["package.blood"], fix: .None }), id.clone())
+        assert root_pkg.code == 0u8 && root_pkg.text.contains("0 lint findings")
+
+        for dir_arg in ["src/", "src", "./src/sub/", "$root/src/"] {
+            let dir_out = b2b_lint(root, dx_k2_inv(db, .Tty, false, .Lint { targets: [dir_arg.clone()], fix: .None }), id)
+            assert dir_out.code == 1u8
+            assert dir_out.text.contains("redundant_self_copy") && dir_out.text.contains("unwired_export")
+            assert !dir_out.text.contains("bool_param_flag")
+        }
+
+        let alongside = b2b_lint(root, dx_k2_inv(db, .Tty, false, .Lint { targets: ["src/package.blood", "src/sub/a.blood"], fix: .None }), id.clone())
+        assert alongside.code == 1u8 && alongside.text.contains("redundant_self_copy")
+
+        // Under `--frozen`, a real edit or deletion is refused instead of auto-syncing.
+        b2b_put(root, "src/sub/a.blood", "namespace app;\nfn main() -> u8 { 1u8 }\nfn unwired_helper(x: u64) -> u64 { x.clone() }\n")
+        let dirty_rel = b2b_lint(root, dx_k2_inv(db, .Tty, true, .Lint { targets: ["src/sub/a.blood"], fix: .None }), id)
+        assert dirty_rel.code == 1u8 && dirty_rel.text.contains("differs from the accepted head")
+        std.sys.Fs.remove("$root/src/sub/a.blood")?
+        let gone_rel = b2b_lint(root, dx_k2_inv(db, .Tty, true, .Lint { targets: ["src/sub/a.blood"], fix: .None }), id)
+        assert gone_rel.code == 1u8 && gone_rel.text.contains("unbound_name") && gone_rel.text.contains("unwired_helper")
+        b2b_put(root, "src/sub/a.blood", "namespace app;\nfn main() -> u8 { 0u8 }\nfn unwired_helper(x: u64) -> u64 { x.clone() }\n")
+        std.sys.Fs.remove("$root/src/sub/a_tests.blood")?
+        let gone_leaf = b2b_lint(root, dx_k2_inv(db, .Tty, true, .Lint { targets: ["src/sub/a_tests.blood"], fix: .None }), id)
+        assert gone_leaf.code == 1u8 && gone_leaf.text.contains("differs from the accepted head")
+        b2b_put(root, "src/sub/a_tests.blood", "namespace app;\ntest \"uses helper\" { let _ = unwired_helper(1); () }\n")
+
+        for bad_arg in ["src_typo/", "src_typo", "src/missing.blood"] {
+            let miss = b2b_lint(root, dx_k2_inv(db, .Tty, false, .Lint { targets: [bad_arg.clone()], fix: .None }), id)
+            assert miss.code != 0u8 && miss.text.contains("not found") && miss.text.contains(bad_arg)
+        }
+    }
+}
+
+test "dx wiring: blood lint skips a shell-globbed package.blood and matches directory prefixes of staged files" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "dx-lint-glob")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/repo"
+        let db = "$dir/db"
+        let id = dx_id()?
+        b2b_put(root, "workspace.blood", "Workspace { members: [\"pkg/foo\"] }\n")
+        b2b_put(root, "pkg/foo/package.blood", "Package { name: \"foo\" }\n")
+        b2b_put(root, "pkg/foo/http.blood", "namespace foo;\nfn echo(x: u64) -> u64 { x.clone() }\n")
+        b2b_put(root, "pkg/foo/net/server.blood", "namespace foo.net;\nfn listen(port: u64) -> u64 { port.clone() }\n")
+
+        let globbed = b2b_lint(root, dx_k2_inv(db, .Tty, false, .Lint { targets: ["pkg/foo/http.blood", "pkg/foo/package.blood"], fix: .None }), id.clone())
+        assert globbed.code == 1u8 && globbed.text.contains("redundant_self_copy") && !globbed.text.contains("not found")
+
+        let manifest_only = b2b_lint(root, dx_k2_inv(db, .Tty, false, .Lint { targets: ["workspace.blood"], fix: .None }), id.clone())
+        assert manifest_only.code == 0u8 && manifest_only.text.contains("0 lint findings")
+
+        for dir_arg in ["pkg/foo", "pkg/foo/", "pkg/foo/net", "pkg/foo/net/"] {
+            let out = b2b_lint(root, dx_k2_inv(db, .Tty, false, .Lint { targets: [dir_arg.clone()], fix: .None }), id)
+            assert out.code == 1u8 && out.text.contains("redundant_self_copy") && !out.text.contains("not found")
+        }
+        let missing = b2b_lint(root, dx_k2_inv(db, .Tty, false, .Lint { targets: ["compiler/nope"], fix: .None }), id)
+        assert missing.code != 0u8 && missing.text.contains("not found") && missing.text.contains("compiler/nope")
+    }
+}
+
+priv fn dx_stage_and_check_diag(src: str, item: str) -> (blood.Diag, blood.diag.StoreSpanContext) needs { std.os.Libc } fails { NotFound, std.sys.IoError, blood.store_v2.DiskFault, ImportFault, blood.query.QueryFault } {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", blood.query.K2_WRITER, "main", mut cuts)?
+            let owner = blood.store_v2.recover_tip("/store")?
+            let app = blood.PkgMeta { id: blood.PackageId.of_root("src"), root: "src", entry: "", trust: .User, allow_ffi: false }
+            let names: Map<blood.PackageId, str> = Map.new()
+            names.insert(app.id, "app")
+            let delta = blood.ingest.IngestDelta {
+                pkgs: [app.clone()],
+                ops: [.Upsert { unit: blood.ingest.SourceUnit { path: "src/own.blood", batch: "app", text: src.clone() } }],
+            }
+            let decls: Vec<V2Decl> = []
+            let sites = ImportSites {}
+            let edits = import_query_edits(mut owner, QueryStd {}, delta, .WhenClean, [], 1, names.clone(), mut decls, mut sites)?
+            let _ = blood.query.ingest_k2(mut owner, move edits)?
+            let catalog = owner.admit_catalog()?
+            let found: Option<(blood_core.DefId, blood_core.DefName)> = for e in catalog {
+                if blood.declared_join(e.name.ns.clone(), e.name.label.clone()) == item {
+                    break .Some((e.id, e.name.clone()))
+                }
+            } else { .None }
+            let .Some((id, def_name)) = found else { fail NotFound {} }
+            let ctx = sites.context(def_name) ?? fail NotFound {}
+            let q = evidence_request()
+            q.scope = .Roots([blood.query.member_product(id, .Check), blood.query.member_product(id, .Access)])
+            qv2_pkg_parameters(names, [app], [], mut q)
+            let cs = blood.query.QuerySession.check(move owner, q)?
+            defer cs.close()
+            for issue in blood.query.reported_issues(cs.result.issues.view_of()) {
+                if issue.member_id() == .Some(id) && (try blood_core.unpacked<blood.drive_core.Fault>(issue.fault.view_of())).ok() is .Some(fault) {
+                    if fault.why is Why.Rejected { diags } && diags.len() > 0 {
+                        return (diags[0].clone(), ctx)
+                    }
+                }
+            }
+            fail NotFound {}
+        }
+    }
+}
+
+test "dx wiring: causal ownership diagnostics hydrate real variable names and secondary spans via Kind.SourceMap" {
+    provide { std.os.Libc } {
+        let lv_src = "namespace own;\nfn mutate_view(vm: str) {\n    let todo = vm\n    todo = \"x\"\n    ()\n}\n"
+        // `todo` only aliases `vm`: rebinding it frees nothing, as reassigning a `&str` in Rust.
+        assert try { let _ = dx_stage_and_check_diag(lv_src, "own.mutate_view")?; false } catch { NotFound => true, _ => ? }
+
+        let lv2_src = "namespace own;\nfn keep_view(mut record: str) -> str {\n    let key = record\n    record = \"y\"\n    key.clone()\n}\n"
+        let (d_lv2, ctx_lv2) = dx_stage_and_check_diag(lv2_src, "own.keep_view")?
+        assert d_lv2.code is blood.Code.LiveView
+        let lv2_rendered = blood.diag.render_diag_causal_with_store(d_lv2, ctx_lv2)
+        assert lv2_rendered.contains("while view")
+        assert lv2_rendered.contains("--> src/own.blood:4:5")
+        assert lv2_rendered.contains("--> src/own.blood:3:15")
+        assert lv2_rendered.contains("borrows")
+
+        let uam_src = "namespace own;\nfn sink(move s: str) { () }\nfn use_moved(move records: str) -> str {\n    sink(move records)\n    records\n}\n"
+        let (d_uam, ctx_uam) = dx_stage_and_check_diag(uam_src, "own.use_moved")?
+        assert d_uam.code is blood.Code.UseAfterMove
+        let uam_rendered = blood.diag.render_diag_causal_with_store(d_uam, ctx_uam)
+        assert uam_rendered.contains("use of moved value")
+        assert uam_rendered.contains("--> src/own.blood:5:5")
+        assert uam_rendered.contains("--> src/own.blood:4:")
+        assert uam_rendered.contains("moved here")
+
+        let mrp_src = "namespace own;\nfn steal(items: str) -> str {\n    let todo = items\n    todo\n}\n"
+        let (d_mrp, ctx_mrp) = dx_stage_and_check_diag(mrp_src, "own.steal")?
+        assert d_mrp.code is blood.Code.MovedReadParam
+        let mrp_rendered = blood.diag.render_diag_causal_with_store(d_mrp.clone(), ctx_mrp.clone())
+        assert mrp_rendered.contains("because it borrows read parameter `items`")
+        assert mrp_rendered.contains("--> src/own.blood:4:5")
+        assert mrp_rendered.contains("--> src/own.blood:3:16")
+        assert mrp_rendered.contains("borrows `items` here")
+        let mrp_fault = blood.diag.render_fault_with_store_context(blood.drive_core.Fault.rejected(blood.drive_core.Stage.Access, "own.steal", [d_mrp.clone()]), ctx_mrp, blood.diag.RenderFormat.Tty)
+        assert mrp_fault.contains("because it borrows read parameter `items`")
+
+        let ca_src = "namespace own;\nfn touch(mut a: str, b: str) { a = b.clone(); () }\nfn alias_call(mut buf: str) {\n    let alias = buf\n    touch(mut buf, alias)\n}\n"
+        let (d_ca, ctx_ca) = dx_stage_and_check_diag(ca_src, "own.alias_call")?
+        assert d_ca.code is blood.Code.CallAliases
+        let ca_rendered = blood.diag.render_diag_causal_with_store(d_ca, ctx_ca)
+        assert ca_rendered.contains("while another argument also uses it")
+        assert ca_rendered.contains("mutably borrows")
+        assert ca_rendered.contains("conflicting argument also uses")
+        assert ca_rendered.contains("--> src/own.blood:4:17")
+
+        let cmib = blood.Diag { code: blood.Code.CannotMutateImmutableBorrow, site: d_ca.site, args: [blood.DiagArg.Num { n: 0 }, blood.DiagArg.Word { text: "param" }, blood.DiagArg.Num { n: 0 }] }
+        let cmib_text = blood.diag.render_diag_causal_with_store(cmib, ctx_ca)
+        assert cmib_text.contains("cannot mutate read parameter `buf`")
+
+        let own_hdr = """
+namespace own
+linear struct Token { id: u64 }
+struct Pair { a: Token, b: Token }
+struct Outer { inner: Pair }
+linear struct LinPair { a: Token, b: Token }
+fn consume(move t: Token) -> u64 { let Token { id } = move t; id }
+"""
+        let lo_src = "${own_hdr}fn overwrite(mut p: Pair, move s: Token) { p.a = move s }\n"
+        let (d_lo, ctx_lo) = dx_stage_and_check_diag(lo_src, "own.overwrite")?
+        assert d_lo.code is .LinearNotConsumed
+        let lo_r = blood.drive_core.Fault.rejected(.Access, "own.overwrite", [d_lo])
+        let lo_fault = blood.diag.render_fault_with_store_context(lo_r, ctx_lo, .Tty)
+        assert lo_fault.contains("overwriting `p.a` would discard its unconsumed `linear` value")
+        assert lo_fault.contains("let old = move p.a; p.a = ...")
+        assert !lo_fault.contains("consume `p`")
+        assert !lo_fault.contains("close(move p)")
+
+        let lp_src = "${own_hdr}fn overwrite(mut p: LinPair, move s: Token) { p.a = move s }\n"
+        let (d_lp, ctx_lp) = dx_stage_and_check_diag(lp_src, "own.overwrite")?
+        assert d_lp.code is .LinearNotConsumed
+        let lp_r = blood.drive_core.Fault.rejected(.Access, "own.overwrite", [d_lp])
+        let lp_fault = blood.diag.render_fault_with_store_context(lp_r, ctx_lp, .Tty)
+        assert lp_fault.contains("overwriting `p.a` would discard its unconsumed `linear` value")
+        assert lp_fault.contains("std.mem.replace(mut p.a, ...)")
+        assert lp_fault.contains("std.Storable")
+        assert !lp_fault.contains("let old = move p.a")
+
+        let ln_src =
+            "${own_hdr}fn overwrite(mut o: Outer, move s: Token) { o.inner.a = move s }\n"
+        let (d_ln, ctx_ln) = dx_stage_and_check_diag(ln_src, "own.overwrite")?
+        assert d_ln.code is .LinearNotConsumed
+        let ln_r = blood.drive_core.Fault.rejected(.Access, "own.overwrite", [d_ln])
+        let ln_fault = blood.diag.render_fault_with_store_context(ln_r, ctx_ln, .Tty)
+        assert ln_fault.contains("overwriting `o.inner.a` would discard its unconsumed `linear`")
+        assert ln_fault.contains("let old = move o.inner.a; o.inner.a = ...")
+
+        let pm_fn = "fn overwrite(mut p: Pair, move rep: Pair) -> u64 {\n"
+        let pm_body = "    let a = move p.a\n    p = move rep\n    consume(move a)\n}\n"
+        let pm_src = "${own_hdr}${pm_fn}${pm_body}"
+        let (d_pm, ctx_pm) = dx_stage_and_check_diag(pm_src, "own.overwrite")?
+        assert d_pm.code is .LinearNotConsumed
+        let pm_r = blood.drive_core.Fault.rejected(.Access, "own.overwrite", [d_pm])
+        let pm_fault = blood.diag.render_fault_with_store_context(pm_r, ctx_pm, .Tty)
+        assert pm_fault.contains("overwriting `p` would discard its remaining unconsumed `linear`")
+        assert pm_fault.contains("consume the remaining live fields or value of `p` before")
+        assert !pm_fault.contains("let old = move p")
+
+        let ll_body = """
+fn overwrite(n: u64, skip: bool) {
+    for i in 0..n {
+        let f = Token { id: i }
+        if skip { continue }
+        let _ = consume(move f)
+    }
+}
+"""
+        let (d_ll, ctx_ll) = dx_stage_and_check_diag("${own_hdr}${ll_body}", "own.overwrite")?
+        assert d_ll.code is .LinearNotConsumed
+        let ll_r = blood.drive_core.Fault.rejected(.Access, "own.overwrite", [d_ll])
+        let ll_fault = blood.diag.render_fault_with_store_context(ll_r, ctx_ll, .Tty)
+        assert ll_fault.contains("must be consumed before scope exit")
+        assert !ll_fault.contains("overwriting `f`")
+    }
+}
+
+/// One `priv fn helper` per file is legal and stays apart: the two files load together (no
+/// `duplicate_definition`), and each file's caller binds its own helper. The keys differ only in
+/// their unit, so this pins the store's `VisScope` answers, not the caller's file.
+// V1-only: K2 `qv2_wanted_args` does not yet support `<file>:<name>` scoped `check` targets.
+/// A private item is file-scoped: the file that wrote it resolves it, and any other namespace is
+/// refused by name. The refusal names the symbol the caller wrote, never the store's private key.
+test "dx wiring: another namespace cannot resolve a private item, and the refusal names the bare symbol" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "dx-priv-refuse")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/repo"
+        let db = "$dir/db"
+        let id = dx_id()?
+        let owner = "namespace mod_owner;\npriv fn secret(x: u64) -> u64 { x + 1 }\nfn pub_owner(x: u64) -> u64 { secret(x) }\n"
+        let other = "namespace mod_other;\nfn peek(x: u64) -> u64 { secret(x) }\n"
+        b2b_put(root, "package.blood", DX_APP_PKG)
+        b2b_put(root, "src/owner.blood", owner)
+
+        let ck_owner = dx_k2_run(db, root, .Json, .Check { names: [] }, id.clone())?
+        assert ck_owner.code == 0u8 && dx_valid_json(ck_owner.text)
+        let r_owner = std.json.decode<V2Report>(ck_owner.text.trim())?
+        assert r_owner.ok && r_owner.defs == 2
+        let head_owner = b2b_head(db)
+        assert head_owner != "absent"
+
+        b2b_put(root, "src/other.blood", other)
+        let ck_other = dx_k2_run(db, root, .Tty, .Check { names: [] }, id.clone())?
+        assert ck_other.code == 1u8
+        assert ck_other.text.contains("unbound_name")
+        assert ck_other.text.contains("secret")
+        assert !ck_other.text.contains(blood.ingest.PRIV_BINDING_PREFIX)
+        assert b2b_head(db) == head_owner
+
+        // K2 binds the whole checkout; removing the rejected file confirms the accepted owner survives intact under `--frozen`.
+        std.sys.Fs.remove("$root/src/other.blood")?
+        let ck_after = dx_k2_frozen(db, root, .Json, .Check { names: ["src/owner.blood"] }, id)?
+        assert ck_after.code == 0u8 && dx_valid_json(ck_after.text)
+        let r_after = std.json.decode<V2Report>(ck_after.text.trim())?
+        assert r_after.ok && r_after.defs == 2 && r_after.records == 0
+    }
+}
+
+test "dx wiring: each escaping loop element gets its own error, borrow and hint" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "dx-view-escapes")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/repo"
+        let db = "$dir/db"
+        let id = dx_id()?
+        b2b_put(root, "package.blood", DX_APP_PKG)
+        let src = "namespace demo;\nfn count(args: [str]) -> u64 { args.len }\nfn bad() {\n"
+        src.push("    for flag in [\"-a\"] { let n = count([flag]) }\n")
+        src.push("    for other in [\"-b\"] { let n = count([other]) }\n}\n")
+        b2b_put(root, "src/demo.blood", src)
+        let human = dx_k2_run(db, root, .Tty, .Check { names: [] }, id)?
+        assert human.code == 1u8
+        assert human.text.split("rejected view_escapes").len() == 3
+        assert human.text.ends_with("error: 1 definition(s) refused\n")
+        let json = dx_k2_run(db, root, .Json, .Check { names: [] }, id)?
+        assert json.code == 1u8
+        let report = std.json.decode<V2Report>(json.text.trim())?
+        assert report.diagnostics.len() == 2
+        assert report.diagnostics.any(|line| line.contains("flag.clone()"))
+        assert report.diagnostics.any(|line| line.contains("other.clone()"))
+        for line in report.diagnostics {
+            assert line.contains("rejected view_escapes")
+            assert line.split(": borrowed here").len() == 2
+            if line.contains("flag.clone()") {
+                assert !line.contains("other.clone()")
+                assert line.contains("demo.blood:4:") && !line.contains("demo.blood:5:")
+            } else {
+                assert line.contains("other.clone()")
+                assert line.contains("demo.blood:5:") && !line.contains("demo.blood:4:")
+            }
+        }
+        assert human.text.contains("flag.clone()") && human.text.contains("other.clone()")
+
+        let be = lsp_backend_new(LspBackendConfig { root: root.clone(), identity: id, std_store: .Some("0") })
+        defer lsp_backend_close(mut be)
+        let uri = blood.lsp.path_to_uri("$root/src/demo.blood")?
+        let opened = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1, src.clone()) })
+        let (_, diags) = lt_diags_for(opened, uri) ?? fail NotFound {}
+        assert diags.len() == 2
+        assert diags[0].range.start.line == 3 && diags[0].message.contains("flag.clone()")
+        assert diags[1].range.start.line == 4 && diags[1].message.contains("other.clone()")
+        for d in diags { assert d.message.split("borrowed here").len() == 2 }
+        let fixed = src.replace("count([flag])", "count([\"-a\"])")
+        let changed = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri.clone(), 2, fixed) })
+        let (_, remaining) = lt_diags_for(changed, uri) ?? fail NotFound {}
+        assert remaining.len() == 1 && remaining[0].message.contains("other.clone()")
+    }
+}
+
+test "dx wiring: query_issue_contexts names direct nominal type mismatches in human and JSON" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "dx-issue-nominal")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/repo"
+        let db = "$dir/db"
+        let id = dx_id()?
+        b2b_put(root, "package.blood", DX_APP_PKG)
+        b2b_put(root, "src/demo.blood", "namespace demo;\nstruct Alpha {}\nstruct Beta {}\nfn take_beta(b: Beta) { let _ = b }\nfn bad() { take_beta(Alpha {}) }\n")
+        let human = dx_k2_run(db, root, .Tty, .Check { names: ["src/demo.blood"] }, id.clone())?
+        assert human.code == 1u8
+        assert human.text.contains("expected `demo.Beta`, found `demo.Alpha`")
+        let json = dx_k2_run(db, root, .Json, .Check { names: ["src/demo.blood"] }, id)?
+        assert json.code == 1u8 && dx_valid_json(json.text)
+        assert json.text.contains("expected `demo.Beta`, found `demo.Alpha`")
+    }
+}
+
+test "dx wiring: query_issue_contexts names a private nominal without its store key" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "dx-issue-private")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/repo"
+        let db = "$dir/db"
+        let id = dx_id()?
+        b2b_put(root, "package.blood", DX_APP_PKG)
+        b2b_put(root, "src/demo.blood", "namespace demo;\n@derive(Copy) priv struct Secret { x: u64 }\npriv fn take(x: u64) { let _ = x }\npriv fn leak(s: Secret) { take(s) }\n")
+        let out = dx_k2_run(db, root, .Tty, .Check { names: ["src/demo.blood"] }, id)?
+        assert out.code == 1u8
+        assert out.text.contains("type_mismatch")
+        assert out.text.contains("demo.Secret")
+        assert !out.text.contains("~priv:")
+    }
+}
+
+test "dx wiring: escaped quotes around an interpolated call preserve both mismatch types" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "dx-interpolation")?
+        defer { std.os.remove_all(dir) ?? () }
+        // The trailing quote lowers to a push call. Vec.push makes Vec a candidate
+        // even though only join's signature mentions Vec in the source call.
+        let src = r#"namespace std
+pub trait Show { fn show(x: Self, mut s: str); }
+pub struct Vec<T> { item: T }
+pub fn Vec.push<T>(mut v: Vec<T>, move x: T) { v.item = move x }
+pub fn std.text.push(mut s: str, x: str) {}
+pub fn std.text.join(parts: Vec<str>, sep: str) -> str { "" }
+pub fn main() {
+    let names: [str; 2] = ["a", "b"]
+    let s = "\"${std.text.join(names, "\", \"")}\""
+}
+"#
+        assert qv2_std_source(dir, src)? == 0
+        let out = dx_k2_run("$dir/db", "$dir/seed", .Tty, .Check { names: [] }, dx_id()?)?
+        assert out.code == 1
+        assert out.text.contains("type_mismatch: expected `std.Vec<str>`, found `[str; 2]`")
+    }
+}
+
+test "dx wiring: an open dot call preserves both mismatch types" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "dx-dot-mismatch")?
+        defer { std.os.remove_all(dir) ?? () }
+        // Only the constructor and service signatures name Vec and Bytes.
+        // The later view_of call adds their owners as temporary candidates.
+        let src = r#"namespace std
+pub struct Vec<T> { item: T }
+pub fn Vec.make<T>(move x: T) -> Vec<T> { Vec<T> { item: move x } }
+pub fn Vec.view_of(v: Vec<u8>) -> u8 { v.item }
+pub struct Bytes { item: u8 }
+pub fn Bytes.view_of(b: Bytes) -> u8 { b.item }
+pub service Stdio { fn read_in(mut buf: Bytes) -> u64 }
+pub fn serve() -> u64 needs { Stdio } {
+    let buf = Vec.make<u8>(0)
+    let got = Stdio.read_in(mut buf)
+    let _ = buf.view_of()
+    got
+}
+"#
+        assert qv2_std_source(dir, src)? == 0
+        let out = dx_k2_run("$dir/db", "$dir/seed", .Tty, .Check { names: [] }, dx_id()?)?
+        assert out.code == 1
+        assert out.text.contains("type_mismatch: expected `std.Bytes`, found `std.Vec<u8>`")
+    }
+}
+
+test "dx wiring: query_issue_contexts hydrates deep callee-signature slot names" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "dx-issue-deep")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/repo"
+        let db = "$dir/db"
+        let id = dx_id()?
+        b2b_put(root, "package.blood", DX_APP_PKG)
+        b2b_put(root, "src/demo.blood", "namespace demo;\nstruct Todo { n: u64 }\nfn take_todo(t: Todo) -> u64 { 1u64 }\nfn bad_todo() -> u64 { take_todo(\"no\") }\nstruct Boom {}\nfn may_boom() -> u64 fails { Boom } { fail Boom {} }\nfn bad_boom() -> u64 { may_boom() }\n")
+        let out = dx_k2_run(db, root, .Tty, .Check { names: ["src/demo.blood"] }, id)?
+        assert out.code == 1u8
+        assert out.text.contains("expected `demo.Todo`, found `str`")
+        assert out.text.contains("`demo.may_boom` raises `demo.Boom`")
+    }
+}
+
+test "dx wiring: type_mismatch names deep types when first or second slot hop exceeds 255" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "dx-issue-wide-slot")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/repo"
+        let db = "$dir/db"
+        let id = dx_id()?
+        b2b_put(root, "package.blood", DX_APP_PKG)
+        let types = std.text.join(["struct T$i { n: u64 }" for i in 0..300], "\n")
+        let ops = std.text.join(["    fn op$i() -> T$i" for i in 0..300], "\n")
+        let params = std.text.join(["_p$i: T$i" for i in 0..260], ", ")
+        let src = std.text.join([
+            "namespace demo",
+            types,
+            "service Wide {",
+            ops,
+            "}",
+            "fn bad_hi() -> u64 needs { Wide } { Wide.op299() }",
+            "fn bad_256() -> u64 needs { Wide } { Wide.op256() }",
+            "fn bad_lo() -> u64 needs { Wide } { Wide.op0() }",
+            "fn bad_same_fn(f: bool) -> u64 needs { Wide } {",
+            "    let x = if f { Wide.op0() } else { Wide.op256() }",
+            "    x.n",
+            "}",
+            "fn late_take(x: T298) -> u64 { x.n }",
+            "fn bad_first_hop($params) -> u64 { late_take(0) }",
+            "fn bad_both_wide($params) -> u64 needs { Wide } { late_take(Wide.op299()) }",
+        ], "\n")
+        b2b_put(root, "src/demo.blood", "$src\n")
+        let out = dx_k2_run(db, root, .Tty, .Check { names: ["src/demo.blood"] }, id)?
+        assert out.code == 1
+        assert !out.text.contains("syntax_error")
+        assert out.text.contains("expected `u64`, found `demo.T299`")
+        assert out.text.contains("expected `u64`, found `demo.T256`")
+        assert out.text.contains("expected `u64`, found `demo.T0`")
+        assert out.text.contains("expected `demo.T0`, found `demo.T256`")
+        assert out.text.contains("expected `demo.T298`, found `u64`")
+        assert out.text.contains("expected `demo.T298`, found `demo.T299`")
+        let js = dx_k2_run(db, root, .Json, .Check { names: ["src/demo.blood"] }, id)?
+        assert js.code == 1
+        assert dx_valid_json(js.text)
+        assert js.text.contains("expected `u64`, found `demo.T299`")
+        assert js.text.contains("expected `demo.T0`, found `demo.T256`")
+        assert js.text.contains("expected `demo.T298`, found `u64`")
+        assert js.text.contains("expected `demo.T298`, found `demo.T299`")
+        assert !js.text.contains("\"kind\":\"ty\"}")
+    }
+}
+
+test "dx wiring: query_issue_contexts hydrates a three-hop field type through a callee signature" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "dx-issue-deep3")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/repo"
+        let db = "$dir/db"
+        let id = dx_id()?
+        b2b_put(root, "package.blood", DX_APP_PKG)
+        b2b_put(root, "src/leaf.blood", "namespace demo;\n@derive(Copy) struct Leaf { n: u64 }\n")
+        b2b_put(root, "src/mid.blood", "namespace demo;\nstruct Wrap { item: Leaf }\nfn mk_wrap() -> Wrap { Wrap { item: Leaf { n: 1u64 } } }\n")
+        b2b_put(root, "src/main.blood", "namespace demo;\nfn take_u64(x: u64) { let _ = x }\nfn bad() -> u64 { take_u64(mk_wrap().item); 0u64 }\n")
+        let out = dx_k2_run(db, root, .Tty, .Check { names: [] }, id)?
+        assert out.code == 1u8
+        assert out.text.contains("expected `u64`, found `demo.Leaf`")
+    }
+}
+
+test "dx wiring: query_issue_contexts resolves an unshared extern service origin" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", blood.query.K2_WRITER, "main", mut cuts)?
+            let owner = blood.store_v2.recover_tip("/store")?
+            let app = blood.PkgMeta {
+                id: blood.PackageId.of_root("src")
+                trust: .User
+                allow_ffi: true
+                is_root: true
+                caps: blood.Cap.Ffi.bit()
+                root: "src"
+                entry: ""
+            }
+            let names: Map<blood.PackageId, str> = Map.new()
+            names.insert(app.id, "app")
+            // `mid.main` reaches `Ping.ping` only through the open dot-call closing slot
+            // `p.ping()`. The @export method is its own authorized root, so it wires `RawEnv`
+            // locally without `mid` or `use_env` ever naming it.
+            let src = "namespace demo;\nextern service RawEnv { fn read() -> u64 = \"raw_read\"; }\n@derive(Copy) @repr(C) pub struct Ping { n: u64 }\n@export(\"wire_ping\") pub fn Ping.ping(p: Ping) -> u64 { let _ = p; provide { RawEnv } { RawEnv.read() } }\nfn mid.main() -> u64 { let p = Ping { n: 0u64 }; p.ping() }\nfn use_env.main() -> u64 { mid.main() }\n"
+            let delta = blood.ingest.IngestDelta {
+                pkgs: [app.clone()]
+                ops: [.Upsert { unit: blood.ingest.SourceUnit { path: "src/own.blood", batch: "app", text: src } }]
+            }
+            let decls: Vec<V2Decl> = []
+            let sites = ImportSites {}
+            let edits = import_query_edits(mut owner, QueryStd {}, delta, .WhenClean, [], 1, names, mut decls, mut sites)?
+            let _ = blood.query.ingest_k2(mut owner, move edits)?
+            let catalog = owner.admit_catalog()?
+            let raw_env_found: Option<blood_core.DefId> = .None
+            let ping_found: Option<blood_core.DefId> = .None
+            let mid_found: Option<blood_core.DefId> = .None
+            let use_env_found: Option<blood_core.DefId> = .None
+            for entry in catalog {
+                let full = blood.declared_join(entry.name.ns, entry.name.label)
+                if full == "demo.RawEnv" { raw_env_found = Option<blood_core.DefId>.Some { value: entry.id } }
+                if full == "Ping.ping" || full.ends_with(".Ping.ping") { ping_found = Option<blood_core.DefId>.Some { value: entry.id } }
+                if full == "mid.main" || full.ends_with(".mid.main") { mid_found = Option<blood_core.DefId>.Some { value: entry.id } }
+                if full == "use_env.main" || full.ends_with(".use_env.main") { use_env_found = Option<blood_core.DefId>.Some { value: entry.id } }
+            }
+            let raw_env_id = raw_env_found ?? fail NotFound {}
+            let ping_id = ping_found ?? fail NotFound {}
+            let mid_id = mid_found ?? fail NotFound {}
+            let use_env_id = use_env_found ?? fail NotFound {}
+            let q = evidence_request()
+            q.scope = .Roots([
+                blood.query.member_product(raw_env_id, .Contract)
+                blood.query.member_product(ping_id, .Check)
+                blood.query.member_product(mid_id, .Check)
+                blood.query.member_product(use_env_id, .Check)
+                blood.query.member_product(use_env_id, .Access)
+            ])
+            qv2_pkg_parameters(names, [app], [], mut q)
+            let cs = blood.query.QuerySession.check(move owner, q)?
+            defer cs.close()
+            assert cs.result.issues.len() == 0u64
+            // Non-vacuity: RawEnv is absent from mid's and use_env's direct targets and from
+            // use_env's own slot lineages, and appears only after walking mid's CheckCore
+            // closing slot through Ping.ping.
+            let .Some(mid_member) = cs.member_at(mid_id)? else { fail NotFound {} }
+            for target in mid_member.targets {
+                if target is blood.ingest.Target.Follow { lineage } { assert blood.query.as_id(lineage) != raw_env_id }
+            }
+            let .Some(use_member) = cs.member_at(use_env_id)? else { fail NotFound {} }
+            for target in use_member.targets {
+                if target is blood.ingest.Target.Follow { lineage } { assert blood.query.as_id(lineage) != raw_env_id }
+            }
+            assert dx_slot_follows(mut cs, use_env_id, .Access, mid_id)
+            assert !dx_slot_follows(mut cs, use_env_id, .Access, raw_env_id)
+            assert dx_slot_follows(mut cs, mid_id, .Access, ping_id)
+            assert !dx_slot_follows(mut cs, mid_id, .Check, ping_id)
+            assert !dx_slot_follows(mut cs, mid_id, .Access, raw_env_id)
+            assert dx_slot_follows(mut cs, ping_id, .Access, raw_env_id)
+            let .Some(raw_row) = cs.contract_row(raw_env_id)? else { fail NotFound {} }
+            let orig = match raw_row.sig.node {
+                blood.SigNode.Service { origin, foreign, .. } => {
+                    assert foreign
+                    origin
+                }
+                _ => fail NotFound {}
+            }
+            let clean = query_issue_contexts(mut cs, sites)
+            assert clean.len() == 0u64
+            let diag = blood.Diag {
+                code: blood.Code.WorkerViolation
+                site: blood.Site.Whole
+                args: [
+                    blood.DiagArg.Word { text: "unshared_extern" }
+                    blood.DiagArg.Num { n: orig.a }
+                    blood.DiagArg.Num { n: orig.b }
+                ]
+            }
+            let fault = blood.drive_core.Fault.rejected(blood.drive_core.Stage.Access, "use_env.main", [diag])
+            cs.result.issues.push(blood.query.QueryIssue.for_member(use_env_id, false, blood_core.packed(fault)))
+            let contexts = query_issue_contexts(mut cs, sites)
+            let ctx = contexts.get_cloned(use_env_id) ?? fail NotFound {}
+            let sctx = match ctx {
+                blood.diag.DiagSpanContext.Store { ctx: store_ctx } => store_ctx
+                _ => fail NotFound {}
+            }
+            assert sctx.origins.lookup(orig) == .Some("demo.RawEnv")
+            let rendered = blood.diag.render_fault_with_context(fault, Option<blood.diag.DiagSpanContext>.Some(blood.diag.DiagSpanContext.Store { ctx: sctx }), blood.diag.RenderFormat.Tty)
+            assert rendered.contains("the worker reaches `extern service demo.RawEnv`, which is not declared `shareable`")
+        }
+    }
+}
+
+test "dx wiring: query_issue_contexts drops trailing SlotUse.none dot candidates from direct slots" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", blood.query.K2_WRITER, "main", mut cuts)?
+            let owner = blood.store_v2.recover_tip("/store")?
+            let app = blood.PkgMeta { id: blood.PackageId.of_root("src"), root: "src", entry: "", trust: .User, allow_ffi: false }
+            let names: Map<blood.PackageId, str> = Map.new()
+            names.insert(app.id, "app")
+            let src = "namespace demo;\n@derive(Copy) priv struct Decoy {}\npriv fn Decoy.ping(d: Decoy) -> u64 { 1u64 }\n@derive(Copy) pub struct Live {}\npub fn Live.ping(l: Live) -> u64 { 2u64 }\nfn bad(l: Live) -> u64 { l.ping(); \"nope\" }\nfn bad_live(l: Live) -> Live { l.ping(); \"nope\" }\n"
+            let delta = blood.ingest.IngestDelta {
+                pkgs: [app.clone()]
+                ops: [.Upsert { unit: blood.ingest.SourceUnit { path: "src/own.blood", batch: "app", text: src } }]
+            }
+            let decls: Vec<V2Decl> = []
+            let sites = ImportSites {}
+            let edits = import_query_edits(mut owner, QueryStd {}, delta, .WhenClean, [], 1, names, mut decls, mut sites)?
+            let _ = blood.query.ingest_k2(mut owner, move edits)?
+            let catalog = owner.admit_catalog()?
+            let bad_found: Option<blood_core.DefId> = .None
+            let bad_live_found: Option<blood_core.DefId> = .None
+            for entry in catalog {
+                let full = blood.declared_join(entry.name.ns, entry.name.label)
+                if full == "demo.bad" { bad_found = Option<blood_core.DefId>.Some { value: entry.id } }
+                if full == "demo.bad_live" { bad_live_found = Option<blood_core.DefId>.Some { value: entry.id } }
+            }
+            let bad_id = bad_found ?? fail NotFound {}
+            let bad_live_id = bad_live_found ?? fail NotFound {}
+            let q = evidence_request()
+            q.scope = .Roots([
+                blood.query.member_product(bad_id, .Check)
+                blood.query.member_product(bad_live_id, .Check)
+                blood.query.member_product(bad_id, .Access)
+            ])
+            qv2_pkg_parameters(names, [app], [], mut q)
+            let cs = blood.query.QuerySession.check(move owner, q)?
+            defer cs.close()
+            assert cs.result.issues.len() != 0u64
+            let contexts = query_issue_contexts(mut cs, sites)
+            let ctx = contexts.get_cloned(bad_id) ?? fail NotFound {}
+            let sctx = match ctx {
+                blood.diag.DiagSpanContext.Store { ctx: store_ctx } => store_ctx
+                _ => fail NotFound {}
+            }
+            let has_decoy = false
+            for s in sctx.pres.slots.view_of() {
+                if s == "demo.Decoy.ping" || s == "demo.Decoy" { has_decoy = true }
+            }
+            assert !has_decoy
+            let raw_messages = qv2_messages(cs.result.issues.view_of(), Map.new()) ?? fail NotFound {}
+            let raw_text = std.text.join(raw_messages, "\n")
+            assert !raw_text.contains("demo.Live")
+            let issues = k2_issues(mut cs, sites)
+            assert issues.contains("expected `u64`, found `str`")
+            assert issues.contains("expected `demo.Live`, found `str`")
+        }
+    }
+}
+
+test "dx wiring: query_pinned_target_at drops body-only pinned slots and keeps iface ones" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", blood.query.K2_WRITER, "main", mut cuts)?
+            let owner = blood.store_v2.recover_tip("/store")?
+            let names = blood.resolve.spec_names(["demo.E", "demo.ext_helper"])
+            let draft = blood.resolve.spec_resolve("namespace demo;\nfn f(x: E) -> u64 { ext_helper(); 0u64 }\n", names)?
+            let sealed = blood.ingest.seal_bound_draft(draft)?
+            let blood.ingest.SealedDraft { slot_form, targets } = sealed
+            let iface_pin = blood.zero_hash()
+            let body_pin = blood.zero_hash()
+            let iface_idx = std.u64.MAX
+            let body_idx = std.u64.MAX
+            let sem_targets: Vec<blood.query.DraftSlot> = Vec.with_capacity<blood.query.DraftSlot>(targets.len())
+            for t in targets {
+                match t {
+                    .Pinned { def } => {
+                        let idx = sem_targets.len()
+                        sem_targets.push(blood.query.DraftSlot.Pinned(def))
+                        if idx < slot_form.slots.len() && slot_form.slots[idx].iface {
+                            iface_idx = idx
+                            iface_pin = def
+                        } else {
+                            body_idx = idx
+                            body_pin = def
+                        }
+                    }
+                    .Follow { .. } => fail NotFound {}
+                }
+            }
+            assert iface_idx != std.u64.MAX && body_idx != std.u64.MAX
+            let member = blood.query.SemanticDraft {
+                form: slot_form
+                visibility: .Public
+                trust: .User
+                owner: .Ordinary
+                targets: sem_targets
+                buckets: []
+            }
+            let body = blood.query.draft_definition(move member)?
+            let name = blood.store_v2.named("main", "demo", "f")
+            let edit = blood_core.EditOp.CreateDef {
+                birth: blood_core.Birth.Fresh(blood_core.DraftId { index: 1u32 })
+                name
+                body
+            }
+            let _ = blood.query.ingest_k2(mut owner, [edit])?
+            let catalog = owner.admit_catalog()?
+            let f_found: Option<blood_core.DefId> = .None
+            for entry in catalog {
+                if blood.declared_join(entry.name.ns, entry.name.label) == "demo.f" {
+                    f_found = Option<blood_core.DefId>.Some { value: entry.id }
+                }
+            }
+            let f_id = f_found ?? fail NotFound {}
+            let q = evidence_request()
+            q.scope = .Roots([])
+            let cs = blood.query.QuerySession.inspect(move owner, q)?
+            defer cs.close()
+            let cache = QueryDiagNameCache {}
+            let iface_target = query_pinned_target_at(mut cs, mut cache, f_id, iface_idx)
+            assert iface_target is QuerySlotTarget.Pinned(h) && h == iface_pin
+            let body_target = query_pinned_target_at(mut cs, mut cache, f_id, body_idx)
+            assert body_target is QuerySlotTarget.Missing
+            let cached = cache.callee_targets.get_cloned(f_id) ?? fail NotFound {}
+            assert cached.len() == 2u64
+            assert cached[iface_idx] is QuerySlotTarget.Pinned(h) && h == iface_pin
+            assert cached[body_idx] is QuerySlotTarget.Missing
+            assert body_pin != iface_pin
+        }
+    }
+}
+
+test "dx wiring: indexing std.Map and other non-indexable types renders actionable type_mismatch" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "dx-map-index-1490")?
+        defer { std.os.remove_all(dir) ?? () }
+        let src = r#"namespace std
+pub struct Vec<T> { items: buf<T> }
+pub struct Map<K, V> { dummy: u64 }
+pub struct Set<T> { dummy: u64 }
+pub struct Foo { x: u64 }
+pub struct Pair<A, B> { a: A, b: B }
+pub enum Color { Red, Blue }
+
+pub fn read_map(m: Map<str, u64>) -> u64 { m["a"] }
+pub fn write_map(mut m: Map<str, u64>) { m["a"] = 1 }
+pub fn compound_map(mut m: Map<str, u64>) { m["a"] += 1 }
+pub fn generic_map_read<K, V>(m: Map<K, V>, k: K) -> V { m[k] }
+pub fn generic_map_write<K, V>(mut m: Map<K, V>, k: K, move v: V) { m[k] = move v }
+pub fn read_set(s: Set<u64>) -> u64 { s[0] }
+pub fn write_set(mut s: Set<u64>) { s[0] = 1 }
+pub fn read_foo(f: Foo) -> u64 { f[0] }
+pub fn write_foo(mut f: Foo) { f[0] = 1 }
+pub fn read_pair(p: Pair<u64, u64>) -> u64 { p[0] }
+pub fn write_pair(mut p: Pair<u64, u64>) { p[0] = 1 }
+pub fn read_color(c: Color) -> u64 { c[0] }
+pub fn write_color(mut c: Color) { c[0] = 1 }
+pub fn read_int(x: u64) -> u64 { x[0] }
+pub fn write_int(mut x: u64) { x[0] = 1 }
+pub fn ok_vec(mut v: Vec<u64>) -> u64 { v[0] = 1; v[0] }
+pub fn ok_slice(mut s: [u64]) -> u64 { s[0] = 1; s[0] }
+pub fn ok_arr(mut a: [u64; 2]) -> u64 { a[0] = 1; a[0] }
+"#
+        assert qv2_std_source(dir, src)? == 0
+        let id = dx_id()?
+        for name in ["std.read_map", "std.write_map", "std.compound_map"] {
+            let out = dx_k2_run("$dir/db", "$dir/seed", .Tty, .Check { names: [name.clone()] }, id)?
+            assert out.code == 1u8
+            assert out.text.contains("rejected type_mismatch: found `std.Map<str, u64>`; `std.Map` does not support `[]` indexing; read with `m.get(k)` or `m.get_view(k)` and write with `m.insert(k, v)`")
+            assert !out.text.contains("unsupported generics")
+            assert !out.text.contains("index_nominal")
+        }
+        for name in ["std.generic_map_read", "std.generic_map_write"] {
+            let out = dx_k2_run("$dir/db", "$dir/seed", .Tty, .Check { names: [name.clone()] }, id)?
+            assert out.code == 1u8
+            assert out.text.contains("rejected type_mismatch: found `std.Map<K, V>`; `std.Map` does not support `[]` indexing; read with `m.get(k)` or `m.get_view(k)` and write with `m.insert(k, v)`")
+            assert !out.text.contains("unsupported generics")
+            assert !out.text.contains("index_nominal")
+        }
+        for pair in [
+            ("std.read_set", "std.Set<u64>")
+            ("std.write_set", "std.Set<u64>")
+            ("std.read_foo", "std.Foo")
+            ("std.write_foo", "std.Foo")
+            ("std.read_pair", "std.Pair<u64, u64>")
+            ("std.write_pair", "std.Pair<u64, u64>")
+            ("std.read_color", "std.Color")
+            ("std.write_color", "std.Color")
+            ("std.read_int", "u64")
+            ("std.write_int", "u64")
+        ] {
+            let (name, found_ty) = pair
+            let out = dx_k2_run("$dir/db", "$dir/seed", .Tty, .Check { names: [name.clone()] }, id)?
+            assert out.code == 1u8
+            assert out.text.contains("rejected type_mismatch: found `$found_ty`; cannot index this type with `[]`; `x[i]` indexes an array, a slice, a `Vec` or an `Arena`")
+            assert !out.text.contains("unsupported generics")
+            assert !out.text.contains("index_nominal")
+        }
+        let ok = dx_k2_run("$dir/db", "$dir/seed", .Tty, .Check { names: ["std.ok_vec", "std.ok_slice", "std.ok_arr"] }, id)?
+        assert ok.code == 0u8
+    }
+}
+
+test "dx wiring: std.os.Libc suggests ffi: Ffi {} and builds cleanly once added" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "dx-libc-ffi")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let db = "$dir/db"
+        let id = dx_id()?
+        b2b_put(root, "workspace.blood", "Workspace { members: [\"std\", \"pid\", \"custom\"] }\n")
+        b2b_put(root, "std/package.blood", "Package { name: \"std\", trust: .Std }\n")
+        b2b_put(root, "std/rt.blood", "namespace std.rt\nfn buf_flush() { () }\n")
+        b2b_put(root, "std/os.blood", "namespace std.os\npub shareable extern service std.os.Libc { fn c_abs(x: i32) -> i32 = \"abs\" }\n")
+        b2b_put(root, "pid/package.blood", "Package { name: \"pid\", version: \"0.1.0\" }\n")
+        b2b_put(root, "pid/main.blood", "namespace pid\npub fn main() -> u8 needs { std.os.Libc } { if std.os.Libc.c_abs(-1) == 1 { 0 } else { 1 } }\n")
+        b2b_put(root, "custom/package.blood", "Package { name: \"custom\", version: \"0.1.0\" }\n")
+        b2b_put(root, "custom/main.blood", "namespace custom\nextern service CMath { fn c_abs(x: i32) -> i32 = \"abs\" }\npub fn main() -> u8 { provide { custom.CMath } { if custom.CMath.c_abs(-1) == 1 { 0 } else { 1 } } }\n")
+
+        let pid_no_ffi = dx_k2_run(db, root, .Tty, .Check { names: ["pid/main.blood"] }, id)?
+        assert pid_no_ffi.code == 1
+        assert pid_no_ffi.text.contains("declare `ffi: Ffi {}` in `package.blood`")
+        assert !pid_no_ffi.text.contains(".Some") && !pid_no_ffi.text.contains("symbols: [\"...\"]")
+
+        let custom_no_ffi = dx_k2_run(db, root, .Tty, .Check { names: ["custom/main.blood"] }, id)?
+        assert custom_no_ffi.code == 1
+        assert custom_no_ffi.text.contains("ffi: .Some { value: Ffi { symbols: [\"...\"] } }")
+        assert !custom_no_ffi.text.contains("Ffi {}")
+
+        b2b_put(root, "pid/package.blood", "Package { name: \"pid\", version: \"0.1.0\", ffi: Ffi {} }\n")
+        let pid_ok = dx_k2_run(db, root, .Tty, .Build { entry: "pid.main", out: "$dir/pid-ir", emit_ir: true }, id)?
+        assert pid_ok.code == 0
+        assert std.sys.Fs.exists("$dir/pid-ir")?
+
+        b2b_put(root, "custom/package.blood", "Package { name: \"custom\", version: \"0.1.0\", ffi: Ffi {} }\n")
+        let custom_empty = dx_k2_run(db, root, .Tty, .Build { entry: "custom.main", out: "$dir/custom-ir", emit_ir: true }, id)?
+        assert custom_empty.code == 1
+        assert custom_empty.text.contains("ffi.symbols does not admit C symbol abs")
+    }
+}
